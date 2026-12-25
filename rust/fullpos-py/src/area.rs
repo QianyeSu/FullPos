@@ -9,7 +9,7 @@ use fullpos_horizontal::area::{
     plan_regular_2d_crop, roll_regular_longitude_batch, shift_reduced_gaussian_longitude_batch,
     wrap_longitudes_into, AreaBox, Bbox2DCropPlan, ZeroAllocFloat,
 };
-use numpy::{PyArray1, PyReadonlyArray1};
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
@@ -540,16 +540,23 @@ fn gather_2d_bbox<'py>(
     let mut effective_mask_outside = false;
     let mask_vec = if let Some(m_obj) = inside_mask.filter(|o| !o.is_none()) {
         let arr = m_obj.extract::<PyReadonlyArray1<'py, bool>>()?;
-        let arr_view = arr.as_array();
         if mask_outside {
-            if arr_view.len() != out_frame_len {
+            let mask_len = arr.shape()[0];
+            if mask_len != out_frame_len {
                 return Err(PyValueError::new_err(format!(
-                    "gather_2d_bbox inside_mask length {} does not match out_ny * out_nx ({out_frame_len})",
-                    arr_view.len()
+                    "gather_2d_bbox inside_mask length {mask_len} does not match out_ny * out_nx ({out_frame_len})"
                 )));
             }
             effective_mask_outside = true;
-            arr_view.iter().copied().collect()
+            if crate::ffi::can_borrow_contiguous::<bool>(arr.as_untyped(), arr.is_c_contiguous()) {
+                if let Ok(sl) = arr.as_slice() {
+                    sl.to_vec()
+                } else {
+                    crate::ffi::copy_1d_c(py, &arr)
+                }
+            } else {
+                crate::ffi::copy_1d_c(py, &arr)
+            }
         } else {
             Vec::new()
         }

@@ -27,16 +27,16 @@ use fullpos_vertical::{
 };
 use numpy::ndarray::Array1;
 use numpy::{
-    Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2,
-    PyReadonlyArray3, PyUntypedArrayMethods,
+    Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray1,
+    PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    copy_2d_row_major, copy_3d_row_major, into_c_pyarray2, into_pyarray1, value_err, Buf1Or2Or3D,
-    Buf2Or3D, FloatBuf2Or3D, FloatSlice,
+    can_borrow_contiguous, copy_1d_c, copy_2d_row_major, copy_3d_row_major, into_c_pyarray2,
+    into_pyarray1, value_err, Buf1Or2Or3D, Buf2Or3D, FloatBuf2Or3D, FloatSlice,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -129,7 +129,7 @@ fn check_coord_3d_shape(
     Ok((sh[0], sh[2]))
 }
 
-fn finish_strided_2d<'py, T: Element + Copy>(
+fn finish_strided_2d<'py, T: Element + Copy + Send + Sync>(
     ro: PyReadonlyArray2<'py, T>,
     name: &str,
     expected_ncol: usize,
@@ -137,7 +137,9 @@ fn finish_strided_2d<'py, T: Element + Copy>(
 ) -> PyResult<(Buf2Or3D<'py, T>, usize, usize)> {
     let sh = ro.shape();
     check_strided_2d_shape(sh, name, expected_ncol, expected_cl)?;
-    let buf = if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+    let buf = if can_borrow_contiguous::<T>(ro.as_untyped(), ro.is_c_contiguous())
+        && ro.as_slice().is_ok()
+    {
         Buf2Or3D::Borrowed2(ro)
     } else {
         Buf2Or3D::Owned(copy_2d_row_major(&ro, sh[0], sh[1]))
@@ -145,7 +147,7 @@ fn finish_strided_2d<'py, T: Element + Copy>(
     Ok((buf, expected_ncol, 1))
 }
 
-fn finish_strided_3d<'py, T: Element + Copy>(
+fn finish_strided_3d<'py, T: Element + Copy + Send + Sync>(
     ro: PyReadonlyArray3<'py, T>,
     name: &str,
     expected_ncol: usize,
@@ -153,7 +155,9 @@ fn finish_strided_3d<'py, T: Element + Copy>(
 ) -> PyResult<(Buf2Or3D<'py, T>, usize, usize)> {
     let sh = ro.shape();
     let (no, ni) = check_strided_3d_shape(sh, name, expected_ncol, expected_cl)?;
-    let buf = if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+    let buf = if can_borrow_contiguous::<T>(ro.as_untyped(), ro.is_c_contiguous())
+        && ro.as_slice().is_ok()
+    {
         Buf2Or3D::Borrowed3(ro)
     } else {
         Buf2Or3D::Owned(copy_3d_row_major(&ro, sh[0], sh[1], sh[2]))
@@ -253,20 +257,20 @@ fn extract_t_and_checked_opt_q<'py>(
     Ok((tb, q_ext, no, ni))
 }
 
-fn finish_coord_1d<'py, T: Element + Copy>(
+fn finish_coord_1d<'py, T: Element + Copy + Send + Sync>(
     ro: PyReadonlyArray1<'py, T>,
     name: &str,
     expected_lev: usize,
 ) -> PyResult<Buf1Or2Or3D<'py, T>> {
     check_coord_1d_len(ro.len(), name, expected_lev)?;
-    if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+    if can_borrow_contiguous::<T>(ro.as_untyped(), ro.is_c_contiguous()) && ro.as_slice().is_ok() {
         Ok(Buf1Or2Or3D::Borrowed1(ro))
     } else {
-        Ok(Buf1Or2Or3D::Owned(ro.as_array().iter().copied().collect()))
+        Ok(Buf1Or2Or3D::Owned(copy_1d_c(ro.py(), &ro)))
     }
 }
 
-fn finish_coord_2d<'py, T: Element + Copy>(
+fn finish_coord_2d<'py, T: Element + Copy + Send + Sync>(
     ro: PyReadonlyArray2<'py, T>,
     name: &str,
     expected_ncol: usize,
@@ -274,7 +278,9 @@ fn finish_coord_2d<'py, T: Element + Copy>(
 ) -> PyResult<(Buf1Or2Or3D<'py, T>, (usize, usize))> {
     let sh = ro.shape();
     check_coord_2d_shape(sh, name, expected_ncol, expected_lev)?;
-    let buf = if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+    let buf = if can_borrow_contiguous::<T>(ro.as_untyped(), ro.is_c_contiguous())
+        && ro.as_slice().is_ok()
+    {
         Buf1Or2Or3D::Borrowed2(ro)
     } else {
         Buf1Or2Or3D::Owned(copy_2d_row_major(&ro, sh[0], sh[1]))
@@ -282,7 +288,7 @@ fn finish_coord_2d<'py, T: Element + Copy>(
     Ok((buf, (expected_ncol, 1)))
 }
 
-fn finish_coord_3d<'py, T: Element + Copy>(
+fn finish_coord_3d<'py, T: Element + Copy + Send + Sync>(
     ro: PyReadonlyArray3<'py, T>,
     name: &str,
     expected_ncol: usize,
@@ -290,7 +296,9 @@ fn finish_coord_3d<'py, T: Element + Copy>(
 ) -> PyResult<(Buf1Or2Or3D<'py, T>, (usize, usize))> {
     let sh = ro.shape();
     let (no, ni) = check_coord_3d_shape(sh, name, expected_ncol, expected_lev)?;
-    let buf = if ro.is_c_contiguous() && ro.as_slice().is_ok() {
+    let buf = if can_borrow_contiguous::<T>(ro.as_untyped(), ro.is_c_contiguous())
+        && ro.as_slice().is_ok()
+    {
         Buf1Or2Or3D::Borrowed3(ro)
     } else {
         Buf1Or2Or3D::Owned(copy_3d_row_major(&ro, sh[0], sh[1], sh[2]))
@@ -412,7 +420,7 @@ fn extract_1d_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
     let ro = obj
         .extract::<PyReadonlyArray1<'_, f64>>()
         .map_err(|_| value_err(format!("{name} must be a 1D float array")))?;
-    Ok(ro.as_array().iter().copied().collect())
+    Ok(copy_1d_c(ro.py(), &ro))
 }
 
 #[inline(never)]
@@ -426,7 +434,7 @@ fn extract_opt_1d_f64(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Op
 #[inline(never)]
 fn extract_flat_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
     if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
-        return Ok(ro.as_array().iter().copied().collect());
+        return Ok(copy_1d_c(ro.py(), &ro));
     }
     if let Ok(ro2) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
         let sh = ro2.shape();
@@ -452,7 +460,7 @@ fn extract_target_1d_or_2d(
     subtract_one: bool,
 ) -> PyResult<(Vec<f64>, bool, usize)> {
     if let Ok(r1) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
-        let v: Vec<f64> = r1.as_array().iter().copied().collect();
+        let v = copy_1d_c(r1.py(), &r1);
         let n = if subtract_one {
             v.len().saturating_sub(1)
         } else {

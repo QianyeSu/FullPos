@@ -203,9 +203,37 @@ fn collect_strided_col_tiles<'a, T>(
     n_inner: usize,
     tile_cols: usize,
 ) -> Result<Vec<(usize, fullpos_core::ColTileMut<'a, T>)>> {
-    let slab_len = nout * n_inner;
+    if tile_cols == 0 {
+        return Err(FullposError::InvalidArgument(
+            "tile_cols must be > 0".to_string(),
+        ));
+    }
+    let slab_len = nout.checked_mul(n_inner).ok_or_else(|| {
+        FullposError::InvalidArgument(format!(
+            "nout ({nout}) * n_inner ({n_inner}) overflows usize"
+        ))
+    })?;
+    let expected = n_outer.checked_mul(slab_len).ok_or_else(|| {
+        FullposError::InvalidArgument(format!(
+            "n_outer ({n_outer}) * slab_len ({slab_len}) overflows usize"
+        ))
+    })?;
+    if out.len() != expected {
+        return Err(FullposError::DimensionMismatch {
+            expected: format!("{expected} ({n_outer} x {nout} x {n_inner})"),
+            actual: out.len().to_string(),
+        });
+    }
+    if n_outer == 0 || slab_len == 0 {
+        return Ok(Vec::new());
+    }
     let n_tiles_inner = n_inner.div_ceil(tile_cols);
-    let mut tasks = Vec::with_capacity(n_outer * n_tiles_inner);
+    let cap = n_outer.checked_mul(n_tiles_inner).ok_or_else(|| {
+        FullposError::InvalidArgument(format!(
+            "n_outer ({n_outer}) * n_tiles_inner ({n_tiles_inner}) overflows usize"
+        ))
+    })?;
+    let mut tasks = Vec::with_capacity(cap);
     for (outer, slab) in out.chunks_exact_mut(slab_len).enumerate() {
         for tile in fullpos_core::split_col_tiles(slab, nout, n_inner, tile_cols)? {
             tasks.push((outer, tile));
@@ -3303,5 +3331,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn collect_strided_col_tiles_zero_and_mismatch_guards() {
+        let mut empty: Vec<f64> = Vec::new();
+        assert!(collect_strided_col_tiles(&mut empty, 2, 0, 3, 4)
+            .expect("nout == 0")
+            .is_empty());
+        assert!(collect_strided_col_tiles(&mut empty, 2, 3, 0, 4)
+            .expect("n_inner == 0")
+            .is_empty());
+        assert!(collect_strided_col_tiles(&mut empty, 0, 3, 4, 4)
+            .expect("n_outer == 0")
+            .is_empty());
+
+        let mut buf = vec![0.0_f64; 12];
+        assert!(matches!(
+            collect_strided_col_tiles(&mut buf, 1, 3, 4, 0),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            collect_strided_col_tiles(&mut buf, 2, 3, 4, 2),
+            Err(FullposError::DimensionMismatch { .. })
+        ));
+        assert!(matches!(
+            collect_strided_col_tiles(&mut empty, usize::MAX, 2, 2, 2),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

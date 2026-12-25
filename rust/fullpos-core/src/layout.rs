@@ -373,8 +373,26 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
     layout: ColumnLayout,
     cast: fn(S) -> D,
 ) -> Vec<D> {
-    let ncol = n_outer * n_inner;
-    let total = nlev * ncol;
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
+    let ncol = n_outer
+        .checked_mul(n_inner)
+        .expect("pack_c_contiguous column count overflow");
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
+    let total = nlev
+        .checked_mul(ncol)
+        .expect("pack_c_contiguous total size overflow");
+    assert_eq!(
+        src.len(),
+        total,
+        "pack_c_contiguous expected {total} elements, got {}",
+        src.len()
+    );
     let mut dst = alloc_uninit_vec::<D>(total);
     if total == 0 {
         // SAFETY: `total == 0`, so `dst` is empty and vacuously initialized.
@@ -486,6 +504,16 @@ pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
     layout: ColumnLayout,
     cast: fn(S) -> D,
 ) -> Vec<D> {
+    assert_eq!(
+        shape.len(),
+        strides.len(),
+        "pack_strided shape/strides length mismatch"
+    );
+    assert!(
+        v_axis < shape.len(),
+        "pack_strided v_axis {v_axis} out of bounds for ndim {}",
+        shape.len()
+    );
     let nlev = shape[v_axis];
     let spatial_shape: Vec<usize> = shape
         .iter()
@@ -499,8 +527,21 @@ pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
         .filter(|&(i, _)| i != v_axis)
         .map(|(_, &st)| st)
         .collect();
-    let ncol: usize = spatial_shape.iter().product();
-    let total = nlev * ncol;
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
+    let ncol: usize = spatial_shape
+        .iter()
+        .try_fold(1_usize, |a, &b| a.checked_mul(b))
+        .expect("pack_strided column count overflow");
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
+    let total = nlev
+        .checked_mul(ncol)
+        .expect("pack_strided total size overflow");
     let mut dst = alloc_uninit_vec::<D>(total);
     if total == 0 {
         // SAFETY: `total == 0`, so `dst` is empty and vacuously initialized.
@@ -570,8 +611,26 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
     n_inner: usize,
     layout: ColumnLayout,
 ) -> Vec<T> {
-    let ncol = n_outer * n_inner;
-    let total = nlev * ncol;
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
+    let ncol = n_outer
+        .checked_mul(n_inner)
+        .expect("unpack_c_contiguous column count overflow");
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
+    let total = nlev
+        .checked_mul(ncol)
+        .expect("unpack_c_contiguous total size overflow");
+    assert_eq!(
+        src.len(),
+        total,
+        "unpack_c_contiguous expected {total} elements, got {}",
+        src.len()
+    );
     let mut dst = alloc_uninit_vec::<T>(total);
     if total == 0 {
         // SAFETY: `total == 0`, so `dst` is empty and vacuously initialized.
@@ -648,7 +707,13 @@ pub unsafe fn unpack_strided_2d<T: Copy + Send + Sync>(
     n_inner: usize,
     layout: ColumnLayout,
 ) -> Vec<T> {
-    let nelem = rows * cols;
+    #[expect(
+        clippy::expect_used,
+        reason = "public infallible-return API; size overflow cannot return Result without breaking semver"
+    )]
+    let nelem = rows
+        .checked_mul(cols)
+        .expect("unpack_strided_2d size overflow");
     let mut tmp = alloc_uninit_vec::<T>(nelem);
     let tmp_p = SyncUninitPtr(tmp.as_mut_ptr());
     for_each_col_tile_work(rows, nelem, |r_start, r_end| {
@@ -822,5 +887,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pack_and_unpack_c_contiguous_roundtrip_and_zero_dims() {
+        assert!(pack_c_contiguous(&[] as &[f64], 0, 3, 2, ColumnLayout::LevCol, |x| x).is_empty());
+        assert!(unpack_c_contiguous(&[] as &[f64], 2, 0, 3, ColumnLayout::ColLev).is_empty());
+        let (n_outer, nlev, n_inner) = (2, 3, 4);
+        let src: Vec<u32> = (0..(n_outer * nlev * n_inner) as u32).collect();
+        for layout in [ColumnLayout::LevCol, ColumnLayout::ColLev] {
+            let packed = pack_c_contiguous(&src, n_outer, nlev, n_inner, layout, |x| x);
+            let unpacked = unpack_c_contiguous(&packed, n_outer, nlev, n_inner, layout);
+            assert_eq!(unpacked, src);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "pack_c_contiguous expected 4 elements, got 1")]
+    fn pack_c_contiguous_rejects_short_slice() {
+        let _ = pack_c_contiguous(&[1.0_f64], 1, 2, 2, ColumnLayout::LevCol, |x| x);
+    }
+
+    #[test]
+    #[should_panic(expected = "pack_c_contiguous column count overflow")]
+    fn pack_c_contiguous_rejects_ncol_overflow() {
+        let _ = pack_c_contiguous(&[1.0_f64], usize::MAX, 1, 2, ColumnLayout::LevCol, |x| x);
+    }
+
+    #[test]
+    #[should_panic(expected = "pack_c_contiguous total size overflow")]
+    fn pack_c_contiguous_rejects_total_overflow() {
+        let _ = pack_c_contiguous(&[1.0_f64], usize::MAX, 2, 1, ColumnLayout::ColLev, |x| x);
+    }
+
+    #[test]
+    #[should_panic(expected = "unpack_c_contiguous expected 4 elements, got 1")]
+    fn unpack_c_contiguous_rejects_short_slice() {
+        let _ = unpack_c_contiguous(&[1.0_f64], 1, 2, 2, ColumnLayout::LevCol);
+    }
+
+    #[test]
+    #[should_panic(expected = "unpack_c_contiguous column count overflow")]
+    fn unpack_c_contiguous_rejects_ncol_overflow() {
+        let _ = unpack_c_contiguous(&[1.0_f64], usize::MAX, 1, 2, ColumnLayout::ColLev);
+    }
+
+    #[test]
+    #[should_panic(expected = "unpack_c_contiguous total size overflow")]
+    fn unpack_c_contiguous_rejects_total_overflow() {
+        let _ = unpack_c_contiguous(&[1.0_f64], usize::MAX, 2, 1, ColumnLayout::LevCol);
     }
 }
