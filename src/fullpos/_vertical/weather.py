@@ -94,6 +94,20 @@ def _resolve_axis(arr: np.ndarray, axis: int | None, nlev_hint: int | None = Non
     return -1
 
 
+def _resolve_weather_work_dtype(*arrays: Any) -> np.dtype[Any]:
+    """Return ``float32`` iff all present array inputs are ``float32``, else ``float64``."""
+    saw_any = False
+    for arr in arrays:
+        if arr is None:
+            continue
+        raw_dtype = getattr(arr, "dtype", None)
+        dt = np.dtype(raw_dtype if raw_dtype is not None else np.asarray(arr).dtype)
+        saw_any = True
+        if dt != np.float32:
+            return np.dtype(np.float64)
+    return np.dtype(np.float32) if saw_any else np.dtype(np.float64)
+
+
 def _as_array_or_none(val: Any) -> np.ndarray | None:
     if val is None:
         return None
@@ -632,7 +646,7 @@ def diagnose_freezing_level(
         hybrid_coefficients=hybrid_coefficients,
         pressure=p_np,
     )
-    out_dtype = np.dtype(np.float32) if t_arr.dtype == np.float32 else np.dtype(np.float64)
+    out_dtype = _resolve_weather_work_dtype(t_arr, p_np, gh_np, q_np, sp_np, zs_arr)
     with _budget_ctx(max_mem), scoped_threads(num_threads):
         should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             t_arr.shape,
@@ -733,7 +747,7 @@ def _freezing_level(
         ds=ds,
     )
 
-    out_dtype = np.dtype(np.float32) if t_da.dtype == np.float32 else np.dtype(np.float64)
+    out_dtype = _resolve_weather_work_dtype(t_da, p_obj, gh_obj, q_obj, sp_obj, zs_aligned)
     n_3d = 1 + int(q_obj is not None) + int(gh_obj is not None)
     should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
         _resolve_vertical_streaming_plan(
@@ -1115,7 +1129,9 @@ def diagnose_wind_gust(
                     raise ValueError(
                         "3D wind gust streaming requires hybrid level coordinates (ak, bk, surface_pressure)"
                     )
-                work_dtype = np.dtype(np.float32) if u_in.dtype == np.float32 else np.dtype(np.float64)
+                work_dtype = _resolve_weather_work_dtype(
+                    u_in, v_in, sp_obj, u10_in, v10_in, ust_in, z0_in, ob_in, t2_in, ts_in, cp_in
+                )
                 _, v_chunk_explicit, lead_chunks, storage_chunk_levels = _resolve_vertical_streaming_plan(
                     u_in,
                     vdim=vdim,
@@ -1212,8 +1228,10 @@ def diagnose_wind_gust(
                     "3D wind gust streaming requires hybrid level coordinates (ak, bk, surface_pressure)"
                 )
             nlev = int(u_arr.shape[norm_ax])
-            work_dtype = np.dtype(np.float32) if u_arr.dtype == np.float32 else np.dtype(np.float64)
             u10_arr = np.asarray(u10_in)
+            work_dtype = _resolve_weather_work_dtype(
+                u_arr, v_arr, sp_np, u10_arr, v10_in, ust_in, z0_in, ob_in, t2_in, ts_in, cp_in
+            )
             _, v_chunk_explicit = _resolve_eager_streaming_plan(
                 u_arr.shape,
                 axis=norm_ax,
@@ -1301,7 +1319,7 @@ def diagnose_wind_gust(
 
         if template is not None:
             t_dims = tuple(str(d) for d in template.dims)
-            out_dtype = np.dtype(np.float32) if template.dtype == np.float32 else np.dtype(np.float64)
+            out_dtype = _resolve_weather_work_dtype(*opt_inputs)
             explicit_chunks: dict[str, int] | None = None
             if isinstance(chunks, int) and chunks > 0 and t_dims:
                 explicit_chunks = {t_dims[0]: int(chunks)}
@@ -1334,7 +1352,7 @@ def diagnose_wind_gust(
         np_opts = [_as_array_or_none(item) for item in opt_inputs]
         u10_np = np_opts[0]
         assert u10_np is not None
-        out_dtype = np.dtype(np.float32) if u10_np.dtype == np.float32 else np.dtype(np.float64)
+        out_dtype = _resolve_weather_work_dtype(*np_opts)
         ncol = _prod(u10_np.shape)
         explicit_batch = int(chunks) if isinstance(chunks, int) and int(chunks) > 0 else None
         batch_cols = _resolve_col_batch_size(
@@ -1505,7 +1523,7 @@ def diagnose_precipitation_type(
             hybrid_coefficients=hybrid_coefficients,
             pressure=p_np,
         )
-        in_dtype = np.dtype(np.float32) if t_arr.dtype == np.float32 else np.dtype(np.float64)
+        in_dtype = _resolve_weather_work_dtype(t_arr, p_np, q_np, sp_np, ts_np, pr_np)
         should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             t_arr.shape,
             axis=norm_ax,
@@ -1652,7 +1670,7 @@ def _ptype(
         ds=ds,
     )
 
-    in_dtype = np.dtype(np.float32) if t_da.dtype == np.float32 else np.dtype(np.float64)
+    in_dtype = _resolve_weather_work_dtype(t_da, p_obj, q_obj, sp_obj, ts_obj, pr_obj)
     n_3d = 1 + int(q_obj is not None and use_wet_bulb)
     should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
         _resolve_vertical_streaming_plan(
@@ -1916,7 +1934,6 @@ def diagnose_cloud_base(
             pressure=p_np,
             height=h_np,
         )
-        out_dtype = np.dtype(np.float32) if cc_arr.dtype == np.float32 else np.dtype(np.float64)
         zs_arr = _as_array_or_none(
             _resolve_surface_z_sfc_obj(
                 z_sfc=z_sfc,
@@ -1924,6 +1941,7 @@ def diagnose_cloud_base(
                 g_val=g_val,
             )
         )
+        out_dtype = _resolve_weather_work_dtype(cc_arr, p_np, h_np, t_np, q_np, sp_np, zs_arr)
         should_stream, v_chunk_explicit = _resolve_eager_streaming_plan(
             cc_arr.shape,
             axis=norm_ax,
@@ -2113,7 +2131,7 @@ def _cloud_base(
     if coord_mode == "height" and h_obj is None:
         h_obj = coord_h_obj
 
-    out_dtype = np.dtype(np.float32) if cc_da.dtype == np.float32 else np.dtype(np.float64)
+    out_dtype = _resolve_weather_work_dtype(cc_da, p_obj, h_obj, t_obj, q_obj, sp_obj, zs_aligned)
     n_3d = 1 + int(t_obj is not None) + int(q_obj is not None) + int(h_obj is not None)
     should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
         _resolve_vertical_streaming_plan(

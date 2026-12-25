@@ -3202,227 +3202,47 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
         });
     }
 
-    if let Some(targets) = target_pressures_pa {
-        let mut p_vec: Vec<f64> = pressures.iter().map(|v| v.to_f64()).collect();
-        let rev = p_vec.len() >= 2 && p_vec[p_vec.len() - 1] < p_vec[0];
-        if rev {
-            p_vec.reverse();
-        }
-        let mut state = StreamingMassStreamfunctionState::new_pressure_1d(
-            n_outer,
-            nlev,
-            hmap.clone(),
-            &p_vec,
-            is_full,
-            ps,
-            targets,
-            StreamDirection::TopDown,
-            below_surface,
-            skipna,
-            *constants,
-        )?;
-        state.update_pressure_1d_monolithic(wind, rev)?;
-        return state.finalize_with_barotropic(barotropic_wind);
+    let exp_p = nlev + usize::from(!is_full);
+    if pressures.len() != exp_p {
+        return Err(FullposError::DimensionMismatch {
+            expected: format!("pressures len {exp_p}"),
+            actual: pressures.len().to_string(),
+        });
     }
-
-    // Native pressure levels directly: output shape (n_outer, nlev, n_axis)
-    let p1d = if is_full {
-        Pressure1DGeom::from_full(
-            pressures,
-            nlev,
-            BoundSpec::None,
-            BoundSpec::None,
-            ps.is_some(),
-        )?
-    } else {
-        Pressure1DGeom::from_half(
-            pressures,
-            nlev,
-            BoundSpec::None,
-            BoundSpec::None,
-            ps.is_some(),
-        )?
-    };
-    let n_axis = hmap.n_axis();
-    let inv_g = 1.0 / constants.g;
-    let total_cols = n_outer * npoints;
-    if let Some(ps_s) = ps {
-        if ps_s.len() != total_cols {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("surface_pressure len {total_cols}"),
-                actual: ps_s.len().to_string(),
-            });
-        }
-    }
-    if let Some(bw) = barotropic_wind {
-        if bw.len() != total_cols {
-            return Err(FullposError::DimensionMismatch {
-                expected: format!("barotropic_wind len {total_cols}"),
-                actual: bw.len().to_string(),
-            });
-        }
-    }
-
-    let plane_out_len = nlev * n_axis;
-    let mut out = vec![0.0_f64; n_outer * plane_out_len];
-    let mut cnt = vec![0_u64; n_outer * plane_out_len];
-    let rev = p1d.reversed;
-    let stream_tile = fullpos_core::runtime_config::stream_tile_cols().max(1);
-    let tile_count = npoints.div_ceil(stream_tile);
-    let parallel = should_parallelize(npoints * nlev) && tile_count > 1;
-    let min_tiles = (tile_count / (fullpos_core::active_rayon_threads().max(1) * 2)).max(1);
-
-    for o in 0..n_outer {
-        let w_plane = &wind[o * nlev * npoints..(o + 1) * nlev * npoints];
-        let ps_plane = ps.map(|s| &s[o * npoints..(o + 1) * npoints]);
-        let bw_plane = barotropic_wind.map(|s| &s[o * npoints..(o + 1) * npoints]);
-        let out_plane = &mut out[o * plane_out_len..(o + 1) * plane_out_len];
-        let cnt_plane = &mut cnt[o * plane_out_len..(o + 1) * plane_out_len];
-
-        let run_tile = |t_idx: usize,
-                        s_acc_tile: &mut [f64],
-                        poison_tile: &mut [u8],
-                        local_psi: &mut [f64],
-                        local_cnt: &mut [u64]| {
-            let col_start = t_idx * stream_tile;
-            let tile_cols = (npoints - col_start).min(stream_tile);
-            s_acc_tile[..tile_cols].fill(0.0);
-            poison_tile[..tile_cols].fill(0);
-            let ps_tile = ps_plane.map(|s| &s[col_start..col_start + tile_cols]);
-            let bw_tile = bw_plane.map(|s| &s[col_start..col_start + tile_cols]);
-
-            let mut step_level = |k: usize| {
-                let p_lo = p1d.p_lo[k];
-                let p_hi = p1d.p_hi[k];
-                let at_bot = (!rev && k + 1 == nlev) || (rev && k == 0);
-                let w_row = &w_plane[k * npoints + col_start..k * npoints + col_start + tile_cols];
-                let row_off = k * n_axis;
-                let out_row = &mut local_psi[row_off..row_off + n_axis];
-                let cnt_row = &mut local_cnt[row_off..row_off + n_axis];
-
-                for lj in 0..tile_cols {
-                    let ps_j = ps_tile.map(|s| s[lj]);
-                    let bw_j = bw_tile.map_or(0.0, |s| s[lj]);
-                    let eff_hi = if is_full && at_bot {
-                        ps_j.map_or(p_hi, |p_s| p_s.max(p_hi))
-                    } else {
-                        p_hi
-                    };
-                    let col_bot = ps_j.map_or(p_hi, |p_s| p_s.min(eff_hi));
-                    let dp = (col_bot - p_lo).max(0.0);
-                    let p_mid = 0.5 * (p_lo + p_hi);
-                    let is_above = ps_j.map_or(true, |p_s| p_mid <= p_s);
-                    let j = col_start + lj;
-
-                    if poison_tile[lj] == 0 && dp > 0.0 {
-                        let v_raw = w_row[lj].to_f64();
-                        if !v_raw.is_finite() {
-                            if !skipna {
-                                poison_tile[lj] = 1;
-                            } else if is_above {
-                                continue;
-                            }
-                        } else {
-                            let v_eff = v_raw + bw_j;
-                            let s_next = s_acc_tile[lj] + v_eff * dp * inv_g;
-                            if is_above {
-                                let s_full = 0.5 * (s_acc_tile[lj] + s_next);
-                                s_acc_tile[lj] = s_next;
-                                accumulate_point_to_bins(j, s_full, hmap, out_row, cnt_row);
-                                continue;
-                            }
-                            s_acc_tile[lj] = s_next;
-                        }
-                    }
-
-                    let poisoned = poison_tile[lj] != 0;
-                    if !is_above {
-                        match below_surface {
-                            BelowSurfacePolicy::Mask => {}
-                            BelowSurfacePolicy::Clamp => {
-                                let val = if poisoned { f64::NAN } else { s_acc_tile[lj] };
-                                accumulate_point_to_bins(j, val, hmap, out_row, cnt_row);
-                            }
-                            BelowSurfacePolicy::Zero => {
-                                let val = if poisoned { f64::NAN } else { 0.0 };
-                                accumulate_point_to_bins(j, val, hmap, out_row, cnt_row);
-                            }
-                        }
-                    } else if poisoned {
-                        accumulate_point_to_bins(j, f64::NAN, hmap, out_row, cnt_row);
-                    } else {
-                        accumulate_point_to_bins(j, s_acc_tile[lj], hmap, out_row, cnt_row);
-                    }
-                }
-            };
-
-            if !rev {
-                for k in 0..nlev {
-                    step_level(k);
-                }
+    let owned_targets: Vec<f64>;
+    let targets: &[f64] = match target_pressures_pa {
+        Some(t) => t,
+        None => {
+            owned_targets = if is_full {
+                pressures.iter().map(|v| v.to_f64()).collect()
             } else {
-                for k in (0..nlev).rev() {
-                    step_level(k);
-                }
-            }
-        };
-
-        if parallel {
-            if let Some((acc_psi, acc_cnt, _, _)) = (0..tile_count)
-                .into_par_iter()
-                .with_min_len(min_tiles)
-                .fold(
-                    || {
-                        (
-                            vec![0.0_f64; plane_out_len],
-                            vec![0_u64; plane_out_len],
-                            vec![0.0_f64; stream_tile],
-                            vec![0_u8; stream_tile],
-                        )
-                    },
-                    |(mut acc_psi, mut acc_cnt, mut s_acc_t, mut poison_t), t_idx| {
-                        run_tile(
-                            t_idx,
-                            &mut s_acc_t,
-                            &mut poison_t,
-                            &mut acc_psi,
-                            &mut acc_cnt,
-                        );
-                        (acc_psi, acc_cnt, s_acc_t, poison_t)
-                    },
-                )
-                .reduce_with(|(mut p0, mut c0, s_acc, pois), (p1, c1, _, _)| {
-                    for (a, b) in p0.iter_mut().zip(p1.iter()) {
-                        *a += *b;
-                    }
-                    for (a, b) in c0.iter_mut().zip(c1.iter()) {
-                        *a += *b;
-                    }
-                    (p0, c0, s_acc, pois)
-                })
-            {
-                for (dst, src) in out_plane.iter_mut().zip(acc_psi.iter()) {
-                    *dst += *src;
-                }
-                for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
-                    *dst += *src;
-                }
-            }
-        } else {
-            let mut s_acc_t = vec![0.0_f64; stream_tile];
-            let mut poison_t = vec![0_u8; stream_tile];
-            for t_idx in 0..tile_count {
-                run_tile(t_idx, &mut s_acc_t, &mut poison_t, out_plane, cnt_plane);
-            }
+                (0..nlev)
+                    .map(|k| 0.5 * (pressures[k].to_f64() + pressures[k + 1].to_f64()))
+                    .collect()
+            };
+            &owned_targets
         }
+    };
+    let mut p_vec: Vec<f64> = pressures.iter().map(|v| v.to_f64()).collect();
+    let rev = p_vec.len() >= 2 && p_vec[p_vec.len() - 1] < p_vec[0];
+    if rev {
+        p_vec.reverse();
     }
-
-    for (dst, &c) in out.iter_mut().zip(cnt.iter()) {
-        if c == 0 {
-            *dst = f64::NAN;
-        }
-    }
-    Ok(out)
+    let mut state = StreamingMassStreamfunctionState::new_pressure_1d(
+        n_outer,
+        nlev,
+        hmap.clone(),
+        &p_vec,
+        is_full,
+        ps,
+        targets,
+        StreamDirection::TopDown,
+        below_surface,
+        skipna,
+        *constants,
+    )?;
+    state.update_pressure_1d_monolithic(wind, rev)?;
+    state.finalize_with_barotropic(barotropic_wind)
 }
 
 /// Default Earth radius constant exported for convenience.

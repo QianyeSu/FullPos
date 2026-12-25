@@ -70,17 +70,7 @@ def _prepare_msf_stream_pressure_1d(
     if is_half:
         p_out_coord = 0.5 * (p_vals[:-1] + p_vals[1:])
         return p_stream, p_out_coord, p_out_coord, is_desc
-    p_out_coord = p_vals
-    if p_stream.size >= 2:
-        edges = np.empty(p_stream.size + 1, dtype=np.float64)
-        edges[0] = max(0.0, float(p_stream[0]) - 0.5 * float(p_stream[1] - p_stream[0]))
-        edges[1:-1] = 0.5 * (p_stream[:-1] + p_stream[1:])
-        edges[-1] = float(p_stream[-1]) + 0.5 * float(p_stream[-1] - p_stream[-2])
-        p_mid_asc = 0.5 * (edges[:-1] + edges[1:])
-        default_targets = p_mid_asc[::-1] if is_desc else p_mid_asc
-    else:
-        default_targets = p_vals
-    return p_stream, p_out_coord, default_targets, is_desc
+    return p_stream, p_vals, p_vals, is_desc
 
 
 def _normalize_msf_axis(axis: str) -> str:
