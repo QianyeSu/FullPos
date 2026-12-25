@@ -800,8 +800,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         reset_vec_with(&mut self.out_p, self.ncol, f64::NAN);
         reset_vec_with(&mut self.found, self.ncol, 0);
         reset_vec_with(&mut self.found_up, self.ncol, 0);
-        let reset_state = init_freezing_t_state(self.hydro.ps(), &self.z_sfc);
-        self.t_state.copy_from_slice(&reset_state);
+        self.t_state = init_freezing_t_state(self.hydro.ps(), &self.z_sfc);
         self.consumed = false;
     }
 
