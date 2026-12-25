@@ -101,7 +101,21 @@ def test_high_ram_f320_vertical_and_column_operators_stay_monolithic() -> None:
         output_state_bytes=0,
         chunk_size="auto",
     )
-    assert vfe_auto_cols == F320_COLS or vfe_auto_cols > 0
+    assert vfe_auto_cols > 64
+
+    with resource_budget(max_mem="4 GiB"):
+        vfe_4g_cols = resolve_column_slab_size(
+            F320_COLS,
+            138,
+            4,
+            name="vfe_verderfe",
+            n_fields=3,
+            fixed_table_bytes=(138 + 137) * 8,
+            scratch_per_col_bytes=138 * 16 + 137 * 8,
+            output_state_bytes=0,
+            chunk_size="auto",
+        )
+        assert vfe_4g_cols > 64
 
 
 def test_tight_budget_env_dask_policy_and_low_ram_slab_contract(
@@ -180,6 +194,16 @@ def test_tight_budget_env_dask_policy_and_low_ram_slab_contract(
 
     monkeypatch.setenv("FULLPOS_SLAB_LEVELS", "10")
     assert plan_dynamic_batch_size(data, operator=op, hardware=hw_high) == 10
+    point_op = OperatorCostProfile(
+        name="point_test",
+        scratch_bytes_per_unit=137 * 16,
+        output_state_bytes=0,
+        optimal_min_batch=1,
+        optimal_max_batch=F320_COLS,
+        batch_axis_kind="point",
+    )
+    point_data = DataFootprint(n_units=F320_COLS, cols_per_unit=137, itemsize=4, n_active_fields=2)
+    assert plan_dynamic_batch_size(point_data, operator=point_op, hardware=hw_high) == F320_COLS
     monkeypatch.delenv("FULLPOS_SLAB_LEVELS")
 
     monkeypatch.setenv("FULLPOS_MAX_MEM_BYTES", "auto")

@@ -24,6 +24,8 @@ from ._resource_budget import (
     OperatorCostProfile,
     PlannerPolicy,
     ResourceBudget,
+    _validate_chunk_size_arg,
+    can_monolithic_auto_slab,
     coerce_planner_policy,
     resolve_slab_chunk_size,
     scoped_threads,
@@ -2199,11 +2201,23 @@ def diagnose_sim_ref_max(
     with scoped_threads(eff_threads):
         if refl_raw.ndim >= 2:
             slab_ax = 0 if ax > 0 else 1
-            # When ax == 0, slicing along axis 1 produces non-contiguous views that force
-            # full-3D copies; run the direct L2-tiled Rust kernel under chunk_size="auto".
-            if isinstance(chunk_size, int) or (slab_ax == 0 and chunk_size == "auto"):
-                n_units = int(refl_raw.shape[slab_ax])
-                if n_units > 1:
+            n_units = int(refl_raw.shape[slab_ax])
+            if n_units > 1:
+                can_mono = (
+                    slab_ax > 0
+                    and can_monolithic_auto_slab(
+                        refl_raw,
+                        geo_raw,
+                        nfield=n_units,
+                        work_dtype=work_dtype,
+                        chunk_size=chunk_size,
+                        work_mult=3,
+                        extra_bytes=int(orog_raw.nbytes) if orog_raw is not None else 0,
+                        budget=budget,
+                        policy=eff_policy,
+                    )
+                )
+                if not can_mono:
                     cols_per_unit = max(1, math.prod(s for i, s in enumerate(refl_raw.shape) if i != slab_ax))
                     op = OperatorCostProfile(
                         name="diagnose_sim_ref_max",
@@ -2244,6 +2258,10 @@ def diagnose_sim_ref_max(
                                 refl_raw[slc_t], geo_raw[slc_t], o_sub, ax
                             )
                         return out
+            else:
+                _validate_chunk_size_arg(chunk_size, 1)
+        else:
+            _validate_chunk_size_arg(chunk_size, 1)
         return _run_kernel(refl_raw, geo_raw, orog_raw, ax)
 
 
@@ -2424,10 +2442,21 @@ def diagnose_simulated_reflectivity(
                 config=cfg_dict,
             )
 
-        if (
-            chunk_size == "auto"
-            and budget is None
-            and all(a is None or a.shape == t_arr.shape for a in inputs)
+        active_inputs = [a for a in inputs if a is not None]
+        work_dtype = (
+            np.dtype(np.float32)
+            if np.dtype(t_arr.dtype) == np.float32
+            else np.dtype(np.float64)
+        )
+        nfield = int(t_arr.shape[0]) if t_arr.ndim >= 2 else 1
+        if all(a.shape == t_arr.shape for a in active_inputs) and can_monolithic_auto_slab(
+            *active_inputs,
+            nfield=nfield,
+            work_dtype=work_dtype,
+            chunk_size=chunk_size,
+            work_mult=len(out_keys),
+            budget=budget,
+            policy=policy,
         ):
             with scoped_threads(eff_threads):
                 raw = _run_refl(inputs)

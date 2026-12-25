@@ -38,7 +38,8 @@ from ._grid_utils import (
 )
 from ._resource_budget import (
     OperatorCostProfile,
-    get_active_resource_budget,
+    _validate_chunk_size_arg,
+    can_monolithic_auto_slab,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -257,7 +258,20 @@ def _resolve_schmidt_chunk_size(
     already_contiguous: bool = False,
 ) -> int:
     eff_n = max(1, int(nfields))
-    resolved = resolve_slab_chunk_size(
+    if nfields <= 1:
+        _validate_chunk_size_arg(chunk_size, 1)
+        return 1
+    est_bytes = eff_n * max(1, int(ncol)) * max(1, int(itemsize)) * max(1, int(n_active_fields))
+    if storage_chunk_levels is None and can_monolithic_auto_slab(
+        nfield=eff_n,
+        chunk_size=chunk_size,
+        work_mult=3,
+        extra_bytes=max(0, int(operator.fixed_table_bytes)),
+        inputs_contiguous=already_contiguous,
+        est_input_bytes=est_bytes,
+    ):
+        return eff_n
+    return resolve_slab_chunk_size(
         eff_n,
         max(1, int(ncol)),
         max(1, int(itemsize)),
@@ -266,20 +280,6 @@ def _resolve_schmidt_chunk_size(
         operator=operator,
         storage_chunk_levels=storage_chunk_levels,
     )
-    if nfields <= 1:
-        return 1
-    if (
-        chunk_size == "auto"
-        and already_contiguous
-        and get_active_resource_budget() is None
-        and not (
-            os.environ.get("FULLPOS_SLAB_LEVELS")
-            or os.environ.get("FULLPOS_SLAB_TARGET_BYTES")
-            or os.environ.get("FULLPOS_MIN_CHUNK_BYTES")
-        )
-    ):
-        return eff_n
-    return resolved
 
 
 def _resolve_view_chunk_size(

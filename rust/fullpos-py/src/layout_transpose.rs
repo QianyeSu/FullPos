@@ -16,7 +16,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::detach_scoped;
-use crate::ffi::{into_c_pyarray2, into_pyarray_dyn, normalize_axis};
+use crate::ffi::{all_bool_bytes_canonical, into_c_pyarray2, into_pyarray_dyn, normalize_axis};
 
 const STITCH_PAR_BYTES: usize = 262_144;
 
@@ -121,6 +121,15 @@ fn vec_u32_to_py2<'py>(
     }
 }
 
+#[inline]
+fn sanitize_bool_vec(mut v: Vec<u8>) -> Vec<bool> {
+    for b in &mut v {
+        *b = u8::from(*b != 0);
+    }
+    // SAFETY: `u8` and `bool` have size/align 1 and every byte was normalized to `0` or `1`.
+    unsafe { recast_vec::<u8, bool>(v) }
+}
+
 fn vec_u8_to_py2<'py>(
     py: Python<'py>,
     v: Vec<u8>,
@@ -129,11 +138,7 @@ fn vec_u8_to_py2<'py>(
     cols: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     match kind {
-        DTypeKind::Bool => {
-            // SAFETY: `u8` and `bool` have size/align 1 and NumPy bool bytes hold valid 0/1 values.
-            let casted = unsafe { recast_vec::<u8, bool>(v) };
-            into_c_pyarray2(py, casted, rows, cols)
-        }
+        DTypeKind::Bool => into_c_pyarray2(py, sanitize_bool_vec(v), rows, cols),
         DTypeKind::U8 => into_c_pyarray2(py, v, rows, cols),
         _ => unreachable!(),
     }
@@ -168,11 +173,7 @@ fn vec_u8_to_pydyn<'py>(
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyAny>> {
     match kind {
-        DTypeKind::Bool => {
-            // SAFETY: `u8` and `bool` have size/align 1 and NumPy bool bytes hold valid 0/1 values.
-            let casted = unsafe { recast_vec::<u8, bool>(v) };
-            into_pyarray_dyn(py, casted, shape)
-        }
+        DTypeKind::Bool => into_pyarray_dyn(py, sanitize_bool_vec(v), shape),
         DTypeKind::U8 => into_pyarray_dyn(py, v, shape),
         _ => unreachable!(),
     }
@@ -338,7 +339,7 @@ fn pack_vertical_to_2d<'py>(
             ColumnLayout::LevCol => ax == 0,
             ColumnLayout::ColLev => ax == ndim - 1,
         };
-        if is_zero_copy {
+        if is_zero_copy && (src_kind != DTypeKind::Bool || all_bool_bytes_canonical(arr)) {
             let view = arr.call_method1("reshape", ((rows, cols),))?;
             view.call_method1("setflags", (false,))?;
             return Ok(view.unbind());
@@ -437,7 +438,7 @@ fn unpack_2d_to_vertical<'py>(
             ColumnLayout::LevCol => ax == 0,
             ColumnLayout::ColLev => ax == spatial_shape.len(),
         };
-        if is_zero_copy {
+        if is_zero_copy && (kind != DTypeKind::Bool || all_bool_bytes_canonical(arr_2d)) {
             let shape_tup = PyTuple::new(py, &out_shape)?;
             return Ok(arr_2d.call_method1("reshape", (shape_tup,))?.unbind());
         }

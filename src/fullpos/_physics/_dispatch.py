@@ -560,17 +560,10 @@ def run_pointwise_slabbed(
                 out_single: np.ndarray | None = None
                 out_multi: tuple[np.ndarray, ...] | None = None
                 for selection in selections:
+                    target = tuple(selection.get(str(d), slice(None)) for d in template.dims)
                     sel_arrays = [
-                        None
-                        if item is None
-                        else _extract_eager_array(
-                            slice_aligned(item, selection)
-                            if is_dataarray(item)
-                            else item[
-                                tuple(selection.get(str(d), slice(None)) for d in template.dims)
-                            ]
-                        )
-                        for item in all_inputs
+                        None if arr is None else arr[target]
+                        for arr in eager_arrays
                     ]
                     block_res = _execute_slabbed_arrays(
                         sel_arrays,
