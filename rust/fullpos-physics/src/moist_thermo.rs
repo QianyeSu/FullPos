@@ -1094,6 +1094,33 @@ pub(crate) fn satur_qsat_with_moist_opt<C: ThermoConstSource>(
     }
 }
 
+/// Compute liquid-only WMO saturation specific humidity `q_sat,l(p, T)` (`FOEEWMO` / `LDWMORH`)
+/// using liquid Tetens constants resolved from `tc` and optional `mc_opt`.
+#[inline(always)]
+pub(crate) fn satur_liquid_qsat_with_moist_opt<C: ThermoConstSource>(
+    t: f64,
+    p: f64,
+    tc: C,
+    mc_opt: Option<&MoistThermoConstants>,
+) -> f64 {
+    let (r3les, r4les) = resolve_liquid_tetens(tc, mc_opt);
+    let r2es = resolve_liquid_r2es(tc, mc_opt);
+    let zqmax = mc_opt.map_or(ZQMAX, |m| m.zqmax);
+    if !t.is_finite() || !p.is_finite() || p <= 0.0 || t <= r4les {
+        return f64::NAN;
+    }
+    let zew = r2es * fast_exp_f64(r3les * (t - tc.t_ref()) / (t - r4les));
+    if !zew.is_finite() {
+        return f64::NAN;
+    }
+    let zqs = clamp_max_nan(zew / p, zqmax);
+    let qs = zqs / (1.0 - tc.retv() * zqs);
+    if !qs.is_finite() || qs <= 0.0 {
+        return f64::NAN;
+    }
+    qs
+}
+
 /// Compute saturation specific humidity `q_sat(p, T)` [kg kg-1] following OpenIFS CY49R1 `satur.F90`.
 #[inline]
 pub fn satur_point(

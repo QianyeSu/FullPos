@@ -541,11 +541,11 @@ memory via ``StreamingSeaFogAccumulator`` and evaluates four coupled layers:
 2. **Boundary-layer fog/stratus geometry & LWP** (from ``0`` up to
    ``fog_top_max_z_m = 2000.0 m``): ``fog_base_z_m``, ``fog_top_z_m``,
    ``fog_depth_m``, and ``fog_lwp_kg_m2``.
-3. **Surface moisture coupling** (CY49R1 ``SATUR``): ``rh_sfc`` and dewpoint
-   depression ``t_td_sfc_k``.
+3. **Surface moisture coupling** (WMO liquid-water saturation ``FOEEWMO`` / ``LDWMORH``):
+   ``rh_sfc`` and dewpoint depression ``t_td_sfc_k``.
 4. **Air-sea thermal contrast & regime classification**:
-   ``t_sfc_minus_sst_k`` (``T_sfc - SST``, ``NaN`` if ``sst`` is omitted) and
-   ``sea_fog_regime`` (``uint8``, ``SEA_FOG_REGIME_CODES``):
+   ``t_sfc_minus_sst_k`` (``T_sfc - SST``, ``NaN`` if ``sst`` is omitted or
+   ``NaN``) and ``sea_fog_regime`` (``uint8``, ``SEA_FOG_REGIME_CODES``):
 
    * ``0`` (``"none"``): no fog or mist/haze.
    * ``1`` (``"mist_haze"``): ``vis_all_sfc < mist_vis_m`` (default ``10,000 m``)
@@ -553,7 +553,7 @@ memory via ``StreamingSeaFogAccumulator`` and evaluates four coupled layers:
    * ``2`` (``"advection_cooling_sea_fog"``): surface fog (``vis_all_sfc <
      fog_vis_m``, default ``1000 m``, with cloud condensate or moist surface
      coupling) and ``T_sfc - SST >= fog_sst_inversion_k`` (default ``0.0 K``),
-     or when ``sst`` is not provided.
+     or when ``sst`` is omitted or ``NaN``.
    * ``3`` (``"steam_evaporation_sea_fog"``): surface fog with cold air over
      warmer water (``T_sfc - SST < fog_sst_inversion_k``).
    * ``4`` (``"lifted_marine_stratus"``): no surface fog, but an elevated low

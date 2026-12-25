@@ -26,7 +26,7 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
-use fullpos_core::{split_col_tiles, ColTileMut};
+use fullpos_core::{clamp_max_nan, clamp_nan, split_col_tiles, ColTileMut};
 use rayon::prelude::*;
 
 use crate::execution::adaptive_tile_plan;
@@ -114,6 +114,7 @@ const DEFAULT_SSALT_TACTIC_LIM1: f64 = 0.01;
 const DEFAULT_SSALT_TACTIC_LIM2: f64 = 1.0;
 const DEFAULT_SSALT_TACTIC_LIM3: f64 = 10.0;
 const DEFAULT_SSALT_TACTIC_LIM4: f64 = 100.0;
+const DEFAULT_SSALT_TACTIC_RH_MAX: f64 = 1.0;
 
 // CY50R1 TACTIC dust constants (`su_aerp.F90`, `su_aerw.F90`, `aer_dust_tactic.F90`, `NDDUST = 2`).
 const DEFAULT_DUST_TACTIC_RCOEFDUST: f64 = 1.0;
@@ -603,6 +604,8 @@ pub struct AerosolConstants {
     pub ssalt_tactic_lim3: f64,
     /// TACTIC sea-salt bin 3 upper dry diameter limit \[um\] (`100.0`).
     pub ssalt_tactic_lim4: f64,
+    /// Maximum fractional relative humidity cap for TACTIC sea-salt hygroscopic growth \[1\] (`1.0`).
+    pub ssalt_tactic_rh_max: f64,
     /// TACTIC dust sandblasting tuning multiplier (`su_aerw.F90::RCOEFDUST`, `1.0`).
     pub dust_tactic_rcoefdust: f64,
     /// TACTIC dust particle density [kg m-3] (`su_aerp.F90::RRHO_DD`, `2600.0`).
@@ -696,6 +699,7 @@ const DEFAULT_AEROSOL_CONSTANTS: AerosolConstants = AerosolConstants {
     ssalt_tactic_lim2: DEFAULT_SSALT_TACTIC_LIM2,
     ssalt_tactic_lim3: DEFAULT_SSALT_TACTIC_LIM3,
     ssalt_tactic_lim4: DEFAULT_SSALT_TACTIC_LIM4,
+    ssalt_tactic_rh_max: DEFAULT_SSALT_TACTIC_RH_MAX,
     dust_tactic_rcoefdust: DEFAULT_DUST_TACTIC_RCOEFDUST,
     dust_tactic_rho: DEFAULT_DUST_TACTIC_RHO,
     dust_tactic_z0sal: DEFAULT_DUST_TACTIC_Z0SAL,
@@ -816,6 +820,15 @@ impl AerosolConstants {
                 "AerosolConstants.ssalt_tactic_lim1..lim4 must be non-decreasing".to_string(),
             ));
         }
+        if !self.ssalt_tactic_rh_max.is_finite()
+            || self.ssalt_tactic_rh_max <= 0.0
+            || self.ssalt_tactic_rh_max > 1.0
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.ssalt_tactic_rh_max must be finite and in (0.0, 1.0], got {}",
+                self.ssalt_tactic_rh_max
+            )));
+        }
         if !self.dust_tactic_sigmas_kok.is_finite() || self.dust_tactic_sigmas_kok <= 1.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "AerosolConstants.dust_tactic_sigmas_kok must be finite and > 1.0, got {}",
@@ -855,15 +868,9 @@ impl AerosolConstants {
                 self.om_hydrophobic_rh_idx
             )));
         }
-        if !self.lidar_rlidelt.is_finite()
-            || self.lidar_rlidelt < 0.0
-            || self.lidar_rlidelt >= 6.0 / 7.0
-        {
-            return Err(FullposError::InvalidArgument(format!(
-                "AerosolConstants.lidar_rlidelt must be finite and in [0.0, 6/7), got {}",
-                self.lidar_rlidelt
-            )));
-        }
+        let _ = tactic_feff_denom_checked(self.dust_tactic_z0sal)?;
+        let _ =
+            rayleigh_532_sigma_checked(self.lidar_wl_532_m, self.lidar_rlidelt, self.lidar_rlins)?;
         for (i, &w) in self.dust_bin_weights.iter().enumerate() {
             if !w.is_finite() || w < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -1683,7 +1690,7 @@ fn open_ocean_fraction(lsm: f64, lake_cover: f64, sea_ice: f64, lake_threshold: 
     } else {
         (1.0 - lsm - lake_cover).max(0.0)
     };
-    let zfroc = zocea * (1.0 - sea_ice);
+    let zfroc = zocea * (1.0 - clamp_nan(sea_ice, 0.0, 1.0));
     (zocea, zfroc)
 }
 
@@ -1694,6 +1701,7 @@ struct SeaSaltTacticPrepared {
     d_cm3: [f64; 3],
     mass_fac: [f64; 3],
     c3: f64,
+    rh_max: f64,
 }
 
 impl SeaSaltTacticPrepared {
@@ -1728,6 +1736,7 @@ impl SeaSaltTacticPrepared {
             d_cm3,
             mass_fac,
             c3: c.ssalt_tactic_c3,
+            rh_max: c.ssalt_tactic_rh_max,
         }
     }
 }
@@ -1745,6 +1754,7 @@ fn eval_sea_salt_tactic_point(
     if !rh.is_finite() || rh < 0.0 {
         return [f64::NAN; 3];
     }
+    let rh_eff = rh.min(prep.rh_max);
     let w = wind10.max(0.0);
     let zcoefsst = if ldsst {
         let ztsc = sst - 273.15;
@@ -1754,14 +1764,14 @@ fn eval_sea_salt_tactic_point(
         1.0
     };
     let zssc3 = prep.c3 * (1.0 + 0.004 * (298.15 - sst));
-    let log10_rh = if rh == 0.0 { 0.0 } else { rh.log10() };
+    let log10_rh = if rh_eff == 0.0 { 0.0 } else { rh_eff.log10() };
     let w3 = w * w * w;
     let w_sqrt = w.sqrt();
     let w35 = w3 * w_sqrt;
     let out_scale = zfroc * zcoefsst;
     let mut out = [0.0; 3];
     for i in 0..3 {
-        let zraym = if rh == 0.0 {
+        let zraym = if rh_eff == 0.0 {
             prep.rmmd[i]
         } else {
             let denom = zssc3 * prep.d_cm_c4[i] - log10_rh;
@@ -2082,7 +2092,7 @@ impl DustTacticTables {
             }
         }
 
-        let feff_denom = (0.35 * (0.001 / ac.dust_tactic_z0sal).powf(0.8)).ln();
+        let feff_denom = tactic_feff_denom_checked(ac.dust_tactic_z0sal).unwrap_or(f64::NAN);
         Self {
             base_ustarts,
             zsrel,
@@ -2090,6 +2100,17 @@ impl DustTacticTables {
             feff_denom,
         }
     }
+}
+
+#[inline]
+fn tactic_feff_denom_checked(z0sal: f64) -> Result<f64> {
+    let denom = (0.35 * (0.001 / z0sal).powf(0.8)).ln();
+    if !denom.is_finite() || denom.abs() <= 1.0e-12 {
+        return Err(FullposError::InvalidArgument(format!(
+            "AerosolConstants.dust_tactic_z0sal ({z0sal}) yields invalid TACTIC Marticorena denominator ({denom})"
+        )));
+    }
+    Ok(denom)
 }
 
 static DEFAULT_DUST_TACTIC_TABLES: OnceLock<Box<DustTacticTables>> = OnceLock::new();
@@ -2256,6 +2277,9 @@ fn eval_dust_tactic_point(
 
     let ftex = classify_tactic_soil_textures(zclay, zsand);
     let zfeff = 1.0 - ((z0m.min(0.5e-4) / ac.dust_tactic_z0sal).ln() / tables.feff_denom);
+    if !zfeff.is_finite() || zfeff == 0.0 {
+        return [f64::NAN; 3];
+    }
     let zswetn = ((soil_moisture - ac.dust_tactic_rwpwp)
         / (ac.dust_tactic_rwsat - ac.dust_tactic_rwpwp))
         .clamp(0.001, 1.0);
@@ -2606,8 +2630,17 @@ fn eval_optics_550_cell<C: ThermoConstSource, A: AerosolConstSource>(
         &mut sum_asy,
     );
 
-    let (aod, ssa, asy) = if sum_tau > 0.0 && sum_omg > 0.0 {
-        (sum_tau, sum_omg / sum_tau, sum_asy / sum_omg)
+    if !sum_tau.is_finite() || !sum_omg.is_finite() || !sum_asy.is_finite() {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
+    let (aod, ssa, asy) = if sum_tau > 0.0 {
+        let ssa = sum_omg / sum_tau;
+        let asy = if sum_omg > 0.0 {
+            sum_asy / sum_omg
+        } else {
+            0.0
+        };
+        (sum_tau, ssa, asy)
     } else {
         (0.0, 0.0, 0.0)
     };
@@ -2838,16 +2871,32 @@ pub fn diagnose_aerosol_optics_550nm_batch<T: FullposFloat>(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn rayleigh_532_sigma_cm2<A: AerosolConstSource>(ac: A) -> f64 {
-    let wl_cm = ac.lidar_wl_532_cm();
-    let wl_um = ac.lidar_wl_532_um();
-    let rlidelt = ac.lidar_rlidelt();
-    let zwl2cm = wl_cm * wl_cm;
-    let zwl4cm = zwl2cm * zwl2cm;
+fn rayleigh_532_sigma_checked(wl_m: f64, rlidelt: f64, rlins: f64) -> Result<f64> {
+    if !rlidelt.is_finite() || rlidelt < 0.0 || (6.0 - 7.0 * rlidelt) <= 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "AerosolConstants.lidar_rlidelt must be finite and in [0.0, 6/7), got {rlidelt}"
+        )));
+    }
+    let wl_um = wl_m * 1.0e6;
+    let wl_cm = wl_m * 1.0e2;
     let zwn = 1.0 / wl_um;
     let zwn2 = zwn * zwn;
     let za1 = 130.0 - zwn2;
     let za2 = 38.9 - zwn2;
+    let zwl4cm = (wl_cm * wl_cm) * (wl_cm * wl_cm);
+    if !wl_um.is_finite()
+        || !zwn2.is_finite()
+        || !za1.is_finite()
+        || za1.abs() <= 1.0e-12
+        || !za2.is_finite()
+        || za2.abs() <= 1.0e-12
+        || !zwl4cm.is_finite()
+        || zwl4cm <= 0.0
+    {
+        return Err(FullposError::InvalidArgument(format!(
+            "AerosolConstants.lidar_wl_532_m ({wl_m}) yields invalid Rayleigh scattering denominator"
+        )));
+    }
     let za3 = 2_406_030.0 / za1;
     let za4 = 15_997.0 / za2;
     let zan = 1.0 + (8342.13 + za3 + za4) * 1.0e-8;
@@ -2855,8 +2904,20 @@ fn rayleigh_532_sigma_cm2<A: AerosolConstSource>(ac: A) -> f64 {
     let nr_ratio = (zan2 - 1.0) / (zan2 + 2.0);
     let zaa = (24.0 * (RPI * RPI * RPI)) * (nr_ratio * nr_ratio) * (6.0 + 3.0 * rlidelt)
         / (6.0 - 7.0 * rlidelt);
-    let rlins = ac.lidar_rlins();
-    zaa / (zwl4cm * rlins * rlins)
+    let sigma = zaa / (zwl4cm * rlins * rlins);
+    if !sigma.is_finite() || sigma <= 0.0 {
+        return Err(FullposError::InvalidArgument(
+            "AerosolConstants Rayleigh lidar constants yield invalid scattering cross-section"
+                .to_string(),
+        ));
+    }
+    Ok(sigma)
+}
+
+#[inline]
+fn rayleigh_532_sigma_cm2<A: AerosolConstSource>(ac: A) -> f64 {
+    rayleigh_532_sigma_checked(ac.lidar_wl_532_m(), ac.lidar_rlidelt(), ac.lidar_rlins())
+        .unwrap_or(f64::NAN)
 }
 
 #[inline(always)]
@@ -2875,6 +2936,19 @@ fn accum_532_term(
     let zlidrat = if rali != 0.0 { 1.0 / rali } else { 0.0 };
     *sum_od += od;
     *sum_bsc += od * zlidrat;
+}
+
+#[inline(always)]
+fn eval_lidar_attenuated(
+    path_tau: &mut f64,
+    two_way_tau: f64,
+    bsc_total: f64,
+    max_two_way_tau: f64,
+    rlicls: f64,
+) -> f64 {
+    *path_tau += two_way_tau;
+    let clamped = clamp_max_nan(*path_tau, max_two_way_tau);
+    rlicls * bsc_total * fast_exp_f64(-clamped)
 }
 
 #[inline(always)]
@@ -3074,12 +3148,14 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
             let start = tile.backscatter_mol.col_start();
             let width = tile.backscatter_mol.width();
             let mut path_top = [0.0_f64; STREAM_TILE_COLS];
+            let mut tile_two_way_tau = vec![0.0_f64; nlev * width];
+            let mut tile_bsc_total = vec![0.0_f64; nlev * width];
             for k in 0..nlev {
                 let row = k * ncol;
+                let tile_row = k * width;
                 let r_mol = tile.backscatter_mol.level_mut(k);
                 let r_aer = tile.backscatter_aer.level_mut(k);
                 let r_sat = tile.attenuated_satellite.level_mut(k);
-                let r_sfc = tile.attenuated_surface.level_mut(k);
                 for lj in 0..width {
                     let idx = row + start + lj;
                     let mmr = read_species_at(&species, idx);
@@ -3096,39 +3172,36 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                         mol_bsc_fac,
                         ac,
                     );
-                    path_top[lj] += two_way_tau;
-                    let clamped_top = if path_top[lj] > max_two_way_tau {
-                        max_two_way_tau
-                    } else {
-                        path_top[lj]
-                    };
-                    let tr_top = fast_exp_f64(-clamped_top);
-                    let sat = rlicls * (bsc_aer + bsc_mol) * tr_top;
+                    let bsc_total = bsc_aer + bsc_mol;
+                    let sat = eval_lidar_attenuated(
+                        &mut path_top[lj],
+                        two_way_tau,
+                        bsc_total,
+                        max_two_way_tau,
+                        rlicls,
+                    );
                     r_mol[lj] = T::from_f64(bsc_mol);
                     r_aer[lj] = T::from_f64(bsc_aer);
                     r_sat[lj] = T::from_f64(sat);
-                    // Temporarily stage per-layer two-way optical depth for bottom-up pass.
-                    r_sfc[lj] = T::from_f64(two_way_tau);
+                    tile_two_way_tau[tile_row + lj] = two_way_tau;
+                    tile_bsc_total[tile_row + lj] = bsc_total;
                 }
             }
 
             let mut path_sfc = [0.0_f64; STREAM_TILE_COLS];
             for k in (0..nlev).rev() {
-                let r_mol = tile.backscatter_mol.level(k);
-                let r_aer = tile.backscatter_aer.level(k);
+                let tile_row = k * width;
                 let r_sfc = tile.attenuated_surface.level_mut(k);
                 for lj in 0..width {
-                    let two_way_tau = r_sfc[lj].to_f64();
-                    let bsc_aer = r_aer[lj].to_f64();
-                    let bsc_mol = r_mol[lj].to_f64();
-                    path_sfc[lj] += two_way_tau;
-                    let clamped_sfc = if path_sfc[lj] > max_two_way_tau {
-                        max_two_way_tau
-                    } else {
-                        path_sfc[lj]
-                    };
-                    let tr_sfc = fast_exp_f64(-clamped_sfc);
-                    let sfc = rlicls * (bsc_aer + bsc_mol) * tr_sfc;
+                    let two_way_tau = tile_two_way_tau[tile_row + lj];
+                    let bsc_total = tile_bsc_total[tile_row + lj];
+                    let sfc = eval_lidar_attenuated(
+                        &mut path_sfc[lj],
+                        two_way_tau,
+                        bsc_total,
+                        max_two_way_tau,
+                        rlicls,
+                    );
                     r_sfc[lj] = T::from_f64(sfc);
                 }
             }

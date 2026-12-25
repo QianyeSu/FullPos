@@ -349,6 +349,7 @@ define_aerosol_constants_bindings!(
     ssalt_tactic_lim2,
     ssalt_tactic_lim3,
     ssalt_tactic_lim4,
+    ssalt_tactic_rh_max,
     dust_tactic_rcoefdust,
     dust_tactic_rho,
     dust_tactic_z0sal,

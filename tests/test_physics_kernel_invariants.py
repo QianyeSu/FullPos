@@ -137,7 +137,7 @@ def test_cuancape2_column_independence_with_low_p_and_high_njkt1() -> None:
     reason="compiled fullpos._fullpos_rs sea-fog bindings not available",
 )
 def test_sea_fog_lwp_trapezoidal_no_dp_and_surface_nan_propagation() -> None:
-    """#400: DpSlice::None uses trapezoidal integration and propagates lowest-level non-finite inputs."""
+    """#400/#420: DpSlice::None integrates [0, z_sfc] + trapezoidal layers and propagates lowest-level NaNs."""
     z_m = np.array([2500.0, 400.0, 200.0, 50.0], dtype=np.float64)
     geom = z_m[:, None] * _RG
     p = np.array([75_000.0, 96_500.0, 99_000.0, 100_800.0], dtype=np.float64)[:, None]
@@ -147,11 +147,13 @@ def test_sea_fog_lwp_trapezoidal_no_dp_and_surface_nan_propagation() -> None:
     zeros = np.zeros((4, 1), dtype=np.float64)
     cc = np.array([0.0, 0.8, 0.9, 0.95], dtype=np.float64)[:, None]
 
-    # Exact trapezoidal integral across levels inside fog_top_max_z_m (= 2000 m): k = 3, 2, 1.
+    # Exact LWP across [0, z_sfc] + trapezoidal layers inside fog_top_max_z_m (= 2000 m): k = 3, 2, 1.
     rho = p[:, 0] / (_RD * t[:, 0])
     lwc = ql[:, 0] * rho
-    expected_lwp = 0.5 * (lwc[3] + lwc[2]) * (z_m[2] - z_m[3]) + 0.5 * (lwc[2] + lwc[1]) * (
-        z_m[1] - z_m[2]
+    expected_lwp = (
+        lwc[3] * z_m[3]
+        + 0.5 * (lwc[3] + lwc[2]) * (z_m[2] - z_m[3])
+        + 0.5 * (lwc[2] + lwc[1]) * (z_m[1] - z_m[2])
     )
 
     mono = fp_physics.diagnose_sea_fog(

@@ -1593,3 +1593,194 @@ fn aerosol_legacy_tactic_lidar_and_bc_constants_validation_and_sensitivity() {
         );
     }
 }
+
+#[test]
+fn tactic_rh_max_sea_ice_bounds_pure_absorption_and_lidar_f32() {
+    let def = AerosolConstants::default();
+    assert_eq!(def.ssalt_tactic_rh_max, 1.0);
+    for bad_rh in [0.0, -0.1, 1.05, f64::NAN, f64::INFINITY] {
+        assert!(AerosolConstants {
+            ssalt_tactic_rh_max: bad_rh,
+            ..def
+        }
+        .validate()
+        .is_err());
+    }
+
+    // 1. TACTIC sea-salt at saturated/supersaturated RH >= 1.000001
+    for scheme in [SeaSaltScheme::Tactic, SeaSaltScheme::TacticNoSst] {
+        let ss_sat = diagnose_sea_salt_emission_batch(
+            &[10.0, 10.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[285.0, 285.0],
+            &[1.000001, 1.05],
+            scheme,
+        )
+        .unwrap();
+        assert!(ss_sat.iter().all(|&v| v.is_finite() && v > 0.0));
+
+        // Custom ssalt_tactic_rh_max = 0.98 caps rh=1.02 identically to rh=0.98
+        let ac_cap = AerosolConstants {
+            ssalt_tactic_rh_max: 0.98,
+            ..def
+        };
+        let ss_cap = diagnose_sea_salt_emission_batch_with_constants(
+            &[10.0, 10.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[285.0, 285.0],
+            &[0.98, 1.02],
+            scheme,
+            None,
+            Some(&ac_cap),
+        )
+        .unwrap();
+        for bin in 0..3 {
+            assert_eq!(ss_cap[bin * 2], ss_cap[bin * 2 + 1]);
+        }
+
+        // Negative or NaN RH still returns NaN
+        let ss_bad = diagnose_sea_salt_emission_batch(
+            &[10.0, 10.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[285.0, 285.0],
+            &[-0.01, f64::NAN],
+            scheme,
+        )
+        .unwrap();
+        assert!(ss_bad.iter().all(|v| v.is_nan()));
+    }
+
+    // 2. sea_ice > 1.0 and < 0.0 clamped safely across all 5 sea-salt schemes
+    for scheme in [
+        SeaSaltScheme::Gong,
+        SeaSaltScheme::Grythe2014,
+        SeaSaltScheme::Albert2016,
+        SeaSaltScheme::Tactic,
+        SeaSaltScheme::TacticNoSst,
+    ] {
+        let ss_ice = diagnose_sea_salt_emission_batch(
+            &[12.0, 12.0, 12.0],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[1.05, -0.05, 0.0],
+            &[290.0, 290.0, 290.0],
+            &[0.8, 0.8, 0.8],
+            scheme,
+        )
+        .unwrap();
+        for bin in 0..3 {
+            assert_eq!(ss_ice[bin * 3], 0.0, "{scheme:?} sea_ice=1.05 must be 0");
+            assert_eq!(
+                ss_ice[bin * 3 + 1],
+                ss_ice[bin * 3 + 2],
+                "{scheme:?} sea_ice=-0.05 must match 0.0"
+            );
+        }
+    }
+
+    // 3. Pure absorption 550 nm optics (sum_tau > 0, sum_omg == 0)
+    let ac_abs = AerosolConstants {
+        opt_scale_ss: 0.0,
+        opt_scale_dd: 0.0,
+        opt_scale_om: 0.0,
+        opt_scale_su: 0.0,
+        omg_550_bc: 0.0,
+        ..def
+    };
+    let cols = make_uniform_species(1, 1.0e-6);
+    let opt_abs = diagnose_aerosol_optics_550nm_batch_with_constants(
+        &[90_000.0],
+        &[5_000.0],
+        &[285.0],
+        &[0.005],
+        as_species_slices(&cols),
+        1,
+        1,
+        true,
+        None,
+        None,
+        Some(&ac_abs),
+    )
+    .unwrap();
+    assert!(opt_abs.aod_550[0] > 0.0);
+    assert!(opt_abs.extinction_m1[0] > 0.0);
+    assert_eq!(opt_abs.ssa_550[0], 0.0);
+    assert_eq!(opt_abs.asymmetry_550[0], 0.0);
+
+    // 4. Denominator guards for dust_tactic_z0sal & lidar_wl_532_m Rayleigh denominators
+    let z0sal_singular = 0.001_f64 * 0.35_f64.powf(1.25);
+    assert!(AerosolConstants {
+        dust_tactic_z0sal: z0sal_singular,
+        ..def
+    }
+    .validate()
+    .is_err());
+    let wl_sing1 = 1.0e-6 / 130.0_f64.sqrt();
+    let wl_sing2 = 1.0e-6 / 38.9_f64.sqrt();
+    assert!(AerosolConstants {
+        lidar_wl_532_m: wl_sing1,
+        ..def
+    }
+    .validate()
+    .is_err());
+    assert!(AerosolConstants {
+        lidar_wl_532_m: wl_sing2,
+        ..def
+    }
+    .validate()
+    .is_err());
+
+    // 5. Lidar532 f32 precision check against f64 (two_way_tau accumulated in f64)
+    let nlev = 30usize;
+    let p_f64 = vec![85_000.0_f64; nlev];
+    let dp_f64 = vec![2_000.0_f64; nlev];
+    let dz_f64 = vec![200.0_f64; nlev];
+    let t_f64 = vec![285.0_f64; nlev];
+    let rh_f64 = vec![0.75_f64; nlev];
+    let cols_lid64 = make_uniform_species(nlev, 5.0e-8);
+    let lid64 = diagnose_aerosol_lidar_532nm_batch(
+        &p_f64,
+        &dp_f64,
+        &dz_f64,
+        &t_f64,
+        as_species_slices(&cols_lid64),
+        &rh_f64,
+        nlev,
+        1,
+        true,
+    )
+    .unwrap();
+    let cols_lid32 = to_f32_cols(&cols_lid64);
+    let to32 = |v: &[f64]| -> Vec<f32> { v.iter().map(|&x| x as f32).collect() };
+    let lid32 = diagnose_aerosol_lidar_532nm_batch(
+        &to32(&p_f64),
+        &to32(&dp_f64),
+        &to32(&dz_f64),
+        &to32(&t_f64),
+        as_species_slices_f32(&cols_lid32),
+        &to32(&rh_f64),
+        nlev,
+        1,
+        true,
+    )
+    .unwrap();
+    for k in 0..nlev {
+        // Uniform column is symmetric top-down vs bottom-up!
+        let sym_diff =
+            (lid32.attenuated_surface[k] - lid32.attenuated_satellite[nlev - 1 - k]).abs();
+        assert!(
+            sym_diff <= 1.0e-12,
+            "f32 asymmetry drift at k={k}: {sym_diff}"
+        );
+        assert!(
+            (lid32.attenuated_surface[k] as f64 - lid64.attenuated_surface[k]).abs()
+                <= 1.0e-6 * lid64.attenuated_surface[k].abs() + 1.0e-12
+        );
+    }
+}

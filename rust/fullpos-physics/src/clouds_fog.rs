@@ -35,7 +35,8 @@ use rayon::prelude::*;
 use crate::aerosol::AerosolExtinctionModel;
 use crate::execution::adaptive_tile_plan;
 use crate::moist_thermo::{
-    resolve_liquid_r2es, resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants,
+    resolve_liquid_r2es, resolve_liquid_tetens, satur_liquid_qsat_with_moist_opt,
+    MoistThermoConstants,
 };
 
 // ---------------------------------------------------------------------------
@@ -187,6 +188,16 @@ pub struct CloudFogConstants {
     pub twetb_p_min_pa: f64,
     /// Minimum surface precipitation flux for WMO precip-type diagnosis [kg m-2 s-1] (`1.0e-10`).
     pub precip_min_flux: f64,
+    /// Warm-regime (`T2m > t_ref`) surface rain fraction minimum for rain (`1`) (`0.8`).
+    pub precip_warm_rain_frac_min: f64,
+    /// Warm-regime (`T2m > t_ref`) surface rain fraction minimum for sleet (`7`) (`0.2`).
+    pub precip_warm_sleet_frac_min: f64,
+    /// Sub-freezing (`T2m <= t_ref`) top-of-freezing-layer rain fraction maximum for freezing drizzle (`12`) (`0.01`).
+    pub precip_toprfz_drizzle_frac_max: f64,
+    /// Sub-freezing (`T2m <= t_ref`) top-of-freezing-layer rain fraction minimum for ice pellets (`8`) (`0.2`).
+    pub precip_toprfz_pellet_frac_min: f64,
+    /// Sub-freezing (`T2m <= t_ref`) surface rain fraction threshold separating snow/pellets from freezing rain/drizzle (`0.5`).
+    pub precip_cold_rain_frac_thresh: f64,
     /// Wet-bulb temperature polynomial fit constant `ZTW1` (`1329.31`).
     pub ztw1: f64,
     /// Wet-bulb temperature polynomial fit pressure slope `ZTW2` (`0.0074615`).
@@ -285,6 +296,11 @@ const DEFAULT_CLOUD_FOG_CONSTANTS: CloudFogConstants = CloudFogConstants {
     ceiling_cc_min: 0.5,
     twetb_p_min_pa: 6000.0,
     precip_min_flux: 1.0e-10,
+    precip_warm_rain_frac_min: 0.8,
+    precip_warm_sleet_frac_min: 0.2,
+    precip_toprfz_drizzle_frac_max: 0.01,
+    precip_toprfz_pellet_frac_min: 0.2,
+    precip_cold_rain_frac_thresh: 0.5,
     ztw1: ZTW1,
     ztw2: ZTW2,
     ztw3: ZTW3,
@@ -333,7 +349,7 @@ impl Default for CloudFogConstants {
 }
 
 impl CloudFogConstants {
-    /// Validate that all 39 fields are finite and satisfy physical bound invariants.
+    /// Validate that all fields are finite and satisfy physical bound invariants.
     pub fn validate(&self) -> Result<()> {
         macro_rules! check_cf {
             (pos: $($f:ident),+ $(,)?) => {
@@ -398,6 +414,43 @@ impl CloudFogConstants {
                 self.dense_fog_vis_m, self.fog_vis_m, self.mist_vis_m
             )));
         }
+        for (name, val) in [
+            ("precip_warm_rain_frac_min", self.precip_warm_rain_frac_min),
+            (
+                "precip_warm_sleet_frac_min",
+                self.precip_warm_sleet_frac_min,
+            ),
+            (
+                "precip_toprfz_drizzle_frac_max",
+                self.precip_toprfz_drizzle_frac_max,
+            ),
+            (
+                "precip_toprfz_pellet_frac_min",
+                self.precip_toprfz_pellet_frac_min,
+            ),
+            (
+                "precip_cold_rain_frac_thresh",
+                self.precip_cold_rain_frac_thresh,
+            ),
+        ] {
+            if !val.is_finite() || val <= 0.0 || val >= 1.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "CloudFogConstants.{name} must be finite and in (0, 1), got {val}"
+                )));
+            }
+        }
+        if self.precip_warm_sleet_frac_min >= self.precip_warm_rain_frac_min {
+            return Err(FullposError::InvalidArgument(format!(
+                "CloudFogConstants requires precip_warm_sleet_frac_min < precip_warm_rain_frac_min, got ({}, {})",
+                self.precip_warm_sleet_frac_min, self.precip_warm_rain_frac_min
+            )));
+        }
+        if self.precip_toprfz_drizzle_frac_max >= self.precip_toprfz_pellet_frac_min {
+            return Err(FullposError::InvalidArgument(format!(
+                "CloudFogConstants requires precip_toprfz_drizzle_frac_max < precip_toprfz_pellet_frac_min, got ({}, {})",
+                self.precip_toprfz_drizzle_frac_max, self.precip_toprfz_pellet_frac_min
+            )));
+        }
         Ok(())
     }
 
@@ -460,6 +513,18 @@ impl ResolvedCloudFogConstants {
         } else {
             c.ifsrad_rsfua0 + c.ifsrad_rsfua1 / c.ifsrad_de_snow_um
         };
+        for (name, val) in [
+            ("ifsrad_k_liq", ifsrad_k_liq),
+            ("ifsrad_k_ice", ifsrad_k_ice),
+            ("ifsrad_k_rain", ifsrad_k_rain),
+            ("ifsrad_k_snow", ifsrad_k_snow),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "CloudFogConstants derived {name} must be finite and positive, got {val}"
+                )));
+            }
+        }
         Ok(Self {
             c,
             zlogneta,
@@ -545,6 +610,11 @@ define_cloud_fog_const_source!(
         ceiling_cc_min,
         twetb_p_min_pa,
         precip_min_flux,
+        precip_warm_rain_frac_min,
+        precip_warm_sleet_frac_min,
+        precip_toprfz_drizzle_frac_max,
+        precip_toprfz_pellet_frac_min,
+        precip_cold_rain_frac_thresh,
         ztw1,
         ztw2,
         ztw3,
@@ -740,8 +810,8 @@ impl StreamStateTracker {
         self.ncol == 0 || self.done_count >= self.ncol
     }
 
-    fn validate_and_advance<T>(
-        &mut self,
+    fn validate_chunk<T>(
+        &self,
         caller: &str,
         k_start: usize,
         k_stop: usize,
@@ -776,11 +846,14 @@ impl StreamStateTracker {
         })?;
         verify_all_len(slices, expected_len)?;
         verify_opt_len(opt_slices, expected_len)?;
+        Ok(chunk_levels)
+    }
+
+    fn advance(&mut self, k_start: usize, k_stop: usize) {
         self.next_k = match self.direction {
             StreamDirection::TopDown => k_stop,
             StreamDirection::BottomUp => k_start,
         };
-        Ok(chunk_levels)
     }
 
     fn estimate_bytes(
@@ -897,12 +970,235 @@ fn apply_band_mul(
         *l *= factor;
     }
 }
+#[cold]
+fn top_down_inversion_err(caller: &str, detail: core::fmt::Arguments<'_>) -> FullposError {
+    FullposError::InvalidArgument(format!("{caller}: {detail}"))
+}
+
+#[inline]
+fn update_last_finite<T: FullposFloat>(
+    slice: &[T],
+    chunk_levels: usize,
+    ncol: usize,
+    reverse: bool,
+    positive_only: bool,
+    last: &mut [f64],
+) {
+    if chunk_levels == 0 || ncol == 0 {
+        return;
+    }
+    let exit_lk = if reverse { 0 } else { chunk_levels - 1 };
+    let exit_row = &slice[exit_lk * ncol..exit_lk * ncol + ncol];
+    for (j, last_j) in last.iter_mut().enumerate().take(ncol) {
+        let v = exit_row[j].to_f64();
+        if v.is_finite() && (!positive_only || v > 0.0) {
+            *last_j = v;
+            continue;
+        }
+        for step in 1..chunk_levels {
+            let lk = if reverse {
+                step
+            } else {
+                chunk_levels - 1 - step
+            };
+            let cand = slice[lk * ncol + j].to_f64();
+            if cand.is_finite() && (!positive_only || cand > 0.0) {
+                *last_j = cand;
+                break;
+            }
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn validate_top_down_p_geom<T: FullposFloat>(
+    caller: &str,
+    p: &[T],
+    geom: &[T],
+    chunk_levels: usize,
+    ncol: usize,
+    last_p: &[f64],
+    last_geom: &[f64],
+    par: bool,
+) -> Result<()> {
+    let check_tile = |tile_idx: usize| -> Result<()> {
+        let start = tile_idx * STREAM_TILE_COLS;
+        let w = (ncol - start).min(STREAM_TILE_COLS);
+        let mut prev_p = [f64::NAN; STREAM_TILE_COLS];
+        let mut prev_g = [f64::NAN; STREAM_TILE_COLS];
+        prev_p[..w].copy_from_slice(&last_p[start..start + w]);
+        prev_g[..w].copy_from_slice(&last_geom[start..start + w]);
+
+        for lk in (0..chunk_levels).rev() {
+            let row = lk * ncol + start;
+            let p_row = &p[row..row + w];
+            let g_row = &geom[row..row + w];
+            for lj in 0..w {
+                let pk = p_row[lj].to_f64();
+                if pk.is_finite() && pk > 0.0 {
+                    let prev = prev_p[lj];
+                    if prev.is_finite() && pk > prev {
+                        let col = start + lj;
+                        return Err(top_down_inversion_err(
+                            caller,
+                            format_args!(
+                                "vertical pressure must be top-down (increasing with k), got bottom-up inversion at col {col} ({pk} > {prev})"
+                            ),
+                        ));
+                    }
+                    prev_p[lj] = pk;
+                }
+                let gk = g_row[lj].to_f64();
+                if gk.is_finite() {
+                    let prev = prev_g[lj];
+                    if prev.is_finite() && gk < prev {
+                        let col = start + lj;
+                        return Err(top_down_inversion_err(
+                            caller,
+                            format_args!(
+                                "vertical geopotential must be top-down (decreasing with k), got bottom-up inversion at col {col} ({gk} < {prev})"
+                            ),
+                        ));
+                    }
+                    prev_g[lj] = gk;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
+    if par {
+        (0..n_tiles).into_par_iter().try_for_each(check_tile)
+    } else {
+        (0..n_tiles).try_for_each(check_tile)
+    }
+}
+
+#[inline]
+fn update_top_down_p_geom<T: FullposFloat>(
+    p: &[T],
+    geom: &[T],
+    chunk_levels: usize,
+    ncol: usize,
+    last_p: &mut [f64],
+    last_geom: &mut [f64],
+) {
+    update_last_finite(p, chunk_levels, ncol, true, true, last_p);
+    update_last_finite(geom, chunk_levels, ncol, true, false, last_geom);
+}
+
+#[inline(always)]
+fn check_top_down_p_step(label: &str, col: usize, p: f64, prev_p: &mut f64) -> Result<()> {
+    if p.is_finite() {
+        let prev = *prev_p;
+        if prev.is_finite() && p < prev {
+            return Err(top_down_inversion_err(
+                "StreamingCloudCoverAccumulator",
+                format_args!(
+                    "vertical pressure must be top-down, got bottom-up inversion in {label} at col {col} ({p} < {prev})"
+                ),
+            ));
+        }
+        *prev_p = p;
+    }
+    Ok(())
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn validate_top_down_cloud_cover_pressure<T: FullposFloat>(
+    p_half_top: &[T],
+    p_mid: Option<&[T]>,
+    p_sfc: &[f64],
+    k_stop: usize,
+    nlev: usize,
+    chunk_levels: usize,
+    ncol: usize,
+    last_ph: &[f64],
+    last_pm: &[f64],
+    par: bool,
+) -> Result<()> {
+    let check_tile = |tile_idx: usize| -> Result<()> {
+        let start = tile_idx * STREAM_TILE_COLS;
+        let w = (ncol - start).min(STREAM_TILE_COLS);
+        let mut prev_ph = [f64::NAN; STREAM_TILE_COLS];
+        prev_ph[..w].copy_from_slice(&last_ph[start..start + w]);
+
+        match p_mid {
+            Some(pm_slice) => {
+                let mut prev_pm = [f64::NAN; STREAM_TILE_COLS];
+                prev_pm[..w].copy_from_slice(&last_pm[start..start + w]);
+                for lk in 0..chunk_levels {
+                    let row = lk * ncol + start;
+                    let ph_row = &p_half_top[row..row + w];
+                    let pm_row = &pm_slice[row..row + w];
+                    for lj in 0..w {
+                        check_top_down_p_step(
+                            "p_half_top",
+                            start + lj,
+                            ph_row[lj].to_f64(),
+                            &mut prev_ph[lj],
+                        )?;
+                        check_top_down_p_step(
+                            "p_mid",
+                            start + lj,
+                            pm_row[lj].to_f64(),
+                            &mut prev_pm[lj],
+                        )?;
+                    }
+                }
+            }
+            None => {
+                for lk in 0..chunk_levels {
+                    let row = lk * ncol + start;
+                    let ph_row = &p_half_top[row..row + w];
+                    for lj in 0..w {
+                        check_top_down_p_step(
+                            "p_half_top",
+                            start + lj,
+                            ph_row[lj].to_f64(),
+                            &mut prev_ph[lj],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if k_stop == nlev {
+            let ps_tile = &p_sfc[start..start + w];
+            for lj in 0..w {
+                let ps = ps_tile[lj];
+                let lph = prev_ph[lj];
+                if ps.is_finite() && ps > 0.0 && lph.is_finite() && ps < lph {
+                    let col = start + lj;
+                    return Err(top_down_inversion_err(
+                        "StreamingCloudCoverAccumulator",
+                        format_args!(
+                            "vertical pressure must be top-down, got p_sfc ({ps}) < p_half_top ({lph}) at col {col}"
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
+    if par {
+        (0..n_tiles).into_par_iter().try_for_each(check_tile)
+    } else {
+        (0..n_tiles).try_for_each(check_tile)
+    }
+}
+
 #[inline(always)]
 fn update_exp_ran_band(one_minus: &mut f64, started: bool, prev_cc: f64, curr_cc: f64, alpha: f64) {
-    if !started {
-        *one_minus = 1.0 - curr_cc;
-    } else if curr_cc.is_nan() || prev_cc.is_nan() {
+    if one_minus.is_nan() || curr_cc.is_nan() || prev_cc.is_nan() || alpha.is_nan() {
         *one_minus = f64::NAN;
+    } else if !started {
+        *one_minus = 1.0 - curr_cc;
     } else if prev_cc >= MAX_CLOUD_FRAC {
         *one_minus = 0.0;
     } else {
@@ -921,6 +1217,8 @@ pub struct StreamingCloudCoverAccumulator<T: FullposFloat> {
     decorr_lat_mode: DecorrLatMode,
     p_sfc: Vec<f64>,
     lat_rad: Option<Vec<f64>>,
+    last_ph: Vec<f64>,
+    last_pm: Vec<f64>,
     cols: Vec<CloudCoverColState>,
     _marker: core::marker::PhantomData<T>,
 }
@@ -959,6 +1257,20 @@ fn feed_cloud_cover_scheme<
                 let idx = row_off + lj;
                 let cc_raw = cc[idx].to_f64();
                 let ph_top = p_half_top[idx].to_f64();
+                if !c.p_sfc.is_finite() || c.p_sfc <= 0.0 || !ph_top.is_finite() {
+                    c.one_minus_t = f64::NAN;
+                    c.one_minus_h = f64::NAN;
+                    c.one_minus_m = f64::NAN;
+                    c.one_minus_l = f64::NAN;
+                    c.max_t = f64::NAN;
+                    c.max_h = f64::NAN;
+                    c.max_m = f64::NAN;
+                    c.max_l = f64::NAN;
+                    c.prev_cc = f64::NAN;
+                    c.prev_p_mid = f64::NAN;
+                    c.prev_t = f64::NAN;
+                    continue;
+                }
 
                 if SCHEME == 0 {
                     if k_glob == 0 {
@@ -1124,6 +1436,8 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
             decorr_lat_mode,
             p_sfc: p_sfc_f64,
             lat_rad: lat_f64,
+            last_ph: vec![f64::NAN; ncol],
+            last_pm: vec![f64::NAN; ncol],
             cols,
             _marker: core::marker::PhantomData,
         })
@@ -1156,13 +1470,46 @@ impl<T: FullposFloat> StreamingCloudCoverAccumulator<T> {
                 "StreamingCloudCoverAccumulator requires p_mid and t for GeneralizedExponential overlap when nlev > 1".to_string(),
             ));
         }
-        let chunk_levels = self.tracker.validate_and_advance(
+        let chunk_levels = self.tracker.validate_chunk(
             "StreamingCloudCoverAccumulator::feed_chunk",
             k_start,
             k_stop,
             &[("p_half_top", p_half_top), ("cc", cc)],
             &[("p_mid", p_mid), ("t", t)],
         )?;
+        let ncol = self.tracker.ncol;
+        let par = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels)).0;
+        validate_top_down_cloud_cover_pressure(
+            p_half_top,
+            p_mid,
+            &self.p_sfc,
+            k_stop,
+            self.tracker.nlev,
+            chunk_levels,
+            ncol,
+            &self.last_ph,
+            &self.last_pm,
+            par,
+        )?;
+        self.tracker.advance(k_start, k_stop);
+        update_last_finite(
+            p_half_top,
+            chunk_levels,
+            ncol,
+            false,
+            false,
+            &mut self.last_ph,
+        );
+        if let Some(pm_slice) = p_mid {
+            update_last_finite(
+                pm_slice,
+                chunk_levels,
+                ncol,
+                false,
+                false,
+                &mut self.last_pm,
+            );
+        }
         dispatch_acc!(
             self,
             feed_chunk_typed(p_half_top, cc, p_mid, t, k_start, chunk_levels)
@@ -1258,6 +1605,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudCoverAccumulator<T>
 
     fn reset(&mut self) {
         self.tracker.reset();
+        reset_vec_with(&mut self.last_ph, self.tracker.ncol, f64::NAN);
+        reset_vec_with(&mut self.last_pm, self.tracker.ncol, f64::NAN);
         for (j, col) in self.cols.iter_mut().enumerate() {
             let lat = self.lat_rad.as_ref().map_or(0.0, |v| v[j]);
             let dlen = if self.consts.is_default {
@@ -1459,6 +1808,8 @@ pub struct StreamingCloudBaseAccumulator<T: FullposFloat> {
     tracker: StreamStateTracker,
     consts: CloudFogConstState,
     cbase_conv_m: Option<Vec<f64>>,
+    last_p: Vec<f64>,
+    last_geom: Vec<f64>,
     cols: Vec<CloudBaseColState>,
     _marker: core::marker::PhantomData<T>,
 }
@@ -1483,6 +1834,8 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
             tracker,
             consts,
             cbase_conv_m: None,
+            last_p: vec![f64::NAN; ncol],
+            last_geom: vec![f64::NAN; ncol],
             cols: vec![CloudBaseColState::init(rbase0_m); ncol],
             _marker: core::marker::PhantomData,
         })
@@ -1521,7 +1874,7 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
         k_start: usize,
         k_stop: usize,
     ) -> Result<bool> {
-        let chunk_levels = self.tracker.validate_and_advance(
+        let chunk_levels = self.tracker.validate_chunk(
             "StreamingCloudBaseAccumulator::feed_chunk",
             k_start,
             k_stop,
@@ -1536,6 +1889,27 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
             ],
             &[],
         )?;
+        let ncol = self.tracker.ncol;
+        let par = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels)).0;
+        validate_top_down_p_geom(
+            "StreamingCloudBaseAccumulator::feed_chunk",
+            p,
+            geom,
+            chunk_levels,
+            ncol,
+            &self.last_p,
+            &self.last_geom,
+            par,
+        )?;
+        self.tracker.advance(k_start, k_stop);
+        update_top_down_p_geom(
+            p,
+            geom,
+            chunk_levels,
+            self.tracker.ncol,
+            &mut self.last_p,
+            &mut self.last_geom,
+        );
         if self.tracker.all_done() {
             return Ok(true);
         }
@@ -1589,11 +1963,32 @@ impl<T: FullposFloat> StreamingCloudBaseAccumulator<T> {
                         let tk = t[idx].to_f64();
                         let qk = q[idx].to_f64();
                         let gk = geom[idx].to_f64();
+                        let qlk = ql[idx].to_f64();
+                        let qik = qi[idx].to_f64();
+                        let cck = cc[idx].to_f64();
 
-                        if k_glob > 0 && k_glob < nlev - 1 && pk > twetb_p_min {
-                            let cck = cc[idx].to_f64();
+                        if !pk.is_finite()
+                            || pk <= 0.0
+                            || !tk.is_finite()
+                            || !qk.is_finite()
+                            || !gk.is_finite()
+                            || !qlk.is_finite()
+                            || !qik.is_finite()
+                            || !cck.is_finite()
+                        {
+                            c.z_bases = f64::NAN;
+                            c.z_ceiling = f64::NAN;
+                            c.zero_deg = f64::NAN;
+                            c.minus10_deg = f64::NAN;
+                            c.twetb_0c = f64::NAN;
+                            c.twetb_1c = f64::NAN;
+                            *done = 1;
+                            continue;
+                        }
+
+                        if k_glob < nlev - 1 && pk > twetb_p_min {
                             if c.found_bases == 0 {
-                                let cwc = ql[idx].to_f64() + qi[idx].to_f64();
+                                let cwc = qlk + qik;
                                 if cck > cbase_cc_min && cwc > cbase_cwc_min {
                                     c.z_bases = gk * inv_g;
                                     c.found_bases = 1;
@@ -1698,6 +2093,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudBaseAccumulator<T> 
 
     fn reset(&mut self) {
         self.tracker.reset();
+        reset_vec_with(&mut self.last_p, self.tracker.ncol, f64::NAN);
+        reset_vec_with(&mut self.last_geom, self.tracker.ncol, f64::NAN);
         let rbase0_m = self.consts.custom_cf.rbase0_m();
         reset_vec_with(
             &mut self.cols,
@@ -1722,7 +2119,7 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingCloudBaseAccumulator<T> 
             let mut cbase = c.z_bases;
             if let Some(conv) = self.cbase_conv_m.as_ref() {
                 let zbasec = conv[j];
-                if zbasec.is_nan() || c.z_bases.is_nan() {
+                if !zbasec.is_finite() || c.z_bases.is_nan() {
                     cbase = f64::NAN;
                 } else if zbasec < rbase0_m && c.z_bases < rbase0_m {
                     cbase = min_nan(zbasec, c.z_bases);
@@ -1783,7 +2180,8 @@ pub struct PrecipTypeBatch<T> {
 }
 
 #[inline(always)]
-fn eval_precip_type_point(
+#[allow(clippy::too_many_arguments)]
+fn eval_precip_type_point<F: CloudFogConstSource>(
     fplcl: f64,
     fplcn: f64,
     fplsl: f64,
@@ -1791,39 +2189,49 @@ fn eval_precip_type_point(
     rainfrac_toprfz: f64,
     t2m: f64,
     t_ref: f64,
-    precip_min_flux: f64,
+    cf: F,
 ) -> (u8, f64) {
-    let zrain = fplcl + fplsl;
-    let zsnow = fplcn + fplsn;
+    if !fplcl.is_finite() || !fplcn.is_finite() || !fplsl.is_finite() || !fplsn.is_finite() {
+        return (0, f64::NAN);
+    }
+    let zrain = fplcl.max(0.0) + fplsl.max(0.0);
+    let zsnow = fplcn.max(0.0) + fplsn.max(0.0);
     let ztot = zrain + zsnow;
-    if ztot <= precip_min_flux {
+    if ztot <= cf.precip_min_flux() {
         return (0, 0.0);
     }
+    if !t2m.is_finite() || (t2m <= t_ref && !rainfrac_toprfz.is_finite()) {
+        return (0, f64::NAN);
+    }
     let zrainfrac_sfc = zrain / ztot;
+    let cold_rain_thresh = cf.precip_cold_rain_frac_thresh();
     if t2m > t_ref {
-        if zrainfrac_sfc > 0.8 {
+        if zrainfrac_sfc > cf.precip_warm_rain_frac_min() {
             (1, 0.0)
-        } else if zrainfrac_sfc > 0.2 {
+        } else if zrainfrac_sfc > cf.precip_warm_sleet_frac_min() {
             (7, 0.0)
         } else {
             (6, 0.0)
         }
-    } else if rainfrac_toprfz < 0.01 {
-        if zrainfrac_sfc < 0.5 {
-            (5, 0.0)
-        } else {
-            (12, zrain)
-        }
-    } else if rainfrac_toprfz < 0.2 {
-        if zrainfrac_sfc < 0.5 {
-            (5, 0.0)
+    } else {
+        let rf_toprfz = rainfrac_toprfz.clamp(0.0, 1.0);
+        if rf_toprfz < cf.precip_toprfz_drizzle_frac_max() {
+            if zrainfrac_sfc < cold_rain_thresh {
+                (5, 0.0)
+            } else {
+                (12, zrain)
+            }
+        } else if rf_toprfz < cf.precip_toprfz_pellet_frac_min() {
+            if zrainfrac_sfc < cold_rain_thresh {
+                (5, 0.0)
+            } else {
+                (3, zrain)
+            }
+        } else if zrainfrac_sfc <= cold_rain_thresh {
+            (8, 0.0)
         } else {
             (3, zrain)
         }
-    } else if zrainfrac_sfc <= 0.5 {
-        (8, 0.0)
-    } else {
-        (3, zrain)
     }
 }
 
@@ -1854,7 +2262,6 @@ pub fn diagnose_precip_type_batch_with_constants<T: FullposFloat>(
     let mut freezing_rain_flux = vec![T::ZERO; ncol];
     dispatch_cf!(constants, cloud_fog_constants, |tc, cf| {
         let t_ref = tc.t_ref();
-        let p_min = cf.precip_min_flux();
         let run_tile = |(tile_idx, (pt_tile, fz_tile)): (usize, (&mut [u8], &mut [T]))| {
             let start = tile_idx * STREAM_TILE_COLS;
             for (lj, (pt_dst, fz_dst)) in pt_tile.iter_mut().zip(fz_tile.iter_mut()).enumerate() {
@@ -1867,7 +2274,7 @@ pub fn diagnose_precip_type_batch_with_constants<T: FullposFloat>(
                     rainfrac_toprfz[j].to_f64(),
                     t2m[j].to_f64(),
                     t_ref,
-                    p_min,
+                    cf,
                 );
                 *pt_dst = pt;
                 *fz_dst = T::from_f64(fz);
@@ -1954,6 +2361,7 @@ fn eval_radvis_point<C: ThermoConstSource, F: CloudFogConstSource>(
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN, 0);
     }
 
+    let aer_ext = clamp_min_nan(aer_ext, 0.0);
     let zlogneta = cf.zlogneta();
     let zrayext = cf.zrayext();
     let rho = p / (tc.rd() * t);
@@ -2309,6 +2717,7 @@ struct SeaFogColState {
     prev_rho: f64,
     cur_active: u8,
     found_layer: u8,
+    poisoned: u8,
 }
 
 impl SeaFogColState {
@@ -2326,6 +2735,18 @@ impl SeaFogColState {
             best_top_z: f64::NAN,
             ..Default::default()
         }
+    }
+
+    #[inline(always)]
+    fn poison(&mut self) {
+        self.poisoned = 1;
+        self.lwp_kg_m2 = f64::NAN;
+        self.cur_active = 0;
+        self.found_layer = 0;
+        self.cur_base_z = f64::NAN;
+        self.cur_top_z = f64::NAN;
+        self.best_base_z = f64::NAN;
+        self.best_top_z = f64::NAN;
     }
 
     #[inline(always)]
@@ -2354,20 +2775,23 @@ fn eval_surface_rh_and_td_dep<C: ThermoConstSource>(
     tc: C,
     mc_opt: Option<&MoistThermoConstants>,
 ) -> (f64, f64) {
-    let qs = satur_qsat_with_moist_opt(t, p, tc, mc_opt);
-    if !qs.is_finite() || qs <= 0.0 || !q.is_finite() || !p.is_finite() || p <= 0.0 {
+    let (r3les, r4les) = resolve_liquid_tetens(tc, mc_opt);
+    let r2es = resolve_liquid_r2es(tc, mc_opt);
+    if !t.is_finite() || !q.is_finite() || !p.is_finite() || p <= 0.0 || t <= r4les {
+        return (f64::NAN, f64::NAN);
+    }
+    let qs = satur_liquid_qsat_with_moist_opt(t, p, tc, mc_opt);
+    if !qs.is_finite() || qs <= 0.0 {
         return (f64::NAN, f64::NAN);
     }
     let rh = clamp_min_nan(q / qs, 0.0);
     if q >= qs {
         return (rh, 0.0);
     }
-    let (r3les, r4les) = resolve_liquid_tetens(tc, mc_opt);
-    let r2es = resolve_liquid_r2es(tc, mc_opt);
     let q_pos = clamp_min_nan(q, 1.0e-12);
     let za = fast_ln_f64((q_pos * p) / (r2es * (1.0 + tc.retv() * q_pos)));
     let denom = za - r3les;
-    if denom.abs() < 1.0e-12 {
+    if !denom.is_finite() || denom.abs() < 1.0e-12 {
         return (rh, f64::NAN);
     }
     let td = (r4les * za - r3les * tc.t_ref()) / denom;
@@ -2380,26 +2804,30 @@ fn finalize_sea_fog_col<F: CloudFogConstSource>(
     sst_opt: Option<f64>,
     eis_opt: Option<f64>,
     cf: F,
-) -> (f64, f64, f64, f64, u8) {
-    let (base_z, top_z, depth_m) = if c.found_layer != 0 {
+) -> (f64, f64, f64, f64, f64, u8) {
+    let (base_z, top_z, depth_m, lwp) = if c.poisoned != 0 {
+        (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+    } else if c.found_layer != 0 {
         (
             c.best_base_z,
             c.best_top_z,
             clamp_min_nan(c.best_top_z - c.best_base_z, 0.0),
+            c.lwp_kg_m2,
         )
     } else if c.cur_active != 0 {
         (
             c.cur_base_z,
             c.cur_top_z,
             clamp_min_nan(c.cur_top_z - c.cur_base_z, 0.0),
+            c.lwp_kg_m2,
         )
     } else {
-        (f64::NAN, f64::NAN, 0.0)
+        (f64::NAN, f64::NAN, 0.0, c.lwp_kg_m2)
     };
     let dt_air_sea = sst_opt.map_or(f64::NAN, |s| c.t_sfc - s);
 
     if !c.vis_all_sfc.is_finite() {
-        return (base_z, top_z, depth_m, dt_air_sea, 0);
+        return (base_z, top_z, depth_m, lwp, dt_air_sea, 0);
     }
     let moist_sfc = c.rh_sfc >= cf.fog_rh_min() || c.t_td_sfc <= cf.fog_t_td_max_k();
     let cloud_sfc = c.ql_sfc >= cf.fog_ql_min_kg_kg() || c.cc_sfc >= cf.fog_cc_min();
@@ -2421,7 +2849,7 @@ fn finalize_sea_fog_col<F: CloudFogConstSource>(
     } else {
         0
     };
-    (base_z, top_z, depth_m, dt_air_sea, regime)
+    (base_z, top_z, depth_m, lwp, dt_air_sea, regime)
 }
 
 /// Bottom-up `O(ncol)` streaming accumulator for coupled 4-layer marine sea-fog diagnostics.
@@ -2434,6 +2862,8 @@ pub struct StreamingSeaFogAccumulator<T: FullposFloat> {
     sst: Option<Vec<f64>>,
     aer_ext_sfc: Option<Vec<f64>>,
     eis: Option<Vec<f64>>,
+    last_p: Vec<f64>,
+    last_geom: Vec<f64>,
     cols: Vec<SeaFogColState>,
     _marker: core::marker::PhantomData<T>,
 }
@@ -2466,6 +2896,8 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
             sst: None,
             aer_ext_sfc: None,
             eis: None,
+            last_p: vec![f64::NAN; ncol],
+            last_geom: vec![f64::NAN; ncol],
             cols: vec![SeaFogColState::init(); ncol],
             _marker: core::marker::PhantomData,
         })
@@ -2527,7 +2959,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
             DpSlice::LayerDp(s) => Some(s),
             _ => None,
         };
-        let chunk_levels = self.tracker.validate_and_advance(
+        let chunk_levels = self.tracker.validate_chunk(
             caller,
             k_start,
             k_stop,
@@ -2544,6 +2976,27 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
             ],
             &[("dp", opt_dp)],
         )?;
+        let ncol = self.tracker.ncol;
+        let par = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels)).0;
+        validate_top_down_p_geom(
+            caller,
+            p,
+            geom,
+            chunk_levels,
+            ncol,
+            &self.last_p,
+            &self.last_geom,
+            par,
+        )?;
+        self.tracker.advance(k_start, k_stop);
+        update_top_down_p_geom(
+            p,
+            geom,
+            chunk_levels,
+            self.tracker.ncol,
+            &mut self.last_p,
+            &mut self.last_geom,
+        );
         if self.tracker.all_done() {
             return Ok(true);
         }
@@ -2667,12 +3120,10 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                             )),
                             DpSlice::None => None,
                         };
-                        let rho_k = if !pk.is_finite() || !tk.is_finite() {
-                            f64::NAN
-                        } else if pk > 0.0 && tk > 0.0 {
+                        let rho_k = if pk.is_finite() && tk.is_finite() && pk > 0.0 && tk > 0.0 {
                             pk * inv_rd / tk
                         } else {
-                            0.0
+                            f64::NAN
                         };
 
                         if k_glob == nlev - 1 {
@@ -2699,39 +3150,46 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                             c.t_td_sfc = t_td;
                         }
 
-                        if zk.is_nan() {
-                            c.lwp_kg_m2 = f64::NAN;
+                        if !zk.is_finite() {
+                            c.poison();
                         } else if zk <= max_z {
-                            if let Some(dp_val) = dp_opt {
-                                c.lwp_kg_m2 += clamp_min_nan(qlk, 0.0) * dp_val * inv_g;
-                            } else if k_glob == nlev - 1 {
-                                if !qlk.is_finite() || !rho_k.is_finite() {
-                                    c.lwp_kg_m2 = f64::NAN;
-                                }
-                            } else {
-                                let dz = (zk - c.prev_z).abs();
-                                c.lwp_kg_m2 += 0.5
-                                    * (clamp_min_nan(c.prev_ql, 0.0) * c.prev_rho
-                                        + clamp_min_nan(qlk, 0.0) * rho_k)
-                                    * dz;
-                            }
-
-                            if c.found_layer == 0 {
-                                if qlk >= ql_min && cck >= cc_min {
-                                    if c.cur_active == 0 {
-                                        c.cur_active = 1;
-                                        c.cur_base_z = zk;
-                                    }
-                                    c.cur_top_z = zk;
+                            let bad_dp = dp_opt.is_some_and(|d| !d.is_finite());
+                            if !qlk.is_finite() || !cck.is_finite() || !rho_k.is_finite() || bad_dp
+                            {
+                                c.poison();
+                            } else if c.poisoned == 0 {
+                                if let Some(dp_val) = dp_opt {
+                                    c.lwp_kg_m2 += clamp_min_nan(qlk, 0.0) * dp_val * inv_g;
+                                } else if k_glob == nlev - 1 {
+                                    c.lwp_kg_m2 +=
+                                        clamp_min_nan(qlk, 0.0) * rho_k * clamp_min_nan(zk, 0.0);
                                 } else {
+                                    let dz = (zk - c.prev_z).abs();
+                                    c.lwp_kg_m2 += 0.5
+                                        * (clamp_min_nan(c.prev_ql, 0.0) * c.prev_rho
+                                            + clamp_min_nan(qlk, 0.0) * rho_k)
+                                        * dz;
+                                }
+
+                                if c.found_layer == 0 {
+                                    if qlk >= ql_min && cck >= cc_min {
+                                        if c.cur_active == 0 {
+                                            c.cur_active = 1;
+                                            c.cur_base_z = zk;
+                                        }
+                                        c.cur_top_z = zk;
+                                    } else {
+                                        c.close_layer();
+                                    }
+                                }
+                                if k_glob == 0 {
                                     c.close_layer();
                                 }
                             }
-                            if k_glob == 0 {
+                        } else {
+                            if c.poisoned == 0 {
                                 c.close_layer();
                             }
-                        } else {
-                            c.close_layer();
                             *done = 1;
                         }
 
@@ -2781,7 +3239,8 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
         for (j, c) in self.cols.iter().enumerate() {
             let sst_opt = self.sst.as_ref().map(|v| v[j]);
             let eis_opt = self.eis.as_ref().map(|v| v[j]);
-            let (base_z, top_z, depth, dt, reg) = finalize_sea_fog_col(c, sst_opt, eis_opt, cf);
+            let (base_z, top_z, depth, lwp, dt, reg) =
+                finalize_sea_fog_col(c, sst_opt, eis_opt, cf);
             out.vis_all_sfc.push(T::from_f64(c.vis_all_sfc));
             out.vis_cld_sfc.push(T::from_f64(c.vis_cld_sfc));
             out.ql_sfc.push(T::from_f64(c.ql_sfc));
@@ -2789,7 +3248,7 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
             out.fog_base_z_m.push(T::from_f64(base_z));
             out.fog_top_z_m.push(T::from_f64(top_z));
             out.fog_depth_m.push(T::from_f64(depth));
-            out.fog_lwp_kg_m2.push(T::from_f64(c.lwp_kg_m2));
+            out.fog_lwp_kg_m2.push(T::from_f64(lwp));
             out.rh_sfc.push(T::from_f64(c.rh_sfc));
             out.t_td_sfc_k.push(T::from_f64(c.t_td_sfc));
             out.t_sfc_minus_sst_k.push(T::from_f64(dt));
@@ -2813,6 +3272,8 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingSeaFogAccumulator<T> {
 
     fn reset(&mut self) {
         self.tracker.reset();
+        reset_vec_with(&mut self.last_p, self.tracker.ncol, f64::NAN);
+        reset_vec_with(&mut self.last_geom, self.tracker.ncol, f64::NAN);
         reset_vec_with(&mut self.cols, self.tracker.ncol, SeaFogColState::init());
     }
 
