@@ -207,7 +207,10 @@ def test_vvel_pressure_half_w_accuracy_and_nan_parity_188() -> None:
     t_h[:, 0, :] = t[:, 0, :]
     t_h[:, 1:-1, :] = 0.5 * (t[:, :-1, :] + t[:, 1:, :])
     t_h[:, -1, :] = t[:, -1, :]
-    q_h = np.concatenate([q, q[:, -1:, :]], axis=1)
+    q_h = np.empty((2, 5, 3), dtype=np.float64)
+    q_h[:, 0, :] = q[:, 0, :]
+    q_h[:, 1:-1, :] = 0.5 * (q[:, :-1, :] + q[:, 1:, :])
+    q_h[:, -1, :] = q[:, -1, :]
     tv_h = t_h * (1.0 + _RETV * q_h)
     expected_w = -omega_half * _RD * tv_h / (_RG * p_half[None, :, None])
 
@@ -225,6 +228,7 @@ def test_vvel_pressure_half_w_accuracy_and_nan_parity_188() -> None:
     assert np.isnan(w_batch[0, 0, 0])
     assert np.isnan(w_batch[0, 1, 0])
     assert np.isnan(w_batch[1, 0, 2])
+    assert np.isnan(w_batch[1, 1, 2])
     assert w_batch[0, 0, 1] == 0.0
 
     for cl in (1, 2):
