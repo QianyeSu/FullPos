@@ -1921,14 +1921,15 @@ fn eval_quad12_renormalized_clamped<T: FullposFloat>(
             }
         }
     }
-    if sum_w == 0.0 {
+    if !sum_w.is_finite() || sum_w.abs() <= 1.0e-15 {
         return nan;
     }
     let val = sum_wv / sum_w;
+    if !val.is_finite() {
+        return nan;
+    }
     if init {
         T::from_f64(clamp_nan_preserving(val, zmn, zmx))
-    } else if !val.is_finite() {
-        nan
     } else {
         T::from_f64(val)
     }
@@ -2018,8 +2019,7 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
         let w_s = &weights[base..base + 12];
 
         let mut all_valid = true;
-        let mut max_abs_w = 0.0_f64;
-        let mut heaviest_k = 0_usize;
+        let mut any_nonzero_finite_w = false;
 
         for k in 0..12 {
             let c = idx_s[k] as usize;
@@ -2028,18 +2028,30 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
                 return nan;
             }
             let w = w_s[k];
-            let aw = w.abs();
-            if aw > max_abs_w {
-                max_abs_w = aw;
-                heaviest_k = k;
+            if !w.is_finite() {
+                return nan;
             }
-            if w != 0.0 && (mask_row.is_some_and(|m| !m[c]) || !src[c].is_finite()) {
-                all_valid = false;
+            if w != 0.0 {
+                any_nonzero_finite_w = true;
+                if mask_row.is_some_and(|m| !m[c]) || !src[c].is_finite() {
+                    all_valid = false;
+                }
             }
         }
 
-        if max_abs_w == 0.0 {
+        if !any_nonzero_finite_w {
             return nan;
+        }
+        if missing_mode == MissingValueMode::Heaviest {
+            let Some(hk) = heaviest_weight_index(w_s) else {
+                return nan;
+            };
+            let hc = idx_s[hk] as usize;
+            return if mask_row.is_none_or(|m| m[hc]) && src[hc].is_finite() {
+                src[hc]
+            } else {
+                nan
+            };
         }
         if all_valid {
             let mut sum = 0.0_f64;
@@ -2050,6 +2062,10 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
                 }
             }
             let val_t = T::from_f64(sum);
+            let val_f = val_t.to_f64();
+            if !val_f.is_finite() {
+                return nan;
+            }
             let mut init = false;
             let mut zmn = 0.0_f64;
             let mut zmx = 0.0_f64;
@@ -2059,8 +2075,16 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
                     update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, v);
                 }
             }
+            if !init {
+                for k in 4..12 {
+                    if w_s[k] >= ZE {
+                        let v = src[idx_s[k] as usize].to_f64();
+                        update_bounds_nan_preserving(&mut init, &mut zmn, &mut zmx, v);
+                    }
+                }
+            }
             return if init {
-                T::from_f64(clamp_nan_preserving(val_t.to_f64(), zmn, zmx))
+                T::from_f64(clamp_nan_preserving(val_f, zmn, zmx))
             } else {
                 val_t
             };
@@ -2068,13 +2092,14 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
 
         match missing_mode {
             MissingValueMode::MissingIfAny => nan,
-            MissingValueMode::Heaviest | MissingValueMode::MissingIfHeaviest => {
-                let hc = idx_s[heaviest_k] as usize;
+            MissingValueMode::MissingIfHeaviest => {
+                let Some(hk) = heaviest_weight_index(w_s) else {
+                    return nan;
+                };
+                let hc = idx_s[hk] as usize;
                 let h_valid = mask_row.is_none_or(|m| m[hc]) && src[hc].is_finite();
                 if !h_valid {
                     nan
-                } else if missing_mode == MissingValueMode::Heaviest {
-                    src[hc]
                 } else {
                     eval_quad12_renormalized_clamped(idx_s, w_s, src, mask_row, nan, ZE)
                 }
@@ -2082,6 +2107,7 @@ pub fn apply_quadratic12_monotonic_stencil_batch<T: FullposFloat>(
             MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {
                 eval_quad12_renormalized_clamped(idx_s, w_s, src, mask_row, nan, ZE)
             }
+            MissingValueMode::Heaviest => unreachable!(),
         }
     };
 

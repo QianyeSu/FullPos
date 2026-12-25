@@ -407,8 +407,7 @@ impl PolarExtendedRows {
         } else {
             let dlat_north = source_lats[0] - source_lats[1];
             let north_gap = FRAC_PI_2 - source_lats[0];
-            let near_north_pole =
-                north_gap <= 1.5 * dlat_north || (nlat == 2 && source_lats[0] > 0.0);
+            let near_north_pole = north_gap <= 1.5 * dlat_north;
 
             for k in 1..=pad {
                 let dst = pad - k;
@@ -433,8 +432,7 @@ impl PolarExtendedRows {
 
             let dlat_south = source_lats[nlat - 2] - source_lats[nlat - 1];
             let south_gap = source_lats[nlat - 1] + FRAC_PI_2;
-            let near_south_pole =
-                south_gap <= 1.5 * dlat_south || (nlat == 2 && source_lats[nlat - 1] < 0.0);
+            let near_south_pole = south_gap <= 1.5 * dlat_south;
 
             for k in 1..=pad {
                 let dst = pad + nlat - 1 + k;
@@ -560,6 +558,9 @@ pub(crate) fn compute_bilinear_point(
     p4jp: f64,
 ) -> ([u32; 4], [f64; 4]) {
     if ext.nlat == 1 {
+        if !plat.is_finite() || !plon.is_finite() {
+            return ([0; 4], [f64::NAN; 4]);
+        }
         let zloo = normalize_lon_rad(plon);
         let zlo = zloo * ext.zlsdepi[2];
         let ilo = zlo as usize;
@@ -621,6 +622,9 @@ pub(crate) fn compute_quadratic12_point(
     p4jp: f64,
 ) -> ([u32; 12], [f64; 12]) {
     if ext.nlat == 1 {
+        if !plat.is_finite() || !plon.is_finite() {
+            return ([0; 12], [f64::NAN; 12]);
+        }
         let zloo = normalize_lon_rad(plon);
         let zlo = zloo * ext.zlsdepi[2];
         let ilo = zlo as usize;
