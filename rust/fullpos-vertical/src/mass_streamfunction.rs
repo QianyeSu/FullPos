@@ -2143,9 +2143,7 @@ fn hybrid_layer_strictly_above(
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_msf_tiles<F>(
-    p_prev_buf: &mut [f64],
-    s_acc_buf: &mut [f64],
-    s_prev_buf: &mut [f64],
+    seam_bufs: Option<(&mut [f64], &mut [f64], &mut [f64])>,
     poison_plane: &mut [u8],
     psi_plane: &mut [f64],
     cnt_plane: &mut [u64],
@@ -2168,75 +2166,167 @@ fn dispatch_msf_tiles<F>(
         + Send,
 {
     let tile_count = ncol.div_ceil(stream_tile);
-    if should_parallelize(ncol * chunk_levels) && tile_count > 1 {
-        let min_tiles = (tile_count / (fullpos_core::active_rayon_threads().max(1) * 2)).max(1);
-        if let Some((acc_psi, acc_cnt, _)) = p_prev_buf
-            .par_chunks_mut(stream_tile)
-            .zip(s_acc_buf.par_chunks_mut(stream_tile))
-            .zip(s_prev_buf.par_chunks_mut(stream_tile))
-            .zip(poison_plane.par_chunks_mut(stream_tile))
-            .enumerate()
-            .with_min_len(min_tiles)
-            .fold(
-                || {
-                    (
-                        vec![0.0_f64; plane_out_len],
-                        vec![0_u64; plane_out_len],
-                        PtCursorBuf::new(stream_tile),
+    let parallel = should_parallelize(ncol * chunk_levels) && tile_count > 1;
+    let min_tiles = (tile_count / (fullpos_core::active_rayon_threads().max(1) * 2)).max(1);
+    match seam_bufs {
+        Some((p_prev_buf, s_acc_buf, s_prev_buf)) => {
+            if parallel {
+                if let Some((acc_psi, acc_cnt, _)) = p_prev_buf
+                    .par_chunks_mut(stream_tile)
+                    .zip(s_acc_buf.par_chunks_mut(stream_tile))
+                    .zip(s_prev_buf.par_chunks_mut(stream_tile))
+                    .zip(poison_plane.par_chunks_mut(stream_tile))
+                    .enumerate()
+                    .with_min_len(min_tiles)
+                    .fold(
+                        || {
+                            (
+                                vec![0.0_f64; plane_out_len],
+                                vec![0_u64; plane_out_len],
+                                PtCursorBuf::new(stream_tile),
+                            )
+                        },
+                        |(mut acc_psi, mut acc_cnt, mut pt_cursor), (t, (((a, b), c), d))| {
+                            process_tile(
+                                t,
+                                a,
+                                b,
+                                c,
+                                d,
+                                &mut acc_psi,
+                                &mut acc_cnt,
+                                pt_cursor.as_mut_slice(),
+                            );
+                            (acc_psi, acc_cnt, pt_cursor)
+                        },
                     )
-                },
-                |(mut acc_psi, mut acc_cnt, mut pt_cursor), (t, (((a, b), c), d))| {
+                    .reduce_with(|(mut p0, mut c0, cur), (p1, c1, _)| {
+                        for (a, b) in p0.iter_mut().zip(p1.iter()) {
+                            *a += *b;
+                        }
+                        for (a, b) in c0.iter_mut().zip(c1.iter()) {
+                            *a += *b;
+                        }
+                        (p0, c0, cur)
+                    })
+                {
+                    for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
+                        *dst += *src;
+                    }
+                    for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
+                        *dst += *src;
+                    }
+                }
+            } else {
+                let mut pt_cursor = PtCursorBuf::new(stream_tile);
+                for (t, (((a, b), c), d)) in p_prev_buf
+                    .chunks_mut(stream_tile)
+                    .zip(s_acc_buf.chunks_mut(stream_tile))
+                    .zip(s_prev_buf.chunks_mut(stream_tile))
+                    .zip(poison_plane.chunks_mut(stream_tile))
+                    .enumerate()
+                {
                     process_tile(
                         t,
                         a,
                         b,
                         c,
                         d,
-                        &mut acc_psi,
-                        &mut acc_cnt,
+                        psi_plane,
+                        cnt_plane,
                         pt_cursor.as_mut_slice(),
                     );
-                    (acc_psi, acc_cnt, pt_cursor)
-                },
-            )
-            .reduce_with(|(mut p0, mut c0, cur), (p1, c1, _)| {
-                for (a, b) in p0.iter_mut().zip(p1.iter()) {
-                    *a += *b;
                 }
-                for (a, b) in c0.iter_mut().zip(c1.iter()) {
-                    *a += *b;
-                }
-                (p0, c0, cur)
-            })
-        {
-            for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
-                *dst += *src;
-            }
-            for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
-                *dst += *src;
             }
         }
-    } else {
-        let mut pt_cursor = PtCursorBuf::new(stream_tile);
-        for (t, (((a, b), c), d)) in p_prev_buf
-            .chunks_mut(stream_tile)
-            .zip(s_acc_buf.chunks_mut(stream_tile))
-            .zip(s_prev_buf.chunks_mut(stream_tile))
-            .zip(poison_plane.chunks_mut(stream_tile))
-            .enumerate()
-        {
-            process_tile(
-                t,
-                a,
-                b,
-                c,
-                d,
-                psi_plane,
-                cnt_plane,
-                pt_cursor.as_mut_slice(),
-            );
+        None => {
+            if parallel {
+                if let Some((acc_psi, acc_cnt, _, _)) = poison_plane
+                    .par_chunks_mut(stream_tile)
+                    .enumerate()
+                    .with_min_len(min_tiles)
+                    .fold(
+                        || {
+                            (
+                                vec![0.0_f64; plane_out_len],
+                                vec![0_u64; plane_out_len],
+                                PtCursorBuf::new(stream_tile),
+                                vec![0.0_f64; 3 * stream_tile],
+                            )
+                        },
+                        |(mut acc_psi, mut acc_cnt, mut pt_cursor, mut scratch), (t, d)| {
+                            let tw = d.len();
+                            let (a, bc) = scratch.split_at_mut(stream_tile);
+                            let (b, c) = bc.split_at_mut(stream_tile);
+                            a[..tw].fill(0.0);
+                            b[..tw].fill(0.0);
+                            c[..tw].fill(0.0);
+                            process_tile(
+                                t,
+                                &mut a[..tw],
+                                &mut b[..tw],
+                                &mut c[..tw],
+                                d,
+                                &mut acc_psi,
+                                &mut acc_cnt,
+                                pt_cursor.as_mut_slice(),
+                            );
+                            (acc_psi, acc_cnt, pt_cursor, scratch)
+                        },
+                    )
+                    .reduce_with(|(mut p0, mut c0, cur, scr), (p1, c1, _, _)| {
+                        for (a, b) in p0.iter_mut().zip(p1.iter()) {
+                            *a += *b;
+                        }
+                        for (a, b) in c0.iter_mut().zip(c1.iter()) {
+                            *a += *b;
+                        }
+                        (p0, c0, cur, scr)
+                    })
+                {
+                    for (dst, src) in psi_plane.iter_mut().zip(acc_psi.iter()) {
+                        *dst += *src;
+                    }
+                    for (dst, src) in cnt_plane.iter_mut().zip(acc_cnt.iter()) {
+                        *dst += *src;
+                    }
+                }
+            } else {
+                let mut pt_cursor = PtCursorBuf::new(stream_tile);
+                let mut scratch = vec![0.0_f64; 3 * stream_tile];
+                for (t, d) in poison_plane.chunks_mut(stream_tile).enumerate() {
+                    let tw = d.len();
+                    let (a, bc) = scratch.split_at_mut(stream_tile);
+                    let (b, c) = bc.split_at_mut(stream_tile);
+                    a[..tw].fill(0.0);
+                    b[..tw].fill(0.0);
+                    c[..tw].fill(0.0);
+                    process_tile(
+                        t,
+                        &mut a[..tw],
+                        &mut b[..tw],
+                        &mut c[..tw],
+                        d,
+                        psi_plane,
+                        cnt_plane,
+                        pt_cursor.as_mut_slice(),
+                    );
+                }
+            }
         }
     }
+}
+
+#[inline]
+fn plane_seam_bufs(
+    seams: &mut [ChunkSeamState],
+    o: usize,
+    ncol: usize,
+) -> Option<(&mut [f64], &mut [f64], &mut [f64])> {
+    let seam = seams.get_mut(o)?;
+    let p_prev_buf = &mut seam.coord_seam[..ncol];
+    let (s_acc_buf, s_prev_buf) = seam.field_seams.split_at_mut(ncol);
+    Some((p_prev_buf, s_acc_buf, &mut s_prev_buf[..ncol]))
 }
 
 /// Zero-3D streaming overturning mass streamfunction accumulator.
@@ -2294,11 +2384,18 @@ impl StreamingMassStreamfunctionState {
         pure_p_half: Vec<f64>,
         pure_p_full: Vec<f64>,
         pure_dp: Vec<f64>,
+        allocate_seams: bool,
     ) -> Result<Self> {
-        let mut seams = Vec::with_capacity(n_outer);
-        for _ in 0..n_outer {
-            // 1 overlap level, 2 field seams: [0] = s_acc, [1] = s_prev; coord_seam = p_full_prev
-            seams.push(ChunkSeamState::new(ncol, nlev, 1, 2, direction, false)?);
+        let mut seams = if allocate_seams {
+            Vec::with_capacity(n_outer)
+        } else {
+            Vec::new()
+        };
+        if allocate_seams {
+            for _ in 0..n_outer {
+                // 1 overlap level, 2 field seams: [0] = s_acc, [1] = s_prev; coord_seam = p_full_prev
+                seams.push(ChunkSeamState::new(ncol, nlev, 1, 2, direction, false)?);
+            }
         }
         let out_len = n_outer * targets.n_plev * hmap.n_axis();
         Ok(Self {
@@ -2361,6 +2458,37 @@ impl StreamingMassStreamfunctionState {
         skipna: bool,
         constants: ThermodynamicConstants,
     ) -> Result<Self> {
+        Self::new_hybrid_with_seams(
+            n_outer,
+            nlev,
+            hmap,
+            ak,
+            bk,
+            ps,
+            target_pressures_pa,
+            direction,
+            below_surface,
+            skipna,
+            constants,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_hybrid_with_seams(
+        n_outer: usize,
+        nlev: usize,
+        hmap: MsfHorizontalMap,
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        target_pressures_pa: &[f64],
+        direction: StreamDirection,
+        below_surface: BelowSurfacePolicy,
+        skipna: bool,
+        constants: ThermodynamicConstants,
+        allocate_seams: bool,
+    ) -> Result<Self> {
         let (ncol, total_cols) = Self::validate_common_ctor(n_outer, nlev, &hmap, &constants)?;
         let hyb = HybridGeom::new(ak, bk, nlev, ps, total_cols)?;
         let targets = TargetPressures::new(target_pressures_pa)?;
@@ -2400,6 +2528,7 @@ impl StreamingMassStreamfunctionState {
             pure_p_half,
             pure_p_full,
             pure_dp,
+            allocate_seams,
         )
     }
 
@@ -2417,6 +2546,37 @@ impl StreamingMassStreamfunctionState {
         below_surface: BelowSurfacePolicy,
         skipna: bool,
         constants: ThermodynamicConstants,
+    ) -> Result<Self> {
+        Self::new_pressure_1d_with_seams(
+            n_outer,
+            nlev,
+            hmap,
+            pressures,
+            is_full,
+            ps,
+            target_pressures_pa,
+            direction,
+            below_surface,
+            skipna,
+            constants,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_pressure_1d_with_seams<P: FullposFloat>(
+        n_outer: usize,
+        nlev: usize,
+        hmap: MsfHorizontalMap,
+        pressures: &[P],
+        is_full: bool,
+        ps: Option<&[f64]>,
+        target_pressures_pa: &[f64],
+        direction: StreamDirection,
+        below_surface: BelowSurfacePolicy,
+        skipna: bool,
+        constants: ThermodynamicConstants,
+        allocate_seams: bool,
     ) -> Result<Self> {
         let (ncol, total_cols) = Self::validate_common_ctor(n_outer, nlev, &hmap, &constants)?;
         if let Some(ps_s) = ps {
@@ -2458,6 +2618,7 @@ impl StreamingMassStreamfunctionState {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            allocate_seams,
         )
     }
 
@@ -2557,7 +2718,17 @@ impl StreamingMassStreamfunctionState {
             return Ok(());
         }
 
-        let (ks, ke) = {
+        let (ks, ke) = if self.seams.is_empty() {
+            let ks = k_start.unwrap_or(0);
+            let ke = k_stop.unwrap_or(ks + chunk_levels);
+            if ke.saturating_sub(ks) != chunk_levels || ke > self.nlev {
+                return Err(FullposError::InvalidArgument(format!(
+                    "chunk range [{ks}, {ke}) length {} != chunk_levels {chunk_levels}",
+                    ke.saturating_sub(ks)
+                )));
+            }
+            (ks, ke)
+        } else {
             let seam0 = &self.seams[0];
             let ks = match (k_start, self.direction) {
                 (Some(v), _) => v,
@@ -2638,15 +2809,10 @@ impl StreamingMassStreamfunctionState {
         for o in 0..self.n_outer {
             let v_plane = &wind_chunk[o * chunk_levels * ncol..(o + 1) * chunk_levels * ncol];
             let ps_plane = &ps_all[o * ncol..(o + 1) * ncol];
-            let seam = &mut self.seams[o];
-            let is_first_chunk = seam.populated_levels == 0;
             let poison_plane = &mut self.poisoned[o * ncol..(o + 1) * ncol];
             let psi_plane = &mut self.psi_accum[o * plane_out_len..(o + 1) * plane_out_len];
             let cnt_plane = &mut self.active_count[o * plane_out_len..(o + 1) * plane_out_len];
-
-            let p_prev_buf = &mut seam.coord_seam[..ncol];
-            let (s_acc_buf, s_prev_buf) = seam.field_seams.split_at_mut(ncol);
-            let s_prev_buf = &mut s_prev_buf[..ncol];
+            let seam_bufs = plane_seam_bufs(&mut self.seams, o, ncol);
 
             let process_tile = |t_idx: usize,
                                 p_prev_t: &mut [f64],
@@ -2729,13 +2895,10 @@ impl StreamingMassStreamfunctionState {
                         local_cnt,
                     );
                 }
-                let _ = is_first_chunk;
             };
 
             dispatch_msf_tiles(
-                p_prev_buf,
-                s_acc_buf,
-                s_prev_buf,
+                seam_bufs,
                 poison_plane,
                 psi_plane,
                 cnt_plane,
@@ -2809,14 +2972,10 @@ impl StreamingMassStreamfunctionState {
         for o in 0..self.n_outer {
             let v_plane = &wind_chunk[o * chunk_levels * ncol..(o + 1) * chunk_levels * ncol];
             let ps_plane = ps_opt.map(|s| &s[o * ncol..(o + 1) * ncol]);
-            let seam = &mut self.seams[o];
             let poison_plane = &mut self.poisoned[o * ncol..(o + 1) * ncol];
             let psi_plane = &mut self.psi_accum[o * plane_out_len..(o + 1) * plane_out_len];
             let cnt_plane = &mut self.active_count[o * plane_out_len..(o + 1) * plane_out_len];
-
-            let p_prev_buf = &mut seam.coord_seam[..ncol];
-            let (s_acc_buf, s_prev_buf) = seam.field_seams.split_at_mut(ncol);
-            let s_prev_buf = &mut s_prev_buf[..ncol];
+            let seam_bufs = plane_seam_bufs(&mut self.seams, o, ncol);
 
             let process_tile = |t_idx: usize,
                                 p_prev_t: &mut [f64],
@@ -2893,9 +3052,7 @@ impl StreamingMassStreamfunctionState {
             };
 
             dispatch_msf_tiles(
-                p_prev_buf,
-                s_acc_buf,
-                s_prev_buf,
+                seam_bufs,
                 poison_plane,
                 psi_plane,
                 cnt_plane,
@@ -2969,8 +3126,11 @@ impl StreamingMassStreamfunctionState {
         if need_t0 || barotropic_wind.is_some() {
             for o in 0..self.n_outer {
                 let psi_plane = &mut out[o * plane_out_len..(o + 1) * plane_out_len];
-                let seam = &self.seams[o];
-                let t0_plane = &seam.field_seams[..self.ncol];
+                let t0_plane = if need_t0 {
+                    Some(&self.seams[o].field_seams[..self.ncol])
+                } else {
+                    None
+                };
                 let poison_plane = &self.poisoned[o * self.ncol..(o + 1) * self.ncol];
                 let bw_plane = barotropic_wind.map(|s| &s[o * self.ncol..(o + 1) * self.ncol]);
                 let ps_plane = self
@@ -2983,7 +3143,7 @@ impl StreamingMassStreamfunctionState {
                         continue;
                     }
                     let (p_top_j, p_bot_j) = self.col_p_bounds(ps_plane, j)?;
-                    let t0_j = if need_t0 { t0_plane[j] } else { 0.0 };
+                    let t0_j = t0_plane.map_or(0.0, |t0| t0[j]);
                     let bw_j = bw_plane.map_or(0.0, |s| s[j]);
 
                     for p_idx in 0..n_plev {
@@ -3153,7 +3313,7 @@ pub fn mass_streamfunction_hybrid<T: ZeroAllocFloat>(
     barotropic_wind: Option<&[f64]>,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    let mut state = StreamingMassStreamfunctionState::new_hybrid(
+    let mut state = StreamingMassStreamfunctionState::new_hybrid_with_seams(
         n_outer,
         nlev,
         hmap.clone(),
@@ -3165,9 +3325,10 @@ pub fn mass_streamfunction_hybrid<T: ZeroAllocFloat>(
         below_surface,
         skipna,
         *constants,
+        false,
     )?;
     state.update_chunk(wind, nlev, Some(0), Some(nlev))?;
-    state.finalize_with_barotropic(barotropic_wind)
+    state.finalize_with_barotropic_consume(barotropic_wind, true)
 }
 
 /// Full-column overturning mass streamfunction `psi` on 1D pressure levels.
@@ -3228,7 +3389,7 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
     if rev {
         p_vec.reverse();
     }
-    let mut state = StreamingMassStreamfunctionState::new_pressure_1d(
+    let mut state = StreamingMassStreamfunctionState::new_pressure_1d_with_seams(
         n_outer,
         nlev,
         hmap.clone(),
@@ -3240,9 +3401,10 @@ pub fn mass_streamfunction_pressure_1d<T: ZeroAllocFloat, P: FullposFloat>(
         below_surface,
         skipna,
         *constants,
+        false,
     )?;
     state.update_pressure_1d_monolithic(wind, rev)?;
-    state.finalize_with_barotropic(barotropic_wind)
+    state.finalize_with_barotropic_consume(barotropic_wind, true)
 }
 
 /// Default Earth radius constant exported for convenience.
