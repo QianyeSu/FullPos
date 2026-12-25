@@ -1899,15 +1899,23 @@ def test_thermo_tetens_propagation_when_secondary_constants_none() -> None:
     qs_f = np.zeros((nlev_f, ncol_f), dtype=np.float64)
     cc_f = np.full((nlev_f, ncol_f), 0.5)
     sf_base = fpp.diagnose_sea_fog(t_f, q_f, p_f, geom_f, ql_f, qi_f, qr_f, qs_f, cc_f, p_half=p_hf, axis=0)
-    for tc_ov in thermo_ov:
+    for tc_ov in ({"es_triple_point": 700.0}, {"r3les": 18.8}):
         sf_alt = fpp.diagnose_sea_fog(
             t_f, q_f, p_f, geom_f, ql_f, qi_f, qr_f, qs_f, cc_f, p_half=p_hf, constants=tc_ov, axis=0,
         )
         assert not np.allclose(sf_alt["rh_sfc"], sf_base["rh_sfc"], rtol=1e-7, atol=0.0)
+        assert not np.allclose(sf_alt["t_td_sfc_k"], sf_base["t_td_sfc_k"], rtol=1e-7, atol=0.0)
+    sf_ice_ov = fpp.diagnose_sea_fog(
+        t_f, q_f, p_f, geom_f, ql_f, qi_f, qr_f, qs_f, cc_f, p_half=p_hf,
+        constants={"rtice_offset": 5.0}, axis=0,
+    )
+    np.testing.assert_allclose(sf_ice_ov["rh_sfc"], sf_base["rh_sfc"], rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(sf_ice_ov["t_td_sfc_k"], sf_base["t_td_sfc_k"], rtol=1e-12, atol=1e-12, equal_nan=True)
     sf_mc_alt = fpp.diagnose_sea_fog(
         t_f, q_f, p_f, geom_f, ql_f, qi_f, qr_f, qs_f, cc_f, p_half=p_hf,
         moist_constants={"es_triple_point": 700.0}, axis=0,
     )
+    assert not np.allclose(sf_mc_alt["rh_sfc"], sf_base["rh_sfc"], rtol=1e-7, atol=0.0)
     assert not np.allclose(sf_mc_alt["t_td_sfc_k"], sf_base["t_td_sfc_k"], rtol=1e-7, atol=0.0)
 
     # 4. diagnose_cloud_supersatcheck (supersaturation)

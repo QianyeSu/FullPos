@@ -978,3 +978,258 @@ def test_native_clouds_fog_aerosol_end_to_end(dtype: Any) -> None:
         species=species_da,
     )
     np.testing.assert_allclose(da_opt["total_aod_550"].values, opt_t["total_aod_550"], rtol=1e-6)
+
+
+@pytest.mark.skipif(
+    not _has_clouds_fog_aerosol_native(),
+    reason="compiled clouds/fog and aerosol fullpos._fullpos_rs bindings not available",
+)
+def test_native_clouds_fog_aerosol_hardening_and_forced_streaming() -> None:
+    from fullpos._resource_budget import resource_budget
+
+    # 1) New constants exposed & validated
+    ac_rh = fp_physics.AerosolConstants(ssalt_tactic_rh_max=0.98)
+    assert ac_rh.ssalt_tactic_rh_max == 0.98
+    assert ac_rh.is_default is False
+    assert fp_physics.AerosolConstants.from_mapping(ac_rh.to_dict()) == ac_rh
+    assert fp_physics.AerosolConstants().replace(ssalt_tactic_rh_max=0.98) == ac_rh
+    with pytest.raises(ValueError):
+        fp_physics.AerosolConstants(ssalt_tactic_rh_max=1.05)
+
+    cf_pt = fp_physics.CloudFogConstants(precip_warm_rain_frac_min=0.95)
+    assert cf_pt.precip_warm_rain_frac_min == 0.95
+    assert fp_physics.CloudFogConstants.from_mapping(cf_pt.to_dict()) == cf_pt
+    assert fp_physics.CloudFogConstants().replace(precip_warm_rain_frac_min=0.95) == cf_pt
+    with pytest.raises(ValueError):
+        fp_physics.CloudFogConstants(precip_warm_sleet_frac_min=0.9, precip_warm_rain_frac_min=0.8)
+
+    # 2) TACTIC saturated RH & sea_ice > 1.0
+    ss_sat = fp_physics.diagnose_sea_salt_emission(
+        np.array([10.0], dtype=np.float64),
+        np.array([0.0], dtype=np.float64),
+        np.array([0.0], dtype=np.float64),
+        np.array([0.0], dtype=np.float64),
+        np.array([285.0], dtype=np.float64),
+        np.array([1.000001], dtype=np.float64),
+        scheme="tactic",
+    )
+    assert np.all(np.isfinite(ss_sat) & (ss_sat > 0.0))
+
+    ss_ice = fp_physics.diagnose_sea_salt_emission(
+        np.array([12.0], dtype=np.float64),
+        np.array([0.0], dtype=np.float64),
+        np.array([0.0], dtype=np.float64),
+        np.array([1.05], dtype=np.float64),
+        np.array([290.0], dtype=np.float64),
+        np.array([0.8], dtype=np.float64),
+        scheme="tactic",
+    )
+    assert np.all(ss_ice == 0.0)
+
+    # 3) Precip NaN & negative aer_ext visibility guards
+    pt_nan = fp_physics.diagnose_precip_type(
+        np.array([0.0]), np.array([0.0]), np.array([2e-4]), np.array([0.0]),
+        np.array([0.5]), np.array([np.nan]),
+    )
+    assert pt_nan["precip_type"][0] == 0 and np.isnan(pt_nan["freezing_rain_flux"][0])
+
+    vis_neg = fp_physics.diagnose_visibility(
+        np.array([101_325.0]), np.array([285.0]), np.array([0.0]),
+        np.array([0.0]), np.array([0.0]), np.array([0.0]),
+        aer_ext=np.array([-1e-4]),
+    )
+    assert vis_neg["vis_regime"][0] == 0 and vis_neg["vis_all"][0] > 10_000.0
+
+    # 4) Sea-fog sst=NaN matches omitted sst, plus no-dp & forced tight-budget streaming parity (equal_nan=True)
+    col = _synthetic_clouds_aerosol_column(np.float64)
+    col["ql"][3, 1] = np.nan  # poisoned col 1 inside fog integration column (z=1200 m <= 2000 m)
+    sf_none = fp_physics.diagnose_sea_fog(
+        col["t"], col["q"], col["p"], col["geom"],
+        col["ql"], col["qi"], col["qr"], col["qs"], col["cc"],
+        sst=None, aer_ext_sfc=col["aer_ext_sfc"], eis=col["eis"],
+        axis=0, auto_stream=False,
+    )
+    sf_nan_sst = fp_physics.diagnose_sea_fog(
+        col["t"], col["q"], col["p"], col["geom"],
+        col["ql"], col["qi"], col["qr"], col["qs"], col["cc"],
+        sst=np.full_like(col["sst"], np.nan),
+        aer_ext_sfc=col["aer_ext_sfc"], eis=col["eis"],
+        axis=0, auto_stream=False,
+    )
+    np.testing.assert_array_equal(sf_nan_sst["sea_fog_regime"], sf_none["sea_fog_regime"])
+    assert np.all(np.isnan(sf_nan_sst["t_sfc_minus_sst_k"]))
+    assert sf_none["fog_lwp_kg_m2"][0] > 0.0
+    assert np.isnan(sf_none["fog_lwp_kg_m2"][1])
+
+    with resource_budget(max_mem=256):
+        sf_stream = fp_physics.diagnose_sea_fog(
+            col["t"], col["q"], col["p"], col["geom"],
+            col["ql"], col["qi"], col["qr"], col["qs"], col["cc"],
+            sst=None, aer_ext_sfc=col["aer_ext_sfc"], eis=col["eis"],
+            axis=0, chunks=2, auto_stream=True,
+        )
+        cc_mono = fp_physics.diagnose_cloud_cover(
+            col["p_half"], col["cc"], scheme="generalized_exponential",
+            p_mid=col["p"], t=col["t"], axis=0, auto_stream=False,
+        )
+        cc_stream = fp_physics.diagnose_cloud_cover(
+            col["p_half"], col["cc"], scheme="generalized_exponential",
+            p_mid=col["p"], t=col["t"], axis=0, chunks=2, auto_stream=True,
+        )
+        cb_mono = fp_physics.diagnose_cloud_base_and_levels(
+            col["p"], col["t"], col["q"], col["ql"], col["qi"], col["cc"], col["geom"],
+            axis=0, auto_stream=False,
+        )
+        cb_stream = fp_physics.diagnose_cloud_base_and_levels(
+            col["p"], col["t"], col["q"], col["ql"], col["qi"], col["cc"], col["geom"],
+            axis=0, chunks=2, auto_stream=True,
+        )
+
+    for k in cf_mod._SEA_FOG_FIELDS:
+        if k == "sea_fog_regime":
+            np.testing.assert_array_equal(sf_stream[k], sf_none[k])
+        else:
+            np.testing.assert_allclose(sf_stream[k], sf_none[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+    for k in ("tcc", "hcc", "mcc", "lcc"):
+        np.testing.assert_allclose(cc_stream[k], cc_mono[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+    for k in cf_mod._CLOUD_BASE_FIELDS:
+        np.testing.assert_allclose(cb_stream[k], cb_mono[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # 5) Inverted bottom-up ordering raises ValueError consistently
+    with pytest.raises(ValueError, match="top-down"):
+        fp_physics.diagnose_sea_fog(
+            col["t"][::-1], col["q"][::-1], col["p"][::-1], col["geom"][::-1],
+            col["ql"][::-1], col["qi"][::-1], col["qr"][::-1], col["qs"][::-1], col["cc"][::-1],
+            axis=0, auto_stream=False,
+        )
+    with pytest.raises(ValueError, match="top-down"):
+        fp_physics.diagnose_sea_fog(
+            col["t"][::-1], col["q"][::-1], col["p"][::-1], col["geom"][::-1],
+            col["ql"][::-1], col["qi"][::-1], col["qr"][::-1], col["qs"][::-1], col["cc"][::-1],
+            axis=0, chunks=2, auto_stream=True,
+        )
+    with pytest.raises(ValueError, match="top-down"):
+        fp_physics.diagnose_cloud_cover(col["p_half"][::-1], col["cc"][::-1], axis=0, chunks=2)
+
+
+@pytest.mark.skipif(
+    not _has_clouds_fog_aerosol_native(),
+    reason="compiled clouds/fog and aerosol fullpos._fullpos_rs bindings not available",
+)
+def test_native_budget_triggered_streaming_chunk1_spy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fullpos._physics._dispatch as disp
+    from fullpos._resource_budget import resource_budget
+
+    col = _synthetic_clouds_aerosol_column(np.float64)
+    nlev = col["p"].shape[0]
+    tile = 32
+    wide = {
+        k: (
+            np.tile(v, (1, tile))
+            if isinstance(v, np.ndarray) and v.ndim == 2
+            else (np.tile(v, tile) if isinstance(v, np.ndarray) else v)
+        )
+        for k, v in col.items()
+    }
+    wide["ql"][3, 1::3] = np.nan
+
+    cc_mono = fp_physics.diagnose_cloud_cover(
+        wide["p_half"], wide["cc"], scheme="generalized_exponential",
+        p_mid=wide["p"], t=wide["t"], axis=0, auto_stream=False,
+    )
+    cb_mono = fp_physics.diagnose_cloud_base_and_levels(
+        wide["p"], wide["t"], wide["q"], wide["ql"], wide["qi"], wide["cc"], wide["geom"],
+        axis=0, auto_stream=False,
+    )
+    sf_mono = fp_physics.diagnose_sea_fog(
+        wide["t"], wide["q"], wide["p"], wide["geom"],
+        wide["ql"], wide["qi"], wide["qr"], wide["qs"], wide["cc"],
+        sst=None, aer_ext_sfc=wide["aer_ext_sfc"], eis=wide["eis"],
+        axis=0, auto_stream=False,
+    )
+
+    events: list[dict[str, Any]] = []
+    orig_ranges = disp._resolve_column_ranges
+    orig_streamed = cf_mod.run_column_streamed
+
+    def spy_ranges(*args: Any, **kwargs: Any) -> Any:
+        ranges = orig_ranges(*args, **kwargs)
+        plan = kwargs["plan"]
+        events[-1]["should_stream"] = plan.should_stream
+        events[-1]["ranges"] = list(ranges)
+        return ranges
+
+    def spy_run_column_streamed(primary: Any, **kwargs: Any) -> Any:
+        assert kwargs.get("auto_stream") is None
+        orig_feed = kwargs["feed_chunk"]
+        rec: dict[str, Any] = {"feed_calls": 0, "max_chunk_levels": 0}
+        events.append(rec)
+
+        def wrapped_feed(acc: Any, v_chunk: Any, k_start: int, k_stop: int, sel: Any) -> Any:
+            rec["feed_calls"] += 1
+            rec["max_chunk_levels"] = max(rec["max_chunk_levels"], k_stop - k_start)
+            return orig_feed(acc, v_chunk, k_start, k_stop, sel)
+
+        kwargs["feed_chunk"] = wrapped_feed
+        return orig_streamed(primary, **kwargs)
+
+    monkeypatch.setattr(disp, "_resolve_column_ranges", spy_ranges)
+    monkeypatch.setattr(cf_mod, "run_column_streamed", spy_run_column_streamed)
+
+    # Budget-triggered auto_stream=None (no explicit chunks, and extreme chunks=1)
+    with resource_budget(max_mem=256):
+        cc_auto = fp_physics.diagnose_cloud_cover(
+            wide["p_half"], wide["cc"], scheme="generalized_exponential",
+            p_mid=wide["p"], t=wide["t"], axis=0, auto_stream=None,
+        )
+        cb_auto = fp_physics.diagnose_cloud_base_and_levels(
+            wide["p"], wide["t"], wide["q"], wide["ql"], wide["qi"], wide["cc"], wide["geom"],
+            axis=0, auto_stream=None,
+        )
+        sf_auto = fp_physics.diagnose_sea_fog(
+            wide["t"], wide["q"], wide["p"], wide["geom"],
+            wide["ql"], wide["qi"], wide["qr"], wide["qs"], wide["cc"],
+            sst=None, aer_ext_sfc=wide["aer_ext_sfc"], eis=wide["eis"],
+            axis=0, auto_stream=None,
+        )
+
+        cc_c1 = fp_physics.diagnose_cloud_cover(
+            wide["p_half"], wide["cc"], scheme="generalized_exponential",
+            p_mid=wide["p"], t=wide["t"], axis=0, chunks=1, auto_stream=None,
+        )
+        cb_c1 = fp_physics.diagnose_cloud_base_and_levels(
+            wide["p"], wide["t"], wide["q"], wide["ql"], wide["qi"], wide["cc"], wide["geom"],
+            axis=0, chunks=1, auto_stream=None,
+        )
+        sf_c1 = fp_physics.diagnose_sea_fog(
+            wide["t"], wide["q"], wide["p"], wide["geom"],
+            wide["ql"], wide["qi"], wide["qr"], wide["qs"], wide["cc"],
+            sst=None, aer_ext_sfc=wide["aer_ext_sfc"], eis=wide["eis"],
+            axis=0, chunks=1, auto_stream=None,
+        )
+
+    assert len(events) == 6
+    for idx in range(3):
+        assert events[idx]["should_stream"] is True
+        assert len(events[idx]["ranges"]) >= 2
+        assert events[idx]["feed_calls"] >= 2
+    for idx in range(3, 6):
+        assert events[idx]["should_stream"] is True
+        assert len(events[idx]["ranges"]) == nlev
+        assert events[idx]["max_chunk_levels"] == 1
+    assert events[3]["feed_calls"] == nlev
+    assert events[4]["feed_calls"] == nlev
+    assert events[5]["feed_calls"] >= 4
+
+    for out in (cc_auto, cc_c1):
+        for k in ("tcc", "hcc", "mcc", "lcc"):
+            np.testing.assert_allclose(out[k], cc_mono[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+    for out in (cb_auto, cb_c1):
+        for k in cf_mod._CLOUD_BASE_FIELDS:
+            np.testing.assert_allclose(out[k], cb_mono[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+    for out in (sf_auto, sf_c1):
+        for k in cf_mod._SEA_FOG_FIELDS:
+            if k == "sea_fog_regime":
+                np.testing.assert_array_equal(out[k], sf_mono[k])
+            else:
+                np.testing.assert_allclose(out[k], sf_mono[k], rtol=1e-12, atol=1e-12, equal_nan=True)

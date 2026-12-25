@@ -2318,6 +2318,11 @@ class CloudFogConstants:
         ceiling_cc_min: float | None = None,
         twetb_p_min_pa: float | None = None,
         precip_min_flux: float | None = None,
+        precip_warm_rain_frac_min: float | None = None,
+        precip_warm_sleet_frac_min: float | None = None,
+        precip_toprfz_drizzle_frac_max: float | None = None,
+        precip_toprfz_pellet_frac_min: float | None = None,
+        precip_cold_rain_frac_thresh: float | None = None,
         ztw1: float | None = None,
         ztw2: float | None = None,
         ztw3: float | None = None,
@@ -2389,6 +2394,16 @@ class CloudFogConstants:
     def twetb_p_min_pa(self) -> float: ...
     @property
     def precip_min_flux(self) -> float: ...
+    @property
+    def precip_warm_rain_frac_min(self) -> float: ...
+    @property
+    def precip_warm_sleet_frac_min(self) -> float: ...
+    @property
+    def precip_toprfz_drizzle_frac_max(self) -> float: ...
+    @property
+    def precip_toprfz_pellet_frac_min(self) -> float: ...
+    @property
+    def precip_cold_rain_frac_thresh(self) -> float: ...
     @property
     def ztw1(self) -> float: ...
     @property
@@ -2616,6 +2631,7 @@ class AerosolConstants:
         ssalt_tactic_lim2: float | None = None,
         ssalt_tactic_lim3: float | None = None,
         ssalt_tactic_lim4: float | None = None,
+        ssalt_tactic_rh_max: float | None = None,
         dust_tactic_rcoefdust: float | None = None,
         dust_tactic_rho: float | None = None,
         dust_tactic_z0sal: float | None = None,
@@ -2712,6 +2728,8 @@ class AerosolConstants:
     def ssalt_tactic_lim3(self) -> float: ...
     @property
     def ssalt_tactic_lim4(self) -> float: ...
+    @property
+    def ssalt_tactic_rh_max(self) -> float: ...
     @property
     def dust_tactic_rcoefdust(self) -> float: ...
     @property

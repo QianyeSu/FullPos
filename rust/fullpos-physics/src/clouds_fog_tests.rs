@@ -1101,3 +1101,796 @@ fn sea_fog_td_dep_respects_moist_es_triple_point_override() {
     .unwrap();
     assert_ne!(fog_alt.t_td_sfc_k, fog_def.t_td_sfc_k);
 }
+
+#[test]
+fn sea_fog_nan_poisoning_no_dp_lwp_and_wmo_rh_continuity() {
+    let nan = f64::NAN;
+
+    // 1. Disconnected fog layers across a NaN level must NOT bridge, and non-foggy elevated stratus
+    // poisoned by NaN in ql/cc/z/rho must poison geometry & LWP and never stay regime=4.
+    // Col 0: zk=NaN between two foggy layers (k=2 and k=4); Col 1: lifted stratus k=3, cck=NaN k=2;
+    // Col 2: lifted stratus k=3, pk=0 at k=2 (rho_k=NaN); Col 3: lifted stratus k=3, qlk=NaN at k=2.
+    let nlev = 5usize;
+    let ncol = 4usize;
+    let z = [2_500.0, 1_200.0, 500.0, 250.0, 20.0];
+    let p_col = [75_000.0, 88_000.0, 95_500.0, 98_400.0, 101_000.0];
+    let mut t = vec![285.0_f64; nlev * ncol];
+    let mut q = vec![5.0e-3_f64; nlev * ncol];
+    let mut p = vec![0.0_f64; nlev * ncol];
+    let mut geom = vec![0.0_f64; nlev * ncol];
+    let mut ql = vec![0.0_f64; nlev * ncol];
+    let zero = vec![0.0_f64; nlev * ncol];
+    let mut cc = vec![0.0_f64; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            let idx = k * ncol + j;
+            p[idx] = p_col[k];
+            geom[idx] = z[k] * RG;
+            t[idx] = 286.0 - 0.005 * z[k];
+        }
+    }
+    // Col 0: surface fog + upper layer separated by NaN at k=3
+    ql[4 * ncol] = 3.0e-4;
+    cc[4 * ncol] = 0.9;
+    q[4 * ncol] = 9.5e-3;
+    geom[3 * ncol] = nan;
+    ql[2 * ncol] = 3.0e-4;
+    cc[2 * ncol] = 0.9;
+
+    // Cols 1, 2, 3: clear sfc, elevated stratus at k=3, poisoned at k=2
+    for j in 1..4 {
+        ql[3 * ncol + j] = 2.0e-4;
+        cc[3 * ncol + j] = 0.8;
+    }
+    cc[2 * ncol + 1] = nan;
+    p[2 * ncol + 2] = 0.0;
+    ql[2 * ncol + 3] = nan;
+
+    let eis = vec![6.0; ncol];
+    let mono = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &zero,
+        &zero,
+        &zero,
+        &cc,
+        nlev,
+        ncol,
+        None,
+        None,
+        None,
+        Some(&eis),
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    for j in 0..ncol {
+        assert!(mono.fog_base_z_m[j].is_nan(), "col {j} base should be NaN");
+        assert!(mono.fog_top_z_m[j].is_nan(), "col {j} top should be NaN");
+        assert!(mono.fog_depth_m[j].is_nan(), "col {j} depth should be NaN");
+        assert!(mono.fog_lwp_kg_m2[j].is_nan(), "col {j} lwp should be NaN");
+    }
+    // Poisoned non-foggy columns must NOT stay finite regime=4 (elevated_stratus).
+    for j in 1..4 {
+        assert_ne!(mono.sea_fog_regime[j], 4);
+        assert_eq!(mono.sea_fog_regime[j], 0);
+    }
+
+    // 2. DpSlice::None lowest-layer [0, z[nlev-1]] LWP: single-level & multi-level streaming parity
+    let single = diagnose_sea_fog_batch_with_constants(
+        &[285.0],
+        &[0.01],
+        &[101_000.0],
+        &[20.0 * RG],
+        &[3.0e-4],
+        &[0.0],
+        &[0.0],
+        &[0.0],
+        &[0.9],
+        1,
+        1,
+        None,
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let expected_rho = 101_000.0 / (DefaultThermo.rd() * 285.0);
+    let expected_sfc_lwp = 3.0e-4 * expected_rho * 20.0;
+    assert!((single.fog_lwp_kg_m2[0] - expected_sfc_lwp).abs() < 1.0e-12);
+
+    // Multi-level no-dp monolithic vs chunked streaming parity (including NaN column)
+    let mut acc =
+        StreamingSeaFogAccumulator::new(nlev, ncol, VisibilityAlgorithm::ObsFit, None, None, None)
+            .unwrap()
+            .with_surface_context(None, None, Some(&eis))
+            .unwrap();
+    for (ks, ke) in [(4, 5), (2, 4), (0, 2)] {
+        acc.feed_chunk(
+            &t[ks * ncol..ke * ncol],
+            &q[ks * ncol..ke * ncol],
+            &p[ks * ncol..ke * ncol],
+            &geom[ks * ncol..ke * ncol],
+            &ql[ks * ncol..ke * ncol],
+            &zero[ks * ncol..ke * ncol],
+            &zero[ks * ncol..ke * ncol],
+            &zero[ks * ncol..ke * ncol],
+            &cc[ks * ncol..ke * ncol],
+            None,
+            ks,
+            ke,
+        )
+        .unwrap();
+    }
+    let streamed = acc.finalize_with_consume(true).unwrap();
+    assert_eq!(mono.sea_fog_regime, streamed.sea_fog_regime);
+    for j in 0..ncol {
+        assert!(
+            (mono.fog_lwp_kg_m2[j].is_nan() && streamed.fog_lwp_kg_m2[j].is_nan())
+                || (mono.fog_lwp_kg_m2[j] - streamed.fog_lwp_kg_m2[j]).abs() < 1e-14
+        );
+    }
+
+    // 3. sst = NaN must behave identically to omitted sst (missing-SST mode).
+    let t_s = [277.0, 279.0, 281.0, 284.0];
+    let q_s = [4.0e-3, 4.0e-3, 5.0e-3, 1.05e-2];
+    let p_s = [80_000.0, 88_000.0, 95_000.0, 101_000.0];
+    let g_s = [2_100.0 * RG, 1_100.0 * RG, 300.0 * RG, 20.0 * RG];
+    // Col 0: foggy sfc; Col 1: lifted stratus; Col 2: mist; Col 3: clear
+    let t_b: Vec<f64> = (0..4)
+        .flat_map(|k| [t_s[k], t_s[k], t_s[k], t_s[k]])
+        .collect();
+    let q_b: Vec<f64> = (0..4)
+        .flat_map(|k| [q_s[k], 5.0e-3, 5.0e-3, 5.0e-3])
+        .collect();
+    let p_b: Vec<f64> = (0..4).flat_map(|k| [p_s[k]; 4]).collect();
+    let g_b: Vec<f64> = (0..4).flat_map(|k| [g_s[k]; 4]).collect();
+    let mut ql_b = vec![0.0; 16];
+    let mut cc_b = vec![0.0; 16];
+    ql_b[3 * 4] = 3.5e-4;
+    cc_b[3 * 4] = 0.95;
+    ql_b[2 * 4 + 1] = 2.0e-4;
+    cc_b[2 * 4 + 1] = 0.8;
+    let z_b = vec![0.0; 16];
+    let aer_b = [0.0, 0.0, 7.0e-4, 0.0];
+    let eis_b = [5.0; 4];
+    let sst_none = diagnose_sea_fog_batch_with_constants(
+        &t_b,
+        &q_b,
+        &p_b,
+        &g_b,
+        &ql_b,
+        &z_b,
+        &z_b,
+        &z_b,
+        &cc_b,
+        4,
+        4,
+        None,
+        None,
+        Some(&aer_b),
+        Some(&eis_b),
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let sst_nan = diagnose_sea_fog_batch_with_constants(
+        &t_b,
+        &q_b,
+        &p_b,
+        &g_b,
+        &ql_b,
+        &z_b,
+        &z_b,
+        &z_b,
+        &cc_b,
+        4,
+        4,
+        None,
+        Some(&[nan; 4]),
+        Some(&aer_b),
+        Some(&eis_b),
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(sst_none.sea_fog_regime, vec![2, 4, 1, 0]);
+    assert_eq!(sst_nan.sea_fog_regime, sst_none.sea_fog_regime);
+    assert!(sst_nan.t_sfc_minus_sst_k.iter().all(|v| v.is_nan()));
+    assert!(sst_none.t_sfc_minus_sst_k.iter().all(|v| v.is_nan()));
+
+    // 4. WMO liquid-only saturation (FOG-2): continuous across 273.16 K and invalid t <= r4les -> (NaN, NaN)
+    let (rh_below, td_below) =
+        eval_surface_rh_and_td_dep(273.159, 0.0038, 100_000.0, DefaultThermo, None);
+    let (rh_above, td_above) =
+        eval_surface_rh_and_td_dep(273.161, 0.0038, 100_000.0, DefaultThermo, None);
+    assert!((rh_below - rh_above).abs() < 5.0e-4);
+    assert!((td_below - td_above).abs() < 5.0e-3);
+    // Just below freezing and near liquid saturation, td_dep must approach 0 continuously
+    let (rh_cold, td_cold) =
+        eval_surface_rh_and_td_dep(268.16, 0.0025, 100_000.0, DefaultThermo, None);
+    assert!(rh_cold > 0.9 && td_cold >= 0.0 && td_cold < 2.0);
+    let (rh_bad, td_bad) =
+        eval_surface_rh_and_td_dep(DefaultThermo.r4les(), 0.001, 100_000.0, DefaultThermo, None);
+    assert!(rh_bad.is_nan() && td_bad.is_nan());
+}
+
+#[test]
+fn cloud_cover_cloud_base_precip_radvis_hardening_and_vertical_ordering() {
+    let nan = f64::NAN;
+
+    // 1. CloudCover: p_sfc <= 0, p_sfc=NaN, ph_top=NaN poison all 4 bands across all 4 schemes,
+    //    and GeneralizedExponential alpha=NaN with prev_cc=1.0 stays NaN.
+    for scheme in [
+        CloudOverlapScheme::MaximumRandom,
+        CloudOverlapScheme::Maximum,
+        CloudOverlapScheme::Random,
+        CloudOverlapScheme::GeneralizedExponential,
+    ] {
+        let out_psfc = diagnose_cloud_cover_batch_with_constants(
+            &[10_000.0_f64, 50_000.0, 0.0],
+            &[0.3, 0.4],
+            2,
+            1,
+            scheme,
+            DecorrLatMode::Constant,
+            Some(&[25_000.0, 75_000.0]),
+            Some(&[230.0, 275.0]),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out_psfc.tcc[0].is_nan()
+                && out_psfc.hcc[0].is_nan()
+                && out_psfc.mcc[0].is_nan()
+                && out_psfc.lcc[0].is_nan(),
+            "{scheme:?} failed p_sfc=0 poison"
+        );
+
+        let out_phtop = diagnose_cloud_cover_batch_with_constants(
+            &[10_000.0, nan, 100_000.0],
+            &[0.3, 0.4],
+            2,
+            1,
+            scheme,
+            DecorrLatMode::Constant,
+            Some(&[25_000.0, 75_000.0]),
+            Some(&[230.0, 275.0]),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            out_phtop.tcc[0].is_nan()
+                && out_phtop.hcc[0].is_nan()
+                && out_phtop.mcc[0].is_nan()
+                && out_phtop.lcc[0].is_nan(),
+            "{scheme:?} failed ph_top=NaN poison"
+        );
+    }
+
+    let out_alpha_nan = diagnose_cloud_cover_batch_with_constants(
+        &[10_000.0, 50_000.0, 100_000.0],
+        &[1.0, 0.5],
+        2,
+        1,
+        CloudOverlapScheme::GeneralizedExponential,
+        DecorrLatMode::Constant,
+        Some(&[25_000.0, nan]),
+        Some(&[230.0, 275.0]),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(out_alpha_nan.tcc[0].is_nan() && out_alpha_nan.mcc[0].is_nan());
+
+    // 2. CloudBase: all-NaN column propagates NaN across all 6 outputs; k_glob=0 included when p[0] > twetb_p_min
+    let cb_nan = diagnose_cloud_base_and_levels_batch_with_constants(
+        &[nan, nan, nan],
+        &[nan, nan, nan],
+        &[nan, nan, nan],
+        &[nan, nan, nan],
+        &[nan, nan, nan],
+        &[nan, nan, nan],
+        &[nan, nan, nan],
+        3,
+        1,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        cb_nan.cbase_m[0].is_nan()
+            && cb_nan.ceiling_m[0].is_nan()
+            && cb_nan.zero_deg_level_m[0].is_nan()
+            && cb_nan.minus10_deg_level_m[0].is_nan()
+            && cb_nan.twetb_0c_level_m[0].is_nan()
+            && cb_nan.twetb_1c_level_m[0].is_nan()
+    );
+
+    // Truncated BL grid: p[0] = 75_000 Pa > 6000 Pa, cloud base only at k_glob = 0
+    let cb_k0 = diagnose_cloud_base_and_levels_batch_with_constants(
+        &[75_000.0, 90_000.0, 100_000.0],
+        &[270.0, 276.0, 282.0],
+        &[0.002, 0.004, 0.006],
+        &[2.0e-4, 0.0, 0.0],
+        &[0.0, 0.0, 0.0],
+        &[0.8, 0.0, 0.0],
+        &[2_500.0 * RG, 1_000.0 * RG, 100.0 * RG],
+        3,
+        1,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!((cb_k0.cbase_m[0] - 2_500.0).abs() < 1.0e-12);
+    assert!((cb_k0.ceiling_m[0] - 2_500.0).abs() < 1.0e-12);
+    assert!(cb_k0.zero_deg_level_m[0] > 1_000.0 && cb_k0.zero_deg_level_m[0] < 2_500.0);
+
+    // 3. PrecipType: NaN handling & CloudFogConstants precip threshold exposure
+    let pt_nan = diagnose_precip_type_batch_with_constants(
+        &[0.0, nan, 0.0, 0.0, 0.0],
+        &[0.0, 0.0, 0.0, 0.0, 0.0],
+        &[2.0e-4, 0.0, 0.0, 2.0e-4, 2.0e-4],
+        &[0.0, 0.0, 0.0, 0.0, 0.0],
+        &[nan, 0.5, nan, nan, nan],
+        &[nan, 280.0, nan, 270.0, 280.0],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(pt_nan.precip_type, vec![0, 0, 0, 0, 1]);
+    assert!(pt_nan.freezing_rain_flux[0].is_nan());
+    assert!(pt_nan.freezing_rain_flux[1].is_nan());
+    assert_eq!(pt_nan.freezing_rain_flux[2], 0.0);
+    assert!(pt_nan.freezing_rain_flux[3].is_nan());
+    assert_eq!(pt_nan.freezing_rain_flux[4], 0.0);
+
+    // Custom precip thresholds + validation
+    let def_cf = CloudFogConstants::default();
+    for bad_cf in [
+        CloudFogConstants {
+            precip_warm_rain_frac_min: 1.0,
+            ..def_cf
+        },
+        CloudFogConstants {
+            precip_warm_sleet_frac_min: 0.9,
+            precip_warm_rain_frac_min: 0.8,
+            ..def_cf
+        },
+        CloudFogConstants {
+            precip_toprfz_drizzle_frac_max: 0.3,
+            precip_toprfz_pellet_frac_min: 0.2,
+            ..def_cf
+        },
+        CloudFogConstants {
+            precip_cold_rain_frac_thresh: 0.0,
+            ..def_cf
+        },
+        CloudFogConstants {
+            ifsrad_rsaswa: -0.2,
+            ..def_cf
+        },
+    ] {
+        assert!(ResolvedCloudFogConstants::new(bad_cf).is_err());
+    }
+    let custom_pt_cf = CloudFogConstants {
+        precip_warm_rain_frac_min: 0.95,
+        ..def_cf
+    };
+    let pt_custom = diagnose_precip_type_batch_with_constants(
+        &[0.0],
+        &[0.0],
+        &[9.0e-5],
+        &[1.0e-5],
+        &[0.5],
+        &[280.0],
+        None,
+        Some(&custom_pt_cf),
+    )
+    .unwrap();
+    // rainfrac = 0.90 <= 0.95 -> sleet (7) instead of rain (1)
+    assert_eq!(pt_custom.precip_type, vec![7]);
+
+    // 4. Negative aer_ext clamped to 0.0 in radvis
+    let vis_neg = diagnose_visibility_batch_with_constants(
+        &[101_325.0],
+        &[285.0],
+        &[0.0],
+        &[0.0],
+        &[0.0],
+        &[0.0],
+        Some(&[-1.0e-4]),
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(vis_neg.vis_regime[0], 0);
+    assert!((vis_neg.vis_all[0] - 1.0e5).abs() < 1.0e-8);
+
+    // 5. Vertical ordering guard (monolithic & streaming reject inverted bottom-up, allow constant & NaN)
+    // Constant rows must NOT trigger false positives
+    let cc_const = diagnose_cloud_cover_batch_with_constants(
+        &[50_000.0, 50_000.0, 100_000.0],
+        &[0.2, 0.3],
+        2,
+        1,
+        CloudOverlapScheme::Maximum,
+        DecorrLatMode::Constant,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(cc_const.is_ok());
+
+    // Inverted CloudCover fails without mutating accumulator state
+    let mut acc_cc_inv = StreamingCloudCoverAccumulator::new(
+        3,
+        1,
+        &[10_000.0],
+        CloudOverlapScheme::Maximum,
+        DecorrLatMode::Constant,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        acc_cc_inv.feed_chunk(&[90_000.0, 50_000.0], &[0.1, 0.2], None, None, 0, 2),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    // next_k must not have advanced on error, so valid chunk from k_start=0 still works after!
+    assert!(acc_cc_inv
+        .feed_chunk(&[20_000.0, 50_000.0], &[0.1, 0.2], None, None, 0, 2)
+        .is_ok());
+
+    // Inverted CloudBase & SeaFog fail on both monolithic and chunked streaming
+    let p_inv = [99_000.0, 85_000.0, 70_000.0];
+    let g_inv = [100.0 * RG, 1_500.0 * RG, 3_000.0 * RG];
+    let z3 = [0.0; 3];
+    let t3 = [285.0, 275.0, 265.0];
+    let q3 = [0.008, 0.004, 0.001];
+    assert!(matches!(
+        diagnose_cloud_base_and_levels_batch_with_constants(
+            &p_inv, &t3, &q3, &z3, &z3, &z3, &g_inv, 3, 1, None, None, None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_sea_fog_batch_with_constants(
+            &t3,
+            &q3,
+            &p_inv,
+            &g_inv,
+            &z3,
+            &z3,
+            &z3,
+            &z3,
+            &z3,
+            3,
+            1,
+            None,
+            None,
+            None,
+            None,
+            VisibilityAlgorithm::ObsFit,
+            None,
+            None,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Cross-chunk inversion in SeaFog streaming
+    let mut acc_sf_inv =
+        StreamingSeaFogAccumulator::new(3, 1, VisibilityAlgorithm::ObsFit, None, None, None)
+            .unwrap();
+    assert!(acc_sf_inv
+        .feed_chunk(
+            &[280.0],
+            &[0.005],
+            &[95_000.0],
+            &[500.0 * RG],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            None,
+            2,
+            3,
+        )
+        .is_ok());
+    assert!(matches!(
+        acc_sf_inv.feed_chunk(
+            &[282.0, 285.0],
+            &[0.005, 0.005],
+            &[90_000.0, 99_000.0],
+            &[1_000.0 * RG, 200.0 * RG],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            None,
+            0,
+            2,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // 6. Negative precip flux inputs clamped per-component without cancelling valid fluxes
+    let pt_neg = diagnose_precip_type_batch_with_constants(
+        &[2.0e-4, -1.0e-4, 0.0],
+        &[0.0, 0.0, 2.0e-4],
+        &[-2.0e-4, -1.0e-4, -5.0e-4],
+        &[0.0, 0.0, 0.0],
+        &[-0.2, 0.5, -0.5],
+        &[280.0, 280.0, 270.0],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(pt_neg.precip_type, vec![1, 0, 5]);
+    assert_eq!(pt_neg.freezing_rain_flux, vec![0.0, 0.0, 0.0]);
+
+    // 7. chunk_levels == 1 boundary parity + p_mid / p_sfc / cross-chunk inversions
+    let nlev_c = 5;
+    let ncol_c = 2;
+    let ph_c = [
+        10_000.0, 10_000.0, 30_000.0, 30_000.0, 55_000.0, 55_000.0, 80_000.0, 80_000.0, 95_000.0,
+        95_000.0, 101_000.0, 101_000.0,
+    ];
+    let pm_c = [
+        20_000.0, 20_000.0, 42_500.0, 42_500.0, 67_500.0, 67_500.0, 87_500.0, 87_500.0, 98_000.0,
+        98_000.0,
+    ];
+    let t_c = [
+        220.0, 225.0, 240.0, 245.0, 260.0, 262.0, 276.0, 277.0, 286.0, 288.0,
+    ];
+    let q_c = [
+        1e-4, 1e-4, 5e-4, 4e-4, 2e-3, 1.5e-3, 6e-3, 5e-3, 1.1e-2, 1.0e-2,
+    ];
+    let ql_c = [0.0, 0.0, 1e-5, 0.0, 2e-4, 1e-4, 3e-4, 0.0, 0.0, 1e-4];
+    let qi_c = [1e-4, 0.0, 5e-5, 1e-4, 0.0, 5e-5, 0.0, 0.0, 0.0, 0.0];
+    let cc_c = [0.4, 0.0, 0.3, 0.5, 0.6, 0.2, 0.7, 0.1, 0.0, 0.8];
+    let g_c = [
+        15_000.0 * RG,
+        15_000.0 * RG,
+        7_000.0 * RG,
+        7_000.0 * RG,
+        3_500.0 * RG,
+        3_500.0 * RG,
+        1_200.0 * RG,
+        1_200.0 * RG,
+        300.0 * RG,
+        300.0 * RG,
+    ];
+
+    let cc_mono = diagnose_cloud_cover_batch_with_constants(
+        &ph_c,
+        &cc_c,
+        nlev_c,
+        ncol_c,
+        CloudOverlapScheme::GeneralizedExponential,
+        DecorrLatMode::Constant,
+        Some(&pm_c),
+        Some(&t_c),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let mut acc_cc_1 = StreamingCloudCoverAccumulator::new(
+        nlev_c,
+        ncol_c,
+        &ph_c[nlev_c * ncol_c..],
+        CloudOverlapScheme::GeneralizedExponential,
+        DecorrLatMode::Constant,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    for k in 0..nlev_c {
+        let s = k * ncol_c;
+        let e = s + ncol_c;
+        let done = acc_cc_1
+            .feed_chunk(
+                &ph_c[s..e],
+                &cc_c[s..e],
+                Some(&pm_c[s..e]),
+                Some(&t_c[s..e]),
+                k,
+                k + 1,
+            )
+            .unwrap();
+        assert!(!done);
+    }
+    let assert_close_nan = |actual: &[f64], expected: &[f64], tol: f64| {
+        assert_eq!(actual.len(), expected.len());
+        for (&a, &b) in actual.iter().zip(expected.iter()) {
+            if a.is_nan() && b.is_nan() {
+                continue;
+            }
+            assert!((a - b).abs() <= tol, "actual {a} != expected {b}");
+        }
+    };
+    let cc_s1 = acc_cc_1.finalize().unwrap();
+    assert_close_nan(&cc_s1.tcc, &cc_mono.tcc, 1e-12);
+    assert_close_nan(&cc_s1.hcc, &cc_mono.hcc, 1e-12);
+    assert_close_nan(&cc_s1.mcc, &cc_mono.mcc, 1e-12);
+    assert_close_nan(&cc_s1.lcc, &cc_mono.lcc, 1e-12);
+
+    let cb_mono = diagnose_cloud_base_and_levels_batch_with_constants(
+        &pm_c, &t_c, &q_c, &ql_c, &qi_c, &cc_c, &g_c, nlev_c, ncol_c, None, None, None,
+    )
+    .unwrap();
+    let mut acc_cb_1 = StreamingCloudBaseAccumulator::new(nlev_c, ncol_c, None, None).unwrap();
+    for k in (0..nlev_c).rev() {
+        let s = k * ncol_c;
+        let e = s + ncol_c;
+        let _ = acc_cb_1
+            .feed_chunk(
+                &pm_c[s..e],
+                &t_c[s..e],
+                &q_c[s..e],
+                &ql_c[s..e],
+                &qi_c[s..e],
+                &cc_c[s..e],
+                &g_c[s..e],
+                k,
+                k + 1,
+            )
+            .unwrap();
+    }
+    let cb_s1 = acc_cb_1.finalize().unwrap();
+    assert_close_nan(&cb_s1.cbase_m, &cb_mono.cbase_m, 1e-12);
+    assert_close_nan(&cb_s1.ceiling_m, &cb_mono.ceiling_m, 1e-12);
+    assert_close_nan(&cb_s1.zero_deg_level_m, &cb_mono.zero_deg_level_m, 1e-12);
+    assert_close_nan(
+        &cb_s1.minus10_deg_level_m,
+        &cb_mono.minus10_deg_level_m,
+        1e-12,
+    );
+    assert_close_nan(&cb_s1.twetb_0c_level_m, &cb_mono.twetb_0c_level_m, 1e-12);
+    assert_close_nan(&cb_s1.twetb_1c_level_m, &cb_mono.twetb_1c_level_m, 1e-12);
+
+    // CloudCover p_mid inversion + p_sfc < p_half_top[nlev-1] + cross-chunk p_half_top/p_mid inversion
+    assert!(matches!(
+        diagnose_cloud_cover_batch_with_constants(
+            &[10_000.0, 50_000.0, 100_000.0],
+            &[0.1, 0.2],
+            2,
+            1,
+            CloudOverlapScheme::GeneralizedExponential,
+            DecorrLatMode::Constant,
+            Some(&[80_000.0, 40_000.0]),
+            Some(&[240.0, 260.0]),
+            None,
+            None,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_cloud_cover_batch_with_constants(
+            &[10_000.0, 95_000.0, 90_000.0],
+            &[0.1, 0.2],
+            2,
+            1,
+            CloudOverlapScheme::Maximum,
+            DecorrLatMode::Constant,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    let mut acc_cc_cross = StreamingCloudCoverAccumulator::new(
+        2,
+        1,
+        &[100_000.0],
+        CloudOverlapScheme::GeneralizedExponential,
+        DecorrLatMode::Constant,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(acc_cc_cross
+        .feed_chunk(&[40_000.0], &[0.2], Some(&[60_000.0]), Some(&[250.0]), 0, 1)
+        .is_ok());
+    assert!(matches!(
+        acc_cc_cross.feed_chunk(&[35_000.0], &[0.3], Some(&[70_000.0]), Some(&[270.0]), 1, 2),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_cc_cross.feed_chunk(&[50_000.0], &[0.3], Some(&[55_000.0]), Some(&[270.0]), 1, 2),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(acc_cc_cross
+        .feed_chunk(&[50_000.0], &[0.3], Some(&[70_000.0]), Some(&[270.0]), 1, 2)
+        .is_ok());
+
+    // CloudBase cross-chunk inversion (p and geom) without mutating next_k
+    let mut acc_cb_cross = StreamingCloudBaseAccumulator::new(2, 1, None, None).unwrap();
+    assert!(acc_cb_cross
+        .feed_chunk(
+            &[95_000.0],
+            &[285.0],
+            &[0.008],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[500.0 * RG],
+            1,
+            2,
+        )
+        .is_ok());
+    assert!(matches!(
+        acc_cb_cross.feed_chunk(
+            &[98_000.0],
+            &[275.0],
+            &[0.004],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[1_500.0 * RG],
+            0,
+            1,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        acc_cb_cross.feed_chunk(
+            &[85_000.0],
+            &[275.0],
+            &[0.004],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[300.0 * RG],
+            0,
+            1,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(acc_cb_cross
+        .feed_chunk(
+            &[85_000.0],
+            &[275.0],
+            &[0.004],
+            &[0.0],
+            &[0.0],
+            &[0.0],
+            &[1_500.0 * RG],
+            0,
+            1,
+        )
+        .is_ok());
+}
