@@ -195,18 +195,39 @@ impl<'a, T: FullposFloat> StridedLayout<'a, T> {
     }
 }
 
-/// Raw mutable pointer wrapper for strictly disjoint parallel tile writes into
-/// `(n_outer, nout, n_inner)` output buffers without intermediate full-grid transposes.
-#[derive(Clone, Copy)]
-struct DisjointMutPtr<T>(*mut T);
+/// Split a `(n_outer, nout, n_inner)` output buffer into disjoint `(outer, ColTileMut)` tasks.
+fn collect_strided_col_tiles<'a, T>(
+    out: &'a mut [T],
+    n_outer: usize,
+    nout: usize,
+    n_inner: usize,
+    tile_cols: usize,
+) -> Result<Vec<(usize, fullpos_core::ColTileMut<'a, T>)>> {
+    let slab_len = nout * n_inner;
+    let n_tiles_inner = n_inner.div_ceil(tile_cols);
+    let mut tasks = Vec::with_capacity(n_outer * n_tiles_inner);
+    for (outer, slab) in out.chunks_exact_mut(slab_len).enumerate() {
+        for tile in fullpos_core::split_col_tiles(slab, nout, n_inner, tile_cols)? {
+            tasks.push((outer, tile));
+        }
+    }
+    Ok(tasks)
+}
 
-// SAFETY: `DisjointMutPtr` is only used to write to mathematically disjoint
-// `(outer, col_start..col_end)` index ranges across Rayon tasks; no element is ever
-// aliased or read concurrently.
-unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
-// SAFETY: Each Rayon task only writes to its disjoint `(outer, col_start..col_end)`
-// index range, so sharing `DisjointMutPtr<T>` across threads causes no aliasing or races.
-unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
+/// Scatter column-major `out_tile` (`tile.width() * nout`) into level-major `ColTileMut`.
+#[inline]
+fn scatter_tile_out<T: FullposFloat>(
+    tile: &mut fullpos_core::ColTileMut<'_, T>,
+    out_tile: &[f64],
+    nout: usize,
+) {
+    for m in 0..nout {
+        let row = tile.level_mut(m);
+        for (lj, dst) in row.iter_mut().enumerate() {
+            *dst = T::from_f64(out_tile[lj * nout + m]);
+        }
+    }
+}
 
 // ============================================================================
 // 1. Equations of State: TEOS-10 (Roquet et al. 2015), EOS-80 (UNESCO 1983),
@@ -1212,9 +1233,7 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
 
     // General strided path: `(n_outer, nlev, n_inner)` with L1/L2 column-tile gather/scatter.
     let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
-    let total_tiles = n_outer * n_tiles_inner;
-    let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+    let tasks = collect_strided_col_tiles(&mut out, n_outer, nout, n_inner, vertical_tile)?;
 
     struct TileBufs {
         val_tile: Vec<f64>,
@@ -1240,11 +1259,11 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
         scratch: DepthColScratch::new(nlev),
     };
 
-    let run_strided_tile = |bufs: &mut TileBufs, task_idx: usize| -> Result<()> {
-        let outer = task_idx / n_tiles_inner;
-        let ti = task_idx % n_tiles_inner;
-        let col_start = ti * vertical_tile;
-        let tile_len = (n_inner - col_start).min(vertical_tile);
+    let run_strided_tile = |bufs: &mut TileBufs,
+                            (outer, mut tile): (usize, fullpos_core::ColTileMut<'_, T>)|
+     -> Result<()> {
+        let col_start = tile.col_start();
+        let tile_len = tile.width();
 
         StridedLayout::Full3D(values).gather_tile(
             outer,
@@ -1289,29 +1308,18 @@ pub fn ocean_vertical_interp_depth_strided<T: FullposFloat>(
             )?;
         }
 
-        let outer_base = outer * nout * n_inner;
-        let ptr = out_ptr;
-        for m in 0..nout {
-            let row_base = outer_base + m * n_inner + col_start;
-            for lj in 0..tile_len {
-                // SAFETY: Each `(outer, ti)` task owns a strictly disjoint `[col_start..col_start+tile_len)`
-                // range in `out`, so `row_base + lj` is uniquely written by this task.
-                unsafe {
-                    *ptr.0.add(row_base + lj) = T::from_f64(bufs.out_tile[lj * nout + m]);
-                }
-            }
-        }
+        scatter_tile_out(&mut tile, &bufs.out_tile, nout);
         Ok(())
     };
 
     if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-        (0..total_tiles)
+        tasks
             .into_par_iter()
             .try_for_each_init(make_bufs, run_strided_tile)?;
     } else {
         let mut bufs = make_bufs();
-        for task_idx in 0..total_tiles {
-            run_strided_tile(&mut bufs, task_idx)?;
+        for task in tasks {
+            run_strided_tile(&mut bufs, task)?;
         }
     }
 
@@ -1655,9 +1663,7 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
     }
 
     let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
-    let total_tiles = n_outer * n_tiles_inner;
-    let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+    let tasks = collect_strided_col_tiles(&mut out, n_outer, nout, n_inner, vertical_tile)?;
 
     struct ConsBufs {
         val_tile: Vec<f64>,
@@ -1687,11 +1693,11 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
         src_val: Vec::with_capacity(nlev),
     };
 
-    let run_tile = |bufs: &mut ConsBufs, task_idx: usize| -> Result<()> {
-        let outer = task_idx / n_tiles_inner;
-        let ti = task_idx % n_tiles_inner;
-        let col_start = ti * vertical_tile;
-        let tile_len = (n_inner - col_start).min(vertical_tile);
+    let run_tile = |bufs: &mut ConsBufs,
+                    (outer, mut tile): (usize, fullpos_core::ColTileMut<'_, T>)|
+     -> Result<()> {
+        let col_start = tile.col_start();
+        let tile_len = tile.width();
 
         StridedLayout::Full3D(values).gather_tile(
             outer,
@@ -1749,29 +1755,18 @@ pub fn ocean_conservative_remap_depth_strided<T: FullposFloat>(
             )?;
         }
 
-        let outer_base = outer * nout * n_inner;
-        let ptr = out_ptr;
-        for m in 0..nout {
-            let row_base = outer_base + m * n_inner + col_start;
-            for lj in 0..tile_len {
-                // SAFETY: Each `(outer, ti)` task owns a strictly disjoint `[col_start..col_start+tile_len)`
-                // range in `out`.
-                unsafe {
-                    *ptr.0.add(row_base + lj) = T::from_f64(bufs.out_tile[lj * nout + m]);
-                }
-            }
-        }
+        scatter_tile_out(&mut tile, &bufs.out_tile, nout);
         Ok(())
     };
 
     if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-        (0..total_tiles)
+        tasks
             .into_par_iter()
             .try_for_each_init(make_bufs, run_tile)?;
     } else {
         let mut bufs = make_bufs();
-        for task_idx in 0..total_tiles {
-            run_tile(&mut bufs, task_idx)?;
+        for task in tasks {
+            run_tile(&mut bufs, task)?;
         }
     }
 
@@ -2007,52 +2002,39 @@ pub fn ocean_sigma_to_depth_strided<T: FullposFloat>(
     }
 
     let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
-    let total_tiles = n_outer * n_tiles_inner;
-    let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+    let tasks = collect_strided_col_tiles(&mut out, n_outer, ns, n_inner, vertical_tile)?;
 
-    let run_tile = |z_tile: &mut Vec<f64>, task_idx: usize| {
-        let outer = task_idx / n_tiles_inner;
-        let ti = task_idx % n_tiles_inner;
-        let col_start = ti * vertical_tile;
-        let tile_len = (n_inner - col_start).min(vertical_tile);
-        for lj in 0..tile_len {
-            let h = bathymetry.get_f64(outer, col_start + lj, n_inner);
-            let zeta = ssh
-                .map(|z| z.get_f64(outer, col_start + lj, n_inner))
-                .unwrap_or(0.0);
-            fill_sigma_depth_col(
-                &s_up,
-                c_up.as_deref(),
-                h,
-                zeta,
-                hc,
-                vtransform,
-                positive_down,
-                &mut z_tile[lj * ns..(lj + 1) * ns],
-            );
-        }
-        let outer_base = outer * ns * n_inner;
-        let ptr = out_ptr;
-        for k in 0..ns {
-            let row_base = outer_base + k * n_inner + col_start;
+    let run_tile =
+        |z_tile: &mut Vec<f64>, (outer, mut tile): (usize, fullpos_core::ColTileMut<'_, T>)| {
+            let col_start = tile.col_start();
+            let tile_len = tile.width();
             for lj in 0..tile_len {
-                // SAFETY: Each `(outer, ti)` owns a disjoint column range.
-                unsafe {
-                    *ptr.0.add(row_base + lj) = T::from_f64(z_tile[lj * ns + k]);
-                }
+                let h = bathymetry.get_f64(outer, col_start + lj, n_inner);
+                let zeta = ssh
+                    .map(|z| z.get_f64(outer, col_start + lj, n_inner))
+                    .unwrap_or(0.0);
+                fill_sigma_depth_col(
+                    &s_up,
+                    c_up.as_deref(),
+                    h,
+                    zeta,
+                    hc,
+                    vtransform,
+                    positive_down,
+                    &mut z_tile[lj * ns..(lj + 1) * ns],
+                );
             }
-        }
-    };
+            scatter_tile_out(&mut tile, z_tile, ns);
+        };
 
     if should_parallelize(n_outer * n_inner * ns) {
-        (0..total_tiles)
+        tasks
             .into_par_iter()
             .for_each_init(|| vec![0.0_f64; vertical_tile * ns], run_tile);
     } else {
         let mut z_tile = vec![0.0_f64; vertical_tile * ns];
-        for task_idx in 0..total_tiles {
-            run_tile(&mut z_tile, task_idx);
+        for task in tasks {
+            run_tile(&mut z_tile, task);
         }
     }
 
@@ -2130,13 +2112,6 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
     let mut out = vec![T::ZERO; n_outer * nout * n_inner];
 
     let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
-    let total_tiles = if n_inner == 1 {
-        n_outer.div_ceil(vertical_tile)
-    } else {
-        n_outer * n_tiles_inner
-    };
-    let out_ptr = DisjointMutPtr(out.as_mut_ptr());
 
     struct SigmaBufs {
         val_tile: Vec<f64>,
@@ -2164,90 +2139,103 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
         src_val: Vec::with_capacity(nlev),
     };
 
-    let run_tile = |bufs: &mut SigmaBufs, task_idx: usize| -> Result<()> {
-        if n_inner == 1 {
-            let col_start = task_idx * vertical_tile;
-            let tile_len = (n_outer - col_start).min(vertical_tile);
-            for lj in 0..tile_len {
-                let j = col_start + lj;
-                let v_row = &values[j * nlev..(j + 1) * nlev];
-                let v_dst = &mut bufs.val_tile[lj * nlev..(lj + 1) * nlev];
-                for k in 0..nlev {
-                    v_dst[k] = v_row[k].to_f64();
-                }
-                let sz_col: &[f64] = match src_z {
-                    StridedLayout::Uniform1D(_) => &uniform_src_z,
-                    StridedLayout::Spatial2D(s) => {
-                        let dst = &mut bufs.sz_tile[lj * src_z_len..(lj + 1) * src_z_len];
-                        for k in 0..src_z_len {
-                            dst[k] = s[k].to_f64();
+    if n_inner == 1 {
+        let run_inner1_tile =
+            |bufs: &mut SigmaBufs, (ti, out_chunk): (usize, &mut [T])| -> Result<()> {
+                let col_start = ti * vertical_tile;
+                let tile_len = out_chunk.len() / nout;
+                for lj in 0..tile_len {
+                    let j = col_start + lj;
+                    let v_row = &values[j * nlev..(j + 1) * nlev];
+                    let v_dst = &mut bufs.val_tile[lj * nlev..(lj + 1) * nlev];
+                    for k in 0..nlev {
+                        v_dst[k] = v_row[k].to_f64();
+                    }
+                    let sz_col: &[f64] = match src_z {
+                        StridedLayout::Uniform1D(_) => &uniform_src_z,
+                        StridedLayout::Spatial2D(s) => {
+                            let dst = &mut bufs.sz_tile[lj * src_z_len..(lj + 1) * src_z_len];
+                            for k in 0..src_z_len {
+                                dst[k] = s[k].to_f64();
+                            }
+                            dst
                         }
-                        dst
-                    }
-                    StridedLayout::Full3D(s) => {
-                        let row = &s[j * src_z_len..(j + 1) * src_z_len];
-                        let dst = &mut bufs.sz_tile[lj * src_z_len..(lj + 1) * src_z_len];
-                        for k in 0..src_z_len {
-                            dst[k] = row[k].to_f64();
+                        StridedLayout::Full3D(s) => {
+                            let row = &s[j * src_z_len..(j + 1) * src_z_len];
+                            let dst = &mut bufs.sz_tile[lj * src_z_len..(lj + 1) * src_z_len];
+                            for k in 0..src_z_len {
+                                dst[k] = row[k].to_f64();
+                            }
+                            dst
                         }
-                        dst
+                    };
+                    let h = bathymetry.get_f64(j, 0, 1);
+                    let zeta = ssh.map(|z| z.get_f64(j, 0, 1)).unwrap_or(0.0);
+                    fill_sigma_depth_col(
+                        &s_up,
+                        c_up.as_deref(),
+                        h,
+                        zeta,
+                        hc,
+                        vtransform,
+                        pos_down,
+                        &mut bufs.dz_col,
+                    );
+                    let o_col = &mut bufs.out_tile[lj * nout..(lj + 1) * nout];
+                    if conservative {
+                        conservative_remap_column(
+                            sz_col,
+                            v_dst,
+                            &bufs.dz_col,
+                            o_col,
+                            Some(h),
+                            pos_down,
+                            &mut bufs.src_a,
+                            &mut bufs.src_b,
+                            &mut bufs.src_val,
+                        )?;
+                    } else {
+                        interp_depth_column(
+                            sz_col,
+                            v_dst,
+                            &bufs.dz_col,
+                            o_col,
+                            method,
+                            extrapolate,
+                            known_sign,
+                            Some(h),
+                            pos_down,
+                            &mut bufs.depth_scratch,
+                        )?;
                     }
-                };
-                let h = bathymetry.get_f64(j, 0, 1);
-                let zeta = ssh.map(|z| z.get_f64(j, 0, 1)).unwrap_or(0.0);
-                fill_sigma_depth_col(
-                    &s_up,
-                    c_up.as_deref(),
-                    h,
-                    zeta,
-                    hc,
-                    vtransform,
-                    pos_down,
-                    &mut bufs.dz_col,
-                );
-                let o_col = &mut bufs.out_tile[lj * nout..(lj + 1) * nout];
-                if conservative {
-                    conservative_remap_column(
-                        sz_col,
-                        v_dst,
-                        &bufs.dz_col,
-                        o_col,
-                        Some(h),
-                        pos_down,
-                        &mut bufs.src_a,
-                        &mut bufs.src_b,
-                        &mut bufs.src_val,
-                    )?;
-                } else {
-                    interp_depth_column(
-                        sz_col,
-                        v_dst,
-                        &bufs.dz_col,
-                        o_col,
-                        method,
-                        extrapolate,
-                        known_sign,
-                        Some(h),
-                        pos_down,
-                        &mut bufs.depth_scratch,
-                    )?;
-                }
-                let ptr = out_ptr;
-                let dst_base = j * nout;
-                for m in 0..nout {
-                    // SAFETY: Each `task_idx` owns a disjoint `[col_start..col_start+tile_len)` range.
-                    unsafe {
-                        *ptr.0.add(dst_base + m) = T::from_f64(o_col[m]);
+                    let dst_row = &mut out_chunk[lj * nout..(lj + 1) * nout];
+                    for m in 0..nout {
+                        dst_row[m] = T::from_f64(o_col[m]);
                     }
                 }
-            }
-            return Ok(());
-        }
+                Ok(())
+            };
 
-        let outer = task_idx / n_tiles_inner;
-        let ti = task_idx % n_tiles_inner;
-        let col_start = ti * vertical_tile;
-        let tile_len = (n_inner - col_start).min(vertical_tile);
+        if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
+            out.par_chunks_mut(vertical_tile * nout)
+                .enumerate()
+                .try_for_each_init(make_bufs, run_inner1_tile)?;
+        } else {
+            let mut bufs = make_bufs();
+            for chunk in out.chunks_mut(vertical_tile * nout).enumerate() {
+                run_inner1_tile(&mut bufs, chunk)?;
+            }
+        }
+        return Ok(out);
+    }
+
+    let tasks = collect_strided_col_tiles(&mut out, n_outer, nout, n_inner, vertical_tile)?;
+
+    let run_tile = |bufs: &mut SigmaBufs,
+                    (outer, mut tile): (usize, fullpos_core::ColTileMut<'_, T>)|
+     -> Result<()> {
+        let col_start = tile.col_start();
+        let tile_len = tile.width();
 
         StridedLayout::Full3D(values).gather_tile(
             outer,
@@ -2318,28 +2306,18 @@ pub fn ocean_vertical_interp_sigma_strided<T: FullposFloat>(
             }
         }
 
-        let outer_base = outer * nout * n_inner;
-        let ptr = out_ptr;
-        for m in 0..nout {
-            let row_base = outer_base + m * n_inner + col_start;
-            for lj in 0..tile_len {
-                // SAFETY: Each `(outer, ti)` owns a disjoint column range.
-                unsafe {
-                    *ptr.0.add(row_base + lj) = T::from_f64(bufs.out_tile[lj * nout + m]);
-                }
-            }
-        }
+        scatter_tile_out(&mut tile, &bufs.out_tile, nout);
         Ok(())
     };
 
     if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-        (0..total_tiles)
+        tasks
             .into_par_iter()
             .try_for_each_init(make_bufs, run_tile)?;
     } else {
         let mut bufs = make_bufs();
-        for task_idx in 0..total_tiles {
-            run_tile(&mut bufs, task_idx)?;
+        for task in tasks {
+            run_tile(&mut bufs, task)?;
         }
     }
 
@@ -2973,9 +2951,7 @@ pub fn ocean_vertical_interp_isopycnal_strided<T: FullposFloat>(
     }
 
     let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
-    let n_tiles_inner = n_inner.div_ceil(vertical_tile);
-    let total_tiles = n_outer * n_tiles_inner;
-    let out_ptr = DisjointMutPtr(out.as_mut_ptr());
+    let tasks = collect_strided_col_tiles(&mut out, n_outer, nout, n_inner, vertical_tile)?;
 
     struct IsoBufs {
         val_tile: Vec<f64>,
@@ -3005,94 +2981,80 @@ pub fn ocean_vertical_interp_isopycnal_strided<T: FullposFloat>(
         scratch: IsopycnalScratch::new(nlev),
     };
 
-    let run_tile = |bufs: &mut IsoBufs, task_idx: usize| {
-        let outer = task_idx / n_tiles_inner;
-        let ti = task_idx % n_tiles_inner;
-        let col_start = ti * vertical_tile;
-        let tile_len = (n_inner - col_start).min(vertical_tile);
+    let run_tile =
+        |bufs: &mut IsoBufs, (outer, mut tile): (usize, fullpos_core::ColTileMut<'_, T>)| {
+            let col_start = tile.col_start();
+            let tile_len = tile.width();
 
-        if uniform_val.is_empty() {
-            values.gather_tile(
-                outer,
-                col_start,
-                tile_len,
-                nlev,
-                n_inner,
-                &mut bufs.val_tile,
-            );
-        }
-        if uniform_den.is_empty() {
-            density.gather_tile(
-                outer,
-                col_start,
-                tile_len,
-                nlev,
-                n_inner,
-                &mut bufs.den_tile,
-            );
-        }
-        if uniform_sig.is_empty() {
-            target_sigma.gather_tile(
-                outer,
-                col_start,
-                tile_len,
-                nout,
-                n_inner,
-                &mut bufs.sig_tile,
-            );
-        }
-
-        for lj in 0..tile_len {
-            let v_col = if uniform_val.is_empty() {
-                &bufs.val_tile[lj * nlev..(lj + 1) * nlev]
-            } else {
-                &uniform_val
-            };
-            let d_col = if uniform_den.is_empty() {
-                &bufs.den_tile[lj * nlev..(lj + 1) * nlev]
-            } else {
-                &uniform_den
-            };
-            let s_col = if uniform_sig.is_empty() {
-                &bufs.sig_tile[lj * nout..(lj + 1) * nout]
-            } else {
-                &uniform_sig
-            };
-            let o_col = &mut bufs.out_tile[lj * nout..(lj + 1) * nout];
-            interp_isopycnal_column(
-                d_col,
-                v_col,
-                s_col,
-                o_col,
-                method,
-                inversion_mode,
-                extrapolate,
-                &mut bufs.scratch,
-            );
-        }
-
-        let outer_base = outer * nout * n_inner;
-        let ptr = out_ptr;
-        for m in 0..nout {
-            let row_base = outer_base + m * n_inner + col_start;
-            for lj in 0..tile_len {
-                // SAFETY: Each `(outer, ti)` task owns a strictly disjoint `[col_start..col_start+tile_len)`
-                // range in `out`.
-                unsafe {
-                    *ptr.0.add(row_base + lj) = T::from_f64(bufs.out_tile[lj * nout + m]);
-                }
+            if uniform_val.is_empty() {
+                values.gather_tile(
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut bufs.val_tile,
+                );
             }
-        }
-    };
+            if uniform_den.is_empty() {
+                density.gather_tile(
+                    outer,
+                    col_start,
+                    tile_len,
+                    nlev,
+                    n_inner,
+                    &mut bufs.den_tile,
+                );
+            }
+            if uniform_sig.is_empty() {
+                target_sigma.gather_tile(
+                    outer,
+                    col_start,
+                    tile_len,
+                    nout,
+                    n_inner,
+                    &mut bufs.sig_tile,
+                );
+            }
+
+            for lj in 0..tile_len {
+                let v_col = if uniform_val.is_empty() {
+                    &bufs.val_tile[lj * nlev..(lj + 1) * nlev]
+                } else {
+                    &uniform_val
+                };
+                let d_col = if uniform_den.is_empty() {
+                    &bufs.den_tile[lj * nlev..(lj + 1) * nlev]
+                } else {
+                    &uniform_den
+                };
+                let s_col = if uniform_sig.is_empty() {
+                    &bufs.sig_tile[lj * nout..(lj + 1) * nout]
+                } else {
+                    &uniform_sig
+                };
+                let o_col = &mut bufs.out_tile[lj * nout..(lj + 1) * nout];
+                interp_isopycnal_column(
+                    d_col,
+                    v_col,
+                    s_col,
+                    o_col,
+                    method,
+                    inversion_mode,
+                    extrapolate,
+                    &mut bufs.scratch,
+                );
+            }
+
+            scatter_tile_out(&mut tile, &bufs.out_tile, nout);
+        };
 
     if should_parallelize(n_outer * n_inner * nlev.max(nout)) {
-        (0..total_tiles)
-            .into_par_iter()
-            .for_each_init(make_bufs, run_tile);
+        tasks.into_par_iter().for_each_init(make_bufs, run_tile);
     } else {
         let mut bufs = make_bufs();
-        for task_idx in 0..total_tiles {
-            run_tile(&mut bufs, task_idx);
+        for task in tasks {
+            run_tile(&mut bufs, task);
         }
     }
 

@@ -8,6 +8,8 @@
 //! - [`targets`]: `PPLETA`, `PPLTETA`, `PPLTP`, `PPLTW`, `FPPS`, `FPVIEW`, `model_level` (`CDCONF='M'`).
 //! - [`mod@apache`]: `APACHE` coupled `(T, U, V, Q)` interpolation and `LESCALE` PBL scaling.
 
+#![forbid(unsafe_code)]
+
 pub mod apache;
 pub mod column_cumsum;
 pub mod column_integral;

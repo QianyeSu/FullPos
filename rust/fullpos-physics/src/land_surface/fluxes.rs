@@ -4,14 +4,15 @@
 //! - `surfseb_ctl_mod.F90` (`SURFSEB_CTL`)
 //! - `sppgust_mod.F90` (`SPPGUST`)
 
-use fullpos_core::streaming::{
-    for_each_col_tile, for_each_col_tile_work, should_parallelize, STREAM_TILE_COLS,
-};
+use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::{wind_gust_turbulent_term_with_ratio, FullposError, FullposFloat, Result};
+use fullpos_core::{
+    split_col_tiles, wind_gust_turbulent_term_with_ratio, ColTileMut, FullposError, FullposFloat,
+    Result,
+};
 use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_len, ColTilePtr};
+use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len};
 
 use super::{
     clamp_soil_type, clamp_veg_type, resolve_land_surface_env, validate_pos_finite_scalar,
@@ -257,12 +258,11 @@ pub fn diagnose_surface_kinematic_fluxes_batch_with_constants<T: FullposFloat>(
         return Ok(SurfaceKinematicFluxesBatch { kmfl, khfl, kqfl });
     }
 
-    let p_km = ColTilePtr::new(&mut kmfl);
-    let p_kh = ColTilePtr::new(&mut khfl);
-    let p_kq = ColTilePtr::new(&mut kqfl);
-
-    for_each_col_tile(n, |start, end| {
-        for i in start..end {
+    let (par, tile_cols) = adaptive_tile_plan(n, n);
+    let run_tile = |(tile_idx, ((km_t, kh_t), kq_t)): (usize, ((&mut [T], &mut [T]), &mut [T]))| {
+        let start = tile_idx * tile_cols;
+        for lj in 0..km_t.len() {
+            let i = start + lj;
             let uc = u_curr.map_or(0.0, |s| s[i].to_f64());
             let vc = v_curr.map_or(0.0, |s| s[i].to_f64());
             let out = vsflx_point_core(
@@ -285,15 +285,24 @@ pub fn diagnose_surface_kinematic_fluxes_batch_with_constants<T: FullposFloat>(
                 uc,
                 vc,
             );
-            // SAFETY: `kmfl`, `khfl`, and `kqfl` each have length `n`, and `i in start..end`
-            // belongs exclusively to this worker's disjoint tile of `0..n`.
-            unsafe {
-                p_km.write(i, T::from_f64(out.kmfl));
-                p_kh.write(i, T::from_f64(out.khfl));
-                p_kq.write(i, T::from_f64(out.kqfl));
-            }
+            km_t[lj] = T::from_f64(out.kmfl);
+            kh_t[lj] = T::from_f64(out.khfl);
+            kq_t[lj] = T::from_f64(out.kqfl);
         }
-    });
+    };
+    if par {
+        kmfl.par_chunks_mut(tile_cols)
+            .zip(khfl.par_chunks_mut(tile_cols))
+            .zip(kqfl.par_chunks_mut(tile_cols))
+            .enumerate()
+            .for_each(run_tile);
+    } else {
+        kmfl.chunks_mut(tile_cols)
+            .zip(khfl.chunks_mut(tile_cols))
+            .zip(kqfl.chunks_mut(tile_cols))
+            .enumerate()
+            .for_each(run_tile);
+    }
 
     Ok(SurfaceKinematicFluxesBatch { kmfl, khfl, kqfl })
 }
@@ -597,12 +606,16 @@ pub fn diagnose_skin_conductivity_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_out = ColTilePtr::new(&mut out);
-    for_each_col_tile_work(ncol, ncol.saturating_mul(ntiles), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(ntiles));
+    let tiles = split_col_tiles(&mut out, ntiles, ncol, tile_cols)?;
+    let run_tile = |mut tile: ColTileMut<'_, T>| {
+        let j0 = tile.col_start();
+        let width = tile.width();
         let mut tsk_col = [0.0_f64; NTILES];
         let mut tsrf_col = [0.0_f64; NTILES];
         let mut out_col = [0.0_f64; NTILES];
-        for j in start..end {
+        for lj in 0..width {
+            let j = j0 + lj;
             for jt in 0..ntiles {
                 let idx = jt * ncol + j;
                 tsk_col[jt] = tskm1m[idx].to_f64();
@@ -654,15 +667,14 @@ pub fn diagnose_skin_conductivity_batch_with_constants<T: FullposFloat>(
                 lam_sat1_m,
                 &mut out_col,
             );
-            for (jt, &val) in out_col.iter().enumerate().take(ntiles) {
-                // SAFETY: `out` has length `ntiles * ncol`; `jt < ntiles` and `j in start..end`
-                // belongs exclusively to this worker's disjoint column tile of `0..ncol`.
-                unsafe {
-                    p_out.write(jt * ncol + j, T::from_f64(val));
-                }
-            }
+            tile.write_col_f64(lj, &out_col[..ntiles]);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1027,16 +1039,18 @@ pub fn diagnose_surface_energy_balance_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_js = ColTilePtr::new(&mut out.js);
-    let p_jq = ColTilePtr::new(&mut out.jq);
-    let p_ssk = ColTilePtr::new(&mut out.ssk);
-    let p_tsk = ColTilePtr::new(&mut out.tsk);
-    let p_ssh = ColTilePtr::new(&mut out.ssh);
-    let p_slh = ColTilePtr::new(&mut out.slh);
-    let p_str = ColTilePtr::new(&mut out.str);
-    let p_g0 = ColTilePtr::new(&mut out.g0);
-    let p_sl = ColTilePtr::new(&mut out.sl);
-    let p_ql = ColTilePtr::new(&mut out.ql);
+    struct SebTile<'a, T> {
+        js: ColTileMut<'a, T>,
+        jq: ColTileMut<'a, T>,
+        ssk: ColTileMut<'a, T>,
+        tsk: ColTileMut<'a, T>,
+        ssh: ColTileMut<'a, T>,
+        slh: ColTileMut<'a, T>,
+        str: ColTileMut<'a, T>,
+        g0: ColTileMut<'a, T>,
+        sl: &'a mut [T],
+        ql: &'a mut [T],
+    }
 
     let zero_tile = SebTileIn {
         sskm1m: 0.0,
@@ -1053,7 +1067,59 @@ pub fn diagnose_surface_energy_balance_batch_with_constants<T: FullposFloat>(
         lamsk: 0.0,
     };
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(ntiles), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(ntiles));
+    let mut it_js = split_col_tiles(&mut out.js, ntiles, ncol, tile_cols)?.into_iter();
+    let mut it_jq = split_col_tiles(&mut out.jq, ntiles, ncol, tile_cols)?.into_iter();
+    let mut it_ssk = split_col_tiles(&mut out.ssk, ntiles, ncol, tile_cols)?.into_iter();
+    let mut it_tsk = split_col_tiles(&mut out.tsk, ntiles, ncol, tile_cols)?.into_iter();
+    let mut it_ssh = split_col_tiles(&mut out.ssh, ntiles, ncol, tile_cols)?.into_iter();
+    let mut it_slh = split_col_tiles(&mut out.slh, ntiles, ncol, tile_cols)?.into_iter();
+    let mut it_str = split_col_tiles(&mut out.str, ntiles, ncol, tile_cols)?.into_iter();
+    let mut it_g0 = split_col_tiles(&mut out.g0, ntiles, ncol, tile_cols)?.into_iter();
+    let mut it_sl = out.sl.chunks_mut(tile_cols);
+    let mut it_ql = out.ql.chunks_mut(tile_cols);
+
+    let mut out_tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(js),
+        Some(jq),
+        Some(ssk),
+        Some(tsk),
+        Some(ssh),
+        Some(slh),
+        Some(str),
+        Some(g0),
+        Some(sl),
+        Some(ql),
+    ) = (
+        it_js.next(),
+        it_jq.next(),
+        it_ssk.next(),
+        it_tsk.next(),
+        it_ssh.next(),
+        it_slh.next(),
+        it_str.next(),
+        it_g0.next(),
+        it_sl.next(),
+        it_ql.next(),
+    ) {
+        out_tiles.push(SebTile {
+            js,
+            jq,
+            ssk,
+            tsk,
+            ssh,
+            slh,
+            str,
+            g0,
+            sl,
+            ql,
+        });
+    }
+
+    let run_tile = |mut out_tile: SebTile<'_, T>| {
+        let j0 = out_tile.js.col_start();
+        let width = out_tile.js.width();
         let mut tiles = [zero_tile; NTILES];
         let mut o_js = [0.0_f64; NTILES];
         let mut o_jq = [0.0_f64; NTILES];
@@ -1063,7 +1129,8 @@ pub fn diagnose_surface_energy_balance_batch_with_constants<T: FullposFloat>(
         let mut o_slh = [0.0_f64; NTILES];
         let mut o_str = [0.0_f64; NTILES];
         let mut o_g0 = [0.0_f64; NTILES];
-        for j in start..end {
+        for lj in 0..width {
+            let j = j0 + lj;
             for (jt, slot) in tiles.iter_mut().enumerate().take(ntiles) {
                 let idx = jt * ncol + j;
                 *slot = SebTileIn {
@@ -1104,25 +1171,23 @@ pub fn diagnose_surface_energy_balance_batch_with_constants<T: FullposFloat>(
                 &mut o_str,
                 &mut o_g0,
             );
-            // SAFETY: 2D outputs (`p_sl`, `p_ql`) have length `ncol`, tiled outputs have length
-            // `ntiles * ncol` (`jt < ntiles`), and `j in start..end` is exclusive to this tile.
-            unsafe {
-                p_sl.write(j, T::from_f64(psl));
-                p_ql.write(j, T::from_f64(pql));
-                for jt in 0..ntiles {
-                    let idx = jt * ncol + j;
-                    p_js.write(idx, T::from_f64(o_js[jt]));
-                    p_jq.write(idx, T::from_f64(o_jq[jt]));
-                    p_ssk.write(idx, T::from_f64(o_ssk[jt]));
-                    p_tsk.write(idx, T::from_f64(o_tsk[jt]));
-                    p_ssh.write(idx, T::from_f64(o_ssh[jt]));
-                    p_slh.write(idx, T::from_f64(o_slh[jt]));
-                    p_str.write(idx, T::from_f64(o_str[jt]));
-                    p_g0.write(idx, T::from_f64(o_g0[jt]));
-                }
-            }
+            out_tile.sl[lj] = T::from_f64(psl);
+            out_tile.ql[lj] = T::from_f64(pql);
+            out_tile.js.write_col_f64(lj, &o_js[..ntiles]);
+            out_tile.jq.write_col_f64(lj, &o_jq[..ntiles]);
+            out_tile.ssk.write_col_f64(lj, &o_ssk[..ntiles]);
+            out_tile.tsk.write_col_f64(lj, &o_tsk[..ntiles]);
+            out_tile.ssh.write_col_f64(lj, &o_ssh[..ntiles]);
+            out_tile.slh.write_col_f64(lj, &o_slh[..ntiles]);
+            out_tile.str.write_col_f64(lj, &o_str[..ntiles]);
+            out_tile.g0.write_col_f64(lj, &o_g0[..ntiles]);
         }
-    });
+    };
+    if par {
+        out_tiles.into_par_iter().for_each(run_tile);
+    } else {
+        out_tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }

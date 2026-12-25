@@ -1,15 +1,16 @@
 //! Pure-Rust ECMWF OpenIFS CY49R1 subgrid-scale orographic (SSO) gravity wave drag
 //! and low-level flow blocking kernels (`gwsetup.F90`, `gwprofil.F90`, `gwdrag.F90`).
 
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
+use rayon::prelude::*;
+
+use crate::convection::adaptive_tile_plan;
 
 use super::{
     column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
     dry_brunt_vaisala_sq_from_dp, gwd_levels_from_strided, half_level_rho, verify_all_lens,
-    verify_len, verify_nlev_min, ColTilePtr, GravityWaveConstSource, GravityWaveConstants,
-    GwdLevels,
+    verify_len, verify_nlev_min, GravityWaveConstSource, GravityWaveConstants, GwdLevels,
 };
 
 /// Minimum vertical levels required by `GWSETUP` (`ILEVH = nlev / 3`, `k in 1..nlev - 1`).
@@ -542,65 +543,141 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
+    struct SsoSetupTile<'a, T> {
+        kkcrith: &'a mut [u32],
+        kcrit: &'a mut [u32],
+        kkenvh: &'a mut [u32],
+        kknu: &'a mut [u32],
+        kknu2: &'a mut [u32],
+        rho: ColTileMut<'a, T>,
+        ri: ColTileMut<'a, T>,
+        stab: ColTileMut<'a, T>,
+        tau: ColTileMut<'a, T>,
+        vph: ColTileMut<'a, T>,
+        psi: ColTileMut<'a, T>,
+        zdep: ColTileMut<'a, T>,
+        ulow: &'a mut [T],
+        vlow: &'a mut [T],
+        nu: &'a mut [T],
+        d1: &'a mut [T],
+        d2: &'a mut [T],
+        dmod: &'a mut [T],
+        gamma_eff: &'a mut [T],
+    }
+
     let fixed_nktopg = levels.map(|l| l.clamp_for_nlev(nlev).nktopg);
-    let p_kkcrith = ColTilePtr::new(&mut out.kkcrith);
-    let p_kcrit = ColTilePtr::new(&mut out.kcrit);
-    let p_kkenvh = ColTilePtr::new(&mut out.kkenvh);
-    let p_kknu = ColTilePtr::new(&mut out.kknu);
-    let p_kknu2 = ColTilePtr::new(&mut out.kknu2);
-    let p_rho = ColTilePtr::new(&mut out.rho);
-    let p_ri = ColTilePtr::new(&mut out.ri);
-    let p_stab = ColTilePtr::new(&mut out.stab);
-    let p_tau = ColTilePtr::new(&mut out.tau);
-    let p_vph = ColTilePtr::new(&mut out.vph);
-    let p_psi = ColTilePtr::new(&mut out.psi);
-    let p_zdep = ColTilePtr::new(&mut out.zdep);
-    let p_ulow = ColTilePtr::new(&mut out.ulow);
-    let p_vlow = ColTilePtr::new(&mut out.vlow);
-    let p_nu = ColTilePtr::new(&mut out.nu);
-    let p_d1 = ColTilePtr::new(&mut out.d1);
-    let p_d2 = ColTilePtr::new(&mut out.d2);
-    let p_dmod = ColTilePtr::new(&mut out.dmod);
-    let p_gamma = ColTilePtr::new(&mut out.gamma_eff);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_kkcrith = out.kkcrith.chunks_mut(tile_cols);
+    let mut it_kcrit = out.kcrit.chunks_mut(tile_cols);
+    let mut it_kkenvh = out.kkenvh.chunks_mut(tile_cols);
+    let mut it_kknu = out.kknu.chunks_mut(tile_cols);
+    let mut it_kknu2 = out.kknu2.chunks_mut(tile_cols);
+    let mut it_rho = split_col_tiles(&mut out.rho, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_ri = split_col_tiles(&mut out.ri, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_stab = split_col_tiles(&mut out.stab, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_tau = split_col_tiles(&mut out.tau, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_vph = split_col_tiles(&mut out.vph, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_psi = split_col_tiles(&mut out.psi, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_zdep = split_col_tiles(&mut out.zdep, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_ulow = out.ulow.chunks_mut(tile_cols);
+    let mut it_vlow = out.vlow.chunks_mut(tile_cols);
+    let mut it_nu = out.nu.chunks_mut(tile_cols);
+    let mut it_d1 = out.d1.chunks_mut(tile_cols);
+    let mut it_d2 = out.d2.chunks_mut(tile_cols);
+    let mut it_dmod = out.dmod.chunks_mut(tile_cols);
+    let mut it_gamma = out.gamma_eff.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(kkcrith),
+        Some(kcrit),
+        Some(kkenvh),
+        Some(kknu),
+        Some(kknu2),
+        Some(rho),
+        Some(ri),
+        Some(stab),
+        Some(tau),
+        Some(vph),
+        Some(psi),
+        Some(zdep),
+        Some(ulow),
+        Some(vlow),
+        Some(nu),
+        Some(d1),
+        Some(d2),
+        Some(dmod),
+        Some(gamma_eff),
+    ) = (
+        it_kkcrith.next(),
+        it_kcrit.next(),
+        it_kkenvh.next(),
+        it_kknu.next(),
+        it_kknu2.next(),
+        it_rho.next(),
+        it_ri.next(),
+        it_stab.next(),
+        it_tau.next(),
+        it_vph.next(),
+        it_psi.next(),
+        it_zdep.next(),
+        it_ulow.next(),
+        it_vlow.next(),
+        it_nu.next(),
+        it_d1.next(),
+        it_d2.next(),
+        it_dmod.next(),
+        it_gamma.next(),
+    ) {
+        tiles.push(SsoSetupTile {
+            kkcrith,
+            kcrit,
+            kkenvh,
+            kknu,
+            kknu2,
+            rho,
+            ri,
+            stab,
+            tau,
+            vph,
+            psi,
+            zdep,
+            ulow,
+            vlow,
+            nu,
+            d1,
+            d2,
+            dmod,
+            gamma_eff,
+        });
+    }
 
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |mut tile: SsoSetupTile<'_, T>| {
+            let j0 = tile.zdep.col_start();
+            let width = tile.zdep.width();
             let mut sc = SsoColScratch::new(nlev);
-            for j in start..end {
+            for lj in 0..width {
+                let j = j0 + lj;
                 let finite_ok = column_has_finite_levels(&[p, u, v, t, geom], nlev, ncol, j)
                     && column_has_finite_levels(&[p_h], nlev + 1, ncol, j)
                     && column_has_finite_scalars(&[hstd, theta, gamma], j);
                 if !finite_ok {
                     let nan = T::from_f64(f64::NAN);
-                    for k in 0..=nlev {
-                        let idx = k * ncol + j;
-                        // SAFETY: All six half-level output arrays have length `(nlev + 1) * ncol`;
-                        // `k <= nlev` and `j in start..end` is in a disjoint tile of `0..ncol`.
-                        unsafe {
-                            p_rho.write(idx, nan);
-                            p_ri.write(idx, nan);
-                            p_stab.write(idx, nan);
-                            p_tau.write(idx, nan);
-                            p_vph.write(idx, nan);
-                            p_psi.write(idx, nan);
-                        }
-                    }
-                    for k in 0..nlev {
-                        // SAFETY: `zdep` has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                        // belongs exclusively to this worker's disjoint tile.
-                        unsafe { p_zdep.write(k * ncol + j, nan) };
-                    }
-                    // SAFETY: All seven 2D output arrays have length `ncol` and `j in start..end`
-                    // belongs exclusively to this worker's disjoint column tile.
-                    unsafe {
-                        p_ulow.write(j, nan);
-                        p_vlow.write(j, nan);
-                        p_nu.write(j, nan);
-                        p_d1.write(j, nan);
-                        p_d2.write(j, nan);
-                        p_dmod.write(j, nan);
-                        p_gamma.write(j, nan);
-                    }
+                    tile.rho.fill_col(lj, nan);
+                    tile.ri.fill_col(lj, nan);
+                    tile.stab.fill_col(lj, nan);
+                    tile.tau.fill_col(lj, nan);
+                    tile.vph.fill_col(lj, nan);
+                    tile.psi.fill_col(lj, nan);
+                    tile.zdep.fill_col(lj, nan);
+                    tile.ulow[lj] = nan;
+                    tile.vlow[lj] = nan;
+                    tile.nu[lj] = nan;
+                    tile.d1[lj] = nan;
+                    tile.d2[lj] = nan;
+                    tile.dmod[lj] = nan;
+                    tile.gamma_eff[lj] = nan;
                     continue;
                 }
 
@@ -628,36 +705,32 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                     &mut sc,
                 );
 
-                // SAFETY: 2D arrays have length `ncol`, half-level arrays have length `(nlev + 1) * ncol`,
-                // and `zdep` has length `nlev * ncol`; `j in start..end` is exclusive to this tile.
-                unsafe {
-                    p_kkcrith.write(j, s.kkcrith as u32);
-                    p_kcrit.write(j, s.kcrit as u32);
-                    p_kkenvh.write(j, s.kkenvh as u32);
-                    p_kknu.write(j, s.kknu as u32);
-                    p_kknu2.write(j, s.kknu2 as u32);
-                    p_ulow.write(j, T::from_f64(s.ulow));
-                    p_vlow.write(j, T::from_f64(s.vlow));
-                    p_nu.write(j, T::from_f64(s.nu));
-                    p_d1.write(j, T::from_f64(s.d1));
-                    p_d2.write(j, T::from_f64(s.d2));
-                    p_dmod.write(j, T::from_f64(s.dmod));
-                    p_gamma.write(j, T::from_f64(s.gamma_eff));
-                    for k in 0..=nlev {
-                        let idx = k * ncol + j;
-                        p_rho.write(idx, T::from_f64(sc.rho[k]));
-                        p_ri.write(idx, T::from_f64(sc.ri[k]));
-                        p_stab.write(idx, T::from_f64(sc.stab[k]));
-                        p_tau.write(idx, T::from_f64(sc.tau[k]));
-                        p_vph.write(idx, T::from_f64(sc.vph[k]));
-                        p_psi.write(idx, T::from_f64(sc.psi[k]));
-                    }
-                    for k in 0..nlev {
-                        p_zdep.write(k * ncol + j, T::from_f64(sc.zdep[k]));
-                    }
-                }
+                tile.kkcrith[lj] = s.kkcrith as u32;
+                tile.kcrit[lj] = s.kcrit as u32;
+                tile.kkenvh[lj] = s.kkenvh as u32;
+                tile.kknu[lj] = s.kknu as u32;
+                tile.kknu2[lj] = s.kknu2 as u32;
+                tile.ulow[lj] = T::from_f64(s.ulow);
+                tile.vlow[lj] = T::from_f64(s.vlow);
+                tile.nu[lj] = T::from_f64(s.nu);
+                tile.d1[lj] = T::from_f64(s.d1);
+                tile.d2[lj] = T::from_f64(s.d2);
+                tile.dmod[lj] = T::from_f64(s.dmod);
+                tile.gamma_eff[lj] = T::from_f64(s.gamma_eff);
+                tile.rho.write_col_f64(lj, &sc.rho);
+                tile.ri.write_col_f64(lj, &sc.ri);
+                tile.stab.write_col_f64(lj, &sc.stab);
+                tile.tau.write_col_f64(lj, &sc.tau);
+                tile.vph.write_col_f64(lj, &sc.vph);
+                tile.psi.write_col_f64(lj, &sc.psi);
+                tile.zdep.write_col_f64(lj, &sc.zdep);
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }
@@ -770,16 +843,20 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_tau = ColTilePtr::new(&mut out.tau);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let tiles = split_col_tiles(&mut out.tau, nlev + 1, ncol, tile_cols)?;
 
     dispatch_gwd!(None, gwd_constants, |_tc, gc| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |mut tau_tile: ColTileMut<'_, T>| {
+            let j0 = tau_tile.col_start();
+            let width = tau_tile.width();
             let mut rho_col = vec![0.0_f64; nlev + 1];
             let mut stab_col = vec![0.0_f64; nlev + 1];
             let mut vph_col = vec![0.0_f64; nlev + 1];
             let mut ri_col = vec![0.0_f64; nlev + 1];
             let mut tau_col = vec![0.0_f64; nlev + 1];
-            for j in start..end {
+            for lj in 0..width {
+                let j = j0 + lj;
                 let finite_ok = column_has_finite_levels(
                     &[p_h, rho, stab, vph, ri, tau_init],
                     nlev + 1,
@@ -787,12 +864,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                     j,
                 ) && column_has_finite_scalars(&[dmod, sig, hstd], j);
                 if !finite_ok {
-                    let nan = T::from_f64(f64::NAN);
-                    for k in 0..=nlev {
-                        // SAFETY: `tau` has length `(nlev + 1) * ncol`; `k <= nlev` and `j in start..end`
-                        // is exclusive to this worker's disjoint column tile.
-                        unsafe { p_tau.write(k * ncol + j, nan) };
-                    }
+                    tau_tile.fill_col(lj, T::from_f64(f64::NAN));
                     continue;
                 }
 
@@ -829,13 +901,14 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                     );
                 }
 
-                for k in 0..=nlev {
-                    // SAFETY: `tau` has length `(nlev + 1) * ncol`; `k <= nlev` and `j in start..end`
-                    // is exclusive to this worker's disjoint column tile.
-                    unsafe { p_tau.write(k * ncol + j, T::from_f64(tau_col[k])) };
-                }
+                tau_tile.write_col_f64(lj, &tau_col);
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }
@@ -919,15 +992,59 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
+    struct SsoDragTile<'a, T> {
+        soteu: ColTileMut<'a, T>,
+        sotev: ColTileMut<'a, T>,
+        sobeta: ColTileMut<'a, T>,
+        tau: ColTileMut<'a, T>,
+        kkenvh: &'a mut [u32],
+        kkcrith: &'a mut [u32],
+        kcrit: &'a mut [u32],
+        ldgwd: &'a mut [bool],
+    }
+
     let fixed_levels = levels.map(|l| l.clamp_for_nlev(nlev));
-    let p_soteu = ColTilePtr::new(&mut out.soteu);
-    let p_sotev = ColTilePtr::new(&mut out.sotev);
-    let p_sobeta = ColTilePtr::new(&mut out.sobeta);
-    let p_tau = ColTilePtr::new(&mut out.tau);
-    let p_kkenvh = ColTilePtr::new(&mut out.kkenvh);
-    let p_kkcrith = ColTilePtr::new(&mut out.kkcrith);
-    let p_kcrit = ColTilePtr::new(&mut out.kcrit);
-    let p_ldgwd = ColTilePtr::new(&mut out.ldgwd);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_soteu = split_col_tiles(&mut out.soteu, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_sotev = split_col_tiles(&mut out.sotev, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_sobeta = split_col_tiles(&mut out.sobeta, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_tau = split_col_tiles(&mut out.tau, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_kkenvh = out.kkenvh.chunks_mut(tile_cols);
+    let mut it_kkcrith = out.kkcrith.chunks_mut(tile_cols);
+    let mut it_kcrit = out.kcrit.chunks_mut(tile_cols);
+    let mut it_ldgwd = out.ldgwd.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(soteu),
+        Some(sotev),
+        Some(sobeta),
+        Some(tau),
+        Some(kkenvh),
+        Some(kkcrith),
+        Some(kcrit),
+        Some(ldgwd),
+    ) = (
+        it_soteu.next(),
+        it_sotev.next(),
+        it_sobeta.next(),
+        it_tau.next(),
+        it_kkenvh.next(),
+        it_kkcrith.next(),
+        it_kcrit.next(),
+        it_ldgwd.next(),
+    ) {
+        tiles.push(SsoDragTile {
+            soteu,
+            sotev,
+            sobeta,
+            tau,
+            kkenvh,
+            kkcrith,
+            kcrit,
+            ldgwd,
+        });
+    }
 
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
         let rg = tc.g();
@@ -936,29 +1053,21 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
         let grfplm = gc.grfplm();
         let gtenlim = gc.gtenlim();
 
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |mut tile: SsoDragTile<'_, T>| {
+            let j0 = tile.soteu.col_start();
+            let width = tile.soteu.width();
             let mut sc = SsoColScratch::new(nlev);
-            for j in start..end {
+            for lj in 0..width {
+                let j = j0 + lj;
                 let finite_ok = column_has_finite_levels(&[p, geom, t, u, v], nlev, ncol, j)
                     && column_has_finite_levels(&[p_h], nlev + 1, ncol, j)
                     && column_has_finite_scalars(&[hstd, gamma, theta, sig], j);
                 if !finite_ok {
                     let nan = T::from_f64(f64::NAN);
-                    for k in 0..nlev {
-                        let idx = k * ncol + j;
-                        // SAFETY: `soteu`, `sotev`, and `sobeta` have length `nlev * ncol`; `k < nlev`
-                        // and `j in start..end` belongs exclusively to this worker's disjoint tile.
-                        unsafe {
-                            p_soteu.write(idx, nan);
-                            p_sotev.write(idx, nan);
-                            p_sobeta.write(idx, nan);
-                        }
-                    }
-                    for k in 0..=nlev {
-                        // SAFETY: `tau` has length `(nlev + 1) * ncol`; `k <= nlev` and `j in start..end`
-                        // belongs exclusively to this worker's disjoint tile.
-                        unsafe { p_tau.write(k * ncol + j, nan) };
-                    }
+                    tile.soteu.fill_col(lj, nan);
+                    tile.sotev.fill_col(lj, nan);
+                    tile.sobeta.fill_col(lj, nan);
+                    tile.tau.fill_col(lj, nan);
                     continue;
                 }
 
@@ -986,14 +1095,10 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                     &mut sc,
                 );
 
-                // SAFETY: `kkenvh`, `kkcrith`, `kcrit`, and `ldgwd` have length `ncol`, and
-                // `j in start..end` belongs exclusively to this worker's disjoint column tile.
-                unsafe {
-                    p_kkenvh.write(j, s.kkenvh as u32);
-                    p_kkcrith.write(j, s.kkcrith as u32);
-                    p_kcrit.write(j, s.kcrit as u32);
-                    p_ldgwd.write(j, active);
-                }
+                tile.kkenvh[lj] = s.kkenvh as u32;
+                tile.kkcrith[lj] = s.kkcrith as u32;
+                tile.kcrit[lj] = s.kcrit as u32;
+                tile.ldgwd[lj] = active;
 
                 if !active {
                     continue;
@@ -1027,11 +1132,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                     gc,
                 );
 
-                for k in 0..=nlev {
-                    // SAFETY: `tau` has length `(nlev + 1) * ncol`; `k <= nlev` and `j in start..end`
-                    // belongs exclusively to this worker's disjoint column tile.
-                    unsafe { p_tau.write(k * ncol + j, T::from_f64(sc.tau[k])) };
-                }
+                tile.tau.write_col_f64(lj, &sc.tau);
 
                 let iktop = lvl.ngwdtop;
                 let vph_sfc = sc.vph[nlev];
@@ -1052,9 +1153,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                         let zratio = ((zcs + gamma_sq * zss) / (gamma_sq * zcs + zss)).sqrt();
                         let sobeta =
                             (2.0 - 1.0 / zratio).max(0.0) * zconb * sc.zdep[k] * zzd1 * zabsv;
-                        // SAFETY: `sobeta` has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                        // belongs exclusively to this worker's disjoint tile.
-                        unsafe { p_sobeta.write(idx, T::from_f64(sobeta)) };
+                        tile.sobeta.set_local(k, lj, T::from_f64(sobeta));
                     } else {
                         let zdelp = p_h[(k + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
                         let ztemp = if p[idx].to_f64() < grfplm {
@@ -1073,16 +1172,17 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                             soteu = soteu.abs().min(gtenlim).copysign(soteu);
                             sotev = sotev.abs().min(gtenlim).copysign(sotev);
                         }
-                        // SAFETY: `soteu` and `sotev` have length `nlev * ncol`; `k < nlev` and
-                        // `j in start..end` belongs exclusively to this worker's disjoint tile.
-                        unsafe {
-                            p_soteu.write(idx, T::from_f64(soteu));
-                            p_sotev.write(idx, T::from_f64(sotev));
-                        }
+                        tile.soteu.set_local(k, lj, T::from_f64(soteu));
+                        tile.sotev.set_local(k, lj, T::from_f64(sotev));
                     }
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }

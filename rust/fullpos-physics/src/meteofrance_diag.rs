@@ -10,10 +10,10 @@
 //!   aggregation with trace suppression and intermittent remapping (`PrecipXfuStat`,
 //!   `diagnose_dprecips_xfu_batch*`)
 
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::{clamp_min_nan, clamp_nan, FullposError, FullposFloat, Result};
 
-use crate::convection::{verify_all_lens, verify_len, ColTilePtr};
+use crate::convection::{verify_all_lens, verify_len};
+use crate::execution::eval_chunks_1d;
 
 /// Default Koschmieder liminal contrast threshold (`0.02`).
 pub const DEFAULT_KOSCHMIEDER_CONTRAST: f64 = 0.02;
@@ -310,10 +310,9 @@ pub fn diagnose_hydrometeor_visibility_batch_with_constants<T: FullposFloat>(
     }
 
     let neg_ln_contrast = -cfg.koschmieder_contrast.ln();
-    let p_out = ColTilePtr::new(&mut out);
-
-    for_each_col_tile_work(n, n, |start, end| {
-        for j in start..end {
+    eval_chunks_1d(&mut out, n, |start, tile| {
+        for (offset, dst) in tile.iter_mut().enumerate() {
+            let j = start + offset;
             let b_cld = beta_cloud_km.map_or(0.0, |s| s[j].to_f64());
             let vis = hydrometeor_visibility_point_f64(
                 rho[j].to_f64(),
@@ -325,10 +324,7 @@ pub fn diagnose_hydrometeor_visibility_batch_with_constants<T: FullposFloat>(
                 &cfg,
                 neg_ln_contrast,
             );
-            // SAFETY: `out` has length `n` and `j in start..end` lies in a disjoint tile of `0..n`.
-            unsafe {
-                p_out.write(j, T::from_f64(vis));
-            }
+            *dst = T::from_f64(vis);
         }
     });
 
@@ -627,10 +623,9 @@ pub fn diagnose_dprecips_xfu_batch_with_constants<T: FullposFloat>(
 
     let min_precip_count = ((ndtprec as f64) * cfg.min_precip_frac).floor() as usize;
     let intermittent_count = ((ndtprec as f64) * cfg.intermittent_frac).floor() as usize;
-    let p_out = ColTilePtr::new(&mut out);
-
-    for_each_col_tile_work(ncol, expected, |start, end| {
-        for j in start..end {
+    eval_chunks_1d(&mut out, expected, |start, tile| {
+        for (offset, dst) in tile.iter_mut().enumerate() {
+            let j = start + offset;
             let ptype = dprecips_xfu_col_f64(
                 dprecips,
                 ndtprec,
@@ -642,10 +637,7 @@ pub fn diagnose_dprecips_xfu_batch_with_constants<T: FullposFloat>(
                 &cfg.severity_order,
                 cfg.hail_code,
             );
-            // SAFETY: `out` has length `ncol` and `j in start..end` lies in a disjoint tile of `0..ncol`.
-            unsafe {
-                p_out.write(j, T::from_f64(ptype));
-            }
+            *dst = T::from_f64(ptype);
         }
     });
 

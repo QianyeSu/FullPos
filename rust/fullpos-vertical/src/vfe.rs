@@ -192,21 +192,27 @@ fn adaptive_tile_cols(ncol: usize, work_items: usize, max_tile_cols: usize) -> u
     }
 }
 
-#[derive(Clone, Copy)]
-struct DisjointMutPtr<T>(*mut T);
+enum LmOutTile<'a> {
+    F32(fullpos_core::ColTileMut<'a, f32>),
+    F64(fullpos_core::ColTileMut<'a, f64>),
+}
 
-// SAFETY: Level-major VFE kernels partition `0..ncol` into strictly disjoint
-// column ranges `[col_off..col_off + tn)` across Rayon tasks; no element is
-// ever aliased or read concurrently.
-unsafe impl<T: Send> Send for DisjointMutPtr<T> {}
-// SAFETY: Each Rayon task writes exclusively to its disjoint `[col_off..col_off + tn)`
-// column slice, so sharing `DisjointMutPtr<T>` across threads introduces no data races.
-unsafe impl<T: Send> Sync for DisjointMutPtr<T> {}
+impl LmOutTile<'_> {
+    #[inline]
+    fn col_start(&self) -> usize {
+        match self {
+            Self::F32(tile) => tile.col_start(),
+            Self::F64(tile) => tile.col_start(),
+        }
+    }
 
-#[derive(Clone, Copy)]
-enum LmOutPtr {
-    F32(DisjointMutPtr<f32>),
-    F64(DisjointMutPtr<f64>),
+    #[inline]
+    fn width(&self) -> usize {
+        match self {
+            Self::F32(tile) => tile.width(),
+            Self::F64(tile) => tile.width(),
+        }
+    }
 }
 
 const VALIDATE_CHUNK: usize = 4096;
@@ -822,8 +828,6 @@ fn gather_level_major_tile(
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn verderfe_level_major_tile_inner(
-    col_off: usize,
-    tn: usize,
     ncol: usize,
     nlev: usize,
     deta_ratio: &[f64],
@@ -834,9 +838,11 @@ fn verderfe_level_major_tile_inner(
     pin: VfeSlice<'_>,
     pcorr: Option<VfeSlice<'_>>,
     config: &VfeConfig,
-    out_ptr: LmOutPtr,
+    out_tile: &mut LmOutTile<'_>,
     sc: &mut VerderfeLmScratch,
 ) -> Result<()> {
+    let col_off = out_tile.col_start();
+    let tn = out_tile.width();
     let nh = nlev + 1;
     let validate = config.validate_inputs;
 
@@ -912,26 +918,17 @@ fn verderfe_level_major_tile_inner(
     }
 
     for k in 0..nh {
-        let row_start = k * ncol + col_off;
-        match out_ptr {
-            LmOutPtr::F64(ptr) => {
-                for lj in 0..tn {
-                    let v = sc.pout_tile[lj * nh + k];
-                    // SAFETY: `k < nh` and `col_off + lj < ncol`, so `row_start + lj < nh * ncol`
-                    // is within the output slice, and `[col_off..col_off + tn)` is disjoint per task.
-                    unsafe {
-                        ptr.0.add(row_start + lj).write(v);
-                    }
+        match out_tile {
+            LmOutTile::F64(tile) => {
+                let row = tile.level_mut(k);
+                for (lj, dst) in row.iter_mut().enumerate() {
+                    *dst = sc.pout_tile[lj * nh + k];
                 }
             }
-            LmOutPtr::F32(ptr) => {
-                for lj in 0..tn {
-                    let v = sc.pout_tile[lj * nh + k] as f32;
-                    // SAFETY: `k < nh` and `col_off + lj < ncol`, so `row_start + lj < nh * ncol`
-                    // is within the output slice, and `[col_off..col_off + tn)` is disjoint per task.
-                    unsafe {
-                        ptr.0.add(row_start + lj).write(v);
-                    }
+            LmOutTile::F32(tile) => {
+                let row = tile.level_mut(k);
+                for (lj, dst) in row.iter_mut().enumerate() {
+                    *dst = sc.pout_tile[lj * nh + k] as f32;
                 }
             }
         }
@@ -978,25 +975,26 @@ pub fn verderfe_level_major_batch(
     let work_items = ncol * nh;
     let max_tile = effective_tile_cols(ncol).min(VERDERFE_LM_TILE_COLS);
     let tile_cols = adaptive_tile_cols(ncol, work_items, max_tile);
-    let n_tiles = ncol.div_ceil(tile_cols);
 
-    let out_ptr = match pout {
-        VfeSliceMut::F64(out64) => LmOutPtr::F64(DisjointMutPtr(out64.as_mut_ptr())),
-        VfeSliceMut::F32(out32) => LmOutPtr::F32(DisjointMutPtr(out32.as_mut_ptr())),
+    let tiles: Vec<LmOutTile<'_>> = match pout {
+        VfeSliceMut::F64(out64) => fullpos_core::split_col_tiles(out64, nh, ncol, tile_cols)?
+            .into_iter()
+            .map(LmOutTile::F64)
+            .collect(),
+        VfeSliceMut::F32(out32) => fullpos_core::split_col_tiles(out32, nh, ncol, tile_cols)?
+            .into_iter()
+            .map(LmOutTile::F32)
+            .collect(),
     };
 
     let make_scratch =
         || VerderfeLmScratch::new(tile_cols, nlev, delph, delph_shared, rdelpf, rdelpf_shared);
 
-    if should_parallelize(work_items) && n_tiles > 1 {
-        (0..n_tiles)
+    if should_parallelize(work_items) && tiles.len() > 1 {
+        tiles
             .into_par_iter()
-            .try_for_each_init(make_scratch, |sc, tile_idx| {
-                let col_off = tile_idx * tile_cols;
-                let tn = (ncol - col_off).min(tile_cols);
+            .try_for_each_init(make_scratch, |sc, mut out_tile| {
                 verderfe_level_major_tile_inner(
-                    col_off,
-                    tn,
                     ncol,
                     nlev,
                     deta_ratio,
@@ -1007,18 +1005,14 @@ pub fn verderfe_level_major_batch(
                     pin,
                     pcorr,
                     config,
-                    out_ptr,
+                    &mut out_tile,
                     sc,
                 )
             })
     } else {
         let mut sc = make_scratch();
-        for tile_idx in 0..n_tiles {
-            let col_off = tile_idx * tile_cols;
-            let tn = (ncol - col_off).min(tile_cols);
+        for mut out_tile in tiles {
             verderfe_level_major_tile_inner(
-                col_off,
-                tn,
                 ncol,
                 nlev,
                 deta_ratio,
@@ -1029,7 +1023,7 @@ pub fn verderfe_level_major_batch(
                 pin,
                 pcorr,
                 config,
-                out_ptr,
+                &mut out_tile,
                 &mut sc,
             )?;
         }

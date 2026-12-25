@@ -2,14 +2,16 @@
 //! thermodynamic gas/aerosol partitioning and water-uptake routines.
 
 use fullpos_core::constants::{RG, RPI};
+use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, ThermoConstSource, ThermodynamicConstants,
 };
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
 use crate::aerosol::{RRHTAB, RSSDENS_RHTAB, RSSGROWTH_RHTAB};
-use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
-use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work, STREAM_TILE_COLS};
+use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
+use crate::execution::adaptive_tile_plan;
 
 // ---------------------------------------------------------------------------
 // OpenIFS CY50R1 `su_aerp.F90` growth-factor & aerosol tables
@@ -1197,35 +1199,158 @@ pub fn diagnose_eqsam4clim_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_aw = ColTilePtr::new(&mut out.aer_water);
-    let p_tw = ColTilePtr::new(&mut out.total_water);
-    let p_hg = ColTilePtr::new(&mut out.hno3_gas);
-    let p_cg = ColTilePtr::new(&mut out.hcl_gas);
-    let p_ng = ColTilePtr::new(&mut out.nh3_gas);
-    let p_sg = ColTilePtr::new(&mut out.h2so4_gas);
-    let p_naq = ColTilePtr::new(&mut out.nh4_aq);
-    let p_nsol = ColTilePtr::new(&mut out.nh4_solid);
-    let p_no3a = ColTilePtr::new(&mut out.no3_aq);
-    let p_no3s = ColTilePtr::new(&mut out.no3_solid);
-    let p_nna = ColTilePtr::new(&mut out.no3_na);
-    let p_nca = ColTilePtr::new(&mut out.no3_ca);
-    let p_noth = ColTilePtr::new(&mut out.no3_other);
-    let p_pdu = ColTilePtr::new(&mut out.pm_dry_umol);
-    let p_pau = ColTilePtr::new(&mut out.pm_aq_umol);
-    let p_pdg = ColTilePtr::new(&mut out.pm_dry_ug);
-    let p_ptg = ColTilePtr::new(&mut out.pm_total_ug);
-    let p_rho = ColTilePtr::new(&mut out.wet_density);
-    let p_vol = ColTilePtr::new(&mut out.volume);
-    let p_ph = ColTilePtr::new(&mut out.ph);
-    let p_aph = ColTilePtr::new(&mut out.aer_ph);
-    let p_cph = ColTilePtr::new(&mut out.cloud_ph);
-    let p_rph = ColTilePtr::new(&mut out.rain_ph);
-    let p_hp = ColTilePtr::new(&mut out.h_plus);
-    let p_gf = ColTilePtr::new(&mut out.growth_factor);
-    let p_dom = ColTilePtr::new(&mut out.domain);
+    struct EqsamTile<'a, T> {
+        start: usize,
+        aw: &'a mut [T],
+        tw: &'a mut [T],
+        hg: &'a mut [T],
+        cg: &'a mut [T],
+        ng: &'a mut [T],
+        sg: &'a mut [T],
+        naq: &'a mut [T],
+        nsol: &'a mut [T],
+        no3a: &'a mut [T],
+        no3s: &'a mut [T],
+        nna: &'a mut [T],
+        nca: &'a mut [T],
+        noth: &'a mut [T],
+        pdu: &'a mut [T],
+        pau: &'a mut [T],
+        pdg: &'a mut [T],
+        ptg: &'a mut [T],
+        rho: &'a mut [T],
+        vol: &'a mut [T],
+        ph: &'a mut [T],
+        aph: &'a mut [T],
+        cph: &'a mut [T],
+        rph: &'a mut [T],
+        hp: &'a mut [T],
+        gf: &'a mut [T],
+        dom: &'a mut [T],
+    }
 
-    for_each_col_tile(n, |start, end| {
-        for i in start..end {
+    let ntiles = n.div_ceil(STREAM_TILE_COLS);
+    let mut c_aw = out.aer_water.chunks_mut(STREAM_TILE_COLS);
+    let mut c_tw = out.total_water.chunks_mut(STREAM_TILE_COLS);
+    let mut c_hg = out.hno3_gas.chunks_mut(STREAM_TILE_COLS);
+    let mut c_cg = out.hcl_gas.chunks_mut(STREAM_TILE_COLS);
+    let mut c_ng = out.nh3_gas.chunks_mut(STREAM_TILE_COLS);
+    let mut c_sg = out.h2so4_gas.chunks_mut(STREAM_TILE_COLS);
+    let mut c_naq = out.nh4_aq.chunks_mut(STREAM_TILE_COLS);
+    let mut c_nsol = out.nh4_solid.chunks_mut(STREAM_TILE_COLS);
+    let mut c_no3a = out.no3_aq.chunks_mut(STREAM_TILE_COLS);
+    let mut c_no3s = out.no3_solid.chunks_mut(STREAM_TILE_COLS);
+    let mut c_nna = out.no3_na.chunks_mut(STREAM_TILE_COLS);
+    let mut c_nca = out.no3_ca.chunks_mut(STREAM_TILE_COLS);
+    let mut c_noth = out.no3_other.chunks_mut(STREAM_TILE_COLS);
+    let mut c_pdu = out.pm_dry_umol.chunks_mut(STREAM_TILE_COLS);
+    let mut c_pau = out.pm_aq_umol.chunks_mut(STREAM_TILE_COLS);
+    let mut c_pdg = out.pm_dry_ug.chunks_mut(STREAM_TILE_COLS);
+    let mut c_ptg = out.pm_total_ug.chunks_mut(STREAM_TILE_COLS);
+    let mut c_rho = out.wet_density.chunks_mut(STREAM_TILE_COLS);
+    let mut c_vol = out.volume.chunks_mut(STREAM_TILE_COLS);
+    let mut c_ph = out.ph.chunks_mut(STREAM_TILE_COLS);
+    let mut c_aph = out.aer_ph.chunks_mut(STREAM_TILE_COLS);
+    let mut c_cph = out.cloud_ph.chunks_mut(STREAM_TILE_COLS);
+    let mut c_rph = out.rain_ph.chunks_mut(STREAM_TILE_COLS);
+    let mut c_hp = out.h_plus.chunks_mut(STREAM_TILE_COLS);
+    let mut c_gf = out.growth_factor.chunks_mut(STREAM_TILE_COLS);
+    let mut c_dom = out.domain.chunks_mut(STREAM_TILE_COLS);
+
+    let mut tiles = Vec::with_capacity(ntiles);
+    for tile_idx in 0..ntiles {
+        let (
+            Some(aw),
+            Some(tw),
+            Some(hg),
+            Some(cg),
+            Some(ng),
+            Some(sg),
+            Some(naq),
+            Some(nsol),
+            Some(no3a),
+            Some(no3s),
+            Some(nna),
+            Some(nca),
+            Some(noth),
+            Some(pdu),
+            Some(pau),
+            Some(pdg),
+            Some(ptg),
+            Some(rho),
+            Some(vol),
+            Some(ph),
+            Some(aph),
+            Some(cph),
+            Some(rph),
+            Some(hp),
+            Some(gf),
+            Some(dom),
+        ) = (
+            c_aw.next(),
+            c_tw.next(),
+            c_hg.next(),
+            c_cg.next(),
+            c_ng.next(),
+            c_sg.next(),
+            c_naq.next(),
+            c_nsol.next(),
+            c_no3a.next(),
+            c_no3s.next(),
+            c_nna.next(),
+            c_nca.next(),
+            c_noth.next(),
+            c_pdu.next(),
+            c_pau.next(),
+            c_pdg.next(),
+            c_ptg.next(),
+            c_rho.next(),
+            c_vol.next(),
+            c_ph.next(),
+            c_aph.next(),
+            c_cph.next(),
+            c_rph.next(),
+            c_hp.next(),
+            c_gf.next(),
+            c_dom.next(),
+        )
+        else {
+            break;
+        };
+        tiles.push(EqsamTile {
+            start: tile_idx * STREAM_TILE_COLS,
+            aw,
+            tw,
+            hg,
+            cg,
+            ng,
+            sg,
+            naq,
+            nsol,
+            no3a,
+            no3s,
+            nna,
+            nca,
+            noth,
+            pdu,
+            pau,
+            pdg,
+            ptg,
+            rho,
+            vol,
+            ph,
+            aph,
+            cph,
+            rph,
+            hp,
+            gf,
+            dom,
+        });
+    }
+
+    let run_tile = |tile: EqsamTile<'_, T>| {
+        for offset in 0..tile.aw.len() {
+            let i = tile.start + offset;
             let inp = Eqsam4ClimInput {
                 pressure: pressure[i].to_f64(),
                 temperature: temperature[i].to_f64(),
@@ -1252,38 +1377,39 @@ pub fn diagnose_eqsam4clim_batch_with_constants<T: FullposFloat>(
                 rain_ph_in: 0.0,
             };
             let pt = eqsam4clim_core(&inp, &env);
-            // SAFETY: All 26 output buffers have length `n` and `i in start..end` lies in a
-            // disjoint tile of `0..n`, so writes are in bounds and thread-exclusive.
-            unsafe {
-                p_aw.write(i, T::from_f64(pt.aer_water));
-                p_tw.write(i, T::from_f64(pt.total_water));
-                p_hg.write(i, T::from_f64(pt.hno3_gas));
-                p_cg.write(i, T::from_f64(pt.hcl_gas));
-                p_ng.write(i, T::from_f64(pt.nh3_gas));
-                p_sg.write(i, T::from_f64(pt.h2so4_gas));
-                p_naq.write(i, T::from_f64(pt.nh4_aq));
-                p_nsol.write(i, T::from_f64(pt.nh4_solid));
-                p_no3a.write(i, T::from_f64(pt.no3_aq));
-                p_no3s.write(i, T::from_f64(pt.no3_solid));
-                p_nna.write(i, T::from_f64(pt.no3_na));
-                p_nca.write(i, T::from_f64(pt.no3_ca));
-                p_noth.write(i, T::from_f64(pt.no3_other));
-                p_pdu.write(i, T::from_f64(pt.pm_dry_umol));
-                p_pau.write(i, T::from_f64(pt.pm_aq_umol));
-                p_pdg.write(i, T::from_f64(pt.pm_dry_ug));
-                p_ptg.write(i, T::from_f64(pt.pm_total_ug));
-                p_rho.write(i, T::from_f64(pt.wet_density));
-                p_vol.write(i, T::from_f64(pt.volume));
-                p_ph.write(i, T::from_f64(pt.ph));
-                p_aph.write(i, T::from_f64(pt.aer_ph));
-                p_cph.write(i, T::from_f64(pt.cloud_ph));
-                p_rph.write(i, T::from_f64(pt.rain_ph));
-                p_hp.write(i, T::from_f64(pt.h_plus));
-                p_gf.write(i, T::from_f64(pt.growth_factor));
-                p_dom.write(i, T::from_f64(pt.domain));
-            }
+            tile.aw[offset] = T::from_f64(pt.aer_water);
+            tile.tw[offset] = T::from_f64(pt.total_water);
+            tile.hg[offset] = T::from_f64(pt.hno3_gas);
+            tile.cg[offset] = T::from_f64(pt.hcl_gas);
+            tile.ng[offset] = T::from_f64(pt.nh3_gas);
+            tile.sg[offset] = T::from_f64(pt.h2so4_gas);
+            tile.naq[offset] = T::from_f64(pt.nh4_aq);
+            tile.nsol[offset] = T::from_f64(pt.nh4_solid);
+            tile.no3a[offset] = T::from_f64(pt.no3_aq);
+            tile.no3s[offset] = T::from_f64(pt.no3_solid);
+            tile.nna[offset] = T::from_f64(pt.no3_na);
+            tile.nca[offset] = T::from_f64(pt.no3_ca);
+            tile.noth[offset] = T::from_f64(pt.no3_other);
+            tile.pdu[offset] = T::from_f64(pt.pm_dry_umol);
+            tile.pau[offset] = T::from_f64(pt.pm_aq_umol);
+            tile.pdg[offset] = T::from_f64(pt.pm_dry_ug);
+            tile.ptg[offset] = T::from_f64(pt.pm_total_ug);
+            tile.rho[offset] = T::from_f64(pt.wet_density);
+            tile.vol[offset] = T::from_f64(pt.volume);
+            tile.ph[offset] = T::from_f64(pt.ph);
+            tile.aph[offset] = T::from_f64(pt.aer_ph);
+            tile.cph[offset] = T::from_f64(pt.cloud_ph);
+            tile.rph[offset] = T::from_f64(pt.rain_ph);
+            tile.hp[offset] = T::from_f64(pt.h_plus);
+            tile.gf[offset] = T::from_f64(pt.growth_factor);
+            tile.dom[offset] = T::from_f64(pt.domain);
         }
-    });
+    };
+    if should_parallelize(n) {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1778,22 +1904,92 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_tno3_1 = ColTilePtr::new(&mut out.ptno3_1);
-    let p_tno3_2 = ColTilePtr::new(&mut out.ptno3_2);
-    let p_tnh4 = ColTilePtr::new(&mut out.ptnh4);
-    let p_tnh3 = ColTilePtr::new(&mut out.ptnh3);
-    let p_thno3 = ColTilePtr::new(&mut out.pthno3);
-    let p_fno3_1 = ColTilePtr::new(&mut out.pfno3_1);
-    let p_fno3_2 = ColTilePtr::new(&mut out.pfno3_2);
-    let p_fnh4 = ColTilePtr::new(&mut out.pfnh4);
-    let p_aerph = ColTilePtr::new(&mut out.paerph);
-    let p_cloudph = ColTilePtr::new(&mut out.pcloudph);
-    let p_rainph = ColTilePtr::new(&mut out.prainph);
-    let p_aerwat = ColTilePtr::new(&mut out.paerwat);
-    let p_ad = ColTilePtr::new(&mut out.pad);
+    struct IfsTile<'a, T> {
+        ptno3_1: ColTileMut<'a, T>,
+        ptno3_2: ColTileMut<'a, T>,
+        ptnh4: ColTileMut<'a, T>,
+        ptnh3: ColTileMut<'a, T>,
+        pthno3: ColTileMut<'a, T>,
+        pfno3_1: &'a mut [T],
+        pfno3_2: &'a mut [T],
+        pfnh4: &'a mut [T],
+        paerph: ColTileMut<'a, T>,
+        pcloudph: ColTileMut<'a, T>,
+        prainph: ColTileMut<'a, T>,
+        paerwat: ColTileMut<'a, T>,
+        pad: &'a mut [T],
+    }
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-        let tile_w = end - start;
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let ntiles = ncol.div_ceil(tile_cols);
+    let mut i_tno3_1 = split_col_tiles(&mut out.ptno3_1, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_tno3_2 = split_col_tiles(&mut out.ptno3_2, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_tnh4 = split_col_tiles(&mut out.ptnh4, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_tnh3 = split_col_tiles(&mut out.ptnh3, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_thno3 = split_col_tiles(&mut out.pthno3, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_fno3_1 = out.pfno3_1.chunks_mut(tile_cols);
+    let mut i_fno3_2 = out.pfno3_2.chunks_mut(tile_cols);
+    let mut i_fnh4 = out.pfnh4.chunks_mut(tile_cols);
+    let mut i_aerph = split_col_tiles(&mut out.paerph, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_cloudph = split_col_tiles(&mut out.pcloudph, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_rainph = split_col_tiles(&mut out.prainph, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_aerwat = split_col_tiles(&mut out.paerwat, nlev, ncol, tile_cols)?.into_iter();
+    let mut i_ad = out.pad.chunks_mut(tile_cols);
+
+    let mut tiles = Vec::with_capacity(ntiles);
+    for _ in 0..ntiles {
+        let (
+            Some(ptno3_1),
+            Some(ptno3_2),
+            Some(ptnh4),
+            Some(ptnh3),
+            Some(pthno3),
+            Some(pfno3_1),
+            Some(pfno3_2),
+            Some(pfnh4),
+            Some(paerph),
+            Some(pcloudph),
+            Some(prainph),
+            Some(paerwat),
+            Some(pad),
+        ) = (
+            i_tno3_1.next(),
+            i_tno3_2.next(),
+            i_tnh4.next(),
+            i_tnh3.next(),
+            i_thno3.next(),
+            i_fno3_1.next(),
+            i_fno3_2.next(),
+            i_fnh4.next(),
+            i_aerph.next(),
+            i_cloudph.next(),
+            i_rainph.next(),
+            i_aerwat.next(),
+            i_ad.next(),
+        )
+        else {
+            break;
+        };
+        tiles.push(IfsTile {
+            ptno3_1,
+            ptno3_2,
+            ptnh4,
+            ptnh3,
+            pthno3,
+            pfno3_1,
+            pfno3_2,
+            pfnh4,
+            paerph,
+            pcloudph,
+            prainph,
+            paerwat,
+            pad,
+        });
+    }
+
+    let run_tile = |mut tile: IfsTile<'_, T>| {
+        let start = tile.ptno3_1.col_start();
+        let tile_w = tile.ptno3_1.width();
         let mut start_ks = [0_usize; STREAM_TILE_COLS];
         let mut f_ca1s = [0.0_f64; STREAM_TILE_COLS];
         let mut f_ca2s = [0.0_f64; STREAM_TILE_COLS];
@@ -1812,17 +2008,22 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
 
         for k in 0..nlev {
             let row = k * ncol;
+            let r_tno3_1 = tile.ptno3_1.level_mut(k);
+            let r_tno3_2 = tile.ptno3_2.level_mut(k);
+            let r_tnh4 = tile.ptnh4.level_mut(k);
+            let r_tnh3 = tile.ptnh3.level_mut(k);
+            let r_thno3 = tile.pthno3.level_mut(k);
+            let r_aerph = tile.paerph.level_mut(k);
+            let r_cloudph = tile.pcloudph.level_mut(k);
+            let r_rainph = tile.prainph.level_mut(k);
+            let r_aerwat = tile.paerwat.level_mut(k);
             for lj in 0..tile_w {
                 let j = start + lj;
                 let idx = row + j;
                 if k < start_ks[lj] {
-                    // SAFETY: `paerph`, `pcloudph`, and `prainph` have length `full_n = nlev * ncol`;
-                    // `k < nlev` and `j = start + lj` is in a disjoint tile of `0..ncol`, so `idx` is in bounds.
-                    unsafe {
-                        p_aerph.write(idx, T::from_f64(opt_at(aer_ph_in, idx, 0.0)));
-                        p_cloudph.write(idx, T::from_f64(opt_at(cloud_ph_in, idx, 0.0)));
-                        p_rainph.write(idx, T::from_f64(opt_at(rain_ph_in, idx, 0.0)));
-                    }
+                    r_aerph[lj] = T::from_f64(opt_at(aer_ph_in, idx, 0.0));
+                    r_cloudph[lj] = T::from_f64(opt_at(cloud_ph_in, idx, 0.0));
+                    r_rainph[lj] = T::from_f64(opt_at(rain_ph_in, idx, 0.0));
                     continue;
                 }
 
@@ -1876,40 +2077,36 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
                 sum_no3_1[lj] += res.ptno3_1 * dp_val / env.g;
                 sum_no3_2[lj] += res.ptno3_2 * dp_val / env.g;
                 sum_nh4[lj] += res.ptnh4 * dp_val / env.g;
-                // SAFETY: All nine 3D output buffers have length `full_n = nlev * ncol`;
-                // `k < nlev` and `j = start + lj` is in a disjoint tile of `0..ncol`, so `idx` is in bounds.
-                unsafe {
-                    p_tno3_1.write(idx, T::from_f64(res.ptno3_1));
-                    p_tno3_2.write(idx, T::from_f64(res.ptno3_2));
-                    p_tnh4.write(idx, T::from_f64(res.ptnh4));
-                    p_tnh3.write(idx, T::from_f64(res.ptnh3));
-                    p_thno3.write(idx, T::from_f64(res.pthno3));
-                    p_aerph.write(idx, T::from_f64(res.paerph));
-                    p_cloudph.write(idx, T::from_f64(res.pcloudph));
-                    p_rainph.write(idx, T::from_f64(res.prainph));
-                    p_aerwat.write(idx, T::from_f64(res.paerwat));
-                }
+                r_tno3_1[lj] = T::from_f64(res.ptno3_1);
+                r_tno3_2[lj] = T::from_f64(res.ptno3_2);
+                r_tnh4[lj] = T::from_f64(res.ptnh4);
+                r_tnh3[lj] = T::from_f64(res.ptnh3);
+                r_thno3[lj] = T::from_f64(res.pthno3);
+                r_aerph[lj] = T::from_f64(res.paerph);
+                r_cloudph[lj] = T::from_f64(res.pcloudph);
+                r_rainph[lj] = T::from_f64(res.prainph);
+                r_aerwat[lj] = T::from_f64(res.paerwat);
             }
         }
 
         for lj in 0..tile_w {
-            let j = start + lj;
             if !f_ca1s[lj].is_finite() || !f_ca2s[lj].is_finite() {
                 sum_no3_1[lj] = f64::NAN;
                 sum_no3_2[lj] = f64::NAN;
                 sum_nh4[lj] = f64::NAN;
                 pad_val[lj] = f64::NAN;
             }
-            // SAFETY: `pfno3_1`, `pfno3_2`, `pfnh4`, and `pad` have length `ncol`, and
-            // `j = start + lj` lies in this worker's disjoint tile `start..end` of `0..ncol`.
-            unsafe {
-                p_fno3_1.write(j, T::from_f64(sum_no3_1[lj]));
-                p_fno3_2.write(j, T::from_f64(sum_no3_2[lj]));
-                p_fnh4.write(j, T::from_f64(sum_nh4[lj]));
-                p_ad.write(j, T::from_f64(pad_val[lj]));
-            }
+            tile.pfno3_1[lj] = T::from_f64(sum_no3_1[lj]);
+            tile.pfno3_2[lj] = T::from_f64(sum_no3_2[lj]);
+            tile.pfnh4[lj] = T::from_f64(sum_nh4[lj]);
+            tile.pad[lj] = T::from_f64(pad_val[lj]);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }

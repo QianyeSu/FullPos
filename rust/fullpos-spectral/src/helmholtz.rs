@@ -23,8 +23,6 @@
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/spnormd_mod.F90`
 //! - `extern/fullpos/upstream/contrib/ectrans/src/trans/internal/spnorm_ctl_mod.F90`
 
-use core::mem::MaybeUninit;
-
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Par};
 use fullpos_core::constants::RA;
@@ -276,50 +274,46 @@ pub fn fpuv2kp_spectral<T: FullposFloat>(
         *slot = -ra2 / (nf * (nf + 1.0_f64));
     }
 
-    let mut psi = Vec::<T>::with_capacity(total);
-    let mut chi = Vec::<T>::with_capacity(total);
-    let psi_spare = &mut psi.spare_capacity_mut()[..total];
-    let chi_spare = &mut chi.spare_capacity_mut()[..total];
+    let mut psi = vec![T::ZERO; total];
+    let mut chi = vec![T::ZERO; total];
 
-    let apply_field =
-        |vor_f: &[T], div_f: &[T], psi_f: &mut [MaybeUninit<T>], chi_f: &mut [MaybeUninit<T>]| {
-            let mut pos = 0_usize;
-            // m = 0: imaginary part strictly zero matching OpenIFS `FPUV2KP`.
-            for &scale in &rlapin[0..=trunc] {
-                psi_f[pos].write(T::from_f64(vor_f[pos].to_f64() * scale));
-                psi_f[pos + 1].write(T::ZERO);
-                chi_f[pos].write(T::from_f64(div_f[pos].to_f64() * scale));
-                chi_f[pos + 1].write(T::ZERO);
-                pos += 2;
+    let apply_field = |vor_f: &[T], div_f: &[T], psi_f: &mut [T], chi_f: &mut [T]| {
+        let mut pos = 0_usize;
+        // m = 0: imaginary part strictly zero matching OpenIFS `FPUV2KP`.
+        for &scale in &rlapin[0..=trunc] {
+            psi_f[pos] = T::from_f64(vor_f[pos].to_f64() * scale);
+            psi_f[pos + 1] = T::ZERO;
+            chi_f[pos] = T::from_f64(div_f[pos].to_f64() * scale);
+            chi_f[pos + 1] = T::ZERO;
+            pos += 2;
+        }
+        // m >= 1: scale both real and imaginary parts.
+        for m in 1..=trunc {
+            let scales = &rlapin[m..=trunc];
+            let len2 = scales.len() * 2;
+            let vor_m = &vor_f[pos..pos + len2];
+            let div_m = &div_f[pos..pos + len2];
+            let psi_m = &mut psi_f[pos..pos + len2];
+            let chi_m = &mut chi_f[pos..pos + len2];
+            for (k, &scale) in scales.iter().enumerate() {
+                let j = 2 * k;
+                psi_m[j] = T::from_f64(vor_m[j].to_f64() * scale);
+                psi_m[j + 1] = T::from_f64(vor_m[j + 1].to_f64() * scale);
+                chi_m[j] = T::from_f64(div_m[j].to_f64() * scale);
+                chi_m[j + 1] = T::from_f64(div_m[j + 1].to_f64() * scale);
             }
-            // m >= 1: scale both real and imaginary parts.
-            for m in 1..=trunc {
-                let scales = &rlapin[m..=trunc];
-                let len2 = scales.len() * 2;
-                let vor_m = &vor_f[pos..pos + len2];
-                let div_m = &div_f[pos..pos + len2];
-                let psi_m = &mut psi_f[pos..pos + len2];
-                let chi_m = &mut chi_f[pos..pos + len2];
-                for (k, &scale) in scales.iter().enumerate() {
-                    let j = 2 * k;
-                    psi_m[j].write(T::from_f64(vor_m[j].to_f64() * scale));
-                    psi_m[j + 1].write(T::from_f64(vor_m[j + 1].to_f64() * scale));
-                    chi_m[j].write(T::from_f64(div_m[j].to_f64() * scale));
-                    chi_m[j + 1].write(T::from_f64(div_m[j + 1].to_f64() * scale));
-                }
-                pos += len2;
-            }
-            debug_assert_eq!(pos, nspec2);
-        };
+            pos += len2;
+        }
+        debug_assert_eq!(pos, nspec2);
+    };
 
     if should_parallelize(total.saturating_mul(2)) && nfld > 1 {
         vorticity
             .par_chunks_exact(nspec2)
             .zip(divergence.par_chunks_exact(nspec2))
             .zip(
-                psi_spare
-                    .par_chunks_exact_mut(nspec2)
-                    .zip(chi_spare.par_chunks_exact_mut(nspec2)),
+                psi.par_chunks_exact_mut(nspec2)
+                    .zip(chi.par_chunks_exact_mut(nspec2)),
             )
             .for_each(|((v, d), (p, c))| apply_field(v, d, p, c));
     } else {
@@ -327,18 +321,12 @@ pub fn fpuv2kp_spectral<T: FullposFloat>(
             .chunks_exact(nspec2)
             .zip(divergence.chunks_exact(nspec2))
             .zip(
-                psi_spare
-                    .chunks_exact_mut(nspec2)
-                    .zip(chi_spare.chunks_exact_mut(nspec2)),
+                psi.chunks_exact_mut(nspec2)
+                    .zip(chi.chunks_exact_mut(nspec2)),
             )
             .for_each(|((v, d), (p, c))| apply_field(v, d, p, c));
     }
 
-    // SAFETY: Every element in `0..total` of `psi` and `chi` was initialized by `apply_field`.
-    unsafe {
-        psi.set_len(total);
-        chi.set_len(total);
-    }
     Ok((psi, chi))
 }
 

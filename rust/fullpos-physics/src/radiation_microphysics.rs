@@ -16,17 +16,21 @@
 //!   `diagnose_cdnc_activation_climatology_batch*`)
 
 use fullpos_core::constants::{RDAY, RPI};
-use fullpos_core::streaming::{for_each_col_tile_work, STREAM_TILE_COLS};
+use fullpos_core::streaming::STREAM_TILE_COLS;
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::thermo_constants::{resolve_custom_thermo, CustomThermo, ThermoConstSource};
-use fullpos_core::{clamp_max_nan, clamp_min_nan, clamp_nan, FullposError, FullposFloat, Result};
+use fullpos_core::{
+    clamp_max_nan, clamp_min_nan, clamp_nan, split_col_tiles, ColTileMut, FullposError,
+    FullposFloat, Result,
+};
+use rayon::prelude::*;
 
 use crate::aerosol::{
     rh_table_index, ALF_532_BC, ALF_532_DD, ALF_532_SS, ALF_532_SU, ALF_550_BC, ALF_550_DD,
     ALF_550_SS, ALF_550_SU,
 };
-use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
-use crate::execution::eval_pointwise_tiled;
+use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
+use crate::execution::{adaptive_tile_plan, eval_pointwise_tiled};
 use crate::moist_thermo::satur_qsat_with_moist_opt;
 
 // ---------------------------------------------------------------------------
@@ -549,10 +553,10 @@ fn load_tile<T: FullposFloat>(src: &[T], dst: &mut [f64], len: usize) {
 }
 
 #[inline(always)]
-fn store_tile<T: FullposFloat>(dst: ColTilePtr<T>, row_offset: usize, src: &[f64], len: usize) {
+fn store_tile<T: FullposFloat>(dst: &mut ColTileMut<'_, T>, k: usize, src: &[f64], len: usize) {
+    let row = dst.level_mut(k);
     for j in 0..len {
-        // SAFETY: callers partition `0..ncol` into disjoint `STREAM_TILE_COLS` tiles.
-        unsafe { dst.write(row_offset + j, T::from_f64(src[j])) };
+        row[j] = T::from_f64(src[j]);
     }
 }
 
@@ -960,10 +964,13 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
     }
 
     let mut out = vec![T::ZERO; total];
-    let out_ptr = ColTilePtr::new(&mut out);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let tiles = split_col_tiles(&mut out, nlev, ncol, tile_cols)?;
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |col_start, col_end| {
-        let len = col_end - col_start;
+    let run_tile = |mut tile: ColTileMut<'_, T>| {
+        let col_start = tile.col_start();
+        let col_end = tile.col_end();
+        let len = tile.width();
         let mut p_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut t_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut cc_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1034,9 +1041,14 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
                 rd,
                 &c,
             );
-            store_tile(out_ptr, row, &out_buf, len);
+            store_tile(&mut tile, k, &out_buf, len);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1227,10 +1239,13 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
     }
 
     let mut out = vec![T::ZERO; total];
-    let out_ptr = ColTilePtr::new(&mut out);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let tiles = split_col_tiles(&mut out, nlev, ncol, tile_cols)?;
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |col_start, col_end| {
-        let len = col_end - col_start;
+    let run_tile = |mut tile: ColTileMut<'_, T>| {
+        let col_start = tile.col_start();
+        let col_end = tile.col_end();
+        let len = tile.width();
         let mut p_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut t_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut cc_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1291,9 +1306,14 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
                 rtt,
                 &c,
             );
-            store_tile(out_ptr, row, &out_buf, len);
+            store_tile(&mut tile, k, &out_buf, len);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1644,27 +1664,46 @@ impl CdncRowBufs {
     }
 }
 
-#[derive(Clone, Copy)]
-struct CdncOutputPtrs<T: FullposFloat> {
-    plcrit: ColTilePtr<T>,
-    picrit: ColTilePtr<T>,
-    pre_liq: ColTilePtr<T>,
-    pre_ice: ColTilePtr<T>,
-    pccn: ColTilePtr<T>,
-    pnice: ColTilePtr<T>,
+struct CdncOutputTiles<'a, T: FullposFloat> {
+    plcrit: ColTileMut<'a, T>,
+    picrit: ColTileMut<'a, T>,
+    pre_liq: ColTileMut<'a, T>,
+    pre_ice: ColTileMut<'a, T>,
+    pccn: ColTileMut<'a, T>,
+    pnice: ColTileMut<'a, T>,
 }
 
-impl<T: FullposFloat> CdncOutputPtrs<T> {
-    fn from_batch(batch: &mut CdncActivationBatch<T>) -> Self {
-        Self {
-            plcrit: ColTilePtr::new(&mut batch.plcrit_aer),
-            picrit: ColTilePtr::new(&mut batch.picrit_aer),
-            pre_liq: ColTilePtr::new(&mut batch.pre_liq),
-            pre_ice: ColTilePtr::new(&mut batch.pre_ice),
-            pccn: ColTilePtr::new(&mut batch.pccn),
-            pnice: ColTilePtr::new(&mut batch.pnice),
-        }
-    }
+fn split_cdnc_tiles<'a, T: FullposFloat>(
+    batch: &'a mut CdncActivationBatch<T>,
+    nlev: usize,
+    ncol: usize,
+    tile_cols: usize,
+) -> Result<Vec<CdncOutputTiles<'a, T>>> {
+    Ok(
+        split_col_tiles(&mut batch.plcrit_aer, nlev, ncol, tile_cols)?
+            .into_iter()
+            .zip(split_col_tiles(
+                &mut batch.picrit_aer,
+                nlev,
+                ncol,
+                tile_cols,
+            )?)
+            .zip(split_col_tiles(&mut batch.pre_liq, nlev, ncol, tile_cols)?)
+            .zip(split_col_tiles(&mut batch.pre_ice, nlev, ncol, tile_cols)?)
+            .zip(split_col_tiles(&mut batch.pccn, nlev, ncol, tile_cols)?)
+            .zip(split_col_tiles(&mut batch.pnice, nlev, ncol, tile_cols)?)
+            .map(
+                |(((((plcrit, picrit), pre_liq), pre_ice), pccn), pnice)| CdncOutputTiles {
+                    plcrit,
+                    picrit,
+                    pre_liq,
+                    pre_ice,
+                    pccn,
+                    pnice,
+                },
+            )
+            .collect(),
+    )
 }
 
 #[inline(always)]
@@ -1681,22 +1720,22 @@ fn allocate_cdnc_batch<T: FullposFloat>(total: usize) -> CdncActivationBatch<T> 
 
 #[inline(always)]
 fn store_cdnc_tile<T: FullposFloat>(
-    ptrs: CdncOutputPtrs<T>,
-    row: usize,
+    tiles: &mut CdncOutputTiles<'_, T>,
+    k: usize,
     out: &CdncRowBufs,
     len: usize,
     warm_phase: bool,
     ice_phase: bool,
 ) {
     if warm_phase {
-        store_tile(ptrs.plcrit, row, &out.plcrit, len);
-        store_tile(ptrs.pre_liq, row, &out.pre_liq, len);
-        store_tile(ptrs.pccn, row, &out.pccn, len);
+        store_tile(&mut tiles.plcrit, k, &out.plcrit, len);
+        store_tile(&mut tiles.pre_liq, k, &out.pre_liq, len);
+        store_tile(&mut tiles.pccn, k, &out.pccn, len);
     }
     if ice_phase {
-        store_tile(ptrs.picrit, row, &out.picrit, len);
-        store_tile(ptrs.pre_ice, row, &out.pre_ice, len);
-        store_tile(ptrs.pnice, row, &out.pnice, len);
+        store_tile(&mut tiles.picrit, k, &out.picrit, len);
+        store_tile(&mut tiles.pre_ice, k, &out.pre_ice, len);
+        store_tile(&mut tiles.pnice, k, &out.pnice, len);
     }
 }
 
@@ -1744,10 +1783,12 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
     }
 
     let mut batch = allocate_cdnc_batch(total);
-    let ptrs = CdncOutputPtrs::from_batch(&mut batch);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let tiles = split_cdnc_tiles(&mut batch, nlev, ncol, tile_cols)?;
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |col_start, col_end| {
-        let len = col_end - col_start;
+    let run_tile = |mut tile: CdncOutputTiles<'_, T>| {
+        let col_start = tile.plcrit.col_start();
+        let len = tile.plcrit.width();
         let mut ss_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut om_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut bc_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1797,9 +1838,14 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
                 tc,
                 &c,
             );
-            store_cdnc_tile(ptrs, row, &out, len, warm_phase, ice_phase);
+            store_cdnc_tile(&mut tile, k, &out, len, warm_phase, ice_phase);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(batch)
 }
@@ -1883,10 +1929,12 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
     }
 
     let mut batch = allocate_cdnc_batch(total);
-    let ptrs = CdncOutputPtrs::from_batch(&mut batch);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let tiles = split_cdnc_tiles(&mut batch, nlev, ncol, tile_cols)?;
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |col_start, col_end| {
-        let len = col_end - col_start;
+    let run_tile = |mut tile: CdncOutputTiles<'_, T>| {
+        let col_start = tile.plcrit.col_start();
+        let len = tile.plcrit.width();
         let mut qsu_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut qss_buf = [0.0_f64; STREAM_TILE_COLS];
         let mut qdd_buf = [0.0_f64; STREAM_TILE_COLS];
@@ -1949,9 +1997,14 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
                 tc,
                 &c,
             );
-            store_cdnc_tile(ptrs, row, &out, len, warm_phase, ice_phase);
+            store_cdnc_tile(&mut tile, k, &out, len, warm_phase, ice_phase);
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(batch)
 }

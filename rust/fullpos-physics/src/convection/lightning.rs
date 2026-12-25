@@ -12,21 +12,20 @@
 //! - `StreamingLightningAccumulator`: `StreamDirection::BottomUp` `O(ncol)` accumulator
 //!   implementing [`fullpos_core::streaming::StreamingAccumulator`].
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use fullpos_core::constants::{RA, RDAYI, RNAVO, RPI};
 use fullpos_core::streaming::{
-    ensure_not_consumed, for_each_col_tile_work, StreamDirection, StreamingAccumulator,
-    StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    STREAM_TILE_COLS,
 };
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
 use crate::moist_thermo::foealfcu_with_span;
 
 use super::{
-    dispatch_conv, verify_all_lens, verify_len, verify_nlev_min, ConvectionConstSource,
-    ConvectionConstants, NO_LEVEL_U32,
+    adaptive_tile_plan, dispatch_conv, verify_all_lens, verify_len, verify_nlev_min,
+    ConvectionConstSource, ConvectionConstants, NO_LEVEL_U32,
 };
 
 /// Inactive sentinel value for `PCTOPH` and `PWMFU` in `culight.F90:203,207`.
@@ -229,36 +228,6 @@ fn validate_level_bounds(
         }
     }
     Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct MutPtr<T>(*mut T);
-
-// SAFETY: `MutPtr` wraps a mutable slice pointer whose callers partition `0..ncol`
-// into disjoint `[start, end)` column ranges across `for_each_col_tile_work` workers.
-unsafe impl<T: Send> Send for MutPtr<T> {}
-// SAFETY: Concurrent tile workers only access indices for `j in start..end` within their
-// disjoint column tile, preventing aliasing or data races.
-unsafe impl<T: Send> Sync for MutPtr<T> {}
-
-impl<T> MutPtr<T> {
-    #[inline(always)]
-    fn from_slice(buf: &mut [T]) -> Self {
-        Self(buf.as_mut_ptr())
-    }
-
-    #[inline(always)]
-    unsafe fn write_at(self, idx: usize, val: T) {
-        // SAFETY: Caller guarantees `idx` is in bounds of the backing slice and thread-exclusive.
-        unsafe { self.0.add(idx).write(val) };
-    }
-
-    #[inline(always)]
-    unsafe fn mut_at<'a>(self, idx: usize) -> &'a mut T {
-        // SAFETY: Caller guarantees `idx` is in bounds and no other reference to `idx` exists
-        // concurrently or during lifetime `'a`.
-        unsafe { &mut *self.0.add(idx) }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -649,158 +618,157 @@ fn feed_lightning_mode<
     let (inv_graup_fall, inv_snow_fall) =
         (1.0 / cc.ligh_graup_fall_ms(), 1.0 / cc.ligh_snow_fall_ms());
 
-    let cols_ptr = MutPtr::from_slice(cols);
-    let newly_done_total = AtomicUsize::new(0);
-
-    for_each_col_tile_work(ncol, ncol.saturating_mul(chunk_levels), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
+    let run_tile = |(tile_idx, cols_tile): (usize, &mut [LightningColState])| -> usize {
+        let start = tile_idx * tile_cols;
         let mut tile_done = 0usize;
         for lk in (0..chunk_levels).rev() {
             let k_glob = k_start + lk;
             let row_off = lk * ncol;
-            for j in start..end {
-                // SAFETY: `cols` has length `ncol`, `j in start..end` belongs exclusively to this
-                // worker's disjoint tile, and `c` does not outlive this `(lk, j)` iteration.
-                unsafe {
-                    let c = cols_ptr.mut_at(j);
-                    if c.done != 0 {
-                        continue;
-                    }
-                    let idx = row_off + j;
-                    let (pk, tk, pluk, pmfuk) = (
-                        s.p[idx].to_f64(),
-                        s.t[idx].to_f64(),
-                        s.plu[idx].to_f64(),
-                        s.pmfu[idx].to_f64(),
-                    );
-                    let (ph_top, gh_top, gf) = (
-                        s.p_half_top[idx].to_f64(),
-                        s.geoh_top[idx].to_f64(),
-                        s.geof[idx].to_f64(),
-                    );
-                    let (pr_bot, ps_bot) = (s.pfplcl_bot[idx].to_f64(), s.pfplcn_bot[idx].to_f64());
-                    let qpf_k = if MODE == 6 && !LMFPEN {
-                        s.pqpfroz.map_or(0.0, |q| q[idx].to_f64())
+            for (lj, c) in cols_tile.iter_mut().enumerate() {
+                let j = start + lj;
+                if c.done != 0 {
+                    continue;
+                }
+                let idx = row_off + j;
+                let (pk, tk, pluk, pmfuk) = (
+                    s.p[idx].to_f64(),
+                    s.t[idx].to_f64(),
+                    s.plu[idx].to_f64(),
+                    s.pmfu[idx].to_f64(),
+                );
+                let (ph_top, gh_top, gf) = (
+                    s.p_half_top[idx].to_f64(),
+                    s.geoh_top[idx].to_f64(),
+                    s.geof[idx].to_f64(),
+                );
+                let (pr_bot, ps_bot) = (s.pfplcl_bot[idx].to_f64(), s.pfplcn_bot[idx].to_f64());
+                let qpf_k = if MODE == 6 && !LMFPEN {
+                    s.pqpfroz.map_or(0.0, |q| q[idx].to_f64())
+                } else {
+                    0.0
+                };
+                if !pk.is_finite()
+                    || !tk.is_finite()
+                    || !pluk.is_finite()
+                    || !pmfuk.is_finite()
+                    || !ph_top.is_finite()
+                    || !gh_top.is_finite()
+                    || !gf.is_finite()
+                    || !pr_bot.is_finite()
+                    || !ps_bot.is_finite()
+                    || !qpf_k.is_finite()
+                    || pk <= 0.0
+                    || tk <= 0.0
+                {
+                    c.flags |= FLAG_POISONED;
+                    c.done = 1;
+                    tile_done += 1;
+                    continue;
+                }
+
+                let dp = c.prev_p_half - ph_top;
+                let gh_bot = c.prev_geoh;
+                let dz_geo = gh_top - gh_bot;
+
+                if k_glob == nlev - 1 {
+                    c.geof_lowest = gf;
+                    c.pfplcl_sfc = pr_bot;
+                    c.pfplcn_sfc = ps_bot;
+                }
+
+                if (c.flags & FLAG_HAS_FREEZ) == 0 && tk <= rtt {
+                    c.flags |= FLAG_HAS_FREEZ;
+                    c.geoh_freez_bot = gh_bot;
+                }
+
+                let kcbot = c.kcbot as usize;
+                let kctop = c.kctop as usize;
+
+                if MODE == 6
+                    && (c.flags & FLAG_HAS_FREEZ) != 0
+                    && (c.flags & FLAG_ABOVE_FREEZ25) == 0
+                    && k_glob <= kcbot
+                    && k_glob >= kctop
+                {
+                    let beta = if (c.flags & FLAG_LAND) != 0 {
+                        land_beta
                     } else {
-                        0.0
+                        sea_beta
                     };
-                    if !pk.is_finite()
-                        || !tk.is_finite()
-                        || !pluk.is_finite()
-                        || !pmfuk.is_finite()
-                        || !ph_top.is_finite()
-                        || !gh_top.is_finite()
-                        || !gf.is_finite()
-                        || !pr_bot.is_finite()
-                        || !ps_bot.is_finite()
-                        || !qpf_k.is_finite()
-                        || pk <= 0.0
-                        || tk <= 0.0
-                    {
-                        c.flags |= FLAG_POISONED;
+                    let (zqgraup, zqsnow) = if LMFPEN {
+                        let zrho = pk / (rd * tk);
+                        let zpfrozen = ps_bot.max(0.0);
+                        (
+                            beta * zpfrozen * inv_graup_fall / zrho,
+                            (1.0 - beta) * zpfrozen * inv_snow_fall / zrho,
+                        )
+                    } else {
+                        (beta * qpf_k, (1.0 - beta) * qpf_k)
+                    };
+                    c.pcharge += zqgraup * (pluk.max(0.0) + zqsnow) * dp * z1g;
+                }
+
+                if (c.flags & FLAG_HAS_FREEZ25) == 0 && tk <= t_m25 {
+                    c.flags |= FLAG_HAS_FREEZ25 | FLAG_ABOVE_FREEZ25;
+                }
+                if (c.flags & FLAG_HAS_FREEZ15) == 0 && tk <= t_m15 {
+                    c.flags |= FLAG_HAS_FREEZ15;
+                    c.k_freez15 = k_glob as i32;
+                }
+
+                if k_glob == kcbot {
+                    c.geof_cbot = gf;
+                    c.geoh_cbot_bot = gh_bot;
+                }
+                if k_glob == kctop {
+                    c.geoh_ctop_bot = gh_bot;
+                }
+                if k_glob >= kctop && k_glob <= kcbot {
+                    let ptot = pr_bot + ps_bot;
+                    if (c.flags & FLAG_HAS_PRECMX) == 0 || ptot > c.pprecmx {
+                        c.pprecmx = ptot;
+                        c.flags |= FLAG_HAS_PRECMX;
+                    }
+                }
+
+                if MODE <= 3 {
+                    let ice_frac = 1.0 - foealfcu_with_span(tk, rtt, rticecu_off, inv_rticecu);
+                    c.pice += (pluk * ice_frac).max(0.0) * dp * z1g;
+                }
+                if (MODE <= 3 || MODE == 7) && k_glob >= kctop && k_glob <= kcbot && pmfuk > 0.0 {
+                    let zrho = pk / (rd * tk);
+                    c.w_depth += dz_geo;
+                    c.w_sum += pmfuk * dz_geo / zrho;
+                }
+
+                c.prev_p_half = ph_top;
+                c.prev_geoh = gh_top;
+
+                if k_glob <= kctop {
+                    let zbashg = (c.geof_cbot - c.geof_lowest) * zgeo2km;
+                    let trig_fail = zbashg >= cbase_max_limit || c.pprecmx <= precmx_min;
+                    let mode_done = MODE >= 6
+                        || (MODE == 4 && (c.flags & FLAG_HAS_FREEZ25) != 0)
+                        || (MODE == 5 && (c.flags & FLAG_HAS_FREEZ) != 0);
+                    if trig_fail || mode_done {
                         c.done = 1;
                         tile_done += 1;
-                        continue;
-                    }
-
-                    let dp = c.prev_p_half - ph_top;
-                    let gh_bot = c.prev_geoh;
-                    let dz_geo = gh_top - gh_bot;
-
-                    if k_glob == nlev - 1 {
-                        c.geof_lowest = gf;
-                        c.pfplcl_sfc = pr_bot;
-                        c.pfplcn_sfc = ps_bot;
-                    }
-
-                    if (c.flags & FLAG_HAS_FREEZ) == 0 && tk <= rtt {
-                        c.flags |= FLAG_HAS_FREEZ;
-                        c.geoh_freez_bot = gh_bot;
-                    }
-
-                    let kcbot = c.kcbot as usize;
-                    let kctop = c.kctop as usize;
-
-                    if MODE == 6
-                        && (c.flags & FLAG_HAS_FREEZ) != 0
-                        && (c.flags & FLAG_ABOVE_FREEZ25) == 0
-                        && k_glob <= kcbot
-                        && k_glob >= kctop
-                    {
-                        let beta = if (c.flags & FLAG_LAND) != 0 {
-                            land_beta
-                        } else {
-                            sea_beta
-                        };
-                        let (zqgraup, zqsnow) = if LMFPEN {
-                            let zrho = pk / (rd * tk);
-                            let zpfrozen = ps_bot.max(0.0);
-                            (
-                                beta * zpfrozen * inv_graup_fall / zrho,
-                                (1.0 - beta) * zpfrozen * inv_snow_fall / zrho,
-                            )
-                        } else {
-                            (beta * qpf_k, (1.0 - beta) * qpf_k)
-                        };
-                        c.pcharge += zqgraup * (pluk.max(0.0) + zqsnow) * dp * z1g;
-                    }
-
-                    if (c.flags & FLAG_HAS_FREEZ25) == 0 && tk <= t_m25 {
-                        c.flags |= FLAG_HAS_FREEZ25 | FLAG_ABOVE_FREEZ25;
-                    }
-                    if (c.flags & FLAG_HAS_FREEZ15) == 0 && tk <= t_m15 {
-                        c.flags |= FLAG_HAS_FREEZ15;
-                        c.k_freez15 = k_glob as i32;
-                    }
-
-                    if k_glob == kcbot {
-                        c.geof_cbot = gf;
-                        c.geoh_cbot_bot = gh_bot;
-                    }
-                    if k_glob == kctop {
-                        c.geoh_ctop_bot = gh_bot;
-                    }
-                    if k_glob >= kctop && k_glob <= kcbot {
-                        let ptot = pr_bot + ps_bot;
-                        if (c.flags & FLAG_HAS_PRECMX) == 0 || ptot > c.pprecmx {
-                            c.pprecmx = ptot;
-                            c.flags |= FLAG_HAS_PRECMX;
-                        }
-                    }
-
-                    if MODE <= 3 {
-                        let ice_frac = 1.0 - foealfcu_with_span(tk, rtt, rticecu_off, inv_rticecu);
-                        c.pice += (pluk * ice_frac).max(0.0) * dp * z1g;
-                    }
-                    if (MODE <= 3 || MODE == 7) && k_glob >= kctop && k_glob <= kcbot && pmfuk > 0.0
-                    {
-                        let zrho = pk / (rd * tk);
-                        c.w_depth += dz_geo;
-                        c.w_sum += pmfuk * dz_geo / zrho;
-                    }
-
-                    c.prev_p_half = ph_top;
-                    c.prev_geoh = gh_top;
-
-                    if k_glob <= kctop {
-                        let zbashg = (c.geof_cbot - c.geof_lowest) * zgeo2km;
-                        let trig_fail = zbashg >= cbase_max_limit || c.pprecmx <= precmx_min;
-                        let mode_done = MODE >= 6
-                            || (MODE == 4 && (c.flags & FLAG_HAS_FREEZ25) != 0)
-                            || (MODE == 5 && (c.flags & FLAG_HAS_FREEZ) != 0);
-                        if trig_fail || mode_done {
-                            c.done = 1;
-                            tile_done += 1;
-                        }
                     }
                 }
             }
         }
-        if tile_done > 0 {
-            newly_done_total.fetch_add(tile_done, Ordering::Relaxed);
-        }
-    });
+        tile_done
+    };
 
-    newly_done_total.load(Ordering::Relaxed)
+    if par {
+        cols.par_chunks_mut(tile_cols)
+            .enumerate()
+            .map(run_tile)
+            .sum()
+    } else {
+        cols.chunks_mut(tile_cols).enumerate().map(run_tile).sum()
+    }
 }
 
 #[inline]
@@ -1197,7 +1165,7 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
     cc: K,
     out_3d: &mut [T],
     out_2d: &mut [T],
-) {
+) -> Result<()> {
     let (z1g, rtt) = (1.0 / tc.g(), tc.t_ref());
     let (t_m15, cshape) = (rtt - 15.0, cc.ligh_cshape());
     let conv_factor = cc.ligh_linox_scaling()
@@ -1205,28 +1173,27 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
         / (RDAYI * 1.0e6);
     let (rad_to_deg, k_bl_top) = (180.0 / RPI, nlev.saturating_sub(11));
 
-    let ptr_3d = MutPtr::from_slice(out_3d);
-    let ptr_2d = MutPtr::from_slice(out_2d);
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let tiles_3d = split_col_tiles(out_3d, nlev, ncol, tile_cols)?;
+    let tiles: Vec<(ColTileMut<'_, T>, &mut [T])> = tiles_3d
+        .into_iter()
+        .zip(out_2d.chunks_mut(tile_cols))
+        .collect();
 
-    for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
-        let set_nan = |j: usize| {
-            // SAFETY: `out_2d` has length `ncol`, `out_3d` has length `nlev * ncol`, and
-            // `j in start..end` belongs exclusively to this worker's disjoint column tile.
-            unsafe {
-                ptr_2d.write_at(j, T::from_f64(f64::NAN));
-                for k in 0..nlev {
-                    ptr_3d.write_at(k * ncol + j, T::from_f64(f64::NAN));
-                }
-            }
-        };
-        for j in start..end {
+    let run_tile = |(mut tile_3d, slice_2d): (ColTileMut<'_, T>, &mut [T])| {
+        let j0 = tile_3d.col_start();
+        let width = tile_3d.width();
+        let nan = T::from_f64(f64::NAN);
+        for lj in 0..width {
+            let j = j0 + lj;
             let (lat, ftot, fctg) = (
                 lat_rad[j].to_f64(),
                 flash_total[j].to_f64(),
                 flash_ctg[j].to_f64(),
             );
             if !lat.is_finite() || !ftot.is_finite() || !fctg.is_finite() {
-                set_nan(j);
+                slice_2d[lj] = nan;
+                tile_3d.fill_col(lj, nan);
                 continue;
             }
             if !ldlinox[j] || fctg <= 0.0 {
@@ -1254,15 +1221,15 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
                 }
             }
             if !finite_col {
-                set_nan(j);
+                slice_2d[lj] = nan;
+                tile_3d.fill_col(lj, nan);
                 continue;
             }
 
             let zno_cg = conv_factor * fctg;
             let zno_ic = conv_factor * (ftot - fctg);
             let pnoemi2d = zno_ic + zno_cg;
-            // SAFETY: `out_2d` has length `ncol` and `j in start..end` is exclusive to this tile.
-            unsafe { ptr_2d.write_at(j, T::from_f64(pnoemi2d)) };
+            slice_2d[lj] = T::from_f64(pnoemi2d);
 
             if cshape {
                 let kf15 = ifreez15.unwrap_or(k_top).max(k_top);
@@ -1291,13 +1258,8 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
                         for k in (k_lo..=k_hi).rev() {
                             let dp =
                                 p_half[(k + 1) * ncol + j].to_f64() - p_half[k * ncol + j].to_f64();
-                            // SAFETY: `out_3d` has length `nlev * ncol`; `k in k_lo..=k_hi < nlev`
-                            // (`kctop` validated `< nlev`, `k_bl_top < nlev`) and `j in start..end`
-                            // is exclusive to this worker's tile.
-                            unsafe {
-                                let cur = ptr_3d.mut_at(k * ncol + j);
-                                *cur = T::from_f64(cur.to_f64() + zno_reg * dp / zdelpc);
-                            }
+                            let cur = tile_3d.get_mut_local(k, lj);
+                            *cur = T::from_f64(cur.to_f64() + zno_reg * dp / zdelpc);
                         }
                     }
                 }
@@ -1335,25 +1297,25 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
                                     - geoh[(k + 1) * ncol + j].to_f64())
                                     / zdelh;
                                 zscale += pct * w;
-                                // SAFETY: `out_3d` has length `nlev * ncol`; `k in il2..=il1` satisfies
-                                // `0 <= k < nlev` and `j in start..end` is exclusive to this tile.
-                                unsafe { ptr_3d.write_at(k * ncol + j, T::from_f64(zno * w)) };
+                                tile_3d.set_local(k, lj, T::from_f64(zno * w));
                             }
                         }
                     }
                     il1 = il2 - 1;
                 }
                 for k in 0..nlev {
-                    // SAFETY: `out_3d` has length `nlev * ncol`; `k < nlev` and `j in start..end`
-                    // belongs exclusively to this worker's disjoint column tile.
-                    unsafe {
-                        let cur = ptr_3d.mut_at(k * ncol + j);
-                        *cur = T::from_f64(cur.to_f64() * zscale);
-                    }
+                    let cur = tile_3d.get_mut_local(k, lj);
+                    *cur = T::from_f64(cur.to_f64() * zscale);
                 }
             }
         }
-    });
+    };
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
+    Ok(())
 }
 
 /// Diagnose ECMWF OpenIFS CY49R1 `CULINOX` 3D and column-integrated lightning NO emissions
@@ -1432,7 +1394,7 @@ pub fn diagnose_lightning_nox_batch_with_constants<T: FullposFloat>(
             cc,
             &mut out.no_emission_3d,
             &mut out.no_emission_2d,
-        );
+        )?;
         Ok(out)
     })
 }

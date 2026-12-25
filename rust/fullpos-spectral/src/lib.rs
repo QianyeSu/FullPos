@@ -15,6 +15,8 @@
 //! - [`engine`]: [`SpectralPlan`], [`SpectralPlanCache`], and typed `f32`/`f64` entry points.
 //! - [`mass_correction`]: CY49R1 `GPMASSCOR` surface-pressure mass conservation and global spherical Poisson / flux-divergence operators.
 
+#![forbid(unsafe_code)]
+
 pub mod engine;
 pub mod fft;
 pub mod filter;

@@ -18,6 +18,8 @@
 //! - [`fe`]: Authentic ECMWF `MIR 1.30.2` `FiniteElement` unstructured triangle/quad & curvilinear `ORCA` regridding.
 //! - [`frame`]: ECMWF `MIR` `FrameFilter` boundary ring extraction, masking, and expansion (`frame=N`).
 
+#![forbid(unsafe_code)]
+
 pub mod area;
 pub mod conservative;
 pub mod conservative_2nd;

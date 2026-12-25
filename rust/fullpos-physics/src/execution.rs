@@ -1,7 +1,7 @@
 //! Execution capabilities and cache-tiled pointwise evaluation for `fullpos-physics`.
 
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
-use fullpos_core::{FullposFloat, Result};
+use fullpos_core::{active_rayon_threads, FullposFloat, Result};
 use rayon::prelude::*;
 
 /// Capability metadata exposed for runtime diagnostics and Python bindings.
@@ -58,6 +58,46 @@ fn eval_tile<T: FullposFloat, F: Fn(usize) -> f64>(tile_idx: usize, tile: &mut [
     let base = tile_idx * STREAM_TILE_COLS;
     for (offset, dst) in tile.iter_mut().enumerate() {
         *dst = T::from_f64(f(base + offset));
+    }
+}
+
+/// Adaptive column-tile plan returning `(use_parallel, tile_cols)` for `ncol` columns
+/// and `work_items` scalar operations, capping `tile_cols` in `[32, STREAM_TILE_COLS]`
+/// and falling back to single-thread execution when only one tile covers `ncol`.
+#[inline]
+pub(crate) fn adaptive_tile_plan(ncol: usize, work_items: usize) -> (bool, usize) {
+    if should_parallelize(work_items) {
+        let n_threads = active_rayon_threads().max(1);
+        let tile_cols = if ncol >= STREAM_TILE_COLS.saturating_mul(n_threads.saturating_mul(2)) {
+            STREAM_TILE_COLS
+        } else {
+            ncol.checked_div(n_threads.saturating_mul(4))
+                .unwrap_or(STREAM_TILE_COLS)
+                .clamp(32, STREAM_TILE_COLS)
+        };
+        if ncol.div_ceil(tile_cols) > 1 {
+            return (true, tile_cols);
+        }
+    }
+    (false, STREAM_TILE_COLS)
+}
+
+/// Apply `f(start_col, tile_slice)` across `STREAM_TILE_COLS`-sized chunks of `out`,
+/// parallelized via Rayon when `should_parallelize(work_items)` holds.
+#[inline]
+pub(crate) fn eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) + Sync>(
+    out: &mut [T],
+    work_items: usize,
+    f: F,
+) {
+    if should_parallelize(work_items) {
+        out.par_chunks_mut(STREAM_TILE_COLS)
+            .enumerate()
+            .for_each(|(tile_idx, tile)| f(tile_idx * STREAM_TILE_COLS, tile));
+    } else {
+        for (tile_idx, tile) in out.chunks_mut(STREAM_TILE_COLS).enumerate() {
+            f(tile_idx * STREAM_TILE_COLS, tile);
+        }
     }
 }
 

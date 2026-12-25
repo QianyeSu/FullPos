@@ -20,9 +20,9 @@ mod lightning_tests;
 mod tests;
 
 use fullpos_core::constants::RG;
-use fullpos_core::streaming::for_each_col_tile_work;
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
 use crate::moist_thermo::{cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, MoistThermoSource};
 
@@ -804,33 +804,10 @@ pub(crate) fn njkt_from_strided<T: FullposFloat>(
 }
 
 // ---------------------------------------------------------------------------
-// Internal validation & tile pointer helpers
+// Internal validation & column-tile helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-pub(crate) struct ColTilePtr<T>(*mut T);
-
-// SAFETY: `ColTilePtr` wraps a mutable slice pointer whose callers partition `0..ncol`
-// into disjoint `[start, end)` column ranges across `for_each_col_tile_work` threads.
-unsafe impl<T: Send> Send for ColTilePtr<T> {}
-// SAFETY: Concurrent tile workers only write to disjoint column indices `k * ncol + j`
-// with `j` belonging exclusively to the active worker's `[start, end)` tile.
-unsafe impl<T: Send> Sync for ColTilePtr<T> {}
-
-impl<T> ColTilePtr<T> {
-    #[inline(always)]
-    pub(crate) fn new(buf: &mut [T]) -> Self {
-        Self(buf.as_mut_ptr())
-    }
-
-    /// # Safety
-    /// Caller must ensure `idx` is within the backing buffer and exclusively owned by this tile.
-    #[inline(always)]
-    pub(crate) unsafe fn write(self, idx: usize, val: T) {
-        // SAFETY: Caller guarantees `idx` is in bounds of the backing slice and disjoint across workers.
-        unsafe { self.0.add(idx).write(val) };
-    }
-}
+pub(crate) use crate::execution::adaptive_tile_plan;
 
 #[inline]
 pub(crate) fn verify_len<T>(name: &str, slice: &[T], expected: usize) -> Result<()> {
@@ -1060,24 +1037,83 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
         return Ok(out);
     }
 
-    let p_t_enh = ColTilePtr::new(&mut out.t_enh);
-    let p_q_enh = ColTilePtr::new(&mut out.q_enh);
-    let p_q_senh = ColTilePtr::new(&mut out.q_senh);
-    let p_t_u = ColTilePtr::new(&mut out.t_u);
-    let p_q_u = ColTilePtr::new(&mut out.q_u);
-    let p_t_d = ColTilePtr::new(&mut out.t_d);
-    let p_q_d = ColTilePtr::new(&mut out.q_d);
-    let p_u_u = ColTilePtr::new(&mut out.u_u);
-    let p_v_u = ColTilePtr::new(&mut out.v_u);
-    let p_u_d = ColTilePtr::new(&mut out.u_d);
-    let p_v_d = ColTilePtr::new(&mut out.v_d);
+    struct EnvInitTile<'a, T> {
+        t_enh: ColTileMut<'a, T>,
+        q_enh: ColTileMut<'a, T>,
+        q_senh: ColTileMut<'a, T>,
+        t_u: ColTileMut<'a, T>,
+        q_u: ColTileMut<'a, T>,
+        t_d: ColTileMut<'a, T>,
+        q_d: ColTileMut<'a, T>,
+        u_u: ColTileMut<'a, T>,
+        v_u: ColTileMut<'a, T>,
+        u_d: ColTileMut<'a, T>,
+        v_d: ColTileMut<'a, T>,
+    }
+
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_t_enh = split_col_tiles(&mut out.t_enh, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_q_enh = split_col_tiles(&mut out.q_enh, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_q_senh = split_col_tiles(&mut out.q_senh, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_t_u = split_col_tiles(&mut out.t_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_q_u = split_col_tiles(&mut out.q_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_t_d = split_col_tiles(&mut out.t_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_q_d = split_col_tiles(&mut out.q_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_u_u = split_col_tiles(&mut out.u_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_v_u = split_col_tiles(&mut out.v_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_u_d = split_col_tiles(&mut out.u_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_v_d = split_col_tiles(&mut out.v_d, nlev, ncol, tile_cols)?.into_iter();
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (
+        Some(t_enh),
+        Some(q_enh),
+        Some(q_senh),
+        Some(t_u),
+        Some(q_u),
+        Some(t_d),
+        Some(q_d),
+        Some(u_u),
+        Some(v_u),
+        Some(u_d),
+        Some(v_d),
+    ) = (
+        it_t_enh.next(),
+        it_q_enh.next(),
+        it_q_senh.next(),
+        it_t_u.next(),
+        it_q_u.next(),
+        it_t_d.next(),
+        it_q_d.next(),
+        it_u_u.next(),
+        it_v_u.next(),
+        it_u_d.next(),
+        it_v_d.next(),
+    ) {
+        tiles.push(EnvInitTile {
+            t_enh,
+            q_enh,
+            q_senh,
+            t_u,
+            q_u,
+            t_d,
+            q_d,
+            u_u,
+            v_u,
+            u_d,
+            v_d,
+        });
+    }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        for_each_col_tile_work(ncol, ncol.saturating_mul(nlev), |start, end| {
+        let run_tile = |mut tile: EnvInitTile<'_, T>| {
+            let j0 = tile.t_enh.col_start();
+            let width = tile.t_enh.width();
             let mut t_enh_col = vec![0.0_f64; nlev];
             let mut q_enh_col = vec![0.0_f64; nlev];
             let mut q_senh_col = vec![0.0_f64; nlev];
-            for j in start..end {
+            for lj in 0..width {
+                let j = j0 + lj;
                 let njkt2_col = njkt2.map_or_else(
                     || njkt_from_half_pressure(p_h, nlev, ncol, j).njkt2,
                     |v| v.min(nlev - 1),
@@ -1101,32 +1137,31 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
                     &mut q_senh_col,
                 );
                 for k in 0..nlev {
-                    let idx = k * ncol + j;
                     let th = T::from_f64(t_enh_col[k]);
                     let qh = T::from_f64(q_enh_col[k]);
                     let qsh = T::from_f64(q_senh_col[k]);
                     let ik = k.saturating_sub(1) * ncol + j;
                     let uu = u_en.map_or(T::ZERO, |s| s[ik]);
                     let vu = v_en.map_or(T::ZERO, |s| s[ik]);
-                    // SAFETY: All 11 output buffers have length `n_full = nlev * ncol`; `k < nlev` and
-                    // `j in start..end` is in a disjoint column tile of `0..ncol`, so `idx` is in bounds
-                    // and written exclusively by this worker.
-                    unsafe {
-                        p_t_enh.write(idx, th);
-                        p_q_enh.write(idx, qh);
-                        p_q_senh.write(idx, qsh);
-                        p_t_u.write(idx, th);
-                        p_t_d.write(idx, th);
-                        p_q_u.write(idx, qh);
-                        p_q_d.write(idx, qh);
-                        p_u_u.write(idx, uu);
-                        p_u_d.write(idx, uu);
-                        p_v_u.write(idx, vu);
-                        p_v_d.write(idx, vu);
-                    }
+                    tile.t_enh.set_local(k, lj, th);
+                    tile.q_enh.set_local(k, lj, qh);
+                    tile.q_senh.set_local(k, lj, qsh);
+                    tile.t_u.set_local(k, lj, th);
+                    tile.t_d.set_local(k, lj, th);
+                    tile.q_u.set_local(k, lj, qh);
+                    tile.q_d.set_local(k, lj, qh);
+                    tile.u_u.set_local(k, lj, uu);
+                    tile.u_d.set_local(k, lj, uu);
+                    tile.v_u.set_local(k, lj, vu);
+                    tile.v_d.set_local(k, lj, vu);
                 }
             }
-        });
+        };
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }

@@ -2,6 +2,8 @@
 //!
 //! Built directly on [`fullpos_core`] and `rayon` with zero Python/PyO3 dependencies.
 
+#![forbid(unsafe_code)]
+
 pub mod aerosol;
 pub mod aerosol_deposition;
 pub mod cloud_optics;

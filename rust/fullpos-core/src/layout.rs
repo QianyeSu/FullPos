@@ -380,14 +380,13 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
         // SAFETY: `total == 0`, so `dst` is empty and vacuously initialized.
         return unsafe { assume_init_vec(dst) };
     }
-    let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
-    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
-
     match layout {
         ColumnLayout::LevCol => {
             if n_inner == 1 {
                 transpose_2d_tiled(src, &mut dst, ncol, nlev, cast);
             } else if n_outer == 1 {
+                let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
                 for_each_col_tile_work(total, total, |s, e| {
                     for i in s..e {
                         // SAFETY: `i < total == src.len() == dst.len()` and each `i` is written by one tile worker.
@@ -397,6 +396,8 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
                     }
                 });
             } else {
+                let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
                 let pairs = n_outer * nlev;
                 for_each_col_tile_work(pairs, total, |p_start, p_end| {
                     for idx in p_start..p_end {
@@ -416,6 +417,8 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
         }
         ColumnLayout::ColLev => {
             if n_inner == 1 {
+                let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
                 for_each_col_tile_work(total, total, |s, e| {
                     for i in s..e {
                         // SAFETY: `i < total == src.len() == dst.len()` and each `i` is written by one tile worker.
@@ -428,12 +431,10 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
                 transpose_2d_tiled(src, &mut dst, nlev, n_inner, cast);
             } else {
                 let chunk = nlev * n_inner;
+                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
                 for_each_col_tile_work(n_outer, total, |o_start, o_end| {
                     for o in o_start..o_end {
-                        // SAFETY: `o < n_outer` guarantees `o * chunk + chunk <= total == src.len()`.
-                        let s_o = unsafe {
-                            std::slice::from_raw_parts(src_p.cast::<S>().add(o * chunk), chunk)
-                        };
+                        let s_o = &src[o * chunk..o * chunk + chunk];
                         // SAFETY: `o < n_outer` guarantees disjoint mutable destination slabs of length `chunk` within `dst`.
                         let d_o =
                             unsafe { std::slice::from_raw_parts_mut(dst_p.add(o * chunk), chunk) };
@@ -577,14 +578,14 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
         return unsafe { assume_init_vec(dst) };
     }
     let id = |x: T| x;
-    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
-    let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
 
     match layout {
         ColumnLayout::LevCol => {
             if n_inner == 1 {
                 transpose_2d_tiled(src, &mut dst, nlev, ncol, id);
             } else {
+                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
+                let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
                 let pairs = n_outer * nlev;
                 for_each_col_tile_work(pairs, total, |p_start, p_end| {
                     for idx in p_start..p_end {
@@ -609,12 +610,10 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
                 transpose_2d_tiled(src, &mut dst, n_inner, nlev, id);
             } else {
                 let chunk = nlev * n_inner;
+                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
                 for_each_col_tile_work(n_outer, total, |o_start, o_end| {
                     for o in o_start..o_end {
-                        // SAFETY: `o < n_outer` guarantees `o * chunk + chunk <= total == src.len()`.
-                        let s_o = unsafe {
-                            std::slice::from_raw_parts(src_p.cast::<T>().add(o * chunk), chunk)
-                        };
+                        let s_o = &src[o * chunk..o * chunk + chunk];
                         // SAFETY: `o < n_outer` guarantees disjoint mutable destination slabs of length `chunk` within `dst`.
                         let d_o =
                             unsafe { std::slice::from_raw_parts_mut(dst_p.add(o * chunk), chunk) };

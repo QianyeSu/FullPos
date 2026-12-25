@@ -139,18 +139,9 @@ enum FloatSliceIn<'a> {
 impl<'a> FloatSliceIn<'a> {
     #[inline]
     fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
-        if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f32>() {
-            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f32>()` guarantees `T` is `f32`.
-            let s =
-                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f32>(), slice.len()) };
-            Self::F32(s)
-        } else if std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>() {
-            // SAFETY: `TypeId::of::<T>() == TypeId::of::<f64>()` guarantees `T` is `f64`.
-            let s =
-                unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<f64>(), slice.len()) };
-            Self::F64(s)
-        } else {
-            unreachable!("FullposFloat is only implemented for f32 and f64")
+        match T::as_float_slice(slice) {
+            fullpos_core::FloatSliceRef::F32(s) => Self::F32(s),
+            fullpos_core::FloatSliceRef::F64(s) => Self::F64(s),
         }
     }
 

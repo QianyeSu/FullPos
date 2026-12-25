@@ -10,13 +10,38 @@
 //! - `depvel_wsl.F90`, `depvel_gc.F90`
 
 use fullpos_core::constants::{R, RG, RKBOL, RPI};
-use fullpos_core::streaming::{for_each_col_tile, for_each_col_tile_work};
+use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
+use rayon::prelude::*;
 
-use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, ColTilePtr};
+use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
+use crate::execution::{adaptive_tile_plan, eval_chunks_1d};
+
+#[inline]
+fn eval_chunks_1d_pair<T: Send, F: Fn(usize, &mut [T], &mut [T]) + Sync>(
+    a: &mut [T],
+    b: &mut [T],
+    work_items: usize,
+    f: F,
+) {
+    if should_parallelize(work_items) {
+        a.par_chunks_mut(STREAM_TILE_COLS)
+            .zip(b.par_chunks_mut(STREAM_TILE_COLS))
+            .enumerate()
+            .for_each(|(tile_idx, (ta, tb))| f(tile_idx * STREAM_TILE_COLS, ta, tb));
+    } else {
+        for (tile_idx, (ta, tb)) in a
+            .chunks_mut(STREAM_TILE_COLS)
+            .zip(b.chunks_mut(STREAM_TILE_COLS))
+            .enumerate()
+        {
+            f(tile_idx * STREAM_TILE_COLS, ta, tb);
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Enums for scheme dispatch
@@ -820,9 +845,9 @@ pub fn diagnose_aerosol_gravitational_settling_batch_with_constants<T: FullposFl
     if n == 0 {
         return Ok(out);
     }
-    let p_out = ColTilePtr::new(&mut out);
-    for_each_col_tile(n, |start, end| {
-        for i in start..end {
+    eval_chunks_1d(&mut out, n, |start, tile| {
+        for (offset, dst) in tile.iter_mut().enumerate() {
+            let i = start + offset;
             let v = aer_vgrav_core(
                 diameter[i].to_f64(),
                 sigma[i].to_f64(),
@@ -831,8 +856,7 @@ pub fn diagnose_aerosol_gravitational_settling_batch_with_constants<T: FullposFl
                 rho_p[i].to_f64(),
                 &env,
             );
-            // SAFETY: `out` has length `n` and `i in start..end` lies in a disjoint tile of `0..n`.
-            unsafe { p_out.write(i, T::from_f64(v)) };
+            *dst = T::from_f64(v);
         }
     });
     Ok(out)
@@ -1133,41 +1157,43 @@ pub fn diagnose_aerosol_dry_deposition_velocity_batch_with_constants<T: FullposF
         }
     }
 
-    let p_res = ColTilePtr::new(&mut out.surface_resistance);
-    let p_vel = ColTilePtr::new(&mut out.deposition_velocity);
-    for_each_col_tile(n, |start, end| {
-        for i in start..end {
-            let _z0 = z0m[i].to_f64();
-            let pvres = aer_drydepvel_core(
-                scheme,
-                season_we[i],
-                veg_ifs.map_or(1, |s| s[i]),
-                veg_zh[i],
-                lai.map_or(1.0, |s| s[i].to_f64()),
-                rho_p[i].to_f64(),
-                wet_diameter[i].to_f64(),
-                sigma[i].to_f64(),
-                ustar[i].to_f64(),
-                temperature[i].to_f64(),
-                rho_air[i].to_f64(),
-                dust_rebound.map_or(env.c.dust_rebound_default, |s| s[i].to_f64()),
-                &env,
-            )
-            .unwrap_or(f64::NAN);
-            let ra_v = ra.map_or(0.0, |s| s[i].to_f64());
-            let vdep = if !_z0.is_finite() || !ra_v.is_finite() || !pvres.is_finite() {
-                f64::NAN
-            } else {
-                1.0 / (ra_v + pvres)
-            };
-            // SAFETY: Both `res` and `vel` have length `n`, and `i in start..end` belongs
-            // exclusively to this worker's disjoint tile of `0..n`.
-            unsafe {
-                p_res.write(i, T::from_f64(pvres));
-                p_vel.write(i, T::from_f64(vdep));
+    eval_chunks_1d_pair(
+        &mut out.surface_resistance,
+        &mut out.deposition_velocity,
+        n,
+        |start, res_tile, vel_tile| {
+            for (offset, (res_dst, vel_dst)) in
+                res_tile.iter_mut().zip(vel_tile.iter_mut()).enumerate()
+            {
+                let i = start + offset;
+                let _z0 = z0m[i].to_f64();
+                let pvres = aer_drydepvel_core(
+                    scheme,
+                    season_we[i],
+                    veg_ifs.map_or(1, |s| s[i]),
+                    veg_zh[i],
+                    lai.map_or(1.0, |s| s[i].to_f64()),
+                    rho_p[i].to_f64(),
+                    wet_diameter[i].to_f64(),
+                    sigma[i].to_f64(),
+                    ustar[i].to_f64(),
+                    temperature[i].to_f64(),
+                    rho_air[i].to_f64(),
+                    dust_rebound.map_or(env.c.dust_rebound_default, |s| s[i].to_f64()),
+                    &env,
+                )
+                .unwrap_or(f64::NAN);
+                let ra_v = ra.map_or(0.0, |s| s[i].to_f64());
+                let vdep = if !_z0.is_finite() || !ra_v.is_finite() || !pvres.is_finite() {
+                    f64::NAN
+                } else {
+                    1.0 / (ra_v + pvres)
+                };
+                *res_dst = T::from_f64(pvres);
+                *vel_dst = T::from_f64(vdep);
             }
-        }
-    });
+        },
+    );
     Ok(out)
 }
 
@@ -1367,10 +1393,9 @@ pub fn diagnose_drydep_season_landuse_batch_with_constants<T: FullposFloat>(
             ));
         }
     }
-    let p_season = ColTilePtr::new(&mut season);
-    let p_veg = ColTilePtr::new(&mut veg_type);
-    for_each_col_tile(n, |start, end| {
-        for i in start..end {
+    eval_chunks_1d_pair(&mut season, &mut veg_type, n, |start, s_tile, v_tile| {
+        for (offset, (s_dst, v_dst)) in s_tile.iter_mut().zip(v_tile.iter_mut()).enumerate() {
+            let i = start + offset;
             let (s, v) = drydep_season_landuse_core(
                 scheme,
                 month,
@@ -1380,12 +1405,8 @@ pub fn diagnose_drydep_season_landuse_batch_with_constants<T: FullposFloat>(
                 &env,
             )
             .unwrap_or((0, 0));
-            // SAFETY: `season` and `veg_type` each have length `n`, and `i in start..end`
-            // lies in a disjoint tile of `0..n` assigned to this worker.
-            unsafe {
-                p_season.write(i, s);
-                p_veg.write(i, v);
-            }
+            *s_dst = s;
+            *v_dst = v;
         }
     });
     Ok(DryDepSeasonLanduseBatch { season, veg_type })
@@ -1488,9 +1509,9 @@ pub fn diagnose_drydep_laminar_resistance_batch_with_constants<T: FullposFloat>(
     if n == 0 {
         return Ok(out);
     }
-    let p_out = ColTilePtr::new(&mut out);
-    for_each_col_tile(n, |start, end| {
-        for i in start..end {
+    eval_chunks_1d(&mut out, n, |start, tile| {
+        for (offset, dst) in tile.iter_mut().enumerate() {
+            let i = start + offset;
             let v = laminar_res_core(
                 scheme,
                 ustar[i].to_f64(),
@@ -1500,8 +1521,7 @@ pub fn diagnose_drydep_laminar_resistance_batch_with_constants<T: FullposFloat>(
                 molar_mass.map_or(0.048, |s| s[i].to_f64()),
                 &env,
             );
-            // SAFETY: `out` has length `n` and `i in start..end` lies in a disjoint tile of `0..n`.
-            unsafe { p_out.write(i, T::from_f64(v)) };
+            *dst = T::from_f64(v);
         }
     });
     Ok(out)
@@ -1997,9 +2017,9 @@ pub fn diagnose_drydep_surface_resistance_batch_with_constants<T: FullposFloat>(
         }
     }
 
-    let p_out = ColTilePtr::new(&mut out);
-    for_each_col_tile(n, |start, end| {
-        for i in start..end {
+    eval_chunks_1d(&mut out, n, |start, out_tile| {
+        for (offset, dst) in out_tile.iter_mut().enumerate() {
+            let i = start + offset;
             let rc = surf_res_core(
                 scheme,
                 kchem_drydep,
@@ -2022,8 +2042,7 @@ pub fn diagnose_drydep_surface_resistance_batch_with_constants<T: FullposFloat>(
                 &env,
             )
             .unwrap_or(f64::NAN);
-            // SAFETY: `out` has length `n` and `i in start..end` lies in a disjoint tile of `0..n`.
-            unsafe { p_out.write(i, T::from_f64(rc)) };
+            *dst = T::from_f64(rc);
         }
     });
     Ok(out)
@@ -2411,8 +2430,9 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
             }
         }
     }
-    let p_out = ColTilePtr::new(&mut out);
-    for_each_col_tile_work(ncol, ncol.saturating_mul(ktiles), |start, end| {
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(ktiles));
+    let run_tile = |(tile_idx, out_tile): (usize, &mut [T])| {
+        let start = tile_idx * tile_cols;
         let mut stack_buf = [0.0_f64; 16];
         let mut heap_buf = if ktiles > 16 {
             vec![0.0_f64; ktiles]
@@ -2424,7 +2444,8 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
         } else {
             &mut heap_buf[..]
         };
-        for j in start..end {
+        for (offset, dst) in out_tile.iter_mut().enumerate() {
+            let j = start + offset;
             for t in 0..ktiles {
                 tile_buf[t] = tile_fracs[t * ncol + j].to_f64();
             }
@@ -2478,10 +2499,13 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
                     &env,
                 ),
             };
-            let val = vd.unwrap_or(f64::NAN);
-            // SAFETY: `out` has length `n` and `j in start..end` lies in a disjoint tile of `0..n`.
-            unsafe { p_out.write(j, T::from_f64(val)) };
+            *dst = T::from_f64(vd.unwrap_or(f64::NAN));
         }
-    });
+    };
+    if par {
+        out.par_chunks_mut(tile_cols).enumerate().for_each(run_tile);
+    } else {
+        out.chunks_mut(tile_cols).enumerate().for_each(run_tile);
+    }
     Ok(out)
 }
