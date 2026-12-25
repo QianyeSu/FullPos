@@ -144,6 +144,7 @@ def _install_mock_pbl_native(
 ) -> None:
     if not _has_pbl_native():
         monkeypatch.setattr(rb_mod, "_set_rust_scoped_threads", lambda _n: None)
+    orig_load_native = pbl_mod.load_native_fn
     monkeypatch.setattr(xa, "_FN_CACHE", {})
     monkeypatch.setattr(pbl_mod, "coerce_constants", lambda c: None)
     monkeypatch.setattr(pbl_mod, "coerce_pbl_constants", lambda c: None)
@@ -296,6 +297,8 @@ def _install_mock_pbl_native(
                 assert sigflt.shape == (u.shape[1],)
                 return (u * sigflt[None, :]).astype(u.dtype)
             return _tofd
+        if name in ("pack_vertical_to_2d", "unpack_2d_to_vertical"):
+            return orig_load_native(name)
         raise AssertionError(f"unexpected native fn {name!r}")
 
     monkeypatch.setattr(pbl_mod, "load_native_fn", _fake_load)
@@ -578,3 +581,74 @@ def test_native_pbl_end_to_end(dtype: Any) -> None:
     tofd = fp_physics.diagnose_tofd(u, v, geom, sigflt, axis=0)
     assert tofd.shape == (nlev, ncol) and tofd.dtype == np.dtype(dtype)
     assert np.all(tofd >= 0.0)
+
+
+@pytest.mark.skipif(not _has_pbl_native(), reason="compiled fullpos._fullpos_rs PBL bindings not available")
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_ducting_forced_streaming_elevated_duct_parity_418(dtype: Any) -> None:
+    dt = np.dtype(dtype)
+    rtol = 1e-5 if dt == np.float32 else 1e-12
+    atol = 1e-5 if dt == np.float32 else 1e-12
+    g = 9.80665
+    z = np.array([2000.0, 1400.0, 1000.0, 600.0, 50.0], dtype=dt)
+    p = np.array(
+        [[80_000.0, 80_000.0], [86_000.0, 86_000.0], [90_000.0, 90_000.0], [94_500.0, 94_500.0], [100_500.0, 100_500.0]],
+        dtype=dt,
+    )
+    t = np.array(
+        [[276.0, 276.0], [281.0, 281.0], [287.0, 284.0], [285.0, 287.5], [289.0, 292.0]],
+        dtype=dt,
+    )
+    q = np.array(
+        [[0.002, 0.006], [0.0025, 0.007], [0.002, 0.008], [0.015, 0.009], [0.010, 0.010]],
+        dtype=dt,
+    )
+    geom = np.repeat((z * dt.type(g))[:, None], 2, axis=1).astype(dt)
+
+    mono = fp_physics.diagnose_refractivity_ducting(
+        t, q, p, geom, return_refractivity=False, axis=0, auto_stream=False
+    )
+    assert mono["duct_base_height"][0] > 0.0
+
+    for chunk_sz in (1, 2, 3):
+        streamed = fp_physics.diagnose_refractivity_ducting(
+            t, q, p, geom, return_refractivity=False, axis=0, chunks=chunk_sz, auto_stream=True
+        )
+        for key in mono:
+            np.testing.assert_allclose(streamed[key], mono[key], rtol=rtol, atol=atol, equal_nan=True)
+
+    # Tight ResourceBudget forcing chunk_levels == 1 must preserve elevated duct_base_height
+    with resource_budget(max_mem=1):
+        budget_out = fp_physics.diagnose_refractivity_ducting(
+            t, q, p, geom, return_refractivity=False, axis=0, auto_stream=True
+        )
+    for key in mono:
+        np.testing.assert_allclose(budget_out[key], mono[key], rtol=rtol, atol=atol, equal_nan=True)
+
+
+@pytest.mark.skipif(not _has_pbl_native(), reason="compiled fullpos._fullpos_rs PBL bindings not available")
+def test_cat_ellrod_partial_orog_and_pbl_bottom_up_rejected() -> None:
+    nlev, ncol = 4, 2
+    g = 9.80665
+    arr = np.ones((nlev, ncol), dtype=np.float64)
+    z = np.array([2000.0, 1200.0, 500.0, 20.0])[:, None] * np.ones((1, ncol))
+    geom_td = z * g
+    p_td = np.array([75_000.0, 85_000.0, 92_000.0, 100_000.0])[:, None] * np.ones((1, ncol))
+
+    # Partial (orog, orog_std, uv_low) rejected
+    with pytest.raises(ValueError, match="orog, orog_std, and uv_low"):
+        fp_physics.diagnose_cat_ellrod(
+            arr, arr, arr * 280.0, p_td, geom_td, arr, arr, arr, arr,
+            dtdx=arr, dtdy=arr, orog=np.full(ncol, 500.0), axis=0,
+        )
+
+    # Bottom-up inverted profiles rejected on both monolithic & streamed paths
+    geom_bu = geom_td[::-1].copy()
+    p_bu = p_td[::-1].copy()
+    for kw in ({"auto_stream": False}, {"chunks": 1, "auto_stream": True}):
+        with pytest.raises(ValueError, match="top-down"):
+            fp_physics.diagnose_pbl_height(arr, arr, arr * 285.0, arr * 0.005, geom_bu, axis=0, **kw)
+        with pytest.raises(ValueError, match="top-down"):
+            fp_physics.diagnose_inversion_strength(arr * 285.0, arr * 0.005, p_bu, geom_bu, axis=0, **kw)
+        with pytest.raises(ValueError, match="top-down"):
+            fp_physics.diagnose_refractivity_ducting(arr * 285.0, arr * 0.005, p_bu, geom_bu, axis=0, **kw)

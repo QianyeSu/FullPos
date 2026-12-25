@@ -686,6 +686,27 @@ fn pbl_new_constants_validation_and_sensitivity() {
             .unwrap();
     assert_ne!(tofd_cus, tofd_def);
 
+    // Zero TOFD drag coefficient (tofd_alpha = 0.0 or tofd_zfact2 = 0.0) must pass
+    // validate(), ResolvedPblConstants::new(), and diagnose_tofd_batch_with_constants().
+    for zero_pc in [
+        PblConstants {
+            tofd_alpha: 0.0,
+            ..def
+        },
+        PblConstants {
+            tofd_zfact2: 0.0,
+            ..def
+        },
+    ] {
+        assert!(zero_pc.validate().is_ok());
+        let resolved_zero = ResolvedPblConstants::new(zero_pc).unwrap();
+        assert_eq!(resolved_zero.tofd_zfact2, 0.0);
+        let tofd_zero =
+            diagnose_tofd_batch_with_constants(&u, &v, &geom, &sigflt, 2, 1, None, Some(&zero_pc))
+                .unwrap();
+        assert_eq!(tofd_zero, vec![0.0, 0.0]);
+    }
+
     // EDR zea/zb/diag_turb_* overrides change turbulence EDR output
     let u_edr = [20.0, 18.0, 10.0];
     let v_edr = [5.0, 4.0, 2.0];
@@ -859,4 +880,334 @@ fn pbl_nan_propagation() {
     )
     .unwrap();
     assert!(blh_nan.w_star.unwrap()[0].is_nan());
+}
+
+#[test]
+fn ducting_chunk_levels_one_elevated_duct_parity_418() {
+    let g = DefaultThermo.g();
+    // 5 levels, 2 cols: col 0 elevated duct (600 m - 1000 m), col 1 standard no duct
+    let nlev = 5;
+    let ncol = 2;
+    let z = [2000.0, 1400.0, 1000.0, 600.0, 50.0];
+    let p = [
+        80_000.0, 80_000.0, 86_000.0, 86_000.0, 90_000.0, 90_000.0, 94_500.0, 94_500.0, 100_500.0,
+        100_500.0,
+    ];
+    let t = [
+        276.0, 276.0, 281.0, 281.0, 287.0, 284.0, 285.0, 287.5, 289.0, 292.0,
+    ];
+    let q = [
+        0.002, 0.006, 0.0025, 0.007, 0.002, 0.008, 0.015, 0.009, 0.010, 0.010,
+    ];
+    let mut geom = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom[k * ncol + j] = z[k] * g;
+        }
+    }
+
+    let mono =
+        diagnose_refractivity_ducting_batch(&t, &q, &p, &geom, nlev, ncol, false, None).unwrap();
+    assert!(mono.duct_base_height[0] > 0.0);
+
+    // chunks=1 (bottom-up 1-level chunks) MUST match monolithic bit-for-bit
+    for chunk_sz in [1usize, 2, 3] {
+        let mut acc = StreamingDuctingAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+        let mut k_stop = nlev;
+        while k_stop > 0 {
+            let k_start = k_stop.saturating_sub(chunk_sz);
+            let s = k_start * ncol;
+            let e = k_stop * ncol;
+            let done = acc
+                .feed_chunk(&t[s..e], &q[s..e], &p[s..e], &geom[s..e], k_start, k_stop)
+                .unwrap();
+            k_stop = k_start;
+            if done {
+                break;
+            }
+        }
+        let streamed = acc.finalize_with_consume(true).unwrap();
+        assert_eq!(streamed.duct_base_height, mono.duct_base_height);
+        assert_eq!(streamed.dndz_min, mono.dndz_min);
+        assert_eq!(streamed.dndz_avg, mono.dndz_avg);
+        assert_eq!(streamed.trapping_base_height, mono.trapping_base_height);
+        assert_eq!(streamed.trapping_top_height, mono.trapping_top_height);
+    }
+}
+
+#[test]
+fn pbl_inversion_ducting_edr_nan_and_ordering_guards_419_422_424() {
+    let nan = f64::NAN;
+    let g = DefaultThermo.g();
+
+    // 1. PBL height: surface NaN, all-NaN, and interior NaN before crossing ri_crit -> NaN
+    let z4 = [2000.0, 1200.0, 500.0, 20.0];
+    let geom4: Vec<f64> = z4.iter().map(|&z| z * g).collect();
+    let u4 = [10.0, 8.0, 6.0, 4.0];
+    let v4 = [0.0; 4];
+    let q4 = [0.006; 4];
+    let mut t4_sfc_nan = [290.0, 291.0, 292.0, nan];
+    let pbl_sfc_nan = diagnose_pbl_height_batch(
+        &u4,
+        &v4,
+        &t4_sfc_nan,
+        &q4,
+        &geom4,
+        4,
+        1,
+        Some(&[-0.1]),
+        Some(&[-1e-5]),
+        None,
+    )
+    .unwrap();
+    assert!(pbl_sfc_nan.blh[0].is_nan());
+    assert!(pbl_sfc_nan.w_star.unwrap()[0].is_nan());
+
+    t4_sfc_nan = [290.0, 291.0, nan, 295.0]; // interior NaN below well-mixed crossing
+    let pbl_int_nan = diagnose_pbl_height_batch(
+        &u4,
+        &v4,
+        &t4_sfc_nan,
+        &q4,
+        &geom4,
+        4,
+        1,
+        Some(&[-0.1]),
+        Some(&[-1e-5]),
+        None,
+    )
+    .unwrap();
+    assert!(pbl_int_nan.blh[0].is_nan());
+    assert!(pbl_int_nan.w_star.unwrap()[0].is_nan());
+
+    let all_nan4 = [nan; 4];
+    let pbl_all_nan = diagnose_pbl_height_batch(
+        &all_nan4, &all_nan4, &all_nan4, &all_nan4, &all_nan4, 4, 1, None, None, None,
+    )
+    .unwrap();
+    assert!(pbl_all_nan.blh[0].is_nan());
+
+    // 2. EIS & StreamingInversionAccumulator: t <= 0, NaN in p/t/geom, all-NaN -> all NaN
+    let (eis_bad_t, _, _, _, sc_bad_t) = eval_eis_point(
+        0.0,
+        0.01,
+        101_325.0,
+        280.0,
+        70_000.0,
+        3000.0 * g,
+        85_000.0,
+        None,
+        DefaultThermo,
+        DefaultPbl,
+        None,
+    );
+    assert!(eis_bad_t.is_nan() && !sc_bad_t);
+
+    let inv_all_nan = diagnose_inversion_strength_batch(
+        &all_nan4, &all_nan4, &all_nan4, &all_nan4, 4, 1, None, None, None, None,
+    )
+    .unwrap();
+    assert!(inv_all_nan.eis[0].is_nan());
+    assert!(inv_all_nan.lts[0].is_nan());
+    assert!(inv_all_nan.lcl_m[0].is_nan());
+    assert!(inv_all_nan.inversion_base_m[0].is_nan());
+    assert!(inv_all_nan.inversion_top_m[0].is_nan());
+    assert!(inv_all_nan.inversion_strength_k[0].is_nan());
+
+    // Corrupted p inside auto-search must produce NaN EIS/LTS
+    let p4_nan = [70_000.0, nan, 90_000.0, 100_000.0];
+    let t4_ok = [281.0, 286.0, 283.0, 288.0];
+    let inv_p_nan = diagnose_inversion_strength_batch(
+        &t4_ok, &q4, &p4_nan, &geom4, 4, 1, None, None, None, None,
+    )
+    .unwrap();
+    assert!(inv_p_nan.eis[0].is_nan());
+    assert!(inv_p_nan.lts[0].is_nan());
+
+    // 3. Ducting: trapping-layer NaN and all-NaN -> NaN across all 5 outputs
+    let d_t = [265.0, 282.0, 286.0, 280.0];
+    let d_q = [0.001, nan, 0.002, 0.014];
+    let d_p = [75_000.0, 90_000.0, 95_000.0, 100_000.0];
+    let d_g = [2500.0 * g, 1000.0 * g, 500.0 * g, 50.0 * g];
+    let duct_trap_nan =
+        diagnose_refractivity_ducting_batch(&d_t, &d_q, &d_p, &d_g, 4, 1, false, None).unwrap();
+    assert!(duct_trap_nan.dndz_min[0].is_nan());
+    assert!(duct_trap_nan.dndz_avg[0].is_nan());
+    assert!(duct_trap_nan.duct_base_height[0].is_nan());
+    assert!(duct_trap_nan.trapping_base_height[0].is_nan());
+    assert!(duct_trap_nan.trapping_top_height[0].is_nan());
+
+    let duct_all_nan = diagnose_refractivity_ducting_batch(
+        &all_nan4, &all_nan4, &all_nan4, &all_nan4, 4, 1, false, None,
+    )
+    .unwrap();
+    assert!(duct_all_nan.dndz_min[0].is_nan());
+    assert!(duct_all_nan.dndz_avg[0].is_nan());
+    assert!(duct_all_nan.duct_base_height[0].is_nan());
+    assert!(duct_all_nan.trapping_base_height[0].is_nan());
+    assert!(duct_all_nan.trapping_top_height[0].is_nan());
+
+    // 4. TurbEdrKernel: NaN wind/GWD input must propagate NaN to edr_mwt as well as edr_cat
+    let zeros3 = [0.0; 3];
+    let edr_wind_nan = diagnose_turbulence_edr_batch_with_constants(
+        &[10.0, nan, 5.0],
+        &[0.0, 1.0, 2.0],
+        &[1.0e-4; 3],
+        &zeros3,
+        &zeros3,
+        &zeros3,
+        &zeros3,
+        3,
+        1,
+        0,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(edr_wind_nan.edr_cat[1].is_nan());
+    assert!(edr_wind_nan.edr_mwt[1].is_nan());
+
+    // 5. #422 item 4: partial (orog, orog_std, uv_low) tuple rejected
+    let p3 = [70_000.0, 85_000.0, 99_000.0];
+    let t3 = [270.0, 280.0, 290.0];
+    let g3 = [2000.0 * g, 1000.0 * g, 100.0 * g];
+    let u3 = [15.0, 10.0, 5.0];
+    let v3 = [0.0, 1.0, 2.0];
+    let err_partial = diagnose_cat_ellrod_batch(
+        &u3,
+        &v3,
+        &t3,
+        &p3,
+        &g3,
+        &zeros3,
+        &zeros3,
+        &zeros3,
+        &zeros3,
+        3,
+        1,
+        1,
+        None,
+        Some(&zeros3),
+        Some(&zeros3),
+        Some(&[500.0]),
+        None,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(err_partial, FullposError::InvalidArgument(_)));
+
+    // 6. #424 item 1: PblConstants resolved edr_zb -> edr_zea, overflow checks, PblHeightConfig
+    let def = PblConstants::default();
+    let custom_zb = PblConstants {
+        edr_zb: [0.45, 0.45, 0.45, 0.45, 0.45],
+        ..def
+    };
+    let resolved_zb = ResolvedPblConstants::new(custom_zb).unwrap();
+    let expected_zea0 = (def.edr_c1 - 0.45 * def.edr_ev_ellrod).exp();
+    assert!((resolved_zb.edr_zea[0] - expected_zea0).abs() < 1e-13);
+
+    // Overflow/underflow checks
+    assert!(ResolvedPblConstants::new(PblConstants {
+        edr_c1: 1000.0,
+        ..def
+    })
+    .is_err());
+    assert!(ResolvedPblConstants::new(PblConstants {
+        edr_c1: -1000.0,
+        ..def
+    })
+    .is_err());
+    assert!(ResolvedPblConstants::new(PblConstants {
+        tofd_k1: 1.0e-100,
+        tofd_n1: 100.0,
+        ..def
+    })
+    .is_err());
+
+    assert!(PblHeightConfig {
+        ri_crit: 0.35,
+        parcel_excess_k: 0.5,
+    }
+    .try_to_pbl_constants()
+    .is_ok());
+    assert!(PblHeightConfig {
+        ri_crit: 0.35,
+        parcel_excess_k: 1.2,
+    }
+    .try_to_pbl_constants()
+    .is_err());
+
+    // 7. #424 item 5: bottom-up vertical ordering guard on monolithic & streaming (no state mutation)
+    let geom_bu = [20.0 * g, 500.0 * g, 1200.0 * g, 2000.0 * g];
+    let p_bu = [100_000.0, 90_000.0, 80_000.0, 70_000.0];
+    assert!(matches!(
+        diagnose_pbl_height_batch(&u4, &v4, &t4_ok, &q4, &geom_bu, 4, 1, None, None, None),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_inversion_strength_batch(
+            &t4_ok, &q4, &p_bu, &geom_bu, 4, 1, None, None, None, None
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_refractivity_ducting_batch(&t4_ok, &q4, &p_bu, &geom_bu, 4, 1, false, None),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Streaming chunk_levels == 1 catches inversion across chunk boundary without mutating state
+    let mut pbl_acc = StreamingPblHeightAccumulator::<f64>::new(4, 1, None, None).unwrap();
+    assert!(pbl_acc
+        .feed_chunk(
+            &u4[3..4],
+            &v4[3..4],
+            &t4_ok[3..4],
+            &q4[3..4],
+            &geom_bu[3..4],
+            3,
+            4
+        )
+        .is_ok());
+    assert!(matches!(
+        pbl_acc.feed_chunk(
+            &u4[2..3],
+            &v4[2..3],
+            &t4_ok[2..3],
+            &q4[2..3],
+            &geom_bu[2..3],
+            2,
+            3
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    // Re-feeding valid level 2 after Err still succeeds because state wasn't mutated on Err
+    let valid_g2 = [2500.0 * g];
+    assert!(pbl_acc
+        .feed_chunk(
+            &u4[2..3],
+            &v4[2..3],
+            &t4_ok[2..3],
+            &q4[2..3],
+            &valid_g2,
+            2,
+            3
+        )
+        .is_ok());
+
+    // Zero false positives on constant/isothermal and NaN columns
+    let const_g = [500.0 * g; 4];
+    let const_p = [85_000.0; 4];
+    assert!(
+        diagnose_pbl_height_batch(&u4, &v4, &t4_ok, &q4, &const_g, 4, 1, None, None, None).is_ok()
+    );
+    assert!(diagnose_inversion_strength_batch(
+        &t4_ok, &q4, &const_p, &const_g, 4, 1, None, None, None, None
+    )
+    .is_ok());
+    assert!(diagnose_refractivity_ducting_batch(
+        &t4_ok, &q4, &const_p, &const_g, 4, 1, false, None
+    )
+    .is_ok());
 }

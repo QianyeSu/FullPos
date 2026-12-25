@@ -8,7 +8,7 @@
 //!   Lagrangian-type long-tail and Monin-Obukhov short-tail stratospheric blending
 //!   (`diagnose_eddy_diffusivity_batch*`)
 
-use fullpos_core::thermo::troplev_stability_col;
+use fullpos_core::thermo::troplev_stability_col_checked;
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
     ThermodynamicConstants,
@@ -724,6 +724,10 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                     let zdu2 = clamp_min_nan(uk * uk + vk * vk, repdu2);
                     let zdroro = (zsv - zsvbot) / (zsv - g_k);
                     let zrilev = (g_k - g_bot) * zdroro / zdu2;
+                    if zrilev.is_nan() || zrib.is_nan() || g_k.is_nan() || g_bot.is_nan() {
+                        zpblheight = f64::NAN;
+                        break;
+                    }
                     if zrilev > ed.zricri {
                         let g_below = geom_full[(k + 1) * ncol + j].to_f64();
                         zpblheight = ((zrilev - ed.zricri) * g_below + (ed.zricri - zrib) * g_k)
@@ -739,7 +743,7 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 sc.pt[k] = t[idx].to_f64();
                 sc.presf[k] = p_full[idx].to_f64();
             }
-            let k_trop_1idx = troplev_stability_col(
+            let (k_trop_1idx, trop_nan) = match troplev_stability_col_checked(
                 &sc.pt,
                 &sc.presf,
                 rd,
@@ -748,11 +752,17 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 ed.troplev_n2_threshold,
                 ed.troplev_p_min_pa,
                 ed.troplev_p_max_pa,
-            )
-            .clamp(1, nlev);
+            ) {
+                Ok(k) => (k.clamp(1, nlev), false),
+                Err(k_nan) => (k_nan.clamp(1, nlev), true),
+            };
             tile.k_trop[lj] = k_trop_1idx as i32;
 
-            let ptrop_raw = sc.presf[k_trop_1idx - 1];
+            let ptrop_raw = if trop_nan {
+                f64::NAN
+            } else {
+                sc.presf[k_trop_1idx - 1]
+            };
             let (ptrop, ptropup) = if ed.truncate_ptrop_pa {
                 let pt = ptrop_raw.trunc();
                 (pt, (pt - ed.trop_press_diff_pa).trunc())
@@ -2108,5 +2118,87 @@ mod tests {
         )
         .unwrap();
         assert_ne!(alt_st.km, base_st.km);
+
+        // Stable PBL (khvfl > 0) with NaN in surface t or pressure tropopause band must
+        // propagate NaN to km/kh/cfm/cfh instead of emitting finite lmin_m or fallback ptrop.
+        let mut t_sfc_nan = t_st.clone();
+        t_sfc_nan[nlev - 1] = f64::NAN;
+        let out_st_nan = diagnose_eddy_diffusivity_batch_with_constants(
+            &u_st,
+            &v,
+            &t_sfc_nan,
+            &q,
+            &p_full_st,
+            &geom_full_st,
+            &cptgz_st,
+            None,
+            None,
+            None,
+            &p_half_st,
+            &geom_half_st,
+            &z0m,
+            &kmfl,
+            &[0.01],
+            &[0.0],
+            &[0.01],
+            None,
+            &[NO_LEVEL_U32],
+            &[NO_LEVEL_U32],
+            &[NO_LEVEL_U32],
+            &[0_u8],
+            nlev,
+            ncol,
+            Some(&def),
+            None,
+            None,
+        )
+        .unwrap();
+        // Level nlev - 3 uses t_st[nlev-3] and t_st[nlev-2] (both finite), yet sits in zri > 0
+        // where zpblheight=NaN must poison km/kh/cfm/cfh instead of falling back to lmin_m.
+        assert!(out_st_nan.km[(nlev - 3) * ncol].is_nan());
+        assert!(out_st_nan.kh[(nlev - 3) * ncol].is_nan());
+        assert!(out_st_nan.cfm[(nlev - 3) * ncol].is_nan());
+        assert!(out_st_nan.cfh[(nlev - 3) * ncol].is_nan());
+
+        let mut p_trop_nan = p_full_st.clone();
+        p_trop_nan[3] = f64::NAN;
+        let out_trop_nan = diagnose_eddy_diffusivity_batch_with_constants(
+            &u_st,
+            &v,
+            &t_st,
+            &q,
+            &p_trop_nan,
+            &geom_full_st,
+            &cptgz_st,
+            None,
+            None,
+            None,
+            &p_half_st,
+            &geom_half_st,
+            &z0m,
+            &kmfl,
+            &[0.01],
+            &[0.0],
+            &[0.01],
+            None,
+            &[NO_LEVEL_U32],
+            &[NO_LEVEL_U32],
+            &[NO_LEVEL_U32],
+            &[0_u8],
+            nlev,
+            ncol,
+            Some(&EddyDiffusivityConstants {
+                lrdiff_strato: true,
+                ndiff_strato: 2,
+                ..def
+            }),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(out_trop_nan.km[0].is_nan());
+        assert!(out_trop_nan.kh[0].is_nan());
+        assert!(out_trop_nan.cfm[0].is_nan());
+        assert!(out_trop_nan.cfh[0].is_nan());
     }
 }

@@ -1267,6 +1267,40 @@ fn edmf_dry_mflx_exponent_profiles_validation_and_nan_propagation() {
             assert!(res_nan_bot.mflx[k].is_nan());
         }
     }
+
+    // #419: NaN in khfl must yield kpbltype=0 and NaN continuous outputs (zinv, zcldbase, khvfl, mflx)
+    let mut khfl_nan = khfl.clone();
+    khfl_nan[0] = f64::NAN;
+    let res_nan_kh = diagnose_edmf_pbl_batch(
+        &t,
+        &q,
+        &u,
+        &v,
+        &p,
+        &p_h,
+        &geom,
+        &geom_h,
+        &pblh,
+        &kmfl,
+        &khfl_nan,
+        &kqfl,
+        Some(&slgsm1),
+        None,
+        &ldland,
+        ptmst,
+        false,
+        false,
+        Some(njkt),
+        nlev,
+        1,
+        None,
+    )
+    .unwrap();
+    assert_eq!(res_nan_kh.kpbltype[0], 0);
+    assert!(res_nan_kh.zinv[0].is_nan());
+    assert!(res_nan_kh.zcldbase[0].is_nan());
+    assert!(res_nan_kh.khvfl[0].is_nan());
+    assert!(res_nan_kh.mflx.iter().all(|v| v.is_nan()));
 }
 
 #[test]

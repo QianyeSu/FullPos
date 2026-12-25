@@ -338,11 +338,11 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
         u_z: vec![T::ZERO; ncol],
         v_z: vec![T::ZERO; ncol],
     };
-    if ncol == 0 {
-        return Ok(out);
-    }
 
     dispatch_blending!(constants, blending_constants, |tc, bc| {
+        if ncol == 0 {
+            return Ok(out);
+        }
         let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
         let run_tile = |(tile_idx, (uz_tile, vz_tile)): (usize, (&mut [T], &mut [T]))| {
             let start = tile_idx * tile_cols;
@@ -494,10 +494,10 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
     }
 
     let mut out = vec![T::ZERO; ncol];
-    if ncol == 0 {
-        return Ok(out);
-    }
     dispatch_blending!(constants, blending_constants, |tc, _bc| {
+        if ncol == 0 {
+            return Ok(out);
+        }
         let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
         let run_tile = |(tile_idx, out_tile): (usize, &mut [T])| {
             let start = tile_idx * tile_cols;
@@ -608,5 +608,63 @@ mod tests {
         u_nan[0] = f64::NAN;
         let fb_nan = diagnose_blending_wind_point(&u_nan, &v, &geop, 40.0, 0.0, 0.0, None).unwrap();
         assert!(fb_nan.is_nan());
+    }
+
+    #[test]
+    fn empty_batch_validates_constants() {
+        let bad_bc = SurfaceBlendingConstants { rplrg: 0.0 };
+        let bad_tc = ThermodynamicConstants {
+            cp_dry: -1.0,
+            ..ThermodynamicConstants::default()
+        };
+        let empty: [f64; 0] = [];
+        assert!(diagnose_height_wind_batch_with_constants(
+            &empty,
+            &empty,
+            &empty,
+            HeightTarget::Scalar(10.0),
+            2,
+            0,
+            None,
+            Some(&bad_bc),
+        )
+        .is_err());
+        assert!(diagnose_height_wind_batch_with_constants(
+            &empty,
+            &empty,
+            &empty,
+            HeightTarget::Scalar(10.0),
+            2,
+            0,
+            Some(&bad_tc),
+            None,
+        )
+        .is_err());
+        assert!(diagnose_blending_wind_batch_with_constants(
+            &empty,
+            &empty,
+            &empty,
+            HeightTarget::Scalar(10.0),
+            None,
+            None,
+            2,
+            0,
+            None,
+            Some(&bad_bc),
+        )
+        .is_err());
+        assert!(diagnose_blending_wind_batch_with_constants(
+            &empty,
+            &empty,
+            &empty,
+            HeightTarget::Scalar(10.0),
+            None,
+            None,
+            2,
+            0,
+            Some(&bad_tc),
+            None,
+        )
+        .is_err());
     }
 }

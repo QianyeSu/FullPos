@@ -443,6 +443,71 @@ pub fn eval_troplev_stability_hit(
     zstab > rkappa
 }
 
+#[cold]
+#[inline(never)]
+fn first_nonfinite_trop_level(jlev: usize, p: [f64; 3], t: [f64; 3]) -> usize {
+    if !p[0].is_finite() || !t[0].is_finite() {
+        jlev
+    } else if !p[1].is_finite() || !t[1].is_finite() {
+        jlev + 1
+    } else {
+        jlev + 2
+    }
+}
+
+/// Evaluate the OpenIFS `TROPLEV` (`KTROPTYPE = 1`) stability tropopause search (`troplev.F90:86-102`).
+///
+/// Returns `Ok(kltrop)` (`1..=nlev`) when valid, or `Err(nan_1idx)` (`1..=nlev`) if a non-finite
+/// temperature or pressure is encountered in the search band before a tropopause is found.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn troplev_stability_col_checked(
+    pt: &[f64],
+    presf: &[f64],
+    rd: f64,
+    rg: f64,
+    rkappa: f64,
+    n2_threshold: f64,
+    p_min_pa: f64,
+    p_max_pa: f64,
+) -> core::result::Result<usize, usize> {
+    let nlev = pt.len();
+    debug_assert!(nlev >= 3 && presf.len() >= nlev);
+    if nlev < 3 || presf.len() < nlev {
+        return Ok(nlev.min(presf.len()));
+    }
+    let ilevm2 = nlev - 2;
+    let stab_coeff = rd * n2_threshold / (rg * rg);
+    for jlev in 1..=ilevm2 {
+        let k = jlev - 1;
+        let pk = presf[k];
+        if (p_min_pa..=p_max_pa).contains(&pk) {
+            let p1 = presf[k + 1];
+            let p2 = presf[k + 2];
+            let t0 = pt[k];
+            let t1 = pt[k + 1];
+            let t2 = pt[k + 2];
+            if !(pk.is_finite()
+                & p1.is_finite()
+                & p2.is_finite()
+                & t0.is_finite()
+                & t1.is_finite()
+                & t2.is_finite())
+            {
+                return Err(first_nonfinite_trop_level(jlev, [pk, p1, p2], [t0, t1, t2]));
+            }
+            if eval_troplev_stability_hit(pk, p1, p2, t0, t1, t2, stab_coeff, rkappa) {
+                return Ok(jlev);
+            }
+        } else if !pk.is_finite() {
+            return Err(jlev);
+        } else if pk > p_max_pa {
+            return Ok((jlev - 1).max(1));
+        }
+    }
+    Ok(ilevm2)
+}
+
 /// Single-column OpenIFS `TROPLEV` (`KTROPTYPE = 1`) stability tropopause search (`troplev.F90:86-102`).
 ///
 /// Returns the 1-based Fortran level index `KLTROP` (`1..=nlev`).
@@ -458,37 +523,8 @@ pub fn troplev_stability_col(
     p_min_pa: f64,
     p_max_pa: f64,
 ) -> usize {
-    let nlev = pt.len();
-    debug_assert!(nlev >= 3 && presf.len() >= nlev);
-    if nlev < 3 || presf.len() < nlev {
-        return nlev.min(presf.len());
-    }
-    let ilevm2 = nlev - 2;
-    let mut kltrop = ilevm2;
-    let stab_coeff = rd * n2_threshold / (rg * rg);
-    for jlev in 1..=ilevm2 {
-        let k = jlev - 1;
-        let pk = presf[k];
-        if (p_min_pa..=p_max_pa).contains(&pk) {
-            if kltrop == ilevm2
-                && eval_troplev_stability_hit(
-                    presf[k],
-                    presf[k + 1],
-                    presf[k + 2],
-                    pt[k],
-                    pt[k + 1],
-                    pt[k + 2],
-                    stab_coeff,
-                    rkappa,
-                )
-            {
-                kltrop = jlev;
-            }
-        } else if pk > p_max_pa && kltrop == ilevm2 {
-            kltrop = (jlev - 1).max(1);
-        }
-    }
-    kltrop
+    troplev_stability_col_checked(pt, presf, rd, rg, rkappa, n2_threshold, p_min_pa, p_max_pa)
+        .unwrap_or_else(|nan_1idx| nan_1idx)
 }
 
 /// Turbulent 10 m wind-gust boost `spd10 + ust * c_ugn * f_stab(zeta)` (`SPPGUST` / `FPGUST`)
@@ -726,6 +762,35 @@ mod tests {
         assert_eq!(
             saturation_vapor_pressure_with_constants(20.0, true, &base),
             saturation_vapor_pressure_with_constants(20.0, true, &high_r4ies)
+        );
+    }
+
+    #[test]
+    fn test_troplev_stability_col_nan_handling() {
+        use crate::constants::{RD, RG, RKAPPA};
+        let pres = [
+            2_000.0, 5_000.0, 10_000.0, 20_000.0, 35_000.0, 55_000.0, 75_000.0, 95_000.0,
+        ];
+        let mut pt_nan_p = [220.0, 215.0, 210.0, 225.0, 245.0, 265.0, 280.0, 290.0];
+        let mut pres_nan = pres;
+        pres_nan[2] = f64::NAN;
+        assert_eq!(
+            troplev_stability_col_checked(
+                &pt_nan_p, &pres_nan, RD, RG, RKAPPA, 2.5e-4, 7_000.0, 50_000.0,
+            ),
+            Err(3)
+        );
+        assert_eq!(
+            troplev_stability_col(&pt_nan_p, &pres_nan, RD, RG, RKAPPA, 2.5e-4, 7_000.0, 50_000.0,),
+            3
+        );
+
+        pt_nan_p[3] = f64::NAN;
+        assert_eq!(
+            troplev_stability_col_checked(
+                &pt_nan_p, &pres, RD, RG, RKAPPA, 2.5e-4, 7_000.0, 50_000.0,
+            ),
+            Err(4)
         );
     }
 }

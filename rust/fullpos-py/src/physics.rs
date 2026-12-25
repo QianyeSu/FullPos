@@ -1060,9 +1060,9 @@ fn run_mo_from_profile_typed<'py, T: FfiFloat>(
 fn run_sea_roughness_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     u_star: &Bound<'py, PyAny>,
-    charnock: f64,
+    charnock: Option<f64>,
     sea_state_heat: bool,
-    charnock_hq: f64,
+    charnock_hq: Option<f64>,
     tc: Option<ThermodynamicConstants>,
     sc: Option<RustSurfaceLayerConstants>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
@@ -1409,9 +1409,9 @@ fn physics_qsupersatclip<'py>(
     *,
     flux_sign="ecmwf_downward",
     accum_seconds=1.0,
-    pbl_height_m=1000.0,
+    pbl_height_m=None,
     include_wstar_gustiness=true,
-    charnock=0.018,
+    charnock=None,
     constants=None,
     surface_constants=None
 ))]
@@ -1428,9 +1428,9 @@ fn physics_monin_obukhov_from_fluxes<'py>(
     height_m: &Bound<'py, PyAny>,
     flux_sign: &str,
     accum_seconds: f64,
-    pbl_height_m: f64,
+    pbl_height_m: Option<f64>,
     include_wstar_gustiness: bool,
-    charnock: f64,
+    charnock: Option<f64>,
     constants: Option<&Bound<'py, PyAny>>,
     surface_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1488,7 +1488,7 @@ fn physics_monin_obukhov_from_fluxes<'py>(
     v_curr=None,
     init_zdl=None,
     kitt=None,
-    pbl_height_m=1000.0,
+    pbl_height_m=None,
     constants=None,
     surface_constants=None
 ))]
@@ -1512,7 +1512,7 @@ fn physics_monin_obukhov_from_profile<'py>(
     v_curr: Option<&Bound<'py, PyAny>>,
     init_zdl: Option<&Bound<'py, PyAny>>,
     kitt: Option<&Bound<'py, PyAny>>,
-    pbl_height_m: f64,
+    pbl_height_m: Option<f64>,
     constants: Option<&Bound<'py, PyAny>>,
     surface_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -1571,13 +1571,13 @@ fn physics_monin_obukhov_from_profile<'py>(
 
 /// Compute OpenIFS CY49R1 sea roughness lengths `(z0m, z0h, z0q)`.
 #[pyfunction]
-#[pyo3(signature = (u_star, *, charnock=0.018, sea_state_heat=false, charnock_hq=0.018, constants=None, surface_constants=None))]
+#[pyo3(signature = (u_star, *, charnock=None, sea_state_heat=false, charnock_hq=None, constants=None, surface_constants=None))]
 fn physics_sea_roughness<'py>(
     py: Python<'py>,
     u_star: &Bound<'py, PyAny>,
-    charnock: f64,
+    charnock: Option<f64>,
     sea_state_heat: bool,
-    charnock_hq: f64,
+    charnock_hq: Option<f64>,
     constants: Option<&Bound<'py, PyAny>>,
     surface_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {

@@ -1606,7 +1606,8 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
 
                 // 5. Buoyancy flux, EIS, inversion height, and KPBLTYPE
                 let pkhvfl = kh_j + retv * t_bot * kq_j;
-                let llconv = pkhvfl < 0.0;
+                let pkhvfl_nan = !pkhvfl.is_finite();
+                let llconv = !pkhvfl_nan && pkhvfl < 0.0;
                 let eis_val = if use_eis {
                     let u_idx = njkt6 * ncol + j;
                     let m_idx = njkt4 * ncol + j;
@@ -1634,20 +1635,33 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                 };
 
                 let mut iinv = nlev - 1;
+                let mut nan_iinv = false;
                 for k in (1..nlev).rev() {
-                    if llconv && sc.cubasen.wu2_h[k] > 0.0 && sc.pri[k] < ri_cap {
-                        iinv = k;
+                    if llconv {
+                        if sc.cubasen.wu2_h[k].is_nan()
+                            || (sc.cubasen.wu2_h[k] > 0.0 && sc.pri[k].is_nan())
+                        {
+                            nan_iinv = true;
+                        }
+                        if sc.cubasen.wu2_h[k] > 0.0 && sc.pri[k] < ri_cap {
+                            iinv = k;
+                        }
                     }
                 }
 
-                let mut pzinv = 0.0;
-                let mut zinv_lim = 0.0;
-                let mut pzcldbase = -100.0;
+                let mut pzinv = if pkhvfl_nan { f64::NAN } else { 0.0 };
+                let mut zinv_lim = if pkhvfl_nan { f64::NAN } else { 0.0 };
+                let mut pzcldbase = if pkhvfl_nan { f64::NAN } else { -100.0 };
                 let mut kpbltype = 0_u8;
+                let mut nan_mflx = pkhvfl_nan;
                 if llconv {
-                    pzinv = geom_h[iinv * ncol + j].to_f64() * inv_g;
+                    pzinv = if nan_iinv {
+                        f64::NAN
+                    } else {
+                        geom_h[iinv * ncol + j].to_f64() * inv_g
+                    };
                     zinv_lim = pzinv;
-                    kpbltype = 1;
+                    kpbltype = if nan_iinv { 0 } else { 1 };
                     if base.kcbot != NO_LEVEL_U32 {
                         let ikb = base.kcbot as usize;
                         let ikt = if base.kcbot == base.kctop || base.kctop == NO_LEVEL_U32 {
@@ -1655,27 +1669,41 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                         } else {
                             (base.kctop as usize + 1).min(nlev - 1)
                         };
-                        kpbltype = 3;
-                        pzcldbase = geom_h[ikb * ncol + j].to_f64() * inv_g;
-                        zinv_lim = pzcldbase;
-                        if eis_val > eis_thresh
-                            && (p_h[ikb * ncol + j].to_f64() - p_h[ikt * ncol + j].to_f64())
-                                <= rdepths
-                        {
-                            kpbltype = 2;
-                            iinv = ikt;
-                            pzinv = geom_h[iinv * ncol + j].to_f64() * inv_g;
+                        let dp_cld = p_h[ikb * ncol + j].to_f64() - p_h[ikt * ncol + j].to_f64();
+                        if !eis_val.is_finite() || !dp_cld.is_finite() {
+                            kpbltype = 0;
+                            pzinv = f64::NAN;
+                            zinv_lim = f64::NAN;
+                            pzcldbase = f64::NAN;
+                            nan_mflx = true;
+                        } else {
+                            kpbltype = 3;
+                            pzcldbase = geom_h[ikb * ncol + j].to_f64() * inv_g;
+                            zinv_lim = pzcldbase;
+                            if eis_val > eis_thresh && dp_cld <= rdepths {
+                                kpbltype = 2;
+                                iinv = ikt;
+                                pzinv = geom_h[iinv * ncol + j].to_f64() * inv_g;
+                            }
                         }
                     }
                     let zmax_inv = geom_h[njkt5 * ncol + j].to_f64() * inv_g;
                     pzinv = min_nan(pzinv, zmax_inv);
                     zinv_lim = min_nan(zinv_lim, zmax_inv);
                 }
-                let kinv_val = njkt5.max(iinv) as u32;
+                let kinv_val = if pkhvfl_nan || !pzinv.is_finite() {
+                    NO_LEVEL_U32
+                } else {
+                    njkt5.max(iinv) as u32
+                };
 
                 // 6. Dry EDMF mass flux profile (KPBLTYPE <= 1)
                 let zz = geom_h[bot].to_f64() * inv_g;
-                if zinv_lim > zz && kpbltype <= 1 {
+                if nan_mflx || !zinv_lim.is_finite() || (kpbltype <= 1 && zz.is_nan()) {
+                    for k in 0..=nlev {
+                        tile.mflx.set_local(k, lj, T::from_f64(f64::NAN));
+                    }
+                } else if zinv_lim > zz && kpbltype <= 1 {
                     let p_bot = p[bot].to_f64();
                     let p_above = p[(nlev - 2) * ncol + j].to_f64();
                     let zrho = p_bot / (rd * t_bot * (1.0 + retv * q_bot));
