@@ -1346,6 +1346,16 @@ def _regrid_regular_latlon(
             num_threads=num_threads,
         )
 
+    if horiz_pass_kwargs.get("target_mask") is not None:
+        from .horizontal import _extract_target_mask_array
+
+        horiz_pass_kwargs["target_mask"] = _extract_target_mask_array(
+            horiz_pass_kwargs["target_mask"],
+            (int(latitudes.size), int(longitudes.size)),
+            target_dims=("latitude", "longitude"),
+            target_grid=target.get("grid"),
+        )
+
     out = horizontal_interpolate(
         obj,
         source_grid=resolved_source_grid,

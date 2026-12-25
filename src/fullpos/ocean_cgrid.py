@@ -2042,13 +2042,14 @@ def regrid_staggered_vector(
 
     tmask_arr = None
     if target_mask is not None:
-        tmask_arr = np.ascontiguousarray(
-            np.asarray(target_mask.values if is_dataarray(target_mask) else target_mask, dtype=bool)
+        from .interpolation.horizontal import _extract_target_mask_array
+
+        tmask_arr = _extract_target_mask_array(
+            target_mask,
+            tgt_shape,
+            target_dims=tgt_info["dims"],
+            allow_flat_1d=True,
         )
-        if tmask_arr.shape != tgt_shape and tmask_arr.shape != (int(np.prod(tgt_shape)),):
-            raise ValueError(
-                f"target_mask shape {tmask_arr.shape} does not match target shape {tgt_shape}"
-            )
 
     cgrid_kwargs: dict[str, Any] = {}
     if isinstance(parsed_tgt, ArakawaCGrid):

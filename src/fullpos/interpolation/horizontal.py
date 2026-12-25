@@ -578,12 +578,81 @@ def _should_use_masked_engine(
     return False
 
 
-def _extract_target_mask_array(target_mask, target_shape: tuple[int, ...]) -> np.ndarray | None:
+_PACKED_1D_MASK_DIMS: tuple[tuple[str, ...], ...] = (
+    ("values",),
+    ("points",),
+    ("cell",),
+    ("cells",),
+    ("node",),
+    ("nodes",),
+    ("pixel",),
+    ("pixels",),
+    ("rgrid",),
+    ("ncells",),
+)
+
+
+def _extract_target_mask_array(
+    target_mask: Any,
+    target_shape: tuple[int, ...],
+    *,
+    target_dims: tuple[str, ...] | None = None,
+    target_grid: Any = None,
+    allow_flat_1d: bool = False,
+) -> np.ndarray | None:
+    """Validate and align a NumPy or xarray.DataArray target_mask to target horizontal dims."""
     if target_mask is None:
         return None
-    raw = target_mask.values if is_dataarray(target_mask) else target_mask
-    mask = np.asarray(raw, dtype=bool)
-    if mask.shape != target_shape:
+    if target_dims is None and target_grid is not None:
+        target_dims, _ = _target_horiz_coords(target_grid)
+    if is_dataarray(target_mask):
+        tm_dims = tuple(str(d) for d in target_mask.dims)
+        if len(target_shape) == 1:
+            if target_dims is not None and len(target_dims) == 1:
+                candidates: tuple[tuple[str, ...], ...] = (
+                    _PACKED_1D_MASK_DIMS if target_dims == ("values",) else (target_dims,)
+                )
+            else:
+                candidates = _PACKED_1D_MASK_DIMS
+        elif target_dims is not None:
+            if target_dims == ("latitude", "longitude"):
+                candidates = (("latitude", "longitude"), ("lat", "lon"))
+            else:
+                candidates = (target_dims,)
+        elif len(target_shape) == 2:
+            candidates = (
+                ("latitude", "longitude"),
+                ("lat", "lon"),
+                ("target_y", "target_x"),
+            )
+        else:
+            candidates = (tuple(f"target_{idx}" for idx in range(len(target_shape))),)
+
+        aligned_da = None
+        for expected_dims in candidates:
+            if target_mask.ndim == len(expected_dims) and set(tm_dims) == set(expected_dims):
+                aligned_da = (
+                    target_mask
+                    if tm_dims == expected_dims
+                    else target_mask.transpose(*expected_dims)
+                )
+                break
+        if aligned_da is None:
+            expected_desc = " or ".join(repr(c) for c in candidates)
+            raise ValueError(
+                f"target_mask dims {tm_dims} must match target horizontal dims {expected_desc}"
+            )
+        mask = np.ascontiguousarray(aligned_da.values, dtype=bool)
+        if mask.shape != target_shape:
+            raise ValueError(
+                f"target_mask must have target horizontal shape {target_shape}, got {mask.shape}"
+            )
+        return mask
+
+    mask = np.ascontiguousarray(target_mask, dtype=bool)
+    if mask.shape != target_shape and not (
+        allow_flat_1d and mask.shape == (int(math.prod(target_shape)),)
+    ):
         raise ValueError(
             f"target_mask must have target horizontal shape {target_shape}, got {mask.shape}"
         )
@@ -966,7 +1035,9 @@ def _horizontal_interpolate(
         values=values,
     )
     tgt_shape = resolved_target["shape"]
-    tgt_mask_arr = _extract_target_mask_array(target_mask, tgt_shape)
+    tgt_mask_arr = _extract_target_mask_array(
+        target_mask, tgt_shape, target_grid=resolved_target.get("grid")
+    )
     disk_mask = resolved_target.get("disk_mask")
     if disk_mask is not None:
         tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
@@ -1095,7 +1166,9 @@ def _horizontal_interpolate_data_array(
     source_shape = tuple(int(transposed.sizes[d]) for d in source["dims"])
     target_grid = resolved_target["grid"]
     tgt_shape = resolved_target["shape"]
-    tgt_mask_arr = _extract_target_mask_array(target_mask, tgt_shape)
+    tgt_mask_arr = _extract_target_mask_array(
+        target_mask, tgt_shape, target_grid=target_grid
+    )
     disk_mask = resolved_target.get("disk_mask")
     if disk_mask is not None:
         tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)

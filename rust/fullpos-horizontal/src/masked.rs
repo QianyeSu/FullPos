@@ -157,6 +157,8 @@ pub struct MaskedHorizontalPlan {
     pub monotonic: MonotonicMode,
     /// Halo half-width (`KSLWIDE`, used for `Average` and `Nearest`).
     pub kslwide: usize,
+    /// Whether any target coordinate or precomputed plan weight/parameter is non-finite.
+    has_nonfinite_targets: bool,
     /// Compact execution table.
     kernel: MaskedPlanKernel,
 }
@@ -368,6 +370,8 @@ impl MaskedHorizontalPlan {
             }
         };
 
+        let has_nonfinite_targets = Self::kernel_has_nonfinite(&kernel);
+
         Ok(Self {
             source_grid,
             source_lats: source_lats.to_vec(),
@@ -375,8 +379,70 @@ impl MaskedHorizontalPlan {
             method,
             monotonic,
             kslwide: eff_kslwide,
+            has_nonfinite_targets,
             kernel,
         })
+    }
+
+    fn kernel_has_nonfinite(kernel: &MaskedPlanKernel) -> bool {
+        match kernel {
+            MaskedPlanKernel::RegularSeparable {
+                unique_lats,
+                unique_lons,
+                rows,
+                ring_tables,
+                ..
+            } => {
+                unique_lats.iter().any(|v| !v.is_finite())
+                    || unique_lons.iter().any(|v| !v.is_finite())
+                    || rows
+                        .iter()
+                        .any(|r| !r.zdlat.is_finite() || r.zwy.iter().any(|w| !w.is_finite()))
+                    || ring_tables
+                        .iter()
+                        .any(|rt| rt.zdlo.iter().any(|d| !d.is_finite()))
+            }
+            MaskedPlanKernel::UnstructuredBilinear {
+                coords,
+                target_lats,
+                target_lons,
+                ..
+            } => {
+                target_lats.iter().any(|v| !v.is_finite())
+                    || target_lons.iter().any(|v| !v.is_finite())
+                    || coords.iter().any(|c| c.iter().any(|v| !v.is_finite()))
+            }
+            MaskedPlanKernel::UnstructuredQuadratic12 {
+                y_params,
+                x_params,
+                unmasked_w,
+                target_lats,
+                target_lons,
+                ..
+            } => {
+                target_lats.iter().any(|v| !v.is_finite())
+                    || target_lons.iter().any(|v| !v.is_finite())
+                    || y_params.iter().any(|y| y.iter().any(|v| !v.is_finite()))
+                    || x_params.iter().any(|x| x.iter().any(|v| !v.is_finite()))
+                    || unmasked_w.iter().any(|w| w.iter().any(|v| !v.is_finite()))
+            }
+            MaskedPlanKernel::HaloSeparable {
+                unique_lats,
+                unique_lons,
+                ..
+            } => {
+                unique_lats.iter().any(|v| !v.is_finite())
+                    || unique_lons.iter().any(|v| !v.is_finite())
+            }
+            MaskedPlanKernel::HaloUnstructured {
+                target_lats,
+                target_lons,
+                ..
+            } => {
+                target_lats.iter().any(|v| !v.is_finite())
+                    || target_lons.iter().any(|v| !v.is_finite())
+            }
+        }
     }
 
     /// Return `true` if this plan uses compact separable 2D mesh execution.
@@ -429,25 +495,45 @@ impl MaskedHorizontalPlan {
             let lat1 = ext.vlat[r1];
             let lat2 = ext.vlat[r2];
             let lat3 = ext.vlat[r3];
-            let zdlat = (plat - lat1) / (lat2 - lat1);
+            let zdlat = if ext.nlat == 1 {
+                if plat.is_finite() {
+                    0.0
+                } else {
+                    f64::NAN
+                }
+            } else {
+                (plat - lat1) / (lat2 - lat1)
+            };
             let zdy10 = lat1 - lat0;
             let zdy21 = lat2 - lat1;
             let zdy32 = lat3 - lat2;
             let zdy = zdlat * zdy21;
 
-            let zwy = match method {
-                InterpolationMethod::Bilinear => [0.0, 1.0 - zdlat, zdlat, 0.0],
-                InterpolationMethod::Quadratic12 => {
-                    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
-                        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
-                    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
-                        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
-                    let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
-                        / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
-                    let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
-                    [zwy0, zwy1, zwy2, zwy3]
+            let zwy = if ext.nlat == 1
+                && matches!(
+                    method,
+                    InterpolationMethod::Bilinear | InterpolationMethod::Quadratic12
+                ) {
+                if plat.is_finite() {
+                    [0.0, 1.0, 0.0, 0.0]
+                } else {
+                    [f64::NAN; 4]
                 }
-                _ => unreachable!(),
+            } else {
+                match method {
+                    InterpolationMethod::Bilinear => [0.0, 1.0 - zdlat, zdlat, 0.0],
+                    InterpolationMethod::Quadratic12 => {
+                        let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
+                            / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+                        let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
+                            / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+                        let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
+                            / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
+                        let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+                        [zwy0, zwy1, zwy2, zwy3]
+                    }
+                    _ => unreachable!(),
+                }
             };
 
             let (i0, i1, i2, i3) = if method == InterpolationMethod::Bilinear {
@@ -514,7 +600,15 @@ impl MaskedHorizontalPlan {
                     let v_kla = ext.locate_vkla(plat, p4jp);
                     let r1 = v_kla;
                     let r2 = v_kla + 1;
-                    let zdlat = (plat - ext.vlat[r1]) / (ext.vlat[r2] - ext.vlat[r1]);
+                    let zdlat = if ext.nlat == 1 {
+                        if plat.is_finite() {
+                            0.0
+                        } else {
+                            f64::NAN
+                        }
+                    } else {
+                        (plat - ext.vlat[r1]) / (ext.vlat[r2] - ext.vlat[r1])
+                    };
 
                     let zlo1 = ext.row_zloo(r1, zloo_base) * ext.zlsdepi[r1];
                     let ilo1 = zlo1 as isize;
@@ -585,7 +679,15 @@ impl MaskedHorizontalPlan {
                     let lat1 = ext.vlat[r1];
                     let lat2 = ext.vlat[r2];
                     let lat3 = ext.vlat[r3];
-                    let zdlat = (plat - lat1) / (lat2 - lat1);
+                    let zdlat = if ext.nlat == 1 {
+                        if plat.is_finite() {
+                            0.0
+                        } else {
+                            f64::NAN
+                        }
+                    } else {
+                        (plat - lat1) / (lat2 - lat1)
+                    };
                     let zdy10 = lat1 - lat0;
                     let zdy21 = lat2 - lat1;
                     let zdy32 = lat3 - lat2;
@@ -646,13 +748,22 @@ impl MaskedHorizontalPlan {
                     let zwxs1 = ((1.0 + d2) * (d2 - 1.0) * (d2 - 2.0)) / 2.0;
                     let zwxs0 = 1.0 - zwxs1 - zwxs2 - zwxs3;
 
-                    let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
-                        / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
-                    let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
-                        / ((zdy10 + zdy21) * zdy21 * (-zdy32));
-                    let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
-                        / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
-                    let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+                    let [zwy0, zwy1, zwy2, zwy3] = if ext.nlat == 1 {
+                        if plat.is_finite() {
+                            [0.0, 1.0, 0.0, 0.0]
+                        } else {
+                            [f64::NAN; 4]
+                        }
+                    } else {
+                        let zwy3 = ((zdy + zdy10) * zdy * (zdy - zdy21))
+                            / ((zdy10 + zdy21 + zdy32) * (zdy21 + zdy32) * zdy32);
+                        let zwy2 = ((zdy + zdy10) * zdy * (zdy - zdy21 - zdy32))
+                            / ((zdy10 + zdy21) * zdy21 * (-zdy32));
+                        let zwy1 = ((zdy + zdy10) * (zdy - zdy21) * (zdy - zdy21 - zdy32))
+                            / (zdy10 * (-zdy21) * (-zdy21 - zdy32));
+                        let zwy0 = 1.0 - zwy1 - zwy2 - zwy3;
+                        [zwy0, zwy1, zwy2, zwy3]
+                    };
 
                     let w = [
                         zwxn1 * zwy1,
@@ -973,7 +1084,52 @@ impl MaskedHorizontalPlan {
         let missing_mode = opts.missing_mode;
         let monotonic = self.monotonic == MonotonicMode::Clamp4Point;
         let method = self.method;
+        if self.has_nonfinite_targets {
+            self.apply_field_into_impl::<T, true>(
+                src,
+                out,
+                src_mask,
+                tgt_mask,
+                fill,
+                missing_val,
+                fallback_radius,
+                missing_mode,
+                monotonic,
+                method,
+                parallelize_inner,
+            );
+        } else {
+            self.apply_field_into_impl::<T, false>(
+                src,
+                out,
+                src_mask,
+                tgt_mask,
+                fill,
+                missing_val,
+                fallback_radius,
+                missing_mode,
+                monotonic,
+                method,
+                parallelize_inner,
+            );
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_field_into_impl<T: FullposFloat, const CHECK_NONFINITE: bool>(
+        &self,
+        src: &[T],
+        out: &mut [T],
+        src_mask: Option<&[bool]>,
+        tgt_mask: Option<&[bool]>,
+        fill: T,
+        missing_val: Option<f64>,
+        fallback_radius: usize,
+        missing_mode: MissingValueMode,
+        monotonic: bool,
+        method: InterpolationMethod,
+        parallelize_inner: bool,
+    ) {
         match &self.kernel {
             MaskedPlanKernel::RegularSeparable {
                 n_tlon,
@@ -988,39 +1144,43 @@ impl MaskedHorizontalPlan {
                     let row_tmask = tgt_mask.map(|tm| &tm[ty * n_tlon..(ty + 1) * n_tlon]);
                     let plat = unique_lats[ty];
                     match method {
-                        InterpolationMethod::Bilinear => eval_masked_separable_bilinear_row(
-                            &self.source_grid,
-                            &self.source_lats,
-                            src,
-                            src_mask,
-                            row_tmask,
-                            row,
-                            ring_tables,
-                            plat,
-                            unique_lons,
-                            missing_val,
-                            fallback_radius,
-                            fill,
-                            missing_mode,
-                            out_row,
-                        ),
-                        InterpolationMethod::Quadratic12 => eval_masked_separable_quad12_row(
-                            &self.source_grid,
-                            &self.source_lats,
-                            src,
-                            src_mask,
-                            row_tmask,
-                            row,
-                            ring_tables,
-                            plat,
-                            unique_lons,
-                            monotonic,
-                            missing_val,
-                            fallback_radius,
-                            fill,
-                            missing_mode,
-                            out_row,
-                        ),
+                        InterpolationMethod::Bilinear => {
+                            eval_masked_separable_bilinear_row::<T, CHECK_NONFINITE>(
+                                &self.source_grid,
+                                &self.source_lats,
+                                src,
+                                src_mask,
+                                row_tmask,
+                                row,
+                                ring_tables,
+                                plat,
+                                unique_lons,
+                                missing_val,
+                                fallback_radius,
+                                fill,
+                                missing_mode,
+                                out_row,
+                            )
+                        }
+                        InterpolationMethod::Quadratic12 => {
+                            eval_masked_separable_quad12_row::<T, CHECK_NONFINITE>(
+                                &self.source_grid,
+                                &self.source_lats,
+                                src,
+                                src_mask,
+                                row_tmask,
+                                row,
+                                ring_tables,
+                                plat,
+                                unique_lons,
+                                monotonic,
+                                missing_val,
+                                fallback_radius,
+                                fill,
+                                missing_mode,
+                                out_row,
+                            )
+                        }
                         _ => unreachable!(),
                     }
                 };
@@ -1052,7 +1212,7 @@ impl MaskedHorizontalPlan {
                             }
                             let idx = &idx_c[k];
                             let [zdlat, d1, d2] = crd_c[k];
-                            out_c[k] = eval_masked_bilinear_point(
+                            out_c[k] = eval_masked_bilinear_point::<T, CHECK_NONFINITE>(
                                 &self.source_grid,
                                 &self.source_lats,
                                 src,
@@ -1070,8 +1230,9 @@ impl MaskedHorizontalPlan {
                                 zdlat,
                                 d1,
                                 d2,
-                                target_lats[j],
-                                target_lons[j],
+                                target_lats,
+                                target_lons,
+                                j,
                             );
                         }
                     };
@@ -1109,6 +1270,14 @@ impl MaskedHorizontalPlan {
                                     out_c[k] = fill;
                                     continue;
                                 }
+                            }
+                            if CHECK_NONFINITE
+                                && (!target_lats[j].is_finite()
+                                    || !target_lons[j].is_finite()
+                                    || wc[k].iter().any(|w| !w.is_finite()))
+                            {
+                                out_c[k] = fill;
+                                continue;
                             }
                             let idx = &idx_c[k];
                             let idx_usize = [
@@ -1148,6 +1317,14 @@ impl MaskedHorizontalPlan {
                                 out_c[k] = fill;
                                 continue;
                             }
+                        }
+                        if CHECK_NONFINITE
+                            && (!target_lats[j].is_finite()
+                                || !target_lons[j].is_finite()
+                                || wc[k].iter().any(|wi| !wi.is_finite()))
+                        {
+                            out_c[k] = fill;
+                            continue;
                         }
                         let idx = &idx_c[k];
                         let mut v = [T::ZERO; 12];
@@ -1243,6 +1420,10 @@ impl MaskedHorizontalPlan {
                     let row = &rows[ty];
                     let row_tmask = tgt_mask.map(|tm| &tm[ty * n_tlon..(ty + 1) * n_tlon]);
                     let plat = unique_lats[ty];
+                    if CHECK_NONFINITE && !plat.is_finite() {
+                        out_row.fill(fill);
+                        return;
+                    }
                     match method {
                         InterpolationMethod::Nearest => {
                             for (tx, out_val) in out_row.iter_mut().enumerate() {
@@ -1251,6 +1432,10 @@ impl MaskedHorizontalPlan {
                                         *out_val = fill;
                                         continue;
                                     }
+                                }
+                                if CHECK_NONFINITE && !unique_lons[tx].is_finite() {
+                                    *out_val = fill;
+                                    continue;
                                 }
                                 let found = if missing_mode.is_renormalize() {
                                     let mut res: Option<T> = None;
@@ -1307,6 +1492,10 @@ impl MaskedHorizontalPlan {
                                         continue;
                                     }
                                 }
+                                if CHECK_NONFINITE && !unique_lons[tx].is_finite() {
+                                    *out_val = fill;
+                                    continue;
+                                }
                                 *out_val = eval_masked_average_point(
                                     &self.source_grid,
                                     &self.source_lats,
@@ -1355,6 +1544,12 @@ impl MaskedHorizontalPlan {
                                 *o = fill;
                                 continue;
                             }
+                        }
+                        if CHECK_NONFINITE
+                            && (!target_lats[j].is_finite() || !target_lons[j].is_finite())
+                        {
+                            *o = fill;
+                            continue;
                         }
                         match method {
                             InterpolationMethod::Nearest => {
@@ -1462,6 +1657,9 @@ fn clamp_masked_quad12_mono<T: FullposFloat>(
     valid: &[bool; 12],
     w: &[f64; 12],
 ) -> T {
+    if !val.to_f64().is_finite() {
+        return T::from_f64(f64::NAN);
+    }
     const ZE: f64 = f64::EPSILON * 10.0;
     let mut init = false;
     let mut zmn = val;
@@ -1518,7 +1716,7 @@ fn clamp_masked_quad12_mono<T: FullposFloat>(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn eval_masked_bilinear_point<T: FullposFloat>(
+fn eval_masked_bilinear_point<T: FullposFloat, const CHECK_NONFINITE: bool>(
     grid: &SourceRowGrid,
     source_lats: &[f64],
     src: &[T],
@@ -1531,9 +1729,20 @@ fn eval_masked_bilinear_point<T: FullposFloat>(
     zdlat: f64,
     d1: f64,
     d2: f64,
-    plat: f64,
-    plon: f64,
+    target_lats: &[f64],
+    target_lons: &[f64],
+    j: usize,
 ) -> T {
+    if CHECK_NONFINITE
+        && (!target_lats[j].is_finite()
+            || !target_lons[j].is_finite()
+            || !zdlat.is_finite()
+            || !d1.is_finite()
+            || !d2.is_finite())
+    {
+        return fill;
+    }
+
     let f0 = src[idx[0]].to_f64();
     let f1 = src[idx[1]].to_f64();
     let f2 = src[idx[2]].to_f64();
@@ -1564,8 +1773,8 @@ fn eval_masked_bilinear_point<T: FullposFloat>(
         zdlat,
         d1,
         d2,
-        plat,
-        plon,
+        target_lats[j],
+        target_lons[j],
     )
 }
 
@@ -1589,31 +1798,59 @@ fn eval_masked_bilinear_point_slow<T: FullposFloat>(
     plat: f64,
     plon: f64,
 ) -> T {
+    if !plat.is_finite() || !plon.is_finite() {
+        return fill;
+    }
     let zcy = 1.0 - zdlat;
     let raw_w = [(1.0 - d1) * zcy, d1 * zcy, (1.0 - d2) * zdlat, d2 * zdlat];
+    let weights_finite = zdlat.is_finite()
+        && d1.is_finite()
+        && d2.is_finite()
+        && raw_w.iter().all(|w| w.is_finite());
 
     match missing_mode {
         MissingValueMode::Heaviest => {
-            let k = heaviest_weight_index(&raw_w).unwrap_or(0);
-            if valid[k] {
-                return T::from_f64(vals[k]);
+            if weights_finite {
+                if let Some(k) = heaviest_weight_index(&raw_w) {
+                    if valid[k] {
+                        return T::from_f64(vals[k]);
+                    }
+                }
             }
         }
         MissingValueMode::MissingIfAny => {
-            let any_contrib_missing = (0..4).any(|m| raw_w[m] > 0.0 && !valid[m]);
-            if !any_contrib_missing {
-                let mut sum = 0.0_f64;
-                for m in 0..4 {
-                    if valid[m] {
-                        sum += raw_w[m] * vals[m];
+            if weights_finite {
+                let any_contrib_missing = (0..4).any(|m| raw_w[m] != 0.0 && !valid[m]);
+                if !any_contrib_missing {
+                    let mut sum = 0.0_f64;
+                    for m in 0..4 {
+                        if valid[m] {
+                            sum += raw_w[m] * vals[m];
+                        }
                     }
+                    return T::from_f64(sum);
                 }
-                return T::from_f64(sum);
             }
         }
         MissingValueMode::MissingIfHeaviest => {
-            let k = heaviest_weight_index(&raw_w).unwrap_or(0);
-            if valid[k] {
+            if weights_finite {
+                if let Some(k) = heaviest_weight_index(&raw_w) {
+                    if valid[k] {
+                        if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
+                            let mut sum = 0.0_f64;
+                            for m in 0..4 {
+                                if valid[m] {
+                                    sum += w[m] * vals[m];
+                                }
+                            }
+                            return T::from_f64(sum);
+                        }
+                    }
+                }
+            }
+        }
+        MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {
+            if weights_finite {
                 if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
                     let mut sum = 0.0_f64;
                     for m in 0..4 {
@@ -1623,17 +1860,6 @@ fn eval_masked_bilinear_point_slow<T: FullposFloat>(
                     }
                     return T::from_f64(sum);
                 }
-            }
-        }
-        MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {
-            if let Some(w) = suhowlsm_bilinear_weights(zdlat, d1, d2, valid) {
-                let mut sum = 0.0_f64;
-                for m in 0..4 {
-                    if valid[m] {
-                        sum += w[m] * vals[m];
-                    }
-                }
-                return T::from_f64(sum);
             }
         }
     }
@@ -1699,11 +1925,17 @@ fn eval_masked_quad12_heaviest_point<T: FullposFloat>(
     plat: f64,
     plon: f64,
 ) -> T {
-    let k = heaviest_weight_index(unmasked_w).unwrap_or(0);
-    let si = idx[k];
-    let v = src[si];
-    if is_source_valid(si, v.to_f64(), src_mask, missing_val) {
-        return v;
+    if !plat.is_finite() || !plon.is_finite() {
+        return fill;
+    }
+    if unmasked_w.iter().all(|w| w.is_finite()) {
+        if let Some(k) = heaviest_weight_index(unmasked_w) {
+            let si = idx[k];
+            let v = src[si];
+            if is_source_valid(si, v.to_f64(), src_mask, missing_val) {
+                return v;
+            }
+        }
     }
     if fallback_radius > 0 {
         nearest_valid_in_halo(
@@ -1743,6 +1975,9 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
     plat: f64,
     plon: f64,
 ) -> T {
+    if !plat.is_finite() || !plon.is_finite() {
+        return fill;
+    }
     let mut v = [T::ZERO; 12];
     let mut vf = [0.0_f64; 12];
     let mut valid = [false; 12];
@@ -1766,32 +2001,65 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
         }
     };
 
+    let weights_finite = unmasked_w.iter().all(|w| w.is_finite())
+        && y_params.iter().all(|y| y.is_finite())
+        && x_params.iter().all(|x| x.is_finite());
+
     match missing_mode {
         MissingValueMode::Heaviest => {
-            let k = heaviest_weight_index(unmasked_w).unwrap_or(0);
-            if valid[k] {
-                return v[k];
+            if weights_finite {
+                if let Some(k) = heaviest_weight_index(unmasked_w) {
+                    if valid[k] {
+                        return v[k];
+                    }
+                }
             }
         }
         MissingValueMode::MissingIfAny => {
-            let any_contrib_missing = (0..12).any(|m| unmasked_w[m] != 0.0 && !valid[m]);
-            if !any_contrib_missing {
-                let mut sum = 0.0_f64;
-                for m in 0..12 {
-                    if valid[m] {
-                        sum += unmasked_w[m] * vf[m];
+            if weights_finite {
+                let any_contrib_missing = (0..12).any(|m| unmasked_w[m] != 0.0 && !valid[m]);
+                if !any_contrib_missing {
+                    let mut sum = 0.0_f64;
+                    for m in 0..12 {
+                        if valid[m] {
+                            sum += unmasked_w[m] * vf[m];
+                        }
                     }
+                    let mut res = T::from_f64(sum);
+                    if monotonic {
+                        res = clamp_masked_quad12_mono(res, &v, &valid, unmasked_w);
+                    }
+                    return res;
                 }
-                let mut res = T::from_f64(sum);
-                if monotonic {
-                    res = clamp_masked_quad12_mono(res, &v, &valid, unmasked_w);
-                }
-                return res;
             }
         }
         MissingValueMode::MissingIfHeaviest => {
-            let k = heaviest_weight_index(unmasked_w).unwrap_or(0);
-            if valid[k] {
+            if weights_finite {
+                if let Some(k) = heaviest_weight_index(unmasked_w) {
+                    if valid[k] {
+                        let [zdy, zdy10, zdy21, zdy32] = y_params;
+                        let [d0, d1, d2, d3] = x_params;
+                        if let Some(w) = suhowlsm_quadratic12_weights(
+                            zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, valid,
+                        ) {
+                            let mut sum = 0.0_f64;
+                            for m in 0..12 {
+                                if valid[m] {
+                                    sum += w[m] * vf[m];
+                                }
+                            }
+                            let mut res = T::from_f64(sum);
+                            if monotonic {
+                                res = clamp_masked_quad12_mono(res, &v, &valid, &w);
+                            }
+                            return res;
+                        }
+                    }
+                }
+            }
+        }
+        MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {
+            if weights_finite {
                 let [zdy, zdy10, zdy21, zdy32] = y_params;
                 let [d0, d1, d2, d3] = x_params;
                 if let Some(w) =
@@ -1809,25 +2077,6 @@ fn eval_masked_quad12_point_slow<T: FullposFloat>(
                     }
                     return res;
                 }
-            }
-        }
-        MissingValueMode::Renormalize | MissingValueMode::MissingIfAll => {
-            let [zdy, zdy10, zdy21, zdy32] = y_params;
-            let [d0, d1, d2, d3] = x_params;
-            if let Some(w) =
-                suhowlsm_quadratic12_weights(zdy, zdy10, zdy21, zdy32, d0, d1, d2, d3, valid)
-            {
-                let mut sum = 0.0_f64;
-                for m in 0..12 {
-                    if valid[m] {
-                        sum += w[m] * vf[m];
-                    }
-                }
-                let mut res = T::from_f64(sum);
-                if monotonic {
-                    res = clamp_masked_quad12_mono(res, &v, &valid, &w);
-                }
-                return res;
             }
         }
     }
@@ -1927,7 +2176,7 @@ fn eval_masked_separable_bilinear_row_heaviest<T: FullposFloat>(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_masked_separable_bilinear_row<T: FullposFloat>(
+fn eval_masked_separable_bilinear_row<T: FullposFloat, const CHECK_NONFINITE: bool>(
     grid: &SourceRowGrid,
     source_lats: &[f64],
     src: &[T],
@@ -1943,6 +2192,12 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
     missing_mode: MissingValueMode,
     out_row: &mut [T],
 ) {
+    let zdlat = row.zdlat;
+    if CHECK_NONFINITE && (!plat.is_finite() || !zdlat.is_finite()) {
+        out_row.fill(fill);
+        return;
+    }
+
     if missing_mode == MissingValueMode::Heaviest {
         eval_masked_separable_bilinear_row_heaviest(
             grid,
@@ -1970,7 +2225,6 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
     let n2 = row.src_n[2];
     let t2 = &ring_tables[row.ring_idx[2] as usize];
 
-    let zdlat = row.zdlat;
     let zcy = 1.0 - zdlat;
 
     for (tx, out_val) in out_row.iter_mut().enumerate() {
@@ -1984,6 +2238,10 @@ fn eval_masked_separable_bilinear_row<T: FullposFloat>(
         let d1 = t1.zdlo[tx];
         let c2 = t2.col_base[tx] as usize;
         let d2 = t2.zdlo[tx];
+        if CHECK_NONFINITE && (!unique_lons[tx].is_finite() || !d1.is_finite() || !d2.is_finite()) {
+            *out_val = fill;
+            continue;
+        }
 
         let i0 = off1 + c1;
         let i1 = off1 + wrap_next(c1, n1);
@@ -2042,6 +2300,9 @@ fn eval_masked_average_point<T: FullposFloat, I: Iterator<Item = usize>>(
     plon: f64,
     indices: I,
 ) -> T {
+    if !plat.is_finite() || !plon.is_finite() {
+        return fill;
+    }
     let mut sum = 0.0_f64;
     let mut cnt = 0_u32;
     let mut first_val: Option<f64> = None;
@@ -2108,7 +2369,7 @@ fn eval_masked_average_point<T: FullposFloat, I: Iterator<Item = usize>>(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_masked_separable_quad12_row<T: FullposFloat>(
+fn eval_masked_separable_quad12_row<T: FullposFloat, const CHECK_NONFINITE: bool>(
     grid: &SourceRowGrid,
     source_lats: &[f64],
     src: &[T],
@@ -2126,7 +2387,7 @@ fn eval_masked_separable_quad12_row<T: FullposFloat>(
     out_row: &mut [T],
 ) {
     if missing_mode == MissingValueMode::Heaviest {
-        eval_masked_separable_quad12_row_impl::<T, true>(
+        eval_masked_separable_quad12_row_impl::<T, true, CHECK_NONFINITE>(
             grid,
             source_lats,
             src,
@@ -2144,7 +2405,7 @@ fn eval_masked_separable_quad12_row<T: FullposFloat>(
             out_row,
         );
     } else {
-        eval_masked_separable_quad12_row_impl::<T, false>(
+        eval_masked_separable_quad12_row_impl::<T, false, CHECK_NONFINITE>(
             grid,
             source_lats,
             src,
@@ -2166,7 +2427,11 @@ fn eval_masked_separable_quad12_row<T: FullposFloat>(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_masked_separable_quad12_row_impl<T: FullposFloat, const HEAVIEST: bool>(
+fn eval_masked_separable_quad12_row_impl<
+    T: FullposFloat,
+    const HEAVIEST: bool,
+    const CHECK_NONFINITE: bool,
+>(
     grid: &SourceRowGrid,
     source_lats: &[f64],
     src: &[T],
@@ -2183,6 +2448,12 @@ fn eval_masked_separable_quad12_row_impl<T: FullposFloat, const HEAVIEST: bool>(
     missing_mode: MissingValueMode,
     out_row: &mut [T],
 ) {
+    let zwy = row.zwy;
+    if CHECK_NONFINITE && (!plat.is_finite() || zwy.iter().any(|wi| !wi.is_finite())) {
+        out_row.fill(fill);
+        return;
+    }
+
     let o0 = row.src_off[0];
     let o1 = row.src_off[1];
     let o2 = row.src_off[2];
@@ -2197,11 +2468,10 @@ fn eval_masked_separable_quad12_row_impl<T: FullposFloat, const HEAVIEST: bool>(
     let t2 = &ring_tables[row.ring_idx[2] as usize];
     let t3 = &ring_tables[row.ring_idx[3] as usize];
 
-    let zwy0 = row.zwy[0];
-    let zwy1 = row.zwy[1];
-    let zwy2 = row.zwy[2];
-    let zwy3 = row.zwy[3];
-    let zwy = row.zwy;
+    let zwy0 = zwy[0];
+    let zwy1 = zwy[1];
+    let zwy2 = zwy[2];
+    let zwy3 = zwy[3];
     let y_params = [row.zdy, row.zdy10, row.zdy21, row.zdy32];
 
     for (tx, out_val) in out_row.iter_mut().enumerate() {
@@ -2220,6 +2490,17 @@ fn eval_masked_separable_quad12_row_impl<T: FullposFloat, const HEAVIEST: bool>(
         let d2 = t2.zdlo[tx];
         let c3 = t3.col_base[tx] as usize;
         let d3 = t3.zdlo[tx];
+
+        if CHECK_NONFINITE
+            && (!unique_lons[tx].is_finite()
+                || !d0.is_finite()
+                || !d1.is_finite()
+                || !d2.is_finite()
+                || !d3.is_finite())
+        {
+            *out_val = fill;
+            continue;
+        }
 
         let idx = [
             o1 + c1,

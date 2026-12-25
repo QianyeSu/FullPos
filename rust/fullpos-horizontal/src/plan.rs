@@ -814,13 +814,24 @@ impl RegularHorizontalPlan {
             let lat1 = ext.vlat[r1];
             let lat2 = ext.vlat[r2];
             let lat3 = ext.vlat[r3];
-            let zdlat = (plat - lat1) / (lat2 - lat1);
+            let zdlat = if ext.nlat == 1 {
+                if plat.is_finite() {
+                    0.0
+                } else {
+                    f64::NAN
+                }
+            } else {
+                (plat - lat1) / (lat2 - lat1)
+            };
 
-            let zwy = if ext.nlat == 1
+            let zwy = if !plat.is_finite() {
+                [f64::NAN; 4]
+            } else if ext.nlat == 1
                 && matches!(
                     method,
                     InterpolationMethod::Bilinear | InterpolationMethod::Quadratic12
-                ) {
+                )
+            {
                 [0.0, 1.0, 0.0, 0.0]
             } else {
                 match method {
