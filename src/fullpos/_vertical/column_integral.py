@@ -1304,7 +1304,7 @@ def _run_column_integral_da_values(
                 vals_3d, _, _ = _view_da_strided_3d(sub_block, vertical_dim, out_dtype)
                 p_chunk = _slice_da_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
                 acc.update_scalar(k_start, k_stop, vals_3d, p_chunk=p_chunk)
-            native = acc.finalize(consume=True, as_xarray=False)
+            native = np.asarray(acc.finalize(consume=True, as_xarray=False), dtype=out_dtype)
         else:
             vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
             coord_kw = _build_coord_kwargs_for_selection(
@@ -1869,7 +1869,7 @@ def _stream_column_integral(
             ks, ke, _view_nd_strided_3d(arr[v_sl], norm_axis, work_dtype)[0], p_chunk=p_chunk
         ),
     )
-    return _reshape_collapsed(native, outer_shape, inner_shape)
+    return _reshape_collapsed(np.asarray(native, dtype=work_dtype), outer_shape, inner_shape)
 
 
 def _stream_ivt(

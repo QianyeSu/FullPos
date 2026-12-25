@@ -5125,7 +5125,7 @@ fn step_ocean_isopycnal_level(
         && sk.is_finite()
         && zk >= floor_min
         && zk <= floor_max;
-    if !wet {
+    let flush_and_reset = |tile: &mut OceanTile<'_>| {
         if tile.pchip_len[lj] == 1 && tile.prev_s[lj].is_finite() && tile.prev_v[lj].is_finite() {
             emit_single_point_match(
                 tile.prev_s[lj],
@@ -5143,9 +5143,16 @@ fn step_ocean_isopycnal_level(
         tile.prev_z[lj] = f64::NAN;
         tile.prev_v[lj] = f64::NAN;
         tile.prev_s[lj] = f64::NAN;
+    };
+    if !wet {
+        flush_and_reset(tile);
         return;
     }
     let sig_k = ocean_potential_density_point(tk, sk, p_ref, eos, true);
+    if !sig_k.is_finite() {
+        flush_and_reset(tile);
+        return;
+    }
     if inversion_mode == IsopycnalInversionMode::MonotoneEnvelope {
         if sig_k <= tile.sigma_env[lj] {
             return;
@@ -5190,7 +5197,13 @@ fn step_ocean_isopycnal_level(
         for m in range {
             let sq = dst_slice[m];
             if sq >= s_lo && sq <= s_hi && (deepest || tile.assigned[out_base + m] == 0) {
-                let w = if ds.abs() > 0.0 { (sq - ps) / ds } else { 0.0 };
+                let w = if ds.abs() > 0.0 {
+                    (sq - ps) / ds
+                } else if deepest {
+                    1.0
+                } else {
+                    0.0
+                };
                 tile.out[out_base + m] = (1.0 - w) * pv + w * val;
                 tile.assigned[out_base + m] = 1;
             }

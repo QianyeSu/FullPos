@@ -453,6 +453,7 @@ impl<'a> HybridPrecomp<'a> {
 /// Precomputed 1D pressure-grid half-level geometry (`p_lo[k] < p_hi[k]`, `dp[k] > 0`).
 #[derive(Debug, Clone)]
 pub(crate) struct Pressure1D {
+    pub(crate) p_full: Option<Vec<f64>>,
     pub(crate) p_lo: Vec<f64>,
     pub(crate) p_hi: Vec<f64>,
     pub(crate) dp: Vec<f64>,
@@ -478,12 +479,18 @@ impl Pressure1D {
             (true, FloatSlice::F32(s)) => build_1d_full_pressures(s, nlev)?,
             (true, FloatSlice::F64(s)) => build_1d_full_pressures(s, nlev)?,
         };
+        let p_full = if is_full {
+            Some((0..nlev).map(|k| p_coord.get_f64(k)).collect())
+        } else {
+            None
+        };
         let (eff_weights, active_range, scalar_bounds_nan) =
             match compute_1d_scalar_weights(&p_lo, &p_hi, p_top, p_bottom, has_ps) {
                 Some((w, range, nan)) => (Some(w), range, nan),
                 None => (None, (0, nlev), false),
             };
         Ok(Self {
+            p_full,
             p_lo,
             p_hi,
             dp,

@@ -1910,11 +1910,14 @@ def _finalize_ocean_acc_output(
     ):
         dst_2d = dst_coords[None, :] if dst_coords.ndim == 1 else dst_coords
         h_2d = bathy_flat[:, None]
+        eps4 = 4.0 * float(np.finfo(np.float64).eps)
         if eff_pos_down:
-            below = (~np.isfinite(dst_2d)) | (~np.isfinite(h_2d)) | (dst_2d > h_2d)
+            tol = eps4 * np.abs(h_2d)
+            below = (~np.isfinite(dst_2d)) | (~np.isfinite(h_2d)) | (dst_2d > h_2d + tol)
         else:
             floor_z = np.where(h_2d > 0.0, -h_2d, h_2d)
-            below = (~np.isfinite(dst_2d)) | (~np.isfinite(h_2d)) | (dst_2d < floor_z)
+            tol = eps4 * np.abs(floor_z)
+            below = (~np.isfinite(dst_2d)) | (~np.isfinite(h_2d)) | (dst_2d < floor_z - tol)
         if np.any(below):
             out_2d = np.where(below, np.nan, out_2d)
     if not outer_shape and not inner_shape:

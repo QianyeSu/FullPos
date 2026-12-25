@@ -270,6 +270,45 @@ macro_rules! define_weather_tile {
 // 1. StreamingFreezingLevelAccumulator (FPZ0 with early exit)
 // ============================================================================
 
+const FZ_HAS_FINITE: u8 = 1 << 0;
+const FZ_TWO_FINITE: u8 = 1 << 1;
+const FZ_NAN_AFTER_FINITE: u8 = 1 << 2;
+const FZ_GAP: u8 = 1 << 3;
+const FZ_INVALID_COL: u8 = 1 << 4;
+
+#[inline(always)]
+fn is_invalid_surface_col(ps: f64, zs: f64) -> bool {
+    !zs.is_finite() || !ps.is_finite() || ps <= 0.0
+}
+
+fn init_freezing_t_state(ps: &[f64], zs: &[f64]) -> Vec<u8> {
+    ps.iter()
+        .zip(zs.iter())
+        .map(|(&p, &z)| {
+            if is_invalid_surface_col(p, z) {
+                FZ_INVALID_COL
+            } else {
+                0
+            }
+        })
+        .collect()
+}
+
+#[inline(always)]
+fn record_freezing_t_state(state: &mut u8, t_k: f64) {
+    if t_k.is_finite() {
+        if (*state & FZ_NAN_AFTER_FINITE) != 0 {
+            *state |= FZ_GAP;
+        }
+        if (*state & FZ_HAS_FINITE) != 0 {
+            *state |= FZ_TWO_FINITE;
+        }
+        *state |= FZ_HAS_FINITE;
+    } else if (*state & FZ_HAS_FINITE) != 0 {
+        *state |= FZ_NAN_AFTER_FINITE;
+    }
+}
+
 /// Bottom-up cross-chunk freezing-level (`FPZ0`) accumulator with early exit.
 #[derive(Debug, Clone)]
 pub struct StreamingFreezingLevelAccumulator {
@@ -287,6 +326,7 @@ pub struct StreamingFreezingLevelAccumulator {
     out_p: Vec<f64>,
     found: Vec<u8>,
     found_up: Vec<u8>,
+    t_state: Vec<u8>,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -339,6 +379,7 @@ impl StreamingFreezingLevelAccumulator {
         let mut seam =
             ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?.with_half_seam();
         seam.fill_nan();
+        let t_state = init_freezing_t_state(hydro.ps(), &zs);
         Ok(Self {
             ncol,
             nlev,
@@ -354,6 +395,7 @@ impl StreamingFreezingLevelAccumulator {
             out_p: vec![f64::NAN; ncol],
             found: vec![0; ncol],
             found_up: vec![0; ncol],
+            t_state,
             input_itemsize,
             consumed: false,
         })
@@ -416,6 +458,7 @@ impl StreamingFreezingLevelAccumulator {
             out_p,
             found,
             found_up,
+            t_state,
             ..
         } = self;
 
@@ -461,6 +504,7 @@ impl StreamingFreezingLevelAccumulator {
             out_p,
             found,
             found_up,
+            t_state,
             done: sm.done,
         }
         .dispatch(
@@ -470,9 +514,8 @@ impl StreamingFreezingLevelAccumulator {
             n_inner,
             &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
-                let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
-                    if can_early_exit && tile.done[lj] != 0 {
+                    if (tile.t_state[lj] & (FZ_INVALID_COL | FZ_GAP)) != 0 {
                         continue;
                     }
                     let j = col_start + lj;
@@ -482,25 +525,29 @@ impl StreamingFreezingLevelAccumulator {
                     for step in 0..chunk_levels {
                         let lk = chunk_level_index(step, chunk_levels, reversed);
                         let k_glob = k_start + lk;
+                        let t_k = t_chunk.get_f64(off + lk);
+                        if can_early_exit && tile.done[lj] != 0 {
+                            record_freezing_t_state(&mut tile.t_state[lj], t_k);
+                            if (tile.t_state[lj] & FZ_GAP) != 0 {
+                                break;
+                            }
+                            continue;
+                        }
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
-                        let t_k = t_chunk.get_f64(off + lk);
                         let q_k = q_chunk.map_or(0.0, |q| clamp_finite_nonneg(q.get_f64(off + lk)));
-                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_j), (t_k, q_k)) {
-                            tile_done += 1;
-                            break;
-                        }
+                        tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_j), (t_k, q_k));
                     }
                 }
-                tile_done
+                0
             },
             &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
-                let mut active_cols = if can_early_exit {
-                    tile.done.iter().filter(|&&d| d == 0).count()
-                } else {
-                    tile_cols
-                };
+                let mut active_cols = tile
+                    .t_state
+                    .iter()
+                    .filter(|&&st| (st & (FZ_INVALID_COL | FZ_GAP)) == 0)
+                    .count();
                 if active_cols == 0 {
                     return 0;
                 }
@@ -509,9 +556,8 @@ impl StreamingFreezingLevelAccumulator {
                 let zs_row = &z_sfc[global_col_start..global_col_start + tile_cols];
                 let mut t_scratch = RowBuf::new();
                 let mut q_scratch = RowBuf::new();
-                let mut tile_done = 0usize;
                 for step in 0..chunk_levels {
-                    if can_early_exit && active_cols == 0 {
+                    if active_cols == 0 {
                         break;
                     }
                     let lk = chunk_level_index(step, chunk_levels, reversed);
@@ -525,40 +571,57 @@ impl StreamingFreezingLevelAccumulator {
                     let q_row =
                         q_chunk.map(|q| q.read_slice_f64(row_off, tile_cols, &mut q_scratch));
                     for lj in 0..tile_cols {
+                        if (tile.t_state[lj] & (FZ_INVALID_COL | FZ_GAP)) != 0 {
+                            continue;
+                        }
+                        let t_k = t_row[lj];
                         if can_early_exit && tile.done[lj] != 0 {
+                            record_freezing_t_state(&mut tile.t_state[lj], t_k);
+                            if (tile.t_state[lj] & FZ_GAP) != 0 {
+                                active_cols -= 1;
+                            }
                             continue;
                         }
                         let ps_j = ps_row[lj];
                         let p0 = a0 + b0 * ps_j;
                         let p1 = a1 + b1 * ps_j;
-                        let t_k = t_row[lj];
                         let q_k = q_row.map_or(0.0, |q| clamp_finite_nonneg(q[lj]));
-                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_row[lj]), (t_k, q_k))
-                        {
-                            tile_done += 1;
+                        tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_row[lj]), (t_k, q_k));
+                        if (tile.t_state[lj] & FZ_GAP) != 0 {
                             active_cols -= 1;
                         }
                     }
                 }
-                tile_done
+                0
             },
         );
         *sm.done_count += newly_done;
 
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(seam.is_all_done())
+        Ok(seam.populated_levels >= nlev
+            || self
+                .t_state
+                .iter()
+                .all(|&st| (st & (FZ_INVALID_COL | FZ_GAP)) != 0))
     }
 
-    fn apply_subfreezing_surface(&self, h: &mut [f64], h_agl: &mut [f64], p: &mut [f64]) {
-        if self.subfreezing_mode != SubfreezingMode::Surface || self.ncol == 0 {
+    fn finalize_outputs(&self, h: &mut [f64], h_agl: &mut [f64], p: &mut [f64]) {
+        if self.ncol == 0 {
             return;
         }
         let ps = self.hydro.ps();
+        let apply_subfreezing = self.subfreezing_mode == SubfreezingMode::Surface;
         let apply_tile = |col_start: usize, h_t: &mut [f64], ha_t: &mut [f64], p_t: &mut [f64]| {
             for lj in 0..h_t.len() {
                 let j = col_start + lj;
-                if self.found[j] == 0
+                let st = self.t_state[j];
+                if (st & (FZ_INVALID_COL | FZ_GAP)) != 0 || (st & FZ_TWO_FINITE) == 0 {
+                    h_t[lj] = f64::NAN;
+                    ha_t[lj] = f64::NAN;
+                    p_t[lj] = f64::NAN;
+                } else if apply_subfreezing
+                    && self.found[j] == 0
                     && is_subfreezing_surface_fallback(
                         self.subfreezing_mode,
                         self.t_bot[j],
@@ -597,6 +660,7 @@ define_weather_tile!(FreezingTile, {
     out_p: f64,
     found: u8,
     found_up: u8,
+    t_state: u8,
     done: u8,
 });
 
@@ -627,6 +691,12 @@ impl FreezingTile<'_> {
         let (p0, p1) = p_pair;
         let (ps_j, zs_j) = sfc;
         let (t_k, q_k) = tq;
+        let was_first_finite = (self.t_state[lj] & FZ_HAS_FINITE) == 0;
+        record_freezing_t_state(&mut self.t_state[lj], t_k);
+        if (self.t_state[lj] & FZ_GAP) != 0 {
+            self.done[lj] = 1;
+            return true;
+        }
         let ((pt, pb), is_top) =
             ordered_hybrid_layer_pressures(p0, p1, k_glob, ctx.nlev, ctx.reversed);
         let pf_k = 0.5 * (pt + pb);
@@ -641,12 +711,7 @@ impl FreezingTile<'_> {
         let z_k = (self.phi_half[lj] + alph * rt) * ctx.inv_g;
         self.phi_half[lj] += rt * lnpr;
 
-        let is_surface = if ctx.reversed {
-            k_glob == 0
-        } else {
-            k_glob == ctx.nlev - 1
-        };
-        if is_surface {
+        if t_k.is_finite() && was_first_finite {
             self.t_bot[lj] = t_k;
             if is_freezing_surface_zero(ctx.crossing_mode, t_k, ctx.target_temp) {
                 self.out_h[lj] = zs_j;
@@ -708,7 +773,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
             + self.out_h_agl.len()
             + self.out_p.len()) as u64)
             * 8
-            + self.found.len() as u64
+            + (self.found.len() + self.t_state.len()) as u64
             + self.hydro.memory_bytes()
             + self.seam.memory_bytes();
         let per_level_input_bytes = (self.ncol as u64).saturating_mul(self.input_itemsize as u64);
@@ -735,6 +800,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         reset_vec_with(&mut self.out_p, self.ncol, f64::NAN);
         reset_vec_with(&mut self.found, self.ncol, 0);
         reset_vec_with(&mut self.found_up, self.ncol, 0);
+        self.t_state = init_freezing_t_state(self.hydro.ps(), &self.z_sfc);
         self.consumed = false;
     }
 
@@ -743,7 +809,7 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         let mut h = self.out_h.clone();
         let mut h_agl = self.out_h_agl.clone();
         let mut p = self.out_p.clone();
-        self.apply_subfreezing_surface(&mut h, &mut h_agl, &mut p);
+        self.finalize_outputs(&mut h, &mut h_agl, &mut p);
         Ok(FreezingLevelResult {
             height: h,
             height_above_orography: h_agl,
@@ -759,10 +825,11 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         let mut h = std::mem::take(&mut self.out_h);
         let mut h_agl = std::mem::take(&mut self.out_h_agl);
         let mut p = std::mem::take(&mut self.out_p);
-        self.apply_subfreezing_surface(&mut h, &mut h_agl, &mut p);
+        self.finalize_outputs(&mut h, &mut h_agl, &mut p);
         drop(std::mem::take(&mut self.t_bot));
         drop(std::mem::take(&mut self.found));
         drop(std::mem::take(&mut self.found_up));
+        drop(std::mem::take(&mut self.t_state));
         self.hydro.release_working_buffers();
         self.consumed = true;
         Ok(FreezingLevelResult {
@@ -824,7 +891,15 @@ impl StreamingCloudBaseAccumulator {
             )));
         }
         let zs = match z_sfc {
-            Some(z) => z.to_vec(),
+            Some(z) => {
+                if z.len() != ncol {
+                    return Err(FullposError::DimensionMismatch {
+                        expected: format!("z_sfc len {ncol}"),
+                        actual: z.len().to_string(),
+                    });
+                }
+                z.to_vec()
+            }
             None => vec![0.0; ncol],
         };
         let phis: Vec<f64> = zs.iter().map(|&z| z * constants.g).collect();
@@ -832,6 +907,7 @@ impl StreamingCloudBaseAccumulator {
         let nlev = hydro.nlev();
         let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?;
         seam.fill_nan();
+        Self::mark_invalid_columns(&mut seam, hydro.ps(), &zs);
         Ok(Self {
             ncol,
             nlev,
@@ -1039,6 +1115,16 @@ impl StreamingCloudBaseAccumulator {
         seam.commit_chunk_range(k_start, k_stop, 0)?;
         Ok(seam.is_all_done())
     }
+
+    fn mark_invalid_columns(seam: &mut ChunkSeamState, ps: &[f64], zs: &[f64]) {
+        let sm = seam.split_mut();
+        for (j, (&p, &z)) in ps.iter().zip(zs.iter()).enumerate() {
+            if is_invalid_surface_col(p, z) {
+                sm.done[j] = 1;
+                *sm.done_count += 1;
+            }
+        }
+    }
 }
 
 define_weather_tile!(CloudBaseTile, {
@@ -1147,6 +1233,7 @@ impl StreamingAccumulator for StreamingCloudBaseAccumulator {
     fn reset(&mut self) {
         self.hydro.reset();
         self.seam.reset();
+        Self::mark_invalid_columns(&mut self.seam, self.hydro.ps(), &self.z_sfc);
         reset_vec_with(&mut self.cloud_base, self.ncol, f64::NAN);
         reset_vec_with(&mut self.ceiling, self.ncol, f64::NAN);
         reset_vec_with(&mut self.cloud_base_agl, self.ncol, f64::NAN);
