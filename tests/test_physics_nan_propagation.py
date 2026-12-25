@@ -138,6 +138,20 @@ def test_surface_layer_and_pbl_nan_propagation() -> None:
     assert np.isnan(ws["w_star"][0])
     assert ws["w_star"][1] > 0.0
 
+    # #419: monin_obukhov_from_fluxes with zero buoyancy_flux + NaN wind stress -> NaN obukhov_length
+    res_mo = fp_physics.diagnose_monin_obukhov_from_fluxes(
+        np.array([0.0]),
+        np.array([0.0]),
+        np.array([np.nan]),
+        np.array([0.0]),
+        np.array([288.0]),
+        np.array([0.008]),
+        np.array([101325.0]),
+        np.array([10.0]),
+    )
+    assert np.isnan(res_mo["u_star"][0])
+    assert np.isnan(res_mo["obukhov_length"][0])
+
 
 def test_clouds_fog_and_icing_nan_propagation() -> None:
     p_half = np.array([[10000.0], [30000.0], [70000.0], [100000.0]], dtype=np.float64)

@@ -23,10 +23,10 @@ def _field(values: np.ndarray, dims: tuple[str, ...] = ("lev", "lat", "lon")) ->
 def _refractivity_inputs() -> tuple[xr.DataArray, ...]:
     n = 8
     one = np.ones((n, 4, 4))
-    t = _field(280 - 2 * np.arange(n)[:, None, None] * one)
+    t = _field(280 + 2 * np.arange(n)[:, None, None] * one)
     q = _field(0.005 * one)
-    p = _field(np.linspace(100000, 40000, n)[:, None, None] * one)
-    geom = _field(np.linspace(10, 5000, n)[:, None, None] * one)
+    p = _field(np.linspace(40000, 100000, n)[:, None, None] * one)
+    geom = _field(np.linspace(5000, 10, n)[:, None, None] * one)
     return t, q, p, geom
 
 

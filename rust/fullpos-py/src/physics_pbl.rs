@@ -1609,6 +1609,19 @@ fn physics_diagnose_cat_ellrod<'py>(
     pbl_constants: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let k_top_u = parse_opt_index_val(k_top, "k_top")?.unwrap_or(0);
+    if dtdx.as_ref().is_some_and(|v| !v.is_none()) != dtdy.as_ref().is_some_and(|v| !v.is_none()) {
+        return Err(PyValueError::new_err(
+            "dtdx and dtdy must both be provided or both be None",
+        ));
+    }
+    let n_orog_some = usize::from(orog.as_ref().is_some_and(|v| !v.is_none()))
+        + usize::from(orog_std.as_ref().is_some_and(|v| !v.is_none()))
+        + usize::from(uv_low.as_ref().is_some_and(|v| !v.is_none()));
+    if n_orog_some != 0 && n_orog_some != 3 {
+        return Err(PyValueError::new_err(
+            "orog, orog_std, and uv_low must all be provided together or all be None",
+        ));
+    }
     let tc = extract_constants(py, constants)?;
     let pc = extract_pbl_constants(py, pbl_constants)?;
     let use_f32 = all_f32(

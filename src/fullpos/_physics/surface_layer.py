@@ -105,16 +105,18 @@ class MoninObukhovFluxConfig(_ConfigMixin):
 
     flux_sign: str = "ecmwf_downward"
     accum_seconds: float = 1.0
-    pbl_height_m: float = 1000.0
+    pbl_height_m: float | None = None
     include_wstar_gustiness: bool = True
-    charnock: float = 0.018
+    charnock: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "flux_sign", _normalize_flux_sign(self.flux_sign))
         _check_pos(self.accum_seconds, "MoninObukhovFluxConfig.accum_seconds")
-        _check_nonneg(self.pbl_height_m, "MoninObukhovFluxConfig.pbl_height_m")
+        if self.pbl_height_m is not None:
+            _check_nonneg(self.pbl_height_m, "MoninObukhovFluxConfig.pbl_height_m")
         _check_bool(self.include_wstar_gustiness, "MoninObukhovFluxConfig.include_wstar_gustiness")
-        _check_nonneg(self.charnock, "MoninObukhovFluxConfig.charnock")
+        if self.charnock is not None:
+            _check_nonneg(self.charnock, "MoninObukhovFluxConfig.charnock")
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,11 +124,12 @@ class MoninObukhovProfileConfig(_ConfigMixin):
     """Configuration for iterative profile-based Monin-Obukhov solver (``VEXCS``)."""
 
     kitt: int = 3
-    pbl_height_m: float = 1000.0
+    pbl_height_m: float | None = None
 
     def __post_init__(self) -> None:
         _check_int(self.kitt, "MoninObukhovProfileConfig.kitt", min_val=1)
-        _check_nonneg(self.pbl_height_m, "MoninObukhovProfileConfig.pbl_height_m")
+        if self.pbl_height_m is not None:
+            _check_nonneg(self.pbl_height_m, "MoninObukhovProfileConfig.pbl_height_m")
 
 
 @dataclass(frozen=True, slots=True)
@@ -245,7 +248,7 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "cfh": {"units": "kg m-2 s-1", "long_name": "Heat exchange coefficient rho * |U| * CH"},
     "cfq": {"units": "kg m-2 s-1", "long_name": "Moisture exchange coefficient rho * |U| * CQ"},
     "kh": {"units": "m s-1", "long_name": "Surface heat transfer velocity |U| * CH"},
-    "kc": {"units": "m s-1", "long_name": "Surface moisture transfer velocity |U| * CQ"},
+    "kc": {"units": "m s-1", "long_name": "Surface tracer transfer velocity |U| * CC"},
     "psi_m": {"units": "1", "long_name": "Integrated momentum stability function"},
     "psi_h": {"units": "1", "long_name": "Integrated heat stability function"},
     "u10": {"units": "m s-1", "long_name": "10 metre U wind component"},
@@ -283,6 +286,9 @@ def _run_surface_dict_op(
     surface_constants: Any,
     chunks: Any,
     num_threads: int | None,
+    keep_attrs: bool = True,
+    budget: Any = None,
+    policy: Any = None,
 ) -> Any:
     resolved_constants = coerce_constants(constants)
     eff_history = _append_domain_history(history_op, "surface_constants", surface_constants)
@@ -296,6 +302,9 @@ def _run_surface_dict_op(
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
+        policy=policy,
         output_names=field_names,
         n_outputs=len(field_names),
     )
@@ -303,10 +312,14 @@ def _run_surface_dict_op(
         xr_mod = import_xarray()
         data_vars = {}
         for name, da in zip(field_names, outputs):
-            if name in _FIELD_ATTRS:
+            if keep_attrs and name in _FIELD_ATTRS:
                 _set_da_attrs(da, _FIELD_ATTRS[name])
             data_vars[name] = da
-        ds_attrs = append_history({}, format_history_with_constants(eff_history, resolved_constants))
+        ds_attrs = (
+            append_history({}, format_history_with_constants(eff_history, resolved_constants))
+            if keep_attrs
+            else {}
+        )
         return xr_mod.Dataset(data_vars, attrs=ds_attrs)
     return dict(zip(field_names, outputs))
 
@@ -323,37 +336,42 @@ def diagnose_monin_obukhov_from_fluxes(
     *,
     flux_sign: str = "ecmwf_downward",
     accum_seconds: float = 1.0,
-    pbl_height_m: float = 1000.0,
+    pbl_height_m: float | None = None,
     include_wstar_gustiness: bool = True,
-    charnock: float = 0.018,
+    charnock: float | None = None,
     config: MoninObukhovFluxConfigLike = None,
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
+    policy: Any = None,
 ) -> Any:
     """Diagnose Monin-Obukhov scales and sea roughness from surface turbulent fluxes (``VUPDZ0``)."""
     cfg = coerce_monin_obukhov_flux_config(config)
+    pbl_arg = None if pbl_height_m is None else float(pbl_height_m)
+    charnock_arg = None if charnock is None else float(charnock)
     vals = resolve_config_fields(
         cfg,
         (
             ("flux_sign", _normalize_flux_sign(flux_sign), "ecmwf_downward", "flux_sign"),
             ("accum_seconds", float(accum_seconds), 1.0, "accum_seconds"),
-            ("pbl_height_m", float(pbl_height_m), 1000.0, "pbl_height_m"),
+            ("pbl_height_m", pbl_arg, None, "pbl_height_m"),
             (
                 "include_wstar_gustiness",
                 bool(include_wstar_gustiness),
                 True,
                 "include_wstar_gustiness",
             ),
-            ("charnock", float(charnock), 0.018, "charnock"),
+            ("charnock", charnock_arg, None, "charnock"),
         ),
     )
     eff_sign = vals["flux_sign"]
     eff_accum = float(vals["accum_seconds"])
-    eff_pbl = float(vals["pbl_height_m"])
+    eff_pbl = None if vals["pbl_height_m"] is None else float(vals["pbl_height_m"])
     eff_gust = bool(vals["include_wstar_gustiness"])
-    eff_charnock = float(vals["charnock"])
+    eff_charnock = None if vals["charnock"] is None else float(vals["charnock"])
     resolved_constants = coerce_constants(constants)
     resolved_surface = coerce_surface_constants(surface_constants)
     native_fn = load_native_fn("physics_monin_obukhov_from_fluxes")
@@ -382,6 +400,9 @@ def diagnose_monin_obukhov_from_fluxes(
         surface_constants=resolved_surface,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
+        policy=policy,
     )
 
 
@@ -404,24 +425,28 @@ def diagnose_monin_obukhov_from_profile(
     v_curr: Any = None,
     init_zdl: Any = None,
     kitt: int = 3,
-    pbl_height_m: float = 1000.0,
+    pbl_height_m: float | None = None,
     config: MoninObukhovProfileConfigLike = None,
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
+    policy: Any = None,
 ) -> Any:
     """Diagnose Monin-Obukhov stability and surface exchange coefficients via OpenIFS ``VEXCS``."""
     cfg = coerce_monin_obukhov_profile_config(config)
+    pbl_arg = None if pbl_height_m is None else float(pbl_height_m)
     vals = resolve_config_fields(
         cfg,
         (
             ("kitt", _normalize_positive_int(kitt, "kitt"), 3, "kitt"),
-            ("pbl_height_m", float(pbl_height_m), 1000.0, "pbl_height_m"),
+            ("pbl_height_m", pbl_arg, None, "pbl_height_m"),
         ),
     )
     eff_kitt = int(vals["kitt"])
-    eff_pbl = float(vals["pbl_height_m"])
+    eff_pbl = None if vals["pbl_height_m"] is None else float(vals["pbl_height_m"])
     resolved_constants = coerce_constants(constants)
     resolved_surface = coerce_surface_constants(surface_constants)
     native_fn = load_native_fn("physics_monin_obukhov_from_profile")
@@ -468,24 +493,30 @@ def diagnose_monin_obukhov_from_profile(
         surface_constants=resolved_surface,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
+        policy=policy,
     )
 
 
 def diagnose_sea_roughness(
     u_star: Any,
     *,
-    charnock: float = 0.018,
+    charnock: float | None = None,
     sea_state_heat: bool = False,
-    charnock_hq: float = 0.018,
+    charnock_hq: float | None = None,
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
+    policy: Any = None,
 ) -> tuple[Any, Any, Any]:
     """Compute OpenIFS CY49R1 sea roughness lengths ``(z0m, z0h, z0q)`` [m] (``VUPDZ0``)."""
-    eff_charnock = float(charnock)
+    eff_charnock = None if charnock is None else float(charnock)
     eff_ssh = bool(sea_state_heat)
-    eff_chq = float(charnock_hq)
+    eff_chq = None if charnock_hq is None else float(charnock_hq)
     resolved_constants = coerce_constants(constants)
     resolved_surface = coerce_surface_constants(surface_constants)
     native_fn = load_native_fn("physics_sea_roughness")
@@ -508,11 +539,15 @@ def diagnose_sea_roughness(
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
+        policy=policy,
         output_names=("z0m", "z0h", "z0q"),
         n_outputs=3,
     )
-    for name, out in zip(("z0m", "z0h", "z0q"), (z0m, z0h, z0q)):
-        _set_da_attrs(out, _FIELD_ATTRS[name])
+    if keep_attrs:
+        for name, out in zip(("z0m", "z0h", "z0q"), (z0m, z0h, z0q)):
+            _set_da_attrs(out, _FIELD_ATTRS[name])
     return z0m, z0h, z0q
 
 
@@ -542,6 +577,9 @@ def diagnose_screen_level(
     moist_constants: MoistThermoConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
+    policy: Any = None,
 ) -> Any:
     """Compute OpenIFS CY49R1 screen-level 10 m winds and 2 m T/Td/q via ``SPPCFL``."""
     eff_wind = bool(compute_wind)
@@ -599,6 +637,9 @@ def diagnose_screen_level(
         surface_constants=resolved_surface,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
+        policy=policy,
     )
 
 
@@ -625,6 +666,9 @@ def diagnose_ocean_skin_temperature(
     surface_constants: SurfaceLayerConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
+    policy: Any = None,
 ) -> Any:
     """Compute OpenIFS CY49R1 ocean cool-skin and warm-layer skin temperature via ``VOSKIN``."""
     cfg = coerce_ocean_skin_config(config)
@@ -684,4 +728,7 @@ def diagnose_ocean_skin_temperature(
         surface_constants=resolved_surface,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
+        policy=policy,
     )

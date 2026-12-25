@@ -158,15 +158,18 @@ class _ThermoSurfaceDataArrayMixin:
         *,
         flux_sign: str = "ecmwf_downward",
         accum_seconds: float = 1.0,
-        pbl_height_m: float = 1000.0,
+        pbl_height_m: float | None = None,
         include_wstar_gustiness: bool = True,
-        charnock: float = 0.018,
+        charnock: float | None = None,
         config: Any = None,
         constants: ThermodynamicConstantsLike = None,
         surface_constants: Any = None,
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         """Diagnose Monin-Obukhov scales from surface fluxes via ``fullpos.physics``."""
         return self._call_physics(
@@ -190,6 +193,9 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
     def diagnose_monin_obukhov_from_profile(
@@ -211,13 +217,16 @@ class _ThermoSurfaceDataArrayMixin:
         v_curr: Any = None,
         init_zdl: Any = None,
         kitt: int = 3,
-        pbl_height_m: float = 1000.0,
+        pbl_height_m: float | None = None,
         config: Any = None,
         constants: ThermodynamicConstantsLike = None,
         surface_constants: Any = None,
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         """Diagnose Monin-Obukhov exchange coefficients via ``VEXCS``."""
         return self._call_physics(
@@ -246,19 +255,25 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
     def diagnose_sea_roughness(
         self,
         *,
-        charnock: float = 0.018,
+        charnock: float | None = None,
         sea_state_heat: bool = False,
-        charnock_hq: float = 0.018,
+        charnock_hq: float | None = None,
         constants: ThermodynamicConstantsLike = None,
         surface_constants: Any = None,
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
         """Compute sea roughness lengths ``(z0m, z0h, z0q)`` via ``fullpos.physics``."""
         return self._call_physics(
@@ -272,6 +287,9 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
     def diagnose_screen_level(
@@ -301,6 +319,9 @@ class _ThermoSurfaceDataArrayMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         """Compute screen-level 10 m winds and 2 m T/Td/q via ``SPPCFL``."""
         return self._call_physics(
@@ -330,6 +351,9 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
     def diagnose_ocean_skin_temperature(
@@ -356,6 +380,9 @@ class _ThermoSurfaceDataArrayMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         """Compute ocean cool-skin / warm-layer skin temperature via ``VOSKIN``."""
         return self._call_physics(
@@ -382,6 +409,9 @@ class _ThermoSurfaceDataArrayMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
 
@@ -565,15 +595,18 @@ class _ThermoSurfaceDatasetMixin:
         height_m: Any = None,
         flux_sign: str = "ecmwf_downward",
         accum_seconds: float = 1.0,
-        pbl_height_m: float = 1000.0,
+        pbl_height_m: float | None = None,
         include_wstar_gustiness: bool = True,
-        charnock: float = 0.018,
+        charnock: float | None = None,
         config: Any = None,
         constants: ThermodynamicConstantsLike = None,
         surface_constants: Any = None,
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         """Diagnose Monin-Obukhov scales from surface flux variables in this ``Dataset``."""
         args = self._resolve_ds((
@@ -600,6 +633,9 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
     def diagnose_monin_obukhov_from_profile(
@@ -622,13 +658,16 @@ class _ThermoSurfaceDatasetMixin:
         v_curr: Any = None,
         init_zdl: Any = None,
         kitt: int = 3,
-        pbl_height_m: float = 1000.0,
+        pbl_height_m: float | None = None,
         config: Any = None,
         constants: ThermodynamicConstantsLike = None,
         surface_constants: Any = None,
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         """Diagnose Monin-Obukhov exchange coefficients from profile variables in this ``Dataset``."""
         req = self._resolve_ds((
@@ -668,20 +707,26 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
     def diagnose_sea_roughness(
         self,
         *,
         u_star: Any = None,
-        charnock: float = 0.018,
+        charnock: float | None = None,
         sea_state_heat: bool = False,
-        charnock_hq: float = 0.018,
+        charnock_hq: float | None = None,
         constants: ThermodynamicConstantsLike = None,
         surface_constants: Any = None,
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]:
         """Compute sea roughness lengths ``(z0m, z0h, z0q)`` from ``u_star`` in this ``Dataset``."""
         u_star_da = self._resolve_ds_var(u_star, ("u_star", "ustar"), "u_star")
@@ -696,6 +741,9 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
     def diagnose_screen_level(
@@ -726,6 +774,9 @@ class _ThermoSurfaceDatasetMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         """Compute screen-level 10 m winds and 2 m T/Td/q from variables in this ``Dataset``."""
         req = self._resolve_ds((
@@ -766,6 +817,9 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )
 
     def diagnose_ocean_skin_temperature(
@@ -793,6 +847,9 @@ class _ThermoSurfaceDatasetMixin:
         chunks: Any = None,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
+        keep_attrs: bool = True,
+        budget: Any = None,
+        policy: Any = None,
     ) -> xr.Dataset:
         """Compute ocean cool-skin / warm-layer skin temperature from variables in this ``Dataset``."""
         req = self._resolve_ds((
@@ -822,4 +879,7 @@ class _ThermoSurfaceDatasetMixin:
             chunks=chunks,
             max_mem=max_mem,
             num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            budget=budget,
+            policy=policy,
         )

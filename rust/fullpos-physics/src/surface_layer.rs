@@ -949,17 +949,13 @@ fn pznsea_scalar(z0_hq: f64, z0_nu: f64, z0hq_min: f64) -> f64 {
 #[inline(always)]
 fn sea_roughness_with_g<S: SurfaceConstSource>(
     u_star: f64,
-    charnock: f64,
+    charnock: Option<f64>,
     sea_state_heat: bool,
-    charnock_hq: f64,
+    charnock_hq: Option<f64>,
     g: f64,
     sc: S,
 ) -> (f64, f64, f64) {
-    let eff_charnock = if charnock != RCHAR {
-        charnock
-    } else {
-        sc.charnock()
-    };
+    let eff_charnock = charnock.unwrap_or_else(|| sc.charnock());
     let u_eff = clamp_min_nan(u_star, sc.repust());
     let u_inv = 1.0 / u_eff;
     let u_star2 = u_eff * u_eff;
@@ -967,7 +963,8 @@ fn sea_roughness_with_g<S: SurfaceConstSource>(
     let z0h_nu = sc.rnuh() * u_inv;
     let z0q_nu = sc.rnuq() * u_inv;
     if sea_state_heat {
-        let z0whq = (charnock_hq / g) * u_star2;
+        let eff_charnock_hq = charnock_hq.unwrap_or_else(|| sc.charnock());
+        let z0whq = (eff_charnock_hq / g) * u_star2;
         let z0hq_min = sc.z0hq_min();
         (
             z0m,
@@ -984,9 +981,9 @@ fn sea_roughness_with_g<S: SurfaceConstSource>(
 #[inline]
 pub fn sea_roughness_point_with_surface_constants(
     u_star: f64,
-    charnock: f64,
+    charnock: Option<f64>,
     sea_state_heat: bool,
-    charnock_hq: f64,
+    charnock_hq: Option<f64>,
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&SurfaceLayerConstants>,
 ) -> (f64, f64, f64) {
@@ -1000,9 +997,9 @@ pub fn sea_roughness_point_with_surface_constants(
 #[inline]
 pub fn sea_roughness_point(
     u_star: f64,
-    charnock: f64,
+    charnock: Option<f64>,
     sea_state_heat: bool,
-    charnock_hq: f64,
+    charnock_hq: Option<f64>,
     constants: Option<&ThermodynamicConstants>,
 ) -> (f64, f64, f64) {
     sea_roughness_point_with_surface_constants(
@@ -1015,25 +1012,55 @@ pub fn sea_roughness_point(
     )
 }
 
+#[cold]
+#[inline(never)]
+fn invalid_scalar_err(name: &str, requirement: &str, val: f64) -> FullposError {
+    FullposError::InvalidArgument(format!("{name} must be {requirement}, got {val}"))
+}
+
+#[inline]
+fn validate_opt_nonneg_scalar(name: &str, val: Option<f64>) -> Result<()> {
+    if let Some(v) = val {
+        if !v.is_finite() || v < 0.0 {
+            return Err(invalid_scalar_err(name, "finite and non-negative", v));
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_pos_scalar(name: &str, val: f64) -> Result<()> {
+    if !val.is_finite() || val <= 0.0 {
+        return Err(invalid_scalar_err(name, "finite and positive", val));
+    }
+    Ok(())
+}
+
+#[inline]
+fn validate_opt_finite_scalar(name: &str, val: Option<f64>) -> Result<()> {
+    if let Some(v) = val {
+        if !v.is_finite() {
+            return Err(invalid_scalar_err(name, "finite", v));
+        }
+    }
+    Ok(())
+}
+
 /// Batch open-ocean roughness lengths `(z0m, z0h, z0q)` \[m\] using cache-resident Rayon tiles,
 /// with optional [`SurfaceLayerConstants`] overrides.
 pub fn sea_roughness_batch_with_surface_constants<T: FullposFloat>(
     u_star: &[T],
-    charnock: f64,
+    charnock: Option<f64>,
     sea_state_heat: bool,
-    charnock_hq: f64,
+    charnock_hq: Option<f64>,
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&SurfaceLayerConstants>,
 ) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
-    if !charnock.is_finite() || charnock < 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "charnock must be finite and non-negative, got {charnock}"
-        )));
-    }
-    if !charnock_hq.is_finite() || (sea_state_heat && charnock_hq < 0.0) {
-        return Err(FullposError::InvalidArgument(format!(
-            "charnock_hq must be finite and non-negative, got {charnock_hq}"
-        )));
+    validate_opt_nonneg_scalar("charnock", charnock)?;
+    if sea_state_heat {
+        validate_opt_nonneg_scalar("charnock_hq", charnock_hq)?;
+    } else {
+        validate_opt_finite_scalar("charnock_hq", charnock_hq)?;
     }
     let n = u_star.len();
     let mut z0m = vec![T::ZERO; n];
@@ -1083,9 +1110,9 @@ pub fn sea_roughness_batch_with_surface_constants<T: FullposFloat>(
 /// Batch open-ocean roughness lengths `(z0m, z0h, z0q)` \[m\] using cache-resident Rayon tiles.
 pub fn sea_roughness_batch<T: FullposFloat>(
     u_star: &[T],
-    charnock: f64,
+    charnock: Option<f64>,
     sea_state_heat: bool,
-    charnock_hq: f64,
+    charnock_hq: Option<f64>,
     constants: Option<&ThermodynamicConstants>,
 ) -> Result<(Vec<T>, Vec<T>, Vec<T>)> {
     sea_roughness_batch_with_surface_constants(
@@ -1141,12 +1168,12 @@ pub struct MoninObukhovFluxConfig {
     pub flux_sign: FluxSignConvention,
     /// Accumulation period `[s]` dividing integrated fluxes (`1.0` for instantaneous).
     pub accum_seconds: f64,
-    /// Boundary-layer depth `z_i` `[m]` for convective velocity scale `w_*` (`1000.0`).
-    pub pbl_height_m: f64,
+    /// Optional boundary-layer depth override `z_i` `[m]` for convective `w_*` (`None` uses [`SurfaceLayerConstants::pbl_height_m`]).
+    pub pbl_height_m: Option<f64>,
     /// Whether to include `w_*` convective gustiness (`2e-3 * w_*^2`) in `u_*^2`.
     pub include_wstar_gustiness: bool,
-    /// Charnock parameter for open-ocean momentum roughness `z0m` (`0.018`).
-    pub charnock: f64,
+    /// Optional Charnock parameter override for open-ocean `z0m` (`None` uses [`SurfaceLayerConstants::charnock`]).
+    pub charnock: Option<f64>,
 }
 
 impl Default for MoninObukhovFluxConfig {
@@ -1155,9 +1182,9 @@ impl Default for MoninObukhovFluxConfig {
         Self {
             flux_sign: FluxSignConvention::EcmwfDownward,
             accum_seconds: 1.0,
-            pbl_height_m: RPARZI,
+            pbl_height_m: None,
             include_wstar_gustiness: true,
-            charnock: RCHAR,
+            charnock: None,
         }
     }
 }
@@ -1235,11 +1262,7 @@ fn monin_obukhov_from_fluxes_with_thermo<C: ThermoConstSource, S: SurfaceConstSo
     let zrowt = sshf_ecmwf / thermo.cp_dry();
     let buoyancy_flux = g * (-thermo.ctv_retv_exact() * zrowq - zrowt / t_ref) / rho;
 
-    let pbl_h = if cfg.pbl_height_m != RPARZI {
-        cfg.pbl_height_m
-    } else {
-        sc.pbl_height_m()
-    };
+    let pbl_h = cfg.pbl_height_m.unwrap_or_else(|| sc.pbl_height_m());
     let (w_star, w_star2) = if buoyancy_flux.is_nan() || pbl_h.is_nan() {
         (f64::NAN, f64::NAN)
     } else if buoyancy_flux > 0.0 && pbl_h > 0.0 {
@@ -1257,7 +1280,9 @@ fn monin_obukhov_from_fluxes_with_thermo<C: ThermoConstSource, S: SurfaceConstSo
     let ust3 = u_star * u_star * u_star;
     let kappa = sc.kappa();
     let zeta = -z_m * kappa * buoyancy_flux / ust3;
-    let obukhov_length = if buoyancy_flux == 0.0 {
+    let obukhov_length = if !ust3.is_finite() || !buoyancy_flux.is_finite() {
+        f64::NAN
+    } else if buoyancy_flux == 0.0 {
         f64::INFINITY
     } else {
         -ust3 / (kappa * buoyancy_flux)
@@ -1338,24 +1363,9 @@ pub fn monin_obukhov_from_fluxes_batch_with_surface_constants<T: FullposFloat>(
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&SurfaceLayerConstants>,
 ) -> Result<MoninObukhovFluxBatch<T>> {
-    if !cfg.accum_seconds.is_finite() || cfg.accum_seconds <= 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "accum_seconds must be finite and positive, got {}",
-            cfg.accum_seconds
-        )));
-    }
-    if !cfg.pbl_height_m.is_finite() || cfg.pbl_height_m < 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "pbl_height_m must be finite and non-negative, got {}",
-            cfg.pbl_height_m
-        )));
-    }
-    if !cfg.charnock.is_finite() || cfg.charnock < 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "charnock must be finite and non-negative, got {}",
-            cfg.charnock
-        )));
-    }
+    validate_pos_scalar("accum_seconds", cfg.accum_seconds)?;
+    validate_opt_nonneg_scalar("pbl_height_m", cfg.pbl_height_m)?;
+    validate_opt_nonneg_scalar("charnock", cfg.charnock)?;
     let n = sshf.len();
     validate_slice_len("slhf", slhf, n)?;
     validate_slice_len("ewss", ewss, n)?;
@@ -1529,8 +1539,8 @@ pub fn monin_obukhov_from_fluxes_batch<T: FullposFloat>(
 pub struct MoninObukhovProfileConfig {
     /// Number of secant iterations after initial guess and back-substitution (`3`).
     pub kitt: usize,
-    /// Boundary-layer depth `z_i` `[m]` for convective `w_*` gustiness (`1000.0`).
-    pub pbl_height_m: f64,
+    /// Optional boundary-layer depth override `z_i` `[m]` for convective `w_*` (`None` uses [`SurfaceLayerConstants::pbl_height_m`]).
+    pub pbl_height_m: Option<f64>,
 }
 
 impl Default for MoninObukhovProfileConfig {
@@ -1538,7 +1548,7 @@ impl Default for MoninObukhovProfileConfig {
     fn default() -> Self {
         Self {
             kitt: 3,
-            pbl_height_m: RPARZI,
+            pbl_height_m: None,
         }
     }
 }
@@ -1638,11 +1648,7 @@ fn vexcs_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     let rvtmp2 = thermo.cp_vapor() / thermo.cp_dry() - 1.0;
     let zcon1 = rvtmp2 - retv;
 
-    let pbl_h = if cfg.pbl_height_m != RPARZI {
-        cfg.pbl_height_m
-    } else {
-        sc.pbl_height_m()
-    };
+    let pbl_h = cfg.pbl_height_m.unwrap_or_else(|| sc.pbl_height_m());
     let zwst2 = if buom.is_nan() || pbl_h.is_nan() {
         f64::NAN
     } else if buom <= 0.0 || pbl_h <= 0.0 {
@@ -1863,12 +1869,7 @@ pub fn monin_obukhov_from_profile_batch_with_surface_constants<T: FullposFloat>(
     constants: Option<&ThermodynamicConstants>,
     surface_constants: Option<&SurfaceLayerConstants>,
 ) -> Result<MoninObukhovProfileBatch<T>> {
-    if !cfg.pbl_height_m.is_finite() || cfg.pbl_height_m < 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "pbl_height_m must be finite and non-negative, got {}",
-            cfg.pbl_height_m
-        )));
-    }
+    validate_opt_nonneg_scalar("pbl_height_m", cfg.pbl_height_m)?;
     let n = u.len();
     validate_slice_len("v", v, n)?;
     validate_slice_len("t", t, n)?;
@@ -2273,7 +2274,8 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     let t2m = (zcpt2m - g * Z2M) / (cp_dry * (1.0 + rvtmp2 * zzqm1));
 
     let zaph2m = ps * (1.0 - zhtq / (rd * t2m * (1.0 + retv * zzqm1)));
-    let zfrac = fast_ln_f64(zaph2m * q2m / (r2es * (1.0 + retv * q2m))) / r3les;
+    let q2m_eff = clamp_min_nan(q2m, zepsilon);
+    let zfrac = fast_ln_f64(zaph2m * q2m_eff / (r2es * (1.0 + retv * q2m_eff))) / r3les;
     let d2m = min_nan((thermo.t_ref() - zfrac * r4les) / (1.0 - zfrac), t2m);
 
     ScreenLevelState {

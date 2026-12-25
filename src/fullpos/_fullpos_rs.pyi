@@ -1840,9 +1840,9 @@ def physics_monin_obukhov_from_fluxes(
     *,
     flux_sign: str = "ecmwf_downward",
     accum_seconds: float = 1.0,
-    pbl_height_m: float = 1000.0,
+    pbl_height_m: float | None = None,
     include_wstar_gustiness: bool = True,
-    charnock: float = 0.018,
+    charnock: float | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
@@ -1865,16 +1865,16 @@ def physics_monin_obukhov_from_profile(
     v_curr: Any | None = None,
     init_zdl: Any | None = None,
     kitt: int = 3,
-    pbl_height_m: float = 1000.0,
+    pbl_height_m: float | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
 ) -> dict[str, NDArray[Any]]: ...
 def physics_sea_roughness(
     u_star: Any,
     *,
-    charnock: float = 0.018,
+    charnock: float | None = None,
     sea_state_heat: bool = False,
-    charnock_hq: float = 0.018,
+    charnock_hq: float | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     surface_constants: SurfaceLayerConstants | Mapping[str, float] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...

@@ -83,29 +83,29 @@ fn ritbl_solves_stable_ri_equation_and_interpolates() {
 
 #[test]
 fn sea_and_sea_ice_roughness_match_cy49r1() {
-    let (z0m, z0h, z0q) = sea_roughness_point(0.35, RCHAR, false, RCHAR, None);
+    let (z0m, z0h, z0q) = sea_roughness_point(0.35, Some(RCHAR), false, Some(RCHAR), None);
     assert!((z0m - (RNUM / 0.35 + (RCHAR / DefaultThermo.g()) * 0.35 * 0.35)).abs() < 1.0e-16);
     assert!((z0h - RNUH / 0.35).abs() < 1.0e-16);
     assert!((z0q - RNUQ / 0.35).abs() < 1.0e-16);
 
     // Sea-state heat/moisture roughness scales with u_* and clamps at Z0HQMIN = 1e-7
-    let (z0m_ss, z0h_ss, z0q_ss) = sea_roughness_point(1.2, RCHAR, true, 0.018, None);
+    let (z0m_ss, z0h_ss, z0q_ss) = sea_roughness_point(1.2, None, true, Some(0.018), None);
     assert!(z0m_ss > 0.0);
     assert!(z0h_ss >= 1.0e-7);
     assert!(z0q_ss >= 1.0e-7);
 
-    let (z0m_hi, z0h_hi, z0q_hi) = sea_roughness_point(100.0, RCHAR, true, 0.018, None);
+    let (z0m_hi, z0h_hi, z0q_hi) = sea_roughness_point(100.0, None, true, Some(0.018), None);
     assert!(z0m_hi > 10.0);
     assert!(z0h_hi > 1.0e-7 && z0q_hi > 1.0e-7);
 
-    let (_, z0h_clamp, z0q_clamp) = sea_roughness_point(100.0, RCHAR, true, 0.0, None);
+    let (_, z0h_clamp, z0q_clamp) = sea_roughness_point(100.0, None, true, Some(0.0), None);
     assert_eq!(z0h_clamp, 1.0e-7);
     assert_eq!(z0q_clamp, 1.0e-7);
 
-    let batch = sea_roughness_batch(&[0.35_f32, 0.6_f32], RCHAR, false, RCHAR, None).unwrap();
+    let batch = sea_roughness_batch(&[0.35_f32, 0.6_f32], None, false, None, None).unwrap();
     assert_eq!(batch.0.len(), 2);
     assert!((f64::from(batch.0[0]) - z0m).abs() < 1.0e-8);
-    assert!(sea_roughness_batch(&[0.3_f64], -0.1, false, 0.018, None).is_err());
+    assert!(sea_roughness_batch(&[0.3_f64], Some(-0.1), false, Some(0.018), None).is_err());
 
     assert!(sea_ice_roughness_point(0.5, RZ0ICE) > sea_ice_roughness_point(0.0, RZ0ICE));
     assert_eq!(sea_ice_roughness_point(1.0, 0.01), 0.01);
@@ -138,7 +138,7 @@ fn monin_obukhov_from_fluxes_sign_conventions_and_batch() {
         101325.0,
         10.0,
         &MoninObukhovFluxConfig {
-            pbl_height_m: 1500.0,
+            pbl_height_m: Some(1500.0),
             ..cfg_down
         },
         None,
@@ -550,9 +550,9 @@ fn surface_layer_constants_validation_and_overrides_work() {
     assert!(invalid_z0hq.validate().is_err());
     assert!(sea_roughness_batch_with_surface_constants(
         &[100.0],
-        RCHAR,
+        None,
         true,
-        0.0,
+        Some(0.0),
         None,
         Some(&invalid_z0hq),
     )
@@ -571,9 +571,9 @@ fn surface_layer_constants_validation_and_overrides_work() {
     assert!(invalid_charnock.validate().is_err());
     assert!(sea_roughness_batch_with_surface_constants(
         &[0.35],
-        RCHAR,
+        None,
         false,
-        RCHAR,
+        None,
         None,
         Some(&invalid_charnock),
     )
@@ -586,9 +586,9 @@ fn surface_layer_constants_validation_and_overrides_work() {
     };
     let (_, z0h_ov, z0q_ov) = sea_roughness_point_with_surface_constants(
         100.0,
-        RCHAR,
+        None,
         true,
-        0.0,
+        Some(0.0),
         None,
         Some(&floor_override),
     );
@@ -608,11 +608,22 @@ fn surface_layer_constants_validation_and_overrides_work() {
     assert!(!custom.is_default());
     assert!(custom.validate().is_ok());
 
-    // Sea roughness override
-    let (z0m_def, _, _) = sea_roughness_point(0.35, RCHAR, false, RCHAR, None);
+    // Sea roughness override (`None` inherits custom `SurfaceLayerConstants`, `Some(RCHAR)` overrides)
+    let (z0m_def, _, _) = sea_roughness_point(0.35, None, false, None, None);
     let (z0m_cus, _, _) =
-        sea_roughness_point_with_surface_constants(0.35, RCHAR, false, RCHAR, None, Some(&custom));
+        sea_roughness_point_with_surface_constants(0.35, None, false, None, None, Some(&custom));
     assert!(z0m_cus > z0m_def);
+    let (z0m_explicit_rchar, _, _) = sea_roughness_point_with_surface_constants(
+        0.35,
+        Some(RCHAR),
+        false,
+        Some(RCHAR),
+        None,
+        Some(&custom),
+    );
+    let expected_z0m_rchar =
+        custom.rnum_coeff * custom.rnu / 0.35 + (RCHAR / DefaultThermo.g()) * 0.35 * 0.35;
+    assert!((z0m_explicit_rchar - expected_z0m_rchar).abs() < 1.0e-15);
 
     // Flux MO override
     let flux_cfg = MoninObukhovFluxConfig::default();
@@ -1289,4 +1300,86 @@ fn surface_layer_nan_propagation() {
     assert!(spp_nan.t2m.is_nan());
     assert!(spp_nan.d2m.is_nan());
     assert!(spp_nan.u10.is_nan());
+
+    // #419: zero buoyancy_flux with NaN wind stress must yield obukhov_length = NaN, not +inf.
+    let mo_nan_tau = monin_obukhov_from_fluxes_point(
+        0.0,
+        0.0,
+        nan,
+        0.0,
+        288.0,
+        0.008,
+        101325.0,
+        10.0,
+        &MoninObukhovFluxConfig::default(),
+        None,
+    );
+    assert!(mo_nan_tau.u_star.is_nan());
+    assert!(mo_nan_tau.obukhov_length.is_nan());
+
+    // #424: sppcfl non-positive q2m guard prevents NaN d2m when q2m <= 0 on finite inputs.
+    let spp_zero_q = sppcfl_point(
+        5.0,
+        2.0,
+        0.0,
+        geomlev,
+        cpts,
+        cptgz,
+        ps,
+        0.02,
+        -0.1,
+        0.02,
+        0.002,
+        0.002,
+        -0.1,
+        -1.0e-4,
+        10.0,
+        5.385_164_8,
+        0.0,
+        0.0,
+        true,
+        None,
+    );
+    assert!(spp_zero_q.q2m <= 0.0);
+    assert!(spp_zero_q.d2m.is_finite());
+
+    // #424: explicit RPARZI / RCHAR overrides must NOT be clobbered by custom SurfaceLayerConstants.
+    let custom_sc = SurfaceLayerConstants {
+        pbl_height_m: 2000.0,
+        charnock: 0.030,
+        ..SurfaceLayerConstants::default()
+    };
+    let mo_sc_default = monin_obukhov_from_fluxes_point_with_surface_constants(
+        -100.0,
+        -60.0,
+        -0.1,
+        0.04,
+        295.0,
+        0.014,
+        101325.0,
+        10.0,
+        &MoninObukhovFluxConfig::default(),
+        None,
+        Some(&custom_sc),
+    );
+    let mo_sc_explicit = monin_obukhov_from_fluxes_point_with_surface_constants(
+        -100.0,
+        -60.0,
+        -0.1,
+        0.04,
+        295.0,
+        0.014,
+        101325.0,
+        10.0,
+        &MoninObukhovFluxConfig {
+            pbl_height_m: Some(RPARZI),
+            charnock: Some(RCHAR),
+            ..MoninObukhovFluxConfig::default()
+        },
+        None,
+        Some(&custom_sc),
+    );
+    assert!((mo_sc_default.w_star - (mo_sc_default.buoyancy_flux * 2000.0).cbrt()).abs() < 1e-13);
+    assert!((mo_sc_explicit.w_star - (mo_sc_explicit.buoyancy_flux * RPARZI).cbrt()).abs() < 1e-13);
+    assert_ne!(mo_sc_default.z0m, mo_sc_explicit.z0m);
 }
