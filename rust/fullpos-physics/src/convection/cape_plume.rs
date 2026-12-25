@@ -155,6 +155,7 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
         {
             return [f64::NAN; 8];
         }
+        sc.zexn[k] = fast_exp_f64(rkappa * fast_ln_f64(RATM / pk));
         sc.llpap[k] = false;
         sc.zcape[k] = 0.0;
     }
@@ -164,7 +165,6 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
     }
 
     let bot_idx = (nlev - 1) * ncol + j;
-    sc.zexn[nlev - 1] = fast_exp_f64(rkappa * fast_ln_f64(RATM / p[bot_idx].to_f64()));
 
     for k in (njkt2..=(nlev - 2)).rev() {
         let idx = k * ncol + j;
@@ -177,9 +177,7 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
             let zrpap = 1.0 / pk;
             let mut zqs = clamp_min_nan(foeewm_with_tc(tk, tc) * zrpap, cape_q_sat_min);
             zqs /= 1.0 - retv * zqs;
-            let exn = fast_exp_f64(rkappa * fast_ln_f64(RATM * zrpap));
-            sc.zexn[k] = exn;
-            let zth = tk * exn;
+            let zth = tk * sc.zexn[k];
             let zthetes = zth * fast_exp_f64(foeldcp_with_tc(tk, tc) * zqs / tk);
             sc.zthetad[k] = 1.0 / zthetes;
             sc.zthv[k] = 1.0 / (zth * (1.0 + retv * qk));
@@ -294,13 +292,18 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
         );
     }
 
+    let has_mu_parcel = njkt1 <= nlev - 2;
     let parcels = [
-        (
-            sc.zthmix[jdep0],
-            sc.zqmix[jdep0],
-            sc.zpmix[jdep0],
-            sc.zplcl[jdep0],
-        ),
+        if has_mu_parcel {
+            (
+                sc.zthmix[jdep0],
+                sc.zqmix[jdep0],
+                sc.zpmix[jdep0],
+                sc.zplcl[jdep0],
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        },
         (ml_thmix[0], ml_qmix[0], ml_pmix[0], ml_plcl[0]),
         (ml_thmix[1], ml_qmix[1], ml_pmix[1], ml_plcl[1]),
     ];
@@ -308,6 +311,9 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
     let mut cin_out = [0.0_f64; 3];
 
     for (jn, &(thmix, qmix, pmix, plcl)) in parcels.iter().enumerate() {
+        if jn == 0 && !has_mu_parcel {
+            continue;
+        }
         let mut zcin2 = 0.0;
         let mut zcape_v = 0.0;
         let mut ztu_prev = thmix / sc.zexn[nlev - 2];

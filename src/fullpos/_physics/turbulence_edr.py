@@ -11,7 +11,6 @@ from .._resource_budget import PlannerPolicy, ResourceBudget
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
-    format_history_with_constants,
 )
 from .._xarray_compat import is_dask_array, is_dataarray
 from ..native import load_native_fn
@@ -269,8 +268,6 @@ def diagnose_upper_level_edr(
         "edr_constants",
         resolved_ec,
     )
-    if resolved_tc is not None:
-        hist = format_history_with_constants(hist, resolved_tc)
 
     return run_multi_field_column_op(
         u,
