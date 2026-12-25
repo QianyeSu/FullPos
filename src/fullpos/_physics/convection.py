@@ -18,22 +18,22 @@ from ._column_batch import (
     run_multi_field_column_op,
 )
 from ._dispatch import (
+    _align_3d_input,
+    _align_half_level_input,
+    _align_surface_input,
+    _coerce_eager_primary_shape,
     _extract_eager_array,
+    _extract_surface_1d,
     _has_lazy_storage,
+    _resolve_vertical_layout,
     _resolve_work_dtype,
+    _slice_3d_block,
     run_column_streamed,
     run_pointwise_slabbed,
 )
-from .clouds_fog import _CfStreamAccAdapter, _align_half_level_input, _normalize_enum
+from .clouds_fog import _CfStreamAccAdapter, _normalize_enum
 from .moist_thermo import _append_domain_history, _coerce_domain_constants, _set_da_attrs
-from .pbl import (
-    _align_3d_input,
-    _align_surface_input,
-    _chunk_to_2d,
-    _extract_surface_1d,
-    _resolve_vertical_layout,
-    _slice_3d_block,
-)
+from .pbl import _chunk_to_2d
 
 if TYPE_CHECKING:
     from .._fullpos_rs import (
@@ -1048,8 +1048,7 @@ def _diagnose_lightning_streamed(
     keep_attrs: bool,
     budget: ResourceBudget | None,
 ) -> dict[str, Any]:
-    is_da = is_dataarray(p)
-    p_shape = tuple(int(s) for s in p.shape)
+    p, is_da, p_shape = _coerce_eager_primary_shape(p)
     vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
         p, p_shape, is_da=is_da, vertical_dim=vertical_dim, axis=axis
     )

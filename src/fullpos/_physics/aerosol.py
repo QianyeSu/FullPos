@@ -3,40 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
-import math
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
-from .._resource_budget import (
-    PlannerPolicy,
-    ResourceBudget,
-    coerce_planner_policy,
-    resource_budget,
-    scoped_threads,
-)
-from .._vertical._stream_dispatch import (
-    leading_chunk_selections,
-    parse_chunks_arg,
-    resolve_leading_slab_chunks,
-)
+from .._resource_budget import PlannerPolicy, ResourceBudget
+from .._vertical._stream_dispatch import resolve_leading_slab_chunks
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
     format_history_with_constants,
 )
-from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import load_native_fn
-from ._dispatch import (
-    _extract_eager_array,
-    _has_lazy_storage,
-    _resolve_work_dtype,
-    _to_lazy_block_array,
-    preserve_coords,
-    run_pointwise_slabbed,
-)
+from ._column_batch import run_multi_field_column_op
+from ._dispatch import preserve_coords, run_pointwise_slabbed
 from .clouds_fog import _normalize_enum
 from .moist_thermo import (
     MoistThermoConstantsLike,
@@ -45,13 +27,6 @@ from .moist_thermo import (
     _prepare_pointwise_inputs,
     _set_da_attrs,
     coerce_moist_constants,
-)
-from .pbl import (
-    _align_3d_input,
-    _chunk_to_2d,
-    _resolve_vertical_layout,
-    _restore_3d_from_2d,
-    _slice_3d_block,
 )
 
 if TYPE_CHECKING:
@@ -468,208 +443,37 @@ def _run_aerosol_column_op(
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
 ) -> dict[str, Any]:
-    if is_dataset(primary):
-        raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
-
-    eff_policy = coerce_planner_policy(policy)
-    is_da = is_dataarray(primary)
-    primary_shape = tuple(int(s) for s in primary.shape)
-    if not primary_shape:
-        raise ValueError(f"{operator} requires at least 1D input")
-
-    vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
-        primary, primary_shape, is_da=is_da, vertical_dim=vertical_dim, axis=axis
+    full_items: list[tuple[str, Any, str]] = [
+        ("primary", primary, "float"),
+        *((name, item, "float") for name, item in extra_3d),
+    ]
+    out_specs = [
+        (key, "full" if is_3d else "sfc", "float") for key, is_3d in output_specs
+    ]
+    res = run_multi_field_column_op(
+        primary,
+        full_items=full_items,
+        half_items=(),
+        sfc_items=(),
+        kernel=lambda full, _half, _sfc: kernel([full[name] for name, _, _ in full_items]),
+        output_specs=out_specs,
+        field_attrs=_AERO_FIELD_ATTRS,
+        vertical_dim=vertical_dim,
+        half_level_dim=None,
+        axis=axis,
+        chunks=chunks,
+        n_fields=n_fields,
+        operator=operator,
+        history_op=history_op,
+        resolved_constants=resolved_constants,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
+        policy=policy,
+        min_nlev=1,
+        resolve_chunks_fn=resolve_leading_slab_chunks,
     )
-    if int(primary_shape[v_axis]) <= 0:
-        raise ValueError("vertical dimension must be non-empty")
-
-    aligned_3d = [_align_3d_input(primary, item, primary_shape, name) for name, item in extra_3d]
-    all_inputs: list[Any] = [primary, *aligned_3d]
-    work_dtype = _resolve_work_dtype(all_inputs)
-    has_lazy = any(_has_lazy_storage(item) for item in all_inputs)
-
-    def _run_block(
-        blk_arrays: Sequence[Any], blk_v_axis: int, blk_spatial: tuple[int, ...]
-    ) -> tuple[np.ndarray, ...]:
-        req_2d = [_chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype) for arr in blk_arrays]
-        budget_ctx = (
-            resource_budget(budget, policy=eff_policy)
-            if (budget is not None or eff_policy is not None)
-            else nullcontext()
-        )
-        with budget_ctx, scoped_threads(num_threads):
-            raw_res = kernel(req_2d)
-        return tuple(
-            _restore_3d_from_2d(np.asarray(raw_res[key]), blk_spatial, blk_v_axis)
-            if is_3d
-            else np.asarray(raw_res[key]).reshape(blk_spatial)
-            for key, is_3d in output_specs
-        )
-
-    stitched: dict[str, Any] | None = None
-    if has_lazy:
-        import dask
-        import dask.array as lazy_da
-
-        raw_chunks: Any = "auto"
-        for item in all_inputs:
-            if is_dataarray(item) and is_dask_array(item.data):
-                raw_chunks = item.data.chunks
-                break
-            if is_dask_array(item):
-                raw_chunks = item.chunks
-                break
-        if isinstance(raw_chunks, tuple) and len(raw_chunks) == len(primary_shape):
-            target_chunks: Any = tuple(
-                (-1,) if ax == v_axis else c for ax, c in enumerate(raw_chunks)
-            )
-        else:
-            target_chunks = "auto"
-
-        lazy_arrays = [
-            _to_lazy_block_array(item, lazy_da, target_chunks).rechunk({v_axis: -1})
-            for item in all_inputs
-        ]
-        bcast = lazy_da.broadcast_arrays(*lazy_arrays)
-        base_chunks = bcast[0].chunks
-        if len(base_chunks[v_axis]) != 1:
-            bcast = tuple(arr.rechunk({v_axis: -1}) for arr in bcast)
-            base_chunks = bcast[0].chunks
-
-        unknown_chunks = any(math.isnan(sz) for dim_c in base_chunks for sz in dim_c)
-        if not unknown_chunks:
-            grid_shape = tuple(len(c) for c in base_chunks)
-            delayed_inputs = [arr.to_delayed() for arr in bcast]
-            spatial_grid_shape = grid_shape[:v_axis] + grid_shape[v_axis + 1 :]
-            tile_grids: dict[str, Any] = {
-                key: np.empty(grid_shape if is_3d else spatial_grid_shape, dtype=object)
-                for key, is_3d in output_specs
-            }
-            for grid_idx in np.ndindex(*grid_shape):
-                blk_shape_3d = tuple(
-                    int(base_chunks[ax][grid_idx[ax]]) for ax in range(len(grid_shape))
-                )
-                blk_spatial = blk_shape_3d[:v_axis] + blk_shape_3d[v_axis + 1 :]
-                spatial_idx = grid_idx[:v_axis] + grid_idx[v_axis + 1 :]
-                d_outs = dask.delayed(_run_block, nout=len(output_specs))(
-                    [grid[grid_idx] for grid in delayed_inputs], v_axis, blk_spatial
-                )
-                for out_i, (key, is_3d) in enumerate(output_specs):
-                    blk_out_shape = blk_shape_3d if is_3d else blk_spatial
-                    tile = lazy_da.from_delayed(
-                        d_outs[out_i], shape=blk_out_shape, dtype=work_dtype
-                    )
-                    if tile_grids[key].ndim == 0:
-                        tile_grids[key][()] = tile
-                    else:
-                        tile_grids[key][grid_idx if is_3d else spatial_idx] = tile
-            stitched = {
-                key: (grid.item() if grid.ndim == 0 else lazy_da.block(grid.tolist()))
-                for key, grid in tile_grids.items()
-            }
-        else:
-            spatial_chunks = tuple(c for ax, c in enumerate(base_chunks) if ax != v_axis)
-            stitched = {}
-            for out_i, (key, is_3d) in enumerate(output_specs):
-
-                def _map_one(*blocks: np.ndarray, _idx: int = out_i) -> np.ndarray:
-                    b_shape = tuple(int(s) for s in blocks[0].shape)
-                    b_spatial = b_shape[:v_axis] + b_shape[v_axis + 1 :]
-                    return _run_block(blocks, v_axis, b_spatial)[_idx]
-
-                if is_3d:
-                    stitched[key] = lazy_da.map_blocks(
-                        _map_one, *bcast, dtype=work_dtype, chunks=base_chunks
-                    )
-                else:
-                    stitched[key] = lazy_da.map_blocks(
-                        _map_one,
-                        *bcast,
-                        dtype=work_dtype,
-                        drop_axis=[v_axis],
-                        chunks=spatial_chunks,
-                    )
-    else:
-        selections: list[dict[str, slice]] = [{}]
-        if is_da and vdim is not None:
-            _, explicit_lead = parse_chunks_arg(chunks, vdim)
-            with (
-                resource_budget(budget, policy=eff_policy)
-                if (budget is not None or eff_policy is not None)
-                else nullcontext()
-            ):
-                lead_chunks = resolve_leading_slab_chunks(
-                    primary,
-                    exclude_dims=(vdim,),
-                    vdim=vdim,
-                    n_fields=n_fields,
-                    itemsize=work_dtype.itemsize,
-                    vertical_streaming_supported=False,
-                    explicit_chunks=explicit_lead,
-                )
-            selections = list(
-                leading_chunk_selections(primary, vertical_dim=vdim, chunks=lead_chunks)
-            )
-
-        prim_dims = tuple(str(d) for d in primary.dims) if is_da else ()
-        eager_primary = None if is_da else _extract_eager_array(primary)
-        eager_extras = None if is_da else [_extract_eager_array(it) for it in aligned_3d]
-        out_3d_dims = tuple(str(d) for d in primary.dims) if is_da else ()
-
-        for sel in selections:
-            if is_da:
-                p_blk = primary.isel(sel) if sel else primary
-                blk_shape = tuple(int(s) for s in p_blk.shape)
-                blk_v_axis = p_blk.dims.index(vdim) if vdim is not None else v_axis
-                blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
-                blk_inputs: list[Any] = [_extract_eager_array(p_blk)] + [
-                    _slice_3d_block(
-                        it, sel, dims=prim_dims, vdim=vdim, v_axis=v_axis, k_slice=None
-                    )
-                    for it in aligned_3d
-                ]
-            else:
-                assert eager_primary is not None and eager_extras is not None
-                blk_v_axis = v_axis
-                blk_spatial = spatial_shape
-                blk_inputs = [eager_primary, *eager_extras]
-
-            out_tuple = _run_block(blk_inputs, blk_v_axis, blk_spatial)
-            out_blk = {key: out_tuple[i] for i, (key, _) in enumerate(output_specs)}
-            if len(selections) == 1:
-                stitched = out_blk
-                break
-
-            assert is_da and vdim is not None
-            if stitched is None:
-                stitched = {}
-                for key, is_3d in output_specs:
-                    dims_for_key = out_3d_dims if is_3d else spatial_dims
-                    full_shape = tuple(int(primary.sizes[d]) for d in dims_for_key)
-                    stitched[key] = np.empty(full_shape, dtype=out_blk[key].dtype)
-            for key, is_3d in output_specs:
-                dims_for_key = out_3d_dims if is_3d else spatial_dims
-                target = tuple(sel.get(d, slice(None)) for d in dims_for_key)
-                stitched[key][target] = out_blk[key]
-
-    assert stitched is not None
-    if not is_da:
-        return stitched
-
-    assert vdim is not None
-    wrapped: dict[str, Any] = {}
-    for key, is_3d in output_specs:
-        wrapped[key] = preserve_coords(
-            primary,
-            stitched[key],
-            drop_dims=() if is_3d else (vdim,),
-            keep_attrs=keep_attrs,
-            attrs=_AERO_FIELD_ATTRS.get(key),
-            name=key,
-            history_entry=history_op,
-            constants=resolved_constants,
-        )
-    return _apply_aero_dict_attrs(wrapped)
+    return _apply_aero_dict_attrs(res) if is_dataarray(primary) else res
 
 
 def diagnose_aerosol_optics_550nm(

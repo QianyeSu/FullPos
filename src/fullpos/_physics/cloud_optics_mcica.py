@@ -11,39 +11,34 @@ import numpy as np
 from .._resource_budget import (
     PlannerPolicy,
     ResourceBudget,
-    _resolve_per_worker_budget_bytes,
-    get_active_resource_budget,
     resource_budget,
     scoped_threads,
 )
-from .._vertical._stream_dispatch import (
-    leading_chunk_selections,
-    parse_chunks_arg,
-    resolve_leading_slab_chunks,
-)
+from .._vertical._stream_dispatch import resolve_leading_slab_chunks
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
     format_history_with_constants,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dataarray
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._column_batch import (
-    _align_column_full,
-    _align_column_sfc,
+    _build_lazy_outputs,
     _chunk_to_2d,
-    _extract_eager_column_item,
-    _extract_eager_column_sfc,
-    _extract_sfc_flat,
     _normalize_nonneg_int,
-    _resolve_known_spatial_chunks,
     run_multi_field_column_op,
 )
 from ._dispatch import (
+    _align_3d_input,
+    _align_surface_input,
     _extract_eager_array,
+    _extract_sfc_flat,
     _has_lazy_storage,
+    _normalize_axis,
+    _resolve_column_primary,
     _resolve_work_dtype,
+    _run_eager_column_slabs,
     preserve_coords,
     run_pointwise_slabbed,
 )
@@ -54,7 +49,6 @@ from .moist_thermo import (
     _prepare_pointwise_inputs,
     _set_da_attrs,
 )
-from .pbl import _normalize_axis, _resolve_vertical_layout
 from .radiation_microphysics import _resolve_budget_and_policy
 
 if TYPE_CHECKING:
@@ -549,67 +543,6 @@ def tabulate_mcica_xcw(
         )
 
 
-def _build_mcica_lazy_outputs(
-    primary: Any,
-    v_axis: int,
-    nlev: int,
-    n_sub: int,
-    work_dtype: np.dtype[Any],
-    full_specs: Sequence[tuple[str, Any, str]],
-    sfc_specs: Sequence[tuple[str, Any, str]],
-    run_block: Any,
-) -> dict[str, Any]:
-    import dask
-    import dask.array as lazy_da
-
-    resolved = _resolve_known_spatial_chunks(primary, v_axis, full_specs, (), sfc_specs)
-    if resolved is None:
-        raise ValueError("McICA lazy Dask dispatch requires known chunk sizes along all dimensions")
-
-    _, sp_chunks, p_full, _, p_sfc = resolved
-    sp_grid_shape = tuple(len(c) for c in sp_chunks)
-    full_chunks = (*sp_chunks[:v_axis], (nlev,), *sp_chunks[v_axis:])
-    sub_chunks = ((n_sub,), *full_chunks)
-    full_grid_shape = (*sp_grid_shape[:v_axis], 1, *sp_grid_shape[v_axis:])
-    sub_grid_shape = (1, *full_grid_shape)
-
-    d_full = [a.to_delayed() for _, a, _ in p_full]
-    d_sfc = [a.to_delayed() for _, a, _ in p_sfc]
-
-    kn_grid = np.empty(sp_grid_shape, dtype=object)
-    sub_grids = {
-        k: np.empty(sub_grid_shape, dtype=object)
-        for k in ("pliqwcin_s", "picewcin_s", "psnowcin_s")
-    }
-
-    for sp_idx in np.ndindex(*sp_grid_shape):
-        idx_3d = (*sp_idx[:v_axis], 0, *sp_idx[v_axis:])
-        idx_4d = (0, *idx_3d)
-        blk_sp = tuple(int(sp_chunks[i][sp_idx[i]]) for i in range(len(sp_grid_shape)))
-        blk_sub = (n_sub, *blk_sp[:v_axis], nlev, *blk_sp[v_axis:])
-        blk_f_args = [g[idx_3d] for g in d_full]
-        blk_s_args = [g[()] if g.ndim == 0 else g[sp_idx] for g in d_sfc]
-        d_outs = dask.delayed(run_block, nout=4)(blk_f_args, blk_s_args, v_axis, blk_sp)
-        kn_tile = lazy_da.from_delayed(d_outs[0], shape=blk_sp, dtype=np.int32)
-        if kn_grid.ndim == 0:
-            kn_grid[()] = kn_tile
-        else:
-            kn_grid[sp_idx] = kn_tile
-        for out_i, key in enumerate(("pliqwcin_s", "picewcin_s", "psnowcin_s"), start=1):
-            sub_grids[key][idx_4d] = lazy_da.from_delayed(
-                d_outs[out_i], shape=blk_sub, dtype=work_dtype
-            )
-
-    kn_arr = kn_grid.item() if kn_grid.ndim == 0 else lazy_da.block(kn_grid.tolist())
-    out_arrays: dict[str, Any] = {"kncldy": kn_arr}
-    for key, grid in sub_grids.items():
-        arr = lazy_da.block(grid.tolist())
-        if arr.chunks != sub_chunks:
-            arr = arr.rechunk(sub_chunks)
-        out_arrays[key] = arr
-    return out_arrays
-
-
 def _wrap_mcica_outputs(
     primary: Any,
     stitched: dict[str, Any],
@@ -687,9 +620,6 @@ def _run_mcica_op(
     use_thermo: bool,
     sub_attrs: Mapping[str, dict[str, str]],
 ) -> dict[str, Any]:
-    if is_dataset(primary):
-        raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
-
     n_sub = _normalize_nonneg_int(nx_loc, "nx_loc")
     resolved_mc = coerce_mcica_constants(mcica_constants)
     resolved_tc = coerce_constants(thermo_constants) if use_thermo else None
@@ -703,31 +633,28 @@ def _run_mcica_op(
             or resolved_mc.sigma_offset != def_mc.sigma_offset
         ):
             xcw_arr = tabulate_mcica_xcw(mcica_constants=resolved_mc)
-    is_da = is_dataarray(primary)
-    raw_shape = tuple(primary.shape)
-    if not raw_shape:
-        raise ValueError(f"{operator} requires at least 1D input")
-    primary_shape = tuple(int(s) for s in raw_shape)
-
-    vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
-        primary, primary_shape, is_da=is_da, vertical_dim=vertical_dim, axis=axis
+    primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev = (
+        _resolve_column_primary(
+            primary,
+            vertical_dim=vertical_dim,
+            axis=axis,
+            operator=operator,
+            min_nlev=1,
+        )
     )
     if is_da and subcolumn_dim in primary.dims:
         raise ValueError(
             f"{operator}: subcolumn_dim {subcolumn_dim!r} collides with input dims {primary.dims!r}"
         )
-    nlev = int(primary_shape[v_axis])
-    if nlev < 1:
-        raise ValueError(f"{operator} requires nlev >= 1, got {nlev}")
 
     aligned_full = [
-        (name, _align_column_full(primary, val, primary_shape, name), "float")
+        (name, _align_3d_input(primary, val, primary_shape, name), "float")
         for name, val in full_items
     ]
     aligned_sfc = [
         (
             "pglat",
-            _align_column_sfc(
+            _align_surface_input(
                 primary,
                 pglat,
                 is_da=is_da,
@@ -740,7 +667,7 @@ def _run_mcica_op(
         ),
         (
             "pglon",
-            _align_column_sfc(
+            _align_surface_input(
                 primary,
                 pglon,
                 is_da=is_da,
@@ -765,6 +692,7 @@ def _run_mcica_op(
 
     def _run_block(
         blk_full: Sequence[Any],
+        _blk_half: Sequence[Any],
         blk_sfc: Sequence[Any],
         blk_v_axis: int,
         blk_spatial: tuple[int, ...],
@@ -828,157 +756,49 @@ def _run_mcica_op(
             _restore_sub(raw_res["psnowcin_s"]),
         )
 
+    mcica_out_specs = (
+        ("kncldy", "sfc", "i32"),
+        ("pliqwcin_s", "sub", "float"),
+        ("picewcin_s", "sub", "float"),
+        ("psnowcin_s", "sub", "float"),
+    )
     if has_lazy:
-        stitched = _build_mcica_lazy_outputs(
+        stitched = _build_lazy_outputs(
             primary,
             v_axis,
             nlev,
-            n_sub,
             work_dtype,
             aligned_full,
+            (),
             aligned_sfc,
+            mcica_out_specs,
             _run_block,
+            subcolumn_count=n_sub,
         )
-    elif is_da and vdim is not None:
-        _, explicit_lead = parse_chunks_arg(chunks, vdim)
-        slab_ctx = resource_budget(resolved_budget) if resolved_budget is not None else nullcontext()
-        with slab_ctx:
-            lead_chunks = resolve_leading_slab_chunks(
-                primary,
-                exclude_dims=(vdim,),
-                vdim=vdim,
-                n_fields=len(aligned_full) + 3 * max(1, n_sub),
-                itemsize=work_dtype.itemsize,
-                vertical_streaming_supported=False,
-                explicit_chunks=explicit_lead,
-            )
-        selections = list(leading_chunk_selections(primary, vertical_dim=vdim, chunks=lead_chunks))
-        prim_dims = tuple(str(d) for d in primary.dims)
-        stitched_da: dict[str, np.ndarray] | None = None
-        for sel in selections:
-            if sel:
-                p_blk = primary.isel(sel)
-                blk_shape = tuple(int(s) for s in p_blk.shape)
-                blk_v_axis = p_blk.dims.index(vdim)
-                blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
-            else:
-                blk_v_axis = v_axis
-                blk_spatial = spatial_shape
-            blk_full_in = [
-                _extract_eager_column_item(
-                    val, sel, is_da=True, dims=prim_dims, vdim=vdim, v_axis=v_axis
-                )
-                for _, val, _ in aligned_full
-            ]
-            blk_sfc_in = [
-                _extract_eager_column_sfc(val, sel, is_da=True, spatial_dims=spatial_dims)
-                for _, val, _ in aligned_sfc
-            ]
-            kn_b, liq_b, ice_b, snw_b = _run_block(blk_full_in, blk_sfc_in, blk_v_axis, blk_spatial)
-            if len(selections) == 1:
-                stitched_da = {
-                    "kncldy": kn_b,
-                    "pliqwcin_s": liq_b,
-                    "picewcin_s": ice_b,
-                    "psnowcin_s": snw_b,
-                }
-                break
-            if stitched_da is None:
-                stitched_da = {
-                    "kncldy": np.empty(spatial_shape, dtype=np.int32),
-                    "pliqwcin_s": np.empty((n_sub, *primary_shape), dtype=work_dtype),
-                    "picewcin_s": np.empty((n_sub, *primary_shape), dtype=work_dtype),
-                    "psnowcin_s": np.empty((n_sub, *primary_shape), dtype=work_dtype),
-                }
-            sp_target = tuple(sel.get(d, slice(None)) for d in spatial_dims)
-            sub_target = (slice(None), *(sel.get(d, slice(None)) for d in prim_dims))
-            stitched_da["kncldy"][sp_target] = kn_b
-            stitched_da["pliqwcin_s"][sub_target] = liq_b
-            stitched_da["picewcin_s"][sub_target] = ice_b
-            stitched_da["psnowcin_s"][sub_target] = snw_b
-        assert stitched_da is not None
-        stitched = stitched_da
     else:
-        # Eager NumPy path: single-shot by default (Rust tiles columns across Rayon),
-        # slabbing along flattened ncol only for explicit integer chunks or strict memory caps.
-        ncol_total = 1
-        for dim_sz in spatial_shape:
-            ncol_total *= dim_sz
-        if ncol_total == 0:
-            eff_cols = 0
-        elif isinstance(chunks, int) and not isinstance(chunks, bool):
-            eff_cols = max(1, int(chunks))
-        else:
-            eff_cols = ncol_total
-            eff_budget = (
-                resolved_budget if resolved_budget is not None else get_active_resource_budget()
-            )
-            per_worker_budget = _resolve_per_worker_budget_bytes(eff_budget)
-            if per_worker_budget is not None:
-                bytes_per_col = max(
-                    1,
-                    nlev * work_dtype.itemsize * (len(aligned_full) + 3 * max(1, n_sub)),
-                )
-                if ncol_total * bytes_per_col > per_worker_budget:
-                    eff_cols = max(1, per_worker_budget // bytes_per_col)
-
-        if eff_cols >= ncol_total:
-            kn_b, liq_b, ice_b, snw_b = _run_block(
-                [_extract_eager_array(val) for _, val, _ in aligned_full],
-                [aligned_sfc[0][1], aligned_sfc[1][1]],
-                v_axis,
-                spatial_shape,
-            )
-            stitched = {
-                "kncldy": kn_b,
-                "pliqwcin_s": liq_b,
-                "picewcin_s": ice_b,
-                "psnowcin_s": snw_b,
-            }
-        else:
-            raw_full = [_extract_eager_array(val) for _, val, _ in aligned_full]
-            lat_all = _extract_sfc_flat(aligned_sfc[0][1], work_dtype, spatial_shape)
-            lon_all = _extract_sfc_flat(aligned_sfc[1][1], work_dtype, spatial_shape)
-            kn_out = np.empty(ncol_total, dtype=np.int32)
-            liq_out = np.empty((n_sub, nlev, ncol_total), dtype=work_dtype)
-            ice_out = np.empty((n_sub, nlev, ncol_total), dtype=work_dtype)
-            snw_out = np.empty((n_sub, nlev, ncol_total), dtype=work_dtype)
-
-            def _slice_spatial_cols(arr: np.ndarray, cs: int, ce: int) -> np.ndarray:
-                if len(spatial_shape) == 1:
-                    return arr[:, cs:ce] if v_axis == 0 else arr[cs:ce, :].T
-                moved = arr if v_axis == 0 else np.moveaxis(arr, v_axis, 0)
-                try:
-                    flat = moved.view()
-                    flat.shape = (nlev, ncol_total)
-                    return flat[:, cs:ce]
-                except AttributeError:
-                    idx = np.unravel_index(np.arange(cs, ce), spatial_shape)
-                    return moved[(slice(None),) + idx]
-
-            for cs in range(0, ncol_total, eff_cols):
-                ce = min(ncol_total, cs + eff_cols)
-                kn_b, liq_b, ice_b, snw_b = _run_block(
-                    [_slice_spatial_cols(arr, cs, ce) for arr in raw_full],
-                    [lat_all[cs:ce], lon_all[cs:ce]],
-                    0,
-                    (ce - cs,),
-                )
-                kn_out[cs:ce] = kn_b
-                liq_out[:, :, cs:ce] = liq_b
-                ice_out[:, :, cs:ce] = ice_b
-                snw_out[:, :, cs:ce] = snw_b
-
-            def _unflatten_sub(arr_3d: np.ndarray) -> np.ndarray:
-                reshaped = arr_3d.reshape((n_sub, nlev, *spatial_shape))
-                return reshaped if v_axis == 0 else np.moveaxis(reshaped, 1, 1 + v_axis)
-
-            stitched = {
-                "kncldy": kn_out.reshape(spatial_shape),
-                "pliqwcin_s": _unflatten_sub(liq_out),
-                "picewcin_s": _unflatten_sub(ice_out),
-                "psnowcin_s": _unflatten_sub(snw_out),
-            }
+        stitched = _run_eager_column_slabs(
+            primary,
+            is_da=is_da,
+            primary_shape=primary_shape,
+            full_shape=primary_shape,
+            vdim=vdim,
+            v_axis=v_axis,
+            nlev=nlev,
+            spatial_dims=spatial_dims,
+            spatial_shape=spatial_shape,
+            chunks=chunks,
+            n_fields=len(aligned_full) + 3 * max(1, n_sub),
+            itemsize=work_dtype.itemsize,
+            budget=resolved_budget,
+            num_threads=num_threads,
+            full_items=[val for _, val, _ in aligned_full],
+            half_items=(),
+            sfc_items=[val for _, val, _ in aligned_sfc],
+            run_block=_run_block,
+            output_specs=mcica_out_specs,
+            subcolumn_count=n_sub,
+            resolve_chunks_fn=resolve_leading_slab_chunks,
+        )
 
     if not is_da:
         return stitched
