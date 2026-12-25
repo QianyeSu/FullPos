@@ -609,3 +609,112 @@ def test_run_pointwise_slabbed_list_input_with_dataarray_template() -> None:
         chunks={"lat": 2},
     )
     np.testing.assert_allclose(got, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+
+def test_surface_to_column_op_honors_chunks_and_budget_on_numpy_and_dataarray() -> None:
+    import fullpos._vertical.hybrid_dynamics as hd_mod
+
+    nlev, ny, nx = 6, 12, 8
+    rng = np.random.default_rng(4092)
+    ak = np.sin(np.linspace(0.0, np.pi, nlev + 1, dtype=np.float64)) * 15000.0
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    ps_np = rng.uniform(95000.0, 102000.0, size=(ny, nx))
+    prel_np = rng.uniform(-1e-3, 1e-3, size=(ny, nx))
+    prem_np = rng.uniform(-1e-3, 1e-3, size=(ny, nx))
+    ps_da = xr.DataArray(ps_np, dims=("lat", "lon"))
+    prel_da = xr.DataArray(prel_np, dims=("lat", "lon"))
+    prem_da = xr.DataArray(prem_np, dims=("lat", "lon"))
+
+    # Validation parity on NumPy and DataArray
+    for bad in (-5, 0):
+        with pytest.raises(ValueError, match="positive"):
+            fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, chunks=bad)
+        with pytest.raises(ValueError, match="positive"):
+            fp.diagnose_gphpre_extended(ps_da, ak=ak, bk=bk, chunks=bad)
+    with pytest.raises(TypeError, match="DataArray"):
+        fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, chunks={"lat": 3})
+
+    orig_sfc = hd_mod._extract_eager_column_sfc
+
+    def count_gphpre_slabs(fn_call):
+        seen: list[tuple[int, ...]] = []
+
+        def spy(item, sel, *, is_da, spatial_dims):
+            out = orig_sfc(item, sel, is_da=is_da, spatial_dims=spatial_dims)
+            seen.append(np.asarray(out).shape)
+            return out
+
+        with patch.object(hd_mod, "_extract_eager_column_sfc", side_effect=spy):
+            res = fn_call()
+        return len(seen), res
+
+    # DataArray: integer chunks=3, dict chunks={"lat": 3}, chunks="auto" + tight resource_budget
+    n_da_mono, ref_da = count_gphpre_slabs(
+        lambda: fp.diagnose_gphpre_extended(ps_da, ak=ak, bk=bk, chunks=None)
+    )
+    n_da_int, got_da_int = count_gphpre_slabs(
+        lambda: fp.diagnose_gphpre_extended(ps_da, ak=ak, bk=bk, chunks=3)
+    )
+    n_da_dict, got_da_dict = count_gphpre_slabs(
+        lambda: fp.diagnose_gphpre_extended(ps_da, ak=ak, bk=bk, chunks={"lat": 3})
+    )
+    with fp.resource_budget(max_mem="1 KiB"):
+        n_da_auto, got_da_auto = count_gphpre_slabs(
+            lambda: fp.diagnose_gphpre_extended(ps_da, ak=ak, bk=bk, chunks="auto")
+        )
+    assert n_da_mono == 1
+    assert n_da_int == 4
+    assert n_da_dict == 4
+    assert n_da_auto > 1
+
+    # NumPy: axis=0 and axis=-1 with integer chunks=3, max_mem="1 KiB", and resource_budget
+    for ax in (0, -1):
+        n_np_mono, ref_np = count_gphpre_slabs(
+            lambda: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=ax, chunks=None)
+        )
+        n_np_int, got_np_int = count_gphpre_slabs(
+            lambda: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=ax, chunks=3)
+        )
+        n_np_mem, got_np_mem = count_gphpre_slabs(
+            lambda: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=ax, max_mem="1 KiB")
+        )
+        with fp.resource_budget(max_mem="1 KiB"):
+            n_np_ctx, got_np_ctx = count_gphpre_slabs(
+                lambda: fp.diagnose_gphpre_extended(ps_np, ak=ak, bk=bk, axis=ax, chunks="auto")
+            )
+        assert n_np_mono == 1
+        assert n_np_int == 4
+        assert n_np_mem > 1
+        assert n_np_ctx > 1
+        for k in ref_np:
+            np.testing.assert_allclose(got_np_int[k], ref_np[k], rtol=0.0, atol=0.0, equal_nan=True)
+            np.testing.assert_allclose(got_np_mem[k], ref_np[k], rtol=0.0, atol=0.0, equal_nan=True)
+            np.testing.assert_allclose(got_np_ctx[k], ref_np[k], rtol=0.0, atol=0.0, equal_nan=True)
+
+    for k in ref_da:
+        np.testing.assert_allclose(got_da_int[k], ref_da[k], rtol=0.0, atol=0.0, equal_nan=True)
+        np.testing.assert_allclose(got_da_dict[k], ref_da[k], rtol=0.0, atol=0.0, equal_nan=True)
+        np.testing.assert_allclose(got_da_auto[k], ref_da[k], rtol=0.0, atol=0.0, equal_nan=True)
+
+    # Extra sfc inputs (diagnose_gpgrxyb) on NumPy under tight resource_budget and integer chunks
+    xyb_calls: list[int] = []
+
+    def spy_xyb(item, sel, *, is_da, spatial_dims):
+        out = orig_sfc(item, sel, is_da=is_da, spatial_dims=spatial_dims)
+        xyb_calls.append(1)
+        return out
+
+    ref_xyb = fp.diagnose_gpgrxyb(ps_np, prel_np, prem_np, ak=ak, bk=bk, axis=0, chunks=None)
+    with patch.object(hd_mod, "_extract_eager_column_sfc", side_effect=spy_xyb):
+        got_xyb_int = fp.diagnose_gpgrxyb(ps_np, prel_np, prem_np, ak=ak, bk=bk, axis=0, chunks=3)
+    assert len(xyb_calls) == 12  # 4 slabs * 3 sfc inputs
+
+    xyb_calls.clear()
+    with fp.resource_budget(max_mem="1 KiB"):
+        with patch.object(hd_mod, "_extract_eager_column_sfc", side_effect=spy_xyb):
+            got_xyb_ctx = fp.diagnose_gpgrxyb(ps_np, prel_np, prem_np, ak=ak, bk=bk, axis=0)
+    assert len(xyb_calls) > 3
+
+    for k in ref_xyb:
+        np.testing.assert_allclose(got_xyb_int[k], ref_xyb[k], rtol=0.0, atol=0.0, equal_nan=True)
+        np.testing.assert_allclose(got_xyb_ctx[k], ref_xyb[k], rtol=0.0, atol=0.0, equal_nan=True)

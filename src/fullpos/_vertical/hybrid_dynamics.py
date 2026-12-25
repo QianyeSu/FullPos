@@ -11,10 +11,12 @@ import numpy as np
 
 from .._physics._column_batch import (
     _align_column_sfc, _apply_field_attrs, _dtype_from_kind,
-    _extract_sfc_flat, _raw_chunk_sizes, run_multi_field_column_op,
+    _extract_eager_column_sfc, _extract_sfc_flat, _plan_eager_leading_slabs,
+    _raw_chunk_sizes, run_multi_field_column_op,
 )
 from .._physics._dispatch import (
-    _extract_eager_array, _has_lazy_storage, _resolve_work_dtype, _to_lazy_block_array,
+    _extract_eager_array, _has_lazy_storage, _resolve_work_dtype,
+    _stitch_target_into, _to_lazy_block_array,
 )
 from .._resource_budget import ResourceBudget, resource_budget, scoped_threads
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
@@ -22,9 +24,7 @@ from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import normalize_surface_pressure_to_pa
 from ._hybrid import _resolve_hybrid_coeffs_from_context
-from ._stream_dispatch import (
-    leading_chunk_selections, parse_chunks_arg, resolve_leading_slab_chunks, slice_aligned,
-)
+from ._stream_dispatch import resolve_leading_slab_chunks
 from .constants import ThermodynamicConstantsLike, coerce_constants, format_history_with_constants
 
 if TYPE_CHECKING:
@@ -379,25 +379,24 @@ def _run_surface_to_column_op(
                 meta=np.empty((0,) * out_ndim, dtype=out_dt),
             )
     else:
-        selections: list[dict[str, slice]] = [{}]
-        if is_da:
-            _, explicit_lead = parse_chunks_arg(chunks, None)
-            with resource_budget(budget) if budget is not None else nullcontext():
-                lead_chunks = resolve_leading_slab_chunks(
-                    ps_norm,
-                    exclude_dims=(),
-                    vdim=None,
-                    n_fields=len(output_specs) * nlev,
-                    itemsize=work_dtype.itemsize,
-                    vertical_streaming_supported=False,
-                    explicit_chunks=explicit_lead,
-                )
-            selections = list(
-                leading_chunk_selections(ps_norm, vertical_dim=None, chunks=lead_chunks)
-            )
+        selections, _, eff_spatial_dims = _plan_eager_leading_slabs(
+            ps_norm,
+            is_da=is_da,
+            shape=spatial_shape,
+            vdim=None,
+            v_axis=None,
+            spatial_dims=spatial_dims,
+            chunks=chunks,
+            n_fields=len(output_specs) * nlev,
+            itemsize=work_dtype.itemsize,
+            budget=budget,
+            resolve_chunks_fn=resolve_leading_slab_chunks,
+        )
         for sel in selections:
             blk_in = [
-                slice_aligned(val, sel) if is_da and sel else _extract_eager_array(val)
+                _extract_eager_column_sfc(
+                    val, sel, is_da=is_da, spatial_dims=eff_spatial_dims
+                )
                 for _, val, _ in aligned_sfc
             ]
             out_tuple = _eval_block(blk_in)
@@ -405,21 +404,20 @@ def _run_surface_to_column_op(
             if len(selections) == 1:
                 stitched = out_blk
                 break
-            assert is_da
             if stitched is None:
                 stitched = {}
                 for key, kind in output_specs:
                     lev_len = nlev + 1 if kind == "half" else nlev
                     full_s = (*spatial_shape[:out_v_axis], lev_len, *spatial_shape[out_v_axis:])
                     stitched[key] = np.empty(full_s, dtype=out_blk[key].dtype)
+            out_dims_sel = (
+                *eff_spatial_dims[:out_v_axis],
+                "__v__",
+                *eff_spatial_dims[out_v_axis:],
+            )
+            target = tuple(sel.get(d, slice(None)) for d in out_dims_sel)
             for key, _ in output_specs:
-                out_dims_sel = (
-                    *spatial_dims[:out_v_axis],
-                    "__v__",
-                    *spatial_dims[out_v_axis:],
-                )
-                target = tuple(sel.get(d, slice(None)) for d in out_dims_sel)
-                stitched[key][target] = out_blk[key]
+                _stitch_target_into(stitched[key], out_blk[key], target)
             out_tuple = ()
             out_blk = {}
 

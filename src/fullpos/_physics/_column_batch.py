@@ -726,6 +726,90 @@ def _wrap_column_outputs(
     return _apply_field_attrs(wrapped, field_attrs, keep_attrs=keep_attrs)
 
 
+def _plan_eager_leading_slabs(
+    primary: Any,
+    *,
+    is_da: bool,
+    shape: tuple[Any, ...],
+    vdim: str | None,
+    v_axis: int | None,
+    spatial_dims: tuple[str, ...],
+    chunks: Any,
+    n_fields: int,
+    itemsize: int,
+    budget: ResourceBudget | None,
+    resolve_chunks_fn: Callable[..., Any] = resolve_leading_slab_chunks,
+) -> tuple[list[dict[str, slice]], tuple[str, ...], tuple[str, ...]]:
+    """Plan eager leading-spatial slabs for both DataArray and NumPy inputs."""
+    norm_chunks = (
+        None
+        if (isinstance(chunks, str) and chunks.strip().lower() == "auto")
+        else chunks
+    )
+    if is_da:
+        explicit_int, explicit_lead = parse_chunks_arg(norm_chunks, vdim)
+        if (
+            isinstance(norm_chunks, int)
+            and explicit_int is not None
+            and explicit_lead is None
+            and spatial_dims
+        ):
+            explicit_lead = {spatial_dims[0]: explicit_int}
+        plan_obj: Any = primary
+        plan_vdim = vdim
+        eff_dims = tuple(str(d) for d in primary.dims)
+        eff_spatial_dims = spatial_dims
+    else:
+        explicit_int, explicit_lead = parse_chunks_arg(norm_chunks, None)
+        if explicit_lead is not None:
+            raise TypeError("mapping chunks require an xarray.DataArray input")
+        v_name = "_v_"
+        plan_vdim = v_name if v_axis is not None else None
+        eff_dims = tuple(
+            v_name if (v_axis is not None and i == v_axis) else f"_sp_{i}"
+            for i in range(len(shape))
+        )
+        eff_spatial_dims = tuple(d for d in eff_dims if d != "_v_")
+        explicit_lead = (
+            {eff_spatial_dims[0]: explicit_int}
+            if (explicit_int is not None and eff_spatial_dims)
+            else None
+        )
+        plan_obj = (
+            type(
+                "_ColStub",
+                (),
+                {
+                    "dims": eff_dims,
+                    "sizes": dict(zip(eff_dims, shape)),
+                    "size": math.prod(int(s) for s in shape),
+                    "dtype": type("_DType", (), {"itemsize": itemsize})(),
+                },
+            )()
+            if eff_spatial_dims
+            else None
+        )
+
+    if plan_obj is None:
+        return [{}], eff_dims, eff_spatial_dims
+    exclude = (plan_vdim,) if plan_vdim is not None else ()
+    slab_ctx = resource_budget(budget) if budget is not None else nullcontext()
+    with slab_ctx:
+        lead_chunks = resolve_chunks_fn(
+            plan_obj,
+            exclude_dims=exclude,
+            vdim=plan_vdim,
+            n_fields=n_fields,
+            itemsize=itemsize,
+            vertical_streaming_supported=False,
+            explicit_chunks=explicit_lead,
+        )
+    selections = list(
+        leading_chunk_selections(plan_obj, vertical_dim=plan_vdim, chunks=lead_chunks)
+    )
+    return selections, eff_dims, eff_spatial_dims
+
+
 def run_multi_field_column_op(
     primary: Any,
     *,
@@ -930,20 +1014,21 @@ def run_multi_field_column_op(
             _run_block,
         )
     else:
-        selections: list[dict[str, slice]] = [{}]
-        if is_da and vdim is not None:
-            explicit_int, explicit_lead = parse_chunks_arg(chunks, vdim)
-            if (
-                isinstance(chunks, int)
-                and explicit_int is not None
-                and explicit_lead is None
-                and spatial_dims
-            ):
-                explicit_lead = {spatial_dims[0]: explicit_int}
-            plan_obj: Any = primary
-            plan_vdim = vdim
-            eff_prim_dims = tuple(str(d) for d in primary.dims)
-            eff_half_dims = (
+        selections, eff_prim_dims, eff_spatial_dims = _plan_eager_leading_slabs(
+            primary,
+            is_da=is_da,
+            shape=primary_shape,
+            vdim=vdim,
+            v_axis=v_axis,
+            spatial_dims=spatial_dims,
+            chunks=chunks,
+            n_fields=n_fields,
+            itemsize=work_dtype.itemsize,
+            budget=eff_budget,
+        )
+        plan_vdim = vdim if is_da else "_v_"
+        eff_half_dims = (
+            (
                 eff_prim_dims
                 if primary_is_half
                 else tuple(
@@ -951,53 +1036,9 @@ def run_multi_field_column_op(
                     for d in eff_prim_dims
                 )
             )
-            eff_spatial_dims = spatial_dims
-        else:
-            explicit_int, explicit_lead = parse_chunks_arg(chunks, None)
-            if explicit_lead is not None:
-                raise TypeError("mapping chunks require an xarray.DataArray input")
-            plan_vdim = "_v_"
-            eff_prim_dims = tuple(
-                plan_vdim if i == v_axis else f"_sp_{i}"
-                for i in range(len(primary_shape))
-            )
-            eff_half_dims = eff_prim_dims
-            eff_spatial_dims = tuple(d for d in eff_prim_dims if d != plan_vdim)
-            explicit_lead = (
-                {eff_spatial_dims[0]: explicit_int}
-                if (explicit_int is not None and eff_spatial_dims)
-                else None
-            )
-            plan_obj = (
-                type(
-                    "_ColStub",
-                    (),
-                    {
-                        "dims": eff_prim_dims,
-                        "sizes": dict(zip(eff_prim_dims, primary_shape)),
-                        "size": math.prod(int(s) for s in primary_shape),
-                        "dtype": work_dtype,
-                    },
-                )()
-                if eff_spatial_dims
-                else None
-            )
-
-        if plan_obj is not None:
-            slab_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
-            with slab_ctx:
-                lead_chunks = resolve_leading_slab_chunks(
-                    plan_obj,
-                    exclude_dims=(plan_vdim,),
-                    vdim=plan_vdim,
-                    n_fields=n_fields,
-                    itemsize=work_dtype.itemsize,
-                    vertical_streaming_supported=False,
-                    explicit_chunks=explicit_lead,
-                )
-            selections = list(
-                leading_chunk_selections(plan_obj, vertical_dim=plan_vdim, chunks=lead_chunks)
-            )
+            if is_da
+            else eff_prim_dims
+        )
 
         half_vdim_for_slice = ph_vdim_resolved or (
             f"{vdim}_half" if vdim is not None else plan_vdim
