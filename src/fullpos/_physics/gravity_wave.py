@@ -11,7 +11,7 @@ import numpy as np
 from .._resource_budget import ResourceBudget
 from .._vertical._stream_dispatch import detect_vertical_dim
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..native import load_native_fn
 from ._column_batch import _normalize_nonneg_opt_int, run_multi_field_column_op
 from ._dispatch import _extract_eager_array
@@ -31,6 +31,14 @@ GwdLevelsLike = Union["GwdLevels", Mapping[str, Any], None]
 
 SPECTRAL_BINS_OPERATIONAL: int = 32
 SPECTRAL_BINS_SIMPLIFIED: int = 20
+_HALF_DIM_CANDIDATES: tuple[str, ...] = (
+    "half_level",
+    "level_half",
+    "p_half",
+    "p_h",
+    "ilev",
+    "ph_lev",
+)
 
 __all__ = [
     "SPECTRAL_BINS_OPERATIONAL",
@@ -433,21 +441,212 @@ def diagnose_sso_profile(
     )
 
 
-def _resolve_full_primary_from_half(
-    p_h: Any, p: Any, *, vertical_dim: str | None, half_level_dim: str | None
+def _is_nan_dim_len(val: Any) -> bool:
+    return isinstance(val, float) and math.isnan(val)
+
+
+def _validate_half_level_len(p_h: Any, h_vdim: str, full_len: Any) -> None:
+    ph_len = p_h.sizes[h_vdim]
+    if _is_nan_dim_len(full_len) or _is_nan_dim_len(ph_len):
+        return
+    if int(ph_len) != int(full_len) + 1:
+        raise ValueError(
+            f"p_h half-level length {int(ph_len)} must equal p vertical length + 1 ({int(full_len) + 1})"
+        )
+
+
+def _resolve_half_vdim(
+    p_h: Any,
+    half_level_dim: str | None,
+    *,
+    p_shape: tuple[Any, ...],
+    v_axis: int | None,
+) -> str:
+    """Resolve the half-level vertical dimension name on ``p_h``."""
+    if half_level_dim is not None:
+        if half_level_dim not in p_h.dims:
+            raise ValueError(
+                f"half_level_dim {half_level_dim!r} not found in p_h dims {p_h.dims!r}"
+            )
+        return half_level_dim
+    cand = next((str(d) for d in _HALF_DIM_CANDIDATES if d in p_h.dims), None)
+    if cand is not None:
+        return cand
+    try:
+        return detect_vertical_dim(
+            p_h, None, allow_height_dims=True, allow_single_dim=True
+        )
+    except ValueError as exc:
+        if (
+            p_h.ndim == len(p_shape)
+            and v_axis is not None
+            and not _is_nan_dim_len(p_shape[v_axis])
+            and not _is_nan_dim_len(p_h.sizes[p_h.dims[v_axis]])
+            and int(p_h.sizes[p_h.dims[v_axis]]) == int(p_shape[v_axis]) + 1
+        ):
+            return str(p_h.dims[v_axis])
+        raise ValueError(
+            f"could not infer half_level_dim from p_h dims {p_h.dims!r}"
+        ) from exc
+
+
+def _broadcast_1d_half_to_full(
+    p_h: Any,
+    p_da: Any,
+    *,
+    h_vdim: str,
+    full_vdim: str,
+    v_axis: int,
 ) -> Any:
+    """Broadcast a 1D half-level ``DataArray`` across the spatial dimensions of ``p_da``."""
+    xr_mod = import_xarray()
+    drop_coords = [k for k, v in p_h.coords.items() if h_vdim not in v.dims]
+    p_h_clean = p_h.drop_vars(drop_coords) if drop_coords else p_h
+    spatial_tmpl = p_da.isel({full_vdim: 0}, drop=True)
+    _, bcast = xr_mod.broadcast(spatial_tmpl, p_h_clean)
+    target_h_dims = tuple(h_vdim if i == v_axis else str(d) for i, d in enumerate(p_da.dims))
+    return bcast.transpose(*target_h_dims)
+
+
+def _resolve_full_primary_from_half(
+    p_h: Any,
+    p: Any,
+    *,
+    vertical_dim: str | None,
+    half_level_dim: str | None,
+    axis: int,
+) -> tuple[Any, str | None, Any, str | None, int]:
     if is_dataset(p_h) or is_dataset(p):
         raise TypeError("diagnose_sso_drag expects an array or xarray.DataArray, not Dataset")
-    if is_dataarray(p) or not is_dataarray(p_h):
-        return p
+    if not is_dataarray(p_h):
+        return p, vertical_dim, p_h, half_level_dim, axis
+    if is_dataarray(p):
+        h_vdim = _resolve_half_vdim(
+            p_h, half_level_dim, p_shape=tuple(p.shape), v_axis=None
+        )
+        if p_h.ndim == 1 and p.ndim > 1:
+            p_vdim = detect_vertical_dim(
+                p, vertical_dim, allow_height_dims=True, allow_single_dim=True
+            )
+            p_spatial_dims = {str(d) for d in p.dims if str(d) != p_vdim}
+            if h_vdim in p_spatial_dims:
+                raise ValueError(
+                    f"half_level_dim {h_vdim!r} collides with p spatial dims {p.dims!r}"
+                )
+            p_v_axis = p.dims.index(p_vdim)
+            _validate_half_level_len(p_h, h_vdim, p.sizes[p_vdim])
+            return (
+                p,
+                p_vdim,
+                _broadcast_1d_half_to_full(
+                    p_h, p, h_vdim=h_vdim, full_vdim=p_vdim, v_axis=p_v_axis
+                ),
+                h_vdim,
+                axis,
+            )
+        return p, vertical_dim, p_h, h_vdim, axis
+
     xr_mod = import_xarray()
-    h_vdim = detect_vertical_dim(
-        p_h, half_level_dim, allow_height_dims=True, allow_single_dim=True
+    p_obj = p if is_dask_array(p) else _extract_eager_array(p)
+    p_shape = tuple(p_obj.shape)
+    if not p_shape:
+        raise ValueError("diagnose_sso_drag requires at least 1D input")
+    if isinstance(axis, bool) or not isinstance(axis, (int, np.integer)):
+        raise TypeError(f"axis must be an integer, got {type(axis).__name__!r}")
+    axis_i = int(axis)
+    v_axis = axis_i + len(p_shape) if axis_i < 0 else axis_i
+    if not (0 <= v_axis < len(p_shape)):
+        raise ValueError(f"axis {axis_i} is out of bounds for array of dimension {len(p_shape)}")
+
+    h_vdim = _resolve_half_vdim(p_h, half_level_dim, p_shape=p_shape, v_axis=v_axis)
+
+    if p_h.ndim == len(p_shape):
+        ph_axis = p_h.dims.index(h_vdim)
+        _validate_half_level_len(p_h, h_vdim, p_shape[ph_axis])
+        for ax, (ph_len, p_len) in enumerate(zip(p_h.shape, p_shape)):
+            if ax == ph_axis:
+                continue
+            if (
+                not _is_nan_dim_len(p_len)
+                and not _is_nan_dim_len(ph_len)
+                and int(ph_len) != int(p_len)
+            ):
+                raise ValueError(
+                    f"p shape {p_shape!r} does not match p_h spatial shape {tuple(p_h.shape)!r} on axis {ax}"
+                )
+        has_unknown_spatial = is_dask_array(p_obj) and any(
+            ax != ph_axis and _is_nan_dim_len(s) for ax, s in enumerate(p_shape)
+        )
+        if has_unknown_spatial or (is_dask_array(p_obj) and _is_nan_dim_len(p_shape[ph_axis])):
+            raw_ph = p_h.data if is_dask_array(p_h.data) else _extract_eager_array(p_h)
+            return p_obj, vertical_dim, raw_ph, half_level_dim, ph_axis
+        ph_spatial_dims = {str(d) for d in p_h.dims if str(d) != h_vdim}
+        if vertical_dim is not None:
+            if vertical_dim in ph_spatial_dims:
+                raise ValueError(
+                    f"vertical_dim {vertical_dim!r} collides with p_h spatial dims {p_h.dims!r}"
+                )
+            full_vdim = vertical_dim
+        else:
+            used_dims = ph_spatial_dims | {h_vdim}
+            full_vdim = next(
+                (cand for cand in ("level", "full_level") if cand not in used_dims),
+                "",
+            )
+            if not full_vdim:
+                idx = 0
+                while f"full_level_{idx}" in used_dims:
+                    idx += 1
+                full_vdim = f"full_level_{idx}"
+        full_dims = tuple(full_vdim if str(d) == h_vdim else str(d) for d in p_h.dims)
+        full_dim_set = set(full_dims)
+        coords = {
+            str(k): v
+            for k, v in p_h.coords.items()
+            if h_vdim not in v.dims and not (str(k) in full_dim_set and str(k) not in v.dims)
+        }
+        return xr_mod.DataArray(p_obj, dims=full_dims, coords=coords), full_vdim, p_h, h_vdim, axis
+
+    if p_h.ndim == 1 and len(p_shape) > 1:
+        _validate_half_level_len(p_h, h_vdim, p_shape[v_axis])
+        if is_dask_array(p_obj) and any(
+            ax != v_axis and _is_nan_dim_len(s) for ax, s in enumerate(p_shape)
+        ):
+            raise ValueError(
+                "cannot broadcast 1D DataArray p_h to Dask array p with unknown (NaN) spatial chunk sizes; call compute_chunk_sizes() first or pass matching-ndim p_h"
+            )
+        full_vdim = (
+            vertical_dim
+            if vertical_dim is not None
+            else ("level" if h_vdim != "level" else "full_level")
+        )
+        forbidden = {full_vdim, h_vdim}
+        sp_dims: list[str] = []
+        idx = 0
+        while len(sp_dims) < len(p_shape) - 1:
+            cand = f"dim_{idx}"
+            idx += 1
+            if cand not in forbidden:
+                sp_dims.append(cand)
+        sp_iter = iter(sp_dims)
+        full_dims = tuple(
+            full_vdim if i == v_axis else next(sp_iter) for i in range(len(p_shape))
+        )
+        full_dim_set = set(full_dims)
+        coords = {
+            str(k): v
+            for k, v in p_h.coords.items()
+            if h_vdim not in v.dims and not (str(k) in full_dim_set and str(k) not in v.dims)
+        }
+        p_da = xr_mod.DataArray(p_obj, dims=full_dims, coords=coords)
+        eff_p_h = _broadcast_1d_half_to_full(
+            p_h, p_da, h_vdim=h_vdim, full_vdim=full_vdim, v_axis=v_axis
+        )
+        return p_da, full_vdim, eff_p_h, h_vdim, axis
+
+    raise ValueError(
+        f"p_h ndim ({p_h.ndim}) must match p ndim ({len(p_shape)}) or be 1D"
     )
-    full_vdim = vertical_dim or "level"
-    full_dims = tuple(full_vdim if str(d) == h_vdim else str(d) for d in p_h.dims)
-    coords = {k: v for k, v in p_h.coords.items() if h_vdim not in v.dims}
-    return xr_mod.DataArray(p, dims=full_dims, coords=coords)
 
 
 def diagnose_sso_drag(
@@ -474,8 +673,8 @@ def diagnose_sso_drag(
     budget: ResourceBudget | None = None,
 ) -> dict[str, Any]:
     """Diagnose CY49R1 ``GWDRAG`` subgrid-scale orographic gravity-wave drag and blocking."""
-    primary_full = _resolve_full_primary_from_half(
-        p_h, p, vertical_dim=vertical_dim, half_level_dim=half_level_dim
+    primary_full, eff_vdim, eff_p_h, eff_h_vdim, eff_axis = _resolve_full_primary_from_half(
+        p_h, p, vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis
     )
     resolved_constants = coerce_constants(constants)
     resolved_gwd = coerce_gravity_wave_constants(gwd_constants)
@@ -491,7 +690,7 @@ def diagnose_sso_drag(
             ("u", u, "float"),
             ("v", v, "float"),
         ],
-        half_items=[("p_h", p_h, "float")],
+        half_items=[("p_h", eff_p_h, "float")],
         sfc_items=[
             ("phstd", phstd, "float"),
             ("pgamma", pgamma, "float"),
@@ -523,9 +722,9 @@ def diagnose_sso_drag(
             ("kcrit", "sfc", "u32"),
             ("ldgwd", "sfc", "bool"),
         ],
-        vertical_dim=vertical_dim,
-        half_level_dim=half_level_dim,
-        axis=axis,
+        vertical_dim=eff_vdim,
+        half_level_dim=eff_h_vdim,
+        axis=eff_axis,
         chunks=chunks,
         n_fields=10,
         operator="diagnose_sso_drag",
