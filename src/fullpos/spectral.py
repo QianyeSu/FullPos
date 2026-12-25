@@ -38,7 +38,8 @@ from ._grid_utils import (
 from ._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
-    get_active_resource_budget,
+    can_monolithic_auto_slab,
+    has_explicit_slab_override,
     probe_hardware_snapshot,
     resolve_slab_chunk_size,
     scoped_threads,
@@ -324,35 +325,7 @@ def _slice_batch_contiguous(
     return slab.reshape((stop - start, math.prod(tail_shape))) if flatten_tail else slab
 
 
-_EXPLICIT_SLAB_BUDGET_ATTRS = (
-    "max_mem",
-    "slab_target_bytes",
-    "slab_min_chunk_bytes",
-    "slab_budget_fraction",
-    "slab_min_levels",
-    "slab_max_levels",
-    "storage_chunk_levels",
-    "policy",
-)
-_EXPLICIT_SLAB_ENV_VARS = (
-    "FULLPOS_MAX_MEM_BYTES",
-    "FULLPOS_MIN_CHUNK_BYTES",
-    "FULLPOS_SLAB_TARGET_BYTES",
-    "FULLPOS_SLAB_LEVELS",
-)
-
-
-def _has_explicit_slab_override() -> bool:
-    budget = get_active_resource_budget()
-    if budget is not None and any(
-        getattr(budget, attr, None) is not None for attr in _EXPLICIT_SLAB_BUDGET_ATTRS
-    ):
-        return True
-    return any(bool(os.environ.get(var, "").strip()) for var in _EXPLICIT_SLAB_ENV_VARS)
-
-
-def _is_work_contiguous(*arrays: np.ndarray, work_dtype: np.dtype[Any]) -> bool:
-    return all(arr.flags.c_contiguous and arr.dtype == work_dtype for arr in arrays)
+_has_explicit_slab_override = has_explicit_slab_override
 
 
 def _can_monolithic_auto_slab(
@@ -365,32 +338,21 @@ def _can_monolithic_auto_slab(
     inputs_contiguous: bool | None = None,
     est_input_bytes: int | None = None,
 ) -> bool:
-    """Return True when ``chunk_size='auto'`` can safely dispatch monolithically in RAM."""
-    if not (isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"):
-        return False
-    if nfield <= 1:
-        return True
-    if arrays:
-        if work_dtype is None or not _is_work_contiguous(*arrays, work_dtype=work_dtype):
-            return False
-    elif not inputs_contiguous:
-        return False
-    if _has_explicit_slab_override():
-        return False
-    hw = probe_hardware_snapshot(None)
-    avail = hw.per_worker_available_bytes
-    if avail is not None:
-        if avail <= 0:
-            return False
-        raw_bytes = (
-            sum(int(arr.nbytes) for arr in arrays)
-            if arrays
-            else max(0, int(est_input_bytes or 0))
-        )
-        est_bytes = raw_bytes * max(1, int(work_mult)) + max(0, int(extra_bytes))
-        if est_bytes > int(avail * 0.5):
-            return False
-    return True
+    return can_monolithic_auto_slab(
+        *arrays,
+        nfield=nfield,
+        work_dtype=work_dtype,
+        chunk_size=chunk_size,
+        work_mult=work_mult,
+        extra_bytes=extra_bytes,
+        inputs_contiguous=inputs_contiguous,
+        est_input_bytes=est_input_bytes,
+        probe_hw=probe_hardware_snapshot,
+    )
+
+
+def _is_work_contiguous(*arrays: np.ndarray, work_dtype: np.dtype[Any]) -> bool:
+    return all(arr.flags.c_contiguous and arr.dtype == work_dtype for arr in arrays)
 
 
 def _run_slabbed_batch(

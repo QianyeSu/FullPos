@@ -27,7 +27,7 @@ from ._grid_utils import _chunk_slices
 from ._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
-    get_active_resource_budget,
+    can_monolithic_auto_slab,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -263,6 +263,16 @@ def _run_ezone_slabbed(
             return np.asarray(kernel_fn(arr), dtype=work_dtype)
 
     op_ny, op_nx = op_shape_2d
+    if can_monolithic_auto_slab(
+        arr,
+        nfield=nfield,
+        work_dtype=work_dtype,
+        chunk_size=chunk_size,
+        work_mult=3,
+    ):
+        with scoped_threads(num_threads):
+            return np.asarray(kernel_fn(arr), dtype=work_dtype)
+
     op_profile = _ezone_operator_cost_profile(op_ny, op_nx, work_dtype.itemsize, name=op_name)
     eff_chunk_size = resolve_slab_chunk_size(
         nfield,
@@ -272,21 +282,6 @@ def _run_ezone_slabbed(
         chunk_size=chunk_size,
         operator=op_profile,
     )
-    is_auto = isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"
-    budget = get_active_resource_budget()
-    has_override = (
-        budget is not None
-        and any(
-            getattr(budget, attr, None) is not None
-            for attr in ("max_mem", "slab_target_bytes", "slab_max_levels", "policy")
-        )
-    ) or any(
-        bool(os.environ.get(var, "").strip())
-        for var in ("FULLPOS_MAX_MEM_BYTES", "FULLPOS_SLAB_TARGET_BYTES", "FULLPOS_SLAB_LEVELS")
-    )
-    if arr.flags.c_contiguous and arr.dtype == work_dtype and is_auto and not has_override:
-        with scoped_threads(num_threads):
-            return np.asarray(kernel_fn(arr), dtype=work_dtype)
     slices = list(_chunk_slices(nfield, eff_chunk_size))
     if len(slices) == 1:
         with scoped_threads(num_threads):

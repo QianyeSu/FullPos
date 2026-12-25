@@ -781,30 +781,6 @@ def _resolve_col_batch_size(
     if explicit_batch is not None:
         return min(eff_ncol, max(1, int(explicit_batch)))
     budget = get_active_resource_budget()
-    eff_policy: PlannerPolicy | None = None
-    if budget is None or budget.slab_max_levels is None:
-        base_policy = (budget.policy if budget is not None and budget.policy is not None else _DEFAULT_PLANNER_POLICY)
-        eff_policy = PlannerPolicy(
-            node_headroom_ratio=base_policy.node_headroom_ratio,
-            auto_budget_ratio=base_policy.auto_budget_ratio,
-            high_watermark_ratio=base_policy.high_watermark_ratio,
-            spike_multiplier=base_policy.spike_multiplier,
-            spike_budget_ratio=base_policy.spike_budget_ratio,
-            batch_coalesce_ratio=base_policy.batch_coalesce_ratio,
-            vertical_grow_ratio=base_policy.vertical_grow_ratio,
-            low_ram_ceiling_bytes=base_policy.low_ram_ceiling_bytes,
-            ultra_low_ram_ceiling_bytes=base_policy.ultra_low_ram_ceiling_bytes,
-            worker_min_budget_bytes=base_policy.worker_min_budget_bytes,
-            knee_cap_bytes=base_policy.knee_cap_bytes,
-            knee_cap_per_cpu_bytes=base_policy.knee_cap_per_cpu_bytes,
-            knee_cap_min_bytes=base_policy.knee_cap_min_bytes,
-            knee_cap_max_bytes=base_policy.knee_cap_max_bytes,
-            slab_min_chunk_bytes=base_policy.slab_min_chunk_bytes,
-            slab_target_bytes=base_policy.slab_target_bytes,
-            slab_budget_fraction=base_policy.slab_budget_fraction,
-            slab_min_levels=1,
-            slab_max_levels=max(64, eff_ncol),
-        )
     op = OperatorCostProfile(
         name=name,
         scratch_bytes_per_unit=max(1, int(nlev)) * max(1, int(scratch_per_col_level)) * max(1, int(n_fields)),
@@ -824,7 +800,7 @@ def _resolve_col_batch_size(
             operator=op,
             chunk_size="auto",
             budget=budget,
-            policy=eff_policy,
+            policy=None,
         )
     )
 

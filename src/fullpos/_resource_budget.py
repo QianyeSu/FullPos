@@ -1173,6 +1173,18 @@ def plan_dynamic_batch_size(
     )
     env_target_bytes = _read_env_memory_bytes("FULLPOS_SLAB_TARGET_BYTES")
     env_fixed_levels = _read_env_positive_int("FULLPOS_SLAB_LEVELS")
+    is_point_axis = operator is not None and operator.batch_axis_kind == "point"
+    explicit_max_levels = (
+        (
+            explicit_policy is not None
+            and explicit_policy.slab_max_levels != _DEFAULT_PLANNER_POLICY.slab_max_levels
+        )
+        or (eff_budget is not None and eff_budget.slab_max_levels is not None)
+        or (
+            budget_policy is not None
+            and budget_policy.slab_max_levels != _DEFAULT_PLANNER_POLICY.slab_max_levels
+        )
+    )
     has_explicit_budget_or_env = (
         explicit_policy is not None
         or budget_policy is not None
@@ -1190,7 +1202,7 @@ def plan_dynamic_batch_size(
         )
         or env_min_chunk_bytes is not None
         or env_target_bytes is not None
-        or env_fixed_levels is not None
+        or (env_fixed_levels is not None and not is_point_axis)
     )
     if (
         not has_explicit_budget_or_env
@@ -1208,7 +1220,14 @@ def plan_dynamic_batch_size(
             return eff_nlev
 
     eff_min_levels = int(_resolve_slab_knob("slab_min_levels", explicit_policy, eff_budget, None))
-    eff_max_levels = int(_resolve_slab_knob("slab_max_levels", explicit_policy, eff_budget, None))
+    if is_point_axis and not explicit_max_levels:
+        eff_max_levels = max(
+            eff_nlev,
+            eff_min_levels,
+            operator.optimal_max_batch if operator is not None else eff_nlev,
+        )
+    else:
+        eff_max_levels = int(_resolve_slab_knob("slab_max_levels", explicit_policy, eff_budget, None))
     if eff_max_levels < eff_min_levels:
         raise ValueError(
             f"slab_max_levels ({eff_max_levels}) must be >= slab_min_levels ({eff_min_levels})"
@@ -1267,7 +1286,7 @@ def plan_dynamic_batch_size(
         eff_budget.slab_min_levels is not None or eff_budget.slab_max_levels is not None
     )
     if explicit_policy is None and not has_budget_levels and budget_policy is None:
-        if env_fixed_levels is not None:
+        if env_fixed_levels is not None and not is_point_axis:
             return max(1, min(eff_nlev, env_fixed_levels))
 
     if operator is not None:
@@ -1401,6 +1420,87 @@ def resolve_slab_chunk_size(
     return max(1, min(eff_nlev, clamped))
 
 
+_EXPLICIT_SLAB_BUDGET_ATTRS: tuple[str, ...] = (
+    "max_mem",
+    "slab_target_bytes",
+    "slab_min_chunk_bytes",
+    "slab_budget_fraction",
+    "slab_min_levels",
+    "slab_max_levels",
+    "storage_chunk_levels",
+    "policy",
+)
+_EXPLICIT_SLAB_ENV_VARS: tuple[str, ...] = (
+    "FULLPOS_MAX_MEM_BYTES",
+    "FULLPOS_MIN_CHUNK_BYTES",
+    "FULLPOS_SLAB_TARGET_BYTES",
+    "FULLPOS_SLAB_LEVELS",
+)
+
+
+def has_explicit_slab_override(
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+) -> bool:
+    """Return True if an explicit/active budget, non-default policy, or slab env var is set."""
+    eff_policy = coerce_planner_policy(policy)
+    if eff_policy is not None and any(
+        getattr(eff_policy, f.name) != getattr(_DEFAULT_PLANNER_POLICY, f.name)
+        for f in fields(PlannerPolicy)
+    ):
+        return True
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    if eff_budget is not None and any(
+        getattr(eff_budget, attr, None) is not None for attr in _EXPLICIT_SLAB_BUDGET_ATTRS
+    ):
+        return True
+    return any(bool(os.environ.get(var, "").strip()) for var in _EXPLICIT_SLAB_ENV_VARS)
+
+
+def can_monolithic_auto_slab(
+    *arrays: Any,
+    nfield: int,
+    work_dtype: Any = None,
+    chunk_size: int | Literal["auto"] | None,
+    work_mult: int = 3,
+    extra_bytes: int = 0,
+    inputs_contiguous: bool | None = None,
+    est_input_bytes: int | None = None,
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    probe_hw: Any = None,
+) -> bool:
+    """Return True when ``chunk_size='auto'`` can safely dispatch monolithically in RAM."""
+    if not (isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"):
+        return False
+    if nfield <= 1:
+        return True
+    if arrays:
+        if work_dtype is None or not all(
+            arr.flags.c_contiguous and arr.dtype == work_dtype for arr in arrays
+        ):
+            return False
+    elif not inputs_contiguous:
+        return False
+    if has_explicit_slab_override(budget=budget, policy=policy):
+        return False
+    hw_probe = probe_hardware_snapshot if probe_hw is None else probe_hw
+    hw = hw_probe(budget)
+    avail = hw.per_worker_available_bytes
+    if avail is not None:
+        if avail <= 0:
+            return False
+        raw_bytes = (
+            sum(int(arr.nbytes) for arr in arrays)
+            if arrays
+            else max(0, int(est_input_bytes or 0))
+        )
+        est_bytes = raw_bytes * max(1, int(work_mult)) + max(0, int(extra_bytes))
+        if est_bytes > int(avail * 0.5):
+            return False
+    return True
+
+
 __all__ = [
     "DataFootprint",
     "HardwareSnapshot",
@@ -1409,8 +1509,10 @@ __all__ = [
     "ResourceBudget",
     "active_num_threads",
     "active_rayon_threads",
+    "can_monolithic_auto_slab",
     "coerce_planner_policy",
     "get_active_resource_budget",
+    "has_explicit_slab_override",
     "plan_dynamic_batch_size",
     "probe_hardware_snapshot",
     "resolve_budget_value",

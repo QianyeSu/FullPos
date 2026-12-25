@@ -23,7 +23,9 @@ from .._grid_utils import (
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
+    can_monolithic_auto_slab,
     get_active_resource_budget,
+    has_explicit_slab_override,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -96,27 +98,7 @@ def _ensure_contiguous_typed(arr: np.ndarray) -> tuple[np.ndarray, np.dtype]:
 ChunkSizeSpec = int | Literal["auto"] | None
 
 
-def _has_explicit_horiz_budget_override() -> bool:
-    budget = get_active_resource_budget()
-    if budget is not None and any(
-        getattr(budget, attr, None) is not None
-        for attr in (
-            "max_mem",
-            "slab_target_bytes",
-            "slab_max_levels",
-            "slab_budget_fraction",
-            "policy",
-        )
-    ):
-        return True
-    return any(
-        bool(os.environ.get(var, "").strip())
-        for var in (
-            "FULLPOS_MAX_MEM_BYTES",
-            "FULLPOS_SLAB_TARGET_BYTES",
-            "FULLPOS_SLAB_LEVELS",
-        )
-    )
+_has_explicit_horiz_budget_override = has_explicit_slab_override
 
 
 def _build_horiz_operator_profile(
@@ -177,7 +159,19 @@ def _resolve_horiz_slab_size(
     if validated is not None:
         return max(1, min(eff_n, validated))
 
-    if rust_self_chunked and inputs_contiguous and not _has_explicit_horiz_budget_override():
+    if rust_self_chunked and can_monolithic_auto_slab(
+        nfield=eff_n,
+        chunk_size=chunk_size,
+        work_mult=max(1, int(scratch_multiplier)),
+        extra_bytes=max(0, int(fixed_table_bytes or 0)),
+        inputs_contiguous=inputs_contiguous,
+        est_input_bytes=(
+            eff_n
+            * max(1, int(n_src), int(n_tgt))
+            * max(1, int(itemsize))
+            * max(1, int(n_active_fields))
+        ),
+    ):
         return eff_n
 
     op_profile = _build_horiz_operator_profile(
