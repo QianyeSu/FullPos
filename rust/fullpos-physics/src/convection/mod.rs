@@ -175,7 +175,7 @@ define_convection_constants!(
         cuascn_cldmax: 5.0e-3,
         /// `CUASCN` frozen precipitation fall-speed fraction `Z_CWIFRAC` \[1\] (`0.5`).
         cuascn_cwifrac: 0.5,
-        /// `CUASCN` Bergeron-Findeisen autoconversion factor `Z_CPRC2` [K-1/2] (`0.5`).
+        /// `CUASCN` Bergeron-Findeisen autoconversion factor `Z_CPRC2` \[K-1/2\] (`0.5`).
         cuascn_cprc2: 0.5,
         /// `CUASCN` / `CUDDRAFN` convective virtual mass drag coefficient `Z_CWDRAG` \[1\] (`(3/8)*0.506/0.2`).
         cuascn_cwdrag: (3.0 / 8.0) * 0.506 / 0.2,
@@ -663,14 +663,14 @@ impl ResolvedConvectionConstants {
         })
     }
 
-    /// Resolve the linearized mixed-phase critical temperature `RLPTRC` [K] for `t_ref`.
+    /// Resolve the linearized mixed-phase critical temperature `RLPTRC` \[K\] for `t_ref`.
     #[inline(always)]
     pub fn resolved_rlptrc(&self, t_ref: f64) -> f64 {
         resolved_rlptrc_with(t_ref, CustomConvection(*self))
     }
 }
 
-/// Resolve the linearized mixed-phase critical temperature `RLPTRC` [K] from
+/// Resolve the linearized mixed-phase critical temperature `RLPTRC` \[K\] from
 /// `t_ref` and a [`ConvectionConstSource`] without losing the default fast path.
 #[inline(always)]
 pub(crate) fn resolved_rlptrc_with<K: ConvectionConstSource>(t_ref: f64, cc: K) -> f64 {

@@ -360,6 +360,10 @@ class WindGustConfig(_ConfigMixin):
             raise ValueError(
                 f"WindGustConfig.shear_low_pressure_pa ({self.shear_low_pressure_pa}) must be > shear_high_pressure_pa ({self.shear_high_pressure_pa})"
             )
+        if self.stable_cap < 1.0:
+            raise ValueError(
+                f"WindGustConfig.stable_cap must be >= 1.0, got {self.stable_cap}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,9 +382,9 @@ class PpThpwConfig(_ConfigMixin):
             raise ValueError(f"PpThpwConfig.zepsrh must be finite and in [0, 1], got {self.zepsrh}")
         _check_pos(self.ztmin, "PpThpwConfig.ztmin")
         _check_pos(self.ztmax, "PpThpwConfig.ztmax")
-        if self.ztmax < self.ztmin:
+        if self.ztmax <= self.ztmin:
             raise ValueError(
-                f"PpThpwConfig.ztmax ({self.ztmax}) must be >= ztmin ({self.ztmin})"
+                f"PpThpwConfig.ztmax ({self.ztmax}) must be > ztmin ({self.ztmin})"
             )
 
 

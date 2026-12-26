@@ -1521,7 +1521,11 @@ pub(crate) fn ppt_extrap_alpha_with_config(
     let zusdfi = 1.0 / (zfi2500 - zfi2000);
     let zalpc = -RDTDZ1 * rd / rg;
     let zxxx = rd * ((porog - zfi2000) * zusdfi).clamp(0.0, 1.0);
-    (zalpc + zxxx * (ztxx - pt0).min(0.0) / porog.max(zfi2000)).max(0.0)
+    if zxxx > 0.0 {
+        (zalpc + zxxx * (ztxx - pt0).min(0.0) / porog.max(zfi2000)).max(0.0)
+    } else {
+        zalpc.max(0.0)
+    }
 }
 
 /// `PPT` below-surface lapse-rate coefficient `zalpha` (`ppt.F90:292-301`).
@@ -5825,5 +5829,26 @@ mod tier1_parity_tests {
         )
         .unwrap();
         assert!((msl_def[0] - msl_cus[0]).abs() > 10.0);
+
+        // Regression: ppt_orog_low_m = 0.0 at porog <= 0.0 must not collapse via 0.0/0.0 -> NaN -> 0.0
+        let zero_low = PpExtrapConfig {
+            ppt_orog_low_m: 0.0,
+            ..def
+        };
+        let alpha_def = ppt_extrap_alpha_with_config(0.0, 285.0, RD, RG, &def);
+        let alpha_zero_0 = ppt_extrap_alpha_with_config(0.0, 285.0, RD, RG, &zero_low);
+        let alpha_zero_neg = ppt_extrap_alpha_with_config(-100.0, 285.0, RD, RG, &zero_low);
+        assert!((alpha_zero_0 - alpha_def).abs() <= 1e-15);
+        assert!((alpha_zero_neg - alpha_def).abs() <= 1e-15);
+
+        let ak3 = [0.0, 20_000.0, 40_000.0, 0.0];
+        let bk3 = [0.0, 0.0, 0.5, 1.0];
+        let t3 = [220.0_f64, 260.0, 285.0];
+        let ppt_def =
+            pressure_ppt_with_config(&t3, 1, 3, &ak3, &bk3, &ps, &[105_000.0], None, &def).unwrap();
+        let ppt_zero_low =
+            pressure_ppt_with_config(&t3, 1, 3, &ak3, &bk3, &ps, &[105_000.0], None, &zero_low)
+                .unwrap();
+        assert!((ppt_zero_low[0] - ppt_def[0]).abs() <= 1e-12);
     }
 }

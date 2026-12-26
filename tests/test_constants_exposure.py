@@ -2184,6 +2184,8 @@ def test_exposed_configs_bolton_lcl_convection_microphysics_and_vertical() -> No
     assert WindGustConfig.from_mapping(wg.to_dict()) == wg
     with pytest.raises(ValueError):
         WindGustConfig(shear_low_pressure_pa=80_000.0, shear_high_pressure_pa=85_000.0)
+    with pytest.raises(ValueError):
+        WindGustConfig(stable_cap=0.5)
     u10_da = xr.DataArray(np.array([[6.0, 5.0]]), dims=("lat", "lon"))
     v10_da = xr.DataArray(np.array([[3.0, 2.0]]), dims=("lat", "lon"))
     t2m_da = xr.DataArray(np.array([[295.0, 275.0]]), dims=("lat", "lon"))
@@ -2230,6 +2232,8 @@ def test_exposed_configs_bolton_lcl_convection_microphysics_and_vertical() -> No
     assert PpThpwConfig.from_mapping(thpw_cfg.to_dict()) == thpw_cfg
     with pytest.raises(ValueError):
         PpThpwConfig(zepsrh=1.5)
+    with pytest.raises(ValueError):
+        PpThpwConfig(ztmin=250.0, ztmax=250.0)
     t_th = xr.DataArray(np.array([[[285.0]]]), dims=("pressure", "lat", "lon"), coords={"pressure": [85_000.0]})
     q_th = xr.DataArray(np.array([[[1.0e-5]]]), dims=("pressure", "lat", "lon"), coords={"pressure": [85_000.0]})
     tw0 = diagnose_wet_bulb_potential_temperature(t_th, q_th)
@@ -2298,4 +2302,23 @@ def test_exposed_configs_bolton_lcl_convection_microphysics_and_vertical() -> No
     tp0 = rs.temperature_pressures(t_tp, ak_tp, bk_tp, np.array([95_000.0]), np.array([287.0]))
     tp1 = rs.temperature_pressures(t_tp, ak_tp, bk_tp, np.array([95_000.0]), np.array([287.0]), extrap_config=extrap_hx.to_dict())
     assert not np.allclose(tp0, tp1)
+
+    # Regression: ppt_orog_low_m=0.0 at porog=0 must match default (no 0/0 -> NaN -> 0 collapse)
+    extrap_zero_low = PpExtrapConfig(ppt_orog_low_m=0.0)
+    ak_z = np.array([0.0, 20_000.0, 40_000.0, 0.0])
+    bk_z = np.array([0.0, 0.0, 0.5, 1.0])
+    ps_z = np.array([90_000.0])
+    t_z = np.array([[220.0, 260.0, 285.0]])
+    tgt_z = np.array([105_000.0])
+    ppt_def = rs.pressure_ppt(t_z, ak_z, bk_z, ps_z, tgt_z)
+    ppt_zlow = rs.pressure_ppt(t_z, ak_z, bk_z, ps_z, tgt_z, extrap_config=extrap_zero_low.to_dict())
+    np.testing.assert_allclose(ppt_zlow, ppt_def, rtol=1e-12, atol=1e-12)
+    assert float(ppt_zlow[0, 0]) > 290.0
+
+    acc_ppt = fpv.StreamingVerticalInterpAccumulator.hybrid(
+        "ppt", ak_z, bk_z, ps_z, tgt_z, extrap_config=extrap_zero_low
+    )
+    acc_ppt.update(0, 3, t_z.T)
+    ppt_stream_zlow = acc_ppt.finalize(consume=True)
+    np.testing.assert_allclose(ppt_stream_zlow, ppt_def, rtol=1e-12, atol=1e-12)
 
