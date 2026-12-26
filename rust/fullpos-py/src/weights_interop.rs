@@ -3,8 +3,8 @@
 
 use fullpos_horizontal::vector::ZeroAllocFloat;
 use fullpos_horizontal::{
-    coo_1based_to_csr as rs_coo_1based_to_csr, csr_to_coo_1based as rs_csr_to_coo_1based,
-    CsrWeights, OneBasedIndex,
+    canonicalize_csr_rows as rs_canonicalize_csr_rows, coo_1based_to_csr as rs_coo_1based_to_csr,
+    csr_to_coo_1based as rs_csr_to_coo_1based, CsrWeights, OneBasedIndex,
 };
 use numpy::{
     dtype, Element, IntoPyArray, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods,
@@ -201,9 +201,38 @@ fn csr_to_coo_1based<'py>(
     }
 }
 
+/// Sort columns within each CSR row and sum duplicate `(row, col)` entries of a 0-based CSR
+/// triplet, returning new canonical `(row_ptr, col_idx, weights)` arrays.
+#[pyfunction]
+#[pyo3(signature = (row_ptr, col_idx, weights))]
+fn finalize_csr_rows<'py>(
+    py: Python<'py>,
+    row_ptr: &Bound<'py, PyAny>,
+    col_idx: &Bound<'py, PyAny>,
+    weights: &Bound<'py, PyAny>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let rp_b = borrow_1d::<u64>(py, row_ptr, "row_ptr", "uint64")?;
+    let ci_b = borrow_1d::<u32>(py, col_idx, "col_idx", "uint32")?;
+    let w_b = borrow_1d::<f64>(py, weights, "weights", "float64")?;
+    let rp = rp_b.as_slice().to_vec();
+    let ci = ci_b.as_slice().to_vec();
+    let w = w_b.as_slice().to_vec();
+    let (rp, ci, w) =
+        detach_scoped(py, || rs_canonicalize_csr_rows(rp, ci, w)).map_err(error_to_py)?;
+    PyTuple::new(
+        py,
+        [
+            rp.into_pyarray(py).into_any(),
+            ci.into_pyarray(py).into_any(),
+            w.into_pyarray(py).into_any(),
+        ],
+    )
+}
+
 /// Register sparse weight interoperability functions on `fullpos._fullpos_rs`.
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(coo_1based_to_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(finalize_csr_rows, m)?)?;
     m.add_function(wrap_pyfunction!(csr_to_coo_1based, m)?)?;
     Ok(())
 }

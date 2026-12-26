@@ -8070,6 +8070,11 @@ def csr_to_coo_1based(
     n_src: int,
     index_dtype: str = "int32",
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
+def finalize_csr_rows(
+    row_ptr: Any,
+    col_idx: Any,
+    weights: Any,
+) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64]]: ...
 
 # --- planner.rs ---
 def probe_system_memory() -> dict[str, Any]: ...

@@ -106,10 +106,12 @@ pub(crate) fn infer_regular_lat_bounds_desc(desc_lats: &[f64]) -> Vec<f64> {
     edges
 }
 
-pub(crate) fn infer_regular_lon_bounds_asc(
-    asc_lons: &[f64],
-    reject_over_2pi: bool,
-) -> Result<Vec<f64>> {
+/// Infer regular longitude cell edges from ascending cell centers.
+///
+/// Always rejects grids whose inferred edge span exceeds `2*pi` (beyond the MIR-351 tolerance):
+/// clamping such a span silently produced negative solid angles or cell centers outside their
+/// own cell downstream (`grid_cell_areas`, conservative plans).
+pub(crate) fn infer_regular_lon_bounds_asc(asc_lons: &[f64]) -> Result<Vec<f64>> {
     let nlon = asc_lons.len();
     let mut edges = Vec::with_capacity(nlon + 1);
     if nlon == 1 {
@@ -130,21 +132,17 @@ pub(crate) fn infer_regular_lon_bounds_asc(
         }
         edges.push(asc_lons[0] + TWO_PI);
     } else {
-        let mut e0 = asc_lons[0] - 0.5 * d_first;
+        let e0 = asc_lons[0] - 0.5 * d_first;
         let mut en = asc_lons[nlon - 1] + 0.5 * d_last;
         if ((en - e0) - TWO_PI).abs() <= mir_351_tol_rad {
             // Snap exact full-circle periodic coverage under MIR-351 2-microdegree tolerance
             en = e0 + TWO_PI;
         } else if en - e0 > TWO_PI + mir_351_tol_rad {
-            if reject_over_2pi {
-                let over_span = en - e0;
-                return Err(FullposError::InvalidGrid(format!(
-                    "longitude span {:.6} deg exceeds 360 deg",
-                    over_span.to_degrees()
-                )));
-            }
-            e0 = asc_lons[0];
-            en = asc_lons[nlon - 1].min(e0 + TWO_PI);
+            let over_span = en - e0;
+            return Err(FullposError::InvalidGrid(format!(
+                "longitude span {:.6} deg exceeds 360 deg",
+                over_span.to_degrees()
+            )));
         }
         edges.push(e0);
         for c in 1..nlon {

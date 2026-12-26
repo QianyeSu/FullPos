@@ -283,6 +283,55 @@ fn finalize_csr_rows(row_ptr: &mut [u64], col_idx: &mut Vec<u32>, csr_weights: &
     csr_weights.truncate(write_pos);
 }
 
+/// Canonicalize an existing 0-based CSR triplet `(row_ptr, col_idx, weights)`: sort the
+/// columns of every row in ascending order and sum duplicate `(row, col)` entries.
+///
+/// Rows that are already strictly sorted are moved without re-sorting. Validates that
+/// `row_ptr` starts at 0, is monotonically non-decreasing, ends at `nnz`, and that
+/// `col_idx` and `weights` have equal length.
+///
+/// # Errors
+///
+/// Returns [`FullposError::InvalidArgument`] / dimension-mismatch errors when the CSR
+/// structure is inconsistent.
+pub fn canonicalize_csr_rows(
+    mut row_ptr: Vec<u64>,
+    mut col_idx: Vec<u32>,
+    mut weights: Vec<f64>,
+) -> Result<(Vec<u64>, Vec<u32>, Vec<f64>)> {
+    if row_ptr.is_empty() {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must have length >= 1".to_string(),
+        ));
+    }
+    if col_idx.len() != weights.len() {
+        return Err(FullposError::dim_mismatch(
+            format!("weights length {}", col_idx.len()),
+            format!("{}", weights.len()),
+        ));
+    }
+    if row_ptr[0] != 0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "row_ptr[0] must be 0, got {}",
+            row_ptr[0]
+        )));
+    }
+    let nnz = col_idx.len();
+    let last = row_ptr[row_ptr.len() - 1];
+    if usize::try_from(last).ok() != Some(nnz) {
+        return Err(FullposError::InvalidArgument(format!(
+            "row_ptr[-1]={last} must equal nnz={nnz}"
+        )));
+    }
+    if row_ptr.windows(2).any(|w| w[0] > w[1]) {
+        return Err(FullposError::InvalidArgument(
+            "row_ptr must be monotonically non-decreasing".to_string(),
+        ));
+    }
+    finalize_csr_rows(&mut row_ptr, &mut col_idx, &mut weights);
+    Ok((row_ptr, col_idx, weights))
+}
+
 /// Convert 1-based COO sparse weights `(row_1based, col_1based, weights)` of matrix
 /// shape `(n_tgt, n_src)` into sorted, duplicate-coalesced 0-based [`CsrWeights`] via a
 /// fast two-pass counting sort.
@@ -510,6 +559,25 @@ mod tests {
         let (r_out, c_out) = csr_to_coo_1based::<i32, i32>(&csr.row_ptr, &csr.col_idx, 4).unwrap();
         assert_eq!(r_out, vec![1, 1, 3, 3]);
         assert_eq!(c_out, vec![1, 3, 1, 4]);
+    }
+
+    #[test]
+    fn canonicalize_csr_rows_sorts_coalesces_and_validates() {
+        let (rp, ci, w) = canonicalize_csr_rows(
+            vec![0, 3, 3, 5],
+            vec![2, 0, 2, 1, 1],
+            vec![0.5, 1.0, 0.25, 2.0, 3.0],
+        )
+        .unwrap();
+        assert_eq!(rp, vec![0, 2, 2, 3]);
+        assert_eq!(ci, vec![0, 2, 1]);
+        assert_eq!(w, vec![1.0, 0.75, 5.0]);
+
+        assert!(canonicalize_csr_rows(vec![], vec![], vec![]).is_err());
+        assert!(canonicalize_csr_rows(vec![1, 1], vec![], vec![]).is_err());
+        assert!(canonicalize_csr_rows(vec![0, 2], vec![0], vec![1.0]).is_err());
+        assert!(canonicalize_csr_rows(vec![0, 2, 1], vec![0], vec![1.0]).is_err());
+        assert!(canonicalize_csr_rows(vec![0, 1], vec![0], vec![]).is_err());
     }
 
     #[test]

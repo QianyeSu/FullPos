@@ -326,6 +326,11 @@ pub(crate) struct RingGridDesc {
     pub(crate) z_hi: Vec<f64>,
     /// Descending north-to-south `z = sin(lat)` lower edge for each internal row `0..nlat`.
     pub(crate) z_lo: Vec<f64>,
+    /// Descending north-to-south upper latitude edge `phi` \[rad\] for each internal row, retained
+    /// so polar band widths and integrals avoid `1 - |sin(phi)|` cancellation.
+    pub(crate) phi_hi: Vec<f64>,
+    /// Descending north-to-south lower latitude edge `phi` \[rad\] for each internal row.
+    pub(crate) phi_lo: Vec<f64>,
     /// Starting flat index in caller's input/output slice for internal row `r`.
     pub(crate) user_row_offsets: Vec<usize>,
     /// Longitude count per internal row `r`.
@@ -378,7 +383,7 @@ impl RingGridDesc {
                     None => infer_gaussian_lat_bounds_desc(&desc_lats),
                 };
 
-                let (z_hi, z_lo) = lat_edges_to_z_bands(&edges_desc)?;
+                let (z_hi, z_lo, phi_hi, phi_lo) = lat_edges_to_z_bands(&edges_desc)?;
                 let total_dz: f64 = z_hi.iter().zip(z_lo.iter()).map(|(a, b)| a - b).sum();
                 let is_global = (total_dz - 2.0).abs() <= 1.0e-7;
                 Ok(Self {
@@ -386,6 +391,8 @@ impl RingGridDesc {
                     npoints: acc,
                     z_hi,
                     z_lo,
+                    phi_hi,
+                    phi_lo,
                     user_row_offsets: desc_offsets,
                     nloen: desc_nloen,
                     lon_spec: RingLonSpec::UniformPeriodic {
@@ -427,7 +434,7 @@ impl RingGridDesc {
                     Some(bounds) => normalize_explicit_lat_bounds_desc(bounds, nlat, lat_asc)?,
                     None => infer_regular_lat_bounds_desc(&desc_lats),
                 };
-                let (z_hi, z_lo) = lat_edges_to_z_bands(&edges_lat)?;
+                let (z_hi, z_lo, phi_hi, phi_lo) = lat_edges_to_z_bands(&edges_lat)?;
 
                 let asc_lons: Vec<f64> = if lon_desc {
                     lons_rad.iter().rev().copied().collect()
@@ -438,7 +445,7 @@ impl RingGridDesc {
                     Some(bounds) => {
                         normalize_explicit_lon_bounds_asc(bounds, nlon, lon_desc, true)?
                     }
-                    None => infer_regular_lon_bounds_asc(&asc_lons, false)?,
+                    None => infer_regular_lon_bounds_asc(&asc_lons)?,
                 };
                 let total_dlon = edges_lon[nlon] - edges_lon[0];
                 let periodic_full_circle =
@@ -451,6 +458,8 @@ impl RingGridDesc {
                     npoints,
                     z_hi,
                     z_lo,
+                    phi_hi,
+                    phi_lo,
                     user_row_offsets,
                     nloen: vec![nlon; nlat],
                     lon_spec: RingLonSpec::Explicit {
@@ -493,7 +502,7 @@ impl RingGridDesc {
     pub(crate) fn cell_areas_user_order(&self) -> Vec<f64> {
         let mut areas = vec![0.0_f64; self.npoints];
         for r in 0..self.nlat {
-            let dz = self.z_hi[r] - self.z_lo[r];
+            let dz = band_dz(self.phi_lo[r], self.phi_hi[r]);
             let off = self.user_row_offsets[r];
             let n = self.nloen[r];
             match &self.lon_spec {
@@ -570,13 +579,21 @@ fn check_monotonic_lons(lons: &[f64]) -> Result<bool> {
     Ok(desc)
 }
 
-fn lat_edges_to_z_bands(edges_desc: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
+type LatBands = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+
+/// `(z_hi, z_lo, phi_hi, phi_lo)` per descending latitude band; `phi_*` are the clamped edge
+/// latitudes retained for cancellation-free polar quantities.
+fn lat_edges_to_z_bands(edges_desc: &[f64]) -> Result<LatBands> {
     let nlat = edges_desc.len() - 1;
     let mut z_hi = Vec::with_capacity(nlat);
     let mut z_lo = Vec::with_capacity(nlat);
+    let mut phi_hi = Vec::with_capacity(nlat);
+    let mut phi_lo = Vec::with_capacity(nlat);
     for r in 0..nlat {
-        let zh = edges_desc[r].clamp(-HALF_PI, HALF_PI).sin();
-        let zl = edges_desc[r + 1].clamp(-HALF_PI, HALF_PI).sin();
+        let ph = edges_desc[r].clamp(-HALF_PI, HALF_PI);
+        let pl = edges_desc[r + 1].clamp(-HALF_PI, HALF_PI);
+        let zh = ph.sin();
+        let zl = pl.sin();
         if zh <= zl {
             return Err(FullposError::InvalidGrid(format!(
                 "degenerate latitude band at row {r}: z_hi={zh} <= z_lo={zl}"
@@ -584,8 +601,62 @@ fn lat_edges_to_z_bands(edges_desc: &[f64]) -> Result<(Vec<f64>, Vec<f64>)> {
         }
         z_hi.push(zh);
         z_lo.push(zl);
+        phi_hi.push(ph);
+        phi_lo.push(pl);
     }
-    Ok((z_hi, z_lo))
+    Ok((z_hi, z_lo, phi_hi, phi_lo))
+}
+
+/// `pi/2 - fl(pi/2)`: the low-order part of `pi/2`, used to form exact polar colatitudes.
+const HALF_PI_LO: f64 = 6.123_233_995_736_766e-17;
+
+/// `cos(mean latitude)` of the band `[phi_lo, phi_hi]`, evaluated from the colatitude near the
+/// poles so it keeps full relative accuracy at `|phi| -> pi/2`.
+#[inline]
+fn cos_mean_lat(phi_lo: f64, phi_hi: f64) -> f64 {
+    let m = 0.5 * (phi_hi + phi_lo);
+    if m > 0.25 * PI {
+        (0.5 * ((HALF_PI - phi_hi) + (HALF_PI - phi_lo)) + HALF_PI_LO).sin()
+    } else if m < -0.25 * PI {
+        (0.5 * ((HALF_PI + phi_hi) + (HALF_PI + phi_lo)) + HALF_PI_LO).sin()
+    } else {
+        m.cos()
+    }
+}
+
+/// Cancellation-free `sin(phi_hi) - sin(phi_lo) = 2 cos(mean) sin(dphi / 2)` of a latitude band.
+#[inline]
+pub(crate) fn band_dz(phi_lo: f64, phi_hi: f64) -> f64 {
+    2.0 * cos_mean_lat(phi_lo, phi_hi) * (0.5 * (phi_hi - phi_lo)).sin()
+}
+
+/// `x - sin(x)` evaluated by its Maclaurin series for small `|x|` to avoid cancellation.
+#[inline]
+fn x_minus_sin(x: f64) -> f64 {
+    // Series switch point: below it the 6-term series is exact to double precision, above it
+    // the direct difference loses at most ~3 digits.
+    const SERIES_MAX_ABS: f64 = 0.1;
+    if x.abs() < SERIES_MAX_ABS {
+        let x2 = x * x;
+        let poly = 1.0 / 6.0
+            - x2 * (1.0 / 120.0
+                - x2 * (1.0 / 5_040.0
+                    - x2 * (1.0 / 362_880.0
+                        - x2 * (1.0 / 39_916_800.0 - x2 * (1.0 / 6_227_020_800.0)))));
+        x * x2 * poly
+    } else {
+        x - x.sin()
+    }
+}
+
+/// Cancellation-free `integral_{phi_lo}^{phi_hi} cos^2(phi) dphi`, i.e.
+/// `integral sqrt(1 - z^2) dz` over the band, via
+/// `0.5 * [(d - sin d) + 2 sin(d) cos^2(mean)]` with `d = phi_hi - phi_lo` (all terms positive).
+#[inline]
+pub(crate) fn band_integral_cos_z(phi_lo: f64, phi_hi: f64) -> f64 {
+    let d = phi_hi - phi_lo;
+    let c = cos_mean_lat(phi_lo, phi_hi);
+    0.5 * (x_minus_sin(d) + 2.0 * d.sin() * c * c)
 }
 
 /// Compute exact cell solid angles \[steradians\] for every grid cell in caller's layout order.
@@ -4492,11 +4563,13 @@ impl ConservativePlan {
             let mut rs = rs_cursor;
             while rs < s_desc.nlat {
                 let s_zh = s_desc.z_hi[rs];
-                let s_zl = s_desc.z_lo[rs];
                 if s_zh <= t_zl {
                     break;
                 }
-                let dz_ov = s_zh.min(t_zh) - s_zl.max(t_zl);
+                let dz_ov = band_dz(
+                    s_desc.phi_lo[rs].max(t_desc.phi_lo[rt]),
+                    s_desc.phi_hi[rs].min(t_desc.phi_hi[rt]),
+                );
                 if dz_ov > 1.0e-15 {
                     let ns = s_desc.nloen[rs];
                     let nt = t_desc.nloen[rt];
@@ -5356,5 +5429,78 @@ mod csr_assembly_tests {
         for (a, b) in out_b.iter().zip(out_s.iter()) {
             assert!((a - b).abs() <= 1.0e-14, "mismatch {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn polar_band_dz_and_cos_integral_keep_relative_accuracy_near_pole() {
+        // Reference from exact colatitudes `psi = pi/2 - phi` (double-double `pi/2`) and
+        // short Maclaurin series of `1 - cos(psi)` and `int sin^2(psi) dpsi`.
+        let colat = |phi: f64| (HALF_PI - phi) + HALF_PI_LO;
+        for (a, b) in [(1.0e-5_f64, 3.0e-5_f64), (0.0, 1.0e-5), (2.0e-4, 2.5e-4)] {
+            let phi_hi = HALF_PI - a;
+            let phi_lo = HALF_PI - b;
+            let (pa, pb) = (colat(phi_hi), colat(phi_lo));
+            let ref_dz = 0.5 * (pb * pb - pa * pa) - (pb.powi(4) - pa.powi(4)) / 24.0;
+            let f = |p: f64| p.powi(3) / 3.0 - p.powi(5) / 15.0;
+            let ref_ic = f(pb) - f(pa);
+            let dz = band_dz(phi_lo, phi_hi);
+            let ic = band_integral_cos_z(phi_lo, phi_hi);
+            assert!(
+                ((dz - ref_dz) / ref_dz).abs() < 1.0e-11,
+                "dz={dz} ref={ref_dz} (a={a}, b={b})"
+            );
+            assert!(
+                ((ic - ref_ic) / ref_ic).abs() < 1.0e-11,
+                "ic={ic} ref={ref_ic} (a={a}, b={b})"
+            );
+            // Mirror-symmetric southern band.
+            let dz_s = band_dz(-phi_hi, -phi_lo);
+            let ic_s = band_integral_cos_z(-phi_hi, -phi_lo);
+            assert!(((dz_s - ref_dz) / ref_dz).abs() < 1.0e-11);
+            assert!(((ic_s - ref_ic) / ref_ic).abs() < 1.0e-11);
+        }
+        // Equatorial band: closed forms.
+        let (lo, hi) = (-0.1_f64, 0.2_f64);
+        let dz = band_dz(lo, hi);
+        assert!((dz - (hi.sin() - lo.sin())).abs() < 1.0e-15);
+        let ic = band_integral_cos_z(lo, hi);
+        let ref_ic = 0.5 * ((hi - lo) + 0.5 * ((2.0 * hi).sin() - (2.0 * lo).sin()));
+        assert!((ic - ref_ic).abs() < 1.0e-15);
+    }
+
+    #[test]
+    fn regular_latlon_rejects_over_2pi_longitude_span_without_negative_areas() {
+        let lats_rad: Vec<f64> = (0..4)
+            .map(|i| (-67.5 + 45.0 * i as f64).to_radians())
+            .collect();
+        // Centers spanning 0..365 deg (inferred edge span > 360 deg).
+        let over = ConservativeGrid::RegularLatLon {
+            lats_rad: lats_rad.clone(),
+            lons_rad: [0.0_f64, 120.0, 240.0, 365.0]
+                .iter()
+                .map(|d| d.to_radians())
+                .collect(),
+            lat_bounds_rad: None,
+            lon_bounds_rad: None,
+        };
+        assert!(matches!(
+            grid_cell_areas(&over),
+            Err(FullposError::InvalidGrid(_))
+        ));
+
+        // Regular 4-point grid with exactly 360 deg coverage remains valid and positive.
+        let ok = ConservativeGrid::RegularLatLon {
+            lats_rad,
+            lons_rad: [0.0_f64, 90.0, 180.0, 270.0]
+                .iter()
+                .map(|d| d.to_radians())
+                .collect(),
+            lat_bounds_rad: None,
+            lon_bounds_rad: None,
+        };
+        let areas = grid_cell_areas(&ok).unwrap();
+        assert!(areas.iter().all(|&a| a > 0.0));
+        let total: f64 = areas.iter().sum();
+        assert!((total - 4.0 * core::f64::consts::PI).abs() < 1.0e-12);
     }
 }

@@ -290,6 +290,9 @@ struct KdStackEntry {
 #[derive(Debug, Clone)]
 pub struct KdScratch {
     stack: Vec<KdStackEntry>,
+    /// Candidate pool `(orig_idx, d2)` of points approximately tied with the running minimum
+    /// distance, used by [`SphereKdTree::nearest`] for traversal-order-independent tie-breaking.
+    ties: Vec<(u32, f64)>,
 }
 
 impl Default for KdScratch {
@@ -303,6 +306,7 @@ impl KdScratch {
     pub fn new() -> Self {
         Self {
             stack: Vec::with_capacity(64),
+            ties: Vec::with_capacity(8),
         }
     }
 }
@@ -527,11 +531,15 @@ impl SphereKdTree {
             return None;
         }
         let stack = &mut scratch.stack;
+        let ties = &mut scratch.ties;
         stack.clear();
+        ties.clear();
 
-        let mut best_idx = u32::MAX;
-        let mut best_d2 = f64::INFINITY;
-        let mut min_idx = u32::MAX;
+        // `ties` holds every visited point approximately equal to the running minimum. Because
+        // the ULP / absolute tolerance is monotone in the distance gap and the running minimum
+        // only decreases, a point approximately equal to the final global minimum is never
+        // dropped, so the lowest id in `ties` equals `min { id : approx_eq(d2[id], min_j d2[j]) }`
+        // regardless of traversal order or unrelated far-away points.
         let mut min_d2 = f64::INFINITY;
         let mut prune_limit = f64::INFINITY;
 
@@ -549,34 +557,12 @@ impl SphereKdTree {
                     let d2 = dist2_xyz(q, leaf_coords[i]);
                     let id = leaf_ids[i];
                     if d2 < min_d2 {
-                        let prev_min_d2 = min_d2;
-                        let prev_min_idx = min_idx;
                         min_d2 = d2;
-                        min_idx = id;
                         prune_limit = min_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL;
-                        if approx_eq_d2(d2, best_d2) {
-                            if id < best_idx {
-                                best_idx = id;
-                                best_d2 = d2;
-                            }
-                        } else if approx_eq_d2(d2, prev_min_d2) && prev_min_idx < id {
-                            best_idx = prev_min_idx;
-                            best_d2 = prev_min_d2;
-                        } else {
-                            best_idx = id;
-                            best_d2 = d2;
-                        }
-                    } else if d2 == min_d2 {
-                        if id < min_idx {
-                            min_idx = id;
-                        }
-                        if id < best_idx {
-                            best_idx = id;
-                            best_d2 = d2;
-                        }
-                    } else if approx_eq_d2(d2, min_d2) && id < best_idx {
-                        best_idx = id;
-                        best_d2 = d2;
+                        ties.retain(|&(_, t)| approx_eq_d2(t, d2));
+                        ties.push((id, d2));
+                    } else if approx_eq_d2(d2, min_d2) {
+                        ties.push((id, d2));
                     }
                 }
                 // Pop next unpruned branch
@@ -588,11 +574,7 @@ impl SphereKdTree {
             }
         }
 
-        if best_idx == u32::MAX {
-            None
-        } else {
-            Some((best_idx, best_d2))
-        }
+        ties.iter().copied().min_by_key(|&(id, _)| id)
     }
 
     /// Find up to `k` closest points `(orig_idx, chord2)` to query `q`, writing them into `out`
@@ -1182,6 +1164,66 @@ mod tests {
             tree.k_nearest(q, 4, &mut scratch, &mut out);
             assert_eq!(out.len(), 4);
             assert_eq!(out[0].0 as usize, idx);
+        }
+    }
+
+    #[test]
+    fn kdtree_nearest_tie_break_is_permutation_and_far_point_independent() {
+        // Four candidates tied within TIE_MAX_ULPS of the true minimum (offsets 22, 12, 10, 0 ULPs)
+        // plus optional unrelated far-away points that reshape the tree traversal order.
+        let offsets = [22_u64, 12, 10, 0];
+        let tied: Vec<[f64; 3]> = offsets
+            .iter()
+            .map(|&o| [f64::from_bits(1.0_f64.to_bits() + o).sqrt(), 0.0, 0.0])
+            .collect();
+        let far: Vec<[f64; 3]> = vec![
+            [0.0, 0.0, -9.0],
+            [0.0, 7.0, 0.0],
+            [-6.0, 0.0, 0.0],
+            [0.0, -5.0, 3.0],
+        ];
+        let q = [0.0, 0.0, 0.0];
+        let mut scratch = KdScratch::new();
+
+        let mut perm: Vec<usize> = (0..tied.len()).collect();
+        let mut perms: Vec<Vec<usize>> = Vec::new();
+        fn heap_permute(k: usize, a: &mut [usize], out: &mut Vec<Vec<usize>>) {
+            if k == 1 {
+                out.push(a.to_vec());
+                return;
+            }
+            for i in 0..k {
+                heap_permute(k - 1, a, out);
+                if k % 2 == 0 {
+                    a.swap(i, k - 1);
+                } else {
+                    a.swap(0, k - 1);
+                }
+            }
+        }
+        heap_permute(perm.len(), &mut perm, &mut perms);
+        assert_eq!(perms.len(), 24);
+
+        for p in &perms {
+            for n_far in 0..=far.len() {
+                for far_first in [false, true] {
+                    let mut coords: Vec<[f64; 3]> = Vec::new();
+                    if far_first {
+                        coords.extend_from_slice(&far[..n_far]);
+                    }
+                    coords.extend(p.iter().map(|&i| tied[i]));
+                    if !far_first {
+                        coords.extend_from_slice(&far[..n_far]);
+                    }
+                    let tree = SphereKdTree::build_from_xyz(coords.clone()).unwrap();
+                    let got = tree.nearest(q, &mut scratch).unwrap();
+                    let want = brute_nearest(&coords, q).unwrap();
+                    assert_eq!(
+                        got.0, want.0,
+                        "perm={p:?} n_far={n_far} far_first={far_first}: got={got:?} want={want:?}"
+                    );
+                }
+            }
         }
     }
 

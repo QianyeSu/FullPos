@@ -1444,6 +1444,15 @@ fn build_cubed_vs_healpix_csr(
                 if hg.y_max <= z_min || hg.y_min >= z_max {
                     continue;
                 }
+                // Reject pixels outside the active output slab before any polygon clipping.
+                if !cubed_is_target {
+                    if let Some((r0, r1)) = row_filter {
+                        let hu = hg.user_idx as usize;
+                        if hu < r0 || hu >= r1 {
+                            continue;
+                        }
+                    }
+                }
                 let mut area = 0.0_f64;
                 for shift in [-TWO_PI, 0.0, TWO_PI] {
                     if hg.x_max + shift <= sx_min || hg.x_min + shift >= sx_max {
@@ -1458,11 +1467,8 @@ fn build_cubed_vs_healpix_csr(
                 if area > 1.0e-18 {
                     if cubed_is_target {
                         local.push((cs_idx as u32, hg.user_idx, area));
-                    } else if let Some((r0, r1)) = row_filter {
-                        let hu = hg.user_idx as usize;
-                        if hu >= r0 && hu < r1 {
-                            local.push(((hu - r0) as u32, cs_idx as u32, area));
-                        }
+                    } else if let Some((r0, _)) = row_filter {
+                        local.push((hg.user_idx - r0 as u32, cs_idx as u32, area));
                     } else {
                         local.push((hg.user_idx, cs_idx as u32, area));
                     }
@@ -1548,22 +1554,40 @@ fn build_cubed_vs_healpix_csr(
             jr0 = jr1;
         }
     } else {
+        // Per-pixel latitude (`z`) bounds indexed by the caller's output row, so each slab can
+        // derive a tight `[z_lo, z_hi]` band and skip cubed-sphere cells outside it up front.
+        let mut row_z_min = vec![f64::INFINITY; n_tgt];
+        let mut row_z_max = vec![f64::NEG_INFINITY; n_tgt];
+        for hg in &hp_geoms {
+            row_z_min[hg.user_idx as usize] = hg.y_min;
+            row_z_max[hg.user_idx as usize] = hg.y_max;
+        }
         for t0 in (0..n_tgt).step_by(max_rows_per_slab) {
             let slab_pts = (n_tgt - t0).min(max_rows_per_slab);
+            let slab = t0..t0 + slab_pts;
+            let z_lo = row_z_min[slab.clone()]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let z_hi = row_z_max[slab]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let z_filt = Some((z_lo, z_hi));
             let row_filt = Some((t0, t0 + slab_pts));
             let chunks: Vec<Vec<(u32, u32, f64)>> = if should_parallelize(total_cs) {
                 (0..total_cs)
                     .into_par_iter()
                     .map(|cs_idx| {
                         let mut local = Vec::new();
-                        eval_cs_into(cs_idx, None, row_filt, &mut local);
+                        eval_cs_into(cs_idx, z_filt, row_filt, &mut local);
                         local
                     })
                     .collect()
             } else {
                 let mut all = Vec::new();
                 for cs_idx in 0..total_cs {
-                    eval_cs_into(cs_idx, None, row_filt, &mut all);
+                    eval_cs_into(cs_idx, z_filt, row_filt, &mut all);
                 }
                 vec![all]
             };

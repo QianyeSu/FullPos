@@ -1372,6 +1372,15 @@ struct RegularPlan {
     /// Distance between adjacent longitude centers `lons_asc[c+1] - lons_asc[c]` (length `nlon`,
     /// where entry `nlon - 1` is the periodic wrap step if `is_periodic_lon`, else `0.0`).
     dlon_step: Vec<f64>,
+    /// Longitude cell width used by per-cell stencils. Equal to `dlon_cell` except for a
+    /// duplicate-seam grid (`lon[last] == lon[0] + 2*pi`), where both seam columns carry the
+    /// merged full cell width `dlon_cell[0] + dlon_cell[nlon - 1]` (area sums keep `dlon_cell`).
+    dlon_op: Vec<f64>,
+    /// West neighbor of column `0` on a periodic ring (`nlon - 1`, or `nlon - 2` when the last
+    /// column duplicates the first one).
+    seam_west: usize,
+    /// East neighbor of column `nlon - 1` on a periodic ring (`0`, or `1` for a duplicate seam).
+    seam_east: usize,
     /// Exact linear interpolation weight on the interior interface `r <-> r+1` for row `r+1`
     /// (`alpha = (lat[r] - edge_s[r]) / (lat[r] - lat[r+1])`, length `nlat - 1`).
     ns_alpha: Vec<f64>,
@@ -1457,12 +1466,18 @@ impl RegularPlan {
         };
         let lon_edges_asc = match lon_bounds_rad {
             Some(b) => normalize_explicit_lon_bounds_asc(b, nlon, lon_desc, false)?,
-            None => infer_regular_lon_bounds_asc(&lons_asc, true)?,
+            None => infer_regular_lon_bounds_asc(&lons_asc)?,
         };
 
         let total_dlon = lon_edges_asc[nlon] - lon_edges_asc[0];
+        let lon_tol_rad = runtime_config::mir_351_tol_rad();
+        // Duplicate-seam grid (`[0..360]` / `[-180..180]`): the last center repeats the first one
+        // one full turn later, so the ring has only `nlon - 1` distinct columns.
+        let dup_seam =
+            nlon >= 3 && ((lons_asc[nlon - 1] - lons_asc[0]) - TWO_PI).abs() <= lon_tol_rad;
         let is_periodic_lon =
-            (total_dlon - TWO_PI).abs() <= runtime_config::mir_351_tol_rad() && nlon >= 3;
+            (total_dlon - TWO_PI).abs() <= lon_tol_rad && nlon - usize::from(dup_seam) >= 3;
+        let dup_seam = dup_seam && is_periodic_lon;
         let pole_tol_rad = runtime_config::nabla_pole_tol_rad();
 
         let cos_lat: Vec<f64> = lats_desc
@@ -1489,8 +1504,21 @@ impl RegularPlan {
             dlon_step[c] = lons_asc[c + 1] - lons_asc[c];
         }
         if is_periodic_lon {
-            dlon_step[nlon - 1] = (lons_asc[0] + TWO_PI) - lons_asc[nlon - 1];
+            dlon_step[nlon - 1] = if dup_seam {
+                // East step of the duplicated seam column equals that of column 0.
+                dlon_step[0]
+            } else {
+                (lons_asc[0] + TWO_PI) - lons_asc[nlon - 1]
+            };
         }
+        let mut dlon_op = dlon_cell.clone();
+        if dup_seam {
+            let merged = dlon_cell[0] + dlon_cell[nlon - 1];
+            dlon_op[0] = merged;
+            dlon_op[nlon - 1] = merged;
+        }
+        let seam_west = if dup_seam { nlon - 2 } else { nlon - 1 };
+        let seam_east = usize::from(dup_seam);
 
         let ns_alpha: Vec<f64> = (0..(nlat - 1))
             .map(|r| {
@@ -1512,16 +1540,10 @@ impl RegularPlan {
             (0..nlon)
                 .map(|c| {
                     let target = (lons_asc[c] + shift - lon0).rem_euclid(TWO_PI);
-                    // Locate bracketing columns in ascending periodic `lons_asc - lon0`
-                    let mut c0 = nlon - 1;
-                    for k in 0..(nlon - 1) {
-                        let a = lons_asc[k] - lon0;
-                        let b = lons_asc[k + 1] - lon0;
-                        if target >= a - 1.0e-12 && target <= b + 1.0e-12 {
-                            c0 = k;
-                            break;
-                        }
-                    }
+                    // Locate the first bracketing column `k` (`target <= lons_asc[k + 1] - lon0`)
+                    // in ascending periodic `lons_asc - lon0` by binary search (`O(log nlon)`);
+                    // `nlon - 1` means the wrap-around bracket.
+                    let c0 = lons_asc[1..].partition_point(|&l| (l - lon0) + 1.0e-12 < target);
                     let c1 = (c0 + 1) % nlon;
                     let a = lons_asc[c0] - lon0;
                     let step = dlon_step[c0].max(1.0e-15);
@@ -1574,12 +1596,35 @@ impl RegularPlan {
             dphi_band,
             dlon_cell,
             dlon_step,
+            dlon_op,
+            seam_west,
+            seam_east,
             ns_alpha,
             opp_lon,
             plus90_lon,
             minus90_lon,
             polar_nodes,
         })
+    }
+
+    /// West neighbor column of `c` on a periodic ring (skips the duplicated seam column).
+    #[inline]
+    fn col_w(&self, c: usize) -> usize {
+        if c == 0 {
+            self.seam_west
+        } else {
+            c - 1
+        }
+    }
+
+    /// East neighbor column of `c` on a periodic ring (skips the duplicated seam column).
+    #[inline]
+    fn col_e(&self, c: usize) -> usize {
+        if c + 1 == self.nlon {
+            self.seam_east
+        } else {
+            c + 1
+        }
     }
 
     #[inline]
@@ -1727,8 +1772,8 @@ impl RegularPlan {
                     f64::NAN
                 }
             } else if self.is_periodic_lon {
-                let c_w = if c == 0 { nlon - 1 } else { c - 1 };
-                let c_e = if c + 1 == nlon { 0 } else { c + 1 };
+                let c_w = self.col_w(c);
+                let c_e = self.col_e(c);
                 Self::lagrange3_deriv(r0[c_e], fc, r0[c_w], self.dlon_step[c], self.dlon_step[c_w])
                     * inv_cos_r
             } else if c == 0 {
@@ -1872,11 +1917,11 @@ impl RegularPlan {
         };
 
         for c in 0..nlon {
-            let dlon_c = self.dlon_cell[c];
+            let dlon_c = self.dlon_op[c];
             let inv_area = 1.0 / (dz_r * dlon_c);
             let ew_div = if self.is_periodic_lon {
-                let cw = if c == 0 { nlon - 1 } else { c - 1 };
-                let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                let cw = self.col_w(c);
+                let ce = self.col_e(c);
                 dphi_r * 0.5 * (u0[ce] - u0[cw]) * inv_area
             } else if c == 0 {
                 dphi_r * (u0[1] - u0[0]) * inv_area
@@ -2000,12 +2045,12 @@ impl RegularPlan {
 
         for c in 0..nlon {
             let fc = r0[c];
-            let dlon_c = self.dlon_cell[c];
+            let dlon_c = self.dlon_op[c];
             let area = dz_r * dlon_c;
             let mut flux = 0.0_f64;
             if self.is_periodic_lon {
-                let cw = if c == 0 { nlon - 1 } else { c - 1 };
-                let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                let cw = self.col_w(c);
+                let ce = self.col_e(c);
                 flux += ((dphi_r * inv_cos_r) / self.dlon_step[c]) * (r0[ce] - fc)
                     + ((dphi_r * inv_cos_r) / self.dlon_step[cw]) * (r0[cw] - fc);
             } else if c > 0 && c + 1 < nlon {
@@ -2115,8 +2160,8 @@ impl RegularPlan {
                             wn_y * (row_n[uc].to_f64() - fc) + ws_y * (fc - row_s[uc].to_f64());
 
                         let df_dx = if self.is_periodic_lon {
-                            let cw = if c == 0 { nlon - 1 } else { c - 1 };
-                            let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                            let cw = self.col_w(c);
+                            let ce = self.col_e(c);
                             let uw = if self.lon_desc { nlon - 1 - cw } else { cw };
                             let ue = if self.lon_desc { nlon - 1 - ce } else { ce };
                             Self::lagrange3_deriv(
@@ -2264,8 +2309,8 @@ impl RegularPlan {
                                 f64::NAN
                             }
                         } else if self.is_periodic_lon {
-                            let c_w = if c == 0 { nlon - 1 } else { c - 1 };
-                            let c_e = if c + 1 == nlon { 0 } else { c + 1 };
+                            let c_w = self.col_w(c);
+                            let c_e = self.col_e(c);
                             let hp = self.dlon_step[c];
                             let hm = self.dlon_step[c_w];
                             let ie = self.user_idx(r, c_e);
@@ -2537,11 +2582,11 @@ impl RegularPlan {
 
                     for c in 0..nlon {
                         let uc = if self.lon_desc { nlon - 1 - c } else { c };
-                        let dlon_c = self.dlon_cell[c];
+                        let dlon_c = self.dlon_op[c];
                         let inv_area = 1.0 / (dz_r * dlon_c);
                         let ew_div = if self.is_periodic_lon {
-                            let cw = if c == 0 { nlon - 1 } else { c - 1 };
-                            let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                            let cw = self.col_w(c);
+                            let ce = self.col_e(c);
                             let uw = if self.lon_desc { nlon - 1 - cw } else { cw };
                             let ue = if self.lon_desc { nlon - 1 - ce } else { ce };
                             dphi_r * 0.5 * (u_row[ue].to_f64() - u_row[uw].to_f64()) * inv_area
@@ -2706,17 +2751,17 @@ impl RegularPlan {
                             continue;
                         }
                         let (u_c, v_c) = eff_uv(u, v, idx, curl_mode);
-                        let dlon_c = self.dlon_cell[c];
+                        let dlon_c = self.dlon_op[c];
                         let inv_area = 1.0 / (dz_r * dlon_c);
                         let mut valid_axes = 0_u8;
 
                         let ie = if self.is_periodic_lon {
-                            Some(self.user_idx(r, if c + 1 == nlon { 0 } else { c + 1 }))
+                            Some(self.user_idx(r, self.col_e(c)))
                         } else {
                             (c + 1 < nlon).then(|| self.user_idx(r, c + 1))
                         };
                         let iw = if self.is_periodic_lon {
-                            Some(self.user_idx(r, if c == 0 { nlon - 1 } else { c - 1 }))
+                            Some(self.user_idx(r, self.col_w(c)))
                         } else {
                             (c > 0).then(|| self.user_idx(r, c - 1))
                         };
@@ -2874,14 +2919,14 @@ impl RegularPlan {
                     for c in 0..nlon {
                         let uc = if self.lon_desc { nlon - 1 - c } else { c };
                         let fc = row_c[uc].to_f64();
-                        let dlon_c = self.dlon_cell[c];
+                        let dlon_c = self.dlon_op[c];
                         let ns_lap = (gn_base * (row_n[uc].to_f64() - fc)
                             + gs_base * (row_s[uc].to_f64() - fc))
                             * inv_dz_r;
 
                         let ew_lap = if self.is_periodic_lon {
-                            let cw = if c == 0 { nlon - 1 } else { c - 1 };
-                            let ce = if c + 1 == nlon { 0 } else { c + 1 };
+                            let cw = self.col_w(c);
+                            let ce = self.col_e(c);
                             let uw = if self.lon_desc { nlon - 1 - cw } else { cw };
                             let ue = if self.lon_desc { nlon - 1 - ce } else { ce };
                             (dphi_inv_cos / (dz_r * dlon_c))
@@ -3051,14 +3096,14 @@ impl RegularPlan {
                             continue;
                         }
                         let fc = f[idx].to_f64();
-                        let dlon_c = self.dlon_cell[c];
+                        let dlon_c = self.dlon_op[c];
                         let area = dz_r * dlon_c;
                         let mut flux = 0.0_f64;
                         let mut valid_nbrs = 0_u8;
 
                         if self.is_periodic_lon {
-                            let c_w = if c == 0 { nlon - 1 } else { c - 1 };
-                            let c_e = if c + 1 == nlon { 0 } else { c + 1 };
+                            let c_w = self.col_w(c);
+                            let c_e = self.col_e(c);
                             let ie = self.user_idx(r, c_e);
                             let iw = self.user_idx(r, c_w);
                             if point_valid_scalar(f, mask, ie) {
@@ -5652,6 +5697,7 @@ impl NablaPlan {
                     + vec_bytes(&r.dphi_band)
                     + vec_bytes(&r.dlon_cell)
                     + vec_bytes(&r.dlon_step)
+                    + vec_bytes(&r.dlon_op)
                     + vec_bytes(&r.ns_alpha)
                     + vec_bytes(&r.opp_lon)
                     + vec_bytes(&r.plus90_lon)
@@ -6314,6 +6360,91 @@ mod tests {
             ref2 += w * e * e;
         }
         (err2 / ref2.max(1.0e-30)).sqrt()
+    }
+
+    /// Duplicate-seam longitude axes (`[0..360]` and `[-180..180]`) must reproduce the seam-free
+    /// periodic result for all four operators, with identical seam columns.
+    #[test]
+    fn test_duplicate_seam_matches_seam_free_periodic_all_operators() {
+        let opts = NablaOptions {
+            radius: 1.0,
+            poles_missing_values: false,
+        };
+        let nlat = 16_usize;
+        let nlon = 32_usize;
+        let dphi = PI / (nlat as f64);
+        let lats_rad: Vec<f64> = (0..nlat)
+            .map(|j| HALF_PI - (j as f64 + 0.5) * dphi)
+            .collect();
+        let dlon = TWO_PI / (nlon as f64);
+
+        for lon_start in [0.0_f64, -PI] {
+            let lons_free: Vec<f64> = (0..nlon).map(|k| lon_start + (k as f64) * dlon).collect();
+            let mut lons_dup = lons_free.clone();
+            lons_dup.push(lon_start + TWO_PI);
+
+            let free = NablaPlan::build(&NablaGrid::RegularLatLon {
+                lats_rad: lats_rad.clone(),
+                lons_rad: lons_free.clone(),
+                lat_bounds_rad: None,
+                lon_bounds_rad: None,
+            })
+            .unwrap();
+            let dup = NablaPlan::build(&NablaGrid::RegularLatLon {
+                lats_rad: lats_rad.clone(),
+                lons_rad: lons_dup.clone(),
+                lat_bounds_rad: None,
+                lon_bounds_rad: None,
+            })
+            .unwrap();
+
+            let build_fields = |lons: &[f64]| {
+                let mut la = Vec::new();
+                let mut lo = Vec::new();
+                for &p in &lats_rad {
+                    for &l in lons {
+                        la.push(p);
+                        lo.push(l);
+                    }
+                }
+                y21_field(&la, &lo)
+            };
+            let (f_free, gx_free, gy_free, _) = build_fields(&lons_free);
+            let (f_dup, gx_dup, gy_dup, _) = build_fields(&lons_dup);
+
+            let check = |name: &str, a_free: &[f64], a_dup: &[f64]| {
+                let nd = nlon + 1;
+                for r in 0..nlat {
+                    for c in 0..nd {
+                        let want = a_free[r * nlon + (c % nlon)];
+                        let got = a_dup[r * nd + c];
+                        assert!(
+                            got.is_finite() && (got - want).abs() <= 1.0e-12 + 1.0e-11 * want.abs(),
+                            "{name} lon_start={lon_start} r={r} c={c}: got={got} want={want}"
+                        );
+                    }
+                }
+            };
+
+            let (gx_f, gy_f) = free.gradient_single(&f_free, None, opts).unwrap();
+            let (gx_d, gy_d) = dup.gradient_single(&f_dup, None, opts).unwrap();
+            check("grad_x", &gx_f, &gx_d);
+            check("grad_y", &gy_f, &gy_d);
+
+            let lap_f = free.laplacian_single(&f_free, None, opts).unwrap();
+            let lap_d = dup.laplacian_single(&f_dup, None, opts).unwrap();
+            check("laplacian", &lap_f, &lap_d);
+
+            let div_f = free
+                .divergence_single(&gx_free, &gy_free, None, opts)
+                .unwrap();
+            let div_d = dup.divergence_single(&gx_dup, &gy_dup, None, opts).unwrap();
+            check("divergence", &div_f, &div_d);
+
+            let curl_f = free.curl_single(&gx_free, &gy_free, None, opts).unwrap();
+            let curl_d = dup.curl_single(&gx_dup, &gy_dup, None, opts).unwrap();
+            check("curl", &curl_f, &curl_d);
+        }
     }
 
     #[test]
