@@ -153,8 +153,13 @@ fn classify_surface_layout<'a, T: Element + Copy>(
         return Ok(SurfaceLayout::Full2D(slice));
     }
 
-    // Spatial1D: `(*trailing)` when `trailing` is non-empty
-    if !trailing.is_empty() && shape == trailing {
+    // Spatial1D: `(*trailing)` (or `(1, ..., *trailing)` with size-1 leading axes) when `trailing` is non-empty
+    if !trailing.is_empty()
+        && (shape == trailing
+            || (shape.len() == leading.len() + trailing.len()
+                && &shape[leading.len()..] == trailing
+                && shape[..leading.len()].iter().all(|&d| d == 1)))
+    {
         return Ok(SurfaceLayout::Spatial1D(slice));
     }
 
@@ -691,9 +696,22 @@ fn ocean_sigma_to_depth<'py>(
             .map(|obj| borrow_1d::<T>(py, obj, "cs", T::DTYPE_NAME))
             .transpose()?;
 
-        let horiz_shape = match ssh_buf.as_ref() {
-            Some(z) if z.shape().len() > bathy_buf.shape().len() => z.shape(),
-            _ => bathy_buf.shape(),
+        let horiz_shape: Vec<usize> = match ssh_buf.as_ref() {
+            Some(z) => {
+                let bs = bathy_buf.shape();
+                let zs = z.shape();
+                if zs.len() > bs.len() {
+                    zs.to_vec()
+                } else if bs.len() > zs.len() {
+                    bs.to_vec()
+                } else {
+                    bs.iter()
+                        .zip(zs.iter())
+                        .map(|(&a, &b)| if a == 1 { b } else { a })
+                        .collect()
+                }
+            }
+            None => bathy_buf.shape().to_vec(),
         };
         let out_ndim = horiz_shape.len() + 1;
         let ax = normalize_axis(axis, out_ndim, "vertical interpolation")?;

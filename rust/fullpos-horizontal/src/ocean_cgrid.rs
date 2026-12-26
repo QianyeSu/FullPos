@@ -3422,6 +3422,44 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
         _ => None,
     };
 
+    let tgt_cgrid_masks: Option<(Vec<bool>, Vec<bool>, Vec<bool>)> =
+        if let (CGridTarget::CGrid { grid: tgrid, .. }, Some(tm)) = (tgt, tgt_mask_a) {
+            let tny = tgrid.ny;
+            let tnx = tgrid.nx;
+            let mut tmask_eff = vec![false; n_tgt];
+            let mut umask_eff = vec![false; n_tgt];
+            let mut vmask_eff = vec![false; n_tgt];
+            for j in 0..tny {
+                let row = j * tnx;
+                for i in 0..tnx {
+                    let g = row + i;
+                    tmask_eff[g] = tgrid.tmask[g] && tm[g];
+                    let right_ok = if i + 1 < tnx || tgrid.periodic_x {
+                        tm[row + (i + 1) % tnx]
+                    } else {
+                        true
+                    };
+                    umask_eff[g] = tgrid.umask[g] && tm[g] && right_ok;
+                    let north_ok = if j + 1 < tny {
+                        tm[(j + 1) * tnx + i]
+                    } else {
+                        match tgrid.north_fold {
+                            NorthFold::FPivot => tm[row + (tnx - 1 - i)],
+                            NorthFold::TPivot => {
+                                let im = (tnx - i) % tnx;
+                                tm[(tny - 2) * tnx + im] && tm[(tny - 1) * tnx + im]
+                            }
+                            NorthFold::None => true,
+                        }
+                    };
+                    vmask_eff[g] = tgrid.vmask[g] && tm[g] && north_ok;
+                }
+            }
+            Some((tmask_eff, umask_eff, vmask_eff))
+        } else {
+            None
+        };
+
     let out_total = n_outer.checked_mul(n_tgt).ok_or_else(|| {
         FullposError::InvalidArgument("regrid_staggered_vector output overflows usize".into())
     })?;
@@ -3493,11 +3531,18 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
                 },
                 Some(tb),
             ) => {
+                let masked_grid = tgt_cgrid_masks.as_ref().map(|(tm, um, vm)| CGridView {
+                    tmask: tm,
+                    umask: um,
+                    vmask: vm,
+                    ..*tgrid
+                });
+                let eff_tgrid = masked_grid.as_ref().unwrap_or(tgrid);
                 let (uc_tgt, vc_tgt) = agrid_to_cgrid_with_bases(
                     &ut_tgt,
                     &vt_tgt,
                     nf,
-                    tgrid,
+                    eff_tgrid,
                     *t_wt,
                     *dry_value,
                     tb,
@@ -3505,6 +3550,21 @@ pub fn regrid_cgrid_vector<T: ZeroAllocFloat>(
                 );
                 u_out[d0..d1].copy_from_slice(&uc_tgt);
                 v_out[d0..d1].copy_from_slice(&vc_tgt);
+                if let Some((_, um_eff, vm_eff)) = tgt_cgrid_masks.as_ref() {
+                    if !dry_value.is_nan() {
+                        for lf in 0..nf {
+                            let base = d0 + lf * n_tgt;
+                            for idx in 0..n_tgt {
+                                if tgrid.umask[idx] && !um_eff[idx] {
+                                    u_out[base + idx] = nan;
+                                }
+                                if tgrid.vmask[idx] && !vm_eff[idx] {
+                                    v_out[base + idx] = nan;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             (CGridTarget::CGrid { .. }, None) => {
                 return Err(FullposError::InvalidArgument(
@@ -4092,5 +4152,56 @@ mod tests {
             tgt_a.fingerprint(CGridRegridMethod::Conservative),
             tgt_b_v.fingerprint(CGridRegridMethod::Conservative)
         );
+    }
+
+    #[test]
+    fn cgrid_to_cgrid_applies_target_mask() {
+        let src = make_synthetic_orca(6, 10, NorthFold::FPivot);
+        let tgt = make_synthetic_orca(5, 8, NorthFold::FPivot);
+        let sv = src.as_view();
+        let tv = tgt.as_view();
+        let n_src = sv.ny * sv.nx;
+        let u_in = vec![1.2_f64; n_src];
+        let v_in = vec![-0.4_f64; n_src];
+
+        let mut tm = vec![true; tv.ny * tv.nx];
+        // Mask wet cells (1, 6) and (3, 5) away from the j=0 continent rim and j in 1..=2, i in 2..=3 island.
+        tm[tv.nx + 6] = false;
+        tm[3 * tv.nx + 5] = false;
+
+        let target = CGridTarget::CGrid {
+            grid: tv,
+            weighting: StaggerWeighting::Area,
+            dry_value: 0.0,
+        };
+        let (u_out, v_out) = regrid_cgrid_vector(
+            &u_in,
+            &v_in,
+            1,
+            &sv,
+            &target,
+            CGridRegridMethod::Conservative,
+            MissingValueMode::MissingIfAll,
+            StaggerWeighting::Flux,
+            CoastlineMode::WetOnly,
+            E3Slice::None,
+            E3Slice::None,
+            Some(&tm),
+        )
+        .expect("C->C with target_mask should succeed");
+
+        // Faces wet on tgt but touching target_mask == false become NaN
+        assert!(u_out[tv.nx + 5].is_nan());
+        assert!(u_out[tv.nx + 6].is_nan());
+        assert!(u_out[3 * tv.nx + 4].is_nan());
+        assert!(u_out[3 * tv.nx + 5].is_nan());
+        assert!(v_out[2 * tv.nx + 5].is_nan());
+        assert!(v_out[3 * tv.nx + 5].is_nan());
+        // Pre-existing dry southern rim / island faces keep dry_value (0.0)
+        assert_eq!(u_out[0], 0.0);
+        assert_eq!(u_out[tv.nx + 1], 0.0);
+        // Unmasked wet faces remain finite
+        assert!(u_out[tv.nx + 4].is_finite());
+        assert!(v_out[tv.nx + 4].is_finite());
     }
 }
