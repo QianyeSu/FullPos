@@ -1063,8 +1063,22 @@ pub fn fpps_with_config(
     extrap: &PpExtrapConfig,
 ) -> Result<Vec<f64>> {
     extrap.validate()?;
-    if use_default_thermo(constants) {
-        fpps_impl(
+    match constants {
+        Some(c) if !use_default_thermo(Some(c)) => fpps_impl(
+            temperature,
+            specific_humidity,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            orography_geopotential,
+            height_levels_m,
+            above_sea,
+            c.into_effective_custom()?,
+            extrap,
+        ),
+        _ => fpps_impl(
             temperature,
             specific_humidity,
             ncol,
@@ -1077,24 +1091,7 @@ pub fn fpps_with_config(
             above_sea,
             DefaultThermo,
             extrap,
-        )
-    } else {
-        fpps_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            orography_geopotential,
-            height_levels_m,
-            above_sea,
-            constants
-                .expect("non-default thermo guaranteed by !use_default_thermo")
-                .into_effective_custom()?,
-            extrap,
-        )
+        ),
     }
 }
 
@@ -1515,8 +1512,19 @@ pub fn temperature_pressures_with_config(
     extrap: &PpExtrapConfig,
 ) -> Result<Vec<f64>> {
     extrap.validate()?;
-    if use_default_thermo(constants) {
-        temperature_pressures_impl(
+    match constants {
+        Some(c) if !use_default_thermo(Some(c)) => temperature_pressures_impl(
+            temperature,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            levels,
+            c.into_effective_custom()?,
+            extrap,
+        ),
+        _ => temperature_pressures_impl(
             temperature,
             ncol,
             nlev,
@@ -1526,21 +1534,7 @@ pub fn temperature_pressures_with_config(
             levels,
             DefaultThermo,
             extrap,
-        )
-    } else {
-        temperature_pressures_impl(
-            temperature,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            levels,
-            constants
-                .expect("non-default thermo guaranteed by !use_default_thermo")
-                .into_effective_custom()?,
-            extrap,
-        )
+        ),
     }
 }
 
