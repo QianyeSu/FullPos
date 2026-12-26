@@ -1186,25 +1186,25 @@ fn lightning_and_nox_reject_bottom_up_vertical_ordering() {
         let mut p_nonpos = fx.p.clone();
         p_nonpos[mid] = bad_top_p;
         let mono_res = diagnose_lightning_batch(
-            LightningMode::Lopez2016,
             &p_nonpos,
-            &fx.t,
-            &fx.plu,
-            &fx.pmfu,
             &fx.p_half,
             &fx.geoh,
             &fx.geof,
-            &fx.pgaw,
-            &fx.cape,
+            &fx.t,
+            &fx.plu,
+            &fx.pmfu,
             &fx.pfplcl,
             &fx.pfplcn,
             None,
+            &fx.pgaw,
+            &fx.cape,
             &fx.ldcum,
             &fx.ldland,
             &fx.kcbot,
             &fx.kctop,
             nlev,
             1,
+            LightningMode::Lopez2016,
             None,
         )
         .unwrap();
@@ -1257,7 +1257,8 @@ fn lightning_and_nox_reject_bottom_up_vertical_ordering() {
                 mid,
             )
             .unwrap();
-        let split_res = split_acc.finish().unwrap();
+        let split_res = split_acc.finalize().unwrap();
+        assert!(mono_res.flash_total[0].is_nan());
         assert_eq!(mono_res.flash_total.len(), split_res.flash_total.len());
         for (a, b) in mono_res
             .flash_total
