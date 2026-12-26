@@ -1181,6 +1181,96 @@ fn lightning_and_nox_reject_bottom_up_vertical_ordering() {
         )
         .is_ok());
 
+    // Split-chunk vs monolithic parity when chunk top boundary has non-positive pressure (p[mid] <= 0)
+    for bad_top_p in [0.0_f64, -500.0_f64] {
+        let mut p_nonpos = fx.p.clone();
+        p_nonpos[mid] = bad_top_p;
+        let mono_res = diagnose_lightning_batch(
+            LightningMode::Lopez2016,
+            &p_nonpos,
+            &fx.t,
+            &fx.plu,
+            &fx.pmfu,
+            &fx.p_half,
+            &fx.geoh,
+            &fx.geof,
+            &fx.pgaw,
+            &fx.cape,
+            &fx.pfplcl,
+            &fx.pfplcn,
+            None,
+            &fx.ldcum,
+            &fx.ldland,
+            &fx.kcbot,
+            &fx.kctop,
+            nlev,
+            1,
+            None,
+        )
+        .unwrap();
+
+        let mut split_acc = StreamingLightningAccumulator::new(
+            nlev,
+            1,
+            LightningMode::Lopez2016,
+            &fx.p_half[nlev..],
+            &fx.geoh[nlev..],
+            &fx.pgaw,
+            &fx.cape,
+            &fx.ldcum,
+            &fx.ldland,
+            &fx.kcbot,
+            &fx.kctop,
+            None,
+            None,
+        )
+        .unwrap();
+        split_acc
+            .feed_chunk(
+                &p_nonpos[mid..],
+                &fx.t[mid..],
+                &fx.plu[mid..],
+                &fx.pmfu[mid..],
+                &fx.p_half[mid..nlev],
+                &fx.geoh[mid..nlev],
+                &fx.geof[mid..],
+                &fx.pfplcl[mid + 1..],
+                &fx.pfplcn[mid + 1..],
+                None,
+                mid,
+                nlev,
+            )
+            .unwrap();
+        split_acc
+            .feed_chunk(
+                &p_nonpos[..mid],
+                &fx.t[..mid],
+                &fx.plu[..mid],
+                &fx.pmfu[..mid],
+                &fx.p_half[..mid],
+                &fx.geoh[..mid],
+                &fx.geof[..mid],
+                &fx.pfplcl[1..mid + 1],
+                &fx.pfplcn[1..mid + 1],
+                None,
+                0,
+                mid,
+            )
+            .unwrap();
+        let split_res = split_acc.finish().unwrap();
+        assert_eq!(mono_res.flash_total.len(), split_res.flash_total.len());
+        for (a, b) in mono_res
+            .flash_total
+            .iter()
+            .zip(split_res.flash_total.iter())
+        {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in mono_res.flash_ctg.iter().zip(split_res.flash_ctg.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
     // Keep fx mutable reference clean
     fx.p.clear();
 }

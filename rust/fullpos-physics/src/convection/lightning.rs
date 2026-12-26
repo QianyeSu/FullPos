@@ -576,10 +576,34 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             &self.last_geof,
             VerticalOrder::Geopotential,
         )?;
-        update_last_finite_bottom_up(p, chunk_levels, self.ncol, &mut self.last_p);
-        update_last_finite_bottom_up(p_half_top, chunk_levels, self.ncol, &mut self.last_p_half);
-        update_last_finite_bottom_up(geoh_top, chunk_levels, self.ncol, &mut self.last_geoh);
-        update_last_finite_bottom_up(geof, chunk_levels, self.ncol, &mut self.last_geof);
+        update_last_finite_bottom_up(
+            p,
+            chunk_levels,
+            self.ncol,
+            &mut self.last_p,
+            VerticalOrder::Pressure,
+        );
+        update_last_finite_bottom_up(
+            p_half_top,
+            chunk_levels,
+            self.ncol,
+            &mut self.last_p_half,
+            VerticalOrder::Pressure,
+        );
+        update_last_finite_bottom_up(
+            geoh_top,
+            chunk_levels,
+            self.ncol,
+            &mut self.last_geoh,
+            VerticalOrder::Geopotential,
+        );
+        update_last_finite_bottom_up(
+            geof,
+            chunk_levels,
+            self.ncol,
+            &mut self.last_geof,
+            VerticalOrder::Geopotential,
+        );
 
         self.expected_k_stop = k_start;
         if self.all_done() {

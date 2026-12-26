@@ -282,6 +282,7 @@ pub(crate) fn update_last_finite_bottom_up<T: FullposFloat>(
     chunk_levels: usize,
     ncol: usize,
     last_finite: &mut [f64],
+    order: VerticalOrder,
 ) {
     if chunk_levels == 0 || ncol == 0 {
         return;
@@ -289,7 +290,7 @@ pub(crate) fn update_last_finite_bottom_up<T: FullposFloat>(
     for (j, slot) in last_finite.iter_mut().enumerate().take(ncol) {
         for lk in 0..chunk_levels {
             let v = slice[lk * ncol + j].to_f64();
-            if v.is_finite() {
+            if is_ordered_sample(order, v) {
                 *slot = v;
                 break;
             }
