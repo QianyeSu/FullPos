@@ -32,6 +32,7 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
+from ._level_order import hybrid_stream_direction
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
     _find_hybrid_dim,
@@ -623,7 +624,8 @@ def _stream_interp_block(
         input_itemsize=work_dtype.itemsize,
     )
     nlev = int(f0_block.sizes[hybrid_dim])
-    for ks, ke in iter_vertical_ranges(acc, nlev=nlev, direction="bottom_up", plan=plan):
+    direction = hybrid_stream_direction(ak_eff, bk, ps_flat)
+    for ks, ke in iter_vertical_ranges(acc, nlev=nlev, direction=direction, plan=plan):
         sl = {hybrid_dim: slice(ks, ke)}
         b0 = extract_chunk_strided(f0_block.isel(sl), hybrid_dim, work_dtype)
         b1 = extract_chunk_strided(f1_block.isel(sl), hybrid_dim, work_dtype) if f1_block is not None else None

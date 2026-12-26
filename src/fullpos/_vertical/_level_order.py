@@ -36,6 +36,11 @@ def hybrid_levels_reversed(ak: Any, bk: Any, ps: Any = None) -> bool:
     return bool(max(spans) > 0.0)
 
 
+def hybrid_stream_direction(ak: Any, bk: Any, ps: Any = None) -> str:
+    """Return ``'top_down'`` for reversed (bottom-to-top) hybrid levels, else ``'bottom_up'``."""
+    return "top_down" if hybrid_levels_reversed(ak, bk, ps) else "bottom_up"
+
+
 def pressure_levels_reversed(p: Any) -> bool:
     """Return ``True`` when 1D pressure decreases with level index."""
     p_arr = np.asarray(p)

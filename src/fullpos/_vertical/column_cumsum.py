@@ -19,7 +19,7 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
-from ._common import normalize_surface_pressure_to_pa, pressure_to_pa_obj
+from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._stream_dispatch import (
     _prod,
@@ -631,17 +631,24 @@ def _stream_column_cumsum(
     out_nlev = nlev + 1 if level_location == "half" else nlev
     out_shape = outer_shape + (out_nlev,) + inner_shape
 
+    surface_pressure = normalize_surface_pressure_to_pa(
+        surface_pressure, allow_lnsp=True, update_attrs=True
+    )
+    p_top = normalize_surface_pressure_to_pa(p_top, allow_lnsp=False, update_attrs=True)
+    p_bottom = normalize_surface_pressure_to_pa(p_bottom, allow_lnsp=False, update_attrs=True)
+
     p_is_nd = False
+    p_in: Any = None
     if hybrid_coefficients is None:
-        p_raw = np.asarray(half_pressures if half_pressures is not None else pressure)
-        p_is_nd = p_raw.ndim > 1
+        p_in = normalize_pressure_input(half_pressures if half_pressures is not None else pressure)
+        p_is_nd = p_in.ndim > 1
 
     if not p_is_nd:
         acc = StreamingColumnCumsumAccumulator(
             arr.shape,
             axis=norm_axis,
-            pressure=pressure,
-            half_pressures=half_pressures,
+            pressure=p_in if (hybrid_coefficients is None and half_pressures is None) else pressure,
+            half_pressures=p_in if (hybrid_coefficients is None and half_pressures is not None) else half_pressures,
             hybrid_coefficients=hybrid_coefficients,
             surface_pressure=surface_pressure,
             p_top=p_top,
@@ -664,8 +671,8 @@ def _stream_column_cumsum(
             fetch_chunk=lambda ks, ke: arr[(slice(None),) * norm_axis + (slice(ks, ke),)],
             explicit_chunk_levels=v_chunk_explicit,
             reversed_levels=_levels_reversed(
-                pressure=pressure,
-                half_pressures=half_pressures,
+                pressure=p_in if half_pressures is None else None,
+                half_pressures=p_in if half_pressures is not None else None,
                 hybrid_coefficients=hybrid_coefficients,
                 surface_pressure=surface_pressure,
             ),
@@ -677,7 +684,7 @@ def _stream_column_cumsum(
     expected_p = nlev + 1 if is_half else nlev
     other_shape = outer_shape + inner_shape
     p_name = "half_pressures" if is_half else "pressure"
-    p_arr = np.asarray(half_pressures if is_half else pressure)
+    p_arr = p_in if is_dataarray(p_in) else np.asarray(p_in)
     if p_arr.ndim != arr.ndim:
         raise ValueError(f"{p_name} must be 1D or have the same ndim ({arr.ndim}) as values, got {p_arr.ndim}D")
     p_other = tuple(s for i, s in enumerate(p_arr.shape) if i != norm_axis)
@@ -689,7 +696,7 @@ def _stream_column_cumsum(
     def _slice_surf(val: Any, sl_nd: tuple[slice, ...], label: str) -> Any:
         if val is None or np.ndim(val) == 0:
             return val
-        s_arr = np.asarray(val)
+        s_arr = np.asarray(val.values if is_dataarray(val) else val)
         if s_arr.shape != other_shape:
             raise ValueError(f"{label} shape {s_arr.shape} must match non-vertical shape {other_shape}")
         sl_other = sl_nd[:norm_axis] + sl_nd[norm_axis + 1 :]
@@ -703,7 +710,7 @@ def _stream_column_cumsum(
     for sl_nd in slices:
         sub = arr if single_slice else arr[sl_nd]
         sub_3d, s_outer, s_inner, _ = view_nd_strided_3d(sub, norm_axis, work_dtype)
-        p_sub = p_arr if single_slice else p_arr[sl_nd]
+        p_sub = np.asarray(p_arr if single_slice else p_arr[sl_nd])
         coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=None if is_half else p_sub,
             half_pressures=p_sub if is_half else None,

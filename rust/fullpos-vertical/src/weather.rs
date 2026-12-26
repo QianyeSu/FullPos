@@ -28,7 +28,10 @@ use crate::fast_math::{fast_exp_f64, fast_foew_and_fodlew_f64_with_tc, fast_ln_f
 use crate::hydrostatic::{gprcp_point_with, validate_hybrid_ab, HybridTopPrefix};
 use crate::ocean::{StridedLayout, SurfaceLayout};
 use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
-use crate::stream_state::{eval_gphpre_layer_fast, FloatSlice, RowBuf};
+use crate::stream_state::{
+    eval_gphpre_layer_fast, validate_hybrid_coeffs, validate_hybrid_monotonicity_range, FloatSlice,
+    RowBuf,
+};
 
 /// Multi-inversion crossing mode for OpenIFS `FPZ0` freezing-level diagnosis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,7 +659,6 @@ fn build_weather_hybrid_prefix(
 #[allow(clippy::too_many_arguments)]
 fn hybrid_layer_hydrostatic(
     k: usize,
-    nlev: usize,
     ak: &[f64],
     bk: &[f64],
     ps: f64,
@@ -681,9 +683,9 @@ fn hybrid_layer_hydrostatic(
         )));
     }
     let dp = p_bot - p_top;
-    if dp == 0.0 {
+    if !p_top.is_finite() || !p_bot.is_finite() || !dp.is_finite() || dp <= 0.0 {
         return Err(FullposError::NumericalError(format!(
-            "gphpre: zero pressure thickness at layer {k}"
+            "gphpre: non-positive pressure thickness at layer {k}: {dp}"
         )));
     }
     if !(k == 0 && has_zero_top) && p_top <= 0.0 {
@@ -692,11 +694,7 @@ fn hybrid_layer_hydrostatic(
         )));
     }
     let (lnpr_k, alph_k) = eval_gphpre_layer_fast(p_top, p_bot, k == 0, has_zero_top, top_pressure);
-    let pf_k = if k + 1 == nlev {
-        0.5 * (p_top + ps)
-    } else {
-        0.5 * (p_top + p_bot)
-    };
+    let pf_k = 0.5 * (p_top + p_bot);
     Ok((p_top, pf_k, lnpr_k, alph_k))
 }
 
@@ -930,6 +928,7 @@ struct FreezingHybridCtx<'a> {
     inv_rg: f64,
     top_pressure: f64,
     has_zero_top: bool,
+    reversed: bool,
     prefix: &'a HybridTopPrefix,
     sub_tile: usize,
 }
@@ -969,8 +968,11 @@ fn run_freezing_hybrid_chunk(
             matches!(ctx.temperature, WeatherStrided::Uniform1D(_)) || n_inner == 1;
         for k in 0..nlev {
             let k_i = k as i32;
+            let phys_k = if ctx.reversed { nlev - 1 - k } else { k };
             if is_uniform_or_1col {
-                let tv = ctx.temperature.get_at(outer, k, col_start, nlev, n_inner);
+                let tv = ctx
+                    .temperature
+                    .get_at(outer, phys_k, col_start, nlev, n_inner);
                 record_fz_sample(
                     &mut sc.first_valid,
                     &mut sc.last_valid,
@@ -987,7 +989,7 @@ fn run_freezing_hybrid_chunk(
             } else {
                 let row = ctx.temperature.read_row_f64(
                     outer,
-                    k,
+                    phys_k,
                     col_start,
                     tile_len,
                     nlev,
@@ -1088,7 +1090,7 @@ fn run_freezing_hybrid_chunk(
 
             // Integrate GPHPRE + GPGEO bottom-up ONLY from nlev-1 down to k_iso
             let mut phi_h_bot = zs_val * ctx.rg;
-            let mut p_bot = ps_val;
+            let mut p_bot = ctx.ak[nlev] + ctx.bk[nlev] * ps_val;
             let mut z_lo = 0.0_f64;
             let mut z_hi = 0.0_f64;
             let mut p_lo = 0.0_f64;
@@ -1099,7 +1101,6 @@ fn run_freezing_hybrid_chunk(
             for k in (k_iso..nlev).rev() {
                 let (p_top, pf_k, lnpr_k, alph_k) = hybrid_layer_hydrostatic(
                     k,
-                    nlev,
                     ctx.ak,
                     ctx.bk,
                     ps_val,
@@ -1108,9 +1109,10 @@ fn run_freezing_hybrid_chunk(
                     ctx.top_pressure,
                     ctx.prefix,
                 )?;
-                let t_k = ctx.temperature.get_at(outer, k, col, nlev, n_inner);
+                let phys_k = if ctx.reversed { nlev - 1 - k } else { k };
+                let t_k = ctx.temperature.get_at(outer, phys_k, col, nlev, n_inner);
                 let r_k = if let Some(ref q_layout) = ctx.specific_humidity {
-                    let qv = q_layout.get_at(outer, k, col, nlev, n_inner);
+                    let qv = q_layout.get_at(outer, phys_k, col, nlev, n_inner);
                     let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
                     gprcp_point_with(q_safe, ctx.thermo).0
                 } else {
@@ -1282,9 +1284,29 @@ fn diagnose_freezing_level_hybrid_core(
         zs.validate(n_outer, n_inner, "z_sfc")?;
     }
 
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let reversed = if let Some((ps_min, ps_max)) = surface_pressure.finite_positive_range() {
+        validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?
+    } else {
+        validate_hybrid_monotonicity_range(ak, bk, nlev, 101325.0, 101325.0)?
+    };
+    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
+        (
+            ak.iter().copied().rev().collect(),
+            bk.iter().copied().rev().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
+        (&ak_rev_buf, &bk_rev_buf)
+    } else {
+        (ak, bk)
+    };
+
     let top_pressure = thermo.top_pressure();
     let (has_zero_top, prefix) =
-        build_weather_hybrid_prefix(ak, bk, nlev, surface_pressure, top_pressure)?;
+        build_weather_hybrid_prefix(ak_eff, bk_eff, nlev, surface_pressure, top_pressure)?;
 
     let total_cols = n_outer * n_inner;
     let rg = thermo.g();
@@ -1292,8 +1314,8 @@ fn diagnose_freezing_level_hybrid_core(
     let ctx = FreezingHybridCtx {
         temperature,
         specific_humidity,
-        ak,
-        bk,
+        ak: ak_eff,
+        bk: bk_eff,
         surface_pressure,
         z_sfc,
         nlev,
@@ -1306,6 +1328,7 @@ fn diagnose_freezing_level_hybrid_core(
         inv_rg: 1.0 / rg,
         top_pressure,
         has_zero_top,
+        reversed,
         prefix: &prefix,
         sub_tile,
     };
@@ -3039,9 +3062,12 @@ fn diagnose_precipitation_type_hybrid_core(
     if let Some(ref q) = specific_humidity {
         q.validate(n_outer, nlev, n_inner, "specific_humidity")?;
     }
+    validate_hybrid_coeffs(ak, bk, nlev)?;
     surface_pressure.validate(n_outer, n_inner, "surface_pressure")?;
     if let Some((ps_min, ps_max)) = surface_pressure.finite_positive_range() {
         validate_ascending_half_pressure_range(ak, bk, ps_min, ps_max)?;
+    } else {
+        validate_ascending_half_pressure_range(ak, bk, 101325.0, 101325.0)?;
     }
     if let Some(ref ts) = t_sfc {
         ts.validate(n_outer, n_inner, "t_sfc")?;
@@ -3734,6 +3760,7 @@ struct CloudHybridCtx<'a> {
     inv_rg: f64,
     top_pressure: f64,
     has_zero_top: bool,
+    reversed: bool,
     prefix: &'a HybridTopPrefix,
     sub_tile: usize,
 }
@@ -3776,8 +3803,11 @@ fn run_cloud_base_hybrid_chunk(
 
         for k in (0..nlev).rev() {
             let k_i = k as i32;
+            let phys_k = if ctx.reversed { nlev - 1 - k } else { k };
             if is_uniform_or_1col {
-                let cv = ctx.cloud_cover.get_at(outer, k, col_start, nlev, n_inner);
+                let cv = ctx
+                    .cloud_cover
+                    .get_at(outer, phys_k, col_start, nlev, n_inner);
                 record_cloud_sample(
                     &mut sc.kb_arr,
                     &mut sc.k_base_arr,
@@ -3794,7 +3824,7 @@ fn run_cloud_base_hybrid_chunk(
             } else {
                 let row = ctx.cloud_cover.read_row_f64(
                     outer,
-                    k,
+                    phys_k,
                     col_start,
                     tile_len,
                     nlev,
@@ -3880,7 +3910,7 @@ fn run_cloud_base_hybrid_chunk(
 
             // Integrate GPHPRE + GPGEO bottom-up ONLY from nlev-1 down to kn
             let mut phi_h_bot = zs_val * ctx.rg;
-            let mut p_bot = ps_val;
+            let mut p_bot = ctx.ak[nlev] + ctx.bk[nlev] * ps_val;
             let mut zb = f64::NAN;
             let mut pb = f64::NAN;
             let mut zc = f64::NAN;
@@ -3896,7 +3926,6 @@ fn run_cloud_base_hybrid_chunk(
             for k in (kn..nlev).rev() {
                 let (p_top, pf_k, lnpr_k, alph_k) = hybrid_layer_hydrostatic(
                     k,
-                    nlev,
                     ctx.ak,
                     ctx.bk,
                     ps_val,
@@ -3905,8 +3934,9 @@ fn run_cloud_base_hybrid_chunk(
                     ctx.top_pressure,
                     ctx.prefix,
                 )?;
+                let phys_k = if ctx.reversed { nlev - 1 - k } else { k };
                 let t_raw = match ctx.temperature {
-                    Some(ref tl) => tl.get_at(outer, k, col, nlev, n_inner),
+                    Some(ref tl) => tl.get_at(outer, phys_k, col, nlev, n_inner),
                     None => f64::NAN,
                 };
                 let t_k = if t_raw.is_finite() {
@@ -3915,7 +3945,7 @@ fn run_cloud_base_hybrid_chunk(
                     ppsta_t_fast_with_tc(pf_k, fast_ln_f64(pf_k), ctx.thermo)
                 };
                 let r_k = if let Some(ref ql) = ctx.specific_humidity {
-                    let qv = ql.get_at(outer, k, col, nlev, n_inner);
+                    let qv = ql.get_at(outer, phys_k, col, nlev, n_inner);
                     let q_safe = if qv.is_finite() { qv.max(0.0) } else { 0.0 };
                     gprcp_point_with(q_safe, ctx.thermo).0
                 } else {
@@ -3939,8 +3969,13 @@ fn run_cloud_base_hybrid_chunk(
                     } else if k == kb_idx {
                         let cc_below = if ctx.interpolate && kb_idx < kb && z_below_base.is_finite()
                         {
+                            let below_phys_k = if ctx.reversed {
+                                nlev - 1 - (kb_idx + 1)
+                            } else {
+                                kb_idx + 1
+                            };
                             ctx.cloud_cover
-                                .get_at(outer, kb_idx + 1, col, nlev, n_inner)
+                                .get_at(outer, below_phys_k, col, nlev, n_inner)
                         } else {
                             f64::NAN
                         };
@@ -3966,8 +4001,13 @@ fn run_cloud_base_hybrid_chunk(
                     } else if k == kc_idx {
                         let cc_below = if ctx.interpolate && kc_idx < kb && z_below_ceil.is_finite()
                         {
+                            let below_phys_k = if ctx.reversed {
+                                nlev - 1 - (kc_idx + 1)
+                            } else {
+                                kc_idx + 1
+                            };
                             ctx.cloud_cover
-                                .get_at(outer, kc_idx + 1, col, nlev, n_inner)
+                                .get_at(outer, below_phys_k, col, nlev, n_inner)
                         } else {
                             f64::NAN
                         };
@@ -3990,7 +4030,8 @@ fn run_cloud_base_hybrid_chunk(
 
             if k_base.is_none() && ctx.lcl_fallback {
                 if let Some(ref ql) = ctx.specific_humidity {
-                    let q0 = ql.get_at(outer, nlev - 1, col, nlev, n_inner);
+                    let bot_phys_k = if ctx.reversed { 0 } else { nlev - 1 };
+                    let q0 = ql.get_at(outer, bot_phys_k, col, nlev, n_inner);
                     let (zl, pl) =
                         lcl_from_state_with_tc(p_bot_full, t_bot_raw, q0, z_bot_full, ctx.thermo);
                     zb = zl;
@@ -4138,17 +4179,37 @@ fn diagnose_cloud_base_hybrid_core(
         zs.validate(n_outer, n_inner, "z_sfc")?;
     }
 
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let reversed = if let Some((ps_min, ps_max)) = surface_pressure.finite_positive_range() {
+        validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?
+    } else {
+        validate_hybrid_monotonicity_range(ak, bk, nlev, 101325.0, 101325.0)?
+    };
+    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
+        (
+            ak.iter().copied().rev().collect(),
+            bk.iter().copied().rev().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
+        (&ak_rev_buf, &bk_rev_buf)
+    } else {
+        (ak, bk)
+    };
+
     let top_pressure = thermo.top_pressure();
     let (has_zero_top, prefix) =
-        build_weather_hybrid_prefix(ak, bk, nlev, surface_pressure, top_pressure)?;
+        build_weather_hybrid_prefix(ak_eff, bk_eff, nlev, surface_pressure, top_pressure)?;
 
     let total_cols = n_outer * n_inner;
     let rg = thermo.g();
     let sub_tile = fullpos_core::runtime_config::weather_sub_tile_cols();
     let ctx = CloudHybridCtx {
         cloud_cover,
-        ak,
-        bk,
+        ak: ak_eff,
+        bk: bk_eff,
         surface_pressure,
         temperature,
         specific_humidity,
@@ -4164,6 +4225,7 @@ fn diagnose_cloud_base_hybrid_core(
         inv_rg: 1.0 / rg,
         top_pressure,
         has_zero_top,
+        reversed,
         prefix: &prefix,
         sub_tile,
     };

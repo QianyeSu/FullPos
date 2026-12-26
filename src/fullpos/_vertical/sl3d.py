@@ -23,7 +23,12 @@ from ..grids import (
 )
 from ..metadata import append_history, clear_grid_grib_attrs
 from ..native import add_native_runtime_dir
-from ._common import normalize_surface_pressure_to_pa, pressure_unit_scale_to_pa
+from ._common import (
+    normalize_surface_pressure_to_pa,
+    pressure_array_in_pa,
+    pressure_coord_in_pa,
+    pressure_unit_scale_to_pa,
+)
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
     _dataset_has_hybrid_coeffs,
@@ -497,9 +502,9 @@ def _resolve_vertical_spec(
 
     if vc == "pressure":
         if levels is not None:
-            lev_arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+            lev_arr = pressure_array_in_pa(levels, ravel=True)
         elif reference_da is not None and vert_dim is not None and vert_dim in reference_da.coords:
-            lev_arr = np.asarray(reference_da.coords[vert_dim].values, dtype=np.float64).reshape(-1)
+            lev_arr = pressure_coord_in_pa(reference_da.coords[vert_dim], vert_dim)
         else:
             raise ValueError("pressure vertical coordinate requires `levels`")
         return "pressure", lev_arr, None, None, None

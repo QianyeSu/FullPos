@@ -523,7 +523,7 @@ def test_num_threads_vertical_entrypoints(monkeypatch: pytest.MonkeyPatch) -> No
     ph_tgt = np.array([0.0, 50000.0, 101325.0])
     _ = vertical_conservative_remap(q, ph_src, ph_tgt, num_threads=1)
 
-    ak = np.array([0.0, 10000.0, 25000.0, 50000.0, 0.0, 0.0])
+    ak = np.array([0.0, 10000.0, 25000.0, 25000.0, 15000.0, 0.0])
     bk = np.array([0.0, 0.0, 0.1, 0.3, 0.6, 1.0])
     ps = np.full((3,), 101325.0)
     xr = pytest.importorskip("xarray")

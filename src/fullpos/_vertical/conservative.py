@@ -18,7 +18,14 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
-from ._common import pressure_coord_in_pa, pressure_to_pa_da, pressure_to_pa_obj
+from ._common import (
+    normalize_pressure_input,
+    normalize_surface_pressure_to_pa,
+    pressure_array_in_pa,
+    pressure_coord_in_pa,
+    pressure_to_pa_da,
+    pressure_to_pa_obj,
+)
 from ._hybrid import (
     _dataset_has_hybrid_coeffs,
     _find_hybrid_dim,
@@ -114,7 +121,7 @@ def pressure_half_levels_from_centers(levels) -> np.ndarray:
     by half the adjacent spacing, with the low-pressure boundary clamped at ``0.0 Pa``.
     Preserves ascending (top-to-bottom) or descending (bottom-to-top) input ordering.
     """
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+    arr = pressure_array_in_pa(levels, ravel=True)
     if arr.size < 2:
         raise ValueError(
             "target_levels requires at least 2 pressure levels to infer layer interfaces; "
@@ -154,6 +161,7 @@ def _prepare_surface_pressure(
     ncol: int,
     name: str,
 ) -> np.ndarray:
+    ps = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
     arr = np.asarray(ps, dtype=np.float64)
     if not other_shape:
         if arr.size != 1:
@@ -175,15 +183,17 @@ def _prepare_half_pressures(
     expected_n: int | None,
     name: str,
 ) -> tuple[np.ndarray, int]:
-    arr = np.asarray(p_half)
+    p_norm = normalize_pressure_input(p_half)
+    arr = p_norm if is_dataarray(p_norm) else np.asarray(p_norm)
     p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     other_shape = outer_shape + inner_shape
     if arr.ndim == 1:
-        if arr.size < 2:
-            raise ValueError(f"{name} must contain at least 2 half-level interfaces, got {arr.size}")
-        if expected_n is not None and arr.size != expected_n:
-            raise ValueError(f"{name} length {arr.size} must equal nlev + 1 ({expected_n})")
-        out = arr if (arr.dtype == p_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=p_dtype)
+        arr_1d = np.asarray(arr)
+        if arr_1d.size < 2:
+            raise ValueError(f"{name} must contain at least 2 half-level interfaces, got {arr_1d.size}")
+        if expected_n is not None and arr_1d.size != expected_n:
+            raise ValueError(f"{name} length {arr_1d.size} must equal nlev + 1 ({expected_n})")
+        out = arr_1d if (arr_1d.dtype == p_dtype and arr_1d.flags.c_contiguous) else np.ascontiguousarray(arr_1d, dtype=p_dtype)
         return out, int(out.size - 1)
     if arr.ndim != len(other_shape) + 1:
         raise ValueError(
@@ -199,7 +209,7 @@ def _prepare_half_pressures(
         raise ValueError(f"{name} must contain at least 2 half-level interfaces along axis {norm_axis}")
     if expected_n is not None and n_if != expected_n:
         raise ValueError(f"{name} axis {norm_axis} size {n_if} must equal nlev + 1 ({expected_n})")
-    view_3d, _, _, _ = view_nd_strided_3d(arr, norm_axis, p_dtype)
+    view_3d, _, _, _ = view_nd_strided_3d(np.asarray(arr), norm_axis, p_dtype)
     return view_3d, int(n_if - 1)
 
 
@@ -232,6 +242,7 @@ def _check_hybrid_over_ps_range(
     ak: np.ndarray, bk: np.ndarray, ps: np.ndarray, label: str, ps_label: str
 ) -> None:
     """Validate hybrid ``(ak, bk)`` ordering across the full surface-pressure range."""
+    ps = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
     ps64 = np.asarray(ps, dtype=np.float64).reshape(-1)
     if ps64.size == 0:
         return

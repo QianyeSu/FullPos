@@ -22,6 +22,7 @@ from ._common import (
     pressure_to_pa_obj,
     pressure_unit_scale_to_pa,
 )
+from ._level_order import hybrid_stream_direction
 from ._hybrid import (
     _coefficients_from_source,
     _find_surface_pressure_in_dataset,
@@ -660,10 +661,11 @@ def diagnose_freezing_level(
         if ak_np is not None and bk_np is not None and sp_np is not None and gh_np is None and should_stream:
             from .streaming import StreamingFreezingLevelAccumulator
 
+            sp_cols = _flatten_surface_to_columns(sp_np, other_shape)
             acc = StreamingFreezingLevelAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                _flatten_surface_to_columns(sp_np, other_shape),
+                sp_cols,
                 z_sfc=None if zs_arr is None else _flatten_surface_to_columns(zs_arr, other_shape),
                 target_temp=float(target_temp),
                 crossing_mode=str(crossing_mode),
@@ -674,7 +676,7 @@ def diagnose_freezing_level(
             res = _run_early_exit_hybrid_stream(
                 acc,
                 nlev=int(t_arr.shape[norm_ax]),
-                direction="bottom_up",
+                direction=hybrid_stream_direction(ak_np, bk_np, sp_cols),
                 explicit_chunk_levels=v_chunk_explicit,
                 fetch_fn=lambda ks, ke: (
                     _view_vertical_window(t_arr, ks, ke, vdim=None, axis=norm_ax, dtype=out_dtype),
@@ -776,10 +778,11 @@ def _freezing_level(
             from .streaming import StreamingFreezingLevelAccumulator
 
             sp_blk = _slice_weather_obj(sp_obj, selection, t_dims, vdim)
+            sp_cols = _flatten_surface(sp_blk, target_shape=block_surf_shape)
             acc = StreamingFreezingLevelAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                _flatten_surface(sp_blk, target_shape=block_surf_shape),
+                sp_cols,
                 z_sfc=_flatten_surface(zs_blk, target_shape=block_surf_shape),
                 target_temp=float(target_temp),
                 crossing_mode=str(crossing_mode),
@@ -796,7 +799,7 @@ def _freezing_level(
             res = _run_early_exit_hybrid_stream(
                 acc,
                 nlev=int(t_blk.sizes[vdim]),
-                direction="bottom_up",
+                direction=hybrid_stream_direction(ak_np, bk_np, sp_cols),
                 explicit_chunk_levels=v_chunk_explicit,
                 storage_chunk_levels=storage_chunk_levels,
                 fetch_fn=_fetch_fz,
@@ -1161,10 +1164,11 @@ def diagnose_wind_gust(
                     selection: dict[str, slice], u_blk: Any, b_shape: tuple[int, ...]
                 ) -> dict[str, np.ndarray]:
                     v_blk = slice_aligned(v_blk_da, selection)
+                    sp_blk_g = _slice_weather_obj(sp_obj, selection, u_dims, vdim)
                     acc = _build_wind_gust_accumulator(
                         ak_np,
                         bk_np,
-                        _slice_weather_obj(sp_obj, selection, u_dims, vdim),
+                        sp_blk_g,
                         _slice_weather_obj(u10_obj, selection, u_dims, vdim),
                         _slice_weather_obj(v10_obj, selection, u_dims, vdim),
                         target_shape=b_shape,
@@ -1193,7 +1197,7 @@ def diagnose_wind_gust(
                     res_b = _run_early_exit_hybrid_stream(
                         acc,
                         nlev=int(u_blk.sizes[vdim]),
-                        direction="bottom_up",
+                        direction=hybrid_stream_direction(ak_np, bk_np, sp_blk_g),
                         explicit_chunk_levels=v_chunk_explicit,
                         storage_chunk_levels=storage_chunk_levels,
                         fetch_fn=_fetch_wg,
@@ -1267,7 +1271,7 @@ def diagnose_wind_gust(
             res = _run_early_exit_hybrid_stream(
                 acc,
                 nlev=nlev,
-                direction="bottom_up",
+                direction=hybrid_stream_direction(ak_np, bk_np, sp_np),
                 explicit_chunk_levels=v_chunk_explicit,
                 fetch_fn=lambda ks, ke: (
                     _view_vertical_window(u_arr, ks, ke, vdim=None, axis=norm_ax, dtype=work_dtype),
@@ -1572,7 +1576,7 @@ def diagnose_precipitation_type(
             res = _run_early_exit_hybrid_stream(
                 acc,
                 nlev=int(t_arr.shape[norm_ax]),
-                direction="bottom_up",
+                direction=hybrid_stream_direction(ak_np, bk_np, sp_flat),
                 explicit_chunk_levels=v_chunk_explicit,
                 fetch_fn=_fetch_ptype_chunk,
             )
@@ -1740,7 +1744,7 @@ def _ptype(
             res = _run_early_exit_hybrid_stream(
                 acc,
                 nlev=int(t_blk.sizes[vdim]),
-                direction="bottom_up",
+                direction=hybrid_stream_direction(ak_np, bk_np, sp_flat),
                 explicit_chunk_levels=v_chunk_explicit,
                 storage_chunk_levels=storage_chunk_levels,
                 fetch_fn=_fetch_ptype,
@@ -1963,10 +1967,11 @@ def diagnose_cloud_base(
         ):
             from .streaming import StreamingCloudBaseAccumulator
 
+            sp_cols = _flatten_surface_to_columns(sp_np, other_shape)
             acc = StreamingCloudBaseAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                _flatten_surface_to_columns(sp_np, other_shape),
+                sp_cols,
                 z_sfc=None if zs_arr is None else _flatten_surface_to_columns(zs_arr, other_shape),
                 base_threshold=float(base_threshold),
                 ceiling_threshold=float(ceiling_threshold),
@@ -1976,7 +1981,7 @@ def diagnose_cloud_base(
             res = _run_early_exit_hybrid_stream(
                 acc,
                 nlev=int(cc_arr.shape[norm_ax]),
-                direction="bottom_up",
+                direction=hybrid_stream_direction(ak_np, bk_np, sp_cols),
                 explicit_chunk_levels=v_chunk_explicit,
                 fetch_fn=lambda ks, ke: (
                     _view_vertical_window(cc_arr, ks, ke, vdim=None, axis=norm_ax, dtype=out_dtype),
@@ -2168,10 +2173,11 @@ def _cloud_base(
             t_blk = slice_aligned(t_obj, selection)
             q_blk = slice_aligned(q_obj, selection)
             sp_blk = _slice_weather_obj(sp_obj, selection, cc_dims, vdim)
+            sp_cols = _flatten_surface(sp_blk, target_shape=block_surf_shape)
             acc = StreamingCloudBaseAccumulator.hybrid(
                 ak_np,
                 bk_np,
-                _flatten_surface(sp_blk, target_shape=block_surf_shape),
+                sp_cols,
                 z_sfc=_flatten_surface(zs_blk, target_shape=block_surf_shape),
                 base_threshold=float(base_threshold),
                 ceiling_threshold=float(ceiling_threshold),
@@ -2190,7 +2196,7 @@ def _cloud_base(
             res = _run_early_exit_hybrid_stream(
                 acc,
                 nlev=int(cc_blk.sizes[vdim]),
-                direction="bottom_up",
+                direction=hybrid_stream_direction(ak_np, bk_np, sp_cols),
                 explicit_chunk_levels=v_chunk_explicit,
                 storage_chunk_levels=storage_chunk_levels,
                 fetch_fn=_fetch_cb,

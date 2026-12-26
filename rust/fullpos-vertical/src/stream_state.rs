@@ -415,15 +415,15 @@ pub(crate) fn validate_hybrid_coeffs(ak: &[f64], bk: &[f64], nlev: usize) -> Res
     Ok(())
 }
 
-fn prepare_hybrid_geom_validated(
+/// Validate hybrid half-level pressure strict monotonicity across `[ps_min, ps_max]`
+/// and return `true` when levels are ordered bottom-up (descending pressure).
+pub(crate) fn validate_hybrid_monotonicity_range(
     ak: &[f64],
     bk: &[f64],
     nlev: usize,
-    ps: &[f64],
-    ncol: usize,
-) -> Result<HybridGeomCore> {
-    let (ps_min, ps_max) = validate_surface_pressures(ps, ncol)?;
-
+    ps_min: f64,
+    ps_max: f64,
+) -> Result<bool> {
     let check_at = |p_s: f64| -> Result<bool> {
         let first = ak[0] + bk[0] * p_s;
         let last = ak[nlev] + bk[nlev] * p_s;
@@ -470,7 +470,18 @@ fn prepare_hybrid_geom_validated(
             "hybrid half-level ordering reverses across surface pressure range [{ps_min}, {ps_max}]"
         )));
     }
-    let reversed = rev_min;
+    Ok(rev_min)
+}
+
+fn prepare_hybrid_geom_validated(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps: &[f64],
+    ncol: usize,
+) -> Result<HybridGeomCore> {
+    let (ps_min, ps_max) = validate_surface_pressures(ps, ncol)?;
+    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
 
     let mut da = Vec::with_capacity(nlev);
     let mut db = Vec::with_capacity(nlev);

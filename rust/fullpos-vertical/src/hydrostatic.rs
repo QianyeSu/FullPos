@@ -27,6 +27,9 @@ use crate::constants::{
 };
 pub(crate) use crate::pp_chain::should_parallelize;
 use crate::pp_chain::{FloatOutBuf, FloatOutSlice, FloatSlice};
+use crate::stream_state::{
+    validate_hybrid_coeffs, validate_hybrid_monotonicity_range, validate_surface_pressures,
+};
 
 /// Minimum half/full level pressure floor used by legacy PP-chain column wrappers \[Pa\].
 pub(crate) const PP_PRESSURE_FLOOR: f64 = 0.1;
@@ -400,17 +403,17 @@ fn init_gphpre_top(
     rtgr: &mut [f64],
 ) -> Result<usize> {
     if has_zero_top {
-        if presh[1] <= 0.0 {
+        if !presh[0].is_finite() || !presh[1].is_finite() || presh[1] <= 0.0 {
             return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive half-level pressure at level 1: {}",
-                presh[1]
+                "gphpre: invalid half-level pressure at top layer ({}, {})",
+                presh[0], presh[1]
             )));
         }
         let dp0 = presh[1] - presh[0];
-        if dp0 == 0.0 {
-            return Err(FullposError::NumericalError(
-                "gphpre: zero pressure thickness at top model layer".to_string(),
-            ));
+        if !dp0.is_finite() || dp0 <= 0.0 {
+            return Err(FullposError::NumericalError(format!(
+                "gphpre: non-positive pressure thickness at top model layer: {dp0}"
+            )));
         }
         let rdp0 = 1.0 / dp0;
         delp[0] = dp0;
@@ -420,7 +423,7 @@ fn init_gphpre_top(
         rtgr[0] = rdp0 * vdelb[0];
         Ok(1)
     } else {
-        if presh[0] <= 0.0 {
+        if !presh[0].is_finite() || presh[0] <= 0.0 {
             return Err(FullposError::NumericalError(format!(
                 "gphpre: non-positive top half-level pressure: {}",
                 presh[0]
@@ -451,16 +454,16 @@ fn eval_gphpre_xyb_range(
     for k in k_start..k_end {
         let p_bot = presh[k + 1];
         let p_top = presh[k];
-        if p_bot <= 0.0 {
+        if !p_top.is_finite() || !p_bot.is_finite() || p_bot <= 0.0 {
             return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive half-level pressure at level {}: {p_bot}",
+                "gphpre: invalid half-level pressure at level {}: {p_bot}",
                 k + 1
             )));
         }
         let dp = p_bot - p_top;
-        if dp == 0.0 {
+        if !dp.is_finite() || dp <= 0.0 {
             return Err(FullposError::NumericalError(format!(
-                "gphpre: zero pressure thickness at layer {k}"
+                "gphpre: non-positive pressure thickness at layer {k}: {dp}"
             )));
         }
         let rdp = 1.0 / dp;
@@ -514,15 +517,15 @@ fn eval_gphpre_presf_midpoint_range(
     for k in k_start..k_end {
         let p_bot = presh[k + 1];
         let p_top = presh[k];
-        if p_bot <= 0.0 {
+        if !p_top.is_finite() || !p_bot.is_finite() || p_bot <= 0.0 {
             return Err(FullposError::NumericalError(format!(
-                "gphpre: non-positive half-level pressure at level {}: {p_bot}",
+                "gphpre: invalid half-level pressure at level {}: {p_bot}",
                 k + 1
             )));
         }
-        if p_bot == p_top {
+        if p_bot <= p_top {
             return Err(FullposError::NumericalError(format!(
-                "gphpre: zero pressure thickness at layer {k}"
+                "gphpre: non-positive pressure thickness at layer {k}"
             )));
         }
         presf[k] = 0.5 * (p_top + p_bot);
@@ -539,14 +542,17 @@ pub(crate) fn prepare_gphpre_batch(
     laprxpk: bool,
     top_pressure: f64,
 ) -> Result<(Vec<f64>, Vec<f64>, bool, HybridTopPrefix)> {
-    let (vdelb, vc) = build_vdelb_vc(ak, bk);
-    for &p_s in ps {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "surface pressure must be positive and finite, got {p_s}"
-            )));
-        }
+    let nlev = ak.len().saturating_sub(1);
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
+    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
+    if reversed {
+        return Err(FullposError::InvalidArgument(
+            "hybrid half-level pressures must be strictly ascending top-down (level 0 at TOA -> level nlev at surface)"
+                .to_string(),
+        ));
     }
+    let (vdelb, vc) = build_vdelb_vc(ak, bk);
     let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
     let prefix =
         HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, laprxpk)?;
@@ -1517,10 +1523,10 @@ fn run_gppvo_tile(
         let spm_j = spm.get_f64(j);
         let spl_j = spl.get_f64(j);
 
-        // Build half-level and full-level pressures + 1/|delp| (matching fullpos_diagnose_potential_vorticity_c).
+        // Build half-level and full-level pressures + 1/delp (matching fullpos_diagnose_potential_vorticity_c).
         for k in 0..=nlev {
             let p = ak[k] + bk[k] * ps_j;
-            if p < 0.0 || (k > 0 && p <= 0.0) {
+            if !p.is_finite() || p < 0.0 || (k > 0 && p <= 0.0) {
                 return Err(FullposError::NumericalError(format!(
                     "gppvo: invalid half-level pressure {p} at col {j}, half-level {k}"
                 )));
@@ -1535,15 +1541,15 @@ fn run_gppvo_tile(
 
         for k in 0..nlev {
             let pf = 0.5 * (presh[k] + presh[k + 1]);
-            if pf <= 0.0 {
+            if !pf.is_finite() || pf <= 0.0 {
                 return Err(FullposError::NumericalError(format!(
                     "gppvo: non-positive full-level pressure {pf} at col {j}, level {k}"
                 )));
             }
-            let dp = (presh[k + 1] - presh[k]).abs();
-            if dp == 0.0 {
+            let dp = presh[k + 1] - presh[k];
+            if !dp.is_finite() || dp <= 0.0 {
                 return Err(FullposError::NumericalError(format!(
-                    "gppvo: zero pressure thickness at col {j}, level {k}"
+                    "gppvo: non-positive pressure thickness at col {j}, level {k}: {dp}"
                 )));
             }
             rdelp[k] = 1.0 / dp;
@@ -1640,6 +1646,13 @@ fn gppvo_with_gradients_erased(
         return Err(FullposError::dim_mismatch(
             format!("ak/bk half levels = {}", nlev + 1),
             format!("{}", ak.len()),
+        ));
+    }
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let (ps_min, ps_max) = validate_surface_pressures(ps, ncol)?;
+    if validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)? {
+        return Err(FullposError::InvalidArgument(
+            "gppvo: hybrid half-level pressures must be strictly ascending top-down".to_string(),
         ));
     }
     let total = ncol * nlev;

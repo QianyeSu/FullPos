@@ -40,7 +40,9 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..native import add_native_runtime_dir
 from ._common import (
+    normalize_pressure_input,
     normalize_surface_pressure_to_pa,
+    pressure_array_in_pa,
     pressure_coord_in_pa,
     pressure_to_pa_obj,
 )
@@ -700,7 +702,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
     ) -> Any:
         if p_chunk is None:
             return None
-        arr = _as_array(p_chunk)
+        arr = _as_array(normalize_pressure_input(p_chunk))
         if arr.ndim == 1:
             return arr
         eff_ax = self._vertical_axis if vertical_axis is None else vertical_axis
@@ -1174,7 +1176,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         pn = _reshape_chunk_Preserve_dtype(phi, self.ncol, cl, vertical_axis=eff_ax) if phi is not None else None
         ph_norm = None
         if p_half is not None:
-            pa = _as_array(p_half)
+            pa = _as_array(normalize_pressure_input(p_half))
             ph_norm = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1, vertical_axis=eff_ax)
         self._rs.update(int(k_start), int(k_stop), un, vn, qn, tn, pn, ph_norm)
 
@@ -1423,7 +1425,7 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
         vn = _reshape_chunk_Preserve_dtype(values, self.ncol, cl, vertical_axis=eff_ax)
         pn = None
         if src_p_half is not None:
-            pa = _as_array(src_p_half)
+            pa = _as_array(normalize_pressure_input(src_p_half))
             pn = pa if pa.ndim == 1 else _reshape_chunk_Preserve_dtype(pa, self.ncol, cl + 1, vertical_axis=eff_ax)
         self._rs.update(int(k_start), int(k_stop), vn, pn)
 
@@ -1470,7 +1472,7 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
                 np.ascontiguousarray(_as_array(ak), dtype=np.float64),
                 np.ascontiguousarray(_as_array(bk), dtype=np.float64),
                 ps_flat,
-                np.ascontiguousarray(_as_array(target_pressures), dtype=np.float64),
+                pressure_array_in_pa(target_pressures),
                 orog_flat if orog is not None else None,
                 bool(extrapolate),
                 _coerce_const_dict(constants),

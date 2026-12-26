@@ -10,7 +10,12 @@ from .._xarray_compat import import_xarray, is_dataarray
 from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
-from ._common import pressure_to_pa_da
+from ._common import (
+    normalize_surface_pressure_to_pa,
+    pressure_array_in_pa,
+    pressure_to_pa_da,
+)
+from ._level_order import hybrid_stream_direction
 from ._hybrid import (
     _coefficients_from_source,
     _find_hybrid_dim,
@@ -365,12 +370,12 @@ def diagnose_seapre(
     default ``VP00 = 100000 Pa``).
     """
     tc = coerce_constants(constants)
-    para = np.ascontiguousarray(np.atleast_1d(np.asarray(target_pressures, dtype=np.float64)).reshape(-1))
+    para = pressure_array_in_pa(target_pressures, ravel=True)
     fn = _native_vertical_fn("seapre_level_search")
     if standard_pressures is not None:
         if hybrid_coefficients is not None:
             raise ValueError("diagnose_seapre accepts either standard_pressures or hybrid_coefficients, not both")
-        pstpre = np.ascontiguousarray(np.asarray(standard_pressures, dtype=np.float64).reshape(-1))
+        pstpre = pressure_array_in_pa(standard_pressures, ravel=True)
         return np.asarray(fn(para, pstpre, None, None, None, tc), dtype=np.int32)
     if hybrid_coefficients is None:
         raise ValueError("diagnose_seapre requires either standard_pressures=... or hybrid_coefficients=...")
@@ -520,10 +525,11 @@ def diagnose_tropopause(
                 assert ps is not None
                 ps_block = slice_aligned(ps, selection)
                 orog_block = None if orog is None else slice_aligned(orog, selection)
+                ps_flat = flatten_surface_columns(ps_block)
                 acc = StreamingTropopauseAccumulator.hybrid(
                     ak,
                     bk,
-                    flatten_surface_columns(ps_block),
+                    ps_flat,
                     constants=tc,
                     input_itemsize=out_dtype.itemsize,
                     mode=mode,
@@ -540,7 +546,7 @@ def diagnose_tropopause(
                 res = _run_early_exit_hybrid_stream(
                     acc,
                     nlev=int(t_block.sizes[vert_dim]),
-                    direction="bottom_up",
+                    direction=hybrid_stream_direction(ak, bk, ps_flat),
                     explicit_chunk_levels=v_chunk_explicit,
                     storage_chunk_levels=storage_chunk_levels,
                     fetch_fn=_fetch_tropo,
@@ -1332,10 +1338,11 @@ def diagnose_cape_cin(
 
                 assert ps is not None
                 ps_block = slice_aligned(ps, selection)
+                ps_flat = flatten_surface_columns(ps_block)
                 acc = StreamingCapeCinAccumulator.hybrid(
                     ak,
                     bk,
-                    flatten_surface_columns(ps_block),
+                    ps_flat,
                     top_pressure_pa=0.0,
                     constants=tc,
                     input_itemsize=out_dtype.itemsize,
@@ -1350,7 +1357,7 @@ def diagnose_cape_cin(
                 s_res = _run_early_exit_hybrid_stream(
                     acc,
                     nlev=int(t_block.sizes[vert_dim]),
-                    direction="bottom_up",
+                    direction=hybrid_stream_direction(ak, bk, ps_flat),
                     explicit_chunk_levels=v_chunk_explicit,
                     storage_chunk_levels=storage_chunk_levels,
                     fetch_fn=_fetch_cape,
@@ -1610,10 +1617,11 @@ def diagnose_srh(
                 t_block = slice_aligned(temperature, selection)
                 q_block = slice_aligned(specific_humidity, selection)
                 ps_block = slice_aligned(ps, selection)
+                ps_flat = flatten_surface_columns(ps_block)
                 acc = StreamingSrhAccumulator.hybrid(
                     ak,
                     bk,
-                    flatten_surface_columns(ps_block),
+                    ps_flat,
                     su_flat,
                     sv_flat,
                     orog=orog_flat,
@@ -1640,7 +1648,7 @@ def diagnose_srh(
                 s_res = _run_early_exit_hybrid_stream(
                     acc,
                     nlev=int(u_block.sizes[vert_dim]),
-                    direction="bottom_up",
+                    direction=hybrid_stream_direction(ak, bk, ps_flat),
                     explicit_chunk_levels=v_chunk_explicit,
                     storage_chunk_levels=storage_chunk_levels,
                     fetch_fn=_fetch_srh,
@@ -1846,7 +1854,7 @@ def _run_per_col_thermo(
         n_fields=n_fields,
     )
     if pressure is not None:
-        p_arr = np.asarray(pressure, dtype=np.float64)
+        p_arr = pressure_array_in_pa(pressure, dtype=np.float64)
         is_p_1d = p_arr.ndim == 1
         fn = _native_vertical_fn(pres_fn_name)
         ak_1d = bk_1d = ps_1d = None
@@ -1856,7 +1864,8 @@ def _run_per_col_thermo(
         ak, bk = hybrid_coefficients
         ak_1d = np.ascontiguousarray(ak, dtype=np.float64)
         bk_1d = np.ascontiguousarray(bk, dtype=np.float64)
-        ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
+        ps_norm = normalize_surface_pressure_to_pa(surface_pressure, allow_lnsp=True, update_attrs=True)
+        ps_1d = np.ascontiguousarray(np.asarray(ps_norm, dtype=np.float64).reshape(-1))
         p_arr = None
         is_p_1d = False
         fn = _native_vertical_fn(hyb_fn_name)
@@ -2156,7 +2165,8 @@ def pressure_pp2dint(
     ak, bk = hybrid_coefficients
     ak_1d = np.ascontiguousarray(ak, dtype=np.float64)
     bk_1d = np.ascontiguousarray(bk, dtype=np.float64)
-    ps_1d = np.ascontiguousarray(np.asarray(surface_pressure, dtype=np.float64).reshape(-1))
+    ps_norm = normalize_surface_pressure_to_pa(surface_pressure, allow_lnsp=True, update_attrs=True)
+    ps_1d = np.ascontiguousarray(np.asarray(ps_norm, dtype=np.float64).reshape(-1))
     arr = np.asarray(values)
     if arr.ndim < 2:
         raise ValueError("pressure_pp2dint expects at least 2D array (..., nlev)")
@@ -2164,10 +2174,10 @@ def pressure_pp2dint(
     lead_shape, nlev = arr.shape[:-1], arr.shape[-1]
     v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
     if levels is not None:
-        lv = np.ascontiguousarray(levels, dtype=np.float64).reshape(-1)
+        lv = pressure_array_in_pa(levels, ravel=True)
         res = _native_vertical_fn("pressure_pp2dint")(v_2d, ak_1d, bk_1d, ps_1d, lv, bool(log_pressure))
         return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (int(lv.size),))
-    tgt = np.ascontiguousarray(target_pressures, dtype=np.float64)
+    tgt = pressure_array_in_pa(target_pressures)
     nout = tgt.shape[-1]
     res = _native_vertical_fn("column_pressure_pp2dint")(
         v_2d, ak_1d, bk_1d, ps_1d, tgt.reshape((-1, nout)), bool(log_pressure)

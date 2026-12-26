@@ -2983,10 +2983,10 @@ fn apache_927_poro_diff_hybrid_and_empty_batch() {
 
     for j in 0..ncol {
         let phase = (j as f64) * 0.13;
-        // Alternate uphill (0 -> 4000 m) and downhill (4000 m -> 0) and flat (1500 -> 1500 m)
+        // Alternate uphill (0 -> 2500 m) and downhill (2500 m -> 0) and flat (1500 -> 1500 m)
         let (z1, z2) = match j % 3 {
-            0 => (0.0, 4000.0 * RG),
-            1 => (4000.0 * RG, 0.0),
+            0 => (0.0, 2500.0 * RG),
+            1 => (2500.0 * RG, 0.0),
             _ => (1500.0 * RG, 1500.0 * RG),
         };
         poro1[j] = z1;
@@ -3471,4 +3471,283 @@ fn test_streaming_capecin_config_validation_and_foew_tmin_255_283() {
         1e-11,
         "exact t_min == t_ref uses fortran_step(0)=1.0",
     );
+}
+
+#[test]
+fn issue_440_reversed_hybrid_nan_and_descending_diagnostics() {
+    let nlev = 8;
+    let (ak, bk) = ifs_like_ab(nlev);
+    let ak_rev: Vec<f64> = ak.iter().copied().rev().collect();
+    let bk_rev: Vec<f64> = bk.iter().copied().rev().collect();
+    let mut ak_nan_end = ak.clone();
+    ak_nan_end[nlev] = f64::NAN;
+    let mut bk_nan_end = bk.clone();
+    bk_nan_end[nlev] = f64::NAN;
+    let ps = [100_000.0_f64];
+
+    // 1. Monolithic hybrid kernels reject reversed & tail-NaN (ak, bk)
+    assert!(gphpre(&ak_rev, &bk_rev, &ps).is_err());
+    assert!(gphpre(&ak_nan_end, &bk, &ps).is_err());
+    assert!(gphpre(&ak, &bk_nan_end, &ps).is_err());
+    assert!(seapre_hybrid(&[50_000.0], &ak_rev, &bk_rev, None).is_err());
+    assert!(seapre_hybrid(&[50_000.0], &ak_nan_end, &bk, None).is_err());
+
+    let t_col = vec![220.0_f64, 215.0, 220.0, 235.0, 252.0, 268.0, 282.0, 295.0];
+    assert!(
+        diagnose_tropopause_hybrid(&t_col, None, 1, nlev, &ak_rev, &bk_rev, &ps, None, 2).is_err()
+    );
+    assert!(
+        diagnose_tropopause_hybrid(&t_col, None, 1, nlev, &ak_nan_end, &bk, &ps, None, 2).is_err()
+    );
+
+    // 2. SEAPRE descending & NaN / non-monotonic validation
+    let pstpre_asc = [20_000.0_f64, 50_000.0, 85_000.0, 100_000.0];
+    let pstpre_desc: Vec<f64> = pstpre_asc.iter().copied().rev().collect();
+    for &p_tgt in &[500.0_f64, 20_000.0, 65_000.0, 100_000.0, 105_000.0] {
+        let i_asc = seapre(p_tgt, &pstpre_asc).unwrap();
+        let i_desc = seapre(p_tgt, &pstpre_desc).unwrap();
+        assert_close(
+            pstpre_desc[i_desc - 1],
+            pstpre_asc[i_asc - 1],
+            1e-12,
+            "seapre",
+        );
+    }
+    let idx_batch_asc = seapre_batch(&[500.0, 65_000.0, 105_000.0], &pstpre_asc).unwrap();
+    let idx_batch_desc = seapre_batch(&[500.0, 65_000.0, 105_000.0], &pstpre_desc).unwrap();
+    for (ia, id) in idx_batch_asc.iter().zip(idx_batch_desc.iter()) {
+        assert_close(
+            pstpre_desc[(*id - 1) as usize],
+            pstpre_asc[(*ia - 1) as usize],
+            1e-12,
+            "seapre_batch",
+        );
+    }
+    assert!(seapre(50_000.0, &[20_000.0, f64::NAN, 85_000.0, 100_000.0]).is_err());
+    assert!(seapre(50_000.0, &[20_000.0, 85_000.0, 50_000.0, 100_000.0]).is_err());
+
+    // 3. TROPLEV & diagnose_tropopause_pressure on descending 1D/2D pressure
+    let p_asc = [
+        5_000.0_f64,
+        10_000.0,
+        20_000.0,
+        30_000.0,
+        50_000.0,
+        70_000.0,
+        85_000.0,
+        100_000.0,
+    ];
+    let p_desc: Vec<f64> = p_asc.iter().copied().rev().collect();
+    let t_trop_a = [222.0_f64, 215.0, 213.0, 225.0, 250.0, 270.0, 282.0, 292.0];
+    let q_trop_a = [2e-6_f64, 2.5e-6, 4e-6, 5e-5, 5e-4, 2e-3, 6e-3, 1.2e-2];
+    let t_trop_d: Vec<f64> = t_trop_a.iter().copied().rev().collect();
+    let q_trop_d: Vec<f64> = q_trop_a.iter().copied().rev().collect();
+    let kt_a = troplev(&t_trop_a, Some(&q_trop_a), &p_asc, 1, nlev, true, false).unwrap();
+    let kt_d = troplev(&t_trop_d, Some(&q_trop_d), &p_desc, 1, nlev, true, false).unwrap();
+    assert_eq!(kt_d[0], nlev as i32 + 1 - kt_a[0]);
+    for &is_1d in &[true, false] {
+        for mode in 0..=4 {
+            let ref_t = diagnose_tropopause_pressure(
+                &t_trop_a,
+                Some(&q_trop_a),
+                &p_asc,
+                None,
+                1,
+                nlev,
+                is_1d,
+                mode,
+            )
+            .unwrap();
+            let got_t = diagnose_tropopause_pressure(
+                &t_trop_d,
+                Some(&q_trop_d),
+                &p_desc,
+                None,
+                1,
+                nlev,
+                is_1d,
+                mode,
+            )
+            .unwrap();
+            assert_close(got_t.pressure[0], ref_t.pressure[0], 1e-11, "trop p");
+            assert_close(got_t.temperature[0], ref_t.temperature[0], 1e-11, "trop t");
+            assert_eq!(got_t.level_index[0], nlev as i32 + 1 - ref_t.level_index[0]);
+        }
+    }
+    assert!(diagnose_tropopause_pressure(
+        &t_trop_a,
+        None,
+        &[100_000.0, 50_000.0, 70_000.0, 30_000.0, 20_000.0, 10_000.0, 8_000.0, 5_000.0],
+        None,
+        1,
+        nlev,
+        true,
+        2
+    )
+    .is_err());
+
+    // 4. FPCICA & FPCINCAPE on descending pressure + reversed hybrid
+    let p_cape_a = [
+        10_000.0_f64,
+        20_000.0,
+        35_000.0,
+        50_000.0,
+        70_000.0,
+        85_000.0,
+        95_000.0,
+        100_000.0,
+    ];
+    let p_cape_d: Vec<f64> = p_cape_a.iter().copied().rev().collect();
+    let t_cape_a = [205.0_f64, 218.0, 238.0, 256.0, 274.0, 285.0, 294.0, 300.0];
+    let q_cape_a = [1e-5_f64, 5e-5, 3e-4, 1.5e-3, 5e-3, 1.0e-2, 1.5e-2, 1.8e-2];
+    let t_cape_d: Vec<f64> = t_cape_a.iter().copied().rev().collect();
+    let q_cape_d: Vec<f64> = q_cape_a.iter().copied().rev().collect();
+    let cfg_sb = CapeConfig::default();
+    let res_ca = fpcica(
+        &t_cape_a, &q_cape_a, &p_cape_a, 1, nlev, true, None, &cfg_sb,
+    )
+    .unwrap();
+    let res_cd = fpcica(
+        &t_cape_d, &q_cape_d, &p_cape_d, 1, nlev, true, None, &cfg_sb,
+    )
+    .unwrap();
+    assert!(res_ca.cape[0] > 0.0);
+    assert_close(res_cd.cape[0], res_ca.cape[0], 1e-11, "fpcica desc cape");
+    assert_close(res_cd.cin[0], res_ca.cin[0], 1e-11, "fpcica desc cin");
+    let res_in_a = fpcincape_with_config_and_bounds(
+        &t_cape_a,
+        &q_cape_a,
+        &p_cape_a,
+        1,
+        nlev,
+        true,
+        nlev as i32,
+        &cfg_sb,
+        None,
+        &CapeBounds::default(),
+    )
+    .unwrap();
+    let res_in_d = fpcincape_with_config_and_bounds(
+        &t_cape_d,
+        &q_cape_d,
+        &p_cape_d,
+        1,
+        nlev,
+        true,
+        nlev as i32,
+        &cfg_sb,
+        None,
+        &CapeBounds::default(),
+    )
+    .unwrap();
+    assert_close(
+        res_in_d.cape[0],
+        res_in_a.cape[0],
+        1e-11,
+        "fpcincape desc cape",
+    );
+
+    let res_hyb_a =
+        fpcica_hybrid(&t_cape_a, &q_cape_a, 1, nlev, &ak, &bk, &ps, None, &cfg_sb).unwrap();
+    let res_hyb_r = fpcica_hybrid(
+        &t_cape_d, &q_cape_d, 1, nlev, &ak_rev, &bk_rev, &ps, None, &cfg_sb,
+    )
+    .unwrap();
+    assert_close(
+        res_hyb_r.cape[0],
+        res_hyb_a.cape[0],
+        1e-11,
+        "fpcica_hybrid rev",
+    );
+
+    // 5. FPSRH / FPSTRMM / diagnose_srh_geopotential / diagnose_srh_hybrid bottom-up & reversed
+    let geop_td = [80_000.0_f64, 60_000.0, 40_000.0, 20_000.0, 500.0];
+    let geop_bu: Vec<f64> = geop_td.iter().copied().rev().collect();
+    let u_td = [15.0_f64, 12.0, 8.0, 4.0, 0.0];
+    let v_td = [0.0_f64, 4.0, 8.0, 4.0, 0.0];
+    let u_bu: Vec<f64> = u_td.iter().copied().rev().collect();
+    let v_bu: Vec<f64> = v_td.iter().copied().rev().collect();
+    let p_td = [20_000.0_f64, 40_000.0, 60_000.0, 80_000.0, 100_000.0];
+    let p_bu: Vec<f64> = p_td.iter().copied().rev().collect();
+    let dp_neg = [-20_000.0_f64; 5];
+    let srh_td = fpsrh(&u_td, &v_td, &[0.0], &geop_td, &[5.0], &[2.0], 1, 5, 3000.0).unwrap();
+    let srh_bu = fpsrh(&u_bu, &v_bu, &[0.0], &geop_bu, &[5.0], &[2.0], 1, 5, 3000.0).unwrap();
+    assert!(srh_td[0].abs() > 1.0);
+    assert_close(srh_bu[0], srh_td[0], 1e-11, "fpsrh bottom-up");
+    let strm_td = fpstrmm(&u_td, &v_td, &dp_neg, &p_td, &[0.0], &geop_td, 1, 5, 6000.0).unwrap();
+    let strm_bu = fpstrmm(&u_bu, &v_bu, &dp_neg, &p_bu, &[0.0], &geop_bu, 1, 5, 6000.0).unwrap();
+    assert_close(strm_bu.0[0], strm_td.0[0], 1e-11, "fpstrmm u bottom-up");
+    assert_close(strm_bu.1[0], strm_td.1[0], 1e-11, "fpstrmm v bottom-up");
+    let g_td = diagnose_srh_geopotential(
+        &u_td,
+        &v_td,
+        &geop_td,
+        &[0.0],
+        Some(&p_td),
+        Some(&dp_neg),
+        1,
+        5,
+        3000.0,
+        StormMotionMode::BunkersRight,
+        None,
+        None,
+    )
+    .unwrap();
+    let g_bu = diagnose_srh_geopotential(
+        &u_bu,
+        &v_bu,
+        &geop_bu,
+        &[0.0],
+        Some(&p_bu),
+        Some(&dp_neg),
+        1,
+        5,
+        3000.0,
+        StormMotionMode::BunkersRight,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_close(g_bu.srh[0], g_td.srh[0], 1e-11, "bunkers srh bottom-up");
+
+    let u_h_a = [15.0_f64, 13.0, 11.0, 9.0, 7.0, 5.0, 3.0, 1.0];
+    let v_h_a = [0.0_f64, 1.0, 3.0, 5.0, 6.0, 5.0, 3.0, 1.0];
+    let u_h_r: Vec<f64> = u_h_a.iter().copied().rev().collect();
+    let v_h_r: Vec<f64> = v_h_a.iter().copied().rev().collect();
+    let q_h_a = [1e-5_f64; 8];
+    let srh_hyb_a = diagnose_srh_hybrid(
+        &u_h_a,
+        &v_h_a,
+        &t_cape_a,
+        Some(&q_h_a),
+        1,
+        nlev,
+        &ak,
+        &bk,
+        &ps,
+        &[0.0],
+        3000.0,
+        StormMotionMode::Explicit,
+        Some(&[4.0]),
+        Some(&[2.0]),
+    )
+    .unwrap();
+    let srh_hyb_r = diagnose_srh_hybrid(
+        &u_h_r,
+        &v_h_r,
+        &t_cape_d,
+        Some(&q_h_a),
+        1,
+        nlev,
+        &ak_rev,
+        &bk_rev,
+        &ps,
+        &[0.0],
+        3000.0,
+        StormMotionMode::Explicit,
+        Some(&[4.0]),
+        Some(&[2.0]),
+    )
+    .unwrap();
+    assert_close(srh_hyb_r.srh[0], srh_hyb_a.srh[0], 1e-11, "srh_hybrid rev");
 }
