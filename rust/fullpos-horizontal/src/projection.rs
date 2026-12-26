@@ -1418,6 +1418,9 @@ impl PreparedProjection {
                 lon0_rad,
                 ..
             } => {
+                if !lat_deg.is_finite() || !lon_deg.is_finite() {
+                    return (f64::NAN, f64::NAN);
+                }
                 let dlam = wrap_lon_rad_pm_pi(lam - lon0_rad);
                 let x = rk0 * dlam;
                 let y = rk0 * (FRAC_PI_4 + 0.5 * phi).tan().ln() - y_off;
@@ -1837,6 +1840,34 @@ impl PreparedProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mercator_forward_propagates_non_finite_inputs_to_both_coordinates() {
+        let spec = ProjectionSpec::Mercator {
+            lat_ts_deg: 20.0,
+            lat0_deg: 0.0,
+            lon0_deg: 10.0,
+            nx: 4,
+            ny: 4,
+            dx: 10_000.0,
+            dy: 10_000.0,
+            x0: 0.0,
+            y0: 0.0,
+            earth_radius: 6_371_229.0,
+        };
+        let lats = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 30.0, 30.0, 30.0];
+        let lons = [10.0, 10.0, 10.0, f64::NAN, f64::INFINITY, 12.0];
+        let (xs, ys) = spec.forward(&lats, &lons).unwrap();
+        for i in 0..5 {
+            assert!(
+                xs[i].is_nan() && ys[i].is_nan(),
+                "i={i}: ({}, {})",
+                xs[i],
+                ys[i]
+            );
+        }
+        assert!(xs[5].is_finite() && ys[5].is_finite());
+    }
 
     #[test]
     fn spherical_polar_laea_matches_snyder_and_roundtrips_across_equator() {

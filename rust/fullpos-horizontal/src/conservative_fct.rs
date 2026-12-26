@@ -20,7 +20,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use fullpos_core::{runtime_config, FullposError, HealpixOrder, Result};
+use fullpos_core::{runtime_config, FullposError, FullposFloat, HealpixOrder, Result};
 use rayon::prelude::*;
 
 use crate::conservative::{
@@ -3137,6 +3137,26 @@ pub(crate) fn validate_mw_inputs(
     Ok((out_len, per_field_mask))
 }
 
+/// Reject explicit mass weights `dp < 0` (NaN is allowed and treated as missing downstream).
+///
+/// A negative `dp` flips the sign of the mass-weighted numerator and denominator and can push
+/// the recovered mixing ratio outside the source extrema, silently breaking CAAS/FCT bounds.
+pub(crate) fn validate_mw_dp_non_negative<T: FullposFloat>(ctx: &str, dp: &[T]) -> Result<()> {
+    let is_neg = |v: &T| v.to_f64() < 0.0;
+    let found = if should_parallelize(dp.len()) {
+        dp.par_chunks(target_tile_size())
+            .any(|chunk| chunk.iter().any(is_neg))
+    } else {
+        dp.iter().any(is_neg)
+    };
+    if found {
+        return Err(FullposError::InvalidArgument(format!(
+            "{ctx}: dp must be non-negative (found dp < 0)"
+        )));
+    }
+    Ok(())
+}
+
 fn fill_mw_pair_chunk(
     qc: &mut [f64],
     dc: &mut [f64],
@@ -3152,9 +3172,17 @@ fn fill_mw_pair_chunk(
                     Some((a_k, b_k)) => (a_k + b_k * av).abs(),
                     None => av,
                 };
-                qc[k] = qv;
-                dc[k] = d;
-                mc[k] = qv * d;
+                if d == 0.0 {
+                    // Zero-mass cells carry no information about `q`: mask them as missing so
+                    // they cannot pollute the CAAS/FCT extrema bounds.
+                    qc[k] = f64::NAN;
+                    dc[k] = f64::NAN;
+                    mc[k] = f64::NAN;
+                } else {
+                    qc[k] = qv;
+                    dc[k] = d;
+                    mc[k] = qv * d;
+                }
             } else {
                 qc[k] = f64::NAN;
                 dc[k] = f64::NAN;
@@ -3357,6 +3385,16 @@ fn apply_mass_weighted_conservative_fct_impl(
     let n_src = plan_1st.n_src;
     let n_tgt = plan_1st.n_tgt;
     let dp_meta = dp_input.meta();
+    if let MwDpErased::Explicit { dp, .. } = &dp_input {
+        match *dp {
+            FloatSliceIn::F32(s) => {
+                validate_mw_dp_non_negative("mass-weighted conservative_fct", s)?;
+            }
+            FloatSliceIn::F64(s) => {
+                validate_mw_dp_non_negative("mass-weighted conservative_fct", s)?;
+            }
+        }
+    }
     let (out_len, per_field_mask) = validate_mw_inputs(
         "mass-weighted conservative_fct",
         q.len(),
@@ -3934,6 +3972,81 @@ mod tests {
                 assert!(rel < 1.0e-14, "{mode:?} {bounds:?}: rel={rel}");
             }
         }
+    }
+
+    #[test]
+    fn test_mass_weighted_fct_rejects_negative_dp_and_masks_zero_dp() {
+        let src = make_ll_grid(18, 36);
+        let tgt = make_ll_grid(12, 24);
+        let n = src.npoints();
+        let mut q: Vec<f64> = (0..n).map(|i| ((i % 7) as f64) / 6.0).collect();
+        let mut dp = vec![50.0_f64; n];
+        let opts = PropertyPreservationOptions {
+            mode: PropertyPreservation::Fct,
+            bounds: ExtremaBounds::Global,
+            min_val: None,
+            max_val: None,
+        };
+        let run = |q: &[f64], dp: &[f64], order: u8| {
+            apply_mass_weighted_conservative_fct_batch(
+                q,
+                MassWeightDpInput::Explicit { dp, shared: true },
+                1,
+                &src,
+                &tgt,
+                order,
+                SlopeLimiter::None,
+                None,
+                MissingValueMode::Renormalize,
+                false,
+                f64::NAN,
+                false,
+                &opts,
+            )
+        };
+
+        dp[3] = -95.0;
+        for order in [1_u8, 2] {
+            let err = run(&q, &dp, order).unwrap_err();
+            assert!(matches!(err, FullposError::InvalidArgument(_)), "{err:?}");
+        }
+        let err_plain = apply_mass_weighted_conservative_fct_batch(
+            &q,
+            MassWeightDpInput::Explicit {
+                dp: &dp,
+                shared: true,
+            },
+            1,
+            &src,
+            &tgt,
+            2,
+            SlopeLimiter::None,
+            None,
+            MissingValueMode::Renormalize,
+            false,
+            f64::NAN,
+            false,
+            &PropertyPreservationOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err_plain, FullposError::InvalidArgument(_)));
+
+        // A zero-mass cell carrying an outlier value must not widen the global bounds.
+        dp[3] = 0.0;
+        q[3] = 50.0;
+        let (out, _) = run(&q, &dp, 2).unwrap();
+        let mx = out
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mn = out
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f64::INFINITY, f64::min);
+        assert!(mx <= 1.0 + 1.0e-12, "max={mx}");
+        assert!(mn >= -1.0e-12, "min={mn}");
     }
 
     #[test]

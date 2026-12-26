@@ -24,15 +24,15 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::conservative::{
-    apply_hp_target_rings, build_ring_lon_pieces, equatorial_lon_breakpoints, finalize_csr_weights,
-    for_each_ring_pixel_fij, global_conservative_cache, healpix_convex_pieces_ring,
-    healpix_ring_j_k_to_fij, hp_fij_to_nest, hp_fij_to_ring, polar_lon_breakpoints,
-    precompute_healpix_target_geoms, quad_pieces_bbox, visit_lon_piece_overlaps, AreaSpec,
-    ConservativeGrid, ConservativePlan, ConservativePlanScratch, HealpixAnalyticHalf,
-    HealpixAnalyticPixel, Poly2D, Quad2D, QuadtreeMode, RingBandR, RingGridDesc, RingLonSpec,
-    SepRowDenAccum,
+    apply_hp_target_rings, band_dz, band_integral_cos_z, build_ring_lon_pieces,
+    equatorial_lon_breakpoints, finalize_csr_weights, for_each_ring_pixel_fij,
+    global_conservative_cache, healpix_convex_pieces_ring, healpix_ring_j_k_to_fij, hp_fij_to_nest,
+    hp_fij_to_ring, polar_lon_breakpoints, precompute_healpix_target_geoms, quad_pieces_bbox,
+    visit_lon_piece_overlaps, AreaSpec, ConservativeGrid, ConservativePlan,
+    ConservativePlanScratch, HealpixAnalyticHalf, HealpixAnalyticPixel, Poly2D, Quad2D,
+    QuadtreeMode, RingBandR, RingGridDesc, RingLonSpec, SepRowDenAccum,
 };
-use crate::conservative_fct::{validate_mw_inputs, MwDpMeta};
+use crate::conservative_fct::{validate_mw_dp_non_negative, validate_mw_inputs, MwDpMeta};
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
     should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache, Fingerprint,
@@ -103,26 +103,6 @@ fn tangent_basis(c: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let e1 = normalize3(cross3(ref_axis, n_hat));
     let e2 = cross3(n_hat, e1);
     (e1, e2)
-}
-
-/// Antiderivative `F_c(z) = 0.5 * (z * sqrt(1 - z^2) + asin(z))` of `sqrt(1 - z^2)`.
-#[inline]
-fn antideriv_cos_z(z: f64) -> f64 {
-    let zc = z.clamp(-1.0, 1.0);
-    let rho = (1.0 - zc * zc).max(0.0).sqrt();
-    0.5 * (zc * rho + zc.asin())
-}
-
-/// Exact integral `I_c(z_lo, z_hi) = integral_{z_lo}^{z_hi} sqrt(1 - z^2) dz`.
-#[inline]
-fn integral_cos_z(z_lo: f64, z_hi: f64) -> f64 {
-    antideriv_cos_z(z_hi) - antideriv_cos_z(z_lo)
-}
-
-/// Exact integral `I_z(z_lo, z_hi) = integral_{z_lo}^{z_hi} z dz = 0.5 * (z_hi^2 - z_lo^2)`.
-#[inline]
-fn integral_z(z_lo: f64, z_hi: f64) -> f64 {
-    0.5 * (z_hi * z_hi - z_lo * z_lo)
 }
 
 #[inline]
@@ -307,11 +287,11 @@ impl SourceGeom2nd {
         let eval_row_geom = |r: usize| -> RowGeomOut {
             let zh = desc.z_hi[r];
             let zl = desc.z_lo[r];
-            let dz = zh - zl;
-            let ic = integral_cos_z(zl, zh);
-            let iz = integral_z(zl, zh);
-            let phi_lo = zl.clamp(-1.0, 1.0).asin();
-            let phi_hi = zh.clamp(-1.0, 1.0).asin();
+            let phi_lo = desc.phi_lo[r];
+            let phi_hi = desc.phi_hi[r];
+            let dz = band_dz(phi_lo, phi_hi);
+            let ic = band_integral_cos_z(phi_lo, phi_hi);
+            let iz = 0.5 * dz * (zh + zl);
             let row_sc = [
                 zl.clamp(-1.0, 1.0),
                 (1.0 - zl * zl).max(0.0).sqrt(),
@@ -3324,10 +3304,12 @@ impl Conservative2ndPlan {
                 }
                 let z0 = s_zl.max(t_zl);
                 let z1 = s_zh.min(t_zh);
-                let dz_ov = z1 - z0;
+                let p0 = s_desc.phi_lo[rs].max(t_desc.phi_lo[rt]);
+                let p1 = s_desc.phi_hi[rs].min(t_desc.phi_hi[rt]);
+                let dz_ov = band_dz(p0, p1);
                 if dz_ov > 1.0e-15 {
-                    let ic_ov = integral_cos_z(z0, z1);
-                    let iz_ov = integral_z(z0, z1);
+                    let ic_ov = band_integral_cos_z(p0, p1);
+                    let iz_ov = 0.5 * dz_ov * (z1 + z0);
                     let ns = s_desc.nloen[rs];
                     let nt = t_desc.nloen[rt];
                     let tab_idx = if let Some(&idx) = lon_map.get(&(ns, nt)) {
@@ -4335,6 +4317,9 @@ pub fn apply_mass_weighted_conservative_batch<T: FullposFloat>(
             inner_stride: *inner_stride,
         },
     };
+    if let MassWeightDpInput::Explicit { dp, .. } = &dp_input {
+        validate_mw_dp_non_negative("mass-weighted conservative", dp)?;
+    }
     let (out_len, per_field_mask) = validate_mw_inputs(
         "mass-weighted conservative",
         q.len(),

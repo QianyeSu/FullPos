@@ -182,7 +182,9 @@ pub use weights::{
     apply_csr_batch, apply_csr_into_slice, apply_csr_slabs,
     apply_quadratic12_monotonic_stencil_batch, extract_healpix_same_nside_csr, CsrWeights,
 };
-pub use weights_interop::{coo_1based_to_csr, csr_to_coo_1based, OneBasedIndex};
+pub use weights_interop::{
+    canonicalize_csr_rows, coo_1based_to_csr, csr_to_coo_1based, OneBasedIndex,
+};
 
 /// Return the total estimated memory footprint (in bytes) of all currently cached horizontal plans.
 pub fn cached_bytes() -> usize {
