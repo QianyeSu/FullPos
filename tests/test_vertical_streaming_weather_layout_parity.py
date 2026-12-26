@@ -450,5 +450,7 @@ def test_reversed_hybrid_weather_mre_and_monolithic_parity() -> None:
             np.testing.assert_allclose(out_cape_asc[key], mono_cape[key], rtol=1e-11, atol=1e-12, equal_nan=True, err_msg=key)
             np.testing.assert_allclose(out_cape_rev[key], mono_cape[key], rtol=1e-11, atol=1e-12, equal_nan=True, err_msg=key)
         for key in ("lcl_level", "lfc_level", "el_level"):
-            np.testing.assert_array_equal(out_cape_asc[key], mono_cape[key], err_msg=key)
-            np.testing.assert_array_equal(out_cape_rev[key], mono_cape[key], err_msg=key)
+            ref_lvl = mono_cape[key]
+            exp_rev_lvl = np.where(ref_lvl >= 1, nlev + 1 - ref_lvl, -1)
+            np.testing.assert_array_equal(out_cape_asc[key], ref_lvl, err_msg=key)
+            np.testing.assert_array_equal(out_cape_rev[key], exp_rev_lvl, err_msg=key)

@@ -29,6 +29,7 @@ from ._hybrid import (
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
+from ._level_order import hybrid_levels_reversed
 from ._stream_dispatch import (
     align_surface_pressure,
     build_vertical_operator_profile,
@@ -1078,20 +1079,29 @@ def diagnose_msl(
 
     if hybrid_dim is not None:
         ps = align_surface_pressure(temperature, ps)
-        t_star = temperature.isel({hybrid_dim: -1}, drop=True)
         orog = _align_orography_field(temperature, orography_geopotential, hybrid_dim=hybrid_dim)
+        is_rev = False
         try:
             ak, bk = _resolve_checked_hybrid_coefficients(
                 temperature, hybrid_dim, hybrid_coefficients=hybrid_coefficients
             )
-            pbot_ak0 = float(ak[-2])
-            pbot_bk0 = float(bk[-2])
-            pbot_ak1 = float(ak[-1])
-            pbot_bk1 = float(bk[-1])
+            ps_rev_probe = None if is_streaming_dataarray(ps) else np.asarray(ps.values, dtype=np.float64)
+            is_rev = hybrid_levels_reversed(ak, bk, ps_rev_probe)
+            if is_rev:
+                pbot_ak0 = float(ak[1])
+                pbot_bk0 = float(bk[1])
+                pbot_ak1 = float(ak[0])
+                pbot_bk1 = float(bk[0])
+            else:
+                pbot_ak0 = float(ak[-2])
+                pbot_bk0 = float(bk[-2])
+                pbot_ak1 = float(ak[-1])
+                pbot_bk1 = float(bk[-1])
             used_ctstar = True
         except ValueError:
             if hybrid_coefficients is not None:
                 raise
+        t_star = temperature.isel({hybrid_dim: 0 if is_rev else -1}, drop=True)
     else:
         orog = _align_orography_field(ps, orography_geopotential, hybrid_dim=None)
         t_star = _align_orography_field(ps, temperature, hybrid_dim=None)
@@ -1286,11 +1296,8 @@ def _run_rh_slabbed(
                     p_arg = np.ascontiguousarray(p_1d[ks:ke], dtype=np.float64)
                 else:
                     assert ak is not None and bk is not None and ps_flat is not None
-                    ak_lo = ak[ks + 1 : ke + 1].copy()
-                    bk_lo = bk[ks + 1 : ke + 1].copy()
-                    if ke == nlev:
-                        ak_lo[-1] = 0.0
-                        bk_lo[-1] = 1.0
+                    ak_lo = ak[ks + 1 : ke + 1]
+                    bk_lo = bk[ks + 1 : ke + 1]
                     ak_mid = 0.5 * (ak[ks:ke] + ak_lo)
                     bk_mid = 0.5 * (bk[ks:ke] + bk_lo)
                     p_arg = np.ascontiguousarray(ak_mid[None, :] + ps_flat[:, None] * bk_mid[None, :], dtype=np.float64)

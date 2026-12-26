@@ -11,6 +11,7 @@
 use std::any::TypeId;
 
 use fullpos_core::constants::RATM;
+use fullpos_core::streaming::eval_thin_alph_over_eps;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
@@ -529,6 +530,7 @@ fn vertical_velocity_strided_core(
                     };
                     let has_t = temperature.is_some();
                     for kh in 0..=nlev {
+                        let s_kh = skipna_half_s_eff(s_col, kh, nlev, true, skipna);
                         let ug_h = if !has_ug || kh == 0 {
                             0.0
                         } else if kh == nlev {
@@ -556,65 +558,36 @@ fn vertical_velocity_strided_core(
                             }
                         };
                         let val = eval_hybrid_half_val(
-                            &hyb, config, kh, ps_j, s_col[kh], ug_h, dps_dt, t_h, q_kh, thermo,
+                            &hyb, config, kh, ps_j, s_kh, ug_h, dps_dt, t_h, q_kh, thermo,
                         );
                         out_at(kh, val);
                     }
                     return;
                 }
-                match config.output {
-                    VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
-                        // Full-level GPCTY (Simmons & Burridge 1981)
-                        for k in 0..nlev {
-                            let p_top = ak[k] + bk[k] * ps_j;
-                            let p_bot = ak[k + 1] + bk[k + 1] * ps_j;
-                            let dp_k = p_bot - p_top;
-                            let rdp = 1.0 / dp_k;
-                            let (lnpr, alph) = eval_gphpre_layer_fast(
-                                p_top,
-                                p_bot,
-                                k == 0,
-                                has_zero_top,
-                                top_pressure,
-                            );
-                            let p_full = 0.5 * (p_top + p_bot);
-                            let db_k = hyb.db[k];
-                            let rtgr = rdp * (db_k + vc[k] * lnpr * rdp);
-                            let vp = ps_j * ug_at(k);
-                            let dk = div_at(k);
-                            let omega_over_p = rtgr * vp
-                                - rdp * alph * db_k * vp
-                                - alph * dk
-                                - rdp * s_col[k] * lnpr;
-                            let om = omega_over_p * p_full;
-                            let val = if config.output == VerticalVelocityOutput::Omega {
-                                om
-                            } else {
-                                omega_to_w(om, p_full, t_at(k), q_at(k), thermo)
-                            };
-                            out_at(k, val);
-                        }
-                    }
-                    VerticalVelocityOutput::SigmaDot => {
-                        let s_bot = s_col[nlev];
-                        let dps_dt = match dlnps_dt {
-                            Some(dt) => ps_j * dt[j],
-                            None => -s_bot,
-                        };
-                        let p0_ref = RATM;
-                        for k in 0..nlev {
-                            let evel_top = -bk[k] * dps_dt - s_col[k];
-                            let evel_bot = -bk[k + 1] * dps_dt - s_col[k + 1];
-                            let evel_mid = 0.5 * (evel_top + evel_bot);
-                            let d_eta = (ak[k + 1] - ak[k]) / p0_ref + (bk[k + 1] - bk[k]);
-                            let dp_deta = if d_eta.abs() > 1.0e-12 {
-                                ((ak[k + 1] + bk[k + 1] * ps_j) - (ak[k] + bk[k] * ps_j)) / d_eta
-                            } else {
-                                ps_j
-                            };
-                            out_at(k, evel_mid / dp_deta);
-                        }
-                    }
+                let dps_dt = if config.output == VerticalVelocityOutput::SigmaDot {
+                    dlnps_dt.map_or(-s_col[nlev], |dt| ps_j * dt[j])
+                } else {
+                    0.0
+                };
+                for k in 0..nlev {
+                    let s_top = skipna_s_eff(s_col[k], s_col[k + 1], skipna);
+                    let val = eval_hybrid_full_val(
+                        &hyb,
+                        vc[k],
+                        has_zero_top,
+                        config,
+                        k,
+                        ps_j,
+                        s_top,
+                        s_col[k + 1],
+                        div_at(k),
+                        ug_at(k),
+                        dps_dt,
+                        t_at(k),
+                        q_at(k),
+                        thermo,
+                    );
+                    out_at(k, val);
                 }
             };
 
@@ -850,10 +823,17 @@ fn vertical_velocity_strided_core(
                     };
 
                     if config.level_location == LevelLocation::Half {
+                        let forward_s = if let Some(ref p1d) = p1d_opt {
+                            !p1d.reversed
+                        } else {
+                            !nd_reversed
+                        };
                         match p_output {
                             PressureOutput::Omega => {
                                 for kh in 0..=nlev {
-                                    out_at(kh, -s_col[kh]);
+                                    let s_kh =
+                                        skipna_half_s_eff(s_col, kh, nlev, forward_s, skipna);
+                                    out_at(kh, -s_kh);
                                 }
                             }
                             PressureOutput::W {
@@ -861,7 +841,9 @@ fn vertical_velocity_strided_core(
                                 specific_humidity: q_opt,
                             } => {
                                 for kh in 0..=nlev {
-                                    let om = -s_col[kh];
+                                    let s_kh =
+                                        skipna_half_s_eff(s_col, kh, nlev, forward_s, skipna);
+                                    let om = -s_kh;
                                     let p_h = get_p_half(kh);
                                     let tk = if kh == 0 {
                                         t_arr.get_f64(col_idx(0))
@@ -892,8 +874,19 @@ fn vertical_velocity_strided_core(
                             }
                         }
                     } else {
+                        let forward_s = if let Some(ref p1d) = p1d_opt {
+                            !p1d.reversed
+                        } else {
+                            !nd_reversed
+                        };
                         for k in 0..nlev {
-                            let om = -0.5 * (s_col[k] + s_col[k + 1]);
+                            let (s_top, s_cur) = if forward_s {
+                                (s_col[k], s_col[k + 1])
+                            } else {
+                                (s_col[k + 1], s_col[k])
+                            };
+                            let s_top_eff = skipna_s_eff(s_top, s_cur, skipna);
+                            let om = -0.5 * (s_top_eff + s_cur);
                             let val = match p_output {
                                 PressureOutput::Omega => om,
                                 PressureOutput::W {
@@ -1158,12 +1151,29 @@ fn vertical_velocity_strided_core(
                                 }
                             });
                             if config.level_location == LevelLocation::Half {
+                                let forward_s = !p1d.reversed;
                                 for kh in 0..=nlev {
                                     let dst = &mut out_rows[kh];
+                                    let kh_next = if forward_s {
+                                        (kh + 1).min(nlev)
+                                    } else {
+                                        kh.saturating_sub(1)
+                                    };
                                     match p_output {
                                         PressureOutput::Omega => {
                                             for lj in 0..tw {
-                                                out_set_f64(dst, lj, -sc.s_tile[kh * tw + lj]);
+                                                let s_val = sc.s_tile[kh * tw + lj];
+                                                let s_eff = if skipna
+                                                    && s_val.is_nan()
+                                                    && kh > 0
+                                                    && kh < nlev
+                                                    && sc.s_tile[kh_next * tw + lj].is_finite()
+                                                {
+                                                    0.0
+                                                } else {
+                                                    s_val
+                                                };
+                                                out_set_f64(dst, lj, -s_eff);
                                             }
                                         }
                                         PressureOutput::W {
@@ -1172,7 +1182,18 @@ fn vertical_velocity_strided_core(
                                         } => {
                                             let p_h = pressure_1d_half_p(p1d, kh);
                                             for lj in 0..tw {
-                                                let om = -sc.s_tile[kh * tw + lj];
+                                                let s_val = sc.s_tile[kh * tw + lj];
+                                                let s_eff = if skipna
+                                                    && s_val.is_nan()
+                                                    && kh > 0
+                                                    && kh < nlev
+                                                    && sc.s_tile[kh_next * tw + lj].is_finite()
+                                                {
+                                                    0.0
+                                                } else {
+                                                    s_val
+                                                };
+                                                let om = -s_eff;
                                                 let tk = if kh == 0 {
                                                     t_arr.get_f64(v_base + lj)
                                                 } else if kh == nlev {
@@ -1214,13 +1235,18 @@ fn vertical_velocity_strided_core(
                                     }
                                 }
                             } else {
+                                let forward_s = !p1d.reversed;
                                 for k in 0..nlev {
                                     let dst = &mut out_rows[k];
                                     let pk = pressure_1d_full_p(p1d, k);
                                     for lj in 0..tw {
-                                        let om = -0.5
-                                            * (sc.s_tile[k * tw + lj]
-                                                + sc.s_tile[(k + 1) * tw + lj]);
+                                        let (s_top, s_cur) = if forward_s {
+                                            (sc.s_tile[k * tw + lj], sc.s_tile[(k + 1) * tw + lj])
+                                        } else {
+                                            (sc.s_tile[(k + 1) * tw + lj], sc.s_tile[k * tw + lj])
+                                        };
+                                        let s_top_eff = skipna_s_eff(s_top, s_cur, skipna);
+                                        let om = -0.5 * (s_top_eff + s_cur);
                                         let val = match p_output {
                                             PressureOutput::Omega => om,
                                             PressureOutput::W {
@@ -2418,6 +2444,31 @@ fn eval_hybrid_half_val<C: ThermoConstSource>(
     }
 }
 
+#[inline(always)]
+fn skipna_s_eff(s_prev: f64, s_next: f64, skipna: bool) -> f64 {
+    if skipna && s_prev.is_nan() && s_next.is_finite() {
+        0.0
+    } else {
+        s_prev
+    }
+}
+
+#[inline(always)]
+fn skipna_half_s_eff(s_col: &[f64], kh: usize, nlev: usize, forward: bool, skipna: bool) -> f64 {
+    let val = s_col[kh];
+    if !skipna || !val.is_nan() {
+        return val;
+    }
+    if forward {
+        if kh > 0 && kh < nlev && s_col[kh + 1].is_finite() {
+            return 0.0;
+        }
+    } else if kh > 0 && kh < nlev && s_col[kh - 1].is_finite() {
+        return 0.0;
+    }
+    val
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_hybrid_full_val(
     hyb: &HybridGeom,
@@ -2438,22 +2489,40 @@ fn eval_hybrid_full_val(
     let p_top = hyb.ak[k_glob] + hyb.bk[k_glob] * ps_j;
     let p_bot = hyb.ak[k_glob + 1] + hyb.bk[k_glob + 1] * ps_j;
     let dp_k = p_bot - p_top;
+    let s_top_eff = skipna_s_eff(s_top, s_cur, config.skipna);
     match config.output {
         VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
-            let rdp = 1.0 / dp_k;
-            let (lnpr, alph) = eval_gphpre_layer_fast(
-                p_top,
-                p_bot,
-                k_glob == 0,
-                has_zero_top,
-                thermo.top_pressure(),
-            );
-            let p_full = 0.5 * (p_top + p_bot);
+            let is_top = k_glob == 0;
+            let top_p = thermo.top_pressure();
             let db_k = hyb.db[k_glob];
-            let rtgr = rdp * (db_k + vc_k * lnpr * rdp);
+            let (_lnpr, alph, rtgr, rdp_alph, rdp_lnpr) =
+                if is_top && has_zero_top && p_top <= top_p {
+                    let rdp = 1.0 / dp_k;
+                    let (lp, al) = eval_gphpre_layer_fast(p_top, p_bot, true, true, top_p);
+                    (lp, al, rdp * (db_k + vc_k * lp * rdp), rdp * al, rdp * lp)
+                } else if dp_k > 0.0 && p_top > 0.0 && dp_k <= 1.0e-2 * p_top {
+                    let eps = dp_k / p_top;
+                    let lnpr = eps.ln_1p();
+                    let alph_over_eps = eval_thin_alph_over_eps(eps);
+                    let alph = eps * alph_over_eps;
+                    let rtgr = (hyb.bk[k_glob] * (1.0 - alph) + db_k * alph_over_eps) / p_top;
+                    (
+                        lnpr,
+                        alph,
+                        rtgr,
+                        alph_over_eps / p_top,
+                        (1.0 - alph) / p_top,
+                    )
+                } else {
+                    let rdp = 1.0 / dp_k;
+                    let (lp, al) =
+                        eval_gphpre_layer_fast(p_top, p_bot, is_top, has_zero_top, top_p);
+                    (lp, al, rdp * (db_k + vc_k * lp * rdp), rdp * al, rdp * lp)
+                };
+            let p_full = 0.5 * (p_top + p_bot);
             let vp = ps_j * ug_val;
             let om =
-                (rtgr * vp - rdp * alph * db_k * vp - alph * div_val - rdp * s_top * lnpr) * p_full;
+                (rtgr * vp - rdp_alph * db_k * vp - alph * div_val - s_top_eff * rdp_lnpr) * p_full;
             if config.output == VerticalVelocityOutput::Omega {
                 om
             } else {
@@ -2461,7 +2530,7 @@ fn eval_hybrid_full_val(
             }
         }
         VerticalVelocityOutput::SigmaDot => {
-            let evel_top = -hyb.bk[k_glob] * dps_dt - s_top;
+            let evel_top = -hyb.bk[k_glob] * dps_dt - s_top_eff;
             let evel_bot = -hyb.bk[k_glob + 1] * dps_dt - s_cur;
             let evel_mid = 0.5 * (evel_top + evel_bot);
             let d_eta = (hyb.ak[k_glob + 1] - hyb.ak[k_glob]) / RATM
@@ -2744,7 +2813,7 @@ fn run_hybrid_flat_tile(
                         config,
                         ks + lk,
                         ps_j,
-                        *prev_s_val,
+                        skipna_s_eff(*prev_s_val, s_after, config.skipna),
                         ug_h,
                         dps_dt,
                         t_h,
@@ -2911,7 +2980,7 @@ fn run_hybrid_strided_tile(
                         config,
                         k_glob,
                         ps_j,
-                        prev_tile[lj],
+                        skipna_s_eff(prev_tile[lj], s_row[lj], config.skipna),
                         ug_h,
                         dps_dt,
                         t_h,
@@ -3202,7 +3271,8 @@ fn run_pressure_flat_tile(
                         omega_to_w(-s_col[0], p_h, t_cur, q_cur, thermo)
                     }
                 } else {
-                    let om = -*prev_s_val;
+                    let s_kh = skipna_s_eff(*prev_s_val, s_after, config.skipna);
+                    let om = -s_kh;
                     if config.output == VerticalVelocityOutput::Omega {
                         om
                     } else {
@@ -3247,7 +3317,8 @@ fn run_pressure_flat_tile(
             for lk in 0..chunk_levels {
                 let s_idx = if is_first_chunk { lk + 1 } else { lk };
                 let s_cur = s_col[s_idx];
-                let om = -0.5 * (*prev_s_val + s_cur);
+                let s_top_eff = skipna_s_eff(*prev_s_val, s_cur, config.skipna);
+                let om = -0.5 * (s_top_eff + s_cur);
                 let val = if config.output == VerticalVelocityOutput::Omega {
                     om
                 } else {
@@ -3319,7 +3390,8 @@ fn run_pressure_strided_tile(
                     }
                 } else {
                     for lj in 0..tile_cols {
-                        out_buf[lj] = -prev_tile[lj];
+                        let s_kh = skipna_s_eff(prev_tile[lj], s_row[lj], config.skipna);
+                        out_buf[lj] = -s_kh;
                         prev_tile[lj] = s_row[lj];
                     }
                 }
@@ -3362,8 +3434,9 @@ fn run_pressure_strided_tile(
                             }
                             _ => q_cur,
                         };
+                        let s_kh = skipna_s_eff(prev_tile[lj], s_row[lj], config.skipna);
                         out_buf[lj] = omega_to_w(
-                            -prev_tile[lj],
+                            -s_kh,
                             p_h,
                             half_level_avg(prev_t_val, t_cur, config.skipna),
                             q_h,
@@ -3424,13 +3497,15 @@ fn run_pressure_strided_tile(
             if config.output == VerticalVelocityOutput::Omega {
                 for lj in 0..tile_cols {
                     let s_cur = s_row[lj];
-                    out_buf[lj] = -0.5 * (prev_tile[lj] + s_cur);
+                    let s_top_eff = skipna_s_eff(prev_tile[lj], s_cur, config.skipna);
+                    out_buf[lj] = -0.5 * (s_top_eff + s_cur);
                     prev_tile[lj] = s_cur;
                 }
             } else {
                 for lj in 0..tile_cols {
                     let s_cur = s_row[lj];
-                    let om = -0.5 * (prev_tile[lj] + s_cur);
+                    let s_top_eff = skipna_s_eff(prev_tile[lj], s_cur, config.skipna);
+                    let om = -0.5 * (s_top_eff + s_cur);
                     out_buf[lj] = omega_to_w(
                         om,
                         pk,
@@ -3539,8 +3614,11 @@ mod tests {
                 let s_bot = s_half[out_idx(o, nlev, c)];
                 let dps_dt = -s_bot;
                 for k in 0..nlev {
-                    let evel_top = -bk[k] * dps_dt - s_half[out_idx(o, k, c)];
-                    let evel_bot = -bk[k + 1] * dps_dt - s_half[out_idx(o, k + 1, c)];
+                    let s_top = s_half[out_idx(o, k, c)];
+                    let s_bot = s_half[out_idx(o, k + 1, c)];
+                    let s_top_eff = skipna_s_eff(s_top, s_bot, skipna);
+                    let evel_top = -bk[k] * dps_dt - s_top_eff;
+                    let evel_bot = -bk[k + 1] * dps_dt - s_bot;
                     let evel_mid = 0.5 * (evel_top + evel_bot);
                     let d_eta = (ak[k + 1] - ak[k]) / RATM + (bk[k + 1] - bk[k]);
                     let dp_deta = if d_eta.abs() > 1.0e-12 {

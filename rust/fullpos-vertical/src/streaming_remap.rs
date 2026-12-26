@@ -6,8 +6,8 @@
 //! - [`StreamingOceanVerticalAccumulator`]: ocean conservative depth, linear/PCHIP depth, and
 //!   isopycnal cross-chunk streaming using `ChunkSeamState`.
 
-use fullpos_core::constants::RHYDR0;
 use fullpos_core::runtime_config::stream_tile_cols;
+use fullpos_core::streaming::eval_gphpre_layer_fast;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
@@ -1909,7 +1909,12 @@ impl StreamingVerticalInterpAccumulator {
         let target_p: Vec<f64> = target_pressures.iter().map(|v| v.to_f64()).collect();
         let mut target_lnp = Vec::with_capacity(target_p.len());
         for &p in &target_p {
-            if !p.is_finite() || p <= 0.0 {
+            let invalid = if target_is_1d {
+                !p.is_finite() || p <= 0.0
+            } else {
+                p.is_infinite() || p <= 0.0
+            };
+            if invalid {
                 return Err(FullposError::InvalidArgument(format!(
                     "target pressure must be positive and finite, got {p}"
                 )));
@@ -2963,13 +2968,7 @@ fn step_interp_level(
     let out_base = lj * nout;
 
     let (phi_k, dev_k, zfldf_k) = if ctx.has_hydro {
-        let (lnpr, alph) = if k_glob == 0 && p_t <= top_p {
-            ((p_b / top_p).ln(), RHYDR0)
-        } else {
-            let rdp = 1.0 / (p_b - p_t);
-            let ln_ratio = (p_b * (1.0 / p_t)).ln();
-            (ln_ratio, 1.0 - p_t * rdp * ln_ratio)
-        };
+        let (lnpr, alph) = eval_gphpre_layer_fast(p_t, p_b, k_glob == 0, p_t <= top_p, top_p);
         let r_moist = if ctx.has_f1 {
             ctx.thermo.r_moist(v1_k)
         } else {
@@ -3276,6 +3275,19 @@ fn step_interp_level(
 
             for lev in 0..nout {
                 let pt = tp[lev];
+                if !pt.is_finite() {
+                    if tile.assigned[out_base + lev] == 0 {
+                        write_interp_out(
+                            &mut tile.out0,
+                            &mut tile.out1,
+                            out_base + lev,
+                            f64::NAN,
+                            f64::NAN,
+                        );
+                        tile.assigned[out_base + lev] = 1;
+                    }
+                    continue;
+                }
                 let lnp = tlnp[lev];
                 if tile.assigned[out_base + lev] == 0 && pt <= p_top0 {
                     let (val0, val1) = eval_top_point(
@@ -3366,6 +3378,9 @@ impl PpuvItpqParams {
 
     #[inline(always)]
     fn eval(&self, lnp: f64, v0_k: f64, v1_k: f64) -> (f64, f64) {
+        if lnp == self.x1 {
+            return (v0_k, v1_k);
+        }
         let (w1, w2) = ppitpq_weights(lnp, self.x1, self.x2, self.x3, self.zden1, self.zden2);
         let val0 = ppitpq_eval_with_weights(v0_k, self.u2, self.u3, w1, w2);
         let val1 = ppitpq_eval_with_weights(v1_k, self.v2, self.v3, w1, w2);

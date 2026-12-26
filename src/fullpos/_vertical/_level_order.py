@@ -43,7 +43,10 @@ def hybrid_stream_direction(ak: Any, bk: Any, ps: Any = None) -> str:
 
 def pressure_levels_reversed(p: Any) -> bool:
     """Return ``True`` when 1D pressure decreases with level index."""
-    p_arr = np.asarray(p)
+    p_arr = np.asarray(p, dtype=np.float64)
     if p_arr.ndim != 1 or p_arr.size < 2:
         return False
-    return bool(p_arr[0] > p_arr[-1])
+    finite = p_arr[np.isfinite(p_arr)]
+    if finite.size < 2:
+        return False
+    return bool(finite[0] > finite[-1])

@@ -2665,7 +2665,7 @@ impl PrecipTypeTile<'_> {
         col_start: usize,
         k_start: usize,
         chunk_levels: usize,
-        nlev: usize,
+        _nlev: usize,
         ak: &[f64],
         bk: &[f64],
         ps: &[f64],
@@ -2695,11 +2695,7 @@ impl PrecipTypeTile<'_> {
             let off = j * chunk_levels;
             for lk in (0..chunk_levels).rev() {
                 let k_glob = k_start + lk;
-                let pb = if k_glob + 1 == nlev {
-                    ps_j
-                } else {
-                    ak[k_glob + 1] + bk[k_glob + 1] * ps_j
-                };
+                let pb = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                 let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + pb);
                 let tk = t_chunk.get_f64(off + lk);
                 let qk = if USE_WET_BULB {
@@ -2724,7 +2720,7 @@ impl PrecipTypeTile<'_> {
         col_start: usize,
         k_start: usize,
         chunk_levels: usize,
-        nlev: usize,
+        _nlev: usize,
         n_inner: usize,
         ak: &[f64],
         bk: &[f64],
@@ -2766,9 +2762,8 @@ impl PrecipTypeTile<'_> {
             let k_glob = k_start + lk;
             let a0 = ak[k_glob];
             let b0 = bk[k_glob];
-            let is_bottom = k_glob + 1 == nlev;
-            let a1 = if is_bottom { 0.0 } else { ak[k_glob + 1] };
-            let b1 = if is_bottom { 1.0 } else { bk[k_glob + 1] };
+            let a1 = ak[k_glob + 1];
+            let b1 = bk[k_glob + 1];
             let row_off = (o * chunk_levels + lk) * n_inner + col_start;
             let t_row = t_chunk.read_slice_f64(row_off, tile_cols, &mut t_scratch);
             let q_row = if USE_WET_BULB {
@@ -3430,6 +3425,8 @@ impl StreamingCapeCinAccumulator {
         let mut lcl_pressure = take_or_clone_vec(&mut self.lcl_pressure, consume);
         let mut lfc_pressure = take_or_clone_vec(&mut self.lfc_pressure, consume);
         let mut el_pressure = take_or_clone_vec(&mut self.el_pressure, consume);
+        let is_rev = self.hydro.is_reversed();
+        let nlev_i32 = self.nlev as i32;
         if consume {
             drop(std::mem::take(&mut self.zt));
             drop(std::mem::take(&mut self.zqv));
@@ -3440,19 +3437,25 @@ impl StreamingCapeCinAccumulator {
             self.hydro.release_working_buffers();
             self.consumed = true;
         }
-        // Normalize invalid -1 levels cleanly if any
+        // Normalize invalid -1 levels cleanly if any, and remap reversed 1-based indices.
         for idx in 0..self.ncol {
             if lcl_level[idx] < 1 {
                 lcl_level[idx] = -1;
                 lcl_pressure[idx] = f64::NAN;
+            } else if is_rev {
+                lcl_level[idx] = nlev_i32 + 1 - lcl_level[idx];
             }
             if lfc_level[idx] < 1 {
                 lfc_level[idx] = -1;
                 lfc_pressure[idx] = f64::NAN;
+            } else if is_rev {
+                lfc_level[idx] = nlev_i32 + 1 - lfc_level[idx];
             }
             if el_level[idx] < 1 {
                 el_level[idx] = -1;
                 el_pressure[idx] = f64::NAN;
+            } else if is_rev {
+                el_level[idx] = nlev_i32 + 1 - el_level[idx];
             }
         }
         CapeCinResult {
@@ -3645,6 +3648,7 @@ struct TropColHist {
     p2: f64,
     t1: f64,
     t2: f64,
+    valid: u8,
 }
 
 impl Default for TropColHist {
@@ -3655,6 +3659,7 @@ impl Default for TropColHist {
             p2: f64::NAN,
             t1: f64::NAN,
             t2: f64::NAN,
+            valid: 0,
         }
     }
 }
@@ -3703,6 +3708,9 @@ fn test_wmo_cand_at_level(
     if (cand.flags & WMO_CAND_CONFIRMED) != 0 {
         return CandStep::Confirmed;
     }
+    if !t_m.is_finite() || !z_m.is_finite() {
+        return CandStep::Failed;
+    }
     let dz = z_m - cand.z_c;
     if dz <= 1.0 {
         return CandStep::Pending;
@@ -3711,18 +3719,21 @@ fn test_wmo_cand_at_level(
     if z_m <= z_top {
         cand.flags |= WMO_CAND_CHECKED_ANY;
         let mean_gamma = -(t_m - cand.t_c) / dz;
-        if mean_gamma > gamma_wmo {
+        if !(mean_gamma <= gamma_wmo) {
             CandStep::Failed
         } else {
             CandStep::Pending
         }
     } else {
+        if !t_m1.is_finite() || !z_m1.is_finite() {
+            return CandStep::Failed;
+        }
         let denom = z_m - z_m1;
         if denom > 0.0 {
             let frac = (z_top - z_m1) / denom;
             let t_top = t_m1 + frac * (t_m - t_m1);
             let mean_gamma = -(t_top - cand.t_c) / check_depth_m;
-            if mean_gamma > gamma_wmo {
+            if !(mean_gamma <= gamma_wmo) {
                 return CandStep::Failed;
             }
             cand.flags |= WMO_CAND_CHECKED_ANY;
@@ -4638,7 +4649,7 @@ impl<'a> TropopauseTile<'a> {
         col_start: usize,
         k_start: usize,
         chunk_levels: usize,
-        nlev: usize,
+        _nlev: usize,
         ak: &[f64],
         bk: &[f64],
         ps: &[f64],
@@ -4659,11 +4670,7 @@ impl<'a> TropopauseTile<'a> {
             for lk in (0..chunk_levels).rev() {
                 let k_glob = k_start + lk;
                 let p_top = ak[k_glob] + bk[k_glob] * ps_j;
-                let p_bot = if k_glob + 1 == nlev {
-                    ps_j
-                } else {
-                    ak[k_glob + 1] + bk[k_glob + 1] * ps_j
-                };
+                let p_bot = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                 let tk = t_chunk.get_f64(off + lk);
                 let qk = q_chunk.map(|qc| qc.get_f64(off + lk));
                 if refs.step_col::<MODE, NEED_GPGEO>(
@@ -4686,7 +4693,7 @@ impl<'a> TropopauseTile<'a> {
         k_start: usize,
         chunk_levels: usize,
         n_inner: usize,
-        nlev: usize,
+        _nlev: usize,
         ak: &[f64],
         bk: &[f64],
         ps: &[f64],
@@ -4712,7 +4719,6 @@ impl<'a> TropopauseTile<'a> {
             let k_glob = k_start + lk;
             let a0 = ak[k_glob];
             let b0 = bk[k_glob];
-            let is_bottom = k_glob + 1 == nlev;
             let a1 = ak[k_glob + 1];
             let b1 = bk[k_glob + 1];
             let row_off = (o * chunk_levels + lk) * n_inner + col_start;
@@ -4724,7 +4730,7 @@ impl<'a> TropopauseTile<'a> {
                 }
                 let ps_j = ps_row[lj];
                 let p_top = a0 + b0 * ps_j;
-                let p_bot = if is_bottom { ps_j } else { a1 + b1 * ps_j };
+                let p_bot = a1 + b1 * ps_j;
                 let qk = q_row.map(|qr| qr[lj]);
                 if refs.step_col::<MODE, NEED_GPGEO>(
                     lj, ctx, k_glob, ak, bk, ps_j, p_top, p_bot, t_row[lj], qk,
@@ -4792,7 +4798,8 @@ impl TropopauseTileRefs<'_> {
 
         let wmo = &mut self.wmo[lj];
         let dz = z_k - wmo.z1;
-        if dz <= 0.0 {
+        if !(dz > 0.0) || !tk.is_finite() || !h.t1.is_finite() {
+            wmo.prev_gamma = f64::NAN;
             return false;
         }
         let gamma = -(tk - h.t1) / dz;
@@ -5013,6 +5020,12 @@ impl TropopauseTileRefs<'_> {
         qk_opt: Option<f64>,
     ) -> bool {
         let pf = 0.5 * (p_top + p_bot);
+        if tk.is_finite() {
+            self.hist[lj].valid |= 1;
+        }
+        if qk_opt.is_some_and(|q| q.is_finite()) {
+            self.hist[lj].valid |= 2;
+        }
         if MODE == 3 && qk_opt.unwrap_or(0.0) > ctx.config.troplev_q_lower {
             self.q_lower_mask[lj].set(k_glob);
         }
@@ -5149,11 +5162,7 @@ impl TropopauseTileRefs<'_> {
                     while jjlev <= ilevm2 && zpm <= zp600m {
                         let idx_next = jjlev + 1;
                         let p_t = ak[idx_next] + bk[idx_next] * ps_j;
-                        let p_b = if idx_next + 1 == nlev {
-                            ps_j
-                        } else {
-                            ak[idx_next + 1] + bk[idx_next + 1] * ps_j
-                        };
+                        let p_b = ak[idx_next + 1] + bk[idx_next + 1] * ps_j;
                         let p_next_pow = (0.5 * (p_t + p_b)).powf(ctx.rkappa);
                         zpm = (0.5 * (p_next_pow + p_prev_pow)).powf(ctx.inv_rkappa);
                         p_prev_pow = p_next_pow;
@@ -5202,18 +5211,21 @@ impl TropopauseTileRefs<'_> {
             self.record_output(lj, 1, pf, tk, phi_f);
         }
 
-        let can_exit = if MODE == 2 {
-            let wmo_empty = self.wmo[lj].queue.is_empty();
-            pf < ctx.config.wmo_p_min_pa && pf < ctx.config.troplev_p_min_pa && wmo_empty
-        } else if MODE == 4 {
-            let wmo4_st = &self.wmo4[lj];
-            pf < ctx.config.troplev_p_min_pa
-                && h_cur.p1 < ctx.config.troplev_p_min_pa
-                && wmo4_st.zpm0 < ctx.config.troplev_p_min_pa
-                && wmo4_st.queue.is_empty()
-        } else {
-            pf < ctx.config.troplev_p_min_pa
-        };
+        let req_mask = if MODE == 1 || MODE == 3 { 3 } else { 1 };
+        let has_req = (self.hist[lj].valid & req_mask) == req_mask;
+        let can_exit = has_req
+            && if MODE == 2 {
+                let wmo_empty = self.wmo[lj].queue.is_empty();
+                pf < ctx.config.wmo_p_min_pa && pf < ctx.config.troplev_p_min_pa && wmo_empty
+            } else if MODE == 4 {
+                let wmo4_st = &self.wmo4[lj];
+                pf < ctx.config.troplev_p_min_pa
+                    && h_cur.p1 < ctx.config.troplev_p_min_pa
+                    && wmo4_st.zpm0 < ctx.config.troplev_p_min_pa
+                    && wmo4_st.queue.is_empty()
+            } else {
+                pf < ctx.config.troplev_p_min_pa
+            };
         if can_exit {
             self.done[lj] = 1;
             return true;
@@ -5221,6 +5233,38 @@ impl TropopauseTileRefs<'_> {
 
         self.shift_history::<MODE>(lj, pf, tk, qk_opt, z_k, ln_pf);
         false
+    }
+}
+
+impl StreamingTropopauseAccumulator {
+    fn finalize_tropo_outputs(
+        &self,
+        level_index: &mut [i32],
+        pressure: &mut [f64],
+        temperature: &mut [f64],
+        mut geopotential: Option<&mut [f64]>,
+    ) {
+        self.resolve_pending_wmo_into(
+            level_index,
+            pressure,
+            temperature,
+            geopotential.as_deref_mut(),
+        );
+        let req_mask = if self.mode == 1 || self.mode == 3 {
+            3
+        } else {
+            1
+        };
+        for (j, h) in self.hist.iter().enumerate() {
+            if (h.valid & req_mask) != req_mask {
+                level_index[j] = -1;
+                pressure[j] = f64::NAN;
+                temperature[j] = f64::NAN;
+                if let Some(ref mut gz) = geopotential {
+                    gz[j] = f64::NAN;
+                }
+            }
+        }
     }
 }
 
@@ -5297,7 +5341,7 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
         let mut pressure = self.out_p.clone();
         let mut temperature = self.out_t.clone();
         let mut geopotential = self.want_geop.then(|| self.out_z.clone());
-        self.resolve_pending_wmo_into(
+        self.finalize_tropo_outputs(
             &mut level_index,
             &mut pressure,
             &mut temperature,
@@ -5319,7 +5363,7 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
         let mut geopotential = self
             .want_geop
             .then(|| take_or_clone_vec(&mut self.out_z, consume));
-        self.resolve_pending_wmo_into(
+        self.finalize_tropo_outputs(
             &mut level_index,
             &mut pressure,
             &mut temperature,
@@ -6420,9 +6464,26 @@ mod tests {
                 "cape.lfc_p",
             );
             assert_close_nan(&got_cape.el_pressure, &mono_cape.el_pressure, "cape.el_p");
-            assert_eq!(got_cape.lcl_level, mono_cape.lcl_level, "cape.lcl_level");
-            assert_eq!(got_cape.lfc_level, mono_cape.lfc_level, "cape.lfc_level");
-            assert_eq!(got_cape.el_level, mono_cape.el_level, "cape.el_level");
+            let exp_rev = |lvls: &[i32]| -> Vec<i32> {
+                lvls.iter()
+                    .map(|&l| if l >= 1 { nlev as i32 + 1 - l } else { -1 })
+                    .collect()
+            };
+            assert_eq!(
+                got_cape.lcl_level,
+                exp_rev(&mono_cape.lcl_level),
+                "cape.lcl_level"
+            );
+            assert_eq!(
+                got_cape.lfc_level,
+                exp_rev(&mono_cape.lfc_level),
+                "cape.lfc_level"
+            );
+            assert_eq!(
+                got_cape.el_level,
+                exp_rev(&mono_cape.el_level),
+                "cape.el_level"
+            );
         }
     }
 

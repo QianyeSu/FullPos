@@ -28,6 +28,54 @@ use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
 };
 
+#[inline]
+pub(crate) fn copy_ordered_f64<'a>(
+    src: &'a [f64],
+    reversed: bool,
+    scratch: &'a mut Vec<f64>,
+) -> &'a [f64] {
+    if !reversed {
+        src
+    } else {
+        scratch.clear();
+        scratch.extend(src.iter().copied().rev());
+        scratch.as_slice()
+    }
+}
+
+#[inline]
+pub(crate) fn canonicalize_hybrid_ab<'a>(
+    ak: &'a [f64],
+    bk: &'a [f64],
+    ps: &[f64],
+) -> (
+    bool,
+    std::borrow::Cow<'a, [f64]>,
+    std::borrow::Cow<'a, [f64]>,
+) {
+    let nlev = ak.len().saturating_sub(1);
+    let ps_ref = ps
+        .iter()
+        .copied()
+        .find(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(101_325.0);
+    let first = ak[0] + bk[0] * ps_ref;
+    let last = ak[nlev] + bk[nlev] * ps_ref;
+    if first.is_finite() && last.is_finite() && first > last {
+        (
+            true,
+            std::borrow::Cow::Owned(ak.iter().copied().rev().collect()),
+            std::borrow::Cow::Owned(bk.iter().copied().rev().collect()),
+        )
+    } else {
+        (
+            false,
+            std::borrow::Cow::Borrowed(ak),
+            std::borrow::Cow::Borrowed(bk),
+        )
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn invalid_arg(msg: impl Into<String>) -> FullposError {

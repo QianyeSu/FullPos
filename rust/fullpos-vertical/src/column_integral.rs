@@ -773,6 +773,82 @@ pub(crate) fn step_hydrostatic_phi_layer(
     }
 }
 
+/// Estimate missing hydrostatic layer temperature in `ln(p)` across `NaN` gaps when `skipna = true`.
+#[inline]
+fn resolve_skipna_hydro_t<F, G>(
+    nlev: usize,
+    k: usize,
+    reversed: bool,
+    mut t_at: F,
+    mut lnp_at: G,
+) -> f64
+where
+    F: FnMut(usize) -> f64,
+    G: FnMut(usize) -> f64,
+{
+    let tk = t_at(k);
+    if tk.is_finite() {
+        return tk;
+    }
+    let step_up: isize = if reversed { 1 } else { -1 };
+    let find_dir = |dir: isize, t_fn: &mut F, lnp_fn: &mut G| -> Option<(f64, f64)> {
+        let mut idx = k as isize + dir;
+        while idx >= 0 && (idx as usize) < nlev {
+            let ui = idx as usize;
+            let tv = t_fn(ui);
+            if tv.is_finite() {
+                return Some((tv, lnp_fn(ui)));
+            }
+            idx += dir;
+        }
+        None
+    };
+    let above = find_dir(step_up, &mut t_at, &mut lnp_at);
+    let below = find_dir(-step_up, &mut t_at, &mut lnp_at);
+    match (above, below) {
+        (Some((ta, lna)), Some((tb, lnb))) => {
+            let lnk = lnp_at(k);
+            if lna.is_finite() && lnb.is_finite() && lnk.is_finite() && lnb != lna {
+                ta + (tb - ta) * ((lnk - lna) / (lnb - lna))
+            } else {
+                0.5 * (ta + tb)
+            }
+        }
+        (Some((ta, _)), None) => ta,
+        (None, Some((tb, _))) => tb,
+        (None, None) => f64::NAN,
+    }
+}
+
+/// Hydrostatic full-level geopotential step advancing `phi_bot` across `T = NaN` gaps when `skipna = true`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn step_hydrostatic_phi_layer_with_t_fallback(
+    tk: f64,
+    t_hydro_fallback: f64,
+    qk: f64,
+    has_q: bool,
+    lnpr: f64,
+    alph: f64,
+    skipna: bool,
+    thermo: CustomThermo,
+    phi_bot: &mut f64,
+) -> f64 {
+    if tk.is_finite() || !skipna {
+        step_hydrostatic_phi_layer(tk, qk, has_q, lnpr, alph, skipna, thermo, phi_bot)
+    } else {
+        if t_hydro_fallback.is_finite() {
+            let r_moist = if has_q && qk.is_finite() {
+                thermo.r_moist(qk)
+            } else {
+                thermo.rd()
+            };
+            *phi_bot += r_moist * t_hydro_fallback * lnpr;
+        }
+        f64::NAN
+    }
+}
+
 /// Single-layer DSE/MSE/KE accumulation step shared by `column_integral` and `streaming_column`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -3407,8 +3483,31 @@ fn eval_hybrid_hydrostatic_1d_scalar(
         };
         let tk = t.get_f64(off + k);
         let qk = q.map_or(0.0, |qc| qc.get_f64(off + k));
-        let phi_k =
-            step_hydrostatic_phi_layer(tk, qk, has_q, lnpr, alph, skipna, thermo, &mut phi_bot);
+        let t_fb = if skipna && !tk.is_finite() {
+            resolve_skipna_hydro_t(
+                nlev,
+                k,
+                hyb.reversed,
+                |m| t.get_f64(off + m),
+                |m| {
+                    let (mt, mb) = hyb.layer_bounds(m, ps_j);
+                    (0.5 * (mt + mb)).ln()
+                },
+            )
+        } else {
+            tk
+        };
+        let phi_k = step_hydrostatic_phi_layer_with_t_fallback(
+            tk,
+            t_fb,
+            qk,
+            has_q,
+            lnpr,
+            alph,
+            skipna,
+            thermo,
+            &mut phi_bot,
+        );
 
         let w = if has_bounds {
             layer_overlap(p_t, p_b, et, eb)
@@ -3605,8 +3704,32 @@ fn eval_energy_1d_hydro_exact(
         let idx = col_base + k * n_inner;
         let tk = t.get_f64(idx);
         let qk = q.map_or(0.0, |qs| qs.get_f64(idx));
-        let phi_k = step_hydrostatic_phi_layer(
+        let t_fb = if skipna && !tk.is_finite() {
+            resolve_skipna_hydro_t(
+                nlev,
+                k,
+                reversed,
+                |m| t.get_f64(col_base + m * n_inner),
+                |m| {
+                    let mut lnp = 0.0_f64;
+                    if !reversed {
+                        for i in 0..=m {
+                            lnp += lnpr[i];
+                        }
+                    } else {
+                        for i in (m..nlev).rev() {
+                            lnp += lnpr[i];
+                        }
+                    }
+                    lnp - 0.5 * lnpr[m]
+                },
+            )
+        } else {
+            tk
+        };
+        let phi_k = step_hydrostatic_phi_layer_with_t_fallback(
             tk,
+            t_fb,
             qk,
             has_q,
             lnpr[k],
@@ -4501,8 +4624,23 @@ fn run_energy_hyb_hydro_strided_tile(
                 );
                 let tk = ctx.t.get_f64(idx);
                 let qk = ctx.q.map_or(0.0, |qs| qs.get_f64(idx));
-                let phi_k = step_hydrostatic_phi_layer(
+                let t_fb = if ctx.skipna && !tk.is_finite() {
+                    resolve_skipna_hydro_t(
+                        nlev,
+                        k,
+                        ctx.hyb.reversed,
+                        |m| ctx.t.get_f64((o * nlev + m) * n_inner + col_start + lj),
+                        |m| {
+                            let (mt, mb) = ctx.hyb.layer_bounds(m, ps_j);
+                            (0.5 * (mt + mb)).ln()
+                        },
+                    )
+                } else {
+                    tk
+                };
+                let phi_k = step_hydrostatic_phi_layer_with_t_fallback(
                     tk,
+                    t_fb,
                     qk,
                     has_q,
                     lnpr,
@@ -5289,8 +5427,20 @@ fn run_energy_pressure_gen_tile(
                     let is_top = (lo - col_top).abs() <= 1.0e-12;
                     let (lnpr, alph) =
                         eval_gphpre_layer_fast(lo, hydro_hi, is_top, has_zero_top, top_pressure);
-                    step_hydrostatic_phi_layer(
+                    let t_fb = if ctx.skipna && !tk.is_finite() {
+                        resolve_skipna_hydro_t(
+                            nlev,
+                            k,
+                            reversed,
+                            |m| ctx.t.get_f64((o * nlev + m) * n_inner + col_start + lj),
+                            |m| (0.5 * (p_lo_slice[m] + p_hi_slice[m])).ln(),
+                        )
+                    } else {
+                        tk
+                    };
+                    step_hydrostatic_phi_layer_with_t_fallback(
                         tk,
+                        t_fb,
                         qk,
                         has_q,
                         lnpr,

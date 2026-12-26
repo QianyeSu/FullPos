@@ -526,17 +526,18 @@ fn weno_nonuniform_weights(y: f64, ys: [f64; 6]) -> ([[f64; 3]; 3], [f64; 3]) {
 
 #[inline]
 fn weno_smoothness_beta(k: usize, y0: f64, y1: f64, y2: f64, y3: f64) -> f64 {
+    // Shift by y1 so smoothness indicators depend strictly on differences and avoid cancellation
+    // under large constant background offsets (e.g. T ~ 300 K or geopotential ~ 1e5).
+    let d0 = y0 - y1;
+    let d2 = y2 - y1;
+    let d3 = y3 - y1;
     let c = &WENO_ZC[k];
-    (c[0] * y3 * y3
-        + c[1] * y2 * y2
-        + c[2] * y1 * y1
-        + c[3] * y0 * y0
-        + c[4] * y3 * y2
-        + c[5] * y3 * y1
-        + c[6] * y3 * y0
-        + c[7] * y2 * y1
-        + c[8] * y2 * y0
-        + c[9] * y1 * y0)
+    (c[0] * d3 * d3
+        + c[1] * d2 * d2
+        + c[3] * d0 * d0
+        + c[4] * d3 * d2
+        + c[6] * d3 * d0
+        + c[8] * d2 * d0)
         .max(0.0)
 }
 
@@ -6377,6 +6378,28 @@ mod tests {
             )
             .unwrap();
             assert!(out_bad_p.iter().all(|v| v.is_nan()));
+        }
+    }
+
+    #[test]
+    fn test_weno_smoothness_beta_shift_invariant() {
+        let base = [1.0e-5, -2.0e-5, 3.5e-5, -1.5e-5];
+        for (offset, tol) in [(1.0_f64, 1.0e-10), (1.0e6_f64, 1.0e-5)] {
+            for k in 0..3 {
+                let b_base = weno_smoothness_beta(k, base[0], base[1], base[2], base[3]);
+                let b_shift = weno_smoothness_beta(
+                    k,
+                    offset + base[0],
+                    offset + base[1],
+                    offset + base[2],
+                    offset + base[3],
+                );
+                let rel_err = (b_shift - b_base).abs() / b_base.abs().max(1.0e-30);
+                assert!(
+                    rel_err < tol,
+                    "weno_smoothness_beta({k}, offset={offset}) lost precision: b_base={b_base}, b_shift={b_shift}, rel_err={rel_err}"
+                );
+            }
         }
     }
 }

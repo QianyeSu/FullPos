@@ -224,6 +224,14 @@ pub trait MergeableAccumulator: StreamingAccumulator {
     fn merge(&mut self, other: &Self) -> Result<()>;
 }
 
+/// Cancellation-free `alph / eps = (1 - ln(1 + eps) / eps) / eps` for `eps <= 1e-2` (`< 0.5 ulp`).
+#[inline(always)]
+pub fn eval_thin_alph_over_eps(eps: f64) -> f64 {
+    0.5 - eps
+        * (1.0 / 3.0
+            - eps * (0.25 - eps * (0.2 - eps * (1.0 / 6.0 - eps * (1.0 / 7.0 - eps * 0.125)))))
+}
+
 /// Compute `(lnpr, alph)` for a single hydrostatic layer `(p_top < p_bot)`.
 #[inline(always)]
 pub fn eval_gphpre_layer_fast(
@@ -238,9 +246,49 @@ pub fn eval_gphpre_layer_fast(
         (lnpr, RHYDR0)
     } else {
         let dp = p_bot - p_top;
+        if dp > 0.0 && p_top > 0.0 && dp <= 1.0e-2 * p_top {
+            let eps = dp / p_top;
+            let lnpr = eps.ln_1p();
+            let alph = eps * eval_thin_alph_over_eps(eps);
+            (lnpr, alph)
+        } else {
+            let lnpr = fast_ln_f64(p_bot / p_top);
+            let alph = 1.0 - (p_top / dp) * lnpr;
+            (lnpr, alph)
+        }
+    }
+}
+
+/// Compute `(lnpr, alph, rtgr)` for a `NDLNPR = 0` layer with cancellation-free thin-layer stability.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_gphpre_ndlnpr0_layer_fast(
+    p_top: f64,
+    p_bot: f64,
+    bk_top: f64,
+    vdelb: f64,
+    vc: f64,
+    is_top_layer: bool,
+    has_zero_top: bool,
+    top_pressure: f64,
+) -> (f64, f64, f64) {
+    let dp = p_bot - p_top;
+    if is_top_layer && has_zero_top && p_top <= top_pressure {
+        let lnpr = fast_ln_f64(p_bot / top_pressure);
+        (lnpr, RHYDR0, vdelb / dp)
+    } else if dp > 0.0 && p_top > 0.0 && dp <= 1.0e-2 * p_top {
+        let eps = dp / p_top;
+        let lnpr = eps.ln_1p();
+        let alph_over_eps = eval_thin_alph_over_eps(eps);
+        let alph = eps * alph_over_eps;
+        let rtgr = (bk_top * (1.0 - alph) + vdelb * alph_over_eps) / p_top;
+        (lnpr, alph, rtgr)
+    } else {
+        let rdp = 1.0 / dp;
         let lnpr = fast_ln_f64(p_bot / p_top);
-        let alph = 1.0 - (p_top / dp) * lnpr;
-        (lnpr, alph)
+        let alph = 1.0 - p_top * rdp * lnpr;
+        let rtgr = rdp * (vdelb + vc * lnpr * rdp);
+        (lnpr, alph, rtgr)
     }
 }
 

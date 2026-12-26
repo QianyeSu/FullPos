@@ -2009,7 +2009,14 @@ fn run_wind_gust_chunk(ctx: &WindGustCtx<'_>, start: usize, dst: &mut OutSliceMu
             );
         }
 
-        dst.set_f64(local_i, gust.max(spd10));
+        dst.set_f64(
+            local_i,
+            if gust.is_finite() {
+                gust.max(spd10)
+            } else {
+                f64::NAN
+            },
+        );
     }
 }
 
@@ -2351,10 +2358,13 @@ pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
     if !t.is_finite() || t <= 0.0 || !p.is_finite() || p <= 0.0 {
         return f64::NAN;
     }
+    if !q.is_finite() {
+        return f64::NAN;
+    }
     let tw_min = if t > 150.0 { 150.0 } else { 1.0_f64.min(t) };
     let t_ref = thermo.t_ref();
     let retv = thermo.retv();
-    let q_clamped = if q.is_finite() { q.max(0.0) } else { 0.0 };
+    let q_clamped = q.max(0.0);
     let inv_p = 1.0 / p;
     let delta_t = if t >= t_ref { 0.0 } else { 1.0 };
     let (ew_t, dlew_t) = fast_foew_and_fodlew_f64_with_tc(t, delta_t, thermo);
@@ -2582,11 +2592,7 @@ impl PtypeColSource<'_> {
                 nlev,
                 n_inner,
             } => {
-                let pb = if k + 1 == nlev {
-                    ps_val
-                } else {
-                    ak[k + 1] + bk[k + 1] * ps_val
-                };
+                let pb = ak[k + 1] + bk[k + 1] * ps_val;
                 let pk = 0.5 * ((ak[k] + bk[k] * ps_val) + pb);
                 let q_opt = if use_wet_bulb {
                     q.map(|ql| ql.get_at(outer, k, col, nlev, n_inner))

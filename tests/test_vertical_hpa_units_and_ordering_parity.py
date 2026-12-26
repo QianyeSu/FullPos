@@ -580,7 +580,9 @@ def test_reversed_hybrid_weather_and_thermo_monolithic_and_streaming_parity(
         for k in ("cape", "cin", "lcl_pressure", "lfc_pressure", "el_pressure"):
             np.testing.assert_allclose(got_cape[k].values, ref_cape[k].values, equal_nan=True, **TOL_F64)
         for k in ("lcl_level", "lfc_level", "el_level"):
-            np.testing.assert_array_equal(got_cape[k].values, ref_cape[k].values)
+            ref_lvl = ref_cape[k].values
+            exp_lvl = np.where(ref_lvl >= 1, nlev + 1 - ref_lvl, -1)
+            np.testing.assert_array_equal(got_cape[k].values, exp_lvl)
 
     # SRH (DataArray)
     ref_srh = diagnose_srh(
@@ -609,10 +611,13 @@ def test_reversed_hybrid_weather_and_thermo_monolithic_and_streaming_parity(
         diagnose_wind_gust(
             np.zeros((ny, nx)), u=u_r, v=v_r, hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_2d, axis=0, auto_stream=True, chunks=3
         )
-    with pytest.raises(ValueError):
-        vertical_interpolate(
-            t_da_r, target="pressure", levels=[50000.0], hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_da, auto_stream=True, chunks={"hybrid": 3}
-        )
+    ref_p_da = vertical_interpolate(
+        t_da_f, target="pressure", levels=[50000.0], hybrid_coefficients=(ak_f, bk_f), surface_pressure=ps_da, auto_stream=False
+    )
+    got_p_da = vertical_interpolate(
+        t_da_r, target="pressure", levels=[50000.0], hybrid_coefficients=(ak_r, bk_r), surface_pressure=ps_da, auto_stream=True, chunks={"hybrid": 3}
+    )
+    np.testing.assert_allclose(got_p_da.values, ref_p_da.values, equal_nan=True, **TOL_F64)
 
 
 # ---------------------------------------------------------------------------

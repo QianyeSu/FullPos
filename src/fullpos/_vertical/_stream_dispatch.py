@@ -634,27 +634,31 @@ def _stream_interp_block(
     extrap_config: dict[str, Any] | None = None,
 ) -> Any:
     """Stream one horizontal slab bottom-up into ``StreamingVerticalInterpAccumulator``."""
+    from ._level_order import hybrid_levels_reversed
     from .streaming import StreamingVerticalInterpAccumulator
 
-    ak_eff = ak
+    nlev = int(f0_block.sizes[hybrid_dim])
+    is_rev = hybrid_levels_reversed(ak, bk, ps_flat)
+    ak_eff = np.asarray(ak[::-1] if is_rev else ak, dtype=np.float64)
+    bk_eff = np.asarray(bk[::-1] if is_rev else bk, dtype=np.float64)
     if (
         mode != "ppgeop"
-        and ak.size > 0
-        and float(ak[0]) <= 0.0
-        and float(bk[0]) == 0.0
+        and ak_eff.size > 0
+        and float(ak_eff[0]) <= 0.0
+        and float(bk_eff[0]) == 0.0
     ):
         # Match compute_pp_pressures_col's PP_PRESSURE_FLOOR (0.1 Pa) at top half-level.
-        ak_eff = np.asarray(ak, dtype=np.float64).copy()
+        ak_eff = ak_eff.copy()
         ak_eff[0] = 0.1
-        if ak.size > 1 and float(bk[1]) == 0.0 and 0.0 < float(ak[1]) <= ak_eff[0]:
+        if ak_eff.size > 1 and float(bk_eff[1]) == 0.0 and 0.0 < float(ak_eff[1]) <= ak_eff[0]:
             # Keep the half-level pressures strictly increasing.
-            ak_eff[0] = 0.5 * float(ak[1])
+            ak_eff[0] = 0.5 * float(ak_eff[1])
 
     if extrap_config is not None:
         acc = StreamingVerticalInterpAccumulator.hybrid(
             mode,
             ak_eff,
-            bk,
+            bk_eff,
             ps_flat,
             target_pressures,
             orog=orog_flat,
@@ -667,7 +671,7 @@ def _stream_interp_block(
         acc = StreamingVerticalInterpAccumulator.hybrid(
             mode,
             ak_eff,
-            bk,
+            bk_eff,
             ps_flat,
             target_pressures,
             orog=orog_flat,
@@ -675,12 +679,24 @@ def _stream_interp_block(
             constants=constants,
             input_itemsize=work_dtype.itemsize,
         )
-    nlev = int(f0_block.sizes[hybrid_dim])
-    direction = hybrid_stream_direction(ak_eff, bk, ps_flat)
-    for ks, ke in iter_vertical_ranges(acc, nlev=nlev, direction=direction, plan=plan):
-        sl = {hybrid_dim: slice(ks, ke)}
-        b0 = extract_chunk_strided(f0_block.isel(sl), hybrid_dim, work_dtype)
-        b1 = extract_chunk_strided(f1_block.isel(sl), hybrid_dim, work_dtype) if f1_block is not None else None
+    for ks, ke in iter_vertical_ranges(acc, nlev=nlev, direction="bottom_up", plan=plan):
+        if is_rev:
+            sl = {hybrid_dim: slice(nlev - ke, nlev - ks)}
+            rev_sel = {hybrid_dim: slice(None, None, -1)}
+            b0 = extract_chunk_strided(f0_block.isel(sl).isel(rev_sel), hybrid_dim, work_dtype)
+            b1 = (
+                extract_chunk_strided(f1_block.isel(sl).isel(rev_sel), hybrid_dim, work_dtype)
+                if f1_block is not None
+                else None
+            )
+        else:
+            sl = {hybrid_dim: slice(ks, ke)}
+            b0 = extract_chunk_strided(f0_block.isel(sl), hybrid_dim, work_dtype)
+            b1 = (
+                extract_chunk_strided(f1_block.isel(sl), hybrid_dim, work_dtype)
+                if f1_block is not None
+                else None
+            )
         acc.update(ks, ke, b0, b1)
     return acc.finalize(consume=True)
 

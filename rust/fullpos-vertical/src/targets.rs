@@ -24,6 +24,7 @@ use crate::pp_chain::{
     ctstar_point_with_tc, fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_config,
     ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, PpExtrapConfig,
 };
+use crate::stream_state::{canonicalize_hybrid_ab, copy_ordered_f64};
 
 /// Check whether source and target hybrid `(ak, bk)` coefficient vectors coincide identically
 /// (OpenIFS `CDCONF='M'` identity pass-through condition).
@@ -100,10 +101,9 @@ pub fn ppleta(ak: &[f64], bk: &[f64], ps: &[f64], eta_levels: &[f64]) -> Result<
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
             let p_s = ps[j];
-            for k in 0..nlev {
+            for k in 0..=nlev {
                 presh[k] = ak[k] + bk[k] * p_s;
             }
-            presh[nlev] = p_s;
 
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             for (lev, &idx) in indices.iter().enumerate() {
@@ -255,10 +255,14 @@ fn pplteta_impl<C: ThermoConstSource>(
         }
     }
 
+    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let ak_eff = ak_c.as_ref();
+    let bk_eff = bk_c.as_ref();
+
     const ZSECUR: f64 = 1.0e-10;
     let zusratm = 1.0 / RATM;
     let rkappa_dry = tc.rkappa();
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
+    let prefix = HybridTopPrefix::build_pp(ak_eff, bk_eff);
     let mut out = vec![0.0_f64; ncol * nout];
 
     let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
@@ -266,12 +270,28 @@ fn pplteta_impl<C: ThermoConstSource>(
         let mut presh = vec![0.0_f64; nlev + 1];
         let mut presf = vec![0.0_f64; nlev];
         let mut theta = vec![0.0_f64; nlev];
+        let mut t_rev = if reversed {
+            Vec::with_capacity(nlev)
+        } else {
+            Vec::new()
+        };
+        let mut q_rev = if reversed && specific_humidity.is_some() {
+            Vec::with_capacity(nlev)
+        } else {
+            Vec::new()
+        };
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
-            let t_col = &temperature[j * nlev..(j + 1) * nlev];
+            compute_pp_pressures_col_with_prefix(
+                ak_eff, bk_eff, ps[j], &prefix, &mut presh, &mut presf,
+            );
+            let t_col =
+                copy_ordered_f64(&temperature[j * nlev..(j + 1) * nlev], reversed, &mut t_rev);
+            let q_col = specific_humidity
+                .map(|q| copy_ordered_f64(&q[j * nlev..(j + 1) * nlev], reversed, &mut q_rev));
 
+            let mut any_nonfinite = false;
             for k in 0..nlev {
                 let pf = presf[k];
                 if pf <= 0.0 || !pf.is_finite() {
@@ -279,14 +299,22 @@ fn pplteta_impl<C: ThermoConstSource>(
                         "pplteta: non-positive full-level pressure {pf} at col {j}, level {k}"
                     )));
                 }
-                let kap = match specific_humidity {
-                    Some(q) => gprcp_point_with(q[j * nlev + k], tc).2,
+                let kap = match q_col {
+                    Some(qc) => gprcp_point_with(qc[k], tc).2,
                     None => rkappa_dry,
                 };
-                theta[k] = t_col[k] * (pf * zusratm).powf(-kap);
+                let th = t_col[k] * (pf * zusratm).powf(-kap);
+                if !th.is_finite() {
+                    any_nonfinite = true;
+                }
+                theta[k] = th;
             }
 
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
+            if any_nonfinite {
+                dst.fill(f64::NAN);
+                continue;
+            }
             for (lev, &pxteta) in theta_levels.iter().enumerate() {
                 // pplteta.F90 lines 88-111: find topmost level where theta < pxteta
                 let mut ilev = nlev - 1;
@@ -381,8 +409,12 @@ pub fn ppltp_full(
         }
     }
 
+    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let ak_eff = ak_c.as_ref();
+    let bk_eff = bk_c.as_ref();
+
     const ZSECUR: f64 = 1.0e-10;
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
+    let prefix = HybridTopPrefix::build_pp(ak_eff, bk_eff);
     let mut out_pres = vec![0.0_f64; ncol * nout];
     let mut out_cp2d = vec![0.0_f64; ncol * nout];
 
@@ -391,16 +423,23 @@ pub fn ppltp_full(
         let mut presh = vec![0.0_f64; nlev + 1];
         let mut presf = vec![0.0_f64; nlev];
         let mut zpvplus = vec![0.0_f64; nlev];
+        let mut pv_rev = if reversed {
+            Vec::with_capacity(nlev)
+        } else {
+            Vec::new()
+        };
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
-            compute_pp_pressures_col_with_prefix(ak, bk, ps[j], &prefix, &mut presh, &mut presf);
+            compute_pp_pressures_col_with_prefix(
+                ak_eff, bk_eff, ps[j], &prefix, &mut presh, &mut presf,
+            );
             let sign_cor = if coriolis[j].is_nan() {
                 f64::NAN
             } else {
                 fortran_sign(1.0, coriolis[j])
             };
-            let pv_col = &pv[j * nlev..(j + 1) * nlev];
+            let pv_col = copy_ordered_f64(&pv[j * nlev..(j + 1) * nlev], reversed, &mut pv_rev);
             for k in 0..nlev {
                 zpvplus[k] = sign_cor * pv_col[k];
             }
@@ -1153,11 +1192,24 @@ fn fpps_impl<C: ThermoConstSource>(
         }
     }
 
-    let (vdelb, vc) = build_vdelb_vc(ak, bk);
+    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let ak_eff = ak_c.as_ref();
+    let bk_eff = bk_c.as_ref();
+
+    let (vdelb, vc) = build_vdelb_vc(ak_eff, bk_eff);
     let top_pressure = tc.top_pressure();
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
-    let prefix =
-        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, true)?;
+    let has_zero_top = ps
+        .iter()
+        .any(|&p_s| ak_eff[0] + bk_eff[0] * p_s <= top_pressure);
+    let prefix = HybridTopPrefix::build_gphpre(
+        ak_eff,
+        bk_eff,
+        &vdelb,
+        &vc,
+        has_zero_top,
+        top_pressure,
+        true,
+    )?;
     let rd = tc.rd();
     let rg = tc.g();
 
@@ -1175,12 +1227,22 @@ fn fpps_impl<C: ThermoConstSource>(
         let mut geoph = vec![0.0_f64; nlev + 1];
         let mut geopf = vec![0.0_f64; nlev];
         let mut target_geop = vec![0.0_f64; nout];
+        let mut t_rev = if reversed {
+            Vec::with_capacity(nlev)
+        } else {
+            Vec::new()
+        };
+        let mut q_rev = if reversed && specific_humidity.is_some() {
+            Vec::with_capacity(nlev)
+        } else {
+            Vec::new()
+        };
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
             gphpre_col_with_prefix(
-                ak,
-                bk,
+                ak_eff,
+                bk_eff,
                 &vdelb,
                 &vc,
                 ps[j],
@@ -1197,9 +1259,10 @@ fn fpps_impl<C: ThermoConstSource>(
                 &mut rtgr,
             )?;
 
-            let t_col = &temperature[j * nlev..(j + 1) * nlev];
+            let t_col =
+                copy_ordered_f64(&temperature[j * nlev..(j + 1) * nlev], reversed, &mut t_rev);
             if let Some(q) = specific_humidity {
-                let q_col = &q[j * nlev..(j + 1) * nlev];
+                let q_col = copy_ordered_f64(&q[j * nlev..(j + 1) * nlev], reversed, &mut q_rev);
                 for k in 0..nlev {
                     rgas[k] = gprcp_point_with(q_col[k], tc).0;
                 }
@@ -1583,20 +1646,25 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
         }
     }
 
+    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let ak_eff = ak_c.as_ref();
+    let bk_eff = bk_c.as_ref();
+
     let rd = tc.rd();
     let rg = tc.g();
     let top_p = tc.top_pressure();
-    let (vdelb, vc) = build_vdelb_vc(ak, bk);
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_p);
-    let prefix = HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_p, false)?;
+    let (vdelb, vc) = build_vdelb_vc(ak_eff, bk_eff);
+    let has_zero_top = ps.iter().any(|&p_s| ak_eff[0] + bk_eff[0] * p_s <= top_p);
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak_eff, bk_eff, &vdelb, &vc, has_zero_top, top_p, false)?;
 
     // Official CY49R1 SUSTA standard-atmosphere heights (PPSTA('ICAO') / RG, default P0 = 101325 Pa).
     let icao_zp = ppsta_icao_zp_with_tc(tc);
     let stz: Vec<f64> = {
-        let mut p_prev = ak[0] + bk[0] * icao_zp[0];
+        let mut p_prev = ak_eff[0] + bk_eff[0] * icao_zp[0];
         let mut out_stz = Vec::with_capacity(nlev);
         for k in 0..nlev {
-            let p_next = ak[k + 1] + bk[k + 1] * icao_zp[0];
+            let p_next = ak_eff[k + 1] + bk_eff[k + 1] * icao_zp[0];
             let pf = (0.5 * (p_prev + p_next)).max(PP_PRESSURE_FLOOR);
             out_stz.push(ppsta_icao_point_with_tc(pf, pf.ln(), &icao_zp, tc).1 / rg);
             p_prev = p_next;
@@ -1620,12 +1688,17 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
         let mut geopf = vec![0.0_f64; nlev];
         let mut out_geop = vec![0.0_f64; nout];
         let rgas = vec![rd; nlev];
+        let mut t_rev = if reversed {
+            Vec::with_capacity(nlev)
+        } else {
+            Vec::new()
+        };
 
         for local_j in 0..tile_cols {
             let j = col_start + local_j;
             gphpre_col_with_prefix(
-                ak,
-                bk,
+                ak_eff,
+                bk_eff,
                 &vdelb,
                 &vc,
                 ps[j],
@@ -1641,7 +1714,8 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
                 &mut alph,
                 &mut rtgr,
             )?;
-            let t_col = &temperature[j * nlev..(j + 1) * nlev];
+            let t_col =
+                copy_ordered_f64(&temperature[j * nlev..(j + 1) * nlev], reversed, &mut t_rev);
             gpgeo_col(t_col, &rgas, &lnpr, &alph, 0.0, &mut geoph, &mut geopf);
             for (lev, &target_t) in levels.iter().enumerate() {
                 out_geop[lev] = ppltw_col_with_tc(&geopf, t_col, ilevtop, nlextrap, target_t, tc);
