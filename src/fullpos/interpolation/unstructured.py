@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any, overload
 import numpy as np
 
 from .._grid_utils import (
+    _infer_dataset_source_grid_fallback,
+    _is_invalid_grid_metadata,
     _leading_coords,
     _referenced_grid_mapping_names,
     _strip_grid_mapping_coords,
@@ -53,6 +55,7 @@ from ..metadata import (
     append_history,
     clear_grid_grib_attrs,
     format_regrid_history,
+    has_grid_metadata,
     infer_source_grid,
     preserve_source_grid_attrs,
     update_target_grid_attrs,
@@ -263,6 +266,8 @@ def _resolve_source_geometry(
         try:
             inferred = parse_grid(infer_source_grid(obj))
         except ValueError:
+            if has_grid_metadata(obj.attrs):
+                raise
             inferred = None
         if inferred is not None:
             return _source_entry_from_grid(inferred)
@@ -455,6 +460,7 @@ def _run_dataset_loop(
         raise KeyError(f"variables not found in dataset: {missing}")
     out = xr.Dataset(attrs=clear_grid_grib_attrs(ds.attrs) if keep_attrs else {})
     shared_src: dict[str, object] | None = None
+    shared_ds_src: dict[str, object] | None = None
     if source_grid is not None or source_lats is not None or source_lons is not None:
         shared_src = _resolve_source_geometry(
             None,
@@ -462,19 +468,24 @@ def _run_dataset_loop(
             source_lats=source_lats,
             source_lons=source_lons,
         )
+    else:
+        ds_source_grid = _infer_dataset_source_grid_fallback(ds)
+        if ds_source_grid is not None:
+            shared_ds_src = _source_entry_from_grid(parse_grid(ds_source_grid))
     for name in selected:
         da = ds[name]
         try:
-            src_info = (
-                shared_src
-                if shared_src is not None
-                else _resolve_source_geometry(
+            if shared_src is not None:
+                src_info = shared_src
+            elif shared_ds_src is not None and not has_grid_metadata(da.attrs):
+                src_info = shared_ds_src
+            else:
+                src_info = _resolve_source_geometry(
                     da,
                     source_grid=source_grid,
                     source_lats=source_lats,
                     source_lons=source_lons,
                 )
-            )
             if src_info["da_hdims"] is None:
                 hdims, leading_dims = _extract_da_horiz_dims(
                     da,
@@ -485,7 +496,7 @@ def _run_dataset_loop(
                 hdims = src_info["da_hdims"]  # type: ignore[assignment]
                 leading_dims = [str(d) for d in da.dims if d not in hdims]
         except ValueError:
-            if variables is None and skip_non_horizontal:
+            if variables is None and skip_non_horizontal and not _is_invalid_grid_metadata(da):
                 continue
             raise
         out[name] = per_var_fn(da, src_info, hdims, leading_dims)

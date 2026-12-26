@@ -6,6 +6,9 @@ from typing import TYPE_CHECKING, Any, overload
 import numpy as np
 
 from .._grid_utils import (
+    _effective_dataset_var_source_grid,
+    _infer_dataset_source_grid_fallback,
+    _is_invalid_grid_metadata,
     _leading_coords,
     _move_horizontal_from_end,
     _referenced_grid_mapping_names,
@@ -53,6 +56,7 @@ from ..metadata import (
     update_target_grid_attrs,
 )
 from ._grid_utils import (
+    _align_labeled_mask,
     _move_source_to_end,
     _normalize_axis,
     _target_horiz_coords,
@@ -343,23 +347,32 @@ def horizontal_interpolate(
             src_is_hp = False
     tgt_is_hp = target_grid is not None and is_healpix_grid(target_grid)
     if src_is_hp or tgt_is_hp:
-        return healpix_interpolate(
-            values,
-            source_grid=source_grid,
-            target_grid=target_grid,
-            target_lats=target_lats,
-            target_lons=target_lons,
-            method=method,
-            polar_mode=polar_mode,
-            missing_policy=policy,
-            axis=-1 if axis is None else axis,
-            chunk_size=chunk_size,
-            chunks=chunks,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
-            variables=variables,
-            skip_non_horizontal=skip_non_horizontal,
+        has_masked_or_nonlinear = (
+            missing_value is not None
+            or policy is not None
+            or source_mask is not None
+            or target_mask is not None
+            or int(fallback_radius) > 0
+            or _normalize_method(method) in {"quadratic12", "cubic_qm", "weno", "average"}
         )
+        if src_is_hp or not has_masked_or_nonlinear:
+            return healpix_interpolate(
+                values,
+                source_grid=source_grid,
+                target_grid=target_grid,
+                target_lats=target_lats,
+                target_lons=target_lons,
+                method=method,
+                polar_mode=polar_mode,
+                missing_policy=policy,
+                axis=-1 if axis is None else axis,
+                chunk_size=chunk_size,
+                chunks=chunks,
+                num_threads=num_threads,
+                keep_attrs=keep_attrs,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+            )
     resolved_target = _resolve_target(
         target_lats=target_lats,
         target_lons=target_lons,
@@ -1172,7 +1185,9 @@ def _horizontal_interpolate_data_array(
     disk_mask = resolved_target.get("disk_mask")
     if disk_mask is not None:
         tgt_mask_arr = disk_mask if tgt_mask_arr is None else (tgt_mask_arr & disk_mask)
-    prepared_mask = _prepare_da_source_mask(source_mask, transposed, source, leading_dims)
+    prepared_mask = _prepare_da_source_mask(
+        source_mask, transposed, source, leading_dims, orig_obj=obj
+    )
     out_dtype = np.dtype(np.float32) if transposed.dtype == np.float32 else np.dtype(np.float64)
     run_slab = _build_horizontal_slab_runner(
         src_lats=src_lats,
@@ -1221,13 +1236,11 @@ def _horizontal_interpolate_data_array(
         n_src_pts = math.prod(source_shape)
         if prepared_mask is None:
             static_mask = None
-        elif prepared_mask.ndim == len(src_hdims):
+        elif (
+            prepared_mask.ndim == len(src_hdims) and prepared_mask.shape == source_shape
+        ) or (prepared_mask.ndim == 1 and prepared_mask.shape == (n_src_pts,)):
             if is_dataarray(prepared_mask) and tuple(str(d) for d in prepared_mask.dims) != src_hdims:
                 static_mask = None
-            elif prepared_mask.shape != source_shape:
-                raise ValueError(
-                    "source_mask must have horizontal source dimensions or the same shape as values"
-                )
             else:
                 static_mask = np.ascontiguousarray(
                     prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask,
@@ -1350,11 +1363,12 @@ def _horizontal_interpolate_dataset(
                 continue
             out[name] = _strip_grid_mapping_coords(data_array, referenced_names=ds_refs)
             continue
+        eff_var_source_grid = pre_source.get("source_grid", source_grid)
         out[name] = _horizontal_interpolate_data_array(
             data_array,
             resolved_target=resolved_target,
             method=method,
-            source_grid=source_grid,
+            source_grid=eff_var_source_grid,
             source_pl=source_pl,
             chunk_size=chunk_size,
             chunks=chunks,
@@ -1402,6 +1416,7 @@ def _resolve_target(
             (
                 GaussianGrid,
                 RegularLatLonGrid,
+                HealpixGrid,
                 ProjectedGrid,
                 UnstructuredGrid,
                 CurvilinearGrid,
@@ -1410,7 +1425,7 @@ def _resolve_target(
         )
         else parse_grid(target_grid)
     )
-    if isinstance(grid, (UnstructuredGrid, CurvilinearGrid, CubedSphereGrid)):
+    if isinstance(grid, (HealpixGrid, UnstructuredGrid, CurvilinearGrid, CubedSphereGrid)):
         lats = grid.lat_values()
         lons = grid.lon_values()
         return {"lats": lats, "lons": lons, "shape": lats.shape, "grid": grid, "rad_cache": {}}
@@ -1581,21 +1596,58 @@ def _prepare_da_source_mask(
     transposed: xr.DataArray,
     source: dict,
     leading_dims: list[str],
+    orig_obj: xr.DataArray | None = None,
 ):
     if source_mask is None:
         return None
+    source_shape = tuple(transposed.sizes[dim] for dim in source["dims"])
+    leading_shape = tuple(transposed.sizes[dim] for dim in leading_dims)
+    full_shape = leading_shape + source_shape
     if is_dataarray(source_mask):
         allowed_dims = tuple(leading_dims) + tuple(source["dims"])
-        extra = set(source_mask.dims) - set(allowed_dims)
-        if extra:
-            raise ValueError(
-                f"source_mask contains unsupported dimensions: {sorted(str(d) for d in extra)}"
+        hdims = tuple(str(d) for d in source["dims"])
+        if set(source_mask.dims).issubset(set(allowed_dims)):
+            aligned_raw, _ = _align_labeled_mask(
+                source_mask,
+                expected_shape=source_shape,
+                leading_shape=leading_shape,
+                hdims=hdims,
+                leading_dims=leading_dims,
+                grid=source.get("source_grid"),
+                keep_lazy=False,
             )
-        return source_mask.transpose(*[dim for dim in allowed_dims if dim in source_mask.dims])
+            return np.asarray(aligned_raw, dtype=bool)
+        aligned_raw, has_lead = _align_labeled_mask(
+            source_mask,
+            expected_shape=source_shape,
+            leading_shape=leading_shape,
+            hdims=None,
+            leading_dims=leading_dims if leading_dims else None,
+            grid=source.get("source_grid"),
+            keep_lazy=False,
+        )
+        arr_aligned = np.asarray(aligned_raw, dtype=bool)
+        valid_shapes = {source_shape, (int(np.prod(source_shape)),)}
+        if leading_shape:
+            valid_shapes.add(full_shape)
+        if arr_aligned.shape in valid_shapes and (not has_lead or bool(leading_shape)):
+            return arr_aligned
+        extra = set(source_mask.dims) - set(allowed_dims)
+        raise ValueError(
+            f"source_mask contains unsupported dimensions: {sorted(str(d) for d in extra)}"
+        )
     mask = np.asarray(source_mask, dtype=bool)
-    source_shape = tuple(transposed.sizes[dim] for dim in source["dims"])
-    full_shape = tuple(transposed.sizes[dim] for dim in leading_dims) + source_shape
-    if mask.shape not in {source_shape, full_shape}:
+    if mask.shape in {source_shape, (int(np.prod(source_shape)),)}:
+        return mask
+    if (
+        orig_obj is not None
+        and leading_dims
+        and orig_obj.dims != transposed.dims
+        and mask.shape == orig_obj.shape
+    ):
+        perm = tuple(orig_obj.get_axis_num(d) for d in transposed.dims)
+        mask = np.transpose(mask, perm)
+    if mask.shape != full_shape:
         raise ValueError(
             "source_mask must have horizontal source dimensions or the same shape as values"
         )
@@ -1740,22 +1792,38 @@ def _validate_dataset_request(
     missing = [name for name in selected if name not in obj.data_vars]
     if missing:
         raise KeyError(f"variables not found in dataset: {missing}")
+    ds_source_grid = (
+        _infer_dataset_source_grid_fallback(obj)
+        if (source_grid is None and source_pl is None)
+        else None
+    )
     resolved: dict[str, dict | None] = {}
     for name in selected:
         name_key = str(name)
         data_array = obj[name_key]
+        eff_src = (
+            _effective_dataset_var_source_grid(data_array, source_grid, ds_source_grid)
+            if source_pl is None
+            else source_grid
+        )
         try:
             source = _resolve_labeled_source(
-                data_array, source_grid=source_grid, source_pl=source_pl
+                data_array, source_grid=eff_src, source_pl=source_pl
             )
         except ValueError:
-            if variables is None and skip_non_horizontal:
+            if (
+                variables is None
+                and skip_non_horizontal
+                and not _is_invalid_grid_metadata(data_array)
+            ):
                 resolved[name_key] = None
                 continue
             raise ValueError(f"variable {name!r} does not have supported horizontal dimensions")
         _resolve_named_chunks(
             data_array, [str(dim) for dim in data_array.dims if dim not in source["dims"]], chunks
         )
+        if eff_src is not None:
+            source["source_grid"] = eff_src
         resolved[name_key] = source
     return resolved
 
@@ -1789,7 +1857,7 @@ def _target_dims_and_coords(
     if target_grid is not None:
         if not isinstance(
             target_grid,
-            (UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid, RegularLatLonGrid, GaussianGrid),
+            (HealpixGrid, UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid, RegularLatLonGrid, GaussianGrid),
         ):
             raise ValueError(f"unsupported target grid for horizontal interpolation: {target_grid!r}")
         hdims, hcoords = _target_horiz_coords(target_grid)

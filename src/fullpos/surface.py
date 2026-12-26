@@ -15,6 +15,7 @@ from ._grid_utils import (
     _find_packed_dim,
     _horizontal_shape,
     _leading_coords,
+    _match_lazy_chunks,
     _move_horizontal_to_end,
     _move_horizontal_to_end_inv_perm,
     _normalize_horizontal_axes,
@@ -228,11 +229,19 @@ def _lazy_masked_regrid_array(
     sm_d: Any = None
     mask_is_static_dask = False
     if source_mask is not None:
-        sm_in = (
-            source_mask.data
-            if is_dask_xarray(source_mask)
-            else (source_mask.values if is_dataarray(source_mask) else source_mask)
-        )
+        is_da_mask = is_dataarray(source_mask)
+        if is_da_mask:
+            from .interpolation._grid_utils import _align_labeled_mask
+
+            sm_in, _ = _align_labeled_mask(
+                source_mask,
+                expected_shape=expected_shape,
+                leading_shape=lead_shape,
+                grid=src_grid,
+                keep_lazy=True,
+            )
+        else:
+            sm_in = source_mask
         if is_dask_array(sm_in):
             sm_bool: Any = sm_in.astype(bool)
             if sm_bool.shape == expected_shape:
@@ -242,7 +251,9 @@ def _lazy_masked_regrid_array(
                     sm_d = sm_exp.rechunk({len(lead_shape) + i: -1 for i in range(horiz_ndim)})
                 else:
                     sm_d = sm_bool.rechunk({i: -1 for i in range(horiz_ndim)})
-            elif sm_bool.shape == darr.shape:
+            elif is_da_mask and sm_bool.shape == moved_r.shape:
+                sm_d = sm_bool.rechunk(moved_r.chunks)
+            elif not is_da_mask and sm_bool.shape == darr.shape:
                 sm_moved, _, _, _ = _lazy_move_axes_to_end(sm_bool, expected_shape, axis)
                 sm_d = sm_moved.rechunk(moved_r.chunks)
             else:
@@ -251,9 +262,12 @@ def _lazy_masked_regrid_array(
                 )
         else:
             sm = np.asarray(sm_in, dtype=bool)
-            if sm.shape == expected_shape:
+            if sm.shape == expected_shape or sm.shape == (src_grid.size,):
                 static_src_mask = sm.reshape((src_grid.size,))
-            elif sm.shape == darr.shape:
+            elif is_da_mask and sm.shape == moved_r.shape:
+                sm_moved = np.ascontiguousarray(sm)
+                sm_d = dask_da.from_array(sm_moved, chunks=moved_r.chunks)
+            elif not is_da_mask and sm.shape == darr.shape:
                 sm_moved, _, _ = _move_horizontal_to_end(sm, expected_shape, axis)
                 sm_d = dask_da.from_array(sm_moved, chunks=moved_r.chunks)
             else:
@@ -477,7 +491,15 @@ def masked_regrid_values(
     if is_dask_array(values) or is_dask_array(source_mask) or is_dask_xarray(source_mask):
         import dask.array as dask_da
 
-        d_vals = values if is_dask_array(values) else dask_da.from_array(np.asarray(values))
+        if is_dask_array(values):
+            d_vals = values
+        else:
+            sm_ref = source_mask.data if is_dask_xarray(source_mask) else source_mask
+            d_vals = (
+                _match_lazy_chunks(values, sm_ref, horizontal_ndim=len(_horizontal_shape(src_grid)))
+                if is_dask_array(sm_ref)
+                else dask_da.from_array(np.asarray(values), chunks="auto")
+            )
         return _lazy_masked_regrid_array(
             d_vals,
             src_grid=src_grid,
@@ -582,38 +604,47 @@ def masked_regrid_data_array(
 
     aligned_source_mask: Any = source_mask
     if is_dataarray(source_mask):
+        from .interpolation._grid_utils import _align_labeled_mask
+
         sm_dims = tuple(str(d) for d in source_mask.dims)
-        if not set(horizontal_dims).issubset(sm_dims) or not set(sm_dims).issubset(target_dims):
+        if set(horizontal_dims).issubset(sm_dims) and not set(sm_dims).issubset(target_dims):
             raise ValueError(
                 f"source_mask dims {sm_dims} must match {horizontal_dims} or a subset of {target_dims}"
             )
-        aligned_dims = tuple(d for d in target_dims if d in sm_dims)
-        if sm_dims != aligned_dims:
-            source_mask = source_mask.transpose(*aligned_dims)
-        sm_raw = (
-            source_mask.data
-            if is_dask_xarray(source_mask)
-            else np.asarray(source_mask.values, dtype=bool)
+        aligned_raw, _ = _align_labeled_mask(
+            source_mask,
+            expected_shape=expected_hshape,
+            leading_shape=leading_shape,
+            hdims=horizontal_dims,
+            leading_dims=leading_dims,
+            grid=src_grid,
+            keep_lazy=True,
         )
-        if aligned_dims != horizontal_dims and aligned_dims != target_dims:
-            idx = tuple(slice(None) if d in aligned_dims else None for d in target_dims)
-            if is_dask_array(sm_raw):
-                import dask.array as dask_da
-
-                sm_raw = dask_da.broadcast_to(sm_raw[idx], transposed.shape)
-            else:
-                sm_raw = np.broadcast_to(sm_raw[idx], transposed.shape)
-        aligned_source_mask = sm_raw
-    elif source_mask is not None and not is_dask_array(source_mask):
-        sm_np = np.asarray(source_mask, dtype=bool)
-        if sm_np.shape != expected_hshape and sm_np.shape != transposed.shape:
-            if sm_np.ndim == 1 and sm_np.size == src_grid.size:
-                sm_np = sm_np.reshape(expected_hshape)
-            else:
-                raise ValueError(
-                    f"source_mask shape {sm_np.shape} does not match source shape {expected_hshape} or {transposed.shape}"
-                )
-        aligned_source_mask = sm_np
+        aligned_shape = tuple(int(s) for s in aligned_raw.shape)
+        if (
+            aligned_shape != expected_hshape
+            and aligned_shape != (src_grid.size,)
+            and aligned_shape != transposed.shape
+        ):
+            raise ValueError(
+                f"source_mask dims {sm_dims} must match {horizontal_dims} or a subset of {target_dims}"
+            )
+        aligned_source_mask = aligned_raw
+    elif source_mask is not None:
+        sm_raw = source_mask if is_dask_array(source_mask) else np.asarray(source_mask, dtype=bool)
+        if sm_raw.shape == expected_hshape:
+            aligned_source_mask = sm_raw
+        elif sm_raw.ndim == 1 and sm_raw.size == src_grid.size:
+            aligned_source_mask = sm_raw.reshape(expected_hshape)
+        elif obj.dims != target_dims and sm_raw.shape == obj.shape:
+            perm = tuple(obj.get_axis_num(d) for d in target_dims)
+            aligned_source_mask = sm_raw.transpose(perm)
+        elif sm_raw.shape == transposed.shape:
+            aligned_source_mask = sm_raw
+        else:
+            raise ValueError(
+                f"source_mask shape {sm_raw.shape} does not match source shape {expected_hshape} or {transposed.shape}"
+            )
 
     eff_target_mask = _align_target_mask_da(target_mask, tgt_grid)
 
@@ -622,7 +653,13 @@ def masked_regrid_data_array(
         if not is_dask_array(d_vals):
             import dask.array as dask_da
 
-            d_vals = dask_da.from_array(np.asarray(d_vals))
+            d_vals = (
+                _match_lazy_chunks(
+                    d_vals, aligned_source_mask, horizontal_ndim=len(horizontal_dims)
+                )
+                if is_dask_array(aligned_source_mask)
+                else dask_da.from_array(np.asarray(d_vals), chunks="auto")
+            )
         stacked: Any = _lazy_masked_regrid_array(
             d_vals,
             src_grid=src_grid,
@@ -2397,16 +2434,31 @@ def diagnose_sim_ref_max(
     if is_dask_array(refl_raw) or is_dask_array(geo_raw) or is_dask_array(orog_raw):
         import dask.array as dask_da
 
-        r_d = refl_raw if is_dask_array(refl_raw) else dask_da.from_array(refl_raw, chunks="auto")
-        g_d = geo_raw if is_dask_array(geo_raw) else dask_da.from_array(geo_raw, chunks=r_d.chunks)
+        if is_dask_array(refl_raw) or is_dask_array(geo_raw):
+            r_d = refl_raw if is_dask_array(refl_raw) else _match_lazy_chunks(refl_raw, geo_raw)
+            g_d = geo_raw if is_dask_array(geo_raw) else _match_lazy_chunks(geo_raw, refl_raw)
+        else:
+            o_ref = orog_raw
+            if o_ref.shape != out_shape:
+                o_ref = dask_da.broadcast_to(o_ref, out_shape)
+            ax_norm = ax if ax >= 0 else ax + refl_raw.ndim
+            r_chunks = o_ref.chunks[:ax_norm] + ((int(refl_raw.shape[ax_norm]),),) + o_ref.chunks[ax_norm:]
+            r_d = dask_da.from_array(refl_raw, chunks=r_chunks)
+            g_d = dask_da.from_array(geo_raw, chunks=r_chunks)
         r_m = dask_da.moveaxis(r_d, ax, -1).rechunk({r_d.ndim - 1: -1})
-        g_m = dask_da.moveaxis(g_d, ax, -1).rechunk(r_m.chunks)
+        g_m = (
+            dask_da.moveaxis(g_d, ax, -1)
+            if dask_da.moveaxis(g_d, ax, -1).chunks == r_m.chunks
+            else dask_da.moveaxis(g_d, ax, -1).rechunk(r_m.chunks)
+        )
         lead_chunks = r_m.chunks[:-1]
         if orog_raw is not None:
             o_d = orog_raw if is_dask_array(orog_raw) else dask_da.from_array(orog_raw, chunks="auto")
             if o_d.shape != out_shape:
                 o_d = dask_da.broadcast_to(o_d, out_shape)
-            o_d = o_d.rechunk(lead_chunks)[..., None]
+            if o_d.chunks != lead_chunks:
+                o_d = o_d.rechunk(lead_chunks)
+            o_d = o_d[..., None]
 
             def _blk_with_o(rb: np.ndarray, gb: np.ndarray, ob: np.ndarray) -> np.ndarray:
                 return _run_kernel(rb, gb, ob[..., 0], -1)

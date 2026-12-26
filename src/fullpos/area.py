@@ -14,6 +14,7 @@ Provides :func:`crop_area` and :func:`shift_longitude` for NumPy arrays,
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 import math
@@ -28,6 +29,7 @@ from ._grid_utils import (
     _chunk_slices,
     _grid_name,
     _move_horizontal_to_end_inv_perm,
+    _normalize_horizontal_axes,
     _referenced_grid_mapping_names,
     is_grid_mapping_coord,
 )
@@ -98,6 +100,13 @@ _PROJECTED_GRIB_TYPES = frozenset(
         "space_view",
     }
 )
+
+
+_HEALPIX_CROP_PLAN_CACHE_MAX = 64
+_HEALPIX_CROP_PLAN_CACHE: OrderedDict[
+    tuple[int, str, float, float, float, float],
+    tuple[np.ndarray, np.ndarray, np.ndarray],
+] = OrderedDict()
 
 
 def _load_native_fn(name: str):
@@ -848,20 +857,50 @@ def _crop_core(
             }
 
     if kind == "healpix":
-        nside = spec["nside"]
+        nside = int(spec["nside"])
+        order = str(spec["order"])
         npts = 12 * nside * nside
+        cache_key = (nside, order, float(north), float(west), float(south), float(east))
+        cached = _HEALPIX_CROP_PLAN_CACHE.get(cache_key)
+        if cached is not None:
+            _HEALPIX_CROP_PLAN_CACHE.move_to_end(cache_key)
+            indices, cached_lats, cached_lons = cached
+            gather_fn = _load_native_fn("gather_indexed_1d")
+            out_arr, _ = _run_horizontal_end_op(
+                arr,
+                (npts,),
+                axis,
+                lambda work: (gather_fn(work, npts, indices),),
+            )
+            return out_arr, {
+                "kind": "unstructured",
+                "lats": cached_lats.copy() if need_coords else cached_lats,
+                "lons": cached_lons.copy() if need_coords else cached_lons,
+                "indices": indices,
+                "npts_in": npts,
+                "grid": spec.get("grid"),
+            }
         fn = _load_native_fn("crop_healpix")
         out_arr, (out_lats, out_lons, indices) = _run_horizontal_end_op(
             arr,
             (npts,),
             axis,
-            lambda work: fn(work, nside, spec["order"], north, west, south, east, bool(need_coords)),
+            lambda work: fn(work, nside, order, north, west, south, east, True),
         )
+        idx_ro = np.ascontiguousarray(indices)
+        lats_ro = np.ascontiguousarray(out_lats, dtype=np.float64)
+        lons_ro = np.ascontiguousarray(out_lons, dtype=np.float64)
+        idx_ro.setflags(write=False)
+        lats_ro.setflags(write=False)
+        lons_ro.setflags(write=False)
+        if len(_HEALPIX_CROP_PLAN_CACHE) >= _HEALPIX_CROP_PLAN_CACHE_MAX:
+            _HEALPIX_CROP_PLAN_CACHE.popitem(last=False)
+        _HEALPIX_CROP_PLAN_CACHE[cache_key] = (idx_ro, lats_ro, lons_ro)
         return out_arr, {
             "kind": "unstructured",
             "lats": out_lats,
             "lons": out_lons,
-            "indices": indices,
+            "indices": idx_ro,
             "npts_in": npts,
             "grid": spec.get("grid"),
         }
@@ -1279,8 +1318,10 @@ def _crop_array_with_budget(
 
     arr_np = np.asarray(arr)
     eff_axis = -1 if axis is None else axis
-    if arr_np.ndim > spatial_ndim and eff_axis == -1:
-        lead_shape = arr_np.shape[:-spatial_ndim]
+    if arr_np.ndim > spatial_ndim:
+        moved_in, lead_shape, inv_perm = _move_horizontal_to_end_inv_perm(
+            arr_np, spatial_shape, eff_axis
+        )
         n_fields = math.prod(lead_shape)
         if n_fields > 1:
             cols = max(1, math.prod(spatial_shape))
@@ -1294,7 +1335,7 @@ def _crop_array_with_budget(
                 budget=budget,
             )
             if slab_k < n_fields:
-                flat = arr_np.reshape((n_fields, *spatial_shape))
+                flat = moved_in.reshape((n_fields, *spatial_shape))
                 out_arr: np.ndarray | None = None
                 out_spec_res: dict[str, Any] | None = cached_plan
                 with scoped_threads(budget.num_threads if budget is not None else None):
@@ -1323,7 +1364,17 @@ def _crop_array_with_budget(
                             out_arr = np.empty((n_fields, *part.shape[1:]), dtype=part.dtype)
                         out_arr[s:e] = part
                 assert out_arr is not None and out_spec_res is not None
-                return out_arr.reshape(lead_shape + out_arr.shape[1:]), out_spec_res
+                out_res = out_arr.reshape(lead_shape + out_arr.shape[1:])
+                if inv_perm is not None:
+                    out_spatial_ndim = out_arr.ndim - 1
+                    if out_spatial_ndim == spatial_ndim:
+                        out_res = np.transpose(out_res, inv_perm)
+                    else:
+                        axes_norm = _normalize_horizontal_axes(arr_np.ndim, spatial_ndim, eff_axis)
+                        pos = min(axes_norm)
+                        if pos != out_res.ndim - 1:
+                            out_res = np.moveaxis(out_res, -1, pos)
+                return out_res, out_spec_res
 
     with scoped_threads(budget.num_threads if budget is not None else None):
         if cached_plan is not None:
@@ -1957,9 +2008,19 @@ def crop_area(
 def _is_global_regular_lons(lons_1d: np.ndarray) -> bool:
     if lons_1d.size < 2:
         return False
-    dlon = float(abs(lons_1d[1] - lons_1d[0]))
-    span = float(abs(lons_1d[-1] - lons_1d[0])) + dlon
-    return span >= 360.0 - 1.5 * dlon
+    diffs = np.diff(np.asarray(lons_1d, dtype=np.float64))
+    if not (bool(np.all(diffs > 0.0)) or bool(np.all(diffs < 0.0))):
+        return False
+    abs_diffs = np.abs(diffs)
+    dlon = float(abs_diffs[0])
+    if not np.isfinite(dlon) or dlon <= 0.0:
+        return False
+    if not bool(np.allclose(abs_diffs, dlon, rtol=1.0e-4, atol=1.0e-6)):
+        return False
+    raw_span = float(abs(lons_1d[-1] - lons_1d[0]))
+    if raw_span > 360.0 + 1.0e-4:
+        return False
+    return (raw_span + dlon) >= 360.0 - 1.5 * dlon
 
 
 def _shift_core(
@@ -2108,8 +2169,10 @@ def _shift_array_with_budget(
 
     arr_np = np.asarray(arr)
     eff_axis = -1 if axis is None else axis
-    if arr_np.ndim > spatial_ndim and eff_axis == -1:
-        lead_shape = arr_np.shape[:-spatial_ndim]
+    if arr_np.ndim > spatial_ndim:
+        moved_in, lead_shape, inv_perm = _move_horizontal_to_end_inv_perm(
+            arr_np, spatial_shape, eff_axis
+        )
         n_fields = math.prod(lead_shape)
         if n_fields > 1:
             cols = max(1, math.prod(spatial_shape))
@@ -2123,7 +2186,7 @@ def _shift_array_with_budget(
                 budget=budget,
             )
             if slab_k < n_fields:
-                flat = arr_np.reshape((n_fields, *spatial_shape))
+                flat = moved_in.reshape((n_fields, *spatial_shape))
                 out_arr: np.ndarray | None = None
                 slab_out_lons: np.ndarray | None = None
                 target_west = 0.0
@@ -2145,7 +2208,10 @@ def _shift_array_with_budget(
                             out_arr = np.empty((n_fields, *spatial_shape), dtype=part.dtype)
                         out_arr[s:e] = part
                 assert out_arr is not None
-                return out_arr.reshape(lead_shape + spatial_shape), slab_out_lons, target_west, out_kind
+                out_res = out_arr.reshape(lead_shape + spatial_shape)
+                if inv_perm is not None:
+                    out_res = np.transpose(out_res, inv_perm)
+                return out_res, slab_out_lons, target_west, out_kind
 
     with scoped_threads(budget.num_threads if budget is not None else None):
         return _shift_core(
@@ -2425,10 +2491,13 @@ def shift_longitude(
         if isinstance(parsed, RegularLatLonGrid):
             glats, glons = _regular_latlon_axes_ro(parsed)
             target_west = _resolve_target_west(glons, convention=convention, west=west, shift=shift)
-            _, out_lons = _load_native_fn("roll_regular_longitude")(
-                np.empty((0, glats.size, glons.size), dtype=np.float32), glons, target_west, True
-            )
-            return regular_latlon_grid(latitudes=glats, longitudes=out_lons, name=parsed.name)
+            if _is_global_regular_lons(glons):
+                _, out_lons = _load_native_fn("roll_regular_longitude")(
+                    np.empty((0, glats.size, glons.size), dtype=np.float32), glons, target_west, True
+                )
+            else:
+                out_lons = _load_native_fn("wrap_longitudes")(glons, target_west)
+            return _build_regular_ll_target_grid(glats, out_lons, name=parsed.name)
         if isinstance(parsed, UnstructuredGrid):
             target_west = _resolve_target_west(
                 parsed.lons, convention=convention, west=west, shift=shift
@@ -2628,15 +2697,33 @@ def shift_longitude(
     return out_arr
 
 
+def _build_regular_ll_target_grid(
+    lats_1d: np.ndarray,
+    out_lons: np.ndarray,
+    *,
+    name: str | None = None,
+):
+    if lats_1d.size >= 2 and out_lons.size >= 2:
+        dlat = np.diff(np.asarray(lats_1d, dtype=np.float64))
+        dlon = np.diff(np.asarray(out_lons, dtype=np.float64))
+        lat_mono = bool(np.all(dlat > 0.0) or np.all(dlat < 0.0))
+        lon_mono = bool(np.all(dlon > 0.0) or np.all(dlon < 0.0))
+        if lat_mono and lon_mono:
+            return regular_latlon_grid(latitudes=lats_1d, longitudes=out_lons, name=name)
+    return UnstructuredGrid(
+        lats=np.repeat(lats_1d, out_lons.size),
+        lons=np.tile(out_lons, lats_1d.size),
+        name=name or "regular_ll",
+    )
+
+
 def _build_target_grid_from_shift(spec: dict[str, Any], out_lons: np.ndarray | None, out_kind: str):
     src_grid = spec.get("grid")
     if out_kind in {"regular_ll", "regular_gg"}:
         assert out_lons is not None
         lats_1d = spec["lats_1d"]
         name = _grid_name(src_grid) if src_grid is not None else None
-        if lats_1d.size >= 2 and out_lons.size >= 2:
-            return regular_latlon_grid(latitudes=lats_1d, longitudes=out_lons, name=name)
-        return UnstructuredGrid(lats=np.repeat(lats_1d, out_lons.size), lons=np.tile(out_lons, lats_1d.size))
+        return _build_regular_ll_target_grid(lats_1d, out_lons, name=name)
     if out_kind == "reduced_gg":
         assert out_lons is not None
         lats_1d = (

@@ -9,7 +9,10 @@ import numpy as np
 
 from .._grid_utils import (
     _chunk_slices,
+    _effective_dataset_var_source_grid,
     _horizontal_shape,
+    _infer_dataset_source_grid_fallback,
+    _is_invalid_grid_metadata,
     _leading_coords,
     _move_horizontal_to_end_inv_perm as _move_horizontal_to_end,
     _native_pl,
@@ -613,6 +616,9 @@ def spectral_filter(
             raise KeyError(f"variables not found in dataset: {missing}")
         out = xr.Dataset(attrs=dict(obj.attrs) if keep_attrs else {})
         explicit_grid = _ensure_grid(grid) if grid is not None else None
+        ds_source_grid = _infer_dataset_source_grid_fallback(
+            obj, explicit_grid, parse_fn=_ensure_grid
+        )
         for name, data_array in obj.data_vars.items():
             if name not in selected:
                 da_keep = data_array if keep_attrs else data_array.copy(deep=False)
@@ -621,14 +627,21 @@ def spectral_filter(
                 out[name] = da_keep
                 continue
             try:
+                eff_grid = _effective_dataset_var_source_grid(
+                    data_array, explicit_grid, ds_source_grid
+                )
                 resolved_grid = (
-                    explicit_grid
-                    if explicit_grid is not None
+                    eff_grid
+                    if eff_grid is not None
                     else _ensure_grid(resolve_source_grid(data_array, None))
                 )
                 _extract_da_horiz_dims(data_array, resolved_grid)
             except ValueError:
-                if variables is None and skip_non_horizontal:
+                if (
+                    variables is None
+                    and skip_non_horizontal
+                    and not _is_invalid_grid_metadata(data_array)
+                ):
                     da_skip = data_array if keep_attrs else data_array.copy(deep=False)
                     if not keep_attrs:
                         da_skip.attrs = {}
