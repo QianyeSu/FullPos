@@ -334,6 +334,69 @@ def _restore_horizontal_order(
     ]
 
 
+def _infer_dataset_source_grid_fallback(ds, source_grid=None, *, parse_fn=None):
+    """Best-effort Dataset-level source grid fallback when no explicit ``source_grid`` is given."""
+    if source_grid is not None:
+        return None
+    from .metadata import infer_source_grid
+
+    try:
+        inferred = infer_source_grid(ds)
+    except ValueError:
+        return None
+    return parse_fn(inferred) if parse_fn is not None else inferred
+
+
+def _effective_dataset_var_source_grid(da, source_grid, ds_source_grid):
+    """Return explicit ``source_grid`` or Dataset fallback only when ``da.attrs`` lacks GRIB grid metadata."""
+    if source_grid is not None:
+        return source_grid
+    if ds_source_grid is not None:
+        from .metadata import has_grid_metadata
+
+        if not has_grid_metadata(da.attrs):
+            return ds_source_grid
+    return None
+
+
+def _is_invalid_grid_metadata(da) -> bool:
+    """Return ``True`` when ``da.attrs`` carries GRIB grid hints that fail grid inference."""
+    from .metadata import has_grid_metadata, infer_source_grid
+
+    if not has_grid_metadata(da.attrs):
+        return False
+    try:
+        infer_source_grid(da)
+    except ValueError:
+        return True
+    return False
+
+
+def _match_lazy_chunks(
+    raw: Any,
+    ref_lazy: Any,
+    *,
+    horizontal_ndim: int | None = None,
+) -> Any:
+    """Convert ``raw`` to a lazy array matching ``ref_lazy`` chunks without single-chunk collapse."""
+    import dask.array as lazy_mod
+
+    if hasattr(raw, "chunks"):
+        return raw
+    arr = np.asarray(raw)
+    if arr.shape == ref_lazy.shape:
+        return lazy_mod.from_array(arr, chunks=ref_lazy.chunks)
+    if horizontal_ndim is not None and horizontal_ndim > 0 and arr.ndim >= horizontal_ndim:
+        lead_n = arr.ndim - horizontal_ndim
+        ref_lead_n = ref_lazy.ndim - horizontal_ndim
+        if lead_n == ref_lead_n and arr.shape[:lead_n] == ref_lazy.shape[:lead_n]:
+            target_chunks = ref_lazy.chunks[:lead_n] + tuple(
+                (int(s),) for s in arr.shape[lead_n:]
+            )
+            return lazy_mod.from_array(arr, chunks=target_chunks)
+    return lazy_mod.from_array(arr, chunks="auto")
+
+
 def _move_horizontal_from_end(
     arr: np.ndarray,
     target_horizontal_shape: tuple[int, ...],

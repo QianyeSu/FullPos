@@ -32,7 +32,9 @@ from typing import TYPE_CHECKING, Any, overload
 import numpy as np
 
 from .._grid_utils import (
+    _effective_dataset_var_source_grid,
     _horizontal_shape,
+    _infer_dataset_source_grid_fallback,
     _move_horizontal_to_end_inv_perm,
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
@@ -52,7 +54,7 @@ from ..grids import (
     UnstructuredGrid,
     parse_grid,
 )
-from ..metadata import resolve_source_grid, resolve_target_grid
+from ..metadata import has_grid_metadata, resolve_source_grid, resolve_target_grid
 from ._grid_utils import _grid_latlon_rad_1d
 from .conservative import (
     ChunkSizeSpec,
@@ -1088,8 +1090,13 @@ def regrid_vector(
         if v is not None:
             raise ValueError("pass v=None when u is an xarray.Dataset")
         un, vn = _resolve_dataset_vector_pair(u, u_name, v_name)
-        resolved_src = resolve_source_grid(u[un], source_grid)
-        resolved_tgt = resolve_target_grid(u[un], target_grid)
+        ds_source_grid = _infer_dataset_source_grid_fallback(u, source_grid)
+        eff_src = _effective_dataset_var_source_grid(u[un], source_grid, ds_source_grid)
+        resolved_src = resolve_source_grid(u[un], eff_src)
+        resolved_tgt = resolve_target_grid(
+            u[un] if has_grid_metadata(u[un].attrs) else u,
+            target_grid,
+        )
     elif is_dataarray(u):
         if not is_dataarray(v):
             raise TypeError("u and v must both be xarray.DataArray when u is a DataArray")

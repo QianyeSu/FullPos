@@ -19,7 +19,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._xarray_compat import is_dataarray
+from .._xarray_compat import is_dask_xarray, is_dataarray
 from ..grids import (
     CubedSphereGrid,
     CurvilinearGrid,
@@ -384,6 +384,94 @@ def _prepare_horiz_aux_or_mask(
     return np.ascontiguousarray(arr, dtype=target_dtype).reshape((npoints,))
 
 
+def _align_labeled_mask(
+    mask_da: xr.DataArray,
+    *,
+    expected_shape: tuple[int, ...],
+    leading_shape: tuple[int, ...],
+    hdims: tuple[str, ...] | None = None,
+    leading_dims: list[str] | tuple[str, ...] | None = None,
+    grid: Any = None,
+    keep_lazy: bool = False,
+) -> tuple[Any, bool]:
+    """Align a ``DataArray`` mask to ``(*leading_dims, *hdims)`` or canonical ``expected_shape``.
+
+    Returns ``(aligned_array_or_dask, has_leading_dims)``. Handles transposed spatial
+    dimensions (including square grids), subset-of-leading-dims broadcasting, and
+    canonical horizontal dim aliases (e.g. ``('lon', 'lat')`` vs ``('latitude', 'longitude')``).
+    """
+
+    def _extract(da_obj: xr.DataArray) -> Any:
+        if keep_lazy and is_dask_xarray(da_obj):
+            return da_obj.data
+        return np.asarray(da_obj.values)
+
+    def _broadcast_subset(
+        aligned_da: xr.DataArray,
+        sub_order: tuple[str, ...],
+        target_full: tuple[str, ...],
+    ) -> Any:
+        raw = _extract(aligned_da)
+        idx = tuple(slice(None) if d in sub_order else None for d in target_full)
+        full_shape = (*leading_shape, *expected_shape)
+        if hasattr(raw, "chunks"):
+            import dask.array as lazy_mod
+
+            return lazy_mod.broadcast_to(raw[idx], full_shape)
+        return np.ascontiguousarray(np.broadcast_to(raw[idx], full_shape))
+
+    if leading_dims is not None and hdims is not None:
+        target_order = (*leading_dims, *hdims)
+        m_dims = set(mask_da.dims)
+        if m_dims == set(target_order):
+            aligned = (
+                mask_da if tuple(mask_da.dims) == target_order else mask_da.transpose(*target_order)
+            )
+            return _extract(aligned), bool(leading_dims)
+        if m_dims == set(hdims):
+            aligned = mask_da if tuple(mask_da.dims) == hdims else mask_da.transpose(*hdims)
+            return _extract(aligned), False
+        if leading_dims and set(hdims).issubset(m_dims) and m_dims.issubset(set(target_order)):
+            sub_order = tuple(d for d in target_order if d in m_dims)
+            aligned = mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
+            return _broadcast_subset(aligned, sub_order, target_order), True
+
+    n_src = int(np.prod(expected_shape))
+    if mask_da.ndim == 1 and mask_da.size == n_src:
+        return _extract(mask_da), False
+
+    try:
+        raw_hdims, raw_lead = _extract_da_horiz_dims(
+            mask_da, grid=grid, expected_shape=expected_shape
+        )
+    except ValueError:
+        raw_hdims, raw_lead = None, None
+
+    if raw_hdims is not None and raw_lead is not None:
+        if not raw_lead:
+            aligned = (
+                mask_da if tuple(mask_da.dims) == raw_hdims else mask_da.transpose(*raw_hdims)
+            )
+            return _extract(aligned), False
+        if leading_dims is not None and set(raw_lead).issubset(set(leading_dims)):
+            eff_lead = [d for d in leading_dims if d in raw_lead]
+            sub_order = (*eff_lead, *raw_hdims)
+            aligned = (
+                mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
+            )
+            if len(eff_lead) == len(leading_dims):
+                return _extract(aligned), True
+            return _broadcast_subset(aligned, sub_order, (*leading_dims, *raw_hdims)), True
+        if leading_dims is None and tuple(int(mask_da.sizes[d]) for d in raw_lead) == leading_shape:
+            sub_order = (*raw_lead, *raw_hdims)
+            aligned = (
+                mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
+            )
+            return _extract(aligned), True
+
+    return _extract(mask_da), False
+
+
 def _prepare_horiz_batch_mask(
     raw_mask,
     *,
@@ -394,24 +482,39 @@ def _prepare_horiz_batch_mask(
     da_dims: tuple[str, ...] | None = None,
     leading_dims: list[str] | None = None,
     hdims: tuple[str, ...] | None = None,
+    grid: Any = None,
 ) -> np.ndarray | None:
     """Prepare 1D shared ``(n_src,)`` or 2D per-field ``(nfields, n_src)`` boolean mask."""
     if raw_mask is None:
         return None
     is_da_mask = is_dataarray(raw_mask)
     if is_da_mask:
-        if (
-            leading_dims is not None
-            and hdims is not None
-            and set(raw_mask.dims) == set(leading_dims) | set(hdims)
-        ):
-            m = np.asarray(raw_mask.transpose(*leading_dims, *hdims).values)
-        elif hdims is not None and set(raw_mask.dims) == set(hdims):
-            m = np.asarray(raw_mask.transpose(*hdims).values)
-        else:
-            m = np.asarray(raw_mask.values)
+        aligned_raw, _ = _align_labeled_mask(
+            raw_mask,
+            expected_shape=src_shape,
+            leading_shape=leading_shape,
+            hdims=hdims,
+            leading_dims=leading_dims,
+            grid=grid,
+            keep_lazy=False,
+        )
+        m = np.asarray(aligned_raw)
     else:
         m = np.asarray(raw_mask)
+        if (
+            da_dims is not None
+            and leading_dims is not None
+            and hdims is not None
+            and leading_shape
+            and m.shape != src_shape
+            and m.shape != (n_src,)
+        ):
+            target_order = (*leading_dims, *hdims)
+            if da_dims != target_order:
+                size_map = dict(zip(target_order, leading_shape + src_shape))
+                if m.shape == tuple(size_map[d] for d in da_dims):
+                    perm = tuple(da_dims.index(d) for d in target_order)
+                    m = np.transpose(m, perm)
 
     def _as_bool_flat(arr_in: np.ndarray, out_shape: tuple[int, ...]) -> np.ndarray:
         mc = (
@@ -449,7 +552,12 @@ def _prepare_horiz_batch_mask(
     if m.shape == src_shape or m.shape == (n_src,):
         return _as_bool_flat(m, (n_src,))
 
-    if leading_shape and (m.shape == full_expected or m.shape == (nfields, n_src)):
+    if leading_shape and (
+        m.shape == full_expected
+        or m.shape == (nfields, n_src)
+        or m.shape == (*leading_shape, n_src)
+        or m.shape == (nfields, *src_shape)
+    ):
         return _as_bool_flat(m, (nfields, n_src))
 
     raise ValueError(

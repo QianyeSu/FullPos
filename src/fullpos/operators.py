@@ -33,6 +33,7 @@ from ._grid_utils import _chunk_slices
 from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .interpolation._grid_utils import (
+    _align_labeled_mask,
     _extract_da_horiz_dims as _extract_da_horiz_dims,
     _grid_horiz_shape as _grid_horiz_shape,
 )
@@ -367,16 +368,15 @@ def _prepare_mask(
     if raw_mask is None:
         return None
     if is_dataarray(raw_mask):
-        if (
-            leading_dims is not None
-            and hdims is not None
-            and set(raw_mask.dims) == set(leading_dims) | set(hdims)
-        ):
-            m = np.asarray(raw_mask.transpose(*leading_dims, *hdims).values)
-        elif hdims is not None and set(raw_mask.dims) == set(hdims):
-            m = np.asarray(raw_mask.transpose(*hdims).values)
-        else:
-            m = np.asarray(raw_mask.values)
+        aligned_raw, _ = _align_labeled_mask(
+            raw_mask,
+            expected_shape=horiz_shape,
+            leading_shape=leading_shape,
+            hdims=hdims,
+            leading_dims=leading_dims,
+            keep_lazy=False,
+        )
+        m = np.asarray(aligned_raw)
     else:
         m = np.asarray(raw_mask)
         if axes is None:
@@ -463,7 +463,12 @@ def _apply_space_view_mask(
 ) -> np.ndarray:
     if disk_mask is None:
         return arr
-    bmask = disk_mask.reshape((1,) * len(leading_shape) + disk_mask.shape)
+    eff_disk = (
+        disk_mask.reshape(-1)
+        if (arr.ndim == len(leading_shape) + 1 and arr.shape[-1] == disk_mask.size)
+        else disk_mask
+    )
+    bmask = eff_disk.reshape((1,) * len(leading_shape) + eff_disk.shape)
     return np.where(bmask, arr, arr.dtype.type(np.nan))
 
 
@@ -473,7 +478,12 @@ def _apply_space_view_mask_inplace(
 ) -> np.ndarray:
     if disk_mask is None:
         return arr
-    arr[..., ~disk_mask] = arr.dtype.type(np.nan)
+    eff_disk = (
+        disk_mask
+        if (arr.ndim >= disk_mask.ndim and arr.shape[-disk_mask.ndim :] == disk_mask.shape)
+        else disk_mask.reshape(-1)
+    )
+    arr[..., ~eff_disk] = arr.dtype.type(np.nan)
     return arr
 
 
@@ -778,13 +788,23 @@ def _run_nabla_operator(
         import dask.array as dask_da
 
         n_tail = len(eff_shape)
+        ref_dask = next(r for r in moved_raws if is_dask_array(r))
+        if n_tail > 0:
+            ref_rechunk = {
+                i: -1
+                for i in range(ref_dask.ndim - n_tail, ref_dask.ndim)
+                if len(ref_dask.chunks[i]) > 1
+            }
+            if ref_rechunk:
+                ref_dask = ref_dask.rechunk(ref_rechunk)
+        target_chunks = ref_dask.chunks
         d_inputs: list[Any] = []
         for raw in moved_raws:
-            d_arr = raw if is_dask_array(raw) else dask_da.from_array(raw)
-            rechunk_spec = {i: -1 for i in range(d_arr.ndim - n_tail, d_arr.ndim)}
-            d_inputs.append(d_arr.rechunk(rechunk_spec) if n_tail > 0 else d_arr)
-        if len(d_inputs) == 2 and d_inputs[0].chunks != d_inputs[1].chunks:
-            d_inputs[1] = d_inputs[1].rechunk(d_inputs[0].chunks)
+            if is_dask_array(raw):
+                d_arr = raw if raw.chunks == target_chunks else raw.rechunk(target_chunks)
+            else:
+                d_arr = dask_da.from_array(raw, chunks=target_chunks)
+            d_inputs.append(d_arr)
 
         d_lead_ndim = d_inputs[0].ndim - n_tail
         per_field_mask = merged_mask is not None and merged_mask.ndim == 2

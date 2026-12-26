@@ -537,59 +537,12 @@ def _canonicalize_csr_rows(
     if bool(np.all(diffs_ok)):
         return row_ptr, col_idx, weights
 
-    n_tgt = int(row_ptr.size) - 1
-    new_counts = np.empty(n_tgt, dtype=np.uint64)
-    has_dups = False
-    for t in range(n_tgt):
-        s = int(row_ptr[t])
-        e = int(row_ptr[t + 1])
-        cnt = e - s
-        if cnt <= 1:
-            new_counts[t] = cnt
-            continue
-        c_row = col_idx[s:e]
-        w_row = weights[s:e]
-        if bool(np.any(c_row[:-1] >= c_row[1:])):
-            order = np.argsort(c_row, kind="mergesort")
-            c_sorted = c_row[order]
-            w_sorted = w_row[order]
-            uniq_mask = np.empty(cnt, dtype=bool)
-            uniq_mask[0] = True
-            np.not_equal(c_sorted[1:], c_sorted[:-1], out=uniq_mask[1:])
-            if bool(np.all(uniq_mask)):
-                c_row[:] = c_sorted
-                w_row[:] = w_sorted
-                new_counts[t] = cnt
-            else:
-                has_dups = True
-                uniq_idx = np.flatnonzero(uniq_mask)
-                c_merged = c_sorted[uniq_idx]
-                w_merged = np.add.reduceat(w_sorted, uniq_idx)
-                u_cnt = int(c_merged.size)
-                c_row[:u_cnt] = c_merged
-                w_row[:u_cnt] = w_merged
-                new_counts[t] = u_cnt
-        else:
-            new_counts[t] = cnt
-
-    if not has_dups:
-        return row_ptr, col_idx, weights
-
-    new_total = int(new_counts.sum())
-    out_ci = np.empty(new_total, dtype=np.uint32)
-    out_w = np.empty(new_total, dtype=np.float64)
-    new_rp = np.empty(n_tgt + 1, dtype=np.uint64)
-    new_rp[0] = 0
-    write = 0
-    for t in range(n_tgt):
-        s = int(row_ptr[t])
-        cnt = int(new_counts[t])
-        if cnt > 0:
-            out_ci[write : write + cnt] = col_idx[s : s + cnt]
-            out_w[write : write + cnt] = weights[s : s + cnt]
-        write += cnt
-        new_rp[t + 1] = write
-    return new_rp, out_ci, out_w
+    fn = _load_interop_rs("finalize_csr_rows")
+    return fn(
+        np.ascontiguousarray(row_ptr, dtype=np.uint64),
+        np.ascontiguousarray(col_idx, dtype=np.uint32),
+        np.ascontiguousarray(weights, dtype=np.float64),
+    )
 
 
 def _stream_coo_1based_to_csr(

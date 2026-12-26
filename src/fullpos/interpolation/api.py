@@ -4,7 +4,13 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
-from .._grid_utils import _grid_name
+from .._grid_utils import (
+    _effective_dataset_var_source_grid,
+    _grid_name,
+    _infer_dataset_source_grid_fallback,
+    _is_invalid_grid_metadata,
+    _normalize_horizontal_axes,
+)
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
 from .._types import GridLike
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
@@ -37,6 +43,8 @@ from ..surface import masked_regrid_values
 from ._grid_utils import (
     _copy_non_horiz_coords,
     _copy_skipped_non_horiz_vars,
+    _grid_horiz_shape,
+    _target_horiz_coords,
 )
 from ._policy import resolve_optional_nonlinear_policy
 from .conservative import ChunkSizeSpec, conservative_interpolate, healpix_interpolate
@@ -51,6 +59,7 @@ from .regridder import (
 from .unstructured import (
     dispatch_unstructured_method,
     is_unstructured_method,
+    knn_interpolate,
     resolve_unstructured_dispatch,
 )
 
@@ -448,13 +457,19 @@ def _regrid_dataset_with_cache(
             else id(g)
         )
 
+    ds_source_grid = _infer_dataset_source_grid_fallback(obj, source_grid)
     for name in selected:
         da = obj[name]
+        eff_src = _effective_dataset_var_source_grid(da, source_grid, ds_source_grid)
         try:
-            resolved_src = resolve_source_grid(da, source_grid)
+            resolved_src = resolve_source_grid(da, eff_src)
             resolved_tgt = resolve_target_grid(da, target_grid)
         except ValueError as exc:
-            if variables is None and skip_non_horizontal:
+            if (
+                variables is None
+                and skip_non_horizontal
+                and not _is_invalid_grid_metadata(da)
+            ):
                 continue
             raise ValueError(f"cannot infer source grid for variable {name!r}") from exc
 
@@ -547,6 +562,217 @@ def _regrid_dataset_with_cache(
     return out
 
 
+def _replace_missing_sentinel_with_nan(
+    obj: Any,
+    missing_value: Any,
+    *,
+    is_xarray_mode: bool,
+    src_hp_npoints: int | None = None,
+) -> Any:
+    if missing_value is None:
+        return obj
+    mv = float(missing_value)
+    if np.isnan(mv):
+        return obj
+    if is_xarray_mode and is_dataset(obj):
+        out_vars: dict[str, Any] = {}
+        for name, da in obj.data_vars.items():
+            name_s = str(name)
+            if da.ndim > 0 and (
+                src_hp_npoints is None or any(int(s) == src_hp_npoints for s in da.shape)
+            ):
+                out_vars[name_s] = da.where(da != mv)
+            else:
+                out_vars[name_s] = da
+        return obj.assign(out_vars)
+    if is_xarray_mode and is_dataarray(obj):
+        return obj.where(obj != mv)
+    if _is_dask_array(obj):
+        import dask.array as lazy_mod
+
+        dt = np.float32 if np.dtype(obj.dtype) == np.float32 else np.float64
+        arr_f = obj.astype(dt) if np.dtype(obj.dtype) != dt else obj
+        return lazy_mod.where(arr_f == mv, np.nan, arr_f)
+    arr = np.asarray(obj)
+    dt = np.float32 if arr.dtype == np.float32 else np.float64
+    arr_f = np.asarray(arr, dtype=dt)
+    return np.where(arr_f == mv, np.nan, arr_f)
+
+
+def _dispatch_healpix_route(
+    obj_or_values: Any,
+    *,
+    src_is_hp: bool,
+    source_grid: Any,
+    target_grid: Any,
+    method: str,
+    normalized: str,
+    polar_mode: str,
+    missing_value: Any,
+    missing_policy: str,
+    nonlinear: str | None,
+    axis: Any = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+    num_threads: int | None = None,
+    is_xarray_mode: bool,
+    horiz_pass_kwargs: dict[str, Any],
+) -> Any:
+    policy = resolve_optional_nonlinear_policy(
+        nonlinear=nonlinear,
+        missing_policy=missing_policy,
+        allow_spectral_default=True,
+    )
+    if normalized != "masked":
+        hp_method = "bilinear" if normalized == "linear" else method
+        if is_xarray_mode:
+            return healpix_interpolate(
+                obj_or_values,
+                source_grid=source_grid,
+                target_grid=target_grid,
+                method=hp_method,
+                polar_mode=polar_mode,
+                missing_policy=policy,
+                chunk_size=chunk_size,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                num_threads=num_threads,
+                **horiz_pass_kwargs,
+            )
+        return healpix_interpolate(
+            obj_or_values,
+            source_grid=source_grid,
+            target_grid=target_grid,
+            method=hp_method,
+            polar_mode=polar_mode,
+            missing_policy=policy,
+            axis=axis,
+            chunk_size=chunk_size,
+            num_threads=num_threads,
+            **horiz_pass_kwargs,
+        )
+
+    eff_mv = missing_value if missing_value is not None else float("nan")
+    if not src_is_hp:
+        if is_xarray_mode:
+            out = horizontal_interpolate(
+                obj_or_values,
+                source_grid=source_grid,
+                target_grid=target_grid,
+                method="bilinear",
+                polar_mode=polar_mode,
+                missing_value=eff_mv,
+                missing_policy=policy,
+                variables=variables,
+                chunk_size=chunk_size,
+                chunks=chunks,
+                keep_attrs=keep_attrs,
+                skip_non_horizontal=skip_non_horizontal,
+                num_threads=num_threads,
+                **horiz_pass_kwargs,
+            )
+            if keep_attrs and is_xarray(out):
+                out.attrs["fullpos_regrid_method"] = "masked"
+            return out
+        return horizontal_interpolate(
+            obj_or_values,
+            source_grid=parse_grid(source_grid),
+            target_grid=target_grid,
+            method="bilinear",
+            polar_mode=polar_mode,
+            axis=axis,
+            chunk_size=chunk_size,
+            missing_value=eff_mv,
+            missing_policy=policy,
+            num_threads=num_threads,
+            **horiz_pass_kwargs,
+        )
+
+    kw = dict(horiz_pass_kwargs)
+    fb_rad = kw.pop("fallback_radius", 0)
+    if int(fb_rad) < 0:
+        raise ValueError(f"fallback_radius must be non-negative, got {fb_rad!r}")
+    kw.pop("average_radius", None)
+    kw.pop("shape_preserving", None)
+    tgt_mask = kw.pop("target_mask", None)
+    src_mask = kw.pop("source_mask", None)
+
+    src_npoints: int | None = None
+    if source_grid is not None:
+        src_npoints = int(parse_grid(source_grid).size)
+    elif is_xarray_mode and is_xarray(obj_or_values):
+        try:
+            src_npoints = int(parse_grid(infer_source_grid(obj_or_values)).size)
+        except ValueError:
+            src_npoints = None
+
+    eff_input = _replace_missing_sentinel_with_nan(
+        obj_or_values, eff_mv, is_xarray_mode=is_xarray_mode, src_hp_npoints=src_npoints
+    )
+    eff_policy = policy if policy is not None else "renormalize"
+    knn_kw: dict[str, Any] = {"pick": "n_closest", "k": 4, "weighting": "inverse_distance"}
+
+    out = knn_interpolate(
+        eff_input,
+        source_grid=source_grid,
+        target_grid=target_grid,
+        src_mask=src_mask,
+        missing_policy=eff_policy,
+        axis=axis,
+        chunk_size=chunk_size,
+        chunks=chunks,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        variables=variables,
+        skip_non_horizontal=skip_non_horizontal,
+        **knn_kw,
+    )
+    if tgt_mask is not None:
+        from .horizontal import _extract_target_mask_array
+
+        tgt_parsed = parse_grid(target_grid)
+        t_shape = _grid_horiz_shape(tgt_parsed)
+        t_mask = _extract_target_mask_array(tgt_mask, t_shape, target_grid=tgt_parsed)
+        if t_mask is not None:
+            if is_xarray_mode and is_dataarray(out):
+                t_hdims, _ = _target_horiz_coords(tgt_parsed)
+                xr = import_xarray()
+                out = out.where(xr.DataArray(t_mask, dims=t_hdims))
+            elif is_xarray_mode and is_dataset(out):
+                t_hdims, _ = _target_horiz_coords(tgt_parsed)
+                xr = import_xarray()
+                t_mask_da = xr.DataArray(t_mask, dims=t_hdims)
+                out = out.map(
+                    lambda da: da.where(t_mask_da)
+                    if all(d in da.dims for d in t_hdims)
+                    and tuple(int(da.sizes[d]) for d in t_hdims) == t_shape
+                    else da
+                )
+            else:
+                in_ndim = eff_input.ndim if hasattr(eff_input, "ndim") else np.asarray(eff_input).ndim
+                src_axis = _normalize_horizontal_axes(in_ndim, 1, axis)[0]
+                b_shape = (
+                    (1,) * src_axis
+                    + t_shape
+                    + (1,) * (int(out.ndim) - src_axis - len(t_shape))
+                )
+                t_mask_b = t_mask.reshape(b_shape)
+                if _is_dask_array(out):
+                    import dask.array as lazy_mod
+
+                    out = lazy_mod.where(t_mask_b, out, np.nan)
+                else:
+                    out = np.where(t_mask_b, out, np.nan)
+    if keep_attrs and is_xarray_mode and is_xarray(out):
+        out.attrs["fullpos_regrid_method"] = "masked"
+    return out
+
+
 def _regrid_impl(
     obj: Any,
     *,
@@ -616,26 +842,25 @@ def _regrid_impl(
         except ValueError:
             src_is_hp = False
     if src_is_hp or is_healpix_grid(target_grid):
-        hp_method = "bilinear" if normalized_top in {"linear", "masked"} else method
-        policy = resolve_optional_nonlinear_policy(
-            nonlinear=nonlinear,
-            missing_policy=missing_policy,
-            allow_spectral_default=True,
-        )
-        return healpix_interpolate(
+        return _dispatch_healpix_route(
             obj,
+            src_is_hp=src_is_hp,
             source_grid=source_grid,
             target_grid=target_grid,
-            method=hp_method,
+            method=method,
+            normalized=normalized_top,
             polar_mode=polar_mode,
-            missing_policy=policy,
+            missing_value=missing_value,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
             chunk_size=chunk_size,
             chunks=chunks,
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
             num_threads=num_threads,
-            **horiz_pass_kwargs,
+            is_xarray_mode=True,
+            horiz_pass_kwargs=horiz_pass_kwargs,
         )
     if (
         is_projected_grid(target_grid)
@@ -912,23 +1137,22 @@ def _regrid_values_impl(
             f"regrid_values() got unexpected keyword argument(s) for method={method!r}: {bad}"
         )
     if is_healpix_grid(source_grid) or is_healpix_grid(target_grid):
-        hp_method = "bilinear" if normalized in {"linear", "masked"} else method
-        policy = resolve_optional_nonlinear_policy(
-            nonlinear=nonlinear,
-            missing_policy=missing_policy,
-            allow_spectral_default=True,
-        )
-        return healpix_interpolate(
+        return _dispatch_healpix_route(
             values,
+            src_is_hp=is_healpix_grid(source_grid),
             source_grid=source_grid,
             target_grid=target_grid,
-            method=hp_method,
+            method=method,
+            normalized=normalized,
             polar_mode=polar_mode,
-            missing_policy=policy,
+            missing_value=missing_value,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
             axis=axis,
             chunk_size=chunk_size,
             num_threads=num_threads,
-            **horiz_pass_kwargs,
+            is_xarray_mode=False,
+            horiz_pass_kwargs=horiz_pass_kwargs,
         )
     if (
         is_projected_grid(target_grid)

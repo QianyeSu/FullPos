@@ -22,6 +22,7 @@ from .._grid_utils import (
     _grid_name,
     _horizontal_shape,
     _leading_coords,
+    _match_lazy_chunks,
     _move_horizontal_to_end,
     _referenced_grid_mapping_names,
     _resolve_horizontal_axes,
@@ -70,6 +71,7 @@ from ..native import load_native_fn
 from ..spectral import _slab_ranges, spectral_regrid_chunks
 from ..surface import masked_regrid_data_array, masked_regrid_values
 from ._grid_utils import (
+    _align_labeled_mask,
     _copy_non_horiz_coords,
     _copy_skipped_non_horiz_vars,
     _extract_da_horiz_dims,
@@ -151,19 +153,27 @@ def _prepare_lazy_mask_arg(
     leading_chunks: tuple[tuple[int, ...], ...],
     perm: tuple[int, ...],
     is_identity_perm: bool,
+    grid: Any = None,
 ) -> tuple[np.ndarray | None, Any]:
     """Split ``raw_mask`` into ``(static_spatial_mask, dask_per_field_mask)``."""
     if raw_mask is None:
         return None, None
     n_src = int(math.prod(expected_shape))
-    if is_dataarray(raw_mask):
-        raw_mask = raw_mask.data
+    is_da_mask = is_dataarray(raw_mask)
+    if is_da_mask:
+        raw_mask, _ = _align_labeled_mask(
+            raw_mask,
+            expected_shape=expected_shape,
+            leading_shape=leading_shape,
+            grid=grid,
+            keep_lazy=True,
+        )
     is_dask_m = _is_dask_array(raw_mask)
     m_obj: Any = raw_mask if is_dask_m else np.asarray(raw_mask)
     m_shape = tuple(int(s) for s in m_obj.shape)
 
     if not leading_shape:
-        if m_shape == input_shape:
+        if not is_da_mask and m_shape == input_shape:
             m_static = m_obj if is_identity_perm else m_obj.transpose(perm)
             m_np = np.asarray(m_static.compute() if _is_dask_array(m_static) else m_static, dtype=bool)
             return np.ascontiguousarray(m_np), None
@@ -181,10 +191,12 @@ def _prepare_lazy_mask_arg(
     nfields = int(math.prod(leading_shape))
     full_expected = leading_shape + expected_shape
     m_moved: Any
-    if m_shape == input_shape:
+    if not is_da_mask and m_shape == input_shape:
         m_moved = m_obj if is_identity_perm else m_obj.transpose(perm)
     elif m_shape == full_expected:
         m_moved = m_obj
+    elif m_shape == (nfields, *expected_shape):
+        m_moved = m_obj.reshape(full_expected)
     elif m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src):
         m_moved = m_obj.reshape(full_expected)
     else:
@@ -1355,6 +1367,7 @@ class Regridder:
             leading_chunks=leading_chunks,
             perm=perm,
             is_identity_perm=(moved_back is None),
+            grid=self.source_grid,
         )
         eff_regridder = self if static_mask is None else self._clone_with_src_mask(static_mask)
         map_inputs = (moved, mask_da) if mask_da is not None else (moved,)
@@ -2272,6 +2285,7 @@ class Regridder:
             leading_chunks=leading_chunks,
             perm=perm,
             is_identity_perm=(moved_back is None),
+            grid=self.source_grid,
         )
         map_inputs = (uv, mask_da) if mask_da is not None else (uv,)
         out = da.map_blocks(
@@ -2314,10 +2328,8 @@ class Regridder:
         with scoped_threads(num_threads):
             resolved_chunk_size = self._resolve_chunk_size(chunk_size)
             if _is_dask_array(u) or _is_dask_array(v):
-                import dask.array as da
-
-                u_da = u if _is_dask_array(u) else da.from_array(np.asarray(u), chunks="auto")
-                v_da = v if _is_dask_array(v) else da.from_array(np.asarray(v), chunks="auto")
+                u_da = u if _is_dask_array(u) else _match_lazy_chunks(u, v)
+                v_da = v if _is_dask_array(v) else _match_lazy_chunks(v, u)
                 return self._regrid_lazy_vector(
                     u_da,
                     v_da,
@@ -2353,25 +2365,40 @@ class Regridder:
         if u_t.shape != v_t.shape:
             raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
 
+        hshape = tuple(int(u_t.sizes[d]) for d in hdims)
+        leading_shape = tuple(int(u_t.sizes[d]) for d in leading_dims)
+        n_src = int(math.prod(hshape))
         mask_is_leading = False
         mask_arr = src_mask
         if is_dataarray(src_mask):
-            if set(src_mask.dims) == set(target_order):
-                mask_arr = np.asarray(
-                    (src_mask if src_mask.dims == target_order else src_mask.transpose(*target_order)).values
-                )
-                mask_is_leading = True
-            elif set(src_mask.dims) == set(hdims):
-                mask_arr = np.asarray(
-                    (src_mask if src_mask.dims == hdims else src_mask.transpose(*hdims)).values
-                )
-            else:
-                mask_arr = np.asarray(src_mask.values)
+            mask_arr, mask_is_leading = _align_labeled_mask(
+                src_mask,
+                expected_shape=hshape,
+                leading_shape=leading_shape,
+                hdims=hdims,
+                leading_dims=leading_dims,
+                grid=self.source_grid,
+                keep_lazy=True,
+            )
         elif src_mask is not None:
-            mask_np = np.asarray(src_mask)
-            if mask_np.shape == u_t.shape:
+            mask_np: Any = src_mask if _is_dask_array(src_mask) else np.asarray(src_mask)
+            m_shape = tuple(int(s) for s in mask_np.shape)
+            if m_shape == hshape or m_shape == (n_src,):
+                mask_arr = mask_np
+            elif leading_dims and u.dims != target_order and m_shape == u.shape:
+                perm = tuple(u.get_axis_num(d) for d in target_order)
+                mask_arr = mask_np.transpose(perm)
+                mask_is_leading = True
+            elif leading_dims and m_shape in {
+                u_t.shape,
+                (*leading_shape, n_src),
+                (int(math.prod(leading_shape)), n_src),
+                (int(math.prod(leading_shape)), *hshape),
+            }:
                 mask_arr = mask_np
                 mask_is_leading = True
+            else:
+                mask_arr = mask_np
         return u_t, v_t, hdims, leading_dims, mask_arr, mask_is_leading
 
     def _wrap_vector_da_pair(
@@ -2493,7 +2520,7 @@ class Regridder:
                         chunks=chunks,
                         rotate_from_grid=rotate_from_grid,
                         rotate_to_grid=rotate_to_grid,
-                        src_mask=src_mask,
+                        src_mask=mask_in,
                         keep_attrs=keep_attrs,
                         chunk_size=resolved_chunk_size,
                     )
@@ -2598,34 +2625,43 @@ class Regridder:
         leading_shape = tuple(int(da.sizes[d]) for d in leading_dims)
 
         if is_dataarray(src_mask):
-            if set(src_mask.dims) == set(target_order):
-                m_da = src_mask if src_mask.dims == target_order else src_mask.transpose(*target_order)
-                return (
-                    (m_da.data if _is_dask_xarray(m_da) else np.asarray(m_da.values)),
-                    bool(leading_dims),
-                )
-            if set(src_mask.dims) == set(hdims):
-                m_da = src_mask if src_mask.dims == hdims else src_mask.transpose(*hdims)
-                return np.asarray(m_da.values), False
+            aligned_raw, has_lead = _align_labeled_mask(
+                src_mask,
+                expected_shape=hshape,
+                leading_shape=leading_shape,
+                hdims=hdims,
+                leading_dims=leading_dims,
+                grid=self.source_grid,
+                keep_lazy=True,
+            )
+            aligned_shape = tuple(int(s) for s in aligned_raw.shape)
+            if aligned_shape == hshape or aligned_shape == (n_src,):
+                return aligned_raw, False
+            if leading_shape and (
+                aligned_shape == leading_shape + hshape
+                or aligned_shape == (*leading_shape, n_src)
+            ):
+                return aligned_raw, bool(has_lead or leading_dims)
             raise ValueError(
                 f"src_mask dims {src_mask.dims} do not match DataArray dims {da.dims} or horizontal dims {hdims}"
             )
 
         m: Any = src_mask if _is_dask_array(src_mask) else np.asarray(src_mask)
         m_shape = tuple(int(s) for s in m.shape)
-        if m_shape == hshape or m_shape == (n_src,):
-            return (np.asarray(m.compute()) if _is_dask_array(m) else m), False
         full_expected = leading_shape + hshape
         nfields = 1 if not leading_shape else int(math.prod(leading_shape))
-        if m_shape == da.shape:
-            if da.dims != target_order:
-                perm = tuple(da.get_axis_num(d) for d in target_order)
-                m = m.transpose(perm)
-            return m, bool(leading_shape)
+        if da.dims != target_order and m_shape == da.shape:
+            perm = tuple(da.get_axis_num(d) for d in target_order)
+            m = m.transpose(perm)
+            return (np.asarray(m.compute()) if (not leading_shape and _is_dask_array(m)) else m), bool(leading_shape)
+        if m_shape == hshape or m_shape == (n_src,):
+            return (np.asarray(m.compute()) if _is_dask_array(m) else m), False
         if leading_shape and m_shape == full_expected:
             return m, True
         if leading_shape and (m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src)):
             return m.reshape((*leading_shape, n_src)), True
+        if leading_shape and m_shape == (nfields, *hshape):
+            return m.reshape(full_expected), True
         raise ValueError(
             f"src_mask shape {m_shape} does not match horizontal shape {hshape} or full shape {da.shape}"
         )
@@ -3071,18 +3107,31 @@ class Regridder:
             if eff_mask is not None:
                 n_src = int(math.prod(expected_shape))
                 nfields = int(math.prod(leading_shape))
-                m_raw = _move_mask_if_matching_input(
-                    eff_mask,
-                    input_shape=arr.shape,
-                    expected_shape=expected_shape,
-                    axis=axis,
-                    moved_back=moved_back,
-                )
-                m_np = np.asarray(m_raw.values if is_dataarray(m_raw) else m_raw)
+                if is_dataarray(eff_mask):
+                    aligned_m, _ = _align_labeled_mask(
+                        eff_mask,
+                        expected_shape=expected_shape,
+                        leading_shape=leading_shape,
+                        grid=self.source_grid,
+                        keep_lazy=False,
+                    )
+                    m_np = np.asarray(aligned_m)
+                else:
+                    m_raw = _move_mask_if_matching_input(
+                        eff_mask,
+                        input_shape=arr.shape,
+                        expected_shape=expected_shape,
+                        axis=axis,
+                        moved_back=moved_back,
+                    )
+                    m_np = np.asarray(m_raw)
                 if m_np.shape == expected_shape or m_np.shape == (n_src,):
                     mask_moved = m_np
                 elif m_np.shape == leading_shape + expected_shape:
                     mask_moved = m_np
+                    mask_is_leading = True
+                elif m_np.shape == (nfields, *expected_shape):
+                    mask_moved = m_np.reshape(leading_shape + expected_shape)
                     mask_is_leading = True
                 elif m_np.shape == (nfields, n_src) or m_np.shape == (*leading_shape, n_src):
                     mask_moved = m_np.reshape((*leading_shape, n_src))
