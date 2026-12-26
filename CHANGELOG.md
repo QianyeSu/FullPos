@@ -6,6 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-26
+
+### Changed & Safety
+- **Zero-`unsafe` computational crates & 3-OS CI gates (`#416`, `#417`)**: enforced workspace unsafe lints, Clippy safety bans, `rustdoc -D warnings`, feature-matrix checks, and 3-OS CI gates; eliminated `unsafe` across all 5 pure-Rust computational crates and locked `#![forbid(unsafe_code)]`.
+- **Faster release/dist builds & repo hygiene (`#388`, `#389`/`#390`, `#395`)**: configured `--release` with `codegen-units = 4` for faster development/CI builds while keeping `--profile dist` at `codegen-units = 1` for compact release wheels, trimmed `faer`, stripped wheels, tightened CPD duplication ceiling to `<= 0.30%`, raised the CI `--release` wheel size gate to `<= 9.25 MiB` (`9,699,328` B) to accommodate Windows MSVC `cgu=4` + `forbid(unsafe_code)` (while `--profile dist` release wheels remain `<= 9.0 MiB`), and added GitHub issue forms, `release.yml`, and `CITATION.cff`.
+
+### Fixed
+- **FFI, layout & dispatch soundness (`#415`, `#421`, PR `#426`)**: eliminated unsound raw `bool` casts via 1-pass byte normalization while preserving a contiguous `memcpy` fast path (`gather_2d_bbox` `1.62×` speedup), hardened layout/transpose/streaming FFI guards, point planner budgets & auto-slab parity, and added `OceanConstants::validate`.
+- **PBL, surface layer & thermodynamics (`#412`, `#418`, `#419`, PR `#427`)**: propagated NaNs cleanly across PBL height, marine BL inversion, refractivity ducting, eddy diffusivity, surface layer/blending, thermo tropopause (`troplev_stability_col_checked`), and CAPE plume kernels; enforced `PblConstants`/`PblHeightConfig` validation (`tofd_zfact2 >= 0`, `try_to_pbl_constants` alongside legacy `to_pbl_constants`); added atomic L1-tiled Rayon top-down vertical ordering validation.
+- **Clouds, sea-fog & aerosols (`#420`, `#423`, `#424`, PR `#428`)**: unified sub-freezing sea-fog surface RH/dewpoint onto liquid-water WMO saturation (`FOEEWMO`/`LDWMORH` via shared `moist_thermo.rs`), aligned explicit `sst = NaN` with omitted `sst` (`FOG-6`), retained the lowest-layer `[0, z[nlev-1]]` term in sea-fog LWP when `dp` is omitted, exposed `ssalt_tactic_rh_max` on `AerosolConstants` (default `1.0`, bit-exact CY50R1 for `0 <= RH <= 1.0`, clamps `RH > 1.0`), and applied Rayon L1-tiled validation (`aerosol_lidar_532_stream` `1.52×` speedup).
+- **Python physics wrappers & gravity-wave alignment (`#422`, `#425`, PRs `#429`, `#430`)**: consolidated column/surface dispatch and dimension alignment into `_dispatch.py` / `_column_batch.py` (`1.45×–2.24×` Python-layer speedups, `0 B` native delta), enforced exact dimension-size checks, forwarded integer `chunks`, guarded `LazilyIndexedArray` `.key` slicing, and added `_HALF_DIM_CANDIDATES` resolution, lazy 1D `p_h` broadcasting, and unknown-chunk Dask safety in `gravity_wave.py`.
+- **Vertical, horizontal & atlas docs (`#413`, `#414`, `#393`/`#396`)**: aligned 1D/streaming vertical parity, ocean EOS bounds & `f32` precision, fixed 2-row/1-row horizontal stencils and masked `quad12` weights, and fixed atlas conduit arrowhead alignment.
+
+### Testing
+- **Cross-platform verification on `main` (`501e24d`)**: **`620+`** Pure-Rust workspace release tests (`0 failed`) and **`3,188 passed, 25 skipped, 0 failed`** Python tests on Linux `x86_64` & `aarch64` (`cp310`/`cp312`/`cp314`) and **`3,187 passed, 26 skipped, 0 failed`** on macOS `arm64`.
+
 ## [0.7.1] - 2026-12-19
 
 ### Fixed

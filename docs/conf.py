@@ -15,7 +15,7 @@ sys.meta_path[:] = [
 project = "FullPos"
 author = "Qianye Su"
 copyright = "2026, Qianye Su"
-release = "0.7.1"
+release = "0.7.2"
 
 extensions = [
     "sphinx.ext.autodoc",

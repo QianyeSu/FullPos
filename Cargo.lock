@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-core"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "proptest",
  "rayon",
@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-horizontal"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "fullpos-core",
  "proptest",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-physics"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "fullpos-core",
  "proptest",
@@ -317,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-py"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "fullpos-core",
  "fullpos-horizontal",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-spectral"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "faer",
  "fullpos-core",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "fullpos-vertical"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "fullpos-core",
  "proptest",
