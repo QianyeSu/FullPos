@@ -1107,12 +1107,20 @@ def _lazy_map_aligned_arrays(
                 slot_idx = len(dask_slots)
                 dask_slots.append(a.rechunk(rechunk_axes) if rechunk_axes else a)
                 slot_plan.append((True, slot_idx))
-            elif not is_dask_array(a) and a.ndim < d_primary.ndim:
-                trail_chunks = eff_chunks[-a.ndim :] if a.ndim > 0 else ()
-                if any(isinstance(sz, float) and math.isnan(sz) for dim_c in trail_chunks for sz in dim_c):
-                    raise ValueError(
-                        f"cannot align array of shape {a.shape!r} against unknown Dask chunks {eff_chunks!r}"
-                    )
+            elif not is_dask_array(a) and a.ndim <= d_primary.ndim:
+                if a.ndim > 0:
+                    offset = d_primary.ndim - a.ndim
+                    for j in range(a.ndim):
+                        if int(a.shape[j]) == 1:
+                            continue
+                        dim_chunks = eff_chunks[offset + j]
+                        if (
+                            any(isinstance(sz, float) and math.isnan(sz) for sz in dim_chunks)
+                            or sum(int(sz) for sz in dim_chunks) != int(a.shape[j])
+                        ):
+                            raise ValueError(
+                                f"cannot align array of shape {a.shape!r} against unknown Dask chunks {eff_chunks!r}"
+                            )
                 slot_plan.append((False, a))
             else:
                 raise ValueError(
@@ -1133,15 +1141,17 @@ def _lazy_map_aligned_arrays(
                         full_blocks.append(np.broadcast_to(arr_e, blk_shape))
                     else:
                         offset = d_primary.ndim - arr_e.ndim
-                        slc = tuple(
-                            slice(
-                                sum(int(sz) for sz in eff_chunks[offset + j][: int(chunk_loc[offset + j])]),
-                                sum(int(sz) for sz in eff_chunks[offset + j][: int(chunk_loc[offset + j])])
-                                + int(blk_shape[offset + j]),
-                            )
-                            for j in range(arr_e.ndim)
-                        )
-                        full_blocks.append(np.broadcast_to(arr_e[slc], blk_shape))
+                        slices: list[slice] = []
+                        for j in range(arr_e.ndim):
+                            if int(arr_e.shape[j]) == 1:
+                                slices.append(slice(None))
+                            else:
+                                start = sum(
+                                    int(sz)
+                                    for sz in eff_chunks[offset + j][: int(chunk_loc[offset + j])]
+                                )
+                                slices.append(slice(start, start + int(blk_shape[offset + j])))
+                        full_blocks.append(np.broadcast_to(arr_e[tuple(slices)], blk_shape))
             return fn(*full_blocks)
 
         if out_keys_len is not None:

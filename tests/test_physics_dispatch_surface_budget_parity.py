@@ -390,12 +390,13 @@ def test_surface_broadcast_and_dim_alignment_bugs() -> None:
     unk_2d = da.from_array(np.broadcast_to(t_1d_da.values, (3, 4)).copy(), chunks=(2, 2))[mask_y, :]
     t_unk_da = xr.DataArray(unk_2d, dims=("y", "x"))
     q_1d = np.full((4,), 0.008)
+    q_1d_da = xr.DataArray(q_1d, dims=("x",))
     ach_unk_ref = surface.diagnose_surface_achmt(
         np.broadcast_to(t_1d_da.values, (3, 4)).copy(),
         q_1d, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
     )
     ach_unk_ds = surface.diagnose_surface_achmt(
-        t_unk_da, q_1d, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
+        t_unk_da, q_1d_da, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
     )
     assert isinstance(ach_unk_ds, dict)
     assert isinstance(ach_unk_ds["t2m"], xr.DataArray)
