@@ -1528,6 +1528,7 @@ def _normalize_halo_method(method: str) -> str:
         "nearest_neighbour": "nearest",
         "nearest_neighbor": "nearest",
         "fpnear": "nearest",
+        "nn": "nearest",
         "avg": "average",
         "fpavg": "average",
     }
@@ -1554,6 +1555,7 @@ def _normalize_any_method(method: str) -> str:
         "nearest_neighbour": "nearest",
         "nearest_neighbor": "nearest",
         "fpnear": "nearest",
+        "nn": "nearest",
         "avg": "average",
         "fpavg": "average",
         "masked_average": "average",

@@ -46,6 +46,7 @@ from .regridder import (
     _has_horizontal_dims_for_grid,
     _is_dask_array,
     _is_dask_xarray,
+    _normalize_method,
 )
 from .unstructured import (
     dispatch_unstructured_method,
@@ -442,7 +443,7 @@ def _regrid_dataset_with_cache(
             g
             if isinstance(
                 g,
-                (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid, CubedSphereGrid),
+                (GaussianGrid, RegularLatLonGrid, HealpixGrid, ProjectedGrid, CubedSphereGrid, str),
             )
             else id(g)
         )
@@ -457,11 +458,40 @@ def _regrid_dataset_with_cache(
                 continue
             raise ValueError(f"cannot infer source grid for variable {name!r}") from exc
 
-        cache_key = (_hashable_key(resolved_src), _hashable_key(resolved_tgt))
+        if not _has_horizontal_dims_for_grid(da, resolved_src):
+            if variables is None and skip_non_horizontal:
+                continue
+            raise ValueError(
+                f"variable {name!r} does not have horizontal dimensions for "
+                f"source grid {resolved_src!r}"
+            )
+
+        eff_da = da
+        eff_src = resolved_src
+        if isinstance(resolved_tgt, RegularLatLonGrid):
+            eff_da, eff_src = _maybe_promote_regular_ll_source(
+                da,
+                source_grid=resolved_src,
+                target_latitudes=resolved_tgt.lat_values(),
+                method=method,
+                polar_mode="legacy" if polar_mode is None else polar_mode,
+                missing_value=missing_value,
+                missing_policy=missing_policy,
+                nonlinear=nonlinear,
+                variables=None,
+                ntrunc=ntrunc,
+                chunk_size=chunk_size,
+                keep_attrs=keep_attrs,
+                skip_non_horizontal=skip_non_horizontal,
+                num_threads=num_threads,
+                method_kwargs=method_kwargs,
+            )
+
+        cache_key = (_hashable_key(eff_src), _hashable_key(resolved_tgt))
         cached_regridder = regridder_cache.get(cache_key)
         if cached_regridder is None:
             regridder = Regridder(
-                resolved_src,
+                eff_src,
                 resolved_tgt,
                 ntrunc=ntrunc,
                 chunk_size=chunk_size,
@@ -480,17 +510,10 @@ def _regrid_dataset_with_cache(
             regridder = cached_regridder
 
         variable_source_grid = regridder.source_grid
-        if not _has_horizontal_dims_for_grid(da, variable_source_grid):
-            if variables is None and skip_non_horizontal:
-                continue
-            raise ValueError(
-                f"variable {name!r} does not have horizontal dimensions for "
-                f"source grid {variable_source_grid!r}"
-            )
         try:
             if chunks is not None:
                 out[name] = regridder.apply_chunked(
-                    da,
+                    eff_da,
                     chunks=chunks,
                     keep_attrs=keep_attrs,
                     chunk_size=chunk_size,
@@ -498,7 +521,7 @@ def _regrid_dataset_with_cache(
                 )
             else:
                 out[name] = regridder.regrid_data_array(
-                    da, keep_attrs=keep_attrs, num_threads=num_threads
+                    eff_da, keep_attrs=keep_attrs, num_threads=num_threads
                 )
         except Exception as exc:
             raise type(exc)(
@@ -1325,26 +1348,23 @@ def _regrid_regular_latlon(
             if not isinstance(resolved_source_grid, (GaussianGrid, RegularLatLonGrid)):
                 resolved_source_grid = parse_grid(resolved_source_grid)
 
-    if (
-        not is_masked
-        and policy is None
-        and str(polar_mode).lower() == "legacy"
-        and horizontal_method not in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno"}
-        and not any(horiz_pass_kwargs.get(k) is not None for k in ("source_mask", "src_mask", "target_mask"))
-        and isinstance(resolved_source_grid, GaussianGrid)
-    ):
-        obj, resolved_source_grid = _promote_source_if_regular_ll_needs_polar_coverage(
-            obj,
-            source_grid=resolved_source_grid,
-            target_latitudes=latitudes,
-            variables=variables,
-            ntrunc=ntrunc,
-            chunk_size=chunk_size,
-            missing_policy="ignore" if missing_policy == "ignore" else "error",
-            keep_attrs=keep_attrs,
-            skip_non_horizontal=skip_non_horizontal,
-            num_threads=num_threads,
-        )
+    obj, resolved_source_grid = _maybe_promote_regular_ll_source(
+        obj,
+        source_grid=resolved_source_grid,
+        target_latitudes=latitudes,
+        method=method,
+        polar_mode=polar_mode,
+        missing_value=missing_value,
+        missing_policy=missing_policy,
+        nonlinear=nonlinear,
+        variables=variables,
+        ntrunc=ntrunc,
+        chunk_size=chunk_size,
+        keep_attrs=keep_attrs,
+        skip_non_horizontal=skip_non_horizontal,
+        num_threads=num_threads,
+        method_kwargs=horiz_pass_kwargs,
+    )
 
     if horiz_pass_kwargs.get("target_mask") is not None:
         from .horizontal import _extract_target_mask_array
@@ -1388,6 +1408,67 @@ def _regrid_regular_latlon(
     return finalized
 
 
+def _maybe_promote_regular_ll_source(
+    obj,
+    *,
+    source_grid,
+    target_latitudes: np.ndarray,
+    method: str,
+    polar_mode: str,
+    missing_value: Any,
+    missing_policy: str,
+    nonlinear: str | None,
+    variables,
+    ntrunc,
+    chunk_size,
+    keep_attrs: bool,
+    skip_non_horizontal: bool,
+    num_threads: int | None = None,
+    method_kwargs: dict[str, Any] | None = None,
+):
+    if source_grid is None or is_regular_latlon_grid(source_grid):
+        return obj, source_grid
+    kw = method_kwargs or {}
+    raw_norm = str(method).strip().lower().replace("-", "_")
+    canon_method, implied_mono = _normalize_method(method)
+    is_shape_preserving = implied_mono or bool(
+        kw.get("shape_preserving") or kw.get("monotonic")
+    )
+    policy = resolve_optional_nonlinear_policy(
+        nonlinear=nonlinear,
+        missing_policy=missing_policy,
+        allow_spectral_default=True,
+    )
+    if (
+        missing_value is not None
+        or policy is not None
+        or raw_norm == "spectral"
+        or str(polar_mode).strip().lower().replace("-", "_") != "legacy"
+        or canon_method not in {"linear", "bilinear", "quadratic12"}
+        or is_shape_preserving
+        or any(kw.get(k) is not None for k in ("source_mask", "src_mask", "target_mask"))
+    ):
+        return obj, source_grid
+    target_abs_lat = float(np.max(np.abs(target_latitudes)))
+    if not np.isfinite(target_abs_lat) or target_abs_lat >= 90.0:
+        return obj, source_grid
+    resolved = source_grid if isinstance(source_grid, GaussianGrid) else parse_grid(source_grid)
+    if not isinstance(resolved, GaussianGrid):
+        return obj, source_grid
+    return _promote_source_if_regular_ll_needs_polar_coverage(
+        obj,
+        source_grid=resolved,
+        target_latitudes=target_latitudes,
+        variables=variables,
+        ntrunc=ntrunc,
+        chunk_size=chunk_size,
+        missing_policy="ignore" if missing_policy == "ignore" else "error",
+        keep_attrs=keep_attrs,
+        skip_non_horizontal=skip_non_horizontal,
+        num_threads=num_threads,
+    )
+
+
 def _promote_source_if_regular_ll_needs_polar_coverage(
     obj,
     *,
@@ -1408,6 +1489,8 @@ def _promote_source_if_regular_ll_needs_polar_coverage(
         return obj, grid
     source_n = grid.n
     target_abs_lat = float(np.max(np.abs(target_latitudes)))
+    if not np.isfinite(target_abs_lat) or target_abs_lat >= 90.0:
+        return obj, grid
     source_abs_lat = _regular_kernel_safe_abs_lat(grid.n)
     if target_abs_lat <= source_abs_lat:
         return obj, grid
@@ -1433,7 +1516,7 @@ def _promote_source_if_regular_ll_needs_polar_coverage(
         skip_non_horizontal=skip_non_horizontal,
         num_threads=num_threads,
     )
-    return promoted, promoted_grid
+    return promoted, parse_grid(promoted_grid)
 
 
 def _regular_kernel_safe_abs_lat(n: int) -> float:
@@ -1581,36 +1664,26 @@ def _regrid_chunked(
         eff_obj = obj
         eff_source_grid = source_grid
         if regular_ll is not None:
-            policy = resolve_optional_nonlinear_policy(
-                nonlinear=nonlinear,
+            resolved_src = resolve_source_grid(obj, source_grid)
+            if isinstance(resolved_src, str):
+                resolved_src = parse_grid(resolved_src)
+            eff_obj, eff_source_grid = _maybe_promote_regular_ll_source(
+                obj,
+                source_grid=resolved_src,
+                target_latitudes=regular_ll["latitude"],
+                method=method,
+                polar_mode=polar_mode,
+                missing_value=missing_value,
                 missing_policy=missing_policy,
-                allow_spectral_default=True,
+                nonlinear=nonlinear,
+                variables=variables,
+                ntrunc=ntrunc,
+                chunk_size=chunk_size,
+                keep_attrs=keep_attrs,
+                skip_non_horizontal=skip_non_horizontal,
+                num_threads=num_threads,
+                method_kwargs=method_kwargs,
             )
-            norm_m = str(method).strip().lower().replace("-", "_")
-            if (
-                norm_m != "masked"
-                and not is_unstructured_method(norm_m)
-                and policy is None
-                and str(polar_mode).lower() == "legacy"
-                and norm_m not in {"cubic_qm", "bicubic_qm", "laqmlimiter", "weno", "laitri_weno", "conservative", "conservative_2nd", "conservative2", "conservative2nd", "gridbox", "gridbox_2nd", "area_weighted", "area_weighted_2nd"}
-                and not any(method_kwargs.get(k) is not None for k in ("source_mask", "src_mask", "target_mask"))
-            ):
-                resolved_src = resolve_source_grid(obj, source_grid)
-                if isinstance(resolved_src, str):
-                    resolved_src = parse_grid(resolved_src)
-                if isinstance(resolved_src, GaussianGrid):
-                    eff_obj, eff_source_grid = _promote_source_if_regular_ll_needs_polar_coverage(
-                        obj,
-                        source_grid=resolved_src,
-                        target_latitudes=regular_ll["latitude"],
-                        variables=variables,
-                        ntrunc=ntrunc,
-                        chunk_size=chunk_size,
-                        missing_policy="ignore" if missing_policy == "ignore" else "error",
-                        keep_attrs=keep_attrs,
-                        skip_non_horizontal=skip_non_horizontal,
-                        num_threads=num_threads,
-                    )
         regridder = Regridder.from_dataarray(
             eff_obj,
             target_grid=target_grid,

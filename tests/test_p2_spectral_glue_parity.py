@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import xarray as xr
@@ -17,6 +19,7 @@ from fullpos import (
     knn_interpolate,
     mass_weighted_conservative_interpolate,
     plan_stream_regrid,
+    regrid,
     regrid_values,
     regular_latlon_grid,
     space_view_grid,
@@ -31,6 +34,7 @@ from fullpos.filters.profiles import low_pass_filter_profile
 from fullpos.grids import (
     _parse_grid_str,
     gaussian_latitudes,
+    grid_latitudes,
     parse_grid,
     regular_longitudes,
 )
@@ -610,3 +614,257 @@ def test_278_dask_mass_weighted_conservative_axis_spatial_mask_parity() -> None:
         level_axis=1,
     ).compute()
     np.testing.assert_allclose(got, ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+
+def test_438_regrid_ll_spectral_polar_promotion_guards_and_dask_parity(monkeypatch) -> None:
+    dask_da = pytest.importorskip("dask.array")
+    import fullpos.interpolation.api as interp_api
+    from fullpos.interpolation import horizontal_interpolate
+
+    g16 = parse_grid("O16")
+    promote_calls = 0
+    orig_promote = interp_api._promote_source_if_regular_ll_needs_polar_coverage
+
+    def _spy_promote(*args, **kwargs):
+        nonlocal promote_calls
+        promote_calls += 1
+        return orig_promote(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interp_api, "_promote_source_if_regular_ll_needs_polar_coverage", _spy_promote
+    )
+
+    # 4d: missing_value sentinel must bypass spectral polar promotion across eager & Dask paths
+    sent = np.full((2, g16.size), 10.0, dtype=np.float64)
+    sent[:, 0] = -9999.0
+    da_sent = xr.DataArray(sent, dims=("time", "values"), attrs={"GRIB_gridType": "reduced_gg", "GRIB_N": 16, "GRIB_pl": g16.pl})
+    ds_sent = xr.Dataset({"t": da_sent})
+    da_sent_dask = da_sent.chunk({"time": 1})
+    ds_sent_dask = ds_sent.chunk({"time": 1})
+
+    for obj_in, extract in [
+        (da_sent, lambda o: o.values),
+        (ds_sent, lambda o: o["t"].values),
+        (da_sent_dask, lambda o: o.compute().values),
+        (ds_sent_dask, lambda o: o.compute()["t"].values),
+    ]:
+        out = regrid(
+            obj_in,
+            source_grid="O16",
+            target_grid="LL1.0",
+            method="bilinear",
+            missing_value=-9999.0,
+        )
+        arr_out = extract(out)
+        assert np.isfinite(arr_out).any()
+        assert np.nanmin(arr_out) == pytest.approx(10.0, abs=1.0e-12)
+        assert np.nanmax(arr_out) == pytest.approx(10.0, abs=1.0e-12)
+    assert promote_calls == 0
+
+    # 4a: discrete nearest/average & aliases must bypass promotion on {0, 1} fields
+    rng = np.random.default_rng(438)
+    binary = rng.integers(0, 2, size=g16.size).astype(np.float64)
+    da_bin = xr.DataArray(binary, dims=("values",))
+    ds_bin = xr.Dataset({"lsm": da_bin})
+    da_bin_dask = xr.DataArray(dask_da.from_array(binary, chunks=(g16.size,)), dims=("values",))
+    ds_bin_dask = xr.Dataset({"lsm": da_bin_dask})
+
+    for m in ("nearest", "fpnear", "nn", "average", "fpavg", "avg"):
+        ref_bin = horizontal_interpolate(da_bin, source_grid="O16", target_grid="LL1.0", method=m)
+        for obj_in, extract in [
+            (da_bin, lambda o: o.values),
+            (ds_bin, lambda o: o["lsm"].values),
+            (da_bin_dask, lambda o: o.compute().values),
+            (ds_bin_dask, lambda o: o.compute()["lsm"].values),
+        ]:
+            arr_out = extract(regrid(obj_in, source_grid="O16", target_grid="LL1.0", method=m))
+            np.testing.assert_allclose(arr_out, ref_bin.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+            if m in {"nearest", "fpnear", "nn"}:
+                assert set(np.unique(arr_out)).issubset({0.0, 1.0})
+            else:
+                assert float(np.min(arr_out)) >= 0.0 and float(np.max(arr_out)) <= 1.0
+    assert promote_calls == 0
+
+    # 4e: normalized method check for WENO, cubic-qm, and shape-preserving quadratic12
+    lats_src = np.deg2rad(np.repeat(grid_latitudes("O16"), g16.pl))
+    smooth_1d = 280.0 + 15.0 * np.cos(lats_src) ** 2
+    da_sm = xr.DataArray(smooth_1d, dims=("values",))
+    ds_sm = xr.Dataset({"t": da_sm})
+    da_sm_dask = xr.DataArray(dask_da.from_array(smooth_1d, chunks=(g16.size,)), dims=("values",))
+    ds_sm_dask = xr.Dataset({"t": da_sm_dask})
+
+    for m, extra_kw in [
+        ("WENO", {}),
+        ("laitri-weno", {}),
+        ("cubic-qm", {}),
+        ("LAQMLIMITER", {}),
+        ("quadratic12_monotonic", {}),
+        ("fpint12_monotonic", {}),
+        ("quadratic12", {"shape_preserving": True}),
+    ]:
+        ref_sm = horizontal_interpolate(da_sm, source_grid="O16", target_grid="LL1.0", method=m, **extra_kw)
+        for obj_in, extract in [
+            (da_sm, lambda o: o.values),
+            (ds_sm, lambda o: o["t"].values),
+            (da_sm_dask, lambda o: o.compute().values),
+            (ds_sm_dask, lambda o: o.compute()["t"].values),
+        ]:
+            got_sm = extract(regrid(obj_in, source_grid="O16", target_grid="LL1.0", method=m, **extra_kw))
+            np.testing.assert_allclose(got_sm, ref_sm.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    assert promote_calls == 0
+
+    # 4b: include_poles=True must bypass spectral polar promotion without ValueError
+    ll_poles = regular_latlon_grid(resolution=1.0, include_poles=True)
+    ref_poles = horizontal_interpolate(da_sm, source_grid="O16", target_grid=ll_poles, method="bilinear")
+    for obj_in, extract in [
+        (da_sm, lambda o: o.values),
+        (ds_sm, lambda o: o["t"].values),
+        (da_sm_dask, lambda o: o.compute().values),
+        (ds_sm_dask, lambda o: o.compute()["t"].values),
+    ]:
+        got_p = extract(regrid(obj_in, source_grid="O16", target_grid=ll_poles, method="linear"))
+        np.testing.assert_allclose(got_p, ref_poles.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    assert promote_calls == 0
+
+    # 4c: Dask Dataset vs eager Dataset parity when promotion IS active (LL1.0 without poles)
+    smooth_2d = np.stack([smooth_1d, smooth_1d * 0.5], axis=0)
+    da_2d = xr.DataArray(
+        smooth_2d,
+        dims=("time", "values"),
+        attrs={"GRIB_gridType": "reduced_gg", "GRIB_N": 16, "GRIB_pl": g16.pl},
+    )
+    ds_eager = xr.Dataset(
+        {
+            "t": da_2d,
+            "q": da_2d * 0.1,
+            "z_1d": xr.DataArray(np.array([1.0, 2.0]), dims=("time",)),
+        }
+    )
+    ds_dask = ds_eager.chunk({"time": 1})
+    out_eager_ds = regrid(ds_eager, target_grid="LL1.0", method="linear")
+    assert promote_calls == 1
+    out_dask_ds = regrid(ds_dask, target_grid="LL1.0", method="linear").compute()
+    assert promote_calls == 3  # 1 per horizontal DataArray in Dask Dataset
+    for var in ("t", "q", "z_1d"):
+        np.testing.assert_allclose(
+            out_dask_ds[var].values, out_eager_ds[var].values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
+
+
+def test_438_halo_nan_targets_polar_nearest_and_quad12_csr(tmp_path: Path) -> None:
+    from fullpos.grids import UnstructuredGrid
+    from fullpos.interpolation import Regridder, horizontal_interpolate
+
+    src = np.arange(1, 8 * 16 + 1, dtype=np.float64).reshape(8, 16)
+
+    # Halo NaN / ±Inf unstructured + separable targets
+    for method in ("nearest", "average"):
+        u_lats = np.array([0.0, np.nan, 10.0, np.inf])
+        u_lons = np.array([0.0, 0.0, np.nan, np.nan])
+        out_u = horizontal_interpolate(
+            src, source_grid="F4", target_lats=u_lats, target_lons=u_lons, method=method
+        )
+        assert np.isfinite(out_u[0]) and np.all(np.isnan(out_u[1:]))
+
+        rg_u = Regridder("F4", UnstructuredGrid(u_lats, u_lons), method=method)
+        rp, ci, w, sh = rg_u.to_csr_buffers()
+        assert not np.isnan(w).any() and np.all(np.isfinite(w))
+        assert rp[1] > rp[0] and np.all(np.diff(rp[1:]) == 0)
+        np.testing.assert_allclose(rg_u.regrid_values(src), out_u, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+        s_lats = np.array([[10.0, 10.0], [np.nan, np.nan]])
+        s_lons = np.array([[0.0, np.nan], [0.0, np.nan]])
+        out_s = horizontal_interpolate(
+            src, source_grid="F4", target_lats=s_lats, target_lons=s_lons, method=method
+        )
+        assert np.isfinite(out_s[0, 0]) and np.isnan(out_s[0, 1]) and np.all(np.isnan(out_s[1, :]))
+
+        rg_s = Regridder("F4", UnstructuredGrid(s_lats.ravel(), s_lons.ravel()), method=method)
+        rp_s, _, w_s, _ = rg_s.to_csr_buffers()
+        assert not np.isnan(w_s).any()
+        assert rp_s[1] > rp_s[0] and np.all(np.diff(rp_s[1:]) == 0)
+
+    # Unstructured Quadratic12 CSR NaN guard
+    rg_q = Regridder(
+        "F4", UnstructuredGrid(np.array([0.0, np.nan]), np.array([0.0, 0.0])), method="quadratic12"
+    )
+    rp_q, _, w_q, _ = rg_q.to_csr_buffers()
+    assert not np.isnan(w_q).any()
+    assert rp_q[1] > rp_q[0] and rp_q[1] == rp_q[2]
+
+    # Separable PolarNearest (±90°, NaN) across bilinear, quadratic12, quadratic12(shape_preserving=True)
+    pole_lats = np.array([[90.0, 90.0], [-90.0, -90.0], [10.0, 10.0]])
+    pole_lons = np.array([[0.0, np.nan], [0.0, np.nan], [0.0, np.nan]])
+    for method, sp in [("bilinear", False), ("quadratic12", False), ("quadratic12", True)]:
+        out_p = horizontal_interpolate(
+            src,
+            source_grid="F4",
+            target_lats=pole_lats,
+            target_lons=pole_lons,
+            method=method,
+            shape_preserving=sp,
+        )
+        assert np.all(np.isfinite(out_p[:, 0]))
+        assert np.all(np.isnan(out_p[:, 1]))
+
+        rg_p = Regridder(
+            "F4",
+            UnstructuredGrid(pole_lats.ravel(), pole_lons.ravel()),
+            method=method,
+            shape_preserving=sp,
+        )
+        fpw_p = tmp_path / f"pole_{method}_{sp}.fpw"
+        rg_p.save_weights(fpw_p)
+        loaded_p = Regridder.from_weights(fpw_p)
+        out_fpw = loaded_p.regrid_values(src).reshape(pole_lats.shape)
+        np.testing.assert_allclose(out_fpw, out_p, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+
+def test_438_fe_space_view_off_disk_fallback_and_coastal_lsm(tmp_path: Path) -> None:
+    from fullpos.grids import UnstructuredGrid
+    from fullpos.interpolation import Regridder, fe_interpolate
+    from fullpos.interpolation.unstructured import fe_longest_diagonal
+
+    sv = space_view_grid(nx=21, ny=21, dx=0.018, sat_lon=140.0, sat_lat=0.0)
+    sv_lats = sv.lat_values()
+    sv_lons = sv.lon_values()
+    on_disk = np.isfinite(sv_lats) & np.isfinite(sv_lons)
+    assert not bool(on_disk.all())
+    sv_vals = np.where(on_disk, 100.0, np.nan)
+
+    # 1. projection_fail="nearest_valid" on non-0° satellite targeting (0°, 0°)
+    out_nv = fe_interpolate(
+        sv_vals,
+        source_grid=sv,
+        target_lats=np.array([0.0, -30.0]),
+        target_lons=np.array([0.0, 10.0]),
+        projection_fail="nearest_valid",
+    )
+    np.testing.assert_allclose(out_nv, [100.0, 100.0], rtol=1.0e-12, atol=1.0e-12)
+
+    # 2. Coastal LSM fallback on non-0° satellite (must not snap to off-disk fake (0°, 0°))
+    src_lsm = np.where(on_disk, sv_lons >= 140.0, True)
+    sv_lsm_vals = np.where(on_disk, np.where(sv_lons >= 140.0, 200.0, 50.0), np.nan)
+    out_lsm = fe_interpolate(
+        sv_lsm_vals,
+        source_grid=sv,
+        target_lats=np.array([0.0, 0.0]),
+        target_lons=np.array([0.0, 10.0]),
+        src_lsm=src_lsm,
+        tgt_lsm=np.array([True, False]),
+        projection_fail="nearest_valid",
+    )
+    np.testing.assert_allclose(out_lsm, [200.0, 50.0], rtol=1.0e-12, atol=1.0e-12)
+
+    # 3. Regridder + CSR + .fpw parity + fe_longest_diagonal
+    tgt_u = UnstructuredGrid(np.array([0.0, -30.0]), np.array([0.0, 10.0]))
+    rg = Regridder(sv, tgt_u, method="fe", projection_fail="nearest_valid")
+    rp, ci, w, sh = rg.to_csr_buffers()
+    assert sh == (2, sv.size)
+    assert np.all(on_disk.ravel()[ci])
+    assert np.all(np.isfinite(w))
+    fpw_path = tmp_path / "sv_fe.fpw"
+    rg.save_weights(fpw_path)
+    out_fpw = Regridder.from_weights(fpw_path).regrid_values(sv_vals)
+    np.testing.assert_allclose(out_fpw, out_nv, rtol=1.0e-12, atol=1.0e-12)
+    assert fe_longest_diagonal(sv) > 0.0
