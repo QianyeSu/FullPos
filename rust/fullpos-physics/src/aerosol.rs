@@ -29,7 +29,7 @@ use fullpos_core::thermo_constants::{
 use fullpos_core::{clamp_max_nan, clamp_nan, split_col_tiles, ColTileMut};
 use rayon::prelude::*;
 
-use crate::execution::adaptive_tile_plan;
+use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
 
 use crate::moist_thermo::{satur_qsat_with_moist_opt, MoistThermoConstants};
 
@@ -884,6 +884,13 @@ impl AerosolConstants {
                     "AerosolConstants.grythe_d_um[{i}] must be finite and positive, got {d}"
                 )));
             }
+        }
+        // `dust_flux_point` clamps `z0m` into `[dust_z0s_m, 0.5]`, so the lower bound must not exceed it.
+        if !self.dust_z0s_m.is_finite() || self.dust_z0s_m <= 0.0 || self.dust_z0s_m > 0.5 {
+            return Err(FullposError::InvalidArgument(format!(
+                "AerosolConstants.dust_z0s_m must be finite and in (0, 0.5], got {}",
+                self.dust_z0s_m
+            )));
         }
         let dust_feff_denom = (0.35 * (0.1 / self.dust_z0s_m).powf(0.8)).ln();
         if !dust_feff_denom.is_finite() || dust_feff_denom.abs() <= 1.0e-12 {
@@ -2210,7 +2217,7 @@ fn eval_dust_cy49r1_point(
     } else {
         1.0
     };
-    let zz0m = z0m.clamp(ac.c.dust_z0s_m, 0.5);
+    let zz0m = clamp_nan(z0m, ac.c.dust_z0s_m, 0.5);
     let f_eff = (1.0 - fast_ln_f64(zz0m / ac.c.dust_z0s_m) / ac.dust_feff_denom).clamp(0.001, 1.0);
     let u_thresh = ac.c.dust_u_thresh_base * f_wet / f_eff;
     let w_eff = wind_gust.max(0.0);
@@ -3242,6 +3249,14 @@ pub fn diagnose_aerosol_lidar_532nm_batch_with_constants<T: FullposFloat>(
         n_total,
     )?;
     species.validate_len(n_total)?;
+    validate_top_down_field(
+        "diagnose_aerosol_lidar_532nm_batch_with_constants",
+        "p",
+        p,
+        nlev,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
 
     let mut backscatter_mol = vec![T::ZERO; n_total];
     let mut backscatter_aer = vec![T::ZERO; n_total];

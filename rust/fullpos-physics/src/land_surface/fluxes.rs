@@ -1215,9 +1215,22 @@ fn sppgust_point_core(
         return f64::NAN;
     }
     let ls = &env.ls;
-    let zidl = -ls.pbl_height_m * ls.kappa * buom / (ustar * ustar * ustar);
     let zff10 = u10m.hypot(v10m);
-    wind_gust_turbulent_term_with_ratio(zff10, ustar, zidl, ls.rugn, ls.rugna / ls.rugnb)
+    let stab_ratio = ls.rugna / ls.rugnb;
+    let ustar3 = ustar * ustar * ustar;
+    if ustar3 < f64::MIN_POSITIVE {
+        // `ustar^3` underflowed, so `zeta = -h * kappa * buom / ustar^3` is not representable.
+        // For `buom > 0` use `ustar * cbrt(1 - r * zeta) = cbrt(ustar^3 + r * h * kappa * buom)`,
+        // otherwise (`zeta >= 0`) the stability factor is exactly one.
+        let drive = ls.pbl_height_m * ls.kappa * buom;
+        return if drive > 0.0 {
+            zff10 + ls.rugn * (ustar3 + stab_ratio * drive).cbrt()
+        } else {
+            zff10 + ustar * ls.rugn
+        };
+    }
+    let zidl = -ls.pbl_height_m * ls.kappa * buom / ustar3;
+    wind_gust_turbulent_term_with_ratio(zff10, ustar, zidl, ls.rugn, stab_ratio)
 }
 
 /// Diagnose 10 m wind gust `[m s-1]` (`SPPGUST`) at a single point with default constants.

@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use crate::aerosol::{RRHTAB, RSSDENS_RHTAB, RSSGROWTH_RHTAB};
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::adaptive_tile_plan;
+use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
 
 // ---------------------------------------------------------------------------
 // OpenIFS CY50R1 `su_aerp.F90` growth-factor & aerosol tables
@@ -1876,12 +1876,25 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
     }
     if let Some(kt) = k_trop {
         verify_len("k_trop", kt, ncol)?;
+        if let Some(&bad) = kt.iter().find(|&&v| v as usize > nlev) {
+            return Err(FullposError::InvalidArgument(format!(
+                "k_trop must be in 0..={nlev}, got {bad}"
+            )));
+        }
     }
     for (name, opt) in [("frac_ca1", frac_ca1), ("frac_ca2", frac_ca2)] {
         if let Some(s) = opt {
             verify_len(name, s, ncol)?;
         }
     }
+    validate_top_down_field(
+        "diagnose_eqsam4clim_ifs",
+        "pressure",
+        pressure,
+        nlev,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
 
     let env = resolve_eqsam_env(constants, eqsam_constants)?;
 

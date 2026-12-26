@@ -303,13 +303,22 @@ fn vsurf_col_core(
     }
 
     let dq_evap = (q_lev - qs).min(0.0);
+    let evap_conductance = match tile {
+        8 => wetb,
+        4 => wetl,
+        6 => weth,
+        10 => ls.rurbres,
+        7 => weths,
+        _ => 1.0,
+    };
+    if evap_conductance + raq == 0.0 {
+        // `0 / 0` evaporation weight: the whole point is undefined, not just `qsam`/`cpts`.
+        return [f64::NAN; 9];
+    }
+    let evap_weight = evap_conductance / (evap_conductance + raq);
     let qsam = match tile {
         1 | 2 | 3 | 5 | 9 => qs,
-        8 => qs + dq_evap * wetb / (wetb + raq),
-        4 => qs + dq_evap * wetl / (wetl + raq),
-        6 => qs + dq_evap * weth / (weth + raq),
-        10 => qs + dq_evap * ls.rurbres / (ls.rurbres + raq),
-        7 => qs + dq_evap * weths / (weths + raq),
+        4 | 6 | 7 | 8 | 10 => qs + dq_evap * evap_weight,
         _ => f64::NAN,
     };
     let cpts = tsk_m1m * env.cp_dry * (1.0 + ls.rvtmp2 * qsam);

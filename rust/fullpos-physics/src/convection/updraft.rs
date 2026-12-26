@@ -1048,6 +1048,26 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
         verify_len("kbasec_in", kb, ncol)?;
     }
 
+    let level_ok = |k: u32| k == NO_LEVEL_U32 || (k as usize) < nlev;
+    for (name, levels) in [("kcbot", Some(kcbot)), ("kctop", Some(kctop))] {
+        if let Some(bad) = levels.and_then(|s| {
+            s.iter()
+                .zip(ldcum)
+                .find_map(|(&k, &active)| (active && !level_ok(k)).then_some(k))
+        }) {
+            return Err(FullposError::InvalidArgument(format!(
+                "{name} must be a 0-based level < nlev={nlev} (or the no-level sentinel), got {bad}"
+            )));
+        }
+    }
+    for (name, levels) in [("ktopc_in", ktopc_in), ("kbasec_in", kbasec_in)] {
+        if let Some(bad) = levels.and_then(|s| s.iter().copied().find(|&k| !level_ok(k))) {
+            return Err(FullposError::InvalidArgument(format!(
+                "{name} must be a 0-based level < nlev={nlev} (or the no-level sentinel), got {bad}"
+            )));
+        }
+    }
+
     let mut arprc = arprc_in.map_or_else(|| vec![T::ZERO; ncol], |s| s.to_vec());
     let mut ktopc = ktopc_in.map_or_else(|| vec![0_u32; ncol], |s| s.to_vec());
     let mut kbasec = kbasec_in.map_or_else(|| vec![0_u32; ncol], |s| s.to_vec());
@@ -1097,11 +1117,16 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
                     let flux = max_nan(zdmfq, rain[j].to_f64());
 
                     if run_accum {
-                        let kb_new = kbasec_in.map_or(0_u32, |s| s[j]).max(ikb_u);
-                        let mut kt_new = ktopc_in.map_or(0_u32, |s| s[j]).min(ikt_u);
-                        if kt_new == 0 {
-                            kt_new = ikt_u;
-                        }
+                        // `NO_LEVEL_U32` (or an absent array) marks "no accumulated level yet";
+                        // level `0` is a valid 0-based cloud top and must not be overwritten.
+                        let kb_new = match kbasec_in.map_or(NO_LEVEL_U32, |s| s[j]) {
+                            NO_LEVEL_U32 => ikb_u,
+                            prev => prev.max(ikb_u),
+                        };
+                        let kt_new = match ktopc_in.map_or(NO_LEVEL_U32, |s| s[j]) {
+                            NO_LEVEL_U32 => ikt_u,
+                            prev => prev.min(ikt_u),
+                        };
                         let prev = arprc_in.map_or(0.0, |s| s[j].to_f64());
                         kb_tile[lj] = kb_new;
                         kt_tile[lj] = kt_new;

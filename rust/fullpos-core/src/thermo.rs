@@ -537,7 +537,9 @@ pub fn wind_gust_turbulent_term_with_ratio(
     c_ugn: f64,
     stab_ratio: f64,
 ) -> f64 {
-    let f_stab = if zeta < 0.0 {
+    let f_stab = if zeta.is_nan() {
+        f64::NAN
+    } else if zeta < 0.0 {
         (1.0 - stab_ratio * zeta).cbrt()
     } else {
         1.0
