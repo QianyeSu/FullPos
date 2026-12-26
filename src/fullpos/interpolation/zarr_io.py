@@ -2609,6 +2609,7 @@ def _stream_in_memory(
     plan: StreamRegridPlan | None = None,
     explicit_batch_size: int | None = None,
     num_threads: int | None = None,
+    has_accumulator: bool = False,
 ) -> xr.DataArray | xr.Dataset:
     """Execute bounded chunk streaming in memory when ``output_store is None``.
 
@@ -2658,7 +2659,7 @@ def _stream_in_memory(
         outer_dims = _ordered_outer_dims(horiz_specs)
         stream_outer_dims = (
             [d for d in outer_dims if not _is_vertical_dim(src_ds, d)]
-            if vertical_fn is not None
+            if (vertical_fn is not None and not has_accumulator)
             else list(outer_dims)
         )
         eff_cs = chunk_size
@@ -2906,7 +2907,11 @@ def _compute_stream_plan(
     """Compute a ``StreamRegridPlan`` via the Rust planner without touching output storage."""
     outer_dims = tuple(_ordered_outer_dims(horiz_specs))
     if vertical_fn is not None:
-        stream_candidates = tuple(d for d in outer_dims if not _is_vertical_dim(src_ds, d))
+        stream_candidates = (
+            outer_dims
+            if accumulator is not None
+            else tuple(d for d in outer_dims if not _is_vertical_dim(src_ds, d))
+        )
         if isinstance(chunks, Mapping):
             explicit_dims = tuple(
                 d for d in stream_candidates if d in chunks and chunks[d] not in (-1, None)
@@ -4133,6 +4138,7 @@ def stream_regrid(
                     plan=plan,
                     explicit_batch_size=explicit_batch_size,
                     num_threads=num_threads,
+                    has_accumulator=(accumulator is not None),
                 )
 
             exec_ctx = _StreamExecCtx(
