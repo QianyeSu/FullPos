@@ -1525,7 +1525,7 @@ fn wet_bulb_temperature_with_tc<C: MoistThermoSource, M: MoistConstSource>(
     tc: C,
     mc: M,
 ) -> f64 {
-    if !p.is_finite() || !t.is_finite() || !q.is_finite() || p <= 0.0 {
+    if !p.is_finite() || !t.is_finite() || !q.is_finite() || p <= 0.0 || t <= 0.0 {
         return f64::NAN;
     }
     let q_clamped = q.max(0.0);

@@ -1586,6 +1586,26 @@ pub struct MoninObukhovProfileResult {
     pub psi_h: f64,
 }
 
+impl MoninObukhovProfileResult {
+    /// Fully undefined state returned for out-of-domain inputs.
+    const NAN: Self = Self {
+        u_star: f64::NAN,
+        w_star: f64::NAN,
+        obukhov_length: f64::NAN,
+        zeta: f64::NAN,
+        cd: f64::NAN,
+        ch: f64::NAN,
+        cq: f64::NAN,
+        cfm: f64::NAN,
+        cfh: f64::NAN,
+        cfq: f64::NAN,
+        kh: f64::NAN,
+        kc: f64::NAN,
+        psi_m: f64::NAN,
+        psi_h: f64::NAN,
+    };
+}
+
 /// Batch profile-based Monin-Obukhov and exchange-coefficient outputs (`VEXCS`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MoninObukhovProfileBatch<T> {
@@ -1642,6 +1662,11 @@ fn vexcs_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     thermo: C,
     sc: S,
 ) -> MoninObukhovProfileResult {
+    // Non-positive pressure, temperature or roughness lengths make the log-profile solve
+    // undefined; return an all-`NaN` state instead of a partially finite one.
+    if ps <= 0.0 || t <= 0.0 || z0m <= 0.0 || z0h <= 0.0 || z0q <= 0.0 {
+        return MoninObukhovProfileResult::NAN;
+    }
     let zcon3 = sc.kappa_sq();
     let g = thermo.g();
     let retv = thermo.ctv_retv_exact();

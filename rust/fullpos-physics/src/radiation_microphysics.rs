@@ -1061,6 +1061,8 @@ fn liquid_effective_radius_row_f64(
                     || !q_tot.is_finite()
                     || !p[j].is_finite()
                     || !t[j].is_finite()
+                    || p[j] <= 0.0
+                    || t[j] <= 0.0
                     || !ratio_tile[j].is_finite()
                     || !ntot_tile[j].is_finite()
                     || !disp_tile[j].is_finite()

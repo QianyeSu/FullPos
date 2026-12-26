@@ -89,7 +89,7 @@ def test_explicit_budget_matches_context_budget_slab_plan(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(pbl, "resolve_leading_slab_chunks", spy)
     big = lambda v: _field(v * np.ones((6, 64, 64)))  # noqa: E731
-    gg = _field(np.linspace(10, 3000, 6)[:, None, None] * np.ones((6, 64, 64)))
+    gg = _field(np.linspace(3000, 10, 6)[:, None, None] * np.ones((6, 64, 64)))
     args = (big(5.0), big(2.0), big(280.0), big(0.004), gg)
     out_b = pbl.diagnose_layer_richardson(
         *args, vertical_dim="lev", budget=fullpos.ResourceBudget(max_mem=64 * 1024)

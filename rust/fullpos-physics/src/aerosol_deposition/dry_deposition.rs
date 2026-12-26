@@ -14,33 +14,43 @@ use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::{
     resolve_custom_thermo, ThermoConstSource, ThermodynamicConstants,
 };
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{clamp_nan, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::{adaptive_tile_plan, eval_chunks_1d};
+use crate::execution::{adaptive_tile_plan, eval_chunks_1d, try_eval_chunks_1d};
 
 #[inline]
-fn eval_chunks_1d_pair<T: Send, F: Fn(usize, &mut [T], &mut [T]) + Sync>(
+fn eval_chunks_1d_pair<T: Send, F: Fn(usize, &mut [T], &mut [T]) -> Result<()> + Sync>(
     a: &mut [T],
     b: &mut [T],
     work_items: usize,
     f: F,
-) {
+) -> Result<()> {
     if should_parallelize(work_items) {
         a.par_chunks_mut(STREAM_TILE_COLS)
             .zip(b.par_chunks_mut(STREAM_TILE_COLS))
             .enumerate()
-            .for_each(|(tile_idx, (ta, tb))| f(tile_idx * STREAM_TILE_COLS, ta, tb));
+            .try_for_each(|(tile_idx, (ta, tb))| f(tile_idx * STREAM_TILE_COLS, ta, tb))
     } else {
-        for (tile_idx, (ta, tb)) in a
-            .chunks_mut(STREAM_TILE_COLS)
+        a.chunks_mut(STREAM_TILE_COLS)
             .zip(b.chunks_mut(STREAM_TILE_COLS))
             .enumerate()
-        {
-            f(tile_idx * STREAM_TILE_COLS, ta, tb);
-        }
+            .try_for_each(|(tile_idx, (ta, tb))| f(tile_idx * STREAM_TILE_COLS, ta, tb))
     }
+}
+
+/// Number of IFS surface tiles (`1..=10`); tile indices outside this range have no resistance branch.
+const DRYDEP_N_TILES: usize = 10;
+/// Largest IFS high/low vegetation type index (`1..=20`; `0` marks "no vegetation", e.g. ocean).
+const DRYDEP_MAX_VEG_IFS: u32 = 20;
+
+#[cold]
+#[inline(never)]
+fn invalid_tile_err(name: &str, tile: i32, lo: i32) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "{name} must be in {lo}..={DRYDEP_N_TILES}, got {tile}"
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -441,6 +451,17 @@ impl DryDepositionConstants {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "DryDepositionConstants.{name} must be finite and positive, got {val}"
+                )));
+            }
+        }
+        // `pwrc.clamp(1.0, max_cap)` requires both caps to be at least 1.0.
+        for (name, val) in [
+            ("gc_v2_o3_water_max", self.gc_v2_o3_water_max),
+            ("gc_v2_rc_max", self.gc_v2_rc_max),
+        ] {
+            if val < 1.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "DryDepositionConstants.{name} must be >= 1.0, got {val}"
                 )));
             }
         }
@@ -1166,25 +1187,28 @@ pub fn diagnose_aerosol_dry_deposition_velocity_batch_with_constants<T: FullposF
                 res_tile.iter_mut().zip(vel_tile.iter_mut()).enumerate()
             {
                 let i = start + offset;
-                let _z0 = z0m[i].to_f64();
-                let pvres = aer_drydepvel_core(
-                    scheme,
-                    season_we[i],
-                    veg_ifs.map_or(1, |s| s[i]),
-                    veg_zh[i],
-                    lai.map_or(1.0, |s| s[i].to_f64()),
-                    rho_p[i].to_f64(),
-                    wet_diameter[i].to_f64(),
-                    sigma[i].to_f64(),
-                    ustar[i].to_f64(),
-                    temperature[i].to_f64(),
-                    rho_air[i].to_f64(),
-                    dust_rebound.map_or(env.c.dust_rebound_default, |s| s[i].to_f64()),
-                    &env,
-                )
-                .unwrap_or(f64::NAN);
+                // A non-finite roughness length invalidates the whole point (both outputs).
+                let pvres = if z0m[i].to_f64().is_finite() {
+                    aer_drydepvel_core(
+                        scheme,
+                        season_we[i],
+                        veg_ifs.map_or(1, |s| s[i]),
+                        veg_zh[i],
+                        lai.map_or(1.0, |s| s[i].to_f64()),
+                        rho_p[i].to_f64(),
+                        wet_diameter[i].to_f64(),
+                        sigma[i].to_f64(),
+                        ustar[i].to_f64(),
+                        temperature[i].to_f64(),
+                        rho_air[i].to_f64(),
+                        dust_rebound.map_or(env.c.dust_rebound_default, |s| s[i].to_f64()),
+                        &env,
+                    )?
+                } else {
+                    f64::NAN
+                };
                 let ra_v = ra.map_or(0.0, |s| s[i].to_f64());
-                let vdep = if !_z0.is_finite() || !ra_v.is_finite() || !pvres.is_finite() {
+                let vdep = if !ra_v.is_finite() || !pvres.is_finite() {
                     f64::NAN
                 } else {
                     1.0 / (ra_v + pvres)
@@ -1192,8 +1216,9 @@ pub fn diagnose_aerosol_dry_deposition_velocity_batch_with_constants<T: FullposF
                 *res_dst = T::from_f64(pvres);
                 *vel_dst = T::from_f64(vdep);
             }
+            Ok(())
         },
-    );
+    )?;
     Ok(out)
 }
 
@@ -1393,6 +1418,18 @@ pub fn diagnose_drydep_season_landuse_batch_with_constants<T: FullposFloat>(
             ));
         }
     }
+    for &t in tile {
+        if !(0..=DRYDEP_N_TILES as i32).contains(&t) {
+            return Err(invalid_tile_err("tile", t, 0));
+        }
+    }
+    for &v in veg_ifs {
+        if !(0..=DRYDEP_MAX_VEG_IFS as i32).contains(&v) {
+            return Err(FullposError::InvalidArgument(format!(
+                "veg_ifs must be in 0..={DRYDEP_MAX_VEG_IFS}, got {v}"
+            )));
+        }
+    }
     eval_chunks_1d_pair(&mut season, &mut veg_type, n, |start, s_tile, v_tile| {
         for (offset, (s_dst, v_dst)) in s_tile.iter_mut().zip(v_tile.iter_mut()).enumerate() {
             let i = start + offset;
@@ -1403,12 +1440,12 @@ pub fn diagnose_drydep_season_landuse_batch_with_constants<T: FullposFloat>(
                 tile[i],
                 veg_ifs[i],
                 &env,
-            )
-            .unwrap_or((0, 0));
+            )?;
             *s_dst = s;
             *v_dst = v;
         }
-    });
+        Ok(())
+    })?;
     Ok(DryDepSeasonLanduseBatch { season, veg_type })
 }
 
@@ -1807,7 +1844,7 @@ pub(crate) fn surf_res_core(
         return Ok(if pwrc.is_nan() {
             f64::NAN
         } else {
-            pwrc.clamp(1.0, max_cap)
+            clamp_nan(pwrc, 1.0, max_cap)
         });
     }
 
@@ -1880,7 +1917,7 @@ pub(crate) fn surf_res_core(
                     llwetveg,
                     c,
                 ),
-                _ => -99999.9,
+                _ => return Err(invalid_tile_err("tile", itile, 1)),
             }
         }
         SurfResScheme::GeosChem => match itile {
@@ -1933,7 +1970,7 @@ pub(crate) fn surf_res_core(
                     c,
                 )
             }
-            _ => -99999.9,
+            _ => return Err(invalid_tile_err("tile", itile, 1)),
         },
         SurfResScheme::GeosChemV2 => unreachable!(),
     };
@@ -2017,7 +2054,15 @@ pub fn diagnose_drydep_surface_resistance_batch_with_constants<T: FullposFloat>(
         }
     }
 
-    eval_chunks_1d(&mut out, n, |start, out_tile| {
+    for (name, arr) in [("tile", tile), ("tile_nowet", tile_nowet)] {
+        for &t in arr {
+            if !(1..=DRYDEP_N_TILES as i32).contains(&t) {
+                return Err(invalid_tile_err(name, t, 1));
+            }
+        }
+    }
+
+    try_eval_chunks_1d(&mut out, n, |start, out_tile| {
         for (offset, dst) in out_tile.iter_mut().enumerate() {
             let i = start + offset;
             let rc = surf_res_core(
@@ -2040,11 +2085,11 @@ pub fn diagnose_drydep_surface_resistance_batch_with_constants<T: FullposFloat>(
                 molar_mass,
                 pressure.map_or(101_325.0, |s| s[i].to_f64()),
                 &env,
-            )
-            .unwrap_or(f64::NAN);
+            )?;
             *dst = T::from_f64(rc);
         }
-    });
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -2369,6 +2414,11 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
     drydep_constants: Option<&DryDepositionConstants>,
 ) -> Result<Vec<T>> {
     verify_nlev_min("diagnose_gas_dry_deposition_velocity", ktiles, 1)?;
+    if ktiles > DRYDEP_N_TILES {
+        return Err(FullposError::InvalidArgument(format!(
+            "ktiles must be in 1..={DRYDEP_N_TILES}, got {ktiles}"
+        )));
+    }
     verify_len("tile_fracs", tile_fracs, ktiles * ncol)?;
     verify_all_lens(
         &[
@@ -2421,17 +2471,17 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
     if ncol == 0 {
         return Ok(out);
     }
-    if scheme == GasDryDepScheme::GeosChem {
-        for &v in ktvl.iter().chain(ktvh.iter()) {
-            if !(1..=20).contains(&v) {
-                return Err(FullposError::InvalidArgument(format!(
-                    "ktvl/ktvh vegetation index must be in 1..=20, got {v}"
-                )));
-            }
+    // `0` marks "no vegetation" (ocean, sea ice); columns that actually need a vegetation
+    // type are validated where the type is consumed.
+    for &v in ktvl.iter().chain(ktvh.iter()) {
+        if v > DRYDEP_MAX_VEG_IFS {
+            return Err(FullposError::InvalidArgument(format!(
+                "ktvl/ktvh vegetation index must be in 0..={DRYDEP_MAX_VEG_IFS}, got {v}"
+            )));
         }
     }
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(ktiles));
-    let run_tile = |(tile_idx, out_tile): (usize, &mut [T])| {
+    let run_tile = |(tile_idx, out_tile): (usize, &mut [T])| -> Result<()> {
         let start = tile_idx * tile_cols;
         let mut stack_buf = [0.0_f64; 16];
         let mut heap_buf = if ktiles > 16 {
@@ -2499,13 +2549,18 @@ pub fn diagnose_gas_dry_deposition_velocity_batch_with_constants<T: FullposFloat
                     &env,
                 ),
             };
-            *dst = T::from_f64(vd.unwrap_or(f64::NAN));
+            *dst = T::from_f64(vd?);
         }
+        Ok(())
     };
     if par {
-        out.par_chunks_mut(tile_cols).enumerate().for_each(run_tile);
+        out.par_chunks_mut(tile_cols)
+            .enumerate()
+            .try_for_each(run_tile)?;
     } else {
-        out.chunks_mut(tile_cols).enumerate().for_each(run_tile);
+        out.chunks_mut(tile_cols)
+            .enumerate()
+            .try_for_each(run_tile)?;
     }
     Ok(out)
 }

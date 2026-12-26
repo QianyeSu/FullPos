@@ -101,6 +101,24 @@ pub(crate) fn eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     }
 }
 
+/// Fallible variant of [`eval_chunks_1d`]: the first `Err` returned by `f` aborts the sweep.
+#[inline]
+pub(crate) fn try_eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) -> Result<()> + Sync>(
+    out: &mut [T],
+    work_items: usize,
+    f: F,
+) -> Result<()> {
+    if should_parallelize(work_items) {
+        out.par_chunks_mut(STREAM_TILE_COLS)
+            .enumerate()
+            .try_for_each(|(tile_idx, tile)| f(tile_idx * STREAM_TILE_COLS, tile))
+    } else {
+        out.chunks_mut(STREAM_TILE_COLS)
+            .enumerate()
+            .try_for_each(|(tile_idx, tile)| f(tile_idx * STREAM_TILE_COLS, tile))
+    }
+}
+
 /// Evaluate `f(index)` across `0..n` in cache-resident `STREAM_TILE_COLS` tiles,
 /// dispatching across Rayon when `should_parallelize(n)` is true and narrowing each
 /// scalar output via [`FullposFloat::from_f64`].

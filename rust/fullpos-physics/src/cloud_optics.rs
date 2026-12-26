@@ -19,7 +19,7 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::adaptive_tile_plan;
+use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 /// Default saturation optical depth floor `ZEPS` (`1.0e-12`, `ac_cloud_model.F90`).
@@ -976,6 +976,14 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
         ],
         n_full,
     )?;
+    validate_top_down_field(
+        "diagnose_ac_cloud_model_batch",
+        "paprsf",
+        paprsf,
+        nlev,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
 
     let mut out = AcranebCloudOpticsBatch::alloc(n_full);
     if ncol == 0 {
@@ -1843,6 +1851,14 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
     if let Some(mask) = daylight_mask {
         verify_len("daylight_mask", mask, ncol)?;
     }
+    validate_top_down_field(
+        "diagnose_ac_cloud_model2_batch",
+        "paprsf",
+        paprsf,
+        nlev,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
 
     let mut out = Acraneb2CloudOpticsBatch::alloc(n_full);
     if ncol == 0 {

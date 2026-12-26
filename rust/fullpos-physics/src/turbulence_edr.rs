@@ -664,7 +664,8 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
                         f64::NAN
                     }
                 };
-                let mut mwt = 0.0_f64;
+                // An undefined `cat` (non-finite inputs) must not leave a defined zero `mwt`.
+                let mut mwt = if cat.is_nan() { f64::NAN } else { 0.0_f64 };
 
                 if let Some(g_in) = grad {
                     if k >= k_grad_start {

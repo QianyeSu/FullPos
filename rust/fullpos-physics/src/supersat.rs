@@ -1257,7 +1257,7 @@ fn cloud_satadj_level<E: SupersatEnv>(
 
     // 1. Updated state
     let zt = pt + dt * cml_t;
-    if !zt.is_finite() {
+    if !zt.is_finite() || zt <= 0.0 {
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     }
     let zq = pq + dt * cml_q;
@@ -1270,9 +1270,14 @@ fn cloud_satadj_level<E: SupersatEnv>(
     let zdtgdp = dt * zgdp;
     let zdtdp = zrdcp * pt / pap;
     let zdpmxdt = zdp * zqtmst;
+    let zdiab_cap = zdpmxdt * zdtdp;
+    // `0 * inf` bounds would make `f64::clamp` panic; surface them as NaN instead.
+    if zdpmxdt.is_nan() || zdiab_cap.is_nan() {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
     let zwtot = vervel.clamp(-zdpmxdt, zdpmxdt);
     let zzzdt = hrsw + hrlw;
-    let zdtdiab = zzzdt.clamp(-zdpmxdt * zdtdp, zdpmxdt * zdtdp) * dt;
+    let zdtdiab = zzzdt.clamp(-zdiab_cap, zdiab_cap) * dt;
     let zdtforce = zdtdp * zwtot * dt + zdtdiab + ludeli_t * zdtgdp + vdf_t * dt;
     let zdqforce = ludeli_q * zdtgdp + vdf_q * dt;
 

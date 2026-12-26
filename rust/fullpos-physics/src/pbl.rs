@@ -31,7 +31,7 @@ use fullpos_core::{
 };
 use rayon::prelude::*;
 
-use crate::execution::adaptive_tile_plan;
+use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
 use crate::moist_thermo::{resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants};
 
 /// Gravity scaling factor for non-small-planet OpenIFS CY49R1 (`YOMDYNCORE::RPLRG`).
@@ -2456,6 +2456,14 @@ pub fn diagnose_layer_richardson_batch_with_constants<T: FullposFloat>(
         &[("u", u), ("v", v), ("t", t), ("q", q), ("geom", geom)],
         n_total,
     )?;
+    validate_top_down_field(
+        "diagnose_layer_richardson_batch_with_constants",
+        "geom",
+        geom,
+        nlev,
+        ncol,
+        VerticalOrder::Geopotential,
+    )?;
     let mut pri = vec![T::ZERO; n_total];
     let kernel = LayerRiKernel {
         u,
@@ -2714,6 +2722,14 @@ pub fn diagnose_turbulence_edr_batch_with_constants<T: FullposFloat>(
         check_len("k_type", g.k_type, ncol)?;
         check_len("tend_t", g.tend_t, n_total)?;
         check_len("paph", g.paph, (nlev + 1) * ncol)?;
+        validate_top_down_field(
+            "diagnose_turbulence_edr_batch_with_constants",
+            "paph",
+            g.paph,
+            nlev + 1,
+            ncol,
+            VerticalOrder::Pressure,
+        )?;
     }
     let mut edr_cat = vec![T::ZERO; n_total];
     let mut edr_mwt = vec![T::ZERO; n_total];
@@ -2942,7 +2958,14 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                         let del_th =
                             (dtdx_v * dtdx_v + dtdy_v * dtdy_v + dthetadz * dthetadz).sqrt();
                         let f3d_abs = if del_th < 1.0e-12 {
-                            0.0
+                            // A vanishing potential-temperature gradient zeroes the numerator
+                            // only when every wind derivative is defined.
+                            let derivs = [dudx_v, dudy, dvdx_v, dvdy, dudz, dvdz, dwdz];
+                            if derivs.iter().any(|d| d.is_nan()) {
+                                f64::NAN
+                            } else {
+                                0.0
+                            }
                         } else {
                             let num = -dtdx_v * (dtdx_v * dudx_v + dtdy_v * dvdx_v)
                                 - dtdy_v * (dtdx_v * dudy + dtdy_v * dvdy)
@@ -3029,6 +3052,22 @@ pub fn diagnose_cat_ellrod_batch_with_constants<T: FullposFloat>(
     check_opt_lens(
         &[("orog", orog), ("orog_std", orog_std), ("uv_low", uv_low)],
         ncol,
+    )?;
+    validate_top_down_field(
+        "diagnose_cat_ellrod_batch_with_constants",
+        "p",
+        p,
+        nlev,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
+    validate_top_down_field(
+        "diagnose_cat_ellrod_batch_with_constants",
+        "geom",
+        geom,
+        nlev,
+        ncol,
+        VerticalOrder::Geopotential,
     )?;
 
     let mut shear = vec![T::ZERO; n_total];
