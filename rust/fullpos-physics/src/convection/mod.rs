@@ -24,6 +24,7 @@ use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, MoistThermoSource};
 
 /// Sentinel `u32` value indicating no convective/cloud level (`-1` in OpenIFS Fortran).
@@ -1017,6 +1018,15 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
     if let Some(v) = v_en {
         verify_len("v_en", v, n_full)?;
     }
+    validate_top_down_fields(
+        "diagnose_convective_env_init_batch_with_constants",
+        ncol,
+        &[
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
+        ],
+    )?;
 
     let mut out = ConvectiveEnvInitBatch {
         t_enh: vec![T::ZERO; n_full],

@@ -1,7 +1,7 @@
 //! Execution capabilities and cache-tiled pointwise evaluation for `fullpos-physics`.
 
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
-use fullpos_core::{active_rayon_threads, FullposFloat, Result};
+use fullpos_core::{active_rayon_threads, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 /// Capability metadata exposed for runtime diagnostics and Python bindings.
@@ -122,4 +122,178 @@ pub fn eval_pointwise_tiled<T: FullposFloat, F: Fn(usize) -> f64 + Sync>(
         }
     }
     Ok(out)
+}
+
+/// Physical vertical ordering convention for `(nlev, ncol)` top-down grids (`k = 0` at TOA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VerticalOrder {
+    /// Pressure (`p`, `p_h`): finite levels must be non-decreasing with `k`.
+    Pressure,
+    /// Geopotential (`geom`, `geom_h`): finite levels must be non-increasing with `k`.
+    Geopotential,
+}
+
+#[cold]
+#[inline(never)]
+fn top_down_order_err(
+    caller: &str,
+    level: usize,
+    col: usize,
+    field: &str,
+    neighbor: &str,
+    cur: f64,
+    other: f64,
+) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "{caller}: expected top-down vertical ordering (col {col} level {level} has {field}={cur}, incompatible with {neighbor} {field}={other})"
+    ))
+}
+
+#[inline(always)]
+fn is_ordered_sample(order: VerticalOrder, v: f64) -> bool {
+    v.is_finite()
+        && match order {
+            VerticalOrder::Pressure => v > 0.0,
+            VerticalOrder::Geopotential => true,
+        }
+}
+
+#[inline(always)]
+fn violates_top_down(order: VerticalOrder, cur: f64, prev_upper: f64) -> bool {
+    match order {
+        VerticalOrder::Pressure => cur < prev_upper,
+        VerticalOrder::Geopotential => cur > prev_upper,
+    }
+}
+
+#[inline]
+pub(crate) fn validate_top_down_field<T: FullposFloat>(
+    caller: &str,
+    field: &str,
+    slice: &[T],
+    nlev: usize,
+    ncol: usize,
+    order: VerticalOrder,
+) -> Result<()> {
+    if nlev <= 1 || ncol == 0 {
+        return Ok(());
+    }
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let n_tiles = ncol.div_ceil(tile_cols);
+    let check_tile = |tile_idx: usize| -> Result<()> {
+        let start = tile_idx * tile_cols;
+        let w = (ncol - start).min(tile_cols);
+        let mut prev = [f64::NAN; STREAM_TILE_COLS];
+        for k in 0..nlev {
+            let row = &slice[k * ncol + start..k * ncol + start + w];
+            for (lj, v) in row.iter().enumerate() {
+                let cur = v.to_f64();
+                if is_ordered_sample(order, cur) {
+                    let upper = prev[lj];
+                    if violates_top_down(order, cur, upper) {
+                        return Err(top_down_order_err(
+                            caller,
+                            k,
+                            start + lj,
+                            field,
+                            "upper level",
+                            cur,
+                            upper,
+                        ));
+                    }
+                    prev[lj] = cur;
+                }
+            }
+        }
+        Ok(())
+    };
+    if par {
+        (0..n_tiles).into_par_iter().try_for_each(check_tile)
+    } else {
+        (0..n_tiles).try_for_each(check_tile)
+    }
+}
+
+#[inline]
+pub(crate) fn validate_top_down_fields<T: FullposFloat>(
+    caller: &str,
+    ncol: usize,
+    fields: &[(&str, &[T], usize, VerticalOrder)],
+) -> Result<()> {
+    for &(field, slice, nlev, order) in fields {
+        validate_top_down_field(caller, field, slice, nlev, ncol, order)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_bottom_up_chunk_field<T: FullposFloat>(
+    caller: &str,
+    field: &str,
+    slice: &[T],
+    k_start: usize,
+    chunk_levels: usize,
+    ncol: usize,
+    last_finite: &[f64],
+    order: VerticalOrder,
+) -> Result<()> {
+    if chunk_levels == 0 || ncol == 0 {
+        return Ok(());
+    }
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
+    let n_tiles = ncol.div_ceil(tile_cols);
+    let check_tile = |tile_idx: usize| -> Result<()> {
+        let start = tile_idx * tile_cols;
+        let w = (ncol - start).min(tile_cols);
+        let mut prev = [f64::NAN; STREAM_TILE_COLS];
+        prev[..w].copy_from_slice(&last_finite[start..start + w]);
+        for lk in (0..chunk_levels).rev() {
+            let row = &slice[lk * ncol + start..lk * ncol + start + w];
+            for (lj, v) in row.iter().enumerate() {
+                let cur = v.to_f64();
+                if is_ordered_sample(order, cur) {
+                    let lower = prev[lj];
+                    if lower.is_finite() && violates_top_down(order, lower, cur) {
+                        return Err(top_down_order_err(
+                            caller,
+                            k_start + lk,
+                            start + lj,
+                            field,
+                            "lower level",
+                            cur,
+                            lower,
+                        ));
+                    }
+                    prev[lj] = cur;
+                }
+            }
+        }
+        Ok(())
+    };
+    if par {
+        (0..n_tiles).into_par_iter().try_for_each(check_tile)
+    } else {
+        (0..n_tiles).try_for_each(check_tile)
+    }
+}
+
+pub(crate) fn update_last_finite_bottom_up<T: FullposFloat>(
+    slice: &[T],
+    chunk_levels: usize,
+    ncol: usize,
+    last_finite: &mut [f64],
+    order: VerticalOrder,
+) {
+    if chunk_levels == 0 || ncol == 0 {
+        return;
+    }
+    for (j, slot) in last_finite.iter_mut().enumerate().take(ncol) {
+        for lk in 0..chunk_levels {
+            let v = slice[lk * ncol + j].to_f64();
+            if is_ordered_sample(order, v) {
+                *slot = v;
+                break;
+            }
+        }
+    }
 }

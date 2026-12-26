@@ -30,7 +30,10 @@ use crate::aerosol::{
     ALF_550_SS, ALF_550_SU,
 };
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-use crate::execution::{adaptive_tile_plan, eval_pointwise_tiled};
+use crate::execution::{
+    adaptive_tile_plan, eval_pointwise_tiled, validate_top_down_field, validate_top_down_fields,
+    VerticalOrder,
+};
 use crate::moist_thermo::satur_qsat_with_moist_opt;
 
 // ---------------------------------------------------------------------------
@@ -805,6 +808,12 @@ fn liquid_effective_radius_precompute_tile_f64(
     c: &LiquidEffectiveRadiusConstants,
 ) {
     for j in 0..len {
+        if !land_frac[j].is_finite() {
+            ntot_out[j] = f64::NAN;
+            disp_out[j] = f64::NAN;
+            ratio_out[j] = f64::NAN;
+            continue;
+        }
         let is_sea = land_frac[j] < c.land_threshold;
         let (mut ntot_cm3, disp) = if is_sea {
             let ccn = if use_ccn_sea_field {
@@ -959,6 +968,14 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
     let c = resolve_liq_constants(liq_constants)?;
     let tc: CustomThermo = resolve_custom_thermo(constants)?;
     let rd = tc.rd();
+    validate_top_down_field(
+        "diagnose_liquid_effective_radius_batch_with_constants",
+        "pressure",
+        pressure,
+        nlev,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
     if ncol == 0 {
         return Ok(Vec::new());
     }
@@ -1234,6 +1251,14 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
     let tc: CustomThermo = resolve_custom_thermo(constants)?;
     let rd = tc.rd();
     let rtt = tc.t_ref();
+    validate_top_down_field(
+        "diagnose_ice_effective_radius_batch_with_constants",
+        "pressure",
+        pressure,
+        nlev,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
     if ncol == 0 {
         return Ok(Vec::new());
     }
@@ -1583,7 +1608,8 @@ fn aer_clcld_row_f64(
             || !p.is_finite()
             || !zqs.is_finite()
             || !zqsat_rh.is_finite()
-            || zrh_pct_raw.is_nan()
+            || !pq[j].is_finite()
+            || !zrh_pct_raw.is_finite()
             || !zdpr.is_finite()
         {
             if warm_phase {
@@ -1778,6 +1804,14 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
     )?;
     let c = resolve_cdnc_constants(cdnc_constants)?;
     let tc: CustomThermo = resolve_custom_thermo(constants)?;
+    validate_top_down_field(
+        "diagnose_cdnc_activation_batch_with_constants",
+        "pap",
+        pap,
+        nlev,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
     if ncol == 0 {
         return Ok(CdncActivationBatch::default());
     }
@@ -1924,6 +1958,14 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
     }
     let c = resolve_cdnc_constants(cdnc_constants)?;
     let tc: CustomThermo = resolve_custom_thermo(constants)?;
+    validate_top_down_fields(
+        "diagnose_cdnc_activation_climatology_batch_with_constants",
+        ncol,
+        &[
+            ("paph", paph, nlev + 1, VerticalOrder::Pressure),
+            ("pap", pap, nlev, VerticalOrder::Pressure),
+        ],
+    )?;
     if ncol == 0 {
         return Ok(CdncActivationBatch::default());
     }

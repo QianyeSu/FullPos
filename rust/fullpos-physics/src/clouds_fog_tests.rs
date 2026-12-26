@@ -1893,4 +1893,76 @@ fn cloud_cover_cloud_base_precip_radvis_hardening_and_vertical_ordering() {
             1,
         )
         .is_ok());
+
+    // 8. SeaFog HalfP inverted ordering rejection & ±Inf propagation (no 0.0 swallow)
+    let p_sf = [
+        50_000.0, 50_000.0, 70_000.0, 70_000.0, 90_000.0, 90_000.0, 100_000.0, 100_000.0,
+    ];
+    let g_sf = [
+        50_000.0, 50_000.0, 30_000.0, 30_000.0, 10_000.0, 10_000.0, 1_000.0, 1_000.0,
+    ];
+    let t_sf = [260.0, 260.0, 270.0, 270.0, 280.0, 280.0, 285.0, 285.0];
+    let q_sf = [0.008; 8];
+    let ql_sf = [5e-4; 8];
+    let z_sf = [0.0; 8];
+    let cc_sf = [0.8; 8];
+    let ph_ok = [
+        40_000.0, 40_000.0, 60_000.0, 60_000.0, 80_000.0, 80_000.0, 95_000.0, 95_000.0, 101_000.0,
+        101_000.0,
+    ];
+    let mut ph_inv = ph_ok;
+    ph_inv.chunks_mut(2).rev().enumerate().for_each(|(i, r)| {
+        r.copy_from_slice(&ph_ok[i * 2..(i + 1) * 2]);
+    });
+    assert!(matches!(
+        diagnose_sea_fog_batch_with_constants(
+            &t_sf,
+            &q_sf,
+            &p_sf,
+            &g_sf,
+            &ql_sf,
+            &z_sf,
+            &z_sf,
+            &z_sf,
+            &cc_sf,
+            4,
+            2,
+            Some(&ph_inv),
+            None,
+            None,
+            None,
+            VisibilityAlgorithm::ObsFit,
+            None,
+            None,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    let mut ph_inf = ph_ok;
+    ph_inf[4 * 2] = f64::NEG_INFINITY;
+    ph_inf[3 * 2 + 1] = f64::INFINITY;
+    let sf_inf = diagnose_sea_fog_batch_with_constants(
+        &t_sf,
+        &q_sf,
+        &p_sf,
+        &g_sf,
+        &ql_sf,
+        &z_sf,
+        &z_sf,
+        &z_sf,
+        &cc_sf,
+        4,
+        2,
+        Some(&ph_inf),
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(sf_inf.fog_lwp_kg_m2[0].is_nan());
+    assert!(sf_inf.fog_lwp_kg_m2[1].is_nan());
 }

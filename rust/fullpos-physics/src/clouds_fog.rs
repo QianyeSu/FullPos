@@ -33,7 +33,7 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::aerosol::AerosolExtinctionModel;
-use crate::execution::adaptive_tile_plan;
+use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
 use crate::moist_thermo::{
     resolve_liquid_r2es, resolve_liquid_tetens, satur_liquid_qsat_with_moist_opt,
     MoistThermoConstants,
@@ -2977,6 +2977,16 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
             &[("dp", opt_dp)],
         )?;
         let ncol = self.tracker.ncol;
+        if let DpSlice::HalfP(ph) = dp_src {
+            validate_top_down_field(
+                caller,
+                "p_half",
+                ph,
+                self.tracker.nlev + 1,
+                ncol,
+                VerticalOrder::Pressure,
+            )?;
+        }
         let par = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels)).0;
         validate_top_down_p_geom(
             caller,
@@ -3113,11 +3123,18 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                         let zk = gk * inv_g;
 
                         let dp_opt = match dp_src {
-                            DpSlice::LayerDp(s) => Some(clamp_min_nan(s[idx].to_f64(), 0.0)),
-                            DpSlice::HalfP(ph) => Some(clamp_min_nan(
-                                ph[idx + ncol].to_f64() - ph[idx].to_f64(),
-                                0.0,
-                            )),
+                            DpSlice::LayerDp(s) => {
+                                let d = s[idx].to_f64();
+                                Some(if d.is_finite() { d.max(0.0) } else { f64::NAN })
+                            }
+                            DpSlice::HalfP(ph) => {
+                                let dp = ph[idx + ncol].to_f64() - ph[idx].to_f64();
+                                Some(if dp.is_finite() {
+                                    dp.max(0.0)
+                                } else {
+                                    f64::NAN
+                                })
+                            }
                             DpSlice::None => None,
                         };
                         let rho_k = if pk.is_finite() && tk.is_finite() && pk > 0.0 && tk > 0.0 {

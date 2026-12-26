@@ -128,7 +128,7 @@ fn cos_sza_instantaneous_and_averaged_branches() {
 fn liquid_effective_radius_all_schemes_and_tiling() {
     let nlev = 2;
     let ncol = 3;
-    let p = vec![85000.0, 50000.0, 90000.0, 95000.0, 70000.0, 80000.0];
+    let p = vec![85000.0, 50000.0, 80000.0, 95000.0, 70000.0, 90000.0];
     let t = vec![280.0, 265.0, 285.0, 282.0, 270.0, 275.0];
     let cc = vec![0.5, 0.0005, 0.8, 0.6, 0.9, 0.4];
     let ql = vec![2e-4, 1e-4, 3e-4, 1e-4, 5e-4, 2e-4];
@@ -252,7 +252,7 @@ fn liquid_effective_radius_all_schemes_and_tiling() {
 fn ice_effective_radius_all_schemes() {
     let nlev = 2;
     let ncol = 2;
-    let p = vec![30000.0, 25000.0, 40000.0, 20000.0];
+    let p = vec![30000.0, 20000.0, 40000.0, 25000.0];
     let t = vec![240.0, 215.0, 265.0, 230.0];
     let cc = vec![0.5, 0.0005, 0.7, 0.3];
     let qi = vec![5e-5, 1e-5, 2e-5, 1e-4];
@@ -338,50 +338,50 @@ fn ice_effective_radius_all_schemes() {
 fn cdnc_activation_prognostic_and_climatology_consistency() {
     let nlev = 2;
     let ncol = 2;
-    // Level 0: warm mixed cloud (T=275 K); Level 1: cold cirrus (T=220 K < 238 K)
-    let pt = vec![275.0, 275.0, 220.0, 220.0];
-    let pap = vec![85000.0, 85000.0, 25000.0, 25000.0];
-    let paph = vec![80000.0, 80000.0, 90000.0, 90000.0, 30000.0, 30000.0];
-    let pl = vec![3e-4, 0.0, 0.0, 0.0];
-    let pi = vec![0.0, 0.0, 5e-5, 2e-5];
-    let pa = vec![0.6, 0.0, 0.5, 0.4];
-    let aero_ss = vec![1e-9, 0.0, 5e-10, 1e-10];
-    let aero_om = vec![2e-9, 0.0, 1e-9, 2e-10];
-    let aero_bc = vec![5e-10, 0.0, 3e-10, 1e-10];
-    let aero_su = vec![3e-9, 0.0, 1.5e-9, 5e-10];
-    let aero_du = vec![1e-9, 0.0, 2e-9, 4e-10];
+    // Level 0: cold cirrus (T=220 K < 238 K); Level 1: warm mixed cloud (T=275 K)
+    let pt = vec![220.0, 220.0, 275.0, 275.0];
+    let pap = vec![25000.0, 25000.0, 85000.0, 85000.0];
+    let paph = vec![20000.0, 20000.0, 30000.0, 30000.0, 90000.0, 90000.0];
+    let pl = vec![0.0, 0.0, 3e-4, 0.0];
+    let pi = vec![5e-5, 2e-5, 0.0, 0.0];
+    let pa = vec![0.5, 0.4, 0.6, 0.0];
+    let aero_ss = vec![5e-10, 1e-10, 1e-9, 0.0];
+    let aero_om = vec![1e-9, 2e-10, 2e-9, 0.0];
+    let aero_bc = vec![3e-10, 1e-10, 5e-10, 0.0];
+    let aero_su = vec![1.5e-9, 5e-10, 3e-9, 0.0];
+    let aero_du = vec![2e-9, 4e-10, 1e-9, 0.0];
 
     let res = diagnose_cdnc_activation_batch(
         &aero_ss, &aero_om, &aero_bc, &aero_su, &aero_du, &pt, &pap, &pl, &pi, &pa, nlev, ncol,
     )
     .unwrap();
-    assert!(res.pccn[0] > 50.0);
-    assert!(res.pre_liq[0] > 0.0 && res.pre_liq[0] < 1.0e-3);
-    assert!(res.plcrit_aer[0] >= 0.1 * 4e-4 && res.plcrit_aer[0] <= 10.0 * 4e-4);
+    assert!(res.pccn[2] > 50.0);
+    assert!(res.pre_liq[2] > 0.0 && res.pre_liq[2] < 1.0e-3);
+    assert!(res.plcrit_aer[2] >= 0.1 * 4e-4 && res.plcrit_aer[2] <= 10.0 * 4e-4);
     // Warm level uses default RNICE & RLCRITSNOW
-    assert_eq!(res.pnice[0], 0.027);
-    assert_eq!(res.picrit_aer[0], 2.0e-5);
+    assert_eq!(res.pnice[2], 0.027);
+    assert_eq!(res.picrit_aer[2], 2.0e-5);
     // Cold level computes homogeneous + heterogeneous nucleation
-    assert!(res.pnice[2] > 0.0);
-    assert!(res.pre_ice[2] > 0.0);
-    assert!(res.picrit_aer[2] >= 0.1 * 2.0e-5 && res.picrit_aer[2] <= 10.0 * 2.0e-5);
+    assert!(res.pnice[0] > 0.0);
+    assert!(res.pre_ice[0] > 0.0);
+    assert!(res.picrit_aer[0] >= 0.1 * 2.0e-5 && res.picrit_aer[0] <= 10.0 * 2.0e-5);
 
     // Climatological AOD activation (`aer_clcld`)
-    let pq = vec![4e-3, 1e-3, 2e-5, 2e-5];
-    let qaer_su = vec![0.01, 0.0, 0.002, 0.001];
-    let qaer_ss = vec![0.005, 0.0, 0.001, 0.0005];
-    let qaer_dd = vec![0.002, 0.0, 0.001, 0.0005];
-    let qaer_bc = vec![0.001, 0.0, 0.0005, 0.0002];
+    let pq = vec![2e-5, 2e-5, 4e-3, 1e-3];
+    let qaer_su = vec![0.002, 0.001, 0.01, 0.0];
+    let qaer_ss = vec![0.001, 0.0005, 0.005, 0.0];
+    let qaer_dd = vec![0.001, 0.0005, 0.002, 0.0];
+    let qaer_bc = vec![0.0005, 0.0002, 0.001, 0.0];
 
     let clim = diagnose_cdnc_activation_climatology_batch(
         &qaer_su, &qaer_ss, &qaer_dd, &qaer_bc, &paph, &pap, &pt, &pq, None, &pl, &pi, &pa, nlev,
         ncol,
     )
     .unwrap();
-    assert!(clim.pccn[0] >= 50.0);
-    assert_eq!(clim.pccn[1], 50.0);
-    assert!(clim.pnice[2] > 0.0);
-    assert!(clim.pre_ice[2] > 0.0);
+    assert!(clim.pccn[2] >= 50.0);
+    assert_eq!(clim.pccn[3], 50.0);
+    assert!(clim.pnice[0] > 0.0);
+    assert!(clim.pre_ice[0] > 0.0);
 
     // Verify zero-AOD / zero-thickness edge case produces finite floor outputs
     let zero = vec![0.0_f64; nlev * ncol];
@@ -394,8 +394,8 @@ fn cdnc_activation_prognostic_and_climatology_consistency() {
     assert!(clim_zero.pre_ice.iter().all(|v| v.is_finite()));
 
     // Reference check on air density formula used in both kernels
-    let rho0 = pap[0] / (RD * pt[0]);
-    assert!((rho0 - 85000.0 / (RD * 275.0)).abs() < 1e-14);
+    let rho2 = pap[2] / (RD * pt[2]);
+    assert!((rho2 - 85000.0 / (RD * 275.0)).abs() < 1e-14);
     assert!(RTT > 273.0);
 }
 
@@ -503,10 +503,10 @@ fn radiation_microphysics_nan_propagation_and_finite_aer_cld_parity() {
         &aero_zero,
         &aero_zero,
         &aero_zero,
-        &[275.0, 220.0],
-        &[85000.0, 25000.0],
-        &[2e-4, 0.0],
-        &[0.0, 3e-5],
+        &[220.0, 275.0],
+        &[25000.0, 85000.0],
+        &[0.0, 2e-4],
+        &[3e-5, 0.0],
         &[0.5, 0.5],
         2,
         1,
@@ -518,42 +518,42 @@ fn radiation_microphysics_nan_propagation_and_finite_aer_cld_parity() {
         &aero_zepstau,
         &aero_zepstau,
         &aero_zepstau,
-        &[275.0, 220.0],
-        &[85000.0, 25000.0],
-        &[2e-4, 0.0],
-        &[0.0, 3e-5],
+        &[220.0, 275.0],
+        &[25000.0, 85000.0],
+        &[0.0, 2e-4],
+        &[3e-5, 0.0],
         &[0.5, 0.5],
         2,
         1,
     )
     .unwrap();
-    assert!(cdnc_zero.pccn[0].is_finite() && cdnc_zero.pccn[0] > 0.0);
-    assert!((cdnc_zero.pccn[0] - cdnc_zepstau.pccn[0]).abs() <= 1e-12);
-    assert!((cdnc_zero.pre_liq[0] - cdnc_zepstau.pre_liq[0]).abs() <= 1e-12);
-    assert!((cdnc_zero.plcrit_aer[0] - cdnc_zepstau.plcrit_aer[0]).abs() <= 1e-12);
-    assert!(cdnc_zero.pnice[1].is_finite() && cdnc_zero.pre_ice[1].is_finite());
+    assert!(cdnc_zero.pccn[1].is_finite() && cdnc_zero.pccn[1] > 0.0);
+    assert!((cdnc_zero.pccn[1] - cdnc_zepstau.pccn[1]).abs() <= 1e-12);
+    assert!((cdnc_zero.pre_liq[1] - cdnc_zepstau.pre_liq[1]).abs() <= 1e-12);
+    assert!((cdnc_zero.plcrit_aer[1] - cdnc_zepstau.plcrit_aer[1]).abs() <= 1e-12);
+    assert!(cdnc_zero.pnice[0].is_finite() && cdnc_zero.pre_ice[0].is_finite());
 
     let cdnc_nan = diagnose_cdnc_activation_batch(
-        &[nan, 0.0],
-        &aero_zero,
-        &aero_zero,
-        &aero_zero,
         &[0.0, nan],
-        &[275.0, 220.0],
-        &[85000.0, 25000.0],
-        &[2e-4, 0.0],
-        &[0.0, 3e-5],
+        &aero_zero,
+        &aero_zero,
+        &aero_zero,
+        &[nan, 0.0],
+        &[220.0, 275.0],
+        &[25000.0, 85000.0],
+        &[0.0, 2e-4],
+        &[3e-5, 0.0],
         &[0.5, 0.5],
         2,
         1,
     )
     .unwrap();
-    assert!(cdnc_nan.pccn[0].is_nan());
-    assert!(cdnc_nan.pre_liq[0].is_nan());
-    assert!(cdnc_nan.plcrit_aer[0].is_nan());
-    assert!(cdnc_nan.pnice[1].is_nan());
-    assert!(cdnc_nan.pre_ice[1].is_nan());
-    assert!(cdnc_nan.picrit_aer[1].is_nan());
+    assert!(cdnc_nan.pccn[1].is_nan());
+    assert!(cdnc_nan.pre_liq[1].is_nan());
+    assert!(cdnc_nan.plcrit_aer[1].is_nan());
+    assert!(cdnc_nan.pnice[0].is_nan());
+    assert!(cdnc_nan.pre_ice[0].is_nan());
+    assert!(cdnc_nan.picrit_aer[0].is_nan());
 
     // 5. AER_CLCLD climatology NaN propagation.
     let paph_clim = [75000.0, 85000.0];
@@ -577,4 +577,116 @@ fn radiation_microphysics_nan_propagation_and_finite_aer_cld_parity() {
     assert!(clim_nan.pccn[0].is_nan());
     assert!(clim_nan.pre_liq[0].is_nan());
     assert!(clim_nan.plcrit_aer[0].is_nan());
+
+    // 6. Martin non-finite land_frac matches LandSea (all NaN)
+    let p_lf = [85000.0; 3];
+    let t_lf = [280.0; 3];
+    let cc_lf = [0.8; 3];
+    let ql_lf = [5e-4; 3];
+    let qr_lf = [0.0; 3];
+    let bad_lf = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    let re_martin_lf = diagnose_liquid_effective_radius_batch(
+        &p_lf,
+        &t_lf,
+        &cc_lf,
+        &ql_lf,
+        &qr_lf,
+        &bad_lf,
+        None,
+        None,
+        None,
+        1,
+        3,
+        LiquidEffectiveRadiusScheme::Martin,
+    )
+    .unwrap();
+    let re_landsea_lf = diagnose_liquid_effective_radius_batch(
+        &p_lf,
+        &t_lf,
+        &cc_lf,
+        &ql_lf,
+        &qr_lf,
+        &bad_lf,
+        None,
+        None,
+        None,
+        1,
+        3,
+        LiquidEffectiveRadiusScheme::LandSea,
+    )
+    .unwrap();
+    assert!(re_martin_lf.iter().all(|v| v.is_nan()));
+    assert!(re_landsea_lf.iter().all(|v| v.is_nan()));
+
+    // 7. AER_CLCLD pq = ±Inf yields NaN instead of floor-clamped 50.0 / 81.78
+    let clim_inf = diagnose_cdnc_activation_climatology_batch(
+        &[0.01, 0.01],
+        &[0.005, 0.005],
+        &[0.002, 0.002],
+        &[0.001, 0.001],
+        &[75000.0, 75000.0, 85000.0, 85000.0],
+        &[80000.0, 80000.0],
+        &[275.0, 275.0],
+        &[f64::INFINITY, f64::NEG_INFINITY],
+        None,
+        &[2e-4, 2e-4],
+        &[0.0, 0.0],
+        &[0.5, 0.5],
+        1,
+        2,
+    )
+    .unwrap();
+    assert!(clim_inf.pccn.iter().all(|v| v.is_nan()));
+    assert!(clim_inf.pre_liq.iter().all(|v| v.is_nan()));
+    assert!(clim_inf.plcrit_aer.iter().all(|v| v.is_nan()));
+    assert!(clim_inf.pnice.iter().all(|v| v.is_nan()));
+
+    // 8. Bottom-up pressure rejection across all 4 vertical radiation-microphysics kernels
+    let p_inv = [90000.0, 50000.0];
+    let ph_inv = [95000.0, 70000.0, 40000.0];
+    let t2 = [275.0, 250.0];
+    let f2 = [0.5, 0.5];
+    let z2 = [1e-4, 1e-4];
+    assert!(matches!(
+        diagnose_liquid_effective_radius_batch(
+            &p_inv,
+            &t2,
+            &f2,
+            &z2,
+            &z2,
+            &[0.0],
+            None,
+            None,
+            None,
+            2,
+            1,
+            LiquidEffectiveRadiusScheme::Martin,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_ice_effective_radius_batch(
+            &p_inv,
+            &t2,
+            &f2,
+            &z2,
+            &z2,
+            &[0.0],
+            None,
+            2,
+            1,
+            IceEffectiveRadiusScheme::SunRikus,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_cdnc_activation_batch(&z2, &z2, &z2, &z2, &z2, &t2, &p_inv, &z2, &z2, &f2, 2, 1),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_cdnc_activation_climatology_batch(
+            &z2, &z2, &z2, &z2, &ph_inv, &p_inv, &t2, &z2, None, &z2, &z2, &f2, 2, 1
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
 }

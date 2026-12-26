@@ -21,6 +21,7 @@ use super::{
     adaptive_tile_plan, njkt_from_half_pressure, verify_all_lens, verify_len, verify_nlev_min,
     ConvectionConstants, ResolvedConvectionConstants, NO_LEVEL_U32,
 };
+use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, CuadjtqMode, MoistThermoSource, ZQMAX,
 };
@@ -329,6 +330,15 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         "kctop",
         kctop,
         nlev,
+    )?;
+    validate_top_down_fields(
+        "diagnose_convective_lfs_batch_with_constants",
+        ncol,
+        &[
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
+        ],
     )?;
 
     let tc = resolve_custom_thermo(constants)?;
@@ -750,6 +760,15 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             )));
         }
     }
+    validate_top_down_fields(
+        "diagnose_convective_downdraft_batch_with_constants",
+        ncol,
+        &[
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
+        ],
+    )?;
 
     let tc = resolve_custom_thermo(constants)?;
     let cc = conv_constants.copied().unwrap_or_default();
@@ -1294,6 +1313,15 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             )?;
         }
     }
+    validate_top_down_fields(
+        "diagnose_simplified_updraft_batch_with_constants",
+        ncol,
+        &[
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
+        ],
+    )?;
 
     let eff_jkstart = opts.k_jkstart.unwrap_or(nlev - 2);
     if eff_jkstart < 1 || eff_jkstart > nlev - 2 {
@@ -1978,20 +2006,32 @@ mod tests {
 
         let mut q_enh_nan = prof.q_enh.clone();
         q_enh_nan[(nlev - 2) * ncol] = f64::NAN;
+        let l_u = vec![0.0_f64; nlev * ncol];
+        let mut wu2_h = vec![0.0_f64; nlev * ncol];
+        let mut buo_h = vec![0.0_f64; nlev * ncol];
+        let mut klab = vec![0_u8; nlev * ncol];
+        let bot = (nlev - 1) * ncol;
+        wu2_h[bot] = 1.5;
+        buo_h[bot] = 0.08;
+        klab[bot] = 1;
+        let mut t_u_up = prof.t_u.clone();
+        let mut q_u_up = prof.q_u.clone();
+        t_u_up[bot] = prof.t_enh[bot] + 2.5;
+        q_u_up[bot] = prof.q_sen[bot] * 1.05;
         let up = diagnose_simplified_updraft_batch(
-            &prof.t_enh,
             &q_enh_nan,
+            &prof.geom,
             &prof.geom_h,
             &prof.p_h,
-            &prof.geom,
-            &prof.s_enh,
-            &prof.t_en,
-            &prof.q_enh,
             &prof.q_sen,
-            &prof.t_u,
-            &prof.q_u,
-            &vec![1.0e-4; nlev * ncol],
-            &vec![1_u8; nlev],
+            &prof.s_enh,
+            &t_u_up,
+            &q_u_up,
+            &l_u,
+            &wu2_h,
+            &prof.s_enh[..nlev * ncol],
+            &buo_h,
+            &klab,
             &[true],
             SimplifiedUpdraftOptions {
                 k_jkstart: Some(nlev - 2),
