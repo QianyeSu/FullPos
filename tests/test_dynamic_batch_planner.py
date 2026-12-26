@@ -408,3 +408,31 @@ def test_precedence_contiguity_and_small_field_table_guard(
         # 512 MiB * 0.25 = 128 MiB < 73 MiB + 808 MiB -> must slab (< 16).
         k_tight_small = plan_dynamic_batch_size(small_data, operator=op, hardware=hw_large)
         assert k_tight_small < 16
+
+
+def test_tight_budget_respected_when_operator_is_none() -> None:
+    tight = ResourceBudget(max_mem="32KiB")
+    assert resolve_slab_chunk_size(64, 1000, 8, storage_chunk_levels=4, budget=tight) < 64
+    assert plan_dynamic_batch_size(DataFootprint(64, 1000, 8), operator=None, budget=tight) < 64
+
+    # Non-contiguous copy overhead doubles working bytes past eff_avail * eff_budget_fraction.
+    noncontig = DataFootprint(16, 100, 8, is_contiguous=False)
+    mid = ResourceBudget(max_mem="64KiB")
+    assert plan_dynamic_batch_size(noncontig, operator=None, budget=mid) < 16
+
+    # Generous explicit budget keeps small footprints monolithic.
+    generous = ResourceBudget(max_mem="256MiB")
+    assert resolve_slab_chunk_size(64, 1000, 8, storage_chunk_levels=4, budget=generous) == 64
+    assert plan_dynamic_batch_size(DataFootprint(64, 1000, 8), operator=None, budget=generous) == 64
+
+    # Hardware snapshot without operator or storage_chunk_levels is honored by resolve_slab_chunk_size.
+    tiny_hw = HardwareSnapshot(
+        total_bytes=128 * KIB,
+        available_bytes=64 * KIB,
+        process_rss_bytes=8 * KIB,
+        cpu_count=2,
+        num_workers=1,
+        per_worker_available_bytes=32 * KIB,
+        source="mock_tiny",
+    )
+    assert resolve_slab_chunk_size(64, 1000, 8, hardware=tiny_hw) < 64

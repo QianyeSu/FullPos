@@ -3039,9 +3039,7 @@ pub fn plan_streaming_rechunk_with_streaming_policy_env(
         .enumerate()
         .all(|(ax, (&b, &w))| b >= w && (w == 0 || b % w == 0 || b == outer_shape[ax]));
 
-    if has_empty_outer
-        || (!horiz_is_split && (explicit_batch_size.is_none() || batch_covers_write_outer))
-    {
+    if has_empty_outer || (!horiz_is_split && batch_covers_write_outer) {
         let mut write_chunks = write_outer_chunks;
         write_chunks.extend_from_slice(horiz_tgt_shape);
         let full_shape: Vec<u64> = outer_shape
@@ -5691,5 +5689,64 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
         )
         .unwrap();
         assert_eq!(vcl_sat, 24);
+    }
+
+    #[test]
+    fn non_split_horiz_with_shrunk_outer_batch_selects_two_stage() {
+        let mem = SystemMemoryInfo {
+            total_bytes: 16 * GIB,
+            available_bytes: 8 * GIB,
+            process_rss_bytes: 128 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 8,
+            compressed_bytes: None,
+            physical_cpus: 8,
+            numa_nodes: 1,
+            probe_source: "mock".to_string(),
+        };
+        // Per plane: (100*100 + 2*100*100) * 8 = 240,000 B; 64 planes = 15.36 MB > 1 MiB budget.
+        for zarr_v3_sharding in [false, true] {
+            let plan = plan_streaming_rechunk(
+                &[64],
+                100 * 100,
+                &[100, 100],
+                8,
+                1,
+                None,
+                Some(&[64]),
+                None,
+                None,
+                Some(MIB_128),
+                zarr_v3_sharding,
+                false,
+                Some(&mem),
+            )
+            .unwrap();
+            assert_eq!(plan.strategy, "two_stage_temp_store");
+            assert!(plan.batch_sizes[0] < plan.write_chunks[0]);
+            assert!(!plan.temp_stages.is_empty());
+        }
+
+        // When target outer chunks fit within budget, direct_single_pass is still selected.
+        let plan_ok = plan_streaming_rechunk(
+            &[64],
+            100 * 100,
+            &[100, 100],
+            8,
+            1,
+            None,
+            Some(&[2]),
+            None,
+            None,
+            Some(MIB_128),
+            true,
+            false,
+            Some(&mem),
+        )
+        .unwrap();
+        assert_eq!(plan_ok.strategy, "direct_single_pass");
+        assert!(plan_ok.batch_sizes[0] >= plan_ok.write_chunks[0]);
     }
 }

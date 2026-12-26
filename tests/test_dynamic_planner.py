@@ -1042,3 +1042,159 @@ def test_resource_budget_env_precedence_and_clamp_escape_hatch(tmp_path: Path, m
         reused = plan_worker_pool(total_levels=32, per_level_bytes=64 * mib, mem_info_override=laptop_16g)
         assert reused.num_workers == 4
         assert reused.low_ram_clamped is False
+
+
+def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_path: Path) -> None:
+    zarr = pytest.importorskip("zarr")
+    import fullpos
+    from fullpos.interpolation import zarr_io
+
+    zarr_major = zarr_io._zarr_major_version(zarr)
+    src_g = fullpos.regular_latlon_grid(
+        latitudes=np.linspace(-40, 40, 8),
+        longitudes=np.linspace(0, 337.5, 16),
+    )
+    tgt_g = fullpos.regular_latlon_grid(
+        latitudes=np.linspace(-40, 40, 10),
+        longitudes=np.linspace(0, 342.0, 20),
+    )
+    ds = xr.Dataset(
+        {"t": (("time", "latitude", "longitude"), np.arange(16 * 8 * 16, dtype=np.float64).reshape(16, 8, 16))},
+        coords={
+            "time": np.arange(16),
+            "latitude": np.array(src_g.latitudes),
+            "longitude": np.array(src_g.longitudes),
+        },
+    )
+    rg = Regridder(src_g, tgt_g, method="bilinear")
+    ref = rg.regrid_data_array(ds["t"])
+
+    # 1. Non-split horizontal with oversized outer chunks + tight budget selects two_stage_temp_store.
+    plan_outer = plan_stream_regrid(
+        ds,
+        regridder=rg,
+        chunks={"time": 16},
+        max_mem="8KiB",
+        zarr_format=3 if zarr_major >= 3 else 2,
+    )
+    assert plan_outer.strategy == "two_stage_temp_store"
+    assert plan_outer.batch_sizes["time"] < plan_outer.write_chunks["time"]
+
+    # 2. Subgroup zarr.Group as temp_store works across Zarr v2 and v3.
+    formats = (2, 3) if zarr_major >= 3 else (2,)
+    for zfmt in formats:
+        tmp_ms = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+        out_ms = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+        open_kw = {"zarr_format": zfmt} if zarr_major >= 3 else {}
+        tmp_grp = zarr.open_group(tmp_ms, mode="w", path="stage_tmp", **open_kw)
+
+        out_ds = stream_regrid(
+            ds,
+            regridder=rg,
+            output_store=out_ms,
+            temp_store=tmp_grp,
+            chunks={"time": 16, "latitude": 5, "longitude": 10},
+            batch_size=2,
+            max_mem="64KiB",
+            zarr_format=zfmt,
+        )
+        np.testing.assert_allclose(out_ds["t"].values, ref.values)
+        assert "t" in zarr.open_group(tmp_ms, mode="r", path="stage_tmp")
+        assert "t" not in zarr.open_group(tmp_ms, mode="r")
+        out_ds.close()
+
+        # Shared MemoryStore with distinct subgroups (mode="a" preserves sibling tmp subgroup).
+        shared_ms = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+        shared_tmp = zarr.open_group(shared_ms, mode="w", path="stage_tmp", **open_kw)
+        shared_out = zarr.open_group(shared_ms, mode="a", path="out_grp", **open_kw)
+        out_shared = stream_regrid(
+            ds,
+            regridder=rg,
+            output_store=shared_out,
+            temp_store=shared_tmp,
+            chunks={"time": 16, "latitude": 5, "longitude": 10},
+            batch_size=2,
+            max_mem="64KiB",
+            mode="a",
+            zarr_format=zfmt,
+        )
+        np.testing.assert_allclose(out_shared["t"].values, ref.values)
+        assert "t" in zarr.open_group(shared_ms, mode="r", path="stage_tmp")
+        assert "t" in zarr.open_group(shared_ms, mode="r", path="out_grp")
+        assert "t" not in zarr.open_group(shared_ms, mode="r")
+        out_shared.close()
+
+        # Also test non-split horizontal oversized outer chunks with disk-backed zarr.Group temp_store.
+        disk_tmp_grp = zarr.open_group(str(tmp_path / f"tmp_v{zfmt}.zarr"), mode="w", path="nested/tmp", **open_kw)
+        disk_out_path = tmp_path / f"out_v{zfmt}.zarr"
+        out_ds2 = stream_regrid(
+            ds,
+            regridder=rg,
+            output_store=disk_out_path,
+            temp_store=disk_tmp_grp,
+            chunks={"time": 16},
+            max_mem="8KiB",
+            zarr_format=zfmt,
+        )
+        np.testing.assert_allclose(out_ds2["t"].values, ref.values)
+        assert zarr.open_group(disk_out_path, mode="r")["t"].chunks == (16, 10, 20)
+        out_ds2.close()
+
+    # 3. Duck-typed Icechunk Session and Repository as temp_store in two-stage rechunking.
+    class _DuckSession:
+        def __init__(self, st):
+            self.store = st
+            self.read_only = False
+            self.commits: list[str] = []
+
+        def commit(self, msg: str) -> str:
+            self.commits.append(msg)
+            return f"snap-{len(self.commits)}"
+
+    class _DuckRepo:
+        def __init__(self, st):
+            self._store = st
+            self.commits: list[str] = []
+
+        def writable_session(self, branch: str = "main"):
+            sess = _DuckSession(self._store)
+            sess.commits = self.commits
+            return sess
+
+        def readonly_session(self, branch: str = "main"):
+            sess = _DuckSession(self._store)
+            sess.read_only = True
+            return sess
+
+    zfmt_ic = 3 if zarr_major >= 3 else 2
+    mem_sess = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+    out_ic1 = tmp_path / "out_ic_sess.zarr"
+    res_ic1 = stream_regrid(
+        ds,
+        regridder=rg,
+        output_store=out_ic1,
+        temp_store=_DuckSession(mem_sess),
+        chunks={"time": 16, "latitude": 5, "longitude": 10},
+        batch_size=2,
+        max_mem="64KiB",
+        zarr_format=zfmt_ic,
+    )
+    np.testing.assert_allclose(res_ic1["t"].values, ref.values)
+    res_ic1.close()
+
+    mem_repo = zarr.storage.MemoryStore() if hasattr(zarr.storage, "MemoryStore") else zarr.MemoryStore()
+    repo_tmp = _DuckRepo(mem_repo)
+    out_ic2 = tmp_path / "out_ic_repo.zarr"
+    res_ic2 = stream_regrid(
+        ds,
+        regridder=rg,
+        output_store=out_ic2,
+        temp_store=repo_tmp,
+        chunks={"time": 16, "latitude": 5, "longitude": 10},
+        batch_size=2,
+        max_mem="64KiB",
+        zarr_format=zfmt_ic,
+    )
+    assert len(repo_tmp.commits) == 1
+    np.testing.assert_allclose(res_ic2["t"].values, ref.values)
+    res_ic2.close()
