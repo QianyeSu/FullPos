@@ -2775,7 +2775,7 @@ define_bottom_up_accumulator!(
             ak,
             bk,
             ps,
-            top_pressure_pa=30000.0,
+            top_pressure_pa=0.0,
             constants=None,
             input_itemsize=8,
             t_melt=None,

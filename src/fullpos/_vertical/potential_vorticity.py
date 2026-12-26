@@ -16,8 +16,8 @@ from ._stream_dispatch import (
     dispatch_vertical_target_dataset,
     flatten_hybrid_columns,
     flatten_surface_columns,
-    parse_chunks_arg,
     resolve_hybrid_target_geometry,
+    resolve_leading_chunks_arg,
     slice_aligned,
     validate_hybrid_data_array,
     validate_hybrid_target_request,
@@ -400,7 +400,7 @@ def _diagnose_pv_from_dataset(
     from .diagnostics import diagnose_potential_vorticity
 
     vdim = _find_hybrid_dim(reference)
-    _, pv_chunks = parse_chunks_arg(chunks, vdim)
+    pv_chunks = resolve_leading_chunks_arg(chunks, reference.dims, vdim=vdim, label="reference")
     diagnostic = diagnose_potential_vorticity(
         u=u,
         v=v,

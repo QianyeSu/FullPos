@@ -126,6 +126,40 @@ def parse_chunks_arg(
     raise TypeError(f"chunks must be a mapping, int, or None; got {type(chunks).__name__!r}")
 
 
+def resolve_leading_chunks_arg(
+    chunks: Any,
+    dims: Sequence[Any],
+    *,
+    vdim: str | None = None,
+    exclude_dims: Sequence[str] = (),
+    label: str = "input",
+) -> dict[str, int] | None:
+    """Validate ``chunks`` and resolve an explicit leading-dimension chunk map."""
+    if chunks is None:
+        return None
+    dim_strs = tuple(str(d) for d in dims)
+    if isinstance(chunks, bool):
+        raise ValueError(f"{label} chunks must be a mapping or positive integer, not bool")
+    if isinstance(chunks, Mapping):
+        unknown = {str(k) for k in chunks} - set(dim_strs)
+        if unknown:
+            raise ValueError(
+                f"chunks contains dimensions not present in {label}: {sorted(unknown)}"
+            )
+    v_chunk_explicit, lead_chunks = parse_chunks_arg(chunks, vdim)
+    excluded = {str(d) for d in exclude_dims}
+    if vdim is not None:
+        excluded.add(str(vdim))
+    if isinstance(chunks, int):
+        assert v_chunk_explicit is not None
+        eligible = [d for d in dim_strs if d not in excluded]
+        return {eligible[0]: v_chunk_explicit} if eligible else None
+    if lead_chunks is None:
+        return None
+    filtered = {k: v for k, v in lead_chunks.items() if k not in excluded}
+    return filtered or None
+
+
 def _detect_lazy_vertical_chunks(
     arrays: Sequence[Any],
     vdim: str,
@@ -483,6 +517,9 @@ def resolve_interp_streaming_plan(
             if est["peak_bytes"] > threshold:
                 should_stream = True
 
+    if not should_stream and lead_chunks is None and isinstance(chunks, int) and hasattr(obj, "dims"):
+        lead_chunks = resolve_leading_chunks_arg(chunks, obj.dims, vdim=vdim, label="input")
+
     if lead_chunks is None and auto_stream is not False:
         eff_bk0 = None if (auto_stream is None and not should_stream and planned_k >= nlev) else bk0
         lead_chunks = resolve_leading_slab_chunks(
@@ -674,6 +711,8 @@ def leading_chunk_selections(
     if unknown:
         raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
     for size in chunks.values():
+        if size is None or size == -1:
+            continue
         if isinstance(size, bool) or int(size) <= 0:
             raise ValueError("chunk sizes must be positive")
     exclude_dim = (
@@ -685,8 +724,11 @@ def leading_chunk_selections(
     for dim in obj.dims:
         if dim == exclude_dim or dim not in chunks:
             continue
+        raw_step = chunks[dim]
+        if raw_step is None or raw_step == -1:
+            continue
         size = int(obj.sizes[dim])
-        step = int(chunks[dim])
+        step = int(raw_step)
         if step >= size:
             continue
         chunked.append(
@@ -931,6 +973,8 @@ def validate_hybrid_data_array(
             if unknown:
                 raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
             for size in chunks.values():
+                if size is None or size == -1:
+                    continue
                 if isinstance(size, bool) or int(size) <= 0:
                     raise ValueError("chunk sizes must be positive")
         else:
@@ -1829,6 +1873,7 @@ __all__ = [
     "resolve_auto_chunks_for_vertical",
     "resolve_hybrid_target_geometry",
     "resolve_interp_streaming_plan",
+    "resolve_leading_chunks_arg",
     "resolve_leading_slab_chunks",
     "resolve_surface_pressure",
     "resolve_vertical_dataset_selection",

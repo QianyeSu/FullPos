@@ -1137,6 +1137,12 @@ pub(crate) fn ppintp_point(
 /// Single-point linear interpolation in pressure for `PPQ`.
 #[inline(always)]
 pub(crate) fn ppq_linear_point(p: f64, p_lo: f64, p_hi: f64, v_lo: f64, v_hi: f64) -> f64 {
+    if p == p_hi {
+        return v_hi;
+    }
+    if p == p_lo {
+        return v_lo;
+    }
     let w = (p - p_hi) / (p_lo - p_hi);
     v_hi + w * (v_lo - v_hi)
 }
@@ -1152,6 +1158,12 @@ pub(crate) fn ppuv_linear_point(
     v_lo: f64,
     v_hi: f64,
 ) -> (f64, f64) {
+    if lnp == lnp_hi {
+        return (u_hi, v_hi);
+    }
+    if lnp == lnp_lo {
+        return (u_lo, v_lo);
+    }
     let w = (lnp - lnp_hi) / (lnp_lo - lnp_hi);
     (u_hi + w * (u_lo - u_hi), v_hi + w * (v_lo - v_hi))
 }
@@ -3987,6 +3999,9 @@ pub(crate) fn ppgeop_interior_dep(
     zgam: f64,
 ) -> f64 {
     let dlnp = lnp_hi - lnp;
+    if dlnp == 0.0 {
+        return zfldf_hi;
+    }
     let zxx = if denom == 0.0 { 0.0 } else { dlnp / denom };
     let zval = (0.5 + zgam * (zxx - 1.5)) * zxx;
     zfldf_hi + dlnp * (sttf_hi + (sttf_lo - sttf_hi) * zval)

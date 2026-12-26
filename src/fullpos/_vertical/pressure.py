@@ -35,9 +35,9 @@ from ._stream_dispatch import (
     is_temperature_name,
     leading_chunk_selections,
     output_selection,
-    parse_chunks_arg,
     resolve_auto_chunks_for_vertical,
     resolve_hybrid_target_geometry,
+    resolve_leading_chunks_arg,
     resolve_surface_pressure,
     slice_aligned,
     unflatten_output_columns,
@@ -468,7 +468,7 @@ def _interpolate_pressure_coupled(
         request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims
     )
 
-    _, lead_chunks = parse_chunks_arg(chunks, hybrid_dim)
+    lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
     # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
     effective_chunks = (
         lead_chunks
