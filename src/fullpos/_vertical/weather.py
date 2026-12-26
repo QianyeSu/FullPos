@@ -52,10 +52,17 @@ from .column_integral import (
     _resolve_vertical_streaming_plan,
     _run_early_exit_hybrid_stream,
 )
-from .config import PtypeThresholds, coerce_ptype_thresholds
+from .config import (
+    PtypeThresholds,
+    WindGustConfigLike,
+    coerce_ptype_thresholds,
+    coerce_wind_gust_config,
+    resolve_config_fields,
+)
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
+    format_history_with_configs,
     format_history_with_constants,
     gravity_for_constants,
 )
@@ -967,6 +974,7 @@ def _build_wind_gust_accumulator(
     conv_precip_scale: float,
     constants: Any,
     von_karman: float,
+    config: dict[str, Any] | None = None,
 ) -> Any:
     from .streaming import StreamingWindGustAccumulator
 
@@ -998,6 +1006,7 @@ def _build_wind_gust_accumulator(
         conv_precip_scale=float(conv_precip_scale),
         constants=constants,
         von_karman=float(von_karman),
+        config=config,
     )
 
 
@@ -1036,6 +1045,7 @@ def diagnose_wind_gust(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     von_karman: float = 0.4,
+    config: WindGustConfigLike = None,
 ) -> Any:
     """Diagnose 10 m wind gust [m s-1] via ECMWF IFS Cy49r1 / OpenIFS ``FPGUST`` (``FG10``).
 
@@ -1048,6 +1058,33 @@ def diagnose_wind_gust(
     Strictly enforces ``gust >= |u10|``.
     """
     tc = coerce_constants(constants)
+    cfg = coerce_wind_gust_config(config)
+    cfg_vals = resolve_config_fields(
+        cfg,
+        (
+            ("c_ugn", float(c_ugn), 7.71, "c_ugn"),
+            ("c_conv", float(c_conv), 0.3, "c_conv"),
+            ("pbl_height", float(pbl_height), 1000.0, "pbl_height"),
+            ("default_roughness", float(default_roughness), 0.03, "default_roughness"),
+            (
+                "conv_precip_threshold",
+                float(conv_precip_threshold),
+                0.0,
+                "conv_precip_threshold",
+            ),
+            ("conv_precip_scale", float(conv_precip_scale), 0.0, "conv_precip_scale"),
+            ("von_karman", float(von_karman), 0.4, "von_karman"),
+        ),
+        config_name="config",
+    )
+    eff_c_ugn = float(cfg_vals["c_ugn"])
+    eff_c_conv = float(cfg_vals["c_conv"])
+    eff_pbl_height = float(cfg_vals["pbl_height"])
+    eff_default_roughness = float(cfg_vals["default_roughness"])
+    eff_conv_precip_threshold = float(cfg_vals["conv_precip_threshold"])
+    eff_conv_precip_scale = float(cfg_vals["conv_precip_scale"])
+    eff_von_karman = float(cfg_vals["von_karman"])
+    cfg_dict = None if cfg is None else cfg.to_dict()
     fn = _native_fn("diagnose_wind_gust")
 
     with _budget_ctx(max_mem), scoped_threads(num_threads):
@@ -1131,9 +1168,10 @@ def diagnose_wind_gust(
             if keep_attrs:
                 attrs = append_history(
                     attrs,
-                    format_history_with_constants(
-                        f"fullpos diagnose_wind_gust c_ugn={c_ugn:g} c_conv={c_conv:g}",
+                    format_history_with_configs(
+                        f"fullpos diagnose_wind_gust c_ugn={eff_c_ugn:g} c_conv={eff_c_conv:g}",
                         tc,
+                        ("wind_gust_config", cfg),
                     ),
                 )
             return xr_mod.DataArray(values, dims=dims, coords=coords, attrs=attrs, name="fg10")
@@ -1203,14 +1241,15 @@ def diagnose_wind_gust(
                         t2m=_slice_weather_obj(t2_obj, selection, u_dims, vdim),
                         t_skin=_slice_weather_obj(ts_obj, selection, u_dims, vdim),
                         convective_precip=_slice_weather_obj(cp_obj, selection, u_dims, vdim),
-                        c_ugn=float(c_ugn),
-                        c_conv=float(c_conv),
-                        pbl_height=float(pbl_height),
-                        default_roughness=float(default_roughness),
-                        conv_precip_threshold=float(conv_precip_threshold),
-                        conv_precip_scale=float(conv_precip_scale),
+                        c_ugn=eff_c_ugn,
+                        c_conv=eff_c_conv,
+                        pbl_height=eff_pbl_height,
+                        default_roughness=eff_default_roughness,
+                        conv_precip_threshold=eff_conv_precip_threshold,
+                        conv_precip_scale=eff_conv_precip_scale,
                         constants=tc,
-                        von_karman=float(von_karman),
+                        von_karman=eff_von_karman,
+                        config=cfg_dict,
                     )
                     def _fetch_wg(ks: int, ke: int, _ub: Any = u_blk, _vb: Any = v_blk) -> tuple[Any, ...]:
                         return (
@@ -1283,14 +1322,15 @@ def diagnose_wind_gust(
                 t2m=t2_in,
                 t_skin=ts_in,
                 convective_precip=cp_in,
-                c_ugn=float(c_ugn),
-                c_conv=float(c_conv),
-                pbl_height=float(pbl_height),
-                default_roughness=float(default_roughness),
-                conv_precip_threshold=float(conv_precip_threshold),
-                conv_precip_scale=float(conv_precip_scale),
+                c_ugn=eff_c_ugn,
+                c_conv=eff_c_conv,
+                pbl_height=eff_pbl_height,
+                default_roughness=eff_default_roughness,
+                conv_precip_threshold=eff_conv_precip_threshold,
+                conv_precip_scale=eff_conv_precip_scale,
                 constants=tc,
-                von_karman=float(von_karman),
+                von_karman=eff_von_karman,
+                config=cfg_dict,
             )
             res = _run_early_exit_hybrid_stream(
                 acc,
@@ -1319,14 +1359,15 @@ def diagnose_wind_gust(
                 u950=u9_a,
                 v950=v9_a,
                 convective_precip=cp_a,
-                c_ugn=float(c_ugn),
-                c_conv=float(c_conv),
-                pbl_height=float(pbl_height),
-                default_roughness=float(default_roughness),
-                conv_precip_threshold=float(conv_precip_threshold),
-                conv_precip_scale=float(conv_precip_scale),
+                c_ugn=eff_c_ugn,
+                c_conv=eff_c_conv,
+                pbl_height=eff_pbl_height,
+                default_roughness=eff_default_roughness,
+                conv_precip_threshold=eff_conv_precip_threshold,
+                conv_precip_scale=eff_conv_precip_scale,
                 constants=tc,
-                von_karman=float(von_karman),
+                von_karman=eff_von_karman,
+                config=cfg_dict,
             )
 
         opt_inputs = (

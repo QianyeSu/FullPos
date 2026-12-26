@@ -10,7 +10,7 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::error_to_py;
 use crate::ffi::{extract_mapping_items, extract_opt_f64, unknown_key_err};
 
-const FIELD_NAMES: [&str; 17] = [
+const FIELD_NAMES: [&str; 19] = [
     "rd",
     "rv",
     "retv",
@@ -28,9 +28,11 @@ const FIELD_NAMES: [&str; 17] = [
     "r3ies",
     "r4ies",
     "rtice_offset",
+    "bolton_lcl_t_offset",
+    "bolton_lcl_denom",
 ];
 
-fn field_pairs(c: &RustThermodynamicConstants) -> [(&'static str, f64); 17] {
+fn field_pairs(c: &RustThermodynamicConstants) -> [(&'static str, f64); 19] {
     [
         ("rd", c.rd),
         ("rv", c.rv),
@@ -49,6 +51,8 @@ fn field_pairs(c: &RustThermodynamicConstants) -> [(&'static str, f64); 17] {
         ("r3ies", c.r3ies),
         ("r4ies", c.r4ies),
         ("rtice_offset", c.rtice_offset),
+        ("bolton_lcl_t_offset", c.bolton_lcl_t_offset),
+        ("bolton_lcl_denom", c.bolton_lcl_denom),
     ]
 }
 
@@ -76,6 +80,8 @@ fn parse_mapping_to_rust(
     let mut r3ies = None;
     let mut r4ies = None;
     let mut rtice_offset = None;
+    let mut bolton_lcl_t_offset = None;
+    let mut bolton_lcl_denom = None;
 
     for (k, v) in items {
         let slot: (&'static str, &mut Option<f64>) = match k.as_str() {
@@ -98,6 +104,8 @@ fn parse_mapping_to_rust(
             "r3ies" => ("r3ies", &mut r3ies),
             "r4ies" => ("r4ies", &mut r4ies),
             "rtice_offset" => ("rtice_offset", &mut rtice_offset),
+            "bolton_lcl_t_offset" => ("bolton_lcl_t_offset", &mut bolton_lcl_t_offset),
+            "bolton_lcl_denom" => ("bolton_lcl_denom", &mut bolton_lcl_denom),
             _ => {
                 return Err(unknown_key_err("ThermodynamicConstants", &k, &FIELD_NAMES));
             }
@@ -110,7 +118,7 @@ fn parse_mapping_to_rust(
         *slot.1 = extract_opt_f64(Some(&v), slot.0)?;
     }
 
-    RustThermodynamicConstants::from_overrides_all(
+    RustThermodynamicConstants::from_overrides_extended(
         rd,
         rv,
         retv,
@@ -128,6 +136,8 @@ fn parse_mapping_to_rust(
         r3ies,
         r4ies,
         rtice_offset,
+        bolton_lcl_t_offset,
+        bolton_lcl_denom,
     )
     .map_err(error_to_py)
 }
@@ -188,7 +198,9 @@ impl ThermodynamicConstants {
         r4les=None,
         r3ies=None,
         r4ies=None,
-        rtice_offset=None
+        rtice_offset=None,
+        bolton_lcl_t_offset=None,
+        bolton_lcl_denom=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -209,8 +221,10 @@ impl ThermodynamicConstants {
         r3ies: Option<&Bound<'_, PyAny>>,
         r4ies: Option<&Bound<'_, PyAny>>,
         rtice_offset: Option<&Bound<'_, PyAny>>,
+        bolton_lcl_t_offset: Option<&Bound<'_, PyAny>>,
+        bolton_lcl_denom: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let inner = RustThermodynamicConstants::from_overrides_all(
+        let inner = RustThermodynamicConstants::from_overrides_extended(
             extract_opt_f64(rd, "rd")?,
             extract_opt_f64(rv, "rv")?,
             extract_opt_f64(retv, "retv")?,
@@ -228,6 +242,8 @@ impl ThermodynamicConstants {
             extract_opt_f64(r3ies, "r3ies")?,
             extract_opt_f64(r4ies, "r4ies")?,
             extract_opt_f64(rtice_offset, "rtice_offset")?,
+            extract_opt_f64(bolton_lcl_t_offset, "bolton_lcl_t_offset")?,
+            extract_opt_f64(bolton_lcl_denom, "bolton_lcl_denom")?,
         )
         .map_err(error_to_py)?;
         Ok(Self { inner })
@@ -328,6 +344,16 @@ impl ThermodynamicConstants {
     }
 
     #[getter]
+    fn bolton_lcl_t_offset(&self) -> f64 {
+        self.inner.bolton_lcl_t_offset
+    }
+
+    #[getter]
+    fn bolton_lcl_denom(&self) -> f64 {
+        self.inner.bolton_lcl_denom
+    }
+
+    #[getter]
     fn rkappa(&self) -> f64 {
         self.inner.rkappa()
     }
@@ -376,7 +402,9 @@ impl ThermodynamicConstants {
         r4les=None,
         r3ies=None,
         r4ies=None,
-        rtice_offset=None
+        rtice_offset=None,
+        bolton_lcl_t_offset=None,
+        bolton_lcl_denom=None
     ))]
     #[allow(clippy::too_many_arguments)]
     fn replace(
@@ -398,6 +426,8 @@ impl ThermodynamicConstants {
         r3ies: Option<&Bound<'_, PyAny>>,
         r4ies: Option<&Bound<'_, PyAny>>,
         rtice_offset: Option<&Bound<'_, PyAny>>,
+        bolton_lcl_t_offset: Option<&Bound<'_, PyAny>>,
+        bolton_lcl_denom: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let new_rd = extract_opt_f64(rd, "rd")?;
         let new_rv = extract_opt_f64(rv, "rv")?;
@@ -415,7 +445,7 @@ impl ThermodynamicConstants {
                 }
             }
         };
-        let inner = RustThermodynamicConstants::from_overrides_all(
+        let inner = RustThermodynamicConstants::from_overrides_extended(
             Some(final_rd),
             Some(final_rv),
             effective_retv,
@@ -439,6 +469,14 @@ impl ThermodynamicConstants {
             Some(extract_opt_f64(r3ies, "r3ies")?.unwrap_or(self.inner.r3ies)),
             Some(extract_opt_f64(r4ies, "r4ies")?.unwrap_or(self.inner.r4ies)),
             Some(extract_opt_f64(rtice_offset, "rtice_offset")?.unwrap_or(self.inner.rtice_offset)),
+            Some(
+                extract_opt_f64(bolton_lcl_t_offset, "bolton_lcl_t_offset")?
+                    .unwrap_or(self.inner.bolton_lcl_t_offset),
+            ),
+            Some(
+                extract_opt_f64(bolton_lcl_denom, "bolton_lcl_denom")?
+                    .unwrap_or(self.inner.bolton_lcl_denom),
+            ),
         )
         .map_err(error_to_py)?;
         Ok(Self { inner })

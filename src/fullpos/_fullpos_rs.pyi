@@ -29,6 +29,8 @@ class ThermodynamicConstants:
         r3ies: float | None = None,
         r4ies: float | None = None,
         rtice_offset: float | None = None,
+        bolton_lcl_t_offset: float | None = None,
+        bolton_lcl_denom: float | None = None,
     ) -> ThermodynamicConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, float]) -> ThermodynamicConstants: ...
@@ -67,6 +69,10 @@ class ThermodynamicConstants:
     @property
     def rtice_offset(self) -> float: ...
     @property
+    def bolton_lcl_t_offset(self) -> float: ...
+    @property
+    def bolton_lcl_denom(self) -> float: ...
+    @property
     def rkappa(self) -> float: ...
     @property
     def is_default(self) -> bool: ...
@@ -92,6 +98,8 @@ class ThermodynamicConstants:
         r3ies: float | None = None,
         r4ies: float | None = None,
         rtice_offset: float | None = None,
+        bolton_lcl_t_offset: float | None = None,
+        bolton_lcl_denom: float | None = None,
     ) -> ThermodynamicConstants: ...
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
@@ -3131,6 +3139,12 @@ class ConvectionConstants:
         cupdra_precip_frac: float | None = None,
         cupdra_buo_weight: float | None = None,
         cupdra_drag_weight: float | None = None,
+        cuascn_dnoprc: float | None = None,
+        cuascn_cldmax: float | None = None,
+        cuascn_cwifrac: float | None = None,
+        cuascn_cprc2: float | None = None,
+        cuascn_cwdrag: float | None = None,
+        rlptrc: float | None = None,
         rprcon: float | None = None,
         rmfcmin: float | None = None,
         rmfcfl: float | None = None,
@@ -3296,6 +3310,18 @@ class ConvectionConstants:
     def cupdra_buo_weight(self) -> float: ...
     @property
     def cupdra_drag_weight(self) -> float: ...
+    @property
+    def cuascn_dnoprc(self) -> float: ...
+    @property
+    def cuascn_cldmax(self) -> float: ...
+    @property
+    def cuascn_cwifrac(self) -> float: ...
+    @property
+    def cuascn_cprc2(self) -> float: ...
+    @property
+    def cuascn_cwdrag(self) -> float: ...
+    @property
+    def rlptrc(self) -> float: ...
     @property
     def rprcon(self) -> float: ...
     @property
@@ -4515,6 +4541,15 @@ class LiquidEffectiveRadiusConstants:
         land_fixed_re_um: float | None = None,
         spp_mu: float | None = None,
         spp_xmag: float | None = None,
+        martin_sea_c2: float | None = None,
+        martin_sea_c1: float | None = None,
+        martin_sea_c0: float | None = None,
+        martin_land_c2: float | None = None,
+        martin_land_c1: float | None = None,
+        martin_land_c0: float | None = None,
+        wood_drizzle_exp: float | None = None,
+        wood_drizzle_coeff: float | None = None,
+        cube_root_exp: float | None = None,
     ) -> LiquidEffectiveRadiusConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, float]) -> LiquidEffectiveRadiusConstants: ...
@@ -4555,6 +4590,24 @@ class LiquidEffectiveRadiusConstants:
     @property
     def spp_xmag(self) -> float: ...
     @property
+    def martin_sea_c2(self) -> float: ...
+    @property
+    def martin_sea_c1(self) -> float: ...
+    @property
+    def martin_sea_c0(self) -> float: ...
+    @property
+    def martin_land_c2(self) -> float: ...
+    @property
+    def martin_land_c1(self) -> float: ...
+    @property
+    def martin_land_c0(self) -> float: ...
+    @property
+    def wood_drizzle_exp(self) -> float: ...
+    @property
+    def wood_drizzle_coeff(self) -> float: ...
+    @property
+    def cube_root_exp(self) -> float: ...
+    @property
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
     def overrides(self) -> dict[str, float]: ...
@@ -4582,6 +4635,17 @@ class IceEffectiveRadiusConstants:
         min_cloud_frac: float | None = None,
         spp_mu: float | None = None,
         spp_xmag: float | None = None,
+        liou_ou_c0: float | None = None,
+        liou_ou_c1: float | None = None,
+        liou_ou_c2: float | None = None,
+        liou_ou_c3: float | None = None,
+        sun_rikus_a_coeff: float | None = None,
+        sun_rikus_a_exp: float | None = None,
+        sun_rikus_b_coeff: float | None = None,
+        sun_rikus_b_exp: float | None = None,
+        sun_rikus_t_offset_c0: float | None = None,
+        sun_rikus_t_slope: float | None = None,
+        sun_rikus_t_ref_k: float | None = None,
     ) -> IceEffectiveRadiusConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, float]) -> IceEffectiveRadiusConstants: ...
@@ -4615,6 +4679,28 @@ class IceEffectiveRadiusConstants:
     def spp_mu(self) -> float: ...
     @property
     def spp_xmag(self) -> float: ...
+    @property
+    def liou_ou_c0(self) -> float: ...
+    @property
+    def liou_ou_c1(self) -> float: ...
+    @property
+    def liou_ou_c2(self) -> float: ...
+    @property
+    def liou_ou_c3(self) -> float: ...
+    @property
+    def sun_rikus_a_coeff(self) -> float: ...
+    @property
+    def sun_rikus_a_exp(self) -> float: ...
+    @property
+    def sun_rikus_b_coeff(self) -> float: ...
+    @property
+    def sun_rikus_b_exp(self) -> float: ...
+    @property
+    def sun_rikus_t_offset_c0(self) -> float: ...
+    @property
+    def sun_rikus_t_slope(self) -> float: ...
+    @property
+    def sun_rikus_t_ref_k(self) -> float: ...
     @property
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
@@ -4652,6 +4738,23 @@ class CdncActivationConstants:
         maermn_bc: float | None = None,
         maermn_om: float | None = None,
         optical_wavelength_nm: float | None = None,
+        liou_ou_c0: float | None = None,
+        liou_ou_c1: float | None = None,
+        liou_ou_c2: float | None = None,
+        liou_ou_c3: float | None = None,
+        menon_ccn_intercept: float | None = None,
+        warm_re_coeff: float | None = None,
+        ou_liou_d_offset: float | None = None,
+        ou_liou_d_slope: float | None = None,
+        ou_liou_d_shift: float | None = None,
+        ren_scrit_intercept: float | None = None,
+        ren_scrit_temp_scale: float | None = None,
+        ren_ncrit_coeff: float | None = None,
+        ren_ncrit_temp_exp: float | None = None,
+        ice_nucl_scale: float | None = None,
+        autoconv_sphere_prefactor: float | None = None,
+        cube_root_exp: float | None = None,
+        eps_mol_ratio: float | None = None,
     ) -> CdncActivationConstants: ...
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, float]) -> CdncActivationConstants: ...
@@ -4703,6 +4806,40 @@ class CdncActivationConstants:
     def maermn_om(self) -> float: ...
     @property
     def optical_wavelength_nm(self) -> float: ...
+    @property
+    def liou_ou_c0(self) -> float: ...
+    @property
+    def liou_ou_c1(self) -> float: ...
+    @property
+    def liou_ou_c2(self) -> float: ...
+    @property
+    def liou_ou_c3(self) -> float: ...
+    @property
+    def menon_ccn_intercept(self) -> float: ...
+    @property
+    def warm_re_coeff(self) -> float: ...
+    @property
+    def ou_liou_d_offset(self) -> float: ...
+    @property
+    def ou_liou_d_slope(self) -> float: ...
+    @property
+    def ou_liou_d_shift(self) -> float: ...
+    @property
+    def ren_scrit_intercept(self) -> float: ...
+    @property
+    def ren_scrit_temp_scale(self) -> float: ...
+    @property
+    def ren_ncrit_coeff(self) -> float: ...
+    @property
+    def ren_ncrit_temp_exp(self) -> float: ...
+    @property
+    def ice_nucl_scale(self) -> float: ...
+    @property
+    def autoconv_sphere_prefactor(self) -> float: ...
+    @property
+    def cube_root_exp(self) -> float: ...
+    @property
+    def eps_mol_ratio(self) -> float: ...
     @property
     def is_default(self) -> bool: ...
     def to_dict(self) -> dict[str, float]: ...
@@ -7429,6 +7566,7 @@ def pressure_ppt(
     ps: Any,
     levels: Any,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def pressure_ppuv(
     u: Any,
@@ -7465,6 +7603,7 @@ def column_pressure_ppt(
     ps: Any,
     targets: Any,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def column_pressure_ppuv(
     u: Any,
@@ -7490,6 +7629,7 @@ def hybrid_pressure_ppt(
     target_ak: Any,
     target_bk: Any,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def hybrid_pressure_ppuv(
     u: Any,
@@ -7517,6 +7657,7 @@ def temperature_pressures(
     ps: Any,
     levels: Any,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def height_above_orography_pressures(
     temperature: Any,
@@ -7527,6 +7668,7 @@ def height_above_orography_pressures(
     orography_geopotential: Any,
     levels: Any,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def height_above_sea_pressures(
     temperature: Any,
@@ -7537,6 +7679,7 @@ def height_above_sea_pressures(
     orography_geopotential: Any,
     levels: Any,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def potential_vorticity_pressures(
     pv: Any,
@@ -7576,6 +7719,7 @@ def pressure_ppgeop(
     specific_humidity: Any | None = None,
     return_height: bool = False,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def column_pressure_ppgeop(
     temperature: Any,
@@ -7587,6 +7731,7 @@ def column_pressure_ppgeop(
     specific_humidity: Any | None = None,
     return_height: bool = False,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_msl_pressure(
     ps: Any,
@@ -7596,6 +7741,7 @@ def diagnose_msl_pressure(
     bottom_level_pressure: Any | None = None,
     qnh: bool = False,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    extrap_config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_relative_humidity(
     temperature: Any,
@@ -7670,6 +7816,7 @@ def diagnose_wet_bulb_potential_temperature(
     lneige: bool = True,
     nbiter: int = 5,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
+    config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_cape_cin(
     temperature: Any,
@@ -7697,6 +7844,7 @@ def diagnose_cape_cin(
     klevst: int | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     bounds: dict[str, Any] | None = None,
+    ladae_rh_factor: float = 1.3,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def diagnose_srh(
     u: Any,
@@ -7717,6 +7865,7 @@ def diagnose_srh(
     storm_v: Any | None = None,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     storm_deviation: float = 7.5,
+    bunkers_config: Mapping[str, Any] | None = None,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def pressure_pp2dint(
     values: Any,
@@ -7870,6 +8019,7 @@ def diagnose_wind_gust(
     conv_precip_scale: float = 0.0,
     constants: ThermodynamicConstants | Mapping[str, float] | None = None,
     von_karman: float = 0.4,
+    config: Mapping[str, float] | None = None,
 ) -> NDArray[Any]: ...
 def diagnose_precipitation_type(
     temperature: Any,
@@ -8361,6 +8511,7 @@ class StreamingVerticalInterpAccumulator:
         extrapolate: bool = True,
         constants: Any = None,
         input_itemsize: int = 8,
+        extrap_config: Mapping[str, float] | None = None,
     ) -> StreamingVerticalInterpAccumulator: ...
     @property
     def ncol(self) -> int: ...
@@ -8512,6 +8663,7 @@ class StreamingWindGustAccumulator:
         conv_precip_scale: float = 0.0,
         constants: ThermodynamicConstants | Mapping[str, float] | None = None,
         von_karman: float = 0.4,
+        config: Mapping[str, float] | None = None,
     ) -> StreamingWindGustAccumulator: ...
     def update(
         self,
@@ -8562,6 +8714,7 @@ class StreamingCapeCinAccumulator:
         top_pressure_pa: float = 10000.0,
         constants: Any = None,
         input_itemsize: int = 8,
+        ladae_rh_factor: float = 1.3,
     ) -> StreamingCapeCinAccumulator: ...
     def update(
         self,

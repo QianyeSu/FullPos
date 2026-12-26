@@ -790,6 +790,140 @@ fn cuascn_and_cuccdia_exercise_deep_shallow_midlevel_and_radiation() {
     assert!(asc_rtbercu.w_mean.iter().all(|x| x.is_finite()));
     assert_ne!(asc_rtbercu.dmfup, asc.dmfup);
 
+    let asc_lin = diagnose_convective_ascent_batch_with_constants(
+        &env.t_enh,
+        &env.q_enh,
+        &t_c,
+        &q_c,
+        &q_sen_c,
+        &litot,
+        &g_c,
+        &gh_c,
+        &p_c,
+        &ph_c,
+        &vervel,
+        &base.t_u,
+        &base.q_u,
+        &base.l_u,
+        &base.klab,
+        &base.w_ubase,
+        &mfub,
+        &ldcum_in,
+        &ktype_in,
+        &base.kcbot,
+        &base.kdpl,
+        900.0,
+        false,
+        true,
+        None,
+        nlev,
+        ncol,
+        None,
+        None,
+    )
+    .unwrap();
+
+    for (ldphylin, cc_ov) in [
+        (
+            false,
+            ConvectionConstants {
+                cuascn_dnoprc: 6.0e-4,
+                ..ConvectionConstants::default()
+            },
+        ),
+        (
+            false,
+            ConvectionConstants {
+                cuascn_cldmax: 1.0e-4,
+                ..ConvectionConstants::default()
+            },
+        ),
+        (
+            false,
+            ConvectionConstants {
+                cuascn_cwifrac: 0.25,
+                ..ConvectionConstants::default()
+            },
+        ),
+        (
+            false,
+            ConvectionConstants {
+                cuascn_cprc2: 0.85,
+                ..ConvectionConstants::default()
+            },
+        ),
+        (
+            false,
+            ConvectionConstants {
+                cuascn_cwdrag: 2.0,
+                ..ConvectionConstants::default()
+            },
+        ),
+        (
+            true,
+            ConvectionConstants {
+                rlptrc: 260.0,
+                ..ConvectionConstants::default()
+            },
+        ),
+    ] {
+        assert!(cc_ov.validate().is_ok());
+        let asc_ov = diagnose_convective_ascent_batch_with_constants(
+            &env.t_enh,
+            &env.q_enh,
+            &t_c,
+            &q_c,
+            &q_sen_c,
+            &litot,
+            &g_c,
+            &gh_c,
+            &p_c,
+            &ph_c,
+            &vervel,
+            &base.t_u,
+            &base.q_u,
+            &base.l_u,
+            &base.klab,
+            &base.w_ubase,
+            &mfub,
+            &ldcum_in,
+            &ktype_in,
+            &base.kcbot,
+            &base.kdpl,
+            900.0,
+            false,
+            ldphylin,
+            None,
+            nlev,
+            ncol,
+            None,
+            Some(&cc_ov),
+        )
+        .unwrap();
+        let ref_asc = if ldphylin { &asc_lin } else { &asc };
+        let changed = asc_ov
+            .t_u
+            .iter()
+            .zip(ref_asc.t_u.iter())
+            .any(|(a, b)| (a - b).abs() > 1e-9)
+            || asc_ov
+                .l_u
+                .iter()
+                .zip(ref_asc.l_u.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-12)
+            || asc_ov
+                .w_mean
+                .iter()
+                .zip(ref_asc.w_mean.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-9)
+            || asc_ov
+                .l_rain
+                .iter()
+                .zip(ref_asc.l_rain.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-12);
+        assert!(changed, "override {cc_ov:?} produced no change in cuascn");
+    }
+
     let rain = [2.0e-4, 0.0, 5.0e-5];
     let ccd_direct = diagnose_convective_cloud_diag_batch(
         &asc.q_u, &asc.l_u, &asc.mfu, &rain, &asc.kcbot, &asc.kctop, &asc.ldcum, None, None, None,

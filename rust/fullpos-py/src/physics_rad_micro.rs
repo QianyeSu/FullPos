@@ -63,7 +63,16 @@ define_py_constants!(
         sea_fixed_re_um,
         land_fixed_re_um,
         spp_mu,
-        spp_xmag
+        spp_xmag,
+        martin_sea_c2,
+        martin_sea_c1,
+        martin_sea_c0,
+        martin_land_c2,
+        martin_land_c1,
+        martin_land_c0,
+        wood_drizzle_exp,
+        wood_drizzle_coeff,
+        cube_root_exp
     ]
 );
 
@@ -88,7 +97,18 @@ define_py_constants!(
         max_diameter_um,
         min_cloud_frac,
         spp_mu,
-        spp_xmag
+        spp_xmag,
+        liou_ou_c0,
+        liou_ou_c1,
+        liou_ou_c2,
+        liou_ou_c3,
+        sun_rikus_a_coeff,
+        sun_rikus_a_exp,
+        sun_rikus_b_coeff,
+        sun_rikus_b_exp,
+        sun_rikus_t_offset_c0,
+        sun_rikus_t_slope,
+        sun_rikus_t_ref_k
     ]
 );
 
@@ -122,7 +142,24 @@ define_py_constants!(
         maermn_dd,
         maermn_bc,
         maermn_om,
-        optical_wavelength_nm
+        optical_wavelength_nm,
+        liou_ou_c0,
+        liou_ou_c1,
+        liou_ou_c2,
+        liou_ou_c3,
+        menon_ccn_intercept,
+        warm_re_coeff,
+        ou_liou_d_offset,
+        ou_liou_d_slope,
+        ou_liou_d_shift,
+        ren_scrit_intercept,
+        ren_scrit_temp_scale,
+        ren_ncrit_coeff,
+        ren_ncrit_temp_exp,
+        ice_nucl_scale,
+        autoconv_sphere_prefactor,
+        cube_root_exp,
+        eps_mol_ratio
     ]
 );
 

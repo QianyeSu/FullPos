@@ -11,9 +11,9 @@
 //!   so default runs compile to compile-time `YOMCST` constants with zero branching or register pressure.
 
 use crate::constants::{
-    ES_TRIPLE_POINT, R3IES, R3LES, R4IES, R4LES, RALPD, RALPW, RBETD, RBETW, RCPD, RCPV, RCS, RCW,
-    RD, RESTT, RETV, RG, RGAMD, RGAMW, RKAPPA, RLMLT, RLSTT, RLVTT, RPSUR, RTICE_OFFSET, RTT, RV,
-    TOPPRES,
+    BOLTON_LCL_DENOM, BOLTON_LCL_T_OFFSET, ES_TRIPLE_POINT, R3IES, R3LES, R4IES, R4LES, RALPD,
+    RALPW, RBETD, RBETW, RCPD, RCPV, RCS, RCW, RD, RESTT, RETV, RG, RGAMD, RGAMW, RKAPPA, RLMLT,
+    RLSTT, RLVTT, RPSUR, RTICE_OFFSET, RTT, RV, TOPPRES,
 };
 use crate::runtime_config;
 use crate::{FullposError, Result};
@@ -57,6 +57,10 @@ pub struct ThermodynamicConstants {
     pub r4ies: f64,
     /// Mixed-phase cloud ice threshold offset below `T_ref` \[K\] (`YOETHF::RTWAT - YOETHF::RTICE = 23.0`).
     pub rtice_offset: f64,
+    /// Bolton (1980) LCL temperature offset \[K\] (`56.0`).
+    pub bolton_lcl_t_offset: f64,
+    /// Bolton (1980) LCL logarithmic denominator \[K\] (`800.0`).
+    pub bolton_lcl_denom: f64,
 }
 
 impl Default for ThermodynamicConstants {
@@ -80,6 +84,8 @@ impl Default for ThermodynamicConstants {
             r3ies: R3IES,
             r4ies: R4IES,
             rtice_offset: RTICE_OFFSET,
+            bolton_lcl_t_offset: BOLTON_LCL_T_OFFSET,
+            bolton_lcl_denom: BOLTON_LCL_DENOM,
         }
     }
 }
@@ -165,6 +171,53 @@ impl ThermodynamicConstants {
         r4ies: Option<f64>,
         rtice_offset: Option<f64>,
     ) -> Result<Self> {
+        Self::from_overrides_extended(
+            rd,
+            rv,
+            retv,
+            g,
+            cp_dry,
+            cp_vapor,
+            c_liquid,
+            lv,
+            t_ref,
+            top_pressure,
+            standard_surface_pressure,
+            es_triple_point,
+            r3les,
+            r4les,
+            r3ies,
+            r4ies,
+            rtice_offset,
+            None,
+            None,
+        )
+    }
+
+    /// Construct a validated `ThermodynamicConstants` from all optional field overrides
+    /// including Bolton (1980) LCL parameters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_overrides_extended(
+        rd: Option<f64>,
+        rv: Option<f64>,
+        retv: Option<f64>,
+        g: Option<f64>,
+        cp_dry: Option<f64>,
+        cp_vapor: Option<f64>,
+        c_liquid: Option<f64>,
+        lv: Option<f64>,
+        t_ref: Option<f64>,
+        top_pressure: Option<f64>,
+        standard_surface_pressure: Option<f64>,
+        es_triple_point: Option<f64>,
+        r3les: Option<f64>,
+        r4les: Option<f64>,
+        r3ies: Option<f64>,
+        r4ies: Option<f64>,
+        rtice_offset: Option<f64>,
+        bolton_lcl_t_offset: Option<f64>,
+        bolton_lcl_denom: Option<f64>,
+    ) -> Result<Self> {
         let rd_val = rd.unwrap_or(RD);
         let rv_val = rv.unwrap_or(RV);
         let retv_val = match retv {
@@ -201,9 +254,19 @@ impl ThermodynamicConstants {
             r3ies: r3ies.unwrap_or(R3IES),
             r4ies: r4ies.unwrap_or(R4IES),
             rtice_offset: rtice_offset.unwrap_or(RTICE_OFFSET),
+            bolton_lcl_t_offset: bolton_lcl_t_offset.unwrap_or(BOLTON_LCL_T_OFFSET),
+            bolton_lcl_denom: bolton_lcl_denom.unwrap_or(BOLTON_LCL_DENOM),
         };
         out.validate()?;
         Ok(out)
+    }
+
+    /// Return a validated copy with Bolton (1980) LCL parameters overridden.
+    pub fn with_bolton_lcl(mut self, t_offset: f64, denom: f64) -> Result<Self> {
+        self.bolton_lcl_t_offset = t_offset;
+        self.bolton_lcl_denom = denom;
+        self.validate()?;
+        Ok(self)
     }
 
     /// Return a validated copy with `top_pressure` overridden.
@@ -244,12 +307,22 @@ impl ThermodynamicConstants {
             ("r3les", self.r3les),
             ("r3ies", self.r3ies),
             ("rtice_offset", self.rtice_offset),
+            ("bolton_lcl_denom", self.bolton_lcl_denom),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "ThermodynamicConstants.{name} must be finite and positive, got {val}"
                 )));
             }
+        }
+        if !self.bolton_lcl_t_offset.is_finite()
+            || self.bolton_lcl_t_offset <= 0.0
+            || self.bolton_lcl_t_offset >= self.t_ref
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "ThermodynamicConstants.bolton_lcl_t_offset must be finite and in (0, t_ref={}), got {}",
+                self.t_ref, self.bolton_lcl_t_offset
+            )));
         }
         for (name, val) in [("r4les", self.r4les), ("r4ies", self.r4ies)] {
             if !val.is_finite() {
@@ -293,6 +366,8 @@ impl ThermodynamicConstants {
             && self.r3ies == R3IES
             && self.r4ies == R4IES
             && self.rtice_offset == RTICE_OFFSET
+            && self.bolton_lcl_t_offset == BOLTON_LCL_T_OFFSET
+            && self.bolton_lcl_denom == BOLTON_LCL_DENOM
     }
 
     /// Resolve effective top pressure threshold (`self.top_pressure` if explicitly overridden,
@@ -384,6 +459,8 @@ pub trait ThermoConstSource: Copy + Sync {
     fn r4ies(self) -> f64;
     fn rtice_offset(self) -> f64;
     fn inv_rtice_span(self) -> f64;
+    fn bolton_lcl_t_offset(self) -> f64;
+    fn bolton_lcl_denom(self) -> f64;
 
     fn rkappa(self) -> f64;
     fn r2es(self) -> f64;
@@ -525,6 +602,14 @@ impl ThermoConstSource for DefaultThermo {
     #[inline(always)]
     fn inv_rtice_span(self) -> f64 {
         1.0 / RTICE_OFFSET
+    }
+    #[inline(always)]
+    fn bolton_lcl_t_offset(self) -> f64 {
+        BOLTON_LCL_T_OFFSET
+    }
+    #[inline(always)]
+    fn bolton_lcl_denom(self) -> f64 {
+        BOLTON_LCL_DENOM
     }
     #[inline(always)]
     fn rkappa(self) -> f64 {
@@ -707,6 +792,14 @@ impl ThermoConstSource for CustomThermo {
         self.inv_rtice_span
     }
     #[inline(always)]
+    fn bolton_lcl_t_offset(self) -> f64 {
+        self.c.bolton_lcl_t_offset
+    }
+    #[inline(always)]
+    fn bolton_lcl_denom(self) -> f64 {
+        self.c.bolton_lcl_denom
+    }
+    #[inline(always)]
     fn rkappa(self) -> f64 {
         self.rkappa
     }
@@ -846,8 +939,25 @@ mod tests {
                 r4ies: RTT - 0.5,
                 ..def
             },
+            ThermodynamicConstants {
+                bolton_lcl_t_offset: 0.0,
+                ..def
+            },
+            ThermodynamicConstants {
+                bolton_lcl_t_offset: RTT,
+                ..def
+            },
+            ThermodynamicConstants {
+                bolton_lcl_denom: -10.0,
+                ..def
+            },
         ] {
             assert!(bad.validate().is_err());
         }
+
+        let bolton = def.with_bolton_lcl(58.0, 820.0).unwrap();
+        assert!(!bolton.is_default());
+        assert_eq!(bolton.bolton_lcl_t_offset, 58.0);
+        assert_eq!(bolton.bolton_lcl_denom, 820.0);
     }
 }

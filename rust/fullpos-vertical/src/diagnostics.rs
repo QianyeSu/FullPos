@@ -2636,6 +2636,62 @@ fn convert_vertical_velocity_unified_impl(
 // 4. `PPTHPW` (`pp_obs/ppthpw.F90`, CY49R1) — Wet-Bulb Potential Temperature `theta_w`
 // ===========================================================================
 
+/// Numerical and physical guard configuration for OpenIFS `PPTHPW` wet-bulb potential temperature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PpThpwConfig {
+    /// Minimum pressure clamp `ZEPSP` \[Pa\] (default `10.0`).
+    pub zepsp: f64,
+    /// Minimum relative-humidity fraction `ZEPSRH` \[1\] (`qv >= zepsrh * qsat`, default `0.001`).
+    pub zepsrh: f64,
+    /// Minimum input temperature clamp `ZTMIN` \[K\] (default `155.0`).
+    pub ztmin: f64,
+    /// Maximum input temperature clamp `ZTMAX` \[K\] (default `355.0`).
+    pub ztmax: f64,
+}
+
+impl Default for PpThpwConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            zepsp: 10.0,
+            zepsrh: 0.001,
+            ztmin: 155.0,
+            ztmax: 355.0,
+        }
+    }
+}
+
+impl PpThpwConfig {
+    /// Validate `PPTHPW` numerical guard bounds.
+    pub fn validate(&self) -> Result<()> {
+        if !self.zepsp.is_finite() || self.zepsp <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "PpThpwConfig::zepsp must be positive and finite, got {}",
+                self.zepsp
+            )));
+        }
+        if !self.zepsrh.is_finite() || self.zepsrh < 0.0 || self.zepsrh > 1.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "PpThpwConfig::zepsrh must be finite and in [0, 1], got {}",
+                self.zepsrh
+            )));
+        }
+        if !self.ztmin.is_finite() || self.ztmin <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "PpThpwConfig::ztmin must be positive and finite, got {}",
+                self.ztmin
+            )));
+        }
+        if !self.ztmax.is_finite() || self.ztmax <= self.ztmin {
+            return Err(FullposError::InvalidArgument(format!(
+                "PpThpwConfig::ztmax ({}) must be finite and > ztmin ({})",
+                self.ztmax, self.ztmin
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Batch-invariant thermodynamic constants hoisted out of per-point `PPTHPW` loops.
 #[derive(Debug, Clone, Copy)]
 struct PpThpwConsts {
@@ -2650,11 +2706,12 @@ struct PpThpwConsts {
     zkdi: f64,
     zcplntt: f64,
     ln_rtt: f64,
+    cfg: PpThpwConfig,
 }
 
 impl PpThpwConsts {
     #[inline]
-    fn from_thermo(thermo: &CustomThermo) -> Self {
+    fn from_thermo(thermo: &CustomThermo, cfg: PpThpwConfig) -> Self {
         let rd = thermo.rd();
         let rv = thermo.rv();
         let t_ref = thermo.t_ref();
@@ -2686,6 +2743,7 @@ impl PpThpwConsts {
             zkdi,
             zcplntt,
             ln_rtt,
+            cfg,
         }
     }
 }
@@ -2708,10 +2766,10 @@ fn ppthpw_point_with_consts(
     if p.is_nan() || t.is_nan() || qv.is_nan() || ql.is_nan() || qi.is_nan() {
         return f64::NAN;
     }
-    let zepsp = 10.0;
-    let zepsrh = 0.001;
-    let ztmin = 155.0;
-    let ztmax = 355.0;
+    let zepsp = c.cfg.zepsp;
+    let zepsrh = c.cfg.zepsrh;
+    let ztmin = c.cfg.ztmin;
+    let ztmax = c.cfg.ztmax;
 
     // II - Saturation temperature of equal reversible moist entropy (ppthpw.F90:256-303)
     let mut zdelta = if lneige {
@@ -2839,7 +2897,7 @@ fn ppthpw_point_with_consts(
 #[inline]
 pub fn ppthpw_point(p: f64, t: f64, qv: f64, ql: f64, qi: f64, lneige: bool, nbiter: usize) -> f64 {
     let thermo = default_custom_thermo();
-    let c = PpThpwConsts::from_thermo(&thermo);
+    let c = PpThpwConsts::from_thermo(&thermo, PpThpwConfig::default());
     ppthpw_point_with_consts(p, t, qv, ql, qi, lneige, nbiter, &c, &thermo)
 }
 
@@ -2856,8 +2914,37 @@ pub fn ppthpw_point_with_constants(
     nbiter: usize,
     constants: &ThermodynamicConstants,
 ) -> Result<f64> {
-    let tc = constants.into_custom()?;
-    let c = PpThpwConsts::from_thermo(&tc);
+    ppthpw_point_with_config(
+        p,
+        t,
+        qv,
+        ql,
+        qi,
+        lneige,
+        nbiter,
+        &PpThpwConfig::default(),
+        Some(constants),
+    )
+}
+
+/// Single-point OpenIFS CY49R1 `PPTHPW` with explicit [`PpThpwConfig`] and optional
+/// [`ThermodynamicConstants`].
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn ppthpw_point_with_config(
+    p: f64,
+    t: f64,
+    qv: f64,
+    ql: f64,
+    qi: f64,
+    lneige: bool,
+    nbiter: usize,
+    config: &PpThpwConfig,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<f64> {
+    config.validate()?;
+    let tc = resolve_custom_thermo(constants)?;
+    let c = PpThpwConsts::from_thermo(&tc, *config);
     Ok(ppthpw_point_with_consts(
         p, t, qv, ql, qi, lneige, nbiter, &c, &tc,
     ))
@@ -2877,21 +2964,20 @@ pub fn ppthpw<T: FullposFloat>(
     lneige: bool,
     nbiter: usize,
 ) -> Result<Vec<T>> {
-    let thermo = default_custom_thermo();
-    ppthpw_unified_impl(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(qv),
-        ql.map(FloatSliceIn::from_slice),
-        qi.map(FloatSliceIn::from_slice),
-        PressureCoordMode::from_flag(pressure, pressure_is_1d),
+    ppthpw_with_config(
+        temperature,
+        qv,
+        ql,
+        qi,
+        pressure,
         ncol,
         nlev,
+        pressure_is_1d,
         lneige,
         nbiter,
-        &thermo,
-        is_f32_type::<T>(),
+        &PpThpwConfig::default(),
+        None,
     )
-    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `PPTHPW` with custom [`ThermodynamicConstants`].
@@ -2909,7 +2995,41 @@ pub fn ppthpw_with_constants<T: FullposFloat>(
     nbiter: usize,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    let thermo = constants.into_custom()?;
+    ppthpw_with_config(
+        temperature,
+        qv,
+        ql,
+        qi,
+        pressure,
+        ncol,
+        nlev,
+        pressure_is_1d,
+        lneige,
+        nbiter,
+        &PpThpwConfig::default(),
+        Some(constants),
+    )
+}
+
+/// Batched OpenIFS CY49R1 `PPTHPW` with explicit [`PpThpwConfig`] and optional
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn ppthpw_with_config<T: FullposFloat>(
+    temperature: &[T],
+    qv: &[T],
+    ql: Option<&[T]>,
+    qi: Option<&[T]>,
+    pressure: &[f64],
+    ncol: usize,
+    nlev: usize,
+    pressure_is_1d: bool,
+    lneige: bool,
+    nbiter: usize,
+    config: &PpThpwConfig,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<Vec<T>> {
+    config.validate()?;
+    let thermo = resolve_custom_thermo(constants)?;
     ppthpw_unified_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(qv),
@@ -2920,6 +3040,7 @@ pub fn ppthpw_with_constants<T: FullposFloat>(
         nlev,
         lneige,
         nbiter,
+        config,
         &thermo,
         is_f32_type::<T>(),
     )
@@ -2942,21 +3063,21 @@ pub fn ppthpw_hybrid<T: FullposFloat>(
     lneige: bool,
     nbiter: usize,
 ) -> Result<Vec<T>> {
-    let thermo = default_custom_thermo();
-    ppthpw_unified_impl(
-        FloatSliceIn::from_slice(temperature),
-        FloatSliceIn::from_slice(qv),
-        ql.map(FloatSliceIn::from_slice),
-        qi.map(FloatSliceIn::from_slice),
-        PressureCoordMode::Hybrid { ak, bk, ps },
+    ppthpw_hybrid_with_config(
+        temperature,
+        qv,
+        ql,
+        qi,
         ncol,
         nlev,
+        ak,
+        bk,
+        ps,
         lneige,
         nbiter,
-        &thermo,
-        is_f32_type::<T>(),
+        &PpThpwConfig::default(),
+        None,
     )
-    .and_then(FloatVecOut::into_vec)
 }
 
 /// Batched OpenIFS CY49R1 `PPTHPW` on hybrid levels with custom [`ThermodynamicConstants`].
@@ -2975,7 +3096,43 @@ pub fn ppthpw_hybrid_with_constants<T: FullposFloat>(
     nbiter: usize,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    let thermo = constants.into_custom()?;
+    ppthpw_hybrid_with_config(
+        temperature,
+        qv,
+        ql,
+        qi,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        lneige,
+        nbiter,
+        &PpThpwConfig::default(),
+        Some(constants),
+    )
+}
+
+/// Batched OpenIFS CY49R1 `PPTHPW` on hybrid levels with explicit [`PpThpwConfig`] and optional
+/// [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn ppthpw_hybrid_with_config<T: FullposFloat>(
+    temperature: &[T],
+    qv: &[T],
+    ql: Option<&[T]>,
+    qi: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    lneige: bool,
+    nbiter: usize,
+    config: &PpThpwConfig,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<Vec<T>> {
+    config.validate()?;
+    let thermo = resolve_custom_thermo(constants)?;
     ppthpw_unified_impl(
         FloatSliceIn::from_slice(temperature),
         FloatSliceIn::from_slice(qv),
@@ -2986,6 +3143,7 @@ pub fn ppthpw_hybrid_with_constants<T: FullposFloat>(
         nlev,
         lneige,
         nbiter,
+        config,
         &thermo,
         is_f32_type::<T>(),
     )
@@ -3081,6 +3239,7 @@ fn ppthpw_unified_impl(
     nlev: usize,
     lneige: bool,
     nbiter: usize,
+    config: &PpThpwConfig,
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<FloatVecOut> {
@@ -3119,7 +3278,7 @@ fn ppthpw_unified_impl(
     }
     validate_pressure_mode_dims(p_mode, ncol, nlev, caller, false)?;
 
-    let consts = PpThpwConsts::from_thermo(thermo);
+    let consts = PpThpwConsts::from_thermo(thermo, *config);
     let mut out = FloatVecOut::zeroed(total, is_f32);
     let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
     dispatch_out_tiles(
@@ -3153,7 +3312,7 @@ fn ppthpw_unified_impl(
 // ===========================================================================
 
 /// Configuration controlling OpenIFS CY49R1 `FPCICA` / `FPCINCAPE` parcel ascent.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapeConfig {
     /// OpenIFS `KCAPETYPE`:
     /// - `1`: lowest model level (surface-based SBCAPE)
@@ -3179,6 +3338,8 @@ pub struct CapeConfig {
     pub ncapepsd: Option<usize>,
     /// Tiedtke–Bechtold humidity-dependent entrainment (`LADAE`, default `false`).
     pub ladae: bool,
+    /// Humidity-dependent entrainment factor `(ladae_rh_factor - RH)` in `LADAE` (default `1.3`).
+    pub ladae_rh_factor: f64,
     /// Minimum CAPE [J kg-1] threshold (`GCAPEMIN`) below which CIN takes `gmiscinv` (default `1.0`).
     pub gcapemin: f64,
     /// Upper clamp `GCINMAX` (<= 0) for valid CIN [J kg-1] (default `0.0`).
@@ -3201,6 +3362,7 @@ impl Default for CapeConfig {
             gcapepsd: 0.65,
             ncapepsd: None,
             ladae: false,
+            ladae_rh_factor: 1.3,
             gcapemin: 1.0,
             gcinmax: 0.0,
             gmiscinv: 0.0,
@@ -4095,7 +4257,10 @@ fn fpcincape_col_entraining(
         let inv_p_prev = scratch.inv_prp[k - 1];
         let zentra = if cfg.ladae {
             let q_ratio = (scratch.zqsenv[k] / st.zqscl).min(1.0);
-            (1.0 - scratch.zbin[k]) * cfg.pentra * (1.3 - scratch.rh_env[k]) * q_ratio.powi(3)
+            (1.0 - scratch.zbin[k])
+                * cfg.pentra
+                * (cfg.ladae_rh_factor - scratch.rh_env[k])
+                * q_ratio.powi(3)
         } else {
             (1.0 - scratch.zbin[k]) * cfg.pentra
         };
@@ -5077,6 +5242,12 @@ pub(crate) fn validate_cape_config(cfg: &CapeConfig, nlev: usize) -> Result<()> 
             cfg.gcinmax
         )));
     }
+    if !cfg.ladae_rh_factor.is_finite() || cfg.ladae_rh_factor < 1.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "ladae_rh_factor must be finite and >= 1.0, got {}",
+            cfg.ladae_rh_factor
+        )));
+    }
     if cfg.gmiscinv.is_infinite() {
         return Err(FullposError::InvalidArgument(format!(
             "gmiscinv must not be infinite, got {}",
@@ -6042,6 +6213,97 @@ pub fn fpcica_hybrid_with_config_and_bounds<T: FullposFloat>(
 // 6. `FPSTRMM` & `FPSRH` (`fullpos/fpstrmm.F90`, `fullpos/fpsrh.F90`) + Bunkers
 // ===========================================================================
 
+/// Validated configuration for Bunkers et al. (2000) supercell storm motion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BunkersConfig {
+    /// Bottom height AGL of mean wind layer \[m\] (default `0.0`).
+    pub mean_bottom_m: f64,
+    /// Top height AGL of mean wind layer \[m\] (default `6000.0`).
+    pub mean_top_m: f64,
+    /// Bottom height AGL of lower shear wind layer \[m\] (default `0.0`).
+    pub low_bottom_m: f64,
+    /// Top height AGL of lower shear wind layer \[m\] (default `500.0`).
+    pub low_top_m: f64,
+    /// Bottom height AGL of upper shear wind layer \[m\] (default `5500.0`).
+    pub high_bottom_m: f64,
+    /// Top height AGL of upper shear wind layer \[m\] (default `6000.0`).
+    pub high_top_m: f64,
+    /// Midpoint quadrature samples for the mean wind layer (default `24`).
+    pub mean_npts: usize,
+    /// Midpoint quadrature samples for each shear boundary layer (default `4`).
+    pub shear_npts: usize,
+    /// Orthogonal Bunkers deviation magnitude [m s-1] (default `7.5`).
+    pub storm_deviation: f64,
+}
+
+impl Default for BunkersConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            mean_bottom_m: 0.0,
+            mean_top_m: 6000.0,
+            low_bottom_m: 0.0,
+            low_top_m: 500.0,
+            high_bottom_m: 5500.0,
+            high_top_m: 6000.0,
+            mean_npts: 24,
+            shear_npts: 4,
+            storm_deviation: 7.5,
+        }
+    }
+}
+
+impl BunkersConfig {
+    /// Validate Bunkers layer bounds, quadrature counts, and deviation speed.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("mean_bottom_m", self.mean_bottom_m),
+            ("low_bottom_m", self.low_bottom_m),
+            ("high_bottom_m", self.high_bottom_m),
+            ("storm_deviation", self.storm_deviation),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "BunkersConfig.{name} must be finite and non-negative, got {val}"
+                )));
+            }
+        }
+        for (lo_name, lo, hi_name, hi) in [
+            (
+                "mean_bottom_m",
+                self.mean_bottom_m,
+                "mean_top_m",
+                self.mean_top_m,
+            ),
+            (
+                "low_bottom_m",
+                self.low_bottom_m,
+                "low_top_m",
+                self.low_top_m,
+            ),
+            (
+                "high_bottom_m",
+                self.high_bottom_m,
+                "high_top_m",
+                self.high_top_m,
+            ),
+        ] {
+            if !hi.is_finite() || hi <= lo {
+                return Err(FullposError::InvalidArgument(format!(
+                    "BunkersConfig.{hi_name} ({hi}) must be finite and > {lo_name} ({lo})"
+                )));
+            }
+        }
+        if self.mean_npts == 0 || self.shear_npts == 0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "BunkersConfig quadrature counts must be >= 1, got mean_npts={}, shear_npts={}",
+                self.mean_npts, self.shear_npts
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Storm motion selection for Storm-Relative Helicity (`FPSRH`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StormMotionMode {
@@ -6253,7 +6515,7 @@ fn bunkers_storm_motion_col_with_tc(
     orog: f64,
     geop_full: &[f64],
     right: bool,
-    d_deviation: f64,
+    bunkers: &BunkersConfig,
     thermo: &CustomThermo,
 ) -> (f64, f64) {
     let nlev = u.len();
@@ -6306,9 +6568,14 @@ fn bunkers_storm_motion_col_with_tc(
         (su / (npts as f64), sv / (npts as f64))
     };
 
-    let (u_mean, v_mean) = mean_wind_layer(0.0, 6000.0, 24);
-    let (u_lo, v_lo) = mean_wind_layer(0.0, 500.0, 4);
-    let (u_hi, v_hi) = mean_wind_layer(5500.0, 6000.0, 4);
+    let (u_mean, v_mean) =
+        mean_wind_layer(bunkers.mean_bottom_m, bunkers.mean_top_m, bunkers.mean_npts);
+    let (u_lo, v_lo) = mean_wind_layer(bunkers.low_bottom_m, bunkers.low_top_m, bunkers.shear_npts);
+    let (u_hi, v_hi) = mean_wind_layer(
+        bunkers.high_bottom_m,
+        bunkers.high_top_m,
+        bunkers.shear_npts,
+    );
     let du = u_hi - u_lo;
     let dv = v_hi - v_lo;
     let shear_mag = (du * du + dv * dv).sqrt();
@@ -6318,8 +6585,8 @@ fn bunkers_storm_motion_col_with_tc(
     // Right of shear vector (du, dv) is (dv, -du); left is (-dv, du)
     let sign = if right { 1.0 } else { -1.0 };
     (
-        u_mean + sign * d_deviation * (dv / shear_mag),
-        v_mean - sign * d_deviation * (du / shear_mag),
+        u_mean + sign * bunkers.storm_deviation * (dv / shear_mag),
+        v_mean - sign * bunkers.storm_deviation * (du / shear_mag),
     )
 }
 
@@ -6772,6 +7039,51 @@ pub fn diagnose_srh_hybrid_with_options<T: FullposFloat>(
     constants: Option<&ThermodynamicConstants>,
     storm_deviation: f64,
 ) -> Result<SrhResult<T>> {
+    let bunkers = BunkersConfig {
+        storm_deviation,
+        ..BunkersConfig::default()
+    };
+    diagnose_srh_hybrid_with_bunkers(
+        u,
+        v,
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        orog,
+        top_height_m,
+        mode,
+        explicit_storm_u,
+        explicit_storm_v,
+        constants,
+        &bunkers,
+    )
+}
+
+/// Integrated SRH diagnosis on hybrid levels with optional [`ThermodynamicConstants`]
+/// and explicit [`BunkersConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_srh_hybrid_with_bunkers<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orog: &[f64],
+    top_height_m: f64,
+    mode: StormMotionMode,
+    explicit_storm_u: Option<&[f64]>,
+    explicit_storm_v: Option<&[f64]>,
+    constants: Option<&ThermodynamicConstants>,
+    bunkers: &BunkersConfig,
+) -> Result<SrhResult<T>> {
     let thermo = resolve_custom_thermo(constants)?;
     let erased = diagnose_srh_hybrid_impl(
         FloatSliceIn::from_slice(u),
@@ -6788,7 +7100,7 @@ pub fn diagnose_srh_hybrid_with_options<T: FullposFloat>(
         mode,
         explicit_storm_u,
         explicit_storm_v,
-        storm_deviation,
+        bunkers,
         &thermo,
         is_f32_type::<T>(),
     )?;
@@ -6815,7 +7127,7 @@ struct SrhHybridCtx<'a> {
     mode: StormMotionMode,
     explicit_storm_u: Option<&'a [f64]>,
     explicit_storm_v: Option<&'a [f64]>,
-    storm_deviation: f64,
+    bunkers: BunkersConfig,
     thermo: &'a CustomThermo,
 }
 
@@ -6832,7 +7144,7 @@ fn eval_srh_col_into(
     mode: StormMotionMode,
     explicit_storm_u: Option<&[f64]>,
     explicit_storm_v: Option<&[f64]>,
-    storm_deviation: f64,
+    bunkers: &BunkersConfig,
     thermo: &CustomThermo,
     j: usize,
     local_j: usize,
@@ -6852,24 +7164,12 @@ fn eval_srh_col_into(
             })?;
             fpstrmm_col_with_tc(u_col, v_col, dp, pf, orog_j, phi_f, h, thermo)
         }
-        StormMotionMode::BunkersRight => bunkers_storm_motion_col_with_tc(
-            u_col,
-            v_col,
-            orog_j,
-            phi_f,
-            true,
-            storm_deviation,
-            thermo,
-        ),
-        StormMotionMode::BunkersLeft => bunkers_storm_motion_col_with_tc(
-            u_col,
-            v_col,
-            orog_j,
-            phi_f,
-            false,
-            storm_deviation,
-            thermo,
-        ),
+        StormMotionMode::BunkersRight => {
+            bunkers_storm_motion_col_with_tc(u_col, v_col, orog_j, phi_f, true, bunkers, thermo)
+        }
+        StormMotionMode::BunkersLeft => {
+            bunkers_storm_motion_col_with_tc(u_col, v_col, orog_j, phi_f, false, bunkers, thermo)
+        }
         StormMotionMode::Explicit => {
             let su = explicit_storm_u.ok_or_else(|| {
                 FullposError::InvalidArgument(
@@ -6902,7 +7202,7 @@ fn validate_srh_common(
     mode: StormMotionMode,
     explicit_storm_u: Option<&[f64]>,
     explicit_storm_v: Option<&[f64]>,
-    storm_deviation: f64,
+    bunkers: &BunkersConfig,
     caller: &str,
 ) -> Result<usize> {
     if !top_height_m.is_finite() || top_height_m <= 0.0 {
@@ -6917,11 +7217,7 @@ fn validate_srh_common(
             )));
         }
     }
-    if !storm_deviation.is_finite() || storm_deviation < 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "storm_deviation must be non-negative and finite, got {storm_deviation}"
-        )));
-    }
+    bunkers.validate()?;
     if ncol == 0 || nlev < 2 {
         return Err(FullposError::InvalidArgument(format!(
             "{caller} requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev})"
@@ -7048,7 +7344,7 @@ fn diagnose_srh_hybrid_tile(
             ctx.mode,
             ctx.explicit_storm_u,
             ctx.explicit_storm_v,
-            ctx.storm_deviation,
+            &ctx.bunkers,
             ctx.thermo,
             j,
             local_j,
@@ -7076,7 +7372,7 @@ fn diagnose_srh_hybrid_impl(
     mode: StormMotionMode,
     explicit_storm_u: Option<&[f64]>,
     explicit_storm_v: Option<&[f64]>,
-    storm_deviation: f64,
+    bunkers: &BunkersConfig,
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<SrhResultErased> {
@@ -7090,7 +7386,7 @@ fn diagnose_srh_hybrid_impl(
         mode,
         explicit_storm_u,
         explicit_storm_v,
-        storm_deviation,
+        bunkers,
         "diagnose_srh_hybrid",
     )?;
     validate_hybrid_ab(ak, bk, 2)?;
@@ -7158,7 +7454,7 @@ fn diagnose_srh_hybrid_impl(
         mode,
         explicit_storm_u,
         explicit_storm_v,
-        storm_deviation,
+        bunkers: *bunkers,
         thermo,
     };
 
@@ -7266,6 +7562,47 @@ pub fn diagnose_srh_geopotential_with_options<T: FullposFloat>(
     constants: Option<&ThermodynamicConstants>,
     storm_deviation: f64,
 ) -> Result<SrhResult<T>> {
+    let bunkers = BunkersConfig {
+        storm_deviation,
+        ..BunkersConfig::default()
+    };
+    diagnose_srh_geopotential_with_bunkers(
+        u,
+        v,
+        geop_full,
+        orog,
+        presf,
+        delp_neg,
+        ncol,
+        nlev,
+        top_height_m,
+        mode,
+        explicit_storm_u,
+        explicit_storm_v,
+        constants,
+        &bunkers,
+    )
+}
+
+/// Diagnose SRH from explicit geopotential with optional [`ThermodynamicConstants`]
+/// and explicit [`BunkersConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_srh_geopotential_with_bunkers<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    geop_full: &[f64],
+    orog: &[f64],
+    presf: Option<&[f64]>,
+    delp_neg: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    top_height_m: f64,
+    mode: StormMotionMode,
+    explicit_storm_u: Option<&[f64]>,
+    explicit_storm_v: Option<&[f64]>,
+    constants: Option<&ThermodynamicConstants>,
+    bunkers: &BunkersConfig,
+) -> Result<SrhResult<T>> {
     let thermo = resolve_custom_thermo(constants)?;
     let erased = diagnose_srh_geopotential_impl(
         FloatSliceIn::from_slice(u),
@@ -7280,7 +7617,7 @@ pub fn diagnose_srh_geopotential_with_options<T: FullposFloat>(
         mode,
         explicit_storm_u,
         explicit_storm_v,
-        storm_deviation,
+        bunkers,
         &thermo,
         is_f32_type::<T>(),
     )?;
@@ -7301,7 +7638,7 @@ fn diagnose_srh_geopotential_tile(
     mode: StormMotionMode,
     explicit_storm_u: Option<&[f64]>,
     explicit_storm_v: Option<&[f64]>,
-    storm_deviation: f64,
+    bunkers: &BunkersConfig,
     thermo: &CustomThermo,
     col_start: usize,
     mut srh_c: FloatSliceOut<'_>,
@@ -7327,7 +7664,7 @@ fn diagnose_srh_geopotential_tile(
             mode,
             explicit_storm_u,
             explicit_storm_v,
-            storm_deviation,
+            bunkers,
             thermo,
             j,
             local_j,
@@ -7353,7 +7690,7 @@ fn diagnose_srh_geopotential_impl(
     mode: StormMotionMode,
     explicit_storm_u: Option<&[f64]>,
     explicit_storm_v: Option<&[f64]>,
-    storm_deviation: f64,
+    bunkers: &BunkersConfig,
     thermo: &CustomThermo,
     is_f32: bool,
 ) -> Result<SrhResultErased> {
@@ -7367,7 +7704,7 @@ fn diagnose_srh_geopotential_impl(
         mode,
         explicit_storm_u,
         explicit_storm_v,
-        storm_deviation,
+        bunkers,
         "diagnose_srh_geopotential",
     )?;
     if geop_full.len() != total {
@@ -7420,7 +7757,7 @@ fn diagnose_srh_geopotential_impl(
                 mode,
                 explicit_storm_u,
                 explicit_storm_v,
-                storm_deviation,
+                bunkers,
                 thermo,
                 col_start,
                 sc,
@@ -9088,7 +9425,7 @@ mod tier1_parity_tests {
             let zentra = if cfg.ladae {
                 (1.0 - zbin[k])
                     * cfg.pentra
-                    * (1.3 - (zqvin[k] / zqsenv[k]).min(1.0))
+                    * (cfg.ladae_rh_factor - (zqvin[k] / zqsenv[k]).min(1.0))
                     * (zqsenv[k] / zqscl).min(1.0).powi(3)
             } else {
                 (1.0 - zbin[k]) * cfg.pentra
@@ -10744,8 +11081,15 @@ mod tier1_parity_tests {
         .unwrap();
         assert!(su_nan[0].is_nan() && sv_nan[0].is_nan());
 
-        let (bu_nan, bv_nan) =
-            bunkers_storm_motion_col_with_tc(&u, &v, f64::NAN, &geop_valid, true, 7.5, &tc);
+        let (bu_nan, bv_nan) = bunkers_storm_motion_col_with_tc(
+            &u,
+            &v,
+            f64::NAN,
+            &geop_valid,
+            true,
+            &BunkersConfig::default(),
+            &tc,
+        );
         assert!(bu_nan.is_nan() && bv_nan.is_nan());
         assert!(fpsrh_col_with_tc(&u, &v, f64::NAN, &geop_valid, 10.0, 5.0, 3000.0, &tc).is_nan());
 
@@ -10774,8 +11118,155 @@ mod tier1_parity_tests {
 
         // Bunkers loop fallthrough (out-of-range non-finite endpoints) returns (NaN, NaN).
         let geop_bad_top = [f64::NAN, 5_000.0 * RG, 2_000.0 * RG, 500.0 * RG];
-        let (bu_top, bv_top) =
-            bunkers_storm_motion_col_with_tc(&u, &v, 0.0, &geop_bad_top, true, 7.5, &tc);
+        let (bu_top, bv_top) = bunkers_storm_motion_col_with_tc(
+            &u,
+            &v,
+            0.0,
+            &geop_bad_top,
+            true,
+            &BunkersConfig::default(),
+            &tc,
+        );
         assert!(bu_top.is_nan() && bv_top.is_nan());
+    }
+
+    #[test]
+    fn test_ppthpw_cape_ladae_and_bunkers_config_sensitivity() {
+        let thpw_def = PpThpwConfig::default();
+        assert!(thpw_def.validate().is_ok());
+        assert!(PpThpwConfig {
+            zepsrh: 1.5,
+            ..thpw_def
+        }
+        .validate()
+        .is_err());
+
+        let tw_def = ppthpw_with_config(
+            &[285.0],
+            &[1.0e-5],
+            None,
+            None,
+            &[85_000.0],
+            1,
+            1,
+            true,
+            true,
+            5,
+            &thpw_def,
+            None,
+        )
+        .unwrap();
+        let tw_cus = ppthpw_with_config(
+            &[285.0],
+            &[1.0e-5],
+            None,
+            None,
+            &[85_000.0],
+            1,
+            1,
+            true,
+            true,
+            5,
+            &PpThpwConfig {
+                zepsrh: 0.2,
+                ..thpw_def
+            },
+            None,
+        )
+        .unwrap();
+        assert!((tw_def[0] - tw_cus[0]).abs() > 0.1);
+
+        // BunkersConfig layer & deviation sensitivity
+        let u = [30.0_f64, 22.0, 12.0, 5.0];
+        let v = [12.0_f64, 9.0, 4.0, 1.0];
+        let geop = [9_000.0 * RG, 5_000.0 * RG, 2_000.0 * RG, 500.0 * RG];
+        let b_def = BunkersConfig::default();
+        let b_cus = BunkersConfig {
+            mean_top_m: 4500.0,
+            storm_deviation: 10.0,
+            ..b_def
+        };
+        let srh0 = diagnose_srh_geopotential_with_bunkers(
+            &u,
+            &v,
+            &geop,
+            &[0.0],
+            None,
+            None,
+            1,
+            4,
+            3000.0,
+            StormMotionMode::BunkersRight,
+            None,
+            None,
+            None,
+            &b_def,
+        )
+        .unwrap();
+        let srh1 = diagnose_srh_geopotential_with_bunkers(
+            &u,
+            &v,
+            &geop,
+            &[0.0],
+            None,
+            None,
+            1,
+            4,
+            3000.0,
+            StormMotionMode::BunkersRight,
+            None,
+            None,
+            None,
+            &b_cus,
+        )
+        .unwrap();
+        assert!((srh0.storm_u[0] - srh1.storm_u[0]).abs() > 1e-3);
+
+        // CapeConfig ladae_rh_factor sensitivity
+        let p_c = [20_000.0_f64, 50_000.0, 85_000.0, 100_000.0];
+        let t_c = [215.0_f64, 260.0, 286.0, 298.0];
+        let q_c = [1.0e-5_f64, 2.0e-3, 1.1e-2, 1.7e-2];
+        let cfg0 = CapeConfig {
+            pentra: 2.0e-4,
+            ladae: true,
+            ladae_rh_factor: 1.3,
+            ..CapeConfig::default()
+        };
+        let cfg1 = CapeConfig {
+            pentra: 2.0e-4,
+            ladae: true,
+            ladae_rh_factor: 1.8,
+            ..CapeConfig::default()
+        };
+        let c0 = fpcica_with_config_and_bounds(
+            &t_c,
+            &q_c,
+            &p_c,
+            1,
+            4,
+            true,
+            None,
+            &cfg0,
+            None,
+            &CapeBounds::default(),
+        )
+        .unwrap();
+        let c1 = fpcica_with_config_and_bounds(
+            &t_c,
+            &q_c,
+            &p_c,
+            1,
+            4,
+            true,
+            None,
+            &cfg1,
+            None,
+            &CapeBounds::default(),
+        )
+        .unwrap();
+        assert!(
+            (c0.cape[0] - c1.cape[0]).abs() > 1e-2
+                || (c0.lcl_pressure[0] - c1.lcl_pressure[0]).abs() > 1.0
+        );
     }
 }

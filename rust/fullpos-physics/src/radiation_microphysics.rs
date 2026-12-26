@@ -142,6 +142,24 @@ pub struct LiquidEffectiveRadiusConstants {
     pub spp_mu: f64,
     /// Optional SPP perturbation magnitude `PN1%XMAG(1)` (`0.0`).
     pub spp_xmag: f64,
+    /// Martin et al. (1994) sea CCN quadratic regression coefficient (`-1.15e-3`).
+    pub martin_sea_c2: f64,
+    /// Martin et al. (1994) sea CCN linear regression coefficient (`0.963`).
+    pub martin_sea_c1: f64,
+    /// Martin et al. (1994) sea CCN intercept (`5.30`).
+    pub martin_sea_c0: f64,
+    /// Martin et al. (1994) land CCN quadratic regression coefficient (`-2.10e-4`).
+    pub martin_land_c2: f64,
+    /// Martin et al. (1994) land CCN linear regression coefficient (`0.568`).
+    pub martin_land_c1: f64,
+    /// Martin et al. (1994) land CCN intercept (`-27.9`).
+    pub martin_land_c0: f64,
+    /// Wood (2000) drizzle numerator exponent (`0.666`).
+    pub wood_drizzle_exp: f64,
+    /// Wood (2000) drizzle denominator coefficient (`0.2`).
+    pub wood_drizzle_coeff: f64,
+    /// OpenIFS cube-root exponent (`0.333`).
+    pub cube_root_exp: f64,
 }
 
 const DEFAULT_LIQUID_EFFECTIVE_RADIUS_CONSTANTS: LiquidEffectiveRadiusConstants =
@@ -164,6 +182,15 @@ const DEFAULT_LIQUID_EFFECTIVE_RADIUS_CONSTANTS: LiquidEffectiveRadiusConstants 
         land_fixed_re_um: 10.0,
         spp_mu: 0.0,
         spp_xmag: 0.0,
+        martin_sea_c2: -1.15e-3,
+        martin_sea_c1: 0.963,
+        martin_sea_c0: 5.30,
+        martin_land_c2: -2.10e-4,
+        martin_land_c1: 0.568,
+        martin_land_c0: -27.9,
+        wood_drizzle_exp: 0.666,
+        wood_drizzle_coeff: 0.2,
+        cube_root_exp: 0.333,
     };
 
 impl Default for LiquidEffectiveRadiusConstants {
@@ -188,12 +215,20 @@ impl LiquidEffectiveRadiusConstants {
             ("era15_ref_pressure_pa", self.era15_ref_pressure_pa),
             ("sea_fixed_re_um", self.sea_fixed_re_um),
             ("land_fixed_re_um", self.land_fixed_re_um),
+            ("wood_drizzle_exp", self.wood_drizzle_exp),
+            ("cube_root_exp", self.cube_root_exp),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "LiquidEffectiveRadiusConstants.{name} must be finite and positive, got {val}"
                 )));
             }
+        }
+        if !self.wood_drizzle_coeff.is_finite() || self.wood_drizzle_coeff < 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "LiquidEffectiveRadiusConstants.wood_drizzle_coeff must be finite and non-negative, got {}",
+                self.wood_drizzle_coeff
+            )));
         }
         if self.max_re_um < self.min_re_um {
             return Err(FullposError::InvalidArgument(format!(
@@ -214,6 +249,12 @@ impl LiquidEffectiveRadiusConstants {
             ("era15_pressure_slope", self.era15_pressure_slope),
             ("spp_mu", self.spp_mu),
             ("spp_xmag", self.spp_xmag),
+            ("martin_sea_c2", self.martin_sea_c2),
+            ("martin_sea_c1", self.martin_sea_c1),
+            ("martin_sea_c0", self.martin_sea_c0),
+            ("martin_land_c2", self.martin_land_c2),
+            ("martin_land_c1", self.martin_land_c1),
+            ("martin_land_c0", self.martin_land_c0),
         ] {
             if !val.is_finite() {
                 return Err(FullposError::InvalidArgument(format!(
@@ -277,6 +318,28 @@ pub struct IceEffectiveRadiusConstants {
     pub spp_mu: f64,
     /// Optional SPP perturbation magnitude `PN1%XMAG(1)` (`0.0`).
     pub spp_xmag: f64,
+    /// Liou and Ou (1994) constant term (`326.3`).
+    pub liou_ou_c0: f64,
+    /// Liou and Ou (1994) linear term (`12.42`).
+    pub liou_ou_c1: f64,
+    /// Liou and Ou (1994) quadratic term (`0.197`).
+    pub liou_ou_c2: f64,
+    /// Liou and Ou (1994) cubic term (`0.0012`).
+    pub liou_ou_c3: f64,
+    /// Sun and Rikus (1999) `a_iwc` coefficient (`45.8966`).
+    pub sun_rikus_a_coeff: f64,
+    /// Sun and Rikus (1999) `a_iwc` exponent (`0.2214`).
+    pub sun_rikus_a_exp: f64,
+    /// Sun and Rikus (1999) `b_iwc` coefficient (`0.7957`).
+    pub sun_rikus_b_coeff: f64,
+    /// Sun and Rikus (1999) `b_iwc` exponent (`0.2535`).
+    pub sun_rikus_b_exp: f64,
+    /// Sun (2001) temperature factor intercept (`1.2351`).
+    pub sun_rikus_t_offset_c0: f64,
+    /// Sun (2001) temperature factor slope (`0.0105`).
+    pub sun_rikus_t_slope: f64,
+    /// Sun and Rikus (1999) reference temperature \[K\] (`83.15`).
+    pub sun_rikus_t_ref_k: f64,
 }
 
 const DEFAULT_ICE_EFFECTIVE_RADIUS_CONSTANTS: IceEffectiveRadiusConstants =
@@ -296,6 +359,17 @@ const DEFAULT_ICE_EFFECTIVE_RADIUS_CONSTANTS: IceEffectiveRadiusConstants =
         min_cloud_frac: 0.001,
         spp_mu: 0.0,
         spp_xmag: 0.0,
+        liou_ou_c0: 326.3,
+        liou_ou_c1: 12.42,
+        liou_ou_c2: 0.197,
+        liou_ou_c3: 0.0012,
+        sun_rikus_a_coeff: 45.8966,
+        sun_rikus_a_exp: 0.2214,
+        sun_rikus_b_coeff: 0.7957,
+        sun_rikus_b_exp: 0.2535,
+        sun_rikus_t_offset_c0: 1.2351,
+        sun_rikus_t_slope: 0.0105,
+        sun_rikus_t_ref_k: 83.15,
     };
 
 impl Default for IceEffectiveRadiusConstants {
@@ -321,10 +395,23 @@ impl IceEffectiveRadiusConstants {
             ("min_polar_diameter_um", self.min_polar_diameter_um),
             ("max_diameter_um", self.max_diameter_um),
             ("min_cloud_frac", self.min_cloud_frac),
+            ("sun_rikus_a_coeff", self.sun_rikus_a_coeff),
+            ("sun_rikus_b_coeff", self.sun_rikus_b_coeff),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "IceEffectiveRadiusConstants.{name} must be finite and positive, got {val}"
+                )));
+            }
+        }
+        for (name, val) in [
+            ("sun_rikus_a_exp", self.sun_rikus_a_exp),
+            ("sun_rikus_b_exp", self.sun_rikus_b_exp),
+            ("sun_rikus_t_ref_k", self.sun_rikus_t_ref_k),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "IceEffectiveRadiusConstants.{name} must be finite and non-negative, got {val}"
                 )));
             }
         }
@@ -351,6 +438,12 @@ impl IceEffectiveRadiusConstants {
             ("max_temp_c", self.max_temp_c),
             ("spp_mu", self.spp_mu),
             ("spp_xmag", self.spp_xmag),
+            ("liou_ou_c0", self.liou_ou_c0),
+            ("liou_ou_c1", self.liou_ou_c1),
+            ("liou_ou_c2", self.liou_ou_c2),
+            ("liou_ou_c3", self.liou_ou_c3),
+            ("sun_rikus_t_offset_c0", self.sun_rikus_t_offset_c0),
+            ("sun_rikus_t_slope", self.sun_rikus_t_slope),
         ] {
             if !val.is_finite() {
                 return Err(FullposError::InvalidArgument(format!(
@@ -420,6 +513,40 @@ pub struct CdncActivationConstants {
     pub maermn_om: f64,
     /// Optical wavelength \[nm\] for `AER_CLCLD` AOD-to-mass lookup (`532.0` for `IWAVL=8` or `550.0`).
     pub optical_wavelength_nm: f64,
+    /// Liou and Ou (1994) constant term (`326.3`).
+    pub liou_ou_c0: f64,
+    /// Liou and Ou (1994) linear term (`12.42`).
+    pub liou_ou_c1: f64,
+    /// Liou and Ou (1994) quadratic term (`0.197`).
+    pub liou_ou_c2: f64,
+    /// Liou and Ou (1994) cubic term (`0.0012`).
+    pub liou_ou_c3: f64,
+    /// Menon et al. (2002) log10 CCN regression intercept (`2.41`).
+    pub menon_ccn_intercept: f64,
+    /// Warm effective radius coefficient (`2.387e-10`).
+    pub warm_re_coeff: f64,
+    /// Ou-Liou to Sun-Rikus diameter conversion constant (`5.113e6`).
+    pub ou_liou_d_offset: f64,
+    /// Ou-Liou to Sun-Rikus diameter conversion slope (`2.809e3`).
+    pub ou_liou_d_slope: f64,
+    /// Ou-Liou to Sun-Rikus diameter conversion shift (`2.261e3`).
+    pub ou_liou_d_shift: f64,
+    /// Ren and MacKenzie critical supersaturation intercept (`2.349`).
+    pub ren_scrit_intercept: f64,
+    /// Ren and MacKenzie critical supersaturation temperature scale \[K\] (`259.0`).
+    pub ren_scrit_temp_scale: f64,
+    /// Ren and MacKenzie critical IN concentration prefactor (`5.4e10`).
+    pub ren_ncrit_coeff: f64,
+    /// Ren and MacKenzie critical IN temperature exponent (`5.415`).
+    pub ren_ncrit_temp_exp: f64,
+    /// Ice nucleation normalization scaling (`0.01`).
+    pub ice_nucl_scale: f64,
+    /// Autoconversion spherical mass prefactor (`1.333e6`).
+    pub autoconv_sphere_prefactor: f64,
+    /// Cube-root exponent (`0.333`).
+    pub cube_root_exp: f64,
+    /// Dry-to-water-vapor molecular weight ratio (`0.622`).
+    pub eps_mol_ratio: f64,
 }
 
 const DEFAULT_CDNC_ACTIVATION_CONSTANTS: CdncActivationConstants = CdncActivationConstants {
@@ -447,6 +574,23 @@ const DEFAULT_CDNC_ACTIVATION_CONSTANTS: CdncActivationConstants = CdncActivatio
     maermn_bc: 0.0305,
     maermn_om: 0.0305,
     optical_wavelength_nm: 532.0,
+    liou_ou_c0: 326.3,
+    liou_ou_c1: 12.42,
+    liou_ou_c2: 0.197,
+    liou_ou_c3: 0.0012,
+    menon_ccn_intercept: 2.41,
+    warm_re_coeff: 2.387e-10,
+    ou_liou_d_offset: 5.113e6,
+    ou_liou_d_slope: 2.809e3,
+    ou_liou_d_shift: 2.261e3,
+    ren_scrit_intercept: 2.349,
+    ren_scrit_temp_scale: 259.0,
+    ren_ncrit_coeff: 5.4e10,
+    ren_ncrit_temp_exp: 5.415,
+    ice_nucl_scale: 0.01,
+    autoconv_sphere_prefactor: 1.333e6,
+    cube_root_exp: 0.333,
+    eps_mol_ratio: 0.622,
 };
 
 impl Default for CdncActivationConstants {
@@ -480,6 +624,15 @@ impl CdncActivationConstants {
             ("maermn_dd", self.maermn_dd),
             ("maermn_bc", self.maermn_bc),
             ("maermn_om", self.maermn_om),
+            ("warm_re_coeff", self.warm_re_coeff),
+            ("ou_liou_d_offset", self.ou_liou_d_offset),
+            ("ou_liou_d_slope", self.ou_liou_d_slope),
+            ("ou_liou_d_shift", self.ou_liou_d_shift),
+            ("ren_scrit_temp_scale", self.ren_scrit_temp_scale),
+            ("ren_ncrit_coeff", self.ren_ncrit_coeff),
+            ("autoconv_sphere_prefactor", self.autoconv_sphere_prefactor),
+            ("cube_root_exp", self.cube_root_exp),
+            ("eps_mol_ratio", self.eps_mol_ratio),
         ] {
             if !val.is_finite() || val <= 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -491,12 +644,34 @@ impl CdncActivationConstants {
             ("rccnom", self.rccnom),
             ("rccnss", self.rccnss),
             ("rccnsu", self.rccnsu),
+            ("ren_ncrit_temp_exp", self.ren_ncrit_temp_exp),
+            ("ice_nucl_scale", self.ice_nucl_scale),
         ] {
             if !val.is_finite() || val < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
                     "CdncActivationConstants.{name} must be finite and non-negative, got {val}"
                 )));
             }
+        }
+        for (name, val) in [
+            ("liou_ou_c0", self.liou_ou_c0),
+            ("liou_ou_c1", self.liou_ou_c1),
+            ("liou_ou_c2", self.liou_ou_c2),
+            ("liou_ou_c3", self.liou_ou_c3),
+            ("menon_ccn_intercept", self.menon_ccn_intercept),
+            ("ren_scrit_intercept", self.ren_scrit_intercept),
+        ] {
+            if !val.is_finite() {
+                return Err(FullposError::InvalidArgument(format!(
+                    "CdncActivationConstants.{name} must be finite, got {val}"
+                )));
+            }
+        }
+        if self.eps_mol_ratio >= 1.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "CdncActivationConstants.eps_mol_ratio must be in (0, 1), got {}",
+                self.eps_mol_ratio
+            )));
         }
         if self.optical_wavelength_nm != 532.0 && self.optical_wavelength_nm != 550.0 {
             return Err(FullposError::InvalidArgument(format!(
@@ -821,7 +996,7 @@ fn liquid_effective_radius_precompute_tile_f64(
             } else {
                 c.rccnsea
             };
-            let n = -1.15e-3 * ccn * ccn + 0.963 * ccn + 5.30;
+            let n = c.martin_sea_c2 * ccn * ccn + c.martin_sea_c1 * ccn + c.martin_sea_c0;
             (n, c.rratsea)
         } else {
             let ccn = if use_ccn_land_field {
@@ -829,7 +1004,7 @@ fn liquid_effective_radius_precompute_tile_f64(
             } else {
                 c.rccnlnd
             };
-            let n = -2.10e-4 * ccn * ccn + 0.568 * ccn - 27.9;
+            let n = c.martin_land_c2 * ccn * ccn + c.martin_land_c1 * ccn + c.martin_land_c0;
             (n, c.rratland)
         };
         if let Some(p_arr) = pert {
@@ -837,7 +1012,7 @@ fn liquid_effective_radius_precompute_tile_f64(
         }
         ntot_out[j] = ntot_cm3;
         disp_out[j] = disp;
-        ratio_out[j] = (c.rratdri / disp).powf(0.333);
+        ratio_out[j] = (c.rratdri / disp).powf(c.cube_root_exp);
     }
 }
 
@@ -897,7 +1072,8 @@ fn liquid_effective_radius_row_f64(
                     let rwc_gm3 = air_density_gm3 * qr[j] / cc_val;
                     let wood_factor = if lwc_gm3 > c.repscw {
                         let rain_ratio = rwc_gm3 / lwc_gm3;
-                        (1.0 + rain_ratio).powf(0.666) / (1.0 + 0.2 * ratio_tile[j] * rain_ratio)
+                        (1.0 + rain_ratio).powf(c.wood_drizzle_exp)
+                            / (1.0 + c.wood_drizzle_coeff * ratio_tile[j] * rain_ratio)
                     } else {
                         1.0
                     };
@@ -906,7 +1082,7 @@ fn liquid_effective_radius_row_f64(
                     if !re_cubed.is_finite() || !wood_factor.is_finite() {
                         out[j] = f64::NAN;
                     } else if re_cubed > c.replog {
-                        let raw_re = wood_factor * 100.0 * (0.333 * re_cubed.ln()).exp();
+                        let raw_re = wood_factor * 100.0 * (c.cube_root_exp * re_cubed.ln()).exp();
                         out[j] = clamp_nan(raw_re, c.min_re_um, c.max_re_um);
                     } else {
                         out[j] = c.min_re_um;
@@ -1171,7 +1347,8 @@ fn ice_effective_radius_row_f64(
             };
             for j in 0..len {
                 let tc = clamp_max_nan(t[j] - rtt, c.max_temp_c);
-                let mut re = 326.3 + tc * (12.42 + tc * (0.197 + tc * 0.0012));
+                let mut re =
+                    c.liou_ou_c0 + tc * (c.liou_ou_c1 + tc * (c.liou_ou_c2 + tc * c.liou_ou_c3));
                 if pertpar {
                     re *= c.rfacdice;
                 }
@@ -1195,9 +1372,10 @@ fn ice_effective_radius_row_f64(
                     let air_density_gm3 = 1000.0 * p[j] / (rd * t[j]);
                     let iwc_gm3 = air_density_gm3 * q_tot / cc_val;
                     let tc = t[j] - rtt;
-                    let aiwc = 45.8966 * iwc_gm3.powf(0.2214);
-                    let biwc = 0.7957 * iwc_gm3.powf(0.2535);
-                    let mut diam_um = (1.2351 + 0.0105 * tc) * (aiwc + biwc * (t[j] - 83.15));
+                    let aiwc = c.sun_rikus_a_coeff * iwc_gm3.powf(c.sun_rikus_a_exp);
+                    let biwc = c.sun_rikus_b_coeff * iwc_gm3.powf(c.sun_rikus_b_exp);
+                    let mut diam_um = (c.sun_rikus_t_offset_c0 + c.sun_rikus_t_slope * tc)
+                        * (aiwc + biwc * (t[j] - c.sun_rikus_t_ref_k));
                     diam_um *= spp_scale_tile[j];
                     diam_um = clamp_nan(diam_um, min_diam_tile[j], c.max_diameter_um);
                     out[j] = diam_um * c.rre2de;
@@ -1386,9 +1564,9 @@ fn warm_activation_from_ccn(
     zcld: f64,
     c: &CdncActivationConstants,
 ) -> (f64, f64) {
-    let pre_liq = (2.387e-10 * zrho * zcld / pccn).powf(0.333);
+    let pre_liq = (c.warm_re_coeff * zrho * zcld / pccn).powf(c.cube_root_exp);
     let rliq_c3 = c.rliq_crit * c.rliq_crit * c.rliq_crit;
-    let plcrit_raw = 1.333e6 * RPI * c.rho_liq * pccn * rliq_c3 / zrho;
+    let plcrit_raw = c.autoconv_sphere_prefactor * RPI * c.rho_liq * pccn * rliq_c3 / zrho;
     let plcrit_aer = clamp_nan(plcrit_raw, 0.1 * c.rclcrit, 10.0 * c.rclcrit);
     (pre_liq, plcrit_aer)
 }
@@ -1421,28 +1599,33 @@ fn ice_activation_point(
         return (f64::NAN, f64::NAN, f64::NAN);
     }
     let zicenucl = clamp_min_nan(
-        0.01 * (maer_su + maer_bc + maer_dd) / (c.maermn_su + c.maermn_bc + c.maermn_dd),
+        c.ice_nucl_scale * (maer_su + maer_bc + maer_dd)
+            / (c.maermn_su + c.maermn_bc + c.maermn_dd),
         0.0,
     );
     let ztempc = pt - rtt;
     let mut pre_ice = clamp_min_nan(
-        0.5 * (326.3 + ztempc * (12.42 + ztempc * (0.197 + ztempc * 0.0012))),
+        0.5 * (c.liou_ou_c0
+            + ztempc * (c.liou_ou_c1 + ztempc * (c.liou_ou_c2 + ztempc * c.liou_ou_c3))),
         0.0,
     );
-    pre_ice =
-        clamp_min_nan((5.113e6 + 2.809e3 * pre_ice.powi(3)).sqrt() - 2.261e3, 0.0).powf(0.333);
+    pre_ice = clamp_min_nan(
+        (c.ou_liou_d_offset + c.ou_liou_d_slope * pre_ice.powi(3)).sqrt() - c.ou_liou_d_shift,
+        0.0,
+    )
+    .powf(c.cube_root_exp);
     pre_ice = clamp_min_nan(pre_ice, 1.0);
     let mut pnice = c.rnice;
     let picrit_aer;
 
     if pt < c.t_homo_k && pi > c.zepsec {
-        let zscrithomo = 2.349 - pt / 259.0;
-        let zsvp = clamp_min_nan(zqs * pap / 0.622, c.zepsec);
-        let zncrit_ren = (5.4e10
+        let zscrithomo = c.ren_scrit_intercept - pt / c.ren_scrit_temp_scale;
+        let zsvp = clamp_min_nan(zqs * pap / c.eps_mol_ratio, c.zepsec);
+        let zncrit_ren = (c.ren_ncrit_coeff
             * c.wtot.powf(1.5)
             * pap.powf(1.5)
             * (zscrithomo / (zscrithomo - 1.0)).powf(1.5)
-            / (pt.powf(5.415) * (1.5 * zsvp).sqrt()))
+            / (pt.powf(c.ren_ncrit_temp_exp) * (1.5 * zsvp).sqrt()))
             / 1.0e6;
         let zcld = clamp_nan(pi / clamp_min_nan(pa, c.zepsec), 0.0, c.rcldmax);
         let znicehomo = if !zcld.is_finite() {
@@ -1462,12 +1645,12 @@ fn ice_activation_point(
         pre_ice = if !pnice.is_finite() {
             f64::NAN
         } else if pnice > 0.0 {
-            (0.75 * zrho * zcld / (RPI * c.rho_ice * 1.0e6 * pnice)).powf(0.333) * 1.0e6
+            (0.75 * zrho * zcld / (RPI * c.rho_ice * 1.0e6 * pnice)).powf(c.cube_root_exp) * 1.0e6
         } else {
             0.0
         };
         let rice_c3 = c.rice_crit * c.rice_crit * c.rice_crit;
-        let picrit_raw = 1.333e6 * RPI * c.rho_ice * pnice * rice_c3 / zrho;
+        let picrit_raw = c.autoconv_sphere_prefactor * RPI * c.rho_ice * pnice * rice_c3 / zrho;
         picrit_aer = clamp_nan(picrit_raw, 0.1 * c.rlcritsnow, 10.0 * c.rlcritsnow);
     } else {
         picrit_aer = c.rlcritsnow;
@@ -1522,7 +1705,7 @@ fn aer_cld_row_f64(
             let pccn = if !zrelvnt.is_finite() {
                 f64::NAN
             } else if zrelvnt > 0.0 {
-                10.0_f64.powf(2.41 + zexpn)
+                10.0_f64.powf(c.menon_ccn_intercept + zexpn)
             } else {
                 c.ccn_default_prog_cm3
             };
@@ -1644,7 +1827,8 @@ fn aer_clcld_row_f64(
         if warm_phase {
             let pccn = clamp_min_nan(
                 10.0_f64.powf(
-                    2.41 + c.rccnsu * clamp_min_nan(maer_su, c.zepsec).log10()
+                    c.menon_ccn_intercept
+                        + c.rccnsu * clamp_min_nan(maer_su, c.zepsec).log10()
                         + c.rccnss * clamp_min_nan(maer_ss, c.zepsec).log10(),
                 ),
                 c.ccn_min_clim_cm3,

@@ -548,7 +548,13 @@ pub fn wind_gust_turbulent_term_with_ratio(
 /// Turbulent 10 m wind-gust boost (`SPPGUST` / `FPGUST`) using default `RUGNA / RUGNB = 0.5 / 12.0`.
 #[inline(always)]
 pub fn wind_gust_turbulent_term(spd10: f64, ust: f64, zeta: f64, c_ugn: f64) -> f64 {
-    wind_gust_turbulent_term_with_ratio(spd10, ust, zeta, c_ugn, 0.5 / 12.0)
+    wind_gust_turbulent_term_with_ratio(
+        spd10,
+        ust,
+        zeta,
+        c_ugn,
+        crate::constants::DEFAULT_GUST_STAB_RATIO,
+    )
 }
 
 #[cfg(test)]

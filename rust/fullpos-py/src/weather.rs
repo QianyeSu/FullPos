@@ -19,8 +19,8 @@ use fullpos_vertical::weather::{
     diagnose_freezing_level_pressure, diagnose_freezing_level_pressure_with_constants,
     diagnose_precipitation_type_hybrid_with_thresholds,
     diagnose_precipitation_type_pressure_with_thresholds,
-    diagnose_wind_gust_with_options as rust_diagnose_wind_gust_with_options, FreezingCrossingMode,
-    PtypeThresholds, SubfreezingMode,
+    diagnose_wind_gust_with_config as rust_diagnose_wind_gust_with_config, FreezingCrossingMode,
+    PtypeThresholds, SubfreezingMode, WindGustConfig,
 };
 use fullpos_vertical::ThermodynamicConstants;
 use numpy::Element;
@@ -29,81 +29,74 @@ use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_1d, borrow_nd_c, borrow_opt_nd_c, dispatch_f32_f64, extract_mapping_items,
-    extract_opt_f64, into_pyarray_dyn, is_auto_str, is_f32_ndarray, normalize_axis,
-    unknown_key_err, value_err, Buf1D, BufND, FfiFloat,
+    apply_f64_mapping_overrides, borrow_1d, borrow_nd_c, borrow_opt_nd_c, dispatch_f32_f64,
+    into_pyarray_dyn, is_f32_ndarray, normalize_axis, Buf1D, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
-
-const PTYPE_THRESHOLDS_FIELDS: [&str; 10] = [
-    "t_melt",
-    "pa_complete_melt",
-    "t_warm_complete_offset",
-    "na_refreeze_base",
-    "na_refreeze_slope",
-    "pa_weak_nose_min",
-    "pa_weak_nose_frzr",
-    "na_weak_nose_pellets",
-    "t_sfc_rain_offset",
-    "t_sfc_sleet_offset",
-];
 
 #[inline(never)]
 pub(crate) fn ptype_thresholds_from_opt(
     py: Python<'_>,
     obj: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<PtypeThresholds> {
-    let def = PtypeThresholds::default();
-    let Some(val) = obj else {
-        return Ok(def);
-    };
-    if val.is_none() || is_auto_str(val) {
-        return Ok(def);
-    }
-    let items = extract_mapping_items(py, val, "PtypeThresholds")?;
-    let mut pt = def;
-    macro_rules! set_threshold_fields {
-        ($key:expr, $val:expr, $pt:expr, $def:expr, [$($field:ident),+ $(,)?]) => {
-            match $key {
-                $(
-                    stringify!($field) => {
-                        $pt.$field = extract_opt_f64(Some($val), stringify!($field))?
-                            .unwrap_or($def.$field);
-                    }
-                )+
-                other => {
-                    return Err(unknown_key_err(
-                        "PtypeThresholds",
-                        other,
-                        &PTYPE_THRESHOLDS_FIELDS,
-                    ));
-                }
-            }
-        };
-    }
-
-    for (k, v) in items {
-        set_threshold_fields!(
-            k.as_str(),
-            &v,
-            pt,
-            def,
-            [
-                t_melt,
-                pa_complete_melt,
-                t_warm_complete_offset,
-                na_refreeze_base,
-                na_refreeze_slope,
-                pa_weak_nose_min,
-                pa_weak_nose_frzr,
-                na_weak_nose_pellets,
-                t_sfc_rain_offset,
-                t_sfc_sleet_offset,
-            ]
-        );
-    }
+    let mut pt = PtypeThresholds::default();
+    let _ = apply_f64_mapping_overrides(
+        py,
+        obj,
+        "PtypeThresholds",
+        &mut [
+            ("t_melt", &mut pt.t_melt),
+            ("pa_complete_melt", &mut pt.pa_complete_melt),
+            ("t_warm_complete_offset", &mut pt.t_warm_complete_offset),
+            ("na_refreeze_base", &mut pt.na_refreeze_base),
+            ("na_refreeze_slope", &mut pt.na_refreeze_slope),
+            ("pa_weak_nose_min", &mut pt.pa_weak_nose_min),
+            ("pa_weak_nose_frzr", &mut pt.pa_weak_nose_frzr),
+            ("na_weak_nose_pellets", &mut pt.na_weak_nose_pellets),
+            ("t_sfc_rain_offset", &mut pt.t_sfc_rain_offset),
+            ("t_sfc_sleet_offset", &mut pt.t_sfc_sleet_offset),
+        ],
+    )?;
     pt.validate().map_err(error_to_py)?;
     Ok(pt)
+}
+
+#[inline(never)]
+pub(crate) fn wind_gust_config_from_opt(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+    mut cfg: WindGustConfig,
+) -> PyResult<WindGustConfig> {
+    let _ = apply_f64_mapping_overrides(
+        py,
+        obj,
+        "WindGustConfig",
+        &mut [
+            ("c_ugn", &mut cfg.c_ugn),
+            ("c_conv", &mut cfg.c_conv),
+            ("pbl_height", &mut cfg.pbl_height),
+            ("default_roughness", &mut cfg.default_roughness),
+            ("conv_precip_threshold", &mut cfg.conv_precip_threshold),
+            ("conv_precip_scale", &mut cfg.conv_precip_scale),
+            ("von_karman", &mut cfg.von_karman),
+            ("shear_low_pressure_pa", &mut cfg.shear_low_pressure_pa),
+            ("shear_high_pressure_pa", &mut cfg.shear_high_pressure_pa),
+            ("zeta_max", &mut cfg.zeta_max),
+            ("thermal_zeta_max", &mut cfg.thermal_zeta_max),
+            ("t_bar_min_k", &mut cfg.t_bar_min_k),
+            ("wind_floor_ms", &mut cfg.wind_floor_ms),
+            ("z0_min_m", &mut cfg.z0_min_m),
+            ("z0_max_m", &mut cfg.z0_max_m),
+            ("stab_ratio", &mut cfg.stab_ratio),
+            ("ref_height_m", &mut cfg.ref_height_m),
+            ("unstable_coeff", &mut cfg.unstable_coeff),
+            ("unstable_exp", &mut cfg.unstable_exp),
+            ("stable_coeff", &mut cfg.stable_coeff),
+            ("stable_cap", &mut cfg.stable_cap),
+        ],
+    )?;
+    cfg.validate().map_err(error_to_py)?;
+    Ok(cfg)
 }
 
 #[inline]
@@ -496,7 +489,8 @@ fn diagnose_freezing_level<'py>(
     conv_precip_threshold=0.0,
     conv_precip_scale=0.0,
     constants=None,
-    von_karman=0.4
+    von_karman=0.4,
+    config=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_wind_gust<'py>(
@@ -521,12 +515,19 @@ fn diagnose_wind_gust<'py>(
     conv_precip_scale: f64,
     constants: Option<&Bound<'py, PyAny>>,
     von_karman: f64,
+    config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
-    if !von_karman.is_finite() || von_karman <= 0.0 {
-        return Err(value_err(format!(
-            "von_karman must be finite and > 0.0, got {von_karman}"
-        )));
-    }
+    let base_cfg = WindGustConfig {
+        c_ugn,
+        c_conv,
+        pbl_height,
+        default_roughness,
+        conv_precip_threshold,
+        conv_precip_scale,
+        von_karman,
+        ..WindGustConfig::default()
+    };
+    let gust_cfg = wind_gust_config_from_opt(py, config, base_cfg)?;
     let tc_opt = extract_constants(py, constants)?;
     let use_f32 = [
         Some(u10),
@@ -561,14 +562,8 @@ fn diagnose_wind_gust<'py>(
         u950: Option<&Bound<'py, PyAny>>,
         v950: Option<&Bound<'py, PyAny>>,
         convective_precip: Option<&Bound<'py, PyAny>>,
-        c_ugn: f64,
-        c_conv: f64,
-        pbl_height: f64,
-        default_roughness: f64,
-        conv_precip_threshold: f64,
-        conv_precip_scale: f64,
+        gust_cfg: WindGustConfig,
         tc_opt: Option<ThermodynamicConstants>,
-        von_karman: f64,
     ) -> PyResult<Bound<'py, PyAny>> {
         let u_b = borrow_nd_c::<T>(py, u10, "array", T::DTYPE_NAME)?;
         let shape = u_b.shape().to_vec();
@@ -596,7 +591,7 @@ fn diagnose_wind_gust<'py>(
             opt_bufs.each_ref().map(|b| b.as_ref().map(BufND::as_slice));
 
         let out = detach_scoped(py, || {
-            rust_diagnose_wind_gust_with_options(
+            rust_diagnose_wind_gust_with_config(
                 u_s,
                 v10_s,
                 ust_s,
@@ -609,14 +604,8 @@ fn diagnose_wind_gust<'py>(
                 u9_s,
                 v9_s,
                 cp_s,
-                c_ugn,
-                c_conv,
-                pbl_height,
-                default_roughness,
-                conv_precip_threshold,
-                conv_precip_scale,
+                &gust_cfg,
                 tc_opt.as_ref(),
-                von_karman,
             )
         })
         .map_err(error_to_py)?;
@@ -640,14 +629,8 @@ fn diagnose_wind_gust<'py>(
             u950,
             v950,
             convective_precip,
-            c_ugn,
-            c_conv,
-            pbl_height,
-            default_roughness,
-            conv_precip_threshold,
-            conv_precip_scale,
+            gust_cfg,
             tc_opt,
-            von_karman,
         )
     )
 }

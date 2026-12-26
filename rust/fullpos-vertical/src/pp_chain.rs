@@ -36,6 +36,84 @@ use crate::hydrostatic::{
 };
 use crate::targets::is_identity_hybrid_grid;
 
+/// Tunable OpenIFS CY49R1 vertical post-processing extrapolation parameters shared across
+/// `PPT`, `PPGEOP`, `PPPMER`, `PPLTW`, and `FPPS`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PpExtrapConfig {
+    /// `PPT` surface temperature plateau cap above 2000 m orography \[K\] (`298.0`).
+    pub ppt_t_plateau_k: f64,
+    /// `PPT` lower orography height threshold for surface temperature plateau \[m\] (`2000.0`).
+    pub ppt_orog_low_m: f64,
+    /// `PPT` upper orography height threshold for full surface plateau weighting \[m\] (`2500.0`).
+    pub ppt_orog_high_m: f64,
+    /// `PPGEOP`/`PPPMER` upper threshold for surface temperature clamping \[K\] (`290.5`).
+    pub ppgeop_t_max_k: f64,
+    /// `PPGEOP`/`PPPMER` lower threshold for surface temperature clamping \[K\] (`255.0`).
+    pub ppgeop_t_min_k: f64,
+    /// ICAO QNH reference sea-level temperature `ZT0` \[K\] (`288.15`).
+    pub qnh_t0_k: f64,
+    /// Reference extrapolation height `HEXTRAP` for `PPLTW`/`FPPS` \[m\] (`150.0`).
+    pub hextrap_m: f64,
+}
+
+impl Default for PpExtrapConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            ppt_t_plateau_k: 298.0,
+            ppt_orog_low_m: 2000.0,
+            ppt_orog_high_m: 2500.0,
+            ppgeop_t_max_k: 290.5,
+            ppgeop_t_min_k: 255.0,
+            qnh_t0_k: 288.15,
+            hextrap_m: 150.0,
+        }
+    }
+}
+
+impl PpExtrapConfig {
+    /// Validate that all extrapolation thresholds are finite and ordered.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("ppt_t_plateau_k", self.ppt_t_plateau_k),
+            ("ppgeop_t_max_k", self.ppgeop_t_max_k),
+            ("ppgeop_t_min_k", self.ppgeop_t_min_k),
+            ("qnh_t0_k", self.qnh_t0_k),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "PpExtrapConfig::{name} must be positive and finite, got {val}"
+                )));
+            }
+        }
+        if self.ppgeop_t_max_k < self.ppgeop_t_min_k {
+            return Err(FullposError::InvalidArgument(format!(
+                "PpExtrapConfig::ppgeop_t_max_k ({}) must be >= ppgeop_t_min_k ({})",
+                self.ppgeop_t_max_k, self.ppgeop_t_min_k
+            )));
+        }
+        if !self.ppt_orog_low_m.is_finite() || self.ppt_orog_low_m < 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "PpExtrapConfig::ppt_orog_low_m must be finite and non-negative, got {}",
+                self.ppt_orog_low_m
+            )));
+        }
+        if !self.ppt_orog_high_m.is_finite() || self.ppt_orog_high_m <= self.ppt_orog_low_m {
+            return Err(FullposError::InvalidArgument(format!(
+                "PpExtrapConfig::ppt_orog_high_m ({}) must be finite and > ppt_orog_low_m ({})",
+                self.ppt_orog_high_m, self.ppt_orog_low_m
+            )));
+        }
+        if !self.hextrap_m.is_finite() || self.hextrap_m < 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "PpExtrapConfig::hextrap_m must be finite and non-negative, got {}",
+                self.hextrap_m
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Type-erased read-only float slice (`f32` or `f64`) at kernel boundaries so Rayon tile kernels
 /// compile once for `f64` instead of monomorphizing across `T = f32 / f64`.
 #[derive(Clone, Copy)]
@@ -1428,16 +1506,32 @@ pub(crate) fn ppt_below_full_point(
     ptstar + zxx * (ptf_bot - ptstar)
 }
 
-/// `PPT` below-surface lapse-rate coefficient `zalpha` (`ppt.F90:292-301`).
+/// `PPT` below-surface lapse-rate coefficient `zalpha` (`ppt.F90:292-301`) with explicit [`PpExtrapConfig`].
 #[inline]
-pub(crate) fn ppt_extrap_alpha(porog: f64, pt0: f64, rd: f64, rg: f64) -> f64 {
-    let ztxx = 298.0;
-    let zfi2000 = 2000.0 * rg;
-    let zfi2500 = 2500.0 * rg;
+pub(crate) fn ppt_extrap_alpha_with_config(
+    porog: f64,
+    pt0: f64,
+    rd: f64,
+    rg: f64,
+    extrap: &PpExtrapConfig,
+) -> f64 {
+    let ztxx = extrap.ppt_t_plateau_k;
+    let zfi2000 = extrap.ppt_orog_low_m * rg;
+    let zfi2500 = extrap.ppt_orog_high_m * rg;
     let zusdfi = 1.0 / (zfi2500 - zfi2000);
     let zalpc = -RDTDZ1 * rd / rg;
     let zxxx = rd * ((porog - zfi2000) * zusdfi).clamp(0.0, 1.0);
-    (zalpc + zxxx * (ztxx - pt0).min(0.0) / porog.max(zfi2000)).max(0.0)
+    if zxxx > 0.0 {
+        (zalpc + zxxx * (ztxx - pt0).min(0.0) / porog.max(zfi2000)).max(0.0)
+    } else {
+        zalpc.max(0.0)
+    }
+}
+
+/// `PPT` below-surface lapse-rate coefficient `zalpha` (`ppt.F90:292-301`).
+#[inline]
+pub(crate) fn ppt_extrap_alpha(porog: f64, pt0: f64, rd: f64, rg: f64) -> f64 {
+    ppt_extrap_alpha_with_config(porog, pt0, rd, rg, &PpExtrapConfig::default())
 }
 
 /// `PPT` below-surface 3rd-order Taylor hydrostatic temperature extrapolation (`LDBELS && LDEXTR`).
@@ -1514,6 +1608,7 @@ fn ppt_col_f64(
     icao_zp: &[f64; 9],
     rd: f64,
     rg: f64,
+    extrap: &PpExtrapConfig,
 ) {
     let nlev = tables.nlev;
     for k in 1..=nlev {
@@ -1526,7 +1621,7 @@ fn ppt_col_f64(
 
     // Below-surface extrapolation coefficient (ppt.F90 lines 292-301)
     let zalpha = if ldextr {
-        ppt_extrap_alpha(porog, pt0, rd, rg)
+        ppt_extrap_alpha_with_config(porog, pt0, rd, rg, extrap)
     } else {
         0.0
     };
@@ -1584,6 +1679,7 @@ pub(crate) fn ppt_col_with_tc<C: ThermoConstSource>(
         icao_zp,
         tc.rd(),
         tc.g(),
+        &PpExtrapConfig::default(),
     );
 }
 
@@ -1769,9 +1865,10 @@ fn ppt_old_col(
     zptf_buf[1..=nlev].copy_from_slice(&ptf[..nlev]);
 
     let zalpha = if ldextr {
-        let ztx = 298.0;
-        let zfi2000 = 2000.0 * rg;
-        let zfi2500 = 2500.0 * rg;
+        let def = PpExtrapConfig::default();
+        let ztx = def.ppt_t_plateau_k;
+        let zfi2000 = def.ppt_orog_low_m * rg;
+        let zfi2500 = def.ppt_orog_high_m * rg;
         let zusdfi = 1.0 / (zfi2500 - zfi2000);
         let zalphac = -RDTDZ1 * rd / rg;
         let ztplat = pt0.min(ztx);
@@ -1811,6 +1908,7 @@ fn ppt_old_col(
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn pppmer_point_f64(
     prpress: f64,
     porog: f64,
@@ -1819,13 +1917,14 @@ fn pppmer_point_f64(
     ldqnh: bool,
     rd: f64,
     rg: f64,
+    extrap: &PpExtrapConfig,
 ) -> f64 {
-    let ztx = 290.5;
-    let zty = 255.0;
+    let ztx = extrap.ppgeop_t_max_k;
+    let zty = extrap.ppgeop_t_min_k;
     let zdtdzsg = -RDTDZ1 / rg;
 
     let (ztstar, zalpha) = if ldqnh {
-        let zt0 = 288.15;
+        let zt0 = extrap.qnh_t0_k;
         let zts = zt0 + (-zdtdzsg) * porog;
         let zorog = fortran_sign(porog.abs().max(1.0), porog);
         (zts, rd * (zt0 - zts) / zorog)
@@ -1859,23 +1958,34 @@ fn pppmer_point_f64(
     }
 }
 
-/// Single-point OpenIFS `PPPMER` mean sea-level pressure reduction (`pppmer.F90`).
+/// Single-point OpenIFS `PPPMER` mean sea-level pressure reduction (`pppmer.F90`) with explicit
+/// [`PpExtrapConfig`].
 #[inline]
-pub(crate) fn pppmer_point_with_tc<C: ThermoConstSource>(
+pub(crate) fn pppmer_point_with_config<C: ThermoConstSource>(
     prpress: f64,
     porog: f64,
     ptstar: f64,
     pt0: f64,
     ldqnh: bool,
     tc: C,
+    extrap: &PpExtrapConfig,
 ) -> f64 {
-    pppmer_point_f64(prpress, porog, ptstar, pt0, ldqnh, tc.rd(), tc.g())
+    pppmer_point_f64(prpress, porog, ptstar, pt0, ldqnh, tc.rd(), tc.g(), extrap)
 }
 
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn pppmer_point(prpress: f64, porog: f64, ptstar: f64, pt0: f64, ldqnh: bool) -> f64 {
-    pppmer_point_f64(prpress, porog, ptstar, pt0, ldqnh, RD, RG)
+    pppmer_point_f64(
+        prpress,
+        porog,
+        ptstar,
+        pt0,
+        ldqnh,
+        RD,
+        RG,
+        &PpExtrapConfig::default(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2159,6 +2269,7 @@ fn ppt_impl(
             icao_zp,
             rd,
             rg,
+            &PpExtrapConfig::default(),
         );
     }
     Ok(out)
@@ -2679,6 +2790,7 @@ fn ppgeop_impl(
             &icao_zp,
             rd,
             rg,
+            &PpExtrapConfig::default(),
         );
     }
     Ok(out)
@@ -2716,9 +2828,10 @@ fn pppmer_impl(
             format!("({}, {}, {})", orog.len(), t_star.len(), t0.len()),
         ));
     }
+    let def_extrap = PpExtrapConfig::default();
     let mut out = vec![0.0_f64; ncol];
     for j in 0..ncol {
-        out[j] = pppmer_point_f64(ps[j], orog[j], t_star[j], t0[j], false, rd, rg);
+        out[j] = pppmer_point_f64(ps[j], orog[j], t_star[j], t0[j], false, rd, rg, &def_extrap);
     }
     Ok(out)
 }
@@ -2827,13 +2940,16 @@ impl<'a> PpTargetKind<'a> {
 )]
 enum PpScalarOpKind {
     Ppq,
-    Ppt(CustomThermo),
+    Ppt {
+        tc: CustomThermo,
+        extrap: PpExtrapConfig,
+    },
 }
 
 impl PpScalarOpKind {
     #[inline]
     fn need_lnp(self) -> bool {
-        matches!(self, Self::Ppt(_))
+        matches!(self, Self::Ppt { .. })
     }
 
     #[inline]
@@ -2846,7 +2962,7 @@ impl PpScalarOpKind {
     ) {
         match self {
             Self::Ppq => tables.fill_linear_p_with_prefix(presh, presf, prefix),
-            Self::Ppt(_) => tables.fill_for_ppt_with_prefix(presh, presf, prefix),
+            Self::Ppt { .. } => tables.fill_for_ppt_with_prefix(presh, presf, prefix),
         }
     }
 }
@@ -2904,14 +3020,14 @@ fn run_pp_scalar_chunk(
     };
     let mut col_out = vec![0.0_f64; nout];
     let mut buf1 = vec![0.0_f64; nlev + 1];
-    let mut buf2 = if matches!(op, PpScalarOpKind::Ppt(_)) {
+    let mut buf2 = if matches!(op, PpScalarOpKind::Ppt { .. }) {
         vec![0.0_f64; nlev + 1]
     } else {
         Vec::new()
     };
     let mut custom_zp = [0.0_f64; 9];
     let (pr0, icao_zp): (Vec<f64>, &[f64; 9]) = match op {
-        PpScalarOpKind::Ppt(tc) => (
+        PpScalarOpKind::Ppt { tc, .. } => (
             vec![tc.rd(); nlev],
             resolve_icao_zp(
                 tc.rd(),
@@ -2952,7 +3068,7 @@ fn run_pp_scalar_chunk(
             PpScalarOpKind::Ppq => {
                 ppq_col(&tables, &brackets, p_slice, v_col, &mut col_out, &mut buf1);
             }
-            PpScalarOpKind::Ppt(tc) => {
+            PpScalarOpKind::Ppt { tc, extrap } => {
                 let tstar = v_col[nlev - 1];
                 ppt_col_f64(
                     &tables,
@@ -2971,6 +3087,7 @@ fn run_pp_scalar_chunk(
                     icao_zp,
                     tc.rd(),
                     tc.g(),
+                    &extrap,
                 );
             }
         }
@@ -3225,6 +3342,7 @@ pub fn pressure_ppt<T: FullposFloat>(
         ps,
         levels,
         resolve_custom_thermo(None)?,
+        PpExtrapConfig::default(),
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -3251,6 +3369,35 @@ pub fn pressure_ppt_with_constants<T: FullposFloat>(
         ps,
         levels,
         constants.into_effective_custom()?,
+        PpExtrapConfig::default(),
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Interpolate temperature `(ncol, nlev)` to 1D constant pressure levels using `PPT` with optional
+/// [`ThermodynamicConstants`] and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn pressure_ppt_with_config<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        levels,
+        resolve_custom_thermo(constants)?,
+        *extrap,
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -3266,7 +3413,9 @@ fn pressure_ppt_erased(
     ps: &[f64],
     levels: &[f64],
     tc: CustomThermo,
+    extrap: PpExtrapConfig,
 ) -> Result<FloatOutBuf> {
+    extrap.validate()?;
     let nout = levels.len();
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
@@ -3291,7 +3440,7 @@ fn pressure_ppt_erased(
             levels,
             lnp: &lnp_levels,
         },
-        PpScalarOpKind::Ppt(tc),
+        PpScalarOpKind::Ppt { tc, extrap },
     )
 }
 
@@ -3449,6 +3598,7 @@ pub fn column_pressure_ppt<T: FullposFloat>(
         ps,
         targets,
         resolve_custom_thermo(None)?,
+        PpExtrapConfig::default(),
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -3477,6 +3627,37 @@ pub fn column_pressure_ppt_with_constants<T: FullposFloat>(
         ps,
         targets,
         constants.into_effective_custom()?,
+        PpExtrapConfig::default(),
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Interpolate temperature `(ncol, nlev)` to 2D per-column target pressures `(ncol, nout)` using
+/// `PPT` with optional [`ThermodynamicConstants`] and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppt_with_config<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    targets: &[f64],
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    column_pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        targets,
+        resolve_custom_thermo(constants)?,
+        *extrap,
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -3493,7 +3674,9 @@ fn column_pressure_ppt_erased(
     ps: &[f64],
     targets: &[f64],
     tc: CustomThermo,
+    extrap: PpExtrapConfig,
 ) -> Result<FloatOutBuf> {
+    extrap.validate()?;
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
         return Err(FullposError::dim_mismatch(
@@ -3520,7 +3703,7 @@ fn column_pressure_ppt_erased(
         bk,
         ps,
         PpTargetKind::Column(targets),
-        PpScalarOpKind::Ppt(tc),
+        PpScalarOpKind::Ppt { tc, extrap },
     )
 }
 
@@ -3734,6 +3917,7 @@ pub fn hybrid_pressure_ppt<T: FullposFloat>(
         target_ak,
         target_bk,
         resolve_custom_thermo(None)?,
+        PpExtrapConfig::default(),
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -3762,6 +3946,37 @@ pub fn hybrid_pressure_ppt_with_constants<T: FullposFloat>(
         target_ak,
         target_bk,
         constants.into_effective_custom()?,
+        PpExtrapConfig::default(),
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` using
+/// `PPT` with optional [`ThermodynamicConstants`] and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn hybrid_pressure_ppt_with_config<T: FullposFloat>(
+    values: &[T],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    target_ak: &[f64],
+    target_bk: &[f64],
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    hybrid_pressure_ppt_erased(
+        FloatSlice::from_slice(values),
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        target_ak,
+        target_bk,
+        resolve_custom_thermo(constants)?,
+        *extrap,
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -3778,7 +3993,9 @@ fn hybrid_pressure_ppt_erased(
     target_ak: &[f64],
     target_bk: &[f64],
     tc: CustomThermo,
+    extrap: PpExtrapConfig,
 ) -> Result<FloatOutBuf> {
+    extrap.validate()?;
     let nout = validate_hybrid_ab(target_ak, target_bk, 1)?;
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     if values.len() != ncol * nlev {
@@ -3803,7 +4020,7 @@ fn hybrid_pressure_ppt_erased(
             ak: target_ak,
             bk: target_bk,
         },
-        PpScalarOpKind::Ppt(tc),
+        PpScalarOpKind::Ppt { tc, extrap },
     )
 }
 
@@ -3941,11 +4158,17 @@ pub fn ctstar_point_with_constants(
 }
 
 /// OpenIFS CY49R1 `PPGEOP` below-surface downward extrapolation coefficients `(ztstar, zalpha)`
-/// (`ppgeop.F90:306-327`).
+/// (`ppgeop.F90:306-327`) with explicit [`PpExtrapConfig`].
 #[inline]
-pub(crate) fn ppgeop_extrap_coeffs(ptstar: f64, orog: f64, rd: f64, rg: f64) -> (f64, f64) {
-    let ztx = 290.5;
-    let zty = 255.0;
+pub(crate) fn ppgeop_extrap_coeffs_with_config(
+    ptstar: f64,
+    orog: f64,
+    rd: f64,
+    rg: f64,
+    extrap: &PpExtrapConfig,
+) -> (f64, f64) {
+    let ztx = extrap.ppgeop_t_max_k;
+    let zty = extrap.ppgeop_t_min_k;
     let zdtdzsg = -RDTDZ1 / rg;
     let ztstar = if ptstar < zty {
         0.5 * (zty + ptstar)
@@ -4052,6 +4275,7 @@ fn ppgeop_col_f64(
     icao_zp: &[f64; 9],
     rd: f64,
     rg: f64,
+    extrap: &PpExtrapConfig,
 ) {
     let nlev = tables.nlev;
     // 1.1 Moist temperature departures from continuous ICAO standard atmosphere (ppgeop.F90:179-184)
@@ -4076,7 +4300,7 @@ fn ppgeop_col_f64(
     let (_, zstzh) = ppsta_eval_table(tables.presh[nlev], tables.ln_presh[nlev], icao_zp, rd, rg);
 
     // 1.6 Downward extrapolation coefficients (ppgeop.F90:306-327)
-    let (ztstar, zalpha) = ppgeop_extrap_coeffs(ptstar, orog, rd, rg);
+    let (ztstar, zalpha) = ppgeop_extrap_coeffs_with_config(ptstar, orog, rd, rg, extrap);
 
     let ln_psurf = tables.ln_presh[nlev];
     let ln_pbot = tables.ln_presf[nlev];
@@ -4135,6 +4359,7 @@ fn run_ppgeop_tile(
     tc: CustomThermo,
     inv_rg: f64,
     icao_zp: &[f64; 9],
+    extrap: &PpExtrapConfig,
     col_start: usize,
     mut out_chunk: FloatOutSlice<'_>,
 ) -> Result<()> {
@@ -4244,6 +4469,7 @@ fn run_ppgeop_tile(
             icao_zp,
             rd,
             rg,
+            extrap,
         );
 
         if inv_rg != 1.0 {
@@ -4273,7 +4499,9 @@ fn ppgeop_tiled_impl(
     targets_are_1d: bool,
     return_height: bool,
     tc: CustomThermo,
+    extrap: &PpExtrapConfig,
 ) -> Result<FloatOutBuf> {
+    extrap.validate()?;
     validate_batch_common(ncol, nlev, nout, ak, bk, ps)?;
     let total_in = ncol * nlev;
     if temperature.len() != total_in {
@@ -4365,6 +4593,7 @@ fn ppgeop_tiled_impl(
             tc,
             inv_rg,
             &icao_zp,
+            extrap,
             tile_idx * tile_cols,
             chunk,
         )
@@ -4402,6 +4631,7 @@ pub fn pressure_ppgeop<T: FullposFloat>(
         true,
         return_height,
         resolve_custom_thermo(None)?,
+        &PpExtrapConfig::default(),
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -4436,6 +4666,43 @@ pub fn pressure_ppgeop_with_constants<T: FullposFloat>(
         true,
         return_height,
         constants.into_effective_custom()?,
+        &PpExtrapConfig::default(),
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Diagnose geopotential `z` [m2 s-2] or `gh` \[m\] on constant pressure levels with optional
+/// [`ThermodynamicConstants`] and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn pressure_ppgeop_with_config<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    levels: &[f64],
+    return_height: bool,
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    ppgeop_tiled_impl(
+        FloatSlice::from_slice(temperature),
+        specific_humidity.map(FloatSlice::from_slice),
+        ncol,
+        nlev,
+        levels.len(),
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        true,
+        return_height,
+        resolve_custom_thermo(constants)?,
+        extrap,
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -4471,6 +4738,7 @@ pub fn column_pressure_ppgeop<T: FullposFloat>(
         false,
         return_height,
         resolve_custom_thermo(None)?,
+        &PpExtrapConfig::default(),
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -4506,6 +4774,44 @@ pub fn column_pressure_ppgeop_with_constants<T: FullposFloat>(
         false,
         return_height,
         constants.into_effective_custom()?,
+        &PpExtrapConfig::default(),
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Diagnose geopotential `z` [m2 s-2] or `gh` \[m\] on per-column target pressures with optional
+/// [`ThermodynamicConstants`] and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn column_pressure_ppgeop_with_config<T: FullposFloat>(
+    temperature: &[T],
+    specific_humidity: Option<&[T]>,
+    ncol: usize,
+    nlev: usize,
+    nout: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    targets: &[f64],
+    return_height: bool,
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    ppgeop_tiled_impl(
+        FloatSlice::from_slice(temperature),
+        specific_humidity.map(FloatSlice::from_slice),
+        ncol,
+        nlev,
+        nout,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        targets,
+        false,
+        return_height,
+        resolve_custom_thermo(constants)?,
+        extrap,
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -4533,6 +4839,7 @@ pub fn pppmer_batch<T: FullposFloat>(
         bottom_level_pressure,
         qnh,
         resolve_custom_thermo(None)?,
+        &PpExtrapConfig::default(),
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -4555,6 +4862,33 @@ pub fn pppmer_batch_with_constants<T: FullposFloat>(
         bottom_level_pressure,
         qnh,
         constants.into_effective_custom()?,
+        &PpExtrapConfig::default(),
+    )
+    .and_then(FloatOutBuf::into_vec)
+}
+
+/// Diagnose mean sea-level pressure (`msl` / `qnh`) \[Pa\] with optional [`ThermodynamicConstants`]
+/// and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn pppmer_batch_with_config<T: FullposFloat>(
+    ps: &[T],
+    orography_geopotential: &[T],
+    t_star: &[T],
+    t0: Option<&[T]>,
+    bottom_level_pressure: Option<&[f64]>,
+    qnh: bool,
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    pppmer_batch_impl(
+        FloatSlice::from_slice(ps),
+        FloatSlice::from_slice(orography_geopotential),
+        FloatSlice::from_slice(t_star),
+        t0.map(FloatSlice::from_slice),
+        bottom_level_pressure,
+        qnh,
+        resolve_custom_thermo(constants)?,
+        extrap,
     )
     .and_then(FloatOutBuf::into_vec)
 }
@@ -4570,6 +4904,7 @@ fn run_pppmer_tile(
     qnh: bool,
     rd: f64,
     rg: f64,
+    extrap: &PpExtrapConfig,
     col_start: usize,
     mut out_chunk: FloatOutSlice<'_>,
 ) -> Result<()> {
@@ -4627,7 +4962,7 @@ fn run_pppmer_tile(
                 (ts_in, final_t0)
             };
 
-            out_buf[i] = pppmer_point_f64(ps_j, orog_j, eff_tstar, eff_t0, qnh, rd, rg);
+            out_buf[i] = pppmer_point_f64(ps_j, orog_j, eff_tstar, eff_t0, qnh, rd, rg, extrap);
         }
         out_chunk.write_f64(off..off + n, &out_buf[..n]);
         off += n;
@@ -4635,6 +4970,7 @@ fn run_pppmer_tile(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn pppmer_batch_impl(
     ps: FloatSlice<'_>,
@@ -4644,7 +4980,9 @@ fn pppmer_batch_impl(
     bottom_level_pressure: Option<&[f64]>,
     qnh: bool,
     tc: CustomThermo,
+    extrap: &PpExtrapConfig,
 ) -> Result<FloatOutBuf> {
+    extrap.validate()?;
     let ncol = ps.len();
     if ncol == 0 {
         return Err(FullposError::InvalidArgument(
@@ -4689,6 +5027,7 @@ fn pppmer_batch_impl(
             qnh,
             rd,
             rg,
+            extrap,
             tile_idx * tile_cols,
             chunk,
         )
@@ -4734,6 +5073,31 @@ pub fn diagnose_msl_with_constants<T: FullposFloat>(
         bottom_level_pressure,
         qnh,
         constants,
+    )
+}
+
+/// Diagnose mean sea-level pressure (`msl` / `qnh`) \[Pa\] with optional [`ThermodynamicConstants`]
+/// and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_msl_with_config<T: FullposFloat>(
+    ps: &[T],
+    orography_geopotential: &[T],
+    t_star: &[T],
+    t0: Option<&[T]>,
+    bottom_level_pressure: Option<&[f64]>,
+    qnh: bool,
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    pppmer_batch_with_config(
+        ps,
+        orography_geopotential,
+        t_star,
+        t0,
+        bottom_level_pressure,
+        qnh,
+        constants,
+        extrap,
     )
 }
 
@@ -5404,5 +5768,87 @@ mod tier1_parity_tests {
         let out = pressure_ppt(&values, ncol, nlev, &ak, &bk, &ps, &levels).unwrap();
         assert_eq!(out.len(), ncol * nout);
         assert!(out.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_pp_extrap_config_sensitivity_and_validation() {
+        let def = PpExtrapConfig::default();
+        assert!(def.validate().is_ok());
+        assert!(PpExtrapConfig {
+            ppt_orog_high_m: 1500.0,
+            ppt_orog_low_m: 2000.0,
+            ..def
+        }
+        .validate()
+        .is_err());
+
+        let ak = [0.0, 20_000.0, 0.0];
+        let bk = [0.0, 0.5, 1.0];
+        let ps = [90_000.0_f64];
+        let orog = [2500.0 * RG];
+        let t = [240.0_f64, 295.0];
+        let levels = [100_000.0_f64];
+        let g_def = pressure_ppgeop_with_config(
+            &t, None, 1, 2, &ak, &bk, &ps, &orog, &levels, false, None, &def,
+        )
+        .unwrap();
+        let g_cus = pressure_ppgeop_with_config(
+            &t,
+            None,
+            1,
+            2,
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            &levels,
+            false,
+            None,
+            &PpExtrapConfig {
+                ppgeop_t_max_k: 285.0,
+                ..def
+            },
+        )
+        .unwrap();
+        assert!((g_def[0] - g_cus[0]).abs() > 1.0);
+
+        let msl_def =
+            diagnose_msl_with_config(&ps, &orog, &[296.0], None, None, true, None, &def).unwrap();
+        let msl_cus = diagnose_msl_with_config(
+            &ps,
+            &orog,
+            &[296.0],
+            None,
+            None,
+            true,
+            None,
+            &PpExtrapConfig {
+                qnh_t0_k: 292.0,
+                ..def
+            },
+        )
+        .unwrap();
+        assert!((msl_def[0] - msl_cus[0]).abs() > 10.0);
+
+        // Regression: ppt_orog_low_m = 0.0 at porog <= 0.0 must not collapse via 0.0/0.0 -> NaN -> 0.0
+        let zero_low = PpExtrapConfig {
+            ppt_orog_low_m: 0.0,
+            ..def
+        };
+        let alpha_def = ppt_extrap_alpha_with_config(0.0, 285.0, RD, RG, &def);
+        let alpha_zero_0 = ppt_extrap_alpha_with_config(0.0, 285.0, RD, RG, &zero_low);
+        let alpha_zero_neg = ppt_extrap_alpha_with_config(-100.0, 285.0, RD, RG, &zero_low);
+        assert!((alpha_zero_0 - alpha_def).abs() <= 1e-15);
+        assert!((alpha_zero_neg - alpha_def).abs() <= 1e-15);
+
+        let ak3 = [0.0, 20_000.0, 40_000.0, 0.0];
+        let bk3 = [0.0, 0.0, 0.5, 1.0];
+        let t3 = [220.0_f64, 260.0, 285.0];
+        let ppt_def =
+            pressure_ppt_with_config(&t3, 1, 3, &ak3, &bk3, &ps, &[105_000.0], None, &def).unwrap();
+        let ppt_zero_low =
+            pressure_ppt_with_config(&t3, 1, 3, &ak3, &bk3, &ps, &[105_000.0], None, &zero_low)
+                .unwrap();
+        assert!((ppt_zero_low[0] - ppt_def[0]).abs() <= 1e-12);
     }
 }

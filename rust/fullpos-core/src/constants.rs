@@ -246,3 +246,9 @@ pub const TOPPRES: f64 = 0.1;
 pub const RHYDR0: f64 = LN_2;
 /// Default FULLPOS missing/undefined fill value (`PUNDEF`).
 pub const PUNDEF: f64 = 1.0e20;
+/// Bolton (1980) LCL temperature offset \[K\] (`56.0`).
+pub const BOLTON_LCL_T_OFFSET: f64 = 56.0;
+/// Bolton (1980) LCL logarithmic denominator \[K\] (`800.0`).
+pub const BOLTON_LCL_DENOM: f64 = 800.0;
+/// Default wind-gust convective stability ratio `RUGNA / RUGNB` (`0.5 / 12.0`).
+pub const DEFAULT_GUST_STAB_RATIO: f64 = 0.5 / 12.0;

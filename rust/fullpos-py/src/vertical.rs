@@ -15,14 +15,13 @@ use pyo3::types::PyBool;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_1d, borrow_1d_or_2d, borrow_2d_c, borrow_float_1d, borrow_float_2d_c,
-    borrow_float_2d_c_checked, borrow_float_nd_c, borrow_opt_2d_c_checked,
-    borrow_opt_float_2d_c_checked, check_shape_2d, dispatch_f32_f64, dispatch_float_2pair,
-    dispatch_float_2vec, dispatch_float_vec, extract_mapping_items, extract_opt_1d_f64,
-    extract_opt_f64, extract_opt_float_1d, into_c_pyarray2, into_pyarray1, into_pyarray_float_1d,
-    into_pyarray_float_2d, into_pyarray_float_dyn, is_auto_str, is_f32_ndarray, is_f32_ndim,
-    unknown_key_err, value_err, Buf1D, Buf1Or2D, Buf2D, FfiFloat, FloatBuf1D, FloatBuf2D,
-    FloatSlice, OwnedFloatVec,
+    apply_f64_mapping_overrides, apply_f64_usize_mapping_overrides, borrow_1d, borrow_1d_or_2d,
+    borrow_2d_c, borrow_float_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_float_nd_c,
+    borrow_opt_2d_c_checked, borrow_opt_float_2d_c_checked, check_shape_2d, dispatch_f32_f64,
+    dispatch_float_2pair, dispatch_float_2vec, dispatch_float_vec, extract_opt_1d_f64,
+    extract_opt_float_1d, into_c_pyarray2, into_pyarray1, into_pyarray_float_1d,
+    into_pyarray_float_2d, into_pyarray_float_dyn, is_f32_ndarray, is_f32_ndim, value_err, Buf1D,
+    Buf1Or2D, Buf2D, FfiFloat, FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
@@ -485,7 +484,7 @@ fn pressure_ppq<'py>(
 
 /// Interpolate temperature `(ncol, nlev)` to constant pressure levels with OpenIFS `PPT`.
 #[pyfunction]
-#[pyo3(signature = (values, ak, bk, ps, levels, constants=None))]
+#[pyo3(signature = (values, ak, bk, ps, levels, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn pressure_ppt<'py>(
     py: Python<'py>,
@@ -495,8 +494,10 @@ fn pressure_ppt<'py>(
     ps: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
     pp_scalar_body!(
         py,
         values,
@@ -506,11 +507,16 @@ fn pressure_ppt<'py>(
         ps,
         levels,
         |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
-            call_tc!(
+            fullpos_vertical::pressure_ppt_with_config(
+                v_s,
+                ncol,
+                nlev,
+                ak_s,
+                bk_s,
+                ps_s,
+                lv_s,
                 tc_opt.as_ref(),
-                fullpos_vertical::pressure_ppt_with_constants,
-                fullpos_vertical::pressure_ppt,
-                (v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+                &extrap,
             )
         }
     )
@@ -666,7 +672,7 @@ fn column_pressure_ppq<'py>(
 
 /// Interpolate temperature `(ncol, nlev)` to per-column target pressures with OpenIFS `PPT`.
 #[pyfunction]
-#[pyo3(signature = (values, ak, bk, ps, targets, constants=None))]
+#[pyo3(signature = (values, ak, bk, ps, targets, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn column_pressure_ppt<'py>(
     py: Python<'py>,
@@ -676,8 +682,10 @@ fn column_pressure_ppt<'py>(
     ps: &Bound<'py, PyAny>,
     targets: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
     column_pp_scalar_body!(
         py,
         values,
@@ -687,11 +695,17 @@ fn column_pressure_ppt<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            call_tc!(
+            fullpos_vertical::column_pressure_ppt_with_config(
+                v_s,
+                ncol,
+                nlev,
+                nout,
+                ak_s,
+                bk_s,
+                ps_s,
+                tgt_s,
                 tc_opt.as_ref(),
-                fullpos_vertical::column_pressure_ppt_with_constants,
-                fullpos_vertical::column_pressure_ppt,
-                (v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+                &extrap,
             )
         }
     )
@@ -753,7 +767,7 @@ fn hybrid_pressure_ppq<'py>(
 
 /// Interpolate temperature `(ncol, nlev)` to target hybrid levels `(target_ak, target_bk)` with `PPT`.
 #[pyfunction]
-#[pyo3(signature = (values, ak, bk, ps, target_ak, target_bk, constants=None))]
+#[pyo3(signature = (values, ak, bk, ps, target_ak, target_bk, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn hybrid_pressure_ppt<'py>(
     py: Python<'py>,
@@ -764,8 +778,10 @@ fn hybrid_pressure_ppt<'py>(
     target_ak: &Bound<'py, PyAny>,
     target_bk: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
     hybrid_pp_scalar_body!(
         py,
         values,
@@ -775,11 +791,17 @@ fn hybrid_pressure_ppt<'py>(
         target_ak,
         target_bk,
         |v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s| {
-            call_tc!(
+            fullpos_vertical::hybrid_pressure_ppt_with_config(
+                v_s,
+                ncol,
+                nlev,
+                ak_s,
+                bk_s,
+                ps_s,
+                tak_s,
+                tbk_s,
                 tc_opt.as_ref(),
-                fullpos_vertical::hybrid_pressure_ppt_with_constants,
-                fullpos_vertical::hybrid_pressure_ppt,
-                (v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+                &extrap,
             )
         }
     )
@@ -889,7 +911,7 @@ fn theta_pressures<'py>(
 
 /// Compute isothermal target pressures with OpenIFS CY49R1 `PPLTW`/`FPPS`.
 #[pyfunction]
-#[pyo3(signature = (temperature, ak, bk, ps, levels, constants=None))]
+#[pyo3(signature = (temperature, ak, bk, ps, levels, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn temperature_pressures<'py>(
     py: Python<'py>,
@@ -899,8 +921,10 @@ fn temperature_pressures<'py>(
     ps: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
     let t_b = borrow_2d_c::<f64>(py, temperature, "temperature", "float64")?;
     let (ncol, nlev) = t_b.shape();
     let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
@@ -912,13 +936,20 @@ fn temperature_pressures<'py>(
         lv_b.as_slice(),
     );
     let nout = lv_s.len();
-    let out = call_tc!(
-        detach py,
-        tc_opt.as_ref(),
-        fullpos_vertical::temperature_pressures_with_constants,
-        fullpos_vertical::temperature_pressures,
-        (t_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
-    );
+    let out = detach_scoped(py, || {
+        fullpos_vertical::temperature_pressures_with_config(
+            t_s,
+            ncol,
+            nlev,
+            ak_s,
+            bk_s,
+            ps_s,
+            lv_s,
+            tc_opt.as_ref(),
+            &extrap,
+        )
+    })
+    .map_err(error_to_py)?;
     into_c_pyarray2(py, out, ncol, nout)
 }
 
@@ -934,9 +965,11 @@ fn height_pressures_impl<'py>(
     orography_geopotential: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
     above_sea: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
     let t_b = borrow_2d_c::<f64>(py, temperature, "temperature", "float64")?;
     let (ncol, nlev) = t_b.shape();
     let (ak_b, bk_b, ps_b, lv_b) = extract_hybrid_4(py, ak, bk, ps, levels, "levels")?;
@@ -965,18 +998,32 @@ fn height_pressures_impl<'py>(
     let nout = lv_s.len();
     let out = detach_scoped(py, || {
         if above_sea {
-            call_tc!(
+            fullpos_vertical::height_above_sea_pressures_with_config(
+                t_s,
+                q_s,
+                ncol,
+                nlev,
+                ak_s,
+                bk_s,
+                ps_s,
+                orog_s,
+                lv_s,
                 tc_opt.as_ref(),
-                fullpos_vertical::height_above_sea_pressures_with_constants,
-                fullpos_vertical::height_above_sea_pressures,
-                (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s)
+                &extrap,
             )
         } else {
-            call_tc!(
+            fullpos_vertical::height_above_orography_pressures_with_config(
+                t_s,
+                q_s,
+                ncol,
+                nlev,
+                ak_s,
+                bk_s,
+                ps_s,
+                orog_s,
+                lv_s,
                 tc_opt.as_ref(),
-                fullpos_vertical::height_above_orography_pressures_with_constants,
-                fullpos_vertical::height_above_orography_pressures,
-                (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s)
+                &extrap,
             )
         }
     })
@@ -986,7 +1033,7 @@ fn height_pressures_impl<'py>(
 
 /// Compute height-above-orography target pressures with OpenIFS `GPHPRE`/`GPGEO`/`FPPS`.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, orography_geopotential, levels, constants=None))]
+#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, orography_geopotential, levels, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn height_above_orography_pressures<'py>(
     py: Python<'py>,
@@ -998,6 +1045,7 @@ fn height_above_orography_pressures<'py>(
     orography_geopotential: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     height_pressures_impl(
         py,
@@ -1009,13 +1057,14 @@ fn height_above_orography_pressures<'py>(
         orography_geopotential,
         levels,
         constants,
+        extrap_config,
         false,
     )
 }
 
 /// Compute height-above-mean-sea-level target pressures with OpenIFS `GPHPRE`/`GPGEO`/`FPPS`.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, orography_geopotential, levels, constants=None))]
+#[pyo3(signature = (temperature, specific_humidity, ak, bk, ps, orography_geopotential, levels, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn height_above_sea_pressures<'py>(
     py: Python<'py>,
@@ -1027,6 +1076,7 @@ fn height_above_sea_pressures<'py>(
     orography_geopotential: &Bound<'py, PyAny>,
     levels: &Bound<'py, PyAny>,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     height_pressures_impl(
         py,
@@ -1038,6 +1088,7 @@ fn height_above_sea_pressures<'py>(
         orography_geopotential,
         levels,
         constants,
+        extrap_config,
         true,
     )
 }
@@ -1172,7 +1223,7 @@ fn diagnose_potential_vorticity<'py>(
 /// Diagnose geopotential `z` [m2 s-2] (or geopotential height `gh` [m] when `return_height=True`)
 /// on constant pressure levels with OpenIFS CY49R1 `GPHPRE`/`GPRCP`/`GPGEO`/`CTSTAR`/`PPGEOP`.
 #[pyfunction]
-#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, levels, specific_humidity=None, return_height=false, constants=None))]
+#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, levels, specific_humidity=None, return_height=false, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn pressure_ppgeop<'py>(
     py: Python<'py>,
@@ -1185,8 +1236,10 @@ fn pressure_ppgeop<'py>(
     specific_humidity: Option<&Bound<'py, PyAny>>,
     return_height: bool,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
     let (ak_b, bk_b, ps_b, orog_b) = extract_hybrid_4(
         py,
         ak,
@@ -1218,13 +1271,24 @@ fn pressure_ppgeop<'py>(
 
     let out = dispatch_f32_f64!(use_f32, |T| {
         let (t_s, q_s) = (T::from_2d(&t_b)?, T::opt_2d(&q_b)?);
-        T::into_owned(call_tc!(
-            detach py,
-            tc_opt.as_ref(),
-            fullpos_vertical::pressure_ppgeop_with_constants,
-            fullpos_vertical::pressure_ppgeop,
-            (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, orog_s, lv_s, return_height)
-        ))
+        let res = detach_scoped(py, || {
+            fullpos_vertical::pressure_ppgeop_with_config(
+                t_s,
+                q_s,
+                ncol,
+                nlev,
+                ak_s,
+                bk_s,
+                ps_s,
+                orog_s,
+                lv_s,
+                return_height,
+                tc_opt.as_ref(),
+                &extrap,
+            )
+        })
+        .map_err(error_to_py)?;
+        T::into_owned(res)
     });
     into_pyarray_float_2d(py, out, ncol, nout)
 }
@@ -1232,7 +1296,7 @@ fn pressure_ppgeop<'py>(
 /// Diagnose geopotential `z` [m2 s-2] (or `gh` [m] when `return_height=True`)
 /// on per-column target pressures `(ncol, nout)` with OpenIFS CY49R1 `PPGEOP`.
 #[pyfunction]
-#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, targets, specific_humidity=None, return_height=false, constants=None))]
+#[pyo3(signature = (temperature, ak, bk, ps, orography_geopotential, targets, specific_humidity=None, return_height=false, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn column_pressure_ppgeop<'py>(
     py: Python<'py>,
@@ -1245,8 +1309,10 @@ fn column_pressure_ppgeop<'py>(
     specific_humidity: Option<&Bound<'py, PyAny>>,
     return_height: bool,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
     let (ak_b, bk_b, ps_b, tgt_b) = extract_column_targets(py, ak, bk, ps, targets)?;
     let orog_b = borrow_1d::<f64>(
         py,
@@ -1277,12 +1343,8 @@ fn column_pressure_ppgeop<'py>(
 
     let out = dispatch_f32_f64!(use_f32, |T| {
         let (t_s, q_s) = (T::from_2d(&t_b)?, T::opt_2d(&q_b)?);
-        T::into_owned(call_tc!(
-            detach py,
-            tc_opt.as_ref(),
-            fullpos_vertical::column_pressure_ppgeop_with_constants,
-            fullpos_vertical::column_pressure_ppgeop,
-            (
+        let res = detach_scoped(py, || {
+            fullpos_vertical::column_pressure_ppgeop_with_config(
                 t_s,
                 q_s,
                 ncol,
@@ -1294,15 +1356,19 @@ fn column_pressure_ppgeop<'py>(
                 orog_s,
                 tgt_s,
                 return_height,
+                tc_opt.as_ref(),
+                &extrap,
             )
-        ))
+        })
+        .map_err(error_to_py)?;
+        T::into_owned(res)
     });
     into_pyarray_float_2d(py, out, ncol, nout)
 }
 
 /// Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] via OpenIFS CY49R1 `CTSTAR` + `PPPMER`.
 #[pyfunction]
-#[pyo3(signature = (ps, orography_geopotential, t_star, t0=None, bottom_level_pressure=None, qnh=false, constants=None))]
+#[pyo3(signature = (ps, orography_geopotential, t_star, t0=None, bottom_level_pressure=None, qnh=false, constants=None, extrap_config=None))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_msl_pressure<'py>(
     py: Python<'py>,
@@ -1313,8 +1379,10 @@ fn diagnose_msl_pressure<'py>(
     bottom_level_pressure: Option<&Bound<'py, PyAny>>,
     qnh: bool,
     constants: Option<&Bound<'py, PyAny>>,
+    extrap_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let extrap = pp_extrap_config_from_opt(py, extrap_config)?;
     let pbot_b = extract_opt_1d_f64(py, bottom_level_pressure, "bottom_level_pressure")?;
     let pbot_s = pbot_b.as_ref().map(Buf1D::as_slice);
 
@@ -1338,13 +1406,20 @@ fn diagnose_msl_pressure<'py>(
             T::from_1d(&ts_b)?,
             T::opt_1d(&t0_b)?,
         );
-        T::into_owned(call_tc!(
-            detach py,
-            tc_opt.as_ref(),
-            fullpos_vertical::diagnose_msl_with_constants,
-            fullpos_vertical::diagnose_msl,
-            (ps_s, orog_s, ts_s, t0_s, pbot_s, qnh)
-        ))
+        let res = detach_scoped(py, || {
+            fullpos_vertical::diagnose_msl_with_config(
+                ps_s,
+                orog_s,
+                ts_s,
+                t0_s,
+                pbot_s,
+                qnh,
+                tc_opt.as_ref(),
+                &extrap,
+            )
+        })
+        .map_err(error_to_py)?;
+        T::into_owned(res)
     });
     Ok(into_pyarray_float_1d(py, out))
 }
@@ -1469,120 +1544,126 @@ fn seapre_level_search<'py>(
     }
 }
 
-const TROPOPAUSE_CONFIG_FIELDS: [&str; 10] = [
-    "wmo_lapse_rate",
-    "wmo_p_min_pa",
-    "wmo_p_max_pa",
-    "wmo_check_depth_m",
-    "troplev_n2_threshold",
-    "troplev_p_min_pa",
-    "troplev_p_max_pa",
-    "troplev_q_min",
-    "troplev_q_lower",
-    "troplev_layer_depth_m",
-];
-
-#[inline]
-fn set_opt_f64(dst: &mut f64, default: f64, val: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
-    *dst = extract_opt_f64(Some(val), name)?.unwrap_or(default);
-    Ok(())
-}
-
 #[inline(never)]
 pub(crate) fn tropopause_config_from_opt(
     py: Python<'_>,
     obj: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<fullpos_vertical::TropopauseConfig> {
-    let def = fullpos_vertical::TropopauseConfig::default();
-    let Some(val) = obj else {
-        return Ok(def);
-    };
-    if val.is_none() || is_auto_str(val) {
-        return Ok(def);
-    }
-    let items = extract_mapping_items(py, val, "TropopauseConfig")?;
-    let mut cfg = def;
-    for (k, v) in items {
-        match k.as_str() {
-            "wmo_lapse_rate" => {
-                set_opt_f64(&mut cfg.wmo_lapse_rate, def.wmo_lapse_rate, &v, &k)?;
-            }
-            "wmo_p_min_pa" => set_opt_f64(&mut cfg.wmo_p_min_pa, def.wmo_p_min_pa, &v, &k)?,
-            "wmo_p_max_pa" => set_opt_f64(&mut cfg.wmo_p_max_pa, def.wmo_p_max_pa, &v, &k)?,
-            "wmo_check_depth_m" => {
-                set_opt_f64(&mut cfg.wmo_check_depth_m, def.wmo_check_depth_m, &v, &k)?;
-            }
-            "troplev_n2_threshold" => {
-                set_opt_f64(
-                    &mut cfg.troplev_n2_threshold,
-                    def.troplev_n2_threshold,
-                    &v,
-                    &k,
-                )?;
-            }
-            "troplev_p_min_pa" => {
-                set_opt_f64(&mut cfg.troplev_p_min_pa, def.troplev_p_min_pa, &v, &k)?;
-            }
-            "troplev_p_max_pa" => {
-                set_opt_f64(&mut cfg.troplev_p_max_pa, def.troplev_p_max_pa, &v, &k)?;
-            }
-            "troplev_q_min" => set_opt_f64(&mut cfg.troplev_q_min, def.troplev_q_min, &v, &k)?,
-            "troplev_q_lower" => {
-                set_opt_f64(&mut cfg.troplev_q_lower, def.troplev_q_lower, &v, &k)?;
-            }
-            "troplev_layer_depth_m" => {
-                set_opt_f64(
-                    &mut cfg.troplev_layer_depth_m,
-                    def.troplev_layer_depth_m,
-                    &v,
-                    &k,
-                )?;
-            }
-            _ => {
-                return Err(unknown_key_err(
-                    "TropopauseConfig",
-                    &k,
-                    &TROPOPAUSE_CONFIG_FIELDS,
-                ));
-            }
-        }
-    }
+    let mut cfg = fullpos_vertical::TropopauseConfig::default();
+    let _ = apply_f64_mapping_overrides(
+        py,
+        obj,
+        "TropopauseConfig",
+        &mut [
+            ("wmo_lapse_rate", &mut cfg.wmo_lapse_rate),
+            ("wmo_p_min_pa", &mut cfg.wmo_p_min_pa),
+            ("wmo_p_max_pa", &mut cfg.wmo_p_max_pa),
+            ("wmo_check_depth_m", &mut cfg.wmo_check_depth_m),
+            ("troplev_n2_threshold", &mut cfg.troplev_n2_threshold),
+            ("troplev_p_min_pa", &mut cfg.troplev_p_min_pa),
+            ("troplev_p_max_pa", &mut cfg.troplev_p_max_pa),
+            ("troplev_q_min", &mut cfg.troplev_q_min),
+            ("troplev_q_lower", &mut cfg.troplev_q_lower),
+            ("troplev_layer_depth_m", &mut cfg.troplev_layer_depth_m),
+        ],
+    )?;
     cfg.validate().map_err(error_to_py)?;
     Ok(cfg)
 }
-
-const CAPE_BOUNDS_FIELDS: [&str; 5] = ["t_min", "t_max", "q_min", "q_max", "min_deriv"];
 
 #[inline(never)]
 fn cape_bounds_from_opt(
     py: Python<'_>,
     obj: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<fullpos_vertical::CapeBounds> {
-    let def = fullpos_vertical::CapeBounds::from_runtime_config();
-    let Some(val) = obj else {
-        def.validate().map_err(error_to_py)?;
-        return Ok(def);
-    };
-    if val.is_none() || is_auto_str(val) {
-        def.validate().map_err(error_to_py)?;
-        return Ok(def);
-    }
-    let items = extract_mapping_items(py, val, "CapeBounds")?;
-    let mut bounds = def;
-    for (k, v) in items {
-        match k.as_str() {
-            "t_min" => set_opt_f64(&mut bounds.t_min, def.t_min, &v, &k)?,
-            "t_max" => set_opt_f64(&mut bounds.t_max, def.t_max, &v, &k)?,
-            "q_min" => set_opt_f64(&mut bounds.q_min, def.q_min, &v, &k)?,
-            "q_max" => set_opt_f64(&mut bounds.q_max, def.q_max, &v, &k)?,
-            "min_deriv" => set_opt_f64(&mut bounds.min_deriv, def.min_deriv, &v, &k)?,
-            _ => {
-                return Err(unknown_key_err("CapeBounds", &k, &CAPE_BOUNDS_FIELDS));
-            }
-        }
-    }
+    let mut bounds = fullpos_vertical::CapeBounds::from_runtime_config();
+    let _ = apply_f64_mapping_overrides(
+        py,
+        obj,
+        "CapeBounds",
+        &mut [
+            ("t_min", &mut bounds.t_min),
+            ("t_max", &mut bounds.t_max),
+            ("q_min", &mut bounds.q_min),
+            ("q_max", &mut bounds.q_max),
+            ("min_deriv", &mut bounds.min_deriv),
+        ],
+    )?;
     bounds.validate().map_err(error_to_py)?;
     Ok(bounds)
+}
+
+#[inline(never)]
+pub(crate) fn ppthpw_config_from_opt(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<fullpos_vertical::PpThpwConfig> {
+    let mut cfg = fullpos_vertical::PpThpwConfig::default();
+    let _ = apply_f64_mapping_overrides(
+        py,
+        obj,
+        "PpThpwConfig",
+        &mut [
+            ("zepsp", &mut cfg.zepsp),
+            ("zepsrh", &mut cfg.zepsrh),
+            ("ztmin", &mut cfg.ztmin),
+            ("ztmax", &mut cfg.ztmax),
+        ],
+    )?;
+    cfg.validate().map_err(error_to_py)?;
+    Ok(cfg)
+}
+
+#[inline(never)]
+pub(crate) fn bunkers_config_from_opt(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+    mut cfg: fullpos_vertical::BunkersConfig,
+) -> PyResult<fullpos_vertical::BunkersConfig> {
+    let _ = apply_f64_usize_mapping_overrides(
+        py,
+        obj,
+        "BunkersConfig",
+        &mut [
+            ("mean_bottom_m", &mut cfg.mean_bottom_m),
+            ("mean_top_m", &mut cfg.mean_top_m),
+            ("low_bottom_m", &mut cfg.low_bottom_m),
+            ("low_top_m", &mut cfg.low_top_m),
+            ("high_bottom_m", &mut cfg.high_bottom_m),
+            ("high_top_m", &mut cfg.high_top_m),
+            ("storm_deviation", &mut cfg.storm_deviation),
+        ],
+        &mut [
+            ("mean_npts", &mut cfg.mean_npts),
+            ("shear_npts", &mut cfg.shear_npts),
+        ],
+    )?;
+    cfg.validate().map_err(error_to_py)?;
+    Ok(cfg)
+}
+
+#[inline(never)]
+pub(crate) fn pp_extrap_config_from_opt(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+) -> PyResult<fullpos_vertical::PpExtrapConfig> {
+    let mut cfg = fullpos_vertical::PpExtrapConfig::default();
+    let _ = apply_f64_mapping_overrides(
+        py,
+        obj,
+        "PpExtrapConfig",
+        &mut [
+            ("ppt_t_plateau_k", &mut cfg.ppt_t_plateau_k),
+            ("ppt_orog_low_m", &mut cfg.ppt_orog_low_m),
+            ("ppt_orog_high_m", &mut cfg.ppt_orog_high_m),
+            ("ppgeop_t_max_k", &mut cfg.ppgeop_t_max_k),
+            ("ppgeop_t_min_k", &mut cfg.ppgeop_t_min_k),
+            ("qnh_t0_k", &mut cfg.qnh_t0_k),
+            ("hextrap_m", &mut cfg.hextrap_m),
+        ],
+    )?;
+    cfg.validate().map_err(error_to_py)?;
+    Ok(cfg)
 }
 
 /// Diagnose tropopause (`mode=0` OpenIFS `TROPLEV` thermal, `mode=1` `TROPLEV` humidity, `mode=2` WMO 2 K/km, `mode=3` `TROPLEV` layer lower boundary, `mode=4` `TROPLEV` discrete WMO).
@@ -1832,7 +1913,7 @@ fn convert_vertical_velocity<'py>(
 
 /// Diagnose wet-bulb potential temperature `theta_w` [K] via OpenIFS CY49R1 `PPTHPW`.
 #[pyfunction]
-#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, ql=None, qi=None, lneige=true, nbiter=5, constants=None))]
+#[pyo3(signature = (temperature, specific_humidity, pressure=None, ak=None, bk=None, ps=None, ql=None, qi=None, lneige=true, nbiter=5, constants=None, config=None))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_wet_bulb_potential_temperature<'py>(
     py: Python<'py>,
@@ -1847,8 +1928,10 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
     lneige: bool,
     nbiter: usize,
     constants: Option<&Bound<'py, PyAny>>,
+    config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let tc_opt = extract_constants(py, constants)?;
+    let thpw_cfg = ppthpw_config_from_opt(py, config)?;
     let has_hybrid = check_pressure_or_hybrid_flag(
         pressure,
         ak,
@@ -1881,13 +1964,25 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
                 T::opt_2d(&ql_b)?,
                 T::opt_2d(&qi_b)?,
             );
-            T::into_owned(call_tc!(
-                detach py,
-                tc_opt.as_ref(),
-                fullpos_vertical::ppthpw_hybrid_with_constants,
-                fullpos_vertical::ppthpw_hybrid,
-                (t_s, q_s, ql_s, qi_s, ncol, nlev, ak_s, bk_s, ps_s, lneige, nbiter)
-            ))
+            let res = detach_scoped(py, || {
+                fullpos_vertical::ppthpw_hybrid_with_config(
+                    t_s,
+                    q_s,
+                    ql_s,
+                    qi_s,
+                    ncol,
+                    nlev,
+                    ak_s,
+                    bk_s,
+                    ps_s,
+                    lneige,
+                    nbiter,
+                    &thpw_cfg,
+                    tc_opt.as_ref(),
+                )
+            })
+            .map_err(error_to_py)?;
+            T::into_owned(res)
         });
         into_pyarray_float_2d(py, out, ncol, nlev)
     } else {
@@ -1912,13 +2007,24 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
                 T::opt_2d(&ql_b)?,
                 T::opt_2d(&qi_b)?,
             );
-            T::into_owned(call_tc!(
-                detach py,
-                tc_opt.as_ref(),
-                fullpos_vertical::ppthpw_with_constants,
-                fullpos_vertical::ppthpw,
-                (t_s, q_s, ql_s, qi_s, p_s, ncol, nlev, p_is_1d, lneige, nbiter)
-            ))
+            let res = detach_scoped(py, || {
+                fullpos_vertical::ppthpw_with_config(
+                    t_s,
+                    q_s,
+                    ql_s,
+                    qi_s,
+                    p_s,
+                    ncol,
+                    nlev,
+                    p_is_1d,
+                    lneige,
+                    nbiter,
+                    &thpw_cfg,
+                    tc_opt.as_ref(),
+                )
+            })
+            .map_err(error_to_py)?;
+            T::into_owned(res)
         });
         into_pyarray_float_2d(py, out, ncol, nlev)
     }
@@ -1953,7 +2059,8 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
     rh_cls=None,
     klevst=None,
     constants=None,
-    bounds=None
+    bounds=None,
+    ladae_rh_factor=1.3
 ))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn diagnose_cape_cin<'py>(
@@ -1983,6 +2090,7 @@ fn diagnose_cape_cin<'py>(
     klevst: Option<i32>,
     constants: Option<&Bound<'py, PyAny>>,
     bounds: Option<&Bound<'py, PyAny>>,
+    ladae_rh_factor: f64,
 ) -> PyResult<(
     Bound<'py, PyAny>,
     Bound<'py, PyAny>,
@@ -2013,6 +2121,7 @@ fn diagnose_cape_cin<'py>(
         gcinmax,
         gmiscinv,
         lneige,
+        ladae_rh_factor,
     };
 
     let has_cls = matches!(t_cls, Some(o) if !o.is_none())
@@ -2149,7 +2258,8 @@ fn diagnose_cape_cin<'py>(
     storm_u=None,
     storm_v=None,
     constants=None,
-    storm_deviation=7.5
+    storm_deviation=7.5,
+    bunkers_config=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn diagnose_srh<'py>(
@@ -2172,12 +2282,13 @@ fn diagnose_srh<'py>(
     storm_v: Option<&Bound<'py, PyAny>>,
     constants: Option<&Bound<'py, PyAny>>,
     storm_deviation: f64,
+    bunkers_config: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    if !storm_deviation.is_finite() || storm_deviation < 0.0 {
-        return Err(value_err(format!(
-            "storm_deviation must be finite and >= 0.0, got {storm_deviation}"
-        )));
-    }
+    let base_bunkers = fullpos_vertical::BunkersConfig {
+        storm_deviation,
+        ..fullpos_vertical::BunkersConfig::default()
+    };
+    let bunkers = bunkers_config_from_opt(py, bunkers_config, base_bunkers)?;
     let tc_opt = extract_constants(py, constants)?;
     let mode = match storm_motion.trim().to_ascii_lowercase().as_str() {
         "fpstrmm" | "mean" | "openifs" => fullpos_vertical::StormMotionMode::Fpstrmm {
@@ -2241,7 +2352,7 @@ fn diagnose_srh<'py>(
                 T::opt_2d(&q_b)?,
             );
             let res = detach_scoped(py, || {
-                fullpos_vertical::diagnose_srh_hybrid_with_options(
+                fullpos_vertical::diagnose_srh_hybrid_with_bunkers(
                     u_s,
                     v_s,
                     t_s,
@@ -2257,7 +2368,7 @@ fn diagnose_srh<'py>(
                     su_s,
                     sv_s,
                     tc_opt.as_ref(),
-                    storm_deviation,
+                    &bunkers,
                 )
             })
             .map_err(error_to_py)?;
@@ -2281,7 +2392,7 @@ fn diagnose_srh<'py>(
         dispatch_f32_f64!(use_f32, |T| {
             let (u_s, v_s) = (T::from_2d(&u_b)?, T::from_2d(&v_b)?);
             let res = detach_scoped(py, || {
-                fullpos_vertical::diagnose_srh_geopotential_with_options(
+                fullpos_vertical::diagnose_srh_geopotential_with_bunkers(
                     u_s,
                     v_s,
                     g_s,
@@ -2295,7 +2406,7 @@ fn diagnose_srh<'py>(
                     su_s,
                     sv_s,
                     tc_opt.as_ref(),
-                    storm_deviation,
+                    &bunkers,
                 )
             })
             .map_err(error_to_py)?;

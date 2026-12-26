@@ -2135,7 +2135,7 @@ impl_streaming_pymethods!(
     getters: [ncol: usize, nlev: usize, nout: usize],
     {
         #[staticmethod]
-        #[pyo3(signature = (mode, ak, bk, ps, target_pressures, orog=None, extrapolate=true, constants=None, input_itemsize=8))]
+        #[pyo3(signature = (mode, ak, bk, ps, target_pressures, orog=None, extrapolate=true, constants=None, input_itemsize=8, extrap_config=None))]
         #[allow(clippy::too_many_arguments)]
         fn hybrid(
             py: Python<'_>,
@@ -2148,9 +2148,11 @@ impl_streaming_pymethods!(
             extrapolate: bool,
             constants: Option<&Bound<'_, PyAny>>,
             input_itemsize: usize,
+            extrap_config: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
             let vm = parse_vertical_interp_mode(mode, extrapolate)?;
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
+            let extrap = crate::vertical::pp_extrap_config_from_opt(py, extrap_config)?;
             let orog_v = extract_opt_flat_f64(orog, "orog")?;
             let (tgt_v, tgt_1d, nout) = extract_target_1d_or_2d(
                 target_pressures,
@@ -2159,7 +2161,7 @@ impl_streaming_pymethods!(
                 0,
                 false,
             )?;
-            let inner = RsStreamingVerticalInterpAccumulator::new_hybrid(
+            let inner = RsStreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
                 vm,
                 &ak_v,
                 &bk_v,
@@ -2169,6 +2171,7 @@ impl_streaming_pymethods!(
                 tgt_1d,
                 nout,
                 tc,
+                extrap,
                 input_itemsize,
             )
             .map_err(error_to_py)?;
@@ -2676,7 +2679,8 @@ define_bottom_up_accumulator!(
             conv_precip_threshold=0.0,
             conv_precip_scale=0.0,
             constants=None,
-            von_karman=0.4
+            von_karman=0.4,
+            config=None
         ))]
         #[allow(clippy::too_many_arguments)]
         fn hybrid(
@@ -2701,6 +2705,7 @@ define_bottom_up_accumulator!(
             conv_precip_scale: f64,
             constants: Option<&Bound<'_, PyAny>>,
             von_karman: f64,
+            config: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<Self> {
             let ak_v = extract_1d_f64(ak, "ak")?;
             let bk_v = extract_1d_f64(bk, "bk")?;
@@ -2714,6 +2719,17 @@ define_bottom_up_accumulator!(
             let t_skin_v = extract_opt_flat_f64(t_skin, "t_skin")?;
             let conv_precip_v = extract_opt_flat_f64(convective_precip, "convective_precip")?;
             let tc = extract_constants(py, constants)?;
+            let base_cfg = fullpos_vertical::weather::WindGustConfig {
+                c_ugn,
+                c_conv,
+                pbl_height,
+                default_roughness,
+                conv_precip_threshold,
+                conv_precip_scale,
+                von_karman,
+                ..fullpos_vertical::weather::WindGustConfig::default()
+            };
+            let gust_cfg = crate::weather::wind_gust_config_from_opt(py, config, base_cfg)?;
             let nlev = ak_v.len().saturating_sub(1);
             let ncol = ps_v.len();
             let inner = RsStreamingWindGustAccumulator::new_hybrid_with_options(
@@ -2729,14 +2745,15 @@ define_bottom_up_accumulator!(
                     t2m: t2m_v.as_deref(),
                     t_skin: t_skin_v.as_deref(),
                     convective_precip: conv_precip_v.as_deref(),
-                    c_ugn,
-                    c_conv,
-                    pbl_height,
-                    default_roughness,
-                    conv_precip_threshold,
-                    conv_precip_scale,
+                    c_ugn: gust_cfg.c_ugn,
+                    c_conv: gust_cfg.c_conv,
+                    pbl_height: gust_cfg.pbl_height,
+                    default_roughness: gust_cfg.default_roughness,
+                    conv_precip_threshold: gust_cfg.conv_precip_threshold,
+                    conv_precip_scale: gust_cfg.conv_precip_scale,
                     constants: tc.as_ref(),
-                    von_karman,
+                    von_karman: gust_cfg.von_karman,
+                    config: Some(gust_cfg),
                 },
                 input_itemsize,
             )
@@ -2856,7 +2873,8 @@ define_bottom_up_accumulator!(
     RsStreamingCapeCinAccumulator;
     {
         #[staticmethod]
-        #[pyo3(signature = (ak, bk, ps, orog=None, top_pressure_pa=10000.0, constants=None, input_itemsize=8))]
+        #[pyo3(signature = (ak, bk, ps, orog=None, top_pressure_pa=10000.0, constants=None, input_itemsize=8, ladae_rh_factor=1.3))]
+        #[allow(clippy::too_many_arguments)]
         fn hybrid(
             py: Python<'_>,
             ak: &Bound<'_, PyAny>,
@@ -2866,6 +2884,7 @@ define_bottom_up_accumulator!(
             top_pressure_pa: f64,
             constants: Option<&Bound<'_, PyAny>>,
             input_itemsize: usize,
+            ladae_rh_factor: f64,
         ) -> PyResult<Self> {
             let (ak_v, bk_v, ps_v, tc) = extract_hybrid_meta(py, ak, bk, ps, constants)?;
             let orog_v = extract_opt_flat_f64(orog, "orog")?;
@@ -2878,6 +2897,7 @@ define_bottom_up_accumulator!(
                 orog_v.as_deref(),
                 CapeConfig {
                     cape_type: 1,
+                    ladae_rh_factor,
                     ..CapeConfig::default()
                 },
                 top_pressure_pa,

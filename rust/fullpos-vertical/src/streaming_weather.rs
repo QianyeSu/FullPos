@@ -29,9 +29,9 @@ use crate::stream_state::{
 use crate::weather::{
     cloud_threshold_hits, effective_ptype_temp, freezing_crossing_accept,
     interpolate_freezing_bracket, is_freezing_surface_zero, is_subfreezing_surface_fallback,
-    validate_ascending_half_pressure_range, validate_wind_gust_params, CloudBaseResult,
+    validate_ascending_half_pressure_range, validate_wind_gust_config, CloudBaseResult,
     FreezingCrossingMode, FreezingLevelResult, PtypeStepState, PtypeThresholds, SubfreezingMode,
-    PTYPE_FLAG_INIT, PTYPE_FLAG_RESOLVED,
+    WindGustConfig, PTYPE_FLAG_INIT, PTYPE_FLAG_RESOLVED,
 };
 
 #[inline]
@@ -1775,6 +1775,8 @@ pub struct WindGustOptions<'a> {
     pub constants: Option<&'a ThermodynamicConstants>,
     /// von Karman constant `kappa` (default `0.4`).
     pub von_karman: f64,
+    /// Optional full [`WindGustConfig`] override (supersedes scalar option fields when provided).
+    pub config: Option<WindGustConfig>,
 }
 
 impl Default for WindGustOptions<'_> {
@@ -1794,6 +1796,7 @@ impl Default for WindGustOptions<'_> {
             conv_precip_scale: 0.0,
             constants: None,
             von_karman: 0.4,
+            config: None,
         }
     }
 }
@@ -1831,13 +1834,7 @@ pub struct StreamingWindGustAccumulator {
     v850: Vec<f64>,
     got_950: Vec<u8>,
     got_850: Vec<u8>,
-    c_ugn: f64,
-    c_conv: f64,
-    pbl_height: f64,
-    default_roughness: f64,
-    conv_precip_threshold: f64,
-    conv_precip_scale: f64,
-    von_karman: f64,
+    config: WindGustConfig,
     thermo: CustomThermo,
     input_itemsize: usize,
     consumed: bool,
@@ -1880,15 +1877,17 @@ impl StreamingWindGustAccumulator {
                 }
             }
         }
-        validate_wind_gust_params(
-            options.c_ugn,
-            options.c_conv,
-            options.pbl_height,
-            options.default_roughness,
-            options.von_karman,
-            options.t2m.is_some(),
-            options.t_skin.is_some(),
-        )?;
+        let config = options.config.unwrap_or_else(|| WindGustConfig {
+            c_ugn: options.c_ugn,
+            c_conv: options.c_conv,
+            pbl_height: options.pbl_height,
+            default_roughness: options.default_roughness,
+            conv_precip_threshold: options.conv_precip_threshold,
+            conv_precip_scale: options.conv_precip_scale,
+            von_karman: options.von_karman,
+            ..WindGustConfig::default()
+        });
+        validate_wind_gust_config(&config, options.t2m.is_some(), options.t_skin.is_some())?;
         let thermo = resolve_custom_thermo(options.constants)?;
         let mut seam = ChunkSeamState::new(ncol, nlev, 1, 2, StreamDirection::BottomUp, true)?;
         seam.fill_nan();
@@ -1913,13 +1912,7 @@ impl StreamingWindGustAccumulator {
             v850: vec![f64::NAN; ncol],
             got_950: vec![0; ncol],
             got_850: vec![0; ncol],
-            c_ugn: options.c_ugn,
-            c_conv: options.c_conv,
-            pbl_height: options.pbl_height,
-            default_roughness: options.default_roughness,
-            conv_precip_threshold: options.conv_precip_threshold,
-            conv_precip_scale: options.conv_precip_scale,
-            von_karman: options.von_karman,
+            config,
             thermo,
             input_itemsize,
             consumed: false,
@@ -1994,6 +1987,8 @@ impl StreamingWindGustAccumulator {
             &[Some(v_chunk.len())],
         )?;
         let ncol = self.ncol;
+        let p_low = self.config.shear_low_pressure_pa;
+        let p_high = self.config.shear_high_pressure_pa;
         let Self {
             ak,
             bk,
@@ -2048,7 +2043,7 @@ impl StreamingWindGustAccumulator {
                                 + bk[k_glob + 1] * ps_j);
                         let uk = u_chunk.get_f64(off + lk);
                         let vk = v_chunk.get_f64(off + lk);
-                        if tile.step_col(lj, pf, uk, vk) {
+                        if tile.step_col(lj, pf, uk, vk, p_low, p_high) {
                             tile_done += 1;
                             break;
                         }
@@ -2085,7 +2080,7 @@ impl StreamingWindGustAccumulator {
                         }
                         let ps_j = ps_row[lj];
                         let pf = 0.5 * (a0 + b0 * ps_j + a1 + b1 * ps_j);
-                        if tile.step_col(lj, pf, u_row[lj], v_row[lj]) {
+                        if tile.step_col(lj, pf, u_row[lj], v_row[lj], p_low, p_high) {
                             tile_done += 1;
                             active_cols -= 1;
                         }
@@ -2115,13 +2110,13 @@ define_weather_tile!(WindGustTile, {
 
 impl WindGustTile<'_> {
     #[inline(never)]
-    fn step_col(&mut self, lj: usize, pf: f64, uk: f64, vk: f64) -> bool {
-        if self.got_950[lj] == 0 && pf == 95_000.0 {
+    fn step_col(&mut self, lj: usize, pf: f64, uk: f64, vk: f64, p_low: f64, p_high: f64) -> bool {
+        if self.got_950[lj] == 0 && pf == p_low {
             self.u950[lj] = uk;
             self.v950[lj] = vk;
             self.got_950[lj] = 1;
         }
-        if self.got_850[lj] == 0 && pf == 85_000.0 {
+        if self.got_850[lj] == 0 && pf == p_high {
             self.u850[lj] = uk;
             self.v850[lj] = vk;
             self.got_850[lj] = 1;
@@ -2130,13 +2125,13 @@ impl WindGustTile<'_> {
         }
         if self.prev_p[lj].is_finite() {
             let dp = pf - self.prev_p[lj];
-            if self.got_950[lj] == 0 && self.prev_p[lj] >= 95_000.0 && pf <= 95_000.0 {
-                if self.prev_p[lj] == 95_000.0 {
+            if self.got_950[lj] == 0 && self.prev_p[lj] >= p_low && pf <= p_low {
+                if self.prev_p[lj] == p_low {
                     self.u950[lj] = self.prev_u[lj];
                     self.v950[lj] = self.prev_v[lj];
                 } else {
                     let w = if dp.abs() > 0.0 {
-                        (95_000.0 - self.prev_p[lj]) / dp
+                        (p_low - self.prev_p[lj]) / dp
                     } else {
                         0.0
                     };
@@ -2145,13 +2140,13 @@ impl WindGustTile<'_> {
                 }
                 self.got_950[lj] = 1;
             }
-            if self.got_850[lj] == 0 && self.prev_p[lj] >= 85_000.0 && pf <= 85_000.0 {
-                if self.prev_p[lj] == 85_000.0 {
+            if self.got_850[lj] == 0 && self.prev_p[lj] >= p_high && pf <= p_high {
+                if self.prev_p[lj] == p_high {
                     self.u850[lj] = self.prev_u[lj];
                     self.v850[lj] = self.prev_v[lj];
                 } else {
                     let w = if dp.abs() > 0.0 {
-                        (85_000.0 - self.prev_p[lj]) / dp
+                        (p_high - self.prev_p[lj]) / dp
                     } else {
                         0.0
                     };
@@ -2163,7 +2158,7 @@ impl WindGustTile<'_> {
                 return true;
             }
         }
-        if pf < 85_000.0 && self.got_850[lj] == 0 {
+        if pf < p_high && self.got_850[lj] == 0 {
             self.u850[lj] = uk;
             self.v850[lj] = vk;
             self.got_850[lj] = 1;
@@ -2179,7 +2174,7 @@ impl WindGustTile<'_> {
 
 impl StreamingWindGustAccumulator {
     fn compute_gust(&self) -> Result<Vec<f64>> {
-        crate::weather::diagnose_wind_gust_f64_with_thermo(
+        crate::weather::diagnose_wind_gust_f64_with_config(
             &self.u10,
             Some(&self.v10),
             self.u_star.as_deref(),
@@ -2192,13 +2187,7 @@ impl StreamingWindGustAccumulator {
             Some(&self.u950),
             Some(&self.v950),
             self.convective_precip.as_deref(),
-            self.c_ugn,
-            self.c_conv,
-            self.pbl_height,
-            self.default_roughness,
-            self.conv_precip_threshold,
-            self.conv_precip_scale,
-            self.von_karman,
+            &self.config,
             self.thermo,
         )
     }
@@ -6820,5 +6809,54 @@ mod tests {
         }
         let got_fl = acc_fl.finalize().unwrap();
         assert_close_nan(&got_fl.height, &mono_fl.height, "fl.height");
+    }
+
+    #[test]
+    fn test_streaming_wind_gust_custom_shear_levels_matches_monolithic() {
+        let ak = [0.0_f64, 20_000.0, 40_000.0, 20_000.0, 0.0];
+        let bk = [0.0_f64, 0.2, 0.45, 0.75, 1.0];
+        let ps = [100_000.0_f64, 100_000.0];
+        let u10 = [5.0_f64, 6.0];
+        let v10 = [2.0_f64, 1.0];
+        let cp = [0.002_f64, 0.002];
+        // Pressures: ~10k, ~35k, ~70k, ~92.5k, ~99k Pa (actually mid-half pressures)
+        let u = [22.0_f64, 25.0, 18.0, 19.0, 12.0, 14.0, 7.0, 8.0];
+        let v = [4.0_f64, 3.0, 3.0, 2.0, 2.0, 1.0, 1.0, 1.0];
+        let cfg_def = WindGustConfig::default();
+        let cfg_cus = WindGustConfig {
+            shear_low_pressure_pa: 92_000.0,
+            shear_high_pressure_pa: 80_000.0,
+            ..cfg_def
+        };
+        let tc = ThermodynamicConstants::default();
+        let run = |cfg: WindGustConfig| {
+            let mut acc = StreamingWindGustAccumulator::new_hybrid_with_options(
+                &ak,
+                &bk,
+                &ps,
+                &u10,
+                &v10,
+                WindGustOptions {
+                    convective_precip: Some(&cp),
+                    config: Some(cfg),
+                    constants: Some(&tc),
+                    ..WindGustOptions::default()
+                },
+                8,
+            )
+            .unwrap();
+            for (ks, ke) in [(2, 4), (0, 2)] {
+                let uc = u_slice_cols(&u, 2, 4, ks, ke);
+                let vc = u_slice_cols(&v, 2, 4, ks, ke);
+                if acc.update_chunk(ks, ke, &uc, &vc, 2, 1).unwrap() {
+                    break;
+                }
+            }
+            acc.finalize().unwrap()
+        };
+        let out_def = run(cfg_def);
+        let out_cus = run(cfg_cus);
+        assert!((out_def[0] - out_cus[0]).abs() > 1e-3);
+        assert!((out_def[1] - out_cus[1]).abs() > 1e-3);
     }
 }

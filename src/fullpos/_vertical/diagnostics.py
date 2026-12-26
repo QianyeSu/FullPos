@@ -49,9 +49,11 @@ from ._stream_dispatch import (
     validate_matching_field,
     validate_same_coords,
 )
+from .config import PpExtrapConfigLike, coerce_pp_extrap_config
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
+    format_history_with_configs,
     format_history_with_constants,
 )
 
@@ -175,6 +177,7 @@ def _wrap_diagnostic_da(
     history_cmd: str,
     keep_attrs: bool,
     constants: Any = None,
+    history_configs: tuple[tuple[str, Any], ...] = (),
 ) -> xr.DataArray:
     """Build a FULLPOS diagnostic ``xr.DataArray`` with standard metadata and history."""
     attrs = dict(template.attrs) if keep_attrs else {}
@@ -182,7 +185,9 @@ def _wrap_diagnostic_da(
     attrs["vertical_native_path"] = native_path
     attrs.update(attrs_updates)
     if keep_attrs:
-        attrs = append_history(attrs, format_history_with_constants(history_cmd, constants))
+        attrs = append_history(
+            attrs, format_history_with_configs(history_cmd, constants, *history_configs)
+        )
     xr_mod = import_xarray()
     return xr_mod.DataArray(
         values,
@@ -867,6 +872,7 @@ def diagnose_geopotential(
     constants: ThermodynamicConstantsLike = None,
     auto_stream: bool | None = None,
     num_threads: int | None = None,
+    extrap_config: PpExtrapConfigLike = None,
 ) -> xr.DataArray:
     """Diagnose geopotential ``z`` [m2 s-2] or geopotential height ``gh`` [m] on pressure levels.
 
@@ -875,6 +881,8 @@ def diagnose_geopotential(
     including ECMWF below-surface lapse-rate extrapolation.
     """
     tc = coerce_constants(constants)
+    extrap = coerce_pp_extrap_config(extrap_config)
+    extrap_dict = None if extrap is None else extrap.to_dict()
     if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
     validate_hybrid_data_array(temperature, chunks=chunks, variable_name="temperature")
@@ -904,6 +912,7 @@ def diagnose_geopotential(
     ppgeop_fn = _native_vertical_fn("pressure_ppgeop")
 
     def _mono(t_b, q_b, ps_b, orog_b, _sel):
+        extrap_kw = {"extrap_config": extrap_dict} if extrap_dict is not None else {}
         return ppgeop_fn(
             flatten_hybrid_columns(t_b, hybrid_dim, dtype=out_dtype),
             ak,
@@ -914,6 +923,7 @@ def diagnose_geopotential(
             None if q_b is None else flatten_hybrid_columns(q_b, hybrid_dim, dtype=out_dtype),
             bool(height),
             constants=tc,
+            **extrap_kw,
         )
 
     with scoped_threads(num_threads):
@@ -934,6 +944,7 @@ def diagnose_geopotential(
             auto_stream=auto_stream,
             constants=tc,
             operator_name="diagnose_geopotential",
+            extrap_config=extrap_dict,
         )
 
     return _wrap_geopotential_output(
@@ -946,6 +957,7 @@ def diagnose_geopotential(
         height=height,
         keep_attrs=keep_attrs,
         constants=tc,
+        extrap_config=extrap,
     )
 
 
@@ -961,6 +973,7 @@ def _wrap_geopotential_output(
     keep_attrs: bool,
     name: str | None = None,
     constants=None,
+    extrap_config: Any = None,
 ) -> xr.DataArray:
     """Attach standard FULLPOS metadata to diagnosed geopotential (`z` / `gh`)."""
     coords = {
@@ -999,6 +1012,7 @@ def _wrap_geopotential_output(
         history_cmd=f"fullpos diagnose_geopotential target={target_name} output={'gh' if height else 'z'}",
         keep_attrs=keep_attrs,
         constants=constants,
+        history_configs=(("extrap_config", extrap_config),),
     )
 
 
@@ -1021,6 +1035,7 @@ def diagnose_msl(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
+    extrap_config: PpExtrapConfigLike = None,
 ) -> xr.DataArray:
     """Diagnose mean sea-level pressure (`msl` / `qnh`) [Pa] with OpenIFS CY49R1 ``PPPMER``.
 
@@ -1031,6 +1046,8 @@ def diagnose_msl(
     ``PTSTAR`` via OpenIFS ``CTSTAR`` before ``PPPMER``).
     """
     tc = coerce_constants(constants)
+    extrap = coerce_pp_extrap_config(extrap_config)
+    extrap_dict = None if extrap is None else extrap.to_dict()
     if not is_dataarray(surface_pressure):
         raise TypeError("surface_pressure must be an xarray.DataArray")
     if not is_dataarray(temperature):
@@ -1122,7 +1139,17 @@ def diagnose_msl(
                 )
             else:
                 pbot_flat = None
-            native = msl_fn(ps_flat, orog_flat, ts_flat, None, pbot_flat, bool(qnh), constants=tc)
+            extrap_kw = {"extrap_config": extrap_dict} if extrap_dict is not None else {}
+            native = msl_fn(
+                ps_flat,
+                orog_flat,
+                ts_flat,
+                None,
+                pbot_flat,
+                bool(qnh),
+                constants=tc,
+                **extrap_kw,
+            )
             reshaped = (
                 native if (isinstance(native, np.ndarray) and native.dtype == out_dtype) else np.asarray(native, dtype=out_dtype)
             ).reshape(ps_block.shape)
@@ -1148,6 +1175,7 @@ def diagnose_msl(
         history_cmd=f"fullpos diagnose_msl mode={mode_name}",
         keep_attrs=keep_attrs,
         constants=tc,
+        history_configs=(("extrap_config", extrap),),
     )
 
 
@@ -1665,14 +1693,18 @@ def _compute_derived_geopotential_column_target(
     keep_attrs: bool,
     constants: ThermodynamicConstantsLike = None,
     auto_stream: bool | None = None,
+    extrap_config: PpExtrapConfigLike = None,
 ) -> xr.DataArray:
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
     tc = coerce_constants(constants)
+    extrap = coerce_pp_extrap_config(extrap_config)
+    extrap_dict = None if extrap is None else extrap.to_dict()
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in temperature.dims)
     col_ppgeop = _native_vertical_fn("column_pressure_ppgeop")
 
     def _mono(t_b, q_b, ps_b, orog_b, sel):
         target_pressures = target_pressures_fn(sel, t_b, ps_b, q_b, orog_b)
+        extrap_kw = {"extrap_config": extrap_dict} if extrap_dict is not None else {}
         return col_ppgeop(
             flatten_hybrid_columns(t_b, hybrid_dim),
             ak,
@@ -1683,6 +1715,7 @@ def _compute_derived_geopotential_column_target(
             None if q_b is None else flatten_hybrid_columns(q_b, hybrid_dim),
             bool(height),
             constants=tc,
+            **extrap_kw,
         )
 
     out_values = dispatch_geopotential_interp(
@@ -1702,6 +1735,7 @@ def _compute_derived_geopotential_column_target(
         auto_stream=auto_stream,
         constants=tc,
         operator_name="derived_ppgeop",
+        extrap_config=extrap_dict,
     )
 
     return _wrap_geopotential_output(
@@ -1715,6 +1749,7 @@ def _compute_derived_geopotential_column_target(
         keep_attrs=keep_attrs,
         name=var_name,
         constants=tc,
+        extrap_config=extrap,
     )
 
 
