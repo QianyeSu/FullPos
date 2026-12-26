@@ -163,7 +163,7 @@ def scan_local_paths(root: pathlib.Path) -> list[str]:
         text = path.read_text(encoding="utf-8", errors="ignore")
         for lineno, line in enumerate(text.splitlines(), 1):
             if any(prefix in line for prefix in LOCAL_PATH_PREFIXES):
-                rel = path.relative_to(root)
+                rel = path.relative_to(root).as_posix()
                 errors.append(f"local path leak: {rel}:{lineno}: {line.strip()}")
     return errors
 
@@ -201,7 +201,7 @@ def scan_vertical_lazy_imports(root: pathlib.Path) -> list[str]:
         if path.name == "_xarray_compat.py":
             continue
         source = path.read_text(encoding="utf-8")
-        rel = str(path.relative_to(root))
+        rel = path.relative_to(root).as_posix()
         errors.extend(check_vertical_lazy_imports_source(source, rel))
     return errors
 
@@ -219,7 +219,7 @@ def scan_unapproved_detach(root: pathlib.Path) -> list[str]:
         for lineno, line in enumerate(text.splitlines(), 1):
             code = line.split("//", 1)[0]
             if ".detach(" in code:
-                rel = path.relative_to(root)
+                rel = path.relative_to(root).as_posix()
                 errors.append(
                     f"unapproved .detach(: {rel}:{lineno}: use crate::detach_scoped(...) or crate::detach_serial(...)"
                 )
