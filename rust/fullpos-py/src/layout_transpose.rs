@@ -8,15 +8,17 @@ use fullpos_core::{
 };
 use numpy::npyffi::NPY_ARRAY_WRITEABLE;
 use numpy::{
-    dtype, Element, PyArray2, PyArrayDescr, PyArrayDescrMethods, PyUntypedArray,
-    PyUntypedArrayMethods,
+    dtype, Element, PyArrayDescr, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::detach_scoped;
-use crate::ffi::{all_bool_bytes_canonical, into_c_pyarray2, into_pyarray_dyn, normalize_axis};
+use crate::ffi::{
+    all_bool_bytes_canonical, check_numpy_shape_bytes, into_c_pyarray2, into_pyarray_dyn,
+    normalize_axis,
+};
 
 const STITCH_PAR_BYTES: usize = 262_144;
 
@@ -50,6 +52,24 @@ impl DTypeKind {
             )))
         }
     }
+
+    fn check_numpy_shape_bytes(self, shape: &[usize]) -> PyResult<()> {
+        match self {
+            Self::F32 => check_numpy_shape_bytes::<f32>(shape),
+            Self::F64 => check_numpy_shape_bytes::<f64>(shape),
+            Self::I32 => check_numpy_shape_bytes::<i32>(shape),
+            Self::Bool => check_numpy_shape_bytes::<bool>(shape),
+            Self::U8 => check_numpy_shape_bytes::<u8>(shape),
+            Self::U32 => check_numpy_shape_bytes::<u32>(shape),
+        }
+    }
+}
+
+#[inline]
+fn checked_dim_product(dims: &[usize], label: &str) -> PyResult<usize> {
+    dims.iter()
+        .try_fold(1usize, |a, &b| a.checked_mul(b))
+        .ok_or_else(|| PyValueError::new_err(format!("{label} product overflows usize")))
 }
 
 fn parse_layout(s: &str) -> PyResult<ColumnLayout> {
@@ -64,7 +84,7 @@ fn parse_layout(s: &str) -> PyResult<ColumnLayout> {
 
 #[inline]
 fn untyped_data_ptr(arr: &Bound<'_, PyUntypedArray>) -> PyResult<*const u8> {
-    if arr.is_empty() {
+    if arr.shape().contains(&0) {
         return Ok(std::ptr::null());
     }
     // SAFETY: `arr` is a valid non-empty `PyUntypedArray` bound to `py`; reading `fields.data` is valid.
@@ -326,13 +346,16 @@ fn pack_vertical_to_2d<'py>(
 
     let shape = arr.shape();
     let nlev = shape[ax];
-    let n_outer: usize = shape[..ax].iter().product();
-    let n_inner: usize = shape[ax + 1..].iter().product();
-    let ncol = n_outer * n_inner;
+    let n_outer = checked_dim_product(&shape[..ax], "n_outer")?;
+    let n_inner = checked_dim_product(&shape[ax + 1..], "n_inner")?;
+    let ncol = n_outer
+        .checked_mul(n_inner)
+        .ok_or_else(|| PyValueError::new_err("ncol overflows usize"))?;
     let (rows, cols) = match col_layout {
         ColumnLayout::LevCol => (nlev, ncol),
         ColumnLayout::ColLev => (ncol, nlev),
     };
+    dst_kind.check_numpy_shape_bytes(&[rows, cols])?;
 
     if same_kind && arr.is_c_contiguous() {
         let is_zero_copy = match col_layout {
@@ -348,12 +371,12 @@ fn pack_vertical_to_2d<'py>(
 
     if nlev == 0 || ncol == 0 {
         let empty = match dst_kind {
-            DTypeKind::F32 => PyArray2::<f32>::zeros(py, (rows, cols), false).into_any(),
-            DTypeKind::F64 => PyArray2::<f64>::zeros(py, (rows, cols), false).into_any(),
-            DTypeKind::I32 => PyArray2::<i32>::zeros(py, (rows, cols), false).into_any(),
-            DTypeKind::Bool => PyArray2::<bool>::zeros(py, (rows, cols), false).into_any(),
-            DTypeKind::U8 => PyArray2::<u8>::zeros(py, (rows, cols), false).into_any(),
-            DTypeKind::U32 => PyArray2::<u32>::zeros(py, (rows, cols), false).into_any(),
+            DTypeKind::F32 => into_c_pyarray2(py, Vec::<f32>::new(), rows, cols)?,
+            DTypeKind::F64 => into_c_pyarray2(py, Vec::<f64>::new(), rows, cols)?,
+            DTypeKind::I32 => into_c_pyarray2(py, Vec::<i32>::new(), rows, cols)?,
+            DTypeKind::Bool => into_c_pyarray2(py, Vec::<bool>::new(), rows, cols)?,
+            DTypeKind::U8 => into_c_pyarray2(py, Vec::<u8>::new(), rows, cols)?,
+            DTypeKind::U32 => into_c_pyarray2(py, Vec::<u32>::new(), rows, cols)?,
         };
         return Ok(empty.unbind());
     }
@@ -418,10 +441,7 @@ fn unpack_2d_to_vertical<'py>(
         ColumnLayout::LevCol => (shape_2d[0], shape_2d[1]),
         ColumnLayout::ColLev => (shape_2d[1], shape_2d[0]),
     };
-    let expected_ncol = spatial_shape
-        .iter()
-        .try_fold(1usize, |a, &b| a.checked_mul(b))
-        .ok_or_else(|| PyValueError::new_err("spatial_shape product overflows usize"))?;
+    let expected_ncol = checked_dim_product(&spatial_shape, "spatial_shape")?;
     if ncol != expected_ncol {
         return Err(PyValueError::new_err(format!(
             "ncol mismatch: 2D array has {ncol} columns, spatial_shape {spatial_shape:?} has {expected_ncol}"
@@ -432,6 +452,7 @@ fn unpack_2d_to_vertical<'py>(
     out_shape.extend_from_slice(&spatial_shape[..ax]);
     out_shape.push(nlev);
     out_shape.extend_from_slice(&spatial_shape[ax..]);
+    kind.check_numpy_shape_bytes(&out_shape)?;
 
     if arr_2d.is_c_contiguous() {
         let is_zero_copy = match col_layout {
@@ -444,8 +465,8 @@ fn unpack_2d_to_vertical<'py>(
         }
     }
 
-    let n_outer: usize = spatial_shape[..ax].iter().product();
-    let n_inner: usize = spatial_shape[ax..].iter().product();
+    let n_outer = checked_dim_product(&spatial_shape[..ax], "n_outer")?;
+    let n_inner = checked_dim_product(&spatial_shape[ax..], "n_inner")?;
 
     let res = match kind {
         DTypeKind::F32 | DTypeKind::I32 | DTypeKind::U32 => {
