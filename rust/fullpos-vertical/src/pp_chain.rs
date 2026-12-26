@@ -1279,7 +1279,7 @@ pub(crate) fn ppitpq_weights(
 }
 
 /// Evaluate 3-point `PPITPQ` quadratic interpolant from precomputed weights `(w1, w2)`.
-#[inline(always)]
+#[inline]
 pub(crate) fn ppitpq_eval_with_weights(f1: f64, f2: f64, f3: f64, w1: f64, w2: f64) -> f64 {
     if w1 == -1.0 && w2 == 0.0 {
         f1

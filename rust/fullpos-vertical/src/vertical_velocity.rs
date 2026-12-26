@@ -2444,7 +2444,7 @@ fn eval_hybrid_half_val<C: ThermoConstSource>(
     }
 }
 
-#[inline(always)]
+#[inline]
 fn skipna_s_eff(s_prev: f64, s_next: f64, skipna: bool) -> f64 {
     if skipna && s_prev.is_nan() && s_next.is_finite() {
         0.0
@@ -2453,7 +2453,7 @@ fn skipna_s_eff(s_prev: f64, s_next: f64, skipna: bool) -> f64 {
     }
 }
 
-#[inline(always)]
+#[inline]
 fn skipna_half_s_eff(s_col: &[f64], kh: usize, nlev: usize, forward: bool, skipna: bool) -> f64 {
     let val = s_col[kh];
     if !skipna || !val.is_nan() {

@@ -28,6 +28,14 @@ use crate::constants::{
     use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
 };
 
+#[cold]
+#[inline(never)]
+fn copy_reversed_f64<'a>(src: &[f64], scratch: &'a mut Vec<f64>) -> &'a [f64] {
+    scratch.clear();
+    scratch.extend(src.iter().copied().rev());
+    scratch.as_slice()
+}
+
 #[inline]
 pub(crate) fn copy_ordered_f64<'a>(
     src: &'a [f64],
@@ -37,13 +45,11 @@ pub(crate) fn copy_ordered_f64<'a>(
     if !reversed {
         src
     } else {
-        scratch.clear();
-        scratch.extend(src.iter().copied().rev());
-        scratch.as_slice()
+        copy_reversed_f64(src, scratch)
     }
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn canonicalize_hybrid_ab<'a>(
     ak: &'a [f64],
     bk: &'a [f64],

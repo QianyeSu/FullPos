@@ -225,7 +225,7 @@ pub trait MergeableAccumulator: StreamingAccumulator {
 }
 
 /// Cancellation-free `alph / eps = (1 - ln(1 + eps) / eps) / eps` for `eps <= 1e-2` (`< 0.5 ulp`).
-#[inline(always)]
+#[inline]
 pub fn eval_thin_alph_over_eps(eps: f64) -> f64 {
     0.5 - eps
         * (1.0 / 3.0
@@ -260,7 +260,7 @@ pub fn eval_gphpre_layer_fast(
 }
 
 /// Compute `(lnpr, alph, rtgr)` for a `NDLNPR = 0` layer with cancellation-free thin-layer stability.
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn eval_gphpre_ndlnpr0_layer_fast(
     p_top: f64,
