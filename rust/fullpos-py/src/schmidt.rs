@@ -51,7 +51,7 @@ fn extract_nd_trailing<'py, T: FfiFloat>(
 fn run_dyn_into<'py, T: FfiFloat, F>(
     py: Python<'py>,
     out_shape: &[usize],
-    nfld: usize,
+    _nfld: usize,
     op: F,
 ) -> PyResult<Bound<'py, PyAny>>
 where
@@ -59,7 +59,7 @@ where
 {
     crate::ffi::check_numpy_shape_bytes::<T>(out_shape)?;
     let out = PyArrayDyn::<T>::zeros(py, out_shape, false);
-    if nfld > 0 {
+    {
         let mut rw = out.readwrite();
         let out_s = rw
             .as_slice_mut()
@@ -72,7 +72,7 @@ where
 fn run_dyn_pair_into<'py, T: FfiFloat, F>(
     py: Python<'py>,
     out_shape: &[usize],
-    nfld: usize,
+    _nfld: usize,
     op: F,
 ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)>
 where
@@ -81,7 +81,7 @@ where
     crate::ffi::check_numpy_shape_bytes::<T>(out_shape)?;
     let out_u = PyArrayDyn::<T>::zeros(py, out_shape, false);
     let out_v = PyArrayDyn::<T>::zeros(py, out_shape, false);
-    if nfld > 0 {
+    {
         let mut rw_u = out_u.readwrite();
         let mut rw_v = out_v.readwrite();
         let out_u_s = rw_u
@@ -238,12 +238,20 @@ fn schmidt_map_factor_points<'py>(
         if is_geo {
             schmidt_map_factor_geo(lon_s, lat_s, &params)
         } else {
-            for (idx, &phi) in lat_s.iter().enumerate() {
+            for (idx, (&lam, &phi)) in lon_s.iter().zip(lat_s.iter()).enumerate() {
+                if !lam.is_finite() {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "computational longitude[{idx}] must be finite, got {lam}"
+                    )));
+                }
                 if !phi.is_finite() || !(-90.0_f64..=90.0_f64).contains(&phi) {
                     return Err(FullposError::InvalidArgument(format!(
                         "computational latitude[{idx}] must be finite and in [-90, 90], got {phi}"
                     )));
                 }
+            }
+            if params.is_unstretched() {
+                return Ok(vec![1.0_f64; lat_s.len()]);
             }
             Ok(lat_s
                 .iter()
@@ -302,10 +310,6 @@ fn schmidt_rotate_winds_typed<'py, T: FfiFloat>(
     }
 
     out_shape.push(npts_u);
-    if nfld == 0 || npts_u == 0 {
-        return run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), 0, |_, _| Ok(()));
-    }
-
     let u_s = u_arr.as_slice();
     let v_s = v_arr.as_slice();
 
@@ -314,6 +318,12 @@ fn schmidt_rotate_winds_typed<'py, T: FfiFloat>(
         let sa_arr = borrow_nd_c::<f64>(py, sa_obj, "sin_alpha", "float64")?;
         let ca_s = ca_arr.as_slice();
         let sa_s = sa_arr.as_slice();
+        if npts_u != ca_s.len() {
+            return Err(PyValueError::new_err(format!(
+                "u/v has {npts_u} points per field, cos_alpha expects {}",
+                ca_s.len()
+            )));
+        }
         let mf_arr = borrow_opt_nd_c::<f64>(py, map_factor, "map_factor", "float64")?;
         let mf_s = mf_arr.as_ref().map(BufND::as_slice);
         run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), nfld, |out_u_s, out_v_s| {
@@ -332,6 +342,12 @@ fn schmidt_rotate_winds_typed<'py, T: FfiFloat>(
         })
     } else if let Some(pl_obj) = pl {
         let grid = extract_grid_spec(py, pl_obj, "pl")?;
+        if npts_u != grid.npoints {
+            return Err(PyValueError::new_err(format!(
+                "u/v has {npts_u} points per field, grid expects {}",
+                grid.npoints
+            )));
+        }
         run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), nfld, |out_u_s, out_v_s| {
             schmidt_rotate_winds_grid_into(
                 u_s,

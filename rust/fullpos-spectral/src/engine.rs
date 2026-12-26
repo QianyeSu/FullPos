@@ -2546,6 +2546,15 @@ impl SpectralPlan {
                 active_max_m,
                 &mut out[f0 * npoints..f1 * npoints],
             )?;
+            // Ensure non-finite input fields propagate NaN globally even when
+            // min_m > nmen[jgl] skips polar rings in sparse ftinv.
+            for f_loc in 0..cnt {
+                let start = (f0 + f_loc) * npoints;
+                let end = start + npoints;
+                if values[start..end].iter().any(|v| !v.to_f64().is_finite()) {
+                    out[start..end].fill(T::from_f64(f64::NAN));
+                }
+            }
             f0 = f1;
         }
         Ok(())
@@ -5313,5 +5322,17 @@ mod tests {
         let out_bp = plan.filter_bandpass(&gp_inf, 2, 4, 5, 0, 3).unwrap();
         assert!(out_bp[..npts].iter().all(|&v| v == 0.0));
         assert!(out_bp[npts..].iter().all(|v| v.is_nan()));
+
+        // Non-empty passband skipping polar rings (O16 with min_m = 12) must also propagate NaN.
+        let o16 = GaussianGridSpec::octahedral(32).unwrap();
+        let o16_plan = SpectralPlan::build(o16, 15).unwrap();
+        let mut gp_o16 = vec![1.0_f64; 2 * o16_plan.geometry.grid.npoints];
+        gp_o16[0] = f64::NAN;
+        let out_o16 = o16_plan
+            .filter_bandpass(&gp_o16, 2, 12, 15, 12, 15)
+            .unwrap();
+        assert!(out_o16[..o16_plan.geometry.grid.npoints]
+            .iter()
+            .all(|v| v.is_nan()));
     }
 }
