@@ -631,6 +631,7 @@ def _stream_interp_block(
     plan: VerticalStreamPlan,
     orog_flat: np.ndarray | None = None,
     constants: Any = None,
+    extrap_config: dict[str, Any] | None = None,
 ) -> Any:
     """Stream one horizontal slab bottom-up into ``StreamingVerticalInterpAccumulator``."""
     from .streaming import StreamingVerticalInterpAccumulator
@@ -649,17 +650,31 @@ def _stream_interp_block(
             # Keep the half-level pressures strictly increasing.
             ak_eff[0] = 0.5 * float(ak[1])
 
-    acc = StreamingVerticalInterpAccumulator.hybrid(
-        mode,
-        ak_eff,
-        bk,
-        ps_flat,
-        target_pressures,
-        orog=orog_flat,
-        extrapolate=True,
-        constants=constants,
-        input_itemsize=work_dtype.itemsize,
-    )
+    if extrap_config is not None:
+        acc = StreamingVerticalInterpAccumulator.hybrid(
+            mode,
+            ak_eff,
+            bk,
+            ps_flat,
+            target_pressures,
+            orog=orog_flat,
+            extrapolate=True,
+            constants=constants,
+            input_itemsize=work_dtype.itemsize,
+            extrap_config=extrap_config,
+        )
+    else:
+        acc = StreamingVerticalInterpAccumulator.hybrid(
+            mode,
+            ak_eff,
+            bk,
+            ps_flat,
+            target_pressures,
+            orog=orog_flat,
+            extrapolate=True,
+            constants=constants,
+            input_itemsize=work_dtype.itemsize,
+        )
     nlev = int(f0_block.sizes[hybrid_dim])
     direction = hybrid_stream_direction(ak_eff, bk, ps_flat)
     for ks, ke in iter_vertical_ranges(acc, nlev=nlev, direction=direction, plan=plan):
@@ -1395,6 +1410,7 @@ def dispatch_geopotential_interp(
     constants: Any = None,
     operator_name: str = "diagnose_geopotential",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    extrap_config: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """Shared ``PPGEOP`` dispatcher (monolithic or ``StreamingVerticalInterpAccumulator``)."""
     from .constants import gravity_for_constants
@@ -1445,6 +1461,7 @@ def dispatch_geopotential_interp(
                 plan=plan,
                 orog_flat=flatten_surface_columns(orog_block),
                 constants=constants,
+                extrap_config=extrap_config,
             )
             if height:
                 native = (np.asarray(native, dtype=np.float64) / g_val).astype(out_dtype, copy=False)

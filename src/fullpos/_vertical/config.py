@@ -15,6 +15,10 @@ _T = TypeVar(
     "CapeBounds",
     "CapeConfig",
     "ApacheConfig",
+    "WindGustConfig",
+    "PpThpwConfig",
+    "BunkersConfig",
+    "PpExtrapConfig",
 )
 _CFG = TypeVar("_CFG", bound="_ConfigMixin")
 
@@ -254,6 +258,7 @@ class CapeConfig(_ConfigMixin):
     gcinmax: float = 0.0
     gmiscinv: float = 0.0
     lneige: bool = True
+    ladae_rh_factor: float = 1.3
 
     def __post_init__(self) -> None:
         _check_int(self.cape_type, "CapeConfig.cape_type", allowed=(1, 2, 3, 5, 6))
@@ -272,6 +277,11 @@ class CapeConfig(_ConfigMixin):
         _check_nonpos(self.gcinmax, "CapeConfig.gcinmax")
         _check_real_not_inf(self.gmiscinv, "CapeConfig.gmiscinv")
         _check_bool(self.lneige, "CapeConfig.lneige")
+        rh_fac = _check_finite_real(self.ladae_rh_factor, "CapeConfig.ladae_rh_factor")
+        if rh_fac < 1.0:
+            raise ValueError(
+                f"CapeConfig.ladae_rh_factor must be finite and >= 1.0, got {self.ladae_rh_factor}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,14 +298,171 @@ class ApacheConfig(_ConfigMixin):
         _check_bool(self.use_ctstar, "ApacheConfig.use_ctstar")
 
 
+@dataclass(frozen=True, slots=True)
+class WindGustConfig(_ConfigMixin):
+    """Configuration and physical bounds for OpenIFS ``FPGUST`` / ``FG10`` wind gust diagnosis."""
+
+    c_ugn: float = 7.71
+    c_conv: float = 0.3
+    pbl_height: float = 1000.0
+    default_roughness: float = 0.03
+    conv_precip_threshold: float = 0.0
+    conv_precip_scale: float = 0.0
+    von_karman: float = 0.4
+    shear_low_pressure_pa: float = 95_000.0
+    shear_high_pressure_pa: float = 85_000.0
+    zeta_max: float = 1000.0
+    thermal_zeta_max: float = 500.0
+    t_bar_min_k: float = 150.0
+    wind_floor_ms: float = 2.0
+    z0_min_m: float = 1.0e-5
+    z0_max_m: float = 5.0
+    stab_ratio: float = 0.5 / 12.0
+    ref_height_m: float = 10.0
+    unstable_coeff: float = 0.1
+    unstable_exp: float = 0.25
+    stable_coeff: float = 2.0
+    stable_cap: float = 5.0
+
+    def __post_init__(self) -> None:
+        for attr in (
+            "pbl_height",
+            "default_roughness",
+            "von_karman",
+            "shear_low_pressure_pa",
+            "shear_high_pressure_pa",
+            "zeta_max",
+            "thermal_zeta_max",
+            "t_bar_min_k",
+            "wind_floor_ms",
+            "z0_min_m",
+            "z0_max_m",
+            "ref_height_m",
+            "unstable_exp",
+            "stable_cap",
+        ):
+            _check_pos(getattr(self, attr), f"WindGustConfig.{attr}")
+        for attr in (
+            "c_ugn",
+            "c_conv",
+            "conv_precip_threshold",
+            "conv_precip_scale",
+            "stab_ratio",
+            "unstable_coeff",
+            "stable_coeff",
+        ):
+            _check_nonneg(getattr(self, attr), f"WindGustConfig.{attr}")
+        if self.z0_max_m < self.z0_min_m:
+            raise ValueError(
+                f"WindGustConfig.z0_max_m ({self.z0_max_m}) must be >= z0_min_m ({self.z0_min_m})"
+            )
+        if self.shear_low_pressure_pa <= self.shear_high_pressure_pa:
+            raise ValueError(
+                f"WindGustConfig.shear_low_pressure_pa ({self.shear_low_pressure_pa}) must be > shear_high_pressure_pa ({self.shear_high_pressure_pa})"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class PpThpwConfig(_ConfigMixin):
+    """Numerical clamp configuration for OpenIFS CY49R1 ``PPTHPW`` wet-bulb potential temperature."""
+
+    zepsp: float = 10.0
+    zepsrh: float = 0.001
+    ztmin: float = 155.0
+    ztmax: float = 355.0
+
+    def __post_init__(self) -> None:
+        _check_pos(self.zepsp, "PpThpwConfig.zepsp")
+        zepsrh = _check_nonneg(self.zepsrh, "PpThpwConfig.zepsrh")
+        if zepsrh > 1.0:
+            raise ValueError(f"PpThpwConfig.zepsrh must be finite and in [0, 1], got {self.zepsrh}")
+        _check_pos(self.ztmin, "PpThpwConfig.ztmin")
+        _check_pos(self.ztmax, "PpThpwConfig.ztmax")
+        if self.ztmax < self.ztmin:
+            raise ValueError(
+                f"PpThpwConfig.ztmax ({self.ztmax}) must be >= ztmin ({self.ztmin})"
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class BunkersConfig(_ConfigMixin):
+    """Layer heights and quadrature configuration for Bunkers storm motion and SRH."""
+
+    mean_bottom_m: float = 0.0
+    mean_top_m: float = 6000.0
+    low_bottom_m: float = 0.0
+    low_top_m: float = 500.0
+    high_bottom_m: float = 5500.0
+    high_top_m: float = 6000.0
+    mean_npts: int = 24
+    shear_npts: int = 4
+    storm_deviation: float = 7.5
+
+    def __post_init__(self) -> None:
+        for attr in ("mean_bottom_m", "low_bottom_m", "high_bottom_m", "storm_deviation"):
+            _check_nonneg(getattr(self, attr), f"BunkersConfig.{attr}")
+        for attr in ("mean_top_m", "low_top_m", "high_top_m"):
+            _check_finite_real(getattr(self, attr), f"BunkersConfig.{attr}")
+        if self.mean_top_m <= self.mean_bottom_m:
+            raise ValueError(
+                f"BunkersConfig.mean_top_m ({self.mean_top_m}) must be > mean_bottom_m ({self.mean_bottom_m})"
+            )
+        if self.low_top_m <= self.low_bottom_m:
+            raise ValueError(
+                f"BunkersConfig.low_top_m ({self.low_top_m}) must be > low_bottom_m ({self.low_bottom_m})"
+            )
+        if self.high_top_m <= self.high_bottom_m:
+            raise ValueError(
+                f"BunkersConfig.high_top_m ({self.high_top_m}) must be > high_bottom_m ({self.high_bottom_m})"
+            )
+        _check_int(self.mean_npts, "BunkersConfig.mean_npts", min_val=1)
+        _check_int(self.shear_npts, "BunkersConfig.shear_npts", min_val=1)
+
+
+@dataclass(frozen=True, slots=True)
+class PpExtrapConfig(_ConfigMixin):
+    """Tunable OpenIFS CY49R1 ``PPT`` / ``PPGEOP`` / ``PPPMER`` / ``PPLTW`` extrapolation parameters."""
+
+    ppt_t_plateau_k: float = 298.0
+    ppt_orog_low_m: float = 2000.0
+    ppt_orog_high_m: float = 2500.0
+    ppgeop_t_max_k: float = 290.5
+    ppgeop_t_min_k: float = 255.0
+    qnh_t0_k: float = 288.15
+    hextrap_m: float = 150.0
+
+    def __post_init__(self) -> None:
+        for attr in ("ppt_t_plateau_k", "ppgeop_t_max_k", "ppgeop_t_min_k", "qnh_t0_k"):
+            _check_pos(getattr(self, attr), f"PpExtrapConfig.{attr}")
+        if self.ppgeop_t_max_k < self.ppgeop_t_min_k:
+            raise ValueError(
+                f"PpExtrapConfig.ppgeop_t_max_k ({self.ppgeop_t_max_k}) must be >= ppgeop_t_min_k ({self.ppgeop_t_min_k})"
+            )
+        _check_nonneg(self.ppt_orog_low_m, "PpExtrapConfig.ppt_orog_low_m")
+        _check_finite_real(self.ppt_orog_high_m, "PpExtrapConfig.ppt_orog_high_m")
+        if self.ppt_orog_high_m <= self.ppt_orog_low_m:
+            raise ValueError(
+                f"PpExtrapConfig.ppt_orog_high_m ({self.ppt_orog_high_m}) must be > ppt_orog_low_m ({self.ppt_orog_low_m})"
+            )
+        _check_nonneg(self.hextrap_m, "PpExtrapConfig.hextrap_m")
+
+
 CapeConfigLike = Union[CapeConfig, Mapping[str, Any], str, None]
 ApacheConfigLike = Union[ApacheConfig, Mapping[str, Any], str, None]
+WindGustConfigLike = Union[WindGustConfig, Mapping[str, Any], str, None]
+PpThpwConfigLike = Union[PpThpwConfig, Mapping[str, Any], str, None]
+BunkersConfigLike = Union[BunkersConfig, Mapping[str, Any], str, None]
+PpExtrapConfigLike = Union[PpExtrapConfig, Mapping[str, Any], str, None]
 
 _DEFAULT_TROPOPAUSE_CONFIG = TropopauseConfig()
 _DEFAULT_PTYPE_THRESHOLDS = PtypeThresholds()
 _DEFAULT_CAPE_BOUNDS = CapeBounds()
 _DEFAULT_CAPE_CONFIG = CapeConfig()
 _DEFAULT_APACHE_CONFIG = ApacheConfig()
+_DEFAULT_WIND_GUST_CONFIG = WindGustConfig()
+_DEFAULT_PP_THPW_CONFIG = PpThpwConfig()
+_DEFAULT_BUNKERS_CONFIG = BunkersConfig()
+_DEFAULT_PP_EXTRAP_CONFIG = PpExtrapConfig()
 
 
 def _coerce_config_obj(value: Any, cls: type[_T], default_obj: _T, *, name: str) -> _T | None:
@@ -312,7 +479,14 @@ def _coerce_config_obj(value: Any, cls: type[_T], default_obj: _T, *, name: str)
         unknown = set(value) - valid_fields
         if unknown:
             raise ValueError(f"Unknown {cls.__name__} field(s): {sorted(unknown)}")
-        if cls in (TropopauseConfig, PtypeThresholds, CapeBounds):
+        if cls in (
+            TropopauseConfig,
+            PtypeThresholds,
+            CapeBounds,
+            WindGustConfig,
+            PpThpwConfig,
+            PpExtrapConfig,
+        ):
             resolved: dict[str, Any] = {}
             for k, v in value.items():
                 if v is None or (isinstance(v, str) and v.strip().lower() == "auto"):
@@ -320,7 +494,15 @@ def _coerce_config_obj(value: Any, cls: type[_T], default_obj: _T, *, name: str)
                 else:
                     resolved[k] = _check_finite_real(v, f"{cls.__name__}.{k}")
             return cls(**resolved)
-        return cls(**dict(value))
+        resolved = {
+            k: (
+                getattr(default_obj, k)
+                if (v is None or (isinstance(v, str) and v.strip().lower() == "auto"))
+                else v
+            )
+            for k, v in value.items()
+        }
+        return cls(**resolved)
     raise TypeError(
         f"{name} must be a {cls.__name__}, Mapping, 'auto', or None; got {type(value).__name__!r}"
     )
@@ -361,17 +543,53 @@ def coerce_apache_config(config: ApacheConfigLike) -> ApacheConfig | None:
     return _coerce_config_obj(config, ApacheConfig, _DEFAULT_APACHE_CONFIG, name="config")
 
 
+def coerce_wind_gust_config(config: WindGustConfigLike) -> WindGustConfig | None:
+    """Normalize ``config`` into :class:`WindGustConfig` or ``None``."""
+    return _coerce_config_obj(config, WindGustConfig, _DEFAULT_WIND_GUST_CONFIG, name="config")
+
+
+def coerce_ppthpw_config(config: PpThpwConfigLike) -> PpThpwConfig | None:
+    """Normalize ``config`` into :class:`PpThpwConfig` or ``None``."""
+    return _coerce_config_obj(config, PpThpwConfig, _DEFAULT_PP_THPW_CONFIG, name="config")
+
+
+def coerce_bunkers_config(config: BunkersConfigLike) -> BunkersConfig | None:
+    """Normalize ``config`` into :class:`BunkersConfig` or ``None``."""
+    return _coerce_config_obj(
+        config, BunkersConfig, _DEFAULT_BUNKERS_CONFIG, name="bunkers_config"
+    )
+
+
+def coerce_pp_extrap_config(config: PpExtrapConfigLike) -> PpExtrapConfig | None:
+    """Normalize ``config`` into :class:`PpExtrapConfig` or ``None``."""
+    return _coerce_config_obj(
+        config, PpExtrapConfig, _DEFAULT_PP_EXTRAP_CONFIG, name="extrap_config"
+    )
+
+
 __all__ = [
     "ApacheConfig",
     "ApacheConfigLike",
+    "BunkersConfig",
+    "BunkersConfigLike",
     "CapeBounds",
     "CapeConfig",
     "CapeConfigLike",
+    "PpExtrapConfig",
+    "PpExtrapConfigLike",
+    "PpThpwConfig",
+    "PpThpwConfigLike",
     "PtypeThresholds",
     "TropopauseConfig",
+    "WindGustConfig",
+    "WindGustConfigLike",
     "coerce_apache_config",
+    "coerce_bunkers_config",
     "coerce_cape_bounds",
     "coerce_cape_config",
+    "coerce_pp_extrap_config",
+    "coerce_ppthpw_config",
     "coerce_ptype_thresholds",
     "coerce_tropopause_config",
+    "coerce_wind_gust_config",
 ]

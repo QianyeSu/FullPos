@@ -11,13 +11,11 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use super::{
-    adaptive_tile_plan, dispatch_conv, njkt_from_strided, verify_all_lens, verify_len,
-    verify_nlev_min, ConvectionConstSource, ConvectionConstants, NO_LEVEL_U32,
+    adaptive_tile_plan, dispatch_conv, njkt_from_strided, resolved_rlptrc_with, verify_all_lens,
+    verify_len, verify_nlev_min, ConvectionConstSource, ConvectionConstants, NO_LEVEL_U32,
 };
 use crate::execution::{validate_top_down_fields, VerticalOrder};
-use crate::moist_thermo::{
-    cuadjtq_conv_point, foealfcu_with_span, CuadjtqMode, MoistThermoSource, RLPTRC,
-};
+use crate::moist_thermo::{cuadjtq_conv_point, foealfcu_with_span, CuadjtqMode, MoistThermoSource};
 
 // ---------------------------------------------------------------------------
 // 1. OpenIFS CY49R1 `CUASCN` + `CUENTR` + `CUBASMCN`
@@ -179,15 +177,16 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
     let lmfmid = cc.lmfmid();
     let lscvliq = cc.lscvliq();
     let zglac = if cc.lmfglac() { 1.0 } else { 0.0 };
+    let rlptrc = resolved_rlptrc_with(t_ref, cc);
 
     let zcons2 = rmfcfl / (g * ptsphy);
     let zfacbuo = 0.5 / 1.5;
     let zprcdgw = rprcon * inv_g;
-    let zdnoprc = 3.0e-4;
-    let z_cldmax = 5.0e-3;
-    let z_cwifrac = 0.5;
-    let z_cprc2 = 0.5;
-    let z_cwdrag = (3.0 / 8.0) * 0.506 / 0.2;
+    let zdnoprc = cc.cuascn_dnoprc();
+    let z_cldmax = cc.cuascn_cldmax();
+    let z_cwifrac = cc.cuascn_cwifrac();
+    let z_cprc2 = cc.cuascn_cprc2();
+    let z_cwdrag = cc.cuascn_cwdrag();
 
     let mut ldcum = ldcum_in;
     let mut ktype = if ldcum { ktype_in } else { 0 };
@@ -404,12 +403,12 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                     let t_en_k = t_en[idx].to_f64();
                     let plglac = if ldphylin {
                         let a_k =
-                            clamp_max_nan(0.545 * ((0.17 * (t_adj - RLPTRC)).tanh() + 1.0), 1.0);
+                            clamp_max_nan(0.545 * ((0.17 * (t_adj - rlptrc)).tanh() + 1.0), 1.0);
                         let a_kp1 = clamp_max_nan(
-                            0.545 * ((0.17 * (sc.t_u[k + 1] - RLPTRC)).tanh() + 1.0),
+                            0.545 * ((0.17 * (sc.t_u[k + 1] - rlptrc)).tanh() + 1.0),
                             1.0,
                         );
-                        let zfac = 0.545 * ((0.17 * (t_en_k - RLPTRC)).tanh() + 1.0);
+                        let zfac = 0.545 * ((0.17 * (t_en_k - rlptrc)).tanh() + 1.0);
                         let freeze_mask = if t_ref >= t_en_k { 1.0 } else { 0.0 };
                         sc.l_u[k] * ((1.0 - a_k) - (1.0 - a_kp1))
                             + zfac * sc.dmfup[k + 1] / clamp_min_nan(sc.mfu[k + 1], rmfcmin)
@@ -585,7 +584,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                     let zvw = 21.18 * sc.l_rain[k].powf(0.2);
                     let zvi = z_cwifrac * zvw;
                     let zalfaw = if ldphylin {
-                        clamp_max_nan(0.545 * ((0.17 * (sc.t_u[k] - RLPTRC)).tanh() + 1.0), 1.0)
+                        clamp_max_nan(0.545 * ((0.17 * (sc.t_u[k] - rlptrc)).tanh() + 1.0), 1.0)
                     } else if lscvflag {
                         1.0
                     } else {

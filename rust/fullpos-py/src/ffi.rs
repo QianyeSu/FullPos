@@ -808,6 +808,52 @@ pub(crate) fn extract_mapping_items<'py>(
     Ok(out)
 }
 
+#[inline(never)]
+pub(crate) fn apply_f64_usize_mapping_overrides(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+    type_name: &str,
+    f64_fields: &mut [(&'static str, &mut f64)],
+    usize_fields: &mut [(&'static str, &mut usize)],
+) -> PyResult<bool> {
+    let Some(val) = obj else {
+        return Ok(false);
+    };
+    if val.is_none() || is_auto_str(val) {
+        return Ok(false);
+    }
+    let items = extract_mapping_items(py, val, type_name)?;
+    for (k, v) in items {
+        if let Some((canon, slot)) = f64_fields.iter_mut().find(|(name, _)| *name == k) {
+            if let Some(parsed) = extract_opt_f64(Some(&v), canon)? {
+                **slot = parsed;
+            }
+        } else if let Some((canon, slot)) = usize_fields.iter_mut().find(|(name, _)| *name == k) {
+            if let Some(parsed) = extract_opt_usize(Some(&v), canon)? {
+                **slot = parsed;
+            }
+        } else {
+            let allowed: Vec<&str> = f64_fields
+                .iter()
+                .map(|(n, _)| *n)
+                .chain(usize_fields.iter().map(|(n, _)| *n))
+                .collect();
+            return Err(unknown_key_err(type_name, &k, &allowed));
+        }
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+pub(crate) fn apply_f64_mapping_overrides(
+    py: Python<'_>,
+    obj: Option<&Bound<'_, PyAny>>,
+    type_name: &str,
+    f64_fields: &mut [(&'static str, &mut f64)],
+) -> PyResult<bool> {
+    apply_f64_usize_mapping_overrides(py, obj, type_name, f64_fields, &mut [])
+}
+
 fn unsigned_dtype_max(dtype_name: &str) -> Option<i128> {
     match dtype_name {
         "uint8" => Some(u8::MAX as i128),

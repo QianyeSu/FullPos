@@ -382,6 +382,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             ptstar,
             &mut p_out,
             thermo,
+            &crate::pp_chain::PpExtrapConfig::default(),
         );
         if !p_out[0].is_finite() || p_out[0] <= 0.0 {
             return Err(FullposError::NumericalError(format!(

@@ -205,7 +205,7 @@ fn cudlfsn_col(
     let t_ref = tc.t_ref();
     let lv = tc.lv();
     let ls = lv + RLMLT;
-    let rlptrc = (t_ref - 23.0) + 23.0 * core::f64::consts::FRAC_1_SQRT_2;
+    let rlptrc = rcc.resolved_rlptrc(t_ref);
 
     // 2. Determine model level of minimum saturation moist static energy (JK = 3..KLEV-2 -> k = 2..nlev-2).
     let mut zhsmin = 1.0e8_f64;
@@ -592,7 +592,7 @@ fn cuddrafn_col(
     let g = tc.g();
     let inv_g = 1.0 / g;
     let zfacbuo = 0.5 / (1.0 + 0.5);
-    let z_cwdrag = (3.0 / 8.0) * 0.506 / 0.2;
+    let z_cwdrag = cc.cuascn_cwdrag;
 
     let mut zoentr = 0.0_f64;
     let mut zbuoy = 0.0_f64;
@@ -2045,5 +2045,200 @@ mod tests {
         .unwrap();
         assert!(up.q_u[(nlev - 2) * ncol].is_nan());
         assert!(up.cape[0].is_nan());
+    }
+
+    #[test]
+    fn cudlfsn_derived_rticecu_and_cuddrafn_cwdrag_sensitivity() {
+        let nlev = 12;
+        let ncol = 2;
+        let mut prof = build_convective_profile(nlev, ncol);
+        // Set levels k=4 (265 K, inside mixed-phase band) and k=5 (271 K) with near-tied
+        // saturation moist static energy so shifting the derived RLPTRC threshold in
+        // ldphylin=true mode flips ikhsmin and shifts kdtop / t_d.
+        let cpd = fullpos_core::constants::RCPD;
+        let lv = fullpos_core::constants::RLVTT;
+        let ls = lv + fullpos_core::constants::RLMLT;
+        let rlp_def: f64 = ResolvedConvectionConstants::new(ConvectionConstants::default())
+            .unwrap()
+            .resolved_rlptrc(fullpos_core::constants::RTT);
+        for k in 0..nlev {
+            let tm = match k {
+                0..=3 => 263.0,
+                4 => 265.0,
+                5 => 271.0,
+                _ => 271.0 + 7.0 * ((k - 5) as f64),
+            };
+            let pm = 0.5 * (prof.p_h[k * ncol] + prof.p_h[(k + 1) * ncol]);
+            let qs = satur_point(pm, tm, SaturFlag::Cloud, false, None);
+            for j in 0..ncol {
+                let idx = k * ncol + j;
+                prof.t_en[idx] = tm;
+                prof.t_enh[idx] = tm;
+                prof.q_sen[idx] = qs;
+                prof.q_enh[idx] = 0.45 * qs;
+                prof.t_u[idx] = tm - 1.5;
+                prof.q_u[idx] = qs;
+            }
+        }
+        // Keep geom strictly top-down decreasing while making zhsk(5) = zhsk(4) - 40 under
+        // default RLPTRC; raising RLPTRC (smaller unglaciated_rticecu_offset) increases zhsk(5)
+        // more than zhsk(4) and flips ikhsmin from 5 to 4.
+        let zoe_4_def = (0.545 * ((0.17 * (265.0 - rlp_def)).tanh() + 1.0)).min(1.0);
+        let zoe_5_def = (0.545 * ((0.17 * (271.0 - rlp_def)).tanh() + 1.0)).min(1.0);
+        let h4_base =
+            cpd * 265.0 + (zoe_4_def * lv + (1.0 - zoe_4_def) * ls) * prof.q_sen[4 * ncol];
+        let h5_base =
+            cpd * 271.0 + (zoe_5_def * lv + (1.0 - zoe_5_def) * ls) * prof.q_sen[5 * ncol];
+        let g5 = 50_000.0;
+        let g4 = g5 + (h5_base - h4_base) + 40.0;
+        for j in 0..ncol {
+            for k in 0..nlev {
+                let idx = k * ncol + j;
+                prof.geom[idx] = match k {
+                    0..=3 => g4 + ((4 - k) as f64) * 12_000.0,
+                    4 => g4,
+                    5 => g5,
+                    _ => g5 - ((k - 5) as f64) * 5_000.0,
+                };
+            }
+            for kh in 0..=nlev {
+                let idx = kh * ncol + j;
+                prof.geom_h[idx] = if kh == 0 {
+                    prof.geom[j] + 6_000.0
+                } else if kh == nlev {
+                    (prof.geom[(nlev - 1) * ncol + j] - 2_500.0).max(0.0)
+                } else {
+                    0.5 * (prof.geom[(kh - 1) * ncol + j] + prof.geom[kh * ncol + j])
+                };
+            }
+        }
+        let mfub = [0.25, 0.25];
+        let prfl = [5.0e-3, 5.0e-3];
+        let kcbot = [10_u32, 10_u32];
+        let kctop = [1_u32, 1_u32];
+        let ktype = [1_u8, 1_u8];
+        let ldcum = [true, true];
+
+        let cc_def = ConvectionConstants::default();
+        let cc_rlp = ConvectionConstants {
+            unglaciated_rticecu_offset: 6.0,
+            ..cc_def
+        };
+        assert!(
+            (ResolvedConvectionConstants::new(cc_rlp)
+                .unwrap()
+                .resolved_rlptrc(fullpos_core::constants::RTT)
+                - rlp_def)
+                .abs()
+                > 4.0
+        );
+        let lfs_def = diagnose_convective_lfs_batch_with_constants(
+            &prof.t_enh,
+            &prof.q_enh,
+            &prof.t_en,
+            &prof.q_sen,
+            &prof.geom,
+            &prof.geom_h,
+            &prof.p_h,
+            &prof.t_u,
+            &prof.q_u,
+            &mfub,
+            &prfl,
+            &kcbot,
+            &kctop,
+            &ktype,
+            &ldcum,
+            true,
+            nlev,
+            ncol,
+            None,
+            Some(&cc_def),
+        )
+        .unwrap();
+        let lfs_rlp = diagnose_convective_lfs_batch_with_constants(
+            &prof.t_enh,
+            &prof.q_enh,
+            &prof.t_en,
+            &prof.q_sen,
+            &prof.geom,
+            &prof.geom_h,
+            &prof.p_h,
+            &prof.t_u,
+            &prof.q_u,
+            &mfub,
+            &prfl,
+            &kcbot,
+            &kctop,
+            &ktype,
+            &ldcum,
+            true,
+            nlev,
+            ncol,
+            None,
+            Some(&cc_rlp),
+        )
+        .unwrap();
+        assert_ne!(lfs_def.kdtop, lfs_rlp.kdtop);
+        assert!(lfs_def
+            .t_d
+            .iter()
+            .zip(lfs_rlp.t_d.iter())
+            .any(|(a, b)| (a - b).abs() > 1e-6));
+
+        let dd_def = diagnose_convective_downdraft_batch_with_constants(
+            &prof.t_enh,
+            &prof.q_enh,
+            &prof.geom,
+            &prof.geom_h,
+            &prof.p_h,
+            &lfs_def.t_d,
+            &lfs_def.q_d,
+            &prof.mfu,
+            &lfs_def.mfd,
+            &lfs_def.mfd_s,
+            &lfs_def.mfd_q,
+            &lfs_def.prfl,
+            &lfs_def.lddraf,
+            Some(&lfs_def.dmf_dp),
+            None,
+            false,
+            nlev,
+            ncol,
+            None,
+            Some(&cc_def),
+        )
+        .unwrap();
+        let cc_cw = ConvectionConstants {
+            cuascn_cwdrag: 2.5,
+            ..cc_def
+        };
+        let dd_cw = diagnose_convective_downdraft_batch_with_constants(
+            &prof.t_enh,
+            &prof.q_enh,
+            &prof.geom,
+            &prof.geom_h,
+            &prof.p_h,
+            &lfs_def.t_d,
+            &lfs_def.q_d,
+            &prof.mfu,
+            &lfs_def.mfd,
+            &lfs_def.mfd_s,
+            &lfs_def.mfd_q,
+            &lfs_def.prfl,
+            &lfs_def.lddraf,
+            Some(&lfs_def.dmf_dp),
+            None,
+            false,
+            nlev,
+            ncol,
+            None,
+            Some(&cc_cw),
+        )
+        .unwrap();
+        assert!(dd_def
+            .kine_d
+            .iter()
+            .zip(dd_cw.kine_d.iter())
+            .any(|(a, b)| (a - b).abs() > 1e-9));
     }
 }

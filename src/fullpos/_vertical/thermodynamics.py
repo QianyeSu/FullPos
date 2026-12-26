@@ -47,18 +47,23 @@ from .column_integral import (
     _run_early_exit_hybrid_stream,
 )
 from .config import (
+    BunkersConfigLike,
     CapeBounds,
     CapeConfig,
     CapeConfigLike,
+    PpThpwConfigLike,
     TropopauseConfig,
+    coerce_bunkers_config,
     coerce_cape_bounds,
     coerce_cape_config,
+    coerce_ppthpw_config,
     coerce_tropopause_config,
     resolve_config_fields,
 )
 from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
+    format_history_with_configs,
     format_history_with_constants,
     gravity_for_constants,
 )
@@ -215,6 +220,7 @@ def _wrap_thermo_dataset(
     history_cmd: str,
     keep_attrs: bool,
     constants: Any,
+    history_configs: tuple[tuple[str, Any], ...] = (),
 ) -> xr.Dataset:
     """Assemble a surface thermodynamic ``xr.Dataset`` with FULLPOS metadata and history."""
     xr_mod = import_xarray()
@@ -228,7 +234,9 @@ def _wrap_thermo_dataset(
     attrs["vertical_native_path"] = native_path
     attrs.update(extra_attrs)
     if keep_attrs:
-        attrs = append_history(attrs, format_history_with_constants(history_cmd, constants))
+        attrs = append_history(
+            attrs, format_history_with_configs(history_cmd, constants, *history_configs)
+        )
     return xr_mod.Dataset(data_vars, attrs=attrs)
 
 
@@ -242,6 +250,7 @@ def _wrap_thermo_field_da(
     attrs_updates: dict[str, Any],
     keep_attrs: bool,
     constants: Any = None,
+    history_configs: tuple[tuple[str, Any], ...] = (),
     dims: tuple[str, ...] | None = None,
     coords: Mapping[Any, Any] | None = None,
 ) -> xr.DataArray:
@@ -251,8 +260,9 @@ def _wrap_thermo_field_da(
     attrs["vertical_native_path"] = native_path
     attrs.update(attrs_updates)
     if keep_attrs:
-        msg = history_cmd if constants is None else format_history_with_constants(history_cmd, constants)
-        attrs = append_history(attrs, msg)
+        attrs = append_history(
+            attrs, format_history_with_configs(history_cmd, constants, *history_configs)
+        )
     out_coords = (
         {
             str(d): template.coords[d].values
@@ -1046,6 +1056,7 @@ def diagnose_wet_bulb_potential_temperature(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    config: PpThpwConfigLike = None,
 ) -> xr.DataArray:
     """Diagnose wet-bulb potential temperature ``theta_w`` [K] via OpenIFS CY49R1 ``PPTHPW``.
 
@@ -1054,6 +1065,8 @@ def diagnose_wet_bulb_potential_temperature(
     or explicit 1-D/N-D ``pressure``, with optional cloud liquid ``ql`` and cloud ice ``qi``.
     """
     tc = coerce_constants(constants)
+    cfg = coerce_ppthpw_config(config)
+    cfg_dict = None if cfg is None else cfg.to_dict()
     if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
     _validate_matching_field(specific_humidity, temperature, name="specific_humidity", ref_label="temperature")
@@ -1105,6 +1118,7 @@ def diagnose_wet_bulb_potential_temperature(
                     bool(lneige),
                     int(nbiter),
                     constants=tc,
+                    config=cfg_dict,
                 )
                 if _m == "hybrid"
                 else _fn(
@@ -1119,6 +1133,7 @@ def diagnose_wet_bulb_potential_temperature(
                     bool(lneige),
                     int(nbiter),
                     constants=tc,
+                    config=cfg_dict,
                 )
             ),
         )
@@ -1137,6 +1152,7 @@ def diagnose_wet_bulb_potential_temperature(
         },
         keep_attrs=keep_attrs,
         constants=tc,
+        history_configs=(("ppthpw_config", cfg),),
     )
 
 
@@ -1192,6 +1208,7 @@ def diagnose_cape_cin(
     constants: ThermodynamicConstantsLike = None,
     bounds: CapeBounds | Mapping[str, Any] | str | None = None,
     config: CapeConfigLike = None,
+    ladae_rh_factor: float = 1.3,
 ) -> xr.Dataset:
     """Diagnose CAPE, CIN, LCL, LFC, and EL via OpenIFS CY49R1 ``FPCICA`` / ``FPCINCAPE``.
 
@@ -1265,6 +1282,7 @@ def diagnose_cape_cin(
             ("gcinmax", float(gcinmax), 0.0, "gcinmax"),
             ("gmiscinv", float(gmiscinv), 0.0, "gmiscinv"),
             ("lneige", bool(lneige), True, "lneige"),
+            ("ladae_rh_factor", float(ladae_rh_factor), 1.3, "ladae_rh_factor"),
         ),
     )
     eff_entrainment = float(cfg_vals["entrainment"])
@@ -1278,6 +1296,7 @@ def diagnose_cape_cin(
     eff_gcinmax = float(cfg_vals["gcinmax"])
     eff_gmiscinv = float(cfg_vals["gmiscinv"])
     eff_lneige = bool(cfg_vals["lneige"])
+    eff_ladae_rh_factor = float(cfg_vals["ladae_rh_factor"])
 
     coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
         temperature,
@@ -1331,6 +1350,7 @@ def diagnose_cape_cin(
             and eff_gmiscinv == 0.0
             and eff_lneige
             and not eff_ladae
+            and eff_ladae_rh_factor == 1.3
             and should_stream
         )
         if not use_streaming_acc:
@@ -1430,6 +1450,7 @@ def diagnose_cape_cin(
                 None,
                 constants=tc,
                 bounds=bounds_dict,
+                ladae_rh_factor=eff_ladae_rh_factor,
             )
             return {
                 "cape": np.asarray(res[0], dtype=out_dtype).reshape(block_surf_shape),
@@ -1485,6 +1506,9 @@ def diagnose_cape_cin(
         history_cmd=f"fullpos diagnose_cape_cin cape_type={resolved_type}",
         keep_attrs=keep_attrs,
         constants=tc,
+        history_configs=(
+            ("cape_config", cfg if cfg is not None else CapeConfig(ladae_rh_factor=eff_ladae_rh_factor)),
+        ),
     )
 
 
@@ -1517,6 +1541,7 @@ def diagnose_srh(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     storm_deviation: float = 7.5,
+    bunkers_config: BunkersConfigLike = None,
 ) -> xr.Dataset:
     """Diagnose Storm-Relative Helicity [m2 s-2] via OpenIFS CY49R1 ``FPSRH`` + ``FPSTRMM`` / Bunkers.
 
@@ -1527,6 +1552,14 @@ def diagnose_srh(
       or ``"explicit"`` (auto-selected when ``storm_u`` & ``storm_v`` are given).
     """
     tc = coerce_constants(constants)
+    bcfg = coerce_bunkers_config(bunkers_config)
+    b_vals = resolve_config_fields(
+        bcfg,
+        (("storm_deviation", float(storm_deviation), 7.5, "storm_deviation"),),
+        config_name="bunkers_config",
+    )
+    eff_storm_deviation = float(b_vals["storm_deviation"])
+    bcfg_dict = None if bcfg is None else bcfg.to_dict()
     xr_mod = import_xarray()
     if not is_dataarray(u) or not is_dataarray(v):
         raise TypeError("u and v must be xarray.DataArray objects")
@@ -1706,7 +1739,8 @@ def diagnose_srh(
                     su_flat,
                     sv_flat,
                     constants=tc,
-                    storm_deviation=float(storm_deviation),
+                    storm_deviation=eff_storm_deviation,
+                    bunkers_config=bcfg_dict,
                 )
             else:
                 assert geopotential is not None
@@ -1731,7 +1765,8 @@ def diagnose_srh(
                     su_flat,
                     sv_flat,
                     constants=tc,
-                    storm_deviation=float(storm_deviation),
+                    storm_deviation=eff_storm_deviation,
+                    bunkers_config=bcfg_dict,
                 )
             return {
                 "srh": np.asarray(srh_r, dtype=out_dtype).reshape(block_surf_shape),
@@ -1767,6 +1802,7 @@ def diagnose_srh(
         history_cmd=f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
         keep_attrs=keep_attrs,
         constants=tc,
+        history_configs=(("bunkers_config", bcfg),),
     )
 
 

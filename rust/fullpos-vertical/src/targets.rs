@@ -21,8 +21,8 @@ use crate::hydrostatic::{
     gprcp_point_with, should_parallelize, validate_hybrid_ab, HybridTopPrefix, PP_PRESSURE_FLOOR,
 };
 use crate::pp_chain::{
-    ctstar_point_with_tc, fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_tc,
-    ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc,
+    ctstar_point_with_tc, fortran_sign, isrchfge, isrchflt, isrchfltpv, pppmer_point_with_config,
+    ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, PpExtrapConfig,
 };
 
 /// Check whether source and target hybrid `(ak, bk)` coefficient vectors coincide identically
@@ -646,15 +646,14 @@ pub(crate) fn ppltw_ilevtop(stz: &[f64]) -> usize {
     0
 }
 
-/// Find `NLEXTRAP` from standard altitude profile `stz` (`susta.F90`, `HEXTRAP = 150.0 m`).
+/// Find `NLEXTRAP` from standard altitude profile `stz` (`susta.F90`, `hextrap_m = 150.0 m`).
 #[inline]
-pub(crate) fn ppltw_nlextrap(stz: &[f64]) -> usize {
-    const HEXTRAP: f64 = 150.0;
+pub(crate) fn ppltw_nlextrap_with_hextrap(stz: &[f64], hextrap_m: f64) -> usize {
     let nlev = stz.len();
     let mut nlextrap = nlev - 1;
     let mut zmin = 1.0e12_f64;
     for k in (0..nlev).rev() {
-        let dz = (stz[k] - HEXTRAP).abs();
+        let dz = (stz[k] - hextrap_m).abs();
         if dz < zmin {
             nlextrap = k;
         }
@@ -665,8 +664,7 @@ pub(crate) fn ppltw_nlextrap(stz: &[f64]) -> usize {
 
 /// Find per-column `(ilevtop, nlextrap)` from geopotential `pgeo_col` when ICAO `STZ` is absent.
 #[inline]
-fn ppltw_col_bounds<T: FullposFloat>(pgeo_col: &[T], rg: f64) -> (usize, usize) {
-    const HEXTRAP: f64 = 150.0;
+fn ppltw_col_bounds<T: FullposFloat>(pgeo_col: &[T], rg: f64, hextrap_m: f64) -> (usize, usize) {
     let nlev = pgeo_col.len();
     let mut ilevtop = 0usize;
     for (jlev, &g) in pgeo_col.iter().enumerate().skip(1) {
@@ -678,7 +676,7 @@ fn ppltw_col_bounds<T: FullposFloat>(pgeo_col: &[T], rg: f64) -> (usize, usize) 
     let mut nlextrap = nlev - 1;
     let mut zmin = 1.0e12_f64;
     for k in (0..nlev).rev() {
-        let dz = (pgeo_col[k].to_f64() / rg - HEXTRAP).abs();
+        let dz = (pgeo_col[k].to_f64() / rg - hextrap_m).abs();
         if dz < zmin {
             nlextrap = k;
         }
@@ -699,7 +697,15 @@ pub fn ppltw<T: FullposFloat>(
     nlev: usize,
     target_temp: T,
 ) -> Result<Vec<T>> {
-    ppltw_impl(pgeo, pt, ncol, nlev, target_temp, DefaultThermo)
+    ppltw_impl(
+        pgeo,
+        pt,
+        ncol,
+        nlev,
+        target_temp,
+        DefaultThermo,
+        &PpExtrapConfig::default(),
+    )
 }
 
 /// Compute geopotential of a target temperature/wet-bulb temperature (`PPLTW`, CY49R1) with
@@ -712,10 +718,38 @@ pub fn ppltw_with_constants<T: FullposFloat>(
     target_temp: T,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<T>> {
-    if constants.is_default() {
-        ppltw_impl(pgeo, pt, ncol, nlev, target_temp, DefaultThermo)
-    } else {
-        ppltw_impl(pgeo, pt, ncol, nlev, target_temp, constants.into_custom()?)
+    ppltw_with_config(
+        pgeo,
+        pt,
+        ncol,
+        nlev,
+        target_temp,
+        Some(constants),
+        &PpExtrapConfig::default(),
+    )
+}
+
+/// Compute geopotential of a target temperature/wet-bulb temperature (`PPLTW`, CY49R1) with
+/// optional [`ThermodynamicConstants`] and explicit [`PpExtrapConfig`].
+pub fn ppltw_with_config<T: FullposFloat>(
+    pgeo: &[T],
+    pt: &[T],
+    ncol: usize,
+    nlev: usize,
+    target_temp: T,
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<T>> {
+    extrap.validate()?;
+    match constants {
+        Some(c) if !use_default_thermo(Some(c)) => {
+            ppltw_impl(pgeo, pt, ncol, nlev, target_temp, c.into_custom()?, extrap)
+        }
+        Some(c) => {
+            c.validate()?;
+            ppltw_impl(pgeo, pt, ncol, nlev, target_temp, DefaultThermo, extrap)
+        }
+        None => ppltw_impl(pgeo, pt, ncol, nlev, target_temp, DefaultThermo, extrap),
     }
 }
 
@@ -726,6 +760,7 @@ fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
     nlev: usize,
     target_temp: T,
     tc: C,
+    extrap: &PpExtrapConfig,
 ) -> Result<Vec<T>> {
     if ncol == 0 || nlev <= 1 {
         return Err(FullposError::InvalidArgument(format!(
@@ -741,17 +776,18 @@ fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
     }
 
     let rg = tc.g();
+    let hextrap_m = extrap.hextrap_m;
     let mut out = vec![T::ZERO; ncol];
     if should_parallelize(total) {
         out.par_iter_mut().enumerate().for_each(|(j, dst)| {
             let r = j * nlev..(j + 1) * nlev;
-            let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg);
+            let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg, hextrap_m);
             *dst = ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
         });
     } else {
         for (j, dst) in out.iter_mut().enumerate() {
             let r = j * nlev..(j + 1) * nlev;
-            let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg);
+            let (ilevtop, nlextrap) = ppltw_col_bounds(&pgeo[r.clone()], rg, hextrap_m);
             *dst = ppltw_col_with_tc(&pgeo[r.clone()], &pt[r], ilevtop, nlextrap, target_temp, tc);
         }
     }
@@ -769,6 +805,7 @@ pub(crate) fn fpps_col_with_tc<C: ThermoConstSource>(
     pst: f64,
     out_pres: &mut [f64],
     tc: C,
+    extrap: &PpExtrapConfig,
 ) {
     let nlev = pt.len();
     let zdtdphi = RDTDZ1 / tc.g();
@@ -781,7 +818,7 @@ pub(crate) fn fpps_col_with_tc<C: ThermoConstSource>(
 
         let zpblo = if za > 0.0 {
             let ztsc = pst - zdtdphi * zmdphis;
-            pppmer_point_with_tc(zsurf_pres, zmdphis, pst, ztsc, false, tc)
+            pppmer_point_with_config(zsurf_pres, zmdphis, pst, ztsc, false, tc, extrap)
         } else {
             0.0
         };
@@ -928,6 +965,7 @@ fn fpps_raw_impl<C: ThermoConstSource>(
                 pst[j],
                 &mut out_chunk[local_j * nout..(local_j + 1) * nout],
                 tc,
+                &PpExtrapConfig::default(),
             );
         }
     };
@@ -991,7 +1029,41 @@ pub fn fpps_with_constants(
     above_sea: bool,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if use_default_thermo(Some(constants)) {
+    fpps_with_config(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        height_levels_m,
+        above_sea,
+        Some(constants),
+        &PpExtrapConfig::default(),
+    )
+}
+
+/// Invert height surfaces (`height_levels_m`) to target pressures via OpenIFS CY49R1 `FPPS`
+/// with optional [`ThermodynamicConstants`] and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn fpps_with_config(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    height_levels_m: &[f64],
+    above_sea: bool,
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<f64>> {
+    extrap.validate()?;
+    if use_default_thermo(constants) {
         fpps_impl(
             temperature,
             specific_humidity,
@@ -1004,6 +1076,7 @@ pub fn fpps_with_constants(
             height_levels_m,
             above_sea,
             DefaultThermo,
+            extrap,
         )
     } else {
         fpps_impl(
@@ -1017,7 +1090,10 @@ pub fn fpps_with_constants(
             orography_geopotential,
             height_levels_m,
             above_sea,
-            constants.into_effective_custom()?,
+            constants
+                .expect("non-default thermo guaranteed by !use_default_thermo")
+                .into_effective_custom()?,
+            extrap,
         )
     }
 }
@@ -1035,6 +1111,7 @@ fn fpps_impl<C: ThermoConstSource>(
     height_levels_m: &[f64],
     above_sea: bool,
     tc: C,
+    extrap: &PpExtrapConfig,
 ) -> Result<Vec<f64>> {
     let nout = height_levels_m.len();
     if ncol == 0 || nlev <= 1 || nout == 0 {
@@ -1141,7 +1218,17 @@ fn fpps_impl<C: ThermoConstSource>(
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             let (tstar, _) =
                 ctstar_point_with_tc(t_col[nlev - 1], ps[j], presf[nlev - 1], orog, tc);
-            fpps_col_with_tc(&geoph, &target_geop, t_col, &rgas, &presh, tstar, dst, tc);
+            fpps_col_with_tc(
+                &geoph,
+                &target_geop,
+                t_col,
+                &rgas,
+                &presh,
+                tstar,
+                dst,
+                tc,
+                extrap,
+            );
             for (lev, &p) in dst.iter().enumerate() {
                 if !p.is_nan() && (!p.is_finite() || p <= 0.0) {
                     return Err(FullposError::NumericalError(format!(
@@ -1374,7 +1461,17 @@ pub fn temperature_pressures(
     ps: &[f64],
     levels: &[f64],
 ) -> Result<Vec<f64>> {
-    temperature_pressures_impl(temperature, ncol, nlev, ak, bk, ps, levels, DefaultThermo)
+    temperature_pressures_impl(
+        temperature,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        levels,
+        DefaultThermo,
+        &PpExtrapConfig::default(),
+    )
 }
 
 /// Compute isothermal target pressures with OpenIFS CY49R1 `PPLTW` + `FPPS` and custom
@@ -1390,8 +1487,46 @@ pub fn temperature_pressures_with_constants(
     levels: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
-        temperature_pressures_impl(temperature, ncol, nlev, ak, bk, ps, levels, DefaultThermo)
+    temperature_pressures_with_config(
+        temperature,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        levels,
+        Some(constants),
+        &PpExtrapConfig::default(),
+    )
+}
+
+/// Compute isothermal target pressures with OpenIFS CY49R1 `PPLTW` + `FPPS`, optional
+/// [`ThermodynamicConstants`], and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn temperature_pressures_with_config(
+    temperature: &[f64],
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    levels: &[f64],
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<f64>> {
+    extrap.validate()?;
+    if use_default_thermo(constants) {
+        temperature_pressures_impl(
+            temperature,
+            ncol,
+            nlev,
+            ak,
+            bk,
+            ps,
+            levels,
+            DefaultThermo,
+            extrap,
+        )
     } else {
         temperature_pressures_impl(
             temperature,
@@ -1401,7 +1536,10 @@ pub fn temperature_pressures_with_constants(
             bk,
             ps,
             levels,
-            constants.into_custom()?,
+            constants
+                .expect("non-default thermo guaranteed by !use_default_thermo")
+                .into_effective_custom()?,
+            extrap,
         )
     }
 }
@@ -1416,6 +1554,7 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
     ps: &[f64],
     levels: &[f64],
     tc: C,
+    extrap: &PpExtrapConfig,
 ) -> Result<Vec<f64>> {
     let nout = levels.len();
     if ncol == 0 || nlev <= 1 || nout == 0 {
@@ -1471,7 +1610,7 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
         out_stz
     };
     let ilevtop = ppltw_ilevtop(&stz);
-    let nlextrap = ppltw_nlextrap(&stz);
+    let nlextrap = ppltw_nlextrap_with_hextrap(&stz, extrap.hextrap_m);
 
     let mut out = vec![0.0_f64; ncol * nout];
     let run_tile = |col_start: usize, out_chunk: &mut [f64]| -> Result<()> {
@@ -1515,7 +1654,9 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
             }
             let (tstar, _) = ctstar_point_with_tc(t_col[nlev - 1], ps[j], presf[nlev - 1], 0.0, tc);
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
-            fpps_col_with_tc(&geoph, &out_geop, t_col, &rgas, &presh, tstar, dst, tc);
+            fpps_col_with_tc(
+                &geoph, &out_geop, t_col, &rgas, &presh, tstar, dst, tc, extrap,
+            );
             for (lev, &p) in dst.iter().enumerate() {
                 if !p.is_nan() && (!p.is_finite() || p <= 0.0) {
                     return Err(FullposError::NumericalError(format!(
@@ -1595,6 +1736,38 @@ pub fn height_above_orography_pressures_with_constants(
     )
 }
 
+/// Compute height-above-orography target pressures with optional [`ThermodynamicConstants`]
+/// and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn height_above_orography_pressures_with_config(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    levels: &[f64],
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<f64>> {
+    fpps_with_config(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        false,
+        constants,
+        extrap,
+    )
+}
+
 /// Compute height-above-mean-sea-level target pressures (`GPHPRE` + `GPGEO` + `FPPS`).
 #[allow(clippy::too_many_arguments)]
 pub fn height_above_sea_pressures(
@@ -1648,6 +1821,38 @@ pub fn height_above_sea_pressures_with_constants(
         levels,
         true,
         constants,
+    )
+}
+
+/// Compute height-above-mean-sea-level target pressures with optional [`ThermodynamicConstants`]
+/// and explicit [`PpExtrapConfig`].
+#[allow(clippy::too_many_arguments)]
+pub fn height_above_sea_pressures_with_config(
+    temperature: &[f64],
+    specific_humidity: Option<&[f64]>,
+    ncol: usize,
+    nlev: usize,
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    orography_geopotential: &[f64],
+    levels: &[f64],
+    constants: Option<&ThermodynamicConstants>,
+    extrap: &PpExtrapConfig,
+) -> Result<Vec<f64>> {
+    fpps_with_config(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        levels,
+        true,
+        constants,
+        extrap,
     )
 }
 
@@ -1812,5 +2017,71 @@ mod tests {
             &mut w,
         );
         assert!(w[0].is_finite() && w[1].is_nan() && w[2].is_finite());
+    }
+
+    #[test]
+    fn test_targets_pp_extrap_config_hextrap_and_qnh_sensitivity() {
+        let def = PpExtrapConfig::default();
+        let ak = [0.0, 20_000.0, 40_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.5, 1.0];
+        let ps = [95_000.0_f64];
+        let orog = [500.0 * RG];
+        let t = [220.0_f64, 250.0, 285.0];
+
+        let p_def = height_above_sea_pressures_with_config(
+            &t,
+            None,
+            1,
+            3,
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            &[200.0],
+            None,
+            &def,
+        )
+        .unwrap();
+        let p_cus = height_above_sea_pressures_with_config(
+            &t,
+            None,
+            1,
+            3,
+            &ak,
+            &bk,
+            &ps,
+            &orog,
+            &[200.0],
+            None,
+            &PpExtrapConfig {
+                ppgeop_t_max_k: 270.0,
+                ..def
+            },
+        )
+        .unwrap();
+        assert!((p_def[0] - p_cus[0]).abs() > 0.1);
+
+        let ak_t = [0.0, 20_000.0, 30_000.0, 10_000.0, 0.0];
+        let bk_t = [0.0, 0.2, 0.5, 0.85, 1.0];
+        let t_t = [220.0_f64, 255.0, 285.0, 284.0];
+        let tp_def =
+            temperature_pressures_with_config(&t_t, 1, 4, &ak_t, &bk_t, &ps, &[287.0], None, &def)
+                .unwrap();
+        let tp_cus = temperature_pressures_with_config(
+            &t_t,
+            1,
+            4,
+            &ak_t,
+            &bk_t,
+            &ps,
+            &[287.0],
+            None,
+            &PpExtrapConfig {
+                hextrap_m: 1600.0,
+                ..def
+            },
+        )
+        .unwrap();
+        assert!((tp_def[0] - tp_cus[0]).abs() > 1.0);
     }
 }

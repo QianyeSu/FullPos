@@ -18,7 +18,8 @@
 
 use std::any::Any;
 
-use fullpos_core::{wind_gust_turbulent_term, FullposError, FullposFloat, Result};
+use fullpos_core::constants::DEFAULT_GUST_STAB_RATIO;
+use fullpos_core::{wind_gust_turbulent_term_with_ratio, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::constants::{
@@ -1741,41 +1742,155 @@ pub(crate) fn wind_gust_convective_term(
     c_conv * shear * weight
 }
 
-pub(crate) fn validate_wind_gust_params(
-    c_ugn: f64,
-    c_conv: f64,
-    pbl_height: f64,
-    default_roughness: f64,
-    von_karman: f64,
+/// Validated configuration for 10 m wind gust diagnosis (`FPGUST` / `SPPGUST`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindGustConfig {
+    /// Universal turbulent gust factor `C_ugn` (OpenIFS default `7.71`).
+    pub c_ugn: f64,
+    /// Convective downdraft wind-shear factor `C_conv` (OpenIFS CY49R1 default `0.3`).
+    pub c_conv: f64,
+    /// PBL depth scale `z_i` \[m\] (default `1000.0`).
+    pub pbl_height: f64,
+    /// Fallback roughness length `z0` \[m\] when `roughness_length` is omitted (default `0.03`).
+    pub default_roughness: f64,
+    /// Minimum convective precipitation threshold gating downdraft boost (default `0.0`).
+    pub conv_precip_threshold: f64,
+    /// Linear ramp scale above `conv_precip_threshold` (default `0.0`, step gate).
+    pub conv_precip_scale: f64,
+    /// von Karman constant `kappa` (default `0.4`).
+    pub von_karman: f64,
+    /// Lower pressure level for convective downdraft wind shear \[Pa\] (default `95_000.0`).
+    pub shear_low_pressure_pa: f64,
+    /// Upper pressure level for convective downdraft wind shear \[Pa\] (default `85_000.0`).
+    pub shear_high_pressure_pa: f64,
+    /// Maximum Obukhov stability parameter `|z_i / L|` clamp (default `1000.0`).
+    pub zeta_max: f64,
+    /// Maximum thermal stability proxy `|zeta|` clamp (default `500.0`).
+    pub thermal_zeta_max: f64,
+    /// Minimum mean surface-layer temperature floor \[K\] in thermal stability proxy (default `150.0`).
+    pub t_bar_min_k: f64,
+    /// Minimum 10 m wind speed floor [m s-1] in thermal stability proxy (default `2.0`).
+    pub wind_floor_ms: f64,
+    /// Minimum aerodynamic roughness length clamp \[m\] (default `1.0e-5`).
+    pub z0_min_m: f64,
+    /// Maximum aerodynamic roughness length clamp \[m\] (default `5.0`).
+    pub z0_max_m: f64,
+    /// Convective stability ratio `RUGNA / RUGNB` (default `0.5 / 12.0`).
+    pub stab_ratio: f64,
+    /// Anemometer reference height \[m\] for neutral `u*` and stability scaling (default `10.0`).
+    pub ref_height_m: f64,
+    /// Unstable surface-layer `u*` enhancement coefficient (default `0.1`).
+    pub unstable_coeff: f64,
+    /// Unstable surface-layer `u*` enhancement exponent (default `0.25`).
+    pub unstable_exp: f64,
+    /// Stable surface-layer `u*` damping coefficient (default `2.0`).
+    pub stable_coeff: f64,
+    /// Maximum stable surface-layer `u*` damping divisor (default `5.0`).
+    pub stable_cap: f64,
+}
+
+impl Default for WindGustConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            c_ugn: 7.71,
+            c_conv: 0.3,
+            pbl_height: 1000.0,
+            default_roughness: 0.03,
+            conv_precip_threshold: 0.0,
+            conv_precip_scale: 0.0,
+            von_karman: 0.4,
+            shear_low_pressure_pa: 95_000.0,
+            shear_high_pressure_pa: 85_000.0,
+            zeta_max: 1000.0,
+            thermal_zeta_max: 500.0,
+            t_bar_min_k: 150.0,
+            wind_floor_ms: 2.0,
+            z0_min_m: 1.0e-5,
+            z0_max_m: 5.0,
+            stab_ratio: DEFAULT_GUST_STAB_RATIO,
+            ref_height_m: 10.0,
+            unstable_coeff: 0.1,
+            unstable_exp: 0.25,
+            stable_coeff: 2.0,
+            stable_cap: 5.0,
+        }
+    }
+}
+
+impl WindGustConfig {
+    /// Validate that all wind-gust configuration fields are finite and physically consistent.
+    pub fn validate(&self) -> Result<()> {
+        for (name, val) in [
+            ("pbl_height", self.pbl_height),
+            ("default_roughness", self.default_roughness),
+            ("von_karman", self.von_karman),
+            ("shear_low_pressure_pa", self.shear_low_pressure_pa),
+            ("shear_high_pressure_pa", self.shear_high_pressure_pa),
+            ("zeta_max", self.zeta_max),
+            ("thermal_zeta_max", self.thermal_zeta_max),
+            ("t_bar_min_k", self.t_bar_min_k),
+            ("wind_floor_ms", self.wind_floor_ms),
+            ("z0_min_m", self.z0_min_m),
+            ("z0_max_m", self.z0_max_m),
+            ("ref_height_m", self.ref_height_m),
+            ("unstable_exp", self.unstable_exp),
+            ("stable_cap", self.stable_cap),
+        ] {
+            if !val.is_finite() || val <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "WindGustConfig.{name} must be positive and finite, got {val}"
+                )));
+            }
+        }
+        for (name, val) in [
+            ("c_ugn", self.c_ugn),
+            ("c_conv", self.c_conv),
+            ("conv_precip_threshold", self.conv_precip_threshold),
+            ("conv_precip_scale", self.conv_precip_scale),
+            ("stab_ratio", self.stab_ratio),
+            ("unstable_coeff", self.unstable_coeff),
+            ("stable_coeff", self.stable_coeff),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "WindGustConfig.{name} must be finite and non-negative, got {val}"
+                )));
+            }
+        }
+        if self.z0_max_m < self.z0_min_m {
+            return Err(FullposError::InvalidArgument(format!(
+                "WindGustConfig.z0_max_m ({}) must be >= z0_min_m ({})",
+                self.z0_max_m, self.z0_min_m
+            )));
+        }
+        if self.shear_low_pressure_pa <= self.shear_high_pressure_pa {
+            return Err(FullposError::InvalidArgument(format!(
+                "WindGustConfig.shear_low_pressure_pa ({}) must be > shear_high_pressure_pa ({})",
+                self.shear_low_pressure_pa, self.shear_high_pressure_pa
+            )));
+        }
+        if self.stable_cap < 1.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "WindGustConfig.stable_cap must be >= 1.0, got {}",
+                self.stable_cap
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_wind_gust_config(
+    cfg: &WindGustConfig,
     has_t2m: bool,
     has_t_skin: bool,
 ) -> Result<()> {
-    if !von_karman.is_finite() || von_karman <= 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "von_karman must be positive and finite, got {von_karman}"
-        )));
-    }
     if has_t2m != has_t_skin {
         return Err(FullposError::InvalidArgument(
             "t2m and t_skin must be provided together for thermal stability proxy".to_string(),
         ));
     }
-    if !c_ugn.is_finite() || c_ugn < 0.0 || !c_conv.is_finite() || c_conv < 0.0 {
-        return Err(FullposError::InvalidArgument(
-            "gust coefficients c_ugn and c_conv must be finite and non-negative".to_string(),
-        ));
-    }
-    if !pbl_height.is_finite() || pbl_height <= 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "pbl_height must be positive and finite, got {pbl_height}"
-        )));
-    }
-    if !default_roughness.is_finite() || default_roughness <= 0.0 {
-        return Err(FullposError::InvalidArgument(format!(
-            "default_roughness must be positive and finite, got {default_roughness}"
-        )));
-    }
-    Ok(())
+    cfg.validate()
 }
 
 struct WindGustCtx<'a> {
@@ -1791,12 +1906,7 @@ struct WindGustCtx<'a> {
     u950: Option<FloatSlice<'a>>,
     v950: Option<FloatSlice<'a>>,
     convective_precip: Option<FloatSlice<'a>>,
-    c_ugn: f64,
-    c_conv: f64,
-    pbl_height: f64,
-    conv_precip_threshold: f64,
-    conv_precip_scale: f64,
-    von_karman: f64,
+    cfg: WindGustConfig,
     default_ust_factor: f64,
     rg: f64,
 }
@@ -1804,6 +1914,7 @@ struct WindGustCtx<'a> {
 #[inline(never)]
 fn run_wind_gust_chunk(ctx: &WindGustCtx<'_>, start: usize, dst: &mut OutSliceMut<'_>) {
     let chunk_len = dst.len();
+    let cfg = &ctx.cfg;
     for local_i in 0..chunk_len {
         let i = start + local_i;
         let u = ctx.u10.get_f64(i);
@@ -1825,7 +1936,7 @@ fn run_wind_gust_chunk(ctx: &WindGustCtx<'_>, start: usize, dst: &mut OutSliceMu
             if l == 0.0 {
                 0.0
             } else {
-                (ctx.pbl_height / l).clamp(-1000.0, 1000.0)
+                (cfg.pbl_height / l).clamp(-cfg.zeta_max, cfg.zeta_max)
             }
         } else if let (Some(t2), Some(ts)) = (ctx.t2m, ctx.t_skin) {
             let t2_v = t2.get_f64(i);
@@ -1835,9 +1946,10 @@ fn run_wind_gust_chunk(ctx: &WindGustCtx<'_>, start: usize, dst: &mut OutSliceMu
                 continue;
             }
             let dt = ts_v - t2_v;
-            let t_bar = (0.5 * (ts_v + t2_v)).max(150.0);
-            let u_eff = spd10.max(2.0);
-            (-ctx.rg * ctx.pbl_height * dt / (t_bar * u_eff * u_eff)).clamp(-500.0, 500.0)
+            let t_bar = (0.5 * (ts_v + t2_v)).max(cfg.t_bar_min_k);
+            let u_eff = spd10.max(cfg.wind_floor_ms);
+            (-ctx.rg * cfg.pbl_height * dt / (t_bar * u_eff * u_eff))
+                .clamp(-cfg.thermal_zeta_max, cfg.thermal_zeta_max)
         } else {
             0.0
         };
@@ -1857,22 +1969,23 @@ fn run_wind_gust_chunk(ctx: &WindGustCtx<'_>, start: usize, dst: &mut OutSliceMu
                         dst.set_f64(local_i, f64::NAN);
                         continue;
                     }
-                    let z0 = v.clamp(1.0e-5, 5.0);
-                    ctx.von_karman * spd10 / (10.0 / z0 + 1.0).ln()
+                    let z0 = v.clamp(cfg.z0_min_m, cfg.z0_max_m);
+                    cfg.von_karman * spd10 / (cfg.ref_height_m / z0 + 1.0).ln()
                 }
                 None => ctx.default_ust_factor * spd10,
             };
-            let zeta_10 = zeta * (10.0 / ctx.pbl_height);
+            let zeta_10 = zeta * (cfg.ref_height_m / cfg.pbl_height);
             if zeta_10 < 0.0 {
-                ust_neutral * (1.0 - 0.1 * zeta_10).powf(0.25)
+                ust_neutral * (1.0 - cfg.unstable_coeff * zeta_10).powf(cfg.unstable_exp)
             } else if zeta_10 > 0.0 {
-                ust_neutral / (1.0 + 2.0 * zeta_10).min(5.0)
+                ust_neutral / (1.0 + cfg.stable_coeff * zeta_10).min(cfg.stable_cap)
             } else {
                 ust_neutral
             }
         };
 
-        let mut gust = wind_gust_turbulent_term(spd10, ust, zeta, ctx.c_ugn);
+        let mut gust =
+            wind_gust_turbulent_term_with_ratio(spd10, ust, zeta, cfg.c_ugn, cfg.stab_ratio);
 
         if let (Some(u8), Some(u9)) = (ctx.u850, ctx.u950) {
             let u8_v = u8.get_f64(i);
@@ -1890,9 +2003,9 @@ fn run_wind_gust_chunk(ctx: &WindGustCtx<'_>, start: usize, dst: &mut OutSliceMu
                 spd850,
                 spd950,
                 cp,
-                ctx.c_conv,
-                ctx.conv_precip_threshold,
-                ctx.conv_precip_scale,
+                cfg.c_conv,
+                cfg.conv_precip_threshold,
+                cfg.conv_precip_scale,
             );
         }
 
@@ -2020,6 +2133,53 @@ pub fn diagnose_wind_gust_with_options<T: FullposFloat>(
     constants: Option<&ThermodynamicConstants>,
     von_karman: f64,
 ) -> Result<Vec<T>> {
+    let cfg = WindGustConfig {
+        c_ugn,
+        c_conv,
+        pbl_height,
+        default_roughness,
+        conv_precip_threshold,
+        conv_precip_scale,
+        von_karman,
+        ..WindGustConfig::default()
+    };
+    diagnose_wind_gust_with_config(
+        u10,
+        v10,
+        u_star,
+        roughness_length,
+        obukhov_length,
+        t2m,
+        t_skin,
+        u850,
+        v850,
+        u950,
+        v950,
+        convective_precip,
+        &cfg,
+        constants,
+    )
+}
+
+/// Diagnose 10 m wind gust [m s-1] with a unified validated [`WindGustConfig`]
+/// and optional [`ThermodynamicConstants`].
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_wind_gust_with_config<T: FullposFloat>(
+    u10: &[T],
+    v10: Option<&[T]>,
+    u_star: Option<&[T]>,
+    roughness_length: Option<&[T]>,
+    obukhov_length: Option<&[T]>,
+    t2m: Option<&[T]>,
+    t_skin: Option<&[T]>,
+    u850: Option<&[T]>,
+    v850: Option<&[T]>,
+    u950: Option<&[T]>,
+    v950: Option<&[T]>,
+    convective_precip: Option<&[T]>,
+    config: &WindGustConfig,
+    constants: Option<&ThermodynamicConstants>,
+) -> Result<Vec<T>> {
     let mut out = OutBuf::zeroed::<T>(u10.len());
     let thermo = resolve_custom_thermo(constants)?;
     diagnose_wind_gust_core(
@@ -2035,13 +2195,7 @@ pub fn diagnose_wind_gust_with_options<T: FullposFloat>(
         u950.map(FloatSlice::from_slice),
         v950.map(FloatSlice::from_slice),
         convective_precip.map(FloatSlice::from_slice),
-        c_ugn,
-        c_conv,
-        pbl_height,
-        default_roughness,
-        conv_precip_threshold,
-        conv_precip_scale,
-        von_karman,
+        config,
         thermo,
         &mut out,
     )?;
@@ -2051,7 +2205,7 @@ pub fn diagnose_wind_gust_with_options<T: FullposFloat>(
 /// Internal `f64` entry point shared with [`crate::streaming_weather::StreamingWindGustAccumulator`].
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn diagnose_wind_gust_f64_with_thermo(
+pub(crate) fn diagnose_wind_gust_f64_with_config(
     u10: &[f64],
     v10: Option<&[f64]>,
     u_star: Option<&[f64]>,
@@ -2064,13 +2218,7 @@ pub(crate) fn diagnose_wind_gust_f64_with_thermo(
     u950: Option<&[f64]>,
     v950: Option<&[f64]>,
     convective_precip: Option<&[f64]>,
-    c_ugn: f64,
-    c_conv: f64,
-    pbl_height: f64,
-    default_roughness: f64,
-    conv_precip_threshold: f64,
-    conv_precip_scale: f64,
-    von_karman: f64,
+    config: &WindGustConfig,
     thermo: CustomThermo,
 ) -> Result<Vec<f64>> {
     let mut out = OutBuf::F64(vec![0.0_f64; u10.len()]);
@@ -2087,13 +2235,7 @@ pub(crate) fn diagnose_wind_gust_f64_with_thermo(
         u950.map(FloatSlice::F64),
         v950.map(FloatSlice::F64),
         convective_precip.map(FloatSlice::F64),
-        c_ugn,
-        c_conv,
-        pbl_height,
-        default_roughness,
-        conv_precip_threshold,
-        conv_precip_scale,
-        von_karman,
+        config,
         thermo,
         &mut out,
     )?;
@@ -2115,13 +2257,7 @@ fn diagnose_wind_gust_core(
     u950: Option<FloatSlice<'_>>,
     v950: Option<FloatSlice<'_>>,
     convective_precip: Option<FloatSlice<'_>>,
-    c_ugn: f64,
-    c_conv: f64,
-    pbl_height: f64,
-    default_roughness: f64,
-    conv_precip_threshold: f64,
-    conv_precip_scale: f64,
-    von_karman: f64,
+    config: &WindGustConfig,
     thermo: CustomThermo,
     out: &mut OutBuf,
 ) -> Result<()> {
@@ -2159,17 +2295,12 @@ fn diagnose_wind_gust_core(
             "u850 and u950 must both be provided for convective downdraft gust shear".to_string(),
         ));
     }
-    validate_wind_gust_params(
-        c_ugn,
-        c_conv,
-        pbl_height,
-        default_roughness,
-        von_karman,
-        t2m.is_some(),
-        t_skin.is_some(),
-    )?;
+    validate_wind_gust_config(config, t2m.is_some(), t_skin.is_some())?;
 
-    let default_ust_factor = von_karman / (10.0 / default_roughness.clamp(1.0e-5, 5.0) + 1.0).ln();
+    let z0_def = config
+        .default_roughness
+        .clamp(config.z0_min_m, config.z0_max_m);
+    let default_ust_factor = config.von_karman / (config.ref_height_m / z0_def + 1.0).ln();
     let ctx = WindGustCtx {
         u10,
         v10,
@@ -2183,12 +2314,7 @@ fn diagnose_wind_gust_core(
         u950,
         v950,
         convective_precip,
-        c_ugn,
-        c_conv,
-        pbl_height,
-        conv_precip_threshold,
-        conv_precip_scale,
-        von_karman,
+        cfg: *config,
         default_ust_factor,
         rg: thermo.g(),
     };
@@ -3450,7 +3576,10 @@ pub(crate) fn lcl_from_state_with_tc(
         }
         td_est
     };
-    let t_lcl = (1.0 / (1.0 / (td - 56.0).max(1.0) + fast_ln_f64(t0 / td) / 800.0) + 56.0).min(t0);
+    let t_off = thermo.bolton_lcl_t_offset();
+    let t_den = thermo.bolton_lcl_denom();
+    let t_lcl =
+        (1.0 / (1.0 / (td - t_off).max(1.0) + fast_ln_f64(t0 / td) / t_den) + t_off).min(t0);
     let p_lcl = p0 * (t_lcl / t0).powf(1.0 / thermo.rkappa());
     let z_lcl = z0 + (thermo.rd() * 0.5 * (t0 + t_lcl) / thermo.g()) * fast_ln_f64(p0 / p_lcl);
     (z_lcl, p_lcl)
@@ -5138,5 +5267,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out_wb_nan[0], 0);
+    }
+
+    #[test]
+    fn test_wind_gust_config_and_bolton_lcl_sensitivity() {
+        let def_cfg = WindGustConfig::default();
+        assert!(def_cfg.validate().is_ok());
+        assert!(WindGustConfig {
+            shear_low_pressure_pa: 80_000.0,
+            shear_high_pressure_pa: 85_000.0,
+            ..def_cfg
+        }
+        .validate()
+        .is_err());
+
+        let u10 = [6.0_f64, 5.0];
+        let v10 = [3.0_f64, 2.0];
+        let t2m = [295.0_f64, 275.0];
+        let t_skin = [299.0_f64, 273.0];
+        let u850 = [18.0_f64, 15.0];
+        let u950 = [8.0_f64, 7.0];
+        let cp = [0.002_f64, 0.002];
+        let g_def = diagnose_wind_gust_with_config(
+            &u10,
+            Some(&v10),
+            None,
+            Some(&[0.05, 0.05]),
+            None,
+            Some(&t2m),
+            Some(&t_skin),
+            Some(&u850),
+            None,
+            Some(&u950),
+            None,
+            Some(&cp),
+            &def_cfg,
+            None,
+        )
+        .unwrap();
+        let g_cus = diagnose_wind_gust_with_config(
+            &u10,
+            Some(&v10),
+            None,
+            Some(&[0.05, 0.05]),
+            None,
+            Some(&t2m),
+            Some(&t_skin),
+            Some(&u850),
+            None,
+            Some(&u950),
+            None,
+            Some(&cp),
+            &WindGustConfig {
+                stab_ratio: 0.1,
+                unstable_coeff: 0.25,
+                stable_coeff: 3.0,
+                ..def_cfg
+            },
+            None,
+        )
+        .unwrap();
+        assert!((g_def[0] - g_cus[0]).abs() > 1e-3);
+        assert!((g_def[1] - g_cus[1]).abs() > 1e-3);
+
+        let tc_def = ThermodynamicConstants::default()
+            .into_effective_custom()
+            .unwrap();
+        let tc_lcl = ThermodynamicConstants::default()
+            .with_bolton_lcl(60.0, 900.0)
+            .unwrap()
+            .into_effective_custom()
+            .unwrap();
+        let (z0, p0) = lcl_from_state_with_tc(100_000.0, 290.0, 0.008, 100.0, tc_def);
+        let (z1, p1) = lcl_from_state_with_tc(100_000.0, 290.0, 0.008, 100.0, tc_lcl);
+        assert!((z0 - z1).abs() > 1.0 && (p0 - p1).abs() > 10.0);
     }
 }

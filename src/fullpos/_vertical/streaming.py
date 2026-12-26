@@ -46,6 +46,13 @@ from ._common import (
     pressure_coord_in_pa,
     pressure_to_pa_obj,
 )
+from .config import (
+    PpExtrapConfigLike,
+    WindGustConfigLike,
+    coerce_pp_extrap_config,
+    coerce_wind_gust_config,
+    resolve_config_fields,
+)
 from .constants import ThermodynamicConstantsLike, coerce_constants
 
 _NATIVE_CACHE: dict[str, Any] = {}
@@ -1462,10 +1469,12 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
         vertical_axis: int | None = None,
+        extrap_config: PpExtrapConfigLike = None,
     ) -> StreamingVerticalInterpAccumulator:
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
         ps_flat, _, _, _ = _flatten_surface(ps_norm)
         orog_flat, _, _, _ = _flatten_surface(orog)
+        extrap = coerce_pp_extrap_config(extrap_config)
         return cls(
             _native_sym("StreamingVerticalInterpAccumulator").hybrid(
                 str(mode),
@@ -1477,6 +1486,7 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
                 bool(extrapolate),
                 _coerce_const_dict(constants),
                 int(input_itemsize),
+                extrap_config=None if extrap is None else extrap.to_dict(),
             ),
             vertical_axis=vertical_axis,
         )
@@ -1835,8 +1845,28 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
         constants: ThermodynamicConstantsLike | None = None,
         von_karman: float = 0.4,
         vertical_axis: int | None = None,
+        config: WindGustConfigLike = None,
     ) -> StreamingWindGustAccumulator:
         """Construct a bottom-up OpenIFS ``SPPGUST`` accumulator (10 m speed + turbulence + ``c_conv * max(0, |V850| - |V950|)``)."""
+        cfg = coerce_wind_gust_config(config)
+        cfg_vals = resolve_config_fields(
+            cfg,
+            (
+                ("c_ugn", float(c_ugn), 7.71, "c_ugn"),
+                ("c_conv", float(c_conv), 0.3, "c_conv"),
+                ("pbl_height", float(pbl_height), 1000.0, "pbl_height"),
+                ("default_roughness", float(default_roughness), 0.03, "default_roughness"),
+                (
+                    "conv_precip_threshold",
+                    float(conv_precip_threshold),
+                    0.0,
+                    "conv_precip_threshold",
+                ),
+                ("conv_precip_scale", float(conv_precip_scale), 0.0, "conv_precip_scale"),
+                ("von_karman", float(von_karman), 0.4, "von_karman"),
+            ),
+            config_name="config",
+        )
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
         ps_flat, _, _, _ = _flatten_surface(ps_norm)
         ncol = len(ps_flat)
@@ -1846,7 +1876,7 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
             ps_flat,
             _flatten_surface(u10)[0],
             _flatten_surface(v10)[0],
-            float(c_conv),
+            float(cfg_vals["c_conv"]),
             int(input_itemsize),
             u_star=_flatten_optional_surface(u_star, ncol),
             roughness_length=_flatten_optional_surface(roughness_length, ncol),
@@ -1854,13 +1884,14 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
             t2m=_flatten_optional_surface(t2m, ncol),
             t_skin=_flatten_optional_surface(t_skin, ncol),
             convective_precip=_flatten_optional_surface(convective_precip, ncol),
-            c_ugn=float(c_ugn),
-            pbl_height=float(pbl_height),
-            default_roughness=float(default_roughness),
-            conv_precip_threshold=float(conv_precip_threshold),
-            conv_precip_scale=float(conv_precip_scale),
+            c_ugn=float(cfg_vals["c_ugn"]),
+            pbl_height=float(cfg_vals["pbl_height"]),
+            default_roughness=float(cfg_vals["default_roughness"]),
+            conv_precip_threshold=float(cfg_vals["conv_precip_threshold"]),
+            conv_precip_scale=float(cfg_vals["conv_precip_scale"]),
             constants=_coerce_const_dict(constants),
-            von_karman=float(von_karman),
+            von_karman=float(cfg_vals["von_karman"]),
+            config=None if cfg is None else cfg.to_dict(),
             vertical_axis=vertical_axis,
         )
 
@@ -1952,6 +1983,7 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
         constants: ThermodynamicConstantsLike | None = None,
         input_itemsize: int = 8,
         vertical_axis: int | None = None,
+        ladae_rh_factor: float = 1.3,
     ) -> StreamingCapeCinAccumulator:
         """Construct a bottom-up surface-parcel CAPE/CIN accumulator integrated from surface up to ``top_pressure_pa`` [Pa]."""
         orog_flat, _, _, _ = _flatten_surface(orog)
@@ -1963,6 +1995,7 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
             float(top_pressure_pa),
             _coerce_const_dict(constants),
             int(input_itemsize),
+            ladae_rh_factor=float(ladae_rh_factor),
             vertical_axis=vertical_axis,
         )
 

@@ -25,7 +25,9 @@ use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Resu
 use rayon::prelude::*;
 
 use crate::execution::{validate_top_down_fields, VerticalOrder};
-use crate::moist_thermo::{cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, MoistThermoSource};
+use crate::moist_thermo::{
+    cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, MoistThermoSource, RLPTRC,
+};
 
 /// Sentinel `u32` value indicating no convective/cloud level (`-1` in OpenIFS Fortran).
 pub const NO_LEVEL_U32: u32 = u32::MAX;
@@ -167,6 +169,18 @@ define_convection_constants!(
         cupdra_buo_weight: 1.0,
         /// `CUPDRA` vertical velocity drag weight `ZBW` \[1\] (`1.0`).
         cupdra_drag_weight: 1.0,
+        /// `CUASCN` autoconversion threshold `ZDNOPRC` [kg kg-1] (`3.0e-4`).
+        cuascn_dnoprc: 3.0e-4,
+        /// `CUASCN` maximum updraft cloud condensate `Z_CLDMAX` [kg kg-1] (`5.0e-3`).
+        cuascn_cldmax: 5.0e-3,
+        /// `CUASCN` frozen precipitation fall-speed fraction `Z_CWIFRAC` \[1\] (`0.5`).
+        cuascn_cwifrac: 0.5,
+        /// `CUASCN` Bergeron-Findeisen autoconversion factor `Z_CPRC2` [K-1/2] (`0.5`).
+        cuascn_cprc2: 0.5,
+        /// `CUASCN` / `CUDDRAFN` convective virtual mass drag coefficient `Z_CWDRAG` \[1\] (`(3/8)*0.506/0.2`).
+        cuascn_cwdrag: (3.0 / 8.0) * 0.506 / 0.2,
+        /// Linearized physics critical mixed-phase temperature `YOEPHLI::RLPTRC` \[K\].
+        rlptrc: RLPTRC,
         /// `RPRCON` [m-1] (`1.4e-3`).
         rprcon: 1.4e-3,
         /// `RMFCMIN` [kg m-2 s-1] (`1.0e-8`).
@@ -471,7 +485,8 @@ impl ConvectionConstants {
         check_conv!(
             pos: entrorg, entshalp, detrpen, entstpc1, entstpc2, entstpc3, entrdd,
             rmfdeps, rmfdepss, dd_precip_flux_factor, dd_t_min_k, dd_t_max_k,
-            cupdra_cldmax, rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
+            cupdra_cldmax, cuascn_dnoprc, cuascn_cldmax, rlptrc,
+            rprcon, rmfcmin, rmfcfl, rmflia, rdepths, rcucov, rcpecons,
             rcvrfactor, rtaumel, rtaua, rtaulim, rtaufac, rxmin, rbase0, rlmin,
             rplrg, rpldare, cuancape_p_low_pa, cuancape_ml50_pa, cuancape_ml100_pa,
             cuancape_max_dp_pa, lcl_t_min_k, cape_q_mix_min, cape_q_sat_min,
@@ -492,7 +507,8 @@ impl ConvectionConstants {
         );
         check_conv!(
             nonneg: entr_rh, dd_max_mf_up_frac, cupdra_entr_org_factor,
-            cupdra_buo_weight, cupdra_drag_weight, rmincape, rcapdcycl, rcapqadv,
+            cupdra_buo_weight, cupdra_drag_weight, cuascn_cprc2, cuascn_cwdrag,
+            rmincape, rcapdcycl, rcapqadv,
             cubasen_wu2h_offset, cubasen_land_qa_boost, cubasen_land_dq_floor,
             vdf_parcel_excess_k, vdf_parcel_q_excess, ligh_cape_min, ligh_precmx_min,
             ligh_linox_scaling, ligh_area_exp, ligh_grewe_coeff,
@@ -507,7 +523,7 @@ impl ConvectionConstants {
         );
         check_conv!(
             unit: rhebc, dd_lfs_mix_frac, dd_max_entr_frac, cupdra_precip_frac,
-            ligh_land_beta, ligh_sea_beta, ligh_ap_cg_min_frac
+            cuascn_cwifrac, ligh_land_beta, ligh_sea_beta, ligh_ap_cg_min_frac
         );
         check_conv!(
             finite: bolton_lcl_c0, bolton_lcl_c1, bolton_lcl_c2
@@ -645,6 +661,29 @@ impl ResolvedConvectionConstants {
             inv_rticecu_span: 1.0 / rticecu_offset,
             rtbercu_offset,
         })
+    }
+
+    /// Resolve the linearized mixed-phase critical temperature `RLPTRC` [K] for `t_ref`.
+    #[inline(always)]
+    pub fn resolved_rlptrc(&self, t_ref: f64) -> f64 {
+        resolved_rlptrc_with(t_ref, CustomConvection(*self))
+    }
+}
+
+/// Resolve the linearized mixed-phase critical temperature `RLPTRC` [K] from
+/// `t_ref` and a [`ConvectionConstSource`] without losing the default fast path.
+#[inline(always)]
+pub(crate) fn resolved_rlptrc_with<K: ConvectionConstSource>(t_ref: f64, cc: K) -> f64 {
+    let c_rlptrc = cc.rlptrc();
+    if c_rlptrc != RLPTRC {
+        c_rlptrc
+    } else {
+        let off = cc.unglaciated_rticecu_offset();
+        if t_ref == fullpos_core::constants::RTT && off == UNGLACIATED_RTICECU_OFFSET {
+            RLPTRC
+        } else {
+            (t_ref - off) + off * core::f64::consts::FRAC_1_SQRT_2
+        }
     }
 }
 

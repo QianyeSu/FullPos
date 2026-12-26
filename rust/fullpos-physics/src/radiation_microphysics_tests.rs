@@ -690,3 +690,176 @@ fn radiation_microphysics_nan_propagation_and_finite_aer_cld_parity() {
         Err(FullposError::InvalidArgument(_))
     ));
 }
+
+#[test]
+fn radiation_microphysics_exposed_regression_constants_sensitivity_and_validation() {
+    let liq_def = LiquidEffectiveRadiusConstants::default();
+    assert!(LiquidEffectiveRadiusConstants {
+        cube_root_exp: 0.0,
+        ..liq_def
+    }
+    .validate()
+    .is_err());
+
+    let p = [85_000.0, 85_000.0];
+    let t = [278.0, 278.0];
+    let cc = [0.6, 0.6];
+    let ql = [3.0e-4, 3.0e-4];
+    let qr = [1.0e-4, 1.0e-4];
+    let land = [0.0, 1.0];
+    let re_liq_def = diagnose_liquid_effective_radius_batch_with_constants(
+        &p,
+        &t,
+        &cc,
+        &ql,
+        &qr,
+        &land,
+        None,
+        None,
+        None,
+        1,
+        2,
+        LiquidEffectiveRadiusScheme::Martin,
+        false,
+        false,
+        Some(&liq_def),
+        None,
+    )
+    .unwrap();
+    let re_liq_cus = diagnose_liquid_effective_radius_batch_with_constants(
+        &p,
+        &t,
+        &cc,
+        &ql,
+        &qr,
+        &land,
+        None,
+        None,
+        None,
+        1,
+        2,
+        LiquidEffectiveRadiusScheme::Martin,
+        false,
+        false,
+        Some(&LiquidEffectiveRadiusConstants {
+            martin_sea_c0: 15.0,
+            martin_land_c0: -10.0,
+            wood_drizzle_coeff: 0.4,
+            ..liq_def
+        }),
+        None,
+    )
+    .unwrap();
+    assert!(re_liq_def
+        .iter()
+        .zip(re_liq_cus.iter())
+        .all(|(a, b)| (a - b).abs() > 1e-6));
+
+    let ice_def = IceEffectiveRadiusConstants::default();
+    assert!(IceEffectiveRadiusConstants {
+        sun_rikus_a_coeff: 0.0,
+        ..ice_def
+    }
+    .validate()
+    .is_err());
+    let t_ice = [245.0];
+    let f_ice = [0.5];
+    let qi_ice = [2.0e-4];
+    let qs_ice = [0.0];
+    let sinlat = [0.3];
+    let re_ice_def = diagnose_ice_effective_radius_batch_with_constants(
+        &[40_000.0],
+        &t_ice,
+        &f_ice,
+        &qi_ice,
+        &qs_ice,
+        &sinlat,
+        None,
+        1,
+        1,
+        IceEffectiveRadiusScheme::SunRikus,
+        true,
+        false,
+        Some(&ice_def),
+        None,
+    )
+    .unwrap();
+    let re_ice_cus = diagnose_ice_effective_radius_batch_with_constants(
+        &[40_000.0],
+        &t_ice,
+        &f_ice,
+        &qi_ice,
+        &qs_ice,
+        &sinlat,
+        None,
+        1,
+        1,
+        IceEffectiveRadiusScheme::SunRikus,
+        true,
+        false,
+        Some(&IceEffectiveRadiusConstants {
+            sun_rikus_a_coeff: 52.0,
+            ..ice_def
+        }),
+        None,
+    )
+    .unwrap();
+    assert!((re_ice_def[0] - re_ice_cus[0]).abs() > 1e-5);
+
+    let cdnc_def = CdncActivationConstants::default();
+    assert!(CdncActivationConstants {
+        eps_mol_ratio: 0.0,
+        ..cdnc_def
+    }
+    .validate()
+    .is_err());
+    let t_homo = [220.0];
+    let z_a = [1.0e-9];
+    let cdnc0 = diagnose_cdnc_activation_batch_with_constants(
+        &z_a,
+        &z_a,
+        &z_a,
+        &z_a,
+        &z_a,
+        &t_homo,
+        &[40_000.0],
+        &qi_ice,
+        &qi_ice,
+        &f_ice,
+        1,
+        1,
+        true,
+        true,
+        Some(&cdnc_def),
+        None,
+    )
+    .unwrap();
+    let cdnc1 = diagnose_cdnc_activation_batch_with_constants(
+        &z_a,
+        &z_a,
+        &z_a,
+        &z_a,
+        &z_a,
+        &t_homo,
+        &[40_000.0],
+        &qi_ice,
+        &qi_ice,
+        &f_ice,
+        1,
+        1,
+        true,
+        true,
+        Some(&CdncActivationConstants {
+            menon_ccn_intercept: 2.8,
+            ou_liou_d_offset: 6.0e6,
+            ren_ncrit_coeff: 7.0e10,
+            autoconv_sphere_prefactor: 1.5e6,
+            ..cdnc_def
+        }),
+        None,
+    )
+    .unwrap();
+    assert!((cdnc0.pccn[0] - cdnc1.pccn[0]).abs() > 1e-4);
+    assert!((cdnc0.pnice[0] - cdnc1.pnice[0]).abs() > 1e-6);
+    assert!((cdnc0.plcrit_aer[0] - cdnc1.plcrit_aer[0]).abs() > 1e-7);
+}

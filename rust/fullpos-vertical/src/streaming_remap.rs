@@ -23,10 +23,11 @@ use crate::ocean::{
 };
 use crate::pp_chain::{
     ctstar_point_with_tc, pp_lnp_zgam, ppgeop_below_full_dep, ppgeop_extrap_below_surface,
-    ppgeop_extrap_coeffs, ppgeop_from_dep, ppgeop_interior_dep, ppgeop_top_dep, ppitpq_dens,
-    ppitpq_eval_with_weights, ppitpq_weights, ppq_linear_point, ppsta_icao_point_with_tc,
-    ppsta_icao_zp_with_tc, ppsta_t_fast, ppt_below_full_point, ppt_extrap_alpha,
-    ppt_extrap_below_surface, ppt_interior_quad_shape, ppuv_linear_point, should_parallelize,
+    ppgeop_extrap_coeffs_with_config, ppgeop_from_dep, ppgeop_interior_dep, ppgeop_top_dep,
+    ppitpq_dens, ppitpq_eval_with_weights, ppitpq_weights, ppq_linear_point,
+    ppsta_icao_point_with_tc, ppsta_icao_zp_with_tc, ppsta_t_fast, ppt_below_full_point,
+    ppt_extrap_alpha_with_config, ppt_extrap_below_surface, ppt_interior_quad_shape,
+    ppuv_linear_point, should_parallelize, PpExtrapConfig,
 };
 use crate::stream_state::{
     ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom, reset_vec_with,
@@ -1825,6 +1826,7 @@ pub struct StreamingVerticalInterpAccumulator {
     hydro: Option<HydrostaticStreamState>,
     seam: ChunkSeamState,
     constants: ThermodynamicConstants,
+    extrap: PpExtrapConfig,
     out0: InterpOutBuf,
     out1: InterpOutBuf,
     cursor: Vec<u32>,
@@ -1848,7 +1850,38 @@ impl StreamingVerticalInterpAccumulator {
         constants: ThermodynamicConstants,
         input_itemsize: usize,
     ) -> Result<Self> {
+        Self::new_hybrid_with_extrap(
+            mode,
+            ak,
+            bk,
+            ps,
+            orog,
+            target_pressures,
+            target_is_1d,
+            nout,
+            constants,
+            PpExtrapConfig::default(),
+            input_itemsize,
+        )
+    }
+
+    /// Construct a hybrid-level [`StreamingVerticalInterpAccumulator`] with explicit [`PpExtrapConfig`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_hybrid_with_extrap<P: FullposFloat>(
+        mode: VerticalStreamInterpMode,
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        orog: Option<&[f64]>,
+        target_pressures: &[P],
+        target_is_1d: bool,
+        nout: usize,
+        constants: ThermodynamicConstants,
+        extrap: PpExtrapConfig,
+        input_itemsize: usize,
+    ) -> Result<Self> {
         constants.validate()?;
+        extrap.validate()?;
         if ak.len() != bk.len() || ak.len() < 2 {
             return Err(FullposError::InvalidArgument(
                 "ak/bk must have matching lengths >= 2".to_string(),
@@ -1984,6 +2017,7 @@ impl StreamingVerticalInterpAccumulator {
             hydro,
             seam,
             constants,
+            extrap,
             out0,
             out1,
             cursor,
@@ -2165,6 +2199,7 @@ impl StreamingVerticalInterpAccumulator {
             target_is_1d: *target_is_1d,
             icao_zp: &icao_zp,
             thermo,
+            extrap: self.extrap,
         };
 
         let (eff_outer, eff_inner) = if n_inner == 1 {
@@ -2355,6 +2390,7 @@ struct InterpCtx<'a> {
     target_is_1d: bool,
     icao_zp: &'a [f64; 9],
     thermo: CustomThermo,
+    extrap: PpExtrapConfig,
 }
 
 struct InterpTile<'a> {
@@ -2607,6 +2643,7 @@ fn eval_bottom_point(
     zstzh: f64,
     icao_zp: &[f64; 9],
     thermo: CustomThermo,
+    extrap: &PpExtrapConfig,
 ) -> (f64, f64) {
     match mode {
         VerticalStreamInterpMode::Ppq => (v0_k, 0.0),
@@ -2616,7 +2653,8 @@ fn eval_bottom_point(
             let v = if pt <= psurf {
                 ppt_below_full_point(tstar, v0_k, lnp, ln_psurf, ln_pbot)
             } else if extrapolate {
-                let zalpha = ppt_extrap_alpha(0.0, v0_k, thermo.rd(), thermo.g());
+                let zalpha =
+                    ppt_extrap_alpha_with_config(0.0, v0_k, thermo.rd(), thermo.g(), extrap);
                 ppt_extrap_below_surface(tstar, zalpha, lnp, ln_psurf)
             } else {
                 v0_k
@@ -2638,8 +2676,13 @@ fn eval_bottom_point(
                 )
             } else if extrapolate {
                 let (ptstar, _) = ctstar_point_with_tc(v0_k, psurf, pf_bot, orog_j, thermo);
-                let (ztstar, zalpha) =
-                    ppgeop_extrap_coeffs(ptstar, orog_j, thermo.rd(), thermo.g());
+                let (ztstar, zalpha) = ppgeop_extrap_coeffs_with_config(
+                    ptstar,
+                    orog_j,
+                    thermo.rd(),
+                    thermo.g(),
+                    extrap,
+                );
                 ppgeop_extrap_below_surface(orog_j, thermo.rd(), ztstar, zalpha, lnp, ln_psurf)
             } else {
                 phi_k
@@ -3006,6 +3049,7 @@ fn step_interp_level(
                         zstzh,
                         ctx.icao_zp,
                         ctx.thermo,
+                        &ctx.extrap,
                     );
                     let lev = order[cur];
                     write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
@@ -3165,6 +3209,7 @@ fn step_interp_level(
                         zstzh,
                         ctx.icao_zp,
                         ctx.thermo,
+                        &ctx.extrap,
                     );
                     write_interp_out(&mut tile.out0, &mut tile.out1, out_base + lev, val0, val1);
                     tile.assigned[out_base + lev] = 1;
@@ -6524,5 +6569,41 @@ mod streaming_remap_parity_tests {
             let got = acc_h.finalize_with_consume(true).unwrap();
             assert_slice_close_nan(&got, &want, 1e-12, "pressures_to_hybrid");
         }
+    }
+
+    #[test]
+    fn streaming_ppgeop_extrap_config_matches_pp_chain() {
+        let ak = [0.0, 20_000.0, 0.0];
+        let bk = [0.0, 0.5, 1.0];
+        let ps = [90_000.0_f64];
+        let orog = [2500.0 * fullpos_core::constants::RG];
+        let t = [240.0_f64, 295.0];
+        let targets = [100_000.0_f64];
+        let extrap = crate::pp_chain::PpExtrapConfig {
+            ppgeop_t_max_k: 285.0,
+            ..crate::pp_chain::PpExtrapConfig::default()
+        };
+        let mono = crate::pp_chain::pressure_ppgeop_with_config(
+            &t, None, 1, 2, &ak, &bk, &ps, &orog, &targets, false, None, &extrap,
+        )
+        .unwrap();
+        let mut acc = StreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+            VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+            &ak,
+            &bk,
+            &ps,
+            Some(&orog),
+            &targets,
+            true,
+            1,
+            ThermodynamicConstants::default(),
+            extrap,
+            8,
+        )
+        .unwrap();
+        acc.update_chunk::<f64>(1, 2, &[t[1]], None, 1, 1).unwrap();
+        acc.update_chunk::<f64>(0, 1, &[t[0]], None, 1, 1).unwrap();
+        let stream = acc.finalize().unwrap().0;
+        assert!((mono[0] - stream[0]).abs() < 1e-10);
     }
 }

@@ -16,7 +16,9 @@ __all__ = [
     "ThermodynamicConstants",
     "ThermodynamicConstantsLike",
     "coerce_constants",
+    "config_history_tag",
     "constants_history_tag",
+    "format_history_with_configs",
     "format_history_with_constants",
     "gravity_for_constants",
 ]
@@ -63,6 +65,26 @@ def constants_history_tag(constants: ThermodynamicConstants | None) -> str | Non
     return f"constants({items})"
 
 
+def config_history_tag(label: str, config: Any) -> str | None:
+    """Format non-default overrides of a config dataclass for CF ``history`` provenance."""
+    if config is None:
+        return None
+    default = type(config)()
+    parts: list[str] = []
+    for k, val in config.to_dict().items():
+        def_val = getattr(default, k)
+        if val != def_val:
+            if isinstance(val, (bool, int)) or val is None:
+                parts.append(f"{k}={val}")
+            elif isinstance(val, float):
+                parts.append(f"{k}={val:.12g}")
+            else:
+                parts.append(f"{k}={val!r}")
+    if not parts:
+        return None
+    return f"{label}({', '.join(parts)})"
+
+
 def format_history_with_constants(
     base_entry: str,
     constants: ThermodynamicConstants | None,
@@ -72,6 +94,20 @@ def format_history_with_constants(
     if tag is None:
         return base_entry
     return f"{base_entry} {tag}"
+
+
+def format_history_with_configs(
+    base_entry: str,
+    constants: ThermodynamicConstants | None,
+    *configs: tuple[str, Any],
+) -> str:
+    """Append constant and config override summaries to a CF ``history`` entry."""
+    msg = format_history_with_constants(base_entry, constants)
+    for label, cfg in configs:
+        tag = config_history_tag(label, cfg)
+        if tag is not None:
+            msg = f"{msg} {tag}"
+    return msg
 
 
 def gravity_for_constants(constants: ThermodynamicConstants | None) -> float:
