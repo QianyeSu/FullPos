@@ -9,6 +9,7 @@ from .._grid_utils import (
     _grid_name,
     _infer_dataset_source_grid_fallback,
     _is_invalid_grid_metadata,
+    _normalize_horizontal_axes,
 )
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
 from .._types import GridLike
@@ -42,6 +43,8 @@ from ..surface import masked_regrid_values
 from ._grid_utils import (
     _copy_non_horiz_coords,
     _copy_skipped_non_horiz_vars,
+    _grid_horiz_shape,
+    _target_horiz_coords,
 )
 from ._policy import resolve_optional_nonlinear_policy
 from .conservative import ChunkSizeSpec, conservative_interpolate, healpix_interpolate
@@ -654,19 +657,14 @@ def _dispatch_healpix_route(
             **horiz_pass_kwargs,
         )
 
-    eff_mv = (
-        missing_value
-        if normalized != "masked"
-        else (missing_value if missing_value is not None else float("nan"))
-    )
+    eff_mv = missing_value if missing_value is not None else float("nan")
     if not src_is_hp:
-        horiz_method = "bilinear" if normalized in {"linear", "masked"} else method
         if is_xarray_mode:
             out = horizontal_interpolate(
                 obj_or_values,
                 source_grid=source_grid,
                 target_grid=target_grid,
-                method=horiz_method,
+                method="bilinear",
                 polar_mode=polar_mode,
                 missing_value=eff_mv,
                 missing_policy=policy,
@@ -678,14 +676,14 @@ def _dispatch_healpix_route(
                 num_threads=num_threads,
                 **horiz_pass_kwargs,
             )
-            if normalized == "masked" and keep_attrs and is_xarray(out):
+            if keep_attrs and is_xarray(out):
                 out.attrs["fullpos_regrid_method"] = "masked"
             return out
         return horizontal_interpolate(
             obj_or_values,
             source_grid=parse_grid(source_grid),
             target_grid=target_grid,
-            method=horiz_method,
+            method="bilinear",
             polar_mode=polar_mode,
             axis=axis,
             chunk_size=chunk_size,
@@ -716,13 +714,8 @@ def _dispatch_healpix_route(
     eff_input = _replace_missing_sentinel_with_nan(
         obj_or_values, eff_mv, is_xarray_mode=is_xarray_mode, src_hp_npoints=src_npoints
     )
-    eff_policy = policy if policy is not None else ("renormalize" if normalized == "masked" else None)
-    if normalized in {"nearest", "nearest_neighbour", "nearest_neighbor", "fpnear", "nn"}:
-        knn_kw: dict[str, Any] = {"pick": "nearest_lowest_index", "weighting": "nearest_neighbour"}
-    elif normalized in {"average", "avg", "fpavg"}:
-        knn_kw = {"pick": "n_closest", "k": 4, "weighting": "no_weighting"}
-    else:
-        knn_kw = {"pick": "n_closest", "k": 4, "weighting": "inverse_distance"}
+    eff_policy = policy if policy is not None else "renormalize"
+    knn_kw: dict[str, Any] = {"pick": "n_closest", "k": 4, "weighting": "inverse_distance"}
 
     out = knn_interpolate(
         eff_input,
@@ -743,16 +736,39 @@ def _dispatch_healpix_route(
         from .horizontal import _extract_target_mask_array
 
         tgt_parsed = parse_grid(target_grid)
-        t_shape = tuple(int(s) for s in tgt_parsed.shape) if hasattr(tgt_parsed, "shape") else (int(tgt_parsed.size),)
+        t_shape = _grid_horiz_shape(tgt_parsed)
         t_mask = _extract_target_mask_array(tgt_mask, t_shape, target_grid=tgt_parsed)
         if t_mask is not None:
             if is_xarray_mode and is_dataarray(out):
-                out = out.where(t_mask)
+                t_hdims, _ = _target_horiz_coords(tgt_parsed)
+                xr = import_xarray()
+                out = out.where(xr.DataArray(t_mask, dims=t_hdims))
             elif is_xarray_mode and is_dataset(out):
-                out = out.map(lambda da: da.where(t_mask) if da.shape[-len(t_shape) :] == t_shape else da)
+                t_hdims, _ = _target_horiz_coords(tgt_parsed)
+                xr = import_xarray()
+                t_mask_da = xr.DataArray(t_mask, dims=t_hdims)
+                out = out.map(
+                    lambda da: da.where(t_mask_da)
+                    if all(d in da.dims for d in t_hdims)
+                    and tuple(int(da.sizes[d]) for d in t_hdims) == t_shape
+                    else da
+                )
             else:
-                out = np.where(t_mask, out, np.nan)
-    if normalized == "masked" and keep_attrs and is_xarray_mode and is_xarray(out):
+                in_ndim = eff_input.ndim if hasattr(eff_input, "ndim") else np.asarray(eff_input).ndim
+                src_axis = _normalize_horizontal_axes(in_ndim, 1, axis)[0]
+                b_shape = (
+                    (1,) * src_axis
+                    + t_shape
+                    + (1,) * (int(out.ndim) - src_axis - len(t_shape))
+                )
+                t_mask_b = t_mask.reshape(b_shape)
+                if _is_dask_array(out):
+                    import dask.array as lazy_mod
+
+                    out = lazy_mod.where(t_mask_b, out, np.nan)
+                else:
+                    out = np.where(t_mask_b, out, np.nan)
+    if keep_attrs and is_xarray_mode and is_xarray(out):
         out.attrs["fullpos_regrid_method"] = "masked"
     return out
 

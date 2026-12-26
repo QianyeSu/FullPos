@@ -430,6 +430,63 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
     assert np.isnan(out_h2h_da.values).any()
     assert float(np.nanmin(out_h2h_da.values)) > 200.0
 
+    # H4 -> LL30.0 with 2D target_mask across DataArray, Dataset (with non-horiz var), and axis=0
+    t_mask_ll = np.ones((6, 12), dtype=bool)
+    t_mask_ll[0, :] = False
+    out_h2ll_tm = regrid(
+        da_h4,
+        target_grid="LL30.0",
+        method="masked",
+        missing_value=-9999.0,
+        source_mask=h4_mask,
+        target_mask=t_mask_ll,
+    )
+    assert out_h2ll_tm.shape == (2, 6, 12)
+    assert np.all(np.isnan(out_h2ll_tm.values[:, 0, :]))
+    np.testing.assert_allclose(out_h2ll_tm.values[:, 1:, :], out_h2ll[:, 1:, :], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    ds_h4 = xr.Dataset(
+        {"t2m": da_h4, "meta": xr.DataArray(np.array([1.0, 2.0]), dims=("time",))},
+        attrs=g_h4.to_grib_attrs(),
+    )
+    out_ds_tm = regrid(
+        ds_h4,
+        target_grid="LL30.0",
+        method="masked",
+        missing_value=-9999.0,
+        source_mask=h4_mask,
+        target_mask=t_mask_ll,
+    )
+    np.testing.assert_allclose(out_ds_tm["t2m"].values, out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_array_equal(out_ds_tm["meta"].values, np.array([1.0, 2.0]))
+
+    out_axis0_tm = regrid_values(
+        h4_vals.T.copy(),
+        source_grid="H4",
+        target_grid="LL30.0",
+        method="masked",
+        missing_value=-9999.0,
+        source_mask=h4_mask,
+        target_mask=t_mask_ll,
+        axis=0,
+    )
+    assert out_axis0_tm.shape == (6, 12, 2)
+    assert np.all(np.isnan(out_axis0_tm[0, :, :]))
+    np.testing.assert_allclose(np.moveaxis(out_axis0_tm, -1, 0), out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    if _HAS_DASK:
+        out_chunks_tm = regrid(
+            da_h4,
+            target_grid="LL30.0",
+            method="masked",
+            missing_value=-9999.0,
+            source_mask=h4_mask,
+            target_mask=t_mask_ll,
+            chunks={"time": 1},
+        )
+        assert out_chunks_tm.chunks is not None
+        np.testing.assert_allclose(out_chunks_tm.compute().values, out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+
 
 def test_area_regional_shift_explicit_axis_slab_spy_healpix_cache_and_csr_parity(
     monkeypatch: pytest.MonkeyPatch,
