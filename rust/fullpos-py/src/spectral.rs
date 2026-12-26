@@ -1092,14 +1092,28 @@ fn resolve_map_factor<'py>(
         ));
     }
     if let Some(gm_obj) = gm {
-        let (gm_arr, _ndim, _rows, _cols) = extract_1d_or_2d::<f64>(
+        let (gm_arr, ndim, rows, cols) = extract_1d_or_2d::<f64>(
             py,
             gm_obj,
             "gm must be a 1D (nlat or npoints) or 2D (nlat, nlon) float64 array",
         )?;
+        let grid = &plan.geometry.grid;
+        let nlat = grid.nlat;
+        let npoints = grid.npoints;
+        if ndim == 2 {
+            if !grid.is_regular {
+                return Err(value_err(format!(
+                    "2D gm with shape ({rows}, {cols}) is not valid for a reduced Gaussian grid; expected 1D ({nlat},) or ({npoints},)"
+                )));
+            }
+            let nlon = grid.nloen.first().copied().unwrap_or(0);
+            if rows != nlat || cols != nlon {
+                return Err(value_err(format!(
+                    "2D gm shape ({rows}, {cols}) does not match regular grid shape ({nlat}, {nlon})"
+                )));
+            }
+        }
         let slice = gm_arr.as_slice();
-        let nlat = plan.geometry.grid.nlat;
-        let npoints = plan.geometry.grid.npoints;
         return match MapFactor::from_slice(slice, nlat, npoints).map_err(error_to_py)? {
             MapFactor::Uniform => Ok(OwnedMapFactor::Uniform),
             MapFactor::PerLat(s) => Ok(OwnedMapFactor::PerLat(s.to_vec())),

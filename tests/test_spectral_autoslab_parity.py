@@ -420,3 +420,92 @@ def test_slab_overrides_and_low_ram_hardware_snapshot_fallback(
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
     np.testing.assert_allclose(low_ram_out, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+
+def test_464_run_slabbed_batch_respects_operator_table_budget_and_synthesis_no_full_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from fullpos._resource_budget import OperatorCostProfile
+
+    # 1. Both concrete and callable OperatorCostProfile must include fixed_table_bytes + output_state_bytes
+    #    when deciding auto monolithic vs slabbing, and never discard eff_chunk_size.
+    nfield = 8
+    cols = 16
+    itemsize = 8
+    arr = np.arange(nfield * cols, dtype=np.float64).reshape((nfield, cols))
+    raw_bytes = arr.nbytes  # 1024 B -> raw * 3 = 3072 B
+    # avail * 0.5 = 8192 B: raw*3 (3072) <= 8192, but raw*3 + table + state (3072 + 12288 = 15360) > 8192.
+    tight_hw = SimpleNamespace(
+        per_worker_available_bytes=16384,
+        available_bytes=16384,
+        total_bytes=16384,
+        process_rss_bytes=0,
+        logical_cpus=1,
+        num_workers=1,
+        policy="balanced",
+        source="test",
+    )
+    import fullpos._resource_budget as rb_mod
+
+    monkeypatch.setattr(spectral_mod, "probe_hardware_snapshot", lambda *_a, **_kw: tight_hw)
+    monkeypatch.setattr(rb_mod, "probe_hardware_snapshot", lambda *_a, **_kw: tight_hw)
+
+    op = OperatorCostProfile(
+        name="table_heavy",
+        fixed_table_bytes=8192,
+        scratch_bytes_per_unit=1024,
+        output_state_bytes=4096,
+        optimal_min_batch=1,
+        optimal_max_batch=8,
+        batch_axis_kind="level",
+    )
+    for op_arg in (op, lambda: op):
+        seen: list[tuple[int, int]] = []
+
+        def _run_chunk(start: int, stop: int) -> np.ndarray:
+            seen.append((start, stop))
+            return arr[start:stop] * 2.0
+
+        with resource_budget(slab_min_levels=1, slab_min_chunk_bytes=128):
+            out = spectral_mod._run_slabbed_batch(
+                nfield,
+                cols,
+                itemsize,
+                n_active_fields=1,
+                chunk_size="auto",
+                operator=op_arg,
+                num_threads=None,
+                run_chunk=_run_chunk,
+                rust_self_chunked=True,
+                input_arrays=(arr,),
+                work_dtype=np.dtype(np.float64),
+            )
+        assert len(seen) > 1, f"expected slabbed dispatch for {op_arg!r}, got {seen}"
+        np.testing.assert_array_equal(out, arr * 2.0)
+
+    # 2. spectral_synthesis on non-contiguous input slices slabs without full upfront _ensure_work_contiguous copy.
+    grid = parse_grid("F16")
+    ntrunc = grid.n - 1
+    nspec2 = (ntrunc + 1) * (ntrunc + 2)
+    full_c = _make_coeffs(8, ntrunc, np.dtype(np.float64), seed=901)
+    # Create non-contiguous array by placing spectral axis first (moved = moveaxis(..., 0, -1) is non-contiguous).
+    non_contig = np.ascontiguousarray(full_c.T)  # (nspec2, 8)
+    assert not np.moveaxis(non_contig, 0, -1).flags.c_contiguous
+
+    copy_shapes: list[tuple[int, ...]] = []
+    orig_ensure = spectral_mod._ensure_work_contiguous
+
+    def _spy_ensure(a: np.ndarray, work_dtype: np.dtype[Any]) -> np.ndarray:
+        if not (a.dtype == work_dtype and a.flags.c_contiguous):
+            copy_shapes.append(tuple(int(s) for s in a.shape))
+        return orig_ensure(a, work_dtype)
+
+    monkeypatch.setattr(spectral_mod, "_ensure_work_contiguous", _spy_ensure)
+    ref_nc = spectral_synthesis(non_contig, grid=grid, ntrunc=ntrunc, axis=0, chunk_size=None)
+    copy_shapes.clear()
+    slab_nc = spectral_synthesis(non_contig, grid=grid, ntrunc=ntrunc, axis=0, chunk_size=3)
+    assert copy_shapes
+    assert all(s[0] <= 3 for s in copy_shapes), f"unexpected full copy shapes: {copy_shapes}"
+    np.testing.assert_allclose(slab_nc, ref_nc, rtol=1e-11, atol=1e-12)

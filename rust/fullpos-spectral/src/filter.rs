@@ -71,9 +71,9 @@ pub fn gaussian_filter_profile(
     cutoff: Option<usize>,
     exponent: f64,
 ) -> Result<Vec<f64>> {
-    if !exponent.is_finite() {
+    if !exponent.is_finite() || exponent < 0.0_f64 {
         return Err(FullposError::InvalidArgument(format!(
-            "gaussian filter exponent must be finite, got {exponent}"
+            "gaussian filter exponent must be finite and >= 0.0, got {exponent}"
         )));
     }
     let resolved_cutoff = cutoff.unwrap_or(max_trunc);
@@ -302,10 +302,22 @@ fn spectral_m_offset(trunc: usize, m: usize) -> usize {
     m * (2 * trunc + 3 - m)
 }
 
+#[inline]
+fn mask_zero_propagate_nonfinite<T: FullposFloat>(src: &[T], dst: &mut [T]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = if s.to_f64().is_finite() {
+            T::ZERO
+        } else {
+            T::from_f64(f64::NAN)
+        };
+    }
+}
+
 /// Apply ECMWF MIR `Bandpass` (`filter.sh-bandpass`, `src/mir/action/filter/Bandpass.cc`)
 /// directly to spectral coefficients `(nfld, nspec2)`, writing into caller-supplied `out`.
 ///
-/// Copies `(re, im)` verbatim iff `min_m <= m <= max_m && min_n <= n <= max_n`, else `0.0`.
+/// Copies `(re, im)` verbatim iff `min_m <= m <= max_m && min_n <= n <= max_n`, else `0.0`
+/// (propagating non-finite `NaN`/`+/-inf` inputs as `NaN`, matching IEEE `coeff * 0.0`).
 #[allow(clippy::too_many_arguments)]
 pub fn apply_bandpass_spectral_into<T: FullposFloat>(
     coeffs: &[T],
@@ -335,12 +347,12 @@ pub fn apply_bandpass_spectral_into<T: FullposFloat>(
     let active_max_m = max_m.min(max_n);
     let apply_field = |(src, dst): (&[T], &mut [T])| {
         if min_m > active_max_m {
-            dst.fill(T::ZERO);
+            mask_zero_propagate_nonfinite(src, dst);
             return;
         }
         let prefix_end = spectral_m_offset(trunc, min_m);
         if prefix_end > 0 {
-            dst[..prefix_end].fill(T::ZERO);
+            mask_zero_propagate_nonfinite(&src[..prefix_end], &mut dst[..prefix_end]);
         }
         let mut pos = prefix_end;
         for m in min_m..=active_max_m {
@@ -350,22 +362,22 @@ pub fn apply_bandpass_spectral_into<T: FullposFloat>(
             let dst_m = &mut dst[pos..pos + len2];
             let src_m = &src[pos..pos + len2];
             if n_lo > n_hi {
-                dst_m.fill(T::ZERO);
+                mask_zero_propagate_nonfinite(src_m, dst_m);
             } else {
                 let keep_start = 2 * (n_lo - m);
                 let keep_end = 2 * (n_hi - m + 1);
                 if keep_start > 0 {
-                    dst_m[..keep_start].fill(T::ZERO);
+                    mask_zero_propagate_nonfinite(&src_m[..keep_start], &mut dst_m[..keep_start]);
                 }
                 dst_m[keep_start..keep_end].copy_from_slice(&src_m[keep_start..keep_end]);
                 if keep_end < len2 {
-                    dst_m[keep_end..].fill(T::ZERO);
+                    mask_zero_propagate_nonfinite(&src_m[keep_end..], &mut dst_m[keep_end..]);
                 }
             }
             pos += len2;
         }
         if pos < nspec2 {
-            dst[pos..].fill(T::ZERO);
+            mask_zero_propagate_nonfinite(&src[pos..], &mut dst[pos..]);
         }
     };
 
@@ -383,7 +395,7 @@ pub fn apply_bandpass_spectral_into<T: FullposFloat>(
     Ok(())
 }
 
-/// Allocating wrapper around [`apply_bandpass_spectral_into`] avoiding pre-zero-fill.
+/// Allocating wrapper around [`apply_bandpass_spectral_into`].
 pub fn apply_bandpass_spectral<T: FullposFloat>(
     coeffs: &[T],
     nfld: usize,
@@ -407,42 +419,8 @@ pub fn apply_bandpass_spectral<T: FullposFloat>(
     if nfld == 0 {
         return Ok(Vec::new());
     }
-
-    let active_max_m = max_m.min(max_n);
-    if min_m > active_max_m {
-        return Ok(vec![T::ZERO; total]);
-    }
-
     let mut out = vec![T::ZERO; total];
-
-    let apply_field = |(src, dst): (&[T], &mut [T])| {
-        let mut pos = spectral_m_offset(trunc, min_m);
-        for m in min_m..=active_max_m {
-            let len2 = 2 * (trunc + 1 - m);
-            let n_lo = min_n.max(m);
-            let n_hi = max_n;
-            if n_lo <= n_hi {
-                let keep_start = 2 * (n_lo - m);
-                let keep_end = 2 * (n_hi - m + 1);
-                dst[pos + keep_start..pos + keep_end]
-                    .copy_from_slice(&src[pos + keep_start..pos + keep_end]);
-            }
-            pos += len2;
-        }
-    };
-
-    if should_parallelize(total) && nfld > 1 {
-        coeffs
-            .par_chunks_exact(nspec2)
-            .zip(out.par_chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    } else {
-        coeffs
-            .chunks_exact(nspec2)
-            .zip(out.chunks_exact_mut(nspec2))
-            .for_each(apply_field);
-    }
-
+    apply_bandpass_spectral_into(coeffs, nfld, trunc, min_m, max_m, min_n, max_n, &mut out)?;
     Ok(out)
 }
 
@@ -1714,6 +1692,19 @@ mod tests {
         assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc + 1, 0, trunc).is_err());
         assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc, 6, 4).is_err());
         assert!(apply_bandpass_spectral(&coeffs_f64, nfld, trunc, 0, trunc, 0, trunc + 1).is_err());
+
+        // Out-of-band NaN / Inf must propagate as NaN (empty & non-empty passbands).
+        for (min_m, max_m, min_n, max_n) in [(2, 7, 4, 10), (8, 12, 0, 5)] {
+            let mut with_nan = coeffs_f64.clone();
+            with_nan[0] = f64::NAN;
+            with_nan[1] = f64::INFINITY;
+            let got = apply_bandpass_spectral(&with_nan, nfld, trunc, min_m, max_m, min_n, max_n)
+                .unwrap();
+            assert!(got[0].is_nan() && got[1].is_nan());
+        }
+        assert!(gaussian_filter_profile(trunc, None, -10_000.0).is_err());
+        assert!(gaussian_filter_profile(trunc, None, -0.1).is_err());
+        assert!(gaussian_filter_profile(trunc, None, f64::NAN).is_err());
     }
 
     #[test]

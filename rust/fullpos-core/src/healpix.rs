@@ -373,7 +373,8 @@ impl HealpixGridSpec {
         let z = lat_rad.sin().clamp(-1.0, 1.0);
         let za = z.abs();
         let phi = lon_rad.rem_euclid(TWO_PI);
-        let tt = phi / HALF_PI; // in [0, 4)
+        let raw_tt = phi / HALF_PI; // in [0, 4]
+        let tt = if raw_tt >= 4.0 { 0.0 } else { raw_tt }; // in [0, 4)
         let nside = self.nside;
         let nsf = nside as f64;
 
@@ -381,13 +382,26 @@ impl HealpixGridSpec {
             // Equatorial belt
             let temp1 = nsf * (0.5 + tt);
             let temp2 = nsf * 0.75 * z;
-            let jp = (temp1 - temp2).floor() as isize;
-            let jm = (temp1 + temp2).floor() as isize;
+            let ns_i = nside as isize;
+            let mut jp = (temp1 - temp2).floor() as isize;
+            let mut jm = (temp1 + temp2).floor() as isize;
 
-            let ir = (nside as isize + 1 + jp - jm) as usize; // 1..2*nside+1
+            let mut ir = ns_i + 1 + jp - jm; // 1..=2*nside+1
+            if ir < 1 {
+                // Near z = +2/3 and tt = k/nside - ulp, temp1 + temp2 can round up onto
+                // an integer while temp1 - temp2 stays below k - nside, producing ir <= 0.
+                jm = jp + ns_i;
+                ir = 1;
+            } else if ir > 2 * ns_i + 1 {
+                // Near z = -2/3 and tt = k/nside - ulp, temp1 - temp2 can round up onto
+                // an integer while temp1 + temp2 stays below k - nside, producing ir > 2*nside+1.
+                jp = jm + ns_i;
+                ir = 2 * ns_i + 1;
+            }
+            let ir = ir as usize;
             let kshift = 1 - (ir & 1);
-            let nl4 = 4 * nside as isize;
-            let t1 = jp + jm - nside as isize + kshift as isize + 1;
+            let nl4 = 4 * ns_i;
+            let t1 = jp + jm - ns_i + kshift as isize + 1;
             let mut ip = if nside > 1 { t1.div_euclid(2) } else { t1 >> 1 };
             ip = ip.rem_euclid(nl4);
 
@@ -531,7 +545,11 @@ impl HealpixGridSpec {
     )]
     pub fn ring_to_nest(self, rpix: usize) -> usize {
         debug_assert!(self.nside.is_power_of_two());
-        debug_assert!(rpix < self.npoints);
+        assert!(
+            rpix < self.npoints,
+            "ring pixel index {rpix} out of bounds (npoints={})",
+            self.npoints
+        );
         if self.nside == 1 {
             return rpix;
         }
@@ -564,11 +582,25 @@ impl HealpixGridSpec {
             let f = ((phi_1 - 1) / nring) as usize;
             to_nest(f, nring, nring, phi_1, 0)
         } else if rpix >= self.npoints - ncap {
-            let mut nring = ((1 + isqrt(2 * self.npoints - 2 * rpix - 1)) >> 1) as isize;
-            while (self.npoints - 2 * nring as usize * (nring as usize + 1)) > rpix {
+            let rem = self
+                .npoints
+                .checked_sub(rpix)
+                .and_then(|d| d.checked_mul(2))
+                .and_then(|v| v.checked_sub(1))
+                .unwrap_or(0);
+            let mut nring = ((1 + isqrt(rem)) >> 1) as isize;
+            while self
+                .npoints
+                .saturating_sub(2 * nring as usize * (nring as usize + 1))
+                > rpix
+            {
                 nring += 1;
             }
-            while (self.npoints - 2 * nring as usize * (nring as usize - 1)) <= rpix {
+            while self
+                .npoints
+                .saturating_sub(2 * nring as usize * (nring as usize - 1))
+                <= rpix
+            {
                 nring -= 1;
             }
             let phi_1 =
@@ -606,7 +638,11 @@ impl HealpixGridSpec {
     )]
     pub fn nest_to_ring(self, npix: usize) -> usize {
         debug_assert!(self.nside.is_power_of_two());
-        debug_assert!(npix < self.npoints);
+        assert!(
+            npix < self.npoints,
+            "nested pixel index {npix} out of bounds (npoints={})",
+            self.npoints
+        );
         if self.nside == 1 {
             return npix;
         }
@@ -1335,5 +1371,180 @@ mod tests {
             assert_eq!(g.try_ang2pix(f64::INFINITY, 1.0), None);
             assert!(g.try_ang2pix(0.25, 1.0).is_some());
         }
+    }
+
+    fn brute_nearest_ring_pixel(g: HealpixGridSpec, lat_rad: f64, lon_rad: f64) -> (usize, f64) {
+        let (slat, clat) = lat_rad.sin_cos();
+        let (slon, clon) = lon_rad.sin_cos();
+        let x = clat * clon;
+        let y = clat * slon;
+        let z = slat;
+
+        let mut best_dot = -2.0_f64;
+        let mut best_pix = 0_usize;
+        let mut p = 0_usize;
+        for j in 0..g.nrings {
+            let zj = g.ring_z(j);
+            let cj = (1.0 - zj * zj).max(0.0).sqrt();
+            let nlon = g.ring_nlon(j);
+            let dlon = g.ring_dlon_rad(j);
+            let lon0 = g.ring_lon0_rad(j);
+            for k in 0..nlon {
+                let lam = lon0 + (k as f64) * dlon;
+                let (slam, clam) = lam.sin_cos();
+                let dot = x * (cj * clam) + y * (cj * slam) + z * zj;
+                if dot > best_dot {
+                    best_dot = dot;
+                    best_pix = p;
+                }
+                p += 1;
+            }
+        }
+        (best_pix, best_dot.clamp(-1.0, 1.0))
+    }
+
+    fn sphere_dist(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+        let dlat = 0.5 * (lat2 - lat1);
+        let dlon = 0.5 * (lon2 - lon1);
+        let h = dlat.sin().powi(2) + lat1.cos() * lat2.cos() * dlon.sin().powi(2);
+        2.0 * h.clamp(0.0, 1.0).sqrt().asin()
+    }
+
+    fn ulp_neighborhood(val: f64, radius: usize) -> Vec<f64> {
+        let mut out = Vec::with_capacity(2 * radius + 1);
+        let mut lo = val;
+        for _ in 0..radius {
+            lo = lo.next_down();
+            out.push(lo);
+        }
+        out.push(val);
+        let mut hi = val;
+        for _ in 0..radius {
+            hi = hi.next_up();
+            out.push(hi);
+        }
+        out
+    }
+
+    #[test]
+    fn healpix_ang2pix_z23_ulp_boundary_exhaustiveness_vs_nearest_center() {
+        // Exact reproducer from #464: previously panicked on H2, hung in ring_to_nest on HN2,
+        // and silently returned pixels 19..72 deg away on H4/HN4/H8+.
+        let repro_lat = (-41.810314895778596_f64).to_radians();
+        let repro_lon = 314.99999999999994_f64.to_radians();
+        for &ns in &[1usize, 2, 3, 4, 8, 32] {
+            let ring = HealpixGridSpec::new(ns, HealpixOrder::Ring).unwrap();
+            for &(lat, lon) in &[
+                (repro_lat, repro_lon),
+                (-repro_lat, 134.99999999999997_f64.to_radians()),
+                (repro_lat, 134.99999999999997_f64.to_radians()),
+                (-repro_lat, repro_lon),
+            ] {
+                let rpix = ring.ang2pix_ring(lat, lon);
+                assert!(rpix < ring.npoints);
+                let (plat, plon) = ring.pix2ang(rpix).unwrap();
+                let assigned_dot = (lat.sin() * plat.sin()
+                    + lat.cos() * plat.cos() * (lon - plon).cos())
+                .clamp(-1.0, 1.0);
+                let (_bpix, max_dot) = brute_nearest_ring_pixel(ring, lat, lon);
+                assert!(
+                    (assigned_dot - max_dot).abs() < 1.0e-12,
+                    "repro mismatch ns={ns}: assigned_dot={assigned_dot} max_dot={max_dot}"
+                );
+                if ns.is_power_of_two() {
+                    let nest = HealpixGridSpec::new(ns, HealpixOrder::Nested).unwrap();
+                    let npix = nest.ang2pix(lat, lon);
+                    assert!(npix < nest.npoints);
+                    assert_eq!(nest.nest_to_ring(npix), rpix);
+                }
+            }
+        }
+
+        // Exhaustive ULP neighborhood scan around |z| = 2/3 and tt = k/(2*nside), k*0.5.
+        for &ns in &[1usize, 2, 3, 4, 8, 32] {
+            let ring = HealpixGridSpec::new(ns, HealpixOrder::Ring).unwrap();
+            let nest = ns
+                .is_power_of_two()
+                .then(|| HealpixGridSpec::new(ns, HealpixOrder::Nested).unwrap());
+            let lat_pos_z23 = (2.0_f64 / 3.0_f64).asin();
+            let lat_neg_z23 = -lat_pos_z23;
+
+            let mut tt_samples: Vec<f64> = Vec::new();
+            for k in 0..8 {
+                tt_samples.push(0.5 * (k as f64));
+            }
+            if ns <= 8 {
+                for k in 0..(8 * ns) {
+                    tt_samples.push((k as f64) / ((2 * ns) as f64));
+                }
+            } else {
+                for k in [0usize, 1, 2, ns, 2 * ns, 3 * ns, 4 * ns, 6 * ns, 7 * ns] {
+                    tt_samples.push((k as f64) / ((2 * ns) as f64));
+                }
+            }
+
+            // 1. Exact |z| = 2/3 must agree with brute-force nearest pixel center on S^2.
+            for &lat in &[lat_pos_z23, lat_neg_z23] {
+                for &tt_base in &tt_samples {
+                    let lon_base = tt_base * HALF_PI;
+                    for lon in ulp_neighborhood(lon_base, 2) {
+                        let rpix = ring.ang2pix_ring(lat, lon);
+                        assert!(rpix < ring.npoints);
+                        let (plat, plon) = ring.pix2ang(rpix).unwrap();
+                        let assigned_dot = (lat.sin() * plat.sin()
+                            + lat.cos() * plat.cos() * (lon - plon).cos())
+                        .clamp(-1.0, 1.0);
+                        let (_bpix, max_dot) = brute_nearest_ring_pixel(ring, lat, lon);
+                        assert!(
+                            (assigned_dot - max_dot).abs() < 1.0e-12,
+                            "z=+-2/3 mismatch ns={ns} lat={lat} lon={lon}: dot={assigned_dot} max={max_dot}"
+                        );
+                        if let Some(ng) = nest {
+                            let npix = ng.ang2pix(lat, lon);
+                            assert!(npix < ng.npoints);
+                            assert_eq!(ng.nest_to_ring(npix), rpix);
+                        }
+                    }
+                }
+            }
+
+            // 2. |z| = 2/3 +/- ULP neighborhoods: no out-of-bounds, no wrong-ring jump,
+            //    and ring index stays within 1 ring of brute-force nearest center.
+            let max_allowed_dist = 1.6 * (FOUR_PI / (ring.npoints as f64)).sqrt();
+            for &lat0 in &[lat_pos_z23, lat_neg_z23] {
+                for lat in ulp_neighborhood(lat0, 2) {
+                    for &tt_base in &[0.0_f64, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5] {
+                        for lon in ulp_neighborhood(tt_base * HALF_PI, 2) {
+                            let rpix = ring.ang2pix_ring(lat, lon);
+                            assert!(rpix < ring.npoints);
+                            let (j_got, _, plat, plon) = ring.ring_pix_coords(rpix);
+                            let (bpix, _) = brute_nearest_ring_pixel(ring, lat, lon);
+                            let (j_best, _, _, _) = ring.ring_pix_coords(bpix);
+                            assert!(
+                                j_got.abs_diff(j_best) <= 1,
+                                "ring jump ns={ns}: j_got={j_got} vs j_best={j_best}"
+                            );
+                            let d = sphere_dist(lat, lon, plat, plon);
+                            assert!(
+                                d <= max_allowed_dist,
+                                "distance spike ns={ns}: d={d} > {max_allowed_dist}"
+                            );
+                            if let Some(ng) = nest {
+                                let npix = ng.ang2pix(lat, lon);
+                                assert!(npix < ng.npoints);
+                                assert_eq!(ng.nest_to_ring(npix), rpix);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn ring_to_nest_oob_panics_cleanly_without_underflow_loop() {
+        let g = HealpixGridSpec::new(2, HealpixOrder::Nested).unwrap();
+        let _ = g.ring_to_nest(g.npoints + 3);
     }
 }

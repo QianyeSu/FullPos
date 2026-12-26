@@ -23,7 +23,10 @@ use std::sync::{Arc, OnceLock};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use fullpos_core::constants::RA;
-use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec, Result};
+use fullpos_core::{
+    clamp_min_nan, clamp_nan, nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec,
+    Result,
+};
 use num_complex::Complex64;
 use rayon::prelude::*;
 
@@ -270,29 +273,29 @@ fn mat3_vec(a: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
 /// and return `(mu_tilt, cos_tilt)` free of polar cancellation.
 #[inline]
 pub fn schmidt_unstretch_mu_and_cos(mu_comp: f64, rstret: f64) -> (f64, f64) {
-    let mu_c = mu_comp.clamp(-1.0_f64, 1.0_f64);
+    let mu_c = clamp_nan(mu_comp, -1.0_f64, 1.0_f64);
     if is_unit_stretch(rstret) {
-        let cos_t = (1.0_f64 - mu_c * mu_c).max(0.0_f64).sqrt();
+        let cos_t = clamp_min_nan(1.0_f64 - mu_c * mu_c, 0.0_f64).sqrt();
         return (mu_c, cos_t);
     }
     let c2 = rstret * rstret;
-    let one_p = (1.0_f64 + mu_c).max(0.0_f64);
-    let one_m = (1.0_f64 - mu_c).max(0.0_f64);
+    let one_p = clamp_min_nan(1.0_f64 + mu_c, 0.0_f64);
+    let one_m = clamp_min_nan(1.0_f64 - mu_c, 0.0_f64);
     let denom = c2 * one_p + one_m;
-    let mu_tilt = ((c2 * one_p - one_m) / denom).clamp(-1.0_f64, 1.0_f64);
+    let mu_tilt = clamp_nan((c2 * one_p - one_m) / denom, -1.0_f64, 1.0_f64);
     let cos_tilt = (2.0_f64 * rstret * (one_p * one_m).sqrt()) / denom;
-    (mu_tilt, cos_tilt.clamp(0.0_f64, 1.0_f64))
+    (mu_tilt, clamp_nan(cos_tilt, 0.0_f64, 1.0_f64))
 }
 
 /// Computational-sphere Schmidt conformal map factor `M(mu') = 0.5 * (c*(1+mu') + (1-mu')/c)`.
 #[inline]
 pub fn schmidt_map_factor_at_mu_comp(mu_comp: f64, rstret: f64) -> f64 {
     if is_unit_stretch(rstret) {
-        return 1.0_f64;
+        return if mu_comp.is_nan() { f64::NAN } else { 1.0_f64 };
     }
-    let mu_c = mu_comp.clamp(-1.0_f64, 1.0_f64);
-    let one_p = (1.0_f64 + mu_c).max(0.0_f64);
-    let one_m = (1.0_f64 - mu_c).max(0.0_f64);
+    let mu_c = clamp_nan(mu_comp, -1.0_f64, 1.0_f64);
+    let one_p = clamp_min_nan(1.0_f64 + mu_c, 0.0_f64);
+    let one_m = clamp_min_nan(1.0_f64 - mu_c, 0.0_f64);
     0.5_f64 * (rstret * one_p + one_m / rstret)
 }
 
@@ -385,11 +388,11 @@ pub fn geographic_to_schmidt_point(
     params: &SchmidtParams,
 ) -> SchmidtPoint {
     let (mu_geo, cos_geo_raw) = lat_geo_rad.sin_cos();
-    let cos_geo = cos_geo_raw.max(0.0_f64);
+    let cos_geo = clamp_min_nan(cos_geo_raw, 0.0_f64);
     let (sin_p, cos_p, lon_p_rad) = params.pole_trig();
 
     let (lon_comp_rad, mu_tilt, cos_tilt, cos_alpha, sin_alpha) = if cos_p == 0.0_f64 {
-        let mu_t = (sin_p * mu_geo).clamp(-1.0_f64, 1.0_f64);
+        let mu_t = clamp_nan(sin_p * mu_geo, -1.0_f64, 1.0_f64);
         let lon_c = if sin_p > 0.0_f64 {
             (lon_geo_rad - lon_p_rad).rem_euclid(TAU)
         } else {
@@ -403,7 +406,7 @@ pub fn geographic_to_schmidt_point(
         let xt = sin_p * cos_geo * cos_dl - cos_p * mu_geo;
         let yt = cos_geo * sin_dl;
         let cos_t = xt.hypot(yt);
-        let mu_t = (cos_p * cos_geo * cos_dl + sin_p * mu_geo).clamp(-1.0_f64, 1.0_f64);
+        let mu_t = clamp_nan(cos_p * cos_geo * cos_dl + sin_p * mu_geo, -1.0_f64, 1.0_f64);
         let lon_c = if cos_t > pole_cos_tol {
             yt.atan2(xt).rem_euclid(TAU)
         } else {
@@ -422,14 +425,18 @@ pub fn geographic_to_schmidt_point(
     };
 
     let (mu_comp, cos_comp, map_factor) = if params.is_unstretched() {
-        (mu_tilt, cos_tilt, 1.0_f64)
+        (
+            mu_tilt,
+            cos_tilt,
+            if mu_tilt.is_nan() { f64::NAN } else { 1.0_f64 },
+        )
     } else {
         let c = params.rstret;
         let c2 = c * c;
-        let one_p = (1.0_f64 + mu_tilt).max(0.0_f64);
-        let one_m = (1.0_f64 - mu_tilt).max(0.0_f64);
+        let one_p = clamp_min_nan(1.0_f64 + mu_tilt, 0.0_f64);
+        let one_m = clamp_min_nan(1.0_f64 - mu_tilt, 0.0_f64);
         let denom = one_p + c2 * one_m;
-        let mu_c = ((one_p - c2 * one_m) / denom).clamp(-1.0_f64, 1.0_f64);
+        let mu_c = clamp_nan((one_p - c2 * one_m) / denom, -1.0_f64, 1.0_f64);
         let cos_c = (2.0_f64 * c * cos_tilt) / denom;
         let mf = (2.0_f64 * c) / denom;
         (mu_c, cos_c, mf)
@@ -454,18 +461,44 @@ pub fn schmidt_map_factor_at_geo_point(
     params: &SchmidtParams,
 ) -> f64 {
     if params.is_unstretched() {
-        return 1.0_f64;
+        return if lon_geo_rad.is_nan() || lat_geo_rad.is_nan() {
+            f64::NAN
+        } else {
+            1.0_f64
+        };
     }
     let (mu_geo, cos_geo_raw) = lat_geo_rad.sin_cos();
-    let cos_geo = cos_geo_raw.max(0.0_f64);
+    let cos_geo = clamp_min_nan(cos_geo_raw, 0.0_f64);
     let (sin_p, cos_p, lon_p_rad) = params.pole_trig();
     let mu_tilt = if cos_p == 0.0_f64 {
-        (sin_p * mu_geo).clamp(-1.0_f64, 1.0_f64)
+        clamp_nan(sin_p * mu_geo, -1.0_f64, 1.0_f64)
     } else {
         let cos_dl = (lon_geo_rad - lon_p_rad).cos();
-        (cos_p * cos_geo * cos_dl + sin_p * mu_geo).clamp(-1.0_f64, 1.0_f64)
+        clamp_nan(cos_p * cos_geo * cos_dl + sin_p * mu_geo, -1.0_f64, 1.0_f64)
     };
     schmidt_map_factor_sq(mu_tilt, params.rstret).sqrt()
+}
+
+fn validate_lon_lat_deg(lon_deg: &[f64], lat_deg: &[f64], kind: &str) -> Result<()> {
+    if lat_deg.len() != lon_deg.len() {
+        return Err(FullposError::dim_mismatch(
+            format!("{kind} latitude length {}", lon_deg.len()),
+            format!("{}", lat_deg.len()),
+        ));
+    }
+    for (idx, (&lon, &lat)) in lon_deg.iter().zip(lat_deg.iter()).enumerate() {
+        if !lon.is_finite() {
+            return Err(FullposError::InvalidArgument(format!(
+                "{kind} longitude[{idx}] must be finite, got {lon}"
+            )));
+        }
+        if !lat.is_finite() || !(-90.0_f64..=90.0_f64).contains(&lat) {
+            return Err(FullposError::InvalidArgument(format!(
+                "{kind} latitude[{idx}] must be finite and in [-90, 90], got {lat}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Vectorized coordinate transformation result returned by [`schmidt_to_geographic`] and
@@ -487,13 +520,8 @@ pub fn schmidt_to_geographic(
     lat_comp_deg: &[f64],
     params: &SchmidtParams,
 ) -> Result<SchmidtCoordsOutput> {
+    validate_lon_lat_deg(lon_comp_deg, lat_comp_deg, "computational")?;
     let n = lon_comp_deg.len();
-    if lat_comp_deg.len() != n {
-        return Err(FullposError::dim_mismatch(
-            format!("lat_comp_deg length {n}"),
-            format!("{}", lat_comp_deg.len()),
-        ));
-    }
     let mut lon_deg = vec![0.0_f64; n];
     let mut lat_deg = vec![0.0_f64; n];
     let mut map_factor = vec![0.0_f64; n];
@@ -555,13 +583,8 @@ pub fn geographic_to_schmidt(
     lat_geo_deg: &[f64],
     params: &SchmidtParams,
 ) -> Result<SchmidtCoordsOutput> {
+    validate_lon_lat_deg(lon_geo_deg, lat_geo_deg, "geographic")?;
     let n = lon_geo_deg.len();
-    if lat_geo_deg.len() != n {
-        return Err(FullposError::dim_mismatch(
-            format!("lat_geo_deg length {n}"),
-            format!("{}", lat_geo_deg.len()),
-        ));
-    }
     let mut lon_deg = vec![0.0_f64; n];
     let mut lat_deg = vec![0.0_f64; n];
     let mut map_factor = vec![0.0_f64; n];
@@ -886,13 +909,8 @@ pub fn schmidt_map_factor_geo(
     lat_geo_deg: &[f64],
     params: &SchmidtParams,
 ) -> Result<Vec<f64>> {
+    validate_lon_lat_deg(lon_geo_deg, lat_geo_deg, "geographic")?;
     let n = lon_geo_deg.len();
-    if lat_geo_deg.len() != n {
-        return Err(FullposError::dim_mismatch(
-            format!("lat_geo_deg length {n}"),
-            format!("{}", lat_geo_deg.len()),
-        ));
-    }
     if params.is_unstretched() {
         return Ok(vec![1.0_f64; n]);
     }
@@ -953,11 +971,26 @@ pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
             format!("{}", sin_alpha.len()),
         ));
     }
+    if cos_alpha.iter().any(|&v| !v.is_finite()) {
+        return Err(FullposError::InvalidArgument(
+            "cos_alpha must contain finite values".to_string(),
+        ));
+    }
+    if sin_alpha.iter().any(|&v| !v.is_finite()) {
+        return Err(FullposError::InvalidArgument(
+            "sin_alpha must contain finite values".to_string(),
+        ));
+    }
     if let Some(mf) = map_factor {
         if mf.len() != npts {
             return Err(FullposError::dim_mismatch(
                 format!("map_factor length {npts}"),
                 format!("{}", mf.len()),
+            ));
+        }
+        if mf.iter().any(|&v| !v.is_finite() || v <= 0.0_f64) {
+            return Err(FullposError::InvalidArgument(
+                "map_factor must contain strictly positive finite values".to_string(),
             ));
         }
     } else if scale_by_map_factor {
@@ -3570,11 +3603,15 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
             format!("in={}, out={}", values.len(), out.len()),
         ));
     }
+    let src_plan = global_spectral_cache().get_or_build(src_grid.clone(), trunc)?;
+    if src_params.same_config(tgt_params) {
+        let _ = global_spectral_cache().get_or_build(tgt_grid.clone(), trunc)?;
+    } else {
+        let _ = sugaw(tgt_grid.nlat)?;
+    }
     if nfld == 0 {
         return Ok(());
     }
-
-    let src_plan = global_spectral_cache().get_or_build(src_grid.clone(), trunc)?;
     let nspec2 = src_plan.geometry.nspec2;
 
     // Tier 0: identical Schmidt configuration -> standard SpectralPlan fit + synthesis (0 ns overhead).
@@ -3875,11 +3912,15 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
             ),
         ));
     }
+    let src_plan = global_spectral_cache().get_or_build(src_grid.clone(), trunc)?;
+    if src_params.same_config(tgt_params) {
+        let _ = global_spectral_cache().get_or_build(tgt_grid.clone(), trunc)?;
+    } else {
+        let _ = sugaw(tgt_grid.nlat)?;
+    }
     if nfld == 0 {
         return Ok(());
     }
-
-    let src_plan = global_spectral_cache().get_or_build(src_grid.clone(), trunc)?;
     let nspec2 = src_plan.geometry.nspec2;
 
     let gm1_lat = if src_params.is_unstretched() {
@@ -5801,5 +5842,91 @@ mod tests {
                 assert_eq!(v_single[0], v_out[orig_i]);
             }
         }
+    }
+
+    #[test]
+    fn schmidt_nan_propagation_coord_bounds_and_nfld_zero_validation() {
+        let params = SchmidtParams::new(2.0, 10.0, 45.0).unwrap();
+        let params_unit = SchmidtParams::standard();
+
+        // Point-level helpers must propagate NaN without turning it into 0.0 or +inf.
+        assert!(schmidt_map_factor_at_mu_comp(f64::NAN, 2.0).is_nan());
+        assert!(schmidt_map_factor_at_mu_comp(f64::NAN, 1.0).is_nan());
+        let (mu_t, cos_t) = schmidt_unstretch_mu_and_cos(f64::NAN, 2.0);
+        assert!(mu_t.is_nan() && cos_t.is_nan());
+        let p_geo = schmidt_to_geographic_point(0.0, f64::NAN, &params);
+        assert!(p_geo.map_factor.is_nan() && p_geo.lat_rad.is_nan());
+        let p_comp = geographic_to_schmidt_point(0.0, f64::NAN, &params);
+        assert!(p_comp.map_factor.is_nan() && p_comp.lat_rad.is_nan());
+        assert!(schmidt_map_factor_at_geo_point(0.0, f64::NAN, &params).is_nan());
+        assert!(schmidt_map_factor_at_geo_point(0.0, f64::NAN, &params_unit).is_nan());
+
+        // Slice-level transforms must reject out-of-range lat & non-finite lon/lat even at rstret=1.0.
+        for p in [&params, &params_unit] {
+            assert!(schmidt_to_geographic(&[0.0], &[999.0], p).is_err());
+            assert!(schmidt_to_geographic(&[f64::NAN], &[0.0], p).is_err());
+            assert!(geographic_to_schmidt(&[0.0], &[-91.0], p).is_err());
+            assert!(geographic_to_schmidt(&[f64::INFINITY], &[0.0], p).is_err());
+            assert!(schmidt_map_factor_geo(&[0.0], &[95.0], p).is_err());
+            assert!(schmidt_map_factor_geo(&[f64::NAN], &[0.0], p).is_err());
+        }
+
+        // schmidt_rotate_winds_into rejects non-positive/non-finite map_factor (even nfld == 0).
+        let ca = [1.0, 1.0];
+        let sa = [0.0, 0.0];
+        for bad_mf in [
+            [0.0, 1.0],
+            [-1.0, 1.0],
+            [f64::NAN, 1.0],
+            [f64::INFINITY, 1.0],
+        ] {
+            let mut ou = Vec::<f64>::new();
+            let mut ov = Vec::<f64>::new();
+            assert!(schmidt_rotate_winds_into::<f64, f64>(
+                &[],
+                &[],
+                0,
+                &ca,
+                &sa,
+                Some(&bad_mf),
+                false,
+                true,
+                &mut ou,
+                &mut ov,
+            )
+            .is_err());
+        }
+
+        // nfld == 0 still validates truncation compatibility for regrid & regrid_vector.
+        let g = GaussianGridSpec::regular(16, 32).unwrap();
+        let mut out_s = Vec::<f64>::new();
+        let mut out_u = Vec::<f64>::new();
+        let mut out_v = Vec::<f64>::new();
+        assert!(schmidt_spectral_regrid_into(
+            &[],
+            0,
+            &g,
+            &params_unit,
+            &g,
+            &params,
+            99,
+            &mut out_s
+        )
+        .is_err());
+        assert!(schmidt_spectral_regrid_vector_into(
+            &[],
+            &[],
+            0,
+            &g,
+            &params_unit,
+            &g,
+            &params,
+            99,
+            WindFrame::Geographic,
+            WindFrame::Geographic,
+            &mut out_u,
+            &mut out_v
+        )
+        .is_err());
     }
 }

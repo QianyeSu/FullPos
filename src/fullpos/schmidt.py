@@ -1124,23 +1124,37 @@ def schmidt_rotate_winds(
         leading_shape=u_lead,
     )
 
+    fn = _load_native_fn("schmidt_rotate_winds")
+    ca_flat = ca.reshape(-1)
+    sa_flat = sa.reshape(-1)
+    mf_flat = mf.reshape(-1)
+
     if u_is_dask or v_is_dask:
         def _rot_pt_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
-            uo_b, vo_b = schmidt_rotate_winds(
-                np.asarray(ub),
-                np.asarray(vb),
-                rstret=c,
-                lon_p=lp,
-                lat_p=latp,
-                lon=lon,
-                lat=lat,
-                coord_type=coord_type,
-                inverse=use_inverse,
-                scale_by_map_factor=bool(scale_by_map_factor),
-                chunk_size=chunk_size,
-                num_threads=num_threads,
+            ub_arr = np.asarray(ub)
+            vb_arr = np.asarray(vb)
+            blk_lead = tuple(int(s) for s in ub_arr.shape[: ub_arr.ndim - pt_ndim])
+            uo_end, vo_end = _run_slabbed_pair(
+                ub_arr,
+                vb_arr,
+                blk_lead,
+                ca.size,
+                ca.size,
+                work_dtype,
+                eff_chunk,
+                num_threads,
+                None,
+                lambda us, vs: fn(
+                    us,
+                    vs,
+                    cos_alpha=ca_flat,
+                    sin_alpha=sa_flat,
+                    map_factor=mf_flat,
+                    inverse=use_inverse,
+                    scale_by_map_factor=bool(scale_by_map_factor),
+                ),
             )
-            return np.stack([uo_b, vo_b], axis=0)
+            return np.stack([uo_end.reshape(ub_arr.shape), vo_end.reshape(vb_arr.shape)], axis=0)
 
         uo_out, vo_out = _map_blocks_schmidt_pair(
             u_obj,
@@ -1152,10 +1166,6 @@ def schmidt_rotate_winds(
             blk_fn=_rot_pt_blk,
         )
     else:
-        fn = _load_native_fn("schmidt_rotate_winds")
-        ca_flat = ca.reshape(-1)
-        sa_flat = sa.reshape(-1)
-        mf_flat = mf.reshape(-1)
         uo_end, vo_end = _run_slabbed_pair(
             np.asarray(u_obj),
             np.asarray(v_obj),

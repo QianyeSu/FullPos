@@ -64,11 +64,14 @@ def gaussian_filter_profile(
     """Return the FULLPOS ``FPFILTER`` Gaussian profile by total wave number."""
     ntrunc = _validate_ntrunc(ntrunc)
     cutoff = ntrunc if cutoff is None else _validate_cutoff(cutoff, ntrunc)
+    exp = float(exponent)
+    if not np.isfinite(exp) or exp < 0.0:
+        raise ValueError(f"gaussian filter exponent must be finite and >= 0.0, got {exponent!r}")
     scale = min(ntrunc, cutoff)
     if scale <= 0:
         return np.ones(ntrunc + 1, dtype=np.float64)
     n = np.arange(ntrunc + 1, dtype=np.float64)
-    return np.exp(-0.5 * float(exponent) * n**2 / float(scale * scale))
+    return np.exp(-0.5 * exp * n**2 / float(scale * scale))
 
 
 def low_pass_filter_profile(

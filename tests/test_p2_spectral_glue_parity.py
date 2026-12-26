@@ -868,3 +868,228 @@ def test_438_fe_space_view_off_disk_fallback_and_coastal_lsm(tmp_path: Path) -> 
     out_fpw = Regridder.from_weights(fpw_path).regrid_values(sv_vals)
     np.testing.assert_allclose(out_fpw, out_nv, rtol=1.0e-12, atol=1.0e-12)
     assert fe_longest_diagonal(sv) > 0.0
+
+
+def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
+    import dask.array as da
+
+    from fullpos import (
+        SpectralFilter,
+        _fullpos_rs,
+        schmidt_map_factor,
+        schmidt_rotate_winds,
+        schmidt_spectral_fit,
+        schmidt_spectral_regrid,
+        schmidt_spectral_regrid_vector,
+        schmidt_spectral_synthesis,
+    )
+    from fullpos._grid_utils import _native_pl
+    from fullpos.filters.profiles import fpfilter_profile, gaussian_filter_profile
+    from fullpos.interpolation import healpix_interpolate
+    import fullpos.schmidt as schmidt_mod
+
+    # 1. HEALPix ang2pix boundary at |z| = 2/3 & tt = 3.5 - ulp (no panic, no hang, nearest center)
+    lat_b = -41.810314895778596
+    lon_b = 314.99999999999994
+    for gname in ("H2", "HN2", "H4", "HN4", "H8"):
+        g_hp = parse_grid(gname)
+        lats_hp = np.radians(g_hp.lat_values())
+        lons_hp = np.radians(g_hp.lon_values())
+        # Verify nearest HEALPix lookup via healpix_interpolate (uses ang2pix internally)
+        vals_hp = np.arange(g_hp.size, dtype=np.float64)
+        out_hp = healpix_interpolate(
+            vals_hp,
+            source_grid=gname,
+            target_lats=np.array([lat_b]),
+            target_lons=np.array([lon_b]),
+            method="nearest",
+        )
+        # Nearest center on S^2
+        lat_r = np.radians(lat_b)
+        lon_r = np.radians(lon_b)
+        dots = np.sin(lat_r) * np.sin(lats_hp) + np.cos(lat_r) * np.cos(lats_hp) * np.cos(
+            lon_r - lons_hp
+        )
+        min_d = np.arccos(np.clip(np.max(dots), -1.0, 1.0))
+        picked_idx = int(out_hp[0])
+        picked_d = np.arccos(np.clip(dots[picked_idx], -1.0, 1.0))
+        assert abs(picked_d - min_d) < 1.0e-11, f"{gname}: picked_d={picked_d} min_d={min_d}"
+
+    # 2. resolve_map_factor enforces exact 2D (nlat, nlon) on regular grids & rejects 2D on reduced grids
+    f16 = parse_grid("F16")
+    o16 = parse_grid("O16")
+    pl_f16 = _native_pl(f16)
+    pl_o16 = _native_pl(o16)
+    u_f16 = np.zeros(f16.size, dtype=np.float64)
+    v_f16 = np.zeros(f16.size, dtype=np.float64)
+    u_o16 = np.zeros(o16.size, dtype=np.float64)
+    v_o16 = np.zeros(o16.size, dtype=np.float64)
+
+    bad_gm_f16 = np.ones((f16.work_nlon, f16.nlat), dtype=np.float64)  # transposed (64, 32)
+    good_gm_f16 = np.ones((f16.nlat, f16.work_nlon), dtype=np.float64)
+    bad_gm_o16_nlat = np.ones((2, o16.nlat // 2), dtype=np.float64)
+    bad_gm_o16_npts = np.ones((2, o16.size // 2), dtype=np.float64)
+
+    spectral_ops = [
+        lambda u, v, pl, t, gm: _fullpos_rs.uv_to_vordiv(u, v, pl, t, gm=gm),
+        lambda u, v, pl, t, gm: _fullpos_rs.streamfunction_velocity_potential(u, v, pl, t, gm=gm),
+        lambda u, v, pl, t, gm: _fullpos_rs.helmholtz_decomposition(u, v, pl, t, gm=gm),
+        lambda u, v, pl, t, gm: _fullpos_rs.fpuv2kp_grid(u, v, pl, t, gm=gm),
+        lambda u, v, pl, t, gm: _fullpos_rs.kinetic_energy_spectrum_grid(u, v, pl, t, gm=gm),
+    ]
+    for op in spectral_ops:
+        op(u_f16, v_f16, pl_f16, 15, good_gm_f16)
+        with pytest.raises(ValueError, match="regular grid shape"):
+            op(u_f16, v_f16, pl_f16, 15, bad_gm_f16)
+        with pytest.raises(ValueError, match="reduced Gaussian grid"):
+            op(u_o16, v_o16, pl_o16, 15, bad_gm_o16_nlat)
+        with pytest.raises(ValueError, match="reduced Gaussian grid"):
+            op(u_o16, v_o16, pl_o16, 15, bad_gm_o16_npts)
+
+    # 3. Schmidt validation (NaN, lat bounds at rstret=1.0, map_factor <= 0, nfld == 0, Dask spy)
+    for bad_lat in (999.0, -90.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            _fullpos_rs.schmidt_transform_points(
+                np.array([0.0]), np.array([bad_lat]), rstret=1.0
+            )
+        with pytest.raises(ValueError):
+            schmidt_map_factor(lon=np.array([0.0]), lat=np.array([bad_lat]), rstret=1.0)
+        with pytest.raises(ValueError):
+            schmidt_map_factor(
+                lon=np.array([0.0]),
+                lat=np.array([bad_lat]),
+                rstret=1.0,
+                coord_type="geographic",
+            )
+    with pytest.raises(ValueError):
+        _fullpos_rs.schmidt_transform_points(
+            np.array([float("nan")]), np.array([0.0]), rstret=1.0
+        )
+
+    ca = np.ones(4, dtype=np.float64)
+    sa = np.zeros(4, dtype=np.float64)
+    for bad_mf in (0.0, -1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="map_factor"):
+            _fullpos_rs.schmidt_rotate_winds(
+                np.empty((0, 4), dtype=np.float64),
+                np.empty((0, 4), dtype=np.float64),
+                cos_alpha=ca,
+                sin_alpha=sa,
+                map_factor=np.array([bad_mf, 1.0, 1.0, 1.0]),
+                scale_by_map_factor=True,
+            )
+
+    # All 4 spectral ops validate pl/trunc BEFORE nfld == 0 early return (Python & Rust FFI)
+    f8 = parse_grid("F8")
+    pl_f8 = _native_pl(f8)
+    nspec2_f8 = (7 + 1) * (7 + 2)
+    with pytest.raises(ValueError):
+        schmidt_spectral_fit(np.empty((0, f8.nlat, f8.work_nlon)), grid="F8", ntrunc=99)
+    with pytest.raises(ValueError):
+        schmidt_spectral_synthesis(np.empty((0, nspec2_f8)), grid="F8", ntrunc=99)
+    with pytest.raises(ValueError):
+        schmidt_spectral_regrid(
+            np.empty((0, f8.nlat, f8.work_nlon)), source_grid="F8", target_grid="F8", ntrunc=99
+        )
+    with pytest.raises(ValueError):
+        schmidt_spectral_regrid_vector(
+            np.empty((0, f8.nlat, f8.work_nlon)),
+            np.empty((0, f8.nlat, f8.work_nlon)),
+            source_grid="F8",
+            target_grid="F8",
+            ntrunc=99,
+        )
+    with pytest.raises(ValueError):
+        _fullpos_rs.schmidt_spectral_fit(np.empty((0, f8.size)), pl_f8, 99)
+    with pytest.raises(ValueError):
+        _fullpos_rs.schmidt_spectral_synthesis(np.empty((0, (99 + 1) * (99 + 2))), pl_f8, 99)
+    with pytest.raises(ValueError):
+        _fullpos_rs.schmidt_spectral_regrid(np.empty((0, f8.size)), pl_f8, pl_f8, 99)
+    with pytest.raises(ValueError):
+        _fullpos_rs.schmidt_spectral_regrid_vector(
+            np.empty((0, f8.size)), np.empty((0, f8.size)), pl_f8, pl_f8, 99
+        )
+
+    # Dask schmidt_rotate_winds recomputes schmidt_coordinates only ONCE (not 7x on 6 chunks)
+    lon_pt = np.linspace(0.0, 300.0, 12).reshape((3, 4))
+    lat_pt = np.linspace(-40.0, 40.0, 12).reshape((3, 4))
+    u_np = np.ones((6, 3, 4), dtype=np.float64)
+    v_np = np.full((6, 3, 4), -0.5, dtype=np.float64)
+    u_da = da.from_array(u_np, chunks=(1, 3, 4))
+    v_da = da.from_array(v_np, chunks=(1, 3, 4))
+
+    ref_uo, ref_vo = schmidt_rotate_winds(
+        u_np, v_np, rstret=1.8, lon_p=10.0, lat_p=50.0, lon=lon_pt, lat=lat_pt, scale_by_map_factor=True
+    )
+    coord_calls = 0
+    orig_sc = schmidt_mod.schmidt_coordinates
+
+    def _spy_sc(*args, **kwargs):
+        nonlocal coord_calls
+        coord_calls += 1
+        return orig_sc(*args, **kwargs)
+
+    schmidt_mod.schmidt_coordinates = _spy_sc
+    try:
+        da_uo, da_vo = schmidt_rotate_winds(
+            u_da, v_da, rstret=1.8, lon_p=10.0, lat_p=50.0, lon=lon_pt, lat=lat_pt, scale_by_map_factor=True
+        )
+        got_uo, got_vo = da_uo.compute(), da_vo.compute()
+    finally:
+        schmidt_mod.schmidt_coordinates = orig_sc
+    assert coord_calls == 1, f"expected 1 schmidt_coordinates call, got {coord_calls}"
+    np.testing.assert_allclose(got_uo, ref_uo, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_vo, ref_vo, rtol=1e-12, atol=1e-12)
+
+    # 5. Bandpass NaN propagation parity & negative gaussian exponent rejection
+    trunc = 15
+    nspec2 = (trunc + 1) * (trunc + 2)
+    coeffs_nan = np.ones((2, nspec2), dtype=np.float64)
+    coeffs_nan[0, 0] = float("nan")
+    coeffs_nan[1, 1] = float("inf")
+
+    for min_m, max_m, min_n, max_n in [(10, 15, 10, 15), (12, 15, 0, 5)]:
+        bp_spec = bandpass_spectral_filter(
+            coeffs_nan, min_m=min_m, max_m=max_m, min_n=min_n, max_n=max_n
+        )
+        mask = np.zeros(trunc + 1, dtype=np.float64)
+        # Compare empty band against zero SpectralFilter and non-empty against full NaN propagation
+        if min_m > min(max_m, max_n):
+            sf_zero = SpectralFilter.from_profile(mask)
+            ref_sf = sf_zero.apply_coefficients(coeffs_nan)
+            np.testing.assert_array_equal(bp_spec, ref_sf)
+        assert np.isnan(bp_spec[0, 0]) and np.isnan(bp_spec[1, 1])
+
+    gp_o16_nan = np.ones((2, o16.size), dtype=np.float64)
+    gp_o16_nan[0, 0] = float("nan")
+    for min_m, max_m, min_n, max_n in [(12, 15, 12, 15), (12, 15, 0, 5)]:
+        bp_fused = bandpass_spectral_filter(
+            gp_o16_nan,
+            grid=o16,
+            ntrunc=trunc,
+            min_m=min_m,
+            max_m=max_m,
+            min_n=min_n,
+            max_n=max_n,
+            missing_policy="ignore",
+        )
+        bp_unfused = spectral_synthesis(
+            bandpass_spectral_filter(
+                spectral_fit(gp_o16_nan, grid=o16, ntrunc=trunc, missing_policy="ignore"),
+                min_m=min_m,
+                max_m=max_m,
+                min_n=min_n,
+                max_n=max_n,
+            ),
+            grid=o16,
+            ntrunc=trunc,
+        )
+        assert np.all(np.isnan(bp_fused[0]))
+        assert np.all(np.isnan(bp_unfused[0]))
+        np.testing.assert_allclose(bp_fused[1], bp_unfused[1], rtol=1e-12, atol=1e-12)
+
+    for bad_exp in (-10000.0, -0.1, float("-inf"), float("nan")):
+        with pytest.raises(ValueError, match="exponent"):
+            gaussian_filter_profile(10, exponent=bad_exp)
+        with pytest.raises(ValueError, match="exponent"):
+            fpfilter_profile(10, kind="gaussian", gaussian_exponent=bad_exp)

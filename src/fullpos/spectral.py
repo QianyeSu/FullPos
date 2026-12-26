@@ -383,24 +383,37 @@ def _run_slabbed_batch(
     )
     if is_explicit_mono:
         _validate_chunk_size_arg(chunk_size, max(1, nfield))
-        if callable(operator) or operator is None:
-            with scoped_threads(num_threads):
-                return run_chunk(0, nfield)
+        with scoped_threads(num_threads):
+            return run_chunk(0, nfield)
 
-    is_auto_mono = rust_self_chunked and _can_monolithic_auto_slab(
-        *input_arrays,
-        nfield=nfield,
-        work_dtype=work_dtype,
-        chunk_size=chunk_size,
-        work_mult=work_mult,
-        inputs_contiguous=inputs_contiguous,
-        est_input_bytes=nfield * max(1, int(cols_per_unit)) * max(1, int(itemsize)) * max(1, int(n_active_fields)),
+    is_auto = isinstance(chunk_size, str) and chunk_size.strip().lower() == "auto"
+    op_profile = operator() if (callable(operator) and is_auto) else (None if callable(operator) else operator)
+    extra_bytes = (
+        max(0, int(op_profile.fixed_table_bytes)) + max(0, int(op_profile.output_state_bytes))
+        if op_profile is not None
+        else 0
+    )
+    is_auto_mono = (
+        is_auto
+        and rust_self_chunked
+        and _can_monolithic_auto_slab(
+            *input_arrays,
+            nfield=nfield,
+            work_dtype=work_dtype,
+            chunk_size=chunk_size,
+            work_mult=work_mult,
+            extra_bytes=extra_bytes,
+            inputs_contiguous=inputs_contiguous,
+            est_input_bytes=nfield
+            * max(1, int(cols_per_unit))
+            * max(1, int(itemsize))
+            * max(1, int(n_active_fields)),
+        )
     )
     if is_auto_mono and (callable(operator) or operator is None):
         with scoped_threads(num_threads):
             return run_chunk(0, nfield)
 
-    op_profile = operator() if callable(operator) else operator
     eff_chunk_size = resolve_slab_chunk_size(
         nfield,
         max(1, int(cols_per_unit)),
@@ -409,9 +422,6 @@ def _run_slabbed_batch(
         chunk_size=chunk_size,
         operator=op_profile,
     )
-    if is_auto_mono:
-        with scoped_threads(num_threads):
-            return run_chunk(0, nfield)
 
     slices = list(_chunk_slices(nfield, eff_chunk_size))
     with scoped_threads(num_threads):
@@ -900,6 +910,50 @@ def spectral_fit(
     return coeffs.reshape(leading_shape + (coeffs.shape[-1],))
 
 
+def _spectral_synthesis_core(
+    moved: np.ndarray,
+    leading_shape: tuple[int, ...],
+    coeff_count: int,
+    *,
+    target_grid: GaussianGrid,
+    ntrunc: int | None,
+    chunk_size: int | Literal["auto"] | None,
+) -> np.ndarray:
+    nfield = math.prod(leading_shape) if leading_shape else 1
+    if nfield == 0:
+        raise ValueError("cannot synthesize an empty coefficient batch")
+    resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
+    _ectrans = _import_native_backend()
+    pl = _native_pl(target_grid)
+    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+    return _run_slabbed_batch(
+        nfield,
+        target_grid.size,
+        work_dtype.itemsize,
+        n_active_fields=1,
+        chunk_size=chunk_size,
+        operator=lambda: _spectral_operator_cost_profile(
+            _ectrans,
+            target_grid,
+            pl,
+            resolved_ntrunc,
+            name="spectral_synthesis",
+            n_active_fields=1,
+        ),
+        num_threads=None,
+        rust_self_chunked=True,
+        input_arrays=(moved,),
+        work_dtype=work_dtype,
+        run_chunk=lambda start, stop: _invoke_ectrans_synthesis(
+            _ectrans,
+            _slice_batch_contiguous(moved, leading_shape, start, stop, work_dtype),
+            pl,
+            resolved_ntrunc,
+            work_dtype,
+        ),
+    )
+
+
 def spectral_synthesis(
     coefficients: np.ndarray,
     *,
@@ -922,13 +976,11 @@ def spectral_synthesis(
         target_grid = _ensure_grid(grid)
         arr = np.asarray(coefficients)
         moved, leading_shape, coeff_count, _ = _normalize_spectral_axis(arr, axis)
-        ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, coeff_count)
-        work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
-        moved_c = _ensure_work_contiguous(moved, work_dtype)
-        flat = moved_c.reshape((-1, coeff_count))
-        values = spectral_synthesis_chunks(
-            flat,
-            grid=target_grid,
+        values = _spectral_synthesis_core(
+            moved,
+            leading_shape,
+            coeff_count,
+            target_grid=target_grid,
             ntrunc=ntrunc,
             chunk_size=chunk_size,
         )
@@ -1153,38 +1205,13 @@ def spectral_synthesis_chunks(
     arr = np.asarray(coefficients)
     if arr.ndim != 2:
         raise ValueError("chunked coefficients must have shape (nfield, nspec2)")
-    if arr.shape[0] == 0:
-        raise ValueError("cannot synthesize an empty coefficient batch")
-
-    resolved_ntrunc = _default_synthesis_ntrunc(target_grid, ntrunc, arr.shape[1])
-    _ectrans = _import_native_backend()
-    pl = _native_pl(target_grid)
-    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
-    return _run_slabbed_batch(
-        arr.shape[0],
-        target_grid.size,
-        work_dtype.itemsize,
-        n_active_fields=1,
+    return _spectral_synthesis_core(
+        arr,
+        (arr.shape[0],),
+        arr.shape[1],
+        target_grid=target_grid,
+        ntrunc=ntrunc,
         chunk_size=chunk_size,
-        operator=lambda: _spectral_operator_cost_profile(
-            _ectrans,
-            target_grid,
-            pl,
-            resolved_ntrunc,
-            name="spectral_synthesis",
-            n_active_fields=1,
-        ),
-        num_threads=None,
-        rust_self_chunked=True,
-        input_arrays=(arr,),
-        work_dtype=work_dtype,
-        run_chunk=lambda start, stop: _invoke_ectrans_synthesis(
-            _ectrans,
-            arr[start:stop],
-            pl,
-            resolved_ntrunc,
-            work_dtype,
-        ),
     )
 
 
