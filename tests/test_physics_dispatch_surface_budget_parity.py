@@ -128,6 +128,32 @@ def test_run_pointwise_slabbed_mixed_dask_and_mixed_rank_parity() -> None:
         assert is_dask_xarray(sat_eager_da_dask)
         np.testing.assert_allclose(sat_eager_da_dask.compute().values, sat_ref, rtol=1e-12, atol=1e-12)
 
+        # (d2) 0D scalar primary + 2D Dask extra
+        sat_scalar_dask = mt.diagnose_satur(85000.0, t_dask_2d)
+        assert isinstance(sat_scalar_dask, xr.DataArray)
+        assert is_dask_xarray(sat_scalar_dask)
+        np.testing.assert_allclose(sat_scalar_dask.compute().values, sat_ref, rtol=1e-12, atol=1e-12)
+
+    # (d3) 2D Dask + 1D eager & 2D Dask + 0D scalar eager
+    out_2d_1d = disp_mod.run_pointwise_slabbed(
+        p_np,
+        extra_inputs=(t_dask_2d, t_np),
+        kernel=lambda a, b, c: a + b + c,
+        operator="mixed_2d_1d",
+        history_op="mixed_2d_1d()",
+    )
+    out_2d_0d = disp_mod.run_pointwise_slabbed(
+        p_da,
+        extra_inputs=(t_dask_2d, 0.5),
+        kernel=lambda a, b, c: a + b + c,
+        operator="mixed_2d_0d",
+        history_op="mixed_2d_0d()",
+    )
+    assert isinstance(out_2d_1d, xr.DataArray) and is_dask_xarray(out_2d_1d)
+    assert isinstance(out_2d_0d, xr.DataArray) and is_dask_xarray(out_2d_0d)
+    np.testing.assert_allclose(out_2d_1d.compute().values, p_np + t_np + t_np, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_2d_0d.compute().values, p_np + t_np + 0.5, rtol=1e-12, atol=1e-12)
+
     # (e) Mapping chunks rejected when no full-rank DataArray covers broadcast shape
     with pytest.raises(TypeError, match="DataArray"):
         disp_mod.run_pointwise_slabbed(
@@ -292,6 +318,10 @@ def test_surface_clip_physical_fields_aux_slabbing_and_chunk_validation() -> Non
     # chunk_size=0 must raise ValueError across 1D, singleton-leading, 2D, and Dask inputs
     for bad_cs in (0, -1, True):
         with pytest.raises(ValueError):
+            surface.clip_physical_fields({}, chunk_size=bad_cs)
+        with pytest.raises(ValueError):
+            surface.clip_physical_fields(xr.Dataset(), chunk_size=bad_cs)
+        with pytest.raises(ValueError):
             surface.clip_physical_fields(np.array([0.0, 0.5, 1.0]), "rh", chunk_size=bad_cs)
         with pytest.raises(ValueError):
             surface.clip_physical_fields(np.array([[0.0, 0.5, 1.0]]), "rh", chunk_size=bad_cs)
@@ -355,6 +385,23 @@ def test_surface_broadcast_and_dim_alignment_bugs() -> None:
     assert is_dask_array(ach_mixed_dask["t2m"])
     np.testing.assert_allclose(ach_mixed_dask["t2m"].compute(), ach_ref["t2m"], rtol=1e-12, atol=1e-12)
 
+    # Unknown-chunk Dask DataArray preserves Dataset / DataArray wrapping
+    mask_y = da.from_array(np.ones(3, dtype=bool), chunks=2)
+    unk_2d = da.from_array(np.broadcast_to(t_1d_da.values, (3, 4)).copy(), chunks=(2, 2))[mask_y, :]
+    t_unk_da = xr.DataArray(unk_2d, dims=("y", "x"))
+    q_1d = np.full((4,), 0.008)
+    ach_unk_ref = surface.diagnose_surface_achmt(
+        np.broadcast_to(t_1d_da.values, (3, 4)).copy(),
+        q_1d, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
+    )
+    ach_unk_ds = surface.diagnose_surface_achmt(
+        t_unk_da, q_1d, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
+    )
+    assert isinstance(ach_unk_ds, dict)
+    assert isinstance(ach_unk_ds["t2m"], xr.DataArray)
+    assert is_dask_xarray(ach_unk_ds["t2m"])
+    np.testing.assert_allclose(ach_unk_ds["t2m"].data.compute(), ach_unk_ref["t2m"], rtol=1e-12, atol=1e-12)
+
     # 2. diagnose_simulated_reflectivity: 1D t + 2D p (NumPy, DA, Dask) + size/coord validation
     if _has_native("diagnose_simulated_reflectivity"):
         t_1d = np.full((4,), 275.0)
@@ -383,6 +430,23 @@ def test_surface_broadcast_and_dim_alignment_bugs() -> None:
         )
         assert is_dask_array(got_da_dask["simr"])
         np.testing.assert_allclose(got_da_dask["simr"].compute(), ref_refl["simr"], rtol=1e-12, atol=1e-12)
+
+        t_unk_refl = xr.DataArray(
+            da.from_array(np.broadcast_to(t_1d, (3, 4)).copy(), chunks=(2, 2))[mask_y, :],
+            dims=("y", "x"),
+        )
+        p_unk = da.from_array(p_2d, chunks=(2, 2))[mask_y, :]
+        q_1d_refl = np.full((4,), 0.008)
+        qr_1d_refl = np.full((4,), 2e-4)
+        ref_unk_refl = surface.diagnose_simulated_reflectivity(
+            np.broadcast_to(t_1d, (3, 4)).copy(), p_2d, specific_humidity=q_1d_refl, rain=qr_1d_refl, units="mm/h",
+        )
+        got_unk_refl = surface.diagnose_simulated_reflectivity(
+            t_unk_refl, p_unk, specific_humidity=q_1d_refl, rain=qr_1d_refl, units="mm/h",
+        )
+        assert isinstance(got_unk_refl, xr.DataArray)
+        assert is_dask_xarray(got_unk_refl)
+        np.testing.assert_allclose(got_unk_refl.data.compute(), ref_unk_refl, rtol=1e-12, atol=1e-12)
 
         # Size and coordinate mismatches on DataArrays must raise ValueError
         t_yx = xr.DataArray(

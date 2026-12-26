@@ -930,21 +930,48 @@ def _has_lazy_storage(item: Any) -> bool:
     return item is not None and (is_dask_xarray(item) or is_dask_array(item))
 
 
-def _to_lazy_block_array(item: Any, lazy_mod: Any, target_chunks: Any) -> Any:
-    eff_chunks = "auto" if target_chunks is None else target_chunks
-    if is_dataarray(item):
-        data = item.data
-        return data if is_dask_array(data) else lazy_mod.from_array(np.asarray(data), chunks=eff_chunks)
-    if is_dask_array(item):
-        return item
-    return lazy_mod.from_array(np.asarray(item), chunks=eff_chunks)
-
-
 def _has_finite_chunks(chunks_t: Any) -> bool:
     return (
         isinstance(chunks_t, tuple)
+        and all(isinstance(dim_c, tuple) for dim_c in chunks_t)
         and not any(_is_nan_val(sz) for dim_c in chunks_t for sz in dim_c)
     )
+
+
+def _is_valid_chunk_tuple(target_chunks: Any, shape: tuple[int, ...]) -> bool:
+    if not isinstance(target_chunks, tuple) or len(target_chunks) != len(shape):
+        return False
+    for dim_c, dim_len in zip(target_chunks, shape):
+        if isinstance(dim_c, tuple):
+            if any(_is_nan_val(sz) for sz in dim_c) or sum(int(sz) for sz in dim_c) != dim_len:
+                return False
+        elif isinstance(dim_c, int):
+            if dim_c != -1 and dim_c <= 0:
+                return False
+        else:
+            return False
+    return True
+
+
+def _to_lazy_block_array(item: Any, lazy_mod: Any, target_chunks: Any) -> Any:
+    if is_dataarray(item):
+        data = item.data
+        if is_dask_array(data):
+            return data
+        arr = np.asarray(data)
+    elif is_dask_array(item):
+        return item
+    else:
+        arr = np.asarray(item)
+    if target_chunks is None:
+        eff_chunks: Any = "auto"
+    elif isinstance(target_chunks, str):
+        eff_chunks = target_chunks
+    elif _is_valid_chunk_tuple(target_chunks, arr.shape):
+        eff_chunks = target_chunks
+    else:
+        eff_chunks = "auto" if arr.ndim == 0 else arr.shape
+    return lazy_mod.from_array(arr, chunks=eff_chunks)
 
 
 def _resolve_lazy_target_chunks(
