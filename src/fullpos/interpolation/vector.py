@@ -24,6 +24,8 @@ Supports:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+import itertools
 import math
 from typing import TYPE_CHECKING, Any, overload
 
@@ -187,6 +189,119 @@ def _rotate_flat_pair(
     return np.asarray(u_rot).reshape((nfields, npts)), np.asarray(v_rot).reshape((nfields, npts))
 
 
+def _validate_named_chunks(
+    chunks: Mapping[str, int] | None,
+    dims: tuple[str, ...] | None,
+) -> None:
+    if chunks is None:
+        return
+    if not isinstance(chunks, Mapping):
+        raise TypeError(f"chunks must be a mapping or None, got {type(chunks).__name__!r}")
+    if dims is None:
+        raise ValueError("named chunks require xarray.DataArray inputs with dimension names")
+    unknown = set(chunks) - set(dims)
+    if unknown:
+        raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
+    for cval in chunks.values():
+        if isinstance(cval, bool) or not isinstance(cval, (int, np.integer)) or int(cval) <= 0:
+            raise ValueError("chunk sizes must be positive")
+
+
+def _run_named_eager_slabs(
+    inputs_moved: tuple[np.ndarray, ...],
+    *,
+    orig_arr: np.ndarray,
+    leading_shape: tuple[int, ...],
+    expected_shape: tuple[int, ...],
+    axis: int | tuple[int, ...],
+    dims: tuple[str, ...],
+    chunks: Mapping[str, int],
+    work_dtype: np.dtype[Any],
+    npts: int,
+    n_out: int,
+    slab_fn,
+) -> tuple[np.ndarray, ...]:
+    axes = _resolve_horizontal_axes(orig_arr, expected_shape, axis)
+    leading_axes = tuple(i for i in range(orig_arr.ndim) if i not in axes)
+    axis_ranges = []
+    for lead_pos, orig_ax in enumerate(leading_axes):
+        dim_len = int(leading_shape[lead_pos])
+        step = int(chunks.get(dims[orig_ax], dim_len))
+        axis_ranges.append(
+            [slice(0, 0)]
+            if dim_len == 0
+            else [slice(start, min(dim_len, start + step)) for start in range(0, dim_len, step)]
+        )
+    out_arrs = tuple(np.empty((*leading_shape, *expected_shape), dtype=work_dtype) for _ in range(n_out))
+    horiz_tail = (slice(None),) * len(expected_shape)
+    for lslice in itertools.product(*axis_ranges):
+        full_sl = lslice + horiz_tail
+        sub_lead = tuple(s.stop - s.start for s in lslice)
+        sub_n = math.prod(sub_lead)
+        slab_args = tuple(
+            np.ascontiguousarray(arr[full_sl], dtype=work_dtype).reshape((sub_n, npts))
+            for arr in inputs_moved
+        )
+        res = slab_fn(*slab_args)
+        for out_a, r_a in zip(out_arrs, res, strict=True):
+            out_a[full_sl] = r_a.reshape((*sub_lead, *expected_shape))
+    return out_arrs
+
+
+def _prepare_da_vector_inputs(
+    da_list: tuple[Any, ...],
+    *,
+    grid: Any,
+    lats: Any,
+    lons: Any,
+    axis: int | tuple[int, ...],
+    chunks: Mapping[str, int] | None,
+    names: str,
+) -> tuple[tuple[Any, ...], tuple[str, ...], Any, GridLike | None, int | tuple[int, ...]]:
+    from .regridder import _extract_da_horiz_dims
+
+    primary = da_list[0]
+    if grid is None and lats is None and lons is None:
+        grid = resolve_source_grid(primary, None)
+    parsed = parse_grid(grid) if grid is not None else None
+    for other in da_list[1:]:
+        if set(other.dims) != set(primary.dims):
+            raise ValueError(f"{names} DataArrays must have matching dimensions")
+    if parsed is not None:
+        hdims, leading_dims = _extract_da_horiz_dims(primary, parsed)
+        target_order = (*leading_dims, *hdims)
+        aligned = tuple(d if d.dims == target_order else d.transpose(*target_order) for d in da_list)
+        eff_grid: GridLike | None = parsed
+        eff_axis: int | tuple[int, ...] = -1
+    else:
+        aligned = (primary, *(d if d.dims == primary.dims else d.transpose(*primary.dims) for d in da_list[1:]))
+        eff_grid = None
+        eff_axis = axis
+    ref_shape = aligned[0].shape
+    if any(d.shape != ref_shape for d in aligned[1:]):
+        raise ValueError(f"{names} shapes must match: {[d.shape for d in aligned]}")
+    dims_tuple = tuple(str(d) for d in aligned[0].dims)
+    _validate_named_chunks(chunks, dims_tuple)
+    return aligned, dims_tuple, parsed, eff_grid, eff_axis
+
+
+def _wrap_da_vector_outputs(
+    arrays: tuple[Any, ...],
+    *,
+    template: Any,
+    orig_dims: tuple[Any, ...],
+    names: tuple[str, ...],
+) -> tuple[Any, ...]:
+    xr = import_xarray()
+    wrapped = tuple(
+        xr.DataArray(arr, dims=template.dims, coords=template.coords, name=name)
+        for arr, name in zip(arrays, names, strict=True)
+    )
+    if template.dims != orig_dims:
+        wrapped = tuple(da_out.transpose(*orig_dims) for da_out in wrapped)
+    return wrapped
+
+
 def _lazy_cartesian_transform(
     arrays: tuple[Any, ...],
     *,
@@ -200,6 +315,7 @@ def _lazy_cartesian_transform(
 ) -> tuple[Any, ...]:
     import dask.array as da
 
+    _validate_named_chunks(chunks, dims)
     horiz_ndim = len(expected_shape)
     ref = next((a for a in arrays if is_dask_array(a)), arrays[0])
     axes = _resolve_horizontal_axes(ref, expected_shape, axis)
@@ -223,10 +339,7 @@ def _lazy_cartesian_transform(
         for ax_idx, orig_ax in enumerate(leading_axes):
             dname = dims[orig_ax]
             if dname in chunks:
-                cval = int(chunks[dname])
-                if cval <= 0:
-                    raise ValueError("chunk sizes must be positive")
-                rechunk_spec[ax_idx] = cval
+                rechunk_spec[ax_idx] = int(chunks[dname])
     if rechunk_spec:
         dask_inputs = [a.rechunk(rechunk_spec) for a in dask_inputs]
     ref_chunks = dask_inputs[0].chunks
@@ -323,57 +436,67 @@ def uv_to_cartesian_3d(
     if is_dataarray(u) or is_dataarray(v):
         if not (is_dataarray(u) and is_dataarray(v)):
             raise TypeError("u and v must both be xarray.DataArray or both be NumPy arrays")
-        if grid is None and lats is None and lons is None:
-            grid = resolve_source_grid(u, None)
-        from .regridder import _extract_da_horiz_dims
-
-        parsed = parse_grid(grid) if grid is not None else None
-        if parsed is not None:
-            hdims, leading_dims = _extract_da_horiz_dims(u, parsed)
-            target_order = (*leading_dims, *hdims)
-            u_t = u if u.dims == target_order else u.transpose(*target_order)
-            v_t = v if v.dims == target_order else v.transpose(*target_order)
-            if u_t.shape != v_t.shape:
-                raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
-            u_raw = u_t.data if is_dask_xarray(u_t) else np.asarray(u_t.data)
-            v_raw = v_t.data if is_dask_xarray(v_t) else np.asarray(v_t.data)
-            vx, vy, vz = uv_to_cartesian_3d(
-                u_raw,
-                v_raw,
-                grid=parsed,
-                axis=-1,
-                rotate_from_grid=rotate_from_grid,
-                chunk_size=chunk_size,
-                chunks=chunks,
-                num_threads=num_threads,
-            )
-        else:
-            if set(u.dims) != set(v.dims):
-                raise ValueError(f"u dims {u.dims} do not match v dims {v.dims}")
-            u_t = u
-            v_t = v if v.dims == u.dims else v.transpose(*u.dims)
-            if u_t.shape != v_t.shape:
-                raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
-            u_raw = u_t.data if is_dask_xarray(u_t) else np.asarray(u_t.data)
-            v_raw = v_t.data if is_dask_xarray(v_t) else np.asarray(v_t.data)
-            vx, vy, vz = uv_to_cartesian_3d(
-                u_raw,
-                v_raw,
-                lats=lats,
-                lons=lons,
-                axis=axis,
-                rotate_from_grid=rotate_from_grid,
-                chunk_size=chunk_size,
-                chunks=chunks,
-                num_threads=num_threads,
-            )
-        xr = import_xarray()
-        return (
-            xr.DataArray(vx, dims=u_t.dims, coords=u_t.coords, name="vx"),
-            xr.DataArray(vy, dims=u_t.dims, coords=u_t.coords, name="vy"),
-            xr.DataArray(vz, dims=u_t.dims, coords=u_t.coords, name="vz"),
+        (u_t, v_t), dims_tuple, parsed, eff_grid, eff_axis = _prepare_da_vector_inputs(
+            (u, v),
+            grid=grid,
+            lats=lats,
+            lons=lons,
+            axis=axis,
+            chunks=chunks,
+            names="u and v",
+        )
+        u_raw = u_t.data if is_dask_xarray(u_t) else np.asarray(u_t.data)
+        v_raw = v_t.data if is_dask_xarray(v_t) else np.asarray(v_t.data)
+        vx, vy, vz = _uv_to_cartesian_3d_array(
+            u_raw,
+            v_raw,
+            grid=eff_grid,
+            lats=lats if parsed is None else None,
+            lons=lons if parsed is None else None,
+            axis=eff_axis,
+            rotate_from_grid=rotate_from_grid,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            dims=dims_tuple,
+            num_threads=num_threads,
+        )
+        return _wrap_da_vector_outputs(
+            (vx, vy, vz),
+            template=u_t,
+            orig_dims=u.dims,
+            names=("vx", "vy", "vz"),
         )
 
+    return _uv_to_cartesian_3d_array(
+        u,
+        v,
+        grid=grid,
+        lats=lats,
+        lons=lons,
+        axis=axis,
+        rotate_from_grid=rotate_from_grid,
+        chunk_size=chunk_size,
+        chunks=chunks,
+        dims=None,
+        num_threads=num_threads,
+    )
+
+
+def _uv_to_cartesian_3d_array(
+    u: Any,
+    v: Any,
+    *,
+    grid: GridLike | None = None,
+    lats: Any = None,
+    lons: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    rotate_from_grid: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    dims: tuple[str, ...] | None = None,
+    num_threads: int | None = None,
+) -> tuple[Any, Any, Any]:
+    _validate_named_chunks(chunks, dims)
     lats_rad, lons_rad, expected_shape, parsed = _resolve_grid_latlon_rad_1d(
         grid=grid, lats=lats, lons=lons
     )
@@ -412,7 +535,7 @@ def uv_to_cartesian_3d(
             expected_shape=expected_shape,
             axis=axis,
             chunks=chunks,
-            dims=None,
+            dims=dims,
             num_threads=num_threads,
             block_fn=_uv_blk,
         )
@@ -453,6 +576,20 @@ def uv_to_cartesian_3d(
             uc = u_m if (u_m.flags.c_contiguous and u_m.dtype == work_dtype) else np.ascontiguousarray(u_m, dtype=work_dtype)
             vc = v_m if (v_m.flags.c_contiguous and v_m.dtype == work_dtype) else np.ascontiguousarray(v_m, dtype=work_dtype)
             vx_a, vy_a, vz_a = _run_uv_slab(uc.reshape((npts,)), vc.reshape((npts,)))
+        elif chunks is not None and dims is not None:
+            vx_a, vy_a, vz_a = _run_named_eager_slabs(
+                (u_m, v_m),
+                orig_arr=u_arr,
+                leading_shape=leading_shape,
+                expected_shape=expected_shape,
+                axis=axis,
+                dims=dims,
+                chunks=chunks,
+                work_dtype=work_dtype,
+                npts=npts,
+                n_out=3,
+                slab_fn=_run_uv_slab,
+            )
         else:
             n_fields = math.prod(leading_shape)
             contig = bool(
@@ -557,60 +694,68 @@ def cartesian_3d_to_uv(
     if is_dataarray(vx) or is_dataarray(vy) or is_dataarray(vz):
         if not (is_dataarray(vx) and is_dataarray(vy) and is_dataarray(vz)):
             raise TypeError("vx, vy, vz must all be xarray.DataArray or all be NumPy arrays")
-        if grid is None and lats is None and lons is None:
-            grid = resolve_source_grid(vx, None)
-        from .regridder import _extract_da_horiz_dims
-
-        parsed = parse_grid(grid) if grid is not None else None
-        if parsed is not None:
-            hdims, leading_dims = _extract_da_horiz_dims(vx, parsed)
-            target_order = (*leading_dims, *hdims)
-            vx_t = vx if vx.dims == target_order else vx.transpose(*target_order)
-            vy_t = vy if vy.dims == target_order else vy.transpose(*target_order)
-            vz_t = vz if vz.dims == target_order else vz.transpose(*target_order)
-            if vx_t.shape != vy_t.shape or vx_t.shape != vz_t.shape:
-                raise ValueError(
-                    f"vx/vy/vz shapes must match: {vx_t.shape}, {vy_t.shape}, {vz_t.shape}"
-                )
-            u, v = cartesian_3d_to_uv(
-                vx_t.data if is_dask_xarray(vx_t) else np.asarray(vx_t.data),
-                vy_t.data if is_dask_xarray(vy_t) else np.asarray(vy_t.data),
-                vz_t.data if is_dask_xarray(vz_t) else np.asarray(vz_t.data),
-                grid=parsed,
-                axis=-1,
-                rotate_to_grid=rotate_to_grid,
-                chunk_size=chunk_size,
-                chunks=chunks,
-                num_threads=num_threads,
-            )
-        else:
-            if set(vx.dims) != set(vy.dims) or set(vx.dims) != set(vz.dims):
-                raise ValueError("vx, vy, vz DataArrays must have matching dimensions")
-            vx_t = vx
-            vy_t = vy if vy.dims == vx.dims else vy.transpose(*vx.dims)
-            vz_t = vz if vz.dims == vx.dims else vz.transpose(*vx.dims)
-            if vx_t.shape != vy_t.shape or vx_t.shape != vz_t.shape:
-                raise ValueError(
-                    f"vx/vy/vz shapes must match: {vx_t.shape}, {vy_t.shape}, {vz_t.shape}"
-                )
-            u, v = cartesian_3d_to_uv(
-                vx_t.data if is_dask_xarray(vx_t) else np.asarray(vx_t.data),
-                vy_t.data if is_dask_xarray(vy_t) else np.asarray(vy_t.data),
-                vz_t.data if is_dask_xarray(vz_t) else np.asarray(vz_t.data),
-                lats=lats,
-                lons=lons,
-                axis=axis,
-                rotate_to_grid=rotate_to_grid,
-                chunk_size=chunk_size,
-                chunks=chunks,
-                num_threads=num_threads,
-            )
-        xr = import_xarray()
-        return (
-            xr.DataArray(u, dims=vx_t.dims, coords=vx_t.coords, name="u"),
-            xr.DataArray(v, dims=vx_t.dims, coords=vx_t.coords, name="v"),
+        (vx_t, vy_t, vz_t), dims_tuple, parsed, eff_grid, eff_axis = _prepare_da_vector_inputs(
+            (vx, vy, vz),
+            grid=grid,
+            lats=lats,
+            lons=lons,
+            axis=axis,
+            chunks=chunks,
+            names="vx, vy, vz",
+        )
+        u, v = _cartesian_3d_to_uv_array(
+            vx_t.data if is_dask_xarray(vx_t) else np.asarray(vx_t.data),
+            vy_t.data if is_dask_xarray(vy_t) else np.asarray(vy_t.data),
+            vz_t.data if is_dask_xarray(vz_t) else np.asarray(vz_t.data),
+            grid=eff_grid,
+            lats=lats if parsed is None else None,
+            lons=lons if parsed is None else None,
+            axis=eff_axis,
+            rotate_to_grid=rotate_to_grid,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            dims=dims_tuple,
+            num_threads=num_threads,
+        )
+        return _wrap_da_vector_outputs(
+            (u, v),
+            template=vx_t,
+            orig_dims=vx.dims,
+            names=("u", "v"),
         )
 
+    return _cartesian_3d_to_uv_array(
+        vx,
+        vy,
+        vz,
+        grid=grid,
+        lats=lats,
+        lons=lons,
+        axis=axis,
+        rotate_to_grid=rotate_to_grid,
+        chunk_size=chunk_size,
+        chunks=chunks,
+        dims=None,
+        num_threads=num_threads,
+    )
+
+
+def _cartesian_3d_to_uv_array(
+    vx: Any,
+    vy: Any,
+    vz: Any,
+    *,
+    grid: GridLike | None = None,
+    lats: Any = None,
+    lons: Any = None,
+    axis: int | tuple[int, ...] = -1,
+    rotate_to_grid: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    dims: tuple[str, ...] | None = None,
+    num_threads: int | None = None,
+) -> tuple[Any, Any]:
+    _validate_named_chunks(chunks, dims)
     lats_rad, lons_rad, expected_shape, parsed = _resolve_grid_latlon_rad_1d(
         grid=grid, lats=lats, lons=lons
     )
@@ -653,7 +798,7 @@ def cartesian_3d_to_uv(
             expected_shape=expected_shape,
             axis=axis,
             chunks=chunks,
-            dims=None,
+            dims=dims,
             num_threads=num_threads,
             block_fn=_cart_blk,
         )
@@ -705,6 +850,20 @@ def cartesian_3d_to_uv(
             yc = vy_m if (vy_m.flags.c_contiguous and vy_m.dtype == work_dtype) else np.ascontiguousarray(vy_m, dtype=work_dtype)
             zc = vz_m if (vz_m.flags.c_contiguous and vz_m.dtype == work_dtype) else np.ascontiguousarray(vz_m, dtype=work_dtype)
             u_arr, v_arr = _run_cart_slab(xc.reshape((npts,)), yc.reshape((npts,)), zc.reshape((npts,)))
+        elif chunks is not None and dims is not None:
+            u_arr, v_arr = _run_named_eager_slabs(
+                (vx_m, vy_m, vz_m),
+                orig_arr=vx_arr,
+                leading_shape=leading_shape,
+                expected_shape=expected_shape,
+                axis=axis,
+                dims=dims,
+                chunks=chunks,
+                work_dtype=work_dtype,
+                npts=npts,
+                n_out=2,
+                slab_fn=_run_cart_slab,
+            )
         else:
             n_fields = math.prod(leading_shape)
             contig = bool(

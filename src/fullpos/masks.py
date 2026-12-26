@@ -363,21 +363,40 @@ def _sample_regular_ll_nearest_mask(
 
 
 def _nearest_lat_indices(source_lats: np.ndarray, target_lats: np.ndarray) -> np.ndarray:
-    ascending = source_lats[0] < source_lats[-1]
-    work_lats = source_lats if ascending else source_lats[::-1]
-    idx = np.searchsorted(work_lats, target_lats, side="left")
+    src_lats = np.asarray(source_lats, dtype=np.float64)
+    if src_lats.ndim != 1 or src_lats.size == 0:
+        raise ValueError("source_lats must be a non-empty 1D array")
+    if not np.all(np.isfinite(src_lats)):
+        raise ValueError("source_lats must contain only finite values")
+    t_lats = np.asarray(target_lats, dtype=np.float64)
+    if src_lats.size == 1:
+        return np.zeros(t_lats.shape, dtype=np.int64)
+    diffs = np.diff(src_lats)
+    if np.all(diffs > 0.0):
+        ascending = True
+    elif np.all(diffs < 0.0):
+        ascending = False
+    else:
+        raise ValueError("source_lats must be strictly monotonic (ascending or descending)")
+    work_lats = src_lats if ascending else src_lats[::-1]
+    idx = np.searchsorted(work_lats, t_lats, side="left")
     idx = np.clip(idx, 1, work_lats.size - 1)
     left = idx - 1
     right = idx
-    choose_right = np.abs(work_lats[right] - target_lats) < np.abs(work_lats[left] - target_lats)
+    choose_right = np.abs(work_lats[right] - t_lats) < np.abs(work_lats[left] - t_lats)
     out = np.where(choose_right, right, left)
     if not ascending:
-        out = source_lats.size - 1 - out
+        out = src_lats.size - 1 - out
     return out.astype(np.int64)
 
 
 def _nearest_periodic_lon_indices(source_lons: np.ndarray, target_lons: np.ndarray) -> np.ndarray:
-    lons = np.mod(source_lons, 360.0)
+    src_lons = np.asarray(source_lons, dtype=np.float64)
+    if src_lons.ndim != 1 or src_lons.size == 0:
+        raise ValueError("source_lons must be a non-empty 1D array")
+    if not np.all(np.isfinite(src_lons)):
+        raise ValueError("source_lons must contain only finite values")
+    lons = np.mod(src_lons, 360.0)
     order = np.argsort(lons)
     sorted_lons = lons[order]
     targets = np.mod(target_lons, 360.0)

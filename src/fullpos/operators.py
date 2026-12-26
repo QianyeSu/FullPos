@@ -359,6 +359,10 @@ def _prepare_mask(
     axes: tuple[int, ...] | None = None,
     leading_dims: list[str] | None = None,
     hdims: tuple[str, ...] | None = None,
+    orig_shape: tuple[int, ...] | None = None,
+    perm: tuple[int, ...] | None = None,
+    orig_horiz_shape: tuple[int, ...] | None = None,
+    spatial_perm: tuple[int, ...] | None = None,
 ) -> np.ndarray | None:
     if raw_mask is None:
         return None
@@ -375,6 +379,13 @@ def _prepare_mask(
             m = np.asarray(raw_mask.values)
     else:
         m = np.asarray(raw_mask)
+        if axes is None:
+            if orig_shape is not None and m.shape == orig_shape:
+                if perm is not None:
+                    m = np.transpose(m, perm)
+            elif orig_horiz_shape is not None and m.shape == orig_horiz_shape:
+                if spatial_perm is not None:
+                    m = np.transpose(m, spatial_perm)
 
     bool_dt = np.dtype(bool)
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))
@@ -621,7 +632,8 @@ def _run_nabla_operator(
     num_threads: int | None = None,
 ):
     raw_mask = _resolve_mask_arg(mask, src_mask)
-    template_da = next((x for x in inputs if is_dataarray(x)), None)
+    primary_is_da = is_dataarray(inputs[0])
+    template_da = inputs[0] if primary_is_da else next((x for x in inputs if is_dataarray(x)), None)
     resolved = _resolve_grid(
         template_da if template_da is not None else inputs[0],
         grid=grid,
@@ -643,32 +655,54 @@ def _run_nabla_operator(
     target_dims: tuple[str, ...] | None = None
     axes: tuple[int, ...] | None = None
     inv_perm: tuple[int, ...] | None = None
+    da_orig_shape: tuple[int, ...] | None = None
+    da_perm: tuple[int, ...] | None = None
+    da_orig_horiz_shape: tuple[int, ...] | None = None
+    da_spatial_perm: tuple[int, ...] | None = None
 
-    if template_da is not None:
+    if primary_is_da:
+        primary = inputs[0]
         if expected_shape is None:
             raise ValueError("xarray DataArray input requires a FullPos grid object or specifier")
         hdims, leading_dims = _extract_da_horiz_dims(
-            template_da, grid=resolved, expected_shape=expected_shape
+            primary, grid=resolved, expected_shape=expected_shape
         )
-        eff_shape = tuple(int(template_da.sizes[d]) for d in hdims)
+        eff_shape = tuple(int(primary.sizes[d]) for d in hdims)
         target_dims = (*leading_dims, *hdims)
+        da_orig_shape = tuple(int(s) for s in primary.shape)
+        da_perm = (
+            None
+            if primary.dims == target_dims
+            else tuple(primary.dims.index(d) for d in target_dims)
+        )
+        orig_hdims = tuple(d for d in primary.dims if d in hdims)
+        da_orig_horiz_shape = tuple(int(primary.sizes[d]) for d in orig_hdims)
+        da_spatial_perm = (
+            None
+            if orig_hdims == hdims
+            else tuple(orig_hdims.index(d) for d in hdims)
+        )
         raw_list: list[Any] = []
-        for idx, inp in enumerate(inputs):
+        for inp in inputs:
             if is_dataarray(inp):
+                if set(inp.dims) != set(target_dims):
+                    raise ValueError(f"input dims {inp.dims!r} incompatible with {target_dims!r}")
                 t_da = inp if inp.dims == target_dims else inp.transpose(*target_dims)
                 raw_list.append(t_da.data)
             else:
-                raw_list.append(inp if is_dask_array(inp) else np.asarray(inp))
+                raw = inp if is_dask_array(inp) else np.asarray(inp)
+                if tuple(raw.shape) != da_orig_shape:
+                    raise ValueError(f"u shape {da_orig_shape} must match v shape {tuple(raw.shape)}")
+                if da_perm is not None:
+                    raw = raw.transpose(da_perm) if is_dask_array(raw) else np.transpose(raw, da_perm)
+                raw_list.append(raw)
         if len(raw_list) == 2 and raw_list[0].shape != raw_list[1].shape:
             raise ValueError(f"u shape {raw_list[0].shape} must match v shape {raw_list[1].shape}")
         moved_raws = tuple(raw_list)
         leading_shape = moved_raws[0].shape[: len(leading_dims)]
         npoints = int(np.prod(eff_shape))
     else:
-        raw_list = [x if is_dask_array(x) else np.asarray(x) for x in inputs]
-        if len(raw_list) == 2 and raw_list[0].shape != raw_list[1].shape:
-            raise ValueError(f"u shape {raw_list[0].shape} must match v shape {raw_list[1].shape}")
-        raw0 = raw_list[0]
+        raw0 = inputs[0] if is_dask_array(inputs[0]) else np.asarray(inputs[0])
         if expected_shape is None:
             eff_shape = (int(raw0.shape[-1]),)
             axes = (raw0.ndim - 1,)
@@ -676,14 +710,30 @@ def _run_nabla_operator(
         else:
             npoints = int(np.prod(expected_shape))
             axes, eff_shape = _resolve_axes(raw0, expected_shape, npoints, axis)
-        moved_list: list[Any] = []
-        leading_shape = ()
-        for idx, raw in enumerate(raw_list):
-            mv, lshape, iperm = _move_to_end(raw, axes, is_dask=is_dask_array(raw))
-            if idx == 0:
-                leading_shape = lshape
-                inv_perm = iperm
-            moved_list.append(mv)
+        mv0, leading_shape, inv_perm = _move_to_end(raw0, axes, is_dask=is_dask_array(raw0))
+        moved_list: list[Any] = [mv0]
+        if template_da is not None:
+            if expected_shape is None:
+                raise ValueError("xarray DataArray input requires a FullPos grid object or specifier")
+            hdims, leading_dims = _extract_da_horiz_dims(
+                template_da, grid=resolved, expected_shape=expected_shape
+            )
+            target_dims = (*leading_dims, *hdims)
+            if set(template_da.dims) != set(target_dims):
+                raise ValueError(f"input dims {template_da.dims!r} incompatible with {target_dims!r}")
+            t_da = template_da if template_da.dims == target_dims else template_da.transpose(*target_dims)
+            mv_i = t_da.data
+            if mv0.shape != mv_i.shape:
+                raise ValueError(f"u shape {mv0.shape} must match v shape {mv_i.shape}")
+            moved_list.append(mv_i)
+            inv_perm = None
+        else:
+            for inp in inputs[1:]:
+                raw = inp if is_dask_array(inp) else np.asarray(inp)
+                if raw.shape != raw0.shape:
+                    raise ValueError(f"u shape {raw0.shape} must match v shape {raw.shape}")
+                mv_i, _, _ = _move_to_end(raw, axes, is_dask=is_dask_array(raw))
+                moved_list.append(mv_i)
         moved_raws = tuple(moved_list)
 
     work_dtype = (
@@ -717,6 +767,10 @@ def _run_nabla_operator(
         axes=axes,
         leading_dims=leading_dims,
         hdims=hdims,
+        orig_shape=da_orig_shape,
+        perm=da_perm,
+        orig_horiz_shape=da_orig_horiz_shape,
+        spatial_perm=da_spatial_perm,
     )
     merged_mask = _merge_space_view_mask(mask_arr, disk_mask)
 
