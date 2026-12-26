@@ -216,6 +216,14 @@ def test_adaptive_vertical_chunker_respects_outer_scoped_threads(
     )
     monkeypatch.setattr(chunker, "adapt", lambda mem_info=None: {"next_chunk_levels": 2, "action": "hold"})
 
+    p_half = np.linspace(10_000.0, 100_000.0, 7)
+    t_arr = np.full((4, 6), 270.0, dtype=np.float64)
+    q_arr = np.zeros_like(t_arr)
+    acc_mono = rs.StreamingColumnIntegralAccumulator.half_pressure_1d(
+        "column_energy", 4, p_half
+    )
+    acc_mono.update_energy(0, 6, t_arr, q=q_arr)
+
     with fullpos.scoped_threads(2):
         assert active_num_threads() == 2
         assert active_rayon_threads() == 2
@@ -224,11 +232,15 @@ def test_adaptive_vertical_chunker_respects_outer_scoped_threads(
             assert active_rayon_threads() == 2
 
         acc = rs.StreamingColumnIntegralAccumulator.half_pressure_1d(
-            "generic", 4, np.linspace(10_000.0, 100_000.0, 7)
+            "column_energy", 4, p_half
         )
-        for _ks, _ke in stream_dispatch.iter_vertical_ranges(acc, nlev=6, explicit_chunk_levels=2):
+        for ks, ke in stream_dispatch.iter_vertical_ranges(acc, nlev=6, explicit_chunk_levels=2):
             assert active_num_threads() == 2
             assert active_rayon_threads() == 2
+            acc.update_energy(ks, ke, t_arr[:, ks:ke], q=q_arr[:, ks:ke])
+        np.testing.assert_allclose(
+            acc.finalize()["dse"], acc_mono.finalize()["dse"], rtol=1e-12, atol=1e-12
+        )
 
     # Without an outer scope, chunker still applies its own rayon_threads_per_worker=4
     for _ks, _ke in chunker:
