@@ -5,8 +5,8 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::column_integral::{
-    step_energy_layer, step_hydrostatic_phi_layer, step_ivt_coupled_layer, step_scalar_layer,
-    BoundSpec, ColumnEnergyResult, ColumnIntegralConfig,
+    step_energy_layer, step_ivt_coupled_layer, step_scalar_layer, BoundSpec, ColumnEnergyResult,
+    ColumnIntegralConfig,
 };
 use crate::constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use crate::pp_chain::should_parallelize;
@@ -15,6 +15,9 @@ use crate::stream_state::{
     fmax_fast, fmin_fast, layer_overlap, reset_vec_with, validate_bound_pair,
     validate_surface_pressures, ChunkSeamState, FloatSlice, HydrostaticStreamState,
     MergeableAccumulator, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+};
+use crate::streaming_budget::{
+    hydro_states_match, slices_match_f64, step_hydrostatic_phi_with_last_t, LevelMask,
 };
 
 /// Diagnostic mode for [`StreamingColumnIntegralAccumulator`].
@@ -126,11 +129,83 @@ impl StoredBound {
         }
     }
 
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) => true,
+            (Self::Scalar(a), Self::Scalar(b)) => a == b || (a.is_nan() && b.is_nan()),
+            (Self::PerColumn(a), Self::PerColumn(b)) => slices_match_f64(a, b),
+            _ => false,
+        }
+    }
+
     fn memory_bytes(&self) -> u64 {
         match self {
             Self::PerColumn(v) => (v.len() as u64).saturating_mul(8),
             _ => 0,
         }
+    }
+}
+
+fn opt_hydro_match(a: &Option<HydrostaticStreamState>, b: &Option<HydrostaticStreamState>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ha), Some(hb)) => hydro_states_match(ha, hb),
+        _ => false,
+    }
+}
+
+fn coords_match(a: &ColCoordKind, b: &ColCoordKind) -> bool {
+    match (a, b) {
+        (ColCoordKind::Hybrid { hydro: ha }, ColCoordKind::Hybrid { hydro: hb }) => {
+            hydro_states_match(ha, hb)
+        }
+        (
+            ColCoordKind::HalfPressures1D {
+                p_lo: alo,
+                p_hi: ahi,
+                reversed: arev,
+                hydro: ah,
+                ..
+            },
+            ColCoordKind::HalfPressures1D {
+                p_lo: blo,
+                p_hi: bhi,
+                reversed: brev,
+                hydro: bh,
+                ..
+            },
+        ) => {
+            arev == brev
+                && slices_match_f64(alo, blo)
+                && slices_match_f64(ahi, bhi)
+                && opt_hydro_match(ah, bh)
+        }
+        (
+            ColCoordKind::HalfPressuresChunked { hydro: ah },
+            ColCoordKind::HalfPressuresChunked { hydro: bh },
+        ) => opt_hydro_match(ah, bh),
+        (
+            ColCoordKind::FullPressures1D {
+                p_lo: alo,
+                p_hi: ahi,
+                reversed: arev,
+                hydro: ah,
+                ..
+            },
+            ColCoordKind::FullPressures1D {
+                p_lo: blo,
+                p_hi: bhi,
+                reversed: brev,
+                hydro: bh,
+                ..
+            },
+        ) => {
+            arev == brev
+                && slices_match_f64(alo, blo)
+                && slices_match_f64(ahi, bhi)
+                && opt_hydro_match(ah, bh)
+        }
+        _ => false,
     }
 }
 
@@ -152,6 +227,8 @@ pub struct StreamingColumnIntegralAccumulator {
     has_explicit_phi: bool,
     input_itemsize: usize,
     levels_accumulated: usize,
+    level_mask: LevelMask,
+    last_t: Vec<f64>,
     acc0: Vec<f64>,
     acc1: Vec<f64>,
     acc2: Vec<f64>,
@@ -424,6 +501,7 @@ impl StreamingColumnIntegralAccumulator {
         } else {
             COL_FLAG_ANY_VALID_P
         };
+        let need_last_t = matches!(mode, StreamingColumnIntegralMode::ColumnEnergy { .. });
         Ok(Self {
             ncol,
             nlev,
@@ -436,6 +514,12 @@ impl StreamingColumnIntegralAccumulator {
             has_explicit_phi: false,
             input_itemsize,
             levels_accumulated: 0,
+            level_mask: LevelMask::new(nlev),
+            last_t: if need_last_t {
+                vec![f64::NAN; ncol]
+            } else {
+                Vec::new()
+            },
             acc0: vec![0.0; ncol],
             acc1: if need_1 { vec![0.0; ncol] } else { Vec::new() },
             acc2: if need_2 { vec![0.0; ncol] } else { Vec::new() },
@@ -508,6 +592,8 @@ impl StreamingColumnIntegralAccumulator {
             n_outer,
             n_inner,
         )?;
+        self.level_mask
+            .validate_disjoint_range(k_start, k_stop, self.nlev)?;
         self.dispatch_scalar_chunk_mono(
             k_start,
             k_stop,
@@ -551,6 +637,8 @@ impl StreamingColumnIntegralAccumulator {
             n_outer,
             n_inner,
         )?;
+        self.level_mask
+            .validate_disjoint_range(k_start, k_stop, self.nlev)?;
         self.dispatch_ivt_chunk_mono(
             k_start,
             k_stop,
@@ -628,6 +716,8 @@ impl StreamingColumnIntegralAccumulator {
         }
         let chunk_levels =
             self.validate_chunk_common(k_start, k_stop, &checks, n_outer, n_inner)?;
+        self.level_mask
+            .validate_disjoint_range(k_start, k_stop, self.nlev)?;
         let thermo = self.constants.into_effective_custom()?;
         self.dispatch_energy_chunk_mono(
             k_start,
@@ -737,6 +827,7 @@ impl StreamingColumnIntegralAccumulator {
                 n_outer,
                 n_inner,
             )?;
+            self.level_mask.commit_range(k_start, k_stop);
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
@@ -746,6 +837,7 @@ impl StreamingColumnIntegralAccumulator {
         }
 
         if self.ncol == 0 {
+            self.level_mask.commit_range(k_start, k_stop);
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
@@ -787,6 +879,7 @@ impl StreamingColumnIntegralAccumulator {
                 None,
                 col_flags,
                 None,
+                None,
                 stream_tile,
             );
             let ctx = ScalarTileCtx {
@@ -824,6 +917,7 @@ impl StreamingColumnIntegralAccumulator {
                 None,
                 col_flags,
                 None,
+                None,
                 n_outer,
                 n_inner,
                 stream_tile,
@@ -851,6 +945,7 @@ impl StreamingColumnIntegralAccumulator {
                 }
             }
         }
+        self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated += chunk_levels;
         Ok(())
     }
@@ -990,7 +1085,7 @@ impl StreamingColumnIntegralAccumulator {
     fn dispatch_ivt_chunk_mono(
         &mut self,
         k_start: usize,
-        _k_stop: usize,
+        k_stop: usize,
         chunk_levels: usize,
         q_chunk: FloatSlice<'_>,
         u_chunk: FloatSlice<'_>,
@@ -1016,6 +1111,7 @@ impl StreamingColumnIntegralAccumulator {
         }
 
         if self.ncol == 0 {
+            self.level_mask.commit_range(k_start, k_stop);
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
@@ -1075,6 +1171,7 @@ impl StreamingColumnIntegralAccumulator {
                 None,
                 col_flags,
                 None,
+                None,
                 stream_tile,
             );
             if parallelize {
@@ -1100,6 +1197,7 @@ impl StreamingColumnIntegralAccumulator {
                 None,
                 col_flags,
                 None,
+                None,
                 n_outer,
                 n_inner,
                 stream_tile,
@@ -1115,6 +1213,7 @@ impl StreamingColumnIntegralAccumulator {
                 }
             }
         }
+        self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated += chunk_levels;
         Ok(())
     }
@@ -1192,6 +1291,7 @@ impl StreamingColumnIntegralAccumulator {
                 }
             }
             self.has_explicit_phi = phi_chunk.is_some();
+            self.level_mask.commit_range(k_start, k_stop);
             self.levels_accumulated += chunk_levels;
             return Ok(());
         }
@@ -1215,6 +1315,7 @@ impl StreamingColumnIntegralAccumulator {
                 p_top,
                 p_bottom,
                 ps_optional,
+                last_t,
                 acc0,
                 acc1,
                 acc2,
@@ -1341,6 +1442,7 @@ impl StreamingColumnIntegralAccumulator {
                     opt_nonempty(nan2),
                     col_flags,
                     phi_half_opt,
+                    opt_nonempty(last_t),
                     stream_tile,
                 );
                 if parallelize {
@@ -1368,6 +1470,7 @@ impl StreamingColumnIntegralAccumulator {
                     opt_nonempty(nan2),
                     col_flags,
                     phi_half_opt,
+                    opt_nonempty(last_t),
                     n_outer,
                     n_inner,
                     stream_tile,
@@ -1401,6 +1504,7 @@ impl StreamingColumnIntegralAccumulator {
             }
         }
         self.has_explicit_phi = phi_chunk.is_some();
+        self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated += chunk_levels;
         Ok(())
     }
@@ -1532,6 +1636,8 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
             + self.nan1.len()
             + self.nan2.len()
             + self.col_flags.len()) as u64;
+        state_bytes +=
+            self.level_mask.memory_bytes() + (self.last_t.len() as u64).saturating_mul(8);
         state_bytes += self.p_top.memory_bytes() + self.p_bottom.memory_bytes();
         if let Some(ref ps) = self.ps_optional {
             state_bytes += (ps.len() as u64) * 8;
@@ -1627,6 +1733,10 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         reset_vec_with(&mut self.nan1, len1, 0);
         reset_vec_with(&mut self.nan2, len2, 0);
         reset_vec_with(&mut self.col_flags, self.ncol, init_flag);
+        if matches!(self.mode, StreamingColumnIntegralMode::ColumnEnergy { .. }) {
+            reset_vec_with(&mut self.last_t, self.ncol, f64::NAN);
+        }
+        self.level_mask.reset();
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
         self.consumed = false;
@@ -1802,6 +1912,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         drop(std::mem::take(&mut self.any2));
         drop(std::mem::take(&mut self.nan1));
         drop(std::mem::take(&mut self.nan2));
+        drop(std::mem::take(&mut self.last_t));
         match &mut self.coord {
             ColCoordKind::Hybrid { hydro } => hydro.release_working_buffers(),
             ColCoordKind::HalfPressures1D { hydro, .. }
@@ -2038,6 +2149,7 @@ struct ColumnTile<'a> {
     nan2: Option<&'a mut [u8]>,
     col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
+    last_t: Option<&'a mut [f64]>,
 }
 
 struct SeamScalarTile<'a> {
@@ -2073,6 +2185,7 @@ fn collect_tiles_1d<'a>(
     nan2: Option<&'a mut [u8]>,
     col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
+    last_t: Option<&'a mut [f64]>,
     tile_w: usize,
 ) -> Vec<(usize, ColumnTile<'a>)> {
     let mut out = Vec::with_capacity(acc0.len().div_ceil(tile_w));
@@ -2087,6 +2200,7 @@ fn collect_tiles_1d<'a>(
     let mut it_n2 = nan2.map(|s| s.chunks_mut(tile_w));
     let mut it_cf = col_flags.chunks_mut(tile_w);
     let mut it_ph = phi_half.map(|s| s.chunks_mut(tile_w));
+    let mut it_lt = last_t.map(|s| s.chunks_mut(tile_w));
 
     let mut col_start = 0;
     while let (Some(a0), Some(y0), Some(n0), Some(cf)) =
@@ -2107,6 +2221,7 @@ fn collect_tiles_1d<'a>(
                 nan2: it_n2.as_mut().and_then(Iterator::next),
                 col_flags: cf,
                 phi_half: it_ph.as_mut().and_then(Iterator::next),
+                last_t: it_lt.as_mut().and_then(Iterator::next),
             },
         ));
         col_start += len;
@@ -2127,6 +2242,7 @@ fn collect_tiles_strided<'a>(
     nan2: Option<&'a mut [u8]>,
     col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
+    last_t: Option<&'a mut [f64]>,
     n_outer: usize,
     n_inner: usize,
     tile_w: usize,
@@ -2144,6 +2260,7 @@ fn collect_tiles_strided<'a>(
     let mut r_n2 = nan2.map(|s| s.chunks_exact_mut(n_inner));
     let mut r_cf = col_flags.chunks_exact_mut(n_inner);
     let mut r_ph = phi_half.map(|s| s.chunks_exact_mut(n_inner));
+    let mut r_lt = last_t.map(|s| s.chunks_exact_mut(n_inner));
 
     let mut o = 0usize;
     while let (Some(a0), Some(y0), Some(n0), Some(cf)) =
@@ -2164,6 +2281,7 @@ fn collect_tiles_strided<'a>(
             r_n2.as_mut().and_then(Iterator::next),
             cf,
             r_ph.as_mut().and_then(Iterator::next),
+            r_lt.as_mut().and_then(Iterator::next),
             tile_w,
         );
         for (col_start, tile) in row_tiles {
@@ -3684,6 +3802,7 @@ fn run_energy_tile_1d(
             )
         });
         let mut phi_b = tile.phi_half.as_deref().map_or(0.0, |p| p[lj]);
+        let mut lt = tile.last_t.as_deref().map_or(f64::NAN, |s| s[lj]);
 
         for step_i in 0..ctx.chunk_levels {
             let lk = if !ctx.reversed {
@@ -3719,12 +3838,16 @@ fn run_energy_tile_1d(
                 phi_explicit,
                 uv,
                 &mut phi_b,
+                &mut lt,
                 ctx.thermo,
                 ctx.skipna,
             );
         }
         if let Some(ph) = tile.phi_half.as_deref_mut() {
             ph[lj] = phi_b;
+        }
+        if let Some(lt_s) = tile.last_t.as_deref_mut() {
+            lt_s[lj] = lt;
         }
     }
     Ok(())
@@ -3746,12 +3869,14 @@ fn run_energy_tile_strided(
     );
     let base = o * ctx.chunk_levels * ctx.n_inner + col_start;
     let mut phi_half_buf = tile.phi_half.take();
+    let mut last_t_buf = tile.last_t.take();
     if ctx.need_hydro && phi_half_buf.is_none() {
         return Err(FullposError::InvalidArgument(
             "ColumnEnergy hydrostatic mode requires phi_half buffer".to_string(),
         ));
     }
     let mut dummy_phi = 0.0_f64;
+    let mut dummy_last_t = f64::NAN;
 
     for step_i in 0..ctx.chunk_levels {
         let lk = if !ctx.reversed {
@@ -3825,6 +3950,10 @@ fn run_energy_tile_strided(
                 Some(ph) => &mut ph[lj],
                 None => &mut dummy_phi,
             };
+            let last_t_slot = match last_t_buf.as_deref_mut() {
+                Some(lt) => &mut lt[lj],
+                None => &mut dummy_last_t,
+            };
             energy_step_col(
                 &mut tile,
                 lj,
@@ -3835,6 +3964,7 @@ fn run_energy_tile_strided(
                 phi_explicit,
                 uv,
                 phi_b_slot,
+                last_t_slot,
                 ctx.thermo,
                 ctx.skipna,
             );
@@ -3955,6 +4085,7 @@ fn energy_step_col(
     phi_explicit: Option<f64>,
     uv: Option<(f64, f64)>,
     phi_b: &mut f64,
+    last_t: &mut f64,
     thermo: CustomThermo,
     skipna: bool,
 ) {
@@ -3969,7 +4100,12 @@ fn energy_step_col(
     let phi_k = match phi_explicit {
         Some(pk) => pk,
         None if ev.hydro_valid => {
-            step_hydrostatic_phi_layer(tk, qk, has_q, ev.lnpr, ev.alph, skipna, thermo, phi_b)
+            let r_moist = if has_q && (!skipna || qk.is_finite()) {
+                thermo.r_moist(qk)
+            } else {
+                thermo.rd()
+            };
+            step_hydrostatic_phi_with_last_t(tk, r_moist, ev.lnpr, ev.alph, skipna, phi_b, last_t)
         }
         None => 0.0,
     };
@@ -4020,7 +4156,34 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
                     .to_string(),
             ));
         }
+        if matches!(self.coord, ColCoordKind::FullPressuresChunked { .. })
+            || matches!(other.coord, ColCoordKind::FullPressuresChunked { .. })
+        {
+            return Err(FullposError::InvalidArgument(
+                "merging FullPressuresChunked accumulators across vertical splits is not supported"
+                    .to_string(),
+            ));
+        }
+        if !coords_match(&self.coord, &other.coord)
+            || !self.p_top.matches(&other.p_top)
+            || !self.p_bottom.matches(&other.p_bottom)
+            || self.ps_optional.as_deref().is_some() != other.ps_optional.as_deref().is_some()
+            || matches!(
+                (&self.ps_optional, &other.ps_optional),
+                (Some(a), Some(b)) if !slices_match_f64(a, b)
+            )
+        {
+            return Err(FullposError::InvalidArgument(
+                "cannot merge StreamingColumnIntegralAccumulator with mismatched coordinates, bounds, or surface pressure"
+                    .to_string(),
+            ));
+        }
+        if other.levels_accumulated == 0 {
+            return Ok(());
+        }
+        let adopting_empty = self.levels_accumulated == 0;
         if matches!(self.mode, StreamingColumnIntegralMode::ColumnEnergy { .. })
+            && !adopting_empty
             && (!self.has_explicit_phi || !other.has_explicit_phi)
         {
             return Err(FullposError::InvalidArgument(
@@ -4028,18 +4191,22 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
                     .to_string(),
             ));
         }
-        if matches!(self.coord, ColCoordKind::FullPressuresChunked { .. }) {
-            return Err(FullposError::InvalidArgument(
-                "merging FullPressuresChunked accumulators across vertical splits is not supported"
-                    .to_string(),
-            ));
-        }
+        self.level_mask.check_disjoint(&other.level_mask)?;
         if self.levels_accumulated + other.levels_accumulated > self.nlev {
             return Err(FullposError::InvalidArgument(format!(
                 "merged levels ({}) exceed nlev ({})",
                 self.levels_accumulated + other.levels_accumulated,
                 self.nlev
             )));
+        }
+        if adopting_empty && matches!(self.mode, StreamingColumnIntegralMode::ColumnEnergy { .. }) {
+            if other.has_explicit_phi {
+                self.has_explicit_phi = true;
+            } else {
+                self.coord = other.coord.clone();
+                self.last_t = other.last_t.clone();
+                self.has_explicit_phi = false;
+            }
         }
         merge_channel(
             &mut self.acc0,
@@ -4072,6 +4239,7 @@ impl MergeableAccumulator for StreamingColumnIntegralAccumulator {
                 &other.nan2,
             );
         }
+        self.level_mask.merge_from(&other.level_mask);
         self.levels_accumulated += other.levels_accumulated;
         Ok(())
     }
@@ -4552,6 +4720,324 @@ mod tests {
             );
         } else {
             panic!("expected ColumnEnergy");
+        }
+    }
+
+    #[test]
+    fn test_column_merge_bitmask_coords_bounds_empty_and_skipna_phi_bot() {
+        let p_half = [
+            5_000.0, 20_000.0, 40_000.0, 60_000.0, 80_000.0, 95_000.0, 102_000.0,
+        ];
+        let tc = ThermodynamicConstants::default();
+        let t = [220.0, 235.0, 250.0, 265.0, 278.0, 288.0];
+        let q = [1e-4, 5e-4, 2e-3, 5e-3, 9e-3, 1.2e-2];
+        let phi = [150_000.0, 110_000.0, 75_000.0, 45_000.0, 22_000.0, 6_000.0];
+        let mode = StreamingColumnIntegralMode::ColumnEnergy {
+            has_q: true,
+            has_ke: false,
+            skipna: false,
+        };
+
+        let mut mono = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            mode,
+            1,
+            &p_half,
+            None,
+            None,
+            BoundSpec::Scalar(10_000.0),
+            BoundSpec::Scalar(98_000.0),
+            tc,
+            8,
+        )
+        .unwrap();
+        mono.update_energy_chunk::<f64, f64, f64>(
+            0,
+            6,
+            &t,
+            Some(&q),
+            Some(&phi),
+            None,
+            None,
+            None,
+            false,
+            1,
+            1,
+        )
+        .unwrap();
+
+        let mut a0 = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            mode,
+            1,
+            &p_half,
+            None,
+            None,
+            BoundSpec::Scalar(10_000.0),
+            BoundSpec::Scalar(98_000.0),
+            tc,
+            8,
+        )
+        .unwrap();
+        a0.update_energy_chunk::<f64, f64, f64>(
+            0,
+            3,
+            &t[..3],
+            Some(&q[..3]),
+            Some(&phi[..3]),
+            None,
+            None,
+            None,
+            false,
+            1,
+            1,
+        )
+        .unwrap();
+        let mut a1 = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            mode,
+            1,
+            &p_half,
+            None,
+            None,
+            BoundSpec::Scalar(10_000.0),
+            BoundSpec::Scalar(98_000.0),
+            tc,
+            8,
+        )
+        .unwrap();
+        a1.update_energy_chunk::<f64, f64, f64>(
+            3,
+            6,
+            &t[3..],
+            Some(&q[3..]),
+            Some(&phi[3..]),
+            None,
+            None,
+            None,
+            false,
+            1,
+            1,
+        )
+        .unwrap();
+
+        // Merge into empty ColumnEnergy accumulator (phi=None default state)
+        let mut merged = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            mode,
+            1,
+            &p_half,
+            None,
+            None,
+            BoundSpec::Scalar(10_000.0),
+            BoundSpec::Scalar(98_000.0),
+            tc,
+            8,
+        )
+        .unwrap();
+        merged.merge(&a0).unwrap();
+        merged.merge(&a1).unwrap();
+        assert!(merged.is_complete());
+        match (merged.finalize().unwrap(), mono.finalize().unwrap()) {
+            (
+                StreamingColumnIntegralOutput::ColumnEnergy(got),
+                StreamingColumnIntegralOutput::ColumnEnergy(ref_v),
+            ) => {
+                assert_close_nan(&got.dse, &ref_v.dse, 1e-11, 1e-12);
+                assert_close_nan(
+                    got.mse.as_ref().unwrap(),
+                    ref_v.mse.as_ref().unwrap(),
+                    1e-11,
+                    1e-12,
+                );
+            }
+            _ => panic!("expected ColumnEnergy"),
+        }
+
+        // Duplicate chunk and overlapping merge rejected
+        assert!(a0
+            .update_energy_chunk::<f64, f64, f64>(
+                0,
+                3,
+                &t[..3],
+                Some(&q[..3]),
+                Some(&phi[..3]),
+                None,
+                None,
+                None,
+                false,
+                1,
+                1,
+            )
+            .is_err());
+        assert!(merged.merge(&a0).is_err());
+
+        // Mismatched bounds and coord kinds rejected
+        let mut a1_bad_bound = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            mode,
+            1,
+            &p_half,
+            None,
+            None,
+            BoundSpec::Scalar(20_000.0),
+            BoundSpec::Scalar(98_000.0),
+            tc,
+            8,
+        )
+        .unwrap();
+        a1_bad_bound
+            .update_energy_chunk::<f64, f64, f64>(
+                3,
+                6,
+                &t[3..],
+                Some(&q[3..]),
+                Some(&phi[3..]),
+                None,
+                None,
+                None,
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+        assert!(a0.merge(&a1_bad_bound).is_err());
+
+        let mut a1_fp = StreamingColumnIntegralAccumulator::new_full_pressure_1d(
+            mode,
+            1,
+            &[10_000.0, 25_000.0, 45_000.0, 65_000.0, 85_000.0, 100_000.0],
+            None,
+            None,
+            BoundSpec::Scalar(10_000.0),
+            BoundSpec::Scalar(98_000.0),
+            tc,
+            8,
+        )
+        .unwrap();
+        a1_fp
+            .update_energy_chunk::<f64, f64, f64>(
+                3,
+                6,
+                &t[3..],
+                Some(&q[3..]),
+                Some(&phi[3..]),
+                None,
+                None,
+                None,
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+        assert!(a0.merge(&a1_fp).is_err());
+
+        // phi=None, skipna=True with T[k]=NaN advances phi_bot across skipped layer
+        let mode_skip = StreamingColumnIntegralMode::ColumnEnergy {
+            has_q: true,
+            has_ke: false,
+            skipna: true,
+        };
+        let t_iso = [275.0_f64; 6];
+        let mut t_iso_nan = t_iso;
+        t_iso_nan[2] = f64::NAN;
+        let q_iso = [0.004_f64; 6];
+        let custom = tc.into_effective_custom().unwrap();
+        let mut phi_iso = [0.0_f64; 6];
+        let mut pb = 0.0_f64;
+        for k in (0..6).rev() {
+            let (lnpr, alph) = eval_gphpre_layer_fast(
+                p_half[k],
+                p_half[k + 1],
+                k == 0,
+                false,
+                custom.top_pressure(),
+            );
+            let rt = custom.r_moist(q_iso[k]) * t_iso[k];
+            phi_iso[k] = pb + alph * rt;
+            pb += rt * lnpr;
+        }
+
+        let mut acc_exp = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            mode_skip,
+            1,
+            &p_half,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_exp
+            .update_energy_chunk::<f64, f64, f64>(
+                0,
+                6,
+                &t_iso_nan,
+                Some(&q_iso),
+                Some(&phi_iso),
+                None,
+                None,
+                None,
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+
+        let mut acc_hydro = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            mode_skip,
+            1,
+            &p_half,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc_hydro
+            .update_energy_chunk::<f64, f64, f64>(
+                3,
+                6,
+                &t_iso_nan[3..],
+                Some(&q_iso[3..]),
+                None,
+                None,
+                None,
+                None,
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+        acc_hydro
+            .update_energy_chunk::<f64, f64, f64>(
+                0,
+                3,
+                &t_iso_nan[..3],
+                Some(&q_iso[..3]),
+                None,
+                None,
+                None,
+                None,
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+
+        match (acc_hydro.finalize().unwrap(), acc_exp.finalize().unwrap()) {
+            (
+                StreamingColumnIntegralOutput::ColumnEnergy(got),
+                StreamingColumnIntegralOutput::ColumnEnergy(ref_v),
+            ) => {
+                assert_close_nan(&got.dse, &ref_v.dse, 1e-12, 1e-12);
+                assert_close_nan(
+                    got.mse.as_ref().unwrap(),
+                    ref_v.mse.as_ref().unwrap(),
+                    1e-12,
+                    1e-12,
+                );
+            }
+            _ => panic!("expected ColumnEnergy"),
         }
     }
 }

@@ -21,6 +21,7 @@ from .._resource_budget import (
     PlannerPolicy,
     ResourceBudget,
     _resolve_per_worker_budget_bytes,
+    active_num_threads,
     coerce_planner_policy,
     get_active_resource_budget,
     resolve_budget_value,
@@ -578,7 +579,11 @@ def iter_vertical_ranges(
         chunker.chunk_levels = min(nlev, max(1, int(plan.planned_chunk_levels)))
 
     threads = getattr(chunker, "rayon_threads_per_worker", None)
-    ctx = scoped_threads(threads) if threads is not None else nullcontext()
+    ctx = (
+        scoped_threads(threads)
+        if active_num_threads() is None and threads is not None
+        else nullcontext()
+    )
     with ctx:
         yield from chunker
 

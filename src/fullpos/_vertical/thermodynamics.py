@@ -1360,6 +1360,7 @@ def diagnose_cape_cin(
                 n_3d_fields=2,
                 name="diagnose_cape_cin",
                 explicit_chunks=lead_chunks,
+                raw_chunks=chunks,
             )
         want_mlcape = resolved_type == 6
         fn = _native_vertical_fn("diagnose_cape_cin")

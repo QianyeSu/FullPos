@@ -157,6 +157,131 @@ pub struct FinalizedBudgetResult {
     pub f_total_v: Vec<f64>,
 }
 
+/// Shared 64-bit-word bitmask tracking ingested vertical level indices `[0, nlev)`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LevelMask {
+    words: Vec<u64>,
+}
+
+impl LevelMask {
+    pub(crate) fn new(nlev: usize) -> Self {
+        Self {
+            words: vec![0_u64; nlev.div_ceil(64)],
+        }
+    }
+
+    pub(crate) fn validate_disjoint_range(
+        &self,
+        k_start: usize,
+        k_stop: usize,
+        nlev: usize,
+    ) -> Result<()> {
+        if k_start >= k_stop || k_stop > nlev {
+            return Err(FullposError::InvalidArgument(format!(
+                "invalid chunk range [{k_start}, {k_stop}) for nlev={nlev}"
+            )));
+        }
+        for k in k_start..k_stop {
+            let word = k >> 6;
+            let bit = k & 63;
+            if let Some(&w) = self.words.get(word) {
+                if (w & (1_u64 << bit)) != 0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "overlapping or duplicate vertical chunk range [{k_start}, {k_stop}) at level {k}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_range(&mut self, k_start: usize, k_stop: usize) {
+        for k in k_start..k_stop {
+            let word = k >> 6;
+            let bit = k & 63;
+            if let Some(w) = self.words.get_mut(word) {
+                *w |= 1_u64 << bit;
+            }
+        }
+    }
+
+    pub(crate) fn check_disjoint(&self, other: &Self) -> Result<()> {
+        if self.words.len() != other.words.len() {
+            return Err(FullposError::InvalidArgument(
+                "cannot merge accumulators with mismatched vertical level mask length".to_string(),
+            ));
+        }
+        for (&a, &b) in self.words.iter().zip(other.words.iter()) {
+            if (a & b) != 0 {
+                return Err(FullposError::InvalidArgument(
+                    "cannot merge accumulators with overlapping or duplicate vertical chunks"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &Self) {
+        for (a, &b) in self.words.iter_mut().zip(other.words.iter()) {
+            *a |= b;
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.words.fill(0);
+    }
+
+    pub(crate) fn memory_bytes(&self) -> u64 {
+        (self.words.len() as u64).saturating_mul(std::mem::size_of::<u64>() as u64)
+    }
+}
+
+#[inline]
+pub(crate) fn slices_match_f64(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&x, &y)| x == y || (x.is_nan() && y.is_nan()))
+}
+
+pub(crate) fn hydro_states_match(a: &HydrostaticStreamState, b: &HydrostaticStreamState) -> bool {
+    a.is_hybrid() == b.is_hybrid()
+        && a.is_reversed() == b.is_reversed()
+        && slices_match_f64(a.ak(), b.ak())
+        && slices_match_f64(a.bk(), b.bk())
+        && slices_match_f64(a.ps(), b.ps())
+        && slices_match_f64(a.phis(), b.phis())
+}
+
+#[inline(always)]
+pub(crate) fn step_hydrostatic_phi_with_last_t(
+    tk: f64,
+    r_moist: f64,
+    lnpr: f64,
+    alph: f64,
+    skipna: bool,
+    phi_b: &mut f64,
+    last_t: &mut f64,
+) -> f64 {
+    if !tk.is_finite() {
+        if skipna {
+            if last_t.is_finite() {
+                *phi_b += r_moist * (*last_t) * lnpr;
+            }
+        } else {
+            *phi_b = f64::NAN;
+        }
+        f64::NAN
+    } else {
+        *last_t = tk;
+        let rt = r_moist * tk;
+        let pk = *phi_b + alph * rt;
+        *phi_b += rt * lnpr;
+        pk
+    }
+}
+
 /// Single-pass cache-tiled streaming accumulator for the 17 column energy/moisture moments.
 #[derive(Debug, Clone)]
 pub struct StreamingBudgetAccumulator {
@@ -166,6 +291,8 @@ pub struct StreamingBudgetAccumulator {
     config: BudgetConfig,
     has_explicit_phi: bool,
     levels_accumulated: usize,
+    level_mask: LevelMask,
+    last_t: Vec<f64>,
     m_dry: Vec<f64>,
     m_q: Vec<f64>,
     m_lq: Vec<f64>,
@@ -242,6 +369,8 @@ impl StreamingBudgetAccumulator {
             config,
             has_explicit_phi: false,
             levels_accumulated: 0,
+            level_mask: LevelMask::new(nlev),
+            last_t: vec![f64::NAN; ncol],
             m_dry: vec![0.0; ncol],
             m_q: vec![0.0; ncol],
             m_lq: vec![0.0; ncol],
@@ -334,13 +463,10 @@ impl StreamingBudgetAccumulator {
                     .to_string(),
             ));
         }
+        self.level_mask
+            .validate_disjoint_range(k_start, k_stop, self.nlev)?;
         if phi_chunk.is_none() {
             self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
-        } else if k_start >= k_stop || k_stop > self.nlev {
-            return Err(FullposError::InvalidArgument(format!(
-                "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
-                self.nlev
-            )));
         }
         let chunk_levels = k_stop.checked_sub(k_start).ok_or_else(|| {
             FullposError::InvalidArgument(format!(
@@ -368,6 +494,7 @@ impl StreamingBudgetAccumulator {
                 self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
             }
             self.has_explicit_phi = phi_chunk.is_some();
+            self.level_mask.commit_range(k_start, k_stop);
             self.levels_accumulated = self
                 .levels_accumulated
                 .checked_add(chunk_levels)
@@ -402,6 +529,7 @@ impl StreamingBudgetAccumulator {
             self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
         }
         self.has_explicit_phi = phi_chunk.is_some();
+        self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated = self
             .levels_accumulated
             .checked_add(chunk_levels)
@@ -445,13 +573,10 @@ impl StreamingBudgetAccumulator {
                     .to_string(),
             ));
         }
+        self.level_mask
+            .validate_disjoint_range(k_start, k_stop, self.nlev)?;
         if phi_chunk.is_none() {
             self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
-        } else if k_start >= k_stop || k_stop > self.nlev {
-            return Err(FullposError::InvalidArgument(format!(
-                "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
-                self.nlev
-            )));
         }
         let chunk_levels = k_stop.checked_sub(k_start).ok_or_else(|| {
             FullposError::InvalidArgument(format!(
@@ -499,6 +624,7 @@ impl StreamingBudgetAccumulator {
                 self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
             }
             self.has_explicit_phi = phi_chunk.is_some();
+            self.level_mask.commit_range(k_start, k_stop);
             self.levels_accumulated = self
                 .levels_accumulated
                 .checked_add(chunk_levels)
@@ -545,6 +671,7 @@ impl StreamingBudgetAccumulator {
             self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
         }
         self.has_explicit_phi = phi_chunk.is_some();
+        self.level_mask.commit_range(k_start, k_stop);
         self.levels_accumulated = self
             .levels_accumulated
             .checked_add(chunk_levels)
@@ -661,6 +788,7 @@ impl StreamingBudgetAccumulator {
                 &mut self.f_ku,
                 &mut self.f_kv,
                 hydro.phi_half,
+                &mut self.last_t,
                 &mut self.any_finite,
                 &mut self.nan_hit,
                 stream_tile,
@@ -727,6 +855,7 @@ impl StreamingBudgetAccumulator {
             &mut self.f_ku,
             &mut self.f_kv,
             hydro.phi_half,
+            &mut self.last_t,
             &mut self.any_finite,
             &mut self.nan_hit,
             n_outer,
@@ -762,6 +891,7 @@ impl StreamingBudgetAccumulator {
                             continue;
                         }
                         let mut phi_b = tile.phi_half[lj];
+                        let mut lt = tile.last_t[lj];
                         let ok = step_budget_layer(
                             &mut tile,
                             lj,
@@ -774,6 +904,7 @@ impl StreamingBudgetAccumulator {
                             alph,
                             phi_row.map(|pr| pr[lj].to_f64()),
                             &mut phi_b,
+                            &mut lt,
                             skipna,
                             t_ref_h,
                             thermo,
@@ -781,6 +912,7 @@ impl StreamingBudgetAccumulator {
                         );
                         if phi_row.is_none() {
                             tile.phi_half[lj] = phi_b;
+                            tile.last_t[lj] = lt;
                         }
                         let _ = ok;
                     }
@@ -813,6 +945,7 @@ impl StreamingBudgetAccumulator {
                             (pb - pt, lp, al)
                         };
                         let mut phi_b = tile.phi_half[lj];
+                        let mut lt = tile.last_t[lj];
                         let ok = step_budget_layer(
                             &mut tile,
                             lj,
@@ -825,6 +958,7 @@ impl StreamingBudgetAccumulator {
                             alph,
                             phi_row.map(|pr| pr[lj].to_f64()),
                             &mut phi_b,
+                            &mut lt,
                             skipna,
                             t_ref_h,
                             thermo,
@@ -832,6 +966,7 @@ impl StreamingBudgetAccumulator {
                         );
                         if phi_row.is_none() {
                             tile.phi_half[lj] = phi_b;
+                            tile.last_t[lj] = lt;
                         }
                         let _ = ok;
                     }
@@ -909,6 +1044,7 @@ impl StreamingBudgetAccumulator {
                 &mut self.f_ku,
                 &mut self.f_kv,
                 self.hydrostatic.phi_half_mut(),
+                &mut self.last_t,
                 &mut self.any_finite,
                 &mut self.nan_hit,
                 stream_tile,
@@ -984,6 +1120,7 @@ impl StreamingBudgetAccumulator {
             &mut self.f_ku,
             &mut self.f_kv,
             self.hydrostatic.phi_half_mut(),
+            &mut self.last_t,
             &mut self.any_finite,
             &mut self.nan_hit,
             n_outer,
@@ -1045,6 +1182,7 @@ impl StreamingBudgetAccumulator {
                         eval_gphpre_layer_fast(pt, pb, is_top, pt <= top_pressure, top_pressure)
                     };
                     let mut phi_b = tile.phi_half[lj];
+                    let mut lt = tile.last_t[lj];
                     let ok = step_budget_layer(
                         &mut tile,
                         lj,
@@ -1057,6 +1195,7 @@ impl StreamingBudgetAccumulator {
                         alph,
                         phi_row.map(|pr| pr[lj].to_f64()),
                         &mut phi_b,
+                        &mut lt,
                         skipna,
                         t_ref_h,
                         thermo,
@@ -1064,6 +1203,7 @@ impl StreamingBudgetAccumulator {
                     );
                     if phi_row.is_none() {
                         tile.phi_half[lj] = phi_b;
+                        tile.last_t[lj] = lt;
                     }
                     let _ = ok;
                 }
@@ -1129,7 +1269,9 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
         let moments_bytes = to_u64(NUM_BUDGET_MOMENTS)?
             .saturating_mul(ncol_u64)
             .saturating_mul(to_u64(std::mem::size_of::<f64>())?);
-        let flags_bytes = to_u64(self.any_finite.len().saturating_add(self.nan_hit.len()))?;
+        let flags_bytes = to_u64(self.any_finite.len().saturating_add(self.nan_hit.len()))?
+            .saturating_add(self.level_mask.memory_bytes())
+            .saturating_add(to_u64(self.last_t.len())?.saturating_mul(8));
         let state_bytes = moments_bytes
             .saturating_add(self.hydrostatic.memory_bytes())
             .saturating_add(flags_bytes);
@@ -1175,6 +1317,8 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
         reset_vec_with(&mut self.f_kv, n, 0.0);
         reset_vec_with(&mut self.any_finite, n, 0);
         reset_vec_with(&mut self.nan_hit, n, 0);
+        reset_vec_with(&mut self.last_t, n, f64::NAN);
+        self.level_mask.reset();
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
         self.consumed = false;
@@ -1248,6 +1392,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
         };
         let any_finite = std::mem::take(&mut self.any_finite);
         let nan_hit = std::mem::take(&mut self.nan_hit);
+        drop(std::mem::take(&mut self.last_t));
         scale_budget_moments_in_place(&mut res, &any_finite, &nan_hit, inv_g, self.config.skipna);
         self.hydrostatic.release_working_buffers();
         self.consumed = true;
@@ -1390,12 +1535,23 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
                     .to_string(),
             ));
         }
-        if !self.has_explicit_phi || !other.has_explicit_phi {
+        if !hydro_states_match(&self.hydrostatic, &other.hydrostatic) {
+            return Err(FullposError::InvalidArgument(
+                "cannot merge StreamingBudgetAccumulator with mismatched coordinate mode, ordering, or (ak, bk, ps, phis)"
+                    .to_string(),
+            ));
+        }
+        if other.levels_accumulated == 0 {
+            return Ok(());
+        }
+        let adopting_empty = self.levels_accumulated == 0;
+        if !adopting_empty && (!self.has_explicit_phi || !other.has_explicit_phi) {
             return Err(FullposError::InvalidArgument(
                 "merge across vertical chunks requires explicit geopotential (phi) chunks"
                     .to_string(),
             ));
         }
+        self.level_mask.check_disjoint(&other.level_mask)?;
         let merged_levels = self
             .levels_accumulated
             .checked_add(other.levels_accumulated)
@@ -1405,6 +1561,15 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
                 "merged levels ({merged_levels}) exceed nlev ({})",
                 self.nlev
             )));
+        }
+        if adopting_empty {
+            if other.has_explicit_phi {
+                self.has_explicit_phi = true;
+            } else {
+                self.hydrostatic = other.hydrostatic.clone();
+                self.last_t = other.last_t.clone();
+                self.has_explicit_phi = false;
+            }
         }
         let add_slice = |dst: &mut [f64], src: &[f64]| {
             for (d, &s) in dst.iter_mut().zip(src.iter()) {
@@ -1432,6 +1597,7 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
             self.any_finite[j] |= other.any_finite[j];
             self.nan_hit[j] |= other.nan_hit[j];
         }
+        self.level_mask.merge_from(&other.level_mask);
         self.levels_accumulated = merged_levels;
         Ok(())
     }
@@ -1642,6 +1808,7 @@ fn step_budget_layer<C: ThermoConstSource>(
     alph: f64,
     phi_explicit: Option<f64>,
     phi_b: &mut f64,
+    last_t: &mut f64,
     skipna: bool,
     t_ref_h: f64,
     thermo: C,
@@ -1650,7 +1817,7 @@ fn step_budget_layer<C: ThermoConstSource>(
     let phi_k = match phi_explicit {
         Some(pk) => pk,
         None => {
-            if !dp.is_finite() || dp < 0.0 || !t0.is_finite() || (!skipna && !q0.is_finite()) {
+            if !dp.is_finite() || dp < 0.0 || (!skipna && !q0.is_finite()) {
                 f64::NAN
             } else {
                 let r_moist = if q0.is_finite() {
@@ -1658,10 +1825,7 @@ fn step_budget_layer<C: ThermoConstSource>(
                 } else {
                     thermo.rd()
                 };
-                let rt = r_moist * t0;
-                let pk = *phi_b + alph * rt;
-                *phi_b += rt * lnpr;
-                pk
+                step_hydrostatic_phi_with_last_t(t0, r_moist, lnpr, alph, skipna, phi_b, last_t)
             }
         }
     };
@@ -1731,6 +1895,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
             let t_col = &t_chunk[off..end];
             let phi_col = phi_chunk.map(|s| &s[off..end]);
             let mut phi_b = tile.phi_half[lj];
+            let mut lt = tile.last_t[lj];
 
             let mut step_k = |lk: usize| -> bool {
                 let (dp, lnpr, alph) = layer_geom(j, lk, phi_col.is_none());
@@ -1746,6 +1911,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
                     alph,
                     phi_col.map(|pc| pc[lk].to_f64()),
                     &mut phi_b,
+                    &mut lt,
                     skipna,
                     t_ref_h,
                     thermo,
@@ -1768,6 +1934,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
             }
             if phi_col.is_none() {
                 tile.phi_half[lj] = phi_b;
+                tile.last_t[lj] = lt;
             }
         }
     };
@@ -1798,6 +1965,7 @@ struct BudgetTile<'a> {
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
     phi_half: &'a mut [f64],
+    last_t: &'a mut [f64],
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
 }
@@ -1822,6 +1990,7 @@ fn collect_budget_tiles_1d<'a>(
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
     phi_half: &'a mut [f64],
+    last_t: &'a mut [f64],
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
     tile_w: usize,
@@ -1846,6 +2015,7 @@ fn collect_budget_tiles_1d<'a>(
     let mut it_fku = f_ku.chunks_mut(tile_w);
     let mut it_fkv = f_kv.chunks_mut(tile_w);
     let mut it_phi = phi_half.chunks_mut(tile_w);
+    let mut it_lt = last_t.chunks_mut(tile_w);
     let mut it_any = any_finite.chunks_mut(tile_w);
     let mut it_nan = nan_hit.chunks_mut(tile_w);
 
@@ -1868,6 +2038,7 @@ fn collect_budget_tiles_1d<'a>(
         Some(fku),
         Some(fkv),
         Some(phi),
+        Some(lt),
         Some(any),
         Some(nan),
     ) = (
@@ -1889,6 +2060,7 @@ fn collect_budget_tiles_1d<'a>(
         it_fku.next(),
         it_fkv.next(),
         it_phi.next(),
+        it_lt.next(),
         it_any.next(),
         it_nan.next(),
     ) {
@@ -1911,6 +2083,7 @@ fn collect_budget_tiles_1d<'a>(
             f_ku: fku,
             f_kv: fkv,
             phi_half: phi,
+            last_t: lt,
             any_finite: any,
             nan_hit: nan,
         });
@@ -1938,6 +2111,7 @@ fn collect_budget_tiles_strided<'a>(
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
     phi_half: &'a mut [f64],
+    last_t: &'a mut [f64],
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
     n_outer: usize,
@@ -1968,6 +2142,7 @@ fn collect_budget_tiles_strided<'a>(
     let mut r_fku = f_ku.chunks_exact_mut(n_inner);
     let mut r_fkv = f_kv.chunks_exact_mut(n_inner);
     let mut r_phi = phi_half.chunks_exact_mut(n_inner);
+    let mut r_lt = last_t.chunks_exact_mut(n_inner);
     let mut r_any = any_finite.chunks_exact_mut(n_inner);
     let mut r_nan = nan_hit.chunks_exact_mut(n_inner);
 
@@ -1991,6 +2166,7 @@ fn collect_budget_tiles_strided<'a>(
         Some(fku),
         Some(fkv),
         Some(phi),
+        Some(lt),
         Some(any),
         Some(nan),
     ) = (
@@ -2012,6 +2188,7 @@ fn collect_budget_tiles_strided<'a>(
         r_fku.next(),
         r_fkv.next(),
         r_phi.next(),
+        r_lt.next(),
         r_any.next(),
         r_nan.next(),
     ) {
@@ -2037,6 +2214,7 @@ fn collect_budget_tiles_strided<'a>(
             fku,
             fkv,
             phi,
+            lt,
             any,
             nan,
             eff_tile_w,
@@ -2048,4 +2226,228 @@ fn collect_budget_tiles_strided<'a>(
         o = o.saturating_add(1);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_close_nan(got: &[f64], ref_vals: &[f64], rtol: f64, atol: f64) {
+        assert_eq!(got.len(), ref_vals.len());
+        for (i, (&g, &r)) in got.iter().zip(ref_vals.iter()).enumerate() {
+            if g.is_nan() && r.is_nan() {
+                continue;
+            }
+            let tol = atol + rtol * r.abs();
+            assert!(
+                (g - r).abs() <= tol,
+                "idx {i}: got={g}, ref={r}, diff={}",
+                (g - r).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn test_budget_merge_bitmask_coords_empty_and_skipna_phi_bot() {
+        let ak = [100.0, 20_000.0, 40_000.0, 30_000.0, 15_000.0, 5_000.0, 0.0];
+        let bk = [0.0, 0.05, 0.15, 0.40, 0.65, 0.85, 1.0];
+        let nlev = 6;
+        let ncol = 2;
+        let ps = [100_000.0, 96_000.0];
+        let tc = ThermodynamicConstants::default();
+        let cfg = BudgetConfig {
+            input_itemsize: 8,
+            ..BudgetConfig::default()
+        };
+        let u = [
+            10.0, 12.0, 8.0, 6.0, 4.0, 2.0, -5.0, -3.0, 1.0, 3.0, 5.0, 7.0,
+        ];
+        let v = [2.0, 1.0, -1.0, -2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let q = [
+            1e-4, 5e-4, 2e-3, 5e-3, 9e-3, 1.2e-2, 1e-4, 4e-4, 1.5e-3, 4e-3, 8e-3, 1.1e-2,
+        ];
+        let t = [
+            220.0, 235.0, 250.0, 265.0, 278.0, 288.0, 218.0, 232.0, 248.0, 262.0, 275.0, 285.0,
+        ];
+        let phi = [
+            150_000.0, 110_000.0, 75_000.0, 45_000.0, 22_000.0, 6_000.0, 148_000.0, 108_000.0,
+            73_000.0, 44_000.0, 21_000.0, 5_500.0,
+        ];
+
+        // Monolithic reference with explicit phi
+        let mut mono =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, None, tc, cfg).unwrap();
+        mono.update_hybrid_chunk::<f64, f64>(0, 6, &u, &v, &q, &t, Some(&phi), 2, 1)
+            .unwrap();
+        let ref_m = mono.finalize().unwrap();
+
+        // Split into [0,3) and [3,6) and merge into an empty phi=None accumulator
+        let slice_cols = |arr: &[f64], ks: usize, ke: usize| -> Vec<f64> {
+            let mut out = Vec::new();
+            for j in 0..ncol {
+                out.extend_from_slice(&arr[j * nlev + ks..j * nlev + ke]);
+            }
+            out
+        };
+        let mut a0 = StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, None, tc, cfg).unwrap();
+        a0.update_hybrid_chunk::<f64, f64>(
+            0,
+            3,
+            &slice_cols(&u, 0, 3),
+            &slice_cols(&v, 0, 3),
+            &slice_cols(&q, 0, 3),
+            &slice_cols(&t, 0, 3),
+            Some(&slice_cols(&phi, 0, 3)),
+            2,
+            1,
+        )
+        .unwrap();
+        let mut a1 = StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, None, tc, cfg).unwrap();
+        a1.update_hybrid_chunk::<f64, f64>(
+            3,
+            6,
+            &slice_cols(&u, 3, 6),
+            &slice_cols(&v, 3, 6),
+            &slice_cols(&q, 3, 6),
+            &slice_cols(&t, 3, 6),
+            Some(&slice_cols(&phi, 3, 6)),
+            2,
+            1,
+        )
+        .unwrap();
+
+        let mut merged =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, None, tc, cfg).unwrap();
+        merged.merge(&a0).unwrap();
+        merged.merge(&a1).unwrap();
+        assert!(merged.is_complete());
+        let got_m = merged.finalize().unwrap();
+        assert_close_nan(&got_m.m_dry, &ref_m.m_dry, 1e-11, 1e-12);
+        assert_close_nan(&got_m.m_h, &ref_m.m_h, 1e-11, 1e-12);
+        assert_close_nan(&got_m.f_h_u, &ref_m.f_h_u, 1e-11, 1e-12);
+        assert_close_nan(&got_m.f_ku, &ref_m.f_ku, 1e-11, 1e-12);
+
+        // Reject overlapping/duplicate chunks (both direct update and merge)
+        let mut dup = StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, None, tc, cfg).unwrap();
+        dup.update_hybrid_chunk::<f64, f64>(
+            3,
+            6,
+            &slice_cols(&u, 3, 6),
+            &slice_cols(&v, 3, 6),
+            &slice_cols(&q, 3, 6),
+            &slice_cols(&t, 3, 6),
+            Some(&slice_cols(&phi, 3, 6)),
+            2,
+            1,
+        )
+        .unwrap();
+        assert!(dup
+            .update_hybrid_chunk::<f64, f64>(
+                3,
+                6,
+                &slice_cols(&u, 3, 6),
+                &slice_cols(&v, 3, 6),
+                &slice_cols(&q, 3, 6),
+                &slice_cols(&t, 3, 6),
+                Some(&slice_cols(&phi, 3, 6)),
+                2,
+                1,
+            )
+            .is_err());
+        assert!(dup.merge(&a1).is_err());
+
+        // Reject hybrid vs pressure, mismatched ps, and reversed order
+        let p_acc =
+            StreamingBudgetAccumulator::new_pressure(ncol, nlev, false, None, tc, cfg).unwrap();
+        assert!(merged.merge(&p_acc).is_err());
+
+        let ps_other = [99_000.0, 96_000.0];
+        let mut a1_ps =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps_other, None, tc, cfg).unwrap();
+        a1_ps
+            .update_hybrid_chunk::<f64, f64>(
+                3,
+                6,
+                &slice_cols(&u, 3, 6),
+                &slice_cols(&v, 3, 6),
+                &slice_cols(&q, 3, 6),
+                &slice_cols(&t, 3, 6),
+                Some(&slice_cols(&phi, 3, 6)),
+                2,
+                1,
+            )
+            .unwrap();
+        assert!(a0.merge(&a1_ps).is_err());
+
+        let ak_rev: Vec<f64> = ak.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk.iter().copied().rev().collect();
+        let a1_rev =
+            StreamingBudgetAccumulator::new_hybrid(&ak_rev, &bk_rev, &ps, None, tc, cfg).unwrap();
+        assert!(a0.merge(&a1_rev).is_err());
+
+        // phi=None, skipna=True with T[k]=NaN advances phi_bot across skipped layer
+        let cfg_skip = BudgetConfig {
+            skipna: true,
+            input_itemsize: 8,
+            ..BudgetConfig::default()
+        };
+        let t_iso = [270.0_f64; 12];
+        let mut t_iso_nan = t_iso;
+        t_iso_nan[3] = f64::NAN;
+        let q_iso = [0.004_f64; 12];
+
+        // Compute exact hydrostatic phi for isothermal t_iso
+        let mut phi_iso = [0.0_f64; 12];
+        let custom = tc.into_effective_custom().unwrap();
+        for j in 0..ncol {
+            let mut pb = 0.0_f64;
+            for k in (0..nlev).rev() {
+                let pt = ak[k] + bk[k] * ps[j];
+                let pbot = ak[k + 1] + bk[k + 1] * ps[j];
+                let (lnpr, alph) =
+                    eval_gphpre_layer_fast(pt, pbot, k == 0, false, custom.top_pressure());
+                let rt = custom.r_moist(q_iso[j * nlev + k]) * t_iso[j * nlev + k];
+                phi_iso[j * nlev + k] = pb + alph * rt;
+                pb += rt * lnpr;
+            }
+        }
+        let mut exp_acc =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, None, tc, cfg_skip).unwrap();
+        exp_acc
+            .update_hybrid_chunk::<f64, f64>(0, 6, &u, &v, &q_iso, &t_iso_nan, Some(&phi_iso), 2, 1)
+            .unwrap();
+        let ref_skip = exp_acc.finalize().unwrap();
+
+        let mut hydro_acc =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, None, tc, cfg_skip).unwrap();
+        hydro_acc
+            .update_hybrid_chunk::<f64, f64>(
+                3,
+                6,
+                &slice_cols(&u, 3, 6),
+                &slice_cols(&v, 3, 6),
+                &slice_cols(&q_iso, 3, 6),
+                &slice_cols(&t_iso_nan, 3, 6),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        hydro_acc
+            .update_hybrid_chunk::<f64, f64>(
+                0,
+                3,
+                &slice_cols(&u, 0, 3),
+                &slice_cols(&v, 0, 3),
+                &slice_cols(&q_iso, 0, 3),
+                &slice_cols(&t_iso_nan, 0, 3),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        let got_skip = hydro_acc.finalize().unwrap();
+        assert_close_nan(&got_skip.m_h, &ref_skip.m_h, 1e-12, 1e-12);
+        assert_close_nan(&got_skip.f_h_u, &ref_skip.f_h_u, 1e-12, 1e-12);
+    }
 }

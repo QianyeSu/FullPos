@@ -1096,13 +1096,7 @@ def diagnose_msl(
         orog = _align_orography_field(ps, orography_geopotential, hybrid_dim=None)
         t_star = _align_orography_field(ps, temperature, hybrid_dim=None)
 
-    if chunks is not None:
-        unknown = set(chunks) - set(ps.dims)
-        if unknown:
-            raise ValueError(f"chunks contains dimensions not present in surface_pressure: {sorted(unknown)}")
-        for size in chunks.values():
-            if int(size) <= 0:
-                raise ValueError("chunk sizes must be positive")
+    chunks = resolve_leading_chunks_arg(chunks, ps.dims, label="surface_pressure")
 
     use_f32 = (
         ps.dtype == np.float32

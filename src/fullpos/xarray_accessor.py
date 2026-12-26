@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from importlib import import_module
 import inspect
 import math
+import numbers
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from . import _xarray_compat
@@ -576,11 +577,23 @@ def _resolve_stream_common_args(
         eff_vdim = detect_fn(obj, None)
     eff_chunks: Any = chunks
     if chunk_levels is not None:
-        step = max(1, int(chunk_levels))
+        if (
+            isinstance(chunk_levels, bool)
+            or not isinstance(chunk_levels, numbers.Integral)
+            or int(chunk_levels) <= 0
+        ):
+            raise ValueError(f"chunk_levels must be a positive integer, got {chunk_levels!r}")
+        step = int(chunk_levels)
         if eff_chunks is None:
             eff_chunks = {eff_vdim: step}
         elif isinstance(eff_chunks, Mapping):
             eff_chunks = {**dict(eff_chunks), eff_vdim: step}
+        else:
+            resolve_leading_chunks_arg = _get_fn(
+                "._vertical._stream_dispatch", "resolve_leading_chunks_arg"
+            )
+            lead = resolve_leading_chunks_arg(eff_chunks, obj.dims, vdim=eff_vdim, label="input") or {}
+            eff_chunks = {**lead, eff_vdim: step}
     return eff_constants, eff_hybrid, eff_vdim, eff_chunks
 
 
@@ -2806,7 +2819,11 @@ class FullposDatasetAccessor(
                 ps_arg = col_mod._flatten_surface(ps_sel) if ps_sel is not None else None
                 p_blk_base = None if p_1d else col_mod._slice_aligned(p_obj, selection)
                 if coord_mode == "hybrid":
-                    stream_dir, is_rev = ("bottom_up", False)
+                    hybrid_stream_direction = _get_fn(
+                        "._vertical._level_order", "hybrid_stream_direction"
+                    )
+                    stream_dir = hybrid_stream_direction(ak_r, bk_r, ps_arg)
+                    is_rev = stream_dir == "top_down"
                     acc = BudCls.hybrid(
                         ak_r,
                         bk_r,

@@ -4482,6 +4482,13 @@ pub fn repack_contiguous_tiles(
             "itemsize must be positive".to_string(),
         ));
     }
+    for (ax, &t) in tile_shape.iter().enumerate() {
+        if t == 0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "tile_shape[{ax}] must be positive, got 0"
+            )));
+        }
+    }
     let ndim = block_shape.len();
     let expected_elems: usize = block_shape
         .iter()
@@ -4502,7 +4509,7 @@ pub fn repack_contiguous_tiles(
 
     let mut tile_ranges: Vec<Vec<(usize, usize)>> = Vec::with_capacity(ndim);
     for (&b, &t) in block_shape.iter().zip(tile_shape.iter()) {
-        let step = t.max(1);
+        let step = t;
         let mut ranges = Vec::new();
         let mut start = 0usize;
         while start < b {
@@ -4839,6 +4846,10 @@ VmRSS:\t  262144 kB
         let (chunks, _) = last.1.as_chunks::<4>();
         let vals: Vec<u32> = chunks.iter().map(|&c| u32::from_ne_bytes(c)).collect();
         assert_eq!(vals, vec![22, 23]);
+
+        // Zero tile_shape entries must error rather than clamping to 1.
+        assert!(repack_contiguous_tiles(&src, &[2, 3, 4], &[0, 2, 2], 4).is_err());
+        assert!(repack_contiguous_tiles(&[], &[0, 4], &[0, 2], 4).is_err());
     }
 
     #[test]
