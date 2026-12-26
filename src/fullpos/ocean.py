@@ -755,6 +755,38 @@ def _ocean_potential_density(
     return out.reshape(orig_shape) if collapsed else out
 
 
+def _prenormalize_sigma_and_cs(
+    s_np: np.ndarray,
+    cs_np: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Pre-normalize ``s_levels`` (and ``cs``) to ``[-1, 0]`` before slabbing along ``axis=0``."""
+    s_f64 = np.asarray(s_np, dtype=np.float64)
+    if s_f64.ndim != 1 or s_f64.size == 0 or not np.all(np.isfinite(s_f64)):
+        return s_np, cs_np
+    min_s = float(np.min(s_f64))
+    max_s = float(np.max(s_f64))
+    unit_down = min_s >= -1.0e-12 and max_s <= 1.0 + 1.0e-12 and max_s > 0.0
+    unit_up = min_s >= -1.0 - 1.0e-12 and max_s <= 1.0e-12
+    if not unit_down and not unit_up:
+        return s_np, cs_np
+    if unit_down:
+        if cs_np is not None:
+            cs_f64 = np.asarray(cs_np, dtype=np.float64)
+            if cs_f64.ndim != 1 or cs_f64.size != s_f64.size or not np.all(np.isfinite(cs_f64)):
+                return s_np, cs_np
+            cs_norm: np.ndarray | None = -np.abs(np.asarray(cs_np))
+        else:
+            cs_norm = None
+        s_norm = -np.asarray(s_np)
+        if np.any(s_norm > 0.0):
+            s_norm = np.where(s_norm > 0.0, s_norm.dtype.type(0.0), s_norm)
+        return s_norm, cs_norm
+    if max_s > 0.0:
+        s_arr = np.asarray(s_np)
+        return np.where(s_arr > 0.0, s_arr.dtype.type(0.0), s_arr), cs_np
+    return s_np, cs_np
+
+
 def _ocean_sigma_to_depth(
     s_np: np.ndarray,
     b_np: np.ndarray,
@@ -768,10 +800,13 @@ def _ocean_sigma_to_depth(
     chunk_size: int | Literal["auto"] | None,
     num_threads: int | None,
 ) -> np.ndarray:
-    horiz_shape = z_np.shape if (z_np is not None and z_np.ndim > b_np.ndim) else b_np.shape
+    if z_np is not None and b_np.shape != z_np.shape:
+        b_np, z_np = np.broadcast_arrays(b_np, z_np)
+    s_work, cs_work = _prenormalize_sigma_and_cs(s_np, cs_np)
+    horiz_shape = b_np.shape
     out_ndim = len(horiz_shape) + 1
     ax = axis % out_ndim
-    nlev = int(s_np.size)
+    nlev = int(s_work.size)
     out_shape = tuple(horiz_shape[:ax]) + (nlev,) + tuple(horiz_shape[ax:])
     out_dtype = np.dtype(
         np.float32
@@ -790,10 +825,10 @@ def _ocean_sigma_to_depth(
         if 0 in out_shape or (start == 0 and stop == out_shape[slab_axis]):
             return np.asarray(
                 native.ocean_sigma_to_depth(
-                    s_np,
+                    s_work,
                     b_np,
                     z_np,
-                    cs_np,
+                    cs_work,
                     float(hc),
                     int(vtransform),
                     bool(pos_down),
@@ -803,10 +838,10 @@ def _ocean_sigma_to_depth(
         if slice_sigma:
             return np.asarray(
                 native.ocean_sigma_to_depth(
-                    s_np[start:stop],
+                    s_work[start:stop],
                     b_np,
                     z_np,
-                    None if cs_np is None else cs_np[start:stop],
+                    None if cs_work is None else cs_work[start:stop],
                     float(hc),
                     int(vtransform),
                     bool(pos_down),
@@ -821,10 +856,10 @@ def _ocean_sigma_to_depth(
         )
         return np.asarray(
             native.ocean_sigma_to_depth(
-                s_np,
+                s_work,
                 b_sl,
                 z_sl,
-                cs_np,
+                cs_work,
                 float(hc),
                 int(vtransform),
                 bool(pos_down),
@@ -1183,6 +1218,8 @@ def ocean_sigma_to_depth(
     else:
         b_np = np.asarray(bathy_in.values if is_dataarray(bathy_in) else bathy_in)
         z_np = None if ssh_in is None else np.asarray(ssh_in.values if is_dataarray(ssh_in) else ssh_in)
+        if z_np is not None and b_np.shape != z_np.shape:
+            b_np, z_np = np.broadcast_arrays(b_np, z_np)
 
         out = _ocean_sigma_to_depth(
             s_np,
@@ -1317,12 +1354,15 @@ def _interpolate_core(
                     )
                 # If caller passed cell-center s_levels instead of nout+1 s_edges, construct edges.
                 if dst_edges_arr is None and s_arg.ndim == 1 and s_arg.size >= 2:
-                    s_edges = _edges_from_centers(s_arg, axis=0, positive_down=(float(np.max(s_arg)) > 0.0))
-                    # Clamp sigma endpoints cleanly to [-1, 0] or [0, 1]
-                    if float(np.max(s_arg)) > 0.0:
-                        s_edges = np.clip(s_edges, 0.0, 1.0)
-                    else:
-                        s_edges = np.clip(s_edges, -1.0, 0.0)
+                    def _sigma_edges_and_clip(arr: np.ndarray) -> np.ndarray:
+                        pos_down = float(np.min(arr)) >= -1.0e-12 and float(np.max(arr)) > 0.0
+                        edges = _edges_from_centers(arr, axis=0, positive_down=pos_down)
+                        lo, hi = (0.0, 1.0) if pos_down else (-1.0, 0.0)
+                        return np.clip(edges, edges.dtype.type(lo), edges.dtype.type(hi))
+
+                    s_edges = _sigma_edges_and_clip(s_arg)
+                    if cs_arr is not None and cs_arr.ndim == 1 and cs_arr.size == s_arg.size:
+                        cs_arr = _sigma_edges_and_clip(cs_arr)
                     s_arg = s_edges
                 return native.ocean_vertical_interp_sigma(
                     values_arr,
@@ -1515,10 +1555,48 @@ def _infer_positive_down_arr(arr: np.ndarray) -> bool:
     step = max(1, flat.size // 2048)
     sample = flat[::step]
     finite = sample[np.isfinite(sample)]
+    if finite.size == 0 and step > 1:
+        finite = flat[np.isfinite(flat)]
     if finite.size == 0:
         return True
     min_v = float(finite.min())
     max_v = float(finite.max())
+    return not (min_v < -1.0 and abs(max_v) < abs(min_v))
+
+
+def _infer_positive_down_lazy(c_arr: Any, lazy_mod: Any) -> bool:
+    """Infer ``positive_down`` across all finite ocean values of a lazy coordinate array."""
+    if c_arr.ndim <= 1 or c_arr.size <= 65536:
+        return _infer_positive_down_arr(np.asarray(c_arr.compute()))
+
+    def _blk_minmax(blk: np.ndarray) -> np.ndarray:
+        arr = np.asarray(blk, dtype=np.float64).ravel()
+        step = max(1, arr.size // 2048)
+        sample = arr[::step]
+        finite = sample[np.isfinite(sample)]
+        if finite.size == 0 and step > 1:
+            finite = arr[np.isfinite(arr)]
+        out_shape = (1,) * blk.ndim + (2,)
+        if finite.size == 0:
+            return np.array([math.inf, -math.inf], dtype=np.float64).reshape(out_shape)
+        return np.array([float(finite.min()), float(finite.max())], dtype=np.float64).reshape(out_shape)
+
+    out_chunks = tuple((1,) * len(c) for c in c_arr.chunks) + ((2,),)
+    pairs = lazy_mod.map_blocks(
+        _blk_minmax,
+        c_arr,
+        chunks=out_chunks,
+        new_axis=c_arr.ndim,
+        dtype=np.float64,
+    ).compute()
+    mins = pairs[..., 0]
+    maxs = pairs[..., 1]
+    finite_mins = mins[np.isfinite(mins)]
+    finite_maxs = maxs[np.isfinite(maxs)]
+    if finite_mins.size == 0 or finite_maxs.size == 0:
+        return True
+    min_v = float(finite_mins.min())
+    max_v = float(finite_maxs.max())
     return not (min_v < -1.0 and abs(max_v) < abs(min_v))
 
 
@@ -2433,11 +2511,7 @@ def _stream_ocean_lazy_vertical(
             c_arr = coord_entry[0]
             if not is_dask_array(c_arr):
                 return _infer_positive_down_arr(np.asarray(c_arr))
-            # Sample only one vertical column to infer sign without touching the full cube.
-            v_ax_c = coord_entry[1].index(vdim) if (vdim and vdim in coord_entry[1]) else 0
-            sl = tuple(slice(None) if i == v_ax_c else 0 for i in range(c_arr.ndim))
-            first_blk = np.asarray(c_arr[sl].compute())
-            return _infer_positive_down_arr(first_blk)
+            return _infer_positive_down_lazy(c_arr, dask_da)
         return True
 
     eff_pos_down = _infer_pos()
@@ -2662,7 +2736,7 @@ def _stream_ocean_lazy_vertical(
                 if np_arr.ndim == 1 and (not any(d != vdim for d in np_dims) or np_dims[0] not in base_dims):
                     return np.asarray(np_arr[ks : ke + extra])
                 loc = full_loc_prefix + ((ks, ke + extra),) + full_loc_suffix
-                sl_np = _slice_aux_for_block(np_arr, np_dims, base_dims, loc, vdim)
+                sl_np = _slice_aux_for_block(np_arr, np_dims, base_dims, loc, None)
                 return _align_sliced_to_dims(sl_np, np_dims, base_dims)
             return None
 
