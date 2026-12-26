@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -50,6 +50,7 @@ from ._stream_dispatch import (
     leading_chunk_selections as _leading_chunk_selections,
     parse_chunks_arg,
     pressure_coord_in_pa as _pressure_coord_in_pa,
+    resolve_leading_chunks_arg,
     resolve_vertical_dataset_selection,
     slice_aligned as _slice_aligned,
     view_da_strided_3d as _view_da_strided_3d,
@@ -909,6 +910,27 @@ def _exceeds_active_mem_budget(
     return working_bytes > threshold
 
 
+def _merge_explicit_lead_chunks(
+    da: Any,
+    *,
+    vdim: str | None,
+    raw_chunks: Any,
+    lead_chunks: dict[str, int] | None,
+    exclude_dims: Sequence[str] = (),
+    label: str = "input",
+) -> dict[str, int] | None:
+    """Promote an integer ``chunks`` argument to a leading-dim chunk map when not vertically streaming."""
+    if lead_chunks is not None or not isinstance(raw_chunks, int) or isinstance(raw_chunks, bool):
+        return lead_chunks
+    return resolve_leading_chunks_arg(
+        raw_chunks,
+        da.dims,
+        vdim=vdim,
+        exclude_dims=exclude_dims,
+        label=label,
+    )
+
+
 def _auto_lead_chunks_for_budget(
     da: Any,
     *,
@@ -918,13 +940,22 @@ def _auto_lead_chunks_for_budget(
     name: str = "vertical_op",
     explicit_chunks: dict[str, int] | None = None,
     exclude_dims: tuple[str, ...] = (),
+    raw_chunks: Any = None,
 ) -> dict[str, int] | None:
     """Choose leading-dimension chunks under tight ``max_mem`` or lazy Dask leading chunks."""
     excl = set(exclude_dims)
     leading_dims = [str(d) for d in da.dims if str(d) != vdim and str(d) not in excl]
     if not leading_dims:
         return explicit_chunks
-    merged: dict[str, int] = dict(explicit_chunks) if explicit_chunks else {}
+    eff_explicit = _merge_explicit_lead_chunks(
+        da,
+        vdim=vdim,
+        raw_chunks=raw_chunks,
+        lead_chunks=explicit_chunks,
+        exclude_dims=exclude_dims,
+        label=name,
+    )
+    merged: dict[str, int] = dict(eff_explicit) if eff_explicit else {}
     dask_lc = _lazy_lead_chunks(da, vdim=vdim, exclude_dims=exclude_dims)
     if dask_lc:
         for k, v in dask_lc.items():
@@ -1010,6 +1041,7 @@ def _resolve_vertical_streaming_plan(
     auto_stream: bool | None,
     n_3d_fields: int = 1,
     include_output_3d: bool = False,
+    exclude_dims: Sequence[str] = (),
     name: str = "column_integral",
 ) -> tuple[bool, int | None, dict[str, int] | None, int | None]:
     """Decide whether to stream ``da`` level-by-level via a vertical accumulator."""
@@ -1031,6 +1063,14 @@ def _resolve_vertical_streaming_plan(
             storage_chunk_levels = max(1, int(v_chunks[0]))
 
     if auto_stream is False:
+        lead_chunks = _merge_explicit_lead_chunks(
+            da,
+            vdim=vdim,
+            raw_chunks=chunks,
+            lead_chunks=lead_chunks,
+            exclude_dims=exclude_dims,
+            label=name,
+        )
         return False, None, lead_chunks, storage_chunk_levels
     if auto_stream is True:
         return True, v_chunk_explicit, lead_chunks, storage_chunk_levels
@@ -1046,6 +1086,15 @@ def _resolve_vertical_streaming_plan(
             include_output_3d=include_output_3d,
             name=name,
             storage_chunk_levels=storage_chunk_levels,
+        )
+    if not should:
+        lead_chunks = _merge_explicit_lead_chunks(
+            da,
+            vdim=vdim,
+            raw_chunks=chunks,
+            lead_chunks=lead_chunks,
+            exclude_dims=exclude_dims,
+            label=name,
         )
     return should, v_chunk_explicit, lead_chunks, storage_chunk_levels
 
@@ -1218,6 +1267,7 @@ def _run_column_integral_da_values(
             vdim=vertical_dim,
             name="column_integral",
             explicit_chunks=lead_chunks,
+            raw_chunks=chunks,
         )
     selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1
@@ -2225,6 +2275,7 @@ def diagnose_ivt(
                     n_3d_fields=3,
                     name="diagnose_ivt",
                     explicit_chunks=lead_chunks,
+                    raw_chunks=chunks,
                 )
             selections = list(_leading_chunk_selections(q_da, vertical_dim=vdim, chunks=lead_chunks))
             single_chunk = len(selections) == 1
@@ -2577,6 +2628,7 @@ def diagnose_column_energy(
                     n_3d_fields=n_3d,
                     name="diagnose_column_energy",
                     explicit_chunks=lead_chunks,
+                    raw_chunks=chunks,
                 )
             selections = list(_leading_chunk_selections(t_da, vertical_dim=vdim, chunks=lead_chunks))
             single_chunk = len(selections) == 1

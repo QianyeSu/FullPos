@@ -175,14 +175,25 @@ def test_adaptive_chunker_and_iter_ranges_apply_and_restore_scoped_threads(
         lambda cur, *a, **kw: {"next_chunk_levels": cur, "action": "hold", "rss_delta_bytes": 0, "effective_budget_bytes": 10**9},
     )
 
+    # When no outer thread scope is active, plan.rayon_threads_per_worker is applied and restored
+    it_unscoped = col_mod._iter_adaptive_vertical_ranges(fake_acc, nlev=6)
+    first_unscoped = next(it_unscoped)
+    assert first_unscoped == (0, 2)
+    assert active_num_threads() == 5
+    assert rust_threads[0] == 5
+    it_unscoped.close()
+    assert active_num_threads() is None
+    assert rust_threads[0] is None
+
+    # Active outer resource_budget / scoped_threads must NOT be overridden
     with resource_budget(threads_per_worker=2):
         assert active_num_threads() == 2
         assert rust_threads[0] == 2
         it = col_mod._iter_adaptive_vertical_ranges(fake_acc, nlev=6)
         first = next(it)
         assert first == (0, 2)
-        assert active_num_threads() == 5
-        assert rust_threads[0] == 5
+        assert active_num_threads() == 2
+        assert rust_threads[0] == 2
         it.close()
         assert active_num_threads() == 2
         assert rust_threads[0] == 2

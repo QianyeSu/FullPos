@@ -289,6 +289,34 @@ def coerce_planner_policy(
     )
 
 
+def _validate_max_mem_spec(raw_max_mem: Any) -> None:
+    """Validate a ``max_mem`` specification without probing host memory."""
+    if raw_max_mem is None:
+        return
+    if isinstance(raw_max_mem, bool):
+        raise ValueError(
+            f"max_mem must be 'auto', positive bytes, fraction, or size string, got {raw_max_mem!r}"
+        )
+    if isinstance(raw_max_mem, str):
+        trimmed = raw_max_mem.strip()
+        if not trimmed:
+            raise ValueError("max_mem string must not be empty")
+        if trimmed.lower() == "auto":
+            return
+        parse_memory_size_bytes(trimmed, name="max_mem")
+        return
+    if isinstance(raw_max_mem, numbers.Integral):
+        if int(raw_max_mem) <= 0:
+            raise ValueError(f"max_mem must be positive, got {raw_max_mem!r}")
+        return
+    if isinstance(raw_max_mem, numbers.Real):
+        fval = float(raw_max_mem)
+        if not math.isfinite(fval) or fval <= 0.0:
+            raise ValueError(f"max_mem must be finite and positive, got {raw_max_mem!r}")
+        return
+    raise TypeError(f"unsupported max_mem type: {type(raw_max_mem).__name__}")
+
+
 @dataclass(frozen=True, slots=True)
 class ResourceBudget:
     """Resolved scoped overrides active inside ``with fullpos.resource_budget(...):``."""
@@ -312,36 +340,24 @@ class ResourceBudget:
     slab_max_levels: int | None = None
 
     def __post_init__(self) -> None:
-        if self.slab_min_chunk_bytes is not None:
-            object.__setattr__(
-                self,
-                "slab_min_chunk_bytes",
-                _parse_slab_bytes(self.slab_min_chunk_bytes, "ResourceBudget.slab_min_chunk_bytes"),
-            )
-        if self.slab_target_bytes is not None:
-            object.__setattr__(
-                self,
-                "slab_target_bytes",
-                _parse_slab_bytes(self.slab_target_bytes, "ResourceBudget.slab_target_bytes"),
-            )
-        if self.slab_budget_fraction is not None:
-            object.__setattr__(
-                self,
-                "slab_budget_fraction",
-                _parse_slab_ratio(self.slab_budget_fraction, "ResourceBudget.slab_budget_fraction"),
-            )
-        if self.slab_min_levels is not None:
-            object.__setattr__(
-                self,
-                "slab_min_levels",
-                _parse_positive_int(self.slab_min_levels, "ResourceBudget.slab_min_levels"),
-            )
-        if self.slab_max_levels is not None:
-            object.__setattr__(
-                self,
-                "slab_max_levels",
-                _parse_positive_int(self.slab_max_levels, "ResourceBudget.slab_max_levels"),
-            )
+        _validate_max_mem_spec(self.max_mem)
+        for attr, parser, label in (
+            ("num_workers", _parse_positive_int, "num_workers"),
+            ("threads_per_worker", _parse_positive_threads, "num_threads"),
+            ("shared_mmap_bytes", _validate_non_negative_int, "shared_mmap_bytes"),
+            ("extra_private_bytes", _validate_non_negative_int, "extra_private_bytes"),
+            ("storage_chunk_levels", _parse_positive_int, "storage_chunk_levels"),
+            ("prefetch_buffers", _parse_positive_int, "prefetch_buffers"),
+            ("vertical_chunk_levels", _parse_positive_int, "vertical_chunk_levels"),
+            ("slab_min_chunk_bytes", _parse_slab_bytes, "ResourceBudget.slab_min_chunk_bytes"),
+            ("slab_target_bytes", _parse_slab_bytes, "ResourceBudget.slab_target_bytes"),
+            ("slab_budget_fraction", _parse_slab_ratio, "ResourceBudget.slab_budget_fraction"),
+            ("slab_min_levels", _parse_positive_int, "ResourceBudget.slab_min_levels"),
+            ("slab_max_levels", _parse_positive_int, "ResourceBudget.slab_max_levels"),
+        ):
+            val = getattr(self, attr)
+            if val is not None:
+                object.__setattr__(self, attr, parser(val, label))
         if (
             self.slab_min_levels is not None
             and self.slab_max_levels is not None
@@ -440,22 +456,21 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
     budget_bytes_val = getter("budget_bytes")
     nw_val = getter("num_workers")
     if max_mem_val is not None:
+        _validate_max_mem_spec(max_mem_val)
         out["max_mem"] = max_mem_val
     elif est_rss_val is not None:
-        out["max_mem"] = int(est_rss_val)
+        out["max_mem"] = _parse_positive_int(est_rss_val, "estimated_total_rss_bytes")
     elif budget_bytes_val is not None:
-        nw = int(nw_val or 1)
-        out["max_mem"] = int(budget_bytes_val) * max(1, nw)
+        nw = _parse_positive_int(nw_val, "num_workers") if nw_val is not None else 1
+        out["max_mem"] = _parse_positive_int(budget_bytes_val, "budget_bytes") * nw
     if nw_val is not None:
-        out["num_workers"] = int(nw_val)
+        out["num_workers"] = _parse_positive_int(nw_val, "num_workers")
     for tkey in ("num_threads", "threads_per_worker", "max_threads", "rayon_threads_per_worker"):
         tval = getter(tkey)
         if tval is not None:
-            out["threads_per_worker"] = int(tval)
+            out["threads_per_worker"] = _parse_positive_threads(tval, tkey)
             break
     for key in (
-        "shared_mmap_bytes",
-        "extra_private_bytes",
         "storage_chunk_levels",
         "prefetch_buffers",
         "vertical_chunk_levels",
@@ -464,7 +479,11 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
     ):
         val = getter(key)
         if val is not None:
-            out[key] = int(val)
+            out[key] = _parse_positive_int(val, key)
+    for key in ("shared_mmap_bytes", "extra_private_bytes"):
+        val = getter(key)
+        if val is not None:
+            out[key] = _validate_non_negative_int(val, key)
     for bkey_mem in ("slab_min_chunk_bytes", "slab_target_bytes"):
         mval = getter(bkey_mem)
         if mval is not None:
@@ -529,17 +548,38 @@ class resource_budget:
         eff_threads = (
             _parse_positive_threads(raw_threads, "num_threads") if raw_threads is not None else None
         )
+        _validate_max_mem_spec(max_mem)
         explicit: dict[str, Any] = {
             "max_mem": max_mem,
-            "num_workers": int(num_workers) if num_workers is not None else None,
+            "num_workers": _parse_positive_int(num_workers, "num_workers") if num_workers is not None else None,
             "threads_per_worker": eff_threads,
-            "shared_mmap_bytes": int(shared_mmap_bytes) if shared_mmap_bytes is not None else None,
-            "extra_private_bytes": int(extra_private_bytes) if extra_private_bytes is not None else None,
+            "shared_mmap_bytes": (
+                _validate_non_negative_int(shared_mmap_bytes, "shared_mmap_bytes")
+                if shared_mmap_bytes is not None
+                else None
+            ),
+            "extra_private_bytes": (
+                _validate_non_negative_int(extra_private_bytes, "extra_private_bytes")
+                if extra_private_bytes is not None
+                else None
+            ),
             "clamp_low_ram": bool(clamp_low_ram) if clamp_low_ram is not None else None,
             "prefer_physical_cores": bool(prefer_physical_cores) if prefer_physical_cores is not None else None,
-            "storage_chunk_levels": int(storage_chunk_levels) if storage_chunk_levels is not None else None,
-            "prefetch_buffers": int(prefetch_buffers) if prefetch_buffers is not None else None,
-            "vertical_chunk_levels": int(vertical_chunk_levels) if vertical_chunk_levels is not None else None,
+            "storage_chunk_levels": (
+                _parse_positive_int(storage_chunk_levels, "storage_chunk_levels")
+                if storage_chunk_levels is not None
+                else None
+            ),
+            "prefetch_buffers": (
+                _parse_positive_int(prefetch_buffers, "prefetch_buffers")
+                if prefetch_buffers is not None
+                else None
+            ),
+            "vertical_chunk_levels": (
+                _parse_positive_int(vertical_chunk_levels, "vertical_chunk_levels")
+                if vertical_chunk_levels is not None
+                else None
+            ),
             "cooperative_ledger": cooperative_ledger,
             "policy": coerce_planner_policy(policy) if policy is not None else None,
             "slab_min_chunk_bytes": (

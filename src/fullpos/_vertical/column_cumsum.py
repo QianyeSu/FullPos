@@ -206,7 +206,7 @@ def _run_column_cumsum_da_values(
     can_stream = should_stream and (coord_mode == "hybrid" or p_1d)
     if should_stream and not can_stream and lead_chunks is None:
         lead_chunks = _auto_lead_chunks_for_budget(
-            da, vdim=vertical_dim, n_3d_fields=1, include_output_3d=True
+            da, vdim=vertical_dim, n_3d_fields=1, include_output_3d=True, raw_chunks=chunks
         )
     selections = list(leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1

@@ -2291,7 +2291,7 @@ class AdaptiveVerticalChunker:
     def __iter__(self) -> Iterator[tuple[int, int]]:
         ctx = (
             scoped_threads(self.rayon_threads_per_worker)
-            if self.rayon_threads_per_worker is not None
+            if active_num_threads() is None and self.rayon_threads_per_worker is not None
             else nullcontext()
         )
         with ctx:

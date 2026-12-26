@@ -714,12 +714,14 @@ def _mass_streamfunction_impl(
 
         should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
             _resolve_vertical_streaming_plan(
-                da,
+                da_ord,
                 vdim=vdim,
                 chunks=chunks,
                 auto_stream=auto_stream,
                 n_3d_fields=1,
                 include_output_3d=False,
+                exclude_dims=hdims,
+                name="mass_streamfunction",
             )
         )
 
