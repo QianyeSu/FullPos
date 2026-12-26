@@ -26,6 +26,7 @@ use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
     should_parallelize, validate_batch_and_mask, HaloHorizontalPlan, HaloPlanKernel,
     RegularHorizontalPlan, RegularPlanKernel, RingLonTable, SeparableLatRow, SeparableRowKind,
+    INVALID_HALO_IDX,
 };
 use crate::suhow::{
     clamp_nan_preserving, update_bounds_nan_preserving, InterpolationMethod, MonotonicMode,
@@ -55,6 +56,9 @@ pub struct CsrWeights {
 /// and skip exact `0.0` weights, appending into `(out_col, out_w)`.
 #[inline]
 fn push_dedup_nonzero_row(entries: &[(u32, f64)], out_col: &mut Vec<u32>, out_w: &mut Vec<f64>) {
+    if entries.iter().any(|&(_, w)| !w.is_finite()) {
+        return;
+    }
     let row_start = out_col.len();
     for &(col, w) in entries {
         if w == 0.0 {
@@ -165,6 +169,7 @@ impl RegularHorizontalPlan {
                 rows,
                 ring_tables,
                 polar_lon_tables,
+                ..
             } => {
                 let est_per_pt = if self.method == InterpolationMethod::Quadratic12 {
                     12
@@ -183,8 +188,10 @@ impl RegularHorizontalPlan {
                         } => {
                             let cols = &polar_lon_tables[*polar_lon_table_idx as usize][..*n_tlon];
                             for &c in cols {
-                                col_idx.push((*src_off + c as usize) as u32);
-                                weights.push(1.0);
+                                if c != INVALID_HALO_IDX {
+                                    col_idx.push((*src_off + c as usize) as u32);
+                                    weights.push(1.0);
+                                }
                                 row_ptr.push(col_idx.len() as u64);
                             }
                         }
@@ -267,10 +274,12 @@ impl RegularHorizontalPlan {
                 let mut weights = Vec::with_capacity(n_tgt * 12);
                 let mut pairs = [(0_u32, 0.0_f64); 12];
                 for (idx, w) in indices.iter().zip(ws.iter()) {
-                    for k in 0..12 {
-                        pairs[k] = (idx[k], w[k]);
+                    if w.iter().all(|v| v.is_finite()) {
+                        for k in 0..12 {
+                            pairs[k] = (idx[k], w[k]);
+                        }
+                        push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
                     }
-                    push_dedup_nonzero_row(&pairs, &mut col_idx, &mut weights);
                     row_ptr.push(col_idx.len() as u64);
                 }
                 Ok(CsrWeights {
@@ -312,6 +321,7 @@ impl RegularHorizontalPlan {
                 rows,
                 ring_tables,
                 polar_lon_tables,
+                ..
             } => {
                 for row_kind in rows {
                     match row_kind {
@@ -321,18 +331,28 @@ impl RegularHorizontalPlan {
                         } => {
                             let cols = &polar_lon_tables[*polar_lon_table_idx as usize][..*n_tlon];
                             for &c in cols {
-                                col_idx.push((*src_off + c as usize) as u32);
-                                weights.push(1.0);
-                                col_idx.extend([0_u32; 11]);
-                                weights.extend([0.0_f64; 11]);
+                                if c == INVALID_HALO_IDX {
+                                    col_idx.extend([0_u32; 12]);
+                                    weights.extend([0.0_f64; 12]);
+                                } else {
+                                    col_idx.push((*src_off + c as usize) as u32);
+                                    weights.push(1.0);
+                                    col_idx.extend([0_u32; 11]);
+                                    weights.extend([0.0_f64; 11]);
+                                }
                             }
                         }
                         SeparableRowKind::Interior(row) => {
                             for tx in 0..*n_tlon {
                                 let pairs = eval_quad12_stencil_row(row, ring_tables, tx);
-                                for &(c, w) in &pairs {
-                                    col_idx.push(c);
-                                    weights.push(w);
+                                if pairs.iter().all(|&(_, w)| w.is_finite()) {
+                                    for &(c, w) in &pairs {
+                                        col_idx.push(c);
+                                        weights.push(w);
+                                    }
+                                } else {
+                                    col_idx.extend([0_u32; 12]);
+                                    weights.extend([0.0_f64; 12]);
                                 }
                             }
                         }
@@ -344,8 +364,13 @@ impl RegularHorizontalPlan {
                 weights: ws,
             } => {
                 for (idx, w) in indices.iter().zip(ws.iter()) {
-                    col_idx.extend_from_slice(idx);
-                    weights.extend_from_slice(w);
+                    if w.iter().all(|v| v.is_finite()) {
+                        col_idx.extend_from_slice(idx);
+                        weights.extend_from_slice(w);
+                    } else {
+                        col_idx.extend([0_u32; 12]);
+                        weights.extend([0.0_f64; 12]);
+                    }
                 }
             }
             _ => {
@@ -385,13 +410,19 @@ impl HaloHorizontalPlan {
                         let mut col_idx = Vec::with_capacity(n_tgt);
                         let mut weights = Vec::with_capacity(n_tgt);
                         for row in rows {
+                            if !row.valid {
+                                row_ptr.resize(row_ptr.len() + n_tlon, col_idx.len() as u64);
+                                continue;
+                            }
                             let n = row.src_n[jla] as isize;
                             let off = row.src_off[jla];
                             let lons = &lon_tables[row.lon_table_idx[jla] as usize][..n_tlon];
                             for &lon0 in lons {
-                                let col = (lon0 as isize + dlon).rem_euclid(n) as usize;
-                                col_idx.push((off + col) as u32);
-                                weights.push(1.0);
+                                if lon0 != INVALID_HALO_IDX {
+                                    let col = (lon0 as isize + dlon).rem_euclid(n) as usize;
+                                    col_idx.push((off + col) as u32);
+                                    weights.push(1.0);
+                                }
                                 row_ptr.push(col_idx.len() as u64);
                             }
                         }
@@ -410,7 +441,17 @@ impl HaloHorizontalPlan {
                         let mut weights = Vec::with_capacity(n_tgt * slen);
                         let mut buf = Vec::with_capacity(slen);
                         for row in rows {
+                            if !row.valid {
+                                row_ptr.resize(row_ptr.len() + n_tlon, col_idx.len() as u64);
+                                continue;
+                            }
+                            let lon_check_table =
+                                &lon_tables[row.lon_table_idx[0] as usize][..n_tlon];
                             for tx in 0..n_tlon {
+                                if lon_check_table[tx] == INVALID_HALO_IDX {
+                                    row_ptr.push(col_idx.len() as u64);
+                                    continue;
+                                }
                                 buf.clear();
                                 for &(jla, dlon) in offsets {
                                     let n = row.src_n[jla] as isize;
@@ -444,8 +485,10 @@ impl HaloHorizontalPlan {
                         let mut col_idx = Vec::with_capacity(n_tgt);
                         let mut weights = Vec::with_capacity(n_tgt);
                         for s in stencils.chunks_exact(slen) {
-                            col_idx.push(s[0]);
-                            weights.push(1.0);
+                            if s[0] != INVALID_HALO_IDX {
+                                col_idx.push(s[0]);
+                                weights.push(1.0);
+                            }
                             row_ptr.push(col_idx.len() as u64);
                         }
                         Ok(CsrWeights {
@@ -462,6 +505,10 @@ impl HaloHorizontalPlan {
                         let mut weights = Vec::with_capacity(n_tgt * slen);
                         let mut buf = Vec::with_capacity(slen);
                         for s in stencils.chunks_exact(slen) {
+                            if s[0] == INVALID_HALO_IDX {
+                                row_ptr.push(col_idx.len() as u64);
+                                continue;
+                            }
                             buf.clear();
                             for &idx in s {
                                 buf.push((idx, w_each));

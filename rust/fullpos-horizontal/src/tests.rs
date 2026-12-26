@@ -5853,3 +5853,192 @@ fn horizontal_surface_constants_parity_validation_and_sensitivity() {
         ));
     }
 }
+
+#[test]
+fn issue_438_halo_and_regular_nan_targets_polar_nearest_and_csr() {
+    use crate::weights::{apply_csr_batch, apply_quadratic12_monotonic_stencil_batch};
+
+    let spec = GaussianGridSpec::regular(4, 16).unwrap();
+    let grid = SourceRowGrid::from(spec.clone());
+    let src_lats: Vec<f64> = (0..grid.nlat)
+        .map(|r| (75.0 - 20.0 * r as f64).to_radians())
+        .collect();
+    let src_vals: Vec<f64> = (1..=grid.npoints).map(|i| i as f64).collect();
+    let src_f32: Vec<f32> = src_vals.iter().map(|&v| v as f32).collect();
+
+    // 1. HaloHorizontalPlan (Nearest & Average) on Unstructured + Separable with NaN/Inf targets
+    let u_lats = [0.0_f64, f64::NAN, 0.2, f64::INFINITY];
+    let u_lons = [0.0_f64, 0.0, f64::NAN, f64::NEG_INFINITY];
+    let s_lats = [
+        10.0_f64.to_radians(),
+        10.0_f64.to_radians(),
+        f64::NAN,
+        f64::NAN,
+    ];
+    let s_lons = [0.0_f64, f64::NAN, 0.0, f64::NAN];
+
+    for (case_lats, case_lons, expected_finite) in [
+        (&u_lats[..], &u_lons[..], [true, false, false, false]),
+        (&s_lats[..], &s_lons[..], [true, false, false, false]),
+    ] {
+        for (method, kslwide) in [
+            (InterpolationMethod::Nearest, 1_usize),
+            (InterpolationMethod::Average, 1_usize),
+            (InterpolationMethod::Average, 2_usize),
+        ] {
+            let plan = HaloHorizontalPlan::build_for_grid(
+                grid.clone(),
+                &src_lats,
+                case_lats,
+                case_lons,
+                method,
+                kslwide,
+            )
+            .unwrap();
+            let out64 = plan.apply_single(&src_vals).unwrap();
+            let out32 = plan.apply_single(&src_f32).unwrap();
+            let csr = plan.to_csr().unwrap();
+            assert!(csr.weights.iter().all(|w| w.is_finite()));
+            let csr_out = apply_csr_batch(
+                &csr.row_ptr,
+                &csr.col_idx,
+                &csr.weights,
+                grid.npoints,
+                &src_vals,
+                1,
+                None,
+                MissingValueMode::MissingIfAny,
+            )
+            .unwrap();
+            for i in 0..case_lats.len() {
+                if expected_finite[i] {
+                    assert!(out64[i].is_finite() && out32[i].is_finite());
+                    assert!((out64[i] - csr_out[i]).abs() < 1e-12);
+                    assert!(csr.row_ptr[i + 1] > csr.row_ptr[i]);
+                } else {
+                    assert!(out64[i].is_nan() && out32[i].is_nan() && csr_out[i].is_nan());
+                    assert_eq!(csr.row_ptr[i], csr.row_ptr[i + 1]);
+                }
+            }
+        }
+    }
+
+    // 2. Separable PolarNearest (±90°, NaN) under PolarMode::Legacy + RegularHorizontalPlan::to_csr()
+    let pole_lats = [
+        90.0_f64.to_radians(),
+        90.0_f64.to_radians(),
+        -90.0_f64.to_radians(),
+        -90.0_f64.to_radians(),
+        10.0_f64.to_radians(),
+        10.0_f64.to_radians(),
+    ];
+    let pole_lons = [0.0_f64, f64::NAN, 0.0, f64::NAN, 0.0, f64::NAN];
+    for (method, mono) in [
+        (InterpolationMethod::Bilinear, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Clamp4Point),
+    ] {
+        let plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            grid.clone(),
+            &src_lats,
+            &pole_lats,
+            &pole_lons,
+            method,
+            mono,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+        assert!(plan.is_separable());
+        let out = plan.apply_single(&src_vals).unwrap();
+        assert!(out[0].is_finite() && out[2].is_finite() && out[4].is_finite());
+        assert!(out[1].is_nan() && out[3].is_nan() && out[5].is_nan());
+
+        if mono == MonotonicMode::Off {
+            let csr = plan.to_csr().unwrap();
+            assert!(csr.weights.iter().all(|w| w.is_finite()));
+            let csr_out = apply_csr_batch(
+                &csr.row_ptr,
+                &csr.col_idx,
+                &csr.weights,
+                grid.npoints,
+                &src_vals,
+                1,
+                None,
+                MissingValueMode::MissingIfAny,
+            )
+            .unwrap();
+            for i in [0, 2, 4] {
+                assert!((out[i] - csr_out[i]).abs() < 1e-12);
+                assert!(csr.row_ptr[i + 1] > csr.row_ptr[i]);
+            }
+            for i in [1, 3, 5] {
+                assert!(csr_out[i].is_nan());
+                assert_eq!(csr.row_ptr[i], csr.row_ptr[i + 1]);
+            }
+        } else {
+            let (n_tgt, n_src, col_idx, weights) = plan.extract_quadratic12_stencil().unwrap();
+            assert_eq!(n_tgt, pole_lats.len());
+            assert!(weights.iter().all(|w| w.is_finite()));
+            let st_out = apply_quadratic12_monotonic_stencil_batch(
+                &col_idx,
+                &weights,
+                n_src,
+                &src_vals,
+                1,
+                None,
+                MissingValueMode::MissingIfAny,
+            )
+            .unwrap();
+            for i in [0, 2, 4] {
+                assert!((out[i] - st_out[i]).abs() < 1e-12);
+            }
+            for i in [1, 3, 5] {
+                assert!(st_out[i].is_nan());
+            }
+        }
+    }
+
+    // 3. UnstructuredQuadratic12 & UnstructuredBilinear NaN targets -> zero NaN CSR weights
+    for (method, mono) in [
+        (InterpolationMethod::Bilinear, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Off),
+        (InterpolationMethod::Quadratic12, MonotonicMode::Clamp4Point),
+    ] {
+        let plan = RegularHorizontalPlan::build_for_grid_with_polar_mode(
+            grid.clone(),
+            &src_lats,
+            &u_lats,
+            &u_lons,
+            method,
+            mono,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+        assert!(!plan.is_separable());
+        let out = plan.apply_single(&src_vals).unwrap();
+        assert!(out[0].is_finite() && out[1].is_nan() && out[2].is_nan() && out[3].is_nan());
+        if mono == MonotonicMode::Off {
+            let csr = plan.to_csr().unwrap();
+            assert!(csr.weights.iter().all(|w| w.is_finite()));
+            assert!(csr.row_ptr[1] > csr.row_ptr[0]);
+            for i in 1..4 {
+                assert_eq!(csr.row_ptr[i], csr.row_ptr[i + 1]);
+            }
+        } else {
+            let (_, n_src, col_idx, weights) = plan.extract_quadratic12_stencil().unwrap();
+            assert!(weights.iter().all(|w| w.is_finite()));
+            let st_out = apply_quadratic12_monotonic_stencil_batch(
+                &col_idx,
+                &weights,
+                n_src,
+                &src_vals,
+                1,
+                None,
+                MissingValueMode::MissingIfAny,
+            )
+            .unwrap();
+            assert!(st_out[0].is_finite());
+            assert!(st_out[1].is_nan() && st_out[2].is_nan() && st_out[3].is_nan());
+        }
+    }
+}
