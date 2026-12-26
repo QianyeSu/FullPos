@@ -208,6 +208,7 @@ def _lazy_masked_regrid_array(
 ) -> Any:
     import dask.array as dask_da
 
+    _validate_chunk_size_arg(chunk_size, 1)
     expected_shape = _horizontal_shape(src_grid)
     target_shape = _horizontal_shape(tgt_grid)
     horiz_ndim = len(expected_shape)
@@ -411,6 +412,76 @@ def masked_regrid_values(
     """
     src_grid = _ensure_surface_grid(source_grid)
     tgt_grid = _ensure_surface_grid(target_grid)
+    _validate_chunk_size_arg(chunk_size, 1)
+    if is_dataarray(values):
+        return masked_regrid_data_array(
+            values,
+            source_grid=src_grid,
+            target_grid=tgt_grid,
+            chunk_size=chunk_size,
+            missing_value=missing_value,
+            method=method,
+            shape_preserving=shape_preserving,
+            source_mask=source_mask,
+            target_mask=target_mask,
+            average_radius=average_radius,
+            fallback_radius=fallback_radius,
+            missing_policy=missing_policy,
+            nonlinear=nonlinear,
+            budget=budget,
+        )
+    if is_dataset(values):
+        xr = import_xarray()
+        from .interpolation._grid_utils import (
+            _copy_non_horiz_coords,
+            _copy_skipped_non_horiz_vars,
+        )
+        from .metadata import clear_grid_grib_attrs
+
+        ds_attrs = clear_grid_grib_attrs(values.attrs)
+        ds_attrs = update_target_grid_attrs(ds_attrs, tgt_grid)
+        ds_attrs = append_history(
+            ds_attrs,
+            format_regrid_history(
+                source_grid=src_grid,
+                target_grid=tgt_grid,
+                method="masked",
+                chunk_size=chunk_size,
+            ),
+        )
+        out_ds = xr.Dataset(attrs=ds_attrs)
+        src_hnames: set[str] = {"values", "latitude", "longitude", "lat", "lon"}
+        for name, da in values.data_vars.items():
+            if isinstance(src_grid, GaussianGrid) and src_grid.is_reduced:
+                try:
+                    pdim = _find_packed_dim(da, src_grid)
+                except ValueError:
+                    continue
+                src_hnames.add(pdim)
+            elif not (
+                ("latitude" in da.dims and "longitude" in da.dims)
+                or ("lat" in da.dims and "lon" in da.dims)
+            ):
+                continue
+            out_ds[name] = masked_regrid_data_array(
+                da,
+                source_grid=src_grid,
+                target_grid=tgt_grid,
+                chunk_size=chunk_size,
+                missing_value=missing_value,
+                method=method,
+                shape_preserving=shape_preserving,
+                source_mask=source_mask,
+                target_mask=target_mask,
+                average_radius=average_radius,
+                fallback_radius=fallback_radius,
+                missing_policy=missing_policy,
+                nonlinear=nonlinear,
+                budget=budget,
+            )
+        _copy_non_horiz_coords(values, out_ds, horiz_dims=src_hnames, drop_grid_mapping=True)
+        _copy_skipped_non_horiz_vars(values, out_ds, keep_attrs=True)
+        return out_ds
     if is_dask_array(values) or is_dask_array(source_mask) or is_dask_xarray(source_mask):
         import dask.array as dask_da
 
@@ -504,10 +575,13 @@ def masked_regrid_data_array(
         horizontal_dims: tuple[str, ...] = (_find_packed_dim(obj, src_grid),)
         leading_dims = [str(dim) for dim in obj.dims if dim not in horizontal_dims]
     else:
-        horizontal_dims = ("latitude", "longitude")
-        leading_dims = [str(dim) for dim in obj.dims if dim not in horizontal_dims]
-        if "latitude" not in obj.dims or "longitude" not in obj.dims:
+        if "latitude" in obj.dims and "longitude" in obj.dims:
+            horizontal_dims = ("latitude", "longitude")
+        elif "lat" in obj.dims and "lon" in obj.dims:
+            horizontal_dims = ("lat", "lon")
+        else:
             raise ValueError("regular input must have latitude and longitude dims")
+        leading_dims = [str(dim) for dim in obj.dims if dim not in horizontal_dims]
 
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
@@ -860,7 +934,12 @@ def _output_attrs(
     return out
 
 
-def _align_da_to_ref_raw(val: Any, ref_dims: tuple[str, ...] | None = None) -> Any:
+def _align_da_to_ref_raw(
+    val: Any,
+    ref_dims: tuple[str, ...] | None = None,
+    *,
+    ref_da: Any = None,
+) -> Any:
     if val is None:
         return None
     if is_dataarray(val):
@@ -870,6 +949,22 @@ def _align_da_to_ref_raw(val: Any, ref_dims: tuple[str, ...] | None = None) -> A
                 raise ValueError(
                     f"DataArray dims {v_dims} are not compatible with reference dims {ref_dims}"
                 )
+            if ref_da is not None and val is not ref_da:
+                for dim in v_dims:
+                    if int(val.sizes[dim]) != int(ref_da.sizes[dim]):
+                        raise ValueError(
+                            f"DataArray dim {dim!r} size {int(val.sizes[dim])} does not match "
+                            f"reference size {int(ref_da.sizes[dim])}"
+                        )
+                if v_dims:
+                    from ._physics._dispatch import _validate_shared_dataarray_coords
+
+                    _validate_shared_dataarray_coords(
+                        ref_da,
+                        val,
+                        shared_dims=set(v_dims),
+                        label="reference and input",
+                    )
             present = tuple(d for d in ref_dims if d in v_dims)
             if v_dims != present:
                 val = val.transpose(*present)
@@ -925,7 +1020,7 @@ def _wrap_surface_output(
             name=name,
             attrs=dict(orig_template.attrs),
         )
-    return _wrap_like(arr, orig_template, name=name)
+    return arr
 
 
 def _surface_pointwise_slab_run(
@@ -938,6 +1033,7 @@ def _surface_pointwise_slab_run(
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
 ) -> np.ndarray:
+    _validate_chunk_size_arg(chunk_size, 1)
     eff_policy = coerce_planner_policy(policy)
     if arr.ndim < 2 or arr.shape[0] <= 1:
         with scoped_threads(budget.num_threads if budget is not None else None):
@@ -986,6 +1082,28 @@ def _lazy_map_aligned_arrays(
 ) -> Any:
     import dask.array as dask_da
 
+    has_unknown_shape = broadcast_shape is None and any(
+        isinstance(s, float) and math.isnan(s)
+        for a in arrays
+        for s in a.shape
+    )
+    if has_unknown_shape:
+        raw_lazy = [
+            a if is_dask_array(a) else dask_da.from_array(a, chunks="auto" if a.ndim == 0 else a.shape)
+            for a in arrays
+        ]
+        aligned = list(dask_da.broadcast_arrays(*raw_lazy))
+        eff_chunks = aligned[0].chunks
+        if out_keys_len is not None:
+            return dask_da.map_blocks(
+                fn,
+                *aligned,
+                dtype=out_dtype,
+                chunks=((out_keys_len,), *eff_chunks),
+                new_axis=0,
+            )
+        return dask_da.map_blocks(fn, *aligned, dtype=out_dtype, chunks=eff_chunks)
+
     eff_shape = (
         np.broadcast_shapes(*(a.shape for a in arrays))
         if broadcast_shape is None
@@ -1001,17 +1119,22 @@ def _lazy_map_aligned_arrays(
         (int(eff_shape[i]),) if (sum(c) == 1 and eff_shape[i] != 1) else tuple(c)
         for i, c in enumerate(raw_chunks)
     )
-    aligned: list[Any] = []
+    has_nan_chunks = any(
+        isinstance(sz, float) and math.isnan(sz)
+        for dim_c in eff_chunks
+        for sz in dim_c
+    )
+    aligned = []
     for a in arrays:
         if is_dask_array(a):
             da_item = a
-        elif a.shape == eff_shape:
+        elif a.shape == eff_shape and not has_nan_chunks:
             da_item = dask_da.from_array(a, chunks=eff_chunks)
         else:
             da_item = dask_da.from_array(a, chunks="auto" if a.ndim == 0 else a.shape)
         if da_item.shape != eff_shape:
             da_item = dask_da.broadcast_to(da_item, eff_shape)
-        if da_item.chunks != eff_chunks:
+        if not has_nan_chunks and da_item.chunks != eff_chunks:
             da_item = da_item.rechunk(eff_chunks)
         aligned.append(da_item)
     if out_keys_len is not None:
@@ -1038,6 +1161,7 @@ def _run_dict_slabbed(
     policy: PlannerPolicy | None = None,
     num_threads: int | None = None,
 ) -> dict[str, np.ndarray]:
+    _validate_chunk_size_arg(chunk_size, 1)
     eff_policy = coerce_planner_policy(policy)
 
     def _bcast_slice(start: int | None = None, stop: int | None = None) -> list[Any]:
@@ -1126,6 +1250,7 @@ def correct_surface_orography(
         "correct_surface_orography",
     )
 
+    _validate_chunk_size_arg(chunk_size, 1)
     opt_inputs = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
     active_keys = [k for k, v in opt_inputs.items() if v is not None]
     if not active_keys:
@@ -1138,9 +1263,9 @@ def correct_surface_orography(
     ref_da = max(da_candidates, key=lambda x: x.ndim) if da_candidates else None
     ref_dims = tuple(str(d) for d in ref_da.dims) if ref_da is not None else None
 
-    src_o = _align_da_to_ref_raw(source_orography, ref_dims)
-    tgt_o = _align_da_to_ref_raw(target_orography, ref_dims)
-    opt_raw = {k: _align_da_to_ref_raw(opt_inputs[k], ref_dims) for k in active_keys}
+    src_o = _align_da_to_ref_raw(source_orography, ref_dims, ref_da=ref_da)
+    tgt_o = _align_da_to_ref_raw(target_orography, ref_dims, ref_da=ref_da)
+    opt_raw = {k: _align_da_to_ref_raw(opt_inputs[k], ref_dims, ref_da=ref_da) for k in active_keys}
     templates = opt_inputs
     broadcast_shape = np.broadcast_shapes(
         src_o.shape, tgt_o.shape, *(opt_raw[k].shape for k in active_keys)
@@ -1259,10 +1384,27 @@ def clip_physical_fields(
     from .interpolation.kernels import clip_physical_field_kernel
 
     def _clip_one(val: Any, kind: str, template: Any) -> Any:
-        ref_dims = tuple(str(d) for d in val.dims) if is_dataarray(val) else None
-        raw = _align_da_to_ref_raw(val, ref_dims)
-        lsm_arr = _align_da_to_ref_raw(lsm, ref_dims)
-        ts_arr = _align_da_to_ref_raw(surface_temperature, ref_dims)
+        _validate_chunk_size_arg(chunk_size, 1)
+        ref_da = val if is_dataarray(val) else None
+        ref_dims = tuple(str(d) for d in ref_da.dims) if ref_da is not None else None
+        raw = _align_da_to_ref_raw(val, ref_dims, ref_da=ref_da)
+        lsm_arr = _align_da_to_ref_raw(lsm, ref_dims, ref_da=ref_da)
+        ts_arr = _align_da_to_ref_raw(surface_temperature, ref_dims, ref_da=ref_da)
+        active_clip_inputs = [a for a in (raw, lsm_arr, ts_arr) if a is not None]
+        has_unknown_shape = any(
+            isinstance(s, float) and math.isnan(s)
+            for a in active_clip_inputs
+            for s in a.shape
+        )
+        broadcast_shape = (
+            None
+            if has_unknown_shape
+            else np.broadcast_shapes(*(a.shape for a in active_clip_inputs))
+        )
+        if ref_da is not None and broadcast_shape is not None and broadcast_shape != raw.shape:
+            raise ValueError(
+                f"auxiliary inputs broadcast shape {broadcast_shape!r} exceeds DataArray shape {raw.shape!r}"
+            )
         if is_dask_array(raw) or is_dask_array(lsm_arr) or is_dask_array(ts_arr):
             arrays: list[Any] = [raw]
             has_lsm = lsm_arr is not None
@@ -1290,45 +1432,41 @@ def clip_physical_fields(
                 )
 
             out_dtype = np.dtype(np.float32) if np.dtype(raw.dtype) == np.float32 else np.dtype(np.float64)
-            out_d = _lazy_map_aligned_arrays(arrays, _blk, out_dtype=out_dtype)
+            out_d = _lazy_map_aligned_arrays(
+                arrays,
+                _blk,
+                out_dtype=out_dtype,
+                broadcast_shape=broadcast_shape,
+            )
             return _wrap_like(out_d, template)
 
-        def _run_chunk(chunk_arr: np.ndarray) -> np.ndarray:
-            b_lsm = None if lsm_arr is None else np.broadcast_to(lsm_arr, chunk_arr.shape)
-            b_ts = None if ts_arr is None else np.broadcast_to(ts_arr, chunk_arr.shape)
-            return clip_physical_field_kernel(
-                chunk_arr,
-                kind,
-                lsm=b_lsm,
-                surface_temperature=b_ts,
-                min_val=min_val,
-                max_val=max_val,
-                sea_val=sea_val,
-                threshold=threshold,
-            )
+        assert broadcast_shape is not None
 
-        if (lsm_arr is None or lsm_arr.shape != raw.shape) and (ts_arr is None or ts_arr.shape != raw.shape):
-            clipped = _surface_pointwise_slab_run(
-                raw,
-                op_name="clip_physical_fields",
-                scratch_mult=2,
-                fn=_run_chunk,
-                chunk_size=chunk_size,
-                budget=budget,
-                policy=policy,
-            )
-        else:
-            with scoped_threads(budget.num_threads if budget is not None else None):
-                clipped = clip_physical_field_kernel(
-                    raw,
+        def _run_clip(s_in: list[Any]) -> dict[str, np.ndarray]:
+            return {
+                "clipped": clip_physical_field_kernel(
+                    s_in[0],
                     kind,
-                    lsm=None if lsm_arr is None else np.broadcast_to(lsm_arr, raw.shape),
-                    surface_temperature=None if ts_arr is None else np.broadcast_to(ts_arr, raw.shape),
+                    lsm=s_in[1],
+                    surface_temperature=s_in[2],
                     min_val=min_val,
                     max_val=max_val,
                     sea_val=sea_val,
                     threshold=threshold,
                 )
+            }
+
+        clipped = _run_dict_slabbed(
+            [raw, lsm_arr, ts_arr],
+            lead_shape=broadcast_shape,
+            itemsize=raw.dtype.itemsize,
+            op_name="clip_physical_fields",
+            scratch_mult=2,
+            kernel_fn=_run_clip,
+            chunk_size=chunk_size,
+            budget=budget,
+            policy=policy,
+        )["clipped"]
         return _wrap_like(clipped, template)
 
     if is_dataset(fields):
@@ -1394,13 +1532,30 @@ def diagnose_surface_achmt(
         "diagnose_surface_achmt",
     )
 
-    ref_dims = tuple(str(d) for d in t_low.dims) if is_dataarray(t_low) else None
+    _validate_chunk_size_arg(chunk_size, 1)
+    da_candidates = [
+        x
+        for x in (t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf)
+        if is_dataarray(x)
+    ]
+    ref_da = max(da_candidates, key=lambda x: x.ndim) if da_candidates else None
+    ref_dims = tuple(str(d) for d in ref_da.dims) if ref_da is not None else None
     inputs = [
-        _align_da_to_ref_raw(x, ref_dims)
+        _align_da_to_ref_raw(x, ref_dims, ref_da=ref_da)
         for x in (t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf)
     ]
     out_names = ("t2m", "q2m", "rh2m", "u10m", "v10m", "wind_speed_10m")
-    broadcast_shape = np.broadcast_shapes(*(a.shape for a in inputs if a is not None))
+    has_unknown_shape = any(
+        isinstance(s, float) and math.isnan(s)
+        for a in inputs
+        if a is not None
+        for s in a.shape
+    )
+    broadcast_shape: tuple[int, ...] | None = (
+        None
+        if has_unknown_shape
+        else np.broadcast_shapes(*(a.shape for a in inputs if a is not None))
+    )
 
     if any(is_dask_array(a) for a in inputs if a is not None):
         active_pos = [i for i, a in enumerate(inputs) if a is not None]
@@ -1440,7 +1595,9 @@ def diagnose_surface_achmt(
             out_keys_len=len(out_names),
         )
         raw = {k: stacked[i] for i, k in enumerate(out_names)}
+        out_shape: tuple[Any, ...] = tuple(stacked.shape[1:])
     else:
+        assert broadcast_shape is not None
         t_arr = inputs[0]
 
         def _run_achmt(s_in: list[Any]) -> dict[str, np.ndarray]:
@@ -1476,13 +1633,14 @@ def diagnose_surface_achmt(
             budget=budget,
             policy=policy,
         )
+        out_shape = broadcast_shape
 
-    if is_dataarray(t_low):
+    if is_dataarray(t_low) and ref_da is not None and tuple(ref_da.shape) == out_shape:
         xr = import_xarray()
         ds_attrs = append_history({}, hist_entry) if hist_entry is not None else None
         return xr.Dataset(
             {
-                name: xr.DataArray(arr, dims=t_low.dims, coords=t_low.coords, name=name)
+                name: xr.DataArray(arr, dims=ref_da.dims, coords=ref_da.coords, name=name)
                 for name, arr in raw.items()
             },
             attrs=ds_attrs,
@@ -1536,6 +1694,7 @@ def _run_modify_precip_slabbed(
 ) -> np.ndarray:
     from . import _ectrans
 
+    _validate_chunk_size_arg(chunk_size, 1)
     eff_policy = coerce_planner_policy(policy)
     work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     arr_c = (
@@ -1593,6 +1752,7 @@ def _lazy_modify_precip(
 ) -> Any:
     import dask.array as dask_da
 
+    _validate_chunk_size_arg(chunk_size, 1)
     rechunk_spec = {darr.ndim - tail_ndim + i: -1 for i in range(tail_ndim)}
     d_ready = darr.rechunk(rechunk_spec)
     work_dtype = np.dtype(np.float32) if np.dtype(d_ready.dtype) == np.float32 else np.dtype(np.float64)
@@ -2056,6 +2216,7 @@ def diagnose_sim_ref_max(
 
     if geopotential is None:
         raise ValueError("geopotential is required for diagnose_sim_ref_max")
+    _validate_chunk_size_arg(chunk_size, 1)
 
     if is_dataarray(reflectivity):
         vdim = _detect_sim_ref_vertical_dim(reflectivity, vertical_dim, axis)
@@ -2063,10 +2224,48 @@ def diagnose_sim_ref_max(
         out_dims = tuple(d for d in reflectivity.dims if d != vdim)
         out_coords = {k: v for k, v in reflectivity.coords.items() if vdim not in v.dims}
         geo_in = geopotential
-        if is_dataarray(geo_in) and set(geo_in.dims) == set(reflectivity.dims) and geo_in.dims != reflectivity.dims:
-            geo_in = geo_in.transpose(*reflectivity.dims)
+        if is_dataarray(geo_in):
+            if set(geo_in.dims) != set(reflectivity.dims):
+                raise ValueError(
+                    f"geopotential dims {geo_in.dims!r} do not match reflectivity dims {reflectivity.dims!r}"
+                )
+            for dim in reflectivity.dims:
+                if int(geo_in.sizes[dim]) != int(reflectivity.sizes[dim]):
+                    raise ValueError(
+                        f"geopotential dim {dim!r} size {int(geo_in.sizes[dim])} does not match "
+                        f"reflectivity size {int(reflectivity.sizes[dim])}"
+                    )
+            from ._physics._dispatch import _validate_shared_dataarray_coords
+
+            _validate_shared_dataarray_coords(
+                reflectivity,
+                geo_in,
+                shared_dims={str(d) for d in reflectivity.dims},
+                label="reflectivity and geopotential",
+            )
+            if geo_in.dims != reflectivity.dims:
+                geo_in = geo_in.transpose(*reflectivity.dims)
         orog_in = orography
-        if is_dataarray(orog_in) and set(orog_in.dims).issubset(set(out_dims)):
+        if is_dataarray(orog_in):
+            if not set(orog_in.dims).issubset(set(out_dims)):
+                raise ValueError(
+                    f"orography dims {orog_in.dims!r} are incompatible with output dims {out_dims!r}"
+                )
+            for dim in orog_in.dims:
+                if int(orog_in.sizes[dim]) != int(reflectivity.sizes[dim]):
+                    raise ValueError(
+                        f"orography dim {dim!r} size {int(orog_in.sizes[dim])} does not match "
+                        f"reflectivity size {int(reflectivity.sizes[dim])}"
+                    )
+            if orog_in.dims:
+                from ._physics._dispatch import _validate_shared_dataarray_coords
+
+                _validate_shared_dataarray_coords(
+                    reflectivity,
+                    orog_in,
+                    shared_dims={str(d) for d in orog_in.dims},
+                    label="reflectivity and orography",
+                )
             aligned_orog_dims = tuple(d for d in out_dims if d in orog_in.dims)
             if orog_in.dims != aligned_orog_dims:
                 orog_in = orog_in.transpose(*aligned_orog_dims)
@@ -2339,6 +2538,7 @@ def diagnose_simulated_reflectivity(
 
     if pressure is None:
         raise ValueError("pressure is required for diagnose_simulated_reflectivity")
+    _validate_chunk_size_arg(chunk_size, 1)
 
     raw_args = (
         temperature,
@@ -2351,31 +2551,24 @@ def diagnose_simulated_reflectivity(
         graupel,
         r_moist,
     )
-    if is_dataarray(temperature):
-        aligned_args: list[Any] = [temperature]
-        t_dims = temperature.dims
-        for arg in raw_args[1:]:
-            if is_dataarray(arg) and arg.dims != t_dims:
-                if set(arg.dims) == set(t_dims):
-                    arg = arg.transpose(*t_dims)
-                elif set(arg.dims).issubset(set(t_dims)):
-                    sub_dims = tuple(d for d in t_dims if d in arg.dims)
-                    if arg.dims != sub_dims:
-                        arg = arg.transpose(*sub_dims)
-                    missing_dims = {d: temperature.sizes[d] for d in t_dims if d not in sub_dims}
-                    if missing_dims:
-                        arg = arg.expand_dims(missing_dims).transpose(*t_dims)
-                else:
-                    raise ValueError(
-                        f"DataArray input dims {arg.dims} are incompatible with temperature dims {t_dims}"
-                    )
-            aligned_args.append(arg)
-        inputs = [_as_raw(x) for x in aligned_args]
-    else:
-        inputs = [_as_raw(x) for x in raw_args]
+    da_candidates = [x for x in raw_args if is_dataarray(x)]
+    ref_da = max(da_candidates, key=lambda x: x.ndim) if da_candidates else None
+    ref_dims = tuple(str(d) for d in ref_da.dims) if ref_da is not None else None
+    inputs = [_align_da_to_ref_raw(x, ref_dims, ref_da=ref_da) for x in raw_args]
+
+    has_unknown_shape = any(
+        isinstance(s, float) and math.isnan(s)
+        for a in inputs
+        if a is not None
+        for s in a.shape
+    )
+    broadcast_shape: tuple[int, ...] | None = (
+        None
+        if has_unknown_shape
+        else np.broadcast_shapes(*(a.shape for a in inputs if a is not None))
+    )
 
     if any(is_dask_array(a) for a in inputs if a is not None):
-        d_primary = next(a for a in inputs if is_dask_array(a))
         active_pos = [i for i, a in enumerate(inputs) if a is not None]
         out_dtype = (
             np.dtype(np.float32)
@@ -2410,19 +2603,22 @@ def diagnose_simulated_reflectivity(
                 [inputs[i] for i in active_pos],
                 _blk_refl,
                 out_dtype=out_dtype,
-                target_chunks=d_primary.chunks,
+                broadcast_shape=broadcast_shape,
             )
             raw = {out_keys[0]: out_d}
+            out_shape: tuple[Any, ...] = tuple(out_d.shape)
         else:
             stacked = _lazy_map_aligned_arrays(
                 [inputs[i] for i in active_pos],
                 _blk_refl,
                 out_dtype=out_dtype,
-                target_chunks=d_primary.chunks,
+                broadcast_shape=broadcast_shape,
                 out_keys_len=len(out_keys),
             )
             raw = {k: stacked[i] for i, k in enumerate(out_keys)}
+            out_shape = tuple(stacked.shape[1:])
     else:
+        assert broadcast_shape is not None
         t_arr = inputs[0]
         eff_threads = num_threads if num_threads is not None else (budget.num_threads if budget is not None else None)
 
@@ -2448,8 +2644,8 @@ def diagnose_simulated_reflectivity(
             if np.dtype(t_arr.dtype) == np.float32
             else np.dtype(np.float64)
         )
-        nfield = int(t_arr.shape[0]) if t_arr.ndim >= 2 else 1
-        if all(a.shape == t_arr.shape for a in active_inputs) and can_monolithic_auto_slab(
+        nfield = int(broadcast_shape[0]) if len(broadcast_shape) >= 2 else 1
+        if all(a.shape == broadcast_shape for a in active_inputs) and can_monolithic_auto_slab(
             *active_inputs,
             nfield=nfield,
             work_dtype=work_dtype,
@@ -2463,7 +2659,7 @@ def diagnose_simulated_reflectivity(
         else:
             raw = _run_dict_slabbed(
                 inputs,
-                lead_shape=t_arr.shape,
+                lead_shape=broadcast_shape,
                 itemsize=t_arr.dtype.itemsize,
                 op_name="diagnose_simulated_reflectivity",
                 scratch_mult=len(out_keys),
@@ -2473,9 +2669,10 @@ def diagnose_simulated_reflectivity(
                 policy=policy,
                 num_threads=num_threads,
             )
+        out_shape = broadcast_shape
 
     unit_attrs = {"simr": "mm h-1", "sredb": "dBZ"}
-    if is_dataarray(temperature):
+    if is_dataarray(temperature) and ref_da is not None and tuple(ref_da.shape) == out_shape:
         xr = import_xarray()
         base_attrs = dict(temperature.attrs) if keep_attrs else {}
         if len(out_keys) == 1:
@@ -2485,8 +2682,8 @@ def diagnose_simulated_reflectivity(
             attrs = append_history(attrs, f"fullpos diagnose_simulated_reflectivity units={units_norm}")
             return xr.DataArray(
                 raw[k],
-                dims=temperature.dims,
-                coords=temperature.coords,
+                dims=ref_da.dims,
+                coords=ref_da.coords,
                 name=k,
                 attrs=attrs,
             )
@@ -2494,8 +2691,8 @@ def diagnose_simulated_reflectivity(
             {
                 k: xr.DataArray(
                     raw[k],
-                    dims=temperature.dims,
-                    coords=temperature.coords,
+                    dims=ref_da.dims,
+                    coords=ref_da.coords,
                     name=k,
                     attrs={**base_attrs, "units": unit_attrs[k]},
                 )
