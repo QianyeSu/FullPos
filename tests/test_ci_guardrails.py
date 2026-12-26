@@ -272,7 +272,15 @@ def test_unapproved_detach_tightened_to_lib_rs_and_local_paths_covers_docs_root(
     (py_src / "lib.rs").write_text("py.detach(|| {});\n", encoding="utf-8")
     (py_src / "frame.rs").write_text("py.detach(|| {});\n", encoding="utf-8")
     detach_errs = guardrails.scan_unapproved_detach(tmp_path)
-    assert len(detach_errs) == 1 and "frame.rs:1" in detach_errs[0]
+    assert len(detach_errs) == 1 and "rust/fullpos-py/src/frame.rs:1" in detach_errs[0]
+    assert "\\" not in detach_errs[0]
+
+    vertical_dir = tmp_path / "src" / "fullpos" / "_vertical"
+    vertical_dir.mkdir(parents=True)
+    (vertical_dir / "demo.py").write_text("import xarray\n", encoding="utf-8")
+    lazy_errs = guardrails.scan_vertical_lazy_imports(tmp_path)
+    assert len(lazy_errs) == 1 and "src/fullpos/_vertical/demo.py:1" in lazy_errs[0]
+    assert "\\" not in lazy_errs[0]
 
     docs_dir = tmp_path / "docs"
     docs_dir.mkdir()
@@ -283,3 +291,4 @@ def test_unapproved_detach_tightened_to_lib_rs_and_local_paths_covers_docs_root(
     path_errs = guardrails.scan_local_paths(tmp_path)
     assert any("docs/note.md:1" in e for e in path_errs)
     assert any("README.md:1" in e for e in path_errs)
+    assert all("\\" not in e for e in path_errs)

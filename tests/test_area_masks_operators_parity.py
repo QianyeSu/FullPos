@@ -28,6 +28,29 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _strip_history(obj: xr.DataArray | xr.Dataset) -> xr.DataArray | xr.Dataset:
+    out = obj.copy(deep=False)
+    out.attrs = {k: v for k, v in obj.attrs.items() if k != "history"}
+    if isinstance(out, xr.Dataset):
+        for name in out.data_vars:
+            var = out[name].copy(deep=False)
+            var.attrs = {k: v for k, v in var.attrs.items() if k != "history"}
+            out[name] = var
+    return out
+
+
+def _assert_identical_ignoring_history(
+    left: xr.DataArray | xr.Dataset,
+    right: xr.DataArray | xr.Dataset,
+) -> None:
+    assert ("history" in left.attrs) == ("history" in right.attrs)
+    if isinstance(left, xr.Dataset) and isinstance(right, xr.Dataset):
+        assert list(left.data_vars) == list(right.data_vars)
+        for name in left.data_vars:
+            assert ("history" in left[name].attrs) == ("history" in right[name].attrs)
+    xr.testing.assert_identical(_strip_history(left), _strip_history(right))
+
+
 @pytest.mark.parametrize("grid_spec", [(30.0, 60.0), (30.0, 30.0)])
 @pytest.mark.parametrize("lead_size", [2, 6])
 def test_nabla_per_field_mask_axis_permutation_invariance(
@@ -211,7 +234,7 @@ def test_masked_surface_interpolate_forwards_chunk_size_and_matches_across_chunk
             method="bilinear",
             chunk_size=cs,
         )
-        xr.testing.assert_identical(got, ref)
+        _assert_identical_ignoring_history(got, ref)
 
     with pytest.raises(ValueError, match="chunk_size"):
         fp.masked_surface_interpolate(

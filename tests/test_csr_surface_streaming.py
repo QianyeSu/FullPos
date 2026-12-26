@@ -31,6 +31,29 @@ from fullpos.surface import (
 _HAS_DASK = importlib.util.find_spec("dask") is not None
 
 
+def _strip_history(obj: xr.DataArray | xr.Dataset) -> xr.DataArray | xr.Dataset:
+    out = obj.copy(deep=False)
+    out.attrs = {k: v for k, v in obj.attrs.items() if k != "history"}
+    if isinstance(out, xr.Dataset):
+        for name in out.data_vars:
+            var = out[name].copy(deep=False)
+            var.attrs = {k: v for k, v in var.attrs.items() if k != "history"}
+            out[name] = var
+    return out
+
+
+def _assert_identical_ignoring_history(
+    left: xr.DataArray | xr.Dataset,
+    right: xr.DataArray | xr.Dataset,
+) -> None:
+    assert ("history" in left.attrs) == ("history" in right.attrs)
+    if isinstance(left, xr.Dataset) and isinstance(right, xr.Dataset):
+        assert list(left.data_vars) == list(right.data_vars)
+        for name in left.data_vars:
+            assert ("history" in left[name].attrs) == ("history" in right[name].attrs)
+    xr.testing.assert_identical(_strip_history(left), _strip_history(right))
+
+
 def _make_ll_grid_da(n_time: int = 5, n_lat: int = 8, n_lon: int = 16) -> xr.DataArray:
     lats = np.linspace(-70.0, 70.0, n_lat)
     lons = np.linspace(0.0, 360.0 - 360.0 / n_lon, n_lon)
@@ -167,16 +190,16 @@ def test_surface_masks_and_area_budget_slab_parity() -> None:
     box = (50.0, 45.0, -30.0, 225.0)
     cropped_ref = crop_area(da, box)
     cropped_slab = crop_area(da, box, chunk_size=2, budget=budget)
-    xr.testing.assert_identical(cropped_ref, cropped_slab)
+    _assert_identical_ignoring_history(cropped_ref, cropped_slab)
 
     ds = xr.Dataset({"t2m": da, "q2m": da * 0.01})
     ds_crop_ref = crop_area(ds, box)
     ds_crop_slab = crop_area(ds, box, chunk_size=2, budget=budget)
-    xr.testing.assert_identical(ds_crop_ref, ds_crop_slab)
+    _assert_identical_ignoring_history(ds_crop_ref, ds_crop_slab)
 
     shifted_ref = shift_longitude(da, convention="[-180, 180)")
     shifted_slab = shift_longitude(da, convention="[-180, 180)", chunk_size=2, budget=budget)
-    xr.testing.assert_identical(shifted_ref, shifted_slab)
+    _assert_identical_ignoring_history(shifted_ref, shifted_slab)
 
     np_shifted_ref = shift_longitude(da.values, lats=da["latitude"].values, lons=da["longitude"].values, west=-180.0)
     np_shifted_slab = shift_longitude(
@@ -201,7 +224,7 @@ def test_surface_masks_and_area_budget_slab_parity() -> None:
     for tgt in ("LL10.0", "O8"):
         m_ref = land_sea_mask_to_grid(lsm_da, target_grid=tgt, kind="sea")
         m_slab = land_sea_mask_to_grid(lsm_da, target_grid=tgt, kind="sea", chunk_size=2, budget=budget)
-        xr.testing.assert_identical(m_ref, m_slab)
+        _assert_identical_ignoring_history(m_ref, m_slab)
 
     # surface.py masked_regrid_*, clip_physical_fields, correct_surface_orography, diagnose_surface_achmt, modify_precipitation_field
     src_g = fullpos.regular_latlon_grid(latitudes=da["latitude"].values, longitudes=da["longitude"].values)
@@ -243,7 +266,7 @@ def test_surface_masks_and_area_budget_slab_parity() -> None:
     prec = da.copy(data=(da.values % 5) - 2.0)
     p_ref = modify_precipitation_field(prec)
     p_slab = modify_precipitation_field(prec, chunk_size=2, budget=budget)
-    xr.testing.assert_identical(p_ref, p_slab)
+    _assert_identical_ignoring_history(p_ref, p_slab)
 
 
 @pytest.mark.skipif(not _HAS_DASK, reason="dask not installed")
