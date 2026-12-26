@@ -18,14 +18,13 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._column_batch import run_multi_field_column_op
-from ._dispatch import preserve_coords, run_pointwise_slabbed
+from ._dispatch import _apply_dict_field_attrs, preserve_coords, run_pointwise_slabbed
 from .clouds_fog import _normalize_enum
 from .moist_thermo import (
     MoistThermoConstantsLike,
     _append_domain_history,
     _coerce_domain_constants,
     _prepare_pointwise_inputs,
-    _set_da_attrs,
     coerce_moist_constants,
 )
 
@@ -204,14 +203,10 @@ def _format_aero_history(
     return _append_domain_history(hist, "moist_constants", moist_consts)
 
 
-def _apply_aero_dict_attrs(result: dict[str, Any]) -> dict[str, Any]:
-    for key, val in result.items():
-        if is_dataarray(val):
-            if key in _AERO_FIELD_ATTRS:
-                _set_da_attrs(val, _AERO_FIELD_ATTRS[key])
-            if val.name != key:
-                result[key] = val.rename(key)
-    return result
+def _apply_aero_dict_attrs(
+    result: dict[str, Any], *, keep_attrs: bool = True
+) -> dict[str, Any]:
+    return _apply_dict_field_attrs(result, _AERO_FIELD_ATTRS, keep_attrs=keep_attrs)
 
 
 def _run_3bin_surface_emission(
@@ -473,7 +468,7 @@ def _run_aerosol_column_op(
         min_nlev=1,
         resolve_chunks_fn=resolve_leading_slab_chunks,
     )
-    return _apply_aero_dict_attrs(res) if is_dataarray(primary) else res
+    return _apply_aero_dict_attrs(res, keep_attrs=keep_attrs) if is_dataarray(primary) else res
 
 
 def diagnose_aerosol_optics_550nm(

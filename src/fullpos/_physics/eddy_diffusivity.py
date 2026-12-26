@@ -9,10 +9,9 @@ import numpy as np
 
 from .._resource_budget import ResourceBudget, resource_budget
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
-from .._xarray_compat import is_dataarray
 from ..native import load_native_fn
 from ._column_batch import run_multi_field_column_op
-from ._dispatch import _extract_eager_array, _has_lazy_storage
+from ._dispatch import _extract_eager_array
 from .moist_thermo import _append_domain_history, _coerce_domain_constants
 from .surface_layer import SurfaceLayerConstantsLike, coerce_surface_constants
 
@@ -227,38 +226,12 @@ def diagnose_eddy_diffusivity(
     resolved_budget = _resolve_budget(budget, max_mem, clamp_low_ram)
     native_fn = load_native_fn("physics_diagnose_eddy_diffusivity")
 
-    all_inputs = (
-        u,
-        v,
-        t,
-        q,
-        p_full,
-        geom_full,
-        cptgz,
-        p_half,
-        geom_half,
-        z0m,
-        kmfl,
-        khfl,
-        kqfl,
-        khvfl,
-        k_inv,
-        k_cbase,
-        k_ctop,
-        pbl_type,
-        phr_lw,
-        phr_sw,
-        pri,
-        zinv,
-    )
-    has_lazy = any(_has_lazy_storage(item) for item in all_inputs)
-
     def _run_block(
         full: dict[str, np.ndarray],
         half: dict[str, np.ndarray],
         sfc: dict[str, np.ndarray],
     ) -> dict[str, np.ndarray]:
-        out = native_fn(
+        return native_fn(
             full["u"],
             full["v"],
             full["t"],
@@ -285,11 +258,8 @@ def diagnose_eddy_diffusivity(
             surface_constants=resolved_surface,
             constants=resolved_constants,
         )
-        if has_lazy:
-            out["k_trop"] = out["k_trop"].astype(np.uint32, copy=False)
-        return out
 
-    result = run_multi_field_column_op(
+    return run_multi_field_column_op(
         u,
         full_items=[
             ("u", u, "float"),
@@ -325,7 +295,7 @@ def diagnose_eddy_diffusivity(
             ("kh", "full", "float"),
             ("cfm", "full", "float"),
             ("cfh", "full", "float"),
-            ("k_trop", "sfc", "u32"),
+            ("k_trop", "sfc", "i32"),
         ],
         field_attrs=_EDDY_FIELD_ATTRS,
         vertical_dim=vertical_dim,
@@ -345,11 +315,3 @@ def diagnose_eddy_diffusivity(
         budget=resolved_budget,
         min_nlev=3,
     )
-    if has_lazy:
-        k_trop = result["k_trop"]
-        result["k_trop"] = (
-            k_trop.astype(np.int32, keep_attrs=True)
-            if is_dataarray(k_trop)
-            else k_trop.astype(np.int32)
-        )
-    return result
