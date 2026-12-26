@@ -1121,6 +1121,7 @@ fn alloc_c_dyn_zeros<'py, T: Element>(
     py: Python<'py>,
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
+    crate::ffi::check_numpy_shape_bytes::<T>(shape)?;
     let arr = PyArrayDyn::<T>::zeros(py, shape, false);
     if !arr.is_c_contiguous() {
         return Err(value_err("output buffer must be C-contiguous".to_string()));

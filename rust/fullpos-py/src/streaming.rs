@@ -551,6 +551,7 @@ fn vec_to_py2d<'py>(
     rows: usize,
     cols: usize,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    crate::ffi::check_numpy_shape_bytes::<f64>(&[rows, cols])?;
     numpy::ndarray::Array2::from_shape_vec((rows, cols), v)
         .map(|arr| arr.into_pyarray(py))
         .map_err(|e| value_err(e.to_string()))
