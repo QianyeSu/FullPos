@@ -3962,7 +3962,7 @@ def _extract_unstructured_csr(
     from .unstructured import _resolve_fe_connectivity_kwargs
 
     conn = _resolve_fe_connectivity_kwargs(
-        {"grid": src, "shape": src_shape, "valid_idx": src_valid_idx},
+        {"grid": src, "shape": src_shape, "npoints": src_n, "valid_idx": src_valid_idx},
         triangles=kw.get("triangles"),
         quads=kw.get("quads"),
         cell_offsets=kw.get("cell_offsets"),
@@ -3978,9 +3978,12 @@ def _extract_unstructured_csr(
     t_lsm = _prepare_bool_1d_lsm(
         kw.get("tgt_lsm"), expected_shape=tgt_shape, npoints=tgt_n, name="tgt_lsm"
     )
+    eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
+    eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
+    eff_s_lsm = s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
     rp, ci, ws, sh = _load_rs_fn("csr_extract_fe")(
-        s_lats_rad,
-        s_lons_rad,
+        eff_s_lats,
+        eff_s_lons,
         t_lats_rad,
         t_lons_rad,
         triangles=conn["triangles"],
@@ -3991,7 +3994,7 @@ def _extract_unstructured_csr(
         nx=conn["nx"],
         periodic_x=bool(conn["periodic_x"]),
         tripolar_north=bool(conn["tripolar_north"]),
-        src_lsm=s_lsm,
+        src_lsm=eff_s_lsm,
         tgt_lsm=t_lsm,
         quad_mode=str(kw.get("quad_mode", "isoparametric")),
         projection_fail=str(kw.get("projection_fail", "missing_value")),
@@ -3999,6 +4002,9 @@ def _extract_unstructured_csr(
         lsm_weight_adjustment=float(kw.get("lsm_weight_adjustment", 0.0)),
         validate_mesh=bool(kw.get("validate_mesh", False)),
     )
+    if src_valid_idx is not None:
+        ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
+        sh = (sh[0], src_n)
     return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
 

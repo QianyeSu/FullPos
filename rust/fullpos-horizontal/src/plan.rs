@@ -89,6 +89,8 @@ fn nearest_row_index(plat: f64, source_lats: &[f64]) -> usize {
     best_r
 }
 
+pub(crate) const INVALID_HALO_IDX: u32 = u32::MAX;
+
 #[inline]
 fn polar_nearest_mono_col(plon: f64, nloen: usize) -> usize {
     let zloo = normalize_lon_rad(plon);
@@ -514,6 +516,7 @@ pub(crate) enum RegularPlanKernel {
         rows: Vec<SeparableRowKind>,
         ring_tables: Vec<RingLonTable>,
         polar_lon_tables: Vec<Vec<u32>>,
+        has_nonfinite_polar_lons: bool,
     },
     /// Compact separable 2D tensor-product OpenIFS `LAITRI_WENO` mesh plan.
     SeparableWeno {
@@ -892,23 +895,38 @@ impl RegularHorizontalPlan {
                     // monotonic=True polar nearest columns
                     unique_lons
                         .iter()
-                        .map(|&lon| polar_nearest_mono_col(lon, row_n) as u32)
+                        .map(|&lon| {
+                            if lon.is_finite() {
+                                polar_nearest_mono_col(lon, row_n) as u32
+                            } else {
+                                INVALID_HALO_IDX
+                            }
+                        })
                         .collect()
                 } else {
                     // monotonic=False SUHOX1/FPNEAR(kslwide=1) polar nearest columns
                     unique_lons
                         .iter()
-                        .map(|&lon| polar_halo_nearest_col(lon, zls_n, row_n) as u32)
+                        .map(|&lon| {
+                            if lon.is_finite() {
+                                polar_halo_nearest_col(lon, zls_n, row_n) as u32
+                            } else {
+                                INVALID_HALO_IDX
+                            }
+                        })
                         .collect()
                 }
             })
             .collect();
+        let has_nonfinite_polar_lons =
+            !polar_lon_tables.is_empty() && unique_lons.iter().any(|&lon| !lon.is_finite());
 
         RegularPlanKernel::Separable {
             n_tlon,
             rows,
             ring_tables,
             polar_lon_tables,
+            has_nonfinite_polar_lons,
         }
     }
 
@@ -1249,8 +1267,10 @@ impl RegularHorizontalPlan {
                 rows,
                 ring_tables,
                 polar_lon_tables,
+                has_nonfinite_polar_lons,
             } => {
                 let n_tlon = *n_tlon;
+                let has_nf_polar = *has_nonfinite_polar_lons;
                 let par_strips = parallelize_inner
                     && should_parallelize(self.n_targets)
                     && rows.len() > SEPARABLE_STRIP_ROWS;
@@ -1272,6 +1292,7 @@ impl RegularHorizontalPlan {
                                             src,
                                             *src_off,
                                             &polar_lon_tables[*polar_lon_table_idx as usize],
+                                            has_nf_polar,
                                             out_row,
                                         ),
                                         SeparableRowKind::Interior(row) => {
@@ -1316,6 +1337,7 @@ impl RegularHorizontalPlan {
                                             src,
                                             *src_off,
                                             &polar_lon_tables[*polar_lon_table_idx as usize],
+                                            has_nf_polar,
                                             out_row,
                                         ),
                                         SeparableRowKind::Interior(row) => {
@@ -1350,6 +1372,7 @@ impl RegularHorizontalPlan {
                                             src,
                                             *src_off,
                                             &polar_lon_tables[*polar_lon_table_idx as usize],
+                                            has_nf_polar,
                                             out_row,
                                         ),
                                         SeparableRowKind::Interior(row) => {
@@ -1863,10 +1886,22 @@ fn eval_polar_nearest_row<T: FullposFloat>(
     src: &[T],
     src_off: usize,
     cols: &[u32],
+    has_nonfinite_lons: bool,
     out_row: &mut [T],
 ) {
-    for (out_val, &col) in out_row.iter_mut().zip(cols.iter()) {
-        *out_val = src[src_off + col as usize];
+    if has_nonfinite_lons {
+        let nan = T::from_f64(f64::NAN);
+        for (out_val, &col) in out_row.iter_mut().zip(cols.iter()) {
+            *out_val = if col == INVALID_HALO_IDX {
+                nan
+            } else {
+                src[src_off + col as usize]
+            };
+        }
+    } else {
+        for (out_val, &col) in out_row.iter_mut().zip(cols.iter()) {
+            *out_val = src[src_off + col as usize];
+        }
     }
 }
 
@@ -2427,6 +2462,8 @@ fn eval_separable_bilinear_row_cached<T: FullposFloat>(
 /// Per-target-latitude row descriptor for separable halo interpolation (`SUHOX1` + `FPNEAR`/`FPAVG`).
 #[derive(Debug, Clone)]
 pub(crate) struct SeparableHaloLatRow {
+    /// Whether this target latitude row is finite (`false` emits `NaN` / empty CSR row).
+    pub(crate) valid: bool,
     /// Source row flat offset for each `slot in 0..2*kslwide`.
     pub(crate) src_off: Vec<usize>,
     /// Source ring length `nloen` for each `slot in 0..2*kslwide`.
@@ -2467,6 +2504,8 @@ pub struct HaloHorizontalPlan {
     pub method: InterpolationMethod,
     /// Halo half-width (`KSLWIDE`).
     pub kslwide: usize,
+    /// Whether any target coordinate is non-finite (`NaN` / `±Inf`).
+    pub(crate) has_nonfinite_targets: bool,
     /// Compact halo execution table.
     pub(crate) kernel: HaloPlanKernel,
 }
@@ -2605,11 +2644,13 @@ impl HaloHorizontalPlan {
             _ => unreachable!(),
         };
 
+        let mut has_nonfinite_targets = false;
         let kernel = if let Some((n_tlat, n_tlon)) = separable {
-            let norm_lons: Vec<f64> = target_lons[..n_tlon]
-                .iter()
-                .map(|&l| normalize_lon_rad(l))
-                .collect();
+            let unique_lons = &target_lons[..n_tlon];
+            if unique_lons.iter().any(|&l| !l.is_finite()) {
+                has_nonfinite_targets = true;
+            }
+            let norm_lons: Vec<f64> = unique_lons.iter().map(|&l| normalize_lon_rad(l)).collect();
             let mut lon_map: HashMap<(usize, usize), u32> = HashMap::new();
             let mut lon_keys: Vec<(usize, usize)> = Vec::new();
             let mut rows = Vec::with_capacity(n_tlat);
@@ -2628,6 +2669,16 @@ impl HaloHorizontalPlan {
             let nlat_i = source_grid.nlat as isize;
             for ty in 0..n_tlat {
                 let plat = target_lats[ty * n_tlon];
+                if !plat.is_finite() {
+                    has_nonfinite_targets = true;
+                    rows.push(SeparableHaloLatRow {
+                        valid: false,
+                        src_off: Vec::new(),
+                        src_n: Vec::new(),
+                        lon_table_idx: Vec::new(),
+                    });
+                    continue;
+                }
                 let (ila, kla) = suhox1_ila_kla(plat, source_lats, p4jp);
 
                 let mut src_off = Vec::with_capacity(width);
@@ -2648,6 +2699,7 @@ impl HaloHorizontalPlan {
                     lon_table_idx.push(get_lon_idx(zls_n, row_n));
                 }
                 rows.push(SeparableHaloLatRow {
+                    valid: true,
                     src_off,
                     src_n,
                     lon_table_idx,
@@ -2659,9 +2711,16 @@ impl HaloHorizontalPlan {
                 .map(|&(zls_n, row_n)| {
                     let zls = (zls_n as f64) / TWO_PI;
                     let row_n_i = row_n as isize;
-                    norm_lons
+                    unique_lons
                         .iter()
-                        .map(|&zloo| ((zloo * zls) as isize).rem_euclid(row_n_i) as u32)
+                        .zip(norm_lons.iter())
+                        .map(|(&raw_lon, &zloo)| {
+                            if raw_lon.is_finite() {
+                                ((zloo * zls) as isize).rem_euclid(row_n_i) as u32
+                            } else {
+                                INVALID_HALO_IDX
+                            }
+                        })
                         .collect()
                 })
                 .collect();
@@ -2676,16 +2735,24 @@ impl HaloHorizontalPlan {
             let stencil_len = offsets.len();
             let mut stencils = vec![0_u32; n_targets * stencil_len];
 
-            let fill_chunk = |base_j: usize, out_slice: &mut [u32]| {
+            let fill_chunk = |base_j: usize, out_slice: &mut [u32]| -> bool {
                 let mut pairs = vec![(0_usize, 0_usize); width];
+                let mut any_nf = false;
                 for (k, chunk) in out_slice.chunks_exact_mut(stencil_len).enumerate() {
                     let j = base_j + k;
+                    let plat = target_lats[j];
+                    let plon = target_lons[j];
+                    if !plat.is_finite() || !plon.is_finite() {
+                        any_nf = true;
+                        chunk.fill(INVALID_HALO_IDX);
+                        continue;
+                    }
                     compute_halo_point_rows(
                         &source_grid,
                         source_lats,
                         &zlsdepi,
-                        target_lats[j],
-                        target_lons[j],
+                        plat,
+                        plon,
                         p4jp,
                         kslwide,
                         &mut pairs,
@@ -2697,18 +2764,20 @@ impl HaloHorizontalPlan {
                         chunk[ii] = (source_grid.row_offsets[row0] + col) as u32;
                     }
                 }
+                any_nf
             };
 
-            if should_parallelize(n_targets) {
+            has_nonfinite_targets = if should_parallelize(n_targets) {
                 let target_tile = runtime_config::horizontal_target_tile_size();
                 let chunk_elems = target_tile * stencil_len;
                 stencils
                     .par_chunks_mut(chunk_elems)
                     .enumerate()
-                    .for_each(|(c_idx, slice)| fill_chunk(c_idx * target_tile, slice));
+                    .map(|(c_idx, slice)| fill_chunk(c_idx * target_tile, slice))
+                    .reduce(|| false, |a, b| a || b)
             } else {
-                fill_chunk(0, &mut stencils);
-            }
+                fill_chunk(0, &mut stencils)
+            };
 
             HaloPlanKernel::Unstructured {
                 stencil_len,
@@ -2721,11 +2790,26 @@ impl HaloHorizontalPlan {
             n_targets,
             method,
             kslwide,
+            has_nonfinite_targets,
             kernel,
         })
     }
 
     fn apply_field_into<T: FullposFloat>(
+        &self,
+        src: &[T],
+        out: &mut [T],
+        pundef: T,
+        parallelize_inner: bool,
+    ) {
+        if self.has_nonfinite_targets {
+            self.apply_field_into_impl::<T, true>(src, out, pundef, parallelize_inner);
+        } else {
+            self.apply_field_into_impl::<T, false>(src, out, pundef, parallelize_inner);
+        }
+    }
+
+    fn apply_field_into_impl<T: FullposFloat, const CHECK_NONFINITE: bool>(
         &self,
         src: &[T],
         out: &mut [T],
@@ -2738,6 +2822,7 @@ impl HaloHorizontalPlan {
             return;
         }
         let pundef_f64 = pundef.to_f64();
+        let nan = T::from_f64(f64::NAN);
         let method = self.method;
 
         match &self.kernel {
@@ -2750,9 +2835,18 @@ impl HaloHorizontalPlan {
                 let n_tlon = *n_tlon;
                 let eval_row = |ty: usize, out_row: &mut [T]| {
                     let row = &rows[ty];
+                    if CHECK_NONFINITE && !row.valid {
+                        out_row.fill(nan);
+                        return;
+                    }
+                    let lon_check_table = &lon_tables[row.lon_table_idx[0] as usize];
                     match method {
                         InterpolationMethod::Nearest => {
                             for (tx, out_val) in out_row.iter_mut().enumerate() {
+                                if CHECK_NONFINITE && lon_check_table[tx] == INVALID_HALO_IDX {
+                                    *out_val = nan;
+                                    continue;
+                                }
                                 let mut found = pundef;
                                 for &(jla, dlon) in offsets {
                                     let n = row.src_n[jla] as isize;
@@ -2770,6 +2864,10 @@ impl HaloHorizontalPlan {
                         }
                         InterpolationMethod::Average => {
                             for (tx, out_val) in out_row.iter_mut().enumerate() {
+                                if CHECK_NONFINITE && lon_check_table[tx] == INVALID_HALO_IDX {
+                                    *out_val = nan;
+                                    continue;
+                                }
                                 let mut sum = 0.0_f64;
                                 let mut cnt = 0_u32;
                                 for &(jla, dlon) in offsets {
@@ -2811,6 +2909,10 @@ impl HaloHorizontalPlan {
                 let eval_chunk = |out_c: &mut [T], st_c: &[u32]| match method {
                     InterpolationMethod::Nearest => {
                         for (o, s) in out_c.iter_mut().zip(st_c.chunks_exact(slen)) {
+                            if CHECK_NONFINITE && s[0] == INVALID_HALO_IDX {
+                                *o = nan;
+                                continue;
+                            }
                             let mut found = pundef;
                             for &idx in s {
                                 let v = src[idx as usize];
@@ -2824,6 +2926,10 @@ impl HaloHorizontalPlan {
                     }
                     InterpolationMethod::Average => {
                         for (o, s) in out_c.iter_mut().zip(st_c.chunks_exact(slen)) {
+                            if CHECK_NONFINITE && s[0] == INVALID_HALO_IDX {
+                                *o = nan;
+                                continue;
+                            }
                             let mut sum = 0.0_f64;
                             let mut cnt = 0_u32;
                             for &idx in s {

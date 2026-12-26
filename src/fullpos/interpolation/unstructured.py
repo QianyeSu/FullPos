@@ -1151,6 +1151,38 @@ def voronoi_interpolate(
     )
 
 
+def _remap_connectivity_to_valid_idx(
+    conn: dict[str, object],
+    *,
+    valid_idx: np.ndarray,
+    npoints: int,
+) -> dict[str, object]:
+    if conn.get("ny") is not None or conn.get("nx") is not None:
+        raise ValueError(
+            "curvilinear (ny, nx) FE connectivity is not supported for partial space_view grids"
+        )
+    inv_map = np.full(int(npoints), -1, dtype=np.int64)
+    inv_map[valid_idx] = np.arange(int(valid_idx.size), dtype=np.int64)
+
+    def _remap_arr(raw: Any, name: str) -> Any:
+        if raw is None:
+            return None
+        arr = np.asarray(raw, dtype=np.int64)
+        if np.any(arr < 0) or np.any(arr >= int(npoints)):
+            raise ValueError(f"FE {name} references out-of-range vertex index")
+        mapped = inv_map[arr]
+        if np.any(mapped < 0):
+            raise ValueError(f"FE {name} references off-disk space_view vertex")
+        return np.ascontiguousarray(mapped, dtype=np.uint32)
+
+    return {
+        **conn,
+        "triangles": _remap_arr(conn.get("triangles"), "triangles"),
+        "quads": _remap_arr(conn.get("quads"), "quads"),
+        "cell_vertices": _remap_arr(conn.get("cell_vertices"), "cell_vertices"),
+    }
+
+
 def _resolve_fe_connectivity_kwargs(
     src: dict[str, object],
     *,
@@ -1166,8 +1198,10 @@ def _resolve_fe_connectivity_kwargs(
     has_explicit = any(
         x is not None for x in (triangles, quads, cell_offsets, cell_vertices, ny, nx)
     )
+    valid_idx_raw = src.get("valid_idx")
+    valid_idx = None if valid_idx_raw is None else np.asarray(valid_idx_raw)
     if has_explicit:
-        return {
+        conn: dict[str, object] = {
             "triangles": triangles,
             "quads": quads,
             "cell_offsets": cell_offsets,
@@ -1177,6 +1211,14 @@ def _resolve_fe_connectivity_kwargs(
             "periodic_x": bool(False if periodic_x is None else periodic_x),
             "tripolar_north": bool(False if tripolar_north is None else tripolar_north),
         }
+        if valid_idx is not None:
+            npoints: int = src["npoints"]  # type: ignore[assignment]
+            return _remap_connectivity_to_valid_idx(
+                conn,
+                valid_idx=valid_idx,
+                npoints=npoints,
+            )
+        return conn
 
     grid = src["grid"]
     src_shape: tuple[int, ...] = src["shape"]  # type: ignore[assignment]
@@ -1247,7 +1289,7 @@ def _resolve_fe_connectivity_kwargs(
             "tripolar_north": False,
         }
     if isinstance(grid, ProjectedGrid):
-        if grid.projection == "space_view" and src.get("valid_idx") is not None:
+        if grid.projection == "space_view" and valid_idx is not None:
             valid_2d = grid.earth_disk_mask()
             cell_ok = (
                 valid_2d[:-1, :-1] & valid_2d[:-1, 1:] & valid_2d[1:, 1:] & valid_2d[1:, :-1]
@@ -1258,9 +1300,12 @@ def _resolve_fe_connectivity_kwargs(
                     "space_view source grid has no on-disk 2x2 quad cells for finite-element interpolation"
                 )
             v00 = jj * int(grid.nx) + ii
-            quads_arr = np.column_stack(
+            raw_quads = np.column_stack(
                 [v00, v00 + 1, v00 + int(grid.nx) + 1, v00 + int(grid.nx)]
-            ).astype(np.uint32, copy=False)
+            )
+            inv_map = np.full(int(grid.ny) * int(grid.nx), -1, dtype=np.int64)
+            inv_map[valid_idx] = np.arange(int(valid_idx.size), dtype=np.int64)
+            quads_arr = np.ascontiguousarray(inv_map[raw_quads], dtype=np.uint32)
             return {
                 "triangles": None,
                 "quads": quads_arr,
@@ -1438,22 +1483,13 @@ def fe_interpolate(
             hdims=None if pre_hdims is None else pre_hdims[0],
             grid=src_info.get("grid"),
         )
-        return _execute_array_or_da(
-            obj,
-            src=src_info,
-            tgt=tgt,
-            raw_mask=raw_mask,
-            axis=axis,
-            method_label="fe",
-            keep_attrs=keep_attrs,
-            chunk_size=chunk_size,
-            chunks=chunks,
-            num_threads=num_threads,
-            pre_hdims=pre_hdims,
-            kernel_call=lambda flat, mask_arg: fn(
-                flat,
-                src_info["lats_rad"],
-                src_info["lons_rad"],
+        def _fe_kernel(flat, mask_arg):
+            s_lats, s_lons, flat_s, mask_s, idx = _subset_valid_source(src_info, flat, mask_arg)
+            eff_s_lsm = s_lsm if (s_lsm is None or idx is None) else s_lsm[idx]
+            return fn(
+                flat_s,
+                s_lats,
+                s_lons,
                 tgt["lats_rad"],
                 tgt["lons_rad"],
                 triangles=conn["triangles"],
@@ -1464,9 +1500,9 @@ def fe_interpolate(
                 nx=conn["nx"],
                 periodic_x=conn["periodic_x"],
                 tripolar_north=conn["tripolar_north"],
-                src_lsm=s_lsm,
+                src_lsm=eff_s_lsm,
                 tgt_lsm=t_lsm,
-                src_mask=mask_arg,
+                src_mask=mask_s,
                 quad_mode=quad_mode,
                 projection_fail=projection_fail,
                 missing_mode=policy,
@@ -1479,7 +1515,21 @@ def fe_interpolate(
                 quad_newton_max_iters=(
                     None if quad_newton_max_iters is None else int(quad_newton_max_iters)
                 ),
-            ),
+            )
+
+        return _execute_array_or_da(
+            obj,
+            src=src_info,
+            tgt=tgt,
+            raw_mask=raw_mask,
+            axis=axis,
+            method_label="fe",
+            keep_attrs=keep_attrs,
+            chunk_size=chunk_size,
+            chunks=chunks,
+            num_threads=num_threads,
+            pre_hdims=pre_hdims,
+            kernel_call=_fe_kernel,
         )
 
     return _dispatch_unstructured_entry(
@@ -1524,10 +1574,17 @@ def fe_longest_diagonal(
         tripolar_north=tripolar_north,
     )
     fn = _load_native_fn("fe_longest_diagonal")
+    valid_idx = src.get("valid_idx")
+    s_lats: np.ndarray = src["lats_rad"]  # type: ignore[assignment]
+    s_lons: np.ndarray = src["lons_rad"]  # type: ignore[assignment]
+    if valid_idx is not None:
+        idx = np.asarray(valid_idx)
+        s_lats = s_lats[idx]
+        s_lons = s_lons[idx]
     return float(
         fn(
-            src["lats_rad"],
-            src["lons_rad"],
+            s_lats,
+            s_lons,
             triangles=conn["triangles"],
             quads=conn["quads"],
             cell_offsets=conn["cell_offsets"],
