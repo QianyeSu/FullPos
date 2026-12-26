@@ -264,6 +264,7 @@ def _run_surface_to_column_op(
     history_op: str,
     resolved_constants: Any,
     resolved_hd: Any,
+    force_f64_out: bool = False,
     max_mem: int | float | str | None,
     clamp_low_ram: bool | None,
     num_threads: int | None,
@@ -368,7 +369,7 @@ def _run_surface_to_column_op(
         stitched = {}
         for slot_idx, (key, kind) in enumerate(output_specs):
             lev_len = nlev + 1 if kind == "half" else nlev
-            out_dt = np.dtype(np.float64) if resolved_hd == "f64_only" else work_dtype
+            out_dt = np.dtype(np.float64) if force_f64_out else work_dtype
             out_chunks = (*sp_chunks[:out_v_axis], (lev_len,), *sp_chunks[out_v_axis:])
             stitched[key] = lazy_da.map_blocks(
                 lambda blk, _s=slot_idx: blk.item()[_s],
@@ -430,10 +431,9 @@ def _run_surface_to_column_op(
     vdim_half = half_level_dim or f"{vdim_full}_half"
     base_attrs = dict(ps_norm.attrs) if keep_attrs else {}
     if keep_attrs:
-        hist_hd = None if resolved_hd == "f64_only" else resolved_hd
         base_attrs = append_history(
             base_attrs,
-            _format_hd_history(history_op, resolved_constants, hist_hd),
+            _format_hd_history(history_op, resolved_constants, resolved_hd),
         )
     wrapped: dict[str, Any] = {}
     for key, kind in output_specs:
@@ -503,7 +503,7 @@ def diagnose_gphpre_extended(
         ),
         kernel=_kernel, operator="diagnose_gphpre_extended",
         history_op="fullpos diagnose_gphpre_extended", resolved_constants=resolved_tc,
-        resolved_hd="f64_only", max_mem=max_mem, clamp_low_ram=clamp_low_ram,
+        resolved_hd=resolved_hd, force_f64_out=True, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
         num_threads=num_threads, keep_attrs=keep_attrs,
     )
 

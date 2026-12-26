@@ -23,6 +23,7 @@ from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
 from ..spectral import spectral_synthesis, spectral_vordiv
 from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
 from ._level_order import pressure_levels_reversed
+from ._stream_dispatch import resolve_leading_chunks_arg
 from .column_cumsum import _build_cumsum_da_coords, _iter_nd_non_vertical_slices
 from .column_integral import (
     _align_matching_da,
@@ -629,6 +630,14 @@ def _vertical_velocity_impl(
                 p_1d=None if coord_mode == "hybrid" else p_obj,
             )
         )
+        need_stream_grid = (div is None) or (
+            coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None
+        )
+        if can_stream and need_stream_grid and grid_obj is not None and lead_chunks is not None:
+            hdims = set(_find_horiz_dims_da(ref_da, vdim, _grid_horiz_shape(grid_obj)))
+            lead_chunks = {k: v for k, v in lead_chunks.items() if k not in hdims} or None
+        if not can_stream and lead_chunks is None and chunks is not None:
+            lead_chunks = resolve_leading_chunks_arg(chunks, ref_da.dims, vdim=vdim, label="input")
         if should_stream and not can_stream and lead_chunks is None:
             lead_chunks = _auto_lead_chunks_for_budget(
                 ref_da,

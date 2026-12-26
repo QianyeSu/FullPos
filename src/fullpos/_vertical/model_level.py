@@ -19,8 +19,8 @@ from ._stream_dispatch import (
     is_temperature_name,
     leading_chunk_selections,
     output_selection,
-    parse_chunks_arg,
     resolve_hybrid_target_geometry,
+    resolve_leading_chunks_arg,
     resolve_leading_slab_chunks,
     resolve_surface_pressure,
     slice_aligned,
@@ -496,7 +496,7 @@ def _interpolate_model_levels_apache(
     out_shape = tuple(nout if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
     out_names = [t_n] + ([u_n, v_n] if has_uv and u_n is not None and v_n is not None else []) + ([q_n] if has_q and q_n is not None else []) + tracer_names
     work_dtype = _detect_apache_work_dtype(obj, out_names)
-    _, lead_chunks = parse_chunks_arg(chunks, hybrid_dim)
+    lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
     # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
     eff_chunks = (
         lead_chunks

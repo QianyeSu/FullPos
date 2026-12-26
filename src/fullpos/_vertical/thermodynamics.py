@@ -26,7 +26,9 @@ from ._stream_dispatch import (
     flatten_surface_columns,
     leading_chunk_selections,
     output_selection,
+    parse_chunks_arg,
     pressure_coord_in_pa,
+    resolve_leading_chunks_arg,
     resolve_surface_pressure,
     slice_aligned,
     validate_hybrid_data_array,
@@ -122,19 +124,7 @@ _validate_matching_field = validate_matching_field
 
 def _validate_chunks_for_dims(chunks: Any, dims: tuple[Any, ...], label: str) -> None:
     """Validate ``chunks`` integer or dimension mapping against ``dims``."""
-    if isinstance(chunks, bool):
-        raise ValueError("chunks must be an int or mapping")
-    if isinstance(chunks, int):
-        if int(chunks) <= 0:
-            raise ValueError("chunk sizes must be positive")
-        return
-    if chunks is not None:
-        unknown = set(chunks) - set(dims)
-        if unknown:
-            raise ValueError(f"chunks contains dimensions not present in {label}: {sorted(unknown)}")
-        for size in chunks.values():
-            if int(size) <= 0:
-                raise ValueError("chunk sizes must be positive")
+    resolve_leading_chunks_arg(chunks, dims, label=label)
 
 
 def _resolve_pressure_arg(
@@ -444,7 +434,7 @@ def diagnose_tropopause(
                 coriolis=coriolis,
                 pv_threshold=pv_threshold,
                 source_grid=source_grid,
-                chunks=chunks if isinstance(chunks, dict) else None,
+                chunks=chunks,
                 keep_attrs=keep_attrs,
                 constants=tc,
             )
@@ -505,6 +495,13 @@ def diagnose_tropopause(
         )
         use_streaming_acc = coord_mode == "hybrid" and geopotential is None and should_stream
         if not use_streaming_acc:
+            if lead_chunks is None and chunks is not None:
+                lead_chunks = resolve_leading_chunks_arg(
+                    chunks,
+                    temperature.dims,
+                    vdim=vert_dim,
+                    label="temperature",
+                )
             lead_chunks = _auto_lead_chunks_for_budget(
                 temperature,
                 vdim=vert_dim,
@@ -666,7 +663,7 @@ def _diagnose_pv_tropopause(
     coriolis: xr.DataArray | None,
     pv_threshold: float,
     source_grid: str | GaussianGrid | None,
-    chunks: dict[str, int] | None,
+    chunks: Any,
     keep_attrs: bool,
     constants=None,
 ) -> xr.Dataset:
@@ -748,10 +745,16 @@ def _diagnose_pv_tropopause(
             "geopotential": z_b,
         }
 
+    pv_lead_chunks = resolve_leading_chunks_arg(
+        chunks,
+        temperature.dims,
+        vdim=hybrid_dim,
+        label="temperature",
+    )
     surf_dims, surf_coords, out_arrays = _run_surface_diagnostic_chunks(
         temperature,
         vert_dim=hybrid_dim,
-        lead_chunks=chunks,
+        lead_chunks=pv_lead_chunks,
         out_specs=(
             ("pressure", np.dtype(np.float64), False),
             ("temperature", np.dtype(np.float64), False),
@@ -841,7 +844,13 @@ def diagnose_vertical_velocity(
             norm_levels.size if d == hybrid_dim else vertical_velocity.sizes[d]
             for d in vertical_velocity.dims
         )
-        selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=hybrid_dim, chunks=chunks))
+        lead_chunks = resolve_leading_chunks_arg(
+            chunks,
+            vertical_velocity.dims,
+            vdim=hybrid_dim,
+            label="vertical_velocity",
+        )
+        selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=hybrid_dim, chunks=lead_chunks))
         single_chunk = len(selections) == 1
         out_vals = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
         ppvvel_fn = _native_vertical_fn("pressure_ppvvel")
@@ -962,7 +971,13 @@ def diagnose_vertical_velocity(
         and (specific_humidity is None or specific_humidity.dtype == np.float32)
     )
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
-    selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=vert_dim, chunks=chunks))
+    lead_chunks = resolve_leading_chunks_arg(
+        chunks,
+        vertical_velocity.dims,
+        vdim=vert_dim,
+        label="vertical_velocity",
+    )
+    selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=vert_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1
     out_vals = None if single_chunk else np.empty(vertical_velocity.shape, dtype=out_dtype)
     conv_fn = _native_vertical_fn("convert_vertical_velocity")
@@ -1593,6 +1608,13 @@ def diagnose_srh(
         )
         use_streaming_acc = not use_geop and resolved_motion == "explicit" and should_stream
         if not use_streaming_acc:
+            if lead_chunks is None and chunks is not None:
+                lead_chunks = resolve_leading_chunks_arg(
+                    chunks,
+                    u.dims,
+                    vdim=vert_dim,
+                    label="u",
+                )
             lead_chunks = _auto_lead_chunks_for_budget(
                 u,
                 vdim=vert_dim,
@@ -1777,7 +1799,12 @@ def _run_da_per_col_thermo(
 ) -> np.ndarray:
     """Execute a per-column xarray thermo kernel across budget-bounded leading slabs."""
     n_fields = sum(f is not None for f in fields) + 1
-    explicit_map = chunks if isinstance(chunks, Mapping) else None
+    explicit_map = resolve_leading_chunks_arg(
+        chunks,
+        primary.dims,
+        vdim=vert_dim,
+        label="input",
+    )
     eff_chunks = _auto_lead_chunks_for_budget(
         primary,
         vdim=vert_dim,
@@ -1843,7 +1870,14 @@ def _run_per_col_thermo(
     call_fn,
 ) -> np.ndarray:
     """Execute a per-column NumPy thermo kernel with ``ResourceBudget`` column batching."""
+    if primary.ndim < 2:
+        raise ValueError(f"{op_name} expects at least 2D array (..., nlev), got shape {primary.shape}")
     lead_shape, nlev = primary.shape[:-1], primary.shape[-1]
+    for f in fields:
+        if f is not None and f.shape != primary.shape:
+            raise ValueError(
+                f"{op_name} auxiliary field shape {f.shape} must match primary shape {primary.shape}"
+            )
     ncol = _prod(lead_shape)
     n_fields = 1 + sum(f is not None for f in fields) + 1
     batch_cols = _resolve_col_batch_size(
@@ -1856,16 +1890,34 @@ def _run_per_col_thermo(
     if pressure is not None:
         p_arr = pressure_array_in_pa(pressure, dtype=np.float64)
         is_p_1d = p_arr.ndim == 1
+        if is_p_1d:
+            if p_arr.shape != (nlev,):
+                raise ValueError(
+                    f"{op_name} 1D pressure shape {p_arr.shape} must match level count ({nlev},)"
+                )
+        elif p_arr.shape != primary.shape:
+            raise ValueError(
+                f"{op_name} pressure shape {p_arr.shape} must match primary shape {primary.shape}"
+            )
         fn = _native_vertical_fn(pres_fn_name)
         ak_1d = bk_1d = ps_1d = None
     else:
         if hybrid_coefficients is None or surface_pressure is None:
             raise ValueError(f"{op_name} requires `pressure` or (`hybrid_coefficients`, `surface_pressure`)")
         ak, bk = hybrid_coefficients
-        ak_1d = np.ascontiguousarray(ak, dtype=np.float64)
-        bk_1d = np.ascontiguousarray(bk, dtype=np.float64)
+        ak_1d = np.ascontiguousarray(ak, dtype=np.float64).reshape(-1)
+        bk_1d = np.ascontiguousarray(bk, dtype=np.float64).reshape(-1)
+        if ak_1d.size != bk_1d.size or ak_1d.size != nlev + 1:
+            raise ValueError(
+                f"{op_name} hybrid coefficients length ({ak_1d.size}, {bk_1d.size}) must equal nlev + 1 ({nlev + 1})"
+            )
         ps_norm = normalize_surface_pressure_to_pa(surface_pressure, allow_lnsp=True, update_attrs=True)
-        ps_1d = np.ascontiguousarray(np.asarray(ps_norm, dtype=np.float64).reshape(-1))
+        ps_arr = np.asarray(ps_norm, dtype=np.float64)
+        if ps_arr.shape != lead_shape:
+            raise ValueError(
+                f"{op_name} surface_pressure shape {ps_arr.shape} must match leading shape {lead_shape}"
+            )
+        ps_1d = np.ascontiguousarray(ps_arr).reshape(-1)
         p_arr = None
         is_p_1d = False
         fn = _native_vertical_fn(hyb_fn_name)
@@ -2006,7 +2058,7 @@ def pressure_pp2dint(
     surface_pressure=None,
     hybrid_coefficients=None,
     log_pressure: bool = False,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
     keep_attrs: bool = True,
 ):
     """Interpolate hybrid-level fields to constant or per-column pressures using OpenIFS ``PP2DINT``.
@@ -2029,6 +2081,7 @@ def pressure_pp2dint(
         )
         ps = resolve_surface_pressure(values, surface_pressure=surface_pressure)
         out_dtype = np.dtype(np.float32) if values.dtype == np.float32 else np.dtype(np.float64)
+        lead_chunks = resolve_leading_chunks_arg(chunks, values.dims, vdim=vert_dim, label="values")
 
         if levels is not None:
             lv = _normalize_diagnostic_pressure_levels(levels)
@@ -2036,7 +2089,7 @@ def pressure_pp2dint(
             vert_axis = values.dims.index(vert_dim)
             out_shape = tuple(nout if i == vert_axis else s for i, s in enumerate(values.shape))
             out_dims = tuple("isobaricInPa" if d == vert_dim else str(d) for d in values.dims)
-            selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=chunks))
+            selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=lead_chunks))
             single_chunk = len(selections) == 1
             out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
             fn = _native_vertical_fn("pressure_pp2dint")
@@ -2112,14 +2165,20 @@ def pressure_pp2dint(
         else:
             tgt_vert_dim = "target_level"
             expected_tgt_dims = tuple(lead_dims) + (tgt_vert_dim,)
+            expected_lead_shape = tuple(values.sizes[d] for d in lead_dims)
+            tgt_arr = pressure_array_in_pa(target_pressures)
+            if tgt_arr.ndim != len(expected_tgt_dims) or tgt_arr.shape[:-1] != expected_lead_shape:
+                raise ValueError(
+                    f"target_pressures shape {tgt_arr.shape} must have leading shape {expected_lead_shape} for dims {expected_tgt_dims}"
+                )
             tgt_da = xr_mod.DataArray(
-                np.asarray(target_pressures, dtype=np.float64),
+                tgt_arr,
                 dims=expected_tgt_dims,
             )
         nout = tgt_da.sizes[tgt_vert_dim]
         out_dims = expected_tgt_dims
         out_shape = tuple(values.sizes[d] for d in lead_dims) + (nout,)
-        selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=chunks))
+        selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=lead_chunks))
         single_chunk = len(selections) == 1
         out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
         fn = _native_vertical_fn("column_pressure_pp2dint")
@@ -2160,27 +2219,41 @@ def pressure_pp2dint(
         )
 
     # NumPy path
+    parse_chunks_arg(chunks, None)
     if hybrid_coefficients is None or surface_pressure is None:
         raise ValueError("pressure_pp2dint requires `hybrid_coefficients=(ak, bk)` and `surface_pressure`")
     ak, bk = hybrid_coefficients
-    ak_1d = np.ascontiguousarray(ak, dtype=np.float64)
-    bk_1d = np.ascontiguousarray(bk, dtype=np.float64)
-    ps_norm = normalize_surface_pressure_to_pa(surface_pressure, allow_lnsp=True, update_attrs=True)
-    ps_1d = np.ascontiguousarray(np.asarray(ps_norm, dtype=np.float64).reshape(-1))
+    ak_1d = np.ascontiguousarray(ak, dtype=np.float64).reshape(-1)
+    bk_1d = np.ascontiguousarray(bk, dtype=np.float64).reshape(-1)
     arr = np.asarray(values)
     if arr.ndim < 2:
         raise ValueError("pressure_pp2dint expects at least 2D array (..., nlev)")
     out_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     lead_shape, nlev = arr.shape[:-1], arr.shape[-1]
+    if ak_1d.size != bk_1d.size or ak_1d.size != nlev + 1:
+        raise ValueError(
+            f"pressure_pp2dint hybrid coefficients length ({ak_1d.size}, {bk_1d.size}) must equal nlev + 1 ({nlev + 1})"
+        )
+    ps_norm = normalize_surface_pressure_to_pa(surface_pressure, allow_lnsp=True, update_attrs=True)
+    ps_arr = np.asarray(ps_norm, dtype=np.float64)
+    if ps_arr.shape != lead_shape:
+        raise ValueError(
+            f"pressure_pp2dint surface_pressure shape {ps_arr.shape} must match leading shape {lead_shape}"
+        )
+    ps_1d = np.ascontiguousarray(ps_arr).reshape(-1)
     v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
     if levels is not None:
         lv = pressure_array_in_pa(levels, ravel=True)
         res = _native_vertical_fn("pressure_pp2dint")(v_2d, ak_1d, bk_1d, ps_1d, lv, bool(log_pressure))
         return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (int(lv.size),))
     tgt = pressure_array_in_pa(target_pressures)
+    if tgt.ndim != arr.ndim or tgt.shape[:-1] != lead_shape:
+        raise ValueError(
+            f"pressure_pp2dint target_pressures shape {tgt.shape} must have leading shape {lead_shape}"
+        )
     nout = tgt.shape[-1]
     res = _native_vertical_fn("column_pressure_pp2dint")(
-        v_2d, ak_1d, bk_1d, ps_1d, tgt.reshape((-1, nout)), bool(log_pressure)
+        v_2d, ak_1d, bk_1d, ps_1d, np.ascontiguousarray(tgt).reshape((-1, nout)), bool(log_pressure)
     )
     return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
 
@@ -2408,7 +2481,7 @@ def ctvtot(
     specific_humidity,
     *,
     to_virtual: bool = True,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
@@ -2439,7 +2512,11 @@ def ctvtot(
                 n_3d_fields=2,
                 include_output_3d=True,
                 name="ctvtot",
-                explicit_chunks=chunks if isinstance(chunks, Mapping) else None,
+                explicit_chunks=resolve_leading_chunks_arg(
+                    chunks,
+                    temperature.dims,
+                    label="temperature",
+                ),
             )
             selections = list(leading_chunk_selections(temperature, hybrid_dim="__none__", chunks=eff_chunks))
             single_chunk = len(selections) == 1

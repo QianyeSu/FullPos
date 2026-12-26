@@ -34,6 +34,8 @@ from ._stream_dispatch import (
     _PRESSURE_DIM_CANDIDATES,
     detect_vertical_dim,
     leading_chunk_selections,
+    parse_chunks_arg,
+    resolve_leading_chunks_arg,
     slice_aligned,
     view_da_strided_3d,
     view_nd_strided_3d,
@@ -274,6 +276,8 @@ def _slice_weather_obj(
     selection: dict[str, slice],
     template_dims: tuple[str, ...],
     vert_dim: str | None = None,
+    *,
+    allow_surface_slice: bool = True,
 ) -> np.ndarray | None:
     if obj is None:
         return None
@@ -285,11 +289,31 @@ def _slice_weather_obj(
         return arr
     if arr.ndim == len(template_dims):
         return arr[tuple(selection.get(d, slice(None)) for d in template_dims)]
-    if vert_dim is not None:
+    if allow_surface_slice and vert_dim is not None:
         surf_dims = tuple(d for d in template_dims if d != vert_dim)
         if arr.ndim == len(surf_dims):
             return arr[tuple(selection.get(d, slice(None)) for d in surf_dims)]
     return arr
+
+
+def _slice_stream_aux_obj(
+    obj: Any,
+    selection: dict[str, slice],
+    template_dims: tuple[str, ...],
+    vert_dim: str,
+) -> Any:
+    """Slice an auxiliary streaming field along ``selection`` without materializing DataArrays."""
+    if obj is None:
+        return None
+    if is_dataarray(obj):
+        return slice_aligned(obj, selection)
+    return _slice_weather_obj(
+        obj,
+        selection,
+        template_dims,
+        vert_dim,
+        allow_surface_slice=False,
+    )
 
 
 def _resolve_array_hybrid_and_axis(
@@ -476,13 +500,13 @@ def _resolve_weather_da_coords(
         if is_dataarray(p_obj):
             p_obj = _align_labeled_obj(p_obj, t_dims, vdim)
         return ("pressure", None, None, None, p_obj, height_obj)
-    if height_obj is not None:
-        return ("height", None, None, None, None, height_obj)
     if vdim in da.coords and (
         vdim in _PRESSURE_DIM_CANDIDATES
         or pressure_unit_scale_to_pa(da.coords[vdim].attrs.get("units")) is not None
     ):
-        return ("pressure", None, None, None, pressure_to_pa_obj(da.coords[vdim], dim_name=vdim), None)
+        return ("pressure", None, None, None, pressure_to_pa_obj(da.coords[vdim], dim_name=vdim), height_obj)
+    if height_obj is not None:
+        return ("height", None, None, None, None, height_obj)
     if allow_height_coord and vdim in _HEIGHT_DIM_CANDIDATES and vdim in da.coords:
         return ("height", None, None, None, None, np.asarray(da.coords[vdim].values))
     eff_hc = (ak, bk) if (hybrid_coefficients is None and ak is not None and bk is not None) else hybrid_coefficients
@@ -772,7 +796,7 @@ def _freezing_level(
     )
 
     def _run_block(selection: dict[str, slice], t_blk: Any, block_surf_shape: tuple[int, ...]) -> dict[str, np.ndarray]:
-        q_blk = slice_aligned(q_obj, selection)
+        q_blk = _slice_stream_aux_obj(q_obj, selection, t_dims, vdim)
         zs_blk = _slice_weather_obj(zs_aligned, selection, t_dims, vdim)
         if use_streaming_acc:
             from .streaming import StreamingFreezingLevelAccumulator
@@ -1163,7 +1187,7 @@ def diagnose_wind_gust(
                 def _run_gust_block(
                     selection: dict[str, slice], u_blk: Any, b_shape: tuple[int, ...]
                 ) -> dict[str, np.ndarray]:
-                    v_blk = slice_aligned(v_blk_da, selection)
+                    v_blk = _slice_stream_aux_obj(v_blk_da, selection, u_dims, vdim)
                     sp_blk_g = _slice_weather_obj(sp_obj, selection, u_dims, vdim)
                     acc = _build_wind_gust_accumulator(
                         ak_np,
@@ -1324,11 +1348,11 @@ def diagnose_wind_gust(
         if template is not None:
             t_dims = tuple(str(d) for d in template.dims)
             out_dtype = _resolve_weather_work_dtype(*opt_inputs)
-            explicit_chunks: dict[str, int] | None = None
-            if isinstance(chunks, int) and chunks > 0 and t_dims:
-                explicit_chunks = {t_dims[0]: int(chunks)}
-            elif isinstance(chunks, Mapping):
-                explicit_chunks = {str(k): int(v) for k, v in chunks.items() if str(k) in t_dims and int(v) > 0}
+            explicit_chunks = resolve_leading_chunks_arg(
+                chunks,
+                t_dims,
+                label="diagnose_wind_gust",
+            )
             lead_chunks = _auto_lead_chunks_for_budget(
                 template,
                 vdim=None,
@@ -1358,7 +1382,8 @@ def diagnose_wind_gust(
         assert u10_np is not None
         out_dtype = _resolve_weather_work_dtype(*np_opts)
         ncol = _prod(u10_np.shape)
-        explicit_batch = int(chunks) if isinstance(chunks, int) and int(chunks) > 0 else None
+        v_chk, lead_chk = parse_chunks_arg(chunks, None)
+        explicit_batch = v_chk if v_chk is not None else (next(iter(lead_chk.values())) if lead_chk else None)
         batch_cols = _resolve_col_batch_size(
             ncol,
             1,
@@ -1705,7 +1730,7 @@ def _ptype(
             pr_flat = _flatten_surface(_slice_weather_obj(pr_obj, selection, t_dims, vdim), target_shape=block_surf_shape)
             q_blk: Any = None
             if q_obj is not None and use_wet_bulb:
-                q_blk = slice_aligned(q_obj, selection) if is_dataarray(q_obj) else _slice_weather_obj(q_obj, selection, t_dims, vdim)
+                q_blk = _slice_stream_aux_obj(q_obj, selection, t_dims, vdim)
             acc = StreamingPrecipitationTypeAccumulator.hybrid(
                 ak_np,
                 bk_np,
@@ -2131,6 +2156,7 @@ def _cloud_base(
         surface_pressure=surface_pressure,
         hybrid_coefficients=hybrid_coefficients,
         ds=ds,
+        height_obj=h_obj,
         allow_height_coord=True,
     )
     if coord_mode == "height" and h_obj is None:
@@ -2170,8 +2196,8 @@ def _cloud_base(
         if use_streaming_acc:
             from .streaming import StreamingCloudBaseAccumulator
 
-            t_blk = slice_aligned(t_obj, selection)
-            q_blk = slice_aligned(q_obj, selection)
+            t_blk = _slice_stream_aux_obj(t_obj, selection, cc_dims, vdim)
+            q_blk = _slice_stream_aux_obj(q_obj, selection, cc_dims, vdim)
             sp_blk = _slice_weather_obj(sp_obj, selection, cc_dims, vdim)
             sp_cols = _flatten_surface(sp_blk, target_shape=block_surf_shape)
             acc = StreamingCloudBaseAccumulator.hybrid(
@@ -2214,10 +2240,10 @@ def _cloud_base(
             }
         zb_b, zc_b, zba_b, zca_b, pb_b, pc_b = fn(
             _slice_weather_obj(cc_blk, {}, cc_dims, vdim),
-            pressure=_slice_weather_obj(p_obj, selection, cc_dims, vdim),
-            height=_slice_weather_obj(h_obj, selection, cc_dims, vdim),
-            temperature=_slice_weather_obj(t_obj, selection, cc_dims, vdim),
-            specific_humidity=_slice_weather_obj(q_obj, selection, cc_dims, vdim),
+            pressure=_slice_weather_obj(p_obj, selection, cc_dims, vdim, allow_surface_slice=False),
+            height=_slice_weather_obj(h_obj, selection, cc_dims, vdim, allow_surface_slice=False),
+            temperature=_slice_weather_obj(t_obj, selection, cc_dims, vdim, allow_surface_slice=False),
+            specific_humidity=_slice_weather_obj(q_obj, selection, cc_dims, vdim, allow_surface_slice=False),
             ak=ak_np,
             bk=bk_np,
             surface_pressure=_slice_weather_obj(sp_obj, selection, cc_dims, vdim),

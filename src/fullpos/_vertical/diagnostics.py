@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -37,9 +38,9 @@ from ._stream_dispatch import (
     is_streaming_dataarray,
     leading_chunk_selections,
     output_selection,
-    parse_chunks_arg,
     pressure_coord_in_pa,
     resolve_interp_streaming_plan,
+    resolve_leading_chunks_arg,
     resolve_leading_slab_chunks,
     resolve_surface_pressure,
     slice_aligned,
@@ -216,7 +217,7 @@ def diagnose_potential_vorticity(
     specific_humidity: xr.DataArray | None = None,
     source_grid: str | GaussianGrid | None = None,
     ntrunc: int | None = None,
-    chunks: dict[str, int] | None = None,
+    chunks: dict[str, int] | int | None = None,
     hybrid_coefficients=None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
@@ -327,7 +328,13 @@ def diagnose_potential_vorticity(
         assert grid is not None and horizontal_dims is not None
         _validate_spectral_chunks(temperature, hybrid_dim=hybrid_dim, horizontal_dims=horizontal_dims, chunks=chunks)
         eff_ntrunc = _normalize_ntrunc(grid, ntrunc)
-        _, lead_chunks = parse_chunks_arg(chunks, hybrid_dim)
+        lead_chunks = resolve_leading_chunks_arg(
+            chunks,
+            temperature.dims,
+            vdim=hybrid_dim,
+            exclude_dims=horizontal_dims,
+            label="temperature",
+        )
         if lead_chunks is None and auto_stream is not False:
             lead_chunks = resolve_leading_slab_chunks(
                 temperature,
@@ -339,7 +346,12 @@ def diagnose_potential_vorticity(
             )
     else:
         validate_hybrid_data_array(temperature, chunks=chunks, variable_name="temperature")
-        _, lead_chunks = parse_chunks_arg(chunks, hybrid_dim)
+        lead_chunks = resolve_leading_chunks_arg(
+            chunks,
+            temperature.dims,
+            vdim=hybrid_dim,
+            label="temperature",
+        )
         if lead_chunks is None and auto_stream is not False:
             lead_chunks = resolve_leading_slab_chunks(
                 temperature,
@@ -650,18 +662,35 @@ def _validate_spectral_chunks(
     *,
     hybrid_dim: str,
     horizontal_dims: tuple[str, ...],
-    chunks: dict[str, int] | None,
+    chunks: Any,
 ) -> None:
     """Reject chunking that would split a native spectral diagnostic block."""
     if chunks is None:
         return
+    if isinstance(chunks, bool):
+        raise ValueError("chunks must be a mapping or positive integer, not bool")
+    if isinstance(chunks, int):
+        if int(chunks) <= 0:
+            raise ValueError("chunk sizes must be positive")
+        return
+    if not isinstance(chunks, Mapping):
+        raise TypeError(f"chunks must be a mapping, int, or None; got {type(chunks).__name__!r}")
     valid = set(obj.dims) - {hybrid_dim, *horizontal_dims}
-    invalid = [dim for dim in chunks if dim not in valid]
+    invalid = [
+        dim
+        for dim, size in chunks.items()
+        if size not in (None, -1) and dim not in valid
+    ]
     if invalid:
         raise ValueError(
             "PV ECTRANS diagnostics require complete vertical columns and complete horizontal grids; "
             f"chunks may only target leading dimensions {sorted(str(d) for d in valid)}, got invalid keys {invalid}"
         )
+    for size in chunks.values():
+        if size is None or size == -1:
+            continue
+        if isinstance(size, bool) or int(size) <= 0:
+            raise ValueError("chunk sizes must be positive")
 
 
 def _flatten_grid_block(
@@ -1313,11 +1342,7 @@ def diagnose_relative_humidity(
     )
 
     xr = import_xarray()
-    _, lead_chunks = parse_chunks_arg(chunks, None)
-    if lead_chunks is not None:
-        unknown = set(lead_chunks) - set(temperature.dims)
-        if unknown:
-            raise ValueError(f"chunks contains dimensions not present in temperature: {sorted(unknown)}")
+    resolve_leading_chunks_arg(chunks, temperature.dims, label="temperature")
 
     hybrid_dim = _find_hybrid_dim(temperature)
     pressure_dim = next((d for d in _PRESSURE_DIM_NAMES if d in temperature.dims), None)

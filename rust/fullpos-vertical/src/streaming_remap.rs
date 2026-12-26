@@ -67,6 +67,18 @@ fn dispatch_tiles<T: Send>(tiles: Vec<T>, use_par: bool, f: impl Fn(T) + Sync + 
     }
 }
 
+fn dispatch_tiles_try<T: Send>(
+    tiles: Vec<T>,
+    use_par: bool,
+    f: impl Fn(T) -> Result<()> + Sync + Send,
+) -> Result<()> {
+    if use_par {
+        tiles.into_par_iter().try_for_each(f)
+    } else {
+        tiles.into_iter().try_for_each(f)
+    }
+}
+
 /// Cross-chunk conservative pressure-thickness vertical remapping accumulator (`1st-order` and `PPM`).
 ///
 /// Streams source chunks `[k_start, k_stop)` using a 4-cell [`ChunkSeamState`] window and
@@ -110,6 +122,48 @@ pub struct StreamingConservativeRemapAccumulator {
     consumed: bool,
 }
 
+fn validate_monotonic_src_half_levels(vals: &[f64], label: &str) -> Result<bool> {
+    if vals.len() < 2 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{label}: half-level pressures require at least 2 levels"
+        )));
+    }
+    let first = vals[0];
+    let last = vals[vals.len() - 1];
+    if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
+        return Err(FullposError::InvalidArgument(format!(
+            "{label}: half-level pressures must be finite and non-negative"
+        )));
+    }
+    if last > first {
+        let mut prev = first;
+        for (k, &v) in vals.iter().enumerate().skip(1) {
+            if !v.is_finite() || v <= prev {
+                return Err(FullposError::InvalidArgument(format!(
+                    "{label}: half-level pressures must be strictly monotonic (failed at index {k}: {prev} -> {v})"
+                )));
+            }
+            prev = v;
+        }
+        Ok(false)
+    } else if last < first {
+        let mut prev = first;
+        for (k, &v) in vals.iter().enumerate().skip(1) {
+            if !v.is_finite() || v < 0.0 || v >= prev {
+                return Err(FullposError::InvalidArgument(format!(
+                    "{label}: half-level pressures must be strictly monotonic (failed at index {k}: {prev} -> {v})"
+                )));
+            }
+            prev = v;
+        }
+        Ok(true)
+    } else {
+        Err(FullposError::InvalidArgument(format!(
+            "{label}: half-level pressures must be strictly monotonic (endpoints equal: {first})"
+        )))
+    }
+}
+
 fn parse_src_p_half_1d<P: FullposFloat>(
     src_p_half_1d: Option<&[P]>,
     nlev: usize,
@@ -122,7 +176,9 @@ fn parse_src_p_half_1d<P: FullposFloat>(
                     actual: s.len().to_string(),
                 });
             }
-            Ok(s.iter().map(|v| v.to_f64()).collect())
+            let out: Vec<f64> = s.iter().map(|v| v.to_f64()).collect();
+            validate_monotonic_src_half_levels(&out, "p_half_src")?;
+            Ok(out)
         }
         None => Ok(Vec::new()),
     }
@@ -617,7 +673,7 @@ impl StreamingConservativeRemapAccumulator {
             eff_inner,
             tile_w,
         );
-        dispatch_tiles(tiles, use_par, |(o, ci_start, tile)| {
+        dispatch_tiles_try(tiles, use_par, |(o, ci_start, tile)| {
             if n_inner == 1 {
                 process_remap_tile_1d(
                     ci_start,
@@ -627,7 +683,7 @@ impl StreamingConservativeRemapAccumulator {
                     q_chunk,
                     src_half_p,
                     &ctx,
-                );
+                )
             } else {
                 process_remap_tile_strided(
                     o,
@@ -639,9 +695,9 @@ impl StreamingConservativeRemapAccumulator {
                     q_chunk,
                     src_half_p,
                     &ctx,
-                );
+                )
             }
-        });
+        })?;
 
         self.seam
             .commit_chunk_range(k_start, k_stop, self.seam.overlap_levels)?;
@@ -827,7 +883,7 @@ impl StreamingConservativeRemapAccumulator {
                     &self.tgt_p_hi[tgt_off..tgt_off + nout],
                 )
             };
-            let is_desc = self.src_desc[j] != 0;
+            let is_desc = self.src_desc[j] == 2;
 
             if is_ppm {
                 let rbase = j * 5;
@@ -904,13 +960,55 @@ impl StreamingConservativeRemapAccumulator {
 }
 
 #[inline(always)]
-fn order_src_cell(p0: f64, p1: f64, prev_desc: u8) -> (f64, f64, u8) {
-    if p1 < p0 {
-        (p1, p0, 1)
-    } else if p1 > p0 {
-        (p0, p1, 0)
+fn order_src_cell(
+    p0: f64,
+    p1: f64,
+    prev_desc: u8,
+    prev_top: f64,
+    prev_bot: f64,
+    has_prev: bool,
+) -> Result<(f64, f64, u8)> {
+    if !p0.is_finite() || !p1.is_finite() || p0 < 0.0 || p1 < 0.0 {
+        return Err(FullposError::InvalidArgument(
+            "p_half_src: half-level pressures must be finite and non-negative".to_string(),
+        ));
+    }
+    if p0 == p1 {
+        return Err(FullposError::InvalidArgument(format!(
+            "p_half_src: half-level pressures must be strictly monotonic (equal values {p0})"
+        )));
+    }
+    let is_desc = p1 < p0;
+    match prev_desc {
+        0 => {}
+        1 if is_desc => {
+            return Err(FullposError::InvalidArgument(format!(
+                "p_half_src: half-level pressures must be strictly monotonic ({p0} -> {p1})"
+            )));
+        }
+        2 if !is_desc => {
+            return Err(FullposError::InvalidArgument(format!(
+                "p_half_src: half-level pressures must be strictly monotonic ({p0} -> {p1})"
+            )));
+        }
+        _ => {}
+    }
+    if has_prev {
+        if is_desc && p0 != prev_top {
+            return Err(FullposError::InvalidArgument(format!(
+                "p_half_src: half-level pressures must be strictly monotonic and contiguous ({prev_top} -> {p0})"
+            )));
+        }
+        if !is_desc && p0 != prev_bot {
+            return Err(FullposError::InvalidArgument(format!(
+                "p_half_src: half-level pressures must be strictly monotonic and contiguous ({prev_bot} -> {p0})"
+            )));
+        }
+    }
+    if is_desc {
+        Ok((p1, p0, 2))
     } else {
-        (p0, p1, prev_desc)
+        Ok((p0, p1, 1))
     }
 }
 
@@ -924,7 +1022,7 @@ fn process_remap_tile_1d(
     q_chunk: FloatSlice<'_>,
     src_half_p: SrcHalfPressure<'_>,
     ctx: &RemapCtx<'_>,
-) {
+) -> Result<()> {
     let tile_cols = tile.src_desc.len();
     let mut q_buf = RowBuf::new();
     let mut p_buf = RowBuf::new();
@@ -983,11 +1081,19 @@ fn process_remap_tile_1d(
                     SrcHalfPressure::NotNeeded => (0.0, 0.0),
                 }
             };
-            let (a, b, desc) = order_src_cell(p0, p1, tile.src_desc[lj]);
+            let (a, b, desc) = order_src_cell(
+                p0,
+                p1,
+                tile.src_desc[lj],
+                tile.p_all_top[lj],
+                tile.p_all_bot[lj],
+                k_glob > 0,
+            )?;
             tile.src_desc[lj] = desc;
             process_remap_cell(&mut tile, lj, ctx, qv, a, b, t_lo, t_hi);
         }
     }
+    Ok(())
 }
 
 #[inline(never)]
@@ -1002,7 +1108,7 @@ fn process_remap_tile_strided(
     q_chunk: FloatSlice<'_>,
     src_half_p: SrcHalfPressure<'_>,
     ctx: &RemapCtx<'_>,
-) {
+) -> Result<()> {
     let tile_cols = tile.src_desc.len();
     let row_col_start = o * n_inner + ci_start;
     let ps_tile = if ctx.is_hybrid {
@@ -1038,20 +1144,41 @@ fn process_remap_tile_strided(
         }
     }
 
+    let mut desc_1d_state = tile.src_desc[0];
+    let mut top_1d_state = tile.p_all_top[0];
+    let mut bot_1d_state = tile.p_all_bot[0];
     for lk in 0..chunk_levels {
         let k_glob = k_start + lk;
         let q_off = (o * chunk_levels + lk) * n_inner + ci_start;
         let q_row = q_chunk.read_slice_f64(q_off, tile_cols, &mut q_buf);
         let (a_1d, b_1d, desc_1d) = if !ctx.is_hybrid && ctx.has_src_1d {
-            order_src_cell(
+            let res = order_src_cell(
                 ctx.src_p_half_1d[k_glob],
                 ctx.src_p_half_1d[k_glob + 1],
-                tile.src_desc[0],
-            )
+                desc_1d_state,
+                top_1d_state,
+                bot_1d_state,
+                k_glob > 0,
+            )?;
+            desc_1d_state = res.2;
+            top_1d_state = top_1d_state.min(res.0);
+            bot_1d_state = bot_1d_state.max(res.1);
+            res
         } else if !ctx.is_hybrid && !ctx.has_src_1d {
             match src_half_p {
                 SrcHalfPressure::Chunked1d(p_1d_buf) => {
-                    order_src_cell(p_1d_buf[lk], p_1d_buf[lk + 1], tile.src_desc[0])
+                    let res = order_src_cell(
+                        p_1d_buf[lk],
+                        p_1d_buf[lk + 1],
+                        desc_1d_state,
+                        top_1d_state,
+                        bot_1d_state,
+                        k_glob > 0,
+                    )?;
+                    desc_1d_state = res.2;
+                    top_1d_state = top_1d_state.min(res.0);
+                    bot_1d_state = bot_1d_state.max(res.1);
+                    res
                 }
                 SrcHalfPressure::ChunkedNd(_) | SrcHalfPressure::NotNeeded => (0.0, 0.0, 0),
             }
@@ -1107,9 +1234,23 @@ fn process_remap_tile_strided(
             let qv = q_row[lj];
             let (a, b, desc) = if ctx.is_hybrid {
                 let ps_j = ps_tile[lj];
-                order_src_cell(a_k0 + b_k0 * ps_j, a_k1 + b_k1 * ps_j, tile.src_desc[lj])
+                order_src_cell(
+                    a_k0 + b_k0 * ps_j,
+                    a_k1 + b_k1 * ps_j,
+                    tile.src_desc[lj],
+                    tile.p_all_top[lj],
+                    tile.p_all_bot[lj],
+                    k_glob > 0,
+                )?
             } else if matches!(src_half_p, SrcHalfPressure::ChunkedNd(_)) && !ctx.has_src_1d {
-                order_src_cell(p0_row[lj], p1_row[lj], tile.src_desc[lj])
+                order_src_cell(
+                    p0_row[lj],
+                    p1_row[lj],
+                    tile.src_desc[lj],
+                    tile.p_all_top[lj],
+                    tile.p_all_bot[lj],
+                    k_glob > 0,
+                )?
             } else {
                 (a_1d, b_1d, desc_1d)
             };
@@ -1117,6 +1258,7 @@ fn process_remap_tile_strided(
             process_remap_cell(&mut tile, lj, ctx, qv, a, b, t_lo, t_hi);
         }
     }
+    Ok(())
 }
 
 struct RemapCtx<'a> {
@@ -1371,7 +1513,7 @@ fn process_remap_cell(
         }
     }
     let out_base = lj * ctx.nout;
-    let is_desc = tile.src_desc[lj] != 0;
+    let is_desc = tile.src_desc[lj] == 2;
     if !qv.is_finite() {
         if ctx.is_ppm {
             let rbase = lj * 5;
@@ -2544,21 +2686,25 @@ fn eval_interior_point(
         VerticalStreamInterpMode::Ppt { .. } => {
             let st_t = ppsta_t_fast(pt, lnp, icao_zp, thermo.rd(), thermo.g());
             let dev_hi = prev_v0 - st_hi;
-            let dev_lo = v0_k - st_lo;
-            let zxx = if denom == 0.0 {
-                0.0
-            } else {
-                (lnp_hi - lnp) / denom
-            };
-            let t_val = if lnp == lnp_hi {
+            let t_val = if exact_hit || lnp == lnp_hi {
                 st_t + dev_hi
             } else {
+                let dev_lo = v0_k - st_lo;
+                let zxx = if denom == 0.0 {
+                    0.0
+                } else {
+                    (lnp_hi - lnp) / denom
+                };
                 st_t + dev_hi + (dev_lo - dev_hi) * ppt_interior_quad_shape(zxx, zgam)
             };
             (t_val, 0.0)
         }
         VerticalStreamInterpMode::Ppgeop { .. } => {
-            let dep = ppgeop_interior_dep(prev_zfldf, prev_v1, dev_k, lnp, lnp_hi, denom, zgam);
+            let dep = if exact_hit {
+                prev_zfldf
+            } else {
+                ppgeop_interior_dep(prev_zfldf, prev_v1, dev_k, lnp, lnp_hi, denom, zgam)
+            };
             (
                 ppgeop_from_dep(
                     orog_j,

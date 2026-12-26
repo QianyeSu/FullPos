@@ -8530,7 +8530,7 @@ class StreamingPrecipitationTypeAccumulator:
         ak: Any,
         bk: Any,
         ps: Any,
-        top_pressure_pa: float = 30000.0,
+        top_pressure_pa: float = 0.0,
         constants: Any = None,
         input_itemsize: int = 8,
         t_melt: float | None = None,

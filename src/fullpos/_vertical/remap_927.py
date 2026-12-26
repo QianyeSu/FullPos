@@ -47,6 +47,8 @@ from ._hybrid import (
 )
 from ._stream_dispatch import (
     leading_chunk_selections,
+    parse_chunks_arg,
+    resolve_leading_chunks_arg,
     slice_aligned,
     view_nd_strided_3d,
 )
@@ -1196,6 +1198,7 @@ def remap_model_levels_3d(
 
     if not is_dataset(values):
         if isinstance(values, Mapping):
+            parse_chunks_arg(chunks, None)
             with _budget_ctx(max_mem), scoped_threads(num_threads):
                 return _remap_mapping_3d(
                     values,
@@ -1393,13 +1396,13 @@ def remap_model_levels_3d(
         )
 
         exclude_dims = tuple(str(d) for d in t_da.dims if str(d) not in leading_without_v_dims)
-        explicit_chunks_map: dict[str, int] | None = None
-        if isinstance(chunks, Mapping):
-            explicit_chunks_map = {
-                str(k): int(v) for k, v in chunks.items() if str(k) in leading_without_v_dims and int(v) > 0
-            }
-        elif isinstance(chunks, int) and int(chunks) > 0 and leading_without_v_dims:
-            explicit_chunks_map = {leading_without_v_dims[0]: int(chunks)}
+        explicit_chunks_map = resolve_leading_chunks_arg(
+            chunks,
+            t_da.dims,
+            vdim=hybrid_dim,
+            exclude_dims=exclude_dims,
+            label="values",
+        )
 
         n_3d_fields = 1 + (2 if include_uv else 0) + int(include_q) + len(tracer_names)
         lead_chunks = (

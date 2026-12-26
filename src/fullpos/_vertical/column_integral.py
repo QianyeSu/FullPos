@@ -48,6 +48,7 @@ from ._stream_dispatch import (
     detect_vertical_dim as _detect_vertical_dim,
     iter_vertical_ranges,
     leading_chunk_selections as _leading_chunk_selections,
+    parse_chunks_arg,
     pressure_coord_in_pa as _pressure_coord_in_pa,
     resolve_vertical_dataset_selection,
     slice_aligned as _slice_aligned,
@@ -971,21 +972,9 @@ def _resolve_eager_streaming_plan(
     name: str = "column_integral",
 ) -> tuple[bool, int | None]:
     """Decide whether a pure-NumPy vertical call should stream across slabs."""
-    v_chunk_explicit: int | None = None
-    if isinstance(chunks, bool):
-        raise ValueError("chunks must be a positive integer or mapping, not bool")
-    if isinstance(chunks, int):
-        if int(chunks) <= 0:
-            raise ValueError("chunks must be positive")
-        v_chunk_explicit = int(chunks)
-    elif isinstance(chunks, Mapping):
-        for val in chunks.values():
-            if val not in (None, -1):
-                iv = int(val)
-                if iv <= 0:
-                    raise ValueError("chunks sizes must be positive")
-                v_chunk_explicit = iv
-                break
+    v_chunk_explicit, lead_chunks = parse_chunks_arg(chunks, None)
+    if v_chunk_explicit is None and lead_chunks:
+        v_chunk_explicit = next(iter(lead_chunks.values()))
 
     if auto_stream is False:
         return False, None
@@ -1027,22 +1016,13 @@ def _resolve_vertical_streaming_plan(
     da_chunks = getattr(da, "chunks", None)
     is_lazy = _is_lazy_da(da)
 
-    v_chunk_explicit: int | None = None
-    lead_chunks: dict[str, int] | None = None
-    if isinstance(chunks, bool):
-        raise ValueError("chunks must be a positive integer or mapping, not bool")
-    if isinstance(chunks, int):
-        if int(chunks) <= 0:
-            raise ValueError("chunks must be positive")
-        v_chunk_explicit = int(chunks)
-    elif isinstance(chunks, Mapping):
-        if vdim in chunks and chunks[vdim] not in (None, -1):
-            v_val = int(chunks[vdim])
-            if v_val <= 0:
-                raise ValueError(f"chunks[{vdim!r}] must be positive")
-            v_chunk_explicit = v_val
-        rem = {str(k): int(v) for k, v in chunks.items() if str(k) != vdim and v not in (None, -1)}
-        lead_chunks = rem or None
+    if isinstance(chunks, Mapping):
+        unknown = {str(k) for k in chunks} - {str(d) for d in da.dims}
+        if unknown:
+            raise ValueError(
+                f"chunks contains dimensions not present in {name}: {sorted(unknown)}"
+            )
+    v_chunk_explicit, lead_chunks = parse_chunks_arg(chunks, vdim)
 
     storage_chunk_levels: int | None = None
     if da_chunks is not None and vdim in da.dims:

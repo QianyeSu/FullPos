@@ -2116,26 +2116,48 @@ define_weather_tile!(WindGustTile, {
 impl WindGustTile<'_> {
     #[inline(never)]
     fn step_col(&mut self, lj: usize, pf: f64, uk: f64, vk: f64) -> bool {
+        if self.got_950[lj] == 0 && pf == 95_000.0 {
+            self.u950[lj] = uk;
+            self.v950[lj] = vk;
+            self.got_950[lj] = 1;
+        }
+        if self.got_850[lj] == 0 && pf == 85_000.0 {
+            self.u850[lj] = uk;
+            self.v850[lj] = vk;
+            self.got_850[lj] = 1;
+            self.done[lj] = 1;
+            return true;
+        }
         if self.prev_p[lj].is_finite() {
             let dp = pf - self.prev_p[lj];
             if self.got_950[lj] == 0 && self.prev_p[lj] >= 95_000.0 && pf <= 95_000.0 {
-                let w = if dp.abs() > 0.0 {
-                    (95_000.0 - self.prev_p[lj]) / dp
+                if self.prev_p[lj] == 95_000.0 {
+                    self.u950[lj] = self.prev_u[lj];
+                    self.v950[lj] = self.prev_v[lj];
                 } else {
-                    0.0
-                };
-                self.u950[lj] = self.prev_u[lj] + w * (uk - self.prev_u[lj]);
-                self.v950[lj] = self.prev_v[lj] + w * (vk - self.prev_v[lj]);
+                    let w = if dp.abs() > 0.0 {
+                        (95_000.0 - self.prev_p[lj]) / dp
+                    } else {
+                        0.0
+                    };
+                    self.u950[lj] = self.prev_u[lj] + w * (uk - self.prev_u[lj]);
+                    self.v950[lj] = self.prev_v[lj] + w * (vk - self.prev_v[lj]);
+                }
                 self.got_950[lj] = 1;
             }
             if self.got_850[lj] == 0 && self.prev_p[lj] >= 85_000.0 && pf <= 85_000.0 {
-                let w = if dp.abs() > 0.0 {
-                    (85_000.0 - self.prev_p[lj]) / dp
+                if self.prev_p[lj] == 85_000.0 {
+                    self.u850[lj] = self.prev_u[lj];
+                    self.v850[lj] = self.prev_v[lj];
                 } else {
-                    0.0
-                };
-                self.u850[lj] = self.prev_u[lj] + w * (uk - self.prev_u[lj]);
-                self.v850[lj] = self.prev_v[lj] + w * (vk - self.prev_v[lj]);
+                    let w = if dp.abs() > 0.0 {
+                        (85_000.0 - self.prev_p[lj]) / dp
+                    } else {
+                        0.0
+                    };
+                    self.u850[lj] = self.prev_u[lj] + w * (uk - self.prev_u[lj]);
+                    self.v850[lj] = self.prev_v[lj] + w * (vk - self.prev_v[lj]);
+                }
                 self.got_850[lj] = 1;
                 self.done[lj] = 1;
                 return true;
@@ -2257,7 +2279,7 @@ pub struct PtypeOptions<'a> {
 impl Default for PtypeOptions<'_> {
     fn default() -> Self {
         Self {
-            top_pressure_pa: 30_000.0,
+            top_pressure_pa: 0.0,
             constants: None,
             thresholds: None,
             t_sfc: None,
@@ -5102,10 +5124,12 @@ impl TropopauseTileRefs<'_> {
             self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
         }
         if (ctx.config.troplev_p_min_pa..=ctx.config.troplev_p_max_pa).contains(&pf) {
-            let hit = if MODE == 1 {
+            if MODE == 1 {
                 let qk = qk_opt.unwrap_or(0.0);
                 let q2 = self.q_hist[lj][1];
-                qk > ctx.config.troplev_q_min && q2 > ctx.config.troplev_q_lower
+                if qk > ctx.config.troplev_q_min && q2 > ctx.config.troplev_q_lower {
+                    self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
+                }
             } else if MODE == 3 {
                 let qk = qk_opt.unwrap_or(0.0);
                 if qk > ctx.config.troplev_q_min
@@ -5146,25 +5170,45 @@ impl TropopauseTileRefs<'_> {
                         p_prev_pow = p_next_pow;
                         jjlev += 1;
                     }
-                    self.q_lower_mask[lj].get(jjlev - 1)
-                } else {
-                    false
+                    if self.q_lower_mask[lj].get(jjlev - 1) {
+                        self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
+                    }
                 }
             } else {
-                eval_troplev_stability_hit(
+                let p1 = h_cur.p1;
+                let p2 = h_cur.p2;
+                let t1 = h_cur.t1;
+                let t2 = h_cur.t2;
+                if !(pf.is_finite()
+                    & p1.is_finite()
+                    & p2.is_finite()
+                    & tk.is_finite()
+                    & t1.is_finite()
+                    & t2.is_finite())
+                {
+                    let (nan_lvl, nan_p, nan_t, nan_phi) = if !pf.is_finite() || !tk.is_finite() {
+                        ((k_glob + 1) as i32, pf, tk, phi_f)
+                    } else if !p1.is_finite() || !t1.is_finite() {
+                        ((k_glob + 2) as i32, p1, t1, f64::NAN)
+                    } else {
+                        ((k_glob + 3) as i32, p2, t2, f64::NAN)
+                    };
+                    self.record_output(lj, nan_lvl, nan_p, nan_t, nan_phi);
+                } else if eval_troplev_stability_hit(
                     pf,
-                    h_cur.p1,
-                    h_cur.p2,
+                    p1,
+                    p2,
                     tk,
-                    h_cur.t1,
-                    h_cur.t2,
+                    t1,
+                    t2,
                     ctx.stab_coeff,
                     ctx.rkappa,
-                )
-            };
-            if hit {
-                self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
+                ) {
+                    self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
+                }
             }
+        } else if (MODE == 0 || MODE == 2 || MODE == 4) && !pf.is_finite() {
+            self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
         } else if k_glob == 0 && pf > ctx.config.troplev_p_max_pa {
             self.record_output(lj, 1, pf, tk, phi_f);
         }

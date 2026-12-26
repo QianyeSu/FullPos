@@ -865,8 +865,10 @@ fn project_bracket_into_bin<const INCLUDE_LO: bool>(
         if pt > p_hi {
             break;
         }
-        let val = if dp <= 0.0 {
+        let val = if dp <= 0.0 || pt == p_hi {
             s_hi
+        } else if pt == p_lo {
+            s_lo
         } else {
             let alpha = (pt - p_lo) * inv_dp;
             s_lo + alpha * (s_hi - s_lo)
@@ -3694,5 +3696,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn project_bracket_exact_endpoint_nan_immunity() {
+        let targets = TargetPressures::new(&[100.0, 200.0]).unwrap();
+        let hmap = MsfHorizontalMap::OneToOne {
+            npoints: 1,
+            n_axis: 1,
+            axis_coords_deg: vec![0.0],
+            bin_of_point: vec![0],
+            weight_of_point: vec![1.0],
+        };
+        let mut psi_lo = vec![0.0, 0.0];
+        let mut cnt_lo = vec![0u64, 0];
+        project_bracket_into_bin::<true>(
+            100.0,
+            200.0,
+            3.5,
+            f64::NAN,
+            0,
+            &TargetPressures::new(&[100.0]).unwrap(),
+            0,
+            &hmap,
+            &mut psi_lo[..1],
+            &mut cnt_lo[..1],
+        );
+        assert_eq!(psi_lo[0], 3.5);
+        assert_eq!(cnt_lo[0], 1);
+
+        let mut psi_hi = vec![0.0, 0.0];
+        let mut cnt_hi = vec![0u64, 0];
+        project_bracket_into_bin::<true>(
+            100.0,
+            200.0,
+            f64::NAN,
+            7.25,
+            0,
+            &targets,
+            0,
+            &hmap,
+            &mut psi_hi,
+            &mut cnt_hi,
+        );
+        assert!(psi_hi[0].is_nan());
+        assert_eq!(psi_hi[1], 7.25);
+        assert_eq!(cnt_hi[1], 1);
     }
 }

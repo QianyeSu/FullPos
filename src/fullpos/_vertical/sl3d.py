@@ -40,6 +40,7 @@ from ._hybrid import (
     _parse_hybrid_coeffs,
     _resolve_hybrid_coeffs_from_context,
 )
+from ._stream_dispatch import resolve_leading_chunks_arg
 from .column_integral import (
     _auto_lead_chunks_for_budget,
     _budget_ctx,
@@ -703,15 +704,15 @@ def _resolve_sl3d_batches(
     q_size: int,
 ) -> tuple[list[dict[str, slice]], int]:
     selections: list[dict[str, slice]] = [{}]
+    exclude_dims = (vert_dim, *horiz_dims)
+    explicit_chunks = resolve_leading_chunks_arg(
+        chunks,
+        ref_da.dims,
+        vdim=vert_dim,
+        exclude_dims=horiz_dims,
+        label="input",
+    )
     if batch_dims:
-        exclude_dims = (vert_dim, *horiz_dims)
-        explicit_chunks: dict[str, int] | None = None
-        if isinstance(chunks, Mapping):
-            explicit_chunks = {
-                str(k): int(v) for k, v in chunks.items() if str(k) in batch_dims and int(v) > 0
-            }
-        elif isinstance(chunks, int) and int(chunks) > 0:
-            explicit_chunks = {batch_dims[0]: int(chunks)}
         lead_chunks = _auto_lead_chunks_for_budget(
             ref_da,
             vdim=vert_dim,
