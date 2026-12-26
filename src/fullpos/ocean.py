@@ -221,6 +221,7 @@ def _resolve_da_or_array(
     *,
     dataset: Any | None = None,
     expected_dims: tuple[str, ...] | None = None,
+    vdim: str | None = None,
     allow_dask: bool = False,
 ) -> tuple[Any, Any | None]:
     """Extract a NumPy (or Dask) array (aligning xarray dims when available) and optional DataArray."""
@@ -237,6 +238,24 @@ def _resolve_da_or_array(
     if is_dataarray(obj):
         if expected_dims is not None and obj.ndim > 1:
             present = tuple(d for d in expected_dims if d in obj.dims)
+            if len(present) < obj.ndim:
+                extras = [d for d in obj.dims if d not in expected_dims]
+                if len(extras) == 1:
+                    extra_dim = str(extras[0])
+                    if vdim is not None and vdim in expected_dims and vdim not in obj.dims:
+                        present = tuple(
+                            extra_dim if d == vdim else d
+                            for d in expected_dims
+                            if d in obj.dims or d == vdim
+                        )
+                    else:
+                        missing = [d for d in expected_dims if d not in obj.dims]
+                        if len(missing) == 1:
+                            present = tuple(
+                                extra_dim if d == missing[0] else d
+                                for d in expected_dims
+                                if d in obj.dims or d == missing[0]
+                            )
             if len(present) == obj.ndim and tuple(obj.dims) != present:
                 obj = obj.transpose(*present)
         if allow_dask and is_dask_array(obj.data):
@@ -282,19 +301,26 @@ def _resolve_ocean_aux_bundle(
     ssh: Any,
     pos_down: bool | None,
 ) -> tuple[dict[str, tuple[Any, Any | None]], bool | None]:
+    vdim_cand = next((d for d in v_dims if d not in horiz_dims), None)
     resolved: dict[str, tuple[Any, Any | None]] = {}
-    for key, val, exp_dims in (
-        ("src_z", src_z_input, v_dims),
-        ("dst_z", target_depth, v_dims),
-        ("src_e", source_edges, v_dims),
-        ("dst_e", target_edges, v_dims),
-        ("src_th", source_thickness, v_dims),
-        ("dst_th", target_thickness, v_dims),
-        ("bathy", bathymetry, horiz_dims),
-        ("ssh", ssh, horiz_dims),
+    for key, val, exp_dims, vd in (
+        ("src_z", src_z_input, v_dims, vdim_cand),
+        ("dst_z", target_depth, v_dims, vdim_cand),
+        ("src_e", source_edges, v_dims, vdim_cand),
+        ("dst_e", target_edges, v_dims, vdim_cand),
+        ("src_th", source_thickness, v_dims, vdim_cand),
+        ("dst_th", target_thickness, v_dims, vdim_cand),
+        ("bathy", bathymetry, horiz_dims, None),
+        ("ssh", ssh, horiz_dims, None),
     ):
         resolved[key] = (
-            _resolve_da_or_array(val, dataset=dataset, expected_dims=exp_dims, allow_dask=True)
+            _resolve_da_or_array(
+                val,
+                dataset=dataset,
+                expected_dims=exp_dims,
+                vdim=vd,
+                allow_dask=True,
+            )
             if val is not None
             else (None, None)
         )
@@ -516,7 +542,7 @@ def _edges_from_centers(
             if finite.size == 0:
                 pos_down = True
             else:
-                pos_down = not (float(finite.min()) < -1.0 and abs(float(finite.max())) < abs(float(finite.min())))
+                pos_down = _is_positive_down_minmax(float(finite.min()), float(finite.max()))
         else:
             f_min = math.inf
             f_max = -math.inf
@@ -538,7 +564,7 @@ def _edges_from_centers(
             if not has_finite:
                 pos_down = True
             else:
-                pos_down = not (f_min < -1.0 and abs(f_max) < abs(f_min))
+                pos_down = _is_positive_down_minmax(f_min, f_max)
     else:
         pos_down = positive_down
 
@@ -1471,6 +1497,8 @@ def _infer_interp_nout(
     target_kind: str,
     method_kind: str,
     axis: int,
+    vdim: str | None = None,
+    base_ndim: int | None = None,
     levels_arr: np.ndarray | None,
     src_z: Any | None,
     dst_z: Any | None,
@@ -1482,8 +1510,24 @@ def _infer_interp_nout(
     bathy: Any | None,
 ) -> int:
     """Determine vertical output dimension size and eagerly validate required args."""
-    def _dim_len(arr: Any, ax: int) -> int:
-        return int(arr.shape[0] if arr.ndim == 1 else arr.shape[ax])
+
+    def _entry_arr(entry: Any | None) -> Any | None:
+        return entry[0] if isinstance(entry, tuple) else entry
+
+    def _dim_len(entry: Any, ax: int) -> int:
+        if isinstance(entry, tuple):
+            arr, dims = entry
+            if vdim is not None and vdim in dims:
+                return int(arr.shape[dims.index(vdim)])
+        else:
+            arr = entry
+        if arr.ndim == 1:
+            return int(arr.shape[0])
+        if base_ndim is not None and arr.ndim < base_ndim:
+            adj_ax = ax - (base_ndim - arr.ndim)
+            if 0 <= adj_ax < arr.ndim:
+                return int(arr.shape[adj_ax])
+        return int(arr.shape[ax])
 
     if target_kind == "isopycnal":
         if method_kind == "conservative":
@@ -1491,60 +1535,66 @@ def _infer_interp_nout(
                 "method='conservative' is supported for target='depth' and target='sigma'; "
                 "use method='linear' or 'pchip' for target='isopycnal'"
             )
-        if dens is None:
+        if _entry_arr(dens) is None:
             raise ValueError(
                 "target='isopycnal' requires density=... or (temperature=..., salinity=...)"
             )
-        target_sig = dst_z if dst_z is not None else levels_arr
-        if target_sig is None:
+        target_sig = dst_z if _entry_arr(dst_z) is not None else levels_arr
+        if _entry_arr(target_sig) is None:
             raise ValueError("target='isopycnal' requires target sigma levels via levels=...")
         return _dim_len(target_sig, axis)
 
     if target_kind == "sigma":
-        if bathy is not None and (levels_arr is not None or dst_e is not None):
-            s_arg = dst_e if (method_kind == "conservative" and dst_e is not None) else levels_arr
-            if s_arg is None:
+        if _entry_arr(bathy) is not None and (levels_arr is not None or _entry_arr(dst_e) is not None):
+            dst_e_arr = _entry_arr(dst_e)
+            s_arg = dst_e if (method_kind == "conservative" and dst_e_arr is not None) else levels_arr
+            if _entry_arr(s_arg) is None:
                 raise ValueError("target='sigma' requires levels=... (or target_edges=... for conservative)")
             if method_kind == "conservative":
-                if src_e is None and src_th is None and src_z is None:
+                if _entry_arr(src_e) is None and _entry_arr(src_th) is None and _entry_arr(src_z) is None:
                     raise ValueError(
                         "method='conservative' requires source_edges=..., source_thickness=..., or source_depth=..."
                     )
-                if dst_e is not None and not (dst_e.ndim == 1 and dst_e.size >= 2):
+                if dst_e_arr is not None and not (dst_e_arr.ndim == 1 and dst_e_arr.size >= 2):
                     return _dim_len(dst_e, axis) - 1
-                if dst_e is not None:
-                    return int(dst_e.size) - 1
+                if dst_e_arr is not None:
+                    return int(dst_e_arr.size) - 1
                 return int(levels_arr.size) if levels_arr is not None else _dim_len(s_arg, axis)
-            if src_z is None:
+            if _entry_arr(src_z) is None:
                 raise ValueError("target='sigma' requires source_depth=...")
             return _dim_len(s_arg, axis)
-        if dst_z is None and dst_e is None and dst_th is None:
+        if _entry_arr(dst_z) is None and _entry_arr(dst_e) is None and _entry_arr(dst_th) is None:
             raise ValueError(
                 "target='sigma' requires either (levels=..., bathymetry=...) or precomputed target_depth=..."
             )
 
     if method_kind == "conservative":
-        if src_e is None and src_th is None and src_z is None:
+        if _entry_arr(src_e) is None and _entry_arr(src_th) is None and _entry_arr(src_z) is None:
             raise ValueError(
                 "method='conservative' requires source_edges=..., source_thickness=..., or source_depth=..."
             )
-        if dst_e is not None:
+        if _entry_arr(dst_e) is not None:
             return _dim_len(dst_e, axis) - 1
-        if dst_th is not None:
+        if _entry_arr(dst_th) is not None:
             return _dim_len(dst_th, axis)
-        centers = dst_z if dst_z is not None else levels_arr
-        if centers is None:
+        centers = dst_z if _entry_arr(dst_z) is not None else levels_arr
+        if _entry_arr(centers) is None:
             raise ValueError(
                 "method='conservative' requires target_edges=..., target_thickness=..., target_depth=..., or levels=..."
             )
         return _dim_len(centers, axis)
 
-    if src_z is None:
+    if _entry_arr(src_z) is None:
         raise ValueError(f"target={target_kind!r} requires source_depth=...")
-    dst_arg = dst_z if dst_z is not None else levels_arr
-    if dst_arg is None:
+    dst_arg = dst_z if _entry_arr(dst_z) is not None else levels_arr
+    if _entry_arr(dst_arg) is None:
         raise ValueError(f"target={target_kind!r} requires levels=... or target_depth=...")
     return _dim_len(dst_arg, axis)
+
+
+def _is_positive_down_minmax(min_v: float, max_v: float) -> bool:
+    """Match Rust ``infer_positive_down`` heuristic from finite min/max depth values."""
+    return not (min_v < 0.0 and (max_v <= 0.0 or abs(max_v) < abs(min_v)))
 
 
 def _infer_positive_down_arr(arr: np.ndarray) -> bool:
@@ -1559,9 +1609,7 @@ def _infer_positive_down_arr(arr: np.ndarray) -> bool:
         finite = flat[np.isfinite(flat)]
     if finite.size == 0:
         return True
-    min_v = float(finite.min())
-    max_v = float(finite.max())
-    return not (min_v < -1.0 and abs(max_v) < abs(min_v))
+    return _is_positive_down_minmax(float(finite.min()), float(finite.max()))
 
 
 def _infer_positive_down_lazy(c_arr: Any, lazy_mod: Any) -> bool:
@@ -1595,9 +1643,7 @@ def _infer_positive_down_lazy(c_arr: Any, lazy_mod: Any) -> bool:
     finite_maxs = maxs[np.isfinite(maxs)]
     if finite_mins.size == 0 or finite_maxs.size == 0:
         return True
-    min_v = float(finite_mins.min())
-    max_v = float(finite_maxs.max())
-    return not (min_v < -1.0 and abs(max_v) < abs(min_v))
+    return _is_positive_down_minmax(float(finite_mins.min()), float(finite_maxs.max()))
 
 
 def _ocean_interp_cost_profile(
@@ -1759,20 +1805,28 @@ def _canon_vertical_dim_entry(
     base_dims: tuple[str, ...],
     vdim: str | None,
 ) -> tuple[Any, tuple[str, ...]] | None:
-    """Rename the single non-horizontal dim of a multi-D auxiliary to the data's vertical dim.
+    """Rename and transpose a multi-D auxiliary into canonical ``base_dims`` order.
 
     Auxiliary coordinates such as ``source_edges`` or ``target_depth`` may name their
-    vertical dimension differently from the primary field (e.g. ``depth_w`` vs ``deptht``).
+    vertical dimension differently from the primary field (e.g. ``depth_w`` vs ``deptht``)
+    and/or present axes in a transposed order relative to ``base_dims``.
     """
     if entry is None or vdim is None:
         return entry
     arr, dims = entry
-    if np.ndim(arr) <= 1 or len(dims) != np.ndim(arr) or vdim in dims:
+    if np.ndim(arr) <= 1 or len(dims) != np.ndim(arr):
         return entry
-    extras = [d for d in dims if d not in base_dims]
-    if len(extras) != 1:
-        return entry
-    return arr, tuple(vdim if d == extras[0] else d for d in dims)
+    if vdim not in dims:
+        extras = [d for d in dims if d not in base_dims]
+        if len(extras) != 1:
+            return entry
+        dims = tuple(vdim if d == extras[0] else d for d in dims)
+    target_dims = tuple(d for d in base_dims if d in dims)
+    if len(target_dims) == len(dims) and dims != target_dims:
+        perm = [dims.index(d) for d in target_dims]
+        arr = arr.transpose(*perm) if is_dask_array(arr) else np.transpose(arr, perm)
+        dims = target_dims
+    return arr, dims
 
 
 def _extract_acc_slab(
@@ -3034,19 +3088,21 @@ def _interpolate_chunked(
             target_kind=target_kind,
             method_kind=method_kind,
             axis=axis,
+            vdim=vdim,
+            base_ndim=len(base_dims),
             levels_arr=levels_arr,
-            src_z=None if src_z is None else src_z[0],
-            dst_z=None if dst_z is None else dst_z[0],
-            src_e=None if src_e is None else src_e[0],
-            dst_e=None if dst_e is None else dst_e[0],
-            src_th=None if src_th is None else src_th[0],
-            dst_th=None if dst_th is None else dst_th[0],
+            src_z=src_z,
+            dst_z=dst_z,
+            src_e=src_e,
+            dst_e=dst_e,
+            src_th=src_th,
+            dst_th=dst_th,
             dens=(
                 None
                 if dens is None and temp is None
-                else (dens[0] if dens is not None else temp[0])  # type: ignore[index]
+                else (dens if dens is not None else temp)
             ),
-            bathy=None if bathy is None else bathy[0],
+            bathy=bathy,
         )
 
     if not has_dask:
@@ -3208,6 +3264,7 @@ def _interpolate_chunked(
     dask_names: list[str] = []
     dask_arrays: list[Any] = []
     dask_squeeze: list[tuple[int, ...]] = []
+    dask_dims: list[tuple[str, ...]] = []
     np_fixed: dict[str, np.ndarray] = {}
     np_sliced: dict[str, tuple[np.ndarray, tuple[str, ...]]] = {}
 
@@ -3228,36 +3285,44 @@ def _interpolate_chunked(
             dask_names.append(key)
             dask_arrays.append(aligned)
             dask_squeeze.append(sq_axes)
+            dask_dims.append(tuple(d for bi, d in enumerate(base_dims) if bi not in sq_axes))
         else:
             np_sliced[key] = (np.asarray(arr), dims)
 
     def _block_interp(base_blk: np.ndarray, *extra_blks: np.ndarray, block_info: Any = None) -> np.ndarray:
         loc: tuple[tuple[int, int], ...] = block_info[0]["array-location"]
         resolved: dict[str, np.ndarray | None] = {k: None for k in aux_entries}
+        resolved_dims: dict[str, tuple[str, ...]] = {
+            k: (base_dims if v is None else v[1]) for k, v in aux_entries.items()
+        }
         resolved.update(np_fixed)
         for k, (arr_np, arr_dims) in np_sliced.items():
             resolved[k] = _slice_aux_for_block(arr_np, arr_dims, base_dims, loc, vdim)
-        for k, blk, sq_axes in zip(dask_names, extra_blks, dask_squeeze):
+        for k, blk, sq_axes, post_dims in zip(dask_names, extra_blks, dask_squeeze, dask_dims):
             b_np = np.asarray(blk)
             if sq_axes:
                 b_np = np.squeeze(b_np, axis=sq_axes)
             resolved[k] = b_np
+            resolved_dims[k] = post_dims
 
         if v_is_1d:
             assert v_1d_np is not None
             vals_blk = v_1d_np
             if dens is not None:
                 resolved["dens"] = np.asarray(base_blk)
+                resolved_dims["dens"] = base_dims
             elif temp is not None and base_raw is temp[0]:
                 resolved["temp"] = np.asarray(base_blk)
+                resolved_dims["temp"] = base_dims
             else:
                 resolved["sal"] = np.asarray(base_blk)
+                resolved_dims["sal"] = base_dims
         else:
             vals_blk = np.asarray(base_blk)
 
-        def _pair_for(key: str, orig: tuple[Any, tuple[str, ...]] | None) -> tuple[np.ndarray, tuple[str, ...]] | None:
+        def _pair_for(key: str) -> tuple[np.ndarray, tuple[str, ...]] | None:
             arr_v = resolved[key]
-            return None if arr_v is None else (arr_v, base_dims if orig is None else orig[1])
+            return None if arr_v is None else (arr_v, resolved_dims[key])
 
         return _execute_ocean_interp_unit(
             v_data=vals_blk,
@@ -3273,17 +3338,17 @@ def _interpolate_chunked(
             target_kind=target_kind,
             method_kind=method_kind,
             levels_arr=levels_arr,
-            src_z=_pair_for("src_z", src_z),
-            dst_z=_pair_for("dst_z", dst_z),
-            src_e=_pair_for("src_e", src_e),
-            dst_e=_pair_for("dst_e", dst_e),
-            src_th=_pair_for("src_th", src_th),
-            dst_th=_pair_for("dst_th", dst_th),
-            dens=_pair_for("dens", dens),
-            temp=_pair_for("temp", temp),
-            sal=_pair_for("sal", sal),
-            bathy=_pair_for("bathy", bathy),
-            ssh=_pair_for("ssh", ssh),
+            src_z=_pair_for("src_z"),
+            dst_z=_pair_for("dst_z"),
+            src_e=_pair_for("src_e"),
+            dst_e=_pair_for("dst_e"),
+            src_th=_pair_for("src_th"),
+            dst_th=_pair_for("dst_th"),
+            dens=_pair_for("dens"),
+            temp=_pair_for("temp"),
+            sal=_pair_for("sal"),
+            bathy=_pair_for("bathy"),
+            ssh=_pair_for("ssh"),
             cs_arr=cs_arr,
             hc=hc,
             vtransform=vtransform,
@@ -3617,7 +3682,9 @@ def ocean_vertical_interpolate(
         sal_da: Any | None = None
         if target_kind == "isopycnal":
             if density is not None:
-                dens_arr, dens_da = _resolve_da_or_array(density, expected_dims=v_dims, allow_dask=True)
+                dens_arr, dens_da = _resolve_da_or_array(
+                    density, expected_dims=v_dims, vdim=vdim, allow_dask=True
+                )
             elif temperature is not None and salinity is not None:
                 nout_hint = 1 if levels_arr is None else int(levels_arr.size)
                 if _should_stream_isopycnal_direct(
@@ -3634,13 +3701,14 @@ def ocean_vertical_interpolate(
                     nout=nout_hint,
                 ):
                     temp_arr, temp_da = _resolve_da_or_array(
-                        temperature, expected_dims=v_dims, allow_dask=True
+                        temperature, expected_dims=v_dims, vdim=vdim, allow_dask=True
                     )
                     sal_arr, sal_da = _resolve_da_or_array(
                         salinity,
                         expected_dims=(
                             tuple(str(d) for d in temp_da.dims) if temp_da is not None else v_dims
                         ),
+                        vdim=vdim,
                         allow_dask=True,
                     )
                 else:
@@ -3653,7 +3721,9 @@ def ocean_vertical_interpolate(
                         chunk_size=chunk_size,
                         num_threads=num_threads,
                     )
-                    dens_arr, dens_da = _resolve_da_or_array(dens_da, expected_dims=v_dims, allow_dask=True)
+                    dens_arr, dens_da = _resolve_da_or_array(
+                        dens_da, expected_dims=v_dims, vdim=vdim, allow_dask=True
+                    )
             else:
                 raise ValueError(
                     "target='isopycnal' requires density=... or (temperature=..., salinity=...)"
@@ -3839,7 +3909,9 @@ def ocean_vertical_interpolate(
         ) -> tuple[Any, Any | None]:
             if val is None or exp_dims == ref_dims:
                 return cached
-            return _resolve_da_or_array(val, dataset=ds, expected_dims=exp_dims, allow_dask=True)
+            return _resolve_da_or_array(
+                val, dataset=ds, expected_dims=exp_dims, vdim=vdim, allow_dask=True
+            )
 
         var_src_z, var_src_z_da = _resolve_var_aux(src_z_input, (src_z_arr, src_z_da), da_dims)
         var_dst_z, var_dst_z_da = _resolve_var_aux(target_depth, (dst_z_arr, dst_z_da), da_dims)
@@ -3848,17 +3920,23 @@ def ocean_vertical_interpolate(
         var_src_th, var_src_th_da = _resolve_var_aux(source_thickness, (src_th_arr, src_th_da), da_dims)
         var_dst_th, var_dst_th_da = _resolve_var_aux(target_thickness, (dst_th_arr, dst_th_da), da_dims)
         var_dens, var_dens_da = (
-            _resolve_da_or_array(dens_da_shared, dataset=ds, expected_dims=da_dims, allow_dask=True)
+            _resolve_da_or_array(
+                dens_da_shared, dataset=ds, expected_dims=da_dims, vdim=vdim, allow_dask=True
+            )
             if dens_da_shared is not None
             else (None, None)
         )
         var_temp, var_temp_da = (
-            _resolve_da_or_array(ts_in_pair[0], dataset=ds, expected_dims=da_dims, allow_dask=True)
+            _resolve_da_or_array(
+                ts_in_pair[0], dataset=ds, expected_dims=da_dims, vdim=vdim, allow_dask=True
+            )
             if (dens_da_shared is None and ts_in_pair is not None)
             else (None, None)
         )
         var_sal, var_sal_da = (
-            _resolve_da_or_array(ts_in_pair[1], dataset=ds, expected_dims=da_dims, allow_dask=True)
+            _resolve_da_or_array(
+                ts_in_pair[1], dataset=ds, expected_dims=da_dims, vdim=vdim, allow_dask=True
+            )
             if (dens_da_shared is None and ts_in_pair is not None)
             else (None, None)
         )
@@ -3924,19 +4002,27 @@ def ocean_vertical_interpolate(
             assert ts_in_pair is not None
             t_ref_z = ts_in_pair[0]
             d_dims = tuple(str(d) for d in t_ref_z.dims) if is_dataarray(t_ref_z) else ref_dims
-            zt_arr, zt_da = _resolve_da_or_array(ts_in_pair[0], dataset=ds, expected_dims=d_dims, allow_dask=True)
-            zs_arr, zs_da = _resolve_da_or_array(ts_in_pair[1], dataset=ds, expected_dims=d_dims, allow_dask=True)
+            zt_arr, zt_da = _resolve_da_or_array(
+                ts_in_pair[0], dataset=ds, expected_dims=d_dims, vdim=vdim, allow_dask=True
+            )
+            zs_arr, zs_da = _resolve_da_or_array(
+                ts_in_pair[1], dataset=ds, expected_dims=d_dims, vdim=vdim, allow_dask=True
+            )
             d_pair = None
             t_pair_z = _make_aux_pair(zt_arr, zt_da, d_dims, vdim)
             s_pair_z = _make_aux_pair(zs_arr, zs_da, d_dims, vdim)
         d_ax = d_dims.index(vdim)
         z_src_in_arr, z_src_in_da = (
-            _resolve_da_or_array(src_z_input, dataset=ds, expected_dims=d_dims, allow_dask=True)
+            _resolve_da_or_array(
+                src_z_input, dataset=ds, expected_dims=d_dims, vdim=vdim, allow_dask=True
+            )
             if (src_z_input is not None and d_dims != ref_dims)
             else (src_z_arr, src_z_da)
         )
         z_dst_z_arr, z_dst_z_da = (
-            _resolve_da_or_array(target_depth, dataset=ds, expected_dims=d_dims, allow_dask=True)
+            _resolve_da_or_array(
+                target_depth, dataset=ds, expected_dims=d_dims, vdim=vdim, allow_dask=True
+            )
             if (target_depth is not None and d_dims != ref_dims)
             else (dst_z_arr, dst_z_da)
         )

@@ -1112,11 +1112,20 @@ fn infer_positive_down<T: FullposFloat>(src_z: StridedLayout<'_, T>) -> bool {
             max_v = max_v.max(x);
         }
     }
+    if (!min_v.is_finite() || !max_v.is_finite()) && step > 1 {
+        for &v in slice.iter() {
+            let x = v.to_f64();
+            if x.is_finite() {
+                min_v = min_v.min(x);
+                max_v = max_v.max(x);
+            }
+        }
+    }
     if !min_v.is_finite() || !max_v.is_finite() {
         return true;
     }
     // Positive-upward elevation grids have predominantly negative values (`-H .. zeta`).
-    !(min_v < -1.0 && max_v.abs() < min_v.abs())
+    !(min_v < 0.0 && (max_v <= 0.0 || max_v.abs() < min_v.abs()))
 }
 
 /// Strided `(n_outer, nlev, n_inner)` ocean depth interpolation (`Linear` or `PCHIP`)
@@ -3359,5 +3368,47 @@ mod tests {
             collect_strided_col_tiles(&mut empty, usize::MAX, 2, 2, 2),
             Err(FullposError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn infer_positive_down_handles_shallow_negative_upward_depths() {
+        let shallow_up = [-0.2_f64, -0.5, -0.8];
+        assert!(!infer_positive_down(StridedLayout::Uniform1D(&shallow_up)));
+        let shallow_up_rev = [-0.8_f64, -0.5, -0.2];
+        assert!(!infer_positive_down(StridedLayout::Uniform1D(
+            &shallow_up_rev
+        )));
+        let shallow_up_with_ssh = [-0.8_f64, -0.3, 0.1];
+        assert!(!infer_positive_down(StridedLayout::Uniform1D(
+            &shallow_up_with_ssh
+        )));
+        let single_neg = [-0.5_f64];
+        assert!(!infer_positive_down(StridedLayout::Uniform1D(&single_neg)));
+
+        let shallow_down = [0.0_f64, 0.3, 0.8];
+        assert!(infer_positive_down(StridedLayout::Uniform1D(&shallow_down)));
+        let down_with_small_neg_surface = [-0.1_f64, 5.0, 50.0];
+        assert!(infer_positive_down(StridedLayout::Uniform1D(
+            &down_with_small_neg_surface
+        )));
+
+        // Bathymetry masking must engage on shallow negative-upward grids with positive=None.
+        let vals = [10.0_f64, 20.0, 30.0];
+        let dst = [-0.35_f64, -0.75];
+        let bottom = [0.6_f64];
+        let out = ocean_vertical_interp_depth(
+            &vals,
+            1,
+            3,
+            StridedLayout::Uniform1D(&shallow_up),
+            StridedLayout::Uniform1D(&dst),
+            2,
+            OceanDepthMethod::Linear,
+            OceanExtrapolateMode::Nan,
+            Some(&bottom),
+        )
+        .expect("shallow negative-upward depth interp");
+        assert!((out[0] - 15.0).abs() < 1.0e-12);
+        assert!(out[1].is_nan());
     }
 }

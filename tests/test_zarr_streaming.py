@@ -747,3 +747,166 @@ def test_icechunk_repository_end_to_end_optional(tmp_path: Path) -> None:
     )
     np.testing.assert_array_equal(out_ds["t"].values, ref["t"].values)
     np.testing.assert_array_equal(out_ds["u"].values, ref["u"].values)
+
+
+def test_vertical_fn_protection_post_vfn_chunks_transposed_mask_and_chunk_validation(
+    tmp_path: Path,
+) -> None:
+    zarr = pytest.importorskip("zarr")
+    from fullpos.interpolation import zarr_io
+
+    zfmt = 3 if zarr_io._zarr_major_version(zarr) >= 3 else 2
+    rg = Regridder("F4", "LL30.0", method="bilinear")
+    # Constant per level: [10, 20, 30, 40] -> full mean is 25.0
+    lev_vals = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)
+    nt, nl, ny, nx = 4, 4, 8, 16
+    arr_4d = np.broadcast_to(lev_vals[None, :, None, None], (nt, nl, ny, nx)).copy()
+    ds_4d = xr.Dataset(
+        {"t": (("time", "level", "latitude", "longitude"), arr_4d)},
+        coords={
+            "time": np.arange(nt, dtype=np.int64),
+            "level": np.array([1000.0, 850.0, 500.0, 200.0]),
+            "latitude": np.linspace(75.0, -75.0, ny),
+            "longitude": np.linspace(0.0, 337.5, nx),
+        },
+    )
+
+    def _mean_keep(c: xr.Dataset) -> xr.Dataset:
+        return xr.Dataset({"t": c["t"].mean(dim="level", keepdims=True)}, attrs=c.attrs)
+
+    # 1a. vertical_fn with "level" in chunks must NOT slice "level" before vertical_fn
+    out_mem_lvl = stream_regrid(
+        ds_4d,
+        regridder=rg,
+        chunks={"level": 1},
+        vertical_fn=_mean_keep,
+    )
+    assert out_mem_lvl["t"].shape == (4, 1, 6, 12)
+    np.testing.assert_allclose(out_mem_lvl["t"].values, 25.0, rtol=1e-13, atol=1e-13)
+
+    dst_lvl = tmp_path / "dst_vfn_lvl.zarr"
+    out_zarr_lvl = stream_regrid(
+        ds_4d,
+        regridder=rg,
+        chunks={"level": 1},
+        vertical_fn=_mean_keep,
+        output_store=dst_lvl,
+        zarr_format=zfmt,
+    )
+    assert out_zarr_lvl["t"].shape == (4, 1, 6, 12)
+    np.testing.assert_allclose(out_zarr_lvl["t"].values, 25.0, rtol=1e-13, atol=1e-13)
+
+    # 1b. 3D (level, latitude, longitude) + vertical_fn with chunks=None must NOT slice "level"
+    ds_3d = ds_4d.isel(time=0, drop=True)
+    out_3d_mem = stream_regrid(
+        ds_3d,
+        regridder=rg,
+        chunks=None,
+        batch_size=2,
+        vertical_fn=_mean_keep,
+    )
+    assert out_3d_mem["t"].shape == (1, 6, 12)
+    np.testing.assert_allclose(out_3d_mem["t"].values, 25.0, rtol=1e-13, atol=1e-13)
+
+    dst_3d = tmp_path / "dst_vfn_3d.zarr"
+    out_3d_zarr = stream_regrid(
+        ds_3d,
+        regridder=rg,
+        chunks=None,
+        batch_size=2,
+        vertical_fn=_mean_keep,
+        output_store=dst_3d,
+        zarr_format=zfmt,
+    )
+    assert out_3d_zarr["t"].shape == (1, 6, 12)
+    np.testing.assert_allclose(out_3d_zarr["t"].values, 25.0, rtol=1e-13, atol=1e-13)
+
+    # 1c. Post-vertical_fn dim ("plev") in chunks preserved in both single-pass and two-stage
+    def _to_plev(c: xr.Dataset) -> xr.Dataset:
+        plev = np.array([900.0, 700.0, 500.0, 300.0], dtype=np.float64)
+        da_p = c["t"].rename({"level": "plev"}).assign_coords(plev=plev)
+        return xr.Dataset({"t": da_p}, attrs=c.attrs)
+
+    dst_plev_2s = tmp_path / "dst_plev_2s.zarr"
+    plan_2s = zarr_io.plan_stream_regrid(
+        ds_4d,
+        regridder=rg,
+        chunks={"time": 4, "plev": 2, "latitude": 3, "longitude": 6},
+        max_mem="1KiB",
+        vertical_fn=_to_plev,
+        output_store=dst_plev_2s,
+        zarr_format=zfmt,
+    )
+    assert plan_2s.strategy == "two_stage_temp_store"
+    out_plev_2s = stream_regrid(
+        ds_4d,
+        regridder=rg,
+        chunks={"time": 4, "plev": 2, "latitude": 3, "longitude": 6},
+        max_mem="1KiB",
+        vertical_fn=_to_plev,
+        output_store=dst_plev_2s,
+        zarr_format=zfmt,
+    )
+    assert zarr.open_group(dst_plev_2s, mode="r")["t"].chunks == (4, 2, 3, 6)
+    assert out_plev_2s["t"].shape == (4, 4, 6, 12)
+
+    dst_plev_direct = tmp_path / "dst_plev_direct.zarr"
+    _ = stream_regrid(
+        ds_4d,
+        regridder=rg,
+        chunks={"time": 4, "plev": 2},
+        vertical_fn=_to_plev,
+        output_store=dst_plev_direct,
+        zarr_format=zfmt,
+    )
+    assert zarr.open_group(dst_plev_direct, mode="r")["t"].chunks == (4, 2, 6, 12)
+
+    # 2. Transposed Dataset horizontal dim alignment in _slice_src_mask_for_region
+    rng = np.random.default_rng(123)
+    ds_trans = xr.Dataset(
+        {
+            "t": (("time", "level", "longitude", "latitude"), rng.normal(280.0, 5.0, size=(nt, nl, nx, ny))),
+            "u": (("time", "level", "longitude", "latitude"), rng.normal(3.0, 1.0, size=(nt, nl, nx, ny))),
+            "v": (("time", "level", "longitude", "latitude"), rng.normal(-2.0, 1.0, size=(nt, nl, nx, ny))),
+        },
+        coords=ds_4d.coords,
+    )
+    mask_2d_lonlat = np.ones((nx, ny), dtype=bool)
+    mask_2d_lonlat[2:5, 1:4] = False
+    mask_4d_lonlat = np.broadcast_to(mask_2d_lonlat[None, None, :, :], (nt, nl, nx, ny)).copy()
+    mask_4d_lonlat[0, :, 0, 0] = False
+
+    ref_reg = Regridder("F4", "LL30.0", method="bilinear")
+    ref_t_2d = ref_reg._clone_with_src_mask(mask_2d_lonlat.T).regrid_data_array(ds_trans["t"])
+    out_t_2d = stream_regrid(
+        ds_trans,
+        regridder=ref_reg,
+        src_mask=mask_2d_lonlat,
+        batch_size=2,
+        vector_pairs=[("u", "v")],
+    )
+    np.testing.assert_allclose(out_t_2d["t"].values, ref_t_2d.values, rtol=1e-13, atol=1e-13, equal_nan=True)
+
+    mask_4d_da = xr.DataArray(mask_4d_lonlat, dims=("time", "level", "longitude", "latitude"))
+    ref_t_4d = ref_reg._clone_with_src_mask(mask_4d_da).regrid_data_array(ds_trans["t"])
+    ref_u_4d, ref_v_4d = ref_reg.apply_vector(ds_trans["u"], ds_trans["v"], src_mask=mask_4d_da)
+    out_4d = stream_regrid(
+        ds_trans,
+        regridder=ref_reg,
+        src_mask=mask_4d_lonlat,
+        batch_size=2,
+        vector_pairs=[("u", "v")],
+    )
+    np.testing.assert_allclose(out_4d["t"].values, ref_t_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(out_4d["u"].values, ref_u_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True)
+    np.testing.assert_allclose(out_4d["v"].values, ref_v_4d.values, rtol=1e-13, atol=1e-13, equal_nan=True)
+
+    # 3. _resolve_outer_chunk_sizes validation (reject list, invalid str, bool, non-positive)
+    with pytest.raises(TypeError, match="unsupported chunks"):
+        zarr_io._resolve_outer_chunk_sizes(("time", "level"), (4, 4), chunks=[2, 3])
+    with pytest.raises(ValueError, match="invalid chunks"):
+        zarr_io._resolve_outer_chunk_sizes(("time", "level"), (4, 4), chunks="invalid")
+    with pytest.raises(ValueError, match="bool"):
+        zarr_io._resolve_outer_chunk_sizes(("time", "level"), (4, 4), chunks=True)
+    with pytest.raises(ValueError, match="positive"):
+        zarr_io._resolve_outer_chunk_sizes(("time", "level"), (4, 4), chunks=-1, batch_size=2)

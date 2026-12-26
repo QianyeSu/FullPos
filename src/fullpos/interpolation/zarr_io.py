@@ -75,6 +75,66 @@ _STALE_ZARR_ENCODING_KEYS: frozenset[str] = frozenset(
         "original_shape",
     }
 )
+_PROTECTED_VERTICAL_DIMS: frozenset[str] = frozenset(
+    {
+        "hybrid",
+        "model_level",
+        "ml",
+        "lev",
+        "ilev",
+        "level",
+        "eta",
+        "pressure",
+        "plev",
+        "isobaricInPa",
+        "isobaricInhPa",
+        "height",
+        "altitude",
+        "z",
+        "z_t",
+        "z_l",
+        "deptht",
+        "depthu",
+        "depthv",
+        "depthw",
+        "depth",
+        "depth_w",
+        "olevel",
+        "s_rho",
+        "s_w",
+        "sigma",
+        "isopycnal",
+        "sigma_theta",
+        "rho",
+        "vertical",
+        "vert",
+    }
+)
+_VERTICAL_STANDARD_NAMES: frozenset[str] = frozenset(
+    {
+        "atmosphere_hybrid_sigma_pressure_coordinate",
+        "depth",
+        "ocean_s_coordinate",
+        "sea_water_sigma_theta",
+    }
+)
+
+
+def _is_vertical_dim(src_ds: xr.Dataset, dim: str) -> bool:
+    """Return ``True`` if ``dim`` is a vertical axis that ``vertical_fn`` must receive whole."""
+    if dim in _PROTECTED_VERTICAL_DIMS:
+        return True
+    if dim in src_ds.coords:
+        attrs = src_ds.coords[dim].attrs
+        if str(attrs.get("axis", "")).upper() == "Z":
+            return True
+        if str(attrs.get("positive", "")).lower() in ("down", "up"):
+            return True
+        if "formula_terms" in attrs:
+            return True
+        if str(attrs.get("standard_name", "")).lower() in _VERTICAL_STANDARD_NAMES:
+            return True
+    return False
 
 
 _CACHED_RS_PLANNER = None
@@ -1278,6 +1338,18 @@ def _resolve_outer_chunk_sizes(
     if not dims:
         return ()
 
+    if isinstance(chunks, bool):
+        raise ValueError(f"chunks must not be a bool, got {chunks!r}")
+    if isinstance(chunks, str):
+        if chunks.strip().lower() == "auto":
+            chunks = None
+        else:
+            raise ValueError(f"invalid chunks specification: {chunks!r}")
+    elif chunks is not None and not isinstance(chunks, (int, np.integer, Mapping, tuple)):
+        raise TypeError(f"unsupported chunks specification: {type(chunks).__name__}")
+    elif isinstance(chunks, (int, np.integer)) and int(chunks) <= 0:
+        raise ValueError(f"chunks must be positive, got {chunks!r}")
+
     if isinstance(chunks, Mapping):
         resolved: list[int] = []
         for idx, (dim, size) in enumerate(zip(dims, shape)):
@@ -1291,19 +1363,22 @@ def _resolve_outer_chunk_sizes(
             resolved.append(max(1, c))
         return tuple(resolved)
 
-    eff_batch = _resolve_batch_size(batch_size, chunks=chunks, fallback=default_batch)
-    if outermost_only:
-        c0 = min(eff_batch, int(shape[0])) if shape[0] > 0 else eff_batch
-        tail = tuple(max(1, int(sz)) for sz in shape[1:])
-        return (max(1, c0), *tail)
-
     if isinstance(chunks, tuple):
         if len(chunks) != len(dims):
             raise ValueError(
                 f"chunks tuple length {len(chunks)} does not match outer dims {dims}"
             )
         out_t, _ = _resolve_chunk_tuple(chunks, shape)
+        if outermost_only:
+            tail = tuple(max(1, int(sz)) for sz in shape[1:])
+            return (max(1, out_t[0]), *tail)
         return tuple(out_t)
+
+    eff_batch = _resolve_batch_size(batch_size, chunks=chunks, fallback=default_batch)
+    if outermost_only:
+        c0 = min(eff_batch, int(shape[0])) if shape[0] > 0 else eff_batch
+        tail = tuple(max(1, int(sz)) for sz in shape[1:])
+        return (max(1, c0), *tail)
 
     # Walk inner-to-outer so total planes per chunk box stays <= eff_batch.
     remaining = eff_batch
@@ -1695,6 +1770,36 @@ def _output_work_dtype(src_da: xr.DataArray, pair_da: xr.DataArray | None = None
     return np.dtype(np.float64)
 
 
+def _infer_transposed_horiz_layouts(
+    src_ds: xr.Dataset,
+    source_shape: tuple[int, ...],
+    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]] | None = None,
+) -> dict[tuple[int, ...], tuple[tuple[int, ...], tuple[str, ...]]]:
+    """Map transposed horizontal shapes in ``src_ds`` to ``(perm_to_canonical, v_hdims)``."""
+    layouts: dict[tuple[int, ...], tuple[tuple[int, ...], tuple[str, ...]]] = {}
+    hndim = len(source_shape)
+    if horiz_specs is not None:
+        for name, (hdims, _) in horiz_specs.items():
+            if name not in src_ds.data_vars:
+                continue
+            v_dims = tuple(str(d) for d in src_ds[name].dims)
+            v_hdims = tuple(d for d in v_dims if d in hdims)
+            if len(v_hdims) != len(hdims) or v_hdims == hdims:
+                continue
+            v_hshape = tuple(int(src_ds[name].sizes[d]) for d in v_hdims)
+            if v_hshape != source_shape and v_hshape not in layouts:
+                perm = tuple(v_hdims.index(d) for d in hdims)
+                layouts[v_hshape] = (perm, v_hdims)
+    elif hndim == 2 and source_shape[0] != source_shape[1]:
+        rev_shape = (source_shape[1], source_shape[0])
+        for v in src_ds.data_vars.values():
+            if v.ndim >= 2 and tuple(int(s) for s in v.shape[-2:]) == rev_shape:
+                v_hdims = (str(v.dims[-2]), str(v.dims[-1]))
+                layouts[rev_shape] = ((1, 0), v_hdims)
+                break
+    return layouts
+
+
 def _slice_src_mask_for_region(
     src_mask: Any,
     region_dict: Mapping[str, slice],
@@ -1702,12 +1807,15 @@ def _slice_src_mask_for_region(
     src_ds: xr.Dataset,
     outer_dims: Sequence[str],
     source_shape: tuple[int, ...],
+    horiz_specs: Mapping[str, tuple[tuple[str, ...], list[str]]] | None = None,
 ) -> Any:
-    """Slice a per-field ``src_mask`` to match a streamed ``region_dict`` window."""
-    if src_mask is None or not region_dict:
-        return src_mask
+    """Slice and align a per-field ``src_mask`` to match a streamed ``region_dict`` window."""
+    if src_mask is None:
+        return None
     n_src = int(math.prod(source_shape))
     if is_dataarray(src_mask):
+        if not region_dict:
+            return src_mask
         isel_map = {d: sl for d, sl in region_dict.items() if d in src_mask.dims}
         return src_mask.isel(isel_map) if isel_map else src_mask
 
@@ -1716,38 +1824,64 @@ def _slice_src_mask_for_region(
     if m_shape == source_shape or m_shape == (n_src,):
         return src_mask
 
+    transposed_layouts = _infer_transposed_horiz_layouts(src_ds, source_shape, horiz_specs)
+    if m_shape in transposed_layouts:
+        perm, _ = transposed_layouts[m_shape]
+        return m_arr.transpose(*perm) if hasattr(m_arr, "chunks") else np.transpose(m_arr, perm)
+
     matching_dim_orders = {
         tuple(str(d) for d in v.dims)
         for v in src_ds.data_vars.values()
         if tuple(int(s) for s in v.shape) == m_shape
-        and not set(region_dict).isdisjoint(str(d) for d in v.dims)
+        and (not region_dict or not set(region_dict).isdisjoint(str(d) for d in v.dims))
     }
     if len(matching_dim_orders) == 1:
         matched_dims = next(iter(matching_dim_orders))
-        return m_arr[tuple(region_dict.get(d, slice(None)) for d in matched_dims)]
+        sliced = (
+            m_arr[tuple(region_dict.get(d, slice(None)) for d in matched_dims)]
+            if region_dict
+            else m_arr
+        )
+        xr_mod = import_xarray()
+        return xr_mod.DataArray(sliced, dims=matched_dims)
+
+    if not region_dict:
+        return src_mask
 
     hndim = len(source_shape)
+    h_perm: tuple[int, ...] | None = None
     if len(m_shape) > hndim and m_shape[-hndim:] == source_shape:
         mask_lead = m_shape[:-hndim]
         h_slices = (slice(None),) * hndim
+    elif len(m_shape) > hndim and m_shape[-hndim:] in transposed_layouts:
+        mask_lead = m_shape[:-hndim]
+        h_slices = (slice(None),) * hndim
+        raw_perm = transposed_layouts[m_shape[-hndim:]][0]
+        lead_n = len(mask_lead)
+        h_perm = (*range(lead_n), *(lead_n + p for p in raw_perm))
     elif len(m_shape) > 1 and m_shape[-1] == n_src:
         mask_lead = m_shape[:-1]
         h_slices = (slice(None),)
     else:
         return src_mask
 
+    def _finish_sliced(arr_in: Any) -> Any:
+        if h_perm is None:
+            return arr_in
+        return arr_in.transpose(*h_perm) if hasattr(arr_in, "chunks") else np.transpose(arr_in, h_perm)
+
     outer_tuple = tuple(outer_dims)
     if len(mask_lead) <= len(outer_tuple) and tuple(
         int(src_ds.sizes[d]) for d in outer_tuple[: len(mask_lead)]
     ) == mask_lead:
         lead_slices = tuple(region_dict.get(d, slice(None)) for d in outer_tuple[: len(mask_lead)])
-        return m_arr[lead_slices + h_slices]
+        return _finish_sliced(m_arr[lead_slices + h_slices])
 
     matching_dims = [
         d for d in outer_tuple if d in region_dict and int(src_ds.sizes[d]) == mask_lead[0]
     ]
     if len(mask_lead) == 1 and len(matching_dims) == 1:
-        return m_arr[(region_dict[matching_dims[0]],) + h_slices]
+        return _finish_sliced(m_arr[(region_dict[matching_dims[0]],) + h_slices])
     return src_mask
 
 
@@ -2082,6 +2216,7 @@ def _build_template_from_sample(
     user_encoding: Mapping[str, Any] | None,
     write_chunk_map: Mapping[str, int] | None = None,
     shard_chunk_map: Mapping[str, int] | None = None,
+    chunks: Any = None,
 ) -> tuple[xr.Dataset, dict[str, dict[str, Any]], list[str]]:
     """Build a full-shape lazy template from a post-``vertical_fn`` sample chunk."""
     xr = import_xarray()
@@ -2105,6 +2240,7 @@ def _build_template_from_sample(
 
     clean_encoding: dict[str, dict[str, Any]] = {}
     streamed_vars: list[str] = []
+    chunk_mapping = chunks if isinstance(chunks, Mapping) else None
 
     for name, sda in sample_ds.data_vars.items():
         name_s = str(name)
@@ -2114,17 +2250,30 @@ def _build_template_from_sample(
         )
         dtype = np.dtype(sda.dtype)
         attrs = dict(sda.attrs)
+
+        def _dim_chunk(d: str, sz: int) -> int:
+            if write_chunk_map is not None and d in write_chunk_map:
+                return min(max(1, int(write_chunk_map[d])), max(1, int(sz)))
+            if chunk_mapping is not None and d in chunk_mapping:
+                return _coerce_dim_chunk_val(chunk_mapping[d], sz, dim_name=d)
+            if d in stream_chunk_map:
+                return max(1, int(stream_chunk_map[d]))
+            return max(1, int(sz))
+
+        chunks_out = tuple(_dim_chunk(d, sz) for d, sz in zip(dims, full_shape))
+        shards_out = _compute_var_shards(dims, full_shape, chunks_out, shard_chunk_map)
         if not stream_set.intersection(dims):
             tpl[name_s] = (dims, np.asarray(sda.values), attrs)
+            raw_user_enc = user_encoding.get(name_s) if user_encoding else None
+            var_enc = _merge_cf_time_encoding(sda, raw_user_enc)
+            if chunks_out != full_shape or shards_out is not None:
+                var_enc["chunks"] = chunks_out
+                if shards_out is not None:
+                    var_enc["shards"] = shards_out
+            if var_enc:
+                clean_encoding[name_s] = var_enc
             continue
 
-        chunks_out = tuple(
-            min(max(1, int(write_chunk_map[d])), max(1, int(sz)))
-            if write_chunk_map is not None and d in write_chunk_map
-            else (max(1, int(stream_chunk_map[d])) if d in stream_chunk_map else max(1, int(sz)))
-            for d, sz in zip(dims, full_shape)
-        )
-        shards_out = _compute_var_shards(dims, full_shape, chunks_out, shard_chunk_map)
         _attach_stream_template_var(
             tpl,
             clean_encoding,
@@ -2507,11 +2656,24 @@ def _stream_in_memory(
         else:
             raise TypeError("source must be an xarray.DataArray or xarray.Dataset")
         outer_dims = _ordered_outer_dims(horiz_specs)
+        stream_outer_dims = (
+            [d for d in outer_dims if not _is_vertical_dim(src_ds, d)]
+            if vertical_fn is not None
+            else list(outer_dims)
+        )
         eff_cs = chunk_size
-        if not outer_dims or any(int(src_ds.sizes[d]) == 0 for d in outer_dims):
+        if not stream_outer_dims or any(int(src_ds.sizes[d]) == 0 for d in outer_dims):
             if vertical_fn is None:
                 return _run_monolithic_chunked()
             sub_in = src_ds.load() if opened_from_store else src_ds
+            eff_mask = _slice_src_mask_for_region(
+                src_mask,
+                {},
+                src_ds=src_ds,
+                outer_dims=outer_dims,
+                source_shape=regridder.source_shape,
+                horiz_specs=horiz_specs,
+            )
             regridded = _regrid_one_dataset_chunk(
                 sub_in,
                 regridder,
@@ -2521,13 +2683,13 @@ def _stream_in_memory(
                 keep_attrs=keep_attrs,
                 rotate_from_grid=rotate_from_grid,
                 rotate_to_grid=rotate_to_grid,
-                src_mask=src_mask,
+                src_mask=eff_mask,
                 chunk_size=eff_cs,
             )
             arg = regridded[src_obj.name or "data"] if was_dataarray else regridded
             return vertical_fn(arg)
 
-        stream_dim = outer_dims[0]
+        stream_dim = stream_outer_dims[0]
         dim_len = int(src_ds.sizes[stream_dim])
         if (
             plan is not None
@@ -2577,6 +2739,14 @@ def _stream_in_memory(
                 static_in = src_ds[static_names]
                 if opened_from_store:
                     static_in = static_in.load()
+                static_mask = _slice_src_mask_for_region(
+                    src_mask,
+                    {},
+                    src_ds=src_ds,
+                    outer_dims=outer_dims,
+                    source_shape=regridder.source_shape,
+                    horiz_specs=horiz_specs,
+                )
                 static_ds = _regrid_one_dataset_chunk(
                     static_in,
                     regridder,
@@ -2586,7 +2756,7 @@ def _stream_in_memory(
                     keep_attrs=keep_attrs,
                     rotate_from_grid=rotate_from_grid,
                     rotate_to_grid=rotate_to_grid,
-                    src_mask=src_mask,
+                    src_mask=static_mask,
                     chunk_size=eff_cs,
                 )
 
@@ -2604,6 +2774,7 @@ def _stream_in_memory(
                 src_ds=src_ds,
                 outer_dims=outer_dims,
                 source_shape=regridder.source_shape,
+                horiz_specs=horiz_specs,
             )
             if vertical_fn is None:
                 if was_dataarray:
@@ -2735,15 +2906,18 @@ def _compute_stream_plan(
     """Compute a ``StreamRegridPlan`` via the Rust planner without touching output storage."""
     outer_dims = tuple(_ordered_outer_dims(horiz_specs))
     if vertical_fn is not None:
+        stream_candidates = tuple(d for d in outer_dims if not _is_vertical_dim(src_ds, d))
         if isinstance(chunks, Mapping):
             explicit_dims = tuple(
-                d for d in outer_dims if d in chunks and chunks[d] not in (-1, None)
+                d for d in stream_candidates if d in chunks and chunks[d] not in (-1, None)
             )
             stream_dims: tuple[str, ...] = (
-                explicit_dims if explicit_dims else ((outer_dims[0],) if outer_dims else ())
+                explicit_dims
+                if explicit_dims
+                else ((stream_candidates[0],) if stream_candidates else ())
             )
-        elif outer_dims:
-            stream_dims = (outer_dims[0],)
+        elif stream_candidates:
+            stream_dims = (stream_candidates[0],)
         else:
             stream_dims = ()
     else:
@@ -3205,6 +3379,7 @@ def _stream_to_zarr_direct(
                     src_ds=src_ds,
                     outer_dims=stream_dims,
                     source_shape=rg.source_shape,
+                    horiz_specs=horiz_specs,
                 )
                 chunk_out = _regrid_one_dataset_chunk(
                     sub_ds,
@@ -3252,11 +3427,20 @@ def _stream_to_zarr_direct(
                     user_encoding=eff_encoding,
                     write_chunk_map=write_chunk_map,
                     shard_chunk_map=shard_chunk_map,
+                    chunks=chunks if encoding is _UNSET else None,
                 )
                 _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
 
             if not nonempty_dims:
-                proc0 = _eval_vfn(src_ds.load() if opened_from_store else src_ds, src_mask)
+                static_mask = _slice_src_mask_for_region(
+                    src_mask,
+                    {},
+                    src_ds=src_ds,
+                    outer_dims=stream_dims,
+                    source_shape=rg.source_shape,
+                    horiz_specs=horiz_specs,
+                )
+                proc0 = _eval_vfn(src_ds.load() if opened_from_store else src_ds, static_mask)
                 _init_from_sample(proc0)
             else:
                 initialized = False
@@ -3272,6 +3456,7 @@ def _stream_to_zarr_direct(
                         src_ds=src_ds,
                         outer_dims=stream_dims,
                         source_shape=rg.source_shape,
+                        horiz_specs=horiz_specs,
                     )
                     proc = _eval_vfn(sub_ds, sub_mask)
                     if not initialized:
@@ -3412,6 +3597,11 @@ def _execute_two_stage_rechunk(
                 clean_encoding: dict[str, dict[str, Any]] = {}
                 streamed_vars: list[str] = []
 
+                extra_chunk_map: Mapping[str, Any] | None = (
+                    ctx.chunks if (is_last and isinstance(ctx.chunks, Mapping)) else None
+                )
+                extra_chunk_dims = set(extra_chunk_map) if extra_chunk_map is not None else set()
+
                 for name, da in cur_src_ds.data_vars.items():
                     name_s = str(name)
                     dims = tuple(str(d) for d in da.dims)
@@ -3420,7 +3610,7 @@ def _execute_two_stage_rechunk(
                     attrs = dict(da.attrs) if keep_attrs else {}
                     needs_rechunk = (
                         not any(s == 0 for s in shape)
-                        and bool(set(dims) & (target_dim_set | stream_dim_set))
+                        and bool(set(dims) & (target_dim_set | stream_dim_set | extra_chunk_dims))
                     )
                     if not needs_rechunk:
                         tpl[name_s] = (dims, np.asarray(da.values), attrs)
@@ -3431,12 +3621,16 @@ def _execute_two_stage_rechunk(
                             clean_encoding[name_s] = var_enc
                         continue
 
-                    var_chunks = tuple(
-                        min(max(1, int(st_write_map.get(d, sz))), max(1, int(sz)))
-                        if sz > 0
-                        else 1
-                        for d, sz in zip(dims, shape)
-                    )
+                    def _stage2_dim_chunk(d: str, sz: int) -> int:
+                        if sz <= 0:
+                            return 1
+                        if d in st_write_map:
+                            return min(max(1, int(st_write_map[d])), int(sz))
+                        if extra_chunk_map is not None and d in extra_chunk_map:
+                            return _coerce_dim_chunk_val(extra_chunk_map[d], sz, dim_name=d)
+                        return max(1, int(sz))
+
+                    var_chunks = tuple(_stage2_dim_chunk(d, sz) for d, sz in zip(dims, shape))
                     _attach_stream_template_var(
                         tpl,
                         clean_encoding,
