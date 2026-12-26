@@ -393,11 +393,16 @@ def _infer_grid_from_weights_ds(
                 lon_max = lons_2d.max(axis=0)
                 lat0 = lats_2d[:, 0]
                 lon0 = lons_2d[0, :]
+                lat_diffs = np.diff(lat0)
+                lon_diffs = np.diff(lon0)
                 is_rect = (
                     bool(np.all(np.isfinite(lat_min)))
                     and bool(np.all(np.isfinite(lat_max)))
                     and bool(np.all(np.isfinite(lon_min)))
                     and bool(np.all(np.isfinite(lon_max)))
+                    and bool(np.all(lat0 >= -90.0) and np.all(lat0 <= 90.0))
+                    and bool(np.all(lat_diffs > 0.0) or np.all(lat_diffs < 0.0))
+                    and bool(np.all(lon_diffs > 0.0) or np.all(lon_diffs < 0.0))
                     and bool(np.all(np.abs(lat_min - lat0) <= 1.0e-10))
                     and bool(np.all(np.abs(lat_max - lat0) <= 1.0e-10))
                     and bool(np.all(np.abs(lon_min - lon0) <= 1.0e-10))

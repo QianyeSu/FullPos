@@ -1156,13 +1156,11 @@ def plan_dynamic_batch_size(
         eff_avail = hw_avail
 
     if total_bytes <= eff_min_chunk_bytes:
-        if operator is None or eff_avail is None:
+        if eff_avail is None:
             return eff_nlev
-        monolithic_need = (
-            total_working_bytes
-            + max(0, operator.fixed_table_bytes)
-            + max(0, operator.output_state_bytes)
-        )
+        fixed_table = max(0, operator.fixed_table_bytes) if operator is not None else 0
+        output_state = max(0, operator.output_state_bytes) if operator is not None else 0
+        monolithic_need = total_working_bytes + fixed_table + output_state
         if monolithic_need <= int(eff_avail * eff_budget_fraction):
             return eff_nlev
 
@@ -1342,7 +1340,7 @@ def resolve_slab_chunk_size(
     if validated is not None:
         return validated
 
-    if operator is not None or storage_chunk_levels is not None:
+    if operator is not None or storage_chunk_levels is not None or hardware is not None:
         return plan_dynamic_batch_size(
             DataFootprint(
                 n_units=eff_nlev,

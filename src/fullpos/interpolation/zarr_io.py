@@ -1154,11 +1154,9 @@ def _is_icechunk_session(obj: Any) -> bool:
         return False
     if not hasattr(obj, "store"):
         return False
-    return (
-        callable(getattr(obj, "commit", None))
-        or hasattr(obj, "snapshot_id")
-        or hasattr(obj, "read_only")
-    )
+    if callable(getattr(obj, "commit", None)) or hasattr(obj, "snapshot_id"):
+        return True
+    return hasattr(obj, "read_only") and not hasattr(obj, "path")
 
 
 def _is_icechunk_repository(obj: Any) -> bool:
@@ -1378,6 +1376,31 @@ def _normalize_vector_pairs(ds: xr.Dataset, vector_pairs: Any) -> list[tuple[str
     return pairs
 
 
+def _unwrap_zarr_input_target(
+    source: Any,
+    *,
+    source_group: str | None = None,
+) -> tuple[Any, str | None, Any]:
+    """Unwrap a Zarr path/Store/Group or Icechunk Repository/Session into ``(store_like, group_path, session)``."""
+    eff_group = source_group
+    opened_session = None
+    if _is_icechunk_repository(source):
+        opened_session = _open_icechunk_session(source, writable=False)
+        open_target = opened_session.store
+    elif _is_icechunk_session(source):
+        open_target = source.store
+    elif _is_zarr_group(source):
+        open_target = source.store
+        if eff_group is None:
+            raw_path = str(getattr(source, "path", "")).strip("/")
+            eff_group = raw_path or None
+    elif isinstance(source, (str, os.PathLike)):
+        open_target = os.fspath(source)
+    else:
+        open_target = source
+    return open_target, eff_group, opened_session
+
+
 def _resolve_input_source(
     source: Any,
     *,
@@ -1390,29 +1413,14 @@ def _resolve_input_source(
 
     _import_zarr()
     xr = import_xarray()
-    eff_group = source_group
     eff_consolidated = consolidated
-    opened_session = None
+    if (_is_icechunk_repository(source) or _is_icechunk_session(source)) and eff_consolidated is None:
+        eff_consolidated = False
 
-    if _is_icechunk_repository(source):
-        opened_session = _open_icechunk_session(source, writable=False)
-        open_target = opened_session.store
-        if eff_consolidated is None:
-            eff_consolidated = False
-    elif _is_icechunk_session(source):
-        open_target = source.store
-        if eff_consolidated is None:
-            eff_consolidated = False
-    elif _is_zarr_group(source):
-        open_target = source.store
-        if eff_group is None:
-            raw_path = str(getattr(source, "path", "")).strip("/")
-            eff_group = raw_path or None
-    elif isinstance(source, (str, os.PathLike)):
+    if isinstance(source, (str, os.PathLike)):
         raw_str = os.fspath(source)
         if "://" not in raw_str and not Path(raw_str).exists():
             raise FileNotFoundError(f"source Zarr store does not exist: {raw_str}")
-        open_target = raw_str
         if eff_consolidated is None and "://" not in raw_str:
             p = Path(raw_str)
             zjson = p / "zarr.json"
@@ -1425,8 +1433,10 @@ def _resolve_input_source(
                         eff_consolidated = False
                 except Exception:
                     pass
-    else:
-        open_target = source
+
+    open_target, eff_group, opened_session = _unwrap_zarr_input_target(
+        source, source_group=source_group
+    )
 
     def _open_store(cons_val: bool | None):
         bkw: dict[str, Any] = {}
@@ -3389,7 +3399,10 @@ def _execute_two_stage_rechunk(
                 open_datasets_to_close.append(cur_src_ds)
                 if cur_session is not None:
                     open_datasets_to_close.append(cur_session)
-                cur_src_grp = zarr_mod.open_group(cur_src_store, mode="r")
+                    cur_src_store_like, cur_src_group = cur_session.store, None
+                else:
+                    cur_src_store_like, cur_src_group, _ = _unwrap_zarr_input_target(cur_src_store)
+                cur_src_grp = zarr_mod.open_group(cur_src_store_like, mode="r", path=cur_src_group)
 
                 tpl = xr_mod.Dataset(attrs=dict(cur_src_ds.attrs))
                 for cname, coord in cur_src_ds.coords.items():
@@ -3505,7 +3518,11 @@ def _execute_two_stage_rechunk(
                         )
                         del block
 
-                if zarr_major >= 3 and hasattr(cur_src_grp, "store"):
+                if (
+                    zarr_major >= 3
+                    and (cur_session is not None or isinstance(cur_src_store, (str, os.PathLike)))
+                    and hasattr(cur_src_grp, "store")
+                ):
                     with contextlib.suppress(Exception):
                         cur_src_grp.store.close()
                 if hasattr(cur_src_ds, "close"):

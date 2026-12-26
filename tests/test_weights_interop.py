@@ -508,3 +508,56 @@ def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path)
     with xr.open_dataset(bad_fill_path) as ds_bad_opened:
         with pytest.raises(ValueError, match="masked/non-finite"):
             load_esmf_weights(ds_bad_opened)
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.parametrize(
+    "lons_1d",
+    [
+        np.array([350.0, 355.0, 0.0, 5.0]),
+        np.array([170.0, 175.0, -180.0, -175.0]),
+        np.array([0.0, 10.0, 10.0, 20.0]),
+    ],
+)
+def test_wrapped_or_nonmonotonic_regular_grid_falls_back_to_curvilinear(lons_1d: np.ndarray) -> None:
+    la2, lo2 = np.meshgrid(np.array([-10.0, 10.0]), lons_1d, indexing="ij")
+    n_pts = la2.size
+    ds_esmf = xr.Dataset(
+        {
+            "row": ("n_s", np.arange(1, n_pts + 1, dtype=np.int32)),
+            "col": ("n_s", np.arange(1, n_pts + 1, dtype=np.int32)),
+            "S": ("n_s", np.ones(n_pts, dtype=np.float64)),
+            "yc_a": ("n_a", la2.ravel(), {"units": "degrees"}),
+            "xc_a": ("n_a", lo2.ravel(), {"units": "degrees"}),
+            "yc_b": ("n_b", la2.ravel(), {"units": "degrees"}),
+            "xc_b": ("n_b", lo2.ravel(), {"units": "degrees"}),
+            "src_grid_dims": ("src_grid_rank", np.array([lons_1d.size, 2], dtype=np.int32)),
+            "dst_grid_dims": ("dst_grid_rank", np.array([lons_1d.size, 2], dtype=np.int32)),
+        },
+        attrs={"n_a": n_pts, "n_b": n_pts},
+    )
+    rg_esmf = load_esmf_weights(ds_esmf)
+    assert isinstance(rg_esmf.source_grid, CurvilinearGrid)
+    assert isinstance(rg_esmf.target_grid, CurvilinearGrid)
+    assert rg_esmf.source_shape == (2, lons_1d.size)
+    x = np.arange(n_pts, dtype=np.float64).reshape((2, lons_1d.size))
+    np.testing.assert_allclose(rg_esmf(x), x)
+
+    ds_scrip = xr.Dataset(
+        {
+            "dst_address": ("num_links", np.arange(1, n_pts + 1, dtype=np.int32)),
+            "src_address": ("num_links", np.arange(1, n_pts + 1, dtype=np.int32)),
+            "remap_matrix": (("num_links", "num_wgts"), np.ones((n_pts, 1), dtype=np.float64)),
+            "src_grid_center_lat": ("src_grid_size", la2.ravel(), {"units": "degrees"}),
+            "src_grid_center_lon": ("src_grid_size", lo2.ravel(), {"units": "degrees"}),
+            "dst_grid_center_lat": ("dst_grid_size", la2.ravel(), {"units": "degrees"}),
+            "dst_grid_center_lon": ("dst_grid_size", lo2.ravel(), {"units": "degrees"}),
+            "src_grid_dims": ("src_grid_rank", np.array([lons_1d.size, 2], dtype=np.int32)),
+            "dst_grid_dims": ("dst_grid_rank", np.array([lons_1d.size, 2], dtype=np.int32)),
+        },
+        attrs={"src_grid_size": n_pts, "dst_grid_size": n_pts},
+    )
+    rg_scrip = load_scrip_weights(ds_scrip)
+    assert isinstance(rg_scrip.source_grid, CurvilinearGrid)
+    assert isinstance(rg_scrip.target_grid, CurvilinearGrid)
+    np.testing.assert_allclose(rg_scrip(x), x)
