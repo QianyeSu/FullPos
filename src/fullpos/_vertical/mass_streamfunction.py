@@ -29,7 +29,11 @@ from ..grids import (
 )
 from ..interpolation.conservative import grid_cell_areas
 from ..metadata import append_history, infer_source_grid
-from ._common import normalize_surface_pressure_to_pa, pressure_coord_in_pa as _pressure_coord_in_pa
+from ._common import (
+    normalize_surface_pressure_to_pa,
+    pressure_array_in_pa,
+    pressure_coord_in_pa as _pressure_coord_in_pa,
+)
 from ._hybrid import (
     _dataset_has_hybrid_coeffs,
     _find_hybrid_dim,
@@ -770,7 +774,7 @@ def _mass_streamfunction_impl(
             bw_src = _prep_lazy_msf_surface(barotropic_wind, allow_lnsp=False)
             if target_pressures is None:
                 raise ValueError("target_pressures is required for hybrid mass_streamfunction")
-            tgt_pa_hyb = np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
+            tgt_pa_hyb = pressure_array_in_pa(target_pressures, ravel=True)
             stream_coord_kw: dict[str, Any] = {"hybrid_coefficients": (ak, bk)}
             native_coord_kw: dict[str, Any] = {"ak": ak, "bk": bk}
             stream_targets = tgt_pa_hyb
@@ -782,21 +786,17 @@ def _mass_streamfunction_impl(
             tgt_pa_opt: np.ndarray | None = (
                 None
                 if target_pressures is None
-                else np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
+                else pressure_array_in_pa(target_pressures, ravel=True)
             )
             is_half_xr = half_pressures is not None
             if is_half_xr:
-                p_vals = np.ascontiguousarray(np.asarray(half_pressures, dtype=np.float64)).reshape(-1)
+                p_vals = pressure_array_in_pa(half_pressures, ravel=True)
                 native_coord_kw = {"p_half": p_vals}
             else:
                 p_vals = (
                     auto_p
                     if auto_p is not None
-                    else (
-                        _pressure_coord_in_pa(pressure, vdim)
-                        if is_dataarray(pressure)
-                        else np.ascontiguousarray(np.asarray(pressure, dtype=np.float64)).reshape(-1)
-                    )
+                    else pressure_array_in_pa(pressure, ravel=True)
                 )
                 native_coord_kw = {"p_full": p_vals}
             p_stream, p_in_coord, default_stream_targets, reverse_stream_v = (
@@ -954,7 +954,7 @@ def _mass_streamfunction_impl(
         tgt_pa_np = (
             None
             if target_pressures is None
-            else np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
+            else pressure_array_in_pa(target_pressures, ravel=True)
         )
         mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
         if mode_count != 1:
@@ -971,7 +971,7 @@ def _mass_streamfunction_impl(
         else:
             is_half_np = half_pressures is not None
             p_raw_np = half_pressures if is_half_np else pressure
-            p_vals_np = np.ascontiguousarray(np.asarray(p_raw_np, dtype=np.float64)).reshape(-1)
+            p_vals_np = pressure_array_in_pa(p_raw_np, ravel=True)
             p_stream_np, _, default_tgt_np, is_desc_np = _prepare_msf_stream_pressure_1d(
                 p_vals_np, is_half=is_half_np
             )
@@ -1030,7 +1030,7 @@ def _mass_streamfunction_impl(
     tgt_pa_np_m: np.ndarray | None = (
         None
         if target_pressures is None
-        else np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
+        else pressure_array_in_pa(target_pressures, ravel=True)
     )
 
     mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
@@ -1046,13 +1046,13 @@ def _mass_streamfunction_impl(
         coord_kw = {"ak": ak, "bk": bk, "ps": ps_flat, "target_pressures": tgt_pa_np_m}
     elif half_pressures is not None:
         coord_kw = {
-            "p_half": np.ascontiguousarray(np.asarray(half_pressures, dtype=np.float64)).reshape(-1),
+            "p_half": pressure_array_in_pa(half_pressures, ravel=True),
             "ps": ps_flat,
             "target_pressures": tgt_pa_np_m,
         }
     else:
         coord_kw = {
-            "p_full": np.ascontiguousarray(np.asarray(pressure, dtype=np.float64)).reshape(-1),
+            "p_full": pressure_array_in_pa(pressure, ravel=True),
             "ps": ps_flat,
             "target_pressures": tgt_pa_np_m,
         }
@@ -1152,7 +1152,7 @@ class StreamingMassStreamfunctionAccumulator:
         self._nlev = lead_and_v[-1]
         self._is_3d = bool(self._lead_shape)
 
-        tgt_pa = np.ascontiguousarray(np.asarray(target_pressures, dtype=np.float64)).reshape(-1)
+        tgt_pa = pressure_array_in_pa(target_pressures, ravel=True)
         ps_flat = (
             _pre_flattened_ps
             if _pre_flattened_ps is not None
@@ -1172,12 +1172,12 @@ class StreamingMassStreamfunctionAccumulator:
             coord_kw = {"ak": ak, "bk": bk, "ps": ps_flat}
         elif half_pressures is not None:
             coord_kw = {
-                "p_half": np.ascontiguousarray(np.asarray(half_pressures, dtype=np.float64)).reshape(-1),
+                "p_half": pressure_array_in_pa(half_pressures, ravel=True),
                 "ps": ps_flat,
             }
         else:
             coord_kw = {
-                "p_full": np.ascontiguousarray(np.asarray(pressure, dtype=np.float64)).reshape(-1),
+                "p_full": pressure_array_in_pa(pressure, ravel=True),
                 "ps": ps_flat,
             }
 

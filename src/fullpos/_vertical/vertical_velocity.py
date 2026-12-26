@@ -21,7 +21,7 @@ from ..grids import GaussianGrid, parse_grid
 from ..metadata import append_history, infer_source_grid
 from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
 from ..spectral import spectral_synthesis, spectral_vordiv
-from ._common import normalize_surface_pressure_to_pa, pressure_to_pa_obj
+from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
 from ._level_order import pressure_levels_reversed
 from .column_cumsum import _build_cumsum_da_coords, _iter_nd_non_vertical_slices
 from .column_integral import (
@@ -1072,9 +1072,14 @@ def _stream_vertical_velocity(
         raise ValueError(
             "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
         )
+    surface_pressure = normalize_surface_pressure_to_pa(
+        surface_pressure, allow_lnsp=True, update_attrs=True
+    )
     p_is_nd = False
+    p_raw: Any = None
     if hybrid_coefficients is None:
-        p_raw = np.asarray(half_pressures if half_pressures is not None else pressure)
+        p_norm = normalize_pressure_input(half_pressures if half_pressures is not None else pressure)
+        p_raw = p_norm if is_dataarray(p_norm) else np.asarray(p_norm)
         p_is_nd = p_raw.ndim > 1
 
     def _validate_opt_nd(arr_like: Any, label: str) -> np.ndarray | None:
@@ -1112,8 +1117,8 @@ def _stream_vertical_velocity(
             axis=norm_axis,
             grid=grid_obj if (div is None or need_uv_grad) else None,
             ntrunc=ntrunc,
-            pressure=pressure,
-            half_pressures=half_pressures,
+            pressure=p_raw if (hybrid_coefficients is None and half_pressures is None) else pressure,
+            half_pressures=p_raw if (hybrid_coefficients is None and half_pressures is not None) else half_pressures,
             hybrid_coefficients=hybrid_coefficients,
             surface_pressure=surface_pressure,
             dlnps_dt=dlnps_dt,
@@ -1169,7 +1174,7 @@ def _stream_vertical_velocity(
     is_half = half_pressures is not None
     expected_p = nlev + 1 if is_half else nlev
     p_name = "half_pressures" if is_half else "pressure"
-    p_arr = np.asarray(half_pressures if is_half else pressure)
+    p_arr = p_raw
     if p_arr.ndim != base_arr.ndim:
         raise ValueError(f"{p_name} must be 1D or have the same ndim ({base_arr.ndim}) as values, got {p_arr.ndim}D")
     p_other = tuple(s for i, s in enumerate(p_arr.shape) if i != norm_axis)
@@ -1181,7 +1186,7 @@ def _stream_vertical_velocity(
     def _slice_surf(val: Any, sl_nd: tuple[slice, ...], label: str) -> Any:
         if val is None or np.ndim(val) == 0:
             return val
-        s_arr = np.asarray(val)
+        s_arr = np.asarray(val.values if is_dataarray(val) else val)
         if s_arr.shape != other_shape:
             raise ValueError(f"{label} shape {s_arr.shape} must match non-vertical shape {other_shape}")
         sl_other = sl_nd[:norm_axis] + sl_nd[norm_axis + 1 :]
@@ -1199,7 +1204,7 @@ def _stream_vertical_velocity(
         sub_3d, s_outer, s_inner, _ = _view_nd_strided_3d(div[sl_nd], norm_axis, work_dtype)
         s_other = s_outer + s_inner
         s_ncol = _prod(s_other)
-        p_sub = p_arr[sl_nd]
+        p_sub = np.asarray(p_arr[sl_nd])
         ug_3d = None if ug_arr is None else _view_nd_strided_3d(ug_arr[sl_nd], norm_axis, work_dtype)[0]
         t_3d = None if t_arr is None else _view_nd_strided_3d(t_arr[sl_nd], norm_axis, work_dtype)[0]
         q_3d = None if q_arr is None else _view_nd_strided_3d(q_arr[sl_nd], norm_axis, work_dtype)[0]

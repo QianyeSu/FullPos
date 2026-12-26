@@ -33,6 +33,7 @@ use crate::constants::{
 };
 use crate::hydrostatic::{build_vdelb_vc, gphpre_with_laprxpk, validate_hybrid_ab};
 use crate::pp_chain::should_parallelize;
+use crate::stream_state::validate_hybrid_monotonicity_range;
 
 #[cfg(test)]
 #[path = "hybrid_dynamics_tests.rs"]
@@ -260,12 +261,21 @@ fn validate_hybrid_setup(ak: &[f64], bk: &[f64], ps: &[f64], op: &str) -> Result
             "{op} requires at least one column"
         )));
     }
+    let mut ps_min = f64::INFINITY;
+    let mut ps_max = 0.0_f64;
     for (j, &p_s) in ps.iter().enumerate() {
         if !p_s.is_finite() || p_s <= 0.0 {
             return Err(FullposError::InvalidArgument(format!(
                 "{op}: surface pressure must be positive and finite at column {j}, got {p_s}"
             )));
         }
+        ps_min = ps_min.min(p_s);
+        ps_max = ps_max.max(p_s);
+    }
+    if validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)? {
+        return Err(FullposError::InvalidArgument(format!(
+            "{op}: hybrid half-level pressures must be strictly ascending top-down"
+        )));
     }
     Ok((ncol, nlev))
 }

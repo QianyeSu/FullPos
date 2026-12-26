@@ -65,16 +65,49 @@ def pressure_to_pa_da(
     return out
 
 
+def _infer_1d_dim_name(p_da: Any, dim_name: str | None) -> str | None:
+    if dim_name is not None:
+        return dim_name
+    if getattr(p_da, "ndim", 0) == 1:
+        dims = getattr(p_da, "dims", ())
+        if dims:
+            return str(dims[0])
+    return None
+
+
 def pressure_to_pa_obj(p_da: Any, *, dim_name: str | None = None) -> Any:
     """Convert 1-D pressure DataArray/coord to an ndarray in Pa, or N-D DataArray lazily to Pa."""
+    eff_dim = _infer_1d_dim_name(p_da, dim_name)
     if getattr(p_da, "ndim", 0) <= 1:
         vals = np.asarray(p_da.values)
-        scale = resolve_pressure_scale_to_pa(p_da, dim_name=dim_name)
+        scale = resolve_pressure_scale_to_pa(p_da, dim_name=eff_dim)
         if scale is not None and scale != 1.0:
             scale_dtype = np.float32 if vals.dtype == np.float32 else np.float64
             return vals * np.asarray(scale, dtype=scale_dtype)
         return vals
-    return pressure_to_pa_da(p_da, dim_name=dim_name)
+    return pressure_to_pa_da(p_da, dim_name=eff_dim)
+
+
+def normalize_pressure_input(p: Any, *, dim_name: str | None = None) -> Any:
+    """Convert DataArray pressure input to Pa (1-D ndarray or lazy N-D DataArray); pass raw arrays through."""
+    if is_dataarray(p):
+        return pressure_to_pa_obj(p, dim_name=dim_name)
+    return p
+
+
+def pressure_array_in_pa(
+    val: Any,
+    *,
+    dim_name: str | None = None,
+    dtype: Any = np.float64,
+    ravel: bool = False,
+) -> np.ndarray:
+    """Convert a DataArray or array-like pressure field to a C-contiguous ndarray in Pa."""
+    arr = np.asarray(normalize_pressure_input(val, dim_name=dim_name))
+    dt = np.dtype(dtype) if dtype is not None else arr.dtype
+    if ravel:
+        return np.ascontiguousarray(arr, dtype=dt).reshape(-1)
+    return arr if (arr.dtype == dt and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=dt)
 
 
 def normalize_surface_pressure_to_pa(
@@ -94,7 +127,9 @@ def normalize_surface_pressure_to_pa(
 
 
 __all__ = [
+    "normalize_pressure_input",
     "normalize_surface_pressure_to_pa",
+    "pressure_array_in_pa",
     "pressure_coord_in_pa",
     "pressure_to_pa_da",
     "pressure_to_pa_obj",

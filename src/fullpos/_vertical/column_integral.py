@@ -26,6 +26,7 @@ from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._common import (
+    normalize_pressure_input,
     normalize_surface_pressure_to_pa,
     pressure_to_pa_da,
     pressure_to_pa_obj,
@@ -1619,7 +1620,7 @@ def _build_stream_acc(
     has_q: bool = True,
     has_ke: bool = False,
     need_bottom_up: bool = False,
-) -> tuple[Any, np.ndarray | None, np.dtype[Any], bool, str]:
+) -> tuple[Any, Any, np.dtype[Any], bool, str]:
     """Construct a ``StreamingColumnIntegralAccumulator`` from NumPy coordinate inputs."""
     mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
     if mode_count != 1:
@@ -1630,7 +1631,7 @@ def _build_stream_acc(
     pb_arg = _prepare_surface_field(p_bottom, other_shape, ncol, "p_bottom")
     ps_arg = _prepare_surface_field(surface_pressure, other_shape, ncol, "surface_pressure")
 
-    p_nd_arr: np.ndarray | None = None
+    p_nd_arr: Any = None
     p_dt: np.dtype[Any] = np.dtype(np.float64)
     is_half = False
     if hybrid_coefficients is not None:
@@ -1672,7 +1673,8 @@ def _build_stream_acc(
     coord_mode = "p_half" if is_half else "p_full"
     pname = "half_pressures" if is_half else "pressure"
     expected_n = nlev + 1 if is_half else nlev
-    p_raw = np.asarray(half_pressures if is_half else pressure)
+    p_in = normalize_pressure_input(half_pressures if is_half else pressure)
+    p_raw = p_in if is_dataarray(p_in) else np.asarray(p_in)
     if p_raw.ndim == 1:
         if p_raw.size != expected_n:
             raise ValueError(f"{pname} length {p_raw.size} must equal {expected_n}")
@@ -1754,7 +1756,7 @@ def _build_stream_acc(
 
 
 def _slice_nd_p_chunk(
-    p_nd_arr: np.ndarray | None,
+    p_nd_arr: Any,
     norm_axis: int,
     k_start: int,
     k_stop: int,
@@ -1765,7 +1767,10 @@ def _slice_nd_p_chunk(
         return None
     p_end = k_stop + (1 if is_half else 0)
     p_sl = (slice(None),) * norm_axis + (slice(k_start, p_end),)
-    return _view_nd_strided_3d(p_nd_arr[p_sl], norm_axis, p_dt)[0]
+    p_chunk = p_nd_arr[p_sl]
+    if is_dataarray(p_chunk):
+        p_chunk = np.asarray(p_chunk)
+    return _view_nd_strided_3d(p_chunk, norm_axis, p_dt)[0]
 
 
 def _run_nd_stream_pass(
@@ -1775,7 +1780,7 @@ def _run_nd_stream_pass(
     norm_axis: int,
     stream_dir: str,
     v_chunk_explicit: int | None,
-    p_nd_arr: np.ndarray | None,
+    p_nd_arr: Any,
     p_dt: np.dtype[Any],
     is_half: bool,
     step_fn: Callable[[int, int, tuple[slice, ...], np.ndarray | None], None],
