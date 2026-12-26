@@ -607,7 +607,11 @@ def masked_regrid_data_array(
         from .interpolation._grid_utils import _align_labeled_mask
 
         sm_dims = tuple(str(d) for d in source_mask.dims)
-        if set(horizontal_dims).issubset(sm_dims) and not set(sm_dims).issubset(target_dims):
+        allowed_named_hdims = {"latitude", "longitude", "lat", "lon", "values"}
+        if (
+            not set(sm_dims).issubset(set(target_dims) | allowed_named_hdims)
+            or (set(horizontal_dims).issubset(sm_dims) and not set(sm_dims).issubset(target_dims))
+        ):
             raise ValueError(
                 f"source_mask dims {sm_dims} must match {horizontal_dims} or a subset of {target_dims}"
             )

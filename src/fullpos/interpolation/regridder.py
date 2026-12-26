@@ -2650,10 +2650,10 @@ class Regridder:
         m_shape = tuple(int(s) for s in m.shape)
         full_expected = leading_shape + hshape
         nfields = 1 if not leading_shape else int(math.prod(leading_shape))
-        if leading_shape and da.dims != target_order and m_shape == da.shape:
+        if da.dims != target_order and m_shape == da.shape:
             perm = tuple(da.get_axis_num(d) for d in target_order)
             m = m.transpose(perm)
-            return m, True
+            return (np.asarray(m.compute()) if (not leading_shape and _is_dask_array(m)) else m), bool(leading_shape)
         if m_shape == hshape or m_shape == (n_src,):
             return (np.asarray(m.compute()) if _is_dask_array(m) else m), False
         if leading_shape and m_shape == full_expected:

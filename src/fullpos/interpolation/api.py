@@ -623,16 +623,7 @@ def _dispatch_healpix_route(
         missing_policy=missing_policy,
         allow_spectral_default=True,
     )
-    has_masked_args = (
-        normalized == "masked"
-        or missing_value is not None
-        or policy is not None
-        or any(
-            horiz_pass_kwargs.get(k) is not None
-            for k in ("source_mask", "target_mask", "fallback_radius", "average_radius", "shape_preserving")
-        )
-    )
-    if not has_masked_args:
+    if normalized != "masked":
         hp_method = "bilinear" if normalized == "linear" else method
         if is_xarray_mode:
             return healpix_interpolate(
@@ -648,6 +639,7 @@ def _dispatch_healpix_route(
                 variables=variables,
                 skip_non_horizontal=skip_non_horizontal,
                 num_threads=num_threads,
+                **horiz_pass_kwargs,
             )
         return healpix_interpolate(
             obj_or_values,
@@ -659,6 +651,7 @@ def _dispatch_healpix_route(
             axis=axis,
             chunk_size=chunk_size,
             num_threads=num_threads,
+            **horiz_pass_kwargs,
         )
 
     eff_mv = (
