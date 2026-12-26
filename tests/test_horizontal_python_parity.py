@@ -475,6 +475,8 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
     np.testing.assert_allclose(np.moveaxis(out_axis0_tm, -1, 0), out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
 
     if _HAS_DASK:
+        import dask.array as da_mod
+
         out_chunks_tm = regrid(
             da_h4,
             target_grid="LL30.0",
@@ -484,8 +486,33 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
             target_mask=t_mask_ll,
             chunks={"time": 1},
         )
-        assert out_chunks_tm.chunks is not None
-        np.testing.assert_allclose(out_chunks_tm.compute().values, out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(out_chunks_tm.values, out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+        out_dask_tm = regrid(
+            da_h4.chunk({"time": 1}),
+            target_grid="LL30.0",
+            method="masked",
+            missing_value=-9999.0,
+            source_mask=h4_mask,
+            target_mask=t_mask_ll,
+        )
+        assert out_dask_tm.chunks is not None
+        assert out_dask_tm.chunks[0] == (1, 1)
+        np.testing.assert_allclose(out_dask_tm.compute().values, out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+        out_dask_axis0_tm = regrid_values(
+            da_mod.from_array(h4_vals.T.copy(), chunks=(g_h4.npoints, 1)),
+            source_grid="H4",
+            target_grid="LL30.0",
+            method="masked",
+            missing_value=-9999.0,
+            source_mask=h4_mask,
+            target_mask=t_mask_ll,
+            axis=0,
+        )
+        assert out_dask_axis0_tm.chunks is not None
+        assert out_dask_axis0_tm.chunks[2] == (1, 1)
+        np.testing.assert_allclose(out_dask_axis0_tm.compute(), out_axis0_tm, rtol=1e-12, atol=1e-12, equal_nan=True)
 
 
 def test_area_regional_shift_explicit_axis_slab_spy_healpix_cache_and_csr_parity(
