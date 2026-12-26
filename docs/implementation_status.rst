@@ -654,3 +654,29 @@ v0.7.1 Scientific-Kernel Clippy Safety Gates, ``proptest`` & ``None``-Panic Fixe
   ``physics_pbl.rs``, ``physics_cloud_optics_mcica.rs``,
   ``physics_clouds_fog.rs``, and ``circulation.rs`` to explicit ``ValueError``
   errors with regression coverage in ``tests/test_python_api_contracts.py``.
+
+v0.7.2 Zero-``unsafe`` Crates, Soundness Hardening & Physics Parity Fixes
+-------------------------------------------------------------------------
+
+* **Full workspace & wheel verification**: **``620+``** Pure-Rust workspace
+  release tests pass (``0 failed``) and **``3,188 passed, 25 skipped, 0 failed``**
+  Python tests pass on Linux ``x86_64`` / ``aarch64`` (``cp310``/``cp312``/``cp314``)
+  and **``3,187 passed, 26 skipped, 0 failed``** on macOS ``arm64``. The
+  ``--profile dist`` (``codegen-units = 1``) release wheels stay within
+  ``<= 9.0 MiB``, while the CI ``--release`` (``codegen-units = 4``) wheel
+  gate is ``<= 9.25 MiB`` (``9,699,328`` B) to cover Windows MSVC SEH metadata
+  under ``forbid(unsafe_code)``.
+* **Zero-``unsafe`` computational crates & build tuning (``#388``, ``#389``/``#390``, ``#416``, ``#417``)**:
+  eliminated ``unsafe`` across all 5 pure-Rust computational crates with
+  ``#![forbid(unsafe_code)]``, enforced 3-OS Clippy/rustdoc/feature-matrix
+  gates, kept ``--release`` at ``codegen-units = 4`` and ``--profile dist`` at
+  ``codegen-units = 1``, and tightened CPD duplication to ``<= 0.30%``.
+* **Core, FFI, vertical, horizontal & physics fixes (``#412``–``#415``, ``#418``–``#425``, PRs ``#426``–``#430``)**:
+  safe 1-pass ``bool`` FFI normalization with contiguous ``memcpy`` fast path
+  (``gather_2d_bbox`` ``1.62x``), ``OceanConstants::validate``, PBL/surface/thermo/CAPE
+  NaN propagation and atomic L1-tiled top-down ordering checks, sea-fog
+  ``FOG-2``/``FOG-6``/lowest-layer LWP and ``ssalt_tactic_rh_max = 1.0``
+  clamping (``aerosol_lidar_532_stream`` ``1.52x``), unified Python
+  column/surface dispatch (``1.45x–2.24x``), and ``gravity_wave.py`` half-level
+  dim resolution with lazy 1D ``p_h`` broadcasting and unknown-chunk Dask
+  safety.
