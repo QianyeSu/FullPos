@@ -45,6 +45,7 @@ fn run_lam_out<'py, T: FfiFloat>(
     out_shape.push(out_ny);
     out_shape.push(out_nx);
 
+    crate::ffi::check_numpy_shape_bytes::<T>(&out_shape)?;
     let out = PyArrayDyn::<T>::zeros(py, out_shape.as_slice(), false);
     if !out.is_c_contiguous() {
         return Err(value_err("output buffer must be C-contiguous".to_string()));

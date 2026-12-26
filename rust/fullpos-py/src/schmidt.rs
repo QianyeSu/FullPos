@@ -57,6 +57,7 @@ fn run_dyn_into<'py, T: FfiFloat, F>(
 where
     F: FnOnce(&mut [T]) -> fullpos_core::Result<()> + Send,
 {
+    crate::ffi::check_numpy_shape_bytes::<T>(out_shape)?;
     let out = PyArrayDyn::<T>::zeros(py, out_shape, false);
     if nfld > 0 {
         let mut rw = out.readwrite();
@@ -77,6 +78,7 @@ fn run_dyn_pair_into<'py, T: FfiFloat, F>(
 where
     F: FnOnce(&mut [T], &mut [T]) -> fullpos_core::Result<()> + Send,
 {
+    crate::ffi::check_numpy_shape_bytes::<T>(out_shape)?;
     let out_u = PyArrayDyn::<T>::zeros(py, out_shape, false);
     let out_v = PyArrayDyn::<T>::zeros(py, out_shape, false);
     if nfld > 0 {

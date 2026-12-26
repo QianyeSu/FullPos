@@ -501,3 +501,119 @@ def test_gather_2d_bbox_uncanonical_and_strided_bool_mask() -> None:
         mask_outside=True,
     )
     np.testing.assert_array_equal(got_rev, ref_rev)
+
+
+# ---------------------------------------------------------------------------
+# 8. Zero-size shape overflow guards & uint64 CSR row_ptr validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "shape_2d,spatial_shape,v_axis,layout,dtype",
+    [
+        ((2, 0), [0, 10**9, 10**9], 1, "lev_col", np.float64),
+        ((3, 0), [0, 10**9, 10**9], 1, "lev_col", np.float32),
+        ((2, 0), [0, 10**9, 10**9], 0, "lev_col", np.float64),
+        ((0, 2), [0, 10**9, 10**9], 1, "col_lev", np.float64),
+        ((0, 2), [0, 10**9, 10**9], 3, "col_lev", np.float64),
+        ((2, 0), [0, 10**10, 10**10], 1, "lev_col", np.float32),
+        ((2, 0), [10**10, 10**10, 0], 0, "lev_col", np.float32),
+    ],
+)
+def test_unpack_2d_to_vertical_zero_size_overflow_raises_value_error(
+    shape_2d: tuple[int, int],
+    spatial_shape: list[int],
+    v_axis: int,
+    layout: str,
+    dtype: type[np.generic],
+) -> None:
+    arr_2d = np.empty(shape_2d, dtype=dtype)
+    with pytest.raises(ValueError):
+        rs.unpack_2d_to_vertical(arr_2d, spatial_shape, v_axis, layout)
+
+
+def test_pack_vertical_to_2d_zero_size_overflow_raises_value_error() -> None:
+    huge_f32_bcast = np.broadcast_to(
+        np.empty((2, 0, 1, 1), dtype=np.float32),
+        (2, 0, 10**9, 10**9),
+    )
+    # When the zero dimension is folded into ncol, the 2D shape is (2, 0), which is valid.
+    packed_ok = rs.pack_vertical_to_2d(huge_f32_bcast, 0, np.dtype(np.float64), "lev_col")
+    assert packed_ok.shape == (2, 0)
+    assert packed_ok.dtype == np.float64
+
+    # When v_axis=1 puts the zero on nlev, ncol=2e18 overflows isize::MAX bytes in float64.
+    with pytest.raises(ValueError):
+        rs.pack_vertical_to_2d(huge_f32_bcast, 1, np.dtype(np.float64), "lev_col")
+
+    # Small valid zero-size unpack still works
+    ok_2d = np.empty((2, 0), dtype=np.float64)
+    out_ok = rs.unpack_2d_to_vertical(ok_2d, [0, 5, 4], 1, "lev_col")
+    assert out_ok.shape == (0, 2, 5, 4)
+    assert out_ok.dtype == np.float64
+
+
+def test_csr_row_ptr_uint64_rejects_floats_bools_and_negative_ints() -> None:
+    vals = np.array([10.0, 20.0], dtype=np.float64)
+    u_vals = np.array([1.0, 2.0], dtype=np.float64)
+    v_vals = np.array([0.5, -0.5], dtype=np.float64)
+    col_idx = np.array([0], dtype=np.uint32)
+    weights = np.array([1.0], dtype=np.float64)
+    slat = np.array([0.0, 0.1], dtype=np.float64)
+    slon = np.array([0.0, 0.1], dtype=np.float64)
+    tlat = np.array([0.05], dtype=np.float64)
+    tlon = np.array([0.05], dtype=np.float64)
+
+    bad_float = np.array([0.0, 1.9], dtype=np.float64)
+    bad_float_empty = np.array([], dtype=np.float64)
+    bad_bool = np.array([False, True], dtype=np.bool_)
+    bad_bool_empty = np.array([], dtype=np.bool_)
+    bad_neg = np.array([0, -1], dtype=np.int64)
+    col_idx_2 = np.array([0, 1], dtype=np.uint32)
+    weights_2 = np.array([0.5, 0.5], dtype=np.float64)
+
+    for bad_type_rp in (bad_float, bad_float_empty, bad_bool, bad_bool_empty):
+        with pytest.raises(TypeError):
+            rs.csr_apply_batch(vals, bad_type_rp, col_idx, weights, 2, None)
+        out_buf = np.empty((1,), dtype=np.float64)
+        with pytest.raises(TypeError):
+            rs.csr_apply_batch_into(vals, bad_type_rp, col_idx, weights, 2, out_buf, None)
+        with pytest.raises(TypeError):
+            rs.apply_weights_csr_vector(
+                u_vals, v_vals, bad_type_rp, col_idx, weights, 2, slat, slon, tlat, tlon
+            )
+        with pytest.raises(TypeError):
+            rs.csr_to_coo_1based(bad_type_rp, col_idx, 2)
+
+    with pytest.raises(ValueError):
+        rs.csr_apply_batch(vals, bad_neg, col_idx_2, weights_2, 2, None)
+    out_buf = np.empty((1,), dtype=np.float64)
+    with pytest.raises(ValueError):
+        rs.csr_apply_batch_into(vals, bad_neg, col_idx_2, weights_2, 2, out_buf, None)
+    with pytest.raises(ValueError):
+        rs.apply_weights_csr_vector(
+            u_vals, v_vals, bad_neg, col_idx_2, weights_2, 2, slat, slon, tlat, tlon
+        )
+    with pytest.raises(ValueError):
+        rs.csr_to_coo_1based(bad_neg, col_idx_2, 2)
+
+    # Valid uint64 (including non-contiguous & non-native endian) and non-negative int64 work
+    rp_noncontig = np.array([0, 99, 1, 99], dtype=np.uint64)[::2]
+    rp_be = np.array([0, 1], dtype=">u8")
+    rp_i64 = np.array([0, 1], dtype=np.int64)
+    for good_rp in (rp_noncontig, rp_be, rp_i64):
+        got = rs.csr_apply_batch(vals, good_rp, col_idx, weights, 2, None)
+        np.testing.assert_allclose(got, [10.0])
+
+        out_into = np.empty((1,), dtype=np.float64)
+        rs.csr_apply_batch_into(vals, good_rp, col_idx, weights, 2, out_into, None)
+        np.testing.assert_allclose(out_into, [10.0])
+
+        u_out, v_out = rs.apply_weights_csr_vector(
+            u_vals, v_vals, good_rp, col_idx, weights, 2, slat, slon, tlat, tlon
+        )
+        assert u_out.shape == (1,) and v_out.shape == (1,)
+
+        r1, c1 = rs.csr_to_coo_1based(good_rp, col_idx, 2)
+        np.testing.assert_array_equal(r1, [1])
+        np.testing.assert_array_equal(c1, [1])

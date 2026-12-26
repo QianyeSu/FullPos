@@ -812,6 +812,7 @@ fn unsigned_dtype_max(dtype_name: &str) -> Option<i128> {
     match dtype_name {
         "uint8" => Some(u8::MAX as i128),
         "uint32" => Some(u32::MAX as i128),
+        "uint64" => Some(u64::MAX as i128),
         _ => None,
     }
 }
@@ -824,6 +825,7 @@ fn is_matching_unsigned_dtype(
     match dtype_name {
         "uint8" => arr.dtype().is_equiv_to(&dtype::<u8>(py)),
         "uint32" => arr.dtype().is_equiv_to(&dtype::<u32>(py)),
+        "uint64" => arr.dtype().is_equiv_to(&dtype::<u64>(py)),
         _ => false,
     }
 }
@@ -865,8 +867,7 @@ fn validate_and_coerce_unsigned<'py>(
             "expected integer values for {dtype_name}, got dtype {dt}"
         )));
     }
-    let size: usize = arr.shape().iter().copied().product();
-    if size > 0 {
+    if !arr.shape().contains(&0) {
         let min_val: i128 = arr_obj
             .call_method0("min")?
             .call_method0("item")?
@@ -2879,6 +2880,24 @@ pub(crate) fn borrow_nonneg_usize_1d(
 // NumPy Output Array Constructors
 // ============================================================================
 
+/// Validate that the byte size of all non-zero dimensions fits in `isize::MAX` so
+/// `rust-numpy` / NumPy C `PyArray_NewFromDescr` cannot overflow `npy_intp` strides and return `NULL`.
+#[inline]
+pub(crate) fn check_numpy_shape_bytes<T>(shape: &[usize]) -> PyResult<()> {
+    let elem_bytes = std::mem::size_of::<T>().max(1);
+    let total_bytes = shape
+        .iter()
+        .copied()
+        .filter(|&d| d > 0)
+        .try_fold(elem_bytes, usize::checked_mul);
+    match total_bytes {
+        Some(bytes) if isize::try_from(bytes).is_ok() => Ok(()),
+        _ => Err(value_err(format!(
+            "output shape {shape:?} byte size overflows isize::MAX"
+        ))),
+    }
+}
+
 #[inline]
 pub(crate) fn into_pyarray1<'py, T: Element>(py: Python<'py>, data: Vec<T>) -> Bound<'py, PyAny> {
     data.into_pyarray(py).into_any()
@@ -2890,6 +2909,7 @@ pub(crate) fn into_c_pyarray2<'py, T: Element>(
     nrows: usize,
     ncols: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
+    check_numpy_shape_bytes::<T>(&[nrows, ncols])?;
     let arr = Array2::from_shape_vec((nrows, ncols), data).map_err(|e| {
         value_err(format!(
             "failed to shape ({nrows}, {ncols}) output array: {e}"
@@ -2904,6 +2924,7 @@ pub(crate) fn into_fortran_pyarray2<'py, T: Element>(
     nrows: usize,
     ncols: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
+    check_numpy_shape_bytes::<T>(&[nrows, ncols])?;
     let arr = Array2::from_shape_vec((nrows, ncols).f(), data).map_err(|e| {
         value_err(format!(
             "failed to shape ({nrows}, {ncols}) F-contiguous output array: {e}"
@@ -2919,6 +2940,7 @@ pub(crate) fn into_c_pyarray3<'py, T: Element>(
     d1: usize,
     d2: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
+    check_numpy_shape_bytes::<T>(&[d0, d1, d2])?;
     let arr = Array3::from_shape_vec((d0, d1, d2).set_f(false), data).map_err(|e| {
         value_err(format!(
             "failed to shape ({d0}, {d1}, {d2}) output array: {e}"
@@ -2932,6 +2954,7 @@ pub(crate) fn into_pyarray_dyn<'py, T: Element>(
     data: Vec<T>,
     shape: &[usize],
 ) -> PyResult<Bound<'py, PyAny>> {
+    check_numpy_shape_bytes::<T>(shape)?;
     let arr = ArrayD::from_shape_vec(IxDyn(shape), data)
         .map_err(|e| value_err(format!("output shape {shape:?} error: {e}")))?;
     Ok(arr.into_pyarray(py).into_any())
@@ -3095,8 +3118,10 @@ fn alloc_c_1d_or_2d<'py, T: Element>(
     out_cols: usize,
 ) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
     let out = if ndim == 1 {
+        check_numpy_shape_bytes::<T>(&[out_cols])?;
         PyArrayDyn::<T>::zeros(py, IxDyn(&[out_cols]), false)
     } else {
+        check_numpy_shape_bytes::<T>(&[nfld, out_cols])?;
         PyArrayDyn::<T>::zeros(py, IxDyn(&[nfld, out_cols]), false)
     };
     if !out.is_c_contiguous() {
@@ -3363,5 +3388,29 @@ mod tests {
             copy_bool_bytes_normalized(None, big.as_ptr(), &[big_len], &[2]),
             expected_s
         );
+    }
+
+    #[test]
+    fn check_numpy_shape_bytes_guards_zero_size_overflow() {
+        assert!(check_numpy_shape_bytes::<f64>(&[]).is_ok());
+        assert!(check_numpy_shape_bytes::<f64>(&[0]).is_ok());
+        assert!(check_numpy_shape_bytes::<f64>(&[0, 5, 4]).is_ok());
+        assert!(check_numpy_shape_bytes::<u8>(&[0, 2, 1_000_000_000, 1_000_000_000]).is_ok());
+
+        let max_f64_dim = (isize::MAX as usize) / std::mem::size_of::<f64>();
+        assert!(check_numpy_shape_bytes::<f64>(&[0, max_f64_dim]).is_ok());
+        assert!(check_numpy_shape_bytes::<f64>(&[0, max_f64_dim + 1]).is_err());
+
+        assert!(check_numpy_shape_bytes::<f64>(&[0, 2, 1_000_000_000, 1_000_000_000]).is_err());
+        assert!(check_numpy_shape_bytes::<f32>(&[0, 3, 1_000_000_000, 1_000_000_000]).is_err());
+        assert!(check_numpy_shape_bytes::<f32>(&[0, 2, 10_000_000_000, 10_000_000_000]).is_err());
+    }
+
+    #[test]
+    fn unsigned_dtype_max_includes_uint8_uint32_uint64() {
+        assert_eq!(unsigned_dtype_max("uint8"), Some(u8::MAX as i128));
+        assert_eq!(unsigned_dtype_max("uint32"), Some(u32::MAX as i128));
+        assert_eq!(unsigned_dtype_max("uint64"), Some(u64::MAX as i128));
+        assert_eq!(unsigned_dtype_max("int64"), None);
     }
 }
