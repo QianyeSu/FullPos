@@ -24,6 +24,8 @@ from ._dispatch import (
     _align_3d_input,
     _align_half_level_input,
     _align_surface_input,
+    _apply_dict_field_attrs,
+    _chunk_to_2d,
     _extract_eager_array,
     _extract_eager_column_item,
     _extract_eager_column_sfc,
@@ -31,20 +33,19 @@ from ._dispatch import (
     _has_lazy_storage,
     _is_nan_val,
     _merge_budget_policy,
+    _pack_boxed_tuple,
+    _pack_vertical_2d,
     _plan_eager_leading_slabs,
     _resolve_column_primary,
     _resolve_work_dtype,
+    _restore_3d_from_2d,
     _run_eager_column_slabs,
     _slice_3d_block,
     _to_lazy_block_array,
-    preserve_coords,
-)
-from .moist_thermo import _set_da_attrs
-from .pbl import (
-    _chunk_to_2d,
-    _pack_vertical_2d,
-    _restore_3d_from_2d,
+    _unpack_boxed_slot,
     _unpack_vertical_2d,
+    _validate_shared_dataarray_coords,
+    preserve_coords,
 )
 
 _BOOL_DTYPE = np.dtype(np.bool_)
@@ -96,13 +97,7 @@ def _apply_field_attrs(
     *,
     keep_attrs: bool,
 ) -> dict[str, Any]:
-    for key, val in result.items():
-        if is_dataarray(val):
-            if keep_attrs and key in field_attrs:
-                _set_da_attrs(val, field_attrs[key])
-            if val.name != key:
-                result[key] = val.rename(key)
-    return result
+    return _apply_dict_field_attrs(result, field_attrs, keep_attrs=keep_attrs)
 
 
 def _any_nan_chunks(chunks_tuple: tuple[tuple[Any, ...], ...]) -> bool:
@@ -365,9 +360,7 @@ def _build_unknown_chunk_outputs(
             for is_lazy, expanded, val in s_plan
         ]
         out_tuple = run_block(blk_full, blk_half, blk_sfc, v_axis, blk_sp)
-        box = np.empty((1,) * primary_ndim, dtype=object)
-        box[(0,) * primary_ndim] = out_tuple
-        return box
+        return _pack_boxed_tuple(out_tuple, primary_ndim)
 
     packed = lazy_da.map_blocks(
         _pack_block,
@@ -382,7 +375,7 @@ def _build_unknown_chunk_outputs(
         out_dtype = _dtype_from_kind(okind, work_dtype)
 
         def _unpack_slot(pack_blk: np.ndarray, _idx: int = out_i) -> np.ndarray:
-            return pack_blk.item()[_idx]
+            return _unpack_boxed_slot(pack_blk, _idx)
 
         if kind == "sfc":
             out_arrays[key] = lazy_da.map_blocks(
@@ -697,8 +690,44 @@ def run_multi_field_column_op(
     for ref_name, ref_val, expected_offset in ref_profiles:
         if ref_val is None:
             continue
-        arr = _extract_eager_array(ref_val)
         expected_len = nlev + expected_offset
+        if hasattr(ref_val, "shape"):
+            ref_shape = tuple(ref_val.shape)
+            if len(ref_shape) != 1 or int(ref_shape[0]) != expected_len:
+                raise ValueError(
+                    f"{ref_name} must be 1D with length {expected_len}, got shape {ref_shape!r}"
+                )
+        if is_da and is_dataarray(ref_val):
+            ref_dim = str(ref_val.dims[0])
+            if expected_offset == 0:
+                assert vdim is not None
+                if ref_dim != vdim:
+                    raise ValueError(
+                        f"{ref_name} dim {ref_val.dims!r} must match vertical dim {vdim!r}"
+                    )
+                _validate_shared_dataarray_coords(
+                    primary,
+                    ref_val,
+                    shared_dims={vdim},
+                    label=f"primary and {ref_name}",
+                )
+            elif ph_vdim_resolved is not None:
+                if ref_dim != ph_vdim_resolved:
+                    raise ValueError(
+                        f"{ref_name} dim {ref_val.dims!r} must match half-level dim {ph_vdim_resolved!r}"
+                    )
+                if half_template is not None and is_dataarray(half_template):
+                    _validate_shared_dataarray_coords(
+                        half_template,
+                        ref_val,
+                        shared_dims={ph_vdim_resolved},
+                        label=f"half-level and {ref_name}",
+                    )
+            elif ref_dim == vdim or ref_dim in spatial_dims:
+                raise ValueError(
+                    f"{ref_name} dim {ref_val.dims!r} is incompatible with primary dims {primary.dims!r}"
+                )
+        arr = _extract_eager_array(ref_val)
         if arr.ndim != 1 or arr.shape[0] != expected_len:
             raise ValueError(
                 f"{ref_name} must be 1D with length {expected_len}, got shape {arr.shape!r}"

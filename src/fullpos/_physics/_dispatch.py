@@ -84,7 +84,7 @@ def preserve_coords(
         if {str(cd) for cd in coord.dims}.issubset(out_dim_set)
     }
     out_attrs: dict[str, Any] = dict(template.attrs) if keep_attrs else {}
-    if attrs:
+    if keep_attrs and attrs:
         out_attrs.update(attrs)
     if keep_attrs and history_entry:
         out_attrs = append_history(
@@ -99,6 +99,21 @@ def preserve_coords(
         attrs=out_attrs,
         name=template.name if name is None else name,
     )
+
+
+def _apply_dict_field_attrs(
+    result: dict[str, Any],
+    field_attrs: Mapping[str, Mapping[str, str]],
+    *,
+    keep_attrs: bool,
+) -> dict[str, Any]:
+    for key, val in result.items():
+        if is_dataarray(val):
+            if keep_attrs and key in field_attrs:
+                val.attrs.update(field_attrs[key])
+            if val.name != key:
+                result[key] = val.rename(key)
+    return result
 
 
 def _resolve_work_dtype(items: Sequence[Any]) -> np.dtype[Any]:
@@ -136,6 +151,97 @@ def _as_contiguous_work_array(arr: Any, work_dtype: np.dtype[Any]) -> np.ndarray
     if np_arr.dtype == work_dtype and np_arr.flags.c_contiguous:
         return np_arr
     return np.ascontiguousarray(np_arr, dtype=work_dtype)
+
+
+_RUST_PACK_DTYPES = frozenset((
+    np.dtype(np.float32),
+    np.dtype(np.float64),
+    np.dtype(np.int32),
+    np.dtype(np.bool_),
+    np.dtype(np.uint8),
+    np.dtype(np.uint32),
+))
+_RUST_FLOAT_DTYPES = frozenset((np.dtype(np.float32), np.dtype(np.float64)))
+
+
+@lru_cache(maxsize=1)
+def _get_pack_vertical_2d() -> Any:
+    return load_native_fn("pack_vertical_to_2d")
+
+
+@lru_cache(maxsize=1)
+def _get_unpack_vertical_2d() -> Any:
+    return load_native_fn("unpack_2d_to_vertical")
+
+
+def _pack_vertical_2d(
+    arr: np.ndarray,
+    v_axis: int,
+    dtype: np.dtype[Any],
+    layout: str,
+) -> np.ndarray:
+    dt = np.dtype(dtype)
+    src_arr = np.asarray(arr)
+    ax = _normalize_axis(v_axis, src_arr.ndim)
+    _validate_integer_cast(src_arr, dt)
+    if dt in _RUST_PACK_DTYPES:
+        src = src_arr
+        if src.dtype != dt and not (src.dtype in _RUST_FLOAT_DTYPES and dt in _RUST_FLOAT_DTYPES):
+            src = np.asarray(src, dtype=dt)
+        return _get_pack_vertical_2d()(src, ax, dt, layout)
+    target_ax = -1 if layout == "col_lev" else 0
+    norm_target = src_arr.ndim - 1 if target_ax < 0 else target_ax
+    moved = src_arr if ax == norm_target else np.moveaxis(src_arr, ax, target_ax)
+    nlev_c = moved.shape[target_ax]
+    ncol_c = int(math.prod(s for i, s in enumerate(src_arr.shape) if i != ax))
+    contig = (
+        moved
+        if (moved.dtype == dt and moved.flags.c_contiguous)
+        else np.ascontiguousarray(moved, dtype=dt)
+    )
+    out_shape = (ncol_c, nlev_c) if layout == "col_lev" else (nlev_c, ncol_c)
+    return contig.reshape(out_shape)
+
+
+def _unpack_vertical_2d(
+    arr_2d: np.ndarray,
+    spatial_shape: tuple[int, ...],
+    v_axis: int,
+    layout: str,
+) -> np.ndarray:
+    if arr_2d.dtype in _RUST_PACK_DTYPES:
+        return _get_unpack_vertical_2d()(arr_2d, spatial_shape, v_axis, layout)
+    out_ndim = len(spatial_shape) + 1
+    ax = _normalize_axis(v_axis, out_ndim)
+    if layout == "col_lev":
+        nlev_c = arr_2d.shape[1]
+        reshaped = arr_2d.reshape((*spatial_shape, nlev_c))
+        return reshaped if ax == out_ndim - 1 else np.moveaxis(reshaped, -1, ax)
+    nlev_c = arr_2d.shape[0]
+    reshaped = arr_2d.reshape((nlev_c, *spatial_shape))
+    return reshaped if ax == 0 else np.moveaxis(reshaped, 0, ax)
+
+
+def _chunk_to_2d(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
+    return _pack_vertical_2d(arr, v_axis, dtype, "lev_col")
+
+
+def _restore_3d_from_2d(
+    arr_2d: np.ndarray,
+    spatial_shape: tuple[int, ...],
+    v_axis: int,
+) -> np.ndarray:
+    return _unpack_vertical_2d(arr_2d, spatial_shape, v_axis, "lev_col")
+
+
+def _pack_boxed_tuple(values: tuple[np.ndarray, ...], ndim: int) -> np.ndarray:
+    box = np.empty((1,) * ndim, dtype=object)
+    box[(0,) * ndim] = values
+    return box
+
+
+def _unpack_boxed_slot(pack_blk: np.ndarray, idx: int) -> np.ndarray:
+    return pack_blk.item()[idx]
 
 
 def _extract_eager_array(item: Any) -> np.ndarray:
@@ -1329,6 +1435,7 @@ def run_pointwise_slabbed(
             raise ValueError(
                 f"extra input shapes do not match primary shape {getattr(primary, 'shape', None)!r}: {exc}"
             ) from exc
+        ndim = bcast[0].ndim
         base_chunks = bcast[0].chunks
         out_shape = tuple(bcast[0].shape)
         wrap_template = (
@@ -1344,72 +1451,77 @@ def run_pointwise_slabbed(
                 rebuilt[orig_idx] = np.asarray(blocks[pos])
             return rebuilt
 
-        single_dt = work_dtype if _target_dtype(0) is None else np.dtype(_target_dtype(0))
-
-        def _block_single(*blocks: np.ndarray) -> np.ndarray:
+        def _run_slab_block(blocks: tuple[np.ndarray, ...]) -> Any:
             rebuilt = _reconstruct_block(blocks)
             with (
                 resource_budget(budget, policy=eff_policy)
                 if (budget is not None or eff_policy is not None)
                 else nullcontext()
             ):
-                return _coerce_output_array(
-                    _execute_slabbed_arrays(
-                        rebuilt,
-                        work_dtype=work_dtype,
-                        kernel=kernel,
-                        operator=operator,
-                        slab_chunk_arg=slab_chunk_arg,
-                        num_threads=num_threads,
-                        cost_profile=cost_profile,
-                        budget=budget,
-                        policy=eff_policy,
-                        output_dtypes=output_dtypes,
-                        input_dtypes=input_dtypes,
-                    ),
-                    work_dtype,
-                    single_dt,
+                return _execute_slabbed_arrays(
+                    rebuilt,
+                    work_dtype=work_dtype,
+                    kernel=kernel,
+                    operator=operator,
+                    slab_chunk_arg=slab_chunk_arg,
+                    num_threads=num_threads,
+                    cost_profile=cost_profile,
+                    budget=budget,
+                    policy=eff_policy,
+                    output_dtypes=output_dtypes,
+                    input_dtypes=input_dtypes,
                 )
 
-        if n_outputs is not None and n_outputs > 1:
-            lazy_results = []
-            for out_idx in range(n_outputs):
-                out_slot_dt = _target_dtype(out_idx)
-                meta_dt = work_dtype if out_slot_dt is None else np.dtype(out_slot_dt)
+        single_dt = work_dtype if _target_dtype(0) is None else np.dtype(_target_dtype(0))
 
-                def _block_nth(
-                    *blocks: np.ndarray,
-                    _idx: int = out_idx,
-                    _dt: np.dtype[Any] = meta_dt,
-                ) -> np.ndarray:
-                    rebuilt = _reconstruct_block(blocks)
-                    with (
-                        resource_budget(budget, policy=eff_policy)
-                        if (budget is not None or eff_policy is not None)
-                        else nullcontext()
-                    ):
-                        res = _execute_slabbed_arrays(
-                            rebuilt,
-                            work_dtype=work_dtype,
-                            kernel=kernel,
-                            operator=operator,
-                            slab_chunk_arg=slab_chunk_arg,
-                            num_threads=num_threads,
-                            cost_profile=cost_profile,
-                            budget=budget,
-                            policy=eff_policy,
-                            output_dtypes=output_dtypes,
-                            input_dtypes=input_dtypes,
-                        )
-                    return _coerce_output_array(res[_idx], work_dtype, _dt)
+        def _block_single(*blocks: np.ndarray) -> np.ndarray:
+            return _coerce_output_array(_run_slab_block(blocks), work_dtype, single_dt)
+
+        if n_outputs is not None and n_outputs > 1:
+            slot_dtypes = [
+                work_dtype if _target_dtype(i) is None else np.dtype(_target_dtype(i))
+                for i in range(n_outputs)
+            ]
+            pack_chunks = tuple((1,) * len(c) for c in base_chunks)
+
+            def _pack_block(*blocks: np.ndarray) -> np.ndarray:
+                res = _run_slab_block(blocks)
+                packed_tuple = tuple(
+                    _coerce_output_array(res[i], work_dtype, slot_dtypes[i])
+                    for i in range(n_outputs)
+                )
+                return _pack_boxed_tuple(packed_tuple, ndim)
+
+            packed = lazy_da.map_blocks(
+                _pack_block,
+                *bcast,
+                dtype=object,
+                chunks=pack_chunks,
+                meta=np.empty((1,) * ndim, dtype=object),
+            )
+            lazy_results = []
+            for out_idx, meta_dt in enumerate(slot_dtypes):
+
+                def _unpack_slot(pack_blk: np.ndarray, _idx: int = out_idx) -> np.ndarray:
+                    return _unpack_boxed_slot(pack_blk, _idx)
 
                 lazy_results.append(
-                    lazy_da.map_blocks(_block_nth, *bcast, dtype=meta_dt, chunks=base_chunks)
+                    lazy_da.map_blocks(
+                        _unpack_slot,
+                        packed,
+                        dtype=meta_dt,
+                        chunks=base_chunks,
+                        meta=np.empty((0,) * ndim, dtype=meta_dt),
+                    )
                 )
             raw_res: Any = tuple(lazy_results)
         else:
             raw_res = lazy_da.map_blocks(
-                _block_single, *bcast, dtype=single_dt, chunks=base_chunks
+                _block_single,
+                *bcast,
+                dtype=single_dt,
+                chunks=base_chunks,
+                meta=np.empty((0,) * ndim, dtype=single_dt),
             )
 
         return _wrap_pointwise_outputs(

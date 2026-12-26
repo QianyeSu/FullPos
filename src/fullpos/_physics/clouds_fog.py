@@ -18,6 +18,7 @@ from ._dispatch import (
     _align_3d_input,
     _align_half_level_input,
     _align_surface_input,
+    _apply_dict_field_attrs,
     _coerce_eager_primary_shape,
     _extract_eager_array,
     _extract_surface_1d,
@@ -33,7 +34,6 @@ from .moist_thermo import (
     _append_domain_history,
     _coerce_domain_constants,
     _prepare_pointwise_inputs,
-    _set_da_attrs,
     coerce_moist_constants,
 )
 from .pbl import _chunk_to_2d
@@ -279,14 +279,8 @@ def _format_cf_history(
     return _append_domain_history(hist, "moist_constants", moist_consts)
 
 
-def _apply_cf_attrs(result: dict[str, Any]) -> dict[str, Any]:
-    for key, val in result.items():
-        if is_dataarray(val):
-            if key in _CLOUD_FOG_ATTRS:
-                _set_da_attrs(val, _CLOUD_FOG_ATTRS[key])
-            if val.name != key:
-                result[key] = val.rename(key)
-    return result
+def _apply_cf_attrs(result: dict[str, Any], *, keep_attrs: bool = True) -> dict[str, Any]:
+    return _apply_dict_field_attrs(result, _CLOUD_FOG_ATTRS, keep_attrs=keep_attrs)
 
 
 def _wrap_cc_from_phalf_template(
@@ -578,7 +572,7 @@ def diagnose_cloud_cover(
         extra_arrays=[a for a in (aligned_ph, aligned_pm, aligned_t) if a is not None],
         drop_vertical_dim=True,
     )
-    return _apply_cf_attrs(res)
+    return _apply_cf_attrs(res, keep_attrs=keep_attrs)
 
 
 def diagnose_cloud_base_and_levels(
@@ -681,7 +675,7 @@ def diagnose_cloud_base_and_levels(
         extra_arrays=aligned_3d,
         drop_vertical_dim=True,
     )
-    return _apply_cf_attrs(res)
+    return _apply_cf_attrs(res, keep_attrs=keep_attrs)
 
 
 def diagnose_precip_type(
@@ -724,7 +718,7 @@ def diagnose_precip_type(
         n_outputs=2,
         output_dtypes=(np.dtype(np.uint8), None),
     )
-    return _apply_cf_attrs(dict(zip(_PRECIP_TYPE_FIELDS, outputs)))
+    return _apply_cf_attrs(dict(zip(_PRECIP_TYPE_FIELDS, outputs)), keep_attrs=keep_attrs)
 
 
 def diagnose_visibility(
@@ -779,7 +773,7 @@ def diagnose_visibility(
         n_outputs=len(_VISIBILITY_FIELDS),
         output_dtypes=(None, None, None, None, None, np.dtype(np.uint8)),
     )
-    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)))
+    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
 
 
 def diagnose_visibility_with_aerosol_model(
@@ -835,7 +829,7 @@ def diagnose_visibility_with_aerosol_model(
         n_outputs=len(_VISIBILITY_FIELDS),
         output_dtypes=(None, None, None, None, None, np.dtype(np.uint8)),
     )
-    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)))
+    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
 
 
 def diagnose_sea_fog(
@@ -1046,7 +1040,7 @@ def diagnose_sea_fog(
         extra_arrays=[a for a in (*aligned_3d, aligned_dp, aligned_ph) if a is not None],
         drop_vertical_dim=True,
     )
-    return _apply_cf_attrs(res)
+    return _apply_cf_attrs(res, keep_attrs=keep_attrs)
 
 
 def diagnose_icing(

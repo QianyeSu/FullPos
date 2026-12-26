@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
 from dataclasses import dataclass
-from functools import lru_cache
 import math
 from typing import TYPE_CHECKING, Any, Union
 
@@ -17,25 +15,26 @@ from .._vertical.config import _ConfigMixin, _check_nonneg, _check_pos, _coerce_
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
-    format_history_with_constants,
 )
-from .._xarray_compat import is_dataarray, is_dataset
+from .._xarray_compat import is_dask_array, is_dataarray, is_dataset
 from ..native import load_native_fn
+from ._column_batch import run_multi_field_column_op
 from ._dispatch import (
     _align_3d_input,
-    _align_half_level_input,
     _align_surface_input,
+    _apply_dict_field_attrs,
+    _chunk_to_2d,
     _coerce_eager_primary_shape,
     _extract_eager_array,
-    _extract_sfc_flat,
     _extract_surface_1d,
-    _merge_budget_policy,
+    _is_nan_val,
     _normalize_axis,
-    _resolve_column_primary,
+    _pack_vertical_2d,
     _resolve_vertical_layout,
     _resolve_work_dtype,
-    _run_eager_column_slabs,
+    _restore_3d_from_2d,
     _slice_3d_block,
+    _unpack_vertical_2d,
     preserve_coords,
     run_column_streamed,
     run_pointwise_slabbed,
@@ -45,7 +44,6 @@ from .moist_thermo import (
     _append_domain_history,
     _coerce_domain_constants,
     _prepare_pointwise_inputs,
-    _set_da_attrs,
     coerce_moist_constants,
 )
 
@@ -189,96 +187,16 @@ def _format_pbl_history(
 
 
 def _apply_field_attrs(out: Any, field_name: str, *, keep_attrs: bool) -> Any:
-    del keep_attrs
     if is_dataarray(out):
-        if field_name in _PBL_FIELD_ATTRS:
-            _set_da_attrs(out, _PBL_FIELD_ATTRS[field_name])
-        if out.name is None or out.name != field_name:
+        if keep_attrs and field_name in _PBL_FIELD_ATTRS:
+            out.attrs.update(_PBL_FIELD_ATTRS[field_name])
+        if out.name != field_name:
             out = out.rename(field_name)
     return out
 
 
 def _apply_dict_attrs(result: dict[str, Any], *, keep_attrs: bool) -> dict[str, Any]:
-    return {k: _apply_field_attrs(v, k, keep_attrs=keep_attrs) for k, v in result.items()}
-
-
-_RUST_PACK_DTYPES = frozenset((
-    np.dtype(np.float32),
-    np.dtype(np.float64),
-    np.dtype(np.int32),
-    np.dtype(np.bool_),
-    np.dtype(np.uint8),
-    np.dtype(np.uint32),
-))
-_RUST_FLOAT_DTYPES = frozenset((np.dtype(np.float32), np.dtype(np.float64)))
-
-
-@lru_cache(maxsize=1)
-def _get_pack_vertical_2d() -> Any:
-    return load_native_fn("pack_vertical_to_2d")
-
-
-@lru_cache(maxsize=1)
-def _get_unpack_vertical_2d() -> Any:
-    return load_native_fn("unpack_2d_to_vertical")
-
-
-def _pack_vertical_2d(
-    arr: np.ndarray,
-    v_axis: int,
-    dtype: np.dtype[Any],
-    layout: str,
-) -> np.ndarray:
-    dt = np.dtype(dtype)
-    ax = _normalize_axis(v_axis, arr.ndim)
-    if dt in _RUST_PACK_DTYPES:
-        src = arr
-        if src.dtype != dt and not (src.dtype in _RUST_FLOAT_DTYPES and dt in _RUST_FLOAT_DTYPES):
-            src = np.asarray(src, dtype=dt)
-        return _get_pack_vertical_2d()(src, ax, dt, layout)
-    target_ax = -1 if layout == "col_lev" else 0
-    norm_target = arr.ndim - 1 if target_ax < 0 else target_ax
-    moved = arr if ax == norm_target else np.moveaxis(arr, ax, target_ax)
-    nlev_c = moved.shape[target_ax]
-    ncol_c = int(math.prod(s for i, s in enumerate(arr.shape) if i != ax))
-    contig = (
-        moved
-        if (moved.dtype == dt and moved.flags.c_contiguous)
-        else np.ascontiguousarray(moved, dtype=dt)
-    )
-    out_shape = (ncol_c, nlev_c) if layout == "col_lev" else (nlev_c, ncol_c)
-    return contig.reshape(out_shape)
-
-
-def _unpack_vertical_2d(
-    arr_2d: np.ndarray,
-    spatial_shape: tuple[int, ...],
-    v_axis: int,
-    layout: str,
-) -> np.ndarray:
-    if arr_2d.dtype in _RUST_PACK_DTYPES:
-        return _get_unpack_vertical_2d()(arr_2d, spatial_shape, v_axis, layout)
-    out_ndim = len(spatial_shape) + 1
-    ax = _normalize_axis(v_axis, out_ndim)
-    if layout == "col_lev":
-        nlev_c = arr_2d.shape[1]
-        reshaped = arr_2d.reshape((*spatial_shape, nlev_c))
-        return reshaped if ax == out_ndim - 1 else np.moveaxis(reshaped, -1, ax)
-    nlev_c = arr_2d.shape[0]
-    reshaped = arr_2d.reshape((nlev_c, *spatial_shape))
-    return reshaped if ax == 0 else np.moveaxis(reshaped, 0, ax)
-
-
-def _chunk_to_2d(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
-    return _pack_vertical_2d(arr, v_axis, dtype, "lev_col")
-
-
-def _restore_3d_from_2d(
-    arr_2d: np.ndarray,
-    spatial_shape: tuple[int, ...],
-    v_axis: int,
-) -> np.ndarray:
-    return _unpack_vertical_2d(arr_2d, spatial_shape, v_axis, "lev_col")
+    return _apply_dict_field_attrs(result, _PBL_FIELD_ATTRS, keep_attrs=keep_attrs)
 
 
 class _PblStreamAccAdapter:
@@ -321,8 +239,10 @@ class _PblStreamAccAdapter:
         return reshaped
 
 
-def _slice_axis_index(arr: np.ndarray, axis: int, index: int) -> np.ndarray:
+def _slice_axis_index(arr: Any, axis: int, index: int) -> Any:
     view = arr[tuple(index if ax == axis else slice(None) for ax in range(arr.ndim))]
+    if is_dask_array(arr):
+        return view
     return view if isinstance(view, np.ndarray) else np.asarray(view)
 
 
@@ -466,6 +386,7 @@ def _run_3d_column_op(
         Any,
     ],
     single_output_name: str | None,
+    output_specs: Sequence[tuple[str, str, str]],
     vertical_dim: str | None,
     axis: int,
     chunks: Any,
@@ -478,147 +399,61 @@ def _run_3d_column_op(
     budget: ResourceBudget | None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
 ) -> Any:
-    primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev = (
-        _resolve_column_primary(
-            primary,
-            vertical_dim=vertical_dim,
-            axis=axis,
-            operator=operator,
-            min_nlev=1,
-            eager_only=True,
-        )
-    )
-
-    aligned_3d = [_align_3d_input(primary, item, primary_shape, name) for name, item in extra_3d]
-    aligned_opt_3d = [
-        None if item is None else _align_3d_input(primary, item, primary_shape, name)
-        for name, item in extra_opt_3d
+    full_items: list[tuple[str, Any, str]] = [
+        ("primary", primary, "float"),
+        *((name, item, "float") for name, item in extra_3d),
+        *((name, item, "float") for name, item in extra_opt_3d),
     ]
-    aligned_2d = [
-        _align_surface_input(
-            primary, item, vdim=vdim, spatial_dims=spatial_dims, spatial_shape=spatial_shape, name=name
-        )
-        for name, item in extra_2d
+    half_items: list[tuple[str, Any, str]] = [("paph", paph, "float")] if paph is not None else []
+    sfc_items: list[tuple[str, Any, str]] = [
+        *((name, item, "float") for name, item in extra_2d),
+        *((("k_type", k_type, "i32"),) if k_type is not None else ()),
     ]
-    aligned_ktype = _align_surface_input(
-        primary, k_type, vdim=vdim, spatial_dims=spatial_dims, spatial_shape=spatial_shape, name="k_type"
-    )
+    req_names = ["primary", *(name for name, _ in extra_3d)]
+    opt_names = [name for name, _ in extra_opt_3d]
+    surf_names = [name for name, _ in extra_2d]
 
-    aligned_paph: Any = None
-    paph_vdim: str | None = None
-    if paph is not None:
-        aligned_paph, paph_vdim = _align_half_level_input(
-            primary,
-            paph,
-            is_da=is_da,
-            primary_shape=primary_shape,
-            v_axis=v_axis,
-            nlev=nlev,
-            spatial_dims=spatial_dims,
-            half_level_dim=None,
-            name="paph",
-        )
-
-    work_dtype = _resolve_work_dtype(
-        (primary, *aligned_3d, *aligned_opt_3d, *aligned_2d, aligned_paph)
-    )
-    eff_budget = _merge_budget_policy(budget, policy)
-    n_req = 1 + len(aligned_3d)
-    n_surf = len(aligned_2d)
-
-    def _run_block(
-        blk_full: Sequence[Any],
-        blk_half: Sequence[Any],
-        blk_sfc: Sequence[Any],
-        blk_v_axis: int,
-        blk_spatial: tuple[int, ...],
-    ) -> Any:
-        req_2d = [_chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype) for arr in blk_full[:n_req]]
-        opt_2d = [
-            None if arr is None else _chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype)
-            for arr in blk_full[n_req:]
-        ]
-        surf_1d = [
-            None if arr is None else _extract_sfc_flat(arr, work_dtype, blk_spatial)
-            for arr in blk_sfc[:n_surf]
-        ]
-        kt_1d = (
-            None
-            if blk_sfc[n_surf] is None
-            else _extract_sfc_flat(blk_sfc[n_surf], np.dtype(np.int32), blk_spatial)
-        )
-        paph_2d = (
-            None
-            if not blk_half
-            else _chunk_to_2d(np.asarray(blk_half[0]), blk_v_axis, work_dtype)
-        )
+    def _adapted_kernel(
+        full_2d: dict[str, np.ndarray],
+        half_2d: dict[str, np.ndarray],
+        sfc_1d: dict[str, np.ndarray],
+    ) -> dict[str, np.ndarray]:
+        req_2d = [full_2d[name] for name in req_names]
+        opt_2d = [full_2d.get(name) for name in opt_names]
+        surf_1d = [sfc_1d.get(name) for name in surf_names]
+        kt_1d = sfc_1d.get("k_type")
+        paph_2d = half_2d.get("paph")
         raw_res = kernel(req_2d, opt_2d, surf_1d, kt_1d, paph_2d)
+        if single_output_name is not None:
+            return {single_output_name: raw_res}
+        return raw_res
 
-        def _reshape_out(arr: np.ndarray) -> np.ndarray:
-            arr_np = np.asarray(arr)
-            if arr_np.ndim == 2:
-                return _restore_3d_from_2d(arr_np, blk_spatial, blk_v_axis)
-            return arr_np.reshape(blk_spatial)
-
-        if isinstance(raw_res, dict):
-            return {k: _reshape_out(val) for k, val in raw_res.items()}
-        return _reshape_out(raw_res)
-
-    stitched = _run_eager_column_slabs(
+    res = run_multi_field_column_op(
         primary,
-        is_da=is_da,
-        primary_shape=primary_shape,
-        full_shape=primary_shape,
-        vdim=vdim,
-        v_axis=v_axis,
-        nlev=nlev,
-        spatial_dims=spatial_dims,
-        spatial_shape=spatial_shape,
+        full_items=full_items,
+        half_items=half_items,
+        sfc_items=sfc_items,
+        kernel=_adapted_kernel,
+        output_specs=output_specs,
+        field_attrs=_PBL_FIELD_ATTRS,
+        vertical_dim=vertical_dim,
+        half_level_dim=None,
+        axis=axis,
         chunks=chunks,
         n_fields=n_fields,
-        itemsize=work_dtype.itemsize,
-        budget=eff_budget,
+        operator=operator,
+        history_op=history_op,
+        resolved_constants=resolved_constants,
         num_threads=num_threads,
-        full_items=[primary, *aligned_3d, *aligned_opt_3d],
-        half_items=[aligned_paph] if aligned_paph is not None else (),
-        sfc_items=[*aligned_2d, aligned_ktype],
-        run_block=_run_block,
-        ph_vdim_resolved=paph_vdim,
+        keep_attrs=keep_attrs,
+        budget=budget,
+        policy=policy,
+        min_nlev=1,
         resolve_chunks_fn=resolve_leading_slab_chunks,
     )
-
-    if not is_da:
-        return stitched
-
-    assert vdim is not None
-    if isinstance(stitched, dict):
-        wrapped: dict[str, Any] = {}
-        for key, arr in stitched.items():
-            drop = () if np.asarray(arr).ndim == primary.ndim else (vdim,)
-            da = preserve_coords(
-                primary,
-                arr,
-                drop_dims=drop,
-                keep_attrs=keep_attrs,
-                attrs=_PBL_FIELD_ATTRS.get(key),
-                name=key,
-                history_entry=history_op,
-                constants=resolved_constants,
-            )
-            wrapped[key] = da
-        return wrapped
-
-    da = preserve_coords(
-        primary,
-        stitched,
-        drop_dims=(),
-        keep_attrs=keep_attrs,
-        attrs=_PBL_FIELD_ATTRS.get(single_output_name or ""),
-        name=single_output_name,
-        history_entry=history_op,
-        constants=resolved_constants,
-    )
-    return da
+    if single_output_name is not None:
+        return res[single_output_name]
+    return res
 
 
 def diagnose_pbl_height(
@@ -870,12 +705,24 @@ def _extract_bot_level(
     vertical_dim: str | None,
 ) -> Any:
     if is_dataarray(arr):
-        vdim = (
-            u_vdim
-            if (u_vdim is not None and u_vdim in arr.dims)
-            else detect_vertical_dim(arr, vertical_dim, allow_height_dims=True, allow_single_dim=True)
-        )
+        if u_vdim is not None and u_vdim in arr.dims:
+            vdim = u_vdim
+        elif vertical_dim is not None and vertical_dim in arr.dims:
+            vdim = vertical_dim
+        elif u_vdim is None:
+            try:
+                vdim = detect_vertical_dim(
+                    arr, vertical_dim, allow_height_dims=True, allow_single_dim=True
+                )
+            except ValueError:
+                vdim = str(arr.dims[u_v_axis])
+        else:
+            vdim = detect_vertical_dim(
+                arr, vertical_dim, allow_height_dims=True, allow_single_dim=True
+            )
         return arr.isel({vdim: -1}, drop=True)
+    if is_dask_array(arr):
+        return _slice_axis_index(arr, u_v_axis, -1)
     return _slice_axis_index(_extract_eager_array(arr), u_v_axis, -1)
 
 
@@ -915,6 +762,7 @@ def diagnose_layer_richardson(
             *req, constants=resolved_constants, pbl_constants=resolved_pbl
         ),
         single_output_name="pri",
+        output_specs=[("pri", "full", "float")],
         vertical_dim=vertical_dim,
         axis=axis,
         chunks=chunks,
@@ -929,17 +777,69 @@ def diagnose_layer_richardson(
     if not all_flux:
         return pri
 
-    if is_dataarray(u):
+    u_is_da = is_dataarray(u)
+    if u_is_da:
         u_vdim: str | None = detect_vertical_dim(
             u, vertical_dim, allow_height_dims=True, allow_single_dim=True
         )
         u_v_axis = u.dims.index(u_vdim)
+        u_spatial_dims = tuple(str(d) for d in u.dims if str(d) != u_vdim)
+        u_spatial_shape: tuple[Any, ...] = tuple(int(u.sizes[d]) for d in u_spatial_dims)
     else:
         u_vdim = vertical_dim
-        u_v_axis = _normalize_axis(axis, len(u.shape))
+        u_shape = tuple(u.shape) if hasattr(u, "shape") else _extract_eager_array(u).shape
+        u_v_axis = _normalize_axis(axis, len(u_shape))
+        u_spatial_dims = ()
+        u_spatial_shape = tuple(
+            s if _is_nan_val(s) else int(s)
+            for s in (u_shape[:u_v_axis] + u_shape[u_v_axis + 1 :])
+        )
 
-    t_bot = _extract_bot_level(t, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim)
-    q_bot = _extract_bot_level(q, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim)
+    t_bot = _align_surface_input(
+        u,
+        _extract_bot_level(t, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim),
+        is_da=u_is_da,
+        vdim=u_vdim,
+        spatial_dims=u_spatial_dims,
+        spatial_shape=u_spatial_shape,
+        name="t_bot",
+    )
+    q_bot = _align_surface_input(
+        u,
+        _extract_bot_level(q, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim),
+        is_da=u_is_da,
+        vdim=u_vdim,
+        spatial_dims=u_spatial_dims,
+        spatial_shape=u_spatial_shape,
+        name="q_bot",
+    )
+    khfl_al = _align_surface_input(
+        u,
+        khfl,
+        is_da=u_is_da,
+        vdim=u_vdim,
+        spatial_dims=u_spatial_dims,
+        spatial_shape=u_spatial_shape,
+        name="khfl",
+    )
+    kqfl_al = _align_surface_input(
+        u,
+        kqfl,
+        is_da=u_is_da,
+        vdim=u_vdim,
+        spatial_dims=u_spatial_dims,
+        spatial_shape=u_spatial_shape,
+        name="kqfl",
+    )
+    blh_al = _align_surface_input(
+        u,
+        blh,
+        is_da=u_is_da,
+        vdim=u_vdim,
+        spatial_dims=u_spatial_dims,
+        spatial_shape=u_spatial_shape,
+        name="blh",
+    )
 
     child_chunks: Any = chunks
     if isinstance(chunks, Mapping):
@@ -947,9 +847,9 @@ def diagnose_layer_richardson(
         stripped = {str(k): val for k, val in chunks.items() if str(k) not in drop_keys}
         if not stripped:
             child_chunks = None
-        elif any(is_dataarray(x) for x in (khfl, kqfl, t_bot, q_bot, blh)):
+        elif any(is_dataarray(x) for x in (khfl_al, kqfl_al, t_bot, q_bot, blh_al)):
             child_chunks = stripped
-        elif is_dataarray(u):
+        elif u_is_da:
             u_sp = [str(d) for d in u.dims if str(d) != u_vdim]
             first_sp = next((d for d in u_sp if int(u.sizes[d]) > 1), u_sp[0] if u_sp else None)
             if first_sp is not None and first_sp in stripped and stripped[first_sp] not in (None, -1):
@@ -960,11 +860,11 @@ def diagnose_layer_richardson(
             child_chunks = stripped
 
     conv = diagnose_convective_velocity_scale(
-        khfl,
-        kqfl,
+        khfl_al,
+        kqfl_al,
         t_bot,
         q_bot,
-        blh,
+        blh_al,
         constants=resolved_constants,
         pbl_constants=resolved_pbl,
         chunks=child_chunks,
@@ -972,6 +872,22 @@ def diagnose_layer_richardson(
         keep_attrs=keep_attrs,
         budget=budget,
     )
+    if u_is_da and not is_dataarray(conv["khvfl"]):
+        assert u_vdim is not None
+        conv_hist = _format_pbl_history("fullpos diagnose_convective_velocity_scale", resolved_pbl)
+        conv = {
+            k: preserve_coords(
+                u,
+                val,
+                drop_dims=(u_vdim,),
+                keep_attrs=keep_attrs,
+                attrs=_PBL_FIELD_ATTRS.get(k) if keep_attrs else None,
+                name=k,
+                history_entry=conv_hist,
+                constants=resolved_constants,
+            )
+            for k, val in conv.items()
+        }
     return {"pri": pri, "khvfl": conv["khvfl"], "w_star": conv["w_star"]}
 
 
@@ -1043,6 +959,7 @@ def diagnose_turbulence_edr(
             pbl_constants=resolved_pbl,
         ),
         single_output_name=None,
+        output_specs=[("edr_cat", "full", "float"), ("edr_mwt", "full", "float")],
         vertical_dim=vertical_dim,
         axis=axis,
         chunks=chunks,
@@ -1100,6 +1017,15 @@ def diagnose_cat_ellrod(
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)
 
+    ellrod_specs: list[tuple[str, str, str]] = [
+        ("shear", "full", "float"),
+        ("deformation", "full", "float"),
+        ("ellrod1", "full", "float"),
+        ("edr_ellrod", "full", "float"),
+    ]
+    if dtdx is not None:
+        ellrod_specs.extend([("f3d", "full", "float"), ("edr_mwt", "full", "float")])
+
     return _run_3d_column_op(
         u,
         extra_3d=[
@@ -1127,6 +1053,7 @@ def diagnose_cat_ellrod(
             pbl_constants=resolved_pbl,
         ),
         single_output_name=None,
+        output_specs=ellrod_specs,
         vertical_dim=vertical_dim,
         axis=axis,
         chunks=chunks,
@@ -1217,6 +1144,10 @@ def diagnose_refractivity_ducting(
             pbl_constants=resolved_pbl,
         ),
         single_output_name=None,
+        output_specs=[
+            *((k, "sfc", "float") for k in _DUCTING_2D_FIELDS),
+            ("refractivity", "full", "float"),
+        ],
         vertical_dim=vertical_dim,
         axis=axis,
         chunks=chunks,
@@ -1251,6 +1182,13 @@ def diagnose_tofd(
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)
 
+    def _slice_sigflt_if_3d(val: Any, target_shape: tuple[Any, ...], v_ax: int) -> Any:
+        if is_dask_array(val) or (is_dataarray(val) and is_dask_array(val.data)):
+            raw = val.data if is_dataarray(val) else val
+            return _slice_axis_index(raw, v_ax, 0) if tuple(raw.shape) == target_shape else val
+        sig_arr = _extract_eager_array(val)
+        return _slice_axis_index(sig_arr, v_ax, 0) if sig_arr.shape == target_shape else val
+
     if is_dataarray(u):
         vdim = detect_vertical_dim(u, vertical_dim, allow_height_dims=True, allow_single_dim=True)
         eff_sigflt = (
@@ -1259,16 +1197,11 @@ def diagnose_tofd(
             else sigflt
         )
         if not is_dataarray(eff_sigflt):
-            sig_arr = _extract_eager_array(eff_sigflt)
-            if sig_arr.shape == u.shape:
-                eff_sigflt = _slice_axis_index(sig_arr, u.dims.index(vdim), 0)
+            eff_sigflt = _slice_sigflt_if_3d(eff_sigflt, tuple(int(s) for s in u.shape), u.dims.index(vdim))
     else:
-        u_arr = _extract_eager_array(u)
-        ax = _normalize_axis(axis, u_arr.ndim)
-        sig_arr = _extract_eager_array(sigflt)
-        eff_sigflt = (
-            _slice_axis_index(sig_arr, ax, 0) if sig_arr.shape == u_arr.shape else sigflt
-        )
+        u_shape = tuple(u.shape) if hasattr(u, "shape") else _extract_eager_array(u).shape
+        ax = _normalize_axis(axis, len(u_shape))
+        eff_sigflt = _slice_sigflt_if_3d(sigflt, u_shape, ax)
 
     return _run_3d_column_op(
         u,
@@ -1278,6 +1211,7 @@ def diagnose_tofd(
             *req, surf[0], constants=resolved_constants, pbl_constants=resolved_pbl
         ),
         single_output_name="ptofdc",
+        output_specs=[("ptofdc", "full", "float")],
         vertical_dim=vertical_dim,
         axis=axis,
         chunks=chunks,
