@@ -219,7 +219,10 @@ def _align_horiz_input(
     is_da: bool,
     target_dims: tuple[str, ...],
     hdims: tuple[str, ...],
-    expected_shape: tuple[Any, ...],
+    orig_shape: tuple[Any, ...],
+    perm: tuple[int, ...] | None,
+    orig_horiz_shape: tuple[Any, ...],
+    spatial_perm: tuple[int, ...] | None,
     name: str,
     allow_spatial_only: bool = False,
 ) -> Any:
@@ -239,17 +242,17 @@ def _align_horiz_input(
         raise ValueError(f"{name} dims {item.dims!r} incompatible with {target_dims!r}")
     if is_dask_array(item) or (is_dataarray(item) and is_dask_array(item.data)):
         raw = item.data if is_dataarray(item) else item
-        if tuple(raw.shape) == expected_shape:
-            return raw
-        if allow_spatial_only and tuple(raw.shape) == expected_shape[-len(raw.shape) :]:
-            return raw
-        raise ValueError(f"{name} shape {tuple(raw.shape)!r} does not match {expected_shape!r}")
+        if tuple(raw.shape) == orig_shape:
+            return raw.transpose(perm) if perm is not None else raw
+        if allow_spatial_only and tuple(raw.shape) == orig_horiz_shape:
+            return raw.transpose(spatial_perm) if spatial_perm is not None else raw
+        raise ValueError(f"{name} shape {tuple(raw.shape)!r} does not match {orig_shape!r}")
     arr = _extract_eager_array(item)
-    if arr.shape == expected_shape:
-        return arr
-    if allow_spatial_only and arr.shape == expected_shape[-arr.ndim :]:
-        return arr
-    raise ValueError(f"{name} shape {arr.shape!r} does not match {expected_shape!r}")
+    if arr.shape == orig_shape:
+        return np.transpose(arr, perm) if perm is not None else arr
+    if allow_spatial_only and arr.shape == orig_horiz_shape:
+        return np.transpose(arr, spatial_perm) if spatial_perm is not None else arr
+    raise ValueError(f"{name} shape {arr.shape!r} does not match {orig_shape!r}")
 
 
 def _run_horiz_batch_op(
@@ -281,7 +284,20 @@ def _run_horiz_batch_op(
     if is_da:
         hdims, leading_dims = _resolve_horiz_da_dims(primary, resolved_grid)
         target_dims = (*leading_dims, *hdims)
-        primary_view: Any = primary if primary.dims == target_dims else primary.transpose(*target_dims)
+        orig_shape = tuple(int(s) for s in primary.shape)
+        perm = (
+            None
+            if primary.dims == target_dims
+            else tuple(primary.dims.index(d) for d in target_dims)
+        )
+        orig_hdims = tuple(d for d in primary.dims if d in hdims)
+        orig_horiz_shape = tuple(int(primary.sizes[d]) for d in orig_hdims)
+        spatial_perm = (
+            None
+            if orig_hdims == hdims
+            else tuple(orig_hdims.index(d) for d in hdims)
+        )
+        primary_view: Any = primary if perm is None else primary.transpose(*target_dims)
         aligned_items: list[tuple[str, Any]] = [
             ("primary", primary_view),
             *[
@@ -293,7 +309,10 @@ def _run_horiz_batch_op(
                         is_da=True,
                         target_dims=target_dims,
                         hdims=hdims,
-                        expected_shape=tuple(primary_view.shape),
+                        orig_shape=orig_shape,
+                        perm=perm,
+                        orig_horiz_shape=orig_horiz_shape,
+                        spatial_perm=spatial_perm,
                         name=name,
                         allow_spatial_only=(name in allow_spatial_only_names),
                     ),
@@ -314,9 +333,27 @@ def _run_horiz_batch_op(
         for name, val in extra_items:
             if val is None:
                 aligned_items.append((name, None))
+            elif is_dataarray(val):
+                v_hdims, v_lead_dims = _resolve_horiz_da_dims(val, resolved_grid)
+                v_target = (*v_lead_dims, *v_hdims)
+                v_t = val if val.dims == v_target else val.transpose(*v_target)
+                v_arr = v_t.data if _has_lazy_storage(v_t.data) else _extract_eager_array(v_t.data)
+                if (
+                    name in allow_spatial_only_names
+                    and not v_lead_dims
+                    and tuple(v_arr.shape) == horiz_shape
+                    and leading_shape
+                ):
+                    aligned_items.append((name, v_arr))
+                else:
+                    v_lead: tuple[Any, ...] = tuple(int(v_t.sizes[d]) for d in v_lead_dims)
+                    if v_lead != leading_shape:
+                        raise ValueError(
+                            f"{name} leading shape {v_lead!r} does not match {leading_shape!r}"
+                        )
+                    aligned_items.append((name, v_arr))
             else:
-                v_raw = val.data if is_dataarray(val) else val
-                v_arr = v_raw if _has_lazy_storage(v_raw) else _extract_eager_array(v_raw)
+                v_arr = val if _has_lazy_storage(val) else _extract_eager_array(val)
                 if (
                     name in allow_spatial_only_names
                     and tuple(v_arr.shape) == horiz_shape

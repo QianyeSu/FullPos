@@ -547,6 +547,37 @@ pub fn cartesian_3d_to_uv<T: ZeroAllocFloat>(
     Ok((u, v))
 }
 
+#[inline]
+fn is_finite_vec3(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+#[inline]
+fn project_tangent(dp: [f64; 3], p: [f64; 3]) -> [f64; 3] {
+    let dot = dp[0] * p[0] + dp[1] * p[1] + dp[2] * p[2];
+    [dp[0] - dot * p[0], dp[1] - dot * p[1], dp[2] - dot * p[2]]
+}
+
+#[inline]
+fn finite_diff_tangent_1d(
+    p: [f64; 3],
+    p_prev: Option<[f64; 3]>,
+    p_next: Option<[f64; 3]>,
+) -> [f64; 3] {
+    if !is_finite_vec3(p) {
+        return [0.0, 0.0, 0.0];
+    }
+    let prev_ok = p_prev.filter(|&v| is_finite_vec3(v));
+    let next_ok = p_next.filter(|&v| is_finite_vec3(v));
+    let dp = match (prev_ok, next_ok) {
+        (Some(l), Some(r)) => [r[0] - l[0], r[1] - l[1], r[2] - l[2]],
+        (None, Some(r)) => [r[0] - p[0], r[1] - p[1], r[2] - p[2]],
+        (Some(l), None) => [p[0] - l[0], p[1] - l[1], p[2] - l[2]],
+        (None, None) => return [0.0, 0.0, 0.0],
+    };
+    project_tangent(dp, p)
+}
+
 /// Compute local grid-azimuth rotation cosines `(cos_alpha, sin_alpha)` for a 2D
 /// `(ny, nx)` curvilinear spherical grid using 3D unit-sphere tangent differences.
 ///
@@ -618,27 +649,17 @@ pub fn curvilinear_rotation_angles(
             };
             let tangent_x = |row: usize| -> [f64; 3] {
                 let p_r = pts[row * nx + ix];
-                let pl_r = pts[row * nx + ix_l];
-                let pr_r = pts[row * nx + ix_r];
-                let dpx_r = [pr_r[0] - pl_r[0], pr_r[1] - pl_r[1], pr_r[2] - pl_r[2]];
-                let dot_r = dpx_r[0] * p_r[0] + dpx_r[1] * p_r[1] + dpx_r[2] * p_r[2];
-                [
-                    dpx_r[0] - dot_r * p_r[0],
-                    dpx_r[1] - dot_r * p_r[1],
-                    dpx_r[2] - dot_r * p_r[2],
-                ]
+                let prev = (ix_l != ix).then(|| pts[row * nx + ix_l]);
+                let next = (ix_r != ix).then(|| pts[row * nx + ix_r]);
+                finite_diff_tangent_1d(p_r, prev, next)
             };
             let tangent_y = |row: usize| -> [f64; 3] {
+                let row_d = row.saturating_sub(1);
+                let row_u = (row + 1).min(ny - 1);
                 let p_r = pts[row * nx + ix];
-                let pd_r = pts[row.saturating_sub(1) * nx + ix];
-                let pu_r = pts[(row + 1).min(ny - 1) * nx + ix];
-                let dpy_r = [pu_r[0] - pd_r[0], pu_r[1] - pd_r[1], pu_r[2] - pd_r[2]];
-                let dot_r = dpy_r[0] * p_r[0] + dpy_r[1] * p_r[1] + dpy_r[2] * p_r[2];
-                [
-                    dpy_r[0] - dot_r * p_r[0],
-                    dpy_r[1] - dot_r * p_r[1],
-                    dpy_r[2] - dot_r * p_r[2],
-                ]
+                let prev = (row_d != row).then(|| pts[row_d * nx + ix]);
+                let next = (row_u != row).then(|| pts[row_u * nx + ix]);
+                finite_diff_tangent_1d(p_r, prev, next)
             };
             let tx = tangent_x(iy);
             let norm_tx = (tx[0] * tx[0] + tx[1] * tx[1] + tx[2] * tx[2]).sqrt();
@@ -674,7 +695,20 @@ pub fn curvilinear_rotation_angles(
                     }
                 }
                 let sign = orient.unwrap_or_else(|| {
-                    if lats_rad[iy_u * nx + ix] < lats_rad[iy_d * nx + ix] {
+                    let lat_c = lats_rad[idx];
+                    let lat_d = lats_rad[iy_d * nx + ix];
+                    let lat_u = lats_rad[iy_u * nx + ix];
+                    let dlat = if iy_u != iy && lat_u.is_finite() && iy_d != iy && lat_d.is_finite()
+                    {
+                        lat_u - lat_d
+                    } else if iy_u != iy && lat_u.is_finite() && lat_c.is_finite() {
+                        lat_u - lat_c
+                    } else if iy_d != iy && lat_d.is_finite() && lat_c.is_finite() {
+                        lat_c - lat_d
+                    } else {
+                        0.0
+                    };
+                    if dlat < 0.0 {
                         -1.0
                     } else {
                         1.0
@@ -1921,5 +1955,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn curvilinear_rotation_angles_nan_adjacent_uses_one_sided_tangent() {
+        let ny = 5_usize;
+        let nx = 5_usize;
+        let mut lats_rad = Vec::with_capacity(ny * nx);
+        let mut lons_rad = Vec::with_capacity(ny * nx);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let lat_deg = -10.0 + 5.0 * iy as f64 + 2.5 * ix as f64;
+                let lon_deg = 20.0 + 5.0 * ix as f64 - 2.0 * iy as f64;
+                lats_rad.push(lat_deg.to_radians());
+                lons_rad.push(lon_deg.to_radians());
+            }
+        }
+
+        // Right neighbor (2, 3) is NaN -> (2, 2) uses backward one-sided difference
+        let mut lats_r_nan = lats_rad.clone();
+        let mut lons_r_nan = lons_rad.clone();
+        lats_r_nan[2 * nx + 3] = f64::NAN;
+        lons_r_nan[2 * nx + 3] = f64::NAN;
+        let (ca_r, sa_r) =
+            curvilinear_rotation_angles(&lats_r_nan, &lons_r_nan, ny, nx, false).unwrap();
+
+        let mut lats_bwd = Vec::with_capacity(ny * 3);
+        let mut lons_bwd = Vec::with_capacity(ny * 3);
+        for iy in 0..ny {
+            for ix in 0..3 {
+                lats_bwd.push(lats_rad[iy * nx + ix]);
+                lons_bwd.push(lons_rad[iy * nx + ix]);
+            }
+        }
+        let (ca_ref_bwd, sa_ref_bwd) =
+            curvilinear_rotation_angles(&lats_bwd, &lons_bwd, ny, 3, false).unwrap();
+        assert!((ca_r[2 * nx + 2] - ca_ref_bwd[2 * 3 + 2]).abs() <= 1.0e-14);
+        assert!((sa_r[2 * nx + 2] - sa_ref_bwd[2 * 3 + 2]).abs() <= 1.0e-14);
+
+        // Left neighbor (2, 1) is NaN -> (2, 2) uses forward one-sided difference
+        let mut lats_l_nan = lats_rad.clone();
+        let mut lons_l_nan = lons_rad.clone();
+        lats_l_nan[2 * nx + 1] = f64::NAN;
+        lons_l_nan[2 * nx + 1] = f64::NAN;
+        let (ca_l, sa_l) =
+            curvilinear_rotation_angles(&lats_l_nan, &lons_l_nan, ny, nx, false).unwrap();
+
+        let mut lats_fwd = Vec::with_capacity(ny * 3);
+        let mut lons_fwd = Vec::with_capacity(ny * 3);
+        for iy in 0..ny {
+            for ix in 2..nx {
+                lats_fwd.push(lats_rad[iy * nx + ix]);
+                lons_fwd.push(lons_rad[iy * nx + ix]);
+            }
+        }
+        let (ca_ref_fwd, sa_ref_fwd) =
+            curvilinear_rotation_angles(&lats_fwd, &lons_fwd, ny, 3, false).unwrap();
+        assert!((ca_l[2 * nx + 2] - ca_ref_fwd[2 * 3]).abs() <= 1.0e-14);
+        assert!((sa_l[2 * nx + 2] - sa_ref_fwd[2 * 3]).abs() <= 1.0e-14);
     }
 }
