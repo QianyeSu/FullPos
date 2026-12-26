@@ -114,8 +114,25 @@ def _resolve_work_dtype(items: Sequence[Any]) -> np.dtype[Any]:
     return np.dtype(np.float32) if saw_item else np.dtype(np.float64)
 
 
+def _validate_integer_cast(arr: np.ndarray, target_dtype: np.dtype[Any]) -> None:
+    if target_dtype.kind not in ("u", "i") or arr.dtype == target_dtype:
+        return
+    if arr.dtype.kind == "b" or arr.dtype.kind not in ("i", "u"):
+        raise TypeError(f"expected integer values for {target_dtype}, got dtype {arr.dtype}")
+    if arr.size > 0:
+        arr_min = int(np.min(arr))
+        arr_max = int(np.max(arr))
+        info = np.iinfo(target_dtype)
+        if arr_min < int(info.min) or arr_max > int(info.max):
+            raise ValueError(
+                f"{target_dtype} values must be in {int(info.min)}..={int(info.max)}, "
+                f"got range {arr_min}..={arr_max}"
+            )
+
+
 def _as_contiguous_work_array(arr: Any, work_dtype: np.dtype[Any]) -> np.ndarray:
     np_arr = np.asarray(arr)
+    _validate_integer_cast(np_arr, work_dtype)
     if np_arr.dtype == work_dtype and np_arr.flags.c_contiguous:
         return np_arr
     return np.ascontiguousarray(np_arr, dtype=work_dtype)
@@ -711,17 +728,7 @@ def _extract_sfc_flat(
     raw: Any, dtype: np.dtype[Any], blk_spatial: tuple[int, ...] = ()
 ) -> np.ndarray:
     arr = np.asarray(raw)
-    if dtype.kind in ("u", "i") and arr.dtype != dtype:
-        if arr.dtype.kind == "b" or arr.dtype.kind not in ("i", "u"):
-            raise TypeError(f"expected integer values for {dtype}, got dtype {arr.dtype}")
-        if arr.size > 0:
-            arr_min = int(np.min(arr))
-            arr_max = int(np.max(arr))
-            info = np.iinfo(dtype)
-            if arr_min < int(info.min) or arr_max > int(info.max):
-                raise ValueError(
-                    f"{dtype} values must be in {int(info.min)}..={int(info.max)}, got range {arr_min}..={arr_max}"
-                )
+    _validate_integer_cast(arr, dtype)
     if blk_spatial and (arr.ndim == 0 or (arr.size == 1 and math.prod(blk_spatial) > 1)):
         arr = np.broadcast_to(arr.reshape(()), blk_spatial)
     if arr.dtype != dtype or not arr.flags.c_contiguous:
@@ -923,13 +930,71 @@ def _has_lazy_storage(item: Any) -> bool:
     return item is not None and (is_dask_xarray(item) or is_dask_array(item))
 
 
+def _has_finite_chunks(chunks_t: Any) -> bool:
+    return (
+        isinstance(chunks_t, tuple)
+        and all(isinstance(dim_c, tuple) for dim_c in chunks_t)
+        and not any(_is_nan_val(sz) for dim_c in chunks_t for sz in dim_c)
+    )
+
+
+def _is_valid_chunk_tuple(target_chunks: Any, shape: tuple[int, ...]) -> bool:
+    if not isinstance(target_chunks, tuple) or len(target_chunks) != len(shape):
+        return False
+    for dim_c, dim_len in zip(target_chunks, shape):
+        if isinstance(dim_c, tuple):
+            if any(_is_nan_val(sz) for sz in dim_c) or sum(int(sz) for sz in dim_c) != dim_len:
+                return False
+        elif isinstance(dim_c, int):
+            if dim_c != -1 and dim_c <= 0:
+                return False
+        else:
+            return False
+    return True
+
+
 def _to_lazy_block_array(item: Any, lazy_mod: Any, target_chunks: Any) -> Any:
     if is_dataarray(item):
         data = item.data
-        return data if is_dask_array(data) else lazy_mod.from_array(np.asarray(data), chunks=target_chunks)
-    if is_dask_array(item):
+        if is_dask_array(data):
+            return data
+        arr = np.asarray(data)
+    elif is_dask_array(item):
         return item
-    return lazy_mod.from_array(np.asarray(item), chunks=target_chunks)
+    else:
+        arr = np.asarray(item)
+    if target_chunks is None:
+        eff_chunks: Any = "auto"
+    elif isinstance(target_chunks, str):
+        eff_chunks = target_chunks
+    elif _is_valid_chunk_tuple(target_chunks, arr.shape):
+        eff_chunks = target_chunks
+    else:
+        eff_chunks = "auto" if arr.ndim == 0 else arr.shape
+    return lazy_mod.from_array(arr, chunks=eff_chunks)
+
+
+def _resolve_lazy_target_chunks(
+    prim: Any,
+    items: Sequence[Any],
+    out_shape: tuple[Any, ...] | None,
+) -> Any:
+    if _has_lazy_storage(prim):
+        pc = prim.data.chunks if is_dataarray(prim) else prim.chunks
+        if _has_finite_chunks(pc):
+            return pc
+    prim_shape = tuple(prim.shape) if hasattr(prim, "shape") else None
+    for item in items:
+        if _has_lazy_storage(item):
+            ic = item.data.chunks if is_dataarray(item) else item.chunks
+            ishape = tuple(item.shape)
+            if (
+                _has_finite_chunks(ic)
+                and (out_shape is None or _shapes_compatible(ishape, out_shape))
+                and (prim_shape is None or _shapes_compatible(ishape, prim_shape))
+            ):
+                return ic
+    return "auto"
 
 
 def _normalize_slab_chunks_arg(
@@ -1191,10 +1256,9 @@ def run_pointwise_slabbed(
 
     template: xr.DataArray | None = primary if is_dataarray(primary) else None
     if template is None:
-        for item in extras_list:
-            if is_dataarray(item):
-                template = item
-                break
+        da_extras = [item for item in extras_list if is_dataarray(item)]
+        if da_extras:
+            template = max(da_extras, key=lambda x: x.ndim)
 
     aligned_extras: list[Any] = []
     for item in extras_list:
@@ -1214,20 +1278,64 @@ def run_pointwise_slabbed(
         work_dtype = _resolve_work_dtype(
             [item for item, dt in zip(all_inputs, input_dtypes) if dt is None]
         )
+
+    has_unknown_shape = any(
+        _is_nan_val(s)
+        for item in all_inputs
+        if item is not None and hasattr(item, "shape")
+        for s in item.shape
+    )
+    bcast_shape: tuple[int, ...] | None = None
+    if not has_unknown_shape:
+        item_shapes = [
+            tuple(int(s) for s in item.shape) if hasattr(item, "shape") else np.asarray(item).shape
+            for item in all_inputs
+            if item is not None
+        ]
+        try:
+            bcast_shape = np.broadcast_shapes(*item_shapes)
+        except ValueError as exc:
+            prim_shape = item_shapes[0]
+            bad_shape = next((s for s in item_shapes[1:] if s != prim_shape), prim_shape)
+            raise ValueError(
+                f"extra input shape {bad_shape!r} does not match primary shape {prim_shape!r}"
+            ) from exc
+        if template is not None and tuple(int(s) for s in template.shape) != bcast_shape:
+            template = None
+    elif template is not None:
+        max_ndim = max(
+            len(item.shape) if hasattr(item, "shape") else np.asarray(item).ndim
+            for item in all_inputs
+            if item is not None
+        )
+        if template.ndim != max_ndim:
+            template = None
+
     slab_chunk_arg, lead_chunks = _normalize_slab_chunks_arg(chunks, template)
     has_lazy = any(_has_lazy_storage(item) for item in all_inputs)
 
     if has_lazy:
         import dask.array as lazy_da
 
-        primary_chunks = getattr(primary, "chunks", "auto")
+        target_chunks = _resolve_lazy_target_chunks(primary, all_inputs, bcast_shape)
         non_none_indices = [idx for idx, item in enumerate(all_inputs) if item is not None]
         lazy_arrays = [
-            _to_lazy_block_array(all_inputs[idx], lazy_da, primary_chunks)
+            _to_lazy_block_array(all_inputs[idx], lazy_da, target_chunks)
             for idx in non_none_indices
         ]
-        bcast = lazy_da.broadcast_arrays(*lazy_arrays)
+        try:
+            bcast = lazy_da.broadcast_arrays(*lazy_arrays)
+        except ValueError as exc:
+            raise ValueError(
+                f"extra input shapes do not match primary shape {getattr(primary, 'shape', None)!r}: {exc}"
+            ) from exc
         base_chunks = bcast[0].chunks
+        out_shape = tuple(bcast[0].shape)
+        wrap_template = (
+            template
+            if (template is not None and _shapes_compatible(tuple(template.shape), out_shape))
+            else None
+        )
         total_inputs = len(all_inputs)
 
         def _reconstruct_block(blocks: tuple[np.ndarray, ...]) -> list[np.ndarray | None]:
@@ -1306,7 +1414,7 @@ def run_pointwise_slabbed(
 
         return _wrap_pointwise_outputs(
             raw_res,
-            template,
+            wrap_template,
             keep_attrs=keep_attrs,
             extra_attrs=extra_attrs,
             output_names=output_names,
@@ -1314,18 +1422,14 @@ def run_pointwise_slabbed(
             resolved_constants=resolved_constants,
         )
 
-    eager_primary = _extract_eager_array(primary)
-    eager_arrays: list[np.ndarray | None] = [eager_primary]
-    for item in aligned_extras:
+    assert bcast_shape is not None
+    eager_arrays: list[np.ndarray | None] = []
+    for item in all_inputs:
         if item is None:
             eager_arrays.append(None)
             continue
         arr = _extract_eager_array(item)
-        if arr.shape != eager_primary.shape:
-            raise ValueError(
-                f"extra input shape {arr.shape!r} does not match primary shape {eager_primary.shape!r}"
-            )
-        eager_arrays.append(arr)
+        eager_arrays.append(arr if arr.shape == bcast_shape else np.broadcast_to(arr, bcast_shape))
 
     budget_ctx = (
         resource_budget(budget, policy=eff_policy)
@@ -1361,7 +1465,7 @@ def run_pointwise_slabbed(
                     if isinstance(block_res, tuple):
                         if out_multi is None:
                             out_multi = tuple(
-                                np.empty(eager_primary.shape, dtype=np.dtype(p.dtype))
+                                np.empty(bcast_shape, dtype=np.dtype(p.dtype))
                                 for p in block_res
                             )
                         for buf, part in zip(out_multi, block_res):
@@ -1369,7 +1473,7 @@ def run_pointwise_slabbed(
                     else:
                         if out_single is None:
                             out_single = np.empty(
-                                eager_primary.shape,
+                                bcast_shape,
                                 dtype=np.dtype(np.asarray(block_res).dtype),
                             )
                         _stitch_target_into(out_single, np.asarray(block_res), target)

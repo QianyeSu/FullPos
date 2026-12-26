@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
-from .._resource_budget import ResourceBudget
+from .._resource_budget import ResourceBudget, resource_budget
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from .._xarray_compat import is_dataarray
 from ..native import load_native_fn
@@ -87,11 +87,13 @@ def _resolve_budget(
     max_mem: int | float | str | None,
     clamp_low_ram: bool | None,
 ) -> ResourceBudget | None:
-    if budget is not None:
-        return budget
-    if max_mem is None and clamp_low_ram is None:
+    if budget is None and max_mem is None and clamp_low_ram is None:
         return None
-    return ResourceBudget(max_mem=max_mem, clamp_low_ram=clamp_low_ram)
+    return resource_budget(
+        budget,
+        max_mem=max_mem,
+        clamp_low_ram=clamp_low_ram,
+    ).budget
 
 
 def _format_eddy_history(
