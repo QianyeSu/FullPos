@@ -20,6 +20,8 @@ use fullpos_core::constants::RHOUR;
 use fullpos_core::thermo_constants::ThermoConstSource;
 use fullpos_core::{FullposError, FullposFloat, Result};
 
+use crate::execution::{validate_top_down_field, VerticalOrder};
+
 /// Reference pressure `ZPR` \[Pa\] for `SUGWD` `NKTOPG` / `NGWDTOP` computation (`sugwd.F90:123`).
 const SUGWD_ZPR_PA: f64 = 80_000.0;
 /// Reference sigma threshold `ZSIGT` \[1\] for `SUGWD` `NKTOPG` (`sugwd.F90:122`).
@@ -613,6 +615,14 @@ pub fn compute_gwd_levels_from_pressure(
             )));
         }
     }
+    validate_top_down_field(
+        "compute_gwd_levels_from_pressure",
+        "p_ref",
+        p_ref,
+        nlev,
+        1,
+        VerticalOrder::Pressure,
+    )?;
     let ab = match (pvah, pvbh) {
         (Some(a), Some(b)) => {
             verify_len("pvah", a, nlev + 1)?;

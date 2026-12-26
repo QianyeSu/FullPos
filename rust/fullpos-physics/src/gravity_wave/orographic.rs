@@ -6,6 +6,7 @@ use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Resu
 use rayon::prelude::*;
 
 use crate::convection::adaptive_tile_plan;
+use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
 
 use super::{
     column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
@@ -517,6 +518,15 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
     if let Some(mask) = ld_gwd {
         verify_len("ld_gwd", mask, ncol)?;
     }
+    validate_top_down_fields(
+        "diagnose_sso_setup_batch_with_constants",
+        ncol,
+        &[
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p", p, nlev, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+        ],
+    )?;
 
     let mut out = SsoSetupBatch {
         kkcrith: vec![0; ncol],
@@ -815,6 +825,14 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
     if let Some(gc) = gwd_constants {
         gc.validate()?;
     }
+    validate_top_down_field(
+        "diagnose_sso_profile_batch_with_constants",
+        "p_h",
+        p_h,
+        nlev + 1,
+        ncol,
+        VerticalOrder::Pressure,
+    )?;
 
     let hstd_min = gwd_constants.map_or(SSO_ACTIVE_HSTD_MIN_M, |c| c.sso_active_hstd_min_m);
     for j in 0..ncol {
@@ -976,6 +994,15 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
             ("sig", sig),
         ],
         ncol,
+    )?;
+    validate_top_down_fields(
+        "diagnose_sso_drag_batch_with_constants",
+        ncol,
+        &[
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("p", p, nlev, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+        ],
     )?;
 
     let mut out = SsoDragBatch {
@@ -1163,14 +1190,18 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                             } else {
                                 0.0
                             }
+                        } else if zdelp == 0.0 || vph_sfc == 0.0 {
+                            0.0
                         } else {
                             -rg * (sc.tau[k + 1] - sc.tau[k]) / (zdelp * vph_sfc)
                         };
                         let mut soteu = (s.ulow * s.d1 - s.vlow * s.d2) * ztemp / s.dmod;
                         let mut sotev = (s.vlow * s.d1 + s.ulow * s.d2) * ztemp / s.dmod;
                         if k < lvl.ngwdlim {
-                            soteu = soteu.abs().min(gtenlim).copysign(soteu);
-                            sotev = sotev.abs().min(gtenlim).copysign(sotev);
+                            soteu =
+                                fullpos_core::clamp_max_nan(soteu.abs(), gtenlim).copysign(soteu);
+                            sotev =
+                                fullpos_core::clamp_max_nan(sotev.abs(), gtenlim).copysign(sotev);
                         }
                         tile.soteu.set_local(k, lj, T::from_f64(soteu));
                         tile.sotev.set_local(k, lj, T::from_f64(sotev));

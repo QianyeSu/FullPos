@@ -1,6 +1,6 @@
 use fullpos_core::constants::{RA, RD, RG, RPI};
 use fullpos_core::streaming::STREAM_TILE_COLS;
-use fullpos_core::ThermodynamicConstants;
+use fullpos_core::{FullposError, ThermodynamicConstants};
 
 use super::spectral::{
     diagnose_spectral_gwd_batch, diagnose_spectral_gwd_batch_with_constants,
@@ -619,4 +619,52 @@ fn test_spectral_f32_custom_thermo_parallel_tiles_and_nan_guard() {
             );
         }
     }
+}
+
+#[test]
+fn test_spectral_gwd_rejects_bottom_up_vertical_ordering() {
+    let mut fix = make_column_fixture(12, 1, true);
+    fix.p.reverse();
+    fix.p_h.reverse();
+    fix.geom.reverse();
+
+    assert!(matches!(
+        diagnose_spectral_gwd_batch(
+            &fix.t,
+            &fix.u,
+            &fix.v,
+            &fix.p,
+            &fix.p_h,
+            &fix.geom,
+            &fix.lat,
+            &fix.gaw,
+            None,
+            None,
+            fix.nlev,
+            fix.ncol,
+            Some(fix.levels),
+            None,
+            Some(1800.0),
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_spectral_gwd_simplified_batch(
+            &fix.t,
+            &fix.u,
+            &fix.v,
+            &fix.p,
+            &fix.p_h,
+            &fix.geom,
+            &fix.lat,
+            &fix.gaw,
+            fix.nlev,
+            fix.ncol,
+            Some(fix.levels),
+            Some(1800.0),
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
 }

@@ -13,6 +13,7 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
+use crate::execution::{validate_top_down_field, VerticalOrder};
 
 /// Default small-planet gravity scaling factor (`YOMDYNCORE::RPLRG`).
 pub const DEFAULT_RPLRG: f64 = 1.0;
@@ -269,6 +270,14 @@ pub fn diagnose_height_wind_point_with_constants(
     let nlev = u.len();
     verify_nlev_min("diagnose_height_wind", nlev, 1)?;
     verify_all_lens(&[("v", v), ("geopotential", geopotential)], nlev)?;
+    validate_top_down_field(
+        "diagnose_height_wind",
+        "geopotential",
+        geopotential,
+        nlev,
+        1,
+        VerticalOrder::Geopotential,
+    )?;
     dispatch_blending!(constants, blending_constants, |tc, bc| {
         Ok(vdfvint_col(
             u,
@@ -333,6 +342,14 @@ pub fn diagnose_height_wind_batch_with_constants<T: FullposFloat>(
     if let HeightTarget::Column(h_col) = height {
         verify_len("height_m", h_col, ncol)?;
     }
+    validate_top_down_field(
+        "diagnose_height_wind",
+        "geopotential",
+        geopotential,
+        nlev,
+        ncol,
+        VerticalOrder::Geopotential,
+    )?;
 
     let mut out = HeightWindBatch {
         u_z: vec![T::ZERO; ncol],
@@ -415,6 +432,14 @@ pub fn diagnose_blending_wind_point_with_constants(
     let nlev = u.len();
     verify_nlev_min("diagnose_blending_wind", nlev, 1)?;
     verify_all_lens(&[("v", v), ("geopotential", geopotential)], nlev)?;
+    validate_top_down_field(
+        "diagnose_blending_wind",
+        "geopotential",
+        geopotential,
+        nlev,
+        1,
+        VerticalOrder::Geopotential,
+    )?;
     dispatch_blending!(constants, blending_constants, |tc, _bc| {
         Ok(vdffblend_col(
             u,
@@ -492,6 +517,14 @@ pub fn diagnose_blending_wind_batch_with_constants<T: FullposFloat>(
     if let Some(vc) = v_curr {
         verify_len("v_curr", vc, ncol)?;
     }
+    validate_top_down_field(
+        "diagnose_blending_wind",
+        "geopotential",
+        geopotential,
+        nlev,
+        ncol,
+        VerticalOrder::Geopotential,
+    )?;
 
     let mut out = vec![T::ZERO; ncol];
     dispatch_blending!(constants, blending_constants, |tc, _bc| {
@@ -666,5 +699,36 @@ mod tests {
             None,
         )
         .is_err());
+
+        // Bottom-up geopotential rejected across point & batch entry points
+        let g_bu = [100.0, 200.0, 300.0];
+        let u3 = [1.0, 2.0, 3.0];
+        let v3 = [0.0, 0.0, 0.0];
+        assert!(matches!(
+            diagnose_height_wind_point(&u3, &v3, &g_bu, 15.0, None),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            diagnose_height_wind_batch(&u3, &v3, &g_bu, HeightTarget::Scalar(15.0), 3, 1, None),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            diagnose_blending_wind_point(&u3, &v3, &g_bu, 15.0, 0.0, 0.0, None),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            diagnose_blending_wind_batch(
+                &u3,
+                &v3,
+                &g_bu,
+                HeightTarget::Scalar(15.0),
+                None,
+                None,
+                3,
+                1,
+                None
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

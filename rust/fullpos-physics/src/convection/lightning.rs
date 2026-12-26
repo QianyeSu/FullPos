@@ -21,6 +21,10 @@ use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::execution::{
+    update_last_finite_bottom_up, validate_bottom_up_chunk_field, validate_top_down_fields,
+    VerticalOrder,
+};
 use crate::moist_thermo::foealfcu_with_span;
 
 use super::{
@@ -344,6 +348,12 @@ pub struct StreamingLightningAccumulator<T: FullposFloat> {
     lmfpen: bool,
     constants: Option<ThermodynamicConstants>,
     conv_constants: Option<ConvectionConstants>,
+    p_sfc_init: Vec<f64>,
+    geoh_sfc_init: Vec<f64>,
+    last_p: Vec<f64>,
+    last_p_half: Vec<f64>,
+    last_geoh: Vec<f64>,
+    last_geof: Vec<f64>,
     cols: Vec<LightningColState>,
     _marker: core::marker::PhantomData<T>,
 }
@@ -407,6 +417,8 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             })
             .collect();
         let done_count = cols.iter().filter(|c| c.done != 0).count();
+        let p_sfc_init: Vec<f64> = p_sfc.iter().map(|v| v.to_f64()).collect();
+        let geoh_sfc_init: Vec<f64> = geoh_sfc.iter().map(|v| v.to_f64()).collect();
 
         Ok(Self {
             nlev,
@@ -418,6 +430,12 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             lmfpen,
             constants: constants.copied(),
             conv_constants: conv_constants.copied(),
+            last_p: vec![f64::NAN; ncol],
+            last_p_half: p_sfc_init.clone(),
+            last_geoh: geoh_sfc_init.clone(),
+            last_geof: vec![f64::NAN; ncol],
+            p_sfc_init,
+            geoh_sfc_init,
             cols,
             _marker: core::marker::PhantomData,
         })
@@ -517,6 +535,51 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
                     .to_string(),
             ));
         }
+        let caller = "StreamingLightningAccumulator::feed_chunk";
+        validate_bottom_up_chunk_field(
+            caller,
+            "p",
+            p,
+            k_start,
+            chunk_levels,
+            self.ncol,
+            &self.last_p,
+            VerticalOrder::Pressure,
+        )?;
+        validate_bottom_up_chunk_field(
+            caller,
+            "p_half_top",
+            p_half_top,
+            k_start,
+            chunk_levels,
+            self.ncol,
+            &self.last_p_half,
+            VerticalOrder::Pressure,
+        )?;
+        validate_bottom_up_chunk_field(
+            caller,
+            "geoh_top",
+            geoh_top,
+            k_start,
+            chunk_levels,
+            self.ncol,
+            &self.last_geoh,
+            VerticalOrder::Geopotential,
+        )?;
+        validate_bottom_up_chunk_field(
+            caller,
+            "geof",
+            geof,
+            k_start,
+            chunk_levels,
+            self.ncol,
+            &self.last_geof,
+            VerticalOrder::Geopotential,
+        )?;
+        update_last_finite_bottom_up(p, chunk_levels, self.ncol, &mut self.last_p);
+        update_last_finite_bottom_up(p_half_top, chunk_levels, self.ncol, &mut self.last_p_half);
+        update_last_finite_bottom_up(geoh_top, chunk_levels, self.ncol, &mut self.last_geoh);
+        update_last_finite_bottom_up(geof, chunk_levels, self.ncol, &mut self.last_geof);
 
         self.expected_k_stop = k_start;
         if self.all_done() {
@@ -965,6 +1028,10 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingLightningAccumulator<T> 
         self.expected_k_stop = self.nlev;
         self.consumed = false;
         self.done_count = 0;
+        self.last_p.fill(f64::NAN);
+        self.last_p_half.copy_from_slice(&self.p_sfc_init);
+        self.last_geoh.copy_from_slice(&self.geoh_sfc_init);
+        self.last_geof.fill(f64::NAN);
         for c in &mut self.cols {
             c.reset_col();
             self.done_count += c.done as usize;
@@ -1356,6 +1423,15 @@ pub fn diagnose_lightning_nox_batch_with_constants<T: FullposFloat>(
         None,
         kctop,
         nlev,
+    )?;
+    validate_top_down_fields(
+        "diagnose_lightning_nox_batch_with_constants",
+        ncol,
+        &[
+            ("p_half", p_half, nlev + 1, VerticalOrder::Pressure),
+            ("geoh", geoh, nlev + 1, VerticalOrder::Geopotential),
+            ("geof", geof, nlev, VerticalOrder::Geopotential),
+        ],
     )?;
 
     if conv_constants.is_some_and(|c| c.ligh_cshape) {

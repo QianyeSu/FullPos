@@ -18,6 +18,7 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_len, verify_nlev_min};
+use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 const STRUCT_UPPER: &str = "UpperLevelEdrConstants";
@@ -422,6 +423,14 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
             ],
             n_total,
         )?;
+        validate_top_down_fields(
+            "diagnose_upper_level_edr_batch",
+            ncol,
+            &[
+                ("p", g_in.p, nlev, VerticalOrder::Pressure),
+                ("geom", g_in.geom, nlev, VerticalOrder::Geopotential),
+            ],
+        )?;
     }
     if let Some(ri_s) = ri {
         verify_len("ri", ri_s, n_total)?;
@@ -459,6 +468,14 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
         verify_len("k_type", g.k_type, ncol)?;
         verify_len("tend_t", g.tend_t, n_total)?;
         verify_len("paph", g.paph, (nlev + 1) * ncol)?;
+        validate_top_down_field(
+            "diagnose_upper_level_edr_batch",
+            "paph",
+            g.paph,
+            nlev + 1,
+            ncol,
+            VerticalOrder::Pressure,
+        )?;
     }
 
     let mut edr_cat = vec![T::ZERO; n_total];
@@ -1253,6 +1270,24 @@ pub fn convert_cat_index_batch<T: FullposFloat>(
     let n_total = nlev * ncol;
     verify_len("index_values", index_values, n_total)?;
     pressure.verify(nlev, ncol)?;
+    match pressure {
+        PressureLevels::Uniform1D(p) => validate_top_down_field(
+            "convert_cat_index_batch",
+            "pressure",
+            p,
+            nlev,
+            1,
+            VerticalOrder::Pressure,
+        )?,
+        PressureLevels::Full2D(p) => validate_top_down_field(
+            "convert_cat_index_batch",
+            "pressure",
+            p,
+            nlev,
+            ncol,
+            VerticalOrder::Pressure,
+        )?,
+    }
 
     let mut out = vec![T::ZERO; n_total];
     if ncol == 0 {
@@ -1323,6 +1358,24 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
 
     let n_total = nlev * ncol;
     pressure.verify(nlev, ncol)?;
+    match pressure {
+        PressureLevels::Uniform1D(p) => validate_top_down_field(
+            "diagnose_multilayer_edr_batch",
+            "pressure",
+            p,
+            nlev,
+            1,
+            VerticalOrder::Pressure,
+        )?,
+        PressureLevels::Full2D(p) => validate_top_down_field(
+            "diagnose_multilayer_edr_batch",
+            "pressure",
+            p,
+            nlev,
+            ncol,
+            VerticalOrder::Pressure,
+        )?,
+    }
 
     let raw_pairs: [(&str, Option<&[T]>, &CatIndexCurve); 7] = [
         ("dfr", indices.dfr, &cfg.dfr),
@@ -1981,5 +2034,95 @@ mod tests {
         for (a, b) in ml64.edrdc_high.iter().zip(ml32.edrdc_high.iter()) {
             assert!((*a - (*b as f64)).abs() <= 1e-5 * a.abs().max(1.0));
         }
+
+        // Bottom-up pressure/geopotential rejected in upper-level & multi-layer EDR
+        let p_bu = [50000.0, 20000.0];
+        let g_bu = [54000.0, 108000.0];
+        let ph_bu = [60000.0, 35000.0, 10000.0];
+        assert!(matches!(
+            diagnose_upper_level_edr_batch::<f64>(
+                &u64[..2],
+                &v64[..2],
+                &tud64[..2],
+                &tvd64[..2],
+                &ugw64[..2],
+                &vgw64[..2],
+                &dcu64[..2],
+                2,
+                1,
+                0,
+                true,
+                false,
+                Some(&UpperGradKinematicsInput {
+                    t: &t64[..2],
+                    p: &p_bu,
+                    geom: &g_bu,
+                    dudx: &dudx64[..2],
+                    dvdx: &dvdx64[..2],
+                    vor: &vor64[..2],
+                    div: &div64[..2],
+                }),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            diagnose_upper_level_edr_batch::<f64>(
+                &u64[..2],
+                &v64[..2],
+                &tud64[..2],
+                &tvd64[..2],
+                &ugw64[..2],
+                &vgw64[..2],
+                &dcu64[..2],
+                2,
+                1,
+                0,
+                false,
+                false,
+                None,
+                None,
+                None,
+                Some(&UpperConvectiveGwdInput {
+                    k_type: &[1],
+                    k_launch: 1,
+                    k_heat_top: 0,
+                    k_heat_bot: 0,
+                    tend_t: &[0.001, 0.0],
+                    paph: &ph_bu,
+                }),
+                None,
+                None,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            diagnose_multilayer_edr_batch::<f64>(
+                PressureLevels::Uniform1D(&p_bu),
+                &MultiLayerCatIndices {
+                    wnd: Some(&wnd64[..2]),
+                    ..Default::default()
+                },
+                2,
+                1,
+                None,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            convert_cat_index_batch_f64(
+                &wnd64[..2],
+                PressureLevels::Uniform1D(&p_bu),
+                &MultiLayerEdrConstants::default().wnd,
+                2,
+                1,
+                None,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

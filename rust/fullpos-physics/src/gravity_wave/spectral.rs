@@ -16,6 +16,7 @@ use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Resu
 use rayon::prelude::*;
 
 use crate::convection::adaptive_tile_plan;
+use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
 
 use super::{
     column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
@@ -743,6 +744,26 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                 "{caller}: klaunch must be in 0..3, got {kl}"
             )));
         }
+    }
+    validate_top_down_fields(
+        caller,
+        ncol,
+        &[
+            ("p", p, nlev, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+        ],
+    )?;
+    if let Some((stpreh, stphi, _)) = std_atm {
+        validate_top_down_field(
+            caller,
+            "stpreh",
+            stpreh,
+            nlev + 1,
+            1,
+            VerticalOrder::Pressure,
+        )?;
+        validate_top_down_field(caller, "stphi", stphi, nlev, 1, VerticalOrder::Geopotential)?;
     }
 
     let mut out = SpectralGwdBatch {

@@ -14,6 +14,7 @@ use super::{
     adaptive_tile_plan, dispatch_conv, njkt_from_strided, verify_all_lens, verify_len,
     verify_nlev_min, ConvectionConstSource, ConvectionConstants, NO_LEVEL_U32,
 };
+use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, CuadjtqMode, MoistThermoSource, RLPTRC,
 };
@@ -489,7 +490,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                             sc.lude[k] = sc.l_u[k + 1] * zdmfde;
                             sc.mfu[k] = sc.mfu[k + 1] + zdmfen - zdmfde;
                         }
-                        if sc.zbuo[k] > -0.2 {
+                        if sc.zbuo[k] > -0.2 && (kcbot as usize) < nlev {
                             let ikb = kcbot as usize;
                             let rh_m1 =
                                 clamp_max_nan(q_en[idx_m1].to_f64() / q_sen[idx_m1].to_f64(), 1.0);
@@ -568,10 +569,12 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                     let r_lu = sc.l_u[k] / zlcrit;
                     let zd = zzco * (1.0 - fast_exp_f64(-(r_lu * r_lu))) * zdfi;
                     let zint = fast_exp_f64(-zd);
-                    let zlnew = clamp_max_nan(
-                        clamp_nan(zluold * zint + zc / zd * (1.0 - zint), 0.0, sc.l_u[k]),
-                        z_cldmax,
-                    );
+                    let lu_raw = if zd == 0.0 {
+                        zluold + zc
+                    } else {
+                        zluold * zint + zc / zd * (1.0 - zint)
+                    };
+                    let zlnew = clamp_max_nan(clamp_nan(lu_raw, 0.0, sc.l_u[k]), z_cldmax);
                     zprecip = clamp_min_nan(zluold + zc - zlnew, 0.0);
                     sc.dmfup[k] = zprecip * sc.mfu[k];
                     sc.l_rain[k] += zprecip;
@@ -597,8 +600,12 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                     );
                     let zd = zvv / zwu;
                     let zint = fast_exp_f64(-zd);
-                    sc.l_rain[k] =
-                        clamp_nan(zrold * zint + zc / zd * (1.0 - zint), 0.0, sc.l_rain[k]);
+                    let lrain_raw = if zd == 0.0 {
+                        zrold + zc
+                    } else {
+                        zrold * zint + zc / zd * (1.0 - zint)
+                    };
+                    sc.l_rain[k] = clamp_nan(lrain_raw, 0.0, sc.l_rain[k]);
                 }
             }
 
@@ -700,6 +707,29 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
     verify_len("ktype", ktype, ncol)?;
     verify_len("kcbot", kcbot, ncol)?;
     verify_len("kdpl", kdpl, ncol)?;
+    for j in 0..ncol {
+        if kcbot[j] != NO_LEVEL_U32 && (kcbot[j] as usize) >= nlev {
+            return Err(FullposError::InvalidArgument(format!(
+                "diagnose_convective_ascent_batch_with_constants: kcbot[{j}]={} exceeds nlev={nlev}",
+                kcbot[j]
+            )));
+        }
+        if ldcum[j] && kcbot[j] == NO_LEVEL_U32 {
+            return Err(FullposError::InvalidArgument(format!(
+                "diagnose_convective_ascent_batch_with_constants: kcbot[{j}] cannot be NO_LEVEL_U32 when ldcum is true"
+            )));
+        }
+    }
+    validate_top_down_fields(
+        "diagnose_convective_ascent_batch_with_constants",
+        ncol,
+        &[
+            ("p", p, nlev, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
+        ],
+    )?;
 
     let mut out = ConvectiveAscentBatch {
         t_u: vec![T::ZERO; n_full],
@@ -997,6 +1027,12 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
         nlev,
         1,
     )?;
+    if nradfr == 0 {
+        return Err(FullposError::InvalidArgument(
+            "diagnose_convective_cloud_diag_batch_with_constants requires nradfr >= 1, got 0"
+                .to_string(),
+        ));
+    }
     let n_full = nlev * ncol;
     verify_all_lens(&[("q_u", q_u), ("l_u", l_u), ("mfu", mfu)], n_full)?;
     verify_len("rain", rain, ncol)?;
