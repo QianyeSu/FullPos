@@ -238,7 +238,9 @@ def test_group2_presh_nlev_preserved_across_all_6_python_apis() -> None:
         np.testing.assert_allclose(rh_hyb.values, rh_pres.values, **TOL_F64)
 
     # 3. eta_pressures
-    ep = fp._vertical_native.eta_pressures(ak, bk, ps_arr.ravel(), [3.0])
+    from fullpos import _vertical_native
+
+    ep = _vertical_native.eta_pressures(ak, bk, ps_arr.ravel(), [3.0])
     np.testing.assert_allclose(ep.ravel(), expected_presf[2].ravel(), **TOL_F64)
 
     # 4. diagnose_seapre (target below subset bottom must clamp cleanly without ps overwrite)
