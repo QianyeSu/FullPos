@@ -11,6 +11,7 @@ from ..native import get_native_module
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._common import pressure_array_in_pa
 from ._hybrid import (
     _coefficients_from_grib_pv,
     _coefficients_from_source,
@@ -781,7 +782,7 @@ def prepare_pressure_request(
 
 def _normalize_pressure_levels(levels) -> np.ndarray:
     """Normalize target pressure levels before native FULLPOS dispatch."""
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+    arr = pressure_array_in_pa(levels, ravel=True)
     if arr.size == 0:
         raise ValueError("pressure interpolation requires at least one target level")
     if not np.isfinite(arr).all():

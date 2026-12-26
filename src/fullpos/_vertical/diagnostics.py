@@ -19,7 +19,7 @@ from ..grids import (
 )
 from ..metadata import append_history, resolve_source_grid
 from ..native import add_native_runtime_dir, get_native_module, load_native_fn
-from ._common import pressure_to_pa_da
+from ._common import pressure_array_in_pa, pressure_to_pa_da
 from ._hybrid import (
     _find_hybrid_dim,
     _hybrid_aux_var_names,
@@ -816,7 +816,7 @@ def _align_orography_field(
 
 def _normalize_diagnostic_pressure_levels(levels) -> np.ndarray:
     """Validate positive finite target pressure levels [Pa]."""
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+    arr = pressure_array_in_pa(levels, ravel=True)
     if arr.size == 0:
         raise ValueError("levels must contain at least one target pressure level")
     if not np.isfinite(arr).all() or np.any(arr <= 0.0):

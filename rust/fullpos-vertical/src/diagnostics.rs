@@ -34,6 +34,10 @@ use crate::pp_chain::{
     foeewm_cy49r1_with_tc, ppflev_point, ppintp_point, should_parallelize, validate_batch_common,
     PpBracketPoint, PpColTables,
 };
+use crate::stream_state::{
+    prepare_hybrid_geom, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
+    validate_surface_pressures,
+};
 
 #[inline]
 fn resolve_fast_custom_thermo(constants: &ThermodynamicConstants) -> Result<CustomThermo> {
@@ -428,43 +432,126 @@ pub use fullpos_core::thermo::{
 ///   IF (PARA <= PSTPRE(JLEV)) KPARA = JLEV
 /// ENDDO
 /// ```
-pub fn seapre(para: f64, pstpre: &[f64]) -> Result<usize> {
-    let klev = pstpre.len();
-    if klev == 0 {
-        return Err(FullposError::InvalidArgument(
-            "seapre requires at least one pressure level in pstpre".to_string(),
+fn validate_strict_monotonic_positive_col(p: &[f64], caller: &str) -> Result<bool> {
+    if p.is_empty() {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller} requires at least one pressure level"
+        )));
+    }
+    for (k, &v) in p.iter().enumerate() {
+        if !v.is_finite() || v <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "{caller}: pressure must be positive and finite at level {k}, got {v}"
+            )));
+        }
+    }
+    if p.len() == 1 {
+        return Ok(false);
+    }
+    let desc = p[0] > p[p.len() - 1];
+    if p[0] == p[p.len() - 1] {
+        return Err(FullposError::InvalidArgument(format!(
+            "{caller}: pressure levels must be strictly monotonic"
+        )));
+    }
+    for k in 1..p.len() {
+        let ok = if desc {
+            p[k] < p[k - 1]
+        } else {
+            p[k] > p[k - 1]
+        };
+        if !ok {
+            return Err(FullposError::InvalidArgument(format!(
+                "{caller}: pressure levels must be strictly monotonic (index {k}: {} -> {})",
+                p[k - 1],
+                p[k]
+            )));
+        }
+    }
+    Ok(desc)
+}
+
+fn validate_monotonic_positive_pressures(
+    pressure: &[f64],
+    ncol: usize,
+    nlev: usize,
+    pressure_is_1d: bool,
+    caller: &str,
+) -> Result<Option<bool>> {
+    let expected = if pressure_is_1d { nlev } else { ncol * nlev };
+    if pressure.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("pressure length {expected}"),
+            pressure.len().to_string(),
         ));
     }
+    if pressure_is_1d {
+        Ok(Some(validate_strict_monotonic_positive_col(
+            pressure, caller,
+        )?))
+    } else {
+        for j in 0..ncol {
+            let base = j * nlev;
+            validate_strict_monotonic_positive_col(&pressure[base..base + nlev], caller)?;
+        }
+        Ok(None)
+    }
+}
+
+#[inline]
+fn copy_ordered_slice<'a>(src: &'a [f64], reversed: bool, buf: &'a mut Vec<f64>) -> &'a [f64] {
+    if !reversed {
+        return src;
+    }
+    buf.clear();
+    buf.extend(src.iter().copied().rev());
+    buf.as_slice()
+}
+
+#[inline]
+fn seapre_with_order(para: f64, pstpre: &[f64], descending: bool) -> Result<usize> {
     if !para.is_finite() {
         return Err(FullposError::InvalidArgument(format!(
             "seapre: target pressure must be finite, got {para}"
         )));
     }
-    let mut kpara = klev;
-    for jlev in (1..=klev).rev() {
-        if para <= pstpre[jlev - 1] {
-            kpara = jlev;
+    let klev = pstpre.len();
+    if descending {
+        let mut kpara = 1;
+        for jlev in 1..=klev {
+            if para <= pstpre[jlev - 1] {
+                kpara = jlev;
+            }
         }
+        Ok(kpara)
+    } else {
+        let mut kpara = klev;
+        for jlev in (1..=klev).rev() {
+            if para <= pstpre[jlev - 1] {
+                kpara = jlev;
+            }
+        }
+        Ok(kpara)
     }
-    Ok(kpara)
+}
+
+pub fn seapre(para: f64, pstpre: &[f64]) -> Result<usize> {
+    let desc = validate_strict_monotonic_positive_col(pstpre, "seapre")?;
+    seapre_with_order(para, pstpre, desc)
 }
 
 /// Batched `SEAPRE`: find 1-based model level indices for a slice of target pressures `para`.
 pub fn seapre_batch(para: &[f64], pstpre: &[f64]) -> Result<Vec<i32>> {
-    if pstpre.is_empty() {
-        return Err(FullposError::InvalidArgument(
-            "seapre_batch requires at least one pressure level in pstpre".to_string(),
-        ));
-    }
+    let desc = validate_strict_monotonic_positive_col(pstpre, "seapre_batch")?;
     let mut out = Vec::with_capacity(para.len());
     for &p in para {
-        out.push(seapre(p, pstpre)? as i32);
+        out.push(seapre_with_order(p, pstpre, desc)? as i32);
     }
     Ok(out)
 }
 
 /// Exact `GPHPRE` half/full-level pressure formula matching `gphpre` & `gprh_hybrid` bit-for-bit
-/// (`presh[nlev] = ps`, `presf[k] = 0.5 * (presh[k] + presh[k + 1])`, no `PP_PRESSURE_FLOOR` shift).
+/// (`presh[k] = ak[k] + bk[k] * ps`, `presf[k] = 0.5 * (presh[k] + presh[k + 1])`).
 #[inline]
 fn gphpre_presf_col(ak: &[f64], bk: &[f64], ps: f64, presh: &mut [f64], presf: &mut [f64]) {
     let nlev = presf.len();
@@ -486,11 +573,18 @@ pub fn seapre_hybrid(
     ps_ref: Option<f64>,
 ) -> Result<Vec<i32>> {
     let nlev = validate_hybrid_ab(ak, bk, 1)?;
+    validate_hybrid_coeffs(ak, bk, nlev)?;
     let ps = ps_ref.unwrap_or(VP00);
     if !ps.is_finite() || ps <= 0.0 {
         return Err(FullposError::InvalidArgument(format!(
             "seapre_hybrid: reference surface pressure must be positive and finite, got {ps}"
         )));
+    }
+    if validate_hybrid_monotonicity_range(ak, bk, nlev, ps, ps)? {
+        return Err(FullposError::InvalidArgument(
+            "seapre_hybrid: hybrid half-level pressures must be strictly ascending top-down"
+                .to_string(),
+        ));
     }
     let mut presh = vec![0.0_f64; nlev + 1];
     let mut presf = vec![0.0_f64; nlev];
@@ -1079,20 +1173,31 @@ fn troplev_run_tile(
 ) {
     let mut t_buf = ColBuf::for_slice(temperature, nlev);
     let mut q_buf = ColBuf::for_opt_slice(specific_humidity, nlev);
+    let mut t_rev = Vec::with_capacity(nlev);
+    let mut q_rev = Vec::with_capacity(nlev);
+    let mut p_rev = Vec::with_capacity(nlev);
     let default_cfg = TropopauseConfig::default();
     for (local_j, dst) in out_chunk.iter_mut().enumerate() {
         let j = col_start + local_j;
         let base = j * nlev;
-        let t_col = temperature.read_col_into(base, nlev, &mut t_buf);
-        let q_col = specific_humidity.map(|q| q.read_col_into(base, nlev, &mut q_buf));
-        let p_slice = if pressure_is_1d {
+        let t_raw = temperature.read_col_into(base, nlev, &mut t_buf);
+        let q_raw = specific_humidity.map(|q| q.read_col_into(base, nlev, &mut q_buf));
+        let p_raw = if pressure_is_1d {
             pressure
         } else {
             &pressure[base..base + nlev]
         };
+        let is_desc = p_raw[0] > p_raw[nlev - 1];
+        let t_col = copy_ordered_slice(t_raw, is_desc, &mut t_rev);
+        let q_col = q_raw.map(|q| copy_ordered_slice(q, is_desc, &mut q_rev));
+        let p_slice = copy_ordered_slice(p_raw, is_desc, &mut p_rev);
         let kltrop =
             troplev_col_with_tc(t_col, q_col, p_slice, humidity_mode, &default_cfg, thermo);
-        *dst = kltrop as i32;
+        *dst = if is_desc {
+            (nlev + 1 - kltrop.clamp(1, nlev)) as i32
+        } else {
+            kltrop as i32
+        };
     }
 }
 
@@ -1132,13 +1237,9 @@ fn troplev_impl(
             ));
         }
     }
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
+    let rev_1d =
+        validate_monotonic_positive_pressures(pressure, ncol, nlev, pressure_is_1d, "troplev")?;
+    let _ = rev_1d;
 
     let mut out = vec![0_i32; ncol];
     if should_parallelize(total) {
@@ -1901,6 +2002,10 @@ fn diagnose_tropopause_pressure_tile(
     let nlev = ctx.nlev;
     let mut t_buf = ColBuf::for_slice(ctx.temperature, nlev);
     let mut q_buf = ColBuf::for_opt_slice(ctx.specific_humidity, nlev);
+    let mut t_rev = Vec::with_capacity(nlev);
+    let mut q_rev = Vec::with_capacity(nlev);
+    let mut p_rev = Vec::with_capacity(nlev);
+    let mut z_rev = Vec::with_capacity(nlev);
     let mut z_buf = if matches!(ctx.mode, 2..=4) {
         ColBuf::for_f64(nlev)
     } else {
@@ -1915,18 +2020,22 @@ fn diagnose_tropopause_pressure_tile(
     for local_j in 0..lvl_c.len() {
         let j = col_start + local_j;
         let base = j * nlev;
-        let t_col = ctx.temperature.read_col_into(base, nlev, &mut t_buf);
-        let q_col = ctx
+        let t_raw = ctx.temperature.read_col_into(base, nlev, &mut t_buf);
+        let q_raw = ctx
             .specific_humidity
             .map(|q| q.read_col_into(base, nlev, &mut q_buf));
-        let p_slice = if ctx.pressure_is_1d {
+        let p_raw = if ctx.pressure_is_1d {
             ctx.pressure
         } else {
             &ctx.pressure[base..base + nlev]
         };
+        let is_desc = p_raw[0] > p_raw[nlev - 1];
+        let t_col = copy_ordered_slice(t_raw, is_desc, &mut t_rev);
+        let q_col = q_raw.map(|q| copy_ordered_slice(q, is_desc, &mut q_rev));
+        let p_slice = copy_ordered_slice(p_raw, is_desc, &mut p_rev);
 
         let phi_col: &[f64] = if let Some(g) = ctx.geopotential {
-            &g[base..base + nlev]
+            copy_ordered_slice(&g[base..base + nlev], is_desc, &mut z_rev)
         } else if ctx.mode == 2 {
             // Hydrostatic hypsometric reconstruction upward from lowest level
             let phi_mut = phi_buf.as_mut_slice(nlev);
@@ -1960,6 +2069,9 @@ fn diagnose_tropopause_pressure_tile(
             &mut t_c,
             &mut z_c,
         )?;
+        if is_desc {
+            lvl_c[local_j] = nlev as i32 + 1 - lvl_c[local_j];
+        }
     }
     Ok(())
 }
@@ -1987,13 +2099,13 @@ fn diagnose_tropopause_pressure_impl(
         config,
         "diagnose_tropopause_pressure",
     )?;
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
+    let _ = validate_monotonic_positive_pressures(
+        pressure,
+        ncol,
+        nlev,
+        pressure_is_1d,
+        "diagnose_tropopause_pressure",
+    )?;
     if let Some(g) = geopotential {
         if g.len() != total {
             return Err(FullposError::dim_mismatch(
@@ -5064,6 +5176,9 @@ pub fn fpcincape_with_config_and_bounds<T: FullposFloat>(
 struct FpcincapeWorkerScratch {
     t_buf: ColBuf,
     q_buf: ColBuf,
+    t_rev: Vec<f64>,
+    q_rev: Vec<f64>,
+    p_rev: Vec<f64>,
     cape_scratch: CapeColScratch,
 }
 
@@ -5075,6 +5190,7 @@ fn fpcincape_run_tile(
     pressure: &[f64],
     nlev: usize,
     pressure_is_1d: bool,
+    rev_1d: bool,
     klevst: i32,
     cfg: &CapeConfig,
     top_prefix: Option<&CapeTopPrefix>,
@@ -5094,13 +5210,17 @@ fn fpcincape_run_tile(
     for local_j in 0..c_out.len() {
         let j = col_start + local_j;
         let base = j * nlev;
-        let t_col = temperature.read_col_into(base, nlev, &mut worker.t_buf);
-        let q_col = qv.read_col_into(base, nlev, &mut worker.q_buf);
-        let p_slice = if pressure_is_1d {
-            pressure
+        let t_raw = temperature.read_col_into(base, nlev, &mut worker.t_buf);
+        let q_raw = qv.read_col_into(base, nlev, &mut worker.q_buf);
+        let (is_desc, p_slice): (bool, &[f64]) = if pressure_is_1d {
+            (rev_1d, pressure)
         } else {
-            &pressure[base..base + nlev]
+            let p_raw = &pressure[base..base + nlev];
+            let d = p_raw[0] > p_raw[nlev - 1];
+            (d, copy_ordered_slice(p_raw, d, &mut worker.p_rev))
         };
+        let t_col = copy_ordered_slice(t_raw, is_desc, &mut worker.t_rev);
+        let q_col = copy_ordered_slice(q_raw, is_desc, &mut worker.q_rev);
         prepare_cape_col_env(
             t_col,
             p_slice,
@@ -5193,13 +5313,19 @@ fn fpcincape_impl(
     is_f32: bool,
 ) -> Result<CapeCinResultErased> {
     let total = validate_cape_inputs(temperature, qv, ncol, nlev, cfg, "fpcincape")?;
-    let expected_p = if pressure_is_1d { nlev } else { total };
-    if pressure.len() != expected_p {
-        return Err(FullposError::dim_mismatch(
-            format!("pressure length {expected_p}"),
-            pressure.len().to_string(),
-        ));
-    }
+    let rev_1d =
+        validate_monotonic_positive_pressures(pressure, ncol, nlev, pressure_is_1d, "fpcincape")?
+            .unwrap_or(false);
+    let p_1d_asc: Vec<f64> = if pressure_is_1d && rev_1d {
+        pressure.iter().copied().rev().collect()
+    } else {
+        Vec::new()
+    };
+    let p_eff = if pressure_is_1d && rev_1d {
+        p_1d_asc.as_slice()
+    } else {
+        pressure
+    };
 
     let mut cape = FloatVecOut::zeroed(ncol, is_f32);
     let mut cin = FloatVecOut::zeroed(ncol, is_f32);
@@ -5211,7 +5337,7 @@ fn fpcincape_impl(
     let mut el_pressure = FloatVecOut::zeroed(ncol, is_f32);
 
     let top_prefix = if pressure_is_1d {
-        Some(CapeTopPrefix::from_pressures(pressure))
+        Some(CapeTopPrefix::from_pressures(p_eff))
     } else {
         None
     };
@@ -5219,6 +5345,9 @@ fn fpcincape_impl(
     let make_scratch = || FpcincapeWorkerScratch {
         t_buf: ColBuf::for_slice(temperature, nlev),
         q_buf: ColBuf::for_slice(qv, nlev),
+        t_rev: Vec::with_capacity(nlev),
+        q_rev: Vec::with_capacity(nlev),
+        p_rev: Vec::with_capacity(nlev),
         cape_scratch: CapeColScratch::for_config_with_tc(
             nlev,
             cfg.pentra > 0.0,
@@ -5242,9 +5371,10 @@ fn fpcincape_impl(
         fpcincape_run_tile(
             temperature,
             qv,
-            pressure,
+            p_eff,
             nlev,
             pressure_is_1d,
+            rev_1d,
             klevst,
             cfg,
             top_prefix.as_ref(),
@@ -5357,6 +5487,9 @@ struct FpcicaWorkerScratch {
     presf: Vec<f64>,
     t_buf: ColBuf,
     q_buf: ColBuf,
+    t_rev: Vec<f64>,
+    q_rev: Vec<f64>,
+    p_rev: Vec<f64>,
     ext_t: Vec<f64>,
     ext_p: Vec<f64>,
     ext_q: Vec<f64>,
@@ -5364,13 +5497,17 @@ struct FpcicaWorkerScratch {
 }
 
 enum FpcicaCoord<'a> {
-    Pressure1D(&'a [f64]),
+    Pressure1D {
+        p: &'a [f64],
+        reversed: bool,
+    },
     Pressure2D(&'a [f64]),
     Hybrid {
         ak: &'a [f64],
         bk: &'a [f64],
         ps: &'a [f64],
         ab: HybridPureTop,
+        reversed: bool,
     },
 }
 
@@ -5407,29 +5544,37 @@ fn fpcica_run_tile(
     for local_j in 0..c_out.len() {
         let j = col_start + local_j;
         let base = j * nlev;
-        let t_col = ctx.temperature.read_col_into(base, nlev, &mut worker.t_buf);
-        let q_col = ctx.qv.read_col_into(base, nlev, &mut worker.q_buf);
-        let p_slice: &[f64] = match &ctx.coord {
-            FpcicaCoord::Pressure1D(p) => p,
-            FpcicaCoord::Pressure2D(p) => &p[base..base + nlev],
-            FpcicaCoord::Hybrid { ak, bk, ps, ab } => {
+        let t_raw = ctx.temperature.read_col_into(base, nlev, &mut worker.t_buf);
+        let q_raw = ctx.qv.read_col_into(base, nlev, &mut worker.q_buf);
+        let (is_desc, p_slice): (bool, &[f64]) = match &ctx.coord {
+            FpcicaCoord::Pressure1D { p, reversed } => (*reversed, p),
+            FpcicaCoord::Pressure2D(p) => {
+                let p_raw = &p[base..base + nlev];
+                let d = p_raw[0] > p_raw[nlev - 1];
+                (d, copy_ordered_slice(p_raw, d, &mut worker.p_rev))
+            }
+            FpcicaCoord::Hybrid {
+                ak,
+                bk,
+                ps,
+                ab,
+                reversed,
+            } => {
                 let ps_j = ps[j];
                 let start = ab.n_pure_p;
                 if start < nlev {
                     let mut p_top = ak[start] + bk[start] * ps_j;
                     for k in start..nlev {
-                        let p_bot = if k + 1 == nlev {
-                            ps_j
-                        } else {
-                            ak[k + 1] + bk[k + 1] * ps_j
-                        };
+                        let p_bot = ak[k + 1] + bk[k + 1] * ps_j;
                         worker.presf[k] = 0.5 * (p_top + p_bot);
                         p_top = p_bot;
                     }
                 }
-                &worker.presf
+                (*reversed, &worker.presf)
             }
         };
+        let t_col = copy_ordered_slice(t_raw, is_desc, &mut worker.t_rev);
+        let q_col = copy_ordered_slice(q_raw, is_desc, &mut worker.q_rev);
         let cls_j = ctx.cls.map(|(tc, pc, rhc)| (tc[j], pc[j], rhc[j]));
         let (c, ci, lcl, lfc, el, lp, fp, ep, tc, ml) = fpcica_col(
             t_col,
@@ -5475,19 +5620,26 @@ fn fpcica_tiled_impl(
     is_f32: bool,
 ) -> Result<CapeCinResultErased> {
     let total = validate_cape_inputs(temperature, qv, ncol, nlev, cfg, "fpcica")?;
+    let p_1d_asc: Vec<f64>;
+    let ak_asc: Vec<f64>;
+    let bk_asc: Vec<f64>;
     let (coord, top_prefix) = match (pressure, hybrid) {
         (Some((p, is_1d)), None) => {
-            let expected = if is_1d { nlev } else { total };
-            if p.len() != expected {
-                return Err(FullposError::dim_mismatch(
-                    format!("pressure length {expected}"),
-                    p.len().to_string(),
-                ));
-            }
+            let rev_1d = validate_monotonic_positive_pressures(p, ncol, nlev, is_1d, "fpcica")?
+                .unwrap_or(false);
             if is_1d {
+                let p_eff = if rev_1d {
+                    p_1d_asc = p.iter().copied().rev().collect();
+                    p_1d_asc.as_slice()
+                } else {
+                    p
+                };
                 (
-                    FpcicaCoord::Pressure1D(p),
-                    Some(CapeTopPrefix::from_pressures(p)),
+                    FpcicaCoord::Pressure1D {
+                        p: p_eff,
+                        reversed: rev_1d,
+                    },
+                    Some(CapeTopPrefix::from_pressures(p_eff)),
                 )
             } else {
                 (FpcicaCoord::Pressure2D(p), None)
@@ -5500,20 +5652,32 @@ fn fpcica_tiled_impl(
                     ps.len().to_string(),
                 ));
             }
-            let (af, _bf, n_pure_p) =
+            let (af, bf, n_pure_p, reversed) =
                 prepare_hybrid_full_pressures(ak, bk, ps, nlev, "fpcica_hybrid")?;
-            let af_top = af[..n_pure_p].to_vec();
-            let tp = if n_pure_p > 0 {
+            let (ak_eff, bk_eff, af_top, n_pure_eff) = if reversed {
+                ak_asc = ak.iter().copied().rev().collect();
+                bk_asc = bk.iter().copied().rev().collect();
+                let n_pure_asc = bf.iter().rev().take_while(|&&b| b == 0.0).count();
+                let top_asc: Vec<f64> = af.iter().copied().rev().take(n_pure_asc).collect();
+                (ak_asc.as_slice(), bk_asc.as_slice(), top_asc, n_pure_asc)
+            } else {
+                (ak, bk, af[..n_pure_p].to_vec(), n_pure_p)
+            };
+            let tp = if n_pure_eff > 0 {
                 Some(CapeTopPrefix::from_pressures(&af_top))
             } else {
                 None
             };
             (
                 FpcicaCoord::Hybrid {
-                    ak,
-                    bk,
+                    ak: ak_eff,
+                    bk: bk_eff,
                     ps,
-                    ab: HybridPureTop { af_top, n_pure_p },
+                    ab: HybridPureTop {
+                        af_top,
+                        n_pure_p: n_pure_eff,
+                    },
+                    reversed,
                 },
                 tp,
             )
@@ -5569,6 +5733,9 @@ fn fpcica_tiled_impl(
             presf,
             t_buf: ColBuf::for_slice(temperature, nlev),
             q_buf: ColBuf::for_slice(qv, nlev),
+            t_rev: Vec::with_capacity(nlev),
+            q_rev: Vec::with_capacity(nlev),
+            p_rev: Vec::with_capacity(nlev),
             ext_t: if need_cls_ext {
                 vec![0.0_f64; nlev + 1]
             } else {
@@ -6005,6 +6172,34 @@ fn dispatch_3_out_tiles(
     Ok(())
 }
 
+#[inline(always)]
+fn detect_bottom_up_geop(geop_full: &[f64]) -> bool {
+    let mut first = None;
+    for &z in geop_full {
+        if z.is_finite() {
+            first = Some(z);
+            break;
+        }
+    }
+    let mut last = None;
+    for &z in geop_full.iter().rev() {
+        if z.is_finite() {
+            last = Some(z);
+            break;
+        }
+    }
+    matches!((first, last), (Some(a), Some(b)) if a < b)
+}
+
+#[inline(always)]
+fn td_idx(k: usize, nlev: usize, bottom_up: bool) -> usize {
+    if bottom_up {
+        nlev - 1 - k
+    } else {
+        k
+    }
+}
+
 /// Single-column verbatim OpenIFS CY49R1 `FPSTRMM` (`fpstrmm.F90:82-104`).
 ///
 /// Expects `delp_neg[k] = presh[k] - presh[k + 1]` (< 0, matching `endpos.F90:623` / `phymfpos.F90:472`).
@@ -6023,24 +6218,27 @@ fn fpstrmm_col_with_tc(
         return (f64::NAN, f64::NAN);
     }
     let nlev = u.len();
+    let bottom_up = detect_bottom_up_geop(geop_full);
     let mut su = 0.0_f64;
     let mut sv = 0.0_f64;
     let mut itlev: usize = nlev; // 1-based Fortran index
     let z_thresh = rstrmmh * thermo.g() + orog;
 
     for k in (0..nlev).rev() {
-        if !geop_full[k].is_finite() {
+        let ik = td_idx(k, nlev, bottom_up);
+        if !geop_full[ik].is_finite() {
             return (f64::NAN, f64::NAN);
         }
-        let mask = fortran_step(z_thresh - geop_full[k]);
-        su -= u[k] * delp_neg[k] * mask;
-        sv -= v[k] * delp_neg[k] * mask;
+        let mask = fortran_step(z_thresh - geop_full[ik]);
+        su -= u[ik] * delp_neg[ik] * mask;
+        sv -= v[ik] * delp_neg[ik] * mask;
         if mask > 0.5 {
             itlev = itlev.saturating_sub(1);
         }
     }
     let top_idx = itlev.max(1) - 1;
-    let zoverdp = presf[nlev - 1] - presf[top_idx];
+    let zoverdp =
+        presf[td_idx(nlev - 1, nlev, bottom_up)] - presf[td_idx(top_idx, nlev, bottom_up)];
     if zoverdp.abs() > 0.0 {
         (su / zoverdp, sv / zoverdp)
     } else {
@@ -6059,7 +6257,10 @@ fn bunkers_storm_motion_col_with_tc(
     thermo: &CustomThermo,
 ) -> (f64, f64) {
     let nlev = u.len();
-    if !orog.is_finite() || !geop_full[nlev - 1].is_finite() || !geop_full[0].is_finite() {
+    let bottom_up = detect_bottom_up_geop(geop_full);
+    let i_bot = td_idx(nlev - 1, nlev, bottom_up);
+    let i_top = td_idx(0, nlev, bottom_up);
+    if !orog.is_finite() || !geop_full[i_bot].is_finite() || !geop_full[i_top].is_finite() {
         return (f64::NAN, f64::NAN);
     }
 
@@ -6069,24 +6270,23 @@ fn bunkers_storm_motion_col_with_tc(
         if !g_target.is_finite() {
             return (f64::NAN, f64::NAN);
         }
-        if g_target <= geop_full[nlev - 1] {
-            return (u[nlev - 1], v[nlev - 1]);
+        if g_target <= geop_full[i_bot] {
+            return (u[i_bot], v[i_bot]);
         }
-        if g_target >= geop_full[0] {
-            return (u[0], v[0]);
+        if g_target >= geop_full[i_top] {
+            return (u[i_top], v[i_top]);
         }
         for k in (0..(nlev - 1)).rev() {
-            if geop_full[k] >= g_target && g_target >= geop_full[k + 1] {
-                let dg = geop_full[k] - geop_full[k + 1];
+            let ik = td_idx(k, nlev, bottom_up);
+            let ik1 = td_idx(k + 1, nlev, bottom_up);
+            if geop_full[ik] >= g_target && g_target >= geop_full[ik1] {
+                let dg = geop_full[ik] - geop_full[ik1];
                 let w = if dg > 0.0 {
-                    (g_target - geop_full[k + 1]) / dg
+                    (g_target - geop_full[ik1]) / dg
                 } else {
                     0.0
                 };
-                return (
-                    u[k + 1] + w * (u[k] - u[k + 1]),
-                    v[k + 1] + w * (v[k] - v[k + 1]),
-                );
+                return (u[ik1] + w * (u[ik] - u[ik1]), v[ik1] + w * (v[ik] - v[ik1]));
             }
         }
         (f64::NAN, f64::NAN)
@@ -6136,6 +6336,7 @@ fn fpsrh_col_with_tc(
     thermo: &CustomThermo,
 ) -> f64 {
     let nlev = u.len();
+    let bottom_up = detect_bottom_up_geop(geop_full);
     let mut srh = 0.0_f64;
     let rg = thermo.g();
     let z_thresh = rsrhh * rg + orog;
@@ -6144,20 +6345,22 @@ fn fpsrh_col_with_tc(
     }
 
     for k in (1..nlev).rev() {
-        if !geop_full[k].is_finite() {
+        let ik = td_idx(k, nlev, bottom_up);
+        if !geop_full[ik].is_finite() {
             return f64::NAN;
         }
-        if geop_full[k] <= z_thresh {
-            if !geop_full[k - 1].is_finite() {
+        if geop_full[ik] <= z_thresh {
+            let ik_above = td_idx(k - 1, nlev, bottom_up);
+            if !geop_full[ik_above].is_finite() {
                 return f64::NAN;
             }
-            let dz = (geop_full[k - 1] - geop_full[k]) / rg;
+            let dz = (geop_full[ik_above] - geop_full[ik]) / rg;
             let (dudz, dvdz) = if dz.abs() > 0.0 {
-                ((u[k - 1] - u[k]) / dz, (v[k - 1] - v[k]) / dz)
+                ((u[ik_above] - u[ik]) / dz, (v[ik_above] - v[ik]) / dz)
             } else {
                 (0.0, 0.0)
             };
-            srh += ((v[k] - strmmv) * dudz - (u[k] - strmmu) * dvdz) * dz;
+            srh += ((v[ik] - strmmv) * dudz - (u[ik] - strmmu) * dvdz) * dz;
         } else {
             break;
         }
@@ -6605,6 +6808,7 @@ struct SrhHybridCtx<'a> {
     ps: &'a [f64],
     orog: &'a [f64],
     has_zero_top: bool,
+    reversed: bool,
     top_pressure: f64,
     prefix: &'a HybridTopPrefix,
     top_height_m: f64,
@@ -6766,6 +6970,10 @@ fn diagnose_srh_hybrid_tile(
     let mut v_buf = ColBuf::for_slice(ctx.v, nlev);
     let mut t_buf = ColBuf::for_slice(ctx.temperature, nlev);
     let mut q_buf = ColBuf::for_opt_slice(ctx.specific_humidity, nlev);
+    let mut u_rev = Vec::with_capacity(nlev);
+    let mut v_rev = Vec::with_capacity(nlev);
+    let mut t_rev = Vec::with_capacity(nlev);
+    let mut q_rev = Vec::with_capacity(nlev);
     let mut r_col = vec![ctx.thermo.rd(); nlev];
     let mut phi_h = vec![0.0_f64; nlev + 1];
     let mut phi_f = vec![0.0_f64; nlev];
@@ -6791,14 +6999,30 @@ fn diagnose_srh_hybrid_tile(
             &mut rtgr,
         )?;
         let base = j * nlev;
-        let u_col = ctx.u.read_col_into(base, nlev, &mut u_buf);
-        let v_col = ctx.v.read_col_into(base, nlev, &mut v_buf);
-        let t_col = ctx.temperature.read_col_into(base, nlev, &mut t_buf);
+        let u_col = copy_ordered_slice(
+            ctx.u.read_col_into(base, nlev, &mut u_buf),
+            ctx.reversed,
+            &mut u_rev,
+        );
+        let v_col = copy_ordered_slice(
+            ctx.v.read_col_into(base, nlev, &mut v_buf),
+            ctx.reversed,
+            &mut v_rev,
+        );
+        let t_col = copy_ordered_slice(
+            ctx.temperature.read_col_into(base, nlev, &mut t_buf),
+            ctx.reversed,
+            &mut t_rev,
+        );
         for k in 0..nlev {
             delp_neg[k] = presh[k] - presh[k + 1]; // exact endpos.F90:623 sign (< 0)
         }
         if let Some(q) = ctx.specific_humidity {
-            let q_col = q.read_col_into(base, nlev, &mut q_buf);
+            let q_col = copy_ordered_slice(
+                q.read_col_into(base, nlev, &mut q_buf),
+                ctx.reversed,
+                &mut q_rev,
+            );
             for k in 0..nlev {
                 r_col[k] = gprcp_point_with(q_col[k], *ctx.thermo).0;
             }
@@ -6891,8 +7115,24 @@ fn diagnose_srh_hybrid_impl(
         }
     }
 
+    let core = prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if core.reversed {
+        (
+            ak.iter().copied().rev().collect(),
+            bk.iter().copied().rev().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (ak_eff, bk_eff): (&[f64], &[f64]) = if core.reversed {
+        (&ak_rev_buf, &bk_rev_buf)
+    } else {
+        (ak, bk)
+    };
+
     let top_pressure = thermo.top_pressure();
-    let (vdelb, vc, has_zero_top, prefix) = prepare_gphpre_batch(ak, bk, ps, true, top_pressure)?;
+    let (vdelb, vc, has_zero_top, prefix) =
+        prepare_gphpre_batch(ak_eff, bk_eff, ps, true, top_pressure)?;
 
     let mut srh = FloatVecOut::zeroed(ncol, is_f32);
     let mut storm_u = FloatVecOut::zeroed(ncol, is_f32);
@@ -6904,13 +7144,14 @@ fn diagnose_srh_hybrid_impl(
         temperature,
         specific_humidity,
         nlev,
-        ak,
-        bk,
+        ak: ak_eff,
+        bk: bk_eff,
         vdelb: &vdelb,
         vc: &vc,
         ps,
         orog,
         has_zero_top,
+        reversed: core.reversed,
         top_pressure,
         prefix: &prefix,
         top_height_m,
@@ -7201,16 +7442,15 @@ fn diagnose_srh_geopotential_impl(
 // ===========================================================================
 
 /// Precompute full-level `(af, bf)` such that `presf[k] = af[k] + bf[k] * ps` matches
-/// `gphpre_presf_col` (`presh[nlev] = ps`, `presf[k] = 0.5 * (presh[k] + presh[k + 1])`)
-/// without allocating per-tile `presh`/`presf` buffers, validate all surface pressures and
-/// affine level positivity in `O(ncol + nlev)`, and return `(af, bf, n_pure_p)`.
+/// `gphpre_presf_col`, validate all surface pressures, hybrid coefficients, and strict
+/// monotonicity across `[ps_min, ps_max]`, and return `(af, bf, n_pure_p, reversed)`.
 fn prepare_hybrid_full_pressures(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
     nlev: usize,
     caller: &str,
-) -> Result<(Vec<f64>, Vec<f64>, usize)> {
+) -> Result<(Vec<f64>, Vec<f64>, usize, bool)> {
     let ab_nlev = validate_hybrid_ab(ak, bk, 1)?;
     if ab_nlev != nlev {
         return Err(FullposError::dim_mismatch(
@@ -7218,32 +7458,15 @@ fn prepare_hybrid_full_pressures(
             ak.len().to_string(),
         ));
     }
-    let mut ps_min = f64::INFINITY;
-    let mut ps_max = f64::NEG_INFINITY;
-    for &p_s in ps {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "{caller}: surface pressure must be positive and finite, got {p_s}"
-            )));
-        }
-        if p_s < ps_min {
-            ps_min = p_s;
-        }
-        if p_s > ps_max {
-            ps_max = p_s;
-        }
-    }
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
+    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
 
     let mut af = vec![0.0_f64; nlev];
     let mut bf = vec![0.0_f64; nlev];
     for k in 0..nlev {
-        let (a_bot, b_bot) = if k + 1 == nlev {
-            (0.0, 1.0)
-        } else {
-            (ak[k + 1], bk[k + 1])
-        };
-        af[k] = 0.5 * (ak[k] + a_bot);
-        bf[k] = 0.5 * (bk[k] + b_bot);
+        af[k] = 0.5 * (ak[k] + ak[k + 1]);
+        bf[k] = 0.5 * (bk[k] + bk[k + 1]);
         // Affine function `af[k] + bf[k] * ps` attains its extrema at `ps_min` / `ps_max`.
         let p_lo = af[k] + bf[k] * ps_min;
         let p_hi = af[k] + bf[k] * ps_max;
@@ -7253,8 +7476,12 @@ fn prepare_hybrid_full_pressures(
             )));
         }
     }
-    let n_pure_p = bf.iter().take_while(|&&b| b == 0.0).count();
-    Ok((af, bf, n_pure_p))
+    let n_pure_p = if reversed {
+        0
+    } else {
+        bf.iter().take_while(|&&b| b == 0.0).count()
+    };
+    Ok((af, bf, n_pure_p, reversed))
 }
 
 // ===========================================================================
@@ -7553,7 +7780,7 @@ fn cap_saturation_humidity_unified_impl(
         ),
         PressureCoordMode::Pres2D(_) => (Vec::new(), Vec::new(), 0, Vec::new()),
         PressureCoordMode::Hybrid { ak, bk, ps } => {
-            let (af, bf, n_pure_p) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
+            let (af, bf, n_pure_p, _) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
             let inv_p_top = af[..n_pure_p].iter().map(|&p| 1.0 / p).collect();
             (af, bf, n_pure_p, inv_p_top)
         }
@@ -8008,7 +8235,7 @@ fn gpept_unified_impl(
         }
         PressureCoordMode::Pres2D(_) => (Vec::new(), Vec::new(), 0, Vec::new(), Vec::new()),
         PressureCoordMode::Hybrid { ak, bk, ps } => {
-            let (af, bf, n_pure_p) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
+            let (af, bf, n_pure_p, _) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
             let inv_p_top = af[..n_pure_p].iter().map(|&p| 1.0 / p).collect();
             let exner_inv_top = if theta.is_none() {
                 af[..n_pure_p]
@@ -8413,7 +8640,7 @@ fn gpiet_unified_impl(
         ),
         PressureCoordMode::Pres2D(_) => (Vec::new(), Vec::new(), 0, Vec::new()),
         PressureCoordMode::Hybrid { ak, bk, ps } => {
-            let (af, bf, n_pure_p) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
+            let (af, bf, n_pure_p, _) = prepare_hybrid_full_pressures(ak, bk, ps, nlev, caller)?;
             let exner_inv_top = af[..n_pure_p]
                 .iter()
                 .map(|&p| (p / RATM).powf(-rkappa))
@@ -9125,7 +9352,7 @@ mod tier1_parity_tests {
             } else {
                 let u = ((k - 55) as f64) / ((nlev - 55) as f64);
                 bk[k] = u * u * (3.0 - 2.0 * u);
-                ak[k] = 18_001.0 * (1.0 - u).powi(2) * (1.0 + 1.5 * u);
+                ak[k] = 18_001.0 * (1.0 - u).powi(2) * (1.0 + 2.0 * u);
             }
             let _ = s;
         }
