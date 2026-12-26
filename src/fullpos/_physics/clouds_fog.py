@@ -365,6 +365,7 @@ class _CfStreamAccAdapter:
     def __init__(self, rs_acc: Any, spatial_shape: tuple[int, ...]) -> None:
         self._rs = rs_acc
         self._spatial_shape = spatial_shape
+        self._last_ph: np.ndarray | None = None
 
     @property
     def nlev(self) -> int:
@@ -382,6 +383,8 @@ class _CfStreamAccAdapter:
         return self._rs.estimate_memory_bytes(int(chunk_levels))
 
     def reset(self) -> None:
+        if self._last_ph is not None:
+            self._last_ph.fill(np.nan)
         self._rs.reset()
 
     def finalize(self, consume: bool = False) -> dict[str, np.ndarray]:
@@ -952,7 +955,9 @@ def diagnose_sea_fog(
             cloud_fog_constants=resolved_cf,
             dtype=work_dtype.name,
         )
-        return _CfStreamAccAdapter(rs_acc, blk_spatial)
+        adapter = _CfStreamAccAdapter(rs_acc, blk_spatial)
+        adapter._last_ph = np.full(blk_ncol, np.nan, dtype=np.float64)
+        return adapter
 
     def _feed_chunk(
         acc: _CfStreamAccAdapter,
@@ -997,7 +1002,26 @@ def diagnose_sea_fog(
                     k_slice=ph_slc,
                 )
                 ph_2d = _chunk_to_2d(ph_blk, v_axis, work_dtype)
-            dp_2d = np.maximum(ph_2d[1:] - ph_2d[:-1], work_dtype.type(0.0))
+            if acc._last_ph is not None:
+                ph_f64 = np.asarray(ph_2d, dtype=np.float64)
+                prev_ph = acc._last_ph.copy()
+                if np.all(np.isfinite(ph_f64)):
+                    if np.any(ph_f64[1:] < ph_f64[:-1]) or np.any(ph_f64[-1] > prev_ph):
+                        raise ValueError(
+                            "diagnose_sea_fog: expected top-down vertical ordering for p_half"
+                        )
+                    acc._last_ph = ph_f64[0].copy()
+                else:
+                    for lk in range(ph_f64.shape[0] - 1, -1, -1):
+                        row = ph_f64[lk]
+                        fin = np.isfinite(row)
+                        if np.any(fin & np.isfinite(prev_ph) & (row > prev_ph)):
+                            raise ValueError(
+                                "diagnose_sea_fog: expected top-down vertical ordering for p_half"
+                            )
+                        prev_ph[fin] = row[fin]
+                    acc._last_ph = prev_ph
+            dp_2d = ph_2d[1:] - ph_2d[:-1]
         return bool(acc._rs.feed_chunk(t_2d, *ex_2d, k_start, k_stop, dp=dp_2d))
 
     res = run_column_streamed(

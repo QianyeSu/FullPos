@@ -2,6 +2,7 @@
 
 use fullpos_core::constants::{RCPD, RD, RG, RTT};
 use fullpos_core::thermo_constants::ThermodynamicConstants;
+use fullpos_core::FullposError;
 
 use super::cape_plume::{
     diagnose_cape_cin_batch, diagnose_cape_cin_batch_with_constants,
@@ -2214,4 +2215,313 @@ fn cubasen_and_cape_cin_cutoff_constants_validation_and_sensitivity() {
     )
     .unwrap();
     assert_ne!(edmf_cfl.mflx, edmf_base.mflx);
+}
+
+#[test]
+fn convection_updraft_bounds_nradfr_zero_thickness_and_top_down_guards() {
+    let nlev = 5;
+    let ncol = 1;
+    let ph = [10_000.0, 30_000.0, 55_000.0, 80_000.0, 95_000.0, 100_000.0];
+    let p = [20_000.0, 42_500.0, 67_500.0, 87_500.0, 97_500.0];
+    let gh = [
+        15_000.0 * RG,
+        9_000.0 * RG,
+        5_000.0 * RG,
+        2_000.0 * RG,
+        500.0 * RG,
+        0.0,
+    ];
+    let g = [
+        12_000.0 * RG,
+        7_000.0 * RG,
+        3_500.0 * RG,
+        1_250.0 * RG,
+        250.0 * RG,
+    ];
+    let t_en = [225.0, 250.0, 270.0, 285.0, 295.0];
+    let q_en = [2.0e-4, 1.5e-3, 6.0e-3, 1.2e-2, 1.8e-2];
+    let q_sen = [4.0e-4, 3.0e-3, 9.0e-3, 1.5e-2, 2.0e-2];
+    let t_u = [230.0, 255.0, 274.0, 288.0, 296.0];
+    let q_u = [5.0e-4, 3.0e-3, 9.0e-3, 1.5e-2, 1.9e-2];
+    let l_u = [0.0, 0.0, 1.0e-3, 1.5e-3, 0.0];
+    let klab = [0_u8, 2, 2, 2, 1];
+    let z = [0.0; 5];
+
+    // 1. Out-of-range kcbot and ldcum && kcbot == NO_LEVEL_U32 rejected cleanly without panic
+    for bad_kcbot in [nlev as u32, NO_LEVEL_U32] {
+        assert!(matches!(
+            diagnose_convective_ascent_batch(
+                &t_en,
+                &q_en,
+                &t_en,
+                &q_en,
+                &q_sen,
+                &z,
+                &g,
+                &gh,
+                &p,
+                &ph,
+                &[-0.1; 5],
+                &t_u,
+                &q_u,
+                &l_u,
+                &klab,
+                &[2.0],
+                &[0.1],
+                &[true],
+                &[1],
+                &[bad_kcbot],
+                &[4],
+                900.0,
+                false,
+                false,
+                None,
+                nlev,
+                ncol,
+                None,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+    }
+
+    // 2. Zero-thickness layer (geom_h[k] == geom_h[k+1]) avoids 0/0 = NaN in l_u/l_rain
+    let mut gh_eq = gh;
+    gh_eq[2] = gh_eq[3];
+    let asc_eq = diagnose_convective_ascent_batch(
+        &t_en,
+        &q_en,
+        &t_en,
+        &q_en,
+        &q_sen,
+        &z,
+        &g,
+        &gh_eq,
+        &p,
+        &ph,
+        &[-0.1; 5],
+        &t_u,
+        &q_u,
+        &l_u,
+        &klab,
+        &[2.0],
+        &[0.1],
+        &[true],
+        &[1],
+        &[3],
+        &[4],
+        900.0,
+        false,
+        false,
+        None,
+        nlev,
+        ncol,
+        None,
+    )
+    .unwrap();
+    assert!(asc_eq.l_u.iter().all(|v| v.is_finite()));
+    assert!(asc_eq.l_rain.iter().all(|v| v.is_finite()));
+
+    // 3. nradfr == 0 rejected cleanly in CUCCDIA
+    assert!(matches!(
+        diagnose_convective_cloud_diag_batch(
+            &q_u,
+            &l_u,
+            &[0.1; 5],
+            &[0.0],
+            &[3],
+            &[1],
+            &[true],
+            None,
+            None,
+            None,
+            0,
+            0,
+            true,
+            true,
+            false,
+            nlev,
+            ncol,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // 4. Bottom-up ordering rejected across convection kernels
+    let mut p_inv = p;
+    p_inv.reverse();
+    let mut ph_inv = ph;
+    ph_inv.reverse();
+    let mut g_inv = g;
+    g_inv.reverse();
+    let mut gh_inv = gh;
+    gh_inv.reverse();
+
+    assert!(matches!(
+        diagnose_convective_ascent_batch(
+            &t_en,
+            &q_en,
+            &t_en,
+            &q_en,
+            &q_sen,
+            &z,
+            &g_inv,
+            &gh_inv,
+            &p_inv,
+            &ph_inv,
+            &z,
+            &t_u,
+            &q_u,
+            &l_u,
+            &klab,
+            &[2.0],
+            &[0.1],
+            &[true],
+            &[1],
+            &[3],
+            &[4],
+            900.0,
+            false,
+            false,
+            None,
+            nlev,
+            ncol,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_convective_env_init_batch(
+            &t_en, &q_en, &q_sen, None, None, &g_inv, &gh_inv, &ph_inv, nlev, ncol, None, false,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_cape_cin_batch(&p_inv, &ph_inv, &t_en, &q_en, nlev, ncol, None, false, None),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_convective_base_batch(
+            &t_en,
+            &q_en,
+            &gh_inv,
+            &ph_inv,
+            &[0.0],
+            &[0.0],
+            None,
+            &[0.1],
+            &t_en,
+            &q_en,
+            &q_sen,
+            &g_inv,
+            &[true],
+            false,
+            false,
+            None,
+            None,
+            false,
+            nlev,
+            ncol,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        diagnose_edmf_pbl_batch(
+            &t_en,
+            &q_en,
+            &z,
+            &z,
+            &p_inv,
+            &ph_inv,
+            &g_inv,
+            &gh_inv,
+            &[500.0],
+            &[0.1],
+            &[0.0],
+            &[0.0],
+            None,
+            None,
+            &[true],
+            900.0,
+            true,
+            false,
+            None,
+            nlev,
+            ncol,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        super::downdraft::diagnose_convective_lfs_batch(
+            &t_en,
+            &q_en,
+            &t_en,
+            &q_sen,
+            &g_inv,
+            &gh_inv,
+            &ph_inv,
+            &t_u,
+            &q_u,
+            &[0.1],
+            &[0.0],
+            &[3],
+            &[1],
+            &[1],
+            &[true],
+            false,
+            nlev,
+            ncol,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        super::downdraft::diagnose_convective_downdraft_batch(
+            &t_en,
+            &q_en,
+            &g_inv,
+            &gh_inv,
+            &ph_inv,
+            &t_u,
+            &q_u,
+            &z,
+            &z,
+            &z,
+            &z,
+            &[0.0],
+            &[false],
+            None,
+            None,
+            false,
+            nlev,
+            ncol,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        super::downdraft::diagnose_simplified_updraft_batch(
+            &q_en,
+            &g_inv,
+            &gh_inv,
+            &ph_inv,
+            &q_sen,
+            &[300_000.0; 6],
+            &t_u,
+            &q_u,
+            &l_u,
+            &z,
+            &z,
+            &z,
+            &klab,
+            &[false],
+            super::downdraft::SimplifiedUpdraftOptions::default(),
+            nlev,
+            ncol,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
 }

@@ -23,6 +23,7 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
+use crate::execution::{validate_top_down_field, VerticalOrder};
 use crate::meteofrance_diag::{check_finite, check_nonneg, check_pos};
 
 // ---------------------------------------------------------------------------
@@ -1136,6 +1137,7 @@ fn run_mcica_tiled<T: FullposFloat>(
                 ],
                 expected_2d,
             )?;
+            validate_top_down_field(caller, "pap", pap, nlev, ncol, VerticalOrder::Pressure)?;
         }
     }
     verify_len("pglat", pglat, ncol)?;
@@ -2050,5 +2052,32 @@ mod tests {
                 }
             }
         }
+
+        // Bottom-up pressure rejected in diagnose_mcica_clouds_batch
+        let pap_inv = [90000.0, 60000.0, 30000.0];
+        let pt1 = [280.0, 260.0, 240.0];
+        let z1 = [0.5, 0.5, 0.5];
+        assert!(matches!(
+            diagnose_mcica_clouds_batch(
+                &z1,
+                &z1,
+                &z1,
+                &z1,
+                &z1,
+                &z1,
+                &[0.0],
+                &[0.0],
+                &z1,
+                &pt1,
+                &pap_inv,
+                3,
+                1,
+                2,
+                false,
+                false,
+                None,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

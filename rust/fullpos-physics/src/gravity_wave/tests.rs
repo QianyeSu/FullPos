@@ -2,7 +2,7 @@
 //! and subgrid-scale orographic (SSO) GWD kernels.
 
 use fullpos_core::precision::PAR_WORK_THRESHOLD;
-use fullpos_core::ThermodynamicConstants;
+use fullpos_core::{FullposError, ThermodynamicConstants};
 
 use super::orographic::{
     diagnose_sso_drag_batch, diagnose_sso_drag_batch_with_constants, diagnose_sso_profile_batch,
@@ -10,7 +10,7 @@ use super::orographic::{
 };
 use super::{
     compute_gwd_levels_from_pressure, resolve_custom_gravity_wave, use_default_gravity_wave,
-    GravityWaveConfig, GravityWaveConstSource, GravityWaveConstants,
+    GravityWaveConfig, GravityWaveConstSource, GravityWaveConstants, GwdLevels,
 };
 
 fn build_synthetic_profile(
@@ -993,4 +993,123 @@ fn gwd_new_constants_validation_and_sensitivity() {
     )
     .unwrap();
     assert_ne!(sp_simp_zgam.tenu, sp_simp_def.tenu);
+}
+
+#[test]
+fn sso_zero_dp_does_not_inject_gtenlim_and_rejects_bottom_up_ordering() {
+    let p_h = [
+        1_000.0, 2_000.0, 2_000.0, 5_000.0, 10_000.0, 20_000.0, 35_000.0, 50_000.0, 65_000.0,
+        80_000.0, 90_000.0, 96_000.0, 100_000.0,
+    ];
+    let nlev = p_h.len() - 1;
+    let p: Vec<f64> = p_h.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
+    let geom: Vec<f64> = (0..nlev)
+        .map(|k| 300_000.0 - (k as f64) * (299_500.0 / ((nlev - 1) as f64)))
+        .collect();
+    let t: Vec<f64> = (0..nlev)
+        .map(|k| 220.0 + (k as f64) * (75.0 / ((nlev - 1) as f64)))
+        .collect();
+    let mut u = vec![-15.0; 5];
+    u.extend(vec![15.0; 7]);
+    let v = vec![0.0; nlev];
+    let lvl = GwdLevels {
+        nktopg: 9,
+        ngwdlim: 3,
+        ngwdtop: 0,
+        nlaunch: 8,
+        nlaunchl: [8, 8, 8],
+    };
+
+    let drag = super::orographic::diagnose_sso_drag_batch(
+        &p_h,
+        &p,
+        &geom,
+        &t,
+        &u,
+        &v,
+        &[250.0],
+        &[0.5],
+        &[0.3],
+        &[0.02],
+        Some(lvl),
+        nlev,
+        1,
+        None,
+    )
+    .unwrap();
+    assert_eq!(drag.soteu[1], 0.0);
+    assert_eq!(drag.sotev[1], 0.0);
+
+    // Inverted bottom-up ordering rejected across SSO & GWD level helper
+    let mut p_h_inv = p_h.to_vec();
+    p_h_inv.reverse();
+    let mut p_inv = p.clone();
+    p_inv.reverse();
+    let mut geom_inv = geom.clone();
+    geom_inv.reverse();
+
+    assert!(matches!(
+        compute_gwd_levels_from_pressure(&p_inv, None, None, None),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        super::orographic::diagnose_sso_setup_batch(
+            &p_h_inv,
+            &p_inv,
+            &u,
+            &v,
+            &t,
+            &geom_inv,
+            &[250.0],
+            &[0.3],
+            &[0.5],
+            None,
+            Some(lvl),
+            nlev,
+            1,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        super::orographic::diagnose_sso_profile_batch(
+            &p_h_inv,
+            &[1.0; 13],
+            &[1e-4; 13],
+            &[10.0; 13],
+            &[1.0; 13],
+            &[0.1; 13],
+            &[1.0],
+            &[0.02],
+            &[250.0],
+            &[9],
+            &[0],
+            &[9],
+            &[9],
+            &[9],
+            None,
+            nlev,
+            1,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        super::orographic::diagnose_sso_drag_batch(
+            &p_h_inv,
+            &p_inv,
+            &geom_inv,
+            &t,
+            &u,
+            &v,
+            &[250.0],
+            &[0.5],
+            &[0.3],
+            &[0.02],
+            Some(lvl),
+            nlev,
+            1,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
 }

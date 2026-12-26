@@ -19,6 +19,7 @@ use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Resu
 use rayon::prelude::*;
 
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_nlev_min};
+use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
     clamp_t_safe, foealfa, foedem, foedem_from_alpha, foeewm, foeldcpm, foeldcpm_from_alpha,
     mixed_alpha_from_span, resolve_moist_with_thermo, zew_from_alpha, CustomMoist, DefaultMoist,
@@ -1023,6 +1024,14 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
         .ok_or_else(|| FullposError::InvalidArgument("(nlev + 1) * ncol overflows usize".into()))?;
     verify_all_lens(&[("t", t), ("q", q), ("a", a), ("p", p)], n_full)?;
     verify_all_lens(&[("p_h", p_h)], n_half)?;
+    validate_top_down_fields(
+        "diagnose_supsat",
+        ncol,
+        &[
+            ("p", p, nlev, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+        ],
+    )?;
     validate_opt_slices(
         &[
             ("pcen_t", pcen_t),
@@ -1513,6 +1522,14 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
         n_full,
     )?;
     verify_all_lens(&[("p_h", p_h)], n_half)?;
+    validate_top_down_fields(
+        "diagnose_cloud_satadj",
+        ncol,
+        &[
+            ("p", p, nlev, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+        ],
+    )?;
     validate_opt_slices(
         &[
             ("cml_t", cml_t),
@@ -1851,5 +1868,40 @@ mod tests {
                 "moist static energy non-conservation: {mse_tend}"
             );
         }
+
+        // Bottom-up pressure rejected cleanly in both SUPSAT and CLOUD_SATADJ
+        let p_inv = [95_000.0_f64, 60_000.0, 20_000.0];
+        let ph_inv = [101_325.0_f64, 80_000.0, 40_000.0, 10_000.0];
+        assert!(matches!(
+            diagnose_supsat_batch(
+                &t,
+                &q,
+                &a,
+                &p_inv,
+                &ph_inv,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                nlev,
+                ncol,
+                900.0,
+                0,
+                SupersatPhasePartition::TanhMixedPhase,
+                None,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            diagnose_cloud_satadj_batch(
+                &p_inv, &ph_inv, &t, &q, &a, &ql, &qi, None, None, None, None, None, None, None,
+                None, None, None, None, None, nlev, ncol, 900.0, 0, None,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

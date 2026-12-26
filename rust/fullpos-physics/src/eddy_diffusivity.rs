@@ -20,7 +20,7 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, NO_LEVEL_U32};
-use crate::execution::adaptive_tile_plan;
+use crate::execution::{adaptive_tile_plan, validate_top_down_fields, VerticalOrder};
 use crate::surface_layer::{
     phi_h_stable_raw, phi_h_unstable_raw, phi_m_stable_raw, phi_m_unstable_raw,
     SurfaceLayerConstants, RCDHALF, RCHETA, RCHETB, REPDU2, REPUST, RKAP,
@@ -1049,6 +1049,21 @@ pub fn diagnose_eddy_diffusivity_batch_with_constants<T: FullposFloat>(
         ncol,
     )?;
     verify_len("pbl_type", pbl_type, ncol)?;
+    validate_top_down_fields(
+        "diagnose_eddy_diffusivity_batch_with_constants",
+        ncol,
+        &[
+            ("p_full", p_full, nlev, VerticalOrder::Pressure),
+            ("p_half", p_half, nlev + 1, VerticalOrder::Pressure),
+            ("geom_full", geom_full, nlev, VerticalOrder::Geopotential),
+            (
+                "geom_half",
+                geom_half,
+                nlev + 1,
+                VerticalOrder::Geopotential,
+            ),
+        ],
+    )?;
 
     let ed = eddy_constants.copied().unwrap_or_default();
     ed.validate()?;
@@ -2200,5 +2215,44 @@ mod tests {
         assert!(out_trop_nan.kh[0].is_nan());
         assert!(out_trop_nan.cfm[0].is_nan());
         assert!(out_trop_nan.cfh[0].is_nan());
+
+        // Bottom-up p/geom rejected cleanly
+        let mut p_bu = p_full_st.clone();
+        p_bu.reverse();
+        let mut ph_bu = p_half_st.clone();
+        ph_bu.reverse();
+        let mut g_bu = geom_full_st.clone();
+        g_bu.reverse();
+        let mut gh_bu = geom_half_st.clone();
+        gh_bu.reverse();
+        assert!(matches!(
+            diagnose_eddy_diffusivity_batch(
+                &u_st,
+                &v,
+                &t_st,
+                &q,
+                &p_bu,
+                &g_bu,
+                &cptgz_st,
+                None,
+                None,
+                None,
+                &ph_bu,
+                &gh_bu,
+                &z0m,
+                &kmfl,
+                &[0.01],
+                &[0.0],
+                &[0.01],
+                None,
+                &[NO_LEVEL_U32],
+                &[NO_LEVEL_U32],
+                &[NO_LEVEL_U32],
+                &[0_u8],
+                nlev,
+                ncol,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
     }
 }

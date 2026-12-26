@@ -1049,3 +1049,229 @@ fn culight_modes_1_to_5_and_pr94_constants_sensitivity_and_validation() {
         }
     }
 }
+
+#[test]
+fn lightning_and_nox_reject_bottom_up_vertical_ordering() {
+    let mut fx = build_convective_fixture(1);
+    let mut p_inv = fx.p.clone();
+    p_inv.reverse();
+    let mut ph_inv = fx.p_half.clone();
+    ph_inv.reverse();
+    let mut gh_inv = fx.geoh.clone();
+    gh_inv.reverse();
+    let mut gf_inv = fx.geof.clone();
+    gf_inv.reverse();
+
+    assert!(matches!(
+        diagnose_lightning_batch(
+            &p_inv,
+            &ph_inv,
+            &gh_inv,
+            &gf_inv,
+            &fx.t,
+            &fx.plu,
+            &fx.pmfu,
+            &fx.pfplcl,
+            &fx.pfplcn,
+            None,
+            &fx.pgaw,
+            &fx.cape,
+            &fx.ldcum,
+            &fx.ldland,
+            &fx.kcbot,
+            &fx.kctop,
+            fx.nlev,
+            fx.ncol,
+            LightningMode::Lopez2016,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    assert!(matches!(
+        diagnose_lightning_nox_batch(
+            &fx.lat_rad,
+            &ph_inv,
+            &gh_inv,
+            &gf_inv,
+            &fx.t,
+            &fx.ldland,
+            &[true],
+            &fx.kctop,
+            &[1.0],
+            &[0.5],
+            fx.nlev,
+            fx.ncol,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Streaming cross-chunk bottom-up inversion fails without mutating accumulator state
+    let nlev = fx.nlev;
+    let mut acc = StreamingLightningAccumulator::new(
+        nlev,
+        1,
+        LightningMode::Lopez2016,
+        &fx.p_half[nlev..],
+        &fx.geoh[nlev..],
+        &fx.pgaw,
+        &fx.cape,
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    let mid = nlev - 2;
+    acc.feed_chunk(
+        &fx.p[mid..],
+        &fx.t[mid..],
+        &fx.plu[mid..],
+        &fx.pmfu[mid..],
+        &fx.p_half[mid..nlev],
+        &fx.geoh[mid..nlev],
+        &fx.geof[mid..],
+        &fx.pfplcl[mid + 1..],
+        &fx.pfplcn[mid + 1..],
+        None,
+        mid,
+        nlev,
+    )
+    .unwrap();
+
+    // Introduce inversion across chunk boundary (level mid-1 has p > level mid)
+    let mut bad_p = fx.p[..mid].to_vec();
+    bad_p[mid - 1] = fx.p[mid] + 5_000.0;
+    assert!(matches!(
+        acc.feed_chunk(
+            &bad_p,
+            &fx.t[..mid],
+            &fx.plu[..mid],
+            &fx.pmfu[..mid],
+            &fx.p_half[..mid],
+            &fx.geoh[..mid],
+            &fx.geof[..mid],
+            &fx.pfplcl[1..mid + 1],
+            &fx.pfplcn[1..mid + 1],
+            None,
+            0,
+            mid,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Re-feeding valid upper chunk succeeds because expected_k_stop was not mutated
+    assert!(acc
+        .feed_chunk(
+            &fx.p[..mid],
+            &fx.t[..mid],
+            &fx.plu[..mid],
+            &fx.pmfu[..mid],
+            &fx.p_half[..mid],
+            &fx.geoh[..mid],
+            &fx.geof[..mid],
+            &fx.pfplcl[1..mid + 1],
+            &fx.pfplcn[1..mid + 1],
+            None,
+            0,
+            mid,
+        )
+        .is_ok());
+
+    // Split-chunk vs monolithic parity when chunk top boundary has non-positive pressure (p[mid] <= 0)
+    for bad_top_p in [0.0_f64, -500.0_f64] {
+        let mut p_nonpos = fx.p.clone();
+        p_nonpos[mid] = bad_top_p;
+        let mono_res = diagnose_lightning_batch(
+            &p_nonpos,
+            &fx.p_half,
+            &fx.geoh,
+            &fx.geof,
+            &fx.t,
+            &fx.plu,
+            &fx.pmfu,
+            &fx.pfplcl,
+            &fx.pfplcn,
+            None,
+            &fx.pgaw,
+            &fx.cape,
+            &fx.ldcum,
+            &fx.ldland,
+            &fx.kcbot,
+            &fx.kctop,
+            nlev,
+            1,
+            LightningMode::Lopez2016,
+            None,
+        )
+        .unwrap();
+
+        let mut split_acc = StreamingLightningAccumulator::new(
+            nlev,
+            1,
+            LightningMode::Lopez2016,
+            &fx.p_half[nlev..],
+            &fx.geoh[nlev..],
+            &fx.pgaw,
+            &fx.cape,
+            &fx.ldcum,
+            &fx.ldland,
+            &fx.kcbot,
+            &fx.kctop,
+            None,
+            None,
+        )
+        .unwrap();
+        split_acc
+            .feed_chunk(
+                &p_nonpos[mid..],
+                &fx.t[mid..],
+                &fx.plu[mid..],
+                &fx.pmfu[mid..],
+                &fx.p_half[mid..nlev],
+                &fx.geoh[mid..nlev],
+                &fx.geof[mid..],
+                &fx.pfplcl[mid + 1..],
+                &fx.pfplcn[mid + 1..],
+                None,
+                mid,
+                nlev,
+            )
+            .unwrap();
+        split_acc
+            .feed_chunk(
+                &p_nonpos[..mid],
+                &fx.t[..mid],
+                &fx.plu[..mid],
+                &fx.pmfu[..mid],
+                &fx.p_half[..mid],
+                &fx.geoh[..mid],
+                &fx.geof[..mid],
+                &fx.pfplcl[1..mid + 1],
+                &fx.pfplcn[1..mid + 1],
+                None,
+                0,
+                mid,
+            )
+            .unwrap();
+        let split_res = split_acc.finalize().unwrap();
+        assert!(mono_res.flash_total[0].is_nan());
+        assert_eq!(mono_res.flash_total.len(), split_res.flash_total.len());
+        for (a, b) in mono_res
+            .flash_total
+            .iter()
+            .zip(split_res.flash_total.iter())
+        {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (a, b) in mono_res.flash_ctg.iter().zip(split_res.flash_ctg.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    // Keep fx mutable reference clean
+    fx.p.clear();
+}

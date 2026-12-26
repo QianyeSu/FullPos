@@ -16,6 +16,7 @@ use super::{
     verify_all_lens, verify_len, verify_nlev_min, ColLevels, ConvectionConstSource,
     ConvectionConstants, LevelReader, NjktLevels, StridedLevels, NO_LEVEL_U32,
 };
+use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, foeldcp_with_tc, foelh_with_tc,
     satur_conv_with_tc, CuadjtqMode, MoistThermoSource, SaturFlag,
@@ -389,6 +390,14 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
     let n_half = (nlev + 1) * ncol;
     verify_all_lens(&[("p", p), ("t", t), ("q", q)], n_full)?;
     verify_len("p_h", p_h, n_half)?;
+    validate_top_down_fields(
+        "diagnose_cape_cin_batch_with_constants",
+        ncol,
+        &[
+            ("p", p, nlev, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+        ],
+    )?;
 
     let mut out = CapeCinBatch {
         cape_thetae: vec![T::ZERO; ncol],
@@ -1064,6 +1073,15 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
     if let Some(qa) = t_enqa {
         verify_len("t_enqa", qa, n_full)?;
     }
+    validate_top_down_fields(
+        "diagnose_convective_base_batch_with_constants",
+        ncol,
+        &[
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
+        ],
+    )?;
 
     let mut out = ConvectiveBaseBatch {
         t_u: vec![T::ZERO; n_full],
@@ -1374,6 +1392,16 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
     if let Some(q_adv) = qe {
         verify_len("qe", q_adv, n_full)?;
     }
+    validate_top_down_fields(
+        "diagnose_edmf_pbl_batch_with_constants",
+        ncol,
+        &[
+            ("p", p, nlev, VerticalOrder::Pressure),
+            ("p_h", p_h, nlev + 1, VerticalOrder::Pressure),
+            ("geom", geom, nlev, VerticalOrder::Geopotential),
+            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
+        ],
+    )?;
 
     let mut out = EdmfPblBatch {
         kpbltype: vec![0_u8; ncol],
