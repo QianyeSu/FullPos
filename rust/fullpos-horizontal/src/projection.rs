@@ -661,7 +661,7 @@ fn conformal_chi_to_phi(chi: f64, e: f64, e2: f64, precomputed_coeffs: Option<&[
     phi
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn conformal_phi(t: f64, e: f64) -> f64 {
     if !t.is_finite() {
         return -FRAC_PI_2;

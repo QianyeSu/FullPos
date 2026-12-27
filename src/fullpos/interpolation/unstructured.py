@@ -1370,8 +1370,9 @@ def _resolve_fe_connectivity_kwargs(
             )
             jj, ii = np.nonzero(cell_ok)
             if jj.size == 0:
+                region = "on-disk" if grid.projection == "space_view" else "on-domain"
                 raise ValueError(
-                    f"{grid.projection} source grid has no on-domain 2x2 quad cells for finite-element interpolation"
+                    f"{grid.projection} source grid has no {region} 2x2 quad cells for finite-element interpolation"
                 )
             v00 = jj * int(grid.nx) + ii
             raw_quads = np.column_stack(

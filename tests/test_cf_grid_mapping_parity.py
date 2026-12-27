@@ -23,7 +23,7 @@ def _wrap_dlon(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     return ((a - b + 180.0) % 360.0) - 180.0
 
 
-def _assert_cf_roundtrip(grid: ProjectedGrid, *, x_scale: float = 1.0) -> None:
+def _assert_cf_roundtrip(grid: ProjectedGrid, *, x_scale: float = 1.0) -> tuple[float, float]:
     pyproj = pytest.importorskip("pyproj")
     cf = grid.to_cf_grid_mapping()
     crs = pyproj.CRS.from_cf(cf)
@@ -32,13 +32,17 @@ def _assert_cf_roundtrip(grid: ProjectedGrid, *, x_scale: float = 1.0) -> None:
     lons_p, lats_p = tf.transform(xs, ys)
     mask = grid.earth_disk_mask()
     assert bool(mask.any())
+    dlat = np.abs(lats_p[mask] - grid.lat_values()[mask])
+    dlon = np.abs(_wrap_dlon(lons_p[mask], grid.lon_values()[mask]))
     np.testing.assert_allclose(lats_p[mask], grid.lat_values()[mask], atol=1.0e-11)
-    np.testing.assert_allclose(_wrap_dlon(lons_p[mask], grid.lon_values()[mask]), 0.0, atol=1.0e-11)
+    np.testing.assert_allclose(dlon, 0.0, atol=1.0e-11)
+    return float(dlat.max()), float(dlon.max())
 
 
 def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
     wgs_a = 6_378_137.0
     wgs_b = 6_356_752.314_245_179
+    errs: list[float] = []
 
     # 1. Rotated lat-lon (including non-zero angle_of_rotation)
     for angle in (0.0, 25.0, -17.5):
@@ -54,7 +58,7 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             rlon_start=-4.0,
         )
         assert rot.to_cf_grid_mapping()["north_pole_grid_longitude"] == pytest.approx(angle)
-        _assert_cf_roundtrip(rot)
+        errs.extend(_assert_cf_roundtrip(rot))
 
     # 2. Lambert Conformal & Lambert LAM (both secant and tangent with lat0 != lat1)
     for fn in (lambert_conformal_grid, lambert_lam_grid):
@@ -76,7 +80,7 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             assert "semi_major_axis" not in cf and "semi_minor_axis" not in cf
             if lat1 == lat2:
                 assert cf["standard_parallel"] == (lat1, lat1)
-            _assert_cf_roundtrip(lcc)
+            errs.extend(_assert_cf_roundtrip(lcc))
 
     # 3. Albers Equal-Area Conic (tangent & secant, spherical & ellipsoidal)
     for lat1, lat2, lat0 in ((29.5, 45.5, 37.5), (45.0, 45.0, 40.0)):
@@ -84,7 +88,7 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             nx=4, ny=4, dx=20_000.0, lat1=lat1, lat2=lat2, lat0=lat0, lon0=-96.0
         )
         assert aea_sph.to_cf_grid_mapping()["standard_parallel"] == (lat1, lat2)
-        _assert_cf_roundtrip(aea_sph)
+        errs.extend(_assert_cf_roundtrip(aea_sph))
 
         aea_ell = albers_grid(
             nx=4,
@@ -97,7 +101,7 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             semi_major_axis=wgs_a,
             semi_minor_axis=wgs_b,
         )
-        _assert_cf_roundtrip(aea_ell)
+        errs.extend(_assert_cf_roundtrip(aea_ell))
 
     # 4. Mercator (lat0 == 0 and lat0 != 0 false_northing)
     for lat0 in (0.0, 15.0, -20.0):
@@ -111,7 +115,7 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             assert cf["false_northing"] == 0.0
         else:
             assert cf["false_northing"] != 0.0
-        _assert_cf_roundtrip(merc)
+        errs.extend(_assert_cf_roundtrip(merc))
 
     # 5. Polar Stereographic across all hemisphere / lat_ts sign combinations
     for npole, lat_ts in ((True, 60.0), (True, 0.0), (True, -60.0), (False, -60.0), (False, 0.0), (False, 60.0)):
@@ -135,7 +139,7 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             assert "standard_parallel" not in cf
         else:
             assert "standard_parallel" in cf
-        _assert_cf_roundtrip(ps)
+        errs.extend(_assert_cf_roundtrip(ps))
 
     # 6. LAEA & Transverse Mercator (spherical & ellipsoidal)
     for g in (
@@ -161,7 +165,7 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             semi_minor_axis=wgs_b,
         ),
     ):
-        _assert_cf_roundtrip(g)
+        errs.extend(_assert_cf_roundtrip(g))
 
     # 7. Space View (equatorial geostationary roundtrips; tilted sat_lat != 0 raises ValueError)
     for sweep in ("y", "x"):
@@ -175,7 +179,9 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             semi_major_axis=wgs_a,
             semi_minor_axis=wgs_b,
         )
-        _assert_cf_roundtrip(sv, x_scale=sv.altitude)
+        errs.extend(_assert_cf_roundtrip(sv, x_scale=sv.altitude))
+
+    np.testing.assert_allclose(errs, 0.0, atol=1.0e-11)
 
     sv_tilted = space_view_grid(nx=5, ny=5, dx=0.02, sat_lon=0.0, sat_lat=15.0)
     with pytest.raises(ValueError, match="geostationary"):
