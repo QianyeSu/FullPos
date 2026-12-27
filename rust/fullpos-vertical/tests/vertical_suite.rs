@@ -3761,3 +3761,126 @@ fn issue_440_reversed_hybrid_nan_and_descending_diagnostics() {
     .unwrap();
     assert_close(srh_hyb_r.srh[0], srh_hyb_a.srh[0], 1e-11, "srh_hybrid rev");
 }
+
+#[test]
+fn apache_per_column_nan_targets_propagate_and_reject_bad() {
+    let nlev = 3usize;
+    let ncol = 2usize;
+    let nout = 2usize;
+    let ak = [0.0, 20_000.0, 50_000.0, 0.0];
+    let bk = [0.0, 0.0, 0.0, 1.0];
+    let ps1 = [100_000.0, 99_000.0];
+    let ps2 = [95_000.0, 96_000.0];
+    let poro1 = [0.0, 1000.0];
+    let poro2 = [2500.0, 3000.0];
+    let t = [220.0_f64, 250.0, 280.0, 222.0, 252.0, 282.0];
+    let u = [10.0_f64, 8.0, 6.0, 12.0, 9.0, 7.0];
+    let v = [1.0_f64, 2.0, 3.0, -1.0, 0.0, 1.0];
+    let q = [1e-4_f64, 2e-3, 8e-3, 1e-4, 3e-3, 9e-3];
+    let targets = [f64::NAN, 85_000.0, 50_000.0, f64::NAN];
+    let ref_targets = [50_000.0, 85_000.0, 50_000.0, 85_000.0];
+
+    for enable_lescale in [false, true] {
+        let cfg = ApacheConfig {
+            enable_lescale,
+            ..ApacheConfig::default()
+        };
+        let out = apache_remap_927(
+            ncol,
+            nlev,
+            nout,
+            &t,
+            Some(&u),
+            Some(&v),
+            Some(&q),
+            &[],
+            &ak,
+            &bk,
+            &ps1,
+            ApacheTarget::PerColumn(&targets),
+            Some(&ps2),
+            Some(&poro1),
+            Some(&poro2),
+            None,
+            None,
+            cfg,
+        )
+        .unwrap();
+        let ref_out = apache_remap_927(
+            ncol,
+            nlev,
+            nout,
+            &t,
+            Some(&u),
+            Some(&v),
+            Some(&q),
+            &[],
+            &ak,
+            &bk,
+            &ps1,
+            ApacheTarget::PerColumn(&ref_targets),
+            Some(&ps2),
+            Some(&poro1),
+            Some(&poro2),
+            None,
+            None,
+            cfg,
+        )
+        .unwrap();
+        assert!(out.temperature[0].is_nan());
+        assert!(out.temperature[3].is_nan());
+        assert!(out.u.as_ref().unwrap()[0].is_nan());
+        assert!(out.v.as_ref().unwrap()[3].is_nan());
+        assert!(out.q.as_ref().unwrap()[0].is_nan());
+        assert_close(
+            out.temperature[1],
+            ref_out.temperature[1],
+            1e-12,
+            "apache col0 lev1",
+        );
+        assert_close(
+            out.temperature[2],
+            ref_out.temperature[2],
+            1e-12,
+            "apache col1 lev0",
+        );
+        assert_close(
+            out.u.as_ref().unwrap()[1],
+            ref_out.u.as_ref().unwrap()[1],
+            1e-12,
+            "apache u col0 lev1",
+        );
+        assert_close(
+            out.q.as_ref().unwrap()[2],
+            ref_out.q.as_ref().unwrap()[2],
+            1e-12,
+            "apache q col1 lev0",
+        );
+    }
+
+    for bad in [0.0, -5.0, f64::INFINITY, f64::NEG_INFINITY] {
+        let bad_t = [bad, 50_000.0, 50_000.0, 50_000.0];
+        let err = apache_remap_927(
+            ncol,
+            nlev,
+            nout,
+            &t,
+            None,
+            None,
+            None,
+            &[],
+            &ak,
+            &bk,
+            &ps1,
+            ApacheTarget::PerColumn(&bad_t),
+            None,
+            None,
+            None,
+            None,
+            None,
+            ApacheConfig::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("target pressure"));
+    }
+}

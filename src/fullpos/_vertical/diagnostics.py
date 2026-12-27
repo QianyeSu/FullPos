@@ -262,6 +262,30 @@ def diagnose_potential_vorticity(
         temperature, hybrid_dim, hybrid_coefficients=hybrid_coefficients
     )
     surface_pressure = _broadcast_surface_vector(surface_pressure, temperature, hybrid_dim=hybrid_dim, name="surface_pressure")
+    out_template = temperature
+    ps_probe = (
+        None
+        if is_streaming_dataarray(surface_pressure)
+        else np.asarray(surface_pressure.values, dtype=np.float64)
+    )
+    is_rev = hybrid_levels_reversed(ak, bk, ps_probe)
+    if is_rev:
+        rev_sel = {hybrid_dim: slice(None, None, -1)}
+        ak = ak[::-1].copy()
+        bk = bk[::-1].copy()
+        u = u.isel(rev_sel)
+        v = v.isel(rev_sel)
+        temperature = temperature.isel(rev_sel)
+        if relative_vorticity is not None:
+            relative_vorticity = relative_vorticity.isel(rev_sel)
+        if temperature_meridional_gradient is not None:
+            temperature_meridional_gradient = temperature_meridional_gradient.isel(rev_sel)
+        if temperature_zonal_gradient is not None:
+            temperature_zonal_gradient = temperature_zonal_gradient.isel(rev_sel)
+        if kappa is not None:
+            kappa = kappa.isel(rev_sel)
+        if specific_humidity is not None:
+            specific_humidity = specific_humidity.isel(rev_sel)
     if coriolis is None:
         assert grid is not None and horizontal_dims is not None
         coriolis = _auto_coriolis(temperature, grid=grid, horizontal_dims=horizontal_dims, hybrid_dim=hybrid_dim)
@@ -460,8 +484,15 @@ def diagnose_potential_vorticity(
                 theta_values[target] = theta_unflat
 
     assert pv_values is not None and theta_values is not None
+    if is_rev:
+        rev_slices = tuple(
+            slice(None, None, -1) if dim == hybrid_dim else slice(None)
+            for dim in out_template.dims
+        )
+        pv_values = np.ascontiguousarray(pv_values[rev_slices])
+        theta_values = np.ascontiguousarray(theta_values[rev_slices])
     pv = _wrap_diagnostic_output(
-        temperature,
+        out_template,
         pv_values,
         name="potential_vorticity",
         attrs_name="potential_vorticity",
@@ -469,7 +500,7 @@ def diagnose_potential_vorticity(
         constants=tc,
     )
     theta = _wrap_diagnostic_output(
-        temperature,
+        out_template,
         theta_values,
         name="potential_temperature",
         attrs_name="potential_temperature",

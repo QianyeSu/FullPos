@@ -282,6 +282,115 @@ pub(crate) fn step_hydrostatic_phi_with_last_t(
     }
 }
 
+/// Per-column streaming state that reproduces the monolithic `skipna` hydrostatic `NaN`-gap
+/// fallback of `column_integral` (`step_hydrostatic_phi_nan_fallback`) across vertical chunks.
+///
+/// The monolithic path fills a missing layer temperature by interpolating linearly in
+/// `ln(p_mid)` between the nearest finite layers above and below (or copies the single finite
+/// neighbour when only one side exists). Streaming sweeps bottom-up, so the finite layer above
+/// a gap is unknown until it arrives; gap contributions are therefore accumulated as sums over
+/// the pending layers and settled when the next finite layer is reached.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HydroGapState {
+    /// Last finite layer temperature below the pending gap (`NaN` when none yet).
+    t_below: f64,
+    /// Arithmetic mid-layer pressure of the layer that supplied `t_below`.
+    p_below: f64,
+    /// `ln(p_below)`, computed lazily when a gap opens.
+    lnp_ref: f64,
+    /// `sum(r_moist * lnpr)` over pending layers with finite `ln(p_mid)`.
+    s_interp: f64,
+    /// `sum(r_moist * lnpr * (ln(p_mid) - lnp_ref))` over the same layers.
+    s_slope: f64,
+    /// `sum(r_moist * lnpr)` over pending layers with non-finite `ln(p_mid)`.
+    s_mid: f64,
+    /// Whether at least one `NaN` layer is awaiting a finite layer above.
+    pending: bool,
+}
+
+impl HydroGapState {
+    pub(crate) const EMPTY: Self = Self {
+        t_below: f64::NAN,
+        p_below: f64::NAN,
+        lnp_ref: f64::NAN,
+        s_interp: 0.0,
+        s_slope: 0.0,
+        s_mid: 0.0,
+        pending: false,
+    };
+
+    /// Geopotential increment owed by the pending gap once the finite layer above is known.
+    #[cold]
+    #[inline(never)]
+    fn settle(&mut self, t_above: f64, p_mid_above: f64) -> f64 {
+        let total = self.s_interp + self.s_mid;
+        let out = if self.t_below.is_finite() {
+            let t_below = self.t_below;
+            let lna = p_mid_above.ln();
+            let lnb = self.lnp_ref;
+            if lna.is_finite() && lnb.is_finite() && lnb != lna {
+                t_below * self.s_interp
+                    + ((t_above - t_below) / (lna - lnb)) * self.s_slope
+                    + 0.5 * (t_above + t_below) * self.s_mid
+            } else {
+                0.5 * (t_above + t_below) * total
+            }
+        } else {
+            t_above * total
+        };
+        self.s_interp = 0.0;
+        self.s_slope = 0.0;
+        self.s_mid = 0.0;
+        self.pending = false;
+        out
+    }
+}
+
+/// Advance the hydrostatic geopotential by one layer, reproducing the monolithic `skipna`
+/// `NaN`-gap fallback via [`HydroGapState`]. Returns the full-level geopotential (`NaN` for a
+/// missing temperature).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_hydrostatic_phi_gap_aware(
+    tk: f64,
+    r_moist: f64,
+    lnpr: f64,
+    alph: f64,
+    p_mid: f64,
+    skipna: bool,
+    phi_b: &mut f64,
+    gap: &mut HydroGapState,
+) -> f64 {
+    if !tk.is_finite() {
+        if !skipna {
+            *phi_b = f64::NAN;
+            return f64::NAN;
+        }
+        if !gap.pending && gap.t_below.is_finite() {
+            gap.lnp_ref = gap.p_below.ln();
+        }
+        gap.pending = true;
+        let c = r_moist * lnpr;
+        let lnk = p_mid.ln();
+        if lnk.is_finite() {
+            gap.s_interp += c;
+            gap.s_slope += c * (lnk - gap.lnp_ref);
+        } else {
+            gap.s_mid += c;
+        }
+        return f64::NAN;
+    }
+    if gap.pending {
+        *phi_b += gap.settle(tk, p_mid);
+    }
+    gap.t_below = tk;
+    gap.p_below = p_mid;
+    let rt = r_moist * tk;
+    let pk = *phi_b + alph * rt;
+    *phi_b += rt * lnpr;
+    pk
+}
+
 /// Single-pass cache-tiled streaming accumulator for the 17 column energy/moisture moments.
 #[derive(Debug, Clone)]
 pub struct StreamingBudgetAccumulator {

@@ -1432,8 +1432,9 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                     targets.len().to_string(),
                 ));
             }
+            // Per-column targets may carry `NaN` (propagated to `NaN` outputs).
             for &p in targets {
-                if !p.is_finite() || p <= 0.0 {
+                if p.is_infinite() || p <= 0.0 {
                     return Err(FullposError::InvalidArgument(format!(
                         "apache: target pressure must be positive and finite, got {p}"
                     )));
