@@ -159,7 +159,9 @@ _CE_AK8 = np.array([0.0, 1500.0, 4000.0, 9000.0, 12000.0, 10000.0, 6000.0, 2500.
 _CE_BK8 = np.array([0.0, 0.01, 0.05, 0.12, 0.25, 0.42, 0.65, 0.85, 1.0])
 
 
-def _column_energy_pair(t_arr: np.ndarray, q_arr: np.ndarray, ak: np.ndarray, bk: np.ndarray, chunk: int) -> None:
+def _column_energy_pair(
+    t_arr: np.ndarray, q_arr: np.ndarray, ak: np.ndarray, bk: np.ndarray, chunk: int
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     ncol = t_arr.shape[1]
     t = xr.DataArray(t_arr, dims=("hybrid", "col"))
     q = xr.DataArray(q_arr, dims=("hybrid", "col"))
@@ -167,10 +169,7 @@ def _column_energy_pair(t_arr: np.ndarray, q_arr: np.ndarray, ak: np.ndarray, bk
     kw = {"hybrid_coefficients": (ak, bk), "surface_pressure": ps, "skipna": True}
     mono = fp.diagnose_column_energy(t, q, auto_stream=False, **kw)
     stream = fp.diagnose_column_energy(t, q, auto_stream=True, chunks={"hybrid": chunk}, **kw)
-    mf, sf = _fields(mono), _fields(stream)
-    assert mf.keys() == sf.keys()
-    for name in mf:
-        np.testing.assert_allclose(sf[name], mf[name], rtol=RTOL, atol=ATOL, equal_nan=True, err_msg=name)
+    return _fields(mono), _fields(stream)
 
 
 @pytest.mark.parametrize(
@@ -187,7 +186,10 @@ def _column_energy_pair(t_arr: np.ndarray, q_arr: np.ndarray, ak: np.ndarray, bk
 def test_column_energy_skipna_streaming_matches_monolithic_four_levels(t_col: list[float], chunk: int) -> None:
     t_arr = np.array(t_col, dtype=np.float64).reshape(4, 1)
     q_arr = np.full((4, 1), 4e-3)
-    _column_energy_pair(t_arr, q_arr, _CE_AK, _CE_BK, chunk)
+    mf, sf = _column_energy_pair(t_arr, q_arr, _CE_AK, _CE_BK, chunk)
+    assert mf.keys() == sf.keys()
+    for name in mf:
+        np.testing.assert_allclose(sf[name], mf[name], rtol=RTOL, atol=ATOL, equal_nan=True, err_msg=name)
 
 
 @pytest.mark.parametrize("chunk", [1, 2, 3, 5])
@@ -201,7 +203,10 @@ def test_column_energy_skipna_streaming_matches_monolithic_random_gaps(chunk: in
     t_arr[0, 1::6] = np.nan  # top-level gaps
     t_arr[:, 3] = np.nan  # fully missing column
     q_arr[rng.random((nlev, ncol)) < 0.1] = np.nan
-    _column_energy_pair(t_arr, q_arr, _CE_AK8, _CE_BK8, chunk)
+    mf, sf = _column_energy_pair(t_arr, q_arr, _CE_AK8, _CE_BK8, chunk)
+    assert mf.keys() == sf.keys()
+    for name in mf:
+        np.testing.assert_allclose(sf[name], mf[name], rtol=RTOL, atol=ATOL, equal_nan=True, err_msg=name)
 
 
 @pytest.mark.parametrize("reversed_hybrid", [False, True])
