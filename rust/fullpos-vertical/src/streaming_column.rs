@@ -17,7 +17,7 @@ use crate::stream_state::{
     MergeableAccumulator, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::streaming_budget::{
-    hydro_states_match, slices_match_f64, step_hydrostatic_phi_with_last_t, LevelMask,
+    hydro_states_match, slices_match_f64, step_hydrostatic_phi_gap_aware, HydroGapState, LevelMask,
 };
 
 /// Diagnostic mode for [`StreamingColumnIntegralAccumulator`].
@@ -228,7 +228,7 @@ pub struct StreamingColumnIntegralAccumulator {
     input_itemsize: usize,
     levels_accumulated: usize,
     level_mask: LevelMask,
-    last_t: Vec<f64>,
+    last_t: Vec<HydroGapState>,
     acc0: Vec<f64>,
     acc1: Vec<f64>,
     acc2: Vec<f64>,
@@ -516,7 +516,7 @@ impl StreamingColumnIntegralAccumulator {
             levels_accumulated: 0,
             level_mask: LevelMask::new(nlev),
             last_t: if need_last_t {
-                vec![f64::NAN; ncol]
+                vec![HydroGapState::EMPTY; ncol]
             } else {
                 Vec::new()
             },
@@ -1636,8 +1636,9 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
             + self.nan1.len()
             + self.nan2.len()
             + self.col_flags.len()) as u64;
-        state_bytes +=
-            self.level_mask.memory_bytes() + (self.last_t.len() as u64).saturating_mul(8);
+        state_bytes += self.level_mask.memory_bytes()
+            + (self.last_t.len() as u64)
+                .saturating_mul(std::mem::size_of::<HydroGapState>() as u64);
         state_bytes += self.p_top.memory_bytes() + self.p_bottom.memory_bytes();
         if let Some(ref ps) = self.ps_optional {
             state_bytes += (ps.len() as u64) * 8;
@@ -1734,7 +1735,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         reset_vec_with(&mut self.nan2, len2, 0);
         reset_vec_with(&mut self.col_flags, self.ncol, init_flag);
         if matches!(self.mode, StreamingColumnIntegralMode::ColumnEnergy { .. }) {
-            reset_vec_with(&mut self.last_t, self.ncol, f64::NAN);
+            reset_vec_with(&mut self.last_t, self.ncol, HydroGapState::EMPTY);
         }
         self.level_mask.reset();
         self.levels_accumulated = 0;
@@ -2149,7 +2150,7 @@ struct ColumnTile<'a> {
     nan2: Option<&'a mut [u8]>,
     col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
-    last_t: Option<&'a mut [f64]>,
+    last_t: Option<&'a mut [HydroGapState]>,
 }
 
 struct SeamScalarTile<'a> {
@@ -2185,7 +2186,7 @@ fn collect_tiles_1d<'a>(
     nan2: Option<&'a mut [u8]>,
     col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
-    last_t: Option<&'a mut [f64]>,
+    last_t: Option<&'a mut [HydroGapState]>,
     tile_w: usize,
 ) -> Vec<(usize, ColumnTile<'a>)> {
     let mut out = Vec::with_capacity(acc0.len().div_ceil(tile_w));
@@ -2242,7 +2243,7 @@ fn collect_tiles_strided<'a>(
     nan2: Option<&'a mut [u8]>,
     col_flags: &'a mut [u8],
     phi_half: Option<&'a mut [f64]>,
-    last_t: Option<&'a mut [f64]>,
+    last_t: Option<&'a mut [HydroGapState]>,
     n_outer: usize,
     n_inner: usize,
     tile_w: usize,
@@ -2405,6 +2406,7 @@ struct TileScratch {
     bound_err: Vec<u8>,
     p_valid: Vec<u8>,
     hydro_valid: Vec<u8>,
+    p_mid: Vec<f64>,
 }
 
 impl TileScratch {
@@ -2424,6 +2426,7 @@ impl TileScratch {
             bound_err: Vec::new(),
             p_valid: Vec::new(),
             hydro_valid: Vec::new(),
+            p_mid: Vec::new(),
         }
     }
 }
@@ -2442,6 +2445,8 @@ struct LayerEval {
     hydro_valid: bool,
     lnpr: f64,
     alph: f64,
+    /// Arithmetic mid-layer pressure (`NaN` when not tracked).
+    p_mid: f64,
 }
 
 #[inline(always)]
@@ -2626,6 +2631,7 @@ impl<'a> ColCoordView<'a> {
                     hydro_valid: true,
                     lnpr: lp,
                     alph: al,
+                    p_mid: 0.5 * (lo + hi),
                 }
             }
             Self::Fixed1D {
@@ -2664,6 +2670,7 @@ impl<'a> ColCoordView<'a> {
                     hydro_valid,
                     lnpr: lp,
                     alph: al,
+                    p_mid: 0.5 * (lo + hi),
                 }
             }
             Self::ChunkedHalf {
@@ -2683,6 +2690,7 @@ impl<'a> ColCoordView<'a> {
                         hydro_valid: false,
                         lnpr: 0.0,
                         alph: 0.0,
+                        p_mid: f64::NAN,
                     };
                 }
                 let rev = if infer_reversed {
@@ -2708,6 +2716,7 @@ impl<'a> ColCoordView<'a> {
                     hydro_valid,
                     lnpr: lp,
                     alph: al,
+                    p_mid: 0.5 * (lo + hi),
                 }
             }
         }
@@ -2727,12 +2736,16 @@ fn eval_tile_level(
     tile_cols: usize,
     n_inner: usize,
     need_hydro: bool,
+    need_mid: bool,
     top_pressure: f64,
     scratch: &mut TileScratch,
 ) -> EvalTileFlags {
     scratch.w.resize(tile_cols, 0.0);
     if bounds.has_bounds {
         scratch.bound_err.resize(tile_cols, 0);
+    }
+    if need_mid {
+        scratch.p_mid.resize(tile_cols, f64::NAN);
     }
     if need_hydro {
         scratch.lnpr.resize(tile_cols, 0.0);
@@ -2766,6 +2779,9 @@ fn eval_tile_level(
             if !reversed && k_glob < n_pure_p {
                 let lo = ak[k_glob];
                 let hi = ak[k_glob + 1];
+                if need_mid {
+                    scratch.p_mid[..tile_cols].fill(0.5 * (lo + hi));
+                }
                 if need_hydro {
                     scratch.lnpr[..tile_cols].fill(prefix_lnpr[k_glob]);
                     scratch.alph[..tile_cols].fill(prefix_alph[k_glob]);
@@ -2814,6 +2830,9 @@ fn eval_tile_level(
                     let p0 = a0 + b0 * ps_j;
                     let p1 = a1 + b1 * ps_j;
                     let (lo, hi) = if !reversed { (p0, p1) } else { (p1, p0) };
+                    if need_mid {
+                        scratch.p_mid[lj] = 0.5 * (lo + hi);
+                    }
                     if need_hydro {
                         let (lnpr, alph) =
                             eval_gphpre_layer_fast(lo, hi, is_top, has_zero_top, top_pressure);
@@ -2860,6 +2879,9 @@ fn eval_tile_level(
             let col_bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
             let bottom_k = if !reversed { nlev - 1 } else { 0 };
             let is_bottom = k_glob == bottom_k;
+            if need_mid {
+                scratch.p_mid[..tile_cols].fill(0.5 * (lo + hi));
+            }
             if need_hydro {
                 let is_top = if !reversed {
                     k_glob == 0
@@ -2928,6 +2950,9 @@ fn eval_tile_level(
                         scratch.p_valid.resize(tile_cols, 0);
                         scratch.p_valid[..tile_cols].fill(0);
                         scratch.w[..tile_cols].fill(0.0);
+                        if need_mid {
+                            scratch.p_mid[..tile_cols].fill(f64::NAN);
+                        }
                         if need_hydro {
                             scratch.hydro_valid[..tile_cols].fill(0);
                         }
@@ -2940,6 +2965,9 @@ fn eval_tile_level(
                             reversed
                         };
                         let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                        if need_mid {
+                            scratch.p_mid[..tile_cols].fill(0.5 * (lo + hi));
+                        }
                         if need_hydro {
                             if let Some(ps_s) = bounds.ps {
                                 for (lj, &p_s) in ps_s.iter().enumerate().take(tile_cols) {
@@ -3008,6 +3036,9 @@ fn eval_tile_level(
                             }
                             scratch.p_valid[lj] = 0;
                             scratch.w[lj] = 0.0;
+                            if need_mid {
+                                scratch.p_mid[lj] = f64::NAN;
+                            }
                             if need_hydro {
                                 scratch.hydro_valid[lj] = 0;
                             }
@@ -3020,6 +3051,9 @@ fn eval_tile_level(
                             reversed
                         };
                         let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                        if need_mid {
+                            scratch.p_mid[lj] = 0.5 * (lo + hi);
+                        }
                         if need_hydro {
                             let (hv, lp, al) = eval_pressure_hydro(
                                 lo,
@@ -3333,6 +3367,7 @@ fn run_scalar_tile_strided(
             col_start,
             tile_cols,
             ctx.n_inner,
+            false,
             false,
             0.0,
             scratch,
@@ -3681,6 +3716,7 @@ fn run_ivt_tile_strided(
             tile_cols,
             ctx.n_inner,
             false,
+            false,
             0.0,
             scratch,
         );
@@ -3802,7 +3838,10 @@ fn run_energy_tile_1d(
             )
         });
         let mut phi_b = tile.phi_half.as_deref().map_or(0.0, |p| p[lj]);
-        let mut lt = tile.last_t.as_deref().map_or(f64::NAN, |s| s[lj]);
+        let mut lt = tile
+            .last_t
+            .as_deref()
+            .map_or(HydroGapState::EMPTY, |s| s[lj]);
 
         for step_i in 0..ctx.chunk_levels {
             let lk = if !ctx.reversed {
@@ -3876,7 +3915,8 @@ fn run_energy_tile_strided(
         ));
     }
     let mut dummy_phi = 0.0_f64;
-    let mut dummy_last_t = f64::NAN;
+    let mut dummy_last_t = HydroGapState::EMPTY;
+    let need_mid = ctx.need_hydro && ctx.skipna;
 
     for step_i in 0..ctx.chunk_levels {
         let lk = if !ctx.reversed {
@@ -3897,6 +3937,7 @@ fn run_energy_tile_strided(
             tile_cols,
             ctx.n_inner,
             ctx.need_hydro,
+            need_mid,
             ctx.top_pressure,
             scratch,
         );
@@ -3938,6 +3979,11 @@ fn run_energy_tile_strided(
                 hydro_valid,
                 lnpr,
                 alph,
+                p_mid: if need_mid {
+                    scratch.p_mid[lj]
+                } else {
+                    f64::NAN
+                },
             };
             let tk = t_row[lj];
             let qk = q_row.map_or(0.0, |qs| qs[lj]);
@@ -4085,7 +4131,7 @@ fn energy_step_col(
     phi_explicit: Option<f64>,
     uv: Option<(f64, f64)>,
     phi_b: &mut f64,
-    last_t: &mut f64,
+    last_t: &mut HydroGapState,
     thermo: CustomThermo,
     skipna: bool,
 ) {
@@ -4105,7 +4151,9 @@ fn energy_step_col(
             } else {
                 thermo.rd()
             };
-            step_hydrostatic_phi_with_last_t(tk, r_moist, ev.lnpr, ev.alph, skipna, phi_b, last_t)
+            step_hydrostatic_phi_gap_aware(
+                tk, r_moist, ev.lnpr, ev.alph, ev.p_mid, skipna, phi_b, last_t,
+            )
         }
         None => 0.0,
     };

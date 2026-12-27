@@ -2201,7 +2201,9 @@ fn ppvvel_col(
         zvvel[1..=nlev].copy_from_slice(vvel_col);
     }
     for (lev, (&b, &p)) in brackets.iter().zip(target_p.iter()).enumerate() {
-        out[lev] = if b.ldbelo {
+        out[lev] = if !p.is_finite() {
+            f64::NAN
+        } else if b.ldbelo {
             zvvel[nlev]
         } else {
             ppintp_point(tables, b, 2, p, zvvel)
@@ -2299,8 +2301,15 @@ fn ppvvel_tiled_impl(
             targets.len().to_string(),
         ));
     }
+    // Constant levels must be finite and positive; per-column targets may carry `NaN`
+    // (propagated to `NaN` outputs) but still reject `+/-inf` and non-positive values.
     for &p in targets {
-        if !p.is_finite() || p <= 0.0 {
+        let bad = if targets_are_1d {
+            !p.is_finite() || p <= 0.0
+        } else {
+            p.is_infinite() || p <= 0.0
+        };
+        if bad {
             return Err(FullposError::InvalidArgument(format!(
                 "ppvvel: target pressure must be positive and finite, got {p}"
             )));

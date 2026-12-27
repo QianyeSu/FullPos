@@ -4386,7 +4386,9 @@ fn ppgeop_col_f64(
         .zip(target_p.iter().zip(target_lnp.iter()))
         .enumerate()
     {
-        if b.ldbels {
+        if !p.is_finite() {
+            out[lev] = f64::NAN;
+        } else if b.ldbels {
             out[lev] = ppgeop_extrap_below_surface(orog, rd, ztstar, zalpha, lnp, ln_psurf);
         } else {
             let dep = if !b.ldbelo {
@@ -4632,8 +4634,15 @@ fn ppgeop_tiled_impl(
             )));
         }
     }
+    // Constant levels must be finite and positive; per-column targets may carry `NaN`
+    // (propagated to `NaN` outputs) but still reject `+/-inf` and non-positive values.
     for &p in targets {
-        if !p.is_finite() || p <= 0.0 {
+        let bad = if targets_are_1d {
+            !p.is_finite() || p <= 0.0
+        } else {
+            p.is_infinite() || p <= 0.0
+        };
+        if bad {
             return Err(FullposError::InvalidArgument(format!(
                 "ppgeop: target pressure must be positive and finite, got {p}"
             )));
