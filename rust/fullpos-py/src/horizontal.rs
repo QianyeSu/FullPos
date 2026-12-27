@@ -81,9 +81,27 @@ use crate::ffi::{
     dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64, extract_opt_f64,
     extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
     into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim,
-    normalize_axis, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask, FfiFloat,
+    normalize_axis, reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask,
+    FfiFloat,
 };
 use crate::{detach_scoped, error_to_py, extract_truthy};
+
+#[inline(never)]
+fn extract_opt_f64_allow_nonfinite(
+    obj: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<f64>> {
+    let Some(val) = obj else {
+        return Ok(None);
+    };
+    if val.is_none() {
+        return Ok(None);
+    }
+    reject_bool_like(val, field)?;
+    val.extract::<f64>()
+        .map(Some)
+        .map_err(|_| pyo3::exceptions::PyTypeError::new_err(format!("{field} must be a float")))
+}
 
 #[inline(never)]
 fn validate_batch_fields(grid: &SourceRowGrid, nfields: usize, nsrc: usize) -> PyResult<()> {
@@ -1150,11 +1168,12 @@ fn horizontal_masked_regular_kernel<'py>(
     kslwide: i32,
     source_mask: Option<&Bound<'py, PyAny>>,
     target_mask: Option<&Bound<'py, PyAny>>,
-    missing_value: Option<f64>,
+    missing_value: Option<&Bound<'py, PyAny>>,
     fallback_radius: i32,
     fill_value: f64,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let missing_value = extract_opt_f64_allow_nonfinite(missing_value, "missing_value")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let (parsed_method, mono, kslw, fb_rad) =
         parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
@@ -1275,11 +1294,12 @@ fn horizontal_masked_regular_kernel_batch<'py>(
     kslwide: i32,
     source_mask: Option<&Bound<'py, PyAny>>,
     target_mask: Option<&Bound<'py, PyAny>>,
-    missing_value: Option<f64>,
+    missing_value: Option<&Bound<'py, PyAny>>,
     fallback_radius: i32,
     fill_value: f64,
     missing_mode: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let missing_value = extract_opt_f64_allow_nonfinite(missing_value, "missing_value")?;
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let (parsed_method, mono, kslw, fb_rad) =
         parse_masked_options(method, monotonic, kslwide, fallback_radius)?;
@@ -1323,8 +1343,8 @@ fn build_projection_spec(
     dy: f64,
     x0: f64,
     y0: f64,
-    lat1: Option<f64>,
-    lat2: Option<f64>,
+    lat1: Option<&Bound<'_, PyAny>>,
+    lat2: Option<&Bound<'_, PyAny>>,
     lat0: f64,
     lon0: f64,
     lat_ts: f64,
@@ -1339,10 +1359,14 @@ fn build_projection_spec(
     earth_radius: f64,
     altitude: f64,
     sweep_axis: &str,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
+    semi_major_axis: Option<&Bound<'_, PyAny>>,
+    semi_minor_axis: Option<&Bound<'_, PyAny>>,
     k0: f64,
 ) -> PyResult<ProjectionSpec> {
+    let lat1 = extract_opt_f64(lat1, "lat1")?;
+    let lat2 = extract_opt_f64(lat2, "lat2")?;
+    let semi_major_axis = extract_opt_f64(semi_major_axis, "semi_major_axis")?;
+    let semi_minor_axis = extract_opt_f64(semi_minor_axis, "semi_minor_axis")?;
     let lower = projection.trim().to_ascii_lowercase().replace('-', "_");
     let eff_a = semi_major_axis.unwrap_or(earth_radius);
     let eff_b = semi_minor_axis.unwrap_or(eff_a);
@@ -1716,11 +1740,15 @@ fn clip_physical_field<'py>(
     field_kind: &str,
     lsm: Option<&Bound<'py, PyAny>>,
     surface_temperature: Option<&Bound<'py, PyAny>>,
-    min_val: Option<f64>,
-    max_val: Option<f64>,
-    sea_val: Option<f64>,
-    threshold: Option<f64>,
+    min_val: Option<&Bound<'py, PyAny>>,
+    max_val: Option<&Bound<'py, PyAny>>,
+    sea_val: Option<&Bound<'py, PyAny>>,
+    threshold: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let min_val = extract_opt_f64_allow_nonfinite(min_val, "min_val")?;
+    let max_val = extract_opt_f64_allow_nonfinite(max_val, "max_val")?;
+    let sea_val = extract_opt_f64_allow_nonfinite(sea_val, "sea_val")?;
+    let threshold = extract_opt_f64_allow_nonfinite(threshold, "threshold")?;
     let kind = PhysicalFieldKind::parse(field_kind).map_err(error_to_py)?;
     dispatch_f32_f64!(
         is_f32_ndarray(py, values),
@@ -2563,8 +2591,8 @@ macro_rules! define_projected_grid_pyfn {
             dy: f64,
             x0: f64,
             y0: f64,
-            lat1: Option<f64>,
-            lat2: Option<f64>,
+            lat1: Option<&Bound<$lt, PyAny>>,
+            lat2: Option<&Bound<$lt, PyAny>>,
             lat0: f64,
             lon0: f64,
             lat_ts: f64,
@@ -2579,8 +2607,8 @@ macro_rules! define_projected_grid_pyfn {
             earth_radius: f64,
             altitude: f64,
             sweep_axis: &str,
-            semi_major_axis: Option<f64>,
-            semi_minor_axis: Option<f64>,
+            semi_major_axis: Option<&Bound<$lt, PyAny>>,
+            semi_minor_axis: Option<&Bound<$lt, PyAny>>,
             k0: f64,
         ) -> PyResult<$ret> {
             let $spec = build_projection_spec(
@@ -3895,6 +3923,46 @@ fn knn_interpolate_typed<'py, T: FfiFloat>(
 
 /// ECMWF `MIR 1.30.2` K-Nearest Neighbors interpolation with 6 pickers, 11 distance weightings,
 /// coastal Land-Sea Mask weighting, and 4 missing-value policies.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn parse_knn_args(
+    pick: &str,
+    k: usize,
+    radius_m: Option<&Bound<'_, PyAny>>,
+    weighting: &str,
+    weight_radius_m: Option<&Bound<'_, PyAny>>,
+    power: Option<&Bound<'_, PyAny>>,
+    sigma_m: Option<&Bound<'_, PyAny>>,
+    delta_m: Option<&Bound<'_, PyAny>>,
+    cressman_fallback_nearest: bool,
+    stable_ties: bool,
+    distance_tolerance_m: Option<&Bound<'_, PyAny>>,
+    weight_prune_epsilon: Option<&Bound<'_, PyAny>>,
+) -> PyResult<(KnnPick, DistanceWeighting, KnnOptions)> {
+    let radius_m = extract_opt_f64(radius_m, "radius_m")?;
+    let weight_radius_m = extract_opt_f64(weight_radius_m, "weight_radius_m")?;
+    let power = extract_opt_f64(power, "power")?;
+    let sigma_m = extract_opt_f64(sigma_m, "sigma_m")?;
+    let delta_m = extract_opt_f64(delta_m, "delta_m")?;
+    let distance_tolerance_m = extract_opt_f64(distance_tolerance_m, "distance_tolerance_m")?;
+    let weight_prune_epsilon = extract_opt_f64(weight_prune_epsilon, "weight_prune_epsilon")?;
+    let pick_enum = parse_knn_pick(pick, k, radius_m)?;
+    let weight_enum = parse_distance_weighting(
+        weighting,
+        power,
+        sigma_m,
+        weight_radius_m.or(radius_m),
+        delta_m,
+        cressman_fallback_nearest,
+    )?;
+    let options = KnnOptions {
+        distance_tolerance_m,
+        stable_ties,
+        weight_prune_epsilon,
+    };
+    Ok((pick_enum, weight_enum, options))
+}
+
 #[pyfunction]
 #[pyo3(signature = (
     values,
@@ -3931,12 +3999,12 @@ fn knn_interpolate_batch<'py>(
     tgt_lons_rad: &Bound<'py, PyAny>,
     pick: &str,
     k: usize,
-    radius_m: Option<f64>,
+    radius_m: Option<&Bound<'py, PyAny>>,
     weighting: &str,
-    weight_radius_m: Option<f64>,
-    power: Option<f64>,
-    sigma_m: Option<f64>,
-    delta_m: Option<f64>,
+    weight_radius_m: Option<&Bound<'py, PyAny>>,
+    power: Option<&Bound<'py, PyAny>>,
+    sigma_m: Option<&Bound<'py, PyAny>>,
+    delta_m: Option<&Bound<'py, PyAny>>,
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
     lsm_adjustment: f64,
@@ -3944,9 +4012,23 @@ fn knn_interpolate_batch<'py>(
     missing_mode: &str,
     cressman_fallback_nearest: bool,
     stable_ties: bool,
-    distance_tolerance_m: Option<f64>,
-    weight_prune_epsilon: Option<f64>,
+    distance_tolerance_m: Option<&Bound<'py, PyAny>>,
+    weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let (pick_enum, weight_enum, options) = parse_knn_args(
+        pick,
+        k,
+        radius_m,
+        weighting,
+        weight_radius_m,
+        power,
+        sigma_m,
+        delta_m,
+        cressman_fallback_nearest,
+        stable_ties,
+        distance_tolerance_m,
+        weight_prune_epsilon,
+    )?;
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
         py,
         src_lats_rad,
@@ -3958,20 +4040,6 @@ fn knn_interpolate_batch<'py>(
     let n_src = s_lats_b.len();
     let n_tgt = t_lats_b.len();
 
-    let pick_enum = parse_knn_pick(pick, k, radius_m)?;
-    let weight_enum = parse_distance_weighting(
-        weighting,
-        power,
-        sigma_m,
-        weight_radius_m.or(radius_m),
-        delta_m,
-        cressman_fallback_nearest,
-    )?;
-    let options = KnnOptions {
-        distance_tolerance_m,
-        stable_ties,
-        weight_prune_epsilon,
-    };
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
 
@@ -4075,10 +4143,11 @@ fn restructure_batch<'py>(
     src_lons_rad: &Bound<'py, PyAny>,
     tgt_lats_rad: &Bound<'py, PyAny>,
     tgt_lons_rad: &Bound<'py, PyAny>,
-    max_distance_m: Option<f64>,
+    max_distance_m: Option<&Bound<'py, PyAny>>,
     src_mask: Option<&Bound<'py, PyAny>>,
     fill_value: f64,
 ) -> PyResult<Bound<'py, PyAny>> {
+    let max_distance_m = extract_opt_f64(max_distance_m, "max_distance_m")?;
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
         py,
         src_lats_rad,
@@ -4157,13 +4226,16 @@ fn prepare_voronoi_inputs<'py>(
     src_weights: Option<&Bound<'py, PyAny>>,
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
-    max_distance_m: Option<f64>,
+    max_distance_m: Option<&Bound<'py, PyAny>>,
     fill_unassigned_nearest: Option<bool>,
-    mir_tie_tolerance_m: Option<f64>,
-    lsm_weight_adjustment: Option<f64>,
+    mir_tie_tolerance_m: Option<&Bound<'py, PyAny>>,
+    lsm_weight_adjustment: Option<&Bound<'py, PyAny>>,
     disambiguate_max: Option<bool>,
     mir_default: bool,
 ) -> PyResult<VoronoiPrepared<'py>> {
+    let max_distance_m = extract_opt_f64(max_distance_m, "max_distance_m")?;
+    let mir_tie_tolerance_m = extract_opt_f64(mir_tie_tolerance_m, "mir_tie_tolerance_m")?;
+    let lsm_weight_adjustment = extract_opt_f64(lsm_weight_adjustment, "lsm_weight_adjustment")?;
     let (s_lats, s_lons, t_lats, t_lons) = borrow_src_tgt_coords(
         py,
         src_lats_rad,
@@ -4312,10 +4384,10 @@ fn execute_voronoi_batch<'py>(
     tgt_lsm: Option<&Bound<'py, PyAny>>,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
-    max_distance_m: Option<f64>,
+    max_distance_m: Option<&Bound<'py, PyAny>>,
     fill_unassigned_nearest: Option<bool>,
-    mir_tie_tolerance_m: Option<f64>,
-    lsm_weight_adjustment: Option<f64>,
+    mir_tie_tolerance_m: Option<&Bound<'py, PyAny>>,
+    lsm_weight_adjustment: Option<&Bound<'py, PyAny>>,
     disambiguate_max: Option<bool>,
     mir_default: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -4439,10 +4511,10 @@ macro_rules! define_voronoi_batch_pyfn {
             tgt_lsm: Option<&Bound<$lt, PyAny>>,
             src_mask: Option<&Bound<$lt, PyAny>>,
             missing_mode: &str,
-            max_distance_m: Option<f64>,
+            max_distance_m: Option<&Bound<$lt, PyAny>>,
             fill_unassigned_nearest: Option<bool>,
-            mir_tie_tolerance_m: Option<f64>,
-            lsm_weight_adjustment: Option<f64>,
+            mir_tie_tolerance_m: Option<&Bound<$lt, PyAny>>,
+            lsm_weight_adjustment: Option<&Bound<$lt, PyAny>>,
             disambiguate_max: Option<bool>,
             mir_default: bool,
         ) -> PyResult<Bound<$lt, PyAny>> {
@@ -5455,12 +5527,15 @@ fn prepare_fe_inputs<'py>(
     epsilon: Option<&Bound<'py, PyAny>>,
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
     quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
-    weight_prune_epsilon: Option<f64>,
+    semi_major_axis: Option<&Bound<'py, PyAny>>,
+    semi_minor_axis: Option<&Bound<'py, PyAny>>,
+    weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<FePrepared<'py>> {
     let (eps, max_attempts, quad_iters) =
         resolve_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
+    let semi_major_axis = extract_opt_f64(semi_major_axis, "semi_major_axis")?;
+    let semi_minor_axis = extract_opt_f64(semi_minor_axis, "semi_minor_axis")?;
+    let weight_prune_epsilon = extract_opt_f64(weight_prune_epsilon, "weight_prune_epsilon")?;
     let (s_lats, s_lons, t_lats, t_lons) = borrow_src_tgt_coords(
         py,
         src_lats_rad,
@@ -5640,9 +5715,9 @@ fn fe_interpolate_batch<'py>(
     epsilon: Option<&Bound<'py, PyAny>>,
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
     quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
-    weight_prune_epsilon: Option<f64>,
+    semi_major_axis: Option<&Bound<'py, PyAny>>,
+    semi_minor_axis: Option<&Bound<'py, PyAny>>,
+    weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let prep = prepare_fe_inputs(
         py,
@@ -5725,9 +5800,11 @@ fn fe_longest_diagonal<'py>(
     nx: Option<usize>,
     periodic_x: bool,
     tripolar_north: bool,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
+    semi_major_axis: Option<&Bound<'py, PyAny>>,
+    semi_minor_axis: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<f64> {
+    let semi_major_axis = extract_opt_f64(semi_major_axis, "semi_major_axis")?;
+    let semi_minor_axis = extract_opt_f64(semi_minor_axis, "semi_minor_axis")?;
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "array", "float64")?;
     let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "array", "float64")?;
     if s_lats_b.as_slice().len() != s_lons_b.as_slice().len() {
@@ -6271,20 +6348,34 @@ fn csr_extract_knn<'py>(
     tgt_lons_rad: &Bound<'py, PyAny>,
     pick: &str,
     k: usize,
-    radius_m: Option<f64>,
+    radius_m: Option<&Bound<'py, PyAny>>,
     weighting: &str,
-    weight_radius_m: Option<f64>,
-    power: Option<f64>,
-    sigma_m: Option<f64>,
-    delta_m: Option<f64>,
+    weight_radius_m: Option<&Bound<'py, PyAny>>,
+    power: Option<&Bound<'py, PyAny>>,
+    sigma_m: Option<&Bound<'py, PyAny>>,
+    delta_m: Option<&Bound<'py, PyAny>>,
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
     lsm_adjustment: f64,
     cressman_fallback_nearest: bool,
     stable_ties: bool,
-    distance_tolerance_m: Option<f64>,
-    weight_prune_epsilon: Option<f64>,
+    distance_tolerance_m: Option<&Bound<'py, PyAny>>,
+    weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let (pick_enum, weight_enum, options) = parse_knn_args(
+        pick,
+        k,
+        radius_m,
+        weighting,
+        weight_radius_m,
+        power,
+        sigma_m,
+        delta_m,
+        cressman_fallback_nearest,
+        stable_ties,
+        distance_tolerance_m,
+        weight_prune_epsilon,
+    )?;
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
         py,
         src_lats_rad,
@@ -6295,20 +6386,6 @@ fn csr_extract_knn<'py>(
     )?;
     let n_src = s_lats_b.len();
     let n_tgt = t_lats_b.len();
-    let pick_enum = parse_knn_pick(pick, k, radius_m)?;
-    let weight_enum = parse_distance_weighting(
-        weighting,
-        power,
-        sigma_m,
-        weight_radius_m.or(radius_m),
-        delta_m,
-        cressman_fallback_nearest,
-    )?;
-    let options = KnnOptions {
-        distance_tolerance_m,
-        stable_ties,
-        weight_prune_epsilon,
-    };
     let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
     let lsm_cfg = match (s_lsm_b.as_ref(), t_lsm_b.as_ref()) {
         (Some(sl), Some(tl)) => Some(LsmWeightConfig {
@@ -6347,8 +6424,9 @@ fn csr_extract_restructure<'py>(
     src_lons_rad: &Bound<'py, PyAny>,
     tgt_lats_rad: &Bound<'py, PyAny>,
     tgt_lons_rad: &Bound<'py, PyAny>,
-    max_distance_m: Option<f64>,
+    max_distance_m: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
+    let max_distance_m = extract_opt_f64(max_distance_m, "max_distance_m")?;
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "array", "float64")?;
     let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "array", "float64")?;
     let t_lats_b = borrow_1d::<f64>(py, tgt_lats_rad, "array", "float64")?;
@@ -6399,10 +6477,10 @@ fn csr_extract_voronoi<'py>(
     src_weights: Option<&Bound<'py, PyAny>>,
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
-    max_distance_m: Option<f64>,
+    max_distance_m: Option<&Bound<'py, PyAny>>,
     fill_unassigned_nearest: Option<bool>,
-    mir_tie_tolerance_m: Option<f64>,
-    lsm_weight_adjustment: Option<f64>,
+    mir_tie_tolerance_m: Option<&Bound<'py, PyAny>>,
+    lsm_weight_adjustment: Option<&Bound<'py, PyAny>>,
     disambiguate_max: Option<bool>,
     mir_default: bool,
 ) -> PyResult<Bound<'py, PyTuple>> {
@@ -6494,9 +6572,9 @@ fn csr_extract_fe<'py>(
     epsilon: Option<&Bound<'py, PyAny>>,
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
     quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
-    semi_major_axis: Option<f64>,
-    semi_minor_axis: Option<f64>,
-    weight_prune_epsilon: Option<f64>,
+    semi_major_axis: Option<&Bound<'py, PyAny>>,
+    semi_minor_axis: Option<&Bound<'py, PyAny>>,
+    weight_prune_epsilon: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let prep = prepare_fe_inputs(
         py,

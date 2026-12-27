@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
@@ -24,6 +25,7 @@ from ..grids import (
     is_cubed_sphere_grid,
     is_curvilinear_grid,
     is_healpix_grid,
+    is_irregular_latlon_grid,
     is_projected_grid,
     is_regular_latlon_grid,
     is_unstructured_grid,
@@ -457,13 +459,13 @@ def _regrid_dataset_with_cache(
             else id(g)
         )
 
+    resolved_tgt = resolve_target_grid(obj, target_grid)
     ds_source_grid = _infer_dataset_source_grid_fallback(obj, source_grid)
     for name in selected:
         da = obj[name]
         eff_src = _effective_dataset_var_source_grid(da, source_grid, ds_source_grid)
         try:
             resolved_src = resolve_source_grid(da, eff_src)
-            resolved_tgt = resolve_target_grid(da, target_grid)
         except ValueError as exc:
             if (
                 variables is None
@@ -547,12 +549,12 @@ def _regrid_dataset_with_cache(
     if variables is None and skip_non_horizontal:
         _copy_skipped_non_horiz_vars(obj, out, keep_attrs=keep_attrs)
     if keep_attrs:
-        out.attrs = update_target_grid_attrs(out.attrs, target_grid)
+        out.attrs = update_target_grid_attrs(out.attrs, resolved_tgt)
         out.attrs = append_history(
             out.attrs,
             format_regrid_history(
                 source_grid=source_grid or "inferred",
-                target_grid=target_grid,
+                target_grid=resolved_tgt,
                 method=method,
                 ntrunc=ntrunc,
                 chunk_size=chunk_size,
@@ -1221,7 +1223,7 @@ def _regrid_values_impl(
             num_threads=num_threads,
             **horiz_pass_kwargs,
         )
-    if is_regular_latlon_grid(source_grid) or is_regular_latlon_grid(target_grid):
+    if _is_latlon_grid_spec(source_grid) or _is_latlon_grid_spec(target_grid):
         if normalized == "spectral":
             raise ValueError(
                 "regular latitude/longitude grids use native FULLPOS horizontal "
@@ -1785,10 +1787,39 @@ def _regular_kernel_safe_abs_lat(n: int) -> float:
     return float(lats[2])
 
 
+def _is_latlon_grid_spec(spec: Any) -> bool:
+    if is_regular_latlon_grid(spec) or is_irregular_latlon_grid(spec):
+        return True
+    if isinstance(spec, Mapping) or (isinstance(spec, str) and spec.strip().startswith("{")):
+        try:
+            return isinstance(parse_grid(spec), RegularLatLonGrid)
+        except ValueError:
+            return False
+    return False
+
+
 def _parse_regular_latlon_target(target_grid) -> dict | None:
-    if not is_regular_latlon_grid(target_grid):
+    if isinstance(target_grid, RegularLatLonGrid):
+        grid = target_grid
+    elif is_regular_latlon_grid(target_grid):
+        grid = parse_regular_latlon_grid(target_grid)
+    elif is_irregular_latlon_grid(target_grid):
+        parsed_ill = parse_grid(target_grid)
+        if not isinstance(parsed_ill, RegularLatLonGrid):
+            return None
+        grid = parsed_ill
+    elif isinstance(target_grid, Mapping) or (
+        isinstance(target_grid, str) and target_grid.strip().startswith("{")
+    ):
+        try:
+            parsed = parse_grid(target_grid)
+        except ValueError:
+            return None
+        if not isinstance(parsed, RegularLatLonGrid):
+            return None
+        grid = parsed
+    else:
         return None
-    grid = parse_regular_latlon_grid(target_grid)
     latitude = grid.lat_values()
     longitude = grid.lon_values()
     return {

@@ -1453,7 +1453,7 @@ def _resolve_target(
         disk_mask = None
         safe_lats = lats_2d
         safe_lons = lons_2d
-        if grid.projection == "space_view":
+        if grid.projection in {"space_view", "albers", "laea"}:
             valid = np.isfinite(lats_2d) & np.isfinite(lons_2d)
             if not bool(valid.all()):
                 disk_mask = valid

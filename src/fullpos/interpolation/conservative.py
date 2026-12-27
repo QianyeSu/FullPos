@@ -3466,9 +3466,12 @@ def healpix_interpolate(
                     disk_mask = (
                         tgt_parsed.earth_disk_mask()
                         if isinstance(tgt_parsed, ProjectedGrid)
-                        and tgt_parsed.projection == "space_view"
+                        and tgt_parsed.projection in {"space_view", "albers", "laea"}
                         else None
                     )
+                    if disk_mask is not None and not bool(disk_mask.all()):
+                        t_lats_rad = np.where(disk_mask, t_lats_rad, 0.0)
+                        t_lons_rad = np.where(disk_mask, t_lons_rad, 0.0)
                 else:
                     t_lats_rad = np.deg2rad(np.asarray(target_lats, dtype=np.float64))
                     t_lons_rad = np.deg2rad(np.asarray(target_lons, dtype=np.float64))
@@ -3515,6 +3518,44 @@ def healpix_interpolate(
                 )
                 return np.asarray(out), (tgt_parsed.npoints,)
             if isinstance(src_parsed, RegularLatLonGrid):
+                if src_parsed.is_irregular_ll:
+                    from .unstructured import fe_interpolate, knn_interpolate
+
+                    if hp_deg_cache is None:
+                        hp_deg_cache = (tgt_parsed.lat_values(), tgt_parsed.lon_values())
+                    t_lats_deg, t_lons_deg = hp_deg_cache
+                    inp_3d = (
+                        flat_in.reshape((1, src_parsed.nlat, src_parsed.nlon))
+                        if is_single
+                        else flat_in.reshape((-1, src_parsed.nlat, src_parsed.nlon))
+                    )
+                    if norm_method == "bilinear":
+                        out = fe_interpolate(
+                            inp_3d,
+                            source_grid=src_parsed,
+                            target_lats=t_lats_deg,
+                            target_lons=t_lons_deg,
+                            axis=(-2, -1),
+                            chunk_size=None,
+                            num_threads=None,
+                        )
+                    else:
+                        out = knn_interpolate(
+                            inp_3d,
+                            source_grid=src_parsed,
+                            target_lats=t_lats_deg,
+                            target_lons=t_lons_deg,
+                            pick="nearest_lowest_index",
+                            weighting="nearest_neighbour",
+                            axis=(-2, -1),
+                            chunk_size=None,
+                            num_threads=None,
+                        )
+                    out_arr = np.asarray(out)
+                    if is_single:
+                        out_arr = out_arr[0]
+                    return out_arr, (tgt_parsed.npoints,)
+
                 from .kernels import (
                     _normalize_regular_coords_and_values,
                     horizontal_halo_kernel_batch,

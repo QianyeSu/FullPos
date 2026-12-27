@@ -526,6 +526,7 @@ enum PreparedProjection {
         y_0: f64,
         alpha: [f64; 6],
         beta: [f64; 6],
+        conformal_coeffs: [f64; 6],
         nx: usize,
         ny: usize,
         dx: f64,
@@ -557,6 +558,7 @@ fn conformal_m(phi: f64, e2: f64) -> f64 {
     cp / (1.0 - e2 * sp * sp).sqrt()
 }
 
+#[cfg(test)]
 #[inline]
 fn conformal_t(phi: f64, e: f64) -> f64 {
     let t = (FRAC_PI_4 - 0.5 * phi).tan();
@@ -567,20 +569,108 @@ fn conformal_t(phi: f64, e: f64) -> f64 {
     t / ((1.0 - es) / (1.0 + es)).powf(0.5 * e)
 }
 
-fn conformal_phi(t: f64, e: f64) -> f64 {
-    let mut phi = FRAC_PI_2 - 2.0 * t.atan();
-    if e < 1.0e-12 {
-        return phi;
+#[inline]
+fn karney_taup(phi: f64, e: f64) -> f64 {
+    let (sp, cp) = phi.sin_cos();
+    if cp.abs() < 1.0e-15 {
+        return sp.signum() * 1.0e16;
     }
+    let tau = sp / cp;
+    if e < 1.0e-12 {
+        return tau;
+    }
+    let tau1 = 1.0_f64.hypot(tau);
+    let sig = (e * (e * sp).atanh()).sinh();
+    1.0_f64.hypot(sig) * tau - sig * tau1
+}
+
+#[inline]
+fn clenshaw_sin2(x_rad: f64, coeffs: &[f64]) -> f64 {
+    let (s2, c2) = (2.0 * x_rad).sin_cos();
+    let w = 2.0 * c2;
+    let (mut b1, mut b2) = (0.0_f64, 0.0_f64);
+    for &c in coeffs.iter().rev() {
+        let b0 = c + w * b1 - b2;
+        b2 = b1;
+        b1 = b0;
+    }
+    x_rad + b1 * s2
+}
+
+#[inline]
+fn conformal_to_geodetic_coeffs(n: f64) -> [f64; 6] {
+    let n2 = n * n;
+    let n3 = n2 * n;
+    let n4 = n2 * n2;
+    let n5 = n4 * n;
+    let n6 = n3 * n3;
+    [
+        2.0 * n - (2.0 / 3.0) * n2 - 2.0 * n3 + (116.0 / 45.0) * n4 + (26.0 / 45.0) * n5
+            - (2854.0 / 675.0) * n6,
+        (7.0 / 3.0) * n2 - (8.0 / 5.0) * n3 - (227.0 / 45.0) * n4
+            + (2704.0 / 315.0) * n5
+            + (2323.0 / 945.0) * n6,
+        (56.0 / 15.0) * n3 - (136.0 / 35.0) * n4 - (1262.0 / 105.0) * n5 + (73814.0 / 2835.0) * n6,
+        (4279.0 / 630.0) * n4 - (332.0 / 35.0) * n5 - (399_572.0 / 14_175.0) * n6,
+        (4174.0 / 315.0) * n5 - (144_838.0 / 6237.0) * n6,
+        (601_676.0 / 22_275.0) * n6,
+    ]
+}
+
+#[inline]
+fn conformal_chi_to_phi(chi: f64, e: f64, e2: f64, precomputed_coeffs: Option<&[f64; 6]>) -> f64 {
+    if e < 1.0e-12 {
+        return chi;
+    }
+    if e2 < 0.05 {
+        let owned;
+        let coeffs = match precomputed_coeffs {
+            Some(c) => c,
+            None => {
+                let s = (1.0 - e2).sqrt();
+                let n = e2 / ((1.0 + s) * (1.0 + s));
+                owned = conformal_to_geodetic_coeffs(n);
+                &owned
+            }
+        };
+        return clenshaw_sin2(chi, coeffs);
+    }
+    // Newton fallback for high-eccentricity ellipsoids (e^2 >= 0.05).
+    let sin_chi = chi.sin();
+    if sin_chi.abs() >= 1.0 - 1.0e-15 {
+        return sin_chi.signum() * FRAC_PI_2;
+    }
+    let psi_target = sin_chi.atanh();
+    let one_m_e2 = 1.0 - e2;
+    let s = (1.0 - e2).sqrt();
+    let n = e2 / ((1.0 + s) * (1.0 + s));
+    let mut phi = clenshaw_sin2(chi, &conformal_to_geodetic_coeffs(n))
+        .clamp(-FRAC_PI_2 + 1.0e-12, FRAC_PI_2 - 1.0e-12);
     for _ in 0..15 {
-        let es = e * phi.sin();
-        let next = FRAC_PI_2 - 2.0 * (t * ((1.0 - es) / (1.0 + es)).powf(0.5 * e)).atan();
-        if (next - phi).abs() < 1.0e-13 {
-            return next;
+        let (sp, cp) = phi.sin_cos();
+        if cp.abs() < 1.0e-14 {
+            break;
         }
-        phi = next;
+        let psi_val = sp.atanh() - e * (e * sp).atanh();
+        let dphi = (psi_target - psi_val) * cp * (1.0 - e2 * sp * sp) / one_m_e2;
+        phi = (phi + dphi).clamp(-FRAC_PI_2 + 1.0e-12, FRAC_PI_2 - 1.0e-12);
+        if dphi.abs() < 1.0e-15 {
+            break;
+        }
     }
     phi
+}
+
+#[cfg(test)]
+fn conformal_phi(t: f64, e: f64) -> f64 {
+    if !t.is_finite() {
+        return -FRAC_PI_2;
+    }
+    if t <= 0.0 {
+        return FRAC_PI_2;
+    }
+    let chi = FRAC_PI_2 - 2.0 * t.atan();
+    conformal_chi_to_phi(chi, e, e * e, None)
 }
 
 fn krueger_step(xi: f64, eta: f64, coeffs: &[f64; 6], sign: f64) -> (f64, f64) {
@@ -719,6 +809,26 @@ fn geodetic_phi_from_q(q_target: f64, qp: f64, e: f64, e2: f64) -> f64 {
     }
     let beta = ratio.asin();
     let g_target = q_target / (1.0 - e2);
+    if e2 < 0.05 {
+        let s = (1.0 - e2).sqrt();
+        let n = e2 / ((1.0 + s) * (1.0 + s));
+        let n2 = n * n;
+        let n3 = n2 * n;
+        let coeffs = [
+            (4.0 / 3.0) * n + (4.0 / 45.0) * n2 - (16.0 / 35.0) * n3,
+            (46.0 / 45.0) * n2 + (152.0 / 945.0) * n3,
+            (3044.0 / 2835.0) * n3,
+        ];
+        let mut phi = clenshaw_sin2(beta, &coeffs).clamp(-FRAC_PI_2, FRAC_PI_2);
+        let (s, c) = phi.sin_cos();
+        if c.abs() >= 1.0e-14 {
+            let one_m_e2s2 = 1.0 - e2 * s * s;
+            let g_val = s / one_m_e2s2 + atanh_over_e(e, s);
+            let dphi = 0.5 * one_m_e2s2 * one_m_e2s2 / c * (g_target - g_val);
+            phi = (phi + dphi).clamp(-FRAC_PI_2, FRAC_PI_2);
+        }
+        return phi;
+    }
     let mut phi = beta;
     for _ in 0..6 {
         let (s, c) = phi.sin_cos();
@@ -984,7 +1094,7 @@ impl ProjectionSpec {
                 let lp = south_pole_lon_deg * DEG2RAD;
                 let gr = angle_of_rotation_deg * DEG2RAD;
 
-                // Q = R_z(lp) * R_y(-beta) * R_z(gr)
+                // Q = R_z(lp) * R_y(-beta) * R_z(-gr)
                 // Check: maps rotated south pole (0, 0, -1) -> (cos(phi_p)*cos(lp), cos(phi_p)*sin(lp), sin(phi_p))
                 // and for unrotated (phi_p = -90, lp = 0, gr = 0) reduces identically to I_3.
                 let (slp, clp) = lp.sin_cos();
@@ -1241,8 +1351,47 @@ impl ProjectionSpec {
         let prep = self.prepare()?;
         let (ny, nx) = prep.dims();
         let total = ny * nx;
-        let mut h_vec = vec![1.0_f64; total];
-        let mut k_vec = vec![1.0_f64; total];
+        if let PreparedProjection::Rotated { .. } = prep {
+            return Ok((vec![1.0_f64; total], vec![1.0_f64; total]));
+        }
+        let mut h_vec = vec![0.0_f64; total];
+        let mut k_vec = vec![0.0_f64; total];
+
+        if let PreparedProjection::Mercator {
+            rk0,
+            k0,
+            y_off,
+            dy,
+            y0,
+            ..
+        } = prep
+        {
+            let mf_1d: Vec<f64> = (0..ny)
+                .map(|iy| {
+                    let y = y0 + (iy as f64) * dy;
+                    let phi = 2.0 * ((y + y_off) / rk0).exp().atan() - FRAC_PI_2;
+                    k0 / phi.cos().max(1.0e-12)
+                })
+                .collect();
+            if should_parallelize(total) {
+                h_vec
+                    .par_chunks_mut(nx)
+                    .zip(k_vec.par_chunks_mut(nx))
+                    .enumerate()
+                    .for_each(|(iy, (h_row, k_row))| {
+                        let mf = mf_1d[iy];
+                        h_row.fill(mf);
+                        k_row.fill(mf);
+                    });
+            } else {
+                for (iy, &mf) in mf_1d.iter().enumerate() {
+                    let off = iy * nx;
+                    h_vec[off..off + nx].fill(mf);
+                    k_vec[off..off + nx].fill(mf);
+                }
+            }
+            return Ok((h_vec, k_vec));
+        }
 
         if should_parallelize(total) {
             const CHUNK: usize = 4_096;
@@ -1286,45 +1435,189 @@ impl ProjectionSpec {
 
         let mut lats_deg = vec![0.0_f64; total];
         let mut lons_deg = vec![0.0_f64; total];
-        let mut cos_alpha = vec![1.0_f64; total];
+        let mut cos_alpha = vec![0.0_f64; total];
         let mut sin_alpha = vec![0.0_f64; total];
-        let mut map_factor = vec![1.0_f64; total];
+        let mut map_factor = vec![0.0_f64; total];
 
-        let eval_cell = |idx: usize| -> (f64, f64, f64, f64, f64) {
-            let iy = idx / nx;
-            let ix = idx % nx;
-            let (x, y) = prep.grid_xy(ix, iy);
-            prep.inverse_with_rotation(x, y)
-        };
-
-        if should_parallelize(total) {
-            const CHUNK: usize = 4_096;
-            lats_deg
-                .par_chunks_mut(CHUNK)
-                .zip(lons_deg.par_chunks_mut(CHUNK))
-                .zip(cos_alpha.par_chunks_mut(CHUNK))
-                .zip(sin_alpha.par_chunks_mut(CHUNK))
-                .zip(map_factor.par_chunks_mut(CHUNK))
-                .enumerate()
-                .for_each(|(ch, ((((lat_c, lon_c), ca_c), sa_c), mf_c))| {
-                    let start = ch * CHUNK;
-                    for lj in 0..lat_c.len() {
-                        let (lat, lon, ca, sa, mf) = eval_cell(start + lj);
-                        lat_c[lj] = lat;
-                        lon_c[lj] = lon;
-                        ca_c[lj] = ca;
-                        sa_c[lj] = sa;
-                        mf_c[lj] = mf;
+        match prep {
+            PreparedProjection::Mercator {
+                rk0,
+                k0,
+                y_off,
+                lon0_rad,
+                dx,
+                dy,
+                x0,
+                y0,
+                ..
+            } => {
+                let lons_1d: Vec<f64> = (0..nx)
+                    .map(|ix| {
+                        let x = x0 + (ix as f64) * dx;
+                        wrap_lon_deg_0_360((lon0_rad + x / rk0) * RAD2DEG)
+                    })
+                    .collect();
+                let mut lats_1d = Vec::with_capacity(ny);
+                let mut mf_1d = Vec::with_capacity(ny);
+                for iy in 0..ny {
+                    let y = y0 + (iy as f64) * dy;
+                    let phi = 2.0 * ((y + y_off) / rk0).exp().atan() - FRAC_PI_2;
+                    lats_1d.push(phi * RAD2DEG);
+                    mf_1d.push(k0 / phi.cos().max(1.0e-12));
+                }
+                if should_parallelize(total) {
+                    lats_deg
+                        .par_chunks_mut(nx)
+                        .zip(lons_deg.par_chunks_mut(nx))
+                        .zip(cos_alpha.par_chunks_mut(nx))
+                        .zip(sin_alpha.par_chunks_mut(nx))
+                        .zip(map_factor.par_chunks_mut(nx))
+                        .enumerate()
+                        .for_each(|(iy, ((((la_r, lo_r), ca_r), sa_r), mf_r))| {
+                            la_r.fill(lats_1d[iy]);
+                            lo_r.copy_from_slice(&lons_1d);
+                            ca_r.fill(1.0);
+                            sa_r.fill(0.0);
+                            mf_r.fill(mf_1d[iy]);
+                        });
+                } else {
+                    for iy in 0..ny {
+                        let off = iy * nx;
+                        lats_deg[off..off + nx].fill(lats_1d[iy]);
+                        lons_deg[off..off + nx].copy_from_slice(&lons_1d);
+                        cos_alpha[off..off + nx].fill(1.0);
+                        sin_alpha[off..off + nx].fill(0.0);
+                        map_factor[off..off + nx].fill(mf_1d[iy]);
                     }
-                });
-        } else {
-            for idx in 0..total {
-                let (lat, lon, ca, sa, mf) = eval_cell(idx);
-                lats_deg[idx] = lat;
-                lons_deg[idx] = lon;
-                cos_alpha[idx] = ca;
-                sin_alpha[idx] = sa;
-                map_factor[idx] = mf;
+                }
+            }
+            PreparedProjection::Rotated {
+                q,
+                rlat_start_deg,
+                rlon_start_deg,
+                dlat_deg,
+                dlon_deg,
+                ..
+            } => {
+                let y_table: Vec<(f64, f64)> = (0..ny)
+                    .map(|iy| ((rlat_start_deg + (iy as f64) * dlat_deg) * DEG2RAD).sin_cos())
+                    .collect();
+                let x_table: Vec<([f64; 3], [f64; 3])> = (0..nx)
+                    .map(|ix| {
+                        let (srl, crl) =
+                            ((rlon_start_deg + (ix as f64) * dlon_deg) * DEG2RAD).sin_cos();
+                        let u_x = [
+                            q[0][0] * crl + q[0][1] * srl,
+                            q[1][0] * crl + q[1][1] * srl,
+                            q[2][0] * crl + q[2][1] * srl,
+                        ];
+                        let e_x_geo = [
+                            -q[0][0] * srl + q[0][1] * crl,
+                            -q[1][0] * srl + q[1][1] * crl,
+                            -q[2][0] * srl + q[2][1] * crl,
+                        ];
+                        (u_x, e_x_geo)
+                    })
+                    .collect();
+                let eval_rot_row = |iy: usize,
+                                    la_r: &mut [f64],
+                                    lo_r: &mut [f64],
+                                    ca_r: &mut [f64],
+                                    sa_r: &mut [f64],
+                                    mf_r: &mut [f64]| {
+                    let (srp, crp) = y_table[iy];
+                    let q02 = srp * q[0][2];
+                    let q12 = srp * q[1][2];
+                    let q22 = srp * q[2][2];
+                    for ix in 0..nx {
+                        let (u_x, e_x_geo) = x_table[ix];
+                        let rx = crp * u_x[0] + q02;
+                        let ry = crp * u_x[1] + q12;
+                        let rz = (crp * u_x[2] + q22).clamp(-1.0, 1.0);
+                        let phi = rz.asin();
+                        let lam = ry.atan2(rx);
+                        let cp = rx.hypot(ry);
+                        let (ca, sa) = if cp < 1.0e-12 {
+                            (1.0, 0.0)
+                        } else {
+                            let inv_cp = 1.0 / cp;
+                            let sl = ry * inv_cp;
+                            let cl = rx * inv_cp;
+                            let c = -e_x_geo[0] * sl + e_x_geo[1] * cl;
+                            let s = -rz * (e_x_geo[0] * cl + e_x_geo[1] * sl) + cp * e_x_geo[2];
+                            let norm = c.hypot(s).max(1.0e-15);
+                            (c / norm, s / norm)
+                        };
+                        la_r[ix] = phi * RAD2DEG;
+                        lo_r[ix] = wrap_lon_deg_0_360(lam * RAD2DEG);
+                        ca_r[ix] = ca;
+                        sa_r[ix] = sa;
+                        mf_r[ix] = 1.0;
+                    }
+                };
+                if should_parallelize(total) {
+                    lats_deg
+                        .par_chunks_mut(nx)
+                        .zip(lons_deg.par_chunks_mut(nx))
+                        .zip(cos_alpha.par_chunks_mut(nx))
+                        .zip(sin_alpha.par_chunks_mut(nx))
+                        .zip(map_factor.par_chunks_mut(nx))
+                        .enumerate()
+                        .for_each(|(iy, ((((la_r, lo_r), ca_r), sa_r), mf_r))| {
+                            eval_rot_row(iy, la_r, lo_r, ca_r, sa_r, mf_r);
+                        });
+                } else {
+                    for iy in 0..ny {
+                        let off = iy * nx;
+                        eval_rot_row(
+                            iy,
+                            &mut lats_deg[off..off + nx],
+                            &mut lons_deg[off..off + nx],
+                            &mut cos_alpha[off..off + nx],
+                            &mut sin_alpha[off..off + nx],
+                            &mut map_factor[off..off + nx],
+                        );
+                    }
+                }
+            }
+            _ => {
+                let eval_cell = |idx: usize| -> (f64, f64, f64, f64, f64) {
+                    let iy = idx / nx;
+                    let ix = idx % nx;
+                    let (x, y) = prep.grid_xy(ix, iy);
+                    prep.inverse_with_rotation(x, y)
+                };
+
+                if should_parallelize(total) {
+                    const CHUNK: usize = 4_096;
+                    lats_deg
+                        .par_chunks_mut(CHUNK)
+                        .zip(lons_deg.par_chunks_mut(CHUNK))
+                        .zip(cos_alpha.par_chunks_mut(CHUNK))
+                        .zip(sin_alpha.par_chunks_mut(CHUNK))
+                        .zip(map_factor.par_chunks_mut(CHUNK))
+                        .enumerate()
+                        .for_each(|(ch, ((((lat_c, lon_c), ca_c), sa_c), mf_c))| {
+                            let start = ch * CHUNK;
+                            for lj in 0..lat_c.len() {
+                                let (lat, lon, ca, sa, mf) = eval_cell(start + lj);
+                                lat_c[lj] = lat;
+                                lon_c[lj] = lon;
+                                ca_c[lj] = ca;
+                                sa_c[lj] = sa;
+                                mf_c[lj] = mf;
+                            }
+                        });
+                } else {
+                    for idx in 0..total {
+                        let (lat, lon, ca, sa, mf) = eval_cell(idx);
+                        lats_deg[idx] = lat;
+                        lons_deg[idx] = lon;
+                        cos_alpha[idx] = ca;
+                        sin_alpha[idx] = sa;
+                        map_factor[idx] = mf;
+                    }
+                }
             }
         }
 
@@ -1398,15 +1691,14 @@ impl ProjectionSpec {
                 .zip(ys.par_chunks(CHUNK))
                 .for_each(|(((lat_chunk, lon_chunk), x_chunk), y_chunk)| {
                     for i in 0..lat_chunk.len() {
-                        let (lat, lon, _, _, _) =
-                            prep.inverse_with_rotation(x_chunk[i], y_chunk[i]);
+                        let (lat, lon) = prep.inverse_latlon_only(x_chunk[i], y_chunk[i]);
                         lat_chunk[i] = lat;
                         lon_chunk[i] = lon;
                     }
                 });
         } else {
             for i in 0..n {
-                let (lat, lon, _, _, _) = prep.inverse_with_rotation(xs[i], ys[i]);
+                let (lat, lon) = prep.inverse_latlon_only(xs[i], ys[i]);
                 lats[i] = lat;
                 lons[i] = lon;
             }
@@ -1455,37 +1747,34 @@ impl PreparedProjection {
 
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    fn laea_jacobian_and_rot(
+    fn laea_jacobian(
         phi: f64,
+        sin_b: f64,
         dlam: f64,
         a: f64,
         e2: f64,
-        e: f64,
-        qp: f64,
         rq: f64,
         sin_b1: f64,
         cos_b1: f64,
         d_param: f64,
-    ) -> (f64, f64, f64, f64) {
-        let (beta, zeta) = if e2 < 1.0e-15 {
-            (phi, 1.0)
+    ) -> Option<(f64, f64, f64, f64)> {
+        let s = sin_b;
+        let c = (1.0 - s * s).max(0.0).sqrt();
+        let zeta = if e2 < 1.0e-15 {
+            1.0
         } else {
-            let q = authalic_q(phi, e, e2);
-            let b = (q / qp).clamp(-1.0, 1.0).asin();
             let (sp, cp) = phi.sin_cos();
-            let z = if cp < 1.0e-7 {
+            if cp < 1.0e-7 {
                 1.0
             } else {
                 let m = cp / (1.0 - e2 * sp * sp).sqrt();
-                (rq * b.cos()) / (a * m)
-            };
-            (b, z)
+                (rq * c) / (a * m)
+            }
         };
-        let (s, c) = beta.sin_cos();
         let (sl, cl) = dlam.sin_cos();
         let g = 1.0 + sin_b1 * s + cos_b1 * c * cl;
         if g <= 1.0e-15 {
-            return (1.0, 0.0, f64::NAN, f64::NAN);
+            return None;
         }
         let kp = (2.0 / g).sqrt();
         let inv_2g = 0.5 / g;
@@ -1501,17 +1790,13 @@ impl PreparedProjection {
         let j01 = (d_param / zeta) * b_s;
         let j10 = (zeta / d_param) * c_s;
         let j11 = d_s / (d_param * zeta);
-
-        let (ca, sa) = polar_decomp_cos_sin(j00, j01, j10, j11);
-        let (h, k) = singular_values_2x2(j00, j01, j10, j11);
-        (ca, sa, h, k)
+        Some((j00, j01, j10, j11))
     }
 
     #[inline]
     fn scale_factors_at_xy(&self, x: f64, y: f64) -> (f64, f64) {
         match *self {
             Self::Laea {
-                lon0_rad,
                 a,
                 e2,
                 e,
@@ -1523,17 +1808,16 @@ impl PreparedProjection {
                 polar_hemi,
                 ..
             } => {
-                let (phi, dlam, valid) = Self::laea_inverse_rad(
+                let (phi, sin_b, dlam, valid) = Self::laea_inverse_rad(
                     x, y, a, e2, e, qp, rq, sin_b1, cos_b1, d_param, polar_hemi,
                 );
                 if !valid {
                     return (f64::NAN, f64::NAN);
                 }
-                let _ = lon0_rad;
-                let (_, _, h, k) = Self::laea_jacobian_and_rot(
-                    phi, dlam, a, e2, e, qp, rq, sin_b1, cos_b1, d_param,
-                );
-                (h, k)
+                match Self::laea_jacobian(phi, sin_b, dlam, a, e2, rq, sin_b1, cos_b1, d_param) {
+                    Some((j00, j01, j10, j11)) => singular_values_2x2(j00, j01, j10, j11),
+                    None => (f64::NAN, f64::NAN),
+                }
             }
             Self::SpaceView { .. } => self.space_view_scale_factors(x, y),
             Self::Albers {
@@ -1567,25 +1851,30 @@ impl PreparedProjection {
         cos_b1: f64,
         d_param: f64,
         polar_hemi: i8,
-    ) -> (f64, f64, bool) {
+    ) -> (f64, f64, f64, bool) {
         if !x.is_finite() || !y.is_finite() {
-            return (f64::NAN, f64::NAN, false);
+            return (f64::NAN, f64::NAN, f64::NAN, false);
         }
         if polar_hemi != 0 {
             let h = polar_hemi as f64;
             let rho = x.hypot(y);
             if rho < 1.0e-12 * a {
-                return (h * FRAC_PI_2, 0.0, true);
+                return (h * FRAC_PI_2, h, 0.0, true);
             }
             let max_rho = a * (2.0 * qp).sqrt();
             if rho > max_rho * (1.0 + 1.0e-11) {
-                return (f64::NAN, f64::NAN, false);
+                return (f64::NAN, f64::NAN, f64::NAN, false);
             }
             let ratio_a = (rho / a).min((2.0 * qp).sqrt());
             let dq = ratio_a * ratio_a;
             let phi = polar_phi_from_delta_q(dq, h, qp, e, e2);
+            let sin_b = if e2 < 1.0e-15 {
+                phi.sin()
+            } else {
+                (h * (1.0 - dq / qp)).clamp(-1.0, 1.0)
+            };
             let dlam = x.atan2(-h * y);
-            return (phi, dlam, true);
+            return (phi, sin_b, dlam, true);
         }
         let xd = x / d_param;
         let dy = d_param * y;
@@ -1596,11 +1885,11 @@ impl PreparedProjection {
             } else {
                 geodetic_phi_from_q(qp * sin_b1, qp, e, e2)
             };
-            return (phi, 0.0, true);
+            return (phi, sin_b1, 0.0, true);
         }
         let two_rq = 2.0 * rq;
         if rho > two_rq * (1.0 + 1.0e-11) {
-            return (f64::NAN, f64::NAN, false);
+            return (f64::NAN, f64::NAN, f64::NAN, false);
         }
         let ce = 2.0 * (rho / two_rq).min(1.0).asin();
         let (sc, cc) = ce.sin_cos();
@@ -1609,7 +1898,7 @@ impl PreparedProjection {
         let phi = geodetic_phi_from_q(q, qp, e, e2);
         let dlam =
             (x * sc).atan2(d_param * rho * cos_b1 * cc - d_param * d_param * y * sin_b1 * sc);
-        (phi, dlam, true)
+        (phi, sin_b, dlam, true)
     }
 
     #[inline]
@@ -1935,16 +2224,19 @@ impl PreparedProjection {
                 polar_hemi,
                 ..
             } => {
-                let (phi, dlam, valid) = Self::laea_inverse_rad(
+                let (phi, sin_b, dlam, valid) = Self::laea_inverse_rad(
                     x, y, a, e2, e, qp, rq, sin_b1, cos_b1, d_param, polar_hemi,
                 );
                 if !valid {
                     return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
                 }
                 let lam = lon0_rad + dlam;
-                let (ca, sa, _h, _k) = Self::laea_jacobian_and_rot(
-                    phi, dlam, a, e2, e, qp, rq, sin_b1, cos_b1, d_param,
-                );
+                let (ca, sa) =
+                    match Self::laea_jacobian(phi, sin_b, dlam, a, e2, rq, sin_b1, cos_b1, d_param)
+                    {
+                        Some((j00, j01, j10, j11)) => polar_decomp_cos_sin(j00, j01, j10, j11),
+                        None => (1.0, 0.0),
+                    };
                 (
                     phi * RAD2DEG,
                     wrap_lon_deg_0_360(lam * RAD2DEG),
@@ -1992,8 +2284,21 @@ impl PreparedProjection {
                 k_a,
                 y_0,
                 beta,
+                conformal_coeffs,
                 ..
-            } => inverse_transverse_mercator(x, y, lon0_rad, k0, a, e, e2, k_a, y_0, &beta),
+            } => inverse_transverse_mercator(
+                x,
+                y,
+                lon0_rad,
+                k0,
+                a,
+                e,
+                e2,
+                k_a,
+                y_0,
+                &beta,
+                &conformal_coeffs,
+            ),
             Self::Albers {
                 lon0_rad,
                 a,
@@ -2008,6 +2313,175 @@ impl PreparedProjection {
         }
     }
 
+    #[inline]
+    fn inverse_latlon_only(&self, x: f64, y: f64) -> (f64, f64) {
+        match *self {
+            Self::Lambert {
+                n,
+                f_scale,
+                rho0,
+                lon0_rad,
+                r,
+                ..
+            } => {
+                let yp = rho0 - y;
+                let sgn = if n >= 0.0 { 1.0 } else { -1.0 };
+                let rho_abs = x.hypot(yp);
+                if rho_abs < 1.0e-12 {
+                    return (sgn * 90.0, wrap_lon_deg_0_360(lon0_rad * RAD2DEG));
+                }
+                let rho = sgn * rho_abs;
+                let theta = (sgn * x).atan2(sgn * yp);
+                let phi = 2.0 * (r * f_scale / rho).powf(1.0 / n).atan() - FRAC_PI_2;
+                let lam = lon0_rad + theta / n;
+                (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
+            }
+            Self::Mercator {
+                rk0,
+                y_off,
+                lon0_rad,
+                ..
+            } => {
+                let lam = lon0_rad + x / rk0;
+                let phi = 2.0 * ((y + y_off) / rk0).exp().atan() - FRAC_PI_2;
+                (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
+            }
+            Self::Polar {
+                hemi,
+                two_r_k0,
+                lon0_rad,
+                ..
+            } => {
+                let rho = x.hypot(y);
+                let phi = hemi * (FRAC_PI_2 - 2.0 * (rho / two_r_k0).atan());
+                let dlam = if rho < 1.0e-12 {
+                    0.0
+                } else {
+                    x.atan2(-hemi * y)
+                };
+                (
+                    phi * RAD2DEG,
+                    wrap_lon_deg_0_360((lon0_rad + dlam) * RAD2DEG),
+                )
+            }
+            Self::Rotated { q, .. } => {
+                let rlon = x * DEG2RAD;
+                let rlat = y * DEG2RAD;
+                let (srp, crp) = rlat.sin_cos();
+                let (srl, crl) = rlon.sin_cos();
+                let rr = [crp * crl, crp * srl, srp];
+                let rg = matvec3(&q, rr);
+                let phi = rg[2].clamp(-1.0, 1.0).asin();
+                let lam = rg[1].atan2(rg[0]);
+                (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
+            }
+            Self::Laea {
+                lon0_rad,
+                a,
+                e2,
+                e,
+                qp,
+                rq,
+                sin_b1,
+                cos_b1,
+                d_param,
+                polar_hemi,
+                ..
+            } => {
+                let (phi, _, dlam, valid) = Self::laea_inverse_rad(
+                    x, y, a, e2, e, qp, rq, sin_b1, cos_b1, d_param, polar_hemi,
+                );
+                if !valid {
+                    return (f64::NAN, f64::NAN);
+                }
+                (
+                    phi * RAD2DEG,
+                    wrap_lon_deg_0_360((lon0_rad + dlam) * RAD2DEG),
+                )
+            }
+            Self::SpaceView { .. } => self.space_view_ray_latlon(x, y),
+            Self::TransverseMercator {
+                lon0_rad,
+                e,
+                e2,
+                k_a,
+                y_0,
+                beta,
+                conformal_coeffs,
+                ..
+            } => inverse_transverse_mercator_latlon_only(
+                x,
+                y,
+                lon0_rad,
+                e,
+                e2,
+                k_a,
+                y_0,
+                &beta,
+                &conformal_coeffs,
+            ),
+            Self::Albers {
+                lon0_rad,
+                a,
+                e,
+                e2,
+                n,
+                c_param,
+                rho0_a,
+                qp,
+                ..
+            } => inverse_albers_latlon_only(x, y, lon0_rad, a, e, e2, n, c_param, rho0_a, qp),
+        }
+    }
+
+    #[inline]
+    fn space_view_ray_latlon(&self, x: f64, y: f64) -> (f64, f64) {
+        let Self::SpaceView {
+            a,
+            gamma,
+            sat_pos,
+            u_sub,
+            e_east,
+            e_north,
+            sweep_axis,
+            ..
+        } = *self
+        else {
+            return (f64::NAN, f64::NAN);
+        };
+        if !x.is_finite() || !y.is_finite() || x.abs() >= FRAC_PI_2 || y.abs() >= FRAC_PI_2 {
+            return (f64::NAN, f64::NAN);
+        }
+        let (sx, cx) = x.sin_cos();
+        let (sy, cy) = y.sin_cos();
+        let (c1, c2, c3) = match sweep_axis {
+            SpaceViewSweep::Y => (cy * cx, cy * sx, sy),
+            SpaceViewSweep::X => (cx * cy, sx, cx * sy),
+        };
+        let d = [
+            -c1 * u_sub[0] + c2 * e_east[0] + c3 * e_north[0],
+            -c1 * u_sub[1] + c2 * e_east[1] + c3 * e_north[1],
+            -c1 * u_sub[2] + c2 * e_east[2] + c3 * e_north[2],
+        ];
+        let a_q = d[0] * d[0] + d[1] * d[1] + gamma * d[2] * d[2];
+        let b_h = sat_pos[0] * d[0] + sat_pos[1] * d[1] + gamma * sat_pos[2] * d[2];
+        let c_q =
+            sat_pos[0] * sat_pos[0] + sat_pos[1] * sat_pos[1] + gamma * sat_pos[2] * sat_pos[2]
+                - a * a;
+        let disc = b_h * b_h - a_q * c_q;
+        if disc < 0.0 || b_h >= 0.0 {
+            return (f64::NAN, f64::NAN);
+        }
+        let t = c_q / (-b_h + disc.sqrt());
+        let px = sat_pos[0] + t * d[0];
+        let py = sat_pos[1] + t * d[1];
+        let pz = sat_pos[2] + t * d[2];
+        let phi = (gamma * pz).atan2(px.hypot(py));
+        let lam = py.atan2(px);
+        (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
+    }
+
+    #[allow(clippy::type_complexity)]
     #[inline]
     fn space_view_solve(
         &self,
@@ -2185,8 +2659,14 @@ fn prepare_transverse_mercator(
         4_583.0 * n5 / 161_280.0 - 108_847.0 * n6 / 3_991_680.0,
         20_648_693.0 * n6 / 638_668_800.0,
     ];
-    let chi_0 = FRAC_PI_2 - 2.0 * conformal_t(lat0_deg * DEG2RAD, e).atan();
+    let phi_0 = lat0_deg * DEG2RAD;
+    let chi_0 = if (phi_0.abs() - FRAC_PI_2).abs() < 1.0e-14 {
+        phi_0.signum() * FRAC_PI_2
+    } else {
+        karney_taup(phi_0, e).atan()
+    };
     let y_0 = k_a * krueger_step(chi_0, 0.0, &alpha, 1.0).0;
+    let conformal_coeffs = conformal_to_geodetic_coeffs(n);
     Ok(PreparedProjection::TransverseMercator {
         lon0_rad: lon0_deg * DEG2RAD,
         k0,
@@ -2197,6 +2677,7 @@ fn prepare_transverse_mercator(
         y_0,
         alpha,
         beta,
+        conformal_coeffs,
         nx,
         ny,
         dx,
@@ -2260,12 +2741,16 @@ fn prepare_albers(
     }
     let c_param = m1 * m1 + n * q1;
     let q0 = authalic_q(phi0, e, e2);
-    let rad0 = c_param - n * q0;
-    if rad0 < 0.0 {
+    let rad0_raw = c_param - n * q0;
+    let rad0 = if (-1.0e-12..0.0).contains(&rad0_raw) {
+        0.0
+    } else if rad0_raw < 0.0 {
         return Err(FullposError::InvalidArgument(
             "Albers origin latitude is outside projection domain".to_string(),
         ));
-    }
+    } else {
+        rad0_raw
+    };
     let rho0_a = rad0.sqrt() / n;
     let qp = if e2 < 1.0e-15 {
         2.0
@@ -2305,13 +2790,31 @@ fn forward_transverse_mercator(
     }
     let phi = lat_deg * DEG2RAD;
     let dlam = wrap_lon_rad_pm_pi(lon_deg * DEG2RAD - lon0_rad);
-    let chi = FRAC_PI_2 - 2.0 * conformal_t(phi, e).atan();
-    let (sc, cc) = chi.sin_cos();
+    // Equatorial elliptic branch cut: on an ellipsoid (e > 0), the conformal TM branch cut
+    // starts along the equator at |dlam| >= (1 - e) * pi/2 (~82.6 deg on WGS84).
+    if e > 1.0e-12 && phi.abs() < 2.0 * DEG2RAD && dlam.abs() >= (1.0 - e) * FRAC_PI_2 {
+        return (f64::NAN, f64::NAN);
+    }
     let (sl, cl) = dlam.sin_cos();
-    let u = cc * sl;
-    let h = sc.hypot(cc * cl);
-    let (xi, eta) = krueger_step(sc.atan2(cc * cl), (u / h).asinh(), alpha, 1.0);
-    (k_a * eta, k_a * xi - y_0)
+    let (xi0, eta0) = if (phi.abs() - FRAC_PI_2).abs() < 1.0e-14 {
+        (phi.signum() * FRAC_PI_2, 0.0)
+    } else {
+        let taup = karney_taup(phi, e);
+        (taup.atan2(cl), (sl / taup.hypot(cl)).asinh())
+    };
+    if !eta0.is_finite() || eta0.abs() > 10.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let (xi, eta) = krueger_step(xi0, eta0, alpha, 1.0);
+    if !xi.is_finite() || !eta.is_finite() || eta.abs() > 10.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let x = k_a * eta;
+    let y = k_a * xi - y_0;
+    if !x.is_finite() || !y.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    (x, y)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2331,9 +2834,16 @@ fn forward_albers(
         return (f64::NAN, f64::NAN);
     }
     let phi = lat_deg * DEG2RAD;
-    let c = c_param - n * authalic_q(phi, e, e2);
-    if c < 0.0 {
+    let c_raw = c_param - n * authalic_q(phi, e, e2);
+    let c = if (-1.0e-12..0.0).contains(&c_raw) {
+        0.0
+    } else if c_raw < 0.0 {
         return (f64::NAN, f64::NAN);
+    } else {
+        c_raw
+    };
+    if c == 0.0 {
+        return (0.0, a * rho0_a);
     }
     let rho_a = c.sqrt() / n;
     let theta = n * wrap_lon_rad_pm_pi(lon_deg * DEG2RAD - lon0_rad);
@@ -2354,18 +2864,25 @@ fn inverse_transverse_mercator(
     k_a: f64,
     y_0: f64,
     beta: &[f64; 6],
+    conformal_coeffs: &[f64; 6],
 ) -> (f64, f64, f64, f64, f64) {
     if !x.is_finite() || !y.is_finite() {
         return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
     }
     let xi_arg = (y + y_0) / k_a;
     let eta_arg = x / k_a;
+    if eta_arg.abs() > 10.0 {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
     let (xi, eta, p_d, q_d) = krueger_inv_with_deriv(xi_arg, eta_arg, beta);
+    if !xi.is_finite() || !eta.is_finite() || eta.abs() > 10.0 {
+        return (f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+    }
     let (sxi, cxi) = xi.sin_cos();
     let (sh_eta, ch_eta) = (eta.sinh(), eta.cosh());
     let chi = sxi.atan2(sh_eta.hypot(cxi));
     let lam = lon0_rad + sh_eta.atan2(cxi);
-    let phi = conformal_phi((FRAC_PI_4 - 0.5 * chi).tan(), e);
+    let phi = conformal_chi_to_phi(chi, e, e2, Some(conformal_coeffs));
 
     let r_den = sh_eta * sh_eta + cxi * cxi;
     let (sp, cp) = phi.sin_cos();
@@ -2386,6 +2903,39 @@ fn inverse_transverse_mercator(
         (k_a / a) * (1.0 - e2 * sp * sp).sqrt() / cp * r_den.sqrt() / p_d.hypot(q_d)
     };
     (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG), ca, sa, mf)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn inverse_transverse_mercator_latlon_only(
+    x: f64,
+    y: f64,
+    lon0_rad: f64,
+    e: f64,
+    e2: f64,
+    k_a: f64,
+    y_0: f64,
+    beta: &[f64; 6],
+    conformal_coeffs: &[f64; 6],
+) -> (f64, f64) {
+    if !x.is_finite() || !y.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let xi_arg = (y + y_0) / k_a;
+    let eta_arg = x / k_a;
+    if eta_arg.abs() > 10.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let (xi, eta) = krueger_step(xi_arg, eta_arg, beta, -1.0);
+    if !xi.is_finite() || !eta.is_finite() || eta.abs() > 10.0 {
+        return (f64::NAN, f64::NAN);
+    }
+    let (sxi, cxi) = xi.sin_cos();
+    let sh_eta = eta.sinh();
+    let chi = sxi.atan2(sh_eta.hypot(cxi));
+    let lam = lon0_rad + sh_eta.atan2(cxi);
+    let phi = conformal_chi_to_phi(chi, e, e2, Some(conformal_coeffs));
+    (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2446,6 +2996,49 @@ fn inverse_albers(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+fn inverse_albers_latlon_only(
+    x: f64,
+    y: f64,
+    lon0_rad: f64,
+    a: f64,
+    e: f64,
+    e2: f64,
+    n: f64,
+    c_param: f64,
+    rho0_a: f64,
+    qp: f64,
+) -> (f64, f64) {
+    if !x.is_finite() || !y.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    let mut xa = x / a;
+    let mut ya = rho0_a - y / a;
+    let mut rho = xa.hypot(ya);
+    if rho <= 1.0e-12 {
+        let q_apex = c_param / n;
+        if q_apex.abs() > qp * (1.0 + 1.0e-12) {
+            return (f64::NAN, f64::NAN);
+        }
+        let lat_deg = if n > 0.0 { 90.0 } else { -90.0 };
+        return (lat_deg, wrap_lon_deg_0_360(lon0_rad * RAD2DEG));
+    }
+    if n < 0.0 {
+        rho = -rho;
+        xa = -xa;
+        ya = -ya;
+    }
+    let q = (c_param - rho * rho * n * n) / n;
+    if q.abs() > qp * (1.0 + 1.0e-12) {
+        return (f64::NAN, f64::NAN);
+    }
+    let phi = geodetic_phi_from_q(q.clamp(-qp, qp), qp, e, e2);
+    let theta = xa.atan2(ya);
+    let lam = lon0_rad + theta / n;
+    (phi * RAD2DEG, wrap_lon_deg_0_360(lam * RAD2DEG))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn scale_albers(
     x: f64,
     y: f64,
@@ -2468,7 +3061,8 @@ fn scale_albers(
         if q_apex.abs() > qp * (1.0 + 1.0e-12) {
             return (f64::NAN, f64::NAN);
         }
-        return (1.0, 1.0);
+        let k_pole = n.abs().sqrt();
+        return (1.0 / k_pole, k_pole);
     }
     if n < 0.0 {
         rho = -rho;
@@ -2480,7 +3074,8 @@ fn scale_albers(
     let phi = geodetic_phi_from_q(q.clamp(-qp, qp), qp, e, e2);
     let m = conformal_m(phi, e2);
     if m <= 1.0e-14 {
-        return (1.0, 1.0);
+        let k_pole = n.abs().sqrt();
+        return (1.0 / k_pole, k_pole);
     }
     let k = (n * rho) / m;
     if k <= 1.0e-15 {
@@ -2909,5 +3504,219 @@ mod tests {
         };
         let (apex_la, apex_lo, _, _, _) = aea_nonpolar.inverse_with_rotation(0.0, rho0_m);
         assert!(apex_la.is_nan() && apex_lo.is_nan());
+    }
+
+    #[test]
+    fn clenshaw_conformal_and_authalic_helpers_and_karney_taup_accuracy() {
+        let wgs84_e2 = 1.0 - (6_356_752.314_245_179_f64 / 6_378_137.0_f64).powi(2);
+        let grs80_e2 = 1.0 - (6_356_752.314_140_356_f64 / 6_378_137.0_f64).powi(2);
+
+        for &e2 in &[0.0_f64, wgs84_e2, grs80_e2, 0.045, 0.12] {
+            let e = e2.sqrt();
+            let qp = if e2 < 1.0e-15 {
+                2.0
+            } else {
+                authalic_q(FRAC_PI_2, e, e2)
+            };
+            for deg in (-89_i32..=89_i32).step_by(7) {
+                let phi = (deg as f64) * DEG2RAD;
+                // Karney tau' vs conformal_t: tan(chi) == (1 - t^2) / (2 * t)
+                let t = conformal_t(phi, e);
+                let chi_ref = FRAC_PI_2 - 2.0 * t.atan();
+                let chi_taup = karney_taup(phi, e).atan();
+                assert!(
+                    (chi_taup - chi_ref).abs() <= 1.0e-15,
+                    "e2={e2}, deg={deg}: chi_taup={chi_taup} vs chi_ref={chi_ref}"
+                );
+
+                // conformal_phi 6th-order Karney Clenshaw roundtrip accuracy
+                let phi_c = conformal_phi(t, e);
+                let tol_c = if e2 < 0.02 {
+                    1.0e-15
+                } else if e2 < 0.05 {
+                    1.0e-11
+                } else {
+                    1.0e-13
+                };
+                assert!(
+                    (phi_c - phi).abs() <= tol_c,
+                    "conformal_phi e2={e2}, deg={deg}: err={}",
+                    (phi_c - phi).abs()
+                );
+                if e2 < 0.02 {
+                    assert!(
+                        (phi_c - phi).abs() * RAD2DEG < 1.0e-13,
+                        "conformal_phi deg err >= 1e-13: {}",
+                        (phi_c - phi).abs() * RAD2DEG
+                    );
+                }
+
+                // geodetic_phi_from_q: 3-term Clenshaw + 1 Newton polish reaches <= 1e-15
+                // forward-residual everywhere (angle error scaled by 1/cos(phi) conditioning).
+                let q = authalic_q(phi, e, e2);
+                let phi_q = geodetic_phi_from_q(q, qp, e, e2);
+                let tol_q = (1.0e-15 / phi.cos()).max(1.0e-15);
+                assert!(
+                    (phi_q - phi).abs() <= tol_q,
+                    "geodetic_phi_from_q e2={e2}, deg={deg}: err={}",
+                    (phi_q - phi).abs()
+                );
+                assert!(
+                    (authalic_q(phi_q, e, e2) - q).abs() <= 1.0e-15,
+                    "geodetic_phi_from_q residual e2={e2}, deg={deg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn polar_secant_albers_tmerc_branch_cut_and_hoisted_inverse_parity() {
+        let figures = [
+            ("sphere", 6_371_229.0_f64, 6_371_229.0_f64),
+            ("WGS84", 6_378_137.0_f64, 6_356_752.314_245_179_f64),
+            ("GRS80", 6_378_137.0_f64, 6_356_752.314_140_356_f64),
+        ];
+
+        // 1. Polar-secant Albers: lat2 = ±90 deg with lat0 = ±90 deg and oblique lat0.
+        for &(label, a, b) in &figures {
+            for &(lat1, lat2, lat0) in &[
+                (60.0_f64, 90.0_f64, 90.0_f64),
+                (60.0, 90.0, 45.0),
+                (-60.0, -90.0, -90.0),
+                (-60.0, -90.0, -45.0),
+            ] {
+                let spec = ProjectionSpec::Albers {
+                    lat1_deg: lat1,
+                    lat2_deg: lat2,
+                    lat0_deg: lat0,
+                    lon0_deg: 15.0,
+                    nx: 3,
+                    ny: 3,
+                    dx: 50_000.0,
+                    dy: 50_000.0,
+                    x0: -50_000.0,
+                    y0: -50_000.0,
+                    semi_major_axis: a,
+                    semi_minor_axis: b,
+                };
+                let prep = spec.prepare().unwrap();
+                let (n_val, rho0_a) = match prep {
+                    PreparedProjection::Albers { n, rho0_a, .. } => (n, rho0_a),
+                    _ => unreachable!(),
+                };
+                let (px, py) = prep.forward_point(lat2, 123.0);
+                assert!(
+                    px.abs() <= 1.0e-12 && (py - a * rho0_a).abs() <= 1.0e-9,
+                    "{label} ({lat1}, {lat2}, {lat0}): ({px}, {py}) vs (0, {})",
+                    a * rho0_a
+                );
+                let (h_pole, k_pole) = prep.scale_factors_at_xy(px, py);
+                assert!(
+                    (h_pole - 1.0 / n_val.abs().sqrt()).abs() <= 1.0e-12
+                        && (k_pole - n_val.abs().sqrt()).abs() <= 1.0e-12
+                        && (h_pole * k_pole - 1.0).abs() <= 1.0e-12,
+                    "{label} ({lat1}, {lat2}, {lat0}): h={h_pole}, k={k_pole}, n={n_val}"
+                );
+            }
+        }
+
+        // 2. Transverse Mercator equatorial elliptic branch cut vs valid high-dlam off-equator.
+        let tmerc = ProjectionSpec::TransverseMercator {
+            lat0_deg: 0.0,
+            lon0_deg: 0.0,
+            k0: 0.9996,
+            nx: 4,
+            ny: 4,
+            dx: 50_000.0,
+            dy: 50_000.0,
+            x0: -75_000.0,
+            y0: -75_000.0,
+            semi_major_axis: 6_378_137.0,
+            semi_minor_axis: 6_356_752.314_245_179,
+        };
+        let (bx, by) = tmerc
+            .forward(&[0.0, 0.0, 0.0, 0.0], &[85.0, 89.0, 90.0, 100.0])
+            .unwrap();
+        for i in 0..4 {
+            assert!(
+                bx[i].is_nan() && by[i].is_nan(),
+                "expected NaN on equatorial branch cut i={i}: ({}, {})",
+                bx[i],
+                by[i]
+            );
+        }
+        let (vx, vy) = tmerc.forward(&[45.0, 45.0], &[15.0, 90.0]).unwrap();
+        assert!(vx[0].is_finite() && vy[0].is_finite() && vx[1].is_finite() && vy[1].is_finite());
+        let (rla, rlo) = tmerc.inverse(&vx, &vy).unwrap();
+        assert!((rla[0] - 45.0).abs() < 1.0e-13 && (rlo[0] - 15.0).abs() < 1.0e-13);
+        assert!((rla[1] - 45.0).abs() <= 1.0e-10 && (rlo[1] - 90.0).abs() <= 1.0e-10);
+
+        // 3. inverse_latlon_only and hoisted Mercator / RotatedLatLon parity against pointwise inverse_with_rotation.
+        let specs = [
+            ProjectionSpec::Mercator {
+                lat_ts_deg: 20.0,
+                lat0_deg: 5.0,
+                lon0_deg: -15.0,
+                nx: 7,
+                ny: 5,
+                dx: 40_000.0,
+                dy: 35_000.0,
+                x0: -120_000.0,
+                y0: -70_000.0,
+                earth_radius: 6_371_229.0,
+            },
+            ProjectionSpec::RotatedLatLon {
+                south_pole_lat_deg: -35.0,
+                south_pole_lon_deg: 12.0,
+                angle_of_rotation_deg: 18.0,
+                rlat_start_deg: -6.0,
+                rlon_start_deg: -8.0,
+                dlat_deg: 2.5,
+                dlon_deg: 3.0,
+                nx: 7,
+                ny: 5,
+            },
+            ProjectionSpec::Laea {
+                lat0_deg: 52.0,
+                lon0_deg: 10.0,
+                nx: 6,
+                ny: 5,
+                dx: 50_000.0,
+                dy: 50_000.0,
+                x0: -125_000.0,
+                y0: -100_000.0,
+                semi_major_axis: 6_378_137.0,
+                semi_minor_axis: 6_356_752.314_245_179,
+            },
+            tmerc,
+        ];
+        for spec in &specs {
+            let prep = spec.prepare().unwrap();
+            let geom = spec.grid_latlon_and_rotation().unwrap();
+            let (sh, sk) = spec.grid_scale_factors().unwrap();
+            let mut xs = Vec::with_capacity(geom.ny * geom.nx);
+            let mut ys = Vec::with_capacity(geom.ny * geom.nx);
+            for iy in 0..geom.ny {
+                for ix in 0..geom.nx {
+                    let idx = iy * geom.nx + ix;
+                    let (x, y) = prep.grid_xy(ix, iy);
+                    xs.push(x);
+                    ys.push(y);
+                    let (la, lo, ca, sa, mf) = prep.inverse_with_rotation(x, y);
+                    assert!((geom.lats_deg[idx] - la).abs() <= 1.0e-13);
+                    assert!((geom.lons_deg[idx] - lo).abs() <= 1.0e-13);
+                    assert!((geom.cos_alpha[idx] - ca).abs() <= 1.0e-13);
+                    assert!((geom.sin_alpha[idx] - sa).abs() <= 1.0e-13);
+                    assert!((geom.map_factor[idx] - mf).abs() <= 1.0e-13);
+                    let (h_pt, k_pt) = prep.scale_factors_at_xy(x, y);
+                    assert!((sh[idx] - h_pt).abs() <= 1.0e-13 && (sk[idx] - k_pt).abs() <= 1.0e-13);
+                }
+            }
+            let (inv_la, inv_lo) = spec.inverse(&xs, &ys).unwrap();
+            for idx in 0..xs.len() {
+                assert!((inv_la[idx] - geom.lats_deg[idx]).abs() <= 1.0e-13);
+                assert!((inv_lo[idx] - geom.lons_deg[idx]).abs() <= 1.0e-13);
+            }
+        }
     }
 }

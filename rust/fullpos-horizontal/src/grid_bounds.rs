@@ -132,17 +132,35 @@ pub(crate) fn infer_regular_lon_bounds_asc(asc_lons: &[f64]) -> Result<Vec<f64>>
         }
         edges.push(asc_lons[0] + TWO_PI);
     } else {
-        let e0 = asc_lons[0] - 0.5 * d_first;
+        let mut e0 = asc_lons[0] - 0.5 * d_first;
         let mut en = asc_lons[nlon - 1] + 0.5 * d_last;
-        if ((en - e0) - TWO_PI).abs() <= mir_351_tol_rad {
-            // Snap exact full-circle periodic coverage under MIR-351 2-microdegree tolerance
-            en = e0 + TWO_PI;
-        } else if en - e0 > TWO_PI + mir_351_tol_rad {
+        if span > TWO_PI + mir_351_tol_rad {
             let over_span = en - e0;
             return Err(FullposError::InvalidGrid(format!(
                 "longitude span {:.6} deg exceeds 360 deg",
                 over_span.to_degrees()
             )));
+        }
+        if ((en - e0) - TWO_PI).abs() <= mir_351_tol_rad {
+            // Snap exact full-circle periodic coverage under MIR-351 2-microdegree tolerance
+            en = e0 + TWO_PI;
+        } else if en - e0 > TWO_PI + mir_351_tol_rad {
+            // Uniformly spaced grids whose inferred span exceeds 2*pi are invalid; non-uniform
+            // (stretched periodic) axes closing inside 2*pi infer boundary edges from the wrap gap.
+            let is_uniform = nlon >= 3
+                && asc_lons
+                    .windows(2)
+                    .all(|w| ((w[1] - w[0]) - d_first).abs() <= mir_351_tol_rad);
+            if is_uniform {
+                let over_span = en - e0;
+                return Err(FullposError::InvalidGrid(format!(
+                    "longitude span {:.6} deg exceeds 360 deg",
+                    over_span.to_degrees()
+                )));
+            }
+            let d_wrap = (asc_lons[0] + TWO_PI) - asc_lons[nlon - 1];
+            e0 = asc_lons[0] - 0.5 * d_wrap;
+            en = e0 + TWO_PI;
         }
         edges.push(e0);
         for c in 1..nlon {
@@ -151,4 +169,52 @@ pub(crate) fn infer_regular_lon_bounds_asc(asc_lons: &[f64]) -> Result<Vec<f64>>
         edges.push(en);
     }
     Ok(edges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infer_regular_lon_bounds_handles_stretched_periodic_and_rejects_invalid_spans() {
+        // Stretched global periodic irregular_ll axis where naive half-deltas exceed 360 deg.
+        let stretched_deg = [0.0_f64, 10.0, 60.0, 180.0, 300.0, 355.0];
+        let stretched_rad: Vec<f64> = stretched_deg.iter().map(|d| d.to_radians()).collect();
+        let edges = infer_regular_lon_bounds_asc(&stretched_rad).unwrap();
+        assert_eq!(edges.len(), stretched_rad.len() + 1);
+        assert!(((edges[stretched_rad.len()] - edges[0]) - TWO_PI).abs() <= 1.0e-15);
+        assert!((edges[0] - (-2.5_f64).to_radians()).abs() <= 1.0e-15);
+        assert!((edges[stretched_rad.len()] - 357.5_f64.to_radians()).abs() <= 1.0e-15);
+        for i in 0..stretched_rad.len() {
+            assert!(edges[i] < stretched_rad[i] && stretched_rad[i] < edges[i + 1]);
+        }
+
+        // Regional non-periodic grid keeps local half-deltas without wrapping to 2*pi.
+        let regional_rad: Vec<f64> = [10.0_f64, 20.0, 40.0, 70.0]
+            .iter()
+            .map(|d| d.to_radians())
+            .collect();
+        let reg_edges = infer_regular_lon_bounds_asc(&regional_rad).unwrap();
+        assert!((reg_edges[0] - 5.0_f64.to_radians()).abs() <= 1.0e-15);
+        assert!((reg_edges[4] - 85.0_f64.to_radians()).abs() <= 1.0e-15);
+
+        // Invalid spans (> 2*pi center span, or uniform spacing exceeding 2*pi) are rejected.
+        let over_center_span: Vec<f64> = [0.0_f64, 120.0, 240.0, 365.0]
+            .iter()
+            .map(|d| d.to_radians())
+            .collect();
+        assert!(matches!(
+            infer_regular_lon_bounds_asc(&over_center_span),
+            Err(FullposError::InvalidGrid(_))
+        ));
+
+        let over_uniform_span: Vec<f64> = [0.0_f64, 100.0, 200.0, 300.0]
+            .iter()
+            .map(|d| d.to_radians())
+            .collect();
+        assert!(matches!(
+            infer_regular_lon_bounds_asc(&over_uniform_span),
+            Err(FullposError::InvalidGrid(_))
+        ));
+    }
 }

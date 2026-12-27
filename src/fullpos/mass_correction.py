@@ -119,6 +119,7 @@ def _cached_gaussian_bridge(
     lat_step: float | None,
     lon_step: float | None,
     name: str,
+    kind: str = "regular_ll",
 ) -> tuple[Any, Any, GaussianGrid]:
     from .interpolation.regridder import Regridder
 
@@ -130,6 +131,7 @@ def _cached_gaussian_bridge(
         lon_step=lon_step,
         latitudes=latitudes,
         longitudes=longitudes,
+        kind=kind,
     )
     n_gauss = max(4, (nlat + 1) // 2)
     gg = parse_grid(f"F{n_gauss}")
@@ -148,6 +150,7 @@ def _get_bridge(ll_grid: RegularLatLonGrid) -> tuple[Any, Any, GaussianGrid]:
         ll_grid.lat_step,
         ll_grid.lon_step,
         ll_grid.name,
+        ll_grid.kind,
     )
 
 

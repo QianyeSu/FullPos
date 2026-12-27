@@ -698,22 +698,46 @@ fn compute_1d_lon_widths_rad(lons_deg: &[f64]) -> Result<Vec<f64>> {
             ));
         }
     }
+    if n == 0 {
+        return Ok(Vec::new());
+    }
     if n == 1 {
         return Ok(vec![TWO_PI]);
     }
     let mut widths = Vec::with_capacity(n);
-    let step_guess = (lons_deg[1] - lons_deg[0]).abs();
-    let total_span = (lons_deg[n - 1] - lons_deg[0]).abs() + step_guess;
-    let periodic = (total_span - 360.0).abs() < 1.5 * step_guess.max(1.0e-6);
+    let span = (lons_deg[n - 1] - lons_deg[0]).abs();
+    let d_first = (lons_deg[1] - lons_deg[0]).abs();
+    let d_last = (lons_deg[n - 1] - lons_deg[n - 2]).abs();
+    let tol = 1.0e-5_f64;
+    let periodic = if (span - 360.0).abs() <= tol {
+        true
+    } else if span < 360.0 - tol {
+        let d_wrap = 360.0 - span;
+        let est_span = span + 0.5 * (d_first + d_last);
+        let is_uniform = n == 2
+            || lons_deg
+                .windows(2)
+                .all(|w| ((w[1] - w[0]).abs() - d_first).abs() <= 1.0e-4 * d_first.max(1.0));
+        if is_uniform {
+            (est_span - 360.0).abs() <= 1.0e-3 * d_first.max(1.0)
+        } else {
+            (est_span >= 360.0 - tol
+                && (est_span - 360.0).abs() <= 1.0e-3 * d_first.max(d_last).max(1.0))
+                || (span >= 240.0 - tol && d_wrap <= d_first.max(d_last) + tol)
+        }
+    } else {
+        false
+    };
     if periodic {
+        let sgn = (lons_deg[1] - lons_deg[0]).signum();
         for i in 0..n {
             let prev = if i == 0 {
-                lons_deg[n - 1] - 360.0 * (lons_deg[1] - lons_deg[0]).signum()
+                lons_deg[n - 1] - 360.0 * sgn
             } else {
                 lons_deg[i - 1]
             };
             let next = if i + 1 == n {
-                lons_deg[0] + 360.0 * (lons_deg[1] - lons_deg[0]).signum()
+                lons_deg[0] + 360.0 * sgn
             } else {
                 lons_deg[i + 1]
             };
@@ -722,9 +746,9 @@ fn compute_1d_lon_widths_rad(lons_deg: &[f64]) -> Result<Vec<f64>> {
     } else {
         for i in 0..n {
             let w_deg = if i == 0 {
-                (lons_deg[1] - lons_deg[0]).abs()
+                d_first
             } else if i + 1 == n {
-                (lons_deg[n - 1] - lons_deg[n - 2]).abs()
+                d_last
             } else {
                 0.5 * (lons_deg[i + 1] - lons_deg[i - 1]).abs()
             };
@@ -3738,5 +3762,33 @@ mod tests {
         assert!(psi_hi[0].is_nan());
         assert_eq!(psi_hi[1], 7.25);
         assert_eq!(cnt_hi[1], 1);
+    }
+
+    #[test]
+    fn irregular_lon_widths_stretched_global_and_regional() {
+        let stretched_global = [0.0, 5.0, 100.0, 200.0, 300.0];
+        let w_sg = compute_1d_lon_widths_rad(&stretched_global).unwrap();
+        let sum_sg_deg: f64 = w_sg.iter().map(|r| r.to_degrees()).sum();
+        assert!((sum_sg_deg - 360.0).abs() <= 1.0e-12);
+
+        let stretched_global_2 = [0.0, 10.0, 60.0, 180.0, 300.0, 355.0];
+        let w_sg2 = compute_1d_lon_widths_rad(&stretched_global_2).unwrap();
+        let sum_sg2_deg: f64 = w_sg2.iter().map(|r| r.to_degrees()).sum();
+        assert!((sum_sg2_deg - 360.0).abs() <= 1.0e-12);
+
+        let regional_coarse = [0.0, 100.0, 200.0];
+        let w_reg = compute_1d_lon_widths_rad(&regional_coarse).unwrap();
+        let sum_reg_deg: f64 = w_reg.iter().map(|r| r.to_degrees()).sum();
+        assert!((sum_reg_deg - 300.0).abs() <= 1.0e-12);
+
+        let regional_stretched = [0.0, 5.0, 100.0, 200.0];
+        let w_reg_s = compute_1d_lon_widths_rad(&regional_stretched).unwrap();
+        let sum_reg_s_deg: f64 = w_reg_s.iter().map(|r| r.to_degrees()).sum();
+        assert!((sum_reg_s_deg - 252.5).abs() <= 1.0e-12);
+
+        let desc_global = [300.0, 200.0, 100.0, 5.0, 0.0];
+        let w_dg = compute_1d_lon_widths_rad(&desc_global).unwrap();
+        let sum_dg_deg: f64 = w_dg.iter().map(|r| r.to_degrees()).sum();
+        assert!((sum_dg_deg - 360.0).abs() <= 1.0e-12);
     }
 }

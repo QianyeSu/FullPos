@@ -92,6 +92,14 @@ pub fn order_as_near_chord2(hits: &mut [(u32, f64)], tol_m: f64) -> f64 {
     order_as_near_chord2_with_d2(hits, tol_m).0
 }
 
+#[inline(always)]
+fn maybe_within_chord_tol(d1: f64, d2: f64, tol_eff_sq: f64) -> bool {
+    let d1 = d1.max(0.0);
+    let d2 = d2.max(0.0);
+    let delta = (d2 - d1) - tol_eff_sq;
+    delta <= 0.0 || delta * delta <= 4.0 * tol_eff_sq * d1
+}
+
 #[inline(never)]
 fn order_as_near_chord2_with_d2(hits: &mut [(u32, f64)], tol_m: f64) -> (f64, f64) {
     let mut leader_d2 = 0.0_f64;
@@ -100,7 +108,8 @@ fn order_as_near_chord2_with_d2(hits: &mut [(u32, f64)], tol_m: f64) -> (f64, f6
     } else {
         0.0
     };
-    let fast_gap_d2 = tol_u * (tol_u + 4.0) * (1.0 + 1.0e-12) + TIE_ABS_TOL;
+    let tol_eff = tol_u + 1.0e-11 * (1.0 + tol_u);
+    let tol_eff_sq = tol_eff * tol_eff;
     let mut first = 0_usize;
     while first < hits.len() {
         leader_d2 = hits[first].1;
@@ -110,7 +119,7 @@ fn order_as_near_chord2_with_d2(hits: &mut [(u32, f64)], tol_m: f64) -> (f64, f6
             let d2 = hits[last].1;
             let in_group = if tol_m == 0.0 {
                 approx_eq_d2(d2, leader_d2)
-            } else if leader_d2 <= 4.01 && (d2 - leader_d2) > fast_gap_d2 {
+            } else if !maybe_within_chord_tol(leader_d2, d2, tol_eff_sq) {
                 false
             } else {
                 let nm = *nearest_m.get_or_insert_with(|| unit_chord2_to_chord_m(leader_d2));
@@ -908,12 +917,13 @@ impl SphereKdTree {
         if out.is_empty() {
             return;
         }
-        let fast_gap_d2 = tol_u * (tol_u + 4.0) * (1.0 + 1.0e-12) + TIE_ABS_TOL;
+        let tol_eff = tol_u + 1.0e-11 * (1.0 + tol_u);
+        let tol_eff_sq = tol_eff * tol_eff;
         let any_internal_tie = out.windows(2).any(|w| {
             if tol == 0.0 {
                 approx_eq_d2(w[1].1, w[0].1)
             } else {
-                w[0].1 > 4.01 || (w[1].1 - w[0].1) <= fast_gap_d2
+                maybe_within_chord_tol(w[0].1, w[1].1, tol_eff_sq)
             }
         });
         let possible_outside_tie = if tol == 0.0 {
@@ -1640,6 +1650,41 @@ mod tests {
                     assert!(unit_chord2_to_chord_m(d2) <= lim_m + 1.0e-6);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn kdtree_stable_tie_check_across_distance_scales() {
+        let arc_lon = |d_m: f64| 2.0 * (d_m / (2.0 * EARTH_RADIUS_M)).asin();
+        let mut scratch = KdScratch::new();
+        let mut out = Vec::new();
+
+        // Check zero, 1 km, 100 km, and ~10,000 km scales with tol_m = 1.0 m.
+        for &base_m in &[0.0_f64, 1_000.0, 100_000.0, 10_000_000.0] {
+            let lats = [0.0, 0.0, 0.0];
+            let lons = [
+                arc_lon(base_m + 0.8),
+                arc_lon(base_m),
+                arc_lon(base_m + 1.5),
+            ];
+            let tree = SphereKdTree::build(&lats, &lons).unwrap();
+            let q = latlon_to_unit_xyz(0.0, 0.0);
+            tree.k_nearest_stable(q, 2, 1.0, &mut scratch, &mut out);
+            assert_eq!(
+                out.iter().map(|h| h.0).collect::<Vec<_>>(),
+                vec![0, 1],
+                "scale base_m={base_m} failed exact tolerance grouping"
+            );
+
+            // Confirm maybe_within_chord_tol agrees with exact chord difference.
+            let tol_u = 1.0 / EARTH_RADIUS_M;
+            let tol_eff = tol_u + 1.0e-11 * (1.0 + tol_u);
+            let tol_eff_sq = tol_eff * tol_eff;
+            let d_near = dist2_xyz(q, latlon_to_unit_xyz(0.0, arc_lon(base_m)));
+            let d_tie = dist2_xyz(q, latlon_to_unit_xyz(0.0, arc_lon(base_m + 0.8)));
+            let d_far = dist2_xyz(q, latlon_to_unit_xyz(0.0, arc_lon(base_m + 1.5)));
+            assert!(maybe_within_chord_tol(d_near, d_tie, tol_eff_sq));
+            assert!(!maybe_within_chord_tol(d_near, d_far, tol_eff_sq));
         }
     }
 }

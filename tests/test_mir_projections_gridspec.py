@@ -7,20 +7,29 @@ import numpy as np
 import pytest
 
 from fullpos import (
+    CurvilinearGrid,
     RegularLatLonGrid,
+    UnstructuredGrid,
     albers_grid,
+    crop_area,
+    curvilinear_grid,
     from_grid_spec,
     irregular_latlon_grid,
     is_irregular_latlon_grid,
+    laea_grid,
     lambert_conformal_grid,
     lambert_lam_grid,
     lfric_cubed_sphere_grid,
+    mercator_grid,
     named_grid,
+    polar_stereographic_grid,
     rotated_latlon_grid,
+    shift_longitude,
+    space_view_grid,
     to_grid_spec,
     transverse_mercator_grid,
 )
-from fullpos.grids import parse_grid
+from fullpos.grids import infer_grid_from_attrs, parse_grid
 from fullpos.interpolation import regrid
 from fullpos.regridder import Regridder, load_weights
 
@@ -418,3 +427,495 @@ def test_lfric_golden_coordinates_and_rotations() -> None:
     eq_sp = lfric_cubed_sphere_grid(n, arrangement="V", target_south_pole=[190.0, -90.0])
     np.testing.assert_allclose(eq_null.lats, eq_sp.lats, atol=1.0e-12)
     np.testing.assert_allclose(_wrap_dlon(eq_null.lons, eq_sp.lons), 0.0, atol=1.0e-12)
+
+
+def test_gribx_spec_none_fields_nondyadic_and_projection_shapes() -> None:
+    # Lowercase gribx regular_ll + non-dyadic endpoint clamping
+    g_ll = from_grid_spec(
+        {
+            "family": "regular_ll",
+            "grid_type": "regular_ll",
+            "ni": 14,
+            "nj": 8,
+            "di": 25.714286,
+            "dj": 25.714286,
+            "lat_first": 90.0,
+            "lat_last": -90.0,
+            "lon_first": 0.0,
+            "lon_last": 334.285714,
+            "scanning": {"i_scans_negatively": False, "j_scans_positively": False},
+            "earth": {"is_oblate": False, "radius_m": None},
+        }
+    )
+    assert isinstance(g_ll, RegularLatLonGrid)
+    assert (g_ll.nlat, g_ll.nlon) == (8, 14)
+    assert g_ll.lat_values()[0] == pytest.approx(90.0)
+    assert g_ll.lat_values()[-1] == pytest.approx(-90.0)
+    assert g_ll.lon_values()[-1] == pytest.approx(334.285714)
+
+    # Projection families with lowercase ni/nj and explicit None optional fields
+    g_laea = from_grid_spec(
+        {
+            "family": "projection",
+            "grid_type": "lambert_azimuthal_equal_area",
+            "ni": 4,
+            "nj": 3,
+            "dx_m": 5000.0,
+            "dy_m": 5000.0,
+            "standard_parallel": 52.0,
+            "central_longitude": 10.0,
+            "lat_first": 45.0,
+            "lon_first": 5.0,
+            "angle_of_rotation": None,
+            "scanning": {"i_scans_negatively": False, "j_scans_positively": True},
+            "earth": {
+                "is_oblate": True,
+                "major_axis_m": 6_378_137.0,
+                "minor_axis_m": 6_356_752.314,
+                "radius_m": None,
+            },
+        }
+    )
+    assert g_laea.shape == (3, 4)
+
+    g_lam = from_grid_spec(
+        {
+            "family": "projection",
+            "grid_type": "lambert",
+            "ni": 4,
+            "nj": 3,
+            "dx_m": 5000.0,
+            "dy_m": 5000.0,
+            "latin1": 45.0,
+            "latin2": 45.0,
+            "lad": 45.0,
+            "lov": 10.0,
+            "lat_first": 44.0,
+            "lon_first": 9.0,
+            "angle_of_rotation": None,
+            "scanning": {"i_scans_negatively": False, "j_scans_positively": True},
+            "earth": {"is_oblate": False, "radius_m": 6_371_229.0},
+        }
+    )
+    assert g_lam.shape == (3, 4)
+
+    # varres_ll routes to irregular_latlon_grid even with dx_m=None/dy_m=None
+    g_varres = from_grid_spec(
+        {
+            "family": "projection",
+            "grid_type": "varres_ll",
+            "ni": 3,
+            "nj": 2,
+            "dx_m": None,
+            "dy_m": None,
+            "latitudes_1d": [10.0, 20.0],
+            "longitudes_1d": [1.0, 2.5, 5.0],
+            "scanning": {"i_scans_negatively": False, "j_scans_positively": False},
+            "earth": {"is_oblate": False, "radius_m": None},
+        }
+    )
+    assert is_irregular_latlon_grid(g_varres)
+    np.testing.assert_allclose(g_varres.lat_values(), [10.0, 20.0])
+    np.testing.assert_allclose(g_varres.lon_values(), [1.0, 2.5, 5.0])
+
+    # rotated_ll without di_deg/dj_deg derives steps across scan modes & antimeridian
+    g_rot = from_grid_spec(
+        {
+            "family": "projection",
+            "grid_type": "rotated_ll",
+            "ni": 4,
+            "nj": 3,
+            "lat_first": 5.0,
+            "lat_last": -5.0,
+            "lon_first": 355.0,
+            "lon_last": 10.0,
+            "lat_south_pole": -35.0,
+            "lon_south_pole": 15.0,
+            "angle_of_rotation": 20.0,
+            "scanning": {"i_scans_negatively": False, "j_scans_positively": False},
+            "earth": {"is_oblate": False, "radius_m": 6_367_470.0},
+        }
+    )
+    assert g_rot.shape == (3, 4)
+    assert g_rot.dlon == pytest.approx(5.0)
+    assert g_rot.dlat == pytest.approx(-5.0)
+
+    # transverse_mercator with x1/y1 origin and zero-increment fallback
+    g_tm_zero = from_grid_spec(
+        {
+            "family": "projection",
+            "grid_type": "transverse_mercator",
+            "ni": 4,
+            "nj": 3,
+            "dx_m": 0.0,
+            "dy_m": 0.0,
+            "lat_first": 0.0,
+            "lon_first": 9.0,
+            "lat0": 0.0,
+            "lon0": 9.0,
+            "scale_factor": 0.9996,
+            "false_easting": 500_000.0,
+            "false_northing": 0.0,
+            "x1": 490_000.0,
+            "y1": 1_000_000.0,
+            "x2": 493_000.0,
+            "y2": 1_002_000.0,
+            "scanning": {"i_scans_negatively": False, "j_scans_positively": True},
+            "earth": {"is_oblate": False, "radius_m": 6_367_470.0},
+        }
+    )
+    assert g_tm_zero.x0 == pytest.approx(-10_000.0)
+    assert g_tm_zero.y0 == pytest.approx(1_000_000.0)
+    assert g_tm_zero.dx == pytest.approx(1_000.0)
+    assert g_tm_zero.dy == pytest.approx(1_000.0)
+
+    # Regional regular_gg must not silently expand to global F{N}
+    with pytest.raises(ValueError, match="regional regular_gg"):
+        from_grid_spec(
+            {
+                "family": "regular_gg",
+                "grid_type": "regular_gg",
+                "N": 8,
+                "number_of_points": 24,
+                "scanning": {},
+                "earth": {},
+            }
+        )
+
+
+def test_gribx_live_all_templates_and_scan_modes(tmp_path) -> None:
+    gribx_mod = pytest.importorskip("gribx")
+    eccodes_mod = pytest.importorskip("eccodes")
+
+    def _roundtrip_grib2(name: str, kv: dict[str, object], npts: int):
+        gid = eccodes_mod.codes_grib_new_from_samples("GRIB2")
+        try:
+            for k, v in kv.items():
+                if isinstance(v, (list, tuple)):
+                    eccodes_mod.codes_set_array(gid, k, v)
+                else:
+                    eccodes_mod.codes_set(gid, k, v)
+            eccodes_mod.codes_set_values(gid, np.zeros(npts, dtype=np.float64))
+            path = tmp_path / f"{name}.grib2"
+            with open(path, "wb") as f:
+                eccodes_mod.codes_write(gid, f)
+        finally:
+            eccodes_mod.codes_release(gid)
+        idx = gribx_mod.GribIndex.open(str(path))
+        spec = idx.grid_spec(0)
+        coords = idx.grid_coordinates(0)
+        grid = from_grid_spec(spec)
+        return grid, np.asarray(coords["latitudes"], dtype=np.float64), np.asarray(coords["longitudes"], dtype=np.float64)
+
+    # Oblate space_view across all 4 scan modes (asymmetric xp/yp/xo/yo)
+    for sc in (0x00, 0x40, 0x80, 0xC0):
+        grid_sv, gx_lat, gx_lon = _roundtrip_grib2(
+            f"sv_{sc:#x}",
+            {
+                "gridDefinitionTemplateNumber": 90,
+                "Nx": 6,
+                "Ny": 5,
+                "dx": 12,
+                "dy": 12,
+                "XpInGridLengths": 1.5,
+                "YpInGridLengths": 1.0,
+                "Xo": 0,
+                "Yo": 0,
+                "latitudeOfSubSatellitePointInDegrees": 0.0,
+                "longitudeOfSubSatellitePointInDegrees": 0.0,
+                "NrInRadiusOfEarth": 6.6107,
+                "shapeOfTheEarth": 5,
+                "scanningMode": sc,
+            },
+            30,
+        )
+        np.testing.assert_allclose(grid_sv.lat_values(), gx_lat, atol=1.0e-11)
+        np.testing.assert_allclose(_wrap_dlon(grid_sv.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+
+    # Lambert, Mercator, Polar Stereographic across scan modes
+    for sc in (0x00, 0x40, 0x80, 0xC0):
+        g_lam, gx_lat, gx_lon = _roundtrip_grib2(
+            f"lam_{sc:#x}",
+            {
+                "gridType": "lambert",
+                "Nx": 4,
+                "Ny": 3,
+                "DxInMetres": 5000.0,
+                "DyInMetres": 5000.0,
+                "LaDInDegrees": 45.0,
+                "LoVInDegrees": 10.0,
+                "Latin1InDegrees": 30.0,
+                "Latin2InDegrees": 60.0,
+                "latitudeOfFirstGridPointInDegrees": 44.0,
+                "longitudeOfFirstGridPointInDegrees": 9.0,
+                "scanningMode": sc,
+            },
+            12,
+        )
+        np.testing.assert_allclose(g_lam.lat_values(), gx_lat, atol=1.0e-11)
+        np.testing.assert_allclose(_wrap_dlon(g_lam.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+
+        g_merc, gx_lat, gx_lon = _roundtrip_grib2(
+            f"merc_{sc:#x}",
+            {
+                "gridType": "mercator",
+                "Ni": 4,
+                "Nj": 3,
+                "DiInMetres": 10000.0,
+                "DjInMetres": 10000.0,
+                "LaDInDegrees": 20.0,
+                "orientationOfTheGridInDegrees": 15.0,
+                "latitudeOfFirstGridPointInDegrees": 10.0,
+                "longitudeOfFirstGridPointInDegrees": 5.0,
+                "latitudeOfLastGridPointInDegrees": 12.0,
+                "longitudeOfLastGridPointInDegrees": 8.0,
+                "scanningMode": sc,
+            },
+            12,
+        )
+        np.testing.assert_allclose(g_merc.lat_values(), gx_lat, atol=1.0e-11)
+        np.testing.assert_allclose(_wrap_dlon(g_merc.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+
+        g_ps, gx_lat, gx_lon = _roundtrip_grib2(
+            f"ps_{sc:#x}",
+            {
+                "gridType": "polar_stereographic",
+                "Nx": 4,
+                "Ny": 3,
+                "DxInMetres": 10000.0,
+                "DyInMetres": 10000.0,
+                "LaDInDegrees": -60.0,
+                "orientationOfTheGridInDegrees": 0.0,
+                "projectionCentreFlag": 128,
+                "latitudeOfFirstGridPointInDegrees": -65.0,
+                "longitudeOfFirstGridPointInDegrees": 20.0,
+                "scanningMode": sc,
+            },
+            12,
+        )
+        np.testing.assert_allclose(g_ps.lat_values(), gx_lat, atol=1.0e-11)
+        np.testing.assert_allclose(_wrap_dlon(g_ps.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+
+    # Transverse Mercator with zero increments
+    g_tm, gx_lat, gx_lon = _roundtrip_grib2(
+        "tmerc_zero",
+        {
+            "gridDefinitionTemplateNumber": 12,
+            "Ni": 4,
+            "Nj": 3,
+            "latitudeOfReferencePointInDegrees": 0.0,
+            "longitudeOfReferencePointInDegrees": 9.0,
+            "scaleFactorAtReferencePoint": 0.9996,
+            "XR": 50_000_000,
+            "YR": 0,
+            "resolutionAndComponentFlags": 0,
+            "X1": 49_000_000,
+            "Y1": 100_000_000,
+            "X2": 49_300_000,
+            "Y2": 100_200_000,
+            "jScansPositively": 1,
+        },
+        12,
+    )
+    np.testing.assert_allclose(g_tm.lat_values(), gx_lat, atol=1.0e-11)
+    np.testing.assert_allclose(_wrap_dlon(g_tm.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+
+    # Regional regular_gg crops to exact Gaussian latitudes
+    from fullpos.grids import gaussian_latitudes
+
+    glats_8 = gaussian_latitudes(16)
+    g_gg_sub, gx_lat, gx_lon = _roundtrip_grib2(
+        "reg_gg_sub",
+        {
+            "gridType": "regular_gg",
+            "Ni": 6,
+            "Nj": 4,
+            "N": 8,
+            "latitudeOfFirstGridPointInDegrees": float(glats_8[3]),
+            "longitudeOfFirstGridPointInDegrees": 11.25,
+            "latitudeOfLastGridPointInDegrees": float(glats_8[6]),
+            "longitudeOfLastGridPointInDegrees": 67.5,
+            "iDirectionIncrementInDegrees": 11.25,
+        },
+        24,
+    )
+    assert isinstance(g_gg_sub, RegularLatLonGrid)
+    assert (g_gg_sub.nlat, g_gg_sub.nlon) == (4, 6)
+    np.testing.assert_allclose(g_gg_sub.lat_values(), gx_lat, atol=1.0e-5)
+    np.testing.assert_allclose(_wrap_dlon(g_gg_sub.lon_values(), gx_lon), 0.0, atol=1.0e-5)
+
+
+def test_named_grid_recursion_presets_lfric_and_gridspec_contracts() -> None:
+    # Malformed CS-LFR-* raises ValueError cleanly (no RecursionError), and separators match
+    for bad in ("CS-LFR-0", "CS-LFR-bad", "CS_LFR_0", "CS-LFR-4-Z"):
+        with pytest.raises(ValueError):
+            parse_grid(bad)
+        with pytest.raises(ValueError):
+            named_grid(bad)
+
+    assert parse_grid("CS_LFR-4") == named_grid("CS_LFR-4") == parse_grid("CS-LFR-4-C")
+
+    # Cropped or custom-named presets must emit full specs, never {"grid": preset_name}
+    efas = named_grid("LAEA-EFAS-5km")
+    cropped = crop_area(efas, (55.0, 5.0, 48.0, 15.0))
+    assert cropped.name is None
+    cropped_rt = from_grid_spec(to_grid_spec(cropped))
+    assert cropped_rt == cropped
+
+    custom_efas = laea_grid(nx=4, ny=4, dx=5000.0, lat0=52.0, lon0=10.0, name="LAEA-EFAS-5km")
+    assert "grid" not in to_grid_spec(custom_efas)
+    assert from_grid_spec(to_grid_spec(custom_efas)) == custom_efas
+
+    custom_lfric = UnstructuredGrid(lats=[0.0, 1.0], lons=[0.0, 1.0], name="CS-LFR-4")
+    assert "grid" not in to_grid_spec(custom_lfric)
+
+    # Stretched & rotated LFRic roundtrips bit-for-bit via equatorial_latitude & target_south_pole
+    lfric_sr = lfric_cubed_sphere_grid(
+        8, arrangement="V", equatorial_latitude=30.0, target_north_pole=[15.0, 50.0]
+    )
+    sr_spec = to_grid_spec(lfric_sr)
+    assert sr_spec["equatorial_latitude"] == pytest.approx(30.0)
+    assert "target_south_pole" in sr_spec
+    lfric_rt = from_grid_spec(sr_spec)
+    np.testing.assert_allclose(lfric_rt.lats, lfric_sr.lats, atol=1.0e-12)
+    np.testing.assert_allclose(_wrap_dlon(lfric_rt.lons, lfric_sr.lons), 0.0, atol=1.0e-12)
+
+    # Regular_ll shorthand and singular axes
+    assert from_grid_spec({"grid": [10.0, 10.0]}) == parse_grid("LL10")
+    assert from_grid_spec({"type": "regular_ll", "grid": [10.0, 5.0]}) == parse_grid("LL5x10")
+    g_sing = from_grid_spec({"type": "regular_ll", "latitude": [20.0, 10.0], "longitude": [0.0, 10.0]})
+    assert (g_sing.nlat, g_sing.nlon) == (2, 2)
+
+    # Gaussian spec validation
+    with pytest.raises(ValueError, match="pl"):
+        from_grid_spec({"type": "reduced_gg", "n": 16})
+    with pytest.raises(ValueError, match="n"):
+        from_grid_spec({"type": "regular_gg"})
+
+    # Polar stereographic hemisphere inference from negative standard_parallel
+    ps_sh = from_grid_spec(
+        {
+            "type": "polar_stereographic",
+            "standard_parallel": -60.0,
+            "nx": 4,
+            "ny": 4,
+            "dx": 10_000.0,
+            "dy": 10_000.0,
+        }
+    )
+    assert ps_sh.north_pole is False
+    assert ps_sh.lat_ts == pytest.approx(-60.0)
+
+    # Flat rotated_latlon with dlon/dlat
+    rot_flat = from_grid_spec(
+        {
+            "type": "rotated_latlon",
+            "nx": 5,
+            "ny": 4,
+            "dlon": 1.0,
+            "dlat": 1.5,
+            "south_pole_lat": -35.0,
+            "south_pole_lon": 15.0,
+        }
+    )
+    assert rot_flat.shape == (4, 5)
+    assert rot_flat.dlon == pytest.approx(1.0)
+    assert rot_flat.dlat == pytest.approx(1.5)
+
+    # Axis step == 0 and descending 2-tuple mismatch validation
+    with pytest.raises(ValueError, match="zero"):
+        from_grid_spec({"type": "laea", "x": [0.0, 10_000.0], "y": [0.0, 10_000.0], "grid": [0.0, 10_000.0]})
+    with pytest.raises(ValueError, match="incompatible"):
+        from_grid_spec({"type": "laea", "x": [0.0, 40_000.0], "y": [40_000.0, 0.0], "grid": [10_000.0, 10_000.0]})
+
+    # lambert_conformal preserves south_pole_lat=0.0; lambert_lam_grid rejects non-zero angle_of_rotation
+    lcc_eq = lambert_conformal_grid(nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat1=45.0, south_pole_lat=0.0)
+    assert from_grid_spec(to_grid_spec(lcc_eq)) == lcc_eq
+    with pytest.raises(ValueError, match="Lambert: rotation"):
+        lambert_lam_grid(nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat1=45.0, angle_of_rotation=30.0)
+
+    # ProjectedGrid preserves semi_minor_axis when semi_major_axis is None
+    tm_b_only = transverse_mercator_grid(
+        nx=4, ny=4, dx=10_000.0, earth_radius=6_378_137.0, semi_minor_axis=6_356_752.314_245
+    )
+    assert from_grid_spec(to_grid_spec(tm_b_only)) == tm_b_only
+
+    # CurvilinearGrid roundtrip
+    cg = curvilinear_grid(
+        np.array([[10.0, 11.0], [20.0, 21.0]]),
+        np.array([[0.0, 5.0], [0.5, 5.5]]),
+        periodic_x=True,
+        name="orca_sample",
+    )
+    assert isinstance(from_grid_spec(to_grid_spec(cg)), CurvilinearGrid)
+    assert from_grid_spec(to_grid_spec(cg)) == cg
+
+
+def test_irregular_ll_attrs_area_shift_and_domain_masks() -> None:
+    # infer_grid_from_attrs handles irregular_ll when coordinate arrays are provided and rejects bare attrs clearly
+    ill_inferred = infer_grid_from_attrs(
+        {
+            "GRIB_gridType": "irregular_ll",
+            "latitudes": [-20.0, 0.0, 35.0],
+            "longitudes": [10.0, 45.0, 120.0],
+        }
+    )
+    assert is_irregular_latlon_grid(ill_inferred)
+    with pytest.raises(ValueError, match="irregular_ll"):
+        infer_grid_from_attrs({"GRIB_gridType": "irregular_ll", "GRIB_Ni": 3, "GRIB_Nj": 3})
+
+    # crop_area and shift_longitude preserve kind="irregular_ll"
+    ill = irregular_latlon_grid([-40.0, -10.0, 5.0, 30.0, 60.0], [0.0, 15.0, 60.0, 180.0, 300.0, 350.0])
+    arr = np.arange(ill.size, dtype=np.float64).reshape((ill.nlat, ill.nlon))
+    _, sub_grid = crop_area(arr, (40.0, 10.0, -15.0, 200.0), grid=ill, return_grid=True)
+    assert is_irregular_latlon_grid(sub_grid)
+
+    _, shifted_grid = shift_longitude(arr, convention="[-180, 180)", grid=ill, return_grid=True)
+    assert is_irregular_latlon_grid(shifted_grid)
+    shifted_obj = shift_longitude(ill, convention="[-180, 180)")
+    assert is_irregular_latlon_grid(shifted_obj)
+
+    # earth_disk_mask supports finite-coordinate masking across space_view, albers, and laea
+    sv = space_view_grid(nx=7, ny=7, dx=0.08)
+    assert not bool(sv.earth_disk_mask().all())
+
+    aea_off = albers_grid(
+        nx=5, ny=5, dx=2_500_000.0, dy=2_500_000.0, x0=-5_000_000.0, y0=-2_000_000.0,
+        lat1=30.0, lat2=60.0, lat0=45.0, lon0=0.0,
+    )
+    aea_mask = aea_off.earth_disk_mask()
+    assert aea_mask.shape == aea_off.shape
+    assert bool(aea_mask.any()) and not bool(aea_mask.all())
+    assert np.array_equal(aea_mask, np.isfinite(aea_off.lat_values()) & np.isfinite(aea_off.lon_values()))
+
+    laea_off = laea_grid(nx=5, ny=5, dx=5_000_000.0, dy=5_000_000.0, lat0=45.0, lon0=0.0)
+    laea_mask = laea_off.earth_disk_mask()
+    assert laea_mask.shape == laea_off.shape
+    assert bool(laea_mask.any()) and not bool(laea_mask.all())
+    assert np.array_equal(laea_mask, np.isfinite(laea_off.lat_values()) & np.isfinite(laea_off.lon_values()))
+
+    # Spherical-only Mercator/Lambert ignore semi-axes in CF mapping and preserve finite domain mask
+    m_grid = mercator_grid(nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat_ts=20.0, lat0=10.0, lon0=5.0)
+    assert bool(m_grid.earth_disk_mask().all())
+    ps_grid = polar_stereographic_grid(nx=4, ny=4, dx=10_000.0, dy=10_000.0, north_pole=True)
+    assert bool(ps_grid.earth_disk_mask().all())
+
+
+def test_grid_predicates_and_regrid_accept_json_and_dict_specs() -> None:
+    from fullpos.grids import is_healpix_grid, is_regular_latlon_grid
+
+    hp_json = json.dumps({"type": "healpix", "nside": 4, "ordering": "ring"})
+    assert is_healpix_grid(hp_json) is True
+    assert is_healpix_grid({"type": "healpix", "nside": 4}) is True
+    assert is_healpix_grid({"grid": "H4"}) is True
+    assert is_healpix_grid('{"type": "regular_ll", "grid": [10.0, 10.0]}') is False
+    assert is_healpix_grid("{bad json") is False
+
+    assert is_regular_latlon_grid({"grid": [10.0, 10.0]}) is True
+    assert is_regular_latlon_grid('{"grid": [10.0, 10.0]}') is True
+    assert is_irregular_latlon_grid(json.dumps({"type": "irregular_ll", "latitudes": [0.0, 1.0], "longitudes": [0.0, 1.0]})) is True
+
+    xr = pytest.importorskip("xarray")
+    da_hp = xr.DataArray(np.ones((192,), dtype=np.float64), dims=("values",))
+    out = regrid(da_hp, source_grid=hp_json, target_grid={"grid": [10.0, 10.0]}, method="nearest")
+    assert out.shape == (18, 36)

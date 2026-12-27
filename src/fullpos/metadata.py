@@ -7,6 +7,7 @@ CF-1.8 CRS references across regridding, cropping, and longitude-shifting operat
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime
 
 import numpy as np
@@ -158,7 +159,11 @@ def resolve_source_grid(obj, source_grid=None):
         return source_grid
     if source_grid is None:
         return infer_source_grid(obj)
-    text = str(source_grid).strip()
+    if isinstance(source_grid, Mapping):
+        return parse_grid(source_grid)
+    if not isinstance(source_grid, str):
+        return parse_grid(source_grid)
+    text = source_grid.strip()
     if text.upper().startswith("N"):
         n = _resolution_from_name(text)
         if n is not None:
@@ -185,7 +190,11 @@ def resolve_target_grid(obj, target_grid):
     """
     if isinstance(target_grid, _GRID_DESCRIPTOR_TYPES):
         return target_grid
-    text = str(target_grid).strip()
+    if isinstance(target_grid, Mapping):
+        return parse_grid(target_grid)
+    if not isinstance(target_grid, str):
+        return parse_grid(target_grid)
+    text = target_grid.strip()
     if text.upper().startswith("N"):
         n = _resolution_from_name(text)
         if n is not None:
@@ -370,7 +379,7 @@ def update_cropped_grid_attrs(
     if keep_crs:
         _preserve_crs_attrs(attrs, out)
 
-    if grid_kind in {"regular_ll", "regular_gg"}:
+    if grid_kind in {"regular_ll", "regular_gg", "irregular_ll"}:
         assert lats is not None and lons is not None
         lat_arr = np.asarray(lats, dtype=np.float64).reshape(-1)
         lon_arr = np.asarray(lons, dtype=np.float64).reshape(-1)
@@ -386,14 +395,20 @@ def update_cropped_grid_attrs(
         out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_arr[-1])
         out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0]))
         out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1]))
-        out["GRIB_iScansNegatively"] = 0
+        out["GRIB_iScansNegatively"] = (
+            1
+            if (grid_kind == "irregular_ll" and nlon > 1 and float(lon_arr[-1]) < float(lon_arr[0]))
+            else 0
+        )
         out["GRIB_jScansPositively"] = 1 if (nlat > 1 and float(lat_arr[-1]) > float(lat_arr[0])) else 0
-        if nlon > 1:
-            out["GRIB_iDirectionIncrementInDegrees"] = float(abs(lon_arr[1] - lon_arr[0]))
         if grid_kind == "regular_ll":
+            if nlon > 1:
+                out["GRIB_iDirectionIncrementInDegrees"] = float(abs(lon_arr[1] - lon_arr[0]))
             if nlat > 1:
                 out["GRIB_jDirectionIncrementInDegrees"] = float(abs(lat_arr[1] - lat_arr[0]))
-        else:
+        elif grid_kind == "regular_gg":
+            if nlon > 1:
+                out["GRIB_iDirectionIncrementInDegrees"] = float(abs(lon_arr[1] - lon_arr[0]))
             n_val = (
                 int(grid.n)
                 if isinstance(grid, GaussianGrid)
@@ -505,12 +520,19 @@ def update_shifted_longitude_attrs(
         for k, v in grid.to_grib_attrs().items():
             out.setdefault(k, v)
 
-    if lons is not None and grid_kind in {"regular_ll", "regular_gg", "reduced_gg", "curvilinear", "projected"}:
+    if lons is not None and grid_kind in {
+        "regular_ll",
+        "irregular_ll",
+        "regular_gg",
+        "reduced_gg",
+        "curvilinear",
+        "projected",
+    }:
         lon_arr = np.asarray(lons, dtype=np.float64).reshape(-1)
         if lon_arr.size > 0:
             out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0]))
             out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1]))
-        if grid_kind in {"regular_ll", "regular_gg", "reduced_gg"}:
+        if grid_kind in {"regular_ll", "irregular_ll", "regular_gg", "reduced_gg"}:
             out["GRIB_iScansNegatively"] = 0
     return out
 
