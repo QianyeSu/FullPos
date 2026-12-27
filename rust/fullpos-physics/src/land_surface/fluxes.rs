@@ -1218,18 +1218,25 @@ fn sppgust_point_core(
     let zff10 = u10m.hypot(v10m);
     let stab_ratio = ls.rugna / ls.rugnb;
     let ustar3 = ustar * ustar * ustar;
-    if ustar3 < f64::MIN_POSITIVE {
-        // `ustar^3` underflowed, so `zeta = -h * kappa * buom / ustar^3` is not representable.
-        // For `buom > 0` use `ustar * cbrt(1 - r * zeta) = cbrt(ustar^3 + r * h * kappa * buom)`,
-        // otherwise (`zeta >= 0`) the stability factor is exactly one.
-        let drive = ls.pbl_height_m * ls.kappa * buom;
+    let drive = ls.pbl_height_m * ls.kappa * buom;
+    let zidl = -drive / ustar3;
+    if ustar3 < f64::MIN_POSITIVE || !zidl.is_finite() {
+        // `ustar^3` underflowed or `zeta = -h * kappa * buom / ustar^3` overflowed, so `zeta` is
+        // not representable. For `buom > 0` use
+        // `ustar * cbrt(1 - r * zeta) = cbrt(ustar^3 + r * h * kappa * buom)` (factorised when the
+        // sum itself overflows), otherwise (`zeta >= 0`) the stability factor is exactly one.
         return if drive > 0.0 {
-            zff10 + ls.rugn * (ustar3 + stab_ratio * drive).cbrt()
+            let sum = ustar3 + stab_ratio * drive;
+            let cube = if sum.is_finite() {
+                sum.cbrt()
+            } else {
+                (stab_ratio * ls.pbl_height_m * ls.kappa).cbrt() * buom.cbrt()
+            };
+            zff10 + ls.rugn * cube
         } else {
             zff10 + ustar * ls.rugn
         };
     }
-    let zidl = -ls.pbl_height_m * ls.kappa * buom / ustar3;
     wind_gust_turbulent_term_with_ratio(zff10, ustar, zidl, ls.rugn, stab_ratio)
 }
 

@@ -1348,6 +1348,10 @@ fn ice_effective_radius_row_f64(
                 (c.jakob_klein_min_um, c.jakob_klein_max_um)
             };
             for j in 0..len {
+                if !p[j].is_finite() || !t[j].is_finite() || p[j] <= 0.0 || t[j] <= 0.0 {
+                    out[j] = f64::NAN;
+                    continue;
+                }
                 let tc = clamp_max_nan(t[j] - rtt, c.max_temp_c);
                 let mut re =
                     c.liou_ou_c0 + tc * (c.liou_ou_c1 + tc * (c.liou_ou_c2 + tc * c.liou_ou_c3));
@@ -1366,6 +1370,8 @@ fn ice_effective_radius_row_f64(
                     || !q_tot.is_finite()
                     || !p[j].is_finite()
                     || !t[j].is_finite()
+                    || p[j] <= 0.0
+                    || t[j] <= 0.0
                     || !min_diam_tile[j].is_finite()
                     || !spp_scale_tile[j].is_finite()
                 {
@@ -1485,6 +1491,7 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
             match scheme {
                 IceEffectiveRadiusScheme::Fixed => {}
                 IceEffectiveRadiusScheme::LiouOu | IceEffectiveRadiusScheme::LiouOuJakobKlein => {
+                    load_tile(&pressure[row..row_end], &mut p_buf, len);
                     load_tile(&temperature[row..row_end], &mut t_buf, len);
                 }
                 IceEffectiveRadiusScheme::SunRikus => {

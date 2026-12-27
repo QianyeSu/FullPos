@@ -1663,8 +1663,16 @@ fn vexcs_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     sc: S,
 ) -> MoninObukhovProfileResult {
     // Non-positive pressure, temperature or roughness lengths make the log-profile solve
-    // undefined; return an all-`NaN` state instead of a partially finite one.
-    if ps <= 0.0 || t <= 0.0 || z0m <= 0.0 || z0h <= 0.0 || z0q <= 0.0 {
+    // undefined; return an all-`NaN` state instead of a partially finite one. Non-finite
+    // pressure or temperature likewise poisons the density-weighted outputs.
+    if !ps.is_finite()
+        || !t.is_finite()
+        || ps <= 0.0
+        || t <= 0.0
+        || z0m <= 0.0
+        || z0h <= 0.0
+        || z0q <= 0.0
+    {
         return MoninObukhovProfileResult::NAN;
     }
     let zcon3 = sc.kappa_sq();

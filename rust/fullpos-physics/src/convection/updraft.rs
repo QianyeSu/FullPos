@@ -1069,8 +1069,8 @@ pub fn diagnose_convective_cloud_diag_batch_with_constants<T: FullposFloat>(
     }
 
     let mut arprc = arprc_in.map_or_else(|| vec![T::ZERO; ncol], |s| s.to_vec());
-    let mut ktopc = ktopc_in.map_or_else(|| vec![0_u32; ncol], |s| s.to_vec());
-    let mut kbasec = kbasec_in.map_or_else(|| vec![0_u32; ncol], |s| s.to_vec());
+    let mut ktopc = ktopc_in.map_or_else(|| vec![NO_LEVEL_U32; ncol], |s| s.to_vec());
+    let mut kbasec = kbasec_in.map_or_else(|| vec![NO_LEVEL_U32; ncol], |s| s.to_vec());
     if ncol == 0 {
         return Ok(ConvectiveCloudDiagBatch {
             arprc,
