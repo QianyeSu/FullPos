@@ -344,6 +344,17 @@ class Regridder:
             if int(kwargs["order"]) == 2:
                 self.method = "conservative_2nd"
         self.method_kwargs = kwargs
+        if (
+            isinstance(self.source_grid, RegularLatLonGrid)
+            and self.source_grid.is_irregular_ll
+            and self.method not in {"linear", "bilinear", "nearest", "conservative", "conservative_2nd"}
+            and not is_unstructured_method(self.method)
+        ):
+            raise ValueError(
+                f"irregular_ll source_grid does not support method={method!r}; "
+                "use 'linear'/'bilinear', 'nearest', 'conservative', 'conservative_2nd', "
+                "'knn', 'nearest_lsm', 'voronoi', 'fe', or 'restructure'"
+            )
         self._fpw: LoadedFpwWeights | None = None
         self._weight_metadata: dict[str, Any] = {}
         self._vec_coord_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
@@ -1507,6 +1518,7 @@ class Regridder:
                             axis=axis,
                             moved_back=moved_back_api,
                         )
+            eff_api_method = "bilinear" if self.method == "linear" else self.method
             res_api = _regrid_values(
                 arr_api if moved_back_api is not None else values,
                 source_grid=self.source_grid,
@@ -1516,7 +1528,7 @@ class Regridder:
                 chunk_size=resolved_chunk_size,
                 missing_policy=self.missing_policy,
                 nonlinear=self.nonlinear,
-                method=self.method,
+                method=eff_api_method,
                 polar_mode=self.polar_mode,
                 missing_value=self.missing_value,
                 **eff_kw,
@@ -1973,8 +1985,8 @@ class Regridder:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         cached = getattr(self, "_vec_coord_cache", None)
         if cached is None:
-            src_lats_rad, src_lons_rad = _target_latlon_rad_1d(self.source_grid)
-            tgt_lats_rad, tgt_lons_rad = _target_latlon_rad_1d(self.target_grid)
+            src_lats_rad, src_lons_rad, _ = _safe_latlon_rad_with_disk_mask(self.source_grid)
+            tgt_lats_rad, tgt_lons_rad, _ = _safe_latlon_rad_with_disk_mask(self.target_grid)
             cached = (src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad)
             self._vec_coord_cache = cached
         return cached
@@ -2197,7 +2209,11 @@ class Regridder:
                     u_sub, v_sub, mask_sub, stop - start
                 )
 
-        if isinstance(self.target_grid, ProjectedGrid) and self.target_grid.projection == "space_view":
+        if isinstance(self.target_grid, ProjectedGrid) and self.target_grid.projection in {
+            "space_view",
+            "albers",
+            "laea",
+        }:
             disk_flat = self.target_grid.earth_disk_mask().reshape(-1)
             if not bool(disk_flat.all()):
                 nan_v = work_dtype(np.nan)
@@ -3746,7 +3762,7 @@ def _safe_latlon_rad_with_disk_mask(
     nextafter_lon: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
     lats_rad, lons_rad = _target_latlon_rad_1d(grid, lon0=lon0, nextafter_lon=nextafter_lon)
-    if isinstance(grid, ProjectedGrid) and grid.projection == "space_view":
+    if isinstance(grid, ProjectedGrid) and grid.projection in {"space_view", "albers", "laea"}:
         valid = np.isfinite(lats_rad) & np.isfinite(lons_rad)
         if not bool(valid.all()):
             return (
@@ -3884,7 +3900,7 @@ def _extract_unstructured_csr(
     method: str,
     kw: dict[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
-    from .unstructured import _prepare_1d_f64_weights, _prepare_bool_1d_lsm
+    from .unstructured import _float_no_bool, _prepare_1d_f64_weights, _prepare_bool_1d_lsm
 
     dispatched = resolve_unstructured_dispatch(src, method, kw)
     assert dispatched is not None
@@ -3926,7 +3942,7 @@ def _extract_unstructured_csr(
             delta_m=kw.get("delta_m"),
             src_lsm=eff_s_lsm,
             tgt_lsm=t_lsm,
-            lsm_adjustment=float(kw.get("lsm_adjustment", 0.2)),
+            lsm_adjustment=_float_no_bool(kw.get("lsm_adjustment", 0.2), "lsm_adjustment"),
             cressman_fallback_nearest=bool(kw.get("cressman_fallback_nearest", True)),
             stable_ties=bool(kw.get("stable_ties", True)),
             distance_tolerance_m=kw.get("distance_tolerance_m"),
@@ -4057,7 +4073,9 @@ def _extract_unstructured_csr(
         quad_mode=str(kw.get("quad_mode", "isoparametric")),
         projection_fail=str(kw.get("projection_fail", "missing_value")),
         missing_mode=str(kw.get("missing_mode", "missing_if_heaviest")),
-        lsm_weight_adjustment=float(kw.get("lsm_weight_adjustment", 0.0)),
+        lsm_weight_adjustment=_float_no_bool(
+            kw.get("lsm_weight_adjustment", 0.0), "lsm_weight_adjustment"
+        ),
         validate_mesh=bool(kw.get("validate_mesh", False)),
         epsilon=kw.get("epsilon"),
         max_epsilon_attempts=kw.get("max_epsilon_attempts"),

@@ -815,6 +815,65 @@ def masked_regrid_chunks(
         raise ValueError("monotonic=True is only supported with method='quadratic12'")
     kslwide = int(average_radius)
 
+    if isinstance(src_grid, RegularLatLonGrid) and src_grid.is_irregular_ll:
+        if normalized_method not in {"bilinear", "nearest"}:
+            raise ValueError(
+                f"irregular_ll source_grid does not support masked_regrid_values method={method!r}; "
+                "use 'bilinear' or 'nearest'"
+            )
+        if int(fallback_radius) != 0:
+            raise ValueError(
+                "irregular_ll source_grid does not support fallback_radius > 0 in masked_regrid_values"
+            )
+        from .interpolation.unstructured import fe_interpolate, knn_interpolate
+
+        ill_tgt_shape = _horizontal_shape(tgt_grid)
+        arr_work = np.asarray(arr, dtype=val_dtype).reshape(
+            (arr.shape[0], src_grid.nlat, src_grid.nlon)
+        )
+        if missing_value is not None:
+            mv = val_dtype.type(missing_value)
+            if not np.isnan(mv):
+                arr_work = np.where(arr_work == mv, val_dtype.type(np.nan), arr_work)
+        src_mask_work: np.ndarray | None = None
+        if source_mask is not None:
+            sm_raw = np.asarray(source_mask, dtype=bool)
+            if sm_raw.ndim == 2 and sm_raw.shape == (arr.shape[0], src_grid.size):
+                src_mask_work = sm_raw.reshape((arr.shape[0], src_grid.nlat, src_grid.nlon))
+            else:
+                src_mask_work = sm_raw.reshape((src_grid.nlat, src_grid.nlon))
+        n_threads = budget.num_threads if budget is not None else None
+        if normalized_method == "bilinear":
+            out_arr = fe_interpolate(
+                arr_work,
+                source_grid=src_grid,
+                target_grid=tgt_grid,
+                src_mask=src_mask_work,
+                missing_policy=resolved_missing_mode,
+                axis=(-2, -1),
+                chunk_size=chunk_size,
+                num_threads=n_threads,
+            )
+        else:
+            out_arr = knn_interpolate(
+                arr_work,
+                source_grid=src_grid,
+                target_grid=tgt_grid,
+                pick="nearest_lowest_index",
+                weighting="nearest_neighbour",
+                src_mask=src_mask_work,
+                missing_policy=resolved_missing_mode,
+                axis=(-2, -1),
+                chunk_size=chunk_size,
+                num_threads=n_threads,
+            )
+        out_typed = np.asarray(out_arr, dtype=val_dtype).reshape((arr.shape[0], *ill_tgt_shape))
+        if target_mask is not None:
+            raw_tm = _align_target_mask_da(target_mask, tgt_grid)
+            tmask = np.asarray(raw_tm, dtype=bool).reshape((1, *ill_tgt_shape))
+            out_typed = np.where(tmask, out_typed, val_dtype.type(np.nan))
+        return out_typed
+
     if src_grid.is_reduced:
         nloen_i32 = _native_pl_i32(src_grid)
         src_lats_rad = np.ascontiguousarray(

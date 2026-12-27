@@ -269,6 +269,10 @@ def _prepare_grid_meta(
         )
 
     if isinstance(parsed, RegularLatLonGrid):
+        if parsed.is_irregular_ll:
+            raise ValueError(
+                "3D Semi-Lagrangian interpolation supports Gaussian (F*/N*/O*) and regular lat-lon (LL*) grids, got irregular_ll"
+            )
         lats_deg, lons_deg = _regular_latlon_axes_ro(parsed)
         if reference_da is not None and horiz_dims is not None and len(horiz_dims) == 2:
             lat_dim, lon_dim = horiz_dims

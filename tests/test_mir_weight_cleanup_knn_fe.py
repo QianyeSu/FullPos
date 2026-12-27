@@ -13,12 +13,16 @@ from fullpos import (
     laea_grid,
     regular_latlon_grid,
     reset_runtime_config,
+    restructure_interpolate,
     set_runtime_config,
+    voronoi_interpolate,
 )
 from fullpos._fullpos_rs import (
     csr_apply_batch,
     csr_extract_fe,
     csr_extract_knn,
+    csr_extract_restructure,
+    csr_extract_voronoi,
 )
 from fullpos.regridder import Regridder, load_weights
 
@@ -184,6 +188,8 @@ def test_knn_sampling_determinism_and_stable_ties() -> None:
 
 
 def test_fe_ellipsoid_figure_snap_and_weight_cache_parity(tmp_path) -> None:
+    from fullpos import ProjectedGrid
+
     wgs_a = 6_378_137.0
     wgs_b = 6_356_752.314_245_179
     grid_ell = laea_grid(
@@ -203,6 +209,135 @@ def test_fe_ellipsoid_figure_snap_and_weight_cache_parity(tmp_path) -> None:
     )
     assert d_auto == pytest.approx(d_explicit, rel=0.0, abs=1.0e-12)
     assert abs(d_auto - d_sphere) > 1.0
+
+    # ProjectedGrid with semi_major_axis=None and semi_minor_axis set resolves (earth_radius, semi_minor_axis).
+    grid_b_only = ProjectedGrid.laea(
+        nx=12,
+        ny=12,
+        dx=50_000.0,
+        dy=50_000.0,
+        lat0=50.0,
+        lon0=10.0,
+        earth_radius=wgs_a,
+        semi_major_axis=None,
+        semi_minor_axis=wgs_b,
+    )
+    assert fe_longest_diagonal(grid_b_only) == pytest.approx(d_explicit, rel=0.0, abs=1.0e-12)
+
+    # Non-default planetary earth_radius propagates cleanly into FE figure resolution.
+    mars_r = 3_396_200.0
+    grid_mars = laea_grid(
+        nx=12,
+        ny=12,
+        dx=50_000.0,
+        dy=50_000.0,
+        lat0=50.0,
+        lon0=10.0,
+        earth_radius=mars_r,
+    )
+    d_mars_auto = fe_longest_diagonal(grid_mars)
+    d_mars_explicit = fe_longest_diagonal(grid_mars, semi_major_axis=mars_r)
+    assert d_mars_auto == pytest.approx(d_mars_explicit, rel=0.0, abs=1.0e-12)
+    assert d_mars_auto != pytest.approx(d_sphere, rel=5.0e-4)
+    assert abs(d_mars_auto - d_sphere) > 10.0
+
+    # Strict type checking rejects Python bool for optional float figure/tolerance/prune parameters.
+    with pytest.raises(TypeError):
+        fe_longest_diagonal(grid_ell, semi_major_axis=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        fe_longest_diagonal(grid_ell, semi_minor_axis=True)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        fe_interpolate(
+            np.ones((12, 12), dtype=np.float64),
+            source_grid=grid_ell,
+            target_lats=[50.0],
+            target_lons=[10.0],
+            semi_minor_axis=True,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError):
+        fe_interpolate(
+            np.ones((12, 12), dtype=np.float64),
+            source_grid=grid_ell,
+            target_lats=[50.0],
+            target_lons=[10.0],
+            weight_prune_epsilon=False,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError):
+        knn_interpolate(
+            np.ones((12, 12), dtype=np.float64),
+            source_grid=grid_ell,
+            target_lats=[50.0],
+            target_lons=[10.0],
+            distance_tolerance_m=True,  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError):
+        knn_interpolate(
+            np.ones((12, 12), dtype=np.float64),
+            source_grid=grid_ell,
+            target_lats=[50.0],
+            target_lons=[10.0],
+            weight_prune_epsilon=True,  # type: ignore[arg-type]
+        )
+    sample_vals = np.ones((12, 12), dtype=np.float64)
+    for knn_kw in (
+        {"pick": "distance", "radius_m": True},
+        {"weighting": "gaussian", "sigma_m": True},
+        {"weighting": "shepard", "power": False},
+        {"weighting": "cressman", "weight_radius_m": True},
+        {"weighting": "climate_filter", "delta_m": True},
+        {"lsm_adjustment": True},
+    ):
+        with pytest.raises(TypeError):
+            knn_interpolate(
+                sample_vals,
+                source_grid=grid_ell,
+                target_lats=[50.0],
+                target_lons=[10.0],
+                **knn_kw,  # type: ignore[arg-type]
+            )
+    with pytest.raises(TypeError):
+        restructure_interpolate(
+            sample_vals,
+            source_grid=grid_ell,
+            target_lats=[50.0],
+            target_lons=[10.0],
+            max_distance_m=True,  # type: ignore[arg-type]
+        )
+    for vor_kw in (
+        {"max_distance_m": True},
+        {"mir_tie_tolerance_m": True},
+        {"lsm_weight_adjustment": True},
+    ):
+        with pytest.raises(TypeError):
+            voronoi_interpolate(
+                sample_vals,
+                source_grid=grid_ell,
+                target_lats=[50.0],
+                target_lons=[10.0],
+                **vor_kw,  # type: ignore[arg-type]
+            )
+    r_lats = np.deg2rad([0.0, 1.0])
+    r_lons = np.deg2rad([0.0, 1.0])
+    t_lats_1 = np.deg2rad([0.5])
+    t_lons_1 = np.deg2rad([0.5])
+    for csr_knn_kw in (
+        {"radius_m": True},
+        {"sigma_m": True},
+        {"power": False},
+        {"weight_radius_m": True},
+        {"delta_m": True},
+    ):
+        with pytest.raises(TypeError):
+            csr_extract_knn(r_lats, r_lons, t_lats_1, t_lons_1, **csr_knn_kw)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        csr_extract_restructure(r_lats, r_lons, t_lats_1, t_lons_1, max_distance_m=True)  # type: ignore[arg-type]
+    for csr_vor_kw in (
+        {"max_distance_m": True},
+        {"mir_tie_tolerance_m": True},
+        {"lsm_weight_adjustment": True},
+    ):
+        with pytest.raises(TypeError):
+            csr_extract_voronoi(r_lats, r_lons, t_lats_1, t_lons_1, **csr_vor_kw)  # type: ignore[arg-type]
 
     # Near-vertex FE target snaps surviving sole weight to exact 1.0 when prune epsilon triggers.
     s_lats = np.deg2rad([20.0, 20.0, 22.0, 22.0])
@@ -309,15 +444,16 @@ def test_fe_cache_respects_runtime_prune_eps_and_pruned_nan_parity(tmp_path) -> 
     finally:
         reset_runtime_config()
 
-    # Irregular lat-lon with shape_preserving=True must reject CSR save cleanly as non-linear
-    # (never falling into _extract_regular_or_halo_csr), while bilinear irregular_ll saves cleanly.
+    # Irregular lat-lon rejects unsupported quadratic12 eagerly in Regridder.__init__,
+    # regular lat-lon shape_preserving=True writes a stencil .fpw, and bilinear irregular_ll saves CSR.
     from fullpos import irregular_latlon_grid
 
     irr = irregular_latlon_grid([10.0, 12.0, 15.0], [1.0, 3.0, 6.0])
     tgt_small = regular_latlon_grid(latitudes=[11.0, 13.0], longitudes=[2.0, 4.0])
-    reg_irr_sp = Regridder(irr, tgt_small, method="quadratic12", shape_preserving=True)
-    with pytest.raises(ValueError, match="non-linear"):
-        reg_irr_sp.save_weights(tmp_path / "irregular_q12_sp.fpw")
+    with pytest.raises(ValueError, match="irregular_ll"):
+        Regridder(irr, tgt_small, method="quadratic12", shape_preserving=True)
+    with pytest.raises(ValueError, match="irregular_ll"):
+        Regridder(irr, tgt_small, method="quadratic12")
     field_irr = np.linspace(270.0, 290.0, irr.nlat * irr.nlon).reshape(irr.nlat, irr.nlon)
     reg_irr = Regridder(irr, tgt_small, method="bilinear")
     irr_fpw = tmp_path / "irregular_bil.fpw"

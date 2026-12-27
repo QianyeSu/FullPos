@@ -156,7 +156,7 @@ def _build_grid_nabla_spec(grid) -> dict[str, object]:
         }
     if isinstance(grid, ProjectedGrid):
         lats_deg, lons_deg, _, _, _ = grid.latlon_and_rotation()
-        if grid.projection == "space_view":
+        if grid.projection in {"space_view", "albers", "laea"}:
             valid_2d = np.isfinite(lats_deg) & np.isfinite(lons_deg)
             if not bool(valid_2d.all()):
                 safe_lats = np.where(valid_2d, lats_deg, 0.0)
@@ -449,7 +449,7 @@ def _resolve_mask_arg(mask, src_mask):
 
 
 def _space_view_disk_mask(resolved) -> np.ndarray | None:
-    if isinstance(resolved, ProjectedGrid) and resolved.projection == "space_view":
+    if isinstance(resolved, ProjectedGrid) and resolved.projection in {"space_view", "albers", "laea"}:
         mask = resolved.earth_disk_mask()
         if not bool(mask.all()):
             return mask

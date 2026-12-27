@@ -65,40 +65,67 @@ impl CsrWeights {
                 "prune_epsilon must be finite and >= 0, got {prune_epsilon}"
             )));
         }
-        if self.row_ptr.len() != self.n_tgt + 1 {
+        if self.row_ptr.is_empty() || self.row_ptr.len() - 1 != self.n_tgt {
             return Err(FullposError::InvalidArgument(format!(
                 "invalid CSR row_ptr length {} for n_tgt={}",
                 self.row_ptr.len(),
                 self.n_tgt
             )));
         }
-        let mut new_row_ptr = Vec::with_capacity(self.row_ptr.len());
-        let mut new_col_idx = Vec::with_capacity(self.col_idx.len());
-        let mut new_weights = Vec::with_capacity(self.weights.len());
-        new_row_ptr.push(0_u64);
+        if self.row_ptr[0] != 0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "invalid CSR row_ptr[0]: expected 0, got {}",
+                self.row_ptr[0]
+            )));
+        }
+        if self.col_idx.len() != self.weights.len() {
+            return Err(FullposError::InvalidArgument(format!(
+                "CSR col_idx length {} does not match weights length {}",
+                self.col_idx.len(),
+                self.weights.len()
+            )));
+        }
+        for w in self.row_ptr.windows(2) {
+            if w[1] < w[0] {
+                return Err(FullposError::InvalidArgument(
+                    "invalid CSR row_ptr: must be monotonically non-decreasing".to_string(),
+                ));
+            }
+        }
+        let nnz = self.weights.len();
+        let last_ptr = *self.row_ptr.last().unwrap_or(&0);
+        if usize::try_from(last_ptr) != Ok(nnz) {
+            return Err(FullposError::InvalidArgument(format!(
+                "invalid CSR row_ptr: last entry {last_ptr} does not match nnz {nnz}"
+            )));
+        }
 
+        let mut write = 0_usize;
+        let mut row_start_read = self.row_ptr[0] as usize;
         for t in 0..self.n_tgt {
-            let start = self.row_ptr[t] as usize;
-            let end = self.row_ptr[t + 1] as usize;
-            let row_start = new_col_idx.len();
-            for j in start..end {
+            let row_end_read = self.row_ptr[t + 1] as usize;
+            let row_start_write = write;
+            for j in row_start_read..row_end_read {
                 let w = self.weights[j];
                 let drop = w == 0.0 || (prune_epsilon > 0.0 && w.abs() < prune_epsilon);
                 if !drop {
-                    new_col_idx.push(self.col_idx[j]);
-                    new_weights.push(w);
+                    if write != j {
+                        self.col_idx[write] = self.col_idx[j];
+                        self.weights[write] = w;
+                    }
+                    write += 1;
                 }
             }
-            let row_len = new_col_idx.len() - row_start;
-            if row_len == 1 && (new_weights[row_start] - 1.0).abs() <= prune_epsilon {
-                new_weights[row_start] = 1.0;
+            let row_len = write - row_start_write;
+            if row_len == 1 && (self.weights[row_start_write] - 1.0).abs() <= prune_epsilon {
+                self.weights[row_start_write] = 1.0;
             }
-            new_row_ptr.push(new_col_idx.len() as u64);
+            self.row_ptr[t + 1] = write as u64;
+            row_start_read = row_end_read;
         }
 
-        self.row_ptr = new_row_ptr;
-        self.col_idx = new_col_idx;
-        self.weights = new_weights;
+        self.col_idx.truncate(write);
+        self.weights.truncate(write);
         Ok(())
     }
 }
@@ -3112,5 +3139,81 @@ mod tests {
             weights: vec![],
         };
         assert!(bad_csr.cleanup(1.0e-10).is_err());
+    }
+
+    #[test]
+    fn csr_weights_cleanup_validates_bounds_and_compacts_in_place() {
+        // Reject empty row_ptr, non-zero row_ptr[0], non-monotonic row_ptr, mismatched nnz,
+        // and mismatched col_idx/weights lengths.
+        let mut empty_rp = CsrWeights {
+            n_src: 1,
+            n_tgt: 0,
+            row_ptr: vec![],
+            col_idx: vec![],
+            weights: vec![],
+        };
+        assert!(empty_rp.cleanup(1.0e-10).is_err());
+
+        let mut nonzero_start = CsrWeights {
+            n_src: 2,
+            n_tgt: 1,
+            row_ptr: vec![1, 1],
+            col_idx: vec![0],
+            weights: vec![1.0],
+        };
+        assert!(nonzero_start.cleanup(1.0e-10).is_err());
+
+        let mut non_monotonic = CsrWeights {
+            n_src: 2,
+            n_tgt: 2,
+            row_ptr: vec![0, 2, 1],
+            col_idx: vec![0],
+            weights: vec![1.0],
+        };
+        assert!(non_monotonic.cleanup(1.0e-10).is_err());
+
+        let mut bad_end = CsrWeights {
+            n_src: 2,
+            n_tgt: 1,
+            row_ptr: vec![0, 2],
+            col_idx: vec![0],
+            weights: vec![1.0],
+        };
+        assert!(bad_end.cleanup(1.0e-10).is_err());
+
+        let mut len_mismatch = CsrWeights {
+            n_src: 2,
+            n_tgt: 1,
+            row_ptr: vec![0, 1],
+            col_idx: vec![0, 1],
+            weights: vec![1.0],
+        };
+        assert!(len_mismatch.cleanup(1.0e-10).is_err());
+
+        // Zero-target CSR succeeds cleanly.
+        let mut zero_tgt = CsrWeights {
+            n_src: 2,
+            n_tgt: 0,
+            row_ptr: vec![0],
+            col_idx: vec![],
+            weights: vec![],
+        };
+        zero_tgt.cleanup(1.0e-10).unwrap();
+        assert_eq!(zero_tgt.row_ptr, vec![0]);
+
+        // In-place compaction across empty rows, all-pruned rows, signed stencil, and singleton snap.
+        let mut csr = CsrWeights {
+            n_src: 5,
+            n_tgt: 4,
+            row_ptr: vec![0, 2, 2, 4, 6],
+            col_idx: vec![0, 1, 2, 3, 1, 4],
+            weights: vec![0.02, 0.03, 1.0 - 1.0e-6, 1.0e-6, 1.4, -0.4],
+        };
+        csr.cleanup(0.05).unwrap();
+        assert_eq!(csr.row_ptr, vec![0, 0, 0, 1, 3]);
+        assert_eq!(csr.col_idx, vec![2, 1, 4]);
+        assert_eq!(csr.weights[0].to_bits(), 1.0_f64.to_bits());
+        assert_eq!(csr.weights[1], 1.4);
+        assert_eq!(csr.weights[2], -0.4);
     }
 }

@@ -116,6 +116,24 @@ def _normalize_areas_sr(areas: np.ndarray, radius: float) -> np.ndarray:
     return arr
 
 
+def _projected_authalic_radius_sq(grid: ProjectedGrid) -> float:
+    """Return squared authalic sphere radius [m^2] matching a ProjectedGrid figure."""
+    eff_a = (
+        float(grid.semi_major_axis)
+        if grid.semi_major_axis is not None
+        else float(grid.earth_radius)
+    )
+    eff_b = float(grid.semi_minor_axis) if grid.semi_minor_axis is not None else eff_a
+    if eff_b >= eff_a * (1.0 - 1.0e-15):
+        return eff_a * eff_a
+    e2 = 1.0 - (eff_b * eff_b) / (eff_a * eff_a)
+    e = math.sqrt(max(e2, 0.0))
+    if e < 1.0e-8:
+        return eff_a * eff_a
+    qp = 1.0 + ((1.0 - e2) / e) * math.atanh(e)
+    return 0.5 * eff_a * eff_a * qp
+
+
 def _resolve_msf_grid_spec(
     grid: Any,
     *,
@@ -308,30 +326,29 @@ def _resolve_msf_grid_spec(
         elif parsed.projection == "rotated_latlon":
             dlat_r = math.radians(abs(float(parsed.dlat)))
             dlon_r = math.radians(abs(float(parsed.dlon)))
-            areas_sr = (np.cos(np.deg2rad(lats_2d)) * (dlat_r * dlon_r)).reshape(-1)
+            rlats_2d = np.broadcast_to(parsed.y_values()[:, None], parsed.shape)
+            areas_sr = (
+                np.maximum(np.cos(np.deg2rad(rlats_2d)), 0.0) * (dlat_r * dlon_r)
+            ).reshape(-1)
         elif parsed.projection == "space_view":
-            valid = np.isfinite(lats_2d) & np.isfinite(lons_2d)
-            safe_lat = np.where(valid, lats_2d, 0.0)
-            safe_lon = np.where(valid, lons_2d, 0.0)
-            areas_2d = np.asarray(
-                _native_col_fn("mesh_cell_areas_sr")(
-                    {
-                        "kind": "curvilinear",
-                        "lats_rad": np.ascontiguousarray(np.deg2rad(safe_lat).reshape(-1), dtype=np.float64),
-                        "lons_rad": np.ascontiguousarray(np.deg2rad(safe_lon).reshape(-1), dtype=np.float64),
-                        "ny": int(parsed.ny),
-                        "nx": int(parsed.nx),
-                        "periodic_x": False,
-                        "tripolar_north": False,
-                    }
-                ),
-                dtype=np.float64,
-            ).reshape(parsed.shape)
-            areas_sr = np.where(valid, areas_2d, 0.0).reshape(-1)
+            valid = parsed.earth_disk_mask()
+            h, k = parsed.scale_factors()
+            hk = h * k
+            ok = valid & np.isfinite(hk) & (hk > 0.0)
+            r_eff2 = _projected_authalic_radius_sq(parsed)
+            pix_m2 = (float(parsed.altitude) ** 2) * abs(float(parsed.dx) * float(parsed.dy))
+            areas_2d = np.zeros(parsed.shape, dtype=np.float64)
+            areas_2d[ok] = pix_m2 / (hk[ok] * r_eff2)
+            areas_sr = areas_2d.reshape(-1)
         else:
             h, k = parsed.scale_factors()
-            r_eff = float(parsed.earth_radius)
-            areas_sr = (abs(float(parsed.dx) * float(parsed.dy)) / (np.maximum(h * k, 1.0e-12) * r_eff * r_eff)).reshape(-1)
+            hk = h * k
+            ok = np.isfinite(lats_2d) & np.isfinite(lons_2d) & np.isfinite(hk) & (hk > 0.0)
+            r_eff2 = _projected_authalic_radius_sq(parsed)
+            cell_m2 = abs(float(parsed.dx) * float(parsed.dy))
+            areas_2d = np.zeros(parsed.shape, dtype=np.float64)
+            areas_2d[ok] = cell_m2 / (hk[ok] * r_eff2)
+            areas_sr = areas_2d.reshape(-1)
         if eff_n_bins is None and eff_bin_edges is None:
             eff_n_bins = int(parsed.ny) if axis == "meridional" else int(parsed.nx)
         return (

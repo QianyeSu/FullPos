@@ -20,6 +20,7 @@ seamlessly.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
@@ -39,6 +40,7 @@ from .._xarray_compat import (
     is_dataset,
 )
 from ..grids import (
+    EARTH_RADIUS_ECMWF,
     CubedSphereGrid,
     CurvilinearGrid,
     GaussianGrid,
@@ -74,6 +76,20 @@ from .conservative import (
     _load_native_fn,
     _run_horiz_slabbed_moved,
 )
+
+
+def _optional_float_no_bool(value: Any, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be float or None, not bool")
+    return float(value)
+
+
+def _float_no_bool(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be float, not bool")
+    return float(value)
 
 
 def _resolve_unstructured_policy(
@@ -134,20 +150,26 @@ def resolve_unstructured_dispatch(
     kw = dict(method_kwargs or {})
     if is_unstructured_method(normalized):
         return str(method), kw
-    is_ill = isinstance(source_grid, RegularLatLonGrid) and source_grid.is_irregular_ll
-    if source_grid is not None and (
-        is_unstructured_grid(source_grid)
-        or is_curvilinear_grid(source_grid)
-        or is_projected_grid(source_grid)
-        or is_cubed_sphere_grid(source_grid)
+    resolved_src = source_grid
+    if isinstance(source_grid, (str, Mapping)):
+        try:
+            resolved_src = parse_grid(source_grid)
+        except ValueError:
+            resolved_src = source_grid
+    is_ill = isinstance(resolved_src, RegularLatLonGrid) and resolved_src.is_irregular_ll
+    if resolved_src is not None and (
+        is_unstructured_grid(resolved_src)
+        or is_curvilinear_grid(resolved_src)
+        or is_projected_grid(resolved_src)
+        or is_cubed_sphere_grid(resolved_src)
         or is_ill
     ):
         if normalized in {"linear", "bilinear"} and (
-            is_curvilinear_grid(source_grid)
-            or is_projected_grid(source_grid)
-            or is_cubed_sphere_grid(source_grid)
+            is_curvilinear_grid(resolved_src)
+            or is_projected_grid(resolved_src)
+            or is_cubed_sphere_grid(resolved_src)
             or is_ill
-            or (isinstance(source_grid, UnstructuredGrid) and source_grid.has_connectivity)
+            or (isinstance(resolved_src, UnstructuredGrid) and resolved_src.has_connectivity)
         ):
             return "fe", kw
         if normalized in {"nearest", "nearest_neighbour", "nearest_neighbor"}:
@@ -214,7 +236,7 @@ def _source_entry_from_grid(parsed: Any) -> dict[str, object]:
     lats_rad, lons_rad = _grid_latlon_rad_1d(parsed)
     shape = _grid_horiz_shape(parsed)
     valid_idx = None
-    if isinstance(parsed, ProjectedGrid) and parsed.projection == "space_view":
+    if isinstance(parsed, ProjectedGrid) and parsed.projection in {"space_view", "albers", "laea"}:
         disk_mask = np.isfinite(lats_rad) & np.isfinite(lons_rad)
         if not bool(disk_mask.all()):
             valid_idx = np.flatnonzero(disk_mask)
@@ -311,7 +333,7 @@ def _resolve_target_geometry(
         lats_rad, lons_rad = _grid_latlon_rad_1d(parsed)
         shape = _grid_horiz_shape(parsed)
         disk_mask = None
-        if isinstance(parsed, ProjectedGrid) and parsed.projection == "space_view":
+        if isinstance(parsed, ProjectedGrid) and parsed.projection in {"space_view", "albers", "laea"}:
             valid = np.isfinite(lats_rad) & np.isfinite(lons_rad)
             if not bool(valid.all()):
                 disk_mask = valid.reshape(shape)
@@ -761,6 +783,14 @@ def knn_interpolate(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     _validate_chunk_size_arg(chunk_size, 1)
+    eff_radius_m = _optional_float_no_bool(radius_m, "radius_m")
+    eff_weight_radius_m = _optional_float_no_bool(weight_radius_m, "weight_radius_m")
+    eff_power = _optional_float_no_bool(power, "power")
+    eff_sigma_m = _optional_float_no_bool(sigma_m, "sigma_m")
+    eff_delta_m = _optional_float_no_bool(delta_m, "delta_m")
+    eff_lsm_adj = _float_no_bool(lsm_adjustment, "lsm_adjustment")
+    eff_dist_tol = _optional_float_no_bool(distance_tolerance_m, "distance_tolerance_m")
+    eff_prune_eps = _optional_float_no_bool(weight_prune_epsilon, "weight_prune_epsilon")
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = _resolve_unstructured_policy(
         missing_mode=missing_mode,
@@ -807,25 +837,21 @@ def knn_interpolate(
                 tgt["lons_rad"],
                 pick=pick,
                 k=int(k),
-                radius_m=radius_m,
+                radius_m=eff_radius_m,
                 weighting=weighting,
-                weight_radius_m=weight_radius_m,
-                power=power,
-                sigma_m=sigma_m,
-                delta_m=delta_m,
+                weight_radius_m=eff_weight_radius_m,
+                power=eff_power,
+                sigma_m=eff_sigma_m,
+                delta_m=eff_delta_m,
                 src_lsm=s_lsm if idx is None else eff_lsm,
                 tgt_lsm=t_lsm,
-                lsm_adjustment=float(lsm_adjustment),
+                lsm_adjustment=eff_lsm_adj,
                 src_mask=mask_s,
                 missing_mode=policy,
                 cressman_fallback_nearest=bool(cressman_fallback_nearest),
                 stable_ties=bool(stable_ties),
-                distance_tolerance_m=(
-                    None if distance_tolerance_m is None else float(distance_tolerance_m)
-                ),
-                weight_prune_epsilon=(
-                    None if weight_prune_epsilon is None else float(weight_prune_epsilon)
-                ),
+                distance_tolerance_m=eff_dist_tol,
+                weight_prune_epsilon=eff_prune_eps,
             )
 
         return _execute_array_or_da(
@@ -921,6 +947,8 @@ def restructure_interpolate(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     _validate_chunk_size_arg(chunk_size, 1)
+    eff_max_dist = _optional_float_no_bool(max_distance_m, "max_distance_m")
+    eff_fill_value = _float_no_bool(fill_value, "fill_value")
     raw_mask = src_mask if src_mask is not None else source_mask
 
     tgt = _resolve_target_geometry(
@@ -937,9 +965,9 @@ def restructure_interpolate(
                 s_lons,
                 tgt["lats_rad"],
                 tgt["lons_rad"],
-                max_distance_m=max_distance_m,
+                max_distance_m=eff_max_dist,
                 src_mask=mask_s,
-                fill_value=float(fill_value),
+                fill_value=eff_fill_value,
             )
 
         return _execute_array_or_da(
@@ -1064,6 +1092,9 @@ def voronoi_interpolate(
     if src_areas is not None and src_weights is not None:
         raise ValueError("pass either src_areas or src_weights, not both")
     _validate_chunk_size_arg(chunk_size, 1)
+    eff_max_dist = _optional_float_no_bool(max_distance_m, "max_distance_m")
+    eff_tie_tol = _optional_float_no_bool(mir_tie_tolerance_m, "mir_tie_tolerance_m")
+    eff_lsm_adj = _optional_float_no_bool(lsm_weight_adjustment, "lsm_weight_adjustment")
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,
@@ -1137,10 +1168,10 @@ def voronoi_interpolate(
                 tgt_lsm=t_lsm,
                 src_mask=mask_s,
                 missing_mode=policy,
-                max_distance_m=max_distance_m,
+                max_distance_m=eff_max_dist,
                 fill_unassigned_nearest=fill_unassigned_nearest,
-                mir_tie_tolerance_m=mir_tie_tolerance_m,
-                lsm_weight_adjustment=lsm_weight_adjustment,
+                mir_tie_tolerance_m=eff_tie_tol,
+                lsm_weight_adjustment=eff_lsm_adj,
                 disambiguate_max=disambiguate_max,
                 mir_default=bool(mir_default),
             )
@@ -1191,7 +1222,7 @@ def _remap_connectivity_to_valid_idx(
 ) -> dict[str, object]:
     if conn.get("ny") is not None or conn.get("nx") is not None:
         raise ValueError(
-            "curvilinear (ny, nx) FE connectivity is not supported for partial space_view grids"
+            "curvilinear (ny, nx) FE connectivity is not supported for partial off-domain projected grids"
         )
     inv_map = np.full(int(npoints), -1, dtype=np.int64)
     inv_map[valid_idx] = np.arange(int(valid_idx.size), dtype=np.int64)
@@ -1204,7 +1235,7 @@ def _remap_connectivity_to_valid_idx(
             raise ValueError(f"FE {name} references out-of-range vertex index")
         mapped = inv_map[arr]
         if np.any(mapped < 0):
-            raise ValueError(f"FE {name} references off-disk space_view vertex")
+            raise ValueError(f"FE {name} references off-domain projected vertex")
         return np.ascontiguousarray(mapped, dtype=np.uint32)
 
     return {
@@ -1284,9 +1315,20 @@ def _resolve_fe_connectivity_kwargs(
             "tripolar_north": False,
         }
     if isinstance(grid, RegularLatLonGrid):
-        is_global_lon = (
-            grid.lon_step is not None and abs(grid.nlon * grid.lon_step - 360.0) < 1.0e-6
-        )
+        if grid.lon_step is not None:
+            is_global_lon = abs(grid.nlon * grid.lon_step - 360.0) < 1.0e-6
+        else:
+            lons_deg = grid.lon_values()
+            asc_lons = lons_deg if lons_deg[-1] >= lons_deg[0] else lons_deg[::-1]
+            diffs = np.diff(asc_lons)
+            span = float(asc_lons[-1] - asc_lons[0])
+            wrap_gap = float((asc_lons[0] + 360.0) - asc_lons[-1])
+            is_global_lon = bool(
+                asc_lons.size >= 2
+                and span >= 180.0 - 1.0e-6
+                and wrap_gap > 1.0e-6
+                and wrap_gap <= 1.5 * float(np.max(diffs)) + 1.0e-6
+            )
         return {
             "triangles": None,
             "quads": None,
@@ -1321,7 +1363,7 @@ def _resolve_fe_connectivity_kwargs(
             "tripolar_north": False,
         }
     if isinstance(grid, ProjectedGrid):
-        if grid.projection == "space_view" and valid_idx is not None:
+        if grid.projection in {"space_view", "albers", "laea"} and valid_idx is not None:
             valid_2d = grid.earth_disk_mask()
             cell_ok = (
                 valid_2d[:-1, :-1] & valid_2d[:-1, 1:] & valid_2d[1:, 1:] & valid_2d[1:, :-1]
@@ -1329,7 +1371,7 @@ def _resolve_fe_connectivity_kwargs(
             jj, ii = np.nonzero(cell_ok)
             if jj.size == 0:
                 raise ValueError(
-                    "space_view source grid has no on-disk 2x2 quad cells for finite-element interpolation"
+                    f"{grid.projection} source grid has no on-domain 2x2 quad cells for finite-element interpolation"
                 )
             v00 = jj * int(grid.nx) + ii
             raw_quads = np.column_stack(
@@ -1380,16 +1422,23 @@ def _resolve_fe_figure_axes(
     semi_major_axis: float | None,
     semi_minor_axis: float | None,
 ) -> tuple[float | None, float | None]:
-    if semi_major_axis is None and semi_minor_axis is None:
-        if isinstance(grid, ProjectedGrid) and grid.semi_major_axis is not None:
-            return (
-                float(grid.semi_major_axis),
-                None if grid.semi_minor_axis is None else float(grid.semi_minor_axis),
-            )
-    return (
-        None if semi_major_axis is None else float(semi_major_axis),
-        None if semi_minor_axis is None else float(semi_minor_axis),
-    )
+    explicit_a = _optional_float_no_bool(semi_major_axis, "semi_major_axis")
+    explicit_b = _optional_float_no_bool(semi_minor_axis, "semi_minor_axis")
+    if explicit_a is None and explicit_b is None:
+        if isinstance(grid, ProjectedGrid):
+            if grid.semi_major_axis is not None or grid.semi_minor_axis is not None:
+                eff_a = (
+                    float(grid.semi_major_axis)
+                    if grid.semi_major_axis is not None
+                    else float(grid.earth_radius)
+                )
+                eff_b = None if grid.semi_minor_axis is None else float(grid.semi_minor_axis)
+                return eff_a, eff_b
+            if float(grid.earth_radius) != EARTH_RADIUS_ECMWF:
+                return float(grid.earth_radius), None
+        elif isinstance(grid, CubedSphereGrid) and float(grid.earth_radius) != EARTH_RADIUS_ECMWF:
+            return float(grid.earth_radius), None
+    return explicit_a, explicit_b
 
 
 def _auto_fe_figure(
@@ -1509,6 +1558,11 @@ def fe_interpolate(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     _validate_chunk_size_arg(chunk_size, 1)
+    eff_lsm_adj = _float_no_bool(lsm_weight_adjustment, "lsm_weight_adjustment")
+    eff_eps = _optional_float_no_bool(epsilon, "epsilon")
+    eff_prune_eps = _optional_float_no_bool(weight_prune_epsilon, "weight_prune_epsilon")
+    _optional_float_no_bool(semi_major_axis, "semi_major_axis")
+    _optional_float_no_bool(semi_minor_axis, "semi_minor_axis")
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = _resolve_unstructured_policy(
         missing_mode=missing_mode,
@@ -1574,9 +1628,9 @@ def fe_interpolate(
                 quad_mode=quad_mode,
                 projection_fail=projection_fail,
                 missing_mode=policy,
-                lsm_weight_adjustment=float(lsm_weight_adjustment),
+                lsm_weight_adjustment=eff_lsm_adj,
                 validate_mesh=bool(validate_mesh),
-                epsilon=None if epsilon is None else float(epsilon),
+                epsilon=eff_eps,
                 max_epsilon_attempts=(
                     None if max_epsilon_attempts is None else int(max_epsilon_attempts)
                 ),
@@ -1585,9 +1639,7 @@ def fe_interpolate(
                 ),
                 semi_major_axis=eff_a,
                 semi_minor_axis=eff_b,
-                weight_prune_epsilon=(
-                    None if weight_prune_epsilon is None else float(weight_prune_epsilon)
-                ),
+                weight_prune_epsilon=eff_prune_eps,
             )
 
         return _execute_array_or_da(

@@ -1638,6 +1638,29 @@ impl FePlan {
             for pt in pts.iter().take(len) {
                 r2 = r2.max(dist2_xyz(centroid, *pt));
             }
+            if !is_sphere {
+                // On an oblate ellipsoid (`b/a <= |p| <= 1`), the curved equatorial surface bulges
+                // radially outward beyond the chordal centroid `avg`. Bound `dist2(centroid, p)`
+                // across `|p| in [b/a, 1.0]` over the cell's spherical cone.
+                let mut cos_min = 1.0_f64;
+                for pt in pts.iter().take(len) {
+                    if let Some(u) = normalize3(*pt) {
+                        cos_min = cos_min.min(dot3(dir_hat, u));
+                    }
+                }
+                let avg_len2 = dot3(centroid, centroid);
+                let avg_len = avg_len2.sqrt();
+                let outer_r2 = if cos_min >= 0.0 {
+                    let r_ratio = semi_minor / semi_major;
+                    let r2_max = (avg_len2 + 1.0 - 2.0 * avg_len * cos_min).max(0.0);
+                    let r2_min =
+                        (avg_len2 + r_ratio * r_ratio - 2.0 * r_ratio * avg_len * cos_min).max(0.0);
+                    r2_max.max(r2_min)
+                } else {
+                    (avg_len + 1.0) * (avg_len + 1.0)
+                };
+                r2 = r2.max(outer_r2);
+            }
             let mut diag_d2 = 0.0_f64;
             for i in 0..(len - 1) {
                 for j in (i + 1)..len {
@@ -4038,5 +4061,55 @@ mod tests {
         .unwrap();
         assert_eq!(p_all_pruned.n_missing(), 1);
         assert!(p_all_pruned.apply_single(&vals).unwrap()[0].is_nan());
+    }
+
+    #[test]
+    fn fe_oblate_ellipsoid_wide_hemispherical_quad_matches_sphere() {
+        let lats: Vec<f64> = vec![-60.0_f64, -60.0, 60.0, 60.0]
+            .into_iter()
+            .map(f64::to_radians)
+            .collect();
+        let lons: Vec<f64> = vec![-89.9_f64, 89.9, 89.9, -89.9]
+            .into_iter()
+            .map(f64::to_radians)
+            .collect();
+        let mesh = FeMesh::from_quads(lats, lons, vec![[0, 1, 2, 3]]).unwrap();
+        let t_lats = [0.0_f64, 0.0];
+        let t_lons = [0.0_f64, 89.8_f64.to_radians()];
+        let a_wgs = 6_378_137.0_f64;
+        let b_wgs = 6_356_752.314_245_179_f64;
+
+        for quad_mode in [FeQuadMode::Isoparametric, FeQuadMode::AtlasSubTriangles] {
+            let p_sph = FePlan::build(
+                &mesh,
+                &t_lats,
+                &t_lons,
+                None,
+                None,
+                FeOptions {
+                    quad_mode,
+                    ..FeOptions::default()
+                },
+            )
+            .unwrap();
+            let p_ell = FePlan::build(
+                &mesh,
+                &t_lats,
+                &t_lons,
+                None,
+                None,
+                FeOptions {
+                    quad_mode,
+                    semi_major_axis: Some(a_wgs),
+                    semi_minor_axis: Some(b_wgs),
+                    ..FeOptions::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(p_sph.n_projected(), 2);
+            assert_eq!(p_ell.n_projected(), 2);
+            assert_eq!(p_sph.to_csr().unwrap().col_idx.len(), 8);
+            assert_eq!(p_ell.to_csr().unwrap().col_idx.len(), 8);
+        }
     }
 }
