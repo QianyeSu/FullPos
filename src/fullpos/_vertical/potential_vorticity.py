@@ -9,6 +9,7 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..grids import GaussianGrid, _gaussian_latitudes_ecmwf_ro, parse_grid
 from ..native import get_native_module
 from ._hybrid import _find_hybrid_dim
+from ._level_order import hybrid_levels_reversed
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
@@ -16,6 +17,7 @@ from ._stream_dispatch import (
     dispatch_vertical_target_dataset,
     flatten_hybrid_columns,
     flatten_surface_columns,
+    is_streaming_dataarray,
     resolve_hybrid_target_geometry,
     resolve_leading_chunks_arg,
     slice_aligned,
@@ -397,10 +399,25 @@ def _diagnose_pv_from_dataset(
     validate_same_coords(reference, humidity)
     temperature = _with_reference_attrs_for_diagnostic(temperature, reference)
 
-    from .diagnostics import diagnose_potential_vorticity
+    from .diagnostics import _resolve_checked_hybrid_coefficients, diagnose_potential_vorticity
 
     vdim = _find_hybrid_dim(reference)
     pv_chunks = resolve_leading_chunks_arg(chunks, reference.dims, vdim=vdim, label="reference")
+    eff_hyb = hybrid_coefficients
+    is_rev = False
+    if vdim is not None:
+        ak, bk = _resolve_checked_hybrid_coefficients(
+            temperature, vdim, hybrid_coefficients=hybrid_coefficients
+        )
+        ps_probe = None if is_streaming_dataarray(surface_pressure) else np.asarray(surface_pressure.values, dtype=np.float64)
+        is_rev = hybrid_levels_reversed(ak, bk, ps_probe)
+        if is_rev:
+            rev_sel = {vdim: slice(None, None, -1)}
+            u = u.isel(rev_sel)
+            v = v.isel(rev_sel)
+            temperature = temperature.isel(rev_sel)
+            humidity = humidity.isel(rev_sel)
+            eff_hyb = (ak[::-1].copy(), bk[::-1].copy())
     diagnostic = diagnose_potential_vorticity(
         u=u,
         v=v,
@@ -411,11 +428,14 @@ def _diagnose_pv_from_dataset(
         source_grid=source_grid,
         ntrunc=ntrunc,
         chunks=pv_chunks,
-        hybrid_coefficients=hybrid_coefficients,
+        hybrid_coefficients=eff_hyb,
         constants=constants,
         keep_attrs=keep_attrs,
     )
-    return diagnostic.potential_vorticity
+    pv_da = diagnostic.potential_vorticity
+    if is_rev and vdim is not None:
+        pv_da = pv_da.isel({vdim: slice(None, None, -1)})
+    return pv_da
 
 
 def _with_reference_attrs_for_diagnostic(temperature: xr.DataArray, reference: xr.DataArray) -> xr.DataArray:

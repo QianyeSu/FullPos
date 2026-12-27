@@ -12,6 +12,7 @@ from ..native import get_native_module
 if TYPE_CHECKING:
     import xarray as xr
 from ._common import pressure_array_in_pa
+from ._level_order import hybrid_levels_reversed
 from ._hybrid import (
     _coefficients_from_grib_pv,
     _coefficients_from_source,
@@ -477,7 +478,7 @@ def _interpolate_pressure_coupled(
             t,
             hybrid_dim=hybrid_dim,
             chunks=lead_chunks,
-            bk0=float(request.bk[0]),
+            bk0=_top_bk0(request.ak, request.bk),
         )
     )
     selections = list(
@@ -683,7 +684,7 @@ def _interpolate_data_array(
         history_constants=history_constants if history_constants is not None else constants,
         auto_stream=auto_stream,
         is_temp=is_temp,
-        bk0=float(request.bk[0]),
+        bk0=_top_bk0(request.ak, request.bk),
         operator_prefix="pressure",
         extra_attrs={"pressure_units": "Pa"},
         history_line=_pressure_history_line(request.levels),
@@ -717,13 +718,20 @@ def _interpolate_wind_pair(
         chunks=chunks,
         keep_attrs=keep_attrs,
         auto_stream=auto_stream,
-        bk0=float(request.bk[0]),
+        bk0=_top_bk0(request.ak, request.bk),
         operator_name="pressure_ppuv",
         extra_attrs={"pressure_units": "Pa"},
         history_line=_pressure_history_line(request.levels),
         ppuv_kernel_name="pressure_ppuv",
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
     )
+
+
+def _top_bk0(ak: np.ndarray, bk: np.ndarray) -> float:
+    """Return top-of-atmosphere bk regardless of whether hybrid levels are reversed."""
+    if bk.size == 0:
+        return 0.0
+    return float(bk[-1]) if hybrid_levels_reversed(ak, bk) else float(bk[0])
 
 
 def _auto_chunks_for_pressure(

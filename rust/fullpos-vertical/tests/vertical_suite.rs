@@ -62,15 +62,22 @@ fn ifs_like_ab(nlev: usize) -> (Vec<f64>, Vec<f64>) {
 
 #[test]
 fn test_gphpre_zero_top_and_nonzero_top_and_laprxpk() {
-    // Zero-top hybrid levels (IFIRST == 2): alph[0] == RHYDR0 = ln(2)
-    let ak = [0.0, 20000.0, 60000.0, 100000.0];
-    let bk = [0.0, 0.0, 0.0, 0.0];
+    // Zero-top hybrid levels (IFIRST == 2): alph[0] == RHYDR0 = ln(2), surface bk[nlev] == 1.0
+    let ak = [0.0, 20000.0, 60000.0, 0.0];
+    let bk = [0.0, 0.0, 0.0, 1.0];
     let ps = [90000.0, 95000.0];
 
     let h_mid = gphpre(&ak, &bk, &ps).unwrap();
-    // Surface half-level must equal ps verbatim (matching gphpre.F90 & test_vertical.py:862)
+    // Surface half-level equals ak[nlev] + bk[nlev] * ps (== ps when ak[nlev]=0, bk[nlev]=1)
     assert_close(h_mid.presh[3], 90000.0, 1e-12, "col0 presh[nlev]");
     assert_close(h_mid.presh[7], 95000.0, 1e-12, "col1 presh[nlev]");
+
+    // Pure-pressure subset (bk[nlev] == 0.0): presh[nlev] preserves ak[nlev] (100000.0), not ps
+    let ak_sub = [0.0, 20000.0, 60000.0, 100000.0];
+    let bk_sub = [0.0, 0.0, 0.0, 0.0];
+    let h_sub = gphpre(&ak_sub, &bk_sub, &ps).unwrap();
+    assert_close(h_sub.presh[3], 100000.0, 1e-12, "subset col0 presh[nlev]");
+    assert_close(h_sub.presh[7], 100000.0, 1e-12, "subset col1 presh[nlev]");
     assert_close(h_mid.presf[0], 10000.0, 1e-12, "col0 presf[0]");
     assert_close(h_mid.presf[1], 40000.0, 1e-12, "col0 presf[1]");
     assert_close(h_mid.presf[2], 75000.0, 1e-12, "col0 presf[2]");
@@ -615,9 +622,12 @@ fn test_target_temperature_and_cy49r1_ppltw_f32_safety() {
 
     // 5. Subfreezing column (T < 273.15 K everywhere) extrapolates from near-surface NLEXTRAP
     // rather than TOA, so PXGEO is clamped to 0.0 and temperature_pressures returns surface pressure ps.
+    let ak_subf = [0.0, 5000.0, 20000.0, 50000.0, 0.0];
+    let bk_subf = [0.0, 0.0, 0.0, 0.0, 1.0];
     let ps_subf = [82500.0];
     let temp_subf = [208.0, 215.0, 232.0, 250.0];
-    let p_subf = temperature_pressures(&temp_subf, 1, 4, &ak, &bk, &ps_subf, &[273.15]).unwrap();
+    let p_subf =
+        temperature_pressures(&temp_subf, 1, 4, &ak_subf, &bk_subf, &ps_subf, &[273.15]).unwrap();
     assert_close(
         p_subf[0],
         82500.0,
@@ -787,8 +797,8 @@ fn test_target_potential_vorticity_nh_sh_ldcp_and_ldisopv() {
 #[test]
 fn test_target_eta_pressures_and_validation() {
     // Matches tests/test_vertical.py:601
-    let ak = [0.0, 20000.0, 60000.0, 100000.0];
-    let bk = [0.0; 4];
+    let ak = [0.0, 20000.0, 60000.0, 0.0];
+    let bk = [0.0, 0.0, 0.0, 1.0];
     let ps = [90000.0, 95000.0];
     let out = eta_pressures(&ak, &bk, &ps, &[1.0, 2.0, 3.0]).unwrap();
     assert_close(out[0], 10000.0, 1e-12, "col0 eta=1");

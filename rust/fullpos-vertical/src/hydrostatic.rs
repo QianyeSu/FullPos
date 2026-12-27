@@ -17,6 +17,7 @@
 //!   into `HybridTopPrefix` once per batch instead of recomputing per column.
 
 use fullpos_core::constants::{RATM, RHYDR0};
+use fullpos_core::streaming::eval_thin_alph_over_eps;
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
@@ -186,7 +187,8 @@ impl HybridTopPrefix {
             &mut rtgr,
         )?;
         eval_gphpre_xyb_range(
-            k_start, m, vdelb, vc, &presh, &mut delp, &mut rdelp, &mut lnpr, &mut alph, &mut rtgr,
+            k_start, m, bk, vdelb, vc, &presh, &mut delp, &mut rdelp, &mut lnpr, &mut alph,
+            &mut rtgr,
         )?;
         fill_gphpre_presf_range(0, m, laprxpk, &presh, &alph, &mut presf);
 
@@ -438,6 +440,7 @@ fn init_gphpre_top(
 fn eval_gphpre_xyb_range(
     k_start: usize,
     k_end: usize,
+    bk: &[f64],
     vdelb: &[f64],
     vc: &[f64],
     presh: &[f64],
@@ -467,12 +470,22 @@ fn eval_gphpre_xyb_range(
             )));
         }
         let rdp = 1.0 / dp;
-        let ln_ratio = (p_bot * inv_prev).ln();
         delp[k] = dp;
         rdelp[k] = rdp;
-        lnpr[k] = ln_ratio;
-        alph[k] = 1.0 - p_top * rdp * ln_ratio;
-        rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
+        if p_top > 0.0 && dp <= 1.0e-2 * p_top {
+            let eps = dp / p_top;
+            let ln_ratio = eps.ln_1p();
+            let alph_over_eps = eval_thin_alph_over_eps(eps);
+            let a_k = eps * alph_over_eps;
+            lnpr[k] = ln_ratio;
+            alph[k] = a_k;
+            rtgr[k] = (bk[k] * (1.0 - a_k) + vdelb[k] * alph_over_eps) / p_top;
+        } else {
+            let ln_ratio = (p_bot * inv_prev).ln();
+            lnpr[k] = ln_ratio;
+            alph[k] = 1.0 - p_top * rdp * ln_ratio;
+            rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
+        }
         inv_prev = 1.0 / p_bot;
     }
     Ok(())
@@ -501,10 +514,9 @@ fn fill_gphpre_presf_range(
 #[inline]
 fn fill_gphpre_presh_tail(ak: &[f64], bk: &[f64], ps: f64, k_start: usize, presh: &mut [f64]) {
     let nlev = presh.len() - 1;
-    for k in k_start..nlev {
+    for k in k_start..=nlev {
         presh[k] = ak[k] + bk[k] * ps;
     }
-    presh[nlev] = ps;
 }
 
 #[inline]
@@ -616,7 +628,7 @@ pub(crate) fn gphpre_col_with_prefix(
     rtgr[..m].copy_from_slice(&prefix.rtgr);
 
     fill_gphpre_presh_tail(ak, bk, ps, m + 1, presh);
-    eval_gphpre_xyb_range(m, nlev, vdelb, vc, presh, delp, rdelp, lnpr, alph, rtgr)?;
+    eval_gphpre_xyb_range(m, nlev, bk, vdelb, vc, presh, delp, rdelp, lnpr, alph, rtgr)?;
     fill_gphpre_presf_range(m, nlev, laprxpk, presh, alph, presf);
     Ok(())
 }
@@ -717,7 +729,7 @@ pub(crate) fn gphpre_col(
         rtgr,
     )?;
     eval_gphpre_xyb_range(
-        k_start, nlev, vdelb, vc, presh, delp, rdelp, lnpr, alph, rtgr,
+        k_start, nlev, bk, vdelb, vc, presh, delp, rdelp, lnpr, alph, rtgr,
     )?;
     fill_gphpre_presf_range(0, nlev, laprxpk, presh, alph, presf);
     Ok(())

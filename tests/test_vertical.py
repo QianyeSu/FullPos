@@ -577,8 +577,8 @@ def test_native_apache_column_pressure_accepts_lescale_option() -> None:
 def test_native_apache_lescale_uses_target_surface_pressure() -> None:
     from fullpos import _vertical_native
 
-    ak = np.array([0.0, 20000.0, 60000.0, 100000.0], dtype=np.float64)
-    bk = np.zeros(4, dtype=np.float64)
+    ak = np.array([0.0, 20000.0, 60000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
     ps = np.array([90000.0, 95000.0], dtype=np.float64)
     target_ps = np.array([82000.0, 87000.0], dtype=np.float64)
     targets = np.asfortranarray(np.tile([30000.0, 85000.0], (2, 1)))
@@ -835,8 +835,8 @@ def test_temperature_vertical_interpolate_dataset_uses_temperature_variable_and_
 def test_native_height_above_orography_pressures_returns_finite_targets() -> None:
     from fullpos import _vertical_native
 
-    ak = np.array([10000.0, 30000.0, 70000.0, 100000.0], dtype=np.float64)
-    bk = np.zeros(4, dtype=np.float64)
+    ak = np.array([10000.0, 30000.0, 70000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
     ps = np.array([100000.0, 95000.0], dtype=np.float64)
     orog = np.array([0.0, 1500.0], dtype=np.float64)
     temperature = np.asfortranarray(

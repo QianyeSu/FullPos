@@ -35,8 +35,8 @@ use crate::pp_chain::{
     PpBracketPoint, PpColTables,
 };
 use crate::stream_state::{
-    prepare_hybrid_geom, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
-    validate_surface_pressures,
+    canonicalize_hybrid_ab, copy_ordered_f64, prepare_hybrid_geom, validate_hybrid_coeffs,
+    validate_hybrid_monotonicity_range, validate_surface_pressures,
 };
 
 #[inline]
@@ -555,10 +555,9 @@ pub fn seapre_batch(para: &[f64], pstpre: &[f64]) -> Result<Vec<i32>> {
 #[inline]
 fn gphpre_presf_col(ak: &[f64], bk: &[f64], ps: f64, presh: &mut [f64], presf: &mut [f64]) {
     let nlev = presf.len();
-    for k in 0..nlev {
+    for k in 0..=nlev {
         presh[k] = ak[k] + bk[k] * ps;
     }
-    presh[nlev] = ps;
     for k in 0..nlev {
         presf[k] = 0.5 * (presh[k] + presh[k + 1]);
     }
@@ -1309,6 +1308,9 @@ fn wmo_tropopause_col_with_tc(
         let mut checked_any = false;
         let m_start = (k_start + 1).min(nlev - 1);
         for m in (0..=m_start).rev() {
+            if !z[m].is_finite() || !pt[m].is_finite() {
+                return false;
+            }
             let dz = z[m] - z_c;
             if dz <= 1.0 {
                 continue;
@@ -1316,17 +1318,20 @@ fn wmo_tropopause_col_with_tc(
             if z[m] <= z_top {
                 checked_any = true;
                 let mean_gamma = -(pt[m] - t_c) / dz;
-                if mean_gamma > gamma_wmo {
+                if !(mean_gamma <= gamma_wmo) {
                     return false;
                 }
             } else if m + 1 < nlev {
+                if !z[m + 1].is_finite() || !pt[m + 1].is_finite() {
+                    return false;
+                }
                 // Interpolate T at exact z_top between level m+1 (below z_top) and m (above z_top)
                 let denom = z[m] - z[m + 1];
                 if denom > 0.0 {
                     let frac = (z_top - z[m + 1]) / denom;
                     let t_top = pt[m + 1] + frac * (pt[m] - pt[m + 1]);
                     let mean_gamma = -(t_top - t_c) / check_depth_m;
-                    if mean_gamma > gamma_wmo {
+                    if !(mean_gamma <= gamma_wmo) {
                         return false;
                     }
                     checked_any = true;
@@ -1346,7 +1351,8 @@ fn wmo_tropopause_col_with_tc(
 
     for k in (0..(nlev - 1)).rev() {
         let dz = z[k] - z[k + 1];
-        if dz <= 0.0 {
+        if !(dz > 0.0) || !pt[k].is_finite() || !pt[k + 1].is_finite() {
+            prev_gamma = f64::NAN;
             continue;
         }
         let gamma = -(pt[k] - pt[k + 1]) / dz;
@@ -1624,6 +1630,19 @@ fn eval_tropopause_col_into(
     z_c: &mut Option<FloatSliceOut<'_>>,
 ) -> Result<()> {
     let nlev = t_col.len();
+    let all_t_nonfinite = t_col.iter().all(|v| !v.is_finite());
+    let all_p_nonfinite = p_col.iter().all(|v| !v.is_finite());
+    let all_q_nonfinite =
+        (mode == 1 || mode == 3) && q_col.is_some_and(|q| q.iter().all(|v| !v.is_finite()));
+    if all_t_nonfinite || all_p_nonfinite || all_q_nonfinite {
+        lvl_c[local_j] = -1;
+        p_c.set_f64(local_j, f64::NAN);
+        t_c.set_f64(local_j, f64::NAN);
+        if let Some(ref mut zc) = z_c {
+            zc.set_f64(local_j, f64::NAN);
+        }
+        return Ok(());
+    }
     match mode {
         2 => {
             let (k_idx, p_tr, t_tr, z_tr) =
@@ -2069,7 +2088,7 @@ fn diagnose_tropopause_pressure_tile(
             &mut t_c,
             &mut z_c,
         )?;
-        if is_desc {
+        if is_desc && lvl_c[local_j] >= 1 {
             lvl_c[local_j] = nlev as i32 + 1 - lvl_c[local_j];
         }
     }
@@ -2198,6 +2217,7 @@ fn ppvvel_run_tile(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
+    reversed: bool,
     targets: &[f64],
     targets_are_1d: bool,
     omega_over_p: bool,
@@ -2212,6 +2232,11 @@ fn ppvvel_run_tile(
     let mut tables = PpColTables::new(nlev);
     let mut brackets = Vec::with_capacity(nout);
     let mut v_buf = ColBuf::for_slice(vvel, nlev);
+    let mut v_rev = if reversed {
+        Vec::with_capacity(nlev)
+    } else {
+        Vec::new()
+    };
     let mut col_out_buf = ColBuf::for_f64(nout);
     let mut zvvel = vec![0.0_f64; nlev + 1];
 
@@ -2229,7 +2254,8 @@ fn ppvvel_run_tile(
             brackets.push(ppflev_point(&presh, &presf, p));
         }
         let base = j * nlev;
-        let v_col = vvel.read_col_into(base, nlev, &mut v_buf);
+        let v_raw = vvel.read_col_into(base, nlev, &mut v_buf);
+        let v_col = copy_ordered_f64(v_raw, reversed, &mut v_rev);
         let col_out = col_out_buf.as_mut_slice(nout);
         ppvvel_col(
             &tables,
@@ -2281,7 +2307,11 @@ fn ppvvel_tiled_impl(
         }
     }
 
-    let prefix = HybridTopPrefix::build_pp(ak, bk);
+    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
+    let ak_eff = ak_c.as_ref();
+    let bk_eff = bk_c.as_ref();
+
+    let prefix = HybridTopPrefix::build_pp(ak_eff, bk_eff);
     let mut out = FloatVecOut::zeroed(ncol * nout, is_f32);
     let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
     dispatch_out_tiles(
@@ -2294,9 +2324,10 @@ fn ppvvel_tiled_impl(
             ppvvel_run_tile(
                 vvel,
                 (nlev, nout),
-                ak,
-                bk,
+                ak_eff,
+                bk_eff,
                 ps,
+                reversed,
                 targets,
                 targets_are_1d,
                 omega_over_p,
@@ -5413,11 +5444,18 @@ fn fpcincape_run_tile(
             bounds,
             thermo,
         );
+        let remap_lvl = |lvl: i32| {
+            if is_desc && lvl >= 1 {
+                nlev as i32 + 1 - lvl
+            } else {
+                lvl
+            }
+        };
         c_out.set_f64(local_j, c);
         ci_out.set_f64(local_j, ci);
-        ll_out[local_j] = lcl;
-        fl_out[local_j] = lfc;
-        el_out[local_j] = el;
+        ll_out[local_j] = remap_lvl(lcl);
+        fl_out[local_j] = remap_lvl(lfc);
+        el_out[local_j] = remap_lvl(el);
         lp_out.set_f64(
             local_j,
             if lcl >= 1 {
@@ -5761,11 +5799,18 @@ fn fpcica_run_tile(
             ctx.bounds,
             ctx.thermo,
         );
+        let remap_lvl = |lvl: i32| {
+            if is_desc && lvl >= 1 {
+                nlev as i32 + 1 - lvl
+            } else {
+                lvl
+            }
+        };
         c_out.set_f64(local_j, c);
         ci_out.set_f64(local_j, ci);
-        ll_out[local_j] = lcl;
-        fl_out[local_j] = lfc;
-        el_out[local_j] = el;
+        ll_out[local_j] = remap_lvl(lcl);
+        fl_out[local_j] = remap_lvl(lfc);
+        el_out[local_j] = remap_lvl(el);
         lp_out.set_f64(local_j, lp);
         fp_out.set_f64(local_j, fp);
         ep_out.set_f64(local_j, ep);
@@ -6491,11 +6536,12 @@ fn fpstrmm_col_with_tc(
         if !geop_full[ik].is_finite() {
             return (f64::NAN, f64::NAN);
         }
-        let mask = fortran_step(z_thresh - geop_full[ik]);
-        su -= u[ik] * delp_neg[ik] * mask;
-        sv -= v[ik] * delp_neg[ik] * mask;
-        if mask > 0.5 {
+        if geop_full[ik] <= z_thresh {
+            su -= u[ik] * delp_neg[ik];
+            sv -= v[ik] * delp_neg[ik];
             itlev = itlev.saturating_sub(1);
+        } else {
+            break;
         }
     }
     let top_idx = itlev.max(1) - 1;
@@ -6522,7 +6568,7 @@ fn bunkers_storm_motion_col_with_tc(
     let bottom_up = detect_bottom_up_geop(geop_full);
     let i_bot = td_idx(nlev - 1, nlev, bottom_up);
     let i_top = td_idx(0, nlev, bottom_up);
-    if !orog.is_finite() || !geop_full[i_bot].is_finite() || !geop_full[i_top].is_finite() {
+    if !orog.is_finite() || !geop_full[i_bot].is_finite() {
         return (f64::NAN, f64::NAN);
     }
 
@@ -6535,12 +6581,12 @@ fn bunkers_storm_motion_col_with_tc(
         if g_target <= geop_full[i_bot] {
             return (u[i_bot], v[i_bot]);
         }
-        if g_target >= geop_full[i_top] {
-            return (u[i_top], v[i_top]);
-        }
         for k in (0..(nlev - 1)).rev() {
             let ik = td_idx(k, nlev, bottom_up);
             let ik1 = td_idx(k + 1, nlev, bottom_up);
+            if !geop_full[ik].is_finite() {
+                return (f64::NAN, f64::NAN);
+            }
             if geop_full[ik] >= g_target && g_target >= geop_full[ik1] {
                 let dg = geop_full[ik] - geop_full[ik1];
                 let w = if dg > 0.0 {
@@ -6551,7 +6597,11 @@ fn bunkers_storm_motion_col_with_tc(
                 return (u[ik1] + w * (u[ik] - u[ik1]), v[ik1] + w * (v[ik] - v[ik1]));
             }
         }
-        (f64::NAN, f64::NAN)
+        if geop_full[i_top].is_finite() && g_target >= geop_full[i_top] {
+            (u[i_top], v[i_top])
+        } else {
+            (f64::NAN, f64::NAN)
+        }
     };
 
     // Height-averaged wind over [z_lo, z_hi] AGL via 12-point midpoint rule

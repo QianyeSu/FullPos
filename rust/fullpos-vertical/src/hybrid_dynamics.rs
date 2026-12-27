@@ -22,8 +22,8 @@
 
 use fullpos_core::constants::{RCVD, RD, RHYDR0};
 use fullpos_core::streaming::{
-    ensure_not_consumed, reset_vec_with, take_or_clone_vec, StreamingAccumulator,
-    StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, eval_thin_alph_over_eps, reset_vec_with, take_or_clone_vec,
+    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 use rayon::prelude::*;
@@ -565,6 +565,7 @@ impl HybridDynTopPrefix {
             rpp: &mut prefix.rpp,
         };
         gphpre_fill_layers(
+            bk,
             vdelb,
             vc,
             has_zero_top,
@@ -599,6 +600,7 @@ impl HybridDynTopPrefix {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn gphpre_fill_layers(
+    bk: &[f64],
     vdelb: &[f64],
     vc: &[f64],
     has_zero_top: bool,
@@ -657,12 +659,22 @@ fn gphpre_fill_layers(
             let (p_top, p_bot) = (out.presh[k], out.presh[k + 1]);
             let (dp, rdp) = validate_layer_dp(k, p_top, p_bot)?;
             let rpre_k = 1.0 / p_bot;
-            let ln_ratio = (p_bot * inv_prev).ln();
             out.delp[k] = dp;
             out.rdelp[k] = rdp;
-            out.lnpr[k] = ln_ratio;
-            out.alph[k] = 1.0 - p_top * rdp * ln_ratio;
-            out.rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
+            if p_top > 0.0 && dp <= 1.0e-2 * p_top {
+                let eps = dp / p_top;
+                let ln_ratio = eps.ln_1p();
+                let alph_over_eps = eval_thin_alph_over_eps(eps);
+                let a_k = eps * alph_over_eps;
+                out.lnpr[k] = ln_ratio;
+                out.alph[k] = a_k;
+                out.rtgr[k] = (bk[k] * (1.0 - a_k) + vdelb[k] * alph_over_eps) / p_top;
+            } else {
+                let ln_ratio = (p_bot * inv_prev).ln();
+                out.lnpr[k] = ln_ratio;
+                out.alph[k] = 1.0 - p_top * rdp * ln_ratio;
+                out.rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
+            }
             out.rpre[k] = rpre_k;
             out.rpp[k] = rpre_k * inv_prev;
             inv_prev = rpre_k;
@@ -685,13 +697,20 @@ fn gphpre_fill_layers(
             let (p_top, p_bot) = (out.presh[k], out.presh[k + 1]);
             let (dp, rdp) = validate_layer_dp(k, p_top, p_bot)?;
             let rpp_k = 1.0 / (p_bot * p_top);
-            let ln_ratio = dp * rpp_k.sqrt();
+            let rpp_sqrt = rpp_k.sqrt();
+            let ln_ratio = dp * rpp_sqrt;
             out.delp[k] = dp;
             out.rdelp[k] = rdp;
             out.rpp[k] = rpp_k;
             out.lnpr[k] = ln_ratio;
-            out.alph[k] = 1.0 - p_top * rdp * ln_ratio;
-            out.rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
+            if p_top > 0.0 && dp <= 1.0e-2 * p_bot {
+                let denom = p_bot * (1.0 + (p_top / p_bot).sqrt());
+                out.alph[k] = dp / denom;
+                out.rtgr[k] = bk[k] * rpp_sqrt + vdelb[k] / denom;
+            } else {
+                out.alph[k] = 1.0 - p_top * rdp * ln_ratio;
+                out.rtgr[k] = rdp * (vdelb[k] + vc[k] * ln_ratio * rdp);
+            }
             out.rpre[k] = 1.0 / p_bot;
             out.presf[k] = (1.0 - out.alph[k]) * p_bot;
         }
@@ -740,11 +759,11 @@ fn gphpre_col_with_prefix(
         prefix.copy_into(out);
     }
     let p_start = if np == 0 { 0 } else { np + 1 };
-    for k in p_start..nlev {
+    for k in p_start..=nlev {
         out.presh[k] = ak[k] + bk[k] * ps;
     }
-    out.presh[nlev] = ps;
     gphpre_fill_layers(
+        bk,
         vdelb,
         vc,
         has_zero_top,
@@ -773,11 +792,11 @@ fn gphpre_col_inner(
     out: &mut HydroColRef<'_>,
 ) -> Result<()> {
     let nlev = out.presf.len();
-    for k in 0..nlev {
+    for k in 0..=nlev {
         out.presh[k] = ak[k] + bk[k] * ps;
     }
-    out.presh[nlev] = ps;
     gphpre_fill_layers(
+        bk,
         vdelb,
         vc,
         has_zero_top,
@@ -2267,11 +2286,7 @@ fn tracer_hybrid_impl<T: FullposFloat, C: ThermoConstSource>(
                 None
             };
             for k in 0..nlev {
-                let p_next = if k + 1 == nlev {
-                    p_s
-                } else {
-                    ak[k + 1] + bk[k + 1] * p_s
-                };
+                let p_next = ak[k + 1] + bk[k + 1] * p_s;
                 let dp = p_next - p_prev;
                 if !dp.is_finite() || dp < 0.0 {
                     return Err(FullposError::NumericalError(format!(

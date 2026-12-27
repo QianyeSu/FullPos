@@ -723,6 +723,10 @@ def _stream_column_cumsum(
             norm_axis=norm_axis,
             nlev=nlev,
         )
+        if isinstance(pt_arg, np.ndarray) and pt_arg.size == 1:
+            pt_arg = float(pt_arg.item())
+        if isinstance(pb_arg, np.ndarray) and pb_arg.size == 1:
+            pb_arg = float(pb_arg.item())
         native = fn(
             sub_3d,
             **coord_kw,

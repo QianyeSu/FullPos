@@ -31,6 +31,7 @@ use crate::pp_chain::{
     ppt_col_blend_masked_with_tc, ppt_col_with_tc, ppuv_col, ppuv_col_blend_masked,
     resolve_icao_zp, PpBracketPoint, PpColTables,
 };
+use crate::stream_state::canonicalize_hybrid_ab;
 use crate::targets::{fpps_col_with_tc, fpview_col, fpview_weights, is_identity_hybrid_grid};
 
 /// Target vertical coordinate specification for OpenIFS CY49R1 `APACHE`.
@@ -188,6 +189,110 @@ pub fn fpps_terrain_ps_strided_with_constants<T: FullposFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn reverse_tile_cols(tile: &mut [f64], tile_cols: usize, nlev: usize) {
+    for lj in 0..tile_cols {
+        tile[lj * nlev..(lj + 1) * nlev].reverse();
+    }
+}
+
+#[inline(never)]
+fn gather_strided_tile<T: FullposFloat>(
+    src: &[T],
+    dst: &mut [f64],
+    in_base: usize,
+    nlev: usize,
+    n_inner: usize,
+    tile_cols: usize,
+    src_reversed: bool,
+) {
+    for k in 0..nlev {
+        let row = &src[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
+        for lj in 0..tile_cols {
+            dst[lj * nlev + k] = row[lj].to_f64();
+        }
+    }
+    if src_reversed {
+        reverse_tile_cols(dst, tile_cols, nlev);
+    }
+}
+
+#[inline(never)]
+fn scatter_strided_tile<T: FullposFloat>(
+    src: &[f64],
+    rows: &mut [&mut [T]],
+    tile_cols: usize,
+    nout: usize,
+) {
+    for (lev, dst_row) in rows.iter_mut().enumerate() {
+        for lj in 0..tile_cols {
+            dst_row[lj] = T::from_f64(src[lj * nout + lev]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn run_apache_strided_solve_tile<C: ThermoConstSource>(
+    ctx: &ApacheCtx<'_>,
+    s: &mut ApacheScratch,
+    thermo: C,
+    o: usize,
+    col_start: usize,
+    tile_cols: usize,
+    n_inner: usize,
+    has_uv: bool,
+    has_q: bool,
+    has_tracers: bool,
+    num_tracers: usize,
+    strided_tile: usize,
+    per_col_targets: bool,
+) -> Result<()> {
+    let nlev = ctx.nlev;
+    let nout = ctx.nout;
+    for lj in 0..tile_cols {
+        let j = o * n_inner + col_start + lj;
+        s.t1_col
+            .copy_from_slice(&s.tile_t[lj * nlev..(lj + 1) * nlev]);
+        if has_uv {
+            s.u1_col
+                .copy_from_slice(&s.tile_u[lj * nlev..(lj + 1) * nlev]);
+            s.v1_col
+                .copy_from_slice(&s.tile_v[lj * nlev..(lj + 1) * nlev]);
+        }
+        if has_q {
+            s.q1_col
+                .copy_from_slice(&s.tile_q[lj * nlev..(lj + 1) * nlev]);
+        }
+        if per_col_targets {
+            s.pepr2f_buf
+                .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
+        }
+        let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(ctx, s, j, thermo)?;
+        s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
+        if has_uv {
+            s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);
+            s.tile_out_v[lj * nout..(lj + 1) * nout].copy_from_slice(&s.v2_col);
+        }
+        if has_q {
+            s.tile_out_q[lj * nout..(lj + 1) * nout].copy_from_slice(&s.q2_col);
+        }
+        if has_tracers {
+            for tr_idx in 0..num_tracers {
+                let in_off = (tr_idx * strided_tile + lj) * nlev;
+                s.tr1_col
+                    .copy_from_slice(&s.tile_tr_in[in_off..in_off + nlev]);
+                interpolate_tracer_col(ctx, s, run_escale, is_id, k_src_start);
+                let out_off = (tr_idx * strided_tile + lj) * nout;
+                s.tile_out_tr[out_off..out_off + nout].copy_from_slice(&s.tr2_col);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Interpolate a strided `(n_outer, nlev, n_inner)` column slab in `fpps` terrain-ps.
 fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
     t: &[T],
     q: Option<&[T]>,
@@ -260,6 +365,10 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
     if ncol == 0 {
         return Ok(Vec::new());
     }
+
+    let (src_reversed, ak_cow, bk_cow) = canonicalize_hybrid_ab(ak, bk, ps);
+    let ak = ak_cow.as_ref();
+    let bk = bk_cow.as_ref();
 
     let mut vdelb = vec![0.0_f64; nlev];
     let mut vc = vec![0.0_f64; nlev];
@@ -355,9 +464,15 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             for k in 0..nlev {
                 s.t_col[k] = t[base + k].to_f64();
             }
+            if src_reversed {
+                s.t_col.reverse();
+            }
             if let Some(q_s) = q {
                 for k in 0..nlev {
                     s.rgas[k] = gprcp_point_with(q_s[base + k].to_f64(), thermo).0;
+                }
+                if src_reversed {
+                    s.rgas.reverse();
                 }
             }
         }
@@ -437,19 +552,25 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
                 out_seg.copy_from_slice(&ps[j0..j0 + tile_cols]);
                 return Ok(());
             }
-            for k in 0..nlev {
-                let row = &t[base + k * n_inner..base + k * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    s.tile_t[lj * nlev + k] = row[lj].to_f64();
-                }
-            }
+            gather_strided_tile(
+                t,
+                &mut s.tile_t,
+                base,
+                nlev,
+                n_inner,
+                tile_cols,
+                src_reversed,
+            );
             if let Some(q_s) = q {
-                for k in 0..nlev {
-                    let row = &q_s[base + k * n_inner..base + k * n_inner + tile_cols];
-                    for lj in 0..tile_cols {
-                        s.tile_q[lj * nlev + k] = row[lj].to_f64();
-                    }
-                }
+                gather_strided_tile(
+                    q_s,
+                    &mut s.tile_q,
+                    base,
+                    nlev,
+                    n_inner,
+                    tile_cols,
+                    src_reversed,
+                );
             }
             for (lj, dst) in out_seg.iter_mut().enumerate() {
                 let j = o * n_inner + col_start + lj;
@@ -511,6 +632,8 @@ struct ApacheScratch {
     tile_out_u: Vec<f64>,
     tile_out_v: Vec<f64>,
     tile_out_q: Vec<f64>,
+    tile_tr_in: Vec<f64>,
+    tile_out_tr: Vec<f64>,
 }
 
 impl ApacheScratch {
@@ -520,13 +643,14 @@ impl ApacheScratch {
         nout: usize,
         has_uv: bool,
         has_q: bool,
-        has_tracers: bool,
+        num_tracers: usize,
         enable_lescale: bool,
         is_strided: bool,
         per_col_targets: bool,
         strided_tile: usize,
         thermo: C,
     ) -> Self {
+        let has_tracers = num_tracers > 0;
         Self {
             pres1h: vec![0.0_f64; nlev + 1],
             pres1f: vec![0.0_f64; nlev],
@@ -659,6 +783,16 @@ impl ApacheScratch {
             } else {
                 Vec::new()
             },
+            tile_tr_in: if is_strided && has_tracers {
+                vec![0.0_f64; num_tracers * strided_tile * nlev]
+            } else {
+                Vec::new()
+            },
+            tile_out_tr: if is_strided && has_tracers {
+                vec![0.0_f64; num_tracers * strided_tile * nout]
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -680,6 +814,7 @@ struct ApacheCtx<'a> {
     config: ApacheConfig,
     has_ctstar_inputs: bool,
     is_identity_hybrid: bool,
+    src_reversed: bool,
     has_zero_top_1: bool,
     has_zero_top_e: bool,
     prefix_1: &'a HybridTopPrefix,
@@ -744,12 +879,22 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
 
     if ctx.is_identity_hybrid && ps1 == ps2 && poro1 == poro2 && pts1 == pts2 {
         s.t2_col.copy_from_slice(&s.t1_col);
+        if ctx.src_reversed {
+            s.t2_col.reverse();
+        }
         if ctx.has_uv {
             s.u2_col.copy_from_slice(&s.u1_col);
             s.v2_col.copy_from_slice(&s.v1_col);
+            if ctx.src_reversed {
+                s.u2_col.reverse();
+                s.v2_col.reverse();
+            }
         }
         if ctx.has_q {
             s.q2_col.copy_from_slice(&s.q1_col);
+            if ctx.src_reversed {
+                s.q2_col.reverse();
+            }
         }
         return Ok((false, true, 0));
     }
@@ -952,6 +1097,9 @@ fn interpolate_tracer_col(
 ) {
     if is_identity {
         s.tr2_col.copy_from_slice(&s.tr1_col);
+        if ctx.src_reversed {
+            s.tr2_col.reverse();
+        }
         return;
     }
     let pepr2f: &[f64] = match ctx.target {
@@ -1369,6 +1517,10 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         _ => Vec::new(),
     };
 
+    let (src_reversed, ak_cow, bk_cow) = canonicalize_hybrid_ab(ak, bk, ps);
+    let ak = ak_cow.as_ref();
+    let bk = bk_cow.as_ref();
+
     let mut vdelb = vec![0.0_f64; nlev];
     let mut vc = vec![0.0_f64; nlev];
     for k in 0..nlev {
@@ -1434,6 +1586,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         config,
         has_ctstar_inputs,
         is_identity_hybrid,
+        src_reversed,
         has_zero_top_1,
         has_zero_top_e,
         prefix_1: &prefix_1,
@@ -1476,7 +1629,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                 nout,
                 has_uv,
                 has_q,
-                has_tracers,
+                tracers.len(),
                 config.enable_lescale,
                 false,
                 false,
@@ -1559,15 +1712,25 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                 for k in 0..nlev {
                     s.t1_col[k] = t[in_r.start + k].to_f64();
                 }
+                if ctx.src_reversed {
+                    s.t1_col.reverse();
+                }
                 if let (Some(us), Some(vs)) = (u, v) {
                     for k in 0..nlev {
                         s.u1_col[k] = us[in_r.start + k].to_f64();
                         s.v1_col[k] = vs[in_r.start + k].to_f64();
                     }
+                    if ctx.src_reversed {
+                        s.u1_col.reverse();
+                        s.v1_col.reverse();
+                    }
                 }
                 if let Some(qs) = q {
                     for k in 0..nlev {
                         s.q1_col[k] = qs[in_r.start + k].to_f64();
+                    }
+                    if ctx.src_reversed {
+                        s.q1_col.reverse();
                     }
                 }
 
@@ -1598,6 +1761,9 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                     for (tr_idx, tr_in) in tracers.iter().enumerate() {
                         for k in 0..nlev {
                             s.tr1_col[k] = tr_in[in_r.start + k].to_f64();
+                        }
+                        if ctx.src_reversed {
+                            s.tr1_col.reverse();
                         }
                         interpolate_tracer_col(&ctx, s, run_escale, is_id, k_src_start);
                         let dst = &mut trc[tr_idx][out_r.clone()];
@@ -1640,7 +1806,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
             nout,
             has_uv,
             has_q,
-            has_tracers,
+            tracers.len(),
             config.enable_lescale,
             true,
             per_col_targets,
@@ -1716,29 +1882,45 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         let in_base = o * nlev * n_inner + col_start;
 
         // Stride-1 cache-coalesced gather across tile_cols
-        for k in 0..nlev {
-            let row = &t[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
-            for lj in 0..tile_cols {
-                s.tile_t[lj * nlev + k] = row[lj].to_f64();
-            }
-        }
+        gather_strided_tile(
+            t,
+            &mut s.tile_t,
+            in_base,
+            nlev,
+            n_inner,
+            tile_cols,
+            src_reversed,
+        );
         if let (Some(us), Some(vs)) = (u, v) {
-            for k in 0..nlev {
-                let ur = &us[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
-                let vr = &vs[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    s.tile_u[lj * nlev + k] = ur[lj].to_f64();
-                    s.tile_v[lj * nlev + k] = vr[lj].to_f64();
-                }
-            }
+            gather_strided_tile(
+                us,
+                &mut s.tile_u,
+                in_base,
+                nlev,
+                n_inner,
+                tile_cols,
+                src_reversed,
+            );
+            gather_strided_tile(
+                vs,
+                &mut s.tile_v,
+                in_base,
+                nlev,
+                n_inner,
+                tile_cols,
+                src_reversed,
+            );
         }
         if let Some(qs) = q {
-            for k in 0..nlev {
-                let qr = &qs[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
-                for lj in 0..tile_cols {
-                    s.tile_q[lj * nlev + k] = qr[lj].to_f64();
-                }
-            }
+            gather_strided_tile(
+                qs,
+                &mut s.tile_q,
+                in_base,
+                nlev,
+                n_inner,
+                tile_cols,
+                src_reversed,
+            );
         }
         if let ApacheTarget::PerColumn(targets) = ctx.target {
             let tgt_base = o * nout * n_inner + col_start;
@@ -1750,112 +1932,57 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
             }
         }
 
-        if !has_tracers {
-            for lj in 0..tile_cols {
-                let j = o * n_inner + col_start + lj;
-                s.t1_col
-                    .copy_from_slice(&s.tile_t[lj * nlev..(lj + 1) * nlev]);
-                if has_uv {
-                    s.u1_col
-                        .copy_from_slice(&s.tile_u[lj * nlev..(lj + 1) * nlev]);
-                    s.v1_col
-                        .copy_from_slice(&s.tile_v[lj * nlev..(lj + 1) * nlev]);
-                }
-                if has_q {
-                    s.q1_col
-                        .copy_from_slice(&s.tile_q[lj * nlev..(lj + 1) * nlev]);
-                }
-                if per_col_targets {
-                    s.pepr2f_buf
-                        .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
-                }
-                prepare_and_run_core_col(&ctx, s, j, thermo)?;
-                s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
-                if has_uv {
-                    s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);
-                    s.tile_out_v[lj * nout..(lj + 1) * nout].copy_from_slice(&s.v2_col);
-                }
-                if has_q {
-                    s.tile_out_q[lj * nout..(lj + 1) * nout].copy_from_slice(&s.q2_col);
-                }
+        if has_tracers {
+            for (tr_idx, tr_in) in tracers.iter().enumerate() {
+                let tr_tile_base = tr_idx * strided_tile * nlev;
+                gather_strided_tile(
+                    tr_in,
+                    &mut s.tile_tr_in[tr_tile_base..tr_tile_base + tile_cols * nlev],
+                    in_base,
+                    nlev,
+                    n_inner,
+                    tile_cols,
+                    src_reversed,
+                );
             }
-        } else {
-            // Pre-gather tracers one at a time after core per-column setup?
-            // Even better: run core per column and store tracers via direct gather per tracer
-            // or run tracers inside tile when nt > 0 by gathering each tracer into s.tile_tr_in.
-            // Wait: to keep a single GPHPRE/PPINIT/FPVIEW per column, gather all tracers on the fly
-            // via stride-n_inner column load inside the tile (tile_cols <= 64 -> in cache once loaded)
-            // OR run core + gather/scatter per tracer! Actually, for `tile_cols <= 64`, we can keep
-            // `run_escale_flags` and `is_id_flags` for the 64 columns in the tile, OR simply load
-            // tracer `tr_in[in_base + k * n_inner + lj]` directly? No: loading `tr_in[in_base + k * n_inner.. + tile_cols]`
-            // in a k-loop into `s.tile_tr_in` is unit-stride!
-            // If we run core column-by-column only once, we need `tables1`/`brackets1` per column,
-            // so reading `tr_in[in_base + k * n_inner + lj]` while `s.tables1`/`s.brackets1` are hot in L1:
-            // all 64 columns in the tile share the same cache lines `in_base + k * n_inner .. + 64`!
-            for lj in 0..tile_cols {
-                let j = o * n_inner + col_start + lj;
-                s.t1_col
-                    .copy_from_slice(&s.tile_t[lj * nlev..(lj + 1) * nlev]);
-                if has_uv {
-                    s.u1_col
-                        .copy_from_slice(&s.tile_u[lj * nlev..(lj + 1) * nlev]);
-                    s.v1_col
-                        .copy_from_slice(&s.tile_v[lj * nlev..(lj + 1) * nlev]);
-                }
-                if has_q {
-                    s.q1_col
-                        .copy_from_slice(&s.tile_q[lj * nlev..(lj + 1) * nlev]);
-                }
-                if per_col_targets {
-                    s.pepr2f_buf
-                        .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
-                }
-                let (run_escale, is_id, k_src_start) =
-                    prepare_and_run_core_col(&ctx, s, j, thermo)?;
-                s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
-                if has_uv {
-                    s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);
-                    s.tile_out_v[lj * nout..(lj + 1) * nout].copy_from_slice(&s.v2_col);
-                }
-                if has_q {
-                    s.tile_out_q[lj * nout..(lj + 1) * nout].copy_from_slice(&s.q2_col);
-                }
+        }
 
-                for (tr_idx, tr_in) in tracers.iter().enumerate() {
-                    for k in 0..nlev {
-                        s.tr1_col[k] = tr_in[in_base + k * n_inner + lj].to_f64();
-                    }
-                    interpolate_tracer_col(&ctx, s, run_escale, is_id, k_src_start);
-                    let dst_rows = &mut tr_rows[tr_idx];
-                    for lev in 0..nout {
-                        dst_rows[lev][lj] = T::from_f64(s.tr2_col[lev]);
-                    }
-                }
+        run_apache_strided_solve_tile(
+            &ctx,
+            s,
+            thermo,
+            o,
+            col_start,
+            tile_cols,
+            n_inner,
+            has_uv,
+            has_q,
+            has_tracers,
+            tracers.len(),
+            strided_tile,
+            per_col_targets,
+        )?;
+
+        if has_tracers {
+            for (tr_idx, tr_r) in tr_rows.iter_mut().enumerate() {
+                let tr_tile_base = tr_idx * strided_tile * nout;
+                scatter_strided_tile(
+                    &s.tile_out_tr[tr_tile_base..tr_tile_base + tile_cols * nout],
+                    tr_r,
+                    tile_cols,
+                    nout,
+                );
             }
         }
 
         // Stride-1 cache-coalesced scatter directly into C-contiguous (n_outer, nout, n_inner)
-        for (lev, dst_row) in t_rows.iter_mut().enumerate() {
-            for lj in 0..tile_cols {
-                dst_row[lj] = T::from_f64(s.tile_out_t[lj * nout + lev]);
-            }
-        }
+        scatter_strided_tile(&s.tile_out_t, &mut t_rows, tile_cols, nout);
         if let (Some(u_r), Some(v_r)) = (u_rows.as_deref_mut(), v_rows.as_deref_mut()) {
-            for lev in 0..nout {
-                let ur = &mut u_r[lev];
-                let vr = &mut v_r[lev];
-                for lj in 0..tile_cols {
-                    ur[lj] = T::from_f64(s.tile_out_u[lj * nout + lev]);
-                    vr[lj] = T::from_f64(s.tile_out_v[lj * nout + lev]);
-                }
-            }
+            scatter_strided_tile(&s.tile_out_u, u_r, tile_cols, nout);
+            scatter_strided_tile(&s.tile_out_v, v_r, tile_cols, nout);
         }
         if let Some(q_r) = q_rows.as_deref_mut() {
-            for (lev, qr) in q_r.iter_mut().enumerate() {
-                for lj in 0..tile_cols {
-                    qr[lj] = T::from_f64(s.tile_out_q[lj * nout + lev]);
-                }
-            }
+            scatter_strided_tile(&s.tile_out_q, q_r, tile_cols, nout);
         }
         Ok(())
     };
