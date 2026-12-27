@@ -12,9 +12,8 @@ use fullpos_physics::surface_blending::{
     diagnose_blending_wind_batch_with_constants, diagnose_height_wind_batch_with_constants,
     HeightTarget, SurfaceBlendingConstants as RustSurfaceBlendingConstants,
 };
-use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::types::PyDict;
 
 use crate::constants::extract_constants;
 use crate::ffi::{dispatch_f32_f64, into_pyarray_dyn, is_f32_ndarray, value_err, BufND, FfiFloat};
@@ -80,15 +79,7 @@ fn parse_phase_partition(obj: Option<&Bound<'_, PyAny>>) -> PyResult<SupersatPha
 }
 
 fn try_extract_scalar_height(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Option<f64>> {
-    if obj.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "{name} must be a float or array, got bool"
-        )));
-    }
-    if let Some(v) = crate::ffi::try_extract_scalar_f64(obj) {
-        return Ok(Some(v));
-    }
-    Ok(None)
+    crate::ffi::extract_scalar_f64_checked(obj, name)
 }
 
 fn borrow_height_target<'py, T: FfiFloat>(

@@ -355,6 +355,25 @@ def horizontal_interpolate(
             or int(fallback_radius) > 0
             or _normalize_method(method) in {"quadratic12", "cubic_qm", "weno", "average"}
         )
+        if src_is_hp:
+            ignored = [
+                name
+                for name, active in (
+                    ("source_mask", source_mask is not None),
+                    ("target_mask", target_mask is not None),
+                    ("missing_value", missing_value is not None),
+                    ("fallback_radius", int(fallback_radius) > 0),
+                    ("average_radius", int(average_radius) != 1),
+                    ("shape_preserving", bool(shape_preserving)),
+                )
+                if active
+            ]
+            if ignored:
+                raise NotImplementedError(
+                    f"horizontal_interpolate() does not support {', '.join(ignored)} "
+                    "for HEALPix sources; use regrid(..., method='masked') with "
+                    "source_mask/target_mask/missing_value instead"
+                )
         if src_is_hp or not has_masked_or_nonlinear:
             return healpix_interpolate(
                 values,
@@ -1617,6 +1636,21 @@ def _prepare_da_source_mask(
                 keep_lazy=False,
             )
             return np.asarray(aligned_raw, dtype=bool)
+        n_src_pts = int(np.prod(source_shape))
+        if (
+            leading_dims
+            and source_mask.ndim >= 2
+            and int(source_mask.shape[-1]) == n_src_pts
+            and set(str(d) for d in source_mask.dims[:-1]).issubset(set(leading_dims))
+        ):
+            # ``(leading..., "values")`` mask: flat horizontal axis is the last dim.
+            lead_sub = tuple(str(d) for d in source_mask.dims[:-1])
+            eff_lead = tuple(d for d in leading_dims if d in lead_sub)
+            flat_dim = source_mask.dims[-1]
+            m_flat = np.asarray(source_mask.transpose(*eff_lead, flat_dim).values, dtype=bool)
+            idx = tuple(slice(None) if d in lead_sub else None for d in leading_dims)
+            full = np.broadcast_to(m_flat[idx + (slice(None),)], leading_shape + (n_src_pts,))
+            return np.ascontiguousarray(full.reshape(full_shape))
         aligned_raw, has_lead = _align_labeled_mask(
             source_mask,
             expected_shape=source_shape,
@@ -1664,14 +1698,22 @@ def _mask_for_labeled_block_native(
     if prepared_mask is None:
         return None
     horiz_shape = flat_shape[1:]
+    n_src_pts = int(np.prod(horiz_shape))
     if is_dataarray(prepared_mask):
         if prepared_mask.ndim == len(leading_slice) + len(horiz_shape):
             mask = prepared_mask.values[leading_slice + tuple(slice(None) for _ in horiz_shape)]
+            return np.asarray(mask, dtype=bool).reshape(flat_shape)
+        if prepared_mask.ndim == len(leading_slice) + 1 and prepared_mask.shape[-1] == n_src_pts:
+            mask = prepared_mask.values[leading_slice + (slice(None),)]
             return np.asarray(mask, dtype=bool).reshape(flat_shape)
         return np.asarray(prepared_mask.values, dtype=bool).reshape(horiz_shape)
     mask_arr = np.asarray(prepared_mask, dtype=bool)
     if mask_arr.shape == horiz_shape:
         return mask_arr
+    if mask_arr.shape == (n_src_pts,):
+        return mask_arr.reshape(horiz_shape)
+    if mask_arr.ndim == len(leading_slice) + 1 and mask_arr.shape[-1] == n_src_pts:
+        return mask_arr[leading_slice + (slice(None),)].reshape(flat_shape)
     if mask_arr.ndim == len(leading_slice) + len(horiz_shape):
         sliced = mask_arr[leading_slice + tuple(slice(None) for _ in horiz_shape)]
         return sliced.reshape(flat_shape)
