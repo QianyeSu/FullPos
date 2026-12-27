@@ -37,8 +37,8 @@ use crate::plan::{
     mix64, should_parallelize, validate_batch_and_mask, BoundedLruCache, Fingerprint,
 };
 use crate::spatial::{
-    cross3, dist2_xyz, dot3, latlon_to_unit_xyz, norm3, normalize3, unit_chord2_to_arc_m,
-    KdScratch, SphereKdTree, EARTH_RADIUS_M,
+    cross3, dist2_xyz, dot3, latlon_to_figure_xyz, latlon_to_unit_xyz, norm3, normalize3,
+    unit_chord2_to_arc_m, KdScratch, SphereKdTree, EARTH_RADIUS_M,
 };
 
 /// Default maximum cached [`FePlan`] entries in [`FePlanCache`].
@@ -523,6 +523,13 @@ pub struct FeOptions {
     pub lsm_weight_adjustment: f64,
     /// Validate quadrilateral convexity via `Atlas Quad3D::validate()` during plan build.
     pub validate_mesh: bool,
+    /// Optional input-grid ellipsoid semi-major axis \[m\] (`None` uses ECMWF sphere `EARTH_RADIUS_M`).
+    pub semi_major_axis: Option<f64>,
+    /// Optional input-grid ellipsoid semi-minor axis \[m\] (`None` uses `semi_major_axis`).
+    pub semi_minor_axis: Option<f64>,
+    /// Weight pruning and single-weight `1.0` snapping epsilon (`None` uses
+    /// `RuntimeConfig::weight_prune_epsilon`).
+    pub weight_prune_epsilon: Option<f64>,
 }
 
 impl Default for FeOptions {
@@ -533,7 +540,56 @@ impl Default for FeOptions {
             missing_mode: FeMissingMode::MissingIfHeaviest,
             lsm_weight_adjustment: 0.0,
             validate_mesh: false,
+            semi_major_axis: None,
+            semi_minor_axis: None,
+            weight_prune_epsilon: None,
         }
+    }
+}
+
+fn resolve_fe_figure(semi_major: Option<f64>, semi_minor: Option<f64>) -> Result<(f64, f64, bool)> {
+    match (semi_major, semi_minor) {
+        (None, None) => Ok((EARTH_RADIUS_M, EARTH_RADIUS_M, true)),
+        (Some(a), None) => {
+            if !a.is_finite() || a <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "FE semi_major_axis must be finite and > 0.0, got {a}"
+                )));
+            }
+            Ok((a, a, true))
+        }
+        (None, Some(_)) => Err(FullposError::InvalidArgument(
+            "FE semi_minor_axis requires semi_major_axis".to_string(),
+        )),
+        (Some(a), Some(b)) => {
+            if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "FE semi_major_axis and semi_minor_axis must be finite and > 0.0, got ({a}, {b})"
+                )));
+            }
+            if b > a * (1.0 + 1.0e-12) {
+                return Err(FullposError::InvalidArgument(format!(
+                    "FE semi_minor_axis ({b}) cannot exceed semi_major_axis ({a})"
+                )));
+            }
+            let b_eff = b.min(a);
+            let is_sphere = (a - b_eff).abs() <= 1.0e-12 * a;
+            Ok((a, b_eff, is_sphere))
+        }
+    }
+}
+
+fn resolve_fe_prune_eps(opt: Option<f64>) -> Result<f64> {
+    match opt {
+        Some(v) => {
+            if !v.is_finite() || v < 0.0 {
+                return Err(FullposError::InvalidArgument(format!(
+                    "FE weight_prune_epsilon must be finite and >= 0.0, got {v}"
+                )));
+            }
+            Ok(v)
+        }
+        None => Ok(runtime_config::weight_prune_epsilon()),
     }
 }
 
@@ -542,18 +598,35 @@ impl Default for FeOptions {
 // ---------------------------------------------------------------------------
 
 fn compute_node_xyz(lats_rad: &[f64], lons_rad: &[f64]) -> Vec<[f64; 3]> {
+    compute_node_xyz_on_figure(lats_rad, lons_rad, EARTH_RADIUS_M, EARTH_RADIUS_M, true)
+}
+
+fn compute_node_xyz_on_figure(
+    lats_rad: &[f64],
+    lons_rad: &[f64],
+    semi_major: f64,
+    semi_minor: f64,
+    is_sphere: bool,
+) -> Vec<[f64; 3]> {
     let n = lats_rad.len();
+    let map_pt = |lat: f64, lon: f64| {
+        if is_sphere {
+            latlon_to_unit_xyz(lat, lon)
+        } else {
+            latlon_to_figure_xyz(lat, lon, semi_major, semi_minor)
+        }
+    };
     if should_parallelize(n) {
         lats_rad
             .par_iter()
             .zip(lons_rad.par_iter())
-            .map(|(&lat, &lon)| latlon_to_unit_xyz(lat, lon))
+            .map(|(&lat, &lon)| map_pt(lat, lon))
             .collect()
     } else {
         lats_rad
             .iter()
             .zip(lons_rad.iter())
-            .map(|(&lat, &lon)| latlon_to_unit_xyz(lat, lon))
+            .map(|(&lat, &lon)| map_pt(lat, lon))
             .collect()
     }
 }
@@ -638,8 +711,25 @@ fn validate_mesh_quads(connectivity: &FeConnectivity, node_xyz: &[[f64; 3]]) -> 
 /// Compute `MIR 1.30.2` `CalculateCellLongestDiagonal` (maximum great-circle edge or diagonal
 /// length across all valid triangles/quads in meters, capped at `EARTH_RADIUS_M`).
 pub fn calculate_cell_longest_diagonal(mesh: &FeMesh) -> Result<f64> {
-    let node_xyz = compute_node_xyz(&mesh.lats_rad, &mesh.lons_rad);
-    let d_m = calculate_longest_diagonal_from_xyz(&mesh.connectivity, &node_xyz);
+    calculate_cell_longest_diagonal_with_figure(mesh, None, None)
+}
+
+/// Compute `CalculateCellLongestDiagonal` on an optional ellipsoid figure `(semi_major_axis, semi_minor_axis)`.
+pub fn calculate_cell_longest_diagonal_with_figure(
+    mesh: &FeMesh,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
+) -> Result<f64> {
+    let (semi_major, semi_minor, is_sphere) = resolve_fe_figure(semi_major_axis, semi_minor_axis)?;
+    let node_xyz = compute_node_xyz_on_figure(
+        &mesh.lats_rad,
+        &mesh.lons_rad,
+        semi_major,
+        semi_minor,
+        is_sphere,
+    );
+    let max_d2 = calculate_longest_diagonal_sq_from_xyz(&mesh.connectivity, &node_xyz);
+    let d_m = (unit_chord2_to_arc_m(max_d2) * (semi_major / EARTH_RADIUS_M)).min(semi_major);
     if d_m <= 0.0 || !d_m.is_finite() {
         return Err(FullposError::InvalidGrid(
             "FE mesh has no valid non-degenerate elements".into(),
@@ -648,7 +738,7 @@ pub fn calculate_cell_longest_diagonal(mesh: &FeMesh) -> Result<f64> {
     Ok(d_m)
 }
 
-fn calculate_longest_diagonal_from_xyz(
+fn calculate_longest_diagonal_sq_from_xyz(
     connectivity: &FeConnectivity,
     node_xyz: &[[f64; 3]],
 ) -> f64 {
@@ -671,15 +761,14 @@ fn calculate_longest_diagonal_from_xyz(
         max_d2
     };
 
-    let max_d2 = if should_parallelize(n_cells) {
+    if should_parallelize(n_cells) {
         (0..n_cells)
             .into_par_iter()
             .map(cell_max_d2)
             .reduce(|| 0.0_f64, f64::max)
     } else {
         (0..n_cells).map(cell_max_d2).fold(0.0_f64, f64::max)
-    };
-    unit_chord2_to_arc_m(max_d2).min(EARTH_RADIUS_M)
+    }
 }
 
 /// Exact `Atlas Triag3D::intersects` Möller–Trumbore ray-triangle intersection on the unit sphere
@@ -776,6 +865,7 @@ fn intersect_triangle(
     v2: [f64; 3],
     p: [f64; 3],
     eps: f64,
+    earth_scale_m: f64,
 ) -> Option<[f64; 3]> {
     let edge1 = sub3(v1, v0);
     let edge2 = sub3(v2, v0);
@@ -785,10 +875,10 @@ fn intersect_triangle(
         return None;
     }
     // Any unit-sphere triangle satisfies `area_unit <= 3*sqrt(3)/4 < 1.30`, so `sqrt(area_unit) < 1.5`.
-    let upper_edge_eps = (eps * EARTH_RADIUS_M * 1.5).max(5.0 * f64::EPSILON);
+    let upper_edge_eps = (eps * earth_scale_m * 1.5).max(5.0 * f64::EPSILON);
     let (u, v) = triag3d_intersect_uv_lazy(v0, edge1, edge2, area2_sq, p, upper_edge_eps, || {
         let area_unit = 0.5 * area2_sq.sqrt();
-        (eps * EARTH_RADIUS_M * area_unit.sqrt()).max(5.0 * f64::EPSILON)
+        (eps * earth_scale_m * area_unit.sqrt()).max(5.0 * f64::EPSILON)
     })?;
     let w0 = (1.0 - u - v).max(0.0);
     let sum = w0 + u + v;
@@ -808,6 +898,7 @@ fn intersect_quad_atlas_subtriangles(
     v3: [f64; 3],
     p: [f64; 3],
     eps: f64,
+    earth_scale_m: f64,
 ) -> Option<[f64; 4]> {
     let e01 = sub3(v1, v0);
     let e03 = sub3(v3, v0);
@@ -821,10 +912,10 @@ fn intersect_quad_atlas_subtriangles(
         return None;
     }
     // Any unit-sphere quad satisfies `area_unit = 0.5*(area2_a + area2_b) <= 4.0`, so `sqrt <= 2.0`.
-    let upper_edge_eps = (eps * EARTH_RADIUS_M * 2.0).max(5.0 * f64::EPSILON);
+    let upper_edge_eps = (eps * earth_scale_m * 2.0).max(5.0 * f64::EPSILON);
     let exact_quad_eps = || {
         let area_unit = 0.5 * (area2_a_sq.sqrt() + area2_b_sq.sqrt());
-        (eps * EARTH_RADIUS_M * area_unit.sqrt()).max(5.0 * f64::EPSILON)
+        (eps * earth_scale_m * area_unit.sqrt()).max(5.0 * f64::EPSILON)
     };
 
     if let Some((u, v)) =
@@ -851,17 +942,18 @@ fn intersect_quad_barycentric_fallback(
     v3: [f64; 3],
     p: [f64; 3],
     eps: f64,
+    earth_scale_m: f64,
 ) -> Option<[f64; 4]> {
-    if let Some([w0, w1, w3]) = intersect_triangle(v0, v1, v3, p, eps) {
+    if let Some([w0, w1, w3]) = intersect_triangle(v0, v1, v3, p, eps, earth_scale_m) {
         return Some([w0, w1, 0.0, w3]);
     }
-    if let Some([w2, w3, w1]) = intersect_triangle(v2, v3, v1, p, eps) {
+    if let Some([w2, w3, w1]) = intersect_triangle(v2, v3, v1, p, eps, earth_scale_m) {
         return Some([0.0, w1, w2, w3]);
     }
-    if let Some([w0, w1, w2]) = intersect_triangle(v0, v1, v2, p, eps) {
+    if let Some([w0, w1, w2]) = intersect_triangle(v0, v1, v2, p, eps, earth_scale_m) {
         return Some([w0, w1, w2, 0.0]);
     }
-    if let Some([w0, w2, w3]) = intersect_triangle(v0, v2, v3, p, eps) {
+    if let Some([w0, w2, w3]) = intersect_triangle(v0, v2, v3, p, eps, earth_scale_m) {
         return Some([w0, 0.0, w2, w3]);
     }
     None
@@ -881,6 +973,7 @@ fn intersect_quad_isoparametric(
     centroid: [f64; 3],
     p: [f64; 3],
     eps: f64,
+    earth_scale_m: f64,
     quad_newton_max_iters: usize,
 ) -> Option<[f64; 4]> {
     // Handle collapsed-edge quads (e.g. South Pole or ORCA tripolar pivot triangles) directly via
@@ -890,7 +983,7 @@ fn intersect_quad_isoparametric(
     let d23 = dist2_xyz(v2, v3) <= COINCIDENT_VERTEX_D2;
     let d30 = dist2_xyz(v3, v0) <= COINCIDENT_VERTEX_D2;
     if d01 || d12 || d23 || d30 {
-        return intersect_quad_barycentric_fallback(v0, v1, v2, v3, p, eps);
+        return intersect_quad_barycentric_fallback(v0, v1, v2, v3, p, eps, earth_scale_m);
     }
 
     // Hemisphere guard on gnomonic projection around unit cell centroid `c`.
@@ -903,7 +996,7 @@ fn intersect_quad_isoparametric(
     let c2 = dot3(v2, centroid);
     let c3 = dot3(v3, centroid);
     if c0 <= 1.0e-12 || c1 <= 1.0e-12 || c2 <= 1.0e-12 || c3 <= 1.0e-12 {
-        return intersect_quad_barycentric_fallback(v0, v1, v2, v3, p, eps);
+        return intersect_quad_barycentric_fallback(v0, v1, v2, v3, p, eps, earth_scale_m);
     }
 
     let (e1, e2) = tangent_basis(centroid);
@@ -943,7 +1036,7 @@ fn intersect_quad_isoparametric(
 
     // Fast 2D AABB rejection BEFORE shoelace area / `sqrt` / Newton iterations
     // (`sqrt(area_2d) <= span` always, so `upper_edge_eps >= edge_eps` strictly!).
-    let upper_edge_eps = (eps * EARTH_RADIUS_M * span).max(5.0 * f64::EPSILON);
+    let upper_edge_eps = (eps * earth_scale_m * span).max(5.0 * f64::EPSILON);
     let tol_xy = upper_edge_eps * span * 4.0 + 1.0e-14 * span;
     if xp < xmin - tol_xy || xp > xmax + tol_xy || yp < ymin - tol_xy || yp > ymax + tol_xy {
         return None;
@@ -1025,7 +1118,7 @@ fn intersect_quad_isoparametric(
             prev_step = step;
         }
         if singular || !converged {
-            return intersect_quad_barycentric_fallback(v0, v1, v2, v3, p, eps);
+            return intersect_quad_barycentric_fallback(v0, v1, v2, v3, p, eps, earth_scale_m);
         }
         (xi, eta)
     };
@@ -1052,7 +1145,7 @@ fn intersect_quad_isoparametric(
     let area_2d = 0.5
         * ((x0 * y1 - x1 * y0) + (x1 * y2 - x2 * y1) + (x2 * y3 - x3 * y2) + (x3 * y0 - x0 * y3))
             .abs();
-    let edge_eps = (eps * EARTH_RADIUS_M * area_2d.sqrt()).max(5.0 * f64::EPSILON);
+    let edge_eps = (eps * earth_scale_m * area_2d.sqrt()).max(5.0 * f64::EPSILON);
     if xi >= -edge_eps && xi <= 1.0 + edge_eps && eta >= -edge_eps && eta <= 1.0 + edge_eps {
         let xi_c = xi.clamp(0.0, 1.0);
         let eta_c = eta.clamp(0.0, 1.0);
@@ -1075,6 +1168,8 @@ fn intersect_element(
     centroid: [f64; 3],
     p: [f64; 3],
     eps: f64,
+    earth_scale_m: f64,
+    is_sphere: bool,
     quad_mode: FeQuadMode,
     quad_newton_max_iters: usize,
 ) -> Option<([u32; 4], [f64; 4])> {
@@ -1086,6 +1181,7 @@ fn intersect_element(
             node_xyz[verts[2] as usize],
             p,
             eps,
+            earth_scale_m,
         )?;
         Some((verts, [w3[0], w3[1], w3[2], 0.0]))
     } else {
@@ -1094,18 +1190,26 @@ fn intersect_element(
         let v2 = node_xyz[verts[2] as usize];
         let v3 = node_xyz[verts[3] as usize];
         let w4 = match quad_mode {
-            FeQuadMode::Isoparametric => intersect_quad_isoparametric(
-                v0,
-                v1,
-                v2,
-                v3,
-                centroid,
-                p,
-                eps,
-                quad_newton_max_iters,
-            )?,
+            FeQuadMode::Isoparametric => {
+                let dir_hat = if is_sphere {
+                    centroid
+                } else {
+                    normalize3(centroid).unwrap_or(centroid)
+                };
+                intersect_quad_isoparametric(
+                    v0,
+                    v1,
+                    v2,
+                    v3,
+                    dir_hat,
+                    p,
+                    eps,
+                    earth_scale_m,
+                    quad_newton_max_iters,
+                )?
+            }
             FeQuadMode::AtlasSubTriangles => {
-                intersect_quad_atlas_subtriangles(v0, v1, v2, v3, p, eps)?
+                intersect_quad_atlas_subtriangles(v0, v1, v2, v3, p, eps, earth_scale_m)?
             }
         };
         Some((verts, w4))
@@ -1253,6 +1357,9 @@ fn apply_coastal_lsm_to_stencil(
                     n += 1;
                 }
             }
+            if n == 1 {
+                out_w[0] = 1.0;
+            }
             return (out_idx, out_w);
         }
         return (idx, w);
@@ -1317,6 +1424,33 @@ fn canonicalize_stencil(mut idx: [u32; 4], mut w: [f64; 4]) -> ([u32; 4], [f64; 
         }
     }
     (out_idx, out_w)
+}
+
+/// Zero sub-`prune_eps` entries and snap a sole surviving non-zero weight within `prune_eps` of
+/// `1.0` to exact `1.0` (`ecmwf/mir` `WeightMatrix::cleanup`, cache v24), preserving vertex slots
+/// so homogeneous triangle/quad fast paths stay intact while clearing all-pruned stencils to empty.
+#[inline]
+fn snap_single_stencil_weight(idx: &mut [u32; 4], w: &mut [f64; 4], prune_eps: f64) {
+    let mut nz_count = 0_usize;
+    let mut sole_k = 0_usize;
+    for k in 0..4 {
+        if idx[k] == EMPTY_VERTEX {
+            break;
+        }
+        let wk = w[k];
+        if wk == 0.0 || (prune_eps > 0.0 && wk.abs() < prune_eps) {
+            w[k] = 0.0;
+        } else {
+            sole_k = k;
+            nz_count += 1;
+        }
+    }
+    if nz_count == 0 {
+        *idx = [EMPTY_VERTEX; 4];
+        *w = [0.0; 4];
+    } else if nz_count == 1 && (w[sole_k] - 1.0).abs() <= prune_eps {
+        w[sole_k] = 1.0;
+    }
 }
 
 /// Reusable per-worker scratch buffers during `FePlan::build` (zero per-target heap allocations).
@@ -1465,12 +1599,22 @@ impl FePlan {
             }
         }
 
-        let node_xyz = compute_node_xyz(&mesh.lats_rad, &mesh.lons_rad);
+        let (semi_major, semi_minor, is_sphere) =
+            resolve_fe_figure(options.semi_major_axis, options.semi_minor_axis)?;
+        let prune_eps = resolve_fe_prune_eps(options.weight_prune_epsilon)?;
+
+        let node_xyz = compute_node_xyz_on_figure(
+            &mesh.lats_rad,
+            &mesh.lons_rad,
+            semi_major,
+            semi_minor,
+            is_sphere,
+        );
         if options.validate_mesh {
             validate_mesh_quads(&mesh.connectivity, &node_xyz)?;
         }
 
-        // Compute per-cell unit centroid, conservative f32 upper-bound circumradius^2, and
+        // Compute per-cell centroid, conservative f32 upper-bound circumradius^2, and
         // longest diagonal in parallel when `n_cells >= PAR_WORK_THRESHOLD`.
         let n_cells = mesh.n_cells();
         let eval_cell = |e: usize| -> Option<([f64; 3], f32, f64)> {
@@ -1488,7 +1632,8 @@ impl FePlan {
                 (0..len).map(|i| pts[i][1]).sum::<f64>() * inv_len,
                 (0..len).map(|i| pts[i][2]).sum::<f64>() * inv_len,
             ];
-            let centroid = normalize3(avg)?;
+            let dir_hat = normalize3(avg)?;
+            let centroid = if is_sphere { dir_hat } else { avg };
             let mut r2 = 0.0_f64;
             for pt in pts.iter().take(len) {
                 r2 = r2.max(dist2_xyz(centroid, *pt));
@@ -1567,7 +1712,8 @@ impl FePlan {
             cell_bound_r2.truncate(write);
             ids
         };
-        let longest_diagonal_m = unit_chord2_to_arc_m(max_diag_d2).min(EARTH_RADIUS_M);
+        let longest_diagonal_m =
+            (unit_chord2_to_arc_m(max_diag_d2) * (semi_major / EARTH_RADIUS_M)).min(semi_major);
 
         // Move `cell_centroids` directly into `SphereKdTree` (ZERO clone! Read back via
         // `cell_tree.point_xyz(cid)` -> saves 24 B/cell = ~35 MiB peak RAM on ORCA025!).
@@ -1612,7 +1758,16 @@ impl FePlan {
 
             for local_i in 0..idx_slice.len() {
                 let ti = t0 + local_i;
-                let p = latlon_to_unit_xyz(target_lats_rad[ti], target_lons_rad[ti]);
+                let p = if is_sphere {
+                    latlon_to_unit_xyz(target_lats_rad[ti], target_lons_rad[ti])
+                } else {
+                    latlon_to_figure_xyz(
+                        target_lats_rad[ti],
+                        target_lons_rad[ti],
+                        semi_major,
+                        semi_minor,
+                    )
+                };
 
                 // Stage 1: Fast K-nearest cell-centroid probe (`k <= 8`, zero allocs).
                 cell_tree.k_nearest(p, k_probe, &mut s.kd, &mut s.fast_cands);
@@ -1643,6 +1798,8 @@ impl FePlan {
                             cell_tree.point_xyz(cid),
                             p,
                             epsilon,
+                            semi_major,
+                            is_sphere,
                             options.quad_mode,
                             quad_newton_max_iters,
                         ) {
@@ -1720,6 +1877,8 @@ impl FePlan {
                                             cell_tree.point_xyz(cid),
                                             p,
                                             eps,
+                                            semi_major,
+                                            is_sphere,
                                             options.quad_mode,
                                             quad_newton_max_iters,
                                         ) {
@@ -1748,7 +1907,8 @@ impl FePlan {
                         ),
                         _ => (v_idx, v_w),
                     };
-                    let (final_idx, final_w) = canonicalize_stencil(raw_idx, raw_w);
+                    let (mut final_idx, mut final_w) = canonicalize_stencil(raw_idx, raw_w);
+                    snap_single_stencil_weight(&mut final_idx, &mut final_w, prune_eps);
                     if final_idx[0] == EMPTY_VERTEX {
                         local_miss += 1;
                         all_quads = false;
@@ -1901,7 +2061,6 @@ impl FePlan {
     ) -> T {
         let mut n_entries = 0_usize;
         let mut n_missing = 0_usize;
-        let mut any_nonzero_missing = false;
         let mut finite_w_sum = 0.0_f64;
         let mut finite_val_sum = 0.0_f64;
         let mut heaviest_w = -1.0_f64;
@@ -1909,18 +2068,15 @@ impl FePlan {
 
         for k in 0..4 {
             let v_idx = idx[k];
-            if v_idx == EMPTY_VERTEX {
+            let wk = w[k];
+            if v_idx == EMPTY_VERTEX || wk == 0.0 {
                 continue;
             }
             n_entries += 1;
             let val = src[v_idx as usize].to_f64();
-            let wk = w[k];
             let is_miss = !val.is_finite();
             if is_miss {
                 n_missing += 1;
-                if wk != 0.0 {
-                    any_nonzero_missing = true;
-                }
             } else {
                 finite_w_sum += wk;
                 finite_val_sum += wk * val;
@@ -1940,13 +2096,7 @@ impl FePlan {
         }
 
         match mode {
-            FeMissingMode::MissingIfAny => {
-                if any_nonzero_missing {
-                    T::from_f64(f64::NAN)
-                } else {
-                    T::from_f64(finite_val_sum)
-                }
-            }
+            FeMissingMode::MissingIfAny => T::from_f64(f64::NAN),
             FeMissingMode::MissingIfHeaviest => {
                 if heaviest_is_missing || finite_w_sum <= f64::EPSILON {
                     T::from_f64(f64::NAN)
@@ -1958,7 +2108,7 @@ impl FePlan {
                 let mut best_k = None;
                 let mut best_w = f64::NEG_INFINITY;
                 for k in 0..4 {
-                    if idx[k] != EMPTY_VERTEX && best_w < w[k] {
+                    if idx[k] != EMPTY_VERTEX && w[k] != 0.0 && best_w < w[k] {
                         best_w = w[k];
                         best_k = Some(k);
                     }
@@ -2325,6 +2475,10 @@ struct FeCacheKey {
     epsilon_bits: u64,
     max_epsilon_attempts: usize,
     quad_newton_max_iters: usize,
+    semi_major_bits: u64,
+    semi_minor_bits: u64,
+    is_sphere: bool,
+    prune_eps_bits: u64,
 }
 
 fn fingerprint_targets256(lats: &[f64], lons: &[f64]) -> (Fingerprint, Fingerprint) {
@@ -2391,6 +2545,10 @@ impl FeCacheKey {
         epsilon: f64,
         max_epsilon_attempts: usize,
         quad_newton_max_iters: usize,
+        semi_major: f64,
+        semi_minor: f64,
+        is_sphere: bool,
+        prune_eps: f64,
     ) -> Self {
         let (mesh_fp_a, mesh_fp_b) = mesh.fingerprint256();
         let (tgt_fp_a, tgt_fp_b) = fingerprint_targets256(target_lats_rad, target_lons_rad);
@@ -2399,6 +2557,11 @@ impl FeCacheKey {
             0.0_f64.to_bits()
         } else {
             options.lsm_weight_adjustment.to_bits()
+        };
+        let prune_norm = if prune_eps == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            prune_eps.to_bits()
         };
         Self {
             mesh_fp_a,
@@ -2417,6 +2580,10 @@ impl FeCacheKey {
             epsilon_bits: epsilon.to_bits(),
             max_epsilon_attempts,
             quad_newton_max_iters,
+            semi_major_bits: semi_major.to_bits(),
+            semi_minor_bits: semi_minor.to_bits(),
+            is_sphere,
+            prune_eps_bits: prune_norm,
         }
     }
 }
@@ -2501,6 +2668,9 @@ impl FePlanCache {
         quad_newton_max_iters: usize,
     ) -> Result<Arc<FePlan>> {
         validate_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
+        let (semi_major, semi_minor, is_sphere) =
+            resolve_fe_figure(options.semi_major_axis, options.semi_minor_axis)?;
+        let prune_eps = resolve_fe_prune_eps(options.weight_prune_epsilon)?;
         let key = FeCacheKey::from_inputs(
             mesh,
             target_lats_rad,
@@ -2511,6 +2681,10 @@ impl FePlanCache {
             epsilon,
             max_epsilon_attempts,
             quad_newton_max_iters,
+            semi_major,
+            semi_minor,
+            is_sphere,
+            prune_eps,
         );
         self.cache.get_or_build_with(key, || {
             FePlan::build_with_tolerances(
@@ -3502,6 +3676,7 @@ mod tests {
                 qc,
                 p,
                 DEFAULT_FE_EPSILON,
+                EARTH_RADIUS_M,
                 runtime_config::fe_quad_newton_max_iters(),
             )
             .expect("direct 1000:1 rotated quad intersection must succeed");
@@ -3721,5 +3896,147 @@ mod tests {
         )
         .unwrap();
         assert!(direct_nan[0].is_nan() && csr_nan[0].is_nan());
+    }
+
+    #[test]
+    fn fe_ellipsoid_figure_singleton_snapping_and_cache_keys() {
+        let lats = vec![0.40_f64, 0.40, 0.45, 0.45];
+        let lons = vec![0.10_f64, 0.15, 0.15, 0.10];
+        let mesh = FeMesh::from_quads(lats, lons, vec![[0, 1, 2, 3]]).unwrap();
+        let a_wgs = 6_378_137.0_f64;
+        let b_wgs = 6_356_752.314_245_179_f64;
+
+        let d_sph = calculate_cell_longest_diagonal(&mesh).unwrap();
+        let d_wgs =
+            calculate_cell_longest_diagonal_with_figure(&mesh, Some(a_wgs), Some(b_wgs)).unwrap();
+        assert!((d_wgs - d_sph).abs() > 10.0);
+        assert!(calculate_cell_longest_diagonal_with_figure(&mesh, None, Some(b_wgs)).is_err());
+        assert!(
+            calculate_cell_longest_diagonal_with_figure(&mesh, Some(b_wgs), Some(a_wgs)).is_err()
+        );
+
+        let cache = FePlanCache::with_capacity(6);
+        let t_lats = [0.425_f64];
+        let t_lons = [0.125_f64];
+        let p_sph = cache
+            .get_or_build_with_tolerances(
+                &mesh,
+                &t_lats,
+                &t_lons,
+                None,
+                None,
+                FeOptions::default(),
+                1.0e-15,
+                10,
+                12,
+            )
+            .unwrap();
+        let p_wgs = cache
+            .get_or_build_with_tolerances(
+                &mesh,
+                &t_lats,
+                &t_lons,
+                None,
+                None,
+                FeOptions {
+                    semi_major_axis: Some(a_wgs),
+                    semi_minor_axis: Some(b_wgs),
+                    ..FeOptions::default()
+                },
+                1.0e-15,
+                10,
+                12,
+            )
+            .unwrap();
+        assert!(!Arc::ptr_eq(&p_sph, &p_wgs));
+        let vals = [1.0_f64, 2.0, 3.0, 4.0];
+        let out_wgs = p_wgs.apply_single(&vals).unwrap();
+        assert!(out_wgs[0].is_finite());
+
+        // Pruning threshold snaps sole surviving near-1.0 weight to exact 1.0.
+        let p_snap = FePlan::build(
+            &mesh,
+            &[0.40 + 1.0e-6],
+            &[0.10 + 1.0e-6],
+            None,
+            None,
+            FeOptions {
+                weight_prune_epsilon: Some(1.0e-4),
+                ..FeOptions::default()
+            },
+        )
+        .unwrap();
+        let csr = p_snap.to_csr().unwrap();
+        assert_eq!(csr.col_idx, vec![0]);
+        assert_eq!(csr.weights[0].to_bits(), 1.0_f64.to_bits());
+
+        // Zeroed/pruned vertex holding NaN must match CSR evaluation across every missing mode.
+        let vals_pruned_nan = [10.0_f64, 15.0, f64::NAN, 25.0];
+        let vals_pruned_finite = [10.0_f64, 15.0, 999.0, 25.0];
+        let csr_pruned = FePlan::build(
+            &mesh,
+            &[0.405_f64],
+            &[0.105_f64],
+            None,
+            None,
+            FeOptions {
+                weight_prune_epsilon: Some(0.05),
+                ..FeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(csr_pruned.stencil_weights()[0][2], 0.0);
+        let expected_finite = csr_pruned.apply_single(&vals_pruned_finite).unwrap()[0];
+        let csr_mat = csr_pruned.to_csr().unwrap();
+        for mode in [
+            FeMissingMode::MissingIfAny,
+            FeMissingMode::MissingIfHeaviest,
+            FeMissingMode::MissingIfAll,
+            FeMissingMode::Renormalize,
+            FeMissingMode::Heaviest,
+        ] {
+            let mut direct_buf = [0.0_f64; 1];
+            csr_pruned
+                .apply_single_into_with_mode(&vals_pruned_nan, &mut direct_buf, mode)
+                .unwrap();
+            let direct = direct_buf[0];
+            let csr_val = crate::weights::apply_csr_batch(
+                &csr_mat.row_ptr,
+                &csr_mat.col_idx,
+                &csr_mat.weights,
+                csr_mat.n_src,
+                &vals_pruned_nan,
+                1,
+                None,
+                mode,
+            )
+            .unwrap()[0];
+            assert!(
+                (direct - csr_val).abs() < 1.0e-12,
+                "mode={mode:?}: direct={direct} vs csr={csr_val}"
+            );
+            if mode != FeMissingMode::Heaviest {
+                assert!(
+                    (direct - expected_finite).abs() < 1.0e-12,
+                    "pruned vertex NaN must not trigger MissingIfAny/renormalize: mode={mode:?} got={direct} vs expected={expected_finite}"
+                );
+            }
+        }
+
+        // Pruning all stencil entries must clear indices to empty (NaN, never 0.0).
+        let p_all_pruned = FePlan::build(
+            &mesh,
+            &[0.425_f64],
+            &[0.125_f64],
+            None,
+            None,
+            FeOptions {
+                weight_prune_epsilon: Some(0.5),
+                ..FeOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p_all_pruned.n_missing(), 1);
+        assert!(p_all_pruned.apply_single(&vals).unwrap()[0].is_nan());
     }
 }

@@ -82,10 +82,10 @@ pub use cubed_sphere::{
 };
 pub use fe::{
     apply_fe_batch, apply_fe_batch_with_tolerances, apply_fe_single,
-    apply_fe_single_with_tolerances, calculate_cell_longest_diagonal, clear_fe_caches,
-    global_fe_cache, FeConnectivity, FeMesh, FeMissingMode, FeOptions, FePlan, FePlanCache,
-    FeProjectionFail, FeQuadMode, DEFAULT_FE_EPSILON, DEFAULT_MAX_CACHED_FE_PLANS,
-    MAX_FE_EPSILON_ATTEMPTS,
+    apply_fe_single_with_tolerances, calculate_cell_longest_diagonal,
+    calculate_cell_longest_diagonal_with_figure, clear_fe_caches, global_fe_cache, FeConnectivity,
+    FeMesh, FeMissingMode, FeOptions, FePlan, FePlanCache, FeProjectionFail, FeQuadMode,
+    DEFAULT_FE_EPSILON, DEFAULT_MAX_CACHED_FE_PLANS, MAX_FE_EPSILON_ATTEMPTS,
 };
 pub use frame::{
     frame_count_2d, frame_count_reduced, frame_expand_2d_batch, frame_expand_reduced_batch,
@@ -108,11 +108,11 @@ pub use kernels::{
     Fpint4Inputs, Fpint4xInputs, HaloKernelInputs,
 };
 pub use knn::{
-    apply_knn_batch, apply_knn_single, apply_restructure_batch, apply_restructure_single,
-    clear_knn_caches, clear_restructure_caches, global_knn_cache, global_restructure_cache,
-    DistanceWeighting, KnnPick, KnnPlan, KnnPlanCache, LsmWeightConfig, MissingValueMode,
-    RestructurePlan, RestructurePlanCache, DEFAULT_CLIMATE_FILTER_DELTA_M,
-    DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    apply_knn_batch, apply_knn_batch_with_options, apply_knn_single, apply_knn_single_with_options,
+    apply_restructure_batch, apply_restructure_single, clear_knn_caches, clear_restructure_caches,
+    global_knn_cache, global_restructure_cache, DistanceWeighting, KnnOptions, KnnPick, KnnPlan,
+    KnnPlanCache, LsmWeightConfig, MissingValueMode, RestructurePlan, RestructurePlanCache,
+    DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 pub use masked::{
     clear_masked_caches, global_masked_cache, horizontal_masked_kernel_batch_field_major_for_grid,
@@ -154,13 +154,14 @@ pub use plan::{
     RegularPlanKey, DEFAULT_PUNDEF, MAX_CACHED_PLANS,
 };
 pub use projection::{
-    rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor, ProjectedGridGeometry,
-    ProjectionSpec, SpaceViewSweep,
+    rotate_tensor_field, rotate_vector_field, scale_tensor_by_map_factor,
+    validate_unrotated_lambert_south_pole, ProjectedGridGeometry, ProjectionSpec, SpaceViewSweep,
 };
 pub use spatial::{
     approx_eq_d2, arc_m_to_unit_chord2, arc_rad_to_chord2, chord2_to_arc_rad,
-    chord_m_to_unit_chord2, dist2_xyz, latlon_to_unit_xyz, unit_chord2_to_arc_m,
-    unit_chord2_to_chord_m, KdScratch, SphereKdTree, EARTH_RADIUS_M,
+    chord_m_to_unit_chord2, dist2_xyz, latlon_to_figure_xyz, latlon_to_unit_xyz,
+    order_as_near_chord2, unit_chord2_to_arc_m, unit_chord2_to_chord_m, KdScratch, SphereKdTree,
+    EARTH_RADIUS_M,
 };
 pub use suhow::{
     suhow1, suhow1_for_grid, suhow1_raw, suhow2, suhow2_raw, suhowlsm_bilinear_16_patterns,

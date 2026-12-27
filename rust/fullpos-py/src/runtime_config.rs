@@ -14,7 +14,7 @@ use crate::ffi::{
     value_err,
 };
 
-const RUNTIME_CONFIG_FIELDS: [&str; 56] = [
+const RUNTIME_CONFIG_FIELDS: [&str; 57] = [
     "spectral_plan_cache_size",
     "lam_plan_cache_size",
     "healpix_spectral_cache_size",
@@ -71,6 +71,7 @@ const RUNTIME_CONFIG_FIELDS: [&str; 56] = [
     "weno_eps",
     "healpix_polar_zero_trim_eps",
     "unit_stretch_tol",
+    "weight_prune_epsilon",
 ];
 
 #[inline(never)]
@@ -151,6 +152,7 @@ fn config_to_dict<'py>(py: Python<'py>, cfg: &RuntimeConfig) -> PyResult<Bound<'
         weno_eps,
         healpix_polar_zero_trim_eps,
         unit_stretch_tol,
+        weight_prune_epsilon,
     );
     Ok(d)
 }
@@ -430,6 +432,10 @@ fn set_runtime_config<'py>(
             "unit_stretch_tol" => {
                 cfg.unit_stretch_tol =
                     extract_opt_f64(Some(&v), "unit_stretch_tol")?.unwrap_or(def.unit_stretch_tol);
+            }
+            "weight_prune_epsilon" => {
+                cfg.weight_prune_epsilon = extract_opt_f64(Some(&v), "weight_prune_epsilon")?
+                    .unwrap_or(def.weight_prune_epsilon);
             }
             _ => {
                 return Err(unknown_key_err(

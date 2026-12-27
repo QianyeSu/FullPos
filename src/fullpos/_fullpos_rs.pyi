@@ -790,6 +790,7 @@ def projected_grid_latlon_and_rotation(
     sweep_axis: str = "y",
     semi_major_axis: float | None = None,
     semi_minor_axis: float | None = None,
+    k0: float = 1.0,
 ) -> tuple[NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any], NDArray[Any]]: ...
 def projected_grid_forward(
     projection: str,
@@ -819,6 +820,7 @@ def projected_grid_forward(
     sweep_axis: str = "y",
     semi_major_axis: float | None = None,
     semi_minor_axis: float | None = None,
+    k0: float = 1.0,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 def projected_grid_inverse(
     projection: str,
@@ -848,6 +850,7 @@ def projected_grid_inverse(
     sweep_axis: str = "y",
     semi_major_axis: float | None = None,
     semi_minor_axis: float | None = None,
+    k0: float = 1.0,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 def projected_grid_scale_factors(
     projection: str,
@@ -875,6 +878,7 @@ def projected_grid_scale_factors(
     sweep_axis: str = "y",
     semi_major_axis: float | None = None,
     semi_minor_axis: float | None = None,
+    k0: float = 1.0,
 ) -> tuple[NDArray[Any], NDArray[Any]]: ...
 def modify_precipitation_field(
     values: Any,
@@ -1024,6 +1028,10 @@ def knn_interpolate_batch(
     lsm_adjustment: float = 0.2,
     src_mask: Any | None = None,
     missing_mode: str = "missing_if_heaviest",
+    cressman_fallback_nearest: bool = True,
+    stable_ties: bool = True,
+    distance_tolerance_m: float | None = None,
+    weight_prune_epsilon: float | None = None,
 ) -> NDArray[Any]: ...
 def restructure_batch(
     values: Any,
@@ -1103,6 +1111,9 @@ def fe_interpolate_batch(
     epsilon: float | None = None,
     max_epsilon_attempts: int | None = None,
     quad_newton_max_iters: int | None = None,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+    weight_prune_epsilon: float | None = None,
 ) -> NDArray[Any]: ...
 def fe_longest_diagonal(
     src_lats_rad: Any,
@@ -1116,6 +1127,8 @@ def fe_longest_diagonal(
     nx: int | None = None,
     periodic_x: bool = False,
     tripolar_north: bool = False,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
 ) -> float: ...
 def csr_apply_batch(
     values: Any,
@@ -1187,6 +1200,10 @@ def csr_extract_knn(
     src_lsm: Any | None = None,
     tgt_lsm: Any | None = None,
     lsm_adjustment: float = 0.2,
+    cressman_fallback_nearest: bool = True,
+    stable_ties: bool = True,
+    distance_tolerance_m: float | None = None,
+    weight_prune_epsilon: float | None = None,
 ) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
 def csr_extract_restructure(
     src_lats_rad: Any,
@@ -1234,6 +1251,9 @@ def csr_extract_fe(
     epsilon: float | None = None,
     max_epsilon_attempts: int | None = None,
     quad_newton_max_iters: int | None = None,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+    weight_prune_epsilon: float | None = None,
 ) -> tuple[NDArray[np.uint64], NDArray[np.uint32], NDArray[np.float64], tuple[int, int]]: ...
 def stencil_extract_quadratic12_monotonic(
     nloen: Any,

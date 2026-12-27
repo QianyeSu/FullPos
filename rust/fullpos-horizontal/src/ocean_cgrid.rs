@@ -3301,6 +3301,7 @@ fn build_cgrid_target_csr(
                     missing_mode: FeMissingMode::MissingIfAll,
                     lsm_weight_adjustment: 0.0,
                     validate_mesh: false,
+                    ..FeOptions::default()
                 },
             )?;
             plan.to_csr()

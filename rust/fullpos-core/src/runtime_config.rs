@@ -20,6 +20,7 @@ const DEFAULT_MIR_351_TOL_RAD: f64 = 2.0e-6 * (PI / 180.0);
 const DEFAULT_CAPE_Q_MIN: f64 = 1.0e-7;
 const DEFAULT_CAPE_Q_MAX: f64 = 1.0 - DEFAULT_CAPE_Q_MIN;
 const DEFAULT_UNIT_STRETCH_TOL: f64 = 100.0 * f64::EPSILON;
+const DEFAULT_WEIGHT_PRUNE_EPSILON: f64 = 1.0e-10;
 
 /// Global runtime-tunable configuration across FullPos Rust crates.
 ///
@@ -91,6 +92,7 @@ pub struct RuntimeConfig {
     pub weno_eps: f64,
     pub healpix_polar_zero_trim_eps: f64,
     pub unit_stretch_tol: f64,
+    pub weight_prune_epsilon: f64,
 }
 
 /// Summary returned by [`set_runtime_config`] and [`reset_runtime_config`].
@@ -164,6 +166,7 @@ impl Default for RuntimeConfig {
             weno_eps: 1.0e-6,
             healpix_polar_zero_trim_eps: 1.0e-300,
             unit_stretch_tol: DEFAULT_UNIT_STRETCH_TOL,
+            weight_prune_epsilon: DEFAULT_WEIGHT_PRUNE_EPSILON,
         }
     }
 }
@@ -306,6 +309,7 @@ impl RuntimeConfig {
                 self.healpix_polar_zero_trim_eps,
             ),
             ("unit_stretch_tol", self.unit_stretch_tol),
+            ("weight_prune_epsilon", self.weight_prune_epsilon),
         ] {
             check_nonneg_f64(name, val)?;
         }
@@ -340,6 +344,7 @@ impl RuntimeConfig {
             || self.healpix_polar_zero_trim_eps.to_bits()
                 != other.healpix_polar_zero_trim_eps.to_bits()
             || self.unit_stretch_tol.to_bits() != other.unit_stretch_tol.to_bits()
+            || self.weight_prune_epsilon.to_bits() != other.weight_prune_epsilon.to_bits()
             || self.legendre_setup_lat_tile != other.legendre_setup_lat_tile
     }
 }
@@ -404,6 +409,7 @@ struct AtomicRuntimeStore {
     weno_eps_bits: AtomicU64,
     healpix_polar_zero_trim_eps_bits: AtomicU64,
     unit_stretch_tol_bits: AtomicU64,
+    weight_prune_epsilon_bits: AtomicU64,
 }
 
 impl AtomicRuntimeStore {
@@ -470,6 +476,7 @@ impl AtomicRuntimeStore {
                 cfg.healpix_polar_zero_trim_eps.to_bits(),
             ),
             unit_stretch_tol_bits: AtomicU64::new(cfg.unit_stretch_tol.to_bits()),
+            weight_prune_epsilon_bits: AtomicU64::new(cfg.weight_prune_epsilon.to_bits()),
         }
     }
 
@@ -534,6 +541,7 @@ impl AtomicRuntimeStore {
                 self.healpix_polar_zero_trim_eps_bits.load(r),
             ),
             unit_stretch_tol: f64::from_bits(self.unit_stretch_tol_bits.load(r)),
+            weight_prune_epsilon: f64::from_bits(self.weight_prune_epsilon_bits.load(r)),
         }
     }
 
@@ -626,6 +634,8 @@ impl AtomicRuntimeStore {
             .store(cfg.healpix_polar_zero_trim_eps.to_bits(), w);
         self.unit_stretch_tol_bits
             .store(cfg.unit_stretch_tol.to_bits(), w);
+        self.weight_prune_epsilon_bits
+            .store(cfg.weight_prune_epsilon.to_bits(), w);
     }
 }
 
@@ -834,6 +844,9 @@ fn parse_env_config_with<F: Fn(&str) -> Option<String>>(lookup: F) -> RuntimeCon
     if let Some(v) = get_f64("FULLPOS_UNIT_STRETCH_TOL") {
         cfg.unit_stretch_tol = v;
     }
+    if let Some(v) = get_f64("FULLPOS_WEIGHT_PRUNE_EPSILON") {
+        cfg.weight_prune_epsilon = v;
+    }
 
     if cfg.validate().is_ok() {
         cfg
@@ -975,6 +988,7 @@ f64_getter!(
     healpix_polar_zero_trim_eps_bits
 );
 f64_getter!(unit_stretch_tol, unit_stretch_tol_bits);
+f64_getter!(weight_prune_epsilon, weight_prune_epsilon_bits);
 
 #[cfg(test)]
 mod tests {

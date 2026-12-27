@@ -65,7 +65,7 @@ def parse_memory_size_bytes(raw: Any, *, name: str = "bytes") -> int:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeConfig:
-    """Snapshot of all 56 runtime-tunable parameters in ``fullpos-core``."""
+    """Snapshot of all 57 runtime-tunable parameters in ``fullpos-core``."""
 
     # --- Plan & thread-pool LRU cache limits ---
     spectral_plan_cache_size: int = 4
@@ -130,6 +130,7 @@ class RuntimeConfig:
     weno_eps: float = 1.0e-6
     healpix_polar_zero_trim_eps: float = 1.0e-300
     unit_stretch_tol: float = 100.0 * sys.float_info.epsilon
+    weight_prune_epsilon: float = 1.0e-10
 
     def to_dict(self) -> dict[str, int | float]:
         """Return a plain dictionary representation of all configuration fields."""

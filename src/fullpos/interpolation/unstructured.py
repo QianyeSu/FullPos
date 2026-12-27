@@ -134,16 +134,19 @@ def resolve_unstructured_dispatch(
     kw = dict(method_kwargs or {})
     if is_unstructured_method(normalized):
         return str(method), kw
+    is_ill = isinstance(source_grid, RegularLatLonGrid) and source_grid.is_irregular_ll
     if source_grid is not None and (
         is_unstructured_grid(source_grid)
         or is_curvilinear_grid(source_grid)
         or is_projected_grid(source_grid)
         or is_cubed_sphere_grid(source_grid)
+        or is_ill
     ):
         if normalized in {"linear", "bilinear"} and (
             is_curvilinear_grid(source_grid)
             or is_projected_grid(source_grid)
             or is_cubed_sphere_grid(source_grid)
+            or is_ill
             or (isinstance(source_grid, UnstructuredGrid) and source_grid.has_connectivity)
         ):
             return "fe", kw
@@ -662,6 +665,8 @@ def knn_interpolate(
     src_lsm: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
     src_mask: Any = None, source_mask: Any = None,
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
+    cressman_fallback_nearest: bool = True, stable_ties: bool = True,
+    distance_tolerance_m: float | None = None, weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
@@ -678,6 +683,8 @@ def knn_interpolate(
     src_lsm: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
     src_mask: Any = None, source_mask: Any = None,
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
+    cressman_fallback_nearest: bool = True, stable_ties: bool = True,
+    distance_tolerance_m: float | None = None, weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
@@ -694,6 +701,8 @@ def knn_interpolate(
     src_lsm: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
     src_mask: Any = None, source_mask: Any = None,
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
+    cressman_fallback_nearest: bool = True, stable_ties: bool = True,
+    distance_tolerance_m: float | None = None, weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
@@ -725,6 +734,10 @@ def knn_interpolate(
     missing_mode: str = "missing_if_heaviest",
     missing_policy: str | None = None,
     nonlinear: str | None = None,
+    cressman_fallback_nearest: bool = True,
+    stable_ties: bool = True,
+    distance_tolerance_m: float | None = None,
+    weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -805,6 +818,14 @@ def knn_interpolate(
                 lsm_adjustment=float(lsm_adjustment),
                 src_mask=mask_s,
                 missing_mode=policy,
+                cressman_fallback_nearest=bool(cressman_fallback_nearest),
+                stable_ties=bool(stable_ties),
+                distance_tolerance_m=(
+                    None if distance_tolerance_m is None else float(distance_tolerance_m)
+                ),
+                weight_prune_epsilon=(
+                    None if weight_prune_epsilon is None else float(weight_prune_epsilon)
+                ),
             )
 
         return _execute_array_or_da(
@@ -1354,6 +1375,31 @@ def _resolve_fe_connectivity_kwargs(
     )
 
 
+def _resolve_fe_figure_axes(
+    grid: Any,
+    semi_major_axis: float | None,
+    semi_minor_axis: float | None,
+) -> tuple[float | None, float | None]:
+    if semi_major_axis is None and semi_minor_axis is None:
+        if isinstance(grid, ProjectedGrid) and grid.semi_major_axis is not None:
+            return (
+                float(grid.semi_major_axis),
+                None if grid.semi_minor_axis is None else float(grid.semi_minor_axis),
+            )
+    return (
+        None if semi_major_axis is None else float(semi_major_axis),
+        None if semi_minor_axis is None else float(semi_minor_axis),
+    )
+
+
+def _auto_fe_figure(
+    src_info: dict[str, Any],
+    semi_major_axis: float | None,
+    semi_minor_axis: float | None,
+) -> tuple[float | None, float | None]:
+    return _resolve_fe_figure_axes(src_info.get("grid"), semi_major_axis, semi_minor_axis)
+
+
 @overload
 def fe_interpolate(
     values: xr.DataArray, *, source_grid: Any = None, target_grid: Any = None,
@@ -1365,6 +1411,8 @@ def fe_interpolate(
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0, validate_mesh: bool = False,
     epsilon: float | None = None, max_epsilon_attempts: int | None = None, quad_newton_max_iters: int | None = None,
+    semi_major_axis: float | None = None, semi_minor_axis: float | None = None,
+    weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
@@ -1382,6 +1430,8 @@ def fe_interpolate(
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0, validate_mesh: bool = False,
     epsilon: float | None = None, max_epsilon_attempts: int | None = None, quad_newton_max_iters: int | None = None,
+    semi_major_axis: float | None = None, semi_minor_axis: float | None = None,
+    weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
@@ -1399,6 +1449,8 @@ def fe_interpolate(
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0, validate_mesh: bool = False,
     epsilon: float | None = None, max_epsilon_attempts: int | None = None, quad_newton_max_iters: int | None = None,
+    semi_major_axis: float | None = None, semi_minor_axis: float | None = None,
+    weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
@@ -1436,6 +1488,9 @@ def fe_interpolate(
     epsilon: float | None = None,
     max_epsilon_attempts: int | None = None,
     quad_newton_max_iters: int | None = None,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
+    weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1494,6 +1549,8 @@ def fe_interpolate(
             hdims=None if pre_hdims is None else pre_hdims[0],
             grid=src_info.get("grid"),
         )
+        eff_a, eff_b = _auto_fe_figure(src_info, semi_major_axis, semi_minor_axis)
+
         def _fe_kernel(flat, mask_arg):
             s_lats, s_lons, flat_s, mask_s, idx = _subset_valid_source(src_info, flat, mask_arg)
             eff_s_lsm = s_lsm if (s_lsm is None or idx is None) else s_lsm[idx]
@@ -1525,6 +1582,11 @@ def fe_interpolate(
                 ),
                 quad_newton_max_iters=(
                     None if quad_newton_max_iters is None else int(quad_newton_max_iters)
+                ),
+                semi_major_axis=eff_a,
+                semi_minor_axis=eff_b,
+                weight_prune_epsilon=(
+                    None if weight_prune_epsilon is None else float(weight_prune_epsilon)
                 ),
             )
 
@@ -1568,6 +1630,8 @@ def fe_longest_diagonal(
     nx: int | None = None,
     periodic_x: bool | None = None,
     tripolar_north: bool | None = None,
+    semi_major_axis: float | None = None,
+    semi_minor_axis: float | None = None,
 ) -> float:
     """Compute ``MIR 1.30.2`` ``CalculateCellLongestDiagonal`` [meters] on a mesh."""
     src = _resolve_source_geometry(
@@ -1592,6 +1656,7 @@ def fe_longest_diagonal(
         idx = np.asarray(valid_idx)
         s_lats = s_lats[idx]
         s_lons = s_lons[idx]
+    eff_a, eff_b = _auto_fe_figure(src, semi_major_axis, semi_minor_axis)
     return float(
         fn(
             s_lats,
@@ -1604,6 +1669,8 @@ def fe_longest_diagonal(
             nx=conn["nx"],
             periodic_x=conn["periodic_x"],
             tripolar_north=conn["tripolar_north"],
+            semi_major_axis=eff_a,
+            semi_minor_axis=eff_b,
         )
     )
 
