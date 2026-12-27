@@ -1109,7 +1109,7 @@ fn advance_msf_general_step<const TOP_DOWN: bool, const EDGE_START: bool, const 
     }
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn advance_msf_top_down<const IS_FIRST: bool, const IS_LAST: bool>(
     p_lo_k: f64,
@@ -1175,7 +1175,7 @@ fn advance_msf_top_down<const IS_FIRST: bool, const IS_LAST: bool>(
     }
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn advance_msf_bottom_up<const IS_BOTTOM: bool, const IS_TOP: bool>(
     p_lo_k: f64,
@@ -1256,7 +1256,6 @@ fn advance_msf_bottom_up<const IS_BOTTOM: bool, const IS_TOP: bool>(
     }
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn run_hybrid_tile_general<
     T: ZeroAllocFloat,
@@ -1322,7 +1321,7 @@ fn run_hybrid_tile_general<
     }
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
     k_glob: usize,
@@ -1468,7 +1467,6 @@ fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
     }
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
     ks: usize,
@@ -1736,7 +1734,6 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
     }
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn run_p1d_tile_general<
     T: ZeroAllocFloat,
@@ -1806,7 +1803,7 @@ fn run_p1d_tile_general<
     }
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn run_p1d_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
     k_glob: usize,
@@ -1881,7 +1878,6 @@ fn run_p1d_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
     }
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn run_p1d_tile<T: ZeroAllocFloat, const TOP_DOWN: bool, const WIND_REV: bool>(
     ks: usize,

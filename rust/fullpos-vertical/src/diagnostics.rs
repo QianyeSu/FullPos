@@ -1612,7 +1612,7 @@ struct TropopauseHybridCtx<'a> {
     thermo: &'a CustomThermo,
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_tropopause_col_into(
     t_col: &[f64],
@@ -3894,7 +3894,7 @@ fn fpcincape_supersat_newton_4(
 }
 
 /// Shared point-level undiluted parcel ascent step across monolithic `FPCINCAPE` and streaming `StreamingCapeCinAccumulator`.
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fpcincape_ascent_point_undiluted(
     st: &mut CapeParcelState,
@@ -4046,7 +4046,7 @@ fn fpcincape_ascent_scalar_undiluted(
 
 /// Shared buoyancy, saturation check, supersaturation Newton, and LCL/LFC/LNB update
 /// for both undiluted (`fpcincape_step_point_undiluted`) and entraining (`fpcincape_col`) ascent.
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn fpcincape_buoyancy_step(
     st: &mut CapeParcelState,

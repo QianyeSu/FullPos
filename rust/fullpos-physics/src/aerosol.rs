@@ -1805,7 +1805,7 @@ fn eval_sea_salt_tactic_point(
     out
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_sea_salt_point_f64(
     wind10: f64,
@@ -2516,7 +2516,7 @@ fn accum_550_term(
     *sum_asy += t_omg * asy;
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_optics_550_cell<C: ThermoConstSource, A: AerosolConstSource>(
     p: f64,
@@ -2958,7 +2958,7 @@ fn eval_lidar_attenuated(
     rlicls * bsc_total * fast_exp_f64(-clamped)
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn eval_lidar_532_cell<A: AerosolConstSource>(
     p: f64,

@@ -570,6 +570,19 @@ pub(crate) fn extract_opt_f64(
     extract_req_f64(val, field).map(Some)
 }
 
+#[inline(never)]
+pub(crate) fn try_extract_scalar_f64(val: &Bound<'_, PyAny>) -> Option<f64> {
+    if val.is_instance_of::<PyBool>() {
+        return None;
+    }
+    if let Ok(arr) = val.cast::<PyUntypedArray>() {
+        if arr.ndim() > 0 {
+            return None;
+        }
+    }
+    val.extract::<f64>().ok()
+}
+
 #[cfg(feature = "physics")]
 #[inline(never)]
 pub(crate) fn extract_opt_fixed_vec<T>(

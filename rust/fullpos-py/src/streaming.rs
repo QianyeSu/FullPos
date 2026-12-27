@@ -507,7 +507,7 @@ fn parse_bound(
     let Some(val) = obj.filter(|v| !v.is_none()) else {
         return Ok(ParsedBound::None);
     };
-    if let Ok(s) = val.extract::<f64>() {
+    if let Some(s) = crate::ffi::try_extract_scalar_f64(val) {
         return Ok(ParsedBound::Scalar(s));
     }
     let v = extract_flat_f64(val, name)?;

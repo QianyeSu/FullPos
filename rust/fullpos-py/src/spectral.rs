@@ -2026,7 +2026,7 @@ fn extract_optional_mean_vec(
             }
         }
     }
-    if let Ok(scalar) = val.extract::<f64>() {
+    if let Some(scalar) = crate::ffi::try_extract_scalar_f64(val) {
         return Ok(Some(vec![scalar; nfields]));
     }
     let buf = borrow_1d::<f64>(py, val, name, "float64")?;

@@ -4345,7 +4345,6 @@ fn finalize_ocean_cons_tile(out_tile: &mut [f64], den_tile: &[f64]) {
     }
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn run_ocean_tile_1d_with<F>(
     col_start: usize,
@@ -4531,7 +4530,6 @@ fn process_ocean_tile_1d(
     }
 }
 
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn run_ocean_tile_strided_with<F>(
     o: usize,

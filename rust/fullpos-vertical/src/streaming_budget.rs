@@ -1745,7 +1745,7 @@ fn eval_enthalpy_and_lq<C: ThermoConstSource>(
     (h, lq)
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn accumulate_layer_moments<C: ThermoConstSource>(
     tile: &mut BudgetTile<'_>,
@@ -1794,7 +1794,7 @@ fn accumulate_layer_moments<C: ThermoConstSource>(
     tile.any_finite[lj] = 1;
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn step_budget_layer<C: ThermoConstSource>(
     tile: &mut BudgetTile<'_>,

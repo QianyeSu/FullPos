@@ -4755,7 +4755,7 @@ impl TropopauseTileRefs<'_> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn eval_wmo_new_cand(
         &mut self,
@@ -4880,7 +4880,7 @@ impl TropopauseTileRefs<'_> {
         false
     }
 
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn eval_wmo4_step(
         &mut self,
@@ -5004,7 +5004,7 @@ impl TropopauseTileRefs<'_> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn step_col<const MODE: u8, const NEED_GPGEO: bool>(
         &mut self,

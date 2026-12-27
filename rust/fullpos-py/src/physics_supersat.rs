@@ -85,7 +85,7 @@ fn try_extract_scalar_height(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Opt
             "{name} must be a float or array, got bool"
         )));
     }
-    if let Ok(v) = obj.extract::<f64>() {
+    if let Some(v) = crate::ffi::try_extract_scalar_f64(obj) {
         return Ok(Some(v));
     }
     Ok(None)
