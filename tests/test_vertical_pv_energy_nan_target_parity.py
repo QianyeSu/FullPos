@@ -1,4 +1,4 @@
-"""Regression tests for Issue #479: reversed-hybrid PV, column-energy NaN-gap parity, NaN per-column targets."""
+"""Parity tests for reversed-hybrid PV, column-energy NaN-gap streaming, and NaN per-column targets."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def _fields(out: Any) -> dict[str, np.ndarray]:
 # 1. diagnose_potential_vorticity accepts reversed hybrid coordinates
 # ---------------------------------------------------------------------------
 def _pv_inputs(nlat: int = 8, nlon: int = 16, *, ntime: int = 1) -> dict[str, Any]:
-    rng = np.random.default_rng(479)
+    rng = np.random.default_rng(2026)
     nlev = 4
     lat = gaussian_latitudes(nlat)
     lon = regular_longitudes(nlon)
@@ -194,7 +194,7 @@ def test_column_energy_skipna_streaming_matches_monolithic_four_levels(t_col: li
 
 @pytest.mark.parametrize("chunk", [1, 2, 3, 5])
 def test_column_energy_skipna_streaming_matches_monolithic_random_gaps(chunk: int) -> None:
-    rng = np.random.default_rng(4790)
+    rng = np.random.default_rng(20260)
     nlev, ncol = 8, 37
     t_arr = 200.0 + 90.0 * rng.random((nlev, ncol))
     q_arr = 1e-3 + 5e-3 * rng.random((nlev, ncol))
@@ -214,7 +214,7 @@ def test_column_energy_skipna_streaming_matches_monolithic_random_gaps(chunk: in
 def test_column_energy_skipna_tight_budget_forced_streaming_matches_monolithic(
     monkeypatch: pytest.MonkeyPatch, reversed_hybrid: bool, dtype: Any
 ) -> None:
-    rng = np.random.default_rng(4791)
+    rng = np.random.default_rng(20261)
     nlev, ncol = 8, 64
     t_arr = (210.0 + 75.0 * rng.random((nlev, ncol))).astype(dtype)
     q_arr = (1e-3 + 4e-3 * rng.random((nlev, ncol))).astype(dtype)

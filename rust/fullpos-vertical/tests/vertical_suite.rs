@@ -3763,7 +3763,7 @@ fn issue_440_reversed_hybrid_nan_and_descending_diagnostics() {
 }
 
 #[test]
-fn issue_479_apache_per_column_nan_targets_propagate_and_reject_bad() {
+fn apache_per_column_nan_targets_propagate_and_reject_bad() {
     let nlev = 3usize;
     let ncol = 2usize;
     let nout = 2usize;
