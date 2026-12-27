@@ -3,10 +3,10 @@ Implementation Status
 
 This page tracks the implementation and verification boundary of the standalone
 Pure-Rust ECMWF OpenIFS CY49R1 / CY50R1 ``fullpos`` backend (through
-``v0.7.1``, including vertical/planner/runtime governance, dynamic streaming /
-wheel-size / accessor parity, full CY49R1/CY50R1 ``fullpos-physics``,
-``arpifs/adiab`` hybrid dynamics, CY50R1 VFE, and ``GPMASSCOR`` global mass
-conservation).
+``v0.8.0``, including ECMWF ``MIR 2.0`` parity, vertical/planner/runtime
+governance, dynamic streaming / wheel-size / accessor parity, full
+CY49R1/CY50R1 ``fullpos-physics``, ``arpifs/adiab`` hybrid dynamics, CY50R1
+VFE, and ``GPMASSCOR`` global mass conservation).
 
 Current Architecture
 --------------------
@@ -21,15 +21,19 @@ workspace crates:
   geometry + Morton reorder), and ``FullposError``.
 * ``fullpos-horizontal``: ``SUHOW1`` / ``SUHOW2`` / ``SUHOX1``, ``SUHOWLSM``,
   ``FPINT4`` / ``FPINT4X`` / ``FPINT12`` (``LDMONO``) / ``FPAVG`` / ``FPNEAR``,
-  ``LAQMLIMITER`` bicubic QM & WENO, ``FPMODPREC``, ``MIR 1.30.2`` ``gridbox``
-  conservative regridding (separable rings, ``HEALPixMethod`` quadtree, exact
-  analytical Górski polar-cap box integration), HEALPix horizontal bilinear /
-  nearest, ``MIR 1.30.2`` unstructured & curvilinear regridding (3D unit-sphere
-  KD-tree ``SphereKdTree``, ``KNearest`` + coastal LSM, ``MIR#102``
-  ``Restructure``, ``VoronoiMethod`` + 13 ``VoronoiStatistics``, and
-  ``FiniteElement`` ``Triag3D``/``Quad3D``/tripolar ``ORCA`` meshes),
-  projections, bounded LRU caching, and zero-copy GIL-released multi-threaded
-  execution.
+  ``LAQMLIMITER`` bicubic QM & WENO, ``FPMODPREC``, ``MIR 1.30.2`` / ``2.0``
+  ``gridbox`` conservative regridding (separable rings, ``HEALPixMethod``
+  quadtree, exact analytical Górski polar-cap box integration), HEALPix
+  horizontal bilinear / nearest, ``MIR 2.0`` unstructured, curvilinear &
+  projected regridding (3D unit-sphere KD-tree ``SphereKdTree``,
+  ``KNearest`` with deterministic tolerance-based tie-breaking + coastal LSM,
+  ``MIR#102`` ``Restructure``, ``VoronoiMethod`` + 13 ``VoronoiStatistics``,
+  ``FiniteElement`` ``Triag3D``/``Quad3D``/3D ellipsoid/tripolar ``ORCA``
+  meshes, CSR weight cleanup / ``weight_prune_epsilon``, ``TransverseMercator``,
+  ``Albers``, ``lambert_lam``, ``irregular_latlon_grid``, LFRic cubed-sphere
+  ``CS-LFR-<n>[-C|-V|-E]``, named grids ``LAEA-EFAS-5km`` /
+  ``SMUFF-OPERA-2km``, and ``gridSpec`` round-trips), projections, bounded LRU
+  caching, and zero-copy GIL-released multi-threaded execution.
 * ``fullpos-physics``: Standalone Pure-Rust ECMWF OpenIFS CY49R1/CY50R1 atmospheric
   physics crate (``execution`` tiled dispatch + all 17 domain submodules:
   ``moist_thermo``, ``surface_layer``, ``pbl``, ``clouds_fog``, ``aerosol``,
@@ -680,3 +684,46 @@ v0.7.2 Zero-``unsafe`` Crates, Soundness Hardening & Physics Parity Fixes
   column/surface dispatch (``1.45x–2.24x``), and ``gravity_wave.py`` half-level
   dim resolution with lazy 1D ``p_h`` broadcasting and unknown-chunk Dask
   safety.
+
+v0.8.0 ECMWF MIR 2.0 Parity, Projection Acceleration & Full-Stack Hardening
+--------------------------------------------------------------------------
+
+* **Cross-platform verification (``main`` ``62ddeb8``)**: **``698``**
+  Pure-Rust workspace release tests pass (``0 failed`` across Linux
+  ``x86_64``/``aarch64``, macOS ``arm64``, Windows ``x86_64``); **``3,494
+  passed, 27 skipped, 0 failed``** Python tests on Linux ``x86_64`` &
+  ``aarch64`` (``cp310``/``cp312``/``cp314``) and Windows ``x86_64``
+  (``cp312``), and **``3,493 passed, 28 skipped, 0 failed``** on macOS
+  ``arm64`` (``cp312``).
+* **ECMWF MIR 1.30.3 / 2.0.0 horizontal parity (``#456``, PR ``#484``)**: added
+  CSR weight cleanup (``weight_prune_epsilon``, ``CsrWeights::cleanup``,
+  single-weight ``1.0`` snapping), deterministic tolerance-based KNN tie-breaking
+  (``nearest_with_tol``, ``k_nearest_stable``, ``within_radius_stable``,
+  ``Sample``/``SortedSample``, ``Cressman::fallback_nearest``), 3D ellipsoid
+  ``FiniteElement`` interpolation, ``TransverseMercator``
+  (``transverse_mercator_grid``, GDT 3.12), ``Albers`` equal-area conic
+  (``albers_grid``, GDT 3.31), Lambert conformal LAM (``lambert_lam_grid``,
+  GDT 3.33), ``irregular_latlon_grid`` / ``is_irregular_latlon_grid``, LFRic
+  cubed-sphere (``lfric_cubed_sphere_grid``, ``CS-LFR-<n>[-C|-V|-E]``), named
+  grids (``named_grid``: ``LAEA-EFAS-5km``, ``SMUFF-OPERA-2km``), and
+  ``GridSpec`` helpers (``from_grid_spec``, ``to_grid_spec``, ``parse_grid``).
+* **Projection, KNN & physics speedups (``#467``, ``#475``, ``#493``)**:
+  6th-order Karney Clenshaw + ``tau'`` transverse Mercator (``TM_WGS84``
+  ``2.33x / 3.00x``), 3-term authalic latitude + 1 Newton polish, analytical
+  LAEA inverse, ``inverse_latlon_only`` fast path, parallel zero-init, and 1D
+  trig hoisting (``LAEA-EFAS-5km`` ``1.48x / 2.11x``, ``SMUFF-OPERA-2km``
+  ``1.62x / 1.95x``, ``Albers_WGS84`` ``1.29x / 1.52x``, ``Mercator``
+  ``1.48x / 1.25x``, ``RotatedLatLon`` ``1.50x / 1.32x``), zero-``sqrt``
+  ``maybe_within_chord_tol`` in ``SphereKdTree``, in-place
+  ``CsrWeights::cleanup``, Dask pointwise ``1x`` packing & lazy 3D PBL, and
+  binary wheel trimming.
+* **Full-stack parity, CF-1.8 & FFI hardening (``#433``, ``#447``–``#457``,
+  ``#466``, ``#468``–``#494``)**: 13-template ``gribx`` ``grid_spec``
+  ingestion, CF-1.8 ``to_cf_grid_mapping`` parity across all 9 projections,
+  off-domain ``Albers``/``LAEA`` masking, ``mass_streamfunction`` for
+  ``space_view``/``rotated_latlon``/``irregular_ll``/custom radius,
+  ``bool``-like scalar/array FFI rejection, size-1 ndarray scalar extraction,
+  zero-size byte overflow & ``uint64`` CSR ``row_ptr`` guards, tunable
+  constant & derived-constant single-source alignment, reversed-hybrid / ``hPa``
+  / NaN / streaming vertical parity, ocean/Zarr alignment, and physics edge-case
+  hardening.

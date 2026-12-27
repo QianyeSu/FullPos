@@ -87,14 +87,20 @@ regridding:
   with ``GRIB_N`` and ``GRIB_pl``; stale source corners and row counts are
   stripped so ``gribx`` computes exact target bounds)
 * **Full regular Gaussian** (``F*``, ``regular_gg``)
-* **Regular latitude/longitude** (``LL*``, ``regular_ll``)
+* **Regular and irregular latitude/longitude** (``LL*`` ``regular_ll``, plus
+  ``irregular_latlon_grid`` ``irregular_ll`` tensor-product meshes)
 * **HEALPix** (``H*`` / ``HN*``, WMO GDT ``3.150`` ``healpix`` with
   ``GRIB_Nside`` and ``GRIB_orderingConvention``)
-* **Regional map projections** (``ProjectedGrid`` for ``lambert``,
-  ``mercator``, ``polar_stereographic``, and ``rotated_ll``; ``gribx>=0.5.0``
-  derives Section 3 corner coordinates automatically from the 2D
-  ``latitude``/``longitude`` coordinates and synthesizes CF-1.8 WKT2 CRS on
-  re-read)
+* **Regional map projections** (``ProjectedGrid`` across all 9 supported
+  projections: ``lambert``, ``lambert_lam``, ``mercator``,
+  ``polar_stereographic``, ``rotated_ll``, ``laea`` /
+  ``lambert_azimuthal_equal_area``, ``transverse_mercator``, ``albers``, and
+  ``space_view``; ``gribx>=0.5.0`` derives Section 3 corner coordinates
+  automatically from the 2D ``latitude``/``longitude`` coordinates and
+  synthesizes CF-1.8 WKT2 CRS on re-read)
+* **13-template ``gribx`` ``grid_spec`` ingestion**: ``from_grid_spec`` and
+  ``parse_grid`` ingest ``gribx.grid_spec(...)`` mappings directly across all
+  supported GRIB2 grid definition templates without manual coordinate parsing
 * **Masked surface fields**: ``NaN`` entries produced by masked surface
   interpolation are natively encoded as GRIB bitmaps by ``gribx.to_grib`` while
   preserving ``GRIB_missingValue`` parity
