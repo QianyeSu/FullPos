@@ -411,8 +411,30 @@ def _render_plan_html_card(title: str, rows: list[tuple[str, str]]) -> str:
     )
 
 
+def _is_auto_chunk(raw: Any) -> bool:
+    """Return ``True`` for the string sentinel ``"auto"`` (case/whitespace-insensitive)."""
+    return isinstance(raw, str) and raw.strip().lower() == "auto"
+
+
+def _normalize_chunks_spec(chunks: Any) -> Any:
+    """Normalize ``chunks="auto"`` / per-dim ``"auto"`` entries to planner-owned sizing.
+
+    ``"auto"`` (whole spec) becomes ``None``; ``{"time": "auto"}`` entries are dropped so
+    those dims stay auto-sized within budget. A mapping that only contained ``"auto"``
+    entries collapses to ``None``.
+    """
+    if isinstance(chunks, str):
+        if _is_auto_chunk(chunks):
+            return None
+        raise ValueError(f"invalid chunks specification: {chunks!r}")
+    if isinstance(chunks, Mapping) and any(_is_auto_chunk(v) for v in chunks.values()):
+        kept = {k: v for k, v in chunks.items() if not _is_auto_chunk(v)}
+        return kept or None
+    return chunks
+
+
 def _coerce_dim_chunk_val(raw: Any, dim_size: int, *, dim_name: str | None = None) -> int:
-    if raw in (-1, None):
+    if raw in (-1, None) or _is_auto_chunk(raw):
         return max(1, int(dim_size))
     if isinstance(raw, bool) or int(raw) <= 0:
         label = f" for dim {dim_name!r}" if dim_name is not None else ""
@@ -451,6 +473,9 @@ def _resolve_target_chunk_spec(
         return None, None, None, False
     if isinstance(chunks, bool):
         raise ValueError(f"chunks must not be a bool, got {chunks!r}")
+    chunks = _normalize_chunks_spec(chunks)
+    if chunks is None:
+        return None, None, None, False
     if isinstance(chunks, (int, np.integer)):
         c_int = int(chunks)
         if c_int <= 0:
@@ -1341,10 +1366,7 @@ def _resolve_outer_chunk_sizes(
     if isinstance(chunks, bool):
         raise ValueError(f"chunks must not be a bool, got {chunks!r}")
     if isinstance(chunks, str):
-        if chunks.strip().lower() == "auto":
-            chunks = None
-        else:
-            raise ValueError(f"invalid chunks specification: {chunks!r}")
+        chunks = _normalize_chunks_spec(chunks)
     elif chunks is not None and not isinstance(chunks, (int, np.integer, Mapping, tuple)):
         raise TypeError(f"unsupported chunks specification: {type(chunks).__name__}")
     elif isinstance(chunks, (int, np.integer)) and int(chunks) <= 0:
@@ -1353,7 +1375,7 @@ def _resolve_outer_chunk_sizes(
     if isinstance(chunks, Mapping):
         resolved: list[int] = []
         for idx, (dim, size) in enumerate(zip(dims, shape)):
-            if dim in chunks:
+            if dim in chunks and not _is_auto_chunk(chunks[dim]):
                 c = _coerce_dim_chunk_val(chunks[dim], size, dim_name=dim)
             elif batch_size is not None and idx == 0:
                 eff = _resolve_batch_size(batch_size, fallback=default_batch)
@@ -1364,14 +1386,19 @@ def _resolve_outer_chunk_sizes(
         return tuple(resolved)
 
     if isinstance(chunks, tuple):
+        if outermost_only:
+            # Only the leading entry drives the outer batch window; callers validate the
+            # full tuple length against the planned stream dims (see ``_stream_in_memory``).
+            if not chunks:
+                raise ValueError("chunks tuple must not be empty")
+            c0 = _coerce_dim_chunk_val(chunks[0], int(shape[0]), dim_name=dims[0])
+            tail = tuple(max(1, int(sz)) for sz in shape[1:])
+            return (max(1, c0), *tail)
         if len(chunks) != len(dims):
             raise ValueError(
                 f"chunks tuple length {len(chunks)} does not match outer dims {dims}"
             )
         out_t, _ = _resolve_chunk_tuple(chunks, shape)
-        if outermost_only:
-            tail = tuple(max(1, int(sz)) for sz in shape[1:])
-            return (max(1, out_t[0]), *tail)
         return tuple(out_t)
 
     eff_batch = _resolve_batch_size(batch_size, chunks=chunks, fallback=default_batch)
@@ -2150,7 +2177,15 @@ def _build_template_dataset(
                 if var_enc:
                     clean_encoding[name] = var_enc
                 continue
-            eff_rg = regridder if src_mask is None else regridder._clone_with_src_mask(src_mask)
+            static_mask = _slice_src_mask_for_region(
+                src_mask,
+                {},
+                src_ds=src_ds,
+                outer_dims=stream_dims,
+                source_shape=regridder.source_shape,
+                horiz_specs=horiz_specs,
+            )
+            eff_rg = regridder if static_mask is None else regridder._clone_with_src_mask(static_mask)
             regridded_static = eff_rg.regrid_data_array(
                 src_da, keep_attrs=keep_attrs, chunk_size=chunk_size
             )
@@ -2700,10 +2735,24 @@ def _stream_in_memory(
         ):
             step = max(1, int(plan.batch_sizes[stream_dim]))
         else:
+            step_chunks = chunks
+            if isinstance(chunks, tuple):
+                # Mirror ``_resolve_target_chunk_spec``: one entry per planned stream dim,
+                # optionally followed by one entry per target horizontal dim.
+                plan_dims = (
+                    tuple(plan.batch_sizes) if plan is not None else tuple(stream_outer_dims)
+                )
+                valid_lens = (len(plan_dims), len(plan_dims) + len(regridder.target_dims))
+                if len(chunks) not in valid_lens:
+                    raise ValueError(
+                        f"chunks tuple length {len(chunks)} does not match outer dims {plan_dims}"
+                    )
+                t_idx = plan_dims.index(stream_dim) if stream_dim in plan_dims else 0
+                step_chunks = (chunks[t_idx],)
             step = _resolve_outer_chunk_sizes(
                 (stream_dim,),
                 (dim_len,),
-                chunks=chunks,
+                chunks=step_chunks,
                 batch_size=batch_size,
                 default_batch=eff_cs if isinstance(eff_cs, int) else _DEFAULT_STREAM_BATCH_SIZE,
                 outermost_only=True,
@@ -2905,26 +2954,33 @@ def _compute_stream_plan(
     exec_kwargs: dict[str, Any] | None = None,
 ) -> tuple[StreamRegridPlan, tuple[str, ...], tuple[int, ...], int | None, int | None]:
     """Compute a ``StreamRegridPlan`` via the Rust planner without touching output storage."""
+    chunks = _normalize_chunks_spec(chunks)
     outer_dims = tuple(_ordered_outer_dims(horiz_specs))
     if vertical_fn is not None:
-        stream_candidates = (
-            outer_dims
-            if accumulator is not None
-            else tuple(d for d in outer_dims if not _is_vertical_dim(src_ds, d))
-        )
-        if isinstance(chunks, Mapping):
-            explicit_dims = tuple(
-                d for d in stream_candidates if d in chunks and chunks[d] not in (-1, None)
-            )
-            stream_dims: tuple[str, ...] = (
-                explicit_dims
-                if explicit_dims
-                else ((stream_candidates[0],) if stream_candidates else ())
-            )
-        elif stream_candidates:
-            stream_dims = (stream_candidates[0],)
+        if accumulator is not None:
+            # Slab-accumulating vertical_fn streams all outer dims (including vertical).
+            stream_dims: tuple[str, ...] = outer_dims
         else:
-            stream_dims = ()
+            stream_candidates = tuple(
+                d for d in outer_dims if not _is_vertical_dim(src_ds, d)
+            )
+            if isinstance(chunks, Mapping):
+                explicit_dims = tuple(
+                    d
+                    for d in stream_candidates
+                    if d in chunks
+                    and chunks[d] not in (-1, None)
+                    and not _is_auto_chunk(chunks[d])
+                )
+                stream_dims = (
+                    explicit_dims
+                    if explicit_dims
+                    else ((stream_candidates[0],) if stream_candidates else ())
+                )
+            elif stream_candidates:
+                stream_dims = (stream_candidates[0],)
+            else:
+                stream_dims = ()
     else:
         stream_dims = outer_dims
 
@@ -3064,9 +3120,21 @@ def _compute_stream_plan(
         )
         effective_vert = min(slab_k, vertical_chunk_levels) if vertical_chunk_levels is not None else slab_k
         vertical_chunk_levels = effective_vert
-        if explicit_batch_size is None and chunks is None and stream_dims:
-            vert_dim = stream_dims[-1]
-            batch_sizes_map[vert_dim] = max(1, min(batch_sizes_map[vert_dim], effective_vert))
+        if explicit_batch_size is None and stream_dims:
+            vert_dim = next(
+                (d for d in reversed(stream_dims) if _is_vertical_dim(src_ds, d)),
+                stream_dims[-1],
+            )
+            vert_explicit = isinstance(chunks, tuple) or (
+                isinstance(chunks, Mapping)
+                and vert_dim in chunks
+                and chunks[vert_dim] not in (-1, None)
+                and not _is_auto_chunk(chunks[vert_dim])
+            )
+            if not vert_explicit:
+                batch_sizes_map[vert_dim] = max(
+                    1, min(batch_sizes_map[vert_dim], effective_vert)
+                )
 
     plan = StreamRegridPlan(
         probe_source=str(raw_plan["probe_source"]),
@@ -3323,6 +3391,14 @@ def _stream_to_zarr_direct(
                 src_mask=src_mask,
             )
             stream_set = set(stream_dims)
+            static_vec_mask = _slice_src_mask_for_region(
+                src_mask,
+                {},
+                src_ds=src_ds,
+                outer_dims=stream_dims,
+                source_shape=rg.source_shape,
+                horiz_specs=horiz_specs,
+            )
             for u_name, v_name in pairs:
                 _, u_lead = horiz_specs[u_name]
                 if not stream_set.intersection(u_lead):
@@ -3331,7 +3407,7 @@ def _stream_to_zarr_direct(
                         src_ds[v_name],
                         rotate_from_grid=rotate_from_grid,
                         rotate_to_grid=rotate_to_grid,
-                        src_mask=src_mask,
+                        src_mask=static_vec_mask,
                         keep_attrs=keep_attrs,
                         chunk_size=eff_cs,
                     )
@@ -3882,6 +3958,7 @@ def plan_stream_regrid(
     ``"two_stage_temp_store"`` within ``max_mem``, and returns a runnable
     :class:`StreamRegridPlan` (see :meth:`StreamRegridPlan.execute`).
     """
+    chunks = _normalize_chunks_spec(chunks)
     with _open_resolved_stream_source(
         source, source_group=source_group, group=group, target_grid=target_grid,
         regridder=regridder, source_grid=source_grid, method=method, ntrunc=ntrunc,
@@ -4059,6 +4136,7 @@ def stream_regrid(
     temporary rechunking stores, and commits Icechunk sessions atomically.
     """
     eff_target_group = target_group if target_group is not None else group
+    chunks = _normalize_chunks_spec(chunks)
 
     with _open_resolved_stream_source(
         source, source_group=source_group, group=group, target_grid=target_grid,
