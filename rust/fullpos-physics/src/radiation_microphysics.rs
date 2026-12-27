@@ -1573,7 +1573,7 @@ fn warm_activation_from_ccn(
     (pre_liq, plcrit_aer)
 }
 
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn ice_activation_point(
     pt: f64,

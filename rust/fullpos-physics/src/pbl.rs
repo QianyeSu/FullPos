@@ -1448,7 +1448,7 @@ pub struct InversionStrengthBatch<T> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
+#[inline]
 pub(crate) fn eval_eis_point<C: ThermoConstSource, P: PblConstSource>(
     t_sfc: f64,
     q_sfc: f64,

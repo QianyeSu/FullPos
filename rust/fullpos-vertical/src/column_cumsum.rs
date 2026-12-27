@@ -1463,7 +1463,7 @@ pub struct StreamingColumnCumsumState {
     consumed: bool,
 }
 
-#[inline(always)]
+#[inline]
 fn streaming_step_weight(
     coord: &StreamingCumsumCoord,
     p_top: BoundSpec<'_>,

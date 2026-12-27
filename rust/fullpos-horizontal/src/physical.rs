@@ -2783,7 +2783,7 @@ impl PreparedSimRefl {
         })
     }
 
-    #[inline(always)]
+    #[inline]
     #[allow(clippy::too_many_arguments)]
     fn eval_point(
         &self,

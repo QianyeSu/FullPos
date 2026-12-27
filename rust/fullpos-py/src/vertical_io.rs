@@ -126,7 +126,7 @@ pub(crate) fn extract_bound_arg<'py>(
     let Some(val) = obj.filter(|v| !v.is_none()) else {
         return Ok(BoundBuf::None);
     };
-    if let Ok(scalar) = val.extract::<f64>() {
+    if let Some(scalar) = crate::ffi::try_extract_scalar_f64(val) {
         return Ok(BoundBuf::Scalar(scalar));
     }
     if let Ok(arr0) = val.cast::<PyArray0<f64>>() {

@@ -463,19 +463,47 @@ def test_group5_p2_fixes_python() -> None:
     assert pressure_levels_reversed(np.array([np.nan, 900.0, 700.0, 500.0, np.nan]))
     assert not pressure_levels_reversed(np.array([np.nan, 300.0, 500.0, 850.0, np.nan]))
 
-    # 5e. column_cumsum size-1 ndarray p_top/p_bottom in streaming emits no DeprecationWarning
+    # 5e. column_cumsum & column_integral size-1 ndarray p_top/p_bottom emit no DeprecationWarning
     p_1d = np.array([20_000.0, 50_000.0, 85_000.0], dtype=np.float64)
     vals = xr.DataArray(np.ones((3, 1), dtype=np.float64), dims=("pressure", "col"))
+    p_1d_da = xr.DataArray(p_1d, dims=("pressure",))
+    pt_1d = np.array([25_000.0], dtype=np.float64)
+    pb_1d = np.array([80_000.0], dtype=np.float64)
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always", DeprecationWarning)
-        res_cs = fp.vertical.column_cumsum(
+        res_cs_stream = fp.vertical.column_cumsum(
             vals,
-            pressure=xr.DataArray(p_1d, dims=("pressure",)),
-            p_top=np.array([25_000.0]),
-            p_bottom=np.array([80_000.0]),
+            pressure=p_1d_da,
+            p_top=pt_1d,
+            p_bottom=pb_1d,
             chunks={"pressure": 1},
             auto_stream=True,
         )
-    assert np.all(np.isfinite(res_cs.values))
+        res_cs_mono = fp.vertical.column_cumsum(
+            vals,
+            pressure=p_1d_da,
+            p_top=pt_1d,
+            p_bottom=pb_1d,
+            auto_stream=False,
+        )
+        res_ci_stream = fp.vertical.column_integral(
+            vals,
+            pressure=p_1d_da,
+            p_top=pt_1d,
+            p_bottom=pb_1d,
+            chunks={"pressure": 1},
+            auto_stream=True,
+        )
+        res_ci_mono = fp.vertical.column_integral(
+            vals,
+            pressure=p_1d_da,
+            p_top=pt_1d,
+            p_bottom=pb_1d,
+            auto_stream=False,
+        )
+    assert np.all(np.isfinite(res_cs_stream.values))
+    np.testing.assert_allclose(res_cs_stream.values, res_cs_mono.values, **TOL_F64)
+    assert np.all(np.isfinite(res_ci_stream.values))
+    np.testing.assert_allclose(res_ci_stream.values, res_ci_mono.values, **TOL_F64)
     dep_msgs = [str(w.message) for w in rec if issubclass(w.category, DeprecationWarning)]
     assert not any("ndim > 0" in m for m in dep_msgs), f"Unexpected DeprecationWarning: {dep_msgs}"

@@ -78,7 +78,7 @@ impl ScratchMat {
 
 /// Assemble per-wavenumber NH/SH Fourier buffer `fourier_m[f * slot_stride + ...]`
 /// from symmetric (`sym`) and antisymmetric (`asym`) Legendre output matrices.
-#[inline(always)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assemble_nh_sh_fourier_m(
     m: usize,

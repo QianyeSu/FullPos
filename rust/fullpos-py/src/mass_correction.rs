@@ -109,7 +109,7 @@ fn extract_targets_f64(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> Py
     if obj.is_instance_of::<PyBool>() {
         return Err(PyTypeError::new_err(format!("{name} cannot be a bool")));
     }
-    if let Ok(v) = obj.extract::<f64>() {
+    if let Some(v) = crate::ffi::try_extract_scalar_f64(obj) {
         return Ok(vec![v]);
     }
     let buf = borrow_1d::<f64>(py, obj, name, "float64")?;
