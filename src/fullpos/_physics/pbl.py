@@ -25,6 +25,8 @@ from ._dispatch import (
     _apply_dict_field_attrs,
     _chunk_to_2d,
     _coerce_eager_primary_shape,
+    _dim_gt1,
+    _dim_size,
     _extract_eager_array,
     _extract_surface_1d,
     _is_nan_val,
@@ -33,6 +35,7 @@ from ._dispatch import (
     _resolve_vertical_layout,
     _resolve_work_dtype,
     _restore_3d_from_2d,
+    _shapes_compatible,
     _slice_3d_block,
     _unpack_vertical_2d,
     preserve_coords,
@@ -784,7 +787,7 @@ def diagnose_layer_richardson(
         )
         u_v_axis = u.dims.index(u_vdim)
         u_spatial_dims = tuple(str(d) for d in u.dims if str(d) != u_vdim)
-        u_spatial_shape: tuple[Any, ...] = tuple(int(u.sizes[d]) for d in u_spatial_dims)
+        u_spatial_shape: tuple[Any, ...] = tuple(_dim_size(u.sizes[d]) for d in u_spatial_dims)
     else:
         u_vdim = vertical_dim
         u_shape = tuple(u.shape) if hasattr(u, "shape") else _extract_eager_array(u).shape
@@ -851,7 +854,7 @@ def diagnose_layer_richardson(
             child_chunks = stripped
         elif u_is_da:
             u_sp = [str(d) for d in u.dims if str(d) != u_vdim]
-            first_sp = next((d for d in u_sp if int(u.sizes[d]) > 1), u_sp[0] if u_sp else None)
+            first_sp = next((d for d in u_sp if _dim_gt1(u.sizes[d])), u_sp[0] if u_sp else None)
             if first_sp is not None and first_sp in stripped and stripped[first_sp] not in (None, -1):
                 child_chunks = int(stripped[first_sp])
             else:
@@ -1185,9 +1188,17 @@ def diagnose_tofd(
     def _slice_sigflt_if_3d(val: Any, target_shape: tuple[Any, ...], v_ax: int) -> Any:
         if is_dask_array(val) or (is_dataarray(val) and is_dask_array(val.data)):
             raw = val.data if is_dataarray(val) else val
-            return _slice_axis_index(raw, v_ax, 0) if tuple(raw.shape) == target_shape else val
+            return (
+                _slice_axis_index(raw, v_ax, 0)
+                if _shapes_compatible(tuple(raw.shape), target_shape)
+                else val
+            )
         sig_arr = _extract_eager_array(val)
-        return _slice_axis_index(sig_arr, v_ax, 0) if sig_arr.shape == target_shape else val
+        return (
+            _slice_axis_index(sig_arr, v_ax, 0)
+            if _shapes_compatible(sig_arr.shape, target_shape)
+            else val
+        )
 
     if is_dataarray(u):
         vdim = detect_vertical_dim(u, vertical_dim, allow_height_dims=True, allow_single_dim=True)
@@ -1197,7 +1208,9 @@ def diagnose_tofd(
             else sigflt
         )
         if not is_dataarray(eff_sigflt):
-            eff_sigflt = _slice_sigflt_if_3d(eff_sigflt, tuple(int(s) for s in u.shape), u.dims.index(vdim))
+            eff_sigflt = _slice_sigflt_if_3d(
+                eff_sigflt, tuple(_dim_size(s) for s in u.shape), u.dims.index(vdim)
+            )
     else:
         u_shape = tuple(u.shape) if hasattr(u, "shape") else _extract_eager_array(u).shape
         ax = _normalize_axis(axis, len(u_shape))

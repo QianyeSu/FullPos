@@ -255,6 +255,21 @@ def _is_nan_val(val: Any) -> bool:
     return isinstance(val, float) and math.isnan(val)
 
 
+def _dim_size(val: Any) -> Any:
+    """Return a dimension size as ``int`` while preserving unknown-chunk ``NaN`` sizes."""
+    return val if _is_nan_val(val) else int(val)
+
+
+def _dims_mismatch(actual: Any, expected: Any) -> bool:
+    """``True`` only when both sizes are known and differ (``NaN`` is a wildcard)."""
+    return not (_is_nan_val(actual) or _is_nan_val(expected)) and int(actual) != int(expected)
+
+
+def _dim_gt1(val: Any) -> bool:
+    """``True`` for a known size ``> 1`` or an unknown (``NaN``) chunked size."""
+    return _is_nan_val(val) or int(val) > 1
+
+
 def _shapes_compatible(actual: tuple[Any, ...], expected: tuple[Any, ...]) -> bool:
     if len(actual) != len(expected):
         return False
@@ -374,10 +389,10 @@ def _align_extra_dataarray(template: xr.DataArray, extra: xr.DataArray) -> xr.Da
             f"extra input dims {extra.dims!r} are incompatible with primary dims {template.dims!r}"
         )
     for dim in extra.dims:
-        if int(extra.sizes[dim]) != int(template.sizes[dim]):
+        if _dims_mismatch(extra.sizes[dim], template.sizes[dim]):
             raise ValueError(
-                f"extra input dim {dim!r} size {int(extra.sizes[dim])} does not match "
-                f"primary size {int(template.sizes[dim])}"
+                f"extra input dim {dim!r} size {_dim_size(extra.sizes[dim])} does not match "
+                f"primary size {_dim_size(template.sizes[dim])}"
             )
     if extra.dims:
         _validate_shared_dataarray_coords(
@@ -426,7 +441,7 @@ def _plan_eager_leading_slabs(
             and spatial_dims
         ):
             target_sp = next(
-                (d for d in spatial_dims if int(primary.sizes[d]) > 1),
+                (d for d in spatial_dims if _dim_gt1(primary.sizes[d])),
                 spatial_dims[0],
             )
             explicit_lead = {target_sp: explicit_int}
@@ -522,7 +537,7 @@ def _resolve_vertical_layout(
         )
         v_axis = primary.dims.index(vdim)
         spatial_dims = tuple(str(d) for d in primary.dims if str(d) != vdim)
-        spatial_shape = tuple(int(primary.sizes[d]) for d in spatial_dims)
+        spatial_shape = tuple(_dim_size(primary.sizes[d]) for d in spatial_dims)
         return vdim, v_axis, spatial_dims, spatial_shape
     v_axis = _normalize_axis(axis, len(primary_shape))
     spatial_shape = primary_shape[:v_axis] + primary_shape[v_axis + 1 :]
@@ -611,10 +626,10 @@ def _align_surface_input(
                 f"{name} dims {item.dims!r} are incompatible with spatial dims {spatial_dims!r}"
             )
         for dim in item.dims:
-            if int(item.sizes[dim]) != int(primary.sizes[dim]):
+            if _dims_mismatch(item.sizes[dim], primary.sizes[dim]):
                 raise ValueError(
-                    f"{name} dim {dim!r} size {int(item.sizes[dim])} does not match "
-                    f"primary size {int(primary.sizes[dim])}"
+                    f"{name} dim {dim!r} size {_dim_size(item.sizes[dim])} does not match "
+                    f"primary size {_dim_size(primary.sizes[dim])}"
                 )
         if item.dims:
             _validate_shared_dataarray_coords(
@@ -716,9 +731,9 @@ def _align_half_level_input(
                     f"{name} dims {p_half.dims!r} must contain one half-level dim and spatial dims {spatial_dims!r}"
                 )
             h_vdim = cand[0]
-        if int(p_half.sizes[h_vdim]) != nlev + 1:
+        if _dims_mismatch(p_half.sizes[h_vdim], nlev + 1):
             raise ValueError(
-                f"{name} half-level length {int(p_half.sizes[h_vdim])} must equal nlev + 1 ({nlev + 1})"
+                f"{name} half-level length {_dim_size(p_half.sizes[h_vdim])} must equal nlev + 1 ({nlev + 1})"
             )
         p_half_spatial = [str(d) for d in p_half.dims if str(d) != h_vdim]
         bad_dims = [d for d in p_half_spatial if d not in spatial_dims]
@@ -727,10 +742,10 @@ def _align_half_level_input(
                 f"{name} dims {p_half.dims!r} are incompatible with spatial dims {spatial_dims!r}"
             )
         for dim in p_half_spatial:
-            if int(p_half.sizes[dim]) != int(primary.sizes[dim]):
+            if _dims_mismatch(p_half.sizes[dim], primary.sizes[dim]):
                 raise ValueError(
-                    f"{name} dim {dim!r} size {int(p_half.sizes[dim])} does not match "
-                    f"primary size {int(primary.sizes[dim])}"
+                    f"{name} dim {dim!r} size {_dim_size(p_half.sizes[dim])} does not match "
+                    f"primary size {_dim_size(primary.sizes[dim])}"
                 )
         if p_half_spatial:
             _validate_shared_dataarray_coords(

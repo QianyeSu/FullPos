@@ -693,7 +693,9 @@ def run_multi_field_column_op(
         expected_len = nlev + expected_offset
         if hasattr(ref_val, "shape"):
             ref_shape = tuple(ref_val.shape)
-            if len(ref_shape) != 1 or int(ref_shape[0]) != expected_len:
+            if len(ref_shape) != 1 or (
+                not _is_nan_val(ref_shape[0]) and int(ref_shape[0]) != expected_len
+            ):
                 raise ValueError(
                     f"{ref_name} must be 1D with length {expected_len}, got shape {ref_shape!r}"
                 )

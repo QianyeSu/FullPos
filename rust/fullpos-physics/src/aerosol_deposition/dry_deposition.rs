@@ -2319,15 +2319,16 @@ fn depvel_gc_col(
                     iveg_gc = 8;
                     id_nowet = 8;
                 } else {
-                    if ktvl > 0 {
-                        iveg_gc = map_veg_gc(ktvl)?;
-                    }
-                    zlai = plail;
-                    id_nowet = 4;
+                    // Validate only the vegetation index of the dominant (selected) type, so
+                    // `ktvl == 0` and `ktvh == 0` are rejected symmetrically.
                     if pcvl <= pcvh {
                         iveg_gc = map_veg_gc(ktvh)?;
                         zlai = plaih;
                         id_nowet = 6;
+                    } else {
+                        iveg_gc = map_veg_gc(ktvl)?;
+                        zlai = plail;
+                        id_nowet = 4;
                     }
                 }
             }
