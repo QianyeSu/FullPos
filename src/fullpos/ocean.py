@@ -286,6 +286,46 @@ def _make_aux_pair(
     return (arr, fallback_dims[-arr.ndim :] if arr.ndim > 0 else ())
 
 
+def _locate_template_vdim(tmpl: Any, vdim: str, nlev: int) -> str:
+    """Return the vertical dim name of a multi-D density/T/S template for 1D ``values``."""
+    dims = tuple(str(d) for d in tmpl.dims)
+    if vdim in dims:
+        return vdim
+    try:
+        cand = _detect_ocean_vertical_dim(tmpl, None)
+    except ValueError:
+        cand = None
+    if cand is not None and int(tmpl.sizes[cand]) == nlev:
+        return cand
+    same_len = [d for d in dims if int(tmpl.sizes[d]) == nlev]
+    if len(same_len) == 1:
+        return same_len[0]
+    raise ValueError(
+        f"could not locate the vertical dimension of {dims} matching 1D values along "
+        f"{vdim!r} (length {nlev}); give the field a recognizable vertical dim name"
+    )
+
+
+def _rename_vdim_da(da: Any, old: str, new: str) -> Any:
+    """Rename vertical dim ``old`` -> ``new`` on a DataArray view (no data copy)."""
+    if da is None or old == new or old not in da.dims or new in da.dims:
+        return da
+    if new in da.coords:
+        da = da.drop_vars(new)
+    return da.rename({old: new})
+
+
+def _effective_positive_down(
+    positive_down: bool | None, src_z_arr: Any | None, src_e_arr: Any | None
+) -> bool:
+    """Effective depth orientation: explicit/attr value, else inferred from source depth/edges."""
+    return _infer_eff_pos_down(
+        positive_down,
+        None if src_z_arr is None else (src_z_arr, ()),
+        None if src_e_arr is None else (src_e_arr, ()),
+    )
+
+
 def _resolve_ocean_aux_bundle(
     *,
     dataset: Any | None,
@@ -1001,10 +1041,19 @@ def ocean_potential_density(
         and template is not None
         and salinity is not template
         and salinity.ndim == template.ndim
-        and set(salinity.dims) == set(template.dims)
         and salinity.dims != template.dims
     ):
-        salinity = salinity.transpose(*template.dims)
+        if set(salinity.dims) == set(template.dims):
+            salinity = salinity.transpose(*template.dims)
+        else:
+            # Renamed axis (e.g. ``depth`` vs ``deptht``): align the shared dims by name
+            # and map the single unmatched dim positionally onto the template slot.
+            sal_extra = [d for d in salinity.dims if d not in template.dims]
+            tmpl_missing = [d for d in template.dims if d not in salinity.dims]
+            if len(sal_extra) == 1 and len(tmpl_missing) == 1:
+                salinity = salinity.transpose(
+                    *(sal_extra[0] if d == tmpl_missing[0] else d for d in template.dims)
+                )
 
     p_ref_val = float(p_ref)
     p_is_scalar = pressure is None or np.ndim(pressure) == 0
@@ -3736,6 +3785,12 @@ def ocean_vertical_interpolate(
             temp_da if (temp_da is not None and (sal_da is None or temp_da.ndim >= sal_da.ndim)) else sal_da
         )
         if target_kind == "isopycnal" and tmpl_cand is not None and tmpl_cand.ndim > values.ndim:
+            tmpl_vdim = _locate_template_vdim(tmpl_cand, vdim, int(values.shape[ax]))
+            if tmpl_vdim != vdim:
+                dens_da = _rename_vdim_da(dens_da, tmpl_vdim, vdim)
+                temp_da = _rename_vdim_da(temp_da, tmpl_vdim, vdim)
+                sal_da = _rename_vdim_da(sal_da, tmpl_vdim, vdim)
+                tmpl_cand = _rename_vdim_da(tmpl_cand, tmpl_vdim, vdim)
             template = tmpl_cand
             out_dims_base = tuple(str(d) for d in tmpl_cand.dims)
             ax = out_dims_base.index(vdim)
@@ -3780,7 +3835,12 @@ def ocean_vertical_interpolate(
         )
 
         t_attrs = _target_coord_attrs(
-            target_kind, positive_down=pos_down, p_ref=p_ref_val, eos=eos
+            target_kind,
+            positive_down=_effective_positive_down(
+                pos_down, aux_map["src_z"][0], aux_map["src_e"][0]
+            ),
+            p_ref=p_ref_val,
+            eos=eos,
         )
         coords = _build_ocean_coords(
             template, vdim, new_vdim, target_coord_vals, t_attrs, nout, is_dataarray_template=True
@@ -3988,29 +4048,36 @@ def ocean_vertical_interpolate(
         var_attrs = dict(da.attrs) if keep_attrs else {}
         out_vars[name] = (out_dims, raw_out, var_attrs)
 
+    eff_pos_down_attr = _effective_positive_down(pos_down, src_z_arr, src_e_arr)
+
     # Optionally remap depth `z` onto target isopycnals as `"depth"`.
     if include_depth and target_kind == "isopycnal" and src_z_arr is not None and (dens_da_shared is not None or ts_in_pair is not None):
-        if dens_da_shared is not None:
-            d_dims: tuple[str, ...] = tuple(str(d) for d in dens_da_shared.dims) if is_dataarray(dens_da_shared) else ref_dims
-            d_arr = dens_da_shared.data if (is_dataarray(dens_da_shared) and is_dask_array(dens_da_shared.data)) else (
-                dens_da_shared if is_dask_array(dens_da_shared) else np.asarray(dens_da_shared.values if is_dataarray(dens_da_shared) else dens_da_shared)
+
+        def _canon_to_ref(obj: Any) -> tuple[Any, tuple[str, ...]]:
+            """Resolve ``obj`` and rename/transpose it into dataset-canonical ``ref_dims`` order."""
+            arr_c, da_c = _resolve_da_or_array(
+                obj, dataset=ds, expected_dims=ref_dims, vdim=vdim, allow_dask=True
             )
+            if da_c is None:
+                return arr_c, ref_dims[-arr_c.ndim :] if arr_c.ndim > 0 else ()
+            entry = _canon_vertical_dim_entry(
+                (arr_c, tuple(str(d) for d in da_c.dims)), ref_dims, vdim
+            )
+            assert entry is not None
+            return entry
+
+        if dens_da_shared is not None:
+            d_arr, d_dims = _canon_to_ref(dens_da_shared)
             d_pair: tuple[Any, tuple[str, ...]] | None = (d_arr, d_dims)
             t_pair_z: tuple[Any, tuple[str, ...]] | None = None
             s_pair_z: tuple[Any, tuple[str, ...]] | None = None
         else:
             assert ts_in_pair is not None
-            t_ref_z = ts_in_pair[0]
-            d_dims = tuple(str(d) for d in t_ref_z.dims) if is_dataarray(t_ref_z) else ref_dims
-            zt_arr, zt_da = _resolve_da_or_array(
-                ts_in_pair[0], dataset=ds, expected_dims=d_dims, vdim=vdim, allow_dask=True
-            )
-            zs_arr, zs_da = _resolve_da_or_array(
-                ts_in_pair[1], dataset=ds, expected_dims=d_dims, vdim=vdim, allow_dask=True
-            )
+            zt_arr, d_dims = _canon_to_ref(ts_in_pair[0])
+            zs_arr, zs_dims = _canon_to_ref(ts_in_pair[1])
             d_pair = None
-            t_pair_z = _make_aux_pair(zt_arr, zt_da, d_dims, vdim)
-            s_pair_z = _make_aux_pair(zs_arr, zs_da, d_dims, vdim)
+            t_pair_z = (zt_arr, d_dims)
+            s_pair_z = (zs_arr, zs_dims)
         d_ax = d_dims.index(vdim)
         z_src_in_arr, z_src_in_da = (
             _resolve_da_or_array(
@@ -4068,7 +4135,7 @@ def ocean_vertical_interpolate(
                 "standard_name": "depth",
                 "long_name": "Depth of isopycnal surface",
                 "units": "m",
-                "positive": "down" if (pos_down is None or pos_down) else "up",
+                "positive": "down" if eff_pos_down_attr else "up",
             }
             if keep_attrs
             else {}
@@ -4093,7 +4160,7 @@ def ocean_vertical_interpolate(
     target_coord_vals = _resolve_target_coord_vals(levels_arr, dst_z_arr, dst_e_arr, nout_final)
 
     t_attrs = _target_coord_attrs(
-        target_kind, positive_down=pos_down, p_ref=p_ref_val, eos=eos
+        target_kind, positive_down=eff_pos_down_attr, p_ref=p_ref_val, eos=eos
     )
     ds_coords = _build_ocean_coords(
         ds, vdim, new_vdim, target_coord_vals, t_attrs, nout_final, is_dataarray_template=False
