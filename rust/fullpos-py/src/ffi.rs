@@ -19,7 +19,7 @@ use numpy::{
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
+use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 #[cfg(feature = "physics")]
 use pyo3::types::{PyBytes, PyString};
 use rayon::prelude::*;
@@ -537,11 +537,7 @@ pub(crate) fn is_auto_str(obj: &Bound<'_, PyAny>) -> bool {
 
 #[inline(never)]
 pub(crate) fn extract_req_f64(val: &Bound<'_, PyAny>, field: &str) -> PyResult<f64> {
-    if val.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!(
-            "{field} must be a real float, got bool"
-        )));
-    }
+    reject_bool_like(val, field)?;
     let f: f64 = val.extract().map_err(|_| {
         PyTypeError::new_err(format!(
             "{field} must be a finite float, got {}",
@@ -570,17 +566,57 @@ pub(crate) fn extract_opt_f64(
     extract_req_f64(val, field).map(Some)
 }
 
+/// Reject Python `bool`, `np.bool_`, boolean `ndarray` and boolean `DataArray`
+/// (anything exposing `dtype.kind == "b"`) with `TypeError`.
+#[inline(never)]
+pub(crate) fn reject_bool_like(val: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    let is_bool = if val.is_instance_of::<PyBool>() {
+        true
+    } else if val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>() {
+        false
+    } else if let Some(dt) = val.getattr_opt("dtype")? {
+        dt.getattr_opt("kind")?
+            .and_then(|k| k.extract::<String>().ok())
+            .is_some_and(|k| k == "b")
+    } else {
+        false
+    };
+    if is_bool {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be a real float or float array, got bool"
+        )));
+    }
+    Ok(())
+}
+
 #[inline(never)]
 pub(crate) fn try_extract_scalar_f64(val: &Bound<'_, PyAny>) -> Option<f64> {
     if val.is_instance_of::<PyBool>() {
         return None;
     }
-    if let Ok(arr) = val.cast::<PyUntypedArray>() {
-        if arr.ndim() > 0 {
+    if !(val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>()) {
+        // ndarray, DataArray and other array-likes with ndim > 0 are never scalars,
+        // even when they hold a single element.
+        let ndim = val
+            .getattr_opt("ndim")
+            .ok()
+            .flatten()
+            .and_then(|n| n.extract::<usize>().ok());
+        if ndim.is_some_and(|n| n > 0) {
             return None;
         }
     }
     val.extract::<f64>().ok()
+}
+
+/// Boolean-rejecting wrapper around [`try_extract_scalar_f64`].
+#[inline(never)]
+pub(crate) fn extract_scalar_f64_checked(
+    val: &Bound<'_, PyAny>,
+    name: &str,
+) -> PyResult<Option<f64>> {
+    reject_bool_like(val, name)?;
+    Ok(try_extract_scalar_f64(val))
 }
 
 #[cfg(feature = "physics")]

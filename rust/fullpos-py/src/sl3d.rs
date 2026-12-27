@@ -23,7 +23,6 @@ use fullpos_vertical::{
     Sl3dStencil,
 };
 use pyo3::prelude::*;
-use pyo3::types::PyBool;
 
 use crate::ffi::{
     borrow_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_mut_c_array, borrow_nd_c,
@@ -78,10 +77,8 @@ fn borrow_opt_stddis<'py>(
     let Some(v) = obj.filter(|x| !x.is_none()) else {
         return Ok(ComadInput::None);
     };
-    if !v.is_instance_of::<PyBool>() && !v.is_instance_of::<numpy::PyUntypedArray>() {
-        if let Ok(scalar) = v.extract::<f64>() {
-            return Ok(ComadInput::Scalar(scalar));
-        }
+    if let Some(scalar) = crate::ffi::extract_scalar_f64_checked(v, name)? {
+        return Ok(ComadInput::Scalar(scalar));
     }
     borrow_1d::<f64>(py, v, name, "float64").map(ComadInput::Array)
 }

@@ -106,10 +106,7 @@ fn parse_gpmasscor_mode(obj: &Bound<'_, PyAny>) -> PyResult<GpmasscorMode> {
 }
 
 fn extract_targets_f64(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
-    if obj.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err(format!("{name} cannot be a bool")));
-    }
-    if let Some(v) = crate::ffi::try_extract_scalar_f64(obj) {
+    if let Some(v) = crate::ffi::extract_scalar_f64_checked(obj, name)? {
         return Ok(vec![v]);
     }
     let buf = borrow_1d::<f64>(py, obj, name, "float64")?;

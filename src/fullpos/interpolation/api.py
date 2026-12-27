@@ -747,12 +747,20 @@ def _dispatch_healpix_route(
                 t_hdims, _ = _target_horiz_coords(tgt_parsed)
                 xr = import_xarray()
                 t_mask_da = xr.DataArray(t_mask, dims=t_hdims)
-                out = out.map(
-                    lambda da: da.where(t_mask_da)
-                    if all(d in da.dims for d in t_hdims)
-                    and tuple(int(da.sizes[d]) for d in t_hdims) == t_shape
-                    else da
-                )
+                # Variables already living on the target horizontal dims in the input are
+                # copied through (skip_non_horizontal) and must not be masked.
+                for _name in list(out.data_vars):
+                    da = out[_name]
+                    if (
+                        is_dataset(obj_or_values)
+                        and _name in obj_or_values.data_vars
+                        and all(d in obj_or_values[_name].dims for d in t_hdims)
+                    ):
+                        continue
+                    if all(d in da.dims for d in t_hdims) and (
+                        tuple(int(da.sizes[d]) for d in t_hdims) == t_shape
+                    ):
+                        out[_name] = da.where(t_mask_da)
             else:
                 in_ndim = eff_input.ndim if hasattr(eff_input, "ndim") else np.asarray(eff_input).ndim
                 src_axis = _normalize_horizontal_axes(in_ndim, 1, axis)[0]
