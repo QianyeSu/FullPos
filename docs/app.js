@@ -33,7 +33,7 @@
       'nav.getit': 'GET IT',
       'nav.atlas': 'ATLAS',
       'eye.fullpos': '01 / FULLPOS',
-      'eye.fullposMeta': 'PURE RUST · OPENIFS CY49R1 / CY50R1 · V0.7.2',
+      'eye.fullposMeta': 'PURE RUST · OPENIFS CY49R1 / CY50R1 · V0.8.0',
       'hero.title': 'Atmospheric post-processing, <span class="accent">compiled to Rust.</span>',
       'hero.sub': 'Standalone OpenIFS CY49R1/CY50R1 FULLPOS, ecTrans spectral transforms, atmospheric physics (17 modules), and MIR horizontal/conservative remapping in one &le; 9.0 MiB Python wheel (8.64 MiB Linux x86_64 cp312). Transform T<sub>L</sub> spherical harmonics, terrain-following η model columns, regular Gaussian, and nested HEALPix grids into pressure/isentropic/PV fields at up to 95.7× speedups and −94.8% peak memory—with zero Fortran, C, FIAT, OpenBLAS, or MPI installs.',
       'hero.ctaInstall': 'PIP INSTALL FULLPOS',
@@ -96,13 +96,13 @@
       'eye.domains': '05 / DOMAINS &amp; ATLAS',
       'eye.domainsMeta': '5 RUST CRATES · OPENIFS + MIR + OCEAN',
       'dom.title': 'Five crates, <span class="accent">one wheel.</span>',
-      'dom.lead': 'Modular pure-Rust architecture spanning OpenIFS CY49R1/CY50R1, ECMWF MIR 1.30.2, HEALPix, atmospheric physics, and coupled ocean coordinates.',
+      'dom.lead': 'Modular pure-Rust architecture spanning OpenIFS CY49R1/CY50R1, ECMWF MIR 2.0, HEALPix, atmospheric physics, and coupled ocean coordinates.',
       'dom.crateHead': 'RUST WORKSPACE &amp; PYTHON LAYER',
       'dom.guideHead': 'DOMAIN GUIDES &amp; REPORTS',
       'dom.tutKey': 'Tutorials Gallery',
       'dom.tutLink': 'docs/tutorials.html — 14 Executed ERA5 &amp; ORAS5 Notebooks →',
       'dom.atlasEyebrow': 'INTERACTIVE ARCHITECTURE ATLAS &amp; TUTORIALS',
-      'dom.atlasTitle': 'Explore every FullPos kernel vs OpenIFS CY49R1/CY50R1 &amp; MIR 1.30.2',
+      'dom.atlasTitle': 'Explore every FullPos kernel vs OpenIFS CY49R1/CY50R1 &amp; MIR 2.0',
       'dom.atlasDesc': 'Inspect all implemented algorithms, cross-crate dependencies, and 14 end-to-end executed Jupyter notebook tutorials.',
       'dom.tutBtn': 'TUTORIALS GALLERY →',
       'dom.atlasBtn': 'OPEN ARCHITECTURE ATLAS ↗',
@@ -123,9 +123,9 @@
       'foot.val': 'VALIDATION',
       'foot.issues': 'ISSUES',
       'tutpage.eye': '01 / TUTORIALS &amp; GALLERY',
-      'tutpage.eyeMeta': '14 EXECUTED NOTEBOOKS · ERA5 O320 · ORAS5 · V0.7.2',
+      'tutpage.eyeMeta': '14 EXECUTED NOTEBOOKS · ERA5 O320 · ORAS5 · V0.8.0',
       'tutpage.title': 'Applied <span class="accent">post-processing workflows.</span>',
-      'tutpage.lead': 'Fourteen focused click-to-explore Jupyter tutorials covering FullPos core grids, spectral, vertical, ocean &amp; Zarr streaming workflows (v0.7.2) on real ERA5 137L and ORAS5 ocean fields.'
+      'tutpage.lead': 'Fourteen focused click-to-explore Jupyter tutorials covering FullPos core grids, spectral, vertical, ocean &amp; Zarr streaming workflows (v0.8.0) on real ERA5 137L and ORAS5 ocean fields.'
     },
     zh: {
       'nav.fullpos': 'FULLPOS',
@@ -137,7 +137,7 @@
       'nav.getit': '快速安装',
       'nav.atlas': '架构图谱',
       'eye.fullpos': '01 / FULLPOS',
-      'eye.fullposMeta': '纯 RUST 内核 · OPENIFS CY49R1 / CY50R1 · V0.7.2',
+      'eye.fullposMeta': '纯 RUST 内核 · OPENIFS CY49R1 / CY50R1 · V0.8.0',
       'hero.title': '大气模式后处理，<span class="accent">纯 Rust 原生加速</span>。',
       'hero.sub': '将完整的 ECMWF OpenIFS CY49R1/CY50R1 FULLPOS、ecTrans 球谐谱变换、17 个大气物理子模块与 MIR 水平/守恒重网格封装为单个 &le; 9.0 MiB Python 轮子（Linux x86_64 cp312 实测 8.64 MiB）。支持 T<sub>L</sub> 球谐谱空间、地形追随 η 垂直坐标、高斯网格与嵌套 HEALPix，最高提速 95.7× 并降低 94.8% 峰值内存，零 Fortran / C / FIAT / OpenBLAS / MPI 依赖。',
       'hero.ctaInstall': 'PIP INSTALL FULLPOS',
@@ -200,13 +200,13 @@
       'eye.domains': '05 / 领域架构与图谱',
       'eye.domainsMeta': '五大 RUST CRATE · OPENIFS + MIR + OCEAN',
       'dom.title': '五个 Crate，<span class="accent">凝聚单轮。</span>',
-      'dom.lead': '模块化纯 Rust 架构全面覆盖 OpenIFS CY49R1/CY50R1、ECMWF MIR 1.30.2、17 个大气物理子模块、HEALPix 与海洋多垂直坐标。',
+      'dom.lead': '模块化纯 Rust 架构全面覆盖 OpenIFS CY49R1/CY50R1、ECMWF MIR 2.0、17 个大气物理子模块、HEALPix 与海洋多垂直坐标。',
       'dom.crateHead': 'RUST 工作区与 PYTHON 接口层',
       'dom.guideHead': '专题文档与实测报告',
       'dom.tutKey': '教程图库',
       'dom.tutLink': 'docs/tutorials.html — 14 篇真实 ERA5 与 ORAS5 交互式教程 →',
       'dom.atlasEyebrow': '交互式架构全景图谱与教程中心',
-      'dom.atlasTitle': '深入探索 FullPos 与 OpenIFS CY49R1/CY50R1 及 MIR 1.30.2 的每一枚核心算子',
+      'dom.atlasTitle': '深入探索 FullPos 与 OpenIFS CY49R1/CY50R1 及 MIR 2.0 的每一枚核心算子',
       'dom.atlasDesc': '在交互式架构图谱中实时检视所有已实现算子、跨层依赖与 14 篇专题 Jupyter 教程。',
       'dom.tutBtn': '进入教程图库 →',
       'dom.atlasBtn': '打开交互架构图谱 ↗',
@@ -227,9 +227,9 @@
       'foot.val': '验证报告',
       'foot.issues': '问题反馈',
       'tutpage.eye': '01 / 教程与绘图图库',
-      'tutpage.eyeMeta': '14 篇实测 NOTEBOOK · ERA5 O320 · ORAS5 · V0.7.2',
+      'tutpage.eyeMeta': '14 篇实测 NOTEBOOK · ERA5 O320 · ORAS5 · V0.8.0',
       'tutpage.title': '实战 <span class="accent">大气与海洋后处理工作流。</span>',
-      'tutpage.lead': '基于真实 ERA5 137 层与 ORAS5 海洋资料，覆盖 FullPos 核心网格、谱变换、垂直插值、海洋与 Zarr 流式工作流（v0.7.2）的 14 篇专题交互教程。'
+      'tutpage.lead': '基于真实 ERA5 137 层与 ORAS5 海洋资料，覆盖 FullPos 核心网格、谱变换、垂直插值、海洋与 Zarr 流式工作流（v0.8.0）的 14 篇专题交互教程。'
     }
   };
 
@@ -474,7 +474,7 @@
     var isDark = state.theme === 'dark';
     var heroBanner = document.getElementById('hero-banner');
     if (heroBanner) {
-      heroBanner.src = (isDark ? 'assets/fullpos-banner-dark.svg' : 'assets/fullpos-banner.svg') + '?v=0.7.2';
+      heroBanner.src = (isDark ? 'assets/fullpos-banner-dark.svg' : 'assets/fullpos-banner.svg') + '?v=0.8.0';
     }
     var capPlate = document.getElementById('cap-plate');
     if (capPlate) {

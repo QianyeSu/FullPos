@@ -10,15 +10,18 @@ FullPos validation spans:
   tests)** backed by **21** version-pinned JSON fixtures (plus golden-fixture
   checks in ``tests/test_physics_land_surface.py``,
   ``tests/test_physics_aerosol_deposition.py``, and
-  ``tests/test_parity_matrix.py``), comparing Pure-Rust kernels (in both
-  ``float64`` and ``float32``, plus Dask-chunked ``xarray`` and streaming
+  ``tests/test_parity_matrix.py``, as well as ``MIR 2.0`` CF-1.8 projection
+  parity across all 9 ``ProjectedGrid`` projections in
+  ``tests/test_cf_grid_mapping_parity.py``), comparing Pure-Rust kernels (in
+  both ``float64`` and ``float32``, plus Dask-chunked ``xarray`` and streaming
   paths) against unmodified compiled OpenIFS ``CY49R1`` & ``CY50R1`` Fortran,
   ``ecTrans``, ``xesmf`` / ``esmpy``, ``gsw`` / ``xgcm``, and ``pyproj``.
 * **Domain unit, streaming, and accessor suites** (including
   ``tests/test_physics_*.py``, ``tests/test_hybrid_dynamics.py``, and
-  ``tests/test_mass_correction.py``; **620+** Rust ``--release`` tests (incl. 23
-  ``proptest`` invariants @ 256 cases) and **3,188** Python tests passed on
-  Linux ``x86_64``, ``0 failed``) covering composite diagnostics, edge cases,
+  ``tests/test_mass_correction.py``; **698** Rust ``--release`` tests (incl. 23
+  ``proptest`` invariants @ 256 cases) and **3,494** Python tests passed on
+  Linux ``x86_64`` / ``aarch64`` and Windows ``x86_64`` (**3,493** on macOS
+  ``arm64``), ``0 failed``) covering composite diagnostics, edge cases,
   and ``.fp`` ``DataArray``/``Dataset`` parity.
 * **44-kernel OpenIFS parity, scaling & auto-slab gate**:
   ``tools/bench_openifs_parity.py`` (paired with opt-in

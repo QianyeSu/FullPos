@@ -201,7 +201,7 @@ full-grid Cartesian intermediate allocations:
   (or ``src_mask == False``) marks the entire vector as missing across all
   ECMWF ``MIR`` ``NonLinear`` policies.
 * **Grid-azimuth wind rotation**: ``rotate_from_grid=True`` and
-  ``rotate_to_grid=True`` compute local tangent bases for all 4 ``ProjectedGrid``
+  ``rotate_to_grid=True`` compute local tangent bases for all 9 ``ProjectedGrid``
   projections and 2D ``CurvilinearGrid`` meshes (spherical tangent differences).
 * **Zero-copy ``.fpw`` mmap & lazy Dask**: ``Regridder.apply_vector`` reuses
   memory-mapped CSR weights and executes lazily over ``dask.array`` inputs via
@@ -230,9 +230,9 @@ Limited-area NWP lateral boundary conditions (LBCs) only require an outer
 perimeter ring of ``frame`` grid rows/columns rather than the full interior
 domain. ``frame_filter``, ``frame_indices``, and ``frame_expand`` implement
 ECMWF ``MIR`` ``FrameFilter`` semantics in Pure Rust across 2D structured
-grids (``LL*``, ``F*``, all 6 ``ProjectedGrid`` projections including ``laea``
-and ``space_view``, and ``CurvilinearGrid``) and packed reduced Gaussian grids
-(``O*`` and classic
+grids (``LL*``, ``F*``, all 9 ``ProjectedGrid`` projections including ``laea``,
+``transverse_mercator``, ``albers``, ``lambert_lam``, and ``space_view``, and
+``CurvilinearGrid``) and packed reduced Gaussian grids (``O*`` and classic
 reduced ``N*``):
 
 * **``mode="mask"`` (default)**: preserves the full domain shape and fills
@@ -470,6 +470,35 @@ LAEA, Geostationary ``space_view``, and Cubed-Sphere Grids
   across ``conservative``, ``fe``, ``knn``, ``voronoi``, ``nabla_*``,
   ``regrid_vector``, and ``Regridder`` (accepting both ``(..., 6, N, N)`` and
   flattened ``(..., 6*N*N)`` arrays).
+
+ECMWF MIR 2.0 Projections, Grids, Weight Cleanup & Stable KNN
+--------------------------------------------------------------
+
+* **New regional projections (expanding ``ProjectedGrid`` to 9 projections)**:
+  added :func:`~fullpos.transverse_mercator_grid` (``TransverseMercator``,
+  GDT 3.12 with 6th-order Karney Clenshaw + ``tau'``),
+  :func:`~fullpos.albers_grid` (``Albers`` equal-area conic, GDT 3.31 with
+  3-term authalic latitude + Newton polish and off-domain masking), and
+  :func:`~fullpos.lambert_lam_grid` (Lambert conformal LAM, GDT 3.33), with
+  analytical inverses, 1D trig hoisting, and CF-1.8 ``to_cf_grid_mapping()``
+  parity across all 9 ``ProjectedGrid`` projections.
+* **Irregular lat/lon, LFRic cubed-sphere & named ``eckit::geo`` grids**:
+  added :func:`~fullpos.irregular_latlon_grid` and
+  :func:`~fullpos.is_irregular_latlon_grid` for monotonic variable-spacing
+  tensor-product meshes, :func:`~fullpos.lfric_cubed_sphere_grid`
+  (``CS-LFR-<n>[-C|-V|-E]``), and :func:`~fullpos.named_grid` presets
+  (``LAEA-EFAS-5km``, ``SMUFF-OPERA-2km``, and standard shorthands), alongside
+  ``GridSpec`` round-trip helpers :func:`~fullpos.from_grid_spec`,
+  :func:`~fullpos.to_grid_spec`, and :func:`~fullpos.parse_grid` (supporting
+  ``dict``/JSON specs and ``gribx.grid_spec(...)`` mappings).
+* **CSR weight cleanup & deterministic KNN tie-breaking**: added
+  ``weight_prune_epsilon`` (via :class:`~fullpos.RuntimeConfig` and per-call
+  KNN/FE/``Regridder`` options) backed by in-place ``CsrWeights::cleanup`` and
+  single-weight ``1.0`` snapping; added deterministic tolerance-based KNN
+  tie-breaking (``nearest_with_tol``, ``k_nearest_stable``,
+  ``within_radius_stable``, ``Sample``/``SortedSample``, and
+  ``cressman_fallback_nearest`` / ``Cressman::fallback_nearest``) plus 3D
+  ellipsoid ``FiniteElement`` interpolation.
 
 Cloud-Native Zarr v3 & Icechunk Out-of-Core Streaming
 -----------------------------------------------------

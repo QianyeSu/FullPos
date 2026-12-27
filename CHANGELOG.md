@@ -6,6 +6,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-27
+
+### Added
+- **ECMWF MIR 1.30.3 / 2.0.0 Horizontal Parity (`#456`, PR `#484`)**:
+  - CSR weight cleanup (`weight_prune_epsilon` via `RuntimeConfig` and per-call options, `CsrWeights::cleanup`, and single-weight `1.0` snapping).
+  - Deterministic tolerance-based KNN tie-breaking (`nearest_with_tol`, `k_nearest_stable`, `within_radius_stable`, `Sample`/`SortedSample`, `Cressman::fallback_nearest`) and 3D ellipsoid finite-element interpolation.
+  - New projections & grid families: `TransverseMercator` (`transverse_mercator_grid`, GDT 3.12), `Albers` equal-area conic (`albers_grid`, GDT 3.31), Lambert conformal LAM (`lambert_lam_grid`, GDT 3.33), `irregular_latlon_grid` / `is_irregular_latlon_grid`, LFRic cubed-sphere (`lfric_cubed_sphere_grid`, `CS-LFR-<n>[-C|-V|-E]`), named grids (`named_grid`: `LAEA-EFAS-5km`, `SMUFF-OPERA-2km`), and `GridSpec` round-trip helpers (`from_grid_spec`, `to_grid_spec`, `parse_grid`).
+
+### Performance
+- **Projection, KNN, CSR & Physics Speedups (`#467`, `#475`, `#493`)**:
+  - 6th-order Karney Clenshaw + `tau'` transverse Mercator (`TM_WGS84` `2.33× / 3.00×`), 3-term authalic latitude + 1 Newton polish, analytical LAEA inverse eliminating per-point Jacobian/SVD, `inverse_latlon_only` fast path, parallel zero-init, and 1D trig hoisting (`LAEA-EFAS-5km` `1.48× / 2.11×`, `SMUFF-OPERA-2km` `1.62× / 1.95×`, `Albers_WGS84` `1.29× / 1.52×`, `Mercator` `1.48× / 1.25×`, `RotatedLatLon` `1.50× / 1.32×`).
+  - Zero-`sqrt` `maybe_within_chord_tol` in `SphereKdTree`, in-place `CsrWeights::cleanup`, Dask pointwise `1×` packing & lazy 3D PBL (`#467`), and binary wheel size trimming (`#475`).
+
+### Fixed
+- **MIR 2.0 parity & CF/GRIB edge hardening (`#485`–`#492`, PRs `#493`, `#494`)**: 13-template `gribx` `grid_spec` ingestion, `dict`/JSON `gridSpec` Dataset dispatch, `irregular_latlon_grid` end-to-end support, CF-1.8 `to_cf_grid_mapping` parity across all 9 projections (with PROJ-version-aware authalic test tolerance), `Albers`/`TM`/off-domain `Albers` & `LAEA` masking, `mass_streamfunction` support for `space_view`/`rotated_latlon`/`irregular_ll`/custom radius (`2.8×` lower dRSS), and KNN/FE/PyO3 `bool` coercion guards.
+- **Tunable constant exposure & derived-constant single-source alignment (`#457`)**: exposed remaining tunable physics/numerical constants across domain constant bundles and aligned derived constants onto single-source definitions.
+- **FFI safety (`#447`, `#475`, `#482`)**: added zero-size output byte overflow guard, `uint64` CSR `row_ptr` validation, size-1 ndarray scalar extraction guard, and strict rejection of `bool`-like scalars/arrays.
+- **Vertical, dynamics & streaming parity (`#450`, `#452`, `#455`, `#472`, `#473`, `#483`)**: `hPa` unit normalization, reversed/descending hybrid ordering (`PV`, `presh[nlev]`, budget planning), exact-level NaN non-poisoning, thin-layer precision, WENO/NaN parity, accumulator merge bitmask/coords, `scoped_threads`/`chunks`/`ResourceBudget` validation, `column_energy` `skipna` parity, and NaN 2D `ppgeop`/`ppvvel` targets.
+- **Horizontal, HEALPix, spectral, Schmidt & nabla (`#448`, `#453`, `#466`, `#469`, `#470`, `#482`)**: LL spectral polar promotion, NaN halo/CSR targets, `space_view` FE fallback, 1-lat LSM, `nabla` duplicate-seam stencils, `FCT` `dp` validation, `>360°` lon span, polar cell integrals, Mercator NaN, CS-HEALPix slabbing, `ang2pix` boundary/hang fix, Schmidt NaN validation, bandpass NaN parity, Dataset grid fallback, and eager flat `source_mask`.
+- **Ocean & Zarr (`#452`, `#454`, `#471`, `#481`)**: sigma slab sign, shallow positive-upward inference, isopycnal T/S & renamed-vdim `include_depth`/aux alignment, conservative CS, C-grid mask, `zarr.Group`/tuple/auto chunks, and static `src_mask`.
+- **Atmospheric physics & CI (`#433`, `#449`, `#451`, `#468`, `#480`)**: updraft bounds, SSO `0/0`, sea-fog `p_half`, non-finite radiation, dry-deposition sentinels, `CUCCDIA` unset sentinel, ice `r_e` guards, surface-layer edges, mixed-Dask dispatch & unknown-chunk shapes, `eddy_diffusivity` budget, and POSIX guardrail path normalization.
+
+### Testing
+- **Cross-platform verification on `main` (`62ddeb8`)**: **`698`** Pure-Rust workspace release tests (`0 failed` on Linux `x86_64`/`aarch64`, macOS `arm64`, Windows `x86_64`), **`3,494 passed, 27 skipped, 0 failed`** Python tests on Linux `x86_64` & `aarch64` (`cp310`/`cp312`/`cp314`) and Windows `x86_64` (`cp312`), and **`3,493 passed, 28 skipped, 0 failed`** on macOS `arm64` (`cp312`).
+
 ## [0.7.2] - 2026-12-26
 
 ### Changed & Safety
@@ -179,7 +204,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial standalone pure-Rust OpenIFS CY49R1 `FULLPOS` & `ecTrans` release**: shipped zero-dependency binary wheels (`fullpos-core`, `fullpos-horizontal`, `fullpos-spectral`, `fullpos-vertical`, `fullpos-py`) eliminating `gfortran`, `libopenblas`, `libfftw`, `FIAT`, `ecTrans`, and MPI runtime linkage while delivering 10×–62× speedups and up to 94.8% peak `VmHWM` reduction against legacy Fortran baselines.
 
-[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/QianyeSu/FullPos/compare/v0.7.2...v0.8.0
+[0.7.2]: https://github.com/QianyeSu/FullPos/compare/v0.7.1...v0.7.2
+[0.7.1]: https://github.com/QianyeSu/FullPos/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/QianyeSu/FullPos/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/QianyeSu/FullPos/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/QianyeSu/FullPos/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/QianyeSu/FullPos/compare/v0.4.0...v0.4.1

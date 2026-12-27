@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 try:
     __version__ = version("fullpos")
 except PackageNotFoundError:  # pragma: no cover - local source tree fallback
-    __version__ = "0.7.2"
+    __version__ = "0.8.0"
 
 _OBJECT_EXPORTS = {
     "Acraneb2CloudOpticsConstants": ("fullpos.physics", "Acraneb2CloudOpticsConstants"),
