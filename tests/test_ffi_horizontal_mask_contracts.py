@@ -1,4 +1,4 @@
-"""Regression tests for Issue #476: FFI bool/1-element coercion, eager source_mask, HEALPix gaps."""
+"""Contract tests for FFI boolean/scalar extraction, eager horizontal masks, and HEALPix masking."""
 
 from __future__ import annotations
 
@@ -172,7 +172,7 @@ def _grids():
 
 
 def _da(src, shape=(2, 4, 8), dims=("time", "latitude", "longitude")):
-    rng = np.random.default_rng(476)
+    rng = np.random.default_rng(2026)
     coords = {"latitude": src.lat_values(), "longitude": src.lon_values()}
     coords["time"] = np.arange(shape[0])
     return xr.DataArray(rng.uniform(250.0, 300.0, shape), dims=dims, coords=coords)
