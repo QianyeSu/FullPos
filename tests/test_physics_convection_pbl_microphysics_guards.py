@@ -1,4 +1,4 @@
-"""Regression tests for Issue #478 (physics edge cases and unknown-chunk Dask)."""
+"""Regression tests for convection, PBL, microphysics, and surface-layer boundary guards."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ def _unknown_chunk(arr: np.ndarray, axis: int):
 
 
 def _column_fields(nlev: int = 5, ncol: int = 6):
-    rng = np.random.default_rng(478)
+    rng = np.random.default_rng(20260)
     shape = (nlev, ncol)
     u = rng.uniform(2.0, 12.0, shape)
     v = rng.uniform(-3.0, 3.0, shape)
