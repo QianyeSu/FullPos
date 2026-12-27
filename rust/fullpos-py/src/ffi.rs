@@ -566,22 +566,37 @@ pub(crate) fn extract_opt_f64(
     extract_req_f64(val, field).map(Some)
 }
 
-/// Reject Python `bool`, `np.bool_`, boolean `ndarray` and boolean `DataArray`
-/// (anything exposing `dtype.kind == "b"`) with `TypeError`.
+/// Return `true` for Python `bool`, `np.bool_`, boolean `ndarray`/`DataArray` (`dtype.kind == "b"`),
+/// or `list`/`tuple` containing any bool-like element.
+#[inline(never)]
+pub(crate) fn is_bool_like(val: &Bound<'_, PyAny>) -> PyResult<bool> {
+    if val.is_instance_of::<PyBool>() {
+        return Ok(true);
+    }
+    if val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>() {
+        return Ok(false);
+    }
+    if let Some(dt) = val.getattr_opt("dtype")? {
+        return Ok(dt
+            .getattr_opt("kind")?
+            .and_then(|k| k.extract::<String>().ok())
+            .is_some_and(|k| k == "b"));
+    }
+    if val.is_instance_of::<PyList>() || val.is_instance_of::<PyTuple>() {
+        for item in val.try_iter()? {
+            if is_bool_like(&item?)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Reject Python `bool`, `np.bool_`, boolean `ndarray`, boolean `DataArray`
+/// (anything exposing `dtype.kind == "b"`), and `list`/`tuple` of bools with `TypeError`.
 #[inline(never)]
 pub(crate) fn reject_bool_like(val: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
-    let is_bool = if val.is_instance_of::<PyBool>() {
-        true
-    } else if val.is_instance_of::<PyFloat>() || val.is_instance_of::<PyInt>() {
-        false
-    } else if let Some(dt) = val.getattr_opt("dtype")? {
-        dt.getattr_opt("kind")?
-            .and_then(|k| k.extract::<String>().ok())
-            .is_some_and(|k| k == "b")
-    } else {
-        false
-    };
-    if is_bool {
+    if is_bool_like(val)? {
         return Err(PyTypeError::new_err(format!(
             "{name} must be a real float or float array, got bool"
         )));
@@ -728,7 +743,7 @@ pub(crate) fn extract_opt_usize(
     if val.is_none() || is_auto_str(val) {
         return Ok(None);
     }
-    if val.is_instance_of::<PyBool>() {
+    if is_bool_like(val)? {
         return Err(PyTypeError::new_err(format!(
             "{field} must be a positive integer, got bool"
         )));
@@ -760,7 +775,7 @@ pub(crate) fn extract_opt_u64(
     if val.is_none() || is_auto_str(val) {
         return Ok(None);
     }
-    if val.is_instance_of::<PyBool>() {
+    if is_bool_like(val)? {
         return Err(PyTypeError::new_err(format!(
             "{field} must be a non-negative integer, got bool"
         )));
@@ -792,7 +807,7 @@ pub(crate) fn extract_opt_mem_bytes(
     if val.is_none() || is_auto_str(val) {
         return Ok(None);
     }
-    if val.is_instance_of::<PyBool>() {
+    if is_bool_like(val)? {
         return Err(PyTypeError::new_err(format!(
             "{field} must be an integer or memory size string, got bool"
         )));
@@ -996,7 +1011,50 @@ pub(crate) fn coerce_contiguous<'py>(
     if let Some(u_max) = unsigned_dtype_max(dtype_name) {
         return validate_and_coerce_unsigned(py, &np, obj, dtype_name, method, fortran, u_max);
     }
+    if dtype_name != "bool" {
+        reject_bool_like(obj, dtype_name)?;
+    }
     np.call_method1(method, (obj, dtype_name))
+}
+
+#[inline(never)]
+pub(crate) fn check_nonbool_ndim_eq(
+    obj: &Bound<'_, PyAny>,
+    dtype_name: &str,
+    expected_ndim: usize,
+    label: &str,
+) -> PyResult<()> {
+    if dtype_name != "bool" {
+        reject_bool_like(obj, label)?;
+    }
+    check_untyped_ndim_eq(obj, expected_ndim, label)
+}
+
+#[inline(never)]
+pub(crate) fn check_nonbool_ndim_min(
+    obj: &Bound<'_, PyAny>,
+    dtype_name: &str,
+    min_ndim: usize,
+    label: &str,
+) -> PyResult<()> {
+    if dtype_name != "bool" {
+        reject_bool_like(obj, label)?;
+    }
+    check_untyped_ndim_min(obj, min_ndim, label)
+}
+
+#[inline(never)]
+pub(crate) fn check_nonbool_ndim_range(
+    obj: &Bound<'_, PyAny>,
+    dtype_name: &str,
+    min_ndim: usize,
+    max_ndim: usize,
+    label: &str,
+) -> PyResult<()> {
+    if dtype_name != "bool" {
+        reject_bool_like(obj, label)?;
+    }
+    check_untyped_ndim_range(obj, min_ndim, max_ndim, label)
 }
 
 #[inline(never)]
@@ -1060,6 +1118,9 @@ pub(crate) fn coerce_contiguous_ndim<'py>(
     label: &str,
     fortran: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
+    if dtype_name != "bool" {
+        reject_bool_like(obj, label)?;
+    }
     let coerced = coerce_contiguous(py, obj, dtype_name, fortran)?;
     let untyped = coerced.cast::<PyUntypedArray>().map_err(|_| {
         PyValueError::new_err(format!(
@@ -1082,6 +1143,9 @@ pub(crate) fn coerce_contiguous_dyn<'py>(
     dtype_name: &str,
     label: &str,
 ) -> PyResult<Bound<'py, PyAny>> {
+    if dtype_name != "bool" {
+        reject_bool_like(obj, label)?;
+    }
     let coerced = coerce_contiguous(py, obj, dtype_name, false)?;
     if coerced.cast::<PyUntypedArray>().is_err() {
         return Err(PyValueError::new_err(format!(
@@ -2206,7 +2270,7 @@ pub(crate) fn borrow_1d<'py, T: Element + Copy + Send + Sync>(
     if let Ok(arr) = obj.cast::<PyArray1<T>>() {
         return Ok(finish_1d(py, arr));
     }
-    check_untyped_ndim_eq(obj, 1, name)?;
+    check_nonbool_ndim_eq(obj, dtype_name, 1, name)?;
     let conv = coerce_contiguous_ndim(py, obj, dtype_name, 1, name, false)?;
     let arr = conv.cast::<PyArray1<T>>()?;
     Ok(finish_1d(py, arr))
@@ -2248,7 +2312,7 @@ pub(crate) fn borrow_2d_c<'py, T: Element + Copy + Send + Sync>(
     if let Ok(arr) = obj.cast::<PyArray2<T>>() {
         return Ok(finish_2d_c(py, arr));
     }
-    check_untyped_ndim_eq(obj, 2, name)?;
+    check_nonbool_ndim_eq(obj, dtype_name, 2, name)?;
     let conv = coerce_contiguous_ndim(py, obj, dtype_name, 2, name, false)?;
     let arr = conv.cast::<PyArray2<T>>()?;
     Ok(finish_2d_c(py, arr))
@@ -2315,7 +2379,7 @@ pub(crate) fn borrow_2d_fortran<'py, T: Element + Copy + Send + Sync>(
     if let Ok(arr) = obj.cast::<PyArray2<T>>() {
         return Ok(finish_2d_fortran(py, arr));
     }
-    check_untyped_ndim_eq(obj, 2, name)?;
+    check_nonbool_ndim_eq(obj, dtype_name, 2, name)?;
     let conv = coerce_contiguous_ndim(py, obj, dtype_name, 2, name, true)?;
     let arr = conv.cast::<PyArray2<T>>()?;
     Ok(finish_2d_fortran(py, arr))
@@ -2350,7 +2414,7 @@ pub(crate) fn borrow_3d_fortran<'py, T: Element + Copy + Send + Sync>(
     if let Ok(arr) = obj.cast::<PyArray3<T>>() {
         return Ok(finish_3d_fortran(py, arr));
     }
-    check_untyped_ndim_eq(obj, 3, name)?;
+    check_nonbool_ndim_eq(obj, dtype_name, 3, name)?;
     let conv = coerce_contiguous_ndim(py, obj, dtype_name, 3, name, true)?;
     let arr = conv.cast::<PyArray3<T>>()?;
     Ok(finish_3d_fortran(py, arr))
@@ -2395,7 +2459,7 @@ pub(crate) fn borrow_nd_c_min_ndim<'py, T: Element + Copy + Send + Sync>(
     min_ndim: usize,
     name: &str,
 ) -> PyResult<BufND<'py, T>> {
-    check_untyped_ndim_min(obj, min_ndim, name)?;
+    check_nonbool_ndim_min(obj, dtype_name, min_ndim, name)?;
     let buf = borrow_nd_c::<T>(py, obj, name, dtype_name)?;
     if buf.shape().len() < min_ndim {
         return Err(value_err(format!(
@@ -2463,7 +2527,7 @@ pub(crate) fn borrow_1d_or_2d<'py, T: Element + Copy + Send + Sync>(
     if let Ok(arr) = obj.cast::<PyArray2<T>>() {
         return Ok(finish_1d_or_2d_arr2(arr));
     }
-    check_untyped_ndim_range(obj, 1, 2, name)?;
+    check_nonbool_ndim_range(obj, dtype_name, 1, 2, name)?;
     let conv = coerce_contiguous_dyn(py, obj, dtype_name, name)?;
     let ndim = conv.cast::<PyUntypedArray>()?.ndim();
     match ndim {
@@ -2519,7 +2583,7 @@ pub(crate) fn borrow_2d_or_3d<'py, T: Element + Copy + Send + Sync>(
     if let Ok(arr) = obj.cast::<PyArray3<T>>() {
         return Ok(finish_2d_or_3d_arr3(arr));
     }
-    check_untyped_ndim_range(obj, 2, 3, name)?;
+    check_nonbool_ndim_range(obj, dtype_name, 2, 3, name)?;
     let conv = coerce_contiguous_dyn(py, obj, dtype_name, name)?;
     let ndim = conv.cast::<PyUntypedArray>()?.ndim();
     match ndim {
@@ -2595,7 +2659,7 @@ pub(crate) fn borrow_1_2_3d<'py, T: Element + Copy + Send + Sync>(
     if let Ok(arr) = obj.cast::<PyArray3<T>>() {
         return Ok(finish_123_arr3(arr));
     }
-    check_untyped_ndim_range(obj, 1, 3, name)?;
+    check_nonbool_ndim_range(obj, dtype_name, 1, 3, name)?;
     let conv = coerce_contiguous_dyn(py, obj, dtype_name, name)?;
     let ndim = conv.cast::<PyUntypedArray>()?.ndim();
     match ndim {

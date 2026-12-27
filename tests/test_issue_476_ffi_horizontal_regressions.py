@@ -23,6 +23,10 @@ def _bool_likes():
         np.array(True),
         np.array([True, False]),
         xr.DataArray([True], dims=("x",)),
+        xr.DataArray([True, False], dims=("x",)),
+        [True],
+        [True, False],
+        (True, False),
     ]
 
 
@@ -85,6 +89,79 @@ def test_gpmasscor_single_element_dataarray_matches_ndarray():
     for key, ref_val in ref.items():
         np.testing.assert_allclose(
             np.asarray(got[key]), np.asarray(ref_val), rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+
+@pytest.mark.parametrize("bad", _bool_likes(), ids=lambda v: type(v).__name__)
+def test_column_cumsum_1d_arrays_reject_bool(bad):
+    vals = np.ones((2, 2))
+    ps = np.full(2, 100_000.0)
+    with pytest.raises(TypeError):
+        _fullpos_rs.column_cumsum(
+            vals, ak=bad, bk=_BK, ps=ps, direction="top_down", level_location="full"
+        )
+    with pytest.raises(TypeError):
+        _fullpos_rs.column_cumsum(
+            vals, ak=_AK, bk=bad, ps=ps, direction="top_down", level_location="full"
+        )
+    with pytest.raises(TypeError):
+        _fullpos_rs.column_cumsum(
+            vals, ak=_AK, bk=_BK, ps=bad, direction="top_down", level_location="full"
+        )
+
+
+@pytest.mark.parametrize("bad", _bool_likes(), ids=lambda v: type(v).__name__)
+def test_vertical_interp_1d_arrays_reject_bool(bad):
+    vals = np.ones((2, 2))
+    ps = np.full(2, 100_000.0)
+    levels = np.array([50_000.0])
+    with pytest.raises(TypeError):
+        _fullpos_rs.pressure_ppq(vals, bad, _BK, ps, levels)
+    with pytest.raises(TypeError):
+        _fullpos_rs.pressure_ppq(vals, _AK, bad, ps, levels)
+    with pytest.raises(TypeError):
+        _fullpos_rs.pressure_ppq(vals, _AK, _BK, bad, levels)
+
+
+@pytest.mark.parametrize("bad", _bool_likes(), ids=lambda v: type(v).__name__)
+def test_streaming_cumsum_1d_arrays_reject_bool(bad):
+    ps = np.full(3, 100_000.0)
+    with pytest.raises(TypeError):
+        _fullpos_rs.StreamingColumnCumsumAccumulator(
+            3, 2, ak=bad, bk=_BK, ps=ps, direction="top_down", level_location="full"
+        )
+    with pytest.raises(TypeError):
+        _fullpos_rs.StreamingColumnCumsumAccumulator(
+            3, 2, ak=_AK, bk=bad, ps=ps, direction="top_down", level_location="full"
+        )
+    with pytest.raises(TypeError):
+        _fullpos_rs.StreamingColumnCumsumAccumulator(
+            3, 2, ak=_AK, bk=_BK, ps=bad, direction="top_down", level_location="full"
+        )
+
+
+@pytest.mark.parametrize("bad", _bool_likes(), ids=lambda v: type(v).__name__)
+def test_sl3d_stddis_rejects_bool(bad):
+    field = np.ones((2, 3, 4), dtype=np.float64)
+    nloen = np.array([4, 4, 4], dtype=np.int32)
+    lats_rad = np.deg2rad(np.array([45.0, 0.0, -45.0]))
+    levels = np.array([1.0, 2.0])
+    qlat = np.array([0.0, 0.1])
+    qlon = np.array([0.5, 1.0])
+    qlev = np.array([1.5, 1.5])
+    with pytest.raises(TypeError):
+        _fullpos_rs.sl3d_interpolate_pressure(
+            field,
+            nloen,
+            lats_rad,
+            0.0,
+            False,
+            levels,
+            qlat,
+            qlon,
+            qlev,
+            comad=True,
+            stddis_u=bad,
         )
 
 
@@ -180,3 +257,38 @@ def test_regrid_masked_target_mask_skips_non_horizontal_dataset_vars():
     )
     np.testing.assert_array_equal(out["aux_2d"].values, np.full((4, 8), 42.0))
     assert np.isnan(out["t"].values[0, 0])
+
+
+@pytest.mark.parametrize("target_spec", [fp.healpix_grid(8), "O16"])
+def test_regrid_masked_target_mask_shared_values_dim_targets(target_spec):
+    hp = fp.healpix_grid(4)
+    tgt = parse_grid(target_spec)
+    aux_1d = np.full(17, 7.25)
+    aux_2d = np.full((4, 8), 42.0)
+    ds = xr.Dataset(
+        {
+            "t": xr.DataArray(
+                np.full(hp.size, 300.0),
+                dims=("values",),
+                attrs={"grid_type": "healpix", "nside": 4},
+            ),
+            "aux_1d": xr.DataArray(aux_1d.copy(), dims=("station",)),
+            "aux_2d": xr.DataArray(aux_2d.copy(), dims=("latitude", "longitude")),
+        }
+    )
+    tmask = np.ones(tgt.size, dtype=bool)
+    tmask[0] = False
+    tmask[-1] = False
+    out = fp.regrid(
+        ds,
+        source_grid=hp,
+        target_grid=tgt,
+        method="masked",
+        target_mask=tmask,
+        skip_non_horizontal=True,
+    )
+    np.testing.assert_allclose(out["aux_1d"].values, aux_1d, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(out["aux_2d"].values, aux_2d, rtol=0.0, atol=0.0)
+    assert np.isnan(out["t"].values[0])
+    assert np.isnan(out["t"].values[-1])
+    np.testing.assert_allclose(out["t"].values[1:-1], 300.0, rtol=1e-11, atol=1e-12)

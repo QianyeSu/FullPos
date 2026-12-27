@@ -417,6 +417,7 @@ fn extract_opt_coord_inferred_matching<'py>(
 
 #[inline(never)]
 fn extract_1d_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    crate::ffi::reject_bool_like(obj, name)?;
     let ro = obj
         .extract::<PyReadonlyArray1<'_, f64>>()
         .map_err(|_| value_err(format!("{name} must be a 1D float array")))?;
@@ -433,6 +434,7 @@ fn extract_opt_1d_f64(obj: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Op
 
 #[inline(never)]
 fn extract_flat_f64(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    crate::ffi::reject_bool_like(obj, name)?;
     if let Ok(ro) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
         return Ok(copy_1d_c(ro.py(), &ro));
     }
@@ -459,6 +461,7 @@ fn extract_target_1d_or_2d(
     min_2d_cols: usize,
     subtract_one: bool,
 ) -> PyResult<(Vec<f64>, bool, usize)> {
+    crate::ffi::reject_bool_like(obj, "target")?;
     if let Ok(r1) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
         let v = copy_1d_c(r1.py(), &r1);
         let n = if subtract_one {

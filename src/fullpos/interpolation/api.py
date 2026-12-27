@@ -747,16 +747,44 @@ def _dispatch_healpix_route(
                 t_hdims, _ = _target_horiz_coords(tgt_parsed)
                 xr = import_xarray()
                 t_mask_da = xr.DataArray(t_mask, dims=t_hdims)
-                # Variables already living on the target horizontal dims in the input are
-                # copied through (skip_non_horizontal) and must not be masked.
+                selected_set = (
+                    None if variables is None else {str(v) for v in variables}
+                )
+                ds_source_grid = (
+                    _infer_dataset_source_grid_fallback(obj_or_values)
+                    if (
+                        selected_set is None
+                        and skip_non_horizontal
+                        and source_grid is None
+                        and is_dataset(obj_or_values)
+                    )
+                    else None
+                )
                 for _name in list(out.data_vars):
                     da = out[_name]
                     if (
-                        is_dataset(obj_or_values)
+                        selected_set is None
+                        and skip_non_horizontal
+                        and is_dataset(obj_or_values)
                         and _name in obj_or_values.data_vars
-                        and all(d in obj_or_values[_name].dims for d in t_hdims)
                     ):
-                        continue
+                        src_da = obj_or_values[_name]
+                        eff_src = _effective_dataset_var_source_grid(
+                            src_da, source_grid, ds_source_grid
+                        )
+                        if eff_src is None:
+                            try:
+                                eff_src = infer_source_grid(src_da)
+                            except ValueError:
+                                eff_src = None
+                        if eff_src is not None:
+                            if not _has_horizontal_dims_for_grid(src_da, parse_grid(eff_src)):
+                                continue
+                        elif not (
+                            ("latitude" in src_da.coords or "lat" in src_da.coords)
+                            and ("longitude" in src_da.coords or "lon" in src_da.coords)
+                        ):
+                            continue
                     if all(d in da.dims for d in t_hdims) and (
                         tuple(int(da.sizes[d]) for d in t_hdims) == t_shape
                     ):
