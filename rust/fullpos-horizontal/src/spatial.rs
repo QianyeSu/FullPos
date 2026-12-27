@@ -58,6 +58,75 @@ pub fn latlon_to_unit_xyz(lat_rad: f64, lon_rad: f64) -> [f64; 3] {
     [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat]
 }
 
+/// Convert geographic `(lat_rad, lon_rad)` to a normalized 3D point on an oblate ellipsoid
+/// `(semi_major, semi_minor)` scaled by `1 / semi_major` (`eckit::geo::projection::ToFromXYZ`).
+///
+/// Delegates to [`latlon_to_unit_xyz`] when spherical (`|a - b| <= 1e-12 * a`).
+#[inline]
+pub fn latlon_to_figure_xyz(
+    lat_rad: f64,
+    lon_rad: f64,
+    semi_major: f64,
+    semi_minor: f64,
+) -> [f64; 3] {
+    if (semi_major - semi_minor).abs() <= 1.0e-12 * semi_major {
+        return latlon_to_unit_xyz(lat_rad, lon_rad);
+    }
+    let ratio = semi_minor / semi_major;
+    let e2 = (1.0 - ratio * ratio).max(0.0);
+    let (sin_lat, cos_lat) = lat_rad.sin_cos();
+    let (sin_lon, cos_lon) = lon_rad.sin_cos();
+    let n_over_a = 1.0 / (1.0 - e2 * sin_lat * sin_lat).sqrt();
+    [
+        n_over_a * cos_lat * cos_lon,
+        n_over_a * cos_lat * sin_lon,
+        n_over_a * (1.0 - e2) * sin_lat,
+    ]
+}
+
+/// Group consecutive neighbours (sorted ascending by squared chord) within `tol_m` of each
+/// group's nearest distance and sort each group by ascending `orig_idx`
+/// (matching `eckit::geo::Search` `order_as_near`). Returns the last group's leader distance
+/// in meters.
+pub fn order_as_near_chord2(hits: &mut [(u32, f64)], tol_m: f64) -> f64 {
+    order_as_near_chord2_with_d2(hits, tol_m).0
+}
+
+#[inline(never)]
+fn order_as_near_chord2_with_d2(hits: &mut [(u32, f64)], tol_m: f64) -> (f64, f64) {
+    let mut leader_d2 = 0.0_f64;
+    let tol_u = if tol_m > 0.0 {
+        tol_m / EARTH_RADIUS_M
+    } else {
+        0.0
+    };
+    let fast_gap_d2 = tol_u * (tol_u + 4.0) * (1.0 + 1.0e-12) + TIE_ABS_TOL;
+    let mut first = 0_usize;
+    while first < hits.len() {
+        leader_d2 = hits[first].1;
+        let mut nearest_m: Option<f64> = None;
+        let mut last = first + 1;
+        while last < hits.len() {
+            let d2 = hits[last].1;
+            let in_group = if tol_m == 0.0 {
+                approx_eq_d2(d2, leader_d2)
+            } else if leader_d2 <= 4.01 && (d2 - leader_d2) > fast_gap_d2 {
+                false
+            } else {
+                let nm = *nearest_m.get_or_insert_with(|| unit_chord2_to_chord_m(leader_d2));
+                unit_chord2_to_chord_m(d2) - nm <= tol_m
+            };
+            if !in_group {
+                break;
+            }
+            last += 1;
+        }
+        hits[first..last].sort_unstable_by_key(|&(id, _)| id);
+        first = last;
+    }
+    (unit_chord2_to_chord_m(leader_d2), leader_d2)
+}
+
 #[inline(always)]
 pub(crate) fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
@@ -527,22 +596,42 @@ impl SphereKdTree {
     /// deterministic lowest-index tie-breaking when two candidates are approximately equidistant
     /// (`approx_eq_d2`, matching `MIR NearestNeighbourWithLowestIndex`).
     pub fn nearest(&self, q: [f64; 3], scratch: &mut KdScratch) -> Option<(u32, f64)> {
+        self.nearest_with_tol(q, 0.0, scratch)
+    }
+
+    /// Find the closest point `(orig_idx, chord2)` to query `q` on the unit sphere, expanding
+    /// the lowest-index tie envelope by `tol_m` \[m\] (`eckit::geo::Search::search_knn_stable`
+    /// with `k = 1`). Delegates to [`SphereKdTree::nearest`] when `tol_m <= 0.0`.
+    pub fn nearest_stable(
+        &self,
+        q: [f64; 3],
+        tol_m: f64,
+        scratch: &mut KdScratch,
+    ) -> Option<(u32, f64)> {
+        self.nearest_with_tol(q, tol_m.max(0.0), scratch)
+    }
+
+    fn nearest_with_tol(
+        &self,
+        q: [f64; 3],
+        tol_m: f64,
+        scratch: &mut KdScratch,
+    ) -> Option<(u32, f64)> {
         if self.nodes.is_empty() || !q[0].is_finite() || !q[1].is_finite() || !q[2].is_finite() {
             return None;
         }
+        let tol_u = if tol_m > 0.0 {
+            tol_m / EARTH_RADIUS_M
+        } else {
+            0.0
+        };
         let stack = &mut scratch.stack;
         let ties = &mut scratch.ties;
         stack.clear();
         ties.clear();
 
-        // `ties` holds every visited point approximately equal to the running minimum. Because
-        // the ULP / absolute tolerance is monotone in the distance gap and the running minimum
-        // only decreases, a point approximately equal to the final global minimum is never
-        // dropped, so the lowest id in `ties` equals `min { id : approx_eq(d2[id], min_j d2[j]) }`
-        // regardless of traversal order or unrelated far-away points.
         let mut min_d2 = f64::INFINITY;
         let mut prune_limit = f64::INFINITY;
-
         let mut node_idx = 0_usize;
         let mut off2 = [0.0_f64; 3];
 
@@ -555,17 +644,22 @@ impl SphereKdTree {
                 let leaf_ids = &self.orig_idx[start..end];
                 for i in 0..leaf_coords.len() {
                     let d2 = dist2_xyz(q, leaf_coords[i]);
-                    let id = leaf_ids[i];
-                    if d2 < min_d2 {
-                        min_d2 = d2;
-                        prune_limit = min_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL;
-                        ties.retain(|&(_, t)| approx_eq_d2(t, d2));
-                        ties.push((id, d2));
-                    } else if approx_eq_d2(d2, min_d2) {
-                        ties.push((id, d2));
+                    if d2 <= prune_limit {
+                        let id = leaf_ids[i];
+                        if d2 < min_d2 {
+                            min_d2 = d2;
+                            prune_limit = compute_k_prune_limit(min_d2, tol_u);
+                            if tol_u == 0.0 {
+                                ties.retain(|&(_, t)| approx_eq_d2(t, d2));
+                            } else {
+                                ties.retain(|&(_, t)| t <= prune_limit);
+                            }
+                            ties.push((id, d2));
+                        } else if tol_u > 0.0 || approx_eq_d2(d2, min_d2) {
+                            ties.push((id, d2));
+                        }
                     }
                 }
-                // Pop next unpruned branch
                 if !pop_unpruned_kd_node(stack, prune_limit, &mut node_idx, &mut off2) {
                     break;
                 }
@@ -574,7 +668,119 @@ impl SphereKdTree {
             }
         }
 
-        ties.iter().copied().min_by_key(|&(id, _)| id)
+        if ties.is_empty() {
+            return None;
+        }
+        if ties.len() == 1 {
+            return Some(ties[0]);
+        }
+        if tol_u == 0.0 {
+            ties.iter()
+                .copied()
+                .filter(|&(_, d2)| approx_eq_d2(d2, min_d2))
+                .min_by_key(|&(id, _)| id)
+        } else {
+            let min_m = unit_chord2_to_chord_m(min_d2);
+            ties.iter()
+                .copied()
+                .filter(|&(_, d2)| d2 == min_d2 || unit_chord2_to_chord_m(d2) - min_m <= tol_m)
+                .min_by_key(|&(id, _)| id)
+        }
+    }
+
+    fn k_nearest_core(
+        &self,
+        q: [f64; 3],
+        k: usize,
+        tol_u: f64,
+        scratch: &mut KdScratch,
+        out: &mut Vec<(u32, f64)>,
+    ) -> (f64, f64) {
+        let k_eff = k.min(self.coords.len());
+        if out.capacity() < k_eff {
+            out.reserve(k_eff - out.capacity());
+        }
+
+        let stack = &mut scratch.stack;
+        stack.clear();
+
+        let use_sorted_buf = k_eff <= SMALL_K_SORTED_LIMIT;
+        let mut worst_d2 = f64::INFINITY;
+        let mut prune_limit = f64::INFINITY;
+        let mut outside_d2 = f64::INFINITY;
+
+        let mut node_idx = 0_usize;
+        let mut off2 = [0.0_f64; 3];
+
+        loop {
+            let node = self.nodes[node_idx];
+            if node.is_leaf() {
+                let start = node.payload as usize;
+                let end = start + node.leaf_len();
+                let leaf_coords = &self.coords[start..end];
+                let leaf_ids = &self.orig_idx[start..end];
+                if use_sorted_buf {
+                    for i in 0..leaf_coords.len() {
+                        let d2 = dist2_xyz(q, leaf_coords[i]);
+                        if d2 <= prune_limit {
+                            let id = leaf_ids[i];
+                            if out.len() < k_eff {
+                                insert_sorted_asc(out, (id, d2));
+                                if out.len() == k_eff {
+                                    worst_d2 = out[k_eff - 1].1;
+                                    prune_limit = compute_k_prune_limit(worst_d2, tol_u);
+                                }
+                            } else if d2 < worst_d2 || (d2 == worst_d2 && id < out[k_eff - 1].0) {
+                                let evicted = out[k_eff - 1].1;
+                                if evicted < outside_d2 {
+                                    outside_d2 = evicted;
+                                }
+                                replace_last_sorted_asc(out, (id, d2));
+                                worst_d2 = out[k_eff - 1].1;
+                                prune_limit = compute_k_prune_limit(worst_d2, tol_u);
+                            } else if d2 < outside_d2 {
+                                outside_d2 = d2;
+                            }
+                        }
+                    }
+                } else {
+                    for i in 0..leaf_coords.len() {
+                        let d2 = dist2_xyz(q, leaf_coords[i]);
+                        if d2 <= prune_limit {
+                            let id = leaf_ids[i];
+                            if out.len() < k_eff {
+                                heap_push_max(out, (id, d2));
+                                if out.len() == k_eff {
+                                    worst_d2 = out[0].1;
+                                    prune_limit = compute_k_prune_limit(worst_d2, tol_u);
+                                }
+                            } else if d2 < worst_d2 || (d2 == worst_d2 && id < out[0].0) {
+                                let evicted = out[0].1;
+                                if evicted < outside_d2 {
+                                    outside_d2 = evicted;
+                                }
+                                heap_replace_root_max(out, (id, d2));
+                                worst_d2 = out[0].1;
+                                prune_limit = compute_k_prune_limit(worst_d2, tol_u);
+                            } else if d2 < outside_d2 {
+                                outside_d2 = d2;
+                            }
+                        }
+                    }
+                }
+
+                if !pop_unpruned_kd_node(stack, prune_limit, &mut node_idx, &mut off2) {
+                    break;
+                }
+            } else {
+                node_idx = step_internal_kd_node(node, node_idx, q, off2, prune_limit, stack);
+            }
+        }
+
+        if !use_sorted_buf {
+            out.sort_unstable_by(cmp_hit_asc);
+        }
+        (outside_d2, prune_limit)
     }
 
     /// Find up to `k` closest points `(orig_idx, chord2)` to query `q`, writing them into `out`
@@ -604,73 +810,7 @@ impl SphereKdTree {
             }
             return;
         }
-        let k_eff = k.min(self.coords.len());
-        if out.capacity() < k_eff {
-            out.reserve(k_eff - out.capacity());
-        }
-
-        let stack = &mut scratch.stack;
-        stack.clear();
-
-        let use_sorted_buf = k_eff <= SMALL_K_SORTED_LIMIT;
-        let mut worst_d2 = f64::INFINITY;
-        let mut prune_limit = f64::INFINITY;
-
-        let mut node_idx = 0_usize;
-        let mut off2 = [0.0_f64; 3];
-
-        loop {
-            let node = self.nodes[node_idx];
-            if node.is_leaf() {
-                let start = node.payload as usize;
-                let end = start + node.leaf_len();
-                let leaf_coords = &self.coords[start..end];
-                let leaf_ids = &self.orig_idx[start..end];
-                if use_sorted_buf {
-                    for i in 0..leaf_coords.len() {
-                        let d2 = dist2_xyz(q, leaf_coords[i]);
-                        let id = leaf_ids[i];
-                        if out.len() < k_eff {
-                            insert_sorted_asc(out, (id, d2));
-                            if out.len() == k_eff {
-                                worst_d2 = out[k_eff - 1].1;
-                                prune_limit = worst_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL;
-                            }
-                        } else if d2 < worst_d2 || (d2 == worst_d2 && id < out[k_eff - 1].0) {
-                            replace_last_sorted_asc(out, (id, d2));
-                            worst_d2 = out[k_eff - 1].1;
-                            prune_limit = worst_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL;
-                        }
-                    }
-                } else {
-                    for i in 0..leaf_coords.len() {
-                        let d2 = dist2_xyz(q, leaf_coords[i]);
-                        let id = leaf_ids[i];
-                        if out.len() < k_eff {
-                            heap_push_max(out, (id, d2));
-                            if out.len() == k_eff {
-                                worst_d2 = out[0].1;
-                                prune_limit = worst_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL;
-                            }
-                        } else if d2 < worst_d2 || (d2 == worst_d2 && id < out[0].0) {
-                            heap_replace_root_max(out, (id, d2));
-                            worst_d2 = out[0].1;
-                            prune_limit = worst_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL;
-                        }
-                    }
-                }
-
-                if !pop_unpruned_kd_node(stack, prune_limit, &mut node_idx, &mut off2) {
-                    break;
-                }
-            } else {
-                node_idx = step_internal_kd_node(node, node_idx, q, off2, prune_limit, stack);
-            }
-        }
-
-        if !use_sorted_buf {
-            out.sort_unstable_by(cmp_hit_asc);
-        }
+        let _ = self.k_nearest_core(q, k, 0.0, scratch, out);
     }
 
     /// Find all points within `chord2 <= max_chord2` of query `q` (unsorted fast path for
@@ -739,6 +879,133 @@ impl SphereKdTree {
     ) {
         self.within_chord2_unsorted(q, max_chord2, scratch, out);
         out.sort_unstable_by(cmp_hit_asc);
+    }
+
+    /// Find `k` closest points with tolerance-grouped lowest-index tie-breaking
+    /// (`eckit::geo::Search::search_knn_stable`). May return more than `k` entries when the
+    /// `k`-th group extends past index `k - 1` within `tol_m`.
+    #[inline(never)]
+    pub fn k_nearest_stable(
+        &self,
+        q: [f64; 3],
+        k: usize,
+        tol_m: f64,
+        scratch: &mut KdScratch,
+        out: &mut Vec<(u32, f64)>,
+    ) {
+        out.clear();
+        if k == 0
+            || self.nodes.is_empty()
+            || !q[0].is_finite()
+            || !q[1].is_finite()
+            || !q[2].is_finite()
+        {
+            return;
+        }
+        let tol = tol_m.max(0.0);
+        let tol_u = tol / EARTH_RADIUS_M;
+        let (outside_d2, prune_limit) = self.k_nearest_core(q, k, tol_u, scratch, out);
+        if out.is_empty() {
+            return;
+        }
+        let fast_gap_d2 = tol_u * (tol_u + 4.0) * (1.0 + 1.0e-12) + TIE_ABS_TOL;
+        let any_internal_tie = out.windows(2).any(|w| {
+            if tol == 0.0 {
+                approx_eq_d2(w[1].1, w[0].1)
+            } else {
+                w[0].1 > 4.01 || (w[1].1 - w[0].1) <= fast_gap_d2
+            }
+        });
+        let possible_outside_tie = if tol == 0.0 {
+            outside_d2.is_finite() && approx_eq_d2(outside_d2, out[out.len() - 1].1)
+        } else {
+            outside_d2 <= prune_limit
+        };
+        if !any_internal_tie && !possible_outside_tie {
+            return;
+        }
+        self.finish_k_nearest_stable(q, tol, outside_d2, scratch, out);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finish_k_nearest_stable(
+        &self,
+        q: [f64; 3],
+        tol: f64,
+        outside_d2: f64,
+        scratch: &mut KdScratch,
+        out: &mut Vec<(u32, f64)>,
+    ) {
+        let (nearest_m, leader_d2) = order_as_near_chord2_with_d2(out, tol);
+        let tied_past_k = if !outside_d2.is_finite() {
+            false
+        } else if tol == 0.0 {
+            approx_eq_d2(outside_d2, leader_d2)
+        } else {
+            unit_chord2_to_chord_m(outside_d2) - nearest_m <= tol
+        };
+        if !tied_past_k {
+            return;
+        }
+        let search_r2 = chord_m_to_unit_chord2(nearest_m + 2.0 * tol)
+            .max(outside_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL);
+        self.within_chord2(q, search_r2, scratch, out);
+        out.retain(|&(_, d2)| {
+            if tol == 0.0 {
+                d2 <= leader_d2 || approx_eq_d2(d2, leader_d2)
+            } else {
+                unit_chord2_to_chord_m(d2) - nearest_m <= tol
+            }
+        });
+        order_as_near_chord2_with_d2(out, tol);
+    }
+
+    /// Find all points within `radius_m` \[m\] including tolerance-tied points at the radius
+    /// boundary, ordered by tolerance-grouped ascending `orig_idx`
+    /// (`eckit::geo::Search::search_radius_stable`).
+    #[inline(never)]
+    pub fn within_radius_stable(
+        &self,
+        q: [f64; 3],
+        radius_m: f64,
+        tol_m: f64,
+        scratch: &mut KdScratch,
+        out: &mut Vec<(u32, f64)>,
+    ) {
+        out.clear();
+        if !radius_m.is_finite()
+            || radius_m < 0.0
+            || self.nodes.is_empty()
+            || !q[0].is_finite()
+            || !q[1].is_finite()
+            || !q[2].is_finite()
+        {
+            return;
+        }
+        let tol = tol_m.max(0.0);
+        let base_r2 = chord_m_to_unit_chord2(radius_m);
+        let search_r2 = chord_m_to_unit_chord2(radius_m + 2.0 * tol)
+            .max(base_r2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL);
+        self.within_chord2(q, search_r2, scratch, out);
+        out.retain(|&(_, d2)| {
+            if tol == 0.0 {
+                d2 <= base_r2 || approx_eq_d2(d2, base_r2)
+            } else {
+                unit_chord2_to_chord_m(d2) - radius_m <= tol
+            }
+        });
+        order_as_near_chord2_with_d2(out, tol);
+    }
+}
+
+#[inline]
+fn compute_k_prune_limit(worst_d2: f64, tol_u: f64) -> f64 {
+    if tol_u == 0.0 {
+        worst_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL
+    } else {
+        let lim = worst_d2.max(0.0).sqrt() + tol_u;
+        (lim * lim) * (1.0 + 1.0e-12) + TIE_ABS_TOL
     }
 }
 
@@ -1282,6 +1549,97 @@ mod tests {
             assert!(out.is_empty());
             stree.within_chord2(bad_q, f64::INFINITY, &mut scratch, &mut out);
             assert!(out.is_empty());
+        }
+    }
+
+    #[test]
+    fn ellipsoid_xyz_and_stable_kdtree_tie_breaking() {
+        let a = 6_378_137.0_f64;
+        let b = 6_356_752.314_245_179_f64;
+        let lat = 45.0_f64.to_radians();
+        let lon = 12.0_f64.to_radians();
+        let p_sph = latlon_to_figure_xyz(lat, lon, EARTH_RADIUS_M, EARTH_RADIUS_M);
+        assert_eq!(p_sph, latlon_to_unit_xyz(lat, lon));
+        let p_ell = latlon_to_figure_xyz(lat, lon, a, b);
+        assert!((p_ell[0] - p_sph[0]).abs() > 1.0e-4);
+        assert!((p_ell[2] - p_sph[2]).abs() > 1.0e-4);
+
+        let arc_lon = |d_m: f64| 2.0 * (d_m / (2.0 * EARTH_RADIUS_M)).asin();
+        let lats = [0.0, 0.0, 0.0, 0.0];
+        let lons = [
+            arc_lon(1_000.4),
+            arc_lon(-1_000.5),
+            arc_lon(1_000.0),
+            arc_lon(2_000.0),
+        ];
+        let tree = SphereKdTree::build(&lats, &lons).unwrap();
+        let q = latlon_to_unit_xyz(0.0, 0.0);
+        let mut scratch = KdScratch::new();
+        let mut out = Vec::new();
+
+        // Within tol = 1.0 m of nearest (idx 2 at 1000.0 m), indices 0, 1, 2 tie -> lowest index 0 wins.
+        tree.k_nearest_stable(q, 1, 1.0, &mut scratch, &mut out);
+        assert_eq!(out.iter().map(|h| h.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+        tree.within_radius_stable(q, 1_000.0, 1.0, &mut scratch, &mut out);
+        assert_eq!(out.iter().map(|h| h.0).collect::<Vec<_>>(), vec![0, 1, 2]);
+
+        tree.within_radius_stable(q, 1_000.0, 0.0, &mut scratch, &mut out);
+        assert_eq!(out.iter().map(|h| h.0).collect::<Vec<_>>(), vec![2]);
+
+        // nearest_stable must match k_nearest_stable(q, 1, tol)[0] across tol == 0 and tol > 0,
+        // and single-pass k_nearest_stable must match brute-force tolerance-grouped ordering.
+        assert_eq!(tree.nearest_stable(q, 1.0, &mut scratch).unwrap().0, 0);
+        assert_eq!(tree.nearest_stable(q, 0.0, &mut scratch).unwrap().0, 2);
+
+        let mut rng_lats = Vec::new();
+        let mut rng_lons = Vec::new();
+        let mut s = 123_456_789_u64;
+        for i in 0..80_usize {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let lat_r = if i % 5 == 0 {
+                0.0
+            } else {
+                (((s >> 32) as f64) / (u32::MAX as f64) - 0.5) * 0.02
+            };
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let lon_r = if i % 7 == 0 {
+                arc_lon(500.0)
+            } else {
+                (((s >> 32) as f64) / (u32::MAX as f64) - 0.5) * 0.02
+            };
+            rng_lats.push(lat_r);
+            rng_lons.push(lon_r);
+        }
+        let rtree = SphereKdTree::build(&rng_lats, &rng_lons).unwrap();
+        let rq = latlon_to_unit_xyz(0.0001, -0.0002);
+        let mut all_hits: Vec<(u32, f64)> = rng_lats
+            .iter()
+            .zip(rng_lons.iter())
+            .enumerate()
+            .map(|(idx, (&la, &lo))| (idx as u32, dist2_xyz(rq, latlon_to_unit_xyz(la, lo))))
+            .collect();
+        all_hits.sort_unstable_by(cmp_hit_asc);
+        for tol in [0.0_f64, 500.0] {
+            let mut brute = all_hits.clone();
+            order_as_near_chord2(&mut brute, tol);
+            assert_eq!(
+                rtree.nearest_stable(rq, tol, &mut scratch).unwrap().0,
+                brute[0].0
+            );
+            for k in [1_usize, 4, 20, 40] {
+                rtree.k_nearest_stable(rq, k, tol, &mut scratch, &mut out);
+                let lim_m = unit_chord2_to_chord_m(brute[(k - 1).min(brute.len() - 1)].1) + tol;
+                let got_ids: Vec<u32> = out.iter().map(|h| h.0).collect();
+                assert!(got_ids.len() >= k);
+                assert_eq!(
+                    got_ids[..k],
+                    brute[..k].iter().map(|h| h.0).collect::<Vec<_>>()[..]
+                );
+                for &(_, d2) in &out {
+                    assert!(unit_chord2_to_chord_m(d2) <= lim_m + 1.0e-6);
+                }
+            }
         }
     }
 }

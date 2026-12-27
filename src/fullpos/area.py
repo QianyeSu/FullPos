@@ -92,11 +92,14 @@ _CONVENTION_0360 = frozenset(
 _PROJECTED_GRIB_TYPES = frozenset(
     {
         "lambert",
+        "lambert_lam",
         "mercator",
         "polar_stereographic",
         "rotated_ll",
         "lambert_azimuthal_equal_area",
         "laea",
+        "transverse_mercator",
+        "albers",
         "space_view",
     }
 )

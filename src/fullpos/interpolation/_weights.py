@@ -236,6 +236,7 @@ def _grid_geometry_hash(grid: Any) -> str:
             "sweep_axis": str(grid.sweep_axis),
             "semi_major_axis": grid.semi_major_axis,
             "semi_minor_axis": grid.semi_minor_axis,
+            "k0": float(grid.k0),
         }
         h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
     elif isinstance(grid, CubedSphereGrid):
@@ -339,6 +340,7 @@ def serialize_grid_spec(grid: Any) -> dict[str, Any]:
             "sweep_axis": str(grid.sweep_axis),
             "semi_major_axis": grid.semi_major_axis,
             "semi_minor_axis": grid.semi_minor_axis,
+            "k0": float(grid.k0),
             "name": grid.name,
         }
     if isinstance(grid, CubedSphereGrid):
@@ -425,6 +427,7 @@ def deserialize_grid_spec(spec: dict[str, Any]) -> Any:
             sweep_axis=str(spec.get("sweep_axis", "y")),
             semi_major_axis=spec.get("semi_major_axis"),
             semi_minor_axis=spec.get("semi_minor_axis"),
+            k0=float(spec.get("k0", 1.0)),
             name=spec.get("name"),
         )
     if gtype == "CubedSphereGrid":

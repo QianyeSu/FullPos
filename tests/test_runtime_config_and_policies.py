@@ -115,10 +115,11 @@ def test_public_hub_exports_for_configs_and_policies() -> None:
 
 def test_runtime_config_dataclass_fields_parsing_and_validation() -> None:
     cfg = RuntimeConfig()
-    assert len(dataclasses.fields(RuntimeConfig)) == 56
+    assert len(dataclasses.fields(RuntimeConfig)) == 57
     assert cfg.fourier_scratch_bytes == 384 * 1024 * 1024
     assert cfg.top_pressure_pa == pytest.approx(0.1)
     assert cfg.fe_epsilon == pytest.approx(1.0e-15)
+    assert cfg.weight_prune_epsilon == pytest.approx(1.0e-10)
     assert cfg.to_dict()["spectral_plan_cache_size"] == 4
     assert cfg.replace(horizontal_plan_cache_size=16).horizontal_plan_cache_size == 16
 

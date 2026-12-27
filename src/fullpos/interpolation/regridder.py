@@ -761,6 +761,7 @@ class Regridder:
             self.method == "quadratic12"
             and bool(self.method_kwargs.get("shape_preserving", False))
             and isinstance(self.source_grid, (GaussianGrid, RegularLatLonGrid))
+            and not (isinstance(self.source_grid, RegularLatLonGrid) and self.source_grid.is_irregular_ll)
             and not isinstance(self.target_grid, HealpixGrid)
             and not any(k in self.method_kwargs for k in ("src_mask", "source_mask", "target_mask"))
         ):
@@ -3865,6 +3866,7 @@ def _extract_csr_for_regridder(
     if (
         is_unstructured_method(method)
         or isinstance(src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid))
+        or (isinstance(src, RegularLatLonGrid) and src.is_irregular_ll)
     ):
         return _extract_unstructured_csr(src, tgt, method, kw)
 
@@ -3925,6 +3927,10 @@ def _extract_unstructured_csr(
             src_lsm=eff_s_lsm,
             tgt_lsm=t_lsm,
             lsm_adjustment=float(kw.get("lsm_adjustment", 0.2)),
+            cressman_fallback_nearest=bool(kw.get("cressman_fallback_nearest", True)),
+            stable_ties=bool(kw.get("stable_ties", True)),
+            distance_tolerance_m=kw.get("distance_tolerance_m"),
+            weight_prune_epsilon=kw.get("weight_prune_epsilon"),
         )
         if src_valid_idx is not None:
             ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
@@ -4008,7 +4014,7 @@ def _extract_unstructured_csr(
         return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
     # FiniteElement ("fe" / "finite_element")
-    from .unstructured import _resolve_fe_connectivity_kwargs
+    from .unstructured import _resolve_fe_connectivity_kwargs, _resolve_fe_figure_axes
 
     conn = _resolve_fe_connectivity_kwargs(
         {"grid": src, "shape": src_shape, "npoints": src_n, "valid_idx": src_valid_idx},
@@ -4030,6 +4036,9 @@ def _extract_unstructured_csr(
     eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
     eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
     eff_s_lsm = s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+    eff_a, eff_b = _resolve_fe_figure_axes(
+        src, kw.get("semi_major_axis"), kw.get("semi_minor_axis")
+    )
     rp, ci, ws, sh = _load_rs_fn("csr_extract_fe")(
         eff_s_lats,
         eff_s_lons,
@@ -4050,6 +4059,12 @@ def _extract_unstructured_csr(
         missing_mode=str(kw.get("missing_mode", "missing_if_heaviest")),
         lsm_weight_adjustment=float(kw.get("lsm_weight_adjustment", 0.0)),
         validate_mesh=bool(kw.get("validate_mesh", False)),
+        epsilon=kw.get("epsilon"),
+        max_epsilon_attempts=kw.get("max_epsilon_attempts"),
+        quad_newton_max_iters=kw.get("quad_newton_max_iters"),
+        semi_major_axis=eff_a,
+        semi_minor_axis=eff_b,
+        weight_prune_epsilon=kw.get("weight_prune_epsilon"),
     )
     if src_valid_idx is not None:
         ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)

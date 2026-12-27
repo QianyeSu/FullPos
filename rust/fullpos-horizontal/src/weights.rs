@@ -52,6 +52,57 @@ pub struct CsrWeights {
     pub weights: Vec<f64>,
 }
 
+impl CsrWeights {
+    /// Prune negligible weights below `prune_epsilon` and snap sole surviving single-entry rows
+    /// within `prune_epsilon` of `1.0` to exact `1.0` (`ecmwf/mir` `WeightMatrix::cleanup`, cache v24).
+    ///
+    /// Rows with two or more remaining non-zero entries are left un-snapped so canceling negative
+    /// weights (e.g. cubic/quadratic stencils) stay exact.
+    #[inline(never)]
+    pub fn cleanup(&mut self, prune_epsilon: f64) -> Result<()> {
+        if !prune_epsilon.is_finite() || prune_epsilon < 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "prune_epsilon must be finite and >= 0, got {prune_epsilon}"
+            )));
+        }
+        if self.row_ptr.len() != self.n_tgt + 1 {
+            return Err(FullposError::InvalidArgument(format!(
+                "invalid CSR row_ptr length {} for n_tgt={}",
+                self.row_ptr.len(),
+                self.n_tgt
+            )));
+        }
+        let mut new_row_ptr = Vec::with_capacity(self.row_ptr.len());
+        let mut new_col_idx = Vec::with_capacity(self.col_idx.len());
+        let mut new_weights = Vec::with_capacity(self.weights.len());
+        new_row_ptr.push(0_u64);
+
+        for t in 0..self.n_tgt {
+            let start = self.row_ptr[t] as usize;
+            let end = self.row_ptr[t + 1] as usize;
+            let row_start = new_col_idx.len();
+            for j in start..end {
+                let w = self.weights[j];
+                let drop = w == 0.0 || (prune_epsilon > 0.0 && w.abs() < prune_epsilon);
+                if !drop {
+                    new_col_idx.push(self.col_idx[j]);
+                    new_weights.push(w);
+                }
+            }
+            let row_len = new_col_idx.len() - row_start;
+            if row_len == 1 && (new_weights[row_start] - 1.0).abs() <= prune_epsilon {
+                new_weights[row_start] = 1.0;
+            }
+            new_row_ptr.push(new_col_idx.len() as u64);
+        }
+
+        self.row_ptr = new_row_ptr;
+        self.col_idx = new_col_idx;
+        self.weights = new_weights;
+        Ok(())
+    }
+}
+
 /// Merge duplicate column indices inside a small row buffer (preserving first-seen order)
 /// and skip exact `0.0` weights, appending into `(out_col, out_w)`.
 #[inline]
@@ -1140,8 +1191,10 @@ impl FePlan {
                 if idx[k] == EMPTY_VERTEX {
                     break;
                 }
-                col_idx.push(idx[k]);
-                weights.push(w[k]);
+                if w[k] != 0.0 {
+                    col_idx.push(idx[k]);
+                    weights.push(w[k]);
+                }
             }
             row_ptr.push(col_idx.len() as u64);
         }
@@ -3016,5 +3069,48 @@ mod tests {
             assert!(sep_out[0].is_finite());
             assert!(sep_out[1..].iter().all(|v| v.is_nan()));
         }
+    }
+
+    #[test]
+    fn csr_weights_cleanup_snaps_singleton_prunes_and_validates() {
+        let mut csr = CsrWeights {
+            n_src: 4,
+            n_tgt: 4,
+            row_ptr: vec![0, 1, 3, 5, 5],
+            col_idx: vec![0, 0, 1, 1, 2],
+            weights: vec![1.0 + 5.0e-11, 1.0 - 5.0e-11, 5.0e-11, 1.5, -0.5],
+        };
+        csr.cleanup(1.0e-10).unwrap();
+        assert_eq!(csr.row_ptr, vec![0, 1, 2, 4, 4]);
+        assert_eq!(csr.col_idx, vec![0, 0, 1, 2]);
+        assert_eq!(csr.weights[0].to_bits(), 1.0_f64.to_bits());
+        assert_eq!(csr.weights[1].to_bits(), 1.0_f64.to_bits());
+        assert_eq!(csr.weights[2], 1.5);
+        assert_eq!(csr.weights[3], -0.5);
+
+        // eps == 0.0 drops exact zeros only and never snaps non-exact singletons.
+        let mut csr_zero = CsrWeights {
+            n_src: 2,
+            n_tgt: 2,
+            row_ptr: vec![0, 2, 3],
+            col_idx: vec![0, 1, 1],
+            weights: vec![1.0e-15, 0.0, 1.0 + 1.0e-14],
+        };
+        csr_zero.cleanup(0.0).unwrap();
+        assert_eq!(csr_zero.row_ptr, vec![0, 1, 2]);
+        assert_eq!(csr_zero.col_idx, vec![0, 1]);
+        assert_eq!(csr_zero.weights[0], 1.0e-15);
+        assert_ne!(csr_zero.weights[1].to_bits(), 1.0_f64.to_bits());
+
+        assert!(csr.cleanup(-1.0e-3).is_err());
+        assert!(csr.cleanup(f64::NAN).is_err());
+        let mut bad_csr = CsrWeights {
+            n_src: 1,
+            n_tgt: 2,
+            row_ptr: vec![0, 0],
+            col_idx: vec![],
+            weights: vec![],
+        };
+        assert!(bad_csr.cleanup(1.0e-10).is_err());
     }
 }

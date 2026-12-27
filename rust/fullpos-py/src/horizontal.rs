@@ -21,7 +21,8 @@ use fullpos_horizontal::{
     apply_conservative_batch_with_mode as rs_apply_conservative_batch_with_mode,
     apply_conservative_single_with_mode as rs_apply_conservative_single_with_mode,
     apply_csr_batch as rs_apply_csr_batch, apply_csr_into_slice as rs_apply_csr_into_slice,
-    apply_knn_batch as rs_apply_knn_batch, apply_knn_single as rs_apply_knn_single,
+    apply_knn_batch_with_options as rs_apply_knn_batch_with_options,
+    apply_knn_single_with_options as rs_apply_knn_single_with_options,
     apply_mass_weighted_conservative_batch as rs_apply_mass_weighted_conservative_batch,
     apply_quadratic12_monotonic_stencil_batch as rs_apply_quadratic12_monotonic_stencil_batch,
     apply_restructure_batch as rs_apply_restructure_batch,
@@ -30,7 +31,7 @@ use fullpos_horizontal::{
     apply_voronoi_single_with_mode as rs_apply_voronoi_single_with_mode,
     apply_voronoi_stats_batch_with_mode as rs_apply_voronoi_stats_batch_with_mode,
     apply_voronoi_stats_single_with_mode as rs_apply_voronoi_stats_single_with_mode,
-    calculate_cell_longest_diagonal as rs_calculate_cell_longest_diagonal,
+    calculate_cell_longest_diagonal_with_figure as rs_calculate_cell_longest_diagonal_with_figure,
     clip_physical_field as rs_clip_physical_field,
     correct_surface_orography_with_constants as rs_correct_surface_orography_with_constants,
     diagnose_sim_ref_max as rs_diagnose_sim_ref_max,
@@ -55,14 +56,15 @@ use fullpos_horizontal::{
     modify_precipitation_field as rs_modify_precipitation_field,
     modify_precipitation_field_batch as rs_modify_precipitation_field_batch,
     rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
-    AchmtOptions, ClipFieldOptions, ConservativeGrid, CsrWeights, DistanceWeighting, FeMesh,
-    FeOptions, FePlan, FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs,
-    Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod,
-    HorizontalSurfaceConstants as RustHorizontalSurfaceConstants, InterpolationMethod, KnnPick,
-    LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode, MonotonicMode,
-    OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec, SimRefMaxOptions,
-    SimReflectivityConfig, SlopeLimiter, SourceRowGrid, SpaceViewSweep, VoronoiConfig, VoronoiStat,
-    ZeroAllocFloat, DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    validate_unrotated_lambert_south_pole, AchmtOptions, ClipFieldOptions, ConservativeGrid,
+    CsrWeights, DistanceWeighting, FeMesh, FeOptions, FePlan, FeProjectionFail, FeQuadMode,
+    Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod,
+    HorizontalSurfaceConstants as RustHorizontalSurfaceConstants, InterpolationMethod, KnnOptions,
+    KnnPick, LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode,
+    MonotonicMode, OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec,
+    SimRefMaxOptions, SimReflectivityConfig, SlopeLimiter, SourceRowGrid, SpaceViewSweep,
+    VoronoiConfig, VoronoiStat, ZeroAllocFloat, DEFAULT_CLIMATE_FILTER_DELTA_M,
+    DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 use numpy::{
     PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
@@ -1312,6 +1314,7 @@ fn horizontal_masked_regular_kernel_batch<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn build_projection_spec(
     projection: &str,
     nx: usize,
@@ -1338,12 +1341,15 @@ fn build_projection_spec(
     sweep_axis: &str,
     semi_major_axis: Option<f64>,
     semi_minor_axis: Option<f64>,
+    k0: f64,
 ) -> PyResult<ProjectionSpec> {
     let lower = projection.trim().to_ascii_lowercase().replace('-', "_");
     let eff_a = semi_major_axis.unwrap_or(earth_radius);
     let eff_b = semi_minor_axis.unwrap_or(eff_a);
     match lower.as_str() {
-        "lambert" | "lambert_conformal" | "lcc" => {
+        "lambert" | "lambert_conformal" | "lcc" | "lambert_lam" => {
+            validate_unrotated_lambert_south_pole(south_pole_lat, south_pole_lon)
+                .map_err(error_to_py)?;
             let l1 = lat1.unwrap_or(lat0);
             let l2 = lat2.unwrap_or(l1);
             Ok(ProjectionSpec::LambertConformal {
@@ -1434,8 +1440,39 @@ fn build_projection_spec(
                 semi_minor_axis: eff_b,
             })
         }
+        "transverse_mercator" | "tmerc" => Ok(ProjectionSpec::TransverseMercator {
+            lat0_deg: lat0,
+            lon0_deg: lon0,
+            k0,
+            nx,
+            ny,
+            dx,
+            dy,
+            x0,
+            y0,
+            semi_major_axis: eff_a,
+            semi_minor_axis: eff_b,
+        }),
+        "albers" | "aea" | "albers_equal_area" => {
+            let l1 = lat1.unwrap_or(lat0);
+            let l2 = lat2.unwrap_or(l1);
+            Ok(ProjectionSpec::Albers {
+                lat1_deg: l1,
+                lat2_deg: l2,
+                lat0_deg: lat0,
+                lon0_deg: lon0,
+                nx,
+                ny,
+                dx,
+                dy,
+                x0,
+                y0,
+                semi_major_axis: eff_a,
+                semi_minor_axis: eff_b,
+            })
+        }
         _ => Err(PyValueError::new_err(format!(
-            "unsupported projection '{projection}' (expected 'lambert_conformal', 'mercator', 'polar_stereographic', 'rotated_latlon', 'laea', or 'space_view')"
+            "unsupported projection '{projection}' (expected 'lambert_conformal', 'lambert_lam', 'mercator', 'polar_stereographic', 'rotated_latlon', 'laea', 'space_view', 'transverse_mercator', or 'albers')"
         ))),
     }
 }
@@ -2514,7 +2551,8 @@ macro_rules! define_projected_grid_pyfn {
             altitude=35_785_831.0,
             sweep_axis="y",
             semi_major_axis=None,
-            semi_minor_axis=None
+            semi_minor_axis=None,
+            k0=1.0
         ))]
         #[allow(clippy::too_many_arguments, clippy::type_complexity)]
         fn $fn_name<$lt>(
@@ -2543,6 +2581,7 @@ macro_rules! define_projected_grid_pyfn {
             sweep_axis: &str,
             semi_major_axis: Option<f64>,
             semi_minor_axis: Option<f64>,
+            k0: f64,
         ) -> PyResult<$ret> {
             let $spec = build_projection_spec(
                 projection,
@@ -2570,6 +2609,7 @@ macro_rules! define_projected_grid_pyfn {
                 sweep_axis,
                 semi_major_axis,
                 semi_minor_axis,
+                k0,
             )?;
             $body
         }
@@ -3598,8 +3638,20 @@ fn parse_knn_pick(pick: &str, k: usize, radius_m: Option<f64>) -> PyResult<KnnPi
         "nearest_lowest_index" | "nearest_neighbour_with_lowest_index" | "nearest" => {
             Ok(KnnPick::NearestLowestIndex)
         }
+        "sample" => {
+            let r = radius_m.ok_or_else(|| {
+                PyValueError::new_err("pick='sample' requires `radius_m` (meters)")
+            })?;
+            Ok(KnnPick::Sample { radius_m: r, k })
+        }
+        "sorted_sample" => {
+            let r = radius_m.ok_or_else(|| {
+                PyValueError::new_err("pick='sorted_sample' requires `radius_m` (meters)")
+            })?;
+            Ok(KnnPick::SortedSample { radius_m: r, k })
+        }
         other => Err(PyValueError::new_err(format!(
-            "unknown KNN pick mode {other:?}; expected 'n_closest', 'distance', 'distance_and_n_closest', 'distance_or_n_closest', 'n_closest_or_nearest', or 'nearest_lowest_index'"
+            "unknown KNN pick mode {other:?}; expected 'n_closest', 'distance', 'distance_and_n_closest', 'distance_or_n_closest', 'n_closest_or_nearest', 'nearest_lowest_index', 'sample', or 'sorted_sample'"
         ))),
     }
 }
@@ -3610,6 +3662,7 @@ fn parse_distance_weighting(
     sigma_m: Option<f64>,
     radius_m: Option<f64>,
     delta_m: Option<f64>,
+    cressman_fallback_nearest: bool,
 ) -> PyResult<DistanceWeighting> {
     let key = weighting.trim().to_ascii_lowercase().replace('-', "_");
     match key.as_str() {
@@ -3638,6 +3691,7 @@ fn parse_distance_weighting(
             Ok(DistanceWeighting::Cressman {
                 radius_m: r,
                 power: power.unwrap_or(1.0),
+                fallback_nearest: cressman_fallback_nearest,
             })
         }
         "climate_filter" => {
@@ -3774,6 +3828,7 @@ fn knn_interpolate_typed<'py, T: FfiFloat>(
     src_lsm: Option<&[bool]>,
     tgt_lsm: Option<&[bool]>,
     lsm_adjustment: f64,
+    options: KnnOptions,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: MissingValueMode,
 ) -> PyResult<Bound<'py, PyAny>> {
@@ -3799,7 +3854,7 @@ fn knn_interpolate_typed<'py, T: FfiFloat>(
             _ => None,
         };
         match nfields_opt {
-            None => rs_apply_knn_single(
+            None => rs_apply_knn_single_with_options(
                 val_s,
                 src_lats,
                 src_lons,
@@ -3810,8 +3865,9 @@ fn knn_interpolate_typed<'py, T: FfiFloat>(
                 lsm_cfg.as_ref(),
                 mask_s,
                 missing_mode,
+                options,
             ),
-            Some(nf) => rs_apply_knn_batch(
+            Some(nf) => rs_apply_knn_batch_with_options(
                 val_s,
                 nf,
                 src_lats,
@@ -3823,6 +3879,7 @@ fn knn_interpolate_typed<'py, T: FfiFloat>(
                 lsm_cfg.as_ref(),
                 mask_s,
                 missing_mode,
+                options,
             ),
         }
     })
@@ -3858,7 +3915,11 @@ fn knn_interpolate_typed<'py, T: FfiFloat>(
     tgt_lsm=None,
     lsm_adjustment=DEFAULT_LSM_WEIGHT_ADJUSTMENT,
     src_mask=None,
-    missing_mode="missing_if_heaviest"
+    missing_mode="missing_if_heaviest",
+    cressman_fallback_nearest=true,
+    stable_ties=true,
+    distance_tolerance_m=None,
+    weight_prune_epsilon=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn knn_interpolate_batch<'py>(
@@ -3881,6 +3942,10 @@ fn knn_interpolate_batch<'py>(
     lsm_adjustment: f64,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: &str,
+    cressman_fallback_nearest: bool,
+    stable_ties: bool,
+    distance_tolerance_m: Option<f64>,
+    weight_prune_epsilon: Option<f64>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
         py,
@@ -3900,7 +3965,13 @@ fn knn_interpolate_batch<'py>(
         sigma_m,
         weight_radius_m.or(radius_m),
         delta_m,
+        cressman_fallback_nearest,
     )?;
+    let options = KnnOptions {
+        distance_tolerance_m,
+        stable_ties,
+        weight_prune_epsilon,
+    };
     let miss_enum = parse_missing_value_mode(missing_mode)?;
     let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
 
@@ -3919,6 +3990,7 @@ fn knn_interpolate_batch<'py>(
             s_lsm_b.as_ref().map(BufBoolMask::as_slice),
             t_lsm_b.as_ref().map(BufBoolMask::as_slice),
             lsm_adjustment,
+            options,
             src_mask,
             miss_enum,
         )
@@ -5156,6 +5228,17 @@ fn build_fe_mesh_from_ref(
     }
 }
 
+#[inline]
+fn opt_f64_bits(v: Option<f64>) -> Option<u64> {
+    v.map(|x| {
+        if x == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            x.to_bits()
+        }
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PyFeKey {
     digest: [u64; 4],
@@ -5167,6 +5250,9 @@ struct PyFeKey {
     projection_fail: FeProjectionFail,
     lsm_weight_adjustment_bits: u64,
     validate_mesh: bool,
+    semi_major_axis_bits: Option<u64>,
+    semi_minor_axis_bits: Option<u64>,
+    weight_prune_epsilon_bits: u64,
     epsilon_bits: u64,
     max_epsilon_attempts: usize,
     quad_newton_max_iters: usize,
@@ -5231,6 +5317,14 @@ fn compute_py_fe_key(
     } else {
         options.lsm_weight_adjustment.to_bits()
     };
+    let resolved_prune = options
+        .weight_prune_epsilon
+        .unwrap_or_else(fullpos_core::runtime_config::weight_prune_epsilon);
+    let weight_prune_epsilon_bits = if resolved_prune == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        resolved_prune.to_bits()
+    };
     PyFeKey {
         digest: h.finish(),
         n_src: src_lats.len(),
@@ -5241,6 +5335,9 @@ fn compute_py_fe_key(
         projection_fail: options.projection_fail,
         lsm_weight_adjustment_bits: lsm_adj_bits,
         validate_mesh: options.validate_mesh,
+        semi_major_axis_bits: opt_f64_bits(options.semi_major_axis),
+        semi_minor_axis_bits: opt_f64_bits(options.semi_minor_axis),
+        weight_prune_epsilon_bits,
         epsilon_bits: epsilon.to_bits(),
         max_epsilon_attempts,
         quad_newton_max_iters,
@@ -5358,6 +5455,9 @@ fn prepare_fe_inputs<'py>(
     epsilon: Option<&Bound<'py, PyAny>>,
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
     quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
+    weight_prune_epsilon: Option<f64>,
 ) -> PyResult<FePrepared<'py>> {
     let (eps, max_attempts, quad_iters) =
         resolve_fe_tolerances(epsilon, max_epsilon_attempts, quad_newton_max_iters)?;
@@ -5389,6 +5489,9 @@ fn prepare_fe_inputs<'py>(
         missing_mode: parse_missing_value_mode(missing_mode)?,
         lsm_weight_adjustment,
         validate_mesh,
+        semi_major_axis,
+        semi_minor_axis,
+        weight_prune_epsilon,
     };
     Ok(FePrepared {
         s_lats,
@@ -5505,7 +5608,10 @@ fn fe_interpolate_typed<'py, T: FfiFloat>(
     validate_mesh=false,
     epsilon=None,
     max_epsilon_attempts=None,
-    quad_newton_max_iters=None
+    quad_newton_max_iters=None,
+    semi_major_axis=None,
+    semi_minor_axis=None,
+    weight_prune_epsilon=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn fe_interpolate_batch<'py>(
@@ -5534,6 +5640,9 @@ fn fe_interpolate_batch<'py>(
     epsilon: Option<&Bound<'py, PyAny>>,
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
     quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
+    weight_prune_epsilon: Option<f64>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let prep = prepare_fe_inputs(
         py,
@@ -5559,6 +5668,9 @@ fn fe_interpolate_batch<'py>(
         epsilon,
         max_epsilon_attempts,
         quad_newton_max_iters,
+        semi_major_axis,
+        semi_minor_axis,
+        weight_prune_epsilon,
     )?;
 
     dispatch_f32_f64!(
@@ -5596,7 +5708,9 @@ fn fe_interpolate_batch<'py>(
     ny=None,
     nx=None,
     periodic_x=false,
-    tripolar_north=false
+    tripolar_north=false,
+    semi_major_axis=None,
+    semi_minor_axis=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn fe_longest_diagonal<'py>(
@@ -5611,6 +5725,8 @@ fn fe_longest_diagonal<'py>(
     nx: Option<usize>,
     periodic_x: bool,
     tripolar_north: bool,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
 ) -> PyResult<f64> {
     let s_lats_b = borrow_1d::<f64>(py, src_lats_rad, "array", "float64")?;
     let s_lons_b = borrow_1d::<f64>(py, src_lons_rad, "array", "float64")?;
@@ -5635,7 +5751,7 @@ fn fe_longest_diagonal<'py>(
     let s_lons = s_lons_b.as_slice();
     detach_scoped(py, || {
         let mesh = build_fe_mesh_from_ref(s_lats, s_lons, mesh_spec)?;
-        rs_calculate_cell_longest_diagonal(&mesh)
+        rs_calculate_cell_longest_diagonal_with_figure(&mesh, semi_major_axis, semi_minor_axis)
     })
     .map_err(error_to_py)
 }
@@ -6140,7 +6256,11 @@ fn csr_extract_healpix_to_healpix<'py>(
     delta_m=None,
     src_lsm=None,
     tgt_lsm=None,
-    lsm_adjustment=DEFAULT_LSM_WEIGHT_ADJUSTMENT
+    lsm_adjustment=DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    cressman_fallback_nearest=true,
+    stable_ties=true,
+    distance_tolerance_m=None,
+    weight_prune_epsilon=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn csr_extract_knn<'py>(
@@ -6160,6 +6280,10 @@ fn csr_extract_knn<'py>(
     src_lsm: Option<&Bound<'py, PyAny>>,
     tgt_lsm: Option<&Bound<'py, PyAny>>,
     lsm_adjustment: f64,
+    cressman_fallback_nearest: bool,
+    stable_ties: bool,
+    distance_tolerance_m: Option<f64>,
+    weight_prune_epsilon: Option<f64>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let (s_lats_b, s_lons_b, t_lats_b, t_lons_b) = borrow_src_tgt_coords(
         py,
@@ -6178,7 +6302,13 @@ fn csr_extract_knn<'py>(
         sigma_m,
         weight_radius_m.or(radius_m),
         delta_m,
+        cressman_fallback_nearest,
     )?;
+    let options = KnnOptions {
+        distance_tolerance_m,
+        stable_ties,
+        weight_prune_epsilon,
+    };
     let (s_lsm_b, t_lsm_b) = borrow_optional_lsm_pair(py, src_lsm, tgt_lsm, n_src, n_tgt)?;
     let lsm_cfg = match (s_lsm_b.as_ref(), t_lsm_b.as_ref()) {
         (Some(sl), Some(tl)) => Some(LsmWeightConfig {
@@ -6193,7 +6323,7 @@ fn csr_extract_knn<'py>(
     let t_lats = t_lats_b.as_slice();
     let t_lons = t_lons_b.as_slice();
     let csr = detach_scoped(py, || {
-        let plan = global_knn_cache().get_or_build(
+        let plan = global_knn_cache().get_or_build_with_options(
             s_lats,
             s_lons,
             t_lats,
@@ -6201,6 +6331,7 @@ fn csr_extract_knn<'py>(
             pick_enum,
             weight_enum,
             lsm_cfg.as_ref(),
+            options,
         )?;
         plan.to_csr()
     })
@@ -6333,7 +6464,10 @@ fn csr_extract_voronoi<'py>(
     validate_mesh=false,
     epsilon=None,
     max_epsilon_attempts=None,
-    quad_newton_max_iters=None
+    quad_newton_max_iters=None,
+    semi_major_axis=None,
+    semi_minor_axis=None,
+    weight_prune_epsilon=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn csr_extract_fe<'py>(
@@ -6360,6 +6494,9 @@ fn csr_extract_fe<'py>(
     epsilon: Option<&Bound<'py, PyAny>>,
     max_epsilon_attempts: Option<&Bound<'py, PyAny>>,
     quad_newton_max_iters: Option<&Bound<'py, PyAny>>,
+    semi_major_axis: Option<f64>,
+    semi_minor_axis: Option<f64>,
+    weight_prune_epsilon: Option<f64>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let prep = prepare_fe_inputs(
         py,
@@ -6385,6 +6522,9 @@ fn csr_extract_fe<'py>(
         epsilon,
         max_epsilon_attempts,
         quad_newton_max_iters,
+        semi_major_axis,
+        semi_minor_axis,
+        weight_prune_epsilon,
     )?;
     let s_lats = prep.s_lats.as_slice();
     let s_lons = prep.s_lons.as_slice();
