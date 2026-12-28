@@ -209,9 +209,24 @@ def test_column_integral_and_budget_streaming_parity(chunk_levels: int) -> None:
     got_m = b.finalize()
     got_fin = b.finalize_budget(du, dv)
     got_fin_fn = fp.finalize_budget(got_m, du, dv)
-    for k in ("m_dry", "m_q", "m_lq", "m_h"):
+    for k in ("m_dry", "m_q", "m_lq", "m_h", "m_h_storage"):
         np.testing.assert_allclose(got_m[k], ref_m[k], rtol=1e-12, atol=1e-3, err_msg=k)
-    for k in ("f_dry_u", "f_dry_v", "f_q_u", "f_q_v", "f_lq_u", "f_lq_v", "f_h_u", "f_h_v", "m_k", "f_ku", "f_kv", "f_total_u", "f_total_v"):
+    for k in (
+        "f_dry_u",
+        "f_dry_v",
+        "f_q_u",
+        "f_q_v",
+        "f_lq_u",
+        "f_lq_v",
+        "f_h_u",
+        "f_h_v",
+        "m_k",
+        "f_ku",
+        "f_kv",
+        "f_total_u",
+        "f_total_v",
+        "m_total_storage",
+    ):
         np.testing.assert_allclose(got_fin[k], ref_fin[k], rtol=1e-12, atol=1e-2, err_msg=k)
         np.testing.assert_allclose(got_fin_fn[k], ref_fin[k], rtol=1e-12, atol=1e-2, err_msg=k)
 
@@ -797,7 +812,7 @@ def _analytical_budget_reference(
     dv: np.ndarray | None = None,
     has_zero_top: bool = True,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray] | None]:
-    """Closed-form NumPy analytical reference for all 17 moments and finalized budgets."""
+    """Closed-form NumPy analytical reference for all 18 moments and finalized budgets."""
     tc = constants if constants is not None else fp.ThermodynamicConstants()
     u64 = np.asarray(u, dtype=np.float64)
     v64 = np.asarray(v, dtype=np.float64)
@@ -831,17 +846,21 @@ def _analytical_budget_reference(
     if norm == "coupled":
         lv_t = tc.lv + (tc.cp_vapor - tc.c_liquid) * (t64 - tc.t_ref)
         cp_eff = dry * tc.cp_dry + q64 * tc.c_liquid
+        r_storage = dry * tc.rd
     elif norm == "atmospheric":
         lv_t = tc.lv + (tc.cp_vapor - tc.c_liquid) * (t64 - tc.t_ref)
         cp_eff = dry * tc.cp_dry
+        r_storage = dry * tc.rd
     elif norm == "classic":
         lv_t = np.full_like(t64, tc.lv)
         cp_eff = np.full_like(t64, tc.cp_dry)
+        r_storage = np.full_like(t64, tc.rd)
     else:
         raise ValueError(f"Unknown formulation {formulation!r}")
 
     lq = lv_t * q64
     h = cp_eff * dt_h + phi64
+    h_storage = h - r_storage * t64
     ke = 0.5 * (u64 * u64 + v64 * v64)
     inv_g = 1.0 / tc.g
 
@@ -850,6 +869,7 @@ def _analytical_budget_reference(
         "m_q": np.sum(q64 * dp, axis=1) * inv_g,
         "m_lq": np.sum(lq * dp, axis=1) * inv_g,
         "m_h": np.sum(h * dp, axis=1) * inv_g,
+        "m_h_storage": np.sum(h_storage * dp, axis=1) * inv_g,
         "f_dry_u": np.sum(dry * u64 * dp, axis=1) * inv_g,
         "f_dry_v": np.sum(dry * v64 * dp, axis=1) * inv_g,
         "f_q_u": np.sum(q64 * u64 * dp, axis=1) * inv_g,
@@ -878,6 +898,7 @@ def _analytical_budget_reference(
     flqv = np.sum(lq * va * dp, axis=1) * inv_g
     fku = np.sum(kea * ua * dp, axis=1) * inv_g
     fkv = np.sum(kea * va * dp, axis=1) * inv_g
+    m_k = np.sum(kea * dp, axis=1) * inv_g
     finalized = {
         "f_dry_u": np.sum(dry * ua * dp, axis=1) * inv_g,
         "f_dry_v": np.sum(dry * va * dp, axis=1) * inv_g,
@@ -887,11 +908,12 @@ def _analytical_budget_reference(
         "f_lq_v": flqv,
         "f_h_u": fhu,
         "f_h_v": fhv,
-        "m_k": np.sum(kea * dp, axis=1) * inv_g,
+        "m_k": m_k,
         "f_ku": fku,
         "f_kv": fkv,
         "f_total_u": fhu + flqu + fku,
         "f_total_v": fhv + flqv + fkv,
+        "m_total_storage": moments["m_h_storage"] + moments["m_lq"] + m_k,
     }
     return moments, finalized
 
@@ -1567,3 +1589,214 @@ def test_tropopause_streaming_parity_all_modes_and_inversion() -> None:
             break
     out = acc.finalize(consume=True)
     assert "geopotential" in out and out["geopotential"].shape == (ncol,)
+
+
+def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
+    d = _synthetic_atmosphere(ncol=8, nlev=20)
+    ak, bk, ps, orog = d["ak"], d["bk"], d["ps"], d["orog"]
+    t, q, u, v, p_half = d["t"], d["q"], d["u"], d["v"], d["p_half"]
+    nlev = ak.size - 1
+    du = 0.25 - 0.05 * np.arange(8, dtype=np.float64)
+    dv = -0.15 + 0.03 * np.arange(8, dtype=np.float64)
+    tc = fp.ThermodynamicConstants(
+        rd=287.058,
+        rv=461.5,
+        retv=461.5 / 287.058 - 1.0,
+        g=9.80665,
+        cp_dry=1004.7,
+        cp_vapor=1846.1,
+        c_liquid=4218.0,
+        lv=2_500_800.0,
+        t_ref=273.15,
+    )
+    t_ref_h = 273.15
+    dp = p_half[:, 1:] - p_half[:, :-1]
+    w = dp / tc.g
+
+    for form in ("coupled", "atmospheric", "classic"):
+        if form == "coupled":
+            cp_eff = (1.0 - q) * tc.cp_dry + q * tc.c_liquid
+            rd_eff = (1.0 - q) * tc.rd
+        elif form == "atmospheric":
+            cp_eff = (1.0 - q) * tc.cp_dry
+            rd_eff = (1.0 - q) * tc.rd
+        else:
+            cp_eff = np.full_like(q, tc.cp_dry)
+            rd_eff = np.full_like(q, tc.rd)
+
+        # Reconstruct exact hydrostatic full-level geopotential from surface phis
+        r_moist = tc.rd + (tc.rv - tc.rd) * q
+        phi_half = orog.copy()
+        phi_full = np.empty_like(t)
+        for k in range(nlev - 1, -1, -1):
+            p0 = p_half[:, k]
+            p1 = p_half[:, k + 1]
+            dp_k = p1 - p0
+            if k == 0:
+                alpha_k = np.full_like(p1, np.log(2.0))
+                ln_r = alpha_k
+            else:
+                ln_r = np.log(p1 / p0)
+                alpha_k = 1.0 - (p0 / dp_k) * ln_r
+            rt_k = r_moist[:, k] * t[:, k]
+            phi_full[:, k] = phi_half + alpha_k * rt_k
+            phi_half = phi_half + ln_r * rt_k
+
+        expected_h_storage = np.sum(w * (cp_eff * (t - t_ref_h) + phi_full - rd_eff * t), axis=1)
+        expected_rd_t = np.sum(w * rd_eff * t, axis=1)
+
+        acc_h = fp.StreamingBudgetAccumulator.hybrid(
+            ak,
+            bk,
+            ps,
+            phis=orog,
+            constants=tc,
+            enthalpy_reference_temp=t_ref_h,
+            formulation=form,
+        )
+        acc_p = fp.StreamingBudgetAccumulator.pressure(
+            8,
+            nlev,
+            reversed=False,
+            phis=orog,
+            constants=tc,
+            enthalpy_reference_temp=t_ref_h,
+            formulation=form,
+        )
+        for ks, ke in _bottom_up_ranges(nlev, 5):
+            acc_h.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
+            acc_p.update(
+                ks,
+                ke,
+                u[:, ks:ke],
+                v[:, ks:ke],
+                q[:, ks:ke],
+                t[:, ks:ke],
+                p_half=p_half[:, ks : ke + 1],
+            )
+
+        mom_h = acc_h.finalize(consume=False)
+        mom_p = acc_p.finalize(consume=False)
+        np.testing.assert_allclose(mom_h["m_h_storage"], expected_h_storage, rtol=1e-12, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(mom_p["m_h_storage"], expected_h_storage, rtol=1e-12, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(mom_h["m_h"] - mom_h["m_h_storage"], expected_rd_t, rtol=1e-12, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(mom_p["m_h"] - mom_p["m_h_storage"], expected_rd_t, rtol=1e-12, atol=1e-9, err_msg=form)
+        assert np.all(mom_h["m_h_storage"] < mom_h["m_h"])
+
+        fin_h = acc_h.finalize_budget(du, dv, consume=True)
+        fin_fn = fp.finalize_budget(mom_h, du, dv)
+        expected_total = expected_h_storage + mom_h["m_lq"] + fin_h["m_k"]
+        np.testing.assert_allclose(fin_h["m_total_storage"], expected_total, rtol=1e-14, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(fin_fn["m_total_storage"], expected_total, rtol=1e-14, atol=1e-9, err_msg=form)
+
+        # Two-T_ref invariance: shifting T_0 shifts m_h_storage and m_h identically
+        acc_t0 = fp.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=0.0, formulation=form
+        )
+        for ks, ke in _bottom_up_ranges(nlev, 5):
+            acc_t0.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
+        mom_t0 = acc_t0.finalize()
+        np.testing.assert_allclose(
+            mom_h["m_h_storage"] - mom_t0["m_h_storage"],
+            mom_h["m_h"] - mom_t0["m_h"],
+            rtol=1e-12,
+            atol=1e-6,
+            err_msg=form,
+        )
+
+        # Shifting phis shifts m_h_storage by delta_phis * (m_dry + m_q)
+        acc_zero = fp.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps, phis=None, constants=tc, enthalpy_reference_temp=t_ref_h, formulation=form
+        )
+        for ks, ke in _bottom_up_ranges(nlev, 5):
+            acc_zero.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
+        mom_zero = acc_zero.finalize()
+        np.testing.assert_allclose(
+            mom_h["m_h_storage"] - mom_zero["m_h_storage"],
+            orog * (mom_zero["m_dry"] + mom_zero["m_q"]),
+            rtol=1e-12,
+            atol=1e-9,
+        )
+
+    # Scaling g=1.0 scales m_h_storage and m_total_storage by tc.g
+    tc_g1 = fp.ThermodynamicConstants(
+        rd=tc.rd,
+        rv=tc.rv,
+        retv=tc.retv,
+        g=1.0,
+        cp_dry=tc.cp_dry,
+        cp_vapor=tc.cp_vapor,
+        c_liquid=tc.c_liquid,
+        lv=tc.lv,
+        t_ref=tc.t_ref,
+    )
+    acc_g1 = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, phis=orog, constants=tc_g1, enthalpy_reference_temp=t_ref_h,
+        formulation="classic",
+    )
+    for ks, ke in _bottom_up_ranges(nlev, 5):
+        acc_g1.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
+    mom_g1 = acc_g1.finalize(consume=False)
+    fin_g1 = acc_g1.finalize_budget(du, dv, consume=True)
+    np.testing.assert_allclose(mom_g1["m_h_storage"], mom_h["m_h_storage"] * tc.g, rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(fin_g1["m_total_storage"], fin_h["m_total_storage"] * tc.g, rtol=1e-12, atol=1e-6)
+
+    # reversed=True matches reversed=False on m_h_storage and m_total_storage
+    acc_rev = fp.StreamingBudgetAccumulator.pressure(
+        8, nlev, reversed=True, phis=orog, constants=tc, enthalpy_reference_temp=t_ref_h,
+        formulation="classic",
+    )
+    u_rev = np.ascontiguousarray(u[:, ::-1])
+    v_rev = np.ascontiguousarray(v[:, ::-1])
+    q_rev = np.ascontiguousarray(q[:, ::-1])
+    t_rev = np.ascontiguousarray(t[:, ::-1])
+    ph_rev = np.ascontiguousarray(p_half[:, ::-1])
+    for ks in range(0, nlev, 5):
+        ke = min(nlev, ks + 5)
+        acc_rev.update(ks, ke, u_rev[:, ks:ke], v_rev[:, ks:ke], q_rev[:, ks:ke], t_rev[:, ks:ke], p_half=ph_rev[:, ks : ke + 1])
+    mom_rev = acc_rev.finalize(consume=False)
+    fin_rev = acc_rev.finalize_budget(du, dv, consume=True)
+    np.testing.assert_allclose(mom_rev["m_h_storage"], mom_p["m_h_storage"], rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(fin_rev["m_total_storage"], fin_h["m_total_storage"], rtol=1e-12, atol=1e-6)
+
+    # skipna=False propagates NaN into m_h_storage and m_total_storage for affected column only;
+    # skipna=True skips the single NaN layer and yields finite outputs.
+    t_nan = t.copy()
+    t_nan[2, 3] = np.nan
+    acc_nan = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=t_ref_h,
+        formulation="classic", skipna=False,
+    )
+    acc_skip = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=t_ref_h,
+        formulation="classic", skipna=True,
+    )
+    for ks, ke in _bottom_up_ranges(nlev, 5):
+        acc_nan.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t_nan[:, ks:ke])
+        acc_skip.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t_nan[:, ks:ke])
+    mom_nan = acc_nan.finalize(consume=False)
+    fin_nan = acc_nan.finalize_budget(du, dv, consume=True)
+    assert np.isnan(mom_nan["m_h_storage"][2])
+    assert np.isnan(fin_nan["m_total_storage"][2])
+    assert np.all(np.isfinite(np.delete(mom_nan["m_h_storage"], 2)))
+    assert np.all(np.isfinite(np.delete(fin_nan["m_total_storage"], 2)))
+    mom_skip = acc_skip.finalize(consume=False)
+    fin_skip = acc_skip.finalize_budget(du, dv, consume=True)
+    assert np.all(np.isfinite(mom_skip["m_h_storage"]))
+    assert np.all(np.isfinite(fin_skip["m_total_storage"]))
+
+    # Legacy 17-moment dicts omit m_h_storage and remain supported without m_total_storage
+    legacy_moments = {k: v for k, v in mom_h.items() if k != "m_h_storage"}
+    legacy_fin = fp.finalize_budget(legacy_moments, du, dv)
+    assert "m_total_storage" not in legacy_fin
+    assert set(legacy_fin) == {
+        "f_dry_u", "f_dry_v", "f_q_u", "f_q_v", "f_lq_u", "f_lq_v",
+        "f_h_u", "f_h_v", "m_k", "f_ku", "f_kv", "f_total_u", "f_total_v",
+    }
+
+    # Empty grid retains m_h_storage and m_total_storage keys with shape (0,)
+    empty_acc = fp.StreamingBudgetAccumulator.pressure(0, nlev)
+    empty_mom = empty_acc.finalize()
+    assert empty_mom["m_h_storage"].shape == (0,)
+    empty_fin = empty_acc.finalize_budget(np.zeros(0), np.zeros(0))
+    assert empty_fin["m_total_storage"].shape == (0,)

@@ -502,6 +502,13 @@ fn test_column_integral_and_budget_parity_all_chunks() {
         assert_close_slice(&mom.m_lq, &ref_mom.m_lq, 1e-12, 1e-3, "budget m_lq");
         assert_close_slice(&mom.m_h, &ref_mom.m_h, 1e-12, 1e-3, "budget m_h");
         assert_close_slice(
+            &mom.m_h_storage,
+            &ref_mom.m_h_storage,
+            1e-12,
+            1e-3,
+            "budget m_h_storage",
+        );
+        assert_close_slice(
             &fin.f_dry_u,
             &ref_fin.f_dry_u,
             1e-12,
@@ -513,6 +520,15 @@ fn test_column_integral_and_budget_parity_all_chunks() {
         assert_close_slice(&fin.m_k, &ref_fin.m_k, 1e-12, 1e-4, "budget m_k");
         assert_close_slice(&fin.f_ku, &ref_fin.f_ku, 1e-12, 1e-3, "budget f_ku");
         assert_close_slice(&fin.f_kv, &ref_fin.f_kv, 1e-12, 1e-3, "budget f_kv");
+        assert_close_slice(
+            &fin.m_total_storage,
+            &(0..ncol)
+                .map(|j| mom.m_h_storage[j] + mom.m_lq[j] + fin.m_k[j])
+                .collect::<Vec<_>>(),
+            1e-14,
+            1e-10,
+            "budget m_total_storage",
+        );
 
         b.reset();
         assert!(!b.is_complete());
@@ -604,6 +620,13 @@ fn test_column_integral_and_budget_parity_all_chunks() {
         1e-12,
         1e-6,
         "merge explicit phi",
+    );
+    assert_close_slice(
+        &b_split1.finalize().unwrap().m_h_storage,
+        &b_full.finalize().unwrap().m_h_storage,
+        1e-12,
+        1e-6,
+        "merge explicit phi storage",
     );
 }
 
@@ -1539,14 +1562,19 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
 
         // Closed-form analytical column integrals for all 3 formulations.
         let mut ref_m_h_coupled = vec![0.0_f64; ncol];
+        let mut ref_m_hs_coupled = vec![0.0_f64; ncol];
         let mut ref_f_hu_coupled = vec![0.0_f64; ncol];
         let mut ref_f_hv_coupled = vec![0.0_f64; ncol];
         let mut ref_m_h_atmo = vec![0.0_f64; ncol];
+        let mut ref_m_hs_atmo = vec![0.0_f64; ncol];
         let mut ref_f_hu_atmo = vec![0.0_f64; ncol];
         let mut ref_f_hv_atmo = vec![0.0_f64; ncol];
         let mut ref_m_h_classic = vec![0.0_f64; ncol];
+        let mut ref_m_hs_classic = vec![0.0_f64; ncol];
         let mut ref_f_hu_classic = vec![0.0_f64; ncol];
         let mut ref_f_hv_classic = vec![0.0_f64; ncol];
+        let mut ref_phi_diff_storage = vec![0.0_f64; ncol];
+        let mut ref_phi_diff_classic = vec![0.0_f64; ncol];
         let mut ref_m_lq_folh = vec![0.0_f64; ncol];
         let mut ref_f_lqu_folh = vec![0.0_f64; ncol];
         let mut ref_f_lqv_folh = vec![0.0_f64; ncol];
@@ -1590,6 +1618,9 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
                     let h_c = (dry * custom_tc.cp_dry + q0 * custom_tc.c_liquid) * dt + phi_k;
                     let h_a = (dry * custom_tc.cp_dry) * dt + phi_k;
                     let h_k = custom_tc.cp_dry * dt + phi_k;
+                    let hs_c = h_c - dry * custom_tc.rd * t0;
+                    let hs_a = h_a - dry * custom_tc.rd * t0;
+                    let hs_k = h_k - custom_tc.rd * t0;
                     let dh = q0 * custom_tc.c_liquid * dt;
 
                     let lv_t = folh_with_constants(t0, 0.0, &custom_tc).unwrap();
@@ -1599,14 +1630,19 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
                     let inv_g = 1.0 / custom_tc.g;
                     let w = dp * inv_g;
                     ref_m_h_coupled[j] += h_c * w;
+                    ref_m_hs_coupled[j] += hs_c * w;
                     ref_f_hu_coupled[j] += h_c * u0 * w;
                     ref_f_hv_coupled[j] += h_c * v0 * w;
                     ref_m_h_atmo[j] += h_a * w;
+                    ref_m_hs_atmo[j] += hs_a * w;
                     ref_f_hu_atmo[j] += h_a * u0 * w;
                     ref_f_hv_atmo[j] += h_a * v0 * w;
                     ref_m_h_classic[j] += h_k * w;
+                    ref_m_hs_classic[j] += hs_k * w;
                     ref_f_hu_classic[j] += h_k * u0 * w;
                     ref_f_hv_classic[j] += h_k * v0 * w;
+                    ref_phi_diff_storage[j] += (dry * custom_tc.rd * t0) * w;
+                    ref_phi_diff_classic[j] += (custom_tc.rd * t0) * w;
                     ref_m_lq_folh[j] += lq_f * w;
                     ref_f_lqu_folh[j] += lq_f * u0 * w;
                     ref_f_lqv_folh[j] += lq_f * v0 * w;
@@ -1682,6 +1718,7 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
 
             // Coupled parity
             assert_close_slice(&mom_c.m_h, &ref_m_h_coupled, 1e-12, 1e-6, tag);
+            assert_close_slice(&mom_c.m_h_storage, &ref_m_hs_coupled, 1e-12, 1e-6, tag);
             assert_close_slice(&mom_c.f_h_u, &ref_f_hu_coupled, 1e-12, 1e-5, tag);
             assert_close_slice(&mom_c.f_h_v, &ref_f_hv_coupled, 1e-12, 1e-5, tag);
             assert_close_slice(&mom_c.m_lq, &ref_m_lq_folh, 1e-12, 1e-6, tag);
@@ -1690,6 +1727,7 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
 
             // Atmospheric parity + unchanged latent heat + exact integral(q*c_liquid*(T-T0)) delta
             assert_close_slice(&mom_a.m_h, &ref_m_h_atmo, 1e-12, 1e-6, tag);
+            assert_close_slice(&mom_a.m_h_storage, &ref_m_hs_atmo, 1e-12, 1e-6, tag);
             assert_close_slice(&mom_a.f_h_u, &ref_f_hu_atmo, 1e-12, 1e-5, tag);
             assert_close_slice(&mom_a.f_h_v, &ref_f_hv_atmo, 1e-12, 1e-5, tag);
             assert_close_slice(&mom_a.m_lq, &mom_c.m_lq, 1e-14, 1e-10, tag);
@@ -1720,11 +1758,152 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
 
             // Classic parity (cp_dry*(T-T0)+Phi and constant lv*q)
             assert_close_slice(&mom_k.m_h, &ref_m_h_classic, 1e-12, 1e-6, tag);
+            assert_close_slice(&mom_k.m_h_storage, &ref_m_hs_classic, 1e-12, 1e-6, tag);
             assert_close_slice(&mom_k.f_h_u, &ref_f_hu_classic, 1e-12, 1e-5, tag);
             assert_close_slice(&mom_k.f_h_v, &ref_f_hv_classic, 1e-12, 1e-5, tag);
             assert_close_slice(&mom_k.m_lq, &ref_m_lq_const, 1e-12, 1e-6, tag);
             assert_close_slice(&mom_k.f_lq_u, &ref_f_lqu_const, 1e-12, 1e-5, tag);
             assert_close_slice(&mom_k.f_lq_v, &ref_f_lqv_const, 1e-12, 1e-5, tag);
+
+            // Exact First-Law enthalpy-minus-internal-energy identity (R * T with absolute T)
+            // and m_total_storage parity across all 3 formulations.
+            let diff_phi_c: Vec<f64> = mom_c
+                .m_h
+                .iter()
+                .zip(&mom_c.m_h_storage)
+                .map(|(h, hs)| h - hs)
+                .collect();
+            let diff_phi_a: Vec<f64> = mom_a
+                .m_h
+                .iter()
+                .zip(&mom_a.m_h_storage)
+                .map(|(h, hs)| h - hs)
+                .collect();
+            let diff_phi_k: Vec<f64> = mom_k
+                .m_h
+                .iter()
+                .zip(&mom_k.m_h_storage)
+                .map(|(h, hs)| h - hs)
+                .collect();
+            assert_close_slice(&diff_phi_c, &ref_phi_diff_storage, 1e-12, 1e-6, tag);
+            assert_close_slice(&diff_phi_a, &ref_phi_diff_storage, 1e-12, 1e-6, tag);
+            assert_close_slice(&diff_phi_k, &ref_phi_diff_classic, 1e-12, 1e-6, tag);
+            for j in 0..ncol {
+                assert!(
+                    mom_c.m_h_storage[j] < mom_c.m_h[j]
+                        && mom_a.m_h_storage[j] < mom_a.m_h[j]
+                        && mom_k.m_h_storage[j] < mom_k.m_h[j],
+                    "expected m_h_storage < m_h for positive absolute T at col {j}"
+                );
+            }
+            for (mom_f, fin_f) in [(&mom_c, &fin_c), (&mom_a, &fin_a), (&mom_k, &fin_k)] {
+                let ref_tot: Vec<f64> = (0..ncol)
+                    .map(|j| mom_f.m_h_storage[j] + mom_f.m_lq[j] + fin_f.m_k[j])
+                    .collect();
+                assert_close_slice(&fin_f.m_total_storage, &ref_tot, 1e-14, 1e-9, tag);
+            }
+
+            // Two-T_ref invariance: shifting T_0 shifts m_h_storage and m_h identically.
+            if !is_pressure {
+                for (form, mom_tref) in [
+                    (BudgetFormulation::Coupled, &mom_c),
+                    (BudgetFormulation::Atmospheric, &mom_a),
+                    (BudgetFormulation::Classic, &mom_k),
+                ] {
+                    let cfg0 = BudgetConfig {
+                        divide_by_g: true,
+                        skipna: false,
+                        enthalpy_reference_temp: Some(0.0),
+                        input_itemsize: 8,
+                        formulation: form,
+                    };
+                    let mut acc0 = StreamingBudgetAccumulator::new_hybrid(
+                        &ak,
+                        &bk,
+                        &ps,
+                        Some(&orog),
+                        custom_tc,
+                        cfg0,
+                    )
+                    .unwrap();
+                    for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                        let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+                        let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+                        let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                        let tc = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+                        acc0.update_hybrid_chunk::<f64, f64>(
+                            ks, ke, &uc, &vc, &qc, &tc, None, n_outer, n_inner,
+                        )
+                        .unwrap();
+                    }
+                    let mom0 = acc0.finalize().unwrap();
+                    let d_mh: Vec<f64> = mom_tref
+                        .m_h
+                        .iter()
+                        .zip(&mom0.m_h)
+                        .map(|(a, b)| a - b)
+                        .collect();
+                    let d_mhs: Vec<f64> = mom_tref
+                        .m_h_storage
+                        .iter()
+                        .zip(&mom0.m_h_storage)
+                        .map(|(a, b)| a - b)
+                        .collect();
+                    assert_close_slice(&d_mhs, &d_mh, 1e-12, 1e-6, "T_ref shift invariance");
+                }
+
+                // divide_by_g: false scales m_h_storage and m_total_storage by custom_tc.g.
+                let cfg_nog = BudgetConfig {
+                    divide_by_g: false,
+                    skipna: false,
+                    enthalpy_reference_temp: Some(t_ref_h),
+                    input_itemsize: 8,
+                    formulation: BudgetFormulation::Classic,
+                };
+                let mut acc_nog = StreamingBudgetAccumulator::new_hybrid(
+                    &ak,
+                    &bk,
+                    &ps,
+                    Some(&orog),
+                    custom_tc,
+                    cfg_nog,
+                )
+                .unwrap();
+                for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                    let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+                    let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+                    let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                    let tc = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+                    acc_nog
+                        .update_hybrid_chunk::<f64, f64>(
+                            ks, ke, &uc, &vc, &qc, &tc, None, n_outer, n_inner,
+                        )
+                        .unwrap();
+                }
+                let mom_nog = acc_nog.finalize().unwrap();
+                let fin_nog = acc_nog.finalize_budget(&du, &dv).unwrap();
+                let scaled_mhs: Vec<f64> =
+                    mom_k.m_h_storage.iter().map(|v| v * custom_tc.g).collect();
+                let scaled_tot: Vec<f64> = fin_k
+                    .m_total_storage
+                    .iter()
+                    .map(|v| v * custom_tc.g)
+                    .collect();
+                assert_close_slice(
+                    &mom_nog.m_h_storage,
+                    &scaled_mhs,
+                    1e-12,
+                    1e-6,
+                    "divide_by_g=false m_h_storage",
+                );
+                assert_close_slice(
+                    &fin_nog.m_total_storage,
+                    &scaled_tot,
+                    1e-12,
+                    1e-6,
+                    "divide_by_g=false m_total_storage",
+                );
+            }
 
             // Finalized total energy fluxes f_total_{u,v} = f_h + f_lq + f_k
             for j in 0..ncol {

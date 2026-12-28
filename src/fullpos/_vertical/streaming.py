@@ -874,14 +874,14 @@ BudgetFormulationLike = Literal["coupled", "atmospheric", "classic"]
 
 
 class StreamingBudgetAccumulator(_AccumulatorMixin):
-    """Single-pass cache-tiled streaming accumulator for the 17 column moisture/energy
+    """Single-pass cache-tiled streaming accumulator for the 18 column moisture/energy
     moments with closed-form ``(du, dv)`` reconstruction via ``finalize_budget``.
 
-    Accumulates the 17 column-integrated ``float64`` moments required to reconstruct
+    Accumulates the 18 column-integrated ``float64`` moments required to reconstruct
     mass-consistent atmospheric moisture and total energy budgets without allocating 3D
     temporary buffers or promoting ``float32`` chunks upfront:
 
-    * Mass and thermodynamic moments: ``m_dry``, ``m_q``, ``m_lq``, ``m_h``
+    * Mass and thermodynamic moments: ``m_dry``, ``m_q``, ``m_lq``, ``m_h``, ``m_h_storage``
     * Unadjusted flux moments: ``f_dry_{u,v}``, ``f_q_{u,v}``, ``f_lq_{u,v}``, ``f_h_{u,v}``
     * Kinetic moments: ``m_uu``, ``m_uv``, ``m_vv``, ``f_ku``, ``f_kv``
 
@@ -933,6 +933,15 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
     and ``c_pd`` (``cp_dry``), ``c_pv`` (``cp_vapor``), ``c_w`` (``c_liquid``),
     ``L_v0`` (``lv``), and ``T_ref`` (``t_ref``) come from ``constants``
     (:class:`~fullpos.ThermodynamicConstants`).
+
+    The storage moment ``m_h_storage`` integrates :math:`h - r_{\\mathrm{storage}} T`
+    using absolute temperature :math:`T` (K), with
+    :math:`r_{\\mathrm{storage}} = (1 - q) R_d` for ``"coupled"`` / ``"atmospheric"``
+    and :math:`R_d` for ``"classic"``. Using absolute :math:`T` preserves exact
+    First-Law :math:`T_0`-invariance of the energy budget
+    :math:`\\partial E / \\partial t + \\nabla \\cdot \\mathbf{F}_E`. Conventions
+    that set :math:`u_d(T_0) = 0` (such as Mayer CDS v1.0) are recovered exactly
+    via the 2D identity ``m_total_storage + R_d * T_0 * m_dry``.
     """
 
     def __init__(
@@ -1219,11 +1228,17 @@ def finalize_budget(
     *,
     as_xarray: bool = False,
 ) -> Any:
-    """Reconstruct exact barotropically adjusted column budgets from 17 moments and ``(du, dv)``.
+    """Reconstruct exact barotropically adjusted column budgets from 18 moments and ``(du, dv)``.
 
     Rationale: barotropic mass-flux correction ``(du, dv)`` is only known after
     integrating the full column; closing the quadratic kinetic/moisture/enthalpy
-    terms analytically from the 17 stored column moments avoids a second 3D disk pass.
+    terms analytically from the stored column moments avoids a second 3D disk pass.
+    Includes ``m_total_storage`` (``m_h_storage + m_lq + m_k``, where
+    ``m_h_storage`` integrates ``h - r_storage * T`` with absolute temperature
+    ``T`` in K for strict First-Law ``T_0``-invariance) when ``m_h_storage`` is
+    present in ``moments``, while preserving compatibility with 17-moment inputs.
+    Conventions setting ``u_d(T_0) = 0`` (e.g., Mayer CDS v1.0) are recovered
+    exactly via ``m_total_storage + R_d * T_0 * m_dry``.
     """
     spatial_dims: tuple[str, ...] | None = None
     spatial_coords: dict[str, Any] | None = None
