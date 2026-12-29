@@ -32,8 +32,17 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "EddyDiffusivityConstantsLike": (".physics", "EddyDiffusivityConstantsLike"),
     "Eqsam4ClimConstants": (".physics", "Eqsam4ClimConstants"),
     "Eqsam4ClimConstantsLike": (".physics", "Eqsam4ClimConstantsLike"),
+    "FullposArgumentError": (".errors", "FullposArgumentError"),
+    "FullposBackendError": (".errors", "FullposBackendError"),
     "FullposDataArrayAccessor": (".xarray_accessor", "FullposDataArrayAccessor"),
     "FullposDatasetAccessor": (".xarray_accessor", "FullposDatasetAccessor"),
+    "FullposDimensionError": (".errors", "FullposDimensionError"),
+    "FullposError": (".errors", "FullposError"),
+    "FullposGridError": (".errors", "FullposGridError"),
+    "FullposNotImplementedError": (".errors", "FullposNotImplementedError"),
+    "FullposNumericalError": (".errors", "FullposNumericalError"),
+    "FullposTypeError": (".errors", "FullposTypeError"),
+    "FullposValueError": (".errors", "FullposValueError"),
     "HardwareSnapshot": ("._resource_budget", "HardwareSnapshot"),
     "HealpixGrid": (".grids", "HealpixGrid"),
     "HybridDynamicsConstants": (".vertical", "HybridDynamicsConstants"),
@@ -195,6 +204,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "diagnose_wind_gust": (".vertical", "diagnose_wind_gust"),
     "doctor": (".diagnostics", "doctor"),
+    "example_dataset": (".data", "example_dataset"),
     "fe_longest_diagonal": (".interpolation.unstructured", "fe_longest_diagonal"),
     "filter_spectral_coefficients": (".filters", "filter_spectral_coefficients"),
     "finalize_budget": (".vertical", "finalize_budget"),
@@ -349,6 +359,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "vertical_conservative_remap": (".vertical", "vertical_conservative_remap"),
     "vertical_interpolate": (".vertical", "vertical_interpolate"),
     "vertical_velocity": (".vertical", "vertical_velocity"),
+    "wave_smooth": (".data", "wave_smooth"),
 }
 
 __all__ = sorted(_OBJECT_EXPORTS)
@@ -382,6 +393,10 @@ if TYPE_CHECKING:
         crop_area as crop_area,
         shift_longitude as shift_longitude,
     )
+    from .data import (
+        example_dataset as example_dataset,
+        wave_smooth as wave_smooth,
+    )
     from .mass_correction import (
         MassCorrectionConstants as MassCorrectionConstants,
         diagnose_gpmasscor as diagnose_gpmasscor,
@@ -392,6 +407,17 @@ if TYPE_CHECKING:
         backend_info as backend_info,
         capabilities as capabilities,
         doctor as doctor,
+    )
+    from .errors import (
+        FullposArgumentError as FullposArgumentError,
+        FullposBackendError as FullposBackendError,
+        FullposDimensionError as FullposDimensionError,
+        FullposError as FullposError,
+        FullposGridError as FullposGridError,
+        FullposNotImplementedError as FullposNotImplementedError,
+        FullposNumericalError as FullposNumericalError,
+        FullposTypeError as FullposTypeError,
+        FullposValueError as FullposValueError,
     )
     from .filters import (
         SpectralFilter as SpectralFilter,

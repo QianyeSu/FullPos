@@ -32,6 +32,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -45,6 +46,12 @@ from .._xarray_compat import (
     is_dask_xarray as _is_dask_xarray,
     is_dataset,
     is_xarray,
+)
+from ..errors import (
+    FullposArgumentError,
+    FullposDimensionError,
+    FullposGridError,
+    FullposTypeError,
 )
 from ..grids import (
     CubedSphereGrid,
@@ -177,18 +184,22 @@ def _prepare_lazy_mask_arg(
     if not leading_shape:
         if not is_da_mask and m_shape == input_shape:
             m_static = m_obj if is_identity_perm else m_obj.transpose(perm)
-            m_np = np.asarray(m_static.compute() if _is_dask_array(m_static) else m_static, dtype=bool)
-            return np.ascontiguousarray(m_np), None
+            m_np = coerce_bool_mask(
+                m_static.compute() if _is_dask_array(m_static) else m_static,
+                name="src_mask",
+            )
+            return m_np, None
         if m_shape == expected_shape or m_shape == (n_src,):
-            m_np = np.asarray(m_obj.compute() if is_dask_m else m_obj, dtype=bool)
-            return np.ascontiguousarray(m_np), None
-        raise ValueError(
-            f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}"
+            m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
+            return m_np, None
+        raise FullposDimensionError(
+            f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}",
+            hint=f"Reshape src_mask to {expected_shape} or ({n_src},).",
         )
 
     if m_shape == expected_shape or m_shape == (n_src,):
-        m_np = np.asarray(m_obj.compute() if is_dask_m else m_obj, dtype=bool)
-        return np.ascontiguousarray(m_np), None
+        m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
+        return m_np, None
 
     nfields = int(math.prod(leading_shape))
     full_expected = leading_shape + expected_shape
@@ -202,19 +213,20 @@ def _prepare_lazy_mask_arg(
     elif m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src):
         m_moved = m_obj.reshape(full_expected)
     else:
-        raise ValueError(
+        raise FullposDimensionError(
             f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape} "
-            f"or full batch shape {full_expected}"
+            f"or full batch shape {full_expected}",
+            hint=f"Pass a static spatial mask of shape {expected_shape} or a per-field mask of shape {full_expected}.",
         )
 
     import dask.array as da
 
     target_chunks = leading_chunks + tuple((int(dim),) for dim in expected_shape)
     if _is_dask_array(m_moved):
-        m_da = m_moved.astype(bool).rechunk(target_chunks)
+        m_da = coerce_lazy_bool_mask(m_moved, name="src_mask").rechunk(target_chunks)
     else:
         m_da = da.from_array(
-            np.ascontiguousarray(np.asarray(m_moved, dtype=bool)),
+            coerce_bool_mask(m_moved, name="src_mask"),
             chunks=target_chunks,
         )
     return None, m_da
@@ -345,7 +357,10 @@ class Regridder:
         if "monotonic" in kwargs:
             mono_flag = bool(kwargs.pop("monotonic"))
             if "shape_preserving" in kwargs and bool(kwargs["shape_preserving"]) != mono_flag:
-                raise ValueError("conflicting monotonic and shape_preserving arguments")
+                raise FullposArgumentError(
+                    "conflicting monotonic and shape_preserving arguments",
+                    hint="Pass only one of monotonic=... or shape_preserving=..., or set both to the same boolean.",
+                )
             kwargs["shape_preserving"] = mono_flag
         if self.method == "conservative" and kwargs.get("order") is not None:
             if int(kwargs["order"]) == 2:
@@ -357,7 +372,7 @@ class Regridder:
             and self.method not in {"linear", "bilinear", "nearest", "conservative", "conservative_2nd"}
             and not is_unstructured_method(self.method)
         ):
-            raise ValueError(
+            raise FullposArgumentError(
                 f"irregular_ll source_grid does not support method={method!r}; "
                 "use 'linear'/'bilinear', 'nearest', 'conservative', 'conservative_2nd', "
                 "'knn', 'nearest_lsm', 'voronoi', 'fe', or 'restructure'"
@@ -386,16 +401,18 @@ class Regridder:
         if is_spectral:
             if self.method_kwargs:
                 bad = ", ".join(sorted(self.method_kwargs))
-                raise TypeError(
-                    f"Regridder() got unexpected keyword argument(s) for spectral method: {bad}"
+                raise FullposTypeError(
+                    f"Regridder() got unexpected keyword argument(s) for spectral method: {bad}",
+                    hint="Remove horizontal-only keyword arguments or choose a horizontal method such as method='bilinear' or 'conservative'.",
                 )
             if nonlinear is not None:
-                raise ValueError(
+                raise FullposArgumentError(
                     "nonlinear missing-value policies are only supported for weighted horizontal "
-                    "methods, not spectral regridding"
+                    "methods, not spectral regridding",
+                    hint="Use method='bilinear', 'conservative', or 'masked' when specifying nonlinear=...",
                 )
             if str(missing_policy).lower() not in {"error", "ignore"}:
-                raise ValueError(
+                raise FullposArgumentError(
                     "spectral missing_policy must be 'error' or 'ignore'; use a weighted "
                     "horizontal method ('conservative', 'bilinear', 'voronoi', 'knn', 'fe') "
                     "for MIR NonLinear policies"
@@ -406,8 +423,9 @@ class Regridder:
             if nonlinear is not None or (
                 missing_policy is not None and str(missing_policy).lower() != "error"
             ):
-                raise ValueError(
-                    "nonlinear/missing_policy is not supported for method='restructure'"
+                raise FullposArgumentError(
+                    "nonlinear/missing_policy is not supported for method='restructure'",
+                    hint="Omit nonlinear/missing_policy or switch to a weighted horizontal method.",
                 )
             self.nonlinear = None
             self.missing_policy = "error"
@@ -3812,7 +3830,10 @@ def _normalize_method(
     if normalized == "spectral":
         if source_grid is not None and target_grid is not None:
             if not (isinstance(source_grid, GaussianGrid) and isinstance(target_grid, GaussianGrid)):
-                raise ValueError("method='spectral' only supports Gaussian O*/F*/N* grid pairs")
+                raise FullposGridError(
+                    "method='spectral' only supports Gaussian O*/F*/N* grid pairs",
+                    hint="Use method='bilinear' or 'conservative' for non-Gaussian grids.",
+                )
         return "linear", False
     implied_mono = normalized in {
         "fpint12_monotonic",
@@ -4259,8 +4280,9 @@ def _extract_regular_or_halo_csr(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
     eff_method = "bilinear" if method == "linear" else method
     if eff_method not in {"bilinear", "quadratic12", "nearest", "average"}:
-        raise ValueError(
-            f"method={method!r} does not have a static CSR matrix representation"
+        raise FullposArgumentError(
+            f"method={method!r} does not have a static CSR matrix representation",
+            hint="Use 'bilinear', 'quadratic12', 'nearest', 'average', or 'conservative' for weight extraction.",
         )
 
     flip_lat = False
@@ -4289,7 +4311,7 @@ def _extract_regular_or_halo_csr(
         s_lats_rad = np.deg2rad(norm_lats_deg)
         nloen = np.full(orig_nlat, eff_nlon, dtype=np.int32)
     else:  # pragma: no cover - defensive
-        raise TypeError(f"unsupported source grid type {type(src).__name__}")
+        raise FullposTypeError(f"unsupported source grid type {type(src).__name__}")
 
     t_lats_rad, t_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(
         tgt,

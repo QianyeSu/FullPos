@@ -93,6 +93,15 @@ Common imports:
        stream_regrid,
        Regridder,
        SpectralFilter,
+       FullposError,
+       FullposValueError,
+       FullposArgumentError,
+       FullposDimensionError,
+       FullposGridError,
+       FullposTypeError,
+       FullposNumericalError,
+       FullposNotImplementedError,
+       FullposBackendError,
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
        register_xarray_accessor,
@@ -183,6 +192,8 @@ Common imports:
        backend_info,
        capabilities,
        doctor,
+       example_dataset,
+       wave_smooth,
        ThermodynamicConstants,
        TropopauseConfig,
        VfeConfig,
@@ -723,4 +734,10 @@ See :doc:`xarray` for usage examples and :class:`~fullpos.xarray_accessor.Fullpo
 :class:`~fullpos.xarray_accessor.FullposDatasetAccessor` reference.
 
 .. automodule:: fullpos.xarray_accessor
+   :members:
+
+Errors
+------
+
+.. automodule:: fullpos.errors
    :members:
