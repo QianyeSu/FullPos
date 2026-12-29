@@ -216,6 +216,8 @@ def diagnose_satur(
     moist_constants: MoistThermoConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
 ) -> Any:
     """Compute OpenIFS CY49R1 ``SATUR`` saturation specific humidity ``qsat`` [kg kg-1]."""
     eff_flag = _normalize_satur_flag(flag)
@@ -244,6 +246,8 @@ def diagnose_satur(
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
         extra_attrs={
             "units": "kg kg-1",
             "long_name": "Saturation specific humidity",
@@ -265,6 +269,8 @@ def diagnose_cuadjtq(
     moist_constants: MoistThermoConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
 ) -> tuple[Any, Any]:
     """Compute OpenIFS CY49R1 ``CUADJTQ`` iterative saturation adjustment ``(t_adj, q_adj)``."""
     eff_mode = _normalize_cuadjtq_mode(mode)
@@ -294,14 +300,17 @@ def diagnose_cuadjtq(
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
         output_names=("t_adj", "q_adj"),
         n_outputs=2,
         input_units=("pressure", "temperature", "specific_humidity"),
         input_names=("pressure", "temperature", "specific_humidity"),
         output_units=("K", "kg kg-1"),
     )
-    _set_da_attrs(t_adj, {"units": "K", "long_name": "Adjusted temperature"})
-    _set_da_attrs(q_adj, {"units": "kg kg-1", "long_name": "Adjusted specific humidity"})
+    if keep_attrs:
+        _set_da_attrs(t_adj, {"units": "K", "long_name": "Adjusted temperature"})
+        _set_da_attrs(q_adj, {"units": "kg kg-1", "long_name": "Adjusted specific humidity"})
     return t_adj, q_adj
 
 
@@ -314,6 +323,8 @@ def diagnose_wet_bulb_temperature(
     moist_constants: MoistThermoConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
 ) -> Any:
     """Compute isobaric wet-bulb temperature ``tw`` [K] consistent with OpenIFS ``CUADJTQ``."""
     resolved_constants = coerce_constants(constants)
@@ -339,6 +350,8 @@ def diagnose_wet_bulb_temperature(
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
         extra_attrs={
             "units": "K",
             "long_name": "Wet-bulb temperature",
@@ -358,6 +371,8 @@ def diagnose_lcl(
     moist_constants: MoistThermoConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
 ) -> tuple[Any, Any]:
     """Compute Lifting Condensation Level pressure and temperature ``(p_lcl, t_lcl)``."""
     resolved_constants = coerce_constants(constants)
@@ -383,14 +398,17 @@ def diagnose_lcl(
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
         output_names=("p_lcl", "t_lcl"),
         n_outputs=2,
         input_units=("pressure", "temperature", "specific_humidity"),
         input_names=("pressure", "temperature", "specific_humidity"),
         output_units=("Pa", "K"),
     )
-    _set_da_attrs(p_lcl, {"units": "Pa", "long_name": "Lifting condensation level pressure"})
-    _set_da_attrs(t_lcl, {"units": "K", "long_name": "Lifting condensation level temperature"})
+    if keep_attrs:
+        _set_da_attrs(p_lcl, {"units": "Pa", "long_name": "Lifting condensation level pressure"})
+        _set_da_attrs(t_lcl, {"units": "K", "long_name": "Lifting condensation level temperature"})
     return p_lcl, t_lcl
 
 
@@ -404,6 +422,8 @@ def clip_supersaturation(
     moist_constants: MoistThermoConstantsLike = None,
     chunks: Any = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
+    budget: Any = None,
 ) -> Any:
     """Clip specific humidity to ``[0, qsat(p, T)]`` using OpenIFS CY49R1 ``SATUR``."""
     eff_flag = _normalize_satur_flag(flag)
@@ -431,6 +451,8 @@ def clip_supersaturation(
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
         extra_attrs={
             "units": "kg kg-1",
             "long_name": "Supersaturation-clipped specific humidity",

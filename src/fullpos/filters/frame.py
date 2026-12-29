@@ -18,6 +18,7 @@ import numpy as np
 if TYPE_CHECKING:
     import xarray as xr
 
+from .._dataset_dispatch import dispatch_dataset_variables
 from .._grid_utils import (
     _chunk_slices,
     _leading_coords,
@@ -1498,57 +1499,40 @@ def frame_expand(
     fill = _parse_fill_value(fill_value)
 
     if is_dataset(obj):
-        xr_mod = import_xarray()
-        selected = _resolve_dataset_variables(obj, variables)
+        resolved_target = _resolve_grid_obj(grid) if grid is not None else None
 
-        out_vars: dict[str, xr.DataArray] = {}
-        if variables is None:
-            for name, da in obj.data_vars.items():
-                name_s = str(name)
-                is_target = (
-                    da.attrs["fullpos_frame_mode"] == "compact"
-                    if "fullpos_frame_mode" in da.attrs
-                    else any(d in _PREFERRED_1D_DIMS for d in da.dims)
-                )
-                if is_target:
-                    out_vars[name_s] = _frame_expand_dataarray(
-                        da,
-                        frame=frame,
-                        grid=grid,
-                        shape=shape,
-                        pl=pl,
-                        fill_value=fill,
-                        dims=dims,
-                        keep_attrs=keep_attrs,
-                        chunk_size=chunk_size,
-                        num_threads=num_threads,
-                    )
-                elif skip_non_horizontal:
-                    out_vars[name_s] = da
-                else:
-                    raise ValueError(f"variable {name!r} is not a compact frame variable")
-        else:
-            for name in selected:
-                out_vars[name] = _frame_expand_dataarray(
-                    obj[name],
-                    frame=frame,
-                    grid=grid,
-                    shape=shape,
-                    pl=pl,
-                    fill_value=fill,
-                    dims=dims,
-                    keep_attrs=keep_attrs,
-                    chunk_size=chunk_size,
-                    num_threads=num_threads,
-                )
+        def _is_compact_target(_name: str, da: xr.DataArray) -> bool:
+            return (
+                da.attrs["fullpos_frame_mode"] == "compact"
+                if "fullpos_frame_mode" in da.attrs
+                else any(d in _PREFERRED_1D_DIMS for d in da.dims)
+            )
 
-        ds_attrs = (
-            {k: v for k, v in obj.attrs.items() if k not in _FRAME_ATTR_KEYS} if keep_attrs else {}
+        return dispatch_dataset_variables(
+            obj,
+            transform_var=lambda _name, da: _frame_expand_dataarray(
+                da,
+                frame=frame,
+                grid=grid,
+                shape=shape,
+                pl=pl,
+                fill_value=fill,
+                dims=dims,
+                keep_attrs=keep_attrs,
+                chunk_size=chunk_size,
+                num_threads=num_threads,
+            ),
+            variables=variables,
+            skip_non_horizontal=skip_non_horizontal,
+            should_transform=_is_compact_target,
+            non_target_error=lambda name, _da: ValueError(
+                f"variable {name!r} is not a compact frame variable"
+            ),
+            keep_attrs=keep_attrs,
+            drop_attrs=_FRAME_ATTR_KEYS,
+            target_grid=resolved_target,
+            history_entry="fullpos frame_expand",
         )
-        if keep_attrs and grid is not None:
-            ds_attrs = update_target_grid_attrs(ds_attrs, _resolve_grid_obj(grid))
-        ds_attrs = append_history(ds_attrs, "fullpos frame_expand")
-        return xr_mod.Dataset(out_vars, attrs=ds_attrs)
 
     if is_dataarray(obj):
         return _frame_expand_dataarray(

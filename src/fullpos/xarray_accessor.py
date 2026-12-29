@@ -907,6 +907,7 @@ class _FullposAccessorBase(Generic[_ObjT]):
         chunk_size: Any = "auto",
         budget: Any = None,
         policy: Any = None,
+        keep_attrs: bool = True,
         max_mem: int | float | str | None = None,
         num_threads: int | None = None,
     ) -> _ObjT:
@@ -927,6 +928,7 @@ class _FullposAccessorBase(Generic[_ObjT]):
             forward_chunk_size=True,
             budget=budget,
             policy=policy,
+            keep_attrs=keep_attrs,
             max_mem=max_mem,
             num_threads=num_threads,
         )
