@@ -1,5 +1,0 @@
-# Bulk formatting commits to ignore in `git blame`
-# Use with: git config blame.ignoreRevsFile .git-blame-ignore-revs
-
-# style: format src/fullpos with ruff 0.17.6 (Phase 1 strict Ruff rollout)
-d9b44fe6e4c53fb9cf12fdb52c032bdac4230446
