@@ -439,3 +439,54 @@ def test_live_src_fullpos_passes_public_param_naming() -> None:
     assert guardrails.scan_public_param_naming(REPO_ROOT) == []
 
 
+def test_workflow_supply_chain_guardrail_checks_gh_release_download() -> None:
+    bad_gh_workflow = """
+name: Bad Release Download
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download without tag or checksum
+        run: |
+          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP"
+      - name: Download latest tag
+        run: |
+          gh release download --repo rhysd/actionlint latest --pattern '*_linux_amd64.tar.gz'
+          echo "deadbeef  foo.tar.gz" | sha256sum -c -
+      - name: Download pinned tag after flags without sha256sum in same run
+        run: |
+          gh release download --repo rhysd/actionlint "v1.7.12" \\
+            --pattern 'actionlint_1.7.12_linux_amd64.tar.gz' \\
+            --dir "$RUNNER_TEMP"
+      - name: Unrelated sha256sum in another step must not satisfy prior step
+        run: |
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  foo" | sha256sum -c -
+      - run: gh release download --repo rhysd/actionlint "v1.7.12" --pattern 'a.tar.gz'
+        env:
+          NOTE: "sha256sum in sibling key must not satisfy inline run"
+"""
+    errs = guardrails.check_workflow_supply_chain_source(
+        bad_gh_workflow, ".github/workflows/bad_gh.yml"
+    )
+    assert sum("unpinned gh release download" in e for e in errs) == 2
+    assert sum("unverified gh release download" in e for e in errs) == 3
+
+    good_gh_workflow = """
+name: Good Release Download
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download pinned tag after flags with sha256sum
+        run: |
+          gh release download --repo rhysd/actionlint "v1.7.12" \\
+            --pattern "actionlint_1.7.12_linux_amd64.tar.gz" \\
+            --dir "$RUNNER_TEMP/actionlint"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${RUNNER_TEMP}/actionlint/actionlint_1.7.12_linux_amd64.tar.gz" | sha256sum -c -
+"""
+    assert (
+        guardrails.check_workflow_supply_chain_source(
+            good_gh_workflow, ".github/workflows/good_gh.yml"
+        )
+        == []
+    )

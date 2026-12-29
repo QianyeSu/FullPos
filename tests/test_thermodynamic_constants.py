@@ -534,9 +534,10 @@ def test_weather_diagnostics_constants_parity_and_response() -> None:
     default = ThermodynamicConstants()
     custom = {"g": 9.81, "rd": 287.0, "rv": 461.5, "cp_dry": 1005.0, "lv": 2.501e6, "t_ref": 273.15}
 
-    fl0 = diagnose_freezing_level(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=hc, z_sfc=ds["z_sfc"] / 9.80665)
-    fld = diagnose_freezing_level(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=hc, z_sfc=ds["z_sfc"] / 9.80665, constants=default)
-    flc = diagnose_freezing_level(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=hc, z_sfc=ds["z_sfc"] / 9.80665, constants=custom)
+    z_sfc_m = (ds["z_sfc"] / 9.80665).assign_attrs(units="m")
+    fl0 = diagnose_freezing_level(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=hc, z_sfc=z_sfc_m)
+    fld = diagnose_freezing_level(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=hc, z_sfc=z_sfc_m, constants=default)
+    flc = diagnose_freezing_level(ds["t"], surface_pressure=ds["sp"], hybrid_coefficients=hc, z_sfc=z_sfc_m, constants=custom)
     np.testing.assert_array_equal(fl0["height"].values, fld["height"].values)
     np.testing.assert_array_equal(
         fl0["height_above_orography"].values, fld["height_above_orography"].values

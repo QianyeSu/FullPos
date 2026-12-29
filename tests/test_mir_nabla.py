@@ -810,8 +810,8 @@ def test_xarray_same_grid_crs_auto_infer_and_validation() -> None:
     # Validation checks
     with pytest.raises(ValueError, match="either grid or source_grid"):
         nabla_gradient(f, grid="F16", source_grid="F16")
-    with pytest.raises(ValueError, match="either mask or src_mask"):
-        nabla_laplacian(f, grid="F16", mask=np.ones_like(f, dtype=bool), src_mask=np.ones_like(f, dtype=bool))
+    with pytest.raises(ValueError, match="either mask or source_mask"):
+        nabla_laplacian(f, grid="F16", mask=np.ones_like(f, dtype=bool), source_mask=np.ones_like(f, dtype=bool))
     with pytest.raises(ValueError, match="radius"):
         nabla_gradient(f, grid="F16", radius=0.0)
     with pytest.raises(ValueError, match="shape"):

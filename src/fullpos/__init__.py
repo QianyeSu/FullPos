@@ -41,8 +41,17 @@ _OBJECT_EXPORTS = {
     "EddyDiffusivityConstantsLike": ("fullpos.physics", "EddyDiffusivityConstantsLike"),
     "Eqsam4ClimConstants": ("fullpos.physics", "Eqsam4ClimConstants"),
     "Eqsam4ClimConstantsLike": ("fullpos.physics", "Eqsam4ClimConstantsLike"),
+    "FullposArgumentError": ("fullpos.errors", "FullposArgumentError"),
+    "FullposBackendError": ("fullpos.errors", "FullposBackendError"),
     "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
     "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
+    "FullposDimensionError": ("fullpos.errors", "FullposDimensionError"),
+    "FullposError": ("fullpos.errors", "FullposError"),
+    "FullposGridError": ("fullpos.errors", "FullposGridError"),
+    "FullposNotImplementedError": ("fullpos.errors", "FullposNotImplementedError"),
+    "FullposNumericalError": ("fullpos.errors", "FullposNumericalError"),
+    "FullposTypeError": ("fullpos.errors", "FullposTypeError"),
+    "FullposValueError": ("fullpos.errors", "FullposValueError"),
     "HardwareSnapshot": ("fullpos._resource_budget", "HardwareSnapshot"),
     "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "HybridDynamicsConstants": ("fullpos.vertical", "HybridDynamicsConstants"),
@@ -216,6 +225,7 @@ _OBJECT_EXPORTS = {
     ),
     "diagnose_wind_gust": ("fullpos.vertical", "diagnose_wind_gust"),
     "doctor": ("fullpos.diagnostics", "doctor"),
+    "example_dataset": ("fullpos.data", "example_dataset"),
     "fe_interpolate": ("fullpos.interpolation", "fe_interpolate"),
     "fe_longest_diagonal": ("fullpos.interpolation", "fe_longest_diagonal"),
     "filter_spectral_coefficients": ("fullpos.filters", "filter_spectral_coefficients"),
@@ -388,13 +398,17 @@ _OBJECT_EXPORTS = {
     "vertical_interpolate": ("fullpos.vertical", "vertical_interpolate"),
     "vertical_velocity": ("fullpos.vertical", "vertical_velocity"),
     "voronoi_interpolate": ("fullpos.interpolation", "voronoi_interpolate"),
+    "wave_smooth": ("fullpos.data", "wave_smooth"),
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
     {
         "api",
         "area",
+        "cli",
+        "data",
         "diagnostics",
+        "errors",
         "filters",
         "grids",
         "interpolation",
@@ -421,7 +435,10 @@ if TYPE_CHECKING:
     from . import (
         api as api,
         area as area,
+        cli as cli,
+        data as data,
         diagnostics as diagnostics,
+        errors as errors,
         filters as filters,
         grids as grids,
         interpolation as interpolation,
@@ -453,6 +470,10 @@ if TYPE_CHECKING:
         crop_area as crop_area,
         shift_longitude as shift_longitude,
     )
+    from .data import (
+        example_dataset as example_dataset,
+        wave_smooth as wave_smooth,
+    )
     from .mass_correction import (
         MassCorrectionConstants as MassCorrectionConstants,
         diagnose_gpmasscor as diagnose_gpmasscor,
@@ -463,6 +484,17 @@ if TYPE_CHECKING:
         backend_info as backend_info,
         capabilities as capabilities,
         doctor as doctor,
+    )
+    from .errors import (
+        FullposArgumentError as FullposArgumentError,
+        FullposBackendError as FullposBackendError,
+        FullposDimensionError as FullposDimensionError,
+        FullposError as FullposError,
+        FullposGridError as FullposGridError,
+        FullposNotImplementedError as FullposNotImplementedError,
+        FullposNumericalError as FullposNumericalError,
+        FullposTypeError as FullposTypeError,
+        FullposValueError as FullposValueError,
     )
     from .filters import (
         SpectralFilter as SpectralFilter,

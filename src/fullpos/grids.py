@@ -37,6 +37,7 @@ import numpy as np
 
 from ._param_aliases import resolve_required_alias
 from ._xarray_compat import is_xarray
+from .errors import FullposGridError
 
 EARTH_RADIUS_ECMWF = 6_371_229.0
 
@@ -253,21 +254,39 @@ def regular_latlon_grid(
     """
     if latitudes is not None or longitudes is not None:
         if latitudes is None or longitudes is None:
-            raise ValueError("pass both latitudes and longitudes for custom RegularLatLonGrid")
+            raise FullposGridError(
+                "pass both latitudes and longitudes for custom RegularLatLonGrid",
+                hint="Provide both 1D arrays, e.g. regular_latlon_grid(latitudes=lats, longitudes=lons).",
+            )
         lat_arr = np.asarray(latitudes, dtype=np.float64).reshape(-1)
         lon_arr = np.asarray(longitudes, dtype=np.float64).reshape(-1)
         if lat_arr.size < 2 or lon_arr.size < 2:
-            raise ValueError("regular lat/lon grid requires at least 2 latitudes and 2 longitudes")
+            raise FullposGridError(
+                "regular lat/lon grid requires at least 2 latitudes and 2 longitudes",
+                hint="Supply at least two points along both latitude and longitude axes.",
+            )
         if not (np.all(np.isfinite(lat_arr)) and np.all(np.isfinite(lon_arr))):
-            raise ValueError("regular lat/lon coordinates must be finite")
+            raise FullposGridError(
+                "regular lat/lon coordinates must be finite",
+                hint="Remove NaN or infinite coordinate values before constructing the grid.",
+            )
         if np.any(lat_arr < -90.0) or np.any(lat_arr > 90.0):
-            raise ValueError("regular lat/lon latitudes must lie in [-90, 90] degrees")
+            raise FullposGridError(
+                "regular lat/lon latitudes must lie in [-90, 90] degrees",
+                hint="Convert radians to degrees or clamp latitudes to [-90, 90].",
+            )
         dlat = np.diff(lat_arr)
         if not (np.all(dlat > 0.0) or np.all(dlat < 0.0)):
-            raise ValueError("regular lat/lon latitudes must be strictly monotonic")
+            raise FullposGridError(
+                "regular lat/lon latitudes must be strictly monotonic",
+                hint="Sort latitudes strictly ascending or strictly descending without duplicates.",
+            )
         dlon = np.diff(lon_arr)
         if not (np.all(dlon > 0.0) or np.all(dlon < 0.0)):
-            raise ValueError("regular lat/lon longitudes must be strictly monotonic")
+            raise FullposGridError(
+                "regular lat/lon longitudes must be strictly monotonic",
+                hint="Unwrap or sort longitudes strictly ascending or descending without duplicates.",
+            )
         inferred_lat_step = float(abs(lat_arr[1] - lat_arr[0]))
         inferred_lon_step = float(abs(lon_arr[1] - lon_arr[0]))
         grid_name = name or f"LL{lat_arr.size}x{lon_arr.size}"
@@ -284,18 +303,30 @@ def regular_latlon_grid(
     raw_lat_step = resolution if lat_step is None else lat_step
     raw_lon_step = resolution if lon_step is None else lon_step
     if raw_lat_step is None or raw_lon_step is None:
-        raise ValueError("regular_latlon_grid requires resolution or both lat_step and lon_step")
+        raise FullposGridError(
+            "regular_latlon_grid requires resolution or both lat_step and lon_step",
+            hint="For example: regular_latlon_grid(resolution=0.25) or regular_latlon_grid(lat_step=0.5, lon_step=1.0).",
+        )
     eff_lat_step = float(raw_lat_step)
     eff_lon_step = float(raw_lon_step)
     if eff_lat_step <= 0.0 or eff_lon_step <= 0.0:
-        raise ValueError("regular latitude/longitude resolution must be positive")
+        raise FullposGridError(
+            "regular latitude/longitude resolution must be positive",
+            hint="Pass a positive step in degrees such as resolution=0.25 or 1.0.",
+        )
 
     n_lat_intervals = int(round(180.0 / eff_lat_step))
     if not np.isclose(n_lat_intervals * eff_lat_step, 180.0, rtol=0.0, atol=1.0e-10):
-        raise ValueError("regular latitude step must divide 180 degrees exactly")
+        raise FullposGridError(
+            "regular latitude step must divide 180 degrees exactly",
+            hint="Use a divisor of 180 (e.g. 0.25, 0.5, 1.0, 2.5) or pass explicit latitudes/longitudes.",
+        )
     nlon = int(round(360.0 / eff_lon_step))
     if not np.isclose(nlon * eff_lon_step, 360.0, rtol=0.0, atol=1.0e-10):
-        raise ValueError("regular longitude step must divide 360 degrees exactly")
+        raise FullposGridError(
+            "regular longitude step must divide 360 degrees exactly",
+            hint="Use a divisor of 360 (e.g. 0.25, 0.5, 1.0, 2.5) or pass explicit latitudes/longitudes.",
+        )
 
     if include_poles:
         lat_arr = 90.0 - np.arange(n_lat_intervals + 1, dtype=np.float64) * eff_lat_step
@@ -765,7 +796,10 @@ def _packed_latlon_rad_2pi_ro(grid: GaussianGrid) -> tuple[np.ndarray, np.ndarra
 def _parse_cubed_sphere_str(name: str) -> CubedSphereGrid:
     normalized = name.strip().upper()
     if not normalized.startswith("C") or len(normalized) < 2:
-        raise ValueError(f"invalid cubed-sphere grid name: {name!r}")
+        raise FullposGridError(
+            f"invalid cubed-sphere grid name: {name!r}",
+            hint="Use 'C<n>' or 'C<n>_equidistant' (e.g. 'C48', 'C96_equidistant').",
+        )
     body = normalized[1:]
     layout = "equiangular"
     for sep in ("_", ":"):
@@ -777,7 +811,10 @@ def _parse_cubed_sphere_str(name: str) -> CubedSphereGrid:
     try:
         n = int(body)
     except ValueError as exc:
-        raise ValueError(f"invalid cubed-sphere grid name: {name!r}") from exc
+        raise FullposGridError(
+            f"invalid cubed-sphere grid name: {name!r}",
+            hint="Use 'C<n>' with a positive integer resolution (e.g. 'C48').",
+        ) from exc
     return CubedSphereGrid(n=n, layout=layout, name=normalized if layout == "equiangular" else None)
 
 
@@ -788,13 +825,19 @@ def _parse_grid_str(
     stripped = name.strip()
     normalized = stripped.upper()
     if not normalized:
-        raise ValueError("grid name must be a non-empty string")
+        raise FullposGridError(
+            "grid name must be a non-empty string",
+            hint="Pass a valid grid specifier such as 'O320', 'F160', 'LL0.25', 'H64', or 'C48'.",
+        )
     if normalized in {"LAEA-EFAS-5KM", "SMUFF-OPERA-2KM"}:
         return _resolve_named_preset(stripped)
     if normalized.startswith(("CS-LFR", "CS_LFR")):
         m = _CS_LFR_RE.match(stripped)
         if m is None:
-            raise ValueError(f"invalid LFRic cubed-sphere grid name: {name!r}")
+            raise FullposGridError(
+                f"invalid LFRic cubed-sphere grid name: {name!r}",
+                hint="Use 'CS-LFR-<n>' or 'CS-LFR-<n>-C' (e.g. 'CS-LFR-48').",
+            )
         return lfric_cubed_sphere_grid(int(m.group(1)), arrangement=(m.group(2) or "C").upper())
     if normalized.startswith("LL"):
         return _parse_regular_latlon_str(name)
@@ -805,16 +848,23 @@ def _parse_grid_str(
 
     prefix = normalized[0]
     if prefix not in {"O", "F", "N"}:
-        raise ValueError(
-            "Only O* octahedral, F*/N* Gaussian, LL* regular lat/lon, H*/HN* HEALPix, and C* cubed-sphere grids are supported"
+        raise FullposGridError(
+            "Only O* octahedral, F*/N* Gaussian, LL* regular lat/lon, H*/HN* HEALPix, and C* cubed-sphere grids are supported",
+            hint="Examples: 'O320', 'F160', 'N80', 'LL0.25', 'H64', 'HN64', 'C48', or pass a grid descriptor/spec mapping.",
         )
 
     try:
         n = int(normalized[1:])
     except ValueError as exc:
-        raise ValueError(f"invalid Gaussian grid name: {name!r}") from exc
+        raise FullposGridError(
+            f"invalid Gaussian grid name: {name!r}",
+            hint="Use 'O<n>', 'F<n>', or 'N<n>' with a positive integer n (e.g. 'O320', 'F160').",
+        ) from exc
     if n <= 0:
-        raise ValueError(f"grid resolution must be positive: {name!r}")
+        raise FullposGridError(
+            f"grid resolution must be positive: {name!r}",
+            hint="Pass a positive integer resolution, e.g. 'O320' or 'F160'.",
+        )
 
     nlat = 2 * n
     if prefix == "O":
@@ -893,7 +943,10 @@ def parse_grid(
         return parse_grid(inferred) if isinstance(inferred, str) else inferred
     if isinstance(name, Mapping):
         return from_grid_spec(name)
-    raise ValueError("grid name must be a non-empty string")
+    raise FullposGridError(
+        "grid name must be a non-empty string",
+        hint="Pass a grid string ('O320', 'F160', 'LL0.25', 'H64', 'C48'), a grid descriptor object, or a grid_spec mapping.",
+    )
 
 
 def infer_grid_from_attrs(
@@ -908,7 +961,10 @@ def infer_grid_from_attrs(
     ``include_poles`` from ``GRIB_numberOfPoints``).
     """
     if not attrs:
-        raise ValueError("source_grid is required when it cannot be inferred from metadata")
+        raise FullposGridError(
+            "source_grid is required when it cannot be inferred from metadata",
+            hint="Pass source_grid explicitly (e.g. source_grid='O320' or 'LL0.25') or attach GRIB2 grid attributes.",
+        )
 
     grid_type = _string_attr(attrs, "GRIB_gridType", "gridType")
     n = _int_attr(attrs, "GRIB_N", "N")
@@ -3967,13 +4023,19 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
         if stripped.startswith("{"):
             parsed_json = json.loads(stripped)
             if not isinstance(parsed_json, Mapping):
-                raise ValueError("JSON grid_spec must decode to an object")
+                raise FullposGridError(
+                    "JSON grid_spec must decode to an object",
+                    hint="Provide a JSON object such as '{\"grid\": \"O320\"}' or '{\"type\": \"regular_ll\", \"resolution\": 1.0}'.",
+                )
             spec = parsed_json
         else:
             return named_grid(stripped)
 
     if not isinstance(spec, Mapping):
-        raise ValueError(f"from_grid_spec expects a mapping or JSON/name string, got {type(spec).__name__}")
+        raise FullposGridError(
+            f"from_grid_spec expects a mapping or JSON/name string, got {type(spec).__name__}",
+            hint="Pass a dict grid spec, a JSON object string, or a named grid string like 'O320'.",
+        )
 
     if "family" in spec:
         return _from_gribx_grid_spec(spec)
