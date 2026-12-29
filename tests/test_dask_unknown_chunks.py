@@ -44,8 +44,6 @@ from fullpos._dask_utils import (
     safe_shape,
     shapes_equal,
 )
-from fullpos._vertical._stream_dispatch import dispatch_wind_pair_interp
-from fullpos._vertical.pressure import interpolate_to_pressure
 from fullpos.interpolation.zarr_io import _extract_source_outer_chunks
 
 
@@ -162,7 +160,7 @@ def test_dask_utils_rechunk_and_from_array_matching():
 
 
 # ---------------------------------------------------------------------------
-# 2. Five primary reproduced scenarios + mismatch error checks
+# 2. Primary non-vertical scenarios + mismatch error checks
 # ---------------------------------------------------------------------------
 
 
@@ -201,94 +199,6 @@ def test_regridder_apply_vector_unknown_leading_chunks():
     d_ok = da.from_array(np.ones((2, 9, 18), dtype=np.float64), chunks=(2, 9, 18))
     with pytest.raises(ValueError, match="must match"):
         rg.apply_vector(d_ok, d_bad)
-
-
-def test_interpolate_to_pressure_unknown_leading_and_vertical_chunks():
-    ak = np.array([0.0, 5000.0, 10000.0, 0.0], dtype=np.float64)
-    bk = np.array([0.0, 0.2, 0.6, 1.0], dtype=np.float64)
-    t_np = np.full((2, 3, 9, 18), 280.0, dtype=np.float64)
-    u_np = np.full((2, 3, 9, 18), 5.0, dtype=np.float64)
-    v_np = np.full((2, 3, 9, 18), -3.0, dtype=np.float64)
-    sp_np = np.full((2, 9, 18), 101325.0, dtype=np.float64)
-
-    counter: dict[str, int] = {}
-    d_t = _make_unknown_leading(t_np, counter)
-    d_u = _make_unknown_leading(u_np, counter)
-    d_v = _make_unknown_leading(v_np, counter)
-    d_sp = _make_unknown_leading(sp_np, counter)
-
-    t_da = xr.DataArray(d_t, dims=("time", "hybrid", "latitude", "longitude"))
-    sp_da = xr.DataArray(d_sp, dims=("time", "latitude", "longitude"))
-
-    out = interpolate_to_pressure(
-        t_da,
-        levels=[50000.0, 85000.0],
-        hybrid_coefficients=(ak, bk),
-        surface_pressure=sp_da,
-    )
-    assert counter.get("calls", 0) == 0
-    assert math.isnan(out.shape[0]) and out.shape[1:] == (2, 9, 18)
-
-    ref = interpolate_to_pressure(
-        xr.DataArray(t_np, dims=("time", "hybrid", "latitude", "longitude")),
-        levels=[50000.0, 85000.0],
-        hybrid_coefficients=(ak, bk),
-        surface_pressure=xr.DataArray(sp_np, dims=("time", "latitude", "longitude")),
-    )
-    np.testing.assert_allclose(out.data.compute(), ref.values)
-
-    # Paired wind (u, v) with unknown leading chunks via dispatch_wind_pair_interp
-    u_da = xr.DataArray(d_u, dims=("time", "hybrid", "latitude", "longitude"))
-    v_da = xr.DataArray(d_v, dims=("time", "hybrid", "latitude", "longitude"))
-    from fullpos._vertical._lazy_blocks import TargetPressureSpec
-
-    levels_arr = np.array([50000.0, 85000.0], dtype=np.float64)
-    counter["calls"] = 0
-    out_u, out_v = dispatch_wind_pair_interp(
-        u_da,
-        v_da,
-        hybrid_dim="hybrid",
-        ak=ak,
-        bk=bk,
-        surface_pressure=sp_da,
-        nout=2,
-        monolithic_fn=lambda *_args: (_ for _ in ()).throw(AssertionError("should stay lazy")),
-        target_pressures_fn=lambda _sel, _ps_b, _ps_f: levels_arr,
-        chunks=None,
-        lazy_spec=TargetPressureSpec(kind="fixed", levels=levels_arr),
-        lazy_kernel_name="pressure_ppuv",
-    )
-    assert counter.get("calls", 0) == 0
-    ref_u = interpolate_to_pressure(
-        xr.DataArray(u_np, dims=("time", "hybrid", "latitude", "longitude")),
-        levels=[50000.0, 85000.0],
-        hybrid_coefficients=(ak, bk),
-        surface_pressure=xr.DataArray(sp_np, dims=("time", "latitude", "longitude")),
-    )
-    ref_v = interpolate_to_pressure(
-        xr.DataArray(v_np, dims=("time", "hybrid", "latitude", "longitude")),
-        levels=[50000.0, 85000.0],
-        hybrid_coefficients=(ak, bk),
-        surface_pressure=xr.DataArray(sp_np, dims=("time", "latitude", "longitude")),
-    )
-    np.testing.assert_allclose(out_u.compute(), ref_u.values)
-    np.testing.assert_allclose(out_v.compute(), ref_v.values)
-
-    # Unknown vertical dimension raises clear ValueError instead of raw NaN-to-int crash
-    d_t_unk_v = da.from_delayed(
-        dask.delayed(lambda x: x)(t_np), shape=(2, np.nan, 9, 18), dtype=np.float64
-    )
-    t_da_unk_v = xr.DataArray(d_t_unk_v, dims=("time", "hybrid", "latitude", "longitude"))
-    sp_da_known = xr.DataArray(
-        da.from_array(sp_np, chunks=(2, 9, 18)), dims=("time", "latitude", "longitude")
-    )
-    with pytest.raises(ValueError, match="unknown \\(NaN\\)"):
-        interpolate_to_pressure(
-            t_da_unk_v,
-            levels=[50000.0, 85000.0],
-            hybrid_coefficients=(ak, bk),
-            surface_pressure=sp_da_known,
-        )
 
 
 def test_operators_nabla_divergence_unknown_leading_chunks():

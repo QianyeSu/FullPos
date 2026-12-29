@@ -13,13 +13,6 @@ from typing import Any
 
 import numpy as np
 
-from .._dask_utils import (
-    chunks_equal as _chunks_equal,
-    dim_sizes_equal as _chunk_size_equal,
-    from_array_matching_chunks,
-    is_unknown_size as _is_unknown_size,
-    rechunk_matching,
-)
 from .._resource_budget import active_num_threads, scoped_threads
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..native import get_native_module, load_native_fn
@@ -98,6 +91,31 @@ def _unflatten_block_vertical(
     if v_axis == len(ref_shape) - 1:
         return arr
     return np.moveaxis(arr, -1, v_axis)
+
+
+def _is_unknown_size(size: Any) -> bool:
+    """Return True when a Dask dimension or chunk size is unknown (``nan``)."""
+    return isinstance(size, float) and math.isnan(size)
+
+
+def _chunk_size_equal(a: Any, b: Any) -> bool:
+    """Compare two Dask chunk sizes, treating ``(nan, nan)`` as matching."""
+    if _is_unknown_size(a) and _is_unknown_size(b):
+        return True
+    return bool(a == b)
+
+
+def _chunks_equal(
+    chunks_a: tuple[tuple[Any, ...], ...],
+    chunks_b: tuple[tuple[Any, ...], ...],
+) -> bool:
+    """Compare two Dask chunk tuples safely when unknown (``nan``) chunks are present."""
+    if len(chunks_a) != len(chunks_b):
+        return False
+    return all(
+        len(ax_a) == len(ax_b) and all(_chunk_size_equal(x, y) for x, y in zip(ax_a, ax_b))
+        for ax_a, ax_b in zip(chunks_a, chunks_b)
+    )
 
 
 def _align_labeled_aux(
@@ -224,17 +242,21 @@ def _align_lazy_inputs(
         if has_v:
             target_chunks = non_v_chunks[:v_axis] + (-1,) + non_v_chunks[v_axis:]
             if is_dask_array(raw):
-                arr = rechunk_matching(raw, target_chunks)
+                raw_non_v = raw.chunks[:v_axis] + raw.chunks[v_axis + 1 :]
+                if len(raw.chunks[v_axis]) == 1 and _chunks_equal(raw_non_v, non_v_chunks):
+                    arr = raw
+                else:
+                    arr = raw.rechunk(target_chunks)
             else:
-                arr = from_array_matching_chunks(raw, target_chunks)
+                arr = da.from_array(np.asarray(raw), chunks=target_chunks)
         else:
             if is_dask_array(raw):
-                arr = rechunk_matching(raw, non_v_chunks)
+                arr = raw if _chunks_equal(raw.chunks, non_v_chunks) else raw.rechunk(non_v_chunks)
             else:
                 np_arr = np.asarray(raw)
                 if not non_v_chunks and np_arr.ndim > 0:
                     np_arr = np_arr.reshape(())
-                arr = from_array_matching_chunks(np_arr, non_v_chunks)
+                arr = da.from_array(np_arr, chunks=non_v_chunks)
             arr = arr[(slice(None),) * v_axis + (None,)]
         aligned_aux.append(arr)
 
