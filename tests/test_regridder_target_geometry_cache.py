@@ -494,3 +494,158 @@ def test_cumulative_target_coord_allocation_reduction() -> None:
 
     cached_bytes = _measure_target_rad_bytes(lambda: rg.regrid_values(field))
     assert cached_bytes < 1024 * 1024  # < 1 MB total across 20 calls (vs ~330 MB uncached)
+
+
+def test_caller_input_arrays_remain_writable() -> None:
+    from fullpos.interpolation._geom_cache import _freeze_ro_array
+
+    # Direct check: _freeze_ro_array returns a zero-copy read-only view without mutating input flags
+    owned = np.arange(8, dtype=np.float64)
+    assert owned.base is None
+    assert owned.flags.writeable
+    frozen = _freeze_ro_array(owned)
+    assert isinstance(frozen, np.ndarray)
+    assert not frozen.flags.writeable
+    assert np.shares_memory(frozen, owned)
+    assert owned.flags.writeable
+    with pytest.raises(ValueError):
+        frozen[0] = -1.0
+    owned[0] = 42.0
+    assert owned[0] == 42.0
+
+    # End-to-end check with caller-owned arrays passed into CurvilinearGrid & UnstructuredGrid
+    lats_1d = np.linspace(-40.0, 40.0, 8)
+    lons_1d = np.linspace(0.0, 300.0, 10)
+    curv_lat, curv_lon = np.meshgrid(lats_1d, lons_1d, indexing="ij")
+    curv_lat = np.ascontiguousarray(curv_lat, dtype=np.float64)
+    curv_lon = np.ascontiguousarray(curv_lon, dtype=np.float64)
+    assert curv_lat.flags.writeable and curv_lon.flags.writeable
+
+    curv_grid = CurvilinearGrid(
+        lats_2d=curv_lat, lons_2d=curv_lon, periodic_x=False, tripolar_north=False
+    )
+    rng = np.random.default_rng(11)
+    u_lats = rng.uniform(-50.0, 50.0, size=32)
+    u_lons = rng.uniform(0.0, 360.0, size=32)
+    assert u_lats.flags.writeable and u_lons.flags.writeable
+    u_grid = UnstructuredGrid(lats=u_lats, lons=u_lons)
+
+    field = rng.standard_normal((curv_grid.ny, curv_grid.nx))
+    rg = Regridder(curv_grid, u_grid, method="knn", k=4)
+    _ = rg.regrid_values(field)
+
+    assert curv_lat.flags.writeable
+    assert curv_lon.flags.writeable
+    assert u_lats.flags.writeable
+    assert u_lons.flags.writeable
+    curv_lat[0, 0] = -39.5
+    curv_lon[0, 0] = 1.0
+    u_lats[0] = 0.0
+    u_lons[0] = 0.0
+
+
+def test_target_coords_returns_writable_copies_isolated_from_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+
+    # 1D regular lat-lon target coords
+    tgt_ll = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
+    rg_ll = Regridder(src, tgt_ll, method="bilinear")
+    coords_a = rg_ll.target_coords
+    assert coords_a["latitude"].flags.writeable
+    assert coords_a["longitude"].flags.writeable
+    orig_lat0 = float(coords_a["latitude"][0])
+    coords_a["latitude"][0] = -999.0
+
+    coords_b = rg_ll.target_coords
+    assert float(coords_b["latitude"][0]) == orig_lat0
+    cached_ll = rg_ll._get_geom_cache()._target_coords
+    assert cached_ll is not None
+    assert not cached_ll["latitude"].flags.writeable
+
+    # 2D ProjectedGrid target coords (single latlon_and_rotation call, writable copies)
+    rot_calls = 0
+    orig_rot = ProjectedGrid.latlon_and_rotation
+
+    def _spy_rot(self: ProjectedGrid):
+        nonlocal rot_calls
+        rot_calls += 1
+        return orig_rot(self)
+
+    monkeypatch.setattr(ProjectedGrid, "latlon_and_rotation", _spy_rot)
+    tgt_proj = _make_lambert_grid(nx=10, ny=8)
+    rg_proj = Regridder(src, tgt_proj, method="bilinear")
+
+    proj_a = rg_proj.target_coords
+    assert proj_a["x"].flags.writeable
+    assert proj_a["y"].flags.writeable
+    assert proj_a["latitude"][1].flags.writeable
+    assert proj_a["longitude"][1].flags.writeable
+    orig_proj_lat = float(proj_a["latitude"][1][0, 0])
+    proj_a["latitude"][1][0, 0] = -888.0
+
+    proj_b = rg_proj.target_coords
+    assert float(proj_b["latitude"][1][0, 0]) == orig_proj_lat
+    assert rot_calls == 1
+    cached_proj = rg_proj._get_geom_cache()._target_coords
+    assert cached_proj is not None
+    assert not cached_proj["latitude"][1].flags.writeable
+
+
+def test_regional_and_non_prepared_horizontal_paths_preserve_semantics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    regional_src = regular_latlon_grid(
+        latitudes=np.linspace(50.0, 30.0, 5),
+        longitudes=np.linspace(0.0, 30.0, 7),
+    )
+    tgt = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
+    field = np.ones((regional_src.nlat, regional_src.nlon), dtype=np.float64)
+
+    # Resolving basic source metadata must not eagerly invoke prepared-kernel validation
+    rg = Regridder(regional_src, tgt, method="bilinear")
+    src_meta = rg._get_geom_cache().get_horiz_source_meta(regional_src)
+    assert src_meta is not None
+    assert src_meta["source_shape"] == (regional_src.nlat, regional_src.nlon)
+    assert rg._get_geom_cache()._horiz_prepared_source_meta is None
+
+    # Invalid target_mask error must still be raised before prepared-kernel validation
+    bad_mask = np.ones((2, 2), dtype=bool)
+    with pytest.raises(ValueError) as ref_mask_exc:
+        regrid_values(
+            field,
+            source_grid=regional_src,
+            target_grid=tgt,
+            method="bilinear",
+            target_mask=bad_mask,
+        )
+    with pytest.raises(ValueError) as rg_mask_exc:
+        Regridder(regional_src, tgt, method="bilinear", target_mask=bad_mask).regrid_values(field)
+    assert str(rg_mask_exc.value) == str(ref_mask_exc.value)
+
+    # Standard prepared path raises the same ValueError as stateless regrid_values
+    with pytest.raises(ValueError, match="360 degrees"):
+        regrid_values(field, source_grid=regional_src, target_grid=tgt, method="bilinear")
+    with pytest.raises(ValueError, match="360 degrees"):
+        rg.regrid_values(field)
+    assert rg._get_geom_cache()._horiz_prepared_source_meta is None
+
+    # Non-prepared fallback kernel path must execute without raising prepared-kernel ValueError
+    fallback_calls = 0
+
+    def _custom_regular_kernel(field_in: np.ndarray, **kwargs: Any) -> np.ndarray:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        tgt_lats = kwargs["target_lats"]
+        return np.full(tgt_lats.shape, 7.25, dtype=np.float64)
+
+    monkeypatch.setattr(horiz_mod, "horizontal_regular_kernel", _custom_regular_kernel)
+    monkeypatch.setattr(horiz_mod, "horizontal_masked_regular_kernel", _custom_regular_kernel)
+    ref_fb = regrid_values(field, source_grid=regional_src, target_grid=tgt, method="bilinear")
+    out_fb = rg.regrid_values(field)
+    np.testing.assert_array_equal(out_fb, ref_fb)
+    assert fallback_calls == 2
+    assert rg._get_geom_cache()._horiz_prepared_source_meta is None
+

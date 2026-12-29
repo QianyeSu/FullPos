@@ -28,9 +28,6 @@ def _freeze_ro_array(arr: Any) -> Any:
         return arr
     if not arr.flags.writeable:
         return arr
-    if arr.base is None:
-        arr.setflags(write=False)
-        return arr
     view = arr.view()
     view.setflags(write=False)
     return view
@@ -76,6 +73,9 @@ class _PreparedGeometryCache:
         self.lock = threading.RLock()
         self._resolved_target: dict[str, Any] | None = None
         self._horiz_source_meta: dict[str, Any] | None = None
+        self._horiz_prepared_source_meta: (
+            tuple[bool, bool, bool, np.ndarray, float, np.ndarray, int] | None
+        ) = None
         self._conservative_source_spec: dict[str, Any] | None = None
         self._conservative_target_spec: dict[str, Any] | None = None
         self._unstructured_source_geom: dict[str, Any] | None = None
@@ -96,6 +96,7 @@ class _PreparedGeometryCache:
         with self.lock:
             self._resolved_target = None
             self._horiz_source_meta = None
+            self._horiz_prepared_source_meta = None
             self._conservative_source_spec = None
             self._conservative_target_spec = None
             self._unstructured_source_geom = None
@@ -139,7 +140,6 @@ class _PreparedGeometryCache:
             if cached is not None:
                 return cached
             from .horizontal import (
-                _prepare_source_for_prepared_kernels,
                 _resolve_source_geometry,
                 _resolve_source_pl,
             )
@@ -150,30 +150,52 @@ class _PreparedGeometryCache:
                 source_grid=source_grid,
                 values=np.empty(0, dtype=np.float64),
             )
-            flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
-                _prepare_source_for_prepared_kernels(
-                    src_lats=src_lats,
-                    src_lons=src_lons,
-                    nloen=nloen,
-                )
-            )
             meta = {
                 "nloen": _freeze_ro_array(nloen),
                 "source_shape": source_shape,
                 "src_lats": _freeze_ro_array(src_lats),
                 "src_lons": _freeze_ro_array(src_lons),
-                "prepared": (
-                    flip_lat,
-                    flip_lon,
-                    drop_seam,
-                    _freeze_ro_array(src_lats_rad),
-                    lon0,
-                    _freeze_ro_array(nloen_i32),
-                    nsrc_n,
-                ),
             }
             self._horiz_source_meta = meta
             return meta
+
+    def get_horiz_prepared_source_meta(
+        self, source_grid: Any
+    ) -> tuple[bool, bool, bool, np.ndarray, float, np.ndarray, int] | None:
+        if not self.matches_source(source_grid):
+            return None
+        if not isinstance(source_grid, (GaussianGrid, RegularLatLonGrid)):
+            return None
+        cached = self._horiz_prepared_source_meta
+        if cached is not None:
+            return cached
+        with self.lock:
+            cached = self._horiz_prepared_source_meta
+            if cached is not None:
+                return cached
+            src_meta = self.get_horiz_source_meta(source_grid)
+            if src_meta is None:
+                return None
+            from .horizontal import _prepare_source_for_prepared_kernels
+
+            flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
+                _prepare_source_for_prepared_kernels(
+                    src_lats=src_meta["src_lats"],
+                    src_lons=src_meta["src_lons"],
+                    nloen=src_meta["nloen"],
+                )
+            )
+            prepared = (
+                flip_lat,
+                flip_lon,
+                drop_seam,
+                _freeze_ro_array(src_lats_rad),
+                lon0,
+                _freeze_ro_array(nloen_i32),
+                nsrc_n,
+            )
+            self._horiz_prepared_source_meta = prepared
+            return prepared
 
     def get_conservative_target_spec(self, target_grid: Any) -> dict[str, Any] | None:
         if not self.matches_target(target_grid):

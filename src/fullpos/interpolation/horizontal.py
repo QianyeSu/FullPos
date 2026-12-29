@@ -847,7 +847,7 @@ def _build_horizontal_slab_runner(
     source_grid: Any,
     attrs: Any,
     out_dtype: np.dtype[Any],
-    _prepared_source_meta: tuple[bool, bool, bool, np.ndarray, float, np.ndarray, int] | None = None,
+    _prepared_geom: Any = None,
 ):
     """Build a shared slab-level kernel runner for regular/reduced/masked horizontal interpolation."""
     tgt_shape = resolved_target["shape"]
@@ -896,9 +896,14 @@ def _build_horizontal_slab_runner(
 
     prepared_meta = None
     if can_use_prepared or (not use_masked_base and missing_mode is not None and use_prepared_masked):
-        if _prepared_source_meta is not None:
+        prepared_source_meta = (
+            _prepared_geom.get_horiz_prepared_source_meta(source_grid)
+            if _prepared_geom is not None
+            else None
+        )
+        if prepared_source_meta is not None:
             flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
-                _prepared_source_meta
+                prepared_source_meta
             )
         else:
             flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
@@ -1125,7 +1130,7 @@ def _horizontal_interpolate(
         source_shape = cached_src_meta["source_shape"]
         src_lats = cached_src_meta["src_lats"]
         src_lons = cached_src_meta["src_lons"]
-        prepared_src_meta = cached_src_meta["prepared"]
+        runner_prepared_geom = _prepared_geom
     else:
         nloen = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
         source_shape, src_lats, src_lons = _resolve_source_geometry(
@@ -1133,7 +1138,7 @@ def _horizontal_interpolate(
             source_grid=source_grid,
             values=values,
         )
-        prepared_src_meta = None
+        runner_prepared_geom = None
     tgt_shape = resolved_target["shape"]
     tgt_mask_arr = _extract_target_mask_array(
         target_mask, tgt_shape, target_grid=resolved_target.get("grid")
@@ -1162,7 +1167,7 @@ def _horizontal_interpolate(
         source_grid=source_grid,
         attrs=None,
         out_dtype=out_dtype,
-        _prepared_source_meta=prepared_src_meta,
+        _prepared_geom=runner_prepared_geom,
     )
 
     def _exec_moved(

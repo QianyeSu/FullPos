@@ -671,7 +671,16 @@ class Regridder:
     @property
     def target_coords(self) -> dict[str, Any]:
         """Coordinate arrays suitable for constructing target xarray objects."""
-        return dict(self._get_geom_cache().get_target_coords(self.target_grid))
+        cached = self._get_geom_cache().get_target_coords(self.target_grid)
+        out: dict[str, Any] = {}
+        for key, val in cached.items():
+            if isinstance(val, tuple) and len(val) == 2 and isinstance(val[1], np.ndarray):
+                out[key] = (val[0], val[1].copy())
+            elif isinstance(val, np.ndarray):
+                out[key] = val.copy()
+            else:
+                out[key] = val
+        return out
 
     @property
     def info(self) -> dict[str, Any]:
