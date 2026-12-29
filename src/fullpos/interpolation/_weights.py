@@ -10,8 +10,10 @@ allocations.
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import json
+import math
 import mmap
 import os
 import struct
@@ -54,6 +56,40 @@ _HEADER_STRUCT = struct.Struct("<8sIIQQQQQQQQQ32s32s40s")
 _HEADER_PREFIX_END = 88  # bytes 0..88 covered by header_meta_sha256
 _DEFAULT_FPW_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
 _MIN_FPW_STREAM_CHUNK_BYTES = 4096
+DEFAULT_MAX_METADATA_BYTES = 16 * 1024 * 1024
+DEFAULT_MAX_GRID_METADATA_BYTES = 128 * 1024 * 1024
+_ZLIB_DECOMPRESS_CHUNK_BYTES = 256 * 1024
+_ALLOWED_NDARRAY_DTYPE_KINDS = frozenset({"b", "i", "u", "f", "c"})
+
+
+def _validate_non_negative_int(value: Any, *, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value}")
+    return value
+
+
+class _DecompressionBudget:
+    """Tracks cumulative decompressed bytes across all metadata ndarray entries."""
+
+    __slots__ = ("max_bytes", "used_bytes")
+
+    def __init__(self, max_bytes: int) -> None:
+        self.max_bytes = _validate_non_negative_int(max_bytes, name="max_metadata_bytes")
+        self.used_bytes = 0
+
+    @property
+    def remaining(self) -> int:
+        return self.max_bytes - self.used_bytes
+
+    def consume(self, nbytes: int) -> None:
+        if nbytes < 0 or nbytes > self.remaining:
+            raise ValueError(
+                f"decompressed .fpw metadata size {self.used_bytes + nbytes} bytes "
+                f"exceeds cumulative budget of {self.max_bytes} bytes"
+            )
+        self.used_bytes += nbytes
 
 
 def _resolve_fpw_stream_chunk_bytes(
@@ -149,11 +185,111 @@ def _encode_ndarray(arr: np.ndarray) -> dict[str, Any]:
     }
 
 
-def _decode_ndarray(spec: dict[str, Any]) -> np.ndarray:
-    raw = zlib.decompress(base64.b64decode(spec["__ndarray_zlib__"]))
-    dtype = np.dtype(spec["dtype"])
-    shape = tuple(int(dim) for dim in spec["shape"])
-    return np.frombuffer(raw, dtype=dtype).reshape(shape).copy()
+def _decode_ndarray(
+    spec: dict[str, Any],
+    *,
+    max_bytes: int | None = None,
+    budget: _DecompressionBudget | None = None,
+) -> np.ndarray:
+    if not isinstance(spec, dict):
+        raise ValueError(f"corrupt .fpw ndarray metadata: expected dict, got {type(spec).__name__}")
+    b64_payload = spec.get("__ndarray_zlib__")
+    if not isinstance(b64_payload, str):
+        raise ValueError("corrupt .fpw ndarray metadata: '__ndarray_zlib__' must be a base64 string")
+
+    dtype_spec = spec.get("dtype")
+    if not isinstance(dtype_spec, str):
+        raise ValueError(f"corrupt .fpw ndarray metadata: dtype must be a string, got {dtype_spec!r}")
+    try:
+        dtype = np.dtype(dtype_spec)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"unsupported or corrupt .fpw ndarray dtype {dtype_spec!r}: {exc}") from exc
+    if (
+        dtype.kind not in _ALLOWED_NDARRAY_DTYPE_KINDS
+        or dtype.hasobject
+        or dtype.fields is not None
+        or dtype.subdtype is not None
+        or dtype.itemsize <= 0
+    ):
+        raise ValueError(f"disallowed .fpw ndarray dtype {dtype_spec!r}")
+
+    raw_shape = spec.get("shape")
+    if not isinstance(raw_shape, (list, tuple)):
+        raise ValueError(f"corrupt .fpw ndarray metadata: shape must be a list, got {raw_shape!r}")
+    shape_dims: list[int] = []
+    for dim in raw_shape:
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+            raise ValueError(f"corrupt .fpw ndarray shape dimension: {dim!r}")
+        shape_dims.append(dim)
+    shape = tuple(shape_dims)
+
+    expected_bytes = math.prod(shape) * dtype.itemsize
+    if max_bytes is not None:
+        per_array_limit = _validate_non_negative_int(max_bytes, name="max_bytes")
+    elif budget is not None:
+        per_array_limit = budget.max_bytes
+    else:
+        per_array_limit = DEFAULT_MAX_METADATA_BYTES
+
+    if expected_bytes > per_array_limit:
+        raise ValueError(
+            f".fpw metadata ndarray expected size {expected_bytes} bytes "
+            f"exceeds limit of {per_array_limit} bytes"
+        )
+    if budget is not None and expected_bytes > budget.remaining:
+        raise ValueError(
+            f".fpw metadata ndarray expected size {expected_bytes} bytes "
+            f"exceeds remaining decompression budget of {budget.remaining} bytes "
+            f"(limit {budget.max_bytes} bytes)"
+        )
+
+    try:
+        compressed = base64.b64decode(b64_payload, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"corrupt base64 ndarray payload in .fpw metadata: {exc}") from exc
+
+    # Use max_out = expected_bytes + 1 so max_length is never 0 (which means
+    # unbounded in Python's zlib) and a valid stream of exact length cleanly
+    # consumes its trailer and sets eof=True, while any oversized stream stops
+    # after at most expected_bytes + 1 bytes.
+    max_out = expected_bytes + 1
+    decompressor = zlib.decompressobj()
+    buf = bytearray()
+    pending = compressed
+    try:
+        while True:
+            remaining_out = max_out - len(buf)
+            if remaining_out <= 0:
+                break
+            chunk_limit = min(_ZLIB_DECOMPRESS_CHUNK_BYTES, remaining_out)
+            chunk = decompressor.decompress(pending, chunk_limit)
+            if chunk:
+                buf.extend(chunk)
+            if decompressor.eof or not decompressor.unconsumed_tail:
+                break
+            pending = decompressor.unconsumed_tail
+        if not decompressor.eof and len(buf) < max_out:
+            tail = decompressor.flush(max_out - len(buf))
+            if tail:
+                buf.extend(tail)
+    except zlib.error as exc:
+        raise ValueError(f"corrupt zlib-compressed ndarray in .fpw metadata: {exc}") from exc
+
+    if decompressor.unconsumed_tail or not decompressor.eof or decompressor.unused_data:
+        raise ValueError(
+            f".fpw metadata ndarray zlib stream exceeded declared size of {expected_bytes} bytes "
+            f"or is malformed"
+        )
+    if len(buf) != expected_bytes:
+        raise ValueError(
+            f".fpw metadata ndarray decompressed size mismatch: "
+            f"expected {expected_bytes} bytes, got {len(buf)}"
+        )
+
+    if budget is not None:
+        budget.consume(expected_bytes)
+
+    return np.frombuffer(buf, dtype=dtype).reshape(shape)
 
 
 def _json_safe_value(value: Any) -> Any:
@@ -168,13 +304,28 @@ def _json_safe_value(value: Any) -> Any:
     return value
 
 
-def _restore_json_value(value: Any) -> Any:
+def _restore_json_value(
+    value: Any,
+    *,
+    max_bytes: int | None = None,
+    budget: _DecompressionBudget | None = None,
+) -> Any:
+    eff_budget = (
+        budget
+        if budget is not None
+        else _DecompressionBudget(
+            DEFAULT_MAX_METADATA_BYTES if max_bytes is None else max_bytes
+        )
+    )
     if isinstance(value, dict):
         if "__ndarray_zlib__" in value:
-            return _decode_ndarray(value)
-        return {k: _restore_json_value(v) for k, v in value.items()}
+            return _decode_ndarray(value, max_bytes=max_bytes, budget=eff_budget)
+        return {
+            k: _restore_json_value(v, max_bytes=max_bytes, budget=eff_budget)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
-        return [_restore_json_value(v) for v in value]
+        return [_restore_json_value(v, max_bytes=max_bytes, budget=eff_budget) for v in value]
     return value
 
 
@@ -380,7 +531,12 @@ def serialize_grid_spec(grid: Any) -> dict[str, Any]:
     raise TypeError(f"unsupported grid type for .fpw serialization: {type(grid).__name__}")
 
 
-def deserialize_grid_spec(spec: dict[str, Any]) -> Any:
+def deserialize_grid_spec(
+    spec: dict[str, Any],
+    *,
+    max_bytes: int | None = None,
+    budget: _DecompressionBudget | None = None,
+) -> Any:
     """Reconstruct a FullPos grid descriptor from metadata written by :func:`serialize_grid_spec`."""
     gtype = spec.get("type")
     if gtype == "GaussianGrid":
@@ -438,36 +594,60 @@ def deserialize_grid_spec(spec: dict[str, Any]) -> Any:
             name=spec.get("name"),
         )
     if gtype == "UnstructuredGrid":
+        eff_budget = (
+            budget
+            if budget is not None
+            else _DecompressionBudget(
+                DEFAULT_MAX_GRID_METADATA_BYTES if max_bytes is None else max_bytes
+            )
+        )
         return UnstructuredGrid(
-            lats=_decode_ndarray(spec["lats"]),
-            lons=_decode_ndarray(spec["lons"]),
+            lats=_decode_ndarray(spec["lats"], max_bytes=max_bytes, budget=eff_budget),
+            lons=_decode_ndarray(spec["lons"], max_bytes=max_bytes, budget=eff_budget),
             cell_areas=(
-                _decode_ndarray(spec["cell_areas"]) if spec.get("cell_areas") is not None else None
+                _decode_ndarray(spec["cell_areas"], max_bytes=max_bytes, budget=eff_budget)
+                if spec.get("cell_areas") is not None
+                else None
             ),
             triangles=(
-                _decode_ndarray(spec["triangles"]) if spec.get("triangles") is not None else None
+                _decode_ndarray(spec["triangles"], max_bytes=max_bytes, budget=eff_budget)
+                if spec.get("triangles") is not None
+                else None
             ),
-            quads=_decode_ndarray(spec["quads"]) if spec.get("quads") is not None else None,
+            quads=(
+                _decode_ndarray(spec["quads"], max_bytes=max_bytes, budget=eff_budget)
+                if spec.get("quads") is not None
+                else None
+            ),
             cell_offsets=(
-                _decode_ndarray(spec["cell_offsets"])
+                _decode_ndarray(spec["cell_offsets"], max_bytes=max_bytes, budget=eff_budget)
                 if spec.get("cell_offsets") is not None
                 else None
             ),
             cell_vertices=(
-                _decode_ndarray(spec["cell_vertices"])
+                _decode_ndarray(spec["cell_vertices"], max_bytes=max_bytes, budget=eff_budget)
                 if spec.get("cell_vertices") is not None
                 else None
             ),
             name=str(spec.get("name", "unstructured")),
         )
     if gtype == "CurvilinearGrid":
+        eff_budget = (
+            budget
+            if budget is not None
+            else _DecompressionBudget(
+                DEFAULT_MAX_GRID_METADATA_BYTES if max_bytes is None else max_bytes
+            )
+        )
         return CurvilinearGrid(
-            lats_2d=_decode_ndarray(spec["lats_2d"]),
-            lons_2d=_decode_ndarray(spec["lons_2d"]),
+            lats_2d=_decode_ndarray(spec["lats_2d"], max_bytes=max_bytes, budget=eff_budget),
+            lons_2d=_decode_ndarray(spec["lons_2d"], max_bytes=max_bytes, budget=eff_budget),
             periodic_x=bool(spec.get("periodic_x", False)),
             tripolar_north=bool(spec.get("tripolar_north", False)),
             cell_areas=(
-                _decode_ndarray(spec["cell_areas"]) if spec.get("cell_areas") is not None else None
+                _decode_ndarray(spec["cell_areas"], max_bytes=max_bytes, budget=eff_budget)
+                if spec.get("cell_areas") is not None
+                else None
             ),
             name=str(spec.get("name", "curvilinear")),
         )
@@ -708,15 +888,28 @@ def read_fpw(
     verify_checksum: bool = True,
     chunk_bytes: int | None = None,
     budget: Any = None,
+    max_metadata_bytes: int | None = None,
 ) -> LoadedFpwWeights:
     """Load and validate a ``.fpw`` weight file, returning read-only ``mmap`` views when enabled.
 
     Verifies magic/version, 64-byte section alignment, non-overlapping bounds, header/JSON
     SHA-256, and source/target geometry hashes. Set ``verify_checksum=False`` to skip
     the full-array payload SHA-256 pass on trusted local files for faster cold opens.
+
+    ``max_metadata_bytes`` overrides the cumulative byte cap for zlib-compressed
+    metadata arrays decoded from JSON (default: 16 MiB for ``method_kwargs`` +
+    ``weight_metadata`` and 128 MiB for ``UnstructuredGrid`` / ``CurvilinearGrid``
+    coordinate arrays).
     """
     if sys.byteorder != "little":
         raise NotImplementedError(".fpw weight loading requires a little-endian host")
+    if max_metadata_bytes is not None:
+        shared_decomp_budget = _DecompressionBudget(max_metadata_bytes)
+        grid_decomp_budget = shared_decomp_budget
+        meta_decomp_budget = shared_decomp_budget
+    else:
+        grid_decomp_budget = _DecompressionBudget(DEFAULT_MAX_GRID_METADATA_BYTES)
+        meta_decomp_budget = _DecompressionBudget(DEFAULT_MAX_METADATA_BYTES)
 
     src_path = Path(path)
     if not src_path.is_file():
@@ -810,12 +1003,18 @@ def read_fpw(
         if int(meta.get("n_src", -1)) != n_src or int(meta.get("n_tgt", -1)) != n_tgt or int(meta.get("nnz", -1)) != nnz:
             raise ValueError(f".fpw metadata shape mismatch vs header in {src_path}")
 
-        source_grid = deserialize_grid_spec(meta["source_grid"])
-        target_grid = deserialize_grid_spec(meta["target_grid"])
+        source_grid = deserialize_grid_spec(meta["source_grid"], budget=grid_decomp_budget)
+        target_grid = deserialize_grid_spec(meta["target_grid"], budget=grid_decomp_budget)
         if _grid_geometry_hash(source_grid) != meta.get("source_geometry_hash"):
             raise ValueError(f"source grid geometry hash mismatch in {src_path}")
         if _grid_geometry_hash(target_grid) != meta.get("target_geometry_hash"):
             raise ValueError(f"target grid geometry hash mismatch in {src_path}")
+        method_kwargs = _restore_json_value(
+            meta.get("method_kwargs", {}), budget=meta_decomp_budget
+        )
+        weight_metadata = _restore_json_value(
+            meta.get("weight_metadata", {}), budget=meta_decomp_budget
+        )
 
         eff_chunk_bytes = _resolve_fpw_stream_chunk_bytes(
             total_file_size - row_ptr_offset,
@@ -883,7 +1082,7 @@ def read_fpw(
             source_grid=source_grid,
             target_grid=target_grid,
             method=str(meta["method"]),
-            method_kwargs=_restore_json_value(meta.get("method_kwargs", {})),
+            method_kwargs=method_kwargs,
             polar_mode=str(meta.get("polar_mode", "legacy")),
             missing_policy=str(meta.get("missing_policy", "error")),
             nonlinear=meta.get("nonlinear"),
@@ -895,7 +1094,7 @@ def read_fpw(
             weights=weights,
             mmap_enabled=bool(mmap_mode),
             flags=int(flags),
-            weight_metadata=_restore_json_value(meta.get("weight_metadata", {})),
+            weight_metadata=weight_metadata,
             _mmap_file=f,
             _mmap_buf=mm,
         )
