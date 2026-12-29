@@ -21,6 +21,7 @@ from .._resource_budget import (
     resource_budget,
     scoped_threads,
 )
+from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
@@ -2080,6 +2081,7 @@ def diagnose_tcwv(
         else:
             assert is_dataarray(specific_humidity)
             q_da = specific_humidity
+        q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
 
         vdim = _detect_vertical_dim(q_da, vertical_dim)
         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
@@ -2126,6 +2128,9 @@ def diagnose_tcwv(
                 constants=tc,
             )
 
+    specific_humidity, _ = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
     arr = np.asarray(specific_humidity)
     norm_axis = _validate_nd_axis(arr, axis)
     work_dtype = _resolve_work_dtype(arr)
@@ -2238,6 +2243,9 @@ def diagnose_ivt(
         vdim = _detect_vertical_dim(q_da, vertical_dim)
         u_da = _align_matching_da(u, q_da, vdim, "u", xr_mod)
         v_da = _align_matching_da(v, q_da, vdim, "v", xr_mod)
+        q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
+        u_da, _ = convert_to_si(u_da, "wind_speed", name="u")
+        v_da, _ = convert_to_si(v_da, "wind_speed", name="v")
 
         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             q_da,
@@ -2587,6 +2595,15 @@ def diagnose_column_energy(
         )
         u_da = None if u is None else _align_matching_da(u, t_da, vdim, "u", xr_mod)
         v_da = None if v is None else _align_matching_da(v, t_da, vdim, "v", xr_mod)
+        t_da, _ = convert_to_si(t_da, "temperature", name="temperature")
+        if q_da is not None:
+            q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
+        if phi_da is not None:
+            phi_da, _ = convert_to_si(phi_da, "geopotential", name="geopotential")
+        if u_da is not None:
+            u_da, _ = convert_to_si(u_da, "wind_speed", name="u")
+        if v_da is not None:
+            v_da, _ = convert_to_si(v_da, "wind_speed", name="v")
 
         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             t_da,
@@ -2601,6 +2618,8 @@ def diagnose_column_energy(
         orog_da = _normalize_da_surface_field(
             orography_geopotential, t_da, vdim, "orography_geopotential", xr_mod
         )
+        if orog_da is not None:
+            orog_da, _ = convert_to_si(orog_da, "geopotential", name="orography_geopotential")
         pt_da = _normalize_da_surface_field(p_top, t_da, vdim, "p_top", xr_mod)
         pb_da = _normalize_da_surface_field(p_bottom, t_da, vdim, "p_bottom", xr_mod)
 

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._units import convert_to_si
 from .._xarray_compat import is_dataarray, is_dataset
 
 if TYPE_CHECKING:
@@ -330,6 +331,7 @@ def _resolve_temperature(
             "temperature must have the same dimensions and shape as the interpolated fields"
         )
     _validate_same_coords(reference, temperature)
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
     return temperature
 
 
@@ -359,6 +361,9 @@ def _resolve_specific_humidity(
             "specific_humidity must have the same dimensions and shape as the interpolated fields"
         )
     _validate_same_coords(reference, specific_humidity)
+    specific_humidity, _ = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
     return specific_humidity
 
 

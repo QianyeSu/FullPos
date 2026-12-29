@@ -28,6 +28,10 @@ io = [
     "netCDF4",
     "h5netcdf",
 ]
+units = [
+    "pint",
+    "pint-xarray",
+]
 dev = [
     "pytest",
     "pytest-cov",
