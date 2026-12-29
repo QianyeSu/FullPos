@@ -41,8 +41,16 @@ _OBJECT_EXPORTS = {
     "EddyDiffusivityConstantsLike": ("fullpos.physics", "EddyDiffusivityConstantsLike"),
     "Eqsam4ClimConstants": ("fullpos.physics", "Eqsam4ClimConstants"),
     "Eqsam4ClimConstantsLike": ("fullpos.physics", "Eqsam4ClimConstantsLike"),
+    "FullposBackendError": ("fullpos.errors", "FullposBackendError"),
     "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
     "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
+    "FullposDimensionError": ("fullpos.errors", "FullposDimensionError"),
+    "FullposError": ("fullpos.errors", "FullposError"),
+    "FullposGridError": ("fullpos.errors", "FullposGridError"),
+    "FullposNotImplementedError": ("fullpos.errors", "FullposNotImplementedError"),
+    "FullposNumericalError": ("fullpos.errors", "FullposNumericalError"),
+    "FullposTypeError": ("fullpos.errors", "FullposTypeError"),
+    "FullposValueError": ("fullpos.errors", "FullposValueError"),
     "HardwareSnapshot": ("fullpos._resource_budget", "HardwareSnapshot"),
     "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "HybridDynamicsConstants": ("fullpos.vertical", "HybridDynamicsConstants"),
@@ -463,6 +471,16 @@ if TYPE_CHECKING:
         backend_info as backend_info,
         capabilities as capabilities,
         doctor as doctor,
+    )
+    from .errors import (
+        FullposBackendError as FullposBackendError,
+        FullposDimensionError as FullposDimensionError,
+        FullposError as FullposError,
+        FullposGridError as FullposGridError,
+        FullposNotImplementedError as FullposNotImplementedError,
+        FullposNumericalError as FullposNumericalError,
+        FullposTypeError as FullposTypeError,
+        FullposValueError as FullposValueError,
     )
     from .filters import (
         SpectralFilter as SpectralFilter,
