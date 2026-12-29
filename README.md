@@ -153,6 +153,21 @@ pip install "gribx>=0.5.0"    # pure-Rust GRIB1/GRIB2 reader & writer (optional 
 
 Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores). For multi-process pools and low-RAM (`<= 32 GiB`) personal machines, use `plan_worker_pool(...)` / `plan_vertical_chunk_levels(...)` with optional `PlannerPolicy` to prevent RSS duplication, swap, and thread oversubscription.
 
+### Verifying GitHub Release Assets
+
+Each tagged release publishes GitHub Artifact Attestations (SLSA build provenance) alongside `SHA256SUMS.txt` for all binary wheels. To verify a wheel downloaded from [GitHub Releases](https://github.com/QianyeSu/FullPos/releases):
+
+```bash
+# Verify cryptographic SLSA build provenance with GitHub CLI
+gh attestation verify fullpos-*.whl --repo QianyeSu/FullPos
+gh attestation verify SHA256SUMS.txt --repo QianyeSu/FullPos
+
+# Verify SHA-256 checksums against SHA256SUMS.txt
+sha256sum -c SHA256SUMS.txt
+```
+
+If you downloaded only a single wheel alongside `SHA256SUMS.txt`, pass `--ignore-missing` (`sha256sum -c --ignore-missing SHA256SUMS.txt`).
+
 ### 1. Spectral Regridding &amp; Wind Synthesis
 
 ```python
