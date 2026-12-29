@@ -22,7 +22,7 @@ use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Resu
 use rayon::prelude::*;
 
 use crate::execution::{
-    update_last_finite_bottom_up, validate_bottom_up_chunk_field, validate_top_down_fields,
+    validate_and_update_bottom_up_chunks, validate_top_down_fields, BottomUpOrderField,
     VerticalOrder,
 };
 use crate::moist_thermo::foealfcu_with_span;
@@ -417,7 +417,17 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             })
             .collect();
         let done_count = cols.iter().filter(|c| c.done != 0).count();
-        let p_sfc_init: Vec<f64> = p_sfc.iter().map(|v| v.to_f64()).collect();
+        let p_sfc_init: Vec<f64> = p_sfc
+            .iter()
+            .map(|v| {
+                let p = v.to_f64();
+                if p.is_finite() && p > 0.0 {
+                    p
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect();
         let geoh_sfc_init: Vec<f64> = geoh_sfc.iter().map(|v| v.to_f64()).collect();
 
         Ok(Self {
@@ -535,75 +545,38 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
                     .to_string(),
             ));
         }
-        let caller = "StreamingLightningAccumulator::feed_chunk";
-        validate_bottom_up_chunk_field(
-            caller,
-            "p",
-            p,
+        let _ = validate_and_update_bottom_up_chunks(
+            "StreamingLightningAccumulator::feed_chunk",
             k_start,
             chunk_levels,
             self.ncol,
-            &self.last_p,
-            VerticalOrder::Pressure,
+            &mut [
+                BottomUpOrderField {
+                    name: "p",
+                    slice: p,
+                    last_finite: &mut self.last_p,
+                    order: VerticalOrder::Pressure,
+                },
+                BottomUpOrderField {
+                    name: "p_half_top",
+                    slice: p_half_top,
+                    last_finite: &mut self.last_p_half,
+                    order: VerticalOrder::Pressure,
+                },
+                BottomUpOrderField {
+                    name: "geoh_top",
+                    slice: geoh_top,
+                    last_finite: &mut self.last_geoh,
+                    order: VerticalOrder::Geopotential,
+                },
+                BottomUpOrderField {
+                    name: "geof",
+                    slice: geof,
+                    last_finite: &mut self.last_geof,
+                    order: VerticalOrder::Geopotential,
+                },
+            ],
         )?;
-        validate_bottom_up_chunk_field(
-            caller,
-            "p_half_top",
-            p_half_top,
-            k_start,
-            chunk_levels,
-            self.ncol,
-            &self.last_p_half,
-            VerticalOrder::Pressure,
-        )?;
-        validate_bottom_up_chunk_field(
-            caller,
-            "geoh_top",
-            geoh_top,
-            k_start,
-            chunk_levels,
-            self.ncol,
-            &self.last_geoh,
-            VerticalOrder::Geopotential,
-        )?;
-        validate_bottom_up_chunk_field(
-            caller,
-            "geof",
-            geof,
-            k_start,
-            chunk_levels,
-            self.ncol,
-            &self.last_geof,
-            VerticalOrder::Geopotential,
-        )?;
-        update_last_finite_bottom_up(
-            p,
-            chunk_levels,
-            self.ncol,
-            &mut self.last_p,
-            VerticalOrder::Pressure,
-        );
-        update_last_finite_bottom_up(
-            p_half_top,
-            chunk_levels,
-            self.ncol,
-            &mut self.last_p_half,
-            VerticalOrder::Pressure,
-        );
-        update_last_finite_bottom_up(
-            geoh_top,
-            chunk_levels,
-            self.ncol,
-            &mut self.last_geoh,
-            VerticalOrder::Geopotential,
-        );
-        update_last_finite_bottom_up(
-            geof,
-            chunk_levels,
-            self.ncol,
-            &mut self.last_geof,
-            VerticalOrder::Geopotential,
-        );
 
         self.expected_k_stop = k_start;
         if self.all_done() {
@@ -746,6 +719,7 @@ fn feed_lightning_mode<
                     || !ps_bot.is_finite()
                     || !qpf_k.is_finite()
                     || pk <= 0.0
+                    || ph_top < 0.0
                     || tk <= 0.0
                 {
                     c.flags |= FLAG_POISONED;

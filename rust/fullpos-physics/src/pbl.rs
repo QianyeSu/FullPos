@@ -31,7 +31,10 @@ use fullpos_core::{
 };
 use rayon::prelude::*;
 
-use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
+use crate::execution::{
+    adaptive_tile_plan, validate_and_update_bottom_up_chunks, validate_top_down_field,
+    BottomUpOrderField, VerticalOrder,
+};
 use crate::moist_thermo::{resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants};
 
 /// Gravity scaling factor for non-small-planet OpenIFS CY49R1 (`YOMDYNCORE::RPLRG`).
@@ -680,180 +683,6 @@ fn check_chunk_slices<T>(
     Ok(chunk_levels)
 }
 
-#[cold]
-#[inline(never)]
-fn top_down_order_err(
-    caller: &str,
-    level: usize,
-    field: &str,
-    cmp: &str,
-    cur: f64,
-    prev: f64,
-) -> FullposError {
-    FullposError::InvalidArgument(format!(
-        "{caller}: expected top-down vertical ordering (level {level} has {field}={cur} {cmp} lower level {field}={prev})",
-    ))
-}
-
-#[inline(always)]
-fn check_row_top_down<T: FullposFloat>(
-    caller: &str,
-    glob_k: usize,
-    row: &[T],
-    prev: &mut [f64],
-    is_geom: bool,
-) -> Result<()> {
-    for (cur_t, slot) in row.iter().zip(prev.iter_mut()) {
-        let cur = cur_t.to_f64();
-        if cur.is_finite() {
-            let p = *slot;
-            let bad = if is_geom { cur < p } else { cur > p };
-            if bad {
-                return Err(top_down_order_err(
-                    caller,
-                    glob_k,
-                    if is_geom { "geom" } else { "p" },
-                    if is_geom { "<" } else { ">" },
-                    cur,
-                    p,
-                ));
-            }
-            *slot = cur;
-        }
-    }
-    Ok(())
-}
-
-#[inline]
-fn commit_col_top_down_tile<T: FullposFloat>(
-    chunk_levels: usize,
-    ncol: usize,
-    start: usize,
-    slice: &[T],
-    dst: &mut [f64],
-) {
-    let exit_row = &slice[start..start + dst.len()];
-    for (lj, (slot, v)) in dst.iter_mut().zip(exit_row).enumerate() {
-        let f = v.to_f64();
-        if f.is_finite() {
-            *slot = f;
-        } else {
-            for lk in 1..chunk_levels {
-                let cur = slice[lk * ncol + start + lj].to_f64();
-                if cur.is_finite() {
-                    *slot = cur;
-                    break;
-                }
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn validate_top_down_geom_and_p<T: FullposFloat>(
-    caller: &str,
-    k_start: usize,
-    chunk_levels: usize,
-    ncol: usize,
-    geom: &[T],
-    p: Option<&[T]>,
-    last_finite_geom: &mut [f64],
-    mut last_finite_p: Option<&mut [f64]>,
-) -> Result<()> {
-    if ncol == 0 || chunk_levels == 0 {
-        return Ok(());
-    }
-    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
-    let ntiles = ncol.div_ceil(tile_cols);
-    let lp_ref = last_finite_p.as_deref();
-
-    let check_tile = |tile_idx: usize| -> Result<()> {
-        let start = tile_idx * tile_cols;
-        let w = (ncol - start).min(tile_cols);
-        let mut prev_g = [f64::NAN; STREAM_TILE_COLS];
-        prev_g[..w].copy_from_slice(&last_finite_geom[start..start + w]);
-        if let (Some(p_slice), Some(lp)) = (p, lp_ref) {
-            let mut prev_p = [f64::NAN; STREAM_TILE_COLS];
-            prev_p[..w].copy_from_slice(&lp[start..start + w]);
-            for lk in (0..chunk_levels).rev() {
-                let row_off = lk * ncol + start;
-                let glob_k = k_start + lk;
-                check_row_top_down(
-                    caller,
-                    glob_k,
-                    &geom[row_off..row_off + w],
-                    &mut prev_g[..w],
-                    true,
-                )?;
-                check_row_top_down(
-                    caller,
-                    glob_k,
-                    &p_slice[row_off..row_off + w],
-                    &mut prev_p[..w],
-                    false,
-                )?;
-            }
-        } else {
-            for lk in (0..chunk_levels).rev() {
-                let row_off = lk * ncol + start;
-                check_row_top_down(
-                    caller,
-                    k_start + lk,
-                    &geom[row_off..row_off + w],
-                    &mut prev_g[..w],
-                    true,
-                )?;
-            }
-        }
-        Ok(())
-    };
-
-    if par {
-        (0..ntiles).into_par_iter().try_for_each(check_tile)?;
-    } else {
-        (0..ntiles).try_for_each(check_tile)?;
-    }
-
-    if let Some(lp_mut) = last_finite_p.as_deref_mut() {
-        let commit_pair = |(tile_idx, (g_dst, p_dst)): (usize, (&mut [f64], &mut [f64]))| {
-            let start = tile_idx * tile_cols;
-            commit_col_top_down_tile(chunk_levels, ncol, start, geom, g_dst);
-            if let Some(p_slice) = p {
-                commit_col_top_down_tile(chunk_levels, ncol, start, p_slice, p_dst);
-            }
-        };
-        if par {
-            last_finite_geom
-                .par_chunks_mut(tile_cols)
-                .zip(lp_mut.par_chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(commit_pair);
-        } else {
-            last_finite_geom
-                .chunks_mut(tile_cols)
-                .zip(lp_mut.chunks_mut(tile_cols))
-                .enumerate()
-                .for_each(commit_pair);
-        }
-    } else {
-        let commit_geom = |(tile_idx, g_dst): (usize, &mut [f64])| {
-            commit_col_top_down_tile(chunk_levels, ncol, tile_idx * tile_cols, geom, g_dst);
-        };
-        if par {
-            last_finite_geom
-                .par_chunks_mut(tile_cols)
-                .enumerate()
-                .for_each(commit_geom);
-        } else {
-            last_finite_geom
-                .chunks_mut(tile_cols)
-                .enumerate()
-                .for_each(commit_geom);
-        }
-    }
-    Ok(())
-}
-
 #[inline(always)]
 fn pow_pos_fast(x: f64, exp: f64) -> f64 {
     if x > 0.0 {
@@ -1092,15 +921,17 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
             self.tracker.expected_k_stop,
             &[("u", u), ("v", v), ("t", t), ("q", q), ("geom", geom)],
         )?;
-        validate_top_down_geom_and_p(
+        let _ = validate_and_update_bottom_up_chunks(
             "StreamingPblHeightAccumulator::feed_chunk",
             k_start,
             chunk_levels,
             self.tracker.ncol,
-            geom,
-            None,
-            &mut self.last_finite_geom,
-            None,
+            &mut [BottomUpOrderField {
+                name: "geom",
+                slice: geom,
+                last_finite: &mut self.last_finite_geom,
+                order: VerticalOrder::Geopotential,
+            }],
         )?;
         self.tracker.expected_k_stop = k_start;
         if self.tracker.all_done() {
@@ -1841,38 +1672,74 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
             self.tracker.expected_k_stop,
             &[("t", t), ("q", q), ("p", p), ("geom", geom)],
         )?;
-        validate_top_down_geom_and_p(
+        let has_invalid_p = validate_and_update_bottom_up_chunks(
             "StreamingInversionAccumulator::feed_chunk",
             k_start,
             chunk_levels,
             self.tracker.ncol,
-            geom,
-            Some(p),
-            &mut self.last_finite_geom,
-            Some(&mut self.last_finite_p),
+            &mut [
+                BottomUpOrderField {
+                    name: "geom",
+                    slice: geom,
+                    last_finite: &mut self.last_finite_geom,
+                    order: VerticalOrder::Geopotential,
+                },
+                BottomUpOrderField {
+                    name: "p",
+                    slice: p,
+                    last_finite: &mut self.last_finite_p,
+                    order: VerticalOrder::Pressure,
+                },
+            ],
         )?;
         self.tracker.expected_k_stop = k_start;
-        if self.consts.is_default {
-            self.feed_chunk_typed(
+        let (inv_g, p_upper_target, p_mid_target, inv_max_z) = if self.consts.is_default {
+            (
+                1.0 / DefaultThermo.g(),
+                DefaultPbl.eis_p_upper_pa(),
+                DefaultPbl.eis_p_mid_pa(),
+                DefaultPbl.inversion_search_max_z_m(),
+            )
+        } else {
+            (
+                1.0 / self.consts.custom_tc.g(),
+                self.consts.custom_pc.eis_p_upper_pa(),
+                self.consts.custom_pc.eis_p_mid_pa(),
+                self.consts.custom_pc.inversion_search_max_z_m(),
+            )
+        };
+        if has_invalid_p {
+            self.feed_chunk_inner::<true>(
                 t,
                 q,
                 p,
                 geom,
                 k_start,
                 chunk_levels,
-                DefaultThermo,
-                DefaultPbl,
+                inv_g,
+                p_upper_target,
+                p_mid_target,
+                inv_max_z,
             );
         } else {
-            let tc = self.consts.custom_tc;
-            let pc = self.consts.custom_pc;
-            self.feed_chunk_typed(t, q, p, geom, k_start, chunk_levels, tc, pc);
+            self.feed_chunk_inner::<false>(
+                t,
+                q,
+                p,
+                geom,
+                k_start,
+                chunk_levels,
+                inv_g,
+                p_upper_target,
+                p_mid_target,
+                inv_max_z,
+            );
         }
         Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn feed_chunk_typed<C: ThermoConstSource, P: PblConstSource>(
+    fn feed_chunk_inner<const CHECK_INVALID_P: bool>(
         &mut self,
         t: &[T],
         q: &[T],
@@ -1880,15 +1747,13 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
         geom: &[T],
         k_start: usize,
         chunk_levels: usize,
-        tc: C,
-        pc: P,
+        inv_g: f64,
+        p_upper_target: f64,
+        p_mid_target: f64,
+        inv_max_z: f64,
     ) {
         let ncol = self.tracker.ncol;
         let nlev = self.tracker.nlev;
-        let inv_g = 1.0 / tc.g();
-        let p_upper_target = pc.eis_p_upper_pa();
-        let p_mid_target = pc.eis_p_mid_pa();
-        let inv_max_z = pc.inversion_search_max_z_m();
         let k_upper_opt = self.k_upper;
         let k_mid_opt = self.k_mid;
         let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
@@ -1911,6 +1776,7 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                         c.q_sfc = qk;
                         c.p_sfc = pk;
                     }
+                    let p_invalid = CHECK_INVALID_P && (!pk.is_finite() || pk <= 0.0);
                     match k_upper_opt {
                         Some(ku) => {
                             if k_glob == ku {
@@ -1920,7 +1786,7 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                             }
                         }
                         None => {
-                            if pk.is_nan() {
+                            if CHECK_INVALID_P && p_invalid {
                                 if c.best_upper_diff >= 0.0 {
                                     c.best_upper_diff = -1.0;
                                     c.t_upper = f64::NAN;
@@ -1945,7 +1811,7 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                             }
                         }
                         None => {
-                            if pk.is_nan() {
+                            if CHECK_INVALID_P && p_invalid {
                                 if c.best_mid_diff >= 0.0 {
                                     c.best_mid_diff = -1.0;
                                     c.p_mid = f64::NAN;
@@ -1958,6 +1824,10 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
                                 }
                             }
                         }
+                    }
+                    if CHECK_INVALID_P && p_invalid {
+                        c.p_sfc = f64::NAN;
+                        c.inv_nan = 1;
                     }
 
                     if (zk.is_nan()
@@ -3286,22 +3156,51 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
         if let Some(ref r) = refr_out {
             check_len("refractivity", r, chunk_levels * self.tracker.ncol)?;
         }
-        validate_top_down_geom_and_p(
+        let has_invalid_p = validate_and_update_bottom_up_chunks(
             "StreamingDuctingAccumulator::feed_chunk",
             k_start,
             chunk_levels,
             self.tracker.ncol,
-            geom,
-            Some(p),
-            &mut self.last_finite_geom,
-            Some(&mut self.last_finite_p),
+            &mut [
+                BottomUpOrderField {
+                    name: "geom",
+                    slice: geom,
+                    last_finite: &mut self.last_finite_geom,
+                    order: VerticalOrder::Geopotential,
+                },
+                BottomUpOrderField {
+                    name: "p",
+                    slice: p,
+                    last_finite: &mut self.last_finite_p,
+                    order: VerticalOrder::Pressure,
+                },
+            ],
         )?;
         self.tracker.expected_k_stop = k_start;
         if refr_out.is_none() && self.tracker.all_done() {
             return Ok(true);
         }
-        if self.consts.is_default {
-            self.feed_chunk_typed(
+        let (inv_g, retv, c1, c2, curv, zmax) = if self.consts.is_default {
+            (
+                1.0 / DefaultThermo.g(),
+                DefaultThermo.retv(),
+                DefaultPbl.duct_c1(),
+                DefaultPbl.duct_c2(),
+                DefaultPbl.duct_earth_curvature(),
+                DefaultPbl.duct_zmax_m(),
+            )
+        } else {
+            (
+                1.0 / self.consts.custom_tc.g(),
+                self.consts.custom_tc.retv(),
+                self.consts.custom_pc.duct_c1(),
+                self.consts.custom_pc.duct_c2(),
+                self.consts.custom_pc.duct_earth_curvature(),
+                self.consts.custom_pc.duct_zmax_m(),
+            )
+        };
+        if has_invalid_p {
+            self.feed_chunk_inner::<true>(
                 t,
                 q,
                 p,
@@ -3309,19 +3208,35 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                 k_start,
                 chunk_levels,
                 refr_out,
-                DefaultThermo,
-                DefaultPbl,
+                inv_g,
+                retv,
+                c1,
+                c2,
+                curv,
+                zmax,
             )?;
         } else {
-            let tc = self.consts.custom_tc;
-            let pc = self.consts.custom_pc;
-            self.feed_chunk_typed(t, q, p, geom, k_start, chunk_levels, refr_out, tc, pc)?;
+            self.feed_chunk_inner::<false>(
+                t,
+                q,
+                p,
+                geom,
+                k_start,
+                chunk_levels,
+                refr_out,
+                inv_g,
+                retv,
+                c1,
+                c2,
+                curv,
+                zmax,
+            )?;
         }
         Ok(self.tracker.all_done())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn feed_chunk_typed<C: ThermoConstSource, P: PblConstSource>(
+    fn feed_chunk_inner<const CHECK_INVALID_P: bool>(
         &mut self,
         t: &[T],
         q: &[T],
@@ -3330,20 +3245,18 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
         k_start: usize,
         chunk_levels: usize,
         refr_out: Option<&mut [T]>,
-        tc: C,
-        pc: P,
+        inv_g: f64,
+        retv: f64,
+        c1: f64,
+        c2: f64,
+        curv: f64,
+        zmax: f64,
     ) -> Result<()> {
         let ncol = self.tracker.ncol;
         let nlev = self.tracker.nlev;
         if ncol == 0 {
             return Ok(());
         }
-        let inv_g = 1.0 / tc.g();
-        let retv = tc.retv();
-        let c1 = pc.duct_c1();
-        let c2 = pc.duct_c2();
-        let curv = pc.duct_earth_curvature();
-        let zmax = pc.duct_zmax_m();
         let need_refr = refr_out.is_some();
 
         struct DuctTile<'a, T> {
@@ -3422,8 +3335,21 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                     let qk = q[idx].to_f64();
                     let pk = p[idx].to_f64();
                     let zk = geom[idx].to_f64() * inv_g;
-                    let ze = qk * pk * (retv + 1.0) / (1.0 + retv * qk);
-                    let zn = c1 * pk / tk + c2 * ze / (tk * tk);
+                    let invalid_sample = if CHECK_INVALID_P {
+                        !pk.is_finite()
+                            || pk <= 0.0
+                            || !tk.is_finite()
+                            || tk <= 0.0
+                            || !qk.is_finite()
+                    } else {
+                        !(tk > 0.0 && tk.is_finite())
+                    };
+                    let zn = if invalid_sample {
+                        f64::NAN
+                    } else {
+                        let ze = qk * pk * (retv + 1.0) / (1.0 + retv * qk);
+                        c1 * pk / tk + c2 * ze / (tk * tk)
+                    };
                     if let Some(rp) = tile.refr.as_mut() {
                         rp.set_local(lk, lj, T::from_f64(zn));
                     }

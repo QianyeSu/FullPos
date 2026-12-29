@@ -1275,3 +1275,146 @@ fn lightning_and_nox_reject_bottom_up_vertical_ordering() {
     // Keep fx mutable reference clean
     fx.p.clear();
 }
+
+#[test]
+fn lightning_nonpositive_psfc_poisons_only_affected_column() {
+    let mut fx = build_convective_fixture(2);
+    let nlev = fx.nlev;
+    let ncol = fx.ncol;
+    let n_full = nlev * ncol;
+
+    // Reference healthy column 1 outputs
+    let healthy = fx.run(LightningMode::Lopez2016, false, None).unwrap();
+
+    // Poison column 0 surface pressure with 0.0 (and also check negative p_sfc)
+    for bad_psfc in [0.0_f64, -250.0_f64] {
+        fx.p_half[n_full] = bad_psfc;
+        let mut acc = StreamingLightningAccumulator::new(
+            nlev,
+            ncol,
+            LightningMode::Lopez2016,
+            &fx.p_half[n_full..],
+            &fx.geoh[n_full..],
+            &fx.pgaw,
+            &fx.cape,
+            &fx.ldcum,
+            &fx.ldland,
+            &fx.kcbot,
+            &fx.kctop,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Run twice across reset() to verify sanitized last_p_half seeding persists
+        for _run in 0..2 {
+            let chunk_ranges = [(12, 20), (0, 12)];
+            for &(ks, ke) in &chunk_ranges {
+                let (s, e) = (ks * ncol, ke * ncol);
+                let (sb, eb) = ((ks + 1) * ncol, (ke + 1) * ncol);
+                acc.feed_chunk(
+                    &fx.p[s..e],
+                    &fx.t[s..e],
+                    &fx.plu[s..e],
+                    &fx.pmfu[s..e],
+                    &fx.p_half[s..e],
+                    &fx.geoh[s..e],
+                    &fx.geof[s..e],
+                    &fx.pfplcl[sb..eb],
+                    &fx.pfplcn[sb..eb],
+                    None,
+                    ks,
+                    ke,
+                )
+                .unwrap();
+            }
+            let out = acc.finalize().unwrap();
+            assert!(!out.ldlinox[0]);
+            assert!(out.flash_total[0].is_nan());
+            assert!(out.flash_ctg[0].is_nan());
+            assert!(out.cloud_ice_kg_m2[0].is_nan());
+            assert!(out.charge_rate[0].is_nan());
+
+            assert!(out.ldlinox[1]);
+            assert!(out.flash_total[1].is_finite() && out.flash_total[1] > 0.0);
+            assert_eq!(
+                out.flash_total[1].to_bits(),
+                healthy.flash_total[1].to_bits()
+            );
+            assert_eq!(out.flash_ctg[1].to_bits(), healthy.flash_ctg[1].to_bits());
+
+            acc.reset();
+        }
+    }
+}
+
+#[test]
+fn lightning_negative_p_half_top_poisons_only_affected_column() {
+    let mut fx = build_convective_fixture(2);
+    let nlev = fx.nlev;
+    let ncol = fx.ncol;
+    let n_full = nlev * ncol;
+
+    // Healthy reference in Lopez2005V1 (computes cloud_ice_kg_m2 via dp = prev_p_half - ph_top)
+    let healthy = fx.run(LightningMode::Lopez2005V1, false, None).unwrap();
+    assert!(healthy.cloud_ice_kg_m2[0].is_finite() && healthy.cloud_ice_kg_m2[0] > 0.0);
+
+    // Inject unphysical negative p_half_top = -5000.0 in column 0 inside the convective layer
+    let k_bad = 6usize;
+    fx.p_half[k_bad * ncol] = -5000.0;
+
+    let mut acc = StreamingLightningAccumulator::new(
+        nlev,
+        ncol,
+        LightningMode::Lopez2005V1,
+        &fx.p_half[n_full..],
+        &fx.geoh[n_full..],
+        &fx.pgaw,
+        &fx.cape,
+        &fx.ldcum,
+        &fx.ldland,
+        &fx.kcbot,
+        &fx.kctop,
+        None,
+        None,
+    )
+    .unwrap();
+    acc.feed_chunk(
+        &fx.p,
+        &fx.t,
+        &fx.plu,
+        &fx.pmfu,
+        &fx.p_half[..n_full],
+        &fx.geoh[..n_full],
+        &fx.geof,
+        &fx.pfplcl[ncol..],
+        &fx.pfplcn[ncol..],
+        None,
+        0,
+        nlev,
+    )
+    .unwrap();
+    let out = acc.finalize().unwrap();
+    assert!(!out.ldlinox[0]);
+    assert!(out.cloud_ice_kg_m2[0].is_nan());
+    assert!(out.flash_total[0].is_nan());
+    assert!(out.ldlinox[1]);
+    assert_eq!(
+        out.cloud_ice_kg_m2[1].to_bits(),
+        healthy.cloud_ice_kg_m2[1].to_bits()
+    );
+    assert_eq!(
+        out.flash_total[1].to_bits(),
+        healthy.flash_total[1].to_bits()
+    );
+
+    // Hybrid-pressure grid with p_half_top == 0.0 at model top (k_glob == 0) must remain valid
+    let mut fx_zero_top = build_convective_fixture(1);
+    fx_zero_top.p_half[0] = 0.0;
+    let zero_top = fx_zero_top
+        .run(LightningMode::Lopez2005V1, false, None)
+        .unwrap();
+    assert!(zero_top.ldlinox[0]);
+    assert!(zero_top.cloud_ice_kg_m2[0].is_finite() && zero_top.cloud_ice_kg_m2[0] > 0.0);
+    assert!(zero_top.flash_total[0].is_finite() && zero_top.flash_total[0] > 0.0);
+}
