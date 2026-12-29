@@ -887,6 +887,12 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
 
     /// Update attached surface kinematic heat (`khfl`) and moisture (`kqfl`) fluxes.
     pub fn set_surface_fluxes(&mut self, khfl: &[T], kqfl: &[T]) -> Result<()> {
+        ensure_not_consumed(self.tracker.consumed)?;
+        if self.tracker.expected_k_stop != self.tracker.nlev {
+            return Err(FullposError::InvalidArgument(
+                "StreamingPblHeightAccumulator::set_surface_fluxes must be called before feeding chunks or after reset()".to_string(),
+            ));
+        }
         let ncol = self.tracker.ncol;
         check_len("khfl", khfl, ncol)?;
         check_len("kqfl", kqfl, ncol)?;
@@ -3439,6 +3445,12 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
 
     fn finalize_with_refr(&self, refractivity: Option<Vec<T>>) -> Result<DuctingBatch<T>> {
         ensure_not_consumed(self.tracker.consumed)?;
+        if self.tracker.expected_k_stop > 0 && !self.tracker.all_done() {
+            return Err(FullposError::InvalidArgument(format!(
+                "StreamingDuctingAccumulator::finalize called before full column ingestion ({} level(s) remaining and not all columns completed)",
+                self.tracker.expected_k_stop
+            )));
+        }
         let ncol = self.tracker.ncol;
         let miss = if self.consts.is_default {
             DefaultPbl.duct_missing_value()

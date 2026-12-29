@@ -1233,3 +1233,36 @@ def test_native_budget_triggered_streaming_chunk1_spy(monkeypatch: pytest.Monkey
                 np.testing.assert_array_equal(out[k], sf_mono[k])
             else:
                 np.testing.assert_allclose(out[k], sf_mono[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+@pytest.mark.skipif(
+    not _has_clouds_fog_aerosol_native(),
+    reason="compiled clouds/fog and aerosol fullpos._fullpos_rs bindings not available",
+)
+def test_streaming_sea_fog_set_surface_context_lifecycle_guards() -> None:
+    """set_surface_context rejects midstream and post-consume calls, and succeeds after reset."""
+    col = _synthetic_clouds_aerosol_column(np.float64)
+    nlev, ncol = col["t"].shape
+    acc_cls = native_mod.load_native_fn("StreamingSeaFogAccumulator")
+    acc = acc_cls(nlev, ncol, dtype="float64")
+    acc.set_surface_context(sst=col["sst"], aer_ext_sfc=col["aer_ext_sfc"], eis=col["eis"])
+
+    acc.feed_chunk(
+        col["t"][3:6], col["q"][3:6], col["p"][3:6], col["geom"][3:6],
+        col["ql"][3:6], col["qi"][3:6], col["qr"][3:6], col["qs"][3:6], col["cc"][3:6],
+        3, 6, dp=col["dp"][3:6],
+    )
+    with pytest.raises(ValueError, match="before feeding chunks or after reset"):
+        acc.set_surface_context(sst=col["sst"])
+
+    acc.feed_chunk(
+        col["t"][0:3], col["q"][0:3], col["p"][0:3], col["geom"][0:3],
+        col["ql"][0:3], col["qi"][0:3], col["qr"][0:3], col["qs"][0:3], col["cc"][0:3],
+        0, 3, dp=col["dp"][0:3],
+    )
+    _ = acc.finalize(consume=True)
+    with pytest.raises(RuntimeError, match="consumed"):
+        acc.set_surface_context(sst=col["sst"])
+
+    acc.reset()
+    acc.set_surface_context(sst=col["sst"], aer_ext_sfc=col["aer_ext_sfc"], eis=col["eis"])

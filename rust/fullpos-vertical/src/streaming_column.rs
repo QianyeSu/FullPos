@@ -1845,6 +1845,11 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
 
     fn finalize(&self) -> Result<Self::Output> {
         ensure_not_consumed(self.consumed)?;
+        if self.levels_accumulated == 0 {
+            return Err(FullposError::InvalidArgument(
+                "finalize called before any vertical levels were ingested".to_string(),
+            ));
+        }
         let mut a0 = self.acc0.clone();
         let mut any0 = self.any0.clone();
         let mut nan0 = self.nan0.clone();
@@ -1919,6 +1924,11 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         ensure_not_consumed(self.consumed)?;
         if !consume {
             return self.finalize();
+        }
+        if self.levels_accumulated == 0 {
+            return Err(FullposError::InvalidArgument(
+                "finalize called before any vertical levels were ingested".to_string(),
+            ));
         }
         if let ColCoordKind::FullPressuresChunked { ref seam, .. } = self.coord {
             if !seam.is_complete() {

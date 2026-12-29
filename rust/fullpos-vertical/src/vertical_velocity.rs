@@ -2049,9 +2049,10 @@ impl StreamingVerticalVelocityState {
 
     /// Return finalized 2D surface mass-divergence tendency `-S_bot` (`dps_dt` [Pa s-1])
     /// accumulated across the column.
-    pub fn finalize_surface_pressure_tendency(&self) -> Vec<f64> {
-        let tot = self.cumsum.finalize::<f64>();
-        tot.into_iter().map(|s| -s).collect()
+    pub fn finalize_surface_pressure_tendency(&self) -> Result<Vec<f64>> {
+        ensure_not_consumed(self.consumed)?;
+        let tot = self.cumsum.finalize::<f64>()?;
+        Ok(tot.into_iter().map(|s| -s).collect())
     }
 
     /// Return finalized 2D surface pressure tendency, optionally consuming internal buffers.
@@ -2087,8 +2088,7 @@ impl StreamingAccumulator for StreamingVerticalVelocityState {
     }
 
     fn finalize(&self) -> Result<Self::Output> {
-        ensure_not_consumed(self.consumed)?;
-        Ok(self.finalize_surface_pressure_tendency())
+        self.finalize_surface_pressure_tendency()
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {

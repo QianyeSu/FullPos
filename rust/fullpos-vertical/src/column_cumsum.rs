@@ -1984,7 +1984,8 @@ impl StreamingColumnCumsumState {
     }
 
     /// Return the finalized 2D cumulative column total (`ncol`, matching `column_integral`).
-    pub fn finalize<T: ZeroAllocFloat>(&self) -> Vec<T> {
+    pub fn finalize<T: ZeroAllocFloat>(&self) -> Result<Vec<T>> {
+        ensure_not_consumed(self.consumed)?;
         let rg = self.constants.g;
         let divide_by_g = self.config.divide_by_g;
         let skipna = self.config.skipna;
@@ -1995,7 +1996,7 @@ impl StreamingColumnCumsumState {
         {
             *dst = T::from_f64(read_final_state_val(sum, flag, skipna, divide_by_g, rg));
         }
-        out
+        Ok(out)
     }
 
     /// Return finalized 2D `f64` cumulative column total, optionally consuming `running_sum` in-place.
@@ -2005,7 +2006,7 @@ impl StreamingColumnCumsumState {
     pub fn finalize_f64_with_consume(&mut self, consume: bool) -> Result<Vec<f64>> {
         ensure_not_consumed(self.consumed)?;
         if !consume {
-            return Ok(self.finalize::<f64>());
+            return self.finalize::<f64>();
         }
         let rg = self.constants.g;
         let divide_by_g = self.config.divide_by_g;
@@ -2021,7 +2022,7 @@ impl StreamingColumnCumsumState {
     /// Return finalized 2D `T` cumulative column total, optionally freeing internal buffers.
     pub fn finalize_with_consume<T: ZeroAllocFloat>(&mut self, consume: bool) -> Result<Vec<T>> {
         ensure_not_consumed(self.consumed)?;
-        let out = self.finalize::<T>();
+        let out = self.finalize::<T>()?;
         if consume {
             drop(std::mem::take(&mut self.running_sum));
             self.consumed = true;
@@ -2062,8 +2063,7 @@ impl StreamingAccumulator for StreamingColumnCumsumState {
     }
 
     fn finalize(&self) -> Result<Self::Output> {
-        ensure_not_consumed(self.consumed)?;
-        Ok(StreamingColumnCumsumState::finalize::<f64>(self))
+        StreamingColumnCumsumState::finalize::<f64>(self)
     }
 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
@@ -2138,7 +2138,7 @@ mod tests {
                             .unwrap();
                         assert!(c1.is_empty());
                         assert_eq!(state.steps_done(), 4);
-                        assert!(state.finalize::<f64>().is_empty());
+                        assert!(state.finalize::<f64>().unwrap().is_empty());
                     }
                 }
             }

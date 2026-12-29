@@ -652,3 +652,39 @@ def test_cat_ellrod_partial_orog_and_pbl_bottom_up_rejected() -> None:
             fp_physics.diagnose_inversion_strength(arr * 285.0, arr * 0.005, p_bu, geom_bu, axis=0, **kw)
         with pytest.raises(ValueError, match="top-down"):
             fp_physics.diagnose_refractivity_ducting(arr * 285.0, arr * 0.005, p_bu, geom_bu, axis=0, **kw)
+
+
+@pytest.mark.skipif(not _has_pbl_native(), reason="compiled fullpos._fullpos_rs PBL bindings not available")
+def test_streaming_ducting_partial_finalize_and_early_exit_guards() -> None:
+    """StreamingDuctingAccumulator rejects empty or partial finalize unless all columns complete."""
+    import fullpos._fullpos_rs as rs
+
+    nlev, ncol = 4, 1
+    g = 9.80665
+    t = np.array([[265.0], [282.0], [286.0], [280.0]], dtype=np.float64)
+    q = np.array([[0.001], [0.001], [0.002], [0.018]], dtype=np.float64)
+    p = np.array([[75_000.0], [90_000.0], [95_000.0], [100_000.0]], dtype=np.float64)
+    geom = np.array([[2500.0 * g], [1000.0 * g], [500.0 * g], [50.0 * g]], dtype=np.float64)
+
+    acc = rs.StreamingDuctingAccumulator(nlev, ncol)
+    with pytest.raises(ValueError, match="before full column ingestion"):
+        acc.finalize()
+
+    done = acc.feed_chunk(t[2:4], q[2:4], p[2:4], geom[2:4], 2, 4)
+    assert done is False
+    with pytest.raises(ValueError, match="before full column ingestion"):
+        acc.finalize()
+    with pytest.raises(ValueError, match="before full column ingestion"):
+        acc.finalize(consume=True)
+
+    acc.feed_chunk(t[0:2], q[0:2], p[0:2], geom[0:2], 0, 2)
+    out = acc.finalize(consume=True)
+    assert float(out["trapping_base_height"][0]) <= float(out["trapping_top_height"][0])
+    with pytest.raises(RuntimeError, match="consumed"):
+        acc.finalize()
+
+    # Early exit when all columns close their trapping layer succeeds before k == 0
+    acc_early = rs.StreamingDuctingAccumulator(nlev, ncol)
+    assert acc_early.feed_chunk(t[1:4], q[1:4], p[1:4], geom[1:4], 1, 4) is True
+    early_out = acc_early.finalize()
+    assert float(early_out["trapping_base_height"][0]) <= float(early_out["trapping_top_height"][0])

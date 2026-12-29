@@ -2166,3 +2166,52 @@ def test_streaming_vertical_interp_promotes_f32_accumulator_on_f64_chunks() -> N
     assert out_mixed.dtype == np.float64
     np.testing.assert_allclose(out_mixed[:, 0], out_ref[:, 0], rtol=1e-6, atol=1e-6)
     np.testing.assert_allclose(out_mixed[:, 2:], out_ref[:, 2:], rtol=1e-14, atol=1e-14)
+
+
+def test_streaming_column_integral_empty_finalize_and_post_consume_guards() -> None:
+    """Uniform ValueError on 0-level finalize and RuntimeError after consume."""
+    nlev, ncol = 4, 2
+    ak = np.array([0.0, 20_000.0, 50_000.0, 80_000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    ps = np.array([100_000.0, 98_000.0], dtype=np.float64)
+    p_half_1d = np.array([0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0], dtype=np.float64)
+    p_full_1d = np.array([10_000.0, 35_000.0, 65_000.0, 90_000.0], dtype=np.float64)
+
+    empty_accs = [
+        fp.StreamingColumnIntegralAccumulator.hybrid("generic", ak, bk, ps),
+        fp.StreamingColumnIntegralAccumulator.half_pressure_1d("generic", ncol, p_half_1d),
+        fp.StreamingColumnIntegralAccumulator.full_pressure_1d("generic", ncol, p_full_1d),
+        fp.StreamingColumnIntegralAccumulator.half_pressure_chunked("generic", ncol, nlev),
+        fp.StreamingColumnIntegralAccumulator.full_pressure_chunked("generic", ncol, nlev),
+    ]
+    for acc in empty_accs:
+        with pytest.raises(ValueError, match="no|any vertical levels|ingested"):
+            acc.finalize()
+        with pytest.raises(ValueError, match="no|any vertical levels|ingested"):
+            acc.finalize(consume=True)
+
+    cumsum = fp.StreamingColumnCumsumAccumulator(
+        (nlev, ncol),
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=0,
+    )
+    cumsum.update(np.ones((nlev, ncol), dtype=np.float64), k_start=0, k_stop=nlev)
+    _ = cumsum.finalize(consume=True)
+    with pytest.raises(RuntimeError, match="consumed"):
+        cumsum.finalize()
+    cumsum.reset()
+    assert cumsum.finalize().shape == (ncol,)
+
+    vvel = fp.StreamingVerticalVelocityAccumulator(
+        (nlev, ncol),
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=0,
+    )
+    vvel.update(div_chunk=np.full((nlev, ncol), 1.0e-5, dtype=np.float64), k_start=0, k_stop=nlev)
+    _ = vvel.finalize(consume=True)
+    with pytest.raises(RuntimeError, match="consumed"):
+        vvel.finalize()
+    vvel.reset()
+    assert vvel.finalize().shape == (ncol,)
