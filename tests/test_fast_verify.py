@@ -567,11 +567,28 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
     )
     commands = fast_verify.build_local_commands(plan, base_ref="origin/main")
 
-    # 1. ruff target scope matches CI
-    ruff_match = re.search(r'args:\s*"(check\s+[^"]+)"', ci_text)
-    assert ruff_match is not None
-    ci_ruff_cmd = ["ruff", *shlex.split(ruff_match.group(1))]
-    assert ci_ruff_cmd in commands
+    # 1. ruff target scope matches CI (supports both single args: and split args:/src: layouts)
+    ruff_blocks = re.findall(
+        r"uses:\s*astral-sh/ruff-action@[^\n]+\n\s+with:\n((?:\s+(?:version|args|src):[^\n]+\n)+)",
+        ci_text,
+    )
+    assert ruff_blocks
+    ci_ruff_cmds: list[list[str]] = []
+    for block in ruff_blocks:
+        args_match = re.search(r'^\s+args:\s*"([^"]+)"', block, re.MULTILINE)
+        assert args_match is not None
+        cmd = ["ruff", *shlex.split(args_match.group(1))]
+        src_match = re.search(r'^\s+src:\s*"([^"]+)"', block, re.MULTILINE)
+        if src_match is not None:
+            cmd.extend(shlex.split(src_match.group(1)))
+        ci_ruff_cmds.append(cmd)
+    ci_ruff_check_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "check"]
+    assert len(ci_ruff_check_cmds) == 1
+    assert ci_ruff_check_cmds[0] in commands
+    ci_ruff_format_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "format"]
+    for fmt_cmd in ci_ruff_format_cmds:
+        assert fmt_cmd[2:4] == ["--check", "--no-cache"]
+        assert fmt_cmd[4:] == ci_ruff_check_cmds[0][3:]
 
     # 2. mypy Python versions and target scopes match CI
     ci_mypy_lines = re.findall(r"python -B -m mypy\s+(.+)", ci_text)

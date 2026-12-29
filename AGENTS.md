@@ -232,7 +232,7 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 
 ## 6. Build & Test Hygiene
 
-- **Primary local verification entry point**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py` (add `--plan-only` to inspect the diff-aware plan without executing, or `--base-ref origin/main` to compare against a specific ref). It mirrors CI Python lint/type/guardrail/CPD checks and Rust fmt/doc/Clippy/test gates for changed files.
+- **Primary local verification entry point**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py` (add `--plan-only` to inspect the diff-aware plan without executing, `--skip-rust --no-pytest` for static-only lint/type/guardrail checks without compiling Rust or running `pytest`, `--ramdisk` on macOS to route `cargo` commands through `./tools/with_ramdisk.sh` in RAM, or `--base-ref origin/main` to compare against a specific ref). Offload heavy Rust `--release` builds, `maturin` wheel builds, and `pytest`/numerical suites to a remote compute node or CI when avoiding local SSD/swap pressure.
 - **Pure-Python / Docs checks**: Always invoke Python with `PYTHONDONTWRITEBYTECODE=1 python3 -B ...` to avoid writing `__pycache__` / `.pyc` files.
 - **Python static lint (`ruff`)**: `ruff check --no-cache src/fullpos tests tools docs/conf.py`
 - **Static typing (`mypy`, Python 3.10 & 3.12)**:
@@ -257,7 +257,7 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 - **Local Python 3.10 / 3.12 & wheel verification**:
   - Static typing for both supported targets: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos tools` (repeat with `--python-version 3.12`).
   - Python 3.10 / 3.12 test parity (when both interpreters are installed): `PYTHONDONTWRITEBYTECODE=1 python3.10 -B -m pytest --noconftest -p no:cacheprovider -q tests/` and `PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m pytest --noconftest -p no:cacheprovider -q tests/`.
-  - Release wheel size check (`<= 9699328` bytes): `maturin build --release --strip --out /tmp/wheels -i "$(python3 -B -c 'import sys; print(sys.executable)')"` followed by verifying `os.path.getsize(whl) <= 9699328`.
+  - Release wheel size check (`<= 9699328` bytes): on macOS, use `./tools/with_ramdisk.sh sh -c 'maturin build --release --strip --out "$TMPDIR/wheels" -i "$(python3 -B -c "import sys; print(sys.executable)")"'` (followed by `./tools/with_ramdisk.sh --eject`); on Linux/remote compute nodes, use a private temporary non-`/tmp` build directory (`--out "$BUILD_WORK_DIR/wheels"`) and verify `os.path.getsize(whl) <= 9699328`.
 - **Public repo hygiene**: Never commit personal paths, local machine hostnames, internal study identifiers, or `.pyc` bytecode artifacts.
 - **OpenIFS Parity & Performance Gate (`perf-auditor`)**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/bench_openifs_parity.py --synthetic --check` (or `--smoke --no-fortran --check` for fast dispatch verification, and `--openifs-src <path>` when an OpenIFS Fortran checkout is available) as part of the standard `perf-auditor` audit gate to verify numerical parity (`rtol=1e-11, atol=1e-12` in `f64`), Rust vs Fortran speed ratio (`<= 1.25x`), single-timestep (`n_outer=1`) `1T -> NT` thread scaling, and `chunk_size="auto"` vs `chunk_size=None` overhead (`<= 1.35x`) with `ru_maxrss` tracking. Opt-in pytest integration is gated by `FULLPOS_RUN_OPENIFS_BENCH=1` (`pytest -m openifs_bench`).
 
