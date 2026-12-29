@@ -3380,6 +3380,30 @@ class Regridder:
         sub: Any = moved[k_start:k_stop] if leading_shape else moved
         return np.asarray(sub.compute()) if _is_dask_array(sub) else sub
 
+    @staticmethod
+    def _materialize_slab_slices(
+        moved_list: Sequence[Any], leading_shape: tuple[int, ...], k_start: int, k_stop: int
+    ) -> list[Any]:
+        subs: list[Any] = [
+            moved[k_start:k_stop] if leading_shape else moved for moved in moved_list
+        ]
+        dask_indices: list[int] = []
+        dask_subs: list[Any] = []
+        for idx, sub in enumerate(subs):
+            if _is_dask_array(sub):
+                if getattr(sub, "size", 1) == 0 or any(int(sz) == 0 for sz in sub.shape):
+                    subs[idx] = np.empty(sub.shape, dtype=sub.dtype)
+                else:
+                    dask_indices.append(idx)
+                    dask_subs.append(sub)
+        if dask_subs:
+            import dask
+
+            computed = dask.compute(*dask_subs)
+            for idx, arr in zip(dask_indices, computed):
+                subs[idx] = np.asarray(arr)
+        return subs
+
     def iter_regrid_slabs(
         self,
         obj: Any,
@@ -3654,9 +3678,11 @@ class Regridder:
             def _iter_direct() -> Iterator[tuple[int, int, tuple[np.ndarray, ...]]]:
                 for k_start, k_stop in ranges:
                     actual_k = k_stop - k_start
+                    sub_list = self._materialize_slab_slices(
+                        moved_list, leading_shape, k_start, k_stop
+                    )
                     slabs: list[np.ndarray] = []
-                    for idx, moved in enumerate(moved_list):
-                        sub_m = self._materialize_slab_slice(moved, leading_shape, k_start, k_stop)
+                    for idx, sub_m in enumerate(sub_list):
                         if np.dtype(sub_m.dtype) != work_dtype:
                             sub_m = np.ascontiguousarray(sub_m, dtype=work_dtype)
                         if direct_out_buf is not None:
@@ -3713,10 +3739,11 @@ class Regridder:
                     if leading_shape
                     else in_view
                 )
-                for idx, moved in enumerate(moved_list):
-                    in_reshaped[idx] = self._materialize_slab_slice(
-                        moved, leading_shape, k_start, k_stop
-                    )
+                sub_list = self._materialize_slab_slices(
+                    moved_list, leading_shape, k_start, k_stop
+                )
+                for idx, sub_m in enumerate(sub_list):
+                    in_reshaped[idx] = sub_m
 
                 if out_buf is not None:
                     out_view = out_buf[:n_rows]

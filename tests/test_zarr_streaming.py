@@ -910,3 +910,113 @@ def test_vertical_fn_protection_post_vfn_chunks_transposed_mask_and_chunk_valida
         zarr_io._resolve_outer_chunk_sizes(("time", "level"), (4, 4), chunks=True)
     with pytest.raises(ValueError, match="positive"):
         zarr_io._resolve_outer_chunk_sizes(("time", "level"), (4, 4), chunks=-1, batch_size=2)
+
+
+def test_regrid_zarr_batches_static_vector_dask_graph(tmp_path: Path) -> None:
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+    pytest.importorskip("zarr")
+
+    rg = Regridder("F4", "LL45.0", method="bilinear")
+    lats = gaussian_latitudes(8)
+    lons = regular_longitudes(16)
+    rng = np.random.default_rng(42)
+    t_np = rng.normal(280.0, 4.0, size=(2, 8, 16)).astype(np.float64)
+    base_uv = rng.normal(3.0, 1.0, size=(8, 16)).astype(np.float64)
+
+    calls = [0]
+
+    @dask.delayed
+    def _load_uv_base() -> np.ndarray:
+        calls[0] += 1
+        return base_uv
+
+    uv_da = da.from_delayed(_load_uv_base(), shape=base_uv.shape, dtype=base_uv.dtype)
+    u_da = uv_da + 1.5
+    v_da = uv_da * -0.5
+
+    ds = xr.Dataset(
+        {
+            "t": (("time", "latitude", "longitude"), t_np),
+            "u": (("latitude", "longitude"), u_da),
+            "v": (("latitude", "longitude"), v_da),
+        },
+        coords={"time": np.arange(2), "latitude": lats, "longitude": lons},
+    )
+    dst = tmp_path / "static_vec_batched.zarr"
+    out = regrid_zarr(
+        ds,
+        dst,
+        regridder=rg,
+        vector_pairs=[("u", "v")],
+        chunks={"time": 2},
+    )
+    assert calls[0] == 1
+
+    u_ref, v_ref = rg.apply_vector(
+        xr.DataArray(base_uv + 1.5, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
+        xr.DataArray(base_uv * -0.5, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons}),
+    )
+    np.testing.assert_allclose(out["u"].values, u_ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out["v"].values, v_ref.values, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("use_fallback", [False, True])
+def test_write_zarr_region_chunk_batches_dask_variables(
+    tmp_path: Path, use_fallback: bool
+) -> None:
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+    zarr = pytest.importorskip("zarr")
+    import fullpos.interpolation.zarr_io as zarr_io
+
+    store_path = tmp_path / f"region_batched_{'fallback' if use_fallback else 'direct'}.zarr"
+    tpl = xr.Dataset(
+        {
+            "a": (("time", "y", "x"), np.zeros((2, 3, 4), dtype=np.float64)),
+            "b": (("time", "y", "x"), np.zeros((2, 3, 4), dtype=np.float64)),
+            "c": (("time", "y", "x"), np.zeros((2, 3, 4), dtype=np.float64)),
+            "d": (("time", "y", "x"), np.zeros((2, 3, 4), dtype=np.float64)),
+        },
+        coords={"time": np.arange(2), "y": np.arange(3), "x": np.arange(4)},
+    )
+    tpl.to_zarr(store_path, mode="w")
+
+    rng = np.random.default_rng(99)
+    base_np = rng.normal(10.0, 2.0, size=(2, 3, 4)).astype(np.float64)
+    d_np = rng.normal(-5.0, 1.0, size=(2, 3, 4)).astype(np.float64)
+    calls = [0]
+
+    @dask.delayed
+    def _load_chunk() -> np.ndarray:
+        calls[0] += 1
+        return base_np
+
+    base_da = da.from_delayed(_load_chunk(), shape=base_np.shape, dtype=base_np.dtype)
+    chunk_ds = xr.Dataset(
+        {
+            "a": (("time", "y", "x"), base_da + 1.0),
+            "b": (("time", "y", "x"), base_da * 2.0),
+            "c": (("time", "y", "x"), base_da - 3.0),
+            "d": (("time", "y", "x"), d_np),
+            "empty_var": (("time", "empty_dim", "x"), da.zeros((2, 0, 4), chunks=(2, 0, 4))),
+        }
+    )
+
+    write_grp = None if use_fallback else zarr.open_group(store_path, mode="r+")
+    target_info = {
+        "store": store_path,
+        "group": None,
+        "consolidated": None,
+        "write_group": write_grp,
+        "encoding": None,
+    }
+    zarr_io._write_zarr_region_chunk(chunk_ds, {"time": slice(0, 2)}, target_info)
+    assert calls[0] == 1
+
+    reopened = xr.open_zarr(store_path)
+    np.testing.assert_allclose(reopened["a"].values, base_np + 1.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(reopened["b"].values, base_np * 2.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(reopened["c"].values, base_np - 3.0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(reopened["d"].values, d_np, rtol=1e-12, atol=1e-12)
+

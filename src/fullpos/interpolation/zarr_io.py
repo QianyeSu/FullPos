@@ -48,7 +48,14 @@ from .._resource_budget import (
     scoped_threads,
     unwrap_memory_estimate,
 )
-from .._xarray_compat import import_xarray, is_dask_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dask_xarray,
+    is_dataarray,
+    is_dataset,
+    is_xarray,
+)
 from ..grids import parse_grid
 from ..metadata import (
     append_history,
@@ -2893,6 +2900,30 @@ def _zarr_write_payload(
     payload.to_zarr(dst_info["store"], **write_kw)
 
 
+def _materialize_dataarray_values(data_arrays: Sequence[xr.DataArray]) -> list[np.ndarray]:
+    """Materialize a sequence of DataArrays, batching Dask-backed arrays in one ``dask.compute`` call."""
+    results: list[np.ndarray | None] = [None] * len(data_arrays)
+    dask_indices: list[int] = []
+    dask_items: list[Any] = []
+    for idx, da in enumerate(data_arrays):
+        raw = da.data
+        if is_dask_array(raw):
+            if da.size == 0 or any(int(sz) == 0 for sz in da.shape):
+                results[idx] = np.empty(da.shape, dtype=da.dtype)
+            else:
+                dask_indices.append(idx)
+                dask_items.append(raw)
+        else:
+            results[idx] = np.asarray(da.values)
+    if dask_items:
+        import dask
+
+        computed = dask.compute(*dask_items)
+        for idx, arr in zip(dask_indices, computed):
+            results[idx] = np.asarray(arr)
+    return [arr for arr in results if arr is not None]
+
+
 def _write_zarr_region_chunk(
     chunk_ds: xr.Dataset,
     region_dict: dict[str, slice],
@@ -2901,7 +2932,7 @@ def _write_zarr_region_chunk(
     """Write concrete chunk variables directly into the opened Zarr group (with ``to_zarr`` fallback)."""
     write_grp = target_info.get("write_group")
     target_enc = target_info.get("encoding")
-    fallback_vars: list[str] = []
+    active_vars: list[tuple[str, xr.DataArray]] = []
 
     for name, da in chunk_ds.data_vars.items():
         name_s = str(name)
@@ -2909,6 +2940,18 @@ def _write_zarr_region_chunk(
             continue
         if not any(d in region_dict for d in da.dims):
             continue
+        active_vars.append((name_s, da))
+
+    if not active_vars:
+        return
+
+    materialized_arrays = _materialize_dataarray_values([da for _, da in active_vars])
+    materialized_map = {
+        name_s: arr for (name_s, _), arr in zip(active_vars, materialized_arrays)
+    }
+    fallback_vars: list[str] = []
+
+    for name_s, da in active_vars:
         if (
             write_grp is not None
             and _can_direct_zarr_write(
@@ -2920,7 +2963,7 @@ def _write_zarr_region_chunk(
             )
         ):
             sub_slices = tuple(region_dict.get(str(d), slice(None)) for d in da.dims)
-            write_grp[name_s][sub_slices] = np.asarray(da.values)
+            write_grp[name_s][sub_slices] = materialized_map[name_s]
         else:
             fallback_vars.append(name_s)
 
@@ -2941,7 +2984,7 @@ def _write_zarr_region_chunk(
             {
                 name: (
                     tuple(chunk_ds[name].dims),
-                    np.asarray(chunk_ds[name].values),
+                    materialized_map[name],
                 )
                 for name in var_names
             }
@@ -3760,6 +3803,7 @@ def _stream_to_zarr_direct(
                 source_shape=rg.source_shape,
                 horiz_specs=horiz_specs,
             )
+            static_vec_outputs: list[tuple[str, xr.DataArray]] = []
             for u_name, v_name in pairs:
                 _, u_lead = horiz_specs[u_name]
                 if not stream_set.intersection(u_lead):
@@ -3772,8 +3816,14 @@ def _stream_to_zarr_direct(
                         keep_attrs=keep_attrs,
                         chunk_size=eff_cs,
                     )
-                    tpl[u_name] = (u_out.dims, np.asarray(u_out.values), dict(u_out.attrs))
-                    tpl[v_name] = (v_out.dims, np.asarray(v_out.values), dict(v_out.attrs))
+                    static_vec_outputs.append((u_name, u_out))
+                    static_vec_outputs.append((v_name, v_out))
+            if static_vec_outputs:
+                materialized_vecs = _materialize_dataarray_values(
+                    [da for _, da in static_vec_outputs]
+                )
+                for (name, da_out), arr in zip(static_vec_outputs, materialized_vecs):
+                    tpl[name] = (da_out.dims, arr, dict(da_out.attrs))
 
             _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
             del tpl

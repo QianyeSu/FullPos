@@ -553,3 +553,61 @@ def test_atomic_replace_retries_transient_win32_permission_error(
     assert max(exhausted_sleeps) <= 0.1
     assert not exhausted_src.exists()
     assert not exhausted_dst.exists()
+
+
+@pytest.mark.parametrize("src_grid", ["O4", "F4"])
+def test_iter_regrid_fields_slabs_batches_shared_dask_graph(src_grid: str) -> None:
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+
+    rg = Regridder(src_grid, "LL45.0", method="bilinear")
+    rng = np.random.default_rng(7)
+    base_np = rng.normal(280.0, 5.0, size=(2, *rg.source_shape)).astype(np.float64)
+
+    calls = [0]
+
+    @dask.delayed
+    def _load_base() -> np.ndarray:
+        calls[0] += 1
+        return base_np
+
+    base_da = da.from_delayed(_load_base(), shape=base_np.shape, dtype=base_np.dtype)
+    f0 = base_da + 1.0
+    f1 = base_da * 2.0
+    f2 = base_da - 3.0
+
+    slabs = list(rg.iter_regrid_fields_slabs([f0, f1, f2], chunk_size=2))
+    assert calls[0] == 1
+    assert len(slabs) == 1
+    k0, k1, (out0, out1, out2) = slabs[0]
+    assert (k0, k1) == (0, 2)
+    np.testing.assert_allclose(out0, rg(base_np + 1.0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out1, rg(base_np * 2.0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out2, rg(base_np - 3.0), rtol=1e-12, atol=1e-12)
+
+    # Mixed NumPy and Dask fields should batch only the Dask fields.
+    calls[0] = 0
+    mixed_slabs = list(rg.iter_regrid_fields_slabs([f0, base_np * 2.0, f2], chunk_size=2))
+    assert calls[0] == 1
+    _, _, (m0, m1, m2) = mixed_slabs[0]
+    np.testing.assert_allclose(m0, out0, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(m1, out1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(m2, out2, rtol=1e-12, atol=1e-12)
+
+    # Zero-size Dask slice must skip dask.compute cleanly and return a concrete empty array.
+    empty_calls = [0]
+
+    @dask.delayed
+    def _load_empty() -> np.ndarray:
+        empty_calls[0] += 1
+        return np.empty((0, *rg.source_shape), dtype=np.float64)
+
+    empty_da = da.from_delayed(
+        _load_empty(), shape=(0, *rg.source_shape), dtype=np.float64
+    )
+    materialized = rg._materialize_slab_slices([empty_da, base_np], (2,), 0, 2)
+    assert empty_calls[0] == 0
+    assert isinstance(materialized[0], np.ndarray)
+    assert materialized[0].shape == (0, *rg.source_shape)
+    assert isinstance(materialized[1], np.ndarray)
+
