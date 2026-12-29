@@ -870,10 +870,9 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        let run_tile = |mut tile: AscentTile<'_, T>| {
+        let run_tile = |sc: &mut AscentScratch, mut tile: AscentTile<'_, T>| {
             let j0 = tile.t_u.col_start();
             let width = tile.t_u.width();
-            let mut sc = AscentScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let njkt7_col = njkt7
@@ -910,7 +909,7 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
                     j,
                     tc,
                     cc,
-                    &mut sc,
+                    sc,
                 );
                 tile.t_u.write_col_f64(lj, &sc.t_u);
                 tile.q_u.write_col_f64(lj, &sc.q_u);
@@ -935,9 +934,14 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| AscentScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = AscentScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })
