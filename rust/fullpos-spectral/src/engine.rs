@@ -30,7 +30,8 @@ use rayon::prelude::*;
 
 use crate::fft::RingFftTable;
 use crate::filter::{
-    global_stretched_filter_cache, validate_bandpass_bounds, StretchedFilterMatrix,
+    global_stretched_filter_cache, stretched_block_offsets, validate_bandpass_bounds,
+    validate_packed_blocks, StretchedBlockSource, StretchedFilterMatrix,
 };
 use crate::gauss::{sugaw, GaussianQuadrature};
 use crate::geometry::{spnsde_m, uvtvd_m, vdtuv_m, SpectralGeometry};
@@ -2609,7 +2610,7 @@ impl SpectralPlan {
         &self,
         fourier_by_lat: &[Vec<Complex64>],
         chunk_nfld: usize,
-        filter: &StretchedFilterMatrix,
+        filter: StretchedBlockSource<'_>,
     ) -> Vec<Vec<Complex64>> {
         let trunc = self.geometry.trunc;
         let nspec2 = self.geometry.nspec2;
@@ -2681,7 +2682,7 @@ impl SpectralPlan {
             matmul(
                 s.y_m.as_mut_sub(n_deg, kifc),
                 Accum::Replace,
-                filter.blocks[m].as_ref(),
+                filter.block(m),
                 s.x_m.as_ref_sub(n_deg, kifc),
                 1.0_f64,
                 Par::Seq,
@@ -2749,23 +2750,18 @@ impl SpectralPlan {
         map_wavenumbers_balanced::<LeFilterStretchedScratch, _, _>(trunc, use_par, compute_m)
     }
 
-    /// Execute a fused single-pass stretched-geometry spectral filter (`grid -> F^(m) -> grid`)
-    /// writing `(nfld, npoints)` into `out`.
-    ///
-    /// Applies each per-wavenumber block matrix `filter.blocks[m]` (`SPOS`) directly
-    /// between `LEDIR` and `LEINV` while Legendre blocks remain cache-hot, requiring
-    /// `filter.nsmax == self.geometry.trunc`.
-    pub fn filter_stretched_into<T: FullposFloat>(
+    fn filter_stretched_source_into<T: FullposFloat>(
         &self,
         values: &[T],
         nfld: usize,
-        filter: &StretchedFilterMatrix,
+        filter: StretchedBlockSource<'_>,
         out: &mut [T],
     ) -> Result<()> {
-        if filter.nsmax != self.geometry.trunc {
+        let filter_nsmax = filter.nsmax();
+        if filter_nsmax != self.geometry.trunc {
             return Err(FullposError::InvalidArgument(format!(
                 "stretched filter truncation T{} differs from spectral plan truncation T{}",
-                filter.nsmax, self.geometry.trunc
+                filter_nsmax, self.geometry.trunc
             )));
         }
         let npoints = self.geometry.grid.npoints;
@@ -2803,6 +2799,60 @@ impl SpectralPlan {
             f0 = f1;
         }
         Ok(())
+    }
+
+    /// Execute a fused single-pass stretched-geometry spectral filter (`grid -> F^(m) -> grid`)
+    /// writing `(nfld, npoints)` into `out`.
+    ///
+    /// Applies each per-wavenumber block matrix `filter.blocks[m]` (`SPOS`) directly
+    /// between `LEDIR` and `LEINV` while Legendre blocks remain cache-hot, requiring
+    /// `filter.nsmax == self.geometry.trunc`.
+    pub fn filter_stretched_into<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        filter: &StretchedFilterMatrix,
+        out: &mut [T],
+    ) -> Result<()> {
+        self.filter_stretched_source_into(values, nfld, StretchedBlockSource::Owned(filter), out)
+    }
+
+    /// Execute a fused single-pass stretched-geometry spectral filter (`grid -> F^(m) -> grid`)
+    /// directly from a borrowed flat row-major `packed` filter slice without unpacking into
+    /// owned per-wavenumber matrices.
+    pub fn filter_stretched_packed_into<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        nsmax: usize,
+        packed: &[f64],
+        out: &mut [T],
+    ) -> Result<()> {
+        validate_packed_blocks(nsmax, packed)?;
+        let offsets = stretched_block_offsets(nsmax);
+        self.filter_stretched_source_into(
+            values,
+            nfld,
+            StretchedBlockSource::Packed {
+                nsmax,
+                packed,
+                offsets: &offsets,
+            },
+            out,
+        )
+    }
+
+    /// Allocating wrapper around [`Self::filter_stretched_packed_into`].
+    pub fn filter_stretched_packed<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfld: usize,
+        nsmax: usize,
+        packed: &[f64],
+    ) -> Result<Vec<T>> {
+        let mut out = vec![T::ZERO; nfld * self.geometry.grid.npoints];
+        self.filter_stretched_packed_into(values, nfld, nsmax, packed, &mut out)?;
+        Ok(out)
     }
 
     /// Allocating wrapper around [`Self::filter_stretched_into`].
@@ -4547,6 +4597,47 @@ mod tests {
             diff_stret < 1e-13,
             "RSTRET=2.0 fused vs unfused diff = {diff_stret:e}"
         );
+
+        // 3. Borrowed packed-slice grid filter matches owned StretchedFilterMatrix for f64 and f32.
+        let (packed, _) = stret_mat.packed_blocks();
+        let fused_packed_f64 = plan
+            .filter_stretched_packed(&input, nfld, nsmax, &packed)
+            .unwrap();
+        let diff_packed_f64 = fused_stret
+            .iter()
+            .zip(&fused_packed_f64)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            diff_packed_f64 < 1e-13,
+            "RSTRET=2.0 packed vs owned grid diff = {diff_packed_f64:e}"
+        );
+
+        let input_f32: Vec<f32> = input.iter().map(|&v| v as f32).collect();
+        let owned_f32 = plan.filter_stretched(&input_f32, nfld, &stret_mat).unwrap();
+        let packed_f32 = plan
+            .filter_stretched_packed(&input_f32, nfld, nsmax, &packed)
+            .unwrap();
+        let diff_packed_f32 = owned_f32
+            .iter()
+            .zip(&packed_f32)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            diff_packed_f32 < 1e-6,
+            "RSTRET=2.0 packed vs owned f32 grid diff = {diff_packed_f32:e}"
+        );
+
+        // Invalid packed length and truncation mismatch return errors.
+        assert!(plan
+            .filter_stretched_packed(&input, nfld, nsmax, &packed[..packed.len() - 1])
+            .is_err());
+        let smaller_mat =
+            StretchedFilterMatrix::build(nsmax - 1, 2.0, &kind, None, Some(1e-10)).unwrap();
+        let (smaller_packed, _) = smaller_mat.packed_blocks();
+        assert!(plan
+            .filter_stretched_packed(&input, nfld, nsmax - 1, &smaller_packed)
+            .is_err());
     }
 
     #[test]

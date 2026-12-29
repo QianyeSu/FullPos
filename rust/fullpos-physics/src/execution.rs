@@ -115,6 +115,42 @@ pub(crate) fn run_tiles<Tile: Send>(tiles: Vec<Tile>, par: bool, run: &(dyn Fn(T
     });
 }
 
+/// Dispatch a vector of disjoint tiles with call-scoped per-worker scratch reuse via
+/// [`fullpos_core::streaming::ScratchPool`], while erasing closure and tile types at the
+/// Rayon boundary so `rayon_core` is instantiated once instead of once per kernel signature.
+#[inline(never)]
+pub(crate) fn run_tiles_with_scratch<Tile: Send, S: Send>(
+    tiles: Vec<Tile>,
+    par: bool,
+    init: &(dyn Fn() -> S + Sync),
+    run: &(dyn Fn(&mut S, Tile) + Sync),
+) {
+    if !par || tiles.len() <= 1 {
+        let mut scratch = init();
+        for tile in tiles {
+            run(&mut scratch, tile);
+        }
+        return;
+    }
+    let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+    let slots: Vec<std::sync::Mutex<Option<Tile>>> = tiles
+        .into_iter()
+        .map(|t| std::sync::Mutex::new(Some(t)))
+        .collect();
+    run_indices_par(slots.len(), &|i| {
+        if let Some(slot) = slots.get(i) {
+            let tile = match slot.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(poisoned) => poisoned.into_inner().take(),
+            };
+            if let Some(t) = tile {
+                let mut scratch = scratch_pool.checkout(init);
+                run(&mut scratch, t);
+            }
+        }
+    });
+}
+
 #[inline(never)]
 pub(crate) fn try_for_each_tile_index(
     n_tiles: usize,

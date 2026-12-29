@@ -3142,12 +3142,25 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
         let species = self.species;
         let rh = self.rh;
 
-        let run_tile = |mut tile: Lidar532Tile<'_, T>| {
+        struct Lidar532TileScratch {
+            two_way_tau: Vec<f64>,
+            bsc_total: Vec<f64>,
+        }
+
+        impl Lidar532TileScratch {
+            fn new(nlev: usize) -> Self {
+                let len = nlev * STREAM_TILE_COLS;
+                Self {
+                    two_way_tau: vec![0.0_f64; len],
+                    bsc_total: vec![0.0_f64; len],
+                }
+            }
+        }
+
+        let run_tile = |sc: &mut Lidar532TileScratch, mut tile: Lidar532Tile<'_, T>| {
             let start = tile.backscatter_mol.col_start();
             let width = tile.backscatter_mol.width();
             let mut path_top = [0.0_f64; STREAM_TILE_COLS];
-            let mut tile_two_way_tau = vec![0.0_f64; nlev * width];
-            let mut tile_bsc_total = vec![0.0_f64; nlev * width];
             for k in 0..nlev {
                 let row = k * ncol;
                 let tile_row = k * width;
@@ -3181,8 +3194,8 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                     r_mol[lj] = T::from_f64(bsc_mol);
                     r_aer[lj] = T::from_f64(bsc_aer);
                     r_sat[lj] = T::from_f64(sat);
-                    tile_two_way_tau[tile_row + lj] = two_way_tau;
-                    tile_bsc_total[tile_row + lj] = bsc_total;
+                    sc.two_way_tau[tile_row + lj] = two_way_tau;
+                    sc.bsc_total[tile_row + lj] = bsc_total;
                 }
             }
 
@@ -3191,8 +3204,8 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                 let tile_row = k * width;
                 let r_sfc = tile.attenuated_surface.level_mut(k);
                 for lj in 0..width {
-                    let two_way_tau = tile_two_way_tau[tile_row + lj];
-                    let bsc_total = tile_bsc_total[tile_row + lj];
+                    let two_way_tau = sc.two_way_tau[tile_row + lj];
+                    let bsc_total = sc.bsc_total[tile_row + lj];
                     let sfc = eval_lidar_attenuated(
                         &mut path_sfc[lj],
                         two_way_tau,
@@ -3204,7 +3217,12 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        crate::execution::run_tiles_with_scratch(
+            tiles,
+            par,
+            &|| Lidar532TileScratch::new(nlev),
+            &run_tile,
+        );
         Ok(())
     }
 }

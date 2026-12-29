@@ -232,9 +232,32 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 
 ## 6. Build & Test Hygiene
 
+- **Primary local verification entry point**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py` (add `--plan-only` to inspect the diff-aware plan without executing, `--skip-rust --no-pytest` for static-only lint/type/guardrail checks without compiling Rust or running `pytest`, `--ramdisk` on macOS to route `cargo` commands through `./tools/with_ramdisk.sh` in RAM, or `--base-ref origin/main` to compare against a specific ref). Offload heavy Rust `--release` builds, `maturin` wheel builds, and `pytest`/numerical suites to a remote compute node or CI when avoiding local SSD/swap pressure.
 - **Pure-Python / Docs checks**: Always invoke Python with `PYTHONDONTWRITEBYTECODE=1 python3 -B ...` to avoid writing `__pycache__` / `.pyc` files.
+- **Python static lint (`ruff`)**: `ruff check --no-cache src/fullpos tests tools docs/conf.py`
+- **Static typing (`mypy`, Python 3.10 & 3.12)**:
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos tools`
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos tools`
+- **CI & supply-chain guardrails & copy-paste duplication (CPD <= 0.3%)** (enforces workflow action SHA pins, digest-pinned Dockerfiles, zero `:latest` / `curl | sh` regressions, lazy-import boundaries, and privacy scans):
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --base-ref origin/main`
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.3`
+- **Rust formatting & documentation**:
+  - `cargo fmt --all -- --check`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude fullpos-py --all-features --no-deps`
+- **Rust Clippy (Tier 1 & Tier 2)**:
+  - Tier 1 (`--all-targets --all-features`): `cargo clippy --workspace --all-targets --all-features --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented`
+  - Tier 2 (`--all-features`): `cargo clippy --workspace --lib --bins --all-features --profile fast-test -- -A clippy::all -D warnings -D clippy::correctness -D clippy::suspicious -D clippy::perf -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented`
+  - Tier 2 (`--no-default-features`): `cargo clippy --workspace --lib --bins --no-default-features --profile fast-test -- -A clippy::all -D warnings -D clippy::correctness -D clippy::suspicious -D clippy::perf -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented`
+- **Workflow & dependency security audits**:
+  - GitHub Actions workflow lint: `actionlint`
+  - RustSec advisory & policy checks (`.github/workflows/security.yml`): `cargo audit` and `cargo deny check advisories licenses bans sources`
 - **Test command**: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest --noconftest -p no:cacheprovider -q tests/`
-- **Rust workspace tests**: `RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py`
+- **Rust workspace tests**: `RUSTFLAGS="-D warnings" PROPTEST_CASES=128 cargo test --release --workspace --exclude fullpos-py`
+- **Default PR CI matrix & wheel size gate**: Public non-docs pull requests run `python-test` on `ubuntu-24.04` (Python `3.10` and `3.12`) and `windows-latest` (Python `3.12`), and `rust-test` on `ubuntu-24.04` with `PROPTEST_CASES=128` (`256` on `main`, `schedule`, and `full-ci`-labeled PRs, which also promote to the full 4-OS / 6-cell matrix). Private repositories stay on Linux-only cells (`ubuntu-24.04` Python `3.10` and `3.12`) unless `workflow_dispatch` sets `full_matrix=true`. Every `python-test` cell enforces a stripped release wheel size ceiling of `<= 9.50 MiB` (`9961472` bytes), `py.typed` / `_fullpos_rs.pyi` packaging, and zero Fortran/BLAS dynamic linkage.
+- **Local Python 3.10 / 3.12 & wheel verification**:
+  - Static typing for both supported targets: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos tools` (repeat with `--python-version 3.12`).
+  - Python 3.10 / 3.12 test parity (when both interpreters are installed): `PYTHONDONTWRITEBYTECODE=1 python3.10 -B -m pytest --noconftest -p no:cacheprovider -q tests/` and `PYTHONDONTWRITEBYTECODE=1 python3.12 -B -m pytest --noconftest -p no:cacheprovider -q tests/`.
+  - Release wheel size check (`<= 9961472` bytes): on macOS, use `./tools/with_ramdisk.sh sh -c 'maturin build --release --strip --out "$TMPDIR/wheels" -i "$(python3 -B -c "import sys; print(sys.executable)")"'` (followed by `./tools/with_ramdisk.sh --eject`); on Linux/remote compute nodes, use a private temporary non-`/tmp` build directory (`--out "$BUILD_WORK_DIR/wheels"`) and verify `os.path.getsize(whl) <= 9961472`.
 - **Public repo hygiene**: Never commit personal paths, local machine hostnames, internal study identifiers, or `.pyc` bytecode artifacts.
 - **OpenIFS Parity & Performance Gate (`perf-auditor`)**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/bench_openifs_parity.py --synthetic --check` (or `--smoke --no-fortran --check` for fast dispatch verification, and `--openifs-src <path>` when an OpenIFS Fortran checkout is available) as part of the standard `perf-auditor` audit gate to verify numerical parity (`rtol=1e-11, atol=1e-12` in `f64`), Rust vs Fortran speed ratio (`<= 1.25x`), single-timestep (`n_outer=1`) `1T -> NT` thread scaling, and `chunk_size="auto"` vs `chunk_size=None` overhead (`<= 1.35x`) with `ru_maxrss` tracking. Opt-in pytest integration is gated by `FULLPOS_RUN_OPENIFS_BENCH=1` (`pytest -m openifs_bench`).
 

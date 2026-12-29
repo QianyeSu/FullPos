@@ -9,6 +9,7 @@ from .._xarray_compat import is_dataset
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._lazy_blocks import TargetPressureSpec, serialize_constants
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
@@ -146,6 +147,12 @@ def interpolate_to_temperature(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                lazy_spec=TargetPressureSpec(
+                    kind="temperature",
+                    levels=request.levels,
+                    constants_dict=serialize_constants(tc),
+                ),
+                lazy_aux=((request.temperature, True),),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -315,6 +322,12 @@ def _interpolate_data_array(
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_spec=TargetPressureSpec(
+            kind="temperature",
+            levels=request.levels,
+            constants_dict=serialize_constants(eff_history),
+        ),
+        lazy_aux=((request.temperature, True),),
     )
 
 
@@ -351,6 +364,12 @@ def _interpolate_wind_pair(
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_spec=TargetPressureSpec(
+            kind="temperature",
+            levels=request.levels,
+            constants_dict=serialize_constants(constants),
+        ),
+        lazy_aux=((request.temperature, True),),
     )
 
 

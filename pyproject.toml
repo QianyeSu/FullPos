@@ -23,10 +23,17 @@ classifiers = [
     "Programming Language :: Rust",
 ]
 
+[project.scripts]
+fullpos = "fullpos.__main__:main"
+
 [project.optional-dependencies]
 io = [
     "netCDF4",
     "h5netcdf",
+]
+units = [
+    "pint",
+    "pint-xarray",
 ]
 dev = [
     "pytest",

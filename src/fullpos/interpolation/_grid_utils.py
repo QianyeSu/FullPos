@@ -19,6 +19,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._mask_validation import coerce_bool_mask
 from .._xarray_compat import is_dask_xarray, is_dataarray
 from ..grids import (
     CubedSphereGrid,
@@ -178,6 +179,10 @@ def _grid_latlon_rad_1d(
     raise ValueError(f"unsupported grid type: {type(grid).__name__}")
 
 
+_CF_LAT_ATTRS: dict[str, str] = {"standard_name": "latitude", "units": "degrees_north"}
+_CF_LON_ATTRS: dict[str, str] = {"standard_name": "longitude", "units": "degrees_east"}
+
+
 def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
     """Return ``(horiz_dims, coords_dict)`` for any supported target grid."""
     if isinstance(target_grid, GaussianGrid):
@@ -186,23 +191,23 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
                 ("values",),
                 {
                     "values": np.arange(target_grid.size),
-                    "latitude": ("values", _packed_latitudes_ro(target_grid).copy()),
-                    "longitude": ("values", _packed_longitudes_ro(target_grid).copy()),
+                    "latitude": ("values", _packed_latitudes_ro(target_grid).copy(), dict(_CF_LAT_ATTRS)),
+                    "longitude": ("values", _packed_longitudes_ro(target_grid).copy(), dict(_CF_LON_ATTRS)),
                 },
             )
         return (
             ("latitude", "longitude"),
             {
-                "latitude": gaussian_latitudes(target_grid.nlat),
-                "longitude": regular_longitudes(target_grid.work_nlon),
+                "latitude": ("latitude", gaussian_latitudes(target_grid.nlat), dict(_CF_LAT_ATTRS)),
+                "longitude": ("longitude", regular_longitudes(target_grid.work_nlon), dict(_CF_LON_ATTRS)),
             },
         )
     if isinstance(target_grid, RegularLatLonGrid):
         return (
             ("latitude", "longitude"),
             {
-                "latitude": target_grid.lat_values(),
-                "longitude": target_grid.lon_values(),
+                "latitude": ("latitude", target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
+                "longitude": ("longitude", target_grid.lon_values(), dict(_CF_LON_ATTRS)),
             },
         )
     if isinstance(target_grid, (HealpixGrid, UnstructuredGrid)):
@@ -210,8 +215,8 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
             ("values",),
             {
                 "values": np.arange(target_grid.npoints),
-                "latitude": ("values", target_grid.lat_values()),
-                "longitude": ("values", target_grid.lon_values()),
+                "latitude": ("values", target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
+                "longitude": ("values", target_grid.lon_values(), dict(_CF_LON_ATTRS)),
             },
         )
     if isinstance(target_grid, ProjectedGrid):
@@ -220,8 +225,8 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
             {
                 "y": target_grid.y_values(),
                 "x": target_grid.x_values(),
-                "latitude": (("y", "x"), target_grid.lat_values()),
-                "longitude": (("y", "x"), target_grid.lon_values()),
+                "latitude": (("y", "x"), target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
+                "longitude": (("y", "x"), target_grid.lon_values(), dict(_CF_LON_ATTRS)),
             },
         )
     if isinstance(target_grid, CurvilinearGrid):
@@ -230,8 +235,8 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
             {
                 "y": np.arange(target_grid.ny),
                 "x": np.arange(target_grid.nx),
-                "latitude": (("y", "x"), target_grid.lat_values()),
-                "longitude": (("y", "x"), target_grid.lon_values()),
+                "latitude": (("y", "x"), target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
+                "longitude": (("y", "x"), target_grid.lon_values(), dict(_CF_LON_ATTRS)),
             },
         )
     if isinstance(target_grid, CubedSphereGrid):
@@ -241,8 +246,8 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
                 "panel": np.arange(6),
                 "y": np.arange(target_grid.n),
                 "x": np.arange(target_grid.n),
-                "latitude": (("panel", "y", "x"), target_grid.lat_values()),
-                "longitude": (("panel", "y", "x"), target_grid.lon_values()),
+                "latitude": (("panel", "y", "x"), target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
+                "longitude": (("panel", "y", "x"), target_grid.lon_values(), dict(_CF_LON_ATTRS)),
             },
         )
     raise TypeError(f"target_coords is not defined for {type(target_grid).__name__}")
@@ -252,7 +257,11 @@ def _target_horiz_vars(xr, target_grid) -> tuple[tuple[str, ...], dict[str, Any]
     dims, coords = _target_horiz_coords(target_grid)
     coord_vars: dict[str, Any] = {}
     for name, val in coords.items():
-        if isinstance(val, tuple) and len(val) == 2:
+        if isinstance(val, tuple) and len(val) == 3:
+            vdims, arr, vattrs = val
+            vdims_t = (vdims,) if isinstance(vdims, str) else tuple(vdims)
+            coord_vars[name] = xr.Variable(vdims_t, arr, attrs=dict(vattrs))
+        elif isinstance(val, tuple) and len(val) == 2:
             vdims, arr = val
             vdims_t = (vdims,) if isinstance(vdims, str) else tuple(vdims)
             coord_vars[name] = xr.Variable(vdims_t, arr)
@@ -375,10 +384,12 @@ def _prepare_horiz_aux_or_mask(
             f"{name} shape {arr.shape} must match source shape {expected_shape} or ({npoints},)"
         )
     target_dtype = np.dtype(dtype)
-    if target_dtype == np.bool_ and threshold_float and arr.dtype != np.bool_:
-        if np.issubdtype(arr.dtype, np.floating):
-            return np.ascontiguousarray(arr >= 0.5, dtype=bool).reshape((npoints,))
-        return np.ascontiguousarray(arr != 0, dtype=bool).reshape((npoints,))
+    if target_dtype == np.bool_:
+        if threshold_float and arr.dtype != np.bool_:
+            if np.issubdtype(arr.dtype, np.floating):
+                return np.ascontiguousarray(arr >= 0.5, dtype=bool).reshape((npoints,))
+            return np.ascontiguousarray(arr != 0, dtype=bool).reshape((npoints,))
+        return coerce_bool_mask(arr, name=name).reshape((npoints,))
     if arr.dtype == target_dtype and arr.flags.c_contiguous:
         return arr.reshape((npoints,))
     return np.ascontiguousarray(arr, dtype=target_dtype).reshape((npoints,))
@@ -517,12 +528,7 @@ def _prepare_horiz_batch_mask(
                     m = np.transpose(m, perm)
 
     def _as_bool_flat(arr_in: np.ndarray, out_shape: tuple[int, ...]) -> np.ndarray:
-        mc = (
-            arr_in
-            if (arr_in.dtype == np.bool_ and arr_in.flags.c_contiguous)
-            else np.ascontiguousarray(arr_in, dtype=bool)
-        )
-        return mc.reshape(out_shape)
+        return coerce_bool_mask(arr_in, name="src_mask").reshape(out_shape)
 
     full_expected = leading_shape + src_shape
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))

@@ -2160,6 +2160,182 @@ impl AreaSpec<'_> {
     }
 }
 
+/// Partition target rows `0..n_tgt` into at most `n_parts` non-empty, disjoint,
+/// non-zero-balanced ranges covering `0..n_tgt`.
+pub(crate) fn partition_csr_row_ranges(
+    row_ptr: &[usize],
+    n_tgt: usize,
+    n_parts: usize,
+) -> Vec<(usize, usize)> {
+    if n_tgt == 0 {
+        return Vec::new();
+    }
+    let n_parts = n_parts.max(1);
+    let nnz = row_ptr[n_tgt];
+    if n_parts == 1 || nnz == 0 {
+        return vec![(0, n_tgt)];
+    }
+    let mut ranges = Vec::with_capacity(n_parts);
+    let mut start = 0_usize;
+    for p in 0..n_parts {
+        if start >= n_tgt {
+            break;
+        }
+        if p + 1 == n_parts {
+            ranges.push((start, n_tgt));
+            break;
+        }
+        let target = ((nnz as u128 * (p + 1) as u128) / (n_parts as u128)) as usize;
+        let rel = row_ptr[start..=n_tgt].partition_point(|&off| off < target);
+        let end = (start + rel).min(n_tgt);
+        if end > start {
+            ranges.push((start, end));
+            start = end;
+        }
+    }
+    if ranges.is_empty() {
+        ranges.push((0, n_tgt));
+    }
+    ranges
+}
+
+/// Split a mutable CSR value slice into disjoint per-partition slices matching `ranges`.
+fn split_csr_values_mut<'a>(
+    row_ptr: &[usize],
+    ranges: &[(usize, usize)],
+    values: &'a mut [f64],
+) -> Vec<&'a mut [f64]> {
+    let mut out = Vec::with_capacity(ranges.len());
+    let mut rest = values;
+    for &(r0, r1) in ranges {
+        let len = row_ptr[r1].saturating_sub(row_ptr[r0]);
+        let (head, tail) = rest.split_at_mut(len);
+        out.push(head);
+        rest = tail;
+    }
+    out
+}
+
+const SINKHORN_COL_CHUNK: usize = 4096;
+
+#[inline]
+fn sinkhorn_col_scales(col_buf: &mut [f64], a_src: AreaSpec<'_>, use_par: bool) {
+    if use_par {
+        col_buf
+            .par_chunks_mut(SINKHORN_COL_CHUNK)
+            .enumerate()
+            .for_each(|(ci, dst_chunk)| {
+                let c0 = ci * SINKHORN_COL_CHUNK;
+                for (off, slot) in dst_chunk.iter_mut().enumerate() {
+                    let cs = *slot;
+                    *slot = if cs > 0.0 {
+                        a_src.get(c0 + off) / cs
+                    } else {
+                        1.0
+                    };
+                }
+            });
+    } else {
+        for (c, slot) in col_buf.iter_mut().enumerate() {
+            let cs = *slot;
+            *slot = if cs > 0.0 { a_src.get(c) / cs } else { 1.0 };
+        }
+    }
+}
+
+fn sinkhorn_par_col_sums(
+    part_col_sums: &mut [Vec<f64>],
+    part_slices: &[&mut [f64]],
+    ranges: &[(usize, usize)],
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    zero_first: bool,
+) {
+    part_col_sums
+        .par_iter_mut()
+        .zip(part_slices.par_iter())
+        .zip(ranges.par_iter())
+        .for_each(|((local_sums, part_ws), &(r0, r1))| {
+            if zero_first {
+                local_sums.fill(0.0);
+            }
+            let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+            for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
+                local_sums[c as usize] += w;
+            }
+        });
+}
+
+fn sinkhorn_reduce_cols(
+    col_buf: &mut [f64],
+    part_col_sums: &[Vec<f64>],
+    a_src: Option<AreaSpec<'_>>,
+) {
+    col_buf
+        .par_chunks_mut(SINKHORN_COL_CHUNK)
+        .enumerate()
+        .for_each(|(ci, dst_chunk)| {
+            let c0 = ci * SINKHORN_COL_CHUNK;
+            let len = dst_chunk.len();
+            dst_chunk.copy_from_slice(&part_col_sums[0][c0..c0 + len]);
+            for local in &part_col_sums[1..] {
+                let src_chunk = &local[c0..c0 + len];
+                for (dst, &v) in dst_chunk.iter_mut().zip(src_chunk.iter()) {
+                    *dst += v;
+                }
+            }
+            if let Some(a_src) = a_src {
+                for (off, slot) in dst_chunk.iter_mut().enumerate() {
+                    let cs = *slot;
+                    *slot = if cs > 0.0 {
+                        a_src.get(c0 + off) / cs
+                    } else {
+                        1.0
+                    };
+                }
+            }
+        });
+}
+
+#[inline]
+fn sinkhorn_row_scale_range(
+    r0: usize,
+    r1: usize,
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    part_ws: &mut [f64],
+    col_scale: &[f64],
+    a_tgt: AreaSpec<'_>,
+) -> f64 {
+    let nnz0 = row_ptr[r0];
+    let part_cols = &col_idx[nnz0..row_ptr[r1]];
+    let mut local_max_rel_err = 0.0_f64;
+    for t in r0..r1 {
+        let start = row_ptr[t] - nnz0;
+        let end = row_ptr[t + 1] - nnz0;
+        let row_cols = &part_cols[start..end];
+        let row_ws = &mut part_ws[start..end];
+        let mut rs = 0.0_f64;
+        for (&c, w) in row_cols.iter().zip(row_ws.iter_mut()) {
+            let scaled = *w * col_scale[c as usize];
+            *w = scaled;
+            rs += scaled;
+        }
+        if rs > 0.0 {
+            let target = a_tgt.get(t);
+            let err = (rs - target).abs() / target.max(1.0e-30);
+            if err > local_max_rel_err {
+                local_max_rel_err = err;
+            }
+            let scale = target / rs;
+            for w in row_ws.iter_mut() {
+                *w *= scale;
+            }
+        }
+    }
+    local_max_rel_err
+}
+
 /// Apply Sinkhorn–Knopp marginal balancing on a sparse CSR overlap matrix `W[t, s] >= 0`
 /// for global sphere-to-sphere mappings (`sum(A_src) == sum(A_tgt) == 4π`), then normalize each
 /// row `t` by `sum_s W[t, s]` so BOTH:
@@ -2176,55 +2352,89 @@ pub(crate) fn finalize_csr_weights(
     a_tgt: AreaSpec<'_>,
     both_global: bool,
 ) {
+    let use_par = should_parallelize(raw_areas.len());
+
     if both_global && n_src > 0 && n_tgt > 0 {
         let all_rows_nonempty = (0..n_tgt).all(|t| row_ptr[t] < row_ptr[t + 1]);
         if all_rows_nonempty {
+            let max_iters = runtime_config::conservative_max_iters();
             let mut col_buf = vec![0.0_f64; n_src];
-            for (&c, &w) in col_idx.iter().zip(raw_areas.iter()) {
-                col_buf[c as usize] += w;
+
+            let (ranges, mut part_slices, mut part_col_sums) = if use_par {
+                let n_threads = fullpos_core::active_rayon_threads().max(1);
+                let col_buf_bytes = n_src.saturating_mul(core::mem::size_of::<f64>()).max(1);
+                let max_col_parts = (csr_slab_budget_bytes() / col_buf_bytes).min(n_threads);
+                let n_parts = if max_col_parts >= 2 {
+                    max_col_parts
+                } else {
+                    n_threads
+                };
+                let ranges = partition_csr_row_ranges(row_ptr, n_tgt, n_parts);
+                let part_slices = split_csr_values_mut(row_ptr, &ranges, raw_areas);
+                let part_col_sums = if max_col_parts >= 2 {
+                    Some(vec![vec![0.0_f64; n_src]; ranges.len()])
+                } else {
+                    None
+                };
+                (ranges, part_slices, part_col_sums)
+            } else {
+                (vec![(0, n_tgt)], vec![&mut *raw_areas], None)
+            };
+
+            if let Some(sums) = part_col_sums.as_mut() {
+                sinkhorn_par_col_sums(sums, &part_slices, &ranges, row_ptr, col_idx, false);
+                sinkhorn_reduce_cols(&mut col_buf, sums, None);
+            } else {
+                for (part_ws, &(r0, r1)) in part_slices.iter().zip(ranges.iter()) {
+                    let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+                    for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
+                        col_buf[c as usize] += w;
+                    }
+                }
             }
+
             if col_buf.iter().all(|&v| v > 0.0) {
-                let max_iters = runtime_config::conservative_max_iters();
                 let mut prev_max_rel_err = f64::INFINITY;
                 for iter in 0..max_iters {
-                    // Column scaling -> sum_t W[t, s] = A_src[s]
-                    // Reuse initial `col_buf` sums on `iter == 0`; precompute `col_scale[c]`
-                    // in-place in `O(n_src)` once per iteration instead of dividing in `O(nnz)`.
-                    if iter > 0 {
+                    if iter == 0 {
+                        sinkhorn_col_scales(&mut col_buf, a_src, use_par);
+                    } else if let Some(sums) = part_col_sums.as_mut() {
+                        sinkhorn_par_col_sums(sums, &part_slices, &ranges, row_ptr, col_idx, true);
+                        sinkhorn_reduce_cols(&mut col_buf, sums, Some(a_src));
+                    } else {
                         col_buf.fill(0.0);
-                        for (&c, &w) in col_idx.iter().zip(raw_areas.iter()) {
-                            col_buf[c as usize] += w;
+                        for (part_ws, &(r0, r1)) in part_slices.iter().zip(ranges.iter()) {
+                            let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+                            for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
+                                col_buf[c as usize] += w;
+                            }
                         }
-                    }
-                    for (c, slot) in col_buf.iter_mut().enumerate() {
-                        let cs = *slot;
-                        *slot = if cs > 0.0 { a_src.get(c) / cs } else { 1.0 };
-                    }
-                    for (&c, w) in col_idx.iter().zip(raw_areas.iter_mut()) {
-                        *w *= col_buf[c as usize];
+                        sinkhorn_col_scales(&mut col_buf, a_src, use_par);
                     }
 
-                    // Row scaling -> sum_s W[t, s] = A_tgt[t]
-                    let mut max_rel_err = 0.0_f64;
-                    for t in 0..n_tgt {
-                        let start = row_ptr[t];
-                        let end = row_ptr[t + 1];
-                        let mut rs = 0.0_f64;
-                        for &w in &raw_areas[start..end] {
-                            rs += w;
-                        }
-                        if rs > 0.0 {
-                            let target = a_tgt.get(t);
-                            let err = (rs - target).abs() / target.max(1.0e-30);
-                            if err > max_rel_err {
-                                max_rel_err = err;
-                            }
-                            let scale = target / rs;
-                            for w in &mut raw_areas[start..end] {
-                                *w *= scale;
-                            }
-                        }
-                    }
+                    // Fused column-scale multiply + target-row sum, rel-err check, and row-scale pass.
+                    let max_rel_err = if use_par {
+                        part_slices
+                            .par_iter_mut()
+                            .zip(ranges.par_iter())
+                            .map(|(part_ws, &(r0, r1))| {
+                                sinkhorn_row_scale_range(
+                                    r0, r1, row_ptr, col_idx, part_ws, &col_buf, a_tgt,
+                                )
+                            })
+                            .reduce(|| 0.0_f64, f64::max)
+                    } else {
+                        sinkhorn_row_scale_range(
+                            0,
+                            n_tgt,
+                            row_ptr,
+                            col_idx,
+                            part_slices[0],
+                            &col_buf,
+                            a_tgt,
+                        )
+                    };
+
                     if max_rel_err < 1.0e-15
                         || (iter >= 8
                             && max_rel_err < 1.0e-12
@@ -2239,20 +2449,50 @@ pub(crate) fn finalize_csr_weights(
     }
 
     // Normalize each target row so `sum_s weights[t, s] == 1.0`
-    for t in 0..n_tgt {
-        let start = row_ptr[t];
-        let end = row_ptr[t + 1];
-        if start == end {
-            continue;
-        }
-        let mut rs = 0.0_f64;
-        for &w in &raw_areas[start..end] {
-            rs += w;
-        }
-        if rs > 0.0 {
-            let inv = 1.0 / rs;
-            for w in &mut raw_areas[start..end] {
-                *w *= inv;
+    if use_par && n_tgt > 0 {
+        let n_threads = fullpos_core::active_rayon_threads().max(1);
+        let ranges = partition_csr_row_ranges(row_ptr, n_tgt, n_threads);
+        let mut part_slices = split_csr_values_mut(row_ptr, &ranges, raw_areas);
+        part_slices
+            .par_iter_mut()
+            .zip(ranges.par_iter())
+            .for_each(|(part_ws, &(r0, r1))| {
+                let nnz0 = row_ptr[r0];
+                for t in r0..r1 {
+                    let start = row_ptr[t] - nnz0;
+                    let end = row_ptr[t + 1] - nnz0;
+                    if start == end {
+                        continue;
+                    }
+                    let row_ws = &mut part_ws[start..end];
+                    let mut rs = 0.0_f64;
+                    for &w in row_ws.iter() {
+                        rs += w;
+                    }
+                    if rs > 0.0 {
+                        let inv = 1.0 / rs;
+                        for w in row_ws.iter_mut() {
+                            *w *= inv;
+                        }
+                    }
+                }
+            });
+    } else {
+        for t in 0..n_tgt {
+            let start = row_ptr[t];
+            let end = row_ptr[t + 1];
+            if start == end {
+                continue;
+            }
+            let mut rs = 0.0_f64;
+            for &w in &raw_areas[start..end] {
+                rs += w;
+            }
+            if rs > 0.0 {
+                let inv = 1.0 / rs;
+                for w in &mut raw_areas[start..end] {
+                    *w *= inv;
+                }
             }
         }
     }
@@ -5507,5 +5747,272 @@ mod csr_assembly_tests {
         assert!(areas.iter().all(|&a| a > 0.0));
         let total: f64 = areas.iter().sum();
         assert!((total - 4.0 * core::f64::consts::PI).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn partition_csr_row_ranges_handles_edge_cases_and_balances_nnz() {
+        assert!(partition_csr_row_ranges(&[0], 0, 4).is_empty());
+        assert_eq!(partition_csr_row_ranges(&[0, 0, 0, 0], 3, 4), vec![(0, 3)]);
+        assert_eq!(
+            partition_csr_row_ranges(&[0, 10, 20, 30, 40], 4, 1),
+            vec![(0, 4)]
+        );
+        assert_eq!(
+            partition_csr_row_ranges(&[0, 10, 20, 30, 40], 4, 4),
+            vec![(0, 1), (1, 2), (2, 3), (3, 4)]
+        );
+
+        // Skewed CSR where row 0 holds almost all nnz.
+        let skewed = [0, 100, 101, 102];
+        let ranges = partition_csr_row_ranges(&skewed, 3, 4);
+        assert_eq!(ranges.first().map(|r| r.0), Some(0));
+        assert_eq!(ranges.last().map(|r| r.1), Some(3));
+        for w in ranges.windows(2) {
+            assert!(w[0].0 < w[0].1);
+            assert_eq!(w[0].1, w[1].0);
+        }
+
+        // Trailing empty rows must still be covered.
+        let trailing_empty = [0, 5, 10, 15, 20, 20, 20];
+        let ranges = partition_csr_row_ranges(&trailing_empty, 6, 4);
+        assert_eq!(ranges.first().map(|r| r.0), Some(0));
+        assert_eq!(ranges.last().map(|r| r.1), Some(6));
+        for w in ranges.windows(2) {
+            assert!(w[0].0 < w[0].1);
+            assert_eq!(w[0].1, w[1].0);
+        }
+    }
+
+    fn make_global_latlon(nlat: usize, nlon: usize) -> ConservativeGrid {
+        let dlat = 180.0 / (nlat as f64);
+        let dlon = 360.0 / (nlon as f64);
+        ConservativeGrid::RegularLatLon {
+            lats_rad: (0..nlat)
+                .map(|i| (90.0 - (i as f64 + 0.5) * dlat).to_radians())
+                .collect(),
+            lons_rad: (0..nlon)
+                .map(|j| ((j as f64 + 0.5) * dlon).to_radians())
+                .collect(),
+            lat_bounds_rad: None,
+            lon_bounds_rad: None,
+        }
+    }
+
+    #[test]
+    fn parallel_sinkhorn_and_2nd_order_builds_are_bit_deterministic() {
+        use crate::conservative_2nd::Conservative2ndPlan;
+        use crate::cubed_sphere::{
+            build_cubed_sphere_conservative_csr, CubedSphereLayout, CubedSphereOrConservative,
+            CubedSphereSpec,
+        };
+
+        let h32 = ConservativeGrid::Healpix(HealpixGridSpec::new(32, HealpixOrder::Ring).unwrap());
+        let ll = make_global_latlon(90, 180);
+        let h18 = ConservativeGrid::Healpix(HealpixGridSpec::new(18, HealpixOrder::Ring).unwrap());
+        let h30 = ConservativeGrid::Healpix(HealpixGridSpec::new(30, HealpixOrder::Ring).unwrap());
+
+        // 1st-order ConservativePlan CSR pairs (nnz > PAR_WORK_THRESHOLD = 16_384).
+        for (src, tgt) in [(&h32, &ll), (&ll, &h32), (&h18, &h30)] {
+            let p1 = ConservativePlan::build(src, tgt).unwrap();
+            let p2 = ConservativePlan::build(src, tgt).unwrap();
+            let (rp1, ci1, w1) = p1.sparse_csr().expect("expected SparseCsr");
+            let (rp2, ci2, w2) = p2.sparse_csr().expect("expected SparseCsr");
+            assert!(w1.len() >= PAR_WORK_THRESHOLD);
+            assert_eq!(rp1, rp2);
+            assert_eq!(ci1, ci2);
+            assert_eq!(w1.len(), w2.len());
+            for (a, b) in w1.iter().zip(w2.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+        }
+
+        // 2nd-order Conservative2ndPlan CSR pairs.
+        for (src, tgt) in [(&h32, &ll), (&ll, &h32), (&h18, &h30)] {
+            let p1 = Conservative2ndPlan::build(src, tgt).unwrap();
+            let p2 = Conservative2ndPlan::build(src, tgt).unwrap();
+            let (rp1, ci1, w1, m1) = p1.sparse_csr().expect("expected SparseCsr");
+            let (rp2, ci2, w2, m2) = p2.sparse_csr().expect("expected SparseCsr");
+            assert!(w1.len() >= PAR_WORK_THRESHOLD);
+            assert_eq!(rp1, rp2);
+            assert_eq!(ci1, ci2);
+            for (a, b) in w1.iter().zip(w2.iter()) {
+                assert_eq!(a.to_bits(), b.to_bits());
+            }
+            for (a, b) in m1.iter().zip(m2.iter()) {
+                for d in 0..3 {
+                    assert_eq!(a[d].to_bits(), b[d].to_bits());
+                }
+            }
+        }
+
+        // Cubed-sphere conservative CSR.
+        let c32 = CubedSphereOrConservative::CubedSphere(
+            CubedSphereSpec::new(
+                32,
+                CubedSphereLayout::Equiangular,
+                fullpos_core::constants::RA,
+            )
+            .unwrap(),
+        );
+        let c48 = CubedSphereOrConservative::CubedSphere(
+            CubedSphereSpec::new(
+                48,
+                CubedSphereLayout::Equiangular,
+                fullpos_core::constants::RA,
+            )
+            .unwrap(),
+        );
+        let cs1 = build_cubed_sphere_conservative_csr(&c32, &c48).unwrap();
+        let cs2 = build_cubed_sphere_conservative_csr(&c32, &c48).unwrap();
+        assert!(cs1.weights.len() >= PAR_WORK_THRESHOLD);
+        assert_eq!(cs1.row_ptr, cs2.row_ptr);
+        assert_eq!(cs1.col_idx, cs2.col_idx);
+        for (a, b) in cs1.weights.iter().zip(cs2.weights.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn parallel_csr_conservation_and_row_sum_accuracy() {
+        use crate::conservative_2nd::{Conservative2ndPlan, SlopeLimiter};
+        use crate::cubed_sphere::{
+            build_cubed_sphere_conservative_csr, CubedSphereLayout, CubedSphereOrConservative,
+            CubedSphereSpec,
+        };
+
+        let check_csr_conservation = |name: &str,
+                                      row_ptr: &[usize],
+                                      col_idx: &[u32],
+                                      weights: &[f64],
+                                      a_src: &[f64],
+                                      a_tgt: &[f64],
+                                      check_per_cell: bool| {
+            let n_src = a_src.len();
+            let n_tgt = a_tgt.len();
+            let mut max_row_err = 0.0_f64;
+            let mut col_acc = vec![0.0_f64; n_src];
+            for t in 0..n_tgt {
+                let s = row_ptr[t];
+                let e = row_ptr[t + 1];
+                let mut rs = 0.0_f64;
+                let at = a_tgt[t];
+                for k in s..e {
+                    let w = weights[k];
+                    rs += w;
+                    col_acc[col_idx[k] as usize] += at * w;
+                }
+                let err = (rs - 1.0).abs();
+                if err > max_row_err {
+                    max_row_err = err;
+                }
+            }
+            assert!(
+                max_row_err < 1.0e-15,
+                "{name}: max row-sum error {max_row_err:.3e} >= 1e-15"
+            );
+            let total_src_area: f64 = a_src.iter().sum();
+            let global_area_diff: f64 =
+                col_acc.iter().zip(a_src.iter()).map(|(&c, &a)| c - a).sum();
+            let global_area_rel_err = global_area_diff.abs() / total_src_area;
+            assert!(
+                    global_area_rel_err < 1.0e-14,
+                    "{name}: global source-area conservation rel error {global_area_rel_err:.3e} >= 1e-14"
+                );
+            if check_per_cell {
+                let mut max_col_rel_err = 0.0_f64;
+                for s in 0..n_src {
+                    let err = (col_acc[s] - a_src[s]).abs() / a_src[s];
+                    if err > max_col_rel_err {
+                        max_col_rel_err = err;
+                    }
+                }
+                assert!(
+                        max_col_rel_err < 1.0e-13,
+                        "{name}: max per-cell source-area conservation rel error {max_col_rel_err:.3e} >= 1e-13"
+                    );
+            }
+        };
+
+        let h32 = ConservativeGrid::Healpix(HealpixGridSpec::new(32, HealpixOrder::Ring).unwrap());
+        let ll = make_global_latlon(90, 180);
+        let h18 = ConservativeGrid::Healpix(HealpixGridSpec::new(18, HealpixOrder::Ring).unwrap());
+        let h30 = ConservativeGrid::Healpix(HealpixGridSpec::new(30, HealpixOrder::Ring).unwrap());
+
+        for (label, src, tgt, check_per_cell) in [
+            ("H32->LL90x180", &h32, &ll, true),
+            ("LL90x180->H32", &ll, &h32, true),
+            ("H18->H30", &h18, &h30, false),
+        ] {
+            let a_src = grid_cell_areas(src).unwrap();
+            let a_tgt = grid_cell_areas(tgt).unwrap();
+
+            let p1 = ConservativePlan::build(src, tgt).unwrap();
+            let (rp, ci, w) = p1.sparse_csr().expect("expected SparseCsr");
+            check_csr_conservation(label, rp, ci, w, &a_src, &a_tgt, check_per_cell);
+
+            let p2 = Conservative2ndPlan::build(src, tgt).unwrap();
+            let (rp2, ci2, w2, _m2) = p2.sparse_csr().expect("expected SparseCsr");
+            check_csr_conservation(
+                &format!("{label} (2nd)"),
+                rp2,
+                ci2,
+                w2,
+                &a_src,
+                &a_tgt,
+                check_per_cell,
+            );
+
+            // Also verify 2nd-order field integral conservation and constant preservation.
+            let field: Vec<f64> = (0..a_src.len())
+                .map(|i| 2.0 + ((i as f64) * 0.013).sin())
+                .collect();
+            let out = p2
+                .apply_single_with_mode(
+                    &field,
+                    None,
+                    SlopeLimiter::BarthJespersen,
+                    MissingValueMode::default(),
+                )
+                .unwrap();
+            let src_int: f64 = field.iter().zip(a_src.iter()).map(|(f, a)| f * a).sum();
+            let tgt_int: f64 = out.iter().zip(a_tgt.iter()).map(|(f, a)| f * a).sum();
+            let rel_int_err = (tgt_int - src_int).abs() / src_int.abs();
+            let int_tol = if check_per_cell { 1.0e-14 } else { 1.0e-6 };
+            assert!(
+                rel_int_err < int_tol,
+                "{label} (2nd): global integral rel err {rel_int_err:.3e} >= {int_tol:.1e}"
+            );
+        }
+
+        // Cubed-sphere C32 -> C48.
+        let c32_spec = CubedSphereSpec::new(
+            32,
+            CubedSphereLayout::Equiangular,
+            fullpos_core::constants::RA,
+        )
+        .unwrap();
+        let c48_spec = CubedSphereSpec::new(
+            48,
+            CubedSphereLayout::Equiangular,
+            fullpos_core::constants::RA,
+        )
+        .unwrap();
+        let c32_areas = c32_spec.cell_areas_sr();
+        let c48_areas = c48_spec.cell_areas_sr();
+        let cs = build_cubed_sphere_conservative_csr(
+            &CubedSphereOrConservative::CubedSphere(c32_spec),
+            &CubedSphereOrConservative::CubedSphere(c48_spec),
+        )
+        .unwrap();
+        let rp_usize: Vec<usize> = cs.row_ptr.iter().map(|&v| v as usize).collect();
+        check_csr_conservation(
+            "C32->C48",
+            &rp_usize,
+            &cs.col_idx,
+            &cs.weights,
+            &c32_areas,
+            &c48_areas,
+            true,
+        );
     }
 }

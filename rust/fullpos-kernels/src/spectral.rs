@@ -56,6 +56,15 @@ pub trait SpectralFloat: FullposFloat + Sized {
         out: &mut [Self],
     ) -> Result<()>;
     #[allow(clippy::too_many_arguments)]
+    fn spectral_plan_filter_stretched_packed_into(
+        plan: &SpectralPlan,
+        values: &[Self],
+        nfld: usize,
+        nsmax: usize,
+        packed_blocks: &[f64],
+        out: &mut [Self],
+    ) -> Result<()>;
+    #[allow(clippy::too_many_arguments)]
     fn spectral_plan_vordiv_synthesis_into(
         plan: &SpectralPlan,
         vorticity: &[Self],
@@ -97,6 +106,14 @@ pub trait SpectralFloat: FullposFloat + Sized {
     #[allow(clippy::too_many_arguments)]
     fn stretched_filter_apply_spectral_into(
         plan: &StretchedFilterMatrix,
+        coeffs: &[Self],
+        nfld: usize,
+        out: &mut [Self],
+    ) -> Result<()>;
+    #[allow(clippy::too_many_arguments)]
+    fn stretched_filter_apply_spectral_packed_into(
+        nsmax: usize,
+        packed_blocks: &[f64],
         coeffs: &[Self],
         nfld: usize,
         out: &mut [Self],
@@ -429,6 +446,18 @@ macro_rules! impl_spectral_float {
             }
             #[inline(never)]
             #[allow(clippy::too_many_arguments)]
+            fn spectral_plan_filter_stretched_packed_into(
+                plan: &SpectralPlan,
+                values: &[$T],
+                nfld: usize,
+                nsmax: usize,
+                packed_blocks: &[f64],
+                out: &mut [$T],
+            ) -> Result<()> {
+                plan.filter_stretched_packed_into::<$T>(values, nfld, nsmax, packed_blocks, out)
+            }
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
             fn spectral_plan_vordiv_synthesis_into(
                 plan: &SpectralPlan,
                 vorticity: &[$T],
@@ -491,6 +520,23 @@ macro_rules! impl_spectral_float {
                 out: &mut [$T],
             ) -> Result<()> {
                 plan.apply_spectral_into::<$T>(coeffs, nfld, out)
+            }
+            #[inline(never)]
+            #[allow(clippy::too_many_arguments)]
+            fn stretched_filter_apply_spectral_packed_into(
+                nsmax: usize,
+                packed_blocks: &[f64],
+                coeffs: &[$T],
+                nfld: usize,
+                out: &mut [$T],
+            ) -> Result<()> {
+                StretchedFilterMatrix::apply_spectral_packed_into::<$T>(
+                    nsmax,
+                    packed_blocks,
+                    coeffs,
+                    nfld,
+                    out,
+                )
             }
             #[inline(never)]
             #[allow(clippy::too_many_arguments)]
@@ -992,6 +1038,20 @@ pub fn spectral_plan_filter_stretched_into<T: SpectralFloat>(
     T::spectral_plan_filter_stretched_into(plan, values, nfld, filter, out)
 }
 
+/// Concrete `opt-level = 3` dispatch for `spectral_plan_filter_stretched_packed_into`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn spectral_plan_filter_stretched_packed_into<T: SpectralFloat>(
+    plan: &SpectralPlan,
+    values: &[T],
+    nfld: usize,
+    nsmax: usize,
+    packed_blocks: &[f64],
+    out: &mut [T],
+) -> Result<()> {
+    T::spectral_plan_filter_stretched_packed_into(plan, values, nfld, nsmax, packed_blocks, out)
+}
+
 /// Concrete `opt-level = 3` dispatch for `spectral_plan_vordiv_synthesis_into`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1063,6 +1123,19 @@ pub fn stretched_filter_apply_spectral_into<T: SpectralFloat>(
     out: &mut [T],
 ) -> Result<()> {
     T::stretched_filter_apply_spectral_into(plan, coeffs, nfld, out)
+}
+
+/// Concrete `opt-level = 3` dispatch for `stretched_filter_apply_spectral_packed_into`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn stretched_filter_apply_spectral_packed_into<T: SpectralFloat>(
+    nsmax: usize,
+    packed_blocks: &[f64],
+    coeffs: &[T],
+    nfld: usize,
+    out: &mut [T],
+) -> Result<()> {
+    T::stretched_filter_apply_spectral_packed_into(nsmax, packed_blocks, coeffs, nfld, out)
 }
 
 /// Concrete `opt-level = 3` dispatch for `healpix_plan_synthesis_into`.

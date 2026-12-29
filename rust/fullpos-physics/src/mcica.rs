@@ -1226,10 +1226,9 @@ fn run_mcica_tiled<T: FullposFloat>(
         })
         .collect();
 
-    let run_tile = |mut tile: McicaTile<'_, T>| {
+    let run_tile = |scratch: &mut ColScratch, mut tile: McicaTile<'_, T>| {
         let start = tile.liq.col_start();
         let width = tile.liq.width();
-        let mut scratch = ColScratch::new(nlev);
         for lj in 0..width {
             let j = start + lj;
             let mut has_nonfinite = false;
@@ -1336,18 +1335,10 @@ fn run_mcica_tiled<T: FullposFloat>(
             if !lat.is_finite() || !lon.is_finite() {
                 has_nonfinite = true;
             }
-            mcica_column_core(
-                lj,
-                lat,
-                lon,
-                has_nonfinite,
-                &mut scratch,
-                &params,
-                &mut tile,
-            );
+            mcica_column_core(lj, lat, lon, has_nonfinite, scratch, &params, &mut tile);
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    crate::execution::run_tiles_with_scratch(tiles, par, &|| ColScratch::new(nlev), &run_tile);
 
     Ok(McicaBatch {
         kncldy,

@@ -41,8 +41,17 @@ _OBJECT_EXPORTS = {
     "EddyDiffusivityConstantsLike": ("fullpos.physics", "EddyDiffusivityConstantsLike"),
     "Eqsam4ClimConstants": ("fullpos.physics", "Eqsam4ClimConstants"),
     "Eqsam4ClimConstantsLike": ("fullpos.physics", "Eqsam4ClimConstantsLike"),
+    "FullposArgumentError": ("fullpos.errors", "FullposArgumentError"),
+    "FullposBackendError": ("fullpos.errors", "FullposBackendError"),
     "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
     "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
+    "FullposDimensionError": ("fullpos.errors", "FullposDimensionError"),
+    "FullposError": ("fullpos.errors", "FullposError"),
+    "FullposGridError": ("fullpos.errors", "FullposGridError"),
+    "FullposNotImplementedError": ("fullpos.errors", "FullposNotImplementedError"),
+    "FullposNumericalError": ("fullpos.errors", "FullposNumericalError"),
+    "FullposTypeError": ("fullpos.errors", "FullposTypeError"),
+    "FullposValueError": ("fullpos.errors", "FullposValueError"),
     "HardwareSnapshot": ("fullpos._resource_budget", "HardwareSnapshot"),
     "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "HybridDynamicsConstants": ("fullpos.vertical", "HybridDynamicsConstants"),
@@ -395,6 +404,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "api",
         "area",
         "diagnostics",
+        "errors",
         "filters",
         "grids",
         "interpolation",
@@ -422,6 +432,7 @@ if TYPE_CHECKING:
         api as api,
         area as area,
         diagnostics as diagnostics,
+        errors as errors,
         filters as filters,
         grids as grids,
         interpolation as interpolation,
@@ -463,6 +474,17 @@ if TYPE_CHECKING:
         backend_info as backend_info,
         capabilities as capabilities,
         doctor as doctor,
+    )
+    from .errors import (
+        FullposArgumentError as FullposArgumentError,
+        FullposBackendError as FullposBackendError,
+        FullposDimensionError as FullposDimensionError,
+        FullposError as FullposError,
+        FullposGridError as FullposGridError,
+        FullposNotImplementedError as FullposNotImplementedError,
+        FullposNumericalError as FullposNumericalError,
+        FullposTypeError as FullposTypeError,
+        FullposValueError as FullposValueError,
     )
     from .filters import (
         SpectralFilter as SpectralFilter,
@@ -843,3 +865,8 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__) | set(_LAZY_SUBMODULES))
+
+
+from ._xarray_compat import _install_accessor_hook as _install_accessor_hook  # noqa: E402
+
+_install_accessor_hook()

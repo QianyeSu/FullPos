@@ -24,6 +24,7 @@ from ._grid_utils import (
     _resolve_horizontal_axes,
     _restore_horizontal_order,
 )
+from ._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
 from ._resource_budget import (
     OperatorCostProfile,
     PlannerPolicy,
@@ -56,10 +57,14 @@ from .grids import (
     parse_grid,
 )
 from .metadata import (
+    _DERIVED_VAR_ATTRS,
+    _VAR_IDENTITY_GRIB_ATTRS,
     append_history,
     format_regrid_history,
     preserve_source_grid_attrs,
     update_target_grid_attrs,
+    wrap_xarray_dataarray,
+    wrap_xarray_dataset,
 )
 
 
@@ -175,13 +180,13 @@ def _align_target_mask_da(target_mask: Any, tgt_grid: GaussianGrid | RegularLatL
             raise ValueError(
                 f"target_mask dims {tuple(target_mask.dims)} must be ({pdim!r},) for reduced target grid"
             )
-        return np.asarray(target_mask.values, dtype=bool)
+        return coerce_bool_mask(target_mask.values, name="target_mask")
     tm_dims = tuple(str(d) for d in target_mask.dims)
     for expected_dims in (("latitude", "longitude"), ("lat", "lon")):
         if set(tm_dims) == set(expected_dims) and target_mask.ndim == 2:
             if tm_dims != expected_dims:
                 target_mask = target_mask.transpose(*expected_dims)
-            arr = np.asarray(target_mask.values, dtype=bool)
+            arr = coerce_bool_mask(target_mask.values, name="target_mask")
             if arr.shape != tgt_shape:
                 raise ValueError(
                     f"target_mask shape {arr.shape} does not match target shape {tgt_shape}"
@@ -243,7 +248,7 @@ def _lazy_masked_regrid_array(
         else:
             sm_in = source_mask
         if is_dask_array(sm_in):
-            sm_bool: Any = sm_in.astype(bool)
+            sm_bool: Any = coerce_lazy_bool_mask(sm_in, name="source_mask")
             if sm_bool.shape == expected_shape:
                 mask_is_static_dask = True
                 if lead_shape:
@@ -261,7 +266,7 @@ def _lazy_masked_regrid_array(
                     f"source_mask shape {sm_bool.shape} does not match source shape {expected_shape} or {darr.shape}"
                 )
         else:
-            sm = np.asarray(sm_in, dtype=bool)
+            sm = coerce_bool_mask(sm_in, name="source_mask")
             if sm.shape == expected_shape or sm.shape == (src_grid.size,):
                 static_src_mask = sm.reshape((src_grid.size,))
             elif is_da_mask and sm.shape == moved_r.shape:
@@ -526,7 +531,7 @@ def masked_regrid_values(
 
     flat_src_mask: np.ndarray[Any, Any] | None = None
     if source_mask is not None:
-        sm = np.asarray(source_mask, dtype=bool)
+        sm = coerce_bool_mask(source_mask, name="source_mask")
         if sm.shape == expected_shape:
             flat_src_mask = sm.reshape((src_grid.size,))
         elif sm.shape == arr.shape:
@@ -635,7 +640,11 @@ def masked_regrid_data_array(
             )
         aligned_source_mask = aligned_raw
     elif source_mask is not None:
-        sm_raw = source_mask if is_dask_array(source_mask) else np.asarray(source_mask, dtype=bool)
+        sm_raw = (
+            source_mask
+            if is_dask_array(source_mask)
+            else coerce_bool_mask(source_mask, name="source_mask")
+        )
         if sm_raw.shape == expected_hshape:
             aligned_source_mask = sm_raw
         elif sm_raw.ndim == 1 and sm_raw.size == src_grid.size:
@@ -690,7 +699,7 @@ def masked_regrid_data_array(
 
         flat_src_mask: np.ndarray[Any, Any] | None = None
         if aligned_source_mask is not None:
-            sm = np.asarray(aligned_source_mask, dtype=bool)
+            sm = coerce_bool_mask(aligned_source_mask, name="source_mask")
             if sm.shape == expected_hshape:
                 flat_src_mask = sm.reshape((src_grid.size,))
             else:
@@ -837,7 +846,7 @@ def masked_regrid_chunks(
                 arr_work = np.where(arr_work == mv, val_dtype.type(np.nan), arr_work)
         src_mask_work: np.ndarray | None = None
         if source_mask is not None:
-            sm_raw = np.asarray(source_mask, dtype=bool)
+            sm_raw = coerce_bool_mask(source_mask, name="source_mask")
             if sm_raw.ndim == 2 and sm_raw.shape == (arr.shape[0], src_grid.size):
                 src_mask_work = sm_raw.reshape((arr.shape[0], src_grid.nlat, src_grid.nlon))
             else:
@@ -870,7 +879,7 @@ def masked_regrid_chunks(
         out_typed = np.asarray(out_arr, dtype=val_dtype).reshape((arr.shape[0], *ill_tgt_shape))
         if target_mask is not None:
             raw_tm = _align_target_mask_da(target_mask, tgt_grid)
-            tmask = np.asarray(raw_tm, dtype=bool).reshape((1, *ill_tgt_shape))
+            tmask = coerce_bool_mask(raw_tm, name="target_mask").reshape((1, *ill_tgt_shape))
             out_typed = np.where(tmask, out_typed, val_dtype.type(np.nan))
         return out_typed
 
@@ -921,10 +930,12 @@ def masked_regrid_chunks(
     flat_tgt_mask = None
     if target_mask is not None:
         raw_tm = _align_target_mask_da(target_mask, tgt_grid)
-        tgt_mask_arr = np.asarray(raw_tm, dtype=bool).reshape(tgt_shape)
-        flat_tgt_mask = np.ascontiguousarray(tgt_mask_arr.reshape(-1), dtype=bool)
+        tgt_mask_arr = coerce_bool_mask(raw_tm, name="target_mask").reshape(tgt_shape)
+        flat_tgt_mask = tgt_mask_arr.reshape(-1)
 
-    src_mask_arr = None if source_mask is None else np.asarray(source_mask, dtype=bool)
+    src_mask_arr = (
+        None if source_mask is None else coerce_bool_mask(source_mask, name="source_mask")
+    )
     per_field_mask = src_mask_arr is not None and src_mask_arr.ndim == 2
     flat_static_mask: np.ndarray | None = None
     if src_mask_arr is not None and not per_field_mask:
@@ -1664,6 +1675,40 @@ def clip_physical_fields(
     return _clip_one(fields, field_kind, fields)
 
 
+_ACHMT_VAR_ATTRS: dict[str, dict[str, str]] = {
+    "t2m": {
+        "units": "K",
+        "standard_name": "air_temperature",
+        "long_name": "2 metre temperature",
+    },
+    "q2m": {
+        "units": "kg kg-1",
+        "standard_name": "specific_humidity",
+        "long_name": "2 metre specific humidity",
+    },
+    "rh2m": {
+        "units": "1",
+        "standard_name": "relative_humidity",
+        "long_name": "2 metre relative humidity",
+    },
+    "u10m": {
+        "units": "m s-1",
+        "standard_name": "eastward_wind",
+        "long_name": "10 metre U wind component",
+    },
+    "v10m": {
+        "units": "m s-1",
+        "standard_name": "northward_wind",
+        "long_name": "10 metre V wind component",
+    },
+    "wind_speed_10m": {
+        "units": "m s-1",
+        "standard_name": "wind_speed",
+        "long_name": "10 metre wind speed",
+    },
+}
+
+
 def diagnose_surface_achmt(
     t_low,
     q_low,
@@ -1687,6 +1732,7 @@ def diagnose_surface_achmt(
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     moist_constants: MoistThermoConstantsLike = None,
+    keep_attrs: bool = True,
 ):
     """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
     ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
@@ -1797,15 +1843,28 @@ def diagnose_surface_achmt(
         out_shape = broadcast_shape
 
     if is_dataarray(t_low) and ref_da is not None and _shapes_compatible(tuple(ref_da.shape), out_shape):
-        xr = import_xarray()
-        ds_attrs = append_history({}, hist_entry) if hist_entry is not None else None
+        effective_hist = hist_entry or "fullpos diagnose_surface_achmt"
         da_map = {
-            name: xr.DataArray(arr, dims=ref_da.dims, coords=ref_da.coords, name=name)
+            name: wrap_xarray_dataarray(
+                arr,
+                template=ref_da,
+                keep_attrs=keep_attrs,
+                attrs=_ACHMT_VAR_ATTRS[name],
+                name=name,
+                history_entry=effective_hist,
+                drop_attrs=_VAR_IDENTITY_GRIB_ATTRS,
+            )
             for name, arr in raw.items()
         }
         if any(isinstance(s, float) and math.isnan(s) for s in out_shape):
             return da_map
-        return xr.Dataset(da_map, attrs=ds_attrs)
+        return wrap_xarray_dataset(
+            da_map,
+            base_attrs=ref_da.attrs,
+            keep_attrs=keep_attrs,
+            history_entry=effective_hist,
+            drop_attrs=_DERIVED_VAR_ATTRS,
+        )
     return raw
 
 

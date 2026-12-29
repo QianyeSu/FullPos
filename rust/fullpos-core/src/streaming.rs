@@ -28,6 +28,79 @@ pub fn should_parallelize(work_items: usize) -> bool {
     crate::thread_pool::active_rayon_threads() > 1
 }
 
+/// Call-scoped scratch pool for reusing per-worker scratch buffers across Rayon splits.
+///
+/// Rayon's `for_each_init` / `try_for_each_init` invokes its initializer once per work-stealing
+/// split rather than strictly once per worker thread. Pairing `for_each_init` / `try_for_each_init`
+/// with a stack-local [`ScratchPool`] bounds total scratch allocations to `O(num_threads)` while
+/// dropping all buffers immediately when the kernel call returns (zero global or thread-local
+/// heap retention).
+pub struct ScratchPool<S> {
+    slots: std::sync::Mutex<Vec<S>>,
+}
+
+/// RAII guard borrowing a scratch buffer from a [`ScratchPool`] and returning it on drop.
+pub struct ScratchGuard<'a, S> {
+    pool: &'a ScratchPool<S>,
+    value: std::mem::ManuallyDrop<S>,
+}
+
+impl<S> ScratchPool<S> {
+    /// Create an empty call-scoped pool pre-sized for the active Rayon worker count.
+    #[inline]
+    pub fn for_active_threads() -> Self {
+        Self::with_capacity(crate::thread_pool::active_rayon_threads().max(1))
+    }
+
+    /// Create an empty call-scoped pool pre-sized for `capacity` worker slots.
+    #[inline]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            slots: std::sync::Mutex::new(Vec::with_capacity(capacity)),
+        }
+    }
+
+    /// Borrow a pooled scratch buffer, or construct a fresh one via `init` if none is available.
+    #[inline]
+    pub fn checkout<F: FnOnce() -> S>(&self, init: F) -> ScratchGuard<'_, S> {
+        let existing = match self.slots.lock() {
+            Ok(mut guard) => guard.pop(),
+            Err(_) => None,
+        };
+        ScratchGuard {
+            pool: self,
+            value: std::mem::ManuallyDrop::new(existing.unwrap_or_else(init)),
+        }
+    }
+}
+
+impl<S> std::ops::Deref for ScratchGuard<'_, S> {
+    type Target = S;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<S> std::ops::DerefMut for ScratchGuard<'_, S> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<S> Drop for ScratchGuard<'_, S> {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `self.value` is initialized in `ScratchPool::checkout` and only taken here once in `Drop`.
+        let val = unsafe { std::mem::ManuallyDrop::take(&mut self.value) };
+        if let Ok(mut guard) = self.pool.slots.lock() {
+            guard.push(val);
+        }
+    }
+}
+
 #[inline(never)]
 fn for_each_col_tile_work_dyn(ncol: usize, work_items: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     if ncol == 0 {

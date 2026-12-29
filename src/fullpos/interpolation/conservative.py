@@ -23,6 +23,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._mask_validation import coerce_bool_mask
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -32,6 +33,7 @@ from .._resource_budget import (
     resolve_slab_chunk_size,
     scoped_threads,
 )
+from ._geom_cache import get_active_prepared_geom
 from ._grid_utils import (
     _apply_var_attrs_patch,
     _build_grid_attr_patch,
@@ -286,8 +288,8 @@ def _run_horiz_slabbed_moved(
     with scoped_threads(num_threads):
         if eff_k >= n_fields:
             moved_c = moved if inputs_contig else np.ascontiguousarray(moved, dtype=work_dtype)
-            flat = moved_c.reshape((n_fields, n_src))
-            out_raw = np.asarray(run_slab(flat, mask_arg, *aux_arrays))
+            flat_2d = moved_c.reshape((n_fields, n_src))
+            out_raw = np.asarray(run_slab(flat_2d, mask_arg, *aux_arrays))
             return out_raw.reshape(leading_shape + tgt_shape)
 
         out_buf: np.ndarray | None = None
@@ -1277,7 +1279,13 @@ def conservative_interpolate(
         default="missing_if_all_missing",
     )
     tgt_parsed = parse_grid(target_grid)
-    tgt_spec = grid_to_conservative_spec(tgt_parsed)
+    geom_cache = get_active_prepared_geom()
+    cached_tgt_spec = (
+        geom_cache.get_conservative_target_spec(tgt_parsed) if geom_cache is not None else None
+    )
+    tgt_spec = (
+        cached_tgt_spec if cached_tgt_spec is not None else grid_to_conservative_spec(tgt_parsed)
+    )
     tgt_shape = _grid_horiz_shape(tgt_parsed)
     method_label = "conservative" if resolved_order == 1 else "conservative_2nd"
 
@@ -1354,7 +1362,12 @@ def conservative_interpolate(
         )
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
-    src_spec = grid_to_conservative_spec(src_parsed)
+    cached_src_spec = (
+        geom_cache.get_conservative_source_spec(src_parsed) if geom_cache is not None else None
+    )
+    src_spec = (
+        cached_src_spec if cached_src_spec is not None else grid_to_conservative_spec(src_parsed)
+    )
     return _dispatch_horiz_masked_values(
         values,
         src_parsed=src_parsed,
@@ -2036,7 +2049,9 @@ def mass_weighted_conservative_interpolate(
                     a_idx += 1
                 blk_mask = mask_arg_d
                 if has_aux_mask_da:
-                    blk_mask = np.asarray(aux_blks[a_idx], dtype=bool).reshape((-1, n_src))
+                    blk_mask = coerce_bool_mask(aux_blks[a_idx], name="src_mask").reshape(
+                        (-1, n_src)
+                    )
                 q_b, _ = _run_mw_moved(
                     blk,
                     blk_lead,
@@ -2544,7 +2559,7 @@ def mass_weighted_conservative_interpolate(
                 a_idx += 1
             blk_mask = mask_arg_d
             if has_aux_mask:
-                blk_mask = np.asarray(aux_blks[a_idx], dtype=bool).reshape((-1, n_src))
+                blk_mask = coerce_bool_mask(aux_blks[a_idx], name="src_mask").reshape((-1, n_src))
             q_b, _ = _run_mw_moved(
                 blk,
                 blk_lead,
@@ -3438,6 +3453,7 @@ def healpix_interpolate(
     if tgt_parsed is None and (target_lats is None or target_lons is None):
         raise ValueError("either target_grid or both target_lats and target_lons are required")
 
+    geom_cache = get_active_prepared_geom()
     target_rad_cache: tuple[np.ndarray, np.ndarray, tuple[int, ...], np.ndarray | None] | None = None
     hp_deg_cache: tuple[np.ndarray, np.ndarray] | None = None
 
@@ -3460,24 +3476,27 @@ def healpix_interpolate(
         if isinstance(src_parsed, HealpixGrid):
             fn = _load_native_fn("healpix_interpolate_batch")
             if target_rad_cache is None:
-                if tgt_parsed is not None:
-                    t_lats_rad, t_lons_rad = _grid_packed_latlon_rad(tgt_parsed)
-                    t_shape = _grid_horiz_shape(tgt_parsed)
-                    disk_mask = (
-                        tgt_parsed.earth_disk_mask()
-                        if isinstance(tgt_parsed, ProjectedGrid)
-                        and tgt_parsed.projection in {"space_view", "albers", "laea"}
-                        else None
-                    )
-                    if disk_mask is not None and not bool(disk_mask.all()):
-                        t_lats_rad = np.where(disk_mask, t_lats_rad, 0.0)
-                        t_lons_rad = np.where(disk_mask, t_lons_rad, 0.0)
-                else:
-                    t_lats_rad = np.deg2rad(np.asarray(target_lats, dtype=np.float64))
-                    t_lons_rad = np.deg2rad(np.asarray(target_lons, dtype=np.float64))
-                    t_shape = t_lats_rad.shape
-                    disk_mask = None
-                target_rad_cache = (t_lats_rad, t_lons_rad, t_shape, disk_mask)
+                if tgt_parsed is not None and geom_cache is not None:
+                    target_rad_cache = geom_cache.get_healpix_target_rad(tgt_parsed)
+                if target_rad_cache is None:
+                    if tgt_parsed is not None:
+                        t_lats_rad, t_lons_rad = _grid_packed_latlon_rad(tgt_parsed)
+                        t_shape = _grid_horiz_shape(tgt_parsed)
+                        disk_mask = (
+                            tgt_parsed.earth_disk_mask()
+                            if isinstance(tgt_parsed, ProjectedGrid)
+                            and tgt_parsed.projection in {"space_view", "albers", "laea"}
+                            else None
+                        )
+                        if disk_mask is not None and not bool(disk_mask.all()):
+                            t_lats_rad = np.where(disk_mask, t_lats_rad, 0.0)
+                            t_lons_rad = np.where(disk_mask, t_lons_rad, 0.0)
+                    else:
+                        t_lats_rad = np.deg2rad(np.asarray(target_lats, dtype=np.float64))
+                        t_lons_rad = np.deg2rad(np.asarray(target_lons, dtype=np.float64))
+                        t_shape = t_lats_rad.shape
+                        disk_mask = None
+                    target_rad_cache = (t_lats_rad, t_lons_rad, t_shape, disk_mask)
             t_lats_rad, t_lons_rad, t_shape, disk_mask = target_rad_cache
             out = fn(
                 flat_in,
@@ -3522,7 +3541,10 @@ def healpix_interpolate(
                     from .unstructured import fe_interpolate, knn_interpolate
 
                     if hp_deg_cache is None:
-                        hp_deg_cache = (tgt_parsed.lat_values(), tgt_parsed.lon_values())
+                        if geom_cache is not None:
+                            hp_deg_cache = geom_cache.get_healpix_target_deg(tgt_parsed)
+                        if hp_deg_cache is None:
+                            hp_deg_cache = (tgt_parsed.lat_values(), tgt_parsed.lon_values())
                     t_lats_deg, t_lons_deg = hp_deg_cache
                     inp_3d = (
                         flat_in.reshape((1, src_parsed.nlat, src_parsed.nlon))

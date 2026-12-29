@@ -20,7 +20,7 @@ use fullpos_spectral::{
     global_lam_spectral_cache, global_spectral_cache, global_stretched_filter_cache,
     is_unit_stretch, stretched_map_factor_grid, stretched_map_factor_per_lat, sugaw, FilterKind,
     HealpixSpectralPlan, HelmholtzOutputs, LamFilterKind, LamSpectralGeometry, LamSpectralPlan,
-    MapFactor, SpectralPlan, StretchedFilterMatrix, DEFAULT_HEALPIX_FIT_ITERATIONS,
+    MapFactor, SpectralPlan, DEFAULT_HEALPIX_FIT_ITERATIONS,
 };
 use numpy::{
     Element, IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArray,
@@ -911,9 +911,12 @@ fn apply_stretched_filter_spectral_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
-        let mat = StretchedFilterMatrix::from_packed_blocks(nsmax, packed_slice)?;
-        fullpos_kernels::spectral::stretched_filter_apply_spectral_into(
-            &mat, in_slice, nfld, out_slice,
+        fullpos_kernels::spectral::stretched_filter_apply_spectral_packed_into(
+            nsmax,
+            packed_slice,
+            in_slice,
+            nfld,
+            out_slice,
         )
     })
 }
@@ -952,9 +955,13 @@ fn apply_stretched_filter_grid_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
-        let mat = StretchedFilterMatrix::from_packed_blocks(nsmax, packed_slice)?;
-        fullpos_kernels::spectral::spectral_plan_filter_stretched_into(
-            &plan, in_slice, nfld, &mat, out_slice,
+        fullpos_kernels::spectral::spectral_plan_filter_stretched_packed_into(
+            &plan,
+            in_slice,
+            nfld,
+            nsmax,
+            packed_slice,
+            out_slice,
         )
     })
 }

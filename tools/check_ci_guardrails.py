@@ -83,6 +83,17 @@ ROADMAP_STAGE_FILENAME_RE = re.compile(
     r"(?:^|[_-])(?:stage|phase)[_-]?\d+[a-z]?(?:[_.-]|$)",
     re.IGNORECASE,
 )
+WORKFLOW_USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*['\"]?([^'\"#\s]+)['\"]?")
+WORKFLOW_SHA_PIN_RE = re.compile(r"@[0-9a-f]{40}$")
+WORKFLOW_DOCKER_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+WORKFLOW_LATEST_IMAGE_RE = re.compile(r":latest(?=$|[\s'\"`,;)])")
+WORKFLOW_CURL_PIPE_SH_RE = re.compile(
+    r"\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba|da|z)?sh\b"
+)
+DOCKER_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
+    re.IGNORECASE,
+)
 
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
 PYTHON_TOKEN_RE = re.compile(
@@ -989,6 +1000,158 @@ def scan_roadmap_stage_filenames(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
+    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, or curl|sh."""
+    errors: list[str] = []
+    logical_start: int | None = None
+    logical_parts: list[str] = []
+
+    def _flush_logical() -> None:
+        nonlocal logical_start, logical_parts
+        if logical_start is not None and logical_parts:
+            combined = " ".join(logical_parts)
+            if WORKFLOW_CURL_PIPE_SH_RE.search(combined):
+                errors.append(
+                    f"unverified curl-to-shell pipe in workflow: {label}:{logical_start}: "
+                    f"{combined.strip()}"
+                )
+        logical_start = None
+        logical_parts = []
+
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            _flush_logical()
+            continue
+
+        uses_match = WORKFLOW_USES_RE.match(line)
+        if uses_match:
+            ref = uses_match.group(1)
+            if ref.startswith("./"):
+                pass
+            elif ref.startswith("docker://"):
+                if not WORKFLOW_DOCKER_DIGEST_RE.search(ref):
+                    errors.append(
+                        f"unpinned workflow docker action: {label}:{lineno}: {ref} "
+                        "(pin to an immutable @sha256:<digest>)"
+                    )
+            elif not WORKFLOW_SHA_PIN_RE.search(ref):
+                errors.append(
+                    f"unpinned workflow action: {label}:{lineno}: {ref} "
+                    "(pin to a 40-character commit SHA)"
+                )
+
+        code_line = re.sub(r"\s+#.*$", "", line)
+        if WORKFLOW_LATEST_IMAGE_RE.search(code_line):
+            errors.append(
+                f"mutable :latest container image in workflow: {label}:{lineno}: "
+                f"{code_line.strip()}"
+            )
+
+        if logical_start is None:
+            logical_start = lineno
+        if code_line.rstrip().endswith("\\"):
+            logical_parts.append(code_line.rstrip()[:-1].strip())
+        else:
+            logical_parts.append(code_line.strip())
+            _flush_logical()
+
+    _flush_logical()
+    return errors
+
+
+def scan_workflow_supply_chain(root: pathlib.Path) -> list[str]:
+    """Fail if any .github/workflows/*.yml(yaml) uses unpinned actions, :latest images, or curl|sh."""
+    workflows_dir = root / ".github" / "workflows"
+    if not workflows_dir.is_dir():
+        return []
+    errors: list[str] = []
+    workflow_paths = sorted(
+        p
+        for p in workflows_dir.iterdir()
+        if p.is_file() and p.suffix in {".yml", ".yaml"}
+    )
+    for path in workflow_paths:
+        rel = path.relative_to(root).as_posix()
+        source = path.read_text(encoding="utf-8")
+        errors.extend(check_workflow_supply_chain_source(source, rel))
+    return errors
+
+
+def check_dockerfile_supply_chain_source(source: str, label: str) -> list[str]:
+    """Check one Dockerfile for unpinned FROM images, :latest tags, or curl|sh pipes."""
+    errors: list[str] = []
+    stages: set[str] = {"scratch"}
+    logical_start: int | None = None
+    logical_parts: list[str] = []
+
+    def _flush_logical() -> None:
+        nonlocal logical_start, logical_parts
+        if logical_start is not None and logical_parts:
+            combined = " ".join(logical_parts)
+            if WORKFLOW_CURL_PIPE_SH_RE.search(combined):
+                errors.append(
+                    f"unverified curl-to-shell pipe in Dockerfile: {label}:{logical_start}: "
+                    f"{combined.strip()}"
+                )
+        logical_start = None
+        logical_parts = []
+
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            _flush_logical()
+            continue
+
+        from_match = DOCKER_FROM_RE.match(line)
+        if from_match:
+            image = from_match.group(1)
+            alias = from_match.group(2)
+            if image.lower() not in stages and not WORKFLOW_DOCKER_DIGEST_RE.search(image):
+                errors.append(
+                    f"unpinned Dockerfile base image: {label}:{lineno}: {image} "
+                    "(pin to an immutable @sha256:<digest>)"
+                )
+            if alias:
+                stages.add(alias.lower())
+
+        code_line = re.sub(r"\s+#.*$", "", line)
+        if WORKFLOW_LATEST_IMAGE_RE.search(code_line):
+            errors.append(
+                f"mutable :latest container image in Dockerfile: {label}:{lineno}: "
+                f"{code_line.strip()}"
+            )
+
+        if logical_start is None:
+            logical_start = lineno
+        if code_line.rstrip().endswith("\\"):
+            logical_parts.append(code_line.rstrip()[:-1].strip())
+        else:
+            logical_parts.append(code_line.strip())
+            _flush_logical()
+
+    _flush_logical()
+    return errors
+
+
+def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
+    """Fail if any .github/docker/Dockerfile* uses unpinned FROM images, :latest, or curl|sh."""
+    docker_dir = root / ".github" / "docker"
+    if not docker_dir.is_dir():
+        return []
+    errors: list[str] = []
+    dockerfiles = sorted(
+        p
+        for p in docker_dir.iterdir()
+        if p.is_file() and (p.name.startswith("Dockerfile") or p.name.endswith(".Dockerfile"))
+    )
+    for path in dockerfiles:
+        rel = path.relative_to(root).as_posix()
+        source = path.read_text(encoding="utf-8")
+        errors.extend(check_dockerfile_supply_chain_source(source, rel))
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1001,6 +1164,8 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_test_filename_issue_suffixes(root))
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_golden_fixtures(root))
+    errors.extend(scan_workflow_supply_chain(root))
+    errors.extend(scan_dockerfile_supply_chain(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))

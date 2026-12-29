@@ -809,17 +809,16 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
         let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
         let g = tc.g();
 
-        let run_tile = |mut tile: SpectralTile<'_, T>| {
+        let run_tile = |sc: &mut SpectralTileScratch, mut tile: SpectralTile<'_, T>| {
             let j0 = tile.tenu.col_start();
             let width = tile.tenu.width();
-            let mut sc = SpectralTileScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let lv =
                     levels_opt.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
                 let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, _, _, T>(
                     t, u, v, p, p_h, geom, lat, gaw, precip, std_atm, nlev, ncol, j, lv, klaunch,
-                    dt, tc, gc, &tables, &mut sc,
+                    dt, tc, gc, &tables, sc,
                 ) else {
                     let nan = T::from_f64(f64::NAN);
                     tile.tenu.fill_col(lj, nan);
@@ -847,7 +846,12 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        crate::execution::run_tiles_with_scratch(
+            tiles,
+            par,
+            &|| SpectralTileScratch::new(nlev),
+            &run_tile,
+        );
         Ok(out)
     })
 }

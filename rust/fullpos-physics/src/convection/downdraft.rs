@@ -417,10 +417,9 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: LfsTile<'_, T>| {
+    let run_tile = |sc: &mut LfsScratch, mut tile: LfsTile<'_, T>| {
         let j0 = tile.t_d.col_start();
         let width = tile.t_d.width();
-        let mut sc = LfsScratch::new(nlev);
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
@@ -434,7 +433,7 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
             copy_col_to_f64(q_u, nlev, ncol, j, &mut sc.q_u);
 
             let (prfl_out, kdtop_out, lddraf_out) = cudlfsn_col(
-                &mut sc,
+                sc,
                 tc,
                 &rcc,
                 ldphylin,
@@ -458,7 +457,7 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
             tile.lddraf[lj] = lddraf_out;
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    crate::execution::run_tiles_with_scratch(tiles, par, &|| LfsScratch::new(nlev), &run_tile);
 
     Ok(out)
 }
@@ -848,10 +847,9 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: DowndraftTile<'_, T>| {
+    let run_tile = |sc: &mut DowndraftScratch, mut tile: DowndraftTile<'_, T>| {
         let j0 = tile.t_d.col_start();
         let width = tile.t_d.width();
-        let mut sc = DowndraftScratch::new(nlev);
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
@@ -876,7 +874,7 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
                 .min(nlev - 1);
 
             let prfl_out = cuddrafn_col(
-                &mut sc,
+                sc,
                 tc,
                 &rcc,
                 ldphylin,
@@ -898,7 +896,12 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             tile.prfl[lj] = T::from_f64(prfl_out);
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    crate::execution::run_tiles_with_scratch(
+        tiles,
+        par,
+        &|| DowndraftScratch::new(nlev),
+        &run_tile,
+    );
 
     Ok(out)
 }
@@ -1461,10 +1464,9 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: CupdraTile<'_, T>| {
+    let run_tile = |sc: &mut CupdraScratch, mut tile: CupdraTile<'_, T>| {
         let j0 = tile.t_u.col_start();
         let width = tile.t_u.width();
-        let mut sc = CupdraScratch::new(nlev);
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
@@ -1509,7 +1511,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             };
 
             let (cape_out, st_out) = cupdra_col(
-                &mut sc,
+                sc,
                 tc,
                 &rcc,
                 opts.ldrain1d,
@@ -1541,7 +1543,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             tile.kstup[lj] = st_out.kstup;
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    crate::execution::run_tiles_with_scratch(tiles, par, &|| CupdraScratch::new(nlev), &run_tile);
 
     Ok(out)
 }
