@@ -549,7 +549,7 @@ def test_convection_mocked_dask_lazy_streaming_and_accessor_parity(
     # 5) DataArray & Dataset .fp accessor parity + __slots__ invariant
     assert not hasattr(p.fp, "__dict__")
     xr.testing.assert_allclose(pgaw.fp.cell_area_km2(), conv_mod.cell_area_km2(pgaw))
-    xr.testing.assert_allclose(p.fp.diagnose_cape_cin(p_h, t, q)["mucape"], eager_cape["mucape"])
+    xr.testing.assert_allclose(p.fp.physics.diagnose_cape_cin(p_h, t, q)["mucape"], eager_cape["mucape"])
 
     ds = xr.Dataset({
         "p": p, "p_h": p_h, "t": t, "q": q, "u": u, "v": v,
@@ -566,7 +566,7 @@ def test_convection_mocked_dask_lazy_streaming_and_accessor_parity(
     })
     assert not hasattr(ds.fp, "__dict__")
     xr.testing.assert_allclose(ds.fp.cell_area_km2(), conv_mod.cell_area_km2(pgaw))
-    xr.testing.assert_allclose(ds.fp.diagnose_cape_cin()["mucape"], eager_cape["mucape"])
+    xr.testing.assert_allclose(ds.fp.physics.diagnose_cape_cin()["mucape"], eager_cape["mucape"])
     assert set(ds.fp.diagnose_convective_env_init()) >= {"t_enh", "klab"}
     assert set(ds.fp.diagnose_convective_base()) >= {"cape", "kcbot", "ldcum"}
     assert set(ds.fp.diagnose_edmf_pbl()) >= {"kpbltype", "mflx"}
@@ -890,7 +890,7 @@ def test_native_convection_end_to_end(dtype: Any) -> None:
     ph_da = xr.DataArray(col["p_h"], dims=("half_level", "col"), name="p_h")
     t_da = xr.DataArray(col["t"], dims=("level", "col"), name="t")
     q_da = xr.DataArray(col["q"], dims=("level", "col"), name="q")
-    cape_fp = p_da.fp.diagnose_cape_cin(ph_da, t_da, q_da, njkt=njkt)
+    cape_fp = p_da.fp.physics.diagnose_cape_cin(ph_da, t_da, q_da, njkt=njkt)
     cape_lazy = fp_physics.diagnose_cape_cin(p_da.chunk({"col": 2}), ph_da.chunk({"col": 2}), t_da, q_da, njkt=njkt)
     assert is_dask_xarray(cape_lazy["mucape"])
     xr.testing.assert_allclose(cape_lazy["mucape"].compute(), cape_fp["mucape"])

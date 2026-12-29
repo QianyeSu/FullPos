@@ -520,3 +520,60 @@ class _HybridDynamicsDatasetMixin:
             max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
             keep_attrs=keep_attrs,
         )
+
+
+class _DynamicsAccessorBase:
+    """Shared base for ``.fp.dynamics`` DataArray and Dataset sub-accessors."""
+
+    __slots__ = ()
+    _obj: Any
+
+    def _call_hybrid_dyn(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
+        from ..xarray_accessor import _call_op
+
+        return _call_op("._vertical.hybrid_dynamics", op_name, *args, **kwargs)
+
+    def _call_mass_corr(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
+        from ..xarray_accessor import _call_op
+
+        return _call_op(".mass_correction", op_name, *args, **kwargs)
+
+
+class FullposDynamicsDataArrayAccessor(
+    _HybridDynamicsDataArrayMixin,
+    _DynamicsAccessorBase,
+):
+    """CY49R1 hybrid adiabatic dynamics and mass-correction sub-accessor at ``DataArray.fp.dynamics``."""
+
+    __slots__ = ("_obj",)
+
+    def __init__(self, xarray_obj: Any) -> None:
+        self._obj = xarray_obj
+
+
+class FullposDynamicsDatasetAccessor(
+    _HybridDynamicsDatasetMixin,
+    _DynamicsAccessorBase,
+):
+    """CY49R1 hybrid adiabatic dynamics and mass-correction sub-accessor at ``Dataset.fp.dynamics``."""
+
+    __slots__ = ("_obj",)
+
+    def __init__(self, xarray_obj: Any) -> None:
+        self._obj = xarray_obj
+
+    def _resolve_ds(self, specs: tuple[tuple[Any, tuple[str, ...], str], ...]) -> list[Any]:
+        from ..xarray_accessor import _resolve_ds_specs
+
+        return _resolve_ds_specs(self._obj, specs)
+
+    def _resolve_opt_ds(self, val: Any, label: str) -> Any:
+        from ..xarray_accessor import _resolve_opt_ds_var
+
+        return _resolve_opt_ds_var(self._obj, val, label)
+
+    def _resolve_ds_var(self, val: Any, candidates: tuple[str, ...], label: str) -> Any:
+        from ..xarray_accessor import _resolve_ds_var
+
+        return _resolve_ds_var(self._obj, val, candidates, label)
+

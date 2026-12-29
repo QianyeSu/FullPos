@@ -557,8 +557,13 @@ def test_ocean_skin_defaults_match_rust_ocean_skin_config() -> None:
         "langmuir": True,
     }
     fullpos.register_xarray_accessor()
-    da_sig = inspect.signature(xa.FullposDataArrayAccessor.diagnose_ocean_skin_temperature)
-    ds_sig = inspect.signature(xa.FullposDatasetAccessor.diagnose_ocean_skin_temperature)
+    from fullpos._physics._accessor import (
+        FullposPhysicsDataArrayAccessor,
+        FullposPhysicsDatasetAccessor,
+    )
+
+    da_sig = inspect.signature(FullposPhysicsDataArrayAccessor.diagnose_ocean_skin_temperature)
+    ds_sig = inspect.signature(FullposPhysicsDatasetAccessor.diagnose_ocean_skin_temperature)
     py_sig = inspect.signature(fp_physics.diagnose_ocean_skin_temperature)
     for sig in (py_sig, da_sig, ds_sig):
         for param_name, exp_val in expected.items():

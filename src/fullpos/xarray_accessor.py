@@ -15,38 +15,12 @@ import inspect
 import math
 import numbers
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+import warnings
 
 from . import _xarray_compat
-from ._physics._cloud_optics_mcica_accessor import (
-    _CloudOpticsMcicaDataArrayMixin,
-    _CloudOpticsMcicaDatasetMixin,
-)
-from ._physics._convection_accessor import (
-    _ConvectionDataArrayMixin,
-    _ConvectionDatasetMixin,
-)
-from ._physics._thermo_surface_accessor import (
-    _ThermoSurfaceDataArrayMixin,
-    _ThermoSurfaceDatasetMixin,
-)
-from ._physics._turbulence_edr_accessor import (
-    _TurbulenceEdrDataArrayMixin,
-    _TurbulenceEdrDatasetMixin,
-)
-from ._physics.aerosol import _AerosolDataArrayMixin, _AerosolDatasetMixin
-from ._physics.clouds_fog import _CloudsFogDataArrayMixin, _CloudsFogDatasetMixin
-from ._physics.gravity_wave import (
-    _GravityWaveDataArrayMixin,
-    _GravityWaveDatasetMixin,
-)
-from ._physics.pbl import _PblDataArrayMixin, _PblDatasetMixin
-from ._physics.radiation_microphysics import (
-    _RadiationMicrophysicsDataArrayMixin,
-    _RadiationMicrophysicsDatasetMixin,
-)
-from ._vertical._hybrid_dynamics_accessor import (
-    _HybridDynamicsDataArrayMixin,
-    _HybridDynamicsDatasetMixin,
+from ._vertical._diagnostics_accessor import (
+    _VerticalDiagnosticsDataArrayMixin,
+    _VerticalDiagnosticsDatasetMixin,
 )
 from ._xarray_compat import (
     import_xarray,
@@ -60,9 +34,97 @@ if TYPE_CHECKING:
     import numpy as np
     import xarray as xr
 
+    from ._physics._accessor import (
+        FullposPhysicsDataArrayAccessor,
+        FullposPhysicsDatasetAccessor,
+    )
+    from ._vertical._hybrid_dynamics_accessor import (
+        FullposDynamicsDataArrayAccessor,
+        FullposDynamicsDatasetAccessor,
+    )
     from ._vertical.constants import ThermodynamicConstantsLike
     from ._vertical.vfe import VfeConfigLike
     from .interpolation.zarr_io import StreamRegridPlan, WorkerPoolPlan
+
+_DEPRECATED_PHYSICS_METHODS: frozenset[str] = frozenset({
+    "cell_area_km2",
+    "clip_supersaturation",
+    "diagnose_ac_cloud_model",
+    "diagnose_ac_cloud_model2",
+    "diagnose_aerosol_lidar_532nm",
+    "diagnose_aerosol_optics_550nm",
+    "diagnose_cat_ellrod",
+    "diagnose_cdnc_activation",
+    "diagnose_cdnc_activation_climatology",
+    "diagnose_cloud_base_and_levels",
+    "diagnose_cloud_cover",
+    "diagnose_convective_ascent",
+    "diagnose_convective_base",
+    "diagnose_convective_cloud_diag",
+    "diagnose_convective_downdraft",
+    "diagnose_convective_env_init",
+    "diagnose_convective_lfs",
+    "diagnose_convective_velocity_scale",
+    "diagnose_cos_sza",
+    "diagnose_cuadjtq",
+    "diagnose_dprecips_xfu",
+    "diagnose_dust_emission_potential",
+    "diagnose_edmf_pbl",
+    "diagnose_eis",
+    "diagnose_hydrometeor_visibility",
+    "diagnose_ice_effective_radius",
+    "diagnose_icing",
+    "diagnose_inversion_strength",
+    "diagnose_layer_richardson",
+    "diagnose_lcl",
+    "diagnose_lightning",
+    "diagnose_lightning_and_nox",
+    "diagnose_lightning_nox",
+    "diagnose_liquid_effective_radius",
+    "diagnose_mcica_clouds",
+    "diagnose_mcica_generator",
+    "diagnose_monin_obukhov_from_fluxes",
+    "diagnose_monin_obukhov_from_profile",
+    "diagnose_multilayer_edr",
+    "diagnose_ocean_skin_temperature",
+    "diagnose_pbl_height",
+    "diagnose_precip_type",
+    "diagnose_refractivity_ducting",
+    "diagnose_satur",
+    "diagnose_screen_level",
+    "diagnose_sea_fog",
+    "diagnose_sea_roughness",
+    "diagnose_sea_salt_emission",
+    "diagnose_simplified_updraft",
+    "diagnose_spectral_gwd",
+    "diagnose_spectral_gwd_simplified",
+    "diagnose_sso_drag",
+    "diagnose_sso_profile",
+    "diagnose_sso_setup",
+    "diagnose_tofd",
+    "diagnose_turbulence_edr",
+    "diagnose_upper_level_edr",
+    "diagnose_visibility",
+    "diagnose_visibility_with_aerosol_model",
+    "diagnose_wet_bulb_temperature",
+    "physics_capabilities",
+    "tabulate_mcica_xcw",
+})
+
+_DEPRECATED_DYNAMICS_METHODS: frozenset[str] = frozenset({
+    "diagnose_geopotential_gradient",
+    "diagnose_gpcty",
+    "diagnose_gpgrgeo",
+    "diagnose_gpgrp",
+    "diagnose_gpgrxyb",
+    "diagnose_gphpre_extended",
+    "diagnose_gpmasscor",
+    "diagnose_gppwc",
+    "diagnose_gptco3",
+    "diagnose_pressure_gradient_force",
+    "solve_spherical_poisson",
+    "spectral_flux_divergence",
+})
 
 _ObjT = TypeVar("_ObjT", bound="xr.DataArray | xr.Dataset")
 
@@ -788,21 +850,29 @@ class _FullposAccessorBase(Generic[_ObjT]):
             num_threads=num_threads,
         )
 
-    def physics_capabilities(self) -> dict[str, Any]:
-        """Return runtime physics capabilities via :func:`fullpos.physics.physics_capabilities`."""
-        return _get_fn(".physics", "physics_capabilities")()
+    def _call_vertical_diag(
+        self, module_path: str, op_name: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        return _call_op(module_path, op_name, *args, forward_chunk_size=True, **kwargs)
 
-    def _call_pbl(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
-        return _call_op(".physics", op_name, *args, **kwargs)
-
-    def _call_physics(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
-        return _call_op(".physics", op_name, *args, **kwargs)
-
-    def _call_hybrid_dyn(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
-        return _call_op("._vertical.hybrid_dynamics", op_name, *args, **kwargs)
-
-    def _call_mass_corr(self, op_name: str, *args: Any, **kwargs: Any) -> Any:
-        return _call_op(".mass_correction", op_name, *args, **kwargs)
+    def __getattr__(self, name: str) -> Any:
+        if name in _DEPRECATED_PHYSICS_METHODS:
+            warnings.warn(
+                f".fp.{name} is deprecated and will be removed in a future release; "
+                f"use .fp.physics.{name} instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return getattr(self.physics, name)
+        if name in _DEPRECATED_DYNAMICS_METHODS:
+            warnings.warn(
+                f".fp.{name} is deprecated and will be removed in a future release; "
+                f"use .fp.dynamics.{name} instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            return getattr(self.dynamics, name)
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def clip_physical_fields(
         self,
@@ -958,16 +1028,7 @@ class _FullposAccessorBase(Generic[_ObjT]):
 
 
 class FullposDataArrayAccessor(
-    _ThermoSurfaceDataArrayMixin,
-    _PblDataArrayMixin,
-    _CloudsFogDataArrayMixin,
-    _CloudOpticsMcicaDataArrayMixin,
-    _AerosolDataArrayMixin,
-    _ConvectionDataArrayMixin,
-    _GravityWaveDataArrayMixin,
-    _RadiationMicrophysicsDataArrayMixin,
-    _TurbulenceEdrDataArrayMixin,
-    _HybridDynamicsDataArrayMixin,
+    _VerticalDiagnosticsDataArrayMixin,
     _FullposAccessorBase["xr.DataArray"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
@@ -976,6 +1037,18 @@ class FullposDataArrayAccessor(
 
     def __init__(self, xarray_obj: xr.DataArray) -> None:
         self._obj = xarray_obj
+
+    @property
+    def physics(self) -> FullposPhysicsDataArrayAccessor:
+        """Lazy CY49R1/CY50R1 physics sub-accessor (``DataArray.fp.physics``)."""
+        cls = _get_fn("._physics._accessor", "FullposPhysicsDataArrayAccessor")
+        return cls(self._obj)
+
+    @property
+    def dynamics(self) -> FullposDynamicsDataArrayAccessor:
+        """Lazy CY49R1 hybrid dynamics & mass-correction sub-accessor (``DataArray.fp.dynamics``)."""
+        cls = _get_fn("._vertical._hybrid_dynamics_accessor", "FullposDynamicsDataArrayAccessor")
+        return cls(self._obj)
 
     def regrid(
         self, target_grid: Any = None, *, source_grid: Any = None,
@@ -1795,16 +1868,7 @@ class FullposDataArrayAccessor(
 
 
 class FullposDatasetAccessor(
-    _ThermoSurfaceDatasetMixin,
-    _PblDatasetMixin,
-    _CloudsFogDatasetMixin,
-    _CloudOpticsMcicaDatasetMixin,
-    _AerosolDatasetMixin,
-    _ConvectionDatasetMixin,
-    _GravityWaveDatasetMixin,
-    _RadiationMicrophysicsDatasetMixin,
-    _TurbulenceEdrDatasetMixin,
-    _HybridDynamicsDatasetMixin,
+    _VerticalDiagnosticsDatasetMixin,
     _FullposAccessorBase["xr.Dataset"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects."""
@@ -1813,6 +1877,18 @@ class FullposDatasetAccessor(
 
     def __init__(self, xarray_obj: xr.Dataset) -> None:
         self._obj = xarray_obj
+
+    @property
+    def physics(self) -> FullposPhysicsDatasetAccessor:
+        """Lazy CY49R1/CY50R1 physics sub-accessor (``Dataset.fp.physics``)."""
+        cls = _get_fn("._physics._accessor", "FullposPhysicsDatasetAccessor")
+        return cls(self._obj)
+
+    @property
+    def dynamics(self) -> FullposDynamicsDatasetAccessor:
+        """Lazy CY49R1 hybrid dynamics & mass-correction sub-accessor (``Dataset.fp.dynamics``)."""
+        cls = _get_fn("._vertical._hybrid_dynamics_accessor", "FullposDynamicsDatasetAccessor")
+        return cls(self._obj)
 
     def _resolve_ds(self, specs: tuple[tuple[Any, tuple[str, ...], str], ...]) -> list[Any]:
         return _resolve_ds_specs(self._obj, specs)

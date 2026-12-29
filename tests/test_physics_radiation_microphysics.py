@@ -133,9 +133,14 @@ def test_lazy_imports_and_public_exports() -> None:
     }
     assert expected.issubset(set(fp_physics.__all__))
     assert expected.issubset(set(_phys_pkg.__all__))
+    from fullpos._physics._accessor import (
+        FullposPhysicsDataArrayAccessor,
+        FullposPhysicsDatasetAccessor,
+    )
+
     for name in expected:
-        assert hasattr(xa.FullposDataArrayAccessor, name) or name.endswith("Constants")
-        assert hasattr(xa.FullposDatasetAccessor, name) or name.endswith("Constants")
+        assert hasattr(FullposPhysicsDataArrayAccessor, name) or name.endswith("Constants")
+        assert hasattr(FullposPhysicsDatasetAccessor, name) or name.endswith("Constants")
 
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     code = (
