@@ -14,7 +14,8 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{
-    clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
+    clamp_nan, gather_level_major_tile_f64, max_nan, min_nan, split_col_tiles, ColTileMut,
+    FullposError, FullposFloat, Result,
 };
 use rayon::prelude::*;
 
@@ -526,43 +527,152 @@ impl<'a, T> CommonOpticsTiles<'a, T> {
         Ok(out)
     }
 
-    #[inline(always)]
-    fn write_solar(&mut self, k: usize, lj: usize, v: [f64; 8])
+    fn scatter_micro(&mut self, sub_off: usize, sub_w: usize, buf: &CommonOpticsMicroBuf)
     where
         T: FullposFloat,
     {
-        self.eoasi.set_local(k, lj, T::from_f64(v[0]));
-        self.eoasl.set_local(k, lj, T::from_f64(v[1]));
-        self.eodsi.set_local(k, lj, T::from_f64(v[2]));
-        self.eodsl.set_local(k, lj, T::from_f64(v[3]));
-        self.bsfsi.set_local(k, lj, T::from_f64(v[4]));
-        self.bsfsl.set_local(k, lj, T::from_f64(v[5]));
-        self.usai.set_local(k, lj, T::from_f64(v[6]));
-        self.usal.set_local(k, lj, T::from_f64(v[7]));
-        self.usbi.set_local(k, lj, T::ZERO);
-        self.usbl.set_local(k, lj, T::ZERO);
+        self.bsfsi.scatter_tile_f64(sub_off, sub_w, &buf.bsfsi);
+        self.bsfsl.scatter_tile_f64(sub_off, sub_w, &buf.bsfsl);
+        self.bsfti.scatter_tile_f64(sub_off, sub_w, &buf.bsfti);
+        self.bsftl.scatter_tile_f64(sub_off, sub_w, &buf.bsftl);
+        self.eoasi.scatter_tile_f64(sub_off, sub_w, &buf.eoasi);
+        self.eoasl.scatter_tile_f64(sub_off, sub_w, &buf.eoasl);
+        self.eoati.scatter_tile_f64(sub_off, sub_w, &buf.eoati);
+        self.eoatl.scatter_tile_f64(sub_off, sub_w, &buf.eoatl);
+        self.eodsi.scatter_tile_f64(sub_off, sub_w, &buf.eodsi);
+        self.eodsl.scatter_tile_f64(sub_off, sub_w, &buf.eodsl);
+        self.eodti.scatter_tile_f64(sub_off, sub_w, &buf.eodti);
+        self.eodtl.scatter_tile_f64(sub_off, sub_w, &buf.eodtl);
+        self.usai.scatter_tile_f64(sub_off, sub_w, &buf.usai);
+        self.usal.scatter_tile_f64(sub_off, sub_w, &buf.usal);
+        self.usbi.scatter_tile_f64(sub_off, sub_w, &buf.usbi);
+        self.usbl.scatter_tile_f64(sub_off, sub_w, &buf.usbl);
+    }
+}
+
+const CLOUD_OPTICS_MICRO_TILE_COLS: usize = 16;
+
+struct AcranebInputMicroBuf {
+    pdelp: Vec<f64>,
+    pneb: Vec<f64>,
+    pqi: Vec<f64>,
+    pql: Vec<f64>,
+    pr: Vec<f64>,
+    paprsf: Vec<f64>,
+    pt: Vec<f64>,
+}
+
+impl AcranebInputMicroBuf {
+    fn new(micro_cols: usize, nlev: usize) -> Self {
+        let nf = micro_cols * nlev;
+        Self {
+            pdelp: vec![0.0; nf],
+            pneb: vec![0.0; nf],
+            pqi: vec![0.0; nf],
+            pql: vec![0.0; nf],
+            pr: vec![0.0; nf],
+            paprsf: vec![0.0; nf],
+            pt: vec![0.0; nf],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gather<T: FullposFloat>(
+        &mut self,
+        pdelp: &[T],
+        pneb: &[T],
+        pqi: &[T],
+        pql: &[T],
+        pr: &[T],
+        paprsf: &[T],
+        pt: &[T],
+        nlev: usize,
+        ncol: usize,
+        col_off: usize,
+        sub_w: usize,
+    ) {
+        gather_level_major_tile_f64(pdelp, nlev, ncol, col_off, sub_w, &mut self.pdelp);
+        gather_level_major_tile_f64(pneb, nlev, ncol, col_off, sub_w, &mut self.pneb);
+        gather_level_major_tile_f64(pqi, nlev, ncol, col_off, sub_w, &mut self.pqi);
+        gather_level_major_tile_f64(pql, nlev, ncol, col_off, sub_w, &mut self.pql);
+        gather_level_major_tile_f64(pr, nlev, ncol, col_off, sub_w, &mut self.pr);
+        gather_level_major_tile_f64(paprsf, nlev, ncol, col_off, sub_w, &mut self.paprsf);
+        gather_level_major_tile_f64(pt, nlev, ncol, col_off, sub_w, &mut self.pt);
+    }
+}
+
+struct CommonOpticsMicroBuf {
+    bsfsi: Vec<f64>,
+    bsfsl: Vec<f64>,
+    bsfti: Vec<f64>,
+    bsftl: Vec<f64>,
+    eoasi: Vec<f64>,
+    eoasl: Vec<f64>,
+    eoati: Vec<f64>,
+    eoatl: Vec<f64>,
+    eodsi: Vec<f64>,
+    eodsl: Vec<f64>,
+    eodti: Vec<f64>,
+    eodtl: Vec<f64>,
+    usai: Vec<f64>,
+    usal: Vec<f64>,
+    usbi: Vec<f64>,
+    usbl: Vec<f64>,
+}
+
+impl CommonOpticsMicroBuf {
+    fn new(micro_cols: usize, nlev: usize) -> Self {
+        let nf = micro_cols * nlev;
+        Self {
+            bsfsi: vec![0.0; nf],
+            bsfsl: vec![0.0; nf],
+            bsfti: vec![0.0; nf],
+            bsftl: vec![0.0; nf],
+            eoasi: vec![0.0; nf],
+            eoasl: vec![0.0; nf],
+            eoati: vec![0.0; nf],
+            eoatl: vec![0.0; nf],
+            eodsi: vec![0.0; nf],
+            eodsl: vec![0.0; nf],
+            eodti: vec![0.0; nf],
+            eodtl: vec![0.0; nf],
+            usai: vec![0.0; nf],
+            usal: vec![0.0; nf],
+            usbi: vec![0.0; nf],
+            usbl: vec![0.0; nf],
+        }
     }
 
     #[inline(always)]
-    fn write_thermal(&mut self, k: usize, lj: usize, v: [f64; 6])
-    where
-        T: FullposFloat,
-    {
-        self.eoati.set_local(k, lj, T::from_f64(v[0]));
-        self.eoatl.set_local(k, lj, T::from_f64(v[1]));
-        self.eodti.set_local(k, lj, T::from_f64(v[2]));
-        self.eodtl.set_local(k, lj, T::from_f64(v[3]));
-        self.bsfti.set_local(k, lj, T::from_f64(v[4]));
-        self.bsftl.set_local(k, lj, T::from_f64(v[5]));
+    fn write_solar(&mut self, col_base: usize, k: usize, v: [f64; 8]) {
+        let idx = col_base + k;
+        self.eoasi[idx] = v[0];
+        self.eoasl[idx] = v[1];
+        self.eodsi[idx] = v[2];
+        self.eodsl[idx] = v[3];
+        self.bsfsi[idx] = v[4];
+        self.bsfsl[idx] = v[5];
+        self.usai[idx] = v[6];
+        self.usal[idx] = v[7];
+        self.usbi[idx] = 0.0;
+        self.usbl[idx] = 0.0;
     }
 
     #[inline(always)]
-    fn write_all_nan(&mut self, k: usize, lj: usize)
-    where
-        T: FullposFloat,
-    {
-        let n = T::from_f64(f64::NAN);
-        for tile in [
+    fn write_thermal(&mut self, col_base: usize, k: usize, v: [f64; 6]) {
+        let idx = col_base + k;
+        self.eoati[idx] = v[0];
+        self.eoatl[idx] = v[1];
+        self.eodti[idx] = v[2];
+        self.eodtl[idx] = v[3];
+        self.bsfti[idx] = v[4];
+        self.bsftl[idx] = v[5];
+    }
+
+    #[inline]
+    fn fill_col_nan(&mut self, col_base: usize, nlev: usize) {
+        let range = col_base..col_base + nlev;
+        for buf in [
             &mut self.bsfsi,
             &mut self.bsfsl,
             &mut self.bsfti,
@@ -580,7 +690,26 @@ impl<'a, T> CommonOpticsTiles<'a, T> {
             &mut self.usbi,
             &mut self.usbl,
         ] {
-            tile.set_local(k, lj, n);
+            buf[range.clone()].fill(f64::NAN);
+        }
+    }
+
+    #[inline]
+    fn zero_solar_col(&mut self, col_base: usize, nlev: usize) {
+        let range = col_base..col_base + nlev;
+        for buf in [
+            &mut self.bsfsi,
+            &mut self.bsfsl,
+            &mut self.eoasi,
+            &mut self.eoasl,
+            &mut self.eodsi,
+            &mut self.eodsl,
+            &mut self.usai,
+            &mut self.usal,
+            &mut self.usbi,
+            &mut self.usbl,
+        ] {
+            buf[range.clone()].fill(0.0);
         }
     }
 }
@@ -880,34 +1009,31 @@ impl AcranebBandPrecomp {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn ac_cloud_model_col_f64<T: FullposFloat>(
-    pdelp: &[T],
-    pneb: &[T],
-    pqi: &[T],
-    pql: &[T],
-    pr: &[T],
-    paprsf: &[T],
-    pt: &[T],
+fn ac_cloud_model_col_f64(
+    pdelp: &[f64],
+    pneb: &[f64],
+    pqi: &[f64],
+    pql: &[f64],
+    pr: &[f64],
+    paprsf: &[f64],
+    pt: &[f64],
     nlev: usize,
-    ncol: usize,
-    j: usize,
-    lj: usize,
+    col_base: usize,
     zepsneb1: f64,
     zrrg: f64,
     cfg: &AcranebCloudOpticsConstants,
     bands: &[AcranebBandPrecomp; 2],
     sc: &mut AcranebScratch,
-    tiles: &mut CommonOpticsTiles<'_, T>,
+    out: &mut CommonOpticsMicroBuf,
 ) {
     for k in 0..nlev {
-        let idx = k * ncol + j;
-        let dp = pdelp[idx].to_f64();
-        let neb = pneb[idx].to_f64();
-        let qi = pqi[idx].to_f64();
-        let ql = pql[idx].to_f64();
-        let r = pr[idx].to_f64();
-        let p = paprsf[idx].to_f64();
-        let t = pt[idx].to_f64();
+        let dp = pdelp[k];
+        let neb = pneb[k];
+        let qi = pqi[k];
+        let ql = pql[k];
+        let r = pr[k];
+        let p = paprsf[k];
+        let t = pt[k];
         if !dp.is_finite()
             || !neb.is_finite()
             || neb < 0.0
@@ -920,9 +1046,7 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
             || !t.is_finite()
             || t <= 0.0
         {
-            for kk in 0..nlev {
-                tiles.write_all_nan(kk, lj);
-            }
+            out.fill_col_nan(col_base, nlev);
             return;
         }
         sc.zneb1[k] = neb.powf(cfg.rexp_neb);
@@ -960,10 +1084,9 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
         let zdrygl = bp.zdrygl;
 
         for k in 0..nlev {
-            let idx = k * ncol + j;
-            let qi = pqi[idx].to_f64();
-            let ql = pql[idx].to_f64();
-            let dp = pdelp[idx].to_f64();
+            let qi = pqi[k];
+            let ql = pql[k];
+            let dp = pdelp[k];
 
             if qi > 0.0 {
                 let x = sc.ziwc1[k];
@@ -1060,9 +1183,13 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
             if jb == 0 {
                 let usa_i = 2.0 * bsf_i - 1.0;
                 let usa_l = 2.0 * bsf_l - 1.0;
-                tiles.write_solar(k, lj, [eoai, eoal, eodi, eodl, bsf_i, bsf_l, usa_i, usa_l]);
+                out.write_solar(
+                    col_base,
+                    k,
+                    [eoai, eoal, eodi, eodl, bsf_i, bsf_l, usa_i, usa_l],
+                );
             } else {
-                tiles.write_thermal(k, lj, [eoai, eoal, eodi, eodl, bsf_i, bsf_l]);
+                out.write_thermal(col_base, k, [eoai, eoal, eodi, eodl, bsf_i, bsf_l]);
             }
         }
     }
@@ -1149,26 +1276,68 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
     let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
     let tiles = acraneb_common_tiles(&mut out, nlev, ncol, tile_cols)?;
 
-    let run_tile = |sc: &mut AcranebScratch, mut tile: CommonOpticsTiles<'_, T>| {
-        let start = tile.bsfsi.col_start();
-        let width = tile.bsfsi.width();
-        for lj in 0..width {
-            let j = start + lj;
-            ac_cloud_model_col_f64(
-                pdelp, pneb, pqi, pql, pr, paprsf, pt, nlev, ncol, j, lj, zepsneb1, zrrg, &cfg,
-                &bands, sc, &mut tile,
-            );
-        }
-    };
+    let max_micro_cap = ncol.min(tile_cols).min(CLOUD_OPTICS_MICRO_TILE_COLS);
+    let run_tile =
+        |(sc, inp, out_buf): &mut (AcranebScratch, AcranebInputMicroBuf, CommonOpticsMicroBuf),
+         mut tile: CommonOpticsTiles<'_, T>| {
+            let start = tile.bsfsi.col_start();
+            let width = tile.bsfsi.width();
+            let micro_cap = width.min(max_micro_cap);
+            let mut sub_off = 0usize;
+            while sub_off < width {
+                let sub_w = (width - sub_off).min(micro_cap);
+                let col_off = start + sub_off;
+                inp.gather(
+                    pdelp, pneb, pqi, pql, pr, paprsf, pt, nlev, ncol, col_off, sub_w,
+                );
+                for mj in 0..sub_w {
+                    let f0 = mj * nlev;
+                    let f1 = f0 + nlev;
+                    ac_cloud_model_col_f64(
+                        &inp.pdelp[f0..f1],
+                        &inp.pneb[f0..f1],
+                        &inp.pqi[f0..f1],
+                        &inp.pql[f0..f1],
+                        &inp.pr[f0..f1],
+                        &inp.paprsf[f0..f1],
+                        &inp.pt[f0..f1],
+                        nlev,
+                        f0,
+                        zepsneb1,
+                        zrrg,
+                        &cfg,
+                        &bands,
+                        sc,
+                        out_buf,
+                    );
+                }
+                tile.scatter_micro(sub_off, sub_w, out_buf);
+                sub_off += sub_w;
+            }
+        };
     if par {
         let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
         tiles.into_par_iter().for_each_init(
-            || scratch_pool.checkout(|| AcranebScratch::new(nlev)),
-            |sc, tile| run_tile(sc, tile),
+            || {
+                scratch_pool.checkout(|| {
+                    (
+                        AcranebScratch::new(nlev),
+                        AcranebInputMicroBuf::new(max_micro_cap, nlev),
+                        CommonOpticsMicroBuf::new(max_micro_cap, nlev),
+                    )
+                })
+            },
+            |state, tile| run_tile(state, tile),
         );
     } else {
-        let mut sc = AcranebScratch::new(nlev);
-        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
+        let mut state = (
+            AcranebScratch::new(nlev),
+            AcranebInputMicroBuf::new(max_micro_cap, nlev),
+            CommonOpticsMicroBuf::new(max_micro_cap, nlev),
+        );
+        for tile in tiles {
+            run_tile(&mut state, tile);
+        }
     }
 
     Ok(out)
@@ -1581,34 +1750,65 @@ impl<'a, T> Acraneb2Tiles<'a, T> {
             .collect())
     }
 
-    #[inline(always)]
-    fn write_solar(&mut self, k: usize, lj: usize, v: [f64; 10])
+    fn scatter_micro(&mut self, sub_off: usize, sub_w: usize, buf: &Acraneb2MicroBuf)
     where
         T: FullposFloat,
     {
-        self.common
-            .write_solar(k, lj, [v[0], v[1], v[2], v[3], v[4], v[5], v[8], v[9]]);
-        self.eos_i_dir.set_local(k, lj, T::from_f64(v[6]));
-        self.eos_l_dir.set_local(k, lj, T::from_f64(v[7]));
+        self.common.scatter_micro(sub_off, sub_w, &buf.common);
+        self.eos_i_dir
+            .scatter_tile_f64(sub_off, sub_w, &buf.eos_i_dir);
+        self.eos_l_dir
+            .scatter_tile_f64(sub_off, sub_w, &buf.eos_l_dir);
+    }
+}
+
+struct Acraneb2MicroBuf {
+    common: CommonOpticsMicroBuf,
+    eos_i_dir: Vec<f64>,
+    eos_l_dir: Vec<f64>,
+}
+
+impl Acraneb2MicroBuf {
+    fn new(micro_cols: usize, nlev: usize) -> Self {
+        let nf = micro_cols * nlev;
+        Self {
+            common: CommonOpticsMicroBuf::new(micro_cols, nlev),
+            eos_i_dir: vec![0.0; nf],
+            eos_l_dir: vec![0.0; nf],
+        }
     }
 
     #[inline(always)]
-    fn write_thermal(&mut self, k: usize, lj: usize, v: [f64; 6])
-    where
-        T: FullposFloat,
-    {
-        self.common.write_thermal(k, lj, v);
+    fn write_solar(&mut self, col_base: usize, k: usize, v: [f64; 10]) {
+        self.common.write_solar(
+            col_base,
+            k,
+            [v[0], v[1], v[2], v[3], v[4], v[5], v[8], v[9]],
+        );
+        let idx = col_base + k;
+        self.eos_i_dir[idx] = v[6];
+        self.eos_l_dir[idx] = v[7];
     }
 
     #[inline(always)]
-    fn write_all_nan(&mut self, k: usize, lj: usize)
-    where
-        T: FullposFloat,
-    {
-        let n = T::from_f64(f64::NAN);
-        self.common.write_all_nan(k, lj);
-        self.eos_i_dir.set_local(k, lj, n);
-        self.eos_l_dir.set_local(k, lj, n);
+    fn write_thermal(&mut self, col_base: usize, k: usize, v: [f64; 6]) {
+        self.common.write_thermal(col_base, k, v);
+    }
+
+    #[inline]
+    fn fill_col_nan(&mut self, col_base: usize, nlev: usize) {
+        self.common.fill_col_nan(col_base, nlev);
+        let range = col_base..col_base + nlev;
+        self.eos_i_dir[range.clone()].fill(f64::NAN);
+        self.eos_l_dir[range].fill(f64::NAN);
+    }
+
+    #[inline]
+    fn zero_solar_col(&mut self, col_base: usize, nlev: usize) {
+        self.common.zero_solar_col(col_base, nlev);
+        let range = col_base..col_base + nlev;
+        self.eos_i_dir[range.clone()].fill(0.0);
+        self.eos_l_dir[range].fill(0.0);
     }
 }
 
@@ -1706,39 +1906,36 @@ fn eval_band_unsaturated(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn ac_cloud_model2_col_f64<T: FullposFloat>(
-    pdelp: &[T],
-    pneb: &[T],
-    pqi: &[T],
-    pql: &[T],
-    pr: &[T],
-    paprsf: &[T],
-    pt: &[T],
-    pdeosa: &[T],
+fn ac_cloud_model2_col_f64(
+    pdelp: &[f64],
+    pneb: &[f64],
+    pqi: &[f64],
+    pql: &[f64],
+    pr: &[f64],
+    paprsf: &[f64],
+    pt: &[f64],
+    pdeosa: &[f64],
     is_daylight: bool,
     nlev: usize,
-    ncol: usize,
-    j: usize,
-    lj: usize,
+    col_base: usize,
     zrrg: f64,
     zai2l: f64,
     zdi2l: f64,
     cfg: &Acraneb2CloudOpticsConstants,
     sc: &mut Acraneb2Scratch,
-    tiles: &mut Acraneb2Tiles<'_, T>,
+    out: &mut Acraneb2MicroBuf,
 ) {
     let ztrli = cfg.ztrli;
     for k in 0..nlev {
-        let idx = k * ncol + j;
-        let qi = pqi[idx].to_f64();
-        let ql = pql[idx].to_f64();
-        let r = pr[idx].to_f64();
-        let p = paprsf[idx].to_f64();
-        let t = pt[idx].to_f64();
+        let qi = pqi[k];
+        let ql = pql[k];
+        let r = pr[k];
+        let p = paprsf[k];
+        let t = pt[k];
         let day_ok = if is_daylight {
-            let dp = pdelp[idx].to_f64();
-            let neb = pneb[idx].to_f64();
-            let deosa = pdeosa[(k + 1) * ncol + j].to_f64();
+            let dp = pdelp[k];
+            let neb = pneb[k];
+            let deosa = pdeosa[k + 1];
             dp.is_finite() && neb.is_finite() && deosa.is_finite()
         } else {
             true
@@ -1753,9 +1950,7 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
             || !t.is_finite()
             || t <= 0.0
         {
-            for kk in 0..nlev {
-                tiles.write_all_nan(kk, lj);
-            }
+            out.fill_col_nan(col_base, nlev);
             return;
         }
         let zrho = p / (r * t);
@@ -1765,9 +1960,8 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
 
     // Thermal band (`JB = 2` -> index 1): evaluated for all columns, no solar saturation.
     for k in 0..nlev {
-        let idx = k * ncol + j;
-        let llqi = pqi[idx].to_f64() > 0.0;
-        let llql = pql[idx].to_f64() > 0.0;
+        let llqi = pqi[k] > 0.0;
+        let llql = pql[k] > 0.0;
         let zde1 = if llqi {
             eval_particle_scale(sc.ziwc[k], &cfg.fcm_iwc2de[1], ztrli)
         } else {
@@ -1802,20 +1996,20 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
         );
         let bsfti = 0.5 - 0.375 * gi;
         let bsftl = 0.5 - 0.375 * gl;
-        tiles.write_thermal(k, lj, [eoai, eoal, eodi, eodl, bsfti, bsftl]);
+        out.write_thermal(col_base, k, [eoai, eoal, eodi, eodl, bsfti, bsftl]);
     }
 
     if !is_daylight {
+        out.zero_solar_col(col_base, nlev);
         return;
     }
 
     // Solar band (`JB = 1` -> index 0): unsaturated optical depths + O(K) prefix/suffix saturation.
     for k in 0..nlev {
-        let idx = k * ncol + j;
-        let qi = pqi[idx].to_f64();
-        let ql = pql[idx].to_f64();
-        let dp = pdelp[idx].to_f64();
-        let neb = pneb[idx].to_f64();
+        let qi = pqi[k];
+        let ql = pql[k];
+        let dp = pdelp[k];
+        let neb = pneb[k];
         let llqi = qi > 0.0;
         let llql = ql > 0.0;
 
@@ -1882,7 +2076,7 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
         prefix_sw += sc.w_sw[k];
 
         let za = (cfg.fcm_ai * iwc + cfg.fcm_al * lwc) * inv_tot;
-        let deosa = pdeosa[(k + 1) * ncol + j].to_f64();
+        let deosa = pdeosa[k + 1];
         let zargi_a = fast_ln_f64(max_nan((zdel0_effa + za * deosa) / cfg.fcm_del_ai, ztrli));
         let zargl_a = zargi_a + zai2l;
         let zci_a =
@@ -1917,9 +2111,9 @@ fn ac_cloud_model2_col_f64<T: FullposFloat>(
         let usai = 2.0 * bsfsi - 1.0;
         let usal = 2.0 * bsfsl - 1.0;
 
-        tiles.write_solar(
+        out.write_solar(
+            col_base,
             k,
-            lj,
             [
                 eoasi, eoasl, eodsi, eodsl, bsfsi, bsfsl, eos_i_dir, eos_l_dir, usai, usal,
             ],
@@ -2028,27 +2222,82 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
     let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
     let tiles = Acraneb2Tiles::split(&mut out, nlev, ncol, tile_cols)?;
 
-    let run_tile = |sc: &mut Acraneb2Scratch, mut tile: Acraneb2Tiles<'_, T>| {
+    let max_micro_cap = ncol.min(tile_cols).min(CLOUD_OPTICS_MICRO_TILE_COLS);
+    let nh = nlev + 1;
+    let run_tile = |(sc, inp, pdeosa_buf, out_buf): &mut (
+        Acraneb2Scratch,
+        AcranebInputMicroBuf,
+        Vec<f64>,
+        Acraneb2MicroBuf,
+    ),
+                    mut tile: Acraneb2Tiles<'_, T>| {
         let start = tile.eos_i_dir.col_start();
         let width = tile.eos_i_dir.width();
-        for lj in 0..width {
-            let j = start + lj;
-            let is_day = daylight_mask.is_none_or(|m| m[j]);
-            ac_cloud_model2_col_f64(
-                pdelp, pneb, pqi, pql, pr, paprsf, pt, pdeosa, is_day, nlev, ncol, j, lj, zrrg,
-                zai2l, zdi2l, &cfg, sc, &mut tile,
+        let micro_cap = width.min(max_micro_cap);
+        let mut sub_off = 0usize;
+        while sub_off < width {
+            let sub_w = (width - sub_off).min(micro_cap);
+            let col_off = start + sub_off;
+            inp.gather(
+                pdelp, pneb, pqi, pql, pr, paprsf, pt, nlev, ncol, col_off, sub_w,
             );
+            gather_level_major_tile_f64(pdeosa, nh, ncol, col_off, sub_w, pdeosa_buf);
+            for mj in 0..sub_w {
+                let j = col_off + mj;
+                let f0 = mj * nlev;
+                let f1 = f0 + nlev;
+                let h0 = mj * nh;
+                let h1 = h0 + nh;
+                let is_day = daylight_mask.is_none_or(|m| m[j]);
+                ac_cloud_model2_col_f64(
+                    &inp.pdelp[f0..f1],
+                    &inp.pneb[f0..f1],
+                    &inp.pqi[f0..f1],
+                    &inp.pql[f0..f1],
+                    &inp.pr[f0..f1],
+                    &inp.paprsf[f0..f1],
+                    &inp.pt[f0..f1],
+                    &pdeosa_buf[h0..h1],
+                    is_day,
+                    nlev,
+                    f0,
+                    zrrg,
+                    zai2l,
+                    zdi2l,
+                    &cfg,
+                    sc,
+                    out_buf,
+                );
+            }
+            tile.scatter_micro(sub_off, sub_w, out_buf);
+            sub_off += sub_w;
         }
     };
     if par {
         let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
         tiles.into_par_iter().for_each_init(
-            || scratch_pool.checkout(|| Acraneb2Scratch::new(nlev)),
-            |sc, tile| run_tile(sc, tile),
+            || {
+                scratch_pool.checkout(|| {
+                    (
+                        Acraneb2Scratch::new(nlev),
+                        AcranebInputMicroBuf::new(max_micro_cap, nlev),
+                        vec![0.0_f64; max_micro_cap * nh],
+                        Acraneb2MicroBuf::new(max_micro_cap, nlev),
+                    )
+                })
+            },
+            |state, tile| run_tile(state, tile),
         );
     } else {
-        let mut sc = Acraneb2Scratch::new(nlev);
-        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
+        let mut state = (
+            Acraneb2Scratch::new(nlev),
+            AcranebInputMicroBuf::new(max_micro_cap, nlev),
+            vec![0.0_f64; max_micro_cap * nh],
+            Acraneb2MicroBuf::new(max_micro_cap, nlev),
+        );
+        for tile in tiles {
+            run_tile(&mut state, tile);
+        }
     }
 
     Ok(out)
