@@ -26,6 +26,16 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "RegularLatLonGrid": ("fullpos.grids", "RegularLatLonGrid"),
     "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
     "named_grid": ("fullpos.grids", "named_grid"),
+    # Core exception hierarchy
+    "FullposArgumentError": ("fullpos.errors", "FullposArgumentError"),
+    "FullposBackendError": ("fullpos.errors", "FullposBackendError"),
+    "FullposDimensionError": ("fullpos.errors", "FullposDimensionError"),
+    "FullposError": ("fullpos.errors", "FullposError"),
+    "FullposGridError": ("fullpos.errors", "FullposGridError"),
+    "FullposNotImplementedError": ("fullpos.errors", "FullposNotImplementedError"),
+    "FullposNumericalError": ("fullpos.errors", "FullposNumericalError"),
+    "FullposTypeError": ("fullpos.errors", "FullposTypeError"),
+    "FullposValueError": ("fullpos.errors", "FullposValueError"),
     # Core xarray accessor & diagnostics
     "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
     "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
@@ -408,6 +418,7 @@ _CANONICAL_SUBMODULES: frozenset[str] = frozenset(
     {
         "area",
         "diagnostics",
+        "errors",
         "filters",
         "grids",
         "interpolation",
@@ -437,6 +448,7 @@ if TYPE_CHECKING:
         api as api,
         area as area,
         diagnostics as diagnostics,
+        errors as errors,
         filters as filters,
         grids as grids,
         interpolation as interpolation,
@@ -478,6 +490,17 @@ if TYPE_CHECKING:
         backend_info as backend_info,
         capabilities as capabilities,
         doctor as doctor,
+    )
+    from .errors import (
+        FullposArgumentError as FullposArgumentError,
+        FullposBackendError as FullposBackendError,
+        FullposDimensionError as FullposDimensionError,
+        FullposError as FullposError,
+        FullposGridError as FullposGridError,
+        FullposNotImplementedError as FullposNotImplementedError,
+        FullposNumericalError as FullposNumericalError,
+        FullposTypeError as FullposTypeError,
+        FullposValueError as FullposValueError,
     )
     from .filters import (
         SpectralFilter as SpectralFilter,

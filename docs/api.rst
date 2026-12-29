@@ -63,6 +63,16 @@ Core imports:
        ProjectedGrid,
        ArakawaCGrid,
        named_grid,
+       # Exceptions
+       FullposError,
+       FullposValueError,
+       FullposArgumentError,
+       FullposDimensionError,
+       FullposGridError,
+       FullposTypeError,
+       FullposNumericalError,
+       FullposNotImplementedError,
+       FullposBackendError,
        # xarray accessor & diagnostics
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
@@ -97,6 +107,7 @@ Domain submodules:
    from fullpos import (
        area,
        diagnostics,
+       errors,
        filters,
        grids,
        interpolation,
@@ -485,4 +496,10 @@ See :doc:`xarray` for usage examples and :class:`~fullpos.xarray_accessor.Fullpo
 :class:`~fullpos.xarray_accessor.FullposDatasetAccessor` reference.
 
 .. automodule:: fullpos.xarray_accessor
+   :members:
+
+Errors
+------
+
+.. automodule:: fullpos.errors
    :members:
