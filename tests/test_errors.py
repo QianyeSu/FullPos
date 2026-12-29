@@ -98,9 +98,16 @@ def test_format_error_message_and_hint_kwarg() -> None:
     multi = FullposArgumentError("msg", 42, hint="check arg")
     assert multi.args == ("msg. Hint: check arg", 42)
 
+    hint_only = FullposError(hint="Use 'O320'.")
+    assert str(hint_only) == "Hint: Use 'O320'."
+    assert hint_only.args == ("Hint: Use 'O320'.",)
+
+    blank_hint = FullposError(hint="   ")
+    assert blank_hint.args == ()
+
 
 def test_pyo3_error_mapping_and_builtin_catch() -> None:
-    from fullpos import _fullpos_rs
+    from fullpos import StreamingColumnIntegralAccumulator, _fullpos_rs, verderfe
 
     # InvalidGrid -> FullposGridError (and ValueError)
     pl_bad = np.array([20, 12, 12, 20], dtype=np.int64)
@@ -123,6 +130,41 @@ def test_pyo3_error_mapping_and_builtin_catch() -> None:
     with pytest.raises(FullposArgumentError, match="num_threads") as arg_exc:
         _fullpos_rs.set_scoped_threads(0)
     assert isinstance(arg_exc.value, (FullposValueError, FullposError, ValueError))
+
+    # NumericalError -> FullposNumericalError (and RuntimeError)
+    pin_nan = np.array([[1.0, np.nan, 3.0, 4.0]], dtype=np.float64)
+    delph = np.ones((1, 3), dtype=np.float64)
+    rdelpf = np.ones((1, 4), dtype=np.float64)
+    deta_ratio = np.ones(3, dtype=np.float64)
+    with pytest.raises(FullposNumericalError, match="must be finite") as num_exc:
+        verderfe(pin_nan, delph, rdelpf, deta_ratio)
+    assert isinstance(num_exc.value, (FullposError, RuntimeError))
+
+    # NotImplemented -> FullposNotImplementedError (and NotImplementedError)
+    acc = StreamingColumnIntegralAccumulator.full_pressure_chunked("ivt", ncol=2, nlev=3)
+    with pytest.raises(FullposNotImplementedError, match="not yet implemented") as ni_exc:
+        acc.update_ivt(
+            0,
+            2,
+            np.ones((2, 2), dtype=np.float64),
+            np.ones((2, 2), dtype=np.float64),
+            np.ones((2, 2), dtype=np.float64),
+            p_chunk=np.array([[10000.0, 10000.0], [50000.0, 50000.0]], dtype=np.float64),
+        )
+    assert isinstance(ni_exc.value, (FullposError, NotImplementedError))
+
+    # Migrated FFI helpers: ensure_int_1d_obj (ndim & dtype), borrow_mut_c_array, ndim checks
+    with pytest.raises(FullposDimensionError, match="must be a 1D array"):
+        _fullpos_rs.fit(np.zeros(64, dtype=np.float64), np.zeros((2, 2), dtype=np.int64), 3)
+    with pytest.raises(FullposArgumentError, match="must be an integer array"):
+        _fullpos_rs.fit(np.zeros(64, dtype=np.float64), np.array([12.0, 20.0, 20.0, 12.0]), 3)
+    with pytest.raises(FullposArgumentError, match="C-contiguous"):
+        _fullpos_rs.synthesis_into(
+            np.zeros(20, dtype=np.float64),
+            pl_ok,
+            3,
+            np.zeros(128, dtype=np.float64)[::2],
+        )
 
     # FFI unknown_key_err -> FullposArgumentError (and ValueError)
     with pytest.raises(FullposArgumentError, match="unknown") as key_exc:

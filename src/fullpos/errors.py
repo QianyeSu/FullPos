@@ -26,8 +26,13 @@ class FullposError(Exception):
     """Base exception for fullpos."""
 
     def __init__(self, *args: object, hint: str | None = None) -> None:
-        if hint and args and isinstance(args[0], str):
-            args = (format_error_message(args[0], hint=hint), *args[1:])
+        if hint:
+            if args and isinstance(args[0], str):
+                args = (format_error_message(args[0], hint=hint), *args[1:])
+            elif not args:
+                formatted = format_error_message("", hint=hint)
+                if formatted:
+                    args = (formatted,)
         super().__init__(*args)
 
 
