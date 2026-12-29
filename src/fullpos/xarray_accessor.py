@@ -55,6 +55,7 @@ from ._xarray_compat import (
     is_dataset,
     register_xarray_accessor,
 )
+from .errors import FullposArgumentError, FullposDimensionError
 
 if TYPE_CHECKING:
     import numpy as np
@@ -251,10 +252,16 @@ def _run_kinetic_energy_spectrum(
     with budget_ctx:
         if spectral_input:
             if isinstance(axis, tuple):
-                raise ValueError("spectral axis must be an integer")
+                raise FullposArgumentError(
+                    "spectral axis must be an integer",
+                    hint="Pass a single integer axis identifying the spectral coefficient dimension.",
+                )
             coeff_axis = int(axis) + u_da.ndim if int(axis) < 0 else int(axis)
             if coeff_axis < 0 or coeff_axis >= u_da.ndim:
-                raise ValueError("axis is out of bounds")
+                raise FullposArgumentError(
+                    "axis is out of bounds",
+                    hint=f"Pass an axis in range [{-u_da.ndim}, {u_da.ndim - 1}].",
+                )
             spec_dim = u_da.dims[coeff_axis]
             leading_dims = [str(d) for d in u_da.dims if d != spec_dim]
             v_aligned = (
@@ -399,7 +406,10 @@ def _select_dataset_nabla_targets(
 ) -> tuple[list[tuple[str, Any]], bool]:
     """Validate Dataset nabla arguments upfront and select horizontal variables."""
     if not math.isfinite(float(radius)) or float(radius) <= 0.0:
-        raise ValueError(f"radius must be positive and finite, got {radius!r}")
+        raise FullposArgumentError(
+            f"radius must be positive and finite, got {radius!r}",
+            hint="Use the default Earth radius (6371229.0 m) or pass a positive finite radius in meters.",
+        )
 
     selected = [str(v) for v in (ds.data_vars if variables is None else variables)]
     missing = [name for name in selected if name not in ds.data_vars]
@@ -553,12 +563,21 @@ def _resolve_stream_common_args(
         and thermodynamic_constants is not None
         and constants is not thermodynamic_constants
     ):
-        raise ValueError("specify at most one of constants or thermodynamic_constants")
+        raise FullposArgumentError(
+            "specify at most one of constants or thermodynamic_constants",
+            hint="Pass constants=ThermodynamicConstants(...) and omit thermodynamic_constants.",
+        )
     eff_constants = constants if constants is not None else thermodynamic_constants
     if (ak is None) != (bk is None):
-        raise ValueError("ak and bk must be provided together")
+        raise FullposArgumentError(
+            "ak and bk must be provided together",
+            hint="Pass both ak and bk arrays or pass hybrid_coefficients=(ak, bk).",
+        )
     if hybrid_coefficients is not None and ak is not None:
-        raise ValueError("specify either hybrid_coefficients or (ak, bk), not both")
+        raise FullposArgumentError(
+            "specify either hybrid_coefficients or (ak, bk), not both",
+            hint="Pass hybrid_coefficients=(ak, bk) without separate ak/bk arguments.",
+        )
     eff_hybrid = (
         (ak, bk)
         if (hybrid_coefficients is None and ak is not None)
@@ -567,10 +586,16 @@ def _resolve_stream_common_args(
     eff_vdim = vertical_dim if vertical_dim is not None else level_dim
     if eff_vdim is None and axis is not None:
         if isinstance(axis, bool):
-            raise ValueError(f"axis must be an integer, got {axis!r}")
+            raise FullposArgumentError(
+                f"axis must be an integer, got {axis!r}",
+                hint="Pass an integer axis index or specify vertical_dim='level'.",
+            )
         raw_ax = int(axis)
         if obj.ndim == 0 or raw_ax < -obj.ndim or raw_ax >= obj.ndim:
-            raise ValueError(f"axis {axis} is out of bounds for {obj.ndim}D object")
+            raise FullposArgumentError(
+                f"axis {axis} is out of bounds for {obj.ndim}D object",
+                hint=f"Pass an axis in range [{-obj.ndim}, {obj.ndim - 1}] or specify vertical_dim=...",
+            )
         ax = raw_ax + obj.ndim if raw_ax < 0 else raw_ax
         eff_vdim = str(obj.dims[ax])
     if eff_vdim is None:
@@ -582,7 +607,10 @@ def _resolve_stream_common_args(
             or not isinstance(chunk_levels, numbers.Integral)
             or int(chunk_levels) <= 0
         ):
-            raise ValueError(f"chunk_levels must be a positive integer, got {chunk_levels!r}")
+            raise FullposArgumentError(
+                f"chunk_levels must be a positive integer, got {chunk_levels!r}",
+                hint="Pass a positive integer such as chunk_levels=16 or omit to let FullPos auto-size.",
+            )
         step = int(chunk_levels)
         if eff_chunks is None:
             eff_chunks = {eff_vdim: step}
@@ -624,7 +652,10 @@ def _plan_worker_pool_impl(
     if level_dim is not None:
         if level_dim not in obj.sizes:
             kind = "Dataset" if is_dataset(obj) else "DataArray"
-            raise ValueError(f"level_dim {level_dim!r} not found in {kind} dims {dict(obj.sizes)}")
+            raise FullposDimensionError(
+                f"level_dim {level_dim!r} not found in {kind} dims {dict(obj.sizes)}",
+                hint=f"Pass level_dim equal to one of {tuple(obj.sizes)!r}.",
+            )
         n_lev = int(obj.sizes[level_dim])
         if eff_levels is None and n_lev > 0:
             eff_levels = n_lev
@@ -680,7 +711,10 @@ def _resolve_ds_var(ds: xr.Dataset, val: Any, candidates: tuple[str, ...], label
     for name in candidates:
         if name in ds.coords:
             return ds.coords[name]
-    raise ValueError(f"could not auto-detect {label} variable in Dataset (tried {candidates})")
+    raise FullposArgumentError(
+        f"could not auto-detect {label} variable in Dataset (tried {candidates})",
+        hint=f"Pass {label}=<var_name_or_DataArray> explicitly (available vars: {tuple(ds.data_vars)!r}).",
+    )
 
 
 def _resolve_opt_ds_var(ds: xr.Dataset, val: Any, label: str) -> Any:
@@ -2741,7 +2775,10 @@ class FullposDatasetAccessor(
             else None
         )
         if (du is None) != (dv is None):
-            raise ValueError("du and dv must be supplied together for streaming_budget")
+            raise FullposArgumentError(
+                "du and dv must be supplied together for streaming_budget",
+                hint="Pass both du and dv barotropic wind adjustments, or omit both.",
+            )
 
         sp_in = self._resolve_opt_ds(surface_pressure, "surface_pressure")
         p_in = self._resolve_opt_ds(pressure, "pressure")

@@ -17,7 +17,7 @@ use numpy::{
     PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyReadonlyArrayDyn,
     PyReadwriteArrayDyn, PyUntypedArray, PyUntypedArrayMethods,
 };
-use pyo3::exceptions::{PyTypeError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyTuple};
 #[cfg(feature = "physics")]
@@ -504,17 +504,17 @@ impl FloatBufND<'_> {
 
 #[inline(never)]
 pub(crate) fn value_err(msg: String) -> PyErr {
-    PyValueError::new_err(msg)
+    crate::argument_err(msg)
 }
 
 #[inline(never)]
 pub(crate) fn len_mismatch_err(name: &str, actual: usize, expected: usize) -> PyErr {
-    PyValueError::new_err(format!("{name} has {actual} elements, expected {expected}"))
+    crate::dimension_err(format!("{name} has {actual} elements, expected {expected}"))
 }
 
 #[inline(never)]
 pub(crate) fn unknown_key_err(type_name: &str, key: &str, allowed: &[&str]) -> PyErr {
-    PyValueError::new_err(format!(
+    crate::argument_err(format!(
         "unknown {type_name} field {key:?}; expected one of {}",
         allowed.join(", ")
     ))
@@ -539,13 +539,13 @@ pub(crate) fn is_auto_str(obj: &Bound<'_, PyAny>) -> bool {
 pub(crate) fn extract_req_f64(val: &Bound<'_, PyAny>, field: &str) -> PyResult<f64> {
     reject_bool_like(val, field)?;
     let f: f64 = val.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
+        crate::type_err(format!(
             "{field} must be a finite float, got {}",
             type_name_str(val)
         ))
     })?;
     if !f.is_finite() {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::argument_err(format!(
             "{field} must be a finite float, got {f}"
         )));
     }
@@ -597,7 +597,7 @@ pub(crate) fn is_bool_like(val: &Bound<'_, PyAny>) -> PyResult<bool> {
 #[inline(never)]
 pub(crate) fn reject_bool_like(val: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
     if is_bool_like(val)? {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::type_err(format!(
             "{name} must be a real float or float array, got bool"
         )));
     }
@@ -653,13 +653,13 @@ pub(crate) fn extract_opt_fixed_vec<T>(
         || val.is_instance_of::<PyBytes>()
         || val.is_instance_of::<PyDict>()
     {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::type_err(format!(
             "{field} must be a {expected_len}-element {kind_label} sequence, got {}",
             type_name_str(val)
         )));
     }
     let iter = val.try_iter().map_err(|_| {
-        PyTypeError::new_err(format!(
+        crate::type_err(format!(
             "{field} must be a {expected_len}-element {kind_label} sequence, got {}",
             type_name_str(val)
         ))
@@ -670,7 +670,7 @@ pub(crate) fn extract_opt_fixed_vec<T>(
         out.push(parse_elem(&item)?);
     }
     if out.len() != expected_len {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::dimension_err(format!(
             "{field} must have {expected_len} elements, got {}",
             out.len()
         )));
@@ -706,19 +706,19 @@ pub(crate) fn extract_opt_f64_array<const N: usize>(
 #[cfg(feature = "physics")]
 pub(crate) fn extract_req_nonneg_usize(val: &Bound<'_, PyAny>, field: &str) -> PyResult<usize> {
     if val.is_none() || is_auto_str(val) {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::type_err(format!(
             "{field} must be a non-negative integer, got {}",
             type_name_str(val)
         )));
     }
     let u = extract_opt_u64(Some(val), field)?.ok_or_else(|| {
-        PyTypeError::new_err(format!(
+        crate::type_err(format!(
             "{field} must be a non-negative integer, got {}",
             type_name_str(val)
         ))
     })?;
     usize::try_from(u)
-        .map_err(|_| PyValueError::new_err(format!("{field} value {u} exceeds usize::MAX")))
+        .map_err(|_| crate::argument_err(format!("{field} value {u} exceeds usize::MAX")))
 }
 
 #[cfg(feature = "physics")]
@@ -744,24 +744,24 @@ pub(crate) fn extract_opt_usize(
         return Ok(None);
     }
     if is_bool_like(val)? {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::type_err(format!(
             "{field} must be a positive integer, got bool"
         )));
     }
     let v: i128 = val.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
+        crate::type_err(format!(
             "{field} must be a positive integer, got {}",
             type_name_str(val)
         ))
     })?;
     if v <= 0 {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::argument_err(format!(
             "{field} must be >= 1, got {v}"
         )));
     }
     usize::try_from(v)
         .map(Some)
-        .map_err(|_| PyValueError::new_err(format!("{field} value {v} exceeds usize::MAX")))
+        .map_err(|_| crate::argument_err(format!("{field} value {v} exceeds usize::MAX")))
 }
 
 #[inline(never)]
@@ -776,24 +776,24 @@ pub(crate) fn extract_opt_u64(
         return Ok(None);
     }
     if is_bool_like(val)? {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::type_err(format!(
             "{field} must be a non-negative integer, got bool"
         )));
     }
     let v: i128 = val.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
+        crate::type_err(format!(
             "{field} must be a non-negative integer, got {}",
             type_name_str(val)
         ))
     })?;
     if v < 0 {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::argument_err(format!(
             "{field} must be >= 0, got {v}"
         )));
     }
     u64::try_from(v)
         .map(Some)
-        .map_err(|_| PyValueError::new_err(format!("{field} value {v} exceeds u64::MAX")))
+        .map_err(|_| crate::argument_err(format!("{field} value {v} exceeds u64::MAX")))
 }
 
 #[inline(never)]
@@ -808,7 +808,7 @@ pub(crate) fn extract_opt_mem_bytes(
         return Ok(None);
     }
     if is_bool_like(val)? {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::type_err(format!(
             "{field} must be an integer or memory size string, got bool"
         )));
     }
@@ -816,23 +816,23 @@ pub(crate) fn extract_opt_mem_bytes(
         return fullpos_core::planner::parse_memory_size_string(s, false)
             .map(Some)
             .ok_or_else(|| {
-                PyValueError::new_err(format!("{field}: invalid memory size string {s:?}"))
+                crate::argument_err(format!("{field}: invalid memory size string {s:?}"))
             });
     }
     let v: i128 = val.extract().map_err(|_| {
-        PyTypeError::new_err(format!(
+        crate::type_err(format!(
             "{field} must be an integer or memory size string, got {}",
             type_name_str(val)
         ))
     })?;
     if v < 0 {
-        return Err(PyValueError::new_err(format!(
+        return Err(crate::argument_err(format!(
             "{field} must be >= 0, got {v}"
         )));
     }
     u64::try_from(v)
         .map(Some)
-        .map_err(|_| PyValueError::new_err(format!("{field} value {v} exceeds u64::MAX")))
+        .map_err(|_| crate::argument_err(format!("{field} value {v} exceeds u64::MAX")))
 }
 
 #[inline(never)]
@@ -844,9 +844,9 @@ pub(crate) fn extract_mapping_items<'py>(
     if let Ok(d) = mapping.cast::<PyDict>() {
         let mut out = Vec::with_capacity(d.len());
         for (k, v) in d.iter() {
-            let ks: String = k.extract().map_err(|_| {
-                PyTypeError::new_err(format!("{type_name} mapping keys must be str"))
-            })?;
+            let ks: String = k
+                .extract()
+                .map_err(|_| crate::type_err(format!("{type_name} mapping keys must be str")))?;
             out.push((ks, v));
         }
         return Ok(out);
@@ -854,7 +854,7 @@ pub(crate) fn extract_mapping_items<'py>(
     let abc = py.import("collections.abc")?;
     let mapping_cls = abc.getattr("Mapping")?;
     if !mapping.is_instance(&mapping_cls)? {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::type_err(format!(
             "{type_name} must be a mapping or None, got {}",
             type_name_str(mapping)
         )));
@@ -866,7 +866,7 @@ pub(crate) fn extract_mapping_items<'py>(
         let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = pair.extract()?;
         let ks: String = k
             .extract()
-            .map_err(|_| PyTypeError::new_err(format!("{type_name} mapping keys must be str")))?;
+            .map_err(|_| crate::type_err(format!("{type_name} mapping keys must be str")))?;
         out.push((ks, v));
     }
     Ok(out)
@@ -966,14 +966,14 @@ fn validate_and_coerce_unsigned<'py>(
     let arr_obj = np.call_method1("asarray", (obj,))?;
     let arr = arr_obj
         .cast::<PyUntypedArray>()
-        .map_err(|_| PyTypeError::new_err(format!("expected an integer array for {dtype_name}")))?;
+        .map_err(|_| crate::type_err(format!("expected an integer array for {dtype_name}")))?;
     if is_matching_unsigned_dtype(py, arr, dtype_name) {
         return np.call_method1(method, (&arr_obj, dtype_name));
     }
     let dt = arr.dtype();
     let kind: String = dt.getattr("kind")?.extract()?;
     if kind != "i" && kind != "u" {
-        return Err(PyTypeError::new_err(format!(
+        return Err(crate::type_err(format!(
             "expected integer values for {dtype_name}, got dtype {dt}"
         )));
     }
@@ -987,7 +987,7 @@ fn validate_and_coerce_unsigned<'py>(
             .call_method0("item")?
             .extract()?;
         if min_val < 0 || max_val > u_max {
-            return Err(PyValueError::new_err(format!(
+            return Err(crate::argument_err(format!(
                 "{dtype_name} values must be in 0..={u_max}, got range {min_val}..={max_val}"
             )));
         }
