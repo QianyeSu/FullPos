@@ -140,16 +140,16 @@ def test_curvilinear_2d_and_unstructured_1d_inference() -> None:
     np.testing.assert_allclose(g_curv.lat_values(), lat2d)
     np.testing.assert_allclose(g_curv.lon_values(), lon2d)
 
-    # xESMF-style Dataset with lat/lon as data_vars
-    ds_xesmf = xr.Dataset(
+    # Dataset storing 2D lat/lon in data_vars
+    ds_data_var_coords = xr.Dataset(
         {
             "lat": (("j", "i"), lat2d),
             "lon": (("j", "i"), lon2d),
         }
     )
-    g_xesmf = parse_grid(ds_xesmf)
-    assert isinstance(g_xesmf, CurvilinearGrid)
-    assert (g_xesmf.ny, g_xesmf.nx) == (8, 10)
+    g_data_var_coords = parse_grid(ds_data_var_coords)
+    assert isinstance(g_data_var_coords, CurvilinearGrid)
+    assert (g_data_var_coords.ny, g_data_var_coords.nx) == (8, 10)
 
     # 1D unstructured sharing a single horizontal dimension
     pts_lat = np.array([-45.0, -10.0, 0.0, 25.0, 60.0])
@@ -246,6 +246,105 @@ def test_ambiguous_or_missing_coords_raise_clear_value_error() -> None:
     ds_empty = xr.Dataset({"z": (("lev",), np.array([1.0, 2.0]))})
     with pytest.raises(ValueError):
         parse_grid(ds_empty)
+
+
+def test_dataset_data_vars_coords_not_shadowed_by_shape_only_fallback() -> None:
+    lats = 90.0 - (np.arange(180, dtype=np.float64) + 0.5)
+    lons = np.arange(360, dtype=np.float64)
+    ds = xr.Dataset(
+        {
+            "t": (("latitude", "longitude"), np.zeros((180, 360), dtype=np.float32)),
+            "lat": ("latitude", lats),
+            "lon": ("longitude", lons),
+        }
+    )
+    inferred = infer_source_grid(ds)
+    parsed = parse_grid(ds)
+    assert isinstance(inferred, RegularLatLonGrid)
+    assert inferred.kind == "regular_ll"
+    assert (inferred.nlat, inferred.nlon) == (180, 360)
+    assert parsed == inferred
+
+
+def test_projected_cf_grid_mapping_without_2d_latlon_raises_explicit_error() -> None:
+    x = np.arange(16, dtype=np.float64) * 5000.0
+    y = np.arange(8, dtype=np.float64) * 5000.0
+    ds_proj = xr.Dataset(
+        {
+            "t2m": (
+                ("y", "x"),
+                np.ones((8, 16), dtype=np.float32),
+                {"grid_mapping": "lambert_conformal_conic"},
+            ),
+            "lambert_conformal_conic": (
+                (),
+                0,
+                {
+                    "grid_mapping_name": "lambert_conformal_conic",
+                    "standard_parallel": (30.0, 60.0),
+                    "longitude_of_central_meridian": -95.0,
+                    "latitude_of_projection_origin": 45.0,
+                },
+            ),
+        },
+        coords={
+            "y": ("y", y, {"standard_name": "projection_y_coordinate", "units": "m", "axis": "Y"}),
+            "x": ("x", x, {"standard_name": "projection_x_coordinate", "units": "m", "axis": "X"}),
+        },
+    )
+    with pytest.raises(ValueError, match="ProjectedGrid"):
+        infer_source_grid(ds_proj)
+    with pytest.raises(ValueError, match="ProjectedGrid"):
+        parse_grid(ds_proj)
+
+
+def test_horizontal_interpolate_non_dimension_1d_cf_coords_on_yx() -> None:
+    lats = np.linspace(80.0, -80.0, 17, dtype=np.float64)
+    lons = np.arange(0.0, 360.0, 20.0, dtype=np.float64)
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    field = np.cos(np.deg2rad(lat2d)) * np.cos(np.deg2rad(lon2d))
+
+    # Case 1: non-dimension 1D CF coords alongside integer index coords y/x
+    da_with_idx = xr.DataArray(
+        field,
+        dims=("y", "x"),
+        coords={
+            "y": np.arange(lats.size),
+            "x": np.arange(lons.size),
+            "lat_geo": ("y", lats, {"standard_name": "latitude", "units": "degrees_north"}),
+            "lon_geo": ("x", lons, {"standard_name": "longitude", "units": "degrees_east"}),
+        },
+    )
+    # Case 2: non-dimension 1D CF coords without y/x index coords
+    da_no_idx = xr.DataArray(
+        field,
+        dims=("y", "x"),
+        coords={
+            "lat_geo": ("y", lats, {"standard_name": "latitude", "units": "degrees_north"}),
+            "lon_geo": ("x", lons, {"standard_name": "longitude", "units": "degrees_east"}),
+        },
+    )
+    # Reference on standard (latitude, longitude) dims
+    da_ref = xr.DataArray(
+        field,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": lons},
+    )
+
+    tgt = xr.Dataset(
+        coords={
+            "lat": np.linspace(60.0, -60.0, 13, dtype=np.float64),
+            "lon": np.arange(0.0, 360.0, 30.0, dtype=np.float64),
+        }
+    )
+    out_ref = horizontal_interpolate(da_ref, target_grid=tgt, method="bilinear")
+    out_with_idx = horizontal_interpolate(da_with_idx, target_grid=tgt, method="bilinear")
+    out_no_idx = horizontal_interpolate(da_no_idx, target_grid=tgt, method="bilinear")
+
+    np.testing.assert_allclose(out_with_idx.values, out_ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_no_idx.values, out_ref.values, rtol=1e-12, atol=1e-12)
+    _assert_cf_latlon_attrs(out_with_idx)
+    _assert_cf_latlon_attrs(out_no_idx)
 
 
 # ---------------------------------------------------------------------------

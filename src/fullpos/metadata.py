@@ -118,7 +118,15 @@ _NON_GEO_STANDARD_NAMES: frozenset[str] = frozenset(
 
 
 def _match_coord_role_in_mapping(mapping) -> tuple[list[tuple[str, object]], list[tuple[str, object]]]:
-    """Classify 1D/2D variables in ``mapping`` into prioritized latitude/longitude candidate lists."""
+    """Classify 1D/2D geographic variables in ``mapping`` into prioritized lat/lon candidates.
+
+    Projected/rotated axes (``projection_x_coordinate``, ``projection_y_coordinate``,
+    ``grid_latitude``, ``grid_longitude``, or ``axis="X"/"Y"`` with metric units) are
+    intentionally excluded so 2D auxiliary geographic ``latitude``/``longitude`` coordinates
+    take precedence. Auto-inferring a :class:`~fullpos.grids.ProjectedGrid` solely from CF
+    ``grid_mapping`` + 1D projected ``x``/``y`` axes is out of scope; pass an explicit
+    :class:`~fullpos.grids.ProjectedGrid` or attach 2D geographic coordinates.
+    """
     cf_lat: list[tuple[str, object]] = []
     cf_lon: list[tuple[str, object]] = []
     name_lat: list[tuple[str, object]] = []
@@ -201,12 +209,49 @@ def _locate_via_cf_accessor(obj) -> tuple[object, object] | None:
     return obj[lat_names[0]], obj[lon_names[0]]
 
 
+def _mapping_has_projected_cf_coords(mapping) -> bool:
+    for var in mapping.values():
+        attrs = getattr(var, "attrs", None) or {}
+        if "grid_mapping_name" in attrs:
+            return True
+        if getattr(var, "ndim", 0) not in (1, 2):
+            continue
+        std_name = str(attrs.get("standard_name", "")).strip().lower()
+        units = str(attrs.get("units", "")).strip().lower()
+        axis = str(attrs.get("axis", "")).strip().upper()
+        if std_name in _NON_GEO_STANDARD_NAMES or std_name.startswith("projection_"):
+            return True
+        if axis in {"X", "Y"} and units in _PROJECTED_AXIS_UNITS:
+            return True
+    return False
+
+
+def _has_projected_cf_coords(obj) -> bool:
+    attrs = getattr(obj, "attrs", None) or {}
+    if "grid_mapping" in attrs or "grid_mapping_name" in attrs:
+        return True
+    coords = getattr(obj, "coords", None)
+    if coords and _mapping_has_projected_cf_coords(coords):
+        return True
+    if is_dataset(obj):
+        for var in obj.data_vars.values():
+            v_attrs = getattr(var, "attrs", None) or {}
+            if "grid_mapping" in v_attrs or "grid_mapping_name" in v_attrs:
+                return True
+        if _mapping_has_projected_cf_coords(obj.data_vars):
+            return True
+    return False
+
+
 def _locate_horiz_coords(obj) -> tuple[object, object] | None:
     """Locate a unique ``(lat_coord, lon_coord)`` pair on an xarray DataArray or Dataset.
 
     Returns ``None`` when no horizontal coordinate arrays are present at all (allowing
     shape-only fallback for bare coordinate-less objects). Raises ``ValueError`` when
-    multiple ambiguous latitude/longitude coordinates exist or only one axis is found.
+    multiple ambiguous latitude/longitude coordinates exist, only one geographic axis is
+    found, or only projected CF ``x``/``y`` / ``grid_mapping`` coordinates exist without
+    2D geographic latitude/longitude coordinates (projected CF ``grid_mapping`` auto-parsing
+    into :class:`~fullpos.grids.ProjectedGrid` is an explicit scope boundary).
     """
     coords = getattr(obj, "coords", None)
     lat_cands: list[tuple[str, object]] = []
@@ -222,7 +267,19 @@ def _locate_horiz_coords(obj) -> tuple[object, object] | None:
             lon_cands = dv_lon
 
     if not lat_cands and not lon_cands:
-        return _locate_via_cf_accessor(obj)
+        cf_pair = _locate_via_cf_accessor(obj)
+        if cf_pair is not None:
+            return cf_pair
+        if _has_projected_cf_coords(obj):
+            raise ValueError(
+                "projected CF coordinates / grid_mapping without 2D geographic "
+                "latitude/longitude coordinates cannot be auto-inferred into a "
+                "ProjectedGrid; pass an explicit ProjectedGrid (e.g. lambert_grid, "
+                "mercator_grid, polar_stereographic_grid, rotated_latlon_grid, "
+                "laea_grid, albers_grid, or space_view_grid) or attach 2D geographic "
+                "latitude/longitude coordinates"
+            )
+        return None
 
     if len(lat_cands) > 1:
         names = [n for n, _ in lat_cands]
@@ -349,15 +406,19 @@ def infer_source_grid(
 ) -> str | GaussianGrid | HealpixGrid | RegularLatLonGrid | CurvilinearGrid | UnstructuredGrid:
     """Infer the source grid from xarray GRIB attributes, horizontal coordinates, or shape.
 
-    Precedence:
-    1. WMO GRIB2-style attributes via :func:`infer_grid_from_attrs` (failing loudly when
-       :func:`has_grid_metadata` is ``True`` so malformed GRIB metadata never falls back).
-    2. Horizontal coordinate arrays (CF ``standard_name``/``units``/``axis``, common names
+    Precedence (enforced strictly across both ``DataArray`` and ``Dataset``):
+    1. WMO GRIB2-style attributes on variables/attrs via :func:`infer_grid_from_attrs`
+       (failing loudly when :func:`has_grid_metadata` is ``True`` so malformed GRIB
+       metadata never falls back).
+    2. Geographic horizontal coordinate arrays on variables and Dataset (``coords`` and
+       ``data_vars``, via CF ``standard_name``/``units``/``axis``, common names
        ``latitude``/``lat``/``longitude``/``lon``, or optional ``cf_xarray`` fallback),
        classifying Gaussian ``F<n>``, regular/irregular lat-lon, curvilinear, and
-       unstructured grids.
+       unstructured grids. Projected CF ``grid_mapping`` + 1D ``x``/``y`` axes without
+       2D geographic coordinates are intentionally out of scope and raise ``ValueError``
+       rather than falling back to shape-only ``F<n>``.
     3. Shape-only ``F<n>`` fallback via :func:`infer_grid_name_from_shape` only when no
-       latitude/longitude coordinate values are present at all.
+       geographic horizontal coordinate arrays exist anywhere on the object.
     """
     if is_dataarray(obj):
         try:
@@ -379,32 +440,81 @@ def infer_source_grid(
             _verify_regular_ll_coords(obj, inferred)
         return inferred
     if is_dataset(obj):
-        first_grid = None
-        first_canon = None
+        # Pass 1: GRIB2 metadata on data_vars and Dataset attrs.
+        first_grib: str | GaussianGrid | HealpixGrid | RegularLatLonGrid | None = None
+        first_grib_canon = None
+        for data_array in obj.data_vars.values():
+            try:
+                var_grib = infer_grid_from_attrs(data_array.attrs)
+            except ValueError:
+                if has_grid_metadata(data_array.attrs):
+                    raise
+                continue
+            if isinstance(var_grib, RegularLatLonGrid):
+                _verify_regular_ll_coords(data_array, var_grib)
+            canon = parse_grid(var_grib) if isinstance(var_grib, str) else var_grib
+            if first_grib is None:
+                first_grib = var_grib
+                first_grib_canon = canon
+            elif canon != first_grib_canon:
+                raise ValueError(
+                    f"Dataset variables have conflicting source grids: "
+                    f"{first_grib_canon!r} vs {canon!r}"
+                )
+        if first_grib is not None:
+            return first_grib
+        if has_grid_metadata(obj.attrs):
+            return infer_grid_from_attrs(obj.attrs)
+
+        # Pass 2: Geographic coordinate inference on data_vars and Dataset (coords + data_vars).
+        first_coord: (
+            GaussianGrid | RegularLatLonGrid | CurvilinearGrid | UnstructuredGrid | None
+        ) = None
         last_exc: ValueError | None = None
         for data_array in obj.data_vars.values():
             try:
-                var_grid = infer_source_grid(data_array)
+                var_coord = _infer_grid_from_coords(data_array)
             except ValueError as exc:
-                if has_grid_metadata(data_array.attrs):
-                    raise
                 last_exc = exc
                 continue
-            canon = parse_grid(var_grid) if isinstance(var_grid, str) else var_grid
-            if first_grid is None:
-                first_grid = var_grid
-                first_canon = canon
-            elif canon != first_canon:
+            if var_coord is None:
+                continue
+            if first_coord is None:
+                first_coord = var_coord
+            elif var_coord != first_coord:
                 raise ValueError(
-                    f"Dataset variables have conflicting source grids: {first_canon!r} vs {canon!r}"
+                    f"Dataset variables have conflicting source grids: "
+                    f"{first_coord!r} vs {var_coord!r}"
                 )
-        if first_grid is not None:
-            return first_grid
-        if has_grid_metadata(obj.attrs):
-            return infer_grid_from_attrs(obj.attrs)
-        coord_grid = _infer_grid_from_coords(obj)
-        if coord_grid is not None:
-            return coord_grid
+        if first_coord is not None:
+            return first_coord
+        ds_coord = _infer_grid_from_coords(obj)
+        if ds_coord is not None:
+            return ds_coord
+
+        # Pass 3: Shape-only F<n> fallback only when no geographic coords exist anywhere.
+        first_shape: str | None = None
+        first_shape_canon = None
+        for data_array in obj.data_vars.values():
+            try:
+                var_shape = infer_grid_name_from_shape(
+                    {str(k): int(v) for k, v in data_array.sizes.items()},
+                    tuple(str(d) for d in data_array.dims),
+                )
+            except ValueError as exc:
+                last_exc = exc
+                continue
+            canon = parse_grid(var_shape)
+            if first_shape is None:
+                first_shape = var_shape
+                first_shape_canon = canon
+            elif canon != first_shape_canon:
+                raise ValueError(
+                    f"Dataset variables have conflicting source grids: "
+                    f"{first_shape_canon!r} vs {canon!r}"
+                )
+        if first_shape is not None:
+            return first_shape
         if last_exc is not None:
             raise last_exc
         raise ValueError(

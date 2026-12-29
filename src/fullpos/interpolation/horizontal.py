@@ -1984,7 +1984,9 @@ def _resolve_labeled_source(
     source_pl,
 ) -> dict:
     pl = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=obj.attrs)
-    dims = _find_labeled_source_dims(obj, source_grid=source_grid, source_pl=source_pl, resolved_pl=pl)
+    dims, lat_coord, lon_coord = _find_labeled_source_dims_and_coords(
+        obj, source_grid=source_grid, source_pl=source_pl, resolved_pl=pl
+    )
     if len(dims) == 1:
         assert pl is not None
         return {
@@ -2001,7 +2003,9 @@ def _resolve_labeled_source(
             else parse_grid(source_grid)
         )
     lat_dim, lon_dim = dims
-    if lat_dim in obj.coords:
+    if lat_coord is not None:
+        lats = lat_coord.values
+    elif lat_dim in obj.coords:
         lats = obj[lat_dim].values
     elif "latitude" in obj.coords:
         lats = obj["latitude"].values
@@ -2014,7 +2018,9 @@ def _resolve_labeled_source(
     else:
         lats = obj[lat_dim].values
 
-    if lon_dim in obj.coords:
+    if lon_coord is not None:
+        lons = lon_coord.values
+    elif lon_dim in obj.coords:
         lons = obj[lon_dim].values
     elif "longitude" in obj.coords:
         lons = obj["longitude"].values
@@ -2034,13 +2040,13 @@ def _resolve_labeled_source(
     }
 
 
-def _find_labeled_source_dims(
+def _find_labeled_source_dims_and_coords(
     obj: xr.DataArray,
     *,
     source_grid: GridLike | None,
     source_pl,
     resolved_pl: np.ndarray | None = None,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], Any, Any]:
     pl = (
         resolved_pl
         if resolved_pl is not None
@@ -2049,18 +2055,15 @@ def _find_labeled_source_dims(
     if pl is not None:
         packed_size = int(pl.sum())
         if "values" in obj.dims and obj.sizes["values"] == packed_size:
-            return ("values",)
+            return ("values",), None, None
         matches = [str(dim) for dim in obj.dims if obj.sizes[dim] == packed_size]
         if len(matches) == 1:
-            return (matches[0],)
+            return (matches[0],), None, None
         raise ValueError(
             "xarray packed reduced interpolation requires one dimension "
             f"with size {packed_size}"
         )
-    if "latitude" in obj.dims and "longitude" in obj.dims:
-        return ("latitude", "longitude")
-    if "lat" in obj.dims and "lon" in obj.dims:
-        return ("lat", "lon")
+
     from ..metadata import _locate_horiz_coords
 
     try:
@@ -2073,8 +2076,26 @@ def _find_labeled_source_dims(
             lat_d = str(getattr(lat_c, "dims", ("",))[0])
             lon_d = str(getattr(lon_c, "dims", ("",))[0])
             if lat_d != lon_d and lat_d in obj.dims and lon_d in obj.dims:
-                return (lat_d, lon_d)
+                return (lat_d, lon_d), lat_c, lon_c
+
+    if "latitude" in obj.dims and "longitude" in obj.dims:
+        return ("latitude", "longitude"), None, None
+    if "lat" in obj.dims and "lon" in obj.dims:
+        return ("lat", "lon"), None, None
     raise ValueError("xarray horizontal interpolation requires latitude/longitude or packed values")
+
+
+def _find_labeled_source_dims(
+    obj: xr.DataArray,
+    *,
+    source_grid: GridLike | None,
+    source_pl,
+    resolved_pl: np.ndarray | None = None,
+) -> tuple[str, ...]:
+    dims, _, _ = _find_labeled_source_dims_and_coords(
+        obj, source_grid=source_grid, source_pl=source_pl, resolved_pl=resolved_pl
+    )
+    return dims
 
 
 def _resolve_source_pl(
