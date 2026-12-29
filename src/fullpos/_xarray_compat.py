@@ -6,7 +6,11 @@ code paths by inspecting ``sys.modules.get("xarray")`` first.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from importlib.abc import Loader, MetaPathFinder
+from importlib.machinery import ModuleSpec
 import sys
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -21,6 +25,99 @@ _CACHED_XR_DA: Any = None
 _CACHED_XR_DS: Any = None
 _CACHED_XR_PAIR: tuple[Any, Any] | None = None
 _SUPPRESS_AUTO_REGISTER: bool = False
+_ACTIVE_ACCESSOR_HOOK: _AccessorImportHook | None = None
+
+
+class _PostExecLoader(Loader):
+    """Thin loader proxy that invokes a callback after ``exec_module`` succeeds."""
+
+    def __init__(self, loader: Any, callback: Callable[[], None]) -> None:
+        self._loader = loader
+        self._callback = callback
+
+    def create_module(self, spec: ModuleSpec) -> ModuleType | None:
+        create_module = getattr(self._loader, "create_module", None)
+        if callable(create_module):
+            result: ModuleType | None = create_module(spec)
+            return result
+        return None
+
+    def exec_module(self, module: ModuleType) -> None:
+        spec = getattr(module, "__spec__", None)
+        try:
+            self._loader.exec_module(module)
+        finally:
+            if spec is not None and getattr(spec, "loader", None) is self:
+                spec.loader = self._loader
+            if getattr(module, "__loader__", None) is self:
+                module.__loader__ = self._loader
+        self._callback()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loader, name)
+
+
+class _AccessorImportHook(MetaPathFinder):
+    """One-shot meta-path finder that auto-registers ``.fp`` when ``xarray`` loads."""
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        if fullname != "xarray" or path is not None:
+            return None
+        _remove_accessor_hook()
+        spec: ModuleSpec | None = None
+        for finder in list(sys.meta_path):
+            finder_find_spec = getattr(finder, "find_spec", None)
+            if finder_find_spec is None:
+                continue
+            spec = finder_find_spec(fullname, path, target)
+            if spec is not None:
+                break
+        if spec is not None and spec.loader is not None:
+            if callable(getattr(spec.loader, "exec_module", None)):
+                spec.loader = _PostExecLoader(spec.loader, _try_auto_register_accessor)
+        return spec
+
+
+def _remove_accessor_hook() -> None:
+    """Remove any pending auto-registration meta-path hook."""
+    global _ACTIVE_ACCESSOR_HOOK
+    hook = _ACTIVE_ACCESSOR_HOOK
+    _ACTIVE_ACCESSOR_HOOK = None
+    if hook is not None:
+        try:
+            sys.meta_path.remove(hook)
+        except ValueError:
+            pass
+    sys.meta_path[:] = [f for f in sys.meta_path if not isinstance(f, _AccessorImportHook)]
+
+
+def _try_auto_register_accessor() -> None:
+    """Best-effort auto-registration of ``.fp`` without crashing on missing or colliding targets."""
+    try:
+        register_xarray_accessor()
+    except (ImportError, ValueError):
+        pass
+
+
+def _install_accessor_hook() -> None:
+    """Register ``.fp`` immediately if ``xarray`` is loaded, else install a one-shot hook."""
+    global _ACTIVE_ACCESSOR_HOOK
+    xr_mod = sys.modules.get("xarray")
+    if xr_mod is not None:
+        _remove_accessor_hook()
+        if hasattr(xr_mod, "DataArray") and hasattr(xr_mod, "Dataset"):
+            _try_auto_register_accessor()
+        return
+    if _ACTIVE_ACCESSOR_HOOK is not None and _ACTIVE_ACCESSOR_HOOK in sys.meta_path:
+        return
+    hook = _AccessorImportHook()
+    _ACTIVE_ACCESSOR_HOOK = hook
+    sys.meta_path.insert(0, hook)
 
 
 def is_dask_array(obj: Any) -> bool:
@@ -120,6 +217,8 @@ def register_xarray_accessor(name: str = "fp", *, force: bool = False) -> None:
     """
     if not isinstance(name, str) or not name or not name.isidentifier():
         raise ValueError(f"accessor name must be a valid Python identifier, got {name!r}")
+
+    _remove_accessor_hook()
 
     import warnings
 
