@@ -232,7 +232,25 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 
 ## 6. Build & Test Hygiene
 
+- **Primary local verification entry point**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py` (add `--plan-only` to inspect the diff-aware plan without executing, or `--base-ref origin/main` to compare against a specific ref). It mirrors CI Python lint/type/guardrail/CPD checks and Rust fmt/doc/Clippy/test gates for changed files.
 - **Pure-Python / Docs checks**: Always invoke Python with `PYTHONDONTWRITEBYTECODE=1 python3 -B ...` to avoid writing `__pycache__` / `.pyc` files.
+- **Python static lint (`ruff`)**: `ruff check --no-cache src/fullpos tests tools docs/conf.py`
+- **Static typing (`mypy`, Python 3.10 & 3.12)**:
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos tools`
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos tools`
+- **CI guardrails & copy-paste duplication (CPD <= 0.3%)**:
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --base-ref origin/main`
+  - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.3`
+- **Rust formatting & documentation**:
+  - `cargo fmt --all -- --check`
+  - `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --exclude fullpos-py --all-features --no-deps`
+- **Rust Clippy (Tier 1 & Tier 2)**:
+  - Tier 1 (`--all-targets --all-features`): `cargo clippy --workspace --all-targets --all-features --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented`
+  - Tier 2 (`--all-features`): `cargo clippy --workspace --lib --bins --all-features --profile fast-test -- -A clippy::all -D warnings -D clippy::correctness -D clippy::suspicious -D clippy::perf -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented`
+  - Tier 2 (`--no-default-features`): `cargo clippy --workspace --lib --bins --no-default-features --profile fast-test -- -A clippy::all -D warnings -D clippy::correctness -D clippy::suspicious -D clippy::perf -D clippy::disallowed_methods -D clippy::panic -D clippy::panic_in_result_fn -D clippy::unwrap_used -D clippy::expect_used -D clippy::checked_conversions -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented`
+- **Workflow & dependency security audits**:
+  - GitHub Actions workflow lint: `actionlint`
+  - RustSec advisory & policy checks (`.github/workflows/security.yml`): `cargo audit` and `cargo deny check advisories licenses bans sources`
 - **Test command**: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest --noconftest -p no:cacheprovider -q tests/`
 - **Rust workspace tests**: `RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py`
 - **Public repo hygiene**: Never commit personal paths, local machine hostnames, internal study identifiers, or `.pyc` bytecode artifacts.
