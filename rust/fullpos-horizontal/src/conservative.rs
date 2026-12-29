@@ -2216,6 +2216,126 @@ fn split_csr_values_mut<'a>(
     out
 }
 
+const SINKHORN_COL_CHUNK: usize = 4096;
+
+#[inline]
+fn sinkhorn_col_scales(col_buf: &mut [f64], a_src: AreaSpec<'_>, use_par: bool) {
+    if use_par {
+        col_buf
+            .par_chunks_mut(SINKHORN_COL_CHUNK)
+            .enumerate()
+            .for_each(|(ci, dst_chunk)| {
+                let c0 = ci * SINKHORN_COL_CHUNK;
+                for (off, slot) in dst_chunk.iter_mut().enumerate() {
+                    let cs = *slot;
+                    *slot = if cs > 0.0 {
+                        a_src.get(c0 + off) / cs
+                    } else {
+                        1.0
+                    };
+                }
+            });
+    } else {
+        for (c, slot) in col_buf.iter_mut().enumerate() {
+            let cs = *slot;
+            *slot = if cs > 0.0 { a_src.get(c) / cs } else { 1.0 };
+        }
+    }
+}
+
+fn sinkhorn_par_col_sums(
+    part_col_sums: &mut [Vec<f64>],
+    part_slices: &[&mut [f64]],
+    ranges: &[(usize, usize)],
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    zero_first: bool,
+) {
+    part_col_sums
+        .par_iter_mut()
+        .zip(part_slices.par_iter())
+        .zip(ranges.par_iter())
+        .for_each(|((local_sums, part_ws), &(r0, r1))| {
+            if zero_first {
+                local_sums.fill(0.0);
+            }
+            let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+            for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
+                local_sums[c as usize] += w;
+            }
+        });
+}
+
+fn sinkhorn_reduce_cols(
+    col_buf: &mut [f64],
+    part_col_sums: &[Vec<f64>],
+    a_src: Option<AreaSpec<'_>>,
+) {
+    col_buf
+        .par_chunks_mut(SINKHORN_COL_CHUNK)
+        .enumerate()
+        .for_each(|(ci, dst_chunk)| {
+            let c0 = ci * SINKHORN_COL_CHUNK;
+            let len = dst_chunk.len();
+            dst_chunk.copy_from_slice(&part_col_sums[0][c0..c0 + len]);
+            for local in &part_col_sums[1..] {
+                let src_chunk = &local[c0..c0 + len];
+                for (dst, &v) in dst_chunk.iter_mut().zip(src_chunk.iter()) {
+                    *dst += v;
+                }
+            }
+            if let Some(a_src) = a_src {
+                for (off, slot) in dst_chunk.iter_mut().enumerate() {
+                    let cs = *slot;
+                    *slot = if cs > 0.0 {
+                        a_src.get(c0 + off) / cs
+                    } else {
+                        1.0
+                    };
+                }
+            }
+        });
+}
+
+#[inline]
+fn sinkhorn_row_scale_range(
+    r0: usize,
+    r1: usize,
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    part_ws: &mut [f64],
+    col_scale: &[f64],
+    a_tgt: AreaSpec<'_>,
+) -> f64 {
+    let nnz0 = row_ptr[r0];
+    let part_cols = &col_idx[nnz0..row_ptr[r1]];
+    let mut local_max_rel_err = 0.0_f64;
+    for t in r0..r1 {
+        let start = row_ptr[t] - nnz0;
+        let end = row_ptr[t + 1] - nnz0;
+        let row_cols = &part_cols[start..end];
+        let row_ws = &mut part_ws[start..end];
+        let mut rs = 0.0_f64;
+        for (&c, w) in row_cols.iter().zip(row_ws.iter_mut()) {
+            let scaled = *w * col_scale[c as usize];
+            *w = scaled;
+            rs += scaled;
+        }
+        if rs > 0.0 {
+            let target = a_tgt.get(t);
+            let err = (rs - target).abs() / target.max(1.0e-30);
+            if err > local_max_rel_err {
+                local_max_rel_err = err;
+            }
+            let scale = target / rs;
+            for w in row_ws.iter_mut() {
+                *w *= scale;
+            }
+        }
+    }
+    local_max_rel_err
+}
+
 /// Apply Sinkhorn–Knopp marginal balancing on a sparse CSR overlap matrix `W[t, s] >= 0`
 /// for global sphere-to-sphere mappings (`sum(A_src) == sum(A_tgt) == 4π`), then normalize each
 /// row `t` by `sum_s W[t, s]` so BOTH:
@@ -2232,7 +2352,6 @@ pub(crate) fn finalize_csr_weights(
     a_tgt: AreaSpec<'_>,
     both_global: bool,
 ) {
-    const SINKHORN_COL_CHUNK: usize = 4096;
     let use_par = should_parallelize(raw_areas.len());
 
     if both_global && n_src > 0 && n_tgt > 0 {
@@ -2241,271 +2360,89 @@ pub(crate) fn finalize_csr_weights(
             let max_iters = runtime_config::conservative_max_iters();
             let mut col_buf = vec![0.0_f64; n_src];
 
-            if use_par {
+            let (ranges, mut part_slices, mut part_col_sums) = if use_par {
                 let n_threads = fullpos_core::active_rayon_threads().max(1);
                 let col_buf_bytes = n_src.saturating_mul(core::mem::size_of::<f64>()).max(1);
                 let max_col_parts = (csr_slab_budget_bytes() / col_buf_bytes).min(n_threads);
-
-                if max_col_parts >= 2 {
-                    let ranges = partition_csr_row_ranges(row_ptr, n_tgt, max_col_parts);
-                    let mut part_slices = split_csr_values_mut(row_ptr, &ranges, raw_areas);
-                    let mut part_col_sums: Vec<Vec<f64>> = vec![vec![0.0_f64; n_src]; ranges.len()];
-
-                    // Initial column sum scatter + deterministic 0..P reduction.
-                    part_col_sums
-                        .par_iter_mut()
-                        .zip(part_slices.par_iter())
-                        .zip(ranges.par_iter())
-                        .for_each(|((local_sums, part_ws), &(r0, r1))| {
-                            let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
-                            for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
-                                local_sums[c as usize] += w;
-                            }
-                        });
-                    col_buf
-                        .par_chunks_mut(SINKHORN_COL_CHUNK)
-                        .enumerate()
-                        .for_each(|(ci, dst_chunk)| {
-                            let c0 = ci * SINKHORN_COL_CHUNK;
-                            let len = dst_chunk.len();
-                            dst_chunk.copy_from_slice(&part_col_sums[0][c0..c0 + len]);
-                            for local in &part_col_sums[1..] {
-                                let src_chunk = &local[c0..c0 + len];
-                                for (dst, &v) in dst_chunk.iter_mut().zip(src_chunk.iter()) {
-                                    *dst += v;
-                                }
-                            }
-                        });
-
-                    if col_buf.iter().all(|&v| v > 0.0) {
-                        let mut prev_max_rel_err = f64::INFINITY;
-                        for iter in 0..max_iters {
-                            if iter == 0 {
-                                col_buf
-                                    .par_chunks_mut(SINKHORN_COL_CHUNK)
-                                    .enumerate()
-                                    .for_each(|(ci, dst_chunk)| {
-                                        let c0 = ci * SINKHORN_COL_CHUNK;
-                                        for (off, slot) in dst_chunk.iter_mut().enumerate() {
-                                            let cs = *slot;
-                                            *slot = if cs > 0.0 {
-                                                a_src.get(c0 + off) / cs
-                                            } else {
-                                                1.0
-                                            };
-                                        }
-                                    });
-                            } else {
-                                part_col_sums
-                                    .par_iter_mut()
-                                    .zip(part_slices.par_iter())
-                                    .zip(ranges.par_iter())
-                                    .for_each(|((local_sums, part_ws), &(r0, r1))| {
-                                        local_sums.fill(0.0);
-                                        let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
-                                        for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
-                                            local_sums[c as usize] += w;
-                                        }
-                                    });
-                                col_buf
-                                    .par_chunks_mut(SINKHORN_COL_CHUNK)
-                                    .enumerate()
-                                    .for_each(|(ci, dst_chunk)| {
-                                        let c0 = ci * SINKHORN_COL_CHUNK;
-                                        let len = dst_chunk.len();
-                                        dst_chunk.copy_from_slice(&part_col_sums[0][c0..c0 + len]);
-                                        for local in &part_col_sums[1..] {
-                                            let src_chunk = &local[c0..c0 + len];
-                                            for (dst, &v) in
-                                                dst_chunk.iter_mut().zip(src_chunk.iter())
-                                            {
-                                                *dst += v;
-                                            }
-                                        }
-                                        for (off, slot) in dst_chunk.iter_mut().enumerate() {
-                                            let cs = *slot;
-                                            *slot = if cs > 0.0 {
-                                                a_src.get(c0 + off) / cs
-                                            } else {
-                                                1.0
-                                            };
-                                        }
-                                    });
-                            }
-
-                            // Fused column-scale multiply + target-row sum, rel-err check, and row-scale pass.
-                            let max_rel_err = part_slices
-                                .par_iter_mut()
-                                .zip(ranges.par_iter())
-                                .map(|(part_ws, &(r0, r1))| {
-                                    let nnz0 = row_ptr[r0];
-                                    let part_cols = &col_idx[nnz0..row_ptr[r1]];
-                                    let mut local_max_rel_err = 0.0_f64;
-                                    for t in r0..r1 {
-                                        let start = row_ptr[t] - nnz0;
-                                        let end = row_ptr[t + 1] - nnz0;
-                                        let row_cols = &part_cols[start..end];
-                                        let row_ws = &mut part_ws[start..end];
-                                        let mut rs = 0.0_f64;
-                                        for (&c, w) in row_cols.iter().zip(row_ws.iter_mut()) {
-                                            let scaled = *w * col_buf[c as usize];
-                                            *w = scaled;
-                                            rs += scaled;
-                                        }
-                                        if rs > 0.0 {
-                                            let target = a_tgt.get(t);
-                                            let err = (rs - target).abs() / target.max(1.0e-30);
-                                            if err > local_max_rel_err {
-                                                local_max_rel_err = err;
-                                            }
-                                            let scale = target / rs;
-                                            for w in row_ws.iter_mut() {
-                                                *w *= scale;
-                                            }
-                                        }
-                                    }
-                                    local_max_rel_err
-                                })
-                                .reduce(|| 0.0_f64, f64::max);
-
-                            if max_rel_err < 1.0e-15
-                                || (iter >= 8
-                                    && max_rel_err < 1.0e-12
-                                    && (prev_max_rel_err - max_rel_err).abs() <= 1.0e-15)
-                            {
-                                break;
-                            }
-                            prev_max_rel_err = max_rel_err;
-                        }
-                    }
+                let n_parts = if max_col_parts >= 2 {
+                    max_col_parts
                 } else {
-                    // Memory budget permits only a single column-sum buffer: accumulate
-                    // column sums sequentially while keeping scaling and row passes parallel.
-                    for (&c, &w) in col_idx.iter().zip(raw_areas.iter()) {
+                    n_threads
+                };
+                let ranges = partition_csr_row_ranges(row_ptr, n_tgt, n_parts);
+                let part_slices = split_csr_values_mut(row_ptr, &ranges, raw_areas);
+                let part_col_sums = if max_col_parts >= 2 {
+                    Some(vec![vec![0.0_f64; n_src]; ranges.len()])
+                } else {
+                    None
+                };
+                (ranges, part_slices, part_col_sums)
+            } else {
+                (vec![(0, n_tgt)], vec![&mut *raw_areas], None)
+            };
+
+            if let Some(sums) = part_col_sums.as_mut() {
+                sinkhorn_par_col_sums(sums, &part_slices, &ranges, row_ptr, col_idx, false);
+                sinkhorn_reduce_cols(&mut col_buf, sums, None);
+            } else {
+                for (part_ws, &(r0, r1)) in part_slices.iter().zip(ranges.iter()) {
+                    let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+                    for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
                         col_buf[c as usize] += w;
                     }
-                    if col_buf.iter().all(|&v| v > 0.0) {
-                        let ranges = partition_csr_row_ranges(row_ptr, n_tgt, n_threads);
-                        let mut prev_max_rel_err = f64::INFINITY;
-                        for iter in 0..max_iters {
-                            if iter > 0 {
-                                col_buf.fill(0.0);
-                                for (&c, &w) in col_idx.iter().zip(raw_areas.iter()) {
-                                    col_buf[c as usize] += w;
-                                }
-                            }
-                            col_buf
-                                .par_chunks_mut(SINKHORN_COL_CHUNK)
-                                .enumerate()
-                                .for_each(|(ci, dst_chunk)| {
-                                    let c0 = ci * SINKHORN_COL_CHUNK;
-                                    for (off, slot) in dst_chunk.iter_mut().enumerate() {
-                                        let cs = *slot;
-                                        *slot = if cs > 0.0 {
-                                            a_src.get(c0 + off) / cs
-                                        } else {
-                                            1.0
-                                        };
-                                    }
-                                });
-                            let mut part_slices = split_csr_values_mut(row_ptr, &ranges, raw_areas);
-                            let max_rel_err = part_slices
-                                .par_iter_mut()
-                                .zip(ranges.par_iter())
-                                .map(|(part_ws, &(r0, r1))| {
-                                    let nnz0 = row_ptr[r0];
-                                    let part_cols = &col_idx[nnz0..row_ptr[r1]];
-                                    let mut local_max_rel_err = 0.0_f64;
-                                    for t in r0..r1 {
-                                        let start = row_ptr[t] - nnz0;
-                                        let end = row_ptr[t + 1] - nnz0;
-                                        let row_cols = &part_cols[start..end];
-                                        let row_ws = &mut part_ws[start..end];
-                                        let mut rs = 0.0_f64;
-                                        for (&c, w) in row_cols.iter().zip(row_ws.iter_mut()) {
-                                            let scaled = *w * col_buf[c as usize];
-                                            *w = scaled;
-                                            rs += scaled;
-                                        }
-                                        if rs > 0.0 {
-                                            let target = a_tgt.get(t);
-                                            let err = (rs - target).abs() / target.max(1.0e-30);
-                                            if err > local_max_rel_err {
-                                                local_max_rel_err = err;
-                                            }
-                                            let scale = target / rs;
-                                            for w in row_ws.iter_mut() {
-                                                *w *= scale;
-                                            }
-                                        }
-                                    }
-                                    local_max_rel_err
-                                })
-                                .reduce(|| 0.0_f64, f64::max);
+                }
+            }
 
-                            if max_rel_err < 1.0e-15
-                                || (iter >= 8
-                                    && max_rel_err < 1.0e-12
-                                    && (prev_max_rel_err - max_rel_err).abs() <= 1.0e-15)
-                            {
-                                break;
-                            }
-                            prev_max_rel_err = max_rel_err;
-                        }
-                    }
-                }
-            } else {
-                for (&c, &w) in col_idx.iter().zip(raw_areas.iter()) {
-                    col_buf[c as usize] += w;
-                }
-                if col_buf.iter().all(|&v| v > 0.0) {
-                    let mut prev_max_rel_err = f64::INFINITY;
-                    for iter in 0..max_iters {
-                        if iter > 0 {
-                            col_buf.fill(0.0);
-                            for (&c, &w) in col_idx.iter().zip(raw_areas.iter()) {
+            if col_buf.iter().all(|&v| v > 0.0) {
+                let mut prev_max_rel_err = f64::INFINITY;
+                for iter in 0..max_iters {
+                    if iter == 0 {
+                        sinkhorn_col_scales(&mut col_buf, a_src, use_par);
+                    } else if let Some(sums) = part_col_sums.as_mut() {
+                        sinkhorn_par_col_sums(sums, &part_slices, &ranges, row_ptr, col_idx, true);
+                        sinkhorn_reduce_cols(&mut col_buf, sums, Some(a_src));
+                    } else {
+                        col_buf.fill(0.0);
+                        for (part_ws, &(r0, r1)) in part_slices.iter().zip(ranges.iter()) {
+                            let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+                            for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
                                 col_buf[c as usize] += w;
                             }
                         }
-                        for (c, slot) in col_buf.iter_mut().enumerate() {
-                            let cs = *slot;
-                            *slot = if cs > 0.0 { a_src.get(c) / cs } else { 1.0 };
-                        }
-
-                        // Fused column-scale multiply + target-row sum, rel-err check, and row-scale pass.
-                        let mut max_rel_err = 0.0_f64;
-                        for t in 0..n_tgt {
-                            let start = row_ptr[t];
-                            let end = row_ptr[t + 1];
-                            let row_cols = &col_idx[start..end];
-                            let row_ws = &mut raw_areas[start..end];
-                            let mut rs = 0.0_f64;
-                            for (&c, w) in row_cols.iter().zip(row_ws.iter_mut()) {
-                                let scaled = *w * col_buf[c as usize];
-                                *w = scaled;
-                                rs += scaled;
-                            }
-                            if rs > 0.0 {
-                                let target = a_tgt.get(t);
-                                let err = (rs - target).abs() / target.max(1.0e-30);
-                                if err > max_rel_err {
-                                    max_rel_err = err;
-                                }
-                                let scale = target / rs;
-                                for w in row_ws.iter_mut() {
-                                    *w *= scale;
-                                }
-                            }
-                        }
-                        if max_rel_err < 1.0e-15
-                            || (iter >= 8
-                                && max_rel_err < 1.0e-12
-                                && (prev_max_rel_err - max_rel_err).abs() <= 1.0e-15)
-                        {
-                            break;
-                        }
-                        prev_max_rel_err = max_rel_err;
+                        sinkhorn_col_scales(&mut col_buf, a_src, use_par);
                     }
+
+                    // Fused column-scale multiply + target-row sum, rel-err check, and row-scale pass.
+                    let max_rel_err = if use_par {
+                        part_slices
+                            .par_iter_mut()
+                            .zip(ranges.par_iter())
+                            .map(|(part_ws, &(r0, r1))| {
+                                sinkhorn_row_scale_range(
+                                    r0, r1, row_ptr, col_idx, part_ws, &col_buf, a_tgt,
+                                )
+                            })
+                            .reduce(|| 0.0_f64, f64::max)
+                    } else {
+                        sinkhorn_row_scale_range(
+                            0,
+                            n_tgt,
+                            row_ptr,
+                            col_idx,
+                            part_slices[0],
+                            &col_buf,
+                            a_tgt,
+                        )
+                    };
+
+                    if max_rel_err < 1.0e-15
+                        || (iter >= 8
+                            && max_rel_err < 1.0e-12
+                            && (prev_max_rel_err - max_rel_err).abs() <= 1.0e-15)
+                    {
+                        break;
+                    }
+                    prev_max_rel_err = max_rel_err;
                 }
             }
         }
