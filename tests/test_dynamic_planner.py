@@ -1487,6 +1487,7 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
         )
     )
     real_fstat = os.fstat
+    real_lstat_uid = os.lstat
 
     def _wrong_uid_fstat(fd_arg: int) -> os.stat_result:
         st_res = real_fstat(fd_arg)
@@ -1494,10 +1495,18 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
             return fake_st
         return st_res
 
+    def _wrong_uid_lstat(path_arg, *args, **kwargs) -> os.stat_result:
+        st_res = real_lstat_uid(path_arg, *args, **kwargs)
+        if (st_res.st_dev, st_res.st_ino) == target_ino:
+            return fake_st
+        return st_res
+
     monkeypatch.setattr(zarr_io.os, "fstat", _wrong_uid_fstat)
+    monkeypatch.setattr(zarr_io.os, "lstat", _wrong_uid_lstat)
     with pytest.raises(PermissionError, match="owned by UID"):
         CooperativeHostLease(reserved_bytes=1024, ledger_dir=other_uid_dir)
     with pytest.warns(UserWarning, match="owned by UID"):
         assert read_cooperative_ledger(other_uid_dir).active_leases == 0
     monkeypatch.setattr(zarr_io.os, "fstat", real_fstat)
+    monkeypatch.setattr(zarr_io.os, "lstat", real_lstat_uid)
 

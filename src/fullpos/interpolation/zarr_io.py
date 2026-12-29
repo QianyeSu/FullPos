@@ -683,7 +683,7 @@ def _supports_posix_dir_fd() -> bool:
         and hasattr(os, "O_DIRECTORY")
         and os.open in os.supports_dir_fd
         and os.unlink in os.supports_dir_fd
-        and os.lstat in os.supports_dir_fd
+        and (os.lstat in os.supports_dir_fd or os.stat in os.supports_dir_fd)
         and os.listdir in os.supports_fd
     )
 
