@@ -21,7 +21,14 @@ from ..grids import GaussianGrid, parse_grid
 from ..metadata import append_history, infer_source_grid
 from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
 from ..spectral import spectral_synthesis, spectral_vordiv
-from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
+from ._common import (
+    align_nd_da_canonical,
+    align_surface_da_canonical,
+    extract_non_vertical_horiz_dims,
+    normalize_pressure_input,
+    normalize_surface_pressure_to_pa,
+    pressure_to_pa_obj,
+)
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._shape_utils import dim_sizes_equal, shape_has_unknown
 from ._stream_dispatch import is_streaming_dataarray, resolve_leading_chunks_arg
@@ -146,21 +153,26 @@ def _find_horiz_dims_da(
     da: xr.DataArray,
     vdim: str,
     horiz_shape: tuple[int, ...],
+    *,
+    grid: Any = None,
 ) -> tuple[str, ...]:
+    try:
+        hdims, _ = extract_non_vertical_horiz_dims(
+            da,
+            vdim=vdim,
+            expected_shape=horiz_shape,
+            grid=grid,
+            allow_flat_npoints=True,
+        )
+        return hdims
+    except ValueError:
+        pass
     hndim = len(horiz_shape)
-    npoints = _prod(horiz_shape)
     non_v = [str(d) for d in da.dims if str(d) != vdim]
-    if len(non_v) >= hndim and tuple(da.sizes[d] for d in non_v[-hndim:]) == horiz_shape:
-        return tuple(non_v[-hndim:])
-    if non_v and da.sizes[non_v[-1]] == npoints:
-        return (non_v[-1],)
     for start in range(0, len(non_v) - hndim + 1):
         cand = tuple(non_v[start : start + hndim])
         if tuple(da.sizes[d] for d in cand) == horiz_shape:
             return cand
-    for d in non_v:
-        if da.sizes[d] == npoints:
-            return (d,)
     raise ValueError(
         f"DataArray dims {da.dims} shape {da.shape} do not match grid horizontal shape {horiz_shape}"
     )
@@ -217,7 +229,7 @@ def _compute_divergence_from_uv_da(
     xr_mod,
 ) -> xr.DataArray:
     horiz_shape = _grid_horiz_shape(grid_obj)
-    hdims = _find_horiz_dims_da(u_da, vdim, horiz_shape)
+    hdims = _find_horiz_dims_da(u_da, vdim, horiz_shape, grid=grid_obj)
     if isinstance(grid_obj, GaussianGrid):
         lead_dims = tuple(str(d) for d in u_da.dims if str(d) not in hdims)
         ordered_dims = (*lead_dims, *hdims)
@@ -454,7 +466,11 @@ def _flatten_surface_dlnps_dt(
 ) -> np.ndarray | None:
     if val is None:
         return None
-    raw = np.asarray(val, dtype=np.float64)
+    if is_dataarray(val):
+        val = align_surface_da_canonical(val, other_shape)
+        raw = np.asarray(val.values, dtype=np.float64)
+    else:
+        raw = np.asarray(val, dtype=np.float64)
     if raw.ndim == 0:
         return np.full((ncol,), float(raw), dtype=np.float64)
     prep = _prepare_surface_field(raw, other_shape, ncol, "dlnps_dt")
@@ -687,7 +703,7 @@ def _vertical_velocity_impl(
             coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None
         )
         if can_stream and need_stream_grid and grid_obj is not None and lead_chunks is not None:
-            hdims = set(_find_horiz_dims_da(ref_da, vdim, _grid_horiz_shape(grid_obj)))
+            hdims = set(_find_horiz_dims_da(ref_da, vdim, _grid_horiz_shape(grid_obj), grid=grid_obj))
             lead_chunks = {k: v for k, v in lead_chunks.items() if k not in hdims} or None
         if not can_stream and lead_chunks is None and chunks is not None:
             lead_chunks = resolve_leading_chunks_arg(chunks, ref_da.dims, vdim=vdim, label="input")
@@ -720,7 +736,8 @@ def _vertical_velocity_impl(
                 coords=ps_da.coords,
             )
             horiz_shape = _grid_horiz_shape(grid_obj)
-            ps_haxes = _find_horiz_axes(lnps_da.shape, lnps_da.ndim, horiz_shape)
+            ps_hdims = _find_horiz_dims_da(lnps_da, vdim, horiz_shape, grid=grid_obj)
+            ps_haxes = tuple(lnps_da.dims.index(d) for d in ps_hdims)
             axis_arg: int | tuple[int, ...] = ps_haxes[0] if len(ps_haxes) == 1 else ps_haxes
             gx_da, gy_da = nabla_gradient(lnps_da, grid=grid_obj, axis=axis_arg, keep_attrs=False)
             ug_dtype = _resolve_vvel_work_dtype(div_da, u, v)
@@ -1154,9 +1171,14 @@ def _stream_vertical_velocity(
         raise ValueError(
             "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
         )
-    surface_pressure = normalize_surface_pressure_to_pa(
-        surface_pressure, allow_lnsp=True, update_attrs=True
+    surface_pressure = align_surface_da_canonical(
+        normalize_surface_pressure_to_pa(
+            surface_pressure, allow_lnsp=True, update_attrs=True
+        ),
+        other_shape,
+        grid=grid_obj,
     )
+    dlnps_dt = align_surface_da_canonical(dlnps_dt, other_shape, grid=grid_obj)
     p_is_nd = False
     p_raw: Any = None
     if hybrid_coefficients is None:
@@ -1167,7 +1189,14 @@ def _stream_vertical_velocity(
     def _validate_opt_nd(arr_like: Any, label: str) -> np.ndarray | None:
         if arr_like is None:
             return None
-        a = np.asarray(arr_like)
+        aligned = align_nd_da_canonical(
+            arr_like,
+            other_shape=other_shape,
+            norm_axis=norm_axis,
+            expected_v_size=nlev,
+            grid=grid_obj,
+        )
+        a = np.asarray(aligned.values if is_dataarray(aligned) else aligned)
         if a.shape != base_shape:
             raise ValueError(f"{label} shape {a.shape} must match div shape {base_shape}")
         return a
@@ -1281,7 +1310,13 @@ def _stream_vertical_velocity(
     is_half = half_pressures is not None
     expected_p = nlev + 1 if is_half else nlev
     p_name = "half_pressures" if is_half else "pressure"
-    p_arr = p_raw
+    p_arr = align_nd_da_canonical(
+        p_raw,
+        other_shape=other_shape,
+        norm_axis=norm_axis,
+        expected_v_size=expected_p,
+        grid=grid_obj,
+    )
     if p_arr.ndim != base_arr.ndim:
         raise ValueError(f"{p_name} must be 1D or have the same ndim ({base_arr.ndim}) as values, got {p_arr.ndim}D")
     p_other = tuple(s for i, s in enumerate(p_arr.shape) if i != norm_axis)
@@ -1293,7 +1328,8 @@ def _stream_vertical_velocity(
     def _slice_surf(val: Any, sl_nd: tuple[slice, ...], label: str) -> Any:
         if val is None or np.ndim(val) == 0:
             return val
-        s_arr = np.asarray(val.values if is_dataarray(val) else val)
+        aligned = align_surface_da_canonical(val, other_shape, grid=grid_obj)
+        s_arr = np.asarray(aligned.values if is_dataarray(aligned) else aligned)
         if s_arr.shape != other_shape:
             raise ValueError(f"{label} shape {s_arr.shape} must match non-vertical shape {other_shape}")
         sl_other = sl_nd[:norm_axis] + sl_nd[norm_axis + 1 :]
@@ -1407,6 +1443,7 @@ class StreamingVerticalVelocityAccumulator:
 
         def _unwrap(v):
             if v is not None and is_dataarray(v):
+                v = align_surface_da_canonical(v, other_shape, grid=self._grid)
                 return np.asarray(v.values)
             return v
 

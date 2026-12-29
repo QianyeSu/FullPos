@@ -20,7 +20,13 @@ from .._xarray_compat import import_xarray, is_dataarray, is_xarray
 from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn
-from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
+from ._common import (
+    align_nd_da_canonical,
+    align_surface_da_canonical,
+    normalize_pressure_input,
+    normalize_surface_pressure_to_pa,
+    pressure_to_pa_obj,
+)
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._shape_utils import shape_has_unknown
 from ._stream_dispatch import (
@@ -635,14 +641,24 @@ def _stream_column_cumsum(
     outer_shape = arr.shape[:norm_axis]
     nlev = int(arr.shape[norm_axis])
     inner_shape = arr.shape[norm_axis + 1 :]
+    other_shape = outer_shape + inner_shape
     out_nlev = nlev + 1 if level_location == "half" else nlev
     out_shape = outer_shape + (out_nlev,) + inner_shape
 
-    surface_pressure = normalize_surface_pressure_to_pa(
-        surface_pressure, allow_lnsp=True, update_attrs=True
+    surface_pressure = align_surface_da_canonical(
+        normalize_surface_pressure_to_pa(
+            surface_pressure, allow_lnsp=True, update_attrs=True
+        ),
+        other_shape,
     )
-    p_top = normalize_surface_pressure_to_pa(p_top, allow_lnsp=False, update_attrs=True)
-    p_bottom = normalize_surface_pressure_to_pa(p_bottom, allow_lnsp=False, update_attrs=True)
+    p_top = align_surface_da_canonical(
+        normalize_surface_pressure_to_pa(p_top, allow_lnsp=False, update_attrs=True),
+        other_shape,
+    )
+    p_bottom = align_surface_da_canonical(
+        normalize_surface_pressure_to_pa(p_bottom, allow_lnsp=False, update_attrs=True),
+        other_shape,
+    )
 
     p_is_nd = False
     p_in: Any = None
@@ -689,9 +705,17 @@ def _stream_column_cumsum(
     # N-D pressure/half_pressures: validate once, then chunk along non-vertical dims.
     is_half = half_pressures is not None
     expected_p = nlev + 1 if is_half else nlev
-    other_shape = outer_shape + inner_shape
     p_name = "half_pressures" if is_half else "pressure"
-    p_arr = p_in if is_dataarray(p_in) else np.asarray(p_in)
+    p_arr = (
+        align_nd_da_canonical(
+            p_in,
+            other_shape=other_shape,
+            norm_axis=norm_axis,
+            expected_v_size=expected_p,
+        )
+        if is_dataarray(p_in)
+        else np.asarray(p_in)
+    )
     if p_arr.ndim != arr.ndim:
         raise ValueError(f"{p_name} must be 1D or have the same ndim ({arr.ndim}) as values, got {p_arr.ndim}D")
     p_other = tuple(s for i, s in enumerate(p_arr.shape) if i != norm_axis)
@@ -703,7 +727,8 @@ def _stream_column_cumsum(
     def _slice_surf(val: Any, sl_nd: tuple[slice, ...], label: str) -> Any:
         if val is None or np.ndim(val) == 0:
             return val
-        s_arr = np.asarray(val.values if is_dataarray(val) else val)
+        aligned = align_surface_da_canonical(val, other_shape)
+        s_arr = np.asarray(aligned.values if is_dataarray(aligned) else aligned)
         if s_arr.shape != other_shape:
             raise ValueError(f"{label} shape {s_arr.shape} must match non-vertical shape {other_shape}")
         sl_other = sl_nd[:norm_axis] + sl_nd[norm_axis + 1 :]
@@ -813,6 +838,7 @@ class StreamingColumnCumsumAccumulator:
                 v, allow_lnsp=allow_lnsp, update_attrs=True, name=label
             )
             if is_dataarray(v):
+                v = align_surface_da_canonical(v, other_shape)
                 return np.asarray(v.values)
             return v
 
