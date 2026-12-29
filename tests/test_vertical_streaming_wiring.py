@@ -17,6 +17,8 @@ from fullpos._vertical import (
     _stream_dispatch as sd,
     conservative as cons_mod,
     diagnostics as diag_mod,
+    model_level as model_level_mod,
+    pressure as pressure_mod,
     streaming as stream_mod,
 )
 
@@ -737,3 +739,233 @@ def test_resolve_interp_streaming_plan_auto_stream_false_never_chunks_vertically
             [plan.should_stream, plan.v_chunk_levels is None],
             [False, True],
         )
+
+
+def test_resolve_leading_slab_chunks_force_stream_behavior_and_edge_cases() -> None:
+    da = xr.DataArray(
+        np.zeros((4, 8, 6, 8), dtype=np.float64),
+        dims=("time", "hybrid", "latitude", "longitude"),
+    )
+    assert sd.resolve_leading_slab_chunks(da, exclude_dims=("hybrid",), vdim="hybrid") is None
+    assert (
+        sd.resolve_leading_slab_chunks(
+            da, exclude_dims=("hybrid",), vdim="hybrid", force_stream=True
+        )
+        == {"time": 2}
+    )
+    assert (
+        sd.resolve_auto_chunks_for_vertical(da, hybrid_dim="hybrid", force_stream=True)
+        == {"time": 2}
+    )
+    assert (
+        pressure_mod._auto_chunks_for_pressure(
+            da, hybrid_dim="hybrid", chunks=None, bk0=0.0, force_stream=True
+        )
+        == {"time": 2}
+    )
+
+    # Explicit user chunks always take precedence over force_stream=True.
+    explicit = {"time": 4}
+    assert (
+        sd.resolve_leading_slab_chunks(
+            da,
+            exclude_dims=("hybrid",),
+            vdim="hybrid",
+            explicit_chunks=explicit,
+            force_stream=True,
+        )
+        == explicit
+    )
+
+    # Leading dimension of size 1 is skipped in favor of outermost leading dim with size > 1.
+    da_t1 = xr.DataArray(
+        np.zeros((1, 8, 5, 6), dtype=np.float64),
+        dims=("time", "hybrid", "latitude", "longitude"),
+    )
+    assert (
+        sd.resolve_leading_slab_chunks(
+            da_t1, exclude_dims=("hybrid",), vdim="hybrid", force_stream=True
+        )
+        == {"latitude": 2}
+    )
+
+    # Single-column inputs (ncol <= 1 / all leading dims size 1) remain single-slab.
+    da_single = xr.DataArray(
+        np.zeros((1, 8, 1, 1), dtype=np.float64),
+        dims=("time", "hybrid", "latitude", "longitude"),
+    )
+    single_plan = sd.resolve_leading_slab_chunks(
+        da_single, exclude_dims=("hybrid",), vdim="hybrid", force_stream=True
+    )
+    assert single_plan is None
+    np.testing.assert_array_equal(
+        [len(list(sd.leading_chunk_selections(da, hybrid_dim="hybrid", chunks={"time": 2}))), single_plan is None],
+        [2, True],
+    )
+
+
+def _make_fake_apache_remap_927():
+    def _fake_apache_remap_927(
+        t_flat,
+        ak,
+        bk,
+        ps_flat,
+        *,
+        u=None,
+        v=None,
+        q=None,
+        tracers=None,
+        target_levels=None,
+        target_ak=None,
+        target_bk=None,
+        target_ps=None,
+        **kwargs,
+    ):
+        _ = (ak, bk, target_bk, kwargs)
+        nout = (
+            int(np.asarray(target_levels).size)
+            if target_levels is not None
+            else int(np.asarray(target_ak).size) - 1
+        )
+        ps_scale = (np.asarray(target_ps if target_ps is not None else ps_flat, dtype=np.float64) / 100_000.0)[:, None]
+        lev_offsets = np.linspace(0.1, 1.0, nout, dtype=np.float64)[None, :]
+
+        def _project(arr: np.ndarray | None) -> np.ndarray | None:
+            if arr is None:
+                return None
+            base = np.mean(arr, axis=1, keepdims=True)
+            return (base + ps_scale * lev_offsets).astype(arr.dtype, copy=False)
+
+        nt = _project(t_flat)
+        assert nt is not None
+        nu = _project(u)
+        nv = _project(v)
+        nq = _project(q)
+        ntrs = [_project(tr) for tr in (tracers or ())]
+        return nt, nu, nv, nq, ntrs
+
+    return _fake_apache_remap_927
+
+
+def test_coupled_dataset_auto_stream_true_forces_multi_slab_and_matches_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ds, ak, bk, sp, _ = _build_atmosphere_ds(nt=4, nlev=8, nlat=4, nlon=6, dtype=np.float64)
+    ak_tgt, bk_tgt = _build_hybrid_levels(6)
+    levels = [30_000.0, 50_000.0, 85_000.0]
+
+    fake_native = SimpleNamespace(apache_remap_927=_make_fake_apache_remap_927())
+    monkeypatch.setattr(pressure_mod, "_get_vertical_native", lambda: fake_native)
+    monkeypatch.setattr(model_level_mod, "get_native_module", lambda: fake_native)
+
+    pressure_slab_counts: list[int] = []
+    orig_pressure_sel = pressure_mod._leading_chunk_selections
+
+    def _spy_pressure_sel(*args: Any, **kwargs: Any):
+        sels = list(orig_pressure_sel(*args, **kwargs))
+        pressure_slab_counts.append(len(sels))
+        return iter(sels)
+
+    monkeypatch.setattr(pressure_mod, "_leading_chunk_selections", _spy_pressure_sel)
+
+    p_stream = pressure_mod.interpolate_to_pressure(
+        ds, levels=levels, surface_pressure=sp, hybrid_coefficients=(ak, bk), auto_stream=True
+    )
+    p_unstream = pressure_mod.interpolate_to_pressure(
+        ds, levels=levels, surface_pressure=sp, hybrid_coefficients=(ak, bk), auto_stream=False
+    )
+    p_default = pressure_mod.interpolate_to_pressure(
+        ds, levels=levels, surface_pressure=sp, hybrid_coefficients=(ak, bk), auto_stream=None
+    )
+    p_explicit = pressure_mod.interpolate_to_pressure(
+        ds,
+        levels=levels,
+        surface_pressure=sp,
+        hybrid_coefficients=(ak, bk),
+        chunks={"time": 4},
+        auto_stream=True,
+    )
+    assert pressure_slab_counts[0] > 1
+    assert pressure_slab_counts[1] == 1
+    assert pressure_slab_counts[2] == 1
+    assert pressure_slab_counts[3] == 1
+    for vname in ("t", "u", "v", "q"):
+        np.testing.assert_allclose(p_stream[vname].values, p_unstream[vname].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(p_default[vname].values, p_unstream[vname].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(p_explicit[vname].values, p_unstream[vname].values, rtol=1e-12, atol=1e-12)
+
+    ml_slab_counts: list[int] = []
+    orig_ml_sel = model_level_mod.leading_chunk_selections
+
+    def _spy_ml_sel(*args: Any, **kwargs: Any):
+        sels = list(orig_ml_sel(*args, **kwargs))
+        ml_slab_counts.append(len(sels))
+        return iter(sels)
+
+    monkeypatch.setattr(model_level_mod, "leading_chunk_selections", _spy_ml_sel)
+
+    ml_kw = {
+        "surface_pressure": sp,
+        "target_surface_pressure": sp * 0.99,
+        "hybrid_coefficients": (ak, bk),
+        "target_hybrid_coefficients": (ak_tgt, bk_tgt),
+        "lescale": True,
+    }
+    m_stream = model_level_mod.interpolate_to_model_levels(ds, auto_stream=True, **ml_kw)
+    m_unstream = model_level_mod.interpolate_to_model_levels(ds, auto_stream=False, **ml_kw)
+    m_default = model_level_mod.interpolate_to_model_levels(ds, auto_stream=None, **ml_kw)
+    m_explicit = model_level_mod.interpolate_to_model_levels(ds, chunks={"time": 4}, auto_stream=True, **ml_kw)
+    assert ml_slab_counts[0] > 1
+    assert ml_slab_counts[1] == 1
+    assert ml_slab_counts[2] == 1
+    assert ml_slab_counts[3] == 1
+    for vname in ("t", "u", "v", "q"):
+        np.testing.assert_allclose(m_stream[vname].values, m_unstream[vname].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(m_default[vname].values, m_unstream[vname].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(m_explicit[vname].values, m_unstream[vname].values, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+def test_native_coupled_dataset_auto_stream_true_multi_slab_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ds, ak, bk, sp, _ = _build_atmosphere_ds(nt=4, nlev=12, nlat=4, nlon=6, dtype=np.float64)
+    ak_tgt, bk_tgt = _build_hybrid_levels(8)
+    levels = [30_000.0, 50_000.0, 85_000.0]
+
+    p_counts: list[int] = []
+    orig_p_sel = pressure_mod._leading_chunk_selections
+    monkeypatch.setattr(
+        pressure_mod,
+        "_leading_chunk_selections",
+        lambda *a, **kw: (s := list(orig_p_sel(*a, **kw)), p_counts.append(len(s)), iter(s))[2],
+    )
+    p_on = pressure_mod.interpolate_to_pressure(
+        ds, levels=levels, surface_pressure=sp, hybrid_coefficients=(ak, bk), auto_stream=True
+    )
+    p_off = pressure_mod.interpolate_to_pressure(
+        ds, levels=levels, surface_pressure=sp, hybrid_coefficients=(ak, bk), auto_stream=False
+    )
+    assert p_counts == [2, 1]
+    for vname in ("t", "u", "v", "q"):
+        np.testing.assert_allclose(p_on[vname].values, p_off[vname].values, rtol=1e-12, atol=1e-12)
+
+    m_counts: list[int] = []
+    orig_m_sel = model_level_mod.leading_chunk_selections
+    monkeypatch.setattr(
+        model_level_mod,
+        "leading_chunk_selections",
+        lambda *a, **kw: (s := list(orig_m_sel(*a, **kw)), m_counts.append(len(s)), iter(s))[2],
+    )
+    ml_kw = {
+        "surface_pressure": sp,
+        "target_surface_pressure": sp * 0.99,
+        "hybrid_coefficients": (ak, bk),
+        "target_hybrid_coefficients": (ak_tgt, bk_tgt),
+        "lescale": True,
+    }
+    m_on = model_level_mod.interpolate_to_model_levels(ds, auto_stream=True, **ml_kw)
+    m_off = model_level_mod.interpolate_to_model_levels(ds, auto_stream=False, **ml_kw)
+    assert m_counts == [2, 1]
+    for vname in ("t", "u", "v", "q"):
+        np.testing.assert_allclose(m_on[vname].values, m_off[vname].values, rtol=1e-12, atol=1e-12)

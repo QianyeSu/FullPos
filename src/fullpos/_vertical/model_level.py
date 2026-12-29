@@ -651,6 +651,7 @@ def _interpolate_model_levels_apache(
                 itemsize=work_dtype.itemsize,
                 vertical_streaming_supported=False,
                 explicit_chunks=lead_chunks,
+                force_stream=(auto_stream is True),
             )
         )
         selections = list(leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=eff_chunks))

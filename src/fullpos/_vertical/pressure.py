@@ -566,6 +566,7 @@ def _interpolate_pressure_coupled(
                 hybrid_dim=hybrid_dim,
                 chunks=lead_chunks,
                 bk0=_top_bk0(request.ak, request.bk),
+                force_stream=(auto_stream is True),
             )
         )
         selections = list(
@@ -806,6 +807,7 @@ def _auto_chunks_for_pressure(
     hybrid_dim: str,
     chunks: dict[str, int] | None,
     bk0: float,
+    force_stream: bool = False,
 ) -> dict[str, int] | None:
     """Choose a memory-bounded leading chunk plan for large or budget-constrained grids."""
     return resolve_auto_chunks_for_vertical(
@@ -813,6 +815,7 @@ def _auto_chunks_for_pressure(
         hybrid_dim=hybrid_dim,
         chunks=chunks,
         bk0=bk0,
+        force_stream=force_stream,
     )
 
 
