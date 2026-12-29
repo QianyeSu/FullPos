@@ -423,7 +423,9 @@ def build_local_commands(
     py_exe = sys.executable
 
     if plan.type_check or plan.python_test:
-        commands.append(["ruff", "check", "--no-cache", "src/fullpos", "tests"])
+        commands.append(
+            ["ruff", "check", "--no-cache", "src/fullpos", "tests", "tools", "docs/conf.py"]
+        )
         for py_ver in ("3.10", "3.12"):
             commands.append(
                 [
@@ -439,10 +441,14 @@ def build_local_commands(
                     "--cache-dir",
                     "/dev/null",
                     "src/fullpos",
+                    "tools",
                 ]
             )
         commands.append(
             [py_exe, "-B", "tools/check_ci_guardrails.py", "--base-ref", base_ref]
+        )
+        commands.append(
+            [py_exe, "-B", "tools/check_ci_guardrails.py", "--cpd", "--cpd-threshold", "0.3"]
         )
         if run_pytest and plan.tier == "L1" and (REPO_ROOT / "tests" / "test_fast_verify.py").is_file():
             commands.append(
@@ -467,25 +473,12 @@ def build_local_commands(
             prefix
             + [
                 "cargo",
-                "clippy",
-                *clippy_flags,
-                "--lib",
-                "--tests",
-                "--profile",
-                "fast-test",
-                "--",
-                "-A",
-                "clippy::all",
-                "-D",
-                "clippy::correctness",
-                "-D",
-                "clippy::suspicious",
-                "-D",
-                "clippy::disallowed_methods",
-                "-D",
-                "clippy::todo",
-                "-D",
-                "clippy::unimplemented",
+                "doc",
+                "--workspace",
+                "--exclude",
+                "fullpos-py",
+                "--all-features",
+                "--no-deps",
             ]
         )
         commands.append(
@@ -494,8 +487,8 @@ def build_local_commands(
                 "cargo",
                 "clippy",
                 *clippy_flags,
-                "--lib",
-                "--bins",
+                "--all-targets",
+                "--all-features",
                 "--profile",
                 "fast-test",
                 "--",
@@ -508,16 +501,6 @@ def build_local_commands(
                 "-D",
                 "clippy::disallowed_methods",
                 "-D",
-                "clippy::panic",
-                "-D",
-                "clippy::panic_in_result_fn",
-                "-D",
-                "clippy::unwrap_used",
-                "-D",
-                "clippy::expect_used",
-                "-D",
-                "clippy::checked_conversions",
-                "-D",
                 "clippy::undocumented_unsafe_blocks",
                 "-D",
                 "clippy::todo",
@@ -525,6 +508,52 @@ def build_local_commands(
                 "clippy::unimplemented",
             ]
         )
+        tier2_lint_flags = [
+            "-A",
+            "clippy::all",
+            "-D",
+            "warnings",
+            "-D",
+            "clippy::correctness",
+            "-D",
+            "clippy::suspicious",
+            "-D",
+            "clippy::perf",
+            "-D",
+            "clippy::disallowed_methods",
+            "-D",
+            "clippy::panic",
+            "-D",
+            "clippy::panic_in_result_fn",
+            "-D",
+            "clippy::unwrap_used",
+            "-D",
+            "clippy::expect_used",
+            "-D",
+            "clippy::checked_conversions",
+            "-D",
+            "clippy::undocumented_unsafe_blocks",
+            "-D",
+            "clippy::todo",
+            "-D",
+            "clippy::unimplemented",
+        ]
+        for feature_flag in ("--all-features", "--no-default-features"):
+            commands.append(
+                prefix
+                + [
+                    "cargo",
+                    "clippy",
+                    *clippy_flags,
+                    "--lib",
+                    "--bins",
+                    feature_flag,
+                    "--profile",
+                    "fast-test",
+                    "--",
+                    *tier2_lint_flags,
+                ]
+            )
         if plan.rust_crates:
             test_flags = _pkg_flags(plan.rust_crates)
             if shutil.which("cargo-nextest"):
@@ -664,6 +693,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["CARGO_PROFILE_TEST_DEBUG"] = "0"
     env["CARGO_PROFILE_TEST_STRIP"] = "symbols"
+    env["RUSTDOCFLAGS"] = "-D warnings"
 
     for cmd in commands:
         print(f"+ {shlex.join(cmd)}", flush=True)

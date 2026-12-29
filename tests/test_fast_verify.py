@@ -5,6 +5,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import re
+import shlex
+import subprocess
 import sys
 
 import pytest
@@ -362,3 +365,276 @@ def test_ci_plan_cli_private_repo_omits_windows(
         {"os": "ubuntu-24.04", "python-version": "3.12"},
     ]
     assert all(cell["os"] != "windows-latest" for cell in python_matrix)
+
+
+def test_build_local_commands_l1_python_targets_and_cpd() -> None:
+    plan = fast_verify.build_verification_plan(
+        ["src/fullpos/spectral.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    commands = fast_verify.build_local_commands(plan, base_ref="origin/main")
+
+    assert commands[0] == [
+        "ruff",
+        "check",
+        "--no-cache",
+        "src/fullpos",
+        "tests",
+        "tools",
+        "docs/conf.py",
+    ]
+    mypy_cmds = [cmd for cmd in commands if "mypy" in cmd]
+    assert len(mypy_cmds) == 2
+    for py_ver, cmd in zip(("3.10", "3.12"), mypy_cmds, strict=True):
+        assert cmd[1:] == [
+            "-B",
+            "-m",
+            "mypy",
+            "--config-file",
+            "pyproject.toml",
+            "--python-version",
+            py_ver,
+            "--no-incremental",
+            "--cache-dir",
+            "/dev/null",
+            "src/fullpos",
+            "tools",
+        ]
+
+    guardrail_cmds = [cmd for cmd in commands if "tools/check_ci_guardrails.py" in cmd]
+    assert len(guardrail_cmds) == 2
+    assert guardrail_cmds[0][1:] == [
+        "-B",
+        "tools/check_ci_guardrails.py",
+        "--base-ref",
+        "origin/main",
+    ]
+    assert guardrail_cmds[1][1:] == [
+        "-B",
+        "tools/check_ci_guardrails.py",
+        "--cpd",
+        "--cpd-threshold",
+        "0.3",
+    ]
+    assert any("pytest" in cmd for cmd in commands)
+
+
+def test_build_local_commands_l2_rust_doc_and_clippy_tiers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fast_verify.shutil, "which", lambda _name: None)
+    plan = fast_verify.build_verification_plan(
+        ["rust/fullpos-spectral/src/helmholtz.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    commands = fast_verify.build_local_commands(plan, base_ref="origin/main")
+    cargo_cmds = [cmd for cmd in commands if cmd and cmd[0] == "cargo"]
+
+    assert cargo_cmds[0] == ["cargo", "fmt", "--all", "--", "--check"]
+    assert cargo_cmds[1] == [
+        "cargo",
+        "doc",
+        "--workspace",
+        "--exclude",
+        "fullpos-py",
+        "--all-features",
+        "--no-deps",
+    ]
+
+    tier1 = cargo_cmds[2]
+    assert tier1[:7] == [
+        "cargo",
+        "clippy",
+        "-p",
+        "fullpos-spectral",
+        "--all-targets",
+        "--all-features",
+        "--profile",
+    ]
+    assert "clippy::undocumented_unsafe_blocks" in tier1
+
+    tier2_all = cargo_cmds[3]
+    tier2_no_default = cargo_cmds[4]
+    for feature_flag, cmd in (
+        ("--all-features", tier2_all),
+        ("--no-default-features", tier2_no_default),
+    ):
+        assert cmd[:8] == [
+            "cargo",
+            "clippy",
+            "-p",
+            "fullpos-spectral",
+            "--lib",
+            "--bins",
+            feature_flag,
+            "--profile",
+        ]
+        assert "warnings" in cmd
+        assert "clippy::perf" in cmd
+
+    assert cargo_cmds[5] == [
+        "cargo",
+        "test",
+        "--profile",
+        "fast-test",
+        "-p",
+        "fullpos-spectral",
+    ]
+
+
+def test_build_local_commands_pyo3_only_runs_doc_and_scoped_clippy_without_rust_tests() -> None:
+    plan = fast_verify.build_verification_plan(
+        ["rust/fullpos-py/src/lib.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    assert plan.rust_crates == ()
+    assert plan.rust_quality
+
+    commands = fast_verify.build_local_commands(plan, base_ref="origin/main")
+    cargo_cmds = [cmd for cmd in commands if cmd and cmd[0] == "cargo"]
+
+    assert [
+        "cargo",
+        "doc",
+        "--workspace",
+        "--exclude",
+        "fullpos-py",
+        "--all-features",
+        "--no-deps",
+    ] in cargo_cmds
+    clippy_cmds = [cmd for cmd in cargo_cmds if cmd[1] == "clippy"]
+    assert len(clippy_cmds) == 3
+    assert all(cmd[2:4] == ["-p", "fullpos-py"] for cmd in clippy_cmds)
+    assert not any(cmd[1] in {"test", "nextest"} for cmd in cargo_cmds)
+
+
+def test_build_local_commands_macos_ramdisk_prefixes_all_cargo_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fast_verify.sys, "platform", "darwin")
+    monkeypatch.setattr(fast_verify.shutil, "which", lambda _name: None)
+    plan = fast_verify.build_verification_plan(
+        ["rust/fullpos-core/src/grid.rs"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    commands = fast_verify.build_local_commands(
+        plan, base_ref="origin/main", use_ramdisk=True
+    )
+    cargo_cmds = [cmd for cmd in commands if "cargo" in cmd]
+    assert len(cargo_cmds) == 6
+    assert all(cmd[:2] == ["./tools/with_ramdisk.sh", "cargo"] for cmd in cargo_cmds)
+
+
+def test_main_local_mode_sets_rustdocflags_in_subprocess_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_envs: list[dict[str, str]] = []
+
+    def fake_run(
+        cmd: list[str],
+        *,
+        cwd: pathlib.Path,
+        env: dict[str, str],
+        check: bool,
+    ) -> subprocess.CompletedProcess[str]:
+        del cwd, check
+        captured_envs.append(dict(env))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(fast_verify.subprocess, "run", fake_run)
+    rc = fast_verify.main(["--files", "rust/fullpos-spectral/src/helmholtz.rs"])
+    assert rc == 0
+    assert captured_envs
+    assert all(env.get("RUSTDOCFLAGS") == "-D warnings" for env in captured_envs)
+
+
+def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    plan = fast_verify.build_verification_plan(
+        ["Cargo.toml"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    commands = fast_verify.build_local_commands(plan, base_ref="origin/main")
+
+    # 1. ruff target scope matches CI (supports both single args: and split args:/src: layouts)
+    ruff_blocks = re.findall(
+        r"uses:\s*astral-sh/ruff-action@[^\n]+\n\s+with:\n((?:\s+(?:version|args|src):[^\n]+\n)+)",
+        ci_text,
+    )
+    assert ruff_blocks
+    ci_ruff_cmds: list[list[str]] = []
+    for block in ruff_blocks:
+        args_match = re.search(r'^\s+args:\s*"([^"]+)"', block, re.MULTILINE)
+        assert args_match is not None
+        cmd = ["ruff", *shlex.split(args_match.group(1))]
+        src_match = re.search(r'^\s+src:\s*"([^"]+)"', block, re.MULTILINE)
+        if src_match is not None:
+            cmd.extend(shlex.split(src_match.group(1)))
+        ci_ruff_cmds.append(cmd)
+    ci_ruff_check_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "check"]
+    assert len(ci_ruff_check_cmds) == 1
+    assert ci_ruff_check_cmds[0] in commands
+    ci_ruff_format_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "format"]
+    for fmt_cmd in ci_ruff_format_cmds:
+        assert fmt_cmd[2:4] == ["--check", "--no-cache"]
+        assert fmt_cmd[4:] == ci_ruff_check_cmds[0][3:]
+
+    # 2. mypy Python versions and target scopes match CI
+    ci_mypy_lines = re.findall(r"python -B -m mypy\s+(.+)", ci_text)
+    assert len(ci_mypy_lines) == 2
+    local_mypy_args = [cmd[4:] for cmd in commands if len(cmd) > 4 and cmd[3] == "mypy"]
+    assert local_mypy_args == [shlex.split(line) for line in ci_mypy_lines]
+
+    # 3. CPD threshold matches CI
+    cpd_match = re.search(
+        r"tools/check_ci_guardrails\.py\s+(--cpd\s+--cpd-threshold\s+\S+)",
+        ci_text,
+    )
+    assert cpd_match is not None
+    expected_cpd_tail = ["tools/check_ci_guardrails.py", *shlex.split(cpd_match.group(1))]
+    assert any(cmd[2:] == expected_cpd_tail for cmd in commands)
+
+    # 4. cargo fmt & cargo doc (+ RUSTDOCFLAGS) match CI
+    assert 'RUSTDOCFLAGS: "-D warnings"' in ci_text
+    fmt_match = re.search(r"run:\s*(cargo fmt\s+.+)", ci_text)
+    doc_match = re.search(r"run:\s*(cargo doc\s+.+)", ci_text)
+    assert fmt_match is not None and doc_match is not None
+    assert shlex.split(fmt_match.group(1)) in commands
+    assert shlex.split(doc_match.group(1)) in commands
+
+    # 5. Tier 1 and Tier 2 Clippy flags match CI (allowing crate-scoping flags to differ)
+    ci_clippy_lines = re.findall(r"run:\s*(cargo clippy\s+.+)", ci_text)
+    assert len(ci_clippy_lines) == 3
+
+    def _strip_crate_scope(tokens: list[str]) -> list[str]:
+        out: list[str] = []
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok == "--workspace":
+                idx += 1
+            elif tok in {"--exclude", "-p"}:
+                idx += 2
+            else:
+                out.append(tok)
+                idx += 1
+        return out
+
+    ci_clippy_normalized = [_strip_crate_scope(shlex.split(line)) for line in ci_clippy_lines]
+    local_clippy_normalized = [
+        _strip_crate_scope(cmd)
+        for cmd in commands
+        if len(cmd) >= 2 and cmd[:2] == ["cargo", "clippy"]
+    ]
+    assert local_clippy_normalized == ci_clippy_normalized
