@@ -290,30 +290,45 @@ def test_streaming_weather_constructor_validation_and_cloud_agl_211_255() -> Non
     with pytest.raises(ValueError):
         rs.StreamingSrhAccumulator.hybrid(ak, bk, ps, np.zeros(1), np.zeros(1), top_height_m=-500.0)
 
-    # Reversed hybrid levels rejected across Gust / PType / Tropopause
+    # Reversed hybrid levels are accepted, while non-monotonic hybrid profiles are rejected
+    # across Gust / PType / Tropopause
     ak_rev = ak[::-1].copy()
     bk_rev = bk[::-1].copy()
+    assert rs.StreamingWindGustAccumulator.hybrid(ak_rev, bk_rev, ps, np.zeros(1), np.zeros(1)) is not None
+    assert rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_rev, bk_rev, ps) is not None
+    assert rs.StreamingTropopauseAccumulator.hybrid(ak_rev, bk_rev, ps) is not None
+
+    ak_nonmono = ak.copy()
+    bk_nonmono = bk.copy()
+    ak_nonmono[2], ak_nonmono[3] = ak_nonmono[3], ak_nonmono[2]
+    bk_nonmono[2], bk_nonmono[3] = bk_nonmono[3], bk_nonmono[2]
     with pytest.raises(ValueError):
-        rs.StreamingWindGustAccumulator.hybrid(ak_rev, bk_rev, ps, np.zeros(1), np.zeros(1))
+        rs.StreamingWindGustAccumulator.hybrid(ak_nonmono, bk_nonmono, ps, np.zeros(1), np.zeros(1))
     with pytest.raises(ValueError):
-        rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_rev, bk_rev, ps)
+        rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_nonmono, bk_nonmono, ps)
     for masked_ps in (
         np.array([0.0], dtype=np.float64),
         np.array([np.nan], dtype=np.float64),
     ):
         with pytest.raises(ValueError):
-            rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_rev, bk_rev, masked_ps)
-        acc_pt = rs.StreamingPrecipitationTypeAccumulator.hybrid(ak, bk, masked_ps)
-        t_col = np.array([[220.0, 235.0, 250.0, 270.0, 285.0]], dtype=np.float64)
-        acc_pt.update(0, 5, t_col)
-        pt_stream = acc_pt.finalize()
-        pt_batch = rs.diagnose_precipitation_type(
-            t_col.T.copy(), ak=ak, bk=bk, surface_pressure=masked_ps, axis=0
-        )
-        np.testing.assert_array_equal(pt_stream, pt_batch)
-        assert int(pt_stream[0]) == 0
+            rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_nonmono, bk_nonmono, masked_ps)
+        for ak_case, bk_case, rev_levels in (
+            (ak, bk, False),
+            (ak_rev, bk_rev, True),
+        ):
+            acc_pt = rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_case, bk_case, masked_ps)
+            t_col = np.array([[220.0, 235.0, 250.0, 270.0, 285.0]], dtype=np.float64)
+            if rev_levels:
+                t_col = t_col[:, ::-1].copy()
+            acc_pt.update(0, 5, t_col)
+            pt_stream = acc_pt.finalize()
+            pt_batch = rs.diagnose_precipitation_type(
+                t_col.T.copy(), ak=ak_case, bk=bk_case, surface_pressure=masked_ps, axis=0
+            )
+            np.testing.assert_array_equal(pt_stream, pt_batch)
+            assert int(pt_stream[0]) == 0
     with pytest.raises(ValueError):
-        rs.StreamingTropopauseAccumulator.hybrid(ak_rev, bk_rev, ps)
+        rs.StreamingTropopauseAccumulator.hybrid(ak_nonmono, bk_nonmono, ps)
 
     # Cloud base *_agl matches batch verbatim (no .max(0.0) clamp) on hybrid and explicit-height paths
     cc = np.array([[0.0], [0.2], [0.8], [0.0], [0.0]], dtype=np.float64)

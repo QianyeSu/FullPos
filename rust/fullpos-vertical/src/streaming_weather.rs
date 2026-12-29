@@ -23,15 +23,16 @@ use crate::hydrostatic::gprcp_point_with;
 use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
 use crate::stream_state::{
     ensure_not_consumed, eval_gphpre_layer_fast, finite_positive_surface_pressure_range,
-    reset_vec_with, take_or_clone_vec, validate_hybrid_coeffs, ChunkSeamState, FloatSlice,
-    HydrostaticStreamState, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    reset_vec_with, take_or_clone_vec, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
+    ChunkSeamState, FloatSlice, HydrostaticStreamState, RowBuf, StreamDirection,
+    StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::weather::{
     cloud_threshold_hits, effective_ptype_temp, freezing_crossing_accept,
     interpolate_freezing_bracket, is_freezing_surface_zero, is_subfreezing_surface_fallback,
-    validate_ascending_half_pressure_range, validate_wind_gust_config, CloudBaseResult,
-    FreezingCrossingMode, FreezingLevelResult, PtypeStepState, PtypeThresholds, SubfreezingMode,
-    WindGustConfig, PTYPE_FLAG_INIT, PTYPE_FLAG_RESOLVED,
+    validate_wind_gust_config, CloudBaseResult, FreezingCrossingMode, FreezingLevelResult,
+    PtypeStepState, PtypeThresholds, SubfreezingMode, WindGustConfig, PTYPE_FLAG_INIT,
+    PTYPE_FLAG_RESOLVED,
 };
 
 #[inline]
@@ -1851,20 +1852,22 @@ impl Default for WindGustOptions<'_> {
     }
 }
 
-fn validate_ascending_hybrid_half_pressures(
+fn validate_hybrid_half_pressures(
     ak: &[f64],
     bk: &[f64],
     ps: &[f64],
-) -> Result<(Option<(f64, f64)>, bool)> {
+) -> Result<(Option<(f64, f64)>, bool, bool)> {
     let nlev = ak.len().saturating_sub(1);
     validate_hybrid_coeffs(ak, bk, nlev)?;
     let (range, has_invalid) = finite_positive_surface_pressure_range(ps, ps.len())?;
-    if let Some((ps_min, ps_max)) = range {
-        validate_ascending_half_pressure_range(ak, bk, ps_min, ps_max)?;
+    let reversed = if let Some((ps_min, ps_max)) = range {
+        validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?
     } else if !ps.is_empty() {
-        validate_ascending_half_pressure_range(ak, bk, 101_325.0, 101_325.0)?;
-    }
-    Ok((range, has_invalid))
+        validate_hybrid_monotonicity_range(ak, bk, nlev, 101_325.0, 101_325.0)?
+    } else {
+        false
+    };
+    Ok((range, has_invalid, reversed))
 }
 
 fn mark_invalid_ps_columns(seam: &mut ChunkSeamState, ps: &[f64]) {
@@ -1885,6 +1888,7 @@ pub struct StreamingWindGustAccumulator {
     ak: Vec<f64>,
     bk: Vec<f64>,
     ps: Vec<f64>,
+    reversed: bool,
     seam: ChunkSeamState,
     u10: Vec<f64>,
     v10: Vec<f64>,
@@ -1926,7 +1930,7 @@ impl StreamingWindGustAccumulator {
                 "invalid dimensions for StreamingWindGustAccumulator".to_string(),
             ));
         }
-        let (_, has_invalid_ps) = validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
+        let (_, has_invalid_ps, reversed) = validate_hybrid_half_pressures(ak, bk, ps)?;
         for (opt, name) in [
             (options.u_star, "u_star"),
             (options.roughness_length, "roughness_length"),
@@ -1956,7 +1960,12 @@ impl StreamingWindGustAccumulator {
         });
         validate_wind_gust_config(&config, options.t2m.is_some(), options.t_skin.is_some())?;
         let thermo = resolve_custom_thermo(options.constants)?;
-        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 2, StreamDirection::BottomUp, true)?;
+        let dir = if reversed {
+            StreamDirection::TopDown
+        } else {
+            StreamDirection::BottomUp
+        };
+        let mut seam = ChunkSeamState::new(ncol, nlev, 1, 2, dir, true)?;
         seam.fill_nan();
         if has_invalid_ps {
             mark_invalid_ps_columns(&mut seam, ps);
@@ -1967,6 +1976,7 @@ impl StreamingWindGustAccumulator {
             ak: ak.to_vec(),
             bk: bk.to_vec(),
             ps: ps.to_vec(),
+            reversed,
             seam,
             u10: u10.to_vec(),
             v10: v10.to_vec(),
@@ -2058,6 +2068,7 @@ impl StreamingWindGustAccumulator {
             &[Some(v_chunk.len())],
         )?;
         let ncol = self.ncol;
+        let reversed = self.reversed;
         let p_low = self.config.shear_low_pressure_pa;
         let p_high = self.config.shear_high_pressure_pa;
         let Self {
@@ -2105,7 +2116,8 @@ impl StreamingWindGustAccumulator {
                     let j = col_start + lj;
                     let ps_j = ps[j];
                     let off = j * chunk_levels;
-                    for lk in (0..chunk_levels).rev() {
+                    for step in 0..chunk_levels {
+                        let lk = chunk_level_index(step, chunk_levels, reversed);
                         let k_glob = k_start + lk;
                         let pf = 0.5
                             * (ak[k_glob]
@@ -2133,10 +2145,11 @@ impl StreamingWindGustAccumulator {
                 let mut u_scratch = RowBuf::new();
                 let mut v_scratch = RowBuf::new();
                 let mut tile_done = 0usize;
-                for lk in (0..chunk_levels).rev() {
+                for step in 0..chunk_levels {
                     if active_cols == 0 {
                         break;
                     }
+                    let lk = chunk_level_index(step, chunk_levels, reversed);
                     let k_glob = k_start + lk;
                     let a0 = ak[k_glob];
                     let b0 = bk[k_glob];
@@ -2370,6 +2383,7 @@ pub struct StreamingPrecipitationTypeAccumulator {
     ak: Vec<f64>,
     bk: Vec<f64>,
     ps: Vec<f64>,
+    reversed: bool,
     t_sfc_opt: Option<Vec<f64>>,
     top_pressure_pa: f64,
     thermo: CustomThermo,
@@ -2420,7 +2434,7 @@ impl StreamingPrecipitationTypeAccumulator {
                 "invalid ak/bk or ps for StreamingPrecipitationTypeAccumulator (requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev}))"
             )));
         }
-        let _ = validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
+        let (_, _, reversed) = validate_hybrid_half_pressures(ak, bk, ps)?;
         let t_sfc_opt = if let Some(ts) = options.t_sfc {
             if ts.len() != ncol {
                 return Err(FullposError::DimensionMismatch {
@@ -2432,13 +2446,19 @@ impl StreamingPrecipitationTypeAccumulator {
         } else {
             None
         };
-        let seam = ChunkSeamState::new(ncol, nlev, 0, 0, StreamDirection::BottomUp, true)?;
+        let dir = if reversed {
+            StreamDirection::TopDown
+        } else {
+            StreamDirection::BottomUp
+        };
+        let seam = ChunkSeamState::new(ncol, nlev, 0, 0, dir, true)?;
         Ok(Self {
             ncol,
             nlev,
             ak: ak.to_vec(),
             bk: bk.to_vec(),
             ps: ps.to_vec(),
+            reversed,
             t_sfc_opt,
             top_pressure_pa: options.top_pressure_pa,
             thermo,
@@ -2594,6 +2614,7 @@ impl StreamingPrecipitationTypeAccumulator {
         let active_wb = self.use_wet_bulb && q_chunk.is_some();
         let ctx = PrecipTypeStepCtx {
             nlev,
+            reversed: self.reversed,
             top_pressure_pa,
             thermo: self.thermo,
             thresholds: self.thresholds,
@@ -2728,6 +2749,7 @@ define_weather_tile!(PrecipTypeTile, {
 
 struct PrecipTypeStepCtx {
     nlev: usize,
+    reversed: bool,
     top_pressure_pa: f64,
     thermo: CustomThermo,
     thresholds: PtypeThresholds,
@@ -2777,7 +2799,8 @@ impl PrecipTypeTile<'_> {
             }
             let ts_j = ts_slice.map(|s| s[j]);
             let off = j * chunk_levels;
-            for lk in (0..chunk_levels).rev() {
+            for step in 0..chunk_levels {
+                let lk = chunk_level_index(step, chunk_levels, ctx.reversed);
                 let k_glob = k_start + lk;
                 let pb = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                 let pf = 0.5 * (ak[k_glob] + bk[k_glob] * ps_j + pb);
@@ -2839,10 +2862,11 @@ impl PrecipTypeTile<'_> {
         let ts_row = ts_slice.map(|s| &s[global_col_start..global_col_start + tile_cols]);
         let mut t_scratch = RowBuf::new();
         let mut q_scratch = RowBuf::new();
-        for lk in (0..chunk_levels).rev() {
+        for step in 0..chunk_levels {
             if active_cols == 0 {
                 break;
             }
+            let lk = chunk_level_index(step, chunk_levels, ctx.reversed);
             let k_glob = k_start + lk;
             let a0 = ak[k_glob];
             let b0 = bk[k_glob];
@@ -2922,7 +2946,12 @@ impl PrecipTypeTile<'_> {
         }
 
         let mut st = self.load_state(lj);
-        if k_glob == ctx.nlev - 1 || (st.flags & PTYPE_FLAG_INIT) == 0 {
+        let is_bottom = if ctx.reversed {
+            k_glob == 0
+        } else {
+            k_glob == ctx.nlev - 1
+        };
+        if is_bottom || (st.flags & PTYPE_FLAG_INIT) == 0 {
             if let Some(code) = st.init_bottom(pf, te_k, t_sfc_j, &ctx.thresholds) {
                 self.store_state(lj, st);
                 self.ptype[lj] = code as f64;
@@ -4120,6 +4149,7 @@ pub struct StreamingTropopauseAccumulator {
     ak: Vec<f64>,
     bk: Vec<f64>,
     ps: Vec<f64>,
+    reversed: bool,
     orog_init: Option<Vec<f64>>,
     mode: u8,
     config: TropopauseConfig,
@@ -4218,7 +4248,7 @@ impl StreamingTropopauseAccumulator {
                 "invalid ak/bk for StreamingTropopauseAccumulator (requires nlev >= 3)".to_string(),
             ));
         }
-        let (ps_range, has_invalid_ps) = validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
+        let (ps_range, has_invalid_ps, reversed) = validate_hybrid_half_pressures(ak, bk, ps)?;
         let ncol = ps.len();
         if ncol == 0 {
             return Err(FullposError::InvalidArgument(
@@ -4235,12 +4265,19 @@ impl StreamingTropopauseAccumulator {
         }
 
         let top_pressure = thermo.top_pressure();
+        let top_half_idx = if reversed { nlev } else { 0 };
         let has_zero_top = ps_range.is_some_and(|(ps_min, ps_max)| {
-            ak[0] + bk[0] * ps_min <= top_pressure || ak[0] + bk[0] * ps_max <= top_pressure
+            ak[top_half_idx] + bk[top_half_idx] * ps_min <= top_pressure
+                || ak[top_half_idx] + bk[top_half_idx] * ps_max <= top_pressure
         });
         let want_geop = options.orography_geopotential.is_some();
         let need_gpgeo = want_geop || mode == 2;
-        let mut seam = ChunkSeamState::new(ncol, nlev, 0, 0, StreamDirection::BottomUp, true)?;
+        let dir = if reversed {
+            StreamDirection::TopDown
+        } else {
+            StreamDirection::BottomUp
+        };
+        let mut seam = ChunkSeamState::new(ncol, nlev, 0, 0, dir, true)?;
         if has_invalid_ps {
             mark_invalid_ps_columns(&mut seam, ps);
         }
@@ -4283,6 +4320,7 @@ impl StreamingTropopauseAccumulator {
             ak: ak.to_vec(),
             bk: bk.to_vec(),
             ps: ps.to_vec(),
+            reversed,
             orog_init,
             mode,
             config,
@@ -4377,6 +4415,7 @@ impl StreamingTropopauseAccumulator {
         let rkappa = self.thermo.rkappa();
         let ctx = TropopauseStepCtx {
             nlev: self.nlev,
+            reversed: self.reversed,
             config: self.config,
             thermo: self.thermo,
             has_zero_top: self.has_zero_top,
@@ -4624,6 +4663,7 @@ define_weather_tile!(
 
 struct TropopauseStepCtx {
     nlev: usize,
+    reversed: bool,
     config: TropopauseConfig,
     thermo: CustomThermo,
     has_zero_top: bool,
@@ -4788,14 +4828,17 @@ impl<'a> TropopauseTile<'a> {
             let j = col_start + lj;
             let ps_j = ps[j];
             let off = j * chunk_levels;
-            for lk in (0..chunk_levels).rev() {
+            for step in 0..chunk_levels {
+                let lk = chunk_level_index(step, chunk_levels, ctx.reversed);
                 let k_glob = k_start + lk;
-                let p_top = ak[k_glob] + bk[k_glob] * ps_j;
-                let p_bot = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                let p0 = ak[k_glob] + bk[k_glob] * ps_j;
+                let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
+                let ((p_top, p_bot), is_top) =
+                    ordered_hybrid_layer_pressures(p0, p1, k_glob, ctx.nlev, ctx.reversed);
                 let tk = t_chunk.get_f64(off + lk);
                 let qk = q_chunk.map(|qc| qc.get_f64(off + lk));
                 if refs.step_col::<MODE, NEED_GPGEO>(
-                    lj, ctx, k_glob, ak, bk, ps_j, p_top, p_bot, tk, qk,
+                    lj, ctx, k_glob, ak, bk, ps_j, p_top, p_bot, is_top, tk, qk,
                 ) {
                     tile_done += 1;
                     break;
@@ -4833,10 +4876,11 @@ impl<'a> TropopauseTile<'a> {
         let mut t_scratch = RowBuf::new();
         let mut q_scratch = RowBuf::new();
         let mut tile_done = 0usize;
-        for lk in (0..chunk_levels).rev() {
+        for step in 0..chunk_levels {
             if active_cols == 0 {
                 break;
             }
+            let lk = chunk_level_index(step, chunk_levels, ctx.reversed);
             let k_glob = k_start + lk;
             let a0 = ak[k_glob];
             let b0 = bk[k_glob];
@@ -4850,11 +4894,13 @@ impl<'a> TropopauseTile<'a> {
                     continue;
                 }
                 let ps_j = ps_row[lj];
-                let p_top = a0 + b0 * ps_j;
-                let p_bot = a1 + b1 * ps_j;
+                let p0 = a0 + b0 * ps_j;
+                let p1 = a1 + b1 * ps_j;
+                let ((p_top, p_bot), is_top) =
+                    ordered_hybrid_layer_pressures(p0, p1, k_glob, ctx.nlev, ctx.reversed);
                 let qk = q_row.map(|qr| qr[lj]);
                 if refs.step_col::<MODE, NEED_GPGEO>(
-                    lj, ctx, k_glob, ak, bk, ps_j, p_top, p_bot, t_row[lj], qk,
+                    lj, ctx, k_glob, ak, bk, ps_j, p_top, p_bot, is_top, t_row[lj], qk,
                 ) {
                     tile_done += 1;
                     active_cols -= 1;
@@ -5137,9 +5183,16 @@ impl TropopauseTileRefs<'_> {
         ps_j: f64,
         p_top: f64,
         p_bot: f64,
+        is_top: bool,
         tk: f64,
         qk_opt: Option<f64>,
     ) -> bool {
+        let nlev = ctx.nlev;
+        let k_canon = if ctx.reversed {
+            nlev - 1 - k_glob
+        } else {
+            k_glob
+        };
         let pf = 0.5 * (p_top + p_bot);
         if tk.is_finite() {
             self.hist[lj].valid |= 1;
@@ -5148,16 +5201,11 @@ impl TropopauseTileRefs<'_> {
             self.hist[lj].valid |= 2;
         }
         if MODE == 3 && qk_opt.unwrap_or(0.0) > ctx.config.troplev_q_lower {
-            self.q_lower_mask[lj].set(k_glob);
+            self.q_lower_mask[lj].set(k_canon);
         }
         let (phi_f, z_k) = if NEED_GPGEO {
-            let (lnpr, alph) = eval_gphpre_layer_fast(
-                p_top,
-                p_bot,
-                k_glob == 0,
-                ctx.has_zero_top,
-                ctx.top_pressure,
-            );
+            let (lnpr, alph) =
+                eval_gphpre_layer_fast(p_top, p_bot, is_top, ctx.has_zero_top, ctx.top_pressure);
             let r_val = match qk_opt {
                 Some(q) => gprcp_point_with(q, ctx.thermo).0,
                 None => ctx.thermo.rd(),
@@ -5172,8 +5220,7 @@ impl TropopauseTileRefs<'_> {
             (0.0, 0.0)
         };
 
-        let nlev = ctx.nlev;
-        if k_glob == nlev - 1 {
+        if k_canon == nlev - 1 {
             self.hist[lj].p1 = pf;
             self.hist[lj].t1 = tk;
             if MODE == 1 {
@@ -5192,10 +5239,10 @@ impl TropopauseTileRefs<'_> {
             return false;
         }
 
-        if k_glob == nlev - 2 {
+        if k_canon == nlev - 2 {
             let ln_pf = if MODE == 2 {
                 let ln_p = fast_ln_f64(pf);
-                if self.eval_wmo_new_cand(lj, ctx, k_glob, z_k, tk, ln_p, false) {
+                if self.eval_wmo_new_cand(lj, ctx, k_canon, z_k, tk, ln_p, false) {
                     return true;
                 }
                 ln_p
@@ -5227,31 +5274,31 @@ impl TropopauseTileRefs<'_> {
             return false;
         }
 
-        // k_glob <= nlev - 3
+        // k_canon <= nlev - 3
         let mut ln_pf = 0.0;
         if MODE == 2 {
             ln_pf = fast_ln_f64(pf);
-            if self.eval_wmo_new_cand(lj, ctx, k_glob, z_k, tk, ln_pf, true) {
+            if self.eval_wmo_new_cand(lj, ctx, k_canon, z_k, tk, ln_pf, true) {
                 return true;
             }
-        } else if MODE == 4 && self.eval_wmo4_step(lj, ctx, k_glob, pf, tk, phi_f) {
+        } else if MODE == 4 && self.eval_wmo4_step(lj, ctx, k_canon, pf, tk, phi_f) {
             return true;
         }
 
         // Exact bottom-up OpenIFS TROPLEV (`MODE == 0`/`1`/`3` primary; `MODE == 2`/`4` fallback)
-        if k_glob == nlev - 3 {
+        if k_canon == nlev - 3 {
             self.record_output(lj, (nlev - 2) as i32, pf, tk, phi_f);
         }
         let h_cur = self.hist[lj];
-        if k_glob <= nlev - 4 && h_cur.p1 > ctx.config.troplev_p_max_pa {
-            self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
+        if k_canon <= nlev - 4 && h_cur.p1 > ctx.config.troplev_p_max_pa {
+            self.record_output(lj, (k_canon + 1) as i32, pf, tk, phi_f);
         }
         if (ctx.config.troplev_p_min_pa..=ctx.config.troplev_p_max_pa).contains(&pf) {
             if MODE == 1 {
                 let qk = qk_opt.unwrap_or(0.0);
                 let q2 = self.q_hist[lj][1];
                 if qk > ctx.config.troplev_q_min && q2 > ctx.config.troplev_q_lower {
-                    self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
+                    self.record_output(lj, (k_canon + 1) as i32, pf, tk, phi_f);
                 }
             } else if MODE == 3 {
                 let qk = qk_opt.unwrap_or(0.0);
@@ -5278,19 +5325,24 @@ impl TropopauseTileRefs<'_> {
                         zpm + ctx.config.troplev_layer_depth_m * ctx.rg * zpm / (ctx.rd * ztm);
 
                     let ilevm2 = nlev - 2;
-                    let mut jjlev = k_glob + 1;
+                    let mut jjlev = k_canon + 1;
                     let mut p_prev_pow = pk1;
                     while jjlev <= ilevm2 && zpm <= zp600m {
-                        let idx_next = jjlev + 1;
-                        let p_t = ak[idx_next] + bk[idx_next] * ps_j;
-                        let p_b = ak[idx_next + 1] + bk[idx_next + 1] * ps_j;
+                        let idx_next_canon = jjlev + 1;
+                        let idx_raw = if ctx.reversed {
+                            nlev - 1 - idx_next_canon
+                        } else {
+                            idx_next_canon
+                        };
+                        let p_t = ak[idx_raw] + bk[idx_raw] * ps_j;
+                        let p_b = ak[idx_raw + 1] + bk[idx_raw + 1] * ps_j;
                         let p_next_pow = (0.5 * (p_t + p_b)).powf(ctx.rkappa);
                         zpm = (0.5 * (p_next_pow + p_prev_pow)).powf(ctx.inv_rkappa);
                         p_prev_pow = p_next_pow;
                         jjlev += 1;
                     }
                     if self.q_lower_mask[lj].get(jjlev - 1) {
-                        self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
+                        self.record_output(lj, (k_canon + 1) as i32, pf, tk, phi_f);
                     }
                 }
             } else {
@@ -5306,11 +5358,11 @@ impl TropopauseTileRefs<'_> {
                     & t2.is_finite())
                 {
                     let (nan_lvl, nan_p, nan_t, nan_phi) = if !pf.is_finite() || !tk.is_finite() {
-                        ((k_glob + 1) as i32, pf, tk, phi_f)
+                        ((k_canon + 1) as i32, pf, tk, phi_f)
                     } else if !p1.is_finite() || !t1.is_finite() {
-                        ((k_glob + 2) as i32, p1, t1, f64::NAN)
+                        ((k_canon + 2) as i32, p1, t1, f64::NAN)
                     } else {
-                        ((k_glob + 3) as i32, p2, t2, f64::NAN)
+                        ((k_canon + 3) as i32, p2, t2, f64::NAN)
                     };
                     self.record_output(lj, nan_lvl, nan_p, nan_t, nan_phi);
                 } else if eval_troplev_stability_hit(
@@ -5323,12 +5375,12 @@ impl TropopauseTileRefs<'_> {
                     ctx.stab_coeff,
                     ctx.rkappa,
                 ) {
-                    self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
+                    self.record_output(lj, (k_canon + 1) as i32, pf, tk, phi_f);
                 }
             }
         } else if (MODE == 0 || MODE == 2 || MODE == 4) && !pf.is_finite() {
-            self.record_output(lj, (k_glob + 1) as i32, pf, tk, phi_f);
-        } else if k_glob == 0 && pf > ctx.config.troplev_p_max_pa {
+            self.record_output(lj, (k_canon + 1) as i32, pf, tk, phi_f);
+        } else if k_canon == 0 && pf > ctx.config.troplev_p_max_pa {
             self.record_output(lj, 1, pf, tk, phi_f);
         }
 
@@ -5383,6 +5435,14 @@ impl StreamingTropopauseAccumulator {
                 temperature[j] = f64::NAN;
                 if let Some(ref mut gz) = geopotential {
                     gz[j] = f64::NAN;
+                }
+            }
+        }
+        if self.reversed {
+            let nlev_plus_1 = self.nlev as i32 + 1;
+            for lvl in level_index.iter_mut() {
+                if *lvl >= 1 {
+                    *lvl = nlev_plus_1 - *lvl;
                 }
             }
         }
@@ -7043,5 +7103,303 @@ mod tests {
         let out_cus = run(cfg_cus);
         assert!((out_def[0] - out_cus[0]).abs() > 1e-3);
         assert!((out_def[1] - out_cus[1]).abs() > 1e-3);
+    }
+
+    #[test]
+    fn reversed_hybrid_gust_ptype_tropopause_match_ascending_and_reject_non_monotonic() {
+        let tc = ThermodynamicConstants::default();
+        let nlev = 6_usize;
+        let ncol = 4_usize;
+        let n_outer = 2_usize;
+        let n_inner = 2_usize;
+
+        let ak_asc = [0.0_f64, 5_000.0, 15_000.0, 30_000.0, 20_000.0, 8_000.0, 0.0];
+        let bk_asc = [0.0_f64, 0.0, 0.05, 0.2, 0.5, 0.8, 1.0];
+        let ak_rev: Vec<f64> = ak_asc.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk_asc.iter().copied().rev().collect();
+        let ps = [101_000.0_f64, 98_500.0, 95_000.0, 100_200.0];
+
+        let u_asc = vec![
+            // col 0..4, nlev=6 (flat layout: ncol x nlev)
+            28.0, 22.0, 16.0, 11.0, 7.0, 4.0, // col 0
+            25.0, 20.0, 15.0, 10.0, 6.0, 3.5, // col 1
+            30.0, 24.0, 18.0, 12.0, 8.0, 5.0, // col 2
+            26.0, 19.0, 14.0, 9.0, 5.5, 3.0, // col 3
+        ];
+        let v_asc = vec![
+            6.0, 5.0, 4.0, 3.0, 2.0, 1.0, // col 0
+            5.0, 4.5, 3.5, 2.5, 1.5, 0.8, // col 1
+            7.0, 5.5, 4.5, 3.2, 2.2, 1.2, // col 2
+            4.0, 3.5, 3.0, 2.0, 1.2, 0.5, // col 3
+        ];
+        let t_asc = vec![
+            215.0, 212.0, 225.0, 250.0, 275.0, 286.0, // col 0 (rain)
+            218.0, 214.0, 222.0, 245.0, 268.0, 271.0, // col 1 (snow)
+            216.0, 213.0, 228.0, 258.0, 276.0, 270.0, // col 2 (freezing rain / ice pellets)
+            220.0, 216.0, 232.0, 255.0, 274.0, 280.0, // col 3 (warm)
+        ];
+        let q_asc = vec![
+            1e-5, 2e-5, 1e-4, 1.5e-3, 6e-3, 1.0e-2, // col 0
+            1e-5, 2e-5, 8e-5, 1.0e-3, 2.5e-3, 3.0e-3, // col 1
+            1e-5, 2e-5, 1e-4, 2.0e-3, 4.5e-3, 3.5e-3, // col 2
+            1e-5, 2e-5, 1.2e-4, 1.8e-3, 5.0e-3, 8.0e-3, // col 3
+        ];
+
+        let reverse_cols = |src: &[f64]| -> Vec<f64> {
+            let mut dst = vec![0.0_f64; src.len()];
+            for j in 0..ncol {
+                for k in 0..nlev {
+                    dst[j * nlev + (nlev - 1 - k)] = src[j * nlev + k];
+                }
+            }
+            dst
+        };
+        let to_strided = |src: &[f64], ks: usize, ke: usize| -> Vec<f64> {
+            let cl = ke - ks;
+            let mut out = vec![0.0_f64; n_outer * cl * n_inner];
+            for o in 0..n_outer {
+                for lk in 0..cl {
+                    for i in 0..n_inner {
+                        let j = o * n_inner + i;
+                        out[(o * cl + lk) * n_inner + i] = src[j * nlev + ks + lk];
+                    }
+                }
+            }
+            out
+        };
+
+        let u_rev = reverse_cols(&u_asc);
+        let v_rev = reverse_cols(&v_asc);
+        let t_rev = reverse_cols(&t_asc);
+        let q_rev = reverse_cols(&q_asc);
+
+        // 1. StreamingWindGustAccumulator: flat & strided, multi-chunk & reset
+        let u10 = [4.0, 3.5, 5.0, 3.0];
+        let v10 = [1.0, 0.8, 1.2, 0.5];
+        let cp = [0.001, 0.0, 0.003, 0.0005];
+        let gust_opts = WindGustOptions {
+            convective_precip: Some(&cp),
+            constants: Some(&tc),
+            ..WindGustOptions::default()
+        };
+        let mut gust_asc = StreamingWindGustAccumulator::new_hybrid_with_options(
+            &ak_asc, &bk_asc, &ps, &u10, &v10, gust_opts, 8,
+        )
+        .unwrap();
+        for (ks, ke) in [(3, 6), (0, 3)] {
+            let uc = u_slice_cols(&u_asc, ncol, nlev, ks, ke);
+            let vc = u_slice_cols(&v_asc, ncol, nlev, ks, ke);
+            if gust_asc.update_chunk(ks, ke, &uc, &vc, ncol, 1).unwrap() {
+                break;
+            }
+        }
+        let ref_gust = gust_asc.finalize().unwrap();
+
+        let mut gust_rev = StreamingWindGustAccumulator::new_hybrid_with_options(
+            &ak_rev, &bk_rev, &ps, &u10, &v10, gust_opts, 8,
+        )
+        .unwrap();
+        for (ks, ke) in [(0, 2), (2, 4), (4, 6)] {
+            let uc = u_slice_cols(&u_rev, ncol, nlev, ks, ke);
+            let vc = u_slice_cols(&v_rev, ncol, nlev, ks, ke);
+            if gust_rev.update_chunk(ks, ke, &uc, &vc, ncol, 1).unwrap() {
+                break;
+            }
+        }
+        assert_close_nan(&gust_rev.finalize().unwrap(), &ref_gust, "rev_gust_flat");
+
+        gust_rev.reset();
+        for (ks, ke) in [(0, 3), (3, 6)] {
+            let uc = to_strided(&u_rev, ks, ke);
+            let vc = to_strided(&v_rev, ks, ke);
+            if gust_rev
+                .update_chunk(ks, ke, &uc, &vc, n_outer, n_inner)
+                .unwrap()
+            {
+                break;
+            }
+        }
+        assert_close_nan(
+            &gust_rev.finalize().unwrap(),
+            &ref_gust,
+            "rev_gust_strided_reset",
+        );
+
+        // 2. StreamingPrecipitationTypeAccumulator: dry & wet-bulb, flat & strided, reset
+        for use_wb in [false, true] {
+            let ptype_opts = PtypeOptions {
+                use_wet_bulb: use_wb,
+                constants: Some(&tc),
+                ..PtypeOptions::default()
+            };
+            let mut pt_asc = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak_asc, &bk_asc, &ps, ptype_opts, 8,
+            )
+            .unwrap();
+            for (ks, ke) in [(3, 6), (0, 3)] {
+                let tc_c = u_slice_cols(&t_asc, ncol, nlev, ks, ke);
+                let qc_c = u_slice_cols(&q_asc, ncol, nlev, ks, ke);
+                if pt_asc
+                    .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), None, ncol, 1)
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            let ref_pt = pt_asc.finalize().unwrap();
+
+            let mut pt_rev = StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak_rev, &bk_rev, &ps, ptype_opts, 8,
+            )
+            .unwrap();
+            for (ks, ke) in [(0, 2), (2, 4), (4, 6)] {
+                let tc_c = u_slice_cols(&t_rev, ncol, nlev, ks, ke);
+                let qc_c = u_slice_cols(&q_rev, ncol, nlev, ks, ke);
+                if pt_rev
+                    .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), None, ncol, 1)
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                pt_rev.finalize().unwrap(),
+                ref_pt,
+                "rev_ptype_flat wb={use_wb}"
+            );
+
+            pt_rev.reset();
+            for (ks, ke) in [(0, 3), (3, 6)] {
+                let tc_c = to_strided(&t_rev, ks, ke);
+                let qc_c = to_strided(&q_rev, ks, ke);
+                if pt_rev
+                    .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), None, n_outer, n_inner)
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            assert_eq!(
+                pt_rev.finalize().unwrap(),
+                ref_pt,
+                "rev_ptype_strided_reset wb={use_wb}"
+            );
+        }
+
+        // 3. StreamingTropopauseAccumulator: all modes 0..=4, zero-top & non-zero-top, strided & reset
+        let orog = [0.0_f64, 500.0, 1200.0, 250.0];
+        let ak_nz_asc = [
+            100.0_f64, 5_000.0, 15_000.0, 30_000.0, 20_000.0, 8_000.0, 0.0,
+        ];
+        let ak_nz_rev: Vec<f64> = ak_nz_asc.iter().copied().rev().collect();
+        for (label, a_asc, a_rev) in [
+            ("zero_top", ak_asc.as_slice(), ak_rev.as_slice()),
+            ("nonzero_top", ak_nz_asc.as_slice(), ak_nz_rev.as_slice()),
+        ] {
+            for mode in 0..=4_u8 {
+                let opts = TropopauseOptions {
+                    mode,
+                    config: Some(TropopauseConfig::default()),
+                    orography_geopotential: Some(&orog),
+                    constants: Some(&tc),
+                };
+                let mut tr_asc = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                    a_asc, &bk_asc, &ps, opts, 8,
+                )
+                .unwrap();
+                for (ks, ke) in [(3, 6), (0, 3)] {
+                    let tc_c = u_slice_cols(&t_asc, ncol, nlev, ks, ke);
+                    let qc_c = u_slice_cols(&q_asc, ncol, nlev, ks, ke);
+                    tr_asc
+                        .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), ncol, 1)
+                        .unwrap();
+                }
+                let ref_tr = tr_asc.finalize().unwrap();
+
+                let mut tr_rev = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                    a_rev, &bk_rev, &ps, opts, 8,
+                )
+                .unwrap();
+                for (ks, ke) in [(0, 2), (2, 4), (4, 6)] {
+                    let tc_c = u_slice_cols(&t_rev, ncol, nlev, ks, ke);
+                    let qc_c = u_slice_cols(&q_rev, ncol, nlev, ks, ke);
+                    tr_rev
+                        .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), ncol, 1)
+                        .unwrap();
+                }
+                let got_tr = tr_rev.finalize().unwrap();
+                let expected_lvl: Vec<i32> = ref_tr
+                    .level_index
+                    .iter()
+                    .map(|&l| if l >= 1 { nlev as i32 + 1 - l } else { l })
+                    .collect();
+                assert_close_nan(
+                    &got_tr.pressure,
+                    &ref_tr.pressure,
+                    &format!("tropo_{label}_m{mode}_p"),
+                );
+                assert_close_nan(
+                    &got_tr.temperature,
+                    &ref_tr.temperature,
+                    &format!("tropo_{label}_m{mode}_t"),
+                );
+                assert_close_nan(
+                    got_tr.geopotential.as_ref().unwrap(),
+                    ref_tr.geopotential.as_ref().unwrap(),
+                    &format!("tropo_{label}_m{mode}_z"),
+                );
+                assert_eq!(
+                    got_tr.level_index, expected_lvl,
+                    "tropo_{label}_m{mode}_lvl"
+                );
+
+                tr_rev.reset();
+                for (ks, ke) in [(0, 3), (3, 6)] {
+                    let tc_c = to_strided(&t_rev, ks, ke);
+                    let qc_c = to_strided(&q_rev, ks, ke);
+                    tr_rev
+                        .update_chunk_with_humidity(ks, ke, &tc_c, Some(&qc_c), n_outer, n_inner)
+                        .unwrap();
+                }
+                let got_str = tr_rev.finalize().unwrap();
+                assert_close_nan(
+                    &got_str.pressure,
+                    &ref_tr.pressure,
+                    &format!("tropo_str_{label}_m{mode}_p"),
+                );
+                assert_eq!(
+                    got_str.level_index, expected_lvl,
+                    "tropo_str_{label}_m{mode}_lvl"
+                );
+            }
+        }
+
+        // 4. Non-monotonic hybrid profiles must still be rejected
+        let ak_bad = [
+            0.0_f64, 30_000.0, 10_000.0, 25_000.0, 15_000.0, 5_000.0, 0.0,
+        ];
+        let bk_bad = [0.0_f64, 0.1, 0.05, 0.4, 0.6, 0.8, 1.0];
+        assert!(StreamingWindGustAccumulator::new_hybrid_with_options(
+            &ak_bad, &bk_bad, &ps, &u10, &v10, gust_opts, 8
+        )
+        .is_err());
+        assert!(
+            StreamingPrecipitationTypeAccumulator::new_hybrid_with_options(
+                &ak_bad,
+                &bk_bad,
+                &ps,
+                PtypeOptions::default(),
+                8
+            )
+            .is_err()
+        );
+        assert!(StreamingTropopauseAccumulator::new_hybrid_with_options(
+            &ak_bad,
+            &bk_bad,
+            &ps,
+            TropopauseOptions::default(),
+            8
+        )
+        .is_err());
     }
 }

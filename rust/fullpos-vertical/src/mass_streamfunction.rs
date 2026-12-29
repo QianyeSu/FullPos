@@ -1345,10 +1345,21 @@ fn run_hybrid_tile_general<
     }
 }
 
+#[inline(always)]
+fn hybrid_layer_ab(ak: &[f64], bk: &[f64], k: usize, reversed: bool) -> (f64, f64, f64, f64) {
+    if reversed {
+        (ak[k + 1], bk[k + 1], ak[k], bk[k])
+    } else {
+        (ak[k], bk[k], ak[k + 1], bk[k + 1])
+    }
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
+fn run_hybrid_interior_level<T: ZeroAllocFloat, const PHYS_TOP_DOWN: bool>(
     k_glob: usize,
+    nlev: usize,
+    reversed: bool,
     n_pure_p: usize,
     ak: &[f64],
     bk: &[f64],
@@ -1374,12 +1385,13 @@ fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
     local_psi: &mut [f64],
     local_cnt: &mut [u64],
 ) {
-    if k_glob < n_pure_p {
-        let p_h0 = pure_p_half[k_glob];
-        let p_h1 = pure_p_half[k_glob + 1];
+    let k_phys = if reversed { nlev - 1 - k_glob } else { k_glob };
+    if k_phys < n_pure_p {
+        let p_h0 = pure_p_half[k_phys];
+        let p_h1 = pure_p_half[k_phys + 1];
         if p_h0 < p_h1 && p_h1 <= ps_min {
-            let p_f = pure_p_full[k_glob];
-            let dp_k = pure_dp[k_glob];
+            let p_f = pure_p_full[k_phys];
+            let dp_k = pure_dp[k_phys];
             for lj in 0..tile_cols {
                 if poison_t[lj] != 0 {
                     continue;
@@ -1389,7 +1401,7 @@ fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
                 else {
                     continue;
                 };
-                advance_msf_fast_interior::<TOP_DOWN>(
+                advance_msf_fast_interior::<PHYS_TOP_DOWN>(
                     p_f,
                     dv,
                     col_start + lj,
@@ -1405,7 +1417,7 @@ fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
             }
             return;
         }
-        run_hybrid_tile_general::<T, TOP_DOWN, false, false>(
+        run_hybrid_tile_general::<T, PHYS_TOP_DOWN, false, false>(
             p_h0,
             0.0,
             p_h1,
@@ -1430,10 +1442,7 @@ fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
         return;
     }
 
-    let a0 = ak[k_glob];
-    let b0 = bk[k_glob];
-    let a1 = ak[k_glob + 1];
-    let b1 = bk[k_glob + 1];
+    let (a0, b0, a1, b1) = hybrid_layer_ab(ak, bk, k_glob, reversed);
     if hybrid_layer_strictly_above(a0, b0, a1, b1, ps_min, ps_max) {
         for lj in 0..tile_cols {
             if poison_t[lj] != 0 {
@@ -1451,7 +1460,7 @@ fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
             ) else {
                 continue;
             };
-            advance_msf_fast_interior::<TOP_DOWN>(
+            advance_msf_fast_interior::<PHYS_TOP_DOWN>(
                 0.5 * (p_h0 + p_h1),
                 dv,
                 col_start + lj,
@@ -1466,7 +1475,7 @@ fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
             );
         }
     } else {
-        run_hybrid_tile_general::<T, TOP_DOWN, false, false>(
+        run_hybrid_tile_general::<T, PHYS_TOP_DOWN, false, false>(
             a0,
             b0,
             a1,
@@ -1492,10 +1501,11 @@ fn run_hybrid_interior_level<T: ZeroAllocFloat, const TOP_DOWN: bool>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
+fn run_hybrid_tile<T: ZeroAllocFloat, const PHYS_TOP_DOWN: bool>(
     ks: usize,
     chunk_levels: usize,
     nlev: usize,
+    reversed: bool,
     ncol: usize,
     n_pure_p: usize,
     ak: &[f64],
@@ -1522,18 +1532,22 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
     local_psi: &mut [f64],
     local_cnt: &mut [u64],
 ) {
-    if TOP_DOWN {
+    if PHYS_TOP_DOWN {
         pt_cursor[..tile_cols].fill(0);
+    }
+    let index_forward = PHYS_TOP_DOWN != reversed;
+    if index_forward {
         let mut lk_start = 0_usize;
         let mut lk_end = chunk_levels;
         if ks == 0 {
             let v_row = &v_plane[col_start..col_start + tile_cols];
+            let (a0, b0, a1, b1) = hybrid_layer_ab(ak, bk, 0, reversed);
             if nlev == 1 {
-                run_hybrid_tile_general::<T, true, true, true>(
-                    ak[0],
-                    bk[0],
-                    ak[1],
-                    bk[1],
+                run_hybrid_tile_general::<T, PHYS_TOP_DOWN, true, true>(
+                    a0,
+                    b0,
+                    a1,
+                    b1,
                     v_row,
                     ps_tile,
                     col_start,
@@ -1553,11 +1567,11 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
                 );
                 return;
             }
-            run_hybrid_tile_general::<T, true, true, false>(
-                ak[0],
-                bk[0],
-                ak[1],
-                bk[1],
+            run_hybrid_tile_general::<T, PHYS_TOP_DOWN, true, false>(
+                a0,
+                b0,
+                a1,
+                b1,
                 v_row,
                 ps_tile,
                 col_start,
@@ -1584,8 +1598,10 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
         for lk in lk_start..lk_end {
             let k_glob = ks + lk;
             let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
-            run_hybrid_interior_level::<T, true>(
+            run_hybrid_interior_level::<T, PHYS_TOP_DOWN>(
                 k_glob,
+                nlev,
+                reversed,
                 n_pure_p,
                 ak,
                 bk,
@@ -1616,11 +1632,12 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
             let lk = chunk_levels - 1;
             let k_glob = ks + lk;
             let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
-            run_hybrid_tile_general::<T, true, false, true>(
-                ak[k_glob],
-                bk[k_glob],
-                ak[k_glob + 1],
-                bk[k_glob + 1],
+            let (a0, b0, a1, b1) = hybrid_layer_ab(ak, bk, k_glob, reversed);
+            run_hybrid_tile_general::<T, PHYS_TOP_DOWN, false, true>(
+                a0,
+                b0,
+                a1,
+                b1,
                 v_row,
                 ps_tile,
                 col_start,
@@ -1646,12 +1663,13 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
             let lk = chunk_levels - 1;
             let k_glob = ks + lk;
             let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
+            let (a0, b0, a1, b1) = hybrid_layer_ab(ak, bk, k_glob, reversed);
             if nlev == 1 {
-                run_hybrid_tile_general::<T, false, true, true>(
-                    ak[k_glob],
-                    bk[k_glob],
-                    ak[k_glob + 1],
-                    bk[k_glob + 1],
+                run_hybrid_tile_general::<T, PHYS_TOP_DOWN, true, true>(
+                    a0,
+                    b0,
+                    a1,
+                    b1,
                     v_row,
                     ps_tile,
                     col_start,
@@ -1671,11 +1689,11 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
                 );
                 return;
             }
-            run_hybrid_tile_general::<T, false, true, false>(
-                ak[k_glob],
-                bk[k_glob],
-                ak[k_glob + 1],
-                bk[k_glob + 1],
+            run_hybrid_tile_general::<T, PHYS_TOP_DOWN, true, false>(
+                a0,
+                b0,
+                a1,
+                b1,
                 v_row,
                 ps_tile,
                 col_start,
@@ -1702,8 +1720,10 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
         for lk in (lk_start..lk_end).rev() {
             let k_glob = ks + lk;
             let v_row = &v_plane[lk * ncol + col_start..lk * ncol + col_start + tile_cols];
-            run_hybrid_interior_level::<T, false>(
+            run_hybrid_interior_level::<T, PHYS_TOP_DOWN>(
                 k_glob,
+                nlev,
+                reversed,
                 n_pure_p,
                 ak,
                 bk,
@@ -1732,11 +1752,12 @@ fn run_hybrid_tile<T: ZeroAllocFloat, const TOP_DOWN: bool>(
         }
         if peel_top {
             let v_row = &v_plane[col_start..col_start + tile_cols];
-            run_hybrid_tile_general::<T, false, false, true>(
-                ak[0],
-                bk[0],
-                ak[1],
-                bk[1],
+            let (a0, b0, a1, b1) = hybrid_layer_ab(ak, bk, 0, reversed);
+            run_hybrid_tile_general::<T, PHYS_TOP_DOWN, false, true>(
+                a0,
+                b0,
+                a1,
+                b1,
                 v_row,
                 ps_tile,
                 col_start,
@@ -2520,7 +2541,14 @@ impl StreamingMassStreamfunctionState {
         let targets = TargetPressures::new(target_pressures_pa)?;
 
         let mut n_pure_p = 0_usize;
-        if !hyb.reversed {
+        if hyb.reversed {
+            while n_pure_p + 1 < nlev
+                && bk[nlev - n_pure_p] == 0.0
+                && bk[nlev - 1 - n_pure_p] == 0.0
+            {
+                n_pure_p += 1;
+            }
+        } else {
             while n_pure_p + 1 < nlev && bk[n_pure_p] == 0.0 && bk[n_pure_p + 1] == 0.0 {
                 n_pure_p += 1;
             }
@@ -2529,12 +2557,24 @@ impl StreamingMassStreamfunctionState {
         let mut pure_p_full = Vec::with_capacity(n_pure_p);
         let mut pure_dp = Vec::with_capacity(n_pure_p);
         if n_pure_p > 0 {
-            pure_p_half.extend_from_slice(&ak[..=n_pure_p]);
-            for k in 0..n_pure_p {
-                pure_p_full.push(0.5 * (ak[k] + ak[k + 1]));
-                pure_dp.push(ak[k + 1] - ak[k]);
+            if hyb.reversed {
+                for p in 0..=n_pure_p {
+                    pure_p_half.push(ak[nlev - p]);
+                }
+            } else {
+                pure_p_half.extend_from_slice(&ak[..=n_pure_p]);
+            }
+            for p in 0..n_pure_p {
+                pure_p_full.push(0.5 * (pure_p_half[p] + pure_p_half[p + 1]));
+                pure_dp.push(pure_p_half[p + 1] - pure_p_half[p]);
             }
         }
+
+        let effective_direction = if !allocate_seams && hyb.reversed {
+            StreamDirection::BottomUp
+        } else {
+            direction
+        };
 
         Self::build_state(
             n_outer,
@@ -2546,7 +2586,7 @@ impl StreamingMassStreamfunctionState {
             Some(hyb),
             None,
             Some(ps.to_vec()),
-            direction,
+            effective_direction,
             below_surface,
             skipna,
             constants,
@@ -2814,15 +2854,9 @@ impl StreamingMassStreamfunctionState {
         let rg = self.constants.g;
         let inv_g = 1.0 / rg;
         let skipna = self.skipna;
-        let top_down = self.direction == StreamDirection::TopDown;
         let reversed = hyb.reversed;
+        let phys_top_down = (self.direction == StreamDirection::TopDown) != reversed;
         let below_surface = self.below_surface;
-
-        if reversed {
-            return Err(FullposError::InvalidArgument(
-                "StreamingMassStreamfunctionState hybrid mode expects top-to-bottom ordering (p[0] < p[nlev])".to_string(),
-            ));
-        }
 
         let n_pure_p = self.n_pure_p;
         let hmap = &self.hmap;
@@ -2858,11 +2892,12 @@ impl StreamingMassStreamfunctionState {
                     ps_max = fmax_fast(ps_max, ps_j);
                 }
 
-                if top_down {
+                if phys_top_down {
                     run_hybrid_tile::<T, true>(
                         ks,
                         chunk_levels,
                         nlev,
+                        reversed,
                         ncol,
                         n_pure_p,
                         ak,
@@ -2894,6 +2929,7 @@ impl StreamingMassStreamfunctionState {
                         ks,
                         chunk_levels,
                         nlev,
+                        reversed,
                         ncol,
                         n_pure_p,
                         ak,
@@ -3147,7 +3183,9 @@ impl StreamingMassStreamfunctionState {
         let n_axis = self.hmap.n_axis();
         let plane_out_len = n_plev * n_axis;
         let inv_g = 1.0 / self.constants.g;
-        let need_t0 = self.direction == StreamDirection::BottomUp;
+        let hyb_reversed = self.hyb.as_ref().is_some_and(|h| h.reversed);
+        let phys_top_down = (self.direction == StreamDirection::TopDown) != hyb_reversed;
+        let need_t0 = !phys_top_down;
 
         if need_t0 || barotropic_wind.is_some() {
             for o in 0..self.n_outer {
@@ -3243,7 +3281,8 @@ impl StreamingMassStreamfunctionState {
                         .to_string(),
                 )
             })?[j];
-            Ok((hyb.ak[0] + hyb.bk[0] * ps_j, ps_j))
+            let top_idx = if hyb.reversed { self.nlev } else { 0 };
+            Ok((hyb.ak[top_idx] + hyb.bk[top_idx] * ps_j, ps_j))
         } else {
             let p1d = self.p1d.as_ref().ok_or_else(|| {
                 FullposError::InvalidArgument(
@@ -3790,5 +3829,162 @@ mod tests {
         let w_dg = compute_1d_lon_widths_rad(&desc_global).unwrap();
         let sum_dg_deg: f64 = w_dg.iter().map(|r| r.to_degrees()).sum();
         assert!((sum_dg_deg - 360.0).abs() <= 1.0e-12);
+    }
+
+    #[test]
+    fn reversed_hybrid_streaming_msf_matches_ascending_both_directions_and_policies() {
+        let tc = ThermodynamicConstants::default();
+        let nlat = 6_usize;
+        let nlon = 12_usize;
+        let nlev = 6_usize;
+        let n_outer = 2_usize;
+        let lats: Vec<f64> = (0..nlat).map(|r| -50.0 + r as f64 * 20.0).collect();
+        let lons: Vec<f64> = (0..nlon).map(|c| c as f64 * 30.0).collect();
+        let ak_asc = [0.0_f64, 5_000.0, 15_000.0, 30_000.0, 20_000.0, 8_000.0, 0.0];
+        let bk_asc = [0.0_f64, 0.0, 0.0, 0.2, 0.5, 0.8, 1.0];
+        let ak_rev: Vec<f64> = ak_asc.iter().copied().rev().collect();
+        let bk_rev: Vec<f64> = bk_asc.iter().copied().rev().collect();
+        let targets = [8_000.0, 25_000.0, 55_000.0, 85_000.0, 99_000.0];
+
+        for axis in [MsfAxis::Meridional, MsfAxis::Zonal] {
+            let hmap = MsfHorizontalMap::from_regular_2d(
+                &lats,
+                &lons,
+                axis,
+                -60.0,
+                60.0,
+                1.0 / TWO_PI,
+                None,
+            )
+            .unwrap();
+            let npoints = hmap.npoints();
+            let total = n_outer * nlev * npoints;
+            let wind_asc: Vec<f64> = (0..total).map(|i| ((i % 17) as f64 - 8.0) * 0.6).collect();
+            let mut wind_rev = vec![0.0_f64; total];
+            for o in 0..n_outer {
+                for k in 0..nlev {
+                    let s_off = (o * nlev + k) * npoints;
+                    let d_off = (o * nlev + (nlev - 1 - k)) * npoints;
+                    wind_rev[d_off..d_off + npoints]
+                        .copy_from_slice(&wind_asc[s_off..s_off + npoints]);
+                }
+            }
+            let ps: Vec<f64> = (0..n_outer * npoints)
+                .map(|j| 85_000.0 + (j % 7) as f64 * 2_800.0)
+                .collect();
+            let bw: Vec<f64> = (0..n_outer * npoints)
+                .map(|j| ((j % 5) as f64 - 2.0) * 0.15)
+                .collect();
+
+            let slice_chunk = |src: &[f64], ks: usize, ke: usize| -> Vec<f64> {
+                let cl = ke - ks;
+                let mut out = vec![0.0_f64; n_outer * cl * npoints];
+                for o in 0..n_outer {
+                    let s_off = (o * nlev + ks) * npoints;
+                    let d_off = o * cl * npoints;
+                    out[d_off..d_off + cl * npoints]
+                        .copy_from_slice(&src[s_off..s_off + cl * npoints]);
+                }
+                out
+            };
+
+            for policy in [
+                BelowSurfacePolicy::Mask,
+                BelowSurfacePolicy::Clamp,
+                BelowSurfacePolicy::Zero,
+            ] {
+                let ref_asc = mass_streamfunction_hybrid(
+                    &wind_asc,
+                    n_outer,
+                    nlev,
+                    &hmap,
+                    &ak_asc,
+                    &bk_asc,
+                    &ps,
+                    &targets,
+                    policy,
+                    false,
+                    Some(&bw),
+                    &tc,
+                )
+                .unwrap();
+
+                // Monolithic reversed hybrid
+                let got_mono = mass_streamfunction_hybrid(
+                    &wind_rev,
+                    n_outer,
+                    nlev,
+                    &hmap,
+                    &ak_rev,
+                    &bk_rev,
+                    &ps,
+                    &targets,
+                    policy,
+                    false,
+                    Some(&bw),
+                    &tc,
+                )
+                .unwrap();
+                for (i, (&a, &b)) in got_mono.iter().zip(ref_asc.iter()).enumerate() {
+                    if a.is_nan() && b.is_nan() {
+                        continue;
+                    }
+                    assert!(
+                        (a - b).abs() <= 1e-10 * (1.0 + b.abs()),
+                        "mono rev msf mismatch ({axis:?}, {policy:?}) idx={i}: {a} vs {b}"
+                    );
+                }
+
+                // Streaming reversed hybrid in both directions, multi-chunk & reset
+                for (dir, chunks) in [
+                    (StreamDirection::BottomUp, [(4, 6), (2, 4), (0, 2)]),
+                    (StreamDirection::TopDown, [(0, 2), (2, 4), (4, 6)]),
+                ] {
+                    let mut st = StreamingMassStreamfunctionState::new_hybrid(
+                        n_outer,
+                        nlev,
+                        hmap.clone(),
+                        &ak_rev,
+                        &bk_rev,
+                        &ps,
+                        &targets,
+                        dir,
+                        policy,
+                        false,
+                        tc,
+                    )
+                    .unwrap();
+                    for (ks, ke) in chunks {
+                        let c = slice_chunk(&wind_rev, ks, ke);
+                        st.update_chunk(&c, ke - ks, Some(ks), Some(ke)).unwrap();
+                    }
+                    let got = st.finalize_with_barotropic(Some(&bw)).unwrap();
+                    for (i, (&a, &b)) in got.iter().zip(ref_asc.iter()).enumerate() {
+                        if a.is_nan() && b.is_nan() {
+                            continue;
+                        }
+                        assert!(
+                            (a - b).abs() <= 1e-9 * (1.0 + b.abs()),
+                            "stream rev msf mismatch ({axis:?}, {policy:?}, {dir:?}) idx={i}: {a} vs {b}"
+                        );
+                    }
+
+                    st.reset();
+                    for (ks, ke) in chunks {
+                        let c = slice_chunk(&wind_rev, ks, ke);
+                        st.update_chunk(&c, ke - ks, None, None).unwrap();
+                    }
+                    let got_reset = st
+                        .finalize_with_barotropic_consume(Some(&bw), true)
+                        .unwrap();
+                    for (i, (&a, &b)) in got_reset.iter().zip(got.iter()).enumerate() {
+                        if a.is_nan() && b.is_nan() {
+                            continue;
+                        }
+                        assert_eq!(a.to_bits(), b.to_bits(), "reset mismatch idx={i}");
+                    }
+                }
+            }
+        }
     }
 }
