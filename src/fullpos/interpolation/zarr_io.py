@@ -3571,35 +3571,10 @@ def _write_rechunk_block(
     write_grp: Any,
     dst_info: Mapping[str, Any],
 ) -> None:
-    """Write a rechunked block, repacking multi-tile POD boxes via Rayon in Rust."""
+    """Write a consolidated rechunk block in one batched slice assignment."""
+    del rs_planner, var_chunks
     if direct_ok:
         assert write_grp is not None
-        repack_fn = getattr(rs_planner, "repack_contiguous_tiles", None)
-        tile_shape = tuple(max(1, min(int(c), int(s))) for c, s in zip(var_chunks, block.shape))
-        if (
-            repack_fn is not None
-            and block.ndim > 0
-            and block.size > 0
-            and not block.dtype.hasobject
-            and block.dtype.itemsize > 0
-            and len(tile_shape) == block.ndim
-            and tile_shape != block.shape
-        ):
-            block_c = np.ascontiguousarray(block)
-            try:
-                tiles = repack_fn(block_c, list(tile_shape))
-            except (ValueError, TypeError):
-                tiles = None
-            if tiles:
-                for starts, sub_shape, raw_bytes in tiles:
-                    sub_t = tuple(int(x) for x in sub_shape)
-                    tile_arr = np.frombuffer(raw_bytes, dtype=block_c.dtype).reshape(sub_t)
-                    tile_slices = tuple(
-                        slice(box_sl.start + int(st), box_sl.start + int(st) + int(sz))
-                        for box_sl, st, sz in zip(box_slices, starts, sub_t)
-                    )
-                    write_grp[name_s][tile_slices] = tile_arr
-                return
         write_grp[name_s][box_slices] = block
         return
 
