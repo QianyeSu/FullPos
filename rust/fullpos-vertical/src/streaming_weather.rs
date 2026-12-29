@@ -2111,25 +2111,17 @@ define_weather_tile!(WindGustTile, {
 impl WindGustTile<'_> {
     #[inline(never)]
     fn step_col(&mut self, lj: usize, pf: f64, uk: f64, vk: f64, p_low: f64, p_high: f64) -> bool {
-        if self.got_950[lj] == 0 && pf == p_low {
-            self.u950[lj] = uk;
-            self.v950[lj] = vk;
-            self.got_950[lj] = 1;
-        }
-        if self.got_850[lj] == 0 && pf == p_high {
-            self.u850[lj] = uk;
-            self.v850[lj] = vk;
-            self.got_850[lj] = 1;
-            self.done[lj] = 1;
-            return true;
-        }
-        if self.prev_p[lj].is_finite() {
-            let dp = pf - self.prev_p[lj];
-            if self.got_950[lj] == 0 && self.prev_p[lj] >= p_low && pf <= p_low {
+        if self.got_950[lj] == 0 {
+            if pf == p_low {
+                self.u950[lj] = uk;
+                self.v950[lj] = vk;
+                self.got_950[lj] = 1;
+            } else if self.prev_p[lj].is_finite() && self.prev_p[lj] >= p_low && pf <= p_low {
                 if self.prev_p[lj] == p_low {
                     self.u950[lj] = self.prev_u[lj];
                     self.v950[lj] = self.prev_v[lj];
                 } else {
+                    let dp = pf - self.prev_p[lj];
                     let w = if dp.abs() > 0.0 {
                         (p_low - self.prev_p[lj]) / dp
                     } else {
@@ -2140,6 +2132,16 @@ impl WindGustTile<'_> {
                 }
                 self.got_950[lj] = 1;
             }
+        }
+        if self.got_850[lj] == 0 && pf == p_high {
+            self.u850[lj] = uk;
+            self.v850[lj] = vk;
+            self.got_850[lj] = 1;
+            self.done[lj] = 1;
+            return true;
+        }
+        if self.prev_p[lj].is_finite() {
+            let dp = pf - self.prev_p[lj];
             if self.got_850[lj] == 0 && self.prev_p[lj] >= p_high && pf <= p_high {
                 if self.prev_p[lj] == p_high {
                     self.u850[lj] = self.prev_u[lj];
