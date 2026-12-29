@@ -60,6 +60,7 @@ from ._xarray_compat import is_dask_array
 from .errors import (
     FullposBackendError,
     FullposNotImplementedError,
+    FullposNumericalError,
     FullposTypeError,
     FullposValueError,
 )
@@ -68,7 +69,7 @@ from .native import add_native_runtime_dir, native_runtime_info
 
 
 _NATIVE_STATUS_LOCK = threading.Lock()
-_NATIVE_FAILURE = None
+_NATIVE_FAILURE: Exception | None = None
 _NATIVE_LAST_OK = False
 _NATIVE_BACKEND = None
 _HELMHOLTZ_BACKEND = None
@@ -77,6 +78,7 @@ _PASSTHROUGH_CALLER_ERRORS = (
     TypeError,
     FullposValueError,
     FullposTypeError,
+    FullposNumericalError,
     FullposNotImplementedError,
 )
 
@@ -525,6 +527,8 @@ def _call_ectrans_tracked(fn: Callable[..., Any], *args: Any, err_msg: str) -> A
         with _NATIVE_STATUS_LOCK:
             _NATIVE_FAILURE = exc
             _NATIVE_LAST_OK = False
+        if isinstance(exc, FullposBackendError):
+            raise
         raise FullposBackendError(f"{err_msg}: {exc}") from exc
     with _NATIVE_STATUS_LOCK:
         _NATIVE_FAILURE = None

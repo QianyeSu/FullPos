@@ -38,6 +38,7 @@ from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_data
 from ..errors import (
     FullposBackendError,
     FullposNotImplementedError,
+    FullposNumericalError,
     FullposTypeError,
     FullposValueError,
 )
@@ -338,7 +339,9 @@ def _fused_diagonal_chunks(
             TypeError,
             FullposValueError,
             FullposTypeError,
+            FullposNumericalError,
             FullposNotImplementedError,
+            FullposBackendError,
         ):
             raise
         except Exception as exc:

@@ -317,16 +317,22 @@ def test_error_imports_preserve_lazy_startup() -> None:
         FullposGridError("bad grid"),
         FullposDimensionError("bad dims"),
         FullposTypeError("bad fullpos type"),
+        FullposNumericalError("non-finite input"),
         FullposNotImplementedError("not implemented yet"),
     ],
 )
 def test_call_ectrans_tracked_passes_through_caller_errors(caller_exc: Exception) -> None:
+    spectral_mod._call_ectrans_tracked(lambda: None, err_msg="init")
+
     def _fail() -> None:
         raise caller_exc
 
     with pytest.raises(type(caller_exc)) as exc_info:
         spectral_mod._call_ectrans_tracked(_fail, err_msg="backend failed")
     assert exc_info.value is caller_exc
+    with spectral_mod._NATIVE_STATUS_LOCK:
+        assert spectral_mod._NATIVE_LAST_OK is True
+        assert spectral_mod._NATIVE_FAILURE is None
 
 
 def test_call_ectrans_tracked_wraps_backend_failures_with_root_cause() -> None:
@@ -341,6 +347,20 @@ def test_call_ectrans_tracked_wraps_backend_failures_with_root_cause() -> None:
     assert isinstance(exc_info.value, RuntimeError)
     assert "backend failed: internal FFT failure" in str(exc_info.value)
     assert exc_info.value.__cause__ is root
+
+    direct = FullposBackendError("direct backend fault")
+
+    def _fail_direct() -> None:
+        raise direct
+
+    with pytest.raises(FullposBackendError) as direct_info:
+        spectral_mod._call_ectrans_tracked(_fail_direct, err_msg="backend failed")
+    assert direct_info.value is direct
+    with spectral_mod._NATIVE_STATUS_LOCK:
+        assert spectral_mod._NATIVE_LAST_OK is False
+        assert spectral_mod._NATIVE_FAILURE is direct
+
+    spectral_mod._call_ectrans_tracked(lambda: None, err_msg="reset")
 
 
 def test_call_ectrans_tracked_concurrent_status_updates_no_torn_state() -> None:
@@ -404,7 +424,7 @@ def test_fused_spectral_filter_propagates_caller_errors_and_wraps_backend_errors
     with pytest.raises(FullposGridError, match="non-decreasing"):
         spectral_filter_fused(np.zeros(bad_grid.size, dtype=np.float64), grid=bad_grid, ntrunc=3)
 
-    # 2. Caller TypeError / NotImplementedError pass through unwrapped
+    # 2. Caller TypeError / NumericalError / direct BackendError pass through unwrapped
     def _raise_type_error(*_args: object, **_kwargs: object) -> object:
         raise FullposTypeError("unsupported dtype")
 
@@ -415,6 +435,34 @@ def test_fused_spectral_filter_propagates_caller_errors_and_wraps_backend_errors
     )
     with pytest.raises(FullposTypeError, match="unsupported dtype"):
         spectral_filter_fused(data, grid=grid, ntrunc=7)
+
+    num_err = FullposNumericalError("non-finite input")
+
+    def _raise_numerical(*_args: object, **_kwargs: object) -> object:
+        raise num_err
+
+    monkeypatch.setattr(
+        filter_spectral_mod,
+        "_import_native_filter_backend",
+        lambda: SimpleNamespace(spectral_filter_fused=_raise_numerical),
+    )
+    with pytest.raises(FullposNumericalError, match="non-finite input") as num_info:
+        spectral_filter_fused(data, grid=grid, ntrunc=7)
+    assert num_info.value is num_err
+
+    direct_backend_err = FullposBackendError("direct fused fault")
+
+    def _raise_direct_backend(*_args: object, **_kwargs: object) -> object:
+        raise direct_backend_err
+
+    monkeypatch.setattr(
+        filter_spectral_mod,
+        "_import_native_filter_backend",
+        lambda: SimpleNamespace(spectral_filter_fused=_raise_direct_backend),
+    )
+    with pytest.raises(FullposBackendError, match="direct fused fault") as direct_info:
+        spectral_filter_fused(data, grid=grid, ntrunc=7)
+    assert direct_info.value is direct_backend_err
 
     # 3. Genuine backend RuntimeError wraps into FullposBackendError with root cause in message
     root = RuntimeError("fused kernel fault")
