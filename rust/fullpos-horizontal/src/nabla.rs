@@ -48,14 +48,14 @@ use fullpos_core::{
 };
 use rayon::prelude::*;
 
+use crate::digest::Digest256;
 use crate::fe::{FeConnectivity, FeMesh};
 use crate::grid_bounds::{
     infer_gaussian_lat_bounds_desc, infer_regular_lat_bounds_desc, infer_regular_lon_bounds_asc,
     normalize_explicit_lat_bounds_desc, normalize_explicit_lon_bounds_asc,
 };
 use crate::plan::{
-    mix64, should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache,
-    Fingerprint,
+    should_parallelize, slice_mask_for_field, validate_batch_and_mask, BoundedLruCache,
 };
 use crate::spatial::{
     chord2_to_arc_rad, cross3, dist2_xyz, dot3, latlon_to_unit_xyz, normalize3, sph_tri_area, sub3,
@@ -245,14 +245,6 @@ fn run_1in_1out_with_masked<T: FullposFloat>(
     } else {
         masked_fn(f, out);
     }
-}
-
-#[inline]
-fn mix_u64(h1: &mut u64, h2: &mut u64, v: u64) {
-    *h1 = h1.rotate_left(13).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ v;
-    *h2 = h2
-        .rotate_left(7)
-        .wrapping_add(v.wrapping_mul(0xbf58_476d_1ce4_e5b9));
 }
 
 // ---------------------------------------------------------------------------
@@ -524,15 +516,8 @@ impl NablaGrid {
         }
     }
 
-    fn fingerprint(&self) -> Fingerprint {
-        let mut h1 = 0x517c_c1b7_2722_0a95_u64;
-        let mut h2 = 0x9e37_79b9_7f4a_7c15_u64;
-        let mix_f64s = |h1: &mut u64, h2: &mut u64, s: &[f64]| {
-            mix_u64(h1, h2, s.len() as u64);
-            for &v in s {
-                mix_u64(h1, h2, v.to_bits());
-            }
-        };
+    pub(crate) fn digest256(&self) -> Digest256 {
+        let mut digest = Digest256::new(0x4e41_424c_4150_4c4e);
         match self {
             Self::RegularGaussian {
                 lats_rad,
@@ -540,13 +525,11 @@ impl NablaGrid {
                 lon0_rad,
                 lat_bounds_rad,
             } => {
-                mix_u64(&mut h1, &mut h2, 1);
-                mix_u64(&mut h1, &mut h2, *nlon as u64);
-                mix_u64(&mut h1, &mut h2, lon0_rad.to_bits());
-                mix_f64s(&mut h1, &mut h2, lats_rad);
-                if let Some(b) = lat_bounds_rad {
-                    mix_f64s(&mut h1, &mut h2, b);
-                }
+                digest.mix_u64(1);
+                digest.mix_u64(*nlon as u64);
+                digest.mix_u64(lon0_rad.to_bits());
+                digest.mix_f64_slice(lats_rad);
+                digest.mix_opt_f64_slice(lat_bounds_rad.as_deref());
             }
             Self::ReducedGaussian {
                 lats_rad,
@@ -554,16 +537,11 @@ impl NablaGrid {
                 lon0_rad,
                 lat_bounds_rad,
             } => {
-                mix_u64(&mut h1, &mut h2, 2);
-                mix_u64(&mut h1, &mut h2, lon0_rad.to_bits());
-                mix_f64s(&mut h1, &mut h2, lats_rad);
-                mix_u64(&mut h1, &mut h2, nloen.len() as u64);
-                for &n in nloen {
-                    mix_u64(&mut h1, &mut h2, n as u64);
-                }
-                if let Some(b) = lat_bounds_rad {
-                    mix_f64s(&mut h1, &mut h2, b);
-                }
+                digest.mix_u64(2);
+                digest.mix_u64(lon0_rad.to_bits());
+                digest.mix_f64_slice(lats_rad);
+                digest.mix_usize_slice(nloen);
+                digest.mix_opt_f64_slice(lat_bounds_rad.as_deref());
             }
             Self::RegularLatLon {
                 lats_rad,
@@ -571,27 +549,20 @@ impl NablaGrid {
                 lat_bounds_rad,
                 lon_bounds_rad,
             } => {
-                mix_u64(&mut h1, &mut h2, 3);
-                mix_f64s(&mut h1, &mut h2, lats_rad);
-                mix_f64s(&mut h1, &mut h2, lons_rad);
-                if let Some(b) = lat_bounds_rad {
-                    mix_f64s(&mut h1, &mut h2, b);
-                }
-                if let Some(b) = lon_bounds_rad {
-                    mix_f64s(&mut h1, &mut h2, b);
-                }
+                digest.mix_u64(3);
+                digest.mix_f64_slice(lats_rad);
+                digest.mix_f64_slice(lons_rad);
+                digest.mix_opt_f64_slice(lat_bounds_rad.as_deref());
+                digest.mix_opt_f64_slice(lon_bounds_rad.as_deref());
             }
             Self::Healpix(hp) => {
-                mix_u64(&mut h1, &mut h2, 4);
-                mix_u64(&mut h1, &mut h2, hp.nside as u64);
-                mix_u64(
-                    &mut h1,
-                    &mut h2,
-                    match hp.order {
-                        HealpixOrder::Ring => 1,
-                        HealpixOrder::Nested => 2,
-                    },
-                );
+                digest.mix_u64(4);
+                digest.mix_u64(hp.nside as u64);
+                digest.mix_u64(hp.npoints as u64);
+                digest.mix_u64(match hp.order {
+                    HealpixOrder::Ring => 1,
+                    HealpixOrder::Nested => 2,
+                });
             }
             Self::Curvilinear {
                 lats_rad,
@@ -601,185 +572,114 @@ impl NablaGrid {
                 periodic_x,
                 tripolar_north,
             } => {
-                mix_u64(&mut h1, &mut h2, 5);
-                mix_u64(&mut h1, &mut h2, *ny as u64);
-                mix_u64(&mut h1, &mut h2, *nx as u64);
-                mix_u64(
-                    &mut h1,
-                    &mut h2,
-                    ((*periodic_x as u64) << 1) | (*tripolar_north as u64),
-                );
-                mix_f64s(&mut h1, &mut h2, lats_rad);
-                mix_f64s(&mut h1, &mut h2, lons_rad);
+                digest.mix_u64(5);
+                digest.mix_u64(*ny as u64);
+                digest.mix_u64(*nx as u64);
+                digest.mix_u64((u64::from(*periodic_x) << 1) | u64::from(*tripolar_north));
+                digest.mix_f64_pair_slice(lats_rad, lons_rad);
             }
             Self::UnstructuredMesh(mesh) => {
-                mix_u64(&mut h1, &mut h2, 6);
-                mix_f64s(&mut h1, &mut h2, &mesh.lats_rad);
-                mix_f64s(&mut h1, &mut h2, &mesh.lons_rad);
+                digest.mix_u64(6);
+                digest.mix_f64_pair_slice(&mesh.lats_rad, &mesh.lons_rad);
                 match &mesh.connectivity {
                     FeConnectivity::Triangles(t) => {
-                        mix_u64(&mut h1, &mut h2, 11);
-                        mix_u64(&mut h1, &mut h2, t.len() as u64);
-                        for tri in t {
-                            mix_u64(
-                                &mut h1,
-                                &mut h2,
-                                (tri[0] as u64) ^ ((tri[1] as u64) << 21) ^ ((tri[2] as u64) << 42),
-                            );
-                        }
+                        digest.mix_u64(11);
+                        digest.mix_u32_triples(t);
                     }
                     FeConnectivity::Quads(q) => {
-                        mix_u64(&mut h1, &mut h2, 12);
-                        mix_u64(&mut h1, &mut h2, q.len() as u64);
-                        for quad in q {
-                            mix_u64(
-                                &mut h1,
-                                &mut h2,
-                                (quad[0] as u64) | ((quad[1] as u64) << 32),
-                            );
-                            mix_u64(
-                                &mut h1,
-                                &mut h2,
-                                (quad[2] as u64) | ((quad[3] as u64) << 32),
-                            );
-                        }
+                        digest.mix_u64(12);
+                        digest.mix_u32_quads(q);
                     }
                     FeConnectivity::Mixed { offsets, vertices } => {
-                        mix_u64(&mut h1, &mut h2, 13);
-                        mix_u64(&mut h1, &mut h2, offsets.len() as u64);
-                        for &o in offsets {
-                            mix_u64(&mut h1, &mut h2, o as u64);
-                        }
-                        mix_u64(&mut h1, &mut h2, vertices.len() as u64);
-                        for &v in vertices {
-                            mix_u64(&mut h1, &mut h2, v as u64);
-                        }
+                        digest.mix_u64(13);
+                        digest.mix_u32_slice(offsets);
+                        digest.mix_u32_slice(vertices);
                     }
                 }
             }
             Self::UnstructuredPoints { lats_rad, lons_rad } => {
-                mix_u64(&mut h1, &mut h2, 7);
-                mix_f64s(&mut h1, &mut h2, lats_rad);
-                mix_f64s(&mut h1, &mut h2, lons_rad);
+                digest.mix_u64(7);
+                digest.mix_f64_pair_slice(lats_rad, lons_rad);
             }
         }
-        Fingerprint(mix64(h1), mix64(h2))
+        digest
     }
 
-    fn exact_eq(&self, other: &Self) -> bool {
-        let slice_bits_eq = |a: &[f64], b: &[f64]| -> bool {
-            a.len() == b.len()
-                && a.iter()
-                    .zip(b.iter())
-                    .all(|(x, y)| x.to_bits() == y.to_bits())
-        };
-        let opt_bits_eq = |a: &Option<Vec<f64>>, b: &Option<Vec<f64>>| -> bool {
-            match (a, b) {
-                (None, None) => true,
-                (Some(x), Some(y)) => slice_bits_eq(x, y),
-                _ => false,
+    fn cache_key(&self) -> NablaCacheKey {
+        let digest = self.digest256();
+        let (variant_tag, dim_a, dim_b, flags) = match self {
+            Self::RegularGaussian {
+                lats_rad,
+                nlon,
+                lat_bounds_rad,
+                ..
+            } => (
+                1,
+                lats_rad.len(),
+                *nlon,
+                u64::from(lat_bounds_rad.is_some()),
+            ),
+            Self::ReducedGaussian {
+                lats_rad,
+                nloen,
+                lat_bounds_rad,
+                ..
+            } => (
+                2,
+                lats_rad.len(),
+                nloen.len(),
+                u64::from(lat_bounds_rad.is_some()),
+            ),
+            Self::RegularLatLon {
+                lats_rad,
+                lons_rad,
+                lat_bounds_rad,
+                lon_bounds_rad,
+            } => (
+                3,
+                lats_rad.len(),
+                lons_rad.len(),
+                (u64::from(lat_bounds_rad.is_some()) << 1) | u64::from(lon_bounds_rad.is_some()),
+            ),
+            Self::Healpix(hp) => (
+                4,
+                hp.nside,
+                hp.npoints,
+                match hp.order {
+                    HealpixOrder::Ring => 1,
+                    HealpixOrder::Nested => 2,
+                },
+            ),
+            Self::Curvilinear {
+                ny,
+                nx,
+                periodic_x,
+                tripolar_north,
+                ..
+            } => (
+                5,
+                *ny,
+                *nx,
+                (u64::from(*periodic_x) << 1) | u64::from(*tripolar_north),
+            ),
+            Self::UnstructuredMesh(mesh) => {
+                let (conn_len, conn_tag) = match &mesh.connectivity {
+                    FeConnectivity::Triangles(t) => (t.len(), 11),
+                    FeConnectivity::Quads(q) => (q.len(), 12),
+                    FeConnectivity::Mixed { offsets, .. } => (offsets.len(), 13),
+                };
+                (6, mesh.lats_rad.len(), conn_len, conn_tag)
+            }
+            Self::UnstructuredPoints { lats_rad, lons_rad } => {
+                (7, lats_rad.len(), lons_rad.len(), 0)
             }
         };
-        match (self, other) {
-            (
-                Self::RegularGaussian {
-                    lats_rad: la,
-                    nlon: na,
-                    lon0_rad: l0a,
-                    lat_bounds_rad: ba,
-                },
-                Self::RegularGaussian {
-                    lats_rad: lb,
-                    nlon: nb,
-                    lon0_rad: l0b,
-                    lat_bounds_rad: bb,
-                },
-            ) => {
-                na == nb
-                    && l0a.to_bits() == l0b.to_bits()
-                    && slice_bits_eq(la, lb)
-                    && opt_bits_eq(ba, bb)
-            }
-            (
-                Self::ReducedGaussian {
-                    lats_rad: la,
-                    nloen: na,
-                    lon0_rad: l0a,
-                    lat_bounds_rad: ba,
-                },
-                Self::ReducedGaussian {
-                    lats_rad: lb,
-                    nloen: nb,
-                    lon0_rad: l0b,
-                    lat_bounds_rad: bb,
-                },
-            ) => {
-                na == nb
-                    && l0a.to_bits() == l0b.to_bits()
-                    && slice_bits_eq(la, lb)
-                    && opt_bits_eq(ba, bb)
-            }
-            (
-                Self::RegularLatLon {
-                    lats_rad: la,
-                    lons_rad: loa,
-                    lat_bounds_rad: lba,
-                    lon_bounds_rad: loba,
-                },
-                Self::RegularLatLon {
-                    lats_rad: lb,
-                    lons_rad: lob,
-                    lat_bounds_rad: lbb,
-                    lon_bounds_rad: lobb,
-                },
-            ) => {
-                slice_bits_eq(la, lb)
-                    && slice_bits_eq(loa, lob)
-                    && opt_bits_eq(lba, lbb)
-                    && opt_bits_eq(loba, lobb)
-            }
-            (Self::Healpix(a), Self::Healpix(b)) => a == b,
-            (
-                Self::Curvilinear {
-                    lats_rad: la,
-                    lons_rad: loa,
-                    ny: nya,
-                    nx: nxa,
-                    periodic_x: pa,
-                    tripolar_north: ta,
-                },
-                Self::Curvilinear {
-                    lats_rad: lb,
-                    lons_rad: lob,
-                    ny: nyb,
-                    nx: nxb,
-                    periodic_x: pb,
-                    tripolar_north: tb,
-                },
-            ) => {
-                nya == nyb
-                    && nxa == nxb
-                    && pa == pb
-                    && ta == tb
-                    && slice_bits_eq(la, lb)
-                    && slice_bits_eq(loa, lob)
-            }
-            (Self::UnstructuredMesh(a), Self::UnstructuredMesh(b)) => {
-                a.connectivity == b.connectivity
-                    && slice_bits_eq(&a.lats_rad, &b.lats_rad)
-                    && slice_bits_eq(&a.lons_rad, &b.lons_rad)
-            }
-            (
-                Self::UnstructuredPoints {
-                    lats_rad: la,
-                    lons_rad: loa,
-                },
-                Self::UnstructuredPoints {
-                    lats_rad: lb,
-                    lons_rad: lob,
-                },
-            ) => slice_bits_eq(la, lb) && slice_bits_eq(loa, lob),
-            _ => false,
+        NablaCacheKey {
+            digest,
+            variant_tag,
+            dim_a,
+            dim_b,
+            flags,
         }
     }
 }
@@ -6142,9 +6042,13 @@ impl NablaPlan {
 // Bounded LRU Plan Cache & Module Convenience Entrypoints
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NablaCacheKey {
-    fp: Fingerprint,
-    grid: NablaGrid,
+    digest: Digest256,
+    variant_tag: u8,
+    dim_a: usize,
+    dim_b: usize,
+    flags: u64,
 }
 
 /// Bounded LRU cache of unit-sphere [`NablaPlan`] instances.
@@ -6182,21 +6086,12 @@ impl NablaPlanCache {
 
     /// Retrieve a cached [`NablaPlan`] for `grid` or build and insert it cleanly.
     pub fn get_or_build(&self, grid: &NablaGrid) -> Result<Arc<NablaPlan>> {
-        let fp = grid.fingerprint();
-        if let Some(hit) = self.cache.get_by(|k| k.fp == fp && k.grid.exact_eq(grid)) {
-            return Ok(hit);
-        }
-        let plan = Arc::new(NablaPlan::build(grid)?);
-        let bytes = plan.estimated_bytes();
-        let key = NablaCacheKey {
-            fp,
-            grid: grid.clone(),
-        };
-        Ok(self
-            .cache
-            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
-                a.fp == b.fp && a.grid.exact_eq(&b.grid)
-            }))
+        let key = grid.cache_key();
+        self.cache.get_or_build_with_bytes(
+            key,
+            || NablaPlan::build(grid),
+            NablaPlan::estimated_bytes,
+        )
     }
 
     /// Number of currently cached plans.

@@ -15,11 +15,12 @@ use core::f64::consts::PI;
 use fullpos_core::{runtime_config, FullposError, FullposFloat, GaussianGridSpec, Result};
 use rayon::prelude::*;
 
+use crate::digest::Digest256;
 use crate::nonlinear::{heaviest_weight_index, MissingValueMode};
 use crate::plan::{
-    build_ring_lon_tables, clamp_fpint12_mono, detect_separable_mesh, fingerprint_inputs,
+    build_ring_lon_tables, clamp_fpint12_mono, detect_separable_mesh, digest_row_grid_inputs,
     should_parallelize, slice_mask_for_field, validate_batch_and_mask, wrap_next, wrap_plus2,
-    wrap_prev, BoundedLruCache, CompactTargetKey, Fingerprint, RingLonTable,
+    wrap_prev, BoundedLruCache, RingLonTable,
 };
 use crate::suhow::{
     fpnear_spiral_coords, normalize_lon_rad, suhowlsm_bilinear_weights,
@@ -2729,12 +2730,13 @@ fn nearest_valid_in_halo<T: FullposFloat>(
 // Bounded LRU Masked Plan Cache (MAX_CACHED_PLANS = 8)
 // ============================================================================
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct MaskedCacheKey {
-    fingerprint: Fingerprint,
-    nloen: Vec<usize>,
-    source_lats_bits: Vec<u64>,
-    target_key: CompactTargetKey,
+    digest: Digest256,
+    n_nloen: usize,
+    n_src_lats: usize,
+    n_tgt_lats: usize,
+    n_tgt_lons: usize,
     method: InterpolationMethod,
     monotonic: MonotonicMode,
     kslwide: usize,
@@ -2782,7 +2784,8 @@ impl MaskedPlanCache {
         } else {
             1
         };
-        let fp = fingerprint_inputs(
+        let digest = digest_row_grid_inputs(
+            0x4d41_534b_504c_414e,
             &source_grid.nloen,
             source_lats,
             target_lats,
@@ -2790,57 +2793,33 @@ impl MaskedPlanCache {
             (method as u64) | 0x200 | ((monotonic as u64) << 8),
             eff_kslwide as u64,
         );
-
-        if let Some(hit) = self.cache.get_by(|k| {
-            k.fingerprint == fp
-                && k.method == method
-                && k.monotonic == monotonic
-                && k.kslwide == eff_kslwide
-                && k.nloen == source_grid.nloen
-                && k.source_lats_bits.len() == source_lats.len()
-                && k.source_lats_bits
-                    .iter()
-                    .zip(source_lats.iter())
-                    .all(|(&b, v)| b == v.to_bits())
-                && k.target_key.matches(target_lats, target_lons)
-        }) {
-            return Ok(hit);
-        }
-
-        let separable = detect_separable_mesh(target_lats, target_lons);
-        let nloen_key = source_grid.nloen.clone();
-        let plan = Arc::new(MaskedHorizontalPlan::build_for_grid_with_hint(
-            source_grid,
-            source_lats,
-            target_lats,
-            target_lons,
-            method,
-            monotonic,
-            eff_kslwide,
-            separable,
-        )?);
-
         let key = MaskedCacheKey {
-            fingerprint: fp,
-            nloen: nloen_key,
-            source_lats_bits: source_lats.iter().map(|v| v.to_bits()).collect(),
-            target_key: CompactTargetKey::from_slices(target_lats, target_lons, separable),
+            digest,
+            n_nloen: source_grid.nloen.len(),
+            n_src_lats: source_lats.len(),
+            n_tgt_lats: target_lats.len(),
+            n_tgt_lons: target_lons.len(),
             method,
             monotonic,
             kslwide: eff_kslwide,
         };
-        let bytes = plan.estimated_bytes();
-        Ok(self
-            .cache
-            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
-                a.fingerprint == b.fingerprint
-                    && a.method == b.method
-                    && a.monotonic == b.monotonic
-                    && a.kslwide == b.kslwide
-                    && a.nloen == b.nloen
-                    && a.source_lats_bits == b.source_lats_bits
-                    && a.target_key.matches(target_lats, target_lons)
-            }))
+        self.cache.get_or_build_with_bytes(
+            key,
+            || {
+                let separable = detect_separable_mesh(target_lats, target_lons);
+                MaskedHorizontalPlan::build_for_grid_with_hint(
+                    source_grid,
+                    source_lats,
+                    target_lats,
+                    target_lons,
+                    method,
+                    monotonic,
+                    eff_kslwide,
+                    separable,
+                )
+            },
+            MaskedHorizontalPlan::estimated_bytes,
+        )
     }
 
     /// Evict all cached masked plans.
