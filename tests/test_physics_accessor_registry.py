@@ -299,6 +299,100 @@ def test_low_level_edr_coordinate_and_primary_group_resolution(
         ds_empty.fp.diagnose_low_level_edr()
 
 
+def test_low_level_edr_duplicate_primary_group_binding_raises_type_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fullpos.register_xarray_accessor()
+    monkeypatch.setattr(xa, "_FN_CACHE", {})
+    monkeypatch.setattr(xa, "_FN_PARAM_CACHE", {})
+
+    recorded: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    target_sig = inspect.signature(fp_physics.diagnose_low_level_edr)
+
+    def _spy(*args: Any, **kwargs: Any) -> str:
+        recorded.append((args, dict(kwargs)))
+        return "EDR_OK"
+
+    _spy.__signature__ = target_sig  # type: ignore[attr-defined]
+    monkeypatch.setattr(fp_physics, "diagnose_low_level_edr", _spy)
+
+    h = np.array([100.0, 500.0, 1000.0], dtype=np.float64)
+    unnamed_da = xr.DataArray(
+        np.ones((2, 3), dtype=np.float64),
+        dims=("x", "height"),
+        coords={"height": h},
+    )
+    ws_other = xr.DataArray(
+        np.full((2, 3), 5.0, dtype=np.float64),
+        dims=("x", "height"),
+        coords={"height": h},
+        name="wind_speed",
+    )
+    edr_da = xr.DataArray(
+        np.full((2, 3), 0.1, dtype=np.float64),
+        dims=("x", "height"),
+        coords={"height": h},
+        name="edr",
+    )
+    edr_other = xr.DataArray(
+        np.full((2, 3), 0.2, dtype=np.float64),
+        dims=("x", "height"),
+        coords={"height": h},
+        name="edr",
+    )
+    tke_da = xr.DataArray(
+        np.full((2, 3), 0.5, dtype=np.float64),
+        dims=("x", "height"),
+        coords={"height": h},
+        name="tke",
+    )
+    tke_other = xr.DataArray(
+        np.full((2, 3), 0.8, dtype=np.float64),
+        dims=("x", "height"),
+        coords={"height": h},
+        name="tke",
+    )
+
+    # Unnamed DataArray defaults to wind_speed -> explicit wind_speed= raises TypeError
+    with pytest.raises(TypeError, match="wind_speed"):
+        unnamed_da.fp.diagnose_low_level_edr(h, wind_speed=ws_other)
+
+    # Named wind_speed DataArray with explicit wind_speed= raises TypeError
+    with pytest.raises(TypeError, match="wind_speed"):
+        ws_other.fp.diagnose_low_level_edr(h, wind_speed=unnamed_da)
+
+    # Named edr DataArray with explicit edr= raises TypeError (no fallthrough to wind_speed)
+    with pytest.raises(TypeError, match="edr"):
+        edr_da.fp.diagnose_low_level_edr(h, edr=edr_other)
+
+    # Named tke DataArray with explicit tke= raises TypeError (no fallthrough to wind_speed)
+    with pytest.raises(TypeError, match="tke"):
+        tke_da.fp.diagnose_low_level_edr(h, tke=tke_other)
+
+    # Passing all group members explicitly raises TypeError instead of dropping self._obj
+    with pytest.raises(TypeError, match="wind_speed"):
+        unnamed_da.fp.diagnose_low_level_edr(
+            h, wind_speed=ws_other, edr=edr_other, tke=tke_other
+        )
+    with pytest.raises(TypeError, match="edr"):
+        edr_da.fp.diagnose_low_level_edr(
+            h, wind_speed=ws_other, edr=edr_other, tke=tke_other
+        )
+
+    assert recorded == []
+
+    # Non-duplicate sibling kwargs still bind self._obj cleanly without conflict
+    assert unnamed_da.fp.diagnose_low_level_edr(h, edr=edr_other) == "EDR_OK"
+    assert recorded[-1][1]["wind_speed"] is unnamed_da
+    assert recorded[-1][1]["edr"] is edr_other
+    assert recorded[-1][1]["tke"] is None
+
+    assert edr_da.fp.diagnose_low_level_edr(h, wind_speed=ws_other) == "EDR_OK"
+    assert recorded[-1][1]["wind_speed"] is ws_other
+    assert recorded[-1][1]["edr"] is edr_da
+    assert recorded[-1][1]["tke"] is None
+
+
 def test_cloud_satadj_mutually_exclusive_optional_auto_detection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

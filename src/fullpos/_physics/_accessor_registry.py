@@ -864,8 +864,14 @@ def _bind_da_primary_group(
     da: Any,
     group: PrimaryGroupSpec,
     bound_values: dict[str, Any],
+    *,
+    method_name: str = "",
 ) -> dict[str, Any]:
-    """Bind ``self._obj`` into a ``PrimaryGroupSpec`` without clobbering explicit kwargs."""
+    """Bind ``self._obj`` into its target ``PrimaryGroupSpec`` member.
+
+    Raises ``TypeError`` if the resolved target member was already supplied
+    explicitly rather than silently rebinding or dropping ``self._obj``.
+    """
     result = {m.name: bound_values[m.name] for m in group.members}
     da_name = str(getattr(da, "name", "") or "").lower()
 
@@ -875,19 +881,15 @@ def _bind_da_primary_group(
             preferred = member.name
             break
 
-    if preferred is not None and result[preferred] is None:
-        result[preferred] = da
-        return result
+    target = preferred if preferred is not None else group.default_member
+    if result[target] is not None:
+        prefix = f"{method_name}()" if method_name else "DataArray accessor"
+        raise TypeError(
+            f"{prefix} got multiple values for argument {target!r} "
+            f"(bound from DataArray and passed explicitly as {target}=...)"
+        )
 
-    if result[group.default_member] is None:
-        result[group.default_member] = da
-        return result
-
-    for member in group.members:
-        if result[member.name] is None:
-            result[member.name] = da
-            return result
-
+    result[target] = da
     return result
 
 
@@ -990,7 +992,9 @@ def _build_da_method(spec: DiagnosticSpec) -> Callable[..., Any]:
                 vals.get("vertical_dim"),
                 int(vals.get("axis", -1)),
             )
-            group_kwargs = _bind_da_primary_group(self._obj, spec.primary_group, vals)
+            group_kwargs = _bind_da_primary_group(
+                self._obj, spec.primary_group, vals, method_name=spec.name
+            )
             call_kwargs.update(group_kwargs)
             return self._call_physics(spec.name, h_val, **call_kwargs)
 
