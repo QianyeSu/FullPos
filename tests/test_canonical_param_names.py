@@ -417,3 +417,121 @@ def test_vertical_hybrid_dynamics_ocean_and_accessor_canonical_params() -> None:
         expected_canonical="land_sea_mask",
     )
     np.testing.assert_allclose(acc_clip_can.values, acc_clip_old.values)
+
+
+def test_registered_physics_accessor_canonical_and_deprecated_aliases() -> None:
+    xr = pytest.importorskip("xarray")
+    fp.register_xarray_accessor()
+
+    def _da(val: list[float]) -> Any:
+        return xr.DataArray(np.asarray(val, dtype=np.float64), dims=("x",))
+
+    u = _da([5.0, 3.0])
+    v = _da([2.0, -1.0])
+    temp = _da([290.0, 285.0])
+    q = _da([0.008, 0.006])
+    ps = _da([101000.0, 100500.0])
+    cptgz_lev = _da([295000.0, 290000.0])
+    cpts = _da([296000.0, 291000.0])
+    qs = _da([0.010, 0.007])
+    cfm = _da([20.0, 15.0])
+    cfh = _da([18.0, 12.0])
+    cfq = _da([18.0, 12.0])
+    cair = _da([1.0, 1.0])
+    csat = _da([1.0, 1.0])
+
+    # DataArray.fp: canonical kwargs (zero warnings) vs deprecated aliases vs duplicate TypeError
+    da_can = _assert_no_deprecation_warnings(
+        lambda: u.fp.diagnose_surface_kinematic_fluxes(
+            v,
+            temperature=temp,
+            specific_humidity=q,
+            surface_pressure=ps,
+            cptgz_lev=cptgz_lev,
+            cpts=cpts,
+            qs=qs,
+            cfm=cfm,
+            cfh=cfh,
+            cfq=cfq,
+            cair=cair,
+            csat=csat,
+        )
+    )
+    da_old = _assert_deprecated_call(
+        lambda: u.fp.diagnose_surface_kinematic_fluxes(
+            v,
+            t=temp,
+            q=q,
+            ps=ps,
+            cptgz_lev=cptgz_lev,
+            cpts=cpts,
+            qs=qs,
+            cfm=cfm,
+            cfh=cfh,
+            cfq=cfq,
+            cair=cair,
+            csat=csat,
+        ),
+        expected_canonical="temperature",
+    )
+    xr.testing.assert_allclose(da_can, da_old)
+    with pytest.raises(TypeError, match="surface_pressure.*ps"):
+        u.fp.diagnose_surface_kinematic_fluxes(
+            v,
+            temperature=temp,
+            specific_humidity=q,
+            surface_pressure=ps,
+            ps=ps,
+            cptgz_lev=cptgz_lev,
+            cpts=cpts,
+            qs=qs,
+            cfm=cfm,
+            cfh=cfh,
+            cfq=cfq,
+            cair=cair,
+            csat=csat,
+        )
+
+    # Dataset.fp: canonical kwarg override vs deprecated alias override vs duplicate TypeError
+    ds = xr.Dataset(
+        {
+            "u": u,
+            "v": v,
+            "my_temp": temp,
+            "my_q": q,
+            "my_ps": ps,
+            "cptgz_lev": cptgz_lev,
+            "cpts": cpts,
+            "qs": qs,
+            "cfm": cfm,
+            "cfh": cfh,
+            "cfq": cfq,
+            "cair": cair,
+            "csat": csat,
+        }
+    )
+    ds_can = _assert_no_deprecation_warnings(
+        lambda: ds.fp.diagnose_surface_kinematic_fluxes(
+            temperature="my_temp",
+            specific_humidity="my_q",
+            surface_pressure="my_ps",
+        )
+    )
+    ds_old = _assert_deprecated_call(
+        lambda: ds.fp.diagnose_surface_kinematic_fluxes(
+            t="my_temp",
+            q="my_q",
+            ps="my_ps",
+        ),
+        expected_canonical="temperature",
+    )
+    xr.testing.assert_allclose(ds_can, da_can)
+    xr.testing.assert_allclose(ds_can, ds_old)
+    with pytest.raises(TypeError, match="surface_pressure.*ps"):
+        ds.fp.diagnose_surface_kinematic_fluxes(
+            temperature="my_temp",
+            specific_humidity="my_q",
+            surface_pressure="my_ps",
+            ps="my_ps",
+        )
+

@@ -12,6 +12,8 @@ from dataclasses import dataclass
 import inspect
 from typing import Any
 
+from fullpos._param_aliases import require_arg, resolve_alias, resolve_required_alias
+
 _UNSET: Any = object()
 
 
@@ -25,6 +27,7 @@ class VarSpec:
     default: Any = _UNSET
     positional_on_da: bool = True
     auto_detect: bool = True
+    deprecated_alias: str | None = None
 
     @property
     def is_required(self) -> bool:
@@ -164,8 +167,13 @@ def _opt(
     )
 
 
-def _req(name: str, aliases: tuple[str, ...] = ()) -> VarSpec:
-    return VarSpec(name=name, aliases=aliases)
+def _req(
+    name: str,
+    aliases: tuple[str, ...] = (),
+    *,
+    deprecated_alias: str | None = None,
+) -> VarSpec:
+    return VarSpec(name=name, aliases=aliases, deprecated_alias=deprecated_alias)
 
 
 # ---------------------------------------------------------------------------
@@ -417,9 +425,9 @@ PHYSICS_ACCESSOR_REGISTRY: tuple[DiagnosticSpec, ...] = (
         required_vars=(
             _req("u", _U_ALIASES),
             _req("v", _V_ALIASES),
-            _req("t", ("t", "temperature", "temp")),
-            _req("q", ("q", "specific_humidity")),
-            _req("ps", ("ps", "sp", "surface_pressure", "p_surf")),
+            _req("temperature", ("temperature", "t", "temp"), deprecated_alias="t"),
+            _req("specific_humidity", ("specific_humidity", "q"), deprecated_alias="q"),
+            _req("surface_pressure", ("surface_pressure", "ps", "sp", "p_surf"), deprecated_alias="ps"),
             _req("cptgz_lev", ("cptgz_lev", "cptgz")),
             _req("cpts"),
             _req("qs"),
@@ -518,7 +526,7 @@ PHYSICS_ACCESSOR_REGISTRY: tuple[DiagnosticSpec, ...] = (
             _req("tsa_m1m"),
             _req("t_lev", ("t_lev", "t", "temperature")),
             _req("q_lev", ("q_lev", "q", "specific_humidity")),
-            _req("p_surf", ("p_surf", "sp", "ps", "surface_pressure")),
+            _req("surface_pressure", ("surface_pressure", "p_surf", "sp", "ps"), deprecated_alias="p_surf"),
             _req("tsk_m1m", ("tsk_m1m", "tskm1m", "skt")),
             _req("srfd", ("srfd", "ssrd", "solar_rad")),
             _req("raq"),
@@ -566,7 +574,7 @@ PHYSICS_ACCESSOR_REGISTRY: tuple[DiagnosticSpec, ...] = (
             _req("wlmx"),
             _req("t_lev", ("t_lev", "t", "temperature")),
             _req("q_lev", ("q_lev", "q", "specific_humidity")),
-            _req("p_surf", ("p_surf", "sp", "ps", "surface_pressure")),
+            _req("surface_pressure", ("surface_pressure", "p_surf", "sp", "ps"), deprecated_alias="p_surf"),
             _req("tsk_m1m", ("tsk_m1m", "tskm1m", "skt")),
             _req("tsa_m1m"),
             _req("qs"),
@@ -915,12 +923,24 @@ def _build_da_signature(spec: DiagnosticSpec) -> inspect.Signature:
                 )
             )
     else:
+        seen_alias = False
         for req in spec.required_vars:
             if req.name == spec.primary_arg:
                 continue
-            params.append(
-                inspect.Parameter(req.name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-            )
+            if req.deprecated_alias is not None:
+                seen_alias = True
+            if seen_alias:
+                params.append(
+                    inspect.Parameter(
+                        req.name,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        default=None,
+                    )
+                )
+            else:
+                params.append(
+                    inspect.Parameter(req.name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                )
         for opt in spec.optional_vars:
             if opt.positional_on_da:
                 params.append(
@@ -943,6 +963,15 @@ def _build_da_signature(spec: DiagnosticSpec) -> inspect.Signature:
         params.append(
             inspect.Parameter(p.name, inspect.Parameter.KEYWORD_ONLY, default=p.default)
         )
+    for req in spec.required_vars:
+        if req.deprecated_alias is not None:
+            params.append(
+                inspect.Parameter(
+                    req.deprecated_alias,
+                    inspect.Parameter.KEYWORD_ONLY,
+                    default=None,
+                )
+            )
     return inspect.Signature(params)
 
 
@@ -971,11 +1000,21 @@ def _build_ds_signature(spec: DiagnosticSpec) -> inspect.Signature:
         params.append(
             inspect.Parameter(p.name, inspect.Parameter.KEYWORD_ONLY, default=p.default)
         )
+    for req in spec.required_vars:
+        if req.deprecated_alias is not None:
+            params.append(
+                inspect.Parameter(
+                    req.deprecated_alias,
+                    inspect.Parameter.KEYWORD_ONLY,
+                    default=None,
+                )
+            )
     return inspect.Signature(params)
 
 
 def _build_da_method(spec: DiagnosticSpec) -> Callable[..., Any]:
     sig = _build_da_signature(spec)
+    has_deprecated_alias = any(req.deprecated_alias is not None for req in spec.required_vars)
 
     def _method(self: Any, *args: Any, **kwargs: Any) -> Any:
         bound = sig.bind(self, *args, **kwargs)
@@ -998,10 +1037,24 @@ def _build_da_method(spec: DiagnosticSpec) -> Callable[..., Any]:
             call_kwargs.update(group_kwargs)
             return self._call_physics(spec.name, h_val, **call_kwargs)
 
-        req_args = [
-            self._obj if req.name == spec.primary_arg else vals[req.name]
-            for req in spec.required_vars
-        ]
+        req_args: list[Any] = []
+        for req in spec.required_vars:
+            if req.name == spec.primary_arg:
+                req_args.append(self._obj)
+            elif req.deprecated_alias is not None:
+                req_args.append(
+                    resolve_required_alias(
+                        vals[req.name],
+                        vals[req.deprecated_alias],
+                        canonical_name=req.name,
+                        alias_name=req.deprecated_alias,
+                        func_name=spec.name,
+                    )
+                )
+            elif has_deprecated_alias:
+                req_args.append(require_arg(vals[req.name], name=req.name, func_name=spec.name))
+            else:
+                req_args.append(vals[req.name])
         for opt in spec.optional_vars:
             call_kwargs[opt.name] = vals[opt.name]
         return self._call_physics(spec.name, *req_args, **call_kwargs)
@@ -1032,7 +1085,16 @@ def _build_ds_method(spec: DiagnosticSpec) -> Callable[..., Any]:
                 and vdim not in cands
             ):
                 cands = (vdim, *cands)
-            req_specs.append((vals[req.name], cands, req.display_label))
+            raw_val = vals[req.name]
+            if req.deprecated_alias is not None:
+                raw_val = resolve_alias(
+                    raw_val,
+                    vals[req.deprecated_alias],
+                    canonical_name=req.name,
+                    alias_name=req.deprecated_alias,
+                    func_name=spec.name,
+                )
+            req_specs.append((raw_val, cands, req.display_label))
         req_args = self._resolve_ds(tuple(req_specs))
 
         call_kwargs: dict[str, Any] = {p.name: vals[p.name] for p in spec.params}
