@@ -1,6 +1,80 @@
 Horizontal Interpolation
 ========================
 
+Canonical Entrypoints & Decision Table
+--------------------------------------
+
+Top-level horizontal regridding in ``fullpos`` centers on four canonical
+entrypoints:
+
+1. :func:`fullpos.regrid` — one-shot scalar regridding across all supported grids and methods.
+2. :func:`fullpos.regrid_vector` — coupled 2D ``(u, v)`` 3D spherical Cartesian vector regridding.
+3. :func:`fullpos.stream_regrid` — bounded-memory out-of-core Zarr v3 / Icechunk streaming regridding.
+4. :class:`fullpos.Regridder` — reusable grid-pair regridder with canonical execution methods
+   ``__call__``, ``apply``, ``apply_vector``, and ``iter_regrid_slabs``.
+
+.. list-table:: Horizontal Regridding Entrypoint Decision Table
+   :header-rows: 1
+   :widths: 28 26 46
+
+   * - Workflow
+     - Canonical Entrypoint
+     - Notes
+   * - One-shot scalar regridding (DataArray, Dataset, or NumPy)
+     - ``fullpos.regrid`` (or ``da.fp.regrid`` / ``ds.fp.regrid``)
+     - Unified dispatcher across spectral, OpenIFS horizontal, conservative, masked, and unstructured methods. Defaults: ``method="linear"``, ``missing_policy="error"``.
+   * - Coupled 2D vector ``(u, v)`` regridding
+     - ``fullpos.regrid_vector`` (or ``Regridder.apply_vector``)
+     - Interpolates in 3D unit-sphere Cartesian ``(vx, vy, vz)`` space to avoid polar azimuth singularities.
+   * - Out-of-core Zarr v3 / Icechunk streaming
+     - ``fullpos.stream_regrid`` (or ``ds.fp.stream_regrid``)
+     - Streams chunked inputs into memory or an ``output_store`` with automatic memory-adaptive planning.
+   * - Repeated regridding or saved/mmapped weights
+     - ``fullpos.Regridder``
+     - Reuse plans or ``.fpw`` / ESMF / SCRIP weights via ``rg(obj)``, ``rg.apply(obj)``, ``rg.apply_vector(u, v)``, or ``rg.iter_regrid_slabs(...)``.
+   * - Specialized low-level method helpers
+     - ``fullpos.interpolation.<helper>``
+     - Import ``horizontal_interpolate``, ``bilinear_interpolate``, ``conservative_interpolate``, ``knn_interpolate``, etc. directly from ``fullpos.interpolation`` with zero warnings.
+
+.. note::
+
+   **Default differences between ``regrid`` and ``horizontal_interpolate``:**
+   ``fullpos.regrid`` defaults to ``method="linear"`` (ECTRANS spectral on
+   Gaussian pairs, bilinear otherwise) and ``missing_policy="error"``, whereas
+   ``fullpos.interpolation.horizontal_interpolate`` defaults to
+   ``method="bilinear"`` and ``missing_policy=None``. Both defaults remain
+   unchanged to preserve numerical compatibility; pass ``method=`` and
+   ``missing_policy=`` explicitly when switching from ``horizontal_interpolate``
+   to ``regrid``.
+
+Deprecated Aliases & Migration Table
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 38 62
+
+   * - Deprecated Alias / Method
+     - Canonical Replacement
+   * - ``fullpos.vector_interpolate``
+     - ``fullpos.regrid_vector``
+   * - ``fullpos.regrid_zarr``
+     - ``fullpos.stream_regrid(..., output_store=...)``
+   * - ``da.fp.regrid_zarr`` / ``ds.fp.regrid_zarr``
+     - ``da.fp.stream_regrid(..., output_store=...)`` / ``ds.fp.stream_regrid(..., output_store=...)``
+   * - ``Regridder.apply_values``
+     - ``Regridder.apply`` (or ``rg(values)``)
+   * - ``fullpos.horizontal_interpolate``
+     - ``fullpos.regrid`` (or ``fullpos.interpolation.horizontal_interpolate``)
+   * - ``fullpos.bilinear_interpolate``, ``nearest_interpolate``, ``quadratic12_interpolate``, ``average_interpolate``
+     - ``fullpos.regrid(..., method=...)`` or ``fullpos.interpolation.<name>``
+   * - ``fullpos.conservative_interpolate``, ``mass_weighted_conservative_interpolate``, ``healpix_interpolate``
+     - ``fullpos.regrid(..., method="conservative")`` or ``fullpos.interpolation.<name>``
+   * - ``fullpos.masked_surface_interpolate``
+     - ``fullpos.regrid(..., method="masked")`` or ``fullpos.interpolation.masked_surface_interpolate``
+   * - ``fullpos.knn_interpolate``, ``voronoi_interpolate``, ``fe_interpolate``, ``restructure_interpolate``
+     - ``fullpos.regrid(..., method=...)`` or ``fullpos.interpolation.<name>``
+
 Backend Architecture
 --------------------
 

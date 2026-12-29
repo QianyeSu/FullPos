@@ -65,9 +65,16 @@ blocked = sorted(
     & set(sys.modules)
 )
 assert not blocked, f"unexpected eager imports on `import fullpos`: {blocked}"
-for sym in ("regrid_vector", "vector_interpolate", "uv_to_cartesian_3d", "cartesian_3d_to_uv"):
+for sym in ("regrid_vector", "uv_to_cartesian_3d", "cartesian_3d_to_uv"):
     assert sym in fullpos.__all__
     assert callable(getattr(fullpos, sym))
+assert "vector_interpolate" not in fullpos.__all__
+assert "vector_interpolate" not in dir(fullpos)
+import warnings
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always", DeprecationWarning)
+    assert callable(getattr(fullpos, "vector_interpolate"))
+assert any(issubclass(w.category, DeprecationWarning) and "regrid_vector" in str(w.message) for w in caught)
 blocked_after = sorted(
     {"xarray", "pandas", "dask", "scipy", "fullpos._fullpos_rs"}
     & set(sys.modules)

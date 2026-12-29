@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
+import warnings
 
 _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "Acraneb2CloudOpticsConstants": (".physics", "Acraneb2CloudOpticsConstants"),
@@ -122,10 +123,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "apache_pressure_interpolate": (".vertical", "apache_pressure_interpolate"),
     "apply_qm_limiter": (".vertical", "apply_qm_limiter"),
     "apply_stretched_filter": (".filters", "apply_stretched_filter"),
-    "average_interpolate": (".interpolation", "average_interpolate"),
     "backend_info": (".diagnostics", "backend_info"),
     "bandpass_spectral_filter": (".filters", "bandpass_spectral_filter"),
-    "bilinear_interpolate": (".interpolation", "bilinear_interpolate"),
     "build_stretched_filter_matrix": (".filters", "build_stretched_filter_matrix"),
     "caas_filter": (".interpolation.conservative", "caas_filter"),
     "cap_saturation_humidity": (".vertical", "cap_saturation_humidity"),
@@ -142,7 +141,6 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "coerce_upper_level_edr_constants": (".physics", "coerce_upper_level_edr_constants"),
     "column_cumsum": (".vertical", "column_cumsum"),
     "column_integral": (".vertical", "column_integral"),
-    "conservative_interpolate": (".interpolation.conservative", "conservative_interpolate"),
     "correct_surface_orography": (".surface", "correct_surface_orography"),
     "crop_area": (".area", "crop_area"),
     "ctvtot": (".vertical", "ctvtot"),
@@ -197,7 +195,6 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "diagnose_wind_gust": (".vertical", "diagnose_wind_gust"),
     "doctor": (".diagnostics", "doctor"),
-    "fe_interpolate": (".interpolation.unstructured", "fe_interpolate"),
     "fe_longest_diagonal": (".interpolation.unstructured", "fe_longest_diagonal"),
     "filter_spectral_coefficients": (".filters", "filter_spectral_coefficients"),
     "finalize_budget": (".vertical", "finalize_budget"),
@@ -219,12 +216,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "gridbox_statistics": (".interpolation.gridbox_stats", "gridbox_statistics"),
     "healpix_fit": (".spectral", "healpix_fit"),
     "healpix_grid": (".grids", "healpix_grid"),
-    "healpix_interpolate": (".interpolation.conservative", "healpix_interpolate"),
     "healpix_reorder": (".interpolation.conservative", "healpix_reorder"),
     "healpix_synthesis": (".spectral", "healpix_synthesis"),
     "healpix_vordiv_synthesis": (".spectral", "healpix_vordiv_synthesis"),
     "helmholtz_decomposition": (".spectral", "helmholtz_decomposition"),
-    "horizontal_interpolate": (".interpolation", "horizontal_interpolate"),
     "horizontal_masked_regular_kernel": (
         ".interpolation.kernels",
         "horizontal_masked_regular_kernel",
@@ -245,7 +240,6 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "iter_spectral_synthesis_slabs": (".spectral", "iter_spectral_synthesis_slabs"),
     "iter_spectral_wind_synthesis_slabs": (".spectral", "iter_spectral_wind_synthesis_slabs"),
     "kinetic_energy_spectrum": (".spectral", "kinetic_energy_spectrum"),
-    "knn_interpolate": (".interpolation.unstructured", "knn_interpolate"),
     "laea_grid": (".grids", "laea_grid"),
     "lam_crop_ci_domain": (".lam_ezone", "lam_crop_ci_domain"),
     "lam_derivatives": (".spectral", "lam_derivatives"),
@@ -271,12 +265,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "load_spectral_filter": (".filters", "load_spectral_filter"),
     "load_weights": (".regridder", "load_weights"),
     "low_pass_filter_profile": (".filters", "low_pass_filter_profile"),
-    "masked_surface_interpolate": (".masks", "masked_surface_interpolate"),
     "mass_streamfunction": (".vertical", "mass_streamfunction"),
-    "mass_weighted_conservative_interpolate": (
-        ".interpolation.conservative",
-        "mass_weighted_conservative_interpolate",
-    ),
     "mercator_grid": (".grids", "mercator_grid"),
     "modify_precipitation_field": (".surface", "modify_precipitation_field"),
     "nabla_curl": (".operators", "nabla_curl"),
@@ -284,7 +273,6 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "nabla_gradient": (".operators", "nabla_gradient"),
     "nabla_laplacian": (".operators", "nabla_laplacian"),
     "named_grid": (".grids", "named_grid"),
-    "nearest_interpolate": (".interpolation", "nearest_interpolate"),
     "ocean_potential_density": (".ocean", "ocean_potential_density"),
     "ocean_sigma_to_depth": (".ocean", "ocean_sigma_to_depth"),
     "ocean_vertical_interpolate": (".ocean", "ocean_vertical_interpolate"),
@@ -298,20 +286,17 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "pressure_pp2dint": (".vertical", "pressure_pp2dint"),
     "probe_hardware_snapshot": ("._resource_budget", "probe_hardware_snapshot"),
     "probe_system_memory": (".interpolation.zarr_io", "probe_system_memory"),
-    "quadratic12_interpolate": (".interpolation", "quadratic12_interpolate"),
     "read_cooperative_ledger": (".interpolation.zarr_io", "read_cooperative_ledger"),
     "register_xarray_accessor": ("._xarray_compat", "register_xarray_accessor"),
     "regrid": (".interpolation.api", "regrid"),
     "regrid_staggered_vector": (".ocean_cgrid", "regrid_staggered_vector"),
     "regrid_values": (".interpolation.api", "regrid_values"),
     "regrid_vector": (".interpolation", "regrid_vector"),
-    "regrid_zarr": (".interpolation.zarr_io", "regrid_zarr"),
     "regular_latlon_grid": (".grids", "regular_latlon_grid"),
     "remap_model_levels_3d": (".vertical", "remap_model_levels_3d"),
     "reset_runtime_config": ("._runtime_config", "reset_runtime_config"),
     "resolve_slab_chunk_size": ("._resource_budget", "resolve_slab_chunk_size"),
     "resource_budget": ("._resource_budget", "resource_budget"),
-    "restructure_interpolate": (".interpolation.unstructured", "restructure_interpolate"),
     "rotate_tensor_field": (".interpolation.horizontal", "rotate_tensor_field"),
     "rotate_vector_field": (".interpolation.horizontal", "rotate_vector_field"),
     "rotate_winds_to_grid": (".interpolation.horizontal", "rotate_winds_to_grid"),
@@ -358,14 +343,12 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "transverse_mercator_grid": (".grids", "transverse_mercator_grid"),
     "unstructured_grid": (".grids", "unstructured_grid"),
     "uv_to_cartesian_3d": (".interpolation", "uv_to_cartesian_3d"),
-    "vector_interpolate": (".interpolation", "vector_interpolate"),
     "verderfe": (".vertical", "verderfe"),
     "verints": (".vertical", "verints"),
     "vertical_capabilities": (".vertical", "vertical_capabilities"),
     "vertical_conservative_remap": (".vertical", "vertical_conservative_remap"),
     "vertical_interpolate": (".vertical", "vertical_interpolate"),
     "vertical_velocity": (".vertical", "vertical_velocity"),
-    "voronoi_interpolate": (".interpolation.unstructured", "voronoi_interpolate"),
 }
 
 __all__ = sorted(_OBJECT_EXPORTS)
@@ -771,8 +754,21 @@ def __getattr__(name: str) -> Any:
         value = getattr(import_module(mod_rel, __package__), attr_name)
         globals()[name] = value
         return value
+    from . import _DEPRECATED_EXPORTS
+
+    deprecated = _DEPRECATED_EXPORTS.get(name)
+    if deprecated is not None:
+        module_name, object_name, replacement = deprecated
+        warnings.warn(
+            f"fullpos.api.{name} is deprecated; use {replacement} instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return getattr(import_module(module_name), object_name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+    from . import _DEPRECATED_EXPORTS
+
+    return sorted((set(globals()) | set(__all__)) - set(_DEPRECATED_EXPORTS))

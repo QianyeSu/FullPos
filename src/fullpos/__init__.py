@@ -9,6 +9,7 @@ from __future__ import annotations
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
+import warnings
 
 try:
     __version__ = version("fullpos")
@@ -135,10 +136,8 @@ _OBJECT_EXPORTS = {
     "apache_pressure_interpolate": ("fullpos.vertical", "apache_pressure_interpolate"),
     "apply_qm_limiter": ("fullpos.vertical", "apply_qm_limiter"),
     "apply_stretched_filter": ("fullpos.filters", "apply_stretched_filter"),
-    "average_interpolate": ("fullpos.interpolation", "average_interpolate"),
     "backend_info": ("fullpos.diagnostics", "backend_info"),
     "bandpass_spectral_filter": ("fullpos.filters", "bandpass_spectral_filter"),
-    "bilinear_interpolate": ("fullpos.interpolation", "bilinear_interpolate"),
     "build_stretched_filter_matrix": ("fullpos.filters", "build_stretched_filter_matrix"),
     "caas_filter": ("fullpos.interpolation", "caas_filter"),
     "cap_saturation_humidity": ("fullpos.vertical", "cap_saturation_humidity"),
@@ -155,7 +154,6 @@ _OBJECT_EXPORTS = {
     "coerce_upper_level_edr_constants": ("fullpos.physics", "coerce_upper_level_edr_constants"),
     "column_cumsum": ("fullpos.vertical", "column_cumsum"),
     "column_integral": ("fullpos.vertical", "column_integral"),
-    "conservative_interpolate": ("fullpos.interpolation", "conservative_interpolate"),
     "correct_surface_orography": ("fullpos.surface", "correct_surface_orography"),
     "crop_area": ("fullpos.area", "crop_area"),
     "ctvtot": ("fullpos.vertical", "ctvtot"),
@@ -216,7 +214,6 @@ _OBJECT_EXPORTS = {
     ),
     "diagnose_wind_gust": ("fullpos.vertical", "diagnose_wind_gust"),
     "doctor": ("fullpos.diagnostics", "doctor"),
-    "fe_interpolate": ("fullpos.interpolation", "fe_interpolate"),
     "fe_longest_diagonal": ("fullpos.interpolation", "fe_longest_diagonal"),
     "filter_spectral_coefficients": ("fullpos.filters", "filter_spectral_coefficients"),
     "fpfilter_profile": ("fullpos.filters", "fpfilter_profile"),
@@ -237,12 +234,10 @@ _OBJECT_EXPORTS = {
     "grid_longitudes": ("fullpos.grids", "grid_longitudes"),
     "healpix_fit": ("fullpos.spectral", "healpix_fit"),
     "healpix_grid": ("fullpos.grids", "healpix_grid"),
-    "healpix_interpolate": ("fullpos.interpolation", "healpix_interpolate"),
     "healpix_reorder": ("fullpos.interpolation", "healpix_reorder"),
     "healpix_synthesis": ("fullpos.spectral", "healpix_synthesis"),
     "healpix_vordiv_synthesis": ("fullpos.spectral", "healpix_vordiv_synthesis"),
     "helmholtz_decomposition": ("fullpos.spectral", "helmholtz_decomposition"),
-    "horizontal_interpolate": ("fullpos.interpolation", "horizontal_interpolate"),
     "horizontal_masked_regular_kernel": (
         "fullpos.interpolation.kernels",
         "horizontal_masked_regular_kernel",
@@ -266,7 +261,6 @@ _OBJECT_EXPORTS = {
         "iter_spectral_wind_synthesis_slabs",
     ),
     "kinetic_energy_spectrum": ("fullpos.spectral", "kinetic_energy_spectrum"),
-    "knn_interpolate": ("fullpos.interpolation", "knn_interpolate"),
     "laea_grid": ("fullpos.grids", "laea_grid"),
     "lam_crop_ci_domain": ("fullpos.lam_ezone", "lam_crop_ci_domain"),
     "lam_derivatives": ("fullpos.spectral", "lam_derivatives"),
@@ -292,12 +286,7 @@ _OBJECT_EXPORTS = {
     "load_spectral_filter": ("fullpos.filters", "load_spectral_filter"),
     "load_weights": ("fullpos.regridder", "load_weights"),
     "low_pass_filter_profile": ("fullpos.filters", "low_pass_filter_profile"),
-    "masked_surface_interpolate": ("fullpos.masks", "masked_surface_interpolate"),
     "mass_streamfunction": ("fullpos.vertical", "mass_streamfunction"),
-    "mass_weighted_conservative_interpolate": (
-        "fullpos.interpolation",
-        "mass_weighted_conservative_interpolate",
-    ),
     "mercator_grid": ("fullpos.grids", "mercator_grid"),
     "modify_precipitation_field": ("fullpos.surface", "modify_precipitation_field"),
     "nabla_curl": ("fullpos.operators", "nabla_curl"),
@@ -305,7 +294,6 @@ _OBJECT_EXPORTS = {
     "nabla_gradient": ("fullpos.operators", "nabla_gradient"),
     "nabla_laplacian": ("fullpos.operators", "nabla_laplacian"),
     "named_grid": ("fullpos.grids", "named_grid"),
-    "nearest_interpolate": ("fullpos.interpolation", "nearest_interpolate"),
     "ocean_potential_density": ("fullpos.ocean", "ocean_potential_density"),
     "ocean_sigma_to_depth": ("fullpos.ocean", "ocean_sigma_to_depth"),
     "ocean_vertical_interpolate": ("fullpos.ocean", "ocean_vertical_interpolate"),
@@ -320,20 +308,17 @@ _OBJECT_EXPORTS = {
     "pressure_pp2dint": ("fullpos.vertical", "pressure_pp2dint"),
     "probe_hardware_snapshot": ("fullpos._resource_budget", "probe_hardware_snapshot"),
     "probe_system_memory": ("fullpos.interpolation.zarr_io", "probe_system_memory"),
-    "quadratic12_interpolate": ("fullpos.interpolation", "quadratic12_interpolate"),
     "read_cooperative_ledger": ("fullpos.interpolation.zarr_io", "read_cooperative_ledger"),
     "regrid": ("fullpos.api", "regrid"),
     "regrid_staggered_vector": ("fullpos.ocean_cgrid", "regrid_staggered_vector"),
     "regrid_values": ("fullpos.api", "regrid_values"),
     "regrid_vector": ("fullpos.interpolation", "regrid_vector"),
-    "regrid_zarr": ("fullpos.interpolation.zarr_io", "regrid_zarr"),
     "resolve_slab_chunk_size": ("fullpos._resource_budget", "resolve_slab_chunk_size"),
     "resource_budget": ("fullpos._resource_budget", "resource_budget"),
     "register_xarray_accessor": ("fullpos._xarray_compat", "register_xarray_accessor"),
     "regular_latlon_grid": ("fullpos.grids", "regular_latlon_grid"),
     "remap_model_levels_3d": ("fullpos.vertical", "remap_model_levels_3d"),
     "reset_runtime_config": ("fullpos._runtime_config", "reset_runtime_config"),
-    "restructure_interpolate": ("fullpos.interpolation", "restructure_interpolate"),
     "rotate_tensor_field": ("fullpos.interpolation.horizontal", "rotate_tensor_field"),
     "rotate_vector_field": ("fullpos.interpolation.horizontal", "rotate_vector_field"),
     "rotate_winds_to_grid": ("fullpos.interpolation.horizontal", "rotate_winds_to_grid"),
@@ -380,14 +365,90 @@ _OBJECT_EXPORTS = {
     "transverse_mercator_grid": ("fullpos.grids", "transverse_mercator_grid"),
     "unstructured_grid": ("fullpos.grids", "unstructured_grid"),
     "uv_to_cartesian_3d": ("fullpos.interpolation", "uv_to_cartesian_3d"),
-    "vector_interpolate": ("fullpos.interpolation", "vector_interpolate"),
     "verderfe": ("fullpos.vertical", "verderfe"),
     "verints": ("fullpos.vertical", "verints"),
     "vertical_capabilities": ("fullpos.vertical", "vertical_capabilities"),
     "vertical_conservative_remap": ("fullpos.vertical", "vertical_conservative_remap"),
     "vertical_interpolate": ("fullpos.vertical", "vertical_interpolate"),
     "vertical_velocity": ("fullpos.vertical", "vertical_velocity"),
-    "voronoi_interpolate": ("fullpos.interpolation", "voronoi_interpolate"),
+}
+
+_DEPRECATED_EXPORTS: dict[str, tuple[str, str, str]] = {
+    "average_interpolate": (
+        "fullpos.interpolation",
+        "average_interpolate",
+        "fullpos.regrid(..., method='average') or fullpos.interpolation.average_interpolate",
+    ),
+    "bilinear_interpolate": (
+        "fullpos.interpolation",
+        "bilinear_interpolate",
+        "fullpos.regrid(..., method='bilinear') or fullpos.interpolation.bilinear_interpolate",
+    ),
+    "conservative_interpolate": (
+        "fullpos.interpolation",
+        "conservative_interpolate",
+        "fullpos.regrid(..., method='conservative') or fullpos.interpolation.conservative_interpolate",
+    ),
+    "fe_interpolate": (
+        "fullpos.interpolation",
+        "fe_interpolate",
+        "fullpos.regrid(..., method='fe') or fullpos.interpolation.fe_interpolate",
+    ),
+    "healpix_interpolate": (
+        "fullpos.interpolation",
+        "healpix_interpolate",
+        "fullpos.regrid or fullpos.interpolation.healpix_interpolate",
+    ),
+    "horizontal_interpolate": (
+        "fullpos.interpolation",
+        "horizontal_interpolate",
+        "fullpos.regrid or fullpos.interpolation.horizontal_interpolate",
+    ),
+    "knn_interpolate": (
+        "fullpos.interpolation",
+        "knn_interpolate",
+        "fullpos.regrid(..., method='knn') or fullpos.interpolation.knn_interpolate",
+    ),
+    "masked_surface_interpolate": (
+        "fullpos.masks",
+        "masked_surface_interpolate",
+        "fullpos.regrid(..., method='masked') or fullpos.interpolation.masked_surface_interpolate",
+    ),
+    "mass_weighted_conservative_interpolate": (
+        "fullpos.interpolation",
+        "mass_weighted_conservative_interpolate",
+        "fullpos.interpolation.mass_weighted_conservative_interpolate",
+    ),
+    "nearest_interpolate": (
+        "fullpos.interpolation",
+        "nearest_interpolate",
+        "fullpos.regrid(..., method='nearest') or fullpos.interpolation.nearest_interpolate",
+    ),
+    "quadratic12_interpolate": (
+        "fullpos.interpolation",
+        "quadratic12_interpolate",
+        "fullpos.regrid(..., method='quadratic12') or fullpos.interpolation.quadratic12_interpolate",
+    ),
+    "regrid_zarr": (
+        "fullpos.interpolation.zarr_io",
+        "regrid_zarr",
+        "fullpos.stream_regrid",
+    ),
+    "restructure_interpolate": (
+        "fullpos.interpolation",
+        "restructure_interpolate",
+        "fullpos.regrid(..., method='restructure') or fullpos.interpolation.restructure_interpolate",
+    ),
+    "vector_interpolate": (
+        "fullpos.interpolation",
+        "vector_interpolate",
+        "fullpos.regrid_vector",
+    ),
+    "voronoi_interpolate": (
+        "fullpos.interpolation",
+        "voronoi_interpolate",
+        "fullpos.regrid(..., method='voronoi') or fullpos.interpolation.voronoi_interpolate",
+    ),
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
@@ -834,6 +895,15 @@ def __getattr__(name: str) -> Any:
         value = getattr(import_module(module_name), object_name)
         globals()[name] = value
         return value
+    deprecated = _DEPRECATED_EXPORTS.get(name)
+    if deprecated is not None:
+        module_name, object_name, replacement = deprecated
+        warnings.warn(
+            f"fullpos.{name} is deprecated; use {replacement} instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return getattr(import_module(module_name), object_name)
     if name in _LAZY_SUBMODULES:
         mod = import_module(f".{name}", __name__)
         globals()[name] = mod
@@ -842,7 +912,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__) | set(_LAZY_SUBMODULES))
+    return sorted((set(globals()) | set(__all__) | set(_LAZY_SUBMODULES)) - set(_DEPRECATED_EXPORTS))
 
 
 from ._xarray_compat import _install_accessor_hook as _install_accessor_hook  # noqa: E402

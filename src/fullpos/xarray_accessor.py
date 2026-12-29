@@ -15,6 +15,7 @@ import inspect
 import math
 import numbers
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+import warnings
 
 from . import _xarray_compat
 from ._physics._accessor_registry import (
@@ -992,7 +993,12 @@ class FullposDataArrayAccessor(
         max_mem: int | float | str | None = None, num_threads: int | None = None,
         **method_kwargs: Any,
     ) -> xr.DataArray:
-        """Regrid this ``DataArray`` to ``target_grid`` via :func:`fullpos.regrid`."""
+        """Primary horizontal regridding accessor method via :func:`fullpos.regrid`.
+
+        Prefer :meth:`regrid` over :meth:`horizontal_interpolate` for standard
+        horizontal regridding workflows (defaults: ``method="linear"``,
+        ``missing_policy="error"``).
+        """
         return _call_op(
             ".interpolation.api", "regrid", self._obj,
             source_grid=source_grid, target_grid=target_grid, method=method,
@@ -1015,7 +1021,11 @@ class FullposDataArrayAccessor(
         max_mem: int | float | str | None = None, num_threads: int | None = None,
         keep_attrs: bool = True, **method_kwargs: Any,
     ) -> xr.DataArray:
-        """Interpolate horizontally via :func:`fullpos.horizontal_interpolate`."""
+        """Interpolate horizontally via :func:`fullpos.interpolation.horizontal_interpolate`.
+
+        For standard workflows prefer :meth:`regrid`. This lower-level helper
+        retains its ``method="bilinear"`` and ``missing_policy=None`` defaults.
+        """
         return _call_op(
             ".interpolation.horizontal", "horizontal_interpolate", self._obj,
             source_grid=source_grid, source_pl=source_pl, source_lats=source_lats,
@@ -1777,7 +1787,12 @@ class FullposDataArrayAccessor(
         clamp_low_ram: bool | None = None, memory_estimate: Any = None,
         accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
     ) -> xr.Dataset:
-        """Regrid out-of-core directly into ``target_store`` via :func:`fullpos.regrid_zarr`."""
+        """Deprecated alias for :meth:`stream_regrid` with ``output_store=target_store``."""
+        warnings.warn(
+            "DataArray.fp.regrid_zarr is deprecated; use DataArray.fp.stream_regrid(..., output_store=...) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return _call_op(
             ".interpolation.zarr_io", "regrid_zarr", self._obj, target_store,
             target_grid=target_grid, regridder=regridder, source_grid=source_grid,
@@ -1840,7 +1855,12 @@ class FullposDatasetAccessor(
         skip_non_horizontal: bool = True, max_mem: int | float | str | None = None,
         num_threads: int | None = None, **method_kwargs: Any,
     ) -> xr.Dataset:
-        """Regrid this ``Dataset`` to ``target_grid`` via :func:`fullpos.regrid`."""
+        """Primary horizontal regridding accessor method via :func:`fullpos.regrid`.
+
+        Prefer :meth:`regrid` over :meth:`horizontal_interpolate` for standard
+        horizontal regridding workflows (defaults: ``method="linear"``,
+        ``missing_policy="error"``).
+        """
         return _call_op(
             ".interpolation.api", "regrid", self._obj,
             source_grid=source_grid, target_grid=target_grid, method=method,
@@ -1865,7 +1885,11 @@ class FullposDatasetAccessor(
         keep_attrs: bool = True, variables: Sequence[str] | None = None,
         skip_non_horizontal: bool = True, **method_kwargs: Any,
     ) -> xr.Dataset:
-        """Interpolate horizontally via :func:`fullpos.horizontal_interpolate`."""
+        """Interpolate horizontally via :func:`fullpos.interpolation.horizontal_interpolate`.
+
+        For standard workflows prefer :meth:`regrid`. This lower-level helper
+        retains its ``method="bilinear"`` and ``missing_policy=None`` defaults.
+        """
         return _call_op(
             ".interpolation.horizontal", "horizontal_interpolate", self._obj,
             source_grid=source_grid, source_pl=source_pl, source_lats=source_lats,
@@ -3058,7 +3082,12 @@ class FullposDatasetAccessor(
         clamp_low_ram: bool | None = None, memory_estimate: Any = None,
         accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
     ) -> xr.Dataset:
-        """Regrid out-of-core directly into ``target_store`` via :func:`fullpos.regrid_zarr`."""
+        """Deprecated alias for :meth:`stream_regrid` with ``output_store=target_store``."""
+        warnings.warn(
+            "Dataset.fp.regrid_zarr is deprecated; use Dataset.fp.stream_regrid(..., output_store=...) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return _call_op(
             ".interpolation.zarr_io", "regrid_zarr", self._obj, target_store,
             target_grid=target_grid, regridder=regridder, source_grid=source_grid,

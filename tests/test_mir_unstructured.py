@@ -796,22 +796,30 @@ def test_unified_horizontal_interpolate_regrid_and_clear_caches():
 
 
 def test_top_level_exports_and_dir_include_mir_unstructured():
-    expected = {
+    canonical_expected = {
         "UnstructuredGrid",
         "CurvilinearGrid",
         "unstructured_grid",
         "curvilinear_grid",
         "is_unstructured_grid",
         "is_curvilinear_grid",
+        "fe_longest_diagonal",
+    }
+    method_helpers = {
         "knn_interpolate",
         "restructure_interpolate",
         "voronoi_interpolate",
         "fe_interpolate",
-        "fe_longest_diagonal",
     }
-    assert expected.issubset(set(fullpos.__all__))
-    assert expected.issubset(set(dir(fullpos)))
-    assert expected.issubset(set(fullpos.api.__all__))
+    assert canonical_expected.issubset(set(fullpos.__all__))
+    assert canonical_expected.issubset(set(dir(fullpos)))
+    assert canonical_expected.issubset(set(fullpos.api.__all__))
+    assert method_helpers.issubset(set(fullpos.interpolation.__all__))
+    assert method_helpers.isdisjoint(set(fullpos.__all__))
+    assert method_helpers.isdisjoint(set(dir(fullpos)))
+    for sym in method_helpers:
+        with pytest.warns(DeprecationWarning, match=sym):
+            assert getattr(fullpos, sym) is getattr(fullpos.interpolation, sym)
 
 
 def _run_clean_subprocess(code: str) -> subprocess.CompletedProcess[str]:

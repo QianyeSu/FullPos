@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
+import warnings
 
 import numpy as np
 
@@ -290,6 +291,11 @@ class Regridder:
     all spectral, horizontal, conservative, and unstructured methods, sparse CSR
     weight extraction / ``.fpw`` persistence with read-only ``mmap``, and native
     lazy ``dask.array.map_blocks`` execution.
+
+    Canonical execution methods are :meth:`__call__` / :meth:`apply` (scalar
+    DataArray, Dataset, NumPy, or Dask inputs), :meth:`apply_vector` (coupled
+    2D ``(u, v)`` vector fields), and :meth:`iter_regrid_slabs` (slab-streaming
+    iteration).
     """
 
     def __init__(
@@ -2000,7 +2006,12 @@ class Regridder:
         chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         num_threads: int | None = None,
     ):
-        """Alias for :meth:`regrid_values`."""
+        """Deprecated alias for :meth:`apply` (delegates to :meth:`regrid_values`)."""
+        warnings.warn(
+            "Regridder.apply_values is deprecated; use Regridder.apply instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return self.regrid_values(
             values,
             axis=axis,

@@ -5,20 +5,97 @@ Top-Level API
 -------------
 
 The top-level ``fullpos`` package re-exports the main user-facing functions and
-classes from the modules below. Prefer the module sections for complete
-docstrings and object indexes.
+classes from the modules below. For horizontal regridding, start with the four
+canonical top-level entrypoints:
+
+1. :func:`fullpos.regrid` — one-shot scalar regridding across all supported grids and methods.
+2. :func:`fullpos.regrid_vector` — coupled 2D ``(u, v)`` 3D spherical Cartesian vector regridding.
+3. :func:`fullpos.stream_regrid` — bounded-memory out-of-core Zarr v3 / Icechunk streaming regridding.
+4. :class:`fullpos.Regridder` — reusable grid-pair regridder with canonical execution methods
+   ``__call__``, ``apply``, ``apply_vector``, and ``iter_regrid_slabs``.
+
+Horizontal Regridding Entrypoint Decision Table
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. list-table::
+   :header-rows: 1
+   :widths: 28 24 48
+
+   * - Workflow
+     - Canonical Entrypoint
+     - Notes
+   * - One-shot scalar regridding (DataArray, Dataset, or NumPy)
+     - ``fullpos.regrid`` (or ``da.fp.regrid`` / ``ds.fp.regrid``)
+     - Unified dispatcher supporting spectral, horizontal (``bilinear``, ``quadratic12``, ``nearest``, ``average``, ``cubic_qm``, ``weno``), conservative, masked, and unstructured methods. Defaults: ``method="linear"``, ``missing_policy="error"``.
+   * - Coupled 2D vector ``(u, v)`` regridding
+     - ``fullpos.regrid_vector`` (or ``Regridder.apply_vector``)
+     - Pole-safe 3D unit-sphere Cartesian ``(vx, vy, vz)`` interpolation with optional grid-azimuth rotation.
+   * - Out-of-core Zarr v3 / Icechunk streaming
+     - ``fullpos.stream_regrid`` (or ``ds.fp.stream_regrid``)
+     - Streams chunked datasets directly to memory or an ``output_store`` with automatic memory planning.
+   * - Repeated regridding or saved/mmapped weights
+     - ``fullpos.Regridder``
+     - Reuse compiled plans or ``.fpw`` / ESMF / SCRIP weights via ``rg(obj)``, ``rg.apply(obj)``, ``rg.apply_vector(u, v)``, or ``rg.iter_regrid_slabs(...)``.
+   * - Direct low-level method-specific helpers
+     - ``fullpos.interpolation.<helper>``
+     - Import specialized helpers (e.g. ``bilinear_interpolate``, ``conservative_interpolate``, ``knn_interpolate``) directly from ``fullpos.interpolation`` with zero deprecation warnings.
+
+.. note::
+
+   **Default differences between ``regrid`` and ``horizontal_interpolate``:**
+   ``fullpos.regrid`` defaults to ``method="linear"`` (native ECTRANS spectral
+   on Gaussian pairs, bilinear otherwise) and ``missing_policy="error"``.
+   ``fullpos.interpolation.horizontal_interpolate`` defaults to
+   ``method="bilinear"`` and ``missing_policy=None``. Both defaults are
+   preserved unchanged to avoid silent numerical shifts; pass ``method=`` and
+   ``missing_policy=`` explicitly when migrating from ``horizontal_interpolate``
+   to ``regrid``.
+
+Deprecated Aliases & Migration Table
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The redundant top-level aliases and method-specific wrappers below are excluded
+from ``fullpos.__all__`` and ``dir(fullpos)``. They remain lazily importable
+from ``fullpos`` during the deprecation window and emit a ``DeprecationWarning``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 36 64
+
+   * - Deprecated Symbol / Method
+     - Canonical Replacement
+   * - ``fullpos.vector_interpolate``
+     - ``fullpos.regrid_vector``
+   * - ``fullpos.regrid_zarr``
+     - ``fullpos.stream_regrid(..., output_store=...)``
+   * - ``da.fp.regrid_zarr`` / ``ds.fp.regrid_zarr``
+     - ``da.fp.stream_regrid(..., output_store=...)`` / ``ds.fp.stream_regrid(..., output_store=...)``
+   * - ``Regridder.apply_values``
+     - ``Regridder.apply`` (or ``rg(values)``)
+   * - ``fullpos.horizontal_interpolate``
+     - ``fullpos.regrid`` (or ``fullpos.interpolation.horizontal_interpolate``)
+   * - ``fullpos.bilinear_interpolate``, ``nearest_interpolate``, ``quadratic12_interpolate``, ``average_interpolate``
+     - ``fullpos.regrid(..., method=...)`` or ``fullpos.interpolation.<name>``
+   * - ``fullpos.conservative_interpolate``, ``mass_weighted_conservative_interpolate``, ``healpix_interpolate``
+     - ``fullpos.regrid(..., method="conservative")`` or ``fullpos.interpolation.<name>``
+   * - ``fullpos.masked_surface_interpolate``
+     - ``fullpos.regrid(..., method="masked")`` or ``fullpos.interpolation.masked_surface_interpolate``
+   * - ``fullpos.knn_interpolate``, ``voronoi_interpolate``, ``fe_interpolate``, ``restructure_interpolate``
+     - ``fullpos.regrid(..., method=...)`` or ``fullpos.interpolation.<name>``
 
 Common imports:
 
 .. code-block:: python
 
    from fullpos import (
+       regrid,
+       regrid_vector,
+       stream_regrid,
        Regridder,
        SpectralFilter,
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
        register_xarray_accessor,
-       regrid,
        regrid_values,
        spectral_regrid,
        spectral_regrid_values,
@@ -46,7 +123,6 @@ Common imports:
        schmidt_spectral_synthesis,
        schmidt_spectral_regrid,
        schmidt_spectral_regrid_vector,
-       horizontal_interpolate,
        RegularLatLonGrid,
        HealpixGrid,
        CurvilinearGrid,
@@ -68,8 +144,6 @@ Common imports:
        is_cubed_sphere_grid,
        crop_area,
        shift_longitude,
-       conservative_interpolate,
-       mass_weighted_conservative_interpolate,
        caas_filter,
        gridbox_statistics,
        load_esmf_weights,
@@ -78,8 +152,6 @@ Common imports:
        save_scrip_weights,
        load_weights,
        save_weights,
-       stream_regrid,
-       regrid_zarr,
        plan_stream_regrid,
        StreamRegridPlan,
        plan_worker_pool,
@@ -101,12 +173,9 @@ Common imports:
        runtime_config,
        clear_caches,
        probe_system_memory,
-       regrid_vector,
-       vector_interpolate,
        uv_to_cartesian_3d,
        cartesian_3d_to_uv,
        land_sea_mask_to_grid,
-       masked_surface_interpolate,
        nabla_gradient,
        nabla_divergence,
        nabla_curl,
@@ -240,18 +309,9 @@ Common imports:
        regular_latlon_grid,
        rotated_latlon_grid,
        unstructured_grid,
-       average_interpolate,
-       bilinear_interpolate,
-       fe_interpolate,
        fe_longest_diagonal,
        grid_cell_areas,
-       healpix_interpolate,
        healpix_reorder,
-       knn_interpolate,
-       nearest_interpolate,
-       quadratic12_interpolate,
-       restructure_interpolate,
-       voronoi_interpolate,
        rotate_tensor_field,
        rotate_vector_field,
        rotate_winds_to_grid,

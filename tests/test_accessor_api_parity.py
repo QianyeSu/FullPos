@@ -97,10 +97,13 @@ for sym in (
     "regrid_staggered_vector",
     "StreamingOceanVerticalAccumulator",
     "OperatorCostProfile",
-    "regrid_zarr",
+    "stream_regrid",
 ):
     assert sym in fullpos.__all__
     assert sym in fullpos.api.__all__
+
+assert "regrid_zarr" not in fullpos.__all__
+assert "regrid_zarr" not in fullpos.api.__all__
 
 assert "numpy" not in sys.modules
 assert "fullpos._fullpos_rs" not in sys.modules
