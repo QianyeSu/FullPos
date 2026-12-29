@@ -24,6 +24,11 @@ from ._hybrid import (
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
+from ._lazy_blocks import (
+    TargetPressureSpec,
+    has_lazy_input,
+    map_lazy_apache_coupled,
+)
 from ._level_order import hybrid_levels_reversed
 from ._stream_dispatch import (
     TargetPressureCache,
@@ -465,23 +470,6 @@ def _interpolate_pressure_coupled(
     out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in t.dims)
     out_shape = tuple(request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
 
-    lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
-    # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
-    effective_chunks = (
-        lead_chunks
-        if auto_stream is False
-        else _auto_chunks_for_pressure(
-            t,
-            hybrid_dim=hybrid_dim,
-            chunks=lead_chunks,
-            bk0=_top_bk0(request.ak, request.bk),
-        )
-    )
-    selections = list(_leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks))
-    single_chunk = len(selections) == 1
-    output_values = (
-        {} if single_chunk else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
-    )
     t_sfc_dims = tuple(str(d) for d in t.dims if d != hybrid_dim)
     same_target_ps = target_surface_pressure is request.surface_pressure
     source_ps_da = _align_surface_to_target(
@@ -507,6 +495,66 @@ def _interpolate_pressure_coupled(
         if (not use_927_orog or target_orography is None)
         else _align_surface_to_target(target_orography, t_sfc_dims, "target_orography")
     )
+    if has_lazy_input(
+        *(obj[n] for n in out_names),
+        source_ps_da,
+        None if same_target_ps else target_ps_da,
+        oro1_aligned,
+        oro2_aligned,
+    ):
+        eff_use_ctstar_lazy = (
+            bool(use_ctstar)
+            if use_ctstar is not None
+            else (oro1_aligned is not None or oro2_aligned is not None)
+        )
+        lazy_arrays = map_lazy_apache_coupled(
+            t,
+            v_axis=t.dims.index(hybrid_dim),
+            u=obj[u_n] if (has_uv and u_n is not None) else None,
+            v=obj[v_n] if (has_uv and v_n is not None) else None,
+            q=obj[q_n] if (has_q and q_n is not None) else None,
+            tracers=[obj[n] for n in tracer_names],
+            surface_pressure=source_ps_da,
+            target_surface_pressure=None if same_target_ps else target_ps_da,
+            source_orography=oro1_aligned,
+            target_orography=oro2_aligned,
+            ak=request.ak,
+            bk=request.bk,
+            nout=request.levels.size,
+            work_dtype=work_dtype,
+            target_levels=request.levels,
+            lescale=bool(lescale),
+            pdpblc=float(pdpblc) if use_927_orog else 0.0,
+            use_ctstar=eff_use_ctstar_lazy,
+            constants=constants,
+        )
+        output_values: dict[str, Any] = dict(zip(out_names, lazy_arrays, strict=False))
+        selections: list[dict[str, slice]] = []
+        single_chunk = True
+    else:
+        lead_chunks = resolve_leading_chunks_arg(
+            chunks, t.dims, vdim=hybrid_dim, label="temperature"
+        )
+        # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
+        effective_chunks = (
+            lead_chunks
+            if auto_stream is False
+            else _auto_chunks_for_pressure(
+                t,
+                hybrid_dim=hybrid_dim,
+                chunks=lead_chunks,
+                bk0=_top_bk0(request.ak, request.bk),
+            )
+        )
+        selections = list(
+            _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks)
+        )
+        single_chunk = len(selections) == 1
+        output_values = (
+            {}
+            if single_chunk
+            else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
+        )
     for selection in selections:
         t_block = t.isel(selection) if selection else t
         ps_flat = _flatten_surface_columns(_surface_block(source_ps_da, selection))
@@ -685,6 +733,7 @@ def _interpolate_data_array(
         ppt_kernel_name="pressure_ppt",
         ppq_kernel_name="pressure_ppq",
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_spec=TargetPressureSpec(kind="fixed", levels=request.levels),
     )
 
 
@@ -718,6 +767,7 @@ def _interpolate_wind_pair(
         history_line=_pressure_history_line(request.levels),
         ppuv_kernel_name="pressure_ppuv",
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_spec=TargetPressureSpec(kind="fixed", levels=request.levels),
     )
 
 

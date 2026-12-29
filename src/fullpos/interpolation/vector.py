@@ -33,6 +33,7 @@ import numpy as np
 
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
+    _grid_name,
     _horizontal_shape,
     _infer_dataset_source_grid_fallback,
     _move_horizontal_to_end_inv_perm,
@@ -42,7 +43,6 @@ from .._grid_utils import (
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
 from .._types import GridLike
 from .._xarray_compat import (
-    import_xarray,
     is_dask_array,
     is_dask_xarray,
     is_dataarray,
@@ -54,7 +54,13 @@ from ..grids import (
     UnstructuredGrid,
     parse_grid,
 )
-from ..metadata import has_grid_metadata, resolve_source_grid, resolve_target_grid
+from ..metadata import (
+    _VAR_IDENTITY_GRIB_ATTRS,
+    has_grid_metadata,
+    resolve_source_grid,
+    resolve_target_grid,
+    wrap_xarray_dataarray,
+)
 from ._grid_utils import _grid_latlon_rad_1d
 from .conservative import (
     ChunkSizeSpec,
@@ -292,18 +298,56 @@ def _prepare_da_vector_inputs(
     return aligned, dims_tuple, parsed, eff_grid, eff_axis
 
 
+_VECTOR_DERIVED_DROP_ATTRS: frozenset[str] = _VAR_IDENTITY_GRIB_ATTRS | frozenset(
+    {
+        "standard_name",
+        "long_name",
+    }
+)
+
+_CARTESIAN_COMPONENT_LONG_NAMES: dict[str, str] = {
+    "vx": "3D Cartesian X vector component",
+    "vy": "3D Cartesian Y vector component",
+    "vz": "3D Cartesian Z vector component",
+}
+
+_UV_COMPONENT_LONG_NAMES: dict[str, str] = {
+    "u": "Horizontal U vector component",
+    "v": "Horizontal V vector component",
+}
+
+
 def _wrap_da_vector_outputs(
     arrays: tuple[Any, ...],
     *,
     template: Any,
     orig_dims: tuple[Any, ...],
     names: tuple[str, ...],
+    keep_attrs: bool = True,
+    history_prefix: str | None = None,
+    component_long_names: Mapping[str, str] | None = None,
+    fallback_units: str | None = None,
 ) -> tuple[Any, ...]:
-    xr = import_xarray()
-    wrapped = tuple(
-        xr.DataArray(arr, dims=template.dims, coords=template.coords, name=name)
-        for arr, name in zip(arrays, names, strict=True)
-    )
+    wrapped_list: list[Any] = []
+    tmpl_has_units = "units" in getattr(template, "attrs", {})
+    for arr, name in zip(arrays, names, strict=True):
+        extra_attrs: dict[str, Any] = {}
+        if component_long_names and name in component_long_names:
+            extra_attrs["long_name"] = component_long_names[name]
+        if not tmpl_has_units and fallback_units is not None:
+            extra_attrs["units"] = fallback_units
+        hist = f"{history_prefix} component={name}" if history_prefix else None
+        da_out = wrap_xarray_dataarray(
+            arr,
+            template=template,
+            keep_attrs=keep_attrs,
+            attrs=extra_attrs or None,
+            name=name,
+            history_entry=hist,
+            drop_attrs=_VECTOR_DERIVED_DROP_ATTRS,
+        )
+        wrapped_list.append(da_out)
+    wrapped: tuple[Any, ...] = tuple(wrapped_list)
     if template.dims != orig_dims:
         wrapped = tuple(da_out.transpose(*orig_dims) for da_out in wrapped)
     return wrapped
@@ -398,6 +442,7 @@ def uv_to_cartesian_3d(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]: ...
 
 
@@ -414,6 +459,7 @@ def uv_to_cartesian_3d(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 
 
@@ -429,6 +475,7 @@ def uv_to_cartesian_3d(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ) -> tuple[Any, Any, Any]:
     """Convert local horizontal vectors ``(u, v)`` into 3D unit-sphere Cartesian ``(vx, vy, vz)``.
 
@@ -467,11 +514,20 @@ def uv_to_cartesian_3d(
             dims=dims_tuple,
             num_threads=num_threads,
         )
+        hist_parts = ["fullpos uv_to_cartesian_3d"]
+        if parsed is not None:
+            hist_parts.append(f"grid={_grid_name(parsed)}")
+        if rotate_from_grid:
+            hist_parts.append("rotate_from_grid=True")
         return _wrap_da_vector_outputs(
             (vx, vy, vz),
             template=u_t,
             orig_dims=u.dims,
             names=("vx", "vy", "vz"),
+            keep_attrs=keep_attrs,
+            history_prefix=" ".join(hist_parts),
+            component_long_names=_CARTESIAN_COMPONENT_LONG_NAMES,
+            fallback_units=v_t.attrs.get("units"),
         )
 
     return _uv_to_cartesian_3d_array(
@@ -689,6 +745,7 @@ def cartesian_3d_to_uv(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ) -> tuple[xr.DataArray, xr.DataArray]: ...
 
 
@@ -706,6 +763,7 @@ def cartesian_3d_to_uv(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -722,6 +780,7 @@ def cartesian_3d_to_uv(
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
+    keep_attrs: bool = True,
 ) -> tuple[Any, Any]:
     """Project 3D unit-sphere Cartesian ``(vx, vy, vz)`` back to local horizontal ``(u, v)``.
 
@@ -754,11 +813,20 @@ def cartesian_3d_to_uv(
             dims=dims_tuple,
             num_threads=num_threads,
         )
+        hist_parts = ["fullpos cartesian_3d_to_uv"]
+        if parsed is not None:
+            hist_parts.append(f"grid={_grid_name(parsed)}")
+        if rotate_to_grid:
+            hist_parts.append("rotate_to_grid=True")
         return _wrap_da_vector_outputs(
             (u, v),
             template=vx_t,
             orig_dims=vx.dims,
             names=("u", "v"),
+            keep_attrs=keep_attrs,
+            history_prefix=" ".join(hist_parts),
+            component_long_names=_UV_COMPONENT_LONG_NAMES,
+            fallback_units=vy_t.attrs.get("units") or vz_t.attrs.get("units"),
         )
 
     return _cartesian_3d_to_uv_array(

@@ -44,7 +44,12 @@ from .._xarray_compat import (
     is_dataarray,
     is_dataset,
 )
-from ..metadata import append_history
+from ..errors import (
+    FullposArgumentError,
+    FullposDimensionError,
+    FullposTypeError,
+)
+from ..metadata import wrap_xarray_dataarray
 from ..native import load_native_fn
 
 if TYPE_CHECKING:
@@ -75,29 +80,17 @@ def preserve_coords(
     constants: Any = None,
 ) -> xr.DataArray:
     """Wrap ``values`` as an ``xarray.DataArray`` preserving compatible coordinates and history."""
-    drop_set = {str(d) for d in drop_dims}
-    out_dims = tuple(str(d) for d in template.dims if str(d) not in drop_set)
-    out_dim_set = set(out_dims)
-    out_coords = {
-        str(coord_name): coord
-        for coord_name, coord in template.coords.items()
-        if {str(cd) for cd in coord.dims}.issubset(out_dim_set)
-    }
-    out_attrs: dict[str, Any] = dict(template.attrs) if keep_attrs else {}
-    if keep_attrs and attrs:
-        out_attrs.update(attrs)
-    if keep_attrs and history_entry:
-        out_attrs = append_history(
-            out_attrs,
-            format_history_with_constants(history_entry, constants),
-        )
-    xr_mod = import_xarray()
-    return xr_mod.DataArray(
+    formatted_history = (
+        format_history_with_constants(history_entry, constants) if history_entry else None
+    )
+    return wrap_xarray_dataarray(
         values,
-        dims=out_dims,
-        coords=out_coords,
-        attrs=out_attrs,
-        name=template.name if name is None else name,
+        template=template,
+        drop_dims=drop_dims,
+        keep_attrs=keep_attrs,
+        attrs=attrs,
+        name=name,
+        history_entry=formatted_history,
     )
 
 
@@ -133,15 +126,19 @@ def _validate_integer_cast(arr: np.ndarray, target_dtype: np.dtype[Any]) -> None
     if target_dtype.kind not in ("u", "i") or arr.dtype == target_dtype:
         return
     if arr.dtype.kind == "b" or arr.dtype.kind not in ("i", "u"):
-        raise TypeError(f"expected integer values for {target_dtype}, got dtype {arr.dtype}")
+        raise FullposTypeError(
+            f"expected integer values for {target_dtype}, got dtype {arr.dtype}",
+            hint=f"Cast the array explicitly to an integer dtype such as np.{target_dtype}.",
+        )
     if arr.size > 0:
         arr_min = int(np.min(arr))
         arr_max = int(np.max(arr))
         info = np.iinfo(target_dtype)
         if arr_min < int(info.min) or arr_max > int(info.max):
-            raise ValueError(
+            raise FullposArgumentError(
                 f"{target_dtype} values must be in {int(info.min)}..={int(info.max)}, "
-                f"got range {arr_min}..={arr_max}"
+                f"got range {arr_min}..={arr_max}",
+                hint=f"Clip or rescale values into [{int(info.min)}, {int(info.max)}].",
             )
 
 
@@ -350,8 +347,9 @@ def _validate_shared_dataarray_coords(
             elif not all(str(d) in shared_dims for d in tc_dims):
                 continue
             if ac.shape != tc.shape:
-                raise ValueError(
-                    f"{label} coordinate {cname!r} shape {ac.shape!r} does not match {tc.shape!r}"
+                raise FullposDimensionError(
+                    f"{label} coordinate {cname!r} shape {ac.shape!r} does not match {tc.shape!r}",
+                    hint="Align input DataArrays onto identical coordinates before calling the diagnostic.",
                 )
             t_tok, t_arr = _coord_var_fast_array(tc)
             a_tok, a_arr = _coord_var_fast_array(ac)
@@ -368,8 +366,9 @@ def _validate_shared_dataarray_coords(
             perm = [ac_dim_strs.index(d) for d in tc_dim_strs]
             ac_shape = tuple(ac.shape[i] for i in perm)
             if ac_shape != tc.shape:
-                raise ValueError(
-                    f"{label} coordinate {cname!r} shape {ac_shape!r} does not match {tc.shape!r}"
+                raise FullposDimensionError(
+                    f"{label} coordinate {cname!r} shape {ac_shape!r} does not match {tc.shape!r}",
+                    hint="Align input DataArrays onto identical coordinates before calling the diagnostic.",
                 )
             _, t_arr = _coord_var_fast_array(tc)
             _, a_arr = _coord_var_fast_array(ac)
@@ -380,19 +379,24 @@ def _validate_shared_dataarray_coords(
         else:
             eq = np.array_equal(tv, av)
         if not eq:
-            raise ValueError(f"{label} coordinate {cname!r} must match")
+            raise FullposArgumentError(
+                f"{label} coordinate {cname!r} must match",
+                hint="Use xr.align(...) or pass arrays sharing identical coordinate values.",
+            )
 
 
 def _align_extra_dataarray(template: xr.DataArray, extra: xr.DataArray) -> xr.DataArray:
     if not set(extra.dims).issubset(set(template.dims)):
-        raise ValueError(
-            f"extra input dims {extra.dims!r} are incompatible with primary dims {template.dims!r}"
+        raise FullposDimensionError(
+            f"extra input dims {extra.dims!r} are incompatible with primary dims {template.dims!r}",
+            hint=f"Rename or broadcast extra dims to a subset of {template.dims!r}.",
         )
     for dim in extra.dims:
         if _dims_mismatch(extra.sizes[dim], template.sizes[dim]):
-            raise ValueError(
+            raise FullposDimensionError(
                 f"extra input dim {dim!r} size {_dim_size(extra.sizes[dim])} does not match "
-                f"primary size {_dim_size(template.sizes[dim])}"
+                f"primary size {_dim_size(template.sizes[dim])}",
+                hint="Ensure all inputs share the same length along common dimensions.",
             )
     if extra.dims:
         _validate_shared_dataarray_coords(
@@ -448,7 +452,10 @@ def _plan_eager_leading_slabs(
     else:
         explicit_int, explicit_lead = parse_chunks_arg(norm_chunks, None)
         if explicit_lead is not None:
-            raise TypeError("mapping chunks require an xarray.DataArray input")
+            raise FullposTypeError(
+                "mapping chunks require an xarray.DataArray input",
+                hint="Pass an integer chunk size for NumPy inputs, or wrap the array in an xarray.DataArray.",
+            )
         v_name = "_v_"
         plan_vdim = v_name if v_axis is not None else None
         eff_dims = tuple(
@@ -502,10 +509,16 @@ def _plan_eager_leading_slabs(
 
 def _normalize_axis(axis: int, ndim: int) -> int:
     if ndim == 0:
-        raise ValueError("column diagnostics require at least 1D input")
+        raise FullposDimensionError(
+            "column diagnostics require at least 1D input",
+            hint="Pass a 1D or higher-dimensional array with a vertical level axis.",
+        )
     ax = int(axis) + ndim if int(axis) < 0 else int(axis)
     if ax < 0 or ax >= ndim:
-        raise ValueError(f"axis {axis} is out of bounds for {ndim}D input")
+        raise FullposArgumentError(
+            f"axis {axis} is out of bounds for {ndim}D input",
+            hint=f"Pass an axis in range [{-ndim}, {ndim - 1}].",
+        )
     return ax
 
 
@@ -553,17 +566,26 @@ def _resolve_column_primary(
 ) -> tuple[Any, bool, tuple[Any, ...], str | None, int, tuple[str, ...], tuple[Any, ...], int]:
     """Validate primary array and resolve vertical/spatial layout for column operators."""
     if is_dataset(primary):
-        raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
+        raise FullposTypeError(
+            f"{operator} expects an array or xarray.DataArray, not Dataset",
+            hint="Pass a DataArray variable (e.g. ds['t']) or call the Dataset accessor method ds.fp.<op>(...).",
+        )
     if eager_only:
         primary, is_da, primary_shape = _coerce_eager_primary_shape(primary)
     else:
         is_da = is_dataarray(primary)
         raw_shape = tuple(primary.shape)
         if not raw_shape:
-            raise ValueError(f"{operator} requires at least 1D input")
+            raise FullposDimensionError(
+                f"{operator} requires at least 1D input",
+                hint="Pass a 1D or higher-dimensional array with a vertical axis.",
+            )
         primary_shape = tuple(s if _is_nan_val(s) else int(s) for s in raw_shape)
     if not primary_shape:
-        raise ValueError(f"{operator} requires at least 1D input")
+        raise FullposDimensionError(
+            f"{operator} requires at least 1D input",
+            hint="Pass a 1D or higher-dimensional array with a vertical axis.",
+        )
 
     layout_vdim = half_level_dim if (primary_is_half and vertical_dim is None) else vertical_dim
     if is_da and primary_is_half and layout_vdim is None:
@@ -576,10 +598,16 @@ def _resolve_column_primary(
     )
     raw_v = primary_shape[v_axis]
     if _is_nan_val(raw_v):
-        raise ValueError(f"{operator} requires a known vertical dimension length")
+        raise FullposDimensionError(
+            f"{operator} requires a known vertical dimension length",
+            hint="Call .compute_chunk_sizes() on the Dask array so the vertical dimension length is known.",
+        )
     nlev = int(raw_v) - 1 if primary_is_half else int(raw_v)
     if nlev < min_nlev:
-        raise ValueError(f"{operator} requires nlev >= {min_nlev}, got {nlev}")
+        raise FullposDimensionError(
+            f"{operator} requires nlev >= {min_nlev}, got {nlev}",
+            hint=f"Check that vertical_dim/axis selects the level dimension with at least {min_nlev} level(s).",
+        )
     return primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev
 
 
@@ -591,14 +619,16 @@ def _align_3d_input(primary: Any, item: Any, primary_shape: tuple[Any, ...], nam
     ):
         raw_dask = item.data if is_dataarray(item) else item
         if not _shapes_compatible(tuple(raw_dask.shape), primary_shape):
-            raise ValueError(
-                f"{name} shape {tuple(raw_dask.shape)!r} does not match primary shape {primary_shape!r}"
+            raise FullposDimensionError(
+                f"{name} shape {tuple(raw_dask.shape)!r} does not match primary shape {primary_shape!r}",
+                hint=f"Reshape or broadcast {name} to {primary_shape!r}.",
             )
         return raw_dask
     arr = _extract_eager_array(item)
     if not _shapes_compatible(arr.shape, primary_shape):
-        raise ValueError(
-            f"{name} shape {arr.shape!r} does not match primary shape {primary_shape!r}"
+        raise FullposDimensionError(
+            f"{name} shape {arr.shape!r} does not match primary shape {primary_shape!r}",
+            hint=f"Reshape or broadcast {name} to {primary_shape!r}.",
         )
     return arr
 
@@ -618,16 +648,21 @@ def _align_surface_input(
     prim_is_da = is_dataarray(primary) if is_da is None else is_da
     if prim_is_da and is_dataarray(item):
         if vdim is not None and vdim in item.dims:
-            raise ValueError(f"{name} must not carry vertical dim {vdim!r}")
+            raise FullposDimensionError(
+                f"{name} must not carry vertical dim {vdim!r}",
+                hint=f"Pass a surface/column field without the {vdim!r} dimension.",
+            )
         if not set(item.dims).issubset(set(spatial_dims)):
-            raise ValueError(
-                f"{name} dims {item.dims!r} are incompatible with spatial dims {spatial_dims!r}"
+            raise FullposDimensionError(
+                f"{name} dims {item.dims!r} are incompatible with spatial dims {spatial_dims!r}",
+                hint=f"Ensure {name} only uses dimensions from {spatial_dims!r}.",
             )
         for dim in item.dims:
             if _dims_mismatch(item.sizes[dim], primary.sizes[dim]):
-                raise ValueError(
+                raise FullposDimensionError(
                     f"{name} dim {dim!r} size {_dim_size(item.sizes[dim])} does not match "
-                    f"primary size {_dim_size(primary.sizes[dim])}"
+                    f"primary size {_dim_size(primary.sizes[dim])}",
+                    hint="Align surface and 3D inputs on matching spatial dimensions.",
                 )
         if item.dims:
             _validate_shared_dataarray_coords(
@@ -661,8 +696,9 @@ def _align_surface_input(
                     raw_dask.reshape(()), tuple(int(s) for s in spatial_shape)
                 )
             return raw_dask
-        raise ValueError(
-            f"{name} shape {raw_shape!r} does not match spatial shape {spatial_shape!r}"
+        raise FullposDimensionError(
+            f"{name} shape {raw_shape!r} does not match spatial shape {spatial_shape!r}",
+            hint=f"Pass a scalar or array with shape {spatial_shape!r}.",
         )
 
     arr = _extract_eager_array(item)
@@ -674,7 +710,10 @@ def _align_surface_input(
         if all_sp_finite:
             return np.broadcast_to(arr.reshape(()), tuple(int(s) for s in spatial_shape))
         return arr
-    raise ValueError(f"{name} shape {arr.shape!r} does not match spatial shape {spatial_shape!r}")
+    raise FullposDimensionError(
+        f"{name} shape {arr.shape!r} does not match spatial shape {spatial_shape!r}",
+        hint=f"Pass a scalar or array with shape {spatial_shape!r}.",
+    )
 
 
 def _extract_surface_1d(
@@ -697,8 +736,9 @@ def _extract_surface_1d(
         if raw.ndim == 0 or (math.prod(spatial_shape) == 1 and raw.size == 1):
             raw = np.broadcast_to(raw.reshape(()), spatial_shape)
         else:
-            raise ValueError(
-                f"surface input shape {raw.shape!r} does not match spatial shape {spatial_shape!r}"
+            raise FullposDimensionError(
+                f"surface input shape {raw.shape!r} does not match spatial shape {spatial_shape!r}",
+                hint=f"Pass a scalar or array with shape {spatial_shape!r}.",
             )
     return _as_contiguous_work_array(raw, dtype).ravel()
 
@@ -718,32 +758,37 @@ def _align_half_level_input(
     if is_da and is_dataarray(p_half):
         if half_level_dim is not None:
             if half_level_dim not in p_half.dims:
-                raise ValueError(
-                    f"half_level_dim {half_level_dim!r} not found in {name} dims {p_half.dims!r}"
+                raise FullposDimensionError(
+                    f"half_level_dim {half_level_dim!r} not found in {name} dims {p_half.dims!r}",
+                    hint=f"Pass half_level_dim equal to one of {p_half.dims!r}.",
                 )
             h_vdim = half_level_dim
         else:
             cand = [str(d) for d in p_half.dims if str(d) not in spatial_dims]
             if len(cand) != 1:
-                raise ValueError(
-                    f"{name} dims {p_half.dims!r} must contain one half-level dim and spatial dims {spatial_dims!r}"
+                raise FullposDimensionError(
+                    f"{name} dims {p_half.dims!r} must contain one half-level dim and spatial dims {spatial_dims!r}",
+                    hint="Specify half_level_dim=... explicitly if dimension names are ambiguous.",
                 )
             h_vdim = cand[0]
         if _dims_mismatch(p_half.sizes[h_vdim], nlev + 1):
-            raise ValueError(
-                f"{name} half-level length {_dim_size(p_half.sizes[h_vdim])} must equal nlev + 1 ({nlev + 1})"
+            raise FullposDimensionError(
+                f"{name} half-level length {_dim_size(p_half.sizes[h_vdim])} must equal nlev + 1 ({nlev + 1})",
+                hint=f"Provide {nlev + 1} interface (half-level) values for {nlev} full model levels.",
             )
         p_half_spatial = [str(d) for d in p_half.dims if str(d) != h_vdim]
         bad_dims = [d for d in p_half_spatial if d not in spatial_dims]
         if bad_dims:
-            raise ValueError(
-                f"{name} dims {p_half.dims!r} are incompatible with spatial dims {spatial_dims!r}"
+            raise FullposDimensionError(
+                f"{name} dims {p_half.dims!r} are incompatible with spatial dims {spatial_dims!r}",
+                hint=f"Ensure {name} spatial dimensions are a subset of {spatial_dims!r}.",
             )
         for dim in p_half_spatial:
             if _dims_mismatch(p_half.sizes[dim], primary.sizes[dim]):
-                raise ValueError(
+                raise FullposDimensionError(
                     f"{name} dim {dim!r} size {_dim_size(p_half.sizes[dim])} does not match "
-                    f"primary size {_dim_size(primary.sizes[dim])}"
+                    f"primary size {_dim_size(primary.sizes[dim])}",
+                    hint="Align half-level and full-level inputs on matching spatial dimensions.",
                 )
         if p_half_spatial:
             _validate_shared_dataarray_coords(
@@ -772,13 +817,17 @@ def _align_half_level_input(
     if is_dask_array(p_half) or (not is_da and is_dataarray(p_half) and is_dask_array(p_half.data)):
         raw_dask = p_half.data if is_dataarray(p_half) else p_half
         if not _shapes_compatible(tuple(raw_dask.shape), expected):
-            raise ValueError(
-                f"{name} shape {tuple(raw_dask.shape)!r} does not match expected {expected!r}"
+            raise FullposDimensionError(
+                f"{name} shape {tuple(raw_dask.shape)!r} does not match expected {expected!r}",
+                hint=f"Reshape {name} to {expected!r} (nlev + 1 along the vertical axis).",
             )
         return raw_dask, None
     arr = _extract_eager_array(p_half)
     if not _shapes_compatible(arr.shape, expected):
-        raise ValueError(f"{name} shape {arr.shape!r} does not match expected {expected!r}")
+        raise FullposDimensionError(
+            f"{name} shape {arr.shape!r} does not match expected {expected!r}",
+            hint=f"Reshape {name} to {expected!r} (nlev + 1 along the vertical axis).",
+        )
     return arr, None
 
 

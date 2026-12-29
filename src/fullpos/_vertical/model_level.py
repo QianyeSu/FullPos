@@ -5,12 +5,15 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..native import get_native_module
-from ._hybrid import (
-    _coefficients_from_source,
-    _find_hybrid_dim,
-    _resolve_core_tuvq_names,
+from ._hybrid import _coefficients_from_source, _find_hybrid_dim, _resolve_core_tuvq_names
+from ._lazy_blocks import (
+    TargetPressureSpec,
+    has_lazy_input,
+    map_lazy_apache_coupled,
+    map_lazy_fpps_terrain_ps,
+    map_lazy_model_level_identity,
 )
 from ._stream_dispatch import (
     TargetPressureCache,
@@ -190,13 +193,20 @@ def interpolate_to_model_levels(
         orog_same = (
             oro1_da is None
             or oro2_da is None
-            or np.array_equal(
-                np.asarray(oro1_da.values, dtype=np.float64),
-                np.asarray(oro2_da.values, dtype=np.float64),
+            or oro1_da is oro2_da
+            or (
+                not has_lazy_input(oro1_da, oro2_da)
+                and np.array_equal(
+                    np.asarray(oro1_da.values, dtype=np.float64),
+                    np.asarray(oro2_da.values, dtype=np.float64),
+                )
             )
         )
         is_identity = _is_identity_model_level_request(effective_request) and orog_same
-        if is_identity:
+        if is_identity and not has_lazy_input(
+            effective_request.surface_pressure,
+            *(values[name] for name in source_selected if name in values.data_vars),
+        ):
             _validate_identity_model_level_pressures(effective_request)
 
         apache_outputs: dict[str, xr.DataArray] = {}
@@ -266,6 +276,12 @@ def interpolate_to_model_levels(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                lazy_spec=TargetPressureSpec(
+                    kind="model_level_column",
+                    target_ak=effective_request.target_ak,
+                    target_bk=effective_request.target_bk,
+                ),
+                lazy_aux=((target_ps_da, False),),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -386,7 +402,9 @@ def _resolve_optional_orography(
                     )
     else:
         xr_mod = import_xarray()
-        arr = np.asarray(orography, dtype=np.float64)
+        arr: Any = (
+            orography if is_dask_array(orography) else np.asarray(orography, dtype=np.float64)
+        )
         if arr.shape == tuple(reference.sizes[d] for d in target_dims):
             da = xr_mod.DataArray(arr, dims=target_dims)
         else:
@@ -442,20 +460,33 @@ def _compute_fpps_target_ps_da(
     ps_aligned = _align_surface_to_target(source_ps, t_sfc_dims, "surface_pressure")
     oro1_aligned = _align_surface_to_target(oro1, t_sfc_dims, "source_orography")
     oro2_aligned = _align_surface_to_target(oro2, t_sfc_dims, "target_orography")
-    ps_out = (
-        get_native_module()
-        .fpps_terrain_ps(
-            flatten_hybrid_columns(t_da, hybrid_dim),
-            request_ak,
-            request_bk,
-            flatten_surface_columns(ps_aligned),
-            flatten_surface_columns(oro1_aligned),
-            flatten_surface_columns(oro2_aligned),
-            q=None if q_aligned is None else flatten_hybrid_columns(q_aligned, hybrid_dim),
+    if has_lazy_input(t_da, q_aligned, ps_aligned, oro1_aligned, oro2_aligned):
+        ps_out: Any = map_lazy_fpps_terrain_ps(
+            t_da,
+            v_axis=t_da.dims.index(hybrid_dim),
+            q=q_aligned,
+            surface_pressure=ps_aligned,
+            source_orography=oro1_aligned,
+            target_orography=oro2_aligned,
+            ak=request_ak,
+            bk=request_bk,
             constants=constants,
         )
-        .reshape(ps_aligned.shape)
-    )
+    else:
+        ps_out = (
+            get_native_module()
+            .fpps_terrain_ps(
+                flatten_hybrid_columns(t_da, hybrid_dim),
+                request_ak,
+                request_bk,
+                flatten_surface_columns(ps_aligned),
+                flatten_surface_columns(oro1_aligned),
+                flatten_surface_columns(oro2_aligned),
+                q=None if q_aligned is None else flatten_hybrid_columns(q_aligned, hybrid_dim),
+                constants=constants,
+            )
+            .reshape(ps_aligned.shape)
+        )
     return xr_mod.DataArray(ps_out, dims=ps_aligned.dims, coords=ps_aligned.coords, name="sp")
 
 
@@ -524,27 +555,6 @@ def _interpolate_model_levels_apache(
         + tracer_names
     )
     work_dtype = _detect_apache_work_dtype(obj, out_names)
-    lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
-    # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
-    eff_chunks = (
-        lead_chunks
-        if (auto_stream is False)
-        else resolve_leading_slab_chunks(
-            t,
-            exclude_dims=(hybrid_dim,),
-            vdim=hybrid_dim,
-            nout=nout,
-            n_fields=len(out_names),
-            itemsize=work_dtype.itemsize,
-            vertical_streaming_supported=False,
-            explicit_chunks=lead_chunks,
-        )
-    )
-    selections = list(leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=eff_chunks))
-    single_chunk = len(selections) == 1
-    output_values = (
-        {} if single_chunk else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
-    )
     t_sfc_dims = tuple(str(d) for d in t.dims if d != hybrid_dim)
     ps_da = _align_surface_to_target(request.surface_pressure, t_sfc_dims, "surface_pressure")
     tps_da = _align_surface_to_target(
@@ -564,6 +574,71 @@ def _interpolate_model_levels_apache(
         if target_orography is None
         else _align_surface_to_target(target_orography, t_sfc_dims, "target_orography")
     )
+    if has_lazy_input(
+        t,
+        u_da,
+        v_da,
+        q_da,
+        *tracer_das.values(),
+        ps_da,
+        tps_da,
+        oro1_da,
+        oro2_da,
+    ):
+        same_tps = request.target_surface_pressure is None or (
+            request.target_surface_pressure is request.surface_pressure
+        )
+        lazy_arrays = map_lazy_apache_coupled(
+            t,
+            v_axis=t.dims.index(hybrid_dim),
+            u=u_da,
+            v=v_da,
+            q=q_da,
+            tracers=[tracer_das[n] for n in tracer_names],
+            surface_pressure=ps_da,
+            target_surface_pressure=None if same_tps else tps_da,
+            source_orography=oro1_da,
+            target_orography=oro2_da,
+            ak=request.source_ak,
+            bk=request.source_bk,
+            nout=nout,
+            work_dtype=work_dtype,
+            target_ak=request.target_ak,
+            target_bk=request.target_bk,
+            lescale=bool(lescale),
+            pdpblc=float(pdpblc),
+            use_ctstar=(oro1_da is not None or oro2_da is not None),
+            constants=constants,
+        )
+        output_values: dict[str, Any] = dict(zip(out_names, lazy_arrays, strict=False))
+        selections: list[dict[str, slice]] = []
+        single_chunk = True
+    else:
+        lead_chunks = resolve_leading_chunks_arg(
+            chunks, t.dims, vdim=hybrid_dim, label="temperature"
+        )
+        # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
+        eff_chunks = (
+            lead_chunks
+            if (auto_stream is False)
+            else resolve_leading_slab_chunks(
+                t,
+                exclude_dims=(hybrid_dim,),
+                vdim=hybrid_dim,
+                nout=nout,
+                n_fields=len(out_names),
+                itemsize=work_dtype.itemsize,
+                vertical_streaming_supported=False,
+                explicit_chunks=lead_chunks,
+            )
+        )
+        selections = list(leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=eff_chunks))
+        single_chunk = len(selections) == 1
+        output_values = (
+            {}
+            if single_chunk
+            else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
+        )
     for selection in selections:
         t_block = slice_aligned(t, selection)
         ps_flat = flatten_surface_columns(slice_aligned(ps_da, selection))
@@ -698,8 +773,12 @@ def _is_identity_model_level_request(request: ModelLevelRequest) -> bool:
         and np.array_equal(request.source_bk, request.target_bk)
     ):
         return False
-    if request.target_surface_pressure is None:
+    if request.target_surface_pressure is None or (
+        request.target_surface_pressure is request.surface_pressure
+    ):
         return True
+    if has_lazy_input(request.surface_pressure, request.target_surface_pressure):
+        return False
     return bool(
         np.array_equal(
             np.asarray(request.surface_pressure.values, dtype=np.float64),
@@ -741,9 +820,18 @@ def _interpolate_data_array(
         _is_identity_model_level_request(request) if pre_identity is None else pre_identity
     )
     if is_identity:
-        if pre_identity is None:
-            _validate_identity_model_level_pressures(request)
-        copied = np.asarray(obj.values, dtype=np.float64).copy()
+        if has_lazy_input(obj, request.surface_pressure):
+            copied: Any = map_lazy_model_level_identity(
+                obj,
+                v_axis=obj.dims.index(hybrid_dim),
+                surface_pressure=request.surface_pressure,
+                ak=request.source_ak,
+                bk=request.source_bk,
+            )
+        else:
+            if pre_identity is None:
+                _validate_identity_model_level_pressures(request)
+            copied = np.asarray(obj.values, dtype=np.float64).copy()
         return _wrap_model_level_output(
             obj,
             copied,
@@ -794,12 +882,30 @@ def _interpolate_wind_pair(
             raise ValueError(
                 "u and v variables must have matching dimensions and shapes for FULLPOS PPUV"
             )
-        if pre_identity is None:
-            _validate_identity_model_level_pressures(request)
+        if has_lazy_input(u, v, request.surface_pressure):
+            u_copied: Any = map_lazy_model_level_identity(
+                u,
+                v_axis=u.dims.index(hybrid_dim),
+                surface_pressure=request.surface_pressure,
+                ak=request.source_ak,
+                bk=request.source_bk,
+            )
+            v_copied: Any = map_lazy_model_level_identity(
+                v,
+                v_axis=v.dims.index(hybrid_dim),
+                surface_pressure=request.surface_pressure,
+                ak=request.source_ak,
+                bk=request.source_bk,
+            )
+        else:
+            if pre_identity is None:
+                _validate_identity_model_level_pressures(request)
+            u_copied = np.asarray(u.values, dtype=np.float64).copy()
+            v_copied = np.asarray(v.values, dtype=np.float64).copy()
         return (
             _wrap_model_level_output(
                 u,
-                np.asarray(u.values, dtype=np.float64).copy(),
+                u_copied,
                 out_dims,
                 nout,
                 keep_attrs=keep_attrs,
@@ -808,7 +914,7 @@ def _interpolate_wind_pair(
             ),
             _wrap_model_level_output(
                 v,
-                np.asarray(v.values, dtype=np.float64).copy(),
+                v_copied,
                 out_dims,
                 nout,
                 keep_attrs=keep_attrs,
@@ -862,6 +968,17 @@ def _interpolate_wind_pair(
         extra_attrs=_ML_DEFAULT_EXTRA_ATTRS,
         history_line=_ML_HISTORY_LINE,
         monolithic_fn=mono_fn,
+        lazy_spec=TargetPressureSpec(
+            kind="model_level_hybrid"
+            if request.target_surface_pressure is None
+            else "model_level_column",
+            target_ak=request.target_ak,
+            target_bk=request.target_bk,
+        ),
+        lazy_aux=() if request.target_surface_pressure is None else ((tps_da, False),),
+        lazy_kernel_name="hybrid_pressure_ppuv"
+        if request.target_surface_pressure is None
+        else "column_pressure_ppuv",
     )
 
 
@@ -946,6 +1063,17 @@ def _dispatch_model_level_scalar(
         history_line=_ML_HISTORY_LINE,
         kernel=kernel,
         monolithic_fn=mono_fn,
+        lazy_spec=TargetPressureSpec(
+            kind="model_level_column" if use_column_pressures else "model_level_hybrid",
+            target_ak=request.target_ak,
+            target_bk=request.target_bk,
+        ),
+        lazy_aux=((tps_da, False),) if use_column_pressures else (),
+        lazy_kernel_name=(
+            ("column_pressure_ppt" if eff_temp else "column_pressure_ppq")
+            if use_column_pressures
+            else ("hybrid_pressure_ppt" if eff_temp else "hybrid_pressure_ppq")
+        ),
     )
 
 

@@ -13,7 +13,7 @@ from ._resource_budget import (
     resource_budget,
     scoped_threads,
 )
-from ._xarray_compat import import_xarray, is_dask_xarray, is_xarray
+from ._xarray_compat import is_dask_xarray, is_xarray
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -23,6 +23,7 @@ from .grids import (
     parse_grid,
     regular_longitudes,
 )
+from .metadata import _DERIVED_VAR_ATTRS, wrap_xarray_dataarray
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -199,6 +200,7 @@ def land_sea_mask_to_grid(
     kind: str = "sea",
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    keep_attrs: bool = True,
 ) -> xr.DataArray:
     """Sample a regular latitude/longitude land-sea mask to a Gaussian or regular LL grid.
 
@@ -217,6 +219,10 @@ def land_sea_mask_to_grid(
         Values below this threshold are treated as sea.
     kind:
         ``"sea"`` returns sea points, and ``"land"`` returns land points.
+    keep_attrs:
+        If ``True`` (default), attach ``target_grid`` GRIB attributes, mask
+        metadata, and provenance history while stripping stale source-grid keys.
+        If ``False``, return a ``DataArray`` with empty attributes.
     """
     normalized = str(kind).lower()
     if normalized not in {"sea", "land"}:
@@ -241,8 +247,27 @@ def land_sea_mask_to_grid(
         chunk_size=chunk_size,
         budget=budget,
     )
-    xr = import_xarray()
-    return xr.DataArray(mask, dims=dims, coords=coords, name=f"{normalized}_mask")
+    mask_attrs = {
+        "long_name": f"{normalized} mask",
+        "fullpos_surface_mask_kind": normalized,
+        "fullpos_surface_mask_threshold": float(sea_threshold),
+    }
+    history_entry = (
+        f"fullpos land_sea_mask_to_grid target_grid={_grid_name(grid)} "
+        f"kind={normalized} sea_threshold={float(sea_threshold):g}"
+    )
+    return wrap_xarray_dataarray(
+        mask,
+        dims=dims,
+        coords=coords,
+        base_attrs=getattr(lsm, "attrs", None),
+        keep_attrs=keep_attrs,
+        attrs=mask_attrs,
+        name=f"{normalized}_mask",
+        target_grid=grid,
+        history_entry=history_entry,
+        drop_attrs=_DERIVED_VAR_ATTRS,
+    )
 
 
 def _target_points(grid: GaussianGrid | RegularLatLonGrid):

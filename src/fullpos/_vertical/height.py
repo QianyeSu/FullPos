@@ -8,6 +8,7 @@ import numpy as np
 from .._xarray_compat import is_dataarray, is_dataset
 from ..native import get_native_module
 from ._hybrid import _find_hybrid_dim, _find_prognostic_var
+from ._lazy_blocks import TargetPressureSpec, serialize_constants
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
@@ -233,6 +234,22 @@ def _interpolate_to_height(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                lazy_spec=TargetPressureSpec(
+                    kind="height",
+                    levels=request.target_levels_m,
+                    target_name=request.target_name,
+                    constants_dict=serialize_constants(tc),
+                    has_aux_q=(request.specific_humidity is not None),
+                ),
+                lazy_aux=(
+                    (request.temperature, True),
+                    (request.orography_geopotential, False),
+                    *(
+                        ((request.specific_humidity, True),)
+                        if request.specific_humidity is not None
+                        else ()
+                    ),
+                ),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -687,6 +704,22 @@ def _interpolate_wind_pair(
         operator_name="height_ppuv",
         extra_attrs=_height_extra_attrs(request.target_name),
         history_line=_height_history_line(request.target_name, request.levels),
+        lazy_spec=TargetPressureSpec(
+            kind="height",
+            levels=request.target_levels_m,
+            target_name=request.target_name,
+            constants_dict=serialize_constants(constants),
+            has_aux_q=(request.specific_humidity is not None),
+        ),
+        lazy_aux=(
+            (request.temperature, True),
+            (request.orography_geopotential, False),
+            *(
+                ((request.specific_humidity, True),)
+                if request.specific_humidity is not None
+                else ()
+            ),
+        ),
     )
 
 
@@ -731,6 +764,22 @@ def _apply_native_scalar_kernel(
         extra_attrs=_height_extra_attrs(request.target_name),
         history_line=_height_history_line(request.target_name, request.levels),
         kernel=kernel,
+        lazy_spec=TargetPressureSpec(
+            kind="height",
+            levels=request.target_levels_m,
+            target_name=request.target_name,
+            constants_dict=serialize_constants(tp_const),
+            has_aux_q=(request.specific_humidity is not None),
+        ),
+        lazy_aux=(
+            (request.temperature, True),
+            (request.orography_geopotential, False),
+            *(
+                ((request.specific_humidity, True),)
+                if request.specific_humidity is not None
+                else ()
+            ),
+        ),
     )
 
 

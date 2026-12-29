@@ -48,7 +48,7 @@ from .._resource_budget import (
     scoped_threads,
     unwrap_memory_estimate,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import import_xarray, is_dask_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import parse_grid
 from ..metadata import (
     append_history,
@@ -360,7 +360,7 @@ def _extract_source_outer_chunks(
             continue
         da = src_ds[name]
         dim_map: dict[str, int] = {}
-        chunksizes = getattr(da, "chunksizes", None)
+        chunksizes = getattr(da, "chunksizes", None) if is_dask_xarray(da) else None
         if chunksizes:
             for d, cs in chunksizes.items():
                 if cs:
