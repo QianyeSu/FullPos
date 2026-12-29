@@ -6,7 +6,12 @@ code paths by inspecting ``sys.modules.get("xarray")`` first.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
+from importlib.abc import Loader, MetaPathFinder
+from importlib.machinery import ModuleSpec
 import sys
+import threading
+from types import ModuleType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -21,6 +26,131 @@ _CACHED_XR_DA: Any = None
 _CACHED_XR_DS: Any = None
 _CACHED_XR_PAIR: tuple[Any, Any] | None = None
 _SUPPRESS_AUTO_REGISTER: bool = False
+_ACCESSOR_HOOK_LOCK = threading.Lock()
+_ACTIVE_ACCESSOR_HOOK: _AccessorImportHook | None = None
+
+
+def _has_accessor_targets(mod: Any) -> bool:
+    """Return ``True`` when ``mod`` exposes both ``DataArray`` and ``Dataset``."""
+    return mod is not None and hasattr(mod, "DataArray") and hasattr(mod, "Dataset")
+
+
+class _PostExecLoader(Loader):
+    """Thin loader proxy that invokes a callback after ``exec_module`` succeeds."""
+
+    def __init__(self, loader: Any, callback: Callable[[], None]) -> None:
+        self._loader = loader
+        self._callback = callback
+
+    def create_module(self, spec: ModuleSpec) -> ModuleType | None:
+        create_module = getattr(self._loader, "create_module", None)
+        if callable(create_module):
+            result: ModuleType | None = create_module(spec)
+            return result
+        return None
+
+    def exec_module(self, module: ModuleType) -> None:
+        spec = getattr(module, "__spec__", None)
+        try:
+            self._loader.exec_module(module)
+        finally:
+            if spec is not None and getattr(spec, "loader", None) is self:
+                spec.loader = self._loader
+            if getattr(module, "__loader__", None) is self:
+                module.__loader__ = self._loader
+        self._callback()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._loader, name)
+
+
+class _AccessorImportHook(MetaPathFinder):
+    """Meta-path finder that auto-registers ``.fp`` once ``xarray`` finishes executing."""
+
+    def _on_module_exec(self) -> None:
+        _remove_accessor_hook(self)
+        _try_auto_register_accessor()
+
+    def find_spec(
+        self,
+        fullname: str,
+        path: Sequence[str] | None,
+        target: ModuleType | None = None,
+    ) -> ModuleSpec | None:
+        if fullname != "xarray" or path is not None:
+            return None
+        meta_path = list(sys.meta_path)
+        try:
+            start = meta_path.index(self) + 1
+        except ValueError:
+            return None
+        spec: ModuleSpec | None = None
+        for finder in meta_path[start:]:
+            if isinstance(finder, _AccessorImportHook):
+                continue
+            finder_find_spec = getattr(finder, "find_spec", None)
+            if finder_find_spec is None:
+                continue
+            spec = finder_find_spec(fullname, path, target)
+            if spec is not None:
+                break
+        if spec is not None and spec.loader is not None:
+            if callable(getattr(spec.loader, "exec_module", None)):
+                spec.loader = _PostExecLoader(spec.loader, self._on_module_exec)
+        return spec
+
+
+def _remove_accessor_hook(hook: _AccessorImportHook | None = None) -> None:
+    """Remove the specified (or active) auto-registration meta-path hook."""
+    global _ACTIVE_ACCESSOR_HOOK
+    with _ACCESSOR_HOOK_LOCK:
+        target = _ACTIVE_ACCESSOR_HOOK if hook is None else hook
+        if target is None:
+            return
+        if _ACTIVE_ACCESSOR_HOOK is target:
+            _ACTIVE_ACCESSOR_HOOK = None
+        try:
+            sys.meta_path.remove(target)
+        except ValueError:
+            pass
+
+
+def _try_auto_register_accessor() -> None:
+    """Best-effort auto-registration of ``.fp`` without crashing on missing or colliding targets."""
+    if sys.is_finalizing():
+        return
+    if not _has_accessor_targets(sys.modules.get("xarray")):
+        return
+    try:
+        register_xarray_accessor()
+    except (ImportError, ValueError):
+        pass
+
+
+def _install_accessor_hook() -> None:
+    """Register ``.fp`` immediately if ``xarray`` is ready, else install a one-shot hook."""
+    global _ACTIVE_ACCESSOR_HOOK
+    if _has_accessor_targets(sys.modules.get("xarray")):
+        _remove_accessor_hook()
+        _try_auto_register_accessor()
+        return
+    ready = False
+    with _ACCESSOR_HOOK_LOCK:
+        if _has_accessor_targets(sys.modules.get("xarray")):
+            hook = _ACTIVE_ACCESSOR_HOOK
+            _ACTIVE_ACCESSOR_HOOK = None
+            if hook is not None:
+                try:
+                    sys.meta_path.remove(hook)
+                except ValueError:
+                    pass
+            ready = True
+        elif _ACTIVE_ACCESSOR_HOOK is None or _ACTIVE_ACCESSOR_HOOK not in sys.meta_path:
+            hook = _AccessorImportHook()
+            _ACTIVE_ACCESSOR_HOOK = hook
+            sys.meta_path.insert(0, hook)
+    if ready:
+        _try_auto_register_accessor()
 
 
 def is_dask_array(obj: Any) -> bool:
@@ -120,6 +250,8 @@ def register_xarray_accessor(name: str = "fp", *, force: bool = False) -> None:
     """
     if not isinstance(name, str) or not name or not name.isidentifier():
         raise ValueError(f"accessor name must be a valid Python identifier, got {name!r}")
+
+    _remove_accessor_hook()
 
     import warnings
 
