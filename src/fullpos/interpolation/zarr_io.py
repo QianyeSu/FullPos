@@ -13,6 +13,7 @@ triggers eager heavy imports.
 from __future__ import annotations
 
 import contextlib
+import errno
 import html
 import importlib.util
 import math
@@ -648,6 +649,45 @@ def _posix_geteuid() -> int | None:
     return int(geteuid())
 
 
+def _is_junction(path: Path) -> bool:
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is None:
+        return False
+    try:
+        return bool(isjunction(path))
+    except OSError:
+        return False
+
+
+def _is_sole_member_user_private_group(uid: int, gid: int) -> bool:
+    if sys.platform == "win32":
+        return False
+    import grp
+    import pwd
+
+    try:
+        pw = pwd.getpwuid(uid)
+        gr = grp.getgrgid(gid)
+    except (KeyError, OSError):
+        return False
+    return (
+        pw.pw_gid == gid
+        and gr.gr_name == pw.pw_name
+        and all(member == pw.pw_name for member in gr.gr_mem)
+    )
+
+
+def _supports_posix_dir_fd() -> bool:
+    return (
+        sys.platform != "win32"
+        and hasattr(os, "O_DIRECTORY")
+        and os.open in os.supports_dir_fd
+        and os.unlink in os.supports_dir_fd
+        and os.lstat in os.supports_dir_fd
+        and os.listdir in os.supports_fd
+    )
+
+
 def _is_safe_xdg_runtime_dir(path: Path, uid: int) -> bool:
     try:
         st = os.lstat(path)
@@ -666,10 +706,13 @@ def default_cooperative_ledger_dir(ledger_dir: str | os.PathLike[str] | None = N
     """Resolve the cooperative host-lease directory.
 
     Explicit ``ledger_dir`` arguments and ``FULLPOS_HOST_LEDGER_DIR`` overrides are
-    honored as provided and validated before use (including rejecting symlinks and
-    non-regular lease files). Otherwise, on POSIX the default directory is scoped by
+    honored as provided and validated before use (must be a real directory—not a
+    symlink or Windows junction—owned by the effective user on POSIX, with
+    owner-only write access or a sole-member user private group under
+    ``umask 0002``). Otherwise, on POSIX the default directory is scoped by
     effective UID (preferring a user-owned ``0700`` ``XDG_RUNTIME_DIR``, then
-    ``/dev/shm/fullpos_host_ledger_<uid>`` on Linux, or ``<tempdir>/fullpos_host_ledger_<uid>``).
+    ``/dev/shm/fullpos_host_ledger_<uid>`` on Linux, or
+    ``<tempdir>/fullpos_host_ledger_<uid>``).
     """
     if ledger_dir is not None:
         return Path(ledger_dir)
@@ -689,22 +732,162 @@ def default_cooperative_ledger_dir(ledger_dir: str | os.PathLike[str] | None = N
     return Path(tempfile.gettempdir()) / dir_name
 
 
+def _validate_ledger_dir_stat(ledger_dir: Path, st: os.stat_result) -> str | None:
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return (
+            f"Cooperative ledger path {ledger_dir} must be a real directory, "
+            "not a symlink, junction, or file."
+        )
+    uid = _posix_geteuid()
+    if uid is not None:
+        if st.st_uid != uid:
+            return (
+                f"Cooperative ledger directory {ledger_dir} is owned by UID {st.st_uid}, expected {uid}."
+            )
+        if st.st_mode & stat.S_IWOTH:
+            return (
+                f"Cooperative ledger directory {ledger_dir} has unsafe group/world-writable "
+                f"permissions ({oct(stat.S_IMODE(st.st_mode))}); expected owner-only write access."
+            )
+        if (st.st_mode & stat.S_IWGRP) and not _is_sole_member_user_private_group(uid, st.st_gid):
+            return (
+                f"Cooperative ledger directory {ledger_dir} has unsafe group/world-writable "
+                f"permissions ({oct(stat.S_IMODE(st.st_mode))}); expected owner-only write access "
+                "(or a sole-member user private group)."
+            )
+    return None
+
+
+def _open_validated_ledger_dir_fd(
+    ledger_dir: Path,
+    *,
+    create: bool,
+    warn: bool = True,
+) -> int | None:
+    """Open and ``fstat``-validate ``ledger_dir`` with ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW``.
+
+    Returns an open directory file descriptor pinned to the validated inode so
+    subsequent ``os.listdir`` / ``os.lstat`` / ``os.open`` / ``os.unlink`` calls
+    cannot race with parent-directory swaps.
+    """
+    if _is_junction(ledger_dir):
+        reason = (
+            f"Cooperative ledger path {ledger_dir} must be a real directory, "
+            "not a symlink, junction, or file."
+        )
+        if create:
+            raise PermissionError(reason)
+        if warn:
+            warnings.warn(
+                f"Skipping untrusted cooperative ledger directory: {reason}",
+                UserWarning,
+                stacklevel=3,
+            )
+        return None
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        dir_fd = os.open(ledger_dir, dir_flags)
+    except FileNotFoundError:
+        if not create:
+            return None
+        try:
+            ledger_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            dir_fd = os.open(ledger_dir, dir_flags)
+        except OSError as exc:
+            raise PermissionError(
+                f"Cannot create or open cooperative ledger directory {ledger_dir}: {exc}"
+            ) from exc
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR) or isinstance(exc, NotADirectoryError):
+            reason = (
+                f"Cooperative ledger path {ledger_dir} must be a real directory, "
+                "not a symlink, junction, or file."
+            )
+        else:
+            reason = f"Cannot inspect cooperative ledger directory {ledger_dir}: {exc}"
+        if create:
+            raise PermissionError(reason) from exc
+        if warn:
+            warnings.warn(
+                f"Skipping untrusted cooperative ledger directory: {reason}",
+                UserWarning,
+                stacklevel=3,
+            )
+        return None
+
+    try:
+        st = os.fstat(dir_fd)
+    except OSError as exc:
+        os.close(dir_fd)
+        if create:
+            raise PermissionError(f"Cannot inspect cooperative ledger directory {ledger_dir}: {exc}") from exc
+        if warn:
+            warnings.warn(
+                f"Skipping unreadable cooperative ledger directory {ledger_dir}: {exc}",
+                UserWarning,
+                stacklevel=3,
+            )
+        return None
+
+    dir_reason = _validate_ledger_dir_stat(ledger_dir, st)
+    if dir_reason is not None:
+        os.close(dir_fd)
+        if create:
+            raise PermissionError(dir_reason)
+        if warn:
+            warnings.warn(
+                f"Skipping untrusted cooperative ledger directory: {dir_reason}",
+                UserWarning,
+                stacklevel=3,
+            )
+        return None
+    return dir_fd
+
+
 def _validate_cooperative_ledger_dir(ledger_dir: Path, *, create: bool) -> bool:
     """Validate (and optionally create with ``0700``) a cooperative ledger directory.
 
-    On POSIX, verifies via ``os.lstat`` that ``ledger_dir`` is a real directory
-    (not a symlink), owned by ``os.geteuid()``, and not group-writable or
-    world-writable. When ``create=True``, raises :class:`PermissionError` if the
-    directory is untrusted; when ``create=False``, emits a :class:`UserWarning`
-    and returns ``False`` so callers skip the untrusted directory safely.
+    On POSIX, verifies that ``ledger_dir`` is a real directory (not a symlink),
+    owned by ``os.geteuid()``, and not world-writable or shared-group-writable
+    (group write is permitted only for a sole-member user private group under
+    ``umask 0002``). On Windows (Python 3.12+), also rejects NTFS junctions via
+    ``os.path.isjunction``. When ``create=True``, raises :class:`PermissionError`
+    if the directory is untrusted or cannot be created; when ``create=False``,
+    emits a :class:`UserWarning` and returns ``False`` so callers skip the
+    untrusted directory safely.
     """
+    if _is_junction(ledger_dir):
+        reason: str | None = (
+            f"Cooperative ledger path {ledger_dir} must be a real directory, "
+            "not a symlink, junction, or file."
+        )
+        if create:
+            raise PermissionError(reason)
+        warnings.warn(
+            f"Skipping untrusted cooperative ledger directory: {reason}",
+            UserWarning,
+            stacklevel=3,
+        )
+        return False
+
     try:
         st = os.lstat(ledger_dir)
     except FileNotFoundError:
         if not create:
             return False
-        ledger_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        st = os.lstat(ledger_dir)
+        try:
+            ledger_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st = os.lstat(ledger_dir)
+        except OSError as exc:
+            raise PermissionError(
+                f"Cannot create or inspect cooperative ledger directory {ledger_dir}: {exc}"
+            ) from exc
+        if _is_junction(ledger_dir):
+            raise PermissionError(
+                f"Cooperative ledger path {ledger_dir} must be a real directory, "
+                "not a symlink, junction, or file."
+            )
     except OSError as exc:
         if create:
             raise PermissionError(f"Cannot inspect cooperative ledger directory {ledger_dir}: {exc}") from exc
@@ -715,26 +898,15 @@ def _validate_cooperative_ledger_dir(ledger_dir: Path, *, create: bool) -> bool:
         )
         return False
 
-    reason: str | None = None
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        reason = f"Cooperative ledger path {ledger_dir} must be a real directory, not a symlink or file."
-    else:
-        uid = _posix_geteuid()
-        if uid is not None:
-            if st.st_uid != uid:
-                reason = (
-                    f"Cooperative ledger directory {ledger_dir} is owned by UID {st.st_uid}, expected {uid}."
-                )
-            elif st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-                reason = (
-                    f"Cooperative ledger directory {ledger_dir} has unsafe group/world-writable "
-                    f"permissions ({oct(stat.S_IMODE(st.st_mode))}); expected owner-only write access."
-                )
-
+    reason = _validate_ledger_dir_stat(ledger_dir, st)
     if reason is not None:
         if create:
             raise PermissionError(reason)
-        warnings.warn(f"Skipping untrusted cooperative ledger directory: {reason}", UserWarning, stacklevel=3)
+        warnings.warn(
+            f"Skipping untrusted cooperative ledger directory: {reason}",
+            UserWarning,
+            stacklevel=3,
+        )
         return False
     return True
 
@@ -817,11 +989,21 @@ class CooperativeHostLease:
         """
         if self._fd is not None:
             return self
-        _validate_cooperative_ledger_dir(self.ledger_dir, create=True)
         flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
         if sys.platform != "win32":
             flags |= getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self.path, flags, 0o600)
+        dir_fd: int | None = None
+        if _supports_posix_dir_fd():
+            dir_fd = _open_validated_ledger_dir_fd(self.ledger_dir, create=True)
+            assert dir_fd is not None
+            try:
+                fd = os.open(self.path.name, flags, 0o600, dir_fd=dir_fd)
+            except BaseException:
+                os.close(dir_fd)
+                raise
+        else:
+            _validate_cooperative_ledger_dir(self.ledger_dir, create=True)
+            fd = os.open(self.path, flags, 0o600)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -848,10 +1030,19 @@ class CooperativeHostLease:
         except BaseException:
             os.close(fd)
             try:
-                self.path.unlink(missing_ok=True)
+                if dir_fd is not None:
+                    os.unlink(self.path.name, dir_fd=dir_fd)
+                else:
+                    self.path.unlink(missing_ok=True)
             except OSError:
                 pass
             raise
+        finally:
+            if dir_fd is not None:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    pass
         return self
 
     def release(self) -> None:
@@ -866,10 +1057,23 @@ class CooperativeHostLease:
                     os.close(fd)
                 except OSError:
                     pass
-            try:
-                self.path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if _supports_posix_dir_fd():
+                dir_fd = _open_validated_ledger_dir_fd(self.ledger_dir, create=False, warn=False)
+                if dir_fd is not None:
+                    try:
+                        os.unlink(self.path.name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            os.close(dir_fd)
+                        except OSError:
+                            pass
+            else:
+                try:
+                    self.path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @property
     def active(self) -> bool:
@@ -903,7 +1107,18 @@ def read_cooperative_ledger(
     :class:`CooperativeLedgerSnapshot`.
     """
     resolved = default_cooperative_ledger_dir(ledger_dir)
-    if not _validate_cooperative_ledger_dir(resolved, create=False):
+    dir_fd: int | None = None
+    if _supports_posix_dir_fd():
+        dir_fd = _open_validated_ledger_dir_fd(resolved, create=False)
+        if dir_fd is None:
+            return CooperativeLedgerSnapshot(
+                ledger_dir=resolved,
+                active_leases=0,
+                reserved_bytes=0,
+                reserved_cpus=0,
+                cleaned_stale=0,
+            )
+    elif not _validate_cooperative_ledger_dir(resolved, create=False):
         return CooperativeLedgerSnapshot(
             ledger_dir=resolved,
             active_leases=0,
@@ -920,70 +1135,92 @@ def read_cooperative_ledger(
     total_cpus = 0
     cleaned = 0
     try:
-        entries = list(resolved.iterdir())
-    except OSError:
-        entries = []
-    for entry in entries:
-        m = _LEASE_NAME_RE.match(entry.name)
-        if m is None:
-            continue
-        if exclude_path is not None and entry == exclude_path:
-            continue
-        raw_bytes_str = m.group(2)
-        raw_cpus_str = m.group(3)
-        if len(raw_bytes_str) > 20 or len(raw_cpus_str) > 10:
-            continue
-        res_bytes = int(raw_bytes_str)
-        res_cpus = int(raw_cpus_str)
-        if (
-            res_bytes < 0
-            or res_bytes > _MAX_LEASE_RESERVED_BYTES
-            or res_cpus < 0
-            or res_cpus > _MAX_LEASE_RESERVED_CPUS
-        ):
-            continue
         try:
-            entry_st = os.lstat(entry)
-        except OSError:
-            continue
-        if stat.S_ISLNK(entry_st.st_mode) or not stat.S_ISREG(entry_st.st_mode):
-            continue
-        if uid is not None and entry_st.st_uid != uid:
-            continue
-        try:
-            fd = os.open(entry, open_flags)
-        except OSError:
-            # Cannot open for write lock test (e.g., symlink race with O_NOFOLLOW or Windows open conflict)
-            if sys.platform == "win32":
-                active += 1
-                total_bytes = min(total_bytes + res_bytes, _MAX_LEASE_RESERVED_BYTES)
-                total_cpus = min(total_cpus + res_cpus, _MAX_LEASE_RESERVED_CPUS)
-            continue
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                continue
-            if uid is not None and st.st_uid != uid:
-                continue
-            if _try_lock_fd_nb(fd):
-                _unlock_fd(fd)
-                os.close(fd)
-                fd = -1
-                try:
-                    entry.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                cleaned += 1
+            if dir_fd is not None:
+                entry_names = os.listdir(dir_fd)
             else:
-                active += 1
-                total_bytes = min(total_bytes + res_bytes, _MAX_LEASE_RESERVED_BYTES)
-                total_cpus = min(total_cpus + res_cpus, _MAX_LEASE_RESERVED_CPUS)
-        finally:
-            if fd >= 0:
-                try:
+                entry_names = [entry.name for entry in resolved.iterdir()]
+        except OSError:
+            entry_names = []
+        for entry_name in entry_names:
+            m = _LEASE_NAME_RE.match(entry_name)
+            if m is None:
+                continue
+            entry = resolved / entry_name
+            if exclude_path is not None and entry == exclude_path:
+                continue
+            raw_bytes_str = m.group(2)
+            raw_cpus_str = m.group(3)
+            if len(raw_bytes_str) > 20 or len(raw_cpus_str) > 10:
+                continue
+            res_bytes = int(raw_bytes_str)
+            res_cpus = int(raw_cpus_str)
+            if (
+                res_bytes < 0
+                or res_bytes > _MAX_LEASE_RESERVED_BYTES
+                or res_cpus < 0
+                or res_cpus > _MAX_LEASE_RESERVED_CPUS
+            ):
+                continue
+            try:
+                if dir_fd is not None:
+                    entry_st = os.lstat(entry_name, dir_fd=dir_fd)
+                else:
+                    if _is_junction(entry):
+                        continue
+                    entry_st = os.lstat(entry)
+            except OSError:
+                continue
+            if stat.S_ISLNK(entry_st.st_mode) or not stat.S_ISREG(entry_st.st_mode):
+                continue
+            if uid is not None and entry_st.st_uid != uid:
+                continue
+            try:
+                if dir_fd is not None:
+                    fd = os.open(entry_name, open_flags, dir_fd=dir_fd)
+                else:
+                    fd = os.open(entry, open_flags)
+            except OSError:
+                # Cannot open for write lock test (e.g., symlink race with O_NOFOLLOW or Windows open conflict)
+                if sys.platform == "win32":
+                    active += 1
+                    total_bytes = min(total_bytes + res_bytes, _MAX_LEASE_RESERVED_BYTES)
+                    total_cpus = min(total_cpus + res_cpus, _MAX_LEASE_RESERVED_CPUS)
+                continue
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if uid is not None and st.st_uid != uid:
+                    continue
+                if _try_lock_fd_nb(fd):
+                    _unlock_fd(fd)
                     os.close(fd)
-                except OSError:
-                    pass
+                    fd = -1
+                    try:
+                        if dir_fd is not None:
+                            os.unlink(entry_name, dir_fd=dir_fd)
+                        else:
+                            entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    cleaned += 1
+                else:
+                    active += 1
+                    total_bytes = min(total_bytes + res_bytes, _MAX_LEASE_RESERVED_BYTES)
+                    total_cpus = min(total_cpus + res_cpus, _MAX_LEASE_RESERVED_CPUS)
+            finally:
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
     return CooperativeLedgerSnapshot(
         ledger_dir=resolved,
         active_leases=active,

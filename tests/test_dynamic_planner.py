@@ -831,14 +831,19 @@ def test_cooperative_host_ledger_and_crash_cleanup(tmp_path: Path) -> None:
         "probe_source": "linux_proc_meminfo",
     }
 
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir(mode=0o700)
+    if sys.platform != "win32":
+        os.chmod(ledger_dir, 0o700)
+
     with CooperativeHostLease(
         reserved_bytes=48 * gib,
         workers=4,
         threads_per_worker=4,
-        ledger_dir=tmp_path,
+        ledger_dir=ledger_dir,
     ) as lease:
         assert lease.active
-        snap = read_cooperative_ledger(tmp_path)
+        snap = read_cooperative_ledger(ledger_dir)
         assert snap.active_leases == 1
         assert snap.reserved_bytes == 48 * gib
         assert snap.reserved_cpus == 16
@@ -846,7 +851,7 @@ def test_cooperative_host_ledger_and_crash_cleanup(tmp_path: Path) -> None:
         constrained = plan_worker_pool(
             max_workers=16,
             mem_info_override=host_mem,
-            cooperative_ledger=tmp_path,
+            cooperative_ledger=ledger_dir,
         )
         assert constrained.ledger_reserved_bytes == 48 * gib
         assert constrained.ledger_reserved_cpus == 16
@@ -854,7 +859,7 @@ def test_cooperative_host_ledger_and_crash_cleanup(tmp_path: Path) -> None:
         assert constrained.logical_cpus == 16
 
     # Clean release removes lock file automatically
-    assert read_cooperative_ledger(tmp_path).active_leases == 0
+    assert read_cooperative_ledger(ledger_dir).active_leases == 0
 
     # Spawn a subprocess that acquires a lease and is terminated abnormally (SIGKILL / kill)
     code = (
@@ -865,7 +870,7 @@ def test_cooperative_host_ledger_and_crash_cleanup(tmp_path: Path) -> None:
         "time.sleep(60)"
     )
     proc = subprocess.Popen(
-        [sys.executable, "-B", "-c", code, str(tmp_path)],
+        [sys.executable, "-B", "-c", code, str(ledger_dir)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -874,12 +879,12 @@ def test_cooperative_host_ledger_and_crash_cleanup(tmp_path: Path) -> None:
         assert proc.stdout is not None
         ready = proc.stdout.readline().strip()
         assert ready == "READY"
-        live_snap = read_cooperative_ledger(tmp_path)
+        live_snap = read_cooperative_ledger(ledger_dir)
         assert live_snap.active_leases == 1
         assert live_snap.reserved_bytes == 8 * gib
         proc.kill()
         proc.wait(timeout=5)
-        after_snap = read_cooperative_ledger(tmp_path)
+        after_snap = read_cooperative_ledger(ledger_dir)
         assert after_snap.active_leases == 0
         assert after_snap.cleaned_stale == 1
     finally:
@@ -1200,13 +1205,112 @@ def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_
     res_ic2.close()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX UID, permissions, and O_NOFOLLOW semantics")
+def test_cooperative_ledger_cross_platform_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fullpos.interpolation import zarr_io
+    from fullpos.interpolation.zarr_io import default_cooperative_ledger_dir
+
+    # 1. Default ledger directory resolution and explicit overrides
+    monkeypatch.delenv("FULLPOS_HOST_LEDGER_DIR", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    default_dir = default_cooperative_ledger_dir()
+    if sys.platform == "win32":
+        assert default_dir.name == "fullpos_host_ledger"
+    else:
+        assert default_dir.name == f"fullpos_host_ledger_{os.geteuid()}"
+
+    explicit_dir = tmp_path / "explicit_ledger"
+    monkeypatch.setenv("FULLPOS_HOST_LEDGER_DIR", str(explicit_dir))
+    assert default_cooperative_ledger_dir() == explicit_dir
+    other_dir = tmp_path / "other_ledger"
+    assert default_cooperative_ledger_dir(other_dir) == other_dir
+    monkeypatch.delenv("FULLPOS_HOST_LEDGER_DIR", raising=False)
+
+    # 2. CooperativeHostLease creates lease files using O_EXCL
+    created_dir = tmp_path / "fresh_cross_platform_ledger"
+    observed_lease_flags: list[int] = []
+    real_open = os.open
+
+    def _spy_open(path, flags, *args, **kwargs):
+        path_name = Path(path).name
+        if path_name.startswith("lease.") and path_name.endswith(".lock"):
+            observed_lease_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(zarr_io.os, "open", _spy_open)
+    with CooperativeHostLease(reserved_bytes=1024 * 1024, workers=1, ledger_dir=created_dir) as lease:
+        assert lease.active
+        assert observed_lease_flags
+        assert observed_lease_flags[0] & os.O_EXCL
+    monkeypatch.setattr(zarr_io.os, "open", real_open)
+
+    # 3. Oversized and malformed reservation filenames are safely ignored
+    bounds_dir = tmp_path / "bounds_ledger"
+    bounds_dir.mkdir(mode=0o700)
+    if sys.platform != "win32":
+        os.chmod(bounds_dir, 0o700)
+    huge_digits_lease = bounds_dir / f"lease.3.{'9' * 30}.999999999999.aabbccddeeff.lock"
+    huge_digits_lease.write_text("bogus", encoding="utf-8")
+    over_cap_lease = bounds_dir / f"lease.4.{zarr_io._MAX_LEASE_RESERVED_BYTES + 1}.1.ffeeddccbbaa.lock"
+    over_cap_lease.write_text("bogus", encoding="utf-8")
+    over_cpu_lease = bounds_dir / f"lease.5.1024.{zarr_io._MAX_LEASE_RESERVED_CPUS + 1}.1122aabbccdd.lock"
+    over_cpu_lease.write_text("bogus", encoding="utf-8")
+    snap_bounds = read_cooperative_ledger(bounds_dir)
+    assert snap_bounds.active_leases == 0
+    assert snap_bounds.reserved_bytes == 0
+    assert snap_bounds.reserved_cpus == 0
+
+    # 4. Non-directory ledger_dir (regular file) is rejected
+    file_ledger = tmp_path / "not_a_directory"
+    file_ledger.write_text("occupied", encoding="utf-8")
+    with pytest.raises(PermissionError, match="real directory"):
+        CooperativeHostLease(reserved_bytes=1024, ledger_dir=file_ledger)
+    with pytest.warns(UserWarning, match="real directory"):
+        assert read_cooperative_ledger(file_ledger).active_leases == 0
+
+    # 5. Concurrent mkdir FileExistsError race raises PermissionError instead of raw FileExistsError
+    raced_dir = tmp_path / "raced_mkdir_ledger"
+    real_mkdir = Path.mkdir
+
+    def _raced_mkdir(self: Path, *args, **kwargs):
+        if self == raced_dir:
+            raise FileExistsError(f"File exists: {self}")
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", _raced_mkdir)
+    with pytest.raises(PermissionError, match="Cannot create or open|Cannot create or inspect"):
+        CooperativeHostLease(reserved_bytes=1024, ledger_dir=raced_dir)
+    monkeypatch.setattr(Path, "mkdir", real_mkdir)
+
+    # 6. Windows NTFS junction check rejects junctions even when S_ISLNK is False
+    junction_dir = tmp_path / "junction_ledger"
+    junction_dir.mkdir(mode=0o700)
+    if sys.platform != "win32":
+        os.chmod(junction_dir, 0o700)
+    monkeypatch.setattr(
+        zarr_io.os.path,
+        "isjunction",
+        lambda p: Path(p) == junction_dir,
+        raising=False,
+    )
+    with pytest.raises(PermissionError, match="junction"):
+        CooperativeHostLease(reserved_bytes=1024, ledger_dir=junction_dir)
+    with pytest.warns(UserWarning, match="junction"):
+        assert read_cooperative_ledger(junction_dir).active_leases == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX UID, permissions, dir_fd, and O_NOFOLLOW semantics")
 def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import fcntl
+    import grp
+    import pwd
     import stat
+    from types import SimpleNamespace
 
     from fullpos.interpolation import zarr_io
     from fullpos.interpolation.zarr_io import default_cooperative_ledger_dir
@@ -1238,34 +1342,31 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
     os.symlink(safe_xdg, symlink_xdg)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(symlink_xdg))
     assert default_cooperative_ledger_dir().parent != symlink_xdg
-
-    # Explicit override and FULLPOS_HOST_LEDGER_DIR still resolve as requested
-    explicit_dir = tmp_path / "explicit_ledger"
-    monkeypatch.setenv("FULLPOS_HOST_LEDGER_DIR", str(explicit_dir))
-    assert default_cooperative_ledger_dir() == explicit_dir
-    other_dir = tmp_path / "other_ledger"
-    assert default_cooperative_ledger_dir(other_dir) == other_dir
-    monkeypatch.delenv("FULLPOS_HOST_LEDGER_DIR", raising=False)
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
 
-    # 2. CooperativeHostLease creates directory with 0o700 and lease file with 0o600, using O_EXCL | O_NOFOLLOW
+    # 2. CooperativeHostLease creates directory with 0o700 and lease file with 0o600,
+    #    using O_EXCL | O_NOFOLLOW and dir_fd on POSIX
     created_dir = tmp_path / "fresh_ledger"
-    observed_flags: list[int] = []
+    observed_calls: list[tuple[int, int | None]] = []
     real_open = os.open
 
     def _spy_open(path, flags, *args, **kwargs):
-        if Path(path).parent == created_dir:
-            observed_flags.append(flags)
+        path_name = Path(path).name
+        if path_name.startswith("lease.") and path_name.endswith(".lock"):
+            observed_calls.append((flags, kwargs.get("dir_fd")))
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(zarr_io.os, "open", _spy_open)
     with CooperativeHostLease(reserved_bytes=1024 * 1024, workers=1, ledger_dir=created_dir) as lease:
         assert stat.S_IMODE(os.lstat(created_dir).st_mode) == 0o700
         assert stat.S_IMODE(os.lstat(lease.path).st_mode) == 0o600
-        assert observed_flags
-        assert observed_flags[0] & os.O_EXCL
+        assert observed_calls
+        lease_flags, lease_dir_fd = observed_calls[0]
+        assert lease_flags & os.O_EXCL
         if hasattr(os, "O_NOFOLLOW"):
-            assert observed_flags[0] & os.O_NOFOLLOW
+            assert lease_flags & os.O_NOFOLLOW
+        if zarr_io._supports_posix_dir_fd():
+            assert lease_dir_fd is not None
     monkeypatch.setattr(zarr_io.os, "open", real_open)
 
     # 3. Symlinked lease file inside ledger_dir is ignored (never opened/locked/unlinked)
@@ -1292,8 +1393,8 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
             real_lstat = os.lstat
 
             def _raced_lstat(path, *args, **kwargs):
-                if Path(path) == symlink_lease:
-                    return real_lstat(canary_target, *args, **kwargs)
+                if Path(path).name == symlink_lease.name:
+                    return real_lstat(canary_target)
                 return real_lstat(path, *args, **kwargs)
 
             monkeypatch.setattr(zarr_io.os, "lstat", _raced_lstat)
@@ -1306,18 +1407,17 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
         fcntl.flock(canary_fd, fcntl.LOCK_UN)
         os.close(canary_fd)
 
-    # 4. Non-regular file (FIFO) and oversized/malformed reservation filenames are safely ignored
+    # 4. Non-regular file (FIFO) is safely ignored without blocking
     fifo_lease = ledger_dir / "lease.2.2048.1.112233445566.lock"
     os.mkfifo(fifo_lease)
-    huge_lease = ledger_dir / f"lease.3.{'9' * 30}.999999999999.aabbccddeeff.lock"
-    huge_lease.write_text("bogus", encoding="utf-8")
-    snap_misc = read_cooperative_ledger(ledger_dir)
-    assert snap_misc.active_leases == 0
-    assert snap_misc.reserved_bytes == 0
-    assert snap_misc.reserved_cpus == 0
+    snap_fifo = read_cooperative_ledger(ledger_dir)
+    assert snap_fifo.active_leases == 0
+    assert snap_fifo.reserved_bytes == 0
+    assert snap_fifo.reserved_cpus == 0
     assert fifo_lease.exists()
 
-    # 5. World-writable, group-writable, symlinked, and wrong-UID ledger directories are rejected
+    # 5. World-writable, shared-group-writable, symlinked, and wrong-UID ledger directories are rejected;
+    #    sole-member user private group (umask 0002 -> 0o775) is permitted
     world_dir = tmp_path / "world_writable_ledger"
     world_dir.mkdir()
     os.chmod(world_dir, 0o777)
@@ -1328,11 +1428,36 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
 
     group_dir = tmp_path / "group_writable_ledger"
     group_dir.mkdir()
-    os.chmod(group_dir, 0o770)
+    os.chmod(group_dir, 0o775)
+    dir_gid = os.lstat(group_dir).st_gid
+
+    # Shared group (extra member in gr_mem) must be rejected
+    monkeypatch.setattr(
+        pwd,
+        "getpwuid",
+        lambda _u: SimpleNamespace(pw_name="alice", pw_gid=dir_gid),
+    )
+    monkeypatch.setattr(
+        grp,
+        "getgrgid",
+        lambda _g: SimpleNamespace(gr_name="alice", gr_mem=["alice", "bob"]),
+    )
     with pytest.raises(PermissionError, match="group/world-writable"):
         CooperativeHostLease(reserved_bytes=1024, ledger_dir=group_dir)
     with pytest.warns(UserWarning, match="group/world-writable"):
         assert read_cooperative_ledger(group_dir).active_leases == 0
+
+    # Sole-member user private group (umask 0002 -> 0o775) is accepted
+    monkeypatch.setattr(
+        grp,
+        "getgrgid",
+        lambda _g: SimpleNamespace(gr_name="alice", gr_mem=[]),
+    )
+    with CooperativeHostLease(reserved_bytes=2048, workers=1, ledger_dir=group_dir) as upg_lease:
+        assert upg_lease.active
+        upg_snap = read_cooperative_ledger(group_dir)
+        assert upg_snap.active_leases == 1
+        assert upg_snap.reserved_bytes == 2048
 
     symlink_dir = tmp_path / "symlink_ledger_dir"
     os.symlink(ledger_dir, symlink_dir)
@@ -1341,12 +1466,12 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
     with pytest.warns(UserWarning, match="symlink"):
         assert read_cooperative_ledger(symlink_dir).active_leases == 0
 
-    # Wrong-UID directory (simulated via mocked os.lstat)
+    # Wrong-UID directory (simulated via mocked os.fstat / os.lstat)
     other_uid_dir = tmp_path / "wrong_uid_ledger"
     other_uid_dir.mkdir(mode=0o700)
     os.chmod(other_uid_dir, 0o700)
-    real_lstat = os.lstat
-    real_st = real_lstat(other_uid_dir)
+    real_st = os.lstat(other_uid_dir)
+    target_ino = (real_st.st_dev, real_st.st_ino)
     fake_st = os.stat_result(
         (
             real_st.st_mode,
@@ -1361,16 +1486,18 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
             real_st.st_ctime,
         )
     )
+    real_fstat = os.fstat
 
-    def _wrong_uid_lstat(path, *args, **kwargs):
-        if Path(path) == other_uid_dir:
+    def _wrong_uid_fstat(fd_arg: int) -> os.stat_result:
+        st_res = real_fstat(fd_arg)
+        if (st_res.st_dev, st_res.st_ino) == target_ino:
             return fake_st
-        return real_lstat(path, *args, **kwargs)
+        return st_res
 
-    monkeypatch.setattr(zarr_io.os, "lstat", _wrong_uid_lstat)
+    monkeypatch.setattr(zarr_io.os, "fstat", _wrong_uid_fstat)
     with pytest.raises(PermissionError, match="owned by UID"):
         CooperativeHostLease(reserved_bytes=1024, ledger_dir=other_uid_dir)
     with pytest.warns(UserWarning, match="owned by UID"):
         assert read_cooperative_ledger(other_uid_dir).active_leases == 0
-    monkeypatch.setattr(zarr_io.os, "lstat", real_lstat)
+    monkeypatch.setattr(zarr_io.os, "fstat", real_fstat)
 
