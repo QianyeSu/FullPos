@@ -33,6 +33,8 @@ from ..metadata import append_history
 from ..native import load_native_fn
 from ._stream_dispatch import resolve_column_slab_size
 
+from .._deprecation import make_deprecated_alias
+
 if TYPE_CHECKING:
     import xarray as xr
 
@@ -44,8 +46,8 @@ __all__ = [
     "VfeConfig",
     "VfeConfigLike",
     "coerce_vfe_config",
-    "verderfe",
-    "verints",
+    "vertical_finite_element_derivative",
+    "vertical_finite_element_integral",
 ]
 
 _VFE_HALF_DIM_CANDIDATES: tuple[str, ...] = (
@@ -515,7 +517,7 @@ def _run_verints_block(
     return np.asarray(out_1d, dtype=work_dtype).reshape(spatial_shape)
 
 
-def verderfe(
+def vertical_finite_element_derivative(
     pin: Any,
     delph: Any,
     rdelpf: Any,
@@ -532,7 +534,7 @@ def verderfe(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> Any:
-    """Compute OpenIFS CY50R1 ``VERDERFE`` compatible finite-element vertical derivative.
+    """Compute vertical finite-element derivative (OpenIFS CY50R1 ``VERDERFE``).
 
     Parameters
     ----------
@@ -899,7 +901,7 @@ def verderfe(
     )
 
 
-def verints(
+def vertical_finite_element_integral(
     pin: Any,
     pinte: Any,
     *,
@@ -912,7 +914,7 @@ def verints(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> Any:
-    """Compute OpenIFS CY50R1 ``VERINTS`` full vertical integral in VFE discretization.
+    """Compute full vertical integral in vertical finite-element discretization (OpenIFS CY50R1 ``VERINTS``).
 
     Parameters
     ----------
@@ -1041,3 +1043,15 @@ def verints(
         keep_attrs=keep_attrs,
         history_entry=_format_vfe_history("fullpos verints", resolved_cfg),
     )
+
+
+verderfe = make_deprecated_alias(
+    vertical_finite_element_derivative,
+    "verderfe",
+    "vertical_finite_element_derivative",
+)
+verints = make_deprecated_alias(
+    vertical_finite_element_integral,
+    "verints",
+    "vertical_finite_element_integral",
+)

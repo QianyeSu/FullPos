@@ -16,6 +16,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "CLOUD_OVERLAP_SCHEMES": (".clouds_fog", "CLOUD_OVERLAP_SCHEMES"),
     "CONVECTION_TYPE_CODES": (".convection", "CONVECTION_TYPE_CODES"),
     "CamsHygroscopicExtinction": (".aerosol", "CamsHygroscopicExtinction"),
+    "CanopyResistanceInputs": (".land_surface", "CanopyResistanceInputs"),
+    "CanopyResistanceInputsLike": (".land_surface", "CanopyResistanceInputsLike"),
+    "CanopyResistanceOptions": (".land_surface", "CanopyResistanceOptions"),
+    "CanopyResistanceOptionsLike": (".land_surface", "CanopyResistanceOptionsLike"),
     "CdncActivationConstants": (".radiation_microphysics", "CdncActivationConstants"),
     "CdncActivationConstantsLike": (".radiation_microphysics", "CdncActivationConstantsLike"),
     "CloudFogConstants": (".clouds_fog", "CloudFogConstants"),
@@ -89,6 +93,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "SPECTRAL_BINS_OPERATIONAL": (".gravity_wave", "SPECTRAL_BINS_OPERATIONAL"),
     "SPECTRAL_BINS_SIMPLIFIED": (".gravity_wave", "SPECTRAL_BINS_SIMPLIFIED"),
     "SUPERSAT_PHASE_PARTITIONS": (".supersat", "SUPERSAT_PHASE_PARTITIONS"),
+    "SkinConductivityInputs": (".land_surface", "SkinConductivityInputs"),
+    "SkinConductivityInputsLike": (".land_surface", "SkinConductivityInputsLike"),
+    "SkinConductivityOptions": (".land_surface", "SkinConductivityOptions"),
+    "SkinConductivityOptionsLike": (".land_surface", "SkinConductivityOptionsLike"),
     "SolarZenithConstants": (".radiation_microphysics", "SolarZenithConstants"),
     "SolarZenithConstantsLike": (".radiation_microphysics", "SolarZenithConstantsLike"),
     "StreamingColumnTracerAccumulator": (
@@ -97,11 +105,19 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "SurfaceBlendingConstants": (".supersat", "SurfaceBlendingConstants"),
     "SurfaceBlendingConstantsLike": (".supersat", "SurfaceBlendingConstantsLike"),
+    "SurfaceEnergyBalanceInputs": (".land_surface", "SurfaceEnergyBalanceInputs"),
+    "SurfaceEnergyBalanceInputsLike": (".land_surface", "SurfaceEnergyBalanceInputsLike"),
+    "SurfaceEnergyBalanceOptions": (".land_surface", "SurfaceEnergyBalanceOptions"),
+    "SurfaceEnergyBalanceOptionsLike": (".land_surface", "SurfaceEnergyBalanceOptionsLike"),
     "SurfaceLayerConstants": (".surface_layer", "SurfaceLayerConstants"),
     "TEGEN_AEROSOL_TYPES": (".radiation_microphysics", "TEGEN_AEROSOL_TYPES"),
     "ThermodynamicConstants": (".._vertical.constants", "ThermodynamicConstants"),
     "UpperLevelEdrConstants": (".turbulence_edr", "UpperLevelEdrConstants"),
     "UpperLevelEdrConstantsLike": (".turbulence_edr", "UpperLevelEdrConstantsLike"),
+    "UpperLevelEdrInputs": (".turbulence_edr", "UpperLevelEdrInputs"),
+    "UpperLevelEdrInputsLike": (".turbulence_edr", "UpperLevelEdrInputsLike"),
+    "UpperLevelEdrOptions": (".turbulence_edr", "UpperLevelEdrOptions"),
+    "UpperLevelEdrOptionsLike": (".turbulence_edr", "UpperLevelEdrOptionsLike"),
     "VISIBILITY_ALGORITHMS": (".clouds_fog", "VISIBILITY_ALGORITHMS"),
     "VISIBILITY_REGIME_CODES": (".clouds_fog", "VISIBILITY_REGIME_CODES"),
     "VisibilityThresholds": (".clouds_fog", "VisibilityThresholds"),
@@ -165,8 +181,16 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "diagnose_convective_env_init": (".convection", "diagnose_convective_env_init"),
     "diagnose_convective_lfs": (".convection", "diagnose_convective_lfs"),
     "diagnose_convective_velocity_scale": (".pbl", "diagnose_convective_velocity_scale"),
+    "diagnose_continuity_vertical_velocity": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_continuity_vertical_velocity",
+    ),
     "diagnose_cos_sza": (".radiation_microphysics", "diagnose_cos_sza"),
     "diagnose_cuadjtq": (".moist_thermo", "diagnose_cuadjtq"),
+    "diagnose_cumulative_column_tracer_mass": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_cumulative_column_tracer_mass",
+    ),
     "diagnose_dprecips_xfu": (".cloud_optics_mcica", "diagnose_dprecips_xfu"),
     "diagnose_drydep_laminar_resistance": (
         ".aerosol_deposition",
@@ -194,14 +218,23 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         ".._vertical.hybrid_dynamics",
         "diagnose_geopotential_gradient",
     ),
-    "diagnose_gpcty": (".._vertical.hybrid_dynamics", "diagnose_gpcty"),
-    "diagnose_gpgrgeo": (".._vertical.hybrid_dynamics", "diagnose_gpgrgeo"),
-    "diagnose_gpgrp": (".._vertical.hybrid_dynamics", "diagnose_gpgrp"),
-    "diagnose_gpgrxyb": (".._vertical.hybrid_dynamics", "diagnose_gpgrxyb"),
-    "diagnose_gphpre_extended": (".._vertical.hybrid_dynamics", "diagnose_gphpre_extended"),
-    "diagnose_gppwc": (".._vertical.hybrid_dynamics", "diagnose_gppwc"),
-    "diagnose_gptco3": (".._vertical.hybrid_dynamics", "diagnose_gptco3"),
     "diagnose_height_wind": (".supersat", "diagnose_height_wind"),
+    "diagnose_hybrid_geopotential_gradient": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_hybrid_geopotential_gradient",
+    ),
+    "diagnose_hybrid_level_pressures": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_hybrid_level_pressures",
+    ),
+    "diagnose_hybrid_pressure_gradient_factors": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_hybrid_pressure_gradient_factors",
+    ),
+    "diagnose_hybrid_pressure_gradient_force": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_hybrid_pressure_gradient_force",
+    ),
     "diagnose_hydrometeor_visibility": (
         ".cloud_optics_mcica",
         "diagnose_hydrometeor_visibility",
@@ -260,6 +293,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "diagnose_surface_gust": (".land_surface", "diagnose_surface_gust"),
     "diagnose_surface_kinematic_fluxes": (".land_surface", "diagnose_surface_kinematic_fluxes"),
     "diagnose_tofd": (".pbl", "diagnose_tofd"),
+    "diagnose_total_column_tracer_mass": (
+        ".._vertical.hybrid_dynamics",
+        "diagnose_total_column_tracer_mass",
+    ),
     "diagnose_turbulence_edr": (".pbl", "diagnose_turbulence_edr"),
     "diagnose_upper_level_edr": (".turbulence_edr", "diagnose_upper_level_edr"),
     "diagnose_urban_canyon_albedo": (".land_surface", "diagnose_urban_canyon_albedo"),
@@ -278,6 +315,17 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "run_pointwise_slabbed": ("._dispatch", "run_pointwise_slabbed"),
     "tabulate_mcica_xcw": (".cloud_optics_mcica", "tabulate_mcica_xcw"),
 }
+
+_LEGACY_ALIASES: dict[str, tuple[str, str]] = {
+    "diagnose_gpcty": (".._vertical.hybrid_dynamics", "diagnose_gpcty"),
+    "diagnose_gpgrgeo": (".._vertical.hybrid_dynamics", "diagnose_gpgrgeo"),
+    "diagnose_gpgrp": (".._vertical.hybrid_dynamics", "diagnose_gpgrp"),
+    "diagnose_gpgrxyb": (".._vertical.hybrid_dynamics", "diagnose_gpgrxyb"),
+    "diagnose_gphpre_extended": (".._vertical.hybrid_dynamics", "diagnose_gphpre_extended"),
+    "diagnose_gppwc": (".._vertical.hybrid_dynamics", "diagnose_gppwc"),
+    "diagnose_gptco3": (".._vertical.hybrid_dynamics", "diagnose_gptco3"),
+}
+_LEGACY_CACHE: dict[str, Any] = {}
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
     {
@@ -308,15 +356,15 @@ if TYPE_CHECKING:
     from .._vertical.hybrid_dynamics import (
         HybridDynamicsConstants as HybridDynamicsConstants,
         StreamingColumnTracerAccumulator as StreamingColumnTracerAccumulator,
+        diagnose_continuity_vertical_velocity as diagnose_continuity_vertical_velocity,
+        diagnose_cumulative_column_tracer_mass as diagnose_cumulative_column_tracer_mass,
         diagnose_geopotential_gradient as diagnose_geopotential_gradient,
-        diagnose_gpcty as diagnose_gpcty,
-        diagnose_gpgrgeo as diagnose_gpgrgeo,
-        diagnose_gpgrp as diagnose_gpgrp,
-        diagnose_gpgrxyb as diagnose_gpgrxyb,
-        diagnose_gphpre_extended as diagnose_gphpre_extended,
-        diagnose_gppwc as diagnose_gppwc,
-        diagnose_gptco3 as diagnose_gptco3,
+        diagnose_hybrid_geopotential_gradient as diagnose_hybrid_geopotential_gradient,
+        diagnose_hybrid_level_pressures as diagnose_hybrid_level_pressures,
+        diagnose_hybrid_pressure_gradient_factors as diagnose_hybrid_pressure_gradient_factors,
+        diagnose_hybrid_pressure_gradient_force as diagnose_hybrid_pressure_gradient_force,
         diagnose_pressure_gradient_force as diagnose_pressure_gradient_force,
+        diagnose_total_column_tracer_mass as diagnose_total_column_tracer_mass,
     )
     from ._dispatch import (
         physics_capabilities as physics_capabilities,
@@ -451,8 +499,20 @@ if TYPE_CHECKING:
         diagnose_sso_setup as diagnose_sso_setup,
     )
     from .land_surface import (
+        CanopyResistanceInputs as CanopyResistanceInputs,
+        CanopyResistanceInputsLike as CanopyResistanceInputsLike,
+        CanopyResistanceOptions as CanopyResistanceOptions,
+        CanopyResistanceOptionsLike as CanopyResistanceOptionsLike,
         LandSurfaceConstants as LandSurfaceConstants,
         LandSurfaceConstantsLike as LandSurfaceConstantsLike,
+        SkinConductivityInputs as SkinConductivityInputs,
+        SkinConductivityInputsLike as SkinConductivityInputsLike,
+        SkinConductivityOptions as SkinConductivityOptions,
+        SkinConductivityOptionsLike as SkinConductivityOptionsLike,
+        SurfaceEnergyBalanceInputs as SurfaceEnergyBalanceInputs,
+        SurfaceEnergyBalanceInputsLike as SurfaceEnergyBalanceInputsLike,
+        SurfaceEnergyBalanceOptions as SurfaceEnergyBalanceOptions,
+        SurfaceEnergyBalanceOptionsLike as SurfaceEnergyBalanceOptionsLike,
         coerce_land_surface_constants as coerce_land_surface_constants,
         diagnose_skin_conductivity as diagnose_skin_conductivity,
         diagnose_surface_canopy_resistance as diagnose_surface_canopy_resistance,
@@ -533,6 +593,10 @@ if TYPE_CHECKING:
         MultiLayerEdrConstantsLike as MultiLayerEdrConstantsLike,
         UpperLevelEdrConstants as UpperLevelEdrConstants,
         UpperLevelEdrConstantsLike as UpperLevelEdrConstantsLike,
+        UpperLevelEdrInputs as UpperLevelEdrInputs,
+        UpperLevelEdrInputsLike as UpperLevelEdrInputsLike,
+        UpperLevelEdrOptions as UpperLevelEdrOptions,
+        UpperLevelEdrOptionsLike as UpperLevelEdrOptionsLike,
         coerce_multilayer_edr_constants as coerce_multilayer_edr_constants,
         coerce_upper_level_edr_constants as coerce_upper_level_edr_constants,
         diagnose_multilayer_edr as diagnose_multilayer_edr,
@@ -547,6 +611,12 @@ def __getattr__(name: str) -> Any:
         value = getattr(import_module(mod_rel, __name__), attr_name)
         globals()[name] = value
         return value
+    legacy_target = _LEGACY_ALIASES.get(name)
+    if legacy_target is not None:
+        if name not in _LEGACY_CACHE:
+            mod_rel, attr_name = legacy_target
+            _LEGACY_CACHE[name] = getattr(import_module(mod_rel, __name__), attr_name)
+        return _LEGACY_CACHE[name]
     if name in _LAZY_SUBMODULES:
         mod = import_module(f".{name}", __name__)
         globals()[name] = mod

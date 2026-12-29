@@ -9,7 +9,13 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "CooperativeHostLease": (".zarr_io", "CooperativeHostLease"),
     "CooperativeLedgerSnapshot": (".zarr_io", "CooperativeLedgerSnapshot"),
     "DEFAULT_CHUNK_SIZE": (".regridder", "DEFAULT_CHUNK_SIZE"),
+    "FiniteElementOptions": (".unstructured", "FiniteElementOptions"),
+    "FiniteElementOptionsLike": (".unstructured", "FiniteElementOptionsLike"),
+    "KnnOptions": (".unstructured", "KnnOptions"),
+    "KnnOptionsLike": (".unstructured", "KnnOptionsLike"),
     "Regridder": (".regridder", "Regridder"),
+    "StreamRegridOptions": (".zarr_io", "StreamRegridOptions"),
+    "StreamRegridOptionsLike": (".zarr_io", "StreamRegridOptionsLike"),
     "StreamRegridPlan": (".zarr_io", "StreamRegridPlan"),
     "WorkerPoolPlan": (".zarr_io", "WorkerPoolPlan"),
     "average_interpolate": (".horizontal", "average_interpolate"),
@@ -190,6 +196,10 @@ if TYPE_CHECKING:
         save_weights as save_weights,
     )
     from .unstructured import (
+        FiniteElementOptions as FiniteElementOptions,
+        FiniteElementOptionsLike as FiniteElementOptionsLike,
+        KnnOptions as KnnOptions,
+        KnnOptionsLike as KnnOptionsLike,
         fe_interpolate as fe_interpolate,
         fe_longest_diagonal as fe_longest_diagonal,
         knn_interpolate as knn_interpolate,
@@ -211,6 +221,8 @@ if TYPE_CHECKING:
     from .zarr_io import (
         CooperativeHostLease as CooperativeHostLease,
         CooperativeLedgerSnapshot as CooperativeLedgerSnapshot,
+        StreamRegridOptions as StreamRegridOptions,
+        StreamRegridOptionsLike as StreamRegridOptionsLike,
         StreamRegridPlan as StreamRegridPlan,
         WorkerPoolPlan as WorkerPoolPlan,
         plan_stream_regrid as plan_stream_regrid,

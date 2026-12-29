@@ -55,8 +55,10 @@ from .column_integral import (
 from .config import (
     PtypeThresholds,
     WindGustConfigLike,
+    WindGustInputsLike,
     coerce_ptype_thresholds,
     coerce_wind_gust_config,
+    coerce_wind_gust_inputs,
     resolve_config_fields,
 )
 from .constants import (
@@ -1046,6 +1048,7 @@ def diagnose_wind_gust(
     constants: ThermodynamicConstantsLike = None,
     von_karman: float = 0.4,
     config: WindGustConfigLike = None,
+    inputs: WindGustInputsLike = None,
 ) -> Any:
     """Diagnose 10 m wind gust [m s-1] via ECMWF IFS Cy49r1 / OpenIFS ``FPGUST`` (``FG10``).
 
@@ -1085,6 +1088,46 @@ def diagnose_wind_gust(
     eff_conv_precip_scale = float(cfg_vals["conv_precip_scale"])
     eff_von_karman = float(cfg_vals["von_karman"])
     cfg_dict = None if cfg is None else cfg.to_dict()
+    inp = coerce_wind_gust_inputs(inputs)
+    if inp is not None:
+        inp_vals = resolve_config_fields(
+            inp,
+            (
+                ("u_star", u_star, None, "u_star"),
+                ("roughness_length", roughness_length, None, "roughness_length"),
+                ("obukhov_length", obukhov_length, None, "obukhov_length"),
+                ("t2m", t2m, None, "t2m"),
+                ("t_skin", t_skin, None, "t_skin"),
+                ("u850", u850, None, "u850"),
+                ("v850", v850, None, "v850"),
+                ("u950", u950, None, "u950"),
+                ("v950", v950, None, "v950"),
+                ("convective_precip", convective_precip, None, "convective_precip"),
+                ("u", u, None, "u"),
+                ("v", v, None, "v"),
+                ("ak", ak, None, "ak"),
+                ("bk", bk, None, "bk"),
+                ("surface_pressure", surface_pressure, None, "surface_pressure"),
+                ("hybrid_coefficients", hybrid_coefficients, None, "hybrid_coefficients"),
+            ),
+            config_name="inputs",
+        )
+        u_star = inp_vals["u_star"]
+        roughness_length = inp_vals["roughness_length"]
+        obukhov_length = inp_vals["obukhov_length"]
+        t2m = inp_vals["t2m"]
+        t_skin = inp_vals["t_skin"]
+        u850 = inp_vals["u850"]
+        v850 = inp_vals["v850"]
+        u950 = inp_vals["u950"]
+        v950 = inp_vals["v950"]
+        convective_precip = inp_vals["convective_precip"]
+        u = inp_vals["u"]
+        v = inp_vals["v"]
+        ak = inp_vals["ak"]
+        bk = inp_vals["bk"]
+        surface_pressure = inp_vals["surface_pressure"]
+        hybrid_coefficients = inp_vals["hybrid_coefficients"]
     fn = _native_fn("diagnose_wind_gust")
 
     with _budget_ctx(max_mem), scoped_threads(num_threads):

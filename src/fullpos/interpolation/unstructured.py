@@ -21,9 +21,18 @@ seamlessly.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, overload
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Union, overload
 
 import numpy as np
+
+from .._vertical.config import (
+    _ConfigMixin,
+    _check_bool,
+    _check_int,
+    _coerce_config_obj,
+    resolve_config_fields,
+)
 
 from .._grid_utils import (
     _infer_dataset_source_grid_fallback,
@@ -77,6 +86,93 @@ from .conservative import (
     _load_native_fn,
     _run_horiz_slabbed_moved,
 )
+
+
+@dataclass(frozen=True, slots=True)
+class KnnOptions(_ConfigMixin):
+    """Structured options for :func:`knn_interpolate`."""
+
+    pick: str = "n_closest"
+    k: int = 4
+    radius_m: float | None = None
+    weighting: str = "inverse_distance"
+    weight_radius_m: float | None = None
+    power: float | None = None
+    sigma_m: float | None = None
+    delta_m: float | None = None
+    lsm_adjustment: float = 0.2
+    missing_mode: str = "missing_if_heaviest"
+    missing_policy: str | None = None
+    nonlinear: str | None = None
+    cressman_fallback_nearest: bool = True
+    stable_ties: bool = True
+    distance_tolerance_m: float | None = None
+    weight_prune_epsilon: float | None = None
+    axis: int | tuple[int, ...] = -1
+    chunk_size: ChunkSizeSpec = "auto"
+    chunks: dict[str, int] | None = None
+    num_threads: int | None = None
+    keep_attrs: bool = True
+    variables: Any = None
+    skip_non_horizontal: bool = True
+
+    def __post_init__(self) -> None:
+        _check_int(self.k, "KnnOptions.k", min_val=1)
+        for attr in (
+            "cressman_fallback_nearest",
+            "stable_ties",
+            "keep_attrs",
+            "skip_non_horizontal",
+        ):
+            _check_bool(getattr(self, attr), f"KnnOptions.{attr}")
+
+
+@dataclass(frozen=True, slots=True)
+class FiniteElementOptions(_ConfigMixin):
+    """Structured options for :func:`fe_interpolate`."""
+
+    periodic_x: bool | None = None
+    tripolar_north: bool | None = None
+    quad_mode: str = "isoparametric"
+    projection_fail: str = "missing_value"
+    missing_mode: str = "missing_if_heaviest"
+    missing_policy: str | None = None
+    nonlinear: str | None = None
+    lsm_weight_adjustment: float = 0.0
+    validate_mesh: bool = False
+    epsilon: float | None = None
+    max_epsilon_attempts: int | None = None
+    quad_newton_max_iters: int | None = None
+    semi_major_axis: float | None = None
+    semi_minor_axis: float | None = None
+    weight_prune_epsilon: float | None = None
+    axis: int | tuple[int, ...] = -1
+    chunk_size: ChunkSizeSpec = "auto"
+    chunks: dict[str, int] | None = None
+    num_threads: int | None = None
+    keep_attrs: bool = True
+    variables: Any = None
+    skip_non_horizontal: bool = True
+
+    def __post_init__(self) -> None:
+        for attr in ("validate_mesh", "keep_attrs", "skip_non_horizontal"):
+            _check_bool(getattr(self, attr), f"FiniteElementOptions.{attr}")
+
+
+KnnOptionsLike = Union[KnnOptions, Mapping[str, Any], str, None]
+FiniteElementOptionsLike = Union[FiniteElementOptions, Mapping[str, Any], str, None]
+
+
+def coerce_knn_options(options: KnnOptionsLike) -> KnnOptions | None:
+    """Normalize ``options`` to a :class:`KnnOptions` instance or ``None``."""
+    return _coerce_config_obj(options, KnnOptions, KnnOptions(), name="options")
+
+
+def coerce_finite_element_options(
+    options: FiniteElementOptionsLike,
+) -> FiniteElementOptions | None:
+    """Normalize ``options`` to a :class:`FiniteElementOptions` instance or ``None``."""
+    return _coerce_config_obj(options, FiniteElementOptions, FiniteElementOptions(), name="options")
 
 
 def _optional_float_no_bool(value: Any, name: str) -> float | None:
@@ -708,6 +804,7 @@ def knn_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    options: KnnOptionsLike = None,
 ) -> xr.DataArray: ...
 
 
@@ -726,6 +823,7 @@ def knn_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    options: KnnOptionsLike = None,
 ) -> xr.Dataset: ...
 
 
@@ -744,6 +842,7 @@ def knn_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    options: KnnOptionsLike = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -783,6 +882,7 @@ def knn_interpolate(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    options: KnnOptionsLike = None,
 ):
     """ECMWF ``MIR 1.30.2`` K-Nearest Neighbors interpolation (native ``f32``/``f64``).
 
@@ -796,6 +896,55 @@ def knn_interpolate(
     coastal land-sea mask weighting (``src_lsm``/``tgt_lsm`` + ``lsm_adjustment``),
     and 1D/2D per-field ``src_mask`` with all 4 ``missing_mode`` policies.
     """
+    opts = coerce_knn_options(options)
+    if opts is not None:
+        ov = resolve_config_fields(
+            opts,
+            (
+                ("pick", pick, "n_closest", "pick"),
+                ("k", k, 4, "k"),
+                ("radius_m", radius_m, None, "radius_m"),
+                ("weighting", weighting, "inverse_distance", "weighting"),
+                ("weight_radius_m", weight_radius_m, None, "weight_radius_m"),
+                ("power", power, None, "power"),
+                ("sigma_m", sigma_m, None, "sigma_m"),
+                ("delta_m", delta_m, None, "delta_m"),
+                ("lsm_adjustment", lsm_adjustment, 0.2, "lsm_adjustment"),
+                ("missing_mode", missing_mode, "missing_if_heaviest", "missing_mode"),
+                ("missing_policy", missing_policy, None, "missing_policy"),
+                ("nonlinear", nonlinear, None, "nonlinear"),
+                (
+                    "cressman_fallback_nearest",
+                    cressman_fallback_nearest,
+                    True,
+                    "cressman_fallback_nearest",
+                ),
+                ("stable_ties", stable_ties, True, "stable_ties"),
+                ("distance_tolerance_m", distance_tolerance_m, None, "distance_tolerance_m"),
+                ("weight_prune_epsilon", weight_prune_epsilon, None, "weight_prune_epsilon"),
+                ("axis", axis, -1, "axis"),
+                ("chunk_size", chunk_size, "auto", "chunk_size"),
+                ("chunks", chunks, None, "chunks"),
+                ("num_threads", num_threads, None, "num_threads"),
+                ("keep_attrs", keep_attrs, True, "keep_attrs"),
+                ("variables", variables, None, "variables"),
+                ("skip_non_horizontal", skip_non_horizontal, True, "skip_non_horizontal"),
+            ),
+            config_name="options",
+        )
+        pick, k, radius_m = ov["pick"], int(ov["k"]), ov["radius_m"]
+        weighting, weight_radius_m = ov["weighting"], ov["weight_radius_m"]
+        power, sigma_m, delta_m = ov["power"], ov["sigma_m"], ov["delta_m"]
+        lsm_adjustment = float(ov["lsm_adjustment"])
+        missing_mode, missing_policy = ov["missing_mode"], ov["missing_policy"]
+        nonlinear = ov["nonlinear"]
+        cressman_fallback_nearest = bool(ov["cressman_fallback_nearest"])
+        stable_ties = bool(ov["stable_ties"])
+        distance_tolerance_m = ov["distance_tolerance_m"]
+        weight_prune_epsilon = ov["weight_prune_epsilon"]
+        axis, chunk_size, chunks = ov["axis"], ov["chunk_size"], ov["chunks"]
+        num_threads, keep_attrs = ov["num_threads"], bool(ov["keep_attrs"])
+        variables, skip_non_horizontal = ov["variables"], bool(ov["skip_non_horizontal"])
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     _validate_chunk_size_arg(chunk_size, 1)
@@ -1482,6 +1631,7 @@ def fe_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    options: FiniteElementOptionsLike = None,
 ) -> xr.DataArray: ...
 
 
@@ -1501,6 +1651,7 @@ def fe_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    options: FiniteElementOptionsLike = None,
 ) -> xr.Dataset: ...
 
 
@@ -1520,6 +1671,7 @@ def fe_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    options: FiniteElementOptionsLike = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1564,6 +1716,7 @@ def fe_interpolate(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    options: FiniteElementOptionsLike = None,
 ):
     """ECMWF ``MIR 1.30.2`` ``FiniteElement`` interpolation (native ``f32``/``f64``).
 
@@ -1572,6 +1725,50 @@ def fe_interpolate(
     spherical meshes such as NEMO / ``ORCA`` tripolar ocean grids
     (:class:`CurvilinearGrid` with ``periodic_x`` and ``tripolar_north``).
     """
+    opts = coerce_finite_element_options(options)
+    if opts is not None:
+        ov = resolve_config_fields(
+            opts,
+            (
+                ("periodic_x", periodic_x, None, "periodic_x"),
+                ("tripolar_north", tripolar_north, None, "tripolar_north"),
+                ("quad_mode", quad_mode, "isoparametric", "quad_mode"),
+                ("projection_fail", projection_fail, "missing_value", "projection_fail"),
+                ("missing_mode", missing_mode, "missing_if_heaviest", "missing_mode"),
+                ("missing_policy", missing_policy, None, "missing_policy"),
+                ("nonlinear", nonlinear, None, "nonlinear"),
+                ("lsm_weight_adjustment", lsm_weight_adjustment, 0.0, "lsm_weight_adjustment"),
+                ("validate_mesh", validate_mesh, False, "validate_mesh"),
+                ("epsilon", epsilon, None, "epsilon"),
+                ("max_epsilon_attempts", max_epsilon_attempts, None, "max_epsilon_attempts"),
+                ("quad_newton_max_iters", quad_newton_max_iters, None, "quad_newton_max_iters"),
+                ("semi_major_axis", semi_major_axis, None, "semi_major_axis"),
+                ("semi_minor_axis", semi_minor_axis, None, "semi_minor_axis"),
+                ("weight_prune_epsilon", weight_prune_epsilon, None, "weight_prune_epsilon"),
+                ("axis", axis, -1, "axis"),
+                ("chunk_size", chunk_size, "auto", "chunk_size"),
+                ("chunks", chunks, None, "chunks"),
+                ("num_threads", num_threads, None, "num_threads"),
+                ("keep_attrs", keep_attrs, True, "keep_attrs"),
+                ("variables", variables, None, "variables"),
+                ("skip_non_horizontal", skip_non_horizontal, True, "skip_non_horizontal"),
+            ),
+            config_name="options",
+        )
+        periodic_x, tripolar_north = ov["periodic_x"], ov["tripolar_north"]
+        quad_mode, projection_fail = ov["quad_mode"], ov["projection_fail"]
+        missing_mode, missing_policy = ov["missing_mode"], ov["missing_policy"]
+        nonlinear = ov["nonlinear"]
+        lsm_weight_adjustment = float(ov["lsm_weight_adjustment"])
+        validate_mesh = bool(ov["validate_mesh"])
+        epsilon = ov["epsilon"]
+        max_epsilon_attempts = ov["max_epsilon_attempts"]
+        quad_newton_max_iters = ov["quad_newton_max_iters"]
+        semi_major_axis, semi_minor_axis = ov["semi_major_axis"], ov["semi_minor_axis"]
+        weight_prune_epsilon = ov["weight_prune_epsilon"]
+        axis, chunk_size, chunks = ov["axis"], ov["chunk_size"], ov["chunks"]
+        num_threads, keep_attrs = ov["num_threads"], bool(ov["keep_attrs"])
+        variables, skip_non_horizontal = ov["variables"], bool(ov["skip_non_horizontal"])
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     _validate_chunk_size_arg(chunk_size, 1)
@@ -1807,6 +2004,12 @@ def dispatch_unstructured_method(
 
 
 __all__ = [
+    "FiniteElementOptions",
+    "FiniteElementOptionsLike",
+    "KnnOptions",
+    "KnnOptionsLike",
+    "coerce_finite_element_options",
+    "coerce_knn_options",
     "fe_interpolate",
     "fe_longest_diagonal",
     "knn_interpolate",

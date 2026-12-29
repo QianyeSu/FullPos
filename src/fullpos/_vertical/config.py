@@ -6,20 +6,11 @@ import math
 import numbers
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace as dc_replace
-from typing import Any, TypeVar, Union
+from typing import Any, ClassVar, TypeVar, Union
 
-_T = TypeVar(
-    "_T",
-    "TropopauseConfig",
-    "PtypeThresholds",
-    "CapeBounds",
-    "CapeConfig",
-    "ApacheConfig",
-    "WindGustConfig",
-    "PpThpwConfig",
-    "BunkersConfig",
-    "PpExtrapConfig",
-)
+from .._deprecation import resolve_alias_mapping
+
+_T = TypeVar("_T", bound="_ConfigMixin")
 _CFG = TypeVar("_CFG", bound="_ConfigMixin")
 
 
@@ -86,6 +77,10 @@ def _check_int(
 
 
 def _config_values_equal(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
     if isinstance(a, bool) or isinstance(b, bool):
         return isinstance(a, bool) and isinstance(b, bool) and a == b
     if isinstance(a, numbers.Real) and isinstance(b, numbers.Real):
@@ -93,7 +88,13 @@ def _config_values_equal(a: Any, b: Any) -> bool:
         if math.isnan(fa) and math.isnan(fb):
             return True
         return fa == fb
-    return bool(a == b)
+    try:
+        eq = a == b
+        if isinstance(eq, bool):
+            return eq
+        return bool(eq)
+    except (ValueError, TypeError):
+        return False
 
 
 def resolve_config_fields(
@@ -123,6 +124,7 @@ class _ConfigMixin:
     """Shared mapping/replace/dict helpers for pure-Python frozen configuration dataclasses."""
 
     __slots__ = ()
+    _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = {}
 
     @classmethod
     def from_mapping(cls: type[_CFG], mapping: Mapping[str, Any]) -> _CFG:
@@ -131,14 +133,23 @@ class _ConfigMixin:
             raise TypeError(
                 f"{cls.__name__}.from_mapping expects a mapping, got {type(mapping).__name__!r}"
             )
+        translated = (
+            resolve_alias_mapping(mapping, cls._LEGACY_FIELD_ALIASES, cls_name=cls.__name__)
+            if cls._LEGACY_FIELD_ALIASES
+            else dict(mapping)
+        )
         valid_fields = {f.name for f in fields(cls)}  # type: ignore[arg-type]
-        unknown = set(mapping) - valid_fields
+        unknown = set(translated) - valid_fields
         if unknown:
             raise ValueError(f"Unknown {cls.__name__} field(s): {sorted(unknown)}")
-        return cls(**dict(mapping))
+        return cls(**translated)
 
     def replace(self: _CFG, /, **changes: Any) -> _CFG:
         """Return a copy of this configuration with selected fields replaced."""
+        if self._LEGACY_FIELD_ALIASES:
+            changes = resolve_alias_mapping(
+                changes, self._LEGACY_FIELD_ALIASES, cls_name=type(self).__name__
+            )
         return dc_replace(self, **changes)  # type: ignore[type-var]
 
     def to_dict(self) -> dict[str, Any]:
@@ -241,61 +252,302 @@ class CapeBounds(_ConfigMixin):
         _check_pos(self.min_deriv, "CapeBounds.min_deriv")
 
 
-@dataclass(frozen=True, slots=True)
+_CAPE_LEGACY_ALIASES: dict[str, str] = {
+    "ldmul": "use_most_unstable_mixed_layer",
+    "pentra": "entrainment_rate",
+    "pmldep": "mixed_layer_depth_pa",
+    "ncapeiter": "max_iterations",
+    "ntcvim": "buoyancy_integration_mode",
+    "gcapepsd": "parcel_search_depth_fraction",
+    "ncapepsd": "parcel_search_top_level",
+    "ladae": "adaptive_entrainment",
+    "gcapemin": "min_cape_threshold",
+    "gcinmax": "max_cin_threshold",
+    "gmiscinv": "missing_cin_value",
+    "lneige": "include_ice_phase",
+    "ladae_rh_factor": "adaptive_entrainment_rh_factor",
+}
+
+
+@dataclass(frozen=True, slots=True, init=False)
 class CapeConfig(_ConfigMixin):
-    """Unified configuration for OpenIFS CY49R1 ``FPCICA`` / ``FPCINCAPE`` parcel ascent."""
+    """Unified configuration for convective parcel ascent (CAPE/CIN).
+
+    Plain-English field names are primary; legacy OpenIFS Fortran flag names
+    (``ldmul``, ``pentra``, ``pmldep``, ``ncapeiter``, ``ntcvim``, ``gcapepsd``,
+    ``ncapepsd``, ``ladae``, ``gcapemin``, ``gcinmax``, ``gmiscinv``, ``lneige``,
+    ``ladae_rh_factor``) remain accepted with a :class:`DeprecationWarning`.
+    """
+
+    _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = _CAPE_LEGACY_ALIASES
 
     cape_type: int = 2
-    ldmul: bool = True
-    pentra: float = 0.0
-    pmldep: float = 5000.0
-    ncapeiter: int = 5
-    ntcvim: int = 1
-    gcapepsd: float = 0.65
-    ncapepsd: int | None = None
-    ladae: bool = False
-    gcapemin: float = 1.0
-    gcinmax: float = 0.0
-    gmiscinv: float = 0.0
-    lneige: bool = True
-    ladae_rh_factor: float = 1.3
+    use_most_unstable_mixed_layer: bool = True
+    entrainment_rate: float = 0.0
+    mixed_layer_depth_pa: float = 5000.0
+    max_iterations: int = 5
+    buoyancy_integration_mode: int = 1
+    parcel_search_depth_fraction: float = 0.65
+    parcel_search_top_level: int | None = None
+    adaptive_entrainment: bool = False
+    min_cape_threshold: float = 1.0
+    max_cin_threshold: float = 0.0
+    missing_cin_value: float = 0.0
+    include_ice_phase: bool = True
+    adaptive_entrainment_rh_factor: float = 1.3
+
+    def __init__(
+        self,
+        cape_type: int = 2,
+        use_most_unstable_mixed_layer: bool | None = None,
+        entrainment_rate: float | None = None,
+        mixed_layer_depth_pa: float | None = None,
+        max_iterations: int | None = None,
+        buoyancy_integration_mode: int | None = None,
+        parcel_search_depth_fraction: float | None = None,
+        parcel_search_top_level: int | None = None,
+        adaptive_entrainment: bool | None = None,
+        min_cape_threshold: float | None = None,
+        max_cin_threshold: float | None = None,
+        missing_cin_value: float | None = None,
+        include_ice_phase: bool | None = None,
+        adaptive_entrainment_rh_factor: float | None = None,
+        **legacy_kwargs: Any,
+    ) -> None:
+        raw: dict[str, Any] = {"cape_type": cape_type}
+        plain_pairs = (
+            ("use_most_unstable_mixed_layer", use_most_unstable_mixed_layer),
+            ("entrainment_rate", entrainment_rate),
+            ("mixed_layer_depth_pa", mixed_layer_depth_pa),
+            ("max_iterations", max_iterations),
+            ("buoyancy_integration_mode", buoyancy_integration_mode),
+            ("parcel_search_depth_fraction", parcel_search_depth_fraction),
+            ("parcel_search_top_level", parcel_search_top_level),
+            ("adaptive_entrainment", adaptive_entrainment),
+            ("min_cape_threshold", min_cape_threshold),
+            ("max_cin_threshold", max_cin_threshold),
+            ("missing_cin_value", missing_cin_value),
+            ("include_ice_phase", include_ice_phase),
+            ("adaptive_entrainment_rh_factor", adaptive_entrainment_rh_factor),
+        )
+        for k, v in plain_pairs:
+            if v is not None:
+                raw[k] = v
+        if legacy_kwargs:
+            unknown = set(legacy_kwargs) - set(_CAPE_LEGACY_ALIASES)
+            if unknown:
+                raise TypeError(f"CapeConfig.__init__() got unexpected keyword argument(s): {sorted(unknown)}")
+            raw.update(legacy_kwargs)
+        resolved = resolve_alias_mapping(raw, _CAPE_LEGACY_ALIASES, cls_name="CapeConfig")
+        object.__setattr__(self, "cape_type", resolved.get("cape_type", 2))
+        object.__setattr__(
+            self, "use_most_unstable_mixed_layer", resolved.get("use_most_unstable_mixed_layer", True)
+        )
+        object.__setattr__(self, "entrainment_rate", resolved.get("entrainment_rate", 0.0))
+        object.__setattr__(self, "mixed_layer_depth_pa", resolved.get("mixed_layer_depth_pa", 5000.0))
+        object.__setattr__(self, "max_iterations", resolved.get("max_iterations", 5))
+        object.__setattr__(self, "buoyancy_integration_mode", resolved.get("buoyancy_integration_mode", 1))
+        object.__setattr__(
+            self, "parcel_search_depth_fraction", resolved.get("parcel_search_depth_fraction", 0.65)
+        )
+        object.__setattr__(self, "parcel_search_top_level", resolved.get("parcel_search_top_level", None))
+        object.__setattr__(self, "adaptive_entrainment", resolved.get("adaptive_entrainment", False))
+        object.__setattr__(self, "min_cape_threshold", resolved.get("min_cape_threshold", 1.0))
+        object.__setattr__(self, "max_cin_threshold", resolved.get("max_cin_threshold", 0.0))
+        object.__setattr__(self, "missing_cin_value", resolved.get("missing_cin_value", 0.0))
+        object.__setattr__(self, "include_ice_phase", resolved.get("include_ice_phase", True))
+        object.__setattr__(
+            self, "adaptive_entrainment_rh_factor", resolved.get("adaptive_entrainment_rh_factor", 1.3)
+        )
+        self.__post_init__()
+
+    @property
+    def ldmul(self) -> bool:
+        return self.use_most_unstable_mixed_layer
+
+    @property
+    def pentra(self) -> float:
+        return self.entrainment_rate
+
+    @property
+    def pmldep(self) -> float:
+        return self.mixed_layer_depth_pa
+
+    @property
+    def ncapeiter(self) -> int:
+        return self.max_iterations
+
+    @property
+    def ntcvim(self) -> int:
+        return self.buoyancy_integration_mode
+
+    @property
+    def gcapepsd(self) -> float:
+        return self.parcel_search_depth_fraction
+
+    @property
+    def ncapepsd(self) -> int | None:
+        return self.parcel_search_top_level
+
+    @property
+    def ladae(self) -> bool:
+        return self.adaptive_entrainment
+
+    @property
+    def gcapemin(self) -> float:
+        return self.min_cape_threshold
+
+    @property
+    def gcinmax(self) -> float:
+        return self.max_cin_threshold
+
+    @property
+    def gmiscinv(self) -> float:
+        return self.missing_cin_value
+
+    @property
+    def lneige(self) -> bool:
+        return self.include_ice_phase
+
+    @property
+    def ladae_rh_factor(self) -> float:
+        return self.adaptive_entrainment_rh_factor
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a plain dictionary representation matching native Rust fields."""
+        return {
+            "cape_type": self.cape_type,
+            "ldmul": self.use_most_unstable_mixed_layer,
+            "pentra": self.entrainment_rate,
+            "pmldep": self.mixed_layer_depth_pa,
+            "ncapeiter": self.max_iterations,
+            "ntcvim": self.buoyancy_integration_mode,
+            "gcapepsd": self.parcel_search_depth_fraction,
+            "ncapepsd": self.parcel_search_top_level,
+            "ladae": self.adaptive_entrainment,
+            "gcapemin": self.min_cape_threshold,
+            "gcinmax": self.max_cin_threshold,
+            "gmiscinv": self.missing_cin_value,
+            "lneige": self.include_ice_phase,
+            "ladae_rh_factor": self.adaptive_entrainment_rh_factor,
+        }
 
     def __post_init__(self) -> None:
         _check_int(self.cape_type, "CapeConfig.cape_type", allowed=(1, 2, 3, 5, 6))
-        _check_bool(self.ldmul, "CapeConfig.ldmul")
-        _check_nonneg(self.pentra, "CapeConfig.pentra")
-        _check_nonneg(self.pmldep, "CapeConfig.pmldep")
-        _check_int(self.ncapeiter, "CapeConfig.ncapeiter", min_val=1)
-        _check_int(self.ntcvim, "CapeConfig.ntcvim", min_val=1)
-        gcapepsd = _check_nonneg(self.gcapepsd, "CapeConfig.gcapepsd")
+        _check_bool(self.use_most_unstable_mixed_layer, "CapeConfig.use_most_unstable_mixed_layer")
+        _check_nonneg(self.entrainment_rate, "CapeConfig.entrainment_rate")
+        _check_nonneg(self.mixed_layer_depth_pa, "CapeConfig.mixed_layer_depth_pa")
+        _check_int(self.max_iterations, "CapeConfig.max_iterations", min_val=1)
+        _check_int(self.buoyancy_integration_mode, "CapeConfig.buoyancy_integration_mode", min_val=1)
+        gcapepsd = _check_nonneg(
+            self.parcel_search_depth_fraction, "CapeConfig.parcel_search_depth_fraction"
+        )
         if gcapepsd > 1.0:
-            raise ValueError(f"CapeConfig.gcapepsd must be in [0.0, 1.0], got {self.gcapepsd}")
-        if self.ncapepsd is not None:
-            _check_int(self.ncapepsd, "CapeConfig.ncapepsd", min_val=1)
-        _check_bool(self.ladae, "CapeConfig.ladae")
-        _check_nonneg(self.gcapemin, "CapeConfig.gcapemin")
-        _check_nonpos(self.gcinmax, "CapeConfig.gcinmax")
-        _check_real_not_inf(self.gmiscinv, "CapeConfig.gmiscinv")
-        _check_bool(self.lneige, "CapeConfig.lneige")
-        rh_fac = _check_finite_real(self.ladae_rh_factor, "CapeConfig.ladae_rh_factor")
+            raise ValueError(
+                f"CapeConfig.parcel_search_depth_fraction must be in [0.0, 1.0], got {self.parcel_search_depth_fraction}"
+            )
+        if self.parcel_search_top_level is not None:
+            _check_int(self.parcel_search_top_level, "CapeConfig.parcel_search_top_level", min_val=1)
+        _check_bool(self.adaptive_entrainment, "CapeConfig.adaptive_entrainment")
+        _check_nonneg(self.min_cape_threshold, "CapeConfig.min_cape_threshold")
+        _check_nonpos(self.max_cin_threshold, "CapeConfig.max_cin_threshold")
+        _check_real_not_inf(self.missing_cin_value, "CapeConfig.missing_cin_value")
+        _check_bool(self.include_ice_phase, "CapeConfig.include_ice_phase")
+        rh_fac = _check_finite_real(
+            self.adaptive_entrainment_rh_factor, "CapeConfig.adaptive_entrainment_rh_factor"
+        )
         if rh_fac < 1.0:
             raise ValueError(
-                f"CapeConfig.ladae_rh_factor must be finite and >= 1.0, got {self.ladae_rh_factor}"
+                "CapeConfig.adaptive_entrainment_rh_factor must be finite and >= 1.0, "
+                f"got {self.adaptive_entrainment_rh_factor}"
             )
 
 
-@dataclass(frozen=True, slots=True)
-class ApacheConfig(_ConfigMixin):
-    """Configuration for OpenIFS CY49R1 ``APACHE`` coupled vertical interpolation."""
+_APACHE_LEGACY_ALIASES: dict[str, str] = {
+    "enable_lescale": "scale_boundary_layer",
+    "pdpblc": "boundary_layer_pressure_depth_pa",
+    "use_ctstar": "use_surface_temperature_extrapolation",
+}
 
-    enable_lescale: bool = False
-    pdpblc: float = 0.0
-    use_ctstar: bool = False
+
+@dataclass(frozen=True, slots=True, init=False)
+class ApacheConfig(_ConfigMixin):
+    """Configuration for coupled OpenIFS ``APACHE`` vertical interpolation.
+
+    Plain-English field names are primary; legacy names (``enable_lescale``,
+    ``pdpblc``, ``use_ctstar``) remain accepted with a :class:`DeprecationWarning`.
+    """
+
+    _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = _APACHE_LEGACY_ALIASES
+
+    scale_boundary_layer: bool = False
+    boundary_layer_pressure_depth_pa: float = 0.0
+    use_surface_temperature_extrapolation: bool = False
+
+    def __init__(
+        self,
+        scale_boundary_layer: bool | None = None,
+        boundary_layer_pressure_depth_pa: float | None = None,
+        use_surface_temperature_extrapolation: bool | None = None,
+        **legacy_kwargs: Any,
+    ) -> None:
+        raw: dict[str, Any] = {}
+        if scale_boundary_layer is not None:
+            raw["scale_boundary_layer"] = scale_boundary_layer
+        if boundary_layer_pressure_depth_pa is not None:
+            raw["boundary_layer_pressure_depth_pa"] = boundary_layer_pressure_depth_pa
+        if use_surface_temperature_extrapolation is not None:
+            raw["use_surface_temperature_extrapolation"] = use_surface_temperature_extrapolation
+        if legacy_kwargs:
+            unknown = set(legacy_kwargs) - set(_APACHE_LEGACY_ALIASES)
+            if unknown:
+                raise TypeError(
+                    f"ApacheConfig.__init__() got unexpected keyword argument(s): {sorted(unknown)}"
+                )
+            raw.update(legacy_kwargs)
+        resolved = resolve_alias_mapping(raw, _APACHE_LEGACY_ALIASES, cls_name="ApacheConfig")
+        object.__setattr__(self, "scale_boundary_layer", resolved.get("scale_boundary_layer", False))
+        object.__setattr__(
+            self,
+            "boundary_layer_pressure_depth_pa",
+            resolved.get("boundary_layer_pressure_depth_pa", 0.0),
+        )
+        object.__setattr__(
+            self,
+            "use_surface_temperature_extrapolation",
+            resolved.get("use_surface_temperature_extrapolation", False),
+        )
+        self.__post_init__()
+
+    @property
+    def enable_lescale(self) -> bool:
+        return self.scale_boundary_layer
+
+    @property
+    def pdpblc(self) -> float:
+        return self.boundary_layer_pressure_depth_pa
+
+    @property
+    def use_ctstar(self) -> bool:
+        return self.use_surface_temperature_extrapolation
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a plain dictionary representation matching native Rust fields."""
+        return {
+            "enable_lescale": self.scale_boundary_layer,
+            "pdpblc": self.boundary_layer_pressure_depth_pa,
+            "use_ctstar": self.use_surface_temperature_extrapolation,
+        }
 
     def __post_init__(self) -> None:
-        _check_bool(self.enable_lescale, "ApacheConfig.enable_lescale")
-        _check_nonneg(self.pdpblc, "ApacheConfig.pdpblc")
-        _check_bool(self.use_ctstar, "ApacheConfig.use_ctstar")
+        _check_bool(self.scale_boundary_layer, "ApacheConfig.scale_boundary_layer")
+        _check_nonneg(
+            self.boundary_layer_pressure_depth_pa, "ApacheConfig.boundary_layer_pressure_depth_pa"
+        )
+        _check_bool(
+            self.use_surface_temperature_extrapolation,
+            "ApacheConfig.use_surface_temperature_extrapolation",
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -451,9 +703,126 @@ class PpExtrapConfig(_ConfigMixin):
         _check_nonneg(self.hextrap_m, "PpExtrapConfig.hextrap_m")
 
 
+@dataclass(frozen=True, slots=True)
+class WindGustInputs(_ConfigMixin):
+    """Optional meteorological fields for :func:`diagnose_wind_gust`."""
+
+    u_star: Any = None
+    roughness_length: Any = None
+    obukhov_length: Any = None
+    t2m: Any = None
+    t_skin: Any = None
+    u850: Any = None
+    v850: Any = None
+    u950: Any = None
+    v950: Any = None
+    convective_precip: Any = None
+    u: Any = None
+    v: Any = None
+    ak: Any = None
+    bk: Any = None
+    surface_pressure: Any = None
+    hybrid_coefficients: Any = None
+
+
+@dataclass(frozen=True, slots=True)
+class RemapModelLevelsOptions(_ConfigMixin):
+    """Structured options for :func:`remap_model_levels_3d`."""
+
+    _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = {
+        "lescale": "scale_boundary_layer",
+        "pdpblc": "boundary_layer_pressure_depth_pa",
+    }
+
+    method: str = "linear"
+    ntrunc: int | None = None
+    chunks: Any = None
+    chunk_size: int | None = None
+    missing_policy: str = "error"
+    orography_is_geopotential: bool = True
+    scale_boundary_layer: bool = True
+    boundary_layer_pressure_depth_pa: float = 17500.0
+    sp_correction_method: str = "fpps"
+    temperature_var: str | None = None
+    u_var: str | None = None
+    v_var: str | None = None
+    q_var: str | None = None
+    sp_var: str | None = None
+    orography_var: str | None = None
+    keep_attrs: bool = True
+    vector_3d: bool = True
+    rotate_from_grid: bool = False
+    rotate_to_grid: bool = False
+    max_mem: int | float | str | None = None
+    num_threads: int | None = None
+
+    @property
+    def lescale(self) -> bool:
+        return self.scale_boundary_layer
+
+    @property
+    def pdpblc(self) -> float:
+        return self.boundary_layer_pressure_depth_pa
+
+    def __post_init__(self) -> None:
+        _check_bool(self.orography_is_geopotential, "RemapModelLevelsOptions.orography_is_geopotential")
+        _check_bool(self.scale_boundary_layer, "RemapModelLevelsOptions.scale_boundary_layer")
+        _check_nonneg(
+            self.boundary_layer_pressure_depth_pa,
+            "RemapModelLevelsOptions.boundary_layer_pressure_depth_pa",
+        )
+        _check_bool(self.keep_attrs, "RemapModelLevelsOptions.keep_attrs")
+        _check_bool(self.vector_3d, "RemapModelLevelsOptions.vector_3d")
+        _check_bool(self.rotate_from_grid, "RemapModelLevelsOptions.rotate_from_grid")
+        _check_bool(self.rotate_to_grid, "RemapModelLevelsOptions.rotate_to_grid")
+
+
+@dataclass(frozen=True, slots=True)
+class SemiLagrangian3DOptions(_ConfigMixin):
+    """Structured options for :func:`interpolate_3d_points` and :func:`sample_trajectories`."""
+
+    method: str = "cubic_qm"
+    stencil: str | None = None
+    vertical_coord: str = "auto"
+    log_p: bool = False
+    bounds: str = "clamp"
+    batch_fields: bool | None = None
+    time_axis: int | str | None = "auto"
+    dims: tuple[str, ...] | None = None
+    chunks: Any = None
+    chunk_size: int | None = None
+    max_mem: int | float | str | None = None
+    num_threads: int | None = None
+    keep_attrs: bool = True
+    conserve_vertical: bool = False
+    comad: bool = False
+    comad_horiz: bool = True
+    comad_vert: bool = True
+    add: bool = False
+    two_dimensional: bool = False
+    budget: Any = None
+    policy: Any = None
+
+    def __post_init__(self) -> None:
+        for attr in (
+            "log_p",
+            "keep_attrs",
+            "conserve_vertical",
+            "comad",
+            "comad_horiz",
+            "comad_vert",
+            "add",
+            "two_dimensional",
+        ):
+            _check_bool(getattr(self, attr), f"SemiLagrangian3DOptions.{attr}")
+
+
 CapeConfigLike = Union[CapeConfig, Mapping[str, Any], str, None]
 ApacheConfigLike = Union[ApacheConfig, Mapping[str, Any], str, None]
 WindGustConfigLike = Union[WindGustConfig, Mapping[str, Any], str, None]
+WindGustInputsLike = Union[WindGustInputs, Mapping[str, Any], None]
+RemapModelLevelsOptionsLike = Union[RemapModelLevelsOptions, Mapping[str, Any], str, None]
+SemiLagrangian3DOptionsLike = Union[SemiLagrangian3DOptions, Mapping[str, Any], str, None]
 PpThpwConfigLike = Union[PpThpwConfig, Mapping[str, Any], str, None]
 BunkersConfigLike = Union[BunkersConfig, Mapping[str, Any], str, None]
 PpExtrapConfigLike = Union[PpExtrapConfig, Mapping[str, Any], str, None]
@@ -464,6 +833,9 @@ _DEFAULT_CAPE_BOUNDS = CapeBounds()
 _DEFAULT_CAPE_CONFIG = CapeConfig()
 _DEFAULT_APACHE_CONFIG = ApacheConfig()
 _DEFAULT_WIND_GUST_CONFIG = WindGustConfig()
+_DEFAULT_WIND_GUST_INPUTS = WindGustInputs()
+_DEFAULT_REMAP_MODEL_LEVELS_OPTIONS = RemapModelLevelsOptions()
+_DEFAULT_SL3D_OPTIONS = SemiLagrangian3DOptions()
 _DEFAULT_PP_THPW_CONFIG = PpThpwConfig()
 _DEFAULT_BUNKERS_CONFIG = BunkersConfig()
 _DEFAULT_PP_EXTRAP_CONFIG = PpExtrapConfig()
@@ -479,8 +851,14 @@ def _coerce_config_obj(value: Any, cls: type[_T], default_obj: _T, *, name: str)
             return default_obj
         raise ValueError(f"{name} string must be 'auto', got {value!r}")
     if isinstance(value, Mapping):
-        valid_fields = {f.name for f in fields(cls)}
-        unknown = set(value) - valid_fields
+        aliases = getattr(cls, "_LEGACY_FIELD_ALIASES", {})
+        translated = (
+            resolve_alias_mapping(value, aliases, cls_name=cls.__name__)
+            if aliases
+            else dict(value)
+        )
+        valid_fields = {f.name for f in fields(cls)}  # type: ignore[arg-type]
+        unknown = set(translated) - valid_fields
         if unknown:
             raise ValueError(f"Unknown {cls.__name__} field(s): {sorted(unknown)}")
         if cls in (
@@ -492,7 +870,7 @@ def _coerce_config_obj(value: Any, cls: type[_T], default_obj: _T, *, name: str)
             PpExtrapConfig,
         ):
             resolved: dict[str, Any] = {}
-            for k, v in value.items():
+            for k, v in translated.items():
                 if v is None or (isinstance(v, str) and v.strip().lower() == "auto"):
                     resolved[k] = float(getattr(default_obj, k))
                 else:
@@ -504,7 +882,7 @@ def _coerce_config_obj(value: Any, cls: type[_T], default_obj: _T, *, name: str)
                 if (v is None or (isinstance(v, str) and v.strip().lower() == "auto"))
                 else v
             )
-            for k, v in value.items()
+            for k, v in translated.items()
         }
         return cls(**resolved)
     raise TypeError(
@@ -552,6 +930,27 @@ def coerce_wind_gust_config(config: WindGustConfigLike) -> WindGustConfig | None
     return _coerce_config_obj(config, WindGustConfig, _DEFAULT_WIND_GUST_CONFIG, name="config")
 
 
+def coerce_wind_gust_inputs(inputs: WindGustInputsLike) -> WindGustInputs | None:
+    """Normalize ``inputs`` into :class:`WindGustInputs` or ``None``."""
+    return _coerce_config_obj(inputs, WindGustInputs, _DEFAULT_WIND_GUST_INPUTS, name="inputs")
+
+
+def coerce_remap_model_levels_options(
+    options: RemapModelLevelsOptionsLike,
+) -> RemapModelLevelsOptions | None:
+    """Normalize ``options`` into :class:`RemapModelLevelsOptions` or ``None``."""
+    return _coerce_config_obj(
+        options, RemapModelLevelsOptions, _DEFAULT_REMAP_MODEL_LEVELS_OPTIONS, name="options"
+    )
+
+
+def coerce_sl3d_options(
+    options: SemiLagrangian3DOptionsLike,
+) -> SemiLagrangian3DOptions | None:
+    """Normalize ``options`` into :class:`SemiLagrangian3DOptions` or ``None``."""
+    return _coerce_config_obj(options, SemiLagrangian3DOptions, _DEFAULT_SL3D_OPTIONS, name="options")
+
+
 def coerce_ppthpw_config(config: PpThpwConfigLike) -> PpThpwConfig | None:
     """Normalize ``config`` into :class:`PpThpwConfig` or ``None``."""
     return _coerce_config_obj(config, PpThpwConfig, _DEFAULT_PP_THPW_CONFIG, name="config")
@@ -584,9 +983,15 @@ __all__ = [
     "PpThpwConfig",
     "PpThpwConfigLike",
     "PtypeThresholds",
+    "RemapModelLevelsOptions",
+    "RemapModelLevelsOptionsLike",
+    "SemiLagrangian3DOptions",
+    "SemiLagrangian3DOptionsLike",
     "TropopauseConfig",
     "WindGustConfig",
     "WindGustConfigLike",
+    "WindGustInputs",
+    "WindGustInputsLike",
     "coerce_apache_config",
     "coerce_bunkers_config",
     "coerce_cape_bounds",
@@ -594,6 +999,9 @@ __all__ = [
     "coerce_pp_extrap_config",
     "coerce_ppthpw_config",
     "coerce_ptype_thresholds",
+    "coerce_remap_model_levels_options",
+    "coerce_sl3d_options",
     "coerce_tropopause_config",
     "coerce_wind_gust_config",
+    "coerce_wind_gust_inputs",
 ]

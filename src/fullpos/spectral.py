@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from ._deprecation import make_deprecated_alias, resolve_legacy_kwarg
 from ._grid_utils import (
     _chunk_slices,
     _horizontal_shape,
@@ -2049,7 +2050,7 @@ def helmholtz_decomposition(
     )
 
 
-def fpuv2kp(
+def diagnose_wind_potentials(
     u_or_vor: np.ndarray,
     v_or_div: np.ndarray,
     *,
@@ -2064,7 +2065,7 @@ def fpuv2kp(
     rstret: float | None = None,
     num_threads: int | None = None,
 ) -> dict[str, np.ndarray]:
-    """OpenIFS ``FPUV2KP`` conversion from ``(u, v)`` or ``(vo, div)`` to ``(psi, chi, vo, div, ke)``.
+    """Convert ``(u, v)`` or ``(vo, div)`` to streamfunction, velocity potential, and optional vorticity/divergence/KE (OpenIFS ``FPUV2KP``).
 
     - When ``grid is None``: transforms spectral ``(vorticity, divergence)`` into
       ``{"psi": psi_spec, "chi": chi_spec}`` via :func:`spectral_streamfunction_velocity_potential`.
@@ -2119,6 +2120,13 @@ def fpuv2kp(
         leading_shape + _horizontal_shape(source_grid),
         inv_perm,
     )
+
+
+fpuv2kp = make_deprecated_alias(
+    diagnose_wind_potentials,
+    "fpuv2kp",
+    "diagnose_wind_potentials",
+)
 
 
 def spectral_norms(
@@ -2318,23 +2326,69 @@ def kinetic_energy_spectrum(
 # ---------------------------------------------------------------------------
 
 
+def _resolve_lam_truncation(
+    nmsmax: int | None,
+    nsmax: int | None,
+    max_zonal_wavenumber: int | None,
+    max_meridional_wavenumber: int | None,
+    *,
+    owner: str,
+    default_zonal: Any = None,
+    default_meridional: Any = None,
+) -> tuple[int, int]:
+    zonal = resolve_legacy_kwarg(
+        max_zonal_wavenumber,
+        nmsmax,
+        plain_name="max_zonal_wavenumber",
+        legacy_name="nmsmax",
+        default=default_zonal if default_zonal is not None else _LAM_REQUIRED,
+        owner=owner,
+        stacklevel=4,
+    )
+    meridional = resolve_legacy_kwarg(
+        max_meridional_wavenumber,
+        nsmax,
+        plain_name="max_meridional_wavenumber",
+        legacy_name="nsmax",
+        default=default_meridional if default_meridional is not None else _LAM_REQUIRED,
+        owner=owner,
+        stacklevel=4,
+    )
+    return int(zonal), int(meridional)
+
+
+_LAM_REQUIRED: Any = object()
+
+
 def lam_geometry_info(
     nx: int,
     ny: int,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
+    *,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
 ) -> dict[str, Any]:
     """Return LAM elliptic spectral geometry metadata for a ``(ny, nx)`` biperiodic domain.
 
     Returns a dictionary containing fundamental angular wavenumbers ``exwn = 2*pi/(nx*dx)``
     and ``eywn = 2*pi/(ny*dy)``, active mode counts ``n_modes`` and ``nspec2 = 2*n_modes``,
     per-wavenumber ``m_offsets``/``m_counts``, and mode coordinate vectors for the
-    elliptic truncation ``(m / nmsmax)^2 + (n / nsmax)^2 <= 1``.
+    elliptic truncation ``(m / max_zonal_wavenumber)^2 + (n / max_meridional_wavenumber)^2 <= 1``.
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax,
+        nsmax,
+        max_zonal_wavenumber,
+        max_meridional_wavenumber,
+        owner="lam_geometry_info",
+    )
     backend = _import_helmholtz_backend()
-    return dict(backend.lam_geometry_info(int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)))
+    return dict(
+        backend.lam_geometry_info(int(nx), int(ny), float(dx), float(dy), eff_nmsmax, eff_nsmax)
+    )
 
 
 def _run_lam_batch(
@@ -2405,8 +2459,10 @@ def lam_fit(
     *,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
@@ -2415,9 +2471,13 @@ def lam_fit(
     Transforms real grid-point fields (2D ``(ny, nx)`` or arbitrary leading batch
     dims ``(..., ny, nx)``) onto the compact non-redundant elliptic half-plane
     spectrum of length ``nspec2 = 2 * n_modes`` satisfying
-    ``(m / nmsmax)^2 + (n / nsmax)^2 <= 1`` with ``nmsmax <= nx // 2`` and
-    ``nsmax <= ny // 2``. Preserves native ``float32``/``float64`` precision.
+    ``(m / max_zonal_wavenumber)^2 + (n / max_meridional_wavenumber)^2 <= 1``
+    with ``max_zonal_wavenumber <= nx // 2`` and ``max_meridional_wavenumber <= ny // 2``.
+    Preserves native ``float32``/``float64`` precision.
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax, nsmax, max_zonal_wavenumber, max_meridional_wavenumber, owner="lam_fit"
+    )
     arr = np.asarray(values)
     ny = arr.shape[-2] if arr.ndim >= 2 else 1
     nx = arr.shape[-1] if arr.ndim >= 2 else 1
@@ -2427,8 +2487,8 @@ def lam_fit(
         tail_ndim=2,
         nx=nx,
         ny=ny,
-        nmsmax=nmsmax,
-        nsmax=nsmax,
+        nmsmax=eff_nmsmax,
+        nsmax=eff_nsmax,
         cols_per_unit=ny * nx,
         n_active_fields=2,
         out_tail_shape=(),
@@ -2437,7 +2497,7 @@ def lam_fit(
         op_name="lam_fit",
         err_msg="lam_fit expects at least 2D array (..., ny, nx)",
         kernel_fn=lambda backend, inp, w_dt: np.asarray(
-            backend.lam_fit(inp, float(dx), float(dy), int(nmsmax), int(nsmax)),
+            backend.lam_fit(inp, float(dx), float(dy), eff_nmsmax, eff_nsmax),
             dtype=w_dt,
         ),
     )
@@ -2450,8 +2510,10 @@ def lam_synthesis(
     ny: int,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> np.ndarray:
@@ -2462,6 +2524,9 @@ def lam_synthesis(
     native ``float32``/``float64`` precision and exact Parseval round-trip on
     elliptic-band-limited fields.
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax, nsmax, max_zonal_wavenumber, max_meridional_wavenumber, owner="lam_synthesis"
+    )
     arr = np.asarray(coefficients)
     nspec2 = arr.shape[-1] if arr.ndim >= 1 else 1
     return _run_lam_batch(
@@ -2470,8 +2535,8 @@ def lam_synthesis(
         tail_ndim=1,
         nx=nx,
         ny=ny,
-        nmsmax=nmsmax,
-        nsmax=nsmax,
+        nmsmax=eff_nmsmax,
+        nsmax=eff_nsmax,
         cols_per_unit=max(int(ny) * int(nx), int(nspec2)),
         n_active_fields=2,
         out_tail_shape=(int(ny), int(nx)),
@@ -2480,7 +2545,7 @@ def lam_synthesis(
         op_name="lam_synthesis",
         err_msg="lam_synthesis expects at least 1D array (..., nspec2)",
         kernel_fn=lambda backend, inp, w_dt: np.asarray(
-            backend.lam_synthesis(inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)),
+            backend.lam_synthesis(inp, int(nx), int(ny), float(dx), float(dy), eff_nmsmax, eff_nsmax),
             dtype=w_dt,
         ),
     )
@@ -2491,8 +2556,10 @@ def lam_derivatives(
     *,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -2504,6 +2571,9 @@ def lam_derivatives(
     spectral arrays. Accepts ``(..., ny, nx)`` and returns ``(df/dx, df/dy)``
     with identical shape and ``float32``/``float64`` precision.
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax, nsmax, max_zonal_wavenumber, max_meridional_wavenumber, owner="lam_derivatives"
+    )
     arr = np.asarray(values)
     ny = arr.shape[-2] if arr.ndim >= 2 else 1
     nx = arr.shape[-1] if arr.ndim >= 2 else 1
@@ -2513,8 +2583,8 @@ def lam_derivatives(
         tail_ndim=2,
         nx=nx,
         ny=ny,
-        nmsmax=nmsmax,
-        nsmax=nsmax,
+        nmsmax=eff_nmsmax,
+        nsmax=eff_nsmax,
         cols_per_unit=ny * nx,
         n_active_fields=3,
         out_tail_shape=(ny, nx),
@@ -2524,7 +2594,7 @@ def lam_derivatives(
         err_msg="lam_derivatives expects at least 2D array (..., ny, nx)",
         kernel_fn=lambda backend, inp, w_dt: tuple(
             np.asarray(item, dtype=w_dt)
-            for item in backend.lam_derivatives(inp, float(dx), float(dy), int(nmsmax), int(nsmax))
+            for item in backend.lam_derivatives(inp, float(dx), float(dy), eff_nmsmax, eff_nsmax)
         ),
     )
 
@@ -2536,8 +2606,10 @@ def lam_derivatives_spectral(
     ny: int,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -2547,6 +2619,13 @@ def lam_derivatives_spectral(
     spectral space (setting even-dimension Nyquist derivatives to zero); see
     :func:`lam_fit` for ``nspec2`` layout.
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax,
+        nsmax,
+        max_zonal_wavenumber,
+        max_meridional_wavenumber,
+        owner="lam_derivatives_spectral",
+    )
     arr = np.asarray(coefficients)
     nspec2 = arr.shape[-1] if arr.ndim >= 1 else 1
     return _run_lam_batch(
@@ -2555,8 +2634,8 @@ def lam_derivatives_spectral(
         tail_ndim=1,
         nx=nx,
         ny=ny,
-        nmsmax=nmsmax,
-        nsmax=nsmax,
+        nmsmax=eff_nmsmax,
+        nsmax=eff_nsmax,
         cols_per_unit=nspec2,
         n_active_fields=3,
         out_tail_shape=(nspec2,),
@@ -2567,7 +2646,7 @@ def lam_derivatives_spectral(
         kernel_fn=lambda backend, inp, w_dt: tuple(
             np.asarray(item, dtype=w_dt)
             for item in backend.lam_derivatives_spectral(
-                inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
+                inp, int(nx), int(ny), float(dx), float(dy), eff_nmsmax, eff_nsmax
             )
         ),
     )
@@ -2581,8 +2660,10 @@ def lam_uv_to_vordiv(
     ny: int,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, float | np.ndarray, float | np.ndarray]:
@@ -2594,6 +2675,9 @@ def lam_uv_to_vordiv(
     (scalar floats for 1D inputs, ``float64`` arrays of shape ``lead_shape`` for
     batched inputs).
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax, nsmax, max_zonal_wavenumber, max_meridional_wavenumber, owner="lam_uv_to_vordiv"
+    )
     u_arr = np.asarray(u_spec)
     v_arr = np.asarray(v_spec)
     if u_arr.shape != v_arr.shape or u_arr.ndim < 1:
@@ -2609,8 +2693,8 @@ def lam_uv_to_vordiv(
     op_profile = _lam_operator_cost_profile(
         nx,
         ny,
-        nmsmax,
-        nsmax,
+        eff_nmsmax,
+        eff_nsmax,
         work_dtype.itemsize,
         name="lam_uv_to_vordiv",
         n_active_fields=4,
@@ -2621,7 +2705,7 @@ def lam_uv_to_vordiv(
         u_in = _slice_batch_contiguous(u_arr, lead_shape, start, stop, work_dtype, flatten_tail=False)
         v_in = _slice_batch_contiguous(v_arr, lead_shape, start, stop, work_dtype, flatten_tail=False)
         vor, div, mean_u, mean_v = backend.lam_uv_to_vordiv(
-            u_in, v_in, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
+            u_in, v_in, int(nx), int(ny), float(dx), float(dy), eff_nmsmax, eff_nsmax
         )
         vor_out = np.asarray(vor, dtype=work_dtype)
         div_out = np.asarray(div, dtype=work_dtype)
@@ -2665,8 +2749,10 @@ def lam_vordiv_to_uv(
     ny: int,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     mean_u=None,
     mean_v=None,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -2679,6 +2765,9 @@ def lam_vordiv_to_uv(
     and injects optional ``(mean_u, mean_v)`` into mode ``(0, 0)`` (defaulting to
     ``0.0``). Accepts 1D ``(nspec2,)`` or batched ``(..., nspec2)`` spectra.
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax, nsmax, max_zonal_wavenumber, max_meridional_wavenumber, owner="lam_vordiv_to_uv"
+    )
     vor_arr = np.asarray(vor_spec)
     div_arr = np.asarray(div_spec)
     if vor_arr.shape != div_arr.shape or vor_arr.ndim < 1:
@@ -2694,8 +2783,8 @@ def lam_vordiv_to_uv(
     op_profile = _lam_operator_cost_profile(
         nx,
         ny,
-        nmsmax,
-        nsmax,
+        eff_nmsmax,
+        eff_nsmax,
         work_dtype.itemsize,
         name="lam_vordiv_to_uv",
         n_active_fields=4,
@@ -2753,8 +2842,8 @@ def lam_vordiv_to_uv(
                 int(ny),
                 float(dx),
                 float(dy),
-                int(nmsmax),
-                int(nsmax),
+                eff_nmsmax,
+                eff_nsmax,
                 mean_u=_slice_mean(mu_prepped, start, stop),
                 mean_v=_slice_mean(mv_prepped, start, stop),
             )
@@ -2771,8 +2860,10 @@ def lam_spectral_filter(
     *,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     kind: str = "elliptic",
     cutoff: float = 0.7,
     exponent: float = 1.0,
@@ -2785,12 +2876,15 @@ def lam_spectral_filter(
     """Apply a fused grid-space 2D LAM spectral filter to ``(..., ny, nx)`` fields.
 
     Filters over normalized elliptic wavenumber radius
-    ``r = sqrt((m / nmsmax)^2 + (n / nsmax)^2)`` without materializing
+    ``r = sqrt((m / max_zonal_wavenumber)^2 + (n / max_meridional_wavenumber)^2)`` without materializing
     intermediate spectral buffers. Supported ``kind`` values: ``"elliptic"``
     (sharp truncation at ``r <= 1``), ``"gaussian"`` (``exp(-(r / cutoff)^(2 * exponent))``),
     ``"exponential"`` (``1`` for ``r <= cutoff``, else ``exp(-strength * ((r - cutoff) / (1 - cutoff))^order)``),
     and ``"custom"`` (explicit real weights of length ``n_modes``).
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax, nsmax, max_zonal_wavenumber, max_meridional_wavenumber, owner="lam_spectral_filter"
+    )
     arr = np.asarray(values)
     ny = arr.shape[-2] if arr.ndim >= 2 else 1
     nx = arr.shape[-1] if arr.ndim >= 2 else 1
@@ -2800,8 +2894,8 @@ def lam_spectral_filter(
         tail_ndim=2,
         nx=nx,
         ny=ny,
-        nmsmax=nmsmax,
-        nsmax=nsmax,
+        nmsmax=eff_nmsmax,
+        nsmax=eff_nsmax,
         cols_per_unit=ny * nx,
         n_active_fields=2,
         out_tail_shape=(ny, nx),
@@ -2814,8 +2908,8 @@ def lam_spectral_filter(
                 inp,
                 float(dx),
                 float(dy),
-                int(nmsmax),
-                int(nsmax),
+                eff_nmsmax,
+                eff_nsmax,
                 kind=str(kind),
                 cutoff=float(cutoff),
                 exponent=float(exponent),
@@ -2835,8 +2929,10 @@ def lam_spectral_filter_coeffs(
     ny: int,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     kind: str = "elliptic",
     cutoff: float = 0.7,
     exponent: float = 1.0,
@@ -2851,6 +2947,13 @@ def lam_spectral_filter_coeffs(
     Uses the same ``kind`` profiles and ``weights`` contract as
     :func:`lam_spectral_filter` without an FFT round-trip.
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax,
+        nsmax,
+        max_zonal_wavenumber,
+        max_meridional_wavenumber,
+        owner="lam_spectral_filter_coeffs",
+    )
     arr = np.asarray(coefficients)
     nspec2 = arr.shape[-1] if arr.ndim >= 1 else 1
     return _run_lam_batch(
@@ -2859,8 +2962,8 @@ def lam_spectral_filter_coeffs(
         tail_ndim=1,
         nx=nx,
         ny=ny,
-        nmsmax=nmsmax,
-        nsmax=nsmax,
+        nmsmax=eff_nmsmax,
+        nsmax=eff_nsmax,
         cols_per_unit=nspec2,
         n_active_fields=2,
         out_tail_shape=(nspec2,),
@@ -2875,8 +2978,8 @@ def lam_spectral_filter_coeffs(
                 int(ny),
                 float(dx),
                 float(dy),
-                int(nmsmax),
-                int(nsmax),
+                eff_nmsmax,
+                eff_nsmax,
                 kind=str(kind),
                 cutoff=float(cutoff),
                 exponent=float(exponent),
@@ -2896,8 +2999,10 @@ def lam_spectral_norms(
     ny: int,
     dx: float,
     dy: float,
-    nmsmax: int,
-    nsmax: int,
+    max_zonal_wavenumber: int | None = None,
+    max_meridional_wavenumber: int | None = None,
+    nmsmax: int | None = None,
+    nsmax: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ) -> dict[str, float | np.ndarray]:
@@ -2908,6 +3013,9 @@ def lam_spectral_norms(
     batched inputs. Under Parseval's theorem, ``rms`` equals the exact grid-space
     L2 RMS of the synthesized biperiodic field.
     """
+    eff_nmsmax, eff_nsmax = _resolve_lam_truncation(
+        nmsmax, nsmax, max_zonal_wavenumber, max_meridional_wavenumber, owner="lam_spectral_norms"
+    )
     arr = np.asarray(coefficients)
     nspec2 = arr.shape[-1] if arr.ndim >= 1 else 1
     lead_shape = arr.shape[:-1] if arr.ndim >= 1 else ()
@@ -2917,8 +3025,8 @@ def lam_spectral_norms(
         tail_ndim=1,
         nx=nx,
         ny=ny,
-        nmsmax=nmsmax,
-        nsmax=nsmax,
+        nmsmax=eff_nmsmax,
+        nsmax=eff_nsmax,
         cols_per_unit=nspec2,
         n_active_fields=1,
         out_tail_shape=(),
@@ -2927,7 +3035,7 @@ def lam_spectral_norms(
         op_name="lam_spectral_norms",
         err_msg="lam_spectral_norms expects at least 1D array (..., nspec2)",
         kernel_fn=lambda backend, inp, _w_dt: backend.lam_spectral_norms(
-            inp, int(nx), int(ny), float(dx), float(dy), int(nmsmax), int(nsmax)
+            inp, int(nx), int(ny), float(dx), float(dy), eff_nmsmax, eff_nsmax
         ),
     )
     if not lead_shape:
@@ -2938,11 +3046,10 @@ def lam_spectral_norms(
 class LamSpectralTransform:
     """Reusable biperiodic 2D LAM spectral transform handle (ECMWF ``ecTrans`` / ALADIN).
 
-    Encapsulates elliptic truncation ``(nmsmax, nsmax)`` (defaulting to Nyquist
-    ``(nx // 2, ny // 2)``) on a ``(ny, nx)`` grid with spacing ``(dx, dy)`` in
-    meters, and optionally tracks a physical ``C+I`` sub-domain paired with a
-    bi-periodic ``E-zone`` via :meth:`with_ezone` for non-periodic regional
-    fields.
+    Encapsulates elliptic truncation ``(max_zonal_wavenumber, max_meridional_wavenumber)``
+    (defaulting to Nyquist ``(nx // 2, ny // 2)``) on a ``(ny, nx)`` grid with spacing
+    ``(dx, dy)`` in meters, and optionally tracks a physical ``C+I`` sub-domain paired
+    with a bi-periodic ``E-zone`` via :meth:`with_ezone` for non-periodic regional fields.
     """
 
     def __init__(
@@ -2953,14 +3060,33 @@ class LamSpectralTransform:
         dy: float,
         nmsmax: int | None = None,
         nsmax: int | None = None,
+        *,
+        max_zonal_wavenumber: int | None = None,
+        max_meridional_wavenumber: int | None = None,
     ) -> None:
         self.nx = int(nx)
         self.ny = int(ny)
         self.dx = float(dx)
         self.dy = float(dy)
-        self.nmsmax = self.nx // 2 if nmsmax is None else int(nmsmax)
-        self.nsmax = self.ny // 2 if nsmax is None else int(nsmax)
-        self.geometry = lam_geometry_info(self.nx, self.ny, self.dx, self.dy, self.nmsmax, self.nsmax)
+        self.max_zonal_wavenumber, self.max_meridional_wavenumber = _resolve_lam_truncation(
+            nmsmax,
+            nsmax,
+            max_zonal_wavenumber,
+            max_meridional_wavenumber,
+            owner="LamSpectralTransform",
+            default_zonal=self.nx // 2,
+            default_meridional=self.ny // 2,
+        )
+        self.nmsmax = self.max_zonal_wavenumber
+        self.nsmax = self.max_meridional_wavenumber
+        self.geometry = lam_geometry_info(
+            self.nx,
+            self.ny,
+            self.dx,
+            self.dy,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
+        )
         self.nx_ci = self.nx
         self.ny_ci = self.ny
         self.ex = 0
@@ -2985,6 +3111,8 @@ class LamSpectralTransform:
         seam_width: int | None = None,
         seam_mix_scale: float | None = None,
         fft_friendly: bool | None = None,
+        max_zonal_wavenumber: int | None = None,
+        max_meridional_wavenumber: int | None = None,
         nmsmax: int | None = None,
         nsmax: int | None = None,
     ) -> LamSpectralTransform:
@@ -3014,7 +3142,16 @@ class LamSpectralTransform:
             target_shape=target_shape,
             fft_friendly=fft_friendly,
         )
-        obj = cls(nx_ext, ny_ext, dx, dy, nmsmax=nmsmax, nsmax=nsmax)
+        obj = cls(
+            nx_ext,
+            ny_ext,
+            dx,
+            dy,
+            max_zonal_wavenumber=max_zonal_wavenumber,
+            max_meridional_wavenumber=max_meridional_wavenumber,
+            nmsmax=nmsmax,
+            nsmax=nsmax,
+        )
         obj.nx_ci = int(nx_ci)
         obj.ny_ci = int(ny_ci)
         obj.ex = int(ex)
@@ -3064,8 +3201,8 @@ class LamSpectralTransform:
             values,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             chunk_size=chunk_size,
             num_threads=num_threads,
         )
@@ -3087,8 +3224,8 @@ class LamSpectralTransform:
             ny=self.ny,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             chunk_size=chunk_size,
             num_threads=num_threads,
         )
@@ -3109,8 +3246,8 @@ class LamSpectralTransform:
             values,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             chunk_size=chunk_size,
             num_threads=num_threads,
         )
@@ -3133,8 +3270,8 @@ class LamSpectralTransform:
             ny=self.ny,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             chunk_size=chunk_size,
             num_threads=num_threads,
         )
@@ -3162,8 +3299,8 @@ class LamSpectralTransform:
             ny=self.ny,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             chunk_size=chunk_size,
             num_threads=num_threads,
         )
@@ -3192,8 +3329,8 @@ class LamSpectralTransform:
             ny=self.ny,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             mean_u=mean_u,
             mean_v=mean_v,
             chunk_size=chunk_size,
@@ -3222,8 +3359,8 @@ class LamSpectralTransform:
             values,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             kind=kind,
             cutoff=cutoff,
             exponent=exponent,
@@ -3258,8 +3395,8 @@ class LamSpectralTransform:
             ny=self.ny,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             kind=kind,
             cutoff=cutoff,
             exponent=exponent,
@@ -3288,8 +3425,8 @@ class LamSpectralTransform:
             ny=self.ny,
             dx=self.dx,
             dy=self.dy,
-            nmsmax=self.nmsmax,
-            nsmax=self.nsmax,
+            max_zonal_wavenumber=self.max_zonal_wavenumber,
+            max_meridional_wavenumber=self.max_meridional_wavenumber,
             chunk_size=chunk_size,
             num_threads=num_threads,
         )
@@ -4166,7 +4303,7 @@ __all__ = [
     "bandpass_spectral_filter",
     "cesaro_filter_profile",
     "cesaro_summation_filter",
-    "fpuv2kp",
+    "diagnose_wind_potentials",
     "healpix_fit",
     "healpix_synthesis",
     "healpix_vordiv_synthesis",

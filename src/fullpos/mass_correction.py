@@ -22,6 +22,7 @@ from ._spectral_common import _default_fit_ntrunc, _nspec2_from_ntrunc
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .grids import GaussianGrid, RegularLatLonGrid, parse_grid
 from .metadata import append_history, resolve_source_grid
+from ._deprecation import make_deprecated_alias
 from .native import load_native_fn
 from .spectral import _can_monolithic_auto_slab
 
@@ -34,7 +35,7 @@ __all__ = [
     "MassCorrectionConstants",
     "MassCorrectionConstantsLike",
     "coerce_mass_correction_constants",
-    "diagnose_gpmasscor",
+    "diagnose_global_mass_correction",
     "solve_spherical_poisson",
     "spectral_flux_divergence",
 ]
@@ -990,7 +991,7 @@ def _eval_gpmasscor_kernel(
     return out
 
 
-def diagnose_gpmasscor(
+def diagnose_global_mass_correction(
     lnsp: Any,
     *,
     grid: Any = None,
@@ -1005,7 +1006,7 @@ def diagnose_gpmasscor(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> dict[str, Any]:
-    """Apply OpenIFS CY49R1 ``GPMASSCOR`` global surface-pressure mass conservation."""
+    """Apply global surface-pressure mass conservation correction (OpenIFS CY49R1 ``GPMASSCOR``)."""
     resolved_mc = coerce_mass_correction_constants(constants)
     mode_norm = (
         str(mode).strip().lower()
@@ -1050,3 +1051,10 @@ def diagnose_gpmasscor(
         allow_spatial_only_names=("orog",),
         scalar_inputs=(("mass_target", mass_target), ("mass_current", mass_current)),
     )
+
+
+diagnose_gpmasscor = make_deprecated_alias(
+    diagnose_global_mass_correction,
+    "diagnose_gpmasscor",
+    "diagnose_global_mass_correction",
+)

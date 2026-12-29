@@ -46,6 +46,11 @@ from .column_integral import (
     _resolve_vertical_streaming_plan,
     _run_early_exit_hybrid_stream,
 )
+from .._deprecation import (
+    make_deprecated_alias,
+    resolve_legacy_kwarg,
+    warn_deprecated_kwarg,
+)
 from .config import (
     BunkersConfigLike,
     CapeBounds,
@@ -351,7 +356,7 @@ def _resolve_vertical_axis_and_pressure(
 # ---------------------------------------------------------------------------
 
 
-def diagnose_seapre(
+def find_standard_pressure_level(
     target_pressures,
     *,
     standard_pressures=None,
@@ -359,7 +364,7 @@ def diagnose_seapre(
     reference_surface_pressure: float | None = None,
     constants: ThermodynamicConstantsLike = None,
 ) -> np.ndarray:
-    """Search 1-based model level index(es) matching target pressure(s) via OpenIFS CY49R1 ``SEAPRE``.
+    """Search 1-based model level index(es) matching target pressure(s) (OpenIFS CY49R1 ``SEAPRE``).
 
     Ported verbatim from ``arpifs/pp_obs/seapre.F90``: finds the topmost 1-based model
     level ``KPARA`` whose standard-atmosphere full-level pressure ``PSTPRE(KPARA)``
@@ -1271,20 +1276,40 @@ def diagnose_cape_cin(
     cfg_vals = resolve_config_fields(
         cfg,
         (
-            ("entrainment", float(entrainment), 0.0, "pentra"),
-            ("mixed_layer_depth", float(mixed_layer_depth), 5000.0, "pmldep"),
-            ("ncapeiter", int(ncapeiter), 5, "ncapeiter"),
-            ("ntcvim", int(ntcvim), 1, "ntcvim"),
-            ("gcapepsd", float(gcapepsd), 0.65, "gcapepsd"),
-            ("ncapepsd", ncapepsd, None, "ncapepsd"),
-            ("ladae", bool(ladae), False, "ladae"),
-            ("gcapemin", float(gcapemin), 1.0, "gcapemin"),
-            ("gcinmax", float(gcinmax), 0.0, "gcinmax"),
-            ("gmiscinv", float(gmiscinv), 0.0, "gmiscinv"),
-            ("lneige", bool(lneige), True, "lneige"),
-            ("ladae_rh_factor", float(ladae_rh_factor), 1.3, "ladae_rh_factor"),
+            ("entrainment", float(entrainment), 0.0, "entrainment_rate"),
+            ("mixed_layer_depth", float(mixed_layer_depth), 5000.0, "mixed_layer_depth_pa"),
+            ("ncapeiter", int(ncapeiter), 5, "max_iterations"),
+            ("ntcvim", int(ntcvim), 1, "buoyancy_integration_mode"),
+            ("gcapepsd", float(gcapepsd), 0.65, "parcel_search_depth_fraction"),
+            ("ncapepsd", ncapepsd, None, "parcel_search_top_level"),
+            ("ladae", bool(ladae), False, "adaptive_entrainment"),
+            ("gcapemin", float(gcapemin), 1.0, "min_cape_threshold"),
+            ("gcinmax", float(gcinmax), 0.0, "max_cin_threshold"),
+            ("gmiscinv", float(gmiscinv), 0.0, "missing_cin_value"),
+            ("lneige", bool(lneige), True, "include_ice_phase"),
+            ("ladae_rh_factor", float(ladae_rh_factor), 1.3, "adaptive_entrainment_rh_factor"),
         ),
     )
+    if ldmul is not None:
+        warn_deprecated_kwarg(
+            "ldmul", "config=CapeConfig(use_most_unstable_mixed_layer=...)", owner="diagnose_cape_cin"
+        )
+    for _leg_name, _leg_val, _leg_def, _plain_name in (
+        ("ncapeiter", ncapeiter, 5, "config=CapeConfig(max_iterations=...)"),
+        ("ntcvim", ntcvim, 1, "config=CapeConfig(buoyancy_integration_mode=...)"),
+        ("gcapepsd", gcapepsd, 0.65, "config=CapeConfig(parcel_search_depth_fraction=...)"),
+        ("ncapepsd", ncapepsd, None, "config=CapeConfig(parcel_search_top_level=...)"),
+        ("ladae", ladae, False, "config=CapeConfig(adaptive_entrainment=...)"),
+        ("gcapemin", gcapemin, 1.0, "config=CapeConfig(min_cape_threshold=...)"),
+        ("gcinmax", gcinmax, 0.0, "config=CapeConfig(max_cin_threshold=...)"),
+        ("gmiscinv", gmiscinv, 0.0, "config=CapeConfig(missing_cin_value=...)"),
+        ("lneige", lneige, True, "config=CapeConfig(include_ice_phase=...)"),
+        ("ladae_rh_factor", ladae_rh_factor, 1.3, "config=CapeConfig(adaptive_entrainment_rh_factor=...)"),
+    ):
+        if _leg_val != _leg_def and not (
+            isinstance(_leg_val, float) and isinstance(_leg_def, float) and np.isnan(_leg_val) and np.isnan(_leg_def)
+        ):
+            warn_deprecated_kwarg(_leg_name, _plain_name, owner="diagnose_cape_cin")
     eff_entrainment = float(cfg_vals["entrainment"])
     eff_pmldep = float(cfg_vals["mixed_layer_depth"])
     eff_ncapeiter = int(cfg_vals["ncapeiter"])
@@ -2087,7 +2112,7 @@ def cap_saturation_humidity(
         )
 
 
-def pressure_pp2dint(
+def interpolate_pressure_2d(
     values,
     *,
     levels=None,
@@ -2098,7 +2123,7 @@ def pressure_pp2dint(
     chunks: dict[str, int] | int | None = None,
     keep_attrs: bool = True,
 ):
-    """Interpolate hybrid-level fields to constant or per-column pressures using OpenIFS ``PP2DINT``.
+    """Interpolate hybrid-level fields to constant or per-column pressures (OpenIFS ``PP2DINT``).
 
     Supports linear-in-P (``log_pressure=False``) or linear-in-ln(P) (``log_pressure=True``)
     interpolation with exact CY49R1 ``IBL = MAX(2, KLEVB)`` top extrapolation and ``LDBELO``
@@ -2295,14 +2320,15 @@ def pressure_pp2dint(
     return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
 
 
-def gpept(
+def diagnose_equivalent_potential_temperature(
     temperature,
     *,
     pressure=None,
     theta=None,
     surface_pressure=None,
     hybrid_coefficients=None,
-    lneige: bool = True,
+    include_ice_phase: bool | None = None,
+    lneige: bool | None = None,
     chunks: dict[str, int] | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
@@ -2312,8 +2338,18 @@ def gpept(
     """Diagnose equivalent potential temperature (OpenIFS CY49R1 ``GPEPT``).
 
     Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
-    precomputed ``theta``, ``lneige`` mixed-phase toggle, and native ``f32``/``f64``.
+    precomputed ``theta``, ``include_ice_phase`` mixed-phase toggle, and native ``f32``/``f64``.
     """
+    eff_lneige = bool(
+        resolve_legacy_kwarg(
+            include_ice_phase,
+            lneige,
+            plain_name="include_ice_phase",
+            legacy_name="lneige",
+            default=True,
+            owner="diagnose_equivalent_potential_temperature",
+        )
+    )
     tc = coerce_constants(constants)
     if is_dataarray(temperature):
         xr_mod = import_xarray()
@@ -2352,9 +2388,9 @@ def gpept(
                 op_name="gpept",
                 fn=fn,
                 call_fn=lambda _fn, t_f, f_fs, _m, _ak, _bk, _ps, _p: (
-                    _fn(t_f, _ak, _bk, _ps, theta=f_fs[0], lneige=bool(lneige), constants=tc)
+                    _fn(t_f, _ak, _bk, _ps, theta=f_fs[0], lneige=eff_lneige, constants=tc)
                     if _m == "hybrid"
-                    else _fn(t_f, _p, theta=f_fs[0], lneige=bool(lneige), constants=tc)
+                    else _fn(t_f, _p, theta=f_fs[0], lneige=eff_lneige, constants=tc)
                 ),
             )
         return _wrap_thermo_field_da(
@@ -2390,14 +2426,14 @@ def gpept(
             hyb_fn_name="gpept_hybrid",
             pres_fn_name="gpept",
             call_fn=lambda _fn, t_2d, f_2ds, p_in, ak_1d, bk_1d, ps_1d: (
-                _fn(t_2d, p_in, theta=f_2ds[0], lneige=bool(lneige), constants=tc)
+                _fn(t_2d, p_in, theta=f_2ds[0], lneige=eff_lneige, constants=tc)
                 if p_in is not None
-                else _fn(t_2d, ak_1d, bk_1d, ps_1d, theta=f_2ds[0], lneige=bool(lneige), constants=tc)
+                else _fn(t_2d, ak_1d, bk_1d, ps_1d, theta=f_2ds[0], lneige=eff_lneige, constants=tc)
             ),
         )
 
 
-def gpiet(
+def diagnose_isobaric_equivalent_temperature(
     temperature,
     specific_humidity,
     *,
@@ -2405,7 +2441,8 @@ def gpiet(
     cp=None,
     surface_pressure=None,
     hybrid_coefficients=None,
-    lneige: bool = True,
+    include_ice_phase: bool | None = None,
+    lneige: bool | None = None,
     chunks: dict[str, int] | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
@@ -2415,8 +2452,18 @@ def gpiet(
     """Diagnose isobaric equivalent temperature (OpenIFS CY49R1 ``GPIET``).
 
     Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
-    moist ``cp``, ``lneige`` mixed-phase toggle, and native ``f32``/``f64``.
+    moist ``cp``, ``include_ice_phase`` mixed-phase toggle, and native ``f32``/``f64``.
     """
+    eff_lneige = bool(
+        resolve_legacy_kwarg(
+            include_ice_phase,
+            lneige,
+            plain_name="include_ice_phase",
+            legacy_name="lneige",
+            default=True,
+            owner="diagnose_isobaric_equivalent_temperature",
+        )
+    )
     tc = coerce_constants(constants)
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
         xr_mod = import_xarray()
@@ -2465,9 +2512,9 @@ def gpiet(
                 op_name="gpiet",
                 fn=fn,
                 call_fn=lambda _fn, t_f, f_fs, _m, _ak, _bk, _ps, _p: (
-                    _fn(t_f, f_fs[0], _ak, _bk, _ps, cp=f_fs[1], lneige=bool(lneige), constants=tc)
+                    _fn(t_f, f_fs[0], _ak, _bk, _ps, cp=f_fs[1], lneige=eff_lneige, constants=tc)
                     if _m == "hybrid"
-                    else _fn(t_f, f_fs[0], _p, cp=f_fs[1], lneige=bool(lneige), constants=tc)
+                    else _fn(t_f, f_fs[0], _p, cp=f_fs[1], lneige=eff_lneige, constants=tc)
                 ),
             )
         return _wrap_thermo_field_da(
@@ -2506,14 +2553,14 @@ def gpiet(
             hyb_fn_name="gpiet_hybrid",
             pres_fn_name="gpiet",
             call_fn=lambda _fn, t_2d, f_2ds, p_in, ak_1d, bk_1d, ps_1d: (
-                _fn(t_2d, f_2ds[0], p_in, cp=f_2ds[1], lneige=bool(lneige), constants=tc)
+                _fn(t_2d, f_2ds[0], p_in, cp=f_2ds[1], lneige=eff_lneige, constants=tc)
                 if p_in is not None
-                else _fn(t_2d, f_2ds[0], ak_1d, bk_1d, ps_1d, cp=f_2ds[1], lneige=bool(lneige), constants=tc)
+                else _fn(t_2d, f_2ds[0], ak_1d, bk_1d, ps_1d, cp=f_2ds[1], lneige=eff_lneige, constants=tc)
             ),
         )
 
 
-def ctvtot(
+def convert_virtual_temperature(
     temperature,
     specific_humidity,
     *,
@@ -2609,3 +2656,30 @@ def ctvtot(
             q_c = _ensure_c_typed(q_arr[nd_sl], out_dtype)
             out[nd_sl] = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
         return out
+
+
+diagnose_seapre = make_deprecated_alias(
+    find_standard_pressure_level,
+    "diagnose_seapre",
+    "find_standard_pressure_level",
+)
+pressure_pp2dint = make_deprecated_alias(
+    interpolate_pressure_2d,
+    "pressure_pp2dint",
+    "interpolate_pressure_2d",
+)
+gpept = make_deprecated_alias(
+    diagnose_equivalent_potential_temperature,
+    "gpept",
+    "diagnose_equivalent_potential_temperature",
+)
+gpiet = make_deprecated_alias(
+    diagnose_isobaric_equivalent_temperature,
+    "gpiet",
+    "diagnose_isobaric_equivalent_temperature",
+)
+ctvtot = make_deprecated_alias(
+    convert_virtual_temperature,
+    "ctvtot",
+    "convert_virtual_temperature",
+)

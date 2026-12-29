@@ -13,11 +13,20 @@ Covers all 7 stateless single-timestep CY50R1 routines:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Union
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, Union
 
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
+from .._vertical.config import (
+    _ConfigMixin,
+    _check_bool,
+    _check_int,
+    _check_pos,
+    _coerce_config_obj,
+    resolve_config_fields,
+)
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -124,9 +133,232 @@ _SOIL_DIM_CANDIDATES: tuple[str, ...] = (
     "lev",
 )
 
+@dataclass(frozen=True, slots=True)
+class SkinConductivityInputs(_ConfigMixin):
+    """Optional soil/snow/vegetation inputs for :func:`diagnose_skin_conductivity`."""
+
+    snm_total: Any = None
+    wsa_top: Any = None
+    ksoty: Any = None
+    rvlamskl: Any = None
+    rvlamsksl: Any = None
+    rvlamskh: Any = None
+    rvlamsksh: Any = None
+    rlambdadrym: Any = None
+    rwsatm: Any = None
+    rlamsat1m: Any = None
+
+
+@dataclass(frozen=True, slots=True)
+class SkinConductivityOptions(_ConfigMixin):
+    """Structured options for :func:`diagnose_skin_conductivity`."""
+
+    _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = {
+        "dt": "time_step_s",
+        "lsicoup": "sea_ice_coupled",
+        "leskti5": "enable_tile5_snow_skin",
+        "leskti8": "enable_tile8_bare_soil_skin",
+    }
+
+    time_step_s: float = 900.0
+    sea_ice_coupled: bool = False
+    enable_tile5_snow_skin: bool = True
+    enable_tile8_bare_soil_skin: bool = True
+    land_constants: LandSurfaceConstantsLike = None
+    constants: ThermodynamicConstantsLike = None
+    tile_dim: str | None = None
+    axis: int = -1
+    chunks: Any = None
+    max_mem: int | float | str | None = None
+    clamp_low_ram: bool | None = None
+    num_threads: int | None = None
+    keep_attrs: bool = True
+    budget: ResourceBudget | None = None
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None
+
+    @property
+    def dt(self) -> float:
+        return self.time_step_s
+
+    @property
+    def lsicoup(self) -> bool:
+        return self.sea_ice_coupled
+
+    @property
+    def leskti5(self) -> bool:
+        return self.enable_tile5_snow_skin
+
+    @property
+    def leskti8(self) -> bool:
+        return self.enable_tile8_bare_soil_skin
+
+    def __post_init__(self) -> None:
+        _check_pos(self.time_step_s, "SkinConductivityOptions.time_step_s")
+        _check_bool(self.sea_ice_coupled, "SkinConductivityOptions.sea_ice_coupled")
+        _check_bool(self.enable_tile5_snow_skin, "SkinConductivityOptions.enable_tile5_snow_skin")
+        _check_bool(
+            self.enable_tile8_bare_soil_skin, "SkinConductivityOptions.enable_tile8_bare_soil_skin"
+        )
+        _check_bool(self.keep_attrs, "SkinConductivityOptions.keep_attrs")
+
+
+@dataclass(frozen=True, slots=True)
+class SurfaceEnergyBalanceInputs(_ConfigMixin):
+    """Structured meteorological inputs for :func:`diagnose_surface_energy_balance`."""
+
+    sskm1m: Any = None
+    tskm1m: Any = None
+    qskm1m: Any = None
+    dqsdt: Any = None
+    rhochu: Any = None
+    rhocqu: Any = None
+    alphal: Any = None
+    alphas: Any = None
+    ssrfl: Any = None
+    frti: Any = None
+    tsrf: Any = None
+    lamsk: Any = None
+    slrfl: Any = None
+    tskrad: Any = None
+    emis: Any = None
+    asl: Any = None
+    bsl: Any = None
+    aql: Any = None
+    bql: Any = None
+    hlice: Any = None
+
+
+@dataclass(frozen=True, slots=True)
+class SurfaceEnergyBalanceOptions(_ConfigMixin):
+    """Structured options for :func:`diagnose_surface_energy_balance`."""
+
+    _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = {
+        "lelwdd": "use_longwave_downward_difference",
+        "lelwtl": "use_tiled_longwave",
+    }
+
+    use_longwave_downward_difference: bool = False
+    use_tiled_longwave: bool = False
+    land_constants: LandSurfaceConstantsLike = None
+    constants: ThermodynamicConstantsLike = None
+    tile_dim: str | None = None
+    axis: int = -1
+    chunks: Any = None
+    max_mem: int | float | str | None = None
+    clamp_low_ram: bool | None = None
+    num_threads: int | None = None
+    keep_attrs: bool = True
+    budget: ResourceBudget | None = None
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None
+
+    @property
+    def lelwdd(self) -> bool:
+        return self.use_longwave_downward_difference
+
+    @property
+    def lelwtl(self) -> bool:
+        return self.use_tiled_longwave
+
+    def __post_init__(self) -> None:
+        _check_bool(
+            self.use_longwave_downward_difference,
+            "SurfaceEnergyBalanceOptions.use_longwave_downward_difference",
+        )
+        _check_bool(self.use_tiled_longwave, "SurfaceEnergyBalanceOptions.use_tiled_longwave")
+        _check_bool(self.keep_attrs, "SurfaceEnergyBalanceOptions.keep_attrs")
+
+
+@dataclass(frozen=True, slots=True)
+class CanopyResistanceInputs(_ConfigMixin):
+    """Optional vegetation/soil inputs for :func:`diagnose_surface_canopy_resistance`."""
+
+    soil_depths: Any = None
+    rvcovl: Any = None
+    rvcovh: Any = None
+    rvhstrl: Any = None
+    rvhstrh: Any = None
+    rvrsminl: Any = None
+    rvrsminh: Any = None
+    rvrsminb: Any = None
+    wetb_in: Any = None
+    wetl_in: Any = None
+    wetlu_in: Any = None
+    weth_in: Any = None
+    weths_in: Any = None
+
+
+@dataclass(frozen=True, slots=True)
+class CanopyResistanceOptions(_ConfigMixin):
+    """Structured options for :func:`diagnose_surface_canopy_resistance`."""
+
+    _LEGACY_FIELD_ALIASES: ClassVar[dict[str, str]] = {
+        "leocsa": "use_ocean_salinity_correction",
+        "levgen": "use_van_genuchten",
+        "leurban": "use_urban_tile",
+    }
+
+    tile: int = 4
+    use_ocean_salinity_correction: bool = False
+    use_van_genuchten: bool = True
+    use_urban_tile: bool = True
+    land_constants: LandSurfaceConstantsLike = None
+    moist_constants: MoistThermoConstantsLike = None
+    constants: ThermodynamicConstantsLike = None
+    soil_dim: str | None = None
+    axis: int = -1
+    chunks: Any = None
+    max_mem: int | float | str | None = None
+    clamp_low_ram: bool | None = None
+    num_threads: int | None = None
+    keep_attrs: bool = True
+    budget: ResourceBudget | None = None
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None
+
+    @property
+    def leocsa(self) -> bool:
+        return self.use_ocean_salinity_correction
+
+    @property
+    def levgen(self) -> bool:
+        return self.use_van_genuchten
+
+    @property
+    def leurban(self) -> bool:
+        return self.use_urban_tile
+
+    def __post_init__(self) -> None:
+        _check_int(self.tile, "CanopyResistanceOptions.tile", min_val=1)
+        _check_bool(
+            self.use_ocean_salinity_correction,
+            "CanopyResistanceOptions.use_ocean_salinity_correction",
+        )
+        _check_bool(self.use_van_genuchten, "CanopyResistanceOptions.use_van_genuchten")
+        _check_bool(self.use_urban_tile, "CanopyResistanceOptions.use_urban_tile")
+        _check_bool(self.keep_attrs, "CanopyResistanceOptions.keep_attrs")
+
+
+SkinConductivityInputsLike = Union[SkinConductivityInputs, Mapping[str, Any], None]
+SkinConductivityOptionsLike = Union[SkinConductivityOptions, Mapping[str, Any], str, None]
+SurfaceEnergyBalanceInputsLike = Union[SurfaceEnergyBalanceInputs, Mapping[str, Any], None]
+SurfaceEnergyBalanceOptionsLike = Union[SurfaceEnergyBalanceOptions, Mapping[str, Any], str, None]
+CanopyResistanceInputsLike = Union[CanopyResistanceInputs, Mapping[str, Any], None]
+CanopyResistanceOptionsLike = Union[CanopyResistanceOptions, Mapping[str, Any], str, None]
+
 __all__ = [
+    "CanopyResistanceInputs",
+    "CanopyResistanceInputsLike",
+    "CanopyResistanceOptions",
+    "CanopyResistanceOptionsLike",
     "LandSurfaceConstants",
     "LandSurfaceConstantsLike",
+    "SkinConductivityInputs",
+    "SkinConductivityInputsLike",
+    "SkinConductivityOptions",
+    "SkinConductivityOptionsLike",
+    "SurfaceEnergyBalanceInputs",
+    "SurfaceEnergyBalanceInputsLike",
+    "SurfaceEnergyBalanceOptions",
+    "SurfaceEnergyBalanceOptionsLike",
     "coerce_land_surface_constants",
     "diagnose_skin_conductivity",
     "diagnose_surface_canopy_resistance",
@@ -353,8 +585,63 @@ def diagnose_skin_conductivity(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    inputs: SkinConductivityInputsLike = None,
+    options: SkinConductivityOptionsLike = None,
 ) -> Any:
     """Diagnose tiled skin-layer thermal conductivity ``lamsk`` [W m-2 K-1] via OpenIFS CY50R1 ``VLAMSK``."""
+    inp = _coerce_config_obj(inputs, SkinConductivityInputs, SkinConductivityInputs(), name="inputs")
+    if inp is not None:
+        iv = resolve_config_fields(
+            inp,
+            (
+                ("snm_total", snm_total, None, "snm_total"),
+                ("wsa_top", wsa_top, None, "wsa_top"),
+                ("ksoty", ksoty, None, "ksoty"),
+                ("rvlamskl", rvlamskl, None, "rvlamskl"),
+                ("rvlamsksl", rvlamsksl, None, "rvlamsksl"),
+                ("rvlamskh", rvlamskh, None, "rvlamskh"),
+                ("rvlamsksh", rvlamsksh, None, "rvlamsksh"),
+                ("rlambdadrym", rlambdadrym, None, "rlambdadrym"),
+                ("rwsatm", rwsatm, None, "rwsatm"),
+                ("rlamsat1m", rlamsat1m, None, "rlamsat1m"),
+            ),
+            config_name="inputs",
+        )
+        snm_total, wsa_top, ksoty = iv["snm_total"], iv["wsa_top"], iv["ksoty"]
+        rvlamskl, rvlamsksl = iv["rvlamskl"], iv["rvlamsksl"]
+        rvlamskh, rvlamsksh = iv["rvlamskh"], iv["rvlamsksh"]
+        rlambdadrym, rwsatm, rlamsat1m = iv["rlambdadrym"], iv["rwsatm"], iv["rlamsat1m"]
+    opts = _coerce_config_obj(options, SkinConductivityOptions, SkinConductivityOptions(), name="options")
+    if opts is not None:
+        ov = resolve_config_fields(
+            opts,
+            (
+                ("time_step_s", float(dt), 900.0, "dt"),
+                ("sea_ice_coupled", bool(lsicoup), False, "lsicoup"),
+                ("enable_tile5_snow_skin", bool(leskti5), True, "leskti5"),
+                ("enable_tile8_bare_soil_skin", bool(leskti8), True, "leskti8"),
+                ("land_constants", land_constants, None, "land_constants"),
+                ("constants", constants, None, "constants"),
+                ("tile_dim", tile_dim, None, "tile_dim"),
+                ("axis", axis, -1, "axis"),
+                ("chunks", chunks, None, "chunks"),
+                ("max_mem", max_mem, None, "max_mem"),
+                ("clamp_low_ram", clamp_low_ram, None, "clamp_low_ram"),
+                ("num_threads", num_threads, None, "num_threads"),
+                ("keep_attrs", keep_attrs, True, "keep_attrs"),
+                ("budget", budget, None, "budget"),
+                ("policy", policy, None, "policy"),
+            ),
+            config_name="options",
+        )
+        dt, lsicoup = float(ov["time_step_s"]), bool(ov["sea_ice_coupled"])
+        leskti5 = bool(ov["enable_tile5_snow_skin"])
+        leskti8 = bool(ov["enable_tile8_bare_soil_skin"])
+        land_constants, constants = ov["land_constants"], ov["constants"]
+        tile_dim, axis, chunks = ov["tile_dim"], int(ov["axis"]), ov["chunks"]
+        max_mem, clamp_low_ram = ov["max_mem"], ov["clamp_low_ram"]
+        num_threads, keep_attrs = ov["num_threads"], bool(ov["keep_attrs"])
+        budget, policy = ov["budget"], ov["policy"]
     eff_dt = _validate_pos_scalar(dt, "dt")
     resolved_ls = coerce_land_surface_constants(land_constants)
     resolved_consts = coerce_constants(constants)
@@ -441,25 +728,25 @@ def diagnose_skin_conductivity(
 
 
 def diagnose_surface_energy_balance(
-    sskm1m: Any,
-    tskm1m: Any,
-    qskm1m: Any,
-    dqsdt: Any,
-    rhochu: Any,
-    rhocqu: Any,
-    alphal: Any,
-    alphas: Any,
-    ssrfl: Any,
-    frti: Any,
-    tsrf: Any,
-    lamsk: Any,
-    slrfl: Any,
-    tskrad: Any,
-    emis: Any,
-    asl: Any,
-    bsl: Any,
-    aql: Any,
-    bql: Any,
+    sskm1m: Any = None,
+    tskm1m: Any = None,
+    qskm1m: Any = None,
+    dqsdt: Any = None,
+    rhochu: Any = None,
+    rhocqu: Any = None,
+    alphal: Any = None,
+    alphas: Any = None,
+    ssrfl: Any = None,
+    frti: Any = None,
+    tsrf: Any = None,
+    lamsk: Any = None,
+    slrfl: Any = None,
+    tskrad: Any = None,
+    emis: Any = None,
+    asl: Any = None,
+    bsl: Any = None,
+    aql: Any = None,
+    bql: Any = None,
     *,
     hlice: Any = None,
     lelwdd: bool = False,
@@ -475,8 +762,90 @@ def diagnose_surface_energy_balance(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    inputs: SurfaceEnergyBalanceInputsLike = None,
+    options: SurfaceEnergyBalanceOptionsLike = None,
 ) -> dict[str, Any]:
     """Diagnose tiled surface energy balance & skin temperatures via OpenIFS CY50R1 ``SURFSEB_CTL``."""
+    inp = _coerce_config_obj(
+        inputs, SurfaceEnergyBalanceInputs, SurfaceEnergyBalanceInputs(), name="inputs"
+    )
+    if inp is not None:
+        iv = resolve_config_fields(
+            inp,
+            (
+                ("sskm1m", sskm1m, None, "sskm1m"),
+                ("tskm1m", tskm1m, None, "tskm1m"),
+                ("qskm1m", qskm1m, None, "qskm1m"),
+                ("dqsdt", dqsdt, None, "dqsdt"),
+                ("rhochu", rhochu, None, "rhochu"),
+                ("rhocqu", rhocqu, None, "rhocqu"),
+                ("alphal", alphal, None, "alphal"),
+                ("alphas", alphas, None, "alphas"),
+                ("ssrfl", ssrfl, None, "ssrfl"),
+                ("frti", frti, None, "frti"),
+                ("tsrf", tsrf, None, "tsrf"),
+                ("lamsk", lamsk, None, "lamsk"),
+                ("slrfl", slrfl, None, "slrfl"),
+                ("tskrad", tskrad, None, "tskrad"),
+                ("emis", emis, None, "emis"),
+                ("asl", asl, None, "asl"),
+                ("bsl", bsl, None, "bsl"),
+                ("aql", aql, None, "aql"),
+                ("bql", bql, None, "bql"),
+                ("hlice", hlice, None, "hlice"),
+            ),
+            config_name="inputs",
+        )
+        sskm1m, tskm1m, qskm1m, dqsdt = iv["sskm1m"], iv["tskm1m"], iv["qskm1m"], iv["dqsdt"]
+        rhochu, rhocqu, alphal, alphas = iv["rhochu"], iv["rhocqu"], iv["alphal"], iv["alphas"]
+        ssrfl, frti, tsrf, lamsk = iv["ssrfl"], iv["frti"], iv["tsrf"], iv["lamsk"]
+        slrfl, tskrad, emis, asl = iv["slrfl"], iv["tskrad"], iv["emis"], iv["asl"]
+        bsl, aql, bql, hlice = iv["bsl"], iv["aql"], iv["bql"], iv["hlice"]
+    missing_req = [
+        name
+        for name, val in (
+            ("sskm1m", sskm1m), ("tskm1m", tskm1m), ("qskm1m", qskm1m), ("dqsdt", dqsdt),
+            ("rhochu", rhochu), ("rhocqu", rhocqu), ("alphal", alphal), ("alphas", alphas),
+            ("ssrfl", ssrfl), ("frti", frti), ("tsrf", tsrf), ("lamsk", lamsk),
+            ("slrfl", slrfl), ("tskrad", tskrad), ("emis", emis), ("asl", asl),
+            ("bsl", bsl), ("aql", aql), ("bql", bql),
+        )
+        if val is None
+    ]
+    if missing_req:
+        raise ValueError(
+            f"diagnose_surface_energy_balance missing required field(s): {', '.join(missing_req)}"
+        )
+    opts = _coerce_config_obj(
+        options, SurfaceEnergyBalanceOptions, SurfaceEnergyBalanceOptions(), name="options"
+    )
+    if opts is not None:
+        ov = resolve_config_fields(
+            opts,
+            (
+                ("use_longwave_downward_difference", bool(lelwdd), False, "lelwdd"),
+                ("use_tiled_longwave", bool(lelwtl), False, "lelwtl"),
+                ("land_constants", land_constants, None, "land_constants"),
+                ("constants", constants, None, "constants"),
+                ("tile_dim", tile_dim, None, "tile_dim"),
+                ("axis", axis, -1, "axis"),
+                ("chunks", chunks, None, "chunks"),
+                ("max_mem", max_mem, None, "max_mem"),
+                ("clamp_low_ram", clamp_low_ram, None, "clamp_low_ram"),
+                ("num_threads", num_threads, None, "num_threads"),
+                ("keep_attrs", keep_attrs, True, "keep_attrs"),
+                ("budget", budget, None, "budget"),
+                ("policy", policy, None, "policy"),
+            ),
+            config_name="options",
+        )
+        lelwdd = bool(ov["use_longwave_downward_difference"])
+        lelwtl = bool(ov["use_tiled_longwave"])
+        land_constants, constants = ov["land_constants"], ov["constants"]
+        tile_dim, axis, chunks = ov["tile_dim"], int(ov["axis"]), ov["chunks"]
+        max_mem, clamp_low_ram = ov["max_mem"], ov["clamp_low_ram"]
+        num_threads, keep_attrs = ov["num_threads"], bool(ov["keep_attrs"])
+        budget, policy = ov["budget"], ov["policy"]
     resolved_ls = coerce_land_surface_constants(land_constants)
     resolved_consts = coerce_constants(constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
@@ -613,8 +982,69 @@ def diagnose_surface_canopy_resistance(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    inputs: CanopyResistanceInputsLike = None,
+    options: CanopyResistanceOptionsLike = None,
 ) -> dict[str, Any]:
     """Diagnose Jarvis-Stewart canopy/soil resistances and apparent surface humidity via CY50R1 ``VSURF`` (``LEAGS=.FALSE.``)."""
+    inp = _coerce_config_obj(inputs, CanopyResistanceInputs, CanopyResistanceInputs(), name="inputs")
+    if inp is not None:
+        iv = resolve_config_fields(
+            inp,
+            (
+                ("soil_depths", soil_depths, None, "soil_depths"),
+                ("rvcovl", rvcovl, None, "rvcovl"),
+                ("rvcovh", rvcovh, None, "rvcovh"),
+                ("rvhstrl", rvhstrl, None, "rvhstrl"),
+                ("rvhstrh", rvhstrh, None, "rvhstrh"),
+                ("rvrsminl", rvrsminl, None, "rvrsminl"),
+                ("rvrsminh", rvrsminh, None, "rvrsminh"),
+                ("rvrsminb", rvrsminb, None, "rvrsminb"),
+                ("wetb_in", wetb_in, None, "wetb_in"),
+                ("wetl_in", wetl_in, None, "wetl_in"),
+                ("wetlu_in", wetlu_in, None, "wetlu_in"),
+                ("weth_in", weth_in, None, "weth_in"),
+                ("weths_in", weths_in, None, "weths_in"),
+            ),
+            config_name="inputs",
+        )
+        soil_depths, rvcovl, rvcovh = iv["soil_depths"], iv["rvcovl"], iv["rvcovh"]
+        rvhstrl, rvhstrh = iv["rvhstrl"], iv["rvhstrh"]
+        rvrsminl, rvrsminh, rvrsminb = iv["rvrsminl"], iv["rvrsminh"], iv["rvrsminb"]
+        wetb_in, wetl_in, wetlu_in = iv["wetb_in"], iv["wetl_in"], iv["wetlu_in"]
+        weth_in, weths_in = iv["weth_in"], iv["weths_in"]
+    opts = _coerce_config_obj(options, CanopyResistanceOptions, CanopyResistanceOptions(), name="options")
+    if opts is not None:
+        ov = resolve_config_fields(
+            opts,
+            (
+                ("tile", tile, 4, "tile"),
+                ("use_ocean_salinity_correction", bool(leocsa), False, "leocsa"),
+                ("use_van_genuchten", bool(levgen), True, "levgen"),
+                ("use_urban_tile", bool(leurban), True, "leurban"),
+                ("land_constants", land_constants, None, "land_constants"),
+                ("moist_constants", moist_constants, None, "moist_constants"),
+                ("constants", constants, None, "constants"),
+                ("soil_dim", soil_dim, None, "soil_dim"),
+                ("axis", axis, -1, "axis"),
+                ("chunks", chunks, None, "chunks"),
+                ("max_mem", max_mem, None, "max_mem"),
+                ("clamp_low_ram", clamp_low_ram, None, "clamp_low_ram"),
+                ("num_threads", num_threads, None, "num_threads"),
+                ("keep_attrs", keep_attrs, True, "keep_attrs"),
+                ("budget", budget, None, "budget"),
+                ("policy", policy, None, "policy"),
+            ),
+            config_name="options",
+        )
+        tile = int(ov["tile"])
+        leocsa = bool(ov["use_ocean_salinity_correction"])
+        levgen = bool(ov["use_van_genuchten"])
+        leurban = bool(ov["use_urban_tile"])
+        land_constants, moist_constants = ov["land_constants"], ov["moist_constants"]
+        constants, soil_dim, axis = ov["constants"], ov["soil_dim"], int(ov["axis"])
+        chunks, max_mem, clamp_low_ram = ov["chunks"], ov["max_mem"], ov["clamp_low_ram"]
+        num_threads, keep_attrs = ov["num_threads"], bool(ov["keep_attrs"])
+        budget, policy = ov["budget"], ov["policy"]
     eff_tile = _validate_tile(tile)
     resolved_ls = coerce_land_surface_constants(land_constants)
     resolved_mc = coerce_moist_constants(moist_constants)

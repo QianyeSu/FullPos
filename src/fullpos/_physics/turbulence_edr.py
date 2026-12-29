@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
+from .._vertical.config import (
+    _ConfigMixin,
+    _check_bool,
+    _check_int,
+    _coerce_config_obj,
+    resolve_config_fields,
+)
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -28,6 +36,62 @@ if TYPE_CHECKING:
         UpperLevelEdrConstants as UpperLevelEdrConstants,
     )
 
+@dataclass(frozen=True, slots=True)
+class UpperLevelEdrInputs(_ConfigMixin):
+    """Optional meteorological inputs for :func:`diagnose_upper_level_edr`."""
+
+    t: Any = None
+    p: Any = None
+    geom: Any = None
+    dudx: Any = None
+    dvdx: Any = None
+    vor: Any = None
+    div: Any = None
+    ri: Any = None
+    dtdx: Any = None
+    dtdy: Any = None
+    orog: Any = None
+    orog_std: Any = None
+    k_950: int | None = None
+    k_850: int | None = None
+    uv_low: Any = None
+    k_type: Any = None
+    k_launch: int | None = None
+    k_heat_top: int | None = None
+    k_heat_bot: int | None = None
+    tend_t: Any = None
+    paph: Any = None
+
+
+@dataclass(frozen=True, slots=True)
+class UpperLevelEdrOptions(_ConfigMixin):
+    """Structured options for :func:`diagnose_upper_level_edr`."""
+
+    k_top: int = 0
+    compute_ellrod: bool = False
+    severe_turb_opt: bool = False
+    vertical_dim: str | None = None
+    half_level_dim: str | None = None
+    axis: int = -1
+    chunks: Any = None
+    constants: ThermodynamicConstantsLike = None
+    edr_constants: UpperLevelEdrConstantsLike = None
+    max_mem: int | float | str | None = None
+    clamp_low_ram: bool | None = None
+    num_threads: int | None = None
+    keep_attrs: bool = True
+    budget: ResourceBudget | None = None
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None
+
+    def __post_init__(self) -> None:
+        _check_int(self.k_top, "UpperLevelEdrOptions.k_top", min_val=0)
+        _check_bool(self.compute_ellrod, "UpperLevelEdrOptions.compute_ellrod")
+        _check_bool(self.severe_turb_opt, "UpperLevelEdrOptions.severe_turb_opt")
+        _check_bool(self.keep_attrs, "UpperLevelEdrOptions.keep_attrs")
+
+
+UpperLevelEdrInputsLike = Union[UpperLevelEdrInputs, Mapping[str, Any], None]
+UpperLevelEdrOptionsLike = Union[UpperLevelEdrOptions, Mapping[str, Any], str, None]
 UpperLevelEdrConstantsLike = Union["UpperLevelEdrConstants", Mapping[str, Any], None]
 MultiLayerEdrConstantsLike = Union["MultiLayerEdrConstants", Mapping[str, Any], None]
 
@@ -36,8 +100,14 @@ __all__ = [
     "MultiLayerEdrConstantsLike",
     "UpperLevelEdrConstants",
     "UpperLevelEdrConstantsLike",
+    "UpperLevelEdrInputs",
+    "UpperLevelEdrInputsLike",
+    "UpperLevelEdrOptions",
+    "UpperLevelEdrOptionsLike",
     "coerce_multilayer_edr_constants",
     "coerce_upper_level_edr_constants",
+    "coerce_upper_level_edr_inputs",
+    "coerce_upper_level_edr_options",
     "diagnose_multilayer_edr",
     "diagnose_upper_level_edr",
 ]
@@ -118,6 +188,20 @@ def coerce_multilayer_edr_constants(
     )
 
 
+def coerce_upper_level_edr_inputs(
+    inputs: UpperLevelEdrInputsLike,
+) -> UpperLevelEdrInputs | None:
+    """Normalize ``inputs`` to an :class:`UpperLevelEdrInputs` instance or ``None``."""
+    return _coerce_config_obj(inputs, UpperLevelEdrInputs, UpperLevelEdrInputs(), name="inputs")
+
+
+def coerce_upper_level_edr_options(
+    options: UpperLevelEdrOptionsLike,
+) -> UpperLevelEdrOptions | None:
+    """Normalize ``options`` to an :class:`UpperLevelEdrOptions` instance or ``None``."""
+    return _coerce_config_obj(options, UpperLevelEdrOptions, UpperLevelEdrOptions(), name="options")
+
+
 def _infer_ndim(obj: Any) -> int:
     if is_dataarray(obj) or is_dask_array(obj) or isinstance(obj, np.ndarray):
         return int(obj.ndim)
@@ -169,8 +253,85 @@ def diagnose_upper_level_edr(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    inputs: UpperLevelEdrInputsLike = None,
+    options: UpperLevelEdrOptionsLike = None,
 ) -> dict[str, Any]:
     """Diagnose OpenIFS CY50R1 ``DIAG_TURB`` upper-level CAT/MWT EDR."""
+    inp = coerce_upper_level_edr_inputs(inputs)
+    if inp is not None:
+        iv = resolve_config_fields(
+            inp,
+            (
+                ("t", t, None, "t"),
+                ("p", p, None, "p"),
+                ("geom", geom, None, "geom"),
+                ("dudx", dudx, None, "dudx"),
+                ("dvdx", dvdx, None, "dvdx"),
+                ("vor", vor, None, "vor"),
+                ("div", div, None, "div"),
+                ("ri", ri, None, "ri"),
+                ("dtdx", dtdx, None, "dtdx"),
+                ("dtdy", dtdy, None, "dtdy"),
+                ("orog", orog, None, "orog"),
+                ("orog_std", orog_std, None, "orog_std"),
+                ("k_950", k_950, None, "k_950"),
+                ("k_850", k_850, None, "k_850"),
+                ("uv_low", uv_low, None, "uv_low"),
+                ("k_type", k_type, None, "k_type"),
+                ("k_launch", k_launch, None, "k_launch"),
+                ("k_heat_top", k_heat_top, None, "k_heat_top"),
+                ("k_heat_bot", k_heat_bot, None, "k_heat_bot"),
+                ("tend_t", tend_t, None, "tend_t"),
+                ("paph", paph, None, "paph"),
+            ),
+            config_name="inputs",
+        )
+        t, p, geom, dudx, dvdx = iv["t"], iv["p"], iv["geom"], iv["dudx"], iv["dvdx"]
+        vor, div, ri, dtdx, dtdy = iv["vor"], iv["div"], iv["ri"], iv["dtdx"], iv["dtdy"]
+        orog, orog_std, k_950, k_850 = iv["orog"], iv["orog_std"], iv["k_950"], iv["k_850"]
+        uv_low, k_type, k_launch = iv["uv_low"], iv["k_type"], iv["k_launch"]
+        k_heat_top, k_heat_bot = iv["k_heat_top"], iv["k_heat_bot"]
+        tend_t, paph = iv["tend_t"], iv["paph"]
+
+    opts = coerce_upper_level_edr_options(options)
+    if opts is not None:
+        ov = resolve_config_fields(
+            opts,
+            (
+                ("k_top", k_top, 0, "k_top"),
+                ("compute_ellrod", compute_ellrod, False, "compute_ellrod"),
+                ("severe_turb_opt", severe_turb_opt, False, "severe_turb_opt"),
+                ("vertical_dim", vertical_dim, None, "vertical_dim"),
+                ("half_level_dim", half_level_dim, None, "half_level_dim"),
+                ("axis", axis, -1, "axis"),
+                ("chunks", chunks, None, "chunks"),
+                ("constants", constants, None, "constants"),
+                ("edr_constants", edr_constants, None, "edr_constants"),
+                ("max_mem", max_mem, None, "max_mem"),
+                ("clamp_low_ram", clamp_low_ram, None, "clamp_low_ram"),
+                ("num_threads", num_threads, None, "num_threads"),
+                ("keep_attrs", keep_attrs, True, "keep_attrs"),
+                ("budget", budget, None, "budget"),
+                ("policy", policy, None, "policy"),
+            ),
+            config_name="options",
+        )
+        k_top = ov["k_top"]
+        compute_ellrod = bool(ov["compute_ellrod"])
+        severe_turb_opt = bool(ov["severe_turb_opt"])
+        vertical_dim = ov["vertical_dim"]
+        half_level_dim = ov["half_level_dim"]
+        axis = int(ov["axis"])
+        chunks = ov["chunks"]
+        constants = ov["constants"]
+        edr_constants = ov["edr_constants"]
+        max_mem = ov["max_mem"]
+        clamp_low_ram = ov["clamp_low_ram"]
+        num_threads = ov["num_threads"]
+        keep_attrs = bool(ov["keep_attrs"])
+        budget = ov["budget"]
+        policy = ov["policy"]
+
     eff_k_top = _normalize_nonneg_int(k_top, "k_top")
     eff_k950 = _normalize_nonneg_opt_int(k_950, "k_950")
     eff_k850 = _normalize_nonneg_opt_int(k_850, "k_850")

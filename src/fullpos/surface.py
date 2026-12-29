@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
+from ._deprecation import make_deprecated_alias
 from ._physics._dispatch import _shapes_compatible, _validate_shared_dataarray_coords
 
 from ._grid_utils import (
@@ -1702,7 +1703,7 @@ _ACHMT_VAR_ATTRS: dict[str, dict[str, str]] = {
 }
 
 
-def diagnose_surface_achmt(
+def diagnose_surface_screen_level(
     t_low,
     q_low,
     u_low,
@@ -1728,7 +1729,7 @@ def diagnose_surface_achmt(
     keep_attrs: bool = True,
 ):
     """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
-    ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
+    ``wind_speed_10m``) fields via Monin–Obukhov surface-layer similarity (OpenIFS ``FPACHMT``).
 
     Accepts NumPy arrays or xarray DataArrays (returning a ``dict`` of arrays or an
     ``xarray.Dataset`` when ``t_low`` is an ``xarray.DataArray``).
@@ -1859,6 +1860,13 @@ def diagnose_surface_achmt(
             drop_attrs=_DERIVED_VAR_ATTRS,
         )
     return raw
+
+
+diagnose_surface_achmt = make_deprecated_alias(
+    diagnose_surface_screen_level,
+    "diagnose_surface_achmt",
+    "diagnose_surface_screen_level",
+)
 
 
 def _call_modify_precip(ectrans_mod: Any, arr: np.ndarray, pl_arr: np.ndarray | None) -> np.ndarray:

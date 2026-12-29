@@ -25,6 +25,7 @@ from typing import Any
 
 import numpy as np
 
+from .._deprecation import resolve_legacy_kwarg, warn_deprecated_kwarg
 from .._grid_utils import _referenced_grid_mapping_names, is_grid_mapping_coord
 from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
@@ -60,7 +61,9 @@ from .column_integral import (
 from .config import (
     ApacheConfig,
     ApacheConfigLike,
+    RemapModelLevelsOptionsLike,
     coerce_apache_config,
+    coerce_remap_model_levels_options,
     resolve_config_fields,
 )
 from .constants import (
@@ -338,6 +341,97 @@ def _apache_remap_batched(
     return t_buf, u_buf, v_buf, q_buf, tr_bufs, ps_tgt_buf
 
 
+def _resolve_apache_options(
+    cfg: ApacheConfig | None,
+    *,
+    scale_boundary_layer: bool | None,
+    boundary_layer_pressure_depth_pa: float | None,
+    use_surface_temperature_extrapolation: bool | None,
+    lescale: bool | None,
+    enable_lescale: bool | None,
+    pdpblc: float | None,
+    use_ctstar: bool | None,
+) -> tuple[bool, float, bool | None]:
+    if lescale is not None:
+        warn_deprecated_kwarg(
+            "lescale",
+            "scale_boundary_layer",
+            owner="apache_pressure_interpolate",
+        )
+    if enable_lescale is not None:
+        warn_deprecated_kwarg(
+            "enable_lescale",
+            "scale_boundary_layer",
+            owner="apache_pressure_interpolate",
+        )
+    if lescale is not None and enable_lescale is not None and bool(lescale) != bool(enable_lescale):
+        raise ValueError("conflicting values passed for lescale and enable_lescale")
+    legacy_lescale = lescale if lescale is not None else enable_lescale
+    if scale_boundary_layer is not None and legacy_lescale is not None:
+        if bool(scale_boundary_layer) != bool(legacy_lescale):
+            raise ValueError(
+                "conflicting values passed for scale_boundary_layer and lescale/enable_lescale"
+            )
+    explicit_scale = (
+        bool(scale_boundary_layer)
+        if scale_boundary_layer is not None
+        else (bool(legacy_lescale) if legacy_lescale is not None else None)
+    )
+    eff_depth_in = resolve_legacy_kwarg(
+        None
+        if boundary_layer_pressure_depth_pa is None
+        else float(boundary_layer_pressure_depth_pa),
+        None if pdpblc is None else float(pdpblc),
+        plain_name="boundary_layer_pressure_depth_pa",
+        legacy_name="pdpblc",
+        default=0.0,
+        owner="apache_pressure_interpolate",
+    )
+    eff_ctstar_in = resolve_legacy_kwarg(
+        None
+        if use_surface_temperature_extrapolation is None
+        else bool(use_surface_temperature_extrapolation),
+        None if use_ctstar is None else bool(use_ctstar),
+        plain_name="use_surface_temperature_extrapolation",
+        legacy_name="use_ctstar",
+        default=None,
+        owner="apache_pressure_interpolate",
+    )
+    if cfg is not None:
+        if explicit_scale is not None and bool(explicit_scale) != cfg.scale_boundary_layer:
+            raise ValueError(
+                "conflicting values passed for config.scale_boundary_layer "
+                f"({cfg.scale_boundary_layer!r}) and scale_boundary_layer ({explicit_scale!r})"
+            )
+        if eff_ctstar_in is not None and bool(eff_ctstar_in) != cfg.use_surface_temperature_extrapolation:
+            raise ValueError(
+                "conflicting values passed for config.use_surface_temperature_extrapolation "
+                f"({cfg.use_surface_temperature_extrapolation!r}) and "
+                f"use_surface_temperature_extrapolation ({eff_ctstar_in!r})"
+            )
+        vals = resolve_config_fields(
+            cfg,
+            (
+                (
+                    "boundary_layer_pressure_depth_pa",
+                    float(eff_depth_in),
+                    0.0,
+                    "boundary_layer_pressure_depth_pa",
+                ),
+            ),
+        )
+        return (
+            cfg.scale_boundary_layer,
+            float(vals["boundary_layer_pressure_depth_pa"]),
+            cfg.use_surface_temperature_extrapolation,
+        )
+    return (
+        bool(explicit_scale) if explicit_scale is not None else False,
+        float(eff_depth_in),
+        None if eff_ctstar_in is None else bool(eff_ctstar_in),
+    )
+
+
 def apache_pressure_interpolate(
     t,
     u=None,
@@ -350,6 +444,9 @@ def apache_pressure_interpolate(
     target_ps=None,
     enable_lescale=None,
     *,
+    scale_boundary_layer: bool | None = None,
+    boundary_layer_pressure_depth_pa: float | None = None,
+    use_surface_temperature_extrapolation: bool | None = None,
     lescale: bool | None = None,
     tracers=None,
     target_ak=None,
@@ -358,7 +455,7 @@ def apache_pressure_interpolate(
     target_orography=None,
     pts1=None,
     pts2=None,
-    pdpblc: float = 0.0,
+    pdpblc: float | None = None,
     orography_is_geopotential: bool = True,
     use_ctstar: bool | None = None,
     axis: int = -1,
@@ -379,11 +476,11 @@ def apache_pressure_interpolate(
 
     Supports both:
     - ``xarray.Dataset`` input (forwarded to hybrid-to-pressure ``APACHE`` with
-      optional ``source_orography`` / ``target_orography`` and ``lescale``), and
+      optional ``source_orography`` / ``target_orography`` and ``scale_boundary_layer``), and
     - NumPy arrays ``(t, u, v, q, ak, bk, ps, targets, ...)`` in native ``float32``
       or ``float64`` with optional ``source_orography``, ``target_orography``,
-      ``pdpblc``, ``tracers``, and direct hybrid targets ``(target_ak, target_bk)``
-      or 1D ``targets`` (zero 3D target-pressure buffer allocation).
+      ``boundary_layer_pressure_depth_pa``, ``tracers``, and direct hybrid targets
+      ``(target_ak, target_bk)`` or 1D ``targets`` (zero 3D target-pressure buffer allocation).
     """
     tc = coerce_constants(constants)
     g_val = gravity_for_constants(tc)
@@ -394,26 +491,16 @@ def apache_pressure_interpolate(
         resolved_levels = targets if levels is None else levels
         if resolved_levels is None:
             raise ValueError("levels (or targets) is required when calling apache_pressure_interpolate on a Dataset")
-        if lescale is not None and enable_lescale is not None and bool(lescale) != bool(enable_lescale):
-            raise ValueError("conflicting values passed for lescale and enable_lescale")
-        explicit_ds_lescale = lescale if lescale is not None else enable_lescale
-        if cfg is not None:
-            if explicit_ds_lescale is not None and bool(explicit_ds_lescale) != cfg.enable_lescale:
-                raise ValueError(
-                    f"conflicting values passed for config.enable_lescale ({cfg.enable_lescale!r}) and lescale ({explicit_ds_lescale!r})"
-                )
-            if use_ctstar is not None and bool(use_ctstar) != cfg.use_ctstar:
-                raise ValueError(
-                    f"conflicting values passed for config.use_ctstar ({cfg.use_ctstar!r}) and use_ctstar ({use_ctstar!r})"
-                )
-            ds_vals = resolve_config_fields(cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),))
-            resolved_lescale = cfg.enable_lescale
-            eff_ds_pdpblc = float(ds_vals["pdpblc"])
-            eff_ds_use_ctstar: bool | None = cfg.use_ctstar
-        else:
-            resolved_lescale = bool(explicit_ds_lescale) if explicit_ds_lescale is not None else False
-            eff_ds_pdpblc = float(pdpblc)
-            eff_ds_use_ctstar = None if use_ctstar is None else bool(use_ctstar)
+        resolved_lescale, eff_ds_pdpblc, eff_ds_use_ctstar = _resolve_apache_options(
+            cfg,
+            scale_boundary_layer=scale_boundary_layer,
+            boundary_layer_pressure_depth_pa=boundary_layer_pressure_depth_pa,
+            use_surface_temperature_extrapolation=use_surface_temperature_extrapolation,
+            lescale=lescale,
+            enable_lescale=enable_lescale,
+            pdpblc=pdpblc,
+            use_ctstar=use_ctstar,
+        )
         with _budget_ctx(max_mem), scoped_threads(num_threads):
             return interpolate_to_pressure(
                 t,
@@ -446,35 +533,22 @@ def apache_pressure_interpolate(
     if (target_ak is None) != (target_bk is None):
         raise ValueError("target_ak and target_bk must be provided together")
 
-    if isinstance(target_ps, bool) and enable_lescale is None and lescale is None:
+    if isinstance(target_ps, bool) and enable_lescale is None and lescale is None and scale_boundary_layer is None:
         eff_target_ps = None
-        explicit_lescale: bool | None = target_ps
+        eff_scale_in: bool | None = target_ps
     else:
         eff_target_ps = target_ps
-        if lescale is not None and enable_lescale is not None and bool(lescale) != bool(enable_lescale):
-            raise ValueError("conflicting values passed for lescale and enable_lescale")
-        explicit_lescale = (
-            bool(lescale)
-            if lescale is not None
-            else (bool(enable_lescale) if enable_lescale is not None else None)
-        )
-    if cfg is not None:
-        if explicit_lescale is not None and bool(explicit_lescale) != cfg.enable_lescale:
-            raise ValueError(
-                f"conflicting values passed for config.enable_lescale ({cfg.enable_lescale!r}) and lescale ({explicit_lescale!r})"
-            )
-        if use_ctstar is not None and bool(use_ctstar) != cfg.use_ctstar:
-            raise ValueError(
-                f"conflicting values passed for config.use_ctstar ({cfg.use_ctstar!r}) and use_ctstar ({use_ctstar!r})"
-            )
-        arr_vals = resolve_config_fields(cfg, (("pdpblc", float(pdpblc), 0.0, "pdpblc"),))
-        eff_lescale = cfg.enable_lescale
-        eff_pdpblc = float(arr_vals["pdpblc"])
-        eff_use_ctstar: bool | None = cfg.use_ctstar
-    else:
-        eff_lescale = bool(explicit_lescale) if explicit_lescale is not None else False
-        eff_pdpblc = float(pdpblc)
-        eff_use_ctstar = use_ctstar
+        eff_scale_in = scale_boundary_layer
+    eff_lescale, eff_pdpblc, eff_use_ctstar = _resolve_apache_options(
+        cfg,
+        scale_boundary_layer=eff_scale_in,
+        boundary_layer_pressure_depth_pa=boundary_layer_pressure_depth_pa,
+        use_surface_temperature_extrapolation=use_surface_temperature_extrapolation,
+        lescale=lescale,
+        enable_lescale=enable_lescale,
+        pdpblc=pdpblc,
+        use_ctstar=use_ctstar,
+    )
 
     t_arr = np.asarray(t)
     u_arr = None if u is None else np.asarray(u)
@@ -1146,8 +1220,10 @@ def remap_model_levels_3d(
     source_orography=None,
     target_orography=None,
     orography_is_geopotential: bool = True,
-    lescale: bool = True,
-    pdpblc: float = 17500.0,
+    scale_boundary_layer: bool | None = None,
+    boundary_layer_pressure_depth_pa: float | None = None,
+    lescale: bool | None = None,
+    pdpblc: float | None = None,
     sp_correction_method: str = "fpps",
     variables=None,
     tracers=None,
@@ -1166,6 +1242,7 @@ def remap_model_levels_3d(
     max_mem: int | float | str | None = None,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
+    options: RemapModelLevelsOptionsLike = None,
 ):
     """End-to-end OpenIFS ``927`` 3D terrain-following horizontal-vertical remapping.
 
@@ -1187,6 +1264,82 @@ def remap_model_levels_3d(
     ``xr.Variable`` + shared ``coords`` with CF ``grid_mapping`` and ``GRIB_*``
     hygiene) or a ``Mapping[str, np.ndarray]`` (zero ``xarray`` import overhead).
     """
+    eff_scale_bl = bool(
+        resolve_legacy_kwarg(
+            None if scale_boundary_layer is None else bool(scale_boundary_layer),
+            None if lescale is None else bool(lescale),
+            plain_name="scale_boundary_layer",
+            legacy_name="lescale",
+            default=True,
+            owner="remap_model_levels_3d",
+        )
+    )
+    eff_pbl_depth = float(
+        resolve_legacy_kwarg(
+            None
+            if boundary_layer_pressure_depth_pa is None
+            else float(boundary_layer_pressure_depth_pa),
+            None if pdpblc is None else float(pdpblc),
+            plain_name="boundary_layer_pressure_depth_pa",
+            legacy_name="pdpblc",
+            default=17500.0,
+            owner="remap_model_levels_3d",
+        )
+    )
+    opts = coerce_remap_model_levels_options(options)
+    opt_vals = resolve_config_fields(
+        opts,
+        (
+            ("method", method, "linear", "method"),
+            ("ntrunc", ntrunc, None, "ntrunc"),
+            ("chunks", chunks, None, "chunks"),
+            ("chunk_size", chunk_size, None, "chunk_size"),
+            ("missing_policy", missing_policy, "error", "missing_policy"),
+            ("orography_is_geopotential", orography_is_geopotential, True, "orography_is_geopotential"),
+            ("scale_boundary_layer", eff_scale_bl, True, "scale_boundary_layer"),
+            (
+                "boundary_layer_pressure_depth_pa",
+                eff_pbl_depth,
+                17500.0,
+                "boundary_layer_pressure_depth_pa",
+            ),
+            ("sp_correction_method", sp_correction_method, "fpps", "sp_correction_method"),
+            ("temperature_var", temperature_var, None, "temperature_var"),
+            ("u_var", u_var, None, "u_var"),
+            ("v_var", v_var, None, "v_var"),
+            ("q_var", q_var, None, "q_var"),
+            ("sp_var", sp_var, None, "sp_var"),
+            ("orography_var", orography_var, None, "orography_var"),
+            ("keep_attrs", keep_attrs, True, "keep_attrs"),
+            ("vector_3d", vector_3d, True, "vector_3d"),
+            ("rotate_from_grid", rotate_from_grid, False, "rotate_from_grid"),
+            ("rotate_to_grid", rotate_to_grid, False, "rotate_to_grid"),
+            ("max_mem", max_mem, None, "max_mem"),
+            ("num_threads", num_threads, None, "num_threads"),
+        ),
+        config_name="options",
+    )
+    method = opt_vals["method"]
+    ntrunc = opt_vals["ntrunc"]
+    chunks = opt_vals["chunks"]
+    chunk_size = opt_vals["chunk_size"]
+    missing_policy = opt_vals["missing_policy"]
+    orography_is_geopotential = bool(opt_vals["orography_is_geopotential"])
+    lescale = bool(opt_vals["scale_boundary_layer"])
+    pdpblc = float(opt_vals["boundary_layer_pressure_depth_pa"])
+    sp_correction_method = opt_vals["sp_correction_method"]
+    temperature_var = opt_vals["temperature_var"]
+    u_var = opt_vals["u_var"]
+    v_var = opt_vals["v_var"]
+    q_var = opt_vals["q_var"]
+    sp_var = opt_vals["sp_var"]
+    orography_var = opt_vals["orography_var"]
+    keep_attrs = bool(opt_vals["keep_attrs"])
+    vector_3d = bool(opt_vals["vector_3d"])
+    rotate_from_grid = bool(opt_vals["rotate_from_grid"])
+    rotate_to_grid = bool(opt_vals["rotate_to_grid"])
+    max_mem = opt_vals["max_mem"]
+    num_threads = opt_vals["num_threads"]
     tc = coerce_constants(constants)
     g_val = gravity_for_constants(tc)
     if target_hybrid_coefficients is not None and target_pressure_levels is not None:

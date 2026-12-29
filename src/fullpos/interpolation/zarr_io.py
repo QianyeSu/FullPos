@@ -28,9 +28,17 @@ import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, Union, overload
 
 import numpy as np
+
+from .._vertical.config import (
+    _ConfigMixin,
+    _check_bool,
+    _check_int,
+    _coerce_config_obj,
+    resolve_config_fields,
+)
 
 from .._grid_utils import (
     _referenced_grid_mapping_names,
@@ -4292,6 +4300,161 @@ def _open_resolved_stream_source(
                 opened_session.close()
 
 
+@dataclass(frozen=True, slots=True)
+class StreamRegridOptions(_ConfigMixin):
+    """Structured options for :func:`stream_regrid`, :func:`plan_stream_regrid`, and :func:`regrid_zarr`."""
+
+    method: str = "linear"
+    ntrunc: int | None = None
+    chunk_size: int | Literal["auto"] | None = "auto"
+    missing_policy: str = "error"
+    nonlinear: str | None = None
+    polar_mode: str = "legacy"
+    missing_value: Any = None
+    chunks: Any = None
+    batch_size: int | str | None = "auto"
+    max_mem: int | float | str | None = "auto"
+    variables: Sequence[str] | None = None
+    vector_pairs: Any = None
+    zarr_format: int | None = 3
+    mode: str = "w"
+    overwrite: bool = False
+    consolidated: bool | None = None
+    commit_message: str | None = None
+    keep_attrs: bool = True
+    skip_non_horizontal: bool = True
+    rotate_from_grid: bool = False
+    rotate_to_grid: bool = False
+    group: str | None = None
+    source_group: str | None = None
+    target_group: str | None = None
+    encoding: Mapping[str, Any] | None = None
+    temp_store: Any = None
+    num_workers: int | None = None
+    num_threads: int | None = None
+    extra_private_bytes: int = 0
+    shared_mmap_bytes: int | None = None
+    total_levels: int | None = None
+    per_level_bytes: int | None = None
+    storage_chunk_levels: int | None = None
+    prefetch_buffers: int = 1
+    clamp_low_ram: bool | None = None
+    memory_estimate: Any = None
+    accumulator: Any = None
+    policy: Any = None
+
+    def __post_init__(self) -> None:
+        for attr in (
+            "overwrite",
+            "keep_attrs",
+            "skip_non_horizontal",
+            "rotate_from_grid",
+            "rotate_to_grid",
+        ):
+            _check_bool(getattr(self, attr), f"StreamRegridOptions.{attr}")
+        _check_int(self.extra_private_bytes, "StreamRegridOptions.extra_private_bytes", min_val=0)
+        _check_int(self.prefetch_buffers, "StreamRegridOptions.prefetch_buffers", min_val=0)
+
+
+StreamRegridOptionsLike = Union[StreamRegridOptions, Mapping[str, Any], str, None]
+
+
+def coerce_stream_regrid_options(
+    options: StreamRegridOptionsLike,
+) -> StreamRegridOptions | None:
+    """Normalize ``options`` to a :class:`StreamRegridOptions` instance or ``None``."""
+    return _coerce_config_obj(options, StreamRegridOptions, StreamRegridOptions(), name="options")
+
+
+def _resolve_stream_regrid_options(
+    options: StreamRegridOptionsLike,
+    *,
+    method: str,
+    ntrunc: int | None,
+    chunk_size: int | Literal["auto"] | None,
+    missing_policy: str,
+    nonlinear: str | None,
+    polar_mode: str,
+    missing_value: Any,
+    chunks: Any,
+    batch_size: int | str | None,
+    max_mem: int | float | str | None,
+    variables: Sequence[str] | None,
+    vector_pairs: Any,
+    zarr_format: int | None,
+    mode: str,
+    overwrite: bool,
+    consolidated: bool | None,
+    commit_message: str | None,
+    keep_attrs: bool,
+    skip_non_horizontal: bool,
+    rotate_from_grid: bool,
+    rotate_to_grid: bool,
+    group: str | None,
+    source_group: str | None,
+    target_group: str | None,
+    encoding: Mapping[str, Any] | None,
+    temp_store: Any,
+    num_workers: int | None,
+    num_threads: int | None,
+    extra_private_bytes: int,
+    shared_mmap_bytes: int | None,
+    total_levels: int | None,
+    per_level_bytes: int | None,
+    storage_chunk_levels: int | None,
+    prefetch_buffers: int,
+    clamp_low_ram: bool | None,
+    memory_estimate: Any,
+    accumulator: Any,
+    policy: Any,
+) -> dict[str, Any]:
+    opts = coerce_stream_regrid_options(options)
+    return resolve_config_fields(
+        opts,
+        (
+            ("method", method, "linear", "method"),
+            ("ntrunc", ntrunc, None, "ntrunc"),
+            ("chunk_size", chunk_size, "auto", "chunk_size"),
+            ("missing_policy", missing_policy, "error", "missing_policy"),
+            ("nonlinear", nonlinear, None, "nonlinear"),
+            ("polar_mode", polar_mode, "legacy", "polar_mode"),
+            ("missing_value", missing_value, None, "missing_value"),
+            ("chunks", chunks, None, "chunks"),
+            ("batch_size", batch_size, "auto", "batch_size"),
+            ("max_mem", max_mem, "auto", "max_mem"),
+            ("variables", variables, None, "variables"),
+            ("vector_pairs", vector_pairs, None, "vector_pairs"),
+            ("zarr_format", zarr_format, 3, "zarr_format"),
+            ("mode", mode, "w", "mode"),
+            ("overwrite", overwrite, False, "overwrite"),
+            ("consolidated", consolidated, None, "consolidated"),
+            ("commit_message", commit_message, None, "commit_message"),
+            ("keep_attrs", keep_attrs, True, "keep_attrs"),
+            ("skip_non_horizontal", skip_non_horizontal, True, "skip_non_horizontal"),
+            ("rotate_from_grid", rotate_from_grid, False, "rotate_from_grid"),
+            ("rotate_to_grid", rotate_to_grid, False, "rotate_to_grid"),
+            ("group", group, None, "group"),
+            ("source_group", source_group, None, "source_group"),
+            ("target_group", target_group, None, "target_group"),
+            ("encoding", encoding, None, "encoding"),
+            ("temp_store", temp_store, None, "temp_store"),
+            ("num_workers", num_workers, None, "num_workers"),
+            ("num_threads", num_threads, None, "num_threads"),
+            ("extra_private_bytes", extra_private_bytes, 0, "extra_private_bytes"),
+            ("shared_mmap_bytes", shared_mmap_bytes, None, "shared_mmap_bytes"),
+            ("total_levels", total_levels, None, "total_levels"),
+            ("per_level_bytes", per_level_bytes, None, "per_level_bytes"),
+            ("storage_chunk_levels", storage_chunk_levels, None, "storage_chunk_levels"),
+            ("prefetch_buffers", prefetch_buffers, 1, "prefetch_buffers"),
+            ("clamp_low_ram", clamp_low_ram, None, "clamp_low_ram"),
+            ("memory_estimate", memory_estimate, None, "memory_estimate"),
+            ("accumulator", accumulator, None, "accumulator"),
+            ("policy", policy, None, "policy"),
+        ),
+        config_name="options",
+    )
+
+
 def plan_stream_regrid(
     source: Any, *, target_grid: Any = None, regridder: Regridder | None = None,
     source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
@@ -4310,7 +4473,8 @@ def plan_stream_regrid(
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None,
+    options: StreamRegridOptionsLike = None, **method_kwargs: Any,
 ) -> StreamRegridPlan:
     """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
 
@@ -4319,6 +4483,41 @@ def plan_stream_regrid(
     ``"two_stage_temp_store"`` within ``max_mem``, and returns a runnable
     :class:`StreamRegridPlan` (see :meth:`StreamRegridPlan.execute`).
     """
+    if options is not None:
+        ov = _resolve_stream_regrid_options(
+            options,
+            method=method, ntrunc=ntrunc, chunk_size=chunk_size, missing_policy=missing_policy,
+            nonlinear=nonlinear, polar_mode=polar_mode, missing_value=missing_value,
+            chunks=chunks, batch_size=batch_size, max_mem=max_mem, variables=variables,
+            vector_pairs=vector_pairs, zarr_format=zarr_format, mode=mode, overwrite=overwrite,
+            consolidated=consolidated, commit_message=commit_message, keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal, rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid, group=group, source_group=source_group,
+            target_group=target_group, encoding=encoding, temp_store=temp_store,
+            num_workers=num_workers, num_threads=num_threads,
+            extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,
+            total_levels=total_levels, per_level_bytes=per_level_bytes,
+            storage_chunk_levels=storage_chunk_levels, prefetch_buffers=prefetch_buffers,
+            clamp_low_ram=clamp_low_ram, memory_estimate=memory_estimate,
+            accumulator=accumulator, policy=policy,
+        )
+        method, ntrunc, chunk_size = ov["method"], ov["ntrunc"], ov["chunk_size"]
+        missing_policy, nonlinear, polar_mode = ov["missing_policy"], ov["nonlinear"], ov["polar_mode"]
+        missing_value, chunks, batch_size = ov["missing_value"], ov["chunks"], ov["batch_size"]
+        max_mem, variables, vector_pairs = ov["max_mem"], ov["variables"], ov["vector_pairs"]
+        zarr_format, mode, overwrite = ov["zarr_format"], ov["mode"], bool(ov["overwrite"])
+        consolidated, commit_message = ov["consolidated"], ov["commit_message"]
+        keep_attrs, skip_non_horizontal = bool(ov["keep_attrs"]), bool(ov["skip_non_horizontal"])
+        rotate_from_grid, rotate_to_grid = bool(ov["rotate_from_grid"]), bool(ov["rotate_to_grid"])
+        group, source_group, target_group = ov["group"], ov["source_group"], ov["target_group"]
+        encoding, temp_store = ov["encoding"], ov["temp_store"]
+        num_workers, num_threads = ov["num_workers"], ov["num_threads"]
+        extra_private_bytes = int(ov["extra_private_bytes"])
+        shared_mmap_bytes, total_levels = ov["shared_mmap_bytes"], ov["total_levels"]
+        per_level_bytes, storage_chunk_levels = ov["per_level_bytes"], ov["storage_chunk_levels"]
+        prefetch_buffers = int(ov["prefetch_buffers"])
+        clamp_low_ram, memory_estimate = ov["clamp_low_ram"], ov["memory_estimate"]
+        accumulator, policy = ov["accumulator"], ov["policy"]
     chunks = _normalize_chunks_spec(chunks)
     with _open_resolved_stream_source(
         source, source_group=source_group, group=group, target_grid=target_grid,
@@ -4394,7 +4593,8 @@ def stream_regrid(
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None,
+    options: StreamRegridOptionsLike = None, **method_kwargs: Any,
 ) -> xr.DataArray: ...
 
 
@@ -4418,7 +4618,8 @@ def stream_regrid(
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None,
+    options: StreamRegridOptionsLike = None, **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
 
@@ -4442,7 +4643,8 @@ def stream_regrid(
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None,
+    options: StreamRegridOptionsLike = None, **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
 
@@ -4465,7 +4667,8 @@ def stream_regrid(
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None,
+    options: StreamRegridOptionsLike = None, **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset: ...
 
 
@@ -4487,7 +4690,8 @@ def stream_regrid(
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None,
+    options: StreamRegridOptionsLike = None, **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset:
     """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
 
@@ -4496,6 +4700,41 @@ def stream_regrid(
     ``vector_pairs`` directly into memory, Zarr v3 sharded stores, or two-stage
     temporary rechunking stores, and commits Icechunk sessions atomically.
     """
+    if options is not None:
+        ov = _resolve_stream_regrid_options(
+            options,
+            method=method, ntrunc=ntrunc, chunk_size=chunk_size, missing_policy=missing_policy,
+            nonlinear=nonlinear, polar_mode=polar_mode, missing_value=missing_value,
+            chunks=chunks, batch_size=batch_size, max_mem=max_mem, variables=variables,
+            vector_pairs=vector_pairs, zarr_format=zarr_format, mode=mode, overwrite=overwrite,
+            consolidated=consolidated, commit_message=commit_message, keep_attrs=keep_attrs,
+            skip_non_horizontal=skip_non_horizontal, rotate_from_grid=rotate_from_grid,
+            rotate_to_grid=rotate_to_grid, group=group, source_group=source_group,
+            target_group=target_group, encoding=encoding, temp_store=temp_store,
+            num_workers=num_workers, num_threads=num_threads,
+            extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,
+            total_levels=total_levels, per_level_bytes=per_level_bytes,
+            storage_chunk_levels=storage_chunk_levels, prefetch_buffers=prefetch_buffers,
+            clamp_low_ram=clamp_low_ram, memory_estimate=memory_estimate,
+            accumulator=accumulator, policy=policy,
+        )
+        method, ntrunc, chunk_size = ov["method"], ov["ntrunc"], ov["chunk_size"]
+        missing_policy, nonlinear, polar_mode = ov["missing_policy"], ov["nonlinear"], ov["polar_mode"]
+        missing_value, chunks, batch_size = ov["missing_value"], ov["chunks"], ov["batch_size"]
+        max_mem, variables, vector_pairs = ov["max_mem"], ov["variables"], ov["vector_pairs"]
+        zarr_format, mode, overwrite = ov["zarr_format"], ov["mode"], bool(ov["overwrite"])
+        consolidated, commit_message = ov["consolidated"], ov["commit_message"]
+        keep_attrs, skip_non_horizontal = bool(ov["keep_attrs"]), bool(ov["skip_non_horizontal"])
+        rotate_from_grid, rotate_to_grid = bool(ov["rotate_from_grid"]), bool(ov["rotate_to_grid"])
+        group, source_group, target_group = ov["group"], ov["source_group"], ov["target_group"]
+        encoding, temp_store = ov["encoding"], ov["temp_store"]
+        num_workers, num_threads = ov["num_workers"], ov["num_threads"]
+        extra_private_bytes = int(ov["extra_private_bytes"])
+        shared_mmap_bytes, total_levels = ov["shared_mmap_bytes"], ov["total_levels"]
+        per_level_bytes, storage_chunk_levels = ov["per_level_bytes"], ov["storage_chunk_levels"]
+        prefetch_buffers = int(ov["prefetch_buffers"])
+        clamp_low_ram, memory_estimate = ov["clamp_low_ram"], ov["memory_estimate"]
+        accumulator, policy = ov["accumulator"], ov["policy"]
     eff_target_group = target_group if target_group is not None else group
     chunks = _normalize_chunks_spec(chunks)
 
@@ -4670,6 +4909,7 @@ def regrid_zarr(
     memory_estimate: Any = None,
     accumulator: Any = None,
     policy: Any = None,
+    options: StreamRegridOptionsLike = None,
     **method_kwargs: Any,
 ) -> xr.Dataset:
     """Regrid a Zarr v3 / Icechunk store out-of-core into ``target_store``.
@@ -4723,6 +4963,7 @@ def regrid_zarr(
         memory_estimate=memory_estimate,
         accumulator=accumulator,
         policy=policy,
+        options=options,
         **method_kwargs,
     )
 
@@ -4730,8 +4971,11 @@ def regrid_zarr(
 __all__ = [
     "CooperativeHostLease",
     "CooperativeLedgerSnapshot",
+    "StreamRegridOptions",
+    "StreamRegridOptionsLike",
     "StreamRegridPlan",
     "WorkerPoolPlan",
+    "coerce_stream_regrid_options",
     "configure_worker_env",
     "plan_stream_regrid",
     "plan_worker_pool",

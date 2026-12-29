@@ -36,9 +36,10 @@ preserving 2D curvilinear horizontal coordinates (e.g. ORCA ``latitude`` /
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
 import math
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, Union, cast, overload
 
 import numpy as np
 
@@ -46,6 +47,13 @@ if TYPE_CHECKING:
     import xarray as xr
 
 from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from ._vertical.config import (
+    _ConfigMixin,
+    _check_bool,
+    _check_int,
+    _coerce_config_obj,
+    resolve_config_fields,
+)
 from ._xarray_compat import (
     import_xarray,
     is_dask_array,
@@ -125,12 +133,56 @@ _TARGET_PREF_DEFAULTS: dict[str, float] = {
     "sigma4": 4000.0,
 }
 
+@dataclass(frozen=True, slots=True)
+class OceanVerticalOptions(_ConfigMixin):
+    """Structured options for :func:`ocean_vertical_interpolate`."""
+
+    target: str = "depth"
+    p_ref: float | None = None
+    eos: str = "teos10"
+    density_anomaly: bool = True
+    hc: float = 0.0
+    vtransform: int = 2
+    positive: str | bool | None = "auto"
+    method: str = "linear"
+    inversion_mode: str = "first_crossing"
+    extrapolate: str = "nan"
+    dim: str | None = None
+    axis: int = -1
+    target_dim: str | None = None
+    variables: Sequence[str] | None = None
+    include_depth: bool = False
+    keep_attrs: bool = True
+    auto_stream: bool | None = None
+    chunk_size: int | Literal["auto"] | None = "auto"
+    num_threads: int | None = None
+
+    def __post_init__(self) -> None:
+        _check_bool(self.density_anomaly, "OceanVerticalOptions.density_anomaly")
+        _check_bool(self.include_depth, "OceanVerticalOptions.include_depth")
+        _check_bool(self.keep_attrs, "OceanVerticalOptions.keep_attrs")
+        _check_int(self.vtransform, "OceanVerticalOptions.vtransform", min_val=1)
+
+
+OceanVerticalOptionsLike = Union[OceanVerticalOptions, Mapping[str, Any], str, None]
+
+
+def coerce_ocean_vertical_options(
+    options: OceanVerticalOptionsLike,
+) -> OceanVerticalOptions | None:
+    """Normalize ``options`` to an :class:`OceanVerticalOptions` instance or ``None``."""
+    return _coerce_config_obj(options, OceanVerticalOptions, OceanVerticalOptions(), name="options")
+
+
 __all__ = [
     "ArakawaCGrid",
+    "OceanVerticalOptions",
+    "OceanVerticalOptionsLike",
     "agrid_to_cgrid",
     "cgrid_divergence",
     "cgrid_to_agrid",
     "cgrid_vorticity",
+    "coerce_ocean_vertical_options",
     "ocean_potential_density",
     "ocean_sigma_to_depth",
     "ocean_vertical_interpolate",
@@ -3457,6 +3509,7 @@ def ocean_vertical_interpolate(
     auto_stream: bool | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    options: OceanVerticalOptionsLike = None,
 ) -> _OceanFieldT:
     """Interpolate ocean fields across depth (``z``/``z*``), terrain-following (``sigma``/``s``),
     and potential-density (``isopycnal``) vertical coordinates.
@@ -3537,6 +3590,42 @@ def ocean_vertical_interpolate(
         Vertically remapped ocean field(s) preserving native ``float32``/``float64``
         precision and ``xarray`` coordinates/metadata.
     """
+    opts = coerce_ocean_vertical_options(options)
+    if opts is not None:
+        ov = resolve_config_fields(
+            opts,
+            (
+                ("target", target, "depth", "target"),
+                ("p_ref", p_ref, None, "p_ref"),
+                ("eos", eos, "teos10", "eos"),
+                ("density_anomaly", density_anomaly, True, "density_anomaly"),
+                ("hc", hc, 0.0, "hc"),
+                ("vtransform", vtransform, 2, "vtransform"),
+                ("positive", positive, "auto", "positive"),
+                ("method", method, "linear", "method"),
+                ("inversion_mode", inversion_mode, "first_crossing", "inversion_mode"),
+                ("extrapolate", extrapolate, "nan", "extrapolate"),
+                ("dim", dim, None, "dim"),
+                ("axis", axis, -1, "axis"),
+                ("target_dim", target_dim, None, "target_dim"),
+                ("variables", variables, None, "variables"),
+                ("include_depth", include_depth, False, "include_depth"),
+                ("keep_attrs", keep_attrs, True, "keep_attrs"),
+                ("auto_stream", auto_stream, None, "auto_stream"),
+                ("chunk_size", chunk_size, "auto", "chunk_size"),
+                ("num_threads", num_threads, None, "num_threads"),
+            ),
+            config_name="options",
+        )
+        target, p_ref, eos = ov["target"], ov["p_ref"], ov["eos"]
+        density_anomaly = bool(ov["density_anomaly"])
+        hc, vtransform, positive = float(ov["hc"]), int(ov["vtransform"]), ov["positive"]
+        method, inversion_mode, extrapolate = ov["method"], ov["inversion_mode"], ov["extrapolate"]
+        dim, axis, target_dim = ov["dim"], int(ov["axis"]), ov["target_dim"]
+        variables, include_depth = ov["variables"], bool(ov["include_depth"])
+        keep_attrs, auto_stream = bool(ov["keep_attrs"]), ov["auto_stream"]
+        chunk_size, num_threads = ov["chunk_size"], ov["num_threads"]
+
     target_kind, target_pref_default = _normalize_target(target)
     method_kind = _normalize_method(method)
     pos_down = _normalize_positive(positive)

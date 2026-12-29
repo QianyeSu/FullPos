@@ -22,7 +22,11 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "PpThpwConfig": ("._vertical.config", "PpThpwConfig"),
     "PpThpwConfigLike": ("._vertical.config", "PpThpwConfigLike"),
     "PtypeThresholds": ("._vertical.config", "PtypeThresholds"),
+    "RemapModelLevelsOptions": ("._vertical.config", "RemapModelLevelsOptions"),
+    "RemapModelLevelsOptionsLike": ("._vertical.config", "RemapModelLevelsOptionsLike"),
     "SUPPORTED_VERTICAL_TARGETS": ("._vertical.common", "SUPPORTED_VERTICAL_TARGETS"),
+    "SemiLagrangian3DOptions": ("._vertical.config", "SemiLagrangian3DOptions"),
+    "SemiLagrangian3DOptionsLike": ("._vertical.config", "SemiLagrangian3DOptionsLike"),
     "StreamingBudgetAccumulator": ("._vertical.streaming", "StreamingBudgetAccumulator"),
     "StreamingCapeCinAccumulator": ("._vertical.streaming", "StreamingCapeCinAccumulator"),
     "StreamingCloudBaseAccumulator": ("._vertical.streaming", "StreamingCloudBaseAccumulator"),
@@ -58,6 +62,8 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "VfeConfigLike": ("._vertical.vfe", "VfeConfigLike"),
     "WindGustConfig": ("._vertical.config", "WindGustConfig"),
     "WindGustConfigLike": ("._vertical.config", "WindGustConfigLike"),
+    "WindGustInputs": ("._vertical.config", "WindGustInputs"),
+    "WindGustInputsLike": ("._vertical.config", "WindGustInputsLike"),
     "adjust_vertical_chunk_levels": ("._vertical.streaming", "adjust_vertical_chunk_levels"),
     "apache_pressure_interpolate": ("._vertical.remap_927", "apache_pressure_interpolate"),
     "apply_qm_limiter": ("._vertical.sl3d", "apply_qm_limiter"),
@@ -65,23 +71,48 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "column_cumsum": ("._vertical.column_cumsum", "column_cumsum"),
     "column_integral": ("._vertical.column_integral", "column_integral"),
     "coerce_vfe_config": ("._vertical.vfe", "coerce_vfe_config"),
-    "ctvtot": ("._vertical.thermodynamics", "ctvtot"),
+    "convert_virtual_temperature": ("._vertical.thermodynamics", "convert_virtual_temperature"),
     "diagnose_cape_cin": ("._vertical.thermodynamics", "diagnose_cape_cin"),
     "diagnose_cloud_base": ("._vertical.weather", "diagnose_cloud_base"),
     "diagnose_column_energy": ("._vertical.column_integral", "diagnose_column_energy"),
+    "diagnose_continuity_vertical_velocity": (
+        "._vertical.hybrid_dynamics",
+        "diagnose_continuity_vertical_velocity",
+    ),
+    "diagnose_cumulative_column_tracer_mass": (
+        "._vertical.hybrid_dynamics",
+        "diagnose_cumulative_column_tracer_mass",
+    ),
+    "diagnose_equivalent_potential_temperature": (
+        "._vertical.thermodynamics",
+        "diagnose_equivalent_potential_temperature",
+    ),
     "diagnose_freezing_level": ("._vertical.weather", "diagnose_freezing_level"),
     "diagnose_geopotential": ("._vertical.diagnostics", "diagnose_geopotential"),
     "diagnose_geopotential_gradient": (
         "._vertical.hybrid_dynamics",
         "diagnose_geopotential_gradient",
     ),
-    "diagnose_gpcty": ("._vertical.hybrid_dynamics", "diagnose_gpcty"),
-    "diagnose_gpgrgeo": ("._vertical.hybrid_dynamics", "diagnose_gpgrgeo"),
-    "diagnose_gpgrp": ("._vertical.hybrid_dynamics", "diagnose_gpgrp"),
-    "diagnose_gpgrxyb": ("._vertical.hybrid_dynamics", "diagnose_gpgrxyb"),
-    "diagnose_gphpre_extended": ("._vertical.hybrid_dynamics", "diagnose_gphpre_extended"),
-    "diagnose_gppwc": ("._vertical.hybrid_dynamics", "diagnose_gppwc"),
-    "diagnose_gptco3": ("._vertical.hybrid_dynamics", "diagnose_gptco3"),
+    "diagnose_hybrid_geopotential_gradient": (
+        "._vertical.hybrid_dynamics",
+        "diagnose_hybrid_geopotential_gradient",
+    ),
+    "diagnose_hybrid_level_pressures": (
+        "._vertical.hybrid_dynamics",
+        "diagnose_hybrid_level_pressures",
+    ),
+    "diagnose_hybrid_pressure_gradient_factors": (
+        "._vertical.hybrid_dynamics",
+        "diagnose_hybrid_pressure_gradient_factors",
+    ),
+    "diagnose_hybrid_pressure_gradient_force": (
+        "._vertical.hybrid_dynamics",
+        "diagnose_hybrid_pressure_gradient_force",
+    ),
+    "diagnose_isobaric_equivalent_temperature": (
+        "._vertical.thermodynamics",
+        "diagnose_isobaric_equivalent_temperature",
+    ),
     "diagnose_ivt": ("._vertical.column_integral", "diagnose_ivt"),
     "diagnose_msl": ("._vertical.diagnostics", "diagnose_msl"),
     "diagnose_potential_vorticity": ("._vertical.diagnostics", "diagnose_potential_vorticity"),
@@ -91,9 +122,12 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         "diagnose_pressure_gradient_force",
     ),
     "diagnose_relative_humidity": ("._vertical.diagnostics", "diagnose_relative_humidity"),
-    "diagnose_seapre": ("._vertical.thermodynamics", "diagnose_seapre"),
     "diagnose_srh": ("._vertical.thermodynamics", "diagnose_srh"),
     "diagnose_tcwv": ("._vertical.column_integral", "diagnose_tcwv"),
+    "diagnose_total_column_tracer_mass": (
+        "._vertical.hybrid_dynamics",
+        "diagnose_total_column_tracer_mass",
+    ),
     "diagnose_tropopause": ("._vertical.thermodynamics", "diagnose_tropopause"),
     "diagnose_vertical_velocity": ("._vertical.thermodynamics", "diagnose_vertical_velocity"),
     "diagnose_wet_bulb_potential_temperature": (
@@ -102,24 +136,41 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "diagnose_wind_gust": ("._vertical.weather", "diagnose_wind_gust"),
     "finalize_budget": ("._vertical.streaming", "finalize_budget"),
-    "gpept": ("._vertical.thermodynamics", "gpept"),
-    "gpiet": ("._vertical.thermodynamics", "gpiet"),
+    "find_standard_pressure_level": ("._vertical.thermodynamics", "find_standard_pressure_level"),
     "interpolate_3d_points": ("._vertical.sl3d", "interpolate_3d_points"),
+    "interpolate_pressure_2d": ("._vertical.thermodynamics", "interpolate_pressure_2d"),
     "mass_streamfunction": ("._vertical.mass_streamfunction", "mass_streamfunction"),
     "ocean_potential_density": (".ocean", "ocean_potential_density"),
     "ocean_vertical_interpolate": (".ocean", "ocean_vertical_interpolate"),
     "plan_vertical_chunk_levels": ("._vertical.streaming", "plan_vertical_chunk_levels"),
     "pressure_half_levels_from_centers": ("._vertical.conservative", "pressure_half_levels_from_centers"),
-    "pressure_pp2dint": ("._vertical.thermodynamics", "pressure_pp2dint"),
     "remap_model_levels_3d": ("._vertical.remap_927", "remap_model_levels_3d"),
     "sample_trajectories": ("._vertical.sl3d", "sample_trajectories"),
     "vertical_capabilities": ("._vertical.api", "vertical_capabilities"),
     "vertical_conservative_remap": ("._vertical.conservative", "vertical_conservative_remap"),
+    "vertical_finite_element_derivative": ("._vertical.vfe", "vertical_finite_element_derivative"),
+    "vertical_finite_element_integral": ("._vertical.vfe", "vertical_finite_element_integral"),
     "vertical_interpolate": ("._vertical.api", "vertical_interpolate"),
     "vertical_velocity": ("._vertical.vertical_velocity", "vertical_velocity"),
+}
+
+_LEGACY_ALIASES: dict[str, tuple[str, str]] = {
+    "ctvtot": ("._vertical.thermodynamics", "ctvtot"),
+    "diagnose_gpcty": ("._vertical.hybrid_dynamics", "diagnose_gpcty"),
+    "diagnose_gpgrgeo": ("._vertical.hybrid_dynamics", "diagnose_gpgrgeo"),
+    "diagnose_gpgrp": ("._vertical.hybrid_dynamics", "diagnose_gpgrp"),
+    "diagnose_gpgrxyb": ("._vertical.hybrid_dynamics", "diagnose_gpgrxyb"),
+    "diagnose_gphpre_extended": ("._vertical.hybrid_dynamics", "diagnose_gphpre_extended"),
+    "diagnose_gppwc": ("._vertical.hybrid_dynamics", "diagnose_gppwc"),
+    "diagnose_gptco3": ("._vertical.hybrid_dynamics", "diagnose_gptco3"),
+    "diagnose_seapre": ("._vertical.thermodynamics", "diagnose_seapre"),
+    "gpept": ("._vertical.thermodynamics", "gpept"),
+    "gpiet": ("._vertical.thermodynamics", "gpiet"),
+    "pressure_pp2dint": ("._vertical.thermodynamics", "pressure_pp2dint"),
     "verderfe": ("._vertical.vfe", "verderfe"),
     "verints": ("._vertical.vfe", "verints"),
 }
+_LEGACY_CACHE: dict[str, Any] = {}
 
 __all__ = sorted(_OBJECT_EXPORTS)
 
@@ -150,8 +201,8 @@ if TYPE_CHECKING:
         VfeConfig as VfeConfig,
         VfeConfigLike as VfeConfigLike,
         coerce_vfe_config as coerce_vfe_config,
-        verderfe as verderfe,
-        verints as verints,
+        vertical_finite_element_derivative as vertical_finite_element_derivative,
+        vertical_finite_element_integral as vertical_finite_element_integral,
     )
     from ._vertical.common import (
         SUPPORTED_VERTICAL_TARGETS as SUPPORTED_VERTICAL_TARGETS,
@@ -169,9 +220,15 @@ if TYPE_CHECKING:
         PpThpwConfig as PpThpwConfig,
         PpThpwConfigLike as PpThpwConfigLike,
         PtypeThresholds as PtypeThresholds,
+        RemapModelLevelsOptions as RemapModelLevelsOptions,
+        RemapModelLevelsOptionsLike as RemapModelLevelsOptionsLike,
+        SemiLagrangian3DOptions as SemiLagrangian3DOptions,
+        SemiLagrangian3DOptionsLike as SemiLagrangian3DOptionsLike,
         TropopauseConfig as TropopauseConfig,
         WindGustConfig as WindGustConfig,
         WindGustConfigLike as WindGustConfigLike,
+        WindGustInputs as WindGustInputs,
+        WindGustInputsLike as WindGustInputsLike,
     )
     from ._vertical.constants import (
         ThermodynamicConstants as ThermodynamicConstants,
@@ -189,15 +246,15 @@ if TYPE_CHECKING:
     from ._vertical.hybrid_dynamics import (
         HybridDynamicsConstants as HybridDynamicsConstants,
         StreamingColumnTracerAccumulator as StreamingColumnTracerAccumulator,
+        diagnose_continuity_vertical_velocity as diagnose_continuity_vertical_velocity,
+        diagnose_cumulative_column_tracer_mass as diagnose_cumulative_column_tracer_mass,
         diagnose_geopotential_gradient as diagnose_geopotential_gradient,
-        diagnose_gpcty as diagnose_gpcty,
-        diagnose_gpgrgeo as diagnose_gpgrgeo,
-        diagnose_gpgrp as diagnose_gpgrp,
-        diagnose_gpgrxyb as diagnose_gpgrxyb,
-        diagnose_gphpre_extended as diagnose_gphpre_extended,
-        diagnose_gppwc as diagnose_gppwc,
-        diagnose_gptco3 as diagnose_gptco3,
+        diagnose_hybrid_geopotential_gradient as diagnose_hybrid_geopotential_gradient,
+        diagnose_hybrid_level_pressures as diagnose_hybrid_level_pressures,
+        diagnose_hybrid_pressure_gradient_factors as diagnose_hybrid_pressure_gradient_factors,
+        diagnose_hybrid_pressure_gradient_force as diagnose_hybrid_pressure_gradient_force,
         diagnose_pressure_gradient_force as diagnose_pressure_gradient_force,
+        diagnose_total_column_tracer_mass as diagnose_total_column_tracer_mass,
     )
     from ._vertical.remap_927 import (
         apache_pressure_interpolate as apache_pressure_interpolate,
@@ -231,16 +288,16 @@ if TYPE_CHECKING:
     )
     from ._vertical.thermodynamics import (
         cap_saturation_humidity as cap_saturation_humidity,
-        ctvtot as ctvtot,
+        convert_virtual_temperature as convert_virtual_temperature,
         diagnose_cape_cin as diagnose_cape_cin,
-        diagnose_seapre as diagnose_seapre,
+        diagnose_equivalent_potential_temperature as diagnose_equivalent_potential_temperature,
+        diagnose_isobaric_equivalent_temperature as diagnose_isobaric_equivalent_temperature,
         diagnose_srh as diagnose_srh,
         diagnose_tropopause as diagnose_tropopause,
         diagnose_vertical_velocity as diagnose_vertical_velocity,
         diagnose_wet_bulb_potential_temperature as diagnose_wet_bulb_potential_temperature,
-        gpept as gpept,
-        gpiet as gpiet,
-        pressure_pp2dint as pressure_pp2dint,
+        find_standard_pressure_level as find_standard_pressure_level,
+        interpolate_pressure_2d as interpolate_pressure_2d,
     )
     from ._vertical.weather import (
         diagnose_cloud_base as diagnose_cloud_base,
@@ -261,6 +318,12 @@ def __getattr__(name: str) -> Any:
         value = getattr(import_module(mod_rel, __package__), attr_name)
         globals()[name] = value
         return value
+    legacy_target = _LEGACY_ALIASES.get(name)
+    if legacy_target is not None:
+        if name not in _LEGACY_CACHE:
+            mod_rel, attr_name = legacy_target
+            _LEGACY_CACHE[name] = getattr(import_module(mod_rel, __package__), attr_name)
+        return _LEGACY_CACHE[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

@@ -47,6 +47,11 @@ from .column_integral import (
     _leading_chunk_selections,
     _resolve_col_batch_size,
 )
+from .config import (
+    SemiLagrangian3DOptionsLike,
+    coerce_sl3d_options,
+    resolve_config_fields,
+)
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -1318,6 +1323,61 @@ def _eval_query_chunks_many(
     return [np.concatenate(parts, axis=-1) for parts in per_var]
 
 
+def _resolve_sl3d_options(
+    options: SemiLagrangian3DOptionsLike,
+    *,
+    method: str,
+    stencil: str | None,
+    vertical_coord: str,
+    log_p: bool,
+    bounds: str,
+    chunks: Any,
+    chunk_size: int | None,
+    max_mem: int | float | str | None,
+    num_threads: int | None,
+    keep_attrs: bool,
+    conserve_vertical: bool,
+    comad: bool,
+    comad_horiz: bool,
+    comad_vert: bool,
+    add: bool,
+    two_dimensional: bool,
+    budget: Any,
+    policy: Any,
+    batch_fields: bool | None = None,
+    time_axis: int | str | None = "auto",
+    dims: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    opts = coerce_sl3d_options(options)
+    return resolve_config_fields(
+        opts,
+        (
+            ("method", method, "cubic_qm", "method"),
+            ("stencil", stencil, None, "stencil"),
+            ("vertical_coord", vertical_coord, "auto", "vertical_coord"),
+            ("log_p", log_p, False, "log_p"),
+            ("bounds", bounds, "clamp", "bounds"),
+            ("batch_fields", batch_fields, None, "batch_fields"),
+            ("time_axis", time_axis, "auto", "time_axis"),
+            ("dims", dims, None, "dims"),
+            ("chunks", chunks, None, "chunks"),
+            ("chunk_size", chunk_size, None, "chunk_size"),
+            ("max_mem", max_mem, None, "max_mem"),
+            ("num_threads", num_threads, None, "num_threads"),
+            ("keep_attrs", keep_attrs, True, "keep_attrs"),
+            ("conserve_vertical", conserve_vertical, False, "conserve_vertical"),
+            ("comad", comad, False, "comad"),
+            ("comad_horiz", comad_horiz, True, "comad_horiz"),
+            ("comad_vert", comad_vert, True, "comad_vert"),
+            ("add", add, False, "add"),
+            ("two_dimensional", two_dimensional, False, "two_dimensional"),
+            ("budget", budget, None, "budget"),
+            ("policy", policy, None, "policy"),
+        ),
+        config_name="options",
+    )
+
+
 def interpolate_3d_points(
     data,
     lat,
@@ -1359,6 +1419,7 @@ def interpolate_3d_points(
     two_dimensional: bool = False,
     budget: Any = None,
     policy: Any = None,
+    options: SemiLagrangian3DOptionsLike = None,
 ):
     """Interpolate 3D or batched 4D atmospheric fields at arbitrary ``(lat, lon, level)`` points.
 
@@ -1397,6 +1458,37 @@ def interpolate_3d_points(
     ``xarray.DataArray`` / ``xarray.Dataset`` (Dataset variables share precomputed 3D
     stencil weights once via ``Sl3dPlan``).
     """
+    if options is not None:
+        ov = _resolve_sl3d_options(
+            options,
+            method=method,
+            stencil=stencil,
+            vertical_coord=vertical_coord,
+            log_p=log_p,
+            bounds=bounds,
+            batch_fields=batch_fields,
+            chunks=chunks,
+            chunk_size=chunk_size,
+            max_mem=max_mem,
+            num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            conserve_vertical=conserve_vertical,
+            comad=comad,
+            comad_horiz=comad_horiz,
+            comad_vert=comad_vert,
+            add=add,
+            two_dimensional=two_dimensional,
+            budget=budget,
+            policy=policy,
+        )
+        method, stencil, vertical_coord = ov["method"], ov["stencil"], ov["vertical_coord"]
+        log_p, bounds, batch_fields = ov["log_p"], ov["bounds"], ov["batch_fields"]
+        chunks, chunk_size, max_mem = ov["chunks"], ov["chunk_size"], ov["max_mem"]
+        num_threads, keep_attrs = ov["num_threads"], ov["keep_attrs"]
+        conserve_vertical, comad = ov["conserve_vertical"], ov["comad"]
+        comad_horiz, comad_vert = ov["comad_horiz"], ov["comad_vert"]
+        add, two_dimensional = ov["add"], ov["two_dimensional"]
+        budget, policy = ov["budget"], ov["policy"]
     norm_method, norm_stencil = _normalize_method(method, stencil)
     norm_bounds = _normalize_bounds(bounds)
     vetah_arr = _normalize_vetah(vetah)
@@ -2562,6 +2654,7 @@ def sample_trajectories(
     two_dimensional: bool = False,
     budget: Any = None,
     policy: Any = None,
+    options: SemiLagrangian3DOptionsLike = None,
 ):
     """Sample 3D or 4D atmospheric fields along Lagrangian trajectories or tracks.
 
@@ -2576,6 +2669,38 @@ def sample_trajectories(
     attributes, and shares precomputed 3D stencil weights across ``Dataset``
     variables.
     """
+    if options is not None:
+        ov = _resolve_sl3d_options(
+            options,
+            method=method,
+            stencil=stencil,
+            vertical_coord=vertical_coord,
+            log_p=log_p,
+            bounds=bounds,
+            time_axis=time_axis,
+            dims=dims,
+            chunks=chunks,
+            chunk_size=chunk_size,
+            max_mem=max_mem,
+            num_threads=num_threads,
+            keep_attrs=keep_attrs,
+            conserve_vertical=conserve_vertical,
+            comad=comad,
+            comad_horiz=comad_horiz,
+            comad_vert=comad_vert,
+            add=add,
+            two_dimensional=two_dimensional,
+            budget=budget,
+            policy=policy,
+        )
+        method, stencil, vertical_coord = ov["method"], ov["stencil"], ov["vertical_coord"]
+        log_p, bounds, time_axis, dims = ov["log_p"], ov["bounds"], ov["time_axis"], ov["dims"]
+        chunks, chunk_size, max_mem = ov["chunks"], ov["chunk_size"], ov["max_mem"]
+        num_threads, keep_attrs = ov["num_threads"], ov["keep_attrs"]
+        conserve_vertical, comad = ov["conserve_vertical"], ov["comad"]
+        comad_horiz, comad_vert = ov["comad_horiz"], ov["comad_vert"]
+        add, two_dimensional = ov["add"], ov["two_dimensional"]
+        budget, policy = ov["budget"], ov["policy"]
     norm_method, norm_stencil = _normalize_method(method, stencil)
     norm_bounds = _normalize_bounds(bounds)
     vetah_arr = _normalize_vetah(vetah)

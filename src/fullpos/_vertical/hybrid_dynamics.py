@@ -22,6 +22,7 @@ from .._resource_budget import ResourceBudget, resource_budget, scoped_threads
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from ..metadata import append_history
 from ..native import load_native_fn
+from .._deprecation import make_deprecated_alias, resolve_legacy_kwarg
 from ._common import normalize_surface_pressure_to_pa
 from ._hybrid import _resolve_hybrid_coeffs_from_context
 from ._stream_dispatch import resolve_leading_slab_chunks
@@ -35,9 +36,11 @@ HybridDynamicsConstantsLike = Union["HybridDynamicsConstants", Mapping[str, Any]
 __all__ = [
     "HybridDynamicsConstants", "HybridDynamicsConstantsLike",
     "StreamingColumnTracerAccumulator", "coerce_hybrid_dynamics_constants",
-    "diagnose_geopotential_gradient", "diagnose_gpcty", "diagnose_gpgrgeo",
-    "diagnose_gpgrp", "diagnose_gpgrxyb", "diagnose_gphpre_extended",
-    "diagnose_gppwc", "diagnose_gptco3", "diagnose_pressure_gradient_force",
+    "diagnose_continuity_vertical_velocity", "diagnose_cumulative_column_tracer_mass",
+    "diagnose_geopotential_gradient", "diagnose_hybrid_geopotential_gradient",
+    "diagnose_hybrid_level_pressures", "diagnose_hybrid_pressure_gradient_factors",
+    "diagnose_hybrid_pressure_gradient_force", "diagnose_pressure_gradient_force",
+    "diagnose_total_column_tracer_mass",
 ]
 
 _HYBRID_DYN_FIELD_ATTRS: dict[str, dict[str, str]] = {
@@ -457,13 +460,14 @@ def _run_surface_to_column_op(
     return _apply_field_attrs(wrapped, _HYBRID_DYN_FIELD_ATTRS, keep_attrs=keep_attrs)
 
 
-def diagnose_gphpre_extended(
+def diagnose_hybrid_level_pressures(
     surface_pressure: Any,
     *,
     ak: Any = None,
     bk: Any = None,
     hybrid_coefficients: Any = None,
-    laprxpk: bool = True,
+    use_approx_half_pressure: bool | None = None,
+    laprxpk: bool | None = None,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
@@ -475,7 +479,17 @@ def diagnose_gphpre_extended(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> dict[str, Any]:
-    """Compute extended CY49R1 ``GPHPRE`` pressures and ``XYB`` factors (including ``rpre``, ``rpp``)."""
+    """Compute hybrid half/full-level pressures and vertical pressure factors (OpenIFS CY49R1 ``GPHPRE``)."""
+    eff_laprxpk = bool(
+        resolve_legacy_kwarg(
+            use_approx_half_pressure,
+            laprxpk,
+            plain_name="use_approx_half_pressure",
+            legacy_name="laprxpk",
+            default=True,
+            owner="diagnose_hybrid_level_pressures",
+        )
+    )
     resolved_tc = coerce_constants(constants)
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
     ak_arr, bk_arr = _resolve_hybrid_ab(
@@ -489,7 +503,7 @@ def diagnose_gphpre_extended(
             ak_arr,
             bk_arr,
             sfc["ps"],
-            laprxpk=bool(laprxpk),
+            laprxpk=eff_laprxpk,
             constants=resolved_tc,
             hd_constants=resolved_hd,
         )
@@ -508,7 +522,7 @@ def diagnose_gphpre_extended(
     )
 
 
-def diagnose_gpgrxyb(
+def diagnose_hybrid_pressure_gradient_factors(
     surface_pressure: Any,
     prel: Any,
     prem: Any,
@@ -525,7 +539,7 @@ def diagnose_gpgrxyb(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> dict[str, Any]:
-    """Diagnose CY49R1 ``GPGRXYB`` horizontal derivatives of ``alpha`` and ``delta``."""
+    """Diagnose horizontal derivatives of hybrid vertical pressure factors (OpenIFS CY49R1 ``GPGRXYB``)."""
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
     ak_arr, bk_arr = _resolve_hybrid_ab(
         surface_pressure, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients
@@ -557,7 +571,7 @@ def diagnose_gpgrxyb(
     )
 
 
-def diagnose_gpgrgeo(
+def diagnose_hybrid_geopotential_gradient(
     rt: Any,
     rtl: Any,
     rtm: Any,
@@ -579,7 +593,7 @@ def diagnose_gpgrgeo(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> dict[str, Any]:
-    """Diagnose CY49R1 ``GPGRGEO`` half- and full-level geopotential horizontal gradients."""
+    """Diagnose half- and full-level geopotential horizontal gradients (OpenIFS CY49R1 ``GPGRGEO``)."""
     native_fn = load_native_fn("gpgrgeo")
     return run_multi_field_column_op(
         rt,
@@ -616,7 +630,7 @@ def diagnose_gpgrgeo(
     )
 
 
-def diagnose_gpgrp(
+def diagnose_hybrid_pressure_gradient_force(
     rt: Any,
     rtl: Any,
     rtm: Any,
@@ -635,7 +649,7 @@ def diagnose_gpgrp(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> dict[str, Any]:
-    """Diagnose CY49R1 ``GPGRP`` cancellation-free terrain-following pressure gradient force."""
+    """Diagnose cancellation-free terrain-following pressure gradient force (OpenIFS CY49R1 ``GPGRP``)."""
     native_fn = load_native_fn("gpgrp")
     return run_multi_field_column_op(
         rt,
@@ -856,7 +870,7 @@ def diagnose_pressure_gradient_force(
     )
 
 
-def diagnose_gpcty(
+def diagnose_continuity_vertical_velocity(
     u: Any,
     v: Any,
     div: Any,
@@ -870,7 +884,8 @@ def diagnose_gpcty(
     ps: Any = None,
     pevt: Any = None,
     dphycty: Any = None,
-    ldrubc: bool = False,
+    radiative_upper_boundary: bool | None = None,
+    ldrubc: bool | None = None,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
@@ -881,7 +896,17 @@ def diagnose_gpcty(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> dict[str, Any]:
-    """Diagnose all 7 CY49R1 ``GPCTY`` continuity vertical velocities and mass convergence."""
+    """Diagnose continuity vertical velocities and mass convergence on hybrid levels (OpenIFS CY49R1 ``GPCTY``)."""
+    eff_ldrubc = bool(
+        resolve_legacy_kwarg(
+            radiative_upper_boundary,
+            ldrubc,
+            plain_name="radiative_upper_boundary",
+            legacy_name="ldrubc",
+            default=False,
+            owner="diagnose_continuity_vertical_velocity",
+        )
+    )
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
     ps_arg = _resolve_ps_arg(surface_pressure, ps)
     ak_arr, bk_arr = _resolve_hybrid_ab(
@@ -905,7 +930,7 @@ def diagnose_gpcty(
             sfc["prem"],
             pevt=sfc.get("pevt"),
             dphycty=full.get("dphycty"),
-            ldrubc=bool(ldrubc),
+            ldrubc=eff_ldrubc,
             hd_constants=resolved_hd,
         )
 
@@ -951,7 +976,7 @@ def diagnose_gpcty(
     )
 
 
-def diagnose_gppwc(
+def diagnose_cumulative_column_tracer_mass(
     q: Any,
     *,
     ak: Any = None,
@@ -971,7 +996,7 @@ def diagnose_gppwc(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> Any:
-    """Diagnose CY49R1 ``GPPWC`` cumulative top-down column tracer mass [kg m-2]."""
+    """Diagnose cumulative top-down column tracer mass [kg m-2] (OpenIFS CY49R1 ``GPPWC``)."""
     resolved_tc = coerce_constants(constants)
     ph_arg = presh if presh is not None else half_pressures
     native_fn = load_native_fn("gppwc")
@@ -1049,7 +1074,7 @@ def diagnose_gppwc(
     return out["pwch"]
 
 
-def diagnose_gptco3(
+def diagnose_total_column_tracer_mass(
     o3: Any,
     *,
     ak: Any = None,
@@ -1067,7 +1092,7 @@ def diagnose_gptco3(
     num_threads: int | None = None,
     keep_attrs: bool = True,
 ) -> Any:
-    """Diagnose CY49R1 ``GPTCO3`` total column ozone/tracer mass [kg m-2]."""
+    """Diagnose total column ozone/tracer mass [kg m-2] (OpenIFS CY49R1 ``GPTCO3``)."""
     resolved_tc = coerce_constants(constants)
     native_fn = load_native_fn("gptco3")
     has_hybrid = (
@@ -1352,3 +1377,40 @@ class StreamingColumnTracerAccumulator:
 
     def reset(self) -> None:
         self._rs.reset()
+
+
+diagnose_gphpre_extended = make_deprecated_alias(
+    diagnose_hybrid_level_pressures,
+    "diagnose_gphpre_extended",
+    "diagnose_hybrid_level_pressures",
+)
+diagnose_gpgrxyb = make_deprecated_alias(
+    diagnose_hybrid_pressure_gradient_factors,
+    "diagnose_gpgrxyb",
+    "diagnose_hybrid_pressure_gradient_factors",
+)
+diagnose_gpgrgeo = make_deprecated_alias(
+    diagnose_hybrid_geopotential_gradient,
+    "diagnose_gpgrgeo",
+    "diagnose_hybrid_geopotential_gradient",
+)
+diagnose_gpgrp = make_deprecated_alias(
+    diagnose_hybrid_pressure_gradient_force,
+    "diagnose_gpgrp",
+    "diagnose_hybrid_pressure_gradient_force",
+)
+diagnose_gpcty = make_deprecated_alias(
+    diagnose_continuity_vertical_velocity,
+    "diagnose_gpcty",
+    "diagnose_continuity_vertical_velocity",
+)
+diagnose_gppwc = make_deprecated_alias(
+    diagnose_cumulative_column_tracer_mass,
+    "diagnose_gppwc",
+    "diagnose_cumulative_column_tracer_mass",
+)
+diagnose_gptco3 = make_deprecated_alias(
+    diagnose_total_column_tracer_mass,
+    "diagnose_gptco3",
+    "diagnose_total_column_tracer_mass",
+)
