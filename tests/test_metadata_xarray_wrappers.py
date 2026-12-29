@@ -29,6 +29,7 @@ def _regular_ll_template(
     *,
     extra_attrs: dict[str, object] | None = None,
     name: str = "field",
+    fill_value: float = 1.0,
 ) -> tuple[xr.DataArray, object]:
     grid = parse_grid(grid_spec)
     lats = grid.lat_values()
@@ -41,7 +42,7 @@ def _regular_ll_template(
     }
     if extra_attrs:
         attrs.update(extra_attrs)
-    data = np.ones((lats.size, lons.size), dtype=np.float64)
+    data = np.full((lats.size, lons.size), fill_value, dtype=np.float64)
     da = xr.DataArray(
         data,
         dims=("latitude", "longitude"),
@@ -235,8 +236,8 @@ def test_diagnose_surface_achmt_preserves_and_drops_attrs() -> None:
             "source_tag": "ifs",
         },
         name="t_low",
+        fill_value=288.0,
     )
-    t_low = t_low * 288.0
     q_low = xr.full_like(t_low, 0.008)
     u_low = xr.full_like(t_low, 5.0)
     v_low = xr.full_like(t_low, -3.0)
@@ -311,8 +312,8 @@ def test_streaming_accumulators_and_finalize_budget_attrs() -> None:
             "institution": "ECMWF",
         },
         name="sp",
+        fill_value=101325.0,
     )
-    ps = ps * 101325.0
     nlat, nlon = ps.shape
     ncol = nlat * nlon
     nlev = 4
