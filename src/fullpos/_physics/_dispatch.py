@@ -22,6 +22,13 @@ from .._resource_budget import (
     resource_budget,
     scoped_threads,
 )
+from .._units import (
+    PintContext,
+    convert_to_si,
+    is_pint_dataarray,
+    merge_pint_context,
+    wrap_pint_output,
+)
 from .._vertical._stream_dispatch import (
     VerticalStreamPlan,
     detect_vertical_dim,
@@ -103,7 +110,11 @@ def _apply_dict_field_attrs(
     for key, val in result.items():
         if is_dataarray(val):
             if keep_attrs and key in field_attrs:
-                val.attrs.update(field_attrs[key])
+                attrs = field_attrs[key]
+                if is_pint_dataarray(val):
+                    val.attrs.update({k: v for k, v in attrs.items() if k != "units"})
+                else:
+                    val.attrs.update(attrs)
             if val.name != key:
                 result[key] = val.rename(key)
     return result
@@ -1388,6 +1399,9 @@ def run_pointwise_slabbed(
     n_outputs: int | None = None,
     output_dtypes: Sequence[np.dtype[Any] | None] | None = None,
     input_dtypes: Sequence[np.dtype[Any] | None] | None = None,
+    input_units: Sequence[str | None] | None = None,
+    input_names: Sequence[str] | None = None,
+    output_units: str | Sequence[str | None] | None = None,
 ) -> Any:
     """Execute a pointwise physics kernel across budget-bounded slabs or lazy Dask blocks."""
     if is_dataset(primary):
@@ -1409,6 +1423,31 @@ def run_pointwise_slabbed(
 
     resolved_constants = coerce_constants(constants)
     extras_list = list(extra_inputs)
+
+    pint_ctx: PintContext | None = None
+    if input_units is not None:
+        raw_all = [primary, *extras_list]
+        if len(input_units) != len(raw_all):
+            raise ValueError(
+                f"input_units length ({len(input_units)}) must match input count ({len(raw_all)})"
+            )
+        names = (
+            input_names
+            if input_names is not None
+            else tuple(f"input_{i}" for i in range(len(raw_all)))
+        )
+        converted: list[Any] = []
+        for idx, (item, q_spec) in enumerate(zip(raw_all, input_units, strict=False)):
+            arg_name = names[idx] if idx < len(names) else f"input_{idx}"
+            conv_item, item_pint = convert_to_si(item, q_spec, name=arg_name)
+            pint_ctx = merge_pint_context(pint_ctx, item_pint)
+            converted.append(conv_item)
+        primary = converted[0]
+        extras_list = converted[1:]
+
+    eff_output_units: str | Sequence[str | None] | None = output_units
+    if eff_output_units is None and extra_attrs and "units" in extra_attrs:
+        eff_output_units = str(extra_attrs["units"])
 
     template: xr.DataArray | None = primary if is_dataarray(primary) else None
     if template is None:
@@ -1574,14 +1613,18 @@ def run_pointwise_slabbed(
                 meta=np.empty((0,) * ndim, dtype=single_dt),
             )
 
-        return _wrap_pointwise_outputs(
-            raw_res,
-            wrap_template,
-            keep_attrs=keep_attrs,
-            extra_attrs=extra_attrs,
-            output_names=output_names,
-            history_op=history_op,
-            resolved_constants=resolved_constants,
+        return wrap_pint_output(
+            _wrap_pointwise_outputs(
+                raw_res,
+                wrap_template,
+                keep_attrs=keep_attrs,
+                extra_attrs=extra_attrs,
+                output_names=output_names,
+                history_op=history_op,
+                resolved_constants=resolved_constants,
+            ),
+            pint_ctx,
+            eff_output_units,
         )
 
     assert bcast_shape is not None
@@ -1636,14 +1679,18 @@ def run_pointwise_slabbed(
                             )
                         _stitch_target_into(out_single, np.asarray(block_res), target)
                 raw_out: Any = out_multi if out_multi is not None else out_single
-                return _wrap_pointwise_outputs(
-                    raw_out,
-                    template,
-                    keep_attrs=keep_attrs,
-                    extra_attrs=extra_attrs,
-                    output_names=output_names,
-                    history_op=history_op,
-                    resolved_constants=resolved_constants,
+                return wrap_pint_output(
+                    _wrap_pointwise_outputs(
+                        raw_out,
+                        template,
+                        keep_attrs=keep_attrs,
+                        extra_attrs=extra_attrs,
+                        output_names=output_names,
+                        history_op=history_op,
+                        resolved_constants=resolved_constants,
+                    ),
+                    pint_ctx,
+                    eff_output_units,
                 )
 
         raw_out = _execute_slabbed_arrays(
@@ -1660,14 +1707,18 @@ def run_pointwise_slabbed(
             input_dtypes=input_dtypes,
         )
 
-    return _wrap_pointwise_outputs(
-        raw_out,
-        template,
-        keep_attrs=keep_attrs,
-        extra_attrs=extra_attrs,
-        output_names=output_names,
-        history_op=history_op,
-        resolved_constants=resolved_constants,
+    return wrap_pint_output(
+        _wrap_pointwise_outputs(
+            raw_out,
+            template,
+            keep_attrs=keep_attrs,
+            extra_attrs=extra_attrs,
+            output_names=output_names,
+            history_op=history_op,
+            resolved_constants=resolved_constants,
+        ),
+        pint_ctx,
+        eff_output_units,
     )
 
 
@@ -1878,10 +1929,39 @@ def run_column_streamed(
     extra_arrays: Sequence[Any] = (),
     allow_vertical_stream: bool = True,
     drop_vertical_dim: bool = True,
+    primary_unit: str | None = None,
+    primary_name: str = "primary",
+    extra_units: Sequence[str | None] | None = None,
+    extra_names: Sequence[str] | None = None,
+    output_units: str | Mapping[str, str | None] | None = None,
+    pint_context: PintContext | None = None,
 ) -> Any:
     """Execute a 3D column streaming accumulator via ``VerticalStreamPlan`` and ``scoped_threads``."""
     if is_dataset(primary):
         raise TypeError("run_column_streamed expects an array or xarray.DataArray, not Dataset")
+
+    pint_ctx = pint_context
+    if primary_unit is not None:
+        primary, prim_pint = convert_to_si(primary, primary_unit, name=primary_name)
+        pint_ctx = merge_pint_context(pint_ctx, prim_pint)
+    if extra_units is not None and extra_arrays:
+        if len(extra_units) != len(extra_arrays):
+            raise ValueError(
+                f"extra_units length ({len(extra_units)}) must match extra_arrays length ({len(extra_arrays)})"
+            )
+        conv_extras: list[Any] = []
+        for idx, (arr, u_spec) in enumerate(zip(extra_arrays, extra_units, strict=False)):
+            e_name = (
+                extra_names[idx] if (extra_names and idx < len(extra_names)) else f"extra_{idx}"
+            )
+            c_arr, e_pint = convert_to_si(arr, u_spec, name=e_name)
+            pint_ctx = merge_pint_context(pint_ctx, e_pint)
+            conv_extras.append(c_arr)
+        extra_arrays = tuple(conv_extras)
+
+    eff_output_units: str | Mapping[str, str | None] | None = output_units
+    if eff_output_units is None and extra_attrs and "units" in extra_attrs:
+        eff_output_units = str(extra_attrs["units"])
 
     eff_direction = _normalize_direction(direction)
     resolved_constants = coerce_constants(constants)
@@ -2007,13 +2087,17 @@ def run_column_streamed(
                 vdim=vdim,
                 drop_vertical_dim=drop_vertical_dim,
             )
-    return _wrap_column_output(
-        stitched,
-        template,
-        vdim=vdim,
-        drop_vertical_dim=drop_vertical_dim,
-        keep_attrs=keep_attrs,
-        extra_attrs=extra_attrs,
-        history_op=history_op,
-        resolved_constants=resolved_constants,
+    return wrap_pint_output(
+        _wrap_column_output(
+            stitched,
+            template,
+            vdim=vdim,
+            drop_vertical_dim=drop_vertical_dim,
+            keep_attrs=keep_attrs,
+            extra_attrs=extra_attrs,
+            history_op=history_op,
+            resolved_constants=resolved_constants,
+        ),
+        pint_ctx,
+        eff_output_units,
     )

@@ -625,18 +625,15 @@ def _normalize_surface_pressure(
             out.attrs["long_name"] = "surface pressure"
             out.attrs["units"] = "Pa"
         return out
-    units = getattr(ps, "attrs", {}).get("units")
-    scale = _pressure_unit_scale_to_pa(units)
-    if scale is not None and scale != 1.0:
-        out = ps * np.asarray(
-            scale, dtype=np.float64 if getattr(ps, "dtype", None) != np.float32 else np.float32
-        )
-        out.name = getattr(ps, "name", None)
-        if update_attrs:
-            out.attrs = dict(ps.attrs)
-            out.attrs["units"] = "Pa"
-        return out
-    return ps
+    from .._units import convert_to_si
+
+    out, _ = convert_to_si(
+        ps,
+        "pressure",
+        name=str(getattr(ps, "name", None) or "surface_pressure"),
+        update_attrs=update_attrs,
+    )
+    return out
 
 
 def _find_prognostic_var(

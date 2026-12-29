@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
+from .._units import convert_to_si, is_pint_dataarray, merge_pint_context
 from .._vertical._stream_dispatch import (
     detect_vertical_dim,
     resolve_leading_slab_chunks,
@@ -197,7 +198,11 @@ def _format_pbl_history(
 def _apply_field_attrs(out: Any, field_name: str, *, keep_attrs: bool) -> Any:
     if is_dataarray(out):
         if keep_attrs and field_name in _PBL_FIELD_ATTRS:
-            out.attrs.update(_PBL_FIELD_ATTRS[field_name])
+            attrs = _PBL_FIELD_ATTRS[field_name]
+            if is_pint_dataarray(out):
+                out.attrs.update({k: v for k, v in attrs.items() if k != "units"})
+            else:
+                out.attrs.update(attrs)
         if out.name != field_name:
             out = out.rename(field_name)
     return out
@@ -275,9 +280,30 @@ def _run_pbl_column_streamed(
     num_threads: int | None,
     keep_attrs: bool,
     budget: ResourceBudget | None,
+    input_units: Mapping[str, str | None] | None = None,
+    output_fields: Sequence[str] | None = None,
 ) -> Any:
     if is_dataset(primary):
         raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
+
+    pint_ctx = None
+    if input_units is not None:
+        ctxs = []
+        primary, _pc = convert_to_si(primary, input_units.get("primary"), name="primary")
+        ctxs.append(_pc)
+        conv_3d: list[tuple[str, Any]] = []
+        for name, item in extra_3d:
+            item, _pc = convert_to_si(item, input_units.get(name), name=name)
+            ctxs.append(_pc)
+            conv_3d.append((name, item))
+        extra_3d = conv_3d
+        conv_2d: list[tuple[str, Any]] = []
+        for name, item in extra_2d:
+            item, _pc = convert_to_si(item, input_units.get(name), name=name)
+            ctxs.append(_pc)
+            conv_2d.append((name, item))
+        extra_2d = conv_2d
+        pint_ctx = merge_pint_context(*ctxs)
 
     primary, is_da, primary_shape = _coerce_eager_primary_shape(primary)
     aligned_3d = [_align_3d_input(primary, item, primary_shape, name) for name, item in extra_3d]
@@ -371,6 +397,16 @@ def _run_pbl_column_streamed(
         budget=budget,
         extra_arrays=aligned_3d,
         drop_vertical_dim=True,
+        pint_context=pint_ctx,
+        output_units=(
+            _PBL_FIELD_ATTRS[single_key]["units"]
+            if single_key is not None and single_key in _PBL_FIELD_ATTRS
+            else (
+                {k: _PBL_FIELD_ATTRS[k]["units"] for k in output_fields if k in _PBL_FIELD_ATTRS}
+                if output_fields is not None
+                else None
+            )
+        ),
     )
     if isinstance(res, dict):
         return _apply_dict_attrs(res, keep_attrs=keep_attrs)
@@ -410,6 +446,7 @@ def _run_3d_column_op(
     keep_attrs: bool,
     budget: ResourceBudget | None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    input_units: Mapping[str, str | None] | None = None,
 ) -> Any:
     full_items: list[tuple[str, Any, str]] = [
         ("primary", primary, "float"),
@@ -462,6 +499,7 @@ def _run_3d_column_op(
         policy=policy,
         min_nlev=1,
         resolve_chunks_fn=resolve_leading_slab_chunks,
+        input_units=input_units,
     )
     if single_output_name is not None:
         return res[single_output_name]
@@ -537,6 +575,16 @@ def diagnose_pbl_height(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        input_units={
+            "primary": "wind_speed",
+            "v": "wind_speed",
+            "t": "temperature",
+            "q": "specific_humidity",
+            "geom": "geopotential",
+            "khfl": "kinematic_heat_flux",
+            "kqfl": "kinematic_moisture_flux",
+        },
+        output_fields=("blh", "w_star") if has_flux else None,
     )
 
 
@@ -602,6 +650,18 @@ def diagnose_eis(
         output_names=_EIS_FIELDS,
         n_outputs=len(_EIS_FIELDS),
         output_dtypes=(None, None, None, None, np.dtype(np.bool_)),
+        input_units=(
+            "temperature",
+            "specific_humidity",
+            "pressure",
+            "temperature",
+            "pressure",
+            "geopotential",
+            "pressure",
+            "height",
+        ),
+        input_names=("t_sfc", "q_sfc", "p_sfc", "t_upper", "p_upper", "geom_upper", "p_mid", "lcl"),
+        output_units=tuple(_PBL_FIELD_ATTRS[k]["units"] for k in _EIS_FIELDS),
     )
     return _apply_dict_attrs(dict(zip(_EIS_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
@@ -661,6 +721,14 @@ def diagnose_inversion_strength(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        input_units={
+            "primary": "temperature",
+            "q": "specific_humidity",
+            "p": "pressure",
+            "geom": "geopotential",
+            "lcl": "height",
+        },
+        output_fields=_INVERSION_FIELDS,
     )
 
 
@@ -701,6 +769,15 @@ def diagnose_convective_velocity_scale(
         budget=budget,
         output_names=_CONV_VEL_FIELDS,
         n_outputs=2,
+        input_units=(
+            "kinematic_heat_flux",
+            "kinematic_moisture_flux",
+            "temperature",
+            "specific_humidity",
+            "height",
+        ),
+        input_names=("khfl", "kqfl", "t_bot", "q_bot", "blh"),
+        output_units=tuple(_PBL_FIELD_ATTRS[k]["units"] for k in _CONV_VEL_FIELDS),
     )
     return _apply_dict_attrs(
         dict(zip(_CONV_VEL_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs
@@ -783,6 +860,13 @@ def diagnose_layer_richardson(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        input_units={
+            "primary": "wind_speed",
+            "v": "wind_speed",
+            "t": "temperature",
+            "q": "specific_humidity",
+            "geom": "geopotential",
+        },
     )
     if not all_flux:
         return pri
@@ -985,6 +1069,16 @@ def diagnose_turbulence_edr(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        input_units={
+            "primary": "wind_speed",
+            "v": "wind_speed",
+            "tend_udif": "wind_tendency",
+            "tend_vdif": "wind_tendency",
+            "tenogw_u": "wind_tendency",
+            "tenogw_v": "wind_tendency",
+            "tend_t": "temperature_tendency",
+            "paph": "pressure",
+        },
     )
 
 
@@ -1077,6 +1171,21 @@ def diagnose_cat_ellrod(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        input_units={
+            "primary": "wind_speed",
+            "v": "wind_speed",
+            "t": "temperature",
+            "p": "pressure",
+            "geom": "geopotential",
+            "dudx": "frequency",
+            "dvdx": "frequency",
+            "vor": "frequency",
+            "div": "frequency",
+            "ri": "dimensionless",
+            "dtdx": "temperature_gradient",
+            "dtdy": "temperature_gradient",
+            "uv_low": "wind_speed",
+        },
     )
 
 
@@ -1135,6 +1244,13 @@ def diagnose_refractivity_ducting(
             num_threads=num_threads,
             keep_attrs=keep_attrs,
             budget=budget,
+            input_units={
+                "primary": "temperature",
+                "q": "specific_humidity",
+                "p": "pressure",
+                "geom": "geopotential",
+            },
+            output_fields=_DUCTING_2D_FIELDS,
         )
 
     if auto_stream is True:
@@ -1169,6 +1285,12 @@ def diagnose_refractivity_ducting(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        input_units={
+            "primary": "temperature",
+            "q": "specific_humidity",
+            "p": "pressure",
+            "geom": "geopotential",
+        },
     )
 
 
@@ -1243,6 +1365,12 @@ def diagnose_tofd(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
+        input_units={
+            "primary": "wind_speed",
+            "v": "wind_speed",
+            "geom": "geopotential",
+            "sigflt": "height",
+        },
     )
 
 

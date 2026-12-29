@@ -284,6 +284,12 @@ def diagnose_height_wind(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "geopotential": "geopotential",
+            "height_m": "height",
+        },
     )
 
 
@@ -361,6 +367,14 @@ def diagnose_blending_wind(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "geopotential": "geopotential",
+            "blending_height": "height",
+            "u_curr": "wind_speed",
+            "v_curr": "wind_speed",
+        },
     )
     return result["fblend"]
 
@@ -434,6 +448,15 @@ def diagnose_cloud_supersatcheck(
         budget=resolved_budget,
         output_names=_SUPERSATCHECK_FIELDS,
         n_outputs=len(_SUPERSATCHECK_FIELDS),
+        input_units=("temperature", "specific_humidity", "dimensionless", "pressure", "pressure"),
+        input_names=(
+            "temperature",
+            "specific_humidity",
+            "cloud_frac",
+            "pressure",
+            "surface_pressure",
+        ),
+        output_units=tuple(_FIELD_ATTRS[n]["units"] for n in _SUPERSATCHECK_FIELDS),
     )
     if is_dataarray(outputs[0]):
         xr_mod = import_xarray()
@@ -558,6 +581,17 @@ def diagnose_supsat(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "temperature": "temperature",
+            "specific_humidity": "specific_humidity",
+            "cloud_frac": "dimensionless",
+            "pressure": "pressure",
+            "half_pressure": "pressure",
+            "pcen_t": "temperature",
+            "pcen_q": "specific_humidity",
+            "pcen_a": "dimensionless",
+            "pten_t": "temperature_tendency",
+        },
     )
 
 
@@ -697,4 +731,18 @@ def diagnose_cloud_satadj(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "pressure": "pressure",
+            "half_pressure": "pressure",
+            "temperature": "temperature",
+            "specific_humidity": "specific_humidity",
+            "cloud_frac": "dimensionless",
+            "q_liq": "mixing_ratio",
+            "q_ice": "mixing_ratio",
+            "cml_t": "temperature_tendency",
+            "hrsw": "temperature_tendency",
+            "hrlw": "temperature_tendency",
+            "vdf_t": "temperature_tendency",
+            "vervel": "vertical_velocity_pressure",
+        },
     )

@@ -15,13 +15,13 @@ from .._physics._column_batch import (
     _dtype_from_kind,
     _extract_eager_column_sfc,
     _extract_sfc_flat,
-    _plan_eager_leading_slabs,
     _raw_chunk_sizes,
     run_multi_field_column_op,
 )
 from .._physics._dispatch import (
     _extract_eager_array,
     _has_lazy_storage,
+    _plan_eager_leading_slabs,
     _resolve_work_dtype,
     _stitch_target_into,
     _to_lazy_block_array,

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import ResourceBudget, resource_budget
+from .._units import convert_to_si
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from ..native import load_native_fn
 from ._column_batch import run_multi_field_column_op
@@ -127,6 +128,7 @@ def diagnose_low_level_edr(
     if primary is None:
         raise ValueError("diagnose_low_level_edr requires at least one of wind_speed, edr, or tke")
 
+    height_levels, _ = convert_to_si(height_levels, "height", name="height_levels")
     h_arr = np.ascontiguousarray(_extract_eager_array(height_levels), dtype=np.float64)
     if h_arr.ndim != 1 or h_arr.size < 1:
         raise ValueError(f"height_levels must be a non-empty 1D array, got shape {h_arr.shape!r}")
@@ -172,6 +174,7 @@ def diagnose_low_level_edr(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={"wind_speed": "wind_speed", "tke": "specific_energy"},
     )
     return result["edrdc"]
 
@@ -308,4 +311,22 @@ def diagnose_eddy_diffusivity(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=3,
+        input_units={
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "t": "temperature",
+            "q": "specific_humidity",
+            "p_full": "pressure",
+            "geom_full": "geopotential",
+            "cptgz": "specific_energy",
+            "phr_lw": "temperature_tendency",
+            "phr_sw": "temperature_tendency",
+            "p_half": "pressure",
+            "geom_half": "geopotential",
+            "z0m": "height",
+            "khfl": "kinematic_heat_flux",
+            "kqfl": "kinematic_moisture_flux",
+            "khvfl": "kinematic_heat_flux",
+            "zinv": "height",
+        },
     )

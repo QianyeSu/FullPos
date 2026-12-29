@@ -15,6 +15,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._mask_validation import coerce_bool_mask
 from .._resource_budget import _validate_chunk_size_arg
 from .._types import GridLike
 from .._xarray_compat import (
@@ -689,14 +690,14 @@ def _extract_target_mask_array(
             raise ValueError(
                 f"target_mask dims {tm_dims} must match target horizontal dims {expected_desc}"
             )
-        mask = np.ascontiguousarray(aligned_da.values, dtype=bool)
+        mask = coerce_bool_mask(aligned_da.values, name="target_mask")
         if mask.shape != target_shape:
             raise ValueError(
                 f"target_mask must have target horizontal shape {target_shape}, got {mask.shape}"
             )
         return mask
 
-    mask = np.ascontiguousarray(target_mask, dtype=bool)
+    mask = coerce_bool_mask(target_mask, name="target_mask")
     if mask.shape != target_shape and not (
         allow_flat_1d and mask.shape == (int(math.prod(target_shape)),)
     ):
@@ -1386,9 +1387,9 @@ def _horizontal_interpolate_data_array(
             ):
                 static_mask = None
             else:
-                static_mask = np.ascontiguousarray(
+                static_mask = coerce_bool_mask(
                     prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask,
-                    dtype=bool,
+                    name="source_mask",
                 ).reshape((n_src_pts,))
         else:
             static_mask = None
@@ -1418,9 +1419,9 @@ def _horizontal_interpolate_data_array(
             if prepared_mask is None:
                 box_mask = None
             elif not sub_lead:
-                box_mask = np.asarray(
+                box_mask = coerce_bool_mask(
                     prepared_mask.values if is_dataarray(prepared_mask) else prepared_mask,
-                    dtype=bool,
+                    name="source_mask",
                 ).reshape((-1,))
             else:
                 eff_slice = (
@@ -1728,7 +1729,7 @@ def _prepare_source_mask(
 ) -> np.ndarray | None:
     if source_mask is None:
         return None
-    mask = np.asarray(source_mask, dtype=bool)
+    mask = coerce_bool_mask(source_mask, name="source_mask")
     if mask.shape == source_shape:
         return mask.reshape((int(np.prod(source_shape)),))
     if mask.shape == values_shape:
@@ -1764,7 +1765,7 @@ def _prepare_da_source_mask(
                 grid=source.get("source_grid"),
                 keep_lazy=False,
             )
-            return np.asarray(aligned_raw, dtype=bool)
+            return coerce_bool_mask(aligned_raw, name="source_mask")
         n_src_pts = int(np.prod(source_shape))
         if (
             leading_dims
@@ -1776,7 +1777,9 @@ def _prepare_da_source_mask(
             lead_sub = tuple(str(d) for d in source_mask.dims[:-1])
             eff_lead = tuple(d for d in leading_dims if d in lead_sub)
             flat_dim = source_mask.dims[-1]
-            m_flat = np.asarray(source_mask.transpose(*eff_lead, flat_dim).values, dtype=bool)
+            m_flat = coerce_bool_mask(
+                source_mask.transpose(*eff_lead, flat_dim).values, name="source_mask"
+            )
             idx = tuple(slice(None) if d in lead_sub else None for d in leading_dims)
             full = np.broadcast_to(m_flat[idx + (slice(None),)], leading_shape + (n_src_pts,))
             return np.ascontiguousarray(full.reshape(full_shape))
@@ -1789,7 +1792,7 @@ def _prepare_da_source_mask(
             grid=source.get("source_grid"),
             keep_lazy=False,
         )
-        arr_aligned = np.asarray(aligned_raw, dtype=bool)
+        arr_aligned = coerce_bool_mask(aligned_raw, name="source_mask")
         valid_shapes = {source_shape, (int(np.prod(source_shape)),)}
         if leading_shape:
             valid_shapes.add(full_shape)
@@ -1799,7 +1802,7 @@ def _prepare_da_source_mask(
         raise ValueError(
             f"source_mask contains unsupported dimensions: {sorted(str(d) for d in extra)}"
         )
-    mask = np.asarray(source_mask, dtype=bool)
+    mask = coerce_bool_mask(source_mask, name="source_mask")
     if mask.shape in {source_shape, (int(np.prod(source_shape)),)}:
         return mask
     if (
@@ -1831,12 +1834,12 @@ def _mask_for_labeled_block_native(
     if is_dataarray(prepared_mask):
         if prepared_mask.ndim == len(leading_slice) + len(horiz_shape):
             mask = prepared_mask.values[leading_slice + tuple(slice(None) for _ in horiz_shape)]
-            return np.asarray(mask, dtype=bool).reshape(flat_shape)
+            return coerce_bool_mask(mask, name="source_mask").reshape(flat_shape)
         if prepared_mask.ndim == len(leading_slice) + 1 and prepared_mask.shape[-1] == n_src_pts:
             mask = prepared_mask.values[leading_slice + (slice(None),)]
-            return np.asarray(mask, dtype=bool).reshape(flat_shape)
-        return np.asarray(prepared_mask.values, dtype=bool).reshape(horiz_shape)
-    mask_arr = np.asarray(prepared_mask, dtype=bool)
+            return coerce_bool_mask(mask, name="source_mask").reshape(flat_shape)
+        return coerce_bool_mask(prepared_mask.values, name="source_mask").reshape(horiz_shape)
+    mask_arr = coerce_bool_mask(prepared_mask, name="source_mask")
     if mask_arr.shape == horiz_shape:
         return mask_arr
     if mask_arr.shape == (n_src_pts,):

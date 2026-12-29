@@ -315,6 +315,27 @@ def diagnose_upper_level_edr(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "tend_udif": "wind_tendency",
+            "tend_vdif": "wind_tendency",
+            "tenogw_u": "wind_tendency",
+            "tenogw_v": "wind_tendency",
+            "t": "temperature",
+            "p": "pressure",
+            "geom": "geopotential",
+            "dudx": "frequency",
+            "dvdx": "frequency",
+            "vor": "frequency",
+            "div": "frequency",
+            "ri": "dimensionless",
+            "dtdx": "temperature_gradient",
+            "dtdy": "temperature_gradient",
+            "uv_low": "wind_speed",
+            "tend_t": "temperature_tendency",
+            "paph": "pressure",
+        },
     )
 
 
@@ -429,4 +450,9 @@ def diagnose_multilayer_edr(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "pressure": "pressure",
+            "tke": "specific_energy",
+            "wnd": "wind_speed",
+        },
     )

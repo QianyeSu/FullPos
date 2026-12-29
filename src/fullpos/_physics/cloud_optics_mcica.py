@@ -14,6 +14,7 @@ from .._resource_budget import (
     resource_budget,
     scoped_threads,
 )
+from .._units import convert_to_si, merge_pint_context, wrap_pint_output
 from .._vertical._stream_dispatch import resolve_leading_slab_chunks
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
@@ -301,6 +302,16 @@ def diagnose_hydrometeor_visibility(
         budget=resolved_budget,
         extra_attrs=_FIELD_ATTRS["visibility"],
         output_names=("visibility",),
+        input_units=(
+            "density",
+            "mixing_ratio",
+            "mixing_ratio",
+            "mixing_ratio",
+            "mixing_ratio",
+            None,
+        ),
+        input_names=("rho", "qr", "qi", "qs", "qg", "beta_cloud_km"),
+        output_units=("m",),
     )
 
 
@@ -448,6 +459,14 @@ def diagnose_ac_cloud_model(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "pdelp": "pressure",
+            "pneb": "dimensionless",
+            "pqi": "mixing_ratio",
+            "pql": "mixing_ratio",
+            "paprsf": "pressure",
+            "pt": "temperature",
+        },
     )
 
 
@@ -526,6 +545,14 @@ def diagnose_ac_cloud_model2(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "pdelp": "pressure",
+            "pneb": "dimensionless",
+            "pqi": "mixing_ratio",
+            "pql": "mixing_ratio",
+            "paprsf": "pressure",
+            "pt": "temperature",
+        },
     )
 
 
@@ -622,7 +649,22 @@ def _run_mcica_op(
     native_name: str,
     use_thermo: bool,
     sub_attrs: Mapping[str, dict[str, str]],
+    input_units: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
+    pint_ctx = None
+    if input_units is not None:
+        ctxs = []
+        conv_full: list[tuple[str, Any]] = []
+        prim_id = id(primary)
+        for name, val in full_items:
+            cval, _pc = convert_to_si(val, input_units.get(name), name=name)
+            ctxs.append(_pc)
+            conv_full.append((name, cval))
+            if id(val) == prim_id:
+                primary = cval
+        full_items = conv_full
+        pint_ctx = merge_pint_context(*ctxs)
+
     n_sub = _normalize_nonneg_int(nx_loc, "nx_loc")
     resolved_mc = coerce_mcica_constants(mcica_constants)
     resolved_tc = coerce_constants(thermo_constants) if use_thermo else None
@@ -808,9 +850,18 @@ def _run_mcica_op(
         )
 
     if not is_da:
+        if pint_ctx is not None:
+            return {
+                k: wrap_pint_output(
+                    v,
+                    pint_ctx,
+                    _FIELD_ATTRS[k]["units"] if k in _FIELD_ATTRS else sub_attrs[k]["units"],
+                )
+                for k, v in stitched.items()
+            }
         return stitched
     assert vdim is not None
-    return _wrap_mcica_outputs(
+    wrapped = _wrap_mcica_outputs(
         primary,
         stitched,
         vdim=vdim,
@@ -821,6 +872,16 @@ def _run_mcica_op(
         history_op=hist_op,
         resolved_constants=resolved_tc,
     )
+    if pint_ctx is not None:
+        return {
+            k: wrap_pint_output(
+                v,
+                pint_ctx,
+                _FIELD_ATTRS[k]["units"] if k in _FIELD_ATTRS else sub_attrs[k]["units"],
+            )
+            for k, v in wrapped.items()
+        }
+    return wrapped
 
 
 def diagnose_mcica_clouds(
@@ -890,6 +951,16 @@ def diagnose_mcica_clouds(
         native_name="physics_diagnose_mcica_clouds",
         use_thermo=True,
         sub_attrs=_MCICA_CLD_ATTRS,
+        input_units={
+            "pnua": "dimensionless",
+            "pliqwcin": "mixing_ratio",
+            "picewcin": "mixing_ratio",
+            "psnowcin": "mixing_ratio",
+            "prlc_cf": "height",
+            "prlc_cw": "height",
+            "pt": "temperature",
+            "pap": "pressure",
+        },
     )
 
 
@@ -957,4 +1028,10 @@ def diagnose_mcica_generator(
         native_name="physics_diagnose_mcica_generator",
         use_thermo=False,
         sub_attrs=_MCICA_GEN_ATTRS,
+        input_units={
+            "pzf": "height",
+            "pavg_cf": "dimensionless",
+            "prlc_cf": "height",
+            "prlc_cw": "height",
+        },
     )

@@ -287,10 +287,13 @@ def _run_surface_dict_op(
     keep_attrs: bool = True,
     budget: Any = None,
     policy: Any = None,
+    input_units: Sequence[str | None] | None = None,
+    input_names: Sequence[str] | None = None,
 ) -> Any:
     resolved_constants = coerce_constants(constants)
     eff_history = _append_domain_history(history_op, "surface_constants", surface_constants)
     prim, prepared_extras = _prepare_pointwise_inputs(primary, extras)
+    out_units = tuple(_FIELD_ATTRS.get(n, {}).get("units") for n in field_names)
     outputs = run_pointwise_slabbed(
         prim,
         extra_inputs=prepared_extras,
@@ -305,6 +308,9 @@ def _run_surface_dict_op(
         policy=policy,
         output_names=field_names,
         n_outputs=len(field_names),
+        input_units=input_units,
+        input_names=input_names,
+        output_units=out_units,
     )
     if is_dataarray(outputs[0]):
         xr_mod = import_xarray()
@@ -401,6 +407,26 @@ def diagnose_monin_obukhov_from_fluxes(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
+        input_units=(
+            None,
+            None,
+            None,
+            None,
+            "temperature",
+            "specific_humidity",
+            "pressure",
+            "height",
+        ),
+        input_names=(
+            "sshf",
+            "slhf",
+            "ewss",
+            "nsss",
+            "temperature",
+            "specific_humidity",
+            "pressure",
+            "height_m",
+        ),
     )
 
 
@@ -494,6 +520,42 @@ def diagnose_monin_obukhov_from_profile(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
+        input_units=(
+            "wind_speed",
+            "wind_speed",
+            "temperature",
+            "specific_humidity",
+            "pressure",
+            "geopotential",
+            "specific_energy",
+            "specific_energy",
+            "specific_humidity",
+            "height",
+            "height",
+            "height",
+            None,
+            "wind_speed",
+            "wind_speed",
+            "dimensionless",
+        ),
+        input_names=(
+            "u",
+            "v",
+            "temperature",
+            "specific_humidity",
+            "pressure",
+            "geopotential",
+            "dry_static_energy",
+            "surface_dry_static_energy",
+            "surface_specific_humidity",
+            "z0m",
+            "z0h",
+            "z0q",
+            "buoyancy_flux",
+            "u_curr",
+            "v_curr",
+            "init_zdl",
+        ),
     )
 
 
@@ -542,6 +604,9 @@ def diagnose_sea_roughness(
         policy=policy,
         output_names=("z0m", "z0h", "z0q"),
         n_outputs=3,
+        input_units=("wind_speed",),
+        input_names=("u_star",),
+        output_units=("m", "m", "m"),
     )
     if keep_attrs:
         for name, out in zip(("z0m", "z0h", "z0q"), (z0m, z0h, z0q), strict=False):
@@ -638,6 +703,46 @@ def diagnose_screen_level(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
+        input_units=(
+            "wind_speed",
+            "wind_speed",
+            "specific_humidity",
+            "geopotential",
+            "specific_energy",
+            "specific_energy",
+            "pressure",
+            "height",
+            "dimensionless",
+            "height",
+            "height",
+            "height",
+            "dimensionless",
+            "specific_humidity",
+            "height",
+            None,
+            "wind_speed",
+            "wind_speed",
+        ),
+        input_names=(
+            "u",
+            "v",
+            "specific_humidity",
+            "geopotential",
+            "surface_dry_static_energy",
+            "dry_static_energy",
+            "pressure",
+            "z0m",
+            "zdl_wind",
+            "z0ms",
+            "z0h",
+            "z0q",
+            "zdl",
+            "surface_specific_humidity",
+            "pblend",
+            "fblend",
+            "u_curr",
+            "v_curr",
+        ),
     )
 
 
@@ -729,4 +834,32 @@ def diagnose_ocean_skin_temperature(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
+        input_units=(
+            "energy_flux",
+            "energy_flux",
+            "energy_flux",
+            "energy_flux",
+            "stress",
+            "stress",
+            "wind_speed",
+            "wind_speed",
+            "temperature",
+            "temperature",
+            "wind_speed",
+            "wind_speed",
+        ),
+        input_names=(
+            "ssr",
+            "slr",
+            "sshf",
+            "slhf",
+            "ewss",
+            "nsss",
+            "u",
+            "v",
+            "t_skin_prev",
+            "sst",
+            "u_stokes",
+            "v_stokes",
+        ),
     )

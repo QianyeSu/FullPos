@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
+from .._units import convert_to_si, merge_pint_context
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from .._xarray_compat import is_dataarray, is_dataset
 from ..native import load_native_fn
@@ -375,6 +376,7 @@ def _run_convection_column_op(
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
     min_nlev: int = 1,
+    input_units: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     return run_multi_field_column_op(
         primary,
@@ -398,6 +400,7 @@ def _run_convection_column_op(
         policy=policy,
         min_nlev=min_nlev,
         primary_is_half=False,
+        input_units=input_units,
     )
 
 
@@ -422,6 +425,7 @@ def _chunk_slice_2d(
 
 def compute_njkt_from_pressure(p_ref: Any) -> NjktLevels:
     """Compute OpenIFS 0-based convective pressure level thresholds ``NjktLevels`` from ``p_ref`` [Pa]."""
+    p_ref, _ = convert_to_si(p_ref, "pressure", name="p_ref")
     arr = np.asarray(_extract_eager_array(p_ref), dtype=np.float64)
     if arr.ndim != 1:
         raise ValueError(f"p_ref must be 1D, got shape {arr.shape!r}")
@@ -522,6 +526,12 @@ def diagnose_cape_cin(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=3,
+        input_units={
+            "p": "pressure",
+            "p_h": "pressure",
+            "t": "temperature",
+            "q": "specific_humidity",
+        },
     )
 
 
@@ -606,6 +616,16 @@ def diagnose_convective_env_init(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=1,
+        input_units={
+            "t_en": "temperature",
+            "q_en": "specific_humidity",
+            "q_sen": "specific_humidity",
+            "geom": "geopotential",
+            "geom_h": "geopotential",
+            "p_h": "pressure",
+            "u_en": "wind_speed",
+            "v_en": "wind_speed",
+        },
     )
 
 
@@ -713,6 +733,18 @@ def diagnose_convective_base(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=3,
+        input_units={
+            "t_enh": "temperature",
+            "q_enh": "specific_humidity",
+            "t_en": "temperature",
+            "q_en": "specific_humidity",
+            "q_sen": "specific_humidity",
+            "geom": "geopotential",
+            "geom_h": "geopotential",
+            "p_h": "pressure",
+            "q_hfl_sfc": "moisture_flux",
+            "ahfs_sfc": "energy_flux",
+        },
     )
 
 
@@ -830,6 +862,21 @@ def diagnose_edmf_pbl(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=3,
+        input_units={
+            "t": "temperature",
+            "q": "specific_humidity",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "geom_h": "geopotential",
+            "pblh": "height",
+            "khfl": "kinematic_heat_flux",
+            "kqfl": "kinematic_moisture_flux",
+            "slgsm1": "specific_energy",
+            "qe": "specific_humidity",
+        },
     )
 
 
@@ -965,6 +1012,24 @@ def diagnose_convective_ascent(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=4,
+        input_units={
+            "t_enh": "temperature",
+            "q_enh": "specific_humidity",
+            "t_en": "temperature",
+            "q_en": "specific_humidity",
+            "q_sen": "specific_humidity",
+            "litot": "mixing_ratio",
+            "geom": "geopotential",
+            "geom_h": "geopotential",
+            "p": "pressure",
+            "p_h": "pressure",
+            "vervel": "vertical_velocity_pressure",
+            "t_u": "temperature",
+            "q_u": "specific_humidity",
+            "l_u": "mixing_ratio",
+            "w_ubase": "wind_speed",
+            "mfub": "moisture_flux",
+        },
     )
 
 
@@ -1053,6 +1118,13 @@ def diagnose_convective_cloud_diag(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=1,
+        input_units={
+            "q_u": "specific_humidity",
+            "l_u": "mixing_ratio",
+            "mfu": "moisture_flux",
+            "rain": "moisture_flux",
+            "arprc_in": "moisture_flux",
+        },
     )
 
 
@@ -1086,6 +1158,20 @@ def _diagnose_lightning_streamed(
     keep_attrs: bool,
     budget: ResourceBudget | None,
 ) -> dict[str, Any]:
+    p, _pc_p = convert_to_si(p, "pressure", name="p")
+    p_half, _pc_ph = convert_to_si(p_half, "pressure", name="p_half")
+    geoh, _pc_gh = convert_to_si(geoh, "geopotential", name="geoh")
+    geof, _pc_gf = convert_to_si(geof, "geopotential", name="geof")
+    t, _pc_t = convert_to_si(t, "temperature", name="t")
+    plu, _pc_plu = convert_to_si(plu, "mixing_ratio", name="plu")
+    pmfu, _pc_pmfu = convert_to_si(pmfu, "moisture_flux", name="pmfu")
+    pfplcl, _pc_cl = convert_to_si(pfplcl, "moisture_flux", name="pfplcl")
+    pfplcn, _pc_cn = convert_to_si(pfplcn, "moisture_flux", name="pfplcn")
+    cape, _pc_cape = convert_to_si(cape, "specific_energy", name="cape")
+    pqpfroz, _pc_qpf = convert_to_si(pqpfroz, "mixing_ratio", name="pqpfroz")
+    pint_ctx = merge_pint_context(
+        _pc_p, _pc_ph, _pc_gh, _pc_gf, _pc_t, _pc_plu, _pc_pmfu, _pc_cl, _pc_cn, _pc_cape, _pc_qpf
+    )
     p, is_da, p_shape = _coerce_eager_primary_shape(p)
     vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
         p, p_shape, is_da=is_da, vertical_dim=vertical_dim, axis=axis
@@ -1331,6 +1417,21 @@ def _diagnose_lightning_streamed(
             if a is not None
         ],
         drop_vertical_dim=True,
+        pint_context=pint_ctx,
+        output_units={
+            k: _CONV_FIELD_ATTRS[k]["units"]
+            for k in (
+                "flash_total",
+                "flash_ctg",
+                "ctop_height_km",
+                "precip_max",
+                "cloud_ice_kg_m2",
+                "cold_depth_km",
+                "mean_updraft_w",
+                "charge_rate",
+                "ldlinox",
+            )
+        },
     )
     return _apply_conv_attrs(res, keep_attrs=keep_attrs)
 
@@ -1462,6 +1563,19 @@ def diagnose_lightning(
             keep_attrs=keep_attrs,
             budget=budget,
             min_nlev=1,
+            input_units={
+                "p": "pressure",
+                "p_half": "pressure",
+                "geoh": "geopotential",
+                "geof": "geopotential",
+                "t": "temperature",
+                "plu": "mixing_ratio",
+                "pmfu": "moisture_flux",
+                "pfplcl": "moisture_flux",
+                "pfplcn": "moisture_flux",
+                "pqpfroz": "mixing_ratio",
+                "cape": "specific_energy",
+            },
         )
 
     return _diagnose_lightning_streamed(
@@ -1567,6 +1681,13 @@ def diagnose_lightning_nox(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=1,
+        input_units={
+            "t": "temperature",
+            "geof": "geopotential",
+            "p_half": "pressure",
+            "geoh": "geopotential",
+            "lat_rad": "angle",
+        },
     )
 
 
@@ -1683,6 +1804,20 @@ def diagnose_lightning_and_nox(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=1,
+        input_units={
+            "p": "pressure",
+            "p_half": "pressure",
+            "geoh": "geopotential",
+            "geof": "geopotential",
+            "t": "temperature",
+            "plu": "mixing_ratio",
+            "pmfu": "moisture_flux",
+            "pfplcl": "moisture_flux",
+            "pfplcn": "moisture_flux",
+            "pqpfroz": "mixing_ratio",
+            "lat_rad": "angle",
+            "cape": "specific_energy",
+        },
     )
 
 
@@ -1784,6 +1919,19 @@ def diagnose_convective_lfs(
         budget=budget,
         policy=policy,
         min_nlev=4,
+        input_units={
+            "t_enh": "temperature",
+            "q_enh": "specific_humidity",
+            "t_en": "temperature",
+            "q_sen": "specific_humidity",
+            "geom": "geopotential",
+            "geom_h": "geopotential",
+            "p_h": "pressure",
+            "t_u": "temperature",
+            "q_u": "specific_humidity",
+            "mfub": "moisture_flux",
+            "prfl": "moisture_flux",
+        },
     )
 
 
@@ -1883,6 +2031,18 @@ def diagnose_convective_downdraft(
         budget=budget,
         policy=policy,
         min_nlev=3,
+        input_units={
+            "t_enh": "temperature",
+            "q_enh": "specific_humidity",
+            "geom": "geopotential",
+            "geom_h": "geopotential",
+            "p_h": "pressure",
+            "t_d": "temperature",
+            "q_d": "specific_humidity",
+            "mfu": "moisture_flux",
+            "mfd": "moisture_flux",
+            "prfl": "moisture_flux",
+        },
     )
 
 
@@ -2029,4 +2189,18 @@ def diagnose_simplified_updraft(
         budget=budget,
         policy=policy,
         min_nlev=3,
+        input_units={
+            "q_enh": "specific_humidity",
+            "geom": "geopotential",
+            "geom_h": "geopotential",
+            "p_h": "pressure",
+            "q_sen": "specific_humidity",
+            "s_enh": "specific_energy",
+            "t_u": "temperature",
+            "q_u": "specific_humidity",
+            "l_u": "mixing_ratio",
+            "s_uh": "specific_energy",
+            "l_glac_in": "mixing_ratio",
+            "q_prcv_in": "mixing_ratio",
+        },
     )

@@ -22,6 +22,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._mask_validation import coerce_bool_mask
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -2123,7 +2124,9 @@ def mass_weighted_conservative_interpolate(
                     a_idx += 1
                 blk_mask = mask_arg_d
                 if has_aux_mask_da:
-                    blk_mask = np.asarray(aux_blks[a_idx], dtype=bool).reshape((-1, n_src))
+                    blk_mask = coerce_bool_mask(aux_blks[a_idx], name="src_mask").reshape(
+                        (-1, n_src)
+                    )
                 q_b, _ = _run_mw_moved(
                     blk,
                     blk_lead,
@@ -2643,7 +2646,7 @@ def mass_weighted_conservative_interpolate(
                 a_idx += 1
             blk_mask = mask_arg_d
             if has_aux_mask:
-                blk_mask = np.asarray(aux_blks[a_idx], dtype=bool).reshape((-1, n_src))
+                blk_mask = coerce_bool_mask(aux_blks[a_idx], name="src_mask").reshape((-1, n_src))
             q_b, _ = _run_mw_moved(
                 blk,
                 blk_lead,

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
+from .._units import is_pint_dataarray, is_pint_quantity
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..native import load_native_fn
@@ -161,7 +162,11 @@ def _prepare_pointwise_inputs(
 ) -> tuple[Any, tuple[Any, ...]]:
     """Broadcast 0-D scalar inputs to the primary non-scalar array shape when eager."""
     all_items = [primary, *extras]
-    if any(is_dask_xarray(item) or is_dask_array(item) for item in all_items if item is not None):
+    if any(
+        is_dask_xarray(item) or is_dask_array(item) or is_pint_quantity(item)
+        for item in all_items
+        if item is not None
+    ):
         return primary, tuple(extras)
 
     target_shape: tuple[int, ...] | None = None
@@ -191,7 +196,10 @@ def _prepare_pointwise_inputs(
 
 def _set_da_attrs(obj: Any, attrs: dict[str, str]) -> None:
     if is_dataarray(obj):
-        obj.attrs.update(attrs)
+        if is_pint_dataarray(obj):
+            obj.attrs.update({k: v for k, v in attrs.items() if k != "units"})
+        else:
+            obj.attrs.update(attrs)
 
 
 def diagnose_satur(
@@ -237,6 +245,8 @@ def diagnose_satur(
             "long_name": "Saturation specific humidity",
         },
         output_names=("qsat",),
+        input_units=("pressure", "temperature"),
+        input_names=("pressure", "temperature"),
     )
 
 
@@ -282,6 +292,9 @@ def diagnose_cuadjtq(
         num_threads=num_threads,
         output_names=("t_adj", "q_adj"),
         n_outputs=2,
+        input_units=("pressure", "temperature", "specific_humidity"),
+        input_names=("pressure", "temperature", "specific_humidity"),
+        output_units=("K", "kg kg-1"),
     )
     _set_da_attrs(t_adj, {"units": "K", "long_name": "Adjusted temperature"})
     _set_da_attrs(q_adj, {"units": "kg kg-1", "long_name": "Adjusted specific humidity"})
@@ -327,6 +340,8 @@ def diagnose_wet_bulb_temperature(
             "long_name": "Wet-bulb temperature",
         },
         output_names=("tw",),
+        input_units=("pressure", "temperature", "specific_humidity"),
+        input_names=("pressure", "temperature", "specific_humidity"),
     )
 
 
@@ -366,6 +381,9 @@ def diagnose_lcl(
         num_threads=num_threads,
         output_names=("p_lcl", "t_lcl"),
         n_outputs=2,
+        input_units=("pressure", "temperature", "specific_humidity"),
+        input_names=("pressure", "temperature", "specific_humidity"),
+        output_units=("Pa", "K"),
     )
     _set_da_attrs(p_lcl, {"units": "Pa", "long_name": "Lifting condensation level pressure"})
     _set_da_attrs(t_lcl, {"units": "K", "long_name": "Lifting condensation level temperature"})
@@ -414,4 +432,6 @@ def clip_supersaturation(
             "long_name": "Supersaturation-clipped specific humidity",
         },
         output_names=("q_clipped",),
+        input_units=("pressure", "temperature", "specific_humidity"),
+        input_names=("pressure", "temperature", "specific_humidity"),
     )
