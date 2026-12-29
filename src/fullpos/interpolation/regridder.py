@@ -3381,6 +3381,13 @@ class Regridder:
         return np.asarray(sub.compute()) if _is_dask_array(sub) else sub
 
     @staticmethod
+    def _is_known_zero_size(shape: Sequence[Any], size: Any = None) -> bool:
+        has_unknown = any(
+            isinstance(sz, (float, np.floating)) and math.isnan(sz) for sz in shape
+        ) or (isinstance(size, (float, np.floating)) and math.isnan(size))
+        return not has_unknown and (size == 0 or any(sz == 0 for sz in shape))
+
+    @staticmethod
     def _materialize_slab_slices(
         moved_list: Sequence[Any], leading_shape: tuple[int, ...], k_start: int, k_stop: int
     ) -> list[Any]:
@@ -3391,7 +3398,7 @@ class Regridder:
         dask_subs: list[Any] = []
         for idx, sub in enumerate(subs):
             if _is_dask_array(sub):
-                if getattr(sub, "size", 1) == 0 or any(int(sz) == 0 for sz in sub.shape):
+                if Regridder._is_known_zero_size(sub.shape, getattr(sub, "size", 1)):
                     subs[idx] = np.empty(sub.shape, dtype=sub.dtype)
                 else:
                     dask_indices.append(idx)

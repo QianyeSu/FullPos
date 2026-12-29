@@ -611,3 +611,38 @@ def test_iter_regrid_fields_slabs_batches_shared_dask_graph(src_grid: str) -> No
     assert materialized[0].shape == (0, *rg.source_shape)
     assert isinstance(materialized[1], np.ndarray)
 
+
+def test_materialize_slab_slices_handles_unknown_dask_chunks() -> None:
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+
+    base_np = np.arange(12, dtype=np.float64).reshape(3, 4)
+    calls = [0]
+
+    @dask.delayed
+    def _load_source() -> np.ndarray:
+        calls[0] += 1
+        return base_np
+
+    src = da.from_delayed(_load_source(), shape=base_np.shape, dtype=base_np.dtype)
+    masked_a = src[src[:, 0] >= 4.0]
+    masked_b = (src * 2.0)[src[:, 0] >= 4.0]
+    zero_unknown = da.from_delayed(
+        dask.delayed(lambda: np.empty((0, 4), dtype=np.float64))(),
+        shape=(0, float("nan")),
+        dtype=np.float64,
+    )
+
+    assert np.isnan(masked_a.shape[0])
+    assert np.isnan(zero_unknown.shape[1])
+
+    out_a, out_b, out_zero = Regridder._materialize_slab_slices(
+        [masked_a, masked_b, zero_unknown], (), 0, 0
+    )
+    assert calls[0] == 1
+    np.testing.assert_allclose(out_a, base_np[base_np[:, 0] >= 4.0], rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(out_b, (base_np * 2.0)[base_np[:, 0] >= 4.0], rtol=0.0, atol=0.0)
+    assert out_zero.shape == (0, 4)
+    assert out_zero.dtype == np.float64
+
+

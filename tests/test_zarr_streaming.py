@@ -1020,3 +1020,69 @@ def test_write_zarr_region_chunk_batches_dask_variables(
     np.testing.assert_allclose(reopened["c"].values, base_np - 3.0, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(reopened["d"].values, d_np, rtol=1e-12, atol=1e-12)
 
+
+def test_materialize_dataarray_values_handles_unknown_dask_chunks(tmp_path: Path) -> None:
+    dask = pytest.importorskip("dask")
+    da = pytest.importorskip("dask.array")
+    zarr = pytest.importorskip("zarr")
+    import fullpos.interpolation.zarr_io as zarr_io
+
+    base_np = np.arange(12, dtype=np.float64).reshape(3, 4)
+    calls = [0]
+
+    @dask.delayed
+    def _load_source() -> np.ndarray:
+        calls[0] += 1
+        return base_np
+
+    src = da.from_delayed(_load_source(), shape=base_np.shape, dtype=base_np.dtype)
+    masked_a = xr.DataArray(src[src[:, 0] >= 4.0], dims=("row", "x"))
+    masked_b = xr.DataArray((src + 10.0)[src[:, 0] >= 4.0], dims=("row", "x"))
+    zero_unknown = xr.DataArray(
+        da.from_delayed(
+            dask.delayed(lambda: np.empty((0, 4), dtype=np.float64))(),
+            shape=(0, float("nan")),
+            dtype=np.float64,
+        ),
+        dims=("empty_row", "x"),
+    )
+
+    assert np.isnan(masked_a.shape[0])
+    assert np.isnan(zero_unknown.shape[1])
+
+    out_a, out_b, out_zero = zarr_io._materialize_dataarray_values(
+        [masked_a, masked_b, zero_unknown]
+    )
+    assert calls[0] == 1
+    expected_a = base_np[base_np[:, 0] >= 4.0]
+    expected_b = (base_np + 10.0)[base_np[:, 0] >= 4.0]
+    np.testing.assert_allclose(out_a, expected_a, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(out_b, expected_b, rtol=0.0, atol=0.0)
+    assert out_zero.shape == (0, 4)
+    assert out_zero.dtype == np.float64
+
+    # _write_zarr_region_chunk must also guard unknown chunk sizes without crashing.
+    store_path = tmp_path / "unknown_chunk_region.zarr"
+    xr.Dataset(
+        {"a": (("row", "x"), np.zeros((2, 4), dtype=np.float64))},
+        coords={"row": np.arange(2), "x": np.arange(4)},
+    ).to_zarr(store_path, mode="w")
+    calls[0] = 0
+    target_info = {
+        "store": store_path,
+        "group": None,
+        "consolidated": None,
+        "write_group": zarr.open_group(store_path, mode="r+"),
+        "encoding": None,
+    }
+    zarr_io._write_zarr_region_chunk(
+        xr.Dataset({"a": masked_a}),
+        {"row": slice(0, 2)},
+        target_info,
+    )
+    assert calls[0] == 1
+    np.testing.assert_allclose(
+        xr.open_zarr(store_path)["a"].values, expected_a, rtol=0.0, atol=0.0
+    )
+
+

@@ -2900,6 +2900,14 @@ def _zarr_write_payload(
     payload.to_zarr(dst_info["store"], **write_kw)
 
 
+def _is_known_zero_size(shape: Sequence[Any], size: Any = None) -> bool:
+    """Return ``True`` only when all dimensions are known and the array has zero elements."""
+    has_unknown = any(
+        isinstance(sz, (float, np.floating)) and math.isnan(sz) for sz in shape
+    ) or (isinstance(size, (float, np.floating)) and math.isnan(size))
+    return not has_unknown and (size == 0 or any(sz == 0 for sz in shape))
+
+
 def _materialize_dataarray_values(data_arrays: Sequence[xr.DataArray]) -> list[np.ndarray]:
     """Materialize a sequence of DataArrays, batching Dask-backed arrays in one ``dask.compute`` call."""
     results: list[np.ndarray | None] = [None] * len(data_arrays)
@@ -2908,7 +2916,7 @@ def _materialize_dataarray_values(data_arrays: Sequence[xr.DataArray]) -> list[n
     for idx, da in enumerate(data_arrays):
         raw = da.data
         if is_dask_array(raw):
-            if da.size == 0 or any(int(sz) == 0 for sz in da.shape):
+            if _is_known_zero_size(da.shape, da.size):
                 results[idx] = np.empty(da.shape, dtype=da.dtype)
             else:
                 dask_indices.append(idx)
@@ -2936,7 +2944,7 @@ def _write_zarr_region_chunk(
 
     for name, da in chunk_ds.data_vars.items():
         name_s = str(name)
-        if da.size == 0 or any(int(sz) == 0 for sz in da.shape):
+        if _is_known_zero_size(da.shape, da.size):
             continue
         if not any(d in region_dict for d in da.dims):
             continue
