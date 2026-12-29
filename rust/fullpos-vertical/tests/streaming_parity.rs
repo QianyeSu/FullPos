@@ -4990,3 +4990,271 @@ fn test_streaming_wind_gust_exact_850_hit_nan_above_and_edge_cases() {
         );
     }
 }
+
+#[test]
+fn test_streaming_gap_state_allocation_gated_on_skipna_and_parity() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let n_outer = 2usize;
+    let n_inner = 7usize;
+    let ncol = n_outer * n_inner;
+    let (ps, phis, t, q, u, v) = synthetic_profiles(n_outer, nlev, n_inner, &ak, &bk);
+    let tc = ThermodynamicConstants::default();
+
+    // 1. StreamingBudgetAccumulator gates HydroGapState (56 B/col) strictly on skipna == true.
+    let cfg_no_skip = BudgetConfig {
+        skipna: false,
+        input_itemsize: 8,
+        ..BudgetConfig::default()
+    };
+    let cfg_skip = BudgetConfig {
+        skipna: true,
+        input_itemsize: 8,
+        ..BudgetConfig::default()
+    };
+    let hyb_no_skip =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&phis), tc, cfg_no_skip)
+            .unwrap();
+    let hyb_skip =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&phis), tc, cfg_skip).unwrap();
+    let delta_hyb = hyb_skip.estimate_memory_bytes(4).unwrap().state_bytes
+        - hyb_no_skip.estimate_memory_bytes(4).unwrap().state_bytes;
+    assert_eq!(delta_hyb, (ncol as u64) * 56);
+
+    let pres_no_skip =
+        StreamingBudgetAccumulator::new_pressure(ncol, nlev, false, Some(&phis), tc, cfg_no_skip)
+            .unwrap();
+    let pres_skip =
+        StreamingBudgetAccumulator::new_pressure(ncol, nlev, false, Some(&phis), tc, cfg_skip)
+            .unwrap();
+    let delta_pres = pres_skip.estimate_memory_bytes(4).unwrap().state_bytes
+        - pres_no_skip.estimate_memory_bytes(4).unwrap().state_bytes;
+    assert_eq!(delta_pres, (ncol as u64) * 56);
+
+    // 2. StreamingColumnIntegralAccumulator::ColumnEnergy also gates HydroGapState on skipna == true.
+    let ci_no_skip = StreamingColumnIntegralAccumulator::new_hybrid(
+        StreamingColumnIntegralMode::ColumnEnergy {
+            has_q: true,
+            has_ke: true,
+            skipna: false,
+        },
+        &ak,
+        &bk,
+        &ps,
+        Some(&phis),
+        BoundSpec::None,
+        BoundSpec::None,
+        tc,
+        8,
+    )
+    .unwrap();
+    let ci_skip = StreamingColumnIntegralAccumulator::new_hybrid(
+        StreamingColumnIntegralMode::ColumnEnergy {
+            has_q: true,
+            has_ke: true,
+            skipna: true,
+        },
+        &ak,
+        &bk,
+        &ps,
+        Some(&phis),
+        BoundSpec::None,
+        BoundSpec::None,
+        tc,
+        8,
+    )
+    .unwrap();
+    let delta_ci = ci_skip.estimate_memory_bytes(4).unwrap().state_bytes
+        - ci_no_skip.estimate_memory_bytes(4).unwrap().state_bytes;
+    assert_eq!(delta_ci, (ncol as u64) * 56);
+
+    // 3. Strided (n_outer > 1, n_inner > 1) finite-data parity across skipna=false vs skipna=true,
+    // reset() reuse, and chunk merging.
+    let mut b_false =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&phis), tc, cfg_no_skip)
+            .unwrap();
+    let mut b_true =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&phis), tc, cfg_skip).unwrap();
+    for &(ks, ke) in &chunk_ranges_bottom_up(nlev, 5) {
+        let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+        let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+        let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+        let tc_s = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+        b_false
+            .update_hybrid_chunk::<f64, f64>(ks, ke, &uc, &vc, &qc, &tc_s, None, n_outer, n_inner)
+            .unwrap();
+        b_true
+            .update_hybrid_chunk::<f64, f64>(ks, ke, &uc, &vc, &qc, &tc_s, None, n_outer, n_inner)
+            .unwrap();
+    }
+    let m_false = b_false.finalize().unwrap();
+    let m_true = b_true.finalize().unwrap();
+    assert_close_slice(
+        &m_false.m_h,
+        &m_true.m_h,
+        1e-13,
+        1e-13,
+        "budget strided m_h",
+    );
+    assert_close_slice(
+        &m_false.m_h_storage,
+        &m_true.m_h_storage,
+        1e-13,
+        1e-13,
+        "budget strided m_h_storage",
+    );
+    assert_close_slice(
+        &m_false.f_h_u,
+        &m_true.f_h_u,
+        1e-13,
+        1e-13,
+        "budget strided f_h_u",
+    );
+
+    // Reset + re-run must keep state_bytes unchanged and reproduce identical moments.
+    b_false.reset();
+    b_true.reset();
+    assert_eq!(
+        b_true.estimate_memory_bytes(4).unwrap().state_bytes
+            - b_false.estimate_memory_bytes(4).unwrap().state_bytes,
+        (ncol as u64) * 56
+    );
+    b_false
+        .update_hybrid_chunk::<f64, f64>(0, nlev, &u, &v, &q, &t, None, n_outer, n_inner)
+        .unwrap();
+    let m_reset = b_false.finalize().unwrap();
+    assert_close_slice(&m_reset.m_h, &m_false.m_h, 1e-13, 1e-13, "budget reset m_h");
+
+    // ColumnEnergy strided parity between skipna=false, skipna=true, and monolithic reference.
+    let coord = VerticalCoord::<'_, f64>::Hybrid {
+        ak: &ak,
+        bk: &bk,
+        ps: &ps,
+    };
+    let ref_ce = diagnose_column_energy_strided_with_constants(
+        &t,
+        Some(&q),
+        None,
+        Some(&u),
+        Some(&v),
+        BoundSpec::PerColumn(&phis),
+        n_outer,
+        nlev,
+        n_inner,
+        coord,
+        BoundSpec::None,
+        BoundSpec::None,
+        false,
+        &tc,
+    )
+    .unwrap();
+    let mut e_false = ci_no_skip;
+    let mut e_true = ci_skip;
+    for &(ks, ke) in &chunk_ranges_bottom_up(nlev, 6) {
+        let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+        let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+        let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+        let tc_s = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+        e_false
+            .update_energy_chunk::<f64, f64, f64>(
+                ks,
+                ke,
+                &tc_s,
+                Some(&qc),
+                None,
+                Some(&uc),
+                Some(&vc),
+                None,
+                false,
+                n_outer,
+                n_inner,
+            )
+            .unwrap();
+        e_true
+            .update_energy_chunk::<f64, f64, f64>(
+                ks,
+                ke,
+                &tc_s,
+                Some(&qc),
+                None,
+                Some(&uc),
+                Some(&vc),
+                None,
+                false,
+                n_outer,
+                n_inner,
+            )
+            .unwrap();
+    }
+    let out_false = match e_false.finalize().unwrap() {
+        StreamingColumnIntegralOutput::ColumnEnergy(v) => v,
+        _ => panic!("expected ColumnEnergy"),
+    };
+    let out_true = match e_true.finalize().unwrap() {
+        StreamingColumnIntegralOutput::ColumnEnergy(v) => v,
+        _ => panic!("expected ColumnEnergy"),
+    };
+    assert_close_slice(
+        &out_false.dse,
+        &ref_ce.dse,
+        1e-12,
+        1e-6,
+        "ce skipna=false dse",
+    );
+    assert_close_slice(
+        &out_true.dse,
+        &ref_ce.dse,
+        1e-12,
+        1e-6,
+        "ce skipna=true dse",
+    );
+    assert_close_slice(
+        out_false.mse.as_ref().unwrap(),
+        ref_ce.mse.as_ref().unwrap(),
+        1e-12,
+        1e-6,
+        "ce skipna=false mse",
+    );
+    assert_close_slice(
+        out_true.mse.as_ref().unwrap(),
+        ref_ce.mse.as_ref().unwrap(),
+        1e-12,
+        1e-6,
+        "ce skipna=true mse",
+    );
+    assert_close_slice(
+        out_false.ke.as_ref().unwrap(),
+        ref_ce.ke.as_ref().unwrap(),
+        1e-12,
+        1e-6,
+        "ce skipna=false ke",
+    );
+    assert_close_slice(
+        out_true.ke.as_ref().unwrap(),
+        ref_ce.ke.as_ref().unwrap(),
+        1e-12,
+        1e-6,
+        "ce skipna=true ke",
+    );
+
+    // 4. NaN poisoning under skipna=false vs exact gap bridging under skipna=true.
+    let mut t_gap = t.clone();
+    // Inject a NaN at mid-level k = 10 in column (o=0, ci=2)
+    t_gap[10 * n_inner + 2] = f64::NAN;
+    let mut g_false =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&phis), tc, cfg_no_skip)
+            .unwrap();
+    let mut g_true =
+        StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&phis), tc, cfg_skip).unwrap();
+    g_false
+        .update_hybrid_chunk::<f64, f64>(0, nlev, &u, &v, &q, &t_gap, None, n_outer, n_inner)
+        .unwrap();
+    g_true
+        .update_hybrid_chunk::<f64, f64>(0, nlev, &u, &v, &q, &t_gap, None, n_outer, n_inner)
+        .unwrap();
+    let gf = g_false.finalize().unwrap();
+    let gt = g_true.finalize().unwrap();
+    assert!(gf.m_h[2].is_nan());
+    assert!(gf.m_h[0].is_finite());
+    assert!(gt.m_h[2].is_finite());
+}
