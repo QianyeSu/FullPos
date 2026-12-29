@@ -24,6 +24,41 @@ if TYPE_CHECKING:
     import xarray as xr
 
 
+def _resolve_regular_gaussian_orient(
+    obj: xr.DataArray,
+    horizontal_dims: tuple[str, ...],
+    source_grid: GaussianGrid,
+) -> tuple[bool, bool, bool, int]:
+    """Detect latitude/longitude orientation flips and longitude origin shift on regular Gaussian DataArrays."""
+    if source_grid.is_reduced or len(horizontal_dims) != 2:
+        return False, False, False, 0
+    lat_dim, lon_dim = horizontal_dims
+    if lat_dim not in obj.coords or lon_dim not in obj.coords:
+        return False, False, False, 0
+    lat_coord = obj.coords[lat_dim]
+    lon_coord = obj.coords[lon_dim]
+    if lat_coord.ndim != 1 or lon_coord.ndim != 1:
+        return False, False, False, 0
+    if not (
+        np.issubdtype(lat_coord.dtype, np.number) and np.issubdtype(lon_coord.dtype, np.number)
+    ):
+        return False, False, False, 0
+
+    from .kernels import _normalize_regular_axes_meta
+
+    src_lats = np.asarray(lat_coord.values, dtype=np.float64)
+    src_lons = np.asarray(lon_coord.values, dtype=np.float64)
+    flip_lat, flip_lon, drop_seam, _, lon0, nlon = _normalize_regular_axes_meta(src_lats, src_lons)
+    lon_shift = 0
+    if nlon > 0 and abs(lon0) > 1.0e-12:
+        dlon = 360.0 / float(nlon)
+        shift_f = lon0 / dlon
+        shift_i = round(shift_f)
+        if abs(shift_f - shift_i) <= 1.0e-4:
+            lon_shift = int(shift_i) % nlon
+    return flip_lat, flip_lon, drop_seam, lon_shift
+
+
 def _lazy_spectral_regrid_block(
     block: np.ndarray,
     *,
@@ -35,6 +70,10 @@ def _lazy_spectral_regrid_block(
     num_threads: int | None,
     horiz_ndim: int,
     tgt_horiz_shape: tuple[int, ...],
+    flip_lat: bool = False,
+    flip_lon: bool = False,
+    drop_seam: bool = False,
+    lon_shift: int = 0,
 ) -> np.ndarray:
     """Execute one Dask chunk through :func:`spectral_regrid_chunks`."""
     leading_shape = block.shape[: block.ndim - horiz_ndim]
@@ -42,6 +81,12 @@ def _lazy_spectral_regrid_block(
     if block.size == 0:
         return np.empty(leading_shape + tgt_horiz_shape, dtype=work_dtype)
     arr = np.asarray(block)
+    if flip_lat or flip_lon or drop_seam:
+        from .horizontal import _apply_regular_orient
+
+        arr = _apply_regular_orient(arr, flip_lat, flip_lon, drop_seam)
+    if lon_shift:
+        arr = np.roll(arr, lon_shift, axis=-1)
     if not arr.flags.c_contiguous or arr.dtype != work_dtype:
         arr = np.ascontiguousarray(arr, dtype=work_dtype)
     flat = arr.reshape((-1, source_grid.size))
@@ -92,6 +137,9 @@ def regrid_data_array(
     horizontal_dims, leading_dims = _extract_da_horiz_dims(obj, source_grid)
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
+    flip_lat, flip_lon, drop_seam, lon_shift = _resolve_regular_gaussian_orient(
+        transposed, horizontal_dims, source_grid
+    )
     tgt_horiz_shape: tuple[int, ...] = (
         (target_grid.size,)
         if target_grid.is_reduced
@@ -127,6 +175,10 @@ def regrid_data_array(
                 num_threads=num_threads,
                 horiz_ndim=len(horizontal_dims),
                 tgt_horiz_shape=tgt_horiz_shape,
+                flip_lat=flip_lat,
+                flip_lon=flip_lon,
+                drop_seam=drop_seam,
+                lon_shift=lon_shift,
                 dtype=work_dtype,
                 chunks=out_chunks,
                 drop_axis=list(range(horiz_start, d_in.ndim)),
@@ -148,6 +200,10 @@ def regrid_data_array(
                 num_threads=num_threads,
                 horiz_ndim=len(horizontal_dims),
                 tgt_horiz_shape=tgt_horiz_shape,
+                flip_lat=flip_lat,
+                flip_lon=flip_lon,
+                drop_seam=drop_seam,
+                lon_shift=lon_shift,
             )
 
     tgt_hdims, tgt_hcoords = _target_horiz_coords(target_grid)

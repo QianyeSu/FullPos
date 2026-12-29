@@ -276,14 +276,9 @@ def _resolve_source_geometry(
         return _source_entry_from_grid(parsed)
 
     if source_lats is not None and source_lons is not None:
-        lats_arr = np.asarray(source_lats, dtype=np.float64)
-        lons_arr = np.asarray(source_lons, dtype=np.float64)
-        if lats_arr.shape != lons_arr.shape:
-            raise ValueError(
-                f"source_lats shape {lats_arr.shape} must match source_lons shape {lons_arr.shape}"
-            )
-        if lats_arr.ndim == 0 or lats_arr.size == 0:
-            raise ValueError("source_lats and source_lons must be non-empty >=1D arrays")
+        lats_arr, lons_arr, coord_dims = _align_coord_pair(
+            source_lats, source_lons, name_prefix="source"
+        )
         return {
             "grid": None,
             "shape": tuple(lats_arr.shape),
@@ -291,7 +286,7 @@ def _resolve_source_geometry(
             "lats_rad": np.ascontiguousarray(np.deg2rad(lats_arr).reshape(-1), dtype=np.float64),
             "lons_rad": np.ascontiguousarray(np.deg2rad(lons_arr).reshape(-1), dtype=np.float64),
             "valid_idx": None,
-            "da_hdims": None,
+            "da_hdims": coord_dims,
         }
 
     if is_dataarray(obj):
@@ -347,6 +342,55 @@ def _target_entry_from_grid(parsed: Any) -> dict[str, object]:
     }
 
 
+def _align_coord_pair(
+    lats: Any,
+    lons: Any,
+    *,
+    name_prefix: str,
+) -> tuple[np.ndarray, np.ndarray, tuple[str, ...] | None]:
+    """Align a pair of latitude/longitude arrays, transposing DataArrays to shared dim order."""
+    lat_is_da = is_dataarray(lats)
+    lon_is_da = is_dataarray(lons)
+    coord_dims: tuple[str, ...] | None = None
+    if lat_is_da and lon_is_da:
+        lat_dims = tuple(str(d) for d in lats.dims)
+        lon_dims = tuple(str(d) for d in lons.dims)
+        if set(lat_dims) == set(lon_dims):
+            lons_aligned = lons if lon_dims == lat_dims else lons.transpose(*lat_dims)
+            lats_arr = np.asarray(lats.values, dtype=np.float64)
+            lons_arr = np.asarray(lons_aligned.values, dtype=np.float64)
+            coord_dims = lat_dims
+        elif lats.ndim == lons.ndim and lats.shape == lons.shape:
+            lats_arr = np.asarray(lats.values, dtype=np.float64)
+            lons_arr = np.asarray(lons.values, dtype=np.float64)
+            coord_dims = lat_dims
+        else:
+            xr = import_xarray()
+            lats_b, lons_b = xr.broadcast(lats, lons)
+            lats_arr = np.asarray(lats_b.values, dtype=np.float64)
+            lons_arr = np.asarray(lons_b.values, dtype=np.float64)
+            coord_dims = tuple(str(d) for d in lats_b.dims)
+    elif lat_is_da:
+        lats_arr = np.asarray(lats.values, dtype=np.float64)
+        lons_arr = np.asarray(lons, dtype=np.float64)
+        coord_dims = tuple(str(d) for d in lats.dims)
+    elif lon_is_da:
+        lats_arr = np.asarray(lats, dtype=np.float64)
+        lons_arr = np.asarray(lons.values, dtype=np.float64)
+        coord_dims = tuple(str(d) for d in lons.dims)
+    else:
+        lats_arr = np.asarray(lats, dtype=np.float64)
+        lons_arr = np.asarray(lons, dtype=np.float64)
+
+    if lats_arr.shape != lons_arr.shape:
+        raise ValueError(
+            f"{name_prefix}_lats shape {lats_arr.shape} must match {name_prefix}_lons shape {lons_arr.shape}"
+        )
+    if lats_arr.ndim == 0 or lats_arr.size == 0:
+        raise ValueError(f"{name_prefix}_lats and {name_prefix}_lons must be non-empty >=1D arrays")
+    return lats_arr, lons_arr, coord_dims
+
+
 def _resolve_target_geometry(
     *,
     target_grid,
@@ -365,14 +409,9 @@ def _resolve_target_geometry(
             if cached is not None:
                 return cached
         return _target_entry_from_grid(parsed)
-    lats_arr = np.asarray(target_lats, dtype=np.float64)
-    lons_arr = np.asarray(target_lons, dtype=np.float64)
-    if lats_arr.shape != lons_arr.shape:
-        raise ValueError(
-            f"target_lats shape {lats_arr.shape} must match target_lons shape {lons_arr.shape}"
-        )
-    if lats_arr.ndim == 0 or lats_arr.size == 0:
-        raise ValueError("target_lats and target_lons must be non-empty >=1D arrays")
+    lats_arr, lons_arr, coord_dims = _align_coord_pair(
+        target_lats, target_lons, name_prefix="target"
+    )
     return {
         "grid": None,
         "shape": tuple(lats_arr.shape),
@@ -381,6 +420,7 @@ def _resolve_target_geometry(
         "lons_rad": np.ascontiguousarray(np.deg2rad(lons_arr).reshape(-1), dtype=np.float64),
         "lats_deg": lats_arr,
         "lons_deg": lons_arr,
+        "da_dims": coord_dims,
     }
 
 
@@ -527,15 +567,21 @@ def _run_dataset_loop(
                     source_lats=source_lats,
                     source_lons=source_lons,
                 )
-            if src_info["da_hdims"] is None:
+            src_da_hdims = src_info["da_hdims"]
+            src_shape_info: tuple[int, ...] = src_info["shape"]  # type: ignore[assignment]
+            if (
+                isinstance(src_da_hdims, tuple)
+                and all(d in da.dims for d in src_da_hdims)
+                and tuple(int(da.sizes[d]) for d in src_da_hdims) == src_shape_info
+            ):
+                hdims = src_da_hdims
+                leading_dims = [str(d) for d in da.dims if d not in hdims]
+            else:
                 hdims, leading_dims = _extract_da_horiz_dims(
                     da,
                     grid=src_info["grid"],
-                    expected_shape=src_info["shape"],  # type: ignore[arg-type]
+                    expected_shape=src_shape_info,
                 )
-            else:
-                hdims = src_info["da_hdims"]  # type: ignore[assignment]
-                leading_dims = [str(d) for d in da.dims if d not in hdims]
         except ValueError:
             if variables is None and skip_non_horizontal and not _is_invalid_grid_metadata(da):
                 continue
@@ -601,8 +647,13 @@ def _execute_array_or_da(
     n_src: int = src["npoints"]  # type: ignore[assignment]
 
     if pre_hdims is None and is_dataarray(values):
-        if src["da_hdims"] is not None:
-            hdims: tuple[str, ...] = src["da_hdims"]  # type: ignore[assignment]
+        src_da_hdims = src["da_hdims"]
+        if (
+            isinstance(src_da_hdims, tuple)
+            and all(d in values.dims for d in src_da_hdims)
+            and tuple(int(values.sizes[d]) for d in src_da_hdims) == src_shape
+        ):
+            hdims = src_da_hdims
             leading_dims = [str(d) for d in values.dims if d not in hdims]
         else:
             hdims, leading_dims = _extract_da_horiz_dims(
