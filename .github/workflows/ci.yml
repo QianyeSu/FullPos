@@ -202,6 +202,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
+          cache: pip
 
       - name: Run mypy static type check (Python 3.10 & 3.12)
         run: |
@@ -273,20 +274,36 @@ jobs:
     name: Workflow actionlint & privacy path scan
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      ACTIONLINT_VERSION: "1.7.12"
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
           fetch-depth: 0
 
+      - name: Cache actionlint binary
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/actionlint
+          key: actionlint-${{ runner.os }}-${{ runner.arch }}-${{ env.ACTIONLINT_VERSION }}
+
       - name: Lint GitHub Actions workflows
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/actionlint"
-          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
-          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          if [ ! -x "$RUNNER_TEMP/actionlint/actionlint" ]; then
+            mkdir -p "$RUNNER_TEMP/actionlint"
+            gh release download "v${ACTIONLINT_VERSION}" \
+              --repo rhysd/actionlint \
+              --pattern "actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+              --dir "$RUNNER_TEMP/actionlint"
+            tar -xzf "$RUNNER_TEMP/actionlint/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz" \
+              -C "$RUNNER_TEMP/actionlint" actionlint
+            rm -f "$RUNNER_TEMP/actionlint/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          fi
+          "$RUNNER_TEMP/actionlint/actionlint" -version
           "$RUNNER_TEMP/actionlint/actionlint"
 
       - name: Privacy, lazy-import, and PR-diff architectural guardrails
