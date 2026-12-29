@@ -26,6 +26,11 @@ from typing import Any
 import numpy as np
 
 from .._grid_utils import _referenced_grid_mapping_names, is_grid_mapping_coord
+from .._param_aliases import (
+    resolve_alias,
+    resolve_pair_alias,
+    resolve_required_alias,
+)
 from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import (
@@ -339,21 +344,18 @@ def _apache_remap_batched(
 
 
 def apache_pressure_interpolate(
-    t,
+    temperature=None,
     u=None,
     v=None,
-    q=None,
-    ak=None,
-    bk=None,
-    ps=None,
+    specific_humidity=None,
+    *legacy_posargs,
+    hybrid_coefficients=None,
+    surface_pressure=None,
     targets=None,
-    target_ps=None,
-    enable_lescale=None,
-    *,
+    target_hybrid_coefficients=None,
+    target_surface_pressure=None,
     lescale: bool | None = None,
     tracers=None,
-    target_ak=None,
-    target_bk=None,
     source_orography=None,
     target_orography=None,
     pts1=None,
@@ -366,29 +368,126 @@ def apache_pressure_interpolate(
     variables=None,
     chunks: dict[str, int] | None = None,
     chunk_size: int | None = None,
-    surface_pressure=None,
-    target_surface_pressure=None,
-    hybrid_coefficients=None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     config: ApacheConfigLike = None,
+    t=None,
+    q=None,
+    ak=None,
+    bk=None,
+    ps=None,
+    target_ak=None,
+    target_bk=None,
+    target_ps=None,
+    enable_lescale=None,
 ):
     """Coupled OpenIFS CY49R1 ``APACHE`` vertical interpolation with ``PORO1 != PORO2``.
 
     Supports both:
     - ``xarray.Dataset`` input (forwarded to hybrid-to-pressure ``APACHE`` with
       optional ``source_orography`` / ``target_orography`` and ``lescale``), and
-    - NumPy arrays ``(t, u, v, q, ak, bk, ps, targets, ...)`` in native ``float32``
+    - NumPy arrays using canonical ``temperature``, ``u``, ``v``, ``specific_humidity``,
+      ``hybrid_coefficients``, ``surface_pressure``, ``target_hybrid_coefficients``,
+      and ``target_surface_pressure`` (or positional legacy form) in native ``float32``
       or ``float64`` with optional ``source_orography``, ``target_orography``,
-      ``pdpblc``, ``tracers``, and direct hybrid targets ``(target_ak, target_bk)``
-      or 1D ``targets`` (zero 3D target-pressure buffer allocation).
+      ``pdpblc``, ``tracers``, and 1D ``targets`` (zero 3D target-pressure buffer
+      allocation).
+
+    Deprecated keyword aliases ``t``, ``q``, ``ak``/``bk``, ``ps``, and
+    ``target_ak``/``target_bk`` emit ``DeprecationWarning`` and will be removed in 1.0.0.
     """
+    if len(legacy_posargs) > 6:
+        raise TypeError(
+            f"apache_pressure_interpolate() takes at most 10 positional arguments "
+            f"({4 + len(legacy_posargs)} given)"
+        )
+    pos_padded = legacy_posargs + (None,) * (6 - len(legacy_posargs))
+    pos_ak, pos_bk, pos_ps, pos_targets, pos_target_ps, pos_enable_lescale = pos_padded
+    if pos_ak is not None and ak is not None:
+        raise TypeError("apache_pressure_interpolate() got multiple values for argument 'ak'")
+    if pos_bk is not None and bk is not None:
+        raise TypeError("apache_pressure_interpolate() got multiple values for argument 'bk'")
+    if pos_ps is not None and ps is not None:
+        raise TypeError("apache_pressure_interpolate() got multiple values for argument 'ps'")
+    if pos_targets is not None and targets is not None:
+        raise TypeError("apache_pressure_interpolate() got multiple values for argument 'targets'")
+    if pos_target_ps is not None and target_ps is not None:
+        raise TypeError("apache_pressure_interpolate() got multiple values for argument 'target_ps'")
+    if pos_enable_lescale is not None and enable_lescale is not None:
+        raise TypeError("apache_pressure_interpolate() got multiple values for argument 'enable_lescale'")
+    if pos_targets is not None:
+        targets = pos_targets
+    if pos_target_ps is not None:
+        target_ps = pos_target_ps
+    if pos_enable_lescale is not None:
+        enable_lescale = pos_enable_lescale
+
+    eff_t = resolve_required_alias(
+        temperature,
+        t,
+        canonical_name="temperature",
+        alias_name="t",
+        func_name="apache_pressure_interpolate",
+    )
+    eff_q = resolve_alias(
+        specific_humidity,
+        q,
+        canonical_name="specific_humidity",
+        alias_name="q",
+        func_name="apache_pressure_interpolate",
+    )
+    if pos_ak is not None or pos_bk is not None:
+        if (pos_ak is None) != (pos_bk is None):
+            raise ValueError("ak and bk must both be provided")
+        if hybrid_coefficients is not None:
+            raise TypeError(
+                "apache_pressure_interpolate() got both 'hybrid_coefficients' and positional (ak, bk)"
+            )
+        eff_hc: Any = (pos_ak, pos_bk)
+    else:
+        eff_hc = resolve_pair_alias(
+            hybrid_coefficients,
+            ak,
+            bk,
+            canonical_name="hybrid_coefficients",
+            first_alias_name="ak",
+            second_alias_name="bk",
+            func_name="apache_pressure_interpolate",
+        )
+    if pos_ps is not None:
+        if surface_pressure is not None:
+            raise TypeError(
+                "apache_pressure_interpolate() got both 'surface_pressure' and positional ps"
+            )
+        eff_ps = pos_ps
+    else:
+        eff_ps = resolve_alias(
+            surface_pressure,
+            ps,
+            canonical_name="surface_pressure",
+            alias_name="ps",
+            func_name="apache_pressure_interpolate",
+        )
+    eff_target_hc = resolve_pair_alias(
+        target_hybrid_coefficients,
+        target_ak,
+        target_bk,
+        canonical_name="target_hybrid_coefficients",
+        first_alias_name="target_ak",
+        second_alias_name="target_bk",
+        func_name="apache_pressure_interpolate",
+    )
+    if target_surface_pressure is not None and target_ps is not None and not isinstance(target_ps, bool):
+        raise TypeError(
+            "apache_pressure_interpolate() got both 'target_surface_pressure' and 'target_ps'"
+        )
+
     tc = coerce_constants(constants)
     g_val = gravity_for_constants(tc)
     cfg = coerce_apache_config(config)
-    if is_dataset(t):
+    if is_dataset(eff_t):
         from .pressure import interpolate_to_pressure
 
         resolved_levels = targets if levels is None else levels
@@ -416,19 +515,15 @@ def apache_pressure_interpolate(
             eff_ds_use_ctstar = None if use_ctstar is None else bool(use_ctstar)
         with _budget_ctx(max_mem), scoped_threads(num_threads):
             return interpolate_to_pressure(
-                t,
+                eff_t,
                 levels=resolved_levels,
                 variables=variables,
                 chunks=chunks,
-                surface_pressure=surface_pressure if surface_pressure is not None else ps,
+                surface_pressure=eff_ps,
                 target_surface_pressure=(
                     target_surface_pressure if target_surface_pressure is not None else target_ps
                 ),
-                hybrid_coefficients=(
-                    hybrid_coefficients
-                    if hybrid_coefficients is not None
-                    else ((ak, bk) if ak is not None and bk is not None else None)
-                ),
+                hybrid_coefficients=eff_hc,
                 lescale=resolved_lescale,
                 source_orography=source_orography,
                 target_orography=target_orography,
@@ -439,18 +534,22 @@ def apache_pressure_interpolate(
                 constants=tc,
             )
 
-    if ak is None or bk is None or ps is None:
-        raise ValueError("ak, bk, and ps are required for array apache_pressure_interpolate")
+    if eff_hc is None or eff_ps is None:
+        raise ValueError(
+            "hybrid_coefficients and surface_pressure are required for array apache_pressure_interpolate"
+        )
+    eff_ak, eff_bk = _coefficients_from_source(eff_hc)
     if (u is None) != (v is None):
         raise ValueError("u and v must either both be provided or both be None")
-    if (target_ak is None) != (target_bk is None):
-        raise ValueError("target_ak and target_bk must be provided together")
+    eff_target_ak = eff_target_bk = None
+    if eff_target_hc is not None:
+        eff_target_ak, eff_target_bk = _coefficients_from_source(eff_target_hc)
 
     if isinstance(target_ps, bool) and enable_lescale is None and lescale is None:
-        eff_target_ps = None
+        eff_target_ps = target_surface_pressure
         explicit_lescale: bool | None = target_ps
     else:
-        eff_target_ps = target_ps
+        eff_target_ps = target_surface_pressure if target_surface_pressure is not None else target_ps
         if lescale is not None and enable_lescale is not None and bool(lescale) != bool(enable_lescale):
             raise ValueError("conflicting values passed for lescale and enable_lescale")
         explicit_lescale = (
@@ -476,10 +575,10 @@ def apache_pressure_interpolate(
         eff_pdpblc = float(pdpblc)
         eff_use_ctstar = use_ctstar
 
-    t_arr = np.asarray(t)
+    t_arr = np.asarray(eff_t)
     u_arr = None if u is None else np.asarray(u)
     v_arr = None if v is None else np.asarray(v)
-    q_arr = None if q is None else np.asarray(q)
+    q_arr = None if eff_q is None else np.asarray(eff_q)
     tr_arrs = [] if tracers is None else [np.asarray(tr) for tr in tracers]
 
     work_dtype = _resolve_work_dtype(t_arr, u_arr, v_arr, q_arr, extra=tr_arrs)
@@ -533,7 +632,7 @@ def apache_pressure_interpolate(
             and v_arr is not None
             and q_arr is not None
             and not tr_arrs
-            and target_ak is None
+            and eff_target_ak is None
             and targets is not None
             and np.asarray(targets).ndim == 2
             and oro1_arr is None
@@ -550,9 +649,9 @@ def apache_pressure_interpolate(
                 u_arr,
                 v_arr,
                 q_arr,
-                ak,
-                bk,
-                ps,
+                eff_ak,
+                eff_bk,
+                eff_ps,
                 targets,
                 eff_target_ps,
                 eff_lescale,
@@ -579,26 +678,28 @@ def apache_pressure_interpolate(
                 )
             return arr.reshape(-1)
 
-        ps_1d = _surface_1d(ps, "ps")
+        ps_1d = _surface_1d(eff_ps, "surface_pressure")
         assert ps_1d is not None
-        tps_1d = _surface_1d(eff_target_ps, "target_ps")
+        tps_1d = _surface_1d(eff_target_ps, "target_surface_pressure")
         oro1_1d = _surface_1d(oro1_arr, "source_orography")
         oro2_1d = _surface_1d(oro2_arr, "target_orography")
         pts1_1d = _surface_1d(pts1, "pts1")
         pts2_1d = _surface_1d(pts2, "pts2")
 
         kw_targets: dict[str, Any] = {}
-        if target_ak is not None:
+        if eff_target_ak is not None:
             if targets is not None:
-                raise ValueError("specify either targets or (target_ak, target_bk), not both")
-            tak_arr = np.ascontiguousarray(target_ak, dtype=np.float64).reshape(-1)
-            tbk_arr = np.ascontiguousarray(target_bk, dtype=np.float64).reshape(-1)
+                raise ValueError(
+                    "specify either targets or target_hybrid_coefficients, not both"
+                )
+            tak_arr = np.ascontiguousarray(eff_target_ak, dtype=np.float64).reshape(-1)
+            tbk_arr = np.ascontiguousarray(eff_target_bk, dtype=np.float64).reshape(-1)
             kw_targets["target_ak"] = tak_arr
             kw_targets["target_bk"] = tbk_arr
             nout = tak_arr.size - 1
         else:
             if targets is None:
-                raise ValueError("targets (or target_ak/target_bk) is required")
+                raise ValueError("targets (or target_hybrid_coefficients) is required")
             tgt_arr = np.ascontiguousarray(targets, dtype=np.float64)
             if tgt_arr.ndim == 1:
                 kw_targets["target_levels"] = tgt_arr
@@ -617,8 +718,8 @@ def apache_pressure_interpolate(
 
         t_out, u_out, v_out, q_out, tr_outs, _ = _apache_remap_batched(
             t_3d=t_3d,
-            ak_src=np.ascontiguousarray(ak, dtype=np.float64).reshape(-1),
-            bk_src=np.ascontiguousarray(bk, dtype=np.float64).reshape(-1),
+            ak_src=np.ascontiguousarray(eff_ak, dtype=np.float64).reshape(-1),
+            bk_src=np.ascontiguousarray(eff_bk, dtype=np.float64).reshape(-1),
             ps_1d=ps_1d,
             u_3d=u_3d,
             v_3d=v_3d,

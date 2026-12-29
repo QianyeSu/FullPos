@@ -55,7 +55,7 @@ them to geographic coordinates first with
 Masking, NaN Boundaries & Pole Handling
 ---------------------------------------
 
-* Pass ``mask=`` / ``src_mask=`` (``True`` = valid, ``False`` = masked) or embed
+* Pass ``mask=`` / ``source_mask=`` (``True`` = valid, ``False`` = masked) or embed
   ``NaN`` values directly: masked cells emit ``NaN`` and valid coastal cells
   never bleed masked values across coastlines. Unmasked finite inputs execute on
   a zero-branch fast path in native ``float32`` or ``float64``.

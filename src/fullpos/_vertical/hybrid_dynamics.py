@@ -9,6 +9,12 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
+from .._param_aliases import (
+    require_arg,
+    resolve_alias,
+    resolve_pair_alias,
+    resolve_required_alias,
+)
 from .._physics._column_batch import (
     _align_column_sfc, _apply_field_attrs, _dtype_from_kind,
     _extract_eager_column_sfc, _extract_sfc_flat, _plan_eager_leading_slabs,
@@ -129,28 +135,34 @@ def _active_budget(
 def _resolve_hybrid_ab(
     primary: Any,
     *,
+    hybrid_coefficients: Any = None,
     ak: Any = None,
     bk: Any = None,
-    hybrid_coefficients: Any = None,
     nlev: int | None = None,
+    func_name: str = "hybrid_dynamics",
+    stacklevel: int = 4,
 ) -> tuple[np.ndarray, np.ndarray]:
-    if (ak is None) != (bk is None):
-        raise ValueError("ak and bk must either both be provided or both be None")
-    if ak is not None and bk is not None:
-        ak_arr = np.ascontiguousarray(_extract_eager_array(ak), dtype=np.float64).reshape(-1)
-        bk_arr = np.ascontiguousarray(_extract_eager_array(bk), dtype=np.float64).reshape(-1)
-    else:
-        resolved = _resolve_hybrid_coeffs_from_context(
-            primary,
-            hybrid_coefficients=hybrid_coefficients,
-            expected_half_levels=(nlev + 1 if nlev is not None else None),
+    eff_hc = resolve_pair_alias(
+        hybrid_coefficients,
+        ak,
+        bk,
+        canonical_name="hybrid_coefficients",
+        first_alias_name="ak",
+        second_alias_name="bk",
+        func_name=func_name,
+        stacklevel=stacklevel,
+    )
+    resolved = _resolve_hybrid_coeffs_from_context(
+        primary,
+        hybrid_coefficients=eff_hc,
+        expected_half_levels=(nlev + 1 if nlev is not None else None),
+    )
+    if resolved is None:
+        raise ValueError(
+            "hybrid coordinates require hybrid_coefficients (or GRIB_pv metadata)"
         )
-        if resolved is None:
-            raise ValueError(
-                "hybrid coordinates require (ak, bk), hybrid_coefficients, or GRIB_pv metadata"
-            )
-        ak_arr = np.ascontiguousarray(resolved[0], dtype=np.float64).reshape(-1)
-        bk_arr = np.ascontiguousarray(resolved[1], dtype=np.float64).reshape(-1)
+    ak_arr = np.ascontiguousarray(resolved[0], dtype=np.float64).reshape(-1)
+    bk_arr = np.ascontiguousarray(resolved[1], dtype=np.float64).reshape(-1)
     if ak_arr.ndim != 1 or ak_arr.shape != bk_arr.shape or ak_arr.size < 2:
         raise ValueError(
             f"ak {ak_arr.shape!r} and bk {bk_arr.shape!r} must be 1D with matching length >= 2"
@@ -162,10 +174,23 @@ def _resolve_hybrid_ab(
     return ak_arr, bk_arr
 
 
-def _resolve_ps_arg(surface_pressure: Any, ps: Any = None) -> Any:
-    chosen = surface_pressure if surface_pressure is not None else ps
+def _resolve_ps_arg(
+    surface_pressure: Any,
+    ps: Any = None,
+    *,
+    func_name: str = "hybrid_dynamics",
+    stacklevel: int = 4,
+) -> Any:
+    chosen = resolve_alias(
+        surface_pressure,
+        ps,
+        canonical_name="surface_pressure",
+        alias_name="ps",
+        func_name=func_name,
+        stacklevel=stacklevel,
+    )
     if chosen is None:
-        raise ValueError("surface_pressure (or ps) is required for hybrid coordinates")
+        raise ValueError("surface_pressure is required for hybrid coordinates")
     return normalize_surface_pressure_to_pa(chosen, allow_lnsp=True, update_attrs=True)
 
 
@@ -460,8 +485,6 @@ def _run_surface_to_column_op(
 def diagnose_gphpre_extended(
     surface_pressure: Any,
     *,
-    ak: Any = None,
-    bk: Any = None,
     hybrid_coefficients: Any = None,
     laprxpk: bool = True,
     vertical_dim: str | None = None,
@@ -474,12 +497,21 @@ def diagnose_gphpre_extended(
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    ak: Any = None,
+    bk: Any = None,
 ) -> dict[str, Any]:
-    """Compute extended CY49R1 ``GPHPRE`` pressures and ``XYB`` factors (including ``rpre``, ``rpp``)."""
+    """Compute extended CY49R1 ``GPHPRE`` pressures and ``XYB`` factors (including ``rpre``, ``rpp``).
+
+    Pass hybrid half-level coefficients via ``hybrid_coefficients`` (deprecated aliases ``ak``, ``bk``).
+    """
     resolved_tc = coerce_constants(constants)
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
     ak_arr, bk_arr = _resolve_hybrid_ab(
-        surface_pressure, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients
+        surface_pressure,
+        hybrid_coefficients=hybrid_coefficients,
+        ak=ak,
+        bk=bk,
+        func_name="diagnose_gphpre_extended",
     )
     nlev = ak_arr.size - 1
     native_fn = load_native_fn("gphpre_extended")
@@ -513,8 +545,6 @@ def diagnose_gpgrxyb(
     prel: Any,
     prem: Any,
     *,
-    ak: Any = None,
-    bk: Any = None,
     hybrid_coefficients: Any = None,
     vertical_dim: str | None = None,
     axis: int = -1,
@@ -524,11 +554,20 @@ def diagnose_gpgrxyb(
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    ak: Any = None,
+    bk: Any = None,
 ) -> dict[str, Any]:
-    """Diagnose CY49R1 ``GPGRXYB`` horizontal derivatives of ``alpha`` and ``delta``."""
+    """Diagnose CY49R1 ``GPGRXYB`` horizontal derivatives of ``alpha`` and ``delta``.
+
+    Pass hybrid half-level coefficients via ``hybrid_coefficients`` (deprecated aliases ``ak``, ``bk``).
+    """
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
     ak_arr, bk_arr = _resolve_hybrid_ab(
-        surface_pressure, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients
+        surface_pressure,
+        hybrid_coefficients=hybrid_coefficients,
+        ak=ak,
+        bk=bk,
+        func_name="diagnose_gpgrxyb",
     )
     nlev = ak_arr.size - 1
     native_fn = load_native_fn("gpgrxyb")
@@ -696,11 +735,11 @@ def _run_fused_geo_pgf(
 ) -> dict[str, Any]:
     resolved_tc = coerce_constants(constants)
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
-    ps_arg = _resolve_ps_arg(surface_pressure, ps)
-    ak_arr, bk_arr = _resolve_hybrid_ab(
-        t, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients
-    )
     fn_name = "diagnose_pressure_gradient_force" if compute_pgf else "diagnose_geopotential_gradient"
+    ps_arg = _resolve_ps_arg(surface_pressure, ps, func_name=fn_name, stacklevel=5)
+    ak_arr, bk_arr = _resolve_hybrid_ab(
+        t, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients, func_name=fn_name, stacklevel=5
+    )
     native_fn = load_native_fn(fn_name)
     specs: tuple[tuple[str, str, str], ...] = (
         ("psgrtl", "full", "float"),
@@ -777,20 +816,17 @@ def _run_fused_geo_pgf(
 
 
 def diagnose_geopotential_gradient(
-    t: Any,
-    tl: Any,
-    tm: Any,
-    prel: Any,
-    prem: Any,
-    orogl: Any,
-    orogm: Any,
+    temperature: Any = None,
+    tl: Any = None,
+    tm: Any = None,
+    prel: Any = None,
+    prem: Any = None,
+    orogl: Any = None,
+    orogm: Any = None,
     *,
-    ak: Any = None,
-    bk: Any = None,
     hybrid_coefficients: Any = None,
     surface_pressure: Any = None,
-    ps: Any = None,
-    q: Any = None,
+    specific_humidity: Any = None,
     ql: Any = None,
     qm: Any = None,
     vertical_dim: str | None = None,
@@ -803,12 +839,44 @@ def diagnose_geopotential_gradient(
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    t: Any = None,
+    ak: Any = None,
+    bk: Any = None,
+    ps: Any = None,
+    q: Any = None,
 ) -> dict[str, Any]:
-    """Fused single-pass ``GPHPRE + GPGRXYB + GPRCP + GPGRGEO`` geopotential gradient diagnostic."""
+    """Fused single-pass ``GPHPRE + GPGRXYB + GPRCP + GPGRGEO`` geopotential gradient diagnostic.
+
+    Canonical parameters ``temperature``, ``specific_humidity``, ``surface_pressure``, and
+    ``hybrid_coefficients`` replace deprecated aliases ``t``, ``q``, ``ps``, and ``ak``/``bk``.
+    """
+    eff_t = resolve_required_alias(
+        temperature,
+        t,
+        canonical_name="temperature",
+        alias_name="t",
+        func_name="diagnose_geopotential_gradient",
+    )
+    eff_q = resolve_alias(
+        specific_humidity,
+        q,
+        canonical_name="specific_humidity",
+        alias_name="q",
+        func_name="diagnose_geopotential_gradient",
+    )
+    for req_name, req_val in (
+        ("tl", tl),
+        ("tm", tm),
+        ("prel", prel),
+        ("prem", prem),
+        ("orogl", orogl),
+        ("orogm", orogm),
+    ):
+        require_arg(req_val, name=req_name, func_name="diagnose_geopotential_gradient")
     return _run_fused_geo_pgf(
-        t, tl, tm, prel, prem, orogl, orogm,
+        eff_t, tl, tm, prel, prem, orogl, orogm,
         ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients,
-        surface_pressure=surface_pressure, ps=ps, q=q, ql=ql, qm=qm,
+        surface_pressure=surface_pressure, ps=ps, q=eff_q, ql=ql, qm=qm,
         vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis,
         chunks=chunks, constants=constants, hd_constants=hd_constants,
         max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
@@ -817,20 +885,17 @@ def diagnose_geopotential_gradient(
 
 
 def diagnose_pressure_gradient_force(
-    t: Any,
-    tl: Any,
-    tm: Any,
-    prel: Any,
-    prem: Any,
-    orogl: Any,
-    orogm: Any,
+    temperature: Any = None,
+    tl: Any = None,
+    tm: Any = None,
+    prel: Any = None,
+    prem: Any = None,
+    orogl: Any = None,
+    orogm: Any = None,
     *,
-    ak: Any = None,
-    bk: Any = None,
     hybrid_coefficients: Any = None,
     surface_pressure: Any = None,
-    ps: Any = None,
-    q: Any = None,
+    specific_humidity: Any = None,
     ql: Any = None,
     qm: Any = None,
     vertical_dim: str | None = None,
@@ -843,12 +908,44 @@ def diagnose_pressure_gradient_force(
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    t: Any = None,
+    ak: Any = None,
+    bk: Any = None,
+    ps: Any = None,
+    q: Any = None,
 ) -> dict[str, Any]:
-    """Fused single-pass ``GPHPRE + GPGRXYB + GPRCP + GPGRGEO + GPGRP`` PGF diagnostic."""
+    """Fused single-pass ``GPHPRE + GPGRXYB + GPRCP + GPGRGEO + GPGRP`` PGF diagnostic.
+
+    Canonical parameters ``temperature``, ``specific_humidity``, ``surface_pressure``, and
+    ``hybrid_coefficients`` replace deprecated aliases ``t``, ``q``, ``ps``, and ``ak``/``bk``.
+    """
+    eff_t = resolve_required_alias(
+        temperature,
+        t,
+        canonical_name="temperature",
+        alias_name="t",
+        func_name="diagnose_pressure_gradient_force",
+    )
+    eff_q = resolve_alias(
+        specific_humidity,
+        q,
+        canonical_name="specific_humidity",
+        alias_name="q",
+        func_name="diagnose_pressure_gradient_force",
+    )
+    for req_name, req_val in (
+        ("tl", tl),
+        ("tm", tm),
+        ("prel", prel),
+        ("prem", prem),
+        ("orogl", orogl),
+        ("orogm", orogm),
+    ):
+        require_arg(req_val, name=req_name, func_name="diagnose_pressure_gradient_force")
     return _run_fused_geo_pgf(
-        t, tl, tm, prel, prem, orogl, orogm,
+        eff_t, tl, tm, prel, prem, orogl, orogm,
         ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients,
-        surface_pressure=surface_pressure, ps=ps, q=q, ql=ql, qm=qm,
+        surface_pressure=surface_pressure, ps=ps, q=eff_q, ql=ql, qm=qm,
         vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis,
         chunks=chunks, constants=constants, hd_constants=hd_constants,
         max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
@@ -863,11 +960,8 @@ def diagnose_gpcty(
     prel: Any,
     prem: Any,
     *,
-    ak: Any = None,
-    bk: Any = None,
     hybrid_coefficients: Any = None,
     surface_pressure: Any = None,
-    ps: Any = None,
     pevt: Any = None,
     dphycty: Any = None,
     ldrubc: bool = False,
@@ -880,12 +974,23 @@ def diagnose_gpcty(
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    ak: Any = None,
+    bk: Any = None,
+    ps: Any = None,
 ) -> dict[str, Any]:
-    """Diagnose all 7 CY49R1 ``GPCTY`` continuity vertical velocities and mass convergence."""
+    """Diagnose all 7 CY49R1 ``GPCTY`` continuity vertical velocities and mass convergence.
+
+    Canonical parameters ``hybrid_coefficients`` and ``surface_pressure`` replace
+    deprecated aliases ``ak``/``bk`` and ``ps``.
+    """
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
-    ps_arg = _resolve_ps_arg(surface_pressure, ps)
+    ps_arg = _resolve_ps_arg(surface_pressure, ps, func_name="diagnose_gpcty")
     ak_arr, bk_arr = _resolve_hybrid_ab(
-        u, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients
+        u,
+        hybrid_coefficients=hybrid_coefficients,
+        ak=ak,
+        bk=bk,
+        func_name="diagnose_gpcty",
     )
     native_fn = load_native_fn("gpcty")
 
@@ -952,13 +1057,10 @@ def diagnose_gpcty(
 
 
 def diagnose_gppwc(
-    q: Any,
+    specific_humidity: Any = None,
     *,
-    ak: Any = None,
-    bk: Any = None,
     hybrid_coefficients: Any = None,
     surface_pressure: Any = None,
-    ps: Any = None,
     presh: Any = None,
     half_pressures: Any = None,
     vertical_dim: str | None = None,
@@ -970,8 +1072,23 @@ def diagnose_gppwc(
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    q: Any = None,
+    ak: Any = None,
+    bk: Any = None,
+    ps: Any = None,
 ) -> Any:
-    """Diagnose CY49R1 ``GPPWC`` cumulative top-down column tracer mass [kg m-2]."""
+    """Diagnose CY49R1 ``GPPWC`` cumulative top-down column tracer mass [kg m-2].
+
+    Canonical parameters ``specific_humidity``, ``hybrid_coefficients``, and
+    ``surface_pressure`` replace deprecated aliases ``q``, ``ak``/``bk``, and ``ps``.
+    """
+    eff_q = resolve_required_alias(
+        specific_humidity,
+        q,
+        canonical_name="specific_humidity",
+        alias_name="q",
+        func_name="diagnose_gppwc",
+    )
     resolved_tc = coerce_constants(constants)
     ph_arg = presh if presh is not None else half_pressures
     native_fn = load_native_fn("gppwc")
@@ -987,8 +1104,8 @@ def diagnose_gppwc(
 
     if ph_arg is not None:
         out = run_multi_field_column_op(
-            q,
-            full_items=(("q", q, "float"),),
+            eff_q,
+            full_items=(("q", eff_q, "float"),),
             half_items=(("presh", ph_arg, "float"),),
             sfc_items=(),
             kernel=lambda full, half, _sfc: {
@@ -1012,13 +1129,17 @@ def diagnose_gppwc(
         )
         return out["pwch"]
 
-    ps_arg = _resolve_ps_arg(surface_pressure, ps)
+    ps_arg = _resolve_ps_arg(surface_pressure, ps, func_name="diagnose_gppwc")
     ak_arr, bk_arr = _resolve_hybrid_ab(
-        q, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients
+        eff_q,
+        hybrid_coefficients=hybrid_coefficients,
+        ak=ak,
+        bk=bk,
+        func_name="diagnose_gppwc",
     )
     out = run_multi_field_column_op(
-        q,
-        full_items=(("q", q, "float"),),
+        eff_q,
+        full_items=(("q", eff_q, "float"),),
         half_items=(),
         sfc_items=(("ps", ps_arg, "f64"),),
         kernel=lambda full, _half, sfc: {
@@ -1052,11 +1173,8 @@ def diagnose_gppwc(
 def diagnose_gptco3(
     o3: Any,
     *,
-    ak: Any = None,
-    bk: Any = None,
     hybrid_coefficients: Any = None,
     surface_pressure: Any = None,
-    ps: Any = None,
     delp: Any = None,
     vertical_dim: str | None = None,
     axis: int = -1,
@@ -1066,8 +1184,15 @@ def diagnose_gptco3(
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    ak: Any = None,
+    bk: Any = None,
+    ps: Any = None,
 ) -> Any:
-    """Diagnose CY49R1 ``GPTCO3`` total column ozone/tracer mass [kg m-2]."""
+    """Diagnose CY49R1 ``GPTCO3`` total column ozone/tracer mass [kg m-2].
+
+    Canonical parameters ``hybrid_coefficients`` and ``surface_pressure`` replace
+    deprecated aliases ``ak``/``bk`` and ``ps``.
+    """
     resolved_tc = coerce_constants(constants)
     native_fn = load_native_fn("gptco3")
     has_hybrid = (
@@ -1107,9 +1232,13 @@ def diagnose_gptco3(
         )
         return out["tco3"]
 
-    ps_arg = _resolve_ps_arg(surface_pressure, ps)
+    ps_arg = _resolve_ps_arg(surface_pressure, ps, func_name="diagnose_gptco3")
     ak_arr, bk_arr = _resolve_hybrid_ab(
-        o3, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients
+        o3,
+        hybrid_coefficients=hybrid_coefficients,
+        ak=ak,
+        bk=bk,
+        func_name="diagnose_gptco3",
     )
     out = run_multi_field_column_op(
         o3,

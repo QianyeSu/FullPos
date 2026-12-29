@@ -390,3 +390,52 @@ RUN echo "ok"
     scan_errs = guardrails.scan_dockerfile_supply_chain(tmp_path)
     assert scan_errs and all(".github/docker/Dockerfile.bad:" in e for e in scan_errs)
 
+
+def test_public_param_naming_guardrail_rejects_legacy_and_allows_canonical() -> None:
+    sample = """
+def good_fn(temperature, specific_humidity, *, surface_pressure=None, hybrid_coefficients=None, latitudes=None, longitudes=None, land_sea_mask=None, source_mask=None, vertical_dim=None, axis=-1):
+    return None
+
+def bad_pos_fn(t, q, sp, lsm):
+    return None
+
+def bad_kw_fn(field, *, ps=None, ak=None, bk=None, src_mask=None, dim=None, lat=None, lon=None):
+    return None
+
+def allowlisted_kw_fn(field, *, surface_pressure=None, sp=None):
+    return None
+
+def allowlisted_pos_violation(sp):
+    return None
+
+def _private_helper(t, q, sp):
+    return None
+"""
+    allow = {
+        "allowlisted_kw_fn": frozenset({"sp"}),
+        "allowlisted_pos_violation": frozenset({"sp"}),
+    }
+    errors = guardrails.check_public_param_naming_source(
+        sample, "sample.py", allowlist=allow
+    )
+    assert not any("good_fn" in e for e in errors)
+    assert not any("allowlisted_kw_fn" in e for e in errors)
+    assert not any("_private_helper" in e for e in errors)
+    assert any("bad_pos_fn() uses 't'" in e and "temperature" in e for e in errors)
+    assert any("bad_pos_fn() uses 'q'" in e and "specific_humidity" in e for e in errors)
+    assert any("bad_pos_fn() uses 'sp'" in e and "surface_pressure" in e for e in errors)
+    assert any("bad_pos_fn() uses 'lsm'" in e and "land_sea_mask" in e for e in errors)
+    assert any("bad_kw_fn() uses legacy parameter 'ps'" in e for e in errors)
+    assert any("bad_kw_fn() uses legacy parameter 'ak'" in e for e in errors)
+    assert any("bad_kw_fn() uses legacy parameter 'src_mask'" in e for e in errors)
+    assert any("bad_kw_fn() uses legacy parameter 'dim'" in e for e in errors)
+    assert any(
+        "allowlisted_pos_violation() uses 'sp'" in e and "keyword-only" in e
+        for e in errors
+    )
+
+
+def test_live_src_fullpos_passes_public_param_naming() -> None:
+    assert guardrails.scan_public_param_naming(REPO_ROOT) == []
+
+

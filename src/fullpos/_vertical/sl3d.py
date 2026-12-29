@@ -9,6 +9,11 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._param_aliases import (
+    resolve_alias,
+    resolve_pair_alias,
+    resolve_required_alias,
+)
 from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..grids import (
@@ -1087,10 +1092,11 @@ def apply_qm_limiter(
     *,
     vetah=None,
     conserve_vertical: bool = True,
-    dim: str | None = None,
+    vertical_dim: str | None = None,
     axis: int = 0,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    dim: str | None = None,
 ):
     """Apply the OpenIFS CY50R1 ``LAQMLIMITER`` (``LDQM3DCONS``) vertical ILMC mass-conserving
     Bermejo–Staniforth quasi-monotone limiter along the vertical dimension.
@@ -1105,16 +1111,23 @@ def apply_qm_limiter(
     conserve_vertical : bool, default True
         When ``True``, propagate clamping overshoot/undershoot top-down along the
         vertical axis using ILMC excess redistribution.
-    dim : str, optional
+    vertical_dim : str, optional
         Vertical dimension name for ``xarray.DataArray`` inputs. If omitted, inferred
-        from standard vertical dimension names or ``axis``.
+        from standard vertical dimension names or ``axis``. (Deprecated alias: ``dim``.)
     axis : int, default 0
-        Vertical axis index for NumPy inputs (or fallback when ``dim`` is omitted).
+        Vertical axis index for NumPy inputs (or fallback when ``vertical_dim`` is omitted).
     num_threads : int, optional
         Scoped Rayon thread override for this call.
     keep_attrs : bool, default True
         Preserve ``xarray.DataArray`` metadata and append provenance to ``history``.
     """
+    dim = resolve_alias(
+        vertical_dim,
+        dim,
+        canonical_name="vertical_dim",
+        alias_name="dim",
+        func_name="apply_qm_limiter",
+    )
     vetah_arr = _normalize_vetah(vetah)
     is_xr = is_dataarray(field)
 
@@ -1320,15 +1333,14 @@ def _eval_query_chunks_many(
 
 def interpolate_3d_points(
     data,
-    lat,
-    lon,
+    latitudes=None,
+    longitudes=None,
     level=None,
     *,
     source_grid=None,
     levels=None,
-    ak=None,
-    bk=None,
-    sp=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
     method: str = "cubic_qm",
     stencil: str | None = None,
     vertical_coord: str = "auto",
@@ -1339,8 +1351,6 @@ def interpolate_3d_points(
     source_lats=None,
     source_lons=None,
     source_pl=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
     chunks: Any = None,
     chunk_size: int | None = None,
     max_mem: int | float | str | None = None,
@@ -1359,8 +1369,13 @@ def interpolate_3d_points(
     two_dimensional: bool = False,
     budget: Any = None,
     policy: Any = None,
+    lat=None,
+    lon=None,
+    ak=None,
+    bk=None,
+    sp=None,
 ):
-    """Interpolate 3D or batched 4D atmospheric fields at arbitrary ``(lat, lon, level)`` points.
+    """Interpolate 3D or batched 4D atmospheric fields at arbitrary ``(latitudes, longitudes, level)`` points.
 
     Uses the Pure-Rust OpenIFS CY49R1/CY50R1 Semi-Lagrangian engine with across-pole
     ``SLEXTPOL`` virtual rows and periodic longitude wrapping:
@@ -1396,7 +1411,42 @@ def interpolate_3d_points(
     or packed reduced Gaussian ``(nlev, npoints)`` / ``(nbatch, nlev, npoints)``) and
     ``xarray.DataArray`` / ``xarray.Dataset`` (Dataset variables share precomputed 3D
     stencil weights once via ``Sl3dPlan``).
+
+    Canonical parameters ``latitudes``, ``longitudes``, ``hybrid_coefficients``, and
+    ``surface_pressure`` replace deprecated aliases ``lat``, ``lon``, ``ak``/``bk``, and ``sp``.
     """
+    lat = resolve_required_alias(
+        latitudes,
+        lat,
+        canonical_name="latitudes",
+        alias_name="lat",
+        func_name="interpolate_3d_points",
+    )
+    lon = resolve_required_alias(
+        longitudes,
+        lon,
+        canonical_name="longitudes",
+        alias_name="lon",
+        func_name="interpolate_3d_points",
+    )
+    hybrid_coefficients = resolve_pair_alias(
+        hybrid_coefficients,
+        ak,
+        bk,
+        canonical_name="hybrid_coefficients",
+        first_alias_name="ak",
+        second_alias_name="bk",
+        func_name="interpolate_3d_points",
+    )
+    ak = bk = None
+    surface_pressure = resolve_alias(
+        surface_pressure,
+        sp,
+        canonical_name="surface_pressure",
+        alias_name="sp",
+        func_name="interpolate_3d_points",
+    )
+    sp = None
     norm_method, norm_stencil = _normalize_method(method, stencil)
     norm_bounds = _normalize_bounds(bounds)
     vetah_arr = _normalize_vetah(vetah)
@@ -2522,15 +2572,14 @@ def _slice_traj_stddis(val: Any, q_shape: tuple[int, ...], sl: tuple[Any, ...]) 
 
 def sample_trajectories(
     data,
-    lats,
-    lons,
+    latitudes=None,
+    longitudes=None,
     levels=None,
     *,
     source_grid=None,
     source_levels=None,
-    ak=None,
-    bk=None,
-    sp=None,
+    hybrid_coefficients=None,
+    surface_pressure=None,
     method: str = "cubic_qm",
     stencil: str | None = None,
     vertical_coord: str = "auto",
@@ -2542,8 +2591,6 @@ def sample_trajectories(
     source_lats=None,
     source_lons=None,
     source_pl=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
     chunks: Any = None,
     chunk_size: int | None = None,
     max_mem: int | float | str | None = None,
@@ -2562,6 +2609,11 @@ def sample_trajectories(
     two_dimensional: bool = False,
     budget: Any = None,
     policy: Any = None,
+    lats=None,
+    lons=None,
+    ak=None,
+    bk=None,
+    sp=None,
 ):
     """Sample 3D or 4D atmospheric fields along Lagrangian trajectories or tracks.
 
@@ -2570,12 +2622,47 @@ def sample_trajectories(
     cyclone tracks) across static 3D fields ``(nlev, ...)`` and time-varying 4D
     fields ``(n_time, nlev, ...)``.
 
-    When ``lats``/``lons``/``levels`` are ``xarray.DataArray`` objects (or when
+    When ``latitudes``/``longitudes``/``levels`` are ``xarray.DataArray`` objects (or when
     ``data`` is an ``xarray.DataArray`` / ``xarray.Dataset``), preserves
     ``trajectory`` and ``time`` dimensions, coordinates, and CF metadata
     attributes, and shares precomputed 3D stencil weights across ``Dataset``
     variables.
+
+    Canonical parameters ``latitudes``, ``longitudes``, ``hybrid_coefficients``, and
+    ``surface_pressure`` replace deprecated aliases ``lats``, ``lons``, ``ak``/``bk``, and ``sp``.
     """
+    lats = resolve_required_alias(
+        latitudes,
+        lats,
+        canonical_name="latitudes",
+        alias_name="lats",
+        func_name="sample_trajectories",
+    )
+    lons = resolve_required_alias(
+        longitudes,
+        lons,
+        canonical_name="longitudes",
+        alias_name="lons",
+        func_name="sample_trajectories",
+    )
+    hybrid_coefficients = resolve_pair_alias(
+        hybrid_coefficients,
+        ak,
+        bk,
+        canonical_name="hybrid_coefficients",
+        first_alias_name="ak",
+        second_alias_name="bk",
+        func_name="sample_trajectories",
+    )
+    ak = bk = None
+    surface_pressure = resolve_alias(
+        surface_pressure,
+        sp,
+        canonical_name="surface_pressure",
+        alias_name="sp",
+        func_name="sample_trajectories",
+    )
+    sp = None
     norm_method, norm_stencil = _normalize_method(method, stencil)
     norm_bounds = _normalize_bounds(bounds)
     vetah_arr = _normalize_vetah(vetah)
@@ -2636,13 +2723,10 @@ def sample_trajectories(
             res_out = interpolate_3d_points(
                 data,
                 lats,
-                lon=lons,
+                lons,
                 level=levels,
                 source_grid=source_grid,
                 levels=source_levels,
-                ak=ak,
-                bk=bk,
-                sp=sp,
                 method=norm_method,
                 stencil=norm_stencil,
                 vertical_coord=vertical_coord,

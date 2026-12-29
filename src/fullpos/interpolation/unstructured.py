@@ -33,6 +33,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._param_aliases import resolve_alias
 from .._resource_budget import _validate_chunk_size_arg
 from .._xarray_compat import (
     import_xarray,
@@ -700,14 +701,15 @@ def knn_interpolate(
     pick: str = "n_closest", k: int = 4, radius_m: float | None = None,
     weighting: str = "inverse_distance", weight_radius_m: float | None = None,
     power: float | None = None, sigma_m: float | None = None, delta_m: float | None = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
-    src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
+    source_mask: Any = None,
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     cressman_fallback_nearest: bool = True, stable_ties: bool = True,
     distance_tolerance_m: float | None = None, weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -718,14 +720,15 @@ def knn_interpolate(
     pick: str = "n_closest", k: int = 4, radius_m: float | None = None,
     weighting: str = "inverse_distance", weight_radius_m: float | None = None,
     power: float | None = None, sigma_m: float | None = None, delta_m: float | None = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
-    src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
+    source_mask: Any = None,
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     cressman_fallback_nearest: bool = True, stable_ties: bool = True,
     distance_tolerance_m: float | None = None, weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> xr.Dataset: ...
 
 
@@ -736,14 +739,15 @@ def knn_interpolate(
     pick: str = "n_closest", k: int = 4, radius_m: float | None = None,
     weighting: str = "inverse_distance", weight_radius_m: float | None = None,
     power: float | None = None, sigma_m: float | None = None, delta_m: float | None = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
-    src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, lsm_adjustment: float = 0.2,
+    source_mask: Any = None,
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     cressman_fallback_nearest: bool = True, stable_ties: bool = True,
     distance_tolerance_m: float | None = None, weight_prune_epsilon: float | None = None,
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -764,10 +768,9 @@ def knn_interpolate(
     power: float | None = None,
     sigma_m: float | None = None,
     delta_m: float | None = None,
-    src_lsm=None,
+    source_land_sea_mask=None,
     tgt_lsm=None,
     lsm_adjustment: float = 0.2,
-    src_mask=None,
     source_mask=None,
     missing_mode: str = "missing_if_heaviest",
     missing_policy: str | None = None,
@@ -783,6 +786,8 @@ def knn_interpolate(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    src_lsm=None,
+    src_mask=None,
 ):
     """ECMWF ``MIR 1.30.2`` K-Nearest Neighbors interpolation (native ``f32``/``f64``).
 
@@ -793,11 +798,23 @@ def knn_interpolate(
     ``"inverse_distance_squared"``, ``"shepard"``/``"reciprocal"``, ``"gaussian"``,
     ``"cressman"``, ``"climate_filter"``, ``"no_weighting"``, ``"pseudo_laplace"``,
     ``"nearest_neighbour"``, ``"nearest_lsm"``, ``"nearest_lsm_lowest_index"``),
-    coastal land-sea mask weighting (``src_lsm``/``tgt_lsm`` + ``lsm_adjustment``),
-    and 1D/2D per-field ``src_mask`` with all 4 ``missing_mode`` policies.
+    coastal land-sea mask weighting (``source_land_sea_mask``/``tgt_lsm`` + ``lsm_adjustment``),
+    and 1D/2D per-field ``source_mask`` with all 4 ``missing_mode`` policies.
     """
-    if src_mask is not None and source_mask is not None:
-        raise ValueError("pass either src_mask or source_mask, not both")
+    src_lsm = resolve_alias(
+        source_land_sea_mask,
+        src_lsm,
+        canonical_name="source_land_sea_mask",
+        alias_name="src_lsm",
+        func_name="knn_interpolate",
+    )
+    raw_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="knn_interpolate",
+    )
     _validate_chunk_size_arg(chunk_size, 1)
     eff_radius_m = _optional_float_no_bool(radius_m, "radius_m")
     eff_weight_radius_m = _optional_float_no_bool(weight_radius_m, "weight_radius_m")
@@ -807,7 +824,6 @@ def knn_interpolate(
     eff_lsm_adj = _float_no_bool(lsm_adjustment, "lsm_adjustment")
     eff_dist_tol = _optional_float_no_bool(distance_tolerance_m, "distance_tolerance_m")
     eff_prune_eps = _optional_float_no_bool(weight_prune_epsilon, "weight_prune_epsilon")
-    raw_mask = src_mask if src_mask is not None else source_mask
     policy = _resolve_unstructured_policy(
         missing_mode=missing_mode,
         missing_policy=missing_policy,
@@ -901,11 +917,12 @@ def knn_interpolate(
 def restructure_interpolate(
     values: xr.DataArray, *, source_grid: Any = None, target_grid: Any = None,
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
-    max_distance_m: float | None = None, src_mask: Any = None, source_mask: Any = None,
+    max_distance_m: float | None = None, source_mask: Any = None,
     fill_value: float = float("nan"), axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
     num_threads: int | None = None, keep_attrs: bool = True,
     variables: Any = None, skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -913,11 +930,12 @@ def restructure_interpolate(
 def restructure_interpolate(
     values: xr.Dataset, *, source_grid: Any = None, target_grid: Any = None,
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
-    max_distance_m: float | None = None, src_mask: Any = None, source_mask: Any = None,
+    max_distance_m: float | None = None, source_mask: Any = None,
     fill_value: float = float("nan"), axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
     num_threads: int | None = None, keep_attrs: bool = True,
     variables: Any = None, skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> xr.Dataset: ...
 
 
@@ -925,11 +943,12 @@ def restructure_interpolate(
 def restructure_interpolate(
     values: np.ndarray[Any, Any], *, source_grid: Any = None, target_grid: Any = None,
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
-    max_distance_m: float | None = None, src_mask: Any = None, source_mask: Any = None,
+    max_distance_m: float | None = None, source_mask: Any = None,
     fill_value: float = float("nan"), axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
     num_threads: int | None = None, keep_attrs: bool = True,
     variables: Any = None, skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -943,7 +962,6 @@ def restructure_interpolate(
     target_lats=None,
     target_lons=None,
     max_distance_m: float | None = None,
-    src_mask=None,
     source_mask=None,
     fill_value: float = float("nan"),
     axis: int | tuple[int, ...] = -1,
@@ -953,6 +971,7 @@ def restructure_interpolate(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    src_mask=None,
 ):
     """ECMWF ``MIR#102`` ``Restructure`` inverse nearest-target placement (native ``f32``/``f64``).
 
@@ -960,12 +979,16 @@ def restructure_interpolate(
     grid points within optional ``max_distance_m`` [meters], leaving untouched target
     cells at ``fill_value`` (default ``NaN``).
     """
-    if src_mask is not None and source_mask is not None:
-        raise ValueError("pass either src_mask or source_mask, not both")
+    raw_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="restructure_interpolate",
+    )
     _validate_chunk_size_arg(chunk_size, 1)
     eff_max_dist = _optional_float_no_bool(max_distance_m, "max_distance_m")
     eff_fill_value = _float_no_bool(fill_value, "fill_value")
-    raw_mask = src_mask if src_mask is not None else source_mask
 
     tgt = _resolve_target_geometry(
         target_grid=target_grid, target_lats=target_lats, target_lons=target_lons
@@ -1018,7 +1041,7 @@ def voronoi_interpolate(
     values: xr.DataArray, *, source_grid: Any = None, target_grid: Any = None,
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
     stat: str | None = None, src_areas: Any = None, src_weights: Any = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, source_mask: Any = None,
     missing_policy: str | None = None, nonlinear: str | None = None,
     max_distance_m: float | None = None, fill_unassigned_nearest: bool | None = None,
     mir_tie_tolerance_m: float | None = None, lsm_weight_adjustment: float | None = None,
@@ -1026,6 +1049,7 @@ def voronoi_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -1034,7 +1058,7 @@ def voronoi_interpolate(
     values: xr.Dataset, *, source_grid: Any = None, target_grid: Any = None,
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
     stat: str | None = None, src_areas: Any = None, src_weights: Any = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, source_mask: Any = None,
     missing_policy: str | None = None, nonlinear: str | None = None,
     max_distance_m: float | None = None, fill_unassigned_nearest: bool | None = None,
     mir_tie_tolerance_m: float | None = None, lsm_weight_adjustment: float | None = None,
@@ -1042,6 +1066,7 @@ def voronoi_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> xr.Dataset: ...
 
 
@@ -1050,7 +1075,7 @@ def voronoi_interpolate(
     values: np.ndarray[Any, Any], *, source_grid: Any = None, target_grid: Any = None,
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
     stat: str | None = None, src_areas: Any = None, src_weights: Any = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, source_mask: Any = None,
     missing_policy: str | None = None, nonlinear: str | None = None,
     max_distance_m: float | None = None, fill_unassigned_nearest: bool | None = None,
     mir_tie_tolerance_m: float | None = None, lsm_weight_adjustment: float | None = None,
@@ -1058,6 +1083,7 @@ def voronoi_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1073,9 +1099,8 @@ def voronoi_interpolate(
     stat: str | None = None,
     src_areas=None,
     src_weights=None,
-    src_lsm=None,
+    source_land_sea_mask=None,
     tgt_lsm=None,
-    src_mask=None,
     source_mask=None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
@@ -1092,6 +1117,8 @@ def voronoi_interpolate(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    src_lsm=None,
+    src_mask=None,
 ):
     """ECMWF ``MIR 1.30.2`` ``VoronoiMethod`` & ``VoronoiStatistics`` (native ``f32``/``f64``).
 
@@ -1103,15 +1130,26 @@ def voronoi_interpolate(
     Automatically uses ``source_grid.cell_areas`` on :class:`UnstructuredGrid` and
     :class:`CurvilinearGrid` when explicit ``src_weights``/``src_areas`` are omitted.
     """
-    if src_mask is not None and source_mask is not None:
-        raise ValueError("pass either src_mask or source_mask, not both")
+    src_lsm = resolve_alias(
+        source_land_sea_mask,
+        src_lsm,
+        canonical_name="source_land_sea_mask",
+        alias_name="src_lsm",
+        func_name="voronoi_interpolate",
+    )
+    raw_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="voronoi_interpolate",
+    )
     if src_areas is not None and src_weights is not None:
         raise ValueError("pass either src_areas or src_weights, not both")
     _validate_chunk_size_arg(chunk_size, 1)
     eff_max_dist = _optional_float_no_bool(max_distance_m, "max_distance_m")
     eff_tie_tol = _optional_float_no_bool(mir_tie_tolerance_m, "mir_tie_tolerance_m")
     eff_lsm_adj = _optional_float_no_bool(lsm_weight_adjustment, "lsm_weight_adjustment")
-    raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,
         missing_policy=missing_policy,
@@ -1472,7 +1510,7 @@ def fe_interpolate(
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
     triangles: Any = None, quads: Any = None, cell_offsets: Any = None, cell_vertices: Any = None,
     ny: int | None = None, nx: int | None = None, periodic_x: bool | None = None, tripolar_north: bool | None = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, source_mask: Any = None,
     quad_mode: str = "isoparametric", projection_fail: str = "missing_value",
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0, validate_mesh: bool = False,
@@ -1482,6 +1520,7 @@ def fe_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -1491,7 +1530,7 @@ def fe_interpolate(
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
     triangles: Any = None, quads: Any = None, cell_offsets: Any = None, cell_vertices: Any = None,
     ny: int | None = None, nx: int | None = None, periodic_x: bool | None = None, tripolar_north: bool | None = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, source_mask: Any = None,
     quad_mode: str = "isoparametric", projection_fail: str = "missing_value",
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0, validate_mesh: bool = False,
@@ -1501,6 +1540,7 @@ def fe_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> xr.Dataset: ...
 
 
@@ -1510,7 +1550,7 @@ def fe_interpolate(
     source_lats: Any = None, source_lons: Any = None, target_lats: Any = None, target_lons: Any = None,
     triangles: Any = None, quads: Any = None, cell_offsets: Any = None, cell_vertices: Any = None,
     ny: int | None = None, nx: int | None = None, periodic_x: bool | None = None, tripolar_north: bool | None = None,
-    src_lsm: Any = None, tgt_lsm: Any = None, src_mask: Any = None, source_mask: Any = None,
+    source_land_sea_mask: Any = None, tgt_lsm: Any = None, source_mask: Any = None,
     quad_mode: str = "isoparametric", projection_fail: str = "missing_value",
     missing_mode: str = "missing_if_heaviest", missing_policy: str | None = None, nonlinear: str | None = None,
     lsm_weight_adjustment: float = 0.0, validate_mesh: bool = False,
@@ -1520,6 +1560,7 @@ def fe_interpolate(
     axis: int | tuple[int, ...] = -1, chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None, num_threads: int | None = None,
     keep_attrs: bool = True, variables: Any = None, skip_non_horizontal: bool = True,
+    src_lsm: Any = None, src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1540,9 +1581,8 @@ def fe_interpolate(
     nx: int | None = None,
     periodic_x: bool | None = None,
     tripolar_north: bool | None = None,
-    src_lsm=None,
+    source_land_sea_mask=None,
     tgt_lsm=None,
-    src_mask=None,
     source_mask=None,
     quad_mode: str = "isoparametric",
     projection_fail: str = "missing_value",
@@ -1564,6 +1604,8 @@ def fe_interpolate(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    src_lsm=None,
+    src_mask=None,
 ):
     """ECMWF ``MIR 1.30.2`` ``FiniteElement`` interpolation (native ``f32``/``f64``).
 
@@ -1572,15 +1614,26 @@ def fe_interpolate(
     spherical meshes such as NEMO / ``ORCA`` tripolar ocean grids
     (:class:`CurvilinearGrid` with ``periodic_x`` and ``tripolar_north``).
     """
-    if src_mask is not None and source_mask is not None:
-        raise ValueError("pass either src_mask or source_mask, not both")
+    src_lsm = resolve_alias(
+        source_land_sea_mask,
+        src_lsm,
+        canonical_name="source_land_sea_mask",
+        alias_name="src_lsm",
+        func_name="fe_interpolate",
+    )
+    raw_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="fe_interpolate",
+    )
     _validate_chunk_size_arg(chunk_size, 1)
     eff_lsm_adj = _float_no_bool(lsm_weight_adjustment, "lsm_weight_adjustment")
     eff_eps = _optional_float_no_bool(epsilon, "epsilon")
     eff_prune_eps = _optional_float_no_bool(weight_prune_epsilon, "weight_prune_epsilon")
     _optional_float_no_bool(semi_major_axis, "semi_major_axis")
     _optional_float_no_bool(semi_minor_axis, "semi_minor_axis")
-    raw_mask = src_mask if src_mask is not None else source_mask
     policy = _resolve_unstructured_policy(
         missing_mode=missing_mode,
         missing_policy=missing_policy,

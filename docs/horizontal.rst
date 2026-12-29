@@ -369,9 +369,8 @@ mass-conserving bounds- and positivity-preservation filters over area weights
    q_ll = mass_weighted_conservative_interpolate(
        q_o320,
        target_grid="LL0.25",
-       sp=sp_o320,
-       a=ak,
-       b=bk,
+       surface_pressure=sp_o320,
+       hybrid_coefficients=(ak, bk),
        order=2,
        property_preservation="caas",
        min_val=0.0,

@@ -85,7 +85,7 @@ def test_validation_errors() -> None:
         conservative_interpolate(
             arr, source_grid="LL45.0", target_grid="LL90.0", order=2, stat="max"
         )
-    with pytest.raises(ValueError, match="src_mask or source_mask"):
+    with pytest.raises(TypeError, match="source_mask.*src_mask"):
         gridbox_statistics(
             arr,
             source_grid="LL45.0",

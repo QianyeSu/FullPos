@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ._param_aliases import resolve_required_alias
 from ._xarray_compat import is_xarray
 
 EARTH_RADIUS_ECMWF = 6_371_229.0
@@ -2840,8 +2841,8 @@ class CurvilinearGrid:
 
 
 def unstructured_grid(
-    lats,
-    lons,
+    latitudes=None,
+    longitudes=None,
     *,
     cell_areas=None,
     triangles=None,
@@ -2849,11 +2850,27 @@ def unstructured_grid(
     cell_offsets=None,
     cell_vertices=None,
     name: str = "unstructured",
+    lats=None,
+    lons=None,
 ) -> UnstructuredGrid:
     """Construct a validated :class:`UnstructuredGrid` point cloud or FE mesh."""
+    lats_val = resolve_required_alias(
+        latitudes,
+        lats,
+        canonical_name="latitudes",
+        alias_name="lats",
+        func_name="unstructured_grid",
+    )
+    lons_val = resolve_required_alias(
+        longitudes,
+        lons,
+        canonical_name="longitudes",
+        alias_name="lons",
+        func_name="unstructured_grid",
+    )
     return UnstructuredGrid(
-        lats=lats,
-        lons=lons,
+        lats=lats_val,
+        lons=lons_val,
         cell_areas=cell_areas,
         triangles=triangles,
         quads=quads,

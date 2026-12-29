@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
+from .._param_aliases import require_arg, resolve_required_alias
 from .._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
@@ -240,17 +241,17 @@ def _wrap_multi_outputs(
 def diagnose_surface_kinematic_fluxes(
     u: Any,
     v: Any,
-    t: Any,
-    q: Any,
-    ps: Any,
-    cptgz_lev: Any,
-    cpts: Any,
-    qs: Any,
-    cfm: Any,
-    cfh: Any,
-    cfq: Any,
-    cair: Any,
-    csat: Any,
+    temperature: Any = None,
+    specific_humidity: Any = None,
+    surface_pressure: Any = None,
+    cptgz_lev: Any = None,
+    cpts: Any = None,
+    qs: Any = None,
+    cfm: Any = None,
+    cfh: Any = None,
+    cfq: Any = None,
+    cair: Any = None,
+    csat: Any = None,
     *,
     u_curr: Any = None,
     v_curr: Any = None,
@@ -265,8 +266,47 @@ def diagnose_surface_kinematic_fluxes(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    t: Any = None,
+    q: Any = None,
+    ps: Any = None,
 ) -> Any:
-    """Diagnose surface kinematic fluxes ``(kmfl, khfl, kqfl)`` via OpenIFS CY50R1 ``VSFLX``."""
+    """Diagnose surface kinematic fluxes ``(kmfl, khfl, kqfl)`` via OpenIFS CY50R1 ``VSFLX``.
+
+    Canonical parameters ``temperature``, ``specific_humidity``, and ``surface_pressure``
+    replace the deprecated aliases ``t``, ``q``, and ``ps``.
+    """
+    eff_t = resolve_required_alias(
+        temperature,
+        t,
+        canonical_name="temperature",
+        alias_name="t",
+        func_name="diagnose_surface_kinematic_fluxes",
+    )
+    eff_q = resolve_required_alias(
+        specific_humidity,
+        q,
+        canonical_name="specific_humidity",
+        alias_name="q",
+        func_name="diagnose_surface_kinematic_fluxes",
+    )
+    eff_ps = resolve_required_alias(
+        surface_pressure,
+        ps,
+        canonical_name="surface_pressure",
+        alias_name="ps",
+        func_name="diagnose_surface_kinematic_fluxes",
+    )
+    for req_name, req_val in (
+        ("cptgz_lev", cptgz_lev),
+        ("cpts", cpts),
+        ("qs", qs),
+        ("cfm", cfm),
+        ("cfh", cfh),
+        ("cfq", cfq),
+        ("cair", cair),
+        ("csat", csat),
+    ):
+        require_arg(req_val, name=req_name, func_name="diagnose_surface_kinematic_fluxes")
     eff_dt = _validate_pos_scalar(dt, "dt")
     eff_rvdifts = _validate_pos_scalar(rvdifts, "rvdifts")
     resolved_ls = coerce_land_surface_constants(land_constants)
@@ -281,7 +321,7 @@ def diagnose_surface_kinematic_fluxes(
     )
     prim, extras = _prepare_pointwise_inputs(
         u,
-        (v, t, q, ps, cptgz_lev, cpts, qs, cfm, cfh, cfq, cair, csat, u_curr, v_curr),
+        (v, eff_t, eff_q, eff_ps, cptgz_lev, cpts, qs, cfm, cfh, cfq, cair, csat, u_curr, v_curr),
     )
 
     def _kernel(*args: Any) -> tuple[Any, ...]:
@@ -571,18 +611,18 @@ def diagnose_surface_canopy_resistance(
     tsa_m1m: Any,
     t_lev: Any,
     q_lev: Any,
-    p_surf: Any,
-    tsk_m1m: Any,
-    srfd: Any,
-    raq: Any,
-    plail: Any,
-    plaih: Any,
-    frti_7: Any,
-    frti_8: Any,
-    frti_9: Any,
-    ktvl: Any,
-    ktvh: Any,
-    ksoty: Any,
+    surface_pressure: Any = None,
+    tsk_m1m: Any = None,
+    srfd: Any = None,
+    raq: Any = None,
+    plail: Any = None,
+    plaih: Any = None,
+    frti_7: Any = None,
+    frti_8: Any = None,
+    frti_9: Any = None,
+    ktvl: Any = None,
+    ktvh: Any = None,
+    ksoty: Any = None,
     *,
     soil_depths: Any = None,
     rvcovl: Any = None,
@@ -613,8 +653,33 @@ def diagnose_surface_canopy_resistance(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    p_surf: Any = None,
 ) -> dict[str, Any]:
-    """Diagnose Jarvis-Stewart canopy/soil resistances and apparent surface humidity via CY50R1 ``VSURF`` (``LEAGS=.FALSE.``)."""
+    """Diagnose Jarvis-Stewart canopy/soil resistances and apparent surface humidity via CY50R1 ``VSURF`` (``LEAGS=.FALSE.``).
+
+    Canonical parameter ``surface_pressure`` replaces deprecated alias ``p_surf``.
+    """
+    eff_p_surf = resolve_required_alias(
+        surface_pressure,
+        p_surf,
+        canonical_name="surface_pressure",
+        alias_name="p_surf",
+        func_name="diagnose_surface_canopy_resistance",
+    )
+    for req_name, req_val in (
+        ("tsk_m1m", tsk_m1m),
+        ("srfd", srfd),
+        ("raq", raq),
+        ("plail", plail),
+        ("plaih", plaih),
+        ("frti_7", frti_7),
+        ("frti_8", frti_8),
+        ("frti_9", frti_9),
+        ("ktvl", ktvl),
+        ("ktvh", ktvh),
+        ("ksoty", ksoty),
+    ):
+        require_arg(req_val, name=req_name, func_name="diagnose_surface_canopy_resistance")
     eff_tile = _validate_tile(tile)
     resolved_ls = coerce_land_surface_constants(land_constants)
     resolved_mc = coerce_moist_constants(moist_constants)
@@ -690,7 +755,7 @@ def diagnose_surface_canopy_resistance(
         sfc_items=[
             ("t_lev", t_lev, "float"),
             ("q_lev", q_lev, "float"),
-            ("p_surf", p_surf, "float"),
+            ("p_surf", eff_p_surf, "float"),
             ("tsk_m1m", tsk_m1m, "float"),
             ("srfd", srfd, "float"),
             ("raq", raq, "float"),
@@ -736,16 +801,16 @@ def diagnose_surface_evap_partition(
     wlmx: Any,
     t_lev: Any,
     q_lev: Any,
-    p_surf: Any,
-    tsk_m1m: Any,
-    tsa_m1m: Any,
-    qs: Any,
-    cfq: Any,
-    wetb: Any,
-    wetl: Any,
-    wetlu: Any,
-    weth: Any,
-    weths: Any,
+    surface_pressure: Any = None,
+    tsk_m1m: Any = None,
+    tsa_m1m: Any = None,
+    qs: Any = None,
+    cfq: Any = None,
+    wetb: Any = None,
+    wetl: Any = None,
+    wetlu: Any = None,
+    weth: Any = None,
+    weths: Any = None,
     *,
     tile: int = 4,
     dt: float = 900.0,
@@ -758,8 +823,31 @@ def diagnose_surface_evap_partition(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    p_surf: Any = None,
 ) -> Any:
-    """Diagnose evapotranspiration efficiency partitioning via OpenIFS CY50R1 ``VEVAP``."""
+    """Diagnose evapotranspiration efficiency partitioning via OpenIFS CY50R1 ``VEVAP``.
+
+    Canonical parameter ``surface_pressure`` replaces deprecated alias ``p_surf``.
+    """
+    eff_p_surf = resolve_required_alias(
+        surface_pressure,
+        p_surf,
+        canonical_name="surface_pressure",
+        alias_name="p_surf",
+        func_name="diagnose_surface_evap_partition",
+    )
+    for req_name, req_val in (
+        ("tsk_m1m", tsk_m1m),
+        ("tsa_m1m", tsa_m1m),
+        ("qs", qs),
+        ("cfq", cfq),
+        ("wetb", wetb),
+        ("wetl", wetl),
+        ("wetlu", wetlu),
+        ("weth", weth),
+        ("weths", weths),
+    ):
+        require_arg(req_val, name=req_name, func_name="diagnose_surface_evap_partition")
     eff_tile = _validate_tile(tile)
     eff_dt = _validate_pos_scalar(dt, "dt")
     resolved_ls = coerce_land_surface_constants(land_constants)
@@ -773,7 +861,7 @@ def diagnose_surface_evap_partition(
         resolved_ls,
     )
     prim, extras = _prepare_pointwise_inputs(
-        wlmx, (t_lev, q_lev, p_surf, tsk_m1m, tsa_m1m, qs, cfq, wetb, wetl, wetlu, weth, weths)
+        wlmx, (t_lev, q_lev, eff_p_surf, tsk_m1m, tsa_m1m, qs, cfq, wetb, wetl, wetlu, weth, weths)
     )
 
     def _kernel(*args: Any) -> tuple[Any, ...]:

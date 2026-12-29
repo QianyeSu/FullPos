@@ -23,6 +23,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._param_aliases import resolve_alias, resolve_pair_alias
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -1119,7 +1120,6 @@ def conservative_interpolate(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask: Any = None,
     source_mask: Any = None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
@@ -1130,6 +1130,7 @@ def conservative_interpolate(
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -1149,7 +1150,6 @@ def conservative_interpolate(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask: Any = None,
     source_mask: Any = None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
@@ -1160,6 +1160,7 @@ def conservative_interpolate(
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> xr.Dataset: ...
 
 
@@ -1179,7 +1180,6 @@ def conservative_interpolate(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask: Any = None,
     source_mask: Any = None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
@@ -1190,6 +1190,7 @@ def conservative_interpolate(
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1208,7 +1209,6 @@ def conservative_interpolate(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask=None,
     source_mask=None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
@@ -1219,12 +1219,13 @@ def conservative_interpolate(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    src_mask=None,
 ):
     """Area-weighted conservative regridding (`order=1` MIR ``gridbox`` or `order=2` monotone/FCT/CAAS).
 
     Supports Regular/Reduced Gaussian (``F``/``O``/``N``), Regular Lat-Lon (``LL``),
     and HEALPix (``H<N>`` / ``HN<N>``) source and target grids, with optional boolean
-    ``src_mask``/``source_mask`` and automatic NaN weight renormalization.
+    ``source_mask`` and automatic NaN weight renormalization.
     Optional ``property_preservation="caas" | "fct"`` enforces strict ``bounds="local" | "global"``
     intersected with ``min_val``/``max_val`` while conserving global integral mass to ``< 1e-13``.
     When ``stat`` is provided (e.g. ``"max"``, ``"min"``, ``"stddev"``, ``"median"``,
@@ -1233,8 +1234,13 @@ def conservative_interpolate(
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
-    if src_mask is not None and source_mask is not None:
-        raise ValueError("pass either src_mask or source_mask, not both")
+    raw_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="conservative_interpolate",
+    )
     _validate_chunk_size_arg(chunk_size, 1)
     resolved_order, norm_limiter = _normalize_conservative_order_and_limiter(order, limiter)
     norm_pp, norm_bounds, mn_val, mx_val = _normalize_property_preservation(
@@ -1259,8 +1265,7 @@ def conservative_interpolate(
             quantile=quantile,
             weighted_quantile=weighted_quantile,
             disambiguate_max=disambiguate_max,
-            src_mask=src_mask,
-            source_mask=source_mask,
+            source_mask=raw_mask,
             missing_policy=missing_policy,
             nonlinear=nonlinear,
             axis=axis,
@@ -1271,7 +1276,6 @@ def conservative_interpolate(
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
         )
-    raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,
         missing_policy=missing_policy,
@@ -1628,54 +1632,57 @@ def _block_hybrid_layout(
 @overload
 def mass_weighted_conservative_interpolate(
     values: _TArray, *, source_grid: Any = None, target_grid: Any,
-    dp: Any = None, surface_pressure: Any = None, sp: Any = None,
-    hybrid_coefficients: Any = None, a: Any = None, b: Any = None,
+    dp: Any = None, surface_pressure: Any = None,
+    hybrid_coefficients: Any = None,
     order: int = 1, limiter: str | None = "barth_jespersen",
     property_preservation: str | None = None, bounds: str = "local",
     min_val: float | None = None, max_val: float | None = None,
-    src_mask: Any = None, source_mask: Any = None,
+    source_mask: Any = None,
     missing_policy: str | None = None, nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1, level_axis: int | None = None,
     empty_dp: str | float = "nan", keep_attrs: bool = True,
     variables: Any = None, skip_non_horizontal: bool = True,
     chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
     num_threads: int | None = None, return_dp: Literal[False] = False,
+    sp: Any = None, a: Any = None, b: Any = None, src_mask: Any = None,
 ) -> _TArray: ...
 
 
 @overload
 def mass_weighted_conservative_interpolate(
     values: _TArray, *, source_grid: Any = None, target_grid: Any,
-    dp: Any = None, surface_pressure: Any = None, sp: Any = None,
-    hybrid_coefficients: Any = None, a: Any = None, b: Any = None,
+    dp: Any = None, surface_pressure: Any = None,
+    hybrid_coefficients: Any = None,
     order: int = 1, limiter: str | None = "barth_jespersen",
     property_preservation: str | None = None, bounds: str = "local",
     min_val: float | None = None, max_val: float | None = None,
-    src_mask: Any = None, source_mask: Any = None,
+    source_mask: Any = None,
     missing_policy: str | None = None, nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1, level_axis: int | None = None,
     empty_dp: str | float = "nan", keep_attrs: bool = True,
     variables: Any = None, skip_non_horizontal: bool = True,
     chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
     num_threads: int | None = None, return_dp: Literal[True],
+    sp: Any = None, a: Any = None, b: Any = None, src_mask: Any = None,
 ) -> tuple[_TArray, _TArray]: ...
 
 
 @overload
 def mass_weighted_conservative_interpolate(
     values: xr.Dataset, *, source_grid: Any = None, target_grid: Any,
-    dp: Any = None, surface_pressure: Any = None, sp: Any = None,
-    hybrid_coefficients: Any = None, a: Any = None, b: Any = None,
+    dp: Any = None, surface_pressure: Any = None,
+    hybrid_coefficients: Any = None,
     order: int = 1, limiter: str | None = "barth_jespersen",
     property_preservation: str | None = None, bounds: str = "local",
     min_val: float | None = None, max_val: float | None = None,
-    src_mask: Any = None, source_mask: Any = None,
+    source_mask: Any = None,
     missing_policy: str | None = None, nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1, level_axis: int | None = None,
     empty_dp: str | float = "nan", keep_attrs: bool = True,
     variables: Any = None, skip_non_horizontal: bool = True,
     chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
     num_threads: int | None = None, return_dp: bool = False,
+    sp: Any = None, a: Any = None, b: Any = None, src_mask: Any = None,
 ) -> xr.Dataset | tuple[xr.Dataset, xr.DataArray | dict[str, xr.DataArray]]: ...
 
 
@@ -1686,17 +1693,13 @@ def mass_weighted_conservative_interpolate(
     target_grid,
     dp=None,
     surface_pressure=None,
-    sp=None,
     hybrid_coefficients=None,
-    a=None,
-    b=None,
     order: int = 1,
     limiter: str | None = "barth_jespersen",
     property_preservation: str | None = None,
     bounds: str = "local",
     min_val: float | None = None,
     max_val: float | None = None,
-    src_mask=None,
     source_mask=None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
@@ -1710,6 +1713,10 @@ def mass_weighted_conservative_interpolate(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     return_dp: bool = False,
+    sp=None,
+    a=None,
+    b=None,
+    src_mask=None,
 ):
     """Mass-weighted conservative remapping of mixing-ratio/tracer fields ``q`` over layer thickness ``dp``.
 
@@ -1719,21 +1726,39 @@ def mass_weighted_conservative_interpolate(
     Optional ``property_preservation="caas" | "fct"`` enforces strict ``bounds="local" | "global"``
     intersected with ``min_val``/``max_val`` over mass weights ``A_j * dp_tgt_j``.
 
-    Source ``dp`` can be given explicitly via ``dp=`` or computed from ``surface_pressure``/``sp``
-    and hybrid half-level coefficients (``hybrid_coefficients=(ak, bk)`` / ``a=..., b=...`` /
+    Source ``dp`` can be given explicitly via ``dp=`` or computed from ``surface_pressure``
+    and hybrid half-level coefficients (``hybrid_coefficients=(ak, bk)`` or
     ``GRIB_pv``). Accepts NumPy arrays, lazy Dask arrays, ``xarray.DataArray``, and ``xarray.Dataset``.
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
-    if src_mask is not None and source_mask is not None:
-        raise ValueError("pass either src_mask or source_mask, not both")
-    if surface_pressure is not None and sp is not None:
-        raise ValueError("pass either surface_pressure or sp, not both")
+    raw_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="mass_weighted_conservative_interpolate",
+    )
+    raw_sp = resolve_alias(
+        surface_pressure,
+        sp,
+        canonical_name="surface_pressure",
+        alias_name="sp",
+        func_name="mass_weighted_conservative_interpolate",
+    )
+    hybrid_coefficients = resolve_pair_alias(
+        hybrid_coefficients,
+        a,
+        b,
+        canonical_name="hybrid_coefficients",
+        first_alias_name="a",
+        second_alias_name="b",
+        func_name="mass_weighted_conservative_interpolate",
+    )
+    a = None
+    b = None
     _validate_chunk_size_arg(chunk_size, 1)
-    raw_sp = surface_pressure if surface_pressure is not None else sp
-    if dp is not None and (
-        raw_sp is not None or hybrid_coefficients is not None or a is not None or b is not None
-    ):
+    if dp is not None and (raw_sp is not None or hybrid_coefficients is not None):
         raise ValueError("pass either dp or surface_pressure/hybrid_coefficients, not both")
 
     resolved_order, norm_limiter = _normalize_conservative_order_and_limiter(order, limiter)
@@ -1741,7 +1766,6 @@ def mass_weighted_conservative_interpolate(
         property_preservation, bounds, min_val, max_val
     )
     empty_mode, empty_fill = _resolve_empty_dp_mode(empty_dp)
-    raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,
         missing_policy=missing_policy,

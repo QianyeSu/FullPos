@@ -16,6 +16,7 @@ from ._grid_utils import (
     _move_horizontal_to_end_inv_perm,
     _native_pl,
 )
+from ._param_aliases import resolve_required_alias
 from ._physics._dispatch import _extract_eager_array, _has_lazy_storage, _resolve_work_dtype
 from ._resource_budget import _validate_chunk_size_arg, resolve_slab_chunk_size, scoped_threads
 from ._spectral_common import _default_fit_ntrunc, _nspec2_from_ntrunc
@@ -991,7 +992,7 @@ def _eval_gpmasscor_kernel(
 
 
 def diagnose_gpmasscor(
-    lnsp: Any,
+    surface_pressure: Any = None,
     *,
     grid: Any = None,
     orog: Any = None,
@@ -1004,8 +1005,19 @@ def diagnose_gpmasscor(
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    lnsp: Any = None,
 ) -> dict[str, Any]:
-    """Apply OpenIFS CY49R1 ``GPMASSCOR`` global surface-pressure mass conservation."""
+    """Apply OpenIFS CY49R1 ``GPMASSCOR`` global surface-pressure mass conservation.
+
+    Pass log surface pressure ``ln(ps)`` via ``surface_pressure`` (deprecated alias ``lnsp``).
+    """
+    eff_lnsp = resolve_required_alias(
+        surface_pressure,
+        lnsp,
+        canonical_name="surface_pressure",
+        alias_name="lnsp",
+        func_name="diagnose_gpmasscor",
+    )
     resolved_mc = coerce_mass_correction_constants(constants)
     mode_norm = (
         str(mode).strip().lower()
@@ -1017,7 +1029,7 @@ def diagnose_gpmasscor(
         horiz_outs.append("weights")
     orog_gg_cache: dict[str, np.ndarray] = {}
     return _run_horiz_batch_op(
-        lnsp,
+        eff_lnsp,
         (("orog", orog),),
         grid=grid,
         axis=axis,

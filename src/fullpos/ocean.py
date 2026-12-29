@@ -45,6 +45,7 @@ import numpy as np
 if TYPE_CHECKING:
     import xarray as xr
 
+from ._param_aliases import resolve_alias
 from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
 from ._xarray_compat import (
     import_xarray,
@@ -3448,7 +3449,7 @@ def ocean_vertical_interpolate(
     method: str = "linear",
     inversion_mode: str = "first_crossing",
     extrapolate: str = "nan",
-    dim: str | None = None,
+    vertical_dim: str | None = None,
     axis: int = -1,
     target_dim: str | None = None,
     variables: Sequence[str] | None = None,
@@ -3457,6 +3458,7 @@ def ocean_vertical_interpolate(
     auto_stream: bool | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    dim: str | None = None,
 ) -> _OceanFieldT:
     """Interpolate ocean fields across depth (``z``/``z*``), terrain-following (``sigma``/``s``),
     and potential-density (``isopycnal``) vertical coordinates.
@@ -3516,7 +3518,7 @@ def ocean_vertical_interpolate(
         Mixed-layer density inversion policy for ``target="isopycnal"``.
     extrapolate : {"nan", "clamp"}, default "nan"
         Behavior outside the wet ocean column (outcrops, incrops, below seafloor).
-    dim : str, optional
+    vertical_dim : str, optional
         Vertical dimension name for ``xarray`` inputs (auto-detected when omitted).
     axis : int, default -1
         Vertical axis index for NumPy array inputs.
@@ -3537,6 +3539,13 @@ def ocean_vertical_interpolate(
         Vertically remapped ocean field(s) preserving native ``float32``/``float64``
         precision and ``xarray`` coordinates/metadata.
     """
+    dim = resolve_alias(
+        vertical_dim,
+        dim,
+        canonical_name="vertical_dim",
+        alias_name="dim",
+        func_name="ocean_vertical_interpolate",
+    )
     target_kind, target_pref_default = _normalize_target(target)
     method_kind = _normalize_method(method)
     pos_down = _normalize_positive(positive)

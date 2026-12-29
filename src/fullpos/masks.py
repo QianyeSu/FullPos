@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 import numpy as np
 
 from ._grid_utils import _chunk_slices, _grid_name
+from ._param_aliases import resolve_required_alias
 from ._resource_budget import (
     OperatorCostProfile,
     ResourceBudget,
@@ -192,7 +193,7 @@ def masked_surface_interpolate(
 
 
 def land_sea_mask_to_grid(
-    lsm: xr.DataArray,
+    land_sea_mask: xr.DataArray | None = None,
     *,
     target_grid: str | GaussianGrid | RegularLatLonGrid,
     sea_threshold: float = 0.5,
@@ -200,6 +201,7 @@ def land_sea_mask_to_grid(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     keep_attrs: bool = True,
+    lsm: xr.DataArray | None = None,
 ) -> xr.DataArray:
     """Sample a regular latitude/longitude land-sea mask to a Gaussian or regular LL grid.
 
@@ -209,9 +211,9 @@ def land_sea_mask_to_grid(
 
     Parameters
     ----------
-    lsm:
+    land_sea_mask:
         Land-sea mask on a regular latitude/longitude grid. ERA5 convention is
-        ``0`` over sea and ``1`` over land.
+        ``0`` over sea and ``1`` over land. (Deprecated alias: ``lsm``.)
     target_grid:
         Gaussian or regular lat/lon grid such as ``"O96"``, ``"F480"``, or ``"LL1.0"``.
     sea_threshold:
@@ -223,6 +225,13 @@ def land_sea_mask_to_grid(
         metadata, and provenance history while stripping stale source-grid keys.
         If ``False``, return a ``DataArray`` with empty attributes.
     """
+    eff_lsm = resolve_required_alias(
+        land_sea_mask,
+        lsm,
+        canonical_name="land_sea_mask",
+        alias_name="lsm",
+        func_name="land_sea_mask_to_grid",
+    )
     normalized = str(kind).lower()
     if normalized not in {"sea", "land"}:
         raise ValueError("kind must be 'sea' or 'land'")
@@ -235,7 +244,7 @@ def land_sea_mask_to_grid(
         raise ValueError(f"land_sea_mask_to_grid requires a Gaussian or RegularLatLon grid, got {grid!r}")
     (target_lats, target_lons), dims, coords = _target_points(grid)
     mask = _sample_regular_ll_nearest_mask(
-        lsm,
+        eff_lsm,
         target_lats,
         target_lons,
         separable=(len(dims) == 2),
@@ -257,7 +266,7 @@ def land_sea_mask_to_grid(
         mask,
         dims=dims,
         coords=coords,
-        base_attrs=getattr(lsm, "attrs", None),
+        base_attrs=getattr(eff_lsm, "attrs", None),
         keep_attrs=keep_attrs,
         attrs=mask_attrs,
         name=f"{normalized}_mask",

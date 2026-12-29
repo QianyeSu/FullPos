@@ -95,6 +95,89 @@ DOCKER_FROM_RE = re.compile(
     re.IGNORECASE,
 )
 
+FORBIDDEN_LEGACY_PARAM_NAMES: dict[str, str] = {
+    "ps": "surface_pressure",
+    "sp": "surface_pressure",
+    "p_surf": "surface_pressure",
+    "lnsp": "surface_pressure",
+    "ak": "hybrid_coefficients",
+    "bk": "hybrid_coefficients",
+    "target_ak": "target_hybrid_coefficients",
+    "target_bk": "target_hybrid_coefficients",
+    "a": "hybrid_coefficients",
+    "b": "hybrid_coefficients",
+    "t": "temperature",
+    "q": "specific_humidity",
+    "lat": "latitudes",
+    "lon": "longitudes",
+    "lats": "latitudes",
+    "lons": "longitudes",
+    "lsm": "land_sea_mask",
+    "src_mask": "source_mask",
+    "src_lsm": "source_land_sea_mask",
+    "dim": "vertical_dim",
+    "vertical_axis": "axis",
+}
+
+# Keyword-only deprecated aliases retained for backward compatibility until 1.0.0,
+# plus domain-specific exceptions where the name is not a vertical/canonical clash
+# (vertical_axis on mass_streamfunction / remap_model_levels_3d where axis has a
+# different meaning; dim on diagnose_dprecips_xfu where it is a temporal dimension).
+DEPRECATED_PARAM_ALIAS_ALLOWLIST: dict[str, frozenset[str]] = {
+    "apache_pressure_interpolate": frozenset({"t", "q", "ak", "bk", "ps", "target_ak", "target_bk"}),
+    "apply_qm_limiter": frozenset({"dim"}),
+    "cartesian_3d_to_uv": frozenset({"lats", "lons"}),
+    "clip_physical_fields": frozenset({"lsm"}),
+    "conservative_interpolate": frozenset({"src_mask"}),
+    "correct_surface_orography": frozenset({"sp"}),
+    "crop_area": frozenset({"lats", "lons"}),
+    "diagnose_cloud_base": frozenset({"ak", "bk", "dim"}),
+    "diagnose_dprecips_xfu": frozenset({"dim"}),
+    "diagnose_freezing_level": frozenset({"ak", "bk", "dim"}),
+    "diagnose_geopotential_gradient": frozenset({"t", "ak", "bk", "ps", "q"}),
+    "diagnose_gpcty": frozenset({"ak", "bk", "ps"}),
+    "diagnose_gpgrxyb": frozenset({"ak", "bk"}),
+    "diagnose_gphpre_extended": frozenset({"ak", "bk"}),
+    "diagnose_gpmasscor": frozenset({"lnsp"}),
+    "diagnose_gppwc": frozenset({"q", "ak", "bk", "ps"}),
+    "diagnose_gptco3": frozenset({"ak", "bk", "ps"}),
+    "diagnose_precipitation_type": frozenset({"ak", "bk", "dim"}),
+    "diagnose_pressure_gradient_force": frozenset({"t", "ak", "bk", "ps", "q"}),
+    "diagnose_surface_achmt": frozenset({"p_surf"}),
+    "diagnose_surface_canopy_resistance": frozenset({"p_surf"}),
+    "diagnose_surface_evap_partition": frozenset({"p_surf"}),
+    "diagnose_surface_kinematic_fluxes": frozenset({"t", "q", "ps"}),
+    "diagnose_upper_level_edr": frozenset({"t"}),
+    "diagnose_wind_gust": frozenset({"ak", "bk", "dim"}),
+    "fe_interpolate": frozenset({"src_lsm", "src_mask"}),
+    "gridbox_statistics": frozenset({"src_mask"}),
+    "interpolate_3d_points": frozenset({"lat", "lon", "ak", "bk", "sp"}),
+    "knn_interpolate": frozenset({"src_lsm", "src_mask"}),
+    "land_sea_mask_to_grid": frozenset({"lsm"}),
+    "mass_streamfunction": frozenset({"vertical_axis", "lat", "lon"}),
+    "mass_weighted_conservative_interpolate": frozenset({"sp", "a", "b", "src_mask"}),
+    "nabla_curl": frozenset({"src_mask"}),
+    "nabla_divergence": frozenset({"src_mask"}),
+    "nabla_gradient": frozenset({"src_mask"}),
+    "nabla_laplacian": frozenset({"src_mask"}),
+    "ocean_vertical_interpolate": frozenset({"dim"}),
+    "plan_stream_regrid": frozenset({"src_mask"}),
+    "regrid_vector": frozenset({"src_mask"}),
+    "regrid_zarr": frozenset({"src_mask"}),
+    "remap_model_levels_3d": frozenset({"vertical_axis"}),
+    "restructure_interpolate": frozenset({"src_mask"}),
+    "sample_trajectories": frozenset({"lats", "lons", "ak", "bk", "sp"}),
+    "schmidt_coordinates": frozenset({"lon", "lat"}),
+    "schmidt_map_factor": frozenset({"lon", "lat"}),
+    "schmidt_rotate_winds": frozenset({"lon", "lat"}),
+    "shift_longitude": frozenset({"lats", "lons"}),
+    "stream_regrid": frozenset({"src_mask"}),
+    "unstructured_grid": frozenset({"lats", "lons"}),
+    "uv_to_cartesian_3d": frozenset({"lats", "lons"}),
+    "vector_interpolate": frozenset({"src_mask"}),
+    "voronoi_interpolate": frozenset({"src_lsm", "src_mask"}),
+}
+
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
 PYTHON_TOKEN_RE = re.compile(
     r"#[^\n]*"
@@ -1152,6 +1235,222 @@ def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _is_overload_decorator(dec: ast.expr) -> bool:
+    return (isinstance(dec, ast.Name) and dec.id == "overload") or (
+        isinstance(dec, ast.Attribute) and dec.attr == "overload"
+    )
+
+
+def _extract_object_export_targets(source: str) -> dict[str, tuple[str, str]]:
+    """Extract {export_name: (module_name, attr_name)} from _OBJECT_EXPORTS."""
+    tree = ast.parse(source)
+    targets: dict[str, tuple[str, str]] = {}
+    for node in tree.body:
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "_OBJECT_EXPORTS" for t in node.targets):
+                value = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "_OBJECT_EXPORTS"
+        ):
+            value = node.value
+        if isinstance(value, ast.Dict):
+            for key, val in zip(value.keys, value.values, strict=False):
+                if (
+                    isinstance(key, ast.Constant)
+                    and isinstance(key.value, str)
+                    and isinstance(val, ast.Tuple)
+                    and len(val.elts) == 2
+                    and isinstance(val.elts[0], ast.Constant)
+                    and isinstance(val.elts[0].value, str)
+                    and isinstance(val.elts[1], ast.Constant)
+                    and isinstance(val.elts[1].value, str)
+                ):
+                    targets[key.value] = (val.elts[0].value, val.elts[1].value)
+    return targets
+
+
+def _resolve_ast_function_def(
+    root: pathlib.Path,
+    mod_name: str,
+    attr_name: str,
+    cache: dict[str, tuple[pathlib.Path | None, ast.Module | None, bool]],
+    depth: int = 0,
+) -> tuple[pathlib.Path | None, ast.FunctionDef | ast.AsyncFunctionDef | None]:
+    """Resolve an exported public function AST node via pure static analysis."""
+    if depth > 6:
+        return None, None
+    if mod_name not in cache:
+        rel = mod_name.replace(".", "/")
+        mod_path = root / "src" / f"{rel}.py"
+        is_pkg = False
+        if not mod_path.is_file():
+            mod_path = root / "src" / rel / "__init__.py"
+            is_pkg = True
+        if mod_path.is_file():
+            parsed_tree = ast.parse(mod_path.read_text(encoding="utf-8"), filename=str(mod_path))
+            cache[mod_name] = (mod_path, parsed_tree, is_pkg)
+        else:
+            cache[mod_name] = (None, None, False)
+    path, tree, is_pkg = cache[mod_name]
+    if tree is None:
+        return None, None
+
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+    for stmt in tree.body:
+        if (
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == attr_name
+            and not any(_is_overload_decorator(d) for d in stmt.decorator_list)
+        ):
+            fn_node = stmt
+    if fn_node is not None:
+        return path, fn_node
+
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name
+                if bound == attr_name:
+                    if stmt.level > 0:
+                        parts = mod_name.split(".")
+                        base = parts if is_pkg else parts[:-1]
+                        up = stmt.level - 1
+                        prefix = base[: len(base) - up] if up else base
+                        target_mod = ".".join(prefix + ([stmt.module] if stmt.module else []))
+                    else:
+                        target_mod = stmt.module or ""
+                    return _resolve_ast_function_def(root, target_mod, alias.name, cache, depth + 1)
+
+    for stmt in tree.body:
+        val: ast.expr | None = None
+        if isinstance(stmt, ast.Assign):
+            if any(
+                isinstance(tg, ast.Name) and tg.id in ("_OBJECT_EXPORTS", "_LAZY_EXPORTS", "_EXPORTS")
+                for tg in stmt.targets
+            ):
+                val = stmt.value
+        elif (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and stmt.target.id in ("_OBJECT_EXPORTS", "_LAZY_EXPORTS", "_EXPORTS")
+        ):
+            val = stmt.value
+        if isinstance(val, ast.Dict):
+            for k, v in zip(val.keys, val.values, strict=False):
+                if (
+                    isinstance(k, ast.Constant)
+                    and k.value == attr_name
+                    and isinstance(v, ast.Tuple)
+                    and len(v.elts) == 2
+                    and isinstance(v.elts[0], ast.Constant)
+                    and isinstance(v.elts[0].value, str)
+                    and isinstance(v.elts[1], ast.Constant)
+                    and isinstance(v.elts[1].value, str)
+                ):
+                    sub_mod = v.elts[0].value
+                    sub_attr = v.elts[1].value
+                    if sub_mod.startswith("."):
+                        parts = mod_name.split(".")
+                        base = parts if is_pkg else parts[:-1]
+                        dots = len(sub_mod) - len(sub_mod.lstrip("."))
+                        up = dots - 1
+                        prefix = base[: len(base) - up] if up else base
+                        rem = sub_mod.lstrip(".")
+                        sub_mod = ".".join(prefix + ([rem] if rem else []))
+                    return _resolve_ast_function_def(root, sub_mod, sub_attr, cache, depth + 1)
+    return None, None
+
+
+def check_public_function_param_names(
+    func_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    public_name: str,
+    label: str,
+    allowlist: dict[str, frozenset[str]] | None = None,
+) -> list[str]:
+    """Validate one public function signature against canonical parameter-naming rules."""
+    allow = DEPRECATED_PARAM_ALIAS_ALLOWLIST if allowlist is None else allowlist
+    allowed_kw = allow.get(public_name, frozenset())
+    errors: list[str] = []
+
+    positional = list(func_node.args.posonlyargs) + list(func_node.args.args)
+    for arg in positional:
+        canonical = FORBIDDEN_LEGACY_PARAM_NAMES.get(arg.arg)
+        if canonical is not None:
+            errors.append(
+                f"non-canonical positional parameter: {label}:{func_node.lineno}: "
+                f"{public_name}() uses '{arg.arg}' (use canonical '{canonical}'; "
+                f"deprecated aliases must be keyword-only)"
+            )
+
+    for arg in func_node.args.kwonlyargs:
+        canonical = FORBIDDEN_LEGACY_PARAM_NAMES.get(arg.arg)
+        if canonical is not None and arg.arg not in allowed_kw:
+            errors.append(
+                f"non-canonical public parameter: {label}:{func_node.lineno}: "
+                f"{public_name}() uses legacy parameter '{arg.arg}' "
+                f"(use canonical '{canonical}')"
+            )
+    return errors
+
+
+def check_public_param_naming_source(
+    source: str,
+    label: str,
+    *,
+    exported_names: set[str] | None = None,
+    allowlist: dict[str, frozenset[str]] | None = None,
+) -> list[str]:
+    """Check top-level public functions in a source string for canonical parameter names."""
+    tree = ast.parse(source, filename=label)
+    errors: list[str] = []
+    for stmt in tree.body:
+        if not isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if any(_is_overload_decorator(d) for d in stmt.decorator_list):
+            continue
+        if exported_names is not None:
+            if stmt.name not in exported_names:
+                continue
+        elif stmt.name.startswith("_"):
+            continue
+        errors.extend(
+            check_public_function_param_names(
+                stmt,
+                public_name=stmt.name,
+                label=label,
+                allowlist=allowlist,
+            )
+        )
+    return errors
+
+
+def scan_public_param_naming(root: pathlib.Path) -> list[str]:
+    """Enforce canonical parameter naming across all public functions exported by fullpos."""
+    init_path = root / "src" / "fullpos" / "__init__.py"
+    if not init_path.is_file():
+        return []
+    exports = _extract_object_export_targets(init_path.read_text(encoding="utf-8"))
+    cache: dict[str, tuple[pathlib.Path | None, ast.Module | None, bool]] = {}
+    errors: list[str] = []
+    for pub_name, (mod_name, attr_name) in sorted(exports.items()):
+        path, fn_node = _resolve_ast_function_def(root, mod_name, attr_name, cache)
+        if path is None or fn_node is None:
+            continue
+        rel = path.relative_to(root).as_posix()
+        errors.extend(
+            check_public_function_param_names(
+                fn_node,
+                public_name=pub_name,
+                label=rel,
+            )
+        )
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1159,6 +1458,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_vertical_lazy_imports(root))
     errors.extend(scan_unapproved_detach(root))
     errors.extend(scan_internal_lib_helper_names(root))
+    errors.extend(scan_public_param_naming(root))
     errors.extend(scan_api_doc_coverage(root))
     errors.extend(scan_streaming_value_assertions(root))
     errors.extend(scan_test_filename_issue_suffixes(root))

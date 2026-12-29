@@ -81,8 +81,8 @@ Bounded-memory streaming, worker-pool planning, and out-of-core Zarr regridding:
 .. code-block:: python
 
    pool_plan = ds.fp.plan_worker_pool(task_count=16, level_dim="hybrid")
-   col_stream = q.fp.streaming_column_integral(ak=ak, bk=bk, surface_pressure=sp, chunk_levels=16)
-   bud_stream = ds.fp.streaming_budget(ak=ak, bk=bk, surface_pressure=sp, chunk_levels=16)
+   col_stream = q.fp.streaming_column_integral(hybrid_coefficients=(ak, bk), surface_pressure=sp, chunk_levels=16)
+   bud_stream = ds.fp.streaming_budget(hybrid_coefficients=(ak, bk), surface_pressure=sp, chunk_levels=16)
    plan = ds.fp.plan_stream_regrid("O480", max_mem="auto")
    streamed = ds.fp.stream_regrid("O480")
 
@@ -111,14 +111,16 @@ variable names when keyword overrides are omitted):
 
    # Hybrid-level adiabatic dynamics (GPCTY & GPGRP)
    cty_da = ds["u"].fp.diagnose_gpcty(
-       ds["v"], ds["div"], ds["prel"], ds["prem"], ak=ak, bk=bk, surface_pressure=ds["sp"]
+       ds["v"], ds["div"], ds["prel"], ds["prem"],
+       hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"],
    )
-   cty_ds = ds.fp.diagnose_gpcty(ak=ak, bk=bk)
+   cty_ds = ds.fp.diagnose_gpcty(hybrid_coefficients=(ak, bk))
    pgf_da = ds["t"].fp.diagnose_pressure_gradient_force(
        ds["tl"], ds["tm"], ds["prel"], ds["prem"], ds["orogl"], ds["orogm"],
-       ak=ak, bk=bk, surface_pressure=ds["sp"], q=ds["q"], ql=ds["ql"], qm=ds["qm"],
+       hybrid_coefficients=(ak, bk), surface_pressure=ds["sp"],
+       specific_humidity=ds["q"], ql=ds["ql"], qm=ds["qm"],
    )
-   pgf_ds = ds.fp.diagnose_pressure_gradient_force(ak=ak, bk=bk)
+   pgf_ds = ds.fp.diagnose_pressure_gradient_force(hybrid_coefficients=(ak, bk))
 
    # GPMASSCOR global surface-pressure mass conservation
    mc_da = lnsp.fp.diagnose_gpmasscor(grid="O320", orog=orog, mass_target=98550.0, mode="weighted")

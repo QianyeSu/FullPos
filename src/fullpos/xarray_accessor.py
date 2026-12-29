@@ -461,7 +461,8 @@ def _run_dataset_nabla(
     grid: Any,
     source_grid: Any,
     mask: Any,
-    src_mask: Any,
+    source_mask: Any = None,
+    src_mask: Any = None,
     poles_missing_values: bool,
     radius: float,
     axis: int | tuple[int, ...],
@@ -470,6 +471,16 @@ def _run_dataset_nabla(
     max_mem: int | float | str | None,
     num_threads: int | None,
 ) -> Any:
+    from ._param_aliases import resolve_alias
+
+    eff_source_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name=op_name,
+        stacklevel=4,
+    )
     nabla_fn = _get_fn(".operators", op_name)
     targets, use_skip = _select_dataset_nabla_targets(
         ds,
@@ -491,7 +502,7 @@ def _run_dataset_nabla(
                 ds[name],
                 grid=var_grid,
                 mask=mask,
-                src_mask=src_mask,
+                source_mask=eff_source_mask,
                 poles_missing_values=poles_missing_values,
                 radius=radius,
                 axis=axis,
@@ -768,7 +779,7 @@ class _FullposAccessorBase(Generic[_ObjT]):
         self, *, grid: Any = None, axis: str = "meridional", pressure: Any = None,
         half_pressures: Any = None, hybrid_coefficients: Any = None,
         surface_pressure: Any = None, target_pressures: Any = None,
-        lat: Any = None, lon: Any = None, cell_area: Any = None,
+        latitudes: Any = None, longitudes: Any = None, cell_area: Any = None,
         lat_min: float = -5.0, lat_max: float = 5.0, n_bins: int | None = None,
         bin_edges: Any = None, radius: float = _EARTH_RADIUS,
         below_surface: str = "mask", skipna: bool = False,
@@ -777,13 +788,15 @@ class _FullposAccessorBase(Generic[_ObjT]):
         auto_stream: bool | None = None, max_mem: int | float | str | None = None,
         keep_attrs: bool = True, constants: ThermodynamicConstantsLike = None,
         num_threads: int | None = None,
+        lat: Any = None, lon: Any = None,
     ) -> xr.DataArray:
         """Compute native multi-grid overturning mass streamfunction via :func:`fullpos.mass_streamfunction`."""
         return _call_op(
             "._vertical.mass_streamfunction", "mass_streamfunction", self._obj,
             grid=grid, axis=axis, pressure=pressure, half_pressures=half_pressures,
             hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
-            target_pressures=target_pressures, lat=lat, lon=lon, cell_area=cell_area,
+            target_pressures=target_pressures, latitudes=latitudes, longitudes=longitudes,
+            lat=lat, lon=lon, cell_area=cell_area,
             lat_min=lat_min, lat_max=lat_max, n_bins=n_bins, bin_edges=bin_edges,
             radius=radius, below_surface=below_surface, skipna=skipna,
             barotropic_wind=barotropic_wind, vertical_axis=vertical_axis,
@@ -812,6 +825,7 @@ class _FullposAccessorBase(Generic[_ObjT]):
         self,
         field_kind: str | None = None,
         *,
+        land_sea_mask: Any = None,
         lsm: Any = None,
         surface_temperature: Any = None,
         min_val: float | None = None,
@@ -831,6 +845,7 @@ class _FullposAccessorBase(Generic[_ObjT]):
             "clip_physical_fields",
             self._obj,
             field_kind=field_kind,
+            land_sea_mask=land_sea_mask,
             lsm=lsm,
             surface_temperature=surface_temperature,
             min_val=min_val,
@@ -1210,7 +1225,7 @@ class FullposDataArrayAccessor(
 
     def nabla_gradient(
         self, *, grid: Any = None, source_grid: Any = None, mask: Any = None,
-        src_mask: Any = None, poles_missing_values: bool = False,
+        source_mask: Any = None, src_mask: Any = None, poles_missing_values: bool = False,
         radius: float = _EARTH_RADIUS, axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -1219,7 +1234,7 @@ class FullposDataArrayAccessor(
         """Compute finite-volume spherical gradient ``(df/dx, df/dy)``."""
         return _call_op(
             ".operators", "nabla_gradient", self._obj, grid=grid,
-            source_grid=source_grid, mask=mask, src_mask=src_mask,
+            source_grid=source_grid, mask=mask, source_mask=source_mask, src_mask=src_mask,
             poles_missing_values=poles_missing_values, radius=radius, axis=axis,
             keep_attrs=keep_attrs, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads,
@@ -1227,16 +1242,17 @@ class FullposDataArrayAccessor(
 
     def nabla_divergence(
         self, v: xr.DataArray | np.ndarray, *, grid: Any = None,
-        source_grid: Any = None, mask: Any = None, src_mask: Any = None,
-        poles_missing_values: bool = False, radius: float = _EARTH_RADIUS,
-        axis: int | tuple[int, ...] = -1, keep_attrs: bool = True,
+        source_grid: Any = None, mask: Any = None, source_mask: Any = None,
+        src_mask: Any = None, poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS, axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
     ) -> xr.DataArray:
         """Compute finite-volume horizontal divergence ``div(self, v)``."""
         return _call_op(
             ".operators", "nabla_divergence", self._obj, v, grid=grid,
-            source_grid=source_grid, mask=mask, src_mask=src_mask,
+            source_grid=source_grid, mask=mask, source_mask=source_mask, src_mask=src_mask,
             poles_missing_values=poles_missing_values, radius=radius, axis=axis,
             keep_attrs=keep_attrs, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads,
@@ -1244,16 +1260,17 @@ class FullposDataArrayAccessor(
 
     def nabla_curl(
         self, v: xr.DataArray | np.ndarray, *, grid: Any = None,
-        source_grid: Any = None, mask: Any = None, src_mask: Any = None,
-        poles_missing_values: bool = False, radius: float = _EARTH_RADIUS,
-        axis: int | tuple[int, ...] = -1, keep_attrs: bool = True,
+        source_grid: Any = None, mask: Any = None, source_mask: Any = None,
+        src_mask: Any = None, poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS, axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
     ) -> xr.DataArray:
         """Compute finite-volume vertical curl / vorticity ``curl(self, v)``."""
         return _call_op(
             ".operators", "nabla_curl", self._obj, v, grid=grid,
-            source_grid=source_grid, mask=mask, src_mask=src_mask,
+            source_grid=source_grid, mask=mask, source_mask=source_mask, src_mask=src_mask,
             poles_missing_values=poles_missing_values, radius=radius, axis=axis,
             keep_attrs=keep_attrs, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads,
@@ -1261,7 +1278,7 @@ class FullposDataArrayAccessor(
 
     def nabla_laplacian(
         self, *, grid: Any = None, source_grid: Any = None, mask: Any = None,
-        src_mask: Any = None, poles_missing_values: bool = False,
+        source_mask: Any = None, src_mask: Any = None, poles_missing_values: bool = False,
         radius: float = _EARTH_RADIUS, axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -1270,7 +1287,7 @@ class FullposDataArrayAccessor(
         """Compute finite-volume scalar Laplacian ``nabla^2 self``."""
         return _call_op(
             ".operators", "nabla_laplacian", self._obj, grid=grid,
-            source_grid=source_grid, mask=mask, src_mask=src_mask,
+            source_grid=source_grid, mask=mask, source_mask=source_mask, src_mask=src_mask,
             poles_missing_values=poles_missing_values, radius=radius, axis=axis,
             keep_attrs=keep_attrs, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads,
@@ -1304,13 +1321,13 @@ class FullposDataArrayAccessor(
         )
 
     def interpolate_3d_points(
-        self, lat: Any, lon: Any, level: Any = None, *, source_grid: Any = None,
-        levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
+        self, latitudes: Any = None, longitudes: Any = None, level: Any = None, *,
+        source_grid: Any = None, levels: Any = None,
+        hybrid_coefficients: Any = None, surface_pressure: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
         batch_fields: bool | None = None, source_lats: Any = None,
         source_lons: Any = None, source_pl: Any = None,
-        hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
         keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
@@ -1318,11 +1335,12 @@ class FullposDataArrayAccessor(
         stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
         add: bool = False, out: Any = None, two_dimensional: bool = False,
         budget: Any = None, policy: Any = None,
+        lat: Any = None, lon: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
     ) -> xr.DataArray:
-        """Interpolate 3D/4D fields at ``(lat, lon, level)`` via :func:`fullpos.interpolate_3d_points`."""
+        """Interpolate 3D/4D fields at ``(latitudes, longitudes, level)`` via :func:`fullpos.interpolate_3d_points`."""
         return _call_op(
-            "._vertical.sl3d", "interpolate_3d_points", self._obj, lat, lon, level,
-            source_grid=source_grid, levels=levels, ak=ak, bk=bk, sp=sp,
+            "._vertical.sl3d", "interpolate_3d_points", self._obj, latitudes, longitudes, level,
+            source_grid=source_grid, levels=levels, ak=ak, bk=bk, sp=sp, lat=lat, lon=lon,
             method=method, stencil=stencil, vertical_coord=vertical_coord,
             log_p=log_p, bounds=bounds, batch_fields=batch_fields,
             source_lats=source_lats, source_lons=source_lons, source_pl=source_pl,
@@ -1339,13 +1357,13 @@ class FullposDataArrayAccessor(
         )
 
     def sample_trajectories(
-        self, lats: Any, lons: Any, levels: Any = None, *, source_grid: Any = None,
-        source_levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
+        self, latitudes: Any = None, longitudes: Any = None, levels: Any = None, *,
+        source_grid: Any = None, source_levels: Any = None,
+        hybrid_coefficients: Any = None, surface_pressure: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
         time_axis: int | str | None = "auto", dims: tuple[str, ...] | None = None,
         source_lats: Any = None, source_lons: Any = None, source_pl: Any = None,
-        hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
         keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
@@ -1353,11 +1371,13 @@ class FullposDataArrayAccessor(
         stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
         add: bool = False, out: Any = None, two_dimensional: bool = False,
         budget: Any = None, policy: Any = None,
+        lats: Any = None, lons: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
     ) -> xr.DataArray:
         """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
         return _call_op(
-            "._vertical.sl3d", "sample_trajectories", self._obj, lats, lons, levels,
+            "._vertical.sl3d", "sample_trajectories", self._obj, latitudes, longitudes, levels,
             source_grid=source_grid, source_levels=source_levels, ak=ak, bk=bk, sp=sp,
+            lats=lats, lons=lons,
             method=method, stencil=stencil, vertical_coord=vertical_coord,
             log_p=log_p, bounds=bounds, time_axis=time_axis, dims=dims,
             source_lats=source_lats, source_lons=source_lons, source_pl=source_pl,
@@ -1503,11 +1523,12 @@ class FullposDataArrayAccessor(
         cs: Any = None, hc: float = 0.0, vtransform: int = 2,
         positive: str | bool | None = "auto", method: str = "linear",
         inversion_mode: str = "first_crossing", extrapolate: str = "nan",
-        dim: str | None = None, axis: int = -1, target_dim: str | None = None,
+        vertical_dim: str | None = None, axis: int = -1, target_dim: str | None = None,
         keep_attrs: bool = True, auto_stream: bool | None = None,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         chunks: dict[str, int] | int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
+        dim: str | None = None,
     ) -> xr.DataArray:
         """Interpolate ocean vertical coordinates via :func:`fullpos.ocean_vertical_interpolate`."""
         return _call_op(
@@ -1519,10 +1540,10 @@ class FullposDataArrayAccessor(
             p_ref=p_ref, eos=eos, density_anomaly=density_anomaly,
             bathymetry=bathymetry, ssh=ssh, cs=cs, hc=hc, vtransform=vtransform,
             positive=positive, method=method, inversion_mode=inversion_mode,
-            extrapolate=extrapolate, dim=dim, axis=axis, target_dim=target_dim,
-            keep_attrs=keep_attrs, auto_stream=auto_stream, chunk_size=chunk_size,
-            forward_chunk_size=True, chunks=chunks, max_mem=max_mem,
-            num_threads=num_threads,
+            extrapolate=extrapolate, vertical_dim=vertical_dim, dim=dim, axis=axis,
+            target_dim=target_dim, keep_attrs=keep_attrs, auto_stream=auto_stream,
+            chunk_size=chunk_size, forward_chunk_size=True, chunks=chunks,
+            max_mem=max_mem, num_threads=num_threads,
         )
 
     def ocean_potential_density(
@@ -1651,7 +1672,7 @@ class FullposDataArrayAccessor(
         overwrite: bool = False, consolidated: bool | None = None,
         commit_message: str | None = None, keep_attrs: bool = True,
         rotate_from_grid: bool = False, rotate_to_grid: bool = False,
-        src_mask: Any = None, group: str | None = None,
+        source_mask: Any = None, src_mask: Any = None, group: str | None = None,
         source_group: str | None = None, target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
         num_workers: int | None = None, num_threads: int | None = None,
@@ -1672,7 +1693,7 @@ class FullposDataArrayAccessor(
             zarr_format=zarr_format, mode=mode, overwrite=overwrite,
             consolidated=consolidated, commit_message=commit_message, keep_attrs=keep_attrs,
             rotate_from_grid=rotate_from_grid, rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask, group=group, source_group=source_group,
+            source_mask=source_mask, src_mask=src_mask, group=group, source_group=source_group,
             target_group=target_group, encoding=encoding, temp_store=temp_store,
             num_workers=num_workers, num_threads=num_threads,
             extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,
@@ -1725,7 +1746,7 @@ class FullposDataArrayAccessor(
         overwrite: bool = False, consolidated: bool | None = None,
         commit_message: str | None = None, keep_attrs: bool = True,
         rotate_from_grid: bool = False, rotate_to_grid: bool = False,
-        src_mask: Any = None, group: str | None = None,
+        source_mask: Any = None, src_mask: Any = None, group: str | None = None,
         source_group: str | None = None, target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
         num_workers: int | None = None, num_threads: int | None = None,
@@ -1746,7 +1767,7 @@ class FullposDataArrayAccessor(
             zarr_format=zarr_format, mode=mode, overwrite=overwrite,
             consolidated=consolidated, commit_message=commit_message, keep_attrs=keep_attrs,
             rotate_from_grid=rotate_from_grid, rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask, group=group, source_group=source_group,
+            source_mask=source_mask, src_mask=src_mask, group=group, source_group=source_group,
             target_group=target_group, encoding=encoding, temp_store=temp_store,
             num_workers=num_workers, num_threads=num_threads,
             extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,
@@ -1767,7 +1788,7 @@ class FullposDataArrayAccessor(
         zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
         consolidated: bool | None = None, commit_message: str | None = None,
         keep_attrs: bool = True, rotate_from_grid: bool = False,
-        rotate_to_grid: bool = False, src_mask: Any = None,
+        rotate_to_grid: bool = False, source_mask: Any = None, src_mask: Any = None,
         source_group: str | None = None, target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
         num_workers: int | None = None, num_threads: int | None = None,
@@ -1788,7 +1809,7 @@ class FullposDataArrayAccessor(
             mode=mode, overwrite=overwrite, consolidated=consolidated,
             commit_message=commit_message, keep_attrs=keep_attrs,
             rotate_from_grid=rotate_from_grid, rotate_to_grid=rotate_to_grid,
-            src_mask=src_mask, source_group=source_group, target_group=target_group,
+            source_mask=source_mask, src_mask=src_mask, source_group=source_group, target_group=target_group,
             encoding=encoding, temp_store=temp_store, num_workers=num_workers,
             num_threads=num_threads, extra_private_bytes=extra_private_bytes,
             shared_mmap_bytes=shared_mmap_bytes, total_levels=total_levels,
@@ -2093,7 +2114,7 @@ class FullposDatasetAccessor(
         self, variable: str | None = None, *,
         variables: Sequence[str] | None = None, skip_non_horizontal: bool = True,
         grid: Any = None, source_grid: Any = None, mask: Any = None,
-        src_mask: Any = None, poles_missing_values: bool = False,
+        source_mask: Any = None, src_mask: Any = None, poles_missing_values: bool = False,
         radius: float = _EARTH_RADIUS, axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -2105,7 +2126,7 @@ class FullposDatasetAccessor(
                 raise KeyError(f"variable {variable!r} not found in Dataset")
             return _call_op(
                 ".operators", "nabla_gradient", self._obj[variable], grid=grid,
-                source_grid=source_grid, mask=mask, src_mask=src_mask,
+                source_grid=source_grid, mask=mask, source_mask=source_mask, src_mask=src_mask,
                 poles_missing_values=poles_missing_values, radius=radius, axis=axis,
                 keep_attrs=keep_attrs, chunk_size=chunk_size, forward_chunk_size=True,
                 max_mem=max_mem, num_threads=num_threads,
@@ -2113,7 +2134,7 @@ class FullposDatasetAccessor(
         return _run_dataset_nabla(
             self._obj, "nabla_gradient", variables=variables,
             skip_non_horizontal=skip_non_horizontal, grid=grid,
-            source_grid=source_grid, mask=mask, src_mask=src_mask,
+            source_grid=source_grid, mask=mask, source_mask=source_mask, src_mask=src_mask,
             poles_missing_values=poles_missing_values, radius=radius, axis=axis,
             keep_attrs=keep_attrs, chunk_size=chunk_size, max_mem=max_mem,
             num_threads=num_threads,
@@ -2122,7 +2143,7 @@ class FullposDatasetAccessor(
     def nabla_divergence(
         self, *, u_name: str | None = None, v_name: str | None = None,
         grid: Any = None, source_grid: Any = None, mask: Any = None,
-        src_mask: Any = None, poles_missing_values: bool = False,
+        source_mask: Any = None, src_mask: Any = None, poles_missing_values: bool = False,
         radius: float = _EARTH_RADIUS, axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -2134,7 +2155,8 @@ class FullposDatasetAccessor(
         )
         return _call_op(
             ".operators", "nabla_divergence", self._obj[un], self._obj[vn],
-            grid=grid, source_grid=source_grid, mask=mask, src_mask=src_mask,
+            grid=grid, source_grid=source_grid, mask=mask, source_mask=source_mask,
+            src_mask=src_mask,
             poles_missing_values=poles_missing_values, radius=radius, axis=axis,
             keep_attrs=keep_attrs, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads,
@@ -2143,7 +2165,7 @@ class FullposDatasetAccessor(
     def nabla_curl(
         self, *, u_name: str | None = None, v_name: str | None = None,
         grid: Any = None, source_grid: Any = None, mask: Any = None,
-        src_mask: Any = None, poles_missing_values: bool = False,
+        source_mask: Any = None, src_mask: Any = None, poles_missing_values: bool = False,
         radius: float = _EARTH_RADIUS, axis: int | tuple[int, ...] = -1,
         keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
@@ -2155,7 +2177,8 @@ class FullposDatasetAccessor(
         )
         return _call_op(
             ".operators", "nabla_curl", self._obj[un], self._obj[vn],
-            grid=grid, source_grid=source_grid, mask=mask, src_mask=src_mask,
+            grid=grid, source_grid=source_grid, mask=mask, source_mask=source_mask,
+            src_mask=src_mask,
             poles_missing_values=poles_missing_values, radius=radius, axis=axis,
             keep_attrs=keep_attrs, chunk_size=chunk_size, forward_chunk_size=True,
             max_mem=max_mem, num_threads=num_threads,
@@ -2164,9 +2187,10 @@ class FullposDatasetAccessor(
     def nabla_laplacian(
         self, *, variables: Sequence[str] | None = None,
         skip_non_horizontal: bool = True, grid: Any = None,
-        source_grid: Any = None, mask: Any = None, src_mask: Any = None,
-        poles_missing_values: bool = False, radius: float = _EARTH_RADIUS,
-        axis: int | tuple[int, ...] = -1, keep_attrs: bool = True,
+        source_grid: Any = None, mask: Any = None, source_mask: Any = None,
+        src_mask: Any = None, poles_missing_values: bool = False,
+        radius: float = _EARTH_RADIUS, axis: int | tuple[int, ...] = -1,
+        keep_attrs: bool = True,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
     ) -> xr.Dataset:
@@ -2174,7 +2198,7 @@ class FullposDatasetAccessor(
         return _run_dataset_nabla(
             self._obj, "nabla_laplacian", variables=variables,
             skip_non_horizontal=skip_non_horizontal, grid=grid,
-            source_grid=source_grid, mask=mask, src_mask=src_mask,
+            source_grid=source_grid, mask=mask, source_mask=source_mask, src_mask=src_mask,
             poles_missing_values=poles_missing_values, radius=radius, axis=axis,
             keep_attrs=keep_attrs, chunk_size=chunk_size, max_mem=max_mem,
             num_threads=num_threads,
@@ -2251,13 +2275,13 @@ class FullposDatasetAccessor(
         )
 
     def interpolate_3d_points(
-        self, lat: Any, lon: Any, level: Any = None, *, source_grid: Any = None,
-        levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
+        self, latitudes: Any = None, longitudes: Any = None, level: Any = None, *,
+        source_grid: Any = None, levels: Any = None,
+        hybrid_coefficients: Any = None, surface_pressure: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
         batch_fields: bool | None = None, variables: Sequence[str] | None = None,
         source_lats: Any = None, source_lons: Any = None, source_pl: Any = None,
-        hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
         keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
@@ -2265,11 +2289,12 @@ class FullposDatasetAccessor(
         stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
         add: bool = False, out: Any = None, two_dimensional: bool = False,
         budget: Any = None, policy: Any = None,
+        lat: Any = None, lon: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
     ) -> xr.Dataset:
-        """Interpolate 3D/4D fields at ``(lat, lon, level)`` via :func:`fullpos.interpolate_3d_points`."""
+        """Interpolate 3D/4D fields at ``(latitudes, longitudes, level)`` via :func:`fullpos.interpolate_3d_points`."""
         return _call_op(
-            "._vertical.sl3d", "interpolate_3d_points", self._obj, lat, lon, level,
-            source_grid=source_grid, levels=levels, ak=ak, bk=bk, sp=sp,
+            "._vertical.sl3d", "interpolate_3d_points", self._obj, latitudes, longitudes, level,
+            source_grid=source_grid, levels=levels, ak=ak, bk=bk, sp=sp, lat=lat, lon=lon,
             method=method, stencil=stencil, vertical_coord=vertical_coord,
             log_p=log_p, bounds=bounds, batch_fields=batch_fields,
             variables=variables, source_lats=source_lats, source_lons=source_lons,
@@ -2287,14 +2312,14 @@ class FullposDatasetAccessor(
         )
 
     def sample_trajectories(
-        self, lats: Any, lons: Any, levels: Any = None, *, source_grid: Any = None,
-        source_levels: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
+        self, latitudes: Any = None, longitudes: Any = None, levels: Any = None, *,
+        source_grid: Any = None, source_levels: Any = None,
+        hybrid_coefficients: Any = None, surface_pressure: Any = None,
         method: str = "cubic_qm", stencil: str | None = None,
         vertical_coord: str = "auto", log_p: bool = False, bounds: str = "clamp",
         time_axis: int | str | None = "auto", dims: tuple[str, ...] | None = None,
         variables: Sequence[str] | None = None, source_lats: Any = None,
         source_lons: Any = None, source_pl: Any = None,
-        hybrid_coefficients: Any = None, surface_pressure: Any = None,
         chunks: Any = None, chunk_size: int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
         keep_attrs: bool = True, conserve_vertical: bool = False, vetah: Any = None,
@@ -2302,11 +2327,13 @@ class FullposDatasetAccessor(
         stddis_u: Any = None, stddis_v: Any = None, stddis_w: Any = None,
         add: bool = False, out: Any = None, two_dimensional: bool = False,
         budget: Any = None, policy: Any = None,
+        lats: Any = None, lons: Any = None, ak: Any = None, bk: Any = None, sp: Any = None,
     ) -> xr.Dataset:
         """Sample fields along trajectories via :func:`fullpos.sample_trajectories`."""
         return _call_op(
-            "._vertical.sl3d", "sample_trajectories", self._obj, lats, lons, levels,
+            "._vertical.sl3d", "sample_trajectories", self._obj, latitudes, longitudes, levels,
             source_grid=source_grid, source_levels=source_levels, ak=ak, bk=bk, sp=sp,
+            lats=lats, lons=lons,
             method=method, stencil=stencil, vertical_coord=vertical_coord,
             log_p=log_p, bounds=bounds, time_axis=time_axis, dims=dims,
             variables=variables, source_lats=source_lats, source_lons=source_lons,
@@ -2474,12 +2501,13 @@ class FullposDatasetAccessor(
         cs: Any = None, hc: float = 0.0, vtransform: int = 2,
         positive: str | bool | None = "auto", method: str = "linear",
         inversion_mode: str = "first_crossing", extrapolate: str = "nan",
-        dim: str | None = None, axis: int = -1, target_dim: str | None = None,
+        vertical_dim: str | None = None, axis: int = -1, target_dim: str | None = None,
         variables: Sequence[str] | None = None, include_depth: bool = False,
         keep_attrs: bool = True, auto_stream: bool | None = None,
         chunk_size: int | Literal["auto"] | None = _DEFAULT_CHUNK_SIZE,
         chunks: dict[str, int] | int | None = None,
         max_mem: int | float | str | None = None, num_threads: int | None = None,
+        dim: str | None = None,
     ) -> xr.Dataset:
         """Interpolate ocean vertical coordinates via :func:`fullpos.ocean_vertical_interpolate`."""
         return _call_op(
@@ -2491,10 +2519,11 @@ class FullposDatasetAccessor(
             p_ref=p_ref, eos=eos, density_anomaly=density_anomaly,
             bathymetry=bathymetry, ssh=ssh, cs=cs, hc=hc, vtransform=vtransform,
             positive=positive, method=method, inversion_mode=inversion_mode,
-            extrapolate=extrapolate, dim=dim, axis=axis, target_dim=target_dim,
-            variables=variables, include_depth=include_depth, keep_attrs=keep_attrs,
-            auto_stream=auto_stream, chunk_size=chunk_size, forward_chunk_size=True,
-            chunks=chunks, max_mem=max_mem, num_threads=num_threads,
+            extrapolate=extrapolate, vertical_dim=vertical_dim, dim=dim, axis=axis,
+            target_dim=target_dim, variables=variables, include_depth=include_depth,
+            keep_attrs=keep_attrs, auto_stream=auto_stream, chunk_size=chunk_size,
+            forward_chunk_size=True, chunks=chunks, max_mem=max_mem,
+            num_threads=num_threads,
         )
 
     def ocean_potential_density(
@@ -2643,7 +2672,7 @@ class FullposDatasetAccessor(
         consolidated: bool | None = None, commit_message: str | None = None,
         keep_attrs: bool = True, skip_non_horizontal: bool = True,
         rotate_from_grid: bool = False, rotate_to_grid: bool = False,
-        src_mask: Any = None, group: str | None = None,
+        source_mask: Any = None, src_mask: Any = None, group: str | None = None,
         source_group: str | None = None, target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
         num_workers: int | None = None, num_threads: int | None = None,
@@ -2665,7 +2694,8 @@ class FullposDatasetAccessor(
             mode=mode, overwrite=overwrite, consolidated=consolidated,
             commit_message=commit_message, keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal, rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid, src_mask=src_mask, group=group,
+            rotate_to_grid=rotate_to_grid, source_mask=source_mask, src_mask=src_mask,
+            group=group,
             source_group=source_group, target_group=target_group, encoding=encoding,
             temp_store=temp_store, num_workers=num_workers, num_threads=num_threads,
             extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,
@@ -3003,7 +3033,7 @@ class FullposDatasetAccessor(
         consolidated: bool | None = None, commit_message: str | None = None,
         keep_attrs: bool = True, skip_non_horizontal: bool = True,
         rotate_from_grid: bool = False, rotate_to_grid: bool = False,
-        src_mask: Any = None, group: str | None = None,
+        source_mask: Any = None, src_mask: Any = None, group: str | None = None,
         source_group: str | None = None, target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
         num_workers: int | None = None, num_threads: int | None = None,
@@ -3025,7 +3055,8 @@ class FullposDatasetAccessor(
             mode=mode, overwrite=overwrite, consolidated=consolidated,
             commit_message=commit_message, keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal, rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid, src_mask=src_mask, group=group,
+            rotate_to_grid=rotate_to_grid, source_mask=source_mask, src_mask=src_mask,
+            group=group,
             source_group=source_group, target_group=target_group, encoding=encoding,
             temp_store=temp_store, num_workers=num_workers, num_threads=num_threads,
             extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,
@@ -3048,7 +3079,7 @@ class FullposDatasetAccessor(
         overwrite: bool = False, consolidated: bool | None = None,
         commit_message: str | None = None, keep_attrs: bool = True,
         skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-        rotate_to_grid: bool = False, src_mask: Any = None,
+        rotate_to_grid: bool = False, source_mask: Any = None, src_mask: Any = None,
         source_group: str | None = None, target_group: str | None = None,
         encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
         num_workers: int | None = None, num_threads: int | None = None,
@@ -3070,7 +3101,7 @@ class FullposDatasetAccessor(
             overwrite=overwrite, consolidated=consolidated,
             commit_message=commit_message, keep_attrs=keep_attrs,
             skip_non_horizontal=skip_non_horizontal, rotate_from_grid=rotate_from_grid,
-            rotate_to_grid=rotate_to_grid, src_mask=src_mask,
+            rotate_to_grid=rotate_to_grid, source_mask=source_mask, src_mask=src_mask,
             source_group=source_group, target_group=target_group, encoding=encoding,
             temp_store=temp_store, num_workers=num_workers, num_threads=num_threads,
             extra_private_bytes=extra_private_bytes, shared_mmap_bytes=shared_mmap_bytes,

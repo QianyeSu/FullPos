@@ -33,6 +33,7 @@ from ._grid_utils import (
     _referenced_grid_mapping_names,
     is_grid_mapping_coord,
 )
+from ._param_aliases import resolve_alias
 from ._resource_budget import (
     OperatorCostProfile,
     ResourceBudget,
@@ -1683,8 +1684,8 @@ def crop_area(
     *,
     grid: Any = None,
     source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     pl: Any = None,
     mode: str = "bbox",
     mask_outside: bool = False,
@@ -1698,6 +1699,8 @@ def crop_area(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats: Any = None,
+    lons: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -1708,8 +1711,8 @@ def crop_area(
     *,
     grid: Any = None,
     source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     pl: Any = None,
     mode: str = "bbox",
     mask_outside: bool = False,
@@ -1723,6 +1726,8 @@ def crop_area(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats: Any = None,
+    lons: Any = None,
 ) -> xr.Dataset: ...
 
 
@@ -1733,8 +1738,8 @@ def crop_area(
     *,
     grid: Any = None,
     source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     pl: Any = None,
     mode: str = "bbox",
     mask_outside: bool = False,
@@ -1748,6 +1753,8 @@ def crop_area(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats: Any = None,
+    lons: Any = None,
 ) -> Any: ...
 
 
@@ -1758,8 +1765,8 @@ def crop_area(
     *,
     grid: Any = None,
     source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     pl: Any = None,
     mode: str = "bbox",
     mask_outside: bool = False,
@@ -1773,6 +1780,8 @@ def crop_area(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats: Any = None,
+    lons: Any = None,
 ) -> Any: ...
 
 
@@ -1782,8 +1791,8 @@ def crop_area(
     *,
     grid=None,
     source_grid=None,
-    lats=None,
-    lons=None,
+    latitudes=None,
+    longitudes=None,
     pl=None,
     mode: str = "bbox",
     mask_outside: bool = False,
@@ -1797,6 +1806,8 @@ def crop_area(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats=None,
+    lons=None,
 ):
     """Crop a field, ``xarray.DataArray``, or ``xarray.Dataset`` to an ECMWF MIR
     ``area = (north, west, south, east)`` geographic bounding box.
@@ -1813,9 +1824,10 @@ def crop_area(
         Bounding box ``(north, west, south, east)`` in degrees following ECMWF MIR
         convention.
     grid, source_grid : str or grid object, optional
-        Explicit grid specification (required for NumPy arrays unless ``lats``/``lons``
-        are supplied; inferred automatically for ``xarray`` inputs with GRIB or CF coords).
-    lats, lons, pl : array-like, optional
+        Explicit grid specification (required for NumPy arrays unless
+        ``latitudes``/``longitudes`` are supplied; inferred automatically for
+        ``xarray`` inputs with GRIB or CF coords).
+    latitudes, longitudes, pl : array-like, optional
         Explicit coordinates / reduced-Gaussian row lengths for NumPy array inputs.
     mode : {"bbox", "packed"}, default "bbox"
         For :class:`~fullpos.grids.ProjectedGrid` and :class:`~fullpos.grids.CurvilinearGrid`:
@@ -1843,6 +1855,20 @@ def crop_area(
     return_grid : bool, default False
         For NumPy inputs, return ``(cropped_values, target_grid)``.
     """
+    lats = resolve_alias(
+        latitudes,
+        lats,
+        canonical_name="latitudes",
+        alias_name="lats",
+        func_name="crop_area",
+    )
+    lons = resolve_alias(
+        longitudes,
+        lons,
+        canonical_name="longitudes",
+        alias_name="lons",
+        func_name="crop_area",
+    )
     if return_coords and return_grid:
         raise ValueError("pass at most one of return_coords or return_grid")
     if grid is not None and source_grid is not None:
@@ -2399,8 +2425,8 @@ def shift_longitude(
     shift: float | None = None,
     grid: Any = None,
     source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     pl: Any = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
@@ -2412,6 +2438,8 @@ def shift_longitude(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats: Any = None,
+    lons: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -2424,8 +2452,8 @@ def shift_longitude(
     shift: float | None = None,
     grid: Any = None,
     source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     pl: Any = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
@@ -2437,6 +2465,8 @@ def shift_longitude(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats: Any = None,
+    lons: Any = None,
 ) -> xr.Dataset: ...
 
 
@@ -2449,8 +2479,8 @@ def shift_longitude(
     shift: float | None = None,
     grid: Any = None,
     source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     pl: Any = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
@@ -2462,6 +2492,8 @@ def shift_longitude(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats: Any = None,
+    lons: Any = None,
 ) -> Any: ...
 
 
@@ -2474,8 +2506,8 @@ def shift_longitude(
     shift: float | None = None,
     grid: Any = None,
     source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     pl: Any = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
@@ -2487,6 +2519,8 @@ def shift_longitude(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats: Any = None,
+    lons: Any = None,
 ) -> Any: ...
 
 
@@ -2498,8 +2532,8 @@ def shift_longitude(
     shift: float | None = None,
     grid=None,
     source_grid=None,
-    lats=None,
-    lons=None,
+    latitudes=None,
+    longitudes=None,
     pl=None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
@@ -2511,6 +2545,8 @@ def shift_longitude(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
+    lats=None,
+    lons=None,
 ):
     """Shift / wrap longitude coordinates and data arrays (``[0, 360) <-> [-180, 180)``
     or arbitrary western boundary ``west`` / ``shift`` offset).
@@ -2520,6 +2556,20 @@ def shift_longitude(
     vectorized Rayon wrapping on ``H*`` / ``HN*`` / ``UnstructuredGrid`` /
     ``CurvilinearGrid`` / ``ProjectedGrid``.
     """
+    lats = resolve_alias(
+        latitudes,
+        lats,
+        canonical_name="latitudes",
+        alias_name="lats",
+        func_name="shift_longitude",
+    )
+    lons = resolve_alias(
+        longitudes,
+        lons,
+        canonical_name="longitudes",
+        alias_name="lons",
+        func_name="shift_longitude",
+    )
     if return_coords and return_grid:
         raise ValueError("pass at most one of return_coords or return_grid")
     if grid is not None and source_grid is not None:

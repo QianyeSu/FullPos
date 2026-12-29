@@ -597,8 +597,8 @@ per-point heap allocations, periodic longitude wrapping, and across-pole
 
    pts = interpolate_3d_points(
        ds,
-       lat=traj_lats,
-       lon=traj_lons,
+       latitudes=traj_lats,
+       longitudes=traj_lons,
        level=traj_pressures,
        hybrid_coefficients=(ak137, bk137),
        surface_pressure=surface_ds["sp"],
@@ -608,8 +608,8 @@ per-point heap allocations, periodic longitude wrapping, and across-pole
 
    sampled = sample_trajectories(
        ds_4d,
-       lats=parcels["lat"],
-       lons=parcels["lon"],
+       latitudes=parcels["lat"],
+       longitudes=parcels["lon"],
        levels=parcels["pressure"],
        method="vspcqm",
        log_p=True,
@@ -679,17 +679,18 @@ operators, supporting NumPy arrays (any ``axis``), lazy Dask-backed
    )
 
    hd = HybridDynamicsConstants(top_pressure_pa=0.1, ndlnpr=0)
-   xyb = diagnose_gphpre_extended(sp, ak=ak, bk=bk, hd_constants=hd)
+   xyb = diagnose_gphpre_extended(sp, hybrid_coefficients=(ak, bk), hd_constants=hd)
 
    # Fused CY49R1 pressure gradient force (NumPy or xarray / .fp)
    pgf = diagnose_pressure_gradient_force(
        t, tl, tm, prel, prem, orogl, orogm,
-       ak=ak, bk=bk, surface_pressure=sp, q=q, ql=ql, qm=qm, hd_constants=hd,
+       hybrid_coefficients=(ak, bk), surface_pressure=sp,
+       specific_humidity=q, ql=ql, qm=qm, hd_constants=hd,
    )
-   pgf_ds = ds.fp.diagnose_pressure_gradient_force(ak=ak, bk=bk, hd_constants=hd)
+   pgf_ds = ds.fp.diagnose_pressure_gradient_force(hybrid_coefficients=(ak, bk), hd_constants=hd)
 
    # Full 7-field GPCTY continuity diagnostics via .fp accessor
-   cty = ds.fp.diagnose_gpcty(ak=ak, bk=bk, hd_constants=hd)
+   cty = ds.fp.diagnose_gpcty(hybrid_coefficients=(ak, bk), hd_constants=hd)
 
    # Bounded-memory O(ncol) top-down streaming for GPPWC / GPTCO3
    acc = StreamingColumnTracerAccumulator.hybrid(ak, bk, sp)

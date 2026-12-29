@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
+from ._param_aliases import resolve_alias
 from ._physics._dispatch import _shapes_compatible, _validate_shared_dataarray_coords
 
 from ._grid_utils import (
@@ -1373,7 +1374,7 @@ def correct_surface_orography(
     source_orography,
     target_orography,
     *,
-    sp=None,
+    surface_pressure=None,
     t2m=None,
     ts=None,
     q2m=None,
@@ -1389,18 +1390,27 @@ def correct_surface_orography(
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     moist_constants: MoistThermoConstantsLike = None,
+    sp=None,
 ):
     """Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections.
 
-    Adjusts any supplied combination of ``sp`` (hydrostatic surface pressure),
-    ``t2m`` / ``ts`` (lapse-rate adjustment ``RDTDZ1 * delta_z``), and ``q2m`` / ``rh2m``
-    (RH-preserving moisture adjustment under ``FOEEWM`` saturation cap).
+    Adjusts any supplied combination of ``surface_pressure`` (hydrostatic surface
+    pressure; deprecated alias ``sp``), ``t2m`` / ``ts`` (lapse-rate adjustment
+    ``RDTDZ1 * delta_z``), and ``q2m`` / ``rh2m`` (RH-preserving moisture adjustment
+    under ``FOEEWM`` saturation cap).
 
     Accepts NumPy arrays or xarray DataArrays (returns matching array/DataArray entries
     in a ``dict``; exact identity when ``target_orography == source_orography``).
     """
     from .interpolation.kernels import correct_surface_orography_kernel
 
+    eff_sp = resolve_alias(
+        surface_pressure,
+        sp,
+        canonical_name="surface_pressure",
+        alias_name="sp",
+        func_name="correct_surface_orography",
+    )
     resolved_tc, resolved_sc, resolved_mc, hist_entry = _resolve_surface_physics_constants(
         constants,
         surface_constants,
@@ -1409,7 +1419,7 @@ def correct_surface_orography(
     )
 
     _validate_chunk_size_arg(chunk_size, 1)
-    opt_inputs = {"sp": sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
+    opt_inputs = {"sp": eff_sp, "t2m": t2m, "ts": ts, "q2m": q2m, "rh2m": rh2m}
     active_keys = [k for k, v in opt_inputs.items() if v is not None]
     if not active_keys:
         with scoped_threads(budget.num_threads if budget is not None else None):
@@ -1522,7 +1532,7 @@ def clip_physical_fields(
     fields,
     field_kind: str | None = None,
     *,
-    lsm=None,
+    land_sea_mask=None,
     surface_temperature=None,
     min_val: float | None = None,
     max_val: float | None = None,
@@ -1532,6 +1542,7 @@ def clip_physical_fields(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
+    lsm=None,
 ):
     """Apply authentic OpenIFS CY49R1 physical bounds & land/sea consistency clipping.
 
@@ -1541,16 +1552,25 @@ def clip_physical_fields(
       ``"lsm"``, ``"tke"``, ``"custom"``);
     - Mapping ``dict[str, array]`` or ``xarray.Dataset`` where each variable name (or
       explicit ``field_kinds[name]``) selects its physical clipping rule.
+
+    Pass ``land_sea_mask`` (deprecated alias ``lsm``) for land/sea consistency clipping.
     """
     from .interpolation.kernels import clip_physical_field_kernel
 
+    eff_lsm = resolve_alias(
+        land_sea_mask,
+        lsm,
+        canonical_name="land_sea_mask",
+        alias_name="lsm",
+        func_name="clip_physical_fields",
+    )
     _validate_chunk_size_arg(chunk_size, 1)
 
     def _clip_one(val: Any, kind: str, template: Any) -> Any:
         ref_da = val if is_dataarray(val) else None
         ref_dims = tuple(str(d) for d in ref_da.dims) if ref_da is not None else None
         raw = _align_da_to_ref_raw(val, ref_dims, ref_da=ref_da)
-        lsm_arr = _align_da_to_ref_raw(lsm, ref_dims, ref_da=ref_da)
+        lsm_arr = _align_da_to_ref_raw(eff_lsm, ref_dims, ref_da=ref_da)
         ts_arr = _align_da_to_ref_raw(surface_temperature, ref_dims, ref_da=ref_da)
         broadcast_shape = _resolve_known_broadcast_shape((raw, lsm_arr, ts_arr))
         if ref_da is not None and broadcast_shape is not None and broadcast_shape != raw.shape:
@@ -1713,7 +1733,7 @@ def diagnose_surface_achmt(
     z0h,
     *,
     z_low=None,
-    p_surf=None,
+    surface_pressure=None,
     screen_height_t: float = 2.0,
     screen_height_u: float = 10.0,
     default_z_low: float = 10.0,
@@ -1726,15 +1746,24 @@ def diagnose_surface_achmt(
     surface_constants: SurfaceLayerConstantsLike = None,
     moist_constants: MoistThermoConstantsLike = None,
     keep_attrs: bool = True,
+    p_surf=None,
 ):
     """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
     ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
 
     Accepts NumPy arrays or xarray DataArrays (returning a ``dict`` of arrays or an
-    ``xarray.Dataset`` when ``t_low`` is an ``xarray.DataArray``).
+    ``xarray.Dataset`` when ``t_low`` is an ``xarray.DataArray``). Pass ``surface_pressure``
+    (deprecated alias ``p_surf``) to override ``default_p_surf``.
     """
     from .interpolation.kernels import diagnose_surface_achmt_kernel
 
+    eff_p_surf = resolve_alias(
+        surface_pressure,
+        p_surf,
+        canonical_name="surface_pressure",
+        alias_name="p_surf",
+        func_name="diagnose_surface_achmt",
+    )
     resolved_tc, resolved_sc, resolved_mc, hist_entry = _resolve_surface_physics_constants(
         constants,
         surface_constants,
@@ -1745,14 +1774,14 @@ def diagnose_surface_achmt(
     _validate_chunk_size_arg(chunk_size, 1)
     da_candidates = [
         x
-        for x in (t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf)
+        for x in (t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, eff_p_surf)
         if is_dataarray(x)
     ]
     ref_da = max(da_candidates, key=lambda x: x.ndim) if da_candidates else None
     ref_dims = tuple(str(d) for d in ref_da.dims) if ref_da is not None else None
     inputs = [
         _align_da_to_ref_raw(x, ref_dims, ref_da=ref_da)
-        for x in (t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, p_surf)
+        for x in (t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low, eff_p_surf)
     ]
     out_names = ("t2m", "q2m", "rh2m", "u10m", "v10m", "wind_speed_10m")
     broadcast_shape = _resolve_known_broadcast_shape(inputs)

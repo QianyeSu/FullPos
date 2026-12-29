@@ -30,6 +30,7 @@ import weakref
 import numpy as np
 
 from ._grid_utils import _chunk_slices
+from ._param_aliases import resolve_alias
 from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .interpolation._grid_utils import (
@@ -442,10 +443,10 @@ def _wrap_same_grid_da(
     return da
 
 
-def _resolve_mask_arg(mask, src_mask):
-    if mask is not None and src_mask is not None:
-        raise ValueError("pass either mask or src_mask, not both")
-    return mask if mask is not None else src_mask
+def _resolve_mask_arg(mask, source_mask):
+    if mask is not None and source_mask is not None:
+        raise ValueError("pass either mask or source_mask, not both")
+    return mask if mask is not None else source_mask
 
 
 def _space_view_disk_mask(resolved) -> np.ndarray | None:
@@ -633,6 +634,7 @@ def _run_nabla_operator(
     grid=None,
     source_grid=None,
     mask=None,
+    source_mask=None,
     src_mask=None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
@@ -641,7 +643,15 @@ def _run_nabla_operator(
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
 ):
-    raw_mask = _resolve_mask_arg(mask, src_mask)
+    eff_source_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name=op_name,
+        stacklevel=4,
+    )
+    raw_mask = _resolve_mask_arg(mask, eff_source_mask)
     primary_is_da = is_dataarray(inputs[0])
     template_da = inputs[0] if primary_is_da else next((x for x in inputs if is_dataarray(x)), None)
     resolved = _resolve_grid(
@@ -912,13 +922,14 @@ def nabla_gradient(
     grid: Any = None,
     source_grid: Any = None,
     mask: Any = None,
-    src_mask: Any = None,
+    source_mask: Any = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask: Any = None,
 ) -> tuple[xr.DataArray, xr.DataArray]: ...
 
 
@@ -929,13 +940,14 @@ def nabla_gradient(
     grid: Any = None,
     source_grid: Any = None,
     mask: Any = None,
-    src_mask: Any = None,
+    source_mask: Any = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask: Any = None,
 ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
 
 
@@ -945,13 +957,14 @@ def nabla_gradient(
     grid=None,
     source_grid=None,
     mask=None,
-    src_mask=None,
+    source_mask=None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask=None,
 ):
     """Compute the spherical finite-volume horizontal gradient ``(df_dx, df_dy)``.
 
@@ -974,6 +987,7 @@ def nabla_gradient(
         grid=grid,
         source_grid=source_grid,
         mask=mask,
+        source_mask=source_mask,
         src_mask=src_mask,
         poles_missing_values=poles_missing_values,
         radius=radius,
@@ -992,13 +1006,14 @@ def nabla_divergence(
     grid: Any = None,
     source_grid: Any = None,
     mask: Any = None,
-    src_mask: Any = None,
+    source_mask: Any = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -1010,13 +1025,14 @@ def nabla_divergence(
     grid: Any = None,
     source_grid: Any = None,
     mask: Any = None,
-    src_mask: Any = None,
+    source_mask: Any = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1027,13 +1043,14 @@ def nabla_divergence(
     grid=None,
     source_grid=None,
     mask=None,
-    src_mask=None,
+    source_mask=None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask=None,
 ):
     """Compute conservative spherical finite-volume divergence ``div(u, v)``.
 
@@ -1050,6 +1067,7 @@ def nabla_divergence(
         grid=grid,
         source_grid=source_grid,
         mask=mask,
+        source_mask=source_mask,
         src_mask=src_mask,
         poles_missing_values=poles_missing_values,
         radius=radius,
@@ -1068,13 +1086,14 @@ def nabla_curl(
     grid: Any = None,
     source_grid: Any = None,
     mask: Any = None,
-    src_mask: Any = None,
+    source_mask: Any = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -1086,13 +1105,14 @@ def nabla_curl(
     grid: Any = None,
     source_grid: Any = None,
     mask: Any = None,
-    src_mask: Any = None,
+    source_mask: Any = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1103,13 +1123,14 @@ def nabla_curl(
     grid=None,
     source_grid=None,
     mask=None,
-    src_mask=None,
+    source_mask=None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask=None,
 ):
     """Compute conservative spherical finite-volume vertical curl / vorticity ``curl(u, v)``.
 
@@ -1126,6 +1147,7 @@ def nabla_curl(
         grid=grid,
         source_grid=source_grid,
         mask=mask,
+        source_mask=source_mask,
         src_mask=src_mask,
         poles_missing_values=poles_missing_values,
         radius=radius,
@@ -1143,13 +1165,14 @@ def nabla_laplacian(
     grid: Any = None,
     source_grid: Any = None,
     mask: Any = None,
-    src_mask: Any = None,
+    source_mask: Any = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -1160,13 +1183,14 @@ def nabla_laplacian(
     grid: Any = None,
     source_grid: Any = None,
     mask: Any = None,
-    src_mask: Any = None,
+    source_mask: Any = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -1176,13 +1200,14 @@ def nabla_laplacian(
     grid=None,
     source_grid=None,
     mask=None,
-    src_mask=None,
+    source_mask=None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    src_mask=None,
 ):
     """Compute conservative spherical finite-volume scalar Laplacian ``nabla^2 f``."""
     out_name = str(values.name) if is_dataarray(values) and values.name is not None else None
@@ -1195,6 +1220,7 @@ def nabla_laplacian(
         grid=grid,
         source_grid=source_grid,
         mask=mask,
+        source_mask=source_mask,
         src_mask=src_mask,
         poles_missing_values=poles_missing_values,
         radius=radius,

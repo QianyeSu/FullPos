@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal
 
+from .._param_aliases import resolve_alias
+
 if TYPE_CHECKING:
     from ..mass_correction import MassCorrectionConstantsLike
     from .constants import ThermodynamicConstantsLike
@@ -22,7 +24,7 @@ def _resolve_ds_hybrid_coeffs(
 
     resolved = _resolve_hybrid_coeffs_from_context(None, dataset=ds)
     if resolved is not None:
-        return resolved[0], resolved[1], None
+        return None, None, (resolved[0], resolved[1])
     return None, None, None
 
 
@@ -35,7 +37,7 @@ class _HybridDynamicsDataArrayMixin:
     _call_mass_corr: Callable[..., Any]
 
     def diagnose_gphpre_extended(
-        self, *, ak: Any = None, bk: Any = None, hybrid_coefficients: Any = None,
+        self, *, hybrid_coefficients: Any = None, ak: Any = None, bk: Any = None,
         laprxpk: bool = True, vertical_dim: str | None = None, half_level_dim: str | None = None,
         axis: int = -1, chunks: Any = None, constants: ThermodynamicConstantsLike = None,
         hd_constants: HybridDynamicsConstantsLike = None, max_mem: int | float | str | None = None,
@@ -43,24 +45,24 @@ class _HybridDynamicsDataArrayMixin:
     ) -> dict[str, Any]:
         """Compute extended CY49R1 ``GPHPRE`` pressures via :func:`fullpos.diagnose_gphpre_extended`."""
         return self._call_hybrid_dyn(
-            "diagnose_gphpre_extended", self._obj, ak=ak, bk=bk,
-            hybrid_coefficients=hybrid_coefficients, laprxpk=laprxpk, vertical_dim=vertical_dim,
+            "diagnose_gphpre_extended", self._obj, hybrid_coefficients=hybrid_coefficients,
+            ak=ak, bk=bk, laprxpk=laprxpk, vertical_dim=vertical_dim,
             half_level_dim=half_level_dim, axis=axis, chunks=chunks, constants=constants,
             hd_constants=hd_constants, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
             num_threads=num_threads, keep_attrs=keep_attrs,
         )
 
     def diagnose_gpgrxyb(
-        self, prel: Any, prem: Any, *, ak: Any = None, bk: Any = None,
-        hybrid_coefficients: Any = None, vertical_dim: str | None = None, axis: int = -1,
+        self, prel: Any, prem: Any, *, hybrid_coefficients: Any = None, ak: Any = None,
+        bk: Any = None, vertical_dim: str | None = None, axis: int = -1,
         chunks: Any = None, hd_constants: HybridDynamicsConstantsLike = None,
         max_mem: int | float | str | None = None, clamp_low_ram: bool | None = None,
         num_threads: int | None = None, keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GPGRXYB`` derivatives via :func:`fullpos.diagnose_gpgrxyb`."""
         return self._call_hybrid_dyn(
-            "diagnose_gpgrxyb", self._obj, prel, prem, ak=ak, bk=bk,
-            hybrid_coefficients=hybrid_coefficients, vertical_dim=vertical_dim, axis=axis,
+            "diagnose_gpgrxyb", self._obj, prel, prem, hybrid_coefficients=hybrid_coefficients,
+            ak=ak, bk=bk, vertical_dim=vertical_dim, axis=axis,
             chunks=chunks, hd_constants=hd_constants, max_mem=max_mem,
             clamp_low_ram=clamp_low_ram, num_threads=num_threads, keep_attrs=keep_attrs,
         )
@@ -97,8 +99,9 @@ class _HybridDynamicsDataArrayMixin:
 
     def diagnose_geopotential_gradient(
         self, tl: Any, tm: Any, prel: Any, prem: Any, orogl: Any, orogm: Any, *,
-        ak: Any = None, bk: Any = None, hybrid_coefficients: Any = None,
-        surface_pressure: Any = None, ps: Any = None, q: Any = None, ql: Any = None, qm: Any = None,
+        hybrid_coefficients: Any = None, surface_pressure: Any = None,
+        specific_humidity: Any = None, ql: Any = None, qm: Any = None,
+        ak: Any = None, bk: Any = None, ps: Any = None, q: Any = None,
         vertical_dim: str | None = None, half_level_dim: str | None = None, axis: int = -1,
         chunks: Any = None, constants: ThermodynamicConstantsLike = None,
         hd_constants: HybridDynamicsConstantsLike = None, max_mem: int | float | str | None = None,
@@ -107,8 +110,9 @@ class _HybridDynamicsDataArrayMixin:
         """Fused ``GPGRGEO`` geopotential gradient via :func:`fullpos.diagnose_geopotential_gradient`."""
         return self._call_hybrid_dyn(
             "diagnose_geopotential_gradient", self._obj, tl, tm, prel, prem, orogl, orogm,
-            ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
-            ps=ps, q=q, ql=ql, qm=qm, vertical_dim=vertical_dim, half_level_dim=half_level_dim,
+            hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
+            specific_humidity=specific_humidity, ql=ql, qm=qm, ak=ak, bk=bk, ps=ps, q=q,
+            vertical_dim=vertical_dim, half_level_dim=half_level_dim,
             axis=axis, chunks=chunks, constants=constants, hd_constants=hd_constants,
             max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
             keep_attrs=keep_attrs,
@@ -116,8 +120,9 @@ class _HybridDynamicsDataArrayMixin:
 
     def diagnose_pressure_gradient_force(
         self, tl: Any, tm: Any, prel: Any, prem: Any, orogl: Any, orogm: Any, *,
-        ak: Any = None, bk: Any = None, hybrid_coefficients: Any = None,
-        surface_pressure: Any = None, ps: Any = None, q: Any = None, ql: Any = None, qm: Any = None,
+        hybrid_coefficients: Any = None, surface_pressure: Any = None,
+        specific_humidity: Any = None, ql: Any = None, qm: Any = None,
+        ak: Any = None, bk: Any = None, ps: Any = None, q: Any = None,
         vertical_dim: str | None = None, half_level_dim: str | None = None, axis: int = -1,
         chunks: Any = None, constants: ThermodynamicConstantsLike = None,
         hd_constants: HybridDynamicsConstantsLike = None, max_mem: int | float | str | None = None,
@@ -126,16 +131,18 @@ class _HybridDynamicsDataArrayMixin:
         """Fused ``GPGRP`` pressure gradient force via :func:`fullpos.diagnose_pressure_gradient_force`."""
         return self._call_hybrid_dyn(
             "diagnose_pressure_gradient_force", self._obj, tl, tm, prel, prem, orogl, orogm,
-            ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
-            ps=ps, q=q, ql=ql, qm=qm, vertical_dim=vertical_dim, half_level_dim=half_level_dim,
+            hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
+            specific_humidity=specific_humidity, ql=ql, qm=qm, ak=ak, bk=bk, ps=ps, q=q,
+            vertical_dim=vertical_dim, half_level_dim=half_level_dim,
             axis=axis, chunks=chunks, constants=constants, hd_constants=hd_constants,
             max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
             keep_attrs=keep_attrs,
         )
 
     def diagnose_gpcty(
-        self, v: Any, div: Any, prel: Any, prem: Any, *, ak: Any = None, bk: Any = None,
-        hybrid_coefficients: Any = None, surface_pressure: Any = None, ps: Any = None,
+        self, v: Any, div: Any, prel: Any, prem: Any, *,
+        hybrid_coefficients: Any = None, surface_pressure: Any = None,
+        ak: Any = None, bk: Any = None, ps: Any = None,
         pevt: Any = None, dphycty: Any = None, ldrubc: bool = False,
         vertical_dim: str | None = None, half_level_dim: str | None = None, axis: int = -1,
         chunks: Any = None, hd_constants: HybridDynamicsConstantsLike = None,
@@ -144,8 +151,9 @@ class _HybridDynamicsDataArrayMixin:
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GPCTY`` continuity fields via :func:`fullpos.diagnose_gpcty`."""
         return self._call_hybrid_dyn(
-            "diagnose_gpcty", self._obj, v, div, prel, prem, ak=ak, bk=bk,
-            hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure, ps=ps,
+            "diagnose_gpcty", self._obj, v, div, prel, prem,
+            hybrid_coefficients=hybrid_coefficients, surface_pressure=surface_pressure,
+            ak=ak, bk=bk, ps=ps,
             pevt=pevt, dphycty=dphycty, ldrubc=ldrubc, vertical_dim=vertical_dim,
             half_level_dim=half_level_dim, axis=axis, chunks=chunks, hd_constants=hd_constants,
             max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
@@ -153,8 +161,8 @@ class _HybridDynamicsDataArrayMixin:
         )
 
     def diagnose_gppwc(
-        self, *, ak: Any = None, bk: Any = None, hybrid_coefficients: Any = None,
-        surface_pressure: Any = None, ps: Any = None, presh: Any = None,
+        self, *, hybrid_coefficients: Any = None, surface_pressure: Any = None,
+        ak: Any = None, bk: Any = None, ps: Any = None, presh: Any = None,
         half_pressures: Any = None, vertical_dim: str | None = None,
         half_level_dim: str | None = None, axis: int = -1, chunks: Any = None,
         constants: ThermodynamicConstantsLike = None, max_mem: int | float | str | None = None,
@@ -162,26 +170,28 @@ class _HybridDynamicsDataArrayMixin:
     ) -> Any:
         """Diagnose CY49R1 ``GPPWC`` cumulative tracer mass via :func:`fullpos.diagnose_gppwc`."""
         return self._call_hybrid_dyn(
-            "diagnose_gppwc", self._obj, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients,
-            surface_pressure=surface_pressure, ps=ps, presh=presh, half_pressures=half_pressures,
+            "diagnose_gppwc", self._obj, hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure, ak=ak, bk=bk, ps=ps, presh=presh,
+            half_pressures=half_pressures,
             vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis, chunks=chunks,
             constants=constants, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
             num_threads=num_threads, keep_attrs=keep_attrs,
         )
 
     def diagnose_gptco3(
-        self, *, ak: Any = None, bk: Any = None, hybrid_coefficients: Any = None,
-        surface_pressure: Any = None, ps: Any = None, delp: Any = None,
+        self, *, hybrid_coefficients: Any = None, surface_pressure: Any = None,
+        ak: Any = None, bk: Any = None, ps: Any = None, delp: Any = None,
         vertical_dim: str | None = None, axis: int = -1, chunks: Any = None,
         constants: ThermodynamicConstantsLike = None, max_mem: int | float | str | None = None,
         clamp_low_ram: bool | None = None, num_threads: int | None = None, keep_attrs: bool = True,
     ) -> Any:
         """Diagnose CY49R1 ``GPTCO3`` total column tracer mass via :func:`fullpos.diagnose_gptco3`."""
         return self._call_hybrid_dyn(
-            "diagnose_gptco3", self._obj, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients,
-            surface_pressure=surface_pressure, ps=ps, delp=delp, vertical_dim=vertical_dim,
-            axis=axis, chunks=chunks, constants=constants, max_mem=max_mem,
-            clamp_low_ram=clamp_low_ram, num_threads=num_threads, keep_attrs=keep_attrs,
+            "diagnose_gptco3", self._obj, hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure, ak=ak, bk=bk, ps=ps, delp=delp,
+            vertical_dim=vertical_dim, axis=axis, chunks=chunks, constants=constants,
+            max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
+            keep_attrs=keep_attrs,
         )
 
     def solve_spherical_poisson(
@@ -239,47 +249,62 @@ class _HybridDynamicsDatasetMixin:
     _resolve_opt_ds: Callable[..., Any]
     _resolve_ds_var: Callable[..., Any]
 
-    def _resolve_sp_da(self, surface_pressure: Any, sp: Any) -> Any:
-        return self._resolve_ds_var(
-            surface_pressure if surface_pressure is not None else sp,
-            _SP_CANDIDATES,
-            "surface_pressure",
+    def _resolve_sp_da(
+        self, surface_pressure: Any, sp: Any, func_name: str = "diagnose_gphpre_extended"
+    ) -> Any:
+        eff_sp = resolve_alias(
+            surface_pressure,
+            sp,
+            canonical_name="surface_pressure",
+            alias_name="sp",
+            func_name=func_name,
+            stacklevel=4,
         )
+        return self._resolve_ds_var(eff_sp, _SP_CANDIDATES, "surface_pressure")
 
     def diagnose_gphpre_extended(
-        self, *, sp: Any = None, surface_pressure: Any = None, ak: Any = None, bk: Any = None,
-        hybrid_coefficients: Any = None, laprxpk: bool = True, vertical_dim: str | None = None,
+        self, *, surface_pressure: Any = None, hybrid_coefficients: Any = None,
+        sp: Any = None, ak: Any = None, bk: Any = None,
+        laprxpk: bool = True, vertical_dim: str | None = None,
         half_level_dim: str | None = None, axis: int = -1, chunks: Any = None,
         constants: ThermodynamicConstantsLike = None, hd_constants: HybridDynamicsConstantsLike = None,
         max_mem: int | float | str | None = None, clamp_low_ram: bool | None = None,
         num_threads: int | None = None, keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Compute extended CY49R1 ``GPHPRE`` pressures from variables in this ``Dataset``."""
-        sp_da = self._resolve_sp_da(surface_pressure, sp)
+        sp_da = self._resolve_sp_da(surface_pressure, sp, "diagnose_gphpre_extended")
         ak_r, bk_r, hc_r = _resolve_ds_hybrid_coeffs(self._obj, ak, bk, hybrid_coefficients)
         return self._call_hybrid_dyn(
-            "diagnose_gphpre_extended", sp_da, ak=ak_r, bk=bk_r, hybrid_coefficients=hc_r,
+            "diagnose_gphpre_extended", sp_da, hybrid_coefficients=hc_r, ak=ak_r, bk=bk_r,
             laprxpk=laprxpk, vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis,
             chunks=chunks, constants=constants, hd_constants=hd_constants, max_mem=max_mem,
             clamp_low_ram=clamp_low_ram, num_threads=num_threads, keep_attrs=keep_attrs,
         )
 
     def diagnose_gpgrxyb(
-        self, *, sp: Any = None, surface_pressure: Any = None, prel: Any = None, prem: Any = None,
-        ak: Any = None, bk: Any = None, hybrid_coefficients: Any = None,
+        self, *, surface_pressure: Any = None, prel: Any = None, prem: Any = None,
+        hybrid_coefficients: Any = None, sp: Any = None, ak: Any = None, bk: Any = None,
         vertical_dim: str | None = None, axis: int = -1, chunks: Any = None,
         hd_constants: HybridDynamicsConstantsLike = None, max_mem: int | float | str | None = None,
         clamp_low_ram: bool | None = None, num_threads: int | None = None, keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GPGRXYB`` derivatives from variables in this ``Dataset``."""
+        eff_sp = resolve_alias(
+            surface_pressure,
+            sp,
+            canonical_name="surface_pressure",
+            alias_name="sp",
+            func_name="diagnose_gpgrxyb",
+            stacklevel=3,
+        )
         req = self._resolve_ds((
-            (surface_pressure if surface_pressure is not None else sp, _SP_CANDIDATES, "surface_pressure"),
+            (eff_sp, _SP_CANDIDATES, "surface_pressure"),
             (prel, ("prel", "dps_dx", "spl"), "prel"),
             (prem, ("prem", "dps_dy", "spm"), "prem"),
         ))
         ak_r, bk_r, hc_r = _resolve_ds_hybrid_coeffs(self._obj, ak, bk, hybrid_coefficients)
         return self._call_hybrid_dyn(
-            "diagnose_gpgrxyb", *req, ak=ak_r, bk=bk_r, hybrid_coefficients=hc_r,
+            "diagnose_gpgrxyb", *req, hybrid_coefficients=hc_r, ak=ak_r, bk=bk_r,
             vertical_dim=vertical_dim, axis=axis, chunks=chunks, hd_constants=hd_constants,
             max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
             keep_attrs=keep_attrs,
@@ -331,24 +356,32 @@ class _HybridDynamicsDatasetMixin:
         )
 
     def _run_ds_fused_geo_pgf(
-        self, op: str, *, t: Any, tl: Any, tm: Any, prel: Any, prem: Any, orogl: Any, orogm: Any,
-        sp: Any, surface_pressure: Any, ak: Any, bk: Any, hybrid_coefficients: Any, q: Any, ql: Any,
-        qm: Any, vertical_dim: str | None, half_level_dim: str | None, axis: int, chunks: Any,
+        self, op: str, *, temperature: Any, tl: Any, tm: Any, prel: Any, prem: Any,
+        orogl: Any, orogm: Any, surface_pressure: Any, hybrid_coefficients: Any,
+        specific_humidity: Any, ql: Any, qm: Any, t: Any, sp: Any, ak: Any, bk: Any, q: Any,
+        vertical_dim: str | None, half_level_dim: str | None, axis: int, chunks: Any,
         constants: ThermodynamicConstantsLike, hd_constants: HybridDynamicsConstantsLike,
         max_mem: int | float | str | None, clamp_low_ram: bool | None, num_threads: int | None,
         keep_attrs: bool,
     ) -> dict[str, Any]:
+        eff_t = resolve_alias(
+            temperature, t, canonical_name="temperature", alias_name="t", func_name=op, stacklevel=4
+        )
+        eff_q = resolve_alias(
+            specific_humidity, q, canonical_name="specific_humidity", alias_name="q", func_name=op, stacklevel=4
+        )
         req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"), (tl, ("tl", "dt_dx"), "tl"),
+            (eff_t, ("t", "temperature", "temp"), "temperature"), (tl, ("tl", "dt_dx"), "tl"),
             (tm, ("tm", "dt_dy"), "tm"), (prel, ("prel", "dps_dx", "spl"), "prel"),
             (prem, ("prem", "dps_dy", "spm"), "prem"),
             (orogl, ("orogl",), "orogl"), (orogm, ("orogm",), "orogm"),
         ))
-        sp_da = self._resolve_sp_da(surface_pressure, sp)
+        sp_da = self._resolve_sp_da(surface_pressure, sp, op)
         ak_r, bk_r, hc_r = _resolve_ds_hybrid_coeffs(self._obj, ak, bk, hybrid_coefficients)
         return self._call_hybrid_dyn(
-            op, *req, ak=ak_r, bk=bk_r, hybrid_coefficients=hc_r, surface_pressure=sp_da,
-            q=self._resolve_opt_ds(q, "q"), ql=self._resolve_opt_ds(ql, "ql"),
+            op, *req, hybrid_coefficients=hc_r, ak=ak_r, bk=bk_r, surface_pressure=sp_da,
+            specific_humidity=self._resolve_opt_ds(eff_q, "q"),
+            ql=self._resolve_opt_ds(ql, "ql"),
             qm=self._resolve_opt_ds(qm, "qm"), vertical_dim=vertical_dim,
             half_level_dim=half_level_dim, axis=axis, chunks=chunks, constants=constants,
             hd_constants=hd_constants, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
@@ -356,10 +389,11 @@ class _HybridDynamicsDatasetMixin:
         )
 
     def diagnose_geopotential_gradient(
-        self, *, t: Any = None, tl: Any = None, tm: Any = None, prel: Any = None, prem: Any = None,
-        orogl: Any = None, orogm: Any = None, sp: Any = None, surface_pressure: Any = None,
-        ak: Any = None, bk: Any = None, hybrid_coefficients: Any = None, q: Any = None,
-        ql: Any = None, qm: Any = None, vertical_dim: str | None = None,
+        self, *, temperature: Any = None, tl: Any = None, tm: Any = None, prel: Any = None,
+        prem: Any = None, orogl: Any = None, orogm: Any = None, surface_pressure: Any = None,
+        hybrid_coefficients: Any = None, specific_humidity: Any = None, ql: Any = None,
+        qm: Any = None, t: Any = None, sp: Any = None, ak: Any = None, bk: Any = None,
+        q: Any = None, vertical_dim: str | None = None,
         half_level_dim: str | None = None, axis: int = -1, chunks: Any = None,
         constants: ThermodynamicConstantsLike = None, hd_constants: HybridDynamicsConstantsLike = None,
         max_mem: int | float | str | None = None, clamp_low_ram: bool | None = None,
@@ -367,19 +401,21 @@ class _HybridDynamicsDatasetMixin:
     ) -> dict[str, Any]:
         """Fused ``GPGRGEO`` geopotential gradient from variables in this ``Dataset``."""
         return self._run_ds_fused_geo_pgf(
-            "diagnose_geopotential_gradient", t=t, tl=tl, tm=tm, prel=prel, prem=prem,
-            orogl=orogl, orogm=orogm, sp=sp, surface_pressure=surface_pressure, ak=ak, bk=bk,
-            hybrid_coefficients=hybrid_coefficients, q=q, ql=ql, qm=qm, vertical_dim=vertical_dim,
+            "diagnose_geopotential_gradient", temperature=temperature, tl=tl, tm=tm, prel=prel,
+            prem=prem, orogl=orogl, orogm=orogm, surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients, specific_humidity=specific_humidity,
+            ql=ql, qm=qm, t=t, sp=sp, ak=ak, bk=bk, q=q, vertical_dim=vertical_dim,
             half_level_dim=half_level_dim, axis=axis, chunks=chunks, constants=constants,
             hd_constants=hd_constants, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
             num_threads=num_threads, keep_attrs=keep_attrs,
         )
 
     def diagnose_pressure_gradient_force(
-        self, *, t: Any = None, tl: Any = None, tm: Any = None, prel: Any = None, prem: Any = None,
-        orogl: Any = None, orogm: Any = None, sp: Any = None, surface_pressure: Any = None,
-        ak: Any = None, bk: Any = None, hybrid_coefficients: Any = None, q: Any = None,
-        ql: Any = None, qm: Any = None, vertical_dim: str | None = None,
+        self, *, temperature: Any = None, tl: Any = None, tm: Any = None, prel: Any = None,
+        prem: Any = None, orogl: Any = None, orogm: Any = None, surface_pressure: Any = None,
+        hybrid_coefficients: Any = None, specific_humidity: Any = None, ql: Any = None,
+        qm: Any = None, t: Any = None, sp: Any = None, ak: Any = None, bk: Any = None,
+        q: Any = None, vertical_dim: str | None = None,
         half_level_dim: str | None = None, axis: int = -1, chunks: Any = None,
         constants: ThermodynamicConstantsLike = None, hd_constants: HybridDynamicsConstantsLike = None,
         max_mem: int | float | str | None = None, clamp_low_ram: bool | None = None,
@@ -387,9 +423,10 @@ class _HybridDynamicsDatasetMixin:
     ) -> dict[str, Any]:
         """Fused ``GPGRP`` pressure gradient force from variables in this ``Dataset``."""
         return self._run_ds_fused_geo_pgf(
-            "diagnose_pressure_gradient_force", t=t, tl=tl, tm=tm, prel=prel, prem=prem,
-            orogl=orogl, orogm=orogm, sp=sp, surface_pressure=surface_pressure, ak=ak, bk=bk,
-            hybrid_coefficients=hybrid_coefficients, q=q, ql=ql, qm=qm, vertical_dim=vertical_dim,
+            "diagnose_pressure_gradient_force", temperature=temperature, tl=tl, tm=tm, prel=prel,
+            prem=prem, orogl=orogl, orogm=orogm, surface_pressure=surface_pressure,
+            hybrid_coefficients=hybrid_coefficients, specific_humidity=specific_humidity,
+            ql=ql, qm=qm, t=t, sp=sp, ak=ak, bk=bk, q=q, vertical_dim=vertical_dim,
             half_level_dim=half_level_dim, axis=axis, chunks=chunks, constants=constants,
             hd_constants=hd_constants, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
             num_threads=num_threads, keep_attrs=keep_attrs,
@@ -397,8 +434,9 @@ class _HybridDynamicsDatasetMixin:
 
     def diagnose_gpcty(
         self, *, u: Any = None, v: Any = None, div: Any = None, prel: Any = None, prem: Any = None,
-        sp: Any = None, surface_pressure: Any = None, ak: Any = None, bk: Any = None,
-        hybrid_coefficients: Any = None, pevt: Any = None, dphycty: Any = None, ldrubc: bool = False,
+        surface_pressure: Any = None, hybrid_coefficients: Any = None,
+        sp: Any = None, ak: Any = None, bk: Any = None,
+        pevt: Any = None, dphycty: Any = None, ldrubc: bool = False,
         vertical_dim: str | None = None, half_level_dim: str | None = None, axis: int = -1,
         chunks: Any = None, hd_constants: HybridDynamicsConstantsLike = None,
         max_mem: int | float | str | None = None, clamp_low_ram: bool | None = None,
@@ -410,10 +448,10 @@ class _HybridDynamicsDatasetMixin:
             (div, ("div", "d", "divergence"), "div"),
             (prel, ("prel", "dps_dx", "spl"), "prel"), (prem, ("prem", "dps_dy", "spm"), "prem"),
         ))
-        sp_da = self._resolve_sp_da(surface_pressure, sp)
+        sp_da = self._resolve_sp_da(surface_pressure, sp, "diagnose_gpcty")
         ak_r, bk_r, hc_r = _resolve_ds_hybrid_coeffs(self._obj, ak, bk, hybrid_coefficients)
         return self._call_hybrid_dyn(
-            "diagnose_gpcty", *req, ak=ak_r, bk=bk_r, hybrid_coefficients=hc_r,
+            "diagnose_gpcty", *req, hybrid_coefficients=hc_r, ak=ak_r, bk=bk_r,
             surface_pressure=sp_da, pevt=self._resolve_opt_ds(pevt, "pevt"),
             dphycty=self._resolve_opt_ds(dphycty, "dphycty"), ldrubc=ldrubc,
             vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis, chunks=chunks,
@@ -422,15 +460,26 @@ class _HybridDynamicsDatasetMixin:
         )
 
     def diagnose_gppwc(
-        self, *, q: Any = None, sp: Any = None, surface_pressure: Any = None, ak: Any = None,
-        bk: Any = None, hybrid_coefficients: Any = None, presh: Any = None,
+        self, *, specific_humidity: Any = None, surface_pressure: Any = None,
+        hybrid_coefficients: Any = None, q: Any = None, sp: Any = None, ak: Any = None,
+        bk: Any = None, presh: Any = None,
         half_pressures: Any = None, vertical_dim: str | None = None,
         half_level_dim: str | None = None, axis: int = -1, chunks: Any = None,
         constants: ThermodynamicConstantsLike = None, max_mem: int | float | str | None = None,
         clamp_low_ram: bool | None = None, num_threads: int | None = None, keep_attrs: bool = True,
     ) -> Any:
         """Diagnose CY49R1 ``GPPWC`` cumulative tracer mass from variables in this ``Dataset``."""
-        q_da = self._resolve_ds_var(q, ("q", "Q", "hus", "specific_humidity"), "q")
+        eff_q = resolve_alias(
+            specific_humidity,
+            q,
+            canonical_name="specific_humidity",
+            alias_name="q",
+            func_name="diagnose_gppwc",
+            stacklevel=3,
+        )
+        q_da = self._resolve_ds_var(
+            eff_q, ("q", "Q", "hus", "specific_humidity"), "specific_humidity"
+        )
         ph_arg = self._resolve_opt_ds(presh if presh is not None else half_pressures, "presh")
         if ph_arg is not None:
             return self._call_hybrid_dyn(
@@ -439,18 +488,18 @@ class _HybridDynamicsDatasetMixin:
                 max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
                 keep_attrs=keep_attrs,
             )
-        sp_da = self._resolve_sp_da(surface_pressure, sp)
+        sp_da = self._resolve_sp_da(surface_pressure, sp, "diagnose_gppwc")
         ak_r, bk_r, hc_r = _resolve_ds_hybrid_coeffs(self._obj, ak, bk, hybrid_coefficients)
         return self._call_hybrid_dyn(
-            "diagnose_gppwc", q_da, ak=ak_r, bk=bk_r, hybrid_coefficients=hc_r,
+            "diagnose_gppwc", q_da, hybrid_coefficients=hc_r, ak=ak_r, bk=bk_r,
             surface_pressure=sp_da, vertical_dim=vertical_dim, half_level_dim=half_level_dim,
             axis=axis, chunks=chunks, constants=constants, max_mem=max_mem,
             clamp_low_ram=clamp_low_ram, num_threads=num_threads, keep_attrs=keep_attrs,
         )
 
     def diagnose_gptco3(
-        self, *, o3: Any = None, sp: Any = None, surface_pressure: Any = None, ak: Any = None,
-        bk: Any = None, hybrid_coefficients: Any = None, delp: Any = None,
+        self, *, o3: Any = None, surface_pressure: Any = None, hybrid_coefficients: Any = None,
+        sp: Any = None, ak: Any = None, bk: Any = None, delp: Any = None,
         vertical_dim: str | None = None, axis: int = -1, chunks: Any = None,
         constants: ThermodynamicConstantsLike = None, max_mem: int | float | str | None = None,
         clamp_low_ram: bool | None = None, num_threads: int | None = None, keep_attrs: bool = True,
@@ -464,10 +513,10 @@ class _HybridDynamicsDatasetMixin:
                 chunks=chunks, constants=constants, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
                 num_threads=num_threads, keep_attrs=keep_attrs,
             )
-        sp_da = self._resolve_sp_da(surface_pressure, sp)
+        sp_da = self._resolve_sp_da(surface_pressure, sp, "diagnose_gptco3")
         ak_r, bk_r, hc_r = _resolve_ds_hybrid_coeffs(self._obj, ak, bk, hybrid_coefficients)
         return self._call_hybrid_dyn(
-            "diagnose_gptco3", o3_da, ak=ak_r, bk=bk_r, hybrid_coefficients=hc_r,
+            "diagnose_gptco3", o3_da, hybrid_coefficients=hc_r, ak=ak_r, bk=bk_r,
             surface_pressure=sp_da, vertical_dim=vertical_dim, axis=axis, chunks=chunks,
             constants=constants, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
             num_threads=num_threads, keep_attrs=keep_attrs,
@@ -505,14 +554,23 @@ class _HybridDynamicsDatasetMixin:
         )
 
     def diagnose_gpmasscor(
-        self, *, lnsp: Any = None, orog: Any = None, grid: Any = None, mass_target: Any,
+        self, *, surface_pressure: Any = None, lnsp: Any = None, orog: Any = None,
+        grid: Any = None, mass_target: Any,
         mass_current: Any = None, mode: str | int = "weighted", ntrunc: int | None = None,
         constants: MassCorrectionConstantsLike = None, axis: int | tuple[int, ...] = -1,
         chunk_size: int | Literal["auto"] | None = "auto", max_mem: int | float | str | None = None,
         clamp_low_ram: bool | None = None, num_threads: int | None = None, keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Apply CY49R1 ``GPMASSCOR`` surface-pressure mass conservation on this ``Dataset``."""
-        lnsp_da = self._resolve_ds_var(lnsp, ("lnsp", "LNSP"), "lnsp")
+        eff_sp = resolve_alias(
+            surface_pressure,
+            lnsp,
+            canonical_name="surface_pressure",
+            alias_name="lnsp",
+            func_name="diagnose_gpmasscor",
+            stacklevel=3,
+        )
+        lnsp_da = self._resolve_ds_var(eff_sp, ("lnsp", "LNSP"), "surface_pressure")
         return self._call_mass_corr(
             "diagnose_gpmasscor", lnsp_da, grid=grid, orog=self._resolve_opt_ds(orog, "orog"),
             mass_target=mass_target, mass_current=mass_current, mode=mode, ntrunc=ntrunc,

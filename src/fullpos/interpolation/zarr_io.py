@@ -37,6 +37,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._param_aliases import resolve_alias
 from .._resource_budget import (
     active_num_threads,
     coerce_planner_policy,
@@ -4303,14 +4304,14 @@ def plan_stream_regrid(
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, source_mask: Any = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None, src_mask: Any = None, **method_kwargs: Any,
 ) -> StreamRegridPlan:
     """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
 
@@ -4319,6 +4320,13 @@ def plan_stream_regrid(
     ``"two_stage_temp_store"`` within ``max_mem``, and returns a runnable
     :class:`StreamRegridPlan` (see :meth:`StreamRegridPlan.execute`).
     """
+    src_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="plan_stream_regrid",
+    )
     chunks = _normalize_chunks_spec(chunks)
     with _open_resolved_stream_source(
         source, source_group=source_group, group=group, target_grid=target_grid,
@@ -4349,7 +4357,7 @@ def plan_stream_regrid(
             "mode": mode, "overwrite": overwrite, "consolidated": consolidated,
             "commit_message": commit_message, "keep_attrs": keep_attrs,
             "skip_non_horizontal": skip_non_horizontal, "rotate_from_grid": rotate_from_grid,
-            "rotate_to_grid": rotate_to_grid, "src_mask": src_mask, "group": group,
+            "rotate_to_grid": rotate_to_grid, "source_mask": src_mask, "group": group,
             "source_group": source_group, "target_group": target_group, "encoding": encoding,
             "temp_store": temp_store, "num_workers": num_workers, "num_threads": num_threads,
             "extra_private_bytes": extra_private_bytes, "shared_mmap_bytes": shared_mmap_bytes,
@@ -4387,14 +4395,14 @@ def stream_regrid(
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, source_mask: Any = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None, src_mask: Any = None, **method_kwargs: Any,
 ) -> xr.DataArray: ...
 
 
@@ -4411,14 +4419,14 @@ def stream_regrid(
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, source_mask: Any = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None, src_mask: Any = None, **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
 
@@ -4435,14 +4443,14 @@ def stream_regrid(
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, source_mask: Any = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None, src_mask: Any = None, **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
 
@@ -4458,14 +4466,14 @@ def stream_regrid(
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, source_mask: Any = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None, src_mask: Any = None, **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset: ...
 
 
@@ -4480,14 +4488,14 @@ def stream_regrid(
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, source_mask: Any = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    accumulator: Any = None, policy: Any = None, src_mask: Any = None, **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset:
     """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
 
@@ -4496,6 +4504,13 @@ def stream_regrid(
     ``vector_pairs`` directly into memory, Zarr v3 sharded stores, or two-stage
     temporary rechunking stores, and commits Icechunk sessions atomically.
     """
+    src_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="stream_regrid",
+    )
     eff_target_group = target_group if target_group is not None else group
     chunks = _normalize_chunks_spec(chunks)
 
@@ -4653,7 +4668,7 @@ def regrid_zarr(
     skip_non_horizontal: bool = True,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask: Any = None,
+    source_mask: Any = None,
     source_group: str | None = None,
     target_group: str | None = None,
     encoding: Mapping[str, Any] | None = None,
@@ -4670,6 +4685,7 @@ def regrid_zarr(
     memory_estimate: Any = None,
     accumulator: Any = None,
     policy: Any = None,
+    src_mask: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset:
     """Regrid a Zarr v3 / Icechunk store out-of-core into ``target_store``.
@@ -4678,6 +4694,13 @@ def regrid_zarr(
     """
     if target_store is None:
         raise ValueError("target_store is required")
+    eff_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="regrid_zarr",
+    )
     return stream_regrid(
         source_store,
         target_grid=target_grid,
@@ -4706,7 +4729,7 @@ def regrid_zarr(
         skip_non_horizontal=skip_non_horizontal,
         rotate_from_grid=rotate_from_grid,
         rotate_to_grid=rotate_to_grid,
-        src_mask=src_mask,
+        source_mask=eff_mask,
         source_group=source_group,
         target_group=target_group,
         encoding=encoding,

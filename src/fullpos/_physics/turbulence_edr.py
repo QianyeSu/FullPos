@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
+from .._param_aliases import resolve_alias
 from .._resource_budget import PlannerPolicy, ResourceBudget
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
@@ -136,7 +137,7 @@ def diagnose_upper_level_edr(
     k_top: int = 0,
     compute_ellrod: bool = False,
     severe_turb_opt: bool = False,
-    t: Any = None,
+    temperature: Any = None,
     p: Any = None,
     geom: Any = None,
     dudx: Any = None,
@@ -169,8 +170,19 @@ def diagnose_upper_level_edr(
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    t: Any = None,
 ) -> dict[str, Any]:
-    """Diagnose OpenIFS CY50R1 ``DIAG_TURB`` upper-level CAT/MWT EDR."""
+    """Diagnose OpenIFS CY50R1 ``DIAG_TURB`` upper-level CAT/MWT EDR.
+
+    Pass air temperature via ``temperature`` (deprecated alias ``t``).
+    """
+    eff_t = resolve_alias(
+        temperature,
+        t,
+        canonical_name="temperature",
+        alias_name="t",
+        func_name="diagnose_upper_level_edr",
+    )
     eff_k_top = _normalize_nonneg_int(k_top, "k_top")
     eff_k950 = _normalize_nonneg_opt_int(k_950, "k_950")
     eff_k850 = _normalize_nonneg_opt_int(k_850, "k_850")
@@ -183,10 +195,10 @@ def diagnose_upper_level_edr(
         raise ValueError("dtdx and dtdy must both be provided together")
     f3d_active = dtdx is not None
     need_grad = bool(compute_ellrod) or f3d_active
-    grad_fields = (t, p, geom, dudx, dvdx, vor, div)
+    grad_fields = (eff_t, p, geom, dudx, dvdx, vor, div)
     if need_grad and any(item is None for item in grad_fields):
         raise ValueError(
-            "t, p, geom, dudx, dvdx, vor, and div are required when compute_ellrod or dtdx/dtdy is enabled"
+            "temperature, p, geom, dudx, dvdx, vor, and div are required when compute_ellrod or dtdx/dtdy is enabled"
         )
     if f3d_active and (
         orog is None or orog_std is None or (eff_k950 is None and uv_low is None)
@@ -224,7 +236,7 @@ def diagnose_upper_level_edr(
     if need_grad:
         full_items.extend(
             [
-                ("t", t, "float"),
+                ("t", eff_t, "float"),
                 ("p", p, "float"),
                 ("geom", geom, "float"),
                 ("dudx", dudx, "float"),

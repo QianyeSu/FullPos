@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
+from .._param_aliases import resolve_alias
 from .._resource_budget import _validate_chunk_size_arg
 from .._xarray_compat import is_dataset
 from ..grids import parse_grid
@@ -100,7 +101,6 @@ def gridbox_statistics(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask: Any = None,
     source_mask: Any = None,
     missing_policy: MissingValuePolicy | str | None = None,
     nonlinear: MissingValuePolicy | str | None = None,
@@ -111,6 +111,7 @@ def gridbox_statistics(
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> xr.DataArray: ...
 
 
@@ -124,7 +125,6 @@ def gridbox_statistics(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask: Any = None,
     source_mask: Any = None,
     missing_policy: MissingValuePolicy | str | None = None,
     nonlinear: MissingValuePolicy | str | None = None,
@@ -135,6 +135,7 @@ def gridbox_statistics(
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> xr.Dataset: ...
 
 
@@ -148,7 +149,6 @@ def gridbox_statistics(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask: Any = None,
     source_mask: Any = None,
     missing_policy: MissingValuePolicy | str | None = None,
     nonlinear: MissingValuePolicy | str | None = None,
@@ -159,6 +159,7 @@ def gridbox_statistics(
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> np.ndarray[Any, Any]: ...
 
 
@@ -171,7 +172,6 @@ def gridbox_statistics(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask: Any = None,
     source_mask: Any = None,
     missing_policy: MissingValuePolicy | str | None = None,
     nonlinear: MissingValuePolicy | str | None = None,
@@ -182,6 +182,7 @@ def gridbox_statistics(
     keep_attrs: bool = True,
     variables: Any = None,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
 ) -> Any:
     """ECMWF ``MIR 1.30.2`` ``GridBoxStatistics`` area-overlap statistical reductions.
 
@@ -200,11 +201,15 @@ def gridbox_statistics(
     """
     if target_grid is None:
         raise ValueError("target_grid is required")
-    if src_mask is not None and source_mask is not None:
-        raise ValueError("pass either src_mask or source_mask, not both")
+    raw_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="gridbox_statistics",
+    )
     _validate_chunk_size_arg(chunk_size, 1)
     norm_stat, resolved_q, method_label = _normalize_gridbox_stat_and_quantile(stat, quantile)
-    raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,
         missing_policy=missing_policy,

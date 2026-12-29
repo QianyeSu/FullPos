@@ -40,6 +40,7 @@ from .._grid_utils import (
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
 )
+from .._param_aliases import resolve_alias
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
 from .._types import GridLike
 from .._xarray_compat import (
@@ -431,14 +432,16 @@ def uv_to_cartesian_3d(
     v: xr.DataArray,
     *,
     grid: GridLike | None = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     axis: int | tuple[int, ...] = -1,
     rotate_from_grid: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    lats: Any = None,
+    lons: Any = None,
 ) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]: ...
 
 
@@ -448,14 +451,16 @@ def uv_to_cartesian_3d(
     v: np.ndarray,
     *,
     grid: GridLike | None = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     axis: int | tuple[int, ...] = -1,
     rotate_from_grid: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    lats: Any = None,
+    lons: Any = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]: ...
 
 
@@ -464,14 +469,16 @@ def uv_to_cartesian_3d(
     v: Any,
     *,
     grid: GridLike | None = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     axis: int | tuple[int, ...] = -1,
     rotate_from_grid: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    lats: Any = None,
+    lons: Any = None,
 ) -> tuple[Any, Any, Any]:
     """Convert local horizontal vectors ``(u, v)`` into 3D unit-sphere Cartesian ``(vx, vy, vz)``.
 
@@ -482,6 +489,20 @@ def uv_to_cartesian_3d(
 
     Accepts NumPy arrays, lazy Dask arrays, or matching ``xarray.DataArray`` objects.
     """
+    lats = resolve_alias(
+        latitudes,
+        lats,
+        canonical_name="latitudes",
+        alias_name="lats",
+        func_name="uv_to_cartesian_3d",
+    )
+    lons = resolve_alias(
+        longitudes,
+        lons,
+        canonical_name="longitudes",
+        alias_name="lons",
+        func_name="uv_to_cartesian_3d",
+    )
     _validate_chunk_size_arg(chunk_size, 1)
     if is_dataarray(u) or is_dataarray(v):
         if not (is_dataarray(u) and is_dataarray(v)):
@@ -704,14 +725,16 @@ def cartesian_3d_to_uv(
     vz: xr.DataArray,
     *,
     grid: GridLike | None = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     axis: int | tuple[int, ...] = -1,
     rotate_to_grid: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    lats: Any = None,
+    lons: Any = None,
 ) -> tuple[xr.DataArray, xr.DataArray]: ...
 
 
@@ -722,14 +745,16 @@ def cartesian_3d_to_uv(
     vz: np.ndarray,
     *,
     grid: GridLike | None = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     axis: int | tuple[int, ...] = -1,
     rotate_to_grid: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    lats: Any = None,
+    lons: Any = None,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -739,19 +764,35 @@ def cartesian_3d_to_uv(
     vz: Any,
     *,
     grid: GridLike | None = None,
-    lats: Any = None,
-    lons: Any = None,
+    latitudes: Any = None,
+    longitudes: Any = None,
     axis: int | tuple[int, ...] = -1,
     rotate_to_grid: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
+    lats: Any = None,
+    lons: Any = None,
 ) -> tuple[Any, Any]:
     """Project 3D unit-sphere Cartesian ``(vx, vy, vz)`` back to local horizontal ``(u, v)``.
 
     Accepts NumPy arrays, lazy Dask arrays, or matching ``xarray.DataArray`` triples.
     """
+    lats = resolve_alias(
+        latitudes,
+        lats,
+        canonical_name="latitudes",
+        alias_name="lats",
+        func_name="cartesian_3d_to_uv",
+    )
+    lons = resolve_alias(
+        longitudes,
+        lons,
+        canonical_name="longitudes",
+        alias_name="lons",
+        func_name="cartesian_3d_to_uv",
+    )
     _validate_chunk_size_arg(chunk_size, 1)
     if is_dataarray(vx) or is_dataarray(vy) or is_dataarray(vz):
         if not (is_dataarray(vx) and is_dataarray(vy) and is_dataarray(vz)):
@@ -1006,7 +1047,6 @@ def regrid_vector(
     nonlinear: str | None = None,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask: Any = None,
     source_mask: Any = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
@@ -1014,6 +1054,7 @@ def regrid_vector(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
     **method_kwargs: Any,
 ) -> xr.Dataset: ...
 
@@ -1037,7 +1078,6 @@ def regrid_vector(
     nonlinear: str | None = None,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask: Any = None,
     source_mask: Any = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
@@ -1045,6 +1085,7 @@ def regrid_vector(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
     **method_kwargs: Any,
 ) -> tuple[xr.DataArray, xr.DataArray]: ...
 
@@ -1068,7 +1109,6 @@ def regrid_vector(
     nonlinear: str | None = None,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask: Any = None,
     source_mask: Any = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
@@ -1076,6 +1116,7 @@ def regrid_vector(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
     **method_kwargs: Any,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
@@ -1098,7 +1139,6 @@ def regrid_vector(
     nonlinear: str | None = None,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask: Any = None,
     source_mask: Any = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
@@ -1106,6 +1146,7 @@ def regrid_vector(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    src_mask: Any = None,
     **method_kwargs: Any,
 ) -> Any:
     """Regrid horizontal vector wind fields ``(u, v)`` via 3D spherical Cartesian space.
@@ -1138,9 +1179,13 @@ def regrid_vector(
     """
     from .regridder import Regridder
 
-    if src_mask is not None and source_mask is not None:
-        raise ValueError("pass either src_mask or source_mask, not both")
-    eff_mask = src_mask if src_mask is not None else source_mask
+    eff_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="regrid_vector",
+    )
 
     if target_grid is None:
         if target_lats is not None and target_lons is not None:
@@ -1228,7 +1273,6 @@ def vector_interpolate(
     nonlinear: str | None = None,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask=None,
     source_mask=None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
@@ -1236,9 +1280,17 @@ def vector_interpolate(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
+    src_mask=None,
     **method_kwargs,
 ):
     """Alias for :func:`regrid_vector` performing 3D spherical Cartesian vector regridding."""
+    eff_mask = resolve_alias(
+        source_mask,
+        src_mask,
+        canonical_name="source_mask",
+        alias_name="src_mask",
+        func_name="vector_interpolate",
+    )
     return regrid_vector(
         u,
         v,
@@ -1256,8 +1308,7 @@ def vector_interpolate(
         nonlinear=nonlinear,
         rotate_from_grid=rotate_from_grid,
         rotate_to_grid=rotate_to_grid,
-        src_mask=src_mask,
-        source_mask=source_mask,
+        source_mask=eff_mask,
         axis=axis,
         chunk_size=chunk_size,
         chunks=chunks,

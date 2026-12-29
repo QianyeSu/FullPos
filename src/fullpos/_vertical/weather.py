@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from .._param_aliases import resolve_alias, resolve_pair_alias
 from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
@@ -538,30 +539,32 @@ def diagnose_freezing_level(
     pressure: Any = None,
     geopotential_height: Any = None,
     specific_humidity: Any = None,
-    ak: Any = None,
-    bk: Any = None,
-    surface_pressure: Any = None,
     hybrid_coefficients: Any = None,
+    surface_pressure: Any = None,
     z_sfc: Any = None,
     orography_geopotential: Any = None,
     target_temp: float = 273.15,
     crossing_mode: str = "highest",
     subfreezing_mode: str = "nan",
     axis: int | None = None,
-    dim: str | None = None,
+    vertical_dim: str | None = None,
     chunks: dict[str, int] | int | None = None,
     auto_stream: bool | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    ak: Any = None,
+    bk: Any = None,
+    dim: str | None = None,
 ) -> Any:
     """Diagnose 0°C isotherm / freezing level height and pressure (OpenIFS ``FPZ0``).
 
-    Supports both hybrid model levels (``ak``, ``bk``, ``surface_pressure`` or
-    ``hybrid_coefficients``) and pressure levels (``pressure`` + optional
+    Supports both hybrid model levels (``hybrid_coefficients`` and ``surface_pressure``;
+    deprecated aliases ``ak``/``bk``) and pressure levels (``pressure`` + optional
     ``geopotential_height``) for NumPy arrays and ``xarray.DataArray`` /
-    ``xarray.Dataset`` inputs.
+    ``xarray.Dataset`` inputs. Use ``vertical_dim`` (deprecated alias ``dim``) to
+    select the vertical dimension name on xarray inputs.
 
     Parameters
     ----------
@@ -580,6 +583,23 @@ def diagnose_freezing_level(
         Contains ``"height"`` [m MSL], ``"height_above_orography"`` [m AGL],
         and ``"pressure"`` [Pa].
     """
+    hybrid_coefficients = resolve_pair_alias(
+        hybrid_coefficients,
+        ak,
+        bk,
+        canonical_name="hybrid_coefficients",
+        first_alias_name="ak",
+        second_alias_name="bk",
+        func_name="diagnose_freezing_level",
+    )
+    ak = bk = None
+    dim = resolve_alias(
+        vertical_dim,
+        dim,
+        canonical_name="vertical_dim",
+        alias_name="dim",
+        func_name="diagnose_freezing_level",
+    )
     tc = coerce_constants(constants)
     g_val = gravity_for_constants(tc)
     fn = _native_fn("diagnose_freezing_level")
@@ -1026,12 +1046,10 @@ def diagnose_wind_gust(
     convective_precip: Any = None,
     u: Any = None,
     v: Any = None,
-    ak: Any = None,
-    bk: Any = None,
-    surface_pressure: Any = None,
     hybrid_coefficients: Any = None,
+    surface_pressure: Any = None,
     axis: int | None = None,
-    dim: str | None = None,
+    vertical_dim: str | None = None,
     c_ugn: float = 7.71,
     c_conv: float = 0.3,
     pbl_height: float = 1000.0,
@@ -1046,6 +1064,9 @@ def diagnose_wind_gust(
     constants: ThermodynamicConstantsLike = None,
     von_karman: float = 0.4,
     config: WindGustConfigLike = None,
+    ak: Any = None,
+    bk: Any = None,
+    dim: str | None = None,
 ) -> Any:
     """Diagnose 10 m wind gust [m s-1] via ECMWF IFS Cy49r1 / OpenIFS ``FPGUST`` (``FG10``).
 
@@ -1056,7 +1077,27 @@ def diagnose_wind_gust(
     When 3D hybrid-level ``(u, v)`` are supplied, ``StreamingWindGustAccumulator``
     extracts the 950–850 hPa shear layer bottom-up with early exit above 850 hPa.
     Strictly enforces ``gust >= |u10|``.
+
+    Canonical parameters ``hybrid_coefficients`` and ``vertical_dim`` replace
+    deprecated aliases ``ak``/``bk`` and ``dim``.
     """
+    hybrid_coefficients = resolve_pair_alias(
+        hybrid_coefficients,
+        ak,
+        bk,
+        canonical_name="hybrid_coefficients",
+        first_alias_name="ak",
+        second_alias_name="bk",
+        func_name="diagnose_wind_gust",
+    )
+    ak = bk = None
+    dim = resolve_alias(
+        vertical_dim,
+        dim,
+        canonical_name="vertical_dim",
+        alias_name="dim",
+        func_name="diagnose_wind_gust",
+    )
     tc = coerce_constants(constants)
     cfg = coerce_wind_gust_config(config)
     cfg_vals = resolve_config_fields(
@@ -1482,16 +1523,14 @@ def diagnose_precipitation_type(
     *,
     pressure: Any = None,
     specific_humidity: Any = None,
-    ak: Any = None,
-    bk: Any = None,
-    surface_pressure: Any = None,
     hybrid_coefficients: Any = None,
+    surface_pressure: Any = None,
     t_sfc: Any = None,
     precip: Any = None,
     use_wet_bulb: bool = True,
     precip_threshold: float = 0.0,
     axis: int | None = None,
-    dim: str | None = None,
+    vertical_dim: str | None = None,
     chunks: Any = None,
     auto_stream: bool | None = None,
     max_mem: int | float | str | None = None,
@@ -1499,6 +1538,9 @@ def diagnose_precipitation_type(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     thresholds: PtypeThresholds | Mapping[str, Any] | str | None = None,
+    ak: Any = None,
+    bk: Any = None,
+    dim: str | None = None,
 ) -> Any:
     """Diagnose precipitation type (OpenIFS ``PTYPE`` / WMO Code-Table 4.201).
 
@@ -1510,7 +1552,27 @@ def diagnose_precipitation_type(
     - ``6``: wet snow
     - ``7``: mixture of rain and snow (sleet)
     - ``8``: ice pellets
+
+    Canonical parameters ``hybrid_coefficients`` and ``vertical_dim`` replace
+    deprecated aliases ``ak``/``bk`` and ``dim``.
     """
+    hybrid_coefficients = resolve_pair_alias(
+        hybrid_coefficients,
+        ak,
+        bk,
+        canonical_name="hybrid_coefficients",
+        first_alias_name="ak",
+        second_alias_name="bk",
+        func_name="diagnose_precipitation_type",
+    )
+    ak = bk = None
+    dim = resolve_alias(
+        vertical_dim,
+        dim,
+        canonical_name="vertical_dim",
+        alias_name="dim",
+        func_name="diagnose_precipitation_type",
+    )
     tc = coerce_constants(constants)
     if thresholds is None:
         thresh_dict = None
@@ -1880,10 +1942,8 @@ def diagnose_cloud_base(
     height: Any = None,
     temperature: Any = None,
     specific_humidity: Any = None,
-    ak: Any = None,
-    bk: Any = None,
-    surface_pressure: Any = None,
     hybrid_coefficients: Any = None,
+    surface_pressure: Any = None,
     z_sfc: Any = None,
     orography_geopotential: Any = None,
     base_threshold: float = 0.01,
@@ -1891,13 +1951,16 @@ def diagnose_cloud_base(
     lcl_fallback: bool = False,
     interpolate: bool = False,
     axis: int | None = None,
-    dim: str | None = None,
+    vertical_dim: str | None = None,
     chunks: Any = None,
     auto_stream: bool | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
+    ak: Any = None,
+    bk: Any = None,
+    dim: str | None = None,
 ) -> Any:
     """Diagnose cloud base and BKN (> 4 octas) ceiling height [m].
 
@@ -1906,7 +1969,27 @@ def diagnose_cloud_base(
     Clear-sky columns return ``NaN`` unless ``lcl_fallback=True`` (which computes
     the surface Lifted Condensation Level when ``temperature`` and
     ``specific_humidity`` are supplied).
+
+    Canonical parameters ``hybrid_coefficients`` and ``vertical_dim`` replace
+    deprecated aliases ``ak``/``bk`` and ``dim``.
     """
+    hybrid_coefficients = resolve_pair_alias(
+        hybrid_coefficients,
+        ak,
+        bk,
+        canonical_name="hybrid_coefficients",
+        first_alias_name="ak",
+        second_alias_name="bk",
+        func_name="diagnose_cloud_base",
+    )
+    ak = bk = None
+    dim = resolve_alias(
+        vertical_dim,
+        dim,
+        canonical_name="vertical_dim",
+        alias_name="dim",
+        func_name="diagnose_cloud_base",
+    )
     tc = coerce_constants(constants)
     g_val = gravity_for_constants(tc)
     fn = _native_fn("diagnose_cloud_base")

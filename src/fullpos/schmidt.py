@@ -36,6 +36,7 @@ from ._grid_utils import (
     _move_horizontal_from_end,
     _native_pl,
 )
+from ._param_aliases import resolve_alias
 from ._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -779,23 +780,39 @@ def schmidt_map_factor(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    longitudes: Any = None,
+    latitudes: Any = None,
     coord_type: str = "computational",
     per_lat: bool = False,
+    lon: Any = None,
+    lat: Any = None,
 ) -> np.ndarray:
     """Return the Schmidt conformal Jacobian map factor ``M`` (``RSTRET >= 1.0``).
 
-    When ``grid`` is supplied (and ``lon``/``lat`` are ``None``), evaluates ``M(mu')``
+    When ``grid`` is supplied (and ``longitudes``/``latitudes`` are ``None``), evaluates ``M(mu')``
     on the computational Gaussian grid (shape ``(nlat,)`` when ``per_lat=True``,
     ``(nlat, nlon)`` for regular ``F*`` grids, or ``(npoints,)`` for reduced
     ``O*``/``N*`` grids). Matches :func:`fullpos.spectral.stretched_map_factor`
     identically when ``lat_p == 90.0``.
 
-    When ``lon`` and ``lat`` arrays (in degrees) are supplied instead of ``grid``,
+    When ``longitudes`` and ``latitudes`` arrays (in degrees) are supplied instead of ``grid``,
     evaluates ``M`` pointwise in either ``coord_type="computational"`` or
     ``coord_type="geographic"`` coordinates.
     """
+    lon = resolve_alias(
+        longitudes,
+        lon,
+        canonical_name="longitudes",
+        alias_name="lon",
+        func_name="schmidt_map_factor",
+    )
+    lat = resolve_alias(
+        latitudes,
+        lat,
+        canonical_name="latitudes",
+        alias_name="lat",
+        func_name="schmidt_map_factor",
+    )
     c, lp, latp = _validate_schmidt_params(rstret, lon_p, lat_p)
     if grid is not None and (lon is not None or lat is not None):
         raise ValueError("specify either grid or (lon, lat), not both")
@@ -832,10 +849,12 @@ def schmidt_coordinates(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    longitudes: Any = None,
+    latitudes: Any = None,
     direction: str = "comp_to_geo",
     as_dataset: bool = False,
+    lon: Any = None,
+    lat: Any = None,
 ) -> dict[str, np.ndarray] | xr.Dataset:
     """Compute tilted/stretched Schmidt conformal coordinates, map factor ``M``,
     and local wind compass rotation ``(cos_alpha, sin_alpha)``.
@@ -844,11 +863,25 @@ def schmidt_coordinates(
       computational ``("lon_comp", "lat_comp")``, ``"map_factor"``, ``"cos_alpha"``,
       and ``"sin_alpha"`` shaped as ``(nlat, nlon)`` for regular Gaussian grids or
       ``(npoints,)`` for reduced grids (or an ``xarray.Dataset`` when ``as_dataset=True``).
-    - **Pointwise mode** (``lon`` and ``lat`` arrays in degrees provided): maps between
+    - **Pointwise mode** (``longitudes`` and ``latitudes`` arrays in degrees provided): maps between
       computational and geographic coordinates according to ``direction``
       (``"comp_to_geo"`` or ``"geo_to_comp"``), returning ``("lon", "lat",
       "map_factor", "cos_alpha", "sin_alpha")``.
     """
+    lon = resolve_alias(
+        longitudes,
+        lon,
+        canonical_name="longitudes",
+        alias_name="lon",
+        func_name="schmidt_coordinates",
+    )
+    lat = resolve_alias(
+        latitudes,
+        lat,
+        canonical_name="latitudes",
+        alias_name="lat",
+        func_name="schmidt_coordinates",
+    )
     c, lp, latp = _validate_schmidt_params(rstret, lon_p, lat_p)
     if grid is not None and (lon is not None or lat is not None):
         raise ValueError("specify either grid or (lon, lat), not both")
@@ -907,8 +940,8 @@ def schmidt_rotate_winds(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    longitudes: Any = None,
+    latitudes: Any = None,
     coord_type: str = "computational",
     inverse: bool = False,
     direction: str | None = None,
@@ -916,6 +949,8 @@ def schmidt_rotate_winds(
     axis: int | tuple[int, ...] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    lon: Any = None,
+    lat: Any = None,
 ) -> tuple[xr.DataArray, xr.DataArray]: ...
 
 
@@ -928,8 +963,8 @@ def schmidt_rotate_winds(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    longitudes: Any = None,
+    latitudes: Any = None,
     coord_type: str = "computational",
     inverse: bool = False,
     direction: str | None = None,
@@ -937,6 +972,8 @@ def schmidt_rotate_winds(
     axis: int | tuple[int, ...] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    lon: Any = None,
+    lat: Any = None,
 ) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
 
 
@@ -948,8 +985,8 @@ def schmidt_rotate_winds(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    longitudes: Any = None,
+    latitudes: Any = None,
     coord_type: str = "computational",
     inverse: bool = False,
     direction: str | None = None,
@@ -957,6 +994,8 @@ def schmidt_rotate_winds(
     axis: int | tuple[int, ...] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
+    lon: Any = None,
+    lat: Any = None,
 ) -> tuple[np.ndarray | xr.DataArray, np.ndarray | xr.DataArray]:
     """Rotate horizontal wind pair ``(u, v)`` between geographic and computational Schmidt frames.
 
@@ -967,6 +1006,20 @@ def schmidt_rotate_winds(
     Set ``scale_by_map_factor=True`` to also convert between physical winds and
     reduced computational winds ``(u'/M, v'/M)``.
     """
+    lon = resolve_alias(
+        longitudes,
+        lon,
+        canonical_name="longitudes",
+        alias_name="lon",
+        func_name="schmidt_rotate_winds",
+    )
+    lat = resolve_alias(
+        latitudes,
+        lat,
+        canonical_name="latitudes",
+        alias_name="lat",
+        func_name="schmidt_rotate_winds",
+    )
     c, lp, latp = _validate_schmidt_params(rstret, lon_p, lat_p)
     if direction is not None:
         dnorm = str(direction).strip().lower()
@@ -1084,7 +1137,14 @@ def schmidt_rotate_winds(
         raise ValueError("must provide either grid or both lon and lat")
     pt_dir = "comp_to_geo" if str(coord_type).strip().lower() in {"computational", "comp"} else "geo_to_comp"
     lon_b, lat_b = np.broadcast_arrays(np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64))
-    pts = schmidt_coordinates(rstret=c, lon_p=lp, lat_p=latp, lon=lon_b, lat=lat_b, direction=pt_dir)
+    pts = schmidt_coordinates(
+        rstret=c,
+        lon_p=lp,
+        lat_p=latp,
+        longitudes=lon_b,
+        latitudes=lat_b,
+        direction=pt_dir,
+    )
     ca = np.ascontiguousarray(pts["cos_alpha"], dtype=np.float64).reshape(lon_b.shape)
     sa = np.ascontiguousarray(pts["sin_alpha"], dtype=np.float64).reshape(lon_b.shape)
     mf = np.ascontiguousarray(pts["map_factor"], dtype=np.float64).reshape(lon_b.shape)

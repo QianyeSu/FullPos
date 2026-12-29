@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._param_aliases import resolve_alias
 from .._resource_budget import scoped_threads
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
@@ -593,8 +594,8 @@ def mass_streamfunction(
     hybrid_coefficients=None,
     surface_pressure=None,
     target_pressures=None,
-    lat=None,
-    lon=None,
+    latitudes=None,
+    longitudes=None,
     cell_area=None,
     lat_min: float = -5.0,
     lat_max: float = 5.0,
@@ -611,13 +612,32 @@ def mass_streamfunction(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
+    lat=None,
+    lon=None,
 ):
     """Compute native multi-grid overturning mass streamfunction ``psi`` [``kg s-1``].
 
     Supports Hadley Cell (``axis="meridional"``, ``psi(phi, p)``) and Walker Cell
     (``axis="zonal"``, ``psi_W(lambda, p)`` over ``[lat_min, lat_max]``) natively
     across all 7 FullPos grid families without 3D horizontal regridding.
+
+    Canonical parameters ``latitudes`` and ``longitudes`` replace deprecated aliases
+    ``lat`` and ``lon``.
     """
+    eff_lat = resolve_alias(
+        latitudes,
+        lat,
+        canonical_name="latitudes",
+        alias_name="lat",
+        func_name="mass_streamfunction",
+    )
+    eff_lon = resolve_alias(
+        longitudes,
+        lon,
+        canonical_name="longitudes",
+        alias_name="lon",
+        func_name="mass_streamfunction",
+    )
     with scoped_threads(num_threads):
         return _mass_streamfunction_impl(
             wind,
@@ -628,8 +648,8 @@ def mass_streamfunction(
             hybrid_coefficients=hybrid_coefficients,
             surface_pressure=surface_pressure,
             target_pressures=target_pressures,
-            lat=lat,
-            lon=lon,
+            lat=eff_lat,
+            lon=eff_lon,
             cell_area=cell_area,
             lat_min=lat_min,
             lat_max=lat_max,
