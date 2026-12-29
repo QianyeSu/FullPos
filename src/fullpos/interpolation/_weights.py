@@ -17,7 +17,9 @@ import os
 import struct
 import sys
 import tempfile
+import time
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -535,6 +537,40 @@ class LoadedFpwWeights:
             self._mmap_file = None
 
 
+def _atomic_replace_file(
+    src: Path,
+    dst: Path,
+    *,
+    replace_fn: Callable[[Path, Path], None] | None = None,
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows access/sharing locks."""
+    replacer = os.replace if replace_fn is None else replace_fn
+    try:
+        if sys.platform != "win32":
+            replacer(src, dst)
+            return
+        max_attempts = 16
+        delay = 0.005
+        for attempt in range(max_attempts):
+            try:
+                replacer(src, dst)
+                return
+            except PermissionError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if winerr is not None and winerr not in (5, 32):
+                    raise
+                if attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2.0, 0.1)
+    except BaseException:
+        try:
+            src.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def write_fpw(
     path: str | os.PathLike[str],
     *,
@@ -699,7 +735,7 @@ def write_fpw(
             if pad4_bytes > 0:
                 f.write(b"\x00" * pad4_bytes)
             f.flush()
-        os.replace(tmp_path, dest)
+        _atomic_replace_file(tmp_path, dest)
     except BaseException:
         if tmp_path is not None:
             try:

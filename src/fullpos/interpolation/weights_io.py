@@ -39,7 +39,7 @@ from ..grids import (
     regular_latlon_grid,
 )
 from ._policy import resolve_optional_nonlinear_policy
-from ._weights import LoadedFpwWeights
+from ._weights import LoadedFpwWeights, _atomic_replace_file
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -867,7 +867,7 @@ def _write_netcdf_dataset(
     with tempfile.TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}.") as staging_dir:
         tmp = Path(staging_dir) / dest.name
         ds.to_netcdf(tmp, engine=chosen_engine)
-        os.replace(tmp, dest)
+        _atomic_replace_file(tmp, dest, replace_fn=os.replace)
     return dest
 
 

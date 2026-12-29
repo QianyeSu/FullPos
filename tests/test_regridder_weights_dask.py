@@ -484,3 +484,64 @@ def test_save_weights_fpw_multithreaded_same_destination(tmp_path: Path) -> None
     loaded = load_weights(dest, mmap=False)
     np.testing.assert_allclose(loaded(x), rg(x), rtol=1e-12, atol=1e-12, equal_nan=True)
 
+
+def test_atomic_replace_retries_transient_win32_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fullpos.interpolation._weights as weights_mod
+    import fullpos.interpolation.weights_io as weights_io_mod
+
+    rg = Regridder("O4", "LL45.0", method="bilinear")
+    dest = tmp_path / "retry_win32.fpw"
+    real_replace = os.replace
+    sleep_calls: list[float] = []
+    attempts = 0
+
+    def _flaky_replace(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            err = PermissionError(13, "Access is denied")
+            setattr(err, "winerror", 5)
+            raise err
+        real_replace(src, dst)
+
+    monkeypatch.setattr(weights_mod.sys, "platform", "win32")
+    monkeypatch.setattr(weights_mod.time, "sleep", sleep_calls.append)
+    monkeypatch.setattr(weights_mod.os, "replace", _flaky_replace)
+
+    rg.save_weights(dest)
+
+    assert attempts == 4
+    assert sleep_calls == [0.005, 0.01, 0.02]
+    assert dest.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+    # Sibling weights_io._atomic_replace_file call path also retries and unlinks src when exhausted.
+    exhausted_src = tmp_path / ".staged.nc.tmp"
+    exhausted_src.write_bytes(b"staged")
+    exhausted_dst = tmp_path / "never_written.nc"
+    exhausted_sleeps: list[float] = []
+    exhausted_attempts = 0
+
+    def _always_locked(_src: Path, _dst: Path) -> None:
+        nonlocal exhausted_attempts
+        exhausted_attempts += 1
+        err = PermissionError(13, "Sharing violation")
+        setattr(err, "winerror", 32)
+        raise err
+
+    monkeypatch.setattr(weights_mod.time, "sleep", exhausted_sleeps.append)
+    with pytest.raises(PermissionError, match="Sharing violation"):
+        weights_io_mod._atomic_replace_file(
+            exhausted_src,
+            exhausted_dst,
+            replace_fn=_always_locked,
+        )
+
+    assert exhausted_attempts == 16
+    assert len(exhausted_sleeps) == 15
+    assert exhausted_sleeps[0] == 0.005
+    assert max(exhausted_sleeps) <= 0.1
+    assert not exhausted_src.exists()
+    assert not exhausted_dst.exists()
