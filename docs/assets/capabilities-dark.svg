@@ -30,7 +30,7 @@
   <rect x="458" y="172" width="414" height="3" fill="#94a3b8"/>
   <text x="474" y="196" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="12" font-weight="700" fill="#94a3b8">04 · STREAMING, GOVERNANCE &amp; I/O</text>
   <line x1="474" y1="205" x2="856" y2="205" stroke="#f2f1ee" stroke-opacity="0.10" stroke-width="1"/>
-  <text x="474" y="224" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">Zarr v3 / Icechunk O(1) · StreamingBudgetAccumulator (17 moments)</text>
+  <text x="474" y="224" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">Zarr v3 / Icechunk O(1) · StreamingBudgetAccumulator (18 moments)</text>
   <text x="474" y="241" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="10.5" fill="#f2f1ee" fill-opacity="0.78">PlannerPolicy · RuntimeConfig · ThermodynamicConstants · .fp + gribx>=0.5</text>
   <text x="474" y="270" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#94a3b8">plan_stream_regrid · plan_worker_pool · runtime_config</text>
   <text x="474" y="287" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9" font-weight="600" fill="#94a3b8">stream_regrid · backend_info · doctor</text>

@@ -25,6 +25,7 @@ pub mod conservative;
 pub mod conservative_2nd;
 pub mod conservative_fct;
 pub mod cubed_sphere;
+mod digest;
 pub mod fe;
 pub mod frame;
 mod grid_bounds;
