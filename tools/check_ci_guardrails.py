@@ -94,9 +94,6 @@ DOCKER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
     re.IGNORECASE,
 )
-RUST_TOOLCHAIN_CHANNEL_RE = re.compile(r'^\s*channel\s*=\s*"([^"]+)"', re.MULTILINE)
-DOCKER_RUST_TOOLCHAIN_ARG_RE = re.compile(r"^\s*ARG\s+RUST_TOOLCHAIN=([^\s#]+)")
-WORKFLOW_TOOLCHAIN_INPUT_RE = re.compile(r"^\s*toolchain:\s*['\"]?([^'\"#\s]+)['\"]?")
 
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
 PYTHON_TOKEN_RE = re.compile(
@@ -1155,63 +1152,6 @@ def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
-def scan_rust_toolchain_consistency(root: pathlib.Path) -> list[str]:
-    """Verify rust-toolchain.toml pins an explicit version aligned with workflows and Dockerfiles."""
-    toolchain_path = root / "rust-toolchain.toml"
-    if not toolchain_path.is_file():
-        return []
-    text = toolchain_path.read_text(encoding="utf-8")
-    m = RUST_TOOLCHAIN_CHANNEL_RE.search(text)
-    if m is None:
-        return ["rust-toolchain.toml must declare an explicit channel = \"<version>\""]
-    channel = m.group(1).strip()
-    if channel in {"stable", "beta", "nightly"} or not re.match(r"^\d+\.\d+\.\d+$", channel):
-        return [
-            f"rust-toolchain.toml channel must be an explicit X.Y.Z release, got {channel!r}"
-        ]
-
-    errors: list[str] = []
-    workflows_dir = root / ".github" / "workflows"
-    if workflows_dir.is_dir():
-        for path in sorted(workflows_dir.iterdir()):
-            if not (path.is_file() and path.suffix in {".yml", ".yaml"}):
-                continue
-            rel = path.relative_to(root).as_posix()
-            lines = path.read_text(encoding="utf-8").splitlines()
-            for idx, line in enumerate(lines):
-                uses_match = WORKFLOW_USES_RE.match(line)
-                if not uses_match or not uses_match.group(1).startswith("dtolnay/rust-toolchain@"):
-                    continue
-                found_tc: str | None = None
-                for look_ahead in lines[idx + 1 : idx + 8]:
-                    if WORKFLOW_USES_RE.match(look_ahead) or look_ahead.lstrip().startswith("- "):
-                        break
-                    tc_match = WORKFLOW_TOOLCHAIN_INPUT_RE.match(look_ahead)
-                    if tc_match:
-                        found_tc = tc_match.group(1)
-                        break
-                if found_tc != channel:
-                    errors.append(
-                        f"rust-toolchain mismatch: {rel}:{idx + 1}: "
-                        f"dtolnay/rust-toolchain uses {found_tc!r}, expected {channel!r} from rust-toolchain.toml"
-                    )
-
-    docker_dir = root / ".github" / "docker"
-    if docker_dir.is_dir():
-        for path in sorted(docker_dir.iterdir()):
-            if not (path.is_file() and (path.name.startswith("Dockerfile") or path.name.endswith(".Dockerfile"))):
-                continue
-            rel = path.relative_to(root).as_posix()
-            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                arg_match = DOCKER_RUST_TOOLCHAIN_ARG_RE.match(line)
-                if arg_match and arg_match.group(1) != channel:
-                    errors.append(
-                        f"rust-toolchain mismatch: {rel}:{lineno}: "
-                        f"ARG RUST_TOOLCHAIN={arg_match.group(1)!r}, expected {channel!r} from rust-toolchain.toml"
-                    )
-    return errors
-
-
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1226,7 +1166,6 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
     errors.extend(scan_dockerfile_supply_chain(root))
-    errors.extend(scan_rust_toolchain_consistency(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))

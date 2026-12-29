@@ -12,7 +12,6 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "pyproject.toml"
-      - "rust-toolchain.toml"
       - ".github/docker/**"
       - ".github/workflows/build-wheels.yml"
   schedule:
@@ -111,12 +110,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUST_TOOLCHAIN=$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')
           IMAGE="fullpos-manylinux2014-x86_64:local"
           for attempt in 1 2 3; do
             if docker build \
               -f .github/docker/Dockerfile.manylinux2014_x86_64 \
-              --build-arg "RUST_TOOLCHAIN=${RUST_TOOLCHAIN}" \
               -t "$IMAGE" \
               .github/docker; then
               break
@@ -252,12 +249,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUST_TOOLCHAIN=$(python3 -B -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"])')
           IMAGE="fullpos-manylinux2014-aarch64:local"
           for attempt in 1 2 3; do
             if docker build \
               -f .github/docker/Dockerfile.manylinux2014_aarch64 \
-              --build-arg "RUST_TOOLCHAIN=${RUST_TOOLCHAIN}" \
               -t "$IMAGE" \
               .github/docker; then
               break
@@ -382,9 +377,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          toolchain: "1.101.0"
           targets: ${{ matrix.target }}
 
       - if: github.event_name != 'schedule'
@@ -534,9 +528,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: "1.101.0"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

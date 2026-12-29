@@ -238,7 +238,7 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 - **Static typing (`mypy`, Python 3.10 & 3.12)**:
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos tools`
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos tools`
-- **CI & supply-chain guardrails & copy-paste duplication (CPD <= 0.3%)** (enforces workflow action SHA pins, digest-pinned Dockerfiles, `rust-toolchain.toml` alignment, zero `:latest` / `curl | sh` regressions, lazy-import boundaries, and privacy scans):
+- **CI & supply-chain guardrails & copy-paste duplication (CPD <= 0.3%)** (enforces workflow action SHA pins, digest-pinned Dockerfiles, zero `:latest` / `curl | sh` regressions, lazy-import boundaries, and privacy scans):
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --base-ref origin/main`
   - `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.3`
 - **Rust formatting & documentation**:
