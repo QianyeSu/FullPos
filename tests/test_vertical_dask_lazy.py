@@ -1042,3 +1042,50 @@ def test_conservative_remap_1d_dask_half_pressures_dataarray_lazy() -> None:
         lazy_da_1d.compute().values, eager_out.values, rtol=1e-12, atol=1e-12
     )
 
+
+def test_eager_xarray_paths_do_not_access_chunks_property() -> None:
+    code = """
+import sys
+import numpy as np
+import xarray as xr
+
+def _forbid_chunks(_self):
+    raise AssertionError("DataArray/Dataset.chunks must not be accessed on eager inputs")
+
+xr.DataArray.chunks = property(_forbid_chunks)
+xr.Dataset.chunks = property(_forbid_chunks)
+
+from fullpos import column_integral, vertical_conservative_remap, vertical_interpolate
+from fullpos._vertical._stream_dispatch import is_streaming_dataarray
+from fullpos._xarray_compat import is_dask_xarray, lazy_chunks
+
+ak = np.array([0.0, 10000.0, 20000.0, 0.0], dtype=np.float64)
+bk = np.array([0.0, 0.2, 0.6, 1.0], dtype=np.float64)
+t = xr.DataArray(
+    np.array([[[220.0, 221.0], [250.0, 251.0], [285.0, 286.0]]], dtype=np.float64),
+    dims=("time", "hybrid", "values"),
+    name="t",
+)
+sp = xr.DataArray(np.array([[101000.0, 100500.0]], dtype=np.float64), dims=("time", "values"), name="sp")
+ds = xr.Dataset({"t": t, "sp": sp})
+
+assert is_dask_xarray(t) is False
+assert is_dask_xarray(ds) is False
+assert is_streaming_dataarray(t) is False
+assert lazy_chunks(t) is None
+assert "dask" not in sys.modules
+
+out_p = vertical_interpolate(t, target="pressure", levels=[50000.0, 85000.0], hybrid_coefficients=(ak, bk), surface_pressure=sp)
+out_c = vertical_conservative_remap(t, hybrid_coefficients=(ak, bk), surface_pressure=sp, target_levels=[40000.0, 80000.0])
+out_ci = column_integral(t, hybrid_coefficients=(ak, bk), surface_pressure=sp)
+assert out_p.shape == (1, 2, 2)
+assert out_c.shape == (1, 2, 2)
+assert out_ci.shape == (1, 2)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
