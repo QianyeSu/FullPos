@@ -614,8 +614,7 @@ def verderfe(
         prefer_half=True,
         op_name="verderfe",
     )
-    pin_shape = pin.shape if is_dataarray(pin) else np.asarray(pin).shape
-    nh_opt = _opt_dim_size(pin_shape[v_axis])
+    nh_opt = _raw_opt_shape(_raw_array(pin))[v_axis]
     if nh_opt is None:
         raise ValueError("verderfe requires a known vertical dimension size")
     nh = nh_opt
@@ -1019,8 +1018,7 @@ def verints(
         prefer_half=False,
         op_name="verints",
     )
-    pin_shape = pin.shape if is_dataarray(pin) else np.asarray(pin).shape
-    klevin_opt = _opt_dim_size(pin_shape[v_axis])
+    klevin_opt = _raw_opt_shape(_raw_array(pin))[v_axis]
     if klevin_opt is None:
         raise ValueError("verints requires a known vertical dimension size")
     klevin = klevin_opt
