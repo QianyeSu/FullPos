@@ -144,11 +144,16 @@ tools/archive/         Archived Meson/C/Fortran glue (differential oracle only; 
 pip install fullpos
 ```
 
-Optional extras and companion pure-Rust GRIB I/O:
+Optional extras for I/O, GRIB, Zarr streaming, Dask, SciPy sparse weights, and Pint units:
 
 ```bash
+pip install "fullpos[all]"    # io + grib + zarr + dask + scipy + units
 pip install "fullpos[io]"     # netCDF4 + h5netcdf
-pip install "gribx>=0.5.0"    # pure-Rust GRIB1/GRIB2 reader & writer (optional companion)
+pip install "fullpos[grib]"   # pure-Rust GRIB1/GRIB2 reader & writer (gribx>=0.5.0)
+pip install "fullpos[zarr]"   # Zarr v3 out-of-core streaming (zarr>=3)
+pip install "fullpos[dask]"   # Dask lazy array support (dask[array])
+pip install "fullpos[scipy]"  # SciPy sparse weights interop
+pip install "fullpos[units]"  # Pint + pint-xarray physical unit awareness
 ```
 
 Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores). For multi-process pools and low-RAM (`<= 32 GiB`) personal machines, use `plan_worker_pool(...)` / `plan_vertical_chunk_levels(...)` with optional `PlannerPolicy` to prevent RSS duplication, swap, and thread oversubscription.
@@ -173,33 +178,23 @@ If you downloaded only a single wheel alongside `SHA256SUMS.txt`, pass `--ignore
 Run the packaged runtime health check from any directory (no repository checkout required):
 
 ```bash
+fullpos doctor
 python -m fullpos doctor
 fullpos doctor --json
 ```
 
 ### Synthetic Quick Start (No External Data Required)
 
-Copy-paste and run immediately after `pip install fullpos` using only `numpy`, `xarray`, and `fullpos`:
+Copy-paste and run immediately after `pip install fullpos` using the built-in offline synthetic dataset (only `numpy`, `xarray`, and `fullpos`):
 
 ```python
 import numpy as np
-import xarray as xr
 import fullpos
-from fullpos import Regridder, grid_latitudes, grid_longitudes, regrid
+from fullpos import Regridder, example_dataset, regrid
 
-# Build a synthetic global temperature field on a regular F8 Gaussian grid (16 x 32)
-lats = grid_latitudes("F8")
-lons = grid_longitudes("F8")
-lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
-t = 288.0 - 25.0 * np.sin(np.deg2rad(lat2d)) ** 2 + 2.0 * np.cos(np.deg2rad(lon2d))
-
-da = xr.DataArray(
-    t.astype(np.float64),
-    dims=("latitude", "longitude"),
-    coords={"latitude": lats, "longitude": lons},
-    name="t",
-    attrs={"units": "K"},
-)
+# Build a deterministic global synthetic dataset on a regular F8 Gaussian grid (16 x 32)
+ds = example_dataset("F8")
+da = ds["t"]
 
 # 1. One-shot spectral regrid and reusable Regridder (F8 -> F16)
 out = regrid(da, source_grid="F8", target_grid="F16")

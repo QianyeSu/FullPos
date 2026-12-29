@@ -344,6 +344,9 @@ def diagnose_cos_sza(
         budget=resolved_budget,
         extra_attrs=_RAD_MICRO_FIELD_ATTRS["cos_sza"],
         output_names=("cos_sza",),
+        input_units=("dimensionless", "angle"),
+        input_names=("sin_lat", "lon_rad"),
+        output_units=("1",),
     )
 
 
@@ -438,6 +441,14 @@ def diagnose_liquid_effective_radius(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "pressure": "pressure",
+            "temperature": "temperature",
+            "cloud_frac": "dimensionless",
+            "q_liq": "mixing_ratio",
+            "q_rain": "mixing_ratio",
+            "land_frac": "dimensionless",
+        },
     )
     return result["re_liq"]
 
@@ -527,6 +538,14 @@ def diagnose_ice_effective_radius(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "pressure": "pressure",
+            "temperature": "temperature",
+            "cloud_frac": "dimensionless",
+            "q_ice": "mixing_ratio",
+            "q_snow": "mixing_ratio",
+            "sin_lat": "dimensionless",
+        },
     )
     return result["re_ice"]
 
@@ -625,6 +644,18 @@ def diagnose_cdnc_activation(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "pt": "temperature",
+            "pap": "pressure",
+            "pl": "mixing_ratio",
+            "pi": "mixing_ratio",
+            "pa": "dimensionless",
+            "aero_ss": "mixing_ratio",
+            "aero_om": "mixing_ratio",
+            "aero_bc": "mixing_ratio",
+            "aero_su": "mixing_ratio",
+            "aero_du": "mixing_ratio",
+        },
     )
 
 
@@ -728,6 +759,16 @@ def diagnose_cdnc_activation_climatology(
         keep_attrs=keep_attrs,
         budget=resolved_budget,
         min_nlev=1,
+        input_units={
+            "paph": "pressure",
+            "pap": "pressure",
+            "pt": "temperature",
+            "pq": "specific_humidity",
+            "pqsat": "specific_humidity",
+            "pl": "mixing_ratio",
+            "pi": "mixing_ratio",
+            "pa": "dimensionless",
+        },
     )
 
 

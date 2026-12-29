@@ -6,6 +6,12 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._units import (
+    convert_to_si,
+    is_pint_dataarray,
+    is_pint_quantity,
+    resolve_unit_conversion,
+)
 from .._xarray_compat import is_dataarray
 from ._hybrid import _normalize_surface_pressure, _pressure_unit_scale_to_pa
 
@@ -22,8 +28,10 @@ def resolve_pressure_scale_to_pa(p_da: Any, *, dim_name: str | None = None) -> f
     scale = _pressure_unit_scale_to_pa(units)
     if scale is not None:
         return scale
-    if isinstance(units, str) and units.strip():
-        return None
+    if units is not None and (not isinstance(units, str) or units.strip()):
+        label = str(getattr(p_da, "name", None) or dim_name or "pressure")
+        resolved_scale, _ = resolve_unit_conversion(units, "pressure", name=label)
+        return resolved_scale
     name_str = str(getattr(p_da, "name", "") or "")
     dims = tuple(getattr(p_da, "dims", ()) or ())
     if (
@@ -37,6 +45,8 @@ def resolve_pressure_scale_to_pa(p_da: Any, *, dim_name: str | None = None) -> f
 
 def pressure_coord_in_pa(coord: xr.DataArray, dim_name: str | None = None) -> np.ndarray:
     """Extract 1-D pressure values in Pa (auto-converting hPa/mb/hectopascal coordinates)."""
+    if is_pint_dataarray(coord):
+        coord, _ = convert_to_si(coord, "pressure", name=str(getattr(coord, "name", None) or dim_name or "pressure"))
     vals = np.asarray(coord.values, dtype=np.float64).reshape(-1)
     scale = resolve_pressure_scale_to_pa(coord, dim_name=dim_name)
     if scale is not None and scale != 1.0:
@@ -51,6 +61,14 @@ def pressure_to_pa_da(
     update_attrs: bool = True,
 ) -> xr.DataArray:
     """Convert a pressure DataArray to Pa lazily when pressure units are non-Pa."""
+    if is_pint_dataarray(p_da):
+        out, _ = convert_to_si(
+            p_da,
+            "pressure",
+            name=str(getattr(p_da, "name", None) or dim_name or "pressure"),
+            update_attrs=update_attrs,
+        )
+        return out
     scale = resolve_pressure_scale_to_pa(p_da, dim_name=dim_name)
     if scale is None or scale == 1.0:
         return p_da
@@ -77,8 +95,13 @@ def _infer_1d_dim_name(p_da: Any, dim_name: str | None) -> str | None:
 
 def pressure_to_pa_obj(p_da: Any, *, dim_name: str | None = None) -> Any:
     """Convert 1-D pressure DataArray/coord to an ndarray in Pa, or N-D DataArray lazily to Pa."""
+    if is_pint_quantity(p_da):
+        mag, _ = convert_to_si(p_da, "pressure", name=dim_name or "pressure")
+        return mag
     eff_dim = _infer_1d_dim_name(p_da, dim_name)
     if getattr(p_da, "ndim", 0) <= 1:
+        if is_pint_dataarray(p_da):
+            p_da, _ = convert_to_si(p_da, "pressure", name=str(getattr(p_da, "name", None) or eff_dim or "pressure"))
         vals = np.asarray(p_da.values)
         scale = resolve_pressure_scale_to_pa(p_da, dim_name=eff_dim)
         if scale is not None and scale != 1.0:
@@ -89,7 +112,10 @@ def pressure_to_pa_obj(p_da: Any, *, dim_name: str | None = None) -> Any:
 
 
 def normalize_pressure_input(p: Any, *, dim_name: str | None = None) -> Any:
-    """Convert DataArray pressure input to Pa (1-D ndarray or lazy N-D DataArray); pass raw arrays through."""
+    """Convert DataArray or Pint pressure input to Pa; pass raw arrays through."""
+    if is_pint_quantity(p):
+        mag, _ = convert_to_si(p, "pressure", name=dim_name or "pressure")
+        return mag
     if is_dataarray(p):
         return pressure_to_pa_obj(p, dim_name=dim_name)
     return p
@@ -115,8 +141,12 @@ def normalize_surface_pressure_to_pa(
     *,
     allow_lnsp: bool = True,
     update_attrs: bool = True,
+    name: str = "surface_pressure",
 ) -> Any:
-    """Normalize ``lnsp`` or non-Pa DataArray surface pressure to Pa (pass-through for arrays)."""
+    """Normalize ``lnsp``, Pint, or non-Pa DataArray surface pressure to Pa (pass-through for arrays)."""
+    if is_pint_quantity(ps):
+        mag, _ = convert_to_si(ps, "pressure", name=name)
+        return mag
     if is_dataarray(ps):
         return _normalize_surface_pressure(
             ps,

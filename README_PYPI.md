@@ -16,13 +16,13 @@ Prebuilt standalone binary wheels are available for Python 3.10–3.15 on Linux 
 Optional extras:
 
 ```bash
-pip install "fullpos[io]"
-```
-
-For pure-Rust GRIB1/GRIB2 reading and writing alongside `fullpos` (including CF-1.8 `cf_grid_mapping=True` hygiene, streaming `GribWriter`, transparent compressed/archive reads, and `GribCatalog`), install `gribx>=0.5.0`:
-
-```bash
-pip install "gribx>=0.5.0"
+pip install "fullpos[all]"    # io + grib + zarr + dask + scipy + units
+pip install "fullpos[io]"     # netCDF4 + h5netcdf
+pip install "fullpos[grib]"   # pure-Rust GRIB1/GRIB2 (gribx>=0.5.0)
+pip install "fullpos[zarr]"   # Zarr v3 streaming (zarr>=3)
+pip install "fullpos[dask]"   # Dask lazy arrays (dask[array])
+pip install "fullpos[scipy]"  # SciPy sparse weights interop
+pip install "fullpos[units]"  # Pint + pint-xarray unit awareness
 ```
 
 ## Quick Start
@@ -30,6 +30,7 @@ pip install "gribx>=0.5.0"
 Verify the installed native Rust backend from any directory:
 
 ```bash
+fullpos doctor
 python -m fullpos doctor
 fullpos doctor --json
 ```
@@ -38,23 +39,12 @@ Run a self-contained Gaussian regrid and `.fp` xarray accessor chain with zero e
 
 ```python
 import numpy as np
-import xarray as xr
 import fullpos
-from fullpos import grid_latitudes, grid_longitudes, regrid
+from fullpos import example_dataset, regrid
 
-# Build a synthetic global temperature field on a regular F8 Gaussian grid (16 x 32)
-lats = grid_latitudes("F8")
-lons = grid_longitudes("F8")
-lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
-t = 288.0 - 25.0 * np.sin(np.deg2rad(lat2d)) ** 2 + 2.0 * np.cos(np.deg2rad(lon2d))
-
-da = xr.DataArray(
-    t.astype(np.float64),
-    dims=("latitude", "longitude"),
-    coords={"latitude": lats, "longitude": lons},
-    name="t",
-    attrs={"units": "K"},
-)
+# Build a deterministic global synthetic dataset on a regular F8 Gaussian grid (16 x 32)
+ds = example_dataset("F8")
+da = ds["t"]
 
 # 1. Spectral regrid F8 -> F16 using the pure-Rust backend
 out = regrid(da, source_grid="F8", target_grid="F16")

@@ -8,7 +8,9 @@ import numpy as np
 
 from .._grid_utils import _find_packed_dim, _native_pl
 from .._resource_budget import resolve_slab_chunk_size, scoped_threads
+from .._units import convert_to_si, extract_pint_context, merge_pint_context, wrap_pint_output
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
+from ..errors import FullposDimensionError
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -35,6 +37,7 @@ from ._lazy_blocks import (
     map_lazy_relative_humidity,
 )
 from ._level_order import hybrid_levels_reversed
+from ._shape_utils import dim_sizes_equal, is_unknown_size, shapes_equal
 from ._stream_dispatch import (
     align_surface_pressure,
     build_vertical_operator_profile,
@@ -248,6 +251,15 @@ def diagnose_potential_vorticity(
         v=v,
         temperature=temperature,
     )
+    u, _ = convert_to_si(u, "wind_speed", name="u")
+    v, _ = convert_to_si(v, "wind_speed", name="v")
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    if specific_humidity is not None:
+        specific_humidity, _ = convert_to_si(
+            specific_humidity, "specific_humidity", name="specific_humidity"
+        )
+    if coriolis is not None:
+        coriolis, _ = convert_to_si(coriolis, "frequency", name="coriolis")
     hybrid_dim = _find_hybrid_dim(temperature)
     assert hybrid_dim is not None
     needs_ectrans = _needs_ectrans_diagnostics(
@@ -540,7 +552,7 @@ def _validate_pv_core_inputs(
             raise TypeError(f"{name} must be an xarray.DataArray")
         validate_hybrid_data_array(obj, chunks=None, variable_name=name)
     for name, obj in {"v": v, "temperature": temperature}.items():
-        if obj.dims != u.dims or obj.shape != u.shape:
+        if obj.dims != u.dims or not shapes_equal(obj.shape, u.shape):
             raise ValueError(f"{name} must have the same dimensions and shape as u")
         validate_same_coords(u, obj)
 
@@ -778,6 +790,11 @@ def _broadcast_surface_vector(
     if hybrid_dim in obj.dims:
         raise ValueError(f"{name} must not include the hybrid dimension")
     base = reference.isel({hybrid_dim: 0}, drop=True)
+    if set(obj.dims) == set(base.dims):
+        aligned = obj if obj.dims == base.dims else obj.transpose(*base.dims)
+        if shapes_equal(aligned.shape, base.shape):
+            validate_same_coords(base, aligned, label=f"reference and {name}")
+            return aligned
     try:
         return obj.broadcast_like(base)
     except Exception as exc:
@@ -855,7 +872,7 @@ def _align_orography_field(
             same_time = (
                 "time" in orog.coords
                 and "time" in reference.coords
-                and orog.sizes["time"] == reference.sizes["time"]
+                and dim_sizes_equal(orog.sizes["time"], reference.sizes["time"])
                 and (
                     orog.coords["time"].values is reference.coords["time"].values
                     or np.array_equal(orog.coords["time"].values, reference.coords["time"].values)
@@ -868,6 +885,11 @@ def _align_orography_field(
                 except Exception as exc:
                     raise ValueError("orography_geopotential time coordinate does not cover input times") from exc
         else:
+            if "time" not in reference.coords and is_unknown_size(reference.sizes["time"]):
+                raise FullposDimensionError(
+                    "cannot expand orography_geopotential along 'time' with unknown (nan) "
+                    "Dask chunk size; call .compute_chunk_sizes() on the input first"
+                )
             orog = orog.expand_dims({"time": reference["time"]})
     ref_horizontal = tuple(dim for dim in reference.dims if dim != hybrid_dim and dim != "time")
     orog_horizontal = tuple(dim for dim in orog.dims if dim != "time")
@@ -877,7 +899,7 @@ def _align_orography_field(
             f"expected {ref_horizontal}, got {orog_horizontal}"
         )
     for dim in orog_horizontal:
-        if orog.sizes[dim] != reference.sizes[dim]:
+        if not dim_sizes_equal(orog.sizes[dim], reference.sizes[dim]):
             raise ValueError(
                 f"orography_geopotential dimension {dim!r} has size {orog.sizes[dim]}, expected {reference.sizes[dim]}"
             )
@@ -926,12 +948,16 @@ def diagnose_geopotential(
     hybrid_dim = _find_hybrid_dim(temperature)
     assert hybrid_dim is not None
 
+    temperature, pint_ctx = convert_to_si(temperature, "temperature", name="temperature")
+    pint_ctx = merge_pint_context(pint_ctx, extract_pint_context(surface_pressure))
     normalized_levels = _normalize_diagnostic_pressure_levels(levels)
     ak, bk = _resolve_checked_hybrid_coefficients(
         temperature, hybrid_dim, hybrid_coefficients=hybrid_coefficients
     )
     ps = resolve_surface_pressure(temperature, surface_pressure=surface_pressure)
     orog = _align_orography_field(temperature, orography_geopotential, hybrid_dim=hybrid_dim)
+    orog, orog_pint = convert_to_si(orog, "geopotential", name="orography_geopotential")
+    pint_ctx = merge_pint_context(pint_ctx, orog_pint)
     if specific_humidity is not None:
         _validate_matching_field(
             specific_humidity,
@@ -940,6 +966,10 @@ def diagnose_geopotential(
             ref_label="temperature",
             chunks=chunks,
         )
+        specific_humidity, q_pint = convert_to_si(
+            specific_humidity, "specific_humidity", name="specific_humidity"
+        )
+        pint_ctx = merge_pint_context(pint_ctx, q_pint)
 
     use_f32 = temperature.dtype == np.float32 and (
         specific_humidity is None or specific_humidity.dtype == np.float32
@@ -986,7 +1016,7 @@ def diagnose_geopotential(
             lazy_kernel_name="pressure_ppgeop",
         )
 
-    return _wrap_geopotential_output(
+    out_da = _wrap_geopotential_output(
         temperature,
         out_values,
         out_dims,
@@ -998,6 +1028,7 @@ def diagnose_geopotential(
         constants=tc,
         extrap_config=extrap,
     )
+    return wrap_pint_output(out_da, pint_ctx, "m" if height else "m2 s-2")
 
 
 def _wrap_geopotential_output(
@@ -1091,6 +1122,16 @@ def diagnose_msl(
         raise TypeError("surface_pressure must be an xarray.DataArray")
     if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
+
+    temperature, pint_ctx = convert_to_si(temperature, "temperature", name="temperature")
+    orography_geopotential, orog_pint = convert_to_si(
+        orography_geopotential, "geopotential", name="orography_geopotential"
+    )
+    pint_ctx = merge_pint_context(
+        pint_ctx,
+        orog_pint,
+        extract_pint_context(surface_pressure),
+    )
 
     xr_mod = import_xarray()
     if _is_lnsp_dataarray(surface_pressure) and is_streaming_dataarray(surface_pressure):
@@ -1204,7 +1245,7 @@ def diagnose_msl(
     assert out_values is not None
 
     mode_name = "qnh" if qnh else "msl"
-    return _wrap_diagnostic_da(
+    out_da = _wrap_diagnostic_da(
         ps,
         out_values,
         name=mode_name,
@@ -1219,6 +1260,7 @@ def diagnose_msl(
         constants=tc,
         history_configs=(("extrap_config", extrap),),
     )
+    return wrap_pint_output(out_da, pint_ctx, "Pa")
 
 
 _pressure_coord_in_pa = pressure_coord_in_pa
@@ -1425,6 +1467,12 @@ def diagnose_relative_humidity(
         validate_hybrid=False,
     )
 
+    temperature, pint_ctx = convert_to_si(temperature, "temperature", name="temperature")
+    specific_humidity, q_pint = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
+    pint_ctx = merge_pint_context(pint_ctx, q_pint)
+
     xr = import_xarray()
     resolve_leading_chunks_arg(chunks, temperature.dims, label="temperature")
 
@@ -1449,7 +1497,10 @@ def diagnose_relative_humidity(
         # Mode 1: explicit pressure array (1-D or matching N-D)
         if pressure is not None:
             if is_dataarray(pressure):
-                if pressure.dims == temperature.dims and pressure.shape == temperature.shape:
+                pint_ctx = merge_pint_context(pint_ctx, extract_pint_context(pressure))
+                if pressure.dims == temperature.dims and shapes_equal(
+                    pressure.shape, temperature.shape
+                ):
                     vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
                     out_values = _run_rh_slabbed(
                         temperature,
@@ -1468,40 +1519,44 @@ def diagnose_relative_humidity(
                     raise ValueError(
                         "pressure DataArray must either match temperature dims/shape or be 1-D along a dimension of temperature"
                     )
-            elif is_dask_array(pressure) and pressure.ndim > 1:
-                if tuple(pressure.shape) != tuple(temperature.shape):
-                    raise ValueError(
-                        f"pressure array shape {tuple(pressure.shape)} must be 1-D or match temperature shape {temperature.shape}"
-                    )
-                vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
-                p_da = xr.DataArray(pressure, dims=temperature.dims, coords=temperature.coords)
-                out_values = _run_rh_slabbed(
-                    temperature, specific_humidity, vert_dim=vert_dim, p_nd=p_da, **rh_kw
-                )
             else:
-                p_arr = np.asarray(pressure, dtype=np.float64)
-                if p_arr.ndim == 1:
-                    vert_dim = pressure_dim or hybrid_dim or str(temperature.dims[0])
-                    if p_arr.size != temperature.sizes[vert_dim]:
+                p_si, p_pint = convert_to_si(pressure, "pressure", name="pressure")
+                pint_ctx = merge_pint_context(pint_ctx, p_pint)
+                if is_dask_array(p_si) and getattr(p_si, "ndim", 0) > 1:
+                    if not shapes_equal(tuple(p_si.shape), tuple(temperature.shape)):
                         raise ValueError(
-                            f"1-D pressure length ({p_arr.size}) does not match vertical dimension {vert_dim!r} ({temperature.sizes[vert_dim]})"
+                            f"pressure array shape {tuple(p_si.shape)} must be 1-D or match temperature shape {temperature.shape}"
                         )
-                    p_1d = np.ascontiguousarray(p_arr, dtype=np.float64)
-                    out_values = _run_rh_slabbed(
-                        temperature, specific_humidity, vert_dim=vert_dim, p_1d=p_1d, **rh_kw
-                    )
-                elif p_arr.shape == temperature.shape:
                     vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
-                    p_da = xr.DataArray(p_arr, dims=temperature.dims, coords=temperature.coords)
+                    p_da = xr.DataArray(p_si, dims=temperature.dims, coords=temperature.coords)
                     out_values = _run_rh_slabbed(
                         temperature, specific_humidity, vert_dim=vert_dim, p_nd=p_da, **rh_kw
                     )
                 else:
-                    raise ValueError(
-                        f"pressure array shape {p_arr.shape} must be 1-D or match temperature shape {temperature.shape}"
-                    )
+                    p_arr = np.asarray(p_si, dtype=np.float64)
+                    if p_arr.ndim == 1:
+                        vert_dim = pressure_dim or hybrid_dim or str(temperature.dims[0])
+                        if p_arr.size != temperature.sizes[vert_dim]:
+                            raise ValueError(
+                                f"1-D pressure length ({p_arr.size}) does not match vertical dimension {vert_dim!r} ({temperature.sizes[vert_dim]})"
+                            )
+                        p_1d = np.ascontiguousarray(p_arr, dtype=np.float64)
+                        out_values = _run_rh_slabbed(
+                            temperature, specific_humidity, vert_dim=vert_dim, p_1d=p_1d, **rh_kw
+                        )
+                    elif shapes_equal(p_arr.shape, temperature.shape):
+                        vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
+                        p_da = xr.DataArray(p_arr, dims=temperature.dims, coords=temperature.coords)
+                        out_values = _run_rh_slabbed(
+                            temperature, specific_humidity, vert_dim=vert_dim, p_nd=p_da, **rh_kw
+                        )
+                    else:
+                        raise ValueError(
+                            f"pressure array shape {p_arr.shape} must be 1-D or match temperature shape {temperature.shape}"
+                        )
         # Mode 2: hybrid model levels -> zero-3D-pressure-copy tiled GPHPRE + GPRH
         elif hybrid_dim is not None:
+            pint_ctx = merge_pint_context(pint_ctx, extract_pint_context(surface_pressure))
             ak, bk = _resolve_checked_hybrid_coefficients(
                 temperature, hybrid_dim, hybrid_coefficients=hybrid_coefficients
             )
@@ -1513,6 +1568,9 @@ def diagnose_relative_humidity(
         elif pressure_dim is not None:
             if pressure_dim not in temperature.coords:
                 raise ValueError(f"pressure dimension {pressure_dim!r} has no coordinate values; pass pressure=...")
+            pint_ctx = merge_pint_context(
+                pint_ctx, extract_pint_context(temperature.coords[pressure_dim])
+            )
             p_1d = pressure_coord_in_pa(temperature.coords[pressure_dim], pressure_dim)
             out_values = _run_rh_slabbed(
                 temperature, specific_humidity, vert_dim=pressure_dim, p_1d=p_1d, **rh_kw
@@ -1527,7 +1585,7 @@ def diagnose_relative_humidity(
     if percent:
         out_values = out_values * np.asarray(100.0, dtype=out_dtype)
 
-    return _wrap_diagnostic_da(
+    out_da = _wrap_diagnostic_da(
         temperature,
         out_values,
         name="r",
@@ -1542,6 +1600,7 @@ def diagnose_relative_humidity(
         keep_attrs=keep_attrs,
         constants=tc,
     )
+    return wrap_pint_output(out_da, pint_ctx, "%" if percent else "1")
 
 
 # ---------------------------------------------------------------------------
@@ -1720,7 +1779,7 @@ def _resolve_derived_humidity(
         for candidate in ("q", "Q", "specific_humidity", "hus"):
             if candidate in ds.data_vars:
                 cand = ds[candidate]
-                if cand.dims == reference.dims and cand.shape == reference.shape:
+                if cand.dims == reference.dims and shapes_equal(cand.shape, reference.shape):
                     specific_humidity = cand
                     break
     if specific_humidity is None:
@@ -1767,6 +1826,14 @@ def _compute_derived_geopotential_column_target(
     tc = coerce_constants(constants)
     extrap = coerce_pp_extrap_config(extrap_config)
     extrap_dict = None if extrap is None else extrap.to_dict()
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    orography_geopotential, _ = convert_to_si(
+        orography_geopotential, "geopotential", name="orography_geopotential"
+    )
+    if specific_humidity is not None:
+        specific_humidity, _ = convert_to_si(
+            specific_humidity, "specific_humidity", name="specific_humidity"
+        )
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in temperature.dims)
     col_ppgeop = _native_vertical_fn("column_pressure_ppgeop")
 

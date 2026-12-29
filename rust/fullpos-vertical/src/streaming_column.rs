@@ -17,7 +17,8 @@ use crate::stream_state::{
     MergeableAccumulator, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::streaming_budget::{
-    hydro_states_match, slices_match_f64, step_hydrostatic_phi_gap_aware, HydroGapState, LevelMask,
+    hydro_states_match, slices_match_f64, step_hydrostatic_phi_direct,
+    step_hydrostatic_phi_gap_aware, HydroGapState, LevelMask,
 };
 
 /// Diagnostic mode for [`StreamingColumnIntegralAccumulator`].
@@ -501,7 +502,10 @@ impl StreamingColumnIntegralAccumulator {
         } else {
             COL_FLAG_ANY_VALID_P
         };
-        let need_last_t = matches!(mode, StreamingColumnIntegralMode::ColumnEnergy { .. });
+        let need_last_t = matches!(
+            mode,
+            StreamingColumnIntegralMode::ColumnEnergy { skipna: true, .. }
+        );
         Ok(Self {
             ncol,
             nlev,
@@ -1734,8 +1738,13 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         reset_vec_with(&mut self.nan1, len1, 0);
         reset_vec_with(&mut self.nan2, len2, 0);
         reset_vec_with(&mut self.col_flags, self.ncol, init_flag);
-        if matches!(self.mode, StreamingColumnIntegralMode::ColumnEnergy { .. }) {
+        if matches!(
+            self.mode,
+            StreamingColumnIntegralMode::ColumnEnergy { skipna: true, .. }
+        ) {
             reset_vec_with(&mut self.last_t, self.ncol, HydroGapState::EMPTY);
+        } else {
+            self.last_t.clear();
         }
         self.level_mask.reset();
         self.levels_accumulated = 0;
@@ -3812,6 +3821,8 @@ fn run_energy_tile_1d(
     } else {
         None
     };
+    let mut phi_half_buf = tile.phi_half.take();
+    let mut last_t_buf = tile.last_t.take();
     for lj in 0..tile_cols {
         let j = col_start + lj;
         let off = j * ctx.chunk_levels;
@@ -3837,11 +3848,8 @@ fn run_energy_tile_1d(
                 &mut scratch.p0,
             )
         });
-        let mut phi_b = tile.phi_half.as_deref().map_or(0.0, |p| p[lj]);
-        let mut lt = tile
-            .last_t
-            .as_deref()
-            .map_or(HydroGapState::EMPTY, |s| s[lj]);
+        let mut phi_b = phi_half_buf.as_deref().map_or(0.0, |p| p[lj]);
+        let mut last_t_slot = last_t_buf.as_deref_mut().map(|s| &mut s[lj]);
 
         for step_i in 0..ctx.chunk_levels {
             let lk = if !ctx.reversed {
@@ -3877,16 +3885,13 @@ fn run_energy_tile_1d(
                 phi_explicit,
                 uv,
                 &mut phi_b,
-                &mut lt,
+                last_t_slot.as_deref_mut(),
                 ctx.thermo,
                 ctx.skipna,
             );
         }
-        if let Some(ph) = tile.phi_half.as_deref_mut() {
+        if let Some(ph) = phi_half_buf.as_deref_mut() {
             ph[lj] = phi_b;
-        }
-        if let Some(lt_s) = tile.last_t.as_deref_mut() {
-            lt_s[lj] = lt;
         }
     }
     Ok(())
@@ -3915,7 +3920,6 @@ fn run_energy_tile_strided(
         ));
     }
     let mut dummy_phi = 0.0_f64;
-    let mut dummy_last_t = HydroGapState::EMPTY;
     let need_mid = ctx.need_hydro && ctx.skipna;
 
     for step_i in 0..ctx.chunk_levels {
@@ -3996,10 +4000,7 @@ fn run_energy_tile_strided(
                 Some(ph) => &mut ph[lj],
                 None => &mut dummy_phi,
             };
-            let last_t_slot = match last_t_buf.as_deref_mut() {
-                Some(lt) => &mut lt[lj],
-                None => &mut dummy_last_t,
-            };
+            let last_t_slot = last_t_buf.as_deref_mut().map(|lt| &mut lt[lj]);
             energy_step_col(
                 &mut tile,
                 lj,
@@ -4131,7 +4132,7 @@ fn energy_step_col(
     phi_explicit: Option<f64>,
     uv: Option<(f64, f64)>,
     phi_b: &mut f64,
-    last_t: &mut HydroGapState,
+    last_t: Option<&mut HydroGapState>,
     thermo: CustomThermo,
     skipna: bool,
 ) {
@@ -4151,9 +4152,12 @@ fn energy_step_col(
             } else {
                 thermo.rd()
             };
-            step_hydrostatic_phi_gap_aware(
-                tk, r_moist, ev.lnpr, ev.alph, ev.p_mid, skipna, phi_b, last_t,
-            )
+            match last_t {
+                Some(gap) => step_hydrostatic_phi_gap_aware(
+                    tk, r_moist, ev.lnpr, ev.alph, ev.p_mid, true, phi_b, gap,
+                ),
+                None => step_hydrostatic_phi_direct(tk, r_moist, ev.lnpr, ev.alph, phi_b),
+            }
         }
         None => 0.0,
     };

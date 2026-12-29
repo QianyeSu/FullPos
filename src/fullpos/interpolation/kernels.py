@@ -9,8 +9,12 @@ for ``SUHOW1``/``SUHOW2``/``SUHOX1``, ``FPINT4``/``FPINT12``/``FPINT4X``,
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
+from .._mask_validation import coerce_bool_mask
+from ..errors import FullposArgumentError, FullposTypeError
 from ..grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -28,6 +32,130 @@ from ..native import load_native_fn
 def _load_native_fn(name: str):
     """Delegate native symbol lookup to :func:`fullpos.native.load_native_fn`."""
     return load_native_fn(name)
+
+
+_I32_MIN = -(1 << 31)
+_I32_MAX = (1 << 31) - 1
+
+
+def _contains_bool(obj: Any) -> bool:
+    if isinstance(obj, (bool, np.bool_)):
+        return True
+    if isinstance(obj, (int, float, np.integer, np.floating)):
+        return False
+    if isinstance(obj, np.ndarray):
+        return obj.dtype.kind == "b"
+    dt = getattr(obj, "dtype", None)
+    if dt is not None and getattr(dt, "kind", None) == "b":
+        return True
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_bool(item) for item in obj)
+    return False
+
+
+def _validate_strict_i32_array(values: Any, *, name: str) -> np.ndarray:
+    """Validate an integer array before narrowing to ``int32`` (matching Rust FFI rules)."""
+    if isinstance(values, np.ndarray) and values.dtype == np.int32:
+        return values
+    if _contains_bool(values):
+        raise FullposTypeError(
+            f"expected integer values for {name}: int32, got bool; "
+            f"pass an integer array with values in {_I32_MIN}..={_I32_MAX}"
+        )
+    arr = values if isinstance(values, np.ndarray) else np.asarray(values)
+    if arr.dtype == np.int32:
+        return arr
+    kind = arr.dtype.kind
+    if kind == "O":
+        if arr.size > 0 and all(
+            isinstance(item, (int, np.integer)) and not isinstance(item, (bool, np.bool_))
+            for item in arr.flat
+        ):
+            vals = [int(item) for item in arr.flat]
+            min_val, max_val = min(vals), max(vals)
+            if min_val < _I32_MIN or max_val > _I32_MAX:
+                raise FullposArgumentError(
+                    f"{name}: int32 values must be in {_I32_MIN}..={_I32_MAX}, "
+                    f"got range {min_val}..={max_val}; clip or cast values into the target integer range"
+                )
+            return np.asarray(vals, dtype=np.int32).reshape(arr.shape)
+        raise FullposTypeError(
+            f"expected integer values for {name}: int32, got dtype {arr.dtype}; "
+            "convert to an integer array (for example, np.asarray(x, dtype=np.int32))"
+        )
+    if kind not in ("i", "u"):
+        raise FullposTypeError(
+            f"expected integer values for {name}: int32, got dtype {arr.dtype}; "
+            "convert to an integer array (for example, np.asarray(x, dtype=np.int32))"
+        )
+    if arr.size > 0:
+        min_val = int(np.min(arr))
+        max_val = int(np.max(arr))
+        if min_val < _I32_MIN or max_val > _I32_MAX:
+            raise FullposArgumentError(
+                f"{name}: int32 values must be in {_I32_MIN}..={_I32_MAX}, "
+                f"got range {min_val}..={max_val}; clip or cast values into the target integer range"
+            )
+    return arr
+
+
+def _as_fortran_i32(values: Any, *, name: str) -> np.ndarray:
+    arr = _validate_strict_i32_array(values, name=name)
+    if arr.dtype == np.int32 and arr.flags.f_contiguous:
+        return arr
+    return np.asfortranarray(arr, dtype=np.int32)
+
+
+def _as_c_i32_1d(values: Any, *, name: str) -> np.ndarray:
+    arr = _validate_strict_i32_array(values, name=name).reshape(-1)
+    if arr.dtype == np.int32 and arr.flags.c_contiguous:
+        return arr
+    return np.ascontiguousarray(arr, dtype=np.int32)
+
+
+def _as_fortran_float(values: Any, dtype: np.dtype, *, name: str) -> np.ndarray:
+    if isinstance(values, np.ndarray) and values.dtype == dtype:
+        if values.flags.f_contiguous:
+            return values
+        return np.asfortranarray(values, dtype=dtype)
+    if _contains_bool(values):
+        raise FullposTypeError(
+            f"{name} must be a real numeric array, got bool; "
+            f"pass a float or integer array (for example, np.asarray(x, dtype={dtype}))"
+        )
+    arr = values if isinstance(values, np.ndarray) else np.asarray(values)
+    if arr.dtype.kind not in ("f", "i", "u"):
+        raise FullposTypeError(
+            f"expected real numeric values for {name}, got dtype {arr.dtype}; "
+            "pass a real float or integer array"
+        )
+    return np.asfortranarray(arr, dtype=dtype)
+
+
+def _strict_binary_flag(value: Any, *, name: str) -> int:
+    """Validate a strict boolean or binary (0/1) integer flag matching Rust FFI rules."""
+    if isinstance(value, (bool, np.bool_)):
+        return int(value)
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+        if iv in (0, 1):
+            return iv
+        raise FullposArgumentError(
+            f"{name} must be a boolean or binary (0/1) integer flag, got integer {iv}"
+        )
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        if value.dtype.kind == "b":
+            return int(value.item())
+        if value.dtype.kind in ("i", "u"):
+            iv = int(value.item())
+            if iv in (0, 1):
+                return iv
+            raise FullposArgumentError(
+                f"{name} must be a boolean or binary (0/1) integer flag, got integer {iv}"
+            )
+    raise FullposTypeError(
+        f"{name} must be a boolean or binary (0/1) integer flag, got {type(value).__name__}"
+    )
 
 
 def _resolve_value_dtype(values) -> np.dtype:
@@ -64,21 +192,21 @@ def fpint4_kernel(
     fn = _load_native_fn("fpint4_kernel")
 
     val_dtype = _resolve_value_dtype(pbuf)
-    pbuf_arr = np.asfortranarray(pbuf, dtype=val_dtype)
-    kl0_arr = np.asfortranarray(kl0, dtype=np.int32)
-    kfproma = kl0_arr.shape[0]
+    pbuf_arr = _as_fortran_float(pbuf, val_dtype, name="pbuf")
+    kl0_arr = _as_fortran_i32(kl0, name="kl0")
+    kfproma = kl0_arr.shape[0] if kl0_arr.ndim >= 1 else 0
     kfields = _infer_kfields(kder, ldnrst, ldmask)
     return fn(
         pbuf_arr,
         kl0_arr,
-        np.asfortranarray(pwxx, dtype=val_dtype),
+        _as_fortran_float(pwxx, val_dtype, name="pwxx"),
         _default_pwxy(kfproma, pwxy, val_dtype),
-        _default_int_array(kbox, kfproma, 1),
-        _default_int_array(kder, kfields, 1),
-        _default_int_array(kdmp, max(1, kfields), 0),
-        _default_int_array(ldnrst, kfields, 0),
-        _default_int_array(ldmask, kfields, 0),
-        int(bool(ldml)),
+        _default_int_array(kbox, kfproma, 1, name="kbox"),
+        _default_int_array(kder, kfields, 1, name="kder"),
+        _default_int_array(kdmp, max(1, kfields), 0, name="kdmp"),
+        _default_int_array(ldnrst, kfields, 0, name="ldnrst"),
+        _default_int_array(ldmask, kfields, 0, name="ldmask"),
+        _strict_binary_flag(ldml, name="ldml"),
         float(pundef),
     )
 
@@ -107,22 +235,22 @@ def fpint12_kernel(
     fn = _load_native_fn("fpint12_kernel")
 
     val_dtype = _resolve_value_dtype(pbuf)
-    pbuf_arr = np.asfortranarray(pbuf, dtype=val_dtype)
-    kl0_arr = np.asfortranarray(kl0, dtype=np.int32)
-    kfproma = kl0_arr.shape[0]
+    pbuf_arr = _as_fortran_float(pbuf, val_dtype, name="pbuf")
+    kl0_arr = _as_fortran_i32(kl0, name="kl0")
+    kfproma = kl0_arr.shape[0] if kl0_arr.ndim >= 1 else 0
     kfields = _infer_kfields(kder, ldnrst, ldmono, ldmask)
     return fn(
         pbuf_arr,
         kl0_arr,
-        np.asfortranarray(pwxx, dtype=val_dtype),
+        _as_fortran_float(pwxx, val_dtype, name="pwxx"),
         _default_pwxy(kfproma, pwxy, val_dtype),
-        _default_int_array(kbox, kfproma, 1),
-        _default_int_array(kder, kfields, 1),
-        _default_int_array(kdmp, max(1, kfields), 0),
-        _default_int_array(ldnrst, kfields, 0),
-        _default_int_array(ldmono, kfields, 0),
-        _default_int_array(ldmask, kfields, 0),
-        int(bool(ldml)),
+        _default_int_array(kbox, kfproma, 1, name="kbox"),
+        _default_int_array(kder, kfields, 1, name="kder"),
+        _default_int_array(kdmp, max(1, kfields), 0, name="kdmp"),
+        _default_int_array(ldnrst, kfields, 0, name="ldnrst"),
+        _default_int_array(ldmono, kfields, 0, name="ldmono"),
+        _default_int_array(ldmask, kfields, 0, name="ldmask"),
+        _strict_binary_flag(ldml, name="ldml"),
         float(pundef),
     )
 
@@ -141,11 +269,11 @@ def _run_halo_index_kernel(
     val_dtype = _resolve_value_dtype(pbuf)
     kfields = _infer_kfields(kmask, ldmask)
     return fn(
-        np.asfortranarray(pbuf, dtype=val_dtype),
-        np.asfortranarray(ks0, dtype=np.int32),
-        np.asfortranarray(pmask, dtype=val_dtype),
-        _default_int_array(kmask, kfields, 1),
-        _default_int_array(ldmask, kfields, 0),
+        _as_fortran_float(pbuf, val_dtype, name="pbuf"),
+        _as_fortran_i32(ks0, name="ks0"),
+        _as_fortran_float(pmask, val_dtype, name="pmask"),
+        _default_int_array(kmask, kfields, 1, name="kmask"),
+        _default_int_array(ldmask, kfields, 0, name="ldmask"),
         float(pundef),
     )
 
@@ -205,17 +333,17 @@ def fpint4x_kernel(
     fn = _load_native_fn("fpint4x_kernel")
 
     val_dtype = _resolve_value_dtype(pbuf)
-    pbuf_arr = np.asfortranarray(pbuf, dtype=val_dtype)
-    kl0_arr = np.asfortranarray(kl0, dtype=np.int32)
-    pwxx_arr = np.asfortranarray(pwxx, dtype=val_dtype)
-    kpsl_arr = np.asfortranarray(kpsl, dtype=np.int32)
+    pbuf_arr = _as_fortran_float(pbuf, val_dtype, name="pbuf")
+    kl0_arr = _as_fortran_i32(kl0, name="kl0")
+    pwxx_arr = _as_fortran_float(pwxx, val_dtype, name="pwxx")
+    kpsl_arr = _as_fortran_i32(kpsl, name="kpsl")
     kfields = _infer_kfields(ldmask)
     return fn(
         pbuf_arr,
         kl0_arr,
         pwxx_arr,
         kpsl_arr,
-        _default_int_array(ldmask, kfields, 0),
+        _default_int_array(ldmask, kfields, 0, name="ldmask"),
         float(pundef),
     )
 
@@ -237,12 +365,12 @@ def _prepare_target_coords_and_mask(
         eff_tgt_lons = np.nextafter(eff_tgt_lons, np.inf)
     flat_tgt_mask = None
     if target_mask is not None:
-        tmask_arr = np.asarray(target_mask, dtype=bool)
+        tmask_arr = coerce_bool_mask(target_mask, name="target_mask")
         if tmask_arr.shape != tgt_lats.shape:
             raise ValueError(
                 f"target_mask must have target shape {tgt_lats.shape}, got {tmask_arr.shape}"
             )
-        flat_tgt_mask = np.ascontiguousarray(tmask_arr.reshape(-1), dtype=bool)
+        flat_tgt_mask = tmask_arr.reshape(-1)
     return (
         tgt_lats.shape,
         np.ascontiguousarray(np.deg2rad(tgt_lats.reshape(-1)), dtype=np.float64),
@@ -281,8 +409,9 @@ def _run_masked_regular_kernel(
         batch=batch,
     )
     normalized_method = _normalize_any_method(method)
-    if monotonic and normalized_method != "quadratic12":
-        raise ValueError("monotonic=True is only supported with method='quadratic12'")
+    monotonic_flag = bool(_strict_binary_flag(monotonic, name="monotonic"))
+    if monotonic_flag and normalized_method != "quadratic12":
+        raise FullposArgumentError("monotonic=True is only supported with method='quadratic12'")
     tgt_shape, flat_tgt_lats_rad, flat_tgt_lons_rad, flat_tgt_mask = (
         _prepare_target_coords_and_mask(
             target_lats,
@@ -299,13 +428,13 @@ def _run_masked_regular_kernel(
     )
     return runner(
         data,
-        np.ascontiguousarray(nloen, dtype=np.int32),
+        _as_c_i32_1d(nloen, name="source_pl"),
         np.ascontiguousarray(np.deg2rad(src_lats), dtype=np.float64),
         flat_tgt_lats_rad,
         flat_tgt_lons_rad,
         tgt_shape,
         normalized_method=normalized_method,
-        monotonic=monotonic,
+        monotonic=monotonic_flag,
         kslwide=kslwide,
         flat_src_mask=flat_src_mask,
         flat_tgt_mask=flat_tgt_mask,
@@ -431,8 +560,9 @@ def _run_regular_kernel(
         batch=batch,
     )
     normalized_method = _normalize_regular_method(method)
-    if monotonic and normalized_method == "bilinear":
-        raise ValueError(
+    monotonic_flag = bool(_strict_binary_flag(monotonic, name="monotonic"))
+    if monotonic_flag and normalized_method == "bilinear":
+        raise FullposArgumentError(
             "monotonic=True is only supported with method='quadratic12', 'cubic_qm', or 'weno'"
         )
     normalized_polar = _normalize_polar_mode(polar_mode)
@@ -446,13 +576,13 @@ def _run_regular_kernel(
     )
     return runner(
         data,
-        np.ascontiguousarray(nloen, dtype=np.int32),
+        _as_c_i32_1d(nloen, name="source_pl"),
         np.ascontiguousarray(np.deg2rad(src_lats), dtype=np.float64),
         flat_tgt_lats_rad,
         flat_tgt_lons_rad,
         tgt_shape,
         normalized_method=normalized_method,
-        monotonic=monotonic,
+        monotonic=monotonic_flag,
         normalized_polar=normalized_polar,
     )
 
@@ -591,7 +721,7 @@ def _run_halo_kernel(
     )
     return runner(
         data,
-        np.ascontiguousarray(nloen, dtype=np.int32),
+        _as_c_i32_1d(nloen, name="source_pl"),
         np.ascontiguousarray(np.deg2rad(src_lats), dtype=np.float64),
         flat_tgt_lats_rad,
         flat_tgt_lons_rad,
@@ -722,7 +852,7 @@ def _normalize_regular_coords_and_values(
     """
     flip_lat, flip_lon, drop_seam, lats, lon0, _ = _normalize_regular_axes_meta(src_lats, src_lons)
 
-    mask_arr = None if source_mask is None else np.asarray(source_mask, dtype=bool)
+    mask_arr = None if source_mask is None else coerce_bool_mask(source_mask, name="source_mask")
     if mask_arr is not None and mask_arr.shape not in {arr.shape, arr.shape[-2:]}:
         raise ValueError(
             f"source_mask shape {mask_arr.shape} does not match source shape {arr.shape}"
@@ -800,7 +930,7 @@ def _horizontal_masked_regular_kernel_single_prepared(
         flat_tgt_lats_rad,
         flat_tgt_lons_rad,
         normalized_method,
-        int(bool(monotonic)),
+        _strict_binary_flag(monotonic, name="monotonic"),
         int(kslwide),
         flat_src_mask,
         flat_tgt_mask,
@@ -833,7 +963,7 @@ def _horizontal_regular_kernel_single_prepared(
         flat_tgt_lats_rad,
         flat_tgt_lons_rad,
         normalized_method,
-        int(bool(monotonic)),
+        _strict_binary_flag(monotonic, name="monotonic"),
         normalized_polar,
         dtype=field.dtype,
         out_shape=target_shape,
@@ -891,7 +1021,7 @@ def _horizontal_masked_regular_kernel_batch_prepared(
         flat_tgt_lats_rad,
         flat_tgt_lons_rad,
         normalized_method,
-        int(bool(monotonic)),
+        _strict_binary_flag(monotonic, name="monotonic"),
         int(kslwide),
         flat_src_mask,
         flat_tgt_mask,
@@ -924,7 +1054,7 @@ def _horizontal_regular_kernel_batch_prepared(
         flat_tgt_lats_rad,
         flat_tgt_lons_rad,
         normalized_method,
-        int(bool(monotonic)),
+        _strict_binary_flag(monotonic, name="monotonic"),
         normalized_polar,
         dtype=fields.dtype,
         out_shape=(fields.shape[0],) + target_shape,
@@ -1071,20 +1201,20 @@ def _prepare_horizontal_ext(
     flat_mask = None
     if source_mask is not None:
         if batch:
-            mask_arr = np.asarray(source_mask, dtype=bool)
+            mask_arr = coerce_bool_mask(source_mask, name="source_mask")
             if (mask_arr.ndim == 1 and mask_arr.size == arr.shape[1]) or mask_arr.shape == arr.shape:
-                flat_mask = np.ascontiguousarray(mask_arr, dtype=bool)
+                flat_mask = mask_arr
             else:
                 raise ValueError(
                     f"source_mask shape {mask_arr.shape} incompatible with batch shape {arr.shape}"
                 )
         else:
-            mask_arr = np.asarray(source_mask, dtype=bool).reshape(-1)
+            mask_arr = coerce_bool_mask(source_mask, name="source_mask").reshape(-1)
             if mask_arr.size != arr.size:
                 raise ValueError(
                     f"source_mask has {mask_arr.size} points, expected {arr.size}"
                 )
-            flat_mask = np.ascontiguousarray(mask_arr, dtype=bool)
+            flat_mask = mask_arr
     return np.ascontiguousarray(arr, dtype=val_dtype), nloen, src_lats, 0.0, flat_mask
 
 
@@ -1176,9 +1306,9 @@ def _resolve_nloen(
     *, source_pl, source_grid: str | GaussianGrid | RegularLatLonGrid | None
 ) -> np.ndarray | None:
     if source_pl is not None:
-        nloen = np.asarray(source_pl, dtype=np.int32).reshape(-1)
+        nloen = _as_c_i32_1d(source_pl, name="source_pl")
         if nloen.size == 0 or np.any(nloen <= 0):
-            raise ValueError("source_pl must contain positive row lengths")
+            raise FullposArgumentError("source_pl must contain positive row lengths")
         return nloen
     if source_grid is None:
         return None
@@ -1195,19 +1325,21 @@ def _resolve_nloen(
 def _default_pwxy(kfproma: int, pwxy, dtype: np.dtype = np.dtype(np.float64)) -> np.ndarray:
     if pwxy is None:
         return np.zeros((kfproma, 12), dtype=dtype, order="F")
-    return np.asfortranarray(pwxy, dtype=dtype)
+    return _as_fortran_float(pwxy, dtype, name="pwxy")
 
 
-def _default_int_array(values, size: int, fill: int) -> np.ndarray:
+def _default_int_array(values, size: int, fill: int, *, name: str = "array") -> np.ndarray:
     if values is None:
         return np.full(size, fill, dtype=np.int32)
-    return np.asfortranarray(values, dtype=np.int32)
+    return _as_fortran_i32(values, name=name)
 
 
 def _infer_kfields(*candidates) -> int:
     for candidate in candidates:
         if candidate is not None:
-            return int(np.asarray(candidate).shape[0])
+            arr = np.asarray(candidate)
+            if arr.ndim >= 1:
+                return int(arr.shape[0])
     return 1
 
 

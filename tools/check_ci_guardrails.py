@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -90,6 +91,13 @@ WORKFLOW_LATEST_IMAGE_RE = re.compile(r":latest(?=$|[\s'\"`,;)])")
 WORKFLOW_CURL_PIPE_SH_RE = re.compile(
     r"\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba|da|z)?sh\b"
 )
+WORKFLOW_GH_RELEASE_DOWNLOAD_RE = re.compile(r"\bgh\s+release\s+download\b")
+WORKFLOW_SHA256SUM_RE = re.compile(r"\bsha256sum\b")
+WORKFLOW_RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)run:\s*(.*)$")
+WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS = frozenset(
+    {"-R", "--repo", "-p", "--pattern", "-D", "--dir", "-O", "--output", "-A", "--archive"}
+)
+WORKFLOW_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", ">", ">>"})
 DOCKER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
     re.IGNORECASE,
@@ -1000,14 +1008,69 @@ def scan_roadmap_stage_filenames(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _extract_gh_release_download_tag(command: str) -> str | None:
+    """Return the explicit release tag argument passed to `gh release download`, or None."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    for idx in range(len(tokens) - 2):
+        if tokens[idx : idx + 3] != ["gh", "release", "download"]:
+            continue
+        pos = idx + 3
+        while pos < len(tokens):
+            tok = tokens[pos]
+            if tok in WORKFLOW_SHELL_SEPARATORS:
+                break
+            if tok == "--":
+                pos += 1
+                if pos < len(tokens) and tokens[pos] not in WORKFLOW_SHELL_SEPARATORS:
+                    return tokens[pos]
+                break
+            if tok in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS:
+                pos += 2
+                continue
+            if any(tok.startswith(f"{flag}=") for flag in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS):
+                pos += 1
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            return tok
+        return None
+    return None
+
+
 def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
-    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, or curl|sh."""
+    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, curl|sh, or unverified gh downloads."""
     errors: list[str] = []
     logical_start: int | None = None
     logical_parts: list[str] = []
+    run_indent: int | None = None
+    run_gh_downloads: list[tuple[int, str]] = []
+    run_has_sha256sum = False
+
+    def _flush_run_block() -> None:
+        nonlocal run_indent, run_gh_downloads, run_has_sha256sum
+        for dl_lineno, dl_cmd in run_gh_downloads:
+            tag = _extract_gh_release_download_tag(dl_cmd)
+            if tag is None or tag.lower() == "latest":
+                errors.append(
+                    f"unpinned gh release download in workflow: {label}:{dl_lineno}: "
+                    f"{dl_cmd.strip()} (pin an explicit release tag)"
+                )
+            if not run_has_sha256sum:
+                errors.append(
+                    f"unverified gh release download in workflow: {label}:{dl_lineno}: "
+                    f"{dl_cmd.strip()} (verify downloaded artifacts with sha256sum)"
+                )
+        run_indent = None
+        run_gh_downloads = []
+        run_has_sha256sum = False
 
     def _flush_logical() -> None:
-        nonlocal logical_start, logical_parts
+        nonlocal logical_start, logical_parts, run_has_sha256sum
         if logical_start is not None and logical_parts:
             combined = " ".join(logical_parts)
             if WORKFLOW_CURL_PIPE_SH_RE.search(combined):
@@ -1015,6 +1078,11 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
                     f"unverified curl-to-shell pipe in workflow: {label}:{logical_start}: "
                     f"{combined.strip()}"
                 )
+            if run_indent is not None:
+                if WORKFLOW_SHA256SUM_RE.search(combined):
+                    run_has_sha256sum = True
+                if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
+                    run_gh_downloads.append((logical_start, combined))
         logical_start = None
         logical_parts = []
 
@@ -1023,6 +1091,12 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
         if not stripped or stripped.startswith("#"):
             _flush_logical()
             continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        run_match = WORKFLOW_RUN_KEY_RE.match(line)
+        if run_indent is not None and indent <= run_indent:
+            _flush_logical()
+            _flush_run_block()
 
         uses_match = WORKFLOW_USES_RE.match(line)
         if uses_match:
@@ -1048,6 +1122,16 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
                 f"{code_line.strip()}"
             )
 
+        if run_match and run_indent is None:
+            _flush_logical()
+            run_indent = len(run_match.group(1))
+            run_gh_downloads = []
+            run_has_sha256sum = False
+            inline = run_match.group(2).strip()
+            if inline in {"|", "|-", "|+", ">", ">-", ">+"}:
+                continue
+            code_line = re.sub(r"\s+#.*$", "", inline)
+
         if logical_start is None:
             logical_start = lineno
         if code_line.rstrip().endswith("\\"):
@@ -1057,6 +1141,7 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
             _flush_logical()
 
     _flush_logical()
+    _flush_run_block()
     return errors
 
 

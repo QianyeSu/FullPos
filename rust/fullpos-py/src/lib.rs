@@ -44,9 +44,10 @@ mod weights_interop;
 use std::mem::{ManuallyDrop, MaybeUninit};
 
 use fullpos_core::FullposError;
-use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyDict};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::{PyBool, PyDict, PyInt, PyType};
 
 #[inline(never)]
 #[allow(clippy::disallowed_methods)]
@@ -89,29 +90,178 @@ pub(crate) fn detach_serial<R: Send>(py: Python<'_>, f: impl FnOnce() -> R + Sen
     detach_with_scope(py, f, false)
 }
 
+static FULLPOS_ARGUMENT_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_DIMENSION_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_GRID_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_TYPE_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_NUMERICAL_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_NOT_IMPLEMENTED_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+#[inline(never)]
+fn make_domain_err(
+    slot: &'static PyOnceLock<Py<PyType>>,
+    attr_name: &str,
+    msg: String,
+    fallback: fn(String) -> PyErr,
+) -> PyErr {
+    Python::attach(|py| {
+        if let Ok(ty) = slot.get_or_try_init(py, || -> PyResult<Py<PyType>> {
+            let mod_errors = py.import("fullpos.errors")?;
+            let cls = mod_errors.getattr(attr_name)?;
+            let ty = cls.cast_into::<PyType>()?;
+            Ok(ty.unbind())
+        }) {
+            PyErr::from_type(ty.bind(py).clone(), (msg,))
+        } else {
+            fallback(msg)
+        }
+    })
+}
+
+/// Construct a `FullposArgumentError` (falling back to built-in `ValueError`).
+#[inline(never)]
+pub(crate) fn argument_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_ARGUMENT_ERROR,
+        "FullposArgumentError",
+        msg,
+        PyValueError::new_err,
+    )
+}
+
+/// Construct a `FullposDimensionError` (falling back to built-in `ValueError`).
+#[inline(never)]
+pub(crate) fn dimension_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_DIMENSION_ERROR,
+        "FullposDimensionError",
+        msg,
+        PyValueError::new_err,
+    )
+}
+
+/// Construct a `FullposGridError` (falling back to built-in `ValueError`).
+#[inline(never)]
+pub(crate) fn grid_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_GRID_ERROR,
+        "FullposGridError",
+        msg,
+        PyValueError::new_err,
+    )
+}
+
+/// Construct a `FullposTypeError` (falling back to built-in `TypeError`).
+#[inline(never)]
+pub(crate) fn type_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_TYPE_ERROR,
+        "FullposTypeError",
+        msg,
+        PyTypeError::new_err,
+    )
+}
+
+/// Construct a `FullposNumericalError` (falling back to built-in `RuntimeError`).
+#[inline(never)]
+pub(crate) fn numerical_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_NUMERICAL_ERROR,
+        "FullposNumericalError",
+        msg,
+        PyRuntimeError::new_err,
+    )
+}
+
+/// Construct a `FullposNotImplementedError` (falling back to built-in `NotImplementedError`).
+#[inline(never)]
+pub(crate) fn not_implemented_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_NOT_IMPLEMENTED_ERROR,
+        "FullposNotImplementedError",
+        msg,
+        PyNotImplementedError::new_err,
+    )
+}
+
 /// Convert a [`FullposError`] into the appropriate Python exception type.
 pub(crate) fn error_to_py(err: FullposError) -> PyErr {
     match err {
-        FullposError::InvalidArgument(msg) | FullposError::InvalidGrid(msg) => {
-            PyValueError::new_err(msg)
-        }
-        FullposError::DimensionMismatch { expected, actual } => PyValueError::new_err(format!(
+        FullposError::InvalidArgument(msg) => argument_err(msg),
+        FullposError::InvalidGrid(msg) => grid_err(msg),
+        FullposError::DimensionMismatch { expected, actual } => dimension_err(format!(
             "dimension mismatch: expected {expected}, got {actual}"
         )),
-        FullposError::NumericalError(msg) => PyRuntimeError::new_err(msg),
+        FullposError::NumericalError(msg) => numerical_err(msg),
         FullposError::NotImplemented { component, detail } => {
-            PyNotImplementedError::new_err(format!("{component} is not yet implemented ({detail})"))
+            not_implemented_err(format!("{component} is not yet implemented ({detail})"))
         }
     }
 }
 
-/// Extract Python truthiness (matching CPython's `PyArg_ParseTuple` `"p"` format,
-/// accepting both `bool` and `int` values such as `0`/`1`).
+/// Extract a strict boolean flag accepting `None` (returning `default`), Python `bool`,
+/// 0-D NumPy boolean scalars, or exact binary (`0`/`1`) integers.
+///
+/// Rejects non-binary integers (such as `2` or `-1`) with `FullposArgumentError`
+/// (`ValueError`) and non-boolean / non-integer types (such as strings, floats,
+/// containers, or `ndim > 0` arrays) with `FullposTypeError` (`TypeError`).
 pub(crate) fn extract_truthy(obj: Option<&Bound<'_, PyAny>>, default: bool) -> PyResult<bool> {
-    match obj {
-        Some(value) => value.is_truthy(),
-        None => Ok(default),
+    let Some(value) = obj else {
+        return Ok(default);
+    };
+    if value.is_none() {
+        return Ok(default);
     }
+    if value.is_instance_of::<PyBool>() {
+        return value.extract::<bool>();
+    }
+    if value.is_instance_of::<PyInt>() {
+        return match value.extract::<i128>() {
+            Ok(0) => Ok(false),
+            Ok(1) => Ok(true),
+            Ok(v) => Err(argument_err(format!(
+                "expected a boolean or binary (0/1) integer flag, got integer {v}"
+            ))),
+            Err(_) => Err(argument_err(format!(
+                "expected a boolean or binary (0/1) integer flag, got integer {value}"
+            ))),
+        };
+    }
+    if let (Some(dt), Some(ndim_obj)) = (value.getattr_opt("dtype")?, value.getattr_opt("ndim")?) {
+        let ndim = ndim_obj.extract::<usize>().ok();
+        let kind = dt
+            .getattr_opt("kind")?
+            .and_then(|k| k.extract::<String>().ok());
+        if ndim == Some(0) {
+            match kind.as_deref() {
+                Some("b") => {
+                    return value.call_method0("item")?.extract::<bool>();
+                }
+                Some("i") | Some("u") => {
+                    let item = value.call_method0("item")?;
+                    return match item.extract::<i128>() {
+                        Ok(0) => Ok(false),
+                        Ok(1) => Ok(true),
+                        Ok(v) => Err(argument_err(format!(
+                            "expected a boolean or binary (0/1) integer flag, got integer {v}"
+                        ))),
+                        Err(_) => Err(argument_err(format!(
+                            "expected a boolean or binary (0/1) integer flag, got integer {item}"
+                        ))),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    let type_name = value
+        .get_type()
+        .name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    Err(type_err(format!(
+        "expected a boolean or binary (0/1) integer flag, got {type_name}"
+    )))
 }
 
 /// Return runtime diagnostics for the standalone Pure-Rust OpenIFS CY49R1 backend.
@@ -169,13 +319,13 @@ fn set_scoped_threads(n: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
             if obj.is_none() {
                 None
             } else if obj.is_instance_of::<PyBool>() {
-                return Err(PyValueError::new_err(
-                    "num_threads must be a positive integer or None",
+                return Err(argument_err(
+                    "num_threads must be a positive integer or None".to_string(),
                 ));
             } else {
                 let v: isize = obj.extract()?;
                 if v < 1 {
-                    return Err(PyValueError::new_err(format!(
+                    return Err(argument_err(format!(
                         "num_threads must be >= 1 or None, got {v}"
                     )));
                 }

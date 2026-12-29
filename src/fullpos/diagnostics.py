@@ -1,22 +1,58 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version as _package_version
 import platform
 import sys
 
 import numpy as np
 
+from . import __version__
 from .regridder import Regridder
 from .spectral import native_backend_status
 from .vertical import vertical_capabilities
+
+_ECOSYSTEM_PACKAGES: tuple[str, ...] = (
+    "xarray",
+    "dask",
+    "zarr",
+    "gribx",
+    "scipy",
+    "netCDF4",
+    "h5netcdf",
+    "pint",
+    "pint-xarray",
+)
+
+
+@lru_cache(maxsize=4)
+def _cached_installed_package_versions(
+    lookup_fn: Callable[[str], str],
+) -> tuple[tuple[str, str | None], ...]:
+    versions: list[tuple[str, str | None]] = []
+    for pkg in _ECOSYSTEM_PACKAGES:
+        try:
+            versions.append((pkg, lookup_fn(pkg)))
+        except PackageNotFoundError:
+            versions.append((pkg, None))
+    return tuple(versions)
+
+
+def _installed_package_versions() -> dict[str, str | None]:
+    """Return installed versions for key ecosystem packages without importing them."""
+    return dict(_cached_installed_package_versions(_package_version))
 
 
 def backend_info() -> dict:
     """Return runtime diagnostics for the active fullpos backend."""
 
-    info = {
+    info: dict[str, object] = {
+        "fullpos": __version__,
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "numpy": np.__version__,
+        "packages": _installed_package_versions(),
     }
     info.update(native_backend_status())
     return info
@@ -85,7 +121,7 @@ def doctor() -> dict:
         ),
     ]
     checks.append(_native_smoke_check())
-    info = backend_info()
+    info.update(native_backend_status())
     ok = all(check["ok"] for check in checks)
     return {"ok": ok, "backend_info": info, "checks": checks}
 

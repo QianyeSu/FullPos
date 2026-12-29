@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import ResourceBudget
+from .._units import convert_to_si, is_pint_quantity
 from .._vertical._stream_dispatch import detect_vertical_dim
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
@@ -183,6 +184,7 @@ def _run_gwd_column_op(
     budget: ResourceBudget | None,
     min_nlev: int = 2,
     primary_is_half: bool = False,
+    input_units: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     return run_multi_field_column_op(
         primary,
@@ -207,6 +209,7 @@ def _run_gwd_column_op(
         budget=budget,
         min_nlev=min_nlev,
         primary_is_half=primary_is_half,
+        input_units=input_units,
     )
 
 
@@ -229,6 +232,7 @@ def compute_gwd_levels_from_pressure(
     gwd_constants: GravityWaveConstantsLike = None,
 ) -> GwdLevels:
     """Compute 0-based ``GwdLevels`` from a top-down reference pressure profile ``p_ref`` [Pa]."""
+    p_ref, _ = convert_to_si(p_ref, "pressure", name="p_ref")
     arr = np.asarray(_extract_eager_array(p_ref), dtype=np.float64)
     if arr.ndim != 1:
         raise ValueError(f"p_ref must be 1D, got shape {arr.shape!r}")
@@ -351,6 +355,17 @@ def diagnose_sso_setup(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=3,
+        input_units={
+            "t": "temperature",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "phstd": "height",
+            "pgamma": "dimensionless",
+            "ptheta": "angle",
+        },
     )
 
 
@@ -438,6 +453,13 @@ def diagnose_sso_profile(
         budget=budget,
         min_nlev=3,
         primary_is_half=True,
+        input_units={
+            "p_h": "pressure",
+            "rho": "density",
+            "vph": "wind_speed",
+            "ri": "dimensionless",
+            "phstd": "height",
+        },
     )
 
 
@@ -547,7 +569,10 @@ def _resolve_full_primary_from_half(
         return p, vertical_dim, p_h, h_vdim, axis
 
     xr_mod = import_xarray()
-    p_obj = p if is_dask_array(p) else _extract_eager_array(p)
+    p_is_pint = is_pint_quantity(p)
+    p_raw_mag = p.magnitude if p_is_pint else p
+    p_is_dask = is_dask_array(p_raw_mag)
+    p_obj = p if (p_is_pint or p_is_dask) else _extract_eager_array(p)
     p_shape = tuple(p_obj.shape)
     if not p_shape:
         raise ValueError("diagnose_sso_drag requires at least 1D input")
@@ -574,10 +599,10 @@ def _resolve_full_primary_from_half(
                 raise ValueError(
                     f"p shape {p_shape!r} does not match p_h spatial shape {tuple(p_h.shape)!r} on axis {ax}"
                 )
-        has_unknown_spatial = is_dask_array(p_obj) and any(
+        has_unknown_spatial = p_is_dask and any(
             ax != ph_axis and _is_nan_dim_len(s) for ax, s in enumerate(p_shape)
         )
-        if has_unknown_spatial or (is_dask_array(p_obj) and _is_nan_dim_len(p_shape[ph_axis])):
+        if has_unknown_spatial or (p_is_dask and _is_nan_dim_len(p_shape[ph_axis])):
             raw_ph = p_h.data if is_dask_array(p_h.data) else _extract_eager_array(p_h)
             return p_obj, vertical_dim, raw_ph, half_level_dim, ph_axis
         ph_spatial_dims = {str(d) for d in p_h.dims if str(d) != h_vdim}
@@ -609,7 +634,7 @@ def _resolve_full_primary_from_half(
 
     if p_h.ndim == 1 and len(p_shape) > 1:
         _validate_half_level_len(p_h, h_vdim, p_shape[v_axis])
-        if is_dask_array(p_obj) and any(
+        if p_is_dask and any(
             ax != v_axis and _is_nan_dim_len(s) for ax, s in enumerate(p_shape)
         ):
             raise ValueError(
@@ -734,6 +759,17 @@ def diagnose_sso_drag(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=3,
+        input_units={
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "t": "temperature",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "phstd": "height",
+            "pgamma": "dimensionless",
+            "ptheta": "angle",
+        },
     )
 
 
@@ -836,6 +872,19 @@ def diagnose_spectral_gwd(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=2,
+        input_units={
+            "t": "temperature",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "lat": "angle",
+            "precip": "moisture_flux",
+            "stpreh": "pressure",
+            "stphi": "geopotential",
+            "sttem": "temperature",
+        },
     )
 
 
@@ -912,6 +961,15 @@ def diagnose_spectral_gwd_simplified(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=2,
+        input_units={
+            "t": "temperature",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "lat": "angle",
+        },
     )
 
 

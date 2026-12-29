@@ -1044,16 +1044,15 @@ fn fpint4x_kernel<'py>(
     let kl0_b = borrow_2d_fortran::<i32>(py, kl0, "array", "int32")?;
     let ldmask_b = borrow_1d::<i32>(py, ldmask, "array", "int32")?;
 
-    let np = py.import("numpy")?;
-    let kpsl_f = np.call_method1("asfortranarray", (kpsl, "int32"))?;
+    let kpsl_f = crate::ffi::coerce_contiguous_labeled(py, kpsl, "int32", true, Some("kpsl"))?;
     let kpsl_flat = kpsl_f.call_method1("ravel", ("F",))?;
-    let kpsl_b = borrow_1d::<i32>(py, &kpsl_flat, "array", "int32")?;
+    let kpsl_b = borrow_1d::<i32>(py, &kpsl_flat, "kpsl", "int32")?;
     let kpsl_slice = kpsl_b.as_slice();
     if kpsl_slice.len() != 16 {
-        return Err(PyValueError::new_err(format!(
-            "kpsl must contain exactly 16 entries, got {}",
-            kpsl_slice.len()
-        )));
+        return Err(error_to_py(FullposError::DimensionMismatch {
+            expected: "kpsl length 16".to_string(),
+            actual: kpsl_slice.len().to_string(),
+        }));
     }
     let mut kpsl_arr = [0_i32; 16];
     kpsl_arr.copy_from_slice(kpsl_slice);
