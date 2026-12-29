@@ -1,0 +1,944 @@
+"""Pure, pickleable lazy block execution helpers for vertical dispatchers.
+
+All ``dask`` imports happen strictly inside the orchestrator functions so that
+pure-NumPy and in-memory xarray workloads never import ``dask``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from .._resource_budget import active_num_threads, scoped_threads
+from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
+from ..native import get_native_module, load_native_fn
+from .constants import coerce_constants
+
+
+@dataclass(frozen=True, slots=True)
+class TargetPressureSpec:
+    """Pickleable specification for computing target pressures inside lazy blocks."""
+
+    kind: str
+    levels: np.ndarray | None = None
+    target_ak: np.ndarray | None = None
+    target_bk: np.ndarray | None = None
+    target_name: str | None = None
+    constants_dict: dict[str, float] | None = None
+    has_aux_q: bool = False
+
+
+def serialize_constants(constants: Any) -> dict[str, float] | None:
+    """Convert optional ThermodynamicConstants into a pickleable dict."""
+    if constants is None:
+        return None
+    if isinstance(constants, dict):
+        return dict(constants)
+    to_dict = getattr(constants, "to_dict", None)
+    if callable(to_dict):
+        return dict(to_dict())
+    tc = coerce_constants(constants)
+    return None if tc is None else dict(tc.to_dict())
+
+
+def has_lazy_input(*objs: Any) -> bool:
+    """Return True if any argument (or nested sequence item) is Dask-backed without importing dask."""
+    for obj in objs:
+        if obj is None:
+            continue
+        if is_dask_array(obj) or is_dask_xarray(obj):
+            return True
+    return False
+
+
+def _extract_raw_data(obj: Any) -> Any:
+    """Unwrap an xarray DataArray to its underlying array (NumPy or Dask)."""
+    if is_dataarray(obj):
+        return obj.data
+    return obj
+
+
+def _flatten_block_vertical(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
+    """Pack an N-D block with vertical axis ``v_axis`` into 2-D C-contiguous ``(ncol, nlev)``."""
+    moved = arr if v_axis == arr.ndim - 1 else np.moveaxis(arr, v_axis, -1)
+    nlev = arr.shape[v_axis]
+    if moved.dtype == dtype and moved.flags.c_contiguous:
+        return moved.reshape((-1, nlev))
+    return np.ascontiguousarray(moved, dtype=dtype).reshape((-1, nlev))
+
+
+def _flatten_block_surface(arr: np.ndarray) -> np.ndarray:
+    """Pack a surface block (with size-1 vertical axis) into 1-D C-contiguous float64."""
+    if arr.dtype == np.float64 and arr.flags.c_contiguous:
+        return arr.reshape(-1)
+    return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1)
+
+
+def _unflatten_block_vertical(
+    native: np.ndarray,
+    ref_shape: tuple[int, ...],
+    v_axis: int,
+    nout: int,
+) -> np.ndarray:
+    """Restore a 2-D ``(ncol, nout)`` native result to the N-D block shape."""
+    shape_other = tuple(s for i, s in enumerate(ref_shape) if i != v_axis)
+    arr = native if isinstance(native, np.ndarray) else np.asarray(native)
+    arr = arr.reshape(shape_other + (nout,))
+    if v_axis == len(ref_shape) - 1:
+        return arr
+    return np.moveaxis(arr, -1, v_axis)
+
+
+def _align_lazy_inputs(
+    primary_obj: Any,
+    v_axis: int,
+    aux_items: Sequence[tuple[Any, bool]],
+) -> tuple[Any, list[Any], tuple[tuple[int, ...], ...]]:
+    """Rechunk ``primary`` to a single vertical chunk and align all auxiliary arrays.
+
+    Each entry in ``aux_items`` is ``(array_or_dataarray, has_vertical_axis)``.
+    Surface arrays (``has_vertical_axis=False``) are expanded with a size-1 axis
+    at ``v_axis`` so every input to ``dask.array.map_blocks`` shares identical
+    ``ndim`` and block-grid structure across arbitrary ``v_axis`` positions.
+    """
+    import dask.array as da
+
+    primary_raw = _extract_raw_data(primary_obj)
+    if is_dask_array(primary_raw):
+        primary = primary_raw
+    else:
+        primary = da.from_array(np.asarray(primary_raw), chunks="auto")
+
+    if len(primary.chunks[v_axis]) > 1:
+        primary = primary.rechunk({v_axis: -1})
+
+    non_v_chunks = primary.chunks[:v_axis] + primary.chunks[v_axis + 1 :]
+    aligned_aux: list[Any] = []
+    for item, has_v in aux_items:
+        raw = _extract_raw_data(item)
+        if has_v:
+            target_chunks = non_v_chunks[:v_axis] + (-1,) + non_v_chunks[v_axis:]
+            if is_dask_array(raw):
+                arr = raw if raw.chunks == (non_v_chunks[:v_axis] + ((int(raw.shape[v_axis]),),) + non_v_chunks[v_axis:]) else raw.rechunk(target_chunks)
+            else:
+                arr = da.from_array(np.asarray(raw), chunks=target_chunks)
+        else:
+            if is_dask_array(raw):
+                arr = raw if raw.chunks == non_v_chunks else raw.rechunk(non_v_chunks)
+            else:
+                np_arr = np.asarray(raw)
+                if not non_v_chunks and np_arr.ndim > 0:
+                    np_arr = np_arr.reshape(())
+                arr = da.from_array(np_arr, chunks=non_v_chunks)
+            arr = da.expand_dims(arr, axis=v_axis)
+        aligned_aux.append(arr)
+
+    return primary, aligned_aux, non_v_chunks
+
+
+def _compute_block_target_pressures(
+    spec: TargetPressureSpec,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    ps_flat: np.ndarray,
+    aux_blocks: tuple[np.ndarray, ...],
+    v_axis: int,
+) -> np.ndarray:
+    """Evaluate target pressures for one NumPy block from a pickleable TargetPressureSpec."""
+    kind = spec.kind
+    if kind == "fixed":
+        assert spec.levels is not None
+        return spec.levels
+
+    native = get_native_module()
+    if kind == "eta":
+        assert spec.levels is not None
+        return native.eta_pressures(ak, bk, ps_flat, spec.levels.astype(np.float64))
+
+    if kind == "model_level_column":
+        assert spec.target_ak is not None and spec.target_bk is not None
+        tps_flat = _flatten_block_surface(aux_blocks[0])
+        half = spec.target_ak[None, :] + tps_flat[:, None] * spec.target_bk[None, :]
+        full = 0.5 * (half[:, :-1] + half[:, 1:])
+        if not np.isfinite(full).all() or np.any(full <= 0.0):
+            raise ValueError(
+                "target hybrid coefficients produce non-positive or non-finite full-level pressures"
+            )
+        return np.ascontiguousarray(full, dtype=np.float64)
+
+    tc = coerce_constants(spec.constants_dict) if spec.constants_dict is not None else None
+    if kind == "height":
+        assert spec.levels is not None
+        temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+        orog_flat = _flatten_block_surface(aux_blocks[1])
+        q_flat = (
+            _flatten_block_vertical(aux_blocks[2], v_axis, np.dtype(np.float64))
+            if spec.has_aux_q
+            else None
+        )
+        pressure_func = (
+            native.height_above_sea_pressures
+            if spec.target_name in {"height_above_sea", "flight_level"}
+            else native.height_above_orography_pressures
+        )
+        return pressure_func(
+            temp_flat,
+            q_flat,
+            ak,
+            bk,
+            ps_flat,
+            orog_flat,
+            spec.levels,
+            constants=tc,
+        )
+
+    if kind == "temperature":
+        assert spec.levels is not None
+        temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+        return native.temperature_pressures(temp_flat, ak, bk, ps_flat, spec.levels, constants=tc)
+
+    if kind == "potential_temperature":
+        assert spec.levels is not None
+        temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+        if spec.has_aux_q:
+            q_flat = _flatten_block_vertical(aux_blocks[1], v_axis, np.dtype(np.float64))
+            return native.theta_pressures(
+                temp_flat, ak, bk, ps_flat, spec.levels, q_flat, constants=tc
+            )
+        return native.theta_pressures(temp_flat, ak, bk, ps_flat, spec.levels, constants=tc)
+
+    if kind == "potential_vorticity":
+        assert spec.levels is not None
+        pv_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+        corio_flat = _flatten_block_surface(aux_blocks[1])
+        return native.potential_vorticity_pressures(
+            pv_flat, ak, bk, ps_flat, corio_flat, spec.levels
+        )
+
+    raise ValueError(f"unsupported lazy target pressure spec kind: {kind!r}")
+
+
+def _lazy_scalar_block(
+    val_block: np.ndarray,
+    ps_block: np.ndarray,
+    *aux_blocks: np.ndarray,
+    v_axis: int,
+    nout: int,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    work_dtype: np.dtype[Any],
+    kernel_name: str,
+    spec: TargetPressureSpec,
+    constants_dict: dict[str, float] | None,
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for scalar vertical interpolation."""
+    out_shape = val_block.shape[:v_axis] + (nout,) + val_block.shape[v_axis + 1 :]
+    if val_block.size == 0:
+        return np.empty(out_shape, dtype=work_dtype)
+    with scoped_threads(num_threads):
+        flat = _flatten_block_vertical(val_block, v_axis, work_dtype)
+        ps_flat = _flatten_block_surface(ps_block)
+        kernel = load_native_fn(kernel_name)
+        tc = coerce_constants(constants_dict) if constants_dict is not None else None
+        if spec.kind == "model_level_hybrid":
+            assert spec.target_ak is not None and spec.target_bk is not None
+            if tc is not None:
+                native_out = kernel(
+                    flat, ak, bk, ps_flat, spec.target_ak, spec.target_bk, constants=tc
+                )
+            else:
+                native_out = kernel(flat, ak, bk, ps_flat, spec.target_ak, spec.target_bk)
+        else:
+            tp = _compute_block_target_pressures(spec, ak, bk, ps_flat, aux_blocks, v_axis)
+            if tc is not None:
+                native_out = kernel(flat, ak, bk, ps_flat, tp, constants=tc)
+            else:
+                native_out = kernel(flat, ak, bk, ps_flat, tp)
+    return _unflatten_block_vertical(native_out, val_block.shape, v_axis, nout)
+
+
+def _lazy_wind_pair_block(
+    u_block: np.ndarray,
+    v_block: np.ndarray,
+    ps_block: np.ndarray,
+    *aux_blocks: np.ndarray,
+    v_axis: int,
+    nout: int,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    work_dtype: np.dtype[Any],
+    kernel_name: str,
+    spec: TargetPressureSpec,
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback evaluating coupled PPUV once per chunk."""
+    out_shape = u_block.shape[:v_axis] + (nout,) + u_block.shape[v_axis + 1 :]
+    if u_block.size == 0:
+        return np.empty((2, *out_shape), dtype=work_dtype)
+    with scoped_threads(num_threads):
+        u_flat = _flatten_block_vertical(u_block, v_axis, work_dtype)
+        v_flat = _flatten_block_vertical(v_block, v_axis, work_dtype)
+        ps_flat = _flatten_block_surface(ps_block)
+        kernel = load_native_fn(kernel_name)
+        if spec.kind == "model_level_hybrid":
+            assert spec.target_ak is not None and spec.target_bk is not None
+            u_nat, v_nat = kernel(
+                u_flat, v_flat, ak, bk, ps_flat, spec.target_ak, spec.target_bk
+            )
+        else:
+            tp = _compute_block_target_pressures(spec, ak, bk, ps_flat, aux_blocks, v_axis)
+            u_nat, v_nat = kernel(u_flat, v_flat, ak, bk, ps_flat, tp)
+    u_out = _unflatten_block_vertical(u_nat, u_block.shape, v_axis, nout)
+    v_out = _unflatten_block_vertical(v_nat, v_block.shape, v_axis, nout)
+    return np.stack((u_out, v_out), axis=0)
+
+
+def _lazy_geopotential_block(
+    t_block: np.ndarray,
+    ps_block: np.ndarray,
+    orog_block: np.ndarray,
+    *rest_blocks: np.ndarray,
+    has_q: bool,
+    v_axis: int,
+    nout: int,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    height: bool,
+    out_dtype: np.dtype[Any],
+    kernel_name: str,
+    spec: TargetPressureSpec,
+    constants_dict: dict[str, float] | None,
+    extrap_config: dict[str, Any] | None,
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for PPGEOP vertical interpolation."""
+    out_shape = t_block.shape[:v_axis] + (nout,) + t_block.shape[v_axis + 1 :]
+    if t_block.size == 0:
+        return np.empty(out_shape, dtype=out_dtype)
+    q_block = rest_blocks[0] if has_q else None
+    aux_blocks = rest_blocks[1:] if has_q else rest_blocks
+    with scoped_threads(num_threads):
+        t_flat = _flatten_block_vertical(t_block, v_axis, out_dtype)
+        q_flat = (
+            None
+            if q_block is None
+            else _flatten_block_vertical(q_block, v_axis, out_dtype)
+        )
+        ps_flat = _flatten_block_surface(ps_block)
+        orog_flat = _flatten_block_surface(orog_block)
+        tp = _compute_block_target_pressures(spec, ak, bk, ps_flat, aux_blocks, v_axis)
+        kernel = load_native_fn(kernel_name)
+        tc = coerce_constants(constants_dict) if constants_dict is not None else None
+        extrap_kw = {"extrap_config": extrap_config} if extrap_config is not None else {}
+        native_out = kernel(
+            t_flat,
+            ak,
+            bk,
+            ps_flat,
+            orog_flat,
+            tp,
+            q_flat,
+            bool(height),
+            constants=tc,
+            **extrap_kw,
+        )
+    return _unflatten_block_vertical(native_out, t_block.shape, v_axis, nout)
+
+
+def _lazy_apache_block(
+    t_block: np.ndarray,
+    ps_block: np.ndarray,
+    *rest_blocks: np.ndarray,
+    v_axis: int,
+    nout: int,
+    has_uv: bool,
+    has_q: bool,
+    n_tracers: int,
+    has_target_ps: bool,
+    has_oro1: bool,
+    has_oro2: bool,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    target_levels: np.ndarray | None,
+    target_ak: np.ndarray | None,
+    target_bk: np.ndarray | None,
+    work_dtype: np.dtype[Any],
+    lescale: bool,
+    pdpblc: float,
+    use_ctstar: bool,
+    constants_dict: dict[str, float] | None,
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for coupled APACHE/927 interpolation."""
+    n_out = 1 + (2 if has_uv else 0) + (1 if has_q else 0) + n_tracers
+    out_shape = t_block.shape[:v_axis] + (nout,) + t_block.shape[v_axis + 1 :]
+    if t_block.size == 0:
+        return np.empty((n_out, *out_shape), dtype=work_dtype)
+
+    idx = 0
+    u_blk = rest_blocks[idx] if has_uv else None
+    if has_uv:
+        idx += 1
+    v_blk = rest_blocks[idx] if has_uv else None
+    if has_uv:
+        idx += 1
+    q_blk = rest_blocks[idx] if has_q else None
+    if has_q:
+        idx += 1
+    tracer_blks = rest_blocks[idx : idx + n_tracers]
+    idx += n_tracers
+    tps_blk = rest_blocks[idx] if has_target_ps else None
+    if has_target_ps:
+        idx += 1
+    oro1_blk = rest_blocks[idx] if has_oro1 else None
+    if has_oro1:
+        idx += 1
+    oro2_blk = rest_blocks[idx] if has_oro2 else None
+
+    with scoped_threads(num_threads):
+        t_flat = _flatten_block_vertical(t_block, v_axis, work_dtype)
+        ps_flat = _flatten_block_surface(ps_block)
+        tps_flat = ps_flat if tps_blk is None else _flatten_block_surface(tps_blk)
+        oro1_flat = None if oro1_blk is None else _flatten_block_surface(oro1_blk)
+        oro2_flat = None if oro2_blk is None else _flatten_block_surface(oro2_blk)
+        u_flat = None if u_blk is None else _flatten_block_vertical(u_blk, v_axis, work_dtype)
+        v_flat = None if v_blk is None else _flatten_block_vertical(v_blk, v_axis, work_dtype)
+        q_flat = None if q_blk is None else _flatten_block_vertical(q_blk, v_axis, work_dtype)
+        tr_flats = (
+            [_flatten_block_vertical(tb, v_axis, work_dtype) for tb in tracer_blks]
+            if n_tracers > 0
+            else None
+        )
+        tc = coerce_constants(constants_dict) if constants_dict is not None else None
+        native = get_native_module()
+        kwargs: dict[str, Any] = {
+            "u": u_flat,
+            "v": v_flat,
+            "q": q_flat,
+            "tracers": tr_flats,
+            "target_ps": tps_flat,
+            "source_orography": oro1_flat,
+            "target_orography": oro2_flat,
+            "enable_lescale": bool(lescale),
+            "pdpblc": float(pdpblc),
+            "use_ctstar": bool(use_ctstar),
+            "constants": tc,
+        }
+        if target_levels is not None:
+            kwargs["target_levels"] = target_levels
+        else:
+            kwargs["target_ak"] = target_ak
+            kwargs["target_bk"] = target_bk
+        nt, nu, nv, nq, ntrs = native.apache_remap_927(t_flat, ak, bk, ps_flat, **kwargs)
+
+    out_arrays = [_unflatten_block_vertical(nt, t_block.shape, v_axis, nout)]
+    if has_uv:
+        assert nu is not None and nv is not None
+        out_arrays.append(_unflatten_block_vertical(nu, t_block.shape, v_axis, nout))
+        out_arrays.append(_unflatten_block_vertical(nv, t_block.shape, v_axis, nout))
+    if has_q:
+        assert nq is not None
+        out_arrays.append(_unflatten_block_vertical(nq, t_block.shape, v_axis, nout))
+    for tr_arr in ntrs:
+        out_arrays.append(_unflatten_block_vertical(tr_arr, t_block.shape, v_axis, nout))
+    return np.stack(out_arrays, axis=0)
+
+
+def _lazy_identity_block(
+    val_block: np.ndarray,
+    ps_block: np.ndarray,
+    *,
+    ak: np.ndarray,
+    bk: np.ndarray,
+) -> np.ndarray:
+    """Pure, pickleable block callback for CDCONF='M' identity model-level copy."""
+    surface = _flatten_block_surface(ps_block)
+    if surface.size > 0:
+        if not np.isfinite(surface).all() or np.any(surface <= 0.0):
+            raise ValueError("surface pressure must be positive and finite")
+        half = ak[None, :] + surface[:, None] * bk[None, :]
+        full = 0.5 * (half[:, :-1] + half[:, 1:])
+        if not np.isfinite(full).all() or np.any(full <= 0.0):
+            raise ValueError(
+                "source hybrid coefficients produce non-positive or non-finite full-level pressures"
+            )
+    return np.asarray(val_block, dtype=np.float64).copy()
+
+
+def _view_block_strided_3d(
+    arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]
+) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...]]:
+    outer_shape = arr.shape[:v_axis]
+    nlev = arr.shape[v_axis]
+    inner_shape = arr.shape[v_axis + 1 :]
+    n_outer = 1
+    for d in outer_shape:
+        n_outer *= int(d)
+    n_inner = 1
+    for d in inner_shape:
+        n_inner *= int(d)
+    contig = (
+        arr
+        if (arr.dtype == dtype and arr.flags.c_contiguous)
+        else np.ascontiguousarray(arr, dtype=dtype)
+    )
+    return contig.reshape((n_outer, nlev, n_inner)), outer_shape, inner_shape
+
+
+def _lazy_conservative_block(
+    val_block: np.ndarray,
+    *aux_blocks: np.ndarray,
+    v_axis: int,
+    nout: int,
+    out_dtype: np.dtype[Any],
+    kernel_name: str,
+    src_mode: str,
+    ak_src: np.ndarray | None,
+    bk_src: np.ndarray | None,
+    p_src_1d: np.ndarray | None,
+    has_ps_src: bool,
+    has_p_src_nd: bool,
+    has_p_src_1d_lazy: bool,
+    tgt_mode: str,
+    ak_tgt: np.ndarray | None,
+    bk_tgt: np.ndarray | None,
+    p_tgt_1d: np.ndarray | None,
+    has_ps_tgt: bool,
+    has_p_tgt_nd: bool,
+    has_p_tgt_1d_lazy: bool,
+    canonical_method: str,
+    out_of_bounds: str,
+    positive_definite: bool,
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for conservative vertical remapping."""
+    out_shape = val_block.shape[:v_axis] + (nout,) + val_block.shape[v_axis + 1 :]
+    if val_block.size == 0:
+        return np.empty(out_shape, dtype=out_dtype)
+
+    idx = 0
+    ps_src_blk = aux_blocks[idx] if has_ps_src else None
+    if has_ps_src:
+        idx += 1
+    p_src_nd_blk = aux_blocks[idx] if has_p_src_nd else None
+    if has_p_src_nd:
+        idx += 1
+    p_src_1d_blk = aux_blocks[idx] if has_p_src_1d_lazy else None
+    if has_p_src_1d_lazy:
+        idx += 1
+    ps_tgt_blk = aux_blocks[idx] if has_ps_tgt else None
+    if has_ps_tgt:
+        idx += 1
+    p_tgt_nd_blk = aux_blocks[idx] if has_p_tgt_nd else None
+    if has_p_tgt_nd:
+        idx += 1
+    p_tgt_1d_blk = aux_blocks[idx] if has_p_tgt_1d_lazy else None
+
+    with scoped_threads(num_threads):
+        vals_3d, outer_shape, inner_shape = _view_block_strided_3d(val_block, v_axis, out_dtype)
+        if src_mode == "hybrid":
+            assert ps_src_blk is not None
+            src_args: tuple[Any, ...] = (ak_src, bk_src, _flatten_block_surface(ps_src_blk))
+        elif p_src_nd_blk is not None:
+            p_dt = np.dtype(np.float32) if p_src_nd_blk.dtype == np.float32 else np.dtype(np.float64)
+            src_args = (_view_block_strided_3d(p_src_nd_blk, v_axis, p_dt)[0],)
+        elif p_src_1d_blk is not None:
+            p_dt = np.dtype(np.float32) if p_src_1d_blk.dtype == np.float32 else np.dtype(np.float64)
+            src_args = (np.ascontiguousarray(p_src_1d_blk.reshape(-1), dtype=p_dt),)
+        else:
+            src_args = (p_src_1d,)
+
+        if tgt_mode == "hybrid":
+            ps_t_flat = None if ps_tgt_blk is None else _flatten_block_surface(ps_tgt_blk)
+            tgt_args: tuple[Any, ...] = (ak_tgt, bk_tgt, ps_t_flat)
+        elif p_tgt_nd_blk is not None:
+            p_dt = np.dtype(np.float32) if p_tgt_nd_blk.dtype == np.float32 else np.dtype(np.float64)
+            tgt_args = (_view_block_strided_3d(p_tgt_nd_blk, v_axis, p_dt)[0],)
+        elif p_tgt_1d_blk is not None:
+            p_dt = np.dtype(np.float32) if p_tgt_1d_blk.dtype == np.float32 else np.dtype(np.float64)
+            tgt_args = (np.ascontiguousarray(p_tgt_1d_blk.reshape(-1), dtype=p_dt),)
+        else:
+            tgt_args = (p_tgt_1d,)
+
+        fn = load_native_fn(kernel_name)
+        native_out = fn(
+            vals_3d,
+            *src_args,
+            *tgt_args,
+            canonical_method,
+            out_of_bounds,
+            positive_definite,
+        )
+    return native_out.reshape(outer_shape + (nout,) + inner_shape)
+
+
+def map_lazy_scalar_interp(
+    obj: Any,
+    *,
+    v_axis: int,
+    surface_pressure: Any,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    nout: int,
+    work_dtype: np.dtype[Any],
+    kernel_name: str,
+    spec: TargetPressureSpec,
+    aux_items: Sequence[tuple[Any, bool]] = (),
+    constants: Any = None,
+) -> Any:
+    """Build a lazy Dask array for scalar vertical interpolation via ``map_blocks``."""
+    import dask.array as da
+
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
+        obj, v_axis, ((surface_pressure, False), *aux_items)
+    )
+    out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
+    return da.map_blocks(
+        _lazy_scalar_block,
+        primary,
+        *aligned_aux,
+        v_axis=v_axis,
+        nout=int(nout),
+        ak=ak,
+        bk=bk,
+        work_dtype=work_dtype,
+        kernel_name=kernel_name,
+        spec=spec,
+        constants_dict=serialize_constants(constants),
+        num_threads=active_num_threads(),
+        dtype=work_dtype,
+        chunks=out_chunks,
+        meta=np.empty((), dtype=work_dtype),
+    )
+
+
+def map_lazy_wind_pair_interp(
+    u: Any,
+    v: Any,
+    *,
+    v_axis: int,
+    surface_pressure: Any,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    nout: int,
+    work_dtype: np.dtype[Any],
+    kernel_name: str,
+    spec: TargetPressureSpec,
+    aux_items: Sequence[tuple[Any, bool]] = (),
+) -> tuple[Any, Any]:
+    """Build two lazy Dask arrays sharing a single coupled ``PPUV`` block graph."""
+    import dask.array as da
+
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
+        u, v_axis, ((v, True), (surface_pressure, False), *aux_items)
+    )
+    out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
+    stacked = da.map_blocks(
+        _lazy_wind_pair_block,
+        primary,
+        *aligned_aux,
+        v_axis=v_axis,
+        nout=int(nout),
+        ak=ak,
+        bk=bk,
+        work_dtype=work_dtype,
+        kernel_name=kernel_name,
+        spec=spec,
+        num_threads=active_num_threads(),
+        dtype=work_dtype,
+        chunks=((2,), *out_chunks),
+        new_axis=0,
+        meta=np.empty((), dtype=work_dtype),
+    )
+    return stacked[0], stacked[1]
+
+
+def map_lazy_geopotential_interp(
+    temperature: Any,
+    *,
+    specific_humidity: Any | None,
+    surface_pressure: Any,
+    orography_geopotential: Any,
+    v_axis: int,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    nout: int,
+    height: bool,
+    out_dtype: np.dtype[Any],
+    kernel_name: str,
+    spec: TargetPressureSpec,
+    aux_items: Sequence[tuple[Any, bool]] = (),
+    constants: Any = None,
+    extrap_config: dict[str, Any] | None = None,
+) -> Any:
+    """Build a lazy Dask array for ``PPGEOP`` geopotential/height interpolation."""
+    import dask.array as da
+
+    items: list[tuple[Any, bool]] = [
+        (surface_pressure, False),
+        (orography_geopotential, False),
+    ]
+    has_q = specific_humidity is not None
+    if has_q:
+        items.append((specific_humidity, True))
+    items.extend(aux_items)
+
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(temperature, v_axis, items)
+    out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
+    return da.map_blocks(
+        _lazy_geopotential_block,
+        primary,
+        *aligned_aux,
+        has_q=has_q,
+        v_axis=v_axis,
+        nout=int(nout),
+        ak=ak,
+        bk=bk,
+        height=bool(height),
+        out_dtype=out_dtype,
+        kernel_name=kernel_name,
+        spec=spec,
+        constants_dict=serialize_constants(constants),
+        extrap_config=extrap_config,
+        num_threads=active_num_threads(),
+        dtype=out_dtype,
+        chunks=out_chunks,
+        meta=np.empty((), dtype=out_dtype),
+    )
+
+
+def map_lazy_apache_coupled(
+    t: Any,
+    *,
+    v_axis: int,
+    u: Any | None,
+    v: Any | None,
+    q: Any | None,
+    tracers: Sequence[Any],
+    surface_pressure: Any,
+    target_surface_pressure: Any | None,
+    source_orography: Any | None,
+    target_orography: Any | None,
+    ak: np.ndarray,
+    bk: np.ndarray,
+    nout: int,
+    work_dtype: np.dtype[Any],
+    target_levels: np.ndarray | None = None,
+    target_ak: np.ndarray | None = None,
+    target_bk: np.ndarray | None = None,
+    lescale: bool = False,
+    pdpblc: float = 0.0,
+    use_ctstar: bool = False,
+    constants: Any = None,
+) -> list[Any]:
+    """Build lazy Dask arrays for coupled APACHE/927 interpolation evaluated once per chunk."""
+    import dask.array as da
+
+    has_uv = u is not None and v is not None
+    has_q = q is not None
+    has_target_ps = target_surface_pressure is not None
+    has_oro1 = source_orography is not None
+    has_oro2 = target_orography is not None
+
+    items: list[tuple[Any, bool]] = [(surface_pressure, False)]
+    if has_uv:
+        items.append((u, True))
+        items.append((v, True))
+    if has_q:
+        items.append((q, True))
+    for tr in tracers:
+        items.append((tr, True))
+    if has_target_ps:
+        items.append((target_surface_pressure, False))
+    if has_oro1:
+        items.append((source_orography, False))
+    if has_oro2:
+        items.append((target_orography, False))
+
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(t, v_axis, items)
+    out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
+    n_out = 1 + (2 if has_uv else 0) + (1 if has_q else 0) + len(tracers)
+    stacked = da.map_blocks(
+        _lazy_apache_block,
+        primary,
+        *aligned_aux,
+        v_axis=v_axis,
+        nout=int(nout),
+        has_uv=has_uv,
+        has_q=has_q,
+        n_tracers=len(tracers),
+        has_target_ps=has_target_ps,
+        has_oro1=has_oro1,
+        has_oro2=has_oro2,
+        ak=ak,
+        bk=bk,
+        target_levels=target_levels,
+        target_ak=target_ak,
+        target_bk=target_bk,
+        work_dtype=work_dtype,
+        lescale=bool(lescale),
+        pdpblc=float(pdpblc),
+        use_ctstar=bool(use_ctstar),
+        constants_dict=serialize_constants(constants),
+        num_threads=active_num_threads(),
+        dtype=work_dtype,
+        chunks=((n_out,), *out_chunks),
+        new_axis=0,
+        meta=np.empty((), dtype=work_dtype),
+    )
+    return [stacked[i] for i in range(n_out)]
+
+
+def map_lazy_model_level_identity(
+    obj: Any,
+    *,
+    v_axis: int,
+    surface_pressure: Any,
+    ak: np.ndarray,
+    bk: np.ndarray,
+) -> Any:
+    """Build a lazy Dask array for CDCONF='M' identity copy with per-block validation."""
+    import dask.array as da
+
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
+        obj, v_axis, ((surface_pressure, False),)
+    )
+    out_chunks = (
+        non_v_chunks[:v_axis]
+        + ((int(primary.shape[v_axis]),),)
+        + non_v_chunks[v_axis:]
+    )
+    return da.map_blocks(
+        _lazy_identity_block,
+        primary,
+        aligned_aux[0],
+        ak=ak,
+        bk=bk,
+        dtype=np.float64,
+        chunks=out_chunks,
+        meta=np.empty((), dtype=np.float64),
+    )
+
+
+def map_lazy_conservative_remap(
+    values: Any,
+    *,
+    v_axis: int,
+    nout: int,
+    out_dtype: np.dtype[Any],
+    kernel_name: str,
+    src_mode: str,
+    ak_src: np.ndarray | None,
+    bk_src: np.ndarray | None,
+    ps_src: Any | None,
+    p_src_1d: bool,
+    p_src_obj: Any | None,
+    tgt_mode: str,
+    ak_tgt: np.ndarray | None,
+    bk_tgt: np.ndarray | None,
+    ps_tgt: Any | None,
+    p_tgt_1d: bool,
+    p_tgt_obj: Any | None,
+    canonical_method: str,
+    out_of_bounds: str,
+    positive_definite: bool,
+) -> Any:
+    """Build a lazy Dask array for conservative vertical remapping via ``map_blocks``."""
+    import dask.array as da
+
+    items: list[tuple[Any, bool]] = []
+    has_ps_src = src_mode == "hybrid" and ps_src is not None
+    if has_ps_src:
+        items.append((ps_src, False))
+    has_p_src_nd = src_mode == "pressures" and not p_src_1d and p_src_obj is not None
+    if has_p_src_nd:
+        items.append((p_src_obj, True))
+    has_p_src_1d_lazy = (
+        src_mode == "pressures" and p_src_1d and p_src_obj is not None and has_lazy_input(p_src_obj)
+    )
+    has_ps_tgt = tgt_mode == "hybrid" and ps_tgt is not None
+    if has_ps_tgt:
+        items.append((ps_tgt, False))
+    has_p_tgt_nd = tgt_mode == "pressures" and not p_tgt_1d and p_tgt_obj is not None
+    if has_p_tgt_nd:
+        items.append((p_tgt_obj, True))
+    has_p_tgt_1d_lazy = (
+        tgt_mode == "pressures" and p_tgt_1d and p_tgt_obj is not None and has_lazy_input(p_tgt_obj)
+    )
+
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(values, v_axis, items)
+
+    def _broadcast_1d_lazy(p_obj: Any) -> Any:
+        raw = _extract_raw_data(p_obj)
+        if len(raw.chunks[0]) > 1:
+            raw = raw.rechunk({0: -1})
+        shape = tuple(int(raw.shape[0]) if i == v_axis else 1 for i in range(primary.ndim))
+        return raw.reshape(shape)
+
+    ordered_aux: list[Any] = []
+    idx = 0
+    if has_ps_src:
+        ordered_aux.append(aligned_aux[idx])
+        idx += 1
+    if has_p_src_nd:
+        ordered_aux.append(aligned_aux[idx])
+        idx += 1
+    if has_p_src_1d_lazy:
+        ordered_aux.append(_broadcast_1d_lazy(p_src_obj))
+    if has_ps_tgt:
+        ordered_aux.append(aligned_aux[idx])
+        idx += 1
+    if has_p_tgt_nd:
+        ordered_aux.append(aligned_aux[idx])
+        idx += 1
+    if has_p_tgt_1d_lazy:
+        ordered_aux.append(_broadcast_1d_lazy(p_tgt_obj))
+
+    out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
+    return da.map_blocks(
+        _lazy_conservative_block,
+        primary,
+        *ordered_aux,
+        v_axis=v_axis,
+        nout=int(nout),
+        out_dtype=out_dtype,
+        kernel_name=kernel_name,
+        src_mode=src_mode,
+        ak_src=ak_src,
+        bk_src=bk_src,
+        p_src_1d=(p_src_obj if (src_mode == "pressures" and p_src_1d and not has_p_src_1d_lazy) else None),
+        has_ps_src=has_ps_src,
+        has_p_src_nd=has_p_src_nd,
+        has_p_src_1d_lazy=has_p_src_1d_lazy,
+        tgt_mode=tgt_mode,
+        ak_tgt=ak_tgt,
+        bk_tgt=bk_tgt,
+        p_tgt_1d=(p_tgt_obj if (tgt_mode == "pressures" and p_tgt_1d and not has_p_tgt_1d_lazy) else None),
+        has_ps_tgt=has_ps_tgt,
+        has_p_tgt_nd=has_p_tgt_nd,
+        has_p_tgt_1d_lazy=has_p_tgt_1d_lazy,
+        canonical_method=canonical_method,
+        out_of_bounds=out_of_bounds,
+        positive_definite=bool(positive_definite),
+        num_threads=active_num_threads(),
+        dtype=out_dtype,
+        chunks=out_chunks,
+        meta=np.empty((), dtype=out_dtype),
+    )
+
+
+__all__ = [
+    "TargetPressureSpec",
+    "has_lazy_input",
+    "map_lazy_apache_coupled",
+    "map_lazy_conservative_remap",
+    "map_lazy_geopotential_interp",
+    "map_lazy_model_level_identity",
+    "map_lazy_scalar_interp",
+    "map_lazy_wind_pair_interp",
+    "serialize_constants",
+]

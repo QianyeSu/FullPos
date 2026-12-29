@@ -530,7 +530,7 @@ def test_native_all_7_targets_streaming_vs_monolithic_parity(dtype: Any) -> None
             **lazy_kw,
         )
         for vname in ref.data_vars:
-            assert isinstance(got_lazy[vname].data, np.ndarray)
+            assert isinstance(got_lazy[vname].data, da_mod.Array)
             assert got_auto[vname].dtype == ref[vname].dtype
             np.testing.assert_allclose(got_auto[vname].values, ref[vname].values, rtol=rtol, atol=atol)
             np.testing.assert_allclose(got_budget[vname].values, ref[vname].values, rtol=rtol, atol=atol)

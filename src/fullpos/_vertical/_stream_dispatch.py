@@ -33,6 +33,13 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
+from ._lazy_blocks import (
+    TargetPressureSpec,
+    has_lazy_input,
+    map_lazy_geopotential_interp,
+    map_lazy_scalar_interp,
+    map_lazy_wind_pair_interp,
+)
 from ._level_order import hybrid_stream_direction
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
@@ -1270,9 +1277,32 @@ def dispatch_scalar_interp(
     bk0: float | None = None,
     operator_name: str = "vertical_interp",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
-) -> np.ndarray:
-    """Shared scalar vertical-interpolation dispatcher (monolithic or streaming)."""
+    lazy_spec: TargetPressureSpec | None = None,
+    lazy_aux: Sequence[tuple[Any, bool]] = (),
+    lazy_kernel_name: str | None = None,
+    lazy_constants: Any = None,
+) -> Any:
+    """Shared scalar vertical-interpolation dispatcher (monolithic, streaming, or lazy Dask)."""
     work_dtype = np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
+    if lazy_spec is not None and has_lazy_input(
+        obj, surface_pressure, *(item for item, _ in lazy_aux)
+    ):
+        k_name = lazy_kernel_name or (
+            "column_pressure_ppt" if mode == "ppt" else "column_pressure_ppq"
+        )
+        return map_lazy_scalar_interp(
+            obj,
+            v_axis=obj.dims.index(hybrid_dim),
+            surface_pressure=surface_pressure,
+            ak=ak,
+            bk=bk,
+            nout=nout,
+            work_dtype=work_dtype,
+            kernel_name=k_name,
+            spec=lazy_spec,
+            aux_items=lazy_aux,
+            constants=lazy_constants,
+        )
     plan = resolve_interp_streaming_plan(
         obj,
         vdim=hybrid_dim,
@@ -1344,13 +1374,32 @@ def dispatch_wind_pair_interp(
     bk0: float | None = None,
     operator_name: str = "vertical_interp_ppuv",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Shared wind-pair ``PPUV`` dispatcher (monolithic or streaming)."""
+    lazy_spec: TargetPressureSpec | None = None,
+    lazy_aux: Sequence[tuple[Any, bool]] = (),
+    lazy_kernel_name: str | None = None,
+) -> tuple[Any, Any]:
+    """Shared wind-pair ``PPUV`` dispatcher (monolithic, streaming, or lazy Dask)."""
     work_dtype = (
         np.dtype(np.float32)
         if (u.dtype == np.float32 and v.dtype == np.float32)
         else np.dtype(np.float64)
     )
+    if lazy_spec is not None and has_lazy_input(
+        u, v, surface_pressure, *(item for item, _ in lazy_aux)
+    ):
+        return map_lazy_wind_pair_interp(
+            u,
+            v,
+            v_axis=u.dims.index(hybrid_dim),
+            surface_pressure=surface_pressure,
+            ak=ak,
+            bk=bk,
+            nout=nout,
+            work_dtype=work_dtype,
+            kernel_name=lazy_kernel_name or "column_pressure_ppuv",
+            spec=lazy_spec,
+            aux_items=lazy_aux,
+        )
     plan = resolve_interp_streaming_plan(
         u,
         vdim=hybrid_dim,
@@ -1432,8 +1481,35 @@ def dispatch_geopotential_interp(
     operator_name: str = "diagnose_geopotential",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
     extrap_config: dict[str, Any] | None = None,
-) -> np.ndarray:
-    """Shared ``PPGEOP`` dispatcher (monolithic or ``StreamingVerticalInterpAccumulator``)."""
+    lazy_spec: TargetPressureSpec | None = None,
+    lazy_aux: Sequence[tuple[Any, bool]] = (),
+    lazy_kernel_name: str = "column_pressure_ppgeop",
+) -> Any:
+    """Shared ``PPGEOP`` dispatcher (monolithic, streaming, or lazy Dask)."""
+    if lazy_spec is not None and has_lazy_input(
+        temperature,
+        specific_humidity,
+        surface_pressure,
+        orography_geopotential,
+        *(item for item, _ in lazy_aux),
+    ):
+        return map_lazy_geopotential_interp(
+            temperature,
+            specific_humidity=specific_humidity,
+            surface_pressure=surface_pressure,
+            orography_geopotential=orography_geopotential,
+            v_axis=temperature.dims.index(hybrid_dim),
+            ak=ak,
+            bk=bk,
+            nout=nout,
+            height=height,
+            out_dtype=out_dtype,
+            kernel_name=lazy_kernel_name,
+            spec=lazy_spec,
+            aux_items=lazy_aux,
+            constants=constants,
+            extrap_config=extrap_config,
+        )
     from .constants import gravity_for_constants
 
     has_q = specific_humidity is not None
@@ -1563,6 +1639,9 @@ def apply_column_pressure_scalar(
     ]
     | None = None,
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    lazy_spec: TargetPressureSpec | None = None,
+    lazy_aux: Sequence[tuple[Any, bool]] = (),
+    lazy_kernel_name: str | None = None,
 ) -> xr.DataArray:
     """Shared driver for scalar vertical interpolation via native column-pressure or hybrid kernels."""
     eff_history_constants = history_constants if history_constants is not None else constants
@@ -1626,6 +1705,14 @@ def apply_column_pressure_scalar(
         bk0=bk0,
         operator_name=f"{operator_prefix or target_dim}_{mode}",
         leading_chunk_selections_fn=leading_chunk_selections_fn,
+        lazy_spec=lazy_spec,
+        lazy_aux=lazy_aux,
+        lazy_kernel_name=(
+            lazy_kernel_name
+            if lazy_kernel_name is not None
+            else (ppt_kernel_name if eff_temp else ppq_kernel_name)
+        ),
+        lazy_constants=constants if eff_temp else None,
     )
     return wrap_vertical_target_output(
         obj,
@@ -1671,6 +1758,9 @@ def apply_column_pressure_wind_pair(
     ]
     | None = None,
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    lazy_spec: TargetPressureSpec | None = None,
+    lazy_aux: Sequence[tuple[Any, bool]] = (),
+    lazy_kernel_name: str | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Shared driver for paired ``(u, v)`` wind interpolation via native ``PPUV`` kernels."""
     if u.dims != v.dims or u.shape != v.shape:
@@ -1731,6 +1821,9 @@ def apply_column_pressure_wind_pair(
         bk0=bk0,
         operator_name=operator_name or f"{target_dim}_ppuv",
         leading_chunk_selections_fn=leading_chunk_selections_fn,
+        lazy_spec=lazy_spec,
+        lazy_aux=lazy_aux,
+        lazy_kernel_name=lazy_kernel_name if lazy_kernel_name is not None else ppuv_kernel_name,
     )
     return (
         wrap_vertical_target_output(

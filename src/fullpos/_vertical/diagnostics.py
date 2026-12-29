@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +29,7 @@ from ._hybrid import (
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
+from ._lazy_blocks import TargetPressureSpec
 from ._level_order import hybrid_levels_reversed
 from ._stream_dispatch import (
     align_surface_pressure,
@@ -977,6 +978,8 @@ def diagnose_geopotential(
             constants=tc,
             operator_name="diagnose_geopotential",
             extrap_config=extrap_dict,
+            lazy_spec=TargetPressureSpec(kind="fixed", levels=normalized_levels),
+            lazy_kernel_name="pressure_ppgeop",
         )
 
     return _wrap_geopotential_output(
@@ -1726,6 +1729,8 @@ def _compute_derived_geopotential_column_target(
     constants: ThermodynamicConstantsLike = None,
     auto_stream: bool | None = None,
     extrap_config: PpExtrapConfigLike = None,
+    lazy_spec: TargetPressureSpec | None = None,
+    lazy_aux: Sequence[tuple[Any, bool]] = (),
 ) -> xr.DataArray:
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
     tc = coerce_constants(constants)
@@ -1768,6 +1773,9 @@ def _compute_derived_geopotential_column_target(
         constants=tc,
         operator_name="derived_ppgeop",
         extrap_config=extrap_dict,
+        lazy_spec=lazy_spec,
+        lazy_aux=lazy_aux,
+        lazy_kernel_name="column_pressure_ppgeop",
     )
 
     return _wrap_geopotential_output(
