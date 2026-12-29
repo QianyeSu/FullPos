@@ -237,6 +237,7 @@ _OBJECT_EXPORTS = {
     ),
     "diagnose_wind_gust": ("fullpos.vertical", "diagnose_wind_gust"),
     "doctor": ("fullpos.diagnostics", "doctor"),
+    "example_dataset": ("fullpos.data", "example_dataset"),
     "fe_interpolate": ("fullpos.interpolation", "fe_interpolate"),
     "fe_longest_diagonal": ("fullpos.interpolation", "fe_longest_diagonal"),
     "filter_spectral_coefficients": ("fullpos.filters", "filter_spectral_coefficients"),
@@ -409,12 +410,15 @@ _OBJECT_EXPORTS = {
     "vertical_interpolate": ("fullpos.vertical", "vertical_interpolate"),
     "vertical_velocity": ("fullpos.vertical", "vertical_velocity"),
     "voronoi_interpolate": ("fullpos.interpolation", "voronoi_interpolate"),
+    "wave_smooth": ("fullpos.data", "wave_smooth"),
 }
 
 _LAZY_SUBMODULES: frozenset[str] = frozenset(
     {
         "api",
         "area",
+        "cli",
+        "data",
         "diagnostics",
         "errors",
         "filters",
@@ -443,6 +447,8 @@ if TYPE_CHECKING:
     from . import (
         api as api,
         area as area,
+        cli as cli,
+        data as data,
         diagnostics as diagnostics,
         errors as errors,
         filters as filters,
@@ -496,6 +502,10 @@ if TYPE_CHECKING:
     from .area import (
         crop_area as crop_area,
         shift_longitude as shift_longitude,
+    )
+    from .data import (
+        example_dataset as example_dataset,
+        wave_smooth as wave_smooth,
     )
     from .diagnostics import (
         backend_info as backend_info,
