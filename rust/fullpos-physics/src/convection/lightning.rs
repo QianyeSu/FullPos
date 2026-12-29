@@ -417,7 +417,17 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             })
             .collect();
         let done_count = cols.iter().filter(|c| c.done != 0).count();
-        let p_sfc_init: Vec<f64> = p_sfc.iter().map(|v| v.to_f64()).collect();
+        let p_sfc_init: Vec<f64> = p_sfc
+            .iter()
+            .map(|v| {
+                let p = v.to_f64();
+                if p.is_finite() && p > 0.0 {
+                    p
+                } else {
+                    f64::NAN
+                }
+            })
+            .collect();
         let geoh_sfc_init: Vec<f64> = geoh_sfc.iter().map(|v| v.to_f64()).collect();
 
         Ok(Self {
@@ -746,6 +756,7 @@ fn feed_lightning_mode<
                     || !ps_bot.is_finite()
                     || !qpf_k.is_finite()
                     || pk <= 0.0
+                    || ph_top < 0.0
                     || tk <= 0.0
                 {
                     c.flags |= FLAG_POISONED;

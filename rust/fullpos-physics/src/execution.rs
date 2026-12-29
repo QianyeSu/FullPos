@@ -271,7 +271,7 @@ pub(crate) fn validate_bottom_up_chunk_field<T: FullposFloat>(
                 let cur = v.to_f64();
                 if is_ordered_sample(order, cur) {
                     let lower = prev[lj];
-                    if lower.is_finite() && violates_top_down(order, lower, cur) {
+                    if is_ordered_sample(order, lower) && violates_top_down(order, lower, cur) {
                         return Err(top_down_order_err(
                             caller,
                             k_start + lk,
