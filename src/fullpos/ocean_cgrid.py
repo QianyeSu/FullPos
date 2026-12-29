@@ -40,6 +40,7 @@ from ._grid_utils import (
     _restore_horizontal_order,
     is_grid_mapping_coord,
 )
+from ._mask_validation import coerce_bool_mask
 from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
 from ._xarray_compat import (
     import_xarray,
@@ -134,7 +135,7 @@ def _coerce_2d_f64(val: Any, name: str, expected_shape: tuple[int, int]) -> np.n
 
 def _coerce_2d_bool(val: Any, name: str, expected_shape: tuple[int, int]) -> np.ndarray:
     raw = val.values if is_dataarray(val) else val
-    arr = np.ascontiguousarray(np.asarray(raw, dtype=bool))
+    arr = coerce_bool_mask(raw, name=name)
     if arr.shape != expected_shape:
         raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
     return arr
@@ -147,7 +148,7 @@ def _ro_f64(arr: np.ndarray) -> np.ndarray:
 
 
 def _ro_bool(arr: np.ndarray) -> np.ndarray:
-    out = np.ascontiguousarray(arr, dtype=bool)
+    out = coerce_bool_mask(arr, name="mask")
     out.setflags(write=False)
     return out
 

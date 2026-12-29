@@ -6,11 +6,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._units import convert_to_si
 from .._xarray_compat import is_dataarray, is_dataset
 
 if TYPE_CHECKING:
     import xarray as xr
 from ._hybrid import _find_prognostic_var
+from ._lazy_blocks import TargetPressureSpec, serialize_constants
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
@@ -164,6 +166,20 @@ def interpolate_to_potential_temperature(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                lazy_spec=TargetPressureSpec(
+                    kind="potential_temperature",
+                    levels=request.levels,
+                    constants_dict=serialize_constants(tc),
+                    has_aux_q=(request.specific_humidity is not None),
+                ),
+                lazy_aux=(
+                    (request.temperature, True),
+                    *(
+                        ((request.specific_humidity, True),)
+                        if request.specific_humidity is not None
+                        else ()
+                    ),
+                ),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -330,6 +346,7 @@ def _resolve_temperature(
             "temperature must have the same dimensions and shape as the interpolated fields"
         )
     _validate_same_coords(reference, temperature)
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
     return temperature
 
 
@@ -359,6 +376,9 @@ def _resolve_specific_humidity(
             "specific_humidity must have the same dimensions and shape as the interpolated fields"
         )
     _validate_same_coords(reference, specific_humidity)
+    specific_humidity, _ = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
     return specific_humidity
 
 
@@ -414,6 +434,20 @@ def _interpolate_data_array(
         extra_attrs=_theta_extra_attrs(request.specific_humidity is not None),
         history_line=_theta_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_spec=TargetPressureSpec(
+            kind="potential_temperature",
+            levels=request.levels,
+            constants_dict=serialize_constants(eff_history),
+            has_aux_q=(request.specific_humidity is not None),
+        ),
+        lazy_aux=(
+            (request.temperature, True),
+            *(
+                ((request.specific_humidity, True),)
+                if request.specific_humidity is not None
+                else ()
+            ),
+        ),
     )
 
 
@@ -450,6 +484,20 @@ def _interpolate_wind_pair(
         extra_attrs=_theta_extra_attrs(request.specific_humidity is not None),
         history_line=_theta_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_spec=TargetPressureSpec(
+            kind="potential_temperature",
+            levels=request.levels,
+            constants_dict=serialize_constants(constants),
+            has_aux_q=(request.specific_humidity is not None),
+        ),
+        lazy_aux=(
+            (request.temperature, True),
+            *(
+                ((request.specific_humidity, True),)
+                if request.specific_humidity is not None
+                else ()
+            ),
+        ),
     )
 
 

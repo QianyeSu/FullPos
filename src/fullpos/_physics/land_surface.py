@@ -19,6 +19,7 @@ import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
 from .._types import ArrayLike, ChunkMapping, NumpyArray
+from .._units import convert_to_si
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -311,6 +312,41 @@ def diagnose_surface_kinematic_fluxes(
         budget=resolved_budget,
         output_names=_VSFLX_FIELDS,
         n_outputs=len(_VSFLX_FIELDS),
+        input_units=(
+            "wind_speed",
+            "wind_speed",
+            "temperature",
+            "specific_humidity",
+            "pressure",
+            "specific_energy",
+            "specific_energy",
+            "specific_humidity",
+            None,
+            None,
+            None,
+            "dimensionless",
+            "dimensionless",
+            "wind_speed",
+            "wind_speed",
+        ),
+        input_names=(
+            "u",
+            "v",
+            "t",
+            "q",
+            "ps",
+            "cptgz_lev",
+            "cpts",
+            "qs",
+            "cfm",
+            "cfh",
+            "cfq",
+            "cair",
+            "csat",
+            "u_curr",
+            "v_curr",
+        ),
+        output_units=tuple(_FIELD_ATTRS[n]["units"] for n in _VSFLX_FIELDS),
     )
     return _wrap_multi_outputs(
         outputs,
@@ -438,6 +474,15 @@ def diagnose_skin_conductivity(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=resolved_budget,
+        input_units={
+            "tskm1m": "temperature",
+            "tsrf": "temperature",
+            "rsn_top": "density",
+            "rvlamskl": "heat_conductivity",
+            "rvlamsksl": "heat_conductivity",
+            "rvlamskh": "heat_conductivity",
+            "rvlamsksh": "heat_conductivity",
+        },
     )
     return res["lamsk"]
 
@@ -565,6 +610,19 @@ def diagnose_surface_energy_balance(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=resolved_budget,
+        input_units={
+            "sskm1m": "specific_energy",
+            "tskm1m": "temperature",
+            "qskm1m": "specific_humidity",
+            "ssrfl": "energy_flux",
+            "frti": "dimensionless",
+            "tsrf": "temperature",
+            "lamsk": "heat_conductivity",
+            "slrfl": "energy_flux",
+            "tskrad": "temperature",
+            "emis": "dimensionless",
+            "hlice": "height",
+        },
     )
 
 
@@ -626,6 +684,8 @@ def diagnose_surface_canopy_resistance(
     vdim = _resolve_axis_dim(
         wsa_m1m, soil_dim, candidates=_SOIL_DIM_CANDIDATES, axis=axis, dim_kwarg_name="soil_dim"
     )
+    if soil_depths is not None:
+        soil_depths, _ = convert_to_si(soil_depths, "height", name="soil_depths")
     soil_d_arr = (
         None
         if soil_depths is None
@@ -731,6 +791,25 @@ def diagnose_surface_canopy_resistance(
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=resolved_budget,
+        input_units={
+            "tsa_m1m": "temperature",
+            "t_lev": "temperature",
+            "q_lev": "specific_humidity",
+            "p_surf": "pressure",
+            "tsk_m1m": "temperature",
+            "srfd": "energy_flux",
+            "raq": "resistance",
+            "plail": "dimensionless",
+            "plaih": "dimensionless",
+            "frti_7": "dimensionless",
+            "frti_8": "dimensionless",
+            "frti_9": "dimensionless",
+            "wetb_in": "resistance",
+            "wetl_in": "resistance",
+            "wetlu_in": "resistance",
+            "weth_in": "resistance",
+            "weths_in": "resistance",
+        },
     )
 
 
@@ -801,6 +880,37 @@ def diagnose_surface_evap_partition(
         budget=resolved_budget,
         output_names=_VEVAP_FIELDS,
         n_outputs=len(_VEVAP_FIELDS),
+        input_units=(
+            None,
+            "temperature",
+            "specific_humidity",
+            "pressure",
+            "temperature",
+            "temperature",
+            "specific_humidity",
+            None,
+            "resistance",
+            "resistance",
+            "resistance",
+            "resistance",
+            "resistance",
+        ),
+        input_names=(
+            "wlmx",
+            "t_lev",
+            "q_lev",
+            "p_surf",
+            "tsk_m1m",
+            "tsa_m1m",
+            "qs",
+            "cfq",
+            "wetb",
+            "wetl",
+            "wetlu",
+            "weth",
+            "weths",
+        ),
+        output_units=tuple(_FIELD_ATTRS[n]["units"] for n in _VEVAP_FIELDS),
     )
     return _wrap_multi_outputs(
         outputs,
@@ -861,6 +971,9 @@ def diagnose_urban_canyon_albedo(
         budget=resolved_budget,
         extra_attrs=_FIELD_ATTRS["canalb"] if keep_attrs else None,
         output_names=("canalb",),
+        input_units=("dimensionless", "dimensionless", "dimensionless", "dimensionless"),
+        input_names=("mu0", "wall_albedo", "road_albedo", "canyon_hwr"),
+        output_units=("1",),
     )
     return out
 
@@ -915,4 +1028,7 @@ def diagnose_surface_gust(
         budget=resolved_budget,
         extra_attrs=_FIELD_ATTRS["gust"] if keep_attrs else None,
         output_names=("gust",),
+        input_units=("height", None, "wind_speed", "wind_speed", "wind_speed"),
+        input_names=("z0m", "buom", "ustar", "u10m", "v10m"),
+        output_units=("m s-1",),
     )

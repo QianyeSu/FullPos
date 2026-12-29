@@ -9,6 +9,7 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..grids import GaussianGrid, _gaussian_latitudes_ecmwf_ro, parse_grid
 from ..native import get_native_module
 from ._hybrid import _find_hybrid_dim
+from ._lazy_blocks import TargetPressureSpec
 from ._level_order import hybrid_levels_reversed
 from ._stream_dispatch import (
     TargetPressureCache,
@@ -152,6 +153,14 @@ def interpolate_to_potential_vorticity(
                 var_name=name,
                 constants=tc,
                 keep_attrs=keep_attrs,
+                lazy_spec=TargetPressureSpec(
+                    kind="potential_vorticity",
+                    levels=request.levels,
+                ),
+                lazy_aux=(
+                    (request.potential_vorticity, True),
+                    (request.coriolis, False),
+                ),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -634,6 +643,14 @@ def _interpolate_wind_pair(
         operator_name="pv_ppuv",
         extra_attrs=_PV_EXTRA_ATTRS,
         history_line=_pv_history_line(request.levels),
+        lazy_spec=TargetPressureSpec(
+            kind="potential_vorticity",
+            levels=request.levels,
+        ),
+        lazy_aux=(
+            (request.potential_vorticity, True),
+            (request.coriolis, False),
+        ),
     )
 
 
@@ -675,6 +692,14 @@ def _apply_native_scalar_kernel(
         extra_attrs=_PV_EXTRA_ATTRS,
         history_line=_pv_history_line(request.levels),
         kernel=kernel,
+        lazy_spec=TargetPressureSpec(
+            kind="potential_vorticity",
+            levels=request.levels,
+        ),
+        lazy_aux=(
+            (request.potential_vorticity, True),
+            (request.coriolis, False),
+        ),
     )
 
 

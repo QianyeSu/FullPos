@@ -9,7 +9,7 @@ regridding, sparse CSR weight export/import (``.fpw``, ESMF, SCRIP), and lazy
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import copy
 import math
 import os
@@ -31,6 +31,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -44,6 +45,12 @@ from .._xarray_compat import (
     is_dask_xarray as _is_dask_xarray,
     is_dataset,
     is_xarray,
+)
+from ..errors import (
+    FullposArgumentError,
+    FullposDimensionError,
+    FullposGridError,
+    FullposTypeError,
 )
 from ..grids import (
     CubedSphereGrid,
@@ -176,18 +183,22 @@ def _prepare_lazy_mask_arg(
     if not leading_shape:
         if not is_da_mask and m_shape == input_shape:
             m_static = m_obj if is_identity_perm else m_obj.transpose(perm)
-            m_np = np.asarray(m_static.compute() if _is_dask_array(m_static) else m_static, dtype=bool)
-            return np.ascontiguousarray(m_np), None
+            m_np = coerce_bool_mask(
+                m_static.compute() if _is_dask_array(m_static) else m_static,
+                name="src_mask",
+            )
+            return m_np, None
         if m_shape == expected_shape or m_shape == (n_src,):
-            m_np = np.asarray(m_obj.compute() if is_dask_m else m_obj, dtype=bool)
-            return np.ascontiguousarray(m_np), None
-        raise ValueError(
-            f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}"
+            m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
+            return m_np, None
+        raise FullposDimensionError(
+            f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}",
+            hint=f"Reshape src_mask to {expected_shape} or ({n_src},).",
         )
 
     if m_shape == expected_shape or m_shape == (n_src,):
-        m_np = np.asarray(m_obj.compute() if is_dask_m else m_obj, dtype=bool)
-        return np.ascontiguousarray(m_np), None
+        m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
+        return m_np, None
 
     nfields = int(math.prod(leading_shape))
     full_expected = leading_shape + expected_shape
@@ -201,19 +212,20 @@ def _prepare_lazy_mask_arg(
     elif m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src):
         m_moved = m_obj.reshape(full_expected)
     else:
-        raise ValueError(
+        raise FullposDimensionError(
             f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape} "
-            f"or full batch shape {full_expected}"
+            f"or full batch shape {full_expected}",
+            hint=f"Pass a static spatial mask of shape {expected_shape} or a per-field mask of shape {full_expected}.",
         )
 
     import dask.array as da
 
     target_chunks = leading_chunks + tuple((int(dim),) for dim in expected_shape)
     if _is_dask_array(m_moved):
-        m_da = m_moved.astype(bool).rechunk(target_chunks)
+        m_da = coerce_lazy_bool_mask(m_moved, name="src_mask").rechunk(target_chunks)
     else:
         m_da = da.from_array(
-            np.ascontiguousarray(np.asarray(m_moved, dtype=bool)),
+            coerce_bool_mask(m_moved, name="src_mask"),
             chunks=target_chunks,
         )
     return None, m_da
@@ -339,7 +351,10 @@ class Regridder:
         if "monotonic" in kwargs:
             mono_flag = bool(kwargs.pop("monotonic"))
             if "shape_preserving" in kwargs and bool(kwargs["shape_preserving"]) != mono_flag:
-                raise ValueError("conflicting monotonic and shape_preserving arguments")
+                raise FullposArgumentError(
+                    "conflicting monotonic and shape_preserving arguments",
+                    hint="Pass only one of monotonic=... or shape_preserving=..., or set both to the same boolean.",
+                )
             kwargs["shape_preserving"] = mono_flag
         if self.method == "conservative" and kwargs.get("order") is not None:
             if int(kwargs["order"]) == 2:
@@ -351,12 +366,14 @@ class Regridder:
             and self.method not in {"linear", "bilinear", "nearest", "conservative", "conservative_2nd"}
             and not is_unstructured_method(self.method)
         ):
-            raise ValueError(
+            raise FullposArgumentError(
                 f"irregular_ll source_grid does not support method={method!r}; "
                 "use 'linear'/'bilinear', 'nearest', 'conservative', 'conservative_2nd', "
                 "'knn', 'nearest_lsm', 'voronoi', 'fe', or 'restructure'"
             )
         self._fpw: LoadedFpwWeights | None = None
+        self._fpw_max_metadata_bytes: int | None = None
+        self._fpw_max_grid_metadata_bytes: int | None = None
         self._weight_metadata: dict[str, Any] = {}
         self._vec_coord_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self._vec_rot_cache: dict[
@@ -378,16 +395,18 @@ class Regridder:
         if is_spectral:
             if self.method_kwargs:
                 bad = ", ".join(sorted(self.method_kwargs))
-                raise TypeError(
-                    f"Regridder() got unexpected keyword argument(s) for spectral method: {bad}"
+                raise FullposTypeError(
+                    f"Regridder() got unexpected keyword argument(s) for spectral method: {bad}",
+                    hint="Remove horizontal-only keyword arguments or choose a horizontal method such as method='bilinear' or 'conservative'.",
                 )
             if nonlinear is not None:
-                raise ValueError(
+                raise FullposArgumentError(
                     "nonlinear missing-value policies are only supported for weighted horizontal "
-                    "methods, not spectral regridding"
+                    "methods, not spectral regridding",
+                    hint="Use method='bilinear', 'conservative', or 'masked' when specifying nonlinear=...",
                 )
             if str(missing_policy).lower() not in {"error", "ignore"}:
-                raise ValueError(
+                raise FullposArgumentError(
                     "spectral missing_policy must be 'error' or 'ignore'; use a weighted "
                     "horizontal method ('conservative', 'bilinear', 'voronoi', 'knn', 'fe') "
                     "for MIR NonLinear policies"
@@ -398,8 +417,9 @@ class Regridder:
             if nonlinear is not None or (
                 missing_policy is not None and str(missing_policy).lower() != "error"
             ):
-                raise ValueError(
-                    "nonlinear/missing_policy is not supported for method='restructure'"
+                raise FullposArgumentError(
+                    "nonlinear/missing_policy is not supported for method='restructure'",
+                    hint="Omit nonlinear/missing_policy or switch to a weighted horizontal method.",
                 )
             self.nonlinear = None
             self.missing_policy = "error"
@@ -487,15 +507,25 @@ class Regridder:
         missing_policy: str | None = None,
         nonlinear: str | None = None,
         chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
+        max_metadata_bytes: int | None = None,
+        max_grid_metadata_bytes: int | None = None,
     ) -> Regridder:
         """Load a precomputed CSR or 12-point monotonic stencil :class:`Regridder` from ``.fpw``.
 
         By default opens ``path`` via zero-copy read-only ``mmap`` and verifies SHA-256
         header, metadata, geometry, and payload checksums. Pickled ``mmap``-backed
         instances serialize only ``_fpw_path`` and re-open with ``verify_checksum=False``
-        in workers.
+        in workers. Pass ``max_metadata_bytes`` and/or ``max_grid_metadata_bytes`` to
+        override the independent zlib decompression caps for metadata and embedded grid
+        coordinate arrays.
         """
-        loaded = read_fpw(path, mmap_mode=mmap, verify_checksum=verify_checksum)
+        loaded = read_fpw(
+            path,
+            mmap_mode=mmap,
+            verify_checksum=verify_checksum,
+            max_metadata_bytes=max_metadata_bytes,
+            max_grid_metadata_bytes=max_grid_metadata_bytes,
+        )
         obj = cls.__new__(cls)
         obj.source_grid = loaded.source_grid
         obj.target_grid = loaded.target_grid
@@ -508,6 +538,8 @@ class Regridder:
         obj.missing_value = None
         obj.method_kwargs = dict(loaded.method_kwargs)
         obj._fpw = loaded
+        obj._fpw_max_metadata_bytes = max_metadata_bytes
+        obj._fpw_max_grid_metadata_bytes = max_grid_metadata_bytes
         obj._weight_metadata = dict(loaded.weight_metadata)
         obj._vec_coord_cache = None
         obj._vec_rot_cache = {}
@@ -612,7 +644,7 @@ class Regridder:
     def __getstate__(self) -> dict[str, Any]:
         fpw = self._fpw
         if fpw is not None and fpw.mmap_enabled and fpw.path.is_file():
-            return {
+            state_out: dict[str, Any] = {
                 "_fpw_path": str(fpw.path),
                 "_fpw_mmap": fpw.mmap_enabled,
                 "chunk_size": self.chunk_size,
@@ -620,6 +652,13 @@ class Regridder:
                 "nonlinear": self.nonlinear,
                 "missing_value": self.missing_value,
             }
+            max_meta = getattr(self, "_fpw_max_metadata_bytes", None)
+            if max_meta is not None:
+                state_out["_fpw_max_metadata_bytes"] = max_meta
+            max_grid_meta = getattr(self, "_fpw_max_grid_metadata_bytes", None)
+            if max_grid_meta is not None:
+                state_out["_fpw_max_grid_metadata_bytes"] = max_grid_meta
+            return state_out
         state = self.__dict__.copy()
         state.pop("_vec_coord_cache", None)
         state.pop("_vec_rot_cache", None)
@@ -636,6 +675,8 @@ class Regridder:
                 missing_policy=state.get("missing_policy"),
                 nonlinear=state.get("nonlinear"),
                 chunk_size=state.get("chunk_size", DEFAULT_CHUNK_SIZE),
+                max_metadata_bytes=state.get("_fpw_max_metadata_bytes"),
+                max_grid_metadata_bytes=state.get("_fpw_max_grid_metadata_bytes"),
             )
             self.__dict__.update(reopened.__dict__)
             # Prevent the temporary `reopened` wrapper from closing our newly acquired mmap on GC.
@@ -674,8 +715,14 @@ class Regridder:
         cached = self._get_geom_cache().get_target_coords(self.target_grid)
         out: dict[str, Any] = {}
         for key, val in cached.items():
-            if isinstance(val, tuple) and len(val) == 2 and isinstance(val[1], np.ndarray):
-                out[key] = (val[0], val[1].copy())
+            if isinstance(val, tuple):
+                if len(val) == 3 and isinstance(val[1], np.ndarray):
+                    attrs = dict(val[2]) if isinstance(val[2], Mapping) else val[2]
+                    out[key] = (val[0], val[1].copy(), attrs)
+                elif len(val) == 2 and isinstance(val[1], np.ndarray):
+                    out[key] = (val[0], val[1].copy())
+                else:
+                    out[key] = val
             elif isinstance(val, np.ndarray):
                 out[key] = val.copy()
             else:
@@ -3742,6 +3789,8 @@ def load_weights(
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    max_metadata_bytes: int | None = None,
+    max_grid_metadata_bytes: int | None = None,
 ) -> Regridder:
     """Load a :class:`Regridder` from a binary ``.fpw`` file (read-only ``mmap`` by default); see :meth:`Regridder.from_weights`."""
     return Regridder.from_weights(
@@ -3751,6 +3800,8 @@ def load_weights(
         missing_policy=missing_policy,
         nonlinear=nonlinear,
         chunk_size=chunk_size,
+        max_metadata_bytes=max_metadata_bytes,
+        max_grid_metadata_bytes=max_grid_metadata_bytes,
     )
 
 
@@ -3768,7 +3819,10 @@ def _normalize_method(
     if normalized == "spectral":
         if source_grid is not None and target_grid is not None:
             if not (isinstance(source_grid, GaussianGrid) and isinstance(target_grid, GaussianGrid)):
-                raise ValueError("method='spectral' only supports Gaussian O*/F*/N* grid pairs")
+                raise FullposGridError(
+                    "method='spectral' only supports Gaussian O*/F*/N* grid pairs",
+                    hint="Use method='bilinear' or 'conservative' for non-Gaussian grids.",
+                )
         return "linear", False
     implied_mono = normalized in {
         "fpint12_monotonic",
@@ -4215,8 +4269,9 @@ def _extract_regular_or_halo_csr(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
     eff_method = "bilinear" if method == "linear" else method
     if eff_method not in {"bilinear", "quadratic12", "nearest", "average"}:
-        raise ValueError(
-            f"method={method!r} does not have a static CSR matrix representation"
+        raise FullposArgumentError(
+            f"method={method!r} does not have a static CSR matrix representation",
+            hint="Use 'bilinear', 'quadratic12', 'nearest', 'average', or 'conservative' for weight extraction.",
         )
 
     flip_lat = False
@@ -4245,7 +4300,7 @@ def _extract_regular_or_halo_csr(
         s_lats_rad = np.deg2rad(norm_lats_deg)
         nloen = np.full(orig_nlat, eff_nlon, dtype=np.int32)
     else:  # pragma: no cover - defensive
-        raise TypeError(f"unsupported source grid type {type(src).__name__}")
+        raise FullposTypeError(f"unsupported source grid type {type(src).__name__}")
 
     t_lats_rad, t_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(
         tgt,

@@ -21,7 +21,8 @@ from .._resource_budget import (
     resource_budget,
     scoped_threads,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._units import convert_to_si
+from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray, lazy_chunks
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
@@ -154,6 +155,8 @@ def _prepare_pressure(
 ) -> np.ndarray:
     if is_dataarray(p):
         p = pressure_to_pa_obj(p, dim_name=str(p.dims[0]) if p.ndim == 1 else None)
+    else:
+        p, _ = convert_to_si(p, "pressure", name=name)
     arr = np.asarray(p)
     p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     other_shape = outer_shape + inner_shape
@@ -705,7 +708,7 @@ def _budget_ctx(max_mem: int | float | str | None = None):
 
 def _is_lazy_da(da: Any) -> bool:
     """Return ``True`` when an xarray object is backed by lazy chunks or deferred storage."""
-    da_chunks = getattr(da, "chunks", None)
+    da_chunks = lazy_chunks(da)
     var_obj = getattr(da, "variable", None)
     return bool(
         da_chunks is not None
@@ -717,7 +720,7 @@ def _has_lazy_vertical_chunks(da: Any, vdim: str) -> bool:
     """Return ``True`` when ``da`` is lazy and split across multiple chunks along ``vdim``."""
     if not _is_lazy_da(da):
         return False
-    da_chunks = getattr(da, "chunks", None)
+    da_chunks = lazy_chunks(da)
     if da_chunks is None:
         return True
     if vdim not in da.dims:
@@ -732,7 +735,7 @@ def _lazy_lead_chunks(
     exclude_dims: tuple[str, ...] = (),
 ) -> dict[str, int] | None:
     """Extract non-vertical Dask chunk sizes when a lazy DataArray is split along leading dims."""
-    da_chunks = getattr(da, "chunks", None)
+    da_chunks = lazy_chunks(da)
     if da_chunks is None:
         return None
     excl = set(exclude_dims)
@@ -1047,7 +1050,7 @@ def _resolve_vertical_streaming_plan(
     name: str = "column_integral",
 ) -> tuple[bool, int | None, dict[str, int] | None, int | None]:
     """Decide whether to stream ``da`` level-by-level via a vertical accumulator."""
-    da_chunks = getattr(da, "chunks", None)
+    da_chunks = lazy_chunks(da)
     is_lazy = _is_lazy_da(da)
 
     if isinstance(chunks, Mapping):
@@ -2112,7 +2115,8 @@ def _can_v_stream_multi(
     if hybrid_coefficients is not None or half_pressures is not None:
         return True
     if pressure is not None:
-        return np.asarray(pressure).ndim == 1
+        ndim = getattr(pressure, "ndim", None)
+        return (ndim == 1) if isinstance(ndim, int) else (np.asarray(pressure).ndim == 1)
     return True
 
 
@@ -2198,6 +2202,7 @@ def diagnose_tcwv(
         else:
             assert is_dataarray(specific_humidity)
             q_da = specific_humidity
+        q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
 
         vdim = _detect_vertical_dim(q_da, vertical_dim)
         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
@@ -2244,6 +2249,9 @@ def diagnose_tcwv(
                 constants=tc,
             )
 
+    specific_humidity, _ = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
     arr = np.asarray(specific_humidity)
     norm_axis = _validate_nd_axis(arr, axis)
     work_dtype = _resolve_work_dtype(arr)
@@ -2404,6 +2412,9 @@ def diagnose_ivt(
         vdim = _detect_vertical_dim(q_da, vertical_dim)
         u_da = _align_matching_da(u, q_da, vdim, "u", xr_mod)
         v_da = _align_matching_da(v, q_da, vdim, "v", xr_mod)
+        q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
+        u_da, _ = convert_to_si(u_da, "wind_speed", name="u")
+        v_da, _ = convert_to_si(v_da, "wind_speed", name="v")
 
         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             q_da,
@@ -2572,6 +2583,11 @@ def diagnose_ivt(
 
     if u is None or v is None:
         raise ValueError("u and v are required for diagnose_ivt")
+    specific_humidity, _ = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
+    u, _ = convert_to_si(u, "wind_speed", name="u")
+    v, _ = convert_to_si(v, "wind_speed", name="v")
     q_arr = np.asarray(specific_humidity)
     u_arr = np.asarray(u)
     v_arr = np.asarray(v)
@@ -2809,6 +2825,15 @@ def diagnose_column_energy(
         )
         u_da = None if u is None else _align_matching_da(u, t_da, vdim, "u", xr_mod)
         v_da = None if v is None else _align_matching_da(v, t_da, vdim, "v", xr_mod)
+        t_da, _ = convert_to_si(t_da, "temperature", name="temperature")
+        if q_da is not None:
+            q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
+        if phi_da is not None:
+            phi_da, _ = convert_to_si(phi_da, "geopotential", name="geopotential")
+        if u_da is not None:
+            u_da, _ = convert_to_si(u_da, "wind_speed", name="u")
+        if v_da is not None:
+            v_da, _ = convert_to_si(v_da, "wind_speed", name="v")
 
         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim = _resolve_da_coord_mode(
             t_da,
@@ -2823,6 +2848,8 @@ def diagnose_column_energy(
         orog_da = _normalize_da_surface_field(
             orography_geopotential, t_da, vdim, "orography_geopotential", xr_mod
         )
+        if orog_da is not None:
+            orog_da, _ = convert_to_si(orog_da, "geopotential", name="orography_geopotential")
         pt_da = _normalize_da_surface_field(p_top, t_da, vdim, "p_top", xr_mod)
         pb_da = _normalize_da_surface_field(p_bottom, t_da, vdim, "p_bottom", xr_mod)
 
@@ -3005,6 +3032,22 @@ def diagnose_column_energy(
         )
 
     u, v = _validate_ke_inputs(u, v, include_ke)
+
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    if specific_humidity is not None:
+        specific_humidity, _ = convert_to_si(
+            specific_humidity, "specific_humidity", name="specific_humidity"
+        )
+    if geopotential is not None:
+        geopotential, _ = convert_to_si(geopotential, "geopotential", name="geopotential")
+    if u is not None:
+        u, _ = convert_to_si(u, "wind_speed", name="u")
+    if v is not None:
+        v, _ = convert_to_si(v, "wind_speed", name="v")
+    if orography_geopotential is not None:
+        orography_geopotential, _ = convert_to_si(
+            orography_geopotential, "geopotential", name="orography_geopotential"
+        )
 
     t_arr = np.asarray(temperature)
     q_arr = None if specific_humidity is None else np.asarray(specific_humidity)

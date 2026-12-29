@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import ResourceBudget, resource_budget
+from .._units import convert_to_si, merge_pint_context
 from .._vertical._stream_dispatch import detect_vertical_dim, slice_aligned
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
@@ -428,6 +429,13 @@ def diagnose_cloud_cover(
             "decorr_lat_mode is 'linear_lat' or 'cosine_sq_lat'"
         )
 
+    p_half, _pc_ph = convert_to_si(p_half, "pressure", name="p_half")
+    cc, _pc_cc = convert_to_si(cc, "dimensionless", name="cc")
+    p_mid, _pc_pm = convert_to_si(p_mid, "pressure", name="p_mid")
+    t, _pc_t = convert_to_si(t, "temperature", name="t")
+    lat_rad, _pc_lat = convert_to_si(lat_rad, "angle", name="lat_rad")
+    pint_ctx = merge_pint_context(_pc_ph, _pc_cc, _pc_pm, _pc_t, _pc_lat)
+
     cc, is_da, cc_shape = _coerce_eager_primary_shape(cc)
     if not cc_shape:
         raise ValueError("diagnose_cloud_cover requires at least 1D cc input")
@@ -571,6 +579,8 @@ def diagnose_cloud_cover(
         budget=budget,
         extra_arrays=[a for a in (aligned_ph, aligned_pm, aligned_t) if a is not None],
         drop_vertical_dim=True,
+        pint_context=pint_ctx,
+        output_units={k: _CLOUD_FOG_ATTRS[k]["units"] for k in _CLOUD_COVER_FIELDS},
     )
     return _apply_cf_attrs(res, keep_attrs=keep_attrs)
 
@@ -598,6 +608,16 @@ def diagnose_cloud_base_and_levels(
     """Diagnose CY49R1 ``DIAG_CLOUDS`` cloud base, ceiling, freezing, and 0/1 C wet-bulb heights."""
     if is_dataset(p):
         raise TypeError("diagnose_cloud_base_and_levels expects an array or xarray.DataArray, not Dataset")
+
+    p, _pc_p = convert_to_si(p, "pressure", name="p")
+    t, _pc_t = convert_to_si(t, "temperature", name="t")
+    q, _pc_q = convert_to_si(q, "specific_humidity", name="q")
+    ql, _pc_ql = convert_to_si(ql, "mixing_ratio", name="ql")
+    qi, _pc_qi = convert_to_si(qi, "mixing_ratio", name="qi")
+    cc, _pc_cc = convert_to_si(cc, "dimensionless", name="cc")
+    geom, _pc_g = convert_to_si(geom, "geopotential", name="geom")
+    cbase_conv_m, _pc_cb = convert_to_si(cbase_conv_m, "height", name="cbase_conv_m")
+    pint_ctx = merge_pint_context(_pc_p, _pc_t, _pc_q, _pc_ql, _pc_qi, _pc_cc, _pc_g, _pc_cb)
 
     p, is_da, p_shape = _coerce_eager_primary_shape(p)
     extra_3d_specs = [("t", t), ("q", q), ("ql", ql), ("qi", qi), ("cc", cc), ("geom", geom)]
@@ -674,6 +694,8 @@ def diagnose_cloud_base_and_levels(
         budget=budget,
         extra_arrays=aligned_3d,
         drop_vertical_dim=True,
+        pint_context=pint_ctx,
+        output_units={k: _CLOUD_FOG_ATTRS[k]["units"] for k in _CLOUD_BASE_FIELDS},
     )
     return _apply_cf_attrs(res, keep_attrs=keep_attrs)
 
@@ -717,6 +739,16 @@ def diagnose_precip_type(
         output_names=_PRECIP_TYPE_FIELDS,
         n_outputs=2,
         output_dtypes=(np.dtype(np.uint8), None),
+        input_units=(
+            "moisture_flux",
+            "moisture_flux",
+            "moisture_flux",
+            "moisture_flux",
+            "dimensionless",
+            "temperature",
+        ),
+        input_names=("fplcl", "fplcn", "fplsl", "fplsn", "rainfrac_toprfz", "t2m"),
+        output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _PRECIP_TYPE_FIELDS),
     )
     return _apply_cf_attrs(dict(zip(_PRECIP_TYPE_FIELDS, outputs)), keep_attrs=keep_attrs)
 
@@ -772,6 +804,17 @@ def diagnose_visibility(
         output_names=_VISIBILITY_FIELDS,
         n_outputs=len(_VISIBILITY_FIELDS),
         output_dtypes=(None, None, None, None, None, np.dtype(np.uint8)),
+        input_units=(
+            "pressure",
+            "temperature",
+            "mixing_ratio",
+            "mixing_ratio",
+            "mixing_ratio",
+            "mixing_ratio",
+            None,
+        ),
+        input_names=("p", "t", "ql", "qi", "qr", "qs", "aer_ext"),
+        output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _VISIBILITY_FIELDS),
     )
     return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
 
@@ -828,6 +871,18 @@ def diagnose_visibility_with_aerosol_model(
         output_names=_VISIBILITY_FIELDS,
         n_outputs=len(_VISIBILITY_FIELDS),
         output_dtypes=(None, None, None, None, None, np.dtype(np.uint8)),
+        input_units=(
+            "pressure",
+            "temperature",
+            "mixing_ratio",
+            "mixing_ratio",
+            "mixing_ratio",
+            "mixing_ratio",
+            None,
+            "density",
+        ),
+        input_names=("p", "t", "ql", "qi", "qr", "qs", "rh", "aer_mass_conc"),
+        output_units=tuple(_CLOUD_FOG_ATTRS[k]["units"] for k in _VISIBILITY_FIELDS),
     )
     return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
 
@@ -868,6 +923,22 @@ def diagnose_sea_fog(
         raise ValueError("specify at most one of p_half or dp")
 
     eff_alg = _normalize_enum(algorithm, "algorithm", _VIS_ALG_ALIASES, "'obs_fit' or 'ifs_rad'")
+    t, _pc_t = convert_to_si(t, "temperature", name="t")
+    q, _pc_q = convert_to_si(q, "specific_humidity", name="q")
+    p, _pc_p = convert_to_si(p, "pressure", name="p")
+    geom, _pc_g = convert_to_si(geom, "geopotential", name="geom")
+    ql, _pc_ql = convert_to_si(ql, "mixing_ratio", name="ql")
+    qi, _pc_qi = convert_to_si(qi, "mixing_ratio", name="qi")
+    qr, _pc_qr = convert_to_si(qr, "mixing_ratio", name="qr")
+    qs, _pc_qs = convert_to_si(qs, "mixing_ratio", name="qs")
+    cc, _pc_cc = convert_to_si(cc, "dimensionless", name="cc")
+    p_half, _pc_ph = convert_to_si(p_half, "pressure", name="p_half")
+    dp, _pc_dp = convert_to_si(dp, "pressure", name="dp")
+    sst, _pc_sst = convert_to_si(sst, "temperature", name="sst")
+    eis, _pc_eis = convert_to_si(eis, "temperature_difference", name="eis")
+    pint_ctx = merge_pint_context(
+        _pc_t, _pc_q, _pc_p, _pc_g, _pc_ql, _pc_qi, _pc_qr, _pc_qs, _pc_cc, _pc_ph, _pc_dp, _pc_sst, _pc_eis
+    )
     t, is_da, t_shape = _coerce_eager_primary_shape(t)
     extra_3d_specs = [
         ("q", q),
@@ -1039,6 +1110,8 @@ def diagnose_sea_fog(
         budget=budget,
         extra_arrays=[a for a in (*aligned_3d, aligned_dp, aligned_ph) if a is not None],
         drop_vertical_dim=True,
+        pint_context=pint_ctx,
+        output_units={k: _CLOUD_FOG_ATTRS[k]["units"] for k in _SEA_FOG_FIELDS},
     )
     return _apply_cf_attrs(res, keep_attrs=keep_attrs)
 
@@ -1086,6 +1159,9 @@ def diagnose_icing(
         budget=eff_budget,
         extra_attrs=_CLOUD_FOG_ATTRS["icing_index"],
         output_names=("icing_index",),
+        input_units=("temperature", None),
+        input_names=("temperature", "relative_humidity"),
+        output_units=("%",),
     )
 
 

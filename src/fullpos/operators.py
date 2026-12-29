@@ -30,6 +30,7 @@ import weakref
 import numpy as np
 
 from ._grid_utils import _chunk_slices
+from ._mask_validation import coerce_bool_mask
 from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .interpolation._grid_utils import (
@@ -389,7 +390,6 @@ def _prepare_mask(
                 if spatial_perm is not None:
                     m = np.transpose(m, spatial_perm)
 
-    bool_dt = np.dtype(bool)
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))
     full_expected = leading_shape + horiz_shape
 
@@ -399,13 +399,13 @@ def _prepare_mask(
             moved_m, _, _ = _move_to_end(m, axes)
             if moved_m.shape == full_expected:
                 out_shape = (npoints,) if not leading_shape else (nfields, npoints)
-                return _ensure_contiguous_dtype(moved_m, bool_dt).reshape(out_shape)
+                return coerce_bool_mask(moved_m, name="src_mask").reshape(out_shape)
 
     if m.shape == horiz_shape or m.shape == (npoints,):
-        return _ensure_contiguous_dtype(m, bool_dt).reshape((npoints,))
+        return coerce_bool_mask(m, name="src_mask").reshape((npoints,))
 
     if leading_shape and (m.shape == full_expected or m.shape == (nfields, npoints)):
-        return _ensure_contiguous_dtype(m, bool_dt).reshape((nfields, npoints))
+        return coerce_bool_mask(m, name="src_mask").reshape((nfields, npoints))
 
     raise ValueError(
         f"mask shape {m.shape} does not match horizontal shape {horiz_shape} "
@@ -820,7 +820,9 @@ def _run_nabla_operator(
                 arr_blocks = tuple(np.asarray(b) for b in blocks[:-1])
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]
                 blk_n = 1 if not blk_lead else int(np.prod(blk_lead))
-                blk_mask: np.ndarray | None = np.asarray(blocks[-1], dtype=bool).reshape((blk_n, npoints))
+                blk_mask: np.ndarray | None = coerce_bool_mask(
+                    blocks[-1], name="src_mask"
+                ).reshape((blk_n, npoints))
             else:
                 arr_blocks = tuple(np.asarray(b) for b in blocks)
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]

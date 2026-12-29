@@ -1,22 +1,47 @@
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError, version as _package_version
 import platform
 import sys
 
 import numpy as np
 
+from . import __version__
 from .regridder import Regridder
 from .spectral import native_backend_status
 from .vertical import vertical_capabilities
+
+_ECOSYSTEM_PACKAGES: tuple[str, ...] = (
+    "xarray",
+    "dask",
+    "zarr",
+    "gribx",
+    "scipy",
+    "netCDF4",
+    "h5netcdf",
+)
+
+
+def _installed_package_versions() -> dict[str, str | None]:
+    """Return installed versions for key ecosystem packages without importing them."""
+    versions: dict[str, str | None] = {}
+    for pkg in _ECOSYSTEM_PACKAGES:
+        try:
+            versions[pkg] = _package_version(pkg)
+        except PackageNotFoundError:
+            versions[pkg] = None
+    return versions
 
 
 def backend_info() -> dict:
     """Return runtime diagnostics for the active fullpos backend."""
 
-    info = {
+    info: dict[str, object] = {
+        "fullpos": __version__,
         "python": sys.version.split()[0],
         "platform": platform.platform(),
         "numpy": np.__version__,
+        "packages": _installed_package_versions(),
     }
     info.update(native_backend_status())
     return info

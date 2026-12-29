@@ -7,14 +7,15 @@ CF-1.8 CRS references across regridding, cropping, and longitude-shifting operat
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from ._grid_utils import _grid_name
 from ._grid_utils import is_grid_mapping_coord as is_grid_mapping_coord
-from ._xarray_compat import is_dataarray, is_dataset, is_xarray
+from ._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from .grids import (
     CubedSphereGrid,
     CurvilinearGrid,
@@ -36,6 +37,9 @@ from .grids import (
     regular_longitudes,
     unstructured_grid,
 )
+
+if TYPE_CHECKING:
+    import xarray as xr
 
 
 _GRID_DESCRIPTOR_TYPES = (
@@ -708,6 +712,31 @@ def clear_grid_grib_attrs(attrs) -> dict:
     return {k: v for k, v in attrs.items() if k not in _STALE_GRIB_GRID_ATTRS}
 
 
+_VAR_IDENTITY_GRIB_ATTRS: frozenset[str] = frozenset(
+    {
+        "GRIB_shortName",
+        "GRIB_paramId",
+        "GRIB_units",
+        "GRIB_cfName",
+        "GRIB_cfVarName",
+        "GRIB_name",
+    }
+)
+
+_DERIVED_VAR_ATTRS: frozenset[str] = _VAR_IDENTITY_GRIB_ATTRS | frozenset(
+    {
+        "units",
+        "standard_name",
+        "long_name",
+    }
+)
+
+
+def clear_var_grib_attrs(attrs: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``attrs`` with variable-specific GRIB parameter identity removed."""
+    return {k: v for k, v in attrs.items() if k not in _VAR_IDENTITY_GRIB_ATTRS}
+
+
 def update_target_grid_attrs(attrs, target_grid) -> dict:
     """Strip stale source-grid GRIB/CRS geometry and attach ``target_grid`` metadata.
 
@@ -953,6 +982,128 @@ def append_history(attrs, entry: str) -> dict:
     previous = out.get("history")
     out["history"] = f"{line}\n{previous}" if previous else line
     return out
+
+
+def _build_wrapped_attrs(
+    base_attrs: Mapping[str, Any] | None,
+    *,
+    keep_attrs: bool = True,
+    attrs: Mapping[str, Any] | None = None,
+    target_grid: Any = None,
+    history_entry: str | None = None,
+    drop_attrs: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    if not keep_attrs:
+        return {}
+    out: dict[str, Any] = dict(base_attrs) if base_attrs else {}
+    if drop_attrs:
+        drop_set = set(drop_attrs)
+        out = {k: v for k, v in out.items() if k not in drop_set}
+    if target_grid is not None:
+        out = update_target_grid_attrs(out, target_grid)
+    if attrs:
+        out.update(attrs)
+    if history_entry:
+        out = append_history(out, history_entry)
+    return out
+
+
+def wrap_xarray_dataarray(
+    values: Any,
+    *,
+    dims: Sequence[str] | None = None,
+    coords: Mapping[str, Any] | None = None,
+    template: Any = None,
+    drop_dims: Sequence[str] = (),
+    base_attrs: Mapping[str, Any] | None = None,
+    keep_attrs: bool = True,
+    attrs: Mapping[str, Any] | None = None,
+    name: str | None = None,
+    target_grid: Any = None,
+    history_entry: str | None = None,
+    drop_attrs: Iterable[str] | None = None,
+) -> xr.DataArray:
+    """Wrap ``values`` in an ``xarray.DataArray`` with consistent metadata and provenance.
+
+    Supports both ``template``-based wrapping (preserving compatible coordinates after
+    ``drop_dims``) and explicit ``dims``/``coords``/``base_attrs`` wrapping. When
+    ``keep_attrs=False``, returns a ``DataArray`` with empty ``attrs``.
+    """
+    if template is not None:
+        drop_set = {str(d) for d in drop_dims}
+        out_dims: tuple[str, ...] = (
+            tuple(str(d) for d in template.dims if str(d) not in drop_set)
+            if dims is None
+            else tuple(str(d) for d in dims)
+        )
+        if coords is None:
+            out_dim_set = set(out_dims)
+            out_coords: dict[str, Any] | None = {
+                str(coord_name): coord
+                for coord_name, coord in template.coords.items()
+                if {str(cd) for cd in coord.dims}.issubset(out_dim_set)
+            }
+        else:
+            out_coords = dict(coords)
+        eff_base_attrs: Mapping[str, Any] | None = (
+            template.attrs if base_attrs is None else base_attrs
+        )
+        out_name = template.name if name is None else name
+    else:
+        if dims is None:
+            raise ValueError("wrap_xarray_dataarray requires either 'template' or 'dims'")
+        out_dims = tuple(str(d) for d in dims)
+        out_coords = dict(coords) if coords is not None else None
+        eff_base_attrs = base_attrs
+        out_name = name
+
+    out_attrs = _build_wrapped_attrs(
+        eff_base_attrs,
+        keep_attrs=keep_attrs,
+        attrs=attrs,
+        target_grid=target_grid,
+        history_entry=history_entry,
+        drop_attrs=drop_attrs,
+    )
+    xr_mod = import_xarray()
+    return xr_mod.DataArray(
+        values,
+        dims=out_dims,
+        coords=out_coords,
+        attrs=out_attrs,
+        name=out_name,
+    )
+
+
+def wrap_xarray_dataset(
+    data_vars: Mapping[str, Any],
+    *,
+    coords: Mapping[str, Any] | None = None,
+    base_attrs: Mapping[str, Any] | None = None,
+    keep_attrs: bool = True,
+    attrs: Mapping[str, Any] | None = None,
+    target_grid: Any = None,
+    history_entry: str | None = None,
+    drop_attrs: Iterable[str] | None = None,
+) -> xr.Dataset:
+    """Wrap ``data_vars`` in an ``xarray.Dataset`` with consistent metadata and provenance.
+
+    When ``keep_attrs=False``, returns a ``Dataset`` with empty dataset ``attrs``.
+    """
+    out_attrs = _build_wrapped_attrs(
+        base_attrs,
+        keep_attrs=keep_attrs,
+        attrs=attrs,
+        target_grid=target_grid,
+        history_entry=history_entry,
+        drop_attrs=drop_attrs,
+    )
+    xr_mod = import_xarray()
+    return xr_mod.Dataset(
+        data_vars,
+        coords=coords,
+        attrs=out_attrs,
+    )
 
 
 def format_regrid_history(

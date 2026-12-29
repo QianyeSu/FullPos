@@ -167,15 +167,39 @@ def is_dask_array(obj: Any) -> bool:
     )
 
 
+def lazy_chunks(obj: Any) -> tuple[tuple[int, ...], ...] | None:
+    """Return Dask chunk tuple for ``obj`` without triggering eager ``dask`` imports."""
+    if obj is None or type(obj).__module__ in _FAST_NON_XARRAY_MODULES:
+        return None
+    if is_dataarray(obj):
+        data = getattr(obj, "data", None)
+        if type(data).__module__ in _FAST_NON_XARRAY_MODULES:
+            return None
+        if data is not None and is_dask_array(data):
+            chunks: tuple[tuple[int, ...], ...] | None = data.chunks
+            return chunks
+        if "dask" not in sys.modules:
+            return None
+        xr_chunks: tuple[tuple[int, ...], ...] | None = getattr(obj, "chunks", None)
+        return xr_chunks
+    if is_dask_array(obj):
+        da_chunks: tuple[tuple[int, ...], ...] | None = obj.chunks
+        return da_chunks
+    non_xr_chunks: tuple[tuple[int, ...], ...] | None = getattr(obj, "chunks", None)
+    return non_xr_chunks
+
+
 def is_dask_xarray(obj: Any) -> bool:
     """Return ``True`` if an xarray object holds Dask-backed data."""
     if is_dataarray(obj):
-        return getattr(obj, "chunks", None) is not None or is_dask_array(obj.data)
+        data = getattr(obj, "data", None)
+        if is_dask_array(data):
+            return True
+        if type(data).__module__ in _FAST_NON_XARRAY_MODULES or "dask" not in sys.modules:
+            return False
+        return getattr(obj, "chunks", None) is not None
     if is_dataset(obj):
-        return any(
-            getattr(da, "chunks", None) is not None or is_dask_array(da.data)
-            for da in obj.data_vars.values()
-        )
+        return any(is_dask_xarray(da) for da in obj.data_vars.values())
     return False
 
 
@@ -300,5 +324,6 @@ __all__ = [
     "is_dataarray",
     "is_dataset",
     "is_xarray",
+    "lazy_chunks",
     "register_xarray_accessor",
 ]

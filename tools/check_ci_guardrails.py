@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -89,6 +90,17 @@ WORKFLOW_DOCKER_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
 WORKFLOW_LATEST_IMAGE_RE = re.compile(r":latest(?=$|[\s'\"`,;)])")
 WORKFLOW_CURL_PIPE_SH_RE = re.compile(
     r"\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba|da|z)?sh\b"
+)
+WORKFLOW_GH_RELEASE_DOWNLOAD_RE = re.compile(r"\bgh\s+release\s+download\b")
+WORKFLOW_SHA256SUM_RE = re.compile(r"\bsha256sum\b")
+WORKFLOW_RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)run:\s*(.*)$")
+WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS = frozenset(
+    {"-R", "--repo", "-p", "--pattern", "-D", "--dir", "-O", "--output", "-A", "--archive"}
+)
+WORKFLOW_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", ">", ">>"})
+DOCKER_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
+    re.IGNORECASE,
 )
 
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
@@ -996,14 +1008,69 @@ def scan_roadmap_stage_filenames(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _extract_gh_release_download_tag(command: str) -> str | None:
+    """Return the explicit release tag argument passed to `gh release download`, or None."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    for idx in range(len(tokens) - 2):
+        if tokens[idx : idx + 3] != ["gh", "release", "download"]:
+            continue
+        pos = idx + 3
+        while pos < len(tokens):
+            tok = tokens[pos]
+            if tok in WORKFLOW_SHELL_SEPARATORS:
+                break
+            if tok == "--":
+                pos += 1
+                if pos < len(tokens) and tokens[pos] not in WORKFLOW_SHELL_SEPARATORS:
+                    return tokens[pos]
+                break
+            if tok in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS:
+                pos += 2
+                continue
+            if any(tok.startswith(f"{flag}=") for flag in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS):
+                pos += 1
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            return tok
+        return None
+    return None
+
+
 def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
-    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, or curl|sh."""
+    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, curl|sh, or unverified gh downloads."""
     errors: list[str] = []
     logical_start: int | None = None
     logical_parts: list[str] = []
+    run_indent: int | None = None
+    run_gh_downloads: list[tuple[int, str]] = []
+    run_has_sha256sum = False
+
+    def _flush_run_block() -> None:
+        nonlocal run_indent, run_gh_downloads, run_has_sha256sum
+        for dl_lineno, dl_cmd in run_gh_downloads:
+            tag = _extract_gh_release_download_tag(dl_cmd)
+            if tag is None or tag.lower() == "latest":
+                errors.append(
+                    f"unpinned gh release download in workflow: {label}:{dl_lineno}: "
+                    f"{dl_cmd.strip()} (pin an explicit release tag)"
+                )
+            if not run_has_sha256sum:
+                errors.append(
+                    f"unverified gh release download in workflow: {label}:{dl_lineno}: "
+                    f"{dl_cmd.strip()} (verify downloaded artifacts with sha256sum)"
+                )
+        run_indent = None
+        run_gh_downloads = []
+        run_has_sha256sum = False
 
     def _flush_logical() -> None:
-        nonlocal logical_start, logical_parts
+        nonlocal logical_start, logical_parts, run_has_sha256sum
         if logical_start is not None and logical_parts:
             combined = " ".join(logical_parts)
             if WORKFLOW_CURL_PIPE_SH_RE.search(combined):
@@ -1011,6 +1078,11 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
                     f"unverified curl-to-shell pipe in workflow: {label}:{logical_start}: "
                     f"{combined.strip()}"
                 )
+            if run_indent is not None:
+                if WORKFLOW_SHA256SUM_RE.search(combined):
+                    run_has_sha256sum = True
+                if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
+                    run_gh_downloads.append((logical_start, combined))
         logical_start = None
         logical_parts = []
 
@@ -1019,6 +1091,12 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
         if not stripped or stripped.startswith("#"):
             _flush_logical()
             continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        run_match = WORKFLOW_RUN_KEY_RE.match(line)
+        if run_indent is not None and indent <= run_indent:
+            _flush_logical()
+            _flush_run_block()
 
         uses_match = WORKFLOW_USES_RE.match(line)
         if uses_match:
@@ -1044,6 +1122,16 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
                 f"{code_line.strip()}"
             )
 
+        if run_match and run_indent is None:
+            _flush_logical()
+            run_indent = len(run_match.group(1))
+            run_gh_downloads = []
+            run_has_sha256sum = False
+            inline = run_match.group(2).strip()
+            if inline in {"|", "|-", "|+", ">", ">-", ">+"}:
+                continue
+            code_line = re.sub(r"\s+#.*$", "", inline)
+
         if logical_start is None:
             logical_start = lineno
         if code_line.rstrip().endswith("\\"):
@@ -1053,6 +1141,7 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
             _flush_logical()
 
     _flush_logical()
+    _flush_run_block()
     return errors
 
 
@@ -1074,6 +1163,80 @@ def scan_workflow_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_dockerfile_supply_chain_source(source: str, label: str) -> list[str]:
+    """Check one Dockerfile for unpinned FROM images, :latest tags, or curl|sh pipes."""
+    errors: list[str] = []
+    stages: set[str] = {"scratch"}
+    logical_start: int | None = None
+    logical_parts: list[str] = []
+
+    def _flush_logical() -> None:
+        nonlocal logical_start, logical_parts
+        if logical_start is not None and logical_parts:
+            combined = " ".join(logical_parts)
+            if WORKFLOW_CURL_PIPE_SH_RE.search(combined):
+                errors.append(
+                    f"unverified curl-to-shell pipe in Dockerfile: {label}:{logical_start}: "
+                    f"{combined.strip()}"
+                )
+        logical_start = None
+        logical_parts = []
+
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            _flush_logical()
+            continue
+
+        from_match = DOCKER_FROM_RE.match(line)
+        if from_match:
+            image = from_match.group(1)
+            alias = from_match.group(2)
+            if image.lower() not in stages and not WORKFLOW_DOCKER_DIGEST_RE.search(image):
+                errors.append(
+                    f"unpinned Dockerfile base image: {label}:{lineno}: {image} "
+                    "(pin to an immutable @sha256:<digest>)"
+                )
+            if alias:
+                stages.add(alias.lower())
+
+        code_line = re.sub(r"\s+#.*$", "", line)
+        if WORKFLOW_LATEST_IMAGE_RE.search(code_line):
+            errors.append(
+                f"mutable :latest container image in Dockerfile: {label}:{lineno}: "
+                f"{code_line.strip()}"
+            )
+
+        if logical_start is None:
+            logical_start = lineno
+        if code_line.rstrip().endswith("\\"):
+            logical_parts.append(code_line.rstrip()[:-1].strip())
+        else:
+            logical_parts.append(code_line.strip())
+            _flush_logical()
+
+    _flush_logical()
+    return errors
+
+
+def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
+    """Fail if any .github/docker/Dockerfile* uses unpinned FROM images, :latest, or curl|sh."""
+    docker_dir = root / ".github" / "docker"
+    if not docker_dir.is_dir():
+        return []
+    errors: list[str] = []
+    dockerfiles = sorted(
+        p
+        for p in docker_dir.iterdir()
+        if p.is_file() and (p.name.startswith("Dockerfile") or p.name.endswith(".Dockerfile"))
+    )
+    for path in dockerfiles:
+        rel = path.relative_to(root).as_posix()
+        source = path.read_text(encoding="utf-8")
+        errors.extend(check_dockerfile_supply_chain_source(source, rel))
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1087,6 +1250,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
+    errors.extend(scan_dockerfile_supply_chain(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))
