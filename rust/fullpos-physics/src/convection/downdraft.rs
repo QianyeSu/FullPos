@@ -418,10 +418,9 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: LfsTile<'_, T>| {
+    let run_tile = |sc: &mut LfsScratch, mut tile: LfsTile<'_, T>| {
         let j0 = tile.t_d.col_start();
         let width = tile.t_d.width();
-        let mut sc = LfsScratch::new(nlev);
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
@@ -435,7 +434,7 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
             copy_col_to_f64(q_u, nlev, ncol, j, &mut sc.q_u);
 
             let (prfl_out, kdtop_out, lddraf_out) = cudlfsn_col(
-                &mut sc,
+                sc,
                 tc,
                 &rcc,
                 ldphylin,
@@ -460,9 +459,14 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         }
     };
     if par {
-        tiles.into_par_iter().for_each(run_tile);
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+        tiles.into_par_iter().for_each_init(
+            || scratch_pool.checkout(|| LfsScratch::new(nlev)),
+            |sc, tile| run_tile(sc, tile),
+        );
     } else {
-        tiles.into_iter().for_each(run_tile);
+        let mut sc = LfsScratch::new(nlev);
+        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
     Ok(out)
@@ -853,10 +857,9 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: DowndraftTile<'_, T>| {
+    let run_tile = |sc: &mut DowndraftScratch, mut tile: DowndraftTile<'_, T>| {
         let j0 = tile.t_d.col_start();
         let width = tile.t_d.width();
-        let mut sc = DowndraftScratch::new(nlev);
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
@@ -881,7 +884,7 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
                 .min(nlev - 1);
 
             let prfl_out = cuddrafn_col(
-                &mut sc,
+                sc,
                 tc,
                 &rcc,
                 ldphylin,
@@ -904,9 +907,14 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
         }
     };
     if par {
-        tiles.into_par_iter().for_each(run_tile);
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+        tiles.into_par_iter().for_each_init(
+            || scratch_pool.checkout(|| DowndraftScratch::new(nlev)),
+            |sc, tile| run_tile(sc, tile),
+        );
     } else {
-        tiles.into_iter().for_each(run_tile);
+        let mut sc = DowndraftScratch::new(nlev);
+        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
     Ok(out)
@@ -1470,10 +1478,9 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |mut tile: CupdraTile<'_, T>| {
+    let run_tile = |sc: &mut CupdraScratch, mut tile: CupdraTile<'_, T>| {
         let j0 = tile.t_u.col_start();
         let width = tile.t_u.width();
-        let mut sc = CupdraScratch::new(nlev);
         for lj in 0..width {
             let j = j0 + lj;
             copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
@@ -1518,7 +1525,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             };
 
             let (cape_out, st_out) = cupdra_col(
-                &mut sc,
+                sc,
                 tc,
                 &rcc,
                 opts.ldrain1d,
@@ -1551,9 +1558,14 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         }
     };
     if par {
-        tiles.into_par_iter().for_each(run_tile);
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+        tiles.into_par_iter().for_each_init(
+            || scratch_pool.checkout(|| CupdraScratch::new(nlev)),
+            |sc, tile| run_tile(sc, tile),
+        );
     } else {
-        tiles.into_iter().for_each(run_tile);
+        let mut sc = CupdraScratch::new(nlev);
+        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
     Ok(out)

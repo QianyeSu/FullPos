@@ -1,8 +1,8 @@
 Installation
 ============
 
-Standalone Pure-Rust Backend (v0.2.0a0)
----------------------------------------
+Standalone Pure-Rust Backend
+----------------------------
 
 ``fullpos`` compiles to a single standalone Python extension module
 (``fullpos._fullpos_rs``) built with Rust, PyO3, and ``maturin``. It requires
@@ -86,7 +86,8 @@ Verify the installed extension and runtime status:
 
 .. code-block:: bash
 
-   python tools/doctor.py
+   python -m fullpos doctor
+   fullpos doctor --json
 
 Or from Python:
 

@@ -1507,6 +1507,7 @@ fn budget_moments_to_py<'py>(
             ("m_q", m.m_q),
             ("m_lq", m.m_lq),
             ("m_h", m.m_h),
+            ("m_h_storage", m.m_h_storage),
             ("f_dry_u", m.f_dry_u),
             ("f_dry_v", m.f_dry_v),
             ("f_q_u", m.f_q_u),
@@ -1528,25 +1529,27 @@ fn budget_moments_to_py<'py>(
 fn finalized_budget_to_py<'py>(
     py: Python<'py>,
     f: FinalizedBudgetResult,
+    include_total_storage: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
-    dict_from_f64_vecs(
-        py,
-        vec![
-            ("f_dry_u", f.f_dry_u),
-            ("f_dry_v", f.f_dry_v),
-            ("f_q_u", f.f_q_u),
-            ("f_q_v", f.f_q_v),
-            ("f_lq_u", f.f_lq_u),
-            ("f_lq_v", f.f_lq_v),
-            ("f_h_u", f.f_h_u),
-            ("f_h_v", f.f_h_v),
-            ("m_k", f.m_k),
-            ("f_ku", f.f_ku),
-            ("f_kv", f.f_kv),
-            ("f_total_u", f.f_total_u),
-            ("f_total_v", f.f_total_v),
-        ],
-    )
+    let mut entries = vec![
+        ("f_dry_u", f.f_dry_u),
+        ("f_dry_v", f.f_dry_v),
+        ("f_q_u", f.f_q_u),
+        ("f_q_v", f.f_q_v),
+        ("f_lq_u", f.f_lq_u),
+        ("f_lq_v", f.f_lq_v),
+        ("f_h_u", f.f_h_u),
+        ("f_h_v", f.f_h_v),
+        ("m_k", f.m_k),
+        ("f_ku", f.f_ku),
+        ("f_kv", f.f_kv),
+        ("f_total_u", f.f_total_u),
+        ("f_total_v", f.f_total_v),
+    ];
+    if include_total_storage {
+        entries.push(("m_total_storage", f.m_total_storage));
+    }
+    dict_from_f64_vecs(py, entries)
 }
 
 #[inline(never)]
@@ -1853,7 +1856,7 @@ impl_streaming_pymethods!(
                 .inner
                 .finalize_budget_with_consume(&du_v, &dv_v, consume)
                 .map_err(error_to_py)?;
-            finalized_budget_to_py(py, f)
+            finalized_budget_to_py(py, f, true)
         }
     }
 );
@@ -1871,11 +1874,19 @@ fn finalize_budget<'py>(
             .ok_or_else(|| value_err(format!("moments dict missing key {key:?}")))?;
         extract_flat_f64(&item, key)
     };
+    let has_h_storage = moments.contains("m_h_storage")?;
+    let m_dry = get_v("m_dry")?;
+    let m_h_storage = if has_h_storage {
+        get_v("m_h_storage")?
+    } else {
+        vec![0.0; m_dry.len()]
+    };
     let rs_m = BudgetMomentResult {
-        m_dry: get_v("m_dry")?,
+        m_dry,
         m_q: get_v("m_q")?,
         m_lq: get_v("m_lq")?,
         m_h: get_v("m_h")?,
+        m_h_storage,
         f_dry_u: get_v("f_dry_u")?,
         f_dry_v: get_v("f_dry_v")?,
         f_q_u: get_v("f_q_u")?,
@@ -1893,7 +1904,7 @@ fn finalize_budget<'py>(
     let du_v = extract_flat_f64(du, "du")?;
     let dv_v = extract_flat_f64(dv, "dv")?;
     let f = detach_scoped(py, || rs_finalize_budget(&rs_m, &du_v, &dv_v)).map_err(error_to_py)?;
-    finalized_budget_to_py(py, f)
+    finalized_budget_to_py(py, f, has_h_storage)
 }
 
 // ============================================================================

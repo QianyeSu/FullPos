@@ -45,6 +45,7 @@ use std::sync::{Arc, OnceLock};
 use fullpos_core::{runtime_config, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
+use crate::digest::Digest256;
 use crate::nonlinear::heaviest_weight_index;
 #[cfg(test)]
 use crate::plan::MAX_CACHED_PLANS;
@@ -2621,127 +2622,6 @@ impl RestructurePlan {
 // ============================================================================
 // Bounded LRU Plan Caches (Compact 256-bit Digest Keys — Zero Multi-MB Copies)
 // ============================================================================
-
-/// Compact 256-bit avalanche digest replacing multi-MB coordinate/LSM slice copies in LRU cache keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Digest256([u64; 4]);
-
-impl Digest256 {
-    #[inline]
-    const fn new(seed: u64) -> Self {
-        Self([
-            seed ^ 0x243f_6a88_85a3_08d3,
-            seed.wrapping_add(0x1319_8a2e_0370_7344),
-            seed ^ 0xa409_3822_299f_31d0,
-            seed.wrapping_add(0x082e_fa98_ec4e_6c89),
-        ])
-    }
-
-    #[inline]
-    fn mix_u64(&mut self, v: u64) {
-        let mut x = v.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        let s = x ^ (x >> 31);
-
-        self.0[0] = (self.0[0] ^ s)
-            .rotate_left(13)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0[1] = self.0[1]
-            .rotate_left(29)
-            .wrapping_add(s.wrapping_mul(0xbf58_476d_1ce4_e5b9));
-        self.0[2] = (self.0[2].wrapping_add(v))
-            .rotate_left(19)
-            .wrapping_mul(0x94d0_49bb_1331_11eb)
-            ^ self.0[0];
-        self.0[3] = (self.0[3] ^ v.rotate_left(37))
-            .wrapping_mul(0x2545_f491_4f6c_dd1d)
-            .wrapping_add(self.0[1]);
-    }
-
-    #[inline]
-    fn mix_f64_slice(&mut self, vals: &[f64]) {
-        const K0: u64 = 0x9e37_79b9_7f4a_7c15;
-        const K1: u64 = 0xbf58_476d_1ce4_e5b9;
-        const K2: u64 = 0x94d0_49bb_1331_11eb;
-        const K3: u64 = 0x2545_f491_4f6c_dd1d;
-
-        self.mix_u64(vals.len() as u64);
-        let [mut s0, mut s1, mut s2, mut s3] = self.0;
-        let mut chunks = vals.chunks_exact(4);
-        for c in &mut chunks {
-            s0 = (s0 ^ c[0].to_bits()).wrapping_mul(K0).rotate_left(27);
-            s1 = (s1 ^ c[1].to_bits()).wrapping_mul(K1).rotate_left(31);
-            s2 = (s2 ^ c[2].to_bits()).wrapping_mul(K2).rotate_left(29);
-            s3 = (s3 ^ c[3].to_bits()).wrapping_mul(K3).rotate_left(23);
-        }
-        for (i, &v) in chunks.remainder().iter().enumerate() {
-            match i {
-                0 => s0 = (s0 ^ v.to_bits()).wrapping_mul(K0).rotate_left(27),
-                1 => s1 = (s1 ^ v.to_bits()).wrapping_mul(K1).rotate_left(31),
-                _ => s2 = (s2 ^ v.to_bits()).wrapping_mul(K2).rotate_left(29),
-            }
-        }
-        self.mix_u64(s0);
-        self.mix_u64(s1);
-        self.mix_u64(s2);
-        self.mix_u64(s3);
-    }
-
-    /// 4-lane ILP pair-slice digest for `(lats, lons)` (~6-10x faster than serial per-float mix
-    /// while preserving exact 256-bit single-bit & swap sensitivity).
-    #[inline]
-    fn mix_f64_pair_slice(&mut self, a: &[f64], b: &[f64]) {
-        const K0: u64 = 0x9e37_79b9_7f4a_7c15;
-        const K1: u64 = 0xbf58_476d_1ce4_e5b9;
-        const K2: u64 = 0x94d0_49bb_1331_11eb;
-        const K3: u64 = 0x2545_f491_4f6c_dd1d;
-
-        if a.len() != b.len() {
-            self.mix_f64_slice(a);
-            self.mix_f64_slice(b);
-            return;
-        }
-        self.mix_u64(a.len() as u64);
-        let [mut s0, mut s1, mut s2, mut s3] = self.0;
-        let n = a.len();
-        let pairs2 = n & !1;
-        let mut i = 0_usize;
-        while i < pairs2 {
-            s0 = (s0 ^ a[i].to_bits()).wrapping_mul(K0).rotate_left(27);
-            s1 = (s1 ^ b[i].to_bits()).wrapping_mul(K1).rotate_left(31);
-            s2 = (s2 ^ a[i + 1].to_bits()).wrapping_mul(K2).rotate_left(29);
-            s3 = (s3 ^ b[i + 1].to_bits()).wrapping_mul(K3).rotate_left(23);
-            i += 2;
-        }
-        if pairs2 < n {
-            s0 = (s0 ^ a[pairs2].to_bits()).wrapping_mul(K0).rotate_left(27);
-            s1 = (s1 ^ b[pairs2].to_bits()).wrapping_mul(K1).rotate_left(31);
-        }
-        self.mix_u64(s0);
-        self.mix_u64(s1);
-        self.mix_u64(s2);
-        self.mix_u64(s3);
-    }
-
-    #[inline]
-    fn mix_bools(&mut self, vals: &[bool]) {
-        self.mix_u64(vals.len() as u64);
-        let mut word = 0_u64;
-        for (i, &b) in vals.iter().enumerate() {
-            if b {
-                word |= 1_u64 << (i & 63);
-            }
-            if (i & 63) == 63 {
-                self.mix_u64(word);
-                word = 0;
-            }
-        }
-        if (vals.len() & 63) != 0 {
-            self.mix_u64(word);
-        }
-    }
-}
 
 #[derive(Debug)]
 struct KnnCacheKey {
