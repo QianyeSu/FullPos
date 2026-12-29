@@ -243,6 +243,7 @@ assert not blocked_initial, f"unexpected eager imports on import fullpos: {block
 
 for sym in ("register_xarray_accessor", "FullposDataArrayAccessor", "FullposDatasetAccessor"):
     assert sym in fullpos.__all__
+    assert sym in fullpos.api.__all__
 assert "xarray_accessor" in fullpos._LAZY_SUBMODULES
 
 reg_fn = fullpos.register_xarray_accessor

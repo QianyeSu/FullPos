@@ -89,7 +89,7 @@ def test_lazy_import_with_runtime_and_vertical_config() -> None:
 
 
 def test_public_hub_exports_for_configs_and_policies() -> None:
-    for name in (
+    top_names = (
         "PlannerPolicy",
         "RuntimeConfig",
         "get_runtime_config",
@@ -97,20 +97,17 @@ def test_public_hub_exports_for_configs_and_policies() -> None:
         "reset_runtime_config",
         "runtime_config",
         "clear_caches",
-    ):
+        "TropopauseConfig",
+        "PtypeThresholds",
+        "CapeBounds",
+    )
+    for name in top_names:
         assert name in fullpos.__all__
-        with pytest.warns(DeprecationWarning):
-            assert getattr(fullpos, name) is getattr(fullpos.api, name)
+        assert name in fullpos.api.__all__
+        assert getattr(fullpos, name) is getattr(fullpos.api, name)
 
     for name in ("TropopauseConfig", "PtypeThresholds", "CapeBounds"):
-        assert name not in fullpos.__all__
-        assert name in fullpos._DEPRECATED_EXPORTS
         assert name in fullpos.vertical.__all__
-        with pytest.warns(DeprecationWarning):
-            root_obj = getattr(fullpos, name)
-        with pytest.warns(DeprecationWarning):
-            api_obj = getattr(fullpos.api, name)
-        assert root_obj is api_obj
         assert name in fullpos._vertical.__all__
         assert getattr(fullpos, name) is getattr(fullpos.vertical, name)
         assert getattr(fullpos, name) is getattr(fullpos._vertical, name)

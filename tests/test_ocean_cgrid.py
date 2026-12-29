@@ -106,9 +106,8 @@ syms = (
     "agrid_to_cgrid",
     "regrid_staggered_vector",
 )
-assert "ArakawaCGrid" in fullpos.__all__
 for s in syms:
-    assert s in fullpos._OBJECT_EXPORTS or s in fullpos._DEPRECATED_EXPORTS
+    assert s in fullpos.__all__
 assert "ocean_cgrid" in fullpos._LAZY_SUBMODULES
 assert fullpos.ArakawaCGrid is fullpos.ocean.ArakawaCGrid
 assert fullpos.regrid_staggered_vector is fullpos.ocean.regrid_staggered_vector

@@ -809,8 +809,9 @@ def test_top_level_exports_and_dir_include_mir_unstructured():
         "fe_interpolate",
         "fe_longest_diagonal",
     }
-    assert {"UnstructuredGrid", "CurvilinearGrid"}.issubset(set(fullpos.__all__))
-    assert expected.issubset(set(fullpos._OBJECT_EXPORTS) | set(fullpos._DEPRECATED_EXPORTS))
+    assert expected.issubset(set(fullpos.__all__))
+    assert expected.issubset(set(dir(fullpos)))
+    assert expected.issubset(set(fullpos.api.__all__))
 
 
 def _run_clean_subprocess(code: str) -> subprocess.CompletedProcess[str]:

@@ -75,8 +75,8 @@ blocked = sorted(
 )
 assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
 for sym in ("frame_filter", "frame_indices", "frame_expand"):
-    assert sym not in fullpos.__all__
-    assert sym in fullpos._DEPRECATED_EXPORTS
+    assert sym in fullpos.__all__
+    assert sym in fullpos.api.__all__
     assert sym in fullpos.filters.__all__
 """
     proc = subprocess.run(

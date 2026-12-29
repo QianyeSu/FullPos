@@ -435,10 +435,9 @@ def test_pep562_lazy_import_and_zero_xarray_numpy_path() -> None:
         "import sys, fullpos, fullpos.vertical\n"
         "blocked = sorted({'numpy', 'xarray', 'pandas', 'fullpos._fullpos_rs'} & set(sys.modules))\n"
         "assert not blocked, f'eager imports detected: {blocked}'\n"
-        "assert 'column_integral' in fullpos.__all__\n"
         "for sym in ('column_integral', 'diagnose_tcwv', 'diagnose_ivt', 'diagnose_column_energy'):\n"
+        "    assert sym in fullpos.__all__\n"
         "    assert sym in fullpos.vertical.__all__\n"
-        "    assert sym in fullpos._OBJECT_EXPORTS or sym in fullpos._DEPRECATED_EXPORTS\n"
     )
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr

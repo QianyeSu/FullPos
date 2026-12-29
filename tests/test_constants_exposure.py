@@ -82,15 +82,11 @@ def test_top_level_and_pep562_lazy_exports() -> None:
         "ApacheConfig",
         "ApacheConfigLike",
     ):
-        assert sym not in fullpos.__all__
-        assert sym in fullpos._DEPRECATED_EXPORTS
-        mod_name, _ = fullpos._DEPRECATED_EXPORTS[sym]
-        assert mod_name in {"fullpos.physics", "fullpos.vertical"}
+        assert sym in fullpos.__all__
+        assert sym in fullpos.api.__all__
 
-    with pytest.warns(DeprecationWarning, match="fullpos.physics"):
-        assert fullpos.LowLevelEdrConfig is LowLevelEdrConfig
-    with pytest.warns(DeprecationWarning, match="fullpos.physics"):
-        assert fullpos.EddyDiffusivityConstants is EddyDiffusivityConstants
+    assert fullpos.LowLevelEdrConfig is LowLevelEdrConfig
+    assert fullpos.EddyDiffusivityConstants is EddyDiffusivityConstants
 
     repo_src = REPO_ROOT / "src"
     code = f"""

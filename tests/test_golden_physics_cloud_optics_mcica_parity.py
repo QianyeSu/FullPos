@@ -109,8 +109,8 @@ for sym in (
     "diagnose_mcica_generator",
     "tabulate_mcica_xcw",
 ):
-    assert sym not in fullpos.__all__, sym
-    assert sym in fullpos._DEPRECATED_EXPORTS, sym
+    assert sym in fullpos.__all__, sym
+    assert sym in fullpos.api.__all__, sym
     assert sym in fullpos.physics.__all__, sym
 blocked_after = sorted({{"numpy", "xarray", "dask", "pandas", "fullpos._fullpos_rs", "fullpos.xarray_accessor"}} & set(sys.modules))
 assert not blocked_after, f"Unexpected imports inspecting exports: {{blocked_after}}"

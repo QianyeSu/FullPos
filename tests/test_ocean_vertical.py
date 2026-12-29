@@ -30,8 +30,8 @@ blocked = sorted(
     & set(sys.modules)
 )
 assert not blocked, f"unexpected eager imports: {blocked}"
-assert "ocean_vertical_interpolate" in fullpos.__all__
-assert "ocean_potential_density" in fullpos._DEPRECATED_EXPORTS
+for sym in ("ocean_potential_density", "ocean_vertical_interpolate"):
+    assert sym in fullpos.__all__
 assert "ocean" in fullpos._LAZY_SUBMODULES
 assert fullpos.ocean_potential_density is fullpos.ocean.ocean_potential_density
 assert fullpos.ocean_vertical_interpolate is fullpos.ocean.ocean_vertical_interpolate

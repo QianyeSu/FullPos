@@ -71,6 +71,7 @@ blocked = sorted(
 assert not blocked, f"unexpected eager imports: {blocked}"
 for sym in ("crop_area", "shift_longitude"):
     assert sym in fullpos.__all__
+    assert sym in fullpos.api.__all__
     assert callable(getattr(fullpos, sym))
     assert callable(getattr(fullpos.api, sym))
     assert callable(getattr(fullpos.grids, sym))

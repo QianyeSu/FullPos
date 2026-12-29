@@ -23,10 +23,11 @@ from fullpos import (
     FullposTypeError,
     FullposValueError,
     Regridder,
+    ThermodynamicConstants,
+    regular_latlon_grid,
 )
 from fullpos.errors import format_error_message
-from fullpos.grids import from_grid_spec, infer_grid_from_attrs, parse_grid, regular_latlon_grid
-from fullpos.vertical import ThermodynamicConstants
+from fullpos.grids import from_grid_spec, infer_grid_from_attrs, parse_grid
 
 ALL_ERROR_NAMES = (
     "FullposError",
@@ -46,10 +47,9 @@ def test_top_level_and_api_exports() -> None:
     for name in ALL_ERROR_NAMES:
         err_cls = getattr(fp_errors, name)
         assert getattr(fullpos, name) is err_cls
-        with pytest.warns(DeprecationWarning, match=f"from fullpos import {name}"):
-            assert getattr(fp_api, name) is err_cls
+        assert getattr(fp_api, name) is err_cls
         assert name in fullpos.__all__
-        assert name not in fp_api.__all__
+        assert name in fp_api.__all__
         assert name in fp_errors.__all__
 
 
@@ -107,8 +107,7 @@ def test_format_error_message_and_hint_kwarg() -> None:
 
 
 def test_pyo3_error_mapping_and_builtin_catch() -> None:
-    from fullpos import _fullpos_rs
-    from fullpos.vertical import StreamingColumnIntegralAccumulator, verderfe
+    from fullpos import StreamingColumnIntegralAccumulator, _fullpos_rs, verderfe
 
     # InvalidGrid -> FullposGridError (and ValueError)
     pl_bad = np.array([20, 12, 12, 20], dtype=np.int64)

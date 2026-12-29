@@ -844,14 +844,6 @@ def extract_object_exports_source(source: str) -> set[str]:
     return _extract_dict_keys_source(source, "_OBJECT_EXPORTS")
 
 
-def extract_canonical_submodules_source(source: str) -> set[str]:
-    """Extract canonical domain submodules from src/fullpos/__init__.py."""
-    canonical = _extract_string_collection_source(source, "_CANONICAL_SUBMODULES")
-    if canonical:
-        return canonical
-    return _extract_string_collection_source(source, "_LAZY_SUBMODULES") - {"api"}
-
-
 def extract_rst_python_code_blocks(rst_text: str) -> list[tuple[int, str]]:
     """Extract ``.. code-block:: python`` blocks from reStructuredText as (start_line, code)."""
     lines = rst_text.splitlines()
@@ -910,7 +902,6 @@ def _resolve_module_exports_ast(root: pathlib.Path, module_name: str) -> set[str
     tree = ast.parse(source, filename=str(mod_file))
     names: set[str] = set()
     names.update(_extract_dict_keys_source(source, "_OBJECT_EXPORTS"))
-    names.update(_extract_string_collection_source(source, "_CANONICAL_SUBMODULES"))
     names.update(_extract_string_collection_source(source, "_LAZY_SUBMODULES"))
     names.update(_extract_string_collection_source(source, "__all__"))
 
@@ -949,12 +940,11 @@ def check_api_rst_code_block_imports(
     if not init_path.is_file():
         return []
     init_source = init_path.read_text(encoding="utf-8")
-    curated_root = (
+    root_exports = (
         extract_object_exports_source(init_source)
-        | extract_canonical_submodules_source(init_source)
+        | _extract_string_collection_source(init_source, "_LAZY_SUBMODULES")
         | {"__version__"}
     )
-    deprecated_root = _extract_dict_keys_source(init_source, "_DEPRECATED_EXPORTS")
 
     errors: list[str] = []
     module_cache: dict[str, set[str] | None] = {}
@@ -973,12 +963,6 @@ def check_api_rst_code_block_imports(
                 for alias in node.names:
                     mod = alias.name
                     if mod == "fullpos" or mod.startswith("fullpos."):
-                        if mod == "fullpos.api":
-                            errors.append(
-                                f"docs/api.rst:{block_start + node.lineno - 1}: "
-                                "code block imports deprecated module 'fullpos.api'"
-                            )
-                            continue
                         if mod not in module_cache:
                             module_cache[mod] = _resolve_module_exports_ast(root, mod)
                         if module_cache[mod] is None:
@@ -991,11 +975,6 @@ def check_api_rst_code_block_imports(
                 if mod != "fullpos" and not mod.startswith("fullpos."):
                     continue
                 line_no = block_start + node.lineno - 1
-                if mod == "fullpos.api":
-                    errors.append(
-                        f"docs/api.rst:{line_no}: code block imports from deprecated 'fullpos.api'"
-                    )
-                    continue
                 seen: set[str] = set()
                 if mod == "fullpos":
                     for alias in node.names:
@@ -1006,12 +985,7 @@ def check_api_rst_code_block_imports(
                             )
                             continue
                         seen.add(sym)
-                        if sym in deprecated_root:
-                            errors.append(
-                                f"docs/api.rst:{line_no}: deprecated root import '{sym}' "
-                                "from 'fullpos'"
-                            )
-                        elif sym not in curated_root:
+                        if sym not in root_exports:
                             errors.append(
                                 f"docs/api.rst:{line_no}: unresolvable import '{sym}' "
                                 "from 'fullpos'"
@@ -1086,15 +1060,12 @@ def scan_new_undocumented_exports(root: pathlib.Path, base_ref: str) -> list[str
 
 
 def scan_api_doc_coverage(root: pathlib.Path) -> list[str]:
-    """Verify curated root exports/submodules are documented and docs/api.rst imports resolve."""
+    """Verify every exported symbol in src/fullpos/__init__.py is referenced in docs/api.rst."""
     init_path = root / "src" / "fullpos" / "__init__.py"
     api_rst_path = root / "docs" / "api.rst"
     if not init_path.is_file() or not api_rst_path.is_file():
         return []
-    init_source = init_path.read_text(encoding="utf-8")
-    exports = extract_object_exports_source(init_source) | extract_canonical_submodules_source(
-        init_source
-    )
+    exports = extract_object_exports_source(init_path.read_text(encoding="utf-8"))
     api_rst_text = api_rst_path.read_text(encoding="utf-8")
     errors: list[str] = []
     for sym in sorted(exports):

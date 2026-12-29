@@ -9,96 +9,13 @@ from __future__ import annotations
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
-import warnings
 
 try:
     __version__ = version("fullpos")
 except PackageNotFoundError:  # pragma: no cover - local source tree fallback
     __version__ = "0.8.0"
 
-_OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
-    # Core grid classes & lookup
-    "ArakawaCGrid": ("fullpos.ocean_cgrid", "ArakawaCGrid"),
-    "CubedSphereGrid": ("fullpos.grids", "CubedSphereGrid"),
-    "CurvilinearGrid": ("fullpos.grids", "CurvilinearGrid"),
-    "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
-    "ProjectedGrid": ("fullpos.grids", "ProjectedGrid"),
-    "RegularLatLonGrid": ("fullpos.grids", "RegularLatLonGrid"),
-    "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
-    "named_grid": ("fullpos.grids", "named_grid"),
-    # Core exception hierarchy
-    "FullposArgumentError": ("fullpos.errors", "FullposArgumentError"),
-    "FullposBackendError": ("fullpos.errors", "FullposBackendError"),
-    "FullposDimensionError": ("fullpos.errors", "FullposDimensionError"),
-    "FullposError": ("fullpos.errors", "FullposError"),
-    "FullposGridError": ("fullpos.errors", "FullposGridError"),
-    "FullposNotImplementedError": ("fullpos.errors", "FullposNotImplementedError"),
-    "FullposNumericalError": ("fullpos.errors", "FullposNumericalError"),
-    "FullposTypeError": ("fullpos.errors", "FullposTypeError"),
-    "FullposValueError": ("fullpos.errors", "FullposValueError"),
-    # Core xarray accessor, diagnostics & sample data
-    "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
-    "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
-    "backend_info": ("fullpos.diagnostics", "backend_info"),
-    "capabilities": ("fullpos.diagnostics", "capabilities"),
-    "doctor": ("fullpos.diagnostics", "doctor"),
-    "example_dataset": ("fullpos.data", "example_dataset"),
-    "register_xarray_accessor": ("fullpos._xarray_compat", "register_xarray_accessor"),
-    "wave_smooth": ("fullpos.data", "wave_smooth"),
-    # Runtime configuration & resource budgeting
-    "DataFootprint": ("fullpos._resource_budget", "DataFootprint"),
-    "HardwareSnapshot": ("fullpos._resource_budget", "HardwareSnapshot"),
-    "OperatorCostProfile": ("fullpos._resource_budget", "OperatorCostProfile"),
-    "PlannerPolicy": ("fullpos._resource_budget", "PlannerPolicy"),
-    "ResourceBudget": ("fullpos._resource_budget", "ResourceBudget"),
-    "RuntimeConfig": ("fullpos._runtime_config", "RuntimeConfig"),
-    "active_rayon_threads": ("fullpos._resource_budget", "active_rayon_threads"),
-    "clear_caches": ("fullpos._runtime_config", "clear_caches"),
-    "get_runtime_config": ("fullpos._runtime_config", "get_runtime_config"),
-    "plan_dynamic_batch_size": ("fullpos._resource_budget", "plan_dynamic_batch_size"),
-    "probe_hardware_snapshot": ("fullpos._resource_budget", "probe_hardware_snapshot"),
-    "reset_runtime_config": ("fullpos._runtime_config", "reset_runtime_config"),
-    "resolve_slab_chunk_size": ("fullpos._resource_budget", "resolve_slab_chunk_size"),
-    "resource_budget": ("fullpos._resource_budget", "resource_budget"),
-    "runtime_config": ("fullpos._runtime_config", "runtime_config"),
-    "scoped_threads": ("fullpos._resource_budget", "scoped_threads"),
-    "set_runtime_config": ("fullpos._runtime_config", "set_runtime_config"),
-    # Core regridding, horizontal, spectral, vertical, ocean, area, masks & operators
-    "LamSpectralTransform": ("fullpos.spectral", "LamSpectralTransform"),
-    "Regridder": ("fullpos.regridder", "Regridder"),
-    "SpectralFilter": ("fullpos.filters", "SpectralFilter"),
-    "column_integral": ("fullpos.vertical", "column_integral"),
-    "conservative_interpolate": ("fullpos.interpolation", "conservative_interpolate"),
-    "crop_area": ("fullpos.area", "crop_area"),
-    "horizontal_interpolate": ("fullpos.interpolation", "horizontal_interpolate"),
-    "load_weights": ("fullpos.regridder", "load_weights"),
-    "masked_surface_interpolate": ("fullpos.masks", "masked_surface_interpolate"),
-    "mass_streamfunction": ("fullpos.vertical", "mass_streamfunction"),
-    "nabla_curl": ("fullpos.operators", "nabla_curl"),
-    "nabla_divergence": ("fullpos.operators", "nabla_divergence"),
-    "nabla_gradient": ("fullpos.operators", "nabla_gradient"),
-    "nabla_laplacian": ("fullpos.operators", "nabla_laplacian"),
-    "ocean_vertical_interpolate": ("fullpos.ocean", "ocean_vertical_interpolate"),
-    "plan_stream_regrid": ("fullpos.interpolation.zarr_io", "plan_stream_regrid"),
-    "plan_worker_pool": ("fullpos.interpolation.zarr_io", "plan_worker_pool"),
-    "regrid": ("fullpos.interpolation.api", "regrid"),
-    "regrid_values": ("fullpos.interpolation.api", "regrid_values"),
-    "regrid_vector": ("fullpos.interpolation", "regrid_vector"),
-    "regrid_zarr": ("fullpos.interpolation.zarr_io", "regrid_zarr"),
-    "save_weights": ("fullpos.regridder", "save_weights"),
-    "shift_longitude": ("fullpos.area", "shift_longitude"),
-    "spectral_filter": ("fullpos.filters", "spectral_filter"),
-    "spectral_fit": ("fullpos.spectral", "spectral_fit"),
-    "spectral_regrid": ("fullpos.interpolation.api", "spectral_regrid"),
-    "spectral_regrid_values": ("fullpos.interpolation.api", "spectral_regrid_values"),
-    "spectral_synthesis": ("fullpos.spectral", "spectral_synthesis"),
-    "stream_regrid": ("fullpos.interpolation.zarr_io", "stream_regrid"),
-    "vertical_conservative_remap": ("fullpos.vertical", "vertical_conservative_remap"),
-    "vertical_interpolate": ("fullpos.vertical", "vertical_interpolate"),
-    "vertical_velocity": ("fullpos.vertical", "vertical_velocity"),
-}
-
-_DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
+_OBJECT_EXPORTS = {
     "Acraneb2CloudOpticsConstants": ("fullpos.physics", "Acraneb2CloudOpticsConstants"),
     "Acraneb2CloudOpticsConstantsLike": ("fullpos.physics", "Acraneb2CloudOpticsConstantsLike"),
     "AcranebCloudOpticsConstants": ("fullpos.physics", "AcranebCloudOpticsConstants"),
@@ -106,6 +23,7 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "AdaptiveVerticalChunker": ("fullpos.vertical", "AdaptiveVerticalChunker"),
     "ApacheConfig": ("fullpos.vertical", "ApacheConfig"),
     "ApacheConfigLike": ("fullpos.vertical", "ApacheConfigLike"),
+    "ArakawaCGrid": ("fullpos.ocean_cgrid", "ArakawaCGrid"),
     "BunkersConfig": ("fullpos.vertical", "BunkersConfig"),
     "BunkersConfigLike": ("fullpos.vertical", "BunkersConfigLike"),
     "CapeBounds": ("fullpos.vertical", "CapeBounds"),
@@ -114,14 +32,31 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "ChunkSeamState": ("fullpos.vertical", "ChunkSeamState"),
     "CooperativeHostLease": ("fullpos.interpolation.zarr_io", "CooperativeHostLease"),
     "CooperativeLedgerSnapshot": ("fullpos.interpolation.zarr_io", "CooperativeLedgerSnapshot"),
+    "CubedSphereGrid": ("fullpos.grids", "CubedSphereGrid"),
+    "CurvilinearGrid": ("fullpos.grids", "CurvilinearGrid"),
+    "DataFootprint": ("fullpos._resource_budget", "DataFootprint"),
     "DryDepositionConstants": ("fullpos.physics", "DryDepositionConstants"),
     "DryDepositionConstantsLike": ("fullpos.physics", "DryDepositionConstantsLike"),
     "EddyDiffusivityConstants": ("fullpos.physics", "EddyDiffusivityConstants"),
     "EddyDiffusivityConstantsLike": ("fullpos.physics", "EddyDiffusivityConstantsLike"),
     "Eqsam4ClimConstants": ("fullpos.physics", "Eqsam4ClimConstants"),
     "Eqsam4ClimConstantsLike": ("fullpos.physics", "Eqsam4ClimConstantsLike"),
+    "FullposArgumentError": ("fullpos.errors", "FullposArgumentError"),
+    "FullposBackendError": ("fullpos.errors", "FullposBackendError"),
+    "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
+    "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
+    "FullposDimensionError": ("fullpos.errors", "FullposDimensionError"),
+    "FullposError": ("fullpos.errors", "FullposError"),
+    "FullposGridError": ("fullpos.errors", "FullposGridError"),
+    "FullposNotImplementedError": ("fullpos.errors", "FullposNotImplementedError"),
+    "FullposNumericalError": ("fullpos.errors", "FullposNumericalError"),
+    "FullposTypeError": ("fullpos.errors", "FullposTypeError"),
+    "FullposValueError": ("fullpos.errors", "FullposValueError"),
+    "HardwareSnapshot": ("fullpos._resource_budget", "HardwareSnapshot"),
+    "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "HybridDynamicsConstants": ("fullpos.vertical", "HybridDynamicsConstants"),
     "HydrostaticStreamState": ("fullpos.vertical", "HydrostaticStreamState"),
+    "LamSpectralTransform": ("fullpos.spectral", "LamSpectralTransform"),
     "LandSurfaceConstants": ("fullpos.physics", "LandSurfaceConstants"),
     "LandSurfaceConstantsLike": ("fullpos.physics", "LandSurfaceConstantsLike"),
     "LowLevelEdrConfig": ("fullpos.physics", "LowLevelEdrConfig"),
@@ -144,16 +79,22 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "MultiLayerEdrConstantsLike": ("fullpos.physics", "MultiLayerEdrConstantsLike"),
     "OceanSkinConfig": ("fullpos.physics", "OceanSkinConfig"),
     "OceanSkinConfigLike": ("fullpos.physics", "OceanSkinConfigLike"),
+    "OperatorCostProfile": ("fullpos._resource_budget", "OperatorCostProfile"),
     "PRECIP_XFU_STATS": ("fullpos.physics", "PRECIP_XFU_STATS"),
     "PblHeightConfig": ("fullpos.physics", "PblHeightConfig"),
     "PblHeightConfigLike": ("fullpos.physics", "PblHeightConfigLike"),
+    "PlannerPolicy": ("fullpos._resource_budget", "PlannerPolicy"),
     "PpExtrapConfig": ("fullpos.vertical", "PpExtrapConfig"),
     "PpExtrapConfigLike": ("fullpos.vertical", "PpExtrapConfigLike"),
     "PpThpwConfig": ("fullpos.vertical", "PpThpwConfig"),
     "PpThpwConfigLike": ("fullpos.vertical", "PpThpwConfigLike"),
+    "ProjectedGrid": ("fullpos.grids", "ProjectedGrid"),
     "PtypeThresholds": ("fullpos.vertical", "PtypeThresholds"),
-    "SimRefMaxConfig": ("fullpos.surface", "SimRefMaxConfig"),
-    "SimReflectivityConfig": ("fullpos.surface", "SimReflectivityConfig"),
+    "Regridder": ("fullpos.regridder", "Regridder"),
+    "RegularLatLonGrid": ("fullpos.grids", "RegularLatLonGrid"),
+    "ResourceBudget": ("fullpos._resource_budget", "ResourceBudget"),
+    "RuntimeConfig": ("fullpos._runtime_config", "RuntimeConfig"),
+    "SpectralFilter": ("fullpos.filters", "SpectralFilter"),
     "StreamRegridPlan": ("fullpos.interpolation.zarr_io", "StreamRegridPlan"),
     "StreamingBudgetAccumulator": ("fullpos.vertical", "StreamingBudgetAccumulator"),
     "StreamingCapeCinAccumulator": ("fullpos.vertical", "StreamingCapeCinAccumulator"),
@@ -167,10 +108,9 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
         "fullpos.vertical",
         "StreamingColumnTracerAccumulator",
     ),
-    "StreamingConservativeRemapAccumulator": (
-        "fullpos.vertical",
-        "StreamingConservativeRemapAccumulator",
-    ),
+    "SimRefMaxConfig": ("fullpos.surface", "SimRefMaxConfig"),
+    "SimReflectivityConfig": ("fullpos.surface", "SimReflectivityConfig"),
+    "StreamingConservativeRemapAccumulator": ("fullpos.vertical", "StreamingConservativeRemapAccumulator"),
     "StreamingFreezingLevelAccumulator": ("fullpos.vertical", "StreamingFreezingLevelAccumulator"),
     "StreamingMassStreamfunctionAccumulator": (
         "fullpos.vertical",
@@ -178,10 +118,7 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "StreamingMemoryEstimate": ("fullpos.vertical", "StreamingMemoryEstimate"),
     "StreamingOceanVerticalAccumulator": ("fullpos.vertical", "StreamingOceanVerticalAccumulator"),
-    "StreamingPrecipitationTypeAccumulator": (
-        "fullpos.vertical",
-        "StreamingPrecipitationTypeAccumulator",
-    ),
+    "StreamingPrecipitationTypeAccumulator": ("fullpos.vertical", "StreamingPrecipitationTypeAccumulator"),
     "StreamingSrhAccumulator": ("fullpos.vertical", "StreamingSrhAccumulator"),
     "StreamingTropopauseAccumulator": ("fullpos.vertical", "StreamingTropopauseAccumulator"),
     "StreamingVerticalInterpAccumulator": ("fullpos.vertical", "StreamingVerticalInterpAccumulator"),
@@ -193,12 +130,14 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "StretchedSpectralFilter": ("fullpos.filters", "StretchedSpectralFilter"),
     "ThermodynamicConstants": ("fullpos.vertical", "ThermodynamicConstants"),
     "TropopauseConfig": ("fullpos.vertical", "TropopauseConfig"),
+    "UnstructuredGrid": ("fullpos.grids", "UnstructuredGrid"),
     "UpperLevelEdrConstants": ("fullpos.physics", "UpperLevelEdrConstants"),
     "UpperLevelEdrConstantsLike": ("fullpos.physics", "UpperLevelEdrConstantsLike"),
     "VfeConfig": ("fullpos.vertical", "VfeConfig"),
     "WindGustConfig": ("fullpos.vertical", "WindGustConfig"),
     "WindGustConfigLike": ("fullpos.vertical", "WindGustConfigLike"),
     "WorkerPoolPlan": ("fullpos.interpolation.zarr_io", "WorkerPoolPlan"),
+    "active_rayon_threads": ("fullpos._resource_budget", "active_rayon_threads"),
     "adjust_vertical_chunk_levels": ("fullpos.vertical", "adjust_vertical_chunk_levels"),
     "agrid_to_cgrid": ("fullpos.ocean_cgrid", "agrid_to_cgrid"),
     "albers_grid": ("fullpos.grids", "albers_grid"),
@@ -206,22 +145,28 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "apply_qm_limiter": ("fullpos.vertical", "apply_qm_limiter"),
     "apply_stretched_filter": ("fullpos.filters", "apply_stretched_filter"),
     "average_interpolate": ("fullpos.interpolation", "average_interpolate"),
+    "backend_info": ("fullpos.diagnostics", "backend_info"),
     "bandpass_spectral_filter": ("fullpos.filters", "bandpass_spectral_filter"),
     "bilinear_interpolate": ("fullpos.interpolation", "bilinear_interpolate"),
     "build_stretched_filter_matrix": ("fullpos.filters", "build_stretched_filter_matrix"),
     "caas_filter": ("fullpos.interpolation", "caas_filter"),
     "cap_saturation_humidity": ("fullpos.vertical", "cap_saturation_humidity"),
     "cartesian_3d_to_uv": ("fullpos.interpolation", "cartesian_3d_to_uv"),
+    "capabilities": ("fullpos.diagnostics", "capabilities"),
     "cesaro_filter_profile": ("fullpos.filters", "cesaro_filter_profile"),
     "cesaro_summation_filter": ("fullpos.filters", "cesaro_summation_filter"),
     "cgrid_divergence": ("fullpos.ocean_cgrid", "cgrid_divergence"),
     "cgrid_to_agrid": ("fullpos.ocean_cgrid", "cgrid_to_agrid"),
     "cgrid_vorticity": ("fullpos.ocean_cgrid", "cgrid_vorticity"),
+    "clear_caches": ("fullpos._runtime_config", "clear_caches"),
     "clip_physical_fields": ("fullpos.surface", "clip_physical_fields"),
     "coerce_multilayer_edr_constants": ("fullpos.physics", "coerce_multilayer_edr_constants"),
     "coerce_upper_level_edr_constants": ("fullpos.physics", "coerce_upper_level_edr_constants"),
     "column_cumsum": ("fullpos.vertical", "column_cumsum"),
+    "column_integral": ("fullpos.vertical", "column_integral"),
+    "conservative_interpolate": ("fullpos.interpolation", "conservative_interpolate"),
     "correct_surface_orography": ("fullpos.surface", "correct_surface_orography"),
+    "crop_area": ("fullpos.area", "crop_area"),
     "ctvtot": ("fullpos.vertical", "ctvtot"),
     "cubed_sphere_grid": ("fullpos.grids", "cubed_sphere_grid"),
     "curvilinear_grid": ("fullpos.grids", "curvilinear_grid"),
@@ -279,10 +224,11 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
         "diagnose_wet_bulb_potential_temperature",
     ),
     "diagnose_wind_gust": ("fullpos.vertical", "diagnose_wind_gust"),
+    "doctor": ("fullpos.diagnostics", "doctor"),
+    "example_dataset": ("fullpos.data", "example_dataset"),
     "fe_interpolate": ("fullpos.interpolation", "fe_interpolate"),
     "fe_longest_diagonal": ("fullpos.interpolation", "fe_longest_diagonal"),
     "filter_spectral_coefficients": ("fullpos.filters", "filter_spectral_coefficients"),
-    "finalize_budget": ("fullpos.vertical", "finalize_budget"),
     "fpfilter_profile": ("fullpos.filters", "fpfilter_profile"),
     "fpint4x_kernel": ("fullpos.interpolation.kernels", "fpint4x_kernel"),
     "fpuv2kp": ("fullpos.spectral", "fpuv2kp"),
@@ -292,12 +238,13 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "from_grid_spec": ("fullpos.grids", "from_grid_spec"),
     "gaussian_filter_profile": ("fullpos.filters", "gaussian_filter_profile"),
     "generic_spectral_filter": ("fullpos.filters", "generic_spectral_filter"),
+    "get_runtime_config": ("fullpos._runtime_config", "get_runtime_config"),
     "gpept": ("fullpos.vertical", "gpept"),
     "gpiet": ("fullpos.vertical", "gpiet"),
     "grid_cell_areas": ("fullpos.interpolation", "grid_cell_areas"),
+    "gridbox_statistics": ("fullpos.interpolation", "gridbox_statistics"),
     "grid_latitudes": ("fullpos.grids", "grid_latitudes"),
     "grid_longitudes": ("fullpos.grids", "grid_longitudes"),
-    "gridbox_statistics": ("fullpos.interpolation", "gridbox_statistics"),
     "healpix_fit": ("fullpos.spectral", "healpix_fit"),
     "healpix_grid": ("fullpos.grids", "healpix_grid"),
     "healpix_interpolate": ("fullpos.interpolation", "healpix_interpolate"),
@@ -305,6 +252,7 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "healpix_synthesis": ("fullpos.spectral", "healpix_synthesis"),
     "healpix_vordiv_synthesis": ("fullpos.spectral", "healpix_vordiv_synthesis"),
     "helmholtz_decomposition": ("fullpos.spectral", "helmholtz_decomposition"),
+    "horizontal_interpolate": ("fullpos.interpolation", "horizontal_interpolate"),
     "horizontal_masked_regular_kernel": (
         "fullpos.interpolation.kernels",
         "horizontal_masked_regular_kernel",
@@ -313,8 +261,8 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
         "fullpos.interpolation.kernels",
         "horizontal_masked_regular_kernel_batch",
     ),
-    "interpolate_3d_points": ("fullpos.vertical", "interpolate_3d_points"),
     "irregular_latlon_grid": ("fullpos.grids", "irregular_latlon_grid"),
+    "interpolate_3d_points": ("fullpos.vertical", "interpolate_3d_points"),
     "is_cubed_sphere_grid": ("fullpos.grids", "is_cubed_sphere_grid"),
     "is_curvilinear_grid": ("fullpos.grids", "is_curvilinear_grid"),
     "is_healpix_grid": ("fullpos.grids", "is_healpix_grid"),
@@ -352,37 +300,62 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "load_filter_matrix": ("fullpos.filters", "load_filter_matrix"),
     "load_scrip_weights": ("fullpos.interpolation.weights_io", "load_scrip_weights"),
     "load_spectral_filter": ("fullpos.filters", "load_spectral_filter"),
+    "load_weights": ("fullpos.regridder", "load_weights"),
     "low_pass_filter_profile": ("fullpos.filters", "low_pass_filter_profile"),
+    "masked_surface_interpolate": ("fullpos.masks", "masked_surface_interpolate"),
+    "mass_streamfunction": ("fullpos.vertical", "mass_streamfunction"),
     "mass_weighted_conservative_interpolate": (
         "fullpos.interpolation",
         "mass_weighted_conservative_interpolate",
     ),
     "mercator_grid": ("fullpos.grids", "mercator_grid"),
     "modify_precipitation_field": ("fullpos.surface", "modify_precipitation_field"),
+    "nabla_curl": ("fullpos.operators", "nabla_curl"),
+    "nabla_divergence": ("fullpos.operators", "nabla_divergence"),
+    "nabla_gradient": ("fullpos.operators", "nabla_gradient"),
+    "nabla_laplacian": ("fullpos.operators", "nabla_laplacian"),
+    "named_grid": ("fullpos.grids", "named_grid"),
     "nearest_interpolate": ("fullpos.interpolation", "nearest_interpolate"),
     "ocean_potential_density": ("fullpos.ocean", "ocean_potential_density"),
     "ocean_sigma_to_depth": ("fullpos.ocean", "ocean_sigma_to_depth"),
+    "ocean_vertical_interpolate": ("fullpos.ocean", "ocean_vertical_interpolate"),
     "parse_healpix_grid": ("fullpos.grids", "parse_healpix_grid"),
     "parse_regular_latlon_grid": ("fullpos.grids", "parse_regular_latlon_grid"),
+    "plan_dynamic_batch_size": ("fullpos._resource_budget", "plan_dynamic_batch_size"),
+    "plan_stream_regrid": ("fullpos.interpolation.zarr_io", "plan_stream_regrid"),
     "plan_vertical_chunk_levels": ("fullpos.vertical", "plan_vertical_chunk_levels"),
+    "plan_worker_pool": ("fullpos.interpolation.zarr_io", "plan_worker_pool"),
     "polar_stereographic_grid": ("fullpos.grids", "polar_stereographic_grid"),
+    "finalize_budget": ("fullpos.vertical", "finalize_budget"),
     "pressure_pp2dint": ("fullpos.vertical", "pressure_pp2dint"),
+    "probe_hardware_snapshot": ("fullpos._resource_budget", "probe_hardware_snapshot"),
     "probe_system_memory": ("fullpos.interpolation.zarr_io", "probe_system_memory"),
     "quadratic12_interpolate": ("fullpos.interpolation", "quadratic12_interpolate"),
     "read_cooperative_ledger": ("fullpos.interpolation.zarr_io", "read_cooperative_ledger"),
+    "regrid": ("fullpos.api", "regrid"),
     "regrid_staggered_vector": ("fullpos.ocean_cgrid", "regrid_staggered_vector"),
+    "regrid_values": ("fullpos.api", "regrid_values"),
+    "regrid_vector": ("fullpos.interpolation", "regrid_vector"),
+    "regrid_zarr": ("fullpos.interpolation.zarr_io", "regrid_zarr"),
+    "resolve_slab_chunk_size": ("fullpos._resource_budget", "resolve_slab_chunk_size"),
+    "resource_budget": ("fullpos._resource_budget", "resource_budget"),
+    "register_xarray_accessor": ("fullpos._xarray_compat", "register_xarray_accessor"),
     "regular_latlon_grid": ("fullpos.grids", "regular_latlon_grid"),
     "remap_model_levels_3d": ("fullpos.vertical", "remap_model_levels_3d"),
+    "reset_runtime_config": ("fullpos._runtime_config", "reset_runtime_config"),
     "restructure_interpolate": ("fullpos.interpolation", "restructure_interpolate"),
     "rotate_tensor_field": ("fullpos.interpolation.horizontal", "rotate_tensor_field"),
     "rotate_vector_field": ("fullpos.interpolation.horizontal", "rotate_vector_field"),
     "rotate_winds_to_grid": ("fullpos.interpolation.horizontal", "rotate_winds_to_grid"),
     "rotated_latlon_grid": ("fullpos.grids", "rotated_latlon_grid"),
+    "runtime_config": ("fullpos._runtime_config", "runtime_config"),
     "sample_trajectories": ("fullpos.vertical", "sample_trajectories"),
+    "scoped_threads": ("fullpos._resource_budget", "scoped_threads"),
     "save_esmf_weights": ("fullpos.interpolation.weights_io", "save_esmf_weights"),
     "save_filter_matrix": ("fullpos.filters", "save_filter_matrix"),
     "save_scrip_weights": ("fullpos.interpolation.weights_io", "save_scrip_weights"),
     "save_spectral_filter": ("fullpos.filters", "save_spectral_filter"),
+    "save_weights": ("fullpos.regridder", "save_weights"),
     "schmidt_coordinates": ("fullpos.schmidt", "schmidt_coordinates"),
     "schmidt_map_factor": ("fullpos.schmidt", "schmidt_map_factor"),
     "schmidt_rotate_winds": ("fullpos.schmidt", "schmidt_rotate_winds"),
@@ -390,19 +363,27 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "schmidt_spectral_regrid": ("fullpos.schmidt", "schmidt_spectral_regrid"),
     "schmidt_spectral_regrid_vector": ("fullpos.schmidt", "schmidt_spectral_regrid_vector"),
     "schmidt_spectral_synthesis": ("fullpos.schmidt", "schmidt_spectral_synthesis"),
+    "set_runtime_config": ("fullpos._runtime_config", "set_runtime_config"),
+    "shift_longitude": ("fullpos.area", "shift_longitude"),
     "solve_spherical_poisson": ("fullpos.mass_correction", "solve_spherical_poisson"),
     "space_view_grid": ("fullpos.grids", "space_view_grid"),
+    "spectral_filter": ("fullpos.filters", "spectral_filter"),
     "spectral_filter_fused": ("fullpos.filters", "spectral_filter_fused"),
     "spectral_flux_divergence": ("fullpos.mass_correction", "spectral_flux_divergence"),
+    "spectral_fit": ("fullpos.spectral", "spectral_fit"),
     "spectral_fit_values": ("fullpos.spectral", "spectral_fit_values"),
     "spectral_norms": ("fullpos.spectral", "spectral_norms"),
+    "spectral_regrid": ("fullpos.api", "spectral_regrid"),
+    "spectral_regrid_values": ("fullpos.api", "spectral_regrid_values"),
     "spectral_streamfunction_velocity_potential": (
         "fullpos.spectral",
         "spectral_streamfunction_velocity_potential",
     ),
+    "spectral_synthesis": ("fullpos.spectral", "spectral_synthesis"),
     "spectral_synthesis_values": ("fullpos.spectral", "spectral_synthesis_values"),
     "spectral_vordiv": ("fullpos.spectral", "spectral_vordiv"),
     "spectral_wind_synthesis": ("fullpos.spectral", "spectral_wind_synthesis"),
+    "stream_regrid": ("fullpos.interpolation.zarr_io", "stream_regrid"),
     "stretched_map_factor": ("fullpos.spectral", "stretched_map_factor"),
     "tabulate_mcica_xcw": ("fullpos.physics", "tabulate_mcica_xcw"),
     "to_grid_spec": ("fullpos.grids", "to_grid_spec"),
@@ -413,11 +394,16 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
     "verderfe": ("fullpos.vertical", "verderfe"),
     "verints": ("fullpos.vertical", "verints"),
     "vertical_capabilities": ("fullpos.vertical", "vertical_capabilities"),
+    "vertical_conservative_remap": ("fullpos.vertical", "vertical_conservative_remap"),
+    "vertical_interpolate": ("fullpos.vertical", "vertical_interpolate"),
+    "vertical_velocity": ("fullpos.vertical", "vertical_velocity"),
     "voronoi_interpolate": ("fullpos.interpolation", "voronoi_interpolate"),
+    "wave_smooth": ("fullpos.data", "wave_smooth"),
 }
 
-_CANONICAL_SUBMODULES: frozenset[str] = frozenset(
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
     {
+        "api",
         "area",
         "cli",
         "data",
@@ -443,9 +429,7 @@ _CANONICAL_SUBMODULES: frozenset[str] = frozenset(
     }
 )
 
-_LAZY_SUBMODULES: frozenset[str] = _CANONICAL_SUBMODULES | frozenset({"api"})
-
-__all__ = sorted((*_OBJECT_EXPORTS, *_CANONICAL_SUBMODULES, "__version__"))
+__all__ = sorted((*_OBJECT_EXPORTS, "__version__"))
 
 if TYPE_CHECKING:
     from . import (
@@ -476,7 +460,7 @@ if TYPE_CHECKING:
     from ._xarray_compat import (
         register_xarray_accessor as register_xarray_accessor,
     )
-    from .interpolation.api import (
+    from .api import (
         regrid as regrid,
         regrid_values as regrid_values,
         spectral_regrid as spectral_regrid,
@@ -875,27 +859,13 @@ if TYPE_CHECKING:
     )
 
 
-def _resolve_target(module_name: str, object_name: str) -> Any:
-    return getattr(import_module(module_name), object_name)
-
-
 def __getattr__(name: str) -> Any:
     target = _OBJECT_EXPORTS.get(name)
     if target is not None:
         module_name, object_name = target
-        value = _resolve_target(module_name, object_name)
+        value = getattr(import_module(module_name), object_name)
         globals()[name] = value
         return value
-    deprecated_target = _DEPRECATED_EXPORTS.get(name)
-    if deprecated_target is not None:
-        module_name, object_name = deprecated_target
-        warnings.warn(
-            f"Importing {name!r} from 'fullpos' is deprecated and will be removed in "
-            f"fullpos 1.0; use 'from {module_name} import {object_name}' instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
-        return _resolve_target(module_name, object_name)
     if name in _LAZY_SUBMODULES:
         mod = import_module(f".{name}", __name__)
         globals()[name] = mod
@@ -904,7 +874,7 @@ def __getattr__(name: str) -> Any:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(__all__))
+    return sorted(set(globals()) | set(__all__) | set(_LAZY_SUBMODULES))
 
 
 from ._xarray_compat import _install_accessor_hook as _install_accessor_hook  # noqa: E402
