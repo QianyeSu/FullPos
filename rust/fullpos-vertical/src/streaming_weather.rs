@@ -532,6 +532,7 @@ impl StreamingFreezingLevelAccumulator {
                         if can_early_exit && tile.done[lj] != 0 {
                             record_freezing_t_state(&mut tile.t_state[lj], t_k);
                             if (tile.t_state[lj] & FZ_GAP) != 0 {
+                                tile_done += 1;
                                 break;
                             }
                             continue;
@@ -539,13 +540,9 @@ impl StreamingFreezingLevelAccumulator {
                         let p0 = ak[k_glob] + bk[k_glob] * ps_j;
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                         let q_k = q_chunk.map_or(0.0, |q| clamp_finite_nonneg(q.get_f64(off + lk)));
-                        let was_done = tile.done[lj] != 0;
-                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_j), (t_k, q_k))
-                            && !was_done
-                        {
-                            tile_done += 1;
-                        }
+                        tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_j), (t_k, q_k));
                         if (tile.t_state[lj] & FZ_GAP) != 0 {
+                            tile_done += 1;
                             break;
                         }
                     }
@@ -590,6 +587,7 @@ impl StreamingFreezingLevelAccumulator {
                         if can_early_exit && tile.done[lj] != 0 {
                             record_freezing_t_state(&mut tile.t_state[lj], t_k);
                             if (tile.t_state[lj] & FZ_GAP) != 0 {
+                                tile_done += 1;
                                 active_cols -= 1;
                             }
                             continue;
@@ -598,13 +596,9 @@ impl StreamingFreezingLevelAccumulator {
                         let p0 = a0 + b0 * ps_j;
                         let p1 = a1 + b1 * ps_j;
                         let q_k = q_row.map_or(0.0, |q| clamp_finite_nonneg(q[lj]));
-                        let was_done = tile.done[lj] != 0;
-                        if tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_row[lj]), (t_k, q_k))
-                            && !was_done
-                        {
-                            tile_done += 1;
-                        }
+                        tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_row[lj]), (t_k, q_k));
                         if (tile.t_state[lj] & FZ_GAP) != 0 {
+                            tile_done += 1;
                             active_cols -= 1;
                         }
                     }
