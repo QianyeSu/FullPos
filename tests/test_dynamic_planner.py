@@ -1198,3 +1198,179 @@ def test_two_stage_rechunk_zarr_group_temp_store_and_oversized_outer_chunks(tmp_
     assert len(repo_tmp.commits) == 1
     np.testing.assert_allclose(res_ic2["t"].values, ref.values)
     res_ic2.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX UID, permissions, and O_NOFOLLOW semantics")
+def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fcntl
+    import stat
+
+    from fullpos.interpolation import zarr_io
+    from fullpos.interpolation.zarr_io import default_cooperative_ledger_dir
+
+    uid = os.geteuid()
+
+    # 1. Default ledger directory is UID-scoped and respects safe 0o700 XDG_RUNTIME_DIR
+    monkeypatch.delenv("FULLPOS_HOST_LEDGER_DIR", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    default_dir = default_cooperative_ledger_dir()
+    assert str(uid) in str(default_dir)
+    assert default_dir.name == f"fullpos_host_ledger_{uid}"
+
+    safe_xdg = tmp_path / "xdg_safe"
+    safe_xdg.mkdir(mode=0o700)
+    os.chmod(safe_xdg, 0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(safe_xdg))
+    xdg_resolved = default_cooperative_ledger_dir()
+    assert xdg_resolved == safe_xdg / f"fullpos_host_ledger_{uid}"
+
+    # Unsafe (world-writable or symlinked) XDG_RUNTIME_DIR must not be trusted
+    unsafe_xdg = tmp_path / "xdg_unsafe"
+    unsafe_xdg.mkdir()
+    os.chmod(unsafe_xdg, 0o777)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(unsafe_xdg))
+    assert default_cooperative_ledger_dir().parent != unsafe_xdg
+
+    symlink_xdg = tmp_path / "xdg_symlink"
+    os.symlink(safe_xdg, symlink_xdg)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(symlink_xdg))
+    assert default_cooperative_ledger_dir().parent != symlink_xdg
+
+    # Explicit override and FULLPOS_HOST_LEDGER_DIR still resolve as requested
+    explicit_dir = tmp_path / "explicit_ledger"
+    monkeypatch.setenv("FULLPOS_HOST_LEDGER_DIR", str(explicit_dir))
+    assert default_cooperative_ledger_dir() == explicit_dir
+    other_dir = tmp_path / "other_ledger"
+    assert default_cooperative_ledger_dir(other_dir) == other_dir
+    monkeypatch.delenv("FULLPOS_HOST_LEDGER_DIR", raising=False)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+
+    # 2. CooperativeHostLease creates directory with 0o700 and lease file with 0o600, using O_EXCL | O_NOFOLLOW
+    created_dir = tmp_path / "fresh_ledger"
+    observed_flags: list[int] = []
+    real_open = os.open
+
+    def _spy_open(path, flags, *args, **kwargs):
+        if Path(path).parent == created_dir:
+            observed_flags.append(flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(zarr_io.os, "open", _spy_open)
+    with CooperativeHostLease(reserved_bytes=1024 * 1024, workers=1, ledger_dir=created_dir) as lease:
+        assert stat.S_IMODE(os.lstat(created_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.lstat(lease.path).st_mode) == 0o600
+        assert observed_flags
+        assert observed_flags[0] & os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            assert observed_flags[0] & os.O_NOFOLLOW
+    monkeypatch.setattr(zarr_io.os, "open", real_open)
+
+    # 3. Symlinked lease file inside ledger_dir is ignored (never opened/locked/unlinked)
+    ledger_dir = tmp_path / "symlink_test_ledger"
+    ledger_dir.mkdir(mode=0o700)
+    os.chmod(ledger_dir, 0o700)
+    canary_target = tmp_path / "canary_secret.txt"
+    canary_target.write_text("do-not-touch", encoding="utf-8")
+    canary_fd = os.open(canary_target, os.O_RDWR)
+    try:
+        fcntl.flock(canary_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        symlink_lease = ledger_dir / "lease.1.1048576.2.abcdef012345.lock"
+        os.symlink(canary_target, symlink_lease)
+
+        snap = read_cooperative_ledger(ledger_dir)
+        assert snap.active_leases == 0
+        assert snap.reserved_bytes == 0
+        assert snap.reserved_cpus == 0
+        assert canary_target.exists()
+        assert symlink_lease.is_symlink()
+
+        # Verify O_NOFOLLOW still rejects symlink even if lstat race occurs
+        if hasattr(os, "O_NOFOLLOW"):
+            real_lstat = os.lstat
+
+            def _raced_lstat(path, *args, **kwargs):
+                if Path(path) == symlink_lease:
+                    return real_lstat(canary_target, *args, **kwargs)
+                return real_lstat(path, *args, **kwargs)
+
+            monkeypatch.setattr(zarr_io.os, "lstat", _raced_lstat)
+            raced_snap = read_cooperative_ledger(ledger_dir)
+            monkeypatch.setattr(zarr_io.os, "lstat", real_lstat)
+            assert raced_snap.active_leases == 0
+            assert raced_snap.reserved_bytes == 0
+            assert canary_target.exists()
+    finally:
+        fcntl.flock(canary_fd, fcntl.LOCK_UN)
+        os.close(canary_fd)
+
+    # 4. Non-regular file (FIFO) and oversized/malformed reservation filenames are safely ignored
+    fifo_lease = ledger_dir / "lease.2.2048.1.112233445566.lock"
+    os.mkfifo(fifo_lease)
+    huge_lease = ledger_dir / f"lease.3.{'9' * 30}.999999999999.aabbccddeeff.lock"
+    huge_lease.write_text("bogus", encoding="utf-8")
+    snap_misc = read_cooperative_ledger(ledger_dir)
+    assert snap_misc.active_leases == 0
+    assert snap_misc.reserved_bytes == 0
+    assert snap_misc.reserved_cpus == 0
+    assert fifo_lease.exists()
+
+    # 5. World-writable, group-writable, symlinked, and wrong-UID ledger directories are rejected
+    world_dir = tmp_path / "world_writable_ledger"
+    world_dir.mkdir()
+    os.chmod(world_dir, 0o777)
+    with pytest.raises(PermissionError, match="group/world-writable"):
+        CooperativeHostLease(reserved_bytes=1024, ledger_dir=world_dir)
+    with pytest.warns(UserWarning, match="group/world-writable"):
+        assert read_cooperative_ledger(world_dir).active_leases == 0
+
+    group_dir = tmp_path / "group_writable_ledger"
+    group_dir.mkdir()
+    os.chmod(group_dir, 0o770)
+    with pytest.raises(PermissionError, match="group/world-writable"):
+        CooperativeHostLease(reserved_bytes=1024, ledger_dir=group_dir)
+    with pytest.warns(UserWarning, match="group/world-writable"):
+        assert read_cooperative_ledger(group_dir).active_leases == 0
+
+    symlink_dir = tmp_path / "symlink_ledger_dir"
+    os.symlink(ledger_dir, symlink_dir)
+    with pytest.raises(PermissionError, match="symlink"):
+        CooperativeHostLease(reserved_bytes=1024, ledger_dir=symlink_dir)
+    with pytest.warns(UserWarning, match="symlink"):
+        assert read_cooperative_ledger(symlink_dir).active_leases == 0
+
+    # Wrong-UID directory (simulated via mocked os.lstat)
+    other_uid_dir = tmp_path / "wrong_uid_ledger"
+    other_uid_dir.mkdir(mode=0o700)
+    os.chmod(other_uid_dir, 0o700)
+    real_lstat = os.lstat
+    real_st = real_lstat(other_uid_dir)
+    fake_st = os.stat_result(
+        (
+            real_st.st_mode,
+            real_st.st_ino,
+            real_st.st_dev,
+            real_st.st_nlink,
+            uid + 1,
+            real_st.st_gid,
+            real_st.st_size,
+            real_st.st_atime,
+            real_st.st_mtime,
+            real_st.st_ctime,
+        )
+    )
+
+    def _wrong_uid_lstat(path, *args, **kwargs):
+        if Path(path) == other_uid_dir:
+            return fake_st
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(zarr_io.os, "lstat", _wrong_uid_lstat)
+    with pytest.raises(PermissionError, match="owned by UID"):
+        CooperativeHostLease(reserved_bytes=1024, ledger_dir=other_uid_dir)
+    with pytest.warns(UserWarning, match="owned by UID"):
+        assert read_cooperative_ledger(other_uid_dir).active_leases == 0
+    monkeypatch.setattr(zarr_io.os, "lstat", real_lstat)
+
