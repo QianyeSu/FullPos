@@ -323,6 +323,304 @@ assert isinstance(ds.fp, xa.FullposDatasetAccessor)
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
+def _run_subprocess(code: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{_REPO_SRC}{os.pathsep}{existing}" if existing else str(_REPO_SRC)
+    return subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_auto_register_when_xarray_imported_before_fullpos() -> None:
+    code = """
+import sys
+import warnings
+import xarray as xr
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    import fullpos
+
+assert not caught, f"unexpected warnings: {[str(w.message) for w in caught]}"
+assert "fullpos._fullpos_rs" not in sys.modules
+assert not any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+
+da = xr.DataArray([1.0, 2.0], dims=("x",))
+ds = xr.Dataset({"a": da})
+assert isinstance(da.fp, fullpos.FullposDataArrayAccessor)
+assert isinstance(ds.fp, fullpos.FullposDatasetAccessor)
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_auto_register_when_xarray_imported_after_fullpos() -> None:
+    code = """
+import sys
+import warnings
+import fullpos
+
+blocked_initial = sorted(
+    {"numpy", "xarray", "pandas", "dask", "zarr", "fullpos.xarray_accessor", "fullpos._fullpos_rs"}
+    & set(sys.modules)
+)
+assert not blocked_initial, f"unexpected eager imports on import fullpos: {blocked_initial}"
+assert any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    import xarray as xr
+
+assert not caught, f"unexpected warnings on import xarray: {[str(w.message) for w in caught]}"
+assert "fullpos._fullpos_rs" not in sys.modules
+assert not any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+assert type(xr.__loader__).__name__ != "_PostExecLoader"
+
+da = xr.DataArray([1.0, 2.0], dims=("x",))
+ds = xr.Dataset({"a": da})
+assert isinstance(da.fp, fullpos.FullposDataArrayAccessor)
+assert isinstance(ds.fp, fullpos.FullposDatasetAccessor)
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_auto_register_missing_xarray_is_safe() -> None:
+    code = """
+import importlib.abc
+import sys
+
+class _BlockXarray(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "xarray" or fullname.startswith("xarray."):
+            raise ModuleNotFoundError("No module named 'xarray'", name="xarray")
+        return None
+
+sys.meta_path.insert(0, _BlockXarray())
+
+import fullpos
+
+assert "xarray" not in sys.modules
+assert "fullpos._fullpos_rs" not in sys.modules
+
+try:
+    import xarray  # noqa: F401
+except ModuleNotFoundError as exc:
+    assert exc.name == "xarray"
+else:
+    raise AssertionError("expected ModuleNotFoundError when xarray is missing")
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_auto_register_skips_preexisting_fp_collision_and_allows_force_override() -> None:
+    code = """
+import xarray as xr
+
+@xr.register_dataarray_accessor("fp")
+class ThirdPartyDA:
+    def __init__(self, obj):
+        self._obj = obj
+
+@xr.register_dataset_accessor("fp")
+class ThirdPartyDS:
+    def __init__(self, obj):
+        self._obj = obj
+
+import fullpos
+
+da = xr.DataArray([1.0, 2.0], dims=("x",))
+ds = xr.Dataset({"a": da})
+assert isinstance(da.fp, ThirdPartyDA)
+assert isinstance(ds.fp, ThirdPartyDS)
+
+fullpos.register_xarray_accessor(force=True)
+da2 = xr.DataArray([1.0, 2.0], dims=("x",))
+ds2 = xr.Dataset({"a": da2})
+assert isinstance(da2.fp, fullpos.FullposDataArrayAccessor)
+assert isinstance(ds2.fp, fullpos.FullposDatasetAccessor)
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_auto_register_custom_loader_without_exec_module_fallback() -> None:
+    code = """
+import importlib.abc
+import importlib.machinery
+import sys
+import types
+
+class _LegacyLoader:
+    def load_module(self, fullname):
+        mod = types.ModuleType(fullname)
+        mod.__loader__ = self
+        mod.SENTINEL = "legacy_ok"
+        sys.modules[fullname] = mod
+        return mod
+
+class _LegacyFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "xarray":
+            return importlib.machinery.ModuleSpec(fullname, _LegacyLoader())
+        return None
+
+sys.meta_path.insert(0, _LegacyFinder())
+
+import fullpos
+import xarray as xr
+
+assert xr.SENTINEL == "legacy_ok"
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_find_spec_probe_does_not_disarm_auto_register() -> None:
+    code = """
+import importlib.abc
+import importlib.util
+import sys
+import fullpos
+
+class _CountingFinder(importlib.abc.MetaPathFinder):
+    def __init__(self):
+        self.xarray_calls = 0
+
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "xarray":
+            self.xarray_calls += 1
+        return None
+
+leading_finder = _CountingFinder()
+sys.meta_path.insert(0, leading_finder)
+
+spec = importlib.util.find_spec("xarray")
+assert spec is not None
+assert "xarray" not in sys.modules
+assert any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+assert leading_finder.xarray_calls == 1, f"expected 1 call, got {leading_finder.xarray_calls}"
+
+import xarray as xr
+
+assert leading_finder.xarray_calls == 2, f"expected 2 calls, got {leading_finder.xarray_calls}"
+assert not any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+
+da = xr.DataArray([1.0, 2.0], dims=("x",))
+ds = xr.Dataset({"a": da})
+assert isinstance(da.fp, fullpos.FullposDataArrayAccessor)
+assert isinstance(ds.fp, fullpos.FullposDatasetAccessor)
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_auto_register_partial_mock_xarray_does_not_raise() -> None:
+    code = """
+import importlib.abc
+import importlib.machinery
+import sys
+import fullpos
+
+class _MockXarrayLoader(importlib.abc.Loader):
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        module.SENTINEL = "partial_mock"
+
+class _MockXarrayFinder(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "xarray":
+            return importlib.machinery.ModuleSpec(fullname, _MockXarrayLoader())
+        return None
+
+sys.meta_path.insert(1, _MockXarrayFinder())
+
+import xarray as xr
+
+assert xr.SENTINEL == "partial_mock"
+assert not hasattr(xr, "DataArray")
+assert not any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_auto_register_keeps_hook_when_xarray_half_initialized() -> None:
+    code = """
+import sys
+import types
+
+sys.modules["xarray"] = types.ModuleType("xarray")
+
+import fullpos
+
+assert any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+
+del sys.modules["xarray"]
+import xarray as xr
+
+assert not any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+da = xr.DataArray([1.0, 2.0], dims=("x",))
+ds = xr.Dataset({"a": da})
+assert isinstance(da.fp, fullpos.FullposDataArrayAccessor)
+assert isinstance(ds.fp, fullpos.FullposDatasetAccessor)
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_auto_register_skips_during_interpreter_finalization() -> None:
+    code = """
+import sys
+import xarray as xr
+import fullpos._xarray_compat as xc
+
+called = []
+orig_register = xc.register_xarray_accessor
+orig_is_finalizing = sys.is_finalizing
+try:
+    xc.register_xarray_accessor = lambda *a, **kw: called.append((a, kw))
+    sys.is_finalizing = lambda: True
+    xc._try_auto_register_accessor()
+finally:
+    xc.register_xarray_accessor = orig_register
+    sys.is_finalizing = orig_is_finalizing
+
+assert not called, f"register_xarray_accessor should not run during shutdown: {called}"
+assert xr is not None
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_manual_register_cleans_up_pending_hook() -> None:
+    code = """
+import sys
+import fullpos
+
+assert any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+fullpos.register_xarray_accessor("_custom_manual_fp")
+assert not any(type(f).__name__ == "_AccessorImportHook" for f in sys.meta_path)
+
+import xarray as xr
+da = xr.DataArray([1.0, 2.0], dims=("x",))
+assert hasattr(da, "_custom_manual_fp")
+assert not hasattr(da, "fp")
+"""
+    proc = _run_subprocess(code)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
 def test_register_xarray_accessor_custom_name_and_collision_policy() -> None:
     from fullpos.xarray_accessor import (
         FullposDataArrayAccessor,
