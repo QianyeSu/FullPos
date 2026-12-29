@@ -620,6 +620,334 @@ fn eval_strato_zra(ph: f64, ptrop: f64, ptropup: f64, ed: &EddyDiffusivityConsta
     }
 }
 
+struct VdfexcuColParams {
+    rd: f64,
+    rg: f64,
+    cpd: f64,
+    retv: f64,
+    rlvtt: f64,
+    rkappa: f64,
+    zrg: f64,
+    zrcpd: f64,
+    sfc: SurfaceParams,
+    ed: EddyDiffusivityConstants,
+}
+
+/// Non-generic `f64` per-column `VDFEXCU` physics core shared across all `(C, T)` instantiations
+/// of [`run_vdfexcu_with_tc`], keeping compiled `.text` compact while preserving bit-exact parity.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn vdfexcu_col_f64(
+    nlev: usize,
+    u_col: &[f64],
+    v_col: &[f64],
+    t_col: &[f64],
+    q_col: &[f64],
+    pf_col: &[f64],
+    gf_col: &[f64],
+    cptgz_col: &[f64],
+    lw_col: Option<&[f64]>,
+    sw_col: Option<&[f64]>,
+    pri_col: Option<&[f64]>,
+    ph_col: &[f64],
+    gh_col: &[f64],
+    z0m_j: f64,
+    kmfl_j: f64,
+    khfl_j: f64,
+    kqfl_j: f64,
+    khvfl_j: f64,
+    k_inv_j: u32,
+    k_cb: u32,
+    k_ct: u32,
+    pbl_type_j: u8,
+    p: &VdfexcuColParams,
+    km_out: &mut [f64],
+    kh_out: &mut [f64],
+    cfm_out: &mut [f64],
+    cfh_out: &mut [f64],
+) -> i32 {
+    let rd = p.rd;
+    let rg = p.rg;
+    let cpd = p.cpd;
+    let retv = p.retv;
+    let rlvtt = p.rlvtt;
+    let rkappa = p.rkappa;
+    let zrg = p.zrg;
+    let zrcpd = p.zrcpd;
+    let rkap = p.sfc.rkap;
+    let repdu2 = p.sfc.repdu2;
+    let repust = p.sfc.repust;
+    let rcdhalf = p.sfc.rcdhalf;
+    let rcheta = p.sfc.rcheta;
+    let rchetb = p.sfc.rchetb;
+    let ed = p.ed;
+    let zeps = ed.zeps;
+    let zdtv_min_k = ed.zdtv_min_k;
+
+    let has_inv = k_inv_j != NO_LEVEL_U32;
+    let iinv = k_inv_j as usize;
+    let valid_inv = has_inv && iinv < (nlev - 1);
+
+    let zust = clamp_min_nan(clamp_min_nan(kmfl_j, 0.0).sqrt(), repust);
+    let mut zl = 1.0_f64;
+    if khvfl_j.is_nan() {
+        zl = f64::NAN;
+    } else if khvfl_j < 0.0 {
+        let t_bot = t_col[nlev - 1];
+        zl = (zust * zust * zust) * t_bot / (rkap * rg * (khvfl_j - zeps));
+        zl = clamp_min_nan(zl.abs(), ZEPSILON).copysign(zl);
+    }
+
+    // Stratocumulus cloud-top radiative flux jump [K m s-1] (`KPBLTYPE == 2`).
+    let mut zdradflx = 0.0_f64;
+    if has_inv && pbl_type_j == 2 && iinv >= 2 && iinv <= nlev {
+        let rad_cur = lw_col.map_or(0.0, |a| a[iinv - 1]) + sw_col.map_or(0.0, |a| a[iinv - 1]);
+        let rad_above = lw_col.map_or(0.0, |a| a[iinv - 2]) + sw_col.map_or(0.0, |a| a[iinv - 2]);
+        let dgeoh = gh_col[iinv - 1] - gh_col[iinv];
+        zdradflx = clamp_min_nan(-min_nan(rad_cur, rad_above) * dgeoh * zrg / ed.rpldare, 0.0);
+    }
+
+    // Stable boundary layer height (`ZPBLHEIGHT`) for `PKHVFL > 0`.
+    let mut zpblheight = if khvfl_j.is_nan() { f64::NAN } else { 0.0_f64 };
+    if khvfl_j > 0.0 {
+        let g_bot = gf_col[nlev - 1];
+        let zsvbot = cpd * t_col[nlev - 1] * (1.0 + retv * q_col[nlev - 1]) + g_bot + zeps;
+        let mut zrib = 0.0_f64;
+        for k in (0..(nlev - 1)).rev() {
+            let g_k = gf_col[k];
+            let zsv = cpd * t_col[k] * (1.0 + retv * q_col[k]) + g_k;
+            let uk = u_col[k];
+            let vk = v_col[k];
+            let zdu2 = clamp_min_nan(uk * uk + vk * vk, repdu2);
+            let zdroro = (zsv - zsvbot) / (zsv - g_k);
+            let zrilev = (g_k - g_bot) * zdroro / zdu2;
+            if zrilev.is_nan() || zrib.is_nan() || g_k.is_nan() || g_bot.is_nan() {
+                zpblheight = f64::NAN;
+                break;
+            }
+            if zrilev > ed.zricri {
+                let g_below = gf_col[k + 1];
+                zpblheight = ((zrilev - ed.zricri) * g_below + (ed.zricri - zrib) * g_k)
+                    / ((zrilev - zrib) * rg);
+                break;
+            }
+            zrib = zrilev;
+        }
+    }
+
+    let (k_trop_1idx, trop_nan) = match troplev_stability_col_checked(
+        t_col,
+        pf_col,
+        rd,
+        rg,
+        rkappa,
+        ed.troplev_n2_threshold,
+        ed.troplev_p_min_pa,
+        ed.troplev_p_max_pa,
+    ) {
+        Ok(k) => (k.clamp(1, nlev), false),
+        Err(k_nan) => (k_nan.clamp(1, nlev), true),
+    };
+
+    let ptrop_raw = if trop_nan {
+        f64::NAN
+    } else {
+        pf_col[k_trop_1idx - 1]
+    };
+    let (ptrop, ptropup) = if ed.truncate_ptrop_pa {
+        let pt = ptrop_raw.trunc();
+        (pt, (pt - ed.trop_press_diff_pa).trunc())
+    } else {
+        (ptrop_raw, ptrop_raw - ed.trop_press_diff_pa)
+    };
+
+    let shf = cpd * khfl_j;
+    let lhf = rlvtt * kqfl_j;
+    let zml = if has_inv && iinv < nlev {
+        gh_col[iinv] * zrg
+    } else {
+        0.0
+    };
+
+    for k in (0..(nlev - 1)).rev() {
+        let g0 = gf_col[k];
+        let g1 = gf_col[k + 1];
+        let zmgeom = g0 - g1;
+        let du = u_col[k] - u_col[k + 1];
+        let dv = v_col[k] - v_col[k + 1];
+        let zdu2 = clamp_min_nan(du * du + dv * dv, repdu2);
+        let zdudz = zdu2.sqrt() / zmgeom * rg;
+
+        let q0 = q_col[k];
+        let q1 = q_col[k + 1];
+        let t0 = t_col[k];
+        let t1 = t_col[k + 1];
+
+        let zri = if let Some(pri_c) = pri_col {
+            pri_c[k]
+        } else {
+            let c0 = cptgz_col[k];
+            let c1 = cptgz_col[k + 1];
+            let zdroro = 2.0 * (c0 - c1) / (c0 + c1 - g0 - g1) + retv * (q0 - q1);
+            zmgeom * zdroro / zdu2
+        };
+
+        let zzh = 0.5 * zrg * (g0 + g1) + z0m_j;
+
+        let (mut pcfm, mut pcfh, pcfmst, pcfhst) = if zri.is_nan() {
+            (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
+        } else if zri > 0.0 {
+            let mut zklent = if zpblheight.is_nan() || g0.is_nan() {
+                f64::NAN
+            } else if g0 * zrg <= zpblheight {
+                clamp_nan(
+                    ed.stable_l_pbl_factor * zpblheight * ed.rplrg,
+                    ed.lmin_m,
+                    ed.lmax_stable_m,
+                )
+            } else {
+                ed.lmin_m
+            };
+            zklent /= ed.rplrg;
+            let zklen2 = rkap * zzh * zklent / (rkap * zzh + zklent);
+            let zklen2_sq = zklen2 * zklen2;
+            let zscf = (1.0 + ed.zcd * zri).sqrt();
+            let zifltgm = 1.0 / (1.0 + 2.0 * ed.zcb * zri / zscf);
+            let zifltgh = 1.0 / (1.0 + 2.0 * ed.zcb * zri * zscf);
+            let cm = zdudz * zklen2_sq * zifltgm;
+            let ch = zdudz * zklen2_sq * zifltgh;
+
+            let zphim = phi_m_stable_raw(zri, rcheta);
+            let zphih = phi_h_stable_raw(zri, rchetb);
+            let zifmom = 1.0 / (zphim * zphim);
+            let zifmoh = 1.0 / (zphim * zphih);
+            let cmst = zdudz * zklen2_sq * zifmom;
+            let chst = zdudz * zklen2_sq * zifmoh;
+            (cm, ch, cmst, chst)
+        } else {
+            let zklent = ed.plam;
+            let zklen2 = rkap * zzh * zklent / (rkap * zzh + zklent);
+            let zklen2_sq = zklen2 * zklen2;
+            let zphim = phi_m_unstable_raw(zri, rcdhalf);
+            let zphih = phi_h_unstable_raw(zri, rcdhalf);
+            let zifmom = 1.0 / (zphim * zphim);
+            let zifmoh = 1.0 / (zphim * zphih);
+            (
+                zdudz * zklen2_sq * zifmom,
+                zdudz * zklen2_sq * zifmoh,
+                0.0,
+                0.0,
+            )
+        };
+
+        // Mixed layer parametrization (Fortran `JK = k + 1 > IINV && IINV < KLEV - 1`).
+        if valid_inv && (k + 1) > iinv {
+            let zz = gh_col[k + 1] * zrg;
+            let zdh = zz / clamp_min_nan(zml, ZEPSILON);
+            let zdl = zz / zl;
+            let base_h = 1.0 - ed.businger_heat_coeff * zdl;
+            let base_m = 1.0 - ed.businger_mom_coeff * zdl;
+
+            let omz = 1.0 - zdh;
+            let omz2 = omz * omz;
+            let mut zznorm = zz * omz2;
+            if pbl_type_j >= 2
+                && k_cb != NO_LEVEL_U32
+                && k_ct != NO_LEVEL_U32
+                && k_cb > k_ct + 1
+                && shf < ed.cloud_shf_threshold
+                && -shf < -ed.cloud_shf_lhf_ratio * lhf
+            {
+                let zdh_cb = clamp_max_nan(
+                    zz / clamp_min_nan(gh_col[k_cb as usize] * zrg, ZEPSILON),
+                    1.0,
+                );
+                let omcb = 1.0 - zdh_cb;
+                zznorm = zz * omz2 * omz2 + zz * omcb * omcb;
+            }
+
+            pcfh = if base_h > 0.0 {
+                rkap / base_h.powf(-ZCONS13) * zust * zznorm
+            } else if base_h.is_nan() || zust.is_nan() || zznorm.is_nan() {
+                f64::NAN
+            } else {
+                // OpenIFS CY50R1 `vdfexcu.F90:463,530`: finite inputs with `PKHVFL >= 0`
+                // (`ZL = 1`) in `JK > IINV` yield domain-negative `(1 - 39*ZDL)**(-1/3)`
+                // which Fortran `MIN(PCFH, RKMAX)` caps to `k_max_m2_s`. Preserve exact
+                // finite-input Fortran parity while strictly propagating genuine input NaNs.
+                ed.k_max_m2_s
+            };
+            pcfm = if base_m > 0.0 {
+                rkap / base_m.powf(-ZCONS13) * zust * zznorm
+            } else if base_m.is_nan() || zust.is_nan() || zznorm.is_nan() {
+                f64::NAN
+            } else {
+                ed.k_max_m2_s
+            };
+
+            if pbl_type_j == 2 && zml > 0.0 {
+                let zvsc = (rg / t0 * zml * zdradflx).powf(ZCONS13);
+                let zkcld = ed.sc_k_factor * rkap * zvsc * (zz * zz) / zml
+                    * clamp_min_nan(1.0 - zz / zml, 0.0).sqrt();
+                pcfh += zkcld;
+                pcfm += zkcld;
+            }
+        }
+
+        // Entrainment at inversion interface (`JK = k + 1 == IINV`).
+        if valid_inv && (k + 1) == iinv && k > 0 {
+            let mut zwtventr = -ed.zentrsfc * khvfl_j;
+            if pbl_type_j == 2 {
+                zwtventr += ed.zentrrad * zdradflx;
+            }
+            zwtventr = clamp_min_nan(zwtventr, 0.0);
+
+            let zdtv = (cptgz_col[k - 1] - cptgz_col[k]) * zrcpd
+                + retv * 0.5 * (q_col[k - 1] - q0) * (t0 + t_col[k - 1]);
+
+            let zkh = if !zwtventr.is_finite() || !zdtv.is_finite() {
+                f64::NAN
+            } else if zdtv > zdtv_min_k {
+                zwtventr * (gf_col[k - 1] - g0) * zrg / zdtv
+            } else {
+                0.0
+            };
+            pcfh = zkh;
+            pcfm = zkh;
+        }
+
+        pcfh = clamp_max_nan(pcfh, ed.k_max_m2_s);
+        pcfm = clamp_max_nan(pcfm, ed.k_max_m2_s);
+
+        let ph = ph_col[k + 1];
+        if ed.lrdiff_strato && ed.ndiff_strato != 0 && zri > ed.strato_ri_crit {
+            let zra = eval_strato_zra(ph, ptrop, ptropup, &ed);
+            if ed.ndiff_strato == 1 {
+                pcfh *= zra;
+                pcfm *= zra;
+            } else {
+                let zra_c = clamp_nan(zra, 0.0, 1.0);
+                pcfh = pcfh * zra_c + pcfhst * (1.0 - zra_c);
+                pcfm = pcfm * zra_c + pcfmst * (1.0 - zra_c);
+            }
+        }
+
+        let pkh = pcfh * ed.rpldare;
+        let pkm = pcfm * ed.rpldare;
+        let zcfnc1 =
+            rg * ph / (0.5 * rd * zmgeom * (t0 * (1.0 + retv * q0) + t1 * (1.0 + retv * q1)));
+        let scaled_cfh = pcfh * zcfnc1 * ed.rpldare;
+        let scaled_cfm = pcfm * zcfnc1 * ed.rpldare;
+
+        kh_out[k] = pkh;
+        km_out[k] = pkm;
+        cfh_out[k] = scaled_cfh;
+        cfm_out[k] = scaled_cfm;
+    }
+
+    k_trop_1idx as i32
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
     u: &[T],
@@ -666,22 +994,20 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
         k_trop: &'a mut [i32],
     }
 
-    let rd = tc.rd();
     let rg = tc.g();
     let cpd = tc.cp_dry();
-    let retv = tc.retv();
-    let rlvtt = tc.lv();
-    let rkappa = tc.rkappa();
-    let zrg = 1.0 / rg;
-    let zrcpd = 1.0 / cpd;
-    let rkap = sfc.rkap;
-    let repdu2 = sfc.repdu2;
-    let repust = sfc.repust;
-    let rcdhalf = sfc.rcdhalf;
-    let rcheta = sfc.rcheta;
-    let rchetb = sfc.rchetb;
-    let zeps = ed.zeps;
-    let zdtv_min_k = ed.zdtv_min_k;
+    let col_params = VdfexcuColParams {
+        rd: tc.rd(),
+        rg,
+        cpd,
+        retv: tc.retv(),
+        rlvtt: tc.lv(),
+        rkappa: tc.rkappa(),
+        zrg: 1.0 / rg,
+        zrcpd: 1.0 / cpd,
+        sfc,
+        ed,
+    };
 
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
     let tiles: Vec<VdfexcuTile<'_, T>> = split_col_tiles(&mut out.km, nlev, ncol, tile_cols)?
@@ -736,308 +1062,35 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
                 let h0 = mj * nh;
                 let h1 = h0 + nh;
 
-                let u_col = &mt.u[f0..f1];
-                let v_col = &mt.v[f0..f1];
-                let t_col = &mt.t[f0..f1];
-                let q_col = &mt.q[f0..f1];
-                let pf_col = &mt.p_full[f0..f1];
-                let gf_col = &mt.geom_full[f0..f1];
-                let cptgz_col = &mt.cptgz[f0..f1];
-                let lw_col = if phr_lw.is_some() {
-                    Some(&mt.phr_lw[f0..f1])
-                } else {
-                    None
-                };
-                let sw_col = if phr_sw.is_some() {
-                    Some(&mt.phr_sw[f0..f1])
-                } else {
-                    None
-                };
-                let pri_col = if pri.is_some() {
-                    Some(&mt.pri[f0..f1])
-                } else {
-                    None
-                };
-                let ph_col = &mt.p_half[h0..h1];
-                let gh_col = &mt.geom_half[h0..h1];
-
-                let km_out = &mut mt.km[f0..f1];
-                let kh_out = &mut mt.kh[f0..f1];
-                let cfm_out = &mut mt.cfm[f0..f1];
-                let cfh_out = &mut mt.cfh[f0..f1];
-
-                let pbl_type_j = pbl_type[j];
-                let k_inv_j = k_inv[j];
-                let has_inv = k_inv_j != NO_LEVEL_U32;
-                let iinv = k_inv_j as usize;
-                let valid_inv = has_inv && iinv < (nlev - 1);
-                let k_cb = k_cbase[j];
-                let k_ct = k_ctop[j];
-
-                let zust = clamp_min_nan(clamp_min_nan(kmfl[j].to_f64(), 0.0).sqrt(), repust);
-                let khvfl_j = khvfl[j].to_f64();
-                let mut zl = 1.0_f64;
-                if khvfl_j.is_nan() {
-                    zl = f64::NAN;
-                } else if khvfl_j < 0.0 {
-                    let t_bot = t_col[nlev - 1];
-                    zl = (zust * zust * zust) * t_bot / (rkap * rg * (khvfl_j - zeps));
-                    zl = clamp_min_nan(zl.abs(), ZEPSILON).copysign(zl);
-                }
-
-                // Stratocumulus cloud-top radiative flux jump [K m s-1] (`KPBLTYPE == 2`).
-                let mut zdradflx = 0.0_f64;
-                if has_inv && pbl_type_j == 2 && iinv >= 2 && iinv <= nlev {
-                    let rad_cur =
-                        lw_col.map_or(0.0, |a| a[iinv - 1]) + sw_col.map_or(0.0, |a| a[iinv - 1]);
-                    let rad_above =
-                        lw_col.map_or(0.0, |a| a[iinv - 2]) + sw_col.map_or(0.0, |a| a[iinv - 2]);
-                    let dgeoh = gh_col[iinv - 1] - gh_col[iinv];
-                    zdradflx =
-                        clamp_min_nan(-min_nan(rad_cur, rad_above) * dgeoh * zrg / ed.rpldare, 0.0);
-                }
-
-                // Stable boundary layer height (`ZPBLHEIGHT`) for `PKHVFL > 0`.
-                let mut zpblheight = if khvfl_j.is_nan() { f64::NAN } else { 0.0_f64 };
-                if khvfl_j > 0.0 {
-                    let g_bot = gf_col[nlev - 1];
-                    let zsvbot =
-                        cpd * t_col[nlev - 1] * (1.0 + retv * q_col[nlev - 1]) + g_bot + zeps;
-                    let mut zrib = 0.0_f64;
-                    for k in (0..(nlev - 1)).rev() {
-                        let g_k = gf_col[k];
-                        let zsv = cpd * t_col[k] * (1.0 + retv * q_col[k]) + g_k;
-                        let uk = u_col[k];
-                        let vk = v_col[k];
-                        let zdu2 = clamp_min_nan(uk * uk + vk * vk, repdu2);
-                        let zdroro = (zsv - zsvbot) / (zsv - g_k);
-                        let zrilev = (g_k - g_bot) * zdroro / zdu2;
-                        if zrilev.is_nan() || zrib.is_nan() || g_k.is_nan() || g_bot.is_nan() {
-                            zpblheight = f64::NAN;
-                            break;
-                        }
-                        if zrilev > ed.zricri {
-                            let g_below = gf_col[k + 1];
-                            zpblheight = ((zrilev - ed.zricri) * g_below
-                                + (ed.zricri - zrib) * g_k)
-                                / ((zrilev - zrib) * rg);
-                            break;
-                        }
-                        zrib = zrilev;
-                    }
-                }
-
-                let (k_trop_1idx, trop_nan) = match troplev_stability_col_checked(
-                    t_col,
-                    pf_col,
-                    rd,
-                    rg,
-                    rkappa,
-                    ed.troplev_n2_threshold,
-                    ed.troplev_p_min_pa,
-                    ed.troplev_p_max_pa,
-                ) {
-                    Ok(k) => (k.clamp(1, nlev), false),
-                    Err(k_nan) => (k_nan.clamp(1, nlev), true),
-                };
-                tile.k_trop[lj] = k_trop_1idx as i32;
-
-                let ptrop_raw = if trop_nan {
-                    f64::NAN
-                } else {
-                    pf_col[k_trop_1idx - 1]
-                };
-                let (ptrop, ptropup) = if ed.truncate_ptrop_pa {
-                    let pt = ptrop_raw.trunc();
-                    (pt, (pt - ed.trop_press_diff_pa).trunc())
-                } else {
-                    (ptrop_raw, ptrop_raw - ed.trop_press_diff_pa)
-                };
-
-                let z0m_j = z0m[j].to_f64();
-                let shf = cpd * khfl[j].to_f64();
-                let lhf = rlvtt * kqfl[j].to_f64();
-                let zml = if has_inv && iinv < nlev {
-                    gh_col[iinv] * zrg
-                } else {
-                    0.0
-                };
-
-                for k in (0..(nlev - 1)).rev() {
-                    let g0 = gf_col[k];
-                    let g1 = gf_col[k + 1];
-                    let zmgeom = g0 - g1;
-                    let du = u_col[k] - u_col[k + 1];
-                    let dv = v_col[k] - v_col[k + 1];
-                    let zdu2 = clamp_min_nan(du * du + dv * dv, repdu2);
-                    let zdudz = zdu2.sqrt() / zmgeom * rg;
-
-                    let q0 = q_col[k];
-                    let q1 = q_col[k + 1];
-                    let t0 = t_col[k];
-                    let t1 = t_col[k + 1];
-
-                    let zri = if let Some(pri_c) = pri_col {
-                        pri_c[k]
-                    } else {
-                        let c0 = cptgz_col[k];
-                        let c1 = cptgz_col[k + 1];
-                        let zdroro = 2.0 * (c0 - c1) / (c0 + c1 - g0 - g1) + retv * (q0 - q1);
-                        zmgeom * zdroro / zdu2
-                    };
-
-                    let zzh = 0.5 * zrg * (g0 + g1) + z0m_j;
-
-                    let (mut pcfm, mut pcfh, pcfmst, pcfhst) = if zri.is_nan() {
-                        (f64::NAN, f64::NAN, f64::NAN, f64::NAN)
-                    } else if zri > 0.0 {
-                        let mut zklent = if zpblheight.is_nan() || g0.is_nan() {
-                            f64::NAN
-                        } else if g0 * zrg <= zpblheight {
-                            clamp_nan(
-                                ed.stable_l_pbl_factor * zpblheight * ed.rplrg,
-                                ed.lmin_m,
-                                ed.lmax_stable_m,
-                            )
-                        } else {
-                            ed.lmin_m
-                        };
-                        zklent /= ed.rplrg;
-                        let zklen2 = rkap * zzh * zklent / (rkap * zzh + zklent);
-                        let zklen2_sq = zklen2 * zklen2;
-                        let zscf = (1.0 + ed.zcd * zri).sqrt();
-                        let zifltgm = 1.0 / (1.0 + 2.0 * ed.zcb * zri / zscf);
-                        let zifltgh = 1.0 / (1.0 + 2.0 * ed.zcb * zri * zscf);
-                        let cm = zdudz * zklen2_sq * zifltgm;
-                        let ch = zdudz * zklen2_sq * zifltgh;
-
-                        let zphim = phi_m_stable_raw(zri, rcheta);
-                        let zphih = phi_h_stable_raw(zri, rchetb);
-                        let zifmom = 1.0 / (zphim * zphim);
-                        let zifmoh = 1.0 / (zphim * zphih);
-                        let cmst = zdudz * zklen2_sq * zifmom;
-                        let chst = zdudz * zklen2_sq * zifmoh;
-                        (cm, ch, cmst, chst)
-                    } else {
-                        let zklent = ed.plam;
-                        let zklen2 = rkap * zzh * zklent / (rkap * zzh + zklent);
-                        let zklen2_sq = zklen2 * zklen2;
-                        let zphim = phi_m_unstable_raw(zri, rcdhalf);
-                        let zphih = phi_h_unstable_raw(zri, rcdhalf);
-                        let zifmom = 1.0 / (zphim * zphim);
-                        let zifmoh = 1.0 / (zphim * zphih);
-                        (
-                            zdudz * zklen2_sq * zifmom,
-                            zdudz * zklen2_sq * zifmoh,
-                            0.0,
-                            0.0,
-                        )
-                    };
-
-                    // Mixed layer parametrization (Fortran `JK = k + 1 > IINV && IINV < KLEV - 1`).
-                    if valid_inv && (k + 1) > iinv {
-                        let zz = gh_col[k + 1] * zrg;
-                        let zdh = zz / clamp_min_nan(zml, ZEPSILON);
-                        let zdl = zz / zl;
-                        let base_h = 1.0 - ed.businger_heat_coeff * zdl;
-                        let base_m = 1.0 - ed.businger_mom_coeff * zdl;
-
-                        let omz = 1.0 - zdh;
-                        let omz2 = omz * omz;
-                        let mut zznorm = zz * omz2;
-                        if pbl_type_j >= 2
-                            && k_cb != NO_LEVEL_U32
-                            && k_ct != NO_LEVEL_U32
-                            && k_cb > k_ct + 1
-                            && shf < ed.cloud_shf_threshold
-                            && -shf < -ed.cloud_shf_lhf_ratio * lhf
-                        {
-                            let zdh_cb = clamp_max_nan(
-                                zz / clamp_min_nan(gh_col[k_cb as usize] * zrg, ZEPSILON),
-                                1.0,
-                            );
-                            let omcb = 1.0 - zdh_cb;
-                            zznorm = zz * omz2 * omz2 + zz * omcb * omcb;
-                        }
-
-                        pcfh = if base_h > 0.0 {
-                            rkap / base_h.powf(-ZCONS13) * zust * zznorm
-                        } else if base_h.is_nan() || zust.is_nan() || zznorm.is_nan() {
-                            f64::NAN
-                        } else {
-                            // OpenIFS CY50R1 `vdfexcu.F90:463,530`: finite inputs with `PKHVFL >= 0`
-                            // (`ZL = 1`) in `JK > IINV` yield domain-negative `(1 - 39*ZDL)**(-1/3)`
-                            // which Fortran `MIN(PCFH, RKMAX)` caps to `k_max_m2_s`. Preserve exact
-                            // finite-input Fortran parity while strictly propagating genuine input NaNs.
-                            ed.k_max_m2_s
-                        };
-                        pcfm = if base_m > 0.0 {
-                            rkap / base_m.powf(-ZCONS13) * zust * zznorm
-                        } else if base_m.is_nan() || zust.is_nan() || zznorm.is_nan() {
-                            f64::NAN
-                        } else {
-                            ed.k_max_m2_s
-                        };
-
-                        if pbl_type_j == 2 && zml > 0.0 {
-                            let zvsc = (rg / t0 * zml * zdradflx).powf(ZCONS13);
-                            let zkcld = ed.sc_k_factor * rkap * zvsc * (zz * zz) / zml
-                                * clamp_min_nan(1.0 - zz / zml, 0.0).sqrt();
-                            pcfh += zkcld;
-                            pcfm += zkcld;
-                        }
-                    }
-
-                    // Entrainment at inversion interface (`JK = k + 1 == IINV`).
-                    if valid_inv && (k + 1) == iinv && k > 0 {
-                        let mut zwtventr = -ed.zentrsfc * khvfl_j;
-                        if pbl_type_j == 2 {
-                            zwtventr += ed.zentrrad * zdradflx;
-                        }
-                        zwtventr = clamp_min_nan(zwtventr, 0.0);
-
-                        let zdtv = (cptgz_col[k - 1] - cptgz_col[k]) * zrcpd
-                            + retv * 0.5 * (q_col[k - 1] - q0) * (t0 + t_col[k - 1]);
-
-                        let zkh = if !zwtventr.is_finite() || !zdtv.is_finite() {
-                            f64::NAN
-                        } else if zdtv > zdtv_min_k {
-                            zwtventr * (gf_col[k - 1] - g0) * zrg / zdtv
-                        } else {
-                            0.0
-                        };
-                        pcfh = zkh;
-                        pcfm = zkh;
-                    }
-
-                    pcfh = clamp_max_nan(pcfh, ed.k_max_m2_s);
-                    pcfm = clamp_max_nan(pcfm, ed.k_max_m2_s);
-
-                    let ph = ph_col[k + 1];
-                    if ed.lrdiff_strato && ed.ndiff_strato != 0 && zri > ed.strato_ri_crit {
-                        let zra = eval_strato_zra(ph, ptrop, ptropup, &ed);
-                        if ed.ndiff_strato == 1 {
-                            pcfh *= zra;
-                            pcfm *= zra;
-                        } else {
-                            let zra_c = clamp_nan(zra, 0.0, 1.0);
-                            pcfh = pcfh * zra_c + pcfhst * (1.0 - zra_c);
-                            pcfm = pcfm * zra_c + pcfmst * (1.0 - zra_c);
-                        }
-                    }
-
-                    let pkh = pcfh * ed.rpldare;
-                    let pkm = pcfm * ed.rpldare;
-                    let zcfnc1 = rg * ph
-                        / (0.5 * rd * zmgeom * (t0 * (1.0 + retv * q0) + t1 * (1.0 + retv * q1)));
-                    let scaled_cfh = pcfh * zcfnc1 * ed.rpldare;
-                    let scaled_cfm = pcfm * zcfnc1 * ed.rpldare;
-
-                    kh_out[k] = pkh;
-                    km_out[k] = pkm;
-                    cfh_out[k] = scaled_cfh;
-                    cfm_out[k] = scaled_cfm;
-                }
+                tile.k_trop[lj] = vdfexcu_col_f64(
+                    nlev,
+                    &mt.u[f0..f1],
+                    &mt.v[f0..f1],
+                    &mt.t[f0..f1],
+                    &mt.q[f0..f1],
+                    &mt.p_full[f0..f1],
+                    &mt.geom_full[f0..f1],
+                    &mt.cptgz[f0..f1],
+                    phr_lw.map(|_| &mt.phr_lw[f0..f1]),
+                    phr_sw.map(|_| &mt.phr_sw[f0..f1]),
+                    pri.map(|_| &mt.pri[f0..f1]),
+                    &mt.p_half[h0..h1],
+                    &mt.geom_half[h0..h1],
+                    z0m[j].to_f64(),
+                    kmfl[j].to_f64(),
+                    khfl[j].to_f64(),
+                    kqfl[j].to_f64(),
+                    khvfl[j].to_f64(),
+                    k_inv[j],
+                    k_cbase[j],
+                    k_ctop[j],
+                    pbl_type[j],
+                    &col_params,
+                    &mut mt.km[f0..f1],
+                    &mut mt.kh[f0..f1],
+                    &mut mt.cfm[f0..f1],
+                    &mut mt.cfh[f0..f1],
+                );
             }
 
             tile.kh.scatter_tile_f64(sub_off, sub_w, &mt.kh);

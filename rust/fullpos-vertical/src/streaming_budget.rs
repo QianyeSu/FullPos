@@ -294,6 +294,27 @@ pub(crate) fn hydro_states_match(a: &HydrostaticStreamState, b: &HydrostaticStre
         && slices_match_f64(a.phis(), b.phis())
 }
 
+/// Advance the hydrostatic geopotential by one layer on the default `skipna = false` fast path
+/// without touching [`HydroGapState`] or computing layer midpoint pressure.
+#[inline(always)]
+pub(crate) fn step_hydrostatic_phi_direct(
+    tk: f64,
+    r_moist: f64,
+    lnpr: f64,
+    alph: f64,
+    phi_b: &mut f64,
+) -> f64 {
+    if !tk.is_finite() {
+        *phi_b = f64::NAN;
+        f64::NAN
+    } else {
+        let rt = r_moist * tk;
+        let pk = *phi_b + alph * rt;
+        *phi_b += rt * lnpr;
+        pk
+    }
+}
+
 /// Per-column streaming state that reproduces the monolithic `skipna` hydrostatic `NaN`-gap
 /// fallback of `column_integral` (`step_hydrostatic_phi_nan_fallback`) across vertical chunks.
 ///
@@ -439,6 +460,36 @@ pub struct StreamingBudgetAccumulator {
     consumed: bool,
 }
 
+macro_rules! collect_budget_tiles {
+    ($fn:ident, $self:expr, $phi_half:expr, $last_t_opt:expr $(, $extra:expr)* $(,)?) => {
+        $fn(
+            &mut $self.m_dry,
+            &mut $self.m_q,
+            &mut $self.m_lq,
+            &mut $self.m_h,
+            &mut $self.m_h_storage,
+            &mut $self.f_dry_u,
+            &mut $self.f_dry_v,
+            &mut $self.f_q_u,
+            &mut $self.f_q_v,
+            &mut $self.f_lq_u,
+            &mut $self.f_lq_v,
+            &mut $self.f_h_u,
+            &mut $self.f_h_v,
+            &mut $self.m_uu,
+            &mut $self.m_uv,
+            &mut $self.m_vv,
+            &mut $self.f_ku,
+            &mut $self.f_kv,
+            $phi_half,
+            $last_t_opt,
+            &mut $self.any_finite,
+            &mut $self.nan_hit,
+            $($extra),*
+        )
+    };
+}
+
 impl StreamingBudgetAccumulator {
     /// Create a hybrid-coordinate [`StreamingBudgetAccumulator`] with on-the-fly hydrostatic
     /// geopotential reconstruction (or explicit `phi` when passed per chunk).
@@ -492,7 +543,11 @@ impl StreamingBudgetAccumulator {
             has_explicit_phi: false,
             levels_accumulated: 0,
             level_mask: LevelMask::new(nlev),
-            last_t: vec![HydroGapState::EMPTY; ncol],
+            last_t: if config.skipna {
+                vec![HydroGapState::EMPTY; ncol]
+            } else {
+                Vec::new()
+            },
             m_dry: vec![0.0; ncol],
             m_q: vec![0.0; ncol],
             m_lq: vec![0.0; ncol],
@@ -557,6 +612,82 @@ impl StreamingBudgetAccumulator {
         &self.hydrostatic
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn validate_update_preamble(
+        &self,
+        expect_hybrid: bool,
+        k_start: usize,
+        k_stop: usize,
+        u_len: usize,
+        v_len: usize,
+        q_len: usize,
+        t_len: usize,
+        phi_len: Option<usize>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<usize> {
+        ensure_not_consumed(self.consumed)?;
+        if self.hydrostatic.is_hybrid() != expect_hybrid {
+            let msg = if expect_hybrid {
+                "update_hybrid_chunk called on pressure-mode StreamingBudgetAccumulator"
+            } else {
+                "update_pressure_chunk called on hybrid-mode StreamingBudgetAccumulator"
+            };
+            return Err(FullposError::InvalidArgument(msg.to_string()));
+        }
+        if self.levels_accumulated > 0 && phi_len.is_some() != self.has_explicit_phi {
+            return Err(FullposError::InvalidArgument(
+                "cannot mix explicit phi chunks and hydrostatic (phi=None) chunks in StreamingBudgetAccumulator"
+                    .to_string(),
+            ));
+        }
+        self.level_mask
+            .validate_disjoint_range(k_start, k_stop, self.nlev)?;
+        if phi_len.is_none() {
+            self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
+        }
+        let chunk_levels = k_stop.checked_sub(k_start).ok_or_else(|| {
+            FullposError::InvalidArgument(format!(
+                "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
+                self.nlev
+            ))
+        })?;
+        self.validate_chunk_inputs(
+            chunk_levels,
+            u_len,
+            v_len,
+            q_len,
+            t_len,
+            phi_len,
+            n_outer,
+            n_inner,
+        )?;
+        Ok(chunk_levels)
+    }
+
+    fn commit_update_range(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        chunk_levels: usize,
+        has_phi: bool,
+    ) -> Result<()> {
+        if !has_phi {
+            self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
+        }
+        self.has_explicit_phi = has_phi;
+        self.level_mask.commit_range(k_start, k_stop);
+        self.levels_accumulated = self
+            .levels_accumulated
+            .checked_add(chunk_levels)
+            .ok_or_else(|| {
+                FullposError::InvalidArgument(
+                    "StreamingBudgetAccumulator levels_accumulated overflow".to_string(),
+                )
+            })?;
+        Ok(())
+    }
+
     /// Update the 18 moments across a contiguous hybrid chunk `[k_start, k_stop)` in
     /// `(n_outer, chunk_levels, n_inner)` strided C-order, reading `f32` or `f64` inputs
     /// directly without whole-chunk conversion copies.
@@ -573,32 +704,10 @@ impl StreamingBudgetAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
-        ensure_not_consumed(self.consumed)?;
-        if !self.hydrostatic.is_hybrid() {
-            return Err(FullposError::InvalidArgument(
-                "update_hybrid_chunk called on pressure-mode StreamingBudgetAccumulator"
-                    .to_string(),
-            ));
-        }
-        if self.levels_accumulated > 0 && phi_chunk.is_some() != self.has_explicit_phi {
-            return Err(FullposError::InvalidArgument(
-                "cannot mix explicit phi chunks and hydrostatic (phi=None) chunks in StreamingBudgetAccumulator"
-                    .to_string(),
-            ));
-        }
-        self.level_mask
-            .validate_disjoint_range(k_start, k_stop, self.nlev)?;
-        if phi_chunk.is_none() {
-            self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
-        }
-        let chunk_levels = k_stop.checked_sub(k_start).ok_or_else(|| {
-            FullposError::InvalidArgument(format!(
-                "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
-                self.nlev
-            ))
-        })?;
-        self.validate_chunk_inputs(
-            chunk_levels,
+        let chunk_levels = self.validate_update_preamble(
+            true,
+            k_start,
+            k_stop,
             u_chunk.len(),
             v_chunk.len(),
             q_chunk.len(),
@@ -613,20 +722,7 @@ impl StreamingBudgetAccumulator {
             Some(self.hydrostatic.constants().into_effective_custom()?)
         };
         if self.ncol == 0 {
-            if phi_chunk.is_none() {
-                self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
-            }
-            self.has_explicit_phi = phi_chunk.is_some();
-            self.level_mask.commit_range(k_start, k_stop);
-            self.levels_accumulated = self
-                .levels_accumulated
-                .checked_add(chunk_levels)
-                .ok_or_else(|| {
-                    FullposError::InvalidArgument(
-                        "StreamingBudgetAccumulator levels_accumulated overflow".to_string(),
-                    )
-                })?;
-            return Ok(());
+            return self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some());
         }
 
         if let Some(custom) = custom_opt {
@@ -648,20 +744,7 @@ impl StreamingBudgetAccumulator {
                 DefaultThermo,
             );
         }
-        if phi_chunk.is_none() {
-            self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
-        }
-        self.has_explicit_phi = phi_chunk.is_some();
-        self.level_mask.commit_range(k_start, k_stop);
-        self.levels_accumulated = self
-            .levels_accumulated
-            .checked_add(chunk_levels)
-            .ok_or_else(|| {
-                FullposError::InvalidArgument(
-                    "StreamingBudgetAccumulator levels_accumulated overflow".to_string(),
-                )
-            })?;
-        Ok(())
+        self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())
     }
 
     /// Update the 18 moments across a contiguous explicit half-pressure chunk `[k_start, k_stop)`.
@@ -683,32 +766,10 @@ impl StreamingBudgetAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
-        ensure_not_consumed(self.consumed)?;
-        if self.hydrostatic.is_hybrid() {
-            return Err(FullposError::InvalidArgument(
-                "update_pressure_chunk called on hybrid-mode StreamingBudgetAccumulator"
-                    .to_string(),
-            ));
-        }
-        if self.levels_accumulated > 0 && phi_chunk.is_some() != self.has_explicit_phi {
-            return Err(FullposError::InvalidArgument(
-                "cannot mix explicit phi chunks and hydrostatic (phi=None) chunks in StreamingBudgetAccumulator"
-                    .to_string(),
-            ));
-        }
-        self.level_mask
-            .validate_disjoint_range(k_start, k_stop, self.nlev)?;
-        if phi_chunk.is_none() {
-            self.hydrostatic.validate_chunk_range(k_start, k_stop)?;
-        }
-        let chunk_levels = k_stop.checked_sub(k_start).ok_or_else(|| {
-            FullposError::InvalidArgument(format!(
-                "invalid chunk range [{k_start}, {k_stop}) for nlev={}",
-                self.nlev
-            ))
-        })?;
-        self.validate_chunk_inputs(
-            chunk_levels,
+        let chunk_levels = self.validate_update_preamble(
+            false,
+            k_start,
+            k_stop,
             u_chunk.len(),
             v_chunk.len(),
             q_chunk.len(),
@@ -743,20 +804,7 @@ impl StreamingBudgetAccumulator {
             Some(self.hydrostatic.constants().into_effective_custom()?)
         };
         if self.ncol == 0 {
-            if phi_chunk.is_none() {
-                self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
-            }
-            self.has_explicit_phi = phi_chunk.is_some();
-            self.level_mask.commit_range(k_start, k_stop);
-            self.levels_accumulated = self
-                .levels_accumulated
-                .checked_add(chunk_levels)
-                .ok_or_else(|| {
-                    FullposError::InvalidArgument(
-                        "StreamingBudgetAccumulator levels_accumulated overflow".to_string(),
-                    )
-                })?;
-            return Ok(());
+            return self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some());
         }
 
         if let Some(custom) = custom_opt {
@@ -790,20 +838,7 @@ impl StreamingBudgetAccumulator {
                 DefaultThermo,
             );
         }
-        if phi_chunk.is_none() {
-            self.hydrostatic.commit_chunk_range(k_start, k_stop)?;
-        }
-        self.has_explicit_phi = phi_chunk.is_some();
-        self.level_mask.commit_range(k_start, k_stop);
-        self.levels_accumulated = self
-            .levels_accumulated
-            .checked_add(chunk_levels)
-            .ok_or_else(|| {
-                FullposError::InvalidArgument(
-                    "StreamingBudgetAccumulator levels_accumulated overflow".to_string(),
-                )
-            })?;
-        Ok(())
+        self.commit_update_range(k_start, k_stop, chunk_levels, phi_chunk.is_some())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -890,31 +925,19 @@ impl StreamingBudgetAccumulator {
         let top_pressure = thermo.top_pressure();
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols().max(1);
 
+        let last_t_opt = if self.last_t.is_empty() {
+            None
+        } else {
+            Some(self.last_t.as_mut_slice())
+        };
+
         if n_inner == 1 {
             let num_tiles = self.ncol.div_ceil(stream_tile);
-            let tile_refs = collect_budget_tiles_1d(
-                &mut self.m_dry,
-                &mut self.m_q,
-                &mut self.m_lq,
-                &mut self.m_h,
-                &mut self.m_h_storage,
-                &mut self.f_dry_u,
-                &mut self.f_dry_v,
-                &mut self.f_q_u,
-                &mut self.f_q_v,
-                &mut self.f_lq_u,
-                &mut self.f_lq_v,
-                &mut self.f_h_u,
-                &mut self.f_h_v,
-                &mut self.m_uu,
-                &mut self.m_uv,
-                &mut self.m_vv,
-                &mut self.f_ku,
-                &mut self.f_kv,
+            let tile_refs = collect_budget_tiles!(
+                collect_budget_tiles_1d,
+                self,
                 hydro.phi_half,
-                &mut self.last_t,
-                &mut self.any_finite,
-                &mut self.nan_hit,
+                last_t_opt,
                 stream_tile,
                 num_tiles,
             );
@@ -936,12 +959,16 @@ impl StreamingBudgetAccumulator {
                 |j, lk, need_phi| {
                     let k_glob = k_start.saturating_add(lk);
                     if !reversed && k_glob < n_pure_p {
-                        let k_next = k_glob.saturating_add(1);
+                        let p_mid = if skipna {
+                            0.5 * (ak[k_glob] + ak[k_glob.saturating_add(1)])
+                        } else {
+                            0.0
+                        };
                         (
                             prefix_dp[k_glob],
                             prefix_lnpr[k_glob],
                             prefix_alph[k_glob],
-                            0.5 * (ak[k_glob] + ak[k_next]),
+                            p_mid,
                         )
                     } else if !need_phi {
                         (da[k_glob] + db[k_glob] * ps[j], 0.0, 0.0, f64::NAN)
@@ -958,7 +985,8 @@ impl StreamingBudgetAccumulator {
                         };
                         let (lp, al) =
                             eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
-                        (pb - pt, lp, al, 0.5 * (pt + pb))
+                        let p_mid = if skipna { 0.5 * (pt + pb) } else { 0.0 };
+                        (pb - pt, lp, al, p_mid)
                     }
                 },
             );
@@ -966,36 +994,18 @@ impl StreamingBudgetAccumulator {
         }
 
         // Strided `(n_outer, chunk_levels, n_inner)` with unit-stride inner tiles
-        let tile_refs = collect_budget_tiles_strided(
-            &mut self.m_dry,
-            &mut self.m_q,
-            &mut self.m_lq,
-            &mut self.m_h,
-            &mut self.m_h_storage,
-            &mut self.f_dry_u,
-            &mut self.f_dry_v,
-            &mut self.f_q_u,
-            &mut self.f_q_v,
-            &mut self.f_lq_u,
-            &mut self.f_lq_v,
-            &mut self.f_h_u,
-            &mut self.f_h_v,
-            &mut self.m_uu,
-            &mut self.m_uv,
-            &mut self.m_vv,
-            &mut self.f_ku,
-            &mut self.f_kv,
+        let tile_refs = collect_budget_tiles!(
+            collect_budget_tiles_strided,
+            self,
             hydro.phi_half,
-            &mut self.last_t,
-            &mut self.any_finite,
-            &mut self.nan_hit,
+            last_t_opt,
             n_outer,
             n_inner,
             stream_tile,
         );
 
         let run_strided_tile = |(o, col_start, mut tile): (usize, usize, BudgetTile<'_>)| {
-            let tile_cols = tile.m_dry.len();
+            let tile_cols = tile.m.m_dry.len();
             let row_col_base = o.saturating_mul(n_inner).saturating_add(col_start);
             let ps_row = &ps[row_col_base..row_col_base.saturating_add(tile_cols)];
             let base = o
@@ -1017,14 +1027,16 @@ impl StreamingBudgetAccumulator {
                     let dp = prefix_dp[k_glob];
                     let lnpr = prefix_lnpr[k_glob];
                     let alph = prefix_alph[k_glob];
-                    let p_mid = 0.5 * (ak[k_glob] + ak[k_glob.saturating_add(1)]);
+                    let p_mid = if skipna {
+                        0.5 * (ak[k_glob] + ak[k_glob.saturating_add(1)])
+                    } else {
+                        0.0
+                    };
                     for lj in 0..tile_cols {
-                        if !skipna && tile.nan_hit[lj] != 0 {
+                        if !skipna && tile.m.nan_hit[lj] != 0 {
                             continue;
                         }
-                        let mut phi_b = tile.phi_half[lj];
-                        let mut lt = tile.last_t[lj];
-                        let ok = step_budget_layer(
+                        let _ = step_budget_strided_col(
                             &mut tile,
                             lj,
                             u_row[lj].to_f64(),
@@ -1036,18 +1048,11 @@ impl StreamingBudgetAccumulator {
                             alph,
                             p_mid,
                             phi_row.map(|pr| pr[lj].to_f64()),
-                            &mut phi_b,
-                            &mut lt,
                             skipna,
                             t_ref_h,
                             thermo,
                             formulation,
                         );
-                        if phi_row.is_none() {
-                            tile.phi_half[lj] = phi_b;
-                            tile.last_t[lj] = lt;
-                        }
-                        let _ = ok;
                     }
                 } else {
                     let k_next = k_glob.saturating_add(1);
@@ -1063,23 +1068,22 @@ impl StreamingBudgetAccumulator {
                         k_glob == last_lev
                     };
                     for lj in 0..tile_cols {
-                        if !skipna && tile.nan_hit[lj] != 0 {
+                        if !skipna && tile.m.nan_hit[lj] != 0 {
                             continue;
                         }
                         let ps_j = ps_row[lj];
                         let (dp, lnpr, alph, p_mid) = if phi_row.is_some() {
-                            (da_k + db_k * ps_j, 0.0, 0.0, f64::NAN)
+                            (da_k + db_k * ps_j, 0.0, 0.0, 0.0)
                         } else {
                             let p0 = a0 + b0 * ps_j;
                             let p1 = a1 + b1 * ps_j;
                             let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                             let (lp, al) =
                                 eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
-                            (pb - pt, lp, al, 0.5 * (pt + pb))
+                            let pm = if skipna { 0.5 * (pt + pb) } else { 0.0 };
+                            (pb - pt, lp, al, pm)
                         };
-                        let mut phi_b = tile.phi_half[lj];
-                        let mut lt = tile.last_t[lj];
-                        let ok = step_budget_layer(
+                        let _ = step_budget_strided_col(
                             &mut tile,
                             lj,
                             u_row[lj].to_f64(),
@@ -1091,18 +1095,11 @@ impl StreamingBudgetAccumulator {
                             alph,
                             p_mid,
                             phi_row.map(|pr| pr[lj].to_f64()),
-                            &mut phi_b,
-                            &mut lt,
                             skipna,
                             t_ref_h,
                             thermo,
                             formulation,
                         );
-                        if phi_row.is_none() {
-                            tile.phi_half[lj] = phi_b;
-                            tile.last_t[lj] = lt;
-                        }
-                        let _ = ok;
                     }
                 }
             };
@@ -1157,31 +1154,19 @@ impl StreamingBudgetAccumulator {
         let top_pressure = thermo.top_pressure();
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols().max(1);
 
+        let last_t_opt = if self.last_t.is_empty() {
+            None
+        } else {
+            Some(self.last_t.as_mut_slice())
+        };
+
         if n_inner == 1 {
             let num_tiles = self.ncol.div_ceil(stream_tile);
-            let tile_refs = collect_budget_tiles_1d(
-                &mut self.m_dry,
-                &mut self.m_q,
-                &mut self.m_lq,
-                &mut self.m_h,
-                &mut self.m_h_storage,
-                &mut self.f_dry_u,
-                &mut self.f_dry_v,
-                &mut self.f_q_u,
-                &mut self.f_q_v,
-                &mut self.f_lq_u,
-                &mut self.f_lq_v,
-                &mut self.f_h_u,
-                &mut self.f_h_v,
-                &mut self.m_uu,
-                &mut self.m_uv,
-                &mut self.m_vv,
-                &mut self.f_ku,
-                &mut self.f_kv,
+            let tile_refs = collect_budget_tiles!(
+                collect_budget_tiles_1d,
+                self,
                 self.hydrostatic.phi_half_mut(),
-                &mut self.last_t,
-                &mut self.any_finite,
-                &mut self.nan_hit,
+                last_t_opt,
                 stream_tile,
                 num_tiles,
             );
@@ -1214,7 +1199,7 @@ impl StreamingBudgetAccumulator {
                     let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                     let dp = pb - pt;
                     if !need_phi || !pt.is_finite() || !pb.is_finite() {
-                        (dp, 0.0, 0.0, f64::NAN)
+                        (dp, 0.0, 0.0, 0.0)
                     } else {
                         let k_glob = k_start.saturating_add(lk);
                         let is_top = if !reversed {
@@ -1229,43 +1214,26 @@ impl StreamingBudgetAccumulator {
                             pt <= top_pressure,
                             top_pressure,
                         );
-                        (dp, lp, al, 0.5 * (pt + pb))
+                        let p_mid = if skipna { 0.5 * (pt + pb) } else { 0.0 };
+                        (dp, lp, al, p_mid)
                     }
                 },
             );
             return;
         }
 
-        let tile_refs = collect_budget_tiles_strided(
-            &mut self.m_dry,
-            &mut self.m_q,
-            &mut self.m_lq,
-            &mut self.m_h,
-            &mut self.m_h_storage,
-            &mut self.f_dry_u,
-            &mut self.f_dry_v,
-            &mut self.f_q_u,
-            &mut self.f_q_v,
-            &mut self.f_lq_u,
-            &mut self.f_lq_v,
-            &mut self.f_h_u,
-            &mut self.f_h_v,
-            &mut self.m_uu,
-            &mut self.m_uv,
-            &mut self.m_vv,
-            &mut self.f_ku,
-            &mut self.f_kv,
+        let tile_refs = collect_budget_tiles!(
+            collect_budget_tiles_strided,
+            self,
             self.hydrostatic.phi_half_mut(),
-            &mut self.last_t,
-            &mut self.any_finite,
-            &mut self.nan_hit,
+            last_t_opt,
             n_outer,
             n_inner,
             stream_tile,
         );
 
         let run_strided_tile = |(o, col_start, mut tile): (usize, usize, BudgetTile<'_>)| {
-            let tile_cols = tile.m_dry.len();
+            let tile_cols = tile.m.m_dry.len();
             let base = o
                 .saturating_mul(chunk_levels)
                 .saturating_mul(n_inner)
@@ -1302,7 +1270,7 @@ impl StreamingBudgetAccumulator {
                 };
 
                 for lj in 0..tile_cols {
-                    if !skipna && tile.nan_hit[lj] != 0 {
+                    if !skipna && tile.m.nan_hit[lj] != 0 {
                         continue;
                     }
                     let (p0, p1) = if let Some((p0_r, p1_r)) = p_rows {
@@ -1314,7 +1282,7 @@ impl StreamingBudgetAccumulator {
                     let dp = pb - pt;
                     let (lnpr, alph, p_mid) =
                         if phi_row.is_some() || !pt.is_finite() || !pb.is_finite() {
-                            (0.0, 0.0, f64::NAN)
+                            (0.0, 0.0, 0.0)
                         } else {
                             let (lp, al) = eval_gphpre_layer_fast(
                                 pt,
@@ -1323,11 +1291,10 @@ impl StreamingBudgetAccumulator {
                                 pt <= top_pressure,
                                 top_pressure,
                             );
-                            (lp, al, 0.5 * (pt + pb))
+                            let pm = if skipna { 0.5 * (pt + pb) } else { 0.0 };
+                            (lp, al, pm)
                         };
-                    let mut phi_b = tile.phi_half[lj];
-                    let mut lt = tile.last_t[lj];
-                    let ok = step_budget_layer(
+                    let _ = step_budget_strided_col(
                         &mut tile,
                         lj,
                         u_row[lj].to_f64(),
@@ -1339,18 +1306,11 @@ impl StreamingBudgetAccumulator {
                         alph,
                         p_mid,
                         phi_row.map(|pr| pr[lj].to_f64()),
-                        &mut phi_b,
-                        &mut lt,
                         skipna,
                         t_ref_h,
                         thermo,
                         formulation,
                     );
-                    if phi_row.is_none() {
-                        tile.phi_half[lj] = phi_b;
-                        tile.last_t[lj] = lt;
-                    }
-                    let _ = ok;
                 }
             };
 
@@ -1469,7 +1429,11 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
         reset_vec_with(&mut self.f_kv, n, 0.0);
         reset_vec_with(&mut self.any_finite, n, 0);
         reset_vec_with(&mut self.nan_hit, n, 0);
-        reset_vec_with(&mut self.last_t, n, HydroGapState::EMPTY);
+        if self.config.skipna {
+            reset_vec_with(&mut self.last_t, n, HydroGapState::EMPTY);
+        } else {
+            self.last_t.clear();
+        }
         self.level_mask.reset();
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
@@ -1935,7 +1899,7 @@ fn eval_enthalpy_and_lq<C: ThermoConstSource>(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn accumulate_layer_moments<C: ThermoConstSource>(
-    tile: &mut BudgetTile<'_>,
+    tile: &mut BudgetMomentsTile<'_>,
     lj: usize,
     u0: f64,
     v0: f64,
@@ -1986,7 +1950,7 @@ fn accumulate_layer_moments<C: ThermoConstSource>(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn step_budget_layer<C: ThermoConstSource>(
-    tile: &mut BudgetTile<'_>,
+    tile: &mut BudgetMomentsTile<'_>,
     lj: usize,
     u0: f64,
     v0: f64,
@@ -1998,7 +1962,7 @@ fn step_budget_layer<C: ThermoConstSource>(
     p_mid: f64,
     phi_explicit: Option<f64>,
     phi_b: &mut f64,
-    last_t: &mut HydroGapState,
+    last_t: Option<&mut HydroGapState>,
     skipna: bool,
     t_ref_h: f64,
     thermo: C,
@@ -2015,9 +1979,12 @@ fn step_budget_layer<C: ThermoConstSource>(
                 } else {
                     thermo.rd()
                 };
-                step_hydrostatic_phi_gap_aware(
-                    t0, r_moist, lnpr, alph, p_mid, skipna, phi_b, last_t,
-                )
+                match last_t {
+                    Some(gap) => step_hydrostatic_phi_gap_aware(
+                        t0, r_moist, lnpr, alph, p_mid, true, phi_b, gap,
+                    ),
+                    None => step_hydrostatic_phi_direct(t0, r_moist, lnpr, alph, phi_b),
+                }
             }
         }
     };
@@ -2051,6 +2018,47 @@ fn step_budget_layer<C: ThermoConstSource>(
     true
 }
 
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn step_budget_strided_col<C: ThermoConstSource>(
+    tile: &mut BudgetTile<'_>,
+    lj: usize,
+    u0: f64,
+    v0: f64,
+    q0: f64,
+    t0: f64,
+    dp: f64,
+    lnpr: f64,
+    alph: f64,
+    p_mid: f64,
+    phi_explicit: Option<f64>,
+    skipna: bool,
+    t_ref_h: f64,
+    thermo: C,
+    formulation: BudgetFormulation,
+) -> bool {
+    let gap = tile.last_t.as_deref_mut().map(|s| &mut s[lj]);
+    step_budget_layer(
+        &mut tile.m,
+        lj,
+        u0,
+        v0,
+        q0,
+        t0,
+        dp,
+        lnpr,
+        alph,
+        p_mid,
+        phi_explicit,
+        &mut tile.phi_half[lj],
+        gap,
+        skipna,
+        t_ref_h,
+        thermo,
+        formulation,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F>(
     tile_refs: Vec<BudgetTile<'_>>,
@@ -2073,9 +2081,9 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
 {
     let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
         let col_start = t_idx.saturating_mul(stream_tile);
-        let tile_cols = tile.m_dry.len();
+        let tile_cols = tile.m.m_dry.len();
         for lj in 0..tile_cols {
-            if !skipna && tile.nan_hit[lj] != 0 {
+            if !skipna && tile.m.nan_hit[lj] != 0 {
                 continue;
             }
             let j = col_start.saturating_add(lj);
@@ -2087,12 +2095,12 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
             let t_col = &t_chunk[off..end];
             let phi_col = phi_chunk.map(|s| &s[off..end]);
             let mut phi_b = tile.phi_half[lj];
-            let mut lt = tile.last_t[lj];
+            let mut gap_slot = tile.last_t.as_deref_mut().map(|s| &mut s[lj]);
 
             let mut step_k = |lk: usize| -> bool {
                 let (dp, lnpr, alph, p_mid) = layer_geom(j, lk, phi_col.is_none());
                 step_budget_layer(
-                    &mut tile,
+                    &mut tile.m,
                     lj,
                     u_col[lk].to_f64(),
                     v_col[lk].to_f64(),
@@ -2104,7 +2112,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
                     p_mid,
                     phi_col.map(|pc| pc[lk].to_f64()),
                     &mut phi_b,
-                    &mut lt,
+                    gap_slot.as_deref_mut(),
                     skipna,
                     t_ref_h,
                     thermo,
@@ -2127,7 +2135,6 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
             }
             if phi_col.is_none() {
                 tile.phi_half[lj] = phi_b;
-                tile.last_t[lj] = lt;
             }
         }
     };
@@ -2139,7 +2146,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
     }
 }
 
-struct BudgetTile<'a> {
+struct BudgetMomentsTile<'a> {
     m_dry: &'a mut [f64],
     m_q: &'a mut [f64],
     m_lq: &'a mut [f64],
@@ -2158,10 +2165,14 @@ struct BudgetTile<'a> {
     m_vv: &'a mut [f64],
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
-    phi_half: &'a mut [f64],
-    last_t: &'a mut [HydroGapState],
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
+}
+
+struct BudgetTile<'a> {
+    m: BudgetMomentsTile<'a>,
+    phi_half: &'a mut [f64],
+    last_t: Option<&'a mut [HydroGapState]>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2185,7 +2196,7 @@ fn collect_budget_tiles_1d<'a>(
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
     phi_half: &'a mut [f64],
-    last_t: &'a mut [HydroGapState],
+    last_t: Option<&'a mut [HydroGapState]>,
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
     tile_w: usize,
@@ -2211,7 +2222,7 @@ fn collect_budget_tiles_1d<'a>(
     let mut it_fku = f_ku.chunks_mut(tile_w);
     let mut it_fkv = f_kv.chunks_mut(tile_w);
     let mut it_phi = phi_half.chunks_mut(tile_w);
-    let mut it_lt = last_t.chunks_mut(tile_w);
+    let mut it_lt = last_t.map(|s| s.chunks_mut(tile_w));
     let mut it_any = any_finite.chunks_mut(tile_w);
     let mut it_nan = nan_hit.chunks_mut(tile_w);
 
@@ -2235,7 +2246,6 @@ fn collect_budget_tiles_1d<'a>(
         Some(fku),
         Some(fkv),
         Some(phi),
-        Some(lt),
         Some(any),
         Some(nan),
     ) = (
@@ -2258,33 +2268,35 @@ fn collect_budget_tiles_1d<'a>(
         it_fku.next(),
         it_fkv.next(),
         it_phi.next(),
-        it_lt.next(),
         it_any.next(),
         it_nan.next(),
     ) {
+        let lt = it_lt.as_mut().and_then(Iterator::next);
         out.push(BudgetTile {
-            m_dry: md,
-            m_q: mq,
-            m_lq: ml,
-            m_h: mh,
-            m_h_storage: ms,
-            f_dry_u: fdu,
-            f_dry_v: fdv,
-            f_q_u: fqu,
-            f_q_v: fqv,
-            f_lq_u: flu,
-            f_lq_v: flv,
-            f_h_u: fhu,
-            f_h_v: fhv,
-            m_uu: muu,
-            m_uv: muv,
-            m_vv: mvv,
-            f_ku: fku,
-            f_kv: fkv,
+            m: BudgetMomentsTile {
+                m_dry: md,
+                m_q: mq,
+                m_lq: ml,
+                m_h: mh,
+                m_h_storage: ms,
+                f_dry_u: fdu,
+                f_dry_v: fdv,
+                f_q_u: fqu,
+                f_q_v: fqv,
+                f_lq_u: flu,
+                f_lq_v: flv,
+                f_h_u: fhu,
+                f_h_v: fhv,
+                m_uu: muu,
+                m_uv: muv,
+                m_vv: mvv,
+                f_ku: fku,
+                f_kv: fkv,
+                any_finite: any,
+                nan_hit: nan,
+            },
             phi_half: phi,
             last_t: lt,
-            any_finite: any,
-            nan_hit: nan,
         });
     }
     out
@@ -2311,7 +2323,7 @@ fn collect_budget_tiles_strided<'a>(
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
     phi_half: &'a mut [f64],
-    last_t: &'a mut [HydroGapState],
+    last_t: Option<&'a mut [HydroGapState]>,
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
     n_outer: usize,
@@ -2343,7 +2355,7 @@ fn collect_budget_tiles_strided<'a>(
     let mut r_fku = f_ku.chunks_exact_mut(n_inner);
     let mut r_fkv = f_kv.chunks_exact_mut(n_inner);
     let mut r_phi = phi_half.chunks_exact_mut(n_inner);
-    let mut r_lt = last_t.chunks_exact_mut(n_inner);
+    let mut r_lt = last_t.map(|s| s.chunks_exact_mut(n_inner));
     let mut r_any = any_finite.chunks_exact_mut(n_inner);
     let mut r_nan = nan_hit.chunks_exact_mut(n_inner);
 
@@ -2368,7 +2380,6 @@ fn collect_budget_tiles_strided<'a>(
         Some(fku),
         Some(fkv),
         Some(phi),
-        Some(lt),
         Some(any),
         Some(nan),
     ) = (
@@ -2391,13 +2402,13 @@ fn collect_budget_tiles_strided<'a>(
         r_fku.next(),
         r_fkv.next(),
         r_phi.next(),
-        r_lt.next(),
         r_any.next(),
         r_nan.next(),
     ) {
         if o >= n_outer {
             break;
         }
+        let lt = r_lt.as_mut().and_then(Iterator::next);
         let row_tiles = collect_budget_tiles_1d(
             md,
             mq,

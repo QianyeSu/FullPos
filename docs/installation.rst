@@ -50,12 +50,13 @@ Install optional ecosystem stacks directly from PyPI:
 
 .. code-block:: bash
 
-   python -m pip install "fullpos[all]"    # io + grib + zarr + dask + scipy
+   python -m pip install "fullpos[all]"    # io + grib + zarr + dask + scipy + units
    python -m pip install "fullpos[io]"     # netCDF4 + h5netcdf
    python -m pip install "fullpos[grib]"   # pure-Rust GRIB1/GRIB2 (gribx>=0.5.0)
    python -m pip install "fullpos[zarr]"   # Zarr v3 out-of-core streaming (zarr>=3)
    python -m pip install "fullpos[dask]"   # Dask lazy array support (dask[array])
    python -m pip install "fullpos[scipy]"  # SciPy sparse weights interop
+   python -m pip install "fullpos[units]"  # Pint + pint-xarray physical unit awareness
 
 For local development or Sphinx documentation builds from a source checkout:
 
