@@ -638,3 +638,96 @@ def test_validation_errors() -> None:
         ocean_vertical_interpolate(
             v, target="depth", source_depth=np.array([0.0, 20.0, 10.0]), levels=[5.0]
         )
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: np.dtype) -> None:
+    """Verify ocean_potential_density broadcasts mixed-rank & transposed DataArrays (NumPy & Dask)."""
+    xr = pytest.importorskip("xarray")
+    dask_da = pytest.importorskip("dask.array")
+
+    nz, ny, nx = 3, 4, 4
+    depth = np.array([0.0, 50.0, 200.0], dtype=np.float64)
+    lat = np.linspace(-20.0, 20.0, ny)
+    lon = np.linspace(120.0, 150.0, nx)
+
+    rng = np.random.default_rng(2026)
+    t3d_np = rng.uniform(5.0, 25.0, size=(nz, ny, nx)).astype(dtype)
+    s2d_np = rng.uniform(33.5, 36.5, size=(ny, nx)).astype(dtype)
+    t2d_np = rng.uniform(5.0, 25.0, size=(ny, nx)).astype(dtype)
+    s3d_np = rng.uniform(33.5, 36.5, size=(nz, ny, nx)).astype(dtype)
+    p1d_np = np.array([0.0, 50.0, 200.0], dtype=dtype)
+
+    t3d = xr.DataArray(t3d_np, dims=("depth", "lat", "lon"), coords={"depth": depth, "lat": lat, "lon": lon})
+    s2d = xr.DataArray(s2d_np, dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    s2d_t = s2d.transpose("lon", "lat")
+
+    # 1. 3D T("depth", "lat", "lon") + transposed 2D S("lon", "lat")
+    ref_3d2d = ocean_potential_density(t3d, s2d)
+    got_3d2d = ocean_potential_density(t3d, s2d_t)
+    assert got_3d2d.dims == ("depth", "lat", "lon")
+    assert got_3d2d.dtype == dtype
+    np.testing.assert_allclose(got_3d2d.values, ref_3d2d.values, rtol=1.0e-12, atol=1.0e-12)
+
+    # 2. 2D T("lat", "lon") + 3D S("depth", "lat", "lon")
+    t2d = xr.DataArray(
+        t2d_np,
+        dims=("lat", "lon"),
+        coords={"lat": lat, "lon": lon},
+        attrs={"grid_mapping": "crs"},
+    )
+    s3d = xr.DataArray(s3d_np, dims=("depth", "lat", "lon"), coords={"depth": depth, "lat": lat, "lon": lon})
+    t3d_bcast = xr.DataArray(
+        np.broadcast_to(t2d_np[None, :, :], (nz, ny, nx)).copy(),
+        dims=("depth", "lat", "lon"),
+        coords={"depth": depth, "lat": lat, "lon": lon},
+    )
+    ref_2d3d = ocean_potential_density(t3d_bcast, s3d)
+    got_2d3d = ocean_potential_density(t2d, s3d)
+    assert got_2d3d.dims == ("depth", "lat", "lon")
+    assert got_2d3d.dtype == dtype
+    assert "depth" in got_2d3d.coords
+    assert got_2d3d.attrs.get("grid_mapping") == "crs"
+    np.testing.assert_allclose(got_2d3d.values, ref_2d3d.values, rtol=1.0e-12, atol=1.0e-12)
+
+    # 3. Non-scalar pressure DataArray broadcasting with mixed ranks
+    p1d = xr.DataArray(p1d_np, dims=("depth",), coords={"depth": depth})
+    ref_p = ocean_potential_density(t3d_bcast, s3d, pressure=p1d)
+    got_p = ocean_potential_density(t2d.transpose("lon", "lat"), s3d, pressure=p1d)
+    assert got_p.dims == ("depth", "lat", "lon")
+    assert got_p.dtype == dtype
+    np.testing.assert_allclose(got_p.values, ref_p.values, rtol=1.0e-12, atol=1.0e-12)
+
+    # 4. Lazy Dask execution for both 3D T + transposed 2D S and 2D T + 3D S
+    t3d_d = xr.DataArray(
+        dask_da.from_array(t3d_np, chunks=(2, 2, 2)),
+        dims=("depth", "lat", "lon"),
+        coords={"depth": depth, "lat": lat, "lon": lon},
+    )
+    s2d_t_d = xr.DataArray(
+        dask_da.from_array(s2d_np.T, chunks=(2, 2)),
+        dims=("lon", "lat"),
+        coords={"lon": lon, "lat": lat},
+    )
+    got_3d2d_d = ocean_potential_density(t3d_d, s2d_t_d)
+    assert isinstance(got_3d2d_d.data, dask_da.Array)
+    assert got_3d2d_d.dims == ("depth", "lat", "lon")
+    assert got_3d2d_d.dtype == dtype
+    np.testing.assert_allclose(got_3d2d_d.compute().values, ref_3d2d.values, rtol=1.0e-12, atol=1.0e-12)
+
+    t2d_d = xr.DataArray(
+        dask_da.from_array(t2d_np, chunks=(2, 2)),
+        dims=("lat", "lon"),
+        coords={"lat": lat, "lon": lon},
+    )
+    s3d_d = xr.DataArray(
+        dask_da.from_array(s3d_np, chunks=(2, 2, 2)),
+        dims=("depth", "lat", "lon"),
+        coords={"depth": depth, "lat": lat, "lon": lon},
+    )
+    got_2d3d_d = ocean_potential_density(t2d_d, s3d_d)
+    assert isinstance(got_2d3d_d.data, dask_da.Array)
+    assert got_2d3d_d.dims == ("depth", "lat", "lon")
+    assert got_2d3d_d.dtype == dtype
+    np.testing.assert_allclose(got_2d3d_d.compute().values, ref_2d3d.values, rtol=1.0e-12, atol=1.0e-12)
+

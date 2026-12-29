@@ -545,3 +545,134 @@ def test_cgrid_staggered_ds_coords_cache_eq_and_non_trailing_e3() -> None:
     assert vr_yxz.dims == ur_yxz.dims and vr_yxz.shape == ur_yxz.shape
     np.testing.assert_allclose(ur_yxz.values, ur_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
     np.testing.assert_allclose(vr_yxz.values, vr_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+
+
+def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
+    """Verify canonical DataArray alignment across ArakawaCGrid, dim extraction, operators, and e3."""
+    xr = pytest.importorskip("xarray")
+    dask_da = pytest.importorskip("dask.array")
+    from fullpos.ocean_cgrid import _extract_cgrid_da_dims, _prepare_e3, _prepare_e3_data
+
+    # 1. Square ArakawaCGrid with transposed t_lon("x", "y"), metric, and mask DataArrays
+    n = 4
+    yy, xx = np.meshgrid(np.linspace(10.0, 22.0, n), np.linspace(100.0, 112.0, n), indexing="ij")
+    t_lat_np = yy + 0.15 * np.sin(np.deg2rad(xx))
+    t_lon_np = xx + 0.25 * np.cos(np.deg2rad(yy))
+    e1t_np = np.full((n, n), 1.0e5, dtype=np.float64) + np.arange(n * n, dtype=np.float64).reshape(n, n) * 100.0
+    tmask_np = np.ones((n, n), dtype=bool)
+    tmask_np[0, -1] = False
+
+    t_lat_da = xr.DataArray(t_lat_np, dims=("y", "x"))
+    t_lon_da = xr.DataArray(t_lon_np, dims=("y", "x"))
+    e1t_da = xr.DataArray(e1t_np, dims=("y", "x"))
+    tmask_da = xr.DataArray(tmask_np, dims=("y", "x"))
+
+    cg_ref = ArakawaCGrid(t_lat_da, t_lon_da, e1t=e1t_da, tmask=tmask_da)
+    cg_trans = ArakawaCGrid(
+        t_lat_da,
+        t_lon_da.transpose("x", "y"),
+        e1t=e1t_da.transpose("x", "y"),
+        tmask=tmask_da.transpose("x", "y"),
+    )
+    np.testing.assert_array_equal(cg_trans.t_lat, cg_ref.t_lat)
+    np.testing.assert_array_equal(cg_trans.t_lon, cg_ref.t_lon)
+    np.testing.assert_array_equal(cg_trans.e1t, cg_ref.e1t)
+    np.testing.assert_array_equal(cg_trans.tmask, cg_ref.tmask)
+    assert cg_trans == cg_ref
+
+    with pytest.raises(ValueError, match="incompatible"):
+        ArakawaCGrid(t_lat_da, xr.DataArray(t_lon_np, dims=("lat", "lon")))
+    with pytest.raises(ValueError, match="incompatible"):
+        ArakawaCGrid(t_lat_da, t_lon_da, tmask=xr.DataArray(tmask_np, dims=("j", "i")))
+
+    # 2. Cubic (N, N, N) dim extraction identifies ("y", "x") by name before shape fallback
+    cubic = xr.DataArray(np.zeros((n, n, n), dtype=np.float64), dims=("y", "x", "z"))
+    hdims, leading = _extract_cgrid_da_dims(cubic, (n, n))
+    assert hdims == ("y", "x")
+    assert leading == ["z"]
+
+    cubic_custom = xr.DataArray(np.zeros((n, n, n), dtype=np.float64), dims=("a", "b", "z"))
+    hdims_c, leading_c = _extract_cgrid_da_dims(cubic_custom, (n, n), grid_hdims=("a", "b"))
+    assert hdims_c == ("a", "b")
+    assert leading_c == ["z"]
+
+    # 3. Transposed v("x", "y") with u("y", "x") across C-grid operators (NumPy and Dask)
+    rng = np.random.default_rng(77)
+    u_np = rng.normal(0.0, 1.0, size=(n, n))
+    v_np = rng.normal(0.0, 1.0, size=(n, n))
+    u_da = xr.DataArray(u_np, dims=("y", "x"))
+    v_da = xr.DataArray(v_np, dims=("y", "x"))
+    v_da_t = v_da.transpose("x", "y")
+
+    div_ref = cgrid_divergence(u_da, v_da, cg_ref)
+    div_got = cgrid_divergence(u_da, v_da_t, cg_ref)
+    np.testing.assert_allclose(div_got.values, div_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+    vort_ref = cgrid_vorticity(u_da, v_da, cg_ref)
+    vort_got = cgrid_vorticity(u_da, v_da_t, cg_ref)
+    np.testing.assert_allclose(vort_got.values, vort_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+    ua_ref, va_ref = cgrid_to_agrid(u_da, v_da, cg_ref)
+    ua_got, va_got = cgrid_to_agrid(u_da, v_da_t, cg_ref)
+    np.testing.assert_allclose(ua_got.values, ua_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(va_got.values, va_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+    uc_ref, vc_ref = agrid_to_cgrid(u_da, v_da, cg_ref)
+    uc_got, vc_got = agrid_to_cgrid(u_da, v_da_t, cg_ref)
+    np.testing.assert_allclose(uc_got.values, uc_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(vc_got.values, vc_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+    # Lazy Dask execution for transposed (u, v)
+    u_dask = xr.DataArray(dask_da.from_array(u_np, chunks=(2, 2)), dims=("y", "x"))
+    v_dask_t = xr.DataArray(dask_da.from_array(v_np.T, chunks=(2, 2)), dims=("x", "y"))
+    div_lazy = cgrid_divergence(u_dask, v_dask_t, cg_ref)
+    assert isinstance(div_lazy.data, dask_da.Array)
+    np.testing.assert_allclose(
+        div_lazy.compute().values, div_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
+
+    # Conflicting labeled horizontal dims raise ValueError
+    with pytest.raises(ValueError, match="conflict"):
+        cgrid_divergence(u_da, xr.DataArray(v_np, dims=("lat", "lon")), cg_ref)
+
+    # 4. Alias-dimension e3 validation & alignment in _prepare_e3_data and _prepare_e3
+    nz = 3
+    e3_bad = xr.DataArray(np.ones((nz + 1, n, n), dtype=np.float64), dims=("deptht", "y", "x"))
+    with pytest.raises(ValueError, match="must match"):
+        _prepare_e3_data(
+            e3_bad, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        )
+    with pytest.raises(ValueError, match="must match"):
+        _prepare_e3(
+            e3_bad, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        )
+
+    e3_bad_2d = xr.DataArray(np.ones((n + 1, n), dtype=np.float64), dims=("lat", "lon"))
+    with pytest.raises(ValueError, match="must match"):
+        _prepare_e3_data(
+            e3_bad_2d, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        )
+    with pytest.raises(ValueError, match="must match"):
+        _prepare_e3(
+            e3_bad_2d, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        )
+
+    # Valid alias leading dim with transposed horizontal dims aligns cleanly (NumPy & Dask)
+    e3_good_np = rng.uniform(5.0, 15.0, size=(nz, n, n))
+    e3_alias = xr.DataArray(np.transpose(e3_good_np, (2, 1, 0)), dims=("x", "y", "deptht"))
+    out_np = _prepare_e3(
+        e3_alias, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+    )
+    assert out_np is not None
+    np.testing.assert_array_equal(out_np, e3_good_np)
+
+    e3_alias_dask = xr.DataArray(
+        dask_da.from_array(np.transpose(e3_good_np, (2, 1, 0)), chunks=(2, 2, 2)),
+        dims=("x", "y", "deptht"),
+    )
+    out_dask = _prepare_e3_data(
+        e3_alias_dask, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+    )
+    assert isinstance(out_dask, dask_da.Array)
+    np.testing.assert_array_equal(out_dask.compute(), e3_good_np)
+

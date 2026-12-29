@@ -1030,7 +1030,13 @@ def ocean_potential_density(
         input precision (``float32`` / ``float64``) and ``xarray`` coordinates.
     """
     is_xr = is_dataarray(temperature) or is_dataarray(salinity)
-    template = temperature if is_dataarray(temperature) else (salinity if is_dataarray(salinity) else None)
+    attrs_source = (
+        temperature
+        if is_dataarray(temperature)
+        else (salinity if is_dataarray(salinity) else None)
+    )
+    template = attrs_source
+    coord_sources: list[Any] = []
 
     has_dask_input = (
         is_dask_xarray(temperature)
@@ -1040,41 +1046,59 @@ def ocean_potential_density(
         or (pressure is not None and (is_dask_xarray(pressure) or is_dask_array(pressure)))
     )
 
-    if (
-        is_dataarray(salinity)
-        and template is not None
-        and salinity is not template
-        and salinity.ndim == template.ndim
-        and salinity.dims != template.dims
-    ):
-        if set(salinity.dims) == set(template.dims):
-            salinity = salinity.transpose(*template.dims)
-        else:
-            # Renamed axis (e.g. ``depth`` vs ``deptht``): align the shared dims by name
-            # and map the single unmatched dim positionally onto the template slot.
-            sal_extra = [d for d in salinity.dims if d not in template.dims]
-            tmpl_missing = [d for d in template.dims if d not in salinity.dims]
-            if len(sal_extra) == 1 and len(tmpl_missing) == 1:
-                salinity = salinity.transpose(
-                    *(sal_extra[0] if d == tmpl_missing[0] else d for d in template.dims)
-                )
-
     p_ref_val = float(p_ref)
     p_is_scalar = pressure is None or np.ndim(pressure) == 0
     if not p_is_scalar:
         p_raw = pressure
-        if (
-            is_dataarray(p_raw)
-            and template is not None
-            and set(p_raw.dims).issubset(set(template.dims))
-            and p_raw.dims != template.dims
-        ):
-            xr = import_xarray()
-            _, p_raw = xr.broadcast(template, p_raw)
     else:
         p_raw = None
         if pressure is not None:
             p_ref_val = float(np.asarray(pressure).item())
+
+    if is_xr:
+        if (
+            is_dataarray(temperature)
+            and is_dataarray(salinity)
+            and salinity.ndim == temperature.ndim
+            and salinity.dims != temperature.dims
+        ):
+            # Renamed single-axis compatibility (e.g. ``depth`` vs ``deptht``).
+            sal_extra = [d for d in salinity.dims if d not in temperature.dims]
+            tmpl_missing = [d for d in temperature.dims if d not in salinity.dims]
+            if (
+                len(sal_extra) == 1
+                and len(tmpl_missing) == 1
+                and salinity.sizes[sal_extra[0]] == temperature.sizes[tmpl_missing[0]]
+            ):
+                old_dim, new_dim = sal_extra[0], tmpl_missing[0]
+                if old_dim in salinity.coords and new_dim in temperature.coords:
+                    salinity = salinity.drop_vars([old_dim])
+                salinity = salinity.rename({old_dim: new_dim})
+
+        da_inputs: list[tuple[str, Any]] = []
+        if is_dataarray(temperature):
+            da_inputs.append(("t", temperature))
+        if is_dataarray(salinity):
+            da_inputs.append(("s", salinity))
+        if p_raw is not None and is_dataarray(p_raw):
+            da_inputs.append(("p", p_raw))
+
+        if len(da_inputs) >= 2:
+            xr = import_xarray()
+            ordered = sorted(da_inputs, key=lambda item: -item[1].ndim)
+            bcast_das = xr.broadcast(*(da for _, da in ordered))
+            bcast_map = {k: da for (k, _), da in zip(ordered, bcast_das)}
+            if "t" in bcast_map:
+                temperature = bcast_map["t"]
+            if "s" in bcast_map:
+                salinity = bcast_map["s"]
+            if "p" in bcast_map:
+                p_raw = bcast_map["p"]
+            template = bcast_das[0]
+            coord_sources = [bcast_map[k] for k in ("t", "s", "p") if k in bcast_map]
+        else:
+            template = da_inputs[0][1]
+            coord_sources = [template]
 
     if has_dask_input:
         import dask.array as dask_da
@@ -1142,9 +1166,9 @@ def ocean_potential_density(
     if not is_xr:
         return out
 
-    assert template is not None
+    assert template is not None and attrs_source is not None
     xr = import_xarray()
-    attrs = dict(template.attrs) if keep_attrs else {}
+    attrs = dict(attrs_source.attrs) if keep_attrs else {}
     # Remove stale temperature/salinity-specific attrs before setting density metadata.
     for stale in ("standard_name", "long_name", "units"):
         attrs.pop(stale, None)
@@ -1180,10 +1204,11 @@ def ocean_potential_density(
         f"fullpos ocean_potential_density eos={str(eos).lower()} p_ref={p_ref_val:g} anomaly={bool(anomaly)}",
     )
 
-    coords: dict[Any, Any] = {
-        k: (tuple(c.dims), c.values, dict(c.attrs))
-        for k, c in template.coords.items()
-    }
+    coords: dict[Any, Any] = {}
+    for src_da in coord_sources:
+        for k, c in src_da.coords.items():
+            if k not in coords:
+                coords[k] = (tuple(c.dims), c.values, dict(c.attrs))
     return xr.DataArray(out, dims=template.dims, coords=coords, attrs=attrs, name=name)
 
 
