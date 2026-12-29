@@ -27,9 +27,9 @@ use crate::conservative::{
     apply_hp_target_rings, band_dz, band_integral_cos_z, build_ring_lon_pieces,
     csr_slab_budget_bytes, equatorial_lon_breakpoints, finalize_csr_weights,
     for_each_ring_pixel_fij, global_conservative_cache, healpix_convex_pieces_ring,
-    healpix_ring_j_k_to_fij, hp_fij_to_nest, hp_fij_to_ring, partition_csr_row_ranges,
-    polar_lon_breakpoints, precompute_healpix_target_geoms, quad_pieces_bbox,
-    visit_lon_piece_overlaps, AreaSpec, ConservativeGrid, ConservativePlan,
+    healpix_ring_j_k_to_fij, hp_fij_to_nest, hp_fij_to_ring, partition_csr_col_spans,
+    partition_csr_row_ranges, polar_lon_breakpoints, precompute_healpix_target_geoms,
+    quad_pieces_bbox, visit_lon_piece_overlaps, AreaSpec, ConservativeGrid, ConservativePlan,
     ConservativePlanScratch, HealpixAnalyticHalf, HealpixAnalyticPixel, Poly2D, Quad2D,
     QuadtreeMode, RingBandR, RingGridDesc, RingLonSpec, SepRowDenAccum,
 };
@@ -2732,33 +2732,50 @@ fn finalize_csr_2nd_weights(
     drop(raw_areas);
 
     if both_global && n_src > 0 && n_tgt > 0 {
-        let per_part_bytes = n_src
-            .saturating_mul(core::mem::size_of::<[f64; 3]>() + core::mem::size_of::<f64>())
-            .max(1);
         let n_threads = fullpos_core::active_rayon_threads().max(1);
-        let max_parts = (csr_slab_budget_bytes() / per_part_bytes).min(n_threads);
+        let par_plan = if use_par && n_threads >= 2 {
+            let ranges = partition_csr_row_ranges(row_ptr, n_tgt, n_threads);
+            if ranges.len() >= 2 {
+                let spans = partition_csr_col_spans(row_ptr, col_idx, &ranges);
+                let total_span: usize = spans.iter().map(|&(lo, hi)| hi.saturating_sub(lo)).sum();
+                let entry_bytes = core::mem::size_of::<[f64; 3]>() + core::mem::size_of::<f64>();
+                let total_bytes = total_span.saturating_mul(entry_bytes);
+                if total_bytes <= csr_slab_budget_bytes() && total_span <= nnz {
+                    Some((ranges, spans))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-        let r_src = if use_par && max_parts >= 2 {
-            let ranges = partition_csr_row_ranges(row_ptr, n_tgt, max_parts);
-            let partials: Vec<(Vec<[f64; 3]>, Vec<f64>)> = ranges
+        let r_src = if let Some((ranges, spans)) = par_plan {
+            let partials: Vec<(usize, Vec<[f64; 3]>, Vec<f64>)> = ranges
                 .par_iter()
-                .map(|&(r0, r1)| {
-                    let mut local_r = vec![[0.0_f64; 3]; n_src];
-                    let mut local_a = vec![0.0_f64; n_src];
-                    for t in r0..r1 {
-                        let at = a_tgt.get(t);
-                        let start = row_ptr[t];
-                        let end = row_ptr[t + 1];
-                        for k in start..end {
-                            let s = col_idx[k] as usize;
-                            let m = moments[k];
-                            local_r[s][0] += at * m[0];
-                            local_r[s][1] += at * m[1];
-                            local_r[s][2] += at * m[2];
-                            local_a[s] += at * areas_and_weights[k];
+                .zip(spans.par_iter())
+                .map(|(&(r0, r1), &(c_min, c_end))| {
+                    let span_len = c_end.saturating_sub(c_min);
+                    let mut local_r = vec![[0.0_f64; 3]; span_len];
+                    let mut local_a = vec![0.0_f64; span_len];
+                    if span_len > 0 {
+                        for t in r0..r1 {
+                            let at = a_tgt.get(t);
+                            let start = row_ptr[t];
+                            let end = row_ptr[t + 1];
+                            for k in start..end {
+                                let off = (col_idx[k] as usize) - c_min;
+                                let m = moments[k];
+                                local_r[off][0] += at * m[0];
+                                local_r[off][1] += at * m[1];
+                                local_r[off][2] += at * m[2];
+                                local_a[off] += at * areas_and_weights[k];
+                            }
                         }
                     }
-                    (local_r, local_a)
+                    (c_min, local_r, local_a)
                 })
                 .collect();
 
@@ -2768,20 +2785,30 @@ fn finalize_csr_2nd_weights(
                 .enumerate()
                 .for_each(|(ci, dst_chunk)| {
                     let s0 = ci * MOMENT_CHUNK;
-                    for (off, dst) in dst_chunk.iter_mut().enumerate() {
-                        let s = s0 + off;
-                        let mut rx = 0.0_f64;
-                        let mut ry = 0.0_f64;
-                        let mut rz = 0.0_f64;
-                        let mut area_s = 0.0_f64;
-                        for (local_r, local_a) in &partials {
-                            rx += local_r[s][0];
-                            ry += local_r[s][1];
-                            rz += local_r[s][2];
-                            area_s += local_a[s];
+                    let s1 = s0 + dst_chunk.len();
+                    let mut area_chunk = [0.0_f64; MOMENT_CHUNK];
+                    let areas = &mut area_chunk[..dst_chunk.len()];
+                    for (c_min, local_r, local_a) in &partials {
+                        let lo = s0.max(*c_min);
+                        let hi = s1.min(*c_min + local_a.len());
+                        if lo < hi {
+                            let src_off = lo - *c_min;
+                            let dst_off = lo - s0;
+                            let count = hi - lo;
+                            for i in 0..count {
+                                let r = local_r[src_off + i];
+                                dst_chunk[dst_off + i][0] += r[0];
+                                dst_chunk[dst_off + i][1] += r[1];
+                                dst_chunk[dst_off + i][2] += r[2];
+                                areas[dst_off + i] += local_a[src_off + i];
+                            }
                         }
+                    }
+                    for (dst, &area_s) in dst_chunk.iter_mut().zip(areas.iter()) {
                         if area_s > 0.0 {
-                            *dst = [rx / area_s, ry / area_s, rz / area_s];
+                            dst[0] /= area_s;
+                            dst[1] /= area_s;
+                            dst[2] /= area_s;
                         } else {
                             *dst = [0.0; 3];
                         }

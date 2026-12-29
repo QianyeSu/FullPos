@@ -47,7 +47,7 @@ use fullpos_core::FullposError;
 use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyDict, PyType};
+use pyo3::types::{PyBool, PyDict, PyInt, PyType};
 
 #[inline(never)]
 #[allow(clippy::disallowed_methods)]
@@ -199,13 +199,69 @@ pub(crate) fn error_to_py(err: FullposError) -> PyErr {
     }
 }
 
-/// Extract Python truthiness (matching CPython's `PyArg_ParseTuple` `"p"` format,
-/// accepting both `bool` and `int` values such as `0`/`1`).
+/// Extract a strict boolean flag accepting `None` (returning `default`), Python `bool`,
+/// 0-D NumPy boolean scalars, or exact binary (`0`/`1`) integers.
+///
+/// Rejects non-binary integers (such as `2` or `-1`) with `FullposArgumentError`
+/// (`ValueError`) and non-boolean / non-integer types (such as strings, floats,
+/// containers, or `ndim > 0` arrays) with `FullposTypeError` (`TypeError`).
 pub(crate) fn extract_truthy(obj: Option<&Bound<'_, PyAny>>, default: bool) -> PyResult<bool> {
-    match obj {
-        Some(value) => value.is_truthy(),
-        None => Ok(default),
+    let Some(value) = obj else {
+        return Ok(default);
+    };
+    if value.is_none() {
+        return Ok(default);
     }
+    if value.is_instance_of::<PyBool>() {
+        return value.extract::<bool>();
+    }
+    if value.is_instance_of::<PyInt>() {
+        return match value.extract::<i128>() {
+            Ok(0) => Ok(false),
+            Ok(1) => Ok(true),
+            Ok(v) => Err(argument_err(format!(
+                "expected a boolean or binary (0/1) integer flag, got integer {v}"
+            ))),
+            Err(_) => Err(argument_err(format!(
+                "expected a boolean or binary (0/1) integer flag, got integer {value}"
+            ))),
+        };
+    }
+    if let (Some(dt), Some(ndim_obj)) = (value.getattr_opt("dtype")?, value.getattr_opt("ndim")?) {
+        let ndim = ndim_obj.extract::<usize>().ok();
+        let kind = dt
+            .getattr_opt("kind")?
+            .and_then(|k| k.extract::<String>().ok());
+        if ndim == Some(0) {
+            match kind.as_deref() {
+                Some("b") => {
+                    return value.call_method0("item")?.extract::<bool>();
+                }
+                Some("i") | Some("u") => {
+                    let item = value.call_method0("item")?;
+                    return match item.extract::<i128>() {
+                        Ok(0) => Ok(false),
+                        Ok(1) => Ok(true),
+                        Ok(v) => Err(argument_err(format!(
+                            "expected a boolean or binary (0/1) integer flag, got integer {v}"
+                        ))),
+                        Err(_) => Err(argument_err(format!(
+                            "expected a boolean or binary (0/1) integer flag, got integer {item}"
+                        ))),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+    let type_name = value
+        .get_type()
+        .name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "unknown".to_owned());
+    Err(type_err(format!(
+        "expected a boolean or binary (0/1) integer flag, got {type_name}"
+    )))
 }
 
 /// Return runtime diagnostics for the standalone Pure-Rust OpenIFS CY49R1 backend.
