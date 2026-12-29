@@ -87,19 +87,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache Cargo & Rustup for manylinux2014_x86_64
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - name: Cache Cargo registry & git cache for manylinux2014_x86_64
+        if: github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ${{ runner.temp }}/manylinux-cargo-home
-            ${{ runner.temp }}/manylinux-cargo-target
-            ${{ runner.temp }}/manylinux-rustup-home
-          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-${{ hashFiles('Cargo.lock') }}
+          path: ${{ runner.temp }}/manylinux-cargo-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-cargo-registry-
 
       - name: Cache pip for manylinux2014_x86_64 container
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/manylinux-pip-cache
           key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_x86_64-pip-${{ hashFiles('pyproject.toml') }}
@@ -121,40 +120,36 @@ jobs:
             sleep $((attempt * 5))
           done
           mkdir -p \
-            "$RUNNER_TEMP/manylinux-cargo-home" \
-            "$RUNNER_TEMP/manylinux-cargo-target" \
-            "$RUNNER_TEMP/manylinux-rustup-home" \
+            "$RUNNER_TEMP/manylinux-cargo-cache/registry-index" \
+            "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache" \
+            "$RUNNER_TEMP/manylinux-cargo-cache/git-db" \
             "$RUNNER_TEMP/manylinux-pip-cache"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
-            -e CARGO_HOME="/cargo-home" \
-            -e CARGO_TARGET_DIR="/cargo-target" \
-            -e RUSTUP_HOME="/rustup-home" \
+            -e CARGO_TARGET_DIR="/tmp/cargo-target" \
             -e PIP_CACHE_DIR="/pip-cache" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -e CARGO_TERM_COLOR="always" \
             -v "$PWD:/io" \
-            -v "$RUNNER_TEMP/manylinux-cargo-home:/cargo-home" \
-            -v "$RUNNER_TEMP/manylinux-cargo-target:/cargo-target" \
-            -v "$RUNNER_TEMP/manylinux-rustup-home:/rustup-home" \
+            -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-index:/root/.cargo/registry/index" \
+            -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache:/root/.cargo/registry/cache" \
+            -v "$RUNNER_TEMP/manylinux-cargo-cache/git-db:/root/.cargo/git/db" \
             -v "$RUNNER_TEMP/manylinux-pip-cache:/pip-cache" \
             -w /io \
             "$IMAGE" \
             bash -euxo pipefail -c '
-              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /cargo-home /cargo-target /rustup-home /pip-cache 2>/dev/null || true'\'' EXIT
-              export PATH="$CARGO_HOME/bin:$PATH"
-              if [ ! -x "$CARGO_HOME/bin/cargo" ] || [ ! -x "$CARGO_HOME/bin/rustc" ] || ! rustc --version >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then
-                RUSTUP_VERSION="1.29.4"
-                RUSTUP_SHA256="dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
-                curl --proto "=https" --tlsv1.2 -sSf --retry 5 --retry-delay 2 \
-                  -o /tmp/rustup-init \
-                  "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
-                echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
-                chmod +x /tmp/rustup-init
-                /tmp/rustup-init -y --profile minimal --no-modify-path
-                rm -f /tmp/rustup-init
-              fi
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache 2>/dev/null || true'\'' EXIT
+              RUSTUP_VERSION="1.29.4"
+              RUSTUP_SHA256="dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
+              curl --proto "=https" --tlsv1.2 -sSf --retry 5 --retry-delay 2 \
+                -o /tmp/rustup-init \
+                "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+              echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
+              chmod +x /tmp/rustup-init
+              /tmp/rustup-init -y --profile minimal --no-modify-path
+              rm -f /tmp/rustup-init
+              export PATH="$HOME/.cargo/bin:$PATH"
               rustc --version
               cargo --version
               /opt/python/cp312-cp312/bin/pip install --only-binary=:all: "maturin>=1.0,<2.0"
@@ -239,19 +234,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Cache Cargo & Rustup for manylinux2014_aarch64
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - name: Cache Cargo registry & git cache for manylinux2014_aarch64
+        if: github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ${{ runner.temp }}/manylinux-cargo-home
-            ${{ runner.temp }}/manylinux-cargo-target
-            ${{ runner.temp }}/manylinux-rustup-home
-          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-${{ hashFiles('Cargo.lock') }}
+          path: ${{ runner.temp }}/manylinux-cargo-cache
+          key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-registry-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-
+            ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-cargo-registry-
 
       - name: Cache pip for manylinux2014_aarch64 container
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        if: github.event_name != 'schedule'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/manylinux-pip-cache
           key: ${{ runner.os }}-${{ runner.arch }}-manylinux2014_aarch64-pip-${{ hashFiles('pyproject.toml') }}
@@ -273,40 +267,36 @@ jobs:
             sleep $((attempt * 5))
           done
           mkdir -p \
-            "$RUNNER_TEMP/manylinux-cargo-home" \
-            "$RUNNER_TEMP/manylinux-cargo-target" \
-            "$RUNNER_TEMP/manylinux-rustup-home" \
+            "$RUNNER_TEMP/manylinux-cargo-cache/registry-index" \
+            "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache" \
+            "$RUNNER_TEMP/manylinux-cargo-cache/git-db" \
             "$RUNNER_TEMP/manylinux-pip-cache"
           docker run --rm \
             -e FULL_MATRIX="${{ env.FULL_MATRIX }}" \
-            -e CARGO_HOME="/cargo-home" \
-            -e CARGO_TARGET_DIR="/cargo-target" \
-            -e RUSTUP_HOME="/rustup-home" \
+            -e CARGO_TARGET_DIR="/tmp/cargo-target" \
             -e PIP_CACHE_DIR="/pip-cache" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -e CARGO_TERM_COLOR="always" \
             -v "$PWD:/io" \
-            -v "$RUNNER_TEMP/manylinux-cargo-home:/cargo-home" \
-            -v "$RUNNER_TEMP/manylinux-cargo-target:/cargo-target" \
-            -v "$RUNNER_TEMP/manylinux-rustup-home:/rustup-home" \
+            -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-index:/root/.cargo/registry/index" \
+            -v "$RUNNER_TEMP/manylinux-cargo-cache/registry-cache:/root/.cargo/registry/cache" \
+            -v "$RUNNER_TEMP/manylinux-cargo-cache/git-db:/root/.cargo/git/db" \
             -v "$RUNNER_TEMP/manylinux-pip-cache:/pip-cache" \
             -w /io \
             "$IMAGE" \
             bash -euxo pipefail -c '
-              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /cargo-home /cargo-target /rustup-home /pip-cache 2>/dev/null || true'\'' EXIT
-              export PATH="$CARGO_HOME/bin:$PATH"
-              if [ ! -x "$CARGO_HOME/bin/cargo" ] || [ ! -x "$CARGO_HOME/bin/rustc" ] || ! rustc --version >/dev/null 2>&1 || ! cargo --version >/dev/null 2>&1; then
-                RUSTUP_VERSION="1.29.4"
-                RUSTUP_SHA256="62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125"
-                curl --proto "=https" --tlsv1.2 -sSf --retry 5 --retry-delay 2 \
-                  -o /tmp/rustup-init \
-                  "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/aarch64-unknown-linux-gnu/rustup-init"
-                echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
-                chmod +x /tmp/rustup-init
-                /tmp/rustup-init -y --profile minimal --no-modify-path
-                rm -f /tmp/rustup-init
-              fi
+              trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache 2>/dev/null || true'\'' EXIT
+              RUSTUP_VERSION="1.29.4"
+              RUSTUP_SHA256="62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125"
+              curl --proto "=https" --tlsv1.2 -sSf --retry 5 --retry-delay 2 \
+                -o /tmp/rustup-init \
+                "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/aarch64-unknown-linux-gnu/rustup-init"
+              echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
+              chmod +x /tmp/rustup-init
+              /tmp/rustup-init -y --profile minimal --no-modify-path
+              rm -f /tmp/rustup-init
+              export PATH="$HOME/.cargo/bin:$PATH"
               rustc --version
               cargo --version
               /opt/python/cp312-cp312/bin/pip install --only-binary=:all: "maturin>=1.0,<2.0"
@@ -406,7 +396,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "wheel-macos-${{ matrix.target }}"
           cache-workspace-crates: true
@@ -416,7 +407,7 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-          cache: pip
+          cache: ${{ matrix.target == 'aarch64-apple-darwin' && 'pip' || '' }}
 
       - name: Setup Python 3.10-3.15 (Full matrix)
         if: ${{ env.FULL_MATRIX == 'true' }}
@@ -429,7 +420,6 @@ jobs:
             3.13
             3.14
             3.15
-          cache: pip
 
       - name: Resolve Python interpreter paths
         id: py
@@ -555,7 +545,8 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: github.event_name != 'schedule'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "wheel-windows-x86_64-pc-windows-msvc"
           cache-workspace-crates: true
@@ -578,7 +569,6 @@ jobs:
             3.13
             3.14
             3.15
-          cache: pip
 
       - name: Resolve Python interpreter paths
         id: py
