@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 
+from .errors import FullposArgumentError, FullposTypeError
+
 
 def coerce_bool_mask(mask: Any, *, name: str = "mask") -> np.ndarray[Any, Any]:
     """Validate and return a C-contiguous boolean ``ndarray`` matching Rust FFI rules.
@@ -41,14 +43,14 @@ def coerce_bool_mask(mask: Any, *, name: str = "mask") -> np.ndarray[Any, Any]:
             arr_min = int(np.min(arr))
             arr_max = int(np.max(arr))
             if arr_min < 0 or arr_max > 1:
-                raise ValueError(
+                raise FullposArgumentError(
                     f"{name} integer mask values must be binary (0 or 1), "
                     f"got range {arr_min}..={arr_max}; "
                     "pass a boolean mask or convert explicitly (for example, mask != 0)"
                 )
         return np.ascontiguousarray(arr, dtype=bool)
 
-    raise TypeError(
+    raise FullposTypeError(
         f"{name} must be a boolean or binary (0/1) integer array, got dtype {arr.dtype}; "
         "convert float or NaN masks explicitly "
         "(for example, np.isfinite(mask) & (mask >= 0.5))"
@@ -63,7 +65,7 @@ def validate_lazy_bool_mask_dtype(mask: Any, *, name: str = "mask") -> None:
     """
     dt = np.dtype(mask.dtype)
     if dt.kind not in ("b", "i", "u"):
-        raise TypeError(
+        raise FullposTypeError(
             f"{name} must be a boolean or binary (0/1) integer array, got dtype {dt}; "
             "convert float or NaN masks explicitly "
             "(for example, np.isfinite(mask) & (mask >= 0.5))"

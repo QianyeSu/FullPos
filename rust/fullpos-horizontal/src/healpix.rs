@@ -21,9 +21,10 @@ use fullpos_core::{
 };
 use rayon::prelude::*;
 
+use crate::digest::Digest256;
 use crate::plan::{
-    detect_separable_mesh, fingerprint_inputs, global_horizontal_cache, should_parallelize,
-    validate_batch_and_mask, BoundedLruCache, CompactTargetKey, Fingerprint,
+    detect_separable_mesh, global_horizontal_cache, should_parallelize, validate_batch_and_mask,
+    BoundedLruCache,
 };
 use crate::suhow::{InterpolationMethod, MonotonicMode, PolarMode, SourceRowGrid};
 
@@ -828,11 +829,12 @@ impl HealpixPlan {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct HealpixCacheKey {
-    fingerprint: Fingerprint,
+    digest: Digest256,
     source: HealpixGridSpec,
-    target_key: CompactTargetKey,
+    n_tgt_lats: usize,
+    n_tgt_lons: usize,
     method: HealpixInterpMethod,
 }
 
@@ -870,48 +872,33 @@ impl HealpixPlanCache {
             HealpixOrder::Ring => 1_u64,
             HealpixOrder::Nested => 2_u64,
         };
-        let nloen_key = [source.nside, source.npoints];
-        let fp = fingerprint_inputs(
-            &nloen_key,
-            &[],
-            target_lats_rad,
-            target_lons_rad,
-            method.tag() ^ (order_tag << 32),
-            source.nside as u64,
-        );
-
-        if let Some(hit) = self.cache.get_by(|k| {
-            k.fingerprint == fp
-                && k.source == source
-                && k.method == method
-                && k.target_key.matches(target_lats_rad, target_lons_rad)
-        }) {
-            return Ok(hit);
-        }
-
-        let separable = detect_separable_mesh(target_lats_rad, target_lons_rad);
-        let plan = Arc::new(HealpixPlan::build_with_hint(
-            source,
-            target_lats_rad,
-            target_lons_rad,
-            method,
-            separable,
-        )?);
-        let bytes = plan.estimated_bytes();
+        let mut digest = Digest256::new(0x4845_414c_5049_5831);
+        digest.mix_u64(source.nside as u64);
+        digest.mix_u64(source.npoints as u64);
+        digest.mix_u64(order_tag);
+        digest.mix_u64(method.tag());
+        digest.mix_f64_pair_slice(target_lats_rad, target_lons_rad);
         let key = HealpixCacheKey {
-            fingerprint: fp,
+            digest,
             source,
-            target_key: CompactTargetKey::from_slices(target_lats_rad, target_lons_rad, separable),
+            n_tgt_lats: target_lats_rad.len(),
+            n_tgt_lons: target_lons_rad.len(),
             method,
         };
-        Ok(self
-            .cache
-            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
-                a.fingerprint == b.fingerprint
-                    && a.source == b.source
-                    && a.method == b.method
-                    && a.target_key.matches(target_lats_rad, target_lons_rad)
-            }))
+        self.cache.get_or_build_with_bytes(
+            key,
+            || {
+                let separable = detect_separable_mesh(target_lats_rad, target_lons_rad);
+                HealpixPlan::build_with_hint(
+                    source,
+                    target_lats_rad,
+                    target_lons_rad,
+                    method,
+                    separable,
+                )
+            },
+            HealpixPlan::estimated_bytes,
+        )
     }
 
     /// Evict all cached [`HealpixPlan`] entries.

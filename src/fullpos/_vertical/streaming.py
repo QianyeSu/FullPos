@@ -37,7 +37,12 @@ from .._resource_budget import (
     scoped_threads,
     unwrap_memory_estimate,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import is_dataarray, is_dataset
+from ..metadata import (
+    _DERIVED_VAR_ATTRS,
+    wrap_xarray_dataarray,
+    wrap_xarray_dataset,
+)
 from ..native import add_native_runtime_dir
 from ._common import (
     normalize_pressure_input,
@@ -79,19 +84,27 @@ def _as_array(arr: Any) -> np.ndarray:
 
 def _flatten_surface(
     arr: Any,
-) -> tuple[np.ndarray, tuple[str, ...] | None, dict[str, Any] | None, tuple[int, ...] | None]:
-    """Flatten a 1D/2D surface field cleanly while remembering spatial shape/coords."""
+) -> tuple[
+    np.ndarray,
+    tuple[str, ...] | None,
+    dict[str, Any] | None,
+    tuple[int, ...] | None,
+    dict[str, Any] | None,
+]:
+    """Flatten a 1D/2D surface field cleanly while remembering spatial shape/coords/attrs."""
     if arr is None:
-        return np.empty(0, dtype=np.float64), None, None, None
+        return np.empty(0, dtype=np.float64), None, None, None, None
     dims: tuple[str, ...] | None = None
     coords: dict[str, Any] | None = None
+    attrs: dict[str, Any] | None = None
     if is_dataarray(arr):
         dims = tuple(str(d) for d in arr.dims)
         coords = {str(k): v for k, v in arr.coords.items() if set(v.dims).issubset(dims)}
+        attrs = dict(arr.attrs)
     raw = _as_array(arr)
     shape = raw.shape
     flat = np.ascontiguousarray(raw, dtype=np.float64).ravel()
-    return flat, dims, coords, shape
+    return flat, dims, coords, shape, attrs
 
 
 def _flatten_opt_pressure_bound(val: Any) -> Any:
@@ -199,9 +212,12 @@ def _wrap_output(
     spatial_dims: tuple[str, ...] | None,
     spatial_coords: Mapping[str, Any] | None,
     *,
+    spatial_attrs: Mapping[str, Any] | None = None,
     name: str | None = None,
     extra_dim: tuple[str, int] | None = None,
     as_xarray: bool = False,
+    keep_attrs: bool = True,
+    history_entry: str | None = None,
 ) -> Any:
     arr = np.asarray(values)
     if extra_dim is not None and spatial_shape is not None and len(spatial_shape) > 0:
@@ -210,10 +226,18 @@ def _wrap_output(
         arr = arr.reshape(spatial_shape)
 
     if as_xarray and spatial_dims is not None:
-        xr = import_xarray()
         dims = (*spatial_dims, extra_dim[0]) if extra_dim is not None else spatial_dims
         coords = dict(spatial_coords or {})
-        return xr.DataArray(arr, dims=dims, coords=coords, name=name)
+        return wrap_xarray_dataarray(
+            arr,
+            dims=dims,
+            coords=coords,
+            base_attrs=spatial_attrs,
+            keep_attrs=keep_attrs,
+            name=name,
+            history_entry=history_entry,
+            drop_attrs=_DERIVED_VAR_ATTRS,
+        )
     return arr
 
 
@@ -233,6 +257,7 @@ class _AccumulatorMixin:
     _spatial_shape: tuple[int, ...] | None
     _spatial_dims: tuple[str, ...] | None
     _spatial_coords: dict[str, Any] | None
+    _spatial_attrs: dict[str, Any] | None = None
 
     @property
     def ncol(self) -> int:
@@ -300,8 +325,8 @@ class HydrostaticStreamState:
             Custom thermodynamic constants; defaults to OpenIFS CY49R1 values.
         """
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
-        ps_flat, _, _, _ = _flatten_surface(ps_norm)
-        phis_flat, _, _, _ = _flatten_surface(phis)
+        ps_flat, _, _, _, _ = _flatten_surface(ps_norm)
+        phis_flat, _, _, _, _ = _flatten_surface(phis)
         return _native_sym("HydrostaticStreamState").new_hybrid(
             np.ascontiguousarray(_as_array(ak), dtype=np.float64),
             np.ascontiguousarray(_as_array(bk), dtype=np.float64),
@@ -324,7 +349,7 @@ class HydrostaticStreamState:
 
         Set ``reversed=True`` when level index ``0`` is surface/bottom rather than TOA.
         """
-        phis_flat, _, _, _ = _flatten_surface(phis)
+        phis_flat, _, _, _, _ = _flatten_surface(phis)
         return _native_sym("HydrostaticStreamState").new_pressure(
             int(ncol),
             int(nlev),
@@ -381,6 +406,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         spatial_shape: tuple[int, ...] | None = None,
         spatial_dims: tuple[str, ...] | None = None,
         spatial_coords: dict[str, Any] | None = None,
+        spatial_attrs: Mapping[str, Any] | None = None,
         mode: str = "generic",
         vertical_axis: int | None = None,
         p_level_offset: int = 0,
@@ -389,6 +415,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         self._spatial_shape = spatial_shape
         self._spatial_dims = spatial_dims
         self._spatial_coords = spatial_coords
+        self._spatial_attrs = dict(spatial_attrs) if spatial_attrs is not None else None
         self._mode = mode
         self._vertical_axis = vertical_axis
         self._p_level_offset = p_level_offset
@@ -442,8 +469,8 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             Explicit vertical axis index when chunk arrays are not ``(ncol, k)`` or ``(o, k, i)``.
         """
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
-        ps_flat, dims, coords, shape = _flatten_surface(ps_norm)
-        phis_flat, _, _, _ = _flatten_surface(phis)
+        ps_flat, dims, coords, shape, attrs = _flatten_surface(ps_norm)
+        phis_flat, _, _, _, phis_attrs = _flatten_surface(phis)
         pt_arg = _flatten_opt_pressure_bound(p_top)
         pb_arg = _flatten_opt_pressure_bound(p_bottom)
         rs_obj = _native_sym("StreamingColumnIntegralAccumulator").hybrid(
@@ -466,6 +493,7 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
             spatial_shape=shape,
             spatial_dims=dims,
             spatial_coords=coords,
+            spatial_attrs=attrs if attrs is not None else phis_attrs,
             mode=mode,
             vertical_axis=vertical_axis,
         )
@@ -493,8 +521,8 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         **extra_rs_kw: Any,
     ) -> StreamingColumnIntegralAccumulator:
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
-        ps_flat, dims, coords, shape = _flatten_surface(ps_norm)
-        phis_flat, _, _, _ = _flatten_surface(phis)
+        ps_flat, dims, coords, shape, attrs = _flatten_surface(ps_norm)
+        phis_flat, phis_dims, phis_coords, phis_shape, phis_attrs = _flatten_surface(phis)
         pt_arg = _flatten_opt_pressure_bound(p_top)
         pb_arg = _flatten_opt_pressure_bound(p_bottom)
         rs_fn = getattr(_native_sym("StreamingColumnIntegralAccumulator"), rs_method)
@@ -516,9 +544,10 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         )
         return cls(
             rs_obj,
-            spatial_shape=shape,
-            spatial_dims=dims,
-            spatial_coords=coords,
+            spatial_shape=shape if shape is not None else phis_shape,
+            spatial_dims=dims if dims is not None else phis_dims,
+            spatial_coords=coords if coords is not None else phis_coords,
+            spatial_attrs=attrs if attrs is not None else phis_attrs,
             mode=mode,
             vertical_axis=vertical_axis,
             p_level_offset=p_level_offset,
@@ -817,33 +846,74 @@ class StreamingColumnIntegralAccumulator(_AccumulatorMixin):
         """Combine disjoint horizontal/vertical partial sums from ``other`` into ``self`` (fails if mode or constants differ)."""
         self._rs.merge(other._rs)
 
-    def finalize(self, consume: bool = False, *, as_xarray: bool = False) -> Any:
+    def finalize(
+        self,
+        consume: bool = False,
+        *,
+        as_xarray: bool = False,
+        keep_attrs: bool = True,
+    ) -> Any:
         """Return the finalized integral reshaped to the surface spatial grid.
 
         Set ``consume=True`` to move Rust buffers without cloning (invalidating
-        further updates until ``reset()``), and ``as_xarray=True`` to wrap output
-        arrays/dicts in lazily imported ``xarray`` objects when spatial dims exist.
+        further updates until ``reset()``), ``as_xarray=True`` to wrap output
+        arrays/dicts in lazily imported ``xarray`` objects when spatial dims exist,
+        and ``keep_attrs=False`` to omit preserved spatial attributes and history.
         """
+        history_entry = f"fullpos StreamingColumnIntegralAccumulator.finalize mode={self._mode}"
         out = self._rs.finalize(consume=bool(consume))
         if isinstance(out, tuple):
             return tuple(
-                _wrap_output(a, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=as_xarray)
+                _wrap_output(
+                    a,
+                    self._spatial_shape,
+                    self._spatial_dims,
+                    self._spatial_coords,
+                    spatial_attrs=self._spatial_attrs,
+                    as_xarray=as_xarray,
+                    keep_attrs=keep_attrs,
+                    history_entry=history_entry,
+                )
                 for a in out
             )
         if isinstance(out, dict):
             res = {
                 k: (
-                    _wrap_output(v, self._spatial_shape, self._spatial_dims, self._spatial_coords, name=k, as_xarray=as_xarray)
+                    _wrap_output(
+                        v,
+                        self._spatial_shape,
+                        self._spatial_dims,
+                        self._spatial_coords,
+                        spatial_attrs=self._spatial_attrs,
+                        name=k,
+                        as_xarray=as_xarray,
+                        keep_attrs=keep_attrs,
+                        history_entry=history_entry,
+                    )
                     if v is not None
                     else None
                 )
                 for k, v in out.items()
             }
             if as_xarray and self._spatial_dims is not None:
-                xr = import_xarray()
-                return xr.Dataset({k: v for k, v in res.items() if v is not None})
+                return wrap_xarray_dataset(
+                    {k: v for k, v in res.items() if v is not None},
+                    base_attrs=self._spatial_attrs,
+                    keep_attrs=keep_attrs,
+                    history_entry=history_entry,
+                    drop_attrs=_DERIVED_VAR_ATTRS,
+                )
             return res
-        return _wrap_output(out, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=as_xarray)
+        return _wrap_output(
+            out,
+            self._spatial_shape,
+            self._spatial_dims,
+            self._spatial_coords,
+            spatial_attrs=self._spatial_attrs,
+            as_xarray=as_xarray,
+            keep_attrs=keep_attrs,
+            history_entry=history_entry,
+        )
 
 
 def _wrap_budget_output(
@@ -852,17 +922,32 @@ def _wrap_budget_output(
     spatial_dims: tuple[str, ...] | None,
     spatial_coords: Mapping[str, Any] | None,
     *,
+    spatial_attrs: Mapping[str, Any] | None = None,
     as_xarray: bool,
+    keep_attrs: bool = True,
+    history_entry: str | None = None,
 ) -> Any:
     if as_xarray and spatial_dims is not None:
-        xr = import_xarray()
-        return xr.Dataset(
-            {
-                k: _wrap_output(
-                    val, spatial_shape, spatial_dims, spatial_coords, name=k, as_xarray=True
-                )
-                for k, val in raw.items()
-            }
+        data_vars = {
+            k: _wrap_output(
+                val,
+                spatial_shape,
+                spatial_dims,
+                spatial_coords,
+                spatial_attrs=spatial_attrs,
+                name=k,
+                as_xarray=True,
+                keep_attrs=keep_attrs,
+                history_entry=history_entry,
+            )
+            for k, val in raw.items()
+        }
+        return wrap_xarray_dataset(
+            data_vars,
+            base_attrs=spatial_attrs,
+            keep_attrs=keep_attrs,
+            history_entry=history_entry,
+            drop_attrs=_DERIVED_VAR_ATTRS,
         )
     return {
         k: _wrap_output(val, spatial_shape, spatial_dims, spatial_coords, as_xarray=False)
@@ -874,14 +959,14 @@ BudgetFormulationLike = Literal["coupled", "atmospheric", "classic"]
 
 
 class StreamingBudgetAccumulator(_AccumulatorMixin):
-    """Single-pass cache-tiled streaming accumulator for the 17 column moisture/energy
+    """Single-pass cache-tiled streaming accumulator for the 18 column moisture/energy
     moments with closed-form ``(du, dv)`` reconstruction via ``finalize_budget``.
 
-    Accumulates the 17 column-integrated ``float64`` moments required to reconstruct
+    Accumulates the 18 column-integrated ``float64`` moments required to reconstruct
     mass-consistent atmospheric moisture and total energy budgets without allocating 3D
     temporary buffers or promoting ``float32`` chunks upfront:
 
-    * Mass and thermodynamic moments: ``m_dry``, ``m_q``, ``m_lq``, ``m_h``
+    * Mass and thermodynamic moments: ``m_dry``, ``m_q``, ``m_lq``, ``m_h``, ``m_h_storage``
     * Unadjusted flux moments: ``f_dry_{u,v}``, ``f_q_{u,v}``, ``f_lq_{u,v}``, ``f_h_{u,v}``
     * Kinetic moments: ``m_uu``, ``m_uv``, ``m_vv``, ``f_ku``, ``f_kv``
 
@@ -933,6 +1018,26 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
     and ``c_pd`` (``cp_dry``), ``c_pv`` (``cp_vapor``), ``c_w`` (``c_liquid``),
     ``L_v0`` (``lv``), and ``T_ref`` (``t_ref``) come from ``constants``
     (:class:`~fullpos.ThermodynamicConstants`).
+
+    The storage moment ``m_h_storage`` integrates :math:`h - R_m T` using
+    absolute temperature :math:`T` (K) and the exact moist gas constant
+    :math:`R_m = (1 - q) R_d + q R_v` (honoring explicit ``retv`` overrides,
+    consistent with hydrostatic :math:`\\Phi` integration). Under hydrostatic
+    balance with :math:`p_{\\mathrm{top}} = 0`, subtracting :math:`R_m T`
+    eliminates water-vapor expansion-work double-counting and matches
+    :math:`h_{\\mathrm{sens}} + \\Phi_s` while remaining exact for truncated
+    columns (:math:`p_{\\mathrm{top}} > 0`, yielding the boundary term
+    :math:`-p_{\\mathrm{top}} (\\Phi_{\\mathrm{top}} - \\Phi_s) / g`) and
+    explicit 3D :math:`\\Phi`.
+
+    Exact :math:`T_0`-invariance of the energy budget
+    :math:`\\partial E / \\partial t + \\nabla \\cdot \\mathbf{F}_E` under
+    dry-mass continuity (:math:`\\partial M_d / \\partial t + \\nabla \\cdot \\mathbf{F}_d = 0`)
+    holds specifically for ``"atmospheric"``; ``"coupled"`` requires paired
+    surface water enthalpy fluxes :math:`F_e, F_p`, and ``"classic"`` uses
+    total-air :math:`c_{pd}`. Relative to ``"atmospheric"``
+    ``m_total_storage``, Mayer CDS v1.0 omits both :math:`-R_d T_0 M_d` and
+    :math:`-\\frac{1}{g} \\int q R_v T \\, dp`.
     """
 
     def __init__(
@@ -942,12 +1047,14 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         spatial_shape: tuple[int, ...] | None = None,
         spatial_dims: tuple[str, ...] | None = None,
         spatial_coords: dict[str, Any] | None = None,
+        spatial_attrs: Mapping[str, Any] | None = None,
         vertical_axis: int | None = None,
     ) -> None:
         self._rs = rs_obj
         self._spatial_shape = spatial_shape
         self._spatial_dims = spatial_dims
         self._spatial_coords = spatial_coords
+        self._spatial_attrs = dict(spatial_attrs) if spatial_attrs is not None else None
         self._vertical_axis = vertical_axis
 
     @classmethod
@@ -1022,8 +1129,8 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             non-finite, or coordinate dimensions/constants are invalid.
         """
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
-        ps_flat, dims, coords, shape = _flatten_surface(ps_norm)
-        phis_flat, _, _, _ = _flatten_surface(phis)
+        ps_flat, dims, coords, shape, attrs = _flatten_surface(ps_norm)
+        phis_flat, _, _, _, phis_attrs = _flatten_surface(phis)
         rs_obj = _native_sym("StreamingBudgetAccumulator").hybrid(
             np.ascontiguousarray(_as_array(ak), dtype=np.float64),
             np.ascontiguousarray(_as_array(bk), dtype=np.float64),
@@ -1039,6 +1146,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             spatial_shape=shape,
             spatial_dims=dims,
             spatial_coords=coords,
+            spatial_attrs=attrs if attrs is not None else phis_attrs,
             vertical_axis=vertical_axis,
         )
 
@@ -1057,6 +1165,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         spatial_shape: tuple[int, ...] | None = None,
         spatial_dims: tuple[str, ...] | None = None,
         spatial_coords: dict[str, Any] | None = None,
+        spatial_attrs: Mapping[str, Any] | None = None,
         vertical_axis: int | None = None,
     ) -> StreamingBudgetAccumulator:
         """Create a pressure-coordinate :class:`StreamingBudgetAccumulator`.
@@ -1123,7 +1232,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             If ``formulation`` is unrecognized, ``enthalpy_reference_temp`` is
             non-finite, or coordinate dimensions/constants are invalid.
         """
-        phis_flat, dims, coords, shape = _flatten_surface(phis)
+        phis_flat, dims, coords, shape, attrs = _flatten_surface(phis)
         rs_obj = _native_sym("StreamingBudgetAccumulator").pressure(
             int(ncol),
             int(nlev),
@@ -1139,6 +1248,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             spatial_shape=spatial_shape or shape,
             spatial_dims=spatial_dims or dims,
             spatial_coords=spatial_coords or coords,
+            spatial_attrs=spatial_attrs if spatial_attrs is not None else attrs,
             vertical_axis=vertical_axis,
         )
 
@@ -1190,10 +1300,23 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
     def merge(self, other: StreamingBudgetAccumulator) -> None:
         self._rs.merge(other._rs)
 
-    def finalize(self, consume: bool = False, *, as_xarray: bool = False) -> Any:
+    def finalize(
+        self,
+        consume: bool = False,
+        *,
+        as_xarray: bool = False,
+        keep_attrs: bool = True,
+    ) -> Any:
         raw = self._rs.finalize(consume=bool(consume))
         return _wrap_budget_output(
-            raw, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=as_xarray
+            raw,
+            self._spatial_shape,
+            self._spatial_dims,
+            self._spatial_coords,
+            spatial_attrs=self._spatial_attrs,
+            as_xarray=as_xarray,
+            keep_attrs=keep_attrs,
+            history_entry=f"fullpos StreamingBudgetAccumulator.finalize formulation={self.formulation}",
         )
 
     def finalize_budget(
@@ -1203,12 +1326,20 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         consume: bool = False,
         *,
         as_xarray: bool = False,
+        keep_attrs: bool = True,
     ) -> Any:
-        du_flat, _, _, _ = _flatten_surface(du)
-        dv_flat, _, _, _ = _flatten_surface(dv)
+        du_flat, _, _, _, _ = _flatten_surface(du)
+        dv_flat, _, _, _, _ = _flatten_surface(dv)
         raw = self._rs.finalize_budget(du_flat, dv_flat, consume=bool(consume))
         return _wrap_budget_output(
-            raw, self._spatial_shape, self._spatial_dims, self._spatial_coords, as_xarray=as_xarray
+            raw,
+            self._spatial_shape,
+            self._spatial_dims,
+            self._spatial_coords,
+            spatial_attrs=self._spatial_attrs,
+            as_xarray=as_xarray,
+            keep_attrs=keep_attrs,
+            history_entry=f"fullpos StreamingBudgetAccumulator.finalize_budget formulation={self.formulation}",
         )
 
 
@@ -1218,21 +1349,34 @@ def finalize_budget(
     dv: Any,
     *,
     as_xarray: bool = False,
+    keep_attrs: bool = True,
 ) -> Any:
-    """Reconstruct exact barotropically adjusted column budgets from 17 moments and ``(du, dv)``.
+    """Reconstruct exact barotropically adjusted column budgets from 18 moments and ``(du, dv)``.
 
     Rationale: barotropic mass-flux correction ``(du, dv)`` is only known after
     integrating the full column; closing the quadratic kinetic/moisture/enthalpy
-    terms analytically from the 17 stored column moments avoids a second 3D disk pass.
+    terms analytically from the stored column moments avoids a second 3D disk pass.
+    Includes ``m_total_storage`` (``m_h_storage + m_lq + m_k``, where
+    ``m_h_storage`` integrates ``h - R_m * T`` using absolute temperature
+    ``T`` in K and moist gas constant ``R_m = (1 - q) * R_d + q * R_v``,
+    consistent with hydrostatic ``Phi``) when ``m_h_storage`` is present in
+    ``moments``, while preserving compatibility with 17-moment inputs. Exact
+    ``T_0``-invariance of ``dE/dt + div(F_E)`` under dry-mass continuity holds
+    for ``"atmospheric"`` (``"coupled"`` requires paired surface water enthalpy
+    fluxes ``F_e, F_p``; ``"classic"`` uses total-air ``c_pd``). Relative to
+    ``"atmospheric"`` ``m_total_storage``, Mayer CDS v1.0 omits both
+    ``-R_d * T_0 * M_dry`` and ``-(1/g) * int(q * R_v * T dp)``.
     """
     spatial_dims: tuple[str, ...] | None = None
     spatial_coords: dict[str, Any] | None = None
     spatial_shape: tuple[int, ...] | None = None
+    spatial_attrs: dict[str, Any] | None = None
     if is_dataset(moments):
         m0 = next(iter(moments.data_vars.values()))
         spatial_dims = tuple(str(d) for d in m0.dims)
         spatial_coords = {str(k): v for k, v in moments.coords.items() if set(v.dims).issubset(spatial_dims)}
         spatial_shape = m0.shape
+        spatial_attrs = {**dict(m0.attrs), **dict(moments.attrs)}
         raw_moments = {k: np.ascontiguousarray(v.data, dtype=np.float64).ravel() for k, v in moments.data_vars.items()}
     else:
         raw_moments = {}
@@ -1243,11 +1387,21 @@ def finalize_budget(
             if is_dataarray(v) and spatial_dims is None:
                 spatial_dims = tuple(str(d) for d in v.dims)
                 spatial_coords = {str(ck): cv for ck, cv in v.coords.items() if set(cv.dims).issubset(spatial_dims)}
+                spatial_attrs = dict(v.attrs)
             raw_moments[k] = np.ascontiguousarray(arr, dtype=np.float64).ravel()
-    du_flat, _, _, _ = _flatten_surface(du)
-    dv_flat, _, _, _ = _flatten_surface(dv)
+    du_flat, _, _, _, _ = _flatten_surface(du)
+    dv_flat, _, _, _, _ = _flatten_surface(dv)
     raw = _native_sym("finalize_budget")(raw_moments, du_flat, dv_flat)
-    return _wrap_budget_output(raw, spatial_shape, spatial_dims, spatial_coords, as_xarray=as_xarray)
+    return _wrap_budget_output(
+        raw,
+        spatial_shape,
+        spatial_dims,
+        spatial_coords,
+        spatial_attrs=spatial_attrs,
+        as_xarray=as_xarray,
+        keep_attrs=keep_attrs,
+        history_entry="fullpos finalize_budget",
+    )
 
 
 class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
@@ -1280,7 +1434,7 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
         vertical_axis: int | None = None,
     ) -> StreamingConservativeRemapAccumulator:
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
-        ps_flat, _, _, _ = _flatten_surface(ps_norm)
+        ps_flat, _, _, _, _ = _flatten_surface(ps_norm)
         tgt_arr = (
             pressure_to_pa_obj(tgt_p_half, dim_name=str(tgt_p_half.dims[0]) if tgt_p_half.ndim == 1 else None)
             if is_dataarray(tgt_p_half)
@@ -1317,11 +1471,11 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
         vertical_axis: int | None = None,
     ) -> StreamingConservativeRemapAccumulator:
         ps_src_norm = normalize_surface_pressure_to_pa(ps_src, allow_lnsp=True, update_attrs=True)
-        ps_src_flat, _, _, _ = _flatten_surface(ps_src_norm)
+        ps_src_flat, _, _, _, _ = _flatten_surface(ps_src_norm)
         ps_tgt_flat = None
         if ps_tgt is not None:
             ps_tgt_norm = normalize_surface_pressure_to_pa(ps_tgt, allow_lnsp=True, update_attrs=True)
-            ps_tgt_flat, _, _, _ = _flatten_surface(ps_tgt_norm)
+            ps_tgt_flat, _, _, _, _ = _flatten_surface(ps_tgt_norm)
         return cls(
             _native_sym("StreamingConservativeRemapAccumulator").hybrid_to_hybrid(
                 np.ascontiguousarray(_as_array(ak_src), dtype=np.float64),
@@ -1355,7 +1509,7 @@ class StreamingConservativeRemapAccumulator(_AccumulatorMixin):
         vertical_axis: int | None = None,
     ) -> StreamingConservativeRemapAccumulator:
         ps_tgt_norm = normalize_surface_pressure_to_pa(ps_tgt, allow_lnsp=True, update_attrs=True)
-        ps_tgt_flat, _, _, _ = _flatten_surface(ps_tgt_norm)
+        ps_tgt_flat, _, _, _, _ = _flatten_surface(ps_tgt_norm)
         src_arr = (
             pressure_coord_in_pa(src_p_half_1d, str(src_p_half_1d.dims[0]) if src_p_half_1d.ndim == 1 else None)
             if is_dataarray(src_p_half_1d)
@@ -1472,8 +1626,8 @@ class StreamingVerticalInterpAccumulator(_AccumulatorMixin):
         extrap_config: PpExtrapConfigLike = None,
     ) -> StreamingVerticalInterpAccumulator:
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
-        ps_flat, _, _, _ = _flatten_surface(ps_norm)
-        orog_flat, _, _, _ = _flatten_surface(orog)
+        ps_flat, _, _, _, _ = _flatten_surface(ps_norm)
+        orog_flat, _, _, _, _ = _flatten_surface(orog)
         extrap = coerce_pp_extrap_config(extrap_config)
         return cls(
             _native_sym("StreamingVerticalInterpAccumulator").hybrid(
@@ -1548,7 +1702,7 @@ class StreamingOceanVerticalAccumulator(_AccumulatorMixin):
         input_itemsize: int = 8,
         vertical_axis: int | None = None,
     ) -> StreamingOceanVerticalAccumulator:
-        bd_flat, _, _, _ = _flatten_surface(bottom_depth)
+        bd_flat, _, _, _, _ = _flatten_surface(bottom_depth)
         return cls(
             _native_sym("StreamingOceanVerticalAccumulator").create(
                 str(mode),
@@ -1634,7 +1788,7 @@ class _EarlyExitHybridAccumulatorMixin(Generic[_FinalizeOut]):
     ) -> _SelfEarlyExit:
         vertical_axis = extra_kwargs.pop("vertical_axis", None)
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
-        ps_flat, _, _, _ = _flatten_surface(ps_norm)
+        ps_flat, _, _, _, _ = _flatten_surface(ps_norm)
         ak_arr = np.ascontiguousarray(_as_array(ak), dtype=np.float64)
         rs_obj = _native_sym(cls._rs_cls_name).hybrid(
             ak_arr,
@@ -1692,7 +1846,7 @@ class StreamingFreezingLevelAccumulator(_EarlyExitHybridAccumulatorMixin[dict[st
         on ``update()`` once every column resolves its first crossing; ``"highest"``
         scans all levels to locate the uppermost crossing.
         """
-        zs_flat, _, _, _ = _flatten_surface(z_sfc)
+        zs_flat, _, _, _, _ = _flatten_surface(z_sfc)
         return cls._from_hybrid(
             ak,
             bk,
@@ -1735,7 +1889,7 @@ class StreamingCloudBaseAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, n
         vertical_axis: int | None = None,
     ) -> StreamingCloudBaseAccumulator:
         """Construct a bottom-up hybrid cloud-base & BKN ceiling accumulator from cloud-fraction thresholds."""
-        zs_flat, _, _, _ = _flatten_surface(z_sfc)
+        zs_flat, _, _, _, _ = _flatten_surface(z_sfc)
         return cls._from_hybrid(
             ak,
             bk,
@@ -1779,9 +1933,9 @@ class StreamingSrhAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndar
         vertical_axis: int | None = None,
     ) -> StreamingSrhAccumulator:
         """Construct a bottom-up Storm-Relative Helicity (``FPSRH``) accumulator up to ``top_height_m`` [m] AGL using storm motion ``(storm_u, storm_v)``."""
-        su_flat, _, _, _ = _flatten_surface(storm_u)
-        sv_flat, _, _, _ = _flatten_surface(storm_v)
-        orog_flat, _, _, _ = _flatten_surface(orog)
+        su_flat, _, _, _, _ = _flatten_surface(storm_u)
+        sv_flat, _, _, _, _ = _flatten_surface(storm_v)
+        orog_flat, _, _, _, _ = _flatten_surface(orog)
         return cls._from_hybrid(
             ak,
             bk,
@@ -1809,7 +1963,7 @@ class StreamingSrhAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.ndar
 def _flatten_optional_surface(arr: Any, ncol: int) -> np.ndarray | None:
     if arr is None:
         return None
-    flat, _, _, shape = _flatten_surface(arr)
+    flat, _, _, shape, _ = _flatten_surface(arr)
     if shape == () and ncol > 1:
         return np.full((ncol,), float(flat[0]), dtype=np.float64)
     return flat
@@ -1868,7 +2022,7 @@ class StreamingWindGustAccumulator(_EarlyExitHybridAccumulatorMixin[np.ndarray])
             config_name="config",
         )
         ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
-        ps_flat, _, _, _ = _flatten_surface(ps_norm)
+        ps_flat, _, _, _, _ = _flatten_surface(ps_norm)
         ncol = len(ps_flat)
         return cls._from_hybrid(
             ak,
@@ -1986,7 +2140,7 @@ class StreamingCapeCinAccumulator(_EarlyExitHybridAccumulatorMixin[dict[str, np.
         ladae_rh_factor: float = 1.3,
     ) -> StreamingCapeCinAccumulator:
         """Construct a bottom-up surface-parcel CAPE/CIN accumulator integrated from surface up to ``top_pressure_pa`` [Pa]."""
-        orog_flat, _, _, _ = _flatten_surface(orog)
+        orog_flat, _, _, _, _ = _flatten_surface(orog)
         return cls._from_hybrid(
             ak,
             bk,

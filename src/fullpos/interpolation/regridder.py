@@ -9,7 +9,7 @@ regridding, sparse CSR weight export/import (``.fpw``, ESMF, SCRIP), and lazy
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import copy
 import math
 import os
@@ -46,6 +46,12 @@ from .._xarray_compat import (
     is_dataset,
     is_xarray,
 )
+from ..errors import (
+    FullposArgumentError,
+    FullposDimensionError,
+    FullposGridError,
+    FullposTypeError,
+)
 from ..grids import (
     CubedSphereGrid,
     CurvilinearGrid,
@@ -71,6 +77,7 @@ from ..metadata import (
 from ..native import load_native_fn
 from ..spectral import _slab_ranges, spectral_regrid_chunks
 from ..surface import masked_regrid_data_array, masked_regrid_values
+from ._geom_cache import _PreparedGeometryCache, _freeze_ro_array
 from ._grid_utils import (
     _align_labeled_mask,
     _copy_non_horiz_coords,
@@ -184,8 +191,9 @@ def _prepare_lazy_mask_arg(
         if m_shape == expected_shape or m_shape == (n_src,):
             m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
             return m_np, None
-        raise ValueError(
-            f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}"
+        raise FullposDimensionError(
+            f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}",
+            hint=f"Reshape src_mask to {expected_shape} or ({n_src},).",
         )
 
     if m_shape == expected_shape or m_shape == (n_src,):
@@ -204,9 +212,10 @@ def _prepare_lazy_mask_arg(
     elif m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src):
         m_moved = m_obj.reshape(full_expected)
     else:
-        raise ValueError(
+        raise FullposDimensionError(
             f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape} "
-            f"or full batch shape {full_expected}"
+            f"or full batch shape {full_expected}",
+            hint=f"Pass a static spatial mask of shape {expected_shape} or a per-field mask of shape {full_expected}.",
         )
 
     import dask.array as da
@@ -342,7 +351,10 @@ class Regridder:
         if "monotonic" in kwargs:
             mono_flag = bool(kwargs.pop("monotonic"))
             if "shape_preserving" in kwargs and bool(kwargs["shape_preserving"]) != mono_flag:
-                raise ValueError("conflicting monotonic and shape_preserving arguments")
+                raise FullposArgumentError(
+                    "conflicting monotonic and shape_preserving arguments",
+                    hint="Pass only one of monotonic=... or shape_preserving=..., or set both to the same boolean.",
+                )
             kwargs["shape_preserving"] = mono_flag
         if self.method == "conservative" and kwargs.get("order") is not None:
             if int(kwargs["order"]) == 2:
@@ -354,12 +366,14 @@ class Regridder:
             and self.method not in {"linear", "bilinear", "nearest", "conservative", "conservative_2nd"}
             and not is_unstructured_method(self.method)
         ):
-            raise ValueError(
+            raise FullposArgumentError(
                 f"irregular_ll source_grid does not support method={method!r}; "
                 "use 'linear'/'bilinear', 'nearest', 'conservative', 'conservative_2nd', "
                 "'knn', 'nearest_lsm', 'voronoi', 'fe', or 'restructure'"
             )
         self._fpw: LoadedFpwWeights | None = None
+        self._fpw_max_metadata_bytes: int | None = None
+        self._fpw_max_grid_metadata_bytes: int | None = None
         self._weight_metadata: dict[str, Any] = {}
         self._vec_coord_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self._vec_rot_cache: dict[
@@ -369,6 +383,9 @@ class Regridder:
         self._regular_into_geom: tuple[
             np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, int, str, np.ndarray | None
         ] | None = None
+        self._geom_cache: _PreparedGeometryCache = _PreparedGeometryCache(
+            self.source_grid, self.target_grid
+        )
 
         is_spectral = (
             self.method == "linear"
@@ -378,16 +395,18 @@ class Regridder:
         if is_spectral:
             if self.method_kwargs:
                 bad = ", ".join(sorted(self.method_kwargs))
-                raise TypeError(
-                    f"Regridder() got unexpected keyword argument(s) for spectral method: {bad}"
+                raise FullposTypeError(
+                    f"Regridder() got unexpected keyword argument(s) for spectral method: {bad}",
+                    hint="Remove horizontal-only keyword arguments or choose a horizontal method such as method='bilinear' or 'conservative'.",
                 )
             if nonlinear is not None:
-                raise ValueError(
+                raise FullposArgumentError(
                     "nonlinear missing-value policies are only supported for weighted horizontal "
-                    "methods, not spectral regridding"
+                    "methods, not spectral regridding",
+                    hint="Use method='bilinear', 'conservative', or 'masked' when specifying nonlinear=...",
                 )
             if str(missing_policy).lower() not in {"error", "ignore"}:
-                raise ValueError(
+                raise FullposArgumentError(
                     "spectral missing_policy must be 'error' or 'ignore'; use a weighted "
                     "horizontal method ('conservative', 'bilinear', 'voronoi', 'knn', 'fe') "
                     "for MIR NonLinear policies"
@@ -398,8 +417,9 @@ class Regridder:
             if nonlinear is not None or (
                 missing_policy is not None and str(missing_policy).lower() != "error"
             ):
-                raise ValueError(
-                    "nonlinear/missing_policy is not supported for method='restructure'"
+                raise FullposArgumentError(
+                    "nonlinear/missing_policy is not supported for method='restructure'",
+                    hint="Omit nonlinear/missing_policy or switch to a weighted horizontal method.",
                 )
             self.nonlinear = None
             self.missing_policy = "error"
@@ -487,15 +507,25 @@ class Regridder:
         missing_policy: str | None = None,
         nonlinear: str | None = None,
         chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
+        max_metadata_bytes: int | None = None,
+        max_grid_metadata_bytes: int | None = None,
     ) -> Regridder:
         """Load a precomputed CSR or 12-point monotonic stencil :class:`Regridder` from ``.fpw``.
 
         By default opens ``path`` via zero-copy read-only ``mmap`` and verifies SHA-256
         header, metadata, geometry, and payload checksums. Pickled ``mmap``-backed
         instances serialize only ``_fpw_path`` and re-open with ``verify_checksum=False``
-        in workers.
+        in workers. Pass ``max_metadata_bytes`` and/or ``max_grid_metadata_bytes`` to
+        override the independent zlib decompression caps for metadata and embedded grid
+        coordinate arrays.
         """
-        loaded = read_fpw(path, mmap_mode=mmap, verify_checksum=verify_checksum)
+        loaded = read_fpw(
+            path,
+            mmap_mode=mmap,
+            verify_checksum=verify_checksum,
+            max_metadata_bytes=max_metadata_bytes,
+            max_grid_metadata_bytes=max_grid_metadata_bytes,
+        )
         obj = cls.__new__(cls)
         obj.source_grid = loaded.source_grid
         obj.target_grid = loaded.target_grid
@@ -508,10 +538,13 @@ class Regridder:
         obj.missing_value = None
         obj.method_kwargs = dict(loaded.method_kwargs)
         obj._fpw = loaded
+        obj._fpw_max_metadata_bytes = max_metadata_bytes
+        obj._fpw_max_grid_metadata_bytes = max_grid_metadata_bytes
         obj._weight_metadata = dict(loaded.weight_metadata)
         obj._vec_coord_cache = None
         obj._vec_rot_cache = {}
         obj._regular_into_geom = None
+        obj._geom_cache = _PreparedGeometryCache(obj.source_grid, obj.target_grid)
 
         if nonlinear is not None or missing_policy is not None:
             resolved_nl = resolve_optional_nonlinear_policy(
@@ -580,12 +613,23 @@ class Regridder:
             method=method,
         )
 
+    def _get_geom_cache(self) -> _PreparedGeometryCache:
+        cache = getattr(self, "_geom_cache", None)
+        if cache is None:
+            cache = _PreparedGeometryCache(self.source_grid, self.target_grid)
+            self._geom_cache = cache
+        return cache
+
     def close(self) -> None:
-        """Release any open ``mmap`` handle and clear cached vector/rotation geometry buffers."""
+        """Release any open ``mmap`` handle and clear cached geometry/rotation buffers."""
         self._vec_coord_cache = None
+        self._regular_into_geom = None
         rot_cache = getattr(self, "_vec_rot_cache", None)
         if rot_cache is not None:
             rot_cache.clear()
+        geom_cache = getattr(self, "_geom_cache", None)
+        if geom_cache is not None:
+            geom_cache.clear()
         if self._fpw is not None:
             self._fpw.close()
 
@@ -600,7 +644,7 @@ class Regridder:
     def __getstate__(self) -> dict[str, Any]:
         fpw = self._fpw
         if fpw is not None and fpw.mmap_enabled and fpw.path.is_file():
-            return {
+            state_out: dict[str, Any] = {
                 "_fpw_path": str(fpw.path),
                 "_fpw_mmap": fpw.mmap_enabled,
                 "chunk_size": self.chunk_size,
@@ -608,9 +652,18 @@ class Regridder:
                 "nonlinear": self.nonlinear,
                 "missing_value": self.missing_value,
             }
+            max_meta = getattr(self, "_fpw_max_metadata_bytes", None)
+            if max_meta is not None:
+                state_out["_fpw_max_metadata_bytes"] = max_meta
+            max_grid_meta = getattr(self, "_fpw_max_grid_metadata_bytes", None)
+            if max_grid_meta is not None:
+                state_out["_fpw_max_grid_metadata_bytes"] = max_grid_meta
+            return state_out
         state = self.__dict__.copy()
         state.pop("_vec_coord_cache", None)
         state.pop("_vec_rot_cache", None)
+        state.pop("_regular_into_geom", None)
+        state.pop("_geom_cache", None)
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
@@ -622,6 +675,8 @@ class Regridder:
                 missing_policy=state.get("missing_policy"),
                 nonlinear=state.get("nonlinear"),
                 chunk_size=state.get("chunk_size", DEFAULT_CHUNK_SIZE),
+                max_metadata_bytes=state.get("_fpw_max_metadata_bytes"),
+                max_grid_metadata_bytes=state.get("_fpw_max_grid_metadata_bytes"),
             )
             self.__dict__.update(reopened.__dict__)
             # Prevent the temporary `reopened` wrapper from closing our newly acquired mmap on GC.
@@ -631,6 +686,8 @@ class Regridder:
         self.__dict__.update(state)
         self._vec_coord_cache = None
         self._vec_rot_cache = {}
+        self._regular_into_geom = None
+        self._geom_cache = _PreparedGeometryCache(self.source_grid, self.target_grid)
 
     @property
     def source_shape(self) -> tuple[int, ...]:
@@ -655,7 +712,22 @@ class Regridder:
     @property
     def target_coords(self) -> dict[str, Any]:
         """Coordinate arrays suitable for constructing target xarray objects."""
-        return _target_horiz_coords(self.target_grid)[1]
+        cached = self._get_geom_cache().get_target_coords(self.target_grid)
+        out: dict[str, Any] = {}
+        for key, val in cached.items():
+            if isinstance(val, tuple):
+                if len(val) == 3 and isinstance(val[1], np.ndarray):
+                    attrs = dict(val[2]) if isinstance(val[2], Mapping) else val[2]
+                    out[key] = (val[0], val[1].copy(), attrs)
+                elif len(val) == 2 and isinstance(val[1], np.ndarray):
+                    out[key] = (val[0], val[1].copy())
+                else:
+                    out[key] = val
+            elif isinstance(val, np.ndarray):
+                out[key] = val.copy()
+            else:
+                out[key] = val
+        return out
 
     @property
     def info(self) -> dict[str, Any]:
@@ -1155,7 +1227,9 @@ class Regridder:
     def _clone_with_src_mask(self, src_mask: Any) -> Regridder:
         if src_mask is not None:
             self._validate_src_mask_supported()
+        shared_cache = self._get_geom_cache()
         cloned = copy.copy(self)
+        cloned._geom_cache = shared_cache
         kw = dict(self.method_kwargs)
         kw.pop("source_mask", None)
         if src_mask is None:
@@ -1187,30 +1261,46 @@ class Regridder:
             )
         ):
             return None
-        nloen_i32 = _native_pl_i32(self.source_grid)
-        src_lats_rad = np.ascontiguousarray(
-            np.deg2rad(_gaussian_latitudes_ecmwf_ro(self.source_grid.nlat)),
-            dtype=np.float64,
-        )
-        tgt_lats_rad, tgt_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(self.target_grid)
-        inv_disk_mask = (
-            None
-            if tgt_disk_mask is None
-            else np.ascontiguousarray(~tgt_disk_mask.reshape(self.target_shape), dtype=bool)
-        )
-        mono = int(bool(self.method_kwargs.get("shape_preserving", False)))
-        geom = (
-            nloen_i32,
-            src_lats_rad,
-            np.ascontiguousarray(tgt_lats_rad, dtype=np.float64),
-            np.ascontiguousarray(tgt_lons_rad, dtype=np.float64),
-            self.method,
-            mono,
-            self.polar_mode,
-            inv_disk_mask,
-        )
-        self._regular_into_geom = geom
-        return geom
+        geom_cache = self._get_geom_cache()
+        with geom_cache.lock:
+            cached = getattr(self, "_regular_into_geom", None)
+            if cached is not None:
+                return cached
+            resolved = geom_cache.get_resolved_target(self.target_grid)
+            assert resolved is not None
+            from .horizontal import _target_rad_arrays
+
+            tgt_lats_rad, tgt_lons_rad = _target_rad_arrays(
+                resolved, lon0=0.0, nextafter_lon=False
+            )
+            tgt_disk_mask = resolved.get("disk_mask")
+            nloen_i32 = _freeze_ro_array(_native_pl_i32(self.source_grid))
+            src_lats_rad = _freeze_ro_array(
+                np.ascontiguousarray(
+                    np.deg2rad(_gaussian_latitudes_ecmwf_ro(self.source_grid.nlat)),
+                    dtype=np.float64,
+                )
+            )
+            inv_disk_mask = (
+                None
+                if tgt_disk_mask is None
+                else _freeze_ro_array(
+                    np.ascontiguousarray(~tgt_disk_mask.reshape(self.target_shape), dtype=bool)
+                )
+            )
+            mono = int(bool(self.method_kwargs.get("shape_preserving", False)))
+            geom = (
+                nloen_i32,
+                src_lats_rad,
+                _freeze_ro_array(np.ascontiguousarray(tgt_lats_rad, dtype=np.float64)),
+                _freeze_ro_array(np.ascontiguousarray(tgt_lons_rad, dtype=np.float64)),
+                self.method,
+                mono,
+                self.polar_mode,
+                inv_disk_mask,
+            )
+            self._regular_into_geom = geom
+            return geom
 
     def _regrid_output_dtype(self, input_dtype: np.dtype[Any]) -> np.dtype[Any]:
         if (
@@ -1505,8 +1595,9 @@ class Regridder:
                     result, target_shape, moved_back, horizontal_ndim
                 )
 
-            from .api import regrid_values as _regrid_values
+            from .api import _regrid_values_impl
 
+            _validate_chunk_size_arg(resolved_chunk_size, 1)
             expected_api = _resolve_input_horiz_shape(
                 arr_probe.shape, self.source_shape, self.source_grid, axis
             )
@@ -1523,7 +1614,7 @@ class Regridder:
                             moved_back=moved_back_api,
                         )
             eff_api_method = "bilinear" if self.method == "linear" else self.method
-            res_api = _regrid_values(
+            res_api = _regrid_values_impl(
                 arr_api if moved_back_api is not None else values,
                 source_grid=self.source_grid,
                 target_grid=self.target_grid,
@@ -1535,6 +1626,8 @@ class Regridder:
                 method=eff_api_method,
                 polar_mode=self.polar_mode,
                 missing_value=self.missing_value,
+                num_threads=num_threads,
+                _prepared_geom=self._get_geom_cache(),
                 **eff_kw,
             )
             if moved_back_api is None:
@@ -2003,23 +2096,40 @@ class Regridder:
         key = (bool(rotate_from_grid), bool(rotate_to_grid))
         if not key[0] and not key[1]:
             return None, None, None, None
-        rot_cache = getattr(self, "_vec_rot_cache", None)
-        if rot_cache is None:
-            rot_cache = {}
-            self._vec_rot_cache = rot_cache
-        cached = rot_cache.get(key)
-        if cached is None:
-            from .vector import _grid_rotation_cos_sin_1d
+        geom_cache = self._get_geom_cache()
+        with geom_cache.lock:
+            rot_cache = getattr(self, "_vec_rot_cache", None)
+            if rot_cache is None:
+                rot_cache = {}
+                self._vec_rot_cache = rot_cache
+            cached = rot_cache.get(key)
+            if cached is None:
+                from .vector import _grid_rotation_cos_sin_1d
 
-            src_ca, src_sa = (
-                _grid_rotation_cos_sin_1d(self.source_grid) if key[0] else (None, None)
-            )
-            tgt_ca, tgt_sa = (
-                _grid_rotation_cos_sin_1d(self.target_grid) if key[1] else (None, None)
-            )
-            cached = (src_ca, src_sa, tgt_ca, tgt_sa)
-            rot_cache[key] = cached
-        return cached
+                src_ca, src_sa = (
+                    _grid_rotation_cos_sin_1d(self.source_grid) if key[0] else (None, None)
+                )
+                if key[1] and isinstance(self.target_grid, ProjectedGrid):
+                    resolved = geom_cache.get_resolved_target(self.target_grid)
+                    assert resolved is not None
+                    tgt_ca = _freeze_ro_array(
+                        np.ascontiguousarray(resolved["rot_cos"].ravel(), dtype=np.float64)
+                    )
+                    tgt_sa = _freeze_ro_array(
+                        np.ascontiguousarray(resolved["rot_sin"].ravel(), dtype=np.float64)
+                    )
+                else:
+                    tgt_ca, tgt_sa = (
+                        _grid_rotation_cos_sin_1d(self.target_grid) if key[1] else (None, None)
+                    )
+                cached = (
+                    _freeze_ro_array(src_ca),
+                    _freeze_ro_array(src_sa),
+                    _freeze_ro_array(tgt_ca),
+                    _freeze_ro_array(tgt_sa),
+                )
+                rot_cache[key] = cached
+            return cached
 
     def _apply_vector_eager(
         self,
@@ -3679,6 +3789,8 @@ def load_weights(
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
+    max_metadata_bytes: int | None = None,
+    max_grid_metadata_bytes: int | None = None,
 ) -> Regridder:
     """Load a :class:`Regridder` from a binary ``.fpw`` file (read-only ``mmap`` by default); see :meth:`Regridder.from_weights`."""
     return Regridder.from_weights(
@@ -3688,6 +3800,8 @@ def load_weights(
         missing_policy=missing_policy,
         nonlinear=nonlinear,
         chunk_size=chunk_size,
+        max_metadata_bytes=max_metadata_bytes,
+        max_grid_metadata_bytes=max_grid_metadata_bytes,
     )
 
 
@@ -3705,7 +3819,10 @@ def _normalize_method(
     if normalized == "spectral":
         if source_grid is not None and target_grid is not None:
             if not (isinstance(source_grid, GaussianGrid) and isinstance(target_grid, GaussianGrid)):
-                raise ValueError("method='spectral' only supports Gaussian O*/F*/N* grid pairs")
+                raise FullposGridError(
+                    "method='spectral' only supports Gaussian O*/F*/N* grid pairs",
+                    hint="Use method='bilinear' or 'conservative' for non-Gaussian grids.",
+                )
         return "linear", False
     implied_mono = normalized in {
         "fpint12_monotonic",
@@ -3751,6 +3868,16 @@ def _normalize_method(
 
 
 def _horizontal_dims(grid) -> tuple[str, ...]:
+    if isinstance(grid, GaussianGrid):
+        return ("values",) if grid.is_reduced else ("latitude", "longitude")
+    if isinstance(grid, RegularLatLonGrid):
+        return ("latitude", "longitude")
+    if isinstance(grid, (HealpixGrid, UnstructuredGrid)):
+        return ("values",)
+    if isinstance(grid, (ProjectedGrid, CurvilinearGrid)):
+        return ("y", "x")
+    if isinstance(grid, CubedSphereGrid):
+        return ("panel", "y", "x")
     return _target_horiz_coords(grid)[0]
 
 
@@ -4142,8 +4269,9 @@ def _extract_regular_or_halo_csr(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
     eff_method = "bilinear" if method == "linear" else method
     if eff_method not in {"bilinear", "quadratic12", "nearest", "average"}:
-        raise ValueError(
-            f"method={method!r} does not have a static CSR matrix representation"
+        raise FullposArgumentError(
+            f"method={method!r} does not have a static CSR matrix representation",
+            hint="Use 'bilinear', 'quadratic12', 'nearest', 'average', or 'conservative' for weight extraction.",
         )
 
     flip_lat = False
@@ -4172,7 +4300,7 @@ def _extract_regular_or_halo_csr(
         s_lats_rad = np.deg2rad(norm_lats_deg)
         nloen = np.full(orig_nlat, eff_nlon, dtype=np.int32)
     else:  # pragma: no cover - defensive
-        raise TypeError(f"unsupported source grid type {type(src).__name__}")
+        raise FullposTypeError(f"unsupported source grid type {type(src).__name__}")
 
     t_lats_rad, t_lons_rad, tgt_disk_mask = _safe_latlon_rad_with_disk_mask(
         tgt,
