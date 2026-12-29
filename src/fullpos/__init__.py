@@ -41,6 +41,7 @@ _OBJECT_EXPORTS = {
     "EddyDiffusivityConstantsLike": ("fullpos.physics", "EddyDiffusivityConstantsLike"),
     "Eqsam4ClimConstants": ("fullpos.physics", "Eqsam4ClimConstants"),
     "Eqsam4ClimConstantsLike": ("fullpos.physics", "Eqsam4ClimConstantsLike"),
+    "FullposArgumentError": ("fullpos.errors", "FullposArgumentError"),
     "FullposBackendError": ("fullpos.errors", "FullposBackendError"),
     "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
     "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
@@ -403,6 +404,7 @@ _LAZY_SUBMODULES: frozenset[str] = frozenset(
         "api",
         "area",
         "diagnostics",
+        "errors",
         "filters",
         "grids",
         "interpolation",
@@ -430,6 +432,7 @@ if TYPE_CHECKING:
         api as api,
         area as area,
         diagnostics as diagnostics,
+        errors as errors,
         filters as filters,
         grids as grids,
         interpolation as interpolation,
@@ -473,6 +476,7 @@ if TYPE_CHECKING:
         doctor as doctor,
     )
     from .errors import (
+        FullposArgumentError as FullposArgumentError,
         FullposBackendError as FullposBackendError,
         FullposDimensionError as FullposDimensionError,
         FullposError as FullposError,

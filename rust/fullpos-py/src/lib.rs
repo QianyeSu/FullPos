@@ -44,7 +44,7 @@ mod weights_interop;
 use std::mem::{ManuallyDrop, MaybeUninit};
 
 use fullpos_core::FullposError;
-use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyType};
@@ -90,70 +90,113 @@ pub(crate) fn detach_serial<R: Send>(py: Python<'_>, f: impl FnOnce() -> R + Sen
     detach_with_scope(py, f, false)
 }
 
-struct ErrorClasses {
-    value: Py<PyType>,
-    grid: Py<PyType>,
-    dimension: Py<PyType>,
-    numerical: Py<PyType>,
-    not_implemented: Py<PyType>,
+static FULLPOS_ARGUMENT_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_DIMENSION_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_GRID_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_TYPE_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_NUMERICAL_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+static FULLPOS_NOT_IMPLEMENTED_ERROR: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+#[inline(never)]
+fn make_domain_err(
+    slot: &'static PyOnceLock<Py<PyType>>,
+    attr_name: &str,
+    msg: String,
+    fallback: fn(String) -> PyErr,
+) -> PyErr {
+    Python::attach(|py| {
+        if let Ok(ty) = slot.get_or_try_init(py, || -> PyResult<Py<PyType>> {
+            let mod_errors = py.import("fullpos.errors")?;
+            let cls = mod_errors.getattr(attr_name)?;
+            let ty = cls.cast_into::<PyType>()?;
+            Ok(ty.unbind())
+        }) {
+            PyErr::from_type(ty.bind(py).clone(), (msg,))
+        } else {
+            fallback(msg)
+        }
+    })
 }
 
-static ERROR_CLASSES: PyOnceLock<ErrorClasses> = PyOnceLock::new();
+/// Construct a `FullposArgumentError` (falling back to built-in `ValueError`).
+#[inline(never)]
+pub(crate) fn argument_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_ARGUMENT_ERROR,
+        "FullposArgumentError",
+        msg,
+        PyValueError::new_err,
+    )
+}
 
-fn load_error_classes(py: Python<'_>) -> PyResult<ErrorClasses> {
-    let errors_mod = py.import("fullpos.errors")?;
-    let get_type = |name: &str| -> PyResult<Py<PyType>> {
-        let obj = errors_mod.getattr(name)?;
-        Ok(obj.cast_into::<PyType>()?.unbind())
-    };
-    Ok(ErrorClasses {
-        value: get_type("FullposValueError")?,
-        grid: get_type("FullposGridError")?,
-        dimension: get_type("FullposDimensionError")?,
-        numerical: get_type("FullposNumericalError")?,
-        not_implemented: get_type("FullposNotImplementedError")?,
-    })
+/// Construct a `FullposDimensionError` (falling back to built-in `ValueError`).
+#[inline(never)]
+pub(crate) fn dimension_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_DIMENSION_ERROR,
+        "FullposDimensionError",
+        msg,
+        PyValueError::new_err,
+    )
+}
+
+/// Construct a `FullposGridError` (falling back to built-in `ValueError`).
+#[inline(never)]
+pub(crate) fn grid_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_GRID_ERROR,
+        "FullposGridError",
+        msg,
+        PyValueError::new_err,
+    )
+}
+
+/// Construct a `FullposTypeError` (falling back to built-in `TypeError`).
+#[inline(never)]
+pub(crate) fn type_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_TYPE_ERROR,
+        "FullposTypeError",
+        msg,
+        PyTypeError::new_err,
+    )
+}
+
+/// Construct a `FullposNumericalError` (falling back to built-in `RuntimeError`).
+#[inline(never)]
+pub(crate) fn numerical_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_NUMERICAL_ERROR,
+        "FullposNumericalError",
+        msg,
+        PyRuntimeError::new_err,
+    )
+}
+
+/// Construct a `FullposNotImplementedError` (falling back to built-in `NotImplementedError`).
+#[inline(never)]
+pub(crate) fn not_implemented_err(msg: String) -> PyErr {
+    make_domain_err(
+        &FULLPOS_NOT_IMPLEMENTED_ERROR,
+        "FullposNotImplementedError",
+        msg,
+        PyNotImplementedError::new_err,
+    )
 }
 
 /// Convert a [`FullposError`] into the appropriate Python exception type.
 pub(crate) fn error_to_py(err: FullposError) -> PyErr {
-    Python::attach(|py| {
-        if let Ok(classes) = ERROR_CLASSES.get_or_try_init(py, || load_error_classes(py)) {
-            return match err {
-                FullposError::InvalidArgument(msg) => {
-                    PyErr::from_type(classes.value.bind(py).clone(), (msg,))
-                }
-                FullposError::InvalidGrid(msg) => {
-                    PyErr::from_type(classes.grid.bind(py).clone(), (msg,))
-                }
-                FullposError::DimensionMismatch { expected, actual } => PyErr::from_type(
-                    classes.dimension.bind(py).clone(),
-                    (format!(
-                        "dimension mismatch: expected {expected}, got {actual}"
-                    ),),
-                ),
-                FullposError::NumericalError(msg) => {
-                    PyErr::from_type(classes.numerical.bind(py).clone(), (msg,))
-                }
-                FullposError::NotImplemented { component, detail } => PyErr::from_type(
-                    classes.not_implemented.bind(py).clone(),
-                    (format!("{component} is not yet implemented ({detail})"),),
-                ),
-            };
+    match err {
+        FullposError::InvalidArgument(msg) => argument_err(msg),
+        FullposError::InvalidGrid(msg) => grid_err(msg),
+        FullposError::DimensionMismatch { expected, actual } => dimension_err(format!(
+            "dimension mismatch: expected {expected}, got {actual}"
+        )),
+        FullposError::NumericalError(msg) => numerical_err(msg),
+        FullposError::NotImplemented { component, detail } => {
+            not_implemented_err(format!("{component} is not yet implemented ({detail})"))
         }
-        match err {
-            FullposError::InvalidArgument(msg) | FullposError::InvalidGrid(msg) => {
-                PyValueError::new_err(msg)
-            }
-            FullposError::DimensionMismatch { expected, actual } => PyValueError::new_err(format!(
-                "dimension mismatch: expected {expected}, got {actual}"
-            )),
-            FullposError::NumericalError(msg) => PyRuntimeError::new_err(msg),
-            FullposError::NotImplemented { component, detail } => PyNotImplementedError::new_err(
-                format!("{component} is not yet implemented ({detail})"),
-            ),
-        }
-    })
+    }
 }
 
 /// Extract Python truthiness (matching CPython's `PyArg_ParseTuple` `"p"` format,
@@ -220,13 +263,13 @@ fn set_scoped_threads(n: Option<&Bound<'_, PyAny>>) -> PyResult<Option<usize>> {
             if obj.is_none() {
                 None
             } else if obj.is_instance_of::<PyBool>() {
-                return Err(PyValueError::new_err(
-                    "num_threads must be a positive integer or None",
+                return Err(argument_err(
+                    "num_threads must be a positive integer or None".to_string(),
                 ));
             } else {
                 let v: isize = obj.extract()?;
                 if v < 1 {
-                    return Err(PyValueError::new_err(format!(
+                    return Err(argument_err(format!(
                         "num_threads must be >= 1 or None, got {v}"
                     )));
                 }

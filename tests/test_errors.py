@@ -1,3 +1,5 @@
+"""Regression tests for the FullposError hierarchy, exports, PyO3 mapping, and recovery hints."""
+
 from __future__ import annotations
 
 import subprocess
@@ -8,9 +10,13 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import xarray as xr
 
 import fullpos
+import fullpos.api as fp_api
+import fullpos.errors as fp_errors
 from fullpos import (
+    FullposArgumentError,
     FullposBackendError,
     FullposDimensionError,
     FullposError,
@@ -19,133 +25,286 @@ from fullpos import (
     FullposNumericalError,
     FullposTypeError,
     FullposValueError,
-    StreamingColumnIntegralAccumulator,
+    Regridder,
+    ThermodynamicConstants,
     horizontal_interpolate,
+    regular_latlon_grid,
     spectral_filter_fused,
 )
-from fullpos import errors as errors_mod
 from fullpos import spectral as spectral_mod
+from fullpos.errors import format_error_message
 from fullpos.filters import spectral as filter_spectral_mod
-from fullpos.grids import classic_reduced_grid_from_pl, healpix_grid, parse_grid
+from fullpos.grids import (
+    classic_reduced_grid_from_pl,
+    from_grid_spec,
+    healpix_grid,
+    infer_grid_from_attrs,
+    parse_grid,
+)
 from fullpos.interpolation import _weights as weights_mod
 
-
-ALL_ERROR_CLASSES = (
-    FullposError,
-    FullposValueError,
-    FullposGridError,
-    FullposDimensionError,
-    FullposTypeError,
-    FullposNumericalError,
-    FullposNotImplementedError,
-    FullposBackendError,
+ALL_ERROR_NAMES = (
+    "FullposError",
+    "FullposValueError",
+    "FullposArgumentError",
+    "FullposDimensionError",
+    "FullposGridError",
+    "FullposTypeError",
+    "FullposNumericalError",
+    "FullposNotImplementedError",
+    "FullposBackendError",
 )
 
 
-def test_top_level_exports_and_all() -> None:
-    for cls in ALL_ERROR_CLASSES:
-        name = cls.__name__
-        assert getattr(fullpos, name) is cls
-        assert getattr(errors_mod, name) is cls
+def test_top_level_and_api_exports() -> None:
+    assert fullpos.errors is fp_errors
+    for name in ALL_ERROR_NAMES:
+        err_cls = getattr(fp_errors, name)
+        assert getattr(fullpos, name) is err_cls
+        assert getattr(fp_api, name) is err_cls
         assert name in fullpos.__all__
-        assert name in errors_mod.__all__
+        assert name in fp_api.__all__
+        assert name in fp_errors.__all__
 
 
-def test_top_level_error_imports_stay_lazy() -> None:
-    code = (
-        "import sys\n"
-        "from fullpos import (\n"
-        "    FullposError,\n"
-        "    FullposValueError,\n"
-        "    FullposGridError,\n"
-        "    FullposDimensionError,\n"
-        "    FullposTypeError,\n"
-        "    FullposNumericalError,\n"
-        "    FullposBackendError,\n"
-        "    FullposNotImplementedError,\n"
-        ")\n"
-        "assert 'fullpos._fullpos_rs' not in sys.modules\n"
-        "assert 'numpy' not in sys.modules\n"
+def test_error_hierarchy_and_builtin_compatibility() -> None:
+    assert issubclass(FullposError, Exception)
+
+    assert issubclass(FullposValueError, FullposError)
+    assert issubclass(FullposValueError, ValueError)
+
+    for sub in (FullposArgumentError, FullposDimensionError, FullposGridError):
+        assert issubclass(sub, FullposValueError)
+        assert issubclass(sub, FullposError)
+        assert issubclass(sub, ValueError)
+
+    assert issubclass(FullposTypeError, FullposError)
+    assert issubclass(FullposTypeError, TypeError)
+
+    assert issubclass(FullposNumericalError, FullposError)
+    assert issubclass(FullposNumericalError, RuntimeError)
+
+    assert issubclass(FullposBackendError, FullposError)
+    assert issubclass(FullposBackendError, RuntimeError)
+
+    assert issubclass(FullposNotImplementedError, FullposError)
+    assert issubclass(FullposNotImplementedError, NotImplementedError)
+
+
+def test_format_error_message_and_hint_kwarg() -> None:
+    assert format_error_message("bad grid") == "bad grid"
+    assert format_error_message("bad grid", hint=None) == "bad grid"
+    assert format_error_message("bad grid", hint="   ") == "bad grid"
+    assert (
+        format_error_message("bad grid", hint="Use 'O320'.")
+        == "bad grid. Hint: Use 'O320'."
     )
-    proc = subprocess.run(
-        [sys.executable, "-B", "-c", code],
-        capture_output=True,
-        text=True,
-        check=False,
+    assert (
+        format_error_message("bad grid.", hint="Use 'O320'.")
+        == "bad grid. Hint: Use 'O320'."
     )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    err = FullposGridError("unknown grid", hint="Try 'O320' or 'LL0.25'.")
+    assert isinstance(err, ValueError)
+    assert isinstance(err, FullposError)
+    assert str(err) == "unknown grid. Hint: Try 'O320' or 'LL0.25'."
+
+    multi = FullposArgumentError("msg", 42, hint="check arg")
+    assert multi.args == ("msg. Hint: check arg", 42)
+
+    hint_only = FullposError(hint="Use 'O320'.")
+    assert str(hint_only) == "Hint: Use 'O320'."
+    assert hint_only.args == ("Hint: Use 'O320'.",)
+
+    blank_hint = FullposError(hint="   ")
+    assert blank_hint.args == ()
 
 
-@pytest.mark.parametrize(
-    ("cls", "expected_bases"),
-    [
-        (FullposError, (Exception,)),
-        (FullposValueError, (FullposError, ValueError)),
-        (FullposGridError, (FullposValueError, FullposError, ValueError)),
-        (FullposDimensionError, (FullposValueError, FullposError, ValueError)),
-        (FullposTypeError, (FullposError, TypeError)),
-        (FullposNumericalError, (FullposError, RuntimeError)),
-        (FullposNotImplementedError, (FullposError, NotImplementedError)),
-        (FullposBackendError, (FullposError, RuntimeError)),
-    ],
-)
-def test_dual_inheritance_hierarchy(cls: type[Exception], expected_bases: tuple[type[Exception], ...]) -> None:
-    err = cls("sample diagnostic")
-    for base in expected_bases:
-        assert issubclass(cls, base)
-        assert isinstance(err, base)
+def test_pyo3_error_mapping_and_builtin_catch() -> None:
+    from fullpos import StreamingColumnIntegralAccumulator, _fullpos_rs, verderfe
 
-
-def test_pyo3_error_mapping_all_five_rust_variants() -> None:
-    from fullpos import _fullpos_rs
-
-    # 1. InvalidArgument -> FullposValueError (and FullposError, ValueError)
-    pl_ok = np.array([8, 8], dtype=np.int64)
-    with pytest.raises(FullposValueError) as exc_arg:
-        _fullpos_rs.fit(np.zeros(16, dtype=np.float64), pl_ok, -1)
-    assert isinstance(exc_arg.value, FullposError)
-    assert isinstance(exc_arg.value, ValueError)
-
-    # 2. InvalidGrid -> FullposGridError (and FullposValueError, FullposError, ValueError)
+    # InvalidGrid -> FullposGridError (and ValueError)
     pl_bad = np.array([20, 12, 12, 20], dtype=np.int64)
-    with pytest.raises(FullposGridError, match="non-decreasing") as exc_grid:
+    with pytest.raises(FullposGridError, match="non-decreasing") as grid_exc:
         _fullpos_rs.fit(np.zeros(int(pl_bad.sum()), dtype=np.float64), pl_bad, 7)
-    assert isinstance(exc_grid.value, FullposValueError)
-    assert isinstance(exc_grid.value, FullposError)
-    assert isinstance(exc_grid.value, ValueError)
+    assert isinstance(grid_exc.value, (FullposValueError, FullposError, ValueError))
 
-    # 3. DimensionMismatch -> FullposDimensionError (and FullposValueError, FullposError, ValueError)
-    with pytest.raises(FullposDimensionError, match="dimension mismatch") as exc_dim:
-        _fullpos_rs.solve_spherical_poisson(np.zeros(5, dtype=np.float64), pl_ok, 1)
-    assert isinstance(exc_dim.value, FullposValueError)
-    assert isinstance(exc_dim.value, FullposError)
-    assert isinstance(exc_dim.value, ValueError)
+    # DimensionMismatch / len_mismatch_err -> FullposDimensionError (and ValueError)
+    pl_ok = np.array([12, 20, 20, 12], dtype=np.int64)
+    with pytest.raises(FullposDimensionError, match="expected 64") as dim_exc:
+        _fullpos_rs.synthesis_into(
+            np.zeros(20, dtype=np.float64),
+            pl_ok,
+            3,
+            np.zeros(5, dtype=np.float64),
+        )
+    assert isinstance(dim_exc.value, (FullposValueError, FullposError, ValueError))
 
-    # 4. NumericalError -> FullposNumericalError (and FullposError, RuntimeError)
-    rhs = np.zeros(16, dtype=np.float64)
-    rhs[0] = np.nan
-    with pytest.raises(FullposNumericalError, match="non-finite") as exc_num:
-        _fullpos_rs.solve_spherical_poisson(rhs, pl_ok, 1)
-    assert isinstance(exc_num.value, FullposError)
-    assert isinstance(exc_num.value, RuntimeError)
+    # InvalidArgument -> FullposArgumentError (and FullposValueError, ValueError)
+    with pytest.raises(FullposArgumentError, match="num_threads") as arg_exc:
+        _fullpos_rs.set_scoped_threads(0)
+    assert isinstance(arg_exc.value, (FullposValueError, FullposError, ValueError))
 
-    # 5. NotImplemented -> FullposNotImplementedError (and FullposError, NotImplementedError)
-    acc = StreamingColumnIntegralAccumulator.full_pressure_chunked(
-        "ivt",
-        ncol=2,
-        nlev=2,
-    )
-    with pytest.raises(FullposNotImplementedError, match="not yet implemented") as exc_ni:
+    # NumericalError -> FullposNumericalError (and RuntimeError)
+    pin_nan = np.array([[1.0, np.nan, 3.0, 4.0]], dtype=np.float64)
+    delph = np.ones((1, 3), dtype=np.float64)
+    rdelpf = np.ones((1, 4), dtype=np.float64)
+    deta_ratio = np.ones(3, dtype=np.float64)
+    with pytest.raises(FullposNumericalError, match="must be finite") as num_exc:
+        verderfe(pin_nan, delph, rdelpf, deta_ratio)
+    assert isinstance(num_exc.value, (FullposError, RuntimeError))
+
+    # NotImplemented -> FullposNotImplementedError (and NotImplementedError)
+    acc = StreamingColumnIntegralAccumulator.full_pressure_chunked("ivt", ncol=2, nlev=3)
+    with pytest.raises(FullposNotImplementedError, match="not yet implemented") as ni_exc:
         acc.update_ivt(
             0,
             2,
             np.ones((2, 2), dtype=np.float64),
             np.ones((2, 2), dtype=np.float64),
             np.ones((2, 2), dtype=np.float64),
-            p_chunk=np.array([50_000.0, 100_000.0], dtype=np.float64),
+            p_chunk=np.array([[10000.0, 10000.0], [50000.0, 50000.0]], dtype=np.float64),
         )
-    assert isinstance(exc_ni.value, FullposError)
-    assert isinstance(exc_ni.value, NotImplementedError)
+    assert isinstance(ni_exc.value, (FullposError, NotImplementedError))
+
+    # Migrated FFI helpers: ensure_int_1d_obj (ndim & dtype), borrow_mut_c_array, ndim checks
+    with pytest.raises(FullposDimensionError, match="must be a 1D array"):
+        _fullpos_rs.fit(np.zeros(64, dtype=np.float64), np.zeros((2, 2), dtype=np.int64), 3)
+    with pytest.raises(FullposArgumentError, match="must be an integer array"):
+        _fullpos_rs.fit(np.zeros(64, dtype=np.float64), np.array([12.0, 20.0, 20.0, 12.0]), 3)
+    with pytest.raises(FullposArgumentError, match="C-contiguous"):
+        _fullpos_rs.synthesis_into(
+            np.zeros(20, dtype=np.float64),
+            pl_ok,
+            3,
+            np.zeros(128, dtype=np.float64)[::2],
+        )
+
+    # FFI unknown_key_err -> FullposArgumentError (and ValueError)
+    with pytest.raises(FullposArgumentError, match="unknown") as key_exc:
+        ThermodynamicConstants.from_mapping({"not_a_field": 1.0})
+    assert isinstance(key_exc.value, ValueError)
+
+    # FFI PyTypeError helpers -> FullposTypeError (and TypeError)
+    with pytest.raises(FullposTypeError, match="finite float") as type_exc:
+        ThermodynamicConstants.from_mapping({"g": "invalid"})  # type: ignore[dict-item]
+    assert isinstance(type_exc.value, (FullposError, TypeError))
+
+    with pytest.raises(FullposTypeError, match="keys must be str"):
+        ThermodynamicConstants.from_mapping({1: 9.8})  # type: ignore[dict-item]
+
+
+def test_pyo3_falls_back_when_errors_module_unavailable() -> None:
+    code = (
+        "import sys, numpy as np\n"
+        "sys.modules['fullpos.errors'] = None\n"
+        "import fullpos._fullpos_rs as rs\n"
+        "try:\n"
+        "    rs.set_scoped_threads(0)\n"
+        "except ValueError as exc:\n"
+        "    assert type(exc) is ValueError, f'expected raw ValueError, got {type(exc)}'\n"
+        "    assert 'num_threads' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('expected ValueError')\n"
+        "pl_bad = np.array([20, 12, 12, 20], dtype=np.int64)\n"
+        "try:\n"
+        "    rs.fit(np.zeros(int(pl_bad.sum()), dtype=np.float64), pl_bad, 7)\n"
+        "except ValueError as exc:\n"
+        "    assert type(exc) is ValueError, f'expected raw ValueError, got {type(exc)}'\n"
+        "    assert 'non-decreasing' in str(exc)\n"
+        "else:\n"
+        "    raise AssertionError('expected ValueError')\n"
+        "print('FALLBACK_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "FALLBACK_OK" in proc.stdout
+
+
+def test_python_validators_raise_typed_errors_with_hints() -> None:
+    # grids.py
+    with pytest.raises(FullposGridError, match="Hint:"):
+        parse_grid("Z99")
+    with pytest.raises(FullposGridError, match="Hint:"):
+        regular_latlon_grid(resolution=-1.0)
+    with pytest.raises(FullposGridError, match="Hint:"):
+        infer_grid_from_attrs({})
+    with pytest.raises(FullposGridError, match="Hint:"):
+        from_grid_spec(123)  # type: ignore[arg-type]
+
+    # interpolation/regridder.py
+    with pytest.raises(FullposGridError, match="Hint:"):
+        Regridder("O4", "LL1.0", method="spectral")
+    with pytest.raises(FullposArgumentError, match="Hint:"):
+        Regridder("O4", "O8", method="bilinear", monotonic=True, shape_preserving=False)
+    with pytest.raises(FullposTypeError, match="Hint:"):
+        Regridder("O4", "O8", method="linear", bogus_kwarg=1)
+
+    # _physics/_dispatch.py
+    from fullpos._physics._dispatch import _normalize_axis, _resolve_column_primary, _validate_integer_cast
+
+    with pytest.raises(FullposTypeError, match="Hint:"):
+        _validate_integer_cast(np.array([1.5]), np.dtype(np.uint8))
+    with pytest.raises(FullposDimensionError, match="Hint:"):
+        _normalize_axis(0, 0)
+    with pytest.raises(FullposArgumentError, match="Hint:"):
+        _normalize_axis(5, 2)
+    with pytest.raises(FullposTypeError, match="Hint:"):
+        _resolve_column_primary(xr.Dataset(), vertical_dim=None, axis=0, operator="test_op")
+
+    # xarray_accessor.py
+    fullpos.register_xarray_accessor()
+    ds = xr.Dataset({"foo": (("level", "x"), np.ones((3, 4), dtype=np.float64))})
+    with pytest.raises(FullposDimensionError, match="Hint:"):
+        ds.fp.plan_worker_pool(task_count=2, level_dim="nonexistent")
+    with pytest.raises(FullposArgumentError, match="Hint:"):
+        ds.fp.streaming_budget(
+            du=np.ones(4),
+            dv=None,
+            u_var="foo",
+            v_var="foo",
+            q_var="foo",
+            t_var="foo",
+        )
+
+
+def test_error_imports_preserve_lazy_startup() -> None:
+    code = (
+        "import sys\n"
+        "import fullpos\n"
+        "from fullpos import (\n"
+        "    FullposArgumentError,\n"
+        "    FullposBackendError,\n"
+        "    FullposDimensionError,\n"
+        "    FullposError,\n"
+        "    FullposGridError,\n"
+        "    FullposNotImplementedError,\n"
+        "    FullposNumericalError,\n"
+        "    FullposTypeError,\n"
+        "    FullposValueError,\n"
+        ")\n"
+        "from fullpos.api import FullposArgumentError as ApiArgError, FullposTypeError as ApiTypeError\n"
+        "import fullpos.errors\n"
+        "for heavy in ('numpy', 'xarray', 'pandas', 'dask', 'fullpos._fullpos_rs'):\n"
+        "    assert heavy not in sys.modules, f'{heavy} leaked on error import'\n"
+        "assert ApiArgError is FullposArgumentError\n"
+        "assert ApiTypeError is FullposTypeError\n"
+        "assert issubclass(FullposGridError, (FullposError, ValueError))\n"
+        "assert issubclass(FullposArgumentError, (FullposError, ValueError))\n"
+        "assert issubclass(FullposTypeError, (FullposError, TypeError))\n"
+        "print('LAZY_OK')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "LAZY_OK" in proc.stdout
 
 
 @pytest.mark.parametrize(
@@ -154,6 +313,7 @@ def test_pyo3_error_mapping_all_five_rust_variants() -> None:
         ValueError("bad value"),
         TypeError("bad type"),
         FullposValueError("bad fullpos value"),
+        FullposArgumentError("bad fullpos arg"),
         FullposGridError("bad grid"),
         FullposDimensionError("bad dims"),
         FullposTypeError("bad fullpos type"),
@@ -212,9 +372,6 @@ def test_call_ectrans_tracked_concurrent_status_updates_no_torn_state() -> None:
                 failure = spectral_mod._NATIVE_FAILURE
             if ok and failure is not None:
                 errors.append(f"torn state: ok=True with failure={failure!r}")
-            if (not ok) and failure is None:
-                # Only possible before the very first call; ignore if untouched.
-                pass
 
     threads = [
         threading.Thread(target=_ok_worker),

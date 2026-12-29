@@ -17,12 +17,13 @@ Common imports:
        SpectralFilter,
        FullposError,
        FullposValueError,
-       FullposGridError,
+       FullposArgumentError,
        FullposDimensionError,
+       FullposGridError,
        FullposTypeError,
        FullposNumericalError,
-       FullposBackendError,
        FullposNotImplementedError,
+       FullposBackendError,
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
        register_xarray_accessor,
@@ -671,4 +672,10 @@ See :doc:`xarray` for usage examples and :class:`~fullpos.xarray_accessor.Fullpo
 :class:`~fullpos.xarray_accessor.FullposDatasetAccessor` reference.
 
 .. automodule:: fullpos.xarray_accessor
+   :members:
+
+Errors
+------
+
+.. automodule:: fullpos.errors
    :members:
