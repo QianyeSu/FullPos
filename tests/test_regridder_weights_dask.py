@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import multiprocessing as mp
+import os
 import pickle
+import stat
 import struct
 import subprocess
 import sys
@@ -425,3 +428,128 @@ def test_gribx_preferred_chunks_lazy_e2e(tmp_path: Path) -> None:
     assert np.all(np.isfinite(computed["t"].values))
     assert float(computed["t"].min()) >= 249.9
     assert float(computed["t"].max()) <= 300.1
+
+
+def test_save_weights_fpw_resists_pid_symlink_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rg = Regridder("O4", "LL45.0", method="bilinear")
+    canary = tmp_path / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL")
+    dest = tmp_path / "out.fpw"
+    stale_link = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    try:
+        os.symlink(canary, stale_link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported in this environment")
+
+    rg.save_weights(dest)
+
+    assert canary.read_bytes() == b"CANARY_ORIGINAL"
+    assert dest.exists() and not dest.is_symlink()
+    assert stale_link.is_symlink()
+    assert {p.name for p in tmp_path.iterdir()} == {canary.name, dest.name, stale_link.name}
+    if os.name == "posix":
+        assert stat.S_IMODE(dest.stat().st_mode) == stat.S_IMODE(canary.stat().st_mode)
+
+    x = np.linspace(0.0, 1.0, rg.source_shape[0], dtype=np.float64)
+    loaded = load_weights(dest, mmap=False)
+    np.testing.assert_allclose(loaded(x), rg(x), rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # Failure during replace must clean up the staged temp file.
+    fail_dest = tmp_path / "fail.fpw"
+
+    def _boom(_src: object, _dst: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("fullpos.interpolation._weights.os.replace", _boom)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        rg.save_weights(fail_dest)
+    assert not fail_dest.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(f".{fail_dest.name}.")] == []
+
+
+def test_save_weights_fpw_multithreaded_same_destination(tmp_path: Path) -> None:
+    rg = Regridder("O4", "LL45.0", method="bilinear")
+    dest = tmp_path / "concurrent.fpw"
+    if sys.platform == "win32":
+        targets = [tmp_path / f"concurrent_{idx}.fpw" for idx in range(16)]
+    else:
+        targets = [dest] * 16
+
+    def _worker(target: Path) -> Path:
+        return rg.save_weights(target)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, targets))
+
+    assert results == targets
+    for target in set(targets):
+        assert target.exists() and not target.is_symlink()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+    x = np.linspace(-1.0, 2.0, rg.source_shape[0], dtype=np.float64)
+    loaded = load_weights(results[-1], mmap=False)
+    np.testing.assert_allclose(loaded(x), rg(x), rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_atomic_replace_retries_transient_win32_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fullpos.interpolation._weights as weights_mod
+    import fullpos.interpolation.weights_io as weights_io_mod
+
+    rg = Regridder("O4", "LL45.0", method="bilinear")
+    dest = tmp_path / "retry_win32.fpw"
+    real_replace = os.replace
+    sleep_calls: list[float] = []
+    attempts = 0
+
+    def _flaky_replace(src: Path, dst: Path) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            err = PermissionError(13, "Access is denied")
+            setattr(err, "winerror", 5)
+            raise err
+        real_replace(src, dst)
+
+    monkeypatch.setattr(weights_mod.sys, "platform", "win32")
+    monkeypatch.setattr(weights_mod.time, "sleep", sleep_calls.append)
+    monkeypatch.setattr(weights_mod.os, "replace", _flaky_replace)
+
+    rg.save_weights(dest)
+
+    assert attempts == 4
+    assert sleep_calls == [0.005, 0.01, 0.02]
+    assert dest.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+    # Sibling weights_io._atomic_replace_file call path also retries and unlinks src when exhausted.
+    exhausted_src = tmp_path / ".staged.nc.tmp"
+    exhausted_src.write_bytes(b"staged")
+    exhausted_dst = tmp_path / "never_written.nc"
+    exhausted_sleeps: list[float] = []
+    exhausted_attempts = 0
+
+    def _always_locked(_src: Path, _dst: Path) -> None:
+        nonlocal exhausted_attempts
+        exhausted_attempts += 1
+        err = PermissionError(13, "Sharing violation")
+        setattr(err, "winerror", 32)
+        raise err
+
+    monkeypatch.setattr(weights_mod.time, "sleep", exhausted_sleeps.append)
+    with pytest.raises(PermissionError, match="Sharing violation"):
+        weights_io_mod._atomic_replace_file(
+            exhausted_src,
+            exhausted_dst,
+            replace_fn=_always_locked,
+        )
+
+    assert exhausted_attempts == 16
+    assert len(exhausted_sleeps) == 15
+    assert exhausted_sleeps[0] == 0.005
+    assert max(exhausted_sleeps) <= 0.1
+    assert not exhausted_src.exists()
+    assert not exhausted_dst.exists()

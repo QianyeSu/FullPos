@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -38,7 +39,7 @@ from ..grids import (
     regular_latlon_grid,
 )
 from ._policy import resolve_optional_nonlinear_policy
-from ._weights import LoadedFpwWeights
+from ._weights import LoadedFpwWeights, _atomic_replace_file
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -863,17 +864,10 @@ def _write_netcdf_dataset(
     chosen_engine = _pick_netcdf_engine(engine)
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-    try:
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}.") as staging_dir:
+        tmp = Path(staging_dir) / dest.name
         ds.to_netcdf(tmp, engine=chosen_engine)
-        os.replace(tmp, dest)
-    except BaseException:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-        raise
+        _atomic_replace_file(tmp, dest, replace_fn=os.replace)
     return dest
 
 
