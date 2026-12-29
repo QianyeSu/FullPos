@@ -2243,8 +2243,41 @@ fn sinkhorn_col_scales(col_buf: &mut [f64], a_src: AreaSpec<'_>, use_par: bool) 
     }
 }
 
+struct PartitionColSum {
+    c_min: usize,
+    sums: Vec<f64>,
+}
+
+/// Compute compact exclusive source-column spans `[c_min, c_end)` touched by each CSR row partition.
+pub(crate) fn partition_csr_col_spans(
+    row_ptr: &[usize],
+    col_idx: &[u32],
+    ranges: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    ranges
+        .par_iter()
+        .map(|&(r0, r1)| {
+            let cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+            let Some(&first) = cols.first() else {
+                return (0, 0);
+            };
+            let mut c_min = first as usize;
+            let mut c_max = c_min;
+            for &c in &cols[1..] {
+                let ci = c as usize;
+                if ci < c_min {
+                    c_min = ci;
+                } else if ci > c_max {
+                    c_max = ci;
+                }
+            }
+            (c_min, c_max.saturating_add(1))
+        })
+        .collect()
+}
+
 fn sinkhorn_par_col_sums(
-    part_col_sums: &mut [Vec<f64>],
+    part_col_sums: &mut [PartitionColSum],
     part_slices: &[&mut [f64]],
     ranges: &[(usize, usize)],
     row_ptr: &[usize],
@@ -2255,20 +2288,24 @@ fn sinkhorn_par_col_sums(
         .par_iter_mut()
         .zip(part_slices.par_iter())
         .zip(ranges.par_iter())
-        .for_each(|((local_sums, part_ws), &(r0, r1))| {
-            if zero_first {
-                local_sums.fill(0.0);
+        .for_each(|((local, part_ws), &(r0, r1))| {
+            if local.sums.is_empty() {
+                return;
             }
+            if zero_first {
+                local.sums.fill(0.0);
+            }
+            let c_min = local.c_min;
             let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
             for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
-                local_sums[c as usize] += w;
+                local.sums[(c as usize) - c_min] += w;
             }
         });
 }
 
 fn sinkhorn_reduce_cols(
     col_buf: &mut [f64],
-    part_col_sums: &[Vec<f64>],
+    part_col_sums: &[PartitionColSum],
     a_src: Option<AreaSpec<'_>>,
 ) {
     col_buf
@@ -2276,12 +2313,17 @@ fn sinkhorn_reduce_cols(
         .enumerate()
         .for_each(|(ci, dst_chunk)| {
             let c0 = ci * SINKHORN_COL_CHUNK;
-            let len = dst_chunk.len();
-            dst_chunk.copy_from_slice(&part_col_sums[0][c0..c0 + len]);
-            for local in &part_col_sums[1..] {
-                let src_chunk = &local[c0..c0 + len];
-                for (dst, &v) in dst_chunk.iter_mut().zip(src_chunk.iter()) {
-                    *dst += v;
+            let c1 = c0 + dst_chunk.len();
+            dst_chunk.fill(0.0);
+            for local in part_col_sums {
+                let lo = c0.max(local.c_min);
+                let hi = c1.min(local.c_min + local.sums.len());
+                if lo < hi {
+                    let src_slice = &local.sums[lo - local.c_min..hi - local.c_min];
+                    let dst_slice = &mut dst_chunk[lo - c0..hi - c0];
+                    for (dst, &v) in dst_slice.iter_mut().zip(src_slice.iter()) {
+                        *dst += v;
+                    }
                 }
             }
             if let Some(a_src) = a_src {
@@ -2352,71 +2394,109 @@ pub(crate) fn finalize_csr_weights(
     a_tgt: AreaSpec<'_>,
     both_global: bool,
 ) {
-    let use_par = should_parallelize(raw_areas.len());
+    let nnz = raw_areas.len();
+    let use_par = should_parallelize(nnz);
+    let par_ranges = if use_par && n_tgt > 0 {
+        let n_threads = fullpos_core::active_rayon_threads().max(1);
+        Some(partition_csr_row_ranges(row_ptr, n_tgt, n_threads))
+    } else {
+        None
+    };
 
     if both_global && n_src > 0 && n_tgt > 0 {
         let all_rows_nonempty = (0..n_tgt).all(|t| row_ptr[t] < row_ptr[t + 1]);
         if all_rows_nonempty {
             let max_iters = runtime_config::conservative_max_iters();
             let mut col_buf = vec![0.0_f64; n_src];
-
-            let (ranges, mut part_slices, mut part_col_sums) = if use_par {
-                let n_threads = fullpos_core::active_rayon_threads().max(1);
-                let col_buf_bytes = n_src.saturating_mul(core::mem::size_of::<f64>()).max(1);
-                let max_col_parts = (csr_slab_budget_bytes() / col_buf_bytes).min(n_threads);
-                let n_parts = if max_col_parts >= 2 {
-                    max_col_parts
+            let (ranges_ref, mut part_slices): (&[(usize, usize)], Vec<&mut [f64]>) =
+                if let Some(ref ranges) = par_ranges {
+                    (
+                        ranges.as_slice(),
+                        split_csr_values_mut(row_ptr, ranges, raw_areas),
+                    )
                 } else {
-                    n_threads
+                    (&[], vec![&mut *raw_areas])
                 };
-                let ranges = partition_csr_row_ranges(row_ptr, n_tgt, n_parts);
-                let part_slices = split_csr_values_mut(row_ptr, &ranges, raw_areas);
-                let part_col_sums = if max_col_parts >= 2 {
-                    Some(vec![vec![0.0_f64; n_src]; ranges.len()])
-                } else {
-                    None
-                };
-                (ranges, part_slices, part_col_sums)
-            } else {
-                (vec![(0, n_tgt)], vec![&mut *raw_areas], None)
-            };
 
-            if let Some(sums) = part_col_sums.as_mut() {
-                sinkhorn_par_col_sums(sums, &part_slices, &ranges, row_ptr, col_idx, false);
-                sinkhorn_reduce_cols(&mut col_buf, sums, None);
-            } else {
-                for (part_ws, &(r0, r1)) in part_slices.iter().zip(ranges.iter()) {
+            // Compute initial column sums sequentially with zero extra heap allocation so
+            // grids that converge on iter == 0 (e.g. aligned ring-to-ring overlaps) never
+            // pay parallel privatization page-faults or zero-fill overhead.
+            if par_ranges.is_some() {
+                for (part_ws, &(r0, r1)) in part_slices.iter().zip(ranges_ref.iter()) {
                     let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
                     for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
                         col_buf[c as usize] += w;
                     }
                 }
+            } else {
+                for (&c, &w) in col_idx.iter().zip(part_slices[0].iter()) {
+                    col_buf[c as usize] += w;
+                }
             }
 
             if col_buf.iter().all(|&v| v > 0.0) {
+                let mut part_col_sums: Option<Vec<PartitionColSum>> = None;
                 let mut prev_max_rel_err = f64::INFINITY;
                 for iter in 0..max_iters {
                     if iter == 0 {
                         sinkhorn_col_scales(&mut col_buf, a_src, use_par);
-                    } else if let Some(sums) = part_col_sums.as_mut() {
-                        sinkhorn_par_col_sums(sums, &part_slices, &ranges, row_ptr, col_idx, true);
-                        sinkhorn_reduce_cols(&mut col_buf, sums, Some(a_src));
                     } else {
-                        col_buf.fill(0.0);
-                        for (part_ws, &(r0, r1)) in part_slices.iter().zip(ranges.iter()) {
-                            let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
-                            for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
-                                col_buf[c as usize] += w;
+                        if iter == 1 && use_par && ranges_ref.len() >= 2 {
+                            let spans = partition_csr_col_spans(row_ptr, col_idx, ranges_ref);
+                            let total_span: usize =
+                                spans.iter().map(|&(lo, hi)| hi.saturating_sub(lo)).sum();
+                            let total_bytes =
+                                total_span.saturating_mul(core::mem::size_of::<f64>());
+                            if total_bytes <= csr_slab_budget_bytes()
+                                && (nnz >= n_src.saturating_mul(4) || total_span <= nnz)
+                            {
+                                part_col_sums = Some(
+                                    spans
+                                        .into_iter()
+                                        .map(|(lo, hi)| PartitionColSum {
+                                            c_min: lo,
+                                            sums: vec![0.0_f64; hi.saturating_sub(lo)],
+                                        })
+                                        .collect(),
+                                );
                             }
                         }
-                        sinkhorn_col_scales(&mut col_buf, a_src, use_par);
+
+                        if let Some(sums) = part_col_sums.as_mut() {
+                            sinkhorn_par_col_sums(
+                                sums,
+                                &part_slices,
+                                ranges_ref,
+                                row_ptr,
+                                col_idx,
+                                iter > 1,
+                            );
+                            sinkhorn_reduce_cols(&mut col_buf, sums, Some(a_src));
+                        } else {
+                            col_buf.fill(0.0);
+                            if par_ranges.is_some() {
+                                for (part_ws, &(r0, r1)) in
+                                    part_slices.iter().zip(ranges_ref.iter())
+                                {
+                                    let part_cols = &col_idx[row_ptr[r0]..row_ptr[r1]];
+                                    for (&c, &w) in part_cols.iter().zip(part_ws.iter()) {
+                                        col_buf[c as usize] += w;
+                                    }
+                                }
+                            } else {
+                                for (&c, &w) in col_idx.iter().zip(part_slices[0].iter()) {
+                                    col_buf[c as usize] += w;
+                                }
+                            }
+                            sinkhorn_col_scales(&mut col_buf, a_src, use_par);
+                        }
                     }
 
                     // Fused column-scale multiply + target-row sum, rel-err check, and row-scale pass.
-                    let max_rel_err = if use_par {
+                    let max_rel_err = if par_ranges.is_some() {
                         part_slices
                             .par_iter_mut()
-                            .zip(ranges.par_iter())
+                            .zip(ranges_ref.par_iter())
                             .map(|(part_ws, &(r0, r1))| {
                                 sinkhorn_row_scale_range(
                                     r0, r1, row_ptr, col_idx, part_ws, &col_buf, a_tgt,
@@ -2449,10 +2529,8 @@ pub(crate) fn finalize_csr_weights(
     }
 
     // Normalize each target row so `sum_s weights[t, s] == 1.0`
-    if use_par && n_tgt > 0 {
-        let n_threads = fullpos_core::active_rayon_threads().max(1);
-        let ranges = partition_csr_row_ranges(row_ptr, n_tgt, n_threads);
-        let mut part_slices = split_csr_values_mut(row_ptr, &ranges, raw_areas);
+    if let Some(ref ranges) = par_ranges {
+        let mut part_slices = split_csr_values_mut(row_ptr, ranges, raw_areas);
         part_slices
             .par_iter_mut()
             .zip(ranges.par_iter())

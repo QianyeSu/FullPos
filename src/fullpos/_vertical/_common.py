@@ -141,10 +141,11 @@ def normalize_surface_pressure_to_pa(
     *,
     allow_lnsp: bool = True,
     update_attrs: bool = True,
+    name: str = "surface_pressure",
 ) -> Any:
     """Normalize ``lnsp``, Pint, or non-Pa DataArray surface pressure to Pa (pass-through for arrays)."""
     if is_pint_quantity(ps):
-        mag, _ = convert_to_si(ps, "pressure", name="surface_pressure")
+        mag, _ = convert_to_si(ps, "pressure", name=name)
         return mag
     if is_dataarray(ps):
         return _normalize_surface_pressure(

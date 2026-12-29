@@ -5,7 +5,9 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
+from ..errors import FullposDimensionError
 from ..native import get_native_module
 from ._hybrid import _coefficients_from_source, _find_hybrid_dim, _resolve_core_tuvq_names
 from ._lazy_blocks import (
@@ -15,6 +17,7 @@ from ._lazy_blocks import (
     map_lazy_fpps_terrain_ps,
     map_lazy_model_level_identity,
 )
+from ._shape_utils import dim_sizes_equal, is_unknown_size, shapes_equal
 from ._stream_dispatch import (
     TargetPressureCache,
     align_surface_pressure,
@@ -379,6 +382,11 @@ def _resolve_optional_orography(
 ) -> xr.DataArray | None:
     if orography is None:
         return None
+    orography, _ = convert_to_si(
+        orography,
+        "geopotential" if orography_is_geopotential else "height",
+        name=name,
+    )
     hybrid_dim = _find_hybrid_dim(reference)
     target_dims = tuple(dim for dim in reference.dims if dim != hybrid_dim)
     if is_dataarray(orography):
@@ -389,35 +397,57 @@ def _resolve_optional_orography(
                     f"{name} dims {da.dims} must match non-vertical dims {target_dims}"
                 )
             for d in da.dims:
-                if d != "time" and da.sizes[d] != reference.sizes[d]:
+                if d != "time" and not dim_sizes_equal(da.sizes[d], reference.sizes[d]):
                     raise ValueError(
                         f"{name} dimension {d!r} has size {da.sizes[d]}, expected {reference.sizes[d]}"
                     )
     else:
         xr_mod = import_xarray()
         arr: Any = orography if is_dask_array(orography) else np.asarray(orography, dtype=np.float64)
-        if arr.shape == tuple(reference.sizes[d] for d in target_dims):
+        target_shape = tuple(reference.sizes[d] for d in target_dims)
+        if shapes_equal(tuple(arr.shape), target_shape):
             da = xr_mod.DataArray(arr, dims=target_dims)
         else:
             spatial_dims = tuple(d for d in target_dims if d != "time")
-            if arr.shape == tuple(reference.sizes[d] for d in spatial_dims):
+            spatial_shape = tuple(reference.sizes[d] for d in spatial_dims)
+            if shapes_equal(tuple(arr.shape), spatial_shape):
                 da = xr_mod.DataArray(arr, dims=spatial_dims)
             elif (
                 1 <= arr.ndim < len(target_dims)
-                and arr.shape == tuple(reference.sizes[d] for d in target_dims[-arr.ndim:])
+                and shapes_equal(
+                    tuple(arr.shape),
+                    tuple(reference.sizes[d] for d in target_dims[-arr.ndim:]),
+                )
             ):
                 da = xr_mod.DataArray(arr, dims=target_dims[-arr.ndim:])
             else:
                 raise ValueError(
                     f"{name} shape {arr.shape} must match {target_dims} or {spatial_dims}"
                 )
-    missing_dims = {d: reference.sizes[d] for d in target_dims if d not in da.dims}
+    missing_dims: dict[Any, Any] = {}
+    for d in target_dims:
+        if d in da.dims:
+            continue
+        if is_unknown_size(reference.sizes[d]):
+            raise FullposDimensionError(
+                f"cannot expand {name} along dimension {d!r} with unknown (nan) Dask chunk size; "
+                "call .compute_chunk_sizes() on the input first"
+            )
+        missing_dims[d] = reference.sizes[d]
     if missing_dims:
         da = da.expand_dims(missing_dims)
     if da.dims != target_dims and set(da.dims) == set(target_dims):
         da = da.transpose(*target_dims)
     da = align_surface_pressure(reference, da)
-    return da if orography_is_geopotential else (da * g_val)
+    if orography_is_geopotential:
+        return da
+    scaled = da * g_val
+    if is_dataarray(scaled):
+        attrs = dict(da.attrs)
+        if "units" in attrs:
+            attrs["units"] = "m2 s-2"
+        scaled.attrs = attrs
+    return scaled
 
 
 def _align_surface_to_target(
@@ -445,6 +475,11 @@ def _compute_fpps_target_ps_da(
     constants: Any = None,
 ) -> xr.DataArray:
     xr_mod = import_xarray()
+    t_da, _ = convert_to_si(t_da, "temperature", name="temperature")
+    if q_da is not None:
+        q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
+    oro1, _ = convert_to_si(oro1, "geopotential", name="source_orography")
+    oro2, _ = convert_to_si(oro2, "geopotential", name="target_orography")
     t_sfc_dims = tuple(str(d) for d in t_da.dims if d != hybrid_dim)
     q_aligned = (
         _align_matching_da(q_da, t_da, hybrid_dim, str(getattr(q_da, "name", None) or "q"), xr_mod)
@@ -500,13 +535,23 @@ def _interpolate_model_levels_apache(
     hybrid_dim = request.hybrid_dim
     t_n, u_n, v_n, q_n = _resolve_core_tuvq_names(obj, hybrid_dim=hybrid_dim)
     assert t_n is not None
-    t = obj[t_n]
+    t, _ = convert_to_si(obj[t_n], "temperature", name=t_n)
     has_uv = u_n is not None and v_n is not None and (u_n in selected or v_n in selected)
     has_q = q_n is not None and q_n in selected
     core = {t_n} | ({u_n, v_n} if has_uv and u_n is not None and v_n is not None else set()) | ({q_n} if has_q and q_n is not None else set())
     u_da = _align_matching_da(obj[u_n], t, hybrid_dim, u_n, xr_mod) if has_uv and u_n is not None else None
     v_da = _align_matching_da(obj[v_n], t, hybrid_dim, v_n, xr_mod) if has_uv and v_n is not None else None
     q_da = _align_matching_da(obj[q_n], t, hybrid_dim, q_n, xr_mod) if has_q and q_n is not None else None
+    if q_da is not None and q_n is not None:
+        q_da, _ = convert_to_si(q_da, "specific_humidity", name=q_n)
+    if source_orography is not None:
+        source_orography, _ = convert_to_si(
+            source_orography, "geopotential", name="source_orography"
+        )
+    if target_orography is not None:
+        target_orography, _ = convert_to_si(
+            target_orography, "geopotential", name="target_orography"
+        )
     tracer_names = [
         name
         for name in selected
@@ -528,7 +573,11 @@ def _interpolate_model_levels_apache(
     out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in t.dims)
     out_shape = tuple(nout if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
     out_names = [t_n] + ([u_n, v_n] if has_uv and u_n is not None and v_n is not None else []) + ([q_n] if has_q and q_n is not None else []) + tracer_names
-    work_dtype = _detect_apache_work_dtype(obj, out_names)
+    work_dtype = np.dtype(
+        np.float32
+        if all(aligned_templates[n].dtype == np.float32 for n in out_names if n in aligned_templates)
+        else np.float64
+    )
     t_sfc_dims = tuple(str(d) for d in t.dims if d != hybrid_dim)
     ps_da = _align_surface_to_target(request.surface_pressure, t_sfc_dims, "surface_pressure")
     tps_da = _align_surface_to_target(
@@ -820,7 +869,7 @@ def _interpolate_wind_pair(
     nout = request.target_ak.size - 1
     is_identity = _is_identity_model_level_request(request) if pre_identity is None else pre_identity
     if is_identity:
-        if u.dims != v.dims or u.shape != v.shape:
+        if u.dims != v.dims or not shapes_equal(u.shape, v.shape):
             raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
         if has_lazy_input(u, v, request.surface_pressure):
             u_copied: Any = map_lazy_model_level_identity(

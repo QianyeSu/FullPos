@@ -23,6 +23,7 @@ from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
 from ..spectral import spectral_synthesis, spectral_vordiv
 from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
 from ._level_order import pressure_levels_reversed
+from ._shape_utils import dim_sizes_equal, shape_has_unknown
 from ._stream_dispatch import resolve_leading_chunks_arg
 from .column_cumsum import _build_cumsum_da_coords, _iter_nd_non_vertical_slices
 from .column_integral import (
@@ -390,7 +391,9 @@ def _da_columns(field: Any, ref_da: Any, vdim: str) -> np.ndarray | None:
     other_dims = tuple(d for d in ref_da.dims if d != vdim)
     if not set(field.dims) <= set(other_dims):
         return None
-    if any(int(field.sizes[d]) != int(ref_da.sizes[d]) for d in field.dims):
+    if shape_has_unknown(ref_da.shape) or shape_has_unknown(field.shape):
+        return None
+    if any(not dim_sizes_equal(field.sizes[d], ref_da.sizes[d]) for d in field.dims):
         return None
     ordered = field.transpose(*[d for d in other_dims if d in field.dims])
     shape = tuple(int(ref_da.sizes[d]) if d in field.dims else 1 for d in other_dims)

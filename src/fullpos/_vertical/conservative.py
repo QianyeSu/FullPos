@@ -16,7 +16,9 @@ from .._resource_budget import (
     resolve_slab_chunk_size,
     scoped_threads,
 )
+from .._units import is_pint_dataarray, is_pint_quantity
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_xarray
+from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import (
@@ -37,6 +39,11 @@ from ._hybrid import (
     _select_hybrid_subset,
 )
 from ._lazy_blocks import has_lazy_input, map_lazy_conservative_remap
+from ._shape_utils import (
+    dim_sizes_equal as _dim_size_equal,
+    is_unknown_size as _is_unknown_size,
+    shapes_equal as _shapes_equal,
+)
 from ._stream_dispatch import (
     VerticalStreamPlan,
     _prod,
@@ -157,18 +164,6 @@ def _reshape_from_strided_3d(
     nout: int,
 ) -> np.ndarray:
     return arr_3d.reshape(outer_shape + (nout,) + inner_shape)
-
-
-def _dim_size_equal(a: Any, b: Any) -> bool:
-    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
-        return True
-    return bool(a == b)
-
-
-def _shapes_equal(shape_a: tuple[Any, ...], shape_b: tuple[Any, ...]) -> bool:
-    return len(shape_a) == len(shape_b) and all(
-        _dim_size_equal(a, b) for a, b in zip(shape_a, shape_b)
-    )
 
 
 def _prepare_surface_pressure(
@@ -588,6 +583,40 @@ def _remap_array(
     chunks: Any = None,
     auto_stream: bool | None = None,
 ) -> Any:
+    val_pint_reg: Any = None
+    val_pint_units: Any = None
+    if is_pint_quantity(values):
+        val_pint_reg = getattr(values, "_REGISTRY", None)
+        val_pint_units = values.units
+        values = values.magnitude
+
+    if surface_pressure is not None:
+        surface_pressure = normalize_surface_pressure_to_pa(
+            surface_pressure, allow_lnsp=True, update_attrs=True, name="surface_pressure"
+        )
+    if target_surface_pressure is not None:
+        target_surface_pressure = normalize_surface_pressure_to_pa(
+            target_surface_pressure,
+            allow_lnsp=True,
+            update_attrs=True,
+            name="target_surface_pressure",
+        )
+    if source_half_pressures is not None:
+        source_half_pressures = normalize_pressure_input(
+            source_half_pressures, dim_name="source_half_pressures"
+        )
+    if target_half_pressures is not None:
+        target_half_pressures = normalize_pressure_input(
+            target_half_pressures, dim_name="target_half_pressures"
+        )
+    if target_levels is not None:
+        target_levels = normalize_pressure_input(target_levels, dim_name="target_levels")
+
+    def _rewrap_pint(result: Any) -> Any:
+        if val_pint_reg is not None and val_pint_units is not None:
+            return val_pint_reg.Quantity(result, val_pint_units)
+        return result
+
     is_lazy = has_lazy_input(
         values,
         source_half_pressures,
@@ -604,17 +633,22 @@ def _remap_array(
         if norm_axis < 0 or norm_axis >= arr.ndim:
             raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
         outer_shape: tuple[Any, ...] = tuple(
-            s if (isinstance(s, float) and math.isnan(s)) else int(s)
+            s if _is_unknown_size(s) else int(s)
             for s in arr.shape[:norm_axis]
         )
+        if _is_unknown_size(arr.shape[norm_axis]):
+            raise FullposDimensionError(
+                "vertical_conservative_remap: vertical axis cannot have unknown (nan) Dask "
+                "chunk size; call .compute_chunk_sizes() on the input first"
+            )
         nlev = int(arr.shape[norm_axis])
         inner_shape: tuple[Any, ...] = tuple(
-            s if (isinstance(s, float) and math.isnan(s)) else int(s)
+            s if _is_unknown_size(s) else int(s)
             for s in arr.shape[norm_axis + 1 :]
         )
         ncol = (
             0
-            if any(isinstance(s, float) and math.isnan(s) for s in (*outer_shape, *inner_shape))
+            if any(_is_unknown_size(s) for s in (*outer_shape, *inner_shape))
             else _prod(outer_shape) * _prod(inner_shape)
         )
         vals_3d: Any = None
@@ -706,27 +740,29 @@ def _remap_array(
 
     if is_lazy:
         p_tgt_is_1d = p_tgt is not None and p_tgt.ndim == 1
-        return map_lazy_conservative_remap(
-            arr,
-            v_axis=norm_axis,
-            nout=nout,
-            out_dtype=work_dtype,
-            kernel_name=_REMAP_KERNELS[(src_mode, tgt_mode)],
-            src_mode=src_mode,
-            ak_src=ak_src,
-            bk_src=bk_src,
-            ps_src=ps_src,
-            p_src_1d=p_src_is_1d,
-            p_src_obj=p_src,
-            tgt_mode=tgt_mode,
-            ak_tgt=ak_tgt,
-            bk_tgt=bk_tgt,
-            ps_tgt=ps_tgt,
-            p_tgt_1d=p_tgt_is_1d,
-            p_tgt_obj=p_tgt,
-            canonical_method=canonical_method,
-            out_of_bounds=out_of_bounds,
-            positive_definite=positive_definite,
+        return _rewrap_pint(
+            map_lazy_conservative_remap(
+                arr,
+                v_axis=norm_axis,
+                nout=nout,
+                out_dtype=work_dtype,
+                kernel_name=_REMAP_KERNELS[(src_mode, tgt_mode)],
+                src_mode=src_mode,
+                ak_src=ak_src,
+                bk_src=bk_src,
+                ps_src=ps_src,
+                p_src_1d=p_src_is_1d,
+                p_src_obj=p_src,
+                tgt_mode=tgt_mode,
+                ak_tgt=ak_tgt,
+                bk_tgt=bk_tgt,
+                ps_tgt=ps_tgt,
+                p_tgt_1d=p_tgt_is_1d,
+                p_tgt_obj=p_tgt,
+                canonical_method=canonical_method,
+                out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite,
+            )
         )
 
     plan = _resolve_remap_stream_plan(
@@ -740,32 +776,34 @@ def _remap_array(
         auto_stream=auto_stream,
     )
     if plan.should_stream:
-        return _stream_conservative_block(
-            outer_shape=outer_shape,
-            inner_shape=inner_shape,
-            nlev=nlev,
-            nout=nout,
-            out_dtype=work_dtype,
-            canonical_method=canonical_method,
-            out_of_bounds=out_of_bounds,
-            positive_definite=positive_definite,
-            src_mode=src_mode,
-            ak_src=ak_src,
-            bk_src=bk_src,
-            ps_s_flat=ps_src,
-            p_src_1d=p_src_is_1d,
-            p_s_in=p_src,
-            tgt_mode=tgt_mode,
-            ak_tgt=ak_tgt,
-            bk_tgt=bk_tgt,
-            ps_t_flat=ps_tgt,
-            p_tgt_1d=(p_tgt is not None and p_tgt.ndim == 1),
-            p_t_in=p_tgt,
-            chunk_reader=lambda ks, ke: (
-                vals_3d[:, ks:ke, :],
-                None if (p_src is None or p_src_is_1d) else p_src[:, ks : ke + 1, :],
-            ),
-            plan=plan,
+        return _rewrap_pint(
+            _stream_conservative_block(
+                outer_shape=outer_shape,
+                inner_shape=inner_shape,
+                nlev=nlev,
+                nout=nout,
+                out_dtype=work_dtype,
+                canonical_method=canonical_method,
+                out_of_bounds=out_of_bounds,
+                positive_definite=positive_definite,
+                src_mode=src_mode,
+                ak_src=ak_src,
+                bk_src=bk_src,
+                ps_s_flat=ps_src,
+                p_src_1d=p_src_is_1d,
+                p_s_in=p_src,
+                tgt_mode=tgt_mode,
+                ak_tgt=ak_tgt,
+                bk_tgt=bk_tgt,
+                ps_t_flat=ps_tgt,
+                p_tgt_1d=(p_tgt is not None and p_tgt.ndim == 1),
+                p_t_in=p_tgt,
+                chunk_reader=lambda ks, ke: (
+                    vals_3d[:, ks:ke, :],
+                    None if (p_src is None or p_src_is_1d) else p_src[:, ks : ke + 1, :],
+                ),
+                plan=plan,
+            )
         )
 
     fn = load_native_fn(_REMAP_KERNELS[(src_mode, tgt_mode)])
@@ -779,7 +817,7 @@ def _remap_array(
         out_of_bounds,
         positive_definite,
     )
-    return _reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout)
+    return _rewrap_pint(_reshape_from_strided_3d(out_3d, outer_shape, inner_shape, nout))
 
 
 def _normalize_da_surface_pressure(
@@ -789,6 +827,7 @@ def _normalize_da_surface_pressure(
     xr_mod,
 ) -> xr.DataArray:
     if not is_dataarray(ps):
+        ps = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
         other_dims = tuple(d for d in reference.dims if d != vertical_dim)
         expected_shape = tuple(reference.sizes[d] for d in other_dims)
         if is_dask_array(ps):
@@ -864,6 +903,7 @@ def _align_da_half_pressures(
     Returns ``(is_1d, aligned_obj_or_ndarray, p_vdim, n_layers)``.
     """
     if not is_dataarray(p_half):
+        p_half = normalize_pressure_input(p_half, dim_name=name)
         if is_dask_array(p_half):
             if p_half.ndim == 1:
                 n_if = int(p_half.shape[0])
@@ -1021,6 +1061,40 @@ def _remap_dataarray(
         unknown = set(chunks) - set(obj.dims)
         if unknown:
             raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
+    if is_pint_dataarray(obj):
+        raw_qty = obj.data
+        unwrapped = _remap_dataarray(
+            obj.copy(data=raw_qty.magnitude),
+            vertical_dim=vertical_dim,
+            target_dim=target_dim,
+            src_mode=src_mode,
+            ak_src=ak_src,
+            bk_src=bk_src,
+            ps_src=ps_src,
+            p_src_1d=p_src_1d,
+            p_src_obj=p_src_obj,
+            p_src_vdim=p_src_vdim,
+            tgt_mode=tgt_mode,
+            ak_tgt=ak_tgt,
+            bk_tgt=bk_tgt,
+            ps_tgt=ps_tgt,
+            p_tgt_1d=p_tgt_1d,
+            p_tgt_obj=p_tgt_obj,
+            p_tgt_vdim=p_tgt_vdim,
+            nout=nout,
+            target_coord_values=target_coord_values,
+            canonical_method=canonical_method,
+            out_of_bounds=out_of_bounds,
+            positive_definite=positive_definite,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            xr_mod=xr_mod,
+            auto_stream=auto_stream,
+        )
+        reg = getattr(raw_qty, "_REGISTRY", None)
+        if reg is not None:
+            return unwrapped.copy(data=reg.Quantity(unwrapped.data, raw_qty.units))
+        return unwrapped
     out_dtype = np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
     out_dims = tuple(target_dim if d == vertical_dim else str(d) for d in obj.dims)
     out_shape = tuple(nout if d == vertical_dim else obj.sizes[d] for d in obj.dims)
@@ -1255,7 +1329,7 @@ def _remap_field(
                 str(target_levels.dims[0]) if target_levels.ndim == 1 else None,
             )
             if is_dataarray(target_levels)
-            else np.asarray(target_levels, dtype=np.float64).reshape(-1)
+            else pressure_array_in_pa(target_levels, dim_name="target_levels", ravel=True)
         )
         target_half_pressures = pressure_half_levels_from_centers(levels_arr)
     else:

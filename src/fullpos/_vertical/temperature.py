@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._units import convert_to_si
 from .._xarray_compat import is_dataset
 
 if TYPE_CHECKING:
@@ -14,7 +15,7 @@ from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
     apply_column_pressure_wind_pair,
-    dispatch_vertical_target_dataset,
+    dispatch_request_dataset,
     resolve_hybrid_target_geometry,
     slice_aligned,
     validate_hybrid_target_request,
@@ -124,6 +125,7 @@ def interpolate_to_temperature(
                 chunks=chunks,
                 required=False,
             )
+            lazy_spec, lazy_aux = _lazy_target_args(request, tc)
             return _compute_derived_geopotential_column_target(
                 temperature=request.temperature,
                 specific_humidity=hum,
@@ -147,12 +149,8 @@ def interpolate_to_temperature(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
-                lazy_spec=TargetPressureSpec(
-                    kind="temperature",
-                    levels=request.levels,
-                    constants_dict=serialize_constants(tc),
-                ),
-                lazy_aux=((request.temperature, True),),
+                lazy_spec=lazy_spec,
+                lazy_aux=lazy_aux,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -166,41 +164,12 @@ def interpolate_to_temperature(
             assert hum is not None
             return request.temperature, hum
 
-        return dispatch_vertical_target_dataset(
+        return dispatch_request_dataset(
             values,
+            request=request,
             selected=selected,
-            hybrid_dim=request.hybrid_dim,
-            ak=request.ak,
-            bk=request.bk,
-            surface_pressure=request.surface_pressure,
-            interpolate_scalar=lambda da, name, cache: _interpolate_data_array(
-                da,
-                request=request,
-                chunks=chunks,
-                variable_name=name,
-                keep_attrs=keep_attrs,
-                tp_cache=cache,
-                constants=tc,
-                auto_stream=auto_stream,
-            ),
-            interpolate_wind_pair=lambda u_da, v_da, cache: _interpolate_wind_pair(
-                u_da,
-                v_da,
-                request=request,
-                chunks=chunks,
-                keep_attrs=keep_attrs,
-                tp_cache=cache,
-                constants=tc,
-                auto_stream=auto_stream,
-            ),
-            history_line=_temperature_history_line(request.levels),
-            constants=tc,
-            keep_attrs=keep_attrs,
-            allow_derived=True,
-            explicit_variables=(variables is not None),
-            allow_surface_z_override=(orography_geopotential is not None),
-            derive_geopotential=_derive_geopotential,
-            derive_rh_inputs=_derive_rh_inputs,
+            interpolate_data_array=_interpolate_data_array,
+            interpolate_wind_pair=_interpolate_wind_pair,
             interpolate_rh=lambda rh_ml, cache: _interpolate_data_array(
                 rh_ml,
                 request=request,
@@ -213,9 +182,16 @@ def interpolate_to_temperature(
                 auto_stream=auto_stream,
                 is_temp=False,
             ),
+            derive_geopotential=_derive_geopotential,
+            derive_rh_inputs=_derive_rh_inputs,
+            history_line=_temperature_history_line(request.levels),
             rh_native_path="GPRH + PPLTW/FPPS + PPINIT/PPFLEV/PPQ",
+            constants=tc,
             chunks=chunks,
+            keep_attrs=keep_attrs,
             auto_stream=auto_stream,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
             tp_cache=tp_cache,
         )
     return _interpolate_data_array(
@@ -274,7 +250,8 @@ def prepare_temperature_request(
 
 def _normalize_temperature_levels(levels) -> np.ndarray:
     """Normalize temperature targets before they are handed to native FULLPOS."""
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+    levels_si, _ = convert_to_si(levels, "temperature", name="levels")
+    arr = np.asarray(levels_si, dtype=np.float64).reshape(-1)
     if arr.size == 0:
         raise ValueError("temperature interpolation requires at least one target temperature level")
     if not np.isfinite(arr).all():
@@ -322,12 +299,23 @@ def _interpolate_data_array(
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
-        lazy_spec=TargetPressureSpec(
+        lazy_spec=(_lazy := _lazy_target_args(request, eff_history))[0],
+        lazy_aux=_lazy[1],
+    )
+
+
+def _lazy_target_args(
+    request: TemperatureRequest,
+    constants: Any,
+) -> tuple[TargetPressureSpec, tuple[tuple[Any, bool], ...]]:
+    """Build the lazy ``TargetPressureSpec`` and auxiliary tuple for temperature targets."""
+    return (
+        TargetPressureSpec(
             kind="temperature",
             levels=request.levels,
-            constants_dict=serialize_constants(eff_history),
+            constants_dict=serialize_constants(constants),
         ),
-        lazy_aux=((request.temperature, True),),
+        ((request.temperature, True),),
     )
 
 
@@ -343,6 +331,7 @@ def _interpolate_wind_pair(
     auto_stream: bool | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Run the native PPUV kernel for one wind pair on temperature surfaces."""
+    lazy_spec, lazy_aux = _lazy_target_args(request, constants)
     return apply_column_pressure_wind_pair(
         u,
         v,
@@ -364,12 +353,8 @@ def _interpolate_wind_pair(
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
-        lazy_spec=TargetPressureSpec(
-            kind="temperature",
-            levels=request.levels,
-            constants_dict=serialize_constants(constants),
-        ),
-        lazy_aux=((request.temperature, True),),
+        lazy_spec=lazy_spec,
+        lazy_aux=lazy_aux,
     )
 
 

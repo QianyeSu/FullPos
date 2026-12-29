@@ -7,7 +7,8 @@ import numpy as np
 
 from .._resource_budget import scoped_threads
 from .._units import convert_to_si, extract_pint_context, merge_pint_context, wrap_pint_output
-from .._xarray_compat import import_xarray, is_dataarray
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
+from ..errors import FullposDimensionError
 from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
@@ -16,7 +17,9 @@ from ._common import (
     pressure_array_in_pa,
     pressure_to_pa_da,
 )
+from ._lazy_blocks import has_lazy_input, map_lazy_srh
 from ._level_order import hybrid_stream_direction
+from ._shape_utils import dim_sizes_equal, shape_has_unknown, shapes_equal
 from ._hybrid import (
     _coefficients_from_source,
     _find_hybrid_dim,
@@ -24,6 +27,7 @@ from ._hybrid import (
     _select_hybrid_coefficients_for_levels,
 )
 from ._stream_dispatch import (
+    construct_dataset_nan_safe,
     flatten_surface_columns,
     leading_chunk_selections,
     output_selection,
@@ -187,6 +191,11 @@ def _run_surface_diagnostic_chunks(
     block_fn,
 ) -> tuple[tuple[str, ...], dict[str, np.ndarray], dict[str, np.ndarray | None]]:
     """Execute a surface-output thermodynamic diagnostic over leading-dimension chunks."""
+    if shape_has_unknown(primary.shape):
+        raise FullposDimensionError(
+            f"cannot run surface diagnostic on Dask input with unknown (nan) chunk sizes "
+            f"{tuple(primary.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(primary, vert_dim)
     selections = list(leading_chunk_selections(primary, hybrid_dim=vert_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1
@@ -240,7 +249,7 @@ def _wrap_thermo_dataset(
         attrs = append_history(
             attrs, format_history_with_configs(history_cmd, constants, *history_configs)
         )
-    return xr_mod.Dataset(data_vars, attrs=attrs)
+    return construct_dataset_nan_safe(xr_mod, data_vars, attrs=attrs)
 
 
 def _wrap_thermo_field_da(
@@ -301,7 +310,9 @@ def _resolve_vertical_axis_and_pressure(
 
     if pressure is not None:
         if is_dataarray(pressure):
-            if pressure.dims == reference.dims and pressure.shape == reference.shape:
+            if pressure.dims == reference.dims and shapes_equal(
+                pressure.shape, reference.shape
+            ):
                 vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
                 return (
                     "pressure_nd",
@@ -317,7 +328,16 @@ def _resolve_vertical_axis_and_pressure(
             raise ValueError(
                 "pressure DataArray must match input dims/shape or be 1-D along an input dimension"
             )
-        p_arr = np.asarray(pressure, dtype=np.float64)
+        p_si, _ = convert_to_si(pressure, "pressure", name="pressure")
+        if is_dask_array(p_si) and getattr(p_si, "ndim", 0) > 1:
+            if not shapes_equal(tuple(p_si.shape), tuple(reference.shape)):
+                raise ValueError(
+                    f"pressure array shape {tuple(p_si.shape)} must be 1-D or match input shape {reference.shape}"
+                )
+            vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
+            p_da = xr_mod.DataArray(p_si, dims=reference.dims, coords=reference.coords)
+            return ("pressure_nd", vert_dim, p_da, None, None, None)
+        p_arr = np.asarray(p_si, dtype=np.float64)
         if p_arr.ndim == 1:
             vert_dim = pressure_dim or hybrid_dim or str(reference.dims[0])
             if p_arr.size != reference.sizes[vert_dim]:
@@ -326,7 +346,7 @@ def _resolve_vertical_axis_and_pressure(
                     f"{vert_dim!r} ({reference.sizes[vert_dim]})"
                 )
             return ("pressure_1d", vert_dim, np.ascontiguousarray(p_arr, dtype=np.float64), None, None, None)
-        if p_arr.shape == reference.shape:
+        if shapes_equal(p_arr.shape, reference.shape):
             vert_dim = hybrid_dim or pressure_dim or str(reference.dims[0])
             p_da = xr_mod.DataArray(p_arr, dims=reference.dims, coords=reference.coords)
             return ("pressure_nd", vert_dim, p_da, None, None, None)
@@ -1607,7 +1627,7 @@ def diagnose_srh(
     xr_mod = import_xarray()
     if not is_dataarray(u) or not is_dataarray(v):
         raise TypeError("u and v must be xarray.DataArray objects")
-    if u.dims != v.dims or u.shape != v.shape:
+    if u.dims != v.dims or not shapes_equal(u.shape, v.shape):
         raise ValueError("u and v must have matching dimensions and shape")
     validate_same_coords(u, v)
     u, _ = convert_to_si(u, "wind_speed", name="u")
@@ -1670,6 +1690,11 @@ def diagnose_srh(
             return None
         if is_dataarray(comp):
             return _align_orography_field(u, comp, hybrid_dim=vert_dim)
+        if shape_has_unknown(surf_shape):
+            return xr_mod.DataArray(
+                np.asarray(float(comp), dtype=np.float64),
+                name=cname,
+            )
         return xr_mod.DataArray(
             np.full(surf_shape, float(comp), dtype=np.float64),
             dims=surf_dims,
@@ -1689,6 +1714,71 @@ def diagnose_srh(
         and (specific_humidity is None or specific_humidity.dtype == np.float32)
     )
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
+    if has_lazy_input(
+        u,
+        v,
+        orog,
+        temperature,
+        specific_humidity,
+        ps,
+        geopotential,
+        pressure,
+        delp_neg,
+        su_da,
+        sv_da,
+    ) and (auto_stream is not True or shape_has_unknown(u.shape)):
+        with _budget_ctx(max_mem), scoped_threads(num_threads):
+            srh_lazy, su_lazy, sv_lazy = map_lazy_srh(
+                u,
+                v,
+                v_axis=u.dims.index(vert_dim),
+                orography=orog,
+                use_geop=use_geop,
+                out_dtype=out_dtype,
+                top_height=float(top_height),
+                resolved_motion=resolved_motion,
+                storm_motion_height=float(storm_motion_height),
+                storm_deviation=eff_storm_deviation,
+                bunkers_config=bcfg_dict,
+                constants=tc,
+                temperature=temperature,
+                specific_humidity=specific_humidity,
+                ak=ak,
+                bk=bk,
+                ps=ps,
+                geopotential=geopotential,
+                pressure=pressure,
+                delp_neg=delp_neg,
+                storm_u=su_da,
+                storm_v=sv_da,
+            )
+        out_arrays: dict[str, Any] = {
+            "srh": srh_lazy,
+            "storm_u": su_lazy,
+            "storm_v": sv_lazy,
+        }
+        native_path = (
+            "FPSTRMM/FPSRH"
+            if resolved_motion in {"fpstrmm", "mean", "openifs"}
+            else f"FPSRH({resolved_motion})"
+        )
+        return _wrap_thermo_dataset(
+            u,
+            out_arrays,
+            field_specs=(
+                ("srh", {"units": "m**2 s**-2", "long_name": "storm-relative helicity", "vertical_native_path": native_path}),
+                ("storm_u", {"units": "m s**-1", "long_name": "storm motion eastward component", "vertical_native_path": native_path}),
+                ("storm_v", {"units": "m s**-1", "long_name": "storm motion northward component", "vertical_native_path": native_path}),
+            ),
+            surf_dims=surf_dims,
+            surf_coords=surf_coords,
+            native_path=native_path,
+            extra_attrs={"srh_top_height_m": float(top_height), "storm_motion": resolved_motion},
+            history_cmd=f"fullpos diagnose_srh top_height={top_height:g} storm_motion={resolved_motion}",
+            keep_attrs=keep_attrs,
+            constants=tc,
+            history_configs=(("bunkers_config", bcfg),),
+        )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
         should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
             _resolve_vertical_streaming_plan(
@@ -1895,6 +1985,11 @@ def _run_da_per_col_thermo(
     call_fn,
 ) -> np.ndarray:
     """Execute a per-column xarray thermo kernel across budget-bounded leading slabs."""
+    if shape_has_unknown(primary.shape):
+        raise FullposDimensionError(
+            f"{op_name}: cannot run per-column diagnostic on Dask input with unknown (nan) "
+            f"chunk sizes {tuple(primary.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     n_fields = sum(f is not None for f in fields) + 1
     explicit_map = resolve_leading_chunks_arg(
         chunks,
@@ -2307,7 +2402,7 @@ def pressure_pp2dint(
                     f"target_pressures dimensions {tgt_da.dims} must match {expected_tgt_dims}"
                 )
             for d in lead_dims:
-                if tgt_da.sizes[d] != values.sizes[d]:
+                if not dim_sizes_equal(tgt_da.sizes[d], values.sizes[d]):
                     raise ValueError(
                         f"target_pressures dimension {d!r} has size {tgt_da.sizes[d]}, expected {values.sizes[d]}"
                     )

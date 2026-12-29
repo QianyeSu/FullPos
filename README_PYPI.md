@@ -16,12 +16,13 @@ Prebuilt standalone binary wheels are available for Python 3.10–3.15 on Linux 
 Optional extras:
 
 ```bash
-pip install "fullpos[all]"    # io + grib + zarr + dask + scipy
+pip install "fullpos[all]"    # io + grib + zarr + dask + scipy + units
 pip install "fullpos[io]"     # netCDF4 + h5netcdf
 pip install "fullpos[grib]"   # pure-Rust GRIB1/GRIB2 (gribx>=0.5.0)
 pip install "fullpos[zarr]"   # Zarr v3 streaming (zarr>=3)
 pip install "fullpos[dask]"   # Dask lazy arrays (dask[array])
 pip install "fullpos[scipy]"  # SciPy sparse weights interop
+pip install "fullpos[units]"  # Pint + pint-xarray unit awareness
 ```
 
 ## Quick Start
