@@ -197,6 +197,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "diagnose_wind_gust": (".vertical", "diagnose_wind_gust"),
     "doctor": (".diagnostics", "doctor"),
+    "example_dataset": (".data", "example_dataset"),
     "fe_interpolate": (".interpolation.unstructured", "fe_interpolate"),
     "fe_longest_diagonal": (".interpolation.unstructured", "fe_longest_diagonal"),
     "filter_spectral_coefficients": (".filters", "filter_spectral_coefficients"),
@@ -366,6 +367,7 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "vertical_interpolate": (".vertical", "vertical_interpolate"),
     "vertical_velocity": (".vertical", "vertical_velocity"),
     "voronoi_interpolate": (".interpolation.unstructured", "voronoi_interpolate"),
+    "wave_smooth": (".data", "wave_smooth"),
 }
 
 __all__ = sorted(_OBJECT_EXPORTS)
@@ -398,6 +400,10 @@ if TYPE_CHECKING:
     from .area import (
         crop_area as crop_area,
         shift_longitude as shift_longitude,
+    )
+    from .data import (
+        example_dataset as example_dataset,
+        wave_smooth as wave_smooth,
     )
     from .mass_correction import (
         MassCorrectionConstants as MassCorrectionConstants,

@@ -3,7 +3,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    import tomli as tomllib
 
 import pytest
 
