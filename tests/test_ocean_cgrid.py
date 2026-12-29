@@ -545,3 +545,370 @@ def test_cgrid_staggered_ds_coords_cache_eq_and_non_trailing_e3() -> None:
     assert vr_yxz.dims == ur_yxz.dims and vr_yxz.shape == ur_yxz.shape
     np.testing.assert_allclose(ur_yxz.values, ur_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
     np.testing.assert_allclose(vr_yxz.values, vr_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+
+
+def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
+    """Verify canonical DataArray alignment across ArakawaCGrid, dim extraction, operators, and e3."""
+    xr = pytest.importorskip("xarray")
+    dask_da = pytest.importorskip("dask.array")
+    from fullpos.ocean_cgrid import _extract_cgrid_da_dims, _prepare_e3, _prepare_e3_data
+
+    # 1. Square ArakawaCGrid with transposed t_lon("x", "y"), metric, and mask DataArrays
+    n = 4
+    yy, xx = np.meshgrid(np.linspace(10.0, 22.0, n), np.linspace(100.0, 112.0, n), indexing="ij")
+    t_lat_np = yy + 0.15 * np.sin(np.deg2rad(xx))
+    t_lon_np = xx + 0.25 * np.cos(np.deg2rad(yy))
+    e1t_np = np.full((n, n), 1.0e5, dtype=np.float64) + np.arange(n * n, dtype=np.float64).reshape(n, n) * 100.0
+    tmask_np = np.ones((n, n), dtype=bool)
+    tmask_np[0, -1] = False
+
+    t_lat_da = xr.DataArray(t_lat_np, dims=("y", "x"))
+    t_lon_da = xr.DataArray(t_lon_np, dims=("y", "x"))
+    e1t_da = xr.DataArray(e1t_np, dims=("y", "x"))
+    tmask_da = xr.DataArray(tmask_np, dims=("y", "x"))
+
+    cg_ref = ArakawaCGrid(t_lat_da, t_lon_da, e1t=e1t_da, tmask=tmask_da)
+    cg_trans = ArakawaCGrid(
+        t_lat_da,
+        t_lon_da.transpose("x", "y"),
+        e1t=e1t_da.transpose("x", "y"),
+        tmask=tmask_da.transpose("x", "y"),
+    )
+    np.testing.assert_array_equal(cg_trans.t_lat, cg_ref.t_lat)
+    np.testing.assert_array_equal(cg_trans.t_lon, cg_ref.t_lon)
+    np.testing.assert_array_equal(cg_trans.e1t, cg_ref.e1t)
+    np.testing.assert_array_equal(cg_trans.tmask, cg_ref.tmask)
+    assert cg_trans == cg_ref
+
+    with pytest.raises(ValueError, match="incompatible"):
+        ArakawaCGrid(t_lat_da, xr.DataArray(t_lon_np, dims=("lat", "lon")))
+    with pytest.raises(ValueError, match="incompatible"):
+        ArakawaCGrid(t_lat_da, t_lon_da, tmask=xr.DataArray(tmask_np, dims=("j", "i")))
+
+    # 2. Cubic (N, N, N) dim extraction identifies ("y", "x") by name before shape fallback
+    cubic = xr.DataArray(np.zeros((n, n, n), dtype=np.float64), dims=("y", "x", "z"))
+    hdims, leading = _extract_cgrid_da_dims(cubic, (n, n))
+    assert hdims == ("y", "x")
+    assert leading == ["z"]
+
+    cubic_custom = xr.DataArray(np.zeros((n, n, n), dtype=np.float64), dims=("a", "b", "z"))
+    hdims_c, leading_c = _extract_cgrid_da_dims(cubic_custom, (n, n), grid_hdims=("a", "b"))
+    assert hdims_c == ("a", "b")
+    assert leading_c == ["z"]
+
+    # 3. Transposed v("x", "y") with u("y", "x") across C-grid operators (NumPy and Dask)
+    rng = np.random.default_rng(77)
+    u_np = rng.normal(0.0, 1.0, size=(n, n))
+    v_np = rng.normal(0.0, 1.0, size=(n, n))
+    u_da = xr.DataArray(u_np, dims=("y", "x"))
+    v_da = xr.DataArray(v_np, dims=("y", "x"))
+    v_da_t = v_da.transpose("x", "y")
+
+    div_ref = cgrid_divergence(u_da, v_da, cg_ref)
+    div_got = cgrid_divergence(u_da, v_da_t, cg_ref)
+    np.testing.assert_allclose(div_got.values, div_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+    vort_ref = cgrid_vorticity(u_da, v_da, cg_ref)
+    vort_got = cgrid_vorticity(u_da, v_da_t, cg_ref)
+    np.testing.assert_allclose(vort_got.values, vort_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+    ua_ref, va_ref = cgrid_to_agrid(u_da, v_da, cg_ref)
+    ua_got, va_got = cgrid_to_agrid(u_da, v_da_t, cg_ref)
+    np.testing.assert_allclose(ua_got.values, ua_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(va_got.values, va_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+    uc_ref, vc_ref = agrid_to_cgrid(u_da, v_da, cg_ref)
+    uc_got, vc_got = agrid_to_cgrid(u_da, v_da_t, cg_ref)
+    np.testing.assert_allclose(uc_got.values, uc_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(vc_got.values, vc_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+    # Lazy Dask execution for transposed (u, v)
+    u_dask = xr.DataArray(dask_da.from_array(u_np, chunks=(2, 2)), dims=("y", "x"))
+    v_dask_t = xr.DataArray(dask_da.from_array(v_np.T, chunks=(2, 2)), dims=("x", "y"))
+    div_lazy = cgrid_divergence(u_dask, v_dask_t, cg_ref)
+    assert isinstance(div_lazy.data, dask_da.Array)
+    np.testing.assert_allclose(
+        div_lazy.compute().values, div_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
+
+    # Conflicting labeled horizontal dims raise ValueError
+    with pytest.raises(ValueError, match="conflict"):
+        cgrid_divergence(u_da, xr.DataArray(v_np, dims=("lat", "lon")), cg_ref)
+
+    # 4. Alias-dimension e3 validation & alignment in _prepare_e3_data and _prepare_e3
+    nz = 3
+    e3_bad = xr.DataArray(np.ones((nz + 1, n, n), dtype=np.float64), dims=("deptht", "y", "x"))
+    with pytest.raises(ValueError, match="must match"):
+        _prepare_e3_data(
+            e3_bad, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        )
+    with pytest.raises(ValueError, match="must match"):
+        _prepare_e3(
+            e3_bad, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        )
+
+    e3_bad_2d = xr.DataArray(np.ones((n + 1, n), dtype=np.float64), dims=("lat", "lon"))
+    with pytest.raises(ValueError, match="must match"):
+        _prepare_e3_data(
+            e3_bad_2d, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        )
+    with pytest.raises(ValueError, match="must match"):
+        _prepare_e3(
+            e3_bad_2d, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        )
+
+    # Valid alias leading dim with transposed horizontal dims aligns cleanly (NumPy & Dask)
+    e3_good_np = rng.uniform(5.0, 15.0, size=(nz, n, n))
+    e3_alias = xr.DataArray(np.transpose(e3_good_np, (2, 1, 0)), dims=("x", "y", "deptht"))
+    out_np = _prepare_e3(
+        e3_alias, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+    )
+    assert out_np is not None
+    np.testing.assert_array_equal(out_np, e3_good_np)
+
+    e3_alias_dask = xr.DataArray(
+        dask_da.from_array(np.transpose(e3_good_np, (2, 1, 0)), chunks=(2, 2, 2)),
+        dims=("x", "y", "deptht"),
+    )
+    out_dask = _prepare_e3_data(
+        e3_alias_dask, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+    )
+    assert isinstance(out_dask, dask_da.Array)
+    np.testing.assert_array_equal(out_dask.compute(), e3_good_np)
+
+
+@pytest.mark.parametrize("shape", [(4, 5), (4, 4)])
+def test_cgrid_staggered_mom6_and_roms_dimensions_and_from_xarray(shape: tuple[int, int]) -> None:
+    """Verify MOM6 and ROMS staggered C-grid dim conventions across constructors and operators."""
+    xr = pytest.importorskip("xarray")
+    dask_da = pytest.importorskip("dask.array")
+
+    ny, nx = shape
+    nz = 3
+    yy, xx = np.meshgrid(np.linspace(12.0, 24.0, ny), np.linspace(110.0, 126.0, nx), indexing="ij")
+    t_lat = yy + 0.1 * np.sin(np.deg2rad(xx))
+    t_lon = xx + 0.15 * np.cos(np.deg2rad(yy))
+    u_lat = t_lat + 0.05
+    u_lon = t_lon + 0.25
+    v_lat = t_lat + 0.25
+    v_lon = t_lon + 0.05
+    f_lat = t_lat + 0.25
+    f_lon = t_lon + 0.25
+
+    rng = np.random.default_rng(131 + ny * 10 + nx)
+    e1t = 1.0e5 + rng.uniform(0.0, 1.0e3, size=shape)
+    e2t = 1.0e5 + rng.uniform(0.0, 1.0e3, size=shape)
+    e1u = 1.0e5 + rng.uniform(0.0, 1.0e3, size=shape)
+    e2u = 1.0e5 + rng.uniform(0.0, 1.0e3, size=shape)
+    e1v = 1.0e5 + rng.uniform(0.0, 1.0e3, size=shape)
+    e2v = 1.0e5 + rng.uniform(0.0, 1.0e3, size=shape)
+    e1f = 1.0e5 + rng.uniform(0.0, 1.0e3, size=shape)
+    e2f = 1.0e5 + rng.uniform(0.0, 1.0e3, size=shape)
+    tmask = np.ones(shape, dtype=bool)
+    tmask[0, -1] = False
+    umask = np.ones(shape, dtype=bool)
+    umask[0, -1] = False
+    vmask = np.ones(shape, dtype=bool)
+    vmask[-1, 0] = False
+    fmask = np.ones(shape, dtype=bool)
+    fmask[0, 0] = False
+
+    cg_ref = ArakawaCGrid(
+        t_lat,
+        t_lon,
+        u_lat=u_lat,
+        u_lon=u_lon,
+        v_lat=v_lat,
+        v_lon=v_lon,
+        f_lat=f_lat,
+        f_lon=f_lon,
+        e1t=e1t,
+        e2t=e2t,
+        e1u=e1u,
+        e2u=e2u,
+        e1v=e1v,
+        e2v=e2v,
+        e1f=e1f,
+        e2f=e2f,
+        tmask=tmask,
+        umask=umask,
+        vmask=vmask,
+        fmask=fmask,
+    )
+
+    u_np = rng.normal(0.0, 0.8, size=(nz, ny, nx))
+    v_np = rng.normal(0.0, 0.8, size=(nz, ny, nx))
+    e3u_np = rng.uniform(5.0, 20.0, size=(nz, ny, nx))
+    e3v_np = rng.uniform(5.0, 20.0, size=(nz, ny, nx))
+    e3t_np = rng.uniform(5.0, 20.0, size=(nz, ny, nx))
+
+    div_ref = cgrid_divergence(u_np, v_np, cg_ref, e3u=e3u_np, e3v=e3v_np, e3t=e3t_np)
+    vort_ref = cgrid_vorticity(u_np, v_np, cg_ref)
+    ua_ref, va_ref = cgrid_to_agrid(u_np, v_np, cg_ref, e3u=e3u_np, e3v=e3v_np)
+    uc_ref, vc_ref = agrid_to_cgrid(ua_ref, va_ref, cg_ref)
+    ur_ref, vr_ref = regrid_staggered_vector(
+        u_np,
+        v_np,
+        source_grid=cg_ref,
+        target_grid="LL30.0",
+        method="conservative",
+        e3u=e3u_np,
+        e3v=e3v_np,
+    )
+
+    conventions = (
+        (
+            "mom6",
+            ("yh", "xh"),
+            ("yh", "xq"),
+            ("yq", "xh"),
+            ("yq", "xq"),
+            ("geolat", "geolon", "geolat_u", "geolon_u", "geolat_v", "geolon_v", "geolat_c", "geolon_c"),
+        ),
+        (
+            "roms",
+            ("eta_rho", "xi_rho"),
+            ("eta_u", "xi_u"),
+            ("eta_v", "xi_v"),
+            ("eta_psi", "xi_psi"),
+            ("lat_rho", "lon_rho", "lat_u", "lon_u", "lat_v", "lon_v", "lat_psi", "lon_psi"),
+        ),
+    )
+
+    for _tag, t_dims, u_dims, v_dims, f_dims, coord_names in conventions:
+        tlat_k, tlon_k, ulat_k, ulon_k, vlat_k, vlon_k, flat_k, flon_k = coord_names
+        # Direct constructor with staggered dims + transposed staggered coord/metric/mask arrays
+        cg_direct = ArakawaCGrid(
+            xr.DataArray(t_lat, dims=t_dims),
+            xr.DataArray(t_lon.T, dims=(t_dims[1], t_dims[0])),
+            u_lat=xr.DataArray(u_lat, dims=u_dims),
+            u_lon=xr.DataArray(u_lon.T, dims=(u_dims[1], u_dims[0])),
+            v_lat=xr.DataArray(v_lat.T, dims=(v_dims[1], v_dims[0])),
+            v_lon=xr.DataArray(v_lon, dims=v_dims),
+            f_lat=xr.DataArray(f_lat, dims=f_dims),
+            f_lon=xr.DataArray(f_lon.T, dims=(f_dims[1], f_dims[0])),
+            e1t=xr.DataArray(e1t, dims=t_dims),
+            e2t=xr.DataArray(e2t.T, dims=(t_dims[1], t_dims[0])),
+            e1u=xr.DataArray(e1u.T, dims=(u_dims[1], u_dims[0])),
+            e2u=xr.DataArray(e2u, dims=u_dims),
+            e1v=xr.DataArray(e1v, dims=v_dims),
+            e2v=xr.DataArray(e2v.T, dims=(v_dims[1], v_dims[0])),
+            e1f=xr.DataArray(e1f, dims=f_dims),
+            e2f=xr.DataArray(e2f.T, dims=(f_dims[1], f_dims[0])),
+            tmask=xr.DataArray(tmask, dims=t_dims),
+            umask=xr.DataArray(umask.T, dims=(u_dims[1], u_dims[0])),
+            vmask=xr.DataArray(vmask.T, dims=(v_dims[1], v_dims[0])),
+            fmask=xr.DataArray(fmask.T, dims=(f_dims[1], f_dims[0])),
+        )
+        assert cg_direct == cg_ref
+
+        # from_xarray with native MOM6 / ROMS staggered Dataset layout
+        ds_grid = xr.Dataset(
+            data_vars={
+                "e1t": (t_dims, e1t),
+                "e2t": (t_dims, e2t),
+                "e1u": (u_dims, e1u),
+                "e2u": (u_dims, e2u),
+                "e1v": (v_dims, e1v),
+                "e2v": (v_dims, e2v),
+                "e1f": (f_dims, e1f),
+                "e2f": (f_dims, e2f),
+                "tmask": (t_dims, tmask),
+                "umask": (u_dims, umask),
+                "vmask": (v_dims, vmask),
+                "fmask": (f_dims, fmask),
+            },
+            coords={
+                tlat_k: (t_dims, t_lat),
+                tlon_k: (t_dims, t_lon),
+                ulat_k: (u_dims, u_lat),
+                ulon_k: (u_dims, u_lon),
+                vlat_k: (v_dims, v_lat),
+                vlon_k: (v_dims, v_lon),
+                flat_k: (f_dims, f_lat),
+                flon_k: (f_dims, f_lon),
+            },
+        )
+        cg_xr = ArakawaCGrid.from_xarray(ds_grid)
+        assert cg_xr == cg_ref
+
+        # Staggered DataArray operators (canonical + transposed + lazy Dask + Dataset)
+        u_da = xr.DataArray(u_np, dims=("z", *u_dims))
+        v_da = xr.DataArray(v_np, dims=("z", *v_dims))
+        u_da_t = u_da.transpose(u_dims[1], u_dims[0], "z")
+        v_da_t = v_da.transpose(v_dims[1], v_dims[0], "z")
+        e3u_da = xr.DataArray(e3u_np, dims=("z", *u_dims))
+        e3v_da = xr.DataArray(e3v_np, dims=("z", *v_dims))
+        e3t_da_t = xr.DataArray(np.transpose(e3t_np, (2, 1, 0)), dims=(t_dims[1], t_dims[0], "z"))
+
+        div_got = cgrid_divergence(u_da, v_da, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t)
+        div_got_t = cgrid_divergence(u_da_t, v_da_t, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t)
+        np.testing.assert_allclose(div_got.values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(div_got_t.values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+        vort_got = cgrid_vorticity(u_da_t, v_da_t, cg_xr)
+        np.testing.assert_allclose(vort_got.values, vort_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+        ua_got, va_got = cgrid_to_agrid(u_da_t, v_da_t, cg_xr, e3u=e3u_da, e3v=e3v_da)
+        np.testing.assert_allclose(ua_got.values, ua_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(va_got.values, va_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+        uc_got, vc_got = agrid_to_cgrid(
+            xr.DataArray(ua_ref, dims=("z", *t_dims)),
+            xr.DataArray(va_ref, dims=("z", *t_dims)).transpose("z", t_dims[1], t_dims[0]),
+            cg_xr,
+        )
+        np.testing.assert_allclose(uc_got.values, uc_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(vc_got.values, vc_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+        ds_vec = xr.Dataset({"u": u_da, "v": v_da})
+        ds_regrid = regrid_staggered_vector(
+            ds_vec,
+            source_grid=cg_xr,
+            target_grid="LL30.0",
+            method="conservative",
+            e3u=e3u_da,
+            e3v=e3v_da,
+        )
+        np.testing.assert_allclose(ds_regrid["u"].values, ur_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(ds_regrid["v"].values, vr_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+
+        # Lazy Dask staggered pair stays lazy and matches eager
+        u_dask = xr.DataArray(dask_da.from_array(u_np, chunks=(2, ny, nx)), dims=("z", *u_dims))
+        v_dask = xr.DataArray(
+            dask_da.from_array(np.transpose(v_np, (0, 2, 1)), chunks=(2, nx, ny)),
+            dims=("z", v_dims[1], v_dims[0]),
+        )
+        div_dask = cgrid_divergence(u_dask, v_dask, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t)
+        assert isinstance(div_dask.data, dask_da.Array)
+        np.testing.assert_allclose(
+            div_dask.compute().values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
+
+        # Staggered operator works even when grid was constructed from plain NumPy arrays
+        div_np_grid = cgrid_divergence(u_da_t, v_da_t, cg_ref, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t)
+        np.testing.assert_allclose(
+            div_np_grid.values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
+
+    # Mismatched axis lengths on rectangular staggered grids still raise ValueError
+    if ny != nx:
+        cg_mom6 = ArakawaCGrid(
+            xr.DataArray(t_lat, dims=("yh", "xh")),
+            xr.DataArray(t_lon, dims=("yh", "xh")),
+            u_lat=xr.DataArray(u_lat, dims=("yh", "xq")),
+            u_lon=xr.DataArray(u_lon, dims=("yh", "xq")),
+        )
+        with pytest.raises(ValueError, match="must have shape"):
+            ArakawaCGrid(
+                xr.DataArray(t_lat, dims=("yh", "xh")),
+                xr.DataArray(t_lon, dims=("yh", "xh")),
+                u_lat=xr.DataArray(np.zeros((nx, ny)), dims=("yh", "xq")),
+                u_lon=xr.DataArray(np.zeros((nx, ny)), dims=("yh", "xq")),
+            )
+        with pytest.raises(ValueError, match="expected"):
+            cgrid_divergence(
+                xr.DataArray(np.zeros((nz, ny, nx)), dims=("z", "xq", "yh")),
+                xr.DataArray(np.zeros((nz, ny, nx)), dims=("z", "yq", "xh")),
+                cg_mom6,
+            )
