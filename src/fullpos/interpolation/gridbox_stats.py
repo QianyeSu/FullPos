@@ -9,6 +9,7 @@ import numpy as np
 from .._resource_budget import _validate_chunk_size_arg
 from .._xarray_compat import is_dataset
 from ..grids import parse_grid
+from ._geom_cache import get_active_prepared_geom
 from ._grid_utils import _grid_horiz_shape, _grid_size
 from ._policy import normalize_nonlinear_policy
 from .conservative import (
@@ -210,7 +211,11 @@ def gridbox_statistics(
         default="missing_if_all_missing",
     )
     tgt_parsed = parse_grid(target_grid)
-    tgt_spec = grid_to_conservative_spec(tgt_parsed)
+    geom_cache = get_active_prepared_geom()
+    cached_tgt_spec = (
+        geom_cache.get_conservative_target_spec(tgt_parsed) if geom_cache is not None else None
+    )
+    tgt_spec = cached_tgt_spec if cached_tgt_spec is not None else grid_to_conservative_spec(tgt_parsed)
     tgt_shape = _grid_horiz_shape(tgt_parsed)
     native_fn = _load_native_fn("gridbox_statistics_batch")
 
@@ -287,7 +292,10 @@ def gridbox_statistics(
         )
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
-    src_spec = grid_to_conservative_spec(src_parsed)
+    cached_src_spec = (
+        geom_cache.get_conservative_source_spec(src_parsed) if geom_cache is not None else None
+    )
+    src_spec = cached_src_spec if cached_src_spec is not None else grid_to_conservative_spec(src_parsed)
     return _dispatch_horiz_masked_values(
         values,
         src_parsed=src_parsed,

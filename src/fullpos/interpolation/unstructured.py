@@ -62,6 +62,7 @@ from ..metadata import (
     preserve_source_grid_attrs,
     update_target_grid_attrs,
 )
+from ._geom_cache import get_active_prepared_geom, use_prepared_geom
 from ._grid_utils import (
     _extract_da_horiz_dims,
     _grid_horiz_shape,
@@ -266,7 +267,13 @@ def _resolve_source_geometry(
         raise ValueError("source_lats and source_lons must both be provided together")
 
     if source_grid is not None:
-        return _source_entry_from_grid(parse_grid(source_grid))
+        parsed = parse_grid(source_grid)
+        geom_cache = get_active_prepared_geom()
+        if geom_cache is not None:
+            cached = geom_cache.get_unstructured_source_geom(parsed)
+            if cached is not None:
+                return cached
+        return _source_entry_from_grid(parsed)
 
     if source_lats is not None and source_lons is not None:
         lats_arr = np.asarray(source_lats, dtype=np.float64)
@@ -318,6 +325,28 @@ def _resolve_source_geometry(
     )
 
 
+def _target_entry_from_grid(parsed: Any) -> dict[str, object]:
+    lats_rad, lons_rad = _grid_latlon_rad_1d(parsed)
+    shape = _grid_horiz_shape(parsed)
+    disk_mask = None
+    if isinstance(parsed, ProjectedGrid) and parsed.projection in {"space_view", "albers", "laea"}:
+        valid = np.isfinite(lats_rad) & np.isfinite(lons_rad)
+        if not bool(valid.all()):
+            disk_mask = valid.reshape(shape)
+            lats_rad = np.where(valid, lats_rad, 0.0)
+            lons_rad = np.where(valid, lons_rad, 0.0)
+    return {
+        "grid": parsed,
+        "shape": shape,
+        "npoints": int(np.prod(shape)),
+        "lats_rad": lats_rad,
+        "lons_rad": lons_rad,
+        "lats_deg": None,
+        "lons_deg": None,
+        "disk_mask": disk_mask,
+    }
+
+
 def _resolve_target_geometry(
     *,
     target_grid,
@@ -330,25 +359,12 @@ def _resolve_target_geometry(
         raise ValueError("either target_grid or both target_lats and target_lons are required")
     if target_grid is not None:
         parsed = parse_grid(target_grid)
-        lats_rad, lons_rad = _grid_latlon_rad_1d(parsed)
-        shape = _grid_horiz_shape(parsed)
-        disk_mask = None
-        if isinstance(parsed, ProjectedGrid) and parsed.projection in {"space_view", "albers", "laea"}:
-            valid = np.isfinite(lats_rad) & np.isfinite(lons_rad)
-            if not bool(valid.all()):
-                disk_mask = valid.reshape(shape)
-                lats_rad = np.where(valid, lats_rad, 0.0)
-                lons_rad = np.where(valid, lons_rad, 0.0)
-        return {
-            "grid": parsed,
-            "shape": shape,
-            "npoints": int(np.prod(shape)),
-            "lats_rad": lats_rad,
-            "lons_rad": lons_rad,
-            "lats_deg": None,
-            "lons_deg": None,
-            "disk_mask": disk_mask,
-        }
+        geom_cache = get_active_prepared_geom()
+        if geom_cache is not None:
+            cached = geom_cache.get_unstructured_target_geom(parsed)
+            if cached is not None:
+                return cached
+        return _target_entry_from_grid(parsed)
     lats_arr = np.asarray(target_lats, dtype=np.float64)
     lons_arr = np.asarray(target_lons, dtype=np.float64)
     if lats_arr.shape != lons_arr.shape:
@@ -1748,6 +1764,7 @@ def dispatch_unstructured_method(
     keep_attrs: bool = True,
     variables=None,
     skip_non_horizontal: bool = True,
+    _prepared_geom: Any = None,
     **kwargs,
 ):
     """Unified dispatcher for ``horizontal_interpolate``, ``regrid``, and ``regrid_values``."""
@@ -1770,22 +1787,23 @@ def dispatch_unstructured_method(
     if source_mask is not None and "src_mask" not in kwargs and "source_mask" not in kwargs:
         common["src_mask"] = source_mask
 
-    if canonical == "restructure":
-        if nonlinear is not None or (missing_policy is not None and missing_policy != "error"):
-            raise ValueError("nonlinear/missing_policy is not supported for method='restructure'")
-        return restructure_interpolate(values, **common, **kwargs)
-    if missing_policy is not None:
-        common["missing_policy"] = missing_policy
-    if nonlinear is not None:
-        common["nonlinear"] = nonlinear
-    if canonical == "knn":
-        return knn_interpolate(values, **common, **kwargs)
-    if canonical in {"nearest_lsm", "nearest_lsm_lowest_index"}:
-        kwargs.setdefault("weighting", canonical)
-        return knn_interpolate(values, **common, **kwargs)
-    if canonical == "voronoi":
-        return voronoi_interpolate(values, **common, **kwargs)
-    return fe_interpolate(values, **common, **kwargs)
+    with use_prepared_geom(_prepared_geom):
+        if canonical == "restructure":
+            if nonlinear is not None or (missing_policy is not None and missing_policy != "error"):
+                raise ValueError("nonlinear/missing_policy is not supported for method='restructure'")
+            return restructure_interpolate(values, **common, **kwargs)
+        if missing_policy is not None:
+            common["missing_policy"] = missing_policy
+        if nonlinear is not None:
+            common["nonlinear"] = nonlinear
+        if canonical == "knn":
+            return knn_interpolate(values, **common, **kwargs)
+        if canonical in {"nearest_lsm", "nearest_lsm_lowest_index"}:
+            kwargs.setdefault("weighting", canonical)
+            return knn_interpolate(values, **common, **kwargs)
+        if canonical == "voronoi":
+            return voronoi_interpolate(values, **common, **kwargs)
+        return fe_interpolate(values, **common, **kwargs)
 
 
 __all__ = [
