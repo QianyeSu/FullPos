@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib
 import importlib.util
 import os
@@ -561,3 +562,74 @@ def test_wrapped_or_nonmonotonic_regular_grid_falls_back_to_curvilinear(lons_1d:
     assert isinstance(rg_scrip.source_grid, CurvilinearGrid)
     assert isinstance(rg_scrip.target_grid, CurvilinearGrid)
     np.testing.assert_allclose(rg_scrip(x), x)
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(not _has_any_netcdf_engine(), reason="no NetCDF writer engine installed")
+@pytest.mark.parametrize(
+    ("saver", "loader", "filename"),
+    [
+        (save_esmf_weights, load_esmf_weights, "esmf_out.nc"),
+        (save_scrip_weights, load_scrip_weights, "scrip_out.nc"),
+    ],
+)
+def test_netcdf_weight_export_resists_pid_symlink_and_cleans_staging_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    saver,
+    loader,
+    filename: str,
+) -> None:
+    rg = Regridder("O4", "LL45.0", method="bilinear")
+    canary = tmp_path / "canary.txt"
+    canary.write_bytes(b"CANARY_ORIGINAL")
+    dest = tmp_path / filename
+    stale_link = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    try:
+        os.symlink(canary, stale_link)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not supported in this environment")
+
+    saved = saver(rg, dest)
+    assert saved == dest
+    assert canary.read_bytes() == b"CANARY_ORIGINAL"
+    assert dest.exists() and not dest.is_symlink()
+    assert stale_link.is_symlink()
+    assert {p.name for p in tmp_path.iterdir()} == {canary.name, dest.name, stale_link.name}
+
+    x = np.linspace(0.0, 1.0, rg.source_shape[0], dtype=np.float64)
+    loaded = loader(dest)
+    np.testing.assert_allclose(loaded(x), rg(x), rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    fail_dest = tmp_path / f"fail_{filename}"
+
+    def _boom(_src: object, _dst: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr("fullpos.interpolation.weights_io.os.replace", _boom)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        saver(rg, fail_dest)
+    assert not fail_dest.exists()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(f".{fail_dest.name}.")] == []
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(not _has_any_netcdf_engine(), reason="no NetCDF writer engine installed")
+def test_netcdf_weight_export_multithreaded_same_destination(tmp_path: Path) -> None:
+    rg = Regridder("O4", "LL45.0", method="bilinear")
+    dest = tmp_path / "concurrent_esmf.nc"
+
+    def _worker(_idx: int) -> Path:
+        return save_esmf_weights(rg, dest)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_worker, range(12)))
+
+    assert all(p == dest for p in results)
+    assert dest.exists() and not dest.is_symlink()
+    assert [p for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+    x = np.linspace(-1.0, 2.0, rg.source_shape[0], dtype=np.float64)
+    loaded = load_esmf_weights(dest)
+    np.testing.assert_allclose(loaded(x), rg(x), rtol=1e-12, atol=1e-12, equal_nan=True)
+

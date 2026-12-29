@@ -16,6 +16,7 @@ import mmap
 import os
 import struct
 import sys
+import tempfile
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -559,8 +560,9 @@ def write_fpw(
 
     Little-endian only. Computes dual SHA-256 digests (header+JSON metadata and
     64-byte-padded ``row_ptr``/``col_idx``/``weights`` payload), embeds deterministic
-    source/target geometry hashes, writes to a sibling temporary file, and atomically
-    replaces ``path`` via ``os.replace``.
+    source/target geometry hashes, stages output in an exclusive random sibling
+    temporary file (owner-only ``0o600`` permissions), and atomically replaces
+    ``path`` via ``os.replace``.
     """
     if sys.byteorder != "little":
         raise NotImplementedError(".fpw weight persistence requires a little-endian host")
@@ -672,9 +674,16 @@ def write_fpw(
     )
     assert len(header) == FPW_HEADER_SIZE
 
-    tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+    tmp_path: Path | None = None
     try:
-        with open(tmp_path, "wb") as f:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest.parent,
+            prefix=f".{dest.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
             f.write(header)
             f.write(meta_bytes_pre)
             pad1 = row_ptr_offset - (meta_offset + meta_len)
@@ -692,11 +701,11 @@ def write_fpw(
             f.flush()
         os.replace(tmp_path, dest)
     except BaseException:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
     return dest
 
