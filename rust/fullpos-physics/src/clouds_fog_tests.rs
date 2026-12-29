@@ -1966,3 +1966,163 @@ fn cloud_cover_cloud_base_precip_radvis_hardening_and_vertical_ordering() {
     assert!(sf_inf.fog_lwp_kg_m2[0].is_nan());
     assert!(sf_inf.fog_lwp_kg_m2[1].is_nan());
 }
+
+#[test]
+fn test_sea_fog_rejects_negative_layer_dp_before_mutating_state() {
+    let nlev = 3;
+    let ncol = 2;
+    let t = [282.0_f64, 283.0, 281.0, 282.0, 280.0, 281.0];
+    let q = [8e-3_f64, 8e-3, 9e-3, 9e-3, 1.0e-2, 1.0e-2];
+    let p = [
+        95_000.0_f64,
+        95_000.0,
+        98_000.0,
+        98_000.0,
+        100_000.0,
+        100_000.0,
+    ];
+    let geom = [4_900.0_f64, 4_900.0, 1_960.0, 1_960.0, 196.0, 196.0];
+    let ql = [1e-4_f64, 1e-4, 2e-4, 2e-4, 4e-4, 4e-4];
+    let z = [0.0_f64; 6];
+    let cc = [0.5_f64, 0.5, 0.8, 0.8, 1.0, 1.0];
+    let dp_ok = [2_000.0_f64, 2_000.0, 2_500.0, 2_500.0, 1_500.0, 1_500.0];
+    let mut dp_neg = dp_ok;
+    dp_neg[4] = -500.0;
+
+    // Monolithic batch rejects negative LayerDp.
+    assert!(matches!(
+        diagnose_sea_fog_batch_with_constants(
+            &t,
+            &q,
+            &p,
+            &geom,
+            &ql,
+            &z,
+            &z,
+            &z,
+            &cc,
+            nlev,
+            ncol,
+            Some(&dp_neg),
+            None,
+            None,
+            None,
+            VisibilityAlgorithm::ObsFit,
+            None,
+            None,
+            None,
+        ),
+        Err(FullposError::InvalidArgument(_))
+    ));
+
+    // Streaming feed_chunk rejects negative LayerDp before advancing tracker state.
+    let mut acc = StreamingSeaFogAccumulator::<f64>::new(
+        nlev,
+        ncol,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let err = acc.feed_chunk(
+        &t[2..6],
+        &q[2..6],
+        &p[2..6],
+        &geom[2..6],
+        &ql[2..6],
+        &z[2..6],
+        &z[2..6],
+        &z[2..6],
+        &cc[2..6],
+        Some(&dp_neg[2..6]),
+        1,
+        3,
+    );
+    assert!(matches!(err, Err(FullposError::InvalidArgument(_))));
+
+    // Accumulator state was not mutated: re-feeding valid chunks succeeds and matches monolithic.
+    acc.feed_chunk(
+        &t[2..6],
+        &q[2..6],
+        &p[2..6],
+        &geom[2..6],
+        &ql[2..6],
+        &z[2..6],
+        &z[2..6],
+        &z[2..6],
+        &cc[2..6],
+        Some(&dp_ok[2..6]),
+        1,
+        3,
+    )
+    .unwrap();
+    acc.feed_chunk(
+        &t[0..2],
+        &q[0..2],
+        &p[0..2],
+        &geom[0..2],
+        &ql[0..2],
+        &z[0..2],
+        &z[0..2],
+        &z[0..2],
+        &cc[0..2],
+        Some(&dp_ok[0..2]),
+        0,
+        1,
+    )
+    .unwrap();
+    let got = acc.finalize().unwrap();
+    let mono = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &z,
+        &z,
+        &z,
+        &cc,
+        nlev,
+        ncol,
+        Some(&dp_ok),
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(got.fog_lwp_kg_m2, mono.fog_lwp_kg_m2);
+
+    // Zero dp is allowed; NaN dp propagates as NaN rather than erroring.
+    let mut dp_zero_nan = dp_ok;
+    dp_zero_nan[4] = 0.0;
+    dp_zero_nan[5] = f64::NAN;
+    let res_zn = diagnose_sea_fog_batch_with_constants(
+        &t,
+        &q,
+        &p,
+        &geom,
+        &ql,
+        &z,
+        &z,
+        &z,
+        &cc,
+        nlev,
+        ncol,
+        Some(&dp_zero_nan),
+        None,
+        None,
+        None,
+        VisibilityAlgorithm::ObsFit,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(res_zn.fog_lwp_kg_m2[0].is_finite());
+    assert!(res_zn.fog_lwp_kg_m2[1].is_nan());
+}

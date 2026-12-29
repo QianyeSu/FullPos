@@ -98,6 +98,7 @@ enum ColCoordKind {
         hydro: Option<HydrostaticStreamState>,
     },
     HalfPressuresChunked {
+        reversed: bool,
         hydro: Option<HydrostaticStreamState>,
     },
     FullPressures1D {
@@ -120,7 +121,7 @@ impl ColCoordKind {
         match self {
             Self::Hybrid { hydro } => Some(hydro.phis()),
             Self::HalfPressures1D { hydro, .. }
-            | Self::HalfPressuresChunked { hydro }
+            | Self::HalfPressuresChunked { hydro, .. }
             | Self::FullPressures1D { hydro, .. }
             | Self::FullPressuresChunked { hydro, .. } => hydro.as_ref().map(|h| h.phis()),
         }
@@ -223,9 +224,15 @@ fn coords_match(a: &ColCoordKind, b: &ColCoordKind) -> bool {
                 && opt_hydro_match(ah, bh)
         }
         (
-            ColCoordKind::HalfPressuresChunked { hydro: ah },
-            ColCoordKind::HalfPressuresChunked { hydro: bh },
-        ) => opt_hydro_match(ah, bh),
+            ColCoordKind::HalfPressuresChunked {
+                reversed: arev,
+                hydro: ah,
+            },
+            ColCoordKind::HalfPressuresChunked {
+                reversed: brev,
+                hydro: bh,
+            },
+        ) => arev == brev && opt_hydro_match(ah, bh),
         (
             ColCoordKind::FullPressures1D {
                 p_lo: alo,
@@ -385,7 +392,7 @@ impl StreamingColumnIntegralAccumulator {
             ncol,
             nlev,
             mode,
-            ColCoordKind::HalfPressuresChunked { hydro },
+            ColCoordKind::HalfPressuresChunked { reversed, hydro },
             constants,
             p_top,
             p_bottom,
@@ -877,8 +884,16 @@ impl StreamingColumnIntegralAccumulator {
             return Ok(());
         }
 
-        if matches!(self.coord, ColCoordKind::HalfPressuresChunked { .. }) {
-            self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
+        if let ColCoordKind::HalfPressuresChunked { reversed, .. } = self.coord {
+            let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
+            validate_chunked_half_pressures(
+                p_s,
+                p_is_1d,
+                chunk_levels + 1,
+                n_outer,
+                n_inner,
+                reversed,
+            )?;
         }
 
         if self.ncol == 0 {
@@ -908,7 +923,7 @@ impl StreamingColumnIntegralAccumulator {
             ..
         } = self;
 
-        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev, true)?;
+        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev)?;
         let ps_opt = ps_optional.as_deref();
 
         if n_inner == 1 {
@@ -1143,8 +1158,17 @@ impl StreamingColumnIntegralAccumulator {
         let skipna = self.mode.skipna();
 
         match &self.coord {
-            ColCoordKind::HalfPressuresChunked { .. } => {
-                self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
+            ColCoordKind::HalfPressuresChunked { reversed, .. } => {
+                let reversed = *reversed;
+                let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
+                validate_chunked_half_pressures(
+                    p_s,
+                    p_is_1d,
+                    chunk_levels + 1,
+                    n_outer,
+                    n_inner,
+                    reversed,
+                )?;
             }
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::NotImplemented {
@@ -1185,7 +1209,7 @@ impl StreamingColumnIntegralAccumulator {
             ..
         } = self;
 
-        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev, true)?;
+        let cview = ColCoordView::from_coord(coord, p_1d_slice, p_nd_chunk, p_is_1d, nlev)?;
         let ps_opt = ps_optional.as_deref();
 
         let ctx = IvtTileCtx {
@@ -1284,8 +1308,17 @@ impl StreamingColumnIntegralAccumulator {
         let skipna = self.mode.skipna();
 
         match &self.coord {
-            ColCoordKind::HalfPressuresChunked { .. } => {
-                self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
+            ColCoordKind::HalfPressuresChunked { reversed, .. } => {
+                let reversed = *reversed;
+                let p_s = self.check_p_chunk(p_chunk, p_is_1d, chunk_levels + 1, "p_half")?;
+                validate_chunked_half_pressures(
+                    p_s,
+                    p_is_1d,
+                    chunk_levels + 1,
+                    n_outer,
+                    n_inner,
+                    reversed,
+                )?;
             }
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::NotImplemented {
@@ -1301,7 +1334,7 @@ impl StreamingColumnIntegralAccumulator {
             match &mut self.coord {
                 ColCoordKind::Hybrid { hydro } => hydro.validate_chunk_range(k_start, k_stop)?,
                 ColCoordKind::HalfPressures1D { hydro, .. }
-                | ColCoordKind::HalfPressuresChunked { hydro }
+                | ColCoordKind::HalfPressuresChunked { hydro, .. }
                 | ColCoordKind::FullPressures1D { hydro, .. } => {
                     if let Some(ref mut h) = hydro {
                         h.validate_chunk_range(k_start, k_stop)?;
@@ -1314,10 +1347,8 @@ impl StreamingColumnIntegralAccumulator {
         let reversed = match &self.coord {
             ColCoordKind::Hybrid { hydro } => hydro.is_reversed(),
             ColCoordKind::HalfPressures1D { reversed, .. }
+            | ColCoordKind::HalfPressuresChunked { reversed, .. }
             | ColCoordKind::FullPressures1D { reversed, .. } => *reversed,
-            ColCoordKind::HalfPressuresChunked { hydro } => {
-                hydro.as_ref().is_some_and(|h| h.is_reversed())
-            }
             ColCoordKind::FullPressuresChunked { .. } => false,
         };
 
@@ -1326,7 +1357,7 @@ impl StreamingColumnIntegralAccumulator {
                 match &mut self.coord {
                     ColCoordKind::Hybrid { hydro } => hydro.commit_chunk_range(k_start, k_stop)?,
                     ColCoordKind::HalfPressures1D { hydro, .. }
-                    | ColCoordKind::HalfPressuresChunked { hydro }
+                    | ColCoordKind::HalfPressuresChunked { hydro, .. }
                     | ColCoordKind::FullPressures1D { hydro, .. } => {
                         if let Some(ref mut h) = hydro {
                             h.commit_chunk_range(k_start, k_stop)?;
@@ -1430,15 +1461,13 @@ impl StreamingColumnIntegralAccumulator {
                         None
                     },
                 ),
-                ColCoordKind::HalfPressuresChunked { hydro } => {
-                    let rev = hydro.as_ref().is_some_and(|h| h.is_reversed());
+                ColCoordKind::HalfPressuresChunked { reversed, hydro } => {
                     let p_src = ChunkedHalfSource::from_parts(p_1d_slice, p_nd_chunk, p_is_1d)?;
                     (
                         ColCoordView::ChunkedHalf {
                             p_src,
                             nlev,
-                            reversed: rev,
-                            infer_reversed: hydro.is_none(),
+                            reversed: *reversed,
                         },
                         if need_hydro {
                             hydro.as_mut().map(|h| h.update_parts_mut().phi_half)
@@ -1539,7 +1568,7 @@ impl StreamingColumnIntegralAccumulator {
             match &mut self.coord {
                 ColCoordKind::Hybrid { hydro } => hydro.commit_chunk_range(k_start, k_stop)?,
                 ColCoordKind::HalfPressures1D { hydro, .. }
-                | ColCoordKind::HalfPressuresChunked { hydro }
+                | ColCoordKind::HalfPressuresChunked { hydro, .. }
                 | ColCoordKind::FullPressures1D { hydro, .. } => {
                     if let Some(ref mut h) = hydro {
                         h.commit_chunk_range(k_start, k_stop)?;
@@ -1709,7 +1738,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                     state_bytes += h.memory_bytes();
                 }
             }
-            ColCoordKind::HalfPressuresChunked { hydro } => {
+            ColCoordKind::HalfPressuresChunked { hydro, .. } => {
                 if let Some(h) = hydro {
                     state_bytes += h.memory_bytes();
                 }
@@ -1794,7 +1823,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         match &mut self.coord {
             ColCoordKind::Hybrid { hydro } => hydro.reset(),
             ColCoordKind::HalfPressures1D { hydro, .. }
-            | ColCoordKind::HalfPressuresChunked { hydro }
+            | ColCoordKind::HalfPressuresChunked { hydro, .. }
             | ColCoordKind::FullPressures1D { hydro, .. } => {
                 if let Some(h) = hydro {
                     h.reset();
@@ -1967,7 +1996,7 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
         match &mut self.coord {
             ColCoordKind::Hybrid { hydro } => hydro.release_working_buffers(),
             ColCoordKind::HalfPressures1D { hydro, .. }
-            | ColCoordKind::HalfPressuresChunked { hydro }
+            | ColCoordKind::HalfPressuresChunked { hydro, .. }
             | ColCoordKind::FullPressures1D { hydro, .. } => {
                 if let Some(h) = hydro {
                     h.release_working_buffers();
@@ -2574,6 +2603,127 @@ impl<'a> ChunkedHalfSource<'a> {
     }
 }
 
+const VALIDATE_HALF_P_TILE_COLS: usize = 64;
+
+fn validate_chunked_half_pressures(
+    p_s: FloatSlice<'_>,
+    p_is_1d: bool,
+    n_half: usize,
+    n_outer: usize,
+    n_inner: usize,
+    reversed: bool,
+) -> Result<()> {
+    match p_s {
+        FloatSlice::F32(s) => {
+            validate_half_pressures_typed(s, p_is_1d, n_half, n_outer, n_inner, reversed)
+        }
+        FloatSlice::F64(s) => {
+            validate_half_pressures_typed(s, p_is_1d, n_half, n_outer, n_inner, reversed)
+        }
+    }
+}
+
+fn validate_half_pressures_typed<P: FullposFloat>(
+    p_s: &[P],
+    p_is_1d: bool,
+    n_half: usize,
+    n_outer: usize,
+    n_inner: usize,
+    reversed: bool,
+) -> Result<()> {
+    if p_is_1d {
+        let mut prev = f64::NAN;
+        for (k, p) in p_s.iter().enumerate().take(n_half) {
+            let v = p.to_f64();
+            if v.is_finite() {
+                if v < 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "p_half: pressure must be non-negative, got {v} at index {k}"
+                    )));
+                }
+                if prev.is_finite() && ((!reversed && v <= prev) || (reversed && v >= prev)) {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "p_half: half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+                    )));
+                }
+                prev = v;
+            }
+        }
+        return Ok(());
+    }
+
+    let ncol = n_outer.saturating_mul(n_inner);
+    if ncol == 0 {
+        return Ok(());
+    }
+
+    let parallelize = should_parallelize(ncol.saturating_mul(n_half));
+    if n_inner == 1 {
+        let check_col = |j: usize| -> Result<()> {
+            let col = &p_s[j * n_half..(j + 1) * n_half];
+            let mut prev = f64::NAN;
+            for (k, p) in col.iter().enumerate() {
+                let v = p.to_f64();
+                if v.is_finite() {
+                    if v < 0.0 {
+                        return Err(FullposError::InvalidArgument(format!(
+                            "p_half: pressure must be non-negative, got {v} at index {k}"
+                        )));
+                    }
+                    if prev.is_finite() && ((!reversed && v <= prev) || (reversed && v >= prev)) {
+                        return Err(FullposError::InvalidArgument(format!(
+                            "p_half: half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+                        )));
+                    }
+                    prev = v;
+                }
+            }
+            Ok(())
+        };
+        if parallelize {
+            (0..ncol).into_par_iter().try_for_each(check_col)
+        } else {
+            (0..ncol).try_for_each(check_col)
+        }
+    } else {
+        let n_inner_tiles = n_inner.div_ceil(VALIDATE_HALF_P_TILE_COLS);
+        let total_tiles = n_outer.saturating_mul(n_inner_tiles);
+        let check_tile = |tile_id: usize| -> Result<()> {
+            let o = tile_id / n_inner_tiles;
+            let col_start = (tile_id % n_inner_tiles) * VALIDATE_HALF_P_TILE_COLS;
+            let w = (n_inner - col_start).min(VALIDATE_HALF_P_TILE_COLS);
+            let mut prev = [f64::NAN; VALIDATE_HALF_P_TILE_COLS];
+            let base = o * n_half * n_inner + col_start;
+            for k in 0..n_half {
+                let row = &p_s[base + k * n_inner..base + k * n_inner + w];
+                for lj in 0..w {
+                    let v = row[lj].to_f64();
+                    if v.is_finite() {
+                        if v < 0.0 {
+                            return Err(FullposError::InvalidArgument(format!(
+                                "p_half: pressure must be non-negative, got {v} at index {k}"
+                            )));
+                        }
+                        let p = prev[lj];
+                        if p.is_finite() && ((!reversed && v <= p) || (reversed && v >= p)) {
+                            return Err(FullposError::InvalidArgument(format!(
+                                "p_half: half-level pressures must be strictly monotonic (index {k}: {p} -> {v})"
+                            )));
+                        }
+                        prev[lj] = v;
+                    }
+                }
+            }
+            Ok(())
+        };
+        if parallelize {
+            (0..total_tiles).into_par_iter().try_for_each(check_tile)
+        } else {
+            (0..total_tiles).try_for_each(check_tile)
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ColCoordView<'a> {
     Hybrid {
@@ -2597,7 +2747,6 @@ enum ColCoordView<'a> {
         p_src: ChunkedHalfSource<'a>,
         nlev: usize,
         reversed: bool,
-        infer_reversed: bool,
     },
 }
 
@@ -2608,7 +2757,6 @@ impl<'a> ColCoordView<'a> {
         p_nd: Option<FloatSlice<'a>>,
         p_is_1d: bool,
         nlev: usize,
-        infer_reversed: bool,
     ) -> Result<Self> {
         Ok(match coord {
             ColCoordKind::Hybrid { hydro } => Self::Hybrid {
@@ -2644,11 +2792,10 @@ impl<'a> ColCoordView<'a> {
                 reversed: *reversed,
                 is_full: true,
             },
-            ColCoordKind::HalfPressuresChunked { hydro } => Self::ChunkedHalf {
+            ColCoordKind::HalfPressuresChunked { reversed, .. } => Self::ChunkedHalf {
                 p_src: ChunkedHalfSource::from_parts(p_1d, p_nd, p_is_1d)?,
                 nlev,
-                reversed: hydro.as_ref().is_some_and(|h| h.is_reversed()),
-                infer_reversed,
+                reversed: *reversed,
             },
             ColCoordKind::FullPressuresChunked { .. } => {
                 return Err(FullposError::InvalidArgument(
@@ -2754,7 +2901,6 @@ impl<'a> ColCoordView<'a> {
                 p_src,
                 nlev,
                 reversed,
-                infer_reversed,
             } => {
                 let (a, b) = match p_src {
                     ChunkedHalfSource::P1d(p_1d) => (p_1d[lk], p_1d[lk + 1]),
@@ -2770,12 +2916,7 @@ impl<'a> ColCoordView<'a> {
                         p_mid: f64::NAN,
                     };
                 }
-                let rev = if infer_reversed {
-                    reversed || b < a
-                } else {
-                    reversed
-                };
-                let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
                 let w = bounds.weight(lj, lo, hi, 0.0, f64::INFINITY, false, false);
                 let (hydro_valid, lp, al) = if !need_hydro {
                     (false, 0.0, 0.0)
@@ -3018,7 +3159,6 @@ fn eval_tile_level(
             p_src,
             nlev,
             reversed,
-            infer_reversed,
         } => {
             let is_top = if !reversed {
                 k_glob == 0
@@ -3042,12 +3182,7 @@ fn eval_tile_level(
                         all_p_valid = false;
                         all_w_pos = false;
                     } else {
-                        let rev = if infer_reversed {
-                            reversed || b < a
-                        } else {
-                            reversed
-                        };
-                        let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                        let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
                         if need_mid {
                             scratch.p_mid[..tile_cols].fill(0.5 * (lo + hi));
                         }
@@ -3128,12 +3263,7 @@ fn eval_tile_level(
                             all_w_pos = false;
                             continue;
                         }
-                        let rev = if infer_reversed {
-                            reversed || b < a
-                        } else {
-                            reversed
-                        };
-                        let (lo, hi) = if !rev { (a, b) } else { (b, a) };
+                        let (lo, hi) = if !reversed { (a, b) } else { (b, a) };
                         if need_mid {
                             scratch.p_mid[lj] = 0.5 * (lo + hi);
                         }
@@ -5835,5 +5965,241 @@ mod tests {
             1e-12,
             1e-10,
         );
+    }
+
+    #[test]
+    fn test_half_pressure_chunked_rejects_non_monotonic_and_preserves_state() {
+        let tc = ThermodynamicConstants::default();
+        let x = [1.0_f64, 2.0, 3.0];
+        let q = [1e-3_f64, 2e-3, 3e-3];
+        let u = [5.0_f64, 6.0, 7.0];
+        let v = [-2.0_f64, -3.0, -4.0];
+        let t = [230.0_f64, 260.0, 290.0];
+        let ph_inv = [10_000.0_f64, 60_000.0, 40_000.0, 100_000.0];
+        let ph_ok = [10_000.0_f64, 40_000.0, 70_000.0, 100_000.0];
+        let ph_rev = [100_000.0_f64, 70_000.0, 40_000.0, 10_000.0];
+        let ph_neg = [-10.0_f64, 40_000.0, 70_000.0, 100_000.0];
+        let ph_eq = [10_000.0_f64, 40_000.0, 40_000.0, 100_000.0];
+
+        // 1. Generic scalar: 1D & ND inverted / reversed / equal / negative rejected without mutating state
+        for &p_is_1d in &[true, false] {
+            let mut acc = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                StreamingColumnIntegralMode::Generic {
+                    divide_by_g: false,
+                    skipna: false,
+                },
+                1,
+                3,
+                false,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            for bad_ph in [&ph_inv, &ph_rev, &ph_neg, &ph_eq] {
+                let err = acc.update_scalar_chunk(0, 3, &x, Some(bad_ph.as_slice()), p_is_1d, 1, 1);
+                assert!(matches!(err, Err(FullposError::InvalidArgument(_))));
+                assert_eq!(acc.levels_accumulated(), 0);
+            }
+            // Valid chunk still succeeds after rejected updates.
+            acc.update_scalar_chunk(0, 3, &x, Some(&ph_ok), p_is_1d, 1, 1)
+                .unwrap();
+            let StreamingColumnIntegralOutput::Generic(got) = acc.finalize().unwrap() else {
+                panic!("expected Generic");
+            };
+            assert!((got[0] - (1.0 + 2.0 + 3.0) * 30_000.0).abs() < 1e-9);
+        }
+
+        // 2. Reversed=true accepts descending and rejects ascending
+        let mut acc_rev = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: false,
+                skipna: false,
+            },
+            1,
+            3,
+            true,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            acc_rev.update_scalar_chunk(0, 3, &x, Some(&ph_ok), false, 1, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        acc_rev
+            .update_scalar_chunk(0, 3, &x, Some(&ph_rev), false, 1, 1)
+            .unwrap();
+        let StreamingColumnIntegralOutput::Generic(got_rev) = acc_rev.finalize().unwrap() else {
+            panic!("expected Generic");
+        };
+        assert!((got_rev[0] - (1.0 + 2.0 + 3.0) * 30_000.0).abs() < 1e-9);
+
+        // 3. Strided layout (n_outer=1, chunk_levels+1=4, n_inner=2) rejects inverted second column
+        let x_strided = [1.0_f64, 1.0, 2.0, 2.0, 3.0, 3.0];
+        let ph_strided_bad = [
+            10_000.0, 10_000.0, 40_000.0, 60_000.0, 70_000.0, 40_000.0, 100_000.0, 100_000.0,
+        ];
+        let mut acc_strided = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: false,
+                skipna: false,
+            },
+            2,
+            3,
+            false,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            acc_strided.update_scalar_chunk(0, 3, &x_strided, Some(&ph_strided_bad), false, 1, 2),
+            Err(FullposError::InvalidArgument(_))
+        ));
+        assert_eq!(acc_strided.levels_accumulated(), 0);
+
+        // 4. IVT and ColumnEnergy also reject inverted chunked p_half
+        let mut acc_ivt = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::Ivt { skipna: false },
+            1,
+            3,
+            false,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            acc_ivt.update_ivt_chunk(0, 3, &q, &u, &v, Some(&ph_inv), false, 1, 1),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        let mut acc_ce = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+            StreamingColumnIntegralMode::ColumnEnergy {
+                has_q: true,
+                has_ke: false,
+                skipna: false,
+            },
+            1,
+            3,
+            false,
+            None,
+            None,
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        assert!(matches!(
+            acc_ce.update_energy_chunk::<f64, f64, f64>(
+                0,
+                3,
+                &t,
+                Some(&q),
+                None,
+                None,
+                None,
+                Some(&ph_inv),
+                false,
+                1,
+                1,
+            ),
+            Err(FullposError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn test_half_pressure_chunked_merge_checks_reversed_all_modes() {
+        let tc = ThermodynamicConstants::default();
+        let modes = [
+            StreamingColumnIntegralMode::Generic {
+                divide_by_g: true,
+                skipna: false,
+            },
+            StreamingColumnIntegralMode::Tcwv { skipna: false },
+            StreamingColumnIntegralMode::Ivt { skipna: false },
+            StreamingColumnIntegralMode::ColumnEnergy {
+                has_q: true,
+                has_ke: true,
+                skipna: false,
+            },
+        ];
+        for mode in modes {
+            let mut a_fwd = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                mode,
+                2,
+                4,
+                false,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            let b_rev = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                mode,
+                2,
+                4,
+                true,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            assert!(matches!(
+                a_fwd.merge(&b_rev),
+                Err(FullposError::InvalidArgument(_))
+            ));
+
+            let b_fwd = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                mode,
+                2,
+                4,
+                false,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            a_fwd.merge(&b_fwd).unwrap();
+
+            let mut a_rev = StreamingColumnIntegralAccumulator::new_half_pressure_chunked(
+                mode,
+                2,
+                4,
+                true,
+                None,
+                None,
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            a_rev.merge(&b_rev).unwrap();
+        }
     }
 }
