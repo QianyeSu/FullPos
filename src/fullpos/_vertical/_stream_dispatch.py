@@ -326,6 +326,7 @@ def resolve_leading_slab_chunks(
     explicit_chunks: dict[str, int] | None = None,
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    force_stream: bool = False,
 ) -> dict[str, int] | None:
     """Choose budget-bounded leading-dimension chunks without splitting excluded dims."""
     if explicit_chunks is not None:
@@ -439,6 +440,12 @@ def resolve_leading_slab_chunks(
                     target_cols = low_cols if target_cols is None else min(target_cols, low_cols)
 
     if target_cols is None or target_cols >= ncol:
+        if not force_stream:
+            return None
+        for dim_str in leading_dims:
+            size = int(obj.sizes[dim_str])
+            if size > 1:
+                return {dim_str: max(1, size // 2)}
         return None
 
     auto: dict[str, int] = {}
@@ -729,6 +736,7 @@ def resolve_auto_chunks_for_vertical(
     bk0: float = 0.0,
     n_fields: int = 3,
     vertical_streaming_supported: bool = False,
+    force_stream: bool = False,
 ) -> dict[str, int] | None:
     """Choose a memory-bounded leading-dimension chunk plan for vertical operators."""
     eff_dim = hybrid_dim if hybrid_dim is not None else vdim
@@ -742,6 +750,7 @@ def resolve_auto_chunks_for_vertical(
         bk0=bk0,
         vertical_streaming_supported=vertical_streaming_supported,
         explicit_chunks=chunks,
+        force_stream=force_stream,
     )
 
 
