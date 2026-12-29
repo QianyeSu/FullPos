@@ -55,10 +55,14 @@ from .grids import (
     parse_grid,
 )
 from .metadata import (
+    _DERIVED_VAR_ATTRS,
+    _VAR_IDENTITY_GRIB_ATTRS,
     append_history,
     format_regrid_history,
     preserve_source_grid_attrs,
     update_target_grid_attrs,
+    wrap_xarray_dataarray,
+    wrap_xarray_dataset,
 )
 
 if TYPE_CHECKING:
@@ -1798,6 +1802,40 @@ def clip_physical_fields(
     return _clip_one(fields, field_kind, fields)
 
 
+_ACHMT_VAR_ATTRS: dict[str, dict[str, str]] = {
+    "t2m": {
+        "units": "K",
+        "standard_name": "air_temperature",
+        "long_name": "2 metre temperature",
+    },
+    "q2m": {
+        "units": "kg kg-1",
+        "standard_name": "specific_humidity",
+        "long_name": "2 metre specific humidity",
+    },
+    "rh2m": {
+        "units": "1",
+        "standard_name": "relative_humidity",
+        "long_name": "2 metre relative humidity",
+    },
+    "u10m": {
+        "units": "m s-1",
+        "standard_name": "eastward_wind",
+        "long_name": "10 metre U wind component",
+    },
+    "v10m": {
+        "units": "m s-1",
+        "standard_name": "northward_wind",
+        "long_name": "10 metre V wind component",
+    },
+    "wind_speed_10m": {
+        "units": "m s-1",
+        "standard_name": "wind_speed",
+        "long_name": "10 metre wind speed",
+    },
+}
+
+
 def diagnose_surface_achmt(
     t_low,
     q_low,
@@ -1821,6 +1859,7 @@ def diagnose_surface_achmt(
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     moist_constants: MoistThermoConstantsLike = None,
+    keep_attrs: bool = True,
 ):
     """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
     ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
@@ -1941,15 +1980,28 @@ def diagnose_surface_achmt(
         and ref_da is not None
         and _shapes_compatible(tuple(ref_da.shape), out_shape)
     ):
-        xr = import_xarray()
-        ds_attrs = append_history({}, hist_entry) if hist_entry is not None else None
+        effective_hist = hist_entry or "fullpos diagnose_surface_achmt"
         da_map = {
-            name: xr.DataArray(arr, dims=ref_da.dims, coords=ref_da.coords, name=name)
+            name: wrap_xarray_dataarray(
+                arr,
+                template=ref_da,
+                keep_attrs=keep_attrs,
+                attrs=_ACHMT_VAR_ATTRS[name],
+                name=name,
+                history_entry=effective_hist,
+                drop_attrs=_VAR_IDENTITY_GRIB_ATTRS,
+            )
             for name, arr in raw.items()
         }
         if any(isinstance(s, float) and math.isnan(s) for s in out_shape):
             return da_map
-        return xr.Dataset(da_map, attrs=ds_attrs)
+        return wrap_xarray_dataset(
+            da_map,
+            base_attrs=ref_da.attrs,
+            keep_attrs=keep_attrs,
+            history_entry=effective_hist,
+            drop_attrs=_DERIVED_VAR_ATTRS,
+        )
     return raw
 
 

@@ -12,6 +12,7 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "pyproject.toml"
+      - ".github/docker/**"
       - ".github/workflows/build-wheels.yml"
   schedule:
     - cron: "17 3 * * 0"
@@ -109,9 +110,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE="quay.io/pypa/manylinux2014_x86_64@sha256:f81113e126974508e12937930bb5a5bcee46584068c63bad39b0c2f55b9ed302"
+          IMAGE="fullpos-manylinux2014-x86_64:local"
           for attempt in 1 2 3; do
-            if docker pull "$IMAGE"; then
+            if docker build \
+              -f .github/docker/Dockerfile.manylinux2014_x86_64 \
+              -t "$IMAGE" \
+              .github/docker; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -140,19 +144,8 @@ jobs:
             "$IMAGE" \
             bash -euxo pipefail -c '
               trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache 2>/dev/null || true'\'' EXIT
-              RUSTUP_VERSION="1.29.4"
-              RUSTUP_SHA256="dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13"
-              curl --proto "=https" --tlsv1.2 -sSf --retry 5 --retry-delay 2 \
-                -o /tmp/rustup-init \
-                "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
-              echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
-              chmod +x /tmp/rustup-init
-              /tmp/rustup-init -y --profile minimal --no-modify-path
-              rm -f /tmp/rustup-init
-              export PATH="$HOME/.cargo/bin:$PATH"
               rustc --version
               cargo --version
-              /opt/python/cp312-cp312/bin/pip install --only-binary=:all: "maturin>=1.0,<2.0"
               /opt/python/cp312-cp312/bin/maturin --version
               if [ "$FULL_MATRIX" = "true" ]; then
                 TAGS="cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"
@@ -256,9 +249,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          IMAGE="quay.io/pypa/manylinux2014_aarch64@sha256:e4d7d26b1d37a6b0d7a81375578c40f30caeed714f4c4e4ef0d2bce2468dc8db"
+          IMAGE="fullpos-manylinux2014-aarch64:local"
           for attempt in 1 2 3; do
-            if docker pull "$IMAGE"; then
+            if docker build \
+              -f .github/docker/Dockerfile.manylinux2014_aarch64 \
+              -t "$IMAGE" \
+              .github/docker; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -287,19 +283,8 @@ jobs:
             "$IMAGE" \
             bash -euxo pipefail -c '
               trap '\''chown -R "${HOST_UID}:${HOST_GID}" /root/.cargo/registry/index /root/.cargo/registry/cache /root/.cargo/git/db /pip-cache 2>/dev/null || true'\'' EXIT
-              RUSTUP_VERSION="1.29.4"
-              RUSTUP_SHA256="62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125"
-              curl --proto "=https" --tlsv1.2 -sSf --retry 5 --retry-delay 2 \
-                -o /tmp/rustup-init \
-                "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/aarch64-unknown-linux-gnu/rustup-init"
-              echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
-              chmod +x /tmp/rustup-init
-              /tmp/rustup-init -y --profile minimal --no-modify-path
-              rm -f /tmp/rustup-init
-              export PATH="$HOME/.cargo/bin:$PATH"
               rustc --version
               cargo --version
-              /opt/python/cp312-cp312/bin/pip install --only-binary=:all: "maturin>=1.0,<2.0"
               /opt/python/cp312-cp312/bin/maturin --version
               if [ "$FULL_MATRIX" = "true" ]; then
                 TAGS="cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314 cp315-cp315"

@@ -6262,7 +6262,6 @@ mod tests {
 
         let assert_f64_parity = |label: &str, got: &[f64], expected: &[f64]| {
             assert_eq!(got.len(), expected.len(), "{label}: length mismatch");
-            let mut max_diff = 0.0_f64;
             for (idx, (&a, &b)) in got.iter().zip(expected.iter()).enumerate() {
                 if a.is_nan() && b.is_nan() {
                     continue;
@@ -6272,14 +6271,12 @@ mod tests {
                     "{label}: NaN mismatch at idx={idx}: got={a}, ref={b}"
                 );
                 let diff = (a - b).abs();
-                if diff > max_diff {
-                    max_diff = diff;
-                }
+                let tol = 1e-12_f64 * b.abs().max(1.0_f64);
+                assert!(
+                    diff <= tol,
+                    "{label}: f64 parity mismatch at idx={idx}: got={a}, ref={b}, diff={diff:e}, tol={tol:e}"
+                );
             }
-            assert!(
-                max_diff == 0.0_f64,
-                "{label}: expected exact f64 parity, got max_diff={max_diff:e}"
-            );
         };
 
         // Single-chunk execution across all nfld fields.

@@ -20,7 +20,13 @@ from .._resource_budget import (
     resource_budget,
     scoped_threads,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import (
+    import_xarray,
+    is_dataarray,
+    is_dataset,
+    is_xarray,
+    lazy_chunks,
+)
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
 from ._common import (
@@ -762,7 +768,7 @@ def _budget_ctx(max_mem: int | float | str | None = None):
 
 def _is_lazy_da(da: Any) -> bool:
     """Return ``True`` when an xarray object is backed by lazy chunks or deferred storage."""
-    da_chunks = getattr(da, "chunks", None)
+    da_chunks = lazy_chunks(da)
     var_obj = getattr(da, "variable", None)
     return bool(
         da_chunks is not None
@@ -774,7 +780,7 @@ def _has_lazy_vertical_chunks(da: Any, vdim: str) -> bool:
     """Return ``True`` when ``da`` is lazy and split across multiple chunks along ``vdim``."""
     if not _is_lazy_da(da):
         return False
-    da_chunks = getattr(da, "chunks", None)
+    da_chunks = lazy_chunks(da)
     if da_chunks is None:
         return True
     if vdim not in da.dims:
@@ -789,7 +795,7 @@ def _lazy_lead_chunks(
     exclude_dims: tuple[str, ...] = (),
 ) -> dict[str, int] | None:
     """Extract non-vertical Dask chunk sizes when a lazy DataArray is split along leading dims."""
-    da_chunks = getattr(da, "chunks", None)
+    da_chunks = lazy_chunks(da)
     if da_chunks is None:
         return None
     excl = set(exclude_dims)
@@ -1116,7 +1122,7 @@ def _resolve_vertical_streaming_plan(
     name: str = "column_integral",
 ) -> tuple[bool, int | None, dict[str, int] | None, int | None]:
     """Decide whether to stream ``da`` level-by-level via a vertical accumulator."""
-    da_chunks = getattr(da, "chunks", None)
+    da_chunks = lazy_chunks(da)
     is_lazy = _is_lazy_da(da)
 
     if isinstance(chunks, Mapping):

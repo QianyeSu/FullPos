@@ -476,3 +476,69 @@ def test_native_ocean_cgrid_and_regrid_data_array_parity_101(tmp_path: Path) -> 
         out_fp = ds_sub.fp.regrid_zarr(z_fp, target_grid="O4", max_mem="64MiB")
         out_ref = fullpos.regrid_zarr(ds_sub, z_ref, target_grid="O4", max_mem="64MiB")
         xr.testing.assert_allclose(out_fp, out_ref)
+
+
+def test_physics_diagnose_accessor_parity_contracts() -> None:
+    """Every ``diagnose_*`` export in ``fullpos.physics`` must be exposed on both ``.fp`` accessors."""
+    import fullpos.physics as fp_phys
+
+    fullpos.register_xarray_accessor()
+    da = xr.DataArray(np.ones((2, 4), dtype=np.float32), dims=("y", "x"))
+    ds = xr.Dataset({"a": da})
+
+    diag_exports = sorted(
+        name for name in fp_phys._OBJECT_EXPORTS if name.startswith("diagnose_")
+    )
+    assert len(diag_exports) >= 90
+
+    missing_da = [
+        name
+        for name in diag_exports
+        if not callable(getattr(xa.FullposDataArrayAccessor, name, None))
+    ]
+    missing_ds = [
+        name
+        for name in diag_exports
+        if not callable(getattr(xa.FullposDatasetAccessor, name, None))
+    ]
+    assert not missing_da, f"FullposDataArrayAccessor missing physics diagnostics: {missing_da}"
+    assert not missing_ds, f"FullposDatasetAccessor missing physics diagnostics: {missing_ds}"
+
+    for name in diag_exports:
+        da_method = getattr(da.fp, name)
+        ds_method = getattr(ds.fp, name)
+        assert callable(da_method)
+        assert callable(ds_method)
+        assert da_method.__name__ == name
+        assert ds_method.__name__ == name
+        assert da_method.__doc__ and da_method.__doc__.strip()
+        assert ds_method.__doc__ and ds_method.__doc__.strip()
+        inspect.signature(da_method)
+        inspect.signature(ds_method)
+
+    # Importing xarray_accessor must keep heavy physics submodules lazy
+    repo_src = Path(__file__).resolve().parents[1] / "src"
+    code = f"""
+import sys
+sys.path.insert(0, {str(repo_src)!r})
+import fullpos.xarray_accessor  # noqa: F401
+blocked = sorted(
+    {{
+        "fullpos._fullpos_rs",
+        "fullpos._physics.aerosol_deposition",
+        "fullpos._physics.land_surface",
+        "fullpos._physics.supersat",
+        "fullpos._physics.eddy_diffusivity",
+    }}
+    & set(sys.modules)
+)
+assert not blocked, f"Unexpected eager physics imports: {{blocked}}"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
