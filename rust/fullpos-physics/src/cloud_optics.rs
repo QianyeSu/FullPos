@@ -693,6 +693,10 @@ struct AcranebScratch {
     zgl: Vec<f64>,
     zdel0: Vec<f64>,
     suffix: Vec<f64>,
+    order: Vec<usize>,
+    bit: Vec<f64>,
+    eff: Vec<f64>,
+    eff2: Vec<f64>,
 }
 
 impl AcranebScratch {
@@ -709,7 +713,132 @@ impl AcranebScratch {
             zgl: vec![0.0; nlev],
             zdel0: vec![0.0; nlev],
             suffix: vec![0.0; nlev],
+            order: (0..nlev).collect(),
+            bit: vec![0.0; nlev + 1],
+            eff: vec![0.0; nlev],
+            eff2: vec![0.0; nlev],
         }
+    }
+}
+
+#[inline]
+fn fenwick_add(bit: &mut [f64], idx: usize, val: f64) {
+    let mut i = idx + 1;
+    let n = bit.len();
+    while i < n {
+        bit[i] += val;
+        i += i & i.wrapping_neg();
+    }
+}
+
+#[inline]
+fn fenwick_prefix_sum(bit: &[f64], mut i: usize) -> f64 {
+    let mut sum = 0.0;
+    while i > 0 {
+        sum += bit[i];
+        i &= i - 1;
+    }
+    sum
+}
+
+/// Compute `zdel0_eff` (solar direct/above-level) and `zdel0_eff2` (full-column)
+/// under `lrnumx = true` in `O(nlev log nlev)` using two monotonic sweeps over
+/// `sc.order` (pre-sorted ascending by `sc.zneb1`) and a single reusable Fenwick
+/// tree, avoiding subtraction of large cumulative sums.
+fn compute_lrnumx_eff_solar(nlev: usize, zepsneb1: f64, sc: &mut AcranebScratch) {
+    let inv_zepsneb1 = 1.0 / zepsneb1;
+
+    // Ascending sweep: accumulate `zneb1[m] * zdel0[m]` for all `m` with `zneb1[m] < a_k`.
+    sc.bit.fill(0.0);
+    let mut total_lt = 0.0;
+    let mut p = 0;
+    for &k in &sc.order {
+        let a_k = max_nan(sc.zneb1[k], zepsneb1);
+        while p < nlev {
+            let m = sc.order[p];
+            if sc.zneb1[m] < a_k {
+                let w = sc.zneb1[m] * sc.zdel0[m];
+                fenwick_add(&mut sc.bit, m, w);
+                total_lt += w;
+                p += 1;
+            } else {
+                break;
+            }
+        }
+        let rneb1 = 1.0 / a_k;
+        let above_lt = fenwick_prefix_sum(&sc.bit, k);
+        sc.eff[k] = rneb1 * above_lt + sc.zdel0[k];
+        sc.eff2[k] = rneb1 * total_lt;
+    }
+
+    // Descending sweep: accumulate `zdel0[m]` for all `m` with `zneb1[m] >= a_k`.
+    sc.bit.fill(0.0);
+    let mut total_ge = 0.0;
+    let mut p = nlev;
+    for &k in sc.order.iter().rev() {
+        let a_k = max_nan(sc.zneb1[k], zepsneb1);
+        while p > 0 {
+            let m = sc.order[p - 1];
+            if sc.zneb1[m] >= a_k {
+                let w = sc.zdel0[m];
+                fenwick_add(&mut sc.bit, m, w);
+                total_ge += w;
+                p -= 1;
+            } else {
+                break;
+            }
+        }
+        let above_ge = fenwick_prefix_sum(&sc.bit, k);
+        sc.eff[k] += above_ge;
+        let mut eff2 = sc.eff2[k] + total_ge;
+        if sc.zneb1[k] < zepsneb1 {
+            eff2 += (1.0 - sc.zneb1[k] * inv_zepsneb1) * sc.zdel0[k];
+        }
+        sc.eff2[k] = eff2;
+    }
+}
+
+/// Compute `zdel0_eff2` for thermal band `jb == 1` under `lrnumx = true` in `O(nlev)`
+/// using two linear monotonic sweeps over `sc.order` (no Fenwick tree needed since
+/// thermal band only uses full-column `zdel0_eff2`).
+fn compute_lrnumx_eff2_thermal(nlev: usize, zepsneb1: f64, sc: &mut AcranebScratch) {
+    let inv_zepsneb1 = 1.0 / zepsneb1;
+
+    let mut total_lt = 0.0;
+    let mut p = 0;
+    for &k in &sc.order {
+        let a_k = max_nan(sc.zneb1[k], zepsneb1);
+        while p < nlev {
+            let m = sc.order[p];
+            if sc.zneb1[m] < a_k {
+                total_lt += sc.zneb1[m] * sc.zdel0[m];
+                p += 1;
+            } else {
+                break;
+            }
+        }
+        let rneb1 = 1.0 / a_k;
+        sc.eff2[k] = rneb1 * total_lt;
+    }
+
+    let mut total_ge = 0.0;
+    let mut p = nlev;
+    for &k in sc.order.iter().rev() {
+        let a_k = max_nan(sc.zneb1[k], zepsneb1);
+        while p > 0 {
+            let m = sc.order[p - 1];
+            if sc.zneb1[m] >= a_k {
+                total_ge += sc.zdel0[m];
+                p -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut eff2 = sc.eff2[k] + total_ge;
+        if sc.zneb1[k] < zepsneb1 {
+            eff2 += (1.0 - sc.zneb1[k] * inv_zepsneb1) * sc.zdel0[k];
+        }
+        sc.eff2[k] = eff2;
     }
 }
 
@@ -810,6 +939,14 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
         };
     }
 
+    let use_lrnumx_sweep = if cfg.lrnumx && (1.0 / zepsneb1).is_finite() {
+        sc.order
+            .sort_unstable_by(|&a, &b| sc.zneb1[a].total_cmp(&sc.zneb1[b]));
+        sc.zneb1[sc.order[nlev - 1]].is_finite()
+    } else {
+        false
+    };
+
     for (jb, bp) in bands.iter().enumerate() {
         let zmua = bp.zmua;
         let zmud = bp.zmud;
@@ -860,7 +997,15 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
                 dp * (qi * (sc.zeoai[k] + sc.zeodi[k]) + ql * (sc.zeoal[k] + sc.zeodl[k]));
         }
 
-        if !cfg.lrnumx {
+        if cfg.lrnumx {
+            if use_lrnumx_sweep {
+                if jb == 0 {
+                    compute_lrnumx_eff_solar(nlev, zepsneb1, sc);
+                } else {
+                    compute_lrnumx_eff2_thermal(nlev, zepsneb1, sc);
+                }
+            }
+        } else {
             sc.suffix[nlev - 1] = 0.0;
             for k in (0..nlev - 1).rev() {
                 sc.suffix[k] = sc.suffix[k + 1] + sc.zneb1[k + 1] * sc.zdel0[k + 1];
@@ -870,17 +1015,21 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
         let mut prefix_sum = 0.0;
         for k in 0..nlev {
             let (zdel0_eff, zdel0_eff2) = if cfg.lrnumx {
-                let rneb1 = 1.0 / max_nan(sc.zneb1[k], zepsneb1);
-                let mut eff = 0.0;
-                for m in 0..k {
-                    eff += min_nan(1.0, sc.zneb1[m] * rneb1) * sc.zdel0[m];
+                if use_lrnumx_sweep {
+                    (if jb == 0 { sc.eff[k] } else { 0.0 }, sc.eff2[k])
+                } else {
+                    let rneb1 = 1.0 / max_nan(sc.zneb1[k], zepsneb1);
+                    let mut eff = 0.0;
+                    for m in 0..k {
+                        eff += min_nan(1.0, sc.zneb1[m] * rneb1) * sc.zdel0[m];
+                    }
+                    eff += sc.zdel0[k];
+                    let mut eff2 = eff;
+                    for m in (k + 1)..nlev {
+                        eff2 += min_nan(1.0, sc.zneb1[m] * rneb1) * sc.zdel0[m];
+                    }
+                    (eff, eff2)
                 }
-                eff += sc.zdel0[k];
-                let mut eff2 = eff;
-                for m in (k + 1)..nlev {
-                    eff2 += min_nan(1.0, sc.zneb1[m] * rneb1) * sc.zdel0[m];
-                }
-                (eff, eff2)
             } else {
                 let eff = prefix_sum + sc.zdel0[k];
                 let eff2 = eff + sc.suffix[k];
@@ -1909,6 +2058,7 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
 mod tests {
     use super::*;
     use crate::meteofrance_diag::json_util::*;
+    use fullpos_core::min_nan;
 
     const GOLDEN_JSON: &str =
         include_str!("../../../tests/fixtures/golden/openifs_cy50r1_cloud_precip_v1.json");
@@ -2199,5 +2349,409 @@ mod tests {
         assert!(m2_night.eoati[1].is_finite());
         assert_eq!(m2_night.eoasi[1], 0.0);
         assert_eq!(m2_night.eos_i_dir[1], 0.0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn direct_ac_cloud_model_lrnumx_reference(
+        pdelp: &[f64],
+        pneb: &[f64],
+        pqi: &[f64],
+        pql: &[f64],
+        pr: &[f64],
+        paprsf: &[f64],
+        pt: &[f64],
+        pepsneb: f64,
+        nlev: usize,
+        ncol: usize,
+        cfg: &AcranebCloudOpticsConstants,
+    ) -> AcranebCloudOpticsBatch<f64> {
+        let zrrg = resolve_inv_rg(None).unwrap();
+        let zepsneb1 = pepsneb.powf(cfg.rexp_neb);
+        let bands = AcranebBandPrecomp::from_cfg(cfg, zrrg);
+        let mut out = AcranebCloudOpticsBatch::alloc(nlev * ncol);
+        let mut sc = AcranebScratch::new(nlev);
+
+        for j in 0..ncol {
+            for k in 0..nlev {
+                let idx = k * ncol + j;
+                sc.zneb1[k] = pneb[idx].powf(cfg.rexp_neb);
+                let zrho = paprsf[idx] / (pr[idx] * pt[idx]);
+                sc.ziwc1[k] = if pqi[idx] > 0.0 {
+                    (zrho * pqi[idx]).powf(cfg.fcm_n_i)
+                } else {
+                    0.0
+                };
+                sc.zlwc1[k] = if pql[idx] > 0.0 {
+                    (zrho * pql[idx]).powf(cfg.fcm_n_l)
+                } else {
+                    0.0
+                };
+            }
+
+            for (jb, bp) in bands.iter().enumerate() {
+                for k in 0..nlev {
+                    let idx = k * ncol + j;
+                    if pqi[idx] > 0.0 {
+                        let x = sc.ziwc1[k];
+                        let a = eval_pade_fit1(x, &cfg.fcm_p_ai[jb], &cfg.fcm_q_ai[jb]);
+                        let d = eval_pade_fit1(x, &cfg.fcm_p_di[jb], &cfg.fcm_q_di[jb]);
+                        let g = eval_pade_fit1(x, &cfg.fcm_p_gi[jb], &cfg.fcm_q_gi[jb]);
+                        sc.zeoai[k] = fast_exp_f64(a) * zrrg;
+                        sc.zeodi[k] = fast_exp_f64(d) * zrrg;
+                        sc.zgi[k] = 1.0 / (1.0 + fast_exp_f64(-2.0 * g));
+                    } else {
+                        sc.zeoai[k] = bp.zdryeoai;
+                        sc.zeodi[k] = bp.zdryeodi;
+                        sc.zgi[k] = bp.zdrygi;
+                    }
+                    if pql[idx] > 0.0 {
+                        let x = sc.zlwc1[k];
+                        let a = eval_pade_fit1(x, &cfg.fcm_p_al[jb], &cfg.fcm_q_al[jb]);
+                        let d = eval_pade_fit1(x, &cfg.fcm_p_dl[jb], &cfg.fcm_q_dl[jb]);
+                        let g = eval_pade_fit1(x, &cfg.fcm_p_gl[jb], &cfg.fcm_q_gl[jb]);
+                        sc.zeoal[k] = fast_exp_f64(a) * zrrg;
+                        sc.zeodl[k] = fast_exp_f64(d) * zrrg;
+                        sc.zgl[k] = 1.0 / (1.0 + fast_exp_f64(-2.0 * g));
+                    } else {
+                        sc.zeoal[k] = bp.zdryeoal;
+                        sc.zeodl[k] = bp.zdryeodl;
+                        sc.zgl[k] = bp.zdrygl;
+                    }
+                    sc.zdel0[k] = pdelp[idx]
+                        * (pqi[idx] * (sc.zeoai[k] + sc.zeodi[k])
+                            + pql[idx] * (sc.zeoal[k] + sc.zeodl[k]));
+                }
+
+                for k in 0..nlev {
+                    let rneb1 = 1.0 / max_nan(sc.zneb1[k], zepsneb1);
+                    let mut eff = 0.0;
+                    for m in 0..k {
+                        eff += min_nan(1.0, sc.zneb1[m] * rneb1) * sc.zdel0[m];
+                    }
+                    eff += sc.zdel0[k];
+                    let mut eff2 = eff;
+                    for m in (k + 1)..nlev {
+                        eff2 += min_nan(1.0, sc.zneb1[m] * rneb1) * sc.zdel0[m];
+                    }
+
+                    let zarg2 = fast_ln_f64(max_nan(eff2, cfg.eps_tau));
+                    let (zca, zcd) = if jb == 0 {
+                        let zarg = fast_ln_f64(max_nan(eff, cfg.eps_tau));
+                        let mut ca = 1.0 / (1.0 + fast_exp_f64(bp.zmua * zarg - bp.zdela));
+                        ca *= bp.zmua * ca + 1.0 - bp.zmua;
+                        let cd = 1.0 / (1.0 + fast_exp_f64(bp.zmud * zarg2 - bp.zdeld));
+                        (ca, cd)
+                    } else {
+                        let ca = 1.0 / (1.0 + fast_exp_f64(bp.zmua * zarg2 - bp.zdela));
+                        let cd = 1.0 / (1.0 + fast_exp_f64(bp.zmud * zarg2 - bp.zdeld));
+                        (ca, cd)
+                    };
+
+                    let idx = k * ncol + j;
+                    let eoai = zca * sc.zeoai[k];
+                    let eoal = zca * sc.zeoal[k];
+                    let eodi = zcd * sc.zeodi[k];
+                    let eodl = zcd * sc.zeodl[k];
+                    let bsf_i = (4.0 + sc.zgi[k]) / (8.0 + 8.0 * sc.zgi[k]);
+                    let bsf_l = (4.0 + sc.zgl[k]) / (8.0 + 8.0 * sc.zgl[k]);
+
+                    if jb == 0 {
+                        out.eoasi[idx] = eoai;
+                        out.eoasl[idx] = eoal;
+                        out.eodsi[idx] = eodi;
+                        out.eodsl[idx] = eodl;
+                        out.bsfsi[idx] = bsf_i;
+                        out.bsfsl[idx] = bsf_l;
+                        out.usai[idx] = 2.0 * bsf_i - 1.0;
+                        out.usal[idx] = 2.0 * bsf_l - 1.0;
+                    } else {
+                        out.eoati[idx] = eoai;
+                        out.eoatl[idx] = eoal;
+                        out.eodti[idx] = eodi;
+                        out.eodtl[idx] = eodl;
+                        out.bsfti[idx] = bsf_i;
+                        out.bsftl[idx] = bsf_l;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ac_cloud_model_lrnumx_fenwick_matches_direct_reference() {
+        let cfg = AcranebCloudOpticsConstants::default();
+        assert!(cfg.lrnumx);
+        let pepsneb = 1.0e-12;
+        let ncol = 5;
+
+        for &nlev in &[1_usize, 3, 32, 64, 137, 256] {
+            let n = nlev * ncol;
+            let mut pdelp = vec![0.0_f64; n];
+            let mut pneb = vec![0.0_f64; n];
+            let mut pqi = vec![0.0_f64; n];
+            let mut pql = vec![0.0_f64; n];
+            let pr = vec![287.0597_f64; n];
+            let mut paprsf = vec![0.0_f64; n];
+            let mut pt = vec![0.0_f64; n];
+
+            for k in 0..nlev {
+                let frac = (k as f64 + 0.5) / (nlev as f64);
+                let p = 500.0 + frac * 100_000.0;
+                let dp = 100_000.0 / (nlev as f64);
+                let t = 210.0 + frac * 80.0;
+
+                for j in 0..ncol {
+                    let idx = k * ncol + j;
+                    paprsf[idx] = p;
+                    pdelp[idx] = dp * (0.8 + 0.05 * ((k + j) % 5) as f64);
+                    pt[idx] = t;
+
+                    // Deterministic non-monotonic cloud fractions covering:
+                    // col 0: smooth varying profile with clear and overcast layers
+                    // col 1: heavy duplicate ties in zneb1
+                    // col 2: sub-zepsneb1 levels (0.0 and 0.5 * pepsneb) mixed with cloudy levels
+                    // col 3: all-zero cloud fraction (zneb1 < zepsneb1 everywhere)
+                    // col 4: constant cloud fraction + strongly varying optical depths
+                    pneb[idx] = match j {
+                        0 => {
+                            let s = ((k as f64 * 0.73).sin() + 1.0) * 0.5;
+                            if k % 7 == 0 {
+                                0.0
+                            } else {
+                                s
+                            }
+                        }
+                        1 => match k % 4 {
+                            0 => 0.25,
+                            1 => 0.5,
+                            2 => 0.25,
+                            _ => 0.75,
+                        },
+                        2 => match k % 5 {
+                            0 => 0.0,
+                            1 => 0.5 * pepsneb,
+                            2 => pepsneb,
+                            3 => 0.35,
+                            _ => 0.85,
+                        },
+                        3 => 0.0,
+                        _ => 0.6,
+                    };
+
+                    pqi[idx] = if k % 3 == 0 {
+                        0.0
+                    } else {
+                        1.0e-5 * (1.0 + ((k * 7 + j * 3) % 11) as f64)
+                    };
+                    pql[idx] = if k % 2 == 0 {
+                        2.0e-5 * (1.0 + ((k * 5 + j * 2) % 9) as f64)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+
+            let got = diagnose_ac_cloud_model_batch_with_constants(
+                &pdelp,
+                &pneb,
+                &pqi,
+                &pql,
+                &pr,
+                &paprsf,
+                &pt,
+                pepsneb,
+                nlev,
+                ncol,
+                None,
+                Some(&cfg),
+            )
+            .unwrap();
+            let expected = direct_ac_cloud_model_lrnumx_reference(
+                &pdelp, &pneb, &pqi, &pql, &pr, &paprsf, &pt, pepsneb, nlev, ncol, &cfg,
+            );
+
+            let label = format!("nlev={nlev}");
+            assert_slice_close(&got.bsfsi, &expected.bsfsi, &format!("{label} bsfsi"));
+            assert_slice_close(&got.bsfsl, &expected.bsfsl, &format!("{label} bsfsl"));
+            assert_slice_close(&got.bsfti, &expected.bsfti, &format!("{label} bsfti"));
+            assert_slice_close(&got.bsftl, &expected.bsftl, &format!("{label} bsftl"));
+            assert_slice_close(&got.eoasi, &expected.eoasi, &format!("{label} eoasi"));
+            assert_slice_close(&got.eoasl, &expected.eoasl, &format!("{label} eoasl"));
+            assert_slice_close(&got.eoati, &expected.eoati, &format!("{label} eoati"));
+            assert_slice_close(&got.eoatl, &expected.eoatl, &format!("{label} eoatl"));
+            assert_slice_close(&got.eodsi, &expected.eodsi, &format!("{label} eodsi"));
+            assert_slice_close(&got.eodsl, &expected.eodsl, &format!("{label} eodsl"));
+            assert_slice_close(&got.eodti, &expected.eodti, &format!("{label} eodti"));
+            assert_slice_close(&got.eodtl, &expected.eodtl, &format!("{label} eodtl"));
+            assert_slice_close(&got.usai, &expected.usai, &format!("{label} usai"));
+            assert_slice_close(&got.usal, &expected.usal, &format!("{label} usal"));
+            assert_slice_close(&got.usbi, &expected.usbi, &format!("{label} usbi"));
+            assert_slice_close(&got.usbl, &expected.usbl, &format!("{label} usbl"));
+        }
+    }
+
+    #[test]
+    fn ac_cloud_model_lrnumx_extreme_exponent_matches_direct_reference() {
+        let cfg = AcranebCloudOpticsConstants {
+            rexp_neb: 26.0,
+            ..AcranebCloudOpticsConstants::default()
+        };
+        assert!(cfg.validate().is_ok());
+        let pepsneb = 1.0e-12_f64;
+        assert!(!(1.0 / pepsneb.powf(cfg.rexp_neb)).is_finite());
+
+        let nlev = 6;
+        let ncol = 3;
+        let n = nlev * ncol;
+        let pdelp = vec![12_000.0_f64; n];
+        let mut pneb = vec![0.0_f64; n];
+        let mut pqi = vec![0.0_f64; n];
+        let mut pql = vec![0.0_f64; n];
+        let pr = vec![287.0597_f64; n];
+        let paprsf = vec![70_000.0_f64; n];
+        let pt = vec![260.0_f64; n];
+
+        for k in 0..nlev {
+            for j in 0..ncol {
+                let idx = k * ncol + j;
+                // col 0: single clear layer mixed with cloudy layers (direct formula stays finite)
+                // col 1: multiple clear layers mixed with cloudy layers
+                // col 2: cloudy layers with large neb overflowing zneb1 to +inf
+                pneb[idx] = match j {
+                    0 => {
+                        if k == 2 {
+                            0.0
+                        } else {
+                            0.25 + 0.12 * (k as f64)
+                        }
+                    }
+                    1 => {
+                        if k % 2 == 0 {
+                            0.0
+                        } else {
+                            0.4 + 0.1 * (k as f64)
+                        }
+                    }
+                    _ => {
+                        if k == 1 || k == 4 {
+                            1.0e20
+                        } else {
+                            0.5
+                        }
+                    }
+                };
+                pqi[idx] = if k % 2 == 0 { 0.0 } else { 2.5e-5 };
+                pql[idx] = if k % 2 == 0 { 3.5e-5 } else { 0.0 };
+            }
+        }
+
+        let got = diagnose_ac_cloud_model_batch_with_constants(
+            &pdelp,
+            &pneb,
+            &pqi,
+            &pql,
+            &pr,
+            &paprsf,
+            &pt,
+            pepsneb,
+            nlev,
+            ncol,
+            None,
+            Some(&cfg),
+        )
+        .unwrap();
+        let expected = direct_ac_cloud_model_lrnumx_reference(
+            &pdelp, &pneb, &pqi, &pql, &pr, &paprsf, &pt, pepsneb, nlev, ncol, &cfg,
+        );
+
+        let pairs: [(&str, &[f64], &[f64]); 16] = [
+            ("bsfsi", &got.bsfsi, &expected.bsfsi),
+            ("bsfsl", &got.bsfsl, &expected.bsfsl),
+            ("bsfti", &got.bsfti, &expected.bsfti),
+            ("bsftl", &got.bsftl, &expected.bsftl),
+            ("eoasi", &got.eoasi, &expected.eoasi),
+            ("eoasl", &got.eoasl, &expected.eoasl),
+            ("eoati", &got.eoati, &expected.eoati),
+            ("eoatl", &got.eoatl, &expected.eoatl),
+            ("eodsi", &got.eodsi, &expected.eodsi),
+            ("eodsl", &got.eodsl, &expected.eodsl),
+            ("eodti", &got.eodti, &expected.eodti),
+            ("eodtl", &got.eodtl, &expected.eodtl),
+            ("usai", &got.usai, &expected.usai),
+            ("usal", &got.usal, &expected.usal),
+            ("usbi", &got.usbi, &expected.usbi),
+            ("usbl", &got.usbl, &expected.usbl),
+        ];
+
+        for (name, actual, exp) in pairs {
+            assert_eq!(actual.len(), exp.len(), "{name} length mismatch");
+            for k in 0..nlev {
+                let col0_idx = k * ncol;
+                assert!(
+                    actual[col0_idx].is_finite(),
+                    "{name}[k={k}, col=0] must remain finite on mixed clear/cloudy profile"
+                );
+            }
+            for (i, (&a, &e)) in actual.iter().zip(exp.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "{name}[{i}]: actual={a:.16e}, expected={e:.16e}"
+                );
+            }
+        }
+
+        // Also exercise the overflow-only branch at default rexp_neb where 1.0 / zepsneb1 is finite
+        // while sc.zneb1 overflows to +inf.
+        let cfg_default = AcranebCloudOpticsConstants::default();
+        assert!((1.0 / pepsneb.powf(cfg_default.rexp_neb)).is_finite());
+        let pneb_overflow = vec![0.5, 1.0e50, 0.2, 1.0e50, 0.8, 0.0];
+        let got_ovf = diagnose_ac_cloud_model_batch_with_constants(
+            &pdelp[..nlev],
+            &pneb_overflow,
+            &pqi[..nlev],
+            &pql[..nlev],
+            &pr[..nlev],
+            &paprsf[..nlev],
+            &pt[..nlev],
+            pepsneb,
+            nlev,
+            1,
+            None,
+            Some(&cfg_default),
+        )
+        .unwrap();
+        let expected_ovf = direct_ac_cloud_model_lrnumx_reference(
+            &pdelp[..nlev],
+            &pneb_overflow,
+            &pqi[..nlev],
+            &pql[..nlev],
+            &pr[..nlev],
+            &paprsf[..nlev],
+            &pt[..nlev],
+            pepsneb,
+            nlev,
+            1,
+            &cfg_default,
+        );
+        for (name, actual, exp) in [
+            ("eoasi", &got_ovf.eoasi, &expected_ovf.eoasi),
+            ("eoasl", &got_ovf.eoasl, &expected_ovf.eoasl),
+            ("eoati", &got_ovf.eoati, &expected_ovf.eoati),
+            ("eoatl", &got_ovf.eoatl, &expected_ovf.eoatl),
+            ("eodsi", &got_ovf.eodsi, &expected_ovf.eodsi),
+            ("eodsl", &got_ovf.eodsl, &expected_ovf.eodsl),
+            ("eodti", &got_ovf.eodti, &expected_ovf.eodti),
+            ("eodtl", &got_ovf.eodtl, &expected_ovf.eodtl),
+        ] {
+            for (i, (&a, &e)) in actual.iter().zip(exp.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "overflow {name}[{i}]: actual={a:.16e}, expected={e:.16e}"
+                );
+            }
+        }
     }
 }
