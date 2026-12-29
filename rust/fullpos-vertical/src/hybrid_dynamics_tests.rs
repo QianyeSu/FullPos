@@ -1136,3 +1136,109 @@ fn test_hybrid_top_prefix_pure_pressure_parity() {
         }
     }
 }
+
+#[test]
+fn test_streaming_column_tracer_truncated_hybrid_and_pure_pressure_parity() {
+    let thermo = ThermodynamicConstants::default();
+
+    // Case 1: Truncated hybrid grid (bk[nlev] < 1.0)
+    let ak_trunc = vec![100.0, 5_000.0, 12_000.0, 15_000.0, 10_000.0];
+    let bk_trunc = vec![0.0, 0.05, 0.20, 0.45, 0.70];
+    let ps_trunc = vec![101_325.0, 95_000.0, 80_000.0];
+
+    // Case 2: Pure-pressure grid (bk == 0.0 everywhere, ending at 800 hPa)
+    // Includes ps > ak[nlev] (1000 hPa), ak[nlev-1] < ps < ak[nlev] (700 hPa),
+    // and ps < ak[nlev-1] < ak[nlev] (550 hPa, which previously triggered a spurious negative dp error).
+    let ak_pure = vec![10_000.0, 30_000.0, 60_000.0, 80_000.0];
+    let bk_pure = vec![0.0, 0.0, 0.0, 0.0];
+    let ps_pure = vec![100_000.0, 70_000.0, 55_000.0];
+
+    let cases: [(&str, &[f64], &[f64], &[f64], Vec<Vec<(usize, usize)>>); 2] = [
+        (
+            "truncated_hybrid",
+            &ak_trunc,
+            &bk_trunc,
+            &ps_trunc,
+            vec![
+                vec![(0, 4)],
+                vec![(0, 2), (2, 4)],
+                vec![(0, 1), (1, 2), (2, 3), (3, 4)],
+            ],
+        ),
+        (
+            "pure_pressure",
+            &ak_pure,
+            &bk_pure,
+            &ps_pure,
+            vec![
+                vec![(0, 3)],
+                vec![(0, 1), (1, 3)],
+                vec![(0, 1), (1, 2), (2, 3)],
+            ],
+        ),
+    ];
+
+    for (label, ak, bk, ps, chunk_plans) in cases {
+        let ncol = ps.len();
+        let nlev = ak.len() - 1;
+        let q: Vec<f64> = (0..ncol * nlev)
+            .map(|i| 1.0e-3 * (1.0 + (i % 7) as f64 * 0.5))
+            .collect();
+
+        let ref_pwch = gppwc_hybrid_batch_with_constants(ak, bk, ps, &q, &thermo).unwrap();
+        let ref_tco3 = gptco3_hybrid_batch_with_constants(ak, bk, ps, &q, &thermo).unwrap();
+
+        let slice_chunk = |k0: usize, k1: usize| -> Vec<f64> {
+            let mut out = Vec::with_capacity(ncol * (k1 - k0));
+            for j in 0..ncol {
+                out.extend_from_slice(&q[j * nlev + k0..j * nlev + k1]);
+            }
+            out
+        };
+
+        for chunks in chunk_plans {
+            // Verify update_hybrid_chunk + finalize (GPTCO3 parity)
+            let mut acc_tco3 =
+                StreamingColumnTracerAccumulator::new_hybrid(ak, bk, ps, thermo, 8).unwrap();
+            for &(k0, k1) in &chunks {
+                let qc = slice_chunk(k0, k1);
+                acc_tco3.update_hybrid_chunk(k0, k1, &qc).unwrap();
+            }
+            let got_tco3 = acc_tco3.finalize().unwrap();
+            assert_close_slice(
+                &got_tco3,
+                &ref_tco3,
+                1e-14,
+                &format!("{label} tco3 chunks={chunks:?}"),
+            );
+
+            // Verify update_hybrid_chunk_pwch + stitching (GPPWC parity)
+            let mut acc_pwch =
+                StreamingColumnTracerAccumulator::new_hybrid(ak, bk, ps, thermo, 8).unwrap();
+            let mut stitched_cols: Vec<Vec<f64>> =
+                (0..ncol).map(|_| Vec::with_capacity(nlev + 1)).collect();
+            for &(k0, k1) in &chunks {
+                let qc = slice_chunk(k0, k1);
+                let slab = acc_pwch.update_hybrid_chunk_pwch(k0, k1, &qc).unwrap();
+                let slab_nlev = (k1 - k0) + usize::from(k0 == 0);
+                for (j, col) in stitched_cols.iter_mut().enumerate() {
+                    col.extend_from_slice(&slab[j * slab_nlev..(j + 1) * slab_nlev]);
+                }
+            }
+            let got_pwch: Vec<f64> = stitched_cols.into_iter().flatten().collect();
+            assert_close_slice(
+                &got_pwch,
+                &ref_pwch,
+                1e-14,
+                &format!("{label} pwch chunks={chunks:?}"),
+            );
+            let got_pwch_final = acc_pwch.finalize().unwrap();
+            assert_close_slice(
+                &got_pwch_final,
+                &ref_tco3,
+                1e-14,
+                &format!("{label} pwch finalize chunks={chunks:?}"),
+            );
+        }
+    }
+}
