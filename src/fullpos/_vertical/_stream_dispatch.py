@@ -38,6 +38,7 @@ from .._xarray_compat import (
     is_xarray,
     lazy_chunks,
 )
+from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
@@ -51,6 +52,7 @@ from ._lazy_blocks import (
 from ._level_order import hybrid_stream_direction
 from ._shape_utils import (
     dim_sizes_equal as _dim_sizes_equal,
+    is_unknown_size as _is_unknown_size,
     shape_has_unknown as _shape_has_unknown,
     shapes_equal as _shapes_equal,
 )
@@ -334,6 +336,14 @@ def resolve_leading_slab_chunks(
     policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
 ) -> dict[str, int] | None:
     """Choose budget-bounded leading-dimension chunks without splitting excluded dims."""
+    obj_sizes = getattr(obj, "shape", None)
+    if obj_sizes is None:
+        obj_sizes = tuple(obj.sizes.values()) if hasattr(obj, "sizes") else ()
+    if _shape_has_unknown(obj_sizes) or _is_unknown_size(getattr(obj, "size", 0)):
+        raise FullposDimensionError(
+            f"cannot plan leading slabs for Dask input with unknown (nan) chunk sizes "
+            f"{tuple(obj_sizes)!r}; call .compute_chunk_sizes() on the input first"
+        )
     if explicit_chunks is not None:
         return explicit_chunks
     excluded = set(exclude_dims)
@@ -476,6 +486,14 @@ def resolve_interp_streaming_plan(
     allow_vertical_stream: bool = True,
 ) -> VerticalStreamPlan:
     """Decide whether to stream vertically and/or slab horizontally."""
+    obj_sizes = getattr(obj, "shape", None)
+    if obj_sizes is None:
+        obj_sizes = tuple(obj.sizes.values()) if hasattr(obj, "sizes") else ()
+    if _shape_has_unknown(obj_sizes) or _is_unknown_size(getattr(obj, "size", 0)):
+        raise FullposDimensionError(
+            f"{operator_name}: cannot plan streaming execution for Dask input with unknown "
+            f"(nan) chunk sizes {tuple(obj_sizes)!r}; call .compute_chunk_sizes() on the input first"
+        )
     v_chunk_explicit, lead_chunks = parse_chunks_arg(chunks, vdim)
     has_lazy_v, storage_chunk_levels = _detect_lazy_vertical_chunks((obj, *extra_arrays), vdim)
     nlev = max(1, int(obj.sizes[vdim])) if vdim in obj.dims else 1
@@ -783,6 +801,11 @@ def leading_chunk_selections(
         raw_step = chunks[dim]
         if raw_step is None or raw_step == -1:
             continue
+        if _is_unknown_size(obj.sizes[dim]):
+            raise FullposDimensionError(
+                f"cannot slice leading chunks along dimension {dim!r} with unknown (nan) Dask "
+                "chunk size; call .compute_chunk_sizes() on the input first"
+            )
         size = int(obj.sizes[dim])
         step = int(raw_step)
         if step >= size:

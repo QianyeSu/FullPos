@@ -8,6 +8,7 @@ import numpy as np
 from .._resource_budget import scoped_threads
 from .._units import convert_to_si, extract_pint_context, merge_pint_context, wrap_pint_output
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
+from ..errors import FullposDimensionError
 from ..grids import GaussianGrid
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
@@ -188,6 +189,11 @@ def _run_surface_diagnostic_chunks(
     block_fn,
 ) -> tuple[tuple[str, ...], dict[str, np.ndarray], dict[str, np.ndarray | None]]:
     """Execute a surface-output thermodynamic diagnostic over leading-dimension chunks."""
+    if shape_has_unknown(primary.shape):
+        raise FullposDimensionError(
+            f"cannot run surface diagnostic on Dask input with unknown (nan) chunk sizes "
+            f"{tuple(primary.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     surf_dims, surf_shape, surf_coords = _surface_coords_and_dims(primary, vert_dim)
     selections = list(leading_chunk_selections(primary, hybrid_dim=vert_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1
@@ -1977,6 +1983,11 @@ def _run_da_per_col_thermo(
     call_fn,
 ) -> np.ndarray:
     """Execute a per-column xarray thermo kernel across budget-bounded leading slabs."""
+    if shape_has_unknown(primary.shape):
+        raise FullposDimensionError(
+            f"{op_name}: cannot run per-column diagnostic on Dask input with unknown (nan) "
+            f"chunk sizes {tuple(primary.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     n_fields = sum(f is not None for f in fields) + 1
     explicit_map = resolve_leading_chunks_arg(
         chunks,

@@ -41,16 +41,6 @@ def chunk_axis_equal(ax_a: Sequence[Any], ax_b: Sequence[Any]) -> bool:
     )
 
 
-def chunks_equal(
-    chunks_a: Sequence[Sequence[Any]],
-    chunks_b: Sequence[Sequence[Any]],
-) -> bool:
-    """Compare two multi-axis Dask chunk tuples safely when ``nan`` chunks exist."""
-    return len(chunks_a) == len(chunks_b) and all(
-        chunk_axis_equal(ax_a, ax_b) for ax_a, ax_b in zip(chunks_a, chunks_b)
-    )
-
-
 def axis_has_unknown_chunks(ax: Sequence[Any]) -> bool:
     """Return ``True`` if any block size along a chunk axis is unknown (``nan``)."""
     return any(is_unknown_size(c) for c in ax)
@@ -64,7 +54,6 @@ def shape_has_unknown(shape: Sequence[Any]) -> bool:
 __all__ = [
     "axis_has_unknown_chunks",
     "chunk_axis_equal",
-    "chunks_equal",
     "dim_sizes_equal",
     "is_unknown_size",
     "shape_has_unknown",

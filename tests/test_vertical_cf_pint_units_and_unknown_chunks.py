@@ -5,13 +5,14 @@ from __future__ import annotations
 import subprocess
 import sys
 from typing import Any
+import warnings
 
 import numpy as np
 import pytest
 import xarray as xr
 
 import fullpos as fp
-from fullpos._vertical._lazy_blocks import _align_lazy_inputs
+from fullpos._vertical._lazy_blocks import _align_lazy_inputs, has_lazy_input
 from fullpos._xarray_compat import is_dask_array
 from fullpos.errors import FullposDimensionError
 
@@ -839,3 +840,269 @@ def test_align_lazy_inputs_unknown_chunks_errors_and_scalar_support() -> None:
     computed = aligned_aux[0].compute()
     assert computed.shape == (1, 4, 5)
     np.testing.assert_allclose(computed, 1200.0, rtol=0.0, atol=0.0)
+
+
+def test_unknown_chunk_eager_streaming_apis_raise_actionable_dimension_error() -> None:
+    pytest.importorskip("dask.array")
+    st = _make_vertical_state(seed=303)
+    unk = _make_unknown_chunk_state(st)
+    hc = (st["ak"], st["bk"])
+    pattern = r"compute_chunk_sizes\(\)"
+
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.column_integral(unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"])
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.column_integral(
+            unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"], auto_stream=False
+        )
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_tcwv(unk["q"], hybrid_coefficients=hc, surface_pressure=unk["sp"])
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_ivt(
+            unk["q"], unk["u"], unk["v"], hybrid_coefficients=hc, surface_pressure=unk["sp"]
+        )
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_column_energy(
+            unk["t"],
+            specific_humidity=unk["q"],
+            hybrid_coefficients=hc,
+            surface_pressure=unk["sp"],
+        )
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.column_cumsum(unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"])
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_cape_cin(
+            unk["t"], unk["q"], hybrid_coefficients=hc, surface_pressure=unk["sp"]
+        )
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_wet_bulb_potential_temperature(unk["t"], unk["q"], pressure=unk["p3d"])
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_tropopause(unk["t"], pressure=unk["p3d"])
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_tropopause(
+            unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"], auto_stream=False
+        )
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_tropopause(unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"])
+    with pytest.raises(FullposDimensionError, match=pattern):
+        fp.diagnose_msl(
+            unk["sp"],
+            orography_geopotential=unk["z_src"],
+            temperature=unk["t"],
+            hybrid_coefficients=hc,
+        )
+
+
+def test_conservative_remap_pint_dask_values_and_pressure_lazy_parity() -> None:
+    da = pytest.importorskip("dask.array")
+    pint = pytest.importorskip("pint")
+    ureg = pint.UnitRegistry()
+    st = _make_vertical_state(seed=304)
+
+    t_dask = da.from_array(st["t_np"], chunks=(6, 2, 5))
+    ps_dask_hpa = da.from_array(st["ps_np"] / 100.0, chunks=(2, 5))
+    t_pint_dask = ureg.Quantity(t_dask, "K")
+    ps_pint_dask = ureg.Quantity(ps_dask_hpa, "hPa")
+    assert has_lazy_input(t_pint_dask) is True
+
+    ref_raw = fp.vertical_conservative_remap(
+        st["t_np"],
+        hybrid_coefficients=(st["ak"], st["bk"]),
+        target_hybrid_coefficients=(st["tgt_ak"], st["tgt_bk"]),
+        surface_pressure=st["ps_np"],
+        axis=0,
+    )
+    with warnings.catch_warnings(record=True) as caught, _ComputeSpy() as spy:
+        warnings.simplefilter("always")
+        got_raw = fp.vertical_conservative_remap(
+            t_pint_dask,
+            hybrid_coefficients=(st["ak"], st["bk"]),
+            target_hybrid_coefficients=(st["tgt_ak"], st["tgt_bk"]),
+            surface_pressure=ps_pint_dask,
+            axis=0,
+        )
+    assert spy.tasks_executed == 0
+    assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught)
+    assert hasattr(got_raw, "magnitude") and hasattr(got_raw, "units")
+    assert is_dask_array(got_raw.magnitude)
+    assert str(got_raw.units) == "kelvin"
+    np.testing.assert_allclose(
+        got_raw.magnitude.compute(), ref_raw, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+    # DataArray wrapping a Pint-Dask array + Pint-Dask surface pressure
+    t_da_pint_dask = xr.DataArray(t_pint_dask, dims=("hybrid", "latitude", "longitude"))
+    ref_da = fp.vertical_conservative_remap(
+        st["t_si"],
+        hybrid_coefficients=(st["ak"], st["bk"]),
+        target_hybrid_coefficients=(st["tgt_ak"], st["tgt_bk"]),
+        surface_pressure=st["ps_si"],
+    )
+    with warnings.catch_warnings(record=True) as caught_da, _ComputeSpy() as spy_da:
+        warnings.simplefilter("always")
+        got_da = fp.vertical_conservative_remap(
+            t_da_pint_dask,
+            hybrid_coefficients=(st["ak"], st["bk"]),
+            target_hybrid_coefficients=(st["tgt_ak"], st["tgt_bk"]),
+            surface_pressure=ps_pint_dask,
+        )
+    assert spy_da.tasks_executed == 0
+    assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught_da)
+    assert hasattr(got_da.data, "magnitude") and is_dask_array(got_da.data.magnitude)
+    np.testing.assert_allclose(
+        got_da.data.magnitude.compute(), ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+
+def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() -> None:
+    da = pytest.importorskip("dask.array")
+    pint = pytest.importorskip("pint")
+    ureg = pint.UnitRegistry()
+
+    nlev, nlat, nlon = 6, 4, 5
+    ak = np.zeros(nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    hc = (ak, bk)
+    ps_pa = np.full((nlat, nlon), 101325.0, dtype=np.float64)
+    ps_pint_np = ureg.Quantity(ps_pa / 100.0, "hPa")
+    ps_pint_dask = ureg.Quantity(da.from_array(ps_pa / 100.0, chunks=(2, 5)), "hPa")
+    p_top_pa = 50000.0
+    p_bot_pa = 90000.0
+    p_top_pint = ureg.Quantity(500.0, "hPa")
+    p_bot_pint = ureg.Quantity(900.0, "hPa")
+
+    ones_np = np.ones((nlev, nlat, nlon), dtype=np.float64)
+    q_np = np.full((nlev, nlat, nlon), 5e-3, dtype=np.float64)
+    u_np = np.full((nlev, nlat, nlon), 10.0, dtype=np.float64)
+    v_np = np.zeros((nlev, nlat, nlon), dtype=np.float64)
+    t_np = np.linspace(230.0, 290.0, nlev, dtype=np.float64)[:, None, None] * np.ones((1, nlat, nlon))
+    orog_np = np.full((nlat, nlon), 1500.0, dtype=np.float64)
+    orog_pint_kj = ureg.Quantity(orog_np / 1000.0, "kJ / kg")
+
+    dims_h = ("hybrid", "latitude", "longitude")
+    ones_da = xr.DataArray(ones_np, dims=dims_h)
+    q_da = xr.DataArray(q_np, dims=dims_h, attrs={"units": "kg kg-1"})
+    u_da = xr.DataArray(u_np, dims=dims_h, attrs={"units": "m s-1"})
+    v_da = xr.DataArray(v_np, dims=dims_h, attrs={"units": "m s-1"})
+    t_da = xr.DataArray(t_np, dims=dims_h, attrs={"units": "K"})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        # 1. column_integral (full + bounded p_top/p_bottom + streaming + Pint-Dask ps)
+        ci_ref = fp.column_integral(ones_np, hybrid_coefficients=hc, surface_pressure=ps_pa, axis=0)
+        ci_raw_np = fp.column_integral(
+            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, axis=0
+        )
+        ci_raw_dask = fp.column_integral(
+            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pint_dask, axis=0
+        )
+        ci_raw_stream = fp.column_integral(
+            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, axis=0, auto_stream=True
+        )
+        ci_da_np = fp.column_integral(
+            ones_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np
+        )
+        ci_da_dask = fp.column_integral(
+            ones_da, hybrid_coefficients=hc, surface_pressure=ps_pint_dask
+        )
+        for got in (ci_raw_np, ci_raw_dask, ci_raw_stream, ci_da_np.values, ci_da_dask.values):
+            np.testing.assert_allclose(got, ci_ref, rtol=1e-11, atol=1e-12)
+
+        ci_bnd_ref = fp.column_integral(
+            ones_np,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pa,
+            p_top=p_top_pa,
+            p_bottom=p_bot_pa,
+            axis=0,
+        )
+        ci_bnd_raw = fp.column_integral(
+            ones_np,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+            p_top=p_top_pint,
+            p_bottom=p_bot_pint,
+            axis=0,
+        )
+        ci_bnd_da = fp.column_integral(
+            ones_da,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+            p_top=p_top_pint,
+            p_bottom=p_bot_pint,
+        )
+        np.testing.assert_allclose(ci_bnd_raw, ci_bnd_ref, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(ci_bnd_da.values, ci_bnd_ref, rtol=1e-11, atol=1e-12)
+
+        # 2. column_cumsum (raw + streaming + DataArray + Pint p_top)
+        cs_ref = fp.column_cumsum(
+            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pa, p_top=p_top_pa, axis=0
+        )
+        cs_raw = fp.column_cumsum(
+            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, p_top=p_top_pint, axis=0
+        )
+        cs_stream = fp.column_cumsum(
+            ones_np,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+            p_top=p_top_pint,
+            axis=0,
+            auto_stream=True,
+        )
+        cs_da = fp.column_cumsum(
+            ones_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np, p_top=p_top_pint
+        )
+        for got in (cs_raw, cs_stream, cs_da.values):
+            np.testing.assert_allclose(got, cs_ref, rtol=1e-11, atol=1e-12)
+
+        # 3. diagnose_tcwv (raw + DataArray)
+        tcwv_ref = fp.diagnose_tcwv(q_np, hybrid_coefficients=hc, surface_pressure=ps_pa, axis=0)
+        tcwv_raw = fp.diagnose_tcwv(
+            q_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, axis=0
+        )
+        tcwv_da = fp.diagnose_tcwv(q_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np)
+        np.testing.assert_allclose(tcwv_raw, tcwv_ref, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(tcwv_da.values, tcwv_ref, rtol=1e-11, atol=1e-12)
+
+        # 4. diagnose_ivt (raw + DataArray)
+        ivt_ref = fp.diagnose_ivt(
+            q_np, u_np, v_np, hybrid_coefficients=hc, surface_pressure=ps_pa, axis=0
+        )
+        ivt_raw = fp.diagnose_ivt(
+            q_np, u_np, v_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, axis=0
+        )
+        ivt_da = fp.diagnose_ivt(
+            q_da, u_da, v_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np
+        )
+        np.testing.assert_allclose(ivt_raw[2], ivt_ref[2], rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(ivt_da["ivt"].values, ivt_ref[2], rtol=1e-11, atol=1e-12)
+
+        # 5. diagnose_column_energy (raw + DataArray + Pint orography)
+        ce_ref = fp.diagnose_column_energy(
+            t_np,
+            specific_humidity=q_np,
+            orography_geopotential=orog_np,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pa,
+            axis=0,
+        )
+        ce_raw = fp.diagnose_column_energy(
+            t_np,
+            specific_humidity=q_np,
+            orography_geopotential=orog_pint_kj,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+            axis=0,
+        )
+        ce_da = fp.diagnose_column_energy(
+            t_da,
+            specific_humidity=q_da,
+            orography_geopotential=orog_pint_kj,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+        )
+        np.testing.assert_allclose(ce_raw[0], ce_ref[0], rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(ce_da["dse"].values, ce_ref[0], rtol=1e-11, atol=1e-12)
+
+    assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught)

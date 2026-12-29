@@ -22,7 +22,14 @@ from .._resource_budget import (
     scoped_threads,
 )
 from .._units import convert_to_si
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray, lazy_chunks
+from .._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dataarray,
+    is_dataset,
+    is_xarray,
+    lazy_chunks,
+)
 from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
@@ -120,15 +127,19 @@ def _prepare_surface_field(
 ) -> np.ndarray | float | None:
     if val is None:
         return None
+    if name in ("surface_pressure", "p_top", "p_bottom"):
+        val = normalize_surface_pressure_to_pa(
+            val,
+            allow_lnsp=(name == "surface_pressure"),
+            update_attrs=True,
+            name=name,
+        )
+    elif name == "orography_geopotential":
+        val, _ = convert_to_si(val, "geopotential", name=name)
     if is_dataarray(val):
-        if name in ("surface_pressure", "p_top", "p_bottom"):
-            val = normalize_surface_pressure_to_pa(
-                val,
-                allow_lnsp=(name == "surface_pressure"),
-                update_attrs=True,
-            )
         val = val.values
-    if np.ndim(val) == 0:
+    val_ndim = val.ndim if is_dask_array(val) else np.ndim(val)
+    if val_ndim == 0:
         if name == "surface_pressure":
             return np.full((ncol,), float(val), dtype=np.float64)
         return float(val)
@@ -267,31 +278,50 @@ def _normalize_da_surface_field(
 ):
     if val is None:
         return None
+    if name in ("surface_pressure", "p_top", "p_bottom"):
+        val = normalize_surface_pressure_to_pa(
+            val,
+            allow_lnsp=(allow_lnsp and name == "surface_pressure"),
+            update_attrs=True,
+            name=name,
+        )
+    elif name == "orography_geopotential":
+        val, _ = convert_to_si(val, "geopotential", name=name)
     if not is_dataarray(val):
-        if np.ndim(val) == 0:
+        val_ndim = val.ndim if is_dask_array(val) else np.ndim(val)
+        if val_ndim == 0:
             if name == "surface_pressure":
                 other_dims = tuple(d for d in reference.dims if d != vertical_dim)
                 shape = tuple(reference.sizes[d] for d in other_dims)
+                if shape_has_unknown(shape):
+                    raise FullposDimensionError(
+                        "cannot expand scalar surface_pressure against a Dask input with unknown "
+                        "(nan) non-vertical chunk sizes; call .compute_chunk_sizes() first"
+                    )
                 return xr_mod.DataArray(
                     np.full(shape, float(val), dtype=np.float64), dims=other_dims
                 )
             return float(val)
         other_dims = tuple(d for d in reference.dims if d != vertical_dim)
-        arr = np.asarray(val, dtype=np.float64)
         expected_shape = tuple(reference.sizes[d] for d in other_dims)
+        if is_dask_array(val):
+            if not other_dims and val.size == 1:
+                return xr_mod.DataArray(val.reshape(()))
+            if not shapes_equal(tuple(val.shape), expected_shape):
+                raise ValueError(
+                    f"{name} shape {tuple(val.shape)} must match non-vertical shape {expected_shape}"
+                )
+            return xr_mod.DataArray(val, dims=other_dims)
+        arr = np.asarray(val, dtype=np.float64)
         if not other_dims and arr.size == 1:
             return xr_mod.DataArray(arr.reshape(()))
-        if arr.shape != expected_shape:
+        if not shapes_equal(arr.shape, expected_shape):
             raise ValueError(
                 f"{name} shape {arr.shape} must match non-vertical shape {expected_shape}"
             )
         return xr_mod.DataArray(arr, dims=other_dims)
 
-    if name in ("surface_pressure", "p_top", "p_bottom"):
-        val = _normalize_surface_pressure(
-            val, allow_lnsp=(allow_lnsp and name == "surface_pressure"), update_attrs=True
-        )
-    elif allow_lnsp and _is_lnsp_dataarray(val):
+    if allow_lnsp and name not in ("surface_pressure", "p_top", "p_bottom") and _is_lnsp_dataarray(val):
         val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
         val.name = "sp"
 
@@ -757,7 +787,7 @@ def _lazy_lead_chunks(
         ds = str(d)
         if ds == vdim or ds in excl:
             continue
-        if len(da_chunks[idx]) > 1:
+        if len(da_chunks[idx]) > 1 and not is_unknown_size(da_chunks[idx][0]):
             out[ds] = max(1, int(da_chunks[idx][0]))
     return out or None
 
@@ -973,6 +1003,11 @@ def _auto_lead_chunks_for_budget(
         exclude_dims=exclude_dims,
         label=name,
     )
+    if shape_has_unknown(da.shape):
+        raise FullposDimensionError(
+            f"{name}: cannot plan leading slabs for Dask input with unknown (nan) chunk "
+            f"sizes {tuple(da.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     merged: dict[str, int] = dict(eff_explicit) if eff_explicit else {}
     dask_lc = _lazy_lead_chunks(da, vdim=vdim, exclude_dims=exclude_dims)
     if dask_lc:
@@ -1063,6 +1098,11 @@ def _resolve_vertical_streaming_plan(
     name: str = "column_integral",
 ) -> tuple[bool, int | None, dict[str, int] | None, int | None]:
     """Decide whether to stream ``da`` level-by-level via a vertical accumulator."""
+    if shape_has_unknown(da.shape):
+        raise FullposDimensionError(
+            f"{name}: cannot stream Dask input with unknown (nan) chunk sizes "
+            f"{tuple(da.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     da_chunks = lazy_chunks(da)
     is_lazy = _is_lazy_da(da)
 
@@ -1238,6 +1278,11 @@ def _da_block_dims(
     block: xr.DataArray,
     vertical_dim: str,
 ) -> tuple[tuple[int, ...], tuple[int, ...], int, int]:
+    if shape_has_unknown(block.shape):
+        raise FullposDimensionError(
+            f"cannot compute block dimensions for Dask input with unknown (nan) chunk sizes "
+            f"{tuple(block.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     v_pos = block.dims.index(vertical_dim)
     outer_shape = tuple(int(block.sizes[d]) for d in block.dims[:v_pos])
     inner_shape = tuple(int(block.sizes[d]) for d in block.dims[v_pos + 1 :])

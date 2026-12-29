@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from .._resource_budget import active_num_threads, scoped_threads
+from .._units import is_pint_quantity
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..errors import FullposDimensionError
 from ..native import get_native_module, load_native_fn
@@ -51,11 +52,13 @@ def serialize_constants(constants: Any) -> dict[str, float] | None:
 
 
 def has_lazy_input(*objs: Any) -> bool:
-    """Return True if any argument (or nested sequence item) is Dask-backed without importing dask."""
+    """Return True if any argument is Dask-backed (including Pint-wrapped Dask) without importing dask or pint."""
     for obj in objs:
         if obj is None:
             continue
         if is_dask_array(obj) or is_dask_xarray(obj):
+            return True
+        if is_pint_quantity(obj) and is_dask_array(obj.magnitude):
             return True
     return False
 
