@@ -2000,7 +2000,10 @@ def _resolve_labeled_source(
             if isinstance(source_grid, (GaussianGrid, RegularLatLonGrid))
             else parse_grid(source_grid)
         )
-    if "latitude" in obj.coords:
+    lat_dim, lon_dim = dims
+    if lat_dim in obj.coords:
+        lats = obj[lat_dim].values
+    elif "latitude" in obj.coords:
         lats = obj["latitude"].values
     elif isinstance(parsed_grid, RegularLatLonGrid):
         lats = _regular_latlon_axes_ro(parsed_grid)[0]
@@ -2009,9 +2012,11 @@ def _resolve_labeled_source(
     elif parsed_grid is not None:
         lats = grid_latitudes(parsed_grid)
     else:
-        lats = obj["latitude"].values
+        lats = obj[lat_dim].values
 
-    if "longitude" in obj.coords:
+    if lon_dim in obj.coords:
+        lons = obj[lon_dim].values
+    elif "longitude" in obj.coords:
         lons = obj["longitude"].values
     elif isinstance(parsed_grid, RegularLatLonGrid):
         lons = _regular_latlon_axes_ro(parsed_grid)[1]
@@ -2020,7 +2025,7 @@ def _resolve_labeled_source(
     elif parsed_grid is not None:
         lons = grid_longitudes(parsed_grid)
     else:
-        lons = obj["longitude"].values
+        lons = obj[lon_dim].values
     return {
         "dims": dims,
         "pl": None,
@@ -2054,6 +2059,21 @@ def _find_labeled_source_dims(
         )
     if "latitude" in obj.dims and "longitude" in obj.dims:
         return ("latitude", "longitude")
+    if "lat" in obj.dims and "lon" in obj.dims:
+        return ("lat", "lon")
+    from ..metadata import _locate_horiz_coords
+
+    try:
+        pair = _locate_horiz_coords(obj)
+    except ValueError:
+        pair = None
+    if pair is not None:
+        lat_c, lon_c = pair
+        if getattr(lat_c, "ndim", 0) == 1 and getattr(lon_c, "ndim", 0) == 1:
+            lat_d = str(getattr(lat_c, "dims", ("",))[0])
+            lon_d = str(getattr(lon_c, "dims", ("",))[0])
+            if lat_d != lon_d and lat_d in obj.dims and lon_d in obj.dims:
+                return (lat_d, lon_d)
     raise ValueError("xarray horizontal interpolation requires latitude/longitude or packed values")
 
 
