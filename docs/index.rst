@@ -21,6 +21,8 @@ repository root.
    :caption: User Guide
 
    installation
+   quickstart
+   tutorials
    xarray
    spectral
    filtering

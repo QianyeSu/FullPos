@@ -180,7 +180,7 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: "-D warnings"
-          PROPTEST_CASES: ${{ needs.changes.outputs.full_ci == 'true' && '256' || '32' }}
+          PROPTEST_CASES: ${{ needs.changes.outputs.full_ci == 'true' && '256' || '128' }}
           RUST_TEST_ARGS: ${{ needs.changes.outputs.rust_test_args }}
         run: |
           set -euo pipefail

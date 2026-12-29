@@ -437,3 +437,71 @@ def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:
         vals_f64, pl, nsmax, 1.8, filter_kind="gaussian", cutoff=10, gaussian_exponent=1.5
     )
     np.testing.assert_array_equal(sf_after_clear, sf_c)
+
+
+def test_stretched_filter_packed_slice_matches_owned_f32_f64_and_chunked() -> None:
+    grid_name = "O16"
+    nsmax = 15
+    pl = _pl_for(grid_name)
+    sfilt = build_stretched_filter_matrix(
+        nsmax,
+        rstret=2.0,
+        filter_kind="gaussian",
+        cutoff=10,
+        gaussian_exponent=1.8,
+        max_deviation=1.0e-10,
+    )
+    filter_dict = {"nsmax": sfilt.nsmax, "packed_matrix": sfilt.packed_matrix}
+    packed = sfilt.packed_matrix
+
+    for dtype, rtol, atol in ((np.float64, 1.0e-11, 1.0e-12), (np.float32, 1.0e-5, 1.0e-5)):
+        vals = _synthetic_grid_batch(grid_name, 5, dtype=dtype)
+        coeffs = spectral_fit(vals, grid=grid_name, ntrunc=nsmax)
+
+        # Owned StretchedFilterMatrix fused grid reference via cached Rust matrix.
+        owned_grid = _fullpos_rs.stretched_filter_fused(
+            vals, pl, nsmax, 2.0, filter_kind="gaussian", cutoff=10, gaussian_exponent=1.8
+        )
+        # Raw packed_matrix PyO3 grid entry point.
+        packed_grid = _fullpos_rs.apply_stretched_filter_grid(vals, pl, nsmax, packed)
+        assert packed_grid.dtype == dtype
+        np.testing.assert_allclose(packed_grid, owned_grid, rtol=rtol, atol=atol)
+
+        # Chunked Python apply_stretched_filter via StretchedSpectralFilter and plain dict.
+        for chunk_size in (1, 2, None):
+            out_obj = apply_stretched_filter(vals, sfilt, grid=grid_name, chunk_size=chunk_size)
+            out_dict = apply_stretched_filter(
+                vals, filter_dict, grid=grid_name, chunk_size=chunk_size
+            )
+            assert out_obj.dtype == dtype
+            assert out_dict.dtype == dtype
+            np.testing.assert_allclose(out_obj, owned_grid, rtol=rtol, atol=atol)
+            np.testing.assert_allclose(out_dict, owned_grid, rtol=rtol, atol=atol)
+
+        # Spectral-space packed-slice path matches raw PyO3, dict, and chunked calls.
+        raw_spec = _fullpos_rs.apply_stretched_filter_spectral(coeffs, nsmax, packed)
+        assert raw_spec.dtype == dtype
+        unfused_grid = spectral_synthesis(raw_spec, grid=grid_name, ntrunc=nsmax)
+        np.testing.assert_allclose(
+            unfused_grid,
+            owned_grid,
+            rtol=rtol if dtype is np.float64 else 1.0e-4,
+            atol=atol if dtype is np.float64 else 5.0e-4,
+        )
+        for chunk_size in (1, 2, None):
+            spec_obj = apply_stretched_filter(coeffs, sfilt, chunk_size=chunk_size)
+            spec_dict = apply_stretched_filter(coeffs, filter_dict, chunk_size=chunk_size)
+            assert spec_obj.dtype == dtype
+            assert spec_dict.dtype == dtype
+            np.testing.assert_allclose(spec_obj, raw_spec, rtol=rtol, atol=atol)
+            np.testing.assert_allclose(spec_dict, raw_spec, rtol=rtol, atol=atol)
+
+    # Validation error preserved for malformed packed_matrix length.
+    bad_packed = packed[:-1].copy()
+    vals_1 = _synthetic_grid_batch(grid_name, 1, dtype=np.float64)
+    coeffs_1 = spectral_fit(vals_1, grid=grid_name, ntrunc=nsmax)
+    with pytest.raises(ValueError, match="packed filter elements"):
+        _fullpos_rs.apply_stretched_filter_spectral(coeffs_1, nsmax, bad_packed)
+    with pytest.raises(ValueError, match="packed filter elements"):
+        _fullpos_rs.apply_stretched_filter_grid(vals_1, pl, nsmax, bad_packed)
+
