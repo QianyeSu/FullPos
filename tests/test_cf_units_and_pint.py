@@ -562,8 +562,8 @@ def test_pint_xarray_dataarray_roundtrip() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5b. Review regression tests: height case, normalization, Pint invariants,
-#     column-batch cache keys, vertical Pint propagation, sibling gaps, CF exp
+# 5b. Height case sensitivity, unit normalization, Pint invariants,
+#     column-batch cache keys, vertical Pint propagation, and CF exponents
 # ---------------------------------------------------------------------------
 
 
@@ -779,7 +779,7 @@ def test_vertical_diagnostics_pint_propagation_and_wrapping() -> None:
     assert "units" not in rh_pres.attrs
 
 
-def test_sibling_unit_conversion_gaps() -> None:
+def test_eqsam4clim_weather_height_and_column_integral_unit_conversions() -> None:
     pint = pytest.importorskip("pint")
     import fullpos as fp
     import fullpos.physics as fpp
