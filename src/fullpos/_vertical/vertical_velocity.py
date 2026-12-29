@@ -1395,12 +1395,20 @@ class StreamingVerticalVelocityAccumulator:
         """Return pre-flight memory footprint breakdown [bytes] for ``chunk_levels``."""
         return dict(self._native.estimate_memory_bytes(int(chunk_levels)))
 
-    def _to_chunk_3d(self, arr_like, label: str, expected_levels: int | None = None) -> tuple[np.ndarray, int]:
+    def _to_chunk_3d(
+        self,
+        arr_like,
+        label: str,
+        expected_levels: int | None = None,
+        *,
+        dtype: np.dtype | None = None,
+    ) -> tuple[np.ndarray, int]:
+        eff_dtype = self._dtype if dtype is None else dtype
         raw = arr_like.values if is_dataarray(arr_like) else np.asarray(arr_like)
         arr = (
             raw
-            if (raw.dtype == self._dtype and raw.flags.c_contiguous)
-            else np.ascontiguousarray(raw, dtype=self._dtype)
+            if (raw.dtype == eff_dtype and raw.flags.c_contiguous)
+            else np.ascontiguousarray(raw, dtype=eff_dtype)
         )
         if arr.ndim != len(self._shape):
             raise ValueError(
@@ -1430,6 +1438,23 @@ class StreamingVerticalVelocityAccumulator:
         k_stop: int | None = None,
     ) -> np.ndarray:
         """Ingest contiguous vertical chunk ``[k_start, k_stop)`` and emit vertical velocity slice."""
+        target_dtype = self._dtype
+        if target_dtype == np.dtype(np.float32):
+            for maybe_chunk in (
+                div_chunk,
+                u_chunk,
+                v_chunk,
+                u_grad_lnps_chunk,
+                temperature_chunk,
+                specific_humidity_chunk,
+            ):
+                if maybe_chunk is None:
+                    continue
+                raw_chunk = maybe_chunk.values if is_dataarray(maybe_chunk) else np.asarray(maybe_chunk)
+                if np.result_type(target_dtype, raw_chunk.dtype) == np.dtype(np.float64):
+                    target_dtype = np.dtype(np.float64)
+                    break
+
         u_raw: np.ndarray | None = None
         v_raw: np.ndarray | None = None
         if div_chunk is None:
@@ -1442,9 +1467,9 @@ class StreamingVerticalVelocityAccumulator:
             div_nd = _compute_divergence_from_uv(
                 u_raw, v_raw, grid_obj=self._grid, h_axes=self._h_axes, ntrunc=self._ntrunc
             )
-            div_3d, chunk_levels = self._to_chunk_3d(div_nd, "div_chunk")
+            div_3d, chunk_levels = self._to_chunk_3d(div_nd, "div_chunk", dtype=target_dtype)
         else:
-            div_3d, chunk_levels = self._to_chunk_3d(div_chunk, "div_chunk")
+            div_3d, chunk_levels = self._to_chunk_3d(div_chunk, "div_chunk", dtype=target_dtype)
             if (
                 u_grad_lnps_chunk is None
                 and u_chunk is not None
@@ -1460,6 +1485,7 @@ class StreamingVerticalVelocityAccumulator:
                 v_raw = np.asarray(v_chunk.values if is_dataarray(v_chunk) else v_chunk)
 
         fused_kw: dict[str, Any] = {}
+        grad_pair: tuple[np.ndarray, np.ndarray] | None = None
         if (
             u_grad_lnps_chunk is None
             and u_raw is not None
@@ -1468,18 +1494,20 @@ class StreamingVerticalVelocityAccumulator:
             and self._ps_raw is not None
         ):
             assert self._grid is not None and self._h_axes is not None
-            if self._lnps_grad_cached is None:
-                self._lnps_grad_cached = _grad_lnps_columns(
+            if target_dtype == self._dtype and self._lnps_grad_cached is not None:
+                grad_pair = self._lnps_grad_cached
+            else:
+                grad_pair = _grad_lnps_columns(
                     self._ps_raw,
                     grid_obj=self._grid,
                     v_axis=self._axis,
                     h_axes=self._h_axes,
                     shape=self._shape,
-                    work_dtype=self._dtype,
+                    work_dtype=target_dtype,
                 )
-            gx_cols, gy_cols = self._lnps_grad_cached
-            u_3d, _ = self._to_chunk_3d(u_raw, "u_chunk", chunk_levels)
-            v_3d, _ = self._to_chunk_3d(v_raw, "v_chunk", chunk_levels)
+            gx_cols, gy_cols = grad_pair
+            u_3d, _ = self._to_chunk_3d(u_raw, "u_chunk", chunk_levels, dtype=target_dtype)
+            v_3d, _ = self._to_chunk_3d(v_raw, "v_chunk", chunk_levels, dtype=target_dtype)
             fused_kw = {
                 "u_chunk": u_3d,
                 "v_chunk": v_3d,
@@ -1487,9 +1515,30 @@ class StreamingVerticalVelocityAccumulator:
                 "grad_lnps_y": gy_cols,
             }
 
-        ug_3d = None if u_grad_lnps_chunk is None else self._to_chunk_3d(u_grad_lnps_chunk, "u_grad_lnps_chunk", chunk_levels)[0]
-        t_3d = None if temperature_chunk is None else self._to_chunk_3d(temperature_chunk, "temperature_chunk", chunk_levels)[0]
-        q_3d = None if specific_humidity_chunk is None else self._to_chunk_3d(specific_humidity_chunk, "specific_humidity_chunk", chunk_levels)[0]
+        ug_3d = (
+            None
+            if u_grad_lnps_chunk is None
+            else self._to_chunk_3d(
+                u_grad_lnps_chunk, "u_grad_lnps_chunk", chunk_levels, dtype=target_dtype
+            )[0]
+        )
+        t_3d = (
+            None
+            if temperature_chunk is None
+            else self._to_chunk_3d(
+                temperature_chunk, "temperature_chunk", chunk_levels, dtype=target_dtype
+            )[0]
+        )
+        q_3d = (
+            None
+            if specific_humidity_chunk is None
+            else self._to_chunk_3d(
+                specific_humidity_chunk,
+                "specific_humidity_chunk",
+                chunk_levels,
+                dtype=target_dtype,
+            )[0]
+        )
 
         out = self._native.update(
             div_3d,
@@ -1500,6 +1549,11 @@ class StreamingVerticalVelocityAccumulator:
             k_start=k_start,
             k_stop=k_stop,
         )
+        if target_dtype != self._dtype:
+            self._dtype = target_dtype
+            self._lnps_grad_cached = grad_pair
+        elif grad_pair is not None and self._lnps_grad_cached is None:
+            self._lnps_grad_cached = grad_pair
         out_arr = np.asarray(out)
         out_nlev = int(out_arr.shape[1])
         return out_arr.reshape(self._outer_shape + (out_nlev,) + self._inner_shape)

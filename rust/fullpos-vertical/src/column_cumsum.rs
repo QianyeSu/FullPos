@@ -1698,6 +1698,11 @@ impl StreamingColumnCumsumState {
         self
     }
 
+    /// Update whether incoming chunk elements are `f32` (`true`) or `f64` (`false`) for memory estimates.
+    pub fn set_input_is_f32(&mut self, input_is_f32: bool) {
+        self.input_is_f32 = input_is_f32;
+    }
+
     /// Estimate pre-flight memory footprint \[bytes\] for a chunk of `chunk_levels`.
     pub fn estimate_memory_bytes_typed(
         &self,

@@ -250,3 +250,115 @@ def test_column_cumsum_xarray_and_accessor() -> None:
     )
     assert set(cs_ds.data_vars) == {"a", "b"}
     np.testing.assert_allclose(cs_ds["b"].values[:, -1, :, :], 200_000.0 / _RG, rtol=1e-12)
+
+
+def test_streaming_column_cumsum_promotes_f32_accumulator_on_f64_and_mixed_chunks() -> None:
+    if not _HAS_NATIVE:
+        pytest.skip("native extension unavailable")
+
+    nlev = 12
+    ak, bk = _sample_hybrid_grid(nlev)
+    ps = np.full((2, 3), 100_000.0, dtype=np.float64)
+    vals64 = (
+        1.000000123456789
+        + np.arange(2 * nlev * 3, dtype=np.float64).reshape(2, nlev, 3) * 1.23456789e-9
+    )
+    vals32 = vals64.astype(np.float32)
+
+    ref64 = column_cumsum(
+        vals64, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, divide_by_g=False
+    )
+    ref32 = column_cumsum(
+        vals32, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, divide_by_g=False
+    )
+
+    # 1. All-float32 chunks keep float32 output dtype on float32 accumulator
+    acc_f32 = StreamingColumnCumsumAccumulator(
+        vals32.shape,
+        axis=1,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        divide_by_g=False,
+        dtype=np.float32,
+    )
+    f32_parts = [
+        acc_f32.update(vals32[:, ks : ks + 4, :], k_start=ks, k_stop=ks + 4)
+        for ks in range(0, nlev, 4)
+    ]
+    assert all(p.dtype == np.float32 for p in f32_parts)
+    tot_f32 = acc_f32.finalize()
+    assert tot_f32.dtype == np.float32
+    np.testing.assert_allclose(np.concatenate(f32_parts, axis=1), ref32, rtol=1e-6, atol=1e-5)
+
+    # 2. All-float64 chunks on float32 accumulator promote to float64 with full precision
+    acc_prom = StreamingColumnCumsumAccumulator(
+        vals64.shape,
+        axis=1,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        divide_by_g=False,
+        dtype=np.float32,
+    )
+    prom_parts = [
+        acc_prom.update(vals64[:, ks : ks + 4, :], k_start=ks, k_stop=ks + 4)
+        for ks in range(0, nlev, 4)
+    ]
+    assert all(p.dtype == np.float64 for p in prom_parts)
+    tot_prom = acc_prom.finalize()
+    assert tot_prom.dtype == np.float64
+    np.testing.assert_allclose(np.concatenate(prom_parts, axis=1), ref64, rtol=1e-13, atol=1e-12)
+    np.testing.assert_allclose(tot_prom, ref64[:, -1, :], rtol=1e-13, atol=1e-12)
+
+    # Verify reset() reuse after promotion
+    acc_prom.reset()
+    reused = acc_prom.update(vals64)
+    assert reused.dtype == np.float64
+    np.testing.assert_allclose(reused, ref64, rtol=1e-13, atol=1e-12)
+
+    # 3. Mixed float32 then float64 chunks promote on the first float64 chunk and finalize as float64
+    mixed_full = np.concatenate([vals32[:, :4, :].astype(np.float64), vals64[:, 4:, :]], axis=1)
+    ref_mixed = column_cumsum(
+        mixed_full, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, divide_by_g=False
+    )
+    acc_mixed = StreamingColumnCumsumAccumulator(
+        vals64.shape,
+        axis=1,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        divide_by_g=False,
+        dtype=np.float32,
+    )
+    p0 = acc_mixed.update(vals32[:, :4, :], k_start=0, k_stop=4)
+    p1 = acc_mixed.update(vals64[:, 4:8, :], k_start=4, k_stop=8)
+    p2 = acc_mixed.update(vals64[:, 8:, :], k_start=8, k_stop=12)
+    assert p0.dtype == np.float32
+    assert p1.dtype == np.float64
+    assert p2.dtype == np.float64
+    tot_mixed = acc_mixed.finalize()
+    assert tot_mixed.dtype == np.float64
+    np.testing.assert_allclose(p1, ref_mixed[:, 4:8, :], rtol=1e-13, atol=1e-12)
+    np.testing.assert_allclose(p2, ref_mixed[:, 8:, :], rtol=1e-13, atol=1e-12)
+    np.testing.assert_allclose(tot_mixed, ref_mixed[:, -1, :], rtol=1e-13, atol=1e-12)
+
+    # 4. Direct PyO3 native accumulator also promotes on float64 chunks
+    from fullpos._fullpos_rs import StreamingColumnCumsumAccumulator as NativeCumsum
+
+    native_acc = NativeCumsum(
+        2,
+        nlev,
+        3,
+        ak=ak,
+        bk=bk,
+        ps=ps.reshape(-1),
+        divide_by_g=False,
+        dtype="float32",
+        is_3d=True,
+    )
+    n0 = np.asarray(native_acc.update(vals32[:, :4, :], k_start=0, k_stop=4))
+    n1 = np.asarray(native_acc.update(vals64[:, 4:, :], k_start=4, k_stop=12))
+    n_tot = np.asarray(native_acc.finalize())
+    assert n0.dtype == np.float32
+    assert n1.dtype == np.float64
+    assert n_tot.dtype == np.float64
+    np.testing.assert_allclose(n1, ref_mixed[:, 4:, :], rtol=1e-13, atol=1e-12)
+    np.testing.assert_allclose(n_tot, ref_mixed[:, -1, :], rtol=1e-13, atol=1e-12)

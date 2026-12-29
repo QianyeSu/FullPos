@@ -2081,3 +2081,88 @@ def test_streaming_budget_ref_temp_none_merge_memory_and_empty_finalize() -> Non
         nan_mom = all_nan.finalize()
         assert np.all(np.isnan(nan_mom["m_h"]))
         assert np.all(np.isnan(nan_mom["m_h_storage"]))
+
+
+def test_streaming_vertical_interp_promotes_f32_accumulator_on_f64_chunks() -> None:
+    nlev, ny, nx = 20, 2, 3
+    ak, bk = _build_hybrid_levels(nlev)
+    ps = np.linspace(96_000.0, 101_500.0, ny * nx, dtype=np.float64).reshape(ny, nx)
+    orog = np.linspace(100.0, 1200.0, ny * nx, dtype=np.float64).reshape(ny, nx)
+    pf = 0.5 * (
+        ak[:-1, None, None]
+        + bk[:-1, None, None] * ps[None, :, :]
+        + ak[1:, None, None]
+        + bk[1:, None, None] * ps[None, :, :]
+    )
+    sig = np.clip(pf / ps[None, :, :], 1e-3, 1.0)
+    q64 = 1.000000123456789 + 0.01 * sig**2
+    t64 = 220.000000123456 + 65.0 * sig
+    u64 = 10.000000123456 + 15.0 * (1.0 - sig)
+    v64 = -5.000000123456 + 8.0 * sig
+    tgt_p = np.array([92_000.0, 70_000.0, 45_000.0, 20_000.0], dtype=np.float64)
+
+    for mode, f0_64, f1_64 in [
+        ("ppq", q64, None),
+        ("ppt", t64, None),
+        ("ppuv", u64, v64),
+        ("ppgeop", t64, None),
+    ]:
+        acc64 = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode, ak, bk, ps, tgt_p, orog=orog if mode == "ppgeop" else None, input_itemsize=8
+        )
+        acc_prom = fp.StreamingVerticalInterpAccumulator.hybrid(
+            mode, ak, bk, ps, tgt_p, orog=orog if mode == "ppgeop" else None, input_itemsize=4
+        )
+        for ks, ke in _bottom_up_ranges(nlev, 6):
+            c1 = f1_64[ks:ke] if f1_64 is not None else None
+            acc64.update(ks, ke, f0_64[ks:ke], c1)
+            acc_prom.update(ks, ke, f0_64[ks:ke], c1)
+
+        ref = acc64.finalize(consume=True)
+        got = acc_prom.finalize(consume=False)
+        if mode == "ppuv":
+            assert isinstance(got, tuple) and isinstance(ref, tuple)
+            assert got[0].dtype == np.float64 and got[1].dtype == np.float64
+            np.testing.assert_allclose(got[0], ref[0], rtol=1e-14, atol=1e-14)
+            np.testing.assert_allclose(got[1], ref[1], rtol=1e-14, atol=1e-14)
+        else:
+            assert isinstance(got, np.ndarray) and isinstance(ref, np.ndarray)
+            assert got.dtype == np.float64
+            np.testing.assert_allclose(got, ref, rtol=1e-14, atol=1e-14)
+
+        # Verify reset() reuse remains float64 and accurate
+        acc_prom.reset()
+        for ks, ke in _bottom_up_ranges(nlev, 10):
+            c1 = f1_64[ks:ke] if f1_64 is not None else None
+            acc_prom.update(ks, ke, f0_64[ks:ke], c1)
+        got_reused = acc_prom.finalize(consume=True)
+        if mode == "ppuv":
+            assert isinstance(got_reused, tuple) and isinstance(ref, tuple)
+            assert got_reused[0].dtype == np.float64 and got_reused[1].dtype == np.float64
+            np.testing.assert_allclose(got_reused[0], ref[0], rtol=1e-14, atol=1e-14)
+            np.testing.assert_allclose(got_reused[1], ref[1], rtol=1e-14, atol=1e-14)
+        else:
+            assert isinstance(got_reused, np.ndarray) and isinstance(ref, np.ndarray)
+            assert got_reused.dtype == np.float64
+            np.testing.assert_allclose(got_reused, ref, rtol=1e-14, atol=1e-14)
+
+    # Mixed f32 then f64 chunks on input_itemsize=4 accumulator
+    q32 = q64.astype(np.float32)
+    ranges = _bottom_up_ranges(nlev, 7)
+    acc_mixed = fp.StreamingVerticalInterpAccumulator.hybrid(
+        "ppq", ak, bk, ps, tgt_p, input_itemsize=4
+    )
+    acc_ref = fp.StreamingVerticalInterpAccumulator.hybrid(
+        "ppq", ak, bk, ps, tgt_p, input_itemsize=8
+    )
+    for idx, (ks, ke) in enumerate(ranges):
+        chunk = q32[ks:ke] if idx == 0 else q64[ks:ke]
+        acc_mixed.update(ks, ke, chunk)
+        acc_ref.update(ks, ke, chunk)
+
+    out_mixed = acc_mixed.finalize(consume=True)
+    out_ref = acc_ref.finalize(consume=True)
+    assert isinstance(out_mixed, np.ndarray) and isinstance(out_ref, np.ndarray)
+    assert out_mixed.dtype == np.float64
+    np.testing.assert_allclose(out_mixed[:, 0], out_ref[:, 0], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(out_mixed[:, 2:], out_ref[:, 2:], rtol=1e-14, atol=1e-14)

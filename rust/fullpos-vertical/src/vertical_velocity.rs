@@ -1545,6 +1545,11 @@ impl StreamingVerticalVelocityState {
         self
     }
 
+    /// Update input precision (`f32` vs `f64`) used by `StreamingAccumulator::estimate_memory_bytes`.
+    pub fn set_input_is_f32(&mut self, input_is_f32: bool) {
+        self.input_is_f32 = input_is_f32;
+    }
+
     /// Number of vertical levels accumulated so far along the top-down pass.
     pub fn steps_done(&self) -> usize {
         self.cumsum.steps_done()

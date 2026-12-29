@@ -5258,3 +5258,198 @@ fn test_streaming_gap_state_allocation_gated_on_skipna_and_parity() {
     assert!(gf.m_h[0].is_finite());
     assert!(gt.m_h[2].is_finite());
 }
+
+#[test]
+fn streaming_vertical_interp_promotes_f32_accumulator_on_f64_and_mixed_chunks() {
+    let (ak, bk) = build_l20_hybrid();
+    let nlev = ak.len() - 1;
+    let n_outer = 2;
+    let n_inner = 3;
+    let ncol = n_outer * n_inner;
+    let tc = ThermodynamicConstants::default();
+    let (ps, orog, t_base, q_base, u_base, v_base) =
+        synthetic_profiles(n_outer, nlev, n_inner, &ak, &bk);
+
+    // Perturb with sub-f32-ULP offsets so any f32 truncation causes > 1e-9 drift.
+    let q64: Vec<f64> = q_base
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| 1.000_000_123_456_789 + val + (i as f64) * 1.234_567_89e-11)
+        .collect();
+    let t64: Vec<f64> = t_base
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| val + 1.234_567_89e-7 + (i as f64) * 1.0e-10)
+        .collect();
+    let u64: Vec<f64> = u_base
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| val + 1.234_567_89e-7 + (i as f64) * 1.0e-10)
+        .collect();
+    let v64: Vec<f64> = v_base
+        .iter()
+        .enumerate()
+        .map(|(i, &val)| val - 1.234_567_89e-7 + (i as f64) * 1.0e-10)
+        .collect();
+
+    let tgt_p = vec![92_000.0, 70_000.0, 45_000.0, 20_000.0];
+    let nout = tgt_p.len();
+
+    // 1. All-f64 chunks into input_itemsize=4 accumulators must promote to InterpOutBuf::F64
+    //    and match input_itemsize=8 bit-for-bit across all four interpolation modes.
+    for mode in [
+        VerticalStreamInterpMode::Ppq,
+        VerticalStreamInterpMode::Ppt { extrapolate: true },
+        VerticalStreamInterpMode::Ppuv,
+        VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+    ] {
+        let orog_opt =
+            matches!(mode, VerticalStreamInterpMode::Ppgeop { .. }).then_some(orog.as_slice());
+        let mut acc64 = StreamingVerticalInterpAccumulator::new_hybrid(
+            mode, &ak, &bk, &ps, orog_opt, &tgt_p, true, nout, tc, 8,
+        )
+        .unwrap();
+        let mut acc_prom = StreamingVerticalInterpAccumulator::new_hybrid(
+            mode, &ak, &bk, &ps, orog_opt, &tgt_p, true, nout, tc, 4,
+        )
+        .unwrap();
+
+        let (f0_full, f1_full) = match mode {
+            VerticalStreamInterpMode::Ppq => (&q64, None),
+            VerticalStreamInterpMode::Ppt { .. } | VerticalStreamInterpMode::Ppgeop { .. } => {
+                (&t64, None)
+            }
+            VerticalStreamInterpMode::Ppuv => (&u64, Some(&v64)),
+        };
+
+        for (ks, ke) in chunk_ranges_bottom_up(nlev, 6) {
+            let c0 = slice_chunk(f0_full, n_outer, nlev, n_inner, ks, ke);
+            let c1 = f1_full.map(|f| slice_chunk(f, n_outer, nlev, n_inner, ks, ke));
+            acc64
+                .update_chunk::<f64>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
+                .unwrap();
+            acc_prom
+                .update_chunk::<f64>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
+                .unwrap();
+        }
+
+        let est64 = acc64.estimate_memory_bytes(6).unwrap();
+        let est_prom = acc_prom.estimate_memory_bytes(6).unwrap();
+        assert_eq!(est_prom.state_bytes, est64.state_bytes);
+        assert_eq!(est_prom.per_level_input_bytes, est64.per_level_input_bytes);
+
+        let (ref0, ref1) = acc64.finalize().unwrap();
+        let (out0_buf, out1_buf) = acc_prom.finalize_typed_with_consume(false).unwrap();
+        let out0 = match out0_buf {
+            InterpOutBuf::F64(v) => v,
+            InterpOutBuf::F32(_) => panic!("expected InterpOutBuf::F64 after f64 chunk promotion"),
+        };
+        assert_close_slice(&out0, &ref0, 1e-14, 1e-14, "promoted f64 out0");
+        if let Some(ref1_v) = ref1 {
+            let out1 = match out1_buf.expect("expected out1 for Ppuv") {
+                InterpOutBuf::F64(v) => v,
+                InterpOutBuf::F32(_) => {
+                    panic!("expected InterpOutBuf::F64 for out1 after f64 chunk promotion")
+                }
+            };
+            assert_close_slice(&out1, &ref1_v, 1e-14, 1e-14, "promoted f64 out1");
+        } else {
+            assert!(out1_buf.is_none());
+        }
+
+        // Verify reset() preserves valid F64 buffers for reuse even after consume=true.
+        let _ = acc_prom.finalize_typed_with_consume(true).unwrap();
+        acc_prom.reset();
+        for (ks, ke) in chunk_ranges_bottom_up(nlev, 10) {
+            let c0 = slice_chunk(f0_full, n_outer, nlev, n_inner, ks, ke);
+            let c1 = f1_full.map(|f| slice_chunk(f, n_outer, nlev, n_inner, ks, ke));
+            acc_prom
+                .update_chunk::<f64>(ks, ke, &c0, c1.as_deref(), n_outer, n_inner)
+                .unwrap();
+        }
+        let (reused0_buf, _) = acc_prom.finalize_typed_with_consume(false).unwrap();
+        let reused0 = match reused0_buf {
+            InterpOutBuf::F64(v) => v,
+            InterpOutBuf::F32(_) => panic!("expected InterpOutBuf::F64 after reset and reuse"),
+        };
+        assert_close_slice(&reused0, &ref0, 1e-14, 1e-14, "promoted f64 after reset");
+    }
+
+    // 2. Mixed precision stream: lower chunk f32, upper chunks f64.
+    //    Earlier f32 outputs must be preserved as f64 and upper f64 outputs must keep full precision.
+    let q32: Vec<f32> = q64.iter().map(|&x| x as f32).collect();
+    let ranges = chunk_ranges_bottom_up(nlev, 7);
+    assert!(ranges.len() >= 2);
+    let mut mixed_acc = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppq,
+        &ak,
+        &bk,
+        &ps,
+        None,
+        &tgt_p,
+        true,
+        nout,
+        tc,
+        4,
+    )
+    .unwrap();
+    let mut ref_mixed = StreamingVerticalInterpAccumulator::new_hybrid(
+        VerticalStreamInterpMode::Ppq,
+        &ak,
+        &bk,
+        &ps,
+        None,
+        &tgt_p,
+        true,
+        nout,
+        tc,
+        8,
+    )
+    .unwrap();
+
+    for (idx, &(ks, ke)) in ranges.iter().enumerate() {
+        if idx == 0 {
+            let c32 = slice_chunk(&q32, n_outer, nlev, n_inner, ks, ke);
+            mixed_acc
+                .update_chunk::<f32>(ks, ke, &c32, None, n_outer, n_inner)
+                .unwrap();
+            ref_mixed
+                .update_chunk::<f32>(ks, ke, &c32, None, n_outer, n_inner)
+                .unwrap();
+        } else {
+            let c64 = slice_chunk(&q64, n_outer, nlev, n_inner, ks, ke);
+            mixed_acc
+                .update_chunk::<f64>(ks, ke, &c64, None, n_outer, n_inner)
+                .unwrap();
+            ref_mixed
+                .update_chunk::<f64>(ks, ke, &c64, None, n_outer, n_inner)
+                .unwrap();
+        }
+    }
+
+    let (mixed_buf, _) = mixed_acc.finalize_typed_with_consume(false).unwrap();
+    let mixed_out = match mixed_buf {
+        InterpOutBuf::F64(v) => v,
+        InterpOutBuf::F32(_) => panic!("expected InterpOutBuf::F64 after mixed f32/f64 chunks"),
+    };
+    let (ref_out, _) = ref_mixed.finalize().unwrap();
+    // Lowest target (920 hPa) was evaluated while buffer was f32, so allow f32 ULP there;
+    // upper targets (450 hPa, 200 hPa) were evaluated after promotion and must match to f64 precision.
+    assert_eq!(mixed_out.len(), ncol * nout);
+    for j in 0..ncol {
+        let low_idx = j * nout;
+        assert!(
+            (mixed_out[low_idx] - ref_out[low_idx]).abs() <= 1e-6,
+            "lower target mismatch at col {j}"
+        );
+        for ti in 2..nout {
+            let hi_idx = j * nout + ti;
+            assert!(
+                (mixed_out[hi_idx] - ref_out[hi_idx]).abs() <= 1e-14,
+                "upper target lost f64 precision at col {j}, ti {ti}: got={} ref={}",
+                mixed_out[hi_idx],
+                ref_out[hi_idx]
+            );
+        }
+    }
+}

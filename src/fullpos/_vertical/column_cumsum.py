@@ -903,10 +903,18 @@ class StreamingColumnCumsumAccumulator:
     ) -> np.ndarray:
         """Ingest contiguous vertical chunk ``[k_start, k_stop)`` and emit cumulative slice."""
         raw = chunk.values if is_dataarray(chunk) else np.asarray(chunk)
+        target_dtype = (
+            np.dtype(np.float64)
+            if (
+                self._dtype == np.dtype(np.float32)
+                and np.result_type(self._dtype, raw.dtype) == np.dtype(np.float64)
+            )
+            else self._dtype
+        )
         arr = (
             raw
-            if (raw.dtype == self._dtype and raw.flags.c_contiguous)
-            else np.ascontiguousarray(raw, dtype=self._dtype)
+            if (raw.dtype == target_dtype and raw.flags.c_contiguous)
+            else np.ascontiguousarray(raw, dtype=target_dtype)
         )
         if arr.ndim != len(self._shape):
             raise ValueError(
@@ -919,6 +927,7 @@ class StreamingColumnCumsumAccumulator:
             )
         view_3d = arr.reshape((self._n_outer, chunk_levels, self._n_inner))
         out = self._native.update(view_3d, k_start=k_start, k_stop=k_stop)
+        self._dtype = target_dtype
         out_arr = np.asarray(out)
         out_nlev = int(out_arr.shape[1])
         return out_arr.reshape(self._outer_shape + (out_nlev,) + self._inner_shape)
