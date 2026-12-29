@@ -25,6 +25,8 @@ _EXPECTED_ECOSYSTEM_PACKAGES = (
     "scipy",
     "netCDF4",
     "h5netcdf",
+    "pint",
+    "pint-xarray",
 )
 
 
@@ -62,7 +64,7 @@ def test_backend_info_handles_missing_optional_packages(
     monkeypatch.setattr(fullpos_diagnostics, "_package_version", _fake_version)
     info = backend_info()
     assert info["packages"]["xarray"] == "2025.1.0"
-    for pkg in ("dask", "zarr", "gribx", "scipy", "netCDF4", "h5netcdf"):
+    for pkg in ("dask", "zarr", "gribx", "scipy", "netCDF4", "h5netcdf", "pint", "pint-xarray"):
         assert info["packages"][pkg] is None
 
 
@@ -73,7 +75,7 @@ def test_backend_info_does_not_import_optional_packages(tmp_path: Path) -> None:
             "from fullpos import backend_info",
             "info = backend_info()",
             "assert 'fullpos' in info and 'packages' in info",
-            "for pkg in ('xarray', 'dask', 'zarr', 'gribx', 'scipy', 'netCDF4', 'h5netcdf'):",
+            "for pkg in ('xarray', 'dask', 'zarr', 'gribx', 'scipy', 'netCDF4', 'h5netcdf', 'pint', 'pint_xarray'):",
             "    assert pkg not in sys.modules, f'{pkg} was eagerly imported'",
         ]
     )
@@ -215,7 +217,18 @@ def test_pyproject_declares_cli_script_and_optional_extras() -> None:
     assert "zarr>=3" in extras["zarr"]
     assert "dask[array]" in extras["dask"]
     assert "scipy" in extras["scipy"]
-    for dep in ("netCDF4", "h5netcdf", "gribx>=0.5.0", "zarr>=3", "dask[array]", "scipy"):
+    assert "pint" in extras["units"]
+    assert "pint-xarray" in extras["units"]
+    for dep in (
+        "netCDF4",
+        "h5netcdf",
+        "gribx>=0.5.0",
+        "zarr>=3",
+        "dask[array]",
+        "scipy",
+        "pint",
+        "pint-xarray",
+    ):
         assert dep in extras["all"]
 
 

@@ -22,10 +22,19 @@ from .._resource_budget import (
     scoped_threads,
 )
 from .._units import convert_to_si
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray, lazy_chunks
+from .._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dataarray,
+    is_dataset,
+    is_xarray,
+    lazy_chunks,
+)
+from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
+from ._shape_utils import dim_sizes_equal, is_unknown_size, shape_has_unknown, shapes_equal
 from ._common import (
     normalize_pressure_input,
     normalize_surface_pressure_to_pa,
@@ -118,15 +127,19 @@ def _prepare_surface_field(
 ) -> np.ndarray | float | None:
     if val is None:
         return None
+    if name in ("surface_pressure", "p_top", "p_bottom"):
+        val = normalize_surface_pressure_to_pa(
+            val,
+            allow_lnsp=(name == "surface_pressure"),
+            update_attrs=True,
+            name=name,
+        )
+    elif name == "orography_geopotential":
+        val, _ = convert_to_si(val, "geopotential", name=name)
     if is_dataarray(val):
-        if name in ("surface_pressure", "p_top", "p_bottom"):
-            val = normalize_surface_pressure_to_pa(
-                val,
-                allow_lnsp=(name == "surface_pressure"),
-                update_attrs=True,
-            )
         val = val.values
-    if np.ndim(val) == 0:
+    val_ndim = val.ndim if is_dask_array(val) else np.ndim(val)
+    if val_ndim == 0:
         if name == "surface_pressure":
             return np.full((ncol,), float(val), dtype=np.float64)
         return float(val)
@@ -265,31 +278,50 @@ def _normalize_da_surface_field(
 ):
     if val is None:
         return None
+    if name in ("surface_pressure", "p_top", "p_bottom"):
+        val = normalize_surface_pressure_to_pa(
+            val,
+            allow_lnsp=(allow_lnsp and name == "surface_pressure"),
+            update_attrs=True,
+            name=name,
+        )
+    elif name == "orography_geopotential":
+        val, _ = convert_to_si(val, "geopotential", name=name)
     if not is_dataarray(val):
-        if np.ndim(val) == 0:
+        val_ndim = val.ndim if is_dask_array(val) else np.ndim(val)
+        if val_ndim == 0:
             if name == "surface_pressure":
                 other_dims = tuple(d for d in reference.dims if d != vertical_dim)
                 shape = tuple(reference.sizes[d] for d in other_dims)
+                if shape_has_unknown(shape):
+                    raise FullposDimensionError(
+                        "cannot expand scalar surface_pressure against a Dask input with unknown "
+                        "(nan) non-vertical chunk sizes; call .compute_chunk_sizes() first"
+                    )
                 return xr_mod.DataArray(
                     np.full(shape, float(val), dtype=np.float64), dims=other_dims
                 )
             return float(val)
         other_dims = tuple(d for d in reference.dims if d != vertical_dim)
-        arr = np.asarray(val, dtype=np.float64)
         expected_shape = tuple(reference.sizes[d] for d in other_dims)
+        if is_dask_array(val):
+            if not other_dims and val.size == 1:
+                return xr_mod.DataArray(val.reshape(()))
+            if not shapes_equal(tuple(val.shape), expected_shape):
+                raise ValueError(
+                    f"{name} shape {tuple(val.shape)} must match non-vertical shape {expected_shape}"
+                )
+            return xr_mod.DataArray(val, dims=other_dims)
+        arr = np.asarray(val, dtype=np.float64)
         if not other_dims and arr.size == 1:
             return xr_mod.DataArray(arr.reshape(()))
-        if arr.shape != expected_shape:
+        if not shapes_equal(arr.shape, expected_shape):
             raise ValueError(
                 f"{name} shape {arr.shape} must match non-vertical shape {expected_shape}"
             )
         return xr_mod.DataArray(arr, dims=other_dims)
 
-    if name in ("surface_pressure", "p_top", "p_bottom"):
-        val = _normalize_surface_pressure(
-            val, allow_lnsp=(allow_lnsp and name == "surface_pressure"), update_attrs=True
-        )
-    elif allow_lnsp and _is_lnsp_dataarray(val):
+    if allow_lnsp and name not in ("surface_pressure", "p_top", "p_bottom") and _is_lnsp_dataarray(val):
         val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
         val.name = "sp"
 
@@ -304,7 +336,7 @@ def _normalize_da_surface_field(
         same_time = (
             "time" in val.coords
             and "time" in reference.coords
-            and val.sizes["time"] == reference.sizes["time"]
+            and dim_sizes_equal(val.sizes["time"], reference.sizes["time"])
             and (
                 val.coords["time"].values is reference.coords["time"].values
                 or np.array_equal(val.coords["time"].values, reference.coords["time"].values)
@@ -323,6 +355,11 @@ def _normalize_da_surface_field(
     if val.ndim == 0:
         if name == "surface_pressure":
             shape = tuple(reference.sizes[d] for d in target_dims)
+            if shape_has_unknown(shape):
+                raise FullposDimensionError(
+                    "cannot expand scalar surface_pressure against a Dask input with unknown "
+                    "(nan) non-vertical chunk sizes; call .compute_chunk_sizes() first"
+                )
             return xr_mod.DataArray(
                 np.full(shape, float(val.values), dtype=np.float64), dims=target_dims
             )
@@ -332,13 +369,20 @@ def _normalize_da_surface_field(
         # Broadcast spatial-only field (e.g. orography or static mask) across missing leading dims
         if set(val.dims).issubset(set(target_dims)):
             for d in val.dims:
-                if val.sizes[d] != reference.sizes[d]:
+                if not dim_sizes_equal(val.sizes[d], reference.sizes[d]):
                     raise ValueError(
                         f"{name} dimension {d!r} has size {val.sizes[d]}, expected {reference.sizes[d]}"
                     )
-            expand_dims = {
-                d: reference.sizes[d] for d in target_dims if d not in val.dims
-            }
+            expand_dims: dict[Any, Any] = {}
+            for d in target_dims:
+                if d in val.dims:
+                    continue
+                if is_unknown_size(reference.sizes[d]):
+                    raise FullposDimensionError(
+                        f"cannot expand {name} along dimension {d!r} with unknown (nan) Dask "
+                        "chunk size; call .compute_chunk_sizes() on the input first"
+                    )
+                expand_dims[d] = reference.sizes[d]
             val = val.expand_dims(expand_dims)
         else:
             raise ValueError(
@@ -346,7 +390,7 @@ def _normalize_da_surface_field(
             )
 
     for d in target_dims:
-        if val.sizes[d] != reference.sizes[d]:
+        if not dim_sizes_equal(val.sizes[d], reference.sizes[d]):
             raise ValueError(
                 f"{name} dimension {d!r} has size {val.sizes[d]}, expected {reference.sizes[d]}"
             )
@@ -362,6 +406,7 @@ def _align_da_pressure(
     xr_mod,
 ) -> tuple[bool, Any, str | None]:
     if not is_dataarray(p_obj):
+        p_obj = normalize_pressure_input(p_obj, dim_name=name)
         arr = np.asarray(p_obj)
         p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
         if arr.ndim == 1:
@@ -380,11 +425,11 @@ def _align_da_pressure(
         v_axis = reference.dims.index(vertical_dim)
         p_other = tuple(s for i, s in enumerate(arr.shape) if i != v_axis)
         ref_other = tuple(s for i, s in enumerate(reference.shape) if i != v_axis)
-        if p_other != ref_other:
+        if not shapes_equal(p_other, ref_other):
             raise ValueError(
                 f"{name} non-vertical shape {p_other} must match values non-vertical shape {ref_other}"
             )
-        if arr.shape[v_axis] != expected_n:
+        if not dim_sizes_equal(arr.shape[v_axis], expected_n):
             raise ValueError(
                 f"{name} vertical size {arr.shape[v_axis]} must equal {expected_n}"
             )
@@ -412,11 +457,11 @@ def _align_da_pressure(
         )
     p_vdim = str(extra_dims[0])
     for d in other_dims:
-        if p_obj.sizes[d] != reference.sizes[d]:
+        if not dim_sizes_equal(p_obj.sizes[d], reference.sizes[d]):
             raise ValueError(
                 f"{name} dimension {d!r} has size {p_obj.sizes[d]}, expected {reference.sizes[d]}"
             )
-    if p_obj.sizes[p_vdim] != expected_n:
+    if not dim_sizes_equal(p_obj.sizes[p_vdim], expected_n):
         raise ValueError(
             f"{name} dimension {p_vdim!r} has size {p_obj.sizes[p_vdim]}, expected {expected_n}"
         )
@@ -656,7 +701,7 @@ def _align_matching_da(
 ) -> xr.DataArray:
     if not is_dataarray(field):
         arr = np.asarray(field)
-        if arr.shape != reference.shape:
+        if not shapes_equal(arr.shape, reference.shape):
             raise ValueError(
                 f"{name} shape {arr.shape} must match reference shape {reference.shape}"
             )
@@ -664,7 +709,7 @@ def _align_matching_da(
     if set(field.dims) != set(reference.dims):
         raise ValueError(f"{name} dims {field.dims} must match reference dims {reference.dims}")
     aligned = field if field.dims == reference.dims else field.transpose(*reference.dims)
-    if aligned.shape != reference.shape:
+    if not shapes_equal(aligned.shape, reference.shape):
         raise ValueError(
             f"{name} shape {aligned.shape} must match reference shape {reference.shape}"
         )
@@ -742,7 +787,7 @@ def _lazy_lead_chunks(
         ds = str(d)
         if ds == vdim or ds in excl:
             continue
-        if len(da_chunks[idx]) > 1:
+        if len(da_chunks[idx]) > 1 and not is_unknown_size(da_chunks[idx][0]):
             out[ds] = max(1, int(da_chunks[idx][0]))
     return out or None
 
@@ -958,6 +1003,11 @@ def _auto_lead_chunks_for_budget(
         exclude_dims=exclude_dims,
         label=name,
     )
+    if shape_has_unknown(da.shape):
+        raise FullposDimensionError(
+            f"{name}: cannot plan leading slabs for Dask input with unknown (nan) chunk "
+            f"sizes {tuple(da.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     merged: dict[str, int] = dict(eff_explicit) if eff_explicit else {}
     dask_lc = _lazy_lead_chunks(da, vdim=vdim, exclude_dims=exclude_dims)
     if dask_lc:
@@ -1048,6 +1098,11 @@ def _resolve_vertical_streaming_plan(
     name: str = "column_integral",
 ) -> tuple[bool, int | None, dict[str, int] | None, int | None]:
     """Decide whether to stream ``da`` level-by-level via a vertical accumulator."""
+    if shape_has_unknown(da.shape):
+        raise FullposDimensionError(
+            f"{name}: cannot stream Dask input with unknown (nan) chunk sizes "
+            f"{tuple(da.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     da_chunks = lazy_chunks(da)
     is_lazy = _is_lazy_da(da)
 
@@ -1223,6 +1278,11 @@ def _da_block_dims(
     block: xr.DataArray,
     vertical_dim: str,
 ) -> tuple[tuple[int, ...], tuple[int, ...], int, int]:
+    if shape_has_unknown(block.shape):
+        raise FullposDimensionError(
+            f"cannot compute block dimensions for Dask input with unknown (nan) chunk sizes "
+            f"{tuple(block.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     v_pos = block.dims.index(vertical_dim)
     outer_shape = tuple(int(block.sizes[d]) for d in block.dims[:v_pos])
     inner_shape = tuple(int(block.sizes[d]) for d in block.dims[v_pos + 1 :])

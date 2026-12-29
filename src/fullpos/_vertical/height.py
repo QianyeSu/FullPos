@@ -5,15 +5,18 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._units import convert_to_si
 from .._xarray_compat import is_dataarray, is_dataset
+from ..errors import FullposDimensionError
 from ..native import get_native_module
 from ._hybrid import _find_hybrid_dim, _find_prognostic_var
 from ._lazy_blocks import TargetPressureSpec, serialize_constants
+from ._shape_utils import dim_sizes_equal, is_unknown_size, shapes_equal
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
     apply_column_pressure_wind_pair,
-    dispatch_vertical_target_dataset,
+    dispatch_request_dataset,
     flatten_hybrid_columns,
     flatten_surface_columns,
     resolve_hybrid_target_geometry,
@@ -216,6 +219,7 @@ def _interpolate_to_height(
                     lambda: _height_target_pressures(request=request, selection=sel, constants=tc),
                 )
 
+            lazy_spec, lazy_aux = _lazy_target_args(request, tc)
             return _compute_derived_geopotential_column_target(
                 temperature=request.temperature,
                 specific_humidity=request.specific_humidity,
@@ -234,22 +238,8 @@ def _interpolate_to_height(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
-                lazy_spec=TargetPressureSpec(
-                    kind="height",
-                    levels=request.target_levels_m,
-                    target_name=request.target_name,
-                    constants_dict=serialize_constants(tc),
-                    has_aux_q=(request.specific_humidity is not None),
-                ),
-                lazy_aux=(
-                    (request.temperature, True),
-                    (request.orography_geopotential, False),
-                    *(
-                        ((request.specific_humidity, True),)
-                        if request.specific_humidity is not None
-                        else ()
-                    ),
-                ),
+                lazy_spec=lazy_spec,
+                lazy_aux=lazy_aux,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -263,41 +253,12 @@ def _interpolate_to_height(
             assert hum is not None
             return request.temperature, hum
 
-        return dispatch_vertical_target_dataset(
+        return dispatch_request_dataset(
             values,
+            request=request,
             selected=selected,
-            hybrid_dim=request.hybrid_dim,
-            ak=request.ak,
-            bk=request.bk,
-            surface_pressure=request.surface_pressure,
-            interpolate_scalar=lambda da, name, cache: _interpolate_data_array(
-                da,
-                request=request,
-                chunks=chunks,
-                variable_name=name,
-                keep_attrs=keep_attrs,
-                tp_cache=cache,
-                constants=tc,
-                auto_stream=auto_stream,
-            ),
-            interpolate_wind_pair=lambda u_da, v_da, cache: _interpolate_wind_pair(
-                u_da,
-                v_da,
-                request=request,
-                chunks=chunks,
-                keep_attrs=keep_attrs,
-                tp_cache=cache,
-                constants=tc,
-                auto_stream=auto_stream,
-            ),
-            history_line=_height_history_line(request.target_name, request.levels),
-            constants=tc,
-            keep_attrs=keep_attrs,
-            allow_derived=True,
-            explicit_variables=(variables is not None),
-            allow_surface_z_override=(orography_geopotential is not None),
-            derive_geopotential=_derive_geopotential,
-            derive_rh_inputs=_derive_rh_inputs,
+            interpolate_data_array=_interpolate_data_array,
+            interpolate_wind_pair=_interpolate_wind_pair,
             interpolate_rh=lambda rh_ml, cache: _apply_native_scalar_kernel(
                 rh_ml,
                 request=request,
@@ -309,9 +270,16 @@ def _interpolate_to_height(
                 auto_stream=auto_stream,
                 is_temp=False,
             ),
+            derive_geopotential=_derive_geopotential,
+            derive_rh_inputs=_derive_rh_inputs,
+            history_line=_height_history_line(request.target_name, request.levels),
             rh_native_path="GPRH + GPHPRE/GPGEO/FPPS + PPINIT/PPFLEV/PPQ",
+            constants=tc,
             chunks=chunks,
+            keep_attrs=keep_attrs,
             auto_stream=auto_stream,
+            explicit_variables=(variables is not None),
+            allow_surface_z_override=(orography_geopotential is not None),
         )
     return _interpolate_data_array(
         values,
@@ -426,8 +394,16 @@ def _prepare_height_request(
     """Normalize height-target inputs into the Python request for native FULLPOS."""
     if target_name not in {"height_above_orography", "height_above_sea", "flight_level"}:
         raise ValueError(f"unsupported height target {target_name!r}")
-    normalized_levels = _normalize_height_levels(levels)
-    normalized_target_levels_m = np.asarray(target_levels_m, dtype=np.float64).reshape(-1)
+    if target_name == "flight_level":
+        normalized_levels = _normalize_flight_levels(levels)
+        normalized_target_levels_m = np.asarray(target_levels_m, dtype=np.float64).reshape(-1)
+    else:
+        normalized_levels = _normalize_height_levels(levels)
+        normalized_target_levels_m = (
+            normalized_levels
+            if target_levels_m is levels
+            else _normalize_height_levels(target_levels_m)
+        )
     if normalized_target_levels_m.shape != normalized_levels.shape:
         raise ValueError("target_levels_m must have the same shape as levels")
     if not np.isfinite(normalized_target_levels_m).all():
@@ -490,7 +466,10 @@ def _normalize_nonnegative_levels(levels, *, label: str, noun: str) -> np.ndarra
 
 def _normalize_height_levels(levels) -> np.ndarray:
     """Normalize above-orography or above-sea target heights in metres."""
-    return _normalize_nonnegative_levels(levels, label="height-above-orography", noun="target height")
+    levels_si, _ = convert_to_si(levels, "height", name="levels")
+    return _normalize_nonnegative_levels(
+        levels_si, label="height-above-orography", noun="target height"
+    )
 
 
 def _normalize_flight_levels(levels) -> np.ndarray:
@@ -519,6 +498,11 @@ def _resolve_orography_geopotential(
             )
     if not is_dataarray(orography_geopotential):
         raise TypeError("orography_geopotential must be an xarray.DataArray")
+    orography_geopotential, _ = convert_to_si(
+        orography_geopotential,
+        "geopotential",
+        name="orography_geopotential",
+    )
     return _align_surface_like(
         reference,
         surface_pressure,
@@ -546,9 +530,16 @@ def _resolve_specific_humidity(
     if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
     validate_hybrid_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
-    if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
+    if specific_humidity.dims != reference.dims or not shapes_equal(
+        specific_humidity.shape, reference.shape
+    ):
         raise ValueError("specific_humidity must have the same dimensions and shape as the interpolated fields")
     validate_same_coords(reference, specific_humidity)
+    specific_humidity, _ = convert_to_si(
+        specific_humidity,
+        "specific_humidity",
+        name="specific_humidity",
+    )
     return specific_humidity
 
 
@@ -572,7 +563,7 @@ def _align_surface_like(
             tv = template.coords[dim].values
             av = aligned.coords[dim].values
             same_coord = (
-                aligned.sizes[dim] == template.sizes[dim]
+                dim_sizes_equal(aligned.sizes[dim], template.sizes[dim])
                 and (
                     (av is tv and np.issubdtype(av.dtype, np.integer))
                     or np.array_equal(av, tv)
@@ -584,7 +575,7 @@ def _align_surface_like(
                     aligned = aligned.sel({dim: template.coords[dim]})
                 except Exception as exc:
                     raise ValueError(f"{field_name} coordinate {dim!r} does not cover the input field") from exc
-        elif aligned.sizes[dim] != template.sizes[dim]:
+        elif not dim_sizes_equal(aligned.sizes[dim], template.sizes[dim]):
             raise ValueError(
                 f"{field_name} dimension {dim!r} has size {aligned.sizes[dim]}, expected {template.sizes[dim]}"
             )
@@ -592,17 +583,49 @@ def _align_surface_like(
     for dim in target_dims:
         if dim in aligned.dims:
             continue
-        coord = template.coords[dim].values if dim in template.coords and template.coords[dim].ndim == 1 else np.arange(template.sizes[dim])
+        if dim in template.coords and template.coords[dim].ndim == 1:
+            coord = template.coords[dim].values
+        else:
+            if is_unknown_size(template.sizes[dim]):
+                raise FullposDimensionError(
+                    f"cannot expand {field_name} along dimension {dim!r} with unknown (nan) "
+                    "Dask chunk size; call .compute_chunk_sizes() on the input first"
+                )
+            coord = np.arange(template.sizes[dim])
         aligned = aligned.expand_dims({dim: coord})
 
     if aligned.dims != target_dims:
         aligned = aligned.transpose(*target_dims)
     for dim in target_dims:
-        if aligned.sizes[dim] != template.sizes[dim]:
+        if not dim_sizes_equal(aligned.sizes[dim], template.sizes[dim]):
             raise ValueError(
                 f"{field_name} dimension {dim!r} has size {aligned.sizes[dim]}, expected {template.sizes[dim]}"
             )
     return aligned
+
+
+def _lazy_target_args(
+    request: HeightTargetRequest,
+    constants: Any,
+) -> tuple[TargetPressureSpec, tuple[tuple[Any, bool], ...]]:
+    """Build the lazy ``TargetPressureSpec`` and auxiliary tuple for height targets."""
+    spec = TargetPressureSpec(
+        kind="height",
+        levels=request.target_levels_m,
+        target_name=request.target_name,
+        constants_dict=serialize_constants(constants),
+        has_aux_q=(request.specific_humidity is not None),
+    )
+    aux: tuple[tuple[Any, bool], ...] = (
+        (request.temperature, True),
+        (request.orography_geopotential, False),
+        *(
+            ((request.specific_humidity, True),)
+            if request.specific_humidity is not None
+            else ()
+        ),
+    )
+    return spec, aux
 
 
 def _height_extra_attrs(target_name: str) -> dict[str, str]:
@@ -679,22 +702,8 @@ def _interpolate_wind_pair(
         operator_name="height_ppuv",
         extra_attrs=_height_extra_attrs(request.target_name),
         history_line=_height_history_line(request.target_name, request.levels),
-        lazy_spec=TargetPressureSpec(
-            kind="height",
-            levels=request.target_levels_m,
-            target_name=request.target_name,
-            constants_dict=serialize_constants(constants),
-            has_aux_q=(request.specific_humidity is not None),
-        ),
-        lazy_aux=(
-            (request.temperature, True),
-            (request.orography_geopotential, False),
-            *(
-                ((request.specific_humidity, True),)
-                if request.specific_humidity is not None
-                else ()
-            ),
-        ),
+        lazy_spec=(_lazy := _lazy_target_args(request, constants))[0],
+        lazy_aux=_lazy[1],
     )
 
 
@@ -714,6 +723,7 @@ def _apply_native_scalar_kernel(
 ) -> xr.DataArray:
     """Apply a native scalar height kernel block-by-block or via vertical streaming."""
     tp_const = history_constants if history_constants is not None else constants
+    lazy_spec, lazy_aux = _lazy_target_args(request, tp_const)
     return apply_column_pressure_scalar(
         obj,
         hybrid_dim=request.hybrid_dim,
@@ -739,22 +749,8 @@ def _apply_native_scalar_kernel(
         extra_attrs=_height_extra_attrs(request.target_name),
         history_line=_height_history_line(request.target_name, request.levels),
         kernel=kernel,
-        lazy_spec=TargetPressureSpec(
-            kind="height",
-            levels=request.target_levels_m,
-            target_name=request.target_name,
-            constants_dict=serialize_constants(tp_const),
-            has_aux_q=(request.specific_humidity is not None),
-        ),
-        lazy_aux=(
-            (request.temperature, True),
-            (request.orography_geopotential, False),
-            *(
-                ((request.specific_humidity, True),)
-                if request.specific_humidity is not None
-                else ()
-            ),
-        ),
+        lazy_spec=lazy_spec,
+        lazy_aux=lazy_aux,
     )
 
 

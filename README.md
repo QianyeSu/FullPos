@@ -144,15 +144,16 @@ tools/archive/         Archived Meson/C/Fortran glue (differential oracle only; 
 pip install fullpos
 ```
 
-Optional extras for I/O, GRIB, Zarr streaming, Dask, and SciPy sparse weights:
+Optional extras for I/O, GRIB, Zarr streaming, Dask, SciPy sparse weights, and Pint units:
 
 ```bash
-pip install "fullpos[all]"    # io + grib + zarr + dask + scipy
+pip install "fullpos[all]"    # io + grib + zarr + dask + scipy + units
 pip install "fullpos[io]"     # netCDF4 + h5netcdf
 pip install "fullpos[grib]"   # pure-Rust GRIB1/GRIB2 reader & writer (gribx>=0.5.0)
 pip install "fullpos[zarr]"   # Zarr v3 out-of-core streaming (zarr>=3)
 pip install "fullpos[dask]"   # Dask lazy array support (dask[array])
 pip install "fullpos[scipy]"  # SciPy sparse weights interop
+pip install "fullpos[units]"  # Pint + pint-xarray physical unit awareness
 ```
 
 Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores). For multi-process pools and low-RAM (`<= 32 GiB`) personal machines, use `plan_worker_pool(...)` / `plan_vertical_chunk_levels(...)` with optional `PlannerPolicy` to prevent RSS duplication, swap, and thread oversubscription.
