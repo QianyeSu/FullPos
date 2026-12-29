@@ -26,6 +26,9 @@ Common imports:
        FullposBackendError,
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
+       FullposWarning,
+       FullposOptionWarning,
+       FullposFallbackWarning,
        register_xarray_accessor,
        regrid,
        regrid_values,
@@ -676,8 +679,8 @@ See :doc:`xarray` for usage examples and :class:`~fullpos.xarray_accessor.Fullpo
 .. automodule:: fullpos.xarray_accessor
    :members:
 
-Errors
-------
+Errors and Warnings
+-------------------
 
 .. automodule:: fullpos.errors
    :members:
