@@ -1,15 +1,15 @@
 //! PyO3 bindings for global spherical Poisson inversion, horizontal spectral flux divergence,
 //! and OpenIFS CY49R1 `GPMASSCOR` surface-pressure mass conservation.
 
-use fullpos_kernels::spectral::{
-    gpmasscor_surface_pressure as rs_gpmasscor_surface_pressure,
-    solve_spherical_poisson as rs_solve_spherical_poisson,
-    spectral_flux_divergence as rs_spectral_flux_divergence,
-};
 use std::collections::HashSet;
 
 use fullpos_core::{FullposError, GaussianGridSpec};
-use fullpos_spectral::{GpmasscorMode, MassCorrectionConstants as RustMassCorrectionConstants};
+use fullpos_spectral::{
+    gpmasscor_surface_pressure as rs_gpmasscor_surface_pressure,
+    solve_spherical_poisson as rs_solve_spherical_poisson,
+    spectral_flux_divergence as rs_spectral_flux_divergence, GpmasscorMode,
+    MassCorrectionConstants as RustMassCorrectionConstants,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict};

@@ -1200,14 +1200,15 @@ fn prepare_verints_weights<'a>(
     Ok(weights)
 }
 
-#[inline(never)]
-#[allow(clippy::type_complexity)]
-fn run_verints_tiles_dyn(
+fn run_verints_tiles<F>(
     pouts: VfeSliceMut<'_>,
     ncol: usize,
     klevin: usize,
-    tile_fn: &(dyn Fn(usize, usize, Option<&mut [f64]>, Option<&mut [f32]>) -> Result<()> + Sync),
-) -> Result<()> {
+    tile_fn: F,
+) -> Result<()>
+where
+    F: Fn(usize, usize, Option<&mut [f64]>, Option<&mut [f32]>) -> Result<()> + Sync,
+{
     let work_items = ncol * klevin;
     let tile_cols = adaptive_tile_cols(ncol, work_items, effective_tile_cols(ncol));
     let par = should_parallelize(work_items) && ncol > tile_cols;
@@ -1239,19 +1240,6 @@ fn run_verints_tiles_dyn(
             }
         }
     }
-}
-
-#[inline]
-fn run_verints_tiles<F>(
-    pouts: VfeSliceMut<'_>,
-    ncol: usize,
-    klevin: usize,
-    tile_fn: F,
-) -> Result<()>
-where
-    F: Fn(usize, usize, Option<&mut [f64]>, Option<&mut [f32]>) -> Result<()> + Sync,
-{
-    run_verints_tiles_dyn(pouts, ncol, klevin, &tile_fn)
 }
 
 /// Batch OpenIFS CY50R1 `VERINTS` full vertical integral with single non-generic `f64` inner dot product.

@@ -1120,11 +1120,11 @@ impl StreamingBudgetAccumulator {
             }
         };
 
-        dispatch_budget_tiles(
-            tile_refs,
-            self.ncol.saturating_mul(chunk_levels),
-            &|_, tile| run_strided_tile(tile),
-        );
+        if should_parallelize(self.ncol.saturating_mul(chunk_levels)) {
+            tile_refs.into_par_iter().for_each(run_strided_tile);
+        } else {
+            tile_refs.into_iter().for_each(run_strided_tile);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1358,11 +1358,11 @@ impl StreamingBudgetAccumulator {
             }
         };
 
-        dispatch_budget_tiles(
-            tile_refs,
-            self.ncol.saturating_mul(chunk_levels),
-            &|_, tile| run_strided_tile(tile),
-        );
+        if should_parallelize(self.ncol.saturating_mul(chunk_levels)) {
+            tile_refs.into_par_iter().for_each(run_strided_tile);
+        } else {
+            tile_refs.into_iter().for_each(run_strided_tile);
+        }
     }
 
     /// Reconstruct closed-form barotropic adjusted budgets from accumulated moments and `(du, dv)`.
@@ -2103,29 +2103,10 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
         }
     };
 
-    dispatch_budget_tiles(
-        tile_refs,
-        ncol.saturating_mul(chunk_levels),
-        &|t_idx, tile| run_tile((t_idx, tile)),
-    );
-}
-
-#[inline(never)]
-fn dispatch_budget_tiles<Item: Send>(
-    tile_refs: Vec<Item>,
-    work_items: usize,
-    run: &(dyn Fn(usize, Item) + Sync),
-) {
-    if should_parallelize(work_items) {
-        tile_refs
-            .into_par_iter()
-            .enumerate()
-            .for_each(|(i, tile)| run(i, tile));
+    if should_parallelize(ncol.saturating_mul(chunk_levels)) {
+        tile_refs.into_par_iter().enumerate().for_each(run_tile);
     } else {
-        tile_refs
-            .into_iter()
-            .enumerate()
-            .for_each(|(i, tile)| run(i, tile));
+        tile_refs.into_iter().enumerate().for_each(run_tile);
     }
 }
 

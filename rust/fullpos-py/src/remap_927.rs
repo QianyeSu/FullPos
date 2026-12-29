@@ -9,11 +9,11 @@
 //! - GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled kernels.
 //! - Zero-copy output transfer (`Array2`/`Array3::from_shape_vec(...).into_pyarray(py)`).
 
-use fullpos_kernels::vertical::{
+use fullpos_vertical::{
     apache_remap_927_strided, apache_remap_927_strided_with_constants, fpps_terrain_ps_strided,
-    fpps_terrain_ps_strided_with_constants,
+    fpps_terrain_ps_strided_with_constants, ApacheConfig, ApacheTarget, ThermodynamicConstants,
+    ZeroAllocFloat,
 };
-use fullpos_vertical::{ApacheConfig, ApacheTarget, ThermodynamicConstants, ZeroAllocFloat};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 

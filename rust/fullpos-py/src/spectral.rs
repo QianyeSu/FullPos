@@ -4,23 +4,22 @@
 //! and `src/fullpos/spectral.py` 1:1 while supporting both `float32` and `float64`
 //! zero-copy input borrowing, direct output streaming, and GIL release via `crate::detach_scoped(...)`.
 
-use fullpos_kernels::spectral::{
-    apply_bandpass_spectral as rs_apply_bandpass_spectral,
-    apply_cesaro_spectral as rs_apply_cesaro_spectral, fpuv2kp_spectral as rs_fpuv2kp_spectral,
-    kinetic_energy_spectrum_spectral as rs_kinetic_energy_spectrum_spectral,
-    lam_spectral_norms as rs_lam_spectral_norms, spectral_norms as rs_spectral_norms,
-};
 use std::sync::Arc;
 
 use fullpos_core::{
     nspec2_for_truncation, FullposError, GaussianGridSpec, HealpixGridSpec, HealpixOrder,
 };
 use fullpos_spectral::{
-    cesaro_filter_profile as rs_cesaro_filter_profile, global_healpix_spectral_cache,
-    global_lam_spectral_cache, global_spectral_cache, global_stretched_filter_cache,
-    is_unit_stretch, stretched_map_factor_grid, stretched_map_factor_per_lat, sugaw, FilterKind,
+    apply_bandpass_spectral as rs_apply_bandpass_spectral,
+    apply_cesaro_spectral as rs_apply_cesaro_spectral,
+    cesaro_filter_profile as rs_cesaro_filter_profile, fpuv2kp_spectral as rs_fpuv2kp_spectral,
+    global_healpix_spectral_cache, global_lam_spectral_cache, global_spectral_cache,
+    global_stretched_filter_cache, is_unit_stretch,
+    kinetic_energy_spectrum_spectral as rs_kinetic_energy_spectrum_spectral,
+    lam_spectral_norms as rs_lam_spectral_norms, spectral_norms as rs_spectral_norms,
+    stretched_map_factor_grid, stretched_map_factor_per_lat, sugaw, FilterKind,
     HealpixSpectralPlan, HelmholtzOutputs, LamFilterKind, LamSpectralGeometry, LamSpectralPlan,
-    MapFactor, SpectralPlan, DEFAULT_HEALPIX_FIT_ITERATIONS,
+    MapFactor, SpectralPlan, StretchedFilterMatrix, DEFAULT_HEALPIX_FIT_ITERATIONS,
 };
 use numpy::{
     Element, IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods, PyUntypedArray,
@@ -186,7 +185,7 @@ fn fit_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
-        fullpos_kernels::spectral::spectral_plan_fit_into(&plan, in_slice, nfld, out_slice)
+        plan.fit_into(in_slice, nfld, out_slice)
     })
 }
 
@@ -225,7 +224,7 @@ fn synthesis_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
-        fullpos_kernels::spectral::spectral_plan_synthesis_into(&plan, in_slice, nfld, out_slice)
+        plan.synthesis_into(in_slice, nfld, out_slice)
     })
 }
 
@@ -267,10 +266,7 @@ fn synthesis_into_typed<'py, T: FfiFloat>(
         .map_err(|e| value_err(format!("out buffer error: {e}")))?;
     let plan = get_spectral_plan(py, grid, trunc)?;
     let in_slice = arr.as_slice();
-    detach_scoped(py, || {
-        fullpos_kernels::spectral::spectral_plan_synthesis_into(&plan, in_slice, nfld, out_slice)
-    })
-    .map_err(error_to_py)?;
+    detach_scoped(py, || plan.synthesis_into(in_slice, nfld, out_slice)).map_err(error_to_py)?;
     Ok(out.clone())
 }
 
@@ -370,9 +366,7 @@ fn vordiv_synthesis_typed<'py, T: FfiFloat>(
 
     // Matches legacy _ectrans.c: ALWAYS returns 2D array of shape (2 * nvordiv, npoints).
     run_into_c_1d_or_2d::<T, _>(py, 2, 2 * nvordiv, npoints, |out_slice| {
-        fullpos_kernels::spectral::spectral_plan_vordiv_synthesis_into(
-            &plan, vor_slice, div_slice, nvordiv, out_slice,
-        )
+        plan.vordiv_synthesis_into(vor_slice, div_slice, nvordiv, out_slice)
     })
 }
 
@@ -457,8 +451,7 @@ fn vordiv_synthesis_into_typed<'py, T: FfiFloat>(
             let gp_start = p0 * npoints;
             let gp_end = (p0 + cnt) * npoints;
             let uv_buf = &mut scratch_uv[..2 * cnt * npoints];
-            fullpos_kernels::spectral::spectral_plan_vordiv_synthesis_into(
-                &plan,
+            plan.vordiv_synthesis_into(
                 &vor_slice[spec_start..spec_end],
                 &div_slice[spec_start..spec_end],
                 cnt,
@@ -655,8 +648,8 @@ fn vector_scalar_diagnostics_typed<'py, T: FfiFloat>(
             .map_err(|e| value_err(format!("scalar_ew output error: {e}")))?;
 
         detach_scoped(py, || {
-            fullpos_kernels::spectral::spectral_plan_vector_scalar_diagnostics_into(
-                &plan, u_slice, v_slice, sc_slice, nvordiv, nscalar, vort_s, div_s, ns_s, ew_s,
+            plan.vector_scalar_diagnostics_into(
+                u_slice, v_slice, sc_slice, nvordiv, nscalar, vort_s, div_s, ns_s, ew_s,
             )
         })
         .map_err(error_to_py)?;
@@ -797,9 +790,7 @@ fn spectral_filter_fused_typed<'py, T: FfiFloat>(
         .map(|(w_arr, n_profiles)| (w_arr.as_slice(), *n_profiles));
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
-        fullpos_kernels::spectral::spectral_plan_filter_diagonal_into(
-            &plan, in_slice, nfld, w_slice, out_slice,
-        )
+        plan.filter_diagonal_into(in_slice, nfld, w_slice, out_slice)
     })
 }
 
@@ -911,7 +902,7 @@ fn apply_stretched_filter_spectral_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
-        fullpos_kernels::spectral::stretched_filter_apply_spectral_packed_into(
+        StretchedFilterMatrix::apply_spectral_packed_into(
             nsmax,
             packed_slice,
             in_slice,
@@ -955,14 +946,7 @@ fn apply_stretched_filter_grid_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
-        fullpos_kernels::spectral::spectral_plan_filter_stretched_packed_into(
-            &plan,
-            in_slice,
-            nfld,
-            nsmax,
-            packed_slice,
-            out_slice,
-        )
+        plan.filter_stretched_packed_into(in_slice, nfld, nsmax, packed_slice, out_slice)
     })
 }
 
@@ -1015,9 +999,7 @@ fn stretched_filter_fused_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
-        fullpos_kernels::spectral::spectral_plan_filter_stretched_into(
-            &plan, in_slice, nfld, &mat, out_slice,
-        )
+        plan.filter_stretched_into(in_slice, nfld, &mat, out_slice)
     })
 }
 
@@ -1219,8 +1201,7 @@ fn uv_to_vordiv_typed<'py, T: FfiFloat>(
     let v_slice = v_arr.as_slice();
 
     run_into_c_pair_1d_or_2d::<T, _>(py, u_ndim, nfld, nspec2, |vor_s, div_s| {
-        fullpos_kernels::spectral::spectral_plan_uv_to_vordiv_spectral_into(
-            &plan,
+        plan.uv_to_vordiv_spectral_into(
             u_slice,
             v_slice,
             nfld,
@@ -1369,8 +1350,7 @@ fn helmholtz_dict_typed<'py, T: FfiFloat>(
         };
 
         detach_scoped(py, || {
-            fullpos_kernels::spectral::spectral_plan_helmholtz_decompose_into(
-                &plan,
+            plan.helmholtz_decompose_into(
                 u_slice,
                 v_slice,
                 nfld,
@@ -1734,9 +1714,7 @@ fn bandpass_filter_fused_typed<'py, T: FfiFloat>(
     let npoints = plan.geometry.grid.npoints;
     let in_slice = arr.as_slice();
     let out_vec = detach_scoped(py, || {
-        fullpos_kernels::spectral::spectral_plan_filter_bandpass(
-            &plan, in_slice, nfld, min_m, max_m, min_n, max_n,
-        )
+        plan.filter_bandpass(in_slice, nfld, min_m, max_m, min_n, max_n)
     })
     .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(py, out_vec, ndim, nfld, npoints)
@@ -1865,13 +1843,7 @@ fn kinetic_energy_spectrum_grid_typed<'py, T: FfiFloat>(
     let u_slice = u_arr.as_slice();
     let v_slice = v_arr.as_slice();
     let (total, rotational, divergent) = detach_scoped(py, || {
-        fullpos_kernels::spectral::spectral_plan_kinetic_energy_spectrum_grid(
-            &plan,
-            u_slice,
-            v_slice,
-            nfld,
-            map_factor.as_map_factor(),
-        )
+        plan.kinetic_energy_spectrum_grid(u_slice, v_slice, nfld, map_factor.as_map_factor())
     })
     .map_err(error_to_py)?;
     kinetic_energy_spectrum_dict(py, total, rotational, divergent, u_ndim, nfld, trunc)
@@ -2124,7 +2096,7 @@ fn lam_fit_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
     let out_ndim = if ndim == 2 { 1 } else { 2 };
     run_into_c_1d_or_2d::<T, _>(py, out_ndim, nfld, nspec2, |out_slice| {
-        fullpos_kernels::spectral::lam_plan_fit_into(&plan, in_slice, nfld, out_slice)
+        plan.fit_into(in_slice, nfld, out_slice)
     })
 }
 
@@ -2167,7 +2139,7 @@ fn lam_synthesis_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
     let out_ndim = if ndim == 1 { 2 } else { 3 };
     run_into_2d_or_3d_lam::<T, _>(py, out_ndim, nfld, ny, nx, |out_slice| {
-        fullpos_kernels::spectral::lam_plan_synthesis_into(&plan, in_slice, nfld, out_slice)
+        plan.synthesis_into(in_slice, nfld, out_slice)
     })
 }
 
@@ -2208,7 +2180,7 @@ fn lam_derivatives_typed<'py, T: FfiFloat>(
     let plan = get_lam_plan(py, nx, ny, dx, dy, nmsmax, nsmax)?;
     let in_slice = arr.as_slice();
     run_into_pair_2d_or_3d_lam::<T, _>(py, ndim, nfld, ny, nx, |dx_s, dy_s| {
-        fullpos_kernels::spectral::lam_plan_derivatives_grid_into(&plan, in_slice, nfld, dx_s, dy_s)
+        plan.derivatives_grid_into(in_slice, nfld, dx_s, dy_s)
     })
 }
 
@@ -2251,9 +2223,7 @@ fn lam_derivatives_spectral_typed<'py, T: FfiFloat>(
     check_lam_nspec2(cols, nspec2, "coefficients")?;
     let in_slice = arr.as_slice();
     run_into_c_pair_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |dx_s, dy_s| {
-        fullpos_kernels::spectral::lam_plan_derivatives_spectral_into(
-            &plan, in_slice, nfld, dx_s, dy_s,
-        )
+        plan.derivatives_spectral_into(in_slice, nfld, dx_s, dy_s)
     })
 }
 
@@ -2307,16 +2277,7 @@ fn lam_uv_to_vordiv_typed<'py, T: FfiFloat>(
     let mut mean_v = vec![0.0_f64; nfld];
 
     let (vor, div) = run_into_c_pair_1d_or_2d::<T, _>(py, u_ndim, nfld, nspec2, |vor_s, div_s| {
-        fullpos_kernels::spectral::lam_plan_uv_to_vordiv_spectral_into(
-            &plan,
-            u_s,
-            v_s,
-            nfld,
-            vor_s,
-            div_s,
-            &mut mean_u,
-            &mut mean_v,
-        )
+        plan.uv_to_vordiv_spectral_into(u_s, v_s, nfld, vor_s, div_s, &mut mean_u, &mut mean_v)
     })?;
     if u_ndim == 1 {
         Ok((
@@ -2390,9 +2351,7 @@ fn lam_vordiv_to_uv_typed<'py, T: FfiFloat>(
     let mv_s = mv_vec.as_deref();
 
     run_into_c_pair_1d_or_2d::<T, _>(py, vor_ndim, nfld, nspec2, |u_s, v_s| {
-        fullpos_kernels::spectral::lam_plan_vordiv_to_uv_spectral_into(
-            &plan, vor_s, div_s, nfld, mu_s, mv_s, u_s, v_s,
-        )
+        plan.vordiv_to_uv_spectral_into(vor_s, div_s, nfld, mu_s, mv_s, u_s, v_s)
     })
 }
 
@@ -2437,13 +2396,7 @@ fn lam_spectral_filter_typed<'py, T: FfiFloat>(
     let plan = get_lam_plan(py, nx, ny, dx, dy, nmsmax, nsmax)?;
     let in_slice = arr.as_slice();
     run_into_2d_or_3d_lam::<T, _>(py, ndim, nfld, ny, nx, |out_slice| {
-        fullpos_kernels::spectral::lam_plan_filter_grid_into(
-            &plan,
-            in_slice,
-            nfld,
-            filter_kind,
-            out_slice,
-        )
+        plan.filter_grid_into(in_slice, nfld, filter_kind, out_slice)
     })
 }
 
@@ -2495,13 +2448,7 @@ fn lam_spectral_filter_coeffs_typed<'py, T: FfiFloat>(
     check_lam_nspec2(cols, nspec2, "coefficients")?;
     let in_slice = arr.as_slice();
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
-        fullpos_kernels::spectral::lam_plan_filter_spectral_into(
-            &plan,
-            in_slice,
-            nfld,
-            filter_kind,
-            out_slice,
-        )
+        plan.filter_spectral_into(in_slice, nfld, filter_kind, out_slice)
     })
 }
 
@@ -2615,7 +2562,7 @@ fn healpix_synthesis_typed<'py, T: FfiFloat>(
     let plan = get_healpix_plan(py, spec, trunc)?;
     let in_slice = arr.as_slice();
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, spec.npoints, |out_slice| {
-        fullpos_kernels::spectral::healpix_plan_synthesis_into(&plan, in_slice, nfld, out_slice)
+        plan.synthesis_into(in_slice, nfld, out_slice)
     })
 }
 
@@ -2663,9 +2610,7 @@ fn healpix_vordiv_synthesis_typed<'py, T: FfiFloat>(
     let div_s = div_arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, 2, 2 * nvordiv, spec.npoints, |out_s| {
-        fullpos_kernels::spectral::healpix_plan_vordiv_synthesis_into(
-            &plan, vor_s, div_s, nvordiv, out_s,
-        )
+        plan.vordiv_synthesis_into(vor_s, div_s, nvordiv, out_s)
     })
 }
 
@@ -2706,7 +2651,7 @@ fn healpix_fit_typed<'py, T: FfiFloat>(
     let nspec2 = plan.nspec2;
     let in_slice = arr.as_slice();
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
-        fullpos_kernels::spectral::healpix_plan_fit_into(&plan, in_slice, nfld, niter, out_slice)
+        plan.fit_into(in_slice, nfld, niter, out_slice)
     })
 }
 

@@ -4,19 +4,19 @@
 
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::FullposFloat;
-use fullpos_kernels::physics::{
+use fullpos_physics::cloud_optics::{
     diagnose_ac_cloud_model2_batch_with_constants, diagnose_ac_cloud_model_batch_with_constants,
-    diagnose_dprecips_xfu_batch_with_constants,
-    diagnose_hydrometeor_visibility_batch_with_constants,
-    diagnose_mcica_clouds_batch_with_constants, diagnose_mcica_generator_batch_with_constants,
+    Acraneb2CloudOpticsConstants, AcranebCloudOpticsConstants,
 };
-use fullpos_physics::cloud_optics::{Acraneb2CloudOpticsConstants, AcranebCloudOpticsConstants};
 use fullpos_physics::mcica::{
+    diagnose_mcica_clouds_batch_with_constants, diagnose_mcica_generator_batch_with_constants,
     tabulate_mcica_xcw_with_constants, McicaConstants, McicaXcwTable, DEFAULT_MCICA_NMCI1,
     DEFAULT_MCICA_NMCI2,
 };
 use fullpos_physics::meteofrance_diag::{
-    MeteoFrancePrecipConstants, MeteoFranceVisibilityConstants, PrecipXfuStat,
+    diagnose_dprecips_xfu_batch_with_constants,
+    diagnose_hydrometeor_visibility_batch_with_constants, MeteoFrancePrecipConstants,
+    MeteoFranceVisibilityConstants, PrecipXfuStat,
 };
 use numpy::Element;
 use pyo3::prelude::*;

@@ -2,11 +2,9 @@
 //! `vertical_velocity`, and zero-3D `Streaming*Accumulator` classes (`fullpos-vertical`).
 
 use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid};
-use fullpos_kernels::vertical::{
+use fullpos_vertical::{
     column_cumsum_strided_with_constants, mass_streamfunction_hybrid,
     mass_streamfunction_pressure_1d, vertical_velocity_strided, vertical_velocity_strided_fused,
-};
-use fullpos_vertical::{
     BelowSurfacePolicy, ColumnCumsumConfig, CumsumDirection, FusedUGradLnps, LevelLocation,
     MsfAxis, MsfHorizontalMap, StreamingAccumulator, StreamingColumnCumsumState,
     StreamingMassStreamfunctionState, StreamingVerticalVelocityState, VerticalVelocityConfig,
@@ -434,7 +432,7 @@ fn run_mass_streamfunction_native<'py, T: FfiFloat + ZeroAllocFloat>(
             let p_s = p_b.as_slice();
             out_nlev = targets_s.map_or(nlev, <[f64]>::len);
             detach_scoped(py, || {
-                mass_streamfunction_pressure_1d::<T>(
+                mass_streamfunction_pressure_1d::<T, f64>(
                     w_s, n_outer, nlev, hmap, p_s, is_full, ps_s, targets_s, bs_policy, skipna_b,
                     bw_s, tc,
                 )

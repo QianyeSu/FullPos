@@ -19,7 +19,7 @@ use rayon::prelude::*;
 
 use crate::column_integral::ZeroAllocFloat;
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
@@ -234,7 +234,7 @@ fn scatter_strided_tile<T: FullposFloat>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_apache_strided_solve_tile<C: ThermoConstSource>(
+fn run_apache_strided_solve_tile<C: ApacheThermoDispatch>(
     ctx: &ApacheCtx<'_>,
     s: &mut ApacheScratch,
     thermo: C,
@@ -269,7 +269,8 @@ fn run_apache_strided_solve_tile<C: ThermoConstSource>(
             s.pepr2f_buf
                 .copy_from_slice(&s.tile_tgt[lj * nout..(lj + 1) * nout]);
         }
-        let (run_escale, is_id, k_src_start) = prepare_and_run_core_col(ctx, s, j, thermo)?;
+        let (run_escale, is_id, k_src_start) =
+            thermo.prepare_and_run_core_col_concrete(ctx, s, j)?;
         s.tile_out_t[lj * nout..(lj + 1) * nout].copy_from_slice(&s.t2_col);
         if has_uv {
             s.tile_out_u[lj * nout..(lj + 1) * nout].copy_from_slice(&s.u2_col);
@@ -824,6 +825,39 @@ struct ApacheCtx<'a> {
     icao_zp: &'a [f64; 9],
 }
 
+trait ApacheThermoDispatch: ThermoConstSource {
+    fn prepare_and_run_core_col_concrete(
+        self,
+        ctx: &ApacheCtx<'_>,
+        s: &mut ApacheScratch,
+        j: usize,
+    ) -> Result<(bool, bool, usize)>;
+}
+
+impl ApacheThermoDispatch for DefaultThermo {
+    #[inline(never)]
+    fn prepare_and_run_core_col_concrete(
+        self,
+        ctx: &ApacheCtx<'_>,
+        s: &mut ApacheScratch,
+        j: usize,
+    ) -> Result<(bool, bool, usize)> {
+        prepare_and_run_core_col(ctx, s, j, self)
+    }
+}
+
+impl ApacheThermoDispatch for CustomThermo {
+    #[inline(never)]
+    fn prepare_and_run_core_col_concrete(
+        self,
+        ctx: &ApacheCtx<'_>,
+        s: &mut ApacheScratch,
+        j: usize,
+    ) -> Result<(bool, bool, usize)> {
+        prepare_and_run_core_col(ctx, s, j, self)
+    }
+}
+
 /// Prepare System 1 & optional System ESCALE column geometry/brackets/temperatures for column `j`,
 /// and run core `(T, U, V, Q)` interpolation into `scratch.{t2_col, u2_col, v2_col, q2_col}`.
 ///
@@ -1285,7 +1319,7 @@ pub fn apache_remap_927_strided_with_constants<T: ZeroAllocFloat>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
+fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ApacheThermoDispatch>(
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
@@ -1740,7 +1774,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                         .copy_from_slice(&targets[j * nout..(j + 1) * nout]);
                 }
                 let (run_escale, is_id, k_src_start) =
-                    prepare_and_run_core_col(&ctx, s, j, thermo)?;
+                    thermo.prepare_and_run_core_col_concrete(&ctx, s, j)?;
 
                 let out_r = lj * nout..(lj + 1) * nout;
                 for lev in 0..nout {

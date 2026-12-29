@@ -1,9 +1,9 @@
 //! PyO3 bindings for Pure-Rust OpenIFS/ALADIN LAM bi-periodic extension zone
 //! (`E-zone`, `FPGELZ0` / `EBI_GRID` / Boyd & Davies blending).
 
-use fullpos_kernels::spectral::lam_crop_ci_domain_into as rs_lam_crop_ci_domain_into;
 use fullpos_spectral::{
-    auto_ezone_total_dim, next_fft_smooth, EzoneMethod, LamEzonePlan, DEFAULT_MIN_EZONE_WIDTH,
+    auto_ezone_total_dim, lam_crop_ci_domain_into as rs_lam_crop_ci_domain_into, next_fft_smooth,
+    EzoneMethod, LamEzonePlan, DEFAULT_MIN_EZONE_WIDTH,
 };
 use numpy::{PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -104,11 +104,7 @@ fn lam_extend_ezone_typed<'py, T: FfiFloat>(
         plan.geometry.ny_ext,
         plan.geometry.nx_ext,
         nfields > 0,
-        |out_slice| {
-            fullpos_kernels::spectral::lam_ezone_plan_extend_into(
-                &plan, in_slice, nfields, out_slice,
-            )
-        },
+        |out_slice| plan.extend_into(in_slice, nfields, out_slice),
     )
 }
 

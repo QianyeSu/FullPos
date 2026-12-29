@@ -12,7 +12,7 @@
 use core::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 
 use fullpos_core::constants::{DEG2RAD, RA, RAD2DEG};
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{FloatSliceMut, FloatSliceRef, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::plan::should_parallelize;
@@ -21,6 +21,79 @@ use crate::spatial::{wrap_lon_deg_0_360, wrap_lon_rad_pm_pi};
 // ---------------------------------------------------------------------------
 // 1. Vector & 2nd-Order Tensor Rotation + Map-Factor Scaling (FPTENSOR / FPGEO)
 // ---------------------------------------------------------------------------
+
+fn rotate_vector_field_into_impl<T: FullposFloat>(
+    u: &[T],
+    v: &[T],
+    cos_alpha: &[T],
+    sin_alpha: &[T],
+    u_out: &mut [T],
+    v_out: &mut [T],
+    inverse: bool,
+) {
+    let n = u.len();
+    let m = cos_alpha.len();
+    let sgn = if inverse { -1.0_f64 } else { 1.0_f64 };
+
+    let rotate_point = |i: usize| -> (T, T) {
+        let k = if m == n { i } else { i % m };
+        let ui = u[i].to_f64();
+        let vi = v[i].to_f64();
+        let c = cos_alpha[k].to_f64();
+        let s = sgn * sin_alpha[k].to_f64();
+        let ur = ui * c + vi * s;
+        let vr = -ui * s + vi * c;
+        (T::from_f64(ur), T::from_f64(vr))
+    };
+
+    if should_parallelize(n) {
+        const CHUNK: usize = 4_096;
+        u_out
+            .par_chunks_mut(CHUNK)
+            .zip(v_out.par_chunks_mut(CHUNK))
+            .enumerate()
+            .for_each(|(ch, (u_c, v_c))| {
+                let start = ch * CHUNK;
+                for lj in 0..u_c.len() {
+                    let (ur, vr) = rotate_point(start + lj);
+                    u_c[lj] = ur;
+                    v_c[lj] = vr;
+                }
+            });
+    } else {
+        for i in 0..n {
+            let (ur, vr) = rotate_point(i);
+            u_out[i] = ur;
+            v_out[i] = vr;
+        }
+    }
+}
+
+#[inline(never)]
+fn rotate_vector_field_into_f64(
+    u: &[f64],
+    v: &[f64],
+    cos_alpha: &[f64],
+    sin_alpha: &[f64],
+    u_out: &mut [f64],
+    v_out: &mut [f64],
+    inverse: bool,
+) {
+    rotate_vector_field_into_impl(u, v, cos_alpha, sin_alpha, u_out, v_out, inverse);
+}
+
+#[inline(never)]
+fn rotate_vector_field_into_f32(
+    u: &[f32],
+    v: &[f32],
+    cos_alpha: &[f32],
+    sin_alpha: &[f32],
+    u_out: &mut [f32],
+    v_out: &mut [f32],
+    inverse: bool,
+) {
+    rotate_vector_field_into_impl(u, v, cos_alpha, sin_alpha, u_out, v_out, inverse);
+}
 
 /// Rotate a 2D horizontal vector field `(u, v)` using OpenIFS `FPGEO` / `FPTENSOR`
 /// rotation cosines `(cos_alpha, sin_alpha)` (`fpgeo.F90:115-116`).
@@ -70,7 +143,6 @@ pub fn rotate_vector_field<T: FullposFloat>(
         ));
     }
 
-    let sgn = if inverse { -1.0_f64 } else { 1.0_f64 };
     let mut u_out = vec![T::ZERO; n];
     let mut v_out = vec![T::ZERO; n];
 
@@ -78,40 +150,123 @@ pub fn rotate_vector_field<T: FullposFloat>(
         return Ok((u_out, v_out));
     }
 
-    let rotate_point = |i: usize| -> (T, T) {
+    match (
+        T::as_float_slice(u),
+        T::as_float_slice(v),
+        T::as_float_slice(cos_alpha),
+        T::as_float_slice(sin_alpha),
+        T::as_float_slice_mut(&mut u_out),
+        T::as_float_slice_mut(&mut v_out),
+    ) {
+        (
+            FloatSliceRef::F64(u),
+            FloatSliceRef::F64(v),
+            FloatSliceRef::F64(c),
+            FloatSliceRef::F64(s),
+            FloatSliceMut::F64(uo),
+            FloatSliceMut::F64(vo),
+        ) => rotate_vector_field_into_f64(u, v, c, s, uo, vo, inverse),
+        (
+            FloatSliceRef::F32(u),
+            FloatSliceRef::F32(v),
+            FloatSliceRef::F32(c),
+            FloatSliceRef::F32(s),
+            FloatSliceMut::F32(uo),
+            FloatSliceMut::F32(vo),
+        ) => rotate_vector_field_into_f32(u, v, c, s, uo, vo, inverse),
+        _ => {}
+    }
+
+    Ok((u_out, v_out))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotate_tensor_field_into_impl<T: FullposFloat>(
+    t11: &[T],
+    t12: &[T],
+    t22: &[T],
+    cos_alpha: &[T],
+    sin_alpha: &[T],
+    o11: &mut [T],
+    o12: &mut [T],
+    o22: &mut [T],
+    inverse: bool,
+) {
+    let n = t11.len();
+    let m = cos_alpha.len();
+    let sgn = if inverse { -1.0_f64 } else { 1.0_f64 };
+
+    let rotate_point = |i: usize| -> (T, T, T) {
         let k = if m == n { i } else { i % m };
-        let ui = u[i].to_f64();
-        let vi = v[i].to_f64();
+        let a11 = t11[i].to_f64();
+        let a12 = t12[i].to_f64();
+        let a22 = t22[i].to_f64();
         let c = cos_alpha[k].to_f64();
         let s = sgn * sin_alpha[k].to_f64();
-        let ur = ui * c + vi * s;
-        let vr = -ui * s + vi * c;
-        (T::from_f64(ur), T::from_f64(vr))
+        let c2 = c * c;
+        let s2 = s * s;
+        let cs = c * s;
+        let r11 = c2 * a11 + 2.0 * cs * a12 + s2 * a22;
+        let r12 = (c2 - s2) * a12 + cs * (a22 - a11);
+        let r22 = s2 * a11 - 2.0 * cs * a12 + c2 * a22;
+        (T::from_f64(r11), T::from_f64(r12), T::from_f64(r22))
     };
 
     if should_parallelize(n) {
         const CHUNK: usize = 4_096;
-        u_out
-            .par_chunks_mut(CHUNK)
-            .zip(v_out.par_chunks_mut(CHUNK))
+        o11.par_chunks_mut(CHUNK)
+            .zip(o12.par_chunks_mut(CHUNK))
+            .zip(o22.par_chunks_mut(CHUNK))
             .enumerate()
-            .for_each(|(ch, (u_c, v_c))| {
+            .for_each(|(ch, ((c11, c12), c22))| {
                 let start = ch * CHUNK;
-                for lj in 0..u_c.len() {
-                    let (ur, vr) = rotate_point(start + lj);
-                    u_c[lj] = ur;
-                    v_c[lj] = vr;
+                for lj in 0..c11.len() {
+                    let (r11, r12, r22) = rotate_point(start + lj);
+                    c11[lj] = r11;
+                    c12[lj] = r12;
+                    c22[lj] = r22;
                 }
             });
     } else {
         for i in 0..n {
-            let (ur, vr) = rotate_point(i);
-            u_out[i] = ur;
-            v_out[i] = vr;
+            let (r11, r12, r22) = rotate_point(i);
+            o11[i] = r11;
+            o12[i] = r12;
+            o22[i] = r22;
         }
     }
+}
 
-    Ok((u_out, v_out))
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rotate_tensor_field_into_f64(
+    t11: &[f64],
+    t12: &[f64],
+    t22: &[f64],
+    cos_alpha: &[f64],
+    sin_alpha: &[f64],
+    o11: &mut [f64],
+    o12: &mut [f64],
+    o22: &mut [f64],
+    inverse: bool,
+) {
+    rotate_tensor_field_into_impl(t11, t12, t22, cos_alpha, sin_alpha, o11, o12, o22, inverse);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn rotate_tensor_field_into_f32(
+    t11: &[f32],
+    t12: &[f32],
+    t22: &[f32],
+    cos_alpha: &[f32],
+    sin_alpha: &[f32],
+    o11: &mut [f32],
+    o12: &mut [f32],
+    o22: &mut [f32],
+    inverse: bool,
+) {
+    rotate_tensor_field_into_impl(t11, t12, t22, cos_alpha, sin_alpha, o11, o12, o22, inverse);
 }
 
 /// Rotate a symmetric 2nd-order horizontal tensor field `T = [[t11, t12], [t12, t22]]`
@@ -161,7 +316,6 @@ pub fn rotate_tensor_field<T: FullposFloat>(
         ));
     }
 
-    let sgn = if inverse { -1.0_f64 } else { 1.0_f64 };
     let mut o11 = vec![T::ZERO; n];
     let mut o12 = vec![T::ZERO; n];
     let mut o22 = vec![T::ZERO; n];
@@ -170,44 +324,37 @@ pub fn rotate_tensor_field<T: FullposFloat>(
         return Ok((o11, o12, o22));
     }
 
-    let rotate_point = |i: usize| -> (T, T, T) {
-        let k = if m == n { i } else { i % m };
-        let a11 = t11[i].to_f64();
-        let a12 = t12[i].to_f64();
-        let a22 = t22[i].to_f64();
-        let c = cos_alpha[k].to_f64();
-        let s = sgn * sin_alpha[k].to_f64();
-        let c2 = c * c;
-        let s2 = s * s;
-        let cs = c * s;
-        let r11 = c2 * a11 + 2.0 * cs * a12 + s2 * a22;
-        let r12 = (c2 - s2) * a12 + cs * (a22 - a11);
-        let r22 = s2 * a11 - 2.0 * cs * a12 + c2 * a22;
-        (T::from_f64(r11), T::from_f64(r12), T::from_f64(r22))
-    };
-
-    if should_parallelize(n) {
-        const CHUNK: usize = 4_096;
-        o11.par_chunks_mut(CHUNK)
-            .zip(o12.par_chunks_mut(CHUNK))
-            .zip(o22.par_chunks_mut(CHUNK))
-            .enumerate()
-            .for_each(|(ch, ((c11, c12), c22))| {
-                let start = ch * CHUNK;
-                for lj in 0..c11.len() {
-                    let (r11, r12, r22) = rotate_point(start + lj);
-                    c11[lj] = r11;
-                    c12[lj] = r12;
-                    c22[lj] = r22;
-                }
-            });
-    } else {
-        for i in 0..n {
-            let (r11, r12, r22) = rotate_point(i);
-            o11[i] = r11;
-            o12[i] = r12;
-            o22[i] = r22;
-        }
+    match (
+        T::as_float_slice(t11),
+        T::as_float_slice(t12),
+        T::as_float_slice(t22),
+        T::as_float_slice(cos_alpha),
+        T::as_float_slice(sin_alpha),
+        T::as_float_slice_mut(&mut o11),
+        T::as_float_slice_mut(&mut o12),
+        T::as_float_slice_mut(&mut o22),
+    ) {
+        (
+            FloatSliceRef::F64(a11),
+            FloatSliceRef::F64(a12),
+            FloatSliceRef::F64(a22),
+            FloatSliceRef::F64(c),
+            FloatSliceRef::F64(s),
+            FloatSliceMut::F64(r11),
+            FloatSliceMut::F64(r12),
+            FloatSliceMut::F64(r22),
+        ) => rotate_tensor_field_into_f64(a11, a12, a22, c, s, r11, r12, r22, inverse),
+        (
+            FloatSliceRef::F32(a11),
+            FloatSliceRef::F32(a12),
+            FloatSliceRef::F32(a22),
+            FloatSliceRef::F32(c),
+            FloatSliceRef::F32(s),
+            FloatSliceMut::F32(r11),
+            FloatSliceMut::F32(r12),
+            FloatSliceMut::F32(r22),
+        ) => rotate_tensor_field_into_f32(a11, a12, a22, c, s, r11, r12, r22, inverse),
+        _ => {}
     }
 
     Ok((o11, o12, o22))

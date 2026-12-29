@@ -7,7 +7,15 @@
 //! - Native `f32` fast paths (never upcasting 137-level `f32` stacks to `f64`).
 //! - GIL release (`py.detach`) + Rayon parallelism + compact cached plans.
 
-use fullpos_kernels::horizontal::{
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use fullpos_core::constants::{RA, RDTDZ1};
+use fullpos_core::{
+    apply_optional_mask_to_nan, healpix_reorder_batch as rs_healpix_reorder_batch, FullposError,
+    HealpixGridSpec, HealpixOrder, ThermodynamicConstants,
+};
+use fullpos_horizontal::{
     apply_conservative_2nd_batch_with_mode as rs_apply_conservative_2nd_batch_with_mode,
     apply_conservative_2nd_single_with_mode as rs_apply_conservative_2nd_single_with_mode,
     apply_conservative_batch_with_mode as rs_apply_conservative_batch_with_mode,
@@ -23,17 +31,22 @@ use fullpos_kernels::horizontal::{
     apply_voronoi_single_with_mode as rs_apply_voronoi_single_with_mode,
     apply_voronoi_stats_batch_with_mode as rs_apply_voronoi_stats_batch_with_mode,
     apply_voronoi_stats_single_with_mode as rs_apply_voronoi_stats_single_with_mode,
+    calculate_cell_longest_diagonal_with_figure as rs_calculate_cell_longest_diagonal_with_figure,
     clip_physical_field as rs_clip_physical_field,
     correct_surface_orography_with_constants as rs_correct_surface_orography_with_constants,
     diagnose_sim_ref_max as rs_diagnose_sim_ref_max,
     diagnose_simulated_reflectivity as rs_diagnose_simulated_reflectivity,
     diagnose_surface_achmt_with_constants as rs_diagnose_surface_achmt_with_constants,
+    extract_healpix_same_nside_csr as rs_extract_healpix_same_nside_csr,
     fpavg_kernel as rs_fpavg_kernel, fphor12_clip as rs_fphor12_clip,
     fpint12_kernel as rs_fpint12_kernel, fpint4_kernel as rs_fpint4_kernel,
     fpint4x_kernel as rs_fpint4x_kernel, fpnear_kernel as rs_fpnear_kernel,
+    global_conservative_cache, global_healpix_cache, global_horizontal_cache, global_knn_cache,
+    global_restructure_cache, global_voronoi_cache, grid_cell_areas as rs_grid_cell_areas,
     grid_to_healpix_batch as rs_grid_to_healpix_batch,
     healpix_interpolate_batch as rs_healpix_interpolate_batch,
     healpix_interpolate_single as rs_healpix_interpolate_single,
+    healpix_pixel_latlon_rad as rs_healpix_pixel_latlon_rad,
     healpix_to_healpix_batch as rs_healpix_to_healpix_batch, horizontal_halo_kernel_batch_for_grid,
     horizontal_halo_kernel_for_grid, horizontal_masked_kernel_batch_field_major_for_grid,
     horizontal_masked_kernel_for_grid,
@@ -43,21 +56,9 @@ use fullpos_kernels::horizontal::{
     modify_precipitation_field as rs_modify_precipitation_field,
     modify_precipitation_field_batch as rs_modify_precipitation_field_batch,
     rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
-};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-
-use fullpos_core::constants::{RA, RDTDZ1};
-use fullpos_core::{FullposError, HealpixGridSpec, HealpixOrder, ThermodynamicConstants};
-use fullpos_horizontal::{
-    calculate_cell_longest_diagonal_with_figure as rs_calculate_cell_longest_diagonal_with_figure,
-    extract_healpix_same_nside_csr as rs_extract_healpix_same_nside_csr, global_conservative_cache,
-    global_healpix_cache, global_horizontal_cache, global_knn_cache, global_restructure_cache,
-    global_voronoi_cache, grid_cell_areas as rs_grid_cell_areas,
-    healpix_pixel_latlon_rad as rs_healpix_pixel_latlon_rad, validate_unrotated_lambert_south_pole,
-    AchmtOptions, ClipFieldOptions, ConservativeGrid, CsrWeights, DistanceWeighting, FeMesh,
-    FeOptions, FePlan, FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs, Fpint4Inputs,
-    Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod,
+    validate_unrotated_lambert_south_pole, AchmtOptions, ClipFieldOptions, ConservativeGrid,
+    CsrWeights, DistanceWeighting, FeMesh, FeOptions, FePlan, FeProjectionFail, FeQuadMode,
+    Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod,
     HorizontalSurfaceConstants as RustHorizontalSurfaceConstants, InterpolationMethod, KnnOptions,
     KnnPick, LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode,
     MonotonicMode, OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec,
@@ -65,11 +66,6 @@ use fullpos_horizontal::{
     VoronoiConfig, VoronoiStat, ZeroAllocFloat, DEFAULT_CLIMATE_FILTER_DELTA_M,
     DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
-use fullpos_kernels::core::{
-    apply_optional_mask_to_nan_typed as apply_optional_mask_to_nan,
-    healpix_reorder_batch_typed as rs_healpix_reorder_batch,
-};
-use fullpos_kernels::digest::FeDigest256 as PyFeDigest256;
 use numpy::{
     PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
     PyUntypedArrayMethods,
@@ -804,9 +800,7 @@ fn run_regular_batch_field_major_into_typed<'py, T: FfiFloat>(
             mono,
             parsed_polar,
         )?;
-        fullpos_kernels::horizontal::regular_plan_apply_batch_field_major_into(
-            &plan, vals, nfields, out_slice,
-        )
+        plan.apply_batch_field_major_into(vals, nfields, out_slice)
     })
     .map_err(error_to_py)?;
 
@@ -4559,6 +4553,8 @@ define_voronoi_batch_pyfn!(
     stat = "mean"
 );
 
+use fullpos_horizontal::fe::FeDigest256 as PyFeDigest256;
+
 /// Zero-copy borrowed connectivity slice supporting C-contiguous `u32`, `i32`, and `i64`
 /// arrays directly under Python's buffer protocol, with an owned fallback for non-contiguous
 /// or exotic integer inputs.
@@ -5525,12 +5521,7 @@ fn fe_interpolate_typed<'py, T: FfiFloat>(
         match nfields_opt {
             None => {
                 let mut out = vec![T::ZERO; plan.n_tgt()];
-                fullpos_kernels::horizontal::fe_apply_single_into_with_mode(
-                    &plan,
-                    input,
-                    &mut out,
-                    options.missing_mode,
-                )?;
+                plan.apply_single_into_with_mode(input, &mut out, options.missing_mode)?;
                 Ok::<Vec<T>, FullposError>(out)
             }
             Some(nf) => {
@@ -5538,13 +5529,7 @@ fn fe_interpolate_typed<'py, T: FfiFloat>(
                     FullposError::InvalidArgument("FE output batch size overflow".into())
                 })?;
                 let mut out = vec![T::ZERO; total];
-                fullpos_kernels::horizontal::fe_apply_batch_into_with_mode(
-                    &plan,
-                    input,
-                    nf,
-                    &mut out,
-                    options.missing_mode,
-                )?;
+                plan.apply_batch_into_with_mode(input, nf, &mut out, options.missing_mode)?;
                 Ok::<Vec<T>, FullposError>(out)
             }
         }

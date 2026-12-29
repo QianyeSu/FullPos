@@ -20,6 +20,7 @@ use fullpos_core::{
     active_rayon_threads, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut, FullposError,
     FullposFloat, Result,
 };
+use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{validate_top_down_field, VerticalOrder};
@@ -1338,7 +1339,18 @@ fn run_mcica_tiled<T: FullposFloat>(
             mcica_column_core(lj, lat, lon, has_nonfinite, scratch, &params, &mut tile);
         }
     };
-    crate::execution::run_tiles_with_scratch(tiles, par, &|| ColScratch::new(nlev), &run_tile);
+    if par {
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+        tiles.into_par_iter().for_each_init(
+            || scratch_pool.checkout(|| ColScratch::new(nlev)),
+            |scratch, tile| run_tile(scratch, tile),
+        );
+    } else {
+        let mut scratch = ColScratch::new(nlev);
+        tiles
+            .into_iter()
+            .for_each(|tile| run_tile(&mut scratch, tile));
+    }
 
     Ok(McicaBatch {
         kncldy,

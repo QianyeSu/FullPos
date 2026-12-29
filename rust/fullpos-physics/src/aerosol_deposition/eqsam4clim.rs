@@ -2115,7 +2115,11 @@ pub fn diagnose_eqsam4clim_ifs_batch_with_constants<T: FullposFloat>(
             tile.pad[lj] = T::from_f64(pad_val[lj]);
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }

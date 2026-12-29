@@ -3,14 +3,11 @@
 
 use fullpos_core::{HealpixGridSpec, HealpixOrder};
 use fullpos_horizontal::{
-    infer_cgrid_geometry as rs_infer_cgrid_geometry, CGridRegridMethod, CGridTarget, CGridView,
-    CoastlineMode, CoastlineSlip, ConservativeGrid, E3Slice, MissingValueMode, NorthFold,
-    StaggerWeighting,
-};
-use fullpos_kernels::horizontal::{
     agrid_to_cgrid as rs_agrid_to_cgrid, cgrid_divergence as rs_cgrid_divergence,
     cgrid_to_agrid as rs_cgrid_to_agrid, cgrid_vorticity as rs_cgrid_vorticity,
-    regrid_cgrid_vector as rs_regrid_cgrid_vector,
+    infer_cgrid_geometry as rs_infer_cgrid_geometry, regrid_cgrid_vector as rs_regrid_cgrid_vector,
+    CGridRegridMethod, CGridTarget, CGridView, CoastlineMode, CoastlineSlip, ConservativeGrid,
+    E3Slice, MissingValueMode, NorthFold, StaggerWeighting,
 };
 use numpy::Element;
 use pyo3::exceptions::PyValueError;

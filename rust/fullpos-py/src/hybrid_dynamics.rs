@@ -2,19 +2,17 @@
 //! `GPGRXYB`, `GPGRGEO`, `GPGRP`, `GPCTY`, `GPPWC`, `GPTCO3`) and bounded-memory
 //! `StreamingColumnTracerAccumulator`.
 
-use fullpos_kernels::vertical::{
-    diagnose_geopotential_gradient_batch, diagnose_pressure_gradient_force_batch,
-    gpcty_batch_with_constants, gpgrgeo_batch_with_constants, gpgrp_batch_with_constants,
-    gpgrxyb_batch_with_constants, gppwc_hybrid_batch_with_constants,
-    gppwc_presh_batch_with_constants, gptco3_delp_batch_with_constants,
-    gptco3_hybrid_batch_with_constants,
-};
 use std::collections::HashSet;
 
 use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_vertical::{
-    gphpre_extended_with_constants, HybridDynamicsConstants as RustHybridDynamicsConstants,
+    diagnose_geopotential_gradient_batch, diagnose_pressure_gradient_force_batch,
+    gpcty_batch_with_constants, gpgrgeo_batch_with_constants, gpgrp_batch_with_constants,
+    gpgrxyb_batch_with_constants, gphpre_extended_with_constants,
+    gppwc_hybrid_batch_with_constants, gppwc_presh_batch_with_constants,
+    gptco3_delp_batch_with_constants, gptco3_hybrid_batch_with_constants,
+    HybridDynamicsConstants as RustHybridDynamicsConstants,
     StreamingColumnTracerAccumulator as RsStreamingColumnTracerAccumulator,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};

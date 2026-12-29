@@ -23,6 +23,7 @@ use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, split_col_tiles, ColTileMut, FullposError,
     FullposFloat, Result,
 };
+use rayon::prelude::*;
 
 use crate::aerosol::{
     rh_table_index, ALF_532_BC, ALF_532_DD, ALF_532_SS, ALF_532_SU, ALF_550_BC, ALF_550_DD,
@@ -1238,7 +1239,11 @@ pub fn diagnose_liquid_effective_radius_batch_with_constants<T: FullposFloat>(
             store_tile(&mut tile, k, &out_buf, len);
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1516,7 +1521,11 @@ pub fn diagnose_ice_effective_radius_batch_with_constants<T: FullposFloat>(
             store_tile(&mut tile, k, &out_buf, len);
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -2059,7 +2068,11 @@ pub fn diagnose_cdnc_activation_batch_with_constants<T: FullposFloat>(
             store_cdnc_tile(&mut tile, k, &out, len, warm_phase, ice_phase);
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(batch)
 }
@@ -2222,7 +2235,11 @@ pub fn diagnose_cdnc_activation_climatology_batch_with_constants<T: FullposFloat
             store_cdnc_tile(&mut tile, k, &out, len, warm_phase, ice_phase);
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(batch)
 }

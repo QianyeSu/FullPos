@@ -17,6 +17,15 @@ pub enum FloatSliceRef<'a> {
     F64(&'a [f64]),
 }
 
+/// Mutably borrowed precision-tagged view of a homogeneous `f32` or `f64` slice.
+#[derive(Debug)]
+pub enum FloatSliceMut<'a> {
+    /// Single-precision mutable slice (`&mut [f32]`).
+    F32(&'a mut [f32]),
+    /// Double-precision mutable slice (`&mut [f64]`).
+    F64(&'a mut [f64]),
+}
+
 /// Floating-point scalar trait supported natively across FULLPOS kernels.
 ///
 /// OpenIFS CY49R1 supports both single (`f32`, `JPRS`) and double (`f64`, `JPRD`)
@@ -64,6 +73,9 @@ pub trait FullposFloat: Copy + Clone + Send + Sync + PartialOrd + Debug + 'stati
 
     /// View `slice` as a typed [`FloatSliceRef`] without runtime `TypeId` or raw pointer casts.
     fn as_float_slice(slice: &[Self]) -> FloatSliceRef<'_>;
+
+    /// View `slice` as a typed [`FloatSliceMut`] without runtime `TypeId` or raw pointer casts.
+    fn as_float_slice_mut(slice: &mut [Self]) -> FloatSliceMut<'_>;
 }
 
 impl FullposFloat for f32 {
@@ -105,6 +117,11 @@ impl FullposFloat for f32 {
     fn as_float_slice(slice: &[Self]) -> FloatSliceRef<'_> {
         FloatSliceRef::F32(slice)
     }
+
+    #[inline(always)]
+    fn as_float_slice_mut(slice: &mut [Self]) -> FloatSliceMut<'_> {
+        FloatSliceMut::F32(slice)
+    }
 }
 
 impl FullposFloat for f64 {
@@ -145,5 +162,10 @@ impl FullposFloat for f64 {
     #[inline(always)]
     fn as_float_slice(slice: &[Self]) -> FloatSliceRef<'_> {
         FloatSliceRef::F64(slice)
+    }
+
+    #[inline(always)]
+    fn as_float_slice_mut(slice: &mut [Self]) -> FloatSliceMut<'_> {
+        FloatSliceMut::F64(slice)
     }
 }

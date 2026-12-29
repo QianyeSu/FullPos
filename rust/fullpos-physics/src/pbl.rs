@@ -1291,7 +1291,11 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         self.tracker.done_count = self.tracker.done.iter().filter(|&&d| d != 0).count();
     }
 }
@@ -2423,7 +2427,11 @@ impl<T: FullposFloat> PblDispatch for LayerRiKernel<'_, T> {
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -2652,7 +2660,11 @@ impl<T: FullposFloat> PblDispatch for TurbEdrKernel<'_, T> {
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -2968,7 +2980,11 @@ impl<T: FullposFloat> PblDispatch for CatEllrodKernel<'_, T> {
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -3483,7 +3499,11 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                 any_below_zmax_top.store(true, Ordering::Relaxed);
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         self.tracker.done_count += newly_done.load(Ordering::Relaxed);
         if self.low_rows_active && !any_below_zmax_top.load(Ordering::Relaxed) {
             self.low_rows_active = false;
@@ -3756,7 +3776,11 @@ impl<T: FullposFloat> PblDispatch for TofdKernel<'_, T> {
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }

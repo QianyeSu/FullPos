@@ -8,12 +8,10 @@
 //! - Python GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled ocean kernels.
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
-use fullpos_kernels::vertical::{
+use fullpos_vertical::ocean::{
     ocean_conservative_remap_depth_strided, ocean_potential_density_typed,
     ocean_sigma_to_depth_strided, ocean_vertical_interp_depth_strided,
     ocean_vertical_interp_isopycnal_strided, ocean_vertical_interp_sigma_strided,
-};
-use fullpos_vertical::ocean::{
     IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode, StridedLayout,
     SurfaceLayout,
 };

@@ -12,12 +12,11 @@ crate-type = ["cdylib"]
 
 [features]
 default = ["physics"]
-physics = ["dep:fullpos-physics", "fullpos-kernels/physics"]
+physics = ["dep:fullpos-physics"]
 
 [dependencies]
 fullpos-core.workspace = true
 fullpos-horizontal.workspace = true
-fullpos-kernels = { workspace = true, default-features = false }
 fullpos-physics = { workspace = true, optional = true }
 fullpos-spectral.workspace = true
 fullpos-vertical.workspace = true

@@ -17,6 +17,7 @@ use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile_f64, min_nan, split_col_tiles,
     ColTileMut, FullposError, FullposFloat, Result,
 };
+use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min, NO_LEVEL_U32};
 use crate::execution::{adaptive_tile_plan, validate_top_down_fields, VerticalOrder};
@@ -266,7 +267,11 @@ pub fn diagnose_low_level_edr_batch<T: FullposFloat>(
             }
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
 
     Ok(out)
 }
@@ -1042,20 +1047,34 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
             sub_off += sub_w;
         }
     };
-    crate::execution::run_tiles_with_scratch(
-        tiles,
-        par,
-        &|| {
-            ExcuMicroTileScratch::new(
-                max_micro_cap,
-                nlev,
-                phr_lw.is_some(),
-                phr_sw.is_some(),
-                pri.is_some(),
-            )
-        },
-        &run_tile,
-    );
+    if par {
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+        tiles.into_par_iter().for_each_init(
+            || {
+                scratch_pool.checkout(|| {
+                    ExcuMicroTileScratch::new(
+                        max_micro_cap,
+                        nlev,
+                        phr_lw.is_some(),
+                        phr_sw.is_some(),
+                        pri.is_some(),
+                    )
+                })
+            },
+            |mt, tile| run_tile(mt, tile),
+        );
+    } else {
+        let mut mt = ExcuMicroTileScratch::new(
+            max_micro_cap,
+            nlev,
+            phr_lw.is_some(),
+            phr_sw.is_some(),
+            pri.is_some(),
+        );
+        for tile in tiles {
+            run_tile(&mut mt, tile);
+        }
+    }
 
     Ok(out)
 }

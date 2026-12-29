@@ -14,7 +14,7 @@ use std::mem::MaybeUninit;
 
 use rayon::prelude::*;
 
-use crate::precision::{FullposFloat, PAR_WORK_THRESHOLD};
+use crate::precision::{FloatSliceMut, FloatSliceRef, FullposFloat, PAR_WORK_THRESHOLD};
 use crate::streaming::{for_each_col_tile_work, should_parallelize};
 
 const MASK_PAR_THRESHOLD: usize = 16_384;
@@ -23,6 +23,88 @@ const TRANSPOSE_BLOCK_3D: usize = 16;
 const PACK_TILE_C: usize = 64;
 const PACK_TILE_K: usize = 16;
 const STITCH_CHUNK_BYTES: usize = 262_144;
+
+fn mask_all_valid(mask: &[bool]) -> bool {
+    if mask.len() >= MASK_PAR_THRESHOLD && crate::streaming::should_parallelize(mask.len()) {
+        mask.par_iter().all(|&ok| ok)
+    } else {
+        mask.iter().all(|&ok| ok)
+    }
+}
+
+fn apply_mask_into_impl<T: FullposFloat>(
+    values: &[T],
+    nfields: usize,
+    nsrc: usize,
+    mask: &[bool],
+    out: &mut [T],
+) {
+    let nan = T::from_f64(f64::NAN);
+    if values.len() >= MASK_PAR_THRESHOLD
+        && nsrc > 0
+        && crate::streaming::should_parallelize(values.len())
+    {
+        if mask.len() == values.len() {
+            out.par_chunks_mut(MASK_PAR_THRESHOLD)
+                .zip(values.par_chunks(MASK_PAR_THRESHOLD))
+                .zip(mask.par_chunks(MASK_PAR_THRESHOLD))
+                .for_each(|((dst_c, src_c), m_c)| {
+                    for ((dst, &v), &ok) in dst_c.iter_mut().zip(src_c.iter()).zip(m_c.iter()) {
+                        *dst = if ok { v } else { nan };
+                    }
+                });
+        } else {
+            out.par_chunks_exact_mut(nsrc)
+                .zip(values.par_chunks_exact(nsrc))
+                .for_each(|(dst_row, src_row)| {
+                    for ((dst, &v), &ok) in dst_row.iter_mut().zip(src_row.iter()).zip(mask.iter())
+                    {
+                        *dst = if ok { v } else { nan };
+                    }
+                });
+        }
+        return;
+    }
+    if mask.len() == nsrc {
+        if nsrc > 0 {
+            for (dst_row, src_row) in out
+                .chunks_exact_mut(nsrc)
+                .zip(values.chunks_exact(nsrc))
+                .take(nfields)
+            {
+                for ((dst, &v), &ok) in dst_row.iter_mut().zip(src_row.iter()).zip(mask.iter()) {
+                    *dst = if ok { v } else { nan };
+                }
+            }
+        }
+    } else {
+        for ((dst, &v), &ok) in out.iter_mut().zip(values.iter()).zip(mask.iter()) {
+            *dst = if ok { v } else { nan };
+        }
+    }
+}
+
+#[inline(never)]
+fn apply_optional_mask_to_nan_into_f64(
+    values: &[f64],
+    nfields: usize,
+    nsrc: usize,
+    mask: &[bool],
+    out: &mut [f64],
+) {
+    apply_mask_into_impl(values, nfields, nsrc, mask, out);
+}
+
+#[inline(never)]
+fn apply_optional_mask_to_nan_into_f32(
+    values: &[f32],
+    nfields: usize,
+    nsrc: usize,
+    mask: &[bool],
+    out: &mut [f32],
+) {
+    apply_mask_into_impl(values, nfields, nsrc, mask, out);
+}
 
 /// Apply an optional validity mask (`true` = valid, `false` = invalid/NaN) across `nfields`
 /// fields of length `nsrc`, returning `None` when no mask is supplied or all entries are valid.
@@ -33,56 +115,21 @@ pub fn apply_optional_mask_to_nan<T: FullposFloat>(
     mask: Option<&[bool]>,
 ) -> Option<Vec<T>> {
     let m = mask?;
-    let all_valid =
-        if m.len() >= MASK_PAR_THRESHOLD && crate::streaming::should_parallelize(m.len()) {
-            m.par_iter().all(|&ok| ok)
-        } else {
-            m.iter().all(|&ok| ok)
-        };
-    if all_valid {
+    if mask_all_valid(m) {
         return None;
     }
-    let nan = T::from_f64(f64::NAN);
-    if values.len() >= MASK_PAR_THRESHOLD
-        && nsrc > 0
-        && crate::streaming::should_parallelize(values.len())
-    {
-        let mut masked = vec![T::ZERO; values.len()];
-        if m.len() == values.len() {
-            masked
-                .par_chunks_mut(MASK_PAR_THRESHOLD)
-                .zip(values.par_chunks(MASK_PAR_THRESHOLD))
-                .zip(m.par_chunks(MASK_PAR_THRESHOLD))
-                .for_each(|((dst_c, src_c), m_c)| {
-                    for ((dst, &v), &ok) in dst_c.iter_mut().zip(src_c.iter()).zip(m_c.iter()) {
-                        *dst = if ok { v } else { nan };
-                    }
-                });
-        } else {
-            masked
-                .par_chunks_exact_mut(nsrc)
-                .zip(values.par_chunks_exact(nsrc))
-                .for_each(|(dst_row, src_row)| {
-                    for ((dst, &v), &ok) in dst_row.iter_mut().zip(src_row.iter()).zip(m.iter()) {
-                        *dst = if ok { v } else { nan };
-                    }
-                });
+    let mut masked = vec![T::ZERO; values.len()];
+    match (
+        T::as_float_slice(values),
+        T::as_float_slice_mut(&mut masked),
+    ) {
+        (FloatSliceRef::F64(src), FloatSliceMut::F64(dst)) => {
+            apply_optional_mask_to_nan_into_f64(src, nfields, nsrc, m, dst);
         }
-        return Some(masked);
-    }
-    let mut masked = Vec::with_capacity(values.len());
-    if m.len() == nsrc {
-        if nsrc > 0 {
-            for row in values.chunks_exact(nsrc).take(nfields) {
-                for (&v, &ok) in row.iter().zip(m.iter()) {
-                    masked.push(if ok { v } else { nan });
-                }
-            }
+        (FloatSliceRef::F32(src), FloatSliceMut::F32(dst)) => {
+            apply_optional_mask_to_nan_into_f32(src, nfields, nsrc, m, dst);
         }
-    } else {
-        for (&v, &ok) in values.iter().zip(m.iter()) {
-            masked.push(if ok { v } else { nan });
-        }
+        _ => {}
     }
     Some(masked)
 }
@@ -734,6 +781,253 @@ pub unsafe fn unpack_strided_2d<T: Copy + Send + Sync>(
     // SAFETY: Every element `0..nelem` of `tmp` was initialized across disjoint row tiles.
     let tmp_init = unsafe { assume_init_vec(tmp) };
     unpack_c_contiguous(&tmp_init, n_outer, nlev, n_inner, layout)
+}
+
+/// Concrete `opt-level = 3` `u8` specialization of [`pack_c_contiguous`].
+#[inline(never)]
+pub fn pack_c_contiguous_u8(
+    src: &[u8],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u8> {
+    pack_c_contiguous(src, n_outer, nlev, n_inner, layout, |x| x)
+}
+
+/// Concrete `opt-level = 3` `u32` specialization of [`pack_c_contiguous`].
+#[inline(never)]
+pub fn pack_c_contiguous_u32(
+    src: &[u32],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u32> {
+    pack_c_contiguous(src, n_outer, nlev, n_inner, layout, |x| x)
+}
+
+/// Concrete `opt-level = 3` `u64` specialization of [`pack_c_contiguous`].
+#[inline(never)]
+pub fn pack_c_contiguous_u64(
+    src: &[u64],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u64> {
+    pack_c_contiguous(src, n_outer, nlev, n_inner, layout, |x| x)
+}
+
+/// Concrete `opt-level = 3` `f64 -> f32` specialization of [`pack_c_contiguous`].
+#[inline(never)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "explicit IEEE f64-to-f32 narrowing conversion requested by caller"
+)]
+pub fn pack_c_contiguous_f64_to_f32(
+    src: &[f64],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<f32> {
+    pack_c_contiguous(src, n_outer, nlev, n_inner, layout, |x| x as f32)
+}
+
+/// Concrete `opt-level = 3` `f32 -> f64` specialization of [`pack_c_contiguous`].
+#[inline(never)]
+pub fn pack_c_contiguous_f32_to_f64(
+    src: &[f32],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<f64> {
+    pack_c_contiguous(src, n_outer, nlev, n_inner, layout, f64::from)
+}
+
+/// Concrete `opt-level = 3` `u8` specialization of [`pack_strided`].
+///
+/// # Safety
+/// Same safety contract as [`pack_strided`].
+#[inline(never)]
+pub unsafe fn pack_strided_u8(
+    src_p: SyncConstBytePtr,
+    shape: &[usize],
+    strides: &[isize],
+    v_axis: usize,
+    layout: ColumnLayout,
+) -> Vec<u8> {
+    // SAFETY: Caller upholds `pack_strided` safety contract for `u8` elements.
+    unsafe { pack_strided::<u8, u8>(src_p, shape, strides, v_axis, layout, |x| x) }
+}
+
+/// Concrete `opt-level = 3` `u32` specialization of [`pack_strided`].
+///
+/// # Safety
+/// Same safety contract as [`pack_strided`].
+#[inline(never)]
+pub unsafe fn pack_strided_u32(
+    src_p: SyncConstBytePtr,
+    shape: &[usize],
+    strides: &[isize],
+    v_axis: usize,
+    layout: ColumnLayout,
+) -> Vec<u32> {
+    // SAFETY: Caller upholds `pack_strided` safety contract for `u32` elements.
+    unsafe { pack_strided::<u32, u32>(src_p, shape, strides, v_axis, layout, |x| x) }
+}
+
+/// Concrete `opt-level = 3` `u64` specialization of [`pack_strided`].
+///
+/// # Safety
+/// Same safety contract as [`pack_strided`].
+#[inline(never)]
+pub unsafe fn pack_strided_u64(
+    src_p: SyncConstBytePtr,
+    shape: &[usize],
+    strides: &[isize],
+    v_axis: usize,
+    layout: ColumnLayout,
+) -> Vec<u64> {
+    // SAFETY: Caller upholds `pack_strided` safety contract for `u64` elements.
+    unsafe { pack_strided::<u64, u64>(src_p, shape, strides, v_axis, layout, |x| x) }
+}
+
+/// Concrete `opt-level = 3` `f64 -> f32` specialization of [`pack_strided`].
+///
+/// # Safety
+/// Same safety contract as [`pack_strided`].
+#[inline(never)]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "explicit IEEE f64-to-f32 narrowing conversion requested by caller"
+)]
+pub unsafe fn pack_strided_f64_to_f32(
+    src_p: SyncConstBytePtr,
+    shape: &[usize],
+    strides: &[isize],
+    v_axis: usize,
+    layout: ColumnLayout,
+) -> Vec<f32> {
+    // SAFETY: Caller upholds `pack_strided` safety contract for `f64` source elements.
+    unsafe { pack_strided::<f64, f32>(src_p, shape, strides, v_axis, layout, |x| x as f32) }
+}
+
+/// Concrete `opt-level = 3` `f32 -> f64` specialization of [`pack_strided`].
+///
+/// # Safety
+/// Same safety contract as [`pack_strided`].
+#[inline(never)]
+pub unsafe fn pack_strided_f32_to_f64(
+    src_p: SyncConstBytePtr,
+    shape: &[usize],
+    strides: &[isize],
+    v_axis: usize,
+    layout: ColumnLayout,
+) -> Vec<f64> {
+    // SAFETY: Caller upholds `pack_strided` safety contract for `f32` source elements.
+    unsafe { pack_strided::<f32, f64>(src_p, shape, strides, v_axis, layout, f64::from) }
+}
+
+/// Concrete `opt-level = 3` `u8` specialization of [`unpack_c_contiguous`].
+#[inline(never)]
+pub fn unpack_c_contiguous_u8(
+    src: &[u8],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u8> {
+    unpack_c_contiguous(src, n_outer, nlev, n_inner, layout)
+}
+
+/// Concrete `opt-level = 3` `u32` specialization of [`unpack_c_contiguous`].
+#[inline(never)]
+pub fn unpack_c_contiguous_u32(
+    src: &[u32],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u32> {
+    unpack_c_contiguous(src, n_outer, nlev, n_inner, layout)
+}
+
+/// Concrete `opt-level = 3` `u64` specialization of [`unpack_c_contiguous`].
+#[inline(never)]
+pub fn unpack_c_contiguous_u64(
+    src: &[u64],
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u64> {
+    unpack_c_contiguous(src, n_outer, nlev, n_inner, layout)
+}
+
+/// Concrete `opt-level = 3` `u8` specialization of [`unpack_strided_2d`].
+///
+/// # Safety
+/// Same safety contract as [`unpack_strided_2d`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn unpack_strided_2d_u8(
+    src_p: SyncConstBytePtr,
+    rows: usize,
+    cols: usize,
+    s0: isize,
+    s1: isize,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u8> {
+    // SAFETY: Caller upholds `unpack_strided_2d` safety contract for `u8` elements.
+    unsafe { unpack_strided_2d::<u8>(src_p, rows, cols, s0, s1, n_outer, nlev, n_inner, layout) }
+}
+
+/// Concrete `opt-level = 3` `u32` specialization of [`unpack_strided_2d`].
+///
+/// # Safety
+/// Same safety contract as [`unpack_strided_2d`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn unpack_strided_2d_u32(
+    src_p: SyncConstBytePtr,
+    rows: usize,
+    cols: usize,
+    s0: isize,
+    s1: isize,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u32> {
+    // SAFETY: Caller upholds `unpack_strided_2d` safety contract for `u32` elements.
+    unsafe { unpack_strided_2d::<u32>(src_p, rows, cols, s0, s1, n_outer, nlev, n_inner, layout) }
+}
+
+/// Concrete `opt-level = 3` `u64` specialization of [`unpack_strided_2d`].
+///
+/// # Safety
+/// Same safety contract as [`unpack_strided_2d`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn unpack_strided_2d_u64(
+    src_p: SyncConstBytePtr,
+    rows: usize,
+    cols: usize,
+    s0: isize,
+    s1: isize,
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    layout: ColumnLayout,
+) -> Vec<u64> {
+    // SAFETY: Caller upholds `unpack_strided_2d` safety contract for `u64` elements.
+    unsafe { unpack_strided_2d::<u64>(src_p, rows, cols, s0, s1, n_outer, nlev, n_inner, layout) }
 }
 
 /// Copy a C-contiguous `src` slab into `dst` at `starts` using Rayon parallel byte chunks.

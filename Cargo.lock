@@ -307,18 +307,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fullpos-kernels"
-version = "0.8.0"
-dependencies = [
- "fullpos-core",
- "fullpos-horizontal",
- "fullpos-physics",
- "fullpos-spectral",
- "fullpos-vertical",
- "rayon",
-]
-
-[[package]]
 name = "fullpos-physics"
 version = "0.8.0"
 dependencies = [
@@ -333,7 +321,6 @@ version = "0.8.0"
 dependencies = [
  "fullpos-core",
  "fullpos-horizontal",
- "fullpos-kernels",
  "fullpos-physics",
  "fullpos-spectral",
  "fullpos-vertical",

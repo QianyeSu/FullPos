@@ -7,11 +7,11 @@
 //! - `diagnose_ivt`
 //! - `diagnose_column_energy`
 
-use fullpos_kernels::vertical::{
+use fullpos_vertical::{
     column_integral_strided_with_constants, diagnose_column_energy_strided_with_constants,
     diagnose_ivt_strided_with_constants, diagnose_tcwv_strided_with_constants,
+    ColumnIntegralConfig, ThermodynamicConstants, ZeroAllocFloat,
 };
-use fullpos_vertical::{ColumnIntegralConfig, ThermodynamicConstants, ZeroAllocFloat};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 

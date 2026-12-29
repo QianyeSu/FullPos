@@ -1160,7 +1160,11 @@ pub fn diagnose_supsat_batch_with_constants<T: FullposFloat>(
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }
@@ -1642,7 +1646,11 @@ pub fn diagnose_cloud_satadj_batch_with_constants<T: FullposFloat>(
                 }
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(out)
     })
 }

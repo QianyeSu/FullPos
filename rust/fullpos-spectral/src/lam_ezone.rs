@@ -637,13 +637,13 @@ impl LamEzonePlan {
         out_field: &mut [T],
         par_rows: bool,
     ) {
-        #[inline(never)]
-        fn run_x_blocks_dyn<T: FullposFloat>(
+        #[inline]
+        fn run_x_blocks<T: FullposFloat, F: Fn(usize, &mut [T]) + Sync>(
             ci_rows: &mut [T],
             ny: usize,
             nx_ext: usize,
             par_rows: bool,
-            f: &(dyn Fn(usize, &mut [T]) + Sync),
+            f: F,
         ) {
             if par_rows && ny * nx_ext >= PAR_WORK_THRESHOLD {
                 let n_threads = fullpos_core::active_rayon_threads().max(1);
@@ -661,23 +661,12 @@ impl LamEzonePlan {
         }
 
         #[inline]
-        fn run_x_blocks<T: FullposFloat, F: Fn(usize, &mut [T]) + Sync>(
-            ci_rows: &mut [T],
-            ny: usize,
-            nx_ext: usize,
-            par_rows: bool,
-            f: F,
-        ) {
-            run_x_blocks_dyn(ci_rows, ny, nx_ext, par_rows, &f);
-        }
-
-        #[inline(never)]
-        fn run_y_rows_dyn<T: FullposFloat>(
+        fn run_y_rows<T: FullposFloat, F: Fn(usize, &mut [T]) + Sync>(
             ext_rows: &mut [T],
             ey: usize,
             nx_ext: usize,
             par_rows: bool,
-            f: &(dyn Fn(usize, &mut [T]) + Sync),
+            f: F,
         ) {
             if par_rows && ey * nx_ext >= PAR_WORK_THRESHOLD {
                 ext_rows
@@ -689,17 +678,6 @@ impl LamEzonePlan {
                     f(k, dst_row);
                 }
             }
-        }
-
-        #[inline]
-        fn run_y_rows<T: FullposFloat, F: Fn(usize, &mut [T]) + Sync>(
-            ext_rows: &mut [T],
-            ey: usize,
-            nx_ext: usize,
-            par_rows: bool,
-            f: F,
-        ) {
-            run_y_rows_dyn(ext_rows, ey, nx_ext, par_rows, &f);
         }
 
         let g = self.geometry;

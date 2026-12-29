@@ -27,6 +27,7 @@ use fullpos_core::thermo_constants::{
     ThermodynamicConstants,
 };
 use fullpos_core::{clamp_max_nan, clamp_nan, split_col_tiles, ColTileMut};
+use rayon::prelude::*;
 
 use crate::execution::{adaptive_tile_plan, validate_top_down_field, VerticalOrder};
 
@@ -1602,7 +1603,11 @@ fn run_3bin_tiles<T: FullposFloat, F: Fn(usize) -> [f64; 3] + Sync>(
             tile.set_local(2, lj, T::from_f64(flx[2]));
         }
     };
-    crate::execution::run_tiles(tiles, par, &run_tile);
+    if par {
+        tiles.into_par_iter().for_each(run_tile);
+    } else {
+        tiles.into_iter().for_each(run_tile);
+    }
     Ok(())
 }
 
@@ -2770,7 +2775,11 @@ impl<T: FullposFloat> AerosolDispatch for Optics550Kernel<'_, T> {
                 *dst = T::from_f64(col_aod[lj]);
             }
         };
-        crate::execution::run_tiles(tiles, par, &run_tile);
+        if par {
+            tiles.into_par_iter().for_each(run_tile);
+        } else {
+            tiles.into_iter().for_each(run_tile);
+        }
         Ok(())
     }
 }
@@ -3217,12 +3226,16 @@ impl<T: FullposFloat> AerosolDispatch for Lidar532Kernel<'_, T> {
                 }
             }
         };
-        crate::execution::run_tiles_with_scratch(
-            tiles,
-            par,
-            &|| Lidar532TileScratch::new(nlev),
-            &run_tile,
-        );
+        if par {
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| Lidar532TileScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
+        } else {
+            let mut sc = Lidar532TileScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
+        }
         Ok(())
     }
 }

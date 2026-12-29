@@ -3,11 +3,10 @@
 
 use fullpos_horizontal::vector::ZeroAllocFloat;
 use fullpos_horizontal::{
-    curvilinear_rotation_angles as rs_curvilinear_rotation_angles, MissingValueMode,
-};
-use fullpos_kernels::horizontal::{
     apply_weights_csr_vector as rs_apply_weights_csr_vector,
-    cartesian_3d_to_uv as rs_cartesian_3d_to_uv, uv_to_cartesian_3d as rs_uv_to_cartesian_3d,
+    cartesian_3d_to_uv as rs_cartesian_3d_to_uv,
+    curvilinear_rotation_angles as rs_curvilinear_rotation_angles,
+    uv_to_cartesian_3d as rs_uv_to_cartesian_3d, MissingValueMode,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;

@@ -3,14 +3,12 @@
 
 use fullpos_core::FullposFloat;
 use fullpos_horizontal::frame::{
-    frame_count_2d, frame_count_reduced, frame_indices_2d as rs_frame_indices_2d,
-    frame_indices_reduced as rs_frame_indices_reduced,
+    frame_count_2d, frame_count_reduced, frame_expand_2d_batch, frame_expand_reduced_batch,
+    frame_extract_2d_batch, frame_extract_reduced_batch, frame_indices_2d as rs_frame_indices_2d,
+    frame_indices_reduced as rs_frame_indices_reduced, frame_mask_2d_batch,
+    frame_mask_reduced_batch,
 };
 use fullpos_horizontal::vector::ZeroAllocFloat;
-use fullpos_kernels::horizontal::{
-    frame_expand_2d_batch, frame_expand_reduced_batch, frame_extract_2d_batch,
-    frame_extract_reduced_batch, frame_mask_2d_batch, frame_mask_reduced_batch,
-};
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;

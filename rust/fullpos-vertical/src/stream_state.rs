@@ -2061,15 +2061,17 @@ fn run_col_tile_1d<T: FullposFloat, C: ThermoConstSource, L>(
     }
 }
 
-#[inline(never)]
-fn dispatch_phi_tiles_1d_dyn(
+#[inline]
+fn dispatch_phi_tiles_1d<F>(
     phi_half: &mut [f64],
     ncol: usize,
     chunk_levels: usize,
     stream_tile: usize,
     phi_full_out: Option<&mut [f64]>,
-    run_tile: &(dyn Fn(usize, &mut [f64], Option<&mut [f64]>) + Sync),
-) {
+    run_tile: F,
+) where
+    F: Fn(usize, &mut [f64], Option<&mut [f64]>) + Sync,
+{
     let out_chunk_elems = stream_tile * chunk_levels;
     if should_parallelize(ncol * chunk_levels) {
         match phi_full_out {
@@ -2097,27 +2099,6 @@ fn dispatch_phi_tiles_1d_dyn(
 }
 
 #[inline]
-fn dispatch_phi_tiles_1d<F>(
-    phi_half: &mut [f64],
-    ncol: usize,
-    chunk_levels: usize,
-    stream_tile: usize,
-    phi_full_out: Option<&mut [f64]>,
-    run_tile: F,
-) where
-    F: Fn(usize, &mut [f64], Option<&mut [f64]>) + Sync,
-{
-    dispatch_phi_tiles_1d_dyn(
-        phi_half,
-        ncol,
-        chunk_levels,
-        stream_tile,
-        phi_full_out,
-        &run_tile,
-    );
-}
-
-#[inline]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_phi_rows_strided<F>(
     phi_half: &mut [f64],
@@ -2131,30 +2112,6 @@ fn dispatch_phi_rows_strided<F>(
 ) where
     F: Fn(usize, usize, &mut [f64], Option<&mut [f64]>) + Sync,
 {
-    dispatch_phi_rows_strided_dyn(
-        phi_half,
-        ncol,
-        chunk_levels,
-        n_outer,
-        n_inner,
-        stream_tile,
-        phi_full_out,
-        &run_row,
-    );
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn dispatch_phi_rows_strided_dyn(
-    phi_half: &mut [f64],
-    ncol: usize,
-    chunk_levels: usize,
-    n_outer: usize,
-    n_inner: usize,
-    stream_tile: usize,
-    phi_full_out: Option<&mut [f64]>,
-    run_row: &(dyn Fn(usize, usize, &mut [f64], Option<&mut [f64]>) + Sync),
-) {
     if let Some(out_slice) = phi_full_out {
         let out_o_len = chunk_levels * n_inner;
         if should_parallelize(ncol * chunk_levels) && n_outer > 1 {

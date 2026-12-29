@@ -20,13 +20,12 @@ use rayon::prelude::*;
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{adaptive_tile_plan, eval_chunks_1d, try_eval_chunks_1d};
 
-#[inline(never)]
-#[allow(clippy::type_complexity)]
-fn eval_chunks_1d_pair_dyn<T: Send>(
+#[inline]
+fn eval_chunks_1d_pair<T: Send, F: Fn(usize, &mut [T], &mut [T]) -> Result<()> + Sync>(
     a: &mut [T],
     b: &mut [T],
     work_items: usize,
-    f: &(dyn Fn(usize, &mut [T], &mut [T]) -> Result<()> + Sync),
+    f: F,
 ) -> Result<()> {
     if should_parallelize(work_items) {
         a.par_chunks_mut(STREAM_TILE_COLS)
@@ -39,16 +38,6 @@ fn eval_chunks_1d_pair_dyn<T: Send>(
             .enumerate()
             .try_for_each(|(tile_idx, (ta, tb))| f(tile_idx * STREAM_TILE_COLS, ta, tb))
     }
-}
-
-#[inline]
-fn eval_chunks_1d_pair<T: Send, F: Fn(usize, &mut [T], &mut [T]) -> Result<()> + Sync>(
-    a: &mut [T],
-    b: &mut [T],
-    work_items: usize,
-    f: F,
-) -> Result<()> {
-    eval_chunks_1d_pair_dyn(a, b, work_items, &f)
 }
 
 /// Number of IFS surface tiles (`1..=10`); tile indices outside this range have no resistance branch.

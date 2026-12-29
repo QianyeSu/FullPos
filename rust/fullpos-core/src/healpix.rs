@@ -954,6 +954,34 @@ fn reorder_width<W: Copy + Send + Sync>(
     }
 }
 
+#[repr(C, align(4))]
+#[derive(Clone, Copy)]
+struct Raw4([std::mem::MaybeUninit<u8>; 4]);
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct Raw8([std::mem::MaybeUninit<u8>; 8]);
+
+#[inline(never)]
+fn reorder_width_4(
+    values: &[Raw4],
+    nfields: usize,
+    spec: HealpixGridSpec,
+    plan: &HealpixReorderPlan,
+) -> Vec<Raw4> {
+    reorder_width(values, nfields, spec, plan)
+}
+
+#[inline(never)]
+fn reorder_width_8(
+    values: &[Raw8],
+    nfields: usize,
+    spec: HealpixGridSpec,
+    plan: &HealpixReorderPlan,
+) -> Vec<Raw8> {
+    reorder_width(values, nfields, spec, plan)
+}
+
 /// Permute a batch `(nfields, npix)` of HEALPix fields between `Ring` and `Nested` ordering.
 pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
     values: &[T],
@@ -961,14 +989,6 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
     spec: HealpixGridSpec,
     to_order: HealpixOrder,
 ) -> Result<Vec<T>> {
-    #[repr(C, align(4))]
-    #[derive(Clone, Copy)]
-    struct Raw4([std::mem::MaybeUninit<u8>; 4]);
-
-    #[repr(C, align(8))]
-    #[derive(Clone, Copy)]
-    struct Raw8([std::mem::MaybeUninit<u8>; 8]);
-
     let Some(plan) = prepare_healpix_reorder(values.len(), nfields, spec, to_order)? else {
         return Ok(values.to_vec());
     };
@@ -977,10 +997,10 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
     if size == 4 && align == std::mem::align_of::<Raw4>() && !std::mem::needs_drop::<T>() {
         // SAFETY: `T` is `Copy` with identical 4-byte size/alignment to `Raw4`, `MaybeUninit<u8>`
         // preserves uninitialized padding bytes and pointer provenance without inspecting bits, and
-        // `reorder_width` returns a `Vec<Raw4>` matching `Vec<T>`'s allocator layout.
+        // `reorder_width_4` returns a `Vec<Raw4>` matching `Vec<T>`'s allocator layout.
         let src =
             unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Raw4>(), values.len()) };
-        let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
+        let mut out = std::mem::ManuallyDrop::new(reorder_width_4(src, nfields, spec, &plan));
         // SAFETY: `out` has identical 4-byte size, alignment, and non-drop layout as `T`,
         // and ownership was transferred into `ManuallyDrop` to prevent double-free.
         return Ok(unsafe {
@@ -990,10 +1010,10 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
     if size == 8 && align == std::mem::align_of::<Raw8>() && !std::mem::needs_drop::<T>() {
         // SAFETY: `T` is `Copy` with identical 8-byte size/alignment to `Raw8`, `MaybeUninit<u8>`
         // preserves uninitialized padding bytes and pointer provenance without inspecting bits, and
-        // `reorder_width` returns a `Vec<Raw8>` matching `Vec<T>`'s allocator layout.
+        // `reorder_width_8` returns a `Vec<Raw8>` matching `Vec<T>`'s allocator layout.
         let src =
             unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<Raw8>(), values.len()) };
-        let mut out = std::mem::ManuallyDrop::new(reorder_width(src, nfields, spec, &plan));
+        let mut out = std::mem::ManuallyDrop::new(reorder_width_8(src, nfields, spec, &plan));
         // SAFETY: `out` has identical 8-byte size, alignment, and non-drop layout as `T`,
         // and ownership was transferred into `ManuallyDrop` to prevent double-free.
         return Ok(unsafe {

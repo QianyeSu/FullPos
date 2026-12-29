@@ -2236,6 +2236,91 @@ impl KnnPlan {
         }
     }
 
+    #[inline(never)]
+    fn apply_field_into_f64(
+        &self,
+        values: &[f64],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+        out: &mut [f64],
+        allow_par: bool,
+    ) {
+        self.apply_field_into(values, src_mask, missing_mode, out, allow_par);
+    }
+
+    #[inline(never)]
+    fn apply_field_into_f32(
+        &self,
+        values: &[f32],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+        out: &mut [f32],
+        allow_par: bool,
+    ) {
+        self.apply_field_into(values, src_mask, missing_mode, out, allow_par);
+    }
+
+    fn apply_batch_into_impl<T: FullposFloat>(
+        &self,
+        values: &[T],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        per_field_mask: bool,
+        missing_mode: MissingValueMode,
+        out: &mut [T],
+    ) {
+        let n_threads = fullpos_core::active_rayon_threads();
+        if nfields > 1
+            && should_parallelize(out.len().saturating_add(self.nnz().saturating_mul(nfields)))
+        {
+            let par_inner = nfields < n_threads;
+            out.par_chunks_exact_mut(self.n_tgt)
+                .zip(values.par_chunks_exact(self.n_src))
+                .enumerate()
+                .for_each(|(f, (out_f, src_f))| {
+                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
+                    self.apply_field_into(src_f, mask_f, missing_mode, out_f, par_inner);
+                });
+        } else if nfields > 1 {
+            for (f, (out_f, src_f)) in out
+                .chunks_exact_mut(self.n_tgt)
+                .zip(values.chunks_exact(self.n_src))
+                .enumerate()
+            {
+                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
+                self.apply_field_into(src_f, mask_f, missing_mode, out_f, false);
+            }
+        } else {
+            self.apply_field_into(values, src_mask, missing_mode, out, true);
+        }
+    }
+
+    #[inline(never)]
+    fn apply_batch_into_f64(
+        &self,
+        values: &[f64],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        per_field_mask: bool,
+        missing_mode: MissingValueMode,
+        out: &mut [f64],
+    ) {
+        self.apply_batch_into_impl(values, nfields, src_mask, per_field_mask, missing_mode, out);
+    }
+
+    #[inline(never)]
+    fn apply_batch_into_f32(
+        &self,
+        values: &[f32],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        per_field_mask: bool,
+        missing_mode: MissingValueMode,
+        out: &mut [f32],
+    ) {
+        self.apply_batch_into_impl(values, nfields, src_mask, per_field_mask, missing_mode, out);
+    }
+
     /// Apply KNN interpolation to a single field (`len == n_src`) in native `f32` or `f64`.
     pub fn apply_single<T: FullposFloat>(
         &self,
@@ -2258,7 +2343,15 @@ impl KnnPlan {
             }
         }
         let mut out = vec![T::ZERO; self.n_tgt];
-        self.apply_field_into(values, src_mask, missing_mode, &mut out, true);
+        match (T::as_float_slice(values), T::as_float_slice_mut(&mut out)) {
+            (fullpos_core::FloatSliceRef::F64(src), fullpos_core::FloatSliceMut::F64(dst)) => {
+                self.apply_field_into_f64(src, src_mask, missing_mode, dst, true);
+            }
+            (fullpos_core::FloatSliceRef::F32(src), fullpos_core::FloatSliceMut::F32(dst)) => {
+                self.apply_field_into_f32(src, src_mask, missing_mode, dst, true);
+            }
+            _ => {}
+        }
         Ok(out)
     }
 
@@ -2285,29 +2378,28 @@ impl KnnPlan {
             return Ok(out);
         }
 
-        let n_threads = fullpos_core::active_rayon_threads();
-        if nfields > 1
-            && should_parallelize(out_len.saturating_add(self.nnz().saturating_mul(nfields)))
-        {
-            let par_inner = nfields < n_threads;
-            out.par_chunks_exact_mut(self.n_tgt)
-                .zip(values.par_chunks_exact(self.n_src))
-                .enumerate()
-                .for_each(|(f, (out_f, src_f))| {
-                    let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
-                    self.apply_field_into(src_f, mask_f, missing_mode, out_f, par_inner);
-                });
-        } else if nfields > 1 {
-            for (f, (out_f, src_f)) in out
-                .chunks_exact_mut(self.n_tgt)
-                .zip(values.chunks_exact(self.n_src))
-                .enumerate()
-            {
-                let mask_f = slice_mask_for_field(src_mask, per_field_mask, f, self.n_src);
-                self.apply_field_into(src_f, mask_f, missing_mode, out_f, false);
+        match (T::as_float_slice(values), T::as_float_slice_mut(&mut out)) {
+            (fullpos_core::FloatSliceRef::F64(src), fullpos_core::FloatSliceMut::F64(dst)) => {
+                self.apply_batch_into_f64(
+                    src,
+                    nfields,
+                    src_mask,
+                    per_field_mask,
+                    missing_mode,
+                    dst,
+                );
             }
-        } else {
-            self.apply_field_into(values, src_mask, missing_mode, &mut out, true);
+            (fullpos_core::FloatSliceRef::F32(src), fullpos_core::FloatSliceMut::F32(dst)) => {
+                self.apply_batch_into_f32(
+                    src,
+                    nfields,
+                    src_mask,
+                    per_field_mask,
+                    missing_mode,
+                    dst,
+                );
+            }
+            _ => {}
         }
         Ok(out)
     }

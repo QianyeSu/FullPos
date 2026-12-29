@@ -7,7 +7,7 @@
 //! - `Sl3dPlan` (`from_pressure`, `from_hybrid`, `apply`) for zero-redundant-weight
 //!   multi-variable Dataset interpolation.
 
-use fullpos_kernels::vertical::{
+use fullpos_vertical::sl3d::{
     apply_qm_limiter as rs_apply_qm_limiter,
     sl3d_interpolate_hybrid_into_with_options as rs_sl3d_interpolate_hybrid_into,
     sl3d_interpolate_hybrid_many_into_with_options as rs_sl3d_interpolate_hybrid_many_into,
@@ -425,38 +425,23 @@ impl PySl3dPlan {
         }
         let out_pts = expected_out_pts(self.inner.n_pts(), opts.two_dimensional, opts.nlev_out)?;
         let s = buf.as_slice();
-        let expected_len = nbatch
-            .checked_mul(out_pts)
-            .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
         if let Some(out_arr) = out.filter(|v| !v.is_none()) {
+            let expected_len = nbatch
+                .checked_mul(out_pts)
+                .ok_or_else(|| value_err("output buffer length overflows usize".to_string()))?;
             let mut out_rw = borrow_mut_c_array::<T>(out_arr, T::DTYPE_NAME, "out", expected_len)?;
             let out_slice = out_rw
                 .as_slice_mut()
                 .map_err(|e| value_err(format!("out buffer error: {e}")))?;
             detach_scoped(py, || {
-                fullpos_kernels::vertical::sl3d_plan_apply_batch_into_with_options(
-                    &self.inner,
-                    s,
-                    nbatch,
-                    out_slice,
-                    opts,
-                )
+                self.inner
+                    .apply_batch_into_with_options(s, nbatch, out_slice, opts)
             })
             .map_err(error_to_py)?;
             return Ok(out_arr.clone());
         }
-        let out_vec = detach_scoped(py, || {
-            let mut out_vec = vec![T::ZERO; expected_len];
-            fullpos_kernels::vertical::sl3d_plan_apply_batch_into_with_options(
-                &self.inner,
-                s,
-                nbatch,
-                &mut out_vec,
-                opts,
-            )?;
-            Ok(out_vec)
-        })
-        .map_err(error_to_py)?;
+        let out_vec = detach_scoped(py, || self.inner.apply_batch_with_options(s, nbatch, opts))
+            .map_err(error_to_py)?;
         out_to_py(py, out_vec, batched, nbatch, out_pts)
     }
 }

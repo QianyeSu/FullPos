@@ -594,7 +594,7 @@ struct ApplySpectralScratch {
     y_m: ScratchMat,
 }
 
-fn apply_spectral_source_into<T: FullposFloat>(
+fn apply_spectral_source_into_impl<T: FullposFloat>(
     source: StretchedBlockSource<'_>,
     coeffs: &[T],
     nfld: usize,
@@ -707,6 +707,43 @@ fn apply_spectral_source_into<T: FullposFloat>(
         f0 = f1;
     }
     Ok(())
+}
+
+#[inline(never)]
+fn apply_spectral_source_into_f64(
+    source: StretchedBlockSource<'_>,
+    coeffs: &[f64],
+    nfld: usize,
+    out: &mut [f64],
+) -> Result<()> {
+    apply_spectral_source_into_impl(source, coeffs, nfld, out)
+}
+
+#[inline(never)]
+fn apply_spectral_source_into_f32(
+    source: StretchedBlockSource<'_>,
+    coeffs: &[f32],
+    nfld: usize,
+    out: &mut [f32],
+) -> Result<()> {
+    apply_spectral_source_into_impl(source, coeffs, nfld, out)
+}
+
+fn apply_spectral_source_into<T: FullposFloat>(
+    source: StretchedBlockSource<'_>,
+    coeffs: &[T],
+    nfld: usize,
+    out: &mut [T],
+) -> Result<()> {
+    match (T::as_float_slice(coeffs), T::as_float_slice_mut(out)) {
+        (fullpos_core::FloatSliceRef::F64(c), fullpos_core::FloatSliceMut::F64(o)) => {
+            apply_spectral_source_into_f64(source, c, nfld, o)
+        }
+        (fullpos_core::FloatSliceRef::F32(c), fullpos_core::FloatSliceMut::F32(o)) => {
+            apply_spectral_source_into_f32(source, c, nfld, o)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Spectral coefficient offsets `m_offsets[m]` for `m = 0..=nsmax` in standard `ecTrans` 1D layout.

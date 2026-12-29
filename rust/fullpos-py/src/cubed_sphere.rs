@@ -1,14 +1,13 @@
 //! PyO3 bindings for Pure-Rust 6-panel gnomonic Cubed-Sphere geometry,
 //! watertight dual connectivity, and exact spherical conservative remapping.
 
-use fullpos_kernels::horizontal::apply_csr_batch;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use fullpos_core::constants::RA;
 use fullpos_core::{HealpixGridSpec, HealpixOrder};
 use fullpos_horizontal::{
-    global_cubed_sphere_conservative_cache, ConservativeGrid, CubedSphereLayout,
+    apply_csr_batch, global_cubed_sphere_conservative_cache, ConservativeGrid, CubedSphereLayout,
     CubedSphereOrConservative, CubedSphereSpec, MissingValueMode,
 };
 use pyo3::exceptions::PyValueError;

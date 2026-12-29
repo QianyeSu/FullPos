@@ -993,12 +993,18 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
                 sub_off += sub_w;
             }
         };
-        crate::execution::run_tiles_with_scratch(
-            tiles,
-            par,
-            &|| AscentMicroTileScratch::new(max_micro_cap, nlev),
-            &run_tile,
-        );
+        if par {
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| AscentMicroTileScratch::new(max_micro_cap, nlev)),
+                |mt, tile| run_tile(mt, tile),
+            );
+        } else {
+            let mut mt = AscentMicroTileScratch::new(max_micro_cap, nlev);
+            for tile in tiles {
+                run_tile(&mut mt, tile);
+            }
+        }
         Ok(out)
     })
 }

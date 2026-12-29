@@ -2,17 +2,15 @@
 //! aerosol/gas dry deposition + gravitational settling diagnostics.
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_kernels::physics::{
+use fullpos_physics::aerosol_deposition::{
     diagnose_aerosol_dry_deposition_velocity_batch_with_constants,
     diagnose_aerosol_gravitational_settling_batch_with_constants,
     diagnose_drydep_laminar_resistance_batch_with_constants,
     diagnose_drydep_season_landuse_batch_with_constants,
     diagnose_drydep_surface_resistance_batch_with_constants,
     diagnose_eqsam4clim_batch_with_constants, diagnose_eqsam4clim_ifs_batch_with_constants,
-    diagnose_gas_dry_deposition_velocity_batch_with_constants,
-};
-use fullpos_physics::aerosol_deposition::{
-    AerosolDryDepScheme, DryDepSeasonScheme, DryDepositionConstants as RustDryDepositionConstants,
+    diagnose_gas_dry_deposition_velocity_batch_with_constants, AerosolDryDepScheme,
+    DryDepSeasonScheme, DryDepositionConstants as RustDryDepositionConstants,
     Eqsam4ClimConstants as RustEqsam4ClimConstants, GasDryDepScheme, LaminarResScheme,
     SurfResScheme,
 };

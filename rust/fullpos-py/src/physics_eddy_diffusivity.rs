@@ -2,14 +2,12 @@
 //! and `VDFEXCU` upper-level / PBL vertical eddy diffusivity with stratospheric short-tail
 //! diffusion.
 
-use fullpos_kernels::physics::{
-    diagnose_eddy_diffusivity_batch_with_constants, diagnose_low_level_edr_batch,
-};
 use std::collections::HashSet;
 
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::convection::NO_LEVEL_U32;
 use fullpos_physics::eddy_diffusivity::{
+    diagnose_eddy_diffusivity_batch_with_constants, diagnose_low_level_edr_batch,
     EddyDiffusivityConstants as RustEddyDiffusivityConstants,
     LowLevelEdrConfig as RustLowLevelEdrConfig,
 };

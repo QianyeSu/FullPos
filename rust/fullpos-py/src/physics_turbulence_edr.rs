@@ -3,12 +3,11 @@
 
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::FullposFloat;
-use fullpos_kernels::physics::{diagnose_multilayer_edr_batch, diagnose_upper_level_edr_batch};
 use fullpos_physics::turbulence_edr::{
-    CatIndexCurve, DiagTurbClimatology, DiagTurbResolution, LowLevelWindInput,
-    MultiLayerCatIndices, MultiLayerEdrConstants as RustMultiLayerEdrConstants, PressureLevels,
-    UpperConvectiveGwdInput, UpperF3dInput, UpperGradKinematicsInput,
-    UpperLevelEdrConstants as RustUpperLevelEdrConstants,
+    diagnose_multilayer_edr_batch, diagnose_upper_level_edr_batch, CatIndexCurve,
+    DiagTurbClimatology, DiagTurbResolution, LowLevelWindInput, MultiLayerCatIndices,
+    MultiLayerEdrConstants as RustMultiLayerEdrConstants, PressureLevels, UpperConvectiveGwdInput,
+    UpperF3dInput, UpperGradKinematicsInput, UpperLevelEdrConstants as RustUpperLevelEdrConstants,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;

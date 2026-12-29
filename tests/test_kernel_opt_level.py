@@ -1,4 +1,4 @@
-"""Regression tests for opt-level=3 kernel separation and LLVM IR minsize detection."""
+"""Regression tests for opt-level=3 core kernel profiles and LLVM IR minsize detection."""
 
 from __future__ import annotations
 
@@ -19,61 +19,65 @@ def _load_tool_module(name: str, filename: str):
     return mod
 
 
-def test_cargo_profiles_preserve_opt3_kernels_and_optz_pyo3() -> None:
+def test_cargo_profiles_preserve_opt3_core_and_optz_pyo3() -> None:
     checker = _load_tool_module("check_kernel_opt_level", "check_kernel_opt_level.py")
     errors = checker.check_cargo_profiles(REPO_ROOT)
     assert errors == [], f"Unexpected Cargo profile errors: {errors}"
 
 
-def test_fast_verify_registers_fullpos_kernels() -> None:
-    fast_verify = _load_tool_module("fast_verify", "fast_verify.py")
-    assert "fullpos-kernels" in fast_verify.PURE_RUST_CRATES
-    assert "fullpos-kernels" in fast_verify.CRATE_DEPENDENTS["fullpos-core"]
-    assert fast_verify.CRATE_DEPENDENTS["fullpos-kernels"] == (
-        "fullpos-kernels",
-        "fullpos-py",
+def test_cargo_profile_check_rejects_core_opt_level_downgrade(tmp_path: pathlib.Path) -> None:
+    checker = _load_tool_module("check_kernel_opt_level", "check_kernel_opt_level.py")
+    cargo_toml = tmp_path / "Cargo.toml"
+    cargo_toml.write_text(
+        "[profile.release]\n"
+        "opt-level = 3\n"
+        "codegen-units = 4\n"
+        "[profile.release.package.fullpos-core]\n"
+        "opt-level = 2\n"
+        "[profile.release.package.fullpos-py]\n"
+        'opt-level = "z"\n'
+        "[profile.release.package.pyo3]\n"
+        'opt-level = "z"\n'
+        "[profile.release.package.numpy]\n"
+        'opt-level = "z"\n'
+        "[profile.dist]\n"
+        'inherits = "release"\n'
+        "[profile.dist.package.fullpos-py]\n"
+        'opt-level = "z"\n'
+        "[profile.dist.package.pyo3]\n"
+        'opt-level = "z"\n'
+        "[profile.dist.package.numpy]\n"
+        'opt-level = "z"\n',
+        encoding="utf-8",
     )
-
-    plan = fast_verify.build_verification_plan(
-        ["rust/fullpos-kernels/src/horizontal.rs"],
-        event_name="pull_request",
-        repo_private=False,
-        input_full_matrix=False,
-        pr_has_full_ci_label=False,
-    )
-    assert plan.tier == "L2"
-    assert plan.rust_quality is True
-    assert plan.rust_test is True
-    assert plan.python_test is True
-    assert plan.rust_crates == ("fullpos-kernels",)
-    assert plan.rust_test_args == "-p fullpos-kernels"
+    errors = checker.check_cargo_profiles(tmp_path)
+    assert any("fullpos-core" in err for err in errors)
 
 
-def test_llvm_ir_audit_catches_minsize_regression(tmp_path: pathlib.Path) -> None:
+def test_llvm_ir_inspector_catches_minsize_regression(tmp_path: pathlib.Path) -> None:
     checker = _load_tool_module("check_kernel_opt_level", "check_kernel_opt_level.py")
 
     clean_ll = tmp_path / "clean.ll"
     clean_ll.write_text(
-        'define void @_RNvNtCs1234_18fullpos_horizontal10projection19rotate_vector_field() unnamed_addr #0 {\n'
+        "define void @_RNvNtCs1234_18fullpos_horizontal10projection28rotate_vector_field_into_f64() unnamed_addr #0 {\n"
         "  ret void\n"
         "}\n"
         'attributes #0 = { nounwind uwtable "target-cpu"="x86-64" }\n',
         encoding="utf-8",
     )
-    clean_report = checker.audit_llvm_ir_files([clean_ll])
+    clean_report = checker.inspect_llvm_ir_files([clean_ll])
     assert clean_report.opt_fullpos_defs == 1
     assert clean_report.minsize_hot_violations == ()
-    assert clean_report.minsize_kernel_violations == ()
 
     regressed_ll = tmp_path / "regressed.ll"
     regressed_ll.write_text(
-        'define void @_RNvNtCs1234_18fullpos_horizontal10projection19rotate_vector_field() unnamed_addr #0 {\n'
+        "define void @_RNvNtCs1234_18fullpos_horizontal10projection28rotate_vector_field_into_f64() unnamed_addr #0 {\n"
         "  ret void\n"
         "}\n"
         'attributes #0 = { minsize optsize nounwind uwtable "target-cpu"="x86-64" }\n',
         encoding="utf-8",
     )
-    bad_report = checker.audit_llvm_ir_files([regressed_ll])
+    bad_report = checker.inspect_llvm_ir_files([regressed_ll])
     assert bad_report.opt_fullpos_defs == 0
     assert len(bad_report.minsize_hot_violations) == 1
-    assert "rotate_vector_field" in bad_report.minsize_hot_violations[0]
+    assert "rotate_vector_field_into_f64" in bad_report.minsize_hot_violations[0]
