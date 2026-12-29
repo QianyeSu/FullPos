@@ -1,5 +1,7 @@
 //! Execution capabilities and cache-tiled pointwise evaluation for `fullpos-physics`.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::{active_rayon_threads, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
@@ -264,17 +266,25 @@ fn check_bottom_up_tile<T: FullposFloat>(
     start: usize,
     prev: &mut [f64],
     order: VerticalOrder,
+    has_invalid_geom: &AtomicBool,
+    has_invalid_p: &AtomicBool,
 ) -> Result<()> {
     let w = prev.len();
+    let mut tile_invalid = false;
     match order {
         VerticalOrder::Geopotential => {
+            for slot in prev.iter_mut() {
+                if !slot.is_finite() {
+                    *slot = f64::NAN;
+                }
+            }
             for lk in (0..chunk_levels).rev() {
                 let row = &slice[lk * ncol + start..lk * ncol + start + w];
                 for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
                     let cur = v.to_f64();
                     if cur.is_finite() {
                         let lower = *slot;
-                        if lower.is_finite() && lower > cur {
+                        if cur < lower {
                             return Err(top_down_order_err(
                                 caller,
                                 k_start + lk,
@@ -286,18 +296,28 @@ fn check_bottom_up_tile<T: FullposFloat>(
                             ));
                         }
                         *slot = cur;
+                    } else {
+                        tile_invalid = true;
                     }
                 }
             }
+            if tile_invalid {
+                has_invalid_geom.store(true, Ordering::Relaxed);
+            }
         }
         VerticalOrder::Pressure => {
+            for slot in prev.iter_mut() {
+                if !(*slot > 0.0 && slot.is_finite()) {
+                    *slot = f64::NAN;
+                }
+            }
             for lk in (0..chunk_levels).rev() {
                 let row = &slice[lk * ncol + start..lk * ncol + start + w];
                 for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
                     let cur = v.to_f64();
-                    if cur.is_finite() && cur > 0.0 {
+                    if cur > 0.0 && cur.is_finite() {
                         let lower = *slot;
-                        if lower > 0.0 && lower < cur {
+                        if cur > lower {
                             return Err(top_down_order_err(
                                 caller,
                                 k_start + lk,
@@ -309,8 +329,13 @@ fn check_bottom_up_tile<T: FullposFloat>(
                             ));
                         }
                         *slot = cur;
+                    } else {
+                        tile_invalid = true;
                     }
                 }
+            }
+            if tile_invalid {
+                has_invalid_p.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -325,8 +350,15 @@ fn commit_bottom_up_tile<T: FullposFloat>(
     slice: &[T],
     dst: &mut [f64],
     order: VerticalOrder,
+    has_invalid: bool,
 ) {
     let exit_row = &slice[start..start + dst.len()];
+    if !has_invalid {
+        for (slot, v) in dst.iter_mut().zip(exit_row) {
+            *slot = v.to_f64();
+        }
+        return;
+    }
     match order {
         VerticalOrder::Geopotential => {
             for (lj, (slot, v)) in dst.iter_mut().zip(exit_row).enumerate() {
@@ -347,12 +379,12 @@ fn commit_bottom_up_tile<T: FullposFloat>(
         VerticalOrder::Pressure => {
             for (lj, (slot, v)) in dst.iter_mut().zip(exit_row).enumerate() {
                 let f = v.to_f64();
-                if f.is_finite() && f > 0.0 {
+                if f > 0.0 && f.is_finite() {
                     *slot = f;
                 } else {
                     for lk in 1..chunk_levels {
                         let cur = slice[lk * ncol + start + lj].to_f64();
-                        if cur.is_finite() && cur > 0.0 {
+                        if cur > 0.0 && cur.is_finite() {
                             *slot = cur;
                             break;
                         }
@@ -368,18 +400,23 @@ fn commit_bottom_up_tile<T: FullposFloat>(
 /// Validates all provided fields in a single tiled sweep (leaving every `last_finite`
 /// buffer completely unmutated on error), then commits exit-row samples in parallel
 /// pairs via [`adaptive_tile_plan`] and `par_chunks_mut`.
+///
+/// Returns `Ok(has_invalid_pressure)` where `has_invalid_pressure` is `true` iff any
+/// [`VerticalOrder::Pressure`] field in `fields` contained a non-finite or non-positive value.
 pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
     caller: &str,
     k_start: usize,
     chunk_levels: usize,
     ncol: usize,
     fields: &mut [BottomUpOrderField<'_, T>],
-) -> Result<()> {
+) -> Result<bool> {
     if chunk_levels == 0 || ncol == 0 || fields.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
     let n_tiles = ncol.div_ceil(tile_cols);
+    let has_invalid_geom = AtomicBool::new(false);
+    let has_invalid_p = AtomicBool::new(false);
 
     {
         let ro_fields: &[BottomUpOrderField<'_, T>] = fields;
@@ -399,6 +436,8 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
                     start,
                     &mut prev[..w],
                     f.order,
+                    &has_invalid_geom,
+                    &has_invalid_p,
                 )?;
             }
             Ok(())
@@ -410,17 +449,28 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
         }
     }
 
+    let invalid_geom = has_invalid_geom.load(Ordering::Relaxed);
+    let invalid_p = has_invalid_p.load(Ordering::Relaxed);
+
     let mut pairs = fields.chunks_exact_mut(2);
     for pair in pairs.by_ref() {
         if let [f0, f1] = pair {
             let s0 = f0.slice;
             let o0 = f0.order;
+            let inv0 = match o0 {
+                VerticalOrder::Geopotential => invalid_geom,
+                VerticalOrder::Pressure => invalid_p,
+            };
             let s1 = f1.slice;
             let o1 = f1.order;
+            let inv1 = match o1 {
+                VerticalOrder::Geopotential => invalid_geom,
+                VerticalOrder::Pressure => invalid_p,
+            };
             let commit_pair = |(tile_idx, (d0, d1)): (usize, (&mut [f64], &mut [f64]))| {
                 let start = tile_idx * tile_cols;
-                commit_bottom_up_tile(chunk_levels, ncol, start, s0, d0, o0);
-                commit_bottom_up_tile(chunk_levels, ncol, start, s1, d1, o1);
+                commit_bottom_up_tile(chunk_levels, ncol, start, s0, d0, o0, inv0);
+                commit_bottom_up_tile(chunk_levels, ncol, start, s1, d1, o1, inv1);
             };
             if par {
                 f0.last_finite[..ncol]
@@ -440,8 +490,12 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
     if let [rem] = pairs.into_remainder() {
         let s0 = rem.slice;
         let o0 = rem.order;
+        let inv0 = match o0 {
+            VerticalOrder::Geopotential => invalid_geom,
+            VerticalOrder::Pressure => invalid_p,
+        };
         let commit_one = |(tile_idx, d0): (usize, &mut [f64])| {
-            commit_bottom_up_tile(chunk_levels, ncol, tile_idx * tile_cols, s0, d0, o0);
+            commit_bottom_up_tile(chunk_levels, ncol, tile_idx * tile_cols, s0, d0, o0, inv0);
         };
         if par {
             rem.last_finite[..ncol]
@@ -455,7 +509,7 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
                 .for_each(commit_one);
         }
     }
-    Ok(())
+    Ok(invalid_p)
 }
 
 #[cfg(test)]
@@ -477,6 +531,34 @@ mod tests {
                 p[lk * ncol + j] = p_val + (j % 5) as f64;
             }
         }
+        // First verify clean chunk returns Ok(false) and updates via branchless exit-row copy.
+        let mut clean_g = vec![10_000.0_f64; ncol];
+        let mut clean_p = vec![105_000.0_f64; ncol];
+        let has_inv_clean = validate_and_update_bottom_up_chunks(
+            "fused_test",
+            4,
+            chunk_levels,
+            ncol,
+            &mut [
+                BottomUpOrderField {
+                    name: "geom",
+                    slice: &geom,
+                    last_finite: &mut clean_g,
+                    order: VerticalOrder::Geopotential,
+                },
+                BottomUpOrderField {
+                    name: "p",
+                    slice: &p,
+                    last_finite: &mut clean_p,
+                    order: VerticalOrder::Pressure,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(!has_inv_clean);
+        assert_eq!(clean_g[0], geom[0]);
+        assert_eq!(clean_p[ncol - 1], p[ncol - 1]);
+
         // Inject nonpositive exit-row pressure & NaN exit-row geopotential on specific columns,
         // plus an all-masked column that must retain its prior chunk state.
         p[13] = 0.0;
@@ -491,7 +573,7 @@ mod tests {
         let mut last_p = vec![105_000.0_f64; ncol];
         last_p[3] = 0.0; // nonpositive seed must be ignored by ordering check
 
-        validate_and_update_bottom_up_chunks(
+        let has_inv_dirty = validate_and_update_bottom_up_chunks(
             "fused_test",
             4,
             chunk_levels,
@@ -512,6 +594,7 @@ mod tests {
             ],
         )
         .unwrap();
+        assert!(has_inv_dirty);
 
         assert_eq!(last_p[13], p[ncol + 13]);
         assert_eq!(last_p[137], p[ncol + 137]);

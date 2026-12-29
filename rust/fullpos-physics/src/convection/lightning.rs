@@ -545,7 +545,7 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
                     .to_string(),
             ));
         }
-        validate_and_update_bottom_up_chunks(
+        let _ = validate_and_update_bottom_up_chunks(
             "StreamingLightningAccumulator::feed_chunk",
             k_start,
             chunk_levels,
