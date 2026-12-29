@@ -394,8 +394,16 @@ def _prepare_height_request(
     """Normalize height-target inputs into the Python request for native FULLPOS."""
     if target_name not in {"height_above_orography", "height_above_sea", "flight_level"}:
         raise ValueError(f"unsupported height target {target_name!r}")
-    normalized_levels = _normalize_height_levels(levels)
-    normalized_target_levels_m = np.asarray(target_levels_m, dtype=np.float64).reshape(-1)
+    if target_name == "flight_level":
+        normalized_levels = _normalize_flight_levels(levels)
+        normalized_target_levels_m = np.asarray(target_levels_m, dtype=np.float64).reshape(-1)
+    else:
+        normalized_levels = _normalize_height_levels(levels)
+        normalized_target_levels_m = (
+            normalized_levels
+            if target_levels_m is levels
+            else _normalize_height_levels(target_levels_m)
+        )
     if normalized_target_levels_m.shape != normalized_levels.shape:
         raise ValueError("target_levels_m must have the same shape as levels")
     if not np.isfinite(normalized_target_levels_m).all():
@@ -458,7 +466,10 @@ def _normalize_nonnegative_levels(levels, *, label: str, noun: str) -> np.ndarra
 
 def _normalize_height_levels(levels) -> np.ndarray:
     """Normalize above-orography or above-sea target heights in metres."""
-    return _normalize_nonnegative_levels(levels, label="height-above-orography", noun="target height")
+    levels_si, _ = convert_to_si(levels, "height", name="levels")
+    return _normalize_nonnegative_levels(
+        levels_si, label="height-above-orography", noun="target height"
+    )
 
 
 def _normalize_flight_levels(levels) -> np.ndarray:

@@ -1106,3 +1106,237 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
         np.testing.assert_allclose(ce_da["dse"].values, ce_ref[0], rtol=1e-11, atol=1e-12)
 
     assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught)
+
+
+def test_pint_dask_dataarray_vertical_interpolate_stays_lazy_all_targets() -> None:
+    da = pytest.importorskip("dask.array")
+    pint = pytest.importorskip("pint")
+    ureg = pint.UnitRegistry()
+    st = _make_vertical_state(seed=305)
+
+    u_pd = xr.DataArray(
+        ureg.Quantity(da.from_array(st["u_np"], chunks=(6, 2, 5)), "m/s"),
+        dims=st["u_si"].dims,
+        coords=st["u_si"].coords,
+        name="u",
+        attrs={"GRIB_pv": st["pv_coeff"]},
+    )
+    v_pd = xr.DataArray(
+        ureg.Quantity(da.from_array(st["v_np"], chunks=(6, 2, 5)), "m/s"),
+        dims=st["v_si"].dims,
+        coords=st["v_si"].coords,
+        name="v",
+        attrs={"GRIB_pv": st["pv_coeff"]},
+    )
+    sp_d = st["ps_si"].chunk({"latitude": 2, "longitude": 5})
+    t_d = st["t_si"].chunk({"hybrid": 6, "latitude": 2, "longitude": 5})
+    q_d = st["q_si"].chunk({"hybrid": 6, "latitude": 2, "longitude": 5})
+    z_d = st["z_src_si"].chunk({"latitude": 2, "longitude": 5})
+    pv_d = st["pv_si"].chunk({"hybrid": 6, "latitude": 2, "longitude": 5})
+    corio_d = st["corio_si"].chunk({"latitude": 2, "longitude": 5})
+
+    cases = [
+        ("pressure", {"levels": [50000.0, 85000.0]}, {}),
+        (
+            "height_above_orography",
+            {"levels": [500.0, 1500.0], "temperature": st["t_si"], "specific_humidity": st["q_si"], "orography_geopotential": st["z_src_si"]},
+            {"levels": [500.0, 1500.0], "temperature": t_d, "specific_humidity": q_d, "orography_geopotential": z_d},
+        ),
+        (
+            "height_above_sea",
+            {"levels": [1500.0, 3000.0], "temperature": st["t_si"], "specific_humidity": st["q_si"], "orography_geopotential": st["z_src_si"]},
+            {"levels": [1500.0, 3000.0], "temperature": t_d, "specific_humidity": q_d, "orography_geopotential": z_d},
+        ),
+        (
+            "potential_temperature",
+            {"levels": [300.0, 320.0], "temperature": st["t_si"], "specific_humidity": st["q_si"]},
+            {"levels": [300.0, 320.0], "temperature": t_d, "specific_humidity": q_d},
+        ),
+        (
+            "temperature",
+            {"levels": [240.0, 265.0], "temperature": st["t_si"]},
+            {"levels": [240.0, 265.0], "temperature": t_d},
+        ),
+        (
+            "potential_vorticity",
+            {"levels": [1.5e-6, 2.0e-6], "potential_vorticity": st["pv_si"], "coriolis": st["corio_si"]},
+            {"levels": [1.5e-6, 2.0e-6], "potential_vorticity": pv_d, "coriolis": corio_d},
+        ),
+        (
+            "model_level",
+            {"target_hybrid_coefficients": (st["tgt_ak"], st["tgt_bk"])},
+            {"target_hybrid_coefficients": (st["tgt_ak"], st["tgt_bk"])},
+        ),
+    ]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for target, e_kw, d_kw in cases:
+            eff_d_kw = e_kw if not d_kw else d_kw
+            ref = fp.vertical_interpolate(
+                st["u_si"], target=target, surface_pressure=st["ps_si"], **e_kw
+            )
+            with _ComputeSpy() as spy:
+                got = fp.vertical_interpolate(
+                    u_pd, target=target, surface_pressure=sp_d, **eff_d_kw
+                )
+            assert spy.tasks_executed == 0, target
+            assert is_dask_array(got.data), target
+            np.testing.assert_allclose(
+                got.data.compute(), ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
+
+        # Wind-pair Dataset(u_pd, v_pd) on pressure target
+        ds_ref = fp.vertical_interpolate(
+            xr.Dataset({"u": st["u_si"], "v": st["v_si"]}),
+            target="pressure",
+            levels=[50000.0, 85000.0],
+            surface_pressure=st["ps_si"],
+        )
+        with _ComputeSpy() as spy_wp:
+            ds_got = fp.vertical_interpolate(
+                xr.Dataset({"u": u_pd, "v": v_pd}),
+                target="pressure",
+                levels=[50000.0, 85000.0],
+                surface_pressure=sp_d,
+            )
+        assert spy_wp.tasks_executed == 0
+        for name in ("u", "v"):
+            assert is_dask_array(ds_got[name].data)
+            np.testing.assert_allclose(
+                ds_got[name].data.compute(), ds_ref[name].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
+
+    assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught)
+
+
+def test_pint_target_levels_conversion_across_vertical_targets_and_conservative() -> None:
+    pint = pytest.importorskip("pint")
+    ureg = pint.UnitRegistry()
+    st = _make_vertical_state(seed=306)
+    hc = (st["ak"], st["bk"])
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        # 1. vertical_conservative_remap DataArray and Dataset target_levels in hPa
+        cons_da_ref = fp.vertical_conservative_remap(
+            st["t_si"],
+            hybrid_coefficients=hc,
+            surface_pressure=st["ps_si"],
+            target_levels=[30000.0, 50000.0, 85000.0],
+        )
+        cons_da_got = fp.vertical_conservative_remap(
+            st["t_si"],
+            hybrid_coefficients=hc,
+            surface_pressure=st["ps_si"],
+            target_levels=ureg.Quantity([300.0, 500.0, 850.0], "hPa"),
+        )
+        np.testing.assert_allclose(
+            cons_da_got.values, cons_da_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+
+        ds_t = xr.Dataset({"t": st["t_si"], "q": st["q_si"]})
+        cons_ds_ref = fp.vertical_conservative_remap(
+            ds_t,
+            hybrid_coefficients=hc,
+            surface_pressure=st["ps_si"],
+            target_levels=[30000.0, 50000.0, 85000.0],
+        )
+        cons_ds_got = fp.vertical_conservative_remap(
+            ds_t,
+            hybrid_coefficients=hc,
+            surface_pressure=st["ps_si"],
+            target_levels=ureg.Quantity([300.0, 500.0, 850.0], "hPa"),
+        )
+        for var in ("t", "q"):
+            np.testing.assert_allclose(
+                cons_ds_got[var].values, cons_ds_ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
+
+        # 2. height_above_orography and height_above_sea with Pint km levels
+        for target, m_levels, km_levels in (
+            ("height_above_orography", [500.0, 2000.0], [0.5, 2.0]),
+            ("height_above_sea", [1500.0, 3000.0], [1.5, 3.0]),
+        ):
+            h_ref = fp.vertical_interpolate(
+                st["t_si"],
+                target=target,
+                levels=m_levels,
+                surface_pressure=st["ps_si"],
+                temperature=st["t_si"],
+                orography_geopotential=st["z_src_si"],
+            )
+            h_got = fp.vertical_interpolate(
+                st["t_si"],
+                target=target,
+                levels=ureg.Quantity(km_levels, "km"),
+                surface_pressure=st["ps_si"],
+                temperature=st["t_si"],
+                orography_geopotential=st["z_src_si"],
+            )
+            np.testing.assert_allclose(h_got.values, h_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+        # 3. potential_temperature with Pint degC levels
+        th_ref = fp.vertical_interpolate(
+            st["t_si"],
+            target="potential_temperature",
+            levels=[310.0, 340.0],
+            surface_pressure=st["ps_si"],
+            temperature=st["t_si"],
+        )
+        th_got = fp.vertical_interpolate(
+            st["t_si"],
+            target="potential_temperature",
+            levels=ureg.Quantity([36.85, 66.85], "degC"),
+            surface_pressure=st["ps_si"],
+            temperature=st["t_si"],
+        )
+        np.testing.assert_allclose(th_got.values, th_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+        # 4. temperature with negative degC Pint levels
+        t_ref = fp.vertical_interpolate(
+            st["u_si"],
+            target="temperature",
+            levels=[250.0, 270.0],
+            surface_pressure=st["ps_si"],
+            temperature=st["t_si"],
+        )
+        t_got = fp.vertical_interpolate(
+            st["u_si"],
+            target="temperature",
+            levels=ureg.Quantity([-23.15, -3.15], "degC"),
+            surface_pressure=st["ps_si"],
+            temperature=st["t_si"],
+        )
+        np.testing.assert_allclose(t_got.values, t_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+        # 5. potential_vorticity with Pint mK*m**2/kg/s levels and CF PVU DataArray levels
+        pv_ref = fp.vertical_interpolate(
+            st["u_si"],
+            target="potential_vorticity",
+            levels=[1.5e-6, 2.0e-6],
+            surface_pressure=st["ps_si"],
+            potential_vorticity=st["pv_si"],
+            coriolis=st["corio_si"],
+        )
+        pv_pint = fp.vertical_interpolate(
+            st["u_si"],
+            target="potential_vorticity",
+            levels=ureg.Quantity([1.5e-3, 2.0e-3], "mK * m**2 / kg / s"),
+            surface_pressure=st["ps_si"],
+            potential_vorticity=st["pv_si"],
+            coriolis=st["corio_si"],
+        )
+        pv_cf_da = fp.vertical_interpolate(
+            st["u_si"],
+            target="potential_vorticity",
+            levels=xr.DataArray([1.5, 2.0], dims=("level",), attrs={"units": "PVU"}),
+            surface_pressure=st["ps_si"],
+            potential_vorticity=st["pv_si"],
+            coriolis=st["corio_si"],
+        )
+        np.testing.assert_allclose(pv_pint.values, pv_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(pv_cf_da.values, pv_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught)

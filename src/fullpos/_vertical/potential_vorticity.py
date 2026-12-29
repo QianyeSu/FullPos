@@ -561,7 +561,8 @@ def _infer_coriolis_from_grid(
 
 def _normalize_pv_levels(levels) -> np.ndarray:
     """Normalize positive PV targets before native dispatch."""
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+    levels_si, _ = convert_to_si(levels, "potential_vorticity", name="levels")
+    arr = np.asarray(levels_si, dtype=np.float64).reshape(-1)
     if arr.size == 0:
         raise ValueError("potential-vorticity interpolation requires at least one target level")
     if not np.isfinite(arr).all():

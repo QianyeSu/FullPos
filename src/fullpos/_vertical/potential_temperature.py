@@ -358,7 +358,8 @@ def _resolve_specific_humidity(
 
 def _normalize_theta_levels(levels) -> np.ndarray:
     """Normalize positive theta targets before native dispatch."""
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+    levels_si, _ = convert_to_si(levels, "temperature", name="levels")
+    arr = np.asarray(levels_si, dtype=np.float64).reshape(-1)
     if arr.size == 0:
         raise ValueError(
             "potential-temperature interpolation requires at least one target theta level"

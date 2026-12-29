@@ -64,10 +64,11 @@ def has_lazy_input(*objs: Any) -> bool:
 
 
 def _extract_raw_data(obj: Any) -> Any:
-    """Unwrap an xarray DataArray to its underlying array (NumPy or Dask)."""
-    if is_dataarray(obj):
-        return obj.data
-    return obj
+    """Unwrap an xarray DataArray and/or Pint Quantity to its underlying NumPy or Dask array."""
+    raw = obj.data if is_dataarray(obj) else obj
+    if is_pint_quantity(raw):
+        return raw.magnitude
+    return raw
 
 
 def _flatten_block_vertical(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:

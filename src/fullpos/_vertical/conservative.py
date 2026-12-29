@@ -1327,7 +1327,7 @@ def _remap_field(
                 str(target_levels.dims[0]) if target_levels.ndim == 1 else None,
             )
             if is_dataarray(target_levels)
-            else np.asarray(target_levels, dtype=np.float64).reshape(-1)
+            else pressure_array_in_pa(target_levels, dim_name="target_levels", ravel=True)
         )
         target_half_pressures = pressure_half_levels_from_centers(levels_arr)
     else:

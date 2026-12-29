@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._units import convert_to_si
 from .._xarray_compat import is_dataset
 
 if TYPE_CHECKING:
@@ -249,7 +250,8 @@ def prepare_temperature_request(
 
 def _normalize_temperature_levels(levels) -> np.ndarray:
     """Normalize temperature targets before they are handed to native FULLPOS."""
-    arr = np.asarray(levels, dtype=np.float64).reshape(-1)
+    levels_si, _ = convert_to_si(levels, "temperature", name="levels")
+    arr = np.asarray(levels_si, dtype=np.float64).reshape(-1)
     if arr.size == 0:
         raise ValueError("temperature interpolation requires at least one target temperature level")
     if not np.isfinite(arr).all():
