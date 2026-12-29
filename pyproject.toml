@@ -74,7 +74,7 @@ files = ["src/fullpos", "tools"]
 
 [tool.ruff]
 target-version = "py310"
-extend-exclude = ["extern", "tools/archive", "rust/target", "target", "vendor"]
+extend-exclude = ["extern", "tools/archive", "rust/target", "target", "vendor", "docs/notebooks"]
 
 [tool.ruff.lint]
 select = ["E9", "F", "B008", "B023", "B904", "UP"]

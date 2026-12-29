@@ -583,8 +583,10 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         assert args_match is not None
         cmd = ["ruff", *shlex.split(args_match.group(1))]
         src_match = re.search(r'^\s+src:\s*"([^"]+)"', block, re.MULTILINE)
-        if src_match is not None:
-            cmd.extend(shlex.split(src_match.group(1)))
+        assert src_match is not None, (
+            "astral-sh/ruff-action must set explicit src: to avoid appending default '.'"
+        )
+        cmd.extend(shlex.split(src_match.group(1)))
         ci_ruff_cmds.append(cmd)
     ci_ruff_check_cmds = [
         cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "check"

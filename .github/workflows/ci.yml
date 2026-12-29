@@ -325,7 +325,8 @@ jobs:
         uses: astral-sh/ruff-action@4919ec5cf1f49eff0871dbcea0da843445b837e6 # v3.6.1
         with:
           version: "0.17.6"
-          args: "check --no-cache src/fullpos tests tools docs/conf.py"
+          args: "check --no-cache"
+          src: "src/fullpos tests tools docs/conf.py"
 
       - name: Python PR-diff format & import sort (ruff)
         if: github.event_name == 'pull_request'
