@@ -5,14 +5,15 @@
 use fullpos_core::fast_math::fast_exp_f64;
 use fullpos_core::thermo_constants::ThermodynamicConstants;
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut,
-    FullposError, FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile, gather_level_major_tile_f64,
+    max_nan, min_nan, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
 use rayon::prelude::*;
 
 use super::{
-    adaptive_tile_plan, dispatch_conv, njkt_from_strided, resolved_rlptrc_with, verify_all_lens,
-    verify_len, verify_nlev_min, ConvectionConstSource, ConvectionConstants, NO_LEVEL_U32,
+    adaptive_tile_plan, compute_njkt_from_pressure, dispatch_conv, resolved_rlptrc_with,
+    verify_all_lens, verify_len, verify_nlev_min, ConvectionConstSource, ConvectionConstants,
+    NO_LEVEL_U32,
 };
 use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{cuadjtq_conv_point, foealfcu_with_span, CuadjtqMode, MoistThermoSource};
@@ -66,9 +67,20 @@ pub struct ConvectiveAscentBatch<T> {
     pub lscvflag: Vec<bool>,
 }
 
-struct AscentScratch {
+const ASCENT_MICRO_TILE_COLS: usize = 16;
+
+struct AscentMicroTileScratch {
     t_enh: Vec<f64>,
     q_enh: Vec<f64>,
+    t_en: Vec<f64>,
+    q_en: Vec<f64>,
+    q_sen: Vec<f64>,
+    litot: Vec<f64>,
+    geom: Vec<f64>,
+    geom_h: Vec<f64>,
+    p: Vec<f64>,
+    p_h: Vec<f64>,
+    vervel: Vec<f64>,
     t_u: Vec<f64>,
     q_u: Vec<f64>,
     l_u: Vec<f64>,
@@ -82,30 +94,41 @@ struct AscentScratch {
     dmfup: Vec<f64>,
     dmfen: Vec<f64>,
     kine_u: Vec<f64>,
-    zbuo: Vec<f64>,
     klab: Vec<u8>,
+    zbuo: Vec<f64>,
 }
 
-impl AscentScratch {
-    fn new(nlev: usize) -> Self {
+impl AscentMicroTileScratch {
+    fn new(micro_cols: usize, nlev: usize) -> Self {
+        let nf = micro_cols * nlev;
+        let nh = micro_cols * (nlev + 1);
         Self {
-            t_enh: vec![0.0; nlev],
-            q_enh: vec![0.0; nlev],
-            t_u: vec![0.0; nlev],
-            q_u: vec![0.0; nlev],
-            l_u: vec![0.0; nlev],
-            l_rain: vec![0.0; nlev],
-            mfu: vec![0.0; nlev],
-            mfu_s: vec![0.0; nlev],
-            mfu_q: vec![0.0; nlev],
-            mfu_l: vec![0.0; nlev],
-            lude: vec![0.0; nlev],
-            mfude_rate: vec![0.0; nlev],
-            dmfup: vec![0.0; nlev],
-            dmfen: vec![0.0; nlev],
-            kine_u: vec![0.0; nlev],
+            t_enh: vec![0.0; nf],
+            q_enh: vec![0.0; nf],
+            t_en: vec![0.0; nf],
+            q_en: vec![0.0; nf],
+            q_sen: vec![0.0; nf],
+            litot: vec![0.0; nf],
+            geom: vec![0.0; nf],
+            geom_h: vec![0.0; nh],
+            p: vec![0.0; nf],
+            p_h: vec![0.0; nh],
+            vervel: vec![0.0; nf],
+            t_u: vec![0.0; nf],
+            q_u: vec![0.0; nf],
+            l_u: vec![0.0; nf],
+            l_rain: vec![0.0; nf],
+            mfu: vec![0.0; nf],
+            mfu_s: vec![0.0; nf],
+            mfu_q: vec![0.0; nf],
+            mfu_l: vec![0.0; nf],
+            lude: vec![0.0; nf],
+            mfude_rate: vec![0.0; nf],
+            dmfup: vec![0.0; nf],
+            dmfen: vec![0.0; nf],
+            kine_u: vec![0.0; nf],
+            klab: vec![0; nf],
             zbuo: vec![0.0; nlev],
-            klab: vec![0; nlev],
         }
     }
 }
@@ -119,23 +142,37 @@ struct AscentColSummary {
     lscvflag: bool,
 }
 
+struct AscentColOut<'a> {
+    t_enh: &'a mut [f64],
+    q_enh: &'a mut [f64],
+    t_u: &'a mut [f64],
+    q_u: &'a mut [f64],
+    l_u: &'a mut [f64],
+    l_rain: &'a mut [f64],
+    mfu: &'a mut [f64],
+    mfu_s: &'a mut [f64],
+    mfu_q: &'a mut [f64],
+    mfu_l: &'a mut [f64],
+    lude: &'a mut [f64],
+    mfude_rate: &'a mut [f64],
+    dmfup: &'a mut [f64],
+    dmfen: &'a mut [f64],
+    kine_u: &'a mut [f64],
+    zbuo: &'a mut [f64],
+    klab: &'a mut [u8],
+}
+
 #[allow(clippy::too_many_arguments)]
-fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
-    t_enh_in: &[T],
-    q_enh_in: &[T],
-    t_en: &[T],
-    q_en: &[T],
-    q_sen: &[T],
-    litot: &[T],
-    geom: &[T],
-    geom_h: &[T],
-    p: &[T],
-    p_h: &[T],
-    vervel: &[T],
-    t_u_in: &[T],
-    q_u_in: &[T],
-    l_u_in: &[T],
-    klab_in: &[u8],
+fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource>(
+    t_en: &[f64],
+    q_en: &[f64],
+    q_sen: &[f64],
+    litot: &[f64],
+    geom: &[f64],
+    geom_h: &[f64],
+    p: &[f64],
+    p_h: &[f64],
+    vervel: &[f64],
     w_ubase: f64,
     mfub_in: f64,
     ldcum_in: bool,
@@ -147,11 +184,9 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
     ldphylin: bool,
     njkt7: usize,
     nlev: usize,
-    ncol: usize,
-    j: usize,
     tc: C,
     cc: K,
-    sc: &mut AscentScratch,
+    sc: &mut AscentColOut<'_>,
 ) -> AscentColSummary {
     let cpd = tc.cp_dry();
     let inv_cpd = 1.0 / cpd;
@@ -198,17 +233,12 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
     let llklab = !ldcum || ktype == 3;
 
     for k in 0..nlev {
-        let idx = k * ncol + j;
-        sc.t_enh[k] = t_enh_in[idx].to_f64();
-        sc.q_enh[k] = q_enh_in[idx].to_f64();
-        sc.t_u[k] = t_u_in[idx].to_f64();
-        sc.q_u[k] = q_u_in[idx].to_f64();
-        sc.l_u[k] = if k as u32 == kcbot {
-            l_u_in[idx].to_f64()
-        } else {
-            0.0
-        };
-        sc.klab[k] = if llklab { 0 } else { klab_in[idx] };
+        if k as u32 != kcbot {
+            sc.l_u[k] = 0.0;
+        }
+        if llklab {
+            sc.klab[k] = 0;
+        }
         sc.l_rain[k] = 0.0;
         sc.mfu[k] = 0.0;
         sc.mfu_s[k] = 0.0;
@@ -233,7 +263,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
         let ikb = kcbot as usize;
         sc.kine_u[ikb] = 0.5 * w_ubase * w_ubase;
         sc.mfu[ikb] = mfub;
-        sc.mfu_s[ikb] = mfub * (cpd * sc.t_u[ikb] + geom_h[ikb * ncol + j].to_f64());
+        sc.mfu_s[ikb] = mfub * (cpd * sc.t_u[ikb] + geom_h[ikb]);
         sc.mfu_q[ikb] = mfub * sc.q_u[ikb];
         sc.mfu_l[ikb] = mfub * sc.l_u[ikb];
     }
@@ -246,22 +276,13 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
 
     if nlev >= 4 {
         for k in (2..=(nlev - 2)).rev() {
-            let idx = k * ncol + j;
-            let idx_p1 = (k + 1) * ncol + j;
-            let idx_m1 = (k - 1) * ncol + j;
-
             // CUBASMCN: midlevel convection check
-            if !ldcum
-                && sc.klab[k + 1] == 0
-                && lmfmid
-                && k > njkt7
-                && q_en[idx].to_f64() > 0.80 * q_sen[idx].to_f64()
-            {
-                let gh_p1 = geom_h[idx_p1].to_f64();
-                sc.t_u[k + 1] = (cpd * t_en[idx].to_f64() + geom[idx].to_f64() - gh_p1) * inv_cpd;
-                sc.q_u[k + 1] = q_en[idx].to_f64();
+            if !ldcum && sc.klab[k + 1] == 0 && lmfmid && k > njkt7 && q_en[k] > 0.80 * q_sen[k] {
+                let gh_p1 = geom_h[k + 1];
+                sc.t_u[k + 1] = (cpd * t_en[k] + geom[k] - gh_p1) * inv_cpd;
+                sc.q_u[k + 1] = q_en[k];
                 sc.l_u[k + 1] = 0.0;
-                mfub = clamp_nan(-vervel[idx].to_f64() * inv_g, 1.0e-6_f64, rmflia);
+                mfub = clamp_nan(-vervel[k] * inv_g, 1.0e-6_f64, rmflia);
                 sc.mfu[k + 1] = mfub;
                 sc.mfu_s[k + 1] = mfub * (cpd * sc.t_u[k + 1] + gh_p1);
                 sc.mfu_q[k + 1] = mfub * sc.q_u[k + 1];
@@ -276,7 +297,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
             if ktype == 3
                 && lscvliq
                 && (kcbot as usize) < nlev
-                && t_en[(kcbot as usize) * ncol + j].to_f64() > t_ref - 20.0
+                && t_en[kcbot as usize] > t_ref - 20.0
             {
                 lscvflag = true;
             }
@@ -284,8 +305,8 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                 sc.klab[k] = 0;
             }
             let llflag = (ldcum && sc.klab[k + 1] == 2) || (ktype == 3 && sc.klab[k + 1] == 1);
-            let ph_k = p_h[idx].to_f64();
-            let ph_m1 = p_h[idx_m1].to_f64();
+            let ph_k = p_h[k];
+            let ph_m1 = p_h[k - 1];
             if ktype == 3 && k as u32 == kcbot {
                 let zmfmax = (ph_k - ph_m1) * zcons2;
                 if mfub > zmfmax {
@@ -301,9 +322,9 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
             }
 
             // CUENTR
-            let gh_k = geom_h[idx].to_f64();
-            let gh_p1 = geom_h[idx_p1].to_f64();
-            let gh_m1 = geom_h[idx_m1].to_f64();
+            let gh_k = geom_h[k];
+            let gh_p1 = geom_h[k + 1];
+            let gh_m1 = geom_h[k - 1];
             let mut zdmfen = 0.0;
             let mut zdmfde = 0.0;
             if llo3 && ldcum && (k as u32) < kcbot {
@@ -321,8 +342,8 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
 
             if llflag {
                 zdmfde = min_nan(zdmfde, 0.75 * sc.mfu[k + 1]);
-                let q_k = q_en[idx].to_f64();
-                let qs_k = q_sen[idx].to_f64();
+                let q_k = q_en[k];
+                let qs_k = q_sen[k];
                 let rh_k = clamp_max_nan(q_k / qs_k, 1.0);
                 if k as u32 == kcbot {
                     zoentr = -entrorg * (rh_k - entr_rh) * (gh_k - gh_p1) * inv_g;
@@ -331,8 +352,8 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                 if (k as u32) < kcbot {
                     let zmfmax = (ph_k - ph_m1) * zcons2;
                     let zxs = clamp_min_nan(sc.mfu[k + 1] - zmfmax, 0.0);
-                    let pk = p[idx].to_f64();
-                    let pk_p1 = p[idx_p1].to_f64();
+                    let pk = p[k];
+                    let pk_p1 = p[k + 1];
                     w_mean += sc.kine_u[k + 1] * (pk_p1 - pk);
                     zdpmean += pk_p1 - pk;
                     zdmfen = zoentr;
@@ -354,7 +375,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
 
                 let zqeen = sc.q_enh[k + 1] * zdmfen;
                 let zseen = (cpd * sc.t_enh[k + 1] + gh_p1) * zdmfen;
-                let lit_k = litot[idx].to_f64();
+                let lit_k = litot[k];
                 let zleen = if lit_k > rlmin { lit_k * zdmfen } else { 0.0 };
                 let zscde = (cpd * sc.t_u[k + 1] + gh_p1) * zdmfde;
                 let zqude = sc.q_u[k + 1] * zdmfde;
@@ -400,7 +421,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                 sc.q_u[k] = q_adj;
 
                 if q_adj != zqold {
-                    let t_en_k = t_en[idx].to_f64();
+                    let t_en_k = t_en[k];
                     let plglac = if ldphylin {
                         let a_k =
                             clamp_max_nan(0.545 * ((0.17 * (t_adj - rlptrc)).tanh() + 1.0), 1.0);
@@ -454,8 +475,8 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
 
                     if sc.klab[k + 1] == 2 {
                         if sc.zbuo[k] < -0.1 {
-                            sc.t_enh[k] = 0.5 * (t_en[idx].to_f64() + t_en[idx_m1].to_f64());
-                            sc.q_enh[k] = 0.5 * (q_en[idx].to_f64() + q_en[idx_m1].to_f64());
+                            sc.t_enh[k] = 0.5 * (t_en[k] + t_en[k - 1]);
+                            sc.q_enh[k] = 0.5 * (q_en[k] + q_en[k - 1]);
                             sc.zbuo[k] = zbc - sc.t_enh[k] * (1.0 + retv * sc.q_enh[k]);
                         }
                         let mut zbuoc = 0.5 * (sc.zbuo[k] + sc.zbuo[k + 1])
@@ -482,8 +503,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                                 0.0,
                                 1.0,
                             );
-                            let zocudet =
-                                1.6 - clamp_max_nan(q_en[idx].to_f64() / q_sen[idx].to_f64(), 1.0);
+                            let zocudet = 1.6 - clamp_max_nan(q_en[k] / q_sen[k], 1.0);
                             let zmfun = zocudet * zkedke.sqrt();
                             zdmfde = max_nan(zdmfde, sc.mfu[k + 1] * (1.0 - zmfun));
                             sc.lude[k] = sc.l_u[k + 1] * zdmfde;
@@ -491,12 +511,8 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                         }
                         if sc.zbuo[k] > -0.2 && (kcbot as usize) < nlev {
                             let ikb = kcbot as usize;
-                            let rh_m1 =
-                                clamp_max_nan(q_en[idx_m1].to_f64() / q_sen[idx_m1].to_f64(), 1.0);
-                            let qs_rat = clamp_max_nan(
-                                q_sen[idx].to_f64() / q_sen[ikb * ncol + j].to_f64(),
-                                1.0,
-                            );
+                            let rh_m1 = clamp_max_nan(q_en[k - 1] / q_sen[k - 1], 1.0);
+                            let qs_rat = clamp_max_nan(q_sen[k] / q_sen[ikb], 1.0);
                             zoentr = entrorg
                                 * (0.3 - (rh_m1 - entr_rh))
                                 * (gh_m1 - gh_k)
@@ -510,8 +526,7 @@ fn cuascn_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
                             sc.mfu[k] = sc.mfu[k + 1];
                             sc.kine_u[k] = 0.5;
                         }
-                        let lapse = (t_en[idx_m1].to_f64() - t_en[idx].to_f64())
-                            / (inv_g * (geom[idx_m1].to_f64() - geom[idx].to_f64()));
+                        let lapse = (t_en[k - 1] - t_en[k]) / (inv_g * (geom[k - 1] - geom[k]));
                         if sc.kine_u[k] > 0.0
                             && sc.mfu[k] > 0.0
                             && (sc.zbuo[k] > -2.0 || lapse < -3.0e-3)
@@ -869,75 +884,125 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
         });
     }
 
+    let max_micro_cap = ncol.min(tile_cols).min(ASCENT_MICRO_TILE_COLS);
+    let nh = nlev + 1;
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        let run_tile = |mut tile: AscentTile<'_, T>| {
+        let run_tile = |mt: &mut AscentMicroTileScratch, mut tile: AscentTile<'_, T>| {
             let j0 = tile.t_u.col_start();
             let width = tile.t_u.width();
-            let mut sc = AscentScratch::new(nlev);
-            for lj in 0..width {
-                let j = j0 + lj;
-                let njkt7_col = njkt7
-                    .unwrap_or_else(|| njkt_from_strided(p, nlev, ncol, j).njkt7)
-                    .min(nlev - 1);
-                let s = cuascn_col(
-                    t_enh,
-                    q_enh,
-                    t_en,
-                    q_en,
-                    q_sen,
-                    litot,
-                    geom,
-                    geom_h,
-                    p,
-                    p_h,
-                    vervel,
-                    t_u,
-                    q_u,
-                    l_u,
-                    klab,
-                    w_ubase[j].to_f64(),
-                    mfub[j].to_f64(),
-                    ldcum[j],
-                    ktype[j],
-                    kcbot[j],
-                    kdpl[j],
-                    ptsphy,
-                    ldtdkmf,
-                    ldphylin,
-                    njkt7_col,
-                    nlev,
-                    ncol,
-                    j,
-                    tc,
-                    cc,
-                    &mut sc,
-                );
-                tile.t_u.write_col_f64(lj, &sc.t_u);
-                tile.q_u.write_col_f64(lj, &sc.q_u);
-                tile.l_u.write_col_f64(lj, &sc.l_u);
-                tile.l_rain.write_col_f64(lj, &sc.l_rain);
-                tile.mfu.write_col_f64(lj, &sc.mfu);
-                tile.mfu_s.write_col_f64(lj, &sc.mfu_s);
-                tile.mfu_q.write_col_f64(lj, &sc.mfu_q);
-                tile.mfu_l.write_col_f64(lj, &sc.mfu_l);
-                tile.lude.write_col_f64(lj, &sc.lude);
-                tile.mfude_rate.write_col_f64(lj, &sc.mfude_rate);
-                tile.dmfup.write_col_f64(lj, &sc.dmfup);
-                tile.dmfen.write_col_f64(lj, &sc.dmfen);
-                tile.kine_u.write_col_f64(lj, &sc.kine_u);
-                tile.klab.write_col(lj, &sc.klab);
-                tile.w_mean[lj] = T::from_f64(s.w_mean);
-                tile.kctop[lj] = s.kctop;
-                tile.kcbot[lj] = s.kcbot;
-                tile.ktype[lj] = s.ktype;
-                tile.ldcum[lj] = s.ldcum;
-                tile.lscvflag[lj] = s.lscvflag;
+            let micro_cap = width.min(max_micro_cap);
+            let mut sub_off = 0usize;
+            while sub_off < width {
+                let sub_w = (width - sub_off).min(micro_cap);
+                let col_off = j0 + sub_off;
+                gather_level_major_tile_f64(t_enh, nlev, ncol, col_off, sub_w, &mut mt.t_enh);
+                gather_level_major_tile_f64(q_enh, nlev, ncol, col_off, sub_w, &mut mt.q_enh);
+                gather_level_major_tile_f64(t_en, nlev, ncol, col_off, sub_w, &mut mt.t_en);
+                gather_level_major_tile_f64(q_en, nlev, ncol, col_off, sub_w, &mut mt.q_en);
+                gather_level_major_tile_f64(q_sen, nlev, ncol, col_off, sub_w, &mut mt.q_sen);
+                gather_level_major_tile_f64(litot, nlev, ncol, col_off, sub_w, &mut mt.litot);
+                gather_level_major_tile_f64(geom, nlev, ncol, col_off, sub_w, &mut mt.geom);
+                gather_level_major_tile_f64(geom_h, nh, ncol, col_off, sub_w, &mut mt.geom_h);
+                gather_level_major_tile_f64(p, nlev, ncol, col_off, sub_w, &mut mt.p);
+                gather_level_major_tile_f64(p_h, nh, ncol, col_off, sub_w, &mut mt.p_h);
+                gather_level_major_tile_f64(vervel, nlev, ncol, col_off, sub_w, &mut mt.vervel);
+                gather_level_major_tile_f64(t_u, nlev, ncol, col_off, sub_w, &mut mt.t_u);
+                gather_level_major_tile_f64(q_u, nlev, ncol, col_off, sub_w, &mut mt.q_u);
+                gather_level_major_tile_f64(l_u, nlev, ncol, col_off, sub_w, &mut mt.l_u);
+                gather_level_major_tile(klab, nlev, ncol, col_off, sub_w, &mut mt.klab);
+
+                for mj in 0..sub_w {
+                    let lj = sub_off + mj;
+                    let j = col_off + mj;
+                    let f0 = mj * nlev;
+                    let f1 = f0 + nlev;
+                    let h0 = mj * nh;
+                    let h1 = h0 + nh;
+
+                    let p_col = &mt.p[f0..f1];
+                    let njkt7_col = njkt7
+                        .unwrap_or_else(|| compute_njkt_from_pressure(p_col).njkt7)
+                        .min(nlev - 1);
+                    let mut col_out = AscentColOut {
+                        t_enh: &mut mt.t_enh[f0..f1],
+                        q_enh: &mut mt.q_enh[f0..f1],
+                        t_u: &mut mt.t_u[f0..f1],
+                        q_u: &mut mt.q_u[f0..f1],
+                        l_u: &mut mt.l_u[f0..f1],
+                        l_rain: &mut mt.l_rain[f0..f1],
+                        mfu: &mut mt.mfu[f0..f1],
+                        mfu_s: &mut mt.mfu_s[f0..f1],
+                        mfu_q: &mut mt.mfu_q[f0..f1],
+                        mfu_l: &mut mt.mfu_l[f0..f1],
+                        lude: &mut mt.lude[f0..f1],
+                        mfude_rate: &mut mt.mfude_rate[f0..f1],
+                        dmfup: &mut mt.dmfup[f0..f1],
+                        dmfen: &mut mt.dmfen[f0..f1],
+                        kine_u: &mut mt.kine_u[f0..f1],
+                        zbuo: &mut mt.zbuo,
+                        klab: &mut mt.klab[f0..f1],
+                    };
+                    let s = cuascn_col(
+                        &mt.t_en[f0..f1],
+                        &mt.q_en[f0..f1],
+                        &mt.q_sen[f0..f1],
+                        &mt.litot[f0..f1],
+                        &mt.geom[f0..f1],
+                        &mt.geom_h[h0..h1],
+                        p_col,
+                        &mt.p_h[h0..h1],
+                        &mt.vervel[f0..f1],
+                        w_ubase[j].to_f64(),
+                        mfub[j].to_f64(),
+                        ldcum[j],
+                        ktype[j],
+                        kcbot[j],
+                        kdpl[j],
+                        ptsphy,
+                        ldtdkmf,
+                        ldphylin,
+                        njkt7_col,
+                        nlev,
+                        tc,
+                        cc,
+                        &mut col_out,
+                    );
+                    tile.w_mean[lj] = T::from_f64(s.w_mean);
+                    tile.kctop[lj] = s.kctop;
+                    tile.kcbot[lj] = s.kcbot;
+                    tile.ktype[lj] = s.ktype;
+                    tile.ldcum[lj] = s.ldcum;
+                    tile.lscvflag[lj] = s.lscvflag;
+                }
+
+                tile.t_u.scatter_tile_f64(sub_off, sub_w, &mt.t_u);
+                tile.q_u.scatter_tile_f64(sub_off, sub_w, &mt.q_u);
+                tile.l_u.scatter_tile_f64(sub_off, sub_w, &mt.l_u);
+                tile.l_rain.scatter_tile_f64(sub_off, sub_w, &mt.l_rain);
+                tile.mfu.scatter_tile_f64(sub_off, sub_w, &mt.mfu);
+                tile.mfu_s.scatter_tile_f64(sub_off, sub_w, &mt.mfu_s);
+                tile.mfu_q.scatter_tile_f64(sub_off, sub_w, &mt.mfu_q);
+                tile.mfu_l.scatter_tile_f64(sub_off, sub_w, &mt.mfu_l);
+                tile.lude.scatter_tile_f64(sub_off, sub_w, &mt.lude);
+                tile.mfude_rate
+                    .scatter_tile_f64(sub_off, sub_w, &mt.mfude_rate);
+                tile.dmfup.scatter_tile_f64(sub_off, sub_w, &mt.dmfup);
+                tile.dmfen.scatter_tile_f64(sub_off, sub_w, &mt.dmfen);
+                tile.kine_u.scatter_tile_f64(sub_off, sub_w, &mt.kine_u);
+                tile.klab.scatter_tile(sub_off, sub_w, &mt.klab);
+                sub_off += sub_w;
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            tiles.into_par_iter().for_each_init(
+                || AscentMicroTileScratch::new(max_micro_cap, nlev),
+                run_tile,
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut mt = AscentMicroTileScratch::new(max_micro_cap, nlev);
+            for tile in tiles {
+                run_tile(&mut mt, tile);
+            }
         }
         Ok(out)
     })
