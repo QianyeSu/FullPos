@@ -969,3 +969,341 @@ def test_native_coupled_dataset_auto_stream_true_multi_slab_parity(
     assert m_counts == [2, 1]
     for vname in ("t", "u", "v", "q"):
         np.testing.assert_allclose(m_on[vname].values, m_off[vname].values, rtol=1e-12, atol=1e-12)
+
+
+def _hybrid_ab(nlev: int) -> tuple[np.ndarray, np.ndarray]:
+    eta = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    bk = eta**2
+    ak = 20000.0 * eta * (1.0 - eta)
+    return ak, bk
+
+
+def test_diagnose_msl_accepts_hybrid_dim_in_dict_chunks_and_validates_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fullpos._vertical.diagnostics as vdiag
+
+    nlev, nlat, nlon = 8, 12, 6
+    ak, bk = _hybrid_ab(nlev)
+    rng = np.random.default_rng(101)
+    t_vals = np.linspace(220.0, 290.0, nlev)[:, None, None] + rng.normal(0.0, 0.5, (nlev, nlat, nlon))
+    sp_vals = 100500.0 + rng.normal(0.0, 300.0, (nlat, nlon))
+    orog_vals = np.abs(rng.normal(2000.0, 500.0, (nlat, nlon)))
+
+    t_da = xr.DataArray(t_vals, dims=("hybrid", "lat", "lon"))
+    sp_da = xr.DataArray(sp_vals, dims=("lat", "lon"))
+    orog_da = xr.DataArray(orog_vals, dims=("lat", "lon"))
+
+    ref = fp.diagnose_msl(
+        sp_da, orography_geopotential=orog_da, temperature=t_da, hybrid_coefficients=(ak, bk)
+    )
+
+    calls: list[int] = []
+    orig_fn = vdiag._native_vertical_fn("diagnose_msl_pressure")
+
+    def spy_native_fn(name: str) -> Any:
+        fn = orig_fn if name == "diagnose_msl_pressure" else vdiag._native_vertical_fn(name)
+        if name != "diagnose_msl_pressure":
+            return fn
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            calls.append(int(np.asarray(args[0]).size))
+            return orig_fn(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(vdiag, "_native_vertical_fn", spy_native_fn)
+
+    out_dict = fp.diagnose_msl(
+        sp_da,
+        orography_geopotential=orog_da,
+        temperature=t_da,
+        hybrid_coefficients=(ak, bk),
+        chunks={"hybrid": 4, "lat": 4},
+    )
+    assert len(calls) == 3
+    np.testing.assert_allclose(out_dict.values, ref.values, rtol=1e-12, atol=1e-12)
+
+    calls.clear()
+    out_int = fp.diagnose_msl(
+        sp_da,
+        orography_geopotential=orog_da,
+        temperature=t_da,
+        hybrid_coefficients=(ak, bk),
+        chunks=4,
+    )
+    assert len(calls) == 3
+    np.testing.assert_allclose(out_int.values, ref.values, rtol=1e-12, atol=1e-12)
+
+    with pytest.raises(ValueError, match="bogus"):
+        fp.diagnose_msl(
+            sp_da,
+            orography_geopotential=orog_da,
+            temperature=t_da,
+            hybrid_coefficients=(ak, bk),
+            chunks={"hybrid": 4, "bogus": 2},
+        )
+
+    t_2d = t_da.isel(hybrid=-1, drop=True)
+    with pytest.raises(ValueError, match="hybrid"):
+        fp.diagnose_msl(
+            sp_da,
+            orography_geopotential=orog_da,
+            temperature=t_2d,
+            chunks={"hybrid": 4, "lat": 4},
+        )
+
+
+def test_pressure_pp2dint_budget_and_chunks_xarray_and_numpy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fullpos._vertical.thermodynamics as vthermo
+
+    nlev, nlat, nlon = 10, 8, 8
+    ak, bk = _hybrid_ab(nlev)
+    rng = np.random.default_rng(102)
+    t_np = np.linspace(215.0, 295.0, nlev)[None, None, :] + rng.normal(0.0, 0.5, (nlat, nlon, nlev))
+    ps_np = 100500.0 + rng.normal(0.0, 200.0, (nlat, nlon))
+    levels = np.array([30000.0, 50000.0, 85000.0], dtype=np.float64)
+    tgt_np = np.broadcast_to(levels, (nlat, nlon, levels.size)).copy()
+
+    t_da = xr.DataArray(t_np, dims=("lat", "lon", "hybrid"))
+    ps_da = xr.DataArray(ps_np, dims=("lat", "lon"))
+    tgt_da = xr.DataArray(tgt_np, dims=("lat", "lon", "target_level"))
+
+    ref_da_lvl = fp.pressure_pp2dint(t_da, levels=levels, surface_pressure=ps_da, hybrid_coefficients=(ak, bk))
+    ref_da_tgt = fp.pressure_pp2dint(t_da, target_pressures=tgt_da, surface_pressure=ps_da, hybrid_coefficients=(ak, bk))
+    ref_np_lvl = fp.pressure_pp2dint(t_np, levels=levels, surface_pressure=ps_np, hybrid_coefficients=(ak, bk))
+    ref_np_tgt = fp.pressure_pp2dint(t_np, target_pressures=tgt_np, surface_pressure=ps_np, hybrid_coefficients=(ak, bk))
+
+    calls: list[str] = []
+    orig_getter = vthermo._native_vertical_fn
+
+    def spy_getter(name: str) -> Any:
+        fn = orig_getter(name)
+        if name not in {"pressure_pp2dint", "column_pressure_pp2dint"}:
+            return fn
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            calls.append(name)
+            return fn(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(vthermo, "_native_vertical_fn", spy_getter)
+
+    with resource_budget(max_mem="4KiB"):
+        calls.clear()
+        got_da_lvl = fp.pressure_pp2dint(t_da, levels=levels, surface_pressure=ps_da, hybrid_coefficients=(ak, bk))
+        assert len(calls) > 1
+        np.testing.assert_allclose(got_da_lvl.values, ref_da_lvl.values, rtol=1e-12, atol=1e-12)
+
+        calls.clear()
+        got_da_tgt = fp.pressure_pp2dint(t_da, target_pressures=tgt_da, surface_pressure=ps_da, hybrid_coefficients=(ak, bk))
+        assert len(calls) > 1
+        np.testing.assert_allclose(got_da_tgt.values, ref_da_tgt.values, rtol=1e-12, atol=1e-12)
+
+        calls.clear()
+        got_np_lvl_b = fp.pressure_pp2dint(t_np, levels=levels, surface_pressure=ps_np, hybrid_coefficients=(ak, bk))
+        assert len(calls) > 1
+        np.testing.assert_allclose(got_np_lvl_b, ref_np_lvl, rtol=1e-12, atol=1e-12)
+
+        calls.clear()
+        got_np_tgt_b = fp.pressure_pp2dint(t_np, target_pressures=tgt_np, surface_pressure=ps_np, hybrid_coefficients=(ak, bk))
+        assert len(calls) > 1
+        np.testing.assert_allclose(got_np_tgt_b, ref_np_tgt, rtol=1e-12, atol=1e-12)
+
+    calls.clear()
+    got_np_lvl_c = fp.pressure_pp2dint(
+        t_np, levels=levels, surface_pressure=ps_np, hybrid_coefficients=(ak, bk), chunks=8
+    )
+    assert len(calls) > 1
+    np.testing.assert_allclose(got_np_lvl_c, ref_np_lvl, rtol=1e-12, atol=1e-12)
+
+    calls.clear()
+    got_np_tgt_c = fp.pressure_pp2dint(
+        t_np, target_pressures=tgt_np, surface_pressure=ps_np, hybrid_coefficients=(ak, bk), chunks=8
+    )
+    assert len(calls) > 1
+    np.testing.assert_allclose(got_np_tgt_c, ref_np_tgt, rtol=1e-12, atol=1e-12)
+
+
+def test_diagnose_vertical_velocity_and_tropopause_pv_budget_slabbing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fullpos._vertical.thermodynamics as vthermo
+
+    nlev, nlat, nlon = 10, 8, 8
+    ak, bk = _hybrid_ab(nlev)
+    rng = np.random.default_rng(103)
+    omega = xr.DataArray(rng.normal(0.0, 0.2, (nlat, nlon, nlev)), dims=("lat", "lon", "hybrid"))
+    t_da = xr.DataArray(
+        np.linspace(215.0, 295.0, nlev)[None, None, :] + rng.normal(0.0, 0.5, (nlat, nlon, nlev)),
+        dims=("lat", "lon", "hybrid"),
+    )
+    pv_da = xr.DataArray(
+        np.linspace(6e-6, 1e-7, nlev)[None, None, :] * np.ones((nlat, nlon, nlev)),
+        dims=("lat", "lon", "hybrid"),
+    )
+    ps_da = xr.DataArray(100500.0 + rng.normal(0.0, 200.0, (nlat, nlon)), dims=("lat", "lon"))
+    corio_da = xr.DataArray(np.full((nlat, nlon), 1e-4, dtype=np.float64), dims=("lat", "lon"))
+    levels = np.array([30000.0, 50000.0, 85000.0], dtype=np.float64)
+
+    ref_a = fp.diagnose_vertical_velocity(
+        omega, levels=levels, surface_pressure=ps_da, hybrid_coefficients=(ak, bk)
+    )
+    ref_b = fp.diagnose_vertical_velocity(
+        omega, temperature=t_da, surface_pressure=ps_da, hybrid_coefficients=(ak, bk), output="w"
+    )
+    ref_pv = fp.diagnose_tropopause(
+        t_da,
+        method="pv",
+        potential_vorticity=pv_da,
+        coriolis=corio_da,
+        surface_pressure=ps_da,
+        hybrid_coefficients=(ak, bk),
+    )
+
+    calls: list[str] = []
+    orig_getter = vthermo._native_vertical_fn
+
+    def spy_getter(name: str) -> Any:
+        fn = orig_getter(name)
+        if name not in {"pressure_ppvvel", "convert_vertical_velocity", "potential_vorticity_pressures"}:
+            return fn
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            calls.append(name)
+            return fn(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(vthermo, "_native_vertical_fn", spy_getter)
+
+    with resource_budget(max_mem="4KiB"):
+        calls.clear()
+        got_a = fp.diagnose_vertical_velocity(
+            omega, levels=levels, surface_pressure=ps_da, hybrid_coefficients=(ak, bk)
+        )
+        assert calls.count("pressure_ppvvel") > 1
+        np.testing.assert_allclose(got_a.values, ref_a.values, rtol=1e-12, atol=1e-12)
+
+        calls.clear()
+        got_b = fp.diagnose_vertical_velocity(
+            omega, temperature=t_da, surface_pressure=ps_da, hybrid_coefficients=(ak, bk), output="w"
+        )
+        assert calls.count("convert_vertical_velocity") > 1
+        np.testing.assert_allclose(got_b.values, ref_b.values, rtol=1e-12, atol=1e-12)
+
+        calls.clear()
+        got_pv = fp.diagnose_tropopause(
+            t_da,
+            method="pv",
+            potential_vorticity=pv_da,
+            coriolis=corio_da,
+            surface_pressure=ps_da,
+            hybrid_coefficients=(ak, bk),
+        )
+        assert calls.count("potential_vorticity_pressures") > 1
+        np.testing.assert_allclose(got_pv["pressure"].values, ref_pv["pressure"].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(got_pv["temperature"].values, ref_pv["temperature"].values, rtol=1e-12, atol=1e-12)
+
+
+def test_ctvtot_numpy_explicit_chunks_and_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import fullpos._vertical.thermodynamics as vthermo
+
+    rng = np.random.default_rng(104)
+    t_np = 270.0 + 20.0 * rng.random((4, 8, 8))
+    q_np = 0.005 + 0.005 * rng.random((4, 8, 8))
+    ref = fp.ctvtot(t_np, q_np)
+
+    calls: list[int] = []
+    orig_getter = vthermo._native_vertical_fn
+
+    def spy_getter(name: str) -> Any:
+        fn = orig_getter(name)
+        if name != "ctvtot":
+            return fn
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            calls.append(int(np.asarray(args[0]).size))
+            return fn(*args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(vthermo, "_native_vertical_fn", spy_getter)
+
+    calls.clear()
+    got_chunks = fp.ctvtot(t_np, q_np, chunks=32)
+    assert len(calls) > 1
+    np.testing.assert_allclose(got_chunks, ref, rtol=1e-12, atol=1e-12)
+
+    calls.clear()
+    with resource_budget(max_mem="2KiB"):
+        got_budget = fp.ctvtot(t_np, q_np)
+    assert len(calls) > 1
+    np.testing.assert_allclose(got_budget, ref, rtol=1e-12, atol=1e-12)
+
+
+def test_remap_model_levels_3d_mapping_explicit_chunks_and_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fullpos._vertical.remap_927 as r927
+
+    nlev, nlat, nlon = 8, 8, 8
+    ak, bk = _hybrid_ab(nlev)
+    rng = np.random.default_rng(105)
+    mapping = {
+        "t": np.linspace(215.0, 295.0, nlev)[:, None, None] + rng.normal(0.0, 0.5, (nlev, nlat, nlon)),
+        "sp": 100500.0 + rng.normal(0.0, 200.0, (nlat, nlon)),
+    }
+    levels = np.array([30000.0, 50000.0, 85000.0], dtype=np.float64)
+
+    ref = fp.remap_model_levels_3d(
+        mapping,
+        hybrid_coefficients=(ak, bk),
+        target_pressure_levels=levels,
+        axis=(1, 2),
+        vertical_axis=0,
+    )
+
+    calls: list[int] = []
+    orig_native = r927._get_vertical_native()
+
+    class _NativeProxy:
+        def __getattr__(self, name: str) -> Any:
+            attr = getattr(orig_native, name)
+            if name != "apache_remap_927":
+                return attr
+
+            def wrapped(*args: Any, **kwargs: Any) -> Any:
+                calls.append(int(np.asarray(args[3]).size))
+                return attr(*args, **kwargs)
+
+            return wrapped
+
+    monkeypatch.setattr(r927, "_get_vertical_native", lambda: _NativeProxy())
+
+    calls.clear()
+    got_chunks = fp.remap_model_levels_3d(
+        mapping,
+        hybrid_coefficients=(ak, bk),
+        target_pressure_levels=levels,
+        axis=(1, 2),
+        vertical_axis=0,
+        chunks=8,
+    )
+    assert len(calls) > 1
+    np.testing.assert_allclose(got_chunks["t"], ref["t"], rtol=1e-12, atol=1e-12)
+
+    calls.clear()
+    with resource_budget(max_mem="4KiB"):
+        got_budget = fp.remap_model_levels_3d(
+            mapping,
+            hybrid_coefficients=(ak, bk),
+            target_pressure_levels=levels,
+            axis=(1, 2),
+            vertical_axis=0,
+        )
+    assert len(calls) > 1
+    np.testing.assert_allclose(got_budget["t"], ref["t"], rtol=1e-12, atol=1e-12)

@@ -1185,7 +1185,17 @@ def diagnose_msl(
         orog = _align_orography_field(ps, orography_geopotential, hybrid_dim=None)
         t_star = _align_orography_field(ps, temperature, hybrid_dim=None)
 
-    chunks = resolve_leading_chunks_arg(chunks, ps.dims, label="surface_pressure")
+    valid_chunk_dims = (
+        (*ps.dims, hybrid_dim)
+        if (hybrid_dim is not None and hybrid_dim not in ps.dims)
+        else ps.dims
+    )
+    chunks = resolve_leading_chunks_arg(
+        chunks,
+        valid_chunk_dims,
+        vdim=hybrid_dim,
+        label="surface_pressure",
+    )
 
     use_f32 = (
         ps.dtype == np.float32

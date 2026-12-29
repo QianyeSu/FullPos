@@ -175,3 +175,64 @@ def test_aerosol_explicit_budget_matches_context_budget_slab_plan(
         np.testing.assert_allclose(
             np.asarray(out_b[key]), np.asarray(out_c[key]), rtol=1e-11, atol=1e-12, equal_nan=True
         )
+
+
+def test_run_column_streamed_numpy_horizontal_slabs_under_tight_budget() -> None:
+    rng = np.random.default_rng(7)
+    arr = rng.normal(10.0, 2.0, size=(8, 12, 10))
+    expected_sum = arr.sum(axis=0)
+    expected_max = arr.max(axis=0)
+
+    class _SumMaxAcc:
+        def __init__(self, spatial_shape: tuple[int, ...]) -> None:
+            self._sum = np.zeros(spatial_shape, dtype=np.float64)
+            self._max = np.full(spatial_shape, -np.inf, dtype=np.float64)
+
+        def update(self, v_chunk: np.ndarray) -> bool:
+            self._sum += v_chunk.sum(axis=0)
+            self._max = np.maximum(self._max, v_chunk.max(axis=0))
+            return False
+
+        def finalize(self, consume: bool = False) -> dict[str, np.ndarray]:
+            return {"sum": self._sum, "max": self._max}
+
+    slab_shapes: list[tuple[int, ...]] = []
+
+    def make_acc(block: np.ndarray, selection: dict[str, slice]) -> _SumMaxAcc:
+        slab_shapes.append(tuple(block.shape))
+        return _SumMaxAcc(block.shape[1:])
+
+    def feed_chunk(
+        acc: _SumMaxAcc, v_chunk: np.ndarray, k_start: int, k_stop: int, selection: dict[str, slice]
+    ) -> bool:
+        return acc.update(v_chunk)
+
+    # 1. allow_vertical_stream=False under tight max_mem splits horizontally
+    slab_shapes.clear()
+    with fullpos.resource_budget(max_mem="4KiB"):
+        out_no_vstream = disp.run_column_streamed(
+            arr,
+            make_accumulator=make_acc,
+            feed_chunk=feed_chunk,
+            axis=0,
+            allow_vertical_stream=False,
+            drop_vertical_dim=True,
+        )
+    assert len(slab_shapes) > 1
+    np.testing.assert_allclose(out_no_vstream["sum"], expected_sum, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_no_vstream["max"], expected_max, rtol=1e-12, atol=1e-12)
+
+    # 2. allow_vertical_stream=True when one vertical level exceeds tight max_mem also splits horizontally
+    slab_shapes.clear()
+    with fullpos.resource_budget(max_mem=512):
+        out_vstream = disp.run_column_streamed(
+            arr,
+            make_accumulator=make_acc,
+            feed_chunk=feed_chunk,
+            axis=0,
+            allow_vertical_stream=True,
+            drop_vertical_dim=True,
+        )
+    assert len(slab_shapes) > 1
+    np.testing.assert_allclose(out_vstream["sum"], expected_sum, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_vstream["max"], expected_max, rtol=1e-12, atol=1e-12)

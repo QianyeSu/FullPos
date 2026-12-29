@@ -34,6 +34,8 @@ from ._stream_dispatch import (
     parse_chunks_arg,
     pressure_coord_in_pa,
     resolve_leading_chunks_arg,
+    resolve_leading_slab_chunks,
+    resolve_numpy_column_slab_size,
     resolve_surface_pressure,
     slice_aligned,
     validate_hybrid_data_array,
@@ -794,11 +796,21 @@ def _diagnose_pv_tropopause(
             "geopotential": z_b,
         }
 
-    pv_lead_chunks = resolve_leading_chunks_arg(
+    pv_explicit_chunks = resolve_leading_chunks_arg(
         chunks,
         temperature.dims,
         vdim=hybrid_dim,
         label="temperature",
+    )
+    pv_lead_chunks = resolve_leading_slab_chunks(
+        temperature,
+        exclude_dims=(hybrid_dim,),
+        vdim=hybrid_dim,
+        nout=1,
+        n_fields=2 + int(specific_humidity is not None),
+        itemsize=8,
+        vertical_streaming_supported=False,
+        explicit_chunks=pv_explicit_chunks,
     )
     surf_dims, surf_coords, out_arrays = _run_surface_diagnostic_chunks(
         temperature,
@@ -893,11 +905,21 @@ def diagnose_vertical_velocity(
             norm_levels.size if d == hybrid_dim else vertical_velocity.sizes[d]
             for d in vertical_velocity.dims
         )
-        lead_chunks = resolve_leading_chunks_arg(
+        explicit_lead = resolve_leading_chunks_arg(
             chunks,
             vertical_velocity.dims,
             vdim=hybrid_dim,
             label="vertical_velocity",
+        )
+        lead_chunks = resolve_leading_slab_chunks(
+            vertical_velocity,
+            exclude_dims=(hybrid_dim,),
+            vdim=hybrid_dim,
+            nout=int(norm_levels.size),
+            n_fields=2,
+            itemsize=out_dtype.itemsize,
+            vertical_streaming_supported=False,
+            explicit_chunks=explicit_lead,
         )
         selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=hybrid_dim, chunks=lead_chunks))
         single_chunk = len(selections) == 1
@@ -1020,11 +1042,20 @@ def diagnose_vertical_velocity(
         and (specific_humidity is None or specific_humidity.dtype == np.float32)
     )
     out_dtype = np.dtype(np.float32 if use_f32 else np.float64)
-    lead_chunks = resolve_leading_chunks_arg(
+    explicit_lead = resolve_leading_chunks_arg(
         chunks,
         vertical_velocity.dims,
         vdim=vert_dim,
         label="vertical_velocity",
+    )
+    lead_chunks = resolve_leading_slab_chunks(
+        vertical_velocity,
+        exclude_dims=(vert_dim,),
+        vdim=vert_dim,
+        n_fields=3 + int(specific_humidity is not None) + int(coord_mode == "pressure_nd"),
+        itemsize=out_dtype.itemsize,
+        vertical_streaming_supported=False,
+        explicit_chunks=explicit_lead,
     )
     selections = list(leading_chunk_selections(vertical_velocity, hybrid_dim=vert_dim, chunks=lead_chunks))
     single_chunk = len(selections) == 1
@@ -2279,7 +2310,17 @@ def pressure_pp2dint(
             vert_axis = values.dims.index(vert_dim)
             out_shape = tuple(nout if i == vert_axis else s for i, s in enumerate(values.shape))
             out_dims = tuple("isobaricInPa" if d == vert_dim else str(d) for d in values.dims)
-            selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=lead_chunks))
+            eff_chunks = resolve_leading_slab_chunks(
+                values,
+                exclude_dims=(vert_dim,),
+                vdim=vert_dim,
+                nout=nout,
+                n_fields=2,
+                itemsize=out_dtype.itemsize,
+                vertical_streaming_supported=False,
+                explicit_chunks=lead_chunks,
+            )
+            selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=eff_chunks))
             single_chunk = len(selections) == 1
             out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
             fn = _native_vertical_fn("pressure_pp2dint")
@@ -2368,7 +2409,17 @@ def pressure_pp2dint(
         nout = tgt_da.sizes[tgt_vert_dim]
         out_dims = expected_tgt_dims
         out_shape = tuple(values.sizes[d] for d in lead_dims) + (nout,)
-        selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=lead_chunks))
+        eff_chunks = resolve_leading_slab_chunks(
+            values,
+            exclude_dims=(vert_dim,),
+            vdim=vert_dim,
+            nout=nout,
+            n_fields=3,
+            itemsize=out_dtype.itemsize,
+            vertical_streaming_supported=False,
+            explicit_chunks=lead_chunks,
+        )
+        selections = list(leading_chunk_selections(values, hybrid_dim=vert_dim, chunks=eff_chunks))
         single_chunk = len(selections) == 1
         out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
         fn = _native_vertical_fn("column_pressure_pp2dint")
@@ -2431,21 +2482,59 @@ def pressure_pp2dint(
             f"pressure_pp2dint surface_pressure shape {ps_arr.shape} must match leading shape {lead_shape}"
         )
     ps_1d = np.ascontiguousarray(ps_arr).reshape(-1)
-    v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
+    ncol = _prod(lead_shape)
     if levels is not None:
         lv = pressure_array_in_pa(levels, ravel=True)
-        res = _native_vertical_fn("pressure_pp2dint")(v_2d, ak_1d, bk_1d, ps_1d, lv, bool(log_pressure))
-        return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (int(lv.size),))
+        nout = int(lv.size)
+        batch_cols = resolve_numpy_column_slab_size(
+            ncol,
+            max(nlev, nout),
+            out_dtype.itemsize,
+            name="pressure_pp2dint",
+            n_fields=2,
+            chunks=chunks,
+        )
+        fn = _native_vertical_fn("pressure_pp2dint")
+        if batch_cols >= ncol or ncol == 0:
+            v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
+            res = fn(v_2d, ak_1d, bk_1d, ps_1d, lv, bool(log_pressure))
+            return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
+        out_np = np.empty(lead_shape + (nout,), dtype=out_dtype)
+        for nd_sl, c0, c1 in _iter_contiguous_col_slices(lead_shape, batch_cols):
+            sl_full = nd_sl + (slice(None),)
+            v_sl = _ensure_c_typed(arr[sl_full], out_dtype).reshape((-1, nlev))
+            res = fn(v_sl, ak_1d, bk_1d, ps_1d[c0:c1], lv, bool(log_pressure))
+            out_np[sl_full] = np.asarray(res, dtype=out_dtype).reshape(arr[sl_full].shape[:-1] + (nout,))
+        return out_np
     tgt = pressure_array_in_pa(target_pressures)
     if tgt.ndim != arr.ndim or tgt.shape[:-1] != lead_shape:
         raise ValueError(
             f"pressure_pp2dint target_pressures shape {tgt.shape} must have leading shape {lead_shape}"
         )
     nout = tgt.shape[-1]
-    res = _native_vertical_fn("column_pressure_pp2dint")(
-        v_2d, ak_1d, bk_1d, ps_1d, np.ascontiguousarray(tgt).reshape((-1, nout)), bool(log_pressure)
+    batch_cols = resolve_numpy_column_slab_size(
+        ncol,
+        max(nlev, nout),
+        out_dtype.itemsize,
+        name="pressure_pp2dint",
+        n_fields=3,
+        chunks=chunks,
     )
-    return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
+    fn = _native_vertical_fn("column_pressure_pp2dint")
+    if batch_cols >= ncol or ncol == 0:
+        v_2d = _ensure_c_typed(arr, out_dtype).reshape((-1, nlev))
+        res = fn(
+            v_2d, ak_1d, bk_1d, ps_1d, np.ascontiguousarray(tgt).reshape((-1, nout)), bool(log_pressure)
+        )
+        return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
+    out_np = np.empty(lead_shape + (nout,), dtype=out_dtype)
+    for nd_sl, c0, c1 in _iter_contiguous_col_slices(lead_shape, batch_cols):
+        sl_full = nd_sl + (slice(None),)
+        v_sl = _ensure_c_typed(arr[sl_full], out_dtype).reshape((-1, nlev))
+        t_sl = np.ascontiguousarray(tgt[sl_full], dtype=np.float64).reshape((-1, nout))
+        res = fn(v_sl, ak_1d, bk_1d, ps_1d[c0:c1], t_sl, bool(log_pressure))
+        out_np[sl_full] = np.asarray(res, dtype=out_dtype).reshape(arr[sl_full].shape[:-1] + (nout,))
+    return out_np
 
 
 def gpept(
@@ -2766,12 +2855,13 @@ def ctvtot(
         else np.dtype(np.float64)
     )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        batch_elems = _resolve_col_batch_size(
+        batch_elems = resolve_numpy_column_slab_size(
             max(1, int(t_arr.size)),
             1,
             out_dtype.itemsize,
             name="ctvtot",
             n_fields=3,
+            chunks=chunks,
         )
         if batch_elems >= max(1, int(t_arr.size)):
             t_c = _ensure_c_typed(t_arr, out_dtype)
