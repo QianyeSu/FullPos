@@ -1,0 +1,580 @@
+"""Regression tests for unified DataArray coordinate and orientation alignment."""
+
+from __future__ import annotations
+
+import dask.array as da
+import numpy as np
+import pytest
+import xarray as xr
+
+import fullpos as fp
+from fullpos.interpolation._grid_utils import _gaussian_latitudes_ecmwf_ro
+from fullpos.grids import GaussianGrid, RegularLatLonGrid, parse_grid
+from fullpos.interpolation.xarray import regrid_data_array
+from fullpos.surface import masked_regrid_values
+
+
+def _square_ll_grid(n: int = 4) -> RegularLatLonGrid:
+    lats = tuple(float(x) for x in np.linspace(60.0, -60.0, n, dtype=np.float64))
+    lons = tuple(float(x) for x in np.linspace(0.0, 360.0 - 360.0 / n, n, dtype=np.float64))
+    return RegularLatLonGrid(name=f"LL_SQ{n}", nlat=n, nlon=n, latitudes=lats, longitudes=lons)
+
+
+def test_sl3d_query_coord_alignment_transposed_and_orthogonal_1d() -> None:
+    """SL3D aligns transposed 2D square DataArray queries and broadcasts orthogonal 1D coords."""
+    lats = np.linspace(60.0, -60.0, 7, dtype=np.float64)
+    lons = np.linspace(0.0, 315.0, 8, dtype=np.float64)
+    levels = np.array([100.0, 500.0, 900.0], dtype=np.float64)
+
+    lev3, lat3, lon3 = np.meshgrid(levels, lats, lons, indexing="ij")
+    field_vals = 280.0 + 0.25 * lat3 + 0.05 * np.sin(np.deg2rad(lon3)) - 0.01 * lev3
+    field = xr.DataArray(
+        field_vals,
+        dims=("level", "latitude", "longitude"),
+        coords={"level": levels, "latitude": lats, "longitude": lons},
+    )
+
+    q_lat_1d = np.array([-30.0, -10.0, 15.0, 40.0], dtype=np.float64)
+    q_lon_1d = np.array([20.0, 95.0, 185.0, 270.0], dtype=np.float64)
+    q_lat_2d, q_lon_2d = np.meshgrid(q_lat_1d, q_lon_1d, indexing="ij")
+
+    lat_canon = xr.DataArray(q_lat_2d, dims=("y", "x"))
+    lon_canon = xr.DataArray(q_lon_2d, dims=("y", "x"))
+    lon_trans = xr.DataArray(q_lon_2d.T, dims=("x", "y"))
+
+    ref = fp.interpolate_3d_points(field, lat=lat_canon, lon=lon_canon, level=500.0)
+    got_trans = fp.interpolate_3d_points(field, lat=lat_canon, lon=lon_trans, level=500.0)
+
+    assert got_trans.dims == ("y", "x")
+    np.testing.assert_allclose(got_trans.values, ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        got_trans.coords["longitude"].values, ref.coords["longitude"].values, rtol=1e-12, atol=1e-12
+    )
+
+    lat_1d_da = xr.DataArray(q_lat_1d, dims=("q_lat",), coords={"q_lat": np.arange(4)})
+    lon_1d_da = xr.DataArray(q_lon_1d, dims=("q_lon",), coords={"q_lon": np.arange(10, 14)})
+    got_ortho = fp.interpolate_3d_points(field, lat=lat_1d_da, lon=lon_1d_da, level=500.0)
+
+    assert got_ortho.dims == ("q_lat", "q_lon")
+    assert got_ortho.shape == (4, 4)
+    np.testing.assert_allclose(got_ortho.values, ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(got_ortho.coords["q_lat"].values, np.arange(4))
+    np.testing.assert_array_equal(got_ortho.coords["q_lon"].values, np.arange(10, 14))
+
+
+def test_knn_interpolate_consistent_xy_and_yx_dataarray_coords() -> None:
+    """knn_interpolate aligns DataArray source/target coordinates and values by dim name."""
+    lat_1d = np.array([40.0, 20.0, -10.0, -35.0], dtype=np.float64)
+    lon_1d = np.array([10.0, 80.0, 160.0, 250.0], dtype=np.float64)
+    lat_yx, lon_yx = np.meshgrid(lat_1d, lon_1d, indexing="ij")
+    vals_yx = 300.0 + 1.5 * lat_yx - 0.1 * lon_yx
+
+    da_yx = xr.DataArray(vals_yx, dims=("y", "x"))
+    src_lat_yx = xr.DataArray(lat_yx, dims=("y", "x"))
+    src_lon_yx = xr.DataArray(lon_yx, dims=("y", "x"))
+
+    da_xy = xr.DataArray(vals_yx.T, dims=("x", "y"))
+    src_lat_xy = xr.DataArray(lat_yx.T, dims=("x", "y"))
+    src_lon_xy = xr.DataArray(lon_yx.T, dims=("x", "y"))
+
+    tgt_lat_2d, tgt_lon_2d = np.meshgrid(
+        np.array([30.0, -20.0], dtype=np.float64),
+        np.array([45.0, 200.0], dtype=np.float64),
+        indexing="ij",
+    )
+    tgt_lat_da = xr.DataArray(tgt_lat_2d, dims=("ty", "tx"))
+    tgt_lon_da = xr.DataArray(tgt_lon_2d, dims=("ty", "tx"))
+    tgt_lon_trans = xr.DataArray(tgt_lon_2d.T, dims=("tx", "ty"))
+
+    ref = fp.knn_interpolate(
+        da_yx,
+        source_lats=src_lat_yx,
+        source_lons=src_lon_yx,
+        target_lats=tgt_lat_da,
+        target_lons=tgt_lon_da,
+        k=3,
+    )
+    got_xy = fp.knn_interpolate(
+        da_xy,
+        source_lats=src_lat_xy,
+        source_lons=src_lon_xy,
+        target_lats=tgt_lat_da,
+        target_lons=tgt_lon_da,
+        k=3,
+    )
+    got_mixed_src = fp.knn_interpolate(
+        da_xy,
+        source_lats=src_lat_yx,
+        source_lons=src_lon_xy,
+        target_lats=tgt_lat_da,
+        target_lons=tgt_lon_trans,
+        k=3,
+    )
+
+    np.testing.assert_allclose(got_xy.values, ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_mixed_src.values, ref.values, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_rotate_vector_and_tensor_non_trailing_spatial_dims_and_mixed_inputs(use_dask: bool) -> None:
+    """rotate_vector_field and rotate_tensor_field align 2D factors onto non-trailing spatial dims."""
+    rng = np.random.default_rng(42)
+    shape = (4, 4, 4)  # Square & equal-length so trailing broadcast corrupts silently.
+    u_np = rng.normal(size=shape)
+    v_np = rng.normal(size=shape)
+    angles = rng.uniform(0.0, 2.0 * np.pi, size=(4, 4))
+    cos_np = np.cos(angles)
+    sin_np = np.sin(angles)
+
+    u_ref = u_np * cos_np[:, :, None] + v_np * sin_np[:, :, None]
+    v_ref = -u_np * sin_np[:, :, None] + v_np * cos_np[:, :, None]
+
+    u_da = xr.DataArray(u_np, dims=("lat", "lon", "time"))
+    v_da = xr.DataArray(v_np, dims=("lat", "lon", "time"))
+    if use_dask:
+        u_da = u_da.chunk({"time": 2})
+        v_da = v_da.chunk({"time": 2})
+
+    cos_da = xr.DataArray(cos_np, dims=("lat", "lon"))
+    sin_da_trans = xr.DataArray(sin_np.T, dims=("lon", "lat"))
+
+    u_out, v_out = fp.rotate_vector_field(u_da, v_da, cos_da, sin_da_trans)
+    if use_dask:
+        assert hasattr(u_out.data, "chunks")
+        u_out, v_out = u_out.compute(), v_out.compute()
+
+    assert u_out.dims == ("lat", "lon", "time")
+    np.testing.assert_allclose(u_out.values, u_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(v_out.values, v_ref, rtol=1e-12, atol=1e-12)
+
+    # Mixed DataArray + NumPy field inputs still align DataArray rotation factors.
+    u_mix, v_mix = fp.rotate_vector_field(u_da, v_np, cos_da, sin_da_trans)
+    if use_dask:
+        u_mix, v_mix = u_mix.compute(), v_mix.compute()
+    np.testing.assert_allclose(np.asarray(u_mix), u_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(np.asarray(v_mix), v_ref, rtol=1e-12, atol=1e-12)
+
+    # Sibling rotate_tensor_field shares _rotate_field_tuple.
+    t11_np = rng.normal(size=shape)
+    t12_np = rng.normal(size=shape)
+    t22_np = rng.normal(size=shape)
+    t11_da = xr.DataArray(t11_np, dims=("lat", "lon", "time"))
+    t12_da = xr.DataArray(t12_np, dims=("lat", "lon", "time"))
+    t22_da = xr.DataArray(t22_np, dims=("lat", "lon", "time"))
+    if use_dask:
+        t11_da = t11_da.chunk({"time": 2})
+        t12_da = t12_da.chunk({"time": 2})
+        t22_da = t22_da.chunk({"time": 2})
+
+    r11, r12, r22 = fp.rotate_tensor_field(t11_da, t12_da, t22_da, cos_da, sin_da_trans)
+    if use_dask:
+        r11, r12, r22 = r11.compute(), r12.compute(), r22.compute()
+
+    ref11, ref12, ref22 = fp.rotate_tensor_field(
+        t11_np.transpose(2, 0, 1),
+        t12_np.transpose(2, 0, 1),
+        t22_np.transpose(2, 0, 1),
+        cos_np,
+        sin_np,
+    )
+    np.testing.assert_allclose(r11.values, ref11.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(r12.values, ref12.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(r22.values, ref22.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
+
+
+def test_mass_weighted_conservative_surface_pressure_alignment_2d_and_nd() -> None:
+    """mass_weighted_conservative_interpolate aligns 2D and N-D DataArray sp on eager and Dask paths."""
+    src_grid = _square_ll_grid(4)
+    tgt_grid = _square_ll_grid(3)
+    rng = np.random.default_rng(7)
+
+    ak = np.array([0.0, 20000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.4, 1.0], dtype=np.float64)
+
+    q_np = rng.uniform(250.0, 310.0, size=(2, 2, 4, 4))
+    sp_2d_np = np.array(
+        [
+            [95000.0, 96000.0, 97000.0, 98000.0],
+            [99000.0, 100000.0, 101000.0, 102000.0],
+            [103000.0, 104000.0, 105000.0, 106000.0],
+            [107000.0, 108000.0, 109000.0, 110000.0],
+        ],
+        dtype=np.float64,
+    )
+    sp_3d_np = np.stack([sp_2d_np, sp_2d_np * 0.92 + 5000.0], axis=0)
+
+    lats_arr = np.asarray(src_grid.latitudes, dtype=np.float64)
+    lons_arr = np.asarray(src_grid.longitudes, dtype=np.float64)
+    q_da = xr.DataArray(
+        q_np,
+        dims=("time", "hybrid", "latitude", "longitude"),
+        coords={
+            "time": [0, 1],
+            "hybrid": [1, 2],
+            "latitude": lats_arr,
+            "longitude": lons_arr,
+        },
+    )
+    sp_2d_trans = xr.DataArray(
+        sp_2d_np.T,
+        dims=("longitude", "latitude"),
+        coords={"longitude": lons_arr, "latitude": lats_arr},
+    )
+    sp_3d_trans = xr.DataArray(
+        sp_3d_np.transpose(0, 2, 1),
+        dims=("time", "longitude", "latitude"),
+        coords={"time": [0, 1], "longitude": lons_arr, "latitude": lats_arr},
+    )
+
+    ref_2d = fp.mass_weighted_conservative_interpolate(
+        q_np,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_2d_np,
+        hybrid_coefficients=(ak, bk),
+        level_axis=1,
+    )
+    ref_3d = fp.mass_weighted_conservative_interpolate(
+        q_np,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_3d_np,
+        hybrid_coefficients=(ak, bk),
+        level_axis=1,
+    )
+
+    # Eager & Dask DataArray paths
+    out_da_2d = fp.mass_weighted_conservative_interpolate(
+        q_da, source_grid=src_grid, target_grid=tgt_grid, surface_pressure=sp_2d_trans, hybrid_coefficients=(ak, bk)
+    )
+    out_da_2d_dask = fp.mass_weighted_conservative_interpolate(
+        q_da.chunk({"time": 1}),
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_2d_trans,
+        hybrid_coefficients=(ak, bk),
+    ).compute()
+    out_da_3d = fp.mass_weighted_conservative_interpolate(
+        q_da, source_grid=src_grid, target_grid=tgt_grid, surface_pressure=sp_3d_trans, hybrid_coefficients=(ak, bk)
+    )
+    out_da_3d_dask = fp.mass_weighted_conservative_interpolate(
+        q_da.chunk({"time": 1}),
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_3d_trans,
+        hybrid_coefficients=(ak, bk),
+    ).compute()
+
+    np.testing.assert_allclose(out_da_2d.values, ref_2d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_da_2d_dask.values, ref_2d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_da_3d.values, ref_3d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_da_3d_dask.values, ref_3d, rtol=1e-12, atol=1e-12)
+
+    # Eager & Dask raw-array paths
+    q_dask = da.from_array(q_np, chunks=(1, 2, 4, 4))
+    out_np_2d = fp.mass_weighted_conservative_interpolate(
+        q_np,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_2d_trans,
+        hybrid_coefficients=(ak, bk),
+        level_axis=1,
+    )
+    out_dask_2d = fp.mass_weighted_conservative_interpolate(
+        q_dask,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_2d_trans,
+        hybrid_coefficients=(ak, bk),
+        level_axis=1,
+    ).compute()
+    out_np_3d = fp.mass_weighted_conservative_interpolate(
+        q_np,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_3d_trans,
+        hybrid_coefficients=(ak, bk),
+        level_axis=1,
+    )
+    out_dask_3d = fp.mass_weighted_conservative_interpolate(
+        q_dask,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_3d_trans,
+        hybrid_coefficients=(ak, bk),
+        level_axis=1,
+    ).compute()
+
+    np.testing.assert_allclose(out_np_2d, ref_2d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_dask_2d, ref_2d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_np_3d, ref_3d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_dask_3d, ref_3d, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("use_dask", [False, True])
+def test_regrid_data_array_normalizes_ascending_lat_and_shifted_lon(use_dask: bool) -> None:
+    """regrid_data_array produces identical output for ascending lat and [-180, 180) lon."""
+    src = parse_grid("F8")
+    tgt = parse_grid("F6")
+    assert isinstance(src, GaussianGrid) and isinstance(tgt, GaussianGrid)
+
+    lats = np.asarray(_gaussian_latitudes_ecmwf_ro(src.nlat), dtype=np.float64)
+    lons = np.linspace(0.0, 360.0, src.work_nlon, endpoint=False, dtype=np.float64)
+    lat2, lon2 = np.meshgrid(lats, lons, indexing="ij")
+    # Asymmetric field in both hemisphere and longitude to detect flips or 180-deg shifts.
+    vals_canon = (
+        280.0
+        + 15.0 * np.sin(np.deg2rad(lat2))
+        + 8.0 * np.cos(np.deg2rad(lat2)) * np.cos(np.deg2rad(lon2 - 40.0))
+    )
+    vals_3d = np.stack([vals_canon, vals_canon * 1.05 + 2.0], axis=0)
+
+    da_canon = xr.DataArray(
+        vals_3d,
+        dims=("time", "latitude", "longitude"),
+        coords={"time": [0, 1], "latitude": lats, "longitude": lons},
+    )
+
+    # Ascending latitudes (south-to-north)
+    da_asc = xr.DataArray(
+        vals_3d[:, ::-1, :],
+        dims=("time", "latitude", "longitude"),
+        coords={"time": [0, 1], "latitude": lats[::-1], "longitude": lons},
+    )
+
+    # Shifted longitudes [-180, 180)
+    half = src.work_nlon // 2
+    lons_shifted = np.where(lons >= 180.0, lons - 360.0, lons)
+    lons_shifted = np.roll(lons_shifted, half)
+    da_shift = xr.DataArray(
+        np.roll(vals_3d, half, axis=-1),
+        dims=("time", "latitude", "longitude"),
+        coords={"time": [0, 1], "latitude": lats, "longitude": lons_shifted},
+    )
+
+    # Both ascending latitudes and [-180, 180) longitudes, plus transposed spatial dims
+    da_both_trans = xr.DataArray(
+        np.roll(vals_3d[:, ::-1, :], half, axis=-1).transpose(0, 2, 1),
+        dims=("time", "longitude", "latitude"),
+        coords={"time": [0, 1], "longitude": lons_shifted, "latitude": lats[::-1]},
+    )
+
+    if use_dask:
+        da_canon = da_canon.chunk({"time": 1})
+        da_asc = da_asc.chunk({"time": 1})
+        da_shift = da_shift.chunk({"time": 1})
+        da_both_trans = da_both_trans.chunk({"time": 1})
+
+    ref = regrid_data_array(da_canon, source_grid=src, target_grid=tgt)
+    out_asc = regrid_data_array(da_asc, source_grid=src, target_grid=tgt)
+    out_shift = regrid_data_array(da_shift, source_grid=src, target_grid=tgt)
+    out_both = regrid_data_array(da_both_trans, source_grid=src, target_grid=tgt)
+
+    if use_dask:
+        assert hasattr(out_asc.data, "chunks")
+        assert hasattr(out_shift.data, "chunks")
+        assert hasattr(out_both.data, "chunks")
+        ref, out_asc, out_shift, out_both = (
+            ref.compute(),
+            out_asc.compute(),
+            out_shift.compute(),
+            out_both.compute(),
+        )
+
+    np.testing.assert_allclose(out_asc.values, ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_shift.values, ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(out_both.values, ref.values, rtol=1e-12, atol=1e-12)
+
+
+def test_masked_regrid_values_eager_numpy_matches_dask_with_transposed_da_mask() -> None:
+    """masked_regrid_values aligns transposed DataArray source_mask on eager NumPy identically to Dask."""
+    src_grid = _square_ll_grid(4)
+    tgt_grid = _square_ll_grid(3)
+    rng = np.random.default_rng(19)
+
+    vals_2d = rng.uniform(260.0, 300.0, size=(4, 4))
+    mask_canon_np = np.array(
+        [
+            [True, False, True, True],
+            [False, False, True, False],
+            [True, True, False, True],
+            [False, True, True, True],
+        ],
+        dtype=bool,
+    )
+    lats_arr = np.asarray(src_grid.latitudes, dtype=np.float64)
+    lons_arr = np.asarray(src_grid.longitudes, dtype=np.float64)
+    mask_trans_da = xr.DataArray(
+        mask_canon_np.T,
+        dims=("longitude", "latitude"),
+        coords={"longitude": lons_arr, "latitude": lats_arr},
+    )
+
+    ref_2d = masked_regrid_values(
+        vals_2d, source_grid=src_grid, target_grid=tgt_grid, source_mask=mask_canon_np
+    )
+    got_eager_2d = masked_regrid_values(
+        vals_2d, source_grid=src_grid, target_grid=tgt_grid, source_mask=mask_trans_da
+    )
+    got_dask_2d = masked_regrid_values(
+        da.from_array(vals_2d, chunks=(4, 4)),
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        source_mask=mask_trans_da,
+    ).compute()
+
+    np.testing.assert_allclose(got_eager_2d, ref_2d, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(got_dask_2d, ref_2d, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # 3D with per-timestep transposed DataArray mask
+    vals_3d = rng.uniform(260.0, 300.0, size=(2, 4, 4))
+    mask_3d_np = np.stack([mask_canon_np, ~mask_canon_np], axis=0)
+    mask_3d_trans = xr.DataArray(
+        mask_3d_np.transpose(0, 2, 1),
+        dims=("time", "longitude", "latitude"),
+        coords={"time": [0, 1], "longitude": lons_arr, "latitude": lats_arr},
+    )
+
+    ref_3d = masked_regrid_values(
+        vals_3d, source_grid=src_grid, target_grid=tgt_grid, source_mask=mask_3d_np
+    )
+    got_eager_3d = masked_regrid_values(
+        vals_3d, source_grid=src_grid, target_grid=tgt_grid, source_mask=mask_3d_trans
+    )
+    got_dask_3d = masked_regrid_values(
+        da.from_array(vals_3d, chunks=(1, 4, 4)),
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        source_mask=mask_3d_trans,
+    ).compute()
+
+    np.testing.assert_allclose(got_eager_3d, ref_3d, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(got_dask_3d, ref_3d, rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_rotate_vector_and_tensor_non_trailing_lazy_dask_factors_zero_compute() -> None:
+    """Non-trailing and intermediate Dask DataArray rotation factors stay strictly lazy."""
+    dask = pytest.importorskip("dask")
+    from dask.callbacks import Callback
+
+    from fullpos._xarray_compat import is_dask_xarray
+
+    class _LazyTracker:
+        def __init__(self) -> None:
+            self.scheduler_starts = 0
+            self.producer_calls = 0
+            tracker = self
+
+            class _Cb(Callback):
+                def _start(self, dsk):
+                    tracker.scheduler_starts += 1
+
+            self._cb = _Cb()
+
+        def __enter__(self):
+            self._cb.__enter__()
+            return self
+
+        def __exit__(self, *args) -> None:
+            self._cb.__exit__(*args)
+
+        def make_array(self, arr: np.ndarray, chunks):
+            arr_np = np.asarray(arr)
+
+            def _produce() -> np.ndarray:
+                self.producer_calls += 1
+                return arr_np.copy()
+
+            return da.from_delayed(
+                dask.delayed(_produce)(), shape=arr_np.shape, dtype=arr_np.dtype
+            ).rechunk(chunks)
+
+    rng = np.random.default_rng(73)
+    shape = (4, 5, 4)
+    u_np = rng.normal(size=shape)
+    v_np = rng.normal(size=shape)
+    t11_np = rng.normal(size=shape)
+    t12_np = rng.normal(size=shape)
+    t22_np = rng.normal(size=shape)
+    angles = rng.uniform(0.0, 2.0 * np.pi, size=(4, 5))
+    cos_np = np.cos(angles)
+    sin_np = np.sin(angles)
+
+    u_ref = u_np * cos_np[:, :, None] + v_np * sin_np[:, :, None]
+    v_ref = -u_np * sin_np[:, :, None] + v_np * cos_np[:, :, None]
+    ref11, ref12, ref22 = fp.rotate_tensor_field(
+        t11_np.transpose(2, 0, 1),
+        t12_np.transpose(2, 0, 1),
+        t22_np.transpose(2, 0, 1),
+        cos_np,
+        sin_np,
+    )
+
+    # 1. Dask fields + non-trailing lazy Dask DataArray cos/sin (with transposed sin)
+    tracker = _LazyTracker()
+    with tracker:
+        u_da = xr.DataArray(tracker.make_array(u_np, (4, 5, 2)), dims=("lat", "lon", "time"))
+        v_da = xr.DataArray(tracker.make_array(v_np, (4, 5, 2)), dims=("lat", "lon", "time"))
+        cos_da = xr.DataArray(tracker.make_array(cos_np, (2, 5)), dims=("lat", "lon"))
+        sin_da_t = xr.DataArray(tracker.make_array(sin_np.T, (5, 2)), dims=("lon", "lat"))
+
+        u_out, v_out = fp.rotate_vector_field(u_da, v_da, cos_da, sin_da_t)
+        assert is_dask_xarray(u_out) and is_dask_xarray(v_out)
+        assert u_out.dims == ("lat", "lon", "time")
+        assert tracker.scheduler_starts == 0
+        assert tracker.producer_calls == 0
+
+        ru, rv = dask.compute(u_out, v_out)
+        assert tracker.scheduler_starts == 1
+        assert tracker.producer_calls == 4
+
+    np.testing.assert_allclose(ru.values, u_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(rv.values, v_ref, rtol=1e-12, atol=1e-12)
+
+    # 2. Eager DataArray fields + non-trailing lazy Dask DataArray cos/sin (vector + tensor)
+    tracker2 = _LazyTracker()
+    with tracker2:
+        u_eager = xr.DataArray(u_np, dims=("lat", "lon", "time"))
+        v_eager = xr.DataArray(v_np, dims=("lat", "lon", "time"))
+        t11_eager = xr.DataArray(t11_np, dims=("lat", "lon", "time"))
+        t12_eager = xr.DataArray(t12_np, dims=("lat", "lon", "time"))
+        t22_eager = xr.DataArray(t22_np, dims=("lat", "lon", "time"))
+        cos_da2 = xr.DataArray(tracker2.make_array(cos_np, (2, 5)), dims=("lat", "lon"))
+        sin_da2 = xr.DataArray(tracker2.make_array(sin_np.T, (5, 2)), dims=("lon", "lat"))
+
+        lu2, lv2 = fp.rotate_vector_field(u_eager, v_eager, cos_da2, sin_da2)
+        l11, l12, l22 = fp.rotate_tensor_field(t11_eager, t12_eager, t22_eager, cos_da2, sin_da2)
+        assert is_dask_xarray(lu2) and is_dask_xarray(lv2)
+        assert is_dask_xarray(l11) and is_dask_xarray(l12) and is_dask_xarray(l22)
+        assert tracker2.scheduler_starts == 0
+        assert tracker2.producer_calls == 0
+
+    ru2, rv2, r11, r12, r22 = dask.compute(lu2, lv2, l11, l12, l22)
+    np.testing.assert_allclose(ru2.values, u_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(rv2.values, v_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(r11.values, ref11.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(r12.values, ref12.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(r22.values, ref22.transpose(1, 2, 0), rtol=1e-12, atol=1e-12)
+
+    # 3. 1D intermediate-dim lazy Dask DataArray factors on ("time", "lat", "lon")
+    ang_1d = rng.uniform(0.0, 2.0 * np.pi, size=(4,))
+    c1d, s1d = np.cos(ang_1d), np.sin(ang_1d)
+    u_tlx = u_np.transpose(2, 0, 1)
+    v_tlx = v_np.transpose(2, 0, 1)
+    u_ref_1d = u_tlx * c1d[None, :, None] + v_tlx * s1d[None, :, None]
+    v_ref_1d = -u_tlx * s1d[None, :, None] + v_tlx * c1d[None, :, None]
+
+    tracker3 = _LazyTracker()
+    with tracker3:
+        u_3 = xr.DataArray(tracker3.make_array(u_tlx, (2, 4, 5)), dims=("time", "lat", "lon"))
+        v_3 = xr.DataArray(tracker3.make_array(v_tlx, (2, 4, 5)), dims=("time", "lat", "lon"))
+        c_3 = xr.DataArray(tracker3.make_array(c1d, (2,)), dims=("lat",))
+        s_3 = xr.DataArray(tracker3.make_array(s1d, (2,)), dims=("lat",))
+        lu3, lv3 = fp.rotate_vector_field(u_3, v_3, c_3, s_3)
+        assert is_dask_xarray(lu3) and is_dask_xarray(lv3)
+        assert tracker3.scheduler_starts == 0
+        assert tracker3.producer_calls == 0
+
+    ru3, rv3 = dask.compute(lu3, lv3)
+    np.testing.assert_allclose(ru3.values, u_ref_1d, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(rv3.values, v_ref_1d, rtol=1e-12, atol=1e-12)

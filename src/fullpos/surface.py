@@ -560,10 +560,25 @@ def masked_regrid_values(
 
     flat_src_mask: np.ndarray[Any, Any] | None = None
     if source_mask is not None:
-        sm = coerce_bool_mask(source_mask, name="source_mask")
-        if sm.shape == expected_shape:
+        is_da_mask = is_dataarray(source_mask)
+        if is_da_mask:
+            from .interpolation._grid_utils import _align_labeled_mask
+
+            sm_in, _ = _align_labeled_mask(
+                source_mask,
+                expected_shape=expected_shape,
+                leading_shape=leading_shape,
+                grid=src_grid,
+                keep_lazy=False,
+            )
+        else:
+            sm_in = source_mask
+        sm = coerce_bool_mask(sm_in, name="source_mask")
+        if sm.shape == expected_shape or sm.shape == (src_grid.size,):
             flat_src_mask = sm.reshape((src_grid.size,))
-        elif sm.shape == arr.shape:
+        elif is_da_mask and sm.shape == moved.shape:
+            flat_src_mask = sm.reshape((-1, src_grid.size))
+        elif not is_da_mask and sm.shape == arr.shape:
             sm_moved, _, _ = _move_horizontal_to_end(sm, expected_shape, axis)
             flat_src_mask = sm_moved.reshape((-1, src_grid.size))
         else:

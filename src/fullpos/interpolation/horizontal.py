@@ -2222,6 +2222,34 @@ def _native_source_field(values: np.ndarray, source_pl: np.ndarray | None) -> np
     return arr.reshape(int(source_pl.sum()))
 
 
+def _align_rotation_factor(factor: Any, ref_da: Any | None) -> tuple[Any, bool]:
+    """Align a rotation factor ``cos_alpha``/``sin_alpha`` to ``ref_da.dims`` lazily.
+
+    Returns ``(factor_obj, needs_broadcast)`` without materializing Dask arrays.
+    When ``factor`` is a DataArray whose dims form a trailing suffix of
+    ``ref_da.dims``, returns the transposed underlying array (NumPy or Dask) with
+    ``needs_broadcast=False`` so the native kernel uses its zero-copy
+    trailing-suffix modulo path. When ``factor`` omits trailing or intermediate
+    dims of ``ref_da.dims``, inserts singleton axes (keeping Dask arrays lazy)
+    and sets ``needs_broadcast=True``.
+    """
+    if ref_da is not None and is_dataarray(factor) and set(factor.dims).issubset(ref_da.dims):
+        ref_dims = tuple(str(d) for d in ref_da.dims)
+        f_dims = tuple(d for d in ref_dims if d in factor.dims)
+        aligned = factor if tuple(str(d) for d in factor.dims) == f_dims else factor.transpose(*f_dims)
+        raw = aligned.data
+        arr_obj: Any = raw if is_dask_array(raw) else np.asarray(raw)
+        if not f_dims or ref_dims[-len(f_dims) :] == f_dims:
+            return arr_obj, False
+        if is_dask_array(arr_obj):
+            indexer = tuple(slice(None) if d in f_dims else None for d in ref_dims)
+            return arr_obj[indexer], True
+        expanded_shape = tuple(int(ref_da.sizes[d]) if d in f_dims else 1 for d in ref_dims)
+        return arr_obj.reshape(expanded_shape), True
+    raw = factor.data if is_dataarray(factor) else factor
+    return (raw if is_dask_array(raw) else np.asarray(raw)), False
+
+
 def _rotate_field_tuple(
     fields: tuple[Any, ...],
     cos_alpha: Any,
@@ -2238,35 +2266,37 @@ def _rotate_field_tuple(
 
     _validate_chunk_size_arg(chunk_size, 1)
     is_xr = all(is_dataarray(f) for f in fields)
+    ref_da = next((f for f in fields if is_dataarray(f)), None)
     aligned_fields: tuple[Any, ...]
-    if is_xr:
-        ref_da = fields[0]
-        aligned_list: list[Any] = [ref_da]
-        for f in fields[1:]:
-            if set(f.dims) != set(ref_da.dims):
-                raise ValueError(
-                    f"all fields must have matching dimensions, got {ref_da.dims} and {f.dims}"
-                )
-            f_aligned = f if f.dims == ref_da.dims else f.transpose(*ref_da.dims)
-            if f_aligned.shape != ref_da.shape:
-                raise ValueError(
-                    f"all fields must have matching shapes, got {ref_da.shape} and {f_aligned.shape}"
-                )
-            aligned_list.append(f_aligned)
+    if ref_da is not None:
+        aligned_list: list[Any] = []
+        for f in fields:
+            if f is ref_da:
+                aligned_list.append(ref_da)
+            elif is_dataarray(f):
+                if set(f.dims) != set(ref_da.dims):
+                    raise ValueError(
+                        f"all fields must have matching dimensions, got {ref_da.dims} and {f.dims}"
+                    )
+                f_aligned = f if f.dims == ref_da.dims else f.transpose(*ref_da.dims)
+                if f_aligned.shape != ref_da.shape:
+                    raise ValueError(
+                        f"all fields must have matching shapes, got {ref_da.shape} and {f_aligned.shape}"
+                    )
+                aligned_list.append(f_aligned)
+            else:
+                if hasattr(f, "shape") and tuple(f.shape) != tuple(ref_da.shape):
+                    raise ValueError(
+                        f"all fields must have matching shapes, got {ref_da.shape} and {f.shape}"
+                    )
+                aligned_list.append(f)
         aligned_fields = tuple(aligned_list)
-        if is_dataarray(cos_alpha) and set(cos_alpha.dims).issubset(ref_da.dims):
-            c_dims = [d for d in ref_da.dims if d in cos_alpha.dims]
-            if tuple(cos_alpha.dims) != tuple(c_dims):
-                cos_alpha = cos_alpha.transpose(*c_dims)
-        if is_dataarray(sin_alpha) and set(sin_alpha.dims).issubset(ref_da.dims):
-            s_dims = [d for d in ref_da.dims if d in sin_alpha.dims]
-            if tuple(sin_alpha.dims) != tuple(s_dims):
-                sin_alpha = sin_alpha.transpose(*s_dims)
     else:
         aligned_fields = fields
 
-    c_raw = cos_alpha.data if is_dataarray(cos_alpha) else cos_alpha
-    s_raw = sin_alpha.data if is_dataarray(sin_alpha) else sin_alpha
+    c_raw, c_needs_bcast = _align_rotation_factor(cos_alpha, ref_da)
+    s_raw, s_needs_bcast = _align_rotation_factor(sin_alpha, ref_da)
+    factors_need_bcast = c_needs_bcast or s_needs_bcast
     c_is_dask = is_dask_array(c_raw)
     s_is_dask = is_dask_array(s_raw)
     has_dask = (
@@ -2315,22 +2345,37 @@ def _rotate_field_tuple(
                 da.from_array(np.asarray(r), chunks=base_chunks)
                 for r in raws
             ]
-        if c_obj.ndim >= 1 and ref.ndim >= c_obj.ndim and ref.shape[-c_obj.ndim :] == c_obj.shape:
-            eff_hndim = c_obj.ndim
-        else:
-            eff_hndim = next(
-                (k for k in range(1, ref.ndim + 1) if math.prod(ref.shape[-k:]) == c_obj.size),
-                c_obj.ndim,
-            )
-        if eff_hndim > 0:
-            horiz_start = max(0, ref.ndim - eff_hndim)
+        if factors_need_bcast:
             rechunk_spec: dict[int, int] = {
                 ax: -1
-                for ax in range(horiz_start, ref.ndim)
-                if any(len(inp.chunks[ax]) > 1 for inp in dask_inputs)
+                for ax in range(ref.ndim)
+                if (
+                    (c_obj.ndim == ref.ndim and c_obj.shape[ax] > 1)
+                    or (s_obj.ndim == ref.ndim and s_obj.shape[ax] > 1)
+                    or (c_obj.ndim < ref.ndim and ax >= ref.ndim - c_obj.ndim)
+                    or (s_obj.ndim < ref.ndim and ax >= ref.ndim - s_obj.ndim)
+                )
+                and any(len(inp.chunks[ax]) > 1 for inp in dask_inputs)
             }
             if rechunk_spec:
                 dask_inputs = [inp.rechunk(rechunk_spec) for inp in dask_inputs]
+        else:
+            if c_obj.ndim >= 1 and ref.ndim >= c_obj.ndim and ref.shape[-c_obj.ndim :] == c_obj.shape:
+                eff_hndim = c_obj.ndim
+            else:
+                eff_hndim = next(
+                    (k for k in range(1, ref.ndim + 1) if math.prod(ref.shape[-k:]) == c_obj.size),
+                    c_obj.ndim,
+                )
+            if eff_hndim > 0:
+                horiz_start = max(0, ref.ndim - eff_hndim)
+                rechunk_spec = {
+                    ax: -1
+                    for ax in range(horiz_start, ref.ndim)
+                    if any(len(inp.chunks[ax]) > 1 for inp in dask_inputs)
+                }
+                if rechunk_spec:
+                    dask_inputs = [inp.rechunk(rechunk_spec) for inp in dask_inputs]
         ref_chunks = dask_inputs[0].chunks
         dask_inputs = [
             inp if inp.chunks == ref_chunks else inp.rechunk(ref_chunks)
@@ -2374,6 +2419,10 @@ def _rotate_field_tuple(
                 s_blk = np.asarray(factor_blks[f_idx])
             else:
                 s_blk = s_obj
+            if factors_need_bcast:
+                blk_shape = blk.shape[1:]
+                c_blk = np.ascontiguousarray(np.broadcast_to(c_blk, blk_shape))
+                s_blk = np.ascontiguousarray(np.broadcast_to(s_blk, blk_shape))
             with scoped_threads(num_threads):
                 res = kernel(
                     *(blk[i] for i in range(len(aligned_fields))),
@@ -2404,8 +2453,11 @@ def _rotate_field_tuple(
         else np.dtype(np.float64)
     )
     arrs = [a if a.dtype == work_dtype else np.asarray(a, dtype=work_dtype) for a in arrs]
+    c_eval = np.broadcast_to(c_arr, ref_arr.shape) if factors_need_bcast else c_arr
+    s_eval = np.broadcast_to(s_arr, ref_arr.shape) if factors_need_bcast else s_arr
     horiz_ndim = c_arr.ndim
-    if ref_arr.ndim > horiz_ndim and ref_arr.shape[0] > 1:
+    can_slab = (ref_arr.ndim > horiz_ndim or factors_need_bcast) and ref_arr.ndim > 1 and ref_arr.shape[0] > 1
+    if can_slab:
         n_outer = int(ref_arr.shape[0])
         tail_pts = max(1, int(np.prod(ref_arr.shape[1:])))
         inputs_contig = all(a.flags.c_contiguous and a.dtype == work_dtype for a in arrs)
@@ -2425,7 +2477,9 @@ def _rotate_field_tuple(
                 outs: list[np.ndarray] | None = None
                 for start in range(0, n_outer, eff_k):
                     stop = min(n_outer, start + eff_k)
-                    res = kernel(*(a[start:stop] for a in arrs), c_arr, s_arr, inverse=inverse)
+                    c_slab = c_eval[start:stop] if factors_need_bcast else c_eval
+                    s_slab = s_eval[start:stop] if factors_need_bcast else s_eval
+                    res = kernel(*(a[start:stop] for a in arrs), c_slab, s_slab, inverse=inverse)
                     if outs is None:
                         outs = [np.empty(ref_arr.shape, dtype=np.asarray(r).dtype) for r in res]
                     for idx, r in enumerate(res):
@@ -2434,7 +2488,7 @@ def _rotate_field_tuple(
                 return _wrap_out(tuple(outs))
 
     with scoped_threads(num_threads):
-        return _wrap_out(tuple(kernel(*arrs, c_arr, s_arr, inverse=inverse)))
+        return _wrap_out(tuple(kernel(*arrs, c_eval, s_eval, inverse=inverse)))
 
 
 def rotate_vector_field(

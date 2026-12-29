@@ -598,17 +598,77 @@ def _align_sp_array(
     return _apply_lon_slice_if_needed(sp_vals, flip_lon, drop_seam)
 
 
-def _broadcast_query_coords(lat, lon, level) -> tuple[tuple[int, ...], np.ndarray, np.ndarray, np.ndarray]:
-    lat_raw = lat.values if is_dataarray(lat) else np.asarray(lat)
-    lon_raw = lon.values if is_dataarray(lon) else np.asarray(lon)
-    lev_raw = level.values if is_dataarray(level) else np.asarray(level)
+def _align_broadcast_query_coords(
+    lat: Any,
+    lon: Any,
+    level: Any,
+) -> tuple[
+    tuple[int, ...],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[str, ...] | None,
+    dict[str, Any],
+]:
+    """Align and broadcast ``(lat, lon, level)`` query coordinates, preserving DataArray dims."""
+    inputs = (lat, lon, level)
+    is_da = tuple(is_dataarray(x) for x in inputs)
+    if not any(is_da):
+        lat_b, lon_b, lev_b = np.broadcast_arrays(
+            np.asarray(lat, dtype=np.float64),
+            np.asarray(lon, dtype=np.float64),
+            np.asarray(level, dtype=np.float64),
+        )
+        return lat_b.shape, lat_b, lon_b, lev_b, None, {}
 
-    lat_b, lon_b, lev_b = np.broadcast_arrays(
-        np.asarray(lat_raw, dtype=np.float64),
-        np.asarray(lon_raw, dtype=np.float64),
-        np.asarray(lev_raw, dtype=np.float64),
-    )
-    q_shape = lat_b.shape
+    xr = import_xarray()
+    da_items: list[tuple[int, Any]] = []
+    np_items: list[tuple[int, np.ndarray]] = []
+    for idx, (val, flag) in enumerate(zip(inputs, is_da)):
+        if flag:
+            da_items.append((idx, val))
+        else:
+            arr = np.asarray(val, dtype=np.float64)
+            if arr.ndim == 0:
+                da_items.append((idx, xr.DataArray(arr)))
+            else:
+                np_items.append((idx, arr))
+
+    bcast_das = xr.broadcast(*(item for _, item in da_items))
+    da_dims = tuple(str(d) for d in bcast_das[0].dims)
+    da_shape = tuple(int(s) for s in bcast_das[0].shape)
+    da_coords: dict[str, Any] = {}
+    for b_da in bcast_das:
+        for cname, cval in b_da.coords.items():
+            cname_s = str(cname)
+            if cname_s not in da_coords and all(d in da_dims for d in cval.dims):
+                da_coords[cname_s] = (tuple(str(d) for d in cval.dims), cval.values, dict(cval.attrs))
+
+    aligned_arrs: list[np.ndarray | None] = [None, None, None]
+    for (idx, _), b_da in zip(da_items, bcast_das):
+        aligned_arrs[idx] = np.asarray(b_da.values, dtype=np.float64)
+    for idx, arr in np_items:
+        aligned_arrs[idx] = arr
+
+    assert aligned_arrs[0] is not None and aligned_arrs[1] is not None and aligned_arrs[2] is not None
+    if np_items:
+        lat_b, lon_b, lev_b = np.broadcast_arrays(aligned_arrs[0], aligned_arrs[1], aligned_arrs[2])
+        q_shape = lat_b.shape
+        if q_shape != da_shape:
+            da_dims_out: tuple[str, ...] | None = None
+            da_coords = {}
+        else:
+            da_dims_out = da_dims
+    else:
+        lat_b, lon_b, lev_b = aligned_arrs[0], aligned_arrs[1], aligned_arrs[2]
+        q_shape = da_shape
+        da_dims_out = da_dims
+
+    return q_shape, lat_b, lon_b, lev_b, da_dims_out, da_coords
+
+
+def _broadcast_query_coords(lat, lon, level) -> tuple[tuple[int, ...], np.ndarray, np.ndarray, np.ndarray]:
+    q_shape, lat_b, lon_b, lev_b, _, _ = _align_broadcast_query_coords(lat, lon, level)
     lat_rad = np.ascontiguousarray(np.deg2rad(lat_b.reshape(-1)), dtype=np.float64)
     lon_rad = np.ascontiguousarray(np.deg2rad(lon_b.reshape(-1)), dtype=np.float64)
     lev_flat = np.ascontiguousarray(lev_b.reshape(-1), dtype=np.float64)
@@ -654,27 +714,20 @@ def _build_query_coords(
     default_dims: tuple[str, ...],
     include_point_coords: bool = True,
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
-    template = lat if is_dataarray(lat) else (lon if is_dataarray(lon) else (level if is_dataarray(level) else None))
-    if template is not None and template.shape == q_shape:
-        q_dims = tuple(str(d) for d in template.dims)
-        coords: dict[str, Any] = {}
-        for cname, cval in template.coords.items():
-            if all(d in q_dims for d in cval.dims):
-                coords[str(cname)] = (cval.dims, cval.values, dict(cval.attrs))
+    aligned_shape, lat_b, lon_b, lev_b, da_dims, da_coords = _align_broadcast_query_coords(
+        lat, lon, level
+    )
+    if da_dims is not None and aligned_shape == q_shape:
+        q_dims = da_dims
+        coords: dict[str, Any] = dict(da_coords)
     else:
         q_dims = default_dims
         coords = {}
 
     if include_point_coords and len(q_dims) > 0:
-        lat_vals = np.broadcast_to(
-            lat.values if is_dataarray(lat) else np.asarray(lat, dtype=np.float64), q_shape
-        )
-        lon_vals = np.broadcast_to(
-            lon.values if is_dataarray(lon) else np.asarray(lon, dtype=np.float64), q_shape
-        )
-        lev_vals = np.broadcast_to(
-            level.values if is_dataarray(level) else np.asarray(level, dtype=np.float64), q_shape
-        )
+        lat_vals = lat_b if lat_b.shape == q_shape else np.broadcast_to(lat_b, q_shape)
+        lon_vals = lon_b if lon_b.shape == q_shape else np.broadcast_to(lon_b, q_shape)
+        lev_vals = lev_b if lev_b.shape == q_shape else np.broadcast_to(lev_b, q_shape)
         if "latitude" not in coords and "latitude" not in q_dims:
             coords["latitude"] = (
                 q_dims,
