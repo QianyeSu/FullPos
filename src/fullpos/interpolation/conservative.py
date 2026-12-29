@@ -287,8 +287,8 @@ def _run_horiz_slabbed_moved(
     with scoped_threads(num_threads):
         if eff_k >= n_fields:
             moved_c = moved if inputs_contig else np.ascontiguousarray(moved, dtype=work_dtype)
-            flat = moved_c.reshape((n_fields, n_src))
-            out_raw = np.asarray(run_slab(flat, mask_arg, *aux_arrays))
+            flat_slab = moved_c.reshape((n_fields, n_src))
+            out_raw = np.asarray(run_slab(flat_slab, mask_arg, *aux_arrays))
             return out_raw.reshape(leading_shape + tgt_shape)
 
         out_buf: np.ndarray | None = None
