@@ -22,7 +22,13 @@ from .._resource_budget import (
     resource_budget,
     scoped_threads,
 )
-from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
+from .._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dask_xarray,
+    is_dataarray,
+    is_dataset,
+)
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._stream_dispatch import resolve_column_slab_size
@@ -174,7 +180,7 @@ def _is_lazy_any(obj: Any) -> bool:
     if obj is None:
         return False
     if is_dataarray(obj):
-        return getattr(obj, "chunks", None) is not None or is_dask_array(obj.data)
+        return is_dask_xarray(obj)
     return is_dask_array(obj)
 
 

@@ -17,6 +17,10 @@ import numbers
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from . import _xarray_compat
+from ._physics._accessor_registry import (
+    _RegisteredPhysicsDataArrayMixin,
+    _RegisteredPhysicsDatasetMixin,
+)
 from ._physics._cloud_optics_mcica_accessor import (
     _CloudOpticsMcicaDataArrayMixin,
     _CloudOpticsMcicaDatasetMixin,
@@ -1002,6 +1006,7 @@ class FullposDataArrayAccessor(
     _RadiationMicrophysicsDataArrayMixin,
     _TurbulenceEdrDataArrayMixin,
     _HybridDynamicsDataArrayMixin,
+    _RegisteredPhysicsDataArrayMixin,
     _FullposAccessorBase["xr.DataArray"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.DataArray`` objects."""
@@ -1839,6 +1844,7 @@ class FullposDatasetAccessor(
     _RadiationMicrophysicsDatasetMixin,
     _TurbulenceEdrDatasetMixin,
     _HybridDynamicsDatasetMixin,
+    _RegisteredPhysicsDatasetMixin,
     _FullposAccessorBase["xr.Dataset"],
 ):
     """Fluent ``.fp`` accessor attached to ``xarray.Dataset`` objects."""
