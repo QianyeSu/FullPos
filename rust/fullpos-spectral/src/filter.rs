@@ -11,11 +11,11 @@
 use std::sync::{Arc, OnceLock};
 
 use faer::linalg::matmul::matmul;
-use faer::{Accum, Mat, Par};
+use faer::{Accum, Mat, MatRef, Par};
 use fullpos_core::{nspec2_for_truncation, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
-use crate::engine::should_parallelize;
+use crate::engine::{map_wavenumbers_balanced, should_parallelize, ScratchMat};
 use crate::gauss::sugaw;
 use crate::legendre::{eval_legendre_on_mus, eval_legendre_split_nh};
 
@@ -524,6 +524,191 @@ pub fn stretched_block_offsets(nsmax: usize) -> Vec<usize> {
     offsets
 }
 
+/// Validate that a flat row-major packed stretched filter slice has length
+/// `stretched_matrix_len(nsmax)`.
+pub(crate) fn validate_packed_blocks(nsmax: usize, packed: &[f64]) -> Result<()> {
+    let expected = stretched_matrix_len(nsmax);
+    if packed.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{expected} packed filter elements for T{nsmax}"),
+            format!("{} elements", packed.len()),
+        ));
+    }
+    Ok(())
+}
+
+/// Borrowed source of per-wavenumber stretched filter blocks `F^(m)` (`m = 0..=nsmax`).
+#[derive(Clone, Copy)]
+pub(crate) enum StretchedBlockSource<'a> {
+    Owned(&'a StretchedFilterMatrix),
+    Packed {
+        nsmax: usize,
+        packed: &'a [f64],
+        offsets: &'a [usize],
+    },
+}
+
+impl<'a> StretchedBlockSource<'a> {
+    #[inline]
+    pub(crate) fn nsmax(&self) -> usize {
+        match self {
+            Self::Owned(mat) => mat.nsmax,
+            Self::Packed { nsmax, .. } => *nsmax,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn block(&self, m: usize) -> MatRef<'a, f64> {
+        match self {
+            Self::Owned(mat) => mat.blocks[m].as_ref(),
+            Self::Packed {
+                nsmax,
+                packed,
+                offsets,
+            } => {
+                let n_deg = nsmax + 1 - m;
+                let start = offsets[m];
+                let end = offsets[m + 1];
+                MatRef::from_row_major_slice(&packed[start..end], n_deg, n_deg)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct QuadratureBuildScratch {
+    b_dila_sym: ScratchMat,
+    b_dila_asym: ScratchMat,
+    b_cont_sym: ScratchMat,
+    b_cont_asym: ScratchMat,
+    d_sym: ScratchMat,
+    c_sym: ScratchMat,
+    d_asym: ScratchMat,
+    c_asym: ScratchMat,
+    prod: ScratchMat,
+}
+
+#[derive(Default)]
+struct ApplySpectralScratch {
+    x_m: ScratchMat,
+    y_m: ScratchMat,
+}
+
+fn apply_spectral_source_into<T: FullposFloat>(
+    source: StretchedBlockSource<'_>,
+    coeffs: &[T],
+    nfld: usize,
+    out: &mut [T],
+) -> Result<()> {
+    let nsmax = source.nsmax();
+    let nspec2 = nspec2_for_truncation(nsmax)?;
+    if coeffs.len() != nfld * nspec2 {
+        return Err(FullposError::dim_mismatch(
+            format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+            format!("{} spectral values", coeffs.len()),
+        ));
+    }
+    if out.len() != nfld * nspec2 {
+        return Err(FullposError::dim_mismatch(
+            format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
+            format!("{} spectral values", out.len()),
+        ));
+    }
+    if nfld == 0 {
+        return Ok(());
+    }
+
+    let m_offsets = spectral_m_offsets(nsmax);
+    let chunk = nfld.clamp(1, APPLY_FIELD_CHUNK);
+    let work_per_chunk = chunk.saturating_mul(stretched_matrix_len(nsmax));
+    let use_par = should_parallelize(work_per_chunk);
+
+    let mut f0 = 0_usize;
+    while f0 < nfld {
+        let f1 = (f0 + chunk).min(nfld);
+        let cnt = f1 - f0;
+        let in_chunk = &coeffs[f0 * nspec2..f1 * nspec2];
+        let out_chunk = &mut out[f0 * nspec2..f1 * nspec2];
+
+        let compute_m = |s: &mut ApplySpectralScratch, m: usize| -> Vec<T> {
+            let n_deg = nsmax + 1 - m;
+            let m_off = m_offsets[m];
+            let kifc = if m == 0 { cnt } else { 2 * cnt };
+            {
+                let mut x_m = s.x_m.as_mut_sub(n_deg, kifc);
+                for f in 0..cnt {
+                    let f_base = f * nspec2 + m_off;
+                    if m == 0 {
+                        for k in 0..n_deg {
+                            x_m[(k, f)] = in_chunk[f_base + 2 * k].to_f64();
+                        }
+                    } else {
+                        for k in 0..n_deg {
+                            x_m[(k, 2 * f)] = in_chunk[f_base + 2 * k].to_f64();
+                            x_m[(k, 2 * f + 1)] = in_chunk[f_base + 2 * k + 1].to_f64();
+                        }
+                    }
+                }
+            }
+            matmul(
+                s.y_m.as_mut_sub(n_deg, kifc),
+                Accum::Replace,
+                source.block(m),
+                s.x_m.as_ref_sub(n_deg, kifc),
+                1.0_f64,
+                Par::Seq,
+            );
+            let y_m = s.y_m.as_ref_sub(n_deg, kifc);
+            let mut spec_m = vec![T::ZERO; cnt * 2 * n_deg];
+            if m == 0 {
+                for f in 0..cnt {
+                    let base = f * 2 * n_deg;
+                    for k in 0..n_deg {
+                        spec_m[base + 2 * k] = T::from_f64(y_m[(k, f)]);
+                    }
+                }
+            } else {
+                for f in 0..cnt {
+                    let base = f * 2 * n_deg;
+                    for k in 0..n_deg {
+                        spec_m[base + 2 * k] = T::from_f64(y_m[(k, 2 * f)]);
+                        spec_m[base + 2 * k + 1] = T::from_f64(y_m[(k, 2 * f + 1)]);
+                    }
+                }
+            }
+            spec_m
+        };
+
+        let per_m: Vec<Vec<T>> =
+            map_wavenumbers_balanced::<ApplySpectralScratch, _, _>(nsmax, use_par, compute_m);
+
+        let scatter_field = |(f, dst_field): (usize, &mut [T])| {
+            for m in 0..=nsmax {
+                let n_deg = nsmax + 1 - m;
+                let m_off = m_offsets[m];
+                let src_off = f * 2 * n_deg;
+                let src = &per_m[m][src_off..src_off + 2 * n_deg];
+                dst_field[m_off..m_off + 2 * n_deg].copy_from_slice(src);
+            }
+        };
+
+        if use_par && cnt > 1 {
+            out_chunk
+                .par_chunks_exact_mut(nspec2)
+                .enumerate()
+                .for_each(scatter_field);
+        } else {
+            out_chunk
+                .chunks_exact_mut(nspec2)
+                .enumerate()
+                .for_each(scatter_field);
+        }
+
+        f0 = f1;
+    }
+    Ok(())
+}
+
 /// Spectral coefficient offsets `m_offsets[m]` for `m = 0..=nsmax` in standard `ecTrans` 1D layout.
 fn spectral_m_offsets(nsmax: usize) -> Vec<usize> {
     let mut offsets = Vec::with_capacity(nsmax + 1);
@@ -791,171 +976,175 @@ impl StretchedFilterMatrix {
         let work_est = (nsmax + 1).saturating_mul(icmax + 1).saturating_mul(ndgnh);
         let use_par = should_parallelize(work_est);
 
-        let compute_m = |m: usize| -> (Mat<f64>, Option<f64>) {
-            let id2 = nsmax + 1 - m;
-            let p_geo_sym = &geo_sym[m];
-            let p_geo_asym = &geo_asym[m];
-            let p_stret = &stret_blocks[m];
-            let n_sym = p_geo_sym.ncols();
-            let n_asym = p_geo_asym.ncols();
+        let compute_m =
+            |s: &mut QuadratureBuildScratch, m: usize| -> Option<(Mat<f64>, Option<f64>)> {
+                let id2 = nsmax + 1 - m;
+                let p_geo_sym = &geo_sym[m];
+                let p_geo_asym = &geo_asym[m];
+                let p_stret = &stret_blocks[m];
+                let n_sym = p_geo_sym.ncols();
+                let n_asym = p_geo_asym.ncols();
 
-            // Fold north and south hemispheres into symmetric (even k-m) and antisymmetric
-            // (odd k-m) quadrature inputs for both D (weight w_j) and C (weight w_j * M_j^2).
-            let mut b_dila_sym = Mat::<f64>::zeros(ndgnh, id2);
-            let mut b_dila_asym = Mat::<f64>::zeros(ndgnh, id2);
-            let mut b_cont_sym = Mat::<f64>::zeros(ndgnh, id2);
-            let mut b_cont_asym = Mat::<f64>::zeros(ndgnh, id2);
+                // Fold north and south hemispheres into symmetric (even k-m) and antisymmetric
+                // (odd k-m) quadrature inputs for both D (weight w_j) and C (weight w_j * M_j^2).
+                {
+                    let mut b_dila_sym = s.b_dila_sym.as_mut_sub(ndgnh, id2);
+                    let mut b_dila_asym = s.b_dila_asym.as_mut_sub(ndgnh, id2);
+                    let mut b_cont_sym = s.b_cont_sym.as_mut_sub(ndgnh, id2);
+                    let mut b_cont_asym = s.b_cont_asym.as_mut_sub(ndgnh, id2);
 
-            for j in 0..ndgnh {
-                let j_s = ndgl - 1 - j;
-                let w = quad.weights[j];
-                let wm_n = w * map_sq[j];
-                let wm_s = w * map_sq[j_s];
-                for col in 0..id2 {
-                    let ps_n = p_stret[(j, col)];
-                    let ps_s = p_stret[(j_s, col)];
-                    b_dila_sym[(j, col)] = w * (ps_n + ps_s);
-                    b_dila_asym[(j, col)] = w * (ps_n - ps_s);
-                    b_cont_sym[(j, col)] = wm_n * ps_n + wm_s * ps_s;
-                    b_cont_asym[(j, col)] = wm_n * ps_n - wm_s * ps_s;
+                    for j in 0..ndgnh {
+                        let j_s = ndgl - 1 - j;
+                        let w = quad.weights[j];
+                        let wm_n = w * map_sq[j];
+                        let wm_s = w * map_sq[j_s];
+                        for col in 0..id2 {
+                            let ps_n = p_stret[(j, col)];
+                            let ps_s = p_stret[(j_s, col)];
+                            b_dila_sym[(j, col)] = w * (ps_n + ps_s);
+                            b_dila_asym[(j, col)] = w * (ps_n - ps_s);
+                            b_cont_sym[(j, col)] = wm_n * ps_n + wm_s * ps_s;
+                            b_cont_asym[(j, col)] = wm_n * ps_n - wm_s * ps_s;
+                        }
+                    }
                 }
-            }
 
-            // D_sym = P_geo_sym^T * B_dila_sym, C_sym = P_geo_sym^T * B_cont_sym
-            let mut d_sym = Mat::<f64>::zeros(n_sym, id2);
-            let mut c_sym = Mat::<f64>::zeros(n_sym, id2);
-            matmul(
-                d_sym.as_mut(),
-                Accum::Replace,
-                p_geo_sym.transpose(),
-                b_dila_sym.as_ref(),
-                1.0_f64,
-                Par::Seq,
-            );
-            matmul(
-                c_sym.as_mut(),
-                Accum::Replace,
-                p_geo_sym.transpose(),
-                b_cont_sym.as_ref(),
-                1.0_f64,
-                Par::Seq,
-            );
-
-            // D_asym = P_geo_asym^T * B_dila_asym, C_asym = P_geo_asym^T * B_cont_asym
-            let mut d_asym = Mat::<f64>::zeros(n_asym, id2);
-            let mut c_asym = Mat::<f64>::zeros(n_asym, id2);
-            if n_asym > 0 {
+                // D_sym = P_geo_sym^T * B_dila_sym, C_sym = P_geo_sym^T * B_cont_sym
                 matmul(
-                    d_asym.as_mut(),
+                    s.d_sym.as_mut_sub(n_sym, id2),
                     Accum::Replace,
-                    p_geo_asym.transpose(),
-                    b_dila_asym.as_ref(),
+                    p_geo_sym.transpose(),
+                    s.b_dila_sym.as_ref_sub(ndgnh, id2),
                     1.0_f64,
                     Par::Seq,
                 );
                 matmul(
-                    c_asym.as_mut(),
+                    s.c_sym.as_mut_sub(n_sym, id2),
                     Accum::Replace,
-                    p_geo_asym.transpose(),
-                    b_cont_asym.as_ref(),
+                    p_geo_sym.transpose(),
+                    s.b_cont_sym.as_ref_sub(ndgnh, id2),
                     1.0_f64,
                     Par::Seq,
                 );
-            }
 
-            // DILAT_DEVIATION on m = 0 (cpfpfilter.F90:398-399): max |C^T * D - I|.
-            let dev = if m == 0 {
-                let mut prod = Mat::<f64>::zeros(id2, id2);
+                // D_asym = P_geo_asym^T * B_dila_asym, C_asym = P_geo_asym^T * B_cont_asym
+                if n_asym > 0 {
+                    matmul(
+                        s.d_asym.as_mut_sub(n_asym, id2),
+                        Accum::Replace,
+                        p_geo_asym.transpose(),
+                        s.b_dila_asym.as_ref_sub(ndgnh, id2),
+                        1.0_f64,
+                        Par::Seq,
+                    );
+                    matmul(
+                        s.c_asym.as_mut_sub(n_asym, id2),
+                        Accum::Replace,
+                        p_geo_asym.transpose(),
+                        s.b_cont_asym.as_ref_sub(ndgnh, id2),
+                        1.0_f64,
+                        Par::Seq,
+                    );
+                }
+
+                // DILAT_DEVIATION on m = 0 (cpfpfilter.F90:398-399): max |C^T * D - I|.
+                let dev = if m == 0 {
+                    matmul(
+                        s.prod.as_mut_sub(id2, id2),
+                        Accum::Replace,
+                        s.c_sym.as_ref_sub(n_sym, id2).transpose(),
+                        s.d_sym.as_ref_sub(n_sym, id2),
+                        1.0_f64,
+                        Par::Seq,
+                    );
+                    if n_asym > 0 {
+                        matmul(
+                            s.prod.as_mut_sub(id2, id2),
+                            Accum::Add,
+                            s.c_asym.as_ref_sub(n_asym, id2).transpose(),
+                            s.d_asym.as_ref_sub(n_asym, id2),
+                            1.0_f64,
+                            Par::Seq,
+                        );
+                    }
+                    let prod = s.prod.as_ref_sub(id2, id2);
+                    let mut max_dev = 0.0_f64;
+                    for r in 0..id2 {
+                        for c in 0..id2 {
+                            let target = if r == c { 1.0_f64 } else { 0.0_f64 };
+                            max_dev = max_dev.max((prod[(r, c)] - target).abs());
+                        }
+                    }
+                    Some(max_dev)
+                } else {
+                    None
+                };
+
+                // Scale rows of D_sym / D_asym by homogeneous-sphere filter profile PFPFIL(k).
+                {
+                    let mut d_sym = s.d_sym.as_mut_sub(n_sym, id2);
+                    for k in 0..n_sym {
+                        let w = profile[m + 2 * k];
+                        for col in 0..id2 {
+                            d_sym[(k, col)] *= w;
+                        }
+                    }
+                }
+                if n_asym > 0 {
+                    let mut d_asym = s.d_asym.as_mut_sub(n_asym, id2);
+                    for k in 0..n_asym {
+                        let w = profile[m + 2 * k + 1];
+                        for col in 0..id2 {
+                            d_asym[(k, col)] *= w;
+                        }
+                    }
+                }
+
+                // F^(m) = C_sym^T * (diag(p_sym) * D_sym) + C_asym^T * (diag(p_asym) * D_asym).
+                let mut f_mat = Mat::<f64>::zeros(id2, id2);
                 matmul(
-                    prod.as_mut(),
+                    f_mat.as_mut(),
                     Accum::Replace,
-                    c_sym.transpose(),
-                    d_sym.as_ref(),
+                    s.c_sym.as_ref_sub(n_sym, id2).transpose(),
+                    s.d_sym.as_ref_sub(n_sym, id2),
                     1.0_f64,
                     Par::Seq,
                 );
                 if n_asym > 0 {
                     matmul(
-                        prod.as_mut(),
+                        f_mat.as_mut(),
                         Accum::Add,
-                        c_asym.transpose(),
-                        d_asym.as_ref(),
+                        s.c_asym.as_ref_sub(n_asym, id2).transpose(),
+                        s.d_asym.as_ref_sub(n_asym, id2),
                         1.0_f64,
                         Par::Seq,
                     );
                 }
-                let mut max_dev = 0.0_f64;
-                for r in 0..id2 {
-                    for c in 0..id2 {
-                        let target = if r == c { 1.0_f64 } else { 0.0_f64 };
-                        max_dev = max_dev.max((prod[(r, c)] - target).abs());
+
+                // Match cpfpfilter.F90:428 clamping for bounded unit-range filter profiles.
+                if clamp_unit {
+                    for r in 0..id2 {
+                        for c in 0..id2 {
+                            f_mat[(r, c)] = f_mat[(r, c)].clamp(-1.0_f64, 1.0_f64);
+                        }
                     }
                 }
-                Some(max_dev)
-            } else {
-                None
+
+                Some((f_mat, dev))
             };
 
-            // Scale rows of D_sym / D_asym by homogeneous-sphere filter profile PFPFIL(k).
-            for k in 0..n_sym {
-                let w = profile[m + 2 * k];
-                for col in 0..id2 {
-                    d_sym[(k, col)] *= w;
-                }
-            }
-            for k in 0..n_asym {
-                let w = profile[m + 2 * k + 1];
-                for col in 0..id2 {
-                    d_asym[(k, col)] *= w;
-                }
-            }
-
-            // F^(m) = C_sym^T * (diag(p_sym) * D_sym) + C_asym^T * (diag(p_asym) * D_asym).
-            let mut f_mat = Mat::<f64>::zeros(id2, id2);
-            matmul(
-                f_mat.as_mut(),
-                Accum::Replace,
-                c_sym.transpose(),
-                d_sym.as_ref(),
-                1.0_f64,
-                Par::Seq,
-            );
-            if n_asym > 0 {
-                matmul(
-                    f_mat.as_mut(),
-                    Accum::Add,
-                    c_asym.transpose(),
-                    d_asym.as_ref(),
-                    1.0_f64,
-                    Par::Seq,
-                );
-            }
-
-            // Match cpfpfilter.F90:428 clamping for bounded unit-range filter profiles.
-            if clamp_unit {
-                for r in 0..id2 {
-                    for c in 0..id2 {
-                        f_mat[(r, c)] = f_mat[(r, c)].clamp(-1.0_f64, 1.0_f64);
-                    }
-                }
-            }
-
-            (f_mat, dev)
-        };
-
-        let results: Vec<(Mat<f64>, Option<f64>)> = if use_par {
-            (0..=nsmax).into_par_iter().map(compute_m).collect()
-        } else {
-            (0..=nsmax).map(compute_m).collect()
-        };
+        let results: Vec<Option<(Mat<f64>, Option<f64>)>> =
+            map_wavenumbers_balanced::<QuadratureBuildScratch, _, _>(nsmax, use_par, compute_m);
 
         let mut blocks = Vec::with_capacity(nsmax + 1);
         let mut max_deviation = 0.0_f64;
-        for (mat, dev) in results {
-            if let Some(d) = dev {
-                max_deviation = d;
+        for item in results {
+            if let Some((mat, dev)) = item {
+                if let Some(d) = dev {
+                    max_deviation = d;
+                }
+                blocks.push(mat);
             }
-            blocks.push(mat);
         }
 
         if let Some(limit) = validate_max_deviation_limit(max_deviation_limit)? {
@@ -982,13 +1171,7 @@ impl StretchedFilterMatrix {
     /// Reconstruct a [`StretchedFilterMatrix`] from a flat row-major `packed_matrix` slice
     /// of length `stretched_matrix_len(nsmax)`.
     pub fn from_packed_blocks(nsmax: usize, packed: &[f64]) -> Result<Self> {
-        let expected = stretched_matrix_len(nsmax);
-        if packed.len() != expected {
-            return Err(FullposError::dim_mismatch(
-                format!("{expected} packed filter elements for T{nsmax}"),
-                format!("{} elements", packed.len()),
-            ));
-        }
+        validate_packed_blocks(nsmax, packed)?;
         let mut blocks = Vec::with_capacity(nsmax + 1);
         let mut off = 0_usize;
         for m in 0..=nsmax {
@@ -1033,112 +1216,50 @@ impl StretchedFilterMatrix {
 
     /// Apply this stretched filter matrix to spectral coefficients `(nfld, nspec2)` (`SPOS`),
     /// writing filtered coefficients into `out` `(nfld, nspec2)` using chunked `faer` DGEMM
-    /// and `rayon` parallelism.
+    /// and balanced `rayon` parallelism.
     pub fn apply_spectral_into<T: FullposFloat>(
         &self,
         coeffs: &[T],
         nfld: usize,
         out: &mut [T],
     ) -> Result<()> {
-        let nspec2 = nspec2_for_truncation(self.nsmax)?;
-        if coeffs.len() != nfld * nspec2 {
-            return Err(FullposError::dim_mismatch(
-                format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
-                format!("{} spectral values", coeffs.len()),
-            ));
-        }
-        if out.len() != nfld * nspec2 {
-            return Err(FullposError::dim_mismatch(
-                format!("{} spectral values ({nfld} x {nspec2})", nfld * nspec2),
-                format!("{} spectral values", out.len()),
-            ));
-        }
-        if nfld == 0 {
-            return Ok(());
-        }
+        apply_spectral_source_into(StretchedBlockSource::Owned(self), coeffs, nfld, out)
+    }
 
-        let m_offsets = spectral_m_offsets(self.nsmax);
-        let chunk = nfld.clamp(1, APPLY_FIELD_CHUNK);
-        let work_per_chunk = chunk.saturating_mul(stretched_matrix_len(self.nsmax));
-        let use_par = should_parallelize(work_per_chunk);
+    /// Apply a flat row-major `packed` stretched filter slice directly to spectral coefficients
+    /// `(nfld, nspec2)` (`SPOS`) without unpacking into owned per-wavenumber matrices.
+    pub fn apply_spectral_packed_into<T: FullposFloat>(
+        nsmax: usize,
+        packed: &[f64],
+        coeffs: &[T],
+        nfld: usize,
+        out: &mut [T],
+    ) -> Result<()> {
+        validate_packed_blocks(nsmax, packed)?;
+        let offsets = stretched_block_offsets(nsmax);
+        apply_spectral_source_into(
+            StretchedBlockSource::Packed {
+                nsmax,
+                packed,
+                offsets: &offsets,
+            },
+            coeffs,
+            nfld,
+            out,
+        )
+    }
 
-        let mut f0 = 0_usize;
-        while f0 < nfld {
-            let f1 = (f0 + chunk).min(nfld);
-            let cnt = f1 - f0;
-            let in_chunk = &coeffs[f0 * nspec2..f1 * nspec2];
-            let out_chunk = &mut out[f0 * nspec2..f1 * nspec2];
-
-            let compute_m = |m: usize| -> Mat<f64> {
-                let n_deg = self.nsmax + 1 - m;
-                let m_off = m_offsets[m];
-                let kifc = if m == 0 { cnt } else { 2 * cnt };
-                let mut x_m = Mat::<f64>::zeros(n_deg, kifc);
-                for f in 0..cnt {
-                    let f_base = f * nspec2 + m_off;
-                    if m == 0 {
-                        for k in 0..n_deg {
-                            x_m[(k, f)] = in_chunk[f_base + 2 * k].to_f64();
-                        }
-                    } else {
-                        for k in 0..n_deg {
-                            x_m[(k, 2 * f)] = in_chunk[f_base + 2 * k].to_f64();
-                            x_m[(k, 2 * f + 1)] = in_chunk[f_base + 2 * k + 1].to_f64();
-                        }
-                    }
-                }
-                let mut y_m = Mat::<f64>::zeros(n_deg, kifc);
-                matmul(
-                    y_m.as_mut(),
-                    Accum::Replace,
-                    self.blocks[m].as_ref(),
-                    x_m.as_ref(),
-                    1.0_f64,
-                    Par::Seq,
-                );
-                y_m
-            };
-
-            let per_m: Vec<Mat<f64>> = if use_par {
-                (0..=self.nsmax).into_par_iter().map(compute_m).collect()
-            } else {
-                (0..=self.nsmax).map(compute_m).collect()
-            };
-
-            let scatter_field = |(f, dst_field): (usize, &mut [T])| {
-                for m in 0..=self.nsmax {
-                    let n_deg = self.nsmax + 1 - m;
-                    let m_off = m_offsets[m];
-                    let y_m = &per_m[m];
-                    if m == 0 {
-                        for k in 0..n_deg {
-                            dst_field[m_off + 2 * k] = T::from_f64(y_m[(k, f)]);
-                            dst_field[m_off + 2 * k + 1] = T::ZERO;
-                        }
-                    } else {
-                        for k in 0..n_deg {
-                            dst_field[m_off + 2 * k] = T::from_f64(y_m[(k, 2 * f)]);
-                            dst_field[m_off + 2 * k + 1] = T::from_f64(y_m[(k, 2 * f + 1)]);
-                        }
-                    }
-                }
-            };
-
-            if use_par && cnt > 1 {
-                out_chunk
-                    .par_chunks_exact_mut(nspec2)
-                    .enumerate()
-                    .for_each(scatter_field);
-            } else {
-                out_chunk
-                    .chunks_exact_mut(nspec2)
-                    .enumerate()
-                    .for_each(scatter_field);
-            }
-
-            f0 = f1;
-        }
-        Ok(())
+    /// Allocating wrapper around [`Self::apply_spectral_packed_into`].
+    pub fn apply_spectral_packed<T: FullposFloat>(
+        nsmax: usize,
+        packed: &[f64],
+        coeffs: &[T],
+        nfld: usize,
+    ) -> Result<Vec<T>> {
+        let nspec2 = nspec2_for_truncation(nsmax)?;
+        let mut out = vec![T::ZERO; nfld * nspec2];
+        Self::apply_spectral_packed_into(nsmax, packed, coeffs, nfld, &mut out)?;
+        Ok(out)
     }
 
     /// Allocating wrapper around [`Self::apply_spectral_into`].
@@ -1778,5 +1899,78 @@ mod tests {
             cache.get_or_build(8, 1.0, &kind, None, Some(-0.5)),
             Err(FullposError::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn packed_slice_apply_spectral_matches_owned_f64_f32_and_chunked() {
+        let nsmax = 15_usize;
+        let kind = FilterKind::Gaussian {
+            cutoff: Some(11),
+            exponent: 2.0,
+        };
+        let mat = StretchedFilterMatrix::build(nsmax, 2.0, &kind, None, Some(1e-10)).unwrap();
+        let (packed, _) = mat.packed_blocks();
+        let nspec2 = nspec2_for_truncation(nsmax).unwrap();
+
+        // Exercise multi-chunk path (nfld = 40 > APPLY_FIELD_CHUNK = 32).
+        let nfld = 40_usize;
+        let mut coeffs_f64 = vec![0.0_f64; nfld * nspec2];
+        for (i, v) in coeffs_f64.iter_mut().enumerate() {
+            *v = ((i as f64) * 0.23).sin() * 1.5 - 0.1;
+        }
+        for f in 0..nfld {
+            for n in 0..=nsmax {
+                coeffs_f64[f * nspec2 + 2 * n + 1] = 0.0;
+            }
+        }
+
+        let owned_f64 = mat.apply_spectral(&coeffs_f64, nfld).unwrap();
+        let packed_f64 =
+            StretchedFilterMatrix::apply_spectral_packed(nsmax, &packed, &coeffs_f64, nfld)
+                .unwrap();
+        let max_diff_f64 = owned_f64
+            .iter()
+            .zip(&packed_f64)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff_f64 < 1e-13,
+            "packed vs owned f64 diff = {max_diff_f64:e}"
+        );
+
+        let coeffs_f32: Vec<f32> = coeffs_f64.iter().map(|&v| v as f32).collect();
+        let owned_f32 = mat.apply_spectral(&coeffs_f32, nfld).unwrap();
+        let packed_f32 =
+            StretchedFilterMatrix::apply_spectral_packed(nsmax, &packed, &coeffs_f32, nfld)
+                .unwrap();
+        let max_diff_f32 = owned_f32
+            .iter()
+            .zip(&packed_f32)
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff_f32 < 1e-6,
+            "packed vs owned f32 diff = {max_diff_f32:e}"
+        );
+
+        // nfld == 0 succeeds for valid packed length and errors for invalid packed length.
+        assert!(
+            StretchedFilterMatrix::apply_spectral_packed::<f64>(nsmax, &packed, &[], 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(StretchedFilterMatrix::apply_spectral_packed::<f64>(
+            nsmax,
+            &packed[..packed.len() - 1],
+            &[],
+            0
+        )
+        .is_err());
+
+        // nsmax == 0 edge case.
+        let t0 =
+            StretchedFilterMatrix::apply_spectral_packed(0, &[0.75], &[4.0_f64, 0.0], 1).unwrap();
+        assert!((t0[0] - 3.0).abs() < 1e-15);
+        assert_eq!(t0[1], 0.0);
     }
 }

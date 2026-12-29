@@ -464,7 +464,7 @@ and ``StreamingBudgetAccumulator``):
 * **Column Integrals, Budgets & Circulation**:
   :class:`~fullpos.StreamingColumnIntegralAccumulator` (``"generic"``,
   ``"tcwv"``, ``"ivt"``, ``"column_energy"``),
-  :class:`~fullpos.StreamingBudgetAccumulator` (17 column moisture/energy moments
+  :class:`~fullpos.StreamingBudgetAccumulator` (18 column moisture/energy moments
   with closed-form ``(du, dv)`` reconstruction via ``finalize_budget``),
   :class:`~fullpos.StreamingColumnCumsumAccumulator`,
   :class:`~fullpos.StreamingMassStreamfunctionAccumulator`, and

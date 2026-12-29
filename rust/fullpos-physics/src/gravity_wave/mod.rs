@@ -673,6 +673,11 @@ pub(crate) fn gwd_levels_from_strided<T: FullposFloat, G: GravityWaveConstSource
     )
 }
 
+#[inline]
+pub(crate) fn gwd_levels_from_col<G: GravityWaveConstSource>(p: &[f64], gc: G) -> GwdLevels {
+    gwd_levels_from_fns(p.len(), gc, |k| p[k], |k| p[k])
+}
+
 // ---------------------------------------------------------------------------
 // Internal validation & shared half-level physics helpers
 // ---------------------------------------------------------------------------
@@ -694,6 +699,11 @@ pub(crate) fn column_has_finite_levels<T: FullposFloat>(
         }
     }
     true
+}
+
+#[inline]
+pub(crate) fn column_slices_are_finite(slices: &[&[f64]]) -> bool {
+    slices.iter().all(|s| s.iter().all(|v| v.is_finite()))
 }
 
 #[inline]
