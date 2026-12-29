@@ -15,6 +15,7 @@ import inspect
 import math
 import numbers
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+import warnings
 
 from . import _xarray_compat
 from ._physics._accessor_registry import (
@@ -59,6 +60,7 @@ from ._xarray_compat import (
     is_dataset,
     register_xarray_accessor,
 )
+from .errors import FullposOptionWarning, _external_stacklevel
 
 if TYPE_CHECKING:
     import numpy as np
@@ -200,24 +202,69 @@ def _call_op(
     if "num_threads" in params:
         call_kwargs["num_threads"] = num_threads
         ctx_threads = None
-    if auto_stream is not None and "auto_stream" in params:
-        call_kwargs["auto_stream"] = auto_stream
+    if auto_stream is not None:
+        if "auto_stream" in params:
+            call_kwargs["auto_stream"] = auto_stream
+        else:
+            warnings.warn(
+                f"Option 'auto_stream' is not supported by '{attr_name}' and will be ignored. "
+                "Use 'chunk_size' or 'max_mem' to control streaming memory usage.",
+                FullposOptionWarning,
+                stacklevel=_external_stacklevel(),
+            )
 
     eff_chunk_size = chunk_size
     if chunks is not None:
         if "chunks" in params:
             call_kwargs["chunks"] = chunks
         else:
-            if isinstance(chunks, int) and not isinstance(chunks, bool) and eff_chunk_size == "auto":
-                eff_chunk_size = chunks
-            elif (
-                isinstance(chunks, Mapping)
-                and call_args
-                and is_dask_xarray(call_args[0])
-            ):
-                valid = {k: v for k, v in chunks.items() if k in call_args[0].dims}
-                if valid:
-                    call_args[0] = call_args[0].chunk(valid)
+            if isinstance(chunks, int) and not isinstance(chunks, bool):
+                if eff_chunk_size == "auto" and forward_chunk_size and "chunk_size" in params:
+                    eff_chunk_size = chunks
+                elif eff_chunk_size != "auto":
+                    warnings.warn(
+                        f"Integer 'chunks={chunks}' is ignored for '{attr_name}' because "
+                        f"'chunk_size={eff_chunk_size!r}' is already set (not 'auto'). "
+                        f"Pass chunk_size={chunks} directly or leave chunk_size='auto'.",
+                        FullposOptionWarning,
+                        stacklevel=_external_stacklevel(),
+                    )
+                else:
+                    warnings.warn(
+                        f"Option 'chunks={chunks}' is not supported by '{attr_name}' and will be ignored.",
+                        FullposOptionWarning,
+                        stacklevel=_external_stacklevel(),
+                    )
+            elif isinstance(chunks, Mapping):
+                if call_args and is_dask_xarray(call_args[0]):
+                    avail_dims = tuple(call_args[0].dims)
+                    valid = {k: v for k, v in chunks.items() if k in avail_dims}
+                    unknown = [k for k in chunks if k not in avail_dims]
+                    if unknown:
+                        warnings.warn(
+                            f"Unknown dimension key(s) {unknown!r} in 'chunks' for '{attr_name}' "
+                            f"will be ignored; available dimensions are {avail_dims!r}.",
+                            FullposOptionWarning,
+                            stacklevel=_external_stacklevel(),
+                        )
+                    if valid:
+                        call_args[0] = call_args[0].chunk(valid)
+                else:
+                    warnings.warn(
+                        f"Option 'chunks' applies only to Dask-backed inputs for '{attr_name}' "
+                        "and is ignored on eager data. Use 'chunk_size' to control in-memory "
+                        "slab chunking or convert the input with .chunk() first.",
+                        FullposOptionWarning,
+                        stacklevel=_external_stacklevel(),
+                    )
+            else:
+                warnings.warn(
+                    f"Unsupported 'chunks' value of type {type(chunks).__name__!r} for "
+                    f"'{attr_name}' will be ignored. Pass a dimension-to-chunk mapping for "
+                    "Dask inputs or use 'chunk_size'.",
+                    FullposOptionWarning,
+                    stacklevel=_external_stacklevel(),
+                )
 
     if forward_chunk_size and "chunk_size" in params:
         call_kwargs["chunk_size"] = eff_chunk_size

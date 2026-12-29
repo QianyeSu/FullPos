@@ -43,6 +43,9 @@ _OBJECT_EXPORTS = {
     "Eqsam4ClimConstantsLike": ("fullpos.physics", "Eqsam4ClimConstantsLike"),
     "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
     "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
+    "FullposFallbackWarning": ("fullpos.errors", "FullposFallbackWarning"),
+    "FullposOptionWarning": ("fullpos.errors", "FullposOptionWarning"),
+    "FullposWarning": ("fullpos.errors", "FullposWarning"),
     "HardwareSnapshot": ("fullpos._resource_budget", "HardwareSnapshot"),
     "HealpixGrid": ("fullpos.grids", "HealpixGrid"),
     "HybridDynamicsConstants": ("fullpos.vertical", "HybridDynamicsConstants"),
@@ -463,6 +466,11 @@ if TYPE_CHECKING:
         backend_info as backend_info,
         capabilities as capabilities,
         doctor as doctor,
+    )
+    from .errors import (
+        FullposFallbackWarning as FullposFallbackWarning,
+        FullposOptionWarning as FullposOptionWarning,
+        FullposWarning as FullposWarning,
     )
     from .filters import (
         SpectralFilter as SpectralFilter,
