@@ -2518,7 +2518,7 @@ def diagnose_sim_ref_max(
     ax = axis + refl_raw.ndim if axis < 0 else axis
     if ax < 0 or ax >= refl_raw.ndim:
         raise ValueError(f"axis {axis} out of range for reflectivity shape {refl_raw.shape}")
-    if geo_raw.shape != refl_raw.shape:
+    if not shapes_equal(geo_raw.shape, refl_raw.shape):
         raise ValueError(
             f"geopotential shape {geo_raw.shape} must match reflectivity shape {refl_raw.shape}"
         )
@@ -2576,11 +2576,12 @@ def diagnose_sim_ref_max(
         g_m = rechunk_matching(dask_da.moveaxis(g_d, ax, -1), r_m.chunks)
         lead_chunks = r_m.chunks[:-1]
         if orog_raw is not None:
-            o_d = (
-                orog_raw
-                if is_dask_array(orog_raw)
-                else from_array_matching_chunks(orog_raw, lead_chunks)
-            )
+            if is_dask_array(orog_raw):
+                o_d = orog_raw
+            elif shapes_equal(orog_raw.shape, out_shape):
+                o_d = from_array_matching_chunks(orog_raw, lead_chunks)
+            else:
+                o_d = dask_da.from_array(orog_raw, chunks="auto")
             if not shapes_equal(o_d.shape, out_shape):
                 o_d = dask_da.broadcast_to(o_d, out_shape)
             o_d = rechunk_matching(o_d, lead_chunks)
