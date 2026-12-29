@@ -22,7 +22,8 @@ use fullpos_vertical::{
     StreamingVerticalInterpAccumulator, StreamingVerticalVelocityState,
     StreamingWindGustAccumulator, StridedLayout, SubfreezingMode, SurfaceLayout,
     ThermodynamicConstants, TropopauseConfig, TropopauseOptions, VerticalCoord,
-    VerticalStreamInterpMode, VerticalVelocityConfig, VerticalVelocityOutput,
+    VerticalStreamInterpMode, VerticalVelocityConfig, VerticalVelocityOutput, WindGustConfig,
+    WindGustOptions,
 };
 
 fn build_l20_hybrid() -> (Vec<f64>, Vec<f64>) {
@@ -4022,5 +4023,376 @@ fn test_streaming_weather_canonical_edge_regimes_vs_monolithic() {
             &format!("edge trop p cl={cl}"),
         );
         assert_close_slice(&ggu, &ref_gust, 1e-12, 1e-12, &format!("edge gust cl={cl}"));
+    }
+}
+
+#[test]
+fn test_streaming_wind_gust_exact_850_hit_interpolates_950() {
+    // Half pressures [75_000, 95_000, 100_000] Pa at ps = 100_000 Pa
+    // => full-level midpoints pf = [85_000, 97_500] Pa (straddles 950 hPa and lands on 850 hPa).
+    let ak = vec![75_000.0, 95_000.0, 0.0];
+    let bk = vec![0.0, 0.0, 1.0];
+    let nlev = 2usize;
+    let ncol = 4usize;
+    let ps = vec![100_000.0; ncol];
+    let u10 = vec![5.0, 6.0, 4.0, 7.0];
+    let v10 = vec![0.0, 1.0, 2.0, 0.5];
+
+    // Col 0 has u(850)=30, u(975)=5 => u(950)=10 => shear=20 m/s => +6.0 m/s boost at c_conv=0.3.
+    let u = vec![
+        30.0, 5.0, // col 0
+        28.0, 8.0, // col 1
+        25.0, 10.0, // col 2
+        32.0, 7.0, // col 3
+    ];
+    let v = vec![
+        0.0, 0.0, // col 0
+        3.0, 1.0, // col 1
+        4.0, 2.0, // col 2
+        1.0, 0.5, // col 3
+    ];
+
+    let (u850_ref, v850_ref, u950_ref, v950_ref) = extract_gust_850_950_ref(&ak, &bk, &ps, &u, &v);
+    let ref_gust = diagnose_wind_gust_with_options(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&u850_ref),
+        Some(&v850_ref),
+        Some(&u950_ref),
+        Some(&v950_ref),
+        None,
+        7.71,
+        0.3,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        None,
+        0.4,
+    )
+    .unwrap();
+    let ref_no_conv = diagnose_wind_gust_with_options(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        7.71,
+        0.3,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        None,
+        0.4,
+    )
+    .unwrap();
+    assert!(
+        ((ref_gust[0] - ref_no_conv[0]) - 6.0).abs() < 1e-12,
+        "expected +6.0 m/s convective boost on col 0, got {}",
+        ref_gust[0] - ref_no_conv[0]
+    );
+
+    // Test both contiguous (n_outer=4, n_inner=1) and strided (n_outer=2, n_inner=2) layouts
+    // across single-chunk (cl=2) and multi-chunk (cl=1) feeds.
+    for &(n_outer, n_inner) in &[(ncol, 1usize), (2, 2)] {
+        let mut u_strided = vec![0.0; ncol * nlev];
+        let mut v_strided = vec![0.0; ncol * nlev];
+        for o in 0..n_outer {
+            for k in 0..nlev {
+                for i in 0..n_inner {
+                    let col = o * n_inner + i;
+                    let dst = (o * nlev + k) * n_inner + i;
+                    u_strided[dst] = u[col * nlev + k];
+                    v_strided[dst] = v[col * nlev + k];
+                }
+            }
+        }
+        for &cl in &[1usize, nlev] {
+            let mut acc =
+                StreamingWindGustAccumulator::new_hybrid(&ak, &bk, &ps, &u10, &v10, 0.3, 8)
+                    .unwrap();
+            for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                let ub = slice_chunk(&u_strided, n_outer, nlev, n_inner, ks, ke);
+                let vb = slice_chunk(&v_strided, n_outer, nlev, n_inner, ks, ke);
+                if acc
+                    .update_chunk(ks, ke, &ub, &vb, n_outer, n_inner)
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            let got = acc.finalize().unwrap();
+            assert_close_slice(
+                &got,
+                &ref_gust,
+                1e-12,
+                1e-12,
+                &format!("exact 850 hit straddling 950 (n_inner={n_inner}, cl={cl})"),
+            );
+        }
+    }
+}
+
+#[test]
+fn test_streaming_wind_gust_custom_shear_pressures_exact_high_hit() {
+    // Half pressures [68_000, 92_000, 100_000] Pa at ps = 100_000 Pa
+    // => full-level midpoints pf = [80_000, 96_000] Pa.
+    // Custom shear levels: p_low = 92_000 Pa, p_high = 80_000 Pa.
+    // Linear interpolation weight at p_low = (92_000 - 96_000) / (80_000 - 96_000) = 0.25.
+    let ak = vec![68_000.0, 92_000.0, 0.0];
+    let bk = vec![0.0, 0.0, 1.0];
+    let nlev = 2usize;
+    let ncol = 2usize;
+    let ps = vec![100_000.0; ncol];
+    let u10 = vec![5.0, 6.0];
+    let v10 = vec![0.0, 1.0];
+    let u = vec![26.0, 6.0, 30.0, 10.0];
+    let v = vec![0.0, 0.0, 4.0, 0.0];
+
+    let u_high_ref = vec![26.0, 30.0];
+    let v_high_ref = vec![0.0, 4.0];
+    let u_low_ref = vec![6.0 + 0.25 * (26.0 - 6.0), 10.0 + 0.25 * (30.0 - 10.0)];
+    let v_low_ref = vec![0.0, 0.25 * 4.0];
+
+    let ref_gust = diagnose_wind_gust_with_options(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&u_high_ref),
+        Some(&v_high_ref),
+        Some(&u_low_ref),
+        Some(&v_low_ref),
+        None,
+        7.71,
+        0.3,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        None,
+        0.4,
+    )
+    .unwrap();
+
+    let cfg = WindGustConfig {
+        shear_low_pressure_pa: 92_000.0,
+        shear_high_pressure_pa: 80_000.0,
+        ..WindGustConfig::default()
+    };
+
+    for &cl in &[1usize, nlev] {
+        let mut acc = StreamingWindGustAccumulator::new_hybrid_with_options(
+            &ak,
+            &bk,
+            &ps,
+            &u10,
+            &v10,
+            WindGustOptions {
+                config: Some(cfg),
+                ..WindGustOptions::default()
+            },
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+            let ub = slice_chunk(&u, ncol, nlev, 1, ks, ke);
+            let vb = slice_chunk(&v, ncol, nlev, 1, ks, ke);
+            if acc.update_chunk(ks, ke, &ub, &vb, ncol, 1).unwrap() {
+                break;
+            }
+        }
+        let got = acc.finalize().unwrap();
+        assert_close_slice(
+            &got,
+            &ref_gust,
+            1e-12,
+            1e-12,
+            &format!("custom shear exact high hit cl={cl}"),
+        );
+    }
+}
+
+#[test]
+fn test_streaming_wind_gust_exact_850_hit_nan_above_and_edge_cases() {
+    let u10 = vec![5.0, 5.0];
+    let v10 = vec![0.0, 0.0];
+
+    // 1) pf = [75_000 (NaN), 85_000 (finite), 97_500 (finite)] Pa at ps = 105_000 Pa.
+    // Col 0 has NaN above 850 hPa; Col 1 has finite value above 850 hPa.
+    // Both must match monolithic with interpolated 950 hPa wind and unpoisoned 850 hPa wind.
+    let ak_nan_above = vec![70_000.0, 80_000.0, 90_000.0, 0.0];
+    let bk_nan_above = vec![0.0, 0.0, 0.0, 1.0];
+    let ps_nan_above = vec![105_000.0; 2];
+    let u_nan_above = vec![f64::NAN, 30.0, 5.0, 40.0, 30.0, 5.0];
+    let v_nan_above = vec![f64::NAN, 0.0, 0.0, 2.0, 0.0, 0.0];
+
+    let u850_ref = vec![30.0; 2];
+    let v850_ref = vec![0.0; 2];
+    let u950_ref = vec![10.0; 2];
+    let v950_ref = vec![0.0; 2];
+    let ref_with_conv = diagnose_wind_gust_with_options(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&u850_ref),
+        Some(&v850_ref),
+        Some(&u950_ref),
+        Some(&v950_ref),
+        None,
+        7.71,
+        0.3,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        None,
+        0.4,
+    )
+    .unwrap();
+
+    for &cl in &[1usize, 2, 3] {
+        let mut acc = StreamingWindGustAccumulator::new_hybrid(
+            &ak_nan_above,
+            &bk_nan_above,
+            &ps_nan_above,
+            &u10,
+            &v10,
+            0.3,
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in chunk_ranges_bottom_up(3, cl) {
+            let ub = slice_chunk(&u_nan_above, 2, 3, 1, ks, ke);
+            let vb = slice_chunk(&v_nan_above, 2, 3, 1, ks, ke);
+            if acc.update_chunk(ks, ke, &ub, &vb, 2, 1).unwrap() {
+                break;
+            }
+        }
+        let got = acc.finalize().unwrap();
+        assert_close_slice(
+            &got,
+            &ref_with_conv,
+            1e-12,
+            1e-12,
+            &format!("exact 850 hit with NaN above cl={cl}"),
+        );
+    }
+
+    // Reference gust with no convective boost (u950/v950 remain NaN).
+    let nan_2 = vec![f64::NAN; 2];
+    let ref_no_conv = diagnose_wind_gust_with_options(
+        &u10,
+        Some(&v10),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&u850_ref),
+        Some(&v850_ref),
+        Some(&nan_2),
+        Some(&nan_2),
+        None,
+        7.71,
+        0.3,
+        1000.0,
+        0.03,
+        0.0,
+        0.0,
+        None,
+        0.4,
+    )
+    .unwrap();
+
+    // 2) Bottom level lands directly on 850 hPa with no prior level (prev_p is NaN):
+    // pf = [75_000, 85_000] Pa at ps = 90_000 Pa.
+    let ak_bot_850 = vec![70_000.0, 80_000.0, 0.0];
+    let bk_bot_850 = vec![0.0, 0.0, 1.0];
+    let ps_bot_850 = vec![90_000.0; 2];
+    let u_bot_850 = vec![f64::NAN, 30.0, 40.0, 30.0];
+    let v_bot_850 = vec![f64::NAN, 0.0, 1.0, 0.0];
+    for &cl in &[1usize, 2] {
+        let mut acc = StreamingWindGustAccumulator::new_hybrid(
+            &ak_bot_850,
+            &bk_bot_850,
+            &ps_bot_850,
+            &u10,
+            &v10,
+            0.3,
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in chunk_ranges_bottom_up(2, cl) {
+            let ub = slice_chunk(&u_bot_850, 2, 2, 1, ks, ke);
+            let vb = slice_chunk(&v_bot_850, 2, 2, 1, ks, ke);
+            if acc.update_chunk(ks, ke, &ub, &vb, 2, 1).unwrap() {
+                break;
+            }
+        }
+        let got = acc.finalize().unwrap();
+        assert_close_slice(
+            &got,
+            &ref_no_conv,
+            1e-12,
+            1e-12,
+            &format!("bottom level exact 850 hit cl={cl}"),
+        );
+    }
+
+    // 3) Prior level has prev_p < p_low (90_000 Pa) with NaN winds, and next level hits 850 hPa:
+    // pf = [80_000, 85_000, 90_000] Pa at ps = 92_000 Pa.
+    // Must not enter p_low interpolation and must keep finite u850/v850.
+    let ak_prev_below = vec![78_000.0, 82_000.0, 88_000.0, 0.0];
+    let bk_prev_below = vec![0.0, 0.0, 0.0, 1.0];
+    let ps_prev_below = vec![92_000.0; 2];
+    let u_prev_below = vec![40.0, 30.0, f64::NAN, 40.0, 30.0, f64::NAN];
+    let v_prev_below = vec![1.0, 0.0, f64::NAN, 1.0, 0.0, f64::NAN];
+    for &cl in &[1usize, 3] {
+        let mut acc = StreamingWindGustAccumulator::new_hybrid(
+            &ak_prev_below,
+            &bk_prev_below,
+            &ps_prev_below,
+            &u10,
+            &v10,
+            0.3,
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in chunk_ranges_bottom_up(3, cl) {
+            let ub = slice_chunk(&u_prev_below, 2, 3, 1, ks, ke);
+            let vb = slice_chunk(&v_prev_below, 2, 3, 1, ks, ke);
+            if acc.update_chunk(ks, ke, &ub, &vb, 2, 1).unwrap() {
+                break;
+            }
+        }
+        let got = acc.finalize().unwrap();
+        assert_close_slice(
+            &got,
+            &ref_no_conv,
+            1e-12,
+            1e-12,
+            &format!("prev_p < p_low NaN with exact 850 hit cl={cl}"),
+        );
     }
 }
