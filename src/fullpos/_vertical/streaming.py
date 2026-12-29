@@ -1014,10 +1014,10 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
 
       Uses dry-air specific heat and constant latent heat ``lv`` at ``t_ref``.
 
-    In all formulations, ``T_0`` is ``enthalpy_reference_temp`` (default ``0.0`` K)
-    and ``c_pd`` (``cp_dry``), ``c_pv`` (``cp_vapor``), ``c_w`` (``c_liquid``),
-    ``L_v0`` (``lv``), and ``T_ref`` (``t_ref``) come from ``constants``
-    (:class:`~fullpos.ThermodynamicConstants`).
+    In all formulations, ``T_0`` is ``enthalpy_reference_temp`` (``None`` defaults
+    to ``0.0`` K) and ``c_pd`` (``cp_dry``), ``c_pv`` (``cp_vapor``), ``c_w``
+    (``c_liquid``), ``L_v0`` (``lv``), and ``T_ref`` (``t_ref``) come from
+    ``constants`` (:class:`~fullpos.ThermodynamicConstants`).
 
     The storage moment ``m_h_storage`` integrates :math:`h - R_m T` using
     absolute temperature :math:`T` (K) and the exact moist gas constant
@@ -1067,7 +1067,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         *,
         constants: ThermodynamicConstantsLike | None = None,
         skipna: bool = False,
-        enthalpy_reference_temp: float = 0.0,
+        enthalpy_reference_temp: float | None = None,
         formulation: BudgetFormulationLike = "coupled",
         vertical_axis: int | None = None,
     ) -> StreamingBudgetAccumulator:
@@ -1094,10 +1094,13 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             ``t_ref``, ``g``, ``rd``, ``rv``, ``retv``). Defaults to ``None``.
         skipna : bool, default False
             If ``True``, skip non-finite layer samples instead of propagating ``NaN``
-            across the column.
-        enthalpy_reference_temp : float, default 0.0
+            across the column (interpolating hydrostatic thickness across ``T = NaN``
+            gaps in ``ln(p_mid)`` to match :class:`StreamingColumnIntegralAccumulator`).
+            Finalizing an empty accumulator (``levels_accumulated == 0``) emits ``0.0``
+            under both ``skipna=False`` and ``skipna=True``.
+        enthalpy_reference_temp : float or None, optional
             Reference temperature ``T_0`` [K] subtracted in sensible enthalpy
-            ``(T - T_0)``.
+            ``(T - T_0)``. ``None`` defaults to ``0.0`` K.
         formulation : {"coupled", "atmospheric", "classic"}, default "coupled"
             Thermodynamic enthalpy and latent-heat formulation (case-insensitive):
 
@@ -1138,7 +1141,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             phis_flat if phis is not None else None,
             _coerce_const_dict(constants),
             bool(skipna),
-            float(enthalpy_reference_temp),
+            enthalpy_reference_temp,
             formulation=str(formulation),
         )
         return cls(
@@ -1160,7 +1163,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         phis: Any = None,
         constants: ThermodynamicConstantsLike | None = None,
         skipna: bool = False,
-        enthalpy_reference_temp: float = 0.0,
+        enthalpy_reference_temp: float | None = None,
         formulation: BudgetFormulationLike = "coupled",
         spatial_shape: tuple[int, ...] | None = None,
         spatial_dims: tuple[str, ...] | None = None,
@@ -1192,10 +1195,13 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             ``t_ref``, ``g``, ``rd``, ``rv``, ``retv``). Defaults to ``None``.
         skipna : bool, default False
             If ``True``, skip non-finite layer samples instead of propagating ``NaN``
-            across the column.
-        enthalpy_reference_temp : float, default 0.0
+            across the column (interpolating hydrostatic thickness across ``T = NaN``
+            gaps in ``ln(p_mid)`` to match :class:`StreamingColumnIntegralAccumulator`).
+            Finalizing an empty accumulator (``levels_accumulated == 0``) emits ``0.0``
+            under both ``skipna=False`` and ``skipna=True``.
+        enthalpy_reference_temp : float or None, optional
             Reference temperature ``T_0`` [K] subtracted in sensible enthalpy
-            ``(T - T_0)``.
+            ``(T - T_0)``. ``None`` defaults to ``0.0`` K.
         formulation : {"coupled", "atmospheric", "classic"}, default "coupled"
             Thermodynamic enthalpy and latent-heat formulation (case-insensitive):
 
@@ -1240,7 +1246,7 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
             phis_flat if phis is not None else None,
             _coerce_const_dict(constants),
             bool(skipna),
-            float(enthalpy_reference_temp),
+            enthalpy_reference_temp,
             formulation=str(formulation),
         )
         return cls(
@@ -1307,6 +1313,13 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         as_xarray: bool = False,
         keep_attrs: bool = True,
     ) -> Any:
+        """Finalize and return the 18 column moments.
+
+        When no levels have been accumulated (``levels_accumulated == 0``), all
+        moments are returned as ``0.0`` consistently under both ``skipna=False``
+        and ``skipna=True``. Once levels have been ingested, columns with no
+        finite layers emit ``NaN``.
+        """
         raw = self._rs.finalize(consume=bool(consume))
         return _wrap_budget_output(
             raw,
