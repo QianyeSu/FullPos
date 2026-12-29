@@ -376,10 +376,12 @@ def _prepare_horiz_aux_or_mask(
             f"{name} shape {arr.shape} must match source shape {expected_shape} or ({npoints},)"
         )
     target_dtype = np.dtype(dtype)
-    if target_dtype == np.bool_ and threshold_float and arr.dtype != np.bool_:
-        if np.issubdtype(arr.dtype, np.floating):
-            return np.ascontiguousarray(arr >= 0.5, dtype=bool).reshape((npoints,))
-        return np.ascontiguousarray(arr != 0, dtype=bool).reshape((npoints,))
+    if target_dtype == np.bool_:
+        if threshold_float and arr.dtype != np.bool_:
+            if np.issubdtype(arr.dtype, np.floating):
+                return np.ascontiguousarray(arr >= 0.5, dtype=bool).reshape((npoints,))
+            return np.ascontiguousarray(arr != 0, dtype=bool).reshape((npoints,))
+        return coerce_bool_mask(arr, name=name).reshape((npoints,))
     if arr.dtype == target_dtype and arr.flags.c_contiguous:
         return arr.reshape((npoints,))
     return np.ascontiguousarray(arr, dtype=target_dtype).reshape((npoints,))

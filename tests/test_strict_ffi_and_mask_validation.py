@@ -542,3 +542,186 @@ def test_masks_py_fractional_lsm_with_sea_threshold_preserved() -> None:
     )
     assert out.shape == (tgt_grid.nlat, tgt_grid.nlon)
     assert np.isfinite(out).any()
+
+
+def test_prepare_horiz_aux_or_mask_strict_bool_validation() -> None:
+    from fullpos.interpolation._grid_utils import _prepare_horiz_aux_or_mask
+
+    src_grid = parse_grid("LL45")
+    shape = (src_grid.nlat, src_grid.nlon)
+    npoints = src_grid.size
+
+    nan_mask = np.ones(shape, dtype=np.float64)
+    nan_mask[0, 0] = np.nan
+    with pytest.raises(TypeError, match=r"source_mask.*boolean or binary"):
+        _prepare_horiz_aux_or_mask(
+            nan_mask,
+            expected_shape=shape,
+            npoints=npoints,
+            dtype=bool,
+            name="source_mask",
+            threshold_float=False,
+        )
+
+    non_binary = np.full(shape, 2, dtype=np.int32)
+    with pytest.raises(ValueError, match=r"source_mask.*binary \(0 or 1\)"):
+        _prepare_horiz_aux_or_mask(
+            non_binary,
+            expected_shape=shape,
+            npoints=npoints,
+            dtype=bool,
+            name="source_mask",
+            threshold_float=False,
+        )
+
+    bool_mask = np.ones(shape, dtype=bool)
+    out_bool = _prepare_horiz_aux_or_mask(
+        bool_mask,
+        expected_shape=shape,
+        npoints=npoints,
+        dtype=bool,
+        name="source_mask",
+        threshold_float=False,
+    )
+    assert out_bool.dtype == np.bool_
+    assert out_bool.shape == (npoints,)
+    assert np.shares_memory(out_bool, bool_mask)
+
+    bin_int = np.ones(shape, dtype=np.int32)
+    bin_int[0, 0] = 0
+    out_bin = _prepare_horiz_aux_or_mask(
+        bin_int,
+        expected_shape=shape,
+        npoints=npoints,
+        dtype=bool,
+        name="source_mask",
+        threshold_float=False,
+    )
+    assert out_bin.dtype == np.bool_
+    assert not out_bin[0]
+    assert out_bin[1]
+
+
+def test_ffi_fpint4x_kernel_kpsl_strict_int32_validation() -> None:
+    pbuf = np.linspace(1.0, 16.0, 16, dtype=np.float64)
+    kl0 = np.ones((2, 3), dtype=np.int32, order="F")
+    pwxx = np.full((2, 4, 16), 0.25, dtype=np.float64, order="F")
+    ldmask = np.ones(1, dtype=np.int32)
+
+    valid_kpsl = np.zeros((4, 4), dtype=np.int32, order="F")
+    out = rs.fpint4x_kernel(pbuf, kl0, pwxx, valid_kpsl, ldmask, 1.0e20)
+    assert out.shape == (2, 1)
+
+    with pytest.raises(TypeError, match=r"kpsl.*expected integer values|expected integer values.*kpsl"):
+        rs.fpint4x_kernel(pbuf, kl0, pwxx, np.zeros((4, 4), dtype=np.float64), ldmask, 1.0e20)
+
+    with pytest.raises(TypeError, match=r"kpsl.*expected integer values|expected integer values.*kpsl"):
+        rs.fpint4x_kernel(pbuf, kl0, pwxx, np.ones((4, 4), dtype=bool), ldmask, 1.0e20)
+
+    overflow_kpsl = np.full((4, 4), np.iinfo(np.int32).max + 1, dtype=np.int64)
+    with pytest.raises(ValueError, match=r"kpsl.*int32.*must be in|int32 values must be in"):
+        rs.fpint4x_kernel(pbuf, kl0, pwxx, overflow_kpsl, ldmask, 1.0e20)
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "dtype"),
+    [
+        (2, np.int32),
+        (-1, np.int32),
+        (255, np.uint8),
+    ],
+)
+def test_lazy_dask_regridder_rejects_non_binary_integer_masks(
+    bad_value: int, dtype: type[np.integer]
+) -> None:
+    dask_da = pytest.importorskip("dask.array")
+
+    src_grid = parse_grid("LL45")
+    tgt_grid = parse_grid("LL90")
+    src_shape = (src_grid.nlat, src_grid.nlon)
+    field_np = np.ones((2, *src_shape), dtype=np.float64)
+    mask_np = np.ones((2, *src_shape), dtype=dtype)
+    mask_np[1, 0, 0] = bad_value
+
+    field_da = xr.DataArray(
+        dask_da.from_array(field_np, chunks=(1, *src_shape)),
+        dims=("time", "latitude", "longitude"),
+        coords={
+            "time": [0, 1],
+            "latitude": np.asarray(src_grid.latitudes),
+            "longitude": np.asarray(src_grid.longitudes),
+        },
+    )
+    bad_mask_da = xr.DataArray(
+        dask_da.from_array(mask_np, chunks=(1, *src_shape)),
+        dims=("time", "latitude", "longitude"),
+        coords=field_da.coords,
+    )
+
+    rg = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=bad_mask_da)
+    lazy_out = rg.apply(field_da)
+    with pytest.raises(ValueError, match=r"src_mask.*binary \(0 or 1\)"):
+        lazy_out.compute()
+
+
+@pytest.mark.parametrize(
+    ("bad_value", "dtype"),
+    [
+        (2, np.int32),
+        (-1, np.int32),
+        (255, np.uint8),
+    ],
+)
+def test_lazy_dask_masked_regrid_data_array_rejects_non_binary_integer_masks(
+    bad_value: int, dtype: type[np.integer]
+) -> None:
+    dask_da = pytest.importorskip("dask.array")
+
+    src_grid = parse_grid("LL45")
+    tgt_grid = parse_grid("LL90")
+    src_shape = (src_grid.nlat, src_grid.nlon)
+    field_np = np.ones((2, *src_shape), dtype=np.float64)
+    mask_np = np.ones((2, *src_shape), dtype=dtype)
+    mask_np[1, 0, 0] = bad_value
+
+    field_da = xr.DataArray(
+        dask_da.from_array(field_np, chunks=(1, *src_shape)),
+        dims=("time", "latitude", "longitude"),
+        coords={
+            "time": [0, 1],
+            "latitude": np.asarray(src_grid.latitudes),
+            "longitude": np.asarray(src_grid.longitudes),
+        },
+    )
+    bad_mask_da = xr.DataArray(
+        dask_da.from_array(mask_np, chunks=(1, *src_shape)),
+        dims=("time", "latitude", "longitude"),
+        coords=field_da.coords,
+    )
+
+    lazy_out = masked_regrid_data_array(
+        field_da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        source_mask=bad_mask_da,
+    )
+    with pytest.raises(ValueError, match=r"source_mask.*binary \(0 or 1\)"):
+        lazy_out.compute()
+
+
+def test_lazy_dask_bool_and_binary_integer_masks_fast_path_and_parity() -> None:
+    dask_da = pytest.importorskip("dask.array")
+    from fullpos._mask_validation import coerce_lazy_bool_mask
+
+    bool_dask = dask_da.from_array(np.ones((2, 3), dtype=bool), chunks=(1, 3))
+    assert coerce_lazy_bool_mask(bool_dask, name="src_mask") is bool_dask
+
+    bin_dask = dask_da.from_array(np.array([[0, 1, 0], [1, 0, 1]], dtype=np.int32), chunks=(1, 3))
+    coerced = coerce_lazy_bool_mask(bin_dask, name="src_mask")
+    assert coerced.dtype == np.bool_
+    np.testing.assert_array_equal(coerced.compute(), np.array([[False, True, False], [True, False, True]]))
+
+    float_dask = dask_da.from_array(np.ones((2, 3), dtype=np.float64), chunks=(1, 3))
+    with pytest.raises(TypeError, match=r"src_mask.*boolean or binary"):
+        coerce_lazy_bool_mask(float_dask, name="src_mask")
+

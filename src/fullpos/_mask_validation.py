@@ -10,6 +10,7 @@ Enforces the same contract as Rust PyO3 FFI (`rust/fullpos-py/src/ffi.rs`):
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -55,7 +56,7 @@ def coerce_bool_mask(mask: Any, *, name: str = "mask") -> np.ndarray[Any, Any]:
 
 
 def validate_lazy_bool_mask_dtype(mask: Any, *, name: str = "mask") -> None:
-    """Validate the dtype of a lazy (Dask) mask array before scheduling ``.astype(bool)``.
+    """Validate the dtype of a lazy (Dask) mask array at graph construction time.
 
     Rejects float (including potential ``NaN``), complex, string, and object dtypes
     immediately at graph construction time.
@@ -67,3 +68,19 @@ def validate_lazy_bool_mask_dtype(mask: Any, *, name: str = "mask") -> None:
             "convert float or NaN masks explicitly "
             "(for example, np.isfinite(mask) & (mask >= 0.5))"
         )
+
+
+def coerce_lazy_bool_mask(mask: Any, *, name: str = "mask") -> Any:
+    """Validate and lazily coerce a Dask mask array to ``bool`` matching eager rules.
+
+    - If ``mask`` already has ``dtype == np.bool_``, returns ``mask`` unchanged
+      (zero-copy / no-op fast path).
+    - If ``mask`` has an integer dtype (``i`` or ``u``), maps chunks through
+      :func:`coerce_bool_mask` via ``map_blocks`` so non-binary integer values
+      raise ``ValueError`` upon evaluation instead of silently coercing to ``True``.
+    - All other dtypes raise ``TypeError`` immediately at graph construction time.
+    """
+    validate_lazy_bool_mask_dtype(mask, name=name)
+    if np.dtype(mask.dtype) == np.bool_:
+        return mask
+    return mask.map_blocks(partial(coerce_bool_mask, name=name), dtype=bool)

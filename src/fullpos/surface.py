@@ -24,7 +24,7 @@ from ._grid_utils import (
     _resolve_horizontal_axes,
     _restore_horizontal_order,
 )
-from ._mask_validation import coerce_bool_mask, validate_lazy_bool_mask_dtype
+from ._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
 from ._resource_budget import (
     OperatorCostProfile,
     PlannerPolicy,
@@ -244,8 +244,7 @@ def _lazy_masked_regrid_array(
         else:
             sm_in = source_mask
         if is_dask_array(sm_in):
-            validate_lazy_bool_mask_dtype(sm_in, name="source_mask")
-            sm_bool: Any = sm_in.astype(bool)
+            sm_bool: Any = coerce_lazy_bool_mask(sm_in, name="source_mask")
             if sm_bool.shape == expected_shape:
                 mask_is_static_dask = True
                 if lead_shape:

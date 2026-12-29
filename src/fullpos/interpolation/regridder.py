@@ -31,7 +31,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
-from .._mask_validation import coerce_bool_mask, validate_lazy_bool_mask_dtype
+from .._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -213,8 +213,7 @@ def _prepare_lazy_mask_arg(
 
     target_chunks = leading_chunks + tuple((int(dim),) for dim in expected_shape)
     if _is_dask_array(m_moved):
-        validate_lazy_bool_mask_dtype(m_moved, name="src_mask")
-        m_da = m_moved.astype(bool).rechunk(target_chunks)
+        m_da = coerce_lazy_bool_mask(m_moved, name="src_mask").rechunk(target_chunks)
     else:
         m_da = da.from_array(
             coerce_bool_mask(m_moved, name="src_mask"),
