@@ -67,7 +67,7 @@ def build_vertical_coords(
         if all(dim in dim_map for dim in coord.dims):
             coords[name] = (
                 tuple(dim_map[dim] for dim in coord.dims),
-                coord.values,
+                coord.data,
                 dict(coord.attrs),
             )
     return coords

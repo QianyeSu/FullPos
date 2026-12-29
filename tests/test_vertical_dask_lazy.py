@@ -12,6 +12,7 @@ from fullpos import (
     Regridder,
     ThermodynamicConstants,
     diagnose_geopotential,
+    diagnose_relative_humidity,
     vertical_conservative_remap,
     vertical_interpolate,
 )
@@ -675,3 +676,369 @@ if not xarray_probes_dask:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_transposed_and_lower_rank_aux_dims_lazy_alignment() -> None:
+    dask_array = pytest.importorskip("dask.array")
+    ds_eager, src_ab, _ = _make_hybrid_state(dtype=np.float64)
+    ds_lazy = _chunk_dataset_misaligned(ds_eager)
+
+    # Transposed vertical aux (longitude, hybrid, latitude, time) and
+    # transposed / lower-rank surface aux (longitude, latitude) missing time.
+    t_primary = ds_lazy["t"]
+    q_transposed = ds_lazy["q"].transpose("longitude", "hybrid", "latitude", "time")
+    sp_transposed = ds_lazy["sp"].transpose("longitude", "latitude", "time")
+    corio_2d = ds_lazy["coriolis"].isel(time=0, drop=True).transpose("longitude", "latitude")
+
+    with _ComputeSpy() as spy:
+        primary, aligned_aux, non_v_chunks = _lazy_blocks._align_lazy_inputs(
+            t_primary,
+            1,
+            [
+                (q_transposed, True),
+                (sp_transposed, False),
+                (corio_2d, False),
+            ],
+        )
+        assert spy.tasks_executed == 0
+
+    assert primary.shape == t_primary.shape
+    assert aligned_aux[0].shape == t_primary.shape
+    assert aligned_aux[1].shape == (4, 1, 4, 6)
+    assert aligned_aux[2].shape == (4, 1, 4, 6)
+    assert non_v_chunks == (primary.chunks[0], primary.chunks[2], primary.chunks[3])
+
+    np.testing.assert_allclose(aligned_aux[0].compute(), ds_eager["q"].values)
+    np.testing.assert_allclose(aligned_aux[1].compute()[:, 0, :, :], ds_eager["sp"].values)
+    expected_corio = np.broadcast_to(
+        ds_eager["coriolis"].isel(time=0).values[None, :, :], ds_eager["sp"].shape
+    )
+    np.testing.assert_allclose(aligned_aux[2].compute()[:, 0, :, :], expected_corio)
+
+    # End-to-end vertical_interpolate with transposed surface_pressure and transposed temperature aux
+    eager_out = vertical_interpolate(
+        ds_eager["q"],
+        target="temperature",
+        levels=[240.0, 260.0],
+        hybrid_coefficients=src_ab,
+        surface_pressure=ds_eager["sp"],
+        temperature=ds_eager["t"],
+    )
+    with _ComputeSpy() as spy:
+        lazy_out = vertical_interpolate(
+            ds_lazy["q"],
+            target="temperature",
+            levels=[240.0, 260.0],
+            hybrid_coefficients=src_ab,
+            surface_pressure=ds_lazy["sp"].transpose("latitude", "longitude", "time"),
+            temperature=ds_lazy["t"],
+        )
+        assert spy.tasks_executed == 0
+    assert lazy_out.chunks is not None
+    np.testing.assert_allclose(lazy_out.compute().values, eager_out.values, rtol=1e-12, atol=1e-12)
+
+    # NumPy-primary + Dask-aux inherits horizontal chunks from the first Dask aux
+    sp_custom = xr.DataArray(
+        dask_array.from_array(ds_eager["sp"].values, chunks=(1, 2, 3)),
+        dims=ds_eager["sp"].dims,
+        coords=ds_eager["sp"].coords,
+        name="sp",
+    )
+    with _ComputeSpy() as spy:
+        inherited_out = vertical_interpolate(
+            ds_eager["t"],
+            target="pressure",
+            levels=[30_000.0, 50_000.0, 85_000.0],
+            hybrid_coefficients=src_ab,
+            surface_pressure=sp_custom,
+        )
+        assert spy.tasks_executed == 0
+    assert inherited_out.chunks == ((1, 1, 1, 1), (3,), (2, 2), (3, 3))
+    eager_p = vertical_interpolate(
+        ds_eager["t"],
+        target="pressure",
+        levels=[30_000.0, 50_000.0, 85_000.0],
+        hybrid_coefficients=src_ab,
+        surface_pressure=ds_eager["sp"],
+    )
+    np.testing.assert_allclose(inherited_out.compute().values, eager_p.values, rtol=1e-12, atol=1e-12)
+
+
+def test_unknown_horizontal_chunks_stay_lazy_and_match_eager() -> None:
+    dask_array = pytest.importorskip("dask.array")
+    ds_eager, src_ab, _ = _make_hybrid_state(dtype=np.float64)
+    ak, bk = src_ab
+    mask_np = np.array([True, False, True, True])
+    mask_da = dask_array.from_array(mask_np, chunks=2)
+
+    t_unk = dask_array.from_array(ds_eager["t"].values, chunks=(2, 4, 2, 3))[mask_da]
+    q_unk = dask_array.from_array(ds_eager["q"].values, chunks=(2, 4, 2, 3))[mask_da]
+    sp_unk = dask_array.from_array(ds_eager["sp"].values, chunks=(2, 2, 3))[mask_da]
+
+    t_da_unk = xr.DataArray(t_unk, dims=("time", "hybrid", "latitude", "longitude"), name="t")
+    q_da_unk = xr.DataArray(q_unk, dims=("time", "hybrid", "latitude", "longitude"), name="q")
+    sp_da_unk = xr.DataArray(sp_unk, dims=("time", "latitude", "longitude"), name="sp")
+
+    t_ref = xr.DataArray(ds_eager["t"].values[mask_np], dims=t_da_unk.dims, name="t")
+    q_ref = xr.DataArray(ds_eager["q"].values[mask_np], dims=q_da_unk.dims, name="q")
+    sp_ref = xr.DataArray(ds_eager["sp"].values[mask_np], dims=sp_da_unk.dims, name="sp")
+
+    levels = [30_000.0, 50_000.0, 85_000.0]
+    eager_p = vertical_interpolate(
+        t_ref, target="pressure", levels=levels, hybrid_coefficients=src_ab, surface_pressure=sp_ref
+    )
+    eager_rh = diagnose_relative_humidity(
+        t_ref, q_ref, hybrid_coefficients=src_ab, surface_pressure=sp_ref
+    )
+    eager_c = vertical_conservative_remap(
+        t_ref, hybrid_coefficients=src_ab, surface_pressure=sp_ref, target_levels=levels
+    )
+
+    with _ComputeSpy() as spy:
+        lazy_p = vertical_interpolate(
+            t_da_unk,
+            target="pressure",
+            levels=levels,
+            hybrid_coefficients=src_ab,
+            surface_pressure=sp_da_unk,
+        )
+        lazy_rh = diagnose_relative_humidity(
+            t_da_unk, q_da_unk, hybrid_coefficients=src_ab, surface_pressure=sp_da_unk
+        )
+        lazy_c = vertical_conservative_remap(
+            t_da_unk, hybrid_coefficients=src_ab, surface_pressure=sp_da_unk, target_levels=levels
+        )
+        lazy_c_raw = vertical_conservative_remap(
+            t_unk,
+            hybrid_coefficients=src_ab,
+            surface_pressure=sp_unk,
+            target_levels=levels,
+            axis=1,
+        )
+        assert spy.tasks_executed == 0
+
+    assert lazy_p.chunks is not None
+    assert lazy_rh.chunks is not None
+    assert lazy_c.chunks is not None
+    assert hasattr(lazy_c_raw, "chunks")
+    np.testing.assert_allclose(lazy_p.data.compute(), eager_p.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(lazy_rh.data.compute(), eager_rh.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(lazy_c.data.compute(), eager_c.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(lazy_c_raw.compute(), eager_c.values, rtol=1e-12, atol=1e-12)
+
+
+def test_dask_non_dimension_coordinates_stay_lazy() -> None:
+    dask_array = pytest.importorskip("dask.array")
+    ds_eager, src_ab, _ = _make_hybrid_state(dtype=np.float64, n_time=2, n_lev=8, n_lat=4, n_lon=6)
+
+    lon2d, lat2d = np.meshgrid(
+        ds_eager.coords["longitude"].values, ds_eager.coords["latitude"].values
+    )
+    lat_lazy = dask_array.from_array(lat2d, chunks=(2, 3))
+    lon_lazy = dask_array.from_array(lon2d, chunks=(2, 3))
+
+    t_curv = xr.DataArray(
+        dask_array.from_array(ds_eager["t"].values, chunks=(1, 4, 2, 3)),
+        dims=("time", "hybrid", "y", "x"),
+        coords={
+            "time": ds_eager.coords["time"].values,
+            "hybrid": ds_eager.coords["hybrid"].values,
+            "latitude": (("y", "x"), lat_lazy, {"units": "degrees_north"}),
+            "longitude": (("y", "x"), lon_lazy, {"units": "degrees_east"}),
+        },
+        name="t",
+    )
+    sp_curv = xr.DataArray(
+        dask_array.from_array(ds_eager["sp"].values, chunks=(1, 2, 3)),
+        dims=("time", "y", "x"),
+        coords={"time": ds_eager.coords["time"].values},
+        name="sp",
+    )
+
+    with _ComputeSpy() as spy:
+        out = vertical_interpolate(
+            t_curv,
+            target="pressure",
+            levels=[30_000.0, 50_000.0, 85_000.0],
+            hybrid_coefficients=src_ab,
+            surface_pressure=sp_curv,
+        )
+        assert spy.tasks_executed == 0
+
+    assert out.chunks is not None
+    assert out.coords["latitude"].chunks is not None
+    assert out.coords["longitude"].chunks is not None
+    np.testing.assert_array_equal(out.coords["latitude"].compute().values, lat2d)
+    np.testing.assert_array_equal(out.coords["longitude"].compute().values, lon2d)
+
+
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_diagnose_relative_humidity_and_derived_rh_lazy_parity(dtype: np.dtype) -> None:
+    dask_array = pytest.importorskip("dask.array")
+    ds_eager, src_ab, _ = _make_hybrid_state(dtype=dtype)
+    ds_lazy = _chunk_dataset_misaligned(ds_eager)
+    ak, bk = src_ab
+    rtol = 1e-5 if dtype == np.float32 else 1e-12
+    atol = 1e-5 if dtype == np.float32 else 1e-12
+
+    # 1. Hybrid-level diagnose_relative_humidity
+    eager_rh = diagnose_relative_humidity(
+        ds_eager["t"],
+        ds_eager["q"],
+        hybrid_coefficients=src_ab,
+        surface_pressure=ds_eager["sp"],
+        percent=True,
+    )
+    with _ComputeSpy() as spy:
+        lazy_rh = diagnose_relative_humidity(
+            ds_lazy["t"],
+            ds_lazy["q"],
+            hybrid_coefficients=src_ab,
+            surface_pressure=ds_lazy["sp"],
+            percent=True,
+        )
+        assert spy.tasks_executed == 0
+    assert lazy_rh.chunks is not None
+    assert lazy_rh.dtype == eager_rh.dtype
+    unpickled = pickle.loads(pickle.dumps(lazy_rh.data))
+    np.testing.assert_allclose(lazy_rh.compute().values, eager_rh.values, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(unpickled.compute(), eager_rh.values, rtol=rtol, atol=atol)
+
+    # 2. Explicit N-D Dask pressure diagnose_relative_humidity
+    p_half = ak[None, :, None, None] + bk[None, :, None, None] * ds_eager["sp"].values[:, None, :, :]
+    p_full_np = 0.5 * (p_half[:, :-1, :, :] + p_half[:, 1:, :, :])
+    p_full_da = xr.DataArray(
+        dask_array.from_array(p_full_np, chunks=(2, 4, 2, 3)),
+        dims=ds_eager["t"].dims,
+        coords=ds_eager["t"].coords,
+        attrs={"units": "Pa"},
+    )
+    eager_rh_p = diagnose_relative_humidity(ds_eager["t"], ds_eager["q"], pressure=p_full_np)
+    with _ComputeSpy() as spy:
+        lazy_rh_p = diagnose_relative_humidity(ds_lazy["t"], ds_lazy["q"], pressure=p_full_da)
+        assert spy.tasks_executed == 0
+    assert lazy_rh_p.chunks is not None
+    np.testing.assert_allclose(lazy_rh_p.compute().values, eager_rh_p.values, rtol=rtol, atol=atol)
+
+    # 3. Derived "r" and "rh" inside vertical_interpolate
+    levels = [30_000.0, 50_000.0, 85_000.0]
+    eager_ds = vertical_interpolate(
+        ds_eager,
+        target="pressure",
+        levels=levels,
+        variables=["t", "r", "rh"],
+        hybrid_coefficients=src_ab,
+        surface_pressure=ds_eager["sp"],
+    )
+    with _ComputeSpy() as spy:
+        lazy_ds = vertical_interpolate(
+            ds_lazy,
+            target="pressure",
+            levels=levels,
+            variables=["t", "r", "rh"],
+            hybrid_coefficients=src_ab,
+            surface_pressure=ds_lazy["sp"],
+        )
+        assert spy.tasks_executed == 0
+    for name in ("t", "r", "rh"):
+        assert lazy_ds[name].chunks is not None
+    computed = lazy_ds.compute()
+    for name in ("t", "r", "rh"):
+        np.testing.assert_allclose(
+            computed[name].values, eager_ds[name].values, rtol=rtol, atol=atol
+        )
+
+
+def test_model_level_changed_orography_fpps_stays_lazy() -> None:
+    pytest.importorskip("dask.array")
+    ds_eager, src_ab, tgt_ab = _make_hybrid_state(dtype=np.float64)
+    ds_lazy = _chunk_dataset_misaligned(ds_eager)
+
+    oro1_eager = ds_eager["orog"]
+    oro2_eager = ds_eager["orog"] + 4500.0
+    oro1_lazy = ds_lazy["orog"]
+    oro2_lazy = ds_lazy["orog"] + 4500.0
+
+    eager_ds = vertical_interpolate(
+        ds_eager,
+        target="model_level",
+        variables=["t", "u", "v", "q"],
+        hybrid_coefficients=src_ab,
+        target_hybrid_coefficients=tgt_ab,
+        surface_pressure=ds_eager["sp"],
+        source_orography=oro1_eager,
+        target_orography=oro2_eager,
+    )
+    with _ComputeSpy() as spy:
+        lazy_ds = vertical_interpolate(
+            ds_lazy,
+            target="model_level",
+            variables=["t", "u", "v", "q"],
+            hybrid_coefficients=src_ab,
+            target_hybrid_coefficients=tgt_ab,
+            surface_pressure=ds_lazy["sp"],
+            source_orography=oro1_lazy,
+            target_orography=oro2_lazy,
+        )
+        assert spy.tasks_executed == 0
+
+    for name in ("t", "u", "v", "q"):
+        assert lazy_ds[name].chunks is not None
+    unpickled_t = pickle.loads(pickle.dumps(lazy_ds["t"].data))
+    computed = lazy_ds.compute()
+    for name in ("t", "u", "v", "q"):
+        np.testing.assert_allclose(
+            computed[name].values, eager_ds[name].values, rtol=1e-12, atol=1e-12
+        )
+    np.testing.assert_allclose(unpickled_t.compute(), eager_ds["t"].values, rtol=1e-12, atol=1e-12)
+
+
+def test_conservative_remap_1d_dask_half_pressures_dataarray_lazy() -> None:
+    dask_array = pytest.importorskip("dask.array")
+    ds_eager, _, _ = _make_hybrid_state(dtype=np.float64, n_time=2, n_lev=6, n_lat=4, n_lon=4)
+    p_src_1d_np = np.array([1_000.0, 15_000.0, 35_000.0, 55_000.0, 75_000.0, 90_000.0, 101_325.0])
+    p_tgt_1d_np = np.array([5_000.0, 40_000.0, 70_000.0, 100_000.0])
+
+    p_src_1d_dask = dask_array.from_array(p_src_1d_np, chunks=(4,))
+    p_tgt_1d_dask = dask_array.from_array(p_tgt_1d_np, chunks=(2,))
+    p_tgt_1d_da = xr.DataArray(
+        dask_array.from_array(p_tgt_1d_np / 100.0, chunks=(2,)),
+        dims=("half_level",),
+        attrs={"units": "hPa"},
+    )
+
+    eager_out = vertical_conservative_remap(
+        ds_eager["t"],
+        source_half_pressures=p_src_1d_np,
+        target_half_pressures=p_tgt_1d_np,
+    )
+
+    # 1. Eager DataArray with 1D raw Dask half-pressures must stay lazy
+    with _ComputeSpy() as spy:
+        lazy_from_eager_da = vertical_conservative_remap(
+            ds_eager["t"],
+            source_half_pressures=p_src_1d_dask,
+            target_half_pressures=p_tgt_1d_dask,
+        )
+        assert spy.tasks_executed == 0
+    assert lazy_from_eager_da.chunks is not None
+    unpickled = pickle.loads(pickle.dumps(lazy_from_eager_da.data))
+    np.testing.assert_allclose(
+        lazy_from_eager_da.compute().values, eager_out.values, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(unpickled.compute(), eager_out.values, rtol=1e-12, atol=1e-12)
+
+    # 2. Dask DataArray with 1D Dask DataArray half-pressures (with hPa -> Pa conversion)
+    t_lazy = ds_eager["t"].chunk({"time": 1, "hybrid": 3, "latitude": 2, "longitude": 2})
+    with _ComputeSpy() as spy:
+        lazy_da_1d = vertical_conservative_remap(
+            t_lazy,
+            source_half_pressures=p_src_1d_dask,
+            target_half_pressures=p_tgt_1d_da,
+        )
+        assert spy.tasks_executed == 0
+    assert lazy_da_1d.chunks is not None
+    np.testing.assert_allclose(
+        lazy_da_1d.compute().values, eager_out.values, rtol=1e-12, atol=1e-12
+    )
+

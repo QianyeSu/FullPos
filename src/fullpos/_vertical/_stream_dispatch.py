@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+import math
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -934,6 +935,19 @@ def validate_same_coords(a: xr.DataArray, b: xr.DataArray, *, label: str = "u an
                 raise ValueError(f"{label} coordinate {dim!r} must match")
 
 
+def _dim_sizes_equal(a: Any, b: Any) -> bool:
+    """Compare two dimension sizes, treating ``(nan, nan)`` from unknown Dask chunks as equal."""
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
+    return bool(a == b)
+
+
+def _shapes_equal(shape_a: tuple[Any, ...], shape_b: tuple[Any, ...]) -> bool:
+    return len(shape_a) == len(shape_b) and all(
+        _dim_sizes_equal(a, b) for a, b in zip(shape_a, shape_b)
+    )
+
+
 def validate_matching_field(
     field: Any,
     reference: xr.DataArray,
@@ -948,7 +962,7 @@ def validate_matching_field(
         raise TypeError(f"{name} must be an xarray.DataArray")
     if validate_hybrid:
         validate_hybrid_data_array(field, chunks=chunks, variable_name=name)
-    if field.dims != reference.dims or field.shape != reference.shape:
+    if field.dims != reference.dims or not _shapes_equal(field.shape, reference.shape):
         raise ValueError(f"{name} must match {ref_label} dimensions and shape")
     validate_same_coords(reference, field, label=f"{ref_label} and {name}")
 
@@ -1040,14 +1054,21 @@ def align_surface_pressure(
         if "time" not in ps.dims:
             raise ValueError("surface_pressure must include a time dimension when the input field has time")
         same_time = (
-            "time" in ps.coords
-            and "time" in ref.coords
-            and ps.sizes["time"] == ref.sizes["time"]
-            and (
-                ps.coords["time"].values is ref.coords["time"].values
-                or np.array_equal(ps.coords["time"].values, ref.coords["time"].values)
+            (
+                "time" not in ps.coords
+                and "time" not in ref.coords
+                and _dim_sizes_equal(ps.sizes["time"], ref.sizes["time"])
             )
-            and ("time" not in ps.indexes or ps.indexes["time"].is_unique)
+            or (
+                "time" in ps.coords
+                and "time" in ref.coords
+                and _dim_sizes_equal(ps.sizes["time"], ref.sizes["time"])
+                and (
+                    ps.coords["time"].values is ref.coords["time"].values
+                    or np.array_equal(ps.coords["time"].values, ref.coords["time"].values)
+                )
+                and ("time" not in ps.indexes or ps.indexes["time"].is_unique)
+            )
         )
         if not same_time:
             try:
@@ -1063,7 +1084,7 @@ def align_surface_pressure(
             f"expected {ref_horizontal_dims}, got {ps_dims}"
         )
     for dim in ps_dims:
-        if ps.sizes[dim] != ref.sizes[dim]:
+        if not _dim_sizes_equal(ps.sizes[dim], ref.sizes[dim]):
             raise ValueError(
                 f"surface_pressure dimension {dim!r} has size {ps.sizes[dim]}, expected {ref.sizes[dim]}"
             )

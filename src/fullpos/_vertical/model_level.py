@@ -5,13 +5,14 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..native import get_native_module
 from ._hybrid import _coefficients_from_source, _find_hybrid_dim, _resolve_core_tuvq_names
 from ._lazy_blocks import (
     TargetPressureSpec,
     has_lazy_input,
     map_lazy_apache_coupled,
+    map_lazy_fpps_terrain_ps,
     map_lazy_model_level_identity,
 )
 from ._stream_dispatch import (
@@ -394,7 +395,7 @@ def _resolve_optional_orography(
                     )
     else:
         xr_mod = import_xarray()
-        arr = np.asarray(orography, dtype=np.float64)
+        arr: Any = orography if is_dask_array(orography) else np.asarray(orography, dtype=np.float64)
         if arr.shape == tuple(reference.sizes[d] for d in target_dims):
             da = xr_mod.DataArray(arr, dims=target_dims)
         else:
@@ -453,16 +454,29 @@ def _compute_fpps_target_ps_da(
     ps_aligned = _align_surface_to_target(source_ps, t_sfc_dims, "surface_pressure")
     oro1_aligned = _align_surface_to_target(oro1, t_sfc_dims, "source_orography")
     oro2_aligned = _align_surface_to_target(oro2, t_sfc_dims, "target_orography")
-    ps_out = get_native_module().fpps_terrain_ps(
-        flatten_hybrid_columns(t_da, hybrid_dim),
-        request_ak,
-        request_bk,
-        flatten_surface_columns(ps_aligned),
-        flatten_surface_columns(oro1_aligned),
-        flatten_surface_columns(oro2_aligned),
-        q=None if q_aligned is None else flatten_hybrid_columns(q_aligned, hybrid_dim),
-        constants=constants,
-    ).reshape(ps_aligned.shape)
+    if has_lazy_input(t_da, q_aligned, ps_aligned, oro1_aligned, oro2_aligned):
+        ps_out: Any = map_lazy_fpps_terrain_ps(
+            t_da,
+            v_axis=t_da.dims.index(hybrid_dim),
+            q=q_aligned,
+            surface_pressure=ps_aligned,
+            source_orography=oro1_aligned,
+            target_orography=oro2_aligned,
+            ak=request_ak,
+            bk=request_bk,
+            constants=constants,
+        )
+    else:
+        ps_out = get_native_module().fpps_terrain_ps(
+            flatten_hybrid_columns(t_da, hybrid_dim),
+            request_ak,
+            request_bk,
+            flatten_surface_columns(ps_aligned),
+            flatten_surface_columns(oro1_aligned),
+            flatten_surface_columns(oro2_aligned),
+            q=None if q_aligned is None else flatten_hybrid_columns(q_aligned, hybrid_dim),
+            constants=constants,
+        ).reshape(ps_aligned.shape)
     return xr_mod.DataArray(ps_out, dims=ps_aligned.dims, coords=ps_aligned.coords, name="sp")
 
 
