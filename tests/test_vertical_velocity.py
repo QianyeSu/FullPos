@@ -334,3 +334,204 @@ def test_vertical_velocity_xarray_accessor_and_legacy_diagnose_intact() -> None:
         output="w",
     )
     assert out_legacy.shape == (6, 4)
+
+
+def test_streaming_vertical_velocity_promotes_f32_accumulator_on_f64_and_mixed_chunks() -> None:
+    if not _HAS_NATIVE:
+        pytest.skip("native extension unavailable")
+
+    nlev = 6
+    ak, bk = _sample_hybrid_grid(nlev)
+    g_ll = regular_latlon_grid(resolution=30.0)
+    ll_lats_deg, ll_lons_deg = _regular_latlon_axes_ro(g_ll)
+    nlat, nlon = g_ll.nlat, g_ll.nlon
+    ncol = nlat * nlon
+    lat_r = np.deg2rad(ll_lats_deg)[:, None]
+    lon_r = np.deg2rad(ll_lons_deg)[None, :]
+    ps_ll = (100_000.0 + 1_500.0 * np.cos(lat_r) * np.sin(lon_r)).astype(np.float64)
+
+    # 1. Divergence chunks: all-f64 and mixed f32/f64 on float32 accumulator
+    div64 = (
+        1.000000123456789e-5
+        + np.arange(nlev * nlat * nlon, dtype=np.float64).reshape(nlev, nlat, nlon) * 1.23456789e-13
+    )
+    div32 = div64.astype(np.float32)
+    ref_div64 = vertical_velocity(
+        div=div64, hybrid_coefficients=(ak, bk), surface_pressure=ps_ll, axis=0
+    )
+
+    acc_div = StreamingVerticalVelocityAccumulator(
+        div64.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_ll,
+        dtype=np.float32,
+    )
+    div_parts = [
+        acc_div.update(div64[k : k + 2], k_start=k, k_stop=k + 2) for k in range(0, nlev, 2)
+    ]
+    assert all(p.dtype == np.float64 for p in div_parts)
+    np.testing.assert_allclose(np.concatenate(div_parts, axis=0), ref_div64, rtol=1e-13, atol=1e-13)
+
+    # 2. Fused (u, v) hybrid path: mixed f32 chunk 0 -> f64 chunks 1..2 refreshes _lnps_grad_cached
+    u64 = np.broadcast_to(
+        (10.000000123456789 + np.cos(lat_r) * np.cos(lon_r))[None, :, :], (nlev, nlat, nlon)
+    ).copy()
+    v64 = np.broadcast_to(
+        (-3.000000123456789 + 0.5 * np.sin(lat_r) * np.cos(lon_r))[None, :, :], (nlev, nlat, nlon)
+    ).copy()
+    u32 = u64.astype(np.float32)
+    v32 = v64.astype(np.float32)
+
+    u_mixed = np.concatenate([u32[:2].astype(np.float64), u64[2:]], axis=0)
+    v_mixed = np.concatenate([v32[:2].astype(np.float64), v64[2:]], axis=0)
+    ref_uv64 = vertical_velocity(
+        u=u64, v=v64, grid=g_ll, hybrid_coefficients=(ak, bk), surface_pressure=ps_ll, axis=0
+    )
+    ref_uv_mixed = vertical_velocity(
+        u=u_mixed,
+        v=v_mixed,
+        grid=g_ll,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_ll,
+        axis=0,
+    )
+
+    acc_uv = StreamingVerticalVelocityAccumulator(
+        u64.shape,
+        axis=0,
+        grid=g_ll,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_ll,
+        dtype=np.float32,
+    )
+    p0 = acc_uv.update(u_chunk=u32[:2], v_chunk=v32[:2], k_start=0, k_stop=2)
+    p1 = acc_uv.update(u_chunk=u64[2:4], v_chunk=v64[2:4], k_start=2, k_stop=4)
+    p2 = acc_uv.update(u_chunk=u64[4:], v_chunk=v64[4:], k_start=4, k_stop=6)
+    assert p0.dtype == np.float32
+    assert p1.dtype == np.float64
+    assert p2.dtype == np.float64
+    # Chunk 0 accumulated with f32 divergence/grad_lnps, so cumulative totals carry chunk-0 f32 rounding.
+    np.testing.assert_allclose(p1, ref_uv_mixed[2:4], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(p2, ref_uv_mixed[4:], rtol=1e-6, atol=1e-6)
+
+    # Reset and reuse with all-f64 chunks matches monolithic f64 reference to 1e-13
+    # (which also verifies _lnps_grad_cached was refreshed from f32 to f64 on promotion).
+    acc_uv.reset()
+    uv_reused = [
+        acc_uv.update(u_chunk=u64[k : k + 2], v_chunk=v64[k : k + 2], k_start=k, k_stop=k + 2)
+        for k in range(0, nlev, 2)
+    ]
+    assert all(p.dtype == np.float64 for p in uv_reused)
+    np.testing.assert_allclose(np.concatenate(uv_reused, axis=0), ref_uv64, rtol=1e-13, atol=1e-13)
+
+    # 3. Optional temperature_chunk as float64 with float32 div_chunk promotes to float64
+    t64 = np.full((nlev, nlat, nlon), 255.000000123456, dtype=np.float64)
+    ref_w = vertical_velocity(
+        div=div32.astype(np.float64),
+        temperature=t64,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_ll,
+        output="w",
+        axis=0,
+    )
+    acc_w = StreamingVerticalVelocityAccumulator(
+        div64.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_ll,
+        output="w",
+        dtype=np.float32,
+    )
+    w_parts = [
+        acc_w.update(div32[k : k + 2], temperature_chunk=t64[k : k + 2], k_start=k, k_stop=k + 2)
+        for k in range(0, nlev, 2)
+    ]
+    assert all(p.dtype == np.float64 for p in w_parts)
+    np.testing.assert_allclose(np.concatenate(w_parts, axis=0), ref_w, rtol=1e-12, atol=1e-12)
+
+    # 4. Direct PyO3 native accumulator promotes when optional temperature_chunk is float64
+    from fullpos._fullpos_rs import StreamingVerticalVelocityAccumulator as NativeVVel
+
+    native_w = NativeVVel(
+        1,
+        nlev,
+        ncol,
+        ak=ak,
+        bk=bk,
+        ps=ps_ll.reshape(-1),
+        output="w",
+        dtype="float32",
+        is_3d=True,
+    )
+    nw0 = np.asarray(
+        native_w.update(
+            div32[:3].reshape(1, 3, ncol),
+            temperature_chunk=t64[:3].astype(np.float32).reshape(1, 3, ncol),
+            k_start=0,
+            k_stop=3,
+        )
+    )
+    nw1 = np.asarray(
+        native_w.update(
+            div32[3:].reshape(1, 3, ncol),
+            temperature_chunk=t64[3:].reshape(1, 3, ncol),
+            k_start=3,
+            k_stop=6,
+        )
+    )
+    assert nw0.dtype == np.float32
+    assert nw1.dtype == np.float64
+    np.testing.assert_allclose(nw1.reshape(3, nlat, nlon), ref_w[3:], rtol=1e-12, atol=1e-12)
+
+
+def test_streaming_vertical_velocity_rejected_f64_chunk_preserves_f32_dtype() -> None:
+    ak, bk = _sample_hybrid_grid(6)
+    nlev, nlat, nlon = 6, 2, 3
+    rng = np.random.default_rng(73)
+    ps = np.full((nlat, nlon), 100_500.0, dtype=np.float32)
+    div32 = rng.normal(0.0, 1.0e-5, size=(nlev, nlat, nlon)).astype(np.float32)
+
+    acc_ref = StreamingVerticalVelocityAccumulator(
+        div32.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        output="omega",
+        dtype=np.float32,
+    )
+    ref0 = acc_ref.update(div32[:3], k_start=0, k_stop=3)
+    ref1 = acc_ref.update(div32[3:], k_start=3, k_stop=6)
+
+    acc = StreamingVerticalVelocityAccumulator(
+        div32.shape,
+        axis=0,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        output="omega",
+        dtype=np.float32,
+    )
+    c0 = acc.update(div32[:3], k_start=0, k_stop=3)
+    assert c0.dtype == np.float32
+    bytes_before = acc.estimate_memory_bytes(1)["per_level_input_bytes"]
+
+    # Invalid f64 div_chunk (wrong non-vertical dims) must not promote _dtype.
+    bad_div64 = np.zeros((3, nlat + 1, nlon), dtype=np.float64)
+    with pytest.raises(ValueError, match="non-vertical dims"):
+        acc.update(bad_div64, k_start=3, k_stop=6)
+    assert acc._dtype == np.dtype(np.float32)
+    assert acc.estimate_memory_bytes(1)["per_level_input_bytes"] == bytes_before
+
+    # Invalid f64 auxiliary chunk (wrong vertical chunk length) must also leave _dtype at float32.
+    bad_ug64 = np.zeros((2, nlat, nlon), dtype=np.float64)
+    with pytest.raises(ValueError, match="vertical chunk size"):
+        acc.update(div32[3:], u_grad_lnps_chunk=bad_ug64, k_start=3, k_stop=6)
+    assert acc._dtype == np.dtype(np.float32)
+    assert acc.estimate_memory_bytes(1)["per_level_input_bytes"] == bytes_before
+
+    # Subsequent valid f32 chunk still computes and emits float32 matching pure-f32 reference.
+    c1 = acc.update(div32[3:], k_start=3, k_stop=6)
+    assert acc._dtype == np.dtype(np.float32)
+    assert c1.dtype == np.float32
+    np.testing.assert_allclose(c0, ref0, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(c1, ref1, rtol=0.0, atol=0.0)

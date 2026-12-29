@@ -811,9 +811,15 @@ impl PyStreamingColumnCumsumAccumulator {
         k_start: Option<usize>,
         k_stop: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let is_f32 = self.is_f32;
-        dispatch_f32_f64!(is_f32, |T| self
-            .update_typed::<T>(py, chunk, k_start, k_stop))
+        let promote = self.is_f32 && !is_f32_values(py, chunk);
+        let is_f32 = self.is_f32 && !promote;
+        let out = dispatch_f32_f64!(is_f32, |T| self
+            .update_typed::<T>(py, chunk, k_start, k_stop))?;
+        if promote {
+            self.is_f32 = false;
+            self.inner.set_input_is_f32(false);
+        }
+        Ok(out)
     }
 }
 
@@ -1262,8 +1268,19 @@ impl PyStreamingVerticalVelocityAccumulator {
         k_start: Option<usize>,
         k_stop: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let is_f32 = self.is_f32;
-        dispatch_f32_f64!(is_f32, |T| self.update_typed::<T>(
+        let opt_is_f32 = |opt: Option<&Bound<'py, PyAny>>| {
+            opt.filter(|v| !v.is_none())
+                .is_none_or(|c| is_f32_values(py, c))
+        };
+        let all_f32 = is_f32_values(py, div_chunk)
+            && opt_is_f32(u_grad_lnps_chunk)
+            && opt_is_f32(fused_args[0])
+            && opt_is_f32(fused_args[1])
+            && opt_is_f32(temperature_chunk)
+            && opt_is_f32(specific_humidity_chunk);
+        let promote = self.is_f32 && !all_f32;
+        let is_f32 = self.is_f32 && !promote;
+        let out = dispatch_f32_f64!(is_f32, |T| self.update_typed::<T>(
             py,
             div_chunk,
             u_grad_lnps_chunk,
@@ -1272,7 +1289,12 @@ impl PyStreamingVerticalVelocityAccumulator {
             specific_humidity_chunk,
             k_start,
             k_stop,
-        ))
+        ))?;
+        if promote {
+            self.is_f32 = false;
+            self.inner.set_input_is_f32(false);
+        }
+        Ok(out)
     }
 }
 

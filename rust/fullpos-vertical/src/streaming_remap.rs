@@ -1747,6 +1747,13 @@ impl InterpOutBuf {
         }
     }
 
+    fn promote_to_f64(&mut self) {
+        if let Self::F32(v) = self {
+            let promoted: Vec<f64> = v.iter().map(|&x| x as f64).collect();
+            *self = Self::F64(promoted);
+        }
+    }
+
     fn chunks_exact_mut(&mut self, chunk_size: usize) -> InterpOutChunksExactMut<'_> {
         match self {
             Self::F64(v) => InterpOutChunksExactMut::F64(v.chunks_exact_mut(chunk_size)),
@@ -2084,6 +2091,11 @@ impl StreamingVerticalInterpAccumulator {
             }
         }
         let thermo = self.constants.into_effective_custom()?;
+        if std::mem::size_of::<T>() > 4 {
+            self.out0.promote_to_f64();
+            self.out1.promote_to_f64();
+            self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<T>());
+        }
         self.update_chunk_impl(
             k_start,
             k_stop,
