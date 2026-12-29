@@ -667,10 +667,9 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
         })
         .collect();
 
-    let run_tile = |mut tile: VdfexcuTile<'_, T>| {
+    let run_tile = |sc: &mut ExcuColScratch, mut tile: VdfexcuTile<'_, T>| {
         let start = tile.km.col_start();
         let width = tile.km.width();
-        let mut sc = ExcuColScratch::new(nlev);
         for lj in 0..width {
             let j = start + lj;
             let pbl_type_j = pbl_type[j];
@@ -963,9 +962,14 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
         }
     };
     if par {
-        tiles.into_par_iter().for_each(run_tile);
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+        tiles.into_par_iter().for_each_init(
+            || scratch_pool.checkout(|| ExcuColScratch::new(nlev)),
+            |sc, tile| run_tile(sc, tile),
+        );
     } else {
-        tiles.into_iter().for_each(run_tile);
+        let mut sc = ExcuColScratch::new(nlev);
+        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
     Ok(out)
