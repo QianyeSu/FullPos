@@ -9,7 +9,7 @@ regridding, sparse CSR weight export/import (``.fpw``, ESMF, SCRIP), and lazy
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import copy
 import math
 import os
@@ -674,8 +674,14 @@ class Regridder:
         cached = self._get_geom_cache().get_target_coords(self.target_grid)
         out: dict[str, Any] = {}
         for key, val in cached.items():
-            if isinstance(val, tuple) and len(val) == 2 and isinstance(val[1], np.ndarray):
-                out[key] = (val[0], val[1].copy())
+            if isinstance(val, tuple):
+                if len(val) == 3 and isinstance(val[1], np.ndarray):
+                    attrs = dict(val[2]) if isinstance(val[2], Mapping) else val[2]
+                    out[key] = (val[0], val[1].copy(), attrs)
+                elif len(val) == 2 and isinstance(val[1], np.ndarray):
+                    out[key] = (val[0], val[1].copy())
+                else:
+                    out[key] = val
             elif isinstance(val, np.ndarray):
                 out[key] = val.copy()
             else:
