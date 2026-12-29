@@ -43,6 +43,10 @@ dask = [
 scipy = [
     "scipy",
 ]
+units = [
+    "pint",
+    "pint-xarray",
+]
 all = [
     "netCDF4",
     "h5netcdf",
@@ -50,6 +54,8 @@ all = [
     "zarr>=3",
     "dask[array]",
     "scipy",
+    "pint",
+    "pint-xarray",
 ]
 dev = [
     "pytest",
