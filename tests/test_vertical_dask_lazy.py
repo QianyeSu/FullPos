@@ -592,27 +592,81 @@ def test_regridder_chained_with_vertical_interpolate_stays_lazy() -> None:
 
 def test_eager_vertical_interpolation_keeps_dask_unimported() -> None:
     code = """
+import builtins
 import sys
 import numpy as np
-import xarray as xr
 from fullpos import vertical_interpolate, vertical_conservative_remap
 
 ak = np.array([0.0, 10000.0, 20000.0, 0.0], dtype=np.float64)
 bk = np.array([0.0, 0.2, 0.6, 1.0], dtype=np.float64)
-t = xr.DataArray(
-    np.array([[[220.0, 221.0], [250.0, 251.0], [285.0, 286.0]]], dtype=np.float64),
-    dims=("time", "hybrid", "values"),
-    name="t",
-)
-sp = xr.DataArray(np.array([[101000.0, 100500.0]], dtype=np.float64), dims=("time", "values"), name="sp")
+t_np = np.array([[[220.0, 221.0], [250.0, 251.0], [285.0, 286.0]]], dtype=np.float64)
+sp_np = np.array([[101000.0, 100500.0]], dtype=np.float64)
 
-out_p = vertical_interpolate(t, target="pressure", levels=[50000.0, 85000.0], hybrid_coefficients=(ak, bk), surface_pressure=sp)
-out_c = vertical_conservative_remap(t.values, hybrid_coefficients=(ak, bk), surface_pressure=sp.values, target_levels=[40000.0, 80000.0], axis=1)
+# 1. Pure NumPy eager path must never import dask or xarray.
+out_c_np = vertical_conservative_remap(
+    t_np,
+    hybrid_coefficients=(ak, bk),
+    surface_pressure=sp_np,
+    target_levels=[40000.0, 80000.0],
+    axis=1,
+)
+assert out_c_np.shape == (1, 2, 2)
+assert np.all(np.isfinite(out_c_np))
+dask_mods = [k for k in sys.modules if k.startswith("dask")]
+assert "dask" not in sys.modules, f"dask was unexpectedly imported on NumPy path: {dask_mods}"
+assert "xarray" not in sys.modules, "xarray was unexpectedly imported on NumPy path"
+
+# 2. Eager xarray path: fullpos itself must never import dask.
+# Note: xarray <= 2025.6 (latest for Python 3.10) probes `from dask.base import
+# is_dask_collection` inside DataArray(..., coords=...) when dask is installed,
+# whereas newer xarray checks `"dask" in sys.modules` first.
+import xarray as xr
+
+_baseline = xr.DataArray(np.zeros((1, 2)), dims=("a", "b"), coords={"a": np.array([0.0])})
+del _baseline
+xarray_probes_dask = "dask" in sys.modules
+
+fullpos_dask_imports: list[tuple[str, str]] = []
+_orig_import = builtins.__import__
+
+
+def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if name == "dask" or name.startswith("dask."):
+        caller = (globals or {}).get("__name__", "")
+        if caller.startswith("fullpos"):
+            fullpos_dask_imports.append((caller, name))
+    return _orig_import(name, globals, locals, fromlist, level)
+
+
+builtins.__import__ = _guarded_import
+try:
+    t = xr.DataArray(t_np, dims=("time", "hybrid", "values"), name="t")
+    sp = xr.DataArray(sp_np, dims=("time", "values"), name="sp")
+
+    out_p = vertical_interpolate(
+        t,
+        target="pressure",
+        levels=[50000.0, 85000.0],
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp,
+    )
+    out_c = vertical_conservative_remap(
+        t,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp,
+        target_levels=[40000.0, 80000.0],
+    )
+finally:
+    builtins.__import__ = _orig_import
+
 assert out_p.shape == (1, 2, 2)
 assert out_c.shape == (1, 2, 2)
 assert np.all(np.isfinite(out_p.values))
-assert np.all(np.isfinite(out_c))
-assert "dask" not in sys.modules, f"dask was unexpectedly imported: {[k for k in sys.modules if k.startswith('dask')]}"
+assert np.all(np.isfinite(out_c.values))
+assert not fullpos_dask_imports, f"fullpos unexpectedly imported dask on eager path: {fullpos_dask_imports}"
+if not xarray_probes_dask:
+    dask_mods = [k for k in sys.modules if k.startswith("dask")]
+    assert "dask" not in sys.modules, f"dask was unexpectedly imported: {dask_mods}"
 """
     proc = subprocess.run(
         [sys.executable, "-B", "-c", code],
