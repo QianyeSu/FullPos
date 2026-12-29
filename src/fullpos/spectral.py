@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 import math
 import os
+import threading
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -56,15 +57,30 @@ from ._spectral_common import (
     _validate_grid_batch,
 )
 from ._xarray_compat import is_dask_array
-from .errors import FullposBackendError
+from .errors import (
+    FullposBackendError,
+    FullposNotImplementedError,
+    FullposNumericalError,
+    FullposTypeError,
+    FullposValueError,
+)
 from .grids import GaussianGrid
 from .native import add_native_runtime_dir, native_runtime_info
 
 
-_NATIVE_FAILURE = None
+_NATIVE_STATUS_LOCK = threading.Lock()
+_NATIVE_FAILURE: Exception | None = None
 _NATIVE_LAST_OK = False
 _NATIVE_BACKEND = None
 _HELMHOLTZ_BACKEND = None
+_PASSTHROUGH_CALLER_ERRORS = (
+    ValueError,
+    TypeError,
+    FullposValueError,
+    FullposTypeError,
+    FullposNumericalError,
+    FullposNotImplementedError,
+)
 
 
 def _slab_ranges(nlev: int, chunk_size: int, *, bottom_up: bool = False) -> list[tuple[int, int]]:
@@ -505,12 +521,18 @@ def _call_ectrans_tracked(fn: Callable[..., Any], *args: Any, err_msg: str) -> A
     global _NATIVE_FAILURE, _NATIVE_LAST_OK
     try:
         res = fn(*args)
+    except _PASSTHROUGH_CALLER_ERRORS:
+        raise
     except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
-        raise FullposBackendError(err_msg) from exc
-    _NATIVE_FAILURE = None
-    _NATIVE_LAST_OK = True
+        with _NATIVE_STATUS_LOCK:
+            _NATIVE_FAILURE = exc
+            _NATIVE_LAST_OK = False
+        if isinstance(exc, FullposBackendError):
+            raise
+        raise FullposBackendError(f"{err_msg}: {exc}") from exc
+    with _NATIVE_STATUS_LOCK:
+        _NATIVE_FAILURE = None
+        _NATIVE_LAST_OK = True
     return res
 
 
@@ -1499,6 +1521,9 @@ def native_backend_status() -> dict:
         import_error = f"{type(exc).__name__}: {exc}"
 
     standalone = bool(rust_info.get("standalone", False))
+    with _NATIVE_STATUS_LOCK:
+        last_native_ok = _NATIVE_LAST_OK
+        last_native_failure = _NATIVE_FAILURE
     status = {
         "backend": "native",
         "native_available": importable,
@@ -1510,10 +1535,10 @@ def native_backend_status() -> dict:
         "native_dll_dir_exists": runtime["native_runtime_dir_exists"],
         "required_native_dlls": runtime["required_native_libraries"],
         "required_native_dlls_present": runtime["required_native_libraries_present"],
-        "last_native_ok": _NATIVE_LAST_OK,
+        "last_native_ok": last_native_ok,
         "last_native_failure": None
-        if _NATIVE_FAILURE is None
-        else f"{type(_NATIVE_FAILURE).__name__}: {_NATIVE_FAILURE}",
+        if last_native_failure is None
+        else f"{type(last_native_failure).__name__}: {last_native_failure}",
         "import_error": import_error,
     }
     if rust_info:
@@ -1532,8 +1557,9 @@ def _import_native_backend():
     try:
         from . import _ectrans
     except Exception as exc:
-        _NATIVE_FAILURE = exc
-        _NATIVE_LAST_OK = False
+        with _NATIVE_STATUS_LOCK:
+            _NATIVE_FAILURE = exc
+            _NATIVE_LAST_OK = False
         raise FullposBackendError(
             "native FULLPOS/ECTRANS backend is required but could not be imported"
         ) from exc

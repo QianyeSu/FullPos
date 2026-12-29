@@ -33,6 +33,7 @@ from .._resource_budget import (
     get_active_resource_budget,
     resolve_slab_chunk_size,
 )
+from ..errors import FullposNotImplementedError
 from ..grids import (
     CubedSphereGrid,
     CurvilinearGrid,
@@ -823,7 +824,7 @@ def write_fpw(
     atomically replaces ``path`` via ``os.replace``.
     """
     if sys.byteorder != "little":
-        raise NotImplementedError(".fpw weight persistence requires a little-endian host")
+        raise FullposNotImplementedError(".fpw weight persistence requires a little-endian host")
     flags_int = int(flags)
     if flags_int not in (FPW_FLAG_CSR, FPW_FLAG_STENCIL_QUAD12_MONOTONIC):
         raise ValueError(f"unsupported .fpw flags: {flags_int}")
@@ -978,7 +979,7 @@ def read_fpw(
     grid coordinate budget independently.
     """
     if sys.byteorder != "little":
-        raise NotImplementedError(".fpw weight loading requires a little-endian host")
+        raise FullposNotImplementedError(".fpw weight loading requires a little-endian host")
     validated_max_meta = (
         _validate_non_negative_int(max_metadata_bytes, name="max_metadata_bytes")
         if max_metadata_bytes is not None

@@ -26,6 +26,7 @@ from .._xarray_compat import (
     is_dataset,
     is_xarray,
 )
+from ..errors import FullposNotImplementedError
 from ..grids import (
     CubedSphereGrid,
     CurvilinearGrid,
@@ -374,7 +375,7 @@ def horizontal_interpolate(
                 if active
             ]
             if ignored:
-                raise NotImplementedError(
+                raise FullposNotImplementedError(
                     f"horizontal_interpolate() does not support {', '.join(ignored)} "
                     "for HEALPix sources; use regrid(..., method='masked') with "
                     "source_mask/target_mask/missing_value instead"

@@ -35,7 +35,13 @@ from .._spectral_common import (
     _validate_grid_batch,
 )
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
-from ..errors import FullposBackendError
+from ..errors import (
+    FullposBackendError,
+    FullposNotImplementedError,
+    FullposNumericalError,
+    FullposTypeError,
+    FullposValueError,
+)
 from ..grids import GaussianGrid
 from ..interpolation._grid_utils import (
     _extract_da_horiz_dims,
@@ -328,9 +334,19 @@ def _fused_diagonal_chunks(
         chunk_w = weights_c[start:stop] if (weights_c is not None and per_field_weights) else weights_c
         try:
             return backend.spectral_filter_fused(chunk_in, pl, int(ntrunc), chunk_w)
+        except (
+            ValueError,
+            TypeError,
+            FullposValueError,
+            FullposTypeError,
+            FullposNumericalError,
+            FullposNotImplementedError,
+            FullposBackendError,
+        ):
+            raise
         except Exception as exc:
             raise FullposBackendError(
-                "native FULLPOS/ECTRANS backend failed during fused spectral filtering"
+                f"native FULLPOS/ECTRANS backend failed during fused spectral filtering: {exc}"
             ) from exc
 
     return _run_fused_grid_slabs(

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -24,10 +27,21 @@ from fullpos import (
     FullposValueError,
     Regridder,
     ThermodynamicConstants,
+    horizontal_interpolate,
     regular_latlon_grid,
+    spectral_filter_fused,
 )
+from fullpos import spectral as spectral_mod
 from fullpos.errors import format_error_message
-from fullpos.grids import from_grid_spec, infer_grid_from_attrs, parse_grid
+from fullpos.filters import spectral as filter_spectral_mod
+from fullpos.grids import (
+    classic_reduced_grid_from_pl,
+    from_grid_spec,
+    healpix_grid,
+    infer_grid_from_attrs,
+    parse_grid,
+)
+from fullpos.interpolation import _weights as weights_mod
 
 ALL_ERROR_NAMES = (
     "FullposError",
@@ -126,7 +140,7 @@ def test_pyo3_error_mapping_and_builtin_catch() -> None:
         )
     assert isinstance(dim_exc.value, (FullposValueError, FullposError, ValueError))
 
-    # InvalidArgument -> FullposArgumentError (and ValueError)
+    # InvalidArgument -> FullposArgumentError (and FullposValueError, ValueError)
     with pytest.raises(FullposArgumentError, match="num_threads") as arg_exc:
         _fullpos_rs.set_scoped_threads(0)
     assert isinstance(arg_exc.value, (FullposValueError, FullposError, ValueError))
@@ -262,11 +276,23 @@ def test_error_imports_preserve_lazy_startup() -> None:
     code = (
         "import sys\n"
         "import fullpos\n"
-        "from fullpos import FullposError, FullposGridError, FullposDimensionError\n"
-        "from fullpos.api import FullposArgumentError, FullposTypeError\n"
+        "from fullpos import (\n"
+        "    FullposArgumentError,\n"
+        "    FullposBackendError,\n"
+        "    FullposDimensionError,\n"
+        "    FullposError,\n"
+        "    FullposGridError,\n"
+        "    FullposNotImplementedError,\n"
+        "    FullposNumericalError,\n"
+        "    FullposTypeError,\n"
+        "    FullposValueError,\n"
+        ")\n"
+        "from fullpos.api import FullposArgumentError as ApiArgError, FullposTypeError as ApiTypeError\n"
         "import fullpos.errors\n"
         "for heavy in ('numpy', 'xarray', 'pandas', 'dask', 'fullpos._fullpos_rs'):\n"
         "    assert heavy not in sys.modules, f'{heavy} leaked on error import'\n"
+        "assert ApiArgError is FullposArgumentError\n"
+        "assert ApiTypeError is FullposTypeError\n"
         "assert issubclass(FullposGridError, (FullposError, ValueError))\n"
         "assert issubclass(FullposArgumentError, (FullposError, ValueError))\n"
         "assert issubclass(FullposTypeError, (FullposError, TypeError))\n"
@@ -279,3 +305,220 @@ def test_error_imports_preserve_lazy_startup() -> None:
         check=True,
     )
     assert "LAZY_OK" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    "caller_exc",
+    [
+        ValueError("bad value"),
+        TypeError("bad type"),
+        FullposValueError("bad fullpos value"),
+        FullposArgumentError("bad fullpos arg"),
+        FullposGridError("bad grid"),
+        FullposDimensionError("bad dims"),
+        FullposTypeError("bad fullpos type"),
+        FullposNumericalError("non-finite input"),
+        FullposNotImplementedError("not implemented yet"),
+    ],
+)
+def test_call_ectrans_tracked_passes_through_caller_errors(caller_exc: Exception) -> None:
+    spectral_mod._call_ectrans_tracked(lambda: None, err_msg="init")
+
+    def _fail() -> None:
+        raise caller_exc
+
+    with pytest.raises(type(caller_exc)) as exc_info:
+        spectral_mod._call_ectrans_tracked(_fail, err_msg="backend failed")
+    assert exc_info.value is caller_exc
+    with spectral_mod._NATIVE_STATUS_LOCK:
+        assert spectral_mod._NATIVE_LAST_OK is True
+        assert spectral_mod._NATIVE_FAILURE is None
+
+
+def test_call_ectrans_tracked_wraps_backend_failures_with_root_cause() -> None:
+    root = RuntimeError("internal FFT failure")
+
+    def _fail() -> None:
+        raise root
+
+    with pytest.raises(FullposBackendError) as exc_info:
+        spectral_mod._call_ectrans_tracked(_fail, err_msg="backend failed")
+    assert isinstance(exc_info.value, FullposError)
+    assert isinstance(exc_info.value, RuntimeError)
+    assert "backend failed: internal FFT failure" in str(exc_info.value)
+    assert exc_info.value.__cause__ is root
+
+    direct = FullposBackendError("direct backend fault")
+
+    def _fail_direct() -> None:
+        raise direct
+
+    with pytest.raises(FullposBackendError) as direct_info:
+        spectral_mod._call_ectrans_tracked(_fail_direct, err_msg="backend failed")
+    assert direct_info.value is direct
+    with spectral_mod._NATIVE_STATUS_LOCK:
+        assert spectral_mod._NATIVE_LAST_OK is False
+        assert spectral_mod._NATIVE_FAILURE is direct
+
+    spectral_mod._call_ectrans_tracked(lambda: None, err_msg="reset")
+
+
+def test_call_ectrans_tracked_concurrent_status_updates_no_torn_state() -> None:
+    errors: list[str] = []
+    stop_event = threading.Event()
+    barrier = threading.Barrier(5)
+
+    def _ok_worker() -> None:
+        barrier.wait()
+        for _ in range(200):
+            spectral_mod._call_ectrans_tracked(lambda: 42, err_msg="ok")
+
+    def _fail_worker() -> None:
+        barrier.wait()
+        for i in range(200):
+            try:
+                spectral_mod._call_ectrans_tracked(
+                    lambda idx=i: (_ for _ in ()).throw(RuntimeError(f"err-{idx}")),
+                    err_msg="boom",
+                )
+            except FullposBackendError:
+                pass
+
+    def _reader() -> None:
+        barrier.wait()
+        while not stop_event.is_set():
+            with spectral_mod._NATIVE_STATUS_LOCK:
+                ok = spectral_mod._NATIVE_LAST_OK
+                failure = spectral_mod._NATIVE_FAILURE
+            if ok and failure is not None:
+                errors.append(f"torn state: ok=True with failure={failure!r}")
+
+    threads = [
+        threading.Thread(target=_ok_worker),
+        threading.Thread(target=_ok_worker),
+        threading.Thread(target=_fail_worker),
+        threading.Thread(target=_fail_worker),
+    ]
+    reader = threading.Thread(target=_reader)
+    for t in threads:
+        t.start()
+    reader.start()
+    for t in threads:
+        t.join()
+    stop_event.set()
+    reader.join()
+
+    # Reset cleanly to a known good state so subsequent tests see healthy status.
+    spectral_mod._call_ectrans_tracked(lambda: None, err_msg="reset")
+    assert not errors, "; ".join(errors)
+
+
+def test_fused_spectral_filter_propagates_caller_errors_and_wraps_backend_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grid = parse_grid("F8")
+    data = np.zeros((grid.nlat, grid.work_nlon), dtype=np.float64)
+
+    # 1. Native invalid grid raises FullposGridError directly on spectral_filter_fused
+    bad_grid = classic_reduced_grid_from_pl(2, [20, 6, 6, 20])
+    with pytest.raises(FullposGridError, match="non-decreasing"):
+        spectral_filter_fused(np.zeros(bad_grid.size, dtype=np.float64), grid=bad_grid, ntrunc=3)
+
+    # 2. Caller TypeError / NumericalError / direct BackendError pass through unwrapped
+    def _raise_type_error(*_args: object, **_kwargs: object) -> object:
+        raise FullposTypeError("unsupported dtype")
+
+    monkeypatch.setattr(
+        filter_spectral_mod,
+        "_import_native_filter_backend",
+        lambda: SimpleNamespace(spectral_filter_fused=_raise_type_error),
+    )
+    with pytest.raises(FullposTypeError, match="unsupported dtype"):
+        spectral_filter_fused(data, grid=grid, ntrunc=7)
+
+    num_err = FullposNumericalError("non-finite input")
+
+    def _raise_numerical(*_args: object, **_kwargs: object) -> object:
+        raise num_err
+
+    monkeypatch.setattr(
+        filter_spectral_mod,
+        "_import_native_filter_backend",
+        lambda: SimpleNamespace(spectral_filter_fused=_raise_numerical),
+    )
+    with pytest.raises(FullposNumericalError, match="non-finite input") as num_info:
+        spectral_filter_fused(data, grid=grid, ntrunc=7)
+    assert num_info.value is num_err
+
+    direct_backend_err = FullposBackendError("direct fused fault")
+
+    def _raise_direct_backend(*_args: object, **_kwargs: object) -> object:
+        raise direct_backend_err
+
+    monkeypatch.setattr(
+        filter_spectral_mod,
+        "_import_native_filter_backend",
+        lambda: SimpleNamespace(spectral_filter_fused=_raise_direct_backend),
+    )
+    with pytest.raises(FullposBackendError, match="direct fused fault") as direct_info:
+        spectral_filter_fused(data, grid=grid, ntrunc=7)
+    assert direct_info.value is direct_backend_err
+
+    # 3. Genuine backend RuntimeError wraps into FullposBackendError with root cause in message
+    root = RuntimeError("fused kernel fault")
+
+    def _raise_runtime(*_args: object, **_kwargs: object) -> object:
+        raise root
+
+    monkeypatch.setattr(
+        filter_spectral_mod,
+        "_import_native_filter_backend",
+        lambda: SimpleNamespace(spectral_filter_fused=_raise_runtime),
+    )
+    with pytest.raises(FullposBackendError, match="fused kernel fault") as exc_info:
+        spectral_filter_fused(data, grid=grid, ntrunc=7)
+    assert exc_info.value.__cause__ is root
+
+
+def test_interpolation_not_implemented_raises_fullpos_subclass(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    hp = healpix_grid(4)
+    vals = np.ones(hp.size, dtype=np.float64)
+    mask = np.ones(hp.size, dtype=bool)
+    with pytest.raises(FullposNotImplementedError) as exc_hp:
+        horizontal_interpolate(
+            vals,
+            source_grid=hp,
+            target_grid="F4",
+            source_mask=mask,
+        )
+    assert isinstance(exc_hp.value, FullposError)
+    assert isinstance(exc_hp.value, NotImplementedError)
+
+    monkeypatch.setattr(weights_mod.sys, "byteorder", "big")
+    with pytest.raises(FullposNotImplementedError) as exc_save:
+        weights_mod.write_fpw(
+            tmp_path / "dummy.fpw",
+            source_grid=parse_grid("F4"),
+            target_grid=parse_grid("F4"),
+            method="bilinear",
+            method_kwargs={},
+            polar_mode="symmetric",
+            missing_policy="error",
+            nonlinear=None,
+            n_src=1,
+            n_tgt=1,
+            row_ptr=np.array([0, 1], dtype=np.uint64),
+            col_idx=np.array([0], dtype=np.uint32),
+            weights=np.array([1.0], dtype=np.float64),
+            fullpos_version=fullpos.__version__,
+        )
+    assert isinstance(exc_save.value, FullposError)
+    assert isinstance(exc_save.value, NotImplementedError)
+
+    with pytest.raises(FullposNotImplementedError) as exc_load:
+        weights_mod.read_fpw(tmp_path / "dummy.fpw")
+    assert isinstance(exc_load.value, FullposError)
+    assert isinstance(exc_load.value, NotImplementedError)

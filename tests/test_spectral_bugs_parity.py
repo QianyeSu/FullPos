@@ -20,7 +20,7 @@ from fullpos import (
     spectral_regrid_values,
     spectral_synthesis,
 )
-from fullpos.errors import FullposBackendError
+from fullpos.errors import FullposError, FullposGridError, FullposValueError
 from fullpos.filters.spectral import _lazy_resolve_axes, spectral_filter_fused
 from fullpos.grids import GaussianGrid, classic_reduced_grid_from_pl, parse_grid
 from fullpos.spectral import spectral_regrid_batch, spectral_regrid_chunks
@@ -58,22 +58,20 @@ def test_205_non_monotonic_symmetric_reduced_pl_raises_clean_value_error() -> No
         _fullpos_rs.synthesis(np.zeros((8 * 9,), dtype=np.float64), pl_lin, 7)
 
     # Python high-level path in linear regime (nlat=4 -> max trunc=3, ring 1 has nloen=6 -> nmen=2 < 3).
-    # _call_ectrans_tracked wraps native ValueError in FullposBackendError (never PanicException).
+    # _call_ectrans_tracked propagates FullposGridError directly (never wrapped or PanicException).
     bad_grid = classic_reduced_grid_from_pl(2, [20, 6, 6, 20])
-    with pytest.raises(FullposBackendError) as exc_fit:
+    with pytest.raises(FullposGridError, match="non-decreasing") as exc_fit:
         spectral_fit(np.zeros(bad_grid.size, dtype=np.float64), grid=bad_grid, ntrunc=3)
-    assert isinstance(exc_fit.value.__cause__, ValueError)
-    assert "non-decreasing" in str(exc_fit.value.__cause__)
+    assert isinstance(exc_fit.value, (FullposError, FullposValueError, ValueError))
 
-    with pytest.raises(FullposBackendError) as exc_reg:
+    with pytest.raises(FullposGridError, match="non-decreasing") as exc_reg:
         spectral_regrid_values(
             np.zeros(bad_grid.size, dtype=np.float64),
             source_grid=bad_grid,
             target_grid="F4",
             ntrunc=3,
         )
-    assert isinstance(exc_reg.value.__cause__, ValueError)
-    assert "non-decreasing" in str(exc_reg.value.__cause__)
+    assert isinstance(exc_reg.value, (FullposError, FullposValueError, ValueError))
 
     # Quadratic and cubic modes: previously clamped nmen above FFT Nyquist limit.
     pl_quad = np.array([24, 10, 10, 10, 10, 10, 10, 24], dtype=np.int64)
