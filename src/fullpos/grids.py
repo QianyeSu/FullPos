@@ -32,11 +32,12 @@ import json
 import math
 import re
 from typing import TYPE_CHECKING, Any, cast
+import warnings
 
 import numpy as np
 
 from ._xarray_compat import is_xarray
-from .errors import FullposGridError
+from .errors import FullposFallbackWarning, FullposGridError, _external_stacklevel
 
 if TYPE_CHECKING:
     from ._types import ArrayLike, GridLike, GridObject
@@ -696,15 +697,36 @@ def _gaussian_latitudes_ecmwf_ro(nlat: int) -> np.ndarray:
     if nlat <= 0:
         raise ValueError("nlat must be positive")
     arr: np.ndarray | None = None
+    fallback_reason: str | None = None
+    fn: Any = None
     try:
         from . import _ectrans
 
-        fn = getattr(_ectrans, "gaussian_latitudes_ecmwf", None)
-        if callable(fn):
+        fn = getattr(_ectrans, "gaussian_latitudes_ecmwf")
+    except (ImportError, AttributeError) as exc:
+        fallback_reason = (
+            f"Native '_ectrans.gaussian_latitudes_ecmwf' is unavailable "
+            f"({type(exc).__name__}: {exc})"
+        )
+    if fn is None:
+        if fallback_reason is None:
+            fallback_reason = "Native '_ectrans.gaussian_latitudes_ecmwf' is unavailable"
+    elif not callable(fn):
+        fallback_reason = "Native '_ectrans.gaussian_latitudes_ecmwf' is not callable"
+    else:
+        try:
             arr = np.asarray(fn(int(nlat)), dtype=np.float64)
-    except Exception:
-        arr = None
+        except Exception as exc:
+            arr = None
+            fallback_reason = (
+                f"Native '_ectrans.gaussian_latitudes_ecmwf' raised {type(exc).__name__}: {exc}"
+            )
     if arr is None:
+        warnings.warn(
+            f"{fallback_reason}; falling back to numpy.polynomial.legendre.leggauss.",
+            FullposFallbackWarning,
+            stacklevel=_external_stacklevel(),
+        )
         nodes, _weights = np.polynomial.legendre.leggauss(nlat)
         arr = np.ascontiguousarray(np.rad2deg(np.arcsin(nodes))[::-1], dtype=np.float64)
     else:

@@ -1,4 +1,4 @@
-"""Domain exception hierarchy and recovery-hint helpers for ``fullpos``.
+"""Domain exception and warning hierarchy and recovery-hint helpers for ``fullpos``.
 
 Every domain error inherits from both :class:`FullposError` and the matching
 standard Python built-in exception (``ValueError``, ``TypeError``,
@@ -7,6 +7,8 @@ built-in exceptions remain fully compatible.
 """
 
 from __future__ import annotations
+
+import sys
 
 
 def format_error_message(message: str, *, hint: str | None = None) -> str:
@@ -68,15 +70,49 @@ class FullposBackendError(FullposError, RuntimeError):
     """Raised when the required native FULLPOS/ECTRANS backend fails."""
 
 
+class FullposWarning(UserWarning):
+    """Base warning for fullpos."""
+
+
+class FullposOptionWarning(FullposWarning):
+    """Issued when an execution or accessor option is ignored or partially applied."""
+
+
+class FullposFallbackWarning(FullposWarning):
+    """Issued when fullpos falls back from a native routine to a Python or analytic implementation."""
+
+
+def _external_stacklevel(default: int = 2) -> int:
+    """Return the stacklevel of the first call frame outside the ``fullpos`` package."""
+    getframe = getattr(sys, "_getframe", None)
+    if getframe is None:
+        return default
+    frame = getframe(1)
+    level = 1
+    try:
+        while frame is not None:
+            module_name = frame.f_globals.get("__name__", "")
+            if not (module_name == "fullpos" or module_name.startswith("fullpos.")):
+                return level
+            frame = frame.f_back
+            level += 1
+        return default
+    finally:
+        del frame
+
+
 __all__ = [
     "FullposArgumentError",
     "FullposBackendError",
     "FullposDimensionError",
     "FullposError",
+    "FullposFallbackWarning",
     "FullposGridError",
     "FullposNotImplementedError",
     "FullposNumericalError",
+    "FullposOptionWarning",
     "FullposTypeError",
     "FullposValueError",
+    "FullposWarning",
     "format_error_message",
 ]

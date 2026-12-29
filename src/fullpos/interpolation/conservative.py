@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 import math
 import os
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
+import warnings
 
 import numpy as np
 
@@ -57,6 +58,7 @@ from .._xarray_compat import (
     is_dataset,
     is_xarray,
 )
+from ..errors import FullposBackendError, FullposFallbackWarning, _external_stacklevel
 from ..grids import (
     CubedSphereGrid,
     GaussianGrid,
@@ -124,11 +126,35 @@ def _build_horiz_operator_profile(
     eff_item = max(1, int(itemsize))
     eff_fields = max(1, int(n_active_fields))
     if fixed_table_bytes is None:
+        fallback_reason: str | None = None
+        table_bytes_opt: int | None = None
         try:
             probe_fn = _load_native_fn("horizontal_plan_footprint_bytes")
-            table_bytes = int(probe_fn(eff_src, eff_tgt, str(name)))
-        except Exception:
+        except (ImportError, AttributeError, KeyError, FullposBackendError) as exc:
+            probe_fn = None
+            fallback_reason = (
+                f"Native 'horizontal_plan_footprint_bytes' is unavailable "
+                f"({type(exc).__name__}: {exc})"
+            )
+        if probe_fn is not None:
+            try:
+                table_bytes_opt = int(probe_fn(eff_src, eff_tgt, str(name)))
+            except Exception as exc:
+                table_bytes_opt = None
+                fallback_reason = (
+                    f"Native 'horizontal_plan_footprint_bytes' raised "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        if table_bytes_opt is None:
+            warnings.warn(
+                f"{fallback_reason or 'Native horizontal_plan_footprint_bytes is unavailable'}; "
+                "falling back to heuristic horizontal footprint estimate.",
+                FullposFallbackWarning,
+                stacklevel=_external_stacklevel(),
+            )
             table_bytes = max(eff_tgt * 48, eff_src * 8)
+        else:
+            table_bytes = table_bytes_opt
     else:
         table_bytes = max(0, int(fixed_table_bytes))
     scratch_per_unit = max(

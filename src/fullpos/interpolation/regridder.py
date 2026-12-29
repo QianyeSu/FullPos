@@ -15,6 +15,7 @@ import math
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
+import warnings
 
 import numpy as np
 
@@ -48,9 +49,12 @@ from .._xarray_compat import (
 )
 from ..errors import (
     FullposArgumentError,
+    FullposBackendError,
     FullposDimensionError,
+    FullposFallbackWarning,
     FullposGridError,
     FullposTypeError,
+    _external_stacklevel,
 )
 from ..grids import (
     CubedSphereGrid,
@@ -949,11 +953,20 @@ class Regridder:
             )
 
             resolved_ntrunc = _default_ntrunc(self.source_grid, self.target_grid, self.ntrunc)
+            spectral_fallback_reason: str | None = None
             try:
                 _ectrans = _import_native_backend()
                 probe_fn = _resolve_spectral_native_fn(_ectrans, "spectral_plan_footprint_bytes")
-            except Exception:
+                if probe_fn is None:
+                    spectral_fallback_reason = (
+                        "Native 'spectral_plan_footprint_bytes' is unavailable"
+                    )
+            except (ImportError, AttributeError, FullposBackendError) as exc:
                 probe_fn = None
+                spectral_fallback_reason = (
+                    f"Native 'spectral_plan_footprint_bytes' is unavailable "
+                    f"({type(exc).__name__}: {exc})"
+                )
             src_pl = _native_pl(self.source_grid)
             tgt_pl = _native_pl(self.target_grid)
             if probe_fn is not None:
@@ -961,11 +974,24 @@ class Regridder:
                     fixed_table_bytes = int(probe_fn(src_pl, int(resolved_ntrunc))) + int(
                         probe_fn(tgt_pl, int(resolved_ntrunc))
                     )
-                except Exception:
+                except Exception as exc:
+                    warnings.warn(
+                        f"Native 'spectral_plan_footprint_bytes' raised "
+                        f"{type(exc).__name__}: {exc}; falling back to analytic spectral "
+                        "footprint estimate.",
+                        FullposFallbackWarning,
+                        stacklevel=_external_stacklevel(),
+                    )
                     fixed_table_bytes = _analytic_spectral_plan_footprint_bytes(
                         src_pl, int(resolved_ntrunc)
                     ) + _analytic_spectral_plan_footprint_bytes(tgt_pl, int(resolved_ntrunc))
             else:
+                warnings.warn(
+                    f"{spectral_fallback_reason}; falling back to analytic spectral "
+                    "footprint estimate.",
+                    FullposFallbackWarning,
+                    stacklevel=_external_stacklevel(),
+                )
                 fixed_table_bytes = _analytic_spectral_plan_footprint_bytes(
                     src_pl, int(resolved_ntrunc)
                 ) + _analytic_spectral_plan_footprint_bytes(tgt_pl, int(resolved_ntrunc))
@@ -983,22 +1009,41 @@ class Regridder:
             n_tlat = int(self.target_shape[0]) if len(self.target_shape) == 2 else None
             n_tlon = int(self.target_shape[1]) if len(self.target_shape) == 2 else None
             fixed_table_bytes_opt: int | None = None
+            horiz_fallback_reason: str | None = None
             try:
                 probe_fn = _load_rs_fn("horizontal_plan_footprint_bytes")
-                fixed_table_bytes_opt = int(
-                    probe_fn(
-                        int(n_src),
-                        int(n_tgt),
-                        self.method,
-                        n_slat=int(n_slat) if n_slat is not None else None,
-                        n_unique_rings=n_unique_rings,
-                        n_tlat=n_tlat,
-                        n_tlon=n_tlon,
-                    )
+            except (ImportError, AttributeError, KeyError, FullposBackendError) as exc:
+                probe_fn = None
+                horiz_fallback_reason = (
+                    f"Native 'horizontal_plan_footprint_bytes' is unavailable "
+                    f"({type(exc).__name__}: {exc})"
                 )
-            except Exception:
-                fixed_table_bytes_opt = None
+            if probe_fn is not None:
+                try:
+                    fixed_table_bytes_opt = int(
+                        probe_fn(
+                            int(n_src),
+                            int(n_tgt),
+                            self.method,
+                            n_slat=int(n_slat) if n_slat is not None else None,
+                            n_unique_rings=n_unique_rings,
+                            n_tlat=n_tlat,
+                            n_tlon=n_tlon,
+                        )
+                    )
+                except Exception as exc:
+                    fixed_table_bytes_opt = None
+                    horiz_fallback_reason = (
+                        f"Native 'horizontal_plan_footprint_bytes' raised "
+                        f"{type(exc).__name__}: {exc}"
+                    )
             if fixed_table_bytes_opt is None:
+                warnings.warn(
+                    f"{horiz_fallback_reason or 'Native horizontal_plan_footprint_bytes is unavailable'}; "
+                    "falling back to heuristic horizontal footprint estimate.",
+                    FullposFallbackWarning,
+                    stacklevel=_external_stacklevel(),
+                )
                 # Analytic fallback when native extension is absent in Python-only tests.
                 fixed_table_bytes = max(int(n_tgt) * 48, int(n_src) * 8)
             else:
