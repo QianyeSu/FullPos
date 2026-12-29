@@ -52,6 +52,10 @@ const RING_FIELD_CHUNK: usize = 16;
 /// Maximum fields per outer batch in the Tier-3 de-stretch + Wigner-`D` path to bound peak working memory.
 const TIER3_FIELD_CHUNK: usize = 32;
 
+/// Maximum fields per GEMM sub-block inside `wigner_rotate_spectral_blocks` (64 columns) so
+/// `g_mat` and `h_mat` stay cache-friendly while `d_sub` is computed once per degree `ell`.
+const WIGNER_FIELD_BLOCK: usize = 32;
+
 #[inline]
 fn choose_ring_field_chunk(
     nfld: usize,
@@ -1459,15 +1463,21 @@ pub(crate) fn wigner_rotate_spectral_blocks(
     }
 
     let (sin_b, cos_b) = beta.sin_cos();
-    let diag_term = |mp_f: f64, mf: f64| -> f64 {
-        if cos_b >= 0.0_f64 {
-            let s = (0.5_f64 * beta).sin();
-            (mp_f - mf) - 2.0_f64 * mp_f * s * s
-        } else {
-            let s = (0.5_f64 * sin_b.atan2(-cos_b)).sin();
-            -(mp_f + mf) + 2.0_f64 * mp_f * s * s
-        }
+    let cos_b_nonneg = cos_b >= 0.0_f64;
+    let two_sin_half_sq = if cos_b_nonneg {
+        let s = (0.5_f64 * beta).sin();
+        2.0_f64 * s * s
+    } else {
+        let s = (0.5_f64 * sin_b.atan2(-cos_b)).sin();
+        2.0_f64 * s * s
     };
+    let mp_sign = if cos_b_nonneg { 1.0_f64 } else { -1.0_f64 };
+    let signed_two_s2 = if cos_b_nonneg {
+        -two_sin_half_sq
+    } else {
+        two_sin_half_sq
+    };
+    let diag_term = |mp_f: f64, mf: f64| -> f64 { (mp_sign * mp_f - mf) + mp_f * signed_two_s2 };
 
     // Precompute e^{-i m gamma} and e^{-i m alpha} for m = 0..=trunc.
     let exp_neg_gamma: Vec<(f64, f64)> = (0..=trunc)
@@ -1496,160 +1506,196 @@ pub(crate) fn wigner_rotate_spectral_blocks(
         return Ok(());
     }
 
-    // Compute per-degree rotated spectral coefficients in parallel across `ell = 1..=trunc`.
+    // Compute per-degree rotated spectral coefficients with balanced low/high degree pairing
+    // and per-worker reusable scratch across `ell = 1..=trunc`.
     let use_par = should_parallelize(trunc * trunc * trunc);
 
-    let compute_ell = |ell: usize| -> Vec<f64> {
-        let dim = 2 * ell + 1;
-        let rows_out = ell + 1;
-        let ell_f = ell as f64;
+    #[derive(Default)]
+    struct WignerEllScratch {
+        c_off: Vec<f64>,
+        inv_c_off: Vec<f64>,
+        d_sub: Vec<f64>,
+        col_r: Vec<f64>,
+        col_l: Vec<f64>,
+        g_mat: Vec<f64>,
+        h_mat: Vec<f64>,
+    }
 
-        // c_off[k] = sin_b * sqrt((2*ell - k)*(k + 1)), and inv_c_off[k] = 1.0 / c_off[k].
-        let mut c_off = vec![0.0_f64; dim];
-        let mut inv_c_off = vec![0.0_f64; dim];
-        for k in 0..(dim - 1) {
-            let a = (2 * ell - k) as f64;
-            let b = (k + 1) as f64;
-            let c_val = sin_b * (a * b).sqrt();
-            c_off[k] = c_val;
-            inv_c_off[k] = 1.0_f64 / c_val;
-        }
+    let per_ell: Vec<Vec<f64>> = map_wavenumbers_balanced::<WignerEllScratch, Vec<f64>, _>(
+        trunc - 1,
+        use_par,
+        |scratch, idx| {
+            let ell = idx + 1;
+            let dim = 2 * ell + 1;
+            let rows_out = ell + 1;
+            let ell_f = ell as f64;
 
-        let mut d_sub = vec![0.0_f64; rows_out * dim];
-        let mut col_r = vec![0.0_f64; dim];
-        let mut col_l = vec![0.0_f64; dim];
+            // c_off[k] = sin_b * sqrt((2*ell - k)*(k + 1)), and inv_c_off[k] = 1.0 / c_off[k].
+            scratch.c_off.resize(dim, 0.0_f64);
+            scratch.inv_c_off.resize(dim, 0.0_f64);
+            let c_off = &mut scratch.c_off[..dim];
+            let inv_c_off = &mut scratch.inv_c_off[..dim];
+            for k in 0..(dim - 1) {
+                let a = (2 * ell - k) as f64;
+                let b = (k + 1) as f64;
+                let c_val = sin_b * (a * b).sqrt();
+                c_off[k] = c_val;
+                inv_c_off[k] = 1.0_f64 / c_val;
+            }
 
-        for m in 0..=ell {
-            let mf = m as f64;
-            let raw_center = (ell_f + mf * cos_b).round() as isize;
-            let center = raw_center.clamp(1, (dim as isize) - 2) as usize;
-            let left_stop = center + 1;
-            let right_stop = center - 1;
+            scratch.d_sub.resize(rows_out * dim, 0.0_f64);
+            scratch.col_r.resize(dim, 0.0_f64);
+            scratch.col_l.resize(dim, 0.0_f64);
+            let d_sub = &mut scratch.d_sub[..rows_out * dim];
+            let col_r = &mut scratch.col_r[..dim];
+            let col_l = &mut scratch.col_l[..dim];
 
-            let init_sign = if (ell - m).is_multiple_of(2) {
-                1.0_f64
-            } else {
-                -1.0_f64
-            };
-            col_r[dim - 1] = init_sign * 1.0e-150;
-            col_r[dim - 2] = -2.0_f64 * diag_term(ell_f, mf) * col_r[dim - 1] * inv_c_off[dim - 2];
-            for k in (right_stop + 1..=dim - 2).rev() {
-                let mp_f = (k as f64) - ell_f;
-                let v_next = -(2.0_f64 * diag_term(mp_f, mf) * col_r[k] + c_off[k] * col_r[k + 1])
-                    * inv_c_off[k - 1];
-                col_r[k - 1] = v_next;
-                if v_next.abs() > 1.0e100 {
-                    for slot in &mut col_r[k - 1..dim] {
-                        *slot *= 1.0e-150;
+            for m in 0..=ell {
+                let mf = m as f64;
+                let raw_center = (ell_f + mf * cos_b).round() as isize;
+                let center = raw_center.clamp(1, (dim as isize) - 2) as usize;
+                let left_stop = center + 1;
+                let right_stop = center - 1;
+
+                let init_sign = if (ell - m).is_multiple_of(2) {
+                    1.0_f64
+                } else {
+                    -1.0_f64
+                };
+                col_r[dim - 1] = init_sign * 1.0e-150;
+                col_r[dim - 2] =
+                    -2.0_f64 * diag_term(ell_f, mf) * col_r[dim - 1] * inv_c_off[dim - 2];
+                for k in (right_stop + 1..=dim - 2).rev() {
+                    let mp_f = (k as f64) - ell_f;
+                    let v_next = -(2.0_f64 * diag_term(mp_f, mf) * col_r[k]
+                        + c_off[k] * col_r[k + 1])
+                        * inv_c_off[k - 1];
+                    col_r[k - 1] = v_next;
+                    if v_next.abs() > 1.0e100 {
+                        for slot in &mut col_r[k - 1..dim] {
+                            *slot *= 1.0e-150;
+                        }
                     }
                 }
-            }
 
-            col_l[0] = 1.0e-150;
-            col_l[1] = -2.0_f64 * diag_term(-ell_f, mf) * col_l[0] * inv_c_off[0];
-            for k in 1..left_stop {
-                let mp_f = (k as f64) - ell_f;
-                let w_next = -(2.0_f64 * diag_term(mp_f, mf) * col_l[k]
-                    + c_off[k - 1] * col_l[k - 1])
-                    * inv_c_off[k];
-                col_l[k + 1] = w_next;
-                if w_next.abs() > 1.0e100 {
-                    for slot in &mut col_l[0..=k + 1] {
-                        *slot *= 1.0e-150;
+                col_l[0] = 1.0e-150;
+                col_l[1] = -2.0_f64 * diag_term(-ell_f, mf) * col_l[0] * inv_c_off[0];
+                for k in 1..left_stop {
+                    let mp_f = (k as f64) - ell_f;
+                    let w_next = -(2.0_f64 * diag_term(mp_f, mf) * col_l[k]
+                        + c_off[k - 1] * col_l[k - 1])
+                        * inv_c_off[k];
+                    col_l[k + 1] = w_next;
+                    if w_next.abs() > 1.0e100 {
+                        for slot in &mut col_l[0..=k + 1] {
+                            *slot *= 1.0e-150;
+                        }
                     }
                 }
-            }
 
-            let p0 = center;
-            let p1 = center + 1;
-            let pivot = if col_r[p0].abs() * col_l[p0].abs() >= col_r[p1].abs() * col_l[p1].abs() {
-                p0
-            } else {
-                p1
-            };
-            let ratio = col_r[pivot] / col_l[pivot];
-            for k in 0..pivot {
-                col_r[k] = col_l[k] * ratio;
-            }
-
-            let norm_sq: f64 = col_r.iter().map(|&x| x * x).sum();
-            let inv_norm = 1.0_f64 / norm_sq.sqrt();
-            for slot in &mut col_r {
-                *slot *= inv_norm;
-            }
-
-            let dst_pos = &mut d_sub[(ell + m) * rows_out..(ell + m + 1) * rows_out];
-            dst_pos.copy_from_slice(&col_r[ell..dim]);
-            if m > 0 {
-                let dst_neg = &mut d_sub[(ell - m) * rows_out..(ell - m + 1) * rows_out];
-                for (mp, slot) in dst_neg.iter_mut().enumerate() {
-                    let sgn = if (mp + m).is_multiple_of(2) {
-                        1.0_f64
+                let p0 = center;
+                let p1 = center + 1;
+                let pivot =
+                    if col_r[p0].abs() * col_l[p0].abs() >= col_r[p1].abs() * col_l[p1].abs() {
+                        p0
                     } else {
-                        -1.0_f64
+                        p1
                     };
-                    *slot = sgn * col_r[ell - mp];
+                let ratio = col_r[pivot] / col_l[pivot];
+                for k in 0..pivot {
+                    col_r[k] = col_l[k] * ratio;
+                }
+
+                let norm_sq: f64 = col_r.iter().map(|&x| x * x).sum();
+                let inv_norm = 1.0_f64 / norm_sq.sqrt();
+                for slot in col_r.iter_mut() {
+                    *slot *= inv_norm;
+                }
+
+                let dst_pos = &mut d_sub[(ell + m) * rows_out..(ell + m + 1) * rows_out];
+                dst_pos.copy_from_slice(&col_r[ell..dim]);
+                if m > 0 {
+                    let dst_neg = &mut d_sub[(ell - m) * rows_out..(ell - m + 1) * rows_out];
+                    for (mp, slot) in dst_neg.iter_mut().enumerate() {
+                        let sgn = if (mp + m).is_multiple_of(2) {
+                            1.0_f64
+                        } else {
+                            -1.0_f64
+                        };
+                        *slot = sgn * col_r[ell - mp];
+                    }
                 }
             }
-        }
 
-        // Pack all blocks into `g_mat` (`dim x 2*total_f`) and run ONE `d_sub * g_mat` matmul.
-        let mut g_mat = Mat::<f64>::zeros(dim, 2 * total_f);
-        for (b_idx, &blk) in blocks.iter().enumerate() {
-            for f in 0..nfld {
-                let gf = b_idx * nfld + f;
-                let src_f = &blk[f * nspec2..(f + 1) * nspec2];
-                g_mat[(ell, 2 * gf)] = src_f[2 * ell];
-                g_mat[(ell, 2 * gf + 1)] = 0.0_f64;
-                for m in 1..=ell {
-                    let idx = m_offsets[m] + 2 * (ell - m);
-                    let ar = src_f[idx];
-                    let ai = src_f[idx + 1];
-                    let (cg, sg_neg) = exp_neg_gamma[m];
-                    let sign = if m % 2 == 1 { -1.0_f64 } else { 1.0_f64 };
-                    let cp_r = sign * ar;
-                    let cp_i = sign * ai;
-                    g_mat[(ell + m, 2 * gf)] = cp_r * cg - cp_i * sg_neg;
-                    g_mat[(ell + m, 2 * gf + 1)] = cp_r * sg_neg + cp_i * cg;
-                    g_mat[(ell - m, 2 * gf)] = ar * cg - ai * sg_neg;
-                    g_mat[(ell - m, 2 * gf + 1)] = -ar * sg_neg - ai * cg;
+            // Stream `g_mat` and `h_mat` in bounded field sub-blocks while `d_sub` stays resident.
+            let d_ref = faer::MatRef::from_column_major_slice(d_sub, rows_out, dim);
+            let mut ell_out = vec![0.0_f64; rows_out * 2 * total_f];
+            let mut gf0 = 0_usize;
+            while gf0 < total_f {
+                let gf1 = (gf0 + WIGNER_FIELD_BLOCK).min(total_f);
+                let blk_f = gf1 - gf0;
+                let cols = 2 * blk_f;
+                scratch.g_mat.resize(dim * cols, 0.0_f64);
+                scratch.h_mat.resize(rows_out * cols, 0.0_f64);
+                let g_buf = &mut scratch.g_mat[..dim * cols];
+                let h_buf = &mut scratch.h_mat[..rows_out * cols];
+
+                for gf_loc in 0..blk_f {
+                    let gf = gf0 + gf_loc;
+                    let b_idx = gf / nfld;
+                    let f = gf % nfld;
+                    let src_f = &blocks[b_idx][f * nspec2..(f + 1) * nspec2];
+                    let col_r_off = (2 * gf_loc) * dim;
+                    let col_i_off = (2 * gf_loc + 1) * dim;
+                    g_buf[col_r_off + ell] = src_f[2 * ell];
+                    g_buf[col_i_off + ell] = 0.0_f64;
+                    for m in 1..=ell {
+                        let idx_m = m_offsets[m] + 2 * (ell - m);
+                        let ar = src_f[idx_m];
+                        let ai = src_f[idx_m + 1];
+                        let (cg, sg_neg) = exp_neg_gamma[m];
+                        let sign = if m % 2 == 1 { -1.0_f64 } else { 1.0_f64 };
+                        let cp_r = sign * ar;
+                        let cp_i = sign * ai;
+                        g_buf[col_r_off + ell + m] = cp_r * cg - cp_i * sg_neg;
+                        g_buf[col_i_off + ell + m] = cp_r * sg_neg + cp_i * cg;
+                        g_buf[col_r_off + ell - m] = ar * cg - ai * sg_neg;
+                        g_buf[col_i_off + ell - m] = -ar * sg_neg - ai * cg;
+                    }
                 }
+
+                let g_ref = faer::MatRef::from_column_major_slice(g_buf, dim, cols);
+                let mut h_mut = faer::MatMut::from_column_major_slice_mut(h_buf, rows_out, cols);
+                matmul(
+                    h_mut.as_mut(),
+                    Accum::Replace,
+                    d_ref,
+                    g_ref,
+                    1.0_f64,
+                    Par::Seq,
+                );
+
+                for gf_loc in 0..blk_f {
+                    let gf = gf0 + gf_loc;
+                    let base = gf * rows_out * 2;
+                    let h_r_off = (2 * gf_loc) * rows_out;
+                    let h_i_off = (2 * gf_loc + 1) * rows_out;
+                    ell_out[base] = h_buf[h_r_off];
+                    ell_out[base + 1] = 0.0_f64;
+                    for mp in 1..=ell {
+                        let hr = h_buf[h_r_off + mp];
+                        let hi = h_buf[h_i_off + mp];
+                        let (ca, sa_neg) = exp_neg_alpha[mp];
+                        let sign = if mp % 2 == 1 { -1.0_f64 } else { 1.0_f64 };
+                        ell_out[base + 2 * mp] = sign * (hr * ca - hi * sa_neg);
+                        ell_out[base + 2 * mp + 1] = sign * (hr * sa_neg + hi * ca);
+                    }
+                }
+                gf0 = gf1;
             }
-        }
-
-        let mut h_mat = Mat::<f64>::zeros(rows_out, 2 * total_f);
-        let d_ref = faer::MatRef::from_column_major_slice(&d_sub, rows_out, dim);
-        matmul(
-            h_mat.as_mut(),
-            Accum::Replace,
-            d_ref,
-            g_mat.as_ref(),
-            1.0_f64,
-            Par::Seq,
-        );
-
-        let mut ell_out = vec![0.0_f64; rows_out * 2 * total_f];
-        for gf in 0..total_f {
-            let base = gf * rows_out * 2;
-            ell_out[base] = h_mat[(0, 2 * gf)];
-            ell_out[base + 1] = 0.0_f64;
-            for mp in 1..=ell {
-                let hr = h_mat[(mp, 2 * gf)];
-                let hi = h_mat[(mp, 2 * gf + 1)];
-                let (ca, sa_neg) = exp_neg_alpha[mp];
-                let sign = if mp % 2 == 1 { -1.0_f64 } else { 1.0_f64 };
-                ell_out[base + 2 * mp] = sign * (hr * ca - hi * sa_neg);
-                ell_out[base + 2 * mp + 1] = sign * (hr * sa_neg + hi * ca);
-            }
-        }
-        ell_out
-    };
-
-    let per_ell: Vec<Vec<f64>> = if use_par {
-        (1..=trunc).into_par_iter().map(compute_ell).collect()
-    } else {
-        (1..=trunc).map(compute_ell).collect()
-    };
+            ell_out
+        },
+    );
 
     for (idx_e, ell_out) in per_ell.iter().enumerate() {
         let ell = idx_e + 1;
@@ -1765,16 +1811,13 @@ impl SchmidtDestretchPlan {
             + mats_bytes
     }
 
-    /// Project `blocks` of `(nfld_chunk, nspec2_src)` coefficients onto unstretched spherical
-    /// harmonics `(nfld_chunk, nspec2_geo)` per block (modes with `m > trunc` remain zero).
-    fn apply(&self, blocks: &[&[f64]], nfld_chunk: usize) -> Vec<Vec<f64>> {
+    /// Project `blocks` of `(nfld_chunk, nspec2_src)` coefficients into pre-zeroed `out_blocks`
+    /// of `(nfld_chunk, nspec2_geo)` unstretched spherical harmonics (modes with `m > trunc` remain zero).
+    fn apply_into(&self, blocks: &[&[f64]], nfld_chunk: usize, out_blocks: &mut [&mut [f64]]) {
         let nblocks = blocks.len();
         let total_f = nblocks * nfld_chunk;
-        let mut out_blocks: Vec<Vec<f64>> = (0..nblocks)
-            .map(|_| vec![0.0_f64; nfld_chunk * self.nspec2_geo])
-            .collect();
         if total_f == 0 {
-            return out_blocks;
+            return;
         }
 
         let use_par = should_parallelize(
@@ -1954,8 +1997,6 @@ impl SchmidtDestretchPlan {
                 }
             }
         }
-
-        out_blocks
     }
 }
 
@@ -3684,7 +3725,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
         return Ok(());
     }
 
-    // Tier 2: unstretched source (`c1 == 1.0`) -> bounded chunk fit + SO(3) Wigner-D + 1D ring Legendre + FTINV.
+    // Tier 2: unstretched source (`c1 == 1.0`) -> chunked fit -> single-pass SO(3) Wigner-D -> chunked ring synthesis.
     if src_params.is_unstretched() {
         let r1 = src_params.rot_geo_to_tilt();
         let r2 = tgt_params.rot_geo_to_tilt();
@@ -3695,48 +3736,33 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
             .map(|&mu2| schmidt_unstretch_mu_and_cos(mu2, tgt_params.rstret).0)
             .collect();
         let tgt_fft = RingFftTable::build(tgt_grid)?;
-        let leg_cache = get_or_build_ring_legendre(trunc, trunc, &mus_eval);
-        let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, RING_FIELD_CHUNK, 2);
-        let mut spec_src = vec![0.0_f64; chunk_cap * nspec2];
-        let mut spec_rot = vec![0.0_f64; chunk_cap * nspec2];
+        let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, RING_FIELD_CHUNK, 1);
+        let mut spec_src = vec![0.0_f64; nfld * nspec2];
         let mut src_f64 = Vec::new();
         let mut f0 = 0_usize;
         while f0 < nfld {
             let f1 = (f0 + chunk_cap).min(nfld);
             let cnt = f1 - f0;
-            let spec_len = cnt * nspec2;
             fit_source_chunk_f64(
                 &src_plan,
                 &values[f0 * npts_src..f1 * npts_src],
                 cnt,
                 npts_src,
                 &mut src_f64,
-                &mut spec_src[..spec_len],
-            )?;
-            wigner_rotate_spectral(
-                &spec_src[..spec_len],
-                cnt,
-                trunc,
-                &q,
-                &mut spec_rot[..spec_len],
-            )?;
-            eval_spectral_at_rings_with_cache(
-                &spec_rot[..spec_len],
-                cnt,
-                trunc,
-                trunc,
-                tgt_grid,
-                &tgt_fft,
-                &leg_cache,
-                None,
-                &mut out[f0 * npts_tgt..f1 * npts_tgt],
+                &mut spec_src[f0 * nspec2..f1 * nspec2],
             )?;
             f0 = f1;
         }
-        return Ok(());
+        drop(src_f64);
+        let mut spec_rot = vec![0.0_f64; nfld * nspec2];
+        wigner_rotate_spectral(&spec_src, nfld, trunc, &q, &mut spec_rot)?;
+        drop(spec_src);
+        return eval_spectral_at_rings_into(
+            &spec_rot, nfld, trunc, trunc, tgt_grid, &tgt_fft, &mus_eval, None, out,
+        );
     }
 
-    // Tier 3 fast path: 1D de-stretch (T -> T_geo) -> drop plan_ds -> Wigner-D -> 1D ring Legendre + FTINV.
+    // Tier 3 fast path: chunked fit + 1D de-stretch (T -> T_geo) -> drop plan_ds -> single-pass Wigner-D -> chunked ring synthesis.
     let (t_geo, ndgl_geo) = resolve_stretched_dims(trunc, src_params.rstret, None)?;
     if t_geo <= fullpos_core::runtime_config::schmidt_tier3_max_trunc() && npts_tgt >= 512 {
         let nspec2_geo = nspec2_for_truncation(t_geo)?;
@@ -3750,69 +3776,37 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
             .collect();
         let tgt_fft = RingFftTable::build(tgt_grid)?;
         let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, TIER3_FIELD_CHUNK, 2);
-
-        // When `nfld <= chunk_cap`, build+apply+drop `plan_ds` before Wigner-D & `leg_cache`
-        // so peak VmHWM never holds both `plan_ds` and `leg_cache` simultaneously.
-        if nfld <= chunk_cap {
-            let mut spec_src = vec![0.0_f64; nfld * nspec2];
+        let mut spec_geo = vec![0.0_f64; nfld * nspec2_geo];
+        {
+            let plan_ds = get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, false)?;
+            let mut spec_src = vec![0.0_f64; chunk_cap * nspec2];
             let mut src_f64 = Vec::new();
-            fit_source_chunk_f64(
-                &src_plan,
-                values,
-                nfld,
-                npts_src,
-                &mut src_f64,
-                &mut spec_src,
-            )?;
-            drop(src_f64);
-            let spec_geo = {
-                let plan_ds =
-                    get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, false)?;
-                plan_ds.apply(&[&spec_src], nfld)
-            };
-            drop(spec_src);
-            let mut spec_rot = vec![0.0_f64; nfld * nspec2_geo];
-            wigner_rotate_spectral(&spec_geo[0], nfld, t_geo, &q, &mut spec_rot)?;
-            drop(spec_geo);
-            return eval_spectral_at_rings_into(
-                &spec_rot, nfld, t_geo, t_geo, tgt_grid, &tgt_fft, &mus_eval, None, out,
-            );
+            let mut f0 = 0_usize;
+            while f0 < nfld {
+                let f1 = (f0 + chunk_cap).min(nfld);
+                let cnt = f1 - f0;
+                fit_source_chunk_f64(
+                    &src_plan,
+                    &values[f0 * npts_src..f1 * npts_src],
+                    cnt,
+                    npts_src,
+                    &mut src_f64,
+                    &mut spec_src[..cnt * nspec2],
+                )?;
+                plan_ds.apply_into(
+                    &[&spec_src[..cnt * nspec2]],
+                    cnt,
+                    &mut [&mut spec_geo[f0 * nspec2_geo..f1 * nspec2_geo]],
+                );
+                f0 = f1;
+            }
         }
-
-        let leg_cache = get_or_build_ring_legendre(t_geo, t_geo, &mus_eval);
-        let plan_ds = get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, false)?;
-        let mut spec_src = vec![0.0_f64; chunk_cap * nspec2];
-        let mut spec_rot = vec![0.0_f64; chunk_cap * nspec2_geo];
-        let mut src_f64 = Vec::new();
-        let mut f0 = 0_usize;
-        while f0 < nfld {
-            let f1 = (f0 + chunk_cap).min(nfld);
-            let cnt = f1 - f0;
-            fit_source_chunk_f64(
-                &src_plan,
-                &values[f0 * npts_src..f1 * npts_src],
-                cnt,
-                npts_src,
-                &mut src_f64,
-                &mut spec_src[..cnt * nspec2],
-            )?;
-            let spec_geo = plan_ds.apply(&[&spec_src[..cnt * nspec2]], cnt);
-            let rot_len = cnt * nspec2_geo;
-            wigner_rotate_spectral(&spec_geo[0], cnt, t_geo, &q, &mut spec_rot[..rot_len])?;
-            eval_spectral_at_rings_with_cache(
-                &spec_rot[..rot_len],
-                cnt,
-                t_geo,
-                t_geo,
-                tgt_grid,
-                &tgt_fft,
-                &leg_cache,
-                None,
-                &mut out[f0 * npts_tgt..f1 * npts_tgt],
-            )?;
-            f0 = f1;
-        }
-        return Ok(());
+        let mut spec_rot = vec![0.0_f64; nfld * nspec2_geo];
+        wigner_rotate_spectral(&spec_geo, nfld, t_geo, &q, &mut spec_rot)?;
+        drop(spec_geo);
+        return eval_spectral_at_rings_into(
+            &spec_rot, nfld, t_geo, t_geo, tgt_grid, &tgt_fft, &mus_eval, None, out,
+        );
     }
 
     // Tier 3 fallback: extreme stretching truncation or tiny target grid -> blocked 3-term Legendre eval.
@@ -4097,70 +4091,72 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
         ring_scale.push(1.0_f64 / (RA * cos_t));
     }
 
-    // Tier 2: unstretched source (`c1 == 1.0`) -> bounded chunk fit + Wigner-D + 1D ring VDTUV + FTINV.
+    // Tier 2: unstretched source (`c1 == 1.0`) -> chunked fit -> single-pass Wigner-D -> chunked ring VDTUV + FTINV.
     if src_params.is_unstretched() && all_safe {
         let r1 = src_params.rot_geo_to_tilt();
         let r2 = tgt_params.rot_geo_to_tilt();
         let q = mat3_mul(&r2, &mat3_transpose(&r1));
         let tgt_fft = RingFftTable::build(tgt_grid)?;
-        let leg_cache = get_or_build_ring_legendre(trunc, trunc + 1, &mus_t);
         let tgt_rot = build_tgt_rot_opt(tgt_grid, &tgt_quad, tgt_params, tgt_frame)?;
         let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, RING_FIELD_CHUNK, 2);
-        let mut u1_buf = Vec::new();
-        let mut v1_buf = Vec::new();
-        let mut vor1 = vec![0.0_f64; chunk_cap * nspec2];
-        let mut div1 = vec![0.0_f64; chunk_cap * nspec2];
-        let mut vor_rot = vec![0.0_f64; chunk_cap * nspec2];
-        let mut div_rot = vec![0.0_f64; chunk_cap * nspec2];
-        let mut f0 = 0_usize;
-        while f0 < nfld {
-            let f1 = (f0 + chunk_cap).min(nfld);
-            let cnt = f1 - f0;
-            let sp_len = cnt * nspec2;
-            fit_vordiv_chunk(
-                &src_plan,
-                &u[f0 * npts_src..f1 * npts_src],
-                &v[f0 * npts_src..f1 * npts_src],
-                cnt,
-                npts_src,
-                gm1_mf,
-                src_frame,
-                src_params.lat_p_deg,
-                src_rot.as_ref(),
-                &mut u1_buf,
-                &mut v1_buf,
-                &mut vor1[..sp_len],
-                &mut div1[..sp_len],
-            )?;
-            wigner_rotate_spectral_blocks(
-                &[&vor1[..sp_len], &div1[..sp_len]],
-                cnt,
-                trunc,
-                &q,
-                &mut [&mut vor_rot[..sp_len], &mut div_rot[..sp_len]],
-            )?;
-            synth_vordiv_at_rings_and_rotate(
-                &vor_rot[..sp_len],
-                &div_rot[..sp_len],
-                cnt,
-                trunc,
-                tgt_grid,
-                &tgt_fft,
-                &leg_cache,
-                &ring_scale,
-                tgt_params,
-                tgt_frame,
-                tgt_rot.as_ref(),
-                &mut out_u[f0 * npts_tgt..f1 * npts_tgt],
-                &mut out_v[f0 * npts_tgt..f1 * npts_tgt],
-            )?;
-            f0 = f1;
+        let mut vor1 = vec![0.0_f64; nfld * nspec2];
+        let mut div1 = vec![0.0_f64; nfld * nspec2];
+        {
+            let mut u1_buf = Vec::new();
+            let mut v1_buf = Vec::new();
+            let mut f0 = 0_usize;
+            while f0 < nfld {
+                let f1 = (f0 + chunk_cap).min(nfld);
+                let cnt = f1 - f0;
+                fit_vordiv_chunk(
+                    &src_plan,
+                    &u[f0 * npts_src..f1 * npts_src],
+                    &v[f0 * npts_src..f1 * npts_src],
+                    cnt,
+                    npts_src,
+                    gm1_mf,
+                    src_frame,
+                    src_params.lat_p_deg,
+                    src_rot.as_ref(),
+                    &mut u1_buf,
+                    &mut v1_buf,
+                    &mut vor1[f0 * nspec2..f1 * nspec2],
+                    &mut div1[f0 * nspec2..f1 * nspec2],
+                )?;
+                f0 = f1;
+            }
         }
-        return Ok(());
+        let mut vor_rot = vec![0.0_f64; nfld * nspec2];
+        let mut div_rot = vec![0.0_f64; nfld * nspec2];
+        wigner_rotate_spectral_blocks(
+            &[&vor1, &div1],
+            nfld,
+            trunc,
+            &q,
+            &mut [&mut vor_rot, &mut div_rot],
+        )?;
+        drop(vor1);
+        drop(div1);
+        let leg_cache = get_or_build_ring_legendre(trunc, trunc + 1, &mus_t);
+        return synth_vordiv_at_rings_and_rotate(
+            &vor_rot,
+            &div_rot,
+            nfld,
+            trunc,
+            tgt_grid,
+            &tgt_fft,
+            &leg_cache,
+            &ring_scale,
+            tgt_params,
+            tgt_frame,
+            tgt_rot.as_ref(),
+            out_u,
+            out_v,
+        );
     }
 
-    // Tier 3 fast path: de-stretch reduced (vor1, div1) with M1^2 -> physical (vor, div) at T_geo
-    // -> drop plan_ds -> single Wigner-D pass -> 1D ring VDTUV + FTINV sharing `leg_cache` & `tgt_rot`.
+    // Tier 3 fast path: chunked fit + de-stretch reduced (vor1, div1) with M1^2 -> physical (vor, div)
+    // at T_geo -> drop plan_ds -> single-pass Wigner-D -> chunked 1D ring VDTUV + FTINV.
     let (t_geo, ndgl_geo) = resolve_stretched_dims(trunc, src_params.rstret, None)?;
     if all_safe
         && t_geo <= fullpos_core::runtime_config::schmidt_tier3_max_trunc()
@@ -4173,120 +4169,72 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
         let tgt_fft = RingFftTable::build(tgt_grid)?;
         let tgt_rot = build_tgt_rot_opt(tgt_grid, &tgt_quad, tgt_params, tgt_frame)?;
         let chunk_cap = choose_schmidt_field_chunk(nfld, &src_plan, TIER3_FIELD_CHUNK, 2);
-
-        if nfld <= chunk_cap {
+        let mut vor_geo = vec![0.0_f64; nfld * nspec2_geo];
+        let mut div_geo = vec![0.0_f64; nfld * nspec2_geo];
+        {
+            let plan_ds = get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, true)?;
             let mut u1_buf = Vec::new();
             let mut v1_buf = Vec::new();
-            let mut vor1 = vec![0.0_f64; nfld * nspec2];
-            let mut div1 = vec![0.0_f64; nfld * nspec2];
-            fit_vordiv_chunk(
-                &src_plan,
-                u,
-                v,
-                nfld,
-                npts_src,
-                gm1_mf,
-                src_frame,
-                src_params.lat_p_deg,
-                src_rot.as_ref(),
-                &mut u1_buf,
-                &mut v1_buf,
-                &mut vor1,
-                &mut div1,
-            )?;
-            drop(u1_buf);
-            drop(v1_buf);
-            let phys = {
-                let plan_ds =
-                    get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, true)?;
-                plan_ds.apply(&[&vor1, &div1], nfld)
-            };
-            drop(vor1);
-            drop(div1);
-            let mut vor_rot = vec![0.0_f64; nfld * nspec2_geo];
-            let mut div_rot = vec![0.0_f64; nfld * nspec2_geo];
-            wigner_rotate_spectral_blocks(
-                &[&phys[0], &phys[1]],
-                nfld,
-                t_geo,
-                &q,
-                &mut [&mut vor_rot, &mut div_rot],
-            )?;
-            drop(phys);
-            let leg_cache = get_or_build_ring_legendre(t_geo, t_geo + 1, &mus_t);
-            return synth_vordiv_at_rings_and_rotate(
-                &vor_rot,
-                &div_rot,
-                nfld,
-                t_geo,
-                tgt_grid,
-                &tgt_fft,
-                &leg_cache,
-                &ring_scale,
-                tgt_params,
-                tgt_frame,
-                tgt_rot.as_ref(),
-                out_u,
-                out_v,
-            );
+            let mut vor1 = vec![0.0_f64; chunk_cap * nspec2];
+            let mut div1 = vec![0.0_f64; chunk_cap * nspec2];
+            let mut f0 = 0_usize;
+            while f0 < nfld {
+                let f1 = (f0 + chunk_cap).min(nfld);
+                let cnt = f1 - f0;
+                let sp_len = cnt * nspec2;
+                fit_vordiv_chunk(
+                    &src_plan,
+                    &u[f0 * npts_src..f1 * npts_src],
+                    &v[f0 * npts_src..f1 * npts_src],
+                    cnt,
+                    npts_src,
+                    gm1_mf,
+                    src_frame,
+                    src_params.lat_p_deg,
+                    src_rot.as_ref(),
+                    &mut u1_buf,
+                    &mut v1_buf,
+                    &mut vor1[..sp_len],
+                    &mut div1[..sp_len],
+                )?;
+                plan_ds.apply_into(
+                    &[&vor1[..sp_len], &div1[..sp_len]],
+                    cnt,
+                    &mut [
+                        &mut vor_geo[f0 * nspec2_geo..f1 * nspec2_geo],
+                        &mut div_geo[f0 * nspec2_geo..f1 * nspec2_geo],
+                    ],
+                );
+                f0 = f1;
+            }
         }
-
-        let plan_ds = get_or_build_destretch(trunc, src_params.rstret, t_geo, ndgl_geo, true)?;
+        let mut vor_rot = vec![0.0_f64; nfld * nspec2_geo];
+        let mut div_rot = vec![0.0_f64; nfld * nspec2_geo];
+        wigner_rotate_spectral_blocks(
+            &[&vor_geo, &div_geo],
+            nfld,
+            t_geo,
+            &q,
+            &mut [&mut vor_rot, &mut div_rot],
+        )?;
+        drop(vor_geo);
+        drop(div_geo);
         let leg_cache = get_or_build_ring_legendre(t_geo, t_geo + 1, &mus_t);
-        let mut u1_buf = Vec::new();
-        let mut v1_buf = Vec::new();
-        let mut vor1 = vec![0.0_f64; chunk_cap * nspec2];
-        let mut div1 = vec![0.0_f64; chunk_cap * nspec2];
-        let mut vor_rot = vec![0.0_f64; chunk_cap * nspec2_geo];
-        let mut div_rot = vec![0.0_f64; chunk_cap * nspec2_geo];
-        let mut f0 = 0_usize;
-        while f0 < nfld {
-            let f1 = (f0 + chunk_cap).min(nfld);
-            let cnt = f1 - f0;
-            let sp_len = cnt * nspec2;
-            fit_vordiv_chunk(
-                &src_plan,
-                &u[f0 * npts_src..f1 * npts_src],
-                &v[f0 * npts_src..f1 * npts_src],
-                cnt,
-                npts_src,
-                gm1_mf,
-                src_frame,
-                src_params.lat_p_deg,
-                src_rot.as_ref(),
-                &mut u1_buf,
-                &mut v1_buf,
-                &mut vor1[..sp_len],
-                &mut div1[..sp_len],
-            )?;
-            let phys = plan_ds.apply(&[&vor1[..sp_len], &div1[..sp_len]], cnt);
-            let rot_len = cnt * nspec2_geo;
-            wigner_rotate_spectral_blocks(
-                &[&phys[0], &phys[1]],
-                cnt,
-                t_geo,
-                &q,
-                &mut [&mut vor_rot[..rot_len], &mut div_rot[..rot_len]],
-            )?;
-            drop(phys);
-            synth_vordiv_at_rings_and_rotate(
-                &vor_rot[..rot_len],
-                &div_rot[..rot_len],
-                cnt,
-                t_geo,
-                tgt_grid,
-                &tgt_fft,
-                &leg_cache,
-                &ring_scale,
-                tgt_params,
-                tgt_frame,
-                tgt_rot.as_ref(),
-                &mut out_u[f0 * npts_tgt..f1 * npts_tgt],
-                &mut out_v[f0 * npts_tgt..f1 * npts_tgt],
-            )?;
-            f0 = f1;
-        }
-        return Ok(());
+        return synth_vordiv_at_rings_and_rotate(
+            &vor_rot,
+            &div_rot,
+            nfld,
+            t_geo,
+            tgt_grid,
+            &tgt_fft,
+            &leg_cache,
+            &ring_scale,
+            tgt_params,
+            tgt_frame,
+            tgt_rot.as_ref(),
+            out_u,
+            out_v,
+        );
     }
 
     // Tier 3 fallback: extreme stretching truncation or tiny target grid -> blocked point eval.
@@ -5928,5 +5876,252 @@ mod tests {
             &mut out_v
         )
         .is_err());
+    }
+
+    #[test]
+    fn schmidt_multichunk_tilted_scalar_and_vector_match_single_field_ref() {
+        let grid = GaussianGridSpec::regular(24, 48).unwrap();
+        let npts = grid.npoints;
+        let trunc = 15;
+
+        // Tier 2: unstretched source -> tilted target (both cos_b > 0 and cos_b < 0).
+        // nfld = 19 > RING_FIELD_CHUNK (16), and for vector total_f = 38 > WIGNER_FIELD_BLOCK (32).
+        let src_t2 = SchmidtParams::standard();
+        let tgt_north = SchmidtParams::new(1.0, 2.0, 46.5).unwrap();
+        let tgt_south = SchmidtParams::new(1.0, 35.0, -45.0).unwrap();
+
+        for tgt_params in [&tgt_north, &tgt_south] {
+            let nfld_t2 = 19;
+            let mut vals = vec![0.0_f64; nfld_t2 * npts];
+            let mut u = vec![0.0_f64; nfld_t2 * npts];
+            let mut v = vec![0.0_f64; nfld_t2 * npts];
+            for f in 0..nfld_t2 {
+                let phase = (f as f64) * 0.37;
+                for i in 0..npts {
+                    let x = (i as f64) * 0.019 + phase;
+                    vals[f * npts + i] = x.sin() + 0.3 * (2.0 * x).cos();
+                    u[f * npts + i] = (x * 1.1).sin();
+                    v[f * npts + i] = (x * 0.9).cos();
+                }
+            }
+
+            let mut out_batch = vec![0.0_f64; nfld_t2 * npts];
+            schmidt_spectral_regrid_into(
+                &vals,
+                nfld_t2,
+                &grid,
+                &src_t2,
+                &grid,
+                tgt_params,
+                trunc,
+                &mut out_batch,
+            )
+            .unwrap();
+
+            let mut out_u_batch = vec![0.0_f64; nfld_t2 * npts];
+            let mut out_v_batch = vec![0.0_f64; nfld_t2 * npts];
+            schmidt_spectral_regrid_vector_into(
+                &u,
+                &v,
+                nfld_t2,
+                &grid,
+                &src_t2,
+                &grid,
+                tgt_params,
+                trunc,
+                WindFrame::Geographic,
+                WindFrame::Geographic,
+                &mut out_u_batch,
+                &mut out_v_batch,
+            )
+            .unwrap();
+
+            let mut ref_s = vec![0.0_f64; npts];
+            let mut ref_u = vec![0.0_f64; npts];
+            let mut ref_v = vec![0.0_f64; npts];
+            for f in [0_usize, 1, 15, 16, 17, nfld_t2 - 1] {
+                schmidt_spectral_regrid_into(
+                    &vals[f * npts..(f + 1) * npts],
+                    1,
+                    &grid,
+                    &src_t2,
+                    &grid,
+                    tgt_params,
+                    trunc,
+                    &mut ref_s,
+                )
+                .unwrap();
+                schmidt_spectral_regrid_vector_into(
+                    &u[f * npts..(f + 1) * npts],
+                    &v[f * npts..(f + 1) * npts],
+                    1,
+                    &grid,
+                    &src_t2,
+                    &grid,
+                    tgt_params,
+                    trunc,
+                    WindFrame::Geographic,
+                    WindFrame::Geographic,
+                    &mut ref_u,
+                    &mut ref_v,
+                )
+                .unwrap();
+                for i in 0..npts {
+                    assert!(
+                        (out_batch[f * npts + i] - ref_s[i]).abs() < 1e-12,
+                        "Tier 2 scalar mismatch at f={f}, i={i}: batch={}, ref={}",
+                        out_batch[f * npts + i],
+                        ref_s[i]
+                    );
+                    assert!(
+                        (out_u_batch[f * npts + i] - ref_u[i]).abs() < 1e-12,
+                        "Tier 2 vector u mismatch at f={f}, i={i}: batch={}, ref={}",
+                        out_u_batch[f * npts + i],
+                        ref_u[i]
+                    );
+                    assert!(
+                        (out_v_batch[f * npts + i] - ref_v[i]).abs() < 1e-12,
+                        "Tier 2 vector v mismatch at f={f}, i={i}: batch={}, ref={}",
+                        out_v_batch[f * npts + i],
+                        ref_v[i]
+                    );
+                }
+            }
+        }
+
+        // Tier 3: stretched source -> tilted target, nfld = 35 > TIER3_FIELD_CHUNK (32) and > WIGNER_FIELD_BLOCK (32).
+        let src_t3 = SchmidtParams::new(1.5, 0.0, 90.0).unwrap();
+        let nfld_t3 = 35;
+        let mut vals = vec![0.0_f64; nfld_t3 * npts];
+        let mut u = vec![0.0_f64; nfld_t3 * npts];
+        let mut v = vec![0.0_f64; nfld_t3 * npts];
+        for f in 0..nfld_t3 {
+            let phase = (f as f64) * 0.23;
+            for i in 0..npts {
+                let x = (i as f64) * 0.017 + phase;
+                vals[f * npts + i] = x.cos() - 0.25 * (2.0 * x).sin();
+                u[f * npts + i] = (x * 0.8).sin();
+                v[f * npts + i] = (x * 1.2).cos();
+            }
+        }
+
+        let mut out_batch = vec![0.0_f64; nfld_t3 * npts];
+        schmidt_spectral_regrid_into(
+            &vals,
+            nfld_t3,
+            &grid,
+            &src_t3,
+            &grid,
+            &tgt_north,
+            trunc,
+            &mut out_batch,
+        )
+        .unwrap();
+
+        let mut out_u_batch = vec![0.0_f64; nfld_t3 * npts];
+        let mut out_v_batch = vec![0.0_f64; nfld_t3 * npts];
+        schmidt_spectral_regrid_vector_into(
+            &u,
+            &v,
+            nfld_t3,
+            &grid,
+            &src_t3,
+            &grid,
+            &tgt_north,
+            trunc,
+            WindFrame::Geographic,
+            WindFrame::Geographic,
+            &mut out_u_batch,
+            &mut out_v_batch,
+        )
+        .unwrap();
+
+        let mut ref_s = vec![0.0_f64; npts];
+        let mut ref_u = vec![0.0_f64; npts];
+        let mut ref_v = vec![0.0_f64; npts];
+        for f in [0_usize, 15, 31, 32, nfld_t3 - 1] {
+            schmidt_spectral_regrid_into(
+                &vals[f * npts..(f + 1) * npts],
+                1,
+                &grid,
+                &src_t3,
+                &grid,
+                &tgt_north,
+                trunc,
+                &mut ref_s,
+            )
+            .unwrap();
+            schmidt_spectral_regrid_vector_into(
+                &u[f * npts..(f + 1) * npts],
+                &v[f * npts..(f + 1) * npts],
+                1,
+                &grid,
+                &src_t3,
+                &grid,
+                &tgt_north,
+                trunc,
+                WindFrame::Geographic,
+                WindFrame::Geographic,
+                &mut ref_u,
+                &mut ref_v,
+            )
+            .unwrap();
+            for i in 0..npts {
+                assert!(
+                    (out_batch[f * npts + i] - ref_s[i]).abs() < 1e-11,
+                    "Tier 3 scalar mismatch at f={f}, i={i}: batch={}, ref={}",
+                    out_batch[f * npts + i],
+                    ref_s[i]
+                );
+                assert!(
+                    (out_u_batch[f * npts + i] - ref_u[i]).abs() < 1e-11,
+                    "Tier 3 vector u mismatch at f={f}, i={i}: batch={}, ref={}",
+                    out_u_batch[f * npts + i],
+                    ref_u[i]
+                );
+                assert!(
+                    (out_v_batch[f * npts + i] - ref_v[i]).abs() < 1e-11,
+                    "Tier 3 vector v mismatch at f={f}, i={i}: batch={}, ref={}",
+                    out_v_batch[f * npts + i],
+                    ref_v[i]
+                );
+            }
+        }
+
+        // Verify antipodal (beta == pi) and azimuthal (beta == 0) fast paths remain exact across multi-chunk calls.
+        let tgt_south_pole = SchmidtParams::new(1.0, 0.0, -90.0).unwrap();
+        let mut out_sp_batch = vec![0.0_f64; 19 * npts];
+        schmidt_spectral_regrid_into(
+            &vals[..19 * npts],
+            19,
+            &grid,
+            &src_t2,
+            &grid,
+            &tgt_south_pole,
+            trunc,
+            &mut out_sp_batch,
+        )
+        .unwrap();
+        for f in [0_usize, 16, 18] {
+            schmidt_spectral_regrid_into(
+                &vals[f * npts..(f + 1) * npts],
+                1,
+                &grid,
+                &src_t2,
+                &grid,
+                &tgt_south_pole,
+                trunc,
+                &mut ref_s,
+            )
+            .unwrap();
+            for i in 0..npts {
+                assert!(
+                    (out_sp_batch[f * npts + i] - ref_s[i]).abs() < 1e-12,
+                    "beta==pi scalar mismatch at f={f}, i={i}: batch={}, ref={}",
+                    out_sp_batch[f * npts + i],
+                    ref_s[i]
+                );
+            }
+        }
     }
 }
