@@ -369,9 +369,10 @@ def test_write_rechunk_block_single_batched_slice_write(
 
     # End-to-end parity against a real Zarr store with non-contiguous multi-tile block
     zarr = pytest.importorskip("zarr")
-    zfmt = 3 if zarr_io._zarr_major_version(zarr) >= 3 else 2
-    grp = zarr.open_group(str(tmp_path / "batched.zarr"), mode="w", zarr_format=zfmt)
-    if zfmt >= 3:
+    zarr_major = zarr_io._zarr_major_version(zarr)
+    open_kw: dict[str, Any] = {"zarr_format": 3} if zarr_major >= 3 else {}
+    grp = zarr.open_group(str(tmp_path / "batched.zarr"), mode="w", **open_kw)
+    if zarr_major >= 3:
         z_arr = grp.create_array("t", shape=(8, 12), chunks=(2, 2), dtype=np.float64)
     else:
         z_arr = grp.create_dataset("t", shape=(8, 12), chunks=(2, 2), dtype=np.float64)
