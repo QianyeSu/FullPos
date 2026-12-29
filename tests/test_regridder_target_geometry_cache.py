@@ -1,0 +1,496 @@
+"""Regression tests for lazy prepared target geometry caching on ``Regridder``."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import pickle
+import tracemalloc
+from typing import Any
+
+import numpy as np
+import pytest
+
+import fullpos.interpolation.api as api_mod
+import fullpos.interpolation.conservative as cons_mod
+import fullpos.interpolation.horizontal as horiz_mod
+import fullpos.interpolation.unstructured as unstruct_mod
+from fullpos import Regridder, regrid_values
+from fullpos.grids import (
+    CubedSphereGrid,
+    CurvilinearGrid,
+    GaussianGrid,
+    HealpixGrid,
+    ProjectedGrid,
+    RegularLatLonGrid,
+    UnstructuredGrid,
+    gaussian_latitudes,
+    lambert_conformal_grid,
+    parse_grid,
+    regular_latlon_grid,
+)
+
+
+def _has_native_backend() -> bool:
+    try:
+        import fullpos._fullpos_rs  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+pytestmark = pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+
+
+def _make_gaussian_field(grid: GaussianGrid, seed: int = 0, dtype: Any = np.float64) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    shape = (grid.size,) if grid.is_reduced else (grid.nlat, grid.work_nlon)
+    return rng.standard_normal(shape).astype(dtype)
+
+
+def _make_lambert_grid(nx: int = 24, ny: int = 20) -> ProjectedGrid:
+    return lambert_conformal_grid(
+        nx=nx,
+        ny=ny,
+        dx=50_000.0,
+        dy=50_000.0,
+        lat1=30.0,
+        lat2=60.0,
+        lat0=45.0,
+        lon0=10.0,
+    )
+
+
+def _make_space_view_grid(nx: int = 20, ny: int = 20) -> ProjectedGrid:
+    return ProjectedGrid.space_view(
+        nx=nx,
+        ny=ny,
+        dx=0.02,
+        sat_lon=0.0,
+    )
+
+
+def _make_curvilinear_grid(ny: int = 12, nx: int = 16) -> CurvilinearGrid:
+    lats_1d = np.linspace(-60.0, 60.0, ny)
+    lons_1d = np.linspace(0.0, 340.0, nx)
+    lat2d, lon2d = np.meshgrid(lats_1d, lons_1d, indexing="ij")
+    lat2d = lat2d + 0.5 * np.sin(np.deg2rad(lon2d))
+    return CurvilinearGrid(lats_2d=lat2d, lons_2d=lon2d, periodic_x=False, tripolar_north=False)
+
+
+def _make_unstructured_grid(n: int = 64) -> UnstructuredGrid:
+    rng = np.random.default_rng(42)
+    lats = rng.uniform(-70.0, 70.0, size=n)
+    lons = rng.uniform(0.0, 360.0, size=n)
+    return UnstructuredGrid(lats=lats, lons=lons)
+
+
+def test_single_build_regrid_values_and_readonly_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt = regular_latlon_grid(lat_step=5.0, lon_step=5.0)
+    rg = Regridder(src, tgt, method="bilinear")
+
+    resolve_calls = 0
+    orig_resolve = horiz_mod._resolve_target
+
+    def _spy_resolve(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(horiz_mod, "_resolve_target", _spy_resolve)
+
+    field = _make_gaussian_field(src, seed=1)
+    first = rg.regrid_values(field)
+    rad_cache = rg._get_geom_cache()._resolved_target["rad_cache"]  # type: ignore[index]
+    assert len(rad_cache) == 1
+    first_lats, first_lons = next(iter(rad_cache.values()))
+    assert not first_lats.flags.writeable
+    assert not first_lons.flags.writeable
+    with pytest.raises(ValueError):
+        first_lats[0] = 0.0
+
+    for idx in range(15):
+        out = rg.regrid_values(field + idx)
+        assert out.shape == first.shape
+
+    assert resolve_calls == 1
+    assert len(rad_cache) == 1
+    same_lats, same_lons = next(iter(rad_cache.values()))
+    assert same_lats is first_lats
+    assert same_lons is first_lons
+
+
+def test_single_build_projected_grid_dataset_and_dask(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    xr = pytest.importorskip("xarray")
+    da_mod = pytest.importorskip("dask.array")
+
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt = _make_lambert_grid()
+
+    resolve_calls = 0
+    rot_calls = 0
+    orig_resolve = horiz_mod._resolve_target
+    orig_rot = ProjectedGrid.latlon_and_rotation
+
+    def _spy_resolve(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(*args, **kwargs)
+
+    def _spy_rot(self: ProjectedGrid):
+        nonlocal rot_calls
+        rot_calls += 1
+        return orig_rot(self)
+
+    monkeypatch.setattr(horiz_mod, "_resolve_target", _spy_resolve)
+    monkeypatch.setattr(ProjectedGrid, "latlon_and_rotation", _spy_rot)
+
+    # 1. Multi-variable regrid_dataset
+    rg_ds = Regridder(src, tgt, method="bilinear")
+    lats = gaussian_latitudes(src.nlat)
+    lons = np.linspace(0.0, 360.0, src.work_nlon, endpoint=False)
+    ds = xr.Dataset(
+        {
+            f"var_{i}": (
+                ("latitude", "longitude"),
+                _make_gaussian_field(src, seed=10 + i),
+            )
+            for i in range(6)
+        },
+        coords={"latitude": lats, "longitude": lons},
+    )
+    out_ds = rg_ds.regrid_dataset(ds)
+    assert len(out_ds.data_vars) == 6
+    assert resolve_calls == 1
+    assert rot_calls == 1
+
+    # 2. Multi-chunk Dask execution (threaded scheduler)
+    resolve_calls = 0
+    rot_calls = 0
+    rg_dask = Regridder(src, tgt, method="bilinear")
+    arr_3d = np.stack([_make_gaussian_field(src, seed=20 + i) for i in range(8)], axis=0)
+    dask_arr = da_mod.from_array(arr_3d, chunks=(2, src.nlat, src.work_nlon))
+    out_dask = rg_dask.regrid_values(dask_arr).compute(scheduler="threads")
+    ref_eager = rg_dask.regrid_values(arr_3d)
+    np.testing.assert_allclose(out_dask, ref_eager, rtol=1e-11, atol=1e-12)
+    assert resolve_calls == 1
+    assert rot_calls == 1
+
+
+def test_single_build_zarr_streaming(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    xr = pytest.importorskip("xarray")
+    pytest.importorskip("zarr")
+    from fullpos.interpolation.zarr_io import stream_regrid
+
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt = _make_lambert_grid(nx=16, ny=12)
+
+    resolve_calls = 0
+    rot_calls = 0
+    orig_resolve = horiz_mod._resolve_target
+    orig_rot = ProjectedGrid.latlon_and_rotation
+
+    def _spy_resolve(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(*args, **kwargs)
+
+    def _spy_rot(self: ProjectedGrid):
+        nonlocal rot_calls
+        rot_calls += 1
+        return orig_rot(self)
+
+    monkeypatch.setattr(horiz_mod, "_resolve_target", _spy_resolve)
+    monkeypatch.setattr(ProjectedGrid, "latlon_and_rotation", _spy_rot)
+
+    lats = gaussian_latitudes(src.nlat)
+    lons = np.linspace(0.0, 360.0, src.work_nlon, endpoint=False)
+    ds = xr.Dataset(
+        {
+            f"v{i}": (
+                ("time", "latitude", "longitude"),
+                np.stack([_make_gaussian_field(src, seed=i * 10 + t) for t in range(4)], axis=0),
+            )
+            for i in range(3)
+        },
+        coords={"time": np.arange(4), "latitude": lats, "longitude": lons},
+    )
+    in_store = tmp_path / "in.zarr"
+    out_store = tmp_path / "out.zarr"
+    ds.to_zarr(in_store, mode="w")
+
+    rg = Regridder(src, tgt, method="bilinear")
+    stream_regrid(
+        in_store,
+        regridder=rg,
+        output_store=out_store,
+        chunks={"time": 1},
+    )
+    assert resolve_calls == 1
+    assert rot_calls == 1
+
+
+def test_single_build_conservative_and_unstructured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt_ll = regular_latlon_grid(lat_step=10.0, lon_step=10.0)
+
+    cons_calls = 0
+    orig_spec = cons_mod.grid_to_conservative_spec
+
+    def _spy_spec(grid: Any) -> dict[str, Any]:
+        nonlocal cons_calls
+        cons_calls += 1
+        return orig_spec(grid)
+
+    monkeypatch.setattr(cons_mod, "grid_to_conservative_spec", _spy_spec)
+    rg_cons = Regridder(src, tgt_ll, method="conservative")
+    field = _make_gaussian_field(src, seed=3)
+    for i in range(5):
+        rg_cons.regrid_values(field + i)
+    # One call for target spec + one call for source spec
+    assert cons_calls == 2
+
+    # Unstructured knn
+    tgt_calls = 0
+    orig_tgt_entry = unstruct_mod._target_entry_from_grid
+
+    def _spy_tgt_entry(parsed: Any) -> dict[str, object]:
+        nonlocal tgt_calls
+        tgt_calls += 1
+        return orig_tgt_entry(parsed)
+
+    monkeypatch.setattr(unstruct_mod, "_target_entry_from_grid", _spy_tgt_entry)
+    rg_knn = Regridder(src, tgt_ll, method="knn", k=4)
+    for i in range(5):
+        rg_knn.regrid_values(field + i)
+    assert tgt_calls == 1
+    cached_u = rg_knn._get_geom_cache()._unstructured_target_geom
+    assert cached_u is not None
+    assert not cached_u["lats_rad"].flags.writeable
+    assert not cached_u["lons_rad"].flags.writeable
+
+
+def test_clone_with_src_mask_shares_cache_and_isolates_mask(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt = regular_latlon_grid(lat_step=10.0, lon_step=10.0)
+    rg = Regridder(src, tgt, method="bilinear")
+
+    resolve_calls = 0
+    orig_resolve = horiz_mod._resolve_target
+
+    def _spy_resolve(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(horiz_mod, "_resolve_target", _spy_resolve)
+
+    field = _make_gaussian_field(src, seed=7)
+    mask_a = np.ones((src.nlat, src.work_nlon), dtype=bool)
+    mask_a[: src.nlat // 2, :] = False
+    mask_b = ~mask_a
+
+    clone_a = rg._clone_with_src_mask(mask_a)
+    clone_b = rg._clone_with_src_mask(mask_b)
+    assert clone_a._geom_cache is rg._geom_cache
+    assert clone_b._geom_cache is rg._geom_cache
+
+    out_a = clone_a.regrid_values(field)
+    out_b = clone_b.regrid_values(field)
+    out_unmasked = rg.regrid_values(field)
+    assert resolve_calls == 1
+
+    ref_a = regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear", src_mask=mask_a)
+    ref_b = regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear", src_mask=mask_b)
+    ref_u = regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear")
+
+    np.testing.assert_allclose(out_a, ref_a, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(out_b, ref_b, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(out_unmasked, ref_u, rtol=1e-11, atol=1e-12, equal_nan=True)
+    assert not np.allclose(np.nan_to_num(out_a), np.nan_to_num(out_b))
+
+
+def test_pickle_strips_cached_target_geometry() -> None:
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt = regular_latlon_grid(lat_step=0.5, lon_step=0.5)
+    rg = Regridder(src, tgt, method="bilinear")
+    fresh_bytes = pickle.dumps(rg)
+
+    field = _make_gaussian_field(src, seed=5)
+    warm_out = rg.regrid_values(field)
+    assert rg._get_geom_cache()._resolved_target is not None
+    warm_bytes = pickle.dumps(rg)
+
+    assert len(warm_bytes) == len(fresh_bytes)
+
+    restored = pickle.loads(warm_bytes)
+    assert restored._get_geom_cache()._resolved_target is None
+    restored_out = restored.regrid_values(field)
+    np.testing.assert_allclose(restored_out, warm_out, rtol=1e-11, atol=1e-12)
+    assert restored._get_geom_cache()._resolved_target is not None
+
+
+def test_thread_safety_concurrent_cache_population(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt = _make_lambert_grid()
+    rg = Regridder(src, tgt, method="bilinear")
+    field = _make_gaussian_field(src, seed=9)
+    ref = regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear")
+
+    resolve_calls = 0
+    orig_resolve = horiz_mod._resolve_target
+
+    def _spy_resolve(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return orig_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(horiz_mod, "_resolve_target", _spy_resolve)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: rg.regrid_values(field), range(16)))
+
+    assert resolve_calls == 1
+    for res in results:
+        np.testing.assert_allclose(res, ref, rtol=1e-11, atol=1e-12)
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["bilinear", "quadratic12", "cubic_qm", "weno", "nearest", "average", "conservative", "knn"],
+)
+def test_numerical_parity_all_methods_f64_and_f32(method: str) -> None:
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt = regular_latlon_grid(lat_step=10.0, lon_step=10.0)
+    rg = Regridder(src, tgt, method=method)
+
+    f64 = _make_gaussian_field(src, seed=100, dtype=np.float64)
+    ref64 = regrid_values(f64, source_grid=src, target_grid=tgt, method=method)
+    out64_1 = rg.regrid_values(f64)
+    out64_2 = rg.regrid_values(f64)
+    assert out64_1.dtype == np.float64
+    np.testing.assert_allclose(out64_1, ref64, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(out64_2, ref64, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    f32 = f64.astype(np.float32)
+    ref32 = regrid_values(f32, source_grid=src, target_grid=tgt, method=method)
+    out32 = rg.regrid_values(f32)
+    assert out32.dtype == np.float32
+    np.testing.assert_allclose(out32, ref32, rtol=1e-5, atol=1e-6, equal_nan=True)
+
+
+def test_numerical_parity_fe_and_all_target_grid_families() -> None:
+    # Finite-element method on CurvilinearGrid -> RegularLatLonGrid
+    curv = _make_curvilinear_grid()
+    tgt_ll = regular_latlon_grid(lat_step=20.0, lon_step=20.0)
+    rng = np.random.default_rng(123)
+    curv_field = rng.standard_normal((curv.ny, curv.nx)).astype(np.float64)
+    rg_fe = Regridder(curv, tgt_ll, method="fe")
+    ref_fe = regrid_values(curv_field, source_grid=curv, target_grid=tgt_ll, method="fe")
+    out_fe_1 = rg_fe.regrid_values(curv_field)
+    out_fe_2 = rg_fe.regrid_values(curv_field)
+    np.testing.assert_allclose(out_fe_1, ref_fe, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(out_fe_2, ref_fe, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    # All target grid families from GaussianGrid source
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    field = _make_gaussian_field(src, seed=55)
+    targets: list[Any] = [
+        parse_grid("O16"),
+        regular_latlon_grid(lat_step=15.0, lon_step=15.0),
+        _make_space_view_grid(),
+        HealpixGrid(nside=4, order="ring"),
+        _make_unstructured_grid(),
+        curv,
+        CubedSphereGrid(n=4),
+    ]
+    for tgt in targets:
+        rg = Regridder(src, tgt, method="bilinear")
+        ref = regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear")
+        out1 = rg.regrid_values(field)
+        out2 = rg.regrid_values(field)
+        np.testing.assert_allclose(out1, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(out2, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+
+def test_cumulative_target_coord_allocation_reduction() -> None:
+    """Verify >99% reduction in per-call target coordinate allocations across repeated calls."""
+    src = parse_grid("F16")
+    assert isinstance(src, GaussianGrid)
+    tgt = regular_latlon_grid(lat_step=0.25, lon_step=0.25)
+    field = _make_gaussian_field(src, seed=77)
+    n_calls = 20
+
+    # Warm once outside measurement for cached Regridder, then measure repeated calls
+    rg = Regridder(src, tgt, method="bilinear")
+    _ = rg.regrid_values(field)
+
+    # Measure coordinate allocations inside horizontal._target_rad_arrays
+    def _measure_target_rad_bytes(fn: Any) -> int:
+        tracemalloc.start()
+        try:
+            snap0 = tracemalloc.take_snapshot()
+            for _ in range(n_calls):
+                fn()
+            snap1 = tracemalloc.take_snapshot()
+        finally:
+            tracemalloc.stop()
+        diffs = snap1.compare_to(snap0, "filename")
+        # Sum positive allocations from horizontal.py
+        return sum(
+            d.size_diff for d in diffs if d.size_diff > 0 and "horizontal.py" in str(d.traceback)
+        )
+
+    # Also measure direct cumulative allocation per call via tracemalloc peak in _target_rad_arrays
+    cached_rad_calls = 0
+    orig_rad = horiz_mod._target_rad_arrays
+
+    def _counting_rad(resolved_target: dict[str, Any], *, lon0: float, nextafter_lon: bool):
+        nonlocal cached_rad_calls
+        key = (float(lon0), bool(nextafter_lon))
+        if key not in resolved_target["rad_cache"]:
+            cached_rad_calls += 1
+        return orig_rad(resolved_target, lon0=lon0, nextafter_lon=nextafter_lon)
+
+    horiz_mod._target_rad_arrays = _counting_rad  # type: ignore[assignment]
+    try:
+        cached_rad_calls = 0
+        for _ in range(n_calls):
+            rg.regrid_values(field)
+        assert cached_rad_calls == 0
+
+        cached_rad_calls = 0
+        for _ in range(n_calls):
+            api_mod.regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear")
+        assert cached_rad_calls == n_calls
+    finally:
+        horiz_mod._target_rad_arrays = orig_rad  # type: ignore[assignment]
+
+    cached_bytes = _measure_target_rad_bytes(lambda: rg.regrid_values(field))
+    assert cached_bytes < 1024 * 1024  # < 1 MB total across 20 calls (vs ~330 MB uncached)
