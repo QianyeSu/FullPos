@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import ResourceBudget
+from .._units import convert_to_si
 from .._vertical._stream_dispatch import detect_vertical_dim
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
@@ -183,6 +184,7 @@ def _run_gwd_column_op(
     budget: ResourceBudget | None,
     min_nlev: int = 2,
     primary_is_half: bool = False,
+    input_units: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     return run_multi_field_column_op(
         primary,
@@ -207,6 +209,7 @@ def _run_gwd_column_op(
         budget=budget,
         min_nlev=min_nlev,
         primary_is_half=primary_is_half,
+        input_units=input_units,
     )
 
 
@@ -229,6 +232,7 @@ def compute_gwd_levels_from_pressure(
     gwd_constants: GravityWaveConstantsLike = None,
 ) -> GwdLevels:
     """Compute 0-based ``GwdLevels`` from a top-down reference pressure profile ``p_ref`` [Pa]."""
+    p_ref, _ = convert_to_si(p_ref, "pressure", name="p_ref")
     arr = np.asarray(_extract_eager_array(p_ref), dtype=np.float64)
     if arr.ndim != 1:
         raise ValueError(f"p_ref must be 1D, got shape {arr.shape!r}")
@@ -351,6 +355,17 @@ def diagnose_sso_setup(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=3,
+        input_units={
+            "t": "temperature",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "phstd": "height",
+            "pgamma": "dimensionless",
+            "ptheta": "angle",
+        },
     )
 
 
@@ -438,6 +453,13 @@ def diagnose_sso_profile(
         budget=budget,
         min_nlev=3,
         primary_is_half=True,
+        input_units={
+            "p_h": "pressure",
+            "rho": "density",
+            "vph": "wind_speed",
+            "ri": "dimensionless",
+            "phstd": "height",
+        },
     )
 
 
@@ -734,6 +756,17 @@ def diagnose_sso_drag(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=3,
+        input_units={
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "t": "temperature",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "phstd": "height",
+            "pgamma": "dimensionless",
+            "ptheta": "angle",
+        },
     )
 
 
@@ -836,6 +869,19 @@ def diagnose_spectral_gwd(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=2,
+        input_units={
+            "t": "temperature",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "lat": "angle",
+            "precip": "moisture_flux",
+            "stpreh": "pressure",
+            "stphi": "geopotential",
+            "sttem": "temperature",
+        },
     )
 
 
@@ -912,6 +958,15 @@ def diagnose_spectral_gwd_simplified(
         keep_attrs=keep_attrs,
         budget=budget,
         min_nlev=2,
+        input_units={
+            "t": "temperature",
+            "u": "wind_speed",
+            "v": "wind_speed",
+            "p": "pressure",
+            "p_h": "pressure",
+            "geom": "geopotential",
+            "lat": "angle",
+        },
     )
 
 
