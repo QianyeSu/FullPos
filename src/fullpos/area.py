@@ -25,6 +25,8 @@ import numpy as np
 if TYPE_CHECKING:
     import xarray as xr
 
+    from ._types import ArrayLike, FieldLike, GridLike, GridObject, NumpyArray
+
 from ._grid_utils import (
     _chunk_slices,
     _grid_name,
@@ -1681,11 +1683,11 @@ def crop_area(
     obj: xr.DataArray,
     area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
-    pl: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     mode: str = "bbox",
     mask_outside: bool = False,
     periodic_x: bool | None = None,
@@ -1706,11 +1708,11 @@ def crop_area(
     obj: xr.Dataset,
     area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
-    pl: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     mode: str = "bbox",
     mask_outside: bool = False,
     periodic_x: bool | None = None,
@@ -1731,11 +1733,11 @@ def crop_area(
     obj: np.ndarray[Any, Any],
     area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
-    pl: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     mode: str = "bbox",
     mask_outside: bool = False,
     periodic_x: bool | None = None,
@@ -1748,19 +1750,19 @@ def crop_area(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
-) -> Any: ...
+) -> NumpyArray | tuple[object, ...]: ...
 
 
 @overload
 def crop_area(
-    obj: Any,
+    obj: FieldLike | GridLike,
     area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
-    pl: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     mode: str = "bbox",
     mask_outside: bool = False,
     periodic_x: bool | None = None,
@@ -1773,18 +1775,18 @@ def crop_area(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
-) -> Any: ...
+) -> FieldLike | GridObject | tuple[object, ...]: ...
 
 
 def crop_area(
-    obj,
+    obj: FieldLike | GridLike,
     area: tuple[float, float, float, float] | Sequence[float] | Mapping[str, float],
     *,
-    grid=None,
-    source_grid=None,
-    lats=None,
-    lons=None,
-    pl=None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     mode: str = "bbox",
     mask_outside: bool = False,
     periodic_x: bool | None = None,
@@ -1797,7 +1799,7 @@ def crop_area(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
-):
+) -> FieldLike | GridObject | tuple[object, ...]:
     """Crop a field, ``xarray.DataArray``, or ``xarray.Dataset`` to an ECMWF MIR
     ``area = (north, west, south, east)`` geographic bounding box.
 
@@ -2397,11 +2399,11 @@ def shift_longitude(
     convention: str | None = None,
     west: float | None = None,
     shift: float | None = None,
-    grid: Any = None,
-    source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
-    pl: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
     dims: tuple[str, str] | str | None = None,
@@ -2422,11 +2424,11 @@ def shift_longitude(
     convention: str | None = None,
     west: float | None = None,
     shift: float | None = None,
-    grid: Any = None,
-    source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
-    pl: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
     dims: tuple[str, str] | str | None = None,
@@ -2447,11 +2449,11 @@ def shift_longitude(
     convention: str | None = None,
     west: float | None = None,
     shift: float | None = None,
-    grid: Any = None,
-    source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
-    pl: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
     dims: tuple[str, str] | str | None = None,
@@ -2462,21 +2464,21 @@ def shift_longitude(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
-) -> Any: ...
+) -> NumpyArray | tuple[object, ...]: ...
 
 
 @overload
 def shift_longitude(
-    obj: Any,
+    obj: FieldLike | GridLike,
     *,
     convention: str | None = None,
     west: float | None = None,
     shift: float | None = None,
-    grid: Any = None,
-    source_grid: Any = None,
-    lats: Any = None,
-    lons: Any = None,
-    pl: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
     dims: tuple[str, str] | str | None = None,
@@ -2487,20 +2489,20 @@ def shift_longitude(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
-) -> Any: ...
+) -> FieldLike | GridObject | tuple[object, ...]: ...
 
 
 def shift_longitude(
-    obj,
+    obj: FieldLike | GridLike,
     *,
     convention: str | None = None,
     west: float | None = None,
     shift: float | None = None,
-    grid=None,
-    source_grid=None,
-    lats=None,
-    lons=None,
-    pl=None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    lats: ArrayLike | None = None,
+    lons: ArrayLike | None = None,
+    pl: ArrayLike | None = None,
     periodic_x: bool | None = None,
     axis: int | tuple[int, int] | None = None,
     dims: tuple[str, str] | str | None = None,
@@ -2511,7 +2513,7 @@ def shift_longitude(
     return_grid: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
-):
+) -> FieldLike | GridObject | tuple[object, ...]:
     """Shift / wrap longitude coordinates and data arrays (``[0, 360) <-> [-180, 180)``
     or arbitrary western boundary ``west`` / ``shift`` offset).
 

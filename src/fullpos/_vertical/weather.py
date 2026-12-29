@@ -9,7 +9,7 @@ GIL release, and 256-column cache-resident Rayon parallelism.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -66,6 +66,11 @@ from .constants import (
     format_history_with_constants,
     gravity_for_constants,
 )
+
+if TYPE_CHECKING:
+    import xarray as xr
+
+    from .._types import ArrayLike, ChunkMapping, FieldLike, NumpyArray
 
 _RG = 9.80665
 
@@ -532,30 +537,84 @@ def _resolve_weather_da_coords(
 # ===========================================================================
 
 
+@overload
 def diagnose_freezing_level(
-    temperature: Any,
+    temperature: xr.DataArray | xr.Dataset,
     *,
-    pressure: Any = None,
-    geopotential_height: Any = None,
-    specific_humidity: Any = None,
-    ak: Any = None,
-    bk: Any = None,
-    surface_pressure: Any = None,
-    hybrid_coefficients: Any = None,
-    z_sfc: Any = None,
-    orography_geopotential: Any = None,
+    pressure: ArrayLike | None = ...,
+    geopotential_height: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    z_sfc: ArrayLike | None = ...,
+    orography_geopotential: ArrayLike | None = ...,
+    target_temp: float = ...,
+    crossing_mode: str = ...,
+    subfreezing_mode: str = ...,
+    axis: int | None = ...,
+    dim: str | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def diagnose_freezing_level(
+    temperature: np.ndarray[Any, Any],
+    *,
+    pressure: ArrayLike | None = ...,
+    geopotential_height: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    z_sfc: ArrayLike | None = ...,
+    orography_geopotential: ArrayLike | None = ...,
+    target_temp: float = ...,
+    crossing_mode: str = ...,
+    subfreezing_mode: str = ...,
+    axis: int | None = ...,
+    dim: str | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> dict[str, NumpyArray]: ...
+
+
+def diagnose_freezing_level(
+    temperature: FieldLike,
+    *,
+    pressure: ArrayLike | None = None,
+    geopotential_height: ArrayLike | None = None,
+    specific_humidity: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    z_sfc: ArrayLike | None = None,
+    orography_geopotential: ArrayLike | None = None,
     target_temp: float = 273.15,
     crossing_mode: str = "highest",
     subfreezing_mode: str = "nan",
     axis: int | None = None,
     dim: str | None = None,
-    chunks: dict[str, int] | int | None = None,
+    chunks: ChunkMapping | int | None = None,
     auto_stream: bool | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-) -> Any:
+) -> xr.Dataset | dict[str, NumpyArray]:
     """Diagnose 0°C isotherm / freezing level height and pressure (OpenIFS ``FPZ0``).
 
     Supports both hybrid model levels (``ak``, ``bk``, ``surface_pressure`` or
@@ -1010,26 +1069,106 @@ def _build_wind_gust_accumulator(
     )
 
 
+@overload
 def diagnose_wind_gust(
-    u10: Any,
-    v10: Any = None,
+    u10: xr.DataArray | xr.Dataset,
+    v10: ArrayLike | None = ...,
     *,
-    u_star: Any = None,
-    roughness_length: Any = None,
-    obukhov_length: Any = None,
-    t2m: Any = None,
-    t_skin: Any = None,
-    u850: Any = None,
-    v850: Any = None,
-    u950: Any = None,
-    v950: Any = None,
-    convective_precip: Any = None,
-    u: Any = None,
-    v: Any = None,
-    ak: Any = None,
-    bk: Any = None,
-    surface_pressure: Any = None,
-    hybrid_coefficients: Any = None,
+    u_star: ArrayLike | None = ...,
+    roughness_length: ArrayLike | None = ...,
+    obukhov_length: ArrayLike | None = ...,
+    t2m: ArrayLike | None = ...,
+    t_skin: ArrayLike | None = ...,
+    u850: ArrayLike | None = ...,
+    v850: ArrayLike | None = ...,
+    u950: ArrayLike | None = ...,
+    v950: ArrayLike | None = ...,
+    convective_precip: ArrayLike | None = ...,
+    u: ArrayLike | None = ...,
+    v: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    axis: int | None = ...,
+    dim: str | None = ...,
+    c_ugn: float = ...,
+    c_conv: float = ...,
+    pbl_height: float = ...,
+    default_roughness: float = ...,
+    conv_precip_threshold: float = ...,
+    conv_precip_scale: float = ...,
+    chunks: ChunkMapping | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    von_karman: float = ...,
+    config: WindGustConfigLike = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def diagnose_wind_gust(
+    u10: np.ndarray[Any, Any],
+    v10: ArrayLike | None = ...,
+    *,
+    u_star: ArrayLike | None = ...,
+    roughness_length: ArrayLike | None = ...,
+    obukhov_length: ArrayLike | None = ...,
+    t2m: ArrayLike | None = ...,
+    t_skin: ArrayLike | None = ...,
+    u850: ArrayLike | None = ...,
+    v850: ArrayLike | None = ...,
+    u950: ArrayLike | None = ...,
+    v950: ArrayLike | None = ...,
+    convective_precip: ArrayLike | None = ...,
+    u: ArrayLike | None = ...,
+    v: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    axis: int | None = ...,
+    dim: str | None = ...,
+    c_ugn: float = ...,
+    c_conv: float = ...,
+    pbl_height: float = ...,
+    default_roughness: float = ...,
+    conv_precip_threshold: float = ...,
+    conv_precip_scale: float = ...,
+    chunks: ChunkMapping | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    von_karman: float = ...,
+    config: WindGustConfigLike = ...,
+) -> NumpyArray: ...
+
+
+def diagnose_wind_gust(
+    u10: FieldLike,
+    v10: ArrayLike | None = None,
+    *,
+    u_star: ArrayLike | None = None,
+    roughness_length: ArrayLike | None = None,
+    obukhov_length: ArrayLike | None = None,
+    t2m: ArrayLike | None = None,
+    t_skin: ArrayLike | None = None,
+    u850: ArrayLike | None = None,
+    v850: ArrayLike | None = None,
+    u950: ArrayLike | None = None,
+    v950: ArrayLike | None = None,
+    convective_precip: ArrayLike | None = None,
+    u: ArrayLike | None = None,
+    v: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
     axis: int | None = None,
     dim: str | None = None,
     c_ugn: float = 7.71,
@@ -1038,7 +1177,7 @@ def diagnose_wind_gust(
     default_roughness: float = 0.03,
     conv_precip_threshold: float = 0.0,
     conv_precip_scale: float = 0.0,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     auto_stream: bool | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
@@ -1046,7 +1185,7 @@ def diagnose_wind_gust(
     constants: ThermodynamicConstantsLike = None,
     von_karman: float = 0.4,
     config: WindGustConfigLike = None,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Diagnose 10 m wind gust [m s-1] via ECMWF IFS Cy49r1 / OpenIFS ``FPGUST`` (``FG10``).
 
     Combines 10 m sustained wind speed, turbulent friction-velocity scaling
@@ -1477,29 +1616,81 @@ def _slice_optional_3d_chunk(
     return view_nd_strided_3d(sub_arr, axis, dtype)[0]
 
 
+@overload
 def diagnose_precipitation_type(
-    temperature: Any,
+    temperature: xr.DataArray | xr.Dataset,
     *,
-    pressure: Any = None,
-    specific_humidity: Any = None,
-    ak: Any = None,
-    bk: Any = None,
-    surface_pressure: Any = None,
-    hybrid_coefficients: Any = None,
-    t_sfc: Any = None,
-    precip: Any = None,
+    pressure: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    t_sfc: ArrayLike | None = ...,
+    precip: ArrayLike | None = ...,
+    use_wet_bulb: bool = ...,
+    precip_threshold: float = ...,
+    axis: int | None = ...,
+    dim: str | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    thresholds: PtypeThresholds | Mapping[str, object] | str | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def diagnose_precipitation_type(
+    temperature: np.ndarray[Any, Any],
+    *,
+    pressure: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    t_sfc: ArrayLike | None = ...,
+    precip: ArrayLike | None = ...,
+    use_wet_bulb: bool = ...,
+    precip_threshold: float = ...,
+    axis: int | None = ...,
+    dim: str | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    thresholds: PtypeThresholds | Mapping[str, object] | str | None = ...,
+) -> NumpyArray: ...
+
+
+def diagnose_precipitation_type(
+    temperature: FieldLike,
+    *,
+    pressure: ArrayLike | None = None,
+    specific_humidity: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    t_sfc: ArrayLike | None = None,
+    precip: ArrayLike | None = None,
     use_wet_bulb: bool = True,
     precip_threshold: float = 0.0,
     axis: int | None = None,
     dim: str | None = None,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     auto_stream: bool | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-    thresholds: PtypeThresholds | Mapping[str, Any] | str | None = None,
-) -> Any:
+    thresholds: PtypeThresholds | Mapping[str, object] | str | None = None,
+) -> NumpyArray | xr.DataArray:
     """Diagnose precipitation type (OpenIFS ``PTYPE`` / WMO Code-Table 4.201).
 
     Returns integer WMO 4.201 codes:
@@ -1873,32 +2064,90 @@ def _ptype(
 # ===========================================================================
 
 
+@overload
 def diagnose_cloud_base(
-    cloud_cover: Any,
+    cloud_cover: xr.DataArray | xr.Dataset,
     *,
-    pressure: Any = None,
-    height: Any = None,
-    temperature: Any = None,
-    specific_humidity: Any = None,
-    ak: Any = None,
-    bk: Any = None,
-    surface_pressure: Any = None,
-    hybrid_coefficients: Any = None,
-    z_sfc: Any = None,
-    orography_geopotential: Any = None,
+    pressure: ArrayLike | None = ...,
+    height: ArrayLike | None = ...,
+    temperature: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    z_sfc: ArrayLike | None = ...,
+    orography_geopotential: ArrayLike | None = ...,
+    base_threshold: float = ...,
+    ceiling_threshold: float = ...,
+    lcl_fallback: bool = ...,
+    interpolate: bool = ...,
+    axis: int | None = ...,
+    dim: str | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def diagnose_cloud_base(
+    cloud_cover: np.ndarray[Any, Any],
+    *,
+    pressure: ArrayLike | None = ...,
+    height: ArrayLike | None = ...,
+    temperature: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    z_sfc: ArrayLike | None = ...,
+    orography_geopotential: ArrayLike | None = ...,
+    base_threshold: float = ...,
+    ceiling_threshold: float = ...,
+    lcl_fallback: bool = ...,
+    interpolate: bool = ...,
+    axis: int | None = ...,
+    dim: str | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> dict[str, NumpyArray]: ...
+
+
+def diagnose_cloud_base(
+    cloud_cover: FieldLike,
+    *,
+    pressure: ArrayLike | None = None,
+    height: ArrayLike | None = None,
+    temperature: ArrayLike | None = None,
+    specific_humidity: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    z_sfc: ArrayLike | None = None,
+    orography_geopotential: ArrayLike | None = None,
     base_threshold: float = 0.01,
     ceiling_threshold: float = 0.5,
     lcl_fallback: bool = False,
     interpolate: bool = False,
     axis: int | None = None,
     dim: str | None = None,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     auto_stream: bool | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-) -> Any:
+) -> xr.Dataset | dict[str, NumpyArray]:
     """Diagnose cloud base and BKN (> 4 octas) ceiling height [m].
 
     Supports hybrid model levels, pressure levels (hydrostatic height via ``t``/``q``

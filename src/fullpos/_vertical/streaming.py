@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace as dc_replace
 import numbers
-from typing import Any, Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeVar, cast, overload
 
 import numpy as np
 
@@ -54,6 +54,17 @@ from .config import (
     resolve_config_fields,
 )
 from .constants import ThermodynamicConstantsLike, coerce_constants
+
+if TYPE_CHECKING:
+    import os
+    import xarray as xr
+
+    from .._resource_budget import PlannerPolicy, ResourceBudget
+    from .._types import ArrayLike, NumpyArray
+    from ..interpolation.zarr_io import CooperativeHostLease, WorkerPoolPlan
+
+    class _MemoryEstimable(Protocol):
+        def estimate_memory_bytes(self, chunk_levels: int) -> Any: ...
 
 _NATIVE_CACHE: dict[str, Any] = {}
 
@@ -1232,13 +1243,33 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
         )
 
 
+@overload
 def finalize_budget(
-    moments: Mapping[str, Any],
-    du: Any,
-    dv: Any,
+    moments: Mapping[str, ArrayLike],
+    du: ArrayLike,
+    dv: ArrayLike,
+    *,
+    as_xarray: Literal[True],
+) -> xr.Dataset: ...
+
+
+@overload
+def finalize_budget(
+    moments: Mapping[str, ArrayLike],
+    du: ArrayLike,
+    dv: ArrayLike,
+    *,
+    as_xarray: Literal[False] = ...,
+) -> dict[str, NumpyArray]: ...
+
+
+def finalize_budget(
+    moments: Mapping[str, ArrayLike],
+    du: ArrayLike,
+    dv: ArrayLike,
     *,
     as_xarray: bool = False,
-) -> Any:
+) -> dict[str, NumpyArray] | xr.Dataset:
     """Reconstruct exact barotropically adjusted column budgets from 18 moments and ``(du, dv)``.
 
     Rationale: barotropic mass-flux correction ``(du, dv)`` is only known after
@@ -2127,9 +2158,9 @@ def adjust_vertical_chunk_levels(
     num_workers: int | None = None,
     extra_private_bytes: int = 0,
     shared_mmap_bytes: int = 0,
-    mem_info_override: Mapping[str, Any] | None = None,
-    policy: Any = None,
-) -> dict[str, Any]:
+    mem_info_override: Mapping[str, int | float] | None = None,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, object]:
     """Adjust ``vertical_chunk_levels`` between chunks under live RSS pressure."""
     _, policy_dict = resolve_planner_policy_dict(policy, get_active_resource_budget())
     if (
@@ -2258,7 +2289,7 @@ class AdaptiveVerticalChunker:
         )
         init_levels = (
             int(plan.vertical_chunk_levels)
-            if getattr(plan, "vertical_chunk_levels", None) is not None
+            if plan.vertical_chunk_levels is not None
             else (
                 int(budget.vertical_chunk_levels)
                 if budget is not None and budget.vertical_chunk_levels is not None
@@ -2315,7 +2346,7 @@ class AdaptiveVerticalChunker:
         )
         if adj["next_chunk_levels"] != self.chunk_levels or adj["action"] != "hold":
             self.history.append({"prev_chunk_levels": self.chunk_levels, **adj})
-        self.chunk_levels = max(1, int(adj["next_chunk_levels"]))
+        self.chunk_levels = max(1, int(cast(int, adj["next_chunk_levels"])))
         return adj
 
     def __iter__(self) -> Iterator[tuple[int, int]]:
@@ -2346,7 +2377,7 @@ class AdaptiveVerticalChunker:
 
 
 def plan_vertical_chunk_levels(
-    accumulator: Any,
+    accumulator: _MemoryEstimable,
     *,
     task_count: int | None = None,
     per_worker_base_bytes: int = 0,
@@ -2354,18 +2385,18 @@ def plan_vertical_chunk_levels(
     max_workers: int | None = None,
     threads_per_worker: int | None = None,
     max_mem: int | float | str | None = "auto",
-    mem_info_override: Mapping[str, Any] | None = None,
+    mem_info_override: Mapping[str, int | float] | None = None,
     shared_mmap_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int | None = None,
     prefer_physical_cores: bool | None = None,
     clamp_low_ram: bool | None = None,
-    cooperative_ledger: Any = None,
-    policy: Any = None,
+    cooperative_ledger: bool | str | os.PathLike[str] | CooperativeHostLease | None = None,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
     vertical_chunk_levels: int | None = None,
-    budget: Any = None,
+    budget: ResourceBudget | None = None,
     _memory_estimate: Mapping[str, int] | None = None,
-) -> Any:
+) -> WorkerPoolPlan:
     """Co-size ``num_workers``, ``rayon_threads_per_worker``, and ``vertical_chunk_levels``
     directly from ``accumulator.estimate_memory_bytes(1)`` via :func:`fullpos.plan_worker_pool`."""
     from ..interpolation.zarr_io import plan_worker_pool

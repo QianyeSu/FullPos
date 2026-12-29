@@ -45,6 +45,8 @@ import numpy as np
 if TYPE_CHECKING:
     import xarray as xr
 
+    from ._types import ArrayLike, NumpyArray, ScalarOrArray
+
 from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
 from ._xarray_compat import (
     import_xarray,
@@ -950,7 +952,7 @@ def ocean_potential_density(
     temperature: xr.DataArray,
     salinity: xr.DataArray,
     *,
-    pressure: Any = None,
+    pressure: ScalarOrArray | None = None,
     p_ref: float = 0.0,
     eos: str = "teos10",
     anomaly: bool = True,
@@ -965,28 +967,43 @@ def ocean_potential_density(
     temperature: np.ndarray[Any, Any],
     salinity: np.ndarray[Any, Any],
     *,
-    pressure: Any = None,
+    pressure: ScalarOrArray | None = None,
     p_ref: float = 0.0,
     eos: str = "teos10",
     anomaly: bool = True,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> np.ndarray[Any, Any]: ...
+) -> NumpyArray: ...
+
+
+@overload
+def ocean_potential_density(
+    temperature: ArrayLike,
+    salinity: ArrayLike,
+    *,
+    pressure: ScalarOrArray | None = None,
+    p_ref: float = 0.0,
+    eos: str = "teos10",
+    anomaly: bool = True,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> NumpyArray | xr.DataArray: ...
 
 
 def ocean_potential_density(
-    temperature: Any,
-    salinity: Any,
+    temperature: ArrayLike,
+    salinity: ArrayLike,
     *,
-    pressure: Any = None,
+    pressure: ScalarOrArray | None = None,
     p_ref: float = 0.0,
     eos: str = "teos10",
     anomaly: bool = True,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Compute seawater density ``rho`` or potential density anomaly ``sigma`` [kg m-3].
 
     Executes on the Pure-Rust Rayon-parallel kernel in ``fullpos._fullpos_rs`` with
@@ -1183,12 +1200,46 @@ def ocean_potential_density(
     return xr.DataArray(out, dims=template.dims, coords=coords, attrs=attrs, name=name)
 
 
+@overload
 def ocean_sigma_to_depth(
-    s_levels: Any,
-    bathymetry: Any,
+    s_levels: ArrayLike,
+    bathymetry: xr.DataArray,
     *,
-    ssh: Any = None,
-    cs: Any = None,
+    ssh: ArrayLike | None = ...,
+    cs: ArrayLike | None = ...,
+    hc: float = ...,
+    vtransform: int = ...,
+    positive: str = ...,
+    axis: int = ...,
+    keep_attrs: bool = ...,
+    chunk_size: int | Literal["auto"] | None = ...,
+    num_threads: int | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def ocean_sigma_to_depth(
+    s_levels: ArrayLike,
+    bathymetry: np.ndarray[Any, Any],
+    *,
+    ssh: ArrayLike | None = ...,
+    cs: ArrayLike | None = ...,
+    hc: float = ...,
+    vtransform: int = ...,
+    positive: str = ...,
+    axis: int = ...,
+    keep_attrs: bool = ...,
+    chunk_size: int | Literal["auto"] | None = ...,
+    num_threads: int | None = ...,
+) -> NumpyArray: ...
+
+
+def ocean_sigma_to_depth(
+    s_levels: ArrayLike,
+    bathymetry: ArrayLike,
+    *,
+    ssh: ArrayLike | None = None,
+    cs: ArrayLike | None = None,
     hc: float = 0.0,
     vtransform: int = 2,
     positive: str = "down",
@@ -1196,7 +1247,7 @@ def ocean_sigma_to_depth(
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Compute physical ocean depths from terrain-following ``sigma`` / ROMS ``s``-coordinates.
 
     Supports both simple linear sigma (``cs=None``) and stretched ROMS/NEMO
@@ -3426,22 +3477,22 @@ def ocean_vertical_interpolate(
     values: _OceanFieldT,
     *,
     target: str = "depth",
-    levels: Any = None,
-    source_depth: Any = None,
-    target_depth: Any = None,
-    source_edges: Any = None,
-    target_edges: Any = None,
-    source_thickness: Any = None,
-    target_thickness: Any = None,
-    density: Any = None,
-    temperature: Any = None,
-    salinity: Any = None,
+    levels: ArrayLike | None = None,
+    source_depth: ArrayLike | None = None,
+    target_depth: ArrayLike | None = None,
+    source_edges: ArrayLike | None = None,
+    target_edges: ArrayLike | None = None,
+    source_thickness: ArrayLike | None = None,
+    target_thickness: ArrayLike | None = None,
+    density: ArrayLike | None = None,
+    temperature: ArrayLike | None = None,
+    salinity: ArrayLike | None = None,
     p_ref: float | None = None,
     eos: str = "teos10",
     density_anomaly: bool = True,
-    bathymetry: Any = None,
-    ssh: Any = None,
-    cs: Any = None,
+    bathymetry: ArrayLike | None = None,
+    ssh: ArrayLike | None = None,
+    cs: ArrayLike | None = None,
     hc: float = 0.0,
     vtransform: int = 2,
     positive: str | bool | None = "auto",

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 import math
 import os
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
+
+from .._types import ArrayLike, FieldLike, GridLike, NumpyArray, ScalarOrArray
 
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
@@ -557,7 +559,7 @@ def grid_to_conservative_spec(grid) -> dict[str, Any]:
     )
 
 
-def grid_cell_areas(grid) -> np.ndarray:
+def grid_cell_areas(grid: GridLike) -> NumpyArray:
     """Return exact spherical cell solid angles [steradians] (sum = ``4*pi`` on global grids)."""
     if not isinstance(grid, Mapping):
         parsed = parse_grid(grid)
@@ -1194,10 +1196,10 @@ def conservative_interpolate(
 
 
 def conservative_interpolate(
-    values,
+    values: FieldLike | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike,
     order: int = 1,
     limiter: str | None = "barth_jespersen",
     property_preservation: str | None = None,
@@ -1208,8 +1210,8 @@ def conservative_interpolate(
     quantile: float | None = None,
     weighted_quantile: bool = False,
     disambiguate_max: bool = True,
-    src_mask=None,
-    source_mask=None,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
@@ -1217,9 +1219,9 @@ def conservative_interpolate(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
-):
+) -> FieldLike | xr.Dataset:
     """Area-weighted conservative regridding (`order=1` MIR ``gridbox`` or `order=2` monotone/FCT/CAAS).
 
     Supports Regular/Reduced Gaussian (``F``/``O``/``N``), Regular Lat-Lon (``LL``),
@@ -1680,36 +1682,41 @@ def mass_weighted_conservative_interpolate(
 
 
 def mass_weighted_conservative_interpolate(
-    values,
+    values: FieldLike | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid,
-    dp=None,
-    surface_pressure=None,
-    sp=None,
-    hybrid_coefficients=None,
-    a=None,
-    b=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike,
+    dp: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    sp: ArrayLike | None = None,
+    hybrid_coefficients: tuple[ArrayLike, ArrayLike] | Mapping[str, ArrayLike] | None = None,
+    a: ArrayLike | None = None,
+    b: ArrayLike | None = None,
     order: int = 1,
     limiter: str | None = "barth_jespersen",
     property_preservation: str | None = None,
     bounds: str = "local",
     min_val: float | None = None,
     max_val: float | None = None,
-    src_mask=None,
-    source_mask=None,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     axis: int | tuple[int, ...] = -1,
     level_axis: int | None = None,
     empty_dp: str | float = "nan",
     keep_attrs: bool = True,
-    variables=None,
+    variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     return_dp: bool = False,
+) -> (
+    FieldLike
+    | xr.Dataset
+    | tuple[FieldLike, FieldLike]
+    | tuple[xr.Dataset, xr.DataArray | dict[str, xr.DataArray]]
 ):
     """Mass-weighted conservative remapping of mixing-ratio/tracer fields ``q`` over layer thickness ``dp``.
 
@@ -2503,8 +2510,9 @@ def mass_weighted_conservative_interpolate(
                 values.ndim, list(leading_axes), leading_shape, level_axis
             )
             if orig_lev_ax is not None:
-                if len(values.chunks[orig_lev_ax]) > 1:
-                    values = values.rechunk({orig_lev_ax: -1})
+                dask_vals: Any = values
+                if len(dask_vals.chunks[orig_lev_ax]) > 1:
+                    values = dask_vals.rechunk({orig_lev_ax: -1})
                 if isinstance(chunks, Mapping) and orig_lev_ax in chunks:
                     eff_chunks = {k: v for k, v in chunks.items() if k != orig_lev_ax}
             ak, bk = _resolve_hybrid_ab_for_mass_weighted(
@@ -2751,23 +2759,23 @@ def caas_filter(
 
 
 def caas_filter(
-    values,
-    weights=None,
+    values: FieldLike | xr.Dataset,
+    weights: ArrayLike | None = None,
     *,
-    grid=None,
+    grid: GridLike | None = None,
     bounds: str | None = "global",
     min_val: float | None = None,
     max_val: float | None = None,
-    lo=None,
-    hi=None,
+    lo: ScalarOrArray | None = None,
+    hi: ScalarOrArray | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
-):
+) -> FieldLike | xr.Dataset:
     """Clip-And-Assured-Sum (CAAS) mass-conserving bounds filter over weights ``w_j``.
 
     Enforces ``[min_val, max_val]`` / ``bounds="global"`` / per-cell ``(lo, hi)`` while
@@ -3159,9 +3167,9 @@ def healpix_reorder(
 
 
 def healpix_reorder(
-    values,
+    values: FieldLike,
     *,
-    grid=None,
+    grid: str | HealpixGrid | Mapping[str, object] | None = None,
     nside: int | None = None,
     from_order: str | None = None,
     to_order: str = "nested",
@@ -3170,7 +3178,7 @@ def healpix_reorder(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-):
+) -> FieldLike:
     """Reorder HEALPix fields between ``"ring"`` and ``"nested"`` pixel ordering (native ``f32``/``f64``)."""
     _validate_chunk_size_arg(chunk_size, 1)
     fn = _load_native_fn("healpix_reorder_batch")
@@ -3347,12 +3355,12 @@ def healpix_interpolate(
 
 
 def healpix_interpolate(
-    values,
+    values: FieldLike | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid=None,
-    target_lats=None,
-    target_lons=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
     method: str = "bilinear",
     order: int | None = None,
     limiter: str | None = "barth_jespersen",
@@ -3368,9 +3376,9 @@ def healpix_interpolate(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
-):
+) -> FieldLike | xr.Dataset:
     """Interpolate to or from a HEALPix grid (``H<N>`` / ``HN<N>``) via native Pure-Rust kernels.
 
     Supports ``H <-> H``, ``H -> F/O/N/LL/Projected`` (or explicit ``target_lats``/``target_lons``),

@@ -21,9 +21,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from math import prod as _math_prod
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
+
+from .._types import ArrayLike, ChunkMapping, GridLike, NumpyArray
+
+if TYPE_CHECKING:
+    import xarray as xr
+    from ..regridder import Regridder
 
 from .._grid_utils import _referenced_grid_mapping_names, is_grid_mapping_coord
 from .._resource_budget import scoped_threads
@@ -86,7 +92,7 @@ _STALE_TARGET_ATTRS = frozenset(
 _VERTICAL_NATIVE_MOD = None
 
 
-def _get_vertical_native():
+def _get_vertical_native() -> Any:
     global _VERTICAL_NATIVE_MOD
     if _VERTICAL_NATIVE_MOD is None:
         add_native_runtime_dir()
@@ -117,11 +123,11 @@ def _scale_orography_to_geopotential(
 
 
 def _extract_hybrid_ab(
-    reference,
-    hybrid_coefficients,
+    reference: Any,
+    hybrid_coefficients: Any,
     nlev: int,
     *,
-    dataset=None,
+    dataset: Any = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     resolved = _resolve_hybrid_coeffs_from_context(
         reference,
@@ -161,7 +167,7 @@ def _slice_cols_1d(arr: np.ndarray | None, c0: int, c1: int) -> np.ndarray | Non
     return arr[c0:c1]
 
 
-def _iter_strided_col_windows(n_outer: int, n_inner: int, batch_cols: int):
+def _iter_strided_col_windows(n_outer: int, n_inner: int, batch_cols: int) -> Any:
     if n_inner <= batch_cols:
         step_o = max(1, batch_cols // max(1, n_inner))
         for o0 in range(0, n_outer, step_o):
@@ -338,42 +344,129 @@ def _apache_remap_batched(
     return t_buf, u_buf, v_buf, q_buf, tr_bufs, ps_tgt_buf
 
 
+@overload
 def apache_pressure_interpolate(
-    t,
-    u=None,
-    v=None,
-    q=None,
-    ak=None,
-    bk=None,
-    ps=None,
-    targets=None,
-    target_ps=None,
-    enable_lescale=None,
+    t: xr.Dataset,
+    u: ArrayLike | None = None,
+    v: ArrayLike | None = None,
+    q: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    ps: ArrayLike | None = None,
+    targets: ArrayLike | None = None,
+    target_ps: ArrayLike | None = None,
+    enable_lescale: bool | None = None,
     *,
     lescale: bool | None = None,
-    tracers=None,
-    target_ak=None,
-    target_bk=None,
-    source_orography=None,
-    target_orography=None,
-    pts1=None,
-    pts2=None,
+    tracers: Sequence[ArrayLike] | Sequence[str] | None = None,
+    target_ak: ArrayLike | None = None,
+    target_bk: ArrayLike | None = None,
+    source_orography: ArrayLike | str | None = None,
+    target_orography: ArrayLike | str | None = None,
+    pts1: ArrayLike | None = None,
+    pts2: ArrayLike | None = None,
     pdpblc: float = 0.0,
     orography_is_geopotential: bool = True,
     use_ctstar: bool | None = None,
     axis: int = -1,
-    levels=None,
-    variables=None,
+    levels: Sequence[float] | ArrayLike | None = None,
+    variables: Sequence[str] | str | None = None,
     chunks: dict[str, int] | None = None,
     chunk_size: int | None = None,
-    surface_pressure=None,
-    target_surface_pressure=None,
-    hybrid_coefficients=None,
+    surface_pressure: ArrayLike | str | None = None,
+    target_surface_pressure: ArrayLike | str | None = None,
+    hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     config: ApacheConfigLike = None,
+) -> xr.Dataset: ...
+
+
+@overload
+def apache_pressure_interpolate(
+    t: np.ndarray[Any, Any],
+    u: ArrayLike | None = None,
+    v: ArrayLike | None = None,
+    q: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    ps: ArrayLike | None = None,
+    targets: ArrayLike | None = None,
+    target_ps: ArrayLike | None = None,
+    enable_lescale: bool | None = None,
+    *,
+    lescale: bool | None = None,
+    tracers: Sequence[ArrayLike] | None = None,
+    target_ak: ArrayLike | None = None,
+    target_bk: ArrayLike | None = None,
+    source_orography: ArrayLike | None = None,
+    target_orography: ArrayLike | None = None,
+    pts1: ArrayLike | None = None,
+    pts2: ArrayLike | None = None,
+    pdpblc: float = 0.0,
+    orography_is_geopotential: bool = True,
+    use_ctstar: bool | None = None,
+    axis: int = -1,
+    levels: Sequence[float] | ArrayLike | None = None,
+    variables: Sequence[str] | str | None = None,
+    chunks: dict[str, int] | None = None,
+    chunk_size: int | None = None,
+    surface_pressure: ArrayLike | None = None,
+    target_surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
+    config: ApacheConfigLike = None,
+) -> (
+    tuple[NumpyArray, NumpyArray | None, NumpyArray | None, NumpyArray | None]
+    | tuple[NumpyArray, NumpyArray | None, NumpyArray | None, NumpyArray | None, list[NumpyArray]]
+): ...
+
+
+def apache_pressure_interpolate(
+    t: xr.Dataset | ArrayLike,
+    u: ArrayLike | None = None,
+    v: ArrayLike | None = None,
+    q: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    ps: ArrayLike | None = None,
+    targets: ArrayLike | None = None,
+    target_ps: ArrayLike | None = None,
+    enable_lescale: bool | None = None,
+    *,
+    lescale: bool | None = None,
+    tracers: Sequence[ArrayLike] | Sequence[str] | None = None,
+    target_ak: ArrayLike | None = None,
+    target_bk: ArrayLike | None = None,
+    source_orography: ArrayLike | str | None = None,
+    target_orography: ArrayLike | str | None = None,
+    pts1: ArrayLike | None = None,
+    pts2: ArrayLike | None = None,
+    pdpblc: float = 0.0,
+    orography_is_geopotential: bool = True,
+    use_ctstar: bool | None = None,
+    axis: int = -1,
+    levels: Sequence[float] | ArrayLike | None = None,
+    variables: Sequence[str] | str | None = None,
+    chunks: dict[str, int] | None = None,
+    chunk_size: int | None = None,
+    surface_pressure: ArrayLike | str | None = None,
+    target_surface_pressure: ArrayLike | str | None = None,
+    hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
+    max_mem: int | float | str | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+    constants: ThermodynamicConstantsLike = None,
+    config: ApacheConfigLike = None,
+) -> (
+    xr.Dataset
+    | tuple[NumpyArray, NumpyArray | None, NumpyArray | None, NumpyArray | None]
+    | tuple[NumpyArray, NumpyArray | None, NumpyArray | None, NumpyArray | None, list[NumpyArray]]
 ):
     """Coupled OpenIFS CY49R1 ``APACHE`` vertical interpolation with ``PORO1 != PORO2``.
 
@@ -486,12 +579,12 @@ def apache_pressure_interpolate(
 
     native = _get_vertical_native()
     oro1_arr = _scale_orography_to_geopotential(
-        source_orography,
+        None if source_orography is None else np.asarray(source_orography),
         orography_is_geopotential=orography_is_geopotential,
         g_val=g_val,
     )
     oro2_arr = _scale_orography_to_geopotential(
-        target_orography,
+        None if target_orography is None else np.asarray(target_orography),
         orography_is_geopotential=orography_is_geopotential,
         g_val=g_val,
     )
@@ -651,13 +744,13 @@ def apache_pressure_interpolate(
 
 
 def _surface_array_for_columns(
-    field,
+    field: Any,
     *,
     leading_without_v_dims: tuple[str, ...],
     leading_without_v_shape: tuple[int, ...],
     h_dims: tuple[str, ...],
     h_shape: tuple[int, ...],
-    regridder=None,
+    regridder: Any = None,
     chunk_size: int | None = None,
     allow_lnsp: bool = False,
     field_name: str = "surface",
@@ -736,7 +829,7 @@ def _surface_array_for_columns(
     )
 
 
-def _resolve_da_hdims_and_leading(da, grid, fallback_hdims: tuple[str, ...]):
+def _resolve_da_hdims_and_leading(da: Any, grid: Any, fallback_hdims: tuple[str, ...]) -> Any:
     from ..interpolation.regridder import _extract_da_horiz_dims
 
     try:
@@ -774,7 +867,7 @@ def _broadcast_surface_leading(
     return np.ascontiguousarray(bcast, dtype=np.float64)
 
 
-def _detect_dataset_var(ds, candidates: tuple[str, ...], *, require_hybrid_dim: str | None = None) -> str | None:
+def _detect_dataset_var(ds: Any, candidates: tuple[str, ...], *, require_hybrid_dim: str | None = None) -> str | None:
     for name in candidates:
         if name in ds.data_vars:
             da = ds[name]
@@ -793,7 +886,7 @@ def _detect_dataset_var(ds, candidates: tuple[str, ...], *, require_hybrid_dim: 
     return None
 
 
-def _make_coord_variable(xr_mod, name: str, dims: tuple[str, ...], values: np.ndarray, attrs: dict[str, Any]):
+def _make_coord_variable(xr_mod: Any, name: str, dims: tuple[str, ...], values: np.ndarray, attrs: dict[str, Any]) -> Any:
     if len(dims) == 1 and dims[0] == name:
         return xr_mod.IndexVariable(dims, values, attrs)
     return xr_mod.Variable(dims, values, attrs)
@@ -802,9 +895,9 @@ def _make_coord_variable(xr_mod, name: str, dims: tuple[str, ...], values: np.nd
 def _apply_regrid_grid_attrs(
     attrs: dict[str, Any],
     *,
-    regridder,
-    source_grid,
-    target_grid,
+    regridder: Any,
+    source_grid: Any,
+    target_grid: Any,
 ) -> dict[str, Any]:
     if regridder is None:
         return attrs
@@ -865,7 +958,7 @@ def _regrid_fields_to_target(
     q_in: np.ndarray | None,
     tr_ins: list[np.ndarray],
     *,
-    regridder,
+    regridder: Any,
     h_axes: tuple[int, ...],
     chunk_size: int | None,
     vector_3d: bool,
@@ -895,15 +988,15 @@ def _regrid_fields_to_target(
 
 
 def _build_3d_shared_coords(
-    ds,
+    ds: Any,
     *,
     leading_without_v: tuple[str, ...],
     v_out_dim: str,
     v_out_vals: np.ndarray,
     v_out_attrs: dict[str, Any],
     h_dims_in: tuple[str, ...],
-    regridder,
-    xr_mod,
+    regridder: Any,
+    xr_mod: Any,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Construct shared IndexVariable/Variable coords for fast zero-merge Dataset assembly."""
     coords: dict[str, Any] = {}
@@ -963,7 +1056,7 @@ def _build_3d_shared_coords(
 def _regrid_to_target(
     arr: np.ndarray,
     *,
-    regridder,
+    regridder: Any,
     h_axes: tuple[int, ...],
     chunk_size: int | None,
 ) -> np.ndarray:
@@ -976,9 +1069,9 @@ def _format_var_attrs(
     orig_attrs: dict[str, Any],
     *,
     keep_attrs: bool,
-    regridder,
-    source_grid,
-    target_grid,
+    regridder: Any,
+    source_grid: Any,
+    target_grid: Any,
     target_kind: str,
     lescale: bool,
     grib_pv: np.ndarray | None,
@@ -1024,8 +1117,8 @@ def _compute_target_sp(
     oro1: np.ndarray | None,
     oro2: np.ndarray | None,
     lead_shape: tuple[int, ...],
-    native,
-    constants=None,
+    native: Any,
+    constants: Any = None,
 ) -> np.ndarray:
     norm = method.strip().lower().replace("-", "_")
     if norm in {"none", "identity"}:
@@ -1084,7 +1177,7 @@ def _slice_lead_block(
 
 
 def _resolve_dataset_surface_pressure(
-    values,
+    values: Any,
     *,
     hybrid_dim: str,
     surface_pressure: Any,
@@ -1127,30 +1220,31 @@ def _resolve_dataset_surface_pressure(
     return sp_in, resolved_sp_var
 
 
+@overload
 def remap_model_levels_3d(
-    values,
+    values: xr.Dataset,
     *,
-    target_grid=None,
-    source_grid=None,
-    regridder=None,
+    target_grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    regridder: Regridder | None = None,
     method: str = "linear",
     ntrunc: int | None = None,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     chunk_size: int | None = None,
     missing_policy: str = "error",
-    hybrid_coefficients=None,
-    target_hybrid_coefficients=None,
-    target_pressure_levels=None,
-    surface_pressure=None,
-    target_surface_pressure=None,
-    source_orography=None,
-    target_orography=None,
+    hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
+    target_hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
+    target_pressure_levels: Sequence[float] | ArrayLike | None = None,
+    surface_pressure: ArrayLike | str | None = None,
+    target_surface_pressure: ArrayLike | str | None = None,
+    source_orography: ArrayLike | str | None = None,
+    target_orography: ArrayLike | str | None = None,
     orography_is_geopotential: bool = True,
     lescale: bool = True,
     pdpblc: float = 17500.0,
     sp_correction_method: str = "fpps",
-    variables=None,
-    tracers=None,
+    variables: Sequence[str] | str | None = None,
+    tracers: Sequence[str] | None = None,
     temperature_var: str | None = None,
     u_var: str | None = None,
     v_var: str | None = None,
@@ -1166,7 +1260,92 @@ def remap_model_levels_3d(
     max_mem: int | float | str | None = None,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
-):
+) -> xr.Dataset: ...
+
+
+@overload
+def remap_model_levels_3d(
+    values: Mapping[str, np.ndarray[Any, Any]],
+    *,
+    target_grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    regridder: Regridder | None = None,
+    method: str = "linear",
+    ntrunc: int | None = None,
+    chunks: ChunkMapping | int | None = None,
+    chunk_size: int | None = None,
+    missing_policy: str = "error",
+    hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
+    target_hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
+    target_pressure_levels: Sequence[float] | ArrayLike | None = None,
+    surface_pressure: ArrayLike | str | None = None,
+    target_surface_pressure: ArrayLike | str | None = None,
+    source_orography: ArrayLike | str | None = None,
+    target_orography: ArrayLike | str | None = None,
+    orography_is_geopotential: bool = True,
+    lescale: bool = True,
+    pdpblc: float = 17500.0,
+    sp_correction_method: str = "fpps",
+    variables: Sequence[str] | str | None = None,
+    tracers: Sequence[str] | None = None,
+    temperature_var: str | None = None,
+    u_var: str | None = None,
+    v_var: str | None = None,
+    q_var: str | None = None,
+    sp_var: str | None = None,
+    orography_var: str | None = None,
+    keep_attrs: bool = True,
+    vector_3d: bool = True,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    axis: int | tuple[int, ...] | None = None,
+    vertical_axis: int | None = None,
+    max_mem: int | float | str | None = None,
+    constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
+) -> dict[str, NumpyArray]: ...
+
+
+def remap_model_levels_3d(
+    values: xr.Dataset | Mapping[str, ArrayLike],
+    *,
+    target_grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    regridder: Regridder | None = None,
+    method: str = "linear",
+    ntrunc: int | None = None,
+    chunks: ChunkMapping | int | None = None,
+    chunk_size: int | None = None,
+    missing_policy: str = "error",
+    hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
+    target_hybrid_coefficients: tuple[ArrayLike, ArrayLike] | None = None,
+    target_pressure_levels: Sequence[float] | ArrayLike | None = None,
+    surface_pressure: ArrayLike | str | None = None,
+    target_surface_pressure: ArrayLike | str | None = None,
+    source_orography: ArrayLike | str | None = None,
+    target_orography: ArrayLike | str | None = None,
+    orography_is_geopotential: bool = True,
+    lescale: bool = True,
+    pdpblc: float = 17500.0,
+    sp_correction_method: str = "fpps",
+    variables: Sequence[str] | str | None = None,
+    tracers: Sequence[str] | None = None,
+    temperature_var: str | None = None,
+    u_var: str | None = None,
+    v_var: str | None = None,
+    q_var: str | None = None,
+    sp_var: str | None = None,
+    orography_var: str | None = None,
+    keep_attrs: bool = True,
+    vector_3d: bool = True,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    axis: int | tuple[int, ...] | None = None,
+    vertical_axis: int | None = None,
+    max_mem: int | float | str | None = None,
+    constants: ThermodynamicConstantsLike = None,
+    num_threads: int | None = None,
+) -> xr.Dataset | dict[str, NumpyArray]:
     """End-to-end OpenIFS ``927`` 3D terrain-following horizontal-vertical remapping.
 
     Combines in one pipeline:
@@ -1201,7 +1380,7 @@ def remap_model_levels_3d(
             parse_chunks_arg(chunks, None)
             with _budget_ctx(max_mem), scoped_threads(num_threads):
                 return _remap_mapping_3d(
-                    values,
+                    cast(Mapping[str, Any], values),
                     target_grid=target_grid,
                     source_grid=source_grid,
                     regridder=regridder,
@@ -1466,7 +1645,7 @@ def remap_model_levels_3d(
             else {"target_ak": ak_tgt, "target_bk": bk_tgt}
         )
 
-        def _prep_3d_arr(da, ref_shape: tuple[int, ...]) -> np.ndarray:
+        def _prep_3d_arr(da: Any, ref_shape: tuple[int, ...]) -> np.ndarray:
             da_t = da if da.dims == target_order else da.transpose(*target_order)
             if da_t.shape != ref_shape:
                 raise ValueError(f"variable {da.name!r} shape {da_t.shape} must match {t_name!r}")
@@ -1610,6 +1789,7 @@ def remap_model_levels_3d(
 
             tps_1d = None
             if target_surface_pressure is not None:
+                tps_raw: Any
                 if isinstance(target_surface_pressure, str):
                     tps_raw = values[target_surface_pressure]
                     tps_regridder = active_regridder
@@ -1751,7 +1931,7 @@ def remap_model_levels_3d(
         tc,
     )
 
-    def _var_attrs(orig, *, pv):
+    def _var_attrs(orig: Any, *, pv: Any) -> dict[str, Any]:
         return _format_var_attrs(
             orig,
             keep_attrs=keep_attrs,
@@ -1842,32 +2022,32 @@ def _prepare_mapping_surface(
 def _remap_mapping_3d(
     values: Mapping[str, Any],
     *,
-    target_grid,
-    source_grid,
-    regridder,
+    target_grid: Any,
+    source_grid: Any,
+    regridder: Any,
     method: str,
     ntrunc: int | None,
     chunk_size: int | None,
     missing_policy: str,
-    hybrid_coefficients,
-    target_hybrid_coefficients,
-    target_pressure_levels,
-    surface_pressure,
-    target_surface_pressure,
-    source_orography,
-    target_orography,
+    hybrid_coefficients: Any,
+    target_hybrid_coefficients: Any,
+    target_pressure_levels: Any,
+    surface_pressure: Any,
+    target_surface_pressure: Any,
+    source_orography: Any,
+    target_orography: Any,
     orography_is_geopotential: bool,
     lescale: bool,
     pdpblc: float,
     sp_correction_method: str,
-    tracers,
+    tracers: Any,
     vector_3d: bool,
     rotate_from_grid: bool,
     rotate_to_grid: bool,
     axis: int | tuple[int, ...] | None,
     vertical_axis: int | None,
-    native,
-    constants=None,
+    native: Any,
+    constants: Any = None,
 ) -> dict[str, np.ndarray]:
     """NumPy-only Mapping path for zero-xarray-import 3D 927 remapping."""
     g_val = gravity_for_constants(constants)

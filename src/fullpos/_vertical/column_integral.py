@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
@@ -64,6 +64,8 @@ from .constants import (
 
 if TYPE_CHECKING:
     import xarray as xr
+
+    from .._types import ArrayLike, ChunkMapping, FieldLike, NumpyArray, ScalarOrArray
 
 _PRESSURE_DIM_NAMES = frozenset(
     {"pressure", "plev", "isobaricInPa", "isobaricInhPa"}
@@ -1411,27 +1413,99 @@ def _find_dataset_var(ds: xr.Dataset, candidates: tuple[str, ...]) -> str | None
 # ---------------------------------------------------------------------------
 
 
+@overload
 def column_integral(
-    values,
-    pressure=None,
+    values: xr.Dataset,
+    pressure: ArrayLike | None = ...,
     *,
-    half_pressures=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    p_top=None,
-    p_bottom=None,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    divide_by_g: bool = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def column_integral(
+    values: xr.DataArray,
+    pressure: ArrayLike | None = ...,
+    *,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    divide_by_g: bool = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def column_integral(
+    values: np.ndarray[Any, Any],
+    pressure: ArrayLike | None = ...,
+    *,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    divide_by_g: bool = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> NumpyArray: ...
+
+
+def column_integral(
+    values: FieldLike,
+    pressure: ArrayLike | None = None,
+    *,
+    half_pressures: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    p_top: ScalarOrArray | None = None,
+    p_bottom: ScalarOrArray | None = None,
     divide_by_g: bool = True,
     skipna: bool = False,
     axis: int = -1,
     vertical_dim: str | None = None,
-    variables=None,
+    variables: Sequence[str] | str | None = None,
     chunks: dict[str, int] | int | None = None,
     auto_stream: bool | None = None,
     max_mem: int | float | str | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
-):
+) -> FieldLike:
     """Compute pressure-weighted vertical column integral ``(1/g) * integral X dp``.
 
     Executes the Pure-Rust, column-tiled, Rayon-parallel vertical integration engine in
@@ -2042,15 +2116,59 @@ def _can_v_stream_multi(
     return True
 
 
+@overload
 def diagnose_tcwv(
-    specific_humidity,
-    pressure=None,
+    specific_humidity: xr.DataArray | xr.Dataset,
+    pressure: ArrayLike | None = ...,
     *,
-    half_pressures=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    p_top=None,
-    p_bottom=None,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def diagnose_tcwv(
+    specific_humidity: np.ndarray[Any, Any],
+    pressure: ArrayLike | None = ...,
+    *,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> NumpyArray: ...
+
+
+def diagnose_tcwv(
+    specific_humidity: FieldLike,
+    pressure: ArrayLike | None = None,
+    *,
+    half_pressures: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    p_top: ScalarOrArray | None = None,
+    p_bottom: ScalarOrArray | None = None,
     skipna: bool = False,
     axis: int = -1,
     vertical_dim: str | None = None,
@@ -2060,7 +2178,7 @@ def diagnose_tcwv(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Diagnose Total Column Water Vapor ``TCWV = (1/g) * integral q dp`` [``kg m-2``].
 
     Accepts NumPy arrays (any ``axis``) or ``xarray.DataArray``/``Dataset`` (selecting
@@ -2182,17 +2300,65 @@ def diagnose_tcwv(
     return _reshape_collapsed(out, outer_shape, inner_shape)
 
 
+@overload
 def diagnose_ivt(
-    specific_humidity,
-    u=None,
-    v=None,
+    specific_humidity: xr.DataArray | xr.Dataset,
+    u: ArrayLike | None = ...,
+    v: ArrayLike | None = ...,
     *,
-    pressure=None,
-    half_pressures=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    p_top=None,
-    p_bottom=None,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def diagnose_ivt(
+    specific_humidity: np.ndarray[Any, Any],
+    u: ArrayLike | None = ...,
+    v: ArrayLike | None = ...,
+    *,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> tuple[NumpyArray, NumpyArray, NumpyArray]: ...
+
+
+def diagnose_ivt(
+    specific_humidity: FieldLike,
+    u: ArrayLike | None = None,
+    v: ArrayLike | None = None,
+    *,
+    pressure: ArrayLike | None = None,
+    half_pressures: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    p_top: ScalarOrArray | None = None,
+    p_bottom: ScalarOrArray | None = None,
     skipna: bool = False,
     axis: int = -1,
     vertical_dim: str | None = None,
@@ -2202,7 +2368,7 @@ def diagnose_ivt(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
-):
+) -> xr.Dataset | tuple[NumpyArray, NumpyArray, NumpyArray]:
     """Diagnose Integrated Vapor Transport ``(ivt_u, ivt_v, ivt)`` [``kg m-1 s-1``] in one fused pass.
 
     Computes ``ivt_u = (1/g) * integral (q * u) dp``, ``ivt_v = (1/g) * integral (q * v) dp``,
@@ -2506,20 +2672,76 @@ def _pack_energy_result(
     return dse_c
 
 
+@overload
 def diagnose_column_energy(
-    temperature,
-    specific_humidity=None,
+    temperature: xr.DataArray | xr.Dataset,
+    specific_humidity: ArrayLike | None = ...,
     *,
-    u=None,
-    v=None,
-    geopotential=None,
-    orography_geopotential=None,
-    pressure=None,
-    half_pressures=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    p_top=None,
-    p_bottom=None,
+    u: ArrayLike | None = ...,
+    v: ArrayLike | None = ...,
+    geopotential: ArrayLike | None = ...,
+    orography_geopotential: ArrayLike | None = ...,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    include_ke: bool | None = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def diagnose_column_energy(
+    temperature: np.ndarray[Any, Any],
+    specific_humidity: ArrayLike | None = ...,
+    *,
+    u: ArrayLike | None = ...,
+    v: ArrayLike | None = ...,
+    geopotential: ArrayLike | None = ...,
+    orography_geopotential: ArrayLike | None = ...,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    include_ke: bool | None = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    max_mem: int | float | str | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> NumpyArray | tuple[NumpyArray, ...]: ...
+
+
+def diagnose_column_energy(
+    temperature: FieldLike,
+    specific_humidity: ArrayLike | None = None,
+    *,
+    u: ArrayLike | None = None,
+    v: ArrayLike | None = None,
+    geopotential: ArrayLike | None = None,
+    orography_geopotential: ArrayLike | None = None,
+    pressure: ArrayLike | None = None,
+    half_pressures: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    p_top: ScalarOrArray | None = None,
+    p_bottom: ScalarOrArray | None = None,
     include_ke: bool | None = None,
     skipna: bool = False,
     axis: int = -1,
@@ -2530,7 +2752,7 @@ def diagnose_column_energy(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
-):
+) -> xr.Dataset | NumpyArray | tuple[NumpyArray, ...]:
     """Diagnose column-integrated Dry/Moist Static Energy and optional Kinetic Energy [``J m-2``].
 
     Uses OpenIFS CY49R1 ``YOMCST`` constants (``RCPD``, ``RLVTT``, ``RG``). When

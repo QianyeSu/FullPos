@@ -44,6 +44,9 @@ from ._weights import LoadedFpwWeights, _atomic_replace_file
 if TYPE_CHECKING:
     import xarray as xr
 
+    from .._types import GridLike
+    from .regridder import Regridder
+
 
 _AUX_FIELDS: tuple[tuple[str, str, str, Any], ...] = (
     ("area_a", "area_a", "src_grid_area", np.float64),
@@ -1023,15 +1026,15 @@ def export_scrip_weights(
 def load_esmf_weights(
     source: str | os.PathLike[str] | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
     nonlinear: str | None = None,
     missing_policy: str | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     method: str | None = None,
     budget: ResourceBudget | None = None,
     link_chunk_size: int | None = None,
-) -> Any:
+) -> Regridder:
     """Load a :class:`~fullpos.Regridder` from an ESMF or SCRIP/CDO weight file or Dataset."""
     return _build_regridder_from_sparse_ds(
         source,
@@ -1049,15 +1052,15 @@ def load_esmf_weights(
 def load_scrip_weights(
     source: str | os.PathLike[str] | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
     nonlinear: str | None = None,
     missing_policy: str | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     method: str | None = None,
     budget: ResourceBudget | None = None,
     link_chunk_size: int | None = None,
-) -> Any:
+) -> Regridder:
     """Load a :class:`~fullpos.Regridder` from a SCRIP/CDO or ESMF weight file or Dataset."""
     return _build_regridder_from_sparse_ds(
         source,
@@ -1073,7 +1076,7 @@ def load_scrip_weights(
 
 
 def save_esmf_weights(
-    regridder: Any,
+    regridder: Regridder,
     path: str | os.PathLike[str] | None = None,
     *,
     include_coords: bool = True,
@@ -1091,7 +1094,7 @@ def save_esmf_weights(
 
 
 def save_scrip_weights(
-    regridder: Any,
+    regridder: Regridder,
     path: str | os.PathLike[str] | None = None,
     *,
     include_coords: bool = True,

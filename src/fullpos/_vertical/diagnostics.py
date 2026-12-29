@@ -12,6 +12,8 @@ from .._xarray_compat import import_xarray, is_dataarray
 
 if TYPE_CHECKING:
     import xarray as xr
+
+    from .._types import ArrayLike
 from ..grids import (
     GaussianGrid,
     gaussian_latitudes,
@@ -224,7 +226,7 @@ def diagnose_potential_vorticity(
     source_grid: str | GaussianGrid | None = None,
     ntrunc: int | None = None,
     chunks: dict[str, int] | int | None = None,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     auto_stream: bool | None = None,
@@ -893,11 +895,11 @@ def _normalize_diagnostic_pressure_levels(levels) -> np.ndarray:
 def diagnose_geopotential(
     temperature: xr.DataArray,
     *,
-    levels,
+    levels: ArrayLike,
     surface_pressure: xr.DataArray,
     orography_geopotential: xr.DataArray,
     specific_humidity: xr.DataArray | None = None,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     height: bool = False,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
@@ -1061,7 +1063,7 @@ def diagnose_msl(
     *,
     orography_geopotential: xr.DataArray,
     temperature: xr.DataArray,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     qnh: bool = False,
     chunks: dict[str, int] | None = None,
     keep_attrs: bool = True,
@@ -1370,7 +1372,7 @@ def diagnose_relative_humidity(
     *,
     pressure: xr.DataArray | np.ndarray | None = None,
     surface_pressure: xr.DataArray | None = None,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     water_only: bool = False,
     clip: bool = True,
     rh_min: float = 0.0,

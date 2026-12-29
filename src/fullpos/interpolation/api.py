@@ -1,7 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, overload
+from collections.abc import Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
 
@@ -13,7 +13,7 @@ from .._grid_utils import (
     _normalize_horizontal_axes,
 )
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
-from .._types import GridLike
+from .._types import ArrayLike, AxisSpec, FieldLike, GridLike, NumpyArray, XarrayObject
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     CubedSphereGrid,
@@ -191,8 +191,8 @@ def regrid(
     target_grid: GridLike | None = None,
     method: str = "linear",
     polar_mode: str = "legacy",
-    variables: Any = None,
-    missing_value: Any = None,
+    variables: Sequence[str] | str | None = None,
+    missing_value: float | int | None = None,
     ntrunc: int | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -213,8 +213,8 @@ def regrid(
     target_grid: GridLike | None = None,
     method: str = "linear",
     polar_mode: str = "legacy",
-    variables: Any = None,
-    missing_value: Any = None,
+    variables: Sequence[str] | str | None = None,
+    missing_value: float | int | None = None,
     ntrunc: int | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -235,8 +235,8 @@ def regrid(
     target_grid: GridLike | None = None,
     method: str = "linear",
     polar_mode: str = "legacy",
-    variables: Any = None,
-    missing_value: Any = None,
+    variables: Sequence[str] | str | None = None,
+    missing_value: float | int | None = None,
     ntrunc: int | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -246,18 +246,18 @@ def regrid(
     skip_non_horizontal: bool = True,
     num_threads: int | None = None,
     **method_kwargs: Any,
-) -> np.ndarray: ...
+) -> NumpyArray: ...
 
 
 def regrid(
-    obj: Any,
+    obj: FieldLike,
     *,
     source_grid: GridLike | None = None,
     target_grid: GridLike | None = None,
     method: str = "linear",
     polar_mode: str = "legacy",
-    variables: Any = None,
-    missing_value: Any = None,
+    variables: Sequence[str] | str | None = None,
+    missing_value: float | int | None = None,
     ntrunc: int | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -267,7 +267,7 @@ def regrid(
     skip_non_horizontal: bool = True,
     num_threads: int | None = None,
     **method_kwargs: Any,
-) -> Any:
+) -> FieldLike:
     """Regrid xarray data between supported ECMWF Gaussian, regular lat/lon, regional projection, HEALPix, unstructured, and curvilinear grids.
 
     Parameters
@@ -1096,21 +1096,21 @@ def _regrid_impl(
 
 
 def regrid_values(
-    values,
+    values: ArrayLike,
     *,
-    source_grid,
-    target_grid,
-    ntrunc=None,
-    axis=-1,
+    source_grid: GridLike,
+    target_grid: GridLike,
+    ntrunc: int | None = None,
+    axis: AxisSpec = -1,
     chunk_size: ChunkSizeSpec = "auto",
-    missing_policy="error",
+    missing_policy: str = "error",
     nonlinear: str | None = None,
-    method="linear",
-    polar_mode="legacy",
-    missing_value=None,
+    method: str = "linear",
+    polar_mode: str = "legacy",
+    missing_value: float | int | None = None,
     num_threads: int | None = None,
-    **method_kwargs,
-):
+    **method_kwargs: Any,
+) -> NumpyArray:
     """Regrid NumPy-like values between supported ECMWF Gaussian, regular lat/lon, regional projection, HEALPix, unstructured, and curvilinear grids.
 
     ``axis`` identifies the horizontal dimension(s): a single packed reduced
@@ -1138,22 +1138,22 @@ def regrid_values(
 
 
 def _regrid_values_impl(
-    values,
+    values: Any,
     *,
-    source_grid,
-    target_grid,
-    ntrunc=None,
-    axis=-1,
+    source_grid: Any,
+    target_grid: Any,
+    ntrunc: int | None = None,
+    axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
-    missing_policy="error",
+    missing_policy: str = "error",
     nonlinear: str | None = None,
-    method="linear",
-    polar_mode="legacy",
-    missing_value=None,
+    method: str = "linear",
+    polar_mode: str = "legacy",
+    missing_value: Any = None,
     num_threads: int | None = None,
     _prepared_geom: Any = None,
-    **method_kwargs,
-):
+    **method_kwargs: Any,
+) -> Any:
     if _is_dask_array(values):
         regridder = Regridder(
             source_grid,
@@ -1228,7 +1228,7 @@ def _regrid_values_impl(
             allow_spectral_default=True,
         )
         horiz_method = "bilinear" if normalized in {"linear", "masked"} else method
-        return horizontal_interpolate(
+        return cast("Callable[..., FieldLike]", horizontal_interpolate)(
             values,
             source_grid=parse_grid(source_grid),
             target_grid=target_grid,
@@ -1276,7 +1276,7 @@ def _regrid_values_impl(
                     **horiz_pass_kwargs,
                 )
         horiz_method = "bilinear" if normalized == "linear" else method
-        return horizontal_interpolate(
+        return cast("Callable[..., FieldLike]", horizontal_interpolate)(
             values,
             source_grid=src_parsed,
             target_grid=tgt_parsed,
@@ -1320,7 +1320,7 @@ def _regrid_values_impl(
             missing_policy=missing_policy,
             allow_spectral_default=True,
         )
-        return horizontal_interpolate(
+        return cast("Callable[..., FieldLike]", horizontal_interpolate)(
             values,
             source_grid=parse_grid(source_grid),
             target_grid=parse_grid(target_grid),
@@ -1351,7 +1351,7 @@ def _regrid_values_impl(
     return regridder.regrid_values(values, axis=axis, num_threads=num_threads)
 
 
-def _is_non_gaussian_spectral_grid(source_grid, target_grid) -> bool:
+def _is_non_gaussian_spectral_grid(source_grid: Any, target_grid: Any) -> bool:
     return bool(
         is_projected_grid(target_grid)
         or (source_grid is not None and is_projected_grid(source_grid))
@@ -1372,8 +1372,8 @@ def spectral_regrid(
     *,
     source_grid: GridLike | None = None,
     target_grid: GridLike | None = None,
-    variables: Any = None,
-    missing_value: Any = None,
+    variables: Sequence[str] | str | None = None,
+    missing_value: float | int | None = None,
     ntrunc: int | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     missing_policy: str = "error",
@@ -1390,8 +1390,8 @@ def spectral_regrid(
     *,
     source_grid: GridLike | None = None,
     target_grid: GridLike | None = None,
-    variables: Any = None,
-    missing_value: Any = None,
+    variables: Sequence[str] | str | None = None,
+    missing_value: float | int | None = None,
     ntrunc: int | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     missing_policy: str = "error",
@@ -1403,12 +1403,12 @@ def spectral_regrid(
 
 
 def spectral_regrid(
-    obj: Any,
+    obj: XarrayObject,
     *,
     source_grid: GridLike | None = None,
     target_grid: GridLike | None = None,
-    variables: Any = None,
-    missing_value: Any = None,
+    variables: Sequence[str] | str | None = None,
+    missing_value: float | int | None = None,
     ntrunc: int | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     missing_policy: str = "error",
@@ -1416,7 +1416,7 @@ def spectral_regrid(
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
     num_threads: int | None = None,
-) -> Any:
+) -> XarrayObject:
     """Regrid xarray data between Gaussian grids with native ECTRANS.
 
     This is the explicit spectral-regridding entry point for Gaussian
@@ -1449,17 +1449,17 @@ def spectral_regrid(
 
 
 def spectral_regrid_values(
-    values,
+    values: ArrayLike,
     *,
-    source_grid,
-    target_grid,
-    ntrunc=None,
-    axis=-1,
+    source_grid: GridLike,
+    target_grid: GridLike,
+    ntrunc: int | None = None,
+    axis: AxisSpec = -1,
     chunk_size: ChunkSizeSpec = "auto",
-    missing_policy="error",
-    missing_value=None,
+    missing_policy: str = "error",
+    missing_value: float | int | None = None,
     num_threads: int | None = None,
-):
+) -> NumpyArray:
     """Regrid NumPy-like values between Gaussian grids with native ECTRANS."""
     if _is_non_gaussian_spectral_grid(source_grid, target_grid):
         raise ValueError(
@@ -1479,7 +1479,7 @@ def spectral_regrid_values(
     )
 
 
-def _detect_regular_latlon_source(obj, source_grid) -> RegularLatLonGrid | None:
+def _detect_regular_latlon_source(obj: Any, source_grid: Any) -> RegularLatLonGrid | None:
     if source_grid is not None:
         if is_regular_latlon_grid(source_grid):
             return parse_regular_latlon_grid(source_grid)
@@ -1502,14 +1502,14 @@ def _detect_regular_latlon_source(obj, source_grid) -> RegularLatLonGrid | None:
 
 
 def _regrid_from_regular_latlon(
-    obj,
+    obj: Any,
     *,
     source_grid: RegularLatLonGrid,
-    target_grid,
+    target_grid: Any,
     method: str,
     polar_mode: str = "legacy",
-    variables,
-    missing_value,
+    variables: Any,
+    missing_value: Any,
     missing_policy: str | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None,
@@ -1517,7 +1517,7 @@ def _regrid_from_regular_latlon(
     skip_non_horizontal: bool,
     num_threads: int | None = None,
     **horiz_pass_kwargs: Any,
-):
+) -> Any:
     normalized = str(method).lower().replace("-", "_")
     if normalized == "spectral":
         raise ValueError(
@@ -1574,15 +1574,15 @@ def _regrid_from_regular_latlon(
 
 
 def _regrid_regular_latlon(
-    obj,
+    obj: Any,
     *,
-    source_grid,
-    target: dict,
+    source_grid: Any,
+    target: dict[str, Any],
     method: str,
     polar_mode: str = "legacy",
-    variables,
-    missing_value=None,
-    ntrunc=None,
+    variables: Any,
+    missing_value: Any = None,
+    ntrunc: int | None = None,
     chunk_size: ChunkSizeSpec = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
@@ -1591,7 +1591,7 @@ def _regrid_regular_latlon(
     skip_non_horizontal: bool = True,
     num_threads: int | None = None,
     **horiz_pass_kwargs: Any,
-):
+) -> Any:
     normalized = str(method).lower().replace("-", "_")
     if normalized == "spectral":
         raise ValueError(
@@ -1694,23 +1694,23 @@ def _regrid_regular_latlon(
 
 
 def _maybe_promote_regular_ll_source(
-    obj,
+    obj: Any,
     *,
-    source_grid,
+    source_grid: Any,
     target_latitudes: np.ndarray,
     method: str,
     polar_mode: str,
     missing_value: Any,
     missing_policy: str,
     nonlinear: str | None,
-    variables,
-    ntrunc,
-    chunk_size,
+    variables: Any,
+    ntrunc: int | None,
+    chunk_size: ChunkSizeSpec,
     keep_attrs: bool,
     skip_non_horizontal: bool,
     num_threads: int | None = None,
     method_kwargs: dict[str, Any] | None = None,
-):
+) -> Any:
     if source_grid is None or is_regular_latlon_grid(source_grid):
         return obj, source_grid
     kw = method_kwargs or {}
@@ -1755,18 +1755,18 @@ def _maybe_promote_regular_ll_source(
 
 
 def _promote_source_if_regular_ll_needs_polar_coverage(
-    obj,
+    obj: Any,
     *,
-    source_grid,
+    source_grid: Any,
     target_latitudes: np.ndarray,
-    variables,
-    ntrunc,
-    chunk_size,
+    variables: Any,
+    ntrunc: int | None,
+    chunk_size: ChunkSizeSpec,
     missing_policy: str,
     keep_attrs: bool,
     skip_non_horizontal: bool,
     num_threads: int | None = None,
-):
+) -> Any:
     if source_grid is None or is_regular_latlon_grid(source_grid):
         return obj, source_grid
     grid = source_grid if isinstance(source_grid, GaussianGrid) else parse_grid(source_grid)
@@ -1821,7 +1821,7 @@ def _is_latlon_grid_spec(spec: Any) -> bool:
     return False
 
 
-def _parse_regular_latlon_target(target_grid) -> dict | None:
+def _parse_regular_latlon_target(target_grid: Any) -> dict[str, Any] | None:
     if isinstance(target_grid, RegularLatLonGrid):
         grid = target_grid
     elif is_regular_latlon_grid(target_grid):
@@ -1856,16 +1856,16 @@ def _parse_regular_latlon_target(target_grid) -> dict | None:
 
 
 def _finalize_regular_latlon_output(
-    out,
+    out: Any,
     *,
     latitudes: np.ndarray,
     longitudes: np.ndarray,
-    source_grid,
+    source_grid: Any,
     target_name: str,
     method: str,
     keep_attrs: bool,
     grid: RegularLatLonGrid | None = None,
-):
+) -> Any:
     from .._grid_utils import _referenced_grid_mapping_names, _strip_grid_mapping_coords
 
     refs = _referenced_grid_mapping_names(out)
@@ -1913,7 +1913,7 @@ def _finalize_regular_latlon_output(
     return out
 
 
-def _assign_regular_latlon_dims(out, *, latitudes: np.ndarray, longitudes: np.ndarray):
+def _assign_regular_latlon_dims(out: Any, *, latitudes: np.ndarray, longitudes: np.ndarray) -> Any:
     rename = {}
     if "target_y" in out.dims:
         rename["target_y"] = "latitude"
@@ -1945,7 +1945,7 @@ def _copy_safe_coords(source: xr.Dataset, target: xr.Dataset) -> None:
     _copy_non_horiz_coords(source, target, horiz_dims=_HORIZONTAL_DIM_NAMES, drop_grid_mapping=True)
 
 
-def _regular_ll_history(*, source_grid, target_name: str, method: str) -> str:
+def _regular_ll_history(*, source_grid: Any, target_name: str, method: str) -> str:
     return (
         f"fullpos regrid source_grid={_grid_name(source_grid)} "
         f"target_grid={target_name} method={method}"
@@ -1953,24 +1953,24 @@ def _regular_ll_history(*, source_grid, target_name: str, method: str) -> str:
 
 
 def _regrid_chunked(
-    obj,
+    obj: Any,
     *,
-    source_grid,
-    target_grid,
+    source_grid: Any,
+    target_grid: Any,
     method: str,
     polar_mode: str,
-    variables,
-    missing_value,
-    ntrunc,
-    chunk_size,
+    variables: Any,
+    missing_value: Any,
+    ntrunc: int | None,
+    chunk_size: ChunkSizeSpec,
     chunks: dict[str, int] | None,
     missing_policy: str,
     nonlinear: str | None,
     keep_attrs: bool,
     skip_non_horizontal: bool,
     num_threads: int | None = None,
-    **method_kwargs,
-):
+    **method_kwargs: Any,
+) -> Any:
     if chunks:
         valid_chunks = {k: v for k, v in chunks.items() if k in obj.dims}
         if valid_chunks:

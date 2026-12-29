@@ -63,6 +63,8 @@ from .native import load_native_fn
 if TYPE_CHECKING:
     import xarray as xr
 
+    from ._types import ArrayLike, NumpyArray
+
 _NATIVE_FN_CACHE: dict[str, Any] = {}
 
 _SCHMIDT_ATTR_KEYS: frozenset[str] = frozenset(
@@ -95,7 +97,7 @@ _LON_ATTRS: dict[str, str] = {
 }
 
 
-def _load_native_fn(name: str):
+def _load_native_fn(name: str) -> Any:
     cached = _NATIVE_FN_CACHE.get(name)
     if cached is not None:
         return cached
@@ -779,11 +781,11 @@ def schmidt_map_factor(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    lon: ArrayLike | None = None,
+    lat: ArrayLike | None = None,
     coord_type: str = "computational",
     per_lat: bool = False,
-) -> np.ndarray:
+) -> NumpyArray:
     """Return the Schmidt conformal Jacobian map factor ``M`` (``RSTRET >= 1.0``).
 
     When ``grid`` is supplied (and ``lon``/``lat`` are ``None``), evaluates ``M(mu')``
@@ -832,11 +834,11 @@ def schmidt_coordinates(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    lon: ArrayLike | None = None,
+    lat: ArrayLike | None = None,
     direction: str = "comp_to_geo",
     as_dataset: bool = False,
-) -> dict[str, np.ndarray] | xr.Dataset:
+) -> dict[str, NumpyArray] | xr.Dataset:
     """Compute tilted/stretched Schmidt conformal coordinates, map factor ``M``,
     and local wind compass rotation ``(cos_alpha, sin_alpha)``.
 
@@ -907,8 +909,8 @@ def schmidt_rotate_winds(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    lon: ArrayLike | None = None,
+    lat: ArrayLike | None = None,
     coord_type: str = "computational",
     inverse: bool = False,
     direction: str | None = None,
@@ -928,8 +930,8 @@ def schmidt_rotate_winds(
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    lon: ArrayLike | None = None,
+    lat: ArrayLike | None = None,
     coord_type: str = "computational",
     inverse: bool = False,
     direction: str | None = None,
@@ -937,19 +939,19 @@ def schmidt_rotate_winds(
     axis: int | tuple[int, ...] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
+) -> tuple[NumpyArray, NumpyArray]: ...
 
 
 def schmidt_rotate_winds(
-    u: np.ndarray | xr.DataArray,
-    v: np.ndarray | xr.DataArray,
+    u: np.ndarray[Any, Any] | xr.DataArray,
+    v: np.ndarray[Any, Any] | xr.DataArray,
     *,
     grid: str | GaussianGrid | None = None,
     rstret: float = 1.0,
     lon_p: float = 0.0,
     lat_p: float = 90.0,
-    lon: Any = None,
-    lat: Any = None,
+    lon: ArrayLike | None = None,
+    lat: ArrayLike | None = None,
     coord_type: str = "computational",
     inverse: bool = False,
     direction: str | None = None,
@@ -957,7 +959,7 @@ def schmidt_rotate_winds(
     axis: int | tuple[int, ...] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> tuple[np.ndarray | xr.DataArray, np.ndarray | xr.DataArray]:
+) -> tuple[NumpyArray | xr.DataArray, NumpyArray | xr.DataArray]:
     """Rotate horizontal wind pair ``(u, v)`` between geographic and computational Schmidt frames.
 
     When ``inverse=False`` (or ``direction="geo_to_comp"``): rotates geographic

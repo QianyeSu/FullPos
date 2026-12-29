@@ -71,6 +71,38 @@ warn_unused_ignores = true
 ignore_missing_imports = true
 files = ["src/fullpos", "tools"]
 
+[[tool.mypy.overrides]]
+module = [
+    "fullpos",
+    "fullpos._types",
+    "fullpos._runtime_config",
+    "fullpos.api",
+    "fullpos.errors",
+    "fullpos.filters",
+    "fullpos.filters.io",
+    "fullpos.interpolation",
+    "fullpos.interpolation.api",
+    "fullpos.lam_ezone",
+    "fullpos.mass_correction",
+    "fullpos.native",
+    "fullpos.ocean",
+    "fullpos.ocean_cgrid",
+    "fullpos.physics",
+    "fullpos._physics.*",
+    "fullpos.regridder",
+    "fullpos.schmidt",
+    "fullpos.surface",
+    "fullpos.vertical",
+    "fullpos._vertical.api",
+    "fullpos._vertical.hybrid_dynamics",
+    "fullpos._vertical.remap_927",
+    "fullpos._vertical.vfe",
+    "fullpos._vertical.weather",
+    "fullpos.xarray_accessor",
+]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+
 [tool.ruff]
 target-version = "py310"
 extend-exclude = ["extern", "tools/archive", "rust/target", "target", "vendor"]

@@ -4,11 +4,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields
 from functools import partial
 import math
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 
 import numpy as np
 
 from ._physics._dispatch import _shapes_compatible, _validate_shared_dataarray_coords
+from ._types import ArrayLike, FieldLike, NumpyArray
 
 from ._grid_utils import (
     _chunk_slices,
@@ -570,12 +571,12 @@ def masked_regrid_data_array(
     source_grid: str | GaussianGrid | RegularLatLonGrid,
     target_grid: str | GaussianGrid | RegularLatLonGrid,
     chunk_size: int | Literal["auto"] | None = "auto",
-    missing_value=None,
+    missing_value: float | None = None,
     keep_attrs: bool = True,
     method: str = "bilinear",
     shape_preserving: bool = False,
-    source_mask=None,
-    target_mask=None,
+    source_mask: ArrayLike | None = None,
+    target_mask: ArrayLike | None = None,
     average_radius: int = 1,
     fallback_radius: int = 0,
     missing_policy: str | None = None,
@@ -635,7 +636,7 @@ def masked_regrid_data_array(
             )
         aligned_source_mask = aligned_raw
     elif source_mask is not None:
-        sm_raw = source_mask if is_dask_array(source_mask) else np.asarray(source_mask, dtype=bool)
+        sm_raw: Any = source_mask if is_dask_array(source_mask) else np.asarray(source_mask, dtype=bool)
         if sm_raw.shape == expected_hshape:
             aligned_source_mask = sm_raw
         elif sm_raw.ndim == 1 and sm_raw.size == src_grid.size:
@@ -769,11 +770,11 @@ def masked_regrid_chunks(
     source_grid: str | GaussianGrid | RegularLatLonGrid,
     target_grid: str | GaussianGrid | RegularLatLonGrid,
     chunk_size: int | Literal["auto"] | None = "auto",
-    missing_value=None,
+    missing_value: float | None = None,
     method: str = "bilinear",
     shape_preserving: bool = False,
-    source_mask=None,
-    target_mask=None,
+    source_mask: ArrayLike | None = None,
+    target_mask: ArrayLike | None = None,
     average_radius: int = 1,
     fallback_radius: int = 0,
     missing_policy: str | None = None,
@@ -1001,14 +1002,14 @@ def masked_regrid_chunks(
 
 
 def _output_attrs(
-    attrs,
+    attrs: Mapping[str, Any],
     source_grid: GaussianGrid | RegularLatLonGrid,
     target_grid: GaussianGrid | RegularLatLonGrid,
     *,
     keep_attrs: bool,
     method: str,
     chunk_size: int | Literal["auto"] | None,
-) -> dict:
+) -> dict[str, Any]:
     out = dict(attrs) if keep_attrs else {}
     if isinstance(source_grid, GaussianGrid):
         out = preserve_source_grid_attrs(out, source_grid)
@@ -1088,7 +1089,7 @@ def _as_raw(val: Any) -> Any:
     return _align_da_to_ref_raw(val, None)
 
 
-def _wrap_like(arr: Any, template, name: str | None = None):
+def _wrap_like(arr: Any, template: Any, name: str | None = None) -> Any:
     if is_dataarray(template):
         xr = import_xarray()
         return xr.DataArray(
@@ -1365,15 +1366,16 @@ def _run_dict_slabbed(
         return kernel_fn(_bcast_slice())
 
 
+@overload
 def correct_surface_orography(
-    source_orography,
-    target_orography,
+    source_orography: xr.DataArray,
+    target_orography: xr.DataArray | ArrayLike,
     *,
-    sp=None,
-    t2m=None,
-    ts=None,
-    q2m=None,
-    rh2m=None,
+    sp: ArrayLike | None = None,
+    t2m: ArrayLike | None = None,
+    ts: ArrayLike | None = None,
+    q2m: ArrayLike | None = None,
+    rh2m: ArrayLike | None = None,
     lapse_rate: float = -0.0065,
     orography_is_geopotential: bool = True,
     water_only: bool = False,
@@ -1385,7 +1387,54 @@ def correct_surface_orography(
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     moist_constants: MoistThermoConstantsLike = None,
-):
+) -> dict[str, xr.DataArray]: ...
+
+
+@overload
+def correct_surface_orography(
+    source_orography: np.ndarray[Any, Any],
+    target_orography: np.ndarray[Any, Any],
+    *,
+    sp: np.ndarray[Any, Any] | None = None,
+    t2m: np.ndarray[Any, Any] | None = None,
+    ts: np.ndarray[Any, Any] | None = None,
+    q2m: np.ndarray[Any, Any] | None = None,
+    rh2m: np.ndarray[Any, Any] | None = None,
+    lapse_rate: float = -0.0065,
+    orography_is_geopotential: bool = True,
+    water_only: bool = False,
+    clip_humidity: bool = True,
+    rh_percent: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    constants: ThermodynamicConstantsLike = None,
+    surface_constants: SurfaceLayerConstantsLike = None,
+    moist_constants: MoistThermoConstantsLike = None,
+) -> dict[str, NumpyArray]: ...
+
+
+def correct_surface_orography(
+    source_orography: ArrayLike,
+    target_orography: ArrayLike,
+    *,
+    sp: ArrayLike | None = None,
+    t2m: ArrayLike | None = None,
+    ts: ArrayLike | None = None,
+    q2m: ArrayLike | None = None,
+    rh2m: ArrayLike | None = None,
+    lapse_rate: float = -0.0065,
+    orography_is_geopotential: bool = True,
+    water_only: bool = False,
+    clip_humidity: bool = True,
+    rh_percent: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    constants: ThermodynamicConstantsLike = None,
+    surface_constants: SurfaceLayerConstantsLike = None,
+    moist_constants: MoistThermoConstantsLike = None,
+) -> dict[str, NumpyArray] | dict[str, xr.DataArray] | dict[str, NumpyArray | xr.DataArray]:
     """Apply OpenIFS CY49R1 surface/screen-level orography-difference corrections.
 
     Adjusts any supplied combination of ``sp`` (hydrostatic surface pressure),
@@ -1514,12 +1563,13 @@ def correct_surface_orography(
     }
 
 
+@overload
 def clip_physical_fields(
-    fields,
+    fields: xr.Dataset,
     field_kind: str | None = None,
     *,
-    lsm=None,
-    surface_temperature=None,
+    lsm: ArrayLike | None = None,
+    surface_temperature: ArrayLike | None = None,
     min_val: float | None = None,
     max_val: float | None = None,
     sea_val: float | None = None,
@@ -1528,7 +1578,96 @@ def clip_physical_fields(
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
-):
+) -> xr.Dataset: ...
+
+
+@overload
+def clip_physical_fields(
+    fields: xr.DataArray,
+    field_kind: str | None = None,
+    *,
+    lsm: ArrayLike | None = None,
+    surface_temperature: ArrayLike | None = None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    sea_val: float | None = None,
+    threshold: float | None = None,
+    field_kinds: dict[str, str] | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> xr.DataArray: ...
+
+
+@overload
+def clip_physical_fields(
+    fields: np.ndarray[Any, Any],
+    field_kind: str | None = None,
+    *,
+    lsm: ArrayLike | None = None,
+    surface_temperature: ArrayLike | None = None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    sea_val: float | None = None,
+    threshold: float | None = None,
+    field_kinds: dict[str, str] | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> NumpyArray: ...
+
+
+@overload
+def clip_physical_fields(
+    fields: dict[str, xr.DataArray],
+    field_kind: str | None = None,
+    *,
+    lsm: ArrayLike | None = None,
+    surface_temperature: ArrayLike | None = None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    sea_val: float | None = None,
+    threshold: float | None = None,
+    field_kinds: dict[str, str] | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> dict[str, xr.DataArray]: ...
+
+
+@overload
+def clip_physical_fields(
+    fields: dict[str, np.ndarray[Any, Any]],
+    field_kind: str | None = None,
+    *,
+    lsm: ArrayLike | None = None,
+    surface_temperature: ArrayLike | None = None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    sea_val: float | None = None,
+    threshold: float | None = None,
+    field_kinds: dict[str, str] | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> dict[str, NumpyArray]: ...
+
+
+def clip_physical_fields(
+    fields: FieldLike | dict[str, NumpyArray] | dict[str, xr.DataArray] | ArrayLike,
+    field_kind: str | None = None,
+    *,
+    lsm: ArrayLike | None = None,
+    surface_temperature: ArrayLike | None = None,
+    min_val: float | None = None,
+    max_val: float | None = None,
+    sea_val: float | None = None,
+    threshold: float | None = None,
+    field_kinds: dict[str, str] | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> FieldLike | dict[str, NumpyArray] | dict[str, xr.DataArray] | dict[str, NumpyArray | xr.DataArray]:
     """Apply authentic OpenIFS CY49R1 physical bounds & land/sea consistency clipping.
 
     Supports:
@@ -1664,18 +1803,19 @@ def clip_physical_fields(
     return _clip_one(fields, field_kind, fields)
 
 
+@overload
 def diagnose_surface_achmt(
-    t_low,
-    q_low,
-    u_low,
-    v_low,
-    ts,
-    qs,
-    z0m,
-    z0h,
+    t_low: xr.DataArray,
+    q_low: ArrayLike,
+    u_low: ArrayLike,
+    v_low: ArrayLike,
+    ts: ArrayLike,
+    qs: ArrayLike,
+    z0m: ArrayLike,
+    z0h: ArrayLike,
     *,
-    z_low=None,
-    p_surf=None,
+    z_low: ArrayLike | None = None,
+    p_surf: ArrayLike | None = None,
     screen_height_t: float = 2.0,
     screen_height_u: float = 10.0,
     default_z_low: float = 10.0,
@@ -1687,7 +1827,60 @@ def diagnose_surface_achmt(
     constants: ThermodynamicConstantsLike = None,
     surface_constants: SurfaceLayerConstantsLike = None,
     moist_constants: MoistThermoConstantsLike = None,
-):
+) -> xr.Dataset | dict[str, xr.DataArray]: ...
+
+
+@overload
+def diagnose_surface_achmt(
+    t_low: np.ndarray[Any, Any],
+    q_low: ArrayLike,
+    u_low: ArrayLike,
+    v_low: ArrayLike,
+    ts: ArrayLike,
+    qs: ArrayLike,
+    z0m: ArrayLike,
+    z0h: ArrayLike,
+    *,
+    z_low: ArrayLike | None = None,
+    p_surf: ArrayLike | None = None,
+    screen_height_t: float = 2.0,
+    screen_height_u: float = 10.0,
+    default_z_low: float = 10.0,
+    default_p_surf: float = 101325.0,
+    water_only: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    constants: ThermodynamicConstantsLike = None,
+    surface_constants: SurfaceLayerConstantsLike = None,
+    moist_constants: MoistThermoConstantsLike = None,
+) -> dict[str, NumpyArray]: ...
+
+
+def diagnose_surface_achmt(
+    t_low: ArrayLike,
+    q_low: ArrayLike,
+    u_low: ArrayLike,
+    v_low: ArrayLike,
+    ts: ArrayLike,
+    qs: ArrayLike,
+    z0m: ArrayLike,
+    z0h: ArrayLike,
+    *,
+    z_low: ArrayLike | None = None,
+    p_surf: ArrayLike | None = None,
+    screen_height_t: float = 2.0,
+    screen_height_u: float = 10.0,
+    default_z_low: float = 10.0,
+    default_p_surf: float = 101325.0,
+    water_only: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    constants: ThermodynamicConstantsLike = None,
+    surface_constants: SurfaceLayerConstantsLike = None,
+    moist_constants: MoistThermoConstantsLike = None,
+) -> dict[str, NumpyArray] | dict[str, xr.DataArray] | xr.Dataset:
     """Diagnose screen-level 2 m (``t2m``, ``q2m``, ``rh2m``) and 10 m (``u10m``, ``v10m``,
     ``wind_speed_10m``) fields via OpenIFS ``FPACHMT`` Monin–Obukhov surface-layer similarity.
 
@@ -1933,17 +2126,59 @@ def _lazy_modify_precip(
     return dask_da.map_blocks(_blk, d_ready, dtype=work_dtype, chunks=d_ready.chunks)
 
 
+@overload
 def modify_precipitation_field(
-    values,
+    values: xr.Dataset,
     *,
     source_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
-    source_pl=None,
+    source_pl: ArrayLike | None = None,
     axis: int | tuple[int, ...] | None = None,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
-):
+) -> xr.Dataset: ...
+
+
+@overload
+def modify_precipitation_field(
+    values: xr.DataArray,
+    *,
+    source_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
+    source_pl: ArrayLike | None = None,
+    axis: int | tuple[int, ...] | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> xr.DataArray: ...
+
+
+@overload
+def modify_precipitation_field(
+    values: np.ndarray[Any, Any],
+    *,
+    source_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
+    source_pl: ArrayLike | None = None,
+    axis: int | tuple[int, ...] | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> NumpyArray: ...
+
+
+def modify_precipitation_field(
+    values: FieldLike | ArrayLike,
+    *,
+    source_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
+    source_pl: ArrayLike | None = None,
+    axis: int | tuple[int, ...] | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+) -> FieldLike:
     """Apply OpenIFS CY49R1 ``FPMODPREC`` precipitation pre-modification prior to horizontal interpolation.
 
     For each grid point:
@@ -2033,13 +2268,14 @@ def modify_precipitation_field(
     if is_dask_array(values):
         import dask.array as dask_da
 
+        dask_vals: Any = values
         if pl_arr is not None:
             npts = int(pl_arr.sum())
             ax = -1 if axis is None else (int(axis[0]) if isinstance(axis, tuple) else int(axis))
-            ax_norm = ax + values.ndim if ax < 0 else ax
-            if values.shape[ax_norm] != npts:
-                raise ValueError(f"packed axis size {values.shape[ax_norm]} does not match sum(source_pl)={npts}")
-            moved = dask_da.moveaxis(values, ax_norm, -1) if ax_norm != values.ndim - 1 else values
+            ax_norm = ax + dask_vals.ndim if ax < 0 else ax
+            if dask_vals.shape[ax_norm] != npts:
+                raise ValueError(f"packed axis size {dask_vals.shape[ax_norm]} does not match sum(source_pl)={npts}")
+            moved = dask_da.moveaxis(dask_vals, ax_norm, -1) if ax_norm != dask_vals.ndim - 1 else dask_vals
             out_d = _lazy_modify_precip(
                 moved,
                 tail_ndim=1,
@@ -2050,12 +2286,12 @@ def modify_precipitation_field(
                 budget=budget,
                 policy=policy,
             )
-            return dask_da.moveaxis(out_d, -1, ax_norm) if ax_norm != values.ndim - 1 else out_d
-        if values.ndim < 2:
+            return dask_da.moveaxis(out_d, -1, ax_norm) if ax_norm != dask_vals.ndim - 1 else out_d
+        if dask_vals.ndim < 2:
             raise ValueError("regular modify_precipitation_field requires at least 2D array (nlat, nlon) or source_pl")
-        axes_norm = _normalize_horizontal_axes(values.ndim, 2, axis)
-        tail_shape = (int(values.shape[axes_norm[0]]), int(values.shape[axes_norm[1]]))
-        moved, lshape, iperm, _ = _lazy_move_axes_to_end(values, tail_shape, axes_norm)
+        axes_norm = _normalize_horizontal_axes(dask_vals.ndim, 2, axis)
+        tail_shape = (int(dask_vals.shape[axes_norm[0]]), int(dask_vals.shape[axes_norm[1]]))
+        moved, lshape, iperm, _ = _lazy_move_axes_to_end(dask_vals, tail_shape, axes_norm)
         out_d = _lazy_modify_precip(
             moved,
             tail_ndim=2,
@@ -2298,18 +2534,19 @@ def _detect_sim_ref_vertical_dim(da: Any, vertical_dim: str | None, axis: int) -
     return str(da.dims[ax])
 
 
+@overload
 def diagnose_sim_ref_max(
-    reflectivity,
+    reflectivity: xr.Dataset,
     *,
-    geopotential=None,
-    orography=None,
+    geopotential: ArrayLike | str | None = None,
+    orography: ArrayLike | str | None = None,
     max_height_m: float | None = None,
     gravity: float | None = None,
     geopotential_is_geopotential: bool | None = None,
     orography_is_geopotential: bool | None = None,
     clip_non_negative: bool | None = None,
     min_val: float | None = None,
-    config: SimRefMaxConfig | Mapping[str, Any] | str | None = None,
+    config: SimRefMaxConfig | Mapping[str, float | bool] | str | None = None,
     axis: int = -1,
     vertical_dim: str | None = None,
     keep_attrs: bool = True,
@@ -2317,7 +2554,75 @@ def diagnose_sim_ref_max(
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
     num_threads: int | None = None,
-):
+) -> xr.DataArray: ...
+
+
+@overload
+def diagnose_sim_ref_max(
+    reflectivity: xr.DataArray,
+    *,
+    geopotential: ArrayLike | str | None = None,
+    orography: ArrayLike | str | None = None,
+    max_height_m: float | None = None,
+    gravity: float | None = None,
+    geopotential_is_geopotential: bool | None = None,
+    orography_is_geopotential: bool | None = None,
+    clip_non_negative: bool | None = None,
+    min_val: float | None = None,
+    config: SimRefMaxConfig | Mapping[str, float | bool] | str | None = None,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
+) -> xr.DataArray: ...
+
+
+@overload
+def diagnose_sim_ref_max(
+    reflectivity: np.ndarray[Any, Any],
+    *,
+    geopotential: ArrayLike | None = None,
+    orography: ArrayLike | None = None,
+    max_height_m: float | None = None,
+    gravity: float | None = None,
+    geopotential_is_geopotential: bool | None = None,
+    orography_is_geopotential: bool | None = None,
+    clip_non_negative: bool | None = None,
+    min_val: float | None = None,
+    config: SimRefMaxConfig | Mapping[str, float | bool] | str | None = None,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
+) -> NumpyArray: ...
+
+
+def diagnose_sim_ref_max(
+    reflectivity: FieldLike | ArrayLike,
+    *,
+    geopotential: ArrayLike | str | None = None,
+    orography: ArrayLike | str | None = None,
+    max_height_m: float | None = None,
+    gravity: float | None = None,
+    geopotential_is_geopotential: bool | None = None,
+    orography_is_geopotential: bool | None = None,
+    clip_non_negative: bool | None = None,
+    min_val: float | None = None,
+    config: SimRefMaxConfig | Mapping[str, float | bool] | str | None = None,
+    axis: int = -1,
+    vertical_dim: str | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
+) -> NumpyArray | xr.DataArray:
     """Compute column-wise simulated maximum radar reflectivity below ``max_height_m`` AGL.
 
     Mirrors OpenIFS CY50R1 ``GPPSIMRX`` (``pos.F90`` / ``gppsimrx.F90``) and ``FPCORDYN``
@@ -2415,11 +2720,11 @@ def diagnose_sim_ref_max(
                 orog_in = orog_in.expand_dims(missing_dims).transpose(*out_dims)
         res = diagnose_sim_ref_max(
             reflectivity.data if is_dask_xarray(reflectivity) else np.asarray(reflectivity.values),
-            geopotential=geo_in.data if is_dask_xarray(geo_in) else _as_raw(geo_in),
+            geopotential=cast(Any, geo_in).data if is_dask_xarray(geo_in) else _as_raw(geo_in),
             orography=(
                 None
                 if orog_in is None
-                else (orog_in.data if is_dask_xarray(orog_in) else _as_raw(orog_in))
+                else (cast(Any, orog_in).data if is_dask_xarray(orog_in) else _as_raw(orog_in))
             ),
             max_height_m=eff_max_h,
             gravity=eff_grav,
@@ -2617,25 +2922,91 @@ def diagnose_sim_ref_max(
         return _run_kernel(refl_raw, geo_raw, orog_raw, ax)
 
 
+@overload
 def diagnose_simulated_reflectivity(
-    temperature,
-    pressure=None,
+    temperature: xr.Dataset,
+    pressure: ArrayLike | str | None = None,
     *,
-    specific_humidity=None,
-    cloud_liquid=None,
-    rain=None,
-    cloud_ice=None,
-    snow=None,
-    graupel=None,
-    r_moist=None,
+    specific_humidity: ArrayLike | str | None = None,
+    cloud_liquid: ArrayLike | str | None = None,
+    rain: ArrayLike | str | None = None,
+    cloud_ice: ArrayLike | str | None = None,
+    snow: ArrayLike | str | None = None,
+    graupel: ArrayLike | str | None = None,
+    r_moist: ArrayLike | str | None = None,
     units: Literal["mm/h", "dbz", "both"] = "both",
-    config: SimReflectivityConfig | Mapping[str, Any] | str | None = None,
+    config: SimReflectivityConfig | Mapping[str, float] | str | None = None,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     budget: ResourceBudget | None = None,
     policy: PlannerPolicy | None = None,
     num_threads: int | None = None,
-):
+) -> xr.Dataset | xr.DataArray: ...
+
+
+@overload
+def diagnose_simulated_reflectivity(
+    temperature: xr.DataArray,
+    pressure: ArrayLike | None = None,
+    *,
+    specific_humidity: ArrayLike | None = None,
+    cloud_liquid: ArrayLike | None = None,
+    rain: ArrayLike | None = None,
+    cloud_ice: ArrayLike | None = None,
+    snow: ArrayLike | None = None,
+    graupel: ArrayLike | None = None,
+    r_moist: ArrayLike | None = None,
+    units: Literal["mm/h", "dbz", "both"] = "both",
+    config: SimReflectivityConfig | Mapping[str, float] | str | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
+) -> xr.Dataset | xr.DataArray | dict[str, xr.DataArray]: ...
+
+
+@overload
+def diagnose_simulated_reflectivity(
+    temperature: np.ndarray[Any, Any],
+    pressure: ArrayLike | None = None,
+    *,
+    specific_humidity: ArrayLike | None = None,
+    cloud_liquid: ArrayLike | None = None,
+    rain: ArrayLike | None = None,
+    cloud_ice: ArrayLike | None = None,
+    snow: ArrayLike | None = None,
+    graupel: ArrayLike | None = None,
+    r_moist: ArrayLike | None = None,
+    units: Literal["mm/h", "dbz", "both"] = "both",
+    config: SimReflectivityConfig | Mapping[str, float] | str | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
+) -> NumpyArray | dict[str, NumpyArray]: ...
+
+
+def diagnose_simulated_reflectivity(
+    temperature: FieldLike | ArrayLike,
+    pressure: ArrayLike | str | None = None,
+    *,
+    specific_humidity: ArrayLike | str | None = None,
+    cloud_liquid: ArrayLike | str | None = None,
+    rain: ArrayLike | str | None = None,
+    cloud_ice: ArrayLike | str | None = None,
+    snow: ArrayLike | str | None = None,
+    graupel: ArrayLike | str | None = None,
+    r_moist: ArrayLike | str | None = None,
+    units: Literal["mm/h", "dbz", "both"] = "both",
+    config: SimReflectivityConfig | Mapping[str, float] | str | None = None,
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | None = None,
+    num_threads: int | None = None,
+) -> NumpyArray | xr.DataArray | xr.Dataset | dict[str, NumpyArray] | dict[str, xr.DataArray]:
     """Compute OpenIFS CY50R1 ``GPPRS0D`` density-corrected simulated radar reflectivities.
 
     Uses ``rho * q_x = q_x * p / (R * T)`` (``GPRCP_QLIRSG`` moist gas constant when

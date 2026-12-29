@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from .._types import ArrayLike, NumpyArray
 from ..grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -189,14 +190,14 @@ def fpnear_kernel(
 
 
 def fpint4x_kernel(
-    pbuf,
+    pbuf: ArrayLike,
     *,
-    kl0,
-    pwxx,
-    kpsl,
-    ldmask=None,
+    kl0: ArrayLike,
+    pwxx: ArrayLike,
+    kpsl: ArrayLike,
+    ldmask: ArrayLike | None = None,
     pundef: float = 1.0e20,
-) -> np.ndarray:
+) -> NumpyArray:
     """Call the native OpenIFS/FULLPOS ``FPINT4X`` missing-value-aware 4-point kernel.
 
     Uses precomputed 16-pattern land/sea/missing bitmasks ``kpsl`` (from ``SUHOWLSM``)
@@ -317,24 +318,24 @@ def _run_masked_regular_kernel(
 
 
 def horizontal_masked_regular_kernel(
-    values,
+    values: ArrayLike,
     *,
-    source_lats=None,
-    source_lons=None,
-    source_pl=None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    source_pl: ArrayLike | None = None,
     source_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
-    target_lats,
-    target_lons,
+    target_lats: ArrayLike,
+    target_lons: ArrayLike,
     method: str = "bilinear",
     monotonic: bool = False,
     kslwide: int = 1,
-    source_mask=None,
-    target_mask=None,
-    missing_value=None,
+    source_mask: ArrayLike | None = None,
+    target_mask: ArrayLike | None = None,
+    missing_value: float | None = None,
     fallback_radius: int = 0,
     fill_value: float = float("nan"),
     missing_mode: str = "renormalize",
-) -> np.ndarray:
+) -> NumpyArray:
     """Call native OpenIFS CY49R1 mask-aware horizontal interpolation for a single field.
 
     Supports ``bilinear`` (``SUHOWLSM``/``FPINT4X``), ``quadratic12`` (``SUHOWLSM`` + optional
@@ -364,24 +365,24 @@ def horizontal_masked_regular_kernel(
 
 
 def horizontal_masked_regular_kernel_batch(
-    values,
+    values: ArrayLike,
     *,
-    source_lats=None,
-    source_lons=None,
-    source_pl=None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    source_pl: ArrayLike | None = None,
     source_grid: str | GaussianGrid | RegularLatLonGrid | None = None,
-    target_lats,
-    target_lons,
+    target_lats: ArrayLike,
+    target_lons: ArrayLike,
     method: str = "bilinear",
     monotonic: bool = False,
     kslwide: int = 1,
-    source_mask=None,
-    target_mask=None,
-    missing_value=None,
+    source_mask: ArrayLike | None = None,
+    target_mask: ArrayLike | None = None,
+    missing_value: float | None = None,
     fallback_radius: int = 0,
     fill_value: float = float("nan"),
     missing_mode: str = "renormalize",
-) -> np.ndarray:
+) -> NumpyArray:
     """Batched variant of :func:`horizontal_masked_regular_kernel` over ``(nfields, ...)`` fields.
 
     Expects field-major ``values`` (accepting 2D/3D regular or 1D/2D packed inputs)

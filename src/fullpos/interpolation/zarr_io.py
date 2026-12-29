@@ -26,7 +26,7 @@ import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
 
@@ -58,9 +58,16 @@ from ..metadata import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import xarray as xr
 
+    from .._resource_budget import PlannerPolicy
+    from .._types import ArrayLike, ChunkMapping, GridLike, XarrayObject
     from .regridder import Regridder
+
+    _StoreLike = str | os.PathLike[str] | Mapping[str, object]
+    _PolicyLike = PlannerPolicy | Mapping[str, object] | str
 
 
 _DEFAULT_STREAM_BATCH_SIZE = 64
@@ -239,7 +246,7 @@ def _step_rss_governor(
     return None
 
 
-def probe_system_memory() -> dict[str, Any]:
+def probe_system_memory() -> dict[str, object]:
     """Probe OS, cgroup v1/v2, HPC scheduler memory limits, and live process RSS.
 
     Returns
@@ -1019,7 +1026,7 @@ def plan_worker_pool(
     total_levels: int | None = None,
     per_level_bytes: int | None = None,
     max_mem: int | float | str | None = "auto",
-    mem_info_override: Mapping[str, Any] | None = None,
+    mem_info_override: Mapping[str, object] | None = None,
     *,
     shared_mmap_bytes: int | None = None,
     storage_chunk_levels: int | None = None,
@@ -1027,11 +1034,11 @@ def plan_worker_pool(
     prefer_physical_cores: bool | None = None,
     clamp_low_ram: bool | None = None,
     cooperative_ledger: bool | str | os.PathLike[str] | CooperativeHostLease | None = None,
-    accumulator: Any = None,
+    accumulator: object | None = None,
     state_bytes: int | None = None,
     per_level_input_bytes: int | None = None,
     tile_scratch_bytes: int | None = None,
-    policy: Any = None,
+    policy: _PolicyLike | None = None,
 ) -> WorkerPoolPlan:
     """Compute a swap-safe multi-process worker pool and Rayon thread-cap plan.
 
@@ -1063,7 +1070,7 @@ def plan_worker_pool(
         None if tile_scratch_bytes is None else _parse_nonneg_int(tile_scratch_bytes, "tile_scratch_bytes")
     )
     if accumulator is not None:
-        est = unwrap_memory_estimate(accumulator.estimate_memory_bytes(1))
+        est = unwrap_memory_estimate(getattr(accumulator, "estimate_memory_bytes")(1))
         if eff_state_bytes is None:
             eff_state_bytes = est["state_bytes"]
         if eff_per_level_input is None:
@@ -3907,24 +3914,53 @@ def _open_resolved_stream_source(
 
 
 def plan_stream_regrid(
-    source: Any, *, target_grid: Any = None, regridder: Regridder | None = None,
-    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
-    chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
-    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
-    chunks: Any = None, batch_size: int | str | None = "auto",
-    max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
-    vector_pairs: Any = None, vertical_fn: Any = None, output_store: Any = None,
-    zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
-    consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
-    skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
-    source_group: str | None = None, target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
-    num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
-    shared_mmap_bytes: int | None = None, total_levels: int | None = None,
-    per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    source: XarrayObject | _StoreLike,
+    *,
+    target_grid: GridLike | None = None,
+    regridder: Regridder | None = None,
+    source_grid: GridLike | None = None,
+    method: str = "linear",
+    ntrunc: int | None = None,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    missing_policy: str = "error",
+    nonlinear: str | None = None,
+    polar_mode: str = "legacy",
+    missing_value: float | int | None = None,
+    chunks: ChunkMapping | int | str | None = None,
+    batch_size: int | str | None = "auto",
+    max_mem: int | float | str | None = "auto",
+    variables: Sequence[str] | None = None,
+    vector_pairs: Sequence[tuple[str, str]] | Mapping[str, str] | None = None,
+    vertical_fn: Callable[..., object] | None = None,
+    output_store: _StoreLike | None = None,
+    zarr_format: int | None = 3,
+    mode: str = "w",
+    overwrite: bool = False,
+    consolidated: bool | None = None,
+    commit_message: str | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: ArrayLike | None = None,
+    group: str | None = None,
+    source_group: str | None = None,
+    target_group: str | None = None,
+    encoding: Mapping[str, Mapping[str, object]] | None = None,
+    temp_store: _StoreLike | None = None,
+    num_workers: int | None = None,
+    num_threads: int | None = None,
+    extra_private_bytes: int = 0,
+    shared_mmap_bytes: int | None = None,
+    total_levels: int | None = None,
+    per_level_bytes: int | None = None,
+    storage_chunk_levels: int | None = None,
+    prefetch_buffers: int = 1,
+    clamp_low_ram: bool | None = None,
+    memory_estimate: Mapping[str, object] | object | None = None,
+    accumulator: object | None = None,
+    policy: _PolicyLike | None = None,
+    **method_kwargs: object,
 ) -> StreamRegridPlan:
     """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
 
@@ -3991,117 +4027,142 @@ def plan_stream_regrid(
 
 @overload
 def stream_regrid(
-    source: xr.DataArray, *, target_grid: Any = None, regridder: Regridder | None = None,
-    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    source: xr.DataArray, *, target_grid: GridLike | None = None, regridder: Regridder | None = None,
+    source_grid: GridLike | None = None, method: str = "linear", ntrunc: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
-    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
-    chunks: Any = None, batch_size: int | str | None = "auto",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: float | int | None = None,
+    chunks: ChunkMapping | int | str | None = None, batch_size: int | str | None = "auto",
     max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
-    vector_pairs: Any = None, vertical_fn: Any = None, output_store: None = None,
+    vector_pairs: Sequence[tuple[str, str]] | Mapping[str, str] | None = None,
+    vertical_fn: Callable[..., object] | None = None, output_store: None = None,
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, src_mask: ArrayLike | None = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    encoding: Mapping[str, Mapping[str, object]] | None = None,
+    temp_store: _StoreLike | None = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None,
+    memory_estimate: Mapping[str, object] | object | None = None,
+    accumulator: object | None = None,
+    policy: _PolicyLike | None = None, **method_kwargs: object,
 ) -> xr.DataArray: ...
 
 
 @overload
 def stream_regrid(
-    source: xr.DataArray, *, target_grid: Any = None, regridder: Regridder | None = None,
-    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    source: xr.DataArray, *, target_grid: GridLike | None = None, regridder: Regridder | None = None,
+    source_grid: GridLike | None = None, method: str = "linear", ntrunc: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
-    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
-    chunks: Any = None, batch_size: int | str | None = "auto",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: float | int | None = None,
+    chunks: ChunkMapping | int | str | None = None, batch_size: int | str | None = "auto",
     max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
-    vector_pairs: Any = None, vertical_fn: Any = None,
-    output_store: str | os.PathLike[str] | Mapping[Any, Any],
+    vector_pairs: Sequence[tuple[str, str]] | Mapping[str, str] | None = None,
+    vertical_fn: Callable[..., object] | None = None,
+    output_store: _StoreLike,
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, src_mask: ArrayLike | None = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    encoding: Mapping[str, Mapping[str, object]] | None = None,
+    temp_store: _StoreLike | None = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None,
+    memory_estimate: Mapping[str, object] | object | None = None,
+    accumulator: object | None = None,
+    policy: _PolicyLike | None = None, **method_kwargs: object,
 ) -> xr.Dataset: ...
 
 
 @overload
 def stream_regrid(
-    source: xr.Dataset | str | os.PathLike[str] | Mapping[Any, Any], *,
-    target_grid: Any = None, regridder: Regridder | None = None, source_grid: Any = None,
-    method: str = "linear", ntrunc: int | None = None,
+    source: xr.Dataset | _StoreLike, *,
+    target_grid: GridLike | None = None, regridder: Regridder | None = None,
+    source_grid: GridLike | None = None, method: str = "linear", ntrunc: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
-    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
-    chunks: Any = None, batch_size: int | str | None = "auto",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: float | int | None = None,
+    chunks: ChunkMapping | int | str | None = None, batch_size: int | str | None = "auto",
     max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
-    vector_pairs: Any = None, vertical_fn: Any = None, output_store: Any = None,
+    vector_pairs: Sequence[tuple[str, str]] | Mapping[str, str] | None = None,
+    vertical_fn: Callable[..., object] | None = None,
+    output_store: _StoreLike | None = None,
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, src_mask: ArrayLike | None = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    encoding: Mapping[str, Mapping[str, object]] | None = None,
+    temp_store: _StoreLike | None = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None,
+    memory_estimate: Mapping[str, object] | object | None = None,
+    accumulator: object | None = None,
+    policy: _PolicyLike | None = None, **method_kwargs: object,
 ) -> xr.Dataset: ...
 
 
 @overload
 def stream_regrid(
-    source: Any, *, target_grid: Any = None, regridder: Regridder | None = None,
-    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    source: XarrayObject | _StoreLike, *,
+    target_grid: GridLike | None = None, regridder: Regridder | None = None,
+    source_grid: GridLike | None = None, method: str = "linear", ntrunc: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
-    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
-    chunks: Any = None, batch_size: int | str | None = "auto",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: float | int | None = None,
+    chunks: ChunkMapping | int | str | None = None, batch_size: int | str | None = "auto",
     max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
-    vector_pairs: Any = None, vertical_fn: Any = None, output_store: Any = None,
+    vector_pairs: Sequence[tuple[str, str]] | Mapping[str, str] | None = None,
+    vertical_fn: Callable[..., object] | None = None,
+    output_store: _StoreLike | None = None,
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, src_mask: ArrayLike | None = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    encoding: Mapping[str, Mapping[str, object]] | None = None,
+    temp_store: _StoreLike | None = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None,
+    memory_estimate: Mapping[str, object] | object | None = None,
+    accumulator: object | None = None,
+    policy: _PolicyLike | None = None, **method_kwargs: object,
 ) -> xr.DataArray | xr.Dataset: ...
 
 
 def stream_regrid(
-    source: Any, *, target_grid: Any = None, regridder: Regridder | None = None,
-    source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
+    source: XarrayObject | _StoreLike, *,
+    target_grid: GridLike | None = None, regridder: Regridder | None = None,
+    source_grid: GridLike | None = None, method: str = "linear", ntrunc: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto", missing_policy: str = "error",
-    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: Any = None,
-    chunks: Any = None, batch_size: int | str | None = "auto",
+    nonlinear: str | None = None, polar_mode: str = "legacy", missing_value: float | int | None = None,
+    chunks: ChunkMapping | int | str | None = None, batch_size: int | str | None = "auto",
     max_mem: int | float | str | None = "auto", variables: Sequence[str] | None = None,
-    vector_pairs: Any = None, vertical_fn: Any = None, output_store: Any = None,
+    vector_pairs: Sequence[tuple[str, str]] | Mapping[str, str] | None = None,
+    vertical_fn: Callable[..., object] | None = None,
+    output_store: _StoreLike | None = None,
     zarr_format: int | None = 3, mode: str = "w", overwrite: bool = False,
     consolidated: bool | None = None, commit_message: str | None = None, keep_attrs: bool = True,
     skip_non_horizontal: bool = True, rotate_from_grid: bool = False,
-    rotate_to_grid: bool = False, src_mask: Any = None, group: str | None = None,
+    rotate_to_grid: bool = False, src_mask: ArrayLike | None = None, group: str | None = None,
     source_group: str | None = None, target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None, temp_store: Any = None,
+    encoding: Mapping[str, Mapping[str, object]] | None = None,
+    temp_store: _StoreLike | None = None,
     num_workers: int | None = None, num_threads: int | None = None, extra_private_bytes: int = 0,
     shared_mmap_bytes: int | None = None, total_levels: int | None = None,
     per_level_bytes: int | None = None, storage_chunk_levels: int | None = None,
-    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
-    accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
+    prefetch_buffers: int = 1, clamp_low_ram: bool | None = None,
+    memory_estimate: Mapping[str, object] | object | None = None,
+    accumulator: object | None = None,
+    policy: _PolicyLike | None = None, **method_kwargs: object,
 ) -> xr.DataArray | xr.Dataset:
     """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
 
@@ -4239,25 +4300,25 @@ def stream_regrid(
 
 
 def regrid_zarr(
-    source_store: Any,
-    target_store: Any,
+    source_store: _StoreLike,
+    target_store: _StoreLike,
     *,
-    target_grid: Any = None,
+    target_grid: GridLike | None = None,
     regridder: Regridder | None = None,
-    source_grid: Any = None,
+    source_grid: GridLike | None = None,
     method: str = "linear",
     ntrunc: int | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     nonlinear: str | None = None,
     polar_mode: str = "legacy",
-    missing_value: Any = None,
-    chunks: Any = None,
+    missing_value: float | int | None = None,
+    chunks: ChunkMapping | int | str | None = None,
     batch_size: int | str | None = "auto",
     max_mem: int | float | str | None = "auto",
     variables: Sequence[str] | None = None,
-    vector_pairs: Any = None,
-    vertical_fn: Any = None,
+    vector_pairs: Sequence[tuple[str, str]] | Mapping[str, str] | None = None,
+    vertical_fn: Callable[..., object] | None = None,
     zarr_format: int | None = 3,
     mode: str = "w",
     overwrite: bool = False,
@@ -4267,11 +4328,11 @@ def regrid_zarr(
     skip_non_horizontal: bool = True,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask: Any = None,
+    src_mask: ArrayLike | None = None,
     source_group: str | None = None,
     target_group: str | None = None,
-    encoding: Mapping[str, Any] | None = None,
-    temp_store: Any = None,
+    encoding: Mapping[str, Mapping[str, object]] | None = None,
+    temp_store: _StoreLike | None = None,
     num_workers: int | None = None,
     num_threads: int | None = None,
     extra_private_bytes: int = 0,
@@ -4281,10 +4342,10 @@ def regrid_zarr(
     storage_chunk_levels: int | None = None,
     prefetch_buffers: int = 1,
     clamp_low_ram: bool | None = None,
-    memory_estimate: Any = None,
-    accumulator: Any = None,
-    policy: Any = None,
-    **method_kwargs: Any,
+    memory_estimate: Mapping[str, object] | object | None = None,
+    accumulator: object | None = None,
+    policy: _PolicyLike | None = None,
+    **method_kwargs: object,
 ) -> xr.Dataset:
     """Regrid a Zarr v3 / Icechunk store out-of-core into ``target_store``.
 
@@ -4292,7 +4353,7 @@ def regrid_zarr(
     """
     if target_store is None:
         raise ValueError("target_store is required")
-    return stream_regrid(
+    return cast("Callable[..., xr.Dataset]", stream_regrid)(
         source_store,
         target_grid=target_grid,
         regridder=regridder,

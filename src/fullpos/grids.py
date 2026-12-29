@@ -31,11 +31,14 @@ from importlib import import_module
 import json
 import math
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
 from ._xarray_compat import is_xarray
+
+if TYPE_CHECKING:
+    from ._types import ArrayLike, GridLike, GridObject
 
 EARTH_RADIUS_ECMWF = 6_371_229.0
 
@@ -232,8 +235,8 @@ def regular_latlon_grid(
     resolution: float | None = None,
     lat_step: float | None = None,
     lon_step: float | None = None,
-    latitudes=None,
-    longitudes=None,
+    latitudes: ArrayLike | None = None,
+    longitudes: ArrayLike | None = None,
     include_poles: bool = False,
     lon_start: float = 0.0,
     name: str | None = None,
@@ -320,7 +323,7 @@ def regular_latlon_grid(
     )
 
 
-def is_regular_latlon_grid(spec) -> bool:
+def is_regular_latlon_grid(spec: object) -> bool:
     """Return ``True`` if ``spec`` describes a regular latitude/longitude (``LL``) grid."""
     if isinstance(spec, RegularLatLonGrid):
         return spec.kind == "regular_ll"
@@ -349,8 +352,8 @@ def is_regular_latlon_grid(spec) -> bool:
 
 
 def irregular_latlon_grid(
-    latitudes,
-    longitudes,
+    latitudes: ArrayLike,
+    longitudes: ArrayLike,
     *,
     name: str | None = None,
 ) -> RegularLatLonGrid:
@@ -386,7 +389,7 @@ def irregular_latlon_grid(
     )
 
 
-def is_irregular_latlon_grid(spec) -> bool:
+def is_irregular_latlon_grid(spec: object) -> bool:
     """Return ``True`` when ``spec`` describes an ``irregular_ll`` tensor-product grid."""
     if isinstance(spec, RegularLatLonGrid):
         return spec.kind == "irregular_ll"
@@ -444,7 +447,7 @@ def _parse_regular_latlon_str(spec: str) -> RegularLatLonGrid:
     return regular_latlon_grid(resolution=resolution)
 
 
-def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
+def parse_regular_latlon_grid(spec: GridLike | Mapping[str, object]) -> RegularLatLonGrid:
     """Parse an ``LL`` grid string (e.g. ``'LL1.0'``, ``'LL0.25x0.5'``) or mapping descriptor.
 
     Mapping inputs accept either explicit ``latitudes``/``longitudes`` arrays or
@@ -475,10 +478,11 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
         ):
             lats = _first_non_none(spec, "latitudes", "latitude")
             lons = _first_non_none(spec, "longitudes", "longitude")
+            raw_name = spec.get("name")
             return regular_latlon_grid(
                 latitudes=lats,
                 longitudes=lons,
-                name=spec.get("name"),
+                name=None if raw_name is None else str(raw_name),
             )
         grid_inc = spec.get("grid")
         if isinstance(grid_inc, (list, tuple)):
@@ -502,12 +506,14 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
             lon_step = lon_step_inc if lon_step_inc is not None else resolution
         if lat_step is None or lon_step is None:
             raise ValueError("regular lat/lon grid mapping requires resolution, 'grid', or lat_step/lon_step")
+        raw_lon_start = spec.get("lon_start")
+        raw_name = spec.get("name")
         return regular_latlon_grid(
             lat_step=float(lat_step),
             lon_step=float(lon_step),
             include_poles=bool(spec.get("include_poles", False)),
-            lon_start=float(spec.get("lon_start", 0.0) if spec.get("lon_start") is not None else 0.0),
-            name=spec.get("name"),
+            lon_start=float(cast("float", raw_lon_start)) if raw_lon_start is not None else 0.0,
+            name=None if raw_name is None else str(raw_name),
         )
     raise ValueError(f"unsupported regular lat/lon grid specification: {spec!r}")
 
@@ -2840,45 +2846,45 @@ class CurvilinearGrid:
 
 
 def unstructured_grid(
-    lats,
-    lons,
+    lats: ArrayLike,
+    lons: ArrayLike,
     *,
-    cell_areas=None,
-    triangles=None,
-    quads=None,
-    cell_offsets=None,
-    cell_vertices=None,
+    cell_areas: ArrayLike | None = None,
+    triangles: ArrayLike | None = None,
+    quads: ArrayLike | None = None,
+    cell_offsets: ArrayLike | None = None,
+    cell_vertices: ArrayLike | None = None,
     name: str = "unstructured",
 ) -> UnstructuredGrid:
     """Construct a validated :class:`UnstructuredGrid` point cloud or FE mesh."""
     return UnstructuredGrid(
-        lats=lats,
-        lons=lons,
-        cell_areas=cell_areas,
-        triangles=triangles,
-        quads=quads,
-        cell_offsets=cell_offsets,
-        cell_vertices=cell_vertices,
+        lats=np.asarray(lats),
+        lons=np.asarray(lons),
+        cell_areas=None if cell_areas is None else np.asarray(cell_areas),
+        triangles=None if triangles is None else np.asarray(triangles),
+        quads=None if quads is None else np.asarray(quads),
+        cell_offsets=None if cell_offsets is None else np.asarray(cell_offsets),
+        cell_vertices=None if cell_vertices is None else np.asarray(cell_vertices),
         name=name,
     )
 
 
 def curvilinear_grid(
-    lats_2d,
-    lons_2d,
+    lats_2d: ArrayLike,
+    lons_2d: ArrayLike,
     *,
     periodic_x: bool = False,
     tripolar_north: bool = False,
-    cell_areas=None,
+    cell_areas: ArrayLike | None = None,
     name: str = "curvilinear",
 ) -> CurvilinearGrid:
     """Construct a validated 2D :class:`CurvilinearGrid` (e.g. NEMO / ``ORCA`` ocean mesh)."""
     return CurvilinearGrid(
-        lats_2d=lats_2d,
-        lons_2d=lons_2d,
+        lats_2d=np.asarray(lats_2d),
+        lons_2d=np.asarray(lons_2d),
         periodic_x=periodic_x,
         tripolar_north=tripolar_north,
-        cell_areas=cell_areas,
+        cell_areas=None if cell_areas is None else np.asarray(cell_areas),
         name=name,
     )
 
@@ -3239,9 +3245,9 @@ def lfric_cubed_sphere_grid(
     *,
     arrangement: str = "C",
     equatorial_latitude: float | None = None,
-    target_north_pole: Any = None,
-    target_south_pole: Any = None,
-    target_null_island: Any = None,
+    target_north_pole: tuple[float, float] | None = None,
+    target_south_pole: tuple[float, float] | None = None,
+    target_null_island: tuple[float, float] | None = None,
     name: str | None = None,
 ) -> UnstructuredGrid:
     """Build an LFRic cubed-sphere grid (``CS-LFR-<n>[-C|-V|-E]``) matching ``eckit::geo::grid::cubedsphere::LFRic``."""
@@ -3393,9 +3399,9 @@ def named_grid(
     name: str,
     *,
     equatorial_latitude: float | None = None,
-    target_north_pole: Any = None,
-    target_south_pole: Any = None,
-    target_null_island: Any = None,
+    target_north_pole: tuple[float, float] | None = None,
+    target_south_pole: tuple[float, float] | None = None,
+    target_null_island: tuple[float, float] | None = None,
 ) -> ProjectedGrid | UnstructuredGrid | GaussianGrid | RegularLatLonGrid | HealpixGrid | CubedSphereGrid:
     """Resolve an ``eckit::geo`` named grid (``LAEA-EFAS-5km``, ``SMUFF-OPERA-2km``, ``CS-LFR-<n>[-C|-V|-E]``, or standard shorthands)."""
     raw = str(name).strip()
@@ -3943,7 +3949,7 @@ def _extract_axis_range(
     return int(n_hint), start, float(d_hint)
 
 
-def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
+def from_grid_spec(spec: Mapping[str, object] | str) -> GridObject:
     """Construct a FullPos grid from an ``eckit::geo`` JSON/dict spec or a ``gribx.grid_spec(...)`` mapping."""
     if isinstance(spec, str):
         stripped = spec.strip()
@@ -3958,6 +3964,10 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
     if not isinstance(spec, Mapping):
         raise ValueError(f"from_grid_spec expects a mapping or JSON/name string, got {type(spec).__name__}")
 
+    return _from_grid_spec_mapping(spec)
+
+
+def _from_grid_spec_mapping(spec: Mapping[str, Any]) -> GridObject:
     if "family" in spec:
         return _from_gribx_grid_spec(spec)
 
@@ -4240,7 +4250,7 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
     )
 
 
-def to_grid_spec(grid: Any) -> dict[str, Any]:
+def to_grid_spec(grid: GridLike) -> dict[str, object]:
     """Serialize any supported FullPos grid descriptor into an ``eckit::geo``-compatible dict."""
     if isinstance(grid, GaussianGrid):
         if grid.kind == "octahedral":

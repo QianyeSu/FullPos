@@ -214,8 +214,8 @@ def get_runtime_config() -> RuntimeConfig:
 
 
 def set_runtime_config(
-    config: RuntimeConfig | Mapping[str, Any] | None = None,
-    **kwargs: Any,
+    config: RuntimeConfig | Mapping[str, object] | None = None,
+    **kwargs: object,
 ) -> RuntimeConfig:
     """Apply runtime configuration updates and return the resulting :class:`RuntimeConfig`.
 

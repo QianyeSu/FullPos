@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import math
 import sys
-from typing import TYPE_CHECKING, Any, Literal, overload
+from typing import TYPE_CHECKING, Any, Literal, cast, overload
 
 import numpy as np
+
+from .._types import ArrayLike, FieldLike, NumpyArray
 
 from .._grid_utils import (
     _chunk_slices,
@@ -574,18 +577,18 @@ def spectral_filter(
 
 
 def spectral_filter(
-    obj,
+    obj: FieldLike | xr.Dataset,
     *,
-    grid=None,
+    grid: str | GaussianGrid | None = None,
     ntrunc: int,
-    variables=None,
-    axis=-1,
+    variables: Sequence[str] | None = None,
+    axis: int | tuple[int, ...] = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy="error",
-    keep_attrs=True,
-    skip_non_horizontal=True,
+    missing_policy: str = "error",
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
     num_threads: int | None = None,
-):
+) -> FieldLike | xr.Dataset:
     """Apply triangular spectral truncation and return grid-point values.
 
     Executes ``fit -> truncation -> synthesis`` in a single fused bounded-chunk
@@ -689,21 +692,21 @@ def spectral_filter(
 
 
 def spectral_filter_fused(
-    values,
+    values: ArrayLike,
     *,
-    grid,
+    grid: str | GaussianGrid,
     ntrunc: int | None = None,
-    weights=None,
-    filter_kind: str | SpectralFilter | np.ndarray = "truncation",
+    weights: ArrayLike | None = None,
+    filter_kind: str | SpectralFilter | NumpyArray = "truncation",
     cutoff: int | None = None,
-    axis=-1,
+    axis: int | tuple[int, ...] = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy="error",
+    missing_policy: str = "error",
     selectivity: float = 1.0,
     low_pass_exponent: float = 1.0,
     gaussian_exponent: float = 1.0,
     num_threads: int | None = None,
-) -> np.ndarray:
+) -> NumpyArray:
     """Execute a fused single-pass diagonal spectral filter directly on grid values.
 
     Performs ``FTDIR -> LEDIR -> diagonal spectral weighting -> LEINV -> FTINV``
@@ -768,20 +771,20 @@ def spectral_filter_fused(
 
 
 def generic_spectral_filter(
-    values,
+    values: ArrayLike,
     *,
-    grid,
-    filter_kind: str | SpectralFilter | np.ndarray = "gaussian",
+    grid: str | GaussianGrid,
+    filter_kind: str | SpectralFilter | NumpyArray = "gaussian",
     ntrunc: int | None = None,
     cutoff: int | None = None,
-    axis=-1,
+    axis: int | tuple[int, ...] = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
-    missing_policy="error",
+    missing_policy: str = "error",
     selectivity: float = 1.0,
     low_pass_exponent: float = 1.0,
     gaussian_exponent: float = 1.0,
     num_threads: int | None = None,
-) -> np.ndarray:
+) -> NumpyArray:
     """Apply a FULLPOS-style diagonal spectral filter profile to grid values.
 
     Uses the single-pass fused Pure-Rust ``spectral_filter_fused`` kernel
@@ -897,15 +900,15 @@ def level_specific_spectral_filter(
 
 
 def level_specific_spectral_filter(
-    values,
+    values: FieldLike,
     *,
-    grid=None,
+    grid: str | GaussianGrid | None = None,
     ntrunc: int | None = None,
-    profiles=None,
-    cutoffs=None,
-    filters=None,
+    profiles: ArrayLike | None = None,
+    cutoffs: Sequence[int] | NumpyArray | None = None,
+    filters: Sequence[SpectralFilter | str] | None = None,
     filter_kind: str = "gaussian",
-    selectivity: float | np.ndarray = 1.0,
+    selectivity: float | NumpyArray = 1.0,
     low_pass_exponent: float = 1.0,
     gaussian_exponent: float = 1.0,
     level_axis: int | str = 0,
@@ -914,7 +917,7 @@ def level_specific_spectral_filter(
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
-):
+) -> FieldLike:
     """Apply per-level diagonal spectral filters across a multi-level field in ONE fused Rust pass.
 
     Provide exactly one of:
@@ -953,7 +956,7 @@ def level_specific_spectral_filter(
         horiz_axis: int | tuple[int, ...] = (
             -1 if resolved_grid.is_reduced else (-2, -1)
         )
-        filtered = level_specific_spectral_filter(
+        filtered = cast("Callable[..., Any]", level_specific_spectral_filter)(
             transposed.data,
             grid=resolved_grid,
             ntrunc=ntrunc,
@@ -1058,6 +1061,7 @@ def level_specific_spectral_filter(
                 rows.append(row)
         prof_2d = np.ascontiguousarray(np.stack(rows, axis=0), dtype=np.float64)
     else:
+        assert cutoffs is not None
         cutoff_list = list(cutoffs)
         if len(cutoff_list) != nlevels:
             raise ValueError(f"cutoffs must have length {nlevels}, got {len(cutoff_list)}")
@@ -1326,7 +1330,7 @@ def build_stretched_filter_matrix(
     selectivity: float = 1.0,
     low_pass_exponent: float = 1.0,
     gaussian_exponent: float = 1.0,
-    profile=None,
+    profile: ArrayLike | None = None,
     kfpcmax: int | None = None,
     max_deviation: float | None = None,
     num_threads: int | None = None,
@@ -1409,10 +1413,10 @@ def _unpack_stretched_filter_matrix(
 
 
 def apply_stretched_filter(
-    values,
-    filter_matrix: StretchedSpectralFilter | dict | None = None,
+    values: ArrayLike,
+    filter_matrix: StretchedSpectralFilter | dict[str, object] | None = None,
     *,
-    grid=None,
+    grid: str | GaussianGrid | None = None,
     nsmax: int | None = None,
     rstret: float | None = None,
     filter_kind: str | SpectralFilter = "gaussian",
@@ -1420,14 +1424,14 @@ def apply_stretched_filter(
     selectivity: float = 1.0,
     low_pass_exponent: float = 1.0,
     gaussian_exponent: float = 1.0,
-    profile=None,
+    profile: ArrayLike | None = None,
     kfpcmax: int | None = None,
     max_deviation: float | None = None,
-    axis=-1,
+    axis: int | tuple[int, ...] = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     num_threads: int | None = None,
-) -> np.ndarray:
+) -> NumpyArray:
     """Apply a Schmidt-stretched spectral filter in spectral space or fused grid space.
 
     - When ``grid is None``: ``values`` is interpreted as ECTRANS spectral
@@ -1439,8 +1443,9 @@ def apply_stretched_filter(
 
     if grid is None:
         # Spectral-space application (`SPOS`).
-        coeff_axis = _resolve_spectral_axis(values.ndim, axis)
-        nspec2 = values.shape[coeff_axis]
+        values_arr = np.asarray(values)
+        coeff_axis = _resolve_spectral_axis(values_arr.ndim, axis)
+        nspec2 = values_arr.shape[coeff_axis]
         inferred_nsmax = infer_ntrunc_from_nspec2(nspec2)
 
         if filter_matrix is None:
@@ -1551,7 +1556,7 @@ def apply_stretched_filter(
 
 
 def filter_spectral_coefficients(
-    coefficients,
+    coefficients: ArrayLike,
     *,
     filter_kind: str = "gaussian",
     ntrunc: int | None = None,
@@ -1560,7 +1565,7 @@ def filter_spectral_coefficients(
     selectivity: float = 1.0,
     low_pass_exponent: float = 1.0,
     gaussian_exponent: float = 1.0,
-) -> np.ndarray:
+) -> NumpyArray:
     """Apply a FULLPOS-style profile directly to ECTRANS spectral coefficients."""
     arr = np.asarray(coefficients)
     coeff_axis = _resolve_spectral_axis(arr.ndim, axis)
@@ -1946,18 +1951,18 @@ def cesaro_summation_filter(
 
 
 def cesaro_summation_filter(
-    values_or_coeffs,
+    values_or_coeffs: FieldLike,
     *,
     k: float = 2.0,
     tmin: int = 1,
-    grid=None,
+    grid: str | GaussianGrid | None = None,
     ntrunc: int | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
-):
+) -> FieldLike:
     """Apply the ECMWF MIR ``CesaroSummationFilter`` in spectral or fused grid-point space.
 
     Matches ``ecmwf/mir`` ``src/mir/action/filter/CesaroSummationFilter.cc``
@@ -2083,20 +2088,20 @@ def bandpass_spectral_filter(
 
 
 def bandpass_spectral_filter(
-    values_or_coeffs,
+    values_or_coeffs: FieldLike,
     *,
     min_m: int = 0,
     max_m: int | None = None,
     min_n: int = 0,
     max_n: int | None = None,
-    grid=None,
+    grid: str | GaussianGrid | None = None,
     ntrunc: int | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     missing_policy: str = "error",
     keep_attrs: bool = True,
     num_threads: int | None = None,
-):
+) -> FieldLike:
     """Apply the ECMWF MIR spherical-harmonic ``Bandpass`` filter in spectral or fused grid space.
 
     Matches ``ecmwf/mir`` ``src/mir/action/filter/Bandpass.cc`` (``filter.sh-bandpass``)

@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 import math
-from typing import TYPE_CHECKING, Any, Literal, Union
+from typing import TYPE_CHECKING, Any, Literal, Union, overload
 
 import numpy as np
 
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     import xarray as xr
 
     from .._fullpos_rs import VfeConfig as VfeConfig
+    from .._types import ArrayLike, ChunkMapping, NumpyArray
 
 VfeConfigLike = Union["VfeConfig", Mapping[str, Any], None]
 
@@ -509,23 +510,63 @@ def _run_verints_block(
     return np.asarray(out_1d, dtype=work_dtype).reshape(spatial_shape)
 
 
+@overload
 def verderfe(
-    pin: Any,
-    delph: Any,
-    rdelpf: Any,
-    deta_ratio: Any,
+    pin: xr.DataArray,
+    delph: ArrayLike,
+    rdelpf: ArrayLike,
+    deta_ratio: ArrayLike,
     *,
-    pcorr: Any = None,
+    pcorr: ArrayLike | None = ...,
+    config: VfeConfigLike = ...,
+    vertical_dim: str | None = ...,
+    half_level_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def verderfe(
+    pin: np.ndarray[Any, Any],
+    delph: ArrayLike,
+    rdelpf: ArrayLike,
+    deta_ratio: ArrayLike,
+    *,
+    pcorr: ArrayLike | None = ...,
+    config: VfeConfigLike = ...,
+    vertical_dim: str | None = ...,
+    half_level_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> NumpyArray: ...
+
+
+def verderfe(
+    pin: ArrayLike,
+    delph: ArrayLike,
+    rdelpf: ArrayLike,
+    deta_ratio: ArrayLike,
+    *,
+    pcorr: ArrayLike | None = None,
     config: VfeConfigLike = None,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Compute OpenIFS CY50R1 ``VERDERFE`` compatible finite-element vertical derivative.
 
     Parameters
@@ -567,7 +608,8 @@ def verderfe(
         prefer_half=True,
         op_name="verderfe",
     )
-    nh_opt = _opt_dim_size(pin.shape[v_axis])
+    pin_shape = pin.shape if is_dataarray(pin) else np.asarray(pin).shape
+    nh_opt = _opt_dim_size(pin_shape[v_axis])
     if nh_opt is None:
         raise ValueError("verderfe requires a known vertical dimension size")
     nh = nh_opt
@@ -879,7 +921,7 @@ def verderfe(
                 batch_cols,
             )
 
-    if not is_da:
+    if not is_dataarray(pin):
         return out_arr
     return _wrap_da_output(
         pin,
@@ -893,19 +935,51 @@ def verderfe(
     )
 
 
+@overload
 def verints(
-    pin: Any,
-    pinte: Any,
+    pin: xr.DataArray,
+    pinte: ArrayLike,
+    *,
+    config: VfeConfigLike = ...,
+    vertical_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def verints(
+    pin: np.ndarray[Any, Any],
+    pinte: ArrayLike,
+    *,
+    config: VfeConfigLike = ...,
+    vertical_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> NumpyArray: ...
+
+
+def verints(
+    pin: ArrayLike,
+    pinte: ArrayLike,
     *,
     config: VfeConfigLike = None,
     vertical_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Compute OpenIFS CY50R1 ``VERINTS`` full vertical integral in VFE discretization.
 
     Parameters
@@ -939,7 +1013,8 @@ def verints(
         prefer_half=False,
         op_name="verints",
     )
-    klevin_opt = _opt_dim_size(pin.shape[v_axis])
+    pin_shape = pin.shape if is_dataarray(pin) else np.asarray(pin).shape
+    klevin_opt = _opt_dim_size(pin_shape[v_axis])
     if klevin_opt is None:
         raise ValueError("verints requires a known vertical dimension size")
     klevin = klevin_opt
@@ -1023,7 +1098,7 @@ def verints(
                 batch_cols,
             )
 
-    if not is_da:
+    if not is_dataarray(pin):
         return out_arr
     return _wrap_da_output(
         pin,

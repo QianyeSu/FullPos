@@ -24,10 +24,10 @@ Supports:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import itertools
 import math
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
 
@@ -40,7 +40,7 @@ from .._grid_utils import (
     _resolve_input_horiz_shape,
 )
 from .._resource_budget import _validate_chunk_size_arg, scoped_threads
-from .._types import GridLike
+from .._types import ArrayLike, FieldLike, GridLike, NumpyArray
 from .._xarray_compat import (
     import_xarray,
     is_dataarray,
@@ -1141,16 +1141,17 @@ def regrid_vector(
     )
 
 
+@overload
 def vector_interpolate(
-    u,
-    v=None,
+    u: xr.Dataset,
+    v: None = None,
     *,
-    source_grid=None,
-    target_grid=None,
-    source_lats=None,
-    source_lons=None,
-    target_lats=None,
-    target_lons=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
     method: str = "bilinear",
     u_name: str | None = None,
     v_name: str | None = None,
@@ -1159,18 +1160,110 @@ def vector_interpolate(
     nonlinear: str | None = None,
     rotate_from_grid: bool = False,
     rotate_to_grid: bool = False,
-    src_mask=None,
-    source_mask=None,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     skip_non_horizontal: bool = True,
-    **method_kwargs,
-):
+    **method_kwargs: object,
+) -> xr.Dataset: ...
+
+
+@overload
+def vector_interpolate(
+    u: xr.DataArray,
+    v: xr.DataArray,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
+    method: str = "bilinear",
+    u_name: str | None = None,
+    v_name: str | None = None,
+    polar_mode: str = "legacy",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: object,
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def vector_interpolate(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any],
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
+    method: str = "bilinear",
+    u_name: str | None = None,
+    v_name: str | None = None,
+    polar_mode: str = "legacy",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: object,
+) -> tuple[NumpyArray, NumpyArray]: ...
+
+
+def vector_interpolate(
+    u: FieldLike | xr.Dataset,
+    v: FieldLike | None = None,
+    *,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
+    method: str = "bilinear",
+    u_name: str | None = None,
+    v_name: str | None = None,
+    polar_mode: str = "legacy",
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    rotate_from_grid: bool = False,
+    rotate_to_grid: bool = False,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
+    axis: int | tuple[int, ...] = -1,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+    keep_attrs: bool = True,
+    skip_non_horizontal: bool = True,
+    **method_kwargs: object,
+) -> tuple[NumpyArray, NumpyArray] | tuple[xr.DataArray, xr.DataArray] | xr.Dataset:
     """Alias for :func:`regrid_vector` performing 3D spherical Cartesian vector regridding."""
-    return regrid_vector(
+    return cast("Callable[..., Any]", regrid_vector)(
         u,
         v,
         source_grid=source_grid,

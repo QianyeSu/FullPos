@@ -14,6 +14,7 @@ from .._resource_budget import (
     resource_budget,
     scoped_threads,
 )
+from .._types import ArrayLike, ChunkMapping, NumpyArray
 from .._vertical._stream_dispatch import resolve_leading_slab_chunks
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
@@ -52,6 +53,7 @@ from .moist_thermo import (
 from .radiation_microphysics import _resolve_budget_and_policy
 
 if TYPE_CHECKING:
+    import xarray as xr
     from .._fullpos_rs import (
         Acraneb2CloudOpticsConstants as Acraneb2CloudOpticsConstants,
         AcranebCloudOpticsConstants as AcranebCloudOpticsConstants,
@@ -253,22 +255,22 @@ def coerce_mcica_constants(
 
 
 def diagnose_hydrometeor_visibility(
-    rho: Any,
-    qr: Any,
-    qi: Any,
-    qs: Any,
-    qg: Any,
+    rho: ArrayLike,
+    qr: ArrayLike,
+    qi: ArrayLike,
+    qs: ArrayLike,
+    qg: ArrayLike,
     *,
-    beta_cloud_km: Any = None,
+    beta_cloud_km: ArrayLike | None = None,
     visibility_constants: MeteoFranceVisibilityConstantsLike = None,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> Any:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> NumpyArray | xr.DataArray:
     """Diagnose Stoelinga-Warner (1999) hydrometeor visibility [m] via Météo-France ``TDVISI``."""
     resolved_vc = coerce_meteofrance_visibility_constants(visibility_constants)
     resolved_budget = _resolve_budget_and_policy(budget, policy, max_mem, clamp_low_ram)
@@ -302,21 +304,21 @@ def diagnose_hydrometeor_visibility(
 
 
 def diagnose_dprecips_xfu(
-    dprecips: Any,
+    dprecips: ArrayLike,
     *,
     stat: str | int = "frequent",
     reset: bool = True,
     precip_constants: MeteoFrancePrecipConstantsLike = None,
     dim: str | None = None,
     axis: int = 0,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> Any:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> NumpyArray | xr.DataArray:
     """Aggregate Météo-France ``DPRECIPS_XFU`` temporal precipitation type over ``dim`` / ``axis``."""
     eff_stat = _normalize_enum(
         stat,
@@ -374,27 +376,27 @@ def diagnose_dprecips_xfu(
 
 
 def diagnose_ac_cloud_model(
-    pdelp: Any,
-    pneb: Any,
-    pqi: Any,
-    pql: Any,
-    pr: Any,
-    paprsf: Any,
-    pt: Any,
+    pdelp: ArrayLike,
+    pneb: ArrayLike,
+    pqi: ArrayLike,
+    pql: ArrayLike,
+    pr: ArrayLike,
+    paprsf: ArrayLike,
+    pt: ArrayLike,
     *,
     pepsneb: float = 1.0e-12,
     optics_constants: AcranebCloudOpticsConstantsLike = None,
     constants: ThermodynamicConstantsLike = None,
     vertical_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> dict[str, Any]:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose OpenIFS CY50R1 ACRANEB (``AC_CLOUD_MODEL``) cloud optical properties."""
     resolved_oc = coerce_acraneb_cloud_optics_constants(optics_constants)
     resolved_consts = coerce_constants(constants)
@@ -449,29 +451,29 @@ def diagnose_ac_cloud_model(
 
 
 def diagnose_ac_cloud_model2(
-    pdelp: Any,
-    pneb: Any,
-    pqi: Any,
-    pql: Any,
-    pr: Any,
-    paprsf: Any,
-    pt: Any,
-    pdeosa: Any,
+    pdelp: ArrayLike,
+    pneb: ArrayLike,
+    pqi: ArrayLike,
+    pql: ArrayLike,
+    pr: ArrayLike,
+    paprsf: ArrayLike,
+    pt: ArrayLike,
+    pdeosa: ArrayLike,
     *,
-    daylight_mask: Any = None,
+    daylight_mask: ArrayLike | None = None,
     optics_constants: Acraneb2CloudOpticsConstantsLike = None,
     constants: ThermodynamicConstantsLike = None,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> dict[str, Any]:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose OpenIFS CY50R1 ACRANEB2 (``AC_CLOUD_MODEL2``) cloud optical properties."""
     resolved_oc = coerce_acraneb2_cloud_optics_constants(optics_constants)
     resolved_consts = coerce_constants(constants)
@@ -817,35 +819,35 @@ def _run_mcica_op(
 
 
 def diagnose_mcica_clouds(
-    pnua: Any,
-    pliqwcin: Any,
-    picewcin: Any,
-    psnowcin: Any,
-    prlc_cf: Any,
-    prlc_cw: Any,
-    pglat: Any,
-    pglon: Any,
-    psigma_qcw: Any,
-    pt: Any,
-    pap: Any,
+    pnua: ArrayLike,
+    pliqwcin: ArrayLike,
+    picewcin: ArrayLike,
+    psnowcin: ArrayLike,
+    prlc_cf: ArrayLike,
+    prlc_cw: ArrayLike,
+    pglat: ArrayLike,
+    pglon: ArrayLike,
+    psigma_qcw: ArrayLike,
+    pt: ArrayLike,
+    pap: ArrayLike,
     *,
     nx_loc: int = 150,
     ldpph: bool = False,
     ldmaxran: bool = True,
-    xcw: Any = None,
+    xcw: ArrayLike | None = None,
     mcica_constants: McicaConstantsLike = None,
     constants: ThermodynamicConstantsLike = None,
     subcolumn_dim: str = "subcolumn",
     vertical_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> dict[str, Any]:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Generate OpenIFS CY50R1 ``MCICA_CLD_GEN`` stochastic cloud subcolumns in ``[kg kg-1]``."""
     return _run_mcica_op(
         pnua,
@@ -887,33 +889,33 @@ def diagnose_mcica_clouds(
 
 
 def diagnose_mcica_generator(
-    pzf: Any,
-    pavg_cf: Any,
-    pavg_qlw: Any,
-    pavg_qiw: Any,
-    pavg_qsw: Any,
-    pglat: Any,
-    pglon: Any,
-    prlc_cf: Any,
-    prlc_cw: Any,
-    psigma_qcw: Any,
+    pzf: ArrayLike,
+    pavg_cf: ArrayLike,
+    pavg_qlw: ArrayLike,
+    pavg_qiw: ArrayLike,
+    pavg_qsw: ArrayLike,
+    pglat: ArrayLike,
+    pglon: ArrayLike,
+    prlc_cf: ArrayLike,
+    prlc_cw: ArrayLike,
+    psigma_qcw: ArrayLike,
     *,
     nx_loc: int = 150,
     ldpph: bool = False,
     ldmaxran: bool = True,
-    xcw: Any = None,
+    xcw: ArrayLike | None = None,
     mcica_constants: McicaConstantsLike = None,
     subcolumn_dim: str = "subcolumn",
     vertical_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> dict[str, Any]:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Generate OpenIFS CY50R1 ``MCICA_CLD_GENERATOR`` stochastic cloud subcolumns in ``[g m-3]``."""
     return _run_mcica_op(
         pzf,

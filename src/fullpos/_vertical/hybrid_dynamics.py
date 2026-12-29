@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 import math
-from typing import TYPE_CHECKING, Any, Union
+from typing import TYPE_CHECKING, Any, Union, overload
 
 import numpy as np
 
@@ -28,7 +28,10 @@ from ._stream_dispatch import resolve_leading_slab_chunks
 from .constants import ThermodynamicConstantsLike, coerce_constants, format_history_with_constants
 
 if TYPE_CHECKING:
+    import xarray as xr
+
     from .._fullpos_rs import HybridDynamicsConstants as HybridDynamicsConstants
+    from .._types import ArrayLike, ChunkMapping, NumpyArray
 
 HybridDynamicsConstantsLike = Union["HybridDynamicsConstants", Mapping[str, Any], None]
 
@@ -457,24 +460,66 @@ def _run_surface_to_column_op(
     return _apply_field_attrs(wrapped, _HYBRID_DYN_FIELD_ATTRS, keep_attrs=keep_attrs)
 
 
+@overload
 def diagnose_gphpre_extended(
-    surface_pressure: Any,
+    surface_pressure: xr.DataArray,
     *,
-    ak: Any = None,
-    bk: Any = None,
-    hybrid_coefficients: Any = None,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    laprxpk: bool = ...,
+    vertical_dim: str | None = ...,
+    half_level_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    hd_constants: HybridDynamicsConstantsLike = ...,
+    max_mem: int | float | str | None = ...,
+    clamp_low_ram: bool | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> dict[str, xr.DataArray]: ...
+
+
+@overload
+def diagnose_gphpre_extended(
+    surface_pressure: np.ndarray[Any, Any],
+    *,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    laprxpk: bool = ...,
+    vertical_dim: str | None = ...,
+    half_level_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    hd_constants: HybridDynamicsConstantsLike = ...,
+    max_mem: int | float | str | None = ...,
+    clamp_low_ram: bool | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> dict[str, NumpyArray]: ...
+
+
+def diagnose_gphpre_extended(
+    surface_pressure: ArrayLike,
+    *,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
     laprxpk: bool = True,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     constants: ThermodynamicConstantsLike = None,
     hd_constants: HybridDynamicsConstantsLike = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray] | dict[str, xr.DataArray] | dict[str, NumpyArray | xr.DataArray]:
     """Compute extended CY49R1 ``GPHPRE`` pressures and ``XYB`` factors (including ``rpre``, ``rpp``)."""
     resolved_tc = coerce_constants(constants)
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
@@ -509,22 +554,22 @@ def diagnose_gphpre_extended(
 
 
 def diagnose_gpgrxyb(
-    surface_pressure: Any,
-    prel: Any,
-    prem: Any,
+    surface_pressure: ArrayLike,
+    prel: ArrayLike,
+    prem: ArrayLike,
     *,
-    ak: Any = None,
-    bk: Any = None,
-    hybrid_coefficients: Any = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
     vertical_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     hd_constants: HybridDynamicsConstantsLike = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose CY49R1 ``GPGRXYB`` horizontal derivatives of ``alpha`` and ``delta``."""
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
     ak_arr, bk_arr = _resolve_hybrid_ab(
@@ -558,27 +603,27 @@ def diagnose_gpgrxyb(
 
 
 def diagnose_gpgrgeo(
-    rt: Any,
-    rtl: Any,
-    rtm: Any,
-    lnpr: Any,
-    alph: Any,
-    lnprl_der: Any,
-    lnprm_der: Any,
-    alphl_der: Any,
-    alphm_der: Any,
-    orogl: Any,
-    orogm: Any,
+    rt: ArrayLike,
+    rtl: ArrayLike,
+    rtm: ArrayLike,
+    lnpr: ArrayLike,
+    alph: ArrayLike,
+    lnprl_der: ArrayLike,
+    lnprm_der: ArrayLike,
+    alphl_der: ArrayLike,
+    alphm_der: ArrayLike,
+    orogl: ArrayLike,
+    orogm: ArrayLike,
     *,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose CY49R1 ``GPGRGEO`` half- and full-level geopotential horizontal gradients."""
     native_fn = load_native_fn("gpgrgeo")
     return run_multi_field_column_op(
@@ -617,24 +662,24 @@ def diagnose_gpgrgeo(
 
 
 def diagnose_gpgrp(
-    rt: Any,
-    rtl: Any,
-    rtm: Any,
-    alph: Any,
-    alphpll_der: Any,
-    alphplm_der: Any,
-    phihl: Any,
-    phihm: Any,
+    rt: ArrayLike,
+    rtl: ArrayLike,
+    rtm: ArrayLike,
+    alph: ArrayLike,
+    alphpll_der: ArrayLike,
+    alphplm_der: ArrayLike,
+    phihl: ArrayLike,
+    phihm: ArrayLike,
     *,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose CY49R1 ``GPGRP`` cancellation-free terrain-following pressure gradient force."""
     native_fn = load_native_fn("gpgrp")
     return run_multi_field_column_op(
@@ -777,33 +822,33 @@ def _run_fused_geo_pgf(
 
 
 def diagnose_geopotential_gradient(
-    t: Any,
-    tl: Any,
-    tm: Any,
-    prel: Any,
-    prem: Any,
-    orogl: Any,
-    orogm: Any,
+    t: ArrayLike,
+    tl: ArrayLike,
+    tm: ArrayLike,
+    prel: ArrayLike,
+    prem: ArrayLike,
+    orogl: ArrayLike,
+    orogm: ArrayLike,
     *,
-    ak: Any = None,
-    bk: Any = None,
-    hybrid_coefficients: Any = None,
-    surface_pressure: Any = None,
-    ps: Any = None,
-    q: Any = None,
-    ql: Any = None,
-    qm: Any = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    ps: ArrayLike | None = None,
+    q: ArrayLike | None = None,
+    ql: ArrayLike | None = None,
+    qm: ArrayLike | None = None,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     constants: ThermodynamicConstantsLike = None,
     hd_constants: HybridDynamicsConstantsLike = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Fused single-pass ``GPHPRE + GPGRXYB + GPRCP + GPGRGEO`` geopotential gradient diagnostic."""
     return _run_fused_geo_pgf(
         t, tl, tm, prel, prem, orogl, orogm,
@@ -817,33 +862,33 @@ def diagnose_geopotential_gradient(
 
 
 def diagnose_pressure_gradient_force(
-    t: Any,
-    tl: Any,
-    tm: Any,
-    prel: Any,
-    prem: Any,
-    orogl: Any,
-    orogm: Any,
+    t: ArrayLike,
+    tl: ArrayLike,
+    tm: ArrayLike,
+    prel: ArrayLike,
+    prem: ArrayLike,
+    orogl: ArrayLike,
+    orogm: ArrayLike,
     *,
-    ak: Any = None,
-    bk: Any = None,
-    hybrid_coefficients: Any = None,
-    surface_pressure: Any = None,
-    ps: Any = None,
-    q: Any = None,
-    ql: Any = None,
-    qm: Any = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    ps: ArrayLike | None = None,
+    q: ArrayLike | None = None,
+    ql: ArrayLike | None = None,
+    qm: ArrayLike | None = None,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     constants: ThermodynamicConstantsLike = None,
     hd_constants: HybridDynamicsConstantsLike = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Fused single-pass ``GPHPRE + GPGRXYB + GPRCP + GPGRGEO + GPGRP`` PGF diagnostic."""
     return _run_fused_geo_pgf(
         t, tl, tm, prel, prem, orogl, orogm,
@@ -857,30 +902,30 @@ def diagnose_pressure_gradient_force(
 
 
 def diagnose_gpcty(
-    u: Any,
-    v: Any,
-    div: Any,
-    prel: Any,
-    prem: Any,
+    u: ArrayLike,
+    v: ArrayLike,
+    div: ArrayLike,
+    prel: ArrayLike,
+    prem: ArrayLike,
     *,
-    ak: Any = None,
-    bk: Any = None,
-    hybrid_coefficients: Any = None,
-    surface_pressure: Any = None,
-    ps: Any = None,
-    pevt: Any = None,
-    dphycty: Any = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    ps: ArrayLike | None = None,
+    pevt: ArrayLike | None = None,
+    dphycty: ArrayLike | None = None,
     ldrubc: bool = False,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     hd_constants: HybridDynamicsConstantsLike = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose all 7 CY49R1 ``GPCTY`` continuity vertical velocities and mass convergence."""
     resolved_hd = coerce_hybrid_dynamics_constants(hd_constants)
     ps_arg = _resolve_ps_arg(surface_pressure, ps)
@@ -951,26 +996,72 @@ def diagnose_gpcty(
     )
 
 
+@overload
 def diagnose_gppwc(
-    q: Any,
+    q: xr.DataArray,
     *,
-    ak: Any = None,
-    bk: Any = None,
-    hybrid_coefficients: Any = None,
-    surface_pressure: Any = None,
-    ps: Any = None,
-    presh: Any = None,
-    half_pressures: Any = None,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    ps: ArrayLike | None = ...,
+    presh: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    vertical_dim: str | None = ...,
+    half_level_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    max_mem: int | float | str | None = ...,
+    clamp_low_ram: bool | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def diagnose_gppwc(
+    q: np.ndarray[Any, Any],
+    *,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    ps: ArrayLike | None = ...,
+    presh: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    vertical_dim: str | None = ...,
+    half_level_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    max_mem: int | float | str | None = ...,
+    clamp_low_ram: bool | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> NumpyArray: ...
+
+
+def diagnose_gppwc(
+    q: ArrayLike,
+    *,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    ps: ArrayLike | None = None,
+    presh: ArrayLike | None = None,
+    half_pressures: ArrayLike | None = None,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     constants: ThermodynamicConstantsLike = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Diagnose CY49R1 ``GPPWC`` cumulative top-down column tracer mass [kg m-2]."""
     resolved_tc = coerce_constants(constants)
     ph_arg = presh if presh is not None else half_pressures
@@ -1049,24 +1140,66 @@ def diagnose_gppwc(
     return out["pwch"]
 
 
+@overload
 def diagnose_gptco3(
-    o3: Any,
+    o3: xr.DataArray,
     *,
-    ak: Any = None,
-    bk: Any = None,
-    hybrid_coefficients: Any = None,
-    surface_pressure: Any = None,
-    ps: Any = None,
-    delp: Any = None,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    ps: ArrayLike | None = ...,
+    delp: ArrayLike | None = ...,
+    vertical_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    max_mem: int | float | str | None = ...,
+    clamp_low_ram: bool | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def diagnose_gptco3(
+    o3: np.ndarray[Any, Any],
+    *,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    ps: ArrayLike | None = ...,
+    delp: ArrayLike | None = ...,
+    vertical_dim: str | None = ...,
+    axis: int = ...,
+    chunks: ChunkMapping | int | None = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    max_mem: int | float | str | None = ...,
+    clamp_low_ram: bool | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> NumpyArray: ...
+
+
+def diagnose_gptco3(
+    o3: ArrayLike,
+    *,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    ps: ArrayLike | None = None,
+    delp: ArrayLike | None = None,
     vertical_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     constants: ThermodynamicConstantsLike = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Diagnose CY49R1 ``GPTCO3`` total column ozone/tracer mass [kg m-2]."""
     resolved_tc = coerce_constants(constants)
     native_fn = load_native_fn("gptco3")

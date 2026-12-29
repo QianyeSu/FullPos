@@ -4,8 +4,8 @@ zero-3D cross-chunk ``StreamingColumnCumsumAccumulator``.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -56,6 +56,8 @@ from .constants import (
 
 if TYPE_CHECKING:
     import xarray as xr
+
+    from .._types import ArrayLike, ChunkMapping, FieldLike, NumpyArray, ScalarOrArray
 
 
 def _normalize_direction(direction: str) -> str:
@@ -306,28 +308,103 @@ def _run_column_cumsum_da_values(
     return out_dims, out_values, attrs
 
 
+@overload
 def column_cumsum(
-    values,
-    pressure=None,
+    values: xr.Dataset,
+    pressure: ArrayLike | None = ...,
     *,
-    half_pressures=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    p_top=None,
-    p_bottom=None,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    direction: str = ...,
+    level_location: str = ...,
+    divide_by_g: bool = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def column_cumsum(
+    values: xr.DataArray,
+    pressure: ArrayLike | None = ...,
+    *,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    direction: str = ...,
+    level_location: str = ...,
+    divide_by_g: bool = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def column_cumsum(
+    values: np.ndarray[Any, Any],
+    pressure: ArrayLike | None = ...,
+    *,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    p_top: ScalarOrArray | None = ...,
+    p_bottom: ScalarOrArray | None = ...,
+    direction: str = ...,
+    level_location: str = ...,
+    divide_by_g: bool = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> NumpyArray: ...
+
+
+def column_cumsum(
+    values: FieldLike,
+    pressure: ArrayLike | None = None,
+    *,
+    half_pressures: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    p_top: ScalarOrArray | None = None,
+    p_bottom: ScalarOrArray | None = None,
     direction: str = "top_down",
     level_location: str = "full",
     divide_by_g: bool = True,
     skipna: bool = False,
     axis: int = -1,
     vertical_dim: str | None = None,
-    variables=None,
+    variables: Sequence[str] | str | None = None,
     chunks: dict[str, int] | int | None = None,
     auto_stream: bool | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
-):
+) -> FieldLike:
     """Compute cumulative pressure-weighted vertical integral along the column.
 
     Supports ``direction="top_down"`` (``0 -> k``) and ``direction="bottom_up"``

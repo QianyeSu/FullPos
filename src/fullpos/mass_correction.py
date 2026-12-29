@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
 import math
-from typing import TYPE_CHECKING, Any, Literal, Union
+from typing import TYPE_CHECKING, Any, Literal, Union, overload
 
 import numpy as np
 
@@ -26,7 +26,10 @@ from .native import load_native_fn
 from .spectral import _can_monolithic_auto_slab
 
 if TYPE_CHECKING:
+    import xarray as xr
+
     from ._fullpos_rs import MassCorrectionConstants as MassCorrectionConstants
+    from ._types import ArrayLike, GridLike, NumpyArray, ScalarOrArray
 
 MassCorrectionConstantsLike = Union["MassCorrectionConstants", Mapping[str, float], None]
 
@@ -793,10 +796,40 @@ def _eval_poisson_kernel(
     return native_fn(rhs, _native_pl(gg), trunc, include_chi=include_chi, constants=resolved_mc)
 
 
+@overload
 def solve_spherical_poisson(
-    rhs: Any,
+    rhs: xr.DataArray,
     *,
-    grid: Any = None,
+    grid: GridLike | None = ...,
+    ntrunc: int | None = ...,
+    include_chi: bool = ...,
+    constants: MassCorrectionConstantsLike = ...,
+    axis: int | tuple[int, ...] = ...,
+    chunk_size: int | Literal["auto"] | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> dict[str, xr.DataArray]: ...
+
+
+@overload
+def solve_spherical_poisson(
+    rhs: np.ndarray[Any, Any],
+    *,
+    grid: GridLike | None = ...,
+    ntrunc: int | None = ...,
+    include_chi: bool = ...,
+    constants: MassCorrectionConstantsLike = ...,
+    axis: int | tuple[int, ...] = ...,
+    chunk_size: int | Literal["auto"] | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> dict[str, NumpyArray]: ...
+
+
+def solve_spherical_poisson(
+    rhs: ArrayLike,
+    *,
+    grid: GridLike | None = None,
     ntrunc: int | None = None,
     include_chi: bool = True,
     constants: MassCorrectionConstantsLike = None,
@@ -804,7 +837,7 @@ def solve_spherical_poisson(
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray] | dict[str, xr.DataArray] | dict[str, NumpyArray | xr.DataArray]:
     """Solve ``nabla^2 chi = rhs'`` globally on a Gaussian or global RegularLatLon grid."""
     resolved_mc = coerce_mass_correction_constants(constants)
     horiz_outs = ("grad_chi_u", "grad_chi_v", "chi") if include_chi else ("grad_chi_u", "grad_chi_v")
@@ -865,18 +898,48 @@ def _eval_flux_div_kernel(
     return {"div": native_fn(fx, fy, _native_pl(gg), trunc, constants=resolved_mc)}
 
 
+@overload
 def spectral_flux_divergence(
-    fx: Any,
-    fy: Any,
+    fx: xr.DataArray,
+    fy: ArrayLike,
     *,
-    grid: Any = None,
+    grid: GridLike | None = ...,
+    ntrunc: int | None = ...,
+    constants: MassCorrectionConstantsLike = ...,
+    axis: int | tuple[int, ...] = ...,
+    chunk_size: int | Literal["auto"] | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def spectral_flux_divergence(
+    fx: np.ndarray[Any, Any],
+    fy: ArrayLike,
+    *,
+    grid: GridLike | None = ...,
+    ntrunc: int | None = ...,
+    constants: MassCorrectionConstantsLike = ...,
+    axis: int | tuple[int, ...] = ...,
+    chunk_size: int | Literal["auto"] | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> NumpyArray: ...
+
+
+def spectral_flux_divergence(
+    fx: ArrayLike,
+    fy: ArrayLike,
+    *,
+    grid: GridLike | None = None,
     ntrunc: int | None = None,
     constants: MassCorrectionConstantsLike = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Compute horizontal spherical flux divergence ``nabla . (fx, fy)``."""
     resolved_mc = coerce_mass_correction_constants(constants)
     out = _run_horiz_batch_op(
@@ -990,13 +1053,49 @@ def _eval_gpmasscor_kernel(
     return out
 
 
+@overload
 def diagnose_gpmasscor(
-    lnsp: Any,
+    lnsp: xr.DataArray,
     *,
-    grid: Any = None,
-    orog: Any = None,
-    mass_target: Any,
-    mass_current: Any = None,
+    grid: GridLike | None = ...,
+    orog: ArrayLike | None = ...,
+    mass_target: ScalarOrArray,
+    mass_current: ScalarOrArray | None = ...,
+    mode: str | int = ...,
+    ntrunc: int | None = ...,
+    constants: MassCorrectionConstantsLike = ...,
+    axis: int | tuple[int, ...] = ...,
+    chunk_size: int | Literal["auto"] | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> dict[str, xr.DataArray]: ...
+
+
+@overload
+def diagnose_gpmasscor(
+    lnsp: np.ndarray[Any, Any],
+    *,
+    grid: GridLike | None = ...,
+    orog: ArrayLike | None = ...,
+    mass_target: ScalarOrArray,
+    mass_current: ScalarOrArray | None = ...,
+    mode: str | int = ...,
+    ntrunc: int | None = ...,
+    constants: MassCorrectionConstantsLike = ...,
+    axis: int | tuple[int, ...] = ...,
+    chunk_size: int | Literal["auto"] | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> dict[str, NumpyArray]: ...
+
+
+def diagnose_gpmasscor(
+    lnsp: ArrayLike,
+    *,
+    grid: GridLike | None = None,
+    orog: ArrayLike | None = None,
+    mass_target: ScalarOrArray,
+    mass_current: ScalarOrArray | None = None,
     mode: str | int = "weighted",
     ntrunc: int | None = None,
     constants: MassCorrectionConstantsLike = None,
@@ -1004,7 +1103,7 @@ def diagnose_gpmasscor(
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
     keep_attrs: bool = True,
-) -> dict[str, Any]:
+) -> dict[str, NumpyArray] | dict[str, xr.DataArray] | dict[str, NumpyArray | xr.DataArray]:
     """Apply OpenIFS CY49R1 ``GPMASSCOR`` global surface-pressure mass conservation."""
     resolved_mc = coerce_mass_correction_constants(constants)
     mode_norm = (

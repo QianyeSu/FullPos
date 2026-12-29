@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
 
@@ -50,6 +50,10 @@ from .column_integral import (
 
 if TYPE_CHECKING:
     import xarray as xr
+    from xarray import DataArray as _XrDataArray
+
+    from .._resource_budget import PlannerPolicy, ResourceBudget
+    from .._types import ArrayLike, ChunkMapping, FieldLike, GridLike, NumpyArray
 
 _NATIVE_SL3D_CACHE: dict[str, Any] = {}
 
@@ -1080,18 +1084,48 @@ def _restore_vertical_axis(
     return np.ascontiguousarray(np.moveaxis(reshaped, offset, offset + v_axis))
 
 
+@overload
 def apply_qm_limiter(
-    field,
-    field_min,
-    field_max,
+    field: xr.DataArray,
+    field_min: ArrayLike,
+    field_max: ArrayLike,
     *,
-    vetah=None,
+    vetah: ArrayLike | None = ...,
+    conserve_vertical: bool = ...,
+    dim: str | None = ...,
+    axis: int = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def apply_qm_limiter(
+    field: np.ndarray[Any, Any],
+    field_min: ArrayLike,
+    field_max: ArrayLike,
+    *,
+    vetah: ArrayLike | None = ...,
+    conserve_vertical: bool = ...,
+    dim: str | None = ...,
+    axis: int = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+) -> NumpyArray: ...
+
+
+def apply_qm_limiter(
+    field: ArrayLike,
+    field_min: ArrayLike,
+    field_max: ArrayLike,
+    *,
+    vetah: ArrayLike | None = None,
     conserve_vertical: bool = True,
     dim: str | None = None,
     axis: int = 0,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-):
+) -> NumpyArray | xr.DataArray:
     """Apply the OpenIFS CY50R1 ``LAQMLIMITER`` (``LDQM3DCONS``) vertical ILMC mass-conserving
     Bermejo–Staniforth quasi-monotone limiter along the vertical dimension.
 
@@ -1116,9 +1150,8 @@ def apply_qm_limiter(
         Preserve ``xarray.DataArray`` metadata and append provenance to ``history``.
     """
     vetah_arr = _normalize_vetah(vetah)
-    is_xr = is_dataarray(field)
 
-    if is_xr:
+    if is_dataarray(field):
         if field.ndim < 1:
             raise ValueError("field must be at least 1D")
         orig_dims = tuple(field.dims)
@@ -1198,7 +1231,7 @@ def apply_qm_limiter(
         else limited_moved
     )
 
-    if not is_xr:
+    if not is_dataarray(field):
         return out_arr
 
     xr = import_xarray()
@@ -1318,48 +1351,183 @@ def _eval_query_chunks_many(
     return [np.concatenate(parts, axis=-1) for parts in per_var]
 
 
+@overload
 def interpolate_3d_points(
-    data,
-    lat,
-    lon,
-    level=None,
+    data: xr.Dataset,
+    lat: ArrayLike,
+    lon: ArrayLike,
+    level: ArrayLike | None = ...,
     *,
-    source_grid=None,
-    levels=None,
-    ak=None,
-    bk=None,
-    sp=None,
+    source_grid: GridLike | None = ...,
+    levels: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    sp: ArrayLike | None = ...,
+    method: str = ...,
+    stencil: str | None = ...,
+    vertical_coord: str = ...,
+    log_p: bool = ...,
+    bounds: str = ...,
+    batch_fields: bool | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    source_lats: ArrayLike | None = ...,
+    source_lons: ArrayLike | None = ...,
+    source_pl: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    chunk_size: int | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    conserve_vertical: bool = ...,
+    vetah: ArrayLike | None = ...,
+    comad: bool = ...,
+    comad_horiz: bool = ...,
+    comad_vert: bool = ...,
+    stddis_u: ArrayLike | None = ...,
+    stddis_v: ArrayLike | None = ...,
+    stddis_w: ArrayLike | None = ...,
+    add: bool = ...,
+    out: FieldLike | None = ...,
+    two_dimensional: bool = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def interpolate_3d_points(
+    data: xr.DataArray,
+    lat: ArrayLike,
+    lon: ArrayLike,
+    level: ArrayLike | None = ...,
+    *,
+    source_grid: GridLike | None = ...,
+    levels: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    sp: ArrayLike | None = ...,
+    method: str = ...,
+    stencil: str | None = ...,
+    vertical_coord: str = ...,
+    log_p: bool = ...,
+    bounds: str = ...,
+    batch_fields: bool | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    source_lats: ArrayLike | None = ...,
+    source_lons: ArrayLike | None = ...,
+    source_pl: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    chunk_size: int | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    conserve_vertical: bool = ...,
+    vetah: ArrayLike | None = ...,
+    comad: bool = ...,
+    comad_horiz: bool = ...,
+    comad_vert: bool = ...,
+    stddis_u: ArrayLike | None = ...,
+    stddis_v: ArrayLike | None = ...,
+    stddis_w: ArrayLike | None = ...,
+    add: bool = ...,
+    out: FieldLike | None = ...,
+    two_dimensional: bool = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def interpolate_3d_points(
+    data: np.ndarray[Any, Any],
+    lat: ArrayLike,
+    lon: ArrayLike,
+    level: ArrayLike | None = ...,
+    *,
+    source_grid: GridLike | None = ...,
+    levels: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    sp: ArrayLike | None = ...,
+    method: str = ...,
+    stencil: str | None = ...,
+    vertical_coord: str = ...,
+    log_p: bool = ...,
+    bounds: str = ...,
+    batch_fields: bool | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    source_lats: ArrayLike | None = ...,
+    source_lons: ArrayLike | None = ...,
+    source_pl: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    chunk_size: int | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    conserve_vertical: bool = ...,
+    vetah: ArrayLike | None = ...,
+    comad: bool = ...,
+    comad_horiz: bool = ...,
+    comad_vert: bool = ...,
+    stddis_u: ArrayLike | None = ...,
+    stddis_v: ArrayLike | None = ...,
+    stddis_w: ArrayLike | None = ...,
+    add: bool = ...,
+    out: FieldLike | None = ...,
+    two_dimensional: bool = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+) -> NumpyArray: ...
+
+
+def interpolate_3d_points(
+    data: FieldLike,
+    lat: ArrayLike,
+    lon: ArrayLike,
+    level: ArrayLike | None = None,
+    *,
+    source_grid: GridLike | None = None,
+    levels: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    sp: ArrayLike | None = None,
     method: str = "cubic_qm",
     stencil: str | None = None,
     vertical_coord: str = "auto",
     log_p: bool = False,
     bounds: str = "clamp",
     batch_fields: bool | None = None,
-    variables=None,
-    source_lats=None,
-    source_lons=None,
-    source_pl=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    chunks: Any = None,
+    variables: Sequence[str] | str | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    source_pl: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    chunks: ChunkMapping | int | None = None,
     chunk_size: int | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     conserve_vertical: bool = False,
-    vetah=None,
+    vetah: ArrayLike | None = None,
     comad: bool = False,
     comad_horiz: bool = True,
     comad_vert: bool = True,
-    stddis_u=None,
-    stddis_v=None,
-    stddis_w=None,
+    stddis_u: ArrayLike | None = None,
+    stddis_v: ArrayLike | None = None,
+    stddis_w: ArrayLike | None = None,
     add: bool = False,
-    out=None,
+    out: FieldLike | None = None,
     two_dimensional: bool = False,
-    budget: Any = None,
-    policy: Any = None,
-):
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> FieldLike:
     """Interpolate 3D or batched 4D atmospheric fields at arbitrary ``(lat, lon, level)`` points.
 
     Uses the Pure-Rust OpenIFS CY49R1/CY50R1 Semi-Lagrangian engine with across-pole
@@ -2520,17 +2688,155 @@ def _slice_traj_stddis(val: Any, q_shape: tuple[int, ...], sl: tuple[Any, ...]) 
     return np.broadcast_to(np.asarray(raw, dtype=np.float64), q_shape)[sl]
 
 
+@overload
 def sample_trajectories(
-    data,
-    lats,
-    lons,
-    levels=None,
+    data: xr.Dataset,
+    lats: ArrayLike,
+    lons: ArrayLike,
+    levels: ArrayLike | None = ...,
     *,
-    source_grid=None,
-    source_levels=None,
-    ak=None,
-    bk=None,
-    sp=None,
+    source_grid: GridLike | None = ...,
+    source_levels: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    sp: ArrayLike | None = ...,
+    method: str = ...,
+    stencil: str | None = ...,
+    vertical_coord: str = ...,
+    log_p: bool = ...,
+    bounds: str = ...,
+    time_axis: int | str | None = ...,
+    dims: tuple[str, ...] | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    source_lats: ArrayLike | None = ...,
+    source_lons: ArrayLike | None = ...,
+    source_pl: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    chunk_size: int | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    conserve_vertical: bool = ...,
+    vetah: ArrayLike | None = ...,
+    comad: bool = ...,
+    comad_horiz: bool = ...,
+    comad_vert: bool = ...,
+    stddis_u: ArrayLike | None = ...,
+    stddis_v: ArrayLike | None = ...,
+    stddis_w: ArrayLike | None = ...,
+    add: bool = ...,
+    out: FieldLike | None = ...,
+    two_dimensional: bool = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def sample_trajectories(
+    data: xr.DataArray,
+    lats: ArrayLike,
+    lons: ArrayLike,
+    levels: ArrayLike | None = ...,
+    *,
+    source_grid: GridLike | None = ...,
+    source_levels: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    sp: ArrayLike | None = ...,
+    method: str = ...,
+    stencil: str | None = ...,
+    vertical_coord: str = ...,
+    log_p: bool = ...,
+    bounds: str = ...,
+    time_axis: int | str | None = ...,
+    dims: tuple[str, ...] | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    source_lats: ArrayLike | None = ...,
+    source_lons: ArrayLike | None = ...,
+    source_pl: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    chunk_size: int | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    conserve_vertical: bool = ...,
+    vetah: ArrayLike | None = ...,
+    comad: bool = ...,
+    comad_horiz: bool = ...,
+    comad_vert: bool = ...,
+    stddis_u: ArrayLike | None = ...,
+    stddis_v: ArrayLike | None = ...,
+    stddis_w: ArrayLike | None = ...,
+    add: bool = ...,
+    out: FieldLike | None = ...,
+    two_dimensional: bool = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def sample_trajectories(
+    data: np.ndarray[Any, Any],
+    lats: ArrayLike,
+    lons: ArrayLike,
+    levels: ArrayLike | None = ...,
+    *,
+    source_grid: GridLike | None = ...,
+    source_levels: ArrayLike | None = ...,
+    ak: ArrayLike | None = ...,
+    bk: ArrayLike | None = ...,
+    sp: ArrayLike | None = ...,
+    method: str = ...,
+    stencil: str | None = ...,
+    vertical_coord: str = ...,
+    log_p: bool = ...,
+    bounds: str = ...,
+    time_axis: int | str | None = ...,
+    dims: tuple[str, ...] | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    source_lats: ArrayLike | None = ...,
+    source_lons: ArrayLike | None = ...,
+    source_pl: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    chunks: ChunkMapping | int | None = ...,
+    chunk_size: int | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    conserve_vertical: bool = ...,
+    vetah: ArrayLike | None = ...,
+    comad: bool = ...,
+    comad_horiz: bool = ...,
+    comad_vert: bool = ...,
+    stddis_u: ArrayLike | None = ...,
+    stddis_v: ArrayLike | None = ...,
+    stddis_w: ArrayLike | None = ...,
+    add: bool = ...,
+    out: FieldLike | None = ...,
+    two_dimensional: bool = ...,
+    budget: ResourceBudget | None = ...,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = ...,
+) -> NumpyArray: ...
+
+
+def sample_trajectories(
+    data: FieldLike,
+    lats: ArrayLike,
+    lons: ArrayLike,
+    levels: ArrayLike | None = None,
+    *,
+    source_grid: GridLike | None = None,
+    source_levels: ArrayLike | None = None,
+    ak: ArrayLike | None = None,
+    bk: ArrayLike | None = None,
+    sp: ArrayLike | None = None,
     method: str = "cubic_qm",
     stencil: str | None = None,
     vertical_coord: str = "auto",
@@ -2538,31 +2844,31 @@ def sample_trajectories(
     bounds: str = "clamp",
     time_axis: int | str | None = "auto",
     dims: tuple[str, ...] | None = None,
-    variables=None,
-    source_lats=None,
-    source_lons=None,
-    source_pl=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    chunks: Any = None,
+    variables: Sequence[str] | str | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    source_pl: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    chunks: ChunkMapping | int | None = None,
     chunk_size: int | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     conserve_vertical: bool = False,
-    vetah=None,
+    vetah: ArrayLike | None = None,
     comad: bool = False,
     comad_horiz: bool = True,
     comad_vert: bool = True,
-    stddis_u=None,
-    stddis_v=None,
-    stddis_w=None,
+    stddis_u: ArrayLike | None = None,
+    stddis_v: ArrayLike | None = None,
+    stddis_w: ArrayLike | None = None,
     add: bool = False,
-    out=None,
+    out: FieldLike | None = None,
     two_dimensional: bool = False,
-    budget: Any = None,
-    policy: Any = None,
-):
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> FieldLike:
     """Sample 3D or 4D atmospheric fields along Lagrangian trajectories or tracks.
 
     Supports ``(n_traj, n_time)``, ``(n_time, n_traj)``, or 1D ``(n_time,)``
@@ -2580,6 +2886,7 @@ def sample_trajectories(
     norm_bounds = _normalize_bounds(bounds)
     vetah_arr = _normalize_vetah(vetah)
     has_query_levels = levels is not None
+    eff_levels_coord: Any
     if not has_query_levels:
         if two_dimensional:
             eff_levels_coord = 0.0
@@ -2673,12 +2980,13 @@ def sample_trajectories(
                 return res_out
             # Refine point dimension names for trajectory convention if lats wasn't xarray.
             if not is_xr_traj:
+                res_xr: Any = res_out
                 q_trailing_ndim = sum(
                     1
-                    for d in res_out.dims
+                    for d in res_xr.dims
                     if d == "points" or str(d).startswith("point_dim_")
                 )
-                eff_shape = res_out.shape[-q_trailing_ndim:] if q_trailing_ndim > 0 else ()
+                eff_shape = res_xr.shape[-q_trailing_ndim:] if q_trailing_ndim > 0 else ()
                 if dims is not None:
                     default_dims = tuple(dims)
                 elif len(eff_shape) == 1:
@@ -2688,15 +2996,15 @@ def sample_trajectories(
                 else:
                     default_dims = tuple(f"traj_dim_{i}" for i in range(len(eff_shape)))
                 rename_map = {}
-                if len(eff_shape) == 1 and "points" in res_out.dims:
+                if len(eff_shape) == 1 and "points" in res_xr.dims:
                     rename_map["points"] = default_dims[0]
                 else:
                     for i, d_new in enumerate(default_dims):
                         old_d = f"point_dim_{i}"
-                        if old_d in res_out.dims and d_new not in res_out.dims:
+                        if old_d in res_xr.dims and d_new not in res_xr.dims:
                             rename_map[old_d] = d_new
                 if rename_map:
-                    res_out = res_out.rename(rename_map)
+                    res_out = res_xr.rename(rename_map)
             return res_out
 
         # Time-paired 4D sampling: sample data[t] at trajectory slice t along `eff_t_ax`.
@@ -2837,7 +3145,7 @@ def sample_trajectories(
             ref = data[selected[0]]
         else:
             selected = None
-            ref = data
+            ref = cast("_XrDataArray", data)
 
         time_dim = "time" if "time" in ref.dims else ref.dims[0]
         if ref.sizes[time_dim] != n_time:
@@ -2887,7 +3195,7 @@ def sample_trajectories(
                     + (slice(None),) * (len(eff_q_shape) - eff_t_ax - 1)
                 )
                 ds_t = sub_data.isel({time_dim: t})
-                sp_t = sp_obj.isel({time_dim: t}) if sp_has_time else sp_obj
+                sp_t = cast("_XrDataArray", sp_obj).isel({time_dim: t}) if sp_has_time else sp_obj
                 out_ds_t = _interpolate_3d_points_impl(
                     ds_t,
                     lat_raw[sl],
@@ -2989,8 +3297,8 @@ def sample_trajectories(
                     + (t,)
                     + (slice(None),) * (len(eff_q_shape) - eff_t_ax - 1)
                 )
-                da_t = data.isel({time_dim: t})
-                sp_t = sp_obj.isel({time_dim: t}) if sp_has_time else sp_obj
+                da_t = ref.isel({time_dim: t})
+                sp_t = cast("_XrDataArray", sp_obj).isel({time_dim: t}) if sp_has_time else sp_obj
                 out_t = _interpolate_3d_points_impl(
                     da_t,
                     lat_raw[sl],
@@ -3046,7 +3354,7 @@ def sample_trajectories(
         if time_dim in ref.coords and out_dims[eff_t_ax] not in coords:
             c = ref.coords[time_dim]
             coords[out_dims[eff_t_ax]] = (out_dims[eff_t_ax], c.values, dict(c.attrs))
-        attrs = _strip_spatial_grid_attrs(data.attrs) if keep_attrs else {}
+        attrs = _strip_spatial_grid_attrs(ref.attrs) if keep_attrs else {}
         if keep_attrs:
             attrs["sl3d_method"] = norm_method
             hist = _format_sl3d_history(
@@ -3065,7 +3373,7 @@ def sample_trajectories(
             add=add,
             dims=out_dims,
             coords=coords,
-            name=data.name,
+            name=ref.name,
             attrs=attrs,
             xr_mod=xr,
         )

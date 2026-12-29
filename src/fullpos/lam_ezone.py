@@ -38,6 +38,8 @@ from .native import load_native_fn
 if TYPE_CHECKING:
     import xarray as xr
 
+    from ._types import ArrayLike, NumpyArray
+
 DEFAULT_BOYD_SCALE: float = 2.0
 DEFAULT_MIN_EZONE_WIDTH: int = 11
 
@@ -494,7 +496,7 @@ def lam_extend_ezone(
 
 
 def lam_extend_ezone(
-    values: Any,
+    values: ArrayLike,
     *,
     e_width: int | tuple[int, int] | None = None,
     target_shape: tuple[int, int] | None = None,
@@ -506,7 +508,7 @@ def lam_extend_ezone(
     dims: tuple[str, str] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Extend non-periodic regional LAM ``C+I`` field(s) into a bi-periodic ``C+I+E`` domain.
 
     Implements Pure-Rust OpenIFS/ALADIN/HARMONIE ``FPGELZ0`` / ``EBI_GRID`` / ``EBOYD`` /
@@ -698,7 +700,7 @@ def lam_crop_ci_domain(
 
 
 def lam_crop_ci_domain(
-    values: Any,
+    values: ArrayLike,
     ci_shape: tuple[int, int] | None = None,
     *,
     e_width: int | tuple[int, int] | None = None,
@@ -706,7 +708,7 @@ def lam_crop_ci_domain(
     dims: tuple[str, str] | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> Any:
+) -> NumpyArray | xr.DataArray:
     """Crop bi-periodic LAM ``C+I+E`` field(s) back to the physical ``C+I`` subdomain.
 
     When given an ``xarray.DataArray`` produced by :func:`lam_extend_ezone`, the original

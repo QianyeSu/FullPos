@@ -16,7 +16,7 @@ from .._grid_utils import (
     is_grid_mapping_coord,
 )
 from .._resource_budget import _validate_chunk_size_arg
-from .._types import GridLike
+from .._types import ArrayLike, ChunkMapping, FieldLike, GridLike, NumpyArray
 from .._xarray_compat import (
     import_xarray,
     is_dataarray,
@@ -2226,7 +2226,7 @@ def _rotate_field_tuple(
     kernel,
     inverse: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
-    chunks: dict[str, int] | None = None,
+    chunks: ChunkMapping | None = None,
     num_threads: int | None = None,
 ) -> tuple[Any, ...]:
     from .._resource_budget import scoped_threads
@@ -2384,17 +2384,59 @@ def _rotate_field_tuple(
         return _wrap_out(tuple(kernel(*arrs, c_arr, s_arr, inverse=inverse)))
 
 
+@overload
 def rotate_vector_field(
-    u,
-    v,
-    cos_alpha,
-    sin_alpha,
+    u: xr.DataArray,
+    v: xr.DataArray,
+    cos_alpha: ArrayLike,
+    sin_alpha: ArrayLike,
     *,
     inverse: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
-    chunks: dict[str, int] | None = None,
+    chunks: ChunkMapping | None = None,
     num_threads: int | None = None,
-):
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def rotate_vector_field(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any],
+    cos_alpha: ArrayLike,
+    sin_alpha: ArrayLike,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[NumpyArray, NumpyArray]: ...
+
+
+@overload
+def rotate_vector_field(
+    u: FieldLike,
+    v: FieldLike,
+    cos_alpha: ArrayLike,
+    sin_alpha: ArrayLike,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[FieldLike, FieldLike]: ...
+
+
+def rotate_vector_field(
+    u: FieldLike,
+    v: FieldLike,
+    cos_alpha: ArrayLike,
+    sin_alpha: ArrayLike,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[FieldLike, FieldLike]:
     """Rotate horizontal vector components ``(u, v)`` via OpenIFS ``FPGEO``/``FPTENSOR``.
 
     Accepts NumPy arrays, Dask arrays, or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
@@ -2411,18 +2453,63 @@ def rotate_vector_field(
     )
 
 
+@overload
 def rotate_tensor_field(
-    t11,
-    t12,
-    t22,
-    cos_alpha,
-    sin_alpha,
+    t11: xr.DataArray,
+    t12: xr.DataArray,
+    t22: xr.DataArray,
+    cos_alpha: ArrayLike,
+    sin_alpha: ArrayLike,
     *,
     inverse: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
-    chunks: dict[str, int] | None = None,
+    chunks: ChunkMapping | None = None,
     num_threads: int | None = None,
-):
+) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def rotate_tensor_field(
+    t11: np.ndarray[Any, Any],
+    t12: np.ndarray[Any, Any],
+    t22: np.ndarray[Any, Any],
+    cos_alpha: ArrayLike,
+    sin_alpha: ArrayLike,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[NumpyArray, NumpyArray, NumpyArray]: ...
+
+
+@overload
+def rotate_tensor_field(
+    t11: FieldLike,
+    t12: FieldLike,
+    t22: FieldLike,
+    cos_alpha: ArrayLike,
+    sin_alpha: ArrayLike,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[FieldLike, FieldLike, FieldLike]: ...
+
+
+def rotate_tensor_field(
+    t11: FieldLike,
+    t12: FieldLike,
+    t22: FieldLike,
+    cos_alpha: ArrayLike,
+    sin_alpha: ArrayLike,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[FieldLike, FieldLike, FieldLike]:
     """Rotate symmetric 2nd-order horizontal tensor ``(t11, t12, t22)`` via OpenIFS ``FPTENSOR``.
 
     Accepts NumPy arrays, Dask arrays, or xarray DataArrays (preserving dims/coords/attrs on xarray inputs).
@@ -2439,16 +2526,55 @@ def rotate_tensor_field(
     )
 
 
+@overload
 def rotate_winds_to_grid(
-    u,
-    v,
+    u: xr.DataArray,
+    v: xr.DataArray,
     target_grid: ProjectedGrid,
     *,
     inverse: bool = False,
     chunk_size: ChunkSizeSpec = "auto",
-    chunks: dict[str, int] | None = None,
+    chunks: ChunkMapping | None = None,
     num_threads: int | None = None,
-):
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def rotate_winds_to_grid(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any],
+    target_grid: ProjectedGrid,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[NumpyArray, NumpyArray]: ...
+
+
+@overload
+def rotate_winds_to_grid(
+    u: FieldLike,
+    v: FieldLike,
+    target_grid: ProjectedGrid,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[FieldLike, FieldLike]: ...
+
+
+def rotate_winds_to_grid(
+    u: FieldLike,
+    v: FieldLike,
+    target_grid: ProjectedGrid,
+    *,
+    inverse: bool = False,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: ChunkMapping | None = None,
+    num_threads: int | None = None,
+) -> tuple[FieldLike, FieldLike]:
     """Rotate geographic winds ``(u, v)`` into (or back from) a regional :class:`ProjectedGrid` basis."""
     if not is_projected_grid(target_grid):
         raise TypeError("target_grid must be a ProjectedGrid")

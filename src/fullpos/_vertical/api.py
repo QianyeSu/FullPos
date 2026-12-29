@@ -10,6 +10,8 @@ if TYPE_CHECKING:
     import numpy as np
     import xarray as xr
 
+    from .._types import FieldLike, NumpyArray
+
 _CONSERVATIVE_METHODS = frozenset(
     {
         "conservative",
@@ -27,20 +29,20 @@ _POINTWISE_METHODS = frozenset({"pointwise", "apache", "pp_chain"})
 
 @overload
 def vertical_interpolate(
-    values: xr.DataArray, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
+    values: xr.DataArray, /, *args: object, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: object
 ) -> xr.DataArray: ...
 
 
 @overload
 def vertical_interpolate(
-    values: xr.Dataset, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
+    values: xr.Dataset, /, *args: object, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: object
 ) -> xr.Dataset: ...
 
 
 @overload
 def vertical_interpolate(
-    values: np.ndarray, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
-) -> np.ndarray: ...
+    values: np.ndarray[Any, Any], /, *args: object, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: object
+) -> NumpyArray: ...
 
 
 def vertical_interpolate(
@@ -49,7 +51,7 @@ def vertical_interpolate(
     method: str | None = None,
     num_threads: int | None = None,
     **kwargs: Any,
-) -> Any:
+) -> FieldLike:
     """Dispatch FULLPOS-style vertical interpolation targets.
 
     The public target names mirror the main FULLPOS post-processing level

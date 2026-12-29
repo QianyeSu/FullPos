@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
+from .._types import ArrayLike, ChunkMapping, NumpyArray
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -38,6 +39,7 @@ from .moist_thermo import (
 )
 
 if TYPE_CHECKING:
+    import xarray as xr
     from .._fullpos_rs import LandSurfaceConstants as LandSurfaceConstants
 
 LandSurfaceConstantsLike = Union["LandSurfaceConstants", Mapping[str, float], None]
@@ -238,34 +240,34 @@ def _wrap_multi_outputs(
 
 
 def diagnose_surface_kinematic_fluxes(
-    u: Any,
-    v: Any,
-    t: Any,
-    q: Any,
-    ps: Any,
-    cptgz_lev: Any,
-    cpts: Any,
-    qs: Any,
-    cfm: Any,
-    cfh: Any,
-    cfq: Any,
-    cair: Any,
-    csat: Any,
+    u: ArrayLike,
+    v: ArrayLike,
+    t: ArrayLike,
+    q: ArrayLike,
+    ps: ArrayLike,
+    cptgz_lev: ArrayLike,
+    cpts: ArrayLike,
+    qs: ArrayLike,
+    cfm: ArrayLike,
+    cfh: ArrayLike,
+    cfq: ArrayLike,
+    cair: ArrayLike,
+    csat: ArrayLike,
     *,
-    u_curr: Any = None,
-    v_curr: Any = None,
+    u_curr: ArrayLike | None = None,
+    v_curr: ArrayLike | None = None,
     dt: float = 900.0,
     rvdifts: float = 1.5,
     land_constants: LandSurfaceConstantsLike = None,
     constants: ThermodynamicConstantsLike = None,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> Any:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose surface kinematic fluxes ``(kmfl, khfl, kqfl)`` via OpenIFS CY50R1 ``VSFLX``."""
     eff_dt = _validate_pos_scalar(dt, "dt")
     eff_rvdifts = _validate_pos_scalar(rvdifts, "rvdifts")
@@ -320,24 +322,24 @@ def diagnose_surface_kinematic_fluxes(
 
 
 def diagnose_skin_conductivity(
-    tskm1m: Any,
-    tsrf: Any,
-    snm_top: Any,
-    rsn_top: Any,
-    ldsice: Any,
-    ktvl: Any,
-    ktvh: Any,
+    tskm1m: ArrayLike,
+    tsrf: ArrayLike,
+    snm_top: ArrayLike,
+    rsn_top: ArrayLike,
+    ldsice: ArrayLike,
+    ktvl: ArrayLike,
+    ktvh: ArrayLike,
     *,
-    snm_total: Any = None,
-    wsa_top: Any = None,
-    ksoty: Any = None,
-    rvlamskl: Any = None,
-    rvlamsksl: Any = None,
-    rvlamskh: Any = None,
-    rvlamsksh: Any = None,
-    rlambdadrym: Any = None,
-    rwsatm: Any = None,
-    rlamsat1m: Any = None,
+    snm_total: ArrayLike | None = None,
+    wsa_top: ArrayLike | None = None,
+    ksoty: ArrayLike | None = None,
+    rvlamskl: ArrayLike | None = None,
+    rvlamsksl: ArrayLike | None = None,
+    rvlamskh: ArrayLike | None = None,
+    rvlamsksh: ArrayLike | None = None,
+    rlambdadrym: ArrayLike | None = None,
+    rwsatm: ArrayLike | None = None,
+    rlamsat1m: ArrayLike | None = None,
     dt: float = 900.0,
     lsicoup: bool = False,
     leskti5: bool = True,
@@ -346,14 +348,14 @@ def diagnose_skin_conductivity(
     constants: ThermodynamicConstantsLike = None,
     tile_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> Any:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> NumpyArray | xr.DataArray:
     """Diagnose tiled skin-layer thermal conductivity ``lamsk`` [W m-2 K-1] via OpenIFS CY50R1 ``VLAMSK``."""
     eff_dt = _validate_pos_scalar(dt, "dt")
     resolved_ls = coerce_land_surface_constants(land_constants)
@@ -441,41 +443,41 @@ def diagnose_skin_conductivity(
 
 
 def diagnose_surface_energy_balance(
-    sskm1m: Any,
-    tskm1m: Any,
-    qskm1m: Any,
-    dqsdt: Any,
-    rhochu: Any,
-    rhocqu: Any,
-    alphal: Any,
-    alphas: Any,
-    ssrfl: Any,
-    frti: Any,
-    tsrf: Any,
-    lamsk: Any,
-    slrfl: Any,
-    tskrad: Any,
-    emis: Any,
-    asl: Any,
-    bsl: Any,
-    aql: Any,
-    bql: Any,
+    sskm1m: ArrayLike,
+    tskm1m: ArrayLike,
+    qskm1m: ArrayLike,
+    dqsdt: ArrayLike,
+    rhochu: ArrayLike,
+    rhocqu: ArrayLike,
+    alphal: ArrayLike,
+    alphas: ArrayLike,
+    ssrfl: ArrayLike,
+    frti: ArrayLike,
+    tsrf: ArrayLike,
+    lamsk: ArrayLike,
+    slrfl: ArrayLike,
+    tskrad: ArrayLike,
+    emis: ArrayLike,
+    asl: ArrayLike,
+    bsl: ArrayLike,
+    aql: ArrayLike,
+    bql: ArrayLike,
     *,
-    hlice: Any = None,
+    hlice: ArrayLike | None = None,
     lelwdd: bool = False,
     lelwtl: bool = False,
     land_constants: LandSurfaceConstantsLike = None,
     constants: ThermodynamicConstantsLike = None,
     tile_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> dict[str, Any]:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose tiled surface energy balance & skin temperatures via OpenIFS CY50R1 ``SURFSEB_CTL``."""
     resolved_ls = coerce_land_surface_constants(land_constants)
     resolved_consts = coerce_constants(constants)
@@ -567,36 +569,36 @@ def diagnose_surface_energy_balance(
 
 
 def diagnose_surface_canopy_resistance(
-    wsa_m1m: Any,
-    tsa_m1m: Any,
-    t_lev: Any,
-    q_lev: Any,
-    p_surf: Any,
-    tsk_m1m: Any,
-    srfd: Any,
-    raq: Any,
-    plail: Any,
-    plaih: Any,
-    frti_7: Any,
-    frti_8: Any,
-    frti_9: Any,
-    ktvl: Any,
-    ktvh: Any,
-    ksoty: Any,
+    wsa_m1m: ArrayLike,
+    tsa_m1m: ArrayLike,
+    t_lev: ArrayLike,
+    q_lev: ArrayLike,
+    p_surf: ArrayLike,
+    tsk_m1m: ArrayLike,
+    srfd: ArrayLike,
+    raq: ArrayLike,
+    plail: ArrayLike,
+    plaih: ArrayLike,
+    frti_7: ArrayLike,
+    frti_8: ArrayLike,
+    frti_9: ArrayLike,
+    ktvl: ArrayLike,
+    ktvh: ArrayLike,
+    ksoty: ArrayLike,
     *,
-    soil_depths: Any = None,
-    rvcovl: Any = None,
-    rvcovh: Any = None,
-    rvhstrl: Any = None,
-    rvhstrh: Any = None,
-    rvrsminl: Any = None,
-    rvrsminh: Any = None,
-    rvrsminb: Any = None,
-    wetb_in: Any = None,
-    wetl_in: Any = None,
-    wetlu_in: Any = None,
-    weth_in: Any = None,
-    weths_in: Any = None,
+    soil_depths: ArrayLike | None = None,
+    rvcovl: ArrayLike | None = None,
+    rvcovh: ArrayLike | None = None,
+    rvhstrl: ArrayLike | None = None,
+    rvhstrh: ArrayLike | None = None,
+    rvrsminl: ArrayLike | None = None,
+    rvrsminh: ArrayLike | None = None,
+    rvrsminb: ArrayLike | None = None,
+    wetb_in: ArrayLike | None = None,
+    wetl_in: ArrayLike | None = None,
+    wetlu_in: ArrayLike | None = None,
+    weth_in: ArrayLike | None = None,
+    weths_in: ArrayLike | None = None,
     tile: int = 4,
     leocsa: bool = False,
     levgen: bool = True,
@@ -606,14 +608,14 @@ def diagnose_surface_canopy_resistance(
     constants: ThermodynamicConstantsLike = None,
     soil_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> dict[str, Any]:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose Jarvis-Stewart canopy/soil resistances and apparent surface humidity via CY50R1 ``VSURF`` (``LEAGS=.FALSE.``)."""
     eff_tile = _validate_tile(tile)
     resolved_ls = coerce_land_surface_constants(land_constants)
@@ -733,32 +735,32 @@ def diagnose_surface_canopy_resistance(
 
 
 def diagnose_surface_evap_partition(
-    wlmx: Any,
-    t_lev: Any,
-    q_lev: Any,
-    p_surf: Any,
-    tsk_m1m: Any,
-    tsa_m1m: Any,
-    qs: Any,
-    cfq: Any,
-    wetb: Any,
-    wetl: Any,
-    wetlu: Any,
-    weth: Any,
-    weths: Any,
+    wlmx: ArrayLike,
+    t_lev: ArrayLike,
+    q_lev: ArrayLike,
+    p_surf: ArrayLike,
+    tsk_m1m: ArrayLike,
+    tsa_m1m: ArrayLike,
+    qs: ArrayLike,
+    cfq: ArrayLike,
+    wetb: ArrayLike,
+    wetl: ArrayLike,
+    wetlu: ArrayLike,
+    weth: ArrayLike,
+    weths: ArrayLike,
     *,
     tile: int = 4,
     dt: float = 900.0,
     land_constants: LandSurfaceConstantsLike = None,
     constants: ThermodynamicConstantsLike = None,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> Any:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose evapotranspiration efficiency partitioning via OpenIFS CY50R1 ``VEVAP``."""
     eff_tile = _validate_tile(tile)
     eff_dt = _validate_pos_scalar(dt, "dt")
@@ -810,20 +812,20 @@ def diagnose_surface_evap_partition(
 
 
 def diagnose_urban_canyon_albedo(
-    mu0: Any,
+    mu0: ArrayLike,
     *,
-    wall_albedo: Any = None,
-    road_albedo: Any = None,
-    canyon_hwr: Any = None,
+    wall_albedo: ArrayLike | None = None,
+    road_albedo: ArrayLike | None = None,
+    canyon_hwr: ArrayLike | None = None,
     land_constants: LandSurfaceConstantsLike = None,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> Any:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> NumpyArray | xr.DataArray:
     """Diagnose urban canyon solar albedo ``canalb`` via OpenIFS CY50R1 ``CANALB``."""
     resolved_ls = coerce_land_surface_constants(land_constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
@@ -864,21 +866,21 @@ def diagnose_urban_canyon_albedo(
 
 
 def diagnose_surface_gust(
-    z0m: Any,
-    buom: Any,
-    ustar: Any,
-    u10m: Any,
-    v10m: Any,
+    z0m: ArrayLike,
+    buom: ArrayLike,
+    ustar: ArrayLike,
+    u10m: ArrayLike,
+    v10m: ArrayLike,
     *,
     land_constants: LandSurfaceConstantsLike = None,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> Any:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> NumpyArray | xr.DataArray:
     """Diagnose 10 m turbulent wind gust speed [m s-1] via OpenIFS CY50R1 ``SPPGUST``."""
     resolved_ls = coerce_land_surface_constants(land_constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
 
@@ -58,6 +58,8 @@ from .common import build_vertical_coords
 
 if TYPE_CHECKING:
     import xarray as xr
+
+    from .._types import ArrayLike, ChunkMapping, FieldLike, NumpyArray
 
 _METHOD_ALIASES: dict[str, tuple[str, int]] = {
     "conservative": ("conservative", 1),
@@ -114,7 +116,7 @@ def _normalize_out_of_bounds(out_of_bounds: str) -> str:
     return norm
 
 
-def pressure_half_levels_from_centers(levels) -> np.ndarray:
+def pressure_half_levels_from_centers(levels: ArrayLike) -> NumpyArray:
     """Infer strictly monotonic half-level pressure interfaces from 1D layer-center pressures [Pa].
 
     Interior interfaces are midpoints ``0.5 * (p[k] + p[k+1])``. Outer edges extend
@@ -1249,16 +1251,94 @@ def _remap_field(
     return out_ds
 
 
+@overload
 def vertical_conservative_remap(
-    values,
-    source_half_pressures=None,
-    target_half_pressures=None,
+    values: xr.Dataset,
+    source_half_pressures: ArrayLike | None = ...,
+    target_half_pressures: ArrayLike | None = ...,
     *,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    target_hybrid_coefficients=None,
-    target_surface_pressure=None,
-    target_levels=None,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    target_hybrid_coefficients: object = ...,
+    target_surface_pressure: ArrayLike | None = ...,
+    target_levels: ArrayLike | None = ...,
+    method: str | None = ...,
+    order: int | None = ...,
+    out_of_bounds: str = ...,
+    positive_definite: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    target_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    keep_attrs: bool = ...,
+    num_threads: int | None = ...,
+    auto_stream: bool | None = ...,
+) -> xr.Dataset: ...
+
+
+@overload
+def vertical_conservative_remap(
+    values: xr.DataArray,
+    source_half_pressures: ArrayLike | None = ...,
+    target_half_pressures: ArrayLike | None = ...,
+    *,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    target_hybrid_coefficients: object = ...,
+    target_surface_pressure: ArrayLike | None = ...,
+    target_levels: ArrayLike | None = ...,
+    method: str | None = ...,
+    order: int | None = ...,
+    out_of_bounds: str = ...,
+    positive_definite: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    target_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    keep_attrs: bool = ...,
+    num_threads: int | None = ...,
+    auto_stream: bool | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def vertical_conservative_remap(
+    values: np.ndarray[Any, Any],
+    source_half_pressures: ArrayLike | None = ...,
+    target_half_pressures: ArrayLike | None = ...,
+    *,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    target_hybrid_coefficients: object = ...,
+    target_surface_pressure: ArrayLike | None = ...,
+    target_levels: ArrayLike | None = ...,
+    method: str | None = ...,
+    order: int | None = ...,
+    out_of_bounds: str = ...,
+    positive_definite: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    target_dim: str | None = ...,
+    variables: Sequence[str] | str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    keep_attrs: bool = ...,
+    num_threads: int | None = ...,
+    auto_stream: bool | None = ...,
+) -> NumpyArray: ...
+
+
+def vertical_conservative_remap(
+    values: FieldLike,
+    source_half_pressures: ArrayLike | None = None,
+    target_half_pressures: ArrayLike | None = None,
+    *,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    target_hybrid_coefficients: object = None,
+    target_surface_pressure: ArrayLike | None = None,
+    target_levels: ArrayLike | None = None,
     method: str | None = None,
     order: int | None = None,
     out_of_bounds: str = "renormalize",
@@ -1266,12 +1346,12 @@ def vertical_conservative_remap(
     axis: int = -1,
     vertical_dim: str | None = None,
     target_dim: str | None = None,
-    variables=None,
+    variables: Sequence[str] | str | None = None,
     chunks: dict[str, int] | int | None = None,
     keep_attrs: bool = True,
     num_threads: int | None = None,
     auto_stream: bool | None = None,
-):
+) -> FieldLike:
     """Conservatively remap atmospheric vertical profiles by pressure thickness.
 
     Executes the Pure-Rust, column-tiled (256-column L1-resident tiles), Rayon-parallel
@@ -1364,7 +1444,7 @@ def vertical_conservative_remap(
             )
 
         return _remap_array(
-            values,
+            cast(np.ndarray, values),
             source_half_pressures=source_half_pressures,
             target_half_pressures=target_half_pressures,
             hybrid_coefficients=hybrid_coefficients,

@@ -59,6 +59,8 @@ from .native import load_native_fn
 if TYPE_CHECKING:
     import xarray as xr
 
+    from ._types import ArrayLike, GridLike, NumpyArray
+
 EARTH_RADIUS: float = EARTH_RADIUS_ECMWF
 
 _GRID_SPEC_CACHE_MAX = 8
@@ -909,10 +911,10 @@ def _run_nabla_operator(
 def nabla_gradient(
     values: xr.DataArray,
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    mask: Any = None,
-    src_mask: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
@@ -926,33 +928,33 @@ def nabla_gradient(
 def nabla_gradient(
     values: np.ndarray[Any, Any],
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    mask: Any = None,
-    src_mask: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]: ...
+) -> tuple[NumpyArray, NumpyArray]: ...
 
 
 def nabla_gradient(
-    values,
+    values: ArrayLike,
     *,
-    grid=None,
-    source_grid=None,
-    mask=None,
-    src_mask=None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> tuple[xr.DataArray, xr.DataArray] | tuple[NumpyArray, NumpyArray]:
     """Compute the spherical finite-volume horizontal gradient ``(df_dx, df_dy)``.
 
     Returns eastward ``(1 / (R cos phi)) * df/dlambda`` and northward
@@ -989,10 +991,10 @@ def nabla_divergence(
     u: xr.DataArray,
     v: xr.DataArray,
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    mask: Any = None,
-    src_mask: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
@@ -1007,34 +1009,34 @@ def nabla_divergence(
     u: np.ndarray[Any, Any],
     v: np.ndarray[Any, Any],
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    mask: Any = None,
-    src_mask: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> np.ndarray[Any, Any]: ...
+) -> NumpyArray: ...
 
 
 def nabla_divergence(
-    u,
-    v,
+    u: ArrayLike,
+    v: ArrayLike,
     *,
-    grid=None,
-    source_grid=None,
-    mask=None,
-    src_mask=None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Compute conservative spherical finite-volume divergence ``div(u, v)``.
 
     Vector inputs ``(u, v)`` must be geographic eastward and northward components.
@@ -1065,10 +1067,10 @@ def nabla_curl(
     u: xr.DataArray,
     v: xr.DataArray,
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    mask: Any = None,
-    src_mask: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
@@ -1083,34 +1085,34 @@ def nabla_curl(
     u: np.ndarray[Any, Any],
     v: np.ndarray[Any, Any],
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    mask: Any = None,
-    src_mask: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> np.ndarray[Any, Any]: ...
+) -> NumpyArray: ...
 
 
 def nabla_curl(
-    u,
-    v,
+    u: ArrayLike,
+    v: ArrayLike,
     *,
-    grid=None,
-    source_grid=None,
-    mask=None,
-    src_mask=None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Compute conservative spherical finite-volume vertical curl / vorticity ``curl(u, v)``.
 
     Vector inputs ``(u, v)`` must be geographic eastward and northward components.
@@ -1140,10 +1142,10 @@ def nabla_curl(
 def nabla_laplacian(
     values: xr.DataArray,
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    mask: Any = None,
-    src_mask: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
@@ -1157,33 +1159,33 @@ def nabla_laplacian(
 def nabla_laplacian(
     values: np.ndarray[Any, Any],
     *,
-    grid: Any = None,
-    source_grid: Any = None,
-    mask: Any = None,
-    src_mask: Any = None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> np.ndarray[Any, Any]: ...
+) -> NumpyArray: ...
 
 
 def nabla_laplacian(
-    values,
+    values: ArrayLike,
     *,
-    grid=None,
-    source_grid=None,
-    mask=None,
-    src_mask=None,
+    grid: GridLike | None = None,
+    source_grid: GridLike | None = None,
+    mask: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
     poles_missing_values: bool = False,
     radius: float = EARTH_RADIUS,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Compute conservative spherical finite-volume scalar Laplacian ``nabla^2 f``."""
     out_name = str(values.name) if is_dataarray(values) and values.name is not None else None
     return _run_nabla_operator(

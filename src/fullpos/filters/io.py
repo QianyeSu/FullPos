@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from .core import SpectralFilter
 from .profiles import expand_profile_to_coefficients
 
+if TYPE_CHECKING:
+    from .._types import ArrayLike
 
-def save_spectral_filter(path, spectral_filter: SpectralFilter) -> None:
+
+def save_spectral_filter(path: str | os.PathLike[str], spectral_filter: SpectralFilter) -> None:
     """Save a reusable diagonal spectral filter to a compressed NumPy ``.npz`` file."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -22,7 +27,7 @@ def save_spectral_filter(path, spectral_filter: SpectralFilter) -> None:
     )
 
 
-def load_spectral_filter(path) -> SpectralFilter:
+def load_spectral_filter(path: str | os.PathLike[str]) -> SpectralFilter:
     """Load a diagonal spectral filter saved by :func:`save_spectral_filter`."""
     with np.load(Path(path), allow_pickle=False) as data:
         profile = np.asarray(data["profile"], dtype=np.float64)
@@ -37,7 +42,7 @@ def load_spectral_filter(path) -> SpectralFilter:
     )
 
 
-def save_filter_matrix(path, profile) -> None:
+def save_filter_matrix(path: str | os.PathLike[str], profile: ArrayLike) -> None:
     """Save diagonal coefficient weights implied by a wave-number profile.
 
     This is a lightweight diagonal matrix format, not the FULLPOS stretched
@@ -64,7 +69,7 @@ def save_filter_matrix(path, profile) -> None:
     )
 
 
-def load_filter_matrix(path) -> dict:
+def load_filter_matrix(path: str | os.PathLike[str]) -> dict[str, object]:
     """Load a diagonal profile matrix saved by :func:`save_filter_matrix`."""
     with np.load(Path(path), allow_pickle=False) as data:
         return {

@@ -11,7 +11,7 @@ across all 7 FullPos grid families), and ``output = "omega" | "w" | "sigma_dot"`
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -59,6 +59,8 @@ from .constants import (
 
 if TYPE_CHECKING:
     import xarray as xr
+
+    from .._types import ArrayLike, ChunkMapping, FieldLike, GridLike, NumpyArray
 
 _OUTPUT_META: dict[str, tuple[str, str, str]] = {
     "omega": ("omega", "Pa s-1", "vertical velocity (omega)"),
@@ -435,21 +437,137 @@ def _flatten_surface_dlnps_dt(
     return np.ascontiguousarray(prep, dtype=np.float64).reshape(-1)
 
 
+@overload
 def vertical_velocity(
-    div=None,
+    div: xr.DataArray | xr.Dataset,
     *,
-    u=None,
-    v=None,
-    grid=None,
+    u: ArrayLike | None = ...,
+    v: ArrayLike | None = ...,
+    grid: GridLike | None = ...,
+    ntrunc: int | None = ...,
+    u_grad_lnps: ArrayLike | None = ...,
+    dlnps_dt: ArrayLike | None = ...,
+    temperature: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    output: str = ...,
+    level_location: str = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def vertical_velocity(
+    div: np.ndarray[Any, Any],
+    *,
+    u: ArrayLike | None = ...,
+    v: ArrayLike | None = ...,
+    grid: GridLike | None = ...,
+    ntrunc: int | None = ...,
+    u_grad_lnps: ArrayLike | None = ...,
+    dlnps_dt: ArrayLike | None = ...,
+    temperature: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    output: str = ...,
+    level_location: str = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> NumpyArray: ...
+
+
+@overload
+def vertical_velocity(
+    div: None = ...,
+    *,
+    u: xr.DataArray,
+    v: xr.DataArray,
+    grid: GridLike | None = ...,
+    ntrunc: int | None = ...,
+    u_grad_lnps: ArrayLike | None = ...,
+    dlnps_dt: ArrayLike | None = ...,
+    temperature: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    output: str = ...,
+    level_location: str = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def vertical_velocity(
+    div: None = ...,
+    *,
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any],
+    grid: GridLike | None = ...,
+    ntrunc: int | None = ...,
+    u_grad_lnps: ArrayLike | None = ...,
+    dlnps_dt: ArrayLike | None = ...,
+    temperature: ArrayLike | None = ...,
+    specific_humidity: ArrayLike | None = ...,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    output: str = ...,
+    level_location: str = ...,
+    skipna: bool = ...,
+    axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> NumpyArray: ...
+
+
+def vertical_velocity(
+    div: FieldLike | None = None,
+    *,
+    u: ArrayLike | None = None,
+    v: ArrayLike | None = None,
+    grid: GridLike | None = None,
     ntrunc: int | None = None,
-    u_grad_lnps=None,
-    dlnps_dt=None,
-    temperature=None,
-    specific_humidity=None,
-    pressure=None,
-    half_pressures=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
+    u_grad_lnps: ArrayLike | None = None,
+    dlnps_dt: ArrayLike | None = None,
+    temperature: ArrayLike | None = None,
+    specific_humidity: ArrayLike | None = None,
+    pressure: ArrayLike | None = None,
+    half_pressures: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
     output: str = "omega",
     level_location: str = "full",
     skipna: bool = False,
@@ -460,7 +578,7 @@ def vertical_velocity(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Diagnose vertical velocity (``omega``, ``w``, or ``sigma_dot``) from continuity.
 
     Integrates horizontal divergence (or computes divergence and surface-pressure

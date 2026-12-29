@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast, overload
 
 import numpy as np
 
@@ -77,6 +77,8 @@ from .diagnostics import (
 
 if TYPE_CHECKING:
     import xarray as xr
+
+    from .._types import ArrayLike, ChunkMapping, NumpyArray
 
 _RG = 9.80665
 
@@ -284,8 +286,8 @@ def _wrap_thermo_field_da(
 def _resolve_vertical_axis_and_pressure(
     reference: xr.DataArray,
     *,
-    pressure: xr.DataArray | np.ndarray | None,
-    surface_pressure: xr.DataArray | None,
+    pressure: ArrayLike | None,
+    surface_pressure: ArrayLike | None,
     hybrid_coefficients,
     chunks: dict[str, int] | int | None,
     fn_name: str,
@@ -352,13 +354,13 @@ def _resolve_vertical_axis_and_pressure(
 
 
 def diagnose_seapre(
-    target_pressures,
+    target_pressures: ArrayLike,
     *,
-    standard_pressures=None,
-    hybrid_coefficients=None,
+    standard_pressures: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
     reference_surface_pressure: float | None = None,
     constants: ThermodynamicConstantsLike = None,
-) -> np.ndarray:
+) -> NumpyArray:
     """Search 1-based model level index(es) matching target pressure(s) via OpenIFS CY49R1 ``SEAPRE``.
 
     Ported verbatim from ``arpifs/pp_obs/seapre.F90``: finds the topmost 1-based model
@@ -396,7 +398,7 @@ def diagnose_tropopause(
     specific_humidity: xr.DataArray | None = None,
     orography_geopotential: xr.DataArray | None = None,
     geopotential: xr.DataArray | None = None,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     method: str = "wmo",
     potential_vorticity: xr.DataArray | None = None,
     coriolis: xr.DataArray | None = None,
@@ -408,7 +410,7 @@ def diagnose_tropopause(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-    config: TropopauseConfig | Mapping[str, Any] | str | None = None,
+    config: TropopauseConfig | Mapping[str, object] | str | None = None,
 ) -> xr.Dataset:
     """Diagnose tropopause pressure, temperature, and optional geopotential/height.
 
@@ -803,12 +805,12 @@ def _diagnose_pv_tropopause(
 def diagnose_vertical_velocity(
     vertical_velocity: xr.DataArray,
     *,
-    levels=None,
+    levels: ArrayLike | None = None,
     temperature: xr.DataArray | None = None,
     specific_humidity: xr.DataArray | None = None,
     surface_pressure: xr.DataArray | None = None,
     pressure: xr.DataArray | np.ndarray | None = None,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     omega_over_p: bool = False,
     output: str = "omega",
     input_kind: str = "omega",
@@ -1046,7 +1048,7 @@ def diagnose_wet_bulb_potential_temperature(
     *,
     pressure: xr.DataArray | np.ndarray | None = None,
     surface_pressure: xr.DataArray | None = None,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     ql: xr.DataArray | None = None,
     qi: xr.DataArray | None = None,
     lneige: bool = True,
@@ -1182,7 +1184,7 @@ def diagnose_cape_cin(
     *,
     pressure: xr.DataArray | np.ndarray | None = None,
     surface_pressure: xr.DataArray | None = None,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     parcel: str = "most_unstable",
     cape_type: int | None = None,
     ldmul: bool | None = None,
@@ -1206,7 +1208,7 @@ def diagnose_cape_cin(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-    bounds: CapeBounds | Mapping[str, Any] | str | None = None,
+    bounds: CapeBounds | Mapping[str, object] | str | None = None,
     config: CapeConfigLike = None,
     ladae_rh_factor: float = 1.3,
 ) -> xr.Dataset:
@@ -1526,7 +1528,7 @@ def diagnose_srh(
     temperature: xr.DataArray | None = None,
     specific_humidity: xr.DataArray | None = None,
     surface_pressure: xr.DataArray | None = None,
-    hybrid_coefficients=None,
+    hybrid_coefficients: object = None,
     geopotential: xr.DataArray | None = None,
     pressure: xr.DataArray | None = None,
     delp_neg: xr.DataArray | None = None,
@@ -1985,19 +1987,51 @@ def _run_per_col_thermo(
     return out
 
 
+@overload
 def cap_saturation_humidity(
-    temperature,
-    specific_humidity,
+    temperature: xr.DataArray,
+    specific_humidity: ArrayLike,
     *,
-    pressure=None,
-    surface_pressure=None,
-    hybrid_coefficients=None,
+    pressure: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    chunks: dict[str, int] | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def cap_saturation_humidity(
+    temperature: np.ndarray[Any, Any],
+    specific_humidity: ArrayLike,
+    *,
+    pressure: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    chunks: dict[str, int] | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> NumpyArray: ...
+
+
+def cap_saturation_humidity(
+    temperature: ArrayLike,
+    specific_humidity: ArrayLike,
+    *,
+    pressure: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
     chunks: dict[str, int] | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Cap specific humidity at saturation (OpenIFS CY49R1 ``FPSATURCAP``).
 
     Supports both NumPy arrays (2D ``(ncol, nlev)`` or N-D with last axis as vertical level)
@@ -2087,17 +2121,45 @@ def cap_saturation_humidity(
         )
 
 
+@overload
 def pressure_pp2dint(
-    values,
+    values: xr.DataArray,
     *,
-    levels=None,
-    target_pressures=None,
-    surface_pressure=None,
-    hybrid_coefficients=None,
+    levels: ArrayLike | None = ...,
+    target_pressures: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    log_pressure: bool = ...,
+    chunks: ChunkMapping | int | None = ...,
+    keep_attrs: bool = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def pressure_pp2dint(
+    values: np.ndarray[Any, Any],
+    *,
+    levels: ArrayLike | None = ...,
+    target_pressures: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    log_pressure: bool = ...,
+    chunks: ChunkMapping | int | None = ...,
+    keep_attrs: bool = ...,
+) -> NumpyArray: ...
+
+
+def pressure_pp2dint(
+    values: ArrayLike,
+    *,
+    levels: ArrayLike | None = None,
+    target_pressures: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
     log_pressure: bool = False,
-    chunks: dict[str, int] | int | None = None,
+    chunks: ChunkMapping | int | None = None,
     keep_attrs: bool = True,
-):
+) -> NumpyArray | xr.DataArray:
     """Interpolate hybrid-level fields to constant or per-column pressures using OpenIFS ``PP2DINT``.
 
     Supports linear-in-P (``log_pressure=False``) or linear-in-ln(P) (``log_pressure=True``)
@@ -2259,7 +2321,7 @@ def pressure_pp2dint(
     parse_chunks_arg(chunks, None)
     if hybrid_coefficients is None or surface_pressure is None:
         raise ValueError("pressure_pp2dint requires `hybrid_coefficients=(ak, bk)` and `surface_pressure`")
-    ak, bk = hybrid_coefficients
+    ak, bk = cast(tuple[Any, Any], hybrid_coefficients)
     ak_1d = np.ascontiguousarray(ak, dtype=np.float64).reshape(-1)
     bk_1d = np.ascontiguousarray(bk, dtype=np.float64).reshape(-1)
     arr = np.asarray(values)
@@ -2295,20 +2357,54 @@ def pressure_pp2dint(
     return np.asarray(res, dtype=out_dtype).reshape(lead_shape + (nout,))
 
 
+@overload
 def gpept(
-    temperature,
+    temperature: xr.DataArray,
     *,
-    pressure=None,
-    theta=None,
-    surface_pressure=None,
-    hybrid_coefficients=None,
+    pressure: ArrayLike | None = ...,
+    theta: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    lneige: bool = ...,
+    chunks: dict[str, int] | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def gpept(
+    temperature: np.ndarray[Any, Any],
+    *,
+    pressure: ArrayLike | None = ...,
+    theta: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    lneige: bool = ...,
+    chunks: dict[str, int] | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> NumpyArray: ...
+
+
+def gpept(
+    temperature: ArrayLike,
+    *,
+    pressure: ArrayLike | None = None,
+    theta: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
     lneige: bool = True,
     chunks: dict[str, int] | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Diagnose equivalent potential temperature (OpenIFS CY49R1 ``GPEPT``).
 
     Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
@@ -2397,21 +2493,57 @@ def gpept(
         )
 
 
+@overload
 def gpiet(
-    temperature,
-    specific_humidity,
+    temperature: xr.DataArray,
+    specific_humidity: ArrayLike,
     *,
-    pressure=None,
-    cp=None,
-    surface_pressure=None,
-    hybrid_coefficients=None,
+    pressure: ArrayLike | None = ...,
+    cp: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    lneige: bool = ...,
+    chunks: dict[str, int] | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def gpiet(
+    temperature: np.ndarray[Any, Any],
+    specific_humidity: ArrayLike,
+    *,
+    pressure: ArrayLike | None = ...,
+    cp: ArrayLike | None = ...,
+    surface_pressure: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    lneige: bool = ...,
+    chunks: dict[str, int] | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> NumpyArray: ...
+
+
+def gpiet(
+    temperature: ArrayLike,
+    specific_humidity: ArrayLike,
+    *,
+    pressure: ArrayLike | None = None,
+    cp: ArrayLike | None = None,
+    surface_pressure: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
     lneige: bool = True,
     chunks: dict[str, int] | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Diagnose isobaric equivalent temperature (OpenIFS CY49R1 ``GPIET``).
 
     Supports explicit 1D/2D ``pressure`` or hybrid ``(ak, bk, ps)`` levels, optional
@@ -2513,17 +2645,45 @@ def gpiet(
         )
 
 
+@overload
 def ctvtot(
-    temperature,
-    specific_humidity,
+    temperature: xr.DataArray,
+    specific_humidity: ArrayLike,
+    *,
+    to_virtual: bool = ...,
+    chunks: ChunkMapping | int | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def ctvtot(
+    temperature: np.ndarray[Any, Any],
+    specific_humidity: ArrayLike,
+    *,
+    to_virtual: bool = ...,
+    chunks: ChunkMapping | int | None = ...,
+    max_mem: int | float | str | None = ...,
+    num_threads: int | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+) -> NumpyArray: ...
+
+
+def ctvtot(
+    temperature: ArrayLike,
+    specific_humidity: ArrayLike,
     *,
     to_virtual: bool = True,
-    chunks: dict[str, int] | int | None = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Convert temperature <-> virtual temperature (OpenIFS CY49R1 ``CTVTOT``).
 
     Preserves arbitrary N-D array/DataArray shapes and native ``float32`` / ``float64`` precision.

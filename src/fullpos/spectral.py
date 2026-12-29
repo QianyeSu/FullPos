@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 import math
 import os
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 
@@ -58,6 +58,9 @@ from ._spectral_common import (
 from ._xarray_compat import is_dask_array
 from .errors import FullposBackendError
 from .grids import GaussianGrid
+
+if TYPE_CHECKING:
+    from ._types import ArrayLike, GridLike, NumpyArray, ScalarOrArray
 from .native import add_native_runtime_dir, native_runtime_info
 
 
@@ -2325,7 +2328,7 @@ def lam_geometry_info(
     dy: float,
     nmsmax: int,
     nsmax: int,
-) -> dict[str, Any]:
+) -> dict[str, object]:
     """Return LAM elliptic spectral geometry metadata for a ``(ny, nx)`` biperiodic domain.
 
     Returns a dictionary containing fundamental angular wavenumbers ``exwn = 2*pi/(nx*dx)``
@@ -2667,11 +2670,11 @@ def lam_vordiv_to_uv(
     dy: float,
     nmsmax: int,
     nsmax: int,
-    mean_u=None,
-    mean_v=None,
+    mean_u: ScalarOrArray | None = None,
+    mean_v: ScalarOrArray | None = None,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[NumpyArray, NumpyArray]:
     """Invert spectral LAM ``(vor_spec, div_spec)`` to ``(u_spec, v_spec)`` (``EVDTUV``).
 
     Recovers ``u_hat = (-i*k_x*D_hat + i*k_y*zeta_hat) / k^2`` and
@@ -3042,11 +3045,11 @@ class LamSpectralTransform:
 
     @property
     def nspec2(self) -> int:
-        return int(self.geometry["nspec2"])
+        return int(cast("int", self.geometry["nspec2"]))
 
     @property
     def n_modes(self) -> int:
-        return int(self.geometry["n_modes"])
+        return int(cast("int", self.geometry["n_modes"]))
 
     def fit(
         self,
@@ -3927,14 +3930,14 @@ def _resolve_healpix_grid(grid):
 
 
 def healpix_synthesis(
-    coefficients: np.ndarray,
-    target_grid,
+    coefficients: ArrayLike,
+    target_grid: GridLike,
     *,
     ntrunc: int | None = None,
     axis: int = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> np.ndarray:
+) -> NumpyArray:
     """Synthesize scalar spherical harmonic coefficients onto a HEALPix grid (``H<N>`` / ``HN<N>``).
 
     Expects ECTRANS global real/imag coefficients of length
@@ -3980,15 +3983,15 @@ def healpix_synthesis(
 
 
 def healpix_vordiv_synthesis(
-    vorticity: np.ndarray,
-    divergence: np.ndarray,
-    target_grid,
+    vorticity: ArrayLike,
+    divergence: ArrayLike,
+    target_grid: GridLike,
     *,
     ntrunc: int | None = None,
     axis: int = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[NumpyArray, NumpyArray]:
     """Synthesize horizontal winds ``(u, v)`` on a HEALPix grid from spectral ``(vorticity, divergence)``.
 
     Executes ``VDTUV`` and iso-latitude HEALPix Legendre/FFT synthesis in a single
@@ -4053,15 +4056,15 @@ def healpix_vordiv_synthesis(
 
 
 def healpix_fit(
-    values: np.ndarray,
-    source_grid,
+    values: ArrayLike,
+    source_grid: GridLike,
     *,
     ntrunc: int | None = None,
     niter: int | None = None,
     axis: int = -1,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-) -> np.ndarray:
+) -> NumpyArray:
     """Analyze a HEALPix scalar field (``H<N>`` / ``HN<N>``) to ECTRANS spectral coefficients.
 
     Uses equal-area ring weights ``4*pi / npix`` plus optional Richardson iterative

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
@@ -61,6 +61,8 @@ from .constants import (
 
 if TYPE_CHECKING:
     import xarray as xr
+
+    from .._types import ArrayLike, ChunkMapping, FieldLike, GridLike, NumpyArray
 
 
 def _prepare_msf_stream_pressure_1d(
@@ -583,27 +585,91 @@ def _run_msf_da_branch(
     )
 
 
+@overload
 def mass_streamfunction(
-    wind,
+    wind: xr.DataArray | xr.Dataset,
     *,
-    grid=None,
+    grid: GridLike | None = ...,
+    axis: str = ...,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    target_pressures: ArrayLike | None = ...,
+    lat: ArrayLike | None = ...,
+    lon: ArrayLike | None = ...,
+    cell_area: ArrayLike | None = ...,
+    lat_min: float = ...,
+    lat_max: float = ...,
+    n_bins: int | None = ...,
+    bin_edges: ArrayLike | None = ...,
+    radius: float = ...,
+    below_surface: str = ...,
+    skipna: bool = ...,
+    barotropic_wind: ArrayLike | None = ...,
+    vertical_axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> xr.DataArray: ...
+
+
+@overload
+def mass_streamfunction(
+    wind: np.ndarray[Any, Any],
+    *,
+    grid: GridLike | None = ...,
+    axis: str = ...,
+    pressure: ArrayLike | None = ...,
+    half_pressures: ArrayLike | None = ...,
+    hybrid_coefficients: object = ...,
+    surface_pressure: ArrayLike | None = ...,
+    target_pressures: ArrayLike | None = ...,
+    lat: ArrayLike | None = ...,
+    lon: ArrayLike | None = ...,
+    cell_area: ArrayLike | None = ...,
+    lat_min: float = ...,
+    lat_max: float = ...,
+    n_bins: int | None = ...,
+    bin_edges: ArrayLike | None = ...,
+    radius: float = ...,
+    below_surface: str = ...,
+    skipna: bool = ...,
+    barotropic_wind: ArrayLike | None = ...,
+    vertical_axis: int = ...,
+    vertical_dim: str | None = ...,
+    chunks: dict[str, int] | int | None = ...,
+    auto_stream: bool | None = ...,
+    keep_attrs: bool = ...,
+    constants: ThermodynamicConstantsLike = ...,
+    num_threads: int | None = ...,
+) -> NumpyArray: ...
+
+
+def mass_streamfunction(
+    wind: FieldLike,
+    *,
+    grid: GridLike | None = None,
     axis: str = "meridional",
-    pressure=None,
-    half_pressures=None,
-    hybrid_coefficients=None,
-    surface_pressure=None,
-    target_pressures=None,
-    lat=None,
-    lon=None,
-    cell_area=None,
+    pressure: ArrayLike | None = None,
+    half_pressures: ArrayLike | None = None,
+    hybrid_coefficients: object = None,
+    surface_pressure: ArrayLike | None = None,
+    target_pressures: ArrayLike | None = None,
+    lat: ArrayLike | None = None,
+    lon: ArrayLike | None = None,
+    cell_area: ArrayLike | None = None,
     lat_min: float = -5.0,
     lat_max: float = 5.0,
     n_bins: int | None = None,
-    bin_edges=None,
+    bin_edges: ArrayLike | None = None,
     radius: float = EARTH_RADIUS_ECMWF,
     below_surface: str = "mask",
     skipna: bool = False,
-    barotropic_wind=None,
+    barotropic_wind: ArrayLike | None = None,
     vertical_axis: int = -1,
     vertical_dim: str | None = None,
     chunks: dict[str, int] | int | None = None,
@@ -611,7 +677,7 @@ def mass_streamfunction(
     keep_attrs: bool = True,
     constants: ThermodynamicConstantsLike = None,
     num_threads: int | None = None,
-):
+) -> NumpyArray | xr.DataArray:
     """Compute native multi-grid overturning mass streamfunction ``psi`` [``kg s-1``].
 
     Supports Hadley Cell (``axis="meridional"``, ``psi(phi, p)``) and Walker Cell

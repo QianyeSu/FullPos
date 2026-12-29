@@ -20,10 +20,12 @@ seamlessly.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
+
+from .._types import ArrayLike, FieldLike, GridLike
 
 from .._grid_utils import (
     _infer_dataset_source_grid_fallback,
@@ -748,14 +750,14 @@ def knn_interpolate(
 
 
 def knn_interpolate(
-    values,
+    values: FieldLike | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid=None,
-    source_lats=None,
-    source_lons=None,
-    target_lats=None,
-    target_lons=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
     pick: str = "n_closest",
     k: int = 4,
     radius_m: float | None = None,
@@ -764,11 +766,11 @@ def knn_interpolate(
     power: float | None = None,
     sigma_m: float | None = None,
     delta_m: float | None = None,
-    src_lsm=None,
-    tgt_lsm=None,
+    src_lsm: ArrayLike | None = None,
+    tgt_lsm: ArrayLike | None = None,
     lsm_adjustment: float = 0.2,
-    src_mask=None,
-    source_mask=None,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
     missing_mode: str = "missing_if_heaviest",
     missing_policy: str | None = None,
     nonlinear: str | None = None,
@@ -781,9 +783,9 @@ def knn_interpolate(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
-):
+) -> FieldLike | xr.Dataset:
     """ECMWF ``MIR 1.30.2`` K-Nearest Neighbors interpolation (native ``f32``/``f64``).
 
     Supports all 6 ``KnnPick`` modes (``"n_closest"``, ``"distance"``,
@@ -934,26 +936,26 @@ def restructure_interpolate(
 
 
 def restructure_interpolate(
-    values,
+    values: FieldLike | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid=None,
-    source_lats=None,
-    source_lons=None,
-    target_lats=None,
-    target_lons=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
     max_distance_m: float | None = None,
-    src_mask=None,
-    source_mask=None,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
     fill_value: float = float("nan"),
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
-):
+) -> FieldLike | xr.Dataset:
     """ECMWF ``MIR#102`` ``Restructure`` inverse nearest-target placement (native ``f32``/``f64``).
 
     Maps sparse source observations or satellite swath samples onto their nearest target
@@ -1062,21 +1064,21 @@ def voronoi_interpolate(
 
 
 def voronoi_interpolate(
-    values,
+    values: FieldLike | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid=None,
-    source_lats=None,
-    source_lons=None,
-    target_lats=None,
-    target_lons=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
     stat: str | None = None,
-    src_areas=None,
-    src_weights=None,
-    src_lsm=None,
-    tgt_lsm=None,
-    src_mask=None,
-    source_mask=None,
+    src_areas: ArrayLike | None = None,
+    src_weights: ArrayLike | None = None,
+    src_lsm: ArrayLike | None = None,
+    tgt_lsm: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
     missing_policy: str | None = None,
     nonlinear: str | None = None,
     max_distance_m: float | None = None,
@@ -1090,9 +1092,9 @@ def voronoi_interpolate(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
-):
+) -> FieldLike | xr.Dataset:
     """ECMWF ``MIR 1.30.2`` ``VoronoiMethod`` & ``VoronoiStatistics`` (native ``f32``/``f64``).
 
     When ``stat is None``, computes Voronoi cell weighted/unweighted mean
@@ -1524,26 +1526,26 @@ def fe_interpolate(
 
 
 def fe_interpolate(
-    values,
+    values: FieldLike | xr.Dataset,
     *,
-    source_grid=None,
-    target_grid=None,
-    source_lats=None,
-    source_lons=None,
-    target_lats=None,
-    target_lons=None,
-    triangles=None,
-    quads=None,
-    cell_offsets=None,
-    cell_vertices=None,
+    source_grid: GridLike | None = None,
+    target_grid: GridLike | None = None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    target_lats: ArrayLike | None = None,
+    target_lons: ArrayLike | None = None,
+    triangles: ArrayLike | None = None,
+    quads: ArrayLike | None = None,
+    cell_offsets: ArrayLike | None = None,
+    cell_vertices: ArrayLike | None = None,
     ny: int | None = None,
     nx: int | None = None,
     periodic_x: bool | None = None,
     tripolar_north: bool | None = None,
-    src_lsm=None,
-    tgt_lsm=None,
-    src_mask=None,
-    source_mask=None,
+    src_lsm: ArrayLike | None = None,
+    tgt_lsm: ArrayLike | None = None,
+    src_mask: ArrayLike | None = None,
+    source_mask: ArrayLike | None = None,
     quad_mode: str = "isoparametric",
     projection_fail: str = "missing_value",
     missing_mode: str = "missing_if_heaviest",
@@ -1562,9 +1564,9 @@ def fe_interpolate(
     chunks: dict[str, int] | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
-    variables=None,
+    variables: Sequence[str] | None = None,
     skip_non_horizontal: bool = True,
-):
+) -> FieldLike | xr.Dataset:
     """ECMWF ``MIR 1.30.2`` ``FiniteElement`` interpolation (native ``f32``/``f64``).
 
     Supports unstructured triangle/quad/mixed meshes (:class:`UnstructuredGrid` or explicit
@@ -1687,14 +1689,14 @@ def fe_interpolate(
 
 
 def fe_longest_diagonal(
-    source_grid=None,
+    source_grid: GridLike | None = None,
     *,
-    source_lats=None,
-    source_lons=None,
-    triangles=None,
-    quads=None,
-    cell_offsets=None,
-    cell_vertices=None,
+    source_lats: ArrayLike | None = None,
+    source_lons: ArrayLike | None = None,
+    triangles: ArrayLike | None = None,
+    quads: ArrayLike | None = None,
+    cell_offsets: ArrayLike | None = None,
+    cell_vertices: ArrayLike | None = None,
     ny: int | None = None,
     nx: int | None = None,
     periodic_x: bool | None = None,

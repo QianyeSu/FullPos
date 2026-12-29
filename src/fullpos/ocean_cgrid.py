@@ -25,9 +25,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import math
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
+
+from ._types import AnyGridObject, ArrayLike, FieldLike, GridLike, NumpyArray
 
 from ._grid_utils import (
     _leading_coords,
@@ -200,31 +202,31 @@ class ArakawaCGrid:
 
     def __init__(
         self,
-        t_lat=None,
-        t_lon=None,
+        t_lat: ArrayLike | GridLike | None = None,
+        t_lon: ArrayLike | None = None,
         *,
-        t_grid=None,
-        u_grid=None,
-        v_grid=None,
-        f_grid=None,
-        u_lat=None,
-        u_lon=None,
-        v_lat=None,
-        v_lon=None,
-        f_lat=None,
-        f_lon=None,
-        e1t=None,
-        e2t=None,
-        e1u=None,
-        e2u=None,
-        e1v=None,
-        e2v=None,
-        e1f=None,
-        e2f=None,
-        tmask=None,
-        umask=None,
-        vmask=None,
-        fmask=None,
+        t_grid: GridLike | None = None,
+        u_grid: GridLike | None = None,
+        v_grid: GridLike | None = None,
+        f_grid: GridLike | None = None,
+        u_lat: ArrayLike | None = None,
+        u_lon: ArrayLike | None = None,
+        v_lat: ArrayLike | None = None,
+        v_lon: ArrayLike | None = None,
+        f_lat: ArrayLike | None = None,
+        f_lon: ArrayLike | None = None,
+        e1t: ArrayLike | None = None,
+        e2t: ArrayLike | None = None,
+        e1u: ArrayLike | None = None,
+        e2u: ArrayLike | None = None,
+        e1v: ArrayLike | None = None,
+        e2v: ArrayLike | None = None,
+        e1f: ArrayLike | None = None,
+        e2f: ArrayLike | None = None,
+        tmask: ArrayLike | None = None,
+        umask: ArrayLike | None = None,
+        vmask: ArrayLike | None = None,
+        fmask: ArrayLike | None = None,
         periodic_x: bool = False,
         north_fold: str = "none",
         radius: float = EARTH_RADIUS_ECMWF,
@@ -371,7 +373,7 @@ class ArakawaCGrid:
         arrays are inferred automatically on the 3D sphere.
         """
 
-        def _pick(*candidates: str):
+        def _pick(*candidates: str) -> xr.DataArray | None:
             for c in candidates:
                 if c in ds.coords:
                     return ds.coords[c]
@@ -1261,21 +1263,75 @@ def _wrap_cgrid_ds_pair(
     return out
 
 
+@overload
 def cgrid_divergence(
-    u,
-    v=None,
-    grid=None,
+    u: xr.Dataset,
+    v: None = None,
+    grid: ArakawaCGrid | None = None,
     *,
-    e3u=None,
-    e3v=None,
-    e3t=None,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    e3t: ArrayLike | str | None = None,
     u_name: str | None = None,
     v_name: str | None = None,
     axis: int | tuple[int, ...] = (-2, -1),
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> xr.DataArray: ...
+
+
+@overload
+def cgrid_divergence(
+    u: xr.DataArray,
+    v: xr.DataArray | ArrayLike | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    e3t: ArrayLike | str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> xr.DataArray: ...
+
+
+@overload
+def cgrid_divergence(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any] | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    e3t: ArrayLike | str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> NumpyArray: ...
+
+
+def cgrid_divergence(
+    u: FieldLike | ArrayLike,
+    v: FieldLike | ArrayLike | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    e3t: ArrayLike | str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> NumpyArray | xr.DataArray:
     """Compute exact finite-volume ``T``-cell horizontal divergence on an :class:`ArakawaCGrid`.
 
     Evaluates ``((u*e2u*e3u)_i - (u*e2u*e3u)_{i-1} + (v*e1v*e3v)_j - (v*e1v*e3v)_{j-1}) / (e1t*e2t*e3t)``
@@ -1375,10 +1431,11 @@ def cgrid_divergence(
     )
 
 
+@overload
 def cgrid_vorticity(
-    u,
-    v=None,
-    grid=None,
+    u: xr.Dataset,
+    v: None = None,
+    grid: ArakawaCGrid | None = None,
     *,
     coastline: str = "free_slip",
     slip: str | None = None,
@@ -1388,7 +1445,57 @@ def cgrid_vorticity(
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> xr.DataArray: ...
+
+
+@overload
+def cgrid_vorticity(
+    u: xr.DataArray,
+    v: xr.DataArray | ArrayLike | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    coastline: str = "free_slip",
+    slip: str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> xr.DataArray: ...
+
+
+@overload
+def cgrid_vorticity(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any] | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    coastline: str = "free_slip",
+    slip: str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> NumpyArray: ...
+
+
+def cgrid_vorticity(
+    u: FieldLike | ArrayLike,
+    v: FieldLike | ArrayLike | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    coastline: str = "free_slip",
+    slip: str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> NumpyArray | xr.DataArray:
     """Compute exact ``F``-point Kelvin–Stokes relative vorticity on an :class:`ArakawaCGrid`.
 
     Evaluates ``((v*e2v)_{i+1} - (v*e2v)_i - (u*e1u)_{j+1} + (u*e1u)_j) / (e1f*e2f)``
@@ -1478,23 +1585,83 @@ def cgrid_vorticity(
     )
 
 
+@overload
 def cgrid_to_agrid(
-    u,
-    v=None,
-    grid=None,
+    u: xr.Dataset,
+    v: None = None,
+    grid: ArakawaCGrid | None = None,
     *,
     weighting: str = "flux",
     coastline_mode: str = "zero_flux",
     rotate_to_geographic: bool = False,
-    e3u=None,
-    e3v=None,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
     u_name: str | None = None,
     v_name: str | None = None,
     axis: int | tuple[int, ...] = (-2, -1),
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> xr.Dataset: ...
+
+
+@overload
+def cgrid_to_agrid(
+    u: xr.DataArray,
+    v: xr.DataArray | ArrayLike | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    rotate_to_geographic: bool = False,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def cgrid_to_agrid(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any] | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    rotate_to_geographic: bool = False,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> tuple[NumpyArray, NumpyArray]: ...
+
+
+def cgrid_to_agrid(
+    u: FieldLike | ArrayLike,
+    v: FieldLike | ArrayLike | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    rotate_to_geographic: bool = False,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> tuple[NumpyArray, NumpyArray] | tuple[xr.DataArray, xr.DataArray] | xr.Dataset:
     """Reconstruct collocated ``T``-point vectors ``(u_t, v_t)`` from staggered ``(u_c, v_c)``.
 
     Supports flux/metric/arithmetic weighting, zero-flux or wet-only coastline handling
@@ -1612,10 +1779,67 @@ def cgrid_to_agrid(
     )
 
 
+@overload
 def agrid_to_cgrid(
-    u,
-    v=None,
-    grid=None,
+    u: xr.Dataset,
+    v: None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    geographic: bool = False,
+    weighting: str = "area",
+    dry_value: float = ...,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    _staggered_ds_coords: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> xr.Dataset: ...
+
+
+@overload
+def agrid_to_cgrid(
+    u: xr.DataArray,
+    v: xr.DataArray | ArrayLike | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    geographic: bool = False,
+    weighting: str = "area",
+    dry_value: float = ...,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    _staggered_ds_coords: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def agrid_to_cgrid(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any] | None = None,
+    grid: ArakawaCGrid | None = None,
+    *,
+    geographic: bool = False,
+    weighting: str = "area",
+    dry_value: float = ...,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    _staggered_ds_coords: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> tuple[NumpyArray, NumpyArray]: ...
+
+
+def agrid_to_cgrid(
+    u: FieldLike | ArrayLike,
+    v: FieldLike | ArrayLike | None = None,
+    grid: ArakawaCGrid | None = None,
     *,
     geographic: bool = False,
     weighting: str = "area",
@@ -1627,7 +1851,7 @@ def agrid_to_cgrid(
     _staggered_ds_coords: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> tuple[NumpyArray, NumpyArray] | tuple[xr.DataArray, xr.DataArray] | xr.Dataset:
     """Project collocated ``T``-point vectors ``(u_t, v_t)`` onto staggered ``(U, V)`` faces.
 
     Performs 3D spherical Cartesian averaging and projection onto exact ``U``/``V`` face
@@ -1863,12 +2087,96 @@ def _resolve_target_payload(
     raise TypeError(f"unsupported target_grid type: {type(parsed).__name__}")
 
 
+@overload
 def regrid_staggered_vector(
-    u,
-    v=None,
+    u: xr.Dataset,
+    v: None = None,
     *,
-    source_grid,
-    target_grid,
+    source_grid: ArakawaCGrid,
+    target_grid: str | AnyGridObject,
+    method: str = "conservative",
+    nonlinear: str | None = None,
+    missing_policy: str | None = None,
+    rotate_to_grid: bool = False,
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    target_weighting: str = "area",
+    dry_value: float = ...,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    target_mask: ArrayLike | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    _staggered_ds_coords: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> xr.Dataset: ...
+
+
+@overload
+def regrid_staggered_vector(
+    u: xr.DataArray,
+    v: xr.DataArray | ArrayLike | None = None,
+    *,
+    source_grid: ArakawaCGrid,
+    target_grid: str | AnyGridObject,
+    method: str = "conservative",
+    nonlinear: str | None = None,
+    missing_policy: str | None = None,
+    rotate_to_grid: bool = False,
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    target_weighting: str = "area",
+    dry_value: float = ...,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    target_mask: ArrayLike | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    _staggered_ds_coords: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> tuple[xr.DataArray, xr.DataArray]: ...
+
+
+@overload
+def regrid_staggered_vector(
+    u: np.ndarray[Any, Any],
+    v: np.ndarray[Any, Any] | None = None,
+    *,
+    source_grid: ArakawaCGrid,
+    target_grid: str | AnyGridObject,
+    method: str = "conservative",
+    nonlinear: str | None = None,
+    missing_policy: str | None = None,
+    rotate_to_grid: bool = False,
+    weighting: str = "flux",
+    coastline_mode: str = "zero_flux",
+    target_weighting: str = "area",
+    dry_value: float = ...,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    target_mask: ArrayLike | None = None,
+    u_name: str | None = None,
+    v_name: str | None = None,
+    axis: int | tuple[int, ...] = (-2, -1),
+    keep_attrs: bool = True,
+    _staggered_ds_coords: bool = False,
+    chunk_size: int | Literal["auto"] | None = "auto",
+    num_threads: int | None = None,
+) -> tuple[NumpyArray, NumpyArray]: ...
+
+
+def regrid_staggered_vector(
+    u: FieldLike | ArrayLike,
+    v: FieldLike | ArrayLike | None = None,
+    *,
+    source_grid: ArakawaCGrid,
+    target_grid: str | AnyGridObject,
     method: str = "conservative",
     nonlinear: str | None = None,
     missing_policy: str | None = None,
@@ -1877,9 +2185,9 @@ def regrid_staggered_vector(
     coastline_mode: str = "zero_flux",
     target_weighting: str = "area",
     dry_value: float = float("nan"),
-    e3u=None,
-    e3v=None,
-    target_mask=None,
+    e3u: ArrayLike | str | None = None,
+    e3v: ArrayLike | str | None = None,
+    target_mask: ArrayLike | None = None,
     u_name: str | None = None,
     v_name: str | None = None,
     axis: int | tuple[int, ...] = (-2, -1),
@@ -1887,7 +2195,7 @@ def regrid_staggered_vector(
     _staggered_ds_coords: bool = False,
     chunk_size: int | Literal["auto"] | None = "auto",
     num_threads: int | None = None,
-):
+) -> tuple[NumpyArray, NumpyArray] | tuple[xr.DataArray, xr.DataArray] | xr.Dataset:
     """Remap staggered Arakawa-C vectors ``(u_c, v_c)`` onto an A-grid or target ``ArakawaCGrid``.
 
     Executes coastline-masked wet-only flux conversion -> 3D spherical Cartesian vector

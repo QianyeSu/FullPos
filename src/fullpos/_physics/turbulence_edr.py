@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
+from .._types import ArrayLike, ChunkMapping, NumpyArray
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -23,6 +24,7 @@ from .moist_thermo import _append_domain_history, _coerce_domain_constants
 from .radiation_microphysics import _resolve_budget_and_policy
 
 if TYPE_CHECKING:
+    import xarray as xr
     from .._fullpos_rs import (
         MultiLayerEdrConstants as MultiLayerEdrConstants,
         UpperLevelEdrConstants as UpperLevelEdrConstants,
@@ -125,42 +127,42 @@ def _infer_ndim(obj: Any) -> int:
 
 
 def diagnose_upper_level_edr(
-    u: Any,
-    v: Any,
-    tend_udif: Any,
-    tend_vdif: Any,
-    tenogw_u: Any,
-    tenogw_v: Any,
-    disscu: Any,
+    u: ArrayLike,
+    v: ArrayLike,
+    tend_udif: ArrayLike,
+    tend_vdif: ArrayLike,
+    tenogw_u: ArrayLike,
+    tenogw_v: ArrayLike,
+    disscu: ArrayLike,
     *,
     k_top: int = 0,
     compute_ellrod: bool = False,
     severe_turb_opt: bool = False,
-    t: Any = None,
-    p: Any = None,
-    geom: Any = None,
-    dudx: Any = None,
-    dvdx: Any = None,
-    vor: Any = None,
-    div: Any = None,
-    ri: Any = None,
-    dtdx: Any = None,
-    dtdy: Any = None,
-    orog: Any = None,
-    orog_std: Any = None,
+    t: ArrayLike | None = None,
+    p: ArrayLike | None = None,
+    geom: ArrayLike | None = None,
+    dudx: ArrayLike | None = None,
+    dvdx: ArrayLike | None = None,
+    vor: ArrayLike | None = None,
+    div: ArrayLike | None = None,
+    ri: ArrayLike | None = None,
+    dtdx: ArrayLike | None = None,
+    dtdy: ArrayLike | None = None,
+    orog: ArrayLike | None = None,
+    orog_std: ArrayLike | None = None,
     k_950: int | None = None,
     k_850: int | None = None,
-    uv_low: Any = None,
-    k_type: Any = None,
+    uv_low: ArrayLike | None = None,
+    k_type: ArrayLike | None = None,
     k_launch: int | None = None,
     k_heat_top: int | None = None,
     k_heat_bot: int | None = None,
-    tend_t: Any = None,
-    paph: Any = None,
+    tend_t: ArrayLike | None = None,
+    paph: ArrayLike | None = None,
     vertical_dim: str | None = None,
     half_level_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     constants: ThermodynamicConstantsLike = None,
     edr_constants: UpperLevelEdrConstantsLike = None,
     max_mem: int | float | str | None = None,
@@ -168,8 +170,8 @@ def diagnose_upper_level_edr(
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> dict[str, Any]:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose OpenIFS CY50R1 ``DIAG_TURB`` upper-level CAT/MWT EDR."""
     eff_k_top = _normalize_nonneg_int(k_top, "k_top")
     eff_k950 = _normalize_nonneg_opt_int(k_950, "k_950")
@@ -327,26 +329,26 @@ def diagnose_upper_level_edr(
 
 
 def diagnose_multilayer_edr(
-    pressure: Any,
+    pressure: ArrayLike,
     *,
-    dfr: Any = None,
-    edr: Any = None,
-    tke: Any = None,
-    invritw: Any = None,
-    vvsq: Any = None,
-    wnd: Any = None,
-    dut: Any = None,
+    dfr: ArrayLike | None = None,
+    edr: ArrayLike | None = None,
+    tke: ArrayLike | None = None,
+    invritw: ArrayLike | None = None,
+    vvsq: ArrayLike | None = None,
+    wnd: ArrayLike | None = None,
+    dut: ArrayLike | None = None,
     constants: MultiLayerEdrConstantsLike = None,
     vertical_dim: str | None = None,
     axis: int = -1,
-    chunks: Any = None,
+    chunks: ChunkMapping | int | None = None,
     max_mem: int | float | str | None = None,
     clamp_low_ram: bool | None = None,
     num_threads: int | None = None,
     keep_attrs: bool = True,
     budget: ResourceBudget | None = None,
-    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
-) -> dict[str, Any]:
+    policy: PlannerPolicy | Mapping[str, object] | str | None = None,
+) -> dict[str, NumpyArray | xr.DataArray]:
     """Diagnose OpenIFS CY50R1 ``SUEDRD`` / ``TYPES_FPCAT`` 3-layer multi-level CAT EDR.
 
     Operates directly on precomputed CAT indices over pressure levels.
