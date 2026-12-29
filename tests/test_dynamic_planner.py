@@ -93,12 +93,22 @@ blocked = sorted(
 )
 assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
 
-for sym in ("plan_stream_regrid", "StreamRegridPlan", "plan_worker_pool", "WorkerPoolPlan", "probe_system_memory", "regrid_zarr", "stream_regrid"):
+for sym in ("plan_stream_regrid", "StreamRegridPlan", "plan_worker_pool", "WorkerPoolPlan", "probe_system_memory", "stream_regrid"):
     assert sym in fullpos.__all__
     assert sym in fullpos.api.__all__
     assert sym in fullpos.interpolation.__all__
     assert getattr(fullpos, sym) is getattr(fullpos.api, sym)
     assert getattr(fullpos, sym) is getattr(fullpos.interpolation, sym)
+
+assert "regrid_zarr" not in fullpos.__all__
+assert "regrid_zarr" not in fullpos.api.__all__
+assert "regrid_zarr" in fullpos.interpolation.__all__
+import warnings
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always", DeprecationWarning)
+    assert fullpos.regrid_zarr is fullpos.api.regrid_zarr
+    assert fullpos.regrid_zarr is fullpos.interpolation.regrid_zarr
+assert any(issubclass(w.category, DeprecationWarning) and "stream_regrid" in str(w.message) for w in caught)
 
 blocked_after = sorted(
     {"xarray", "pandas", "scipy", "dask", "zarr", "icechunk", "fullpos._fullpos_rs"}
