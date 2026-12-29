@@ -261,11 +261,13 @@ def test_vertical_diagnostics_cf_unit_parity() -> None:
     # diagnose_wind_gust
     t2m_si = ds["t"].isel(hybrid=-1)
     t2m_c = t_c.isel(hybrid=-1)
+    t_skin_si = (t2m_si + 2.0).assign_attrs(units="K")
+    t_skin_c = (t2m_c + 2.0).assign_attrs(units="degC")
     wg_si = diagnose_wind_gust(
-        ds["u"].isel(hybrid=-1), ds["v"].isel(hybrid=-1), t2m=t2m_si, t_skin=t2m_si + 2.0
+        ds["u"].isel(hybrid=-1), ds["v"].isel(hybrid=-1), t2m=t2m_si, t_skin=t_skin_si
     )
     wg_cf = diagnose_wind_gust(
-        u_kt.isel(hybrid=-1), v_kt.isel(hybrid=-1), t2m=t2m_c, t_skin=t2m_c + 2.0
+        u_kt.isel(hybrid=-1), v_kt.isel(hybrid=-1), t2m=t2m_c, t_skin=t_skin_c
     )
     np.testing.assert_allclose(wg_cf.values, wg_si.values, rtol=1e-12, atol=1e-12)
 
