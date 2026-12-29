@@ -750,6 +750,7 @@ def _stream_conservative_slab_worker(
         else:
             assert p_tgt_ref is not None
             p_t_raw = np.asarray(_eval_sync(p_tgt_ref.value), dtype=np.float64)
+            tgt_p_half: np.ndarray[Any, np.dtype[np.float64]]
             if p_tgt_1d:
                 tgt_p_half = np.ascontiguousarray(p_t_raw, dtype=np.float64).reshape(-1)
             else:
