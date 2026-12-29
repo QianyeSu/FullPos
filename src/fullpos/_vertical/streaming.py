@@ -874,14 +874,14 @@ BudgetFormulationLike = Literal["coupled", "atmospheric", "classic"]
 
 
 class StreamingBudgetAccumulator(_AccumulatorMixin):
-    """Single-pass cache-tiled streaming accumulator for the 17 column moisture/energy
+    """Single-pass cache-tiled streaming accumulator for the 18 column moisture/energy
     moments with closed-form ``(du, dv)`` reconstruction via ``finalize_budget``.
 
-    Accumulates the 17 column-integrated ``float64`` moments required to reconstruct
+    Accumulates the 18 column-integrated ``float64`` moments required to reconstruct
     mass-consistent atmospheric moisture and total energy budgets without allocating 3D
     temporary buffers or promoting ``float32`` chunks upfront:
 
-    * Mass and thermodynamic moments: ``m_dry``, ``m_q``, ``m_lq``, ``m_h``
+    * Mass and thermodynamic moments: ``m_dry``, ``m_q``, ``m_lq``, ``m_h``, ``m_h_storage``
     * Unadjusted flux moments: ``f_dry_{u,v}``, ``f_q_{u,v}``, ``f_lq_{u,v}``, ``f_h_{u,v}``
     * Kinetic moments: ``m_uu``, ``m_uv``, ``m_vv``, ``f_ku``, ``f_kv``
 
@@ -933,6 +933,26 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
     and ``c_pd`` (``cp_dry``), ``c_pv`` (``cp_vapor``), ``c_w`` (``c_liquid``),
     ``L_v0`` (``lv``), and ``T_ref`` (``t_ref``) come from ``constants``
     (:class:`~fullpos.ThermodynamicConstants`).
+
+    The storage moment ``m_h_storage`` integrates :math:`h - R_m T` using
+    absolute temperature :math:`T` (K) and the exact moist gas constant
+    :math:`R_m = (1 - q) R_d + q R_v` (honoring explicit ``retv`` overrides,
+    consistent with hydrostatic :math:`\\Phi` integration). Under hydrostatic
+    balance with :math:`p_{\\mathrm{top}} = 0`, subtracting :math:`R_m T`
+    eliminates water-vapor expansion-work double-counting and matches
+    :math:`h_{\\mathrm{sens}} + \\Phi_s` while remaining exact for truncated
+    columns (:math:`p_{\\mathrm{top}} > 0`, yielding the boundary term
+    :math:`-p_{\\mathrm{top}} (\\Phi_{\\mathrm{top}} - \\Phi_s) / g`) and
+    explicit 3D :math:`\\Phi`.
+
+    Exact :math:`T_0`-invariance of the energy budget
+    :math:`\\partial E / \\partial t + \\nabla \\cdot \\mathbf{F}_E` under
+    dry-mass continuity (:math:`\\partial M_d / \\partial t + \\nabla \\cdot \\mathbf{F}_d = 0`)
+    holds specifically for ``"atmospheric"``; ``"coupled"`` requires paired
+    surface water enthalpy fluxes :math:`F_e, F_p`, and ``"classic"`` uses
+    total-air :math:`c_{pd}`. Relative to ``"atmospheric"``
+    ``m_total_storage``, Mayer CDS v1.0 omits both :math:`-R_d T_0 M_d` and
+    :math:`-\\frac{1}{g} \\int q R_v T \\, dp`.
     """
 
     def __init__(
@@ -1219,11 +1239,21 @@ def finalize_budget(
     *,
     as_xarray: bool = False,
 ) -> Any:
-    """Reconstruct exact barotropically adjusted column budgets from 17 moments and ``(du, dv)``.
+    """Reconstruct exact barotropically adjusted column budgets from 18 moments and ``(du, dv)``.
 
     Rationale: barotropic mass-flux correction ``(du, dv)`` is only known after
     integrating the full column; closing the quadratic kinetic/moisture/enthalpy
-    terms analytically from the 17 stored column moments avoids a second 3D disk pass.
+    terms analytically from the stored column moments avoids a second 3D disk pass.
+    Includes ``m_total_storage`` (``m_h_storage + m_lq + m_k``, where
+    ``m_h_storage`` integrates ``h - R_m * T`` using absolute temperature
+    ``T`` in K and moist gas constant ``R_m = (1 - q) * R_d + q * R_v``,
+    consistent with hydrostatic ``Phi``) when ``m_h_storage`` is present in
+    ``moments``, while preserving compatibility with 17-moment inputs. Exact
+    ``T_0``-invariance of ``dE/dt + div(F_E)`` under dry-mass continuity holds
+    for ``"atmospheric"`` (``"coupled"`` requires paired surface water enthalpy
+    fluxes ``F_e, F_p``; ``"classic"`` uses total-air ``c_pd``). Relative to
+    ``"atmospheric"`` ``m_total_storage``, Mayer CDS v1.0 omits both
+    ``-R_d * T_0 * M_dry`` and ``-(1/g) * int(q * R_v * T dp)``.
     """
     spatial_dims: tuple[str, ...] | None = None
     spatial_coords: dict[str, Any] | None = None
