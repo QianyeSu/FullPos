@@ -55,6 +55,7 @@ from ..metadata import (
     infer_source_grid,
     update_target_grid_attrs,
 )
+from ._geom_cache import _freeze_ro_array, use_prepared_geom
 from ._grid_utils import (
     _align_labeled_mask,
     _move_source_to_end,
@@ -259,6 +260,7 @@ def horizontal_interpolate(
     full across-pole ``SLEXTPOL`` virtual rows.
     """
     _validate_chunk_size_arg(chunk_size, 1)
+    _prepared_geom = method_kwargs.pop("_prepared_geom", None)
     norm_method_early = str(method).strip().lower().replace("-", "_")
     policy = resolve_optional_nonlinear_policy(
         nonlinear=nonlinear,
@@ -292,6 +294,7 @@ def horizontal_interpolate(
             keep_attrs=keep_attrs,
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
+            _prepared_geom=_prepared_geom,
             **extra_coords,
             **method_kwargs,
         )
@@ -308,20 +311,21 @@ def horizontal_interpolate(
             )
         if target_grid is None:
             raise ValueError("target_grid is required for method='conservative'")
-        return conservative_interpolate(
-            values,
-            source_grid=source_grid,
-            target_grid=target_grid,
-            source_mask=source_mask,
-            missing_policy=policy,
-            axis=-1 if axis is None else axis,
-            chunk_size=chunk_size,
-            chunks=chunks,
-            num_threads=num_threads,
-            keep_attrs=keep_attrs,
-            variables=variables,
-            skip_non_horizontal=skip_non_horizontal,
-        )
+        with use_prepared_geom(_prepared_geom):
+            return conservative_interpolate(
+                values,
+                source_grid=source_grid,
+                target_grid=target_grid,
+                source_mask=source_mask,
+                missing_policy=policy,
+                axis=-1 if axis is None else axis,
+                chunk_size=chunk_size,
+                chunks=chunks,
+                num_threads=num_threads,
+                keep_attrs=keep_attrs,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+            )
 
     unstructured_dispatch = resolve_unstructured_dispatch(source_grid, method, method_kwargs)
     if unstructured_dispatch is not None:
@@ -375,27 +379,42 @@ def horizontal_interpolate(
                     "source_mask/target_mask/missing_value instead"
                 )
         if src_is_hp or not has_masked_or_nonlinear:
-            return healpix_interpolate(
-                values,
-                source_grid=source_grid,
-                target_grid=target_grid,
-                target_lats=target_lats,
-                target_lons=target_lons,
-                method=method,
-                polar_mode=polar_mode,
-                missing_policy=policy,
-                axis=-1 if axis is None else axis,
-                chunk_size=chunk_size,
-                chunks=chunks,
-                num_threads=num_threads,
-                keep_attrs=keep_attrs,
-                variables=variables,
-                skip_non_horizontal=skip_non_horizontal,
-            )
-    resolved_target = _resolve_target(
-        target_lats=target_lats,
-        target_lons=target_lons,
-        target_grid=target_grid,
+            with use_prepared_geom(_prepared_geom):
+                return healpix_interpolate(
+                    values,
+                    source_grid=source_grid,
+                    target_grid=target_grid,
+                    target_lats=target_lats,
+                    target_lons=target_lons,
+                    method=method,
+                    polar_mode=polar_mode,
+                    missing_policy=policy,
+                    axis=-1 if axis is None else axis,
+                    chunk_size=chunk_size,
+                    chunks=chunks,
+                    num_threads=num_threads,
+                    keep_attrs=keep_attrs,
+                    variables=variables,
+                    skip_non_horizontal=skip_non_horizontal,
+                )
+    cached_target = (
+        _prepared_geom.get_resolved_target(target_grid)
+        if (
+            _prepared_geom is not None
+            and target_grid is not None
+            and target_lats is None
+            and target_lons is None
+        )
+        else None
+    )
+    resolved_target = (
+        cached_target
+        if cached_target is not None
+        else _resolve_target(
+            target_lats=target_lats,
+            target_lons=target_lons,
+            target_grid=target_grid,
+        )
     )
     validated_sources = _validate_horizontal_request(
         values,
@@ -474,6 +493,7 @@ def horizontal_interpolate(
         target_mask=target_mask,
         missing_value=missing_value,
         missing_mode=policy,
+        _prepared_geom=_prepared_geom,
     )
 
 
@@ -694,14 +714,29 @@ def _extract_target_mask_array(
 def _target_deg_arrays(resolved_target: dict) -> tuple[np.ndarray, np.ndarray]:
     lats = resolved_target.get("lats")
     lons = resolved_target.get("lons")
-    if lats is None or lons is None:
-        lats_2d, lons_2d = np.meshgrid(
-            resolved_target["lats_1d"], resolved_target["lons_1d"], indexing="ij"
-        )
-        resolved_target["lats"] = lats_2d
-        resolved_target["lons"] = lons_2d
-        return lats_2d, lons_2d
-    return lats, lons
+    if lats is not None and lons is not None:
+        return lats, lons
+    lock = resolved_target.get("_lock")
+    if lock is not None:
+        with lock:
+            lats = resolved_target.get("lats")
+            lons = resolved_target.get("lons")
+            if lats is not None and lons is not None:
+                return lats, lons
+            lats_2d, lons_2d = np.meshgrid(
+                resolved_target["lats_1d"], resolved_target["lons_1d"], indexing="ij"
+            )
+            lats_2d = _freeze_ro_array(lats_2d)
+            lons_2d = _freeze_ro_array(lons_2d)
+            resolved_target["lats"] = lats_2d
+            resolved_target["lons"] = lons_2d
+            return lats_2d, lons_2d
+    lats_2d, lons_2d = np.meshgrid(
+        resolved_target["lats_1d"], resolved_target["lons_1d"], indexing="ij"
+    )
+    resolved_target["lats"] = lats_2d
+    resolved_target["lons"] = lons_2d
+    return lats_2d, lons_2d
 
 
 def _target_rad_arrays(
@@ -716,25 +751,38 @@ def _target_rad_arrays(
     if cached is not None:
         return cached
 
-    lats_1d = resolved_target.get("lats_1d")
-    if lats_1d is not None:
-        lons_1d = resolved_target["lons_1d"]
-        lats_rad_1d = np.deg2rad(lats_1d)
-        eff_lons_1d = np.mod(lons_1d - lon0, 360.0) if lon0 != 0.0 else lons_1d
-        if nextafter_lon:
-            eff_lons_1d = np.nextafter(eff_lons_1d, np.inf)
-        lons_rad_1d = np.deg2rad(eff_lons_1d)
-        flat_lats = np.repeat(lats_rad_1d, lons_1d.size)
-        flat_lons = np.tile(lons_rad_1d, lats_1d.size)
-    else:
-        tgt_lats, tgt_lons = _target_deg_arrays(resolved_target)
-        eff_lons = np.mod(tgt_lons - lon0, 360.0) if lon0 != 0.0 else tgt_lons
-        if nextafter_lon:
-            eff_lons = np.nextafter(eff_lons, np.inf)
-        flat_lats = np.ascontiguousarray(np.deg2rad(tgt_lats.reshape(-1)), dtype=np.float64)
-        flat_lons = np.ascontiguousarray(np.deg2rad(eff_lons.reshape(-1)), dtype=np.float64)
+    def _compute() -> tuple[np.ndarray, np.ndarray]:
+        lats_1d = resolved_target.get("lats_1d")
+        if lats_1d is not None:
+            lons_1d = resolved_target["lons_1d"]
+            lats_rad_1d = np.deg2rad(lats_1d)
+            eff_lons_1d = np.mod(lons_1d - lon0, 360.0) if lon0 != 0.0 else lons_1d
+            if nextafter_lon:
+                eff_lons_1d = np.nextafter(eff_lons_1d, np.inf)
+            lons_rad_1d = np.deg2rad(eff_lons_1d)
+            flat_lats = np.repeat(lats_rad_1d, lons_1d.size)
+            flat_lons = np.tile(lons_rad_1d, lats_1d.size)
+        else:
+            tgt_lats, tgt_lons = _target_deg_arrays(resolved_target)
+            eff_lons = np.mod(tgt_lons - lon0, 360.0) if lon0 != 0.0 else tgt_lons
+            if nextafter_lon:
+                eff_lons = np.nextafter(eff_lons, np.inf)
+            flat_lats = np.ascontiguousarray(np.deg2rad(tgt_lats.reshape(-1)), dtype=np.float64)
+            flat_lons = np.ascontiguousarray(np.deg2rad(eff_lons.reshape(-1)), dtype=np.float64)
+        return flat_lats, flat_lons
 
-    pair = (flat_lats, flat_lons)
+    lock = resolved_target.get("_lock")
+    if lock is not None:
+        with lock:
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+            flat_lats, flat_lons = _compute()
+            pair = (_freeze_ro_array(flat_lats), _freeze_ro_array(flat_lons))
+            cache[key] = pair
+            return pair
+
+    pair = _compute()
     cache[key] = pair
     return pair
 
@@ -799,6 +847,7 @@ def _build_horizontal_slab_runner(
     source_grid: Any,
     attrs: Any,
     out_dtype: np.dtype[Any],
+    _prepared_geom: Any = None,
 ):
     """Build a shared slab-level kernel runner for regular/reduced/masked horizontal interpolation."""
     tgt_shape = resolved_target["shape"]
@@ -847,11 +896,21 @@ def _build_horizontal_slab_runner(
 
     prepared_meta = None
     if can_use_prepared or (not use_masked_base and missing_mode is not None and use_prepared_masked):
-        flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
-            _prepare_source_for_prepared_kernels(
-                src_lats=src_lats, src_lons=src_lons, nloen=nloen
-            )
+        prepared_source_meta = (
+            _prepared_geom.get_horiz_prepared_source_meta(source_grid)
+            if _prepared_geom is not None
+            else None
         )
+        if prepared_source_meta is not None:
+            flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
+                prepared_source_meta
+            )
+        else:
+            flip_lat, flip_lon, drop_seam, src_lats_rad, lon0, nloen_i32, nsrc_n = (
+                _prepare_source_for_prepared_kernels(
+                    src_lats=src_lats, src_lons=src_lons, nloen=nloen
+                )
+            )
         nextafter_lon = normalized_method in {"nearest", "average"}
         flat_tgt_lats_rad, flat_tgt_lons_rad = _target_rad_arrays(
             resolved_target, lon0=lon0, nextafter_lon=nextafter_lon
@@ -1058,14 +1117,28 @@ def _horizontal_interpolate(
     target_mask,
     missing_value,
     missing_mode: str | None = None,
+    _prepared_geom: Any = None,
 ) -> Any:
     is_dask = is_dask_array(values)
-    nloen = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
-    source_shape, src_lats, src_lons = _resolve_source_geometry(
-        source_pl=nloen,
-        source_grid=source_grid,
-        values=values,
+    cached_src_meta = (
+        _prepared_geom.get_horiz_source_meta(source_grid)
+        if (_prepared_geom is not None and source_pl is None and source_grid is not None)
+        else None
     )
+    if cached_src_meta is not None:
+        nloen = cached_src_meta["nloen"]
+        source_shape = cached_src_meta["source_shape"]
+        src_lats = cached_src_meta["src_lats"]
+        src_lons = cached_src_meta["src_lons"]
+        runner_prepared_geom = _prepared_geom
+    else:
+        nloen = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
+        source_shape, src_lats, src_lons = _resolve_source_geometry(
+            source_pl=nloen,
+            source_grid=source_grid,
+            values=values,
+        )
+        runner_prepared_geom = None
     tgt_shape = resolved_target["shape"]
     tgt_mask_arr = _extract_target_mask_array(
         target_mask, tgt_shape, target_grid=resolved_target.get("grid")
@@ -1094,6 +1167,7 @@ def _horizontal_interpolate(
         source_grid=source_grid,
         attrs=None,
         out_dtype=out_dtype,
+        _prepared_geom=runner_prepared_geom,
     )
 
     def _exec_moved(
@@ -1449,7 +1523,7 @@ def _resolve_target(
         lons = grid.lon_values()
         return {"lats": lats, "lons": lons, "shape": lats.shape, "grid": grid, "rad_cache": {}}
     if isinstance(grid, ProjectedGrid):
-        lats_2d, lons_2d, _, _, _ = grid.latlon_and_rotation()
+        lats_2d, lons_2d, cos_a, sin_a, _ = grid.latlon_and_rotation()
         disk_mask = None
         safe_lats = lats_2d
         safe_lons = lons_2d
@@ -1462,6 +1536,10 @@ def _resolve_target(
         return {
             "lats": safe_lats,
             "lons": safe_lons,
+            "raw_lats": lats_2d,
+            "raw_lons": lons_2d,
+            "rot_cos": cos_a,
+            "rot_sin": sin_a,
             "shape": lats_2d.shape,
             "grid": grid,
             "disk_mask": disk_mask,
@@ -1984,7 +2062,9 @@ def _resolve_labeled_source(
     source_pl,
 ) -> dict:
     pl = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=obj.attrs)
-    dims = _find_labeled_source_dims(obj, source_grid=source_grid, source_pl=source_pl, resolved_pl=pl)
+    dims, lat_coord, lon_coord = _find_labeled_source_dims_and_coords(
+        obj, source_grid=source_grid, source_pl=source_pl, resolved_pl=pl
+    )
     if len(dims) == 1:
         assert pl is not None
         return {
@@ -2000,7 +2080,12 @@ def _resolve_labeled_source(
             if isinstance(source_grid, (GaussianGrid, RegularLatLonGrid))
             else parse_grid(source_grid)
         )
-    if "latitude" in obj.coords:
+    lat_dim, lon_dim = dims
+    if lat_coord is not None:
+        lats = lat_coord.values
+    elif lat_dim in obj.coords:
+        lats = obj[lat_dim].values
+    elif "latitude" in obj.coords:
         lats = obj["latitude"].values
     elif isinstance(parsed_grid, RegularLatLonGrid):
         lats = _regular_latlon_axes_ro(parsed_grid)[0]
@@ -2009,9 +2094,13 @@ def _resolve_labeled_source(
     elif parsed_grid is not None:
         lats = grid_latitudes(parsed_grid)
     else:
-        lats = obj["latitude"].values
+        lats = obj[lat_dim].values
 
-    if "longitude" in obj.coords:
+    if lon_coord is not None:
+        lons = lon_coord.values
+    elif lon_dim in obj.coords:
+        lons = obj[lon_dim].values
+    elif "longitude" in obj.coords:
         lons = obj["longitude"].values
     elif isinstance(parsed_grid, RegularLatLonGrid):
         lons = _regular_latlon_axes_ro(parsed_grid)[1]
@@ -2020,13 +2109,58 @@ def _resolve_labeled_source(
     elif parsed_grid is not None:
         lons = grid_longitudes(parsed_grid)
     else:
-        lons = obj["longitude"].values
+        lons = obj[lon_dim].values
     return {
         "dims": dims,
         "pl": None,
         "lats": lats,
         "lons": lons,
     }
+
+
+def _find_labeled_source_dims_and_coords(
+    obj: xr.DataArray,
+    *,
+    source_grid: GridLike | None,
+    source_pl,
+    resolved_pl: np.ndarray | None = None,
+) -> tuple[tuple[str, ...], Any, Any]:
+    pl = (
+        resolved_pl
+        if resolved_pl is not None
+        else _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=obj.attrs)
+    )
+    if pl is not None:
+        packed_size = int(pl.sum())
+        if "values" in obj.dims and obj.sizes["values"] == packed_size:
+            return ("values",), None, None
+        matches = [str(dim) for dim in obj.dims if obj.sizes[dim] == packed_size]
+        if len(matches) == 1:
+            return (matches[0],), None, None
+        raise ValueError(
+            "xarray packed reduced interpolation requires one dimension "
+            f"with size {packed_size}"
+        )
+
+    from ..metadata import _locate_horiz_coords
+
+    try:
+        pair = _locate_horiz_coords(obj)
+    except ValueError:
+        pair = None
+    if pair is not None:
+        lat_c, lon_c = pair
+        if getattr(lat_c, "ndim", 0) == 1 and getattr(lon_c, "ndim", 0) == 1:
+            lat_d = str(getattr(lat_c, "dims", ("",))[0])
+            lon_d = str(getattr(lon_c, "dims", ("",))[0])
+            if lat_d != lon_d and lat_d in obj.dims and lon_d in obj.dims:
+                return (lat_d, lon_d), lat_c, lon_c
+
+    if "latitude" in obj.dims and "longitude" in obj.dims:
+        return ("latitude", "longitude"), None, None
+    if "lat" in obj.dims and "lon" in obj.dims:
+        return ("lat", "lon"), None, None
+    raise ValueError("xarray horizontal interpolation requires latitude/longitude or packed values")
 
 
 def _find_labeled_source_dims(
@@ -2036,25 +2170,10 @@ def _find_labeled_source_dims(
     source_pl,
     resolved_pl: np.ndarray | None = None,
 ) -> tuple[str, ...]:
-    pl = (
-        resolved_pl
-        if resolved_pl is not None
-        else _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=obj.attrs)
+    dims, _, _ = _find_labeled_source_dims_and_coords(
+        obj, source_grid=source_grid, source_pl=source_pl, resolved_pl=resolved_pl
     )
-    if pl is not None:
-        packed_size = int(pl.sum())
-        if "values" in obj.dims and obj.sizes["values"] == packed_size:
-            return ("values",)
-        matches = [str(dim) for dim in obj.dims if obj.sizes[dim] == packed_size]
-        if len(matches) == 1:
-            return (matches[0],)
-        raise ValueError(
-            "xarray packed reduced interpolation requires one dimension "
-            f"with size {packed_size}"
-        )
-    if "latitude" in obj.dims and "longitude" in obj.dims:
-        return ("latitude", "longitude")
-    raise ValueError("xarray horizontal interpolation requires latitude/longitude or packed values")
+    return dims
 
 
 def _resolve_source_pl(

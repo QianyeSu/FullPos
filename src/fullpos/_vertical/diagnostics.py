@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -9,7 +9,7 @@ import numpy as np
 from .._grid_utils import _find_packed_dim, _native_pl
 from .._resource_budget import resolve_slab_chunk_size, scoped_threads
 from .._units import convert_to_si, extract_pint_context, merge_pint_context, wrap_pint_output
-from .._xarray_compat import import_xarray, is_dataarray
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -29,6 +29,11 @@ from ._hybrid import (
     _normalize_surface_pressure,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
+)
+from ._lazy_blocks import (
+    TargetPressureSpec,
+    has_lazy_input,
+    map_lazy_relative_humidity,
 )
 from ._level_order import hybrid_levels_reversed
 from ._stream_dispatch import (
@@ -995,6 +1000,8 @@ def diagnose_geopotential(
             constants=tc,
             operator_name="diagnose_geopotential",
             extrap_config=extrap_dict,
+            lazy_spec=TargetPressureSpec(kind="fixed", levels=normalized_levels),
+            lazy_kernel_name="pressure_ppgeop",
         )
 
     out_da = _wrap_geopotential_output(
@@ -1266,8 +1273,25 @@ def _run_rh_slabbed(
     ak: np.ndarray | None = None,
     bk: np.ndarray | None = None,
     ps: xr.DataArray | None = None,
-) -> np.ndarray:
-    """Execute ``GPRH`` over budget-aware leading and/or vertical slabs."""
+) -> Any:
+    """Execute ``GPRH`` over budget-aware leading and/or vertical slabs (or lazily via Dask)."""
+    if has_lazy_input(temperature, specific_humidity, p_nd, ps):
+        return map_lazy_relative_humidity(
+            temperature,
+            specific_humidity,
+            v_axis=temperature.dims.index(vert_dim),
+            out_dtype=out_dtype,
+            water_only=water_only,
+            clip=clip,
+            rh_min=rh_min,
+            rh_max=rh_max,
+            constants=constants,
+            p_1d=p_1d,
+            p_nd=p_nd,
+            ak=ak,
+            bk=bk,
+            ps=ps,
+        )
     nlev = int(temperature.sizes[vert_dim])
     extra = (specific_humidity, p_nd) if p_nd is not None else (specific_humidity,)
     plan = resolve_interp_streaming_plan(
@@ -1481,6 +1505,16 @@ def diagnose_relative_humidity(
                     raise ValueError(
                         "pressure DataArray must either match temperature dims/shape or be 1-D along a dimension of temperature"
                     )
+            elif is_dask_array(pressure) and pressure.ndim > 1:
+                if tuple(pressure.shape) != tuple(temperature.shape):
+                    raise ValueError(
+                        f"pressure array shape {tuple(pressure.shape)} must be 1-D or match temperature shape {temperature.shape}"
+                    )
+                vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
+                p_da = xr.DataArray(pressure, dims=temperature.dims, coords=temperature.coords)
+                out_values = _run_rh_slabbed(
+                    temperature, specific_humidity, vert_dim=vert_dim, p_nd=p_da, **rh_kw
+                )
             else:
                 p_si, p_pint = convert_to_si(pressure, "pressure", name="pressure")
                 pint_ctx = merge_pint_context(pint_ctx, p_pint)
@@ -1770,6 +1804,8 @@ def _compute_derived_geopotential_column_target(
     constants: ThermodynamicConstantsLike = None,
     auto_stream: bool | None = None,
     extrap_config: PpExtrapConfigLike = None,
+    lazy_spec: TargetPressureSpec | None = None,
+    lazy_aux: Sequence[tuple[Any, bool]] = (),
 ) -> xr.DataArray:
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
     tc = coerce_constants(constants)
@@ -1812,6 +1848,9 @@ def _compute_derived_geopotential_column_target(
         constants=tc,
         operator_name="derived_ppgeop",
         extrap_config=extrap_dict,
+        lazy_spec=lazy_spec,
+        lazy_aux=lazy_aux,
+        lazy_kernel_name="column_pressure_ppgeop",
     )
 
     return _wrap_geopotential_output(

@@ -1,0 +1,4 @@
+# Hash-locked maturin build dependency for manylinux2014 (x86_64 and aarch64, Python 3.12).
+maturin==1.17.3 \
+    --hash=sha256:9b00f3605010486727a61e13927c01ea67f2028a1af50c6f72624c4726a4104f \
+    --hash=sha256:77abe6afdccaa75f23c47c5927b85ab8fdbf9e29148c22110f56533e4e86e8df

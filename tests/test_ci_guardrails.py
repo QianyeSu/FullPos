@@ -356,4 +356,37 @@ jobs:
 
 def test_live_workflows_pass_supply_chain_guardrail() -> None:
     assert guardrails.scan_workflow_supply_chain(REPO_ROOT) == []
+    assert guardrails.scan_dockerfile_supply_chain(REPO_ROOT) == []
+
+
+def test_dockerfile_supply_chain_guardrail(tmp_path: pathlib.Path) -> None:
+    bad_df = """
+FROM quay.io/pypa/manylinux2014_x86_64:latest
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y
+"""
+    df_errs = guardrails.check_dockerfile_supply_chain_source(
+        bad_df, ".github/docker/Dockerfile.bad"
+    )
+    assert any("unpinned Dockerfile base image" in e for e in df_errs)
+    assert any("mutable :latest container image" in e for e in df_errs)
+    assert any("unverified curl-to-shell pipe" in e for e in df_errs)
+
+    good_df = """
+FROM quay.io/pypa/manylinux2014_x86_64@sha256:f81113e126974508e12937930bb5a5bcee46584068c63bad39b0c2f55b9ed302 AS builder
+FROM builder
+RUN echo "ok"
+"""
+    assert (
+        guardrails.check_dockerfile_supply_chain_source(
+            good_df, ".github/docker/Dockerfile.good"
+        )
+        == []
+    )
+
+    docker_dir = tmp_path / ".github" / "docker"
+    docker_dir.mkdir(parents=True)
+    (docker_dir / "Dockerfile.bad").write_text(bad_df, encoding="utf-8")
+    (docker_dir / "Dockerfile.good").write_text(good_df, encoding="utf-8")
+    scan_errs = guardrails.scan_dockerfile_supply_chain(tmp_path)
+    assert scan_errs and all(".github/docker/Dockerfile.bad:" in e for e in scan_errs)
 

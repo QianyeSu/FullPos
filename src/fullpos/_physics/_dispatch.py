@@ -51,7 +51,7 @@ from .._xarray_compat import (
     is_dataarray,
     is_dataset,
 )
-from ..metadata import append_history
+from ..metadata import append_history, wrap_xarray_dataarray
 from ..native import load_native_fn
 
 if TYPE_CHECKING:
@@ -82,29 +82,19 @@ def preserve_coords(
     constants: Any = None,
 ) -> xr.DataArray:
     """Wrap ``values`` as an ``xarray.DataArray`` preserving compatible coordinates and history."""
-    drop_set = {str(d) for d in drop_dims}
-    out_dims = tuple(str(d) for d in template.dims if str(d) not in drop_set)
-    out_dim_set = set(out_dims)
-    out_coords = {
-        str(coord_name): coord
-        for coord_name, coord in template.coords.items()
-        if {str(cd) for cd in coord.dims}.issubset(out_dim_set)
-    }
-    out_attrs: dict[str, Any] = dict(template.attrs) if keep_attrs else {}
-    if keep_attrs and attrs:
-        out_attrs.update(attrs)
-    if keep_attrs and history_entry:
-        out_attrs = append_history(
-            out_attrs,
-            format_history_with_constants(history_entry, constants),
-        )
-    xr_mod = import_xarray()
-    return xr_mod.DataArray(
+    formatted_history = (
+        format_history_with_constants(history_entry, constants)
+        if history_entry
+        else None
+    )
+    return wrap_xarray_dataarray(
         values,
-        dims=out_dims,
-        coords=out_coords,
-        attrs=out_attrs,
-        name=template.name if name is None else name,
+        template=template,
+        drop_dims=drop_dims,
+        keep_attrs=keep_attrs,
+        attrs=attrs,
+        name=name,
+        history_entry=formatted_history,
     )
 
 
