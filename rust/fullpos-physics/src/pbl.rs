@@ -32,8 +32,8 @@ use fullpos_core::{
 use rayon::prelude::*;
 
 use crate::execution::{
-    adaptive_tile_plan, update_last_finite_bottom_up, validate_bottom_up_chunk_field,
-    validate_top_down_field, VerticalOrder,
+    adaptive_tile_plan, validate_and_update_bottom_up_chunks, validate_top_down_field,
+    BottomUpOrderField, VerticalOrder,
 };
 use crate::moist_thermo::{resolve_liquid_tetens, satur_qsat_with_moist_opt, MoistThermoConstants};
 
@@ -921,23 +921,18 @@ impl<T: FullposFloat> StreamingPblHeightAccumulator<T> {
             self.tracker.expected_k_stop,
             &[("u", u), ("v", v), ("t", t), ("q", q), ("geom", geom)],
         )?;
-        validate_bottom_up_chunk_field(
+        validate_and_update_bottom_up_chunks(
             "StreamingPblHeightAccumulator::feed_chunk",
-            "geom",
-            geom,
             k_start,
             chunk_levels,
             self.tracker.ncol,
-            &self.last_finite_geom,
-            VerticalOrder::Geopotential,
+            &mut [BottomUpOrderField {
+                name: "geom",
+                slice: geom,
+                last_finite: &mut self.last_finite_geom,
+                order: VerticalOrder::Geopotential,
+            }],
         )?;
-        update_last_finite_bottom_up(
-            geom,
-            chunk_levels,
-            self.tracker.ncol,
-            &mut self.last_finite_geom,
-            VerticalOrder::Geopotential,
-        );
         self.tracker.expected_k_stop = k_start;
         if self.tracker.all_done() {
             return Ok(true);
@@ -1677,41 +1672,26 @@ impl<T: FullposFloat> StreamingInversionAccumulator<T> {
             self.tracker.expected_k_stop,
             &[("t", t), ("q", q), ("p", p), ("geom", geom)],
         )?;
-        let caller = "StreamingInversionAccumulator::feed_chunk";
-        validate_bottom_up_chunk_field(
-            caller,
-            "geom",
-            geom,
+        validate_and_update_bottom_up_chunks(
+            "StreamingInversionAccumulator::feed_chunk",
             k_start,
             chunk_levels,
             self.tracker.ncol,
-            &self.last_finite_geom,
-            VerticalOrder::Geopotential,
+            &mut [
+                BottomUpOrderField {
+                    name: "geom",
+                    slice: geom,
+                    last_finite: &mut self.last_finite_geom,
+                    order: VerticalOrder::Geopotential,
+                },
+                BottomUpOrderField {
+                    name: "p",
+                    slice: p,
+                    last_finite: &mut self.last_finite_p,
+                    order: VerticalOrder::Pressure,
+                },
+            ],
         )?;
-        validate_bottom_up_chunk_field(
-            caller,
-            "p",
-            p,
-            k_start,
-            chunk_levels,
-            self.tracker.ncol,
-            &self.last_finite_p,
-            VerticalOrder::Pressure,
-        )?;
-        update_last_finite_bottom_up(
-            geom,
-            chunk_levels,
-            self.tracker.ncol,
-            &mut self.last_finite_geom,
-            VerticalOrder::Geopotential,
-        );
-        update_last_finite_bottom_up(
-            p,
-            chunk_levels,
-            self.tracker.ncol,
-            &mut self.last_finite_p,
-            VerticalOrder::Pressure,
-        );
         self.tracker.expected_k_stop = k_start;
         if self.consts.is_default {
             self.feed_chunk_typed(
@@ -3153,41 +3133,26 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
         if let Some(ref r) = refr_out {
             check_len("refractivity", r, chunk_levels * self.tracker.ncol)?;
         }
-        let caller = "StreamingDuctingAccumulator::feed_chunk";
-        validate_bottom_up_chunk_field(
-            caller,
-            "geom",
-            geom,
+        validate_and_update_bottom_up_chunks(
+            "StreamingDuctingAccumulator::feed_chunk",
             k_start,
             chunk_levels,
             self.tracker.ncol,
-            &self.last_finite_geom,
-            VerticalOrder::Geopotential,
+            &mut [
+                BottomUpOrderField {
+                    name: "geom",
+                    slice: geom,
+                    last_finite: &mut self.last_finite_geom,
+                    order: VerticalOrder::Geopotential,
+                },
+                BottomUpOrderField {
+                    name: "p",
+                    slice: p,
+                    last_finite: &mut self.last_finite_p,
+                    order: VerticalOrder::Pressure,
+                },
+            ],
         )?;
-        validate_bottom_up_chunk_field(
-            caller,
-            "p",
-            p,
-            k_start,
-            chunk_levels,
-            self.tracker.ncol,
-            &self.last_finite_p,
-            VerticalOrder::Pressure,
-        )?;
-        update_last_finite_bottom_up(
-            geom,
-            chunk_levels,
-            self.tracker.ncol,
-            &mut self.last_finite_geom,
-            VerticalOrder::Geopotential,
-        );
-        update_last_finite_bottom_up(
-            p,
-            chunk_levels,
-            self.tracker.ncol,
-            &mut self.last_finite_p,
-            VerticalOrder::Pressure,
-        );
         self.tracker.expected_k_stop = k_start;
         if refr_out.is_none() && self.tracker.all_done() {
             return Ok(true);
