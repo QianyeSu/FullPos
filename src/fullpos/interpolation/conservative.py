@@ -55,7 +55,7 @@ from .._xarray_compat import (
     is_dataset,
     is_xarray,
 )
-from ..errors import FullposFallbackWarning, _external_stacklevel
+from ..errors import FullposBackendError, FullposFallbackWarning, _external_stacklevel
 from ..grids import (
     CubedSphereGrid,
     GaussianGrid,
@@ -127,7 +127,7 @@ def _build_horiz_operator_profile(
         table_bytes_opt: int | None = None
         try:
             probe_fn = _load_native_fn("horizontal_plan_footprint_bytes")
-        except (ImportError, AttributeError) as exc:
+        except (ImportError, AttributeError, KeyError, FullposBackendError) as exc:
             probe_fn = None
             fallback_reason = (
                 f"Native 'horizontal_plan_footprint_bytes' is unavailable "

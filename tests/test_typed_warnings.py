@@ -30,6 +30,8 @@ def test_warning_hierarchy_and_lazy_exports() -> None:
     assert issubclass(FullposOptionWarning, FullposWarning)
     assert issubclass(FullposFallbackWarning, FullposWarning)
 
+    import fullpos.api as fp_api
+
     for name, cls in (
         ("FullposWarning", FullposWarning),
         ("FullposOptionWarning", FullposOptionWarning),
@@ -37,6 +39,8 @@ def test_warning_hierarchy_and_lazy_exports() -> None:
     ):
         assert name in fp.__all__
         assert getattr(fp, name) is cls
+        assert name in fp_api.__all__
+        assert getattr(fp_api, name) is cls
 
     # Preserve PEP 562 lazy import boundary when importing fullpos and warning classes
     code = (
@@ -371,18 +375,23 @@ def test_conservative_probe_fallbacks_emit_warning(
 ) -> None:
     expected_bytes = max(32 * 48, 64 * 8)
 
-    # Case 1: Missing native extension (ImportError)
-    def _missing_native(_name: str) -> Any:
-        raise ImportError("no _fullpos_rs")
+    # Case 1: Missing native extension (ImportError, KeyError, FullposBackendError)
+    for exc_cls, exc_msg in (
+        (ImportError, "no _fullpos_rs"),
+        (KeyError, "horizontal_plan_footprint_bytes"),
+        (FullposBackendError, "native backend absent"),
+    ):
+        def _missing_native(_name: str, _cls: type[Exception] = exc_cls, _msg: str = exc_msg) -> Any:
+            raise _cls(_msg)
 
-    monkeypatch.setattr(conservative_mod, "_load_native_fn", _missing_native)
-    with pytest.warns(FullposFallbackWarning, match="ImportError") as rec_miss:
-        prof = conservative_mod._build_horiz_operator_profile(
-            "conservative", n_src=64, n_tgt=32, itemsize=8
-        )
-    assert prof.name == "conservative"
-    assert prof.fixed_table_bytes == expected_bytes
-    assert rec_miss[0].filename == __file__
+        monkeypatch.setattr(conservative_mod, "_load_native_fn", _missing_native)
+        with pytest.warns(FullposFallbackWarning, match=exc_cls.__name__) as rec_miss:
+            prof = conservative_mod._build_horiz_operator_profile(
+                "conservative", n_src=64, n_tgt=32, itemsize=8
+            )
+        assert prof.name == "conservative"
+        assert prof.fixed_table_bytes == expected_bytes
+        assert rec_miss[0].filename == __file__
 
     # Case 2: Loaded native probe raises RuntimeError
     def _probe_boom(*_args: Any, **_kwargs: Any) -> int:

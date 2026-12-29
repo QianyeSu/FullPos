@@ -1008,7 +1008,7 @@ class Regridder:
             horiz_fallback_reason: str | None = None
             try:
                 probe_fn = _load_rs_fn("horizontal_plan_footprint_bytes")
-            except (ImportError, AttributeError) as exc:
+            except (ImportError, AttributeError, KeyError, FullposBackendError) as exc:
                 probe_fn = None
                 horiz_fallback_reason = (
                     f"Native 'horizontal_plan_footprint_bytes' is unavailable "
