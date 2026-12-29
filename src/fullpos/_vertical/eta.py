@@ -9,6 +9,7 @@ from .._xarray_compat import is_dataset
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._lazy_graph import make_lazy_eta_tp
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
@@ -221,6 +222,7 @@ def _interpolate_data_array(
         extra_attrs=_ETA_EXTRA_ATTRS,
         history_line=_eta_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_target_pressures_fn=make_lazy_eta_tp(request.ak, request.bk, request.levels),
     )
 
 
@@ -258,6 +260,7 @@ def _interpolate_wind_pair(
         extra_attrs=_ETA_EXTRA_ATTRS,
         history_line=_eta_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_target_pressures_fn=make_lazy_eta_tp(request.ak, request.bk, request.levels),
     )
 
 

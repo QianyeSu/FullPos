@@ -749,6 +749,7 @@ def _interpolate_data_array(
         ppt_kernel_name="pressure_ppt",
         ppq_kernel_name="pressure_ppq",
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_target_pressures_fn=lambda _sel, _ps_arg: request.levels,
     )
 
 
@@ -782,6 +783,7 @@ def _interpolate_wind_pair(
         history_line=_pressure_history_line(request.levels),
         ppuv_kernel_name="pressure_ppuv",
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_target_pressures_fn=lambda _sel, _ps_arg: request.levels,
     )
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
+import threading
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -953,14 +954,32 @@ def is_temperature_name(name: str, obj: xr.DataArray) -> bool:
 
 
 class TargetPressureCache:
-    """Bounded per-Dataset cache mapping chunk selection slices to target pressures."""
+    """Thread-safe bounded per-Dataset cache mapping chunk selection slices to target pressures."""
 
-    __slots__ = ("_entries", "_max_bytes", "_nbytes")
+    __slots__ = ("_entries", "_lazy_entries", "_lock", "_max_bytes", "_nbytes")
 
     def __init__(self, max_bytes: int | Callable[[], int] | None = None) -> None:
         self._entries: dict[tuple[tuple[str, int | None, int | None, int | None], ...], np.ndarray] = {}
+        self._lazy_entries: dict[tuple[tuple[str, int | None, int | None, int | None], ...], Any] = {}
+        self._lock: threading.Lock = threading.Lock()
         self._max_bytes: int | Callable[[], int] | None = max_bytes
         self._nbytes: int = 0
+
+    def __getstate__(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "_entries": dict(self._entries),
+                "_lazy_entries": dict(self._lazy_entries),
+                "_max_bytes": self._max_bytes,
+                "_nbytes": self._nbytes,
+            }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self._entries = dict(state.get("_entries", {}))
+        self._lazy_entries = dict(state.get("_lazy_entries", {}))
+        self._max_bytes = state.get("_max_bytes")
+        self._nbytes = int(state.get("_nbytes", 0))
+        self._lock = threading.Lock()
 
     def get_or_compute(
         self,
@@ -969,9 +988,10 @@ class TargetPressureCache:
     ) -> np.ndarray:
         """Return cached target pressures for ``selection`` slices, or compute and admit within cap."""
         key = tuple((k, v.start, v.stop, v.step) for k, v in selection.items()) if selection else ()
-        cached = self._entries.get(key)
-        if cached is not None:
-            return cached
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                return cached
         arr = compute_fn()
         cap = (
             int(self._max_bytes())
@@ -984,10 +1004,29 @@ class TargetPressureCache:
             if per_worker_budget is not None
             else cap
         )
-        if self._nbytes + arr.nbytes <= max_bytes:
-            self._entries[key] = arr
-            self._nbytes += arr.nbytes
+        with self._lock:
+            existing = self._entries.get(key)
+            if existing is not None:
+                return existing
+            if self._nbytes + arr.nbytes <= max_bytes:
+                self._entries[key] = arr
+                self._nbytes += arr.nbytes
         return arr
+
+    def get_or_build_lazy(
+        self,
+        selection: dict[str, slice],
+        build_fn: Callable[[], Any],
+    ) -> Any:
+        """Return cached lazy Dask delayed target-pressure node for ``selection`` slices."""
+        key = tuple((k, v.start, v.stop, v.step) for k, v in selection.items()) if selection else ()
+        with self._lock:
+            cached = self._lazy_entries.get(key)
+            if cached is not None:
+                return cached
+            node = build_fn()
+            self._lazy_entries[key] = node
+            return node
 
 
 def validate_hybrid_data_array(
@@ -1274,6 +1313,8 @@ def dispatch_scalar_interp(
     bk0: float | None = None,
     operator_name: str = "vertical_interp",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    lazy_target_pressures_fn: Callable[[dict[str, slice], Any], Any] | None = None,
+    tp_cache: TargetPressureCache | None = None,
 ) -> Any:
     """Shared scalar vertical-interpolation dispatcher (monolithic, streaming, or lazy Dask)."""
     work_dtype = np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
@@ -1307,6 +1348,8 @@ def dispatch_scalar_interp(
             v_chunk_levels=plan.v_chunk_levels,
             constants=constants,
             extra_arrays=extra_arrays,
+            lazy_target_pressures_fn=lazy_target_pressures_fn,
+            tp_cache=tp_cache,
         )
     out_shape = tuple(nout if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
@@ -1367,6 +1410,8 @@ def dispatch_wind_pair_interp(
     bk0: float | None = None,
     operator_name: str = "vertical_interp_ppuv",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    lazy_target_pressures_fn: Callable[[dict[str, slice], Any], Any] | None = None,
+    tp_cache: TargetPressureCache | None = None,
 ) -> tuple[Any, Any]:
     """Shared wind-pair ``PPUV`` dispatcher (monolithic, streaming, or lazy Dask)."""
     work_dtype = (
@@ -1403,6 +1448,8 @@ def dispatch_wind_pair_interp(
             lead_chunks=explicit_lead if explicit_lead is not None else plan.lead_chunks,
             v_chunk_levels=plan.v_chunk_levels,
             extra_arrays=extra_arrays,
+            lazy_target_pressures_fn=lazy_target_pressures_fn,
+            tp_cache=tp_cache,
         )
     out_shape = tuple(nout if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
@@ -1473,6 +1520,8 @@ def dispatch_geopotential_interp(
     operator_name: str = "diagnose_geopotential",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
     extrap_config: dict[str, Any] | None = None,
+    lazy_target_pressures_fn: Callable[[dict[str, slice], Any], Any] | None = None,
+    tp_cache: TargetPressureCache | None = None,
 ) -> Any:
     """Shared ``PPGEOP`` dispatcher (monolithic, streaming, or lazy Dask)."""
     from .constants import gravity_for_constants
@@ -1513,6 +1562,8 @@ def dispatch_geopotential_interp(
             v_chunk_levels=plan.v_chunk_levels,
             constants=constants,
             extrap_config=extrap_config,
+            lazy_target_pressures_fn=lazy_target_pressures_fn,
+            tp_cache=tp_cache,
         )
     out_shape = tuple(nout if dim == hybrid_dim else temperature.sizes[dim] for dim in temperature.dims)
     sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
@@ -1626,6 +1677,7 @@ def apply_column_pressure_scalar(
     ]
     | None = None,
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    lazy_target_pressures_fn: Callable[[dict[str, slice], Any], Any] | None = None,
 ) -> xr.DataArray:
     """Shared driver for scalar vertical interpolation via native column-pressure or hybrid kernels."""
     eff_history_constants = history_constants if history_constants is not None else constants
@@ -1689,6 +1741,8 @@ def apply_column_pressure_scalar(
         bk0=bk0,
         operator_name=f"{operator_prefix or target_dim}_{mode}",
         leading_chunk_selections_fn=leading_chunk_selections_fn,
+        lazy_target_pressures_fn=lazy_target_pressures_fn,
+        tp_cache=tp_cache,
     )
     return wrap_vertical_target_output(
         obj,
@@ -1734,6 +1788,7 @@ def apply_column_pressure_wind_pair(
     ]
     | None = None,
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    lazy_target_pressures_fn: Callable[[dict[str, slice], Any], Any] | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Shared driver for paired ``(u, v)`` wind interpolation via native ``PPUV`` kernels."""
     if u.dims != v.dims or u.shape != v.shape:
@@ -1794,6 +1849,8 @@ def apply_column_pressure_wind_pair(
         bk0=bk0,
         operator_name=operator_name or f"{target_dim}_ppuv",
         leading_chunk_selections_fn=leading_chunk_selections_fn,
+        lazy_target_pressures_fn=lazy_target_pressures_fn,
+        tp_cache=tp_cache,
     )
     return (
         wrap_vertical_target_output(

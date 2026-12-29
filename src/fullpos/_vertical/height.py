@@ -8,6 +8,7 @@ import numpy as np
 from .._xarray_compat import is_dataarray, is_dataset
 from ..native import get_native_module
 from ._hybrid import _find_hybrid_dim, _find_prognostic_var
+from ._lazy_graph import make_lazy_height_tp
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
@@ -233,6 +234,18 @@ def _interpolate_to_height(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                lazy_target_pressures_fn=make_lazy_height_tp(
+                    target_name=request.target_name,
+                    ak=request.ak,
+                    bk=request.bk,
+                    target_levels_m=request.target_levels_m,
+                    temperature=request.temperature,
+                    specific_humidity=request.specific_humidity,
+                    orography_geopotential=request.orography_geopotential,
+                    hybrid_dim=request.hybrid_dim,
+                    constants=tc,
+                ),
+                tp_cache=cache,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -662,6 +675,17 @@ def _interpolate_wind_pair(
         operator_name="height_ppuv",
         extra_attrs=_height_extra_attrs(request.target_name),
         history_line=_height_history_line(request.target_name, request.levels),
+        lazy_target_pressures_fn=make_lazy_height_tp(
+            target_name=request.target_name,
+            ak=request.ak,
+            bk=request.bk,
+            target_levels_m=request.target_levels_m,
+            temperature=request.temperature,
+            specific_humidity=request.specific_humidity,
+            orography_geopotential=request.orography_geopotential,
+            hybrid_dim=request.hybrid_dim,
+            constants=constants,
+        ),
     )
 
 
@@ -706,6 +730,17 @@ def _apply_native_scalar_kernel(
         extra_attrs=_height_extra_attrs(request.target_name),
         history_line=_height_history_line(request.target_name, request.levels),
         kernel=kernel,
+        lazy_target_pressures_fn=make_lazy_height_tp(
+            target_name=request.target_name,
+            ak=request.ak,
+            bk=request.bk,
+            target_levels_m=request.target_levels_m,
+            temperature=request.temperature,
+            specific_humidity=request.specific_humidity,
+            orography_geopotential=request.orography_geopotential,
+            hybrid_dim=request.hybrid_dim,
+            constants=tp_const,
+        ),
     )
 
 

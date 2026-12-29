@@ -469,8 +469,8 @@ def test_lazy_reversed_hybrid_levels_zero_eval_and_parity() -> None:
 
 
 @pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
-def test_lazy_task_count_scales_with_horizontal_slabs_not_vertical_chunks() -> None:
-    """Verify the Dask graph emits 1 slab worker task per horizontal slab regardless of vertical chunk count."""
+def test_lazy_output_blocks_match_horizontal_slabs_with_native_dependencies() -> None:
+    """Verify the Dask graph emits 1 output block per horizontal slab and exposes native upstream dependencies."""
     ds, _, _, sp, _ = _build_atmosphere_ds(nt=2, nlev=16, nlat=8, nlon=16, dtype=np.float64)
     sp_lazy = sp.chunk({"time": 1, "latitude": 4, "longitude": 8})
 
@@ -480,20 +480,23 @@ def test_lazy_task_count_scales_with_horizontal_slabs_not_vertical_chunks() -> N
     out_c8 = fp.vertical_interpolate(ds_c8, target="pressure", levels=[50_000.0, 85_000.0], variables=["q"], surface_pressure=sp_lazy)
     out_c2 = fp.vertical_interpolate(ds_c2, target="pressure", levels=[50_000.0, 85_000.0], variables=["q"], surface_pressure=sp_lazy)
 
-    def _count_slab_tasks(arr: Any) -> int:
-        return sum(1 for k in arr.__dask_graph__().keys() if "_slab_worker" in str(k))
+    # 2 time x 1 vertical x 2 lat x 2 lon = 8 output blocks regardless of 2 vs 8 vertical chunks
+    assert out_c8["q"].data.numblocks == (2, 1, 2, 2)
+    assert out_c2["q"].data.numblocks == (2, 1, 2, 2)
+    _assert_no_rechunk_in_graph(out_c8["q"].data)
+    _assert_no_rechunk_in_graph(out_c2["q"].data)
 
-    # 2 time x 2 lat x 2 lon = 8 horizontal slabs regardless of 2 vs 8 vertical chunks
-    assert _count_slab_tasks(out_c8["q"].data) == 8
-    assert _count_slab_tasks(out_c2["q"].data) == 8
-    assert len(out_c8["q"].data.__dask_graph__()) == len(out_c2["q"].data.__dask_graph__())
+    # Native Dask graph exposes upstream input chunks directly (no hidden _DeferredRef),
+    # so 8 vertical chunks has strictly more upstream dependency keys than 2 vertical chunks.
+    assert len(out_c2["q"].data.__dask_graph__()) > len(out_c8["q"].data.__dask_graph__())
 
-    # Also verify pointwise DataArray path directly
+    # Pointwise DataArray path emits 1 finalize task per horizontal slab (8 total)
     da_c8 = fp.vertical_interpolate(ds_c8["q"], target="pressure", levels=[50_000.0, 85_000.0], surface_pressure=sp_lazy)
     da_c2 = fp.vertical_interpolate(ds_c2["q"], target="pressure", levels=[50_000.0, 85_000.0], surface_pressure=sp_lazy)
-    assert _count_slab_tasks(da_c8.data) == 8
-    assert _count_slab_tasks(da_c2.data) == 8
-    assert len(da_c8.data.__dask_graph__()) == len(da_c2.data.__dask_graph__())
+    assert da_c8.data.numblocks == (2, 1, 2, 2)
+    assert da_c2.data.numblocks == (2, 1, 2, 2)
+    assert sum(1 for k in da_c8.data.__dask_graph__().keys() if "_finalize_pointwise_acc" in str(k)) == 8
+    assert sum(1 for k in da_c2.data.__dask_graph__().keys() if "_finalize_pointwise_acc" in str(k)) == 8
 
     np.testing.assert_allclose(out_c8["q"].compute().values, out_c2["q"].compute().values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(da_c8.compute().values, da_c2.compute().values, rtol=1e-12, atol=1e-12)
@@ -735,3 +738,214 @@ assert "dask" not in sys.modules, f"dask was unexpectedly imported: {[m for m in
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     # Explicit numerical assertion for CI guardrails
     np.testing.assert_array_equal(np.array([proc.returncode]), np.array([0]))
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+def test_lazy_no_nested_dask_compute_and_cse_deduplication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Worker tasks must never call nested dask.compute() and must share upstream chunks via CSE."""
+    dask = pytest.importorskip("dask")
+    ds, ak, bk, sp, orog = _build_atmosphere_ds(nt=2, nlev=16, nlat=8, nlon=16, dtype=np.float64)
+    ak_tgt, bk_tgt = _build_hybrid_levels(8)
+
+    chunks_4d = {"time": 1, "hybrid": 4, "latitude": 4, "longitude": 8}
+    chunks_3d = {"time": 1, "latitude": 4, "longitude": 8}
+
+    # Track nesting depth of dask.compute so any nested call from a worker fails immediately.
+    orig_compute = dask.compute
+    depth = {"cur": 0, "max": 0}
+
+    def _guarded_compute(*args: Any, **kwargs: Any) -> Any:
+        depth["cur"] += 1
+        depth["max"] = max(depth["max"], depth["cur"])
+        if depth["cur"] > 1:
+            raise AssertionError("Nested dask.compute() called inside a worker task!")
+        try:
+            return orig_compute(*args, **kwargs)
+        finally:
+            depth["cur"] -= 1
+
+    monkeypatch.setattr(dask, "compute", _guarded_compute)
+    monkeypatch.setattr(dask.base, "compute", _guarded_compute)
+
+    # 1. Multi-variable height_above_orography: 2*2*2 = 8 horizontal sp slabs must be evaluated ONCE each (CSE)
+    counter: dict[str, int] = {}
+    ds_lazy = _instrument_ds(ds.chunk(chunks_4d), counter)
+    sp_lazy = _instrument_da(sp.chunk(chunks_3d), counter, "sp")
+    orog_lazy = _instrument_da(orog.chunk(chunks_3d), counter, "orog")
+
+    out_h = fp.vertical_interpolate(
+        ds_lazy,
+        target="height_above_orography",
+        levels=[250.0, 1500.0],
+        variables=["u", "v", "t", "q", "z", "r"],
+        surface_pressure=sp_lazy,
+        orography_geopotential=orog_lazy,
+    )
+    assert counter == {}
+    with dask.config.set(scheduler="synchronous"):
+        (res_h,) = dask.compute(out_h)
+    assert depth["max"] == 1
+    # 8 horizontal chunks for sp and orog shared across all 6 output variables via native Dask CSE!
+    assert counter["sp"] == 8, f"Expected 8 sp chunk evaluations (CSE), got {counter['sp']}"
+    assert counter["orog"] == 8, f"Expected 8 orog chunk evaluations (CSE), got {counter['orog']}"
+    assert np.all(np.isfinite(res_h["z"].values))
+
+    # 2. Verify zero nested compute on pressure, model_level, temperature, theta, pv, eta, conservative remap
+    for target, kw in [
+        ("pressure", {"levels": [30_000.0, 85_000.0], "variables": ["t", "u", "v", "q", "z", "r"], "orography_geopotential": orog_lazy}),
+        ("eta", {"levels": [2, 8], "variables": ["u", "v", "q"]}),
+        ("model_level", {"target_hybrid_coefficients": (ak_tgt, bk_tgt), "variables": ["u", "v", "t", "z"], "orography_geopotential": orog_lazy}),
+        ("temperature", {"levels": [240.0, 270.0], "variables": ["u", "v", "q", "z"], "orography_geopotential": orog_lazy}),
+        ("potential_temperature", {"levels": [290.0, 320.0], "variables": ["u", "v", "q", "z"], "orography_geopotential": orog_lazy}),
+        ("potential_vorticity", {"levels": [1.5, 3.0], "variables": ["u", "v", "q", "z"], "potential_vorticity": ds_lazy["pv"], "orography_geopotential": orog_lazy}),
+    ]:
+        depth["max"] = 0
+        out_t = fp.vertical_interpolate(ds_lazy, target=target, surface_pressure=sp_lazy, **kw)
+        with dask.config.set(scheduler="threads"):
+            (res_t,) = dask.compute(out_t)
+        assert depth["max"] == 1, f"Nested dask.compute detected for target={target!r}"
+        assert all(np.all(np.isfinite(res_t[v].values)) for v in res_t.data_vars)
+
+    depth["max"] = 0
+    out_cr = fp.vertical_conservative_remap(
+        ds_lazy["q"],
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak_tgt, bk_tgt),
+        surface_pressure=sp_lazy,
+        method="conservative_ppm",
+    )
+    with dask.config.set(scheduler="threads"):
+        (res_cr,) = dask.compute(out_cr)
+    assert depth["max"] == 1
+    ref_cr = fp.vertical_conservative_remap(
+        ds["q"],
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak_tgt, bk_tgt),
+        surface_pressure=sp,
+        method="conservative_ppm",
+        auto_stream=False,
+    )
+    np.testing.assert_allclose(res_cr.values, ref_cr.values, rtol=1e-10, atol=1e-10)
+
+
+def test_target_pressure_cache_thread_safety() -> None:
+    """TargetPressureCache must be thread-safe under concurrent get_or_compute and picklable."""
+    from concurrent.futures import ThreadPoolExecutor
+    import pickle
+
+    from fullpos._vertical._stream_dispatch import TargetPressureCache
+
+    arr_bytes = 64 * 8
+    cache = TargetPressureCache(max_bytes=arr_bytes * 4)
+    selections = [{"time": slice(i, i + 1), "latitude": slice(0, 4)} for i in range(8)]
+
+    def _worker(idx: int) -> np.ndarray:
+        sel = selections[idx % len(selections)]
+        return cache.get_or_compute(
+            sel,
+            lambda: np.full((64,), float(idx % len(selections)), dtype=np.float64),
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(128)))
+
+    for idx, res in enumerate(results):
+        np.testing.assert_allclose(res, float(idx % len(selections)))
+    assert cache._nbytes <= arr_bytes * 4
+    assert len(cache._entries) <= 4
+
+    # Verify pickle round-trip preserves entries and reconstructs lock cleanly
+    restored = pickle.loads(pickle.dumps(cache))
+    assert restored._nbytes == cache._nbytes
+    out = restored.get_or_compute(selections[0], lambda: np.zeros((64,), dtype=np.float64))
+    np.testing.assert_allclose(out, 0.0)
+
+
+@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+def test_lazy_identity_model_level_validates_surface_pressure() -> None:
+    """Identity CDCONF='M' model-level Dask paths must validate surface_pressure (never silently skip)."""
+    dask_array = pytest.importorskip("dask.array")
+    ds, ak, bk, sp, _ = _build_atmosphere_ds(nt=2, nlev=16, nlat=8, nlon=16, dtype=np.float64)
+    chunks_4d = {"time": 1, "hybrid": 4, "latitude": 4, "longitude": 8}
+    chunks_3d = {"time": 1, "latitude": 4, "longitude": 8}
+
+    # 1. Valid Dask Dataset + Dask sp: lazy before compute, preserves chunks, CSE-deduplicates sp validation
+    counter: dict[str, int] = {}
+    ds_lazy = _instrument_ds(ds.chunk(chunks_4d), counter)
+    sp_lazy = _instrument_da(sp.chunk(chunks_3d), counter, "sp")
+
+    ref_id = fp.vertical_interpolate(
+        ds,
+        target="model_level",
+        target_hybrid_coefficients=(ak, bk),
+        variables=["u", "v", "q"],
+        surface_pressure=sp,
+    )
+    got_id = fp.vertical_interpolate(
+        ds_lazy,
+        target="model_level",
+        target_hybrid_coefficients=(ak, bk),
+        variables=["u", "v", "q"],
+        surface_pressure=sp_lazy,
+    )
+    assert counter == {}, f"Identity model_level eagerly evaluated: {counter}"
+    for vname in ("u", "v", "q"):
+        assert isinstance(got_id[vname].data, dask_array.Array)
+        _assert_no_rechunk_in_graph(got_id[vname].data)
+        assert got_id[vname].data.chunks == ((1, 1), (4, 4, 4, 4), (4, 4), (8, 8))
+
+    got_id_c = got_id.compute()
+    assert counter["sp"] == 8, f"Expected 8 sp validation calls via CSE, got {counter['sp']}"
+    for vname in ("u", "v", "q"):
+        np.testing.assert_allclose(got_id_c[vname].values, ref_id[vname].values, rtol=1e-12, atol=1e-12)
+
+    # 2. Invalid Dask ps (negative, zero, NaN, Inf) must raise ValueError at .compute() time
+    for bad_val in (-10.0, 0.0, np.nan, np.inf):
+        bad_sp = sp.copy(deep=True)
+        bad_sp.values[1, 3, 5] = bad_val
+        bad_counter: dict[str, int] = {}
+        bad_sp_lazy = _instrument_da(bad_sp.chunk(chunks_3d), bad_counter, "sp")
+
+        # DataArray Dask + Dask invalid ps
+        out_da = fp.vertical_interpolate(
+            ds_lazy["q"],
+            target="model_level",
+            target_hybrid_coefficients=(ak, bk),
+            surface_pressure=bad_sp_lazy,
+        )
+        assert bad_counter == {}
+        with pytest.raises(ValueError, match="surface pressure must be positive and finite"):
+            out_da.compute()
+
+        # Dataset Dask + Dask invalid ps (covers both wind pair and scalar)
+        out_ds = fp.vertical_interpolate(
+            ds_lazy,
+            target="model_level",
+            target_hybrid_coefficients=(ak, bk),
+            variables=["u", "v", "q"],
+            surface_pressure=bad_sp_lazy,
+        )
+        with pytest.raises(ValueError, match="surface pressure must be positive and finite"):
+            out_ds.compute()
+
+        # NumPy DataArray + Dask invalid ps
+        out_np_da = fp.vertical_interpolate(
+            ds["q"],
+            target="model_level",
+            target_hybrid_coefficients=(ak, bk),
+            surface_pressure=bad_sp_lazy,
+        )
+        with pytest.raises(ValueError, match="surface pressure must be positive and finite"):
+            out_np_da.compute()
+
+    # 3. Dask DataArray + NumPy invalid ps must raise eagerly
+    bad_sp_np = sp.copy(deep=True)
+    bad_sp_np.values[0, 0, 0] = -1.0
+    with pytest.raises(ValueError, match="surface pressure must be positive and finite"):
+        fp.vertical_interpolate(
+            ds_lazy["q"],
+            target="model_level",
+            target_hybrid_coefficients=(ak, bk),
+            surface_pressure=bad_sp_np,
+        )
+

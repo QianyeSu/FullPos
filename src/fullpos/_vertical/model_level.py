@@ -8,6 +8,7 @@ import numpy as np
 from .._xarray_compat import import_xarray, is_dask_xarray, is_dataarray, is_dataset
 from ..native import get_native_module
 from ._hybrid import _coefficients_from_source, _find_hybrid_dim, _resolve_core_tuvq_names
+from ._lazy_graph import build_lazy_identity_copy, make_lazy_model_level_tp
 from ._stream_dispatch import (
     TargetPressureCache,
     align_surface_pressure,
@@ -264,6 +265,12 @@ def interpolate_to_model_levels(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                lazy_target_pressures_fn=make_lazy_model_level_tp(
+                    effective_request.target_ak,
+                    effective_request.target_bk,
+                    effective_request.target_surface_pressure,
+                ),
+                tp_cache=cache,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -698,11 +705,20 @@ def _interpolate_data_array(
     out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     is_identity = _is_identity_model_level_request(request) if pre_identity is None else pre_identity
     if is_identity:
-        if is_dask_xarray(obj) or is_dask_xarray(request.surface_pressure):
-            copied: Any = obj.data.astype(np.float64)
+        ps_is_dask = is_dask_xarray(request.surface_pressure)
+        if not ps_is_dask and pre_identity is None:
+            _validate_identity_model_level_pressures(request)
+        if ps_is_dask:
+            copied: Any = build_lazy_identity_copy(
+                obj,
+                hybrid_dim=hybrid_dim,
+                surface_pressure=request.surface_pressure,
+                source_ak=request.source_ak,
+                source_bk=request.source_bk,
+            )
+        elif is_dask_xarray(obj):
+            copied = obj.data.astype(np.float64)
         else:
-            if pre_identity is None:
-                _validate_identity_model_level_pressures(request)
             copied = np.asarray(obj.values, dtype=np.float64).copy()
         return _wrap_model_level_output(
             obj,
@@ -750,12 +766,28 @@ def _interpolate_wind_pair(
     if is_identity:
         if u.dims != v.dims or u.shape != v.shape:
             raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
-        if is_dask_xarray(u) or is_dask_xarray(v) or is_dask_xarray(request.surface_pressure):
-            u_copy: Any = u.data.astype(np.float64)
-            v_copy: Any = v.data.astype(np.float64)
+        ps_is_dask = is_dask_xarray(request.surface_pressure)
+        if not ps_is_dask and pre_identity is None:
+            _validate_identity_model_level_pressures(request)
+        if ps_is_dask:
+            u_copy: Any = build_lazy_identity_copy(
+                u,
+                hybrid_dim=hybrid_dim,
+                surface_pressure=request.surface_pressure,
+                source_ak=request.source_ak,
+                source_bk=request.source_bk,
+            )
+            v_copy: Any = build_lazy_identity_copy(
+                v,
+                hybrid_dim=hybrid_dim,
+                surface_pressure=request.surface_pressure,
+                source_ak=request.source_ak,
+                source_bk=request.source_bk,
+            )
+        elif is_dask_xarray(u) or is_dask_xarray(v):
+            u_copy = u.data.astype(np.float64)
+            v_copy = v.data.astype(np.float64)
         else:
-            if pre_identity is None:
-                _validate_identity_model_level_pressures(request)
             u_copy = np.asarray(u.values, dtype=np.float64).copy()
             v_copy = np.asarray(v.values, dtype=np.float64).copy()
         return (
@@ -824,6 +856,11 @@ def _interpolate_wind_pair(
         extra_attrs=_ML_DEFAULT_EXTRA_ATTRS,
         history_line=_ML_HISTORY_LINE,
         monolithic_fn=mono_fn,
+        lazy_target_pressures_fn=make_lazy_model_level_tp(
+            request.target_ak,
+            request.target_bk,
+            request.target_surface_pressure,
+        ),
     )
 
 
@@ -908,6 +945,11 @@ def _dispatch_model_level_scalar(
         history_line=_ML_HISTORY_LINE,
         kernel=kernel,
         monolithic_fn=mono_fn,
+        lazy_target_pressures_fn=make_lazy_model_level_tp(
+            request.target_ak,
+            request.target_bk,
+            request.target_surface_pressure if use_column_pressures else None,
+        ),
     )
 
 

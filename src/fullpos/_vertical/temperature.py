@@ -9,6 +9,7 @@ from .._xarray_compat import is_dataset
 
 if TYPE_CHECKING:
     import xarray as xr
+from ._lazy_graph import make_lazy_temperature_tp
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
@@ -146,6 +147,15 @@ def interpolate_to_temperature(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                lazy_target_pressures_fn=make_lazy_temperature_tp(
+                    ak=request.ak,
+                    bk=request.bk,
+                    levels=request.levels,
+                    temperature=request.temperature,
+                    hybrid_dim=request.hybrid_dim,
+                    constants=tc,
+                ),
+                tp_cache=cache,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -315,6 +325,14 @@ def _interpolate_data_array(
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_target_pressures_fn=make_lazy_temperature_tp(
+            ak=request.ak,
+            bk=request.bk,
+            levels=request.levels,
+            temperature=request.temperature,
+            hybrid_dim=request.hybrid_dim,
+            constants=eff_history,
+        ),
     )
 
 
@@ -351,6 +369,14 @@ def _interpolate_wind_pair(
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        lazy_target_pressures_fn=make_lazy_temperature_tp(
+            ak=request.ak,
+            bk=request.bk,
+            levels=request.levels,
+            temperature=request.temperature,
+            hybrid_dim=request.hybrid_dim,
+            constants=constants,
+        ),
     )
 
 

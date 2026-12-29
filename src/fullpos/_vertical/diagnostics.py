@@ -977,6 +977,7 @@ def diagnose_geopotential(
             constants=tc,
             operator_name="diagnose_geopotential",
             extrap_config=extrap_dict,
+            lazy_target_pressures_fn=lambda _sel, _ps_arg: normalized_levels,
         )
 
     return _wrap_geopotential_output(
@@ -1753,6 +1754,8 @@ def _compute_derived_geopotential_column_target(
     constants: ThermodynamicConstantsLike = None,
     auto_stream: bool | None = None,
     extrap_config: PpExtrapConfigLike = None,
+    lazy_target_pressures_fn: Any = None,
+    tp_cache: Any = None,
 ) -> xr.DataArray:
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
     tc = coerce_constants(constants)
@@ -1795,6 +1798,8 @@ def _compute_derived_geopotential_column_target(
         constants=tc,
         operator_name="derived_ppgeop",
         extrap_config=extrap_dict,
+        lazy_target_pressures_fn=lazy_target_pressures_fn,
+        tp_cache=tp_cache,
     )
 
     return _wrap_geopotential_output(

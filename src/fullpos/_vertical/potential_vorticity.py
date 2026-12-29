@@ -10,6 +10,7 @@ from ..grids import GaussianGrid, _gaussian_latitudes_ecmwf_ro, parse_grid
 from ..native import get_native_module
 from ._hybrid import _find_hybrid_dim
 from ._level_order import hybrid_levels_reversed
+from ._lazy_graph import make_lazy_pv_tp
 from ._stream_dispatch import (
     TargetPressureCache,
     apply_column_pressure_scalar,
@@ -152,6 +153,15 @@ def interpolate_to_potential_vorticity(
                 var_name=name,
                 constants=tc,
                 keep_attrs=keep_attrs,
+                lazy_target_pressures_fn=make_lazy_pv_tp(
+                    ak=request.ak,
+                    bk=request.bk,
+                    levels=request.levels,
+                    potential_vorticity=request.potential_vorticity,
+                    coriolis=request.coriolis,
+                    hybrid_dim=request.hybrid_dim,
+                ),
+                tp_cache=cache,
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -634,6 +644,14 @@ def _interpolate_wind_pair(
         operator_name="pv_ppuv",
         extra_attrs=_PV_EXTRA_ATTRS,
         history_line=_pv_history_line(request.levels),
+        lazy_target_pressures_fn=make_lazy_pv_tp(
+            ak=request.ak,
+            bk=request.bk,
+            levels=request.levels,
+            potential_vorticity=request.potential_vorticity,
+            coriolis=request.coriolis,
+            hybrid_dim=request.hybrid_dim,
+        ),
     )
 
 
@@ -675,6 +693,14 @@ def _apply_native_scalar_kernel(
         extra_attrs=_PV_EXTRA_ATTRS,
         history_line=_pv_history_line(request.levels),
         kernel=kernel,
+        lazy_target_pressures_fn=make_lazy_pv_tp(
+            ak=request.ak,
+            bk=request.bk,
+            levels=request.levels,
+            potential_vorticity=request.potential_vorticity,
+            coriolis=request.coriolis,
+            hybrid_dim=request.hybrid_dim,
+        ),
     )
 
 
