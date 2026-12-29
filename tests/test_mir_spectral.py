@@ -576,7 +576,8 @@ def test_pep562_lazy_import_and_exports() -> None:
         "bandpass_spectral_filter",
         "kinetic_energy_spectrum",
     }
-    assert expected.issubset(set(fullpos.__all__))
+    assert expected.issubset(set(fullpos._DEPRECATED_EXPORTS))
+    assert not (expected & set(fullpos.__all__))
     assert {
         "apply_bandpass_spectral",
         "apply_cesaro_spectral",
@@ -598,7 +599,7 @@ def test_pep562_lazy_import_and_exports() -> None:
         "if m in sys.modules]; "
         "assert not heavy, f'eagerly imported: {heavy}'; "
         "assert {'cesaro_filter_profile', 'cesaro_summation_filter', "
-        "'bandpass_spectral_filter', 'kinetic_energy_spectrum'}.issubset(set(fullpos.__all__)); "
+        "'bandpass_spectral_filter', 'kinetic_energy_spectrum'}.issubset(set(fullpos._DEPRECATED_EXPORTS)); "
         "from fullpos.spectral import cesaro_filter_profile, cesaro_summation_filter, "
         "bandpass_spectral_filter, kinetic_energy_spectrum; "
         "assert callable(cesaro_filter_profile) and callable(cesaro_summation_filter); "

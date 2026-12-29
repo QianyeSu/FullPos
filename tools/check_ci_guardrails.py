@@ -787,26 +787,249 @@ def collect_oversized_file_advisories(
     return advisories
 
 
-def extract_object_exports_source(source: str) -> set[str]:
-    """Extract exported symbol keys from _OBJECT_EXPORTS in src/fullpos/__init__.py."""
+def _extract_dict_keys_source(source: str, var_name: str) -> set[str]:
+    """Extract string keys from a top-level dict assignment ``var_name`` via AST."""
     tree = ast.parse(source)
-    exports: set[str] = set()
+    keys: set[str] = set()
     for node in tree.body:
         value: ast.expr | None = None
         if isinstance(node, ast.Assign):
-            if any(isinstance(t, ast.Name) and t.id == "_OBJECT_EXPORTS" for t in node.targets):
+            if any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
                 value = node.value
         elif (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
-            and node.target.id == "_OBJECT_EXPORTS"
+            and node.target.id == var_name
         ):
             value = node.value
         if isinstance(value, ast.Dict):
             for key in value.keys:
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                    exports.add(key.value)
-    return exports
+                    keys.add(key.value)
+    return keys
+
+
+def _extract_string_collection_source(source: str, var_name: str) -> set[str]:
+    """Extract string constants from a top-level set/frozenset/list/tuple assignment."""
+    tree = ast.parse(source)
+    items: set[str] = set()
+    for node in tree.body:
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+                value = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == var_name
+        ):
+            value = node.value
+        if value is not None:
+            for sub in ast.walk(value):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    items.add(sub.value)
+    return items
+
+
+def extract_object_exports_source(source: str) -> set[str]:
+    """Extract exported symbol keys from _OBJECT_EXPORTS in src/fullpos/__init__.py."""
+    return _extract_dict_keys_source(source, "_OBJECT_EXPORTS")
+
+
+def extract_canonical_submodules_source(source: str) -> set[str]:
+    """Extract canonical domain submodules from src/fullpos/__init__.py."""
+    canonical = _extract_string_collection_source(source, "_CANONICAL_SUBMODULES")
+    if canonical:
+        return canonical
+    return _extract_string_collection_source(source, "_LAZY_SUBMODULES") - {"api"}
+
+
+def extract_rst_python_code_blocks(rst_text: str) -> list[tuple[int, str]]:
+    """Extract ``.. code-block:: python`` blocks from reStructuredText as (start_line, code)."""
+    lines = rst_text.splitlines()
+    blocks: list[tuple[int, str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if stripped in {".. code-block:: python", ".. code-block:: py"}:
+            i += 1
+            while i < n and (not lines[i].strip() or lines[i].lstrip().startswith(":")):
+                i += 1
+            start_line = i + 1
+            block_lines: list[str] = []
+            base_indent: int | None = None
+            while i < n:
+                raw = lines[i]
+                if not raw.strip():
+                    block_lines.append("")
+                    i += 1
+                    continue
+                indent = len(raw) - len(raw.lstrip(" "))
+                if base_indent is None:
+                    if indent == 0:
+                        break
+                    base_indent = indent
+                if indent < base_indent:
+                    break
+                block_lines.append(raw[base_indent:])
+                i += 1
+            code = "\n".join(block_lines).strip()
+            if code:
+                blocks.append((start_line, code))
+        else:
+            i += 1
+    return blocks
+
+
+def _resolve_module_exports_ast(root: pathlib.Path, module_name: str) -> set[str] | None:
+    """Return the set of statically resolvable attribute names for ``fullpos.*``."""
+    parts = module_name.split(".")
+    if not parts or parts[0] != "fullpos":
+        return None
+    base = root / "src" / pathlib.Path(*parts)
+    mod_file: pathlib.Path | None = None
+    pkg_dir: pathlib.Path | None = None
+    if base.with_suffix(".py").is_file():
+        mod_file = base.with_suffix(".py")
+    elif (base / "__init__.py").is_file():
+        mod_file = base / "__init__.py"
+        pkg_dir = base
+    else:
+        return None
+
+    source = mod_file.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(mod_file))
+    names: set[str] = set()
+    names.update(_extract_dict_keys_source(source, "_OBJECT_EXPORTS"))
+    names.update(_extract_string_collection_source(source, "_CANONICAL_SUBMODULES"))
+    names.update(_extract_string_collection_source(source, "_LAZY_SUBMODULES"))
+    names.update(_extract_string_collection_source(source, "__all__"))
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".", 1)[0])
+
+    if pkg_dir is not None:
+        for child in pkg_dir.iterdir():
+            if child.is_file() and child.suffix == ".py" and child.stem != "__init__":
+                names.add(child.stem)
+            elif child.is_dir() and (child / "__init__.py").is_file():
+                names.add(child.name)
+    return names
+
+
+def check_api_rst_code_block_imports(
+    root: pathlib.Path,
+    api_rst_text: str,
+) -> list[str]:
+    """Verify every Python code-block import in docs/api.rst has no duplicates and resolves."""
+    init_path = root / "src" / "fullpos" / "__init__.py"
+    if not init_path.is_file():
+        return []
+    init_source = init_path.read_text(encoding="utf-8")
+    curated_root = (
+        extract_object_exports_source(init_source)
+        | extract_canonical_submodules_source(init_source)
+        | {"__version__"}
+    )
+    deprecated_root = _extract_dict_keys_source(init_source, "_DEPRECATED_EXPORTS")
+
+    errors: list[str] = []
+    module_cache: dict[str, set[str] | None] = {}
+
+    for block_start, code in extract_rst_python_code_blocks(api_rst_text):
+        try:
+            tree = ast.parse(code, filename="docs/api.rst")
+        except SyntaxError as exc:
+            errors.append(
+                f"docs/api.rst:{block_start}: invalid Python syntax in code block: {exc.msg}"
+            )
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mod = alias.name
+                    if mod == "fullpos" or mod.startswith("fullpos."):
+                        if mod == "fullpos.api":
+                            errors.append(
+                                f"docs/api.rst:{block_start + node.lineno - 1}: "
+                                "code block imports deprecated module 'fullpos.api'"
+                            )
+                            continue
+                        if mod not in module_cache:
+                            module_cache[mod] = _resolve_module_exports_ast(root, mod)
+                        if module_cache[mod] is None:
+                            errors.append(
+                                f"docs/api.rst:{block_start + node.lineno - 1}: "
+                                f"unresolvable module import '{mod}'"
+                            )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod != "fullpos" and not mod.startswith("fullpos."):
+                    continue
+                line_no = block_start + node.lineno - 1
+                if mod == "fullpos.api":
+                    errors.append(
+                        f"docs/api.rst:{line_no}: code block imports from deprecated 'fullpos.api'"
+                    )
+                    continue
+                seen: set[str] = set()
+                if mod == "fullpos":
+                    for alias in node.names:
+                        sym = alias.name
+                        if sym in seen:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: duplicate import '{sym}' from 'fullpos'"
+                            )
+                            continue
+                        seen.add(sym)
+                        if sym in deprecated_root:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: deprecated root import '{sym}' "
+                                "from 'fullpos'"
+                            )
+                        elif sym not in curated_root:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: unresolvable import '{sym}' "
+                                "from 'fullpos'"
+                            )
+                else:
+                    if mod not in module_cache:
+                        module_cache[mod] = _resolve_module_exports_ast(root, mod)
+                    available = module_cache[mod]
+                    if available is None:
+                        errors.append(
+                            f"docs/api.rst:{line_no}: unresolvable module '{mod}'"
+                        )
+                        continue
+                    for alias in node.names:
+                        sym = alias.name
+                        if sym in seen:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: duplicate import '{sym}' from '{mod}'"
+                            )
+                            continue
+                        seen.add(sym)
+                        if sym not in available:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: unresolvable import '{sym}' from '{mod}'"
+                            )
+    return errors
 
 
 def check_new_exports_documented(
@@ -855,17 +1078,21 @@ def scan_new_undocumented_exports(root: pathlib.Path, base_ref: str) -> list[str
 
 
 def scan_api_doc_coverage(root: pathlib.Path) -> list[str]:
-    """Verify every exported symbol in src/fullpos/__init__.py is referenced in docs/api.rst."""
+    """Verify curated root exports/submodules are documented and docs/api.rst imports resolve."""
     init_path = root / "src" / "fullpos" / "__init__.py"
     api_rst_path = root / "docs" / "api.rst"
     if not init_path.is_file() or not api_rst_path.is_file():
         return []
-    exports = extract_object_exports_source(init_path.read_text(encoding="utf-8"))
+    init_source = init_path.read_text(encoding="utf-8")
+    exports = extract_object_exports_source(init_source) | extract_canonical_submodules_source(
+        init_source
+    )
     api_rst_text = api_rst_path.read_text(encoding="utf-8")
     errors: list[str] = []
     for sym in sorted(exports):
         if not re.search(rf"\b{re.escape(sym)}\b", api_rst_text):
             errors.append(f"undocumented public export in docs/api.rst: {sym}")
+    errors.extend(check_api_rst_code_block_imports(root, api_rst_text))
     return errors
 
 

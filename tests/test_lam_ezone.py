@@ -64,8 +64,8 @@ blocked = sorted(
 )
 assert not blocked, f"unexpected eager imports: {blocked}"
 for sym in ("lam_extend_ezone", "lam_crop_ci_domain", "lam_next_fft_size"):
-    assert sym in fullpos.__all__
-    assert sym in fullpos.api.__all__
+    assert sym not in fullpos.__all__
+    assert sym in fullpos._DEPRECATED_EXPORTS
 assert "lam_ezone" in fullpos._LAZY_SUBMODULES
 assert fullpos.lam_extend_ezone is fullpos.spectral.lam_extend_ezone
 assert fullpos.lam_crop_ci_domain is fullpos.spectral.lam_crop_ci_domain

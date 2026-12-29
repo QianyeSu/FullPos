@@ -124,7 +124,8 @@ rust/
   fullpos-vertical/    GPHPRE/GPGEO/GPRCP, adiab (GPGRXYB/GPGRGEO/GPGRP/GPCTY/GPPWC/GPTCO3), CY50R1 VFE & LAQMLIMITER, APACHE/LESCALE (927), PPM conservative, SL3D, ocean, CAPE/SRH, MSF/vvel, open constants
   fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (GIL-free native exports)
 src/fullpos/
-  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor via fullpos.register_xarray_accessor(), Zarr streaming & planners)
+  __init__.py          Curated PEP 562 top-level facade (core entrypoints, grids, runtime config & lazy domain submodules, plus deprecated 0.8.x aliases)
+  api.py               Deprecated PEP 562 compatibility shim delegating to fullpos and canonical domain submodules (scheduled for removal in 1.0)
   physics.py           PEP 562 lazy public facade for all 17 CY49R1/CY50R1 atmospheric physics modules, sea-fog/visibility, and domain constants
   mass_correction.py   CY49R1 GPMASSCOR surface-pressure mass conservation, solve_spherical_poisson, spectral_flux_divergence & MassCorrectionConstants
   _fullpos_rs.pyi      PEP 561 static type stubs (py.typed)

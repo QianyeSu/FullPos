@@ -61,7 +61,8 @@ syms = (
     "diagnose_cloud_base",
 )
 for sym in syms:
-    assert sym in fullpos.__all__
+    assert sym not in fullpos.__all__
+    assert sym in fullpos._DEPRECATED_EXPORTS
     assert sym in fullpos.vertical.__all__
     assert getattr(fullpos, sym) is getattr(fullpos.vertical, sym)
 """

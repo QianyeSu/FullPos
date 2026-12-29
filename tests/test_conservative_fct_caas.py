@@ -65,8 +65,8 @@ blocked = sorted(
     & set(sys.modules)
 )
 assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
-assert "caas_filter" in fullpos.__all__
-assert "caas_filter" in fullpos.api.__all__
+assert "caas_filter" not in fullpos.__all__
+assert "caas_filter" in fullpos._DEPRECATED_EXPORTS
 assert "caas_filter" in fullpos.interpolation.__all__
 assert fullpos.caas_filter is fullpos.interpolation.caas_filter
 """

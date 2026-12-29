@@ -131,9 +131,11 @@ def _sample_cgrid(ny: int = 8, nx: int = 12) -> ArakawaCGrid:
 
 
 def test_p0_adjust_vertical_chunk_levels_top_level_export() -> None:
-    fn = fullpos.adjust_vertical_chunk_levels
+    with pytest.warns(DeprecationWarning, match="fullpos.vertical"):
+        fn = fullpos.adjust_vertical_chunk_levels
     assert callable(fn)
-    assert "adjust_vertical_chunk_levels" in fullpos.__all__
+    assert "adjust_vertical_chunk_levels" in fullpos.vertical.__all__
+    assert "adjust_vertical_chunk_levels" in fullpos._DEPRECATED_EXPORTS
 
 
 def test_p0_spectral_regrid_forwards_nonlinear(monkeypatch: pytest.MonkeyPatch) -> None:

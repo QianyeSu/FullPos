@@ -121,7 +121,6 @@ blocked = sorted(
 assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
 for sym in ("regrid_zarr", "stream_regrid"):
     assert sym in fullpos.__all__
-    assert sym in fullpos.api.__all__
     assert sym in fullpos.interpolation.__all__
     assert getattr(fullpos, sym) is getattr(fullpos.api, sym)
     assert getattr(fullpos, sym) is getattr(fullpos.interpolation, sym)

@@ -65,8 +65,9 @@ blocked = sorted(
     & set(sys.modules)
 )
 assert not blocked, f"unexpected eager imports on `import fullpos`: {blocked}"
+assert "regrid_vector" in fullpos.__all__
 for sym in ("regrid_vector", "vector_interpolate", "uv_to_cartesian_3d", "cartesian_3d_to_uv"):
-    assert sym in fullpos.__all__
+    assert sym in fullpos._OBJECT_EXPORTS or sym in fullpos._DEPRECATED_EXPORTS
     assert callable(getattr(fullpos, sym))
 blocked_after = sorted(
     {"xarray", "pandas", "dask", "scipy", "fullpos._fullpos_rs"}

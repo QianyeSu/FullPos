@@ -93,9 +93,9 @@ blocked = sorted(
 )
 assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
 
-for sym in ("plan_stream_regrid", "StreamRegridPlan", "plan_worker_pool", "WorkerPoolPlan", "probe_system_memory", "regrid_zarr", "stream_regrid"):
+for sym in ("plan_stream_regrid", "plan_worker_pool", "regrid_zarr", "stream_regrid"):
     assert sym in fullpos.__all__
-    assert sym in fullpos.api.__all__
+for sym in ("plan_stream_regrid", "StreamRegridPlan", "plan_worker_pool", "WorkerPoolPlan", "probe_system_memory", "regrid_zarr", "stream_regrid"):
     assert sym in fullpos.interpolation.__all__
     assert getattr(fullpos, sym) is getattr(fullpos.api, sym)
     assert getattr(fullpos, sym) is getattr(fullpos.interpolation, sym)

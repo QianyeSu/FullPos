@@ -116,8 +116,8 @@ syms = (
     "schmidt_spectral_regrid_vector",
 )
 for sym in syms:
-    assert sym in fullpos.__all__
-    assert sym in fullpos.api.__all__
+    assert sym not in fullpos.__all__
+    assert sym in fullpos._DEPRECATED_EXPORTS
 assert "schmidt" in fullpos._LAZY_SUBMODULES
 for sym in syms:
     assert getattr(fullpos, sym) is getattr(fullpos.spectral, sym)

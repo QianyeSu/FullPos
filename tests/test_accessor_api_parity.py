@@ -71,6 +71,7 @@ def test_pep562_lazy_import_and_api_init_export_parity() -> None:
     repo_src = Path(__file__).resolve().parents[1] / "src"
     code = f"""
 import sys
+import warnings
 sys.path.insert(0, {str(repo_src)!r})
 import fullpos
 import fullpos.api
@@ -81,29 +82,76 @@ blocked = sorted(
 )
 assert not blocked, f"Unexpected eager imports: {{blocked}}"
 
-init_syms = set(fullpos.__all__) - {{"__version__"}}
-api_syms = set(fullpos.api.__all__)
-assert init_syms == api_syms, f"Mismatch: init-api={{init_syms - api_syms}}, api-init={{api_syms - init_syms}}"
+# fullpos.__all__ contains only curated core exports, canonical domain submodules, and __version__
+expected_all = set(fullpos._OBJECT_EXPORTS) | set(fullpos._CANONICAL_SUBMODULES) | {{"__version__"}}
+assert set(fullpos.__all__) == expected_all
+assert "api" not in fullpos.__all__
+assert fullpos.api.__all__ == []
+assert not hasattr(fullpos.api, "_OBJECT_EXPORTS")
 
+# Core regrid entrypoints route directly to fullpos.interpolation.api
+for sym in ("regrid", "regrid_values", "spectral_regrid", "spectral_regrid_values"):
+    assert fullpos._OBJECT_EXPORTS[sym] == ("fullpos.interpolation.api", sym)
+    assert sym in fullpos.__all__
+
+# Curated core symbols and canonical submodules are in fullpos.__all__
 for sym in (
-    "ocean_potential_density",
-    "ocean_sigma_to_depth",
+    "regrid",
+    "Regridder",
     "ocean_vertical_interpolate",
     "ArakawaCGrid",
-    "agrid_to_cgrid",
-    "cgrid_to_agrid",
-    "cgrid_vorticity",
-    "cgrid_divergence",
-    "regrid_staggered_vector",
-    "StreamingOceanVerticalAccumulator",
     "OperatorCostProfile",
     "regrid_zarr",
+    "RuntimeConfig",
+    "physics",
+    "vertical",
+    "interpolation",
+    "spectral",
 ):
-    assert sym in fullpos.__all__
-    assert sym in fullpos.api.__all__
+    assert sym in fullpos.__all__, sym
+
+# Secondary/domain symbols are NOT in fullpos.__all__, but remain lazily resolvable via deprecation shim
+for sym, expected_mod in (
+    ("OceanSkinConfig", "fullpos.physics"),
+    ("CapeConfig", "fullpos.vertical"),
+    ("StreamingOceanVerticalAccumulator", "fullpos.vertical"),
+    ("ocean_potential_density", "fullpos.ocean"),
+    ("cgrid_divergence", "fullpos.ocean_cgrid"),
+    ("fpint4x_kernel", "fullpos.interpolation.kernels"),
+):
+    assert sym not in fullpos.__all__, sym
+    assert sym in fullpos._DEPRECATED_EXPORTS, sym
+    assert fullpos._DEPRECATED_EXPORTS[sym][0] == expected_mod
 
 assert "numpy" not in sys.modules
 assert "fullpos._fullpos_rs" not in sys.modules
+
+# Importing moved symbols from fullpos emits DeprecationWarning with canonical submodule
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    cfg = fullpos.OceanSkinConfig
+    assert any(
+        issubclass(w.category, DeprecationWarning) and "fullpos.physics" in str(w.message)
+        for w in caught
+    ), [str(w.message) for w in caught]
+assert cfg is fullpos.physics.OceanSkinConfig
+
+# Importing curated or moved symbols from fullpos.api emits a single DeprecationWarning
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    regrid_fn = fullpos.api.regrid
+    assert len(caught) == 1
+    assert issubclass(caught[0].category, DeprecationWarning)
+    assert "from fullpos import regrid" in str(caught[0].message)
+assert regrid_fn is fullpos.regrid
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    cfg_api = fullpos.api.OceanSkinConfig
+    assert len(caught) == 1
+    assert issubclass(caught[0].category, DeprecationWarning)
+    assert "from fullpos.physics import OceanSkinConfig" in str(caught[0].message)
+assert cfg_api is fullpos.physics.OceanSkinConfig
 """
     proc = subprocess.run(
         [sys.executable, "-B", "-c", code],
@@ -126,7 +174,14 @@ assert "fullpos._fullpos_rs" not in sys.modules
         "StreamingOceanVerticalAccumulator",
         "regrid_zarr",
     ):
-        assert getattr(fullpos, sym) is getattr(fp_api, sym)
+        with pytest.warns(DeprecationWarning):
+            api_obj = getattr(fp_api, sym)
+        if sym in fullpos._DEPRECATED_EXPORTS:
+            with pytest.warns(DeprecationWarning):
+                root_obj = getattr(fullpos, sym)
+        else:
+            root_obj = getattr(fullpos, sym)
+        assert root_obj is api_obj
 
 
 def test_accessor_slots_and_signature_parity_101() -> None:
@@ -541,4 +596,53 @@ assert not blocked, f"Unexpected eager physics imports: {{blocked}}"
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_docs_api_rst_import_blocks_execute_cleanly() -> None:
+    """Every ``.. code-block:: python`` import block in ``docs/api.rst`` must execute cleanly."""
+    import ast
+    import warnings
+
+    repo_root = Path(__file__).resolve().parents[1]
+    api_rst = repo_root / "docs" / "api.rst"
+    if not api_rst.is_file():
+        pytest.skip("docs/api.rst not available")
+
+    sys.path.insert(0, str(repo_root / "tools"))
+    try:
+        import check_ci_guardrails as guardrails
+    finally:
+        sys.path.pop(0)
+
+    blocks = guardrails.extract_rst_python_code_blocks(api_rst.read_text(encoding="utf-8"))
+    assert blocks, "Expected Python code blocks in docs/api.rst"
+
+    has_native = _has_native_backend()
+    for start_line, code in blocks:
+        tree = ast.parse(code, filename=f"docs/api.rst:{start_line}")
+        for stmt in tree.body:
+            if not isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(stmt, ast.ImportFrom):
+                names = [a.name for a in stmt.names]
+                assert len(names) == len(set(names)), (
+                    f"Duplicate imports in docs/api.rst:{start_line + stmt.lineno - 1}"
+                )
+            if not has_native and isinstance(stmt, ast.ImportFrom) and stmt.module in {
+                "fullpos.vertical",
+                "fullpos.physics",
+                "fullpos.mass_correction",
+            }:
+                # Native PyO3 classes (e.g. VfeConfig, ThermodynamicConstants) require _fullpos_rs.
+                continue
+            snippet = ast.unparse(stmt)
+            ns: dict[str, Any] = {}
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                exec(compile(snippet, f"docs/api.rst:{start_line}", "exec"), ns)
+            dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+            assert not dep_warnings, (
+                f"docs/api.rst:{start_line} emitted DeprecationWarning: "
+                f"{[str(w.message) for w in dep_warnings]}"
+            )
 

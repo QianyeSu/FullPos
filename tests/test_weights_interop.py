@@ -62,7 +62,8 @@ blocked = sorted(
 )
 assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
 for sym in ("load_esmf_weights", "load_scrip_weights", "save_esmf_weights", "save_scrip_weights"):
-    assert sym in fullpos.__all__
+    assert sym not in fullpos.__all__
+    assert sym in fullpos._DEPRECATED_EXPORTS
     assert sym in fullpos.interpolation.__all__
     assert getattr(fullpos, sym) is getattr(fullpos.interpolation, sym)
 blocked_after = sorted(

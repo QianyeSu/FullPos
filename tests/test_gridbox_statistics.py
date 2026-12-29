@@ -50,8 +50,8 @@ blocked = sorted(
     & set(sys.modules)
 )
 assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
-assert "gridbox_statistics" in fullpos.__all__
-assert "gridbox_statistics" in fullpos.api.__all__
+assert "gridbox_statistics" not in fullpos.__all__
+assert "gridbox_statistics" in fullpos._DEPRECATED_EXPORTS
 assert "gridbox_statistics" in fullpos.interpolation.__all__
 assert fullpos.gridbox_statistics is fullpos.interpolation.gridbox_statistics
 """
