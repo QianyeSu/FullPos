@@ -222,7 +222,7 @@ def test_repack_contiguous_tiles_parity_and_two_stage_wiring(
 
     monkeypatch.setattr(rs_planner, "repack_contiguous_tiles", _spy_repack)
     out = plan.execute()
-    assert len(repack_calls) > 0
+    assert len(repack_calls) == 0
     for name in ("t", "u", "v", "orog", "global_mean"):
         np.testing.assert_array_equal(out[name].values, ref[name].values)
 
@@ -242,12 +242,12 @@ def test_write_rechunk_block_edge_fallbacks() -> None:
     class _RaisingRs:
         @staticmethod
         def repack_contiguous_tiles(*_args: Any, **_kwargs: Any) -> Any:
-            raise ValueError("fallback triggered")
+            raise AssertionError("repack_contiguous_tiles must not be called")
 
     arr_target = _DummyArr()
     grp = _DummyGroup({"x": arr_target})
 
-    # Object dtype / ValueError / single-tile all fall back cleanly to whole-block write
+    # Object dtype and multi-tile POD blocks both issue one batched whole-box write
     block_obj = np.array([["a", "b"], ["c", "d"]], dtype=object)
     zarr_io._write_rechunk_block(
         _RaisingRs(),
@@ -275,7 +275,121 @@ def test_write_rechunk_block_edge_fallbacks() -> None:
         dst_info={},
     )
     assert len(arr_target.writes) == 2
+    assert arr_target.writes[0][0] == (slice(0, 2), slice(0, 2))
+    assert arr_target.writes[1][0] == (slice(0, 2), slice(0, 2))
     np.testing.assert_array_equal(arr_target.writes[1][1], block_f)
+
+
+def test_write_rechunk_block_single_batched_slice_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _SpyArr:
+        def __init__(self) -> None:
+            self.writes: list[tuple[tuple[slice, ...], np.ndarray]] = []
+
+        def __setitem__(self, key: tuple[slice, ...], val: np.ndarray) -> None:
+            self.writes.append((key, np.array(val, copy=True)))
+
+    class _ForbiddenRs:
+        @staticmethod
+        def repack_contiguous_tiles(*_args: Any, **_kwargs: Any) -> Any:
+            raise AssertionError("repack_contiguous_tiles must not be called")
+
+    def _forbidden_ascontiguousarray(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("np.ascontiguousarray must not be called")
+
+    monkeypatch.setattr(np, "ascontiguousarray", _forbidden_ascontiguousarray)
+
+    # Multi-tile box (4x6 spanning 6 chunks of size 2x2) -> exactly one __setitem__ call
+    box_slices = (slice(2, 6), slice(4, 10))
+    block_c = np.arange(24, dtype=np.float32).reshape(4, 6)
+    spy_c = _SpyArr()
+    zarr_io._write_rechunk_block(
+        _ForbiddenRs(),
+        xr,
+        block=block_c,
+        box_slices=box_slices,
+        var_chunks=(2, 2),
+        var_dims=("y", "x"),
+        name_s="t",
+        direct_ok=True,
+        write_grp={"t": spy_c},
+        dst_info={},
+    )
+    assert len(spy_c.writes) == 1
+    assert spy_c.writes[0][0] == box_slices
+    np.testing.assert_array_equal(spy_c.writes[0][1], block_c)
+
+    # Non-contiguous view also writes in one batched call without np.ascontiguousarray
+    block_nc = np.arange(24, dtype=np.float64).reshape(6, 4).T
+    assert not block_nc.flags.c_contiguous
+    spy_nc = _SpyArr()
+    zarr_io._write_rechunk_block(
+        _ForbiddenRs(),
+        xr,
+        block=block_nc,
+        box_slices=box_slices,
+        var_chunks=(2, 2),
+        var_dims=("y", "x"),
+        name_s="t",
+        direct_ok=True,
+        write_grp={"t": spy_nc},
+        dst_info={},
+    )
+    assert len(spy_nc.writes) == 1
+    assert spy_nc.writes[0][0] == box_slices
+    np.testing.assert_array_equal(spy_nc.writes[0][1], block_nc)
+
+    # direct_ok=False preserves the _zarr_write_payload region write path
+    payload_calls: list[tuple[xr.Dataset, Any, Any]] = []
+
+    def _spy_write_payload(payload: xr.Dataset, dst_info: Any, *, region: Any = None) -> None:
+        payload_calls.append((payload, dst_info, region))
+
+    monkeypatch.setattr(zarr_io, "_zarr_write_payload", _spy_write_payload)
+    dst_info = {"store": str(tmp_path / "dummy.zarr")}
+    zarr_io._write_rechunk_block(
+        _ForbiddenRs(),
+        xr,
+        block=block_c,
+        box_slices=box_slices,
+        var_chunks=(2, 2),
+        var_dims=("y", "x"),
+        name_s="t",
+        direct_ok=False,
+        write_grp=None,
+        dst_info=dst_info,
+    )
+    assert len(payload_calls) == 1
+    ds_written, got_dst_info, got_region = payload_calls[0]
+    assert got_dst_info is dst_info
+    assert got_region == {"y": slice(2, 6), "x": slice(4, 10)}
+    np.testing.assert_array_equal(ds_written["t"].values, block_c)
+
+    # End-to-end parity against a real Zarr store with non-contiguous multi-tile block
+    zarr = pytest.importorskip("zarr")
+    zarr_major = zarr_io._zarr_major_version(zarr)
+    open_kw: dict[str, Any] = {"zarr_format": 3} if zarr_major >= 3 else {}
+    grp = zarr.open_group(str(tmp_path / "batched.zarr"), mode="w", **open_kw)
+    if zarr_major >= 3:
+        z_arr = grp.create_array("t", shape=(8, 12), chunks=(2, 2), dtype=np.float64)
+    else:
+        z_arr = grp.create_dataset("t", shape=(8, 12), chunks=(2, 2), dtype=np.float64)
+    monkeypatch.undo()
+    zarr_io._write_rechunk_block(
+        _ForbiddenRs(),
+        xr,
+        block=block_nc,
+        box_slices=box_slices,
+        var_chunks=(2, 2),
+        var_dims=("y", "x"),
+        name_s="t",
+        direct_ok=True,
+        write_grp=grp,
+        dst_info={},
+    )
+    np.testing.assert_array_equal(np.asarray(z_arr[box_slices]), block_nc)
 
 
 def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_paths(
