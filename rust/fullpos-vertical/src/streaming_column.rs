@@ -113,6 +113,47 @@ enum ColCoordKind {
     },
 }
 
+impl ColCoordKind {
+    #[inline]
+    fn phis(&self) -> Option<&[f64]> {
+        match self {
+            Self::Hybrid { hydro } => Some(hydro.phis()),
+            Self::HalfPressures1D { hydro, .. }
+            | Self::HalfPressuresChunked { hydro }
+            | Self::FullPressures1D { hydro, .. }
+            | Self::FullPressuresChunked { hydro, .. } => hydro.as_ref().map(|h| h.phis()),
+        }
+    }
+}
+
+fn apply_nonfinite_phis_nan(
+    result: &mut ColumnEnergyResult<f64>,
+    phis: Option<&[f64]>,
+    has_explicit_phi: bool,
+) {
+    if has_explicit_phi {
+        return;
+    }
+    let Some(phis) = phis else {
+        return;
+    };
+    for (j, (&p, dse_j)) in phis.iter().zip(result.dse.iter_mut()).enumerate() {
+        if !p.is_finite() {
+            *dse_j = f64::NAN;
+            if let Some(mse) = result.mse.as_deref_mut() {
+                if let Some(m) = mse.get_mut(j) {
+                    *m = f64::NAN;
+                }
+            }
+            if let Some(ke) = result.ke.as_deref_mut() {
+                if let Some(k) = ke.get_mut(j) {
+                    *k = f64::NAN;
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum StoredBound {
     None,
@@ -1829,9 +1870,9 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                 } else {
                     None
                 };
-                Ok(StreamingColumnIntegralOutput::ColumnEnergy(
-                    ColumnEnergyResult { dse, mse, ke },
-                ))
+                let mut res = ColumnEnergyResult { dse, mse, ke };
+                apply_nonfinite_phis_nan(&mut res, self.coord.phis(), self.has_explicit_phi);
+                Ok(StreamingColumnIntegralOutput::ColumnEnergy(res))
             }
         }
     }
@@ -1902,9 +1943,9 @@ impl StreamingAccumulator for StreamingColumnIntegralAccumulator {
                 } else {
                     None
                 };
-                Ok(StreamingColumnIntegralOutput::ColumnEnergy(
-                    ColumnEnergyResult { dse, mse, ke },
-                ))
+                let mut res = ColumnEnergyResult { dse, mse, ke };
+                apply_nonfinite_phis_nan(&mut res, self.coord.phis(), self.has_explicit_phi);
+                Ok(StreamingColumnIntegralOutput::ColumnEnergy(res))
             }
         }?;
         drop(std::mem::take(&mut self.acc1));
@@ -2086,6 +2127,13 @@ impl<'a> TileBounds<'a> {
             ps,
             has_bounds,
         }
+    }
+
+    #[inline(always)]
+    fn is_uniform_1d(self) -> bool {
+        self.ps.is_none()
+            && !matches!(self.p_top, BoundTile::Slice(_))
+            && !matches!(self.p_bottom, BoundTile::Slice(_))
     }
 
     #[inline(always)]
@@ -2445,8 +2493,28 @@ struct LayerEval {
     hydro_valid: bool,
     lnpr: f64,
     alph: f64,
-    /// Arithmetic mid-layer pressure (`NaN` when not tracked).
+    /// Mid-layer pressure used for hydrostatic gap interpolation (`NaN` when not tracked).
     p_mid: f64,
+}
+
+#[inline(always)]
+fn fixed_1d_p_mid(
+    lo: f64,
+    hi: f64,
+    is_top: bool,
+    top_pressure: f64,
+    bounds: TileBounds<'_>,
+) -> f64 {
+    if bounds.is_uniform_1d() {
+        let eff_lo = if is_top && lo <= top_pressure {
+            top_pressure
+        } else {
+            lo
+        };
+        (eff_lo * hi).sqrt()
+    } else {
+        0.5 * (lo + hi)
+    }
 }
 
 #[inline(always)]
@@ -2647,16 +2715,16 @@ impl<'a> ColCoordView<'a> {
                 let bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
                 let bottom_k = if !reversed { nlev - 1 } else { 0 };
                 let is_bottom = k_glob == bottom_k;
+                let is_top = if !reversed {
+                    k_glob == 0
+                } else {
+                    k_glob == nlev - 1
+                };
                 let ps_j = bounds.ps.map(|s| s[lj]);
                 let w = bounds.weight(lj, lo, hi, top, bot, is_full, is_bottom);
                 let (hydro_valid, lp, al) = if !need_hydro {
                     (false, 0.0, 0.0)
                 } else {
-                    let is_top = if !reversed {
-                        k_glob == 0
-                    } else {
-                        k_glob == nlev - 1
-                    };
                     let eff_hi = if is_full && is_bottom {
                         ps_j.map_or(hi, |p_s| fmax_fast(hi, p_s))
                     } else {
@@ -2670,7 +2738,7 @@ impl<'a> ColCoordView<'a> {
                     hydro_valid,
                     lnpr: lp,
                     alph: al,
-                    p_mid: 0.5 * (lo + hi),
+                    p_mid: fixed_1d_p_mid(lo, hi, is_top, top_pressure, bounds),
                 }
             }
             Self::ChunkedHalf {
@@ -2879,15 +2947,21 @@ fn eval_tile_level(
             let col_bot = if !reversed { p_hi[nlev - 1] } else { p_hi[0] };
             let bottom_k = if !reversed { nlev - 1 } else { 0 };
             let is_bottom = k_glob == bottom_k;
+            let is_top = if !reversed {
+                k_glob == 0
+            } else {
+                k_glob == nlev - 1
+            };
             if need_mid {
-                scratch.p_mid[..tile_cols].fill(0.5 * (lo + hi));
+                scratch.p_mid[..tile_cols].fill(fixed_1d_p_mid(
+                    lo,
+                    hi,
+                    is_top,
+                    top_pressure,
+                    bounds,
+                ));
             }
             if need_hydro {
-                let is_top = if !reversed {
-                    k_glob == 0
-                } else {
-                    k_glob == nlev - 1
-                };
                 if let Some(ps_s) = bounds.ps {
                     for (lj, &p_s) in ps_s.iter().enumerate().take(tile_cols) {
                         let eff_hi = if is_full && is_bottom {
@@ -5087,5 +5161,675 @@ mod tests {
             }
             _ => panic!("expected ColumnEnergy"),
         }
+    }
+
+    #[test]
+    fn test_column_energy_1d_pressure_skipna_interior_gap_parity() {
+        let tc = ThermodynamicConstants::default();
+        let mode = StreamingColumnIntegralMode::ColumnEnergy {
+            has_q: true,
+            has_ke: true,
+            skipna: true,
+        };
+        let nlev = 6usize;
+        let ncol = 2usize;
+        let t_base: [f64; 12] = [
+            215.0,
+            232.0,
+            f64::NAN,
+            268.0,
+            284.0,
+            298.0, // col 0: interior T gap
+            218.0,
+            f64::NAN,
+            f64::NAN,
+            265.0,
+            281.0,
+            295.0, // col 1: multi-level interior T gap
+        ];
+        let q_base: [f64; 12] = [
+            0.0002, 0.0010, 0.0025, 0.0050, 0.0090, 0.0130, 0.0003, 0.0012, 0.0030, 0.0055, 0.0085,
+            0.0120,
+        ];
+        let u_base: [f64; 12] = [
+            22.0, 18.0, 14.0, 10.0, 6.0, 3.0, -15.0, -12.0, -9.0, -6.0, -4.0, -2.0,
+        ];
+        let v_base: [f64; 12] = [5.0, 4.0, 3.0, 2.0, 1.0, 0.5, 8.0, 6.0, 5.0, 4.0, 2.0, 1.0];
+        let phis = [1_500.0, 4_200.0];
+        let ps = [98_000.0, 95_000.0];
+        let p_top_per_col = [5_000.0, 10_000.0];
+        let p_bot_per_col = [96_000.0, 94_000.0];
+
+        let p_half_grids: [&[f64]; 2] = [
+            &[
+                1_000.0, 10_000.0, 30_000.0, 55_000.0, 75_000.0, 90_000.0, 100_000.0,
+            ],
+            &[
+                0.0, 5_000.0, 25_000.0, 50_000.0, 75_000.0, 90_000.0, 100_000.0,
+            ],
+        ];
+
+        // 1D half-pressure: uniform (no bounds, scalar bounds), per-column bounds, and per-column ps
+        for &p_half in &p_half_grids {
+            let cases: [(Option<&[f64]>, BoundSpec<'_>, BoundSpec<'_>); 4] = [
+                (None, BoundSpec::None, BoundSpec::None),
+                (
+                    None,
+                    BoundSpec::Scalar(5_000.0),
+                    BoundSpec::Scalar(95_000.0),
+                ),
+                (
+                    None,
+                    BoundSpec::PerColumn(&p_top_per_col),
+                    BoundSpec::PerColumn(&p_bot_per_col),
+                ),
+                (Some(&ps), BoundSpec::None, BoundSpec::None),
+            ];
+            for (ps_opt, pt, pb) in cases {
+                let mono = diagnose_column_energy_strided(
+                    &t_base,
+                    Some(&q_base),
+                    None,
+                    Some(&u_base),
+                    Some(&v_base),
+                    BoundSpec::PerColumn(&phis),
+                    ncol,
+                    nlev,
+                    1,
+                    VerticalCoord::HalfPressures {
+                        p_half,
+                        is_1d: true,
+                        ps: ps_opt,
+                    },
+                    pt,
+                    pb,
+                    true,
+                )
+                .unwrap();
+
+                // 1D contiguous layout (eval_layer_at_col)
+                let mut acc = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+                    mode,
+                    ncol,
+                    p_half,
+                    ps_opt,
+                    Some(&phis),
+                    pt,
+                    pb,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                for (ks, ke) in [(3, 6), (0, 3)] {
+                    let t_c = [&t_base[ks..ke], &t_base[nlev + ks..nlev + ke]].concat();
+                    let q_c = [&q_base[ks..ke], &q_base[nlev + ks..nlev + ke]].concat();
+                    let u_c = [&u_base[ks..ke], &u_base[nlev + ks..nlev + ke]].concat();
+                    let v_c = [&v_base[ks..ke], &v_base[nlev + ks..nlev + ke]].concat();
+                    acc.update_energy_chunk::<f64, f64, f64>(
+                        ks,
+                        ke,
+                        &t_c,
+                        Some(&q_c),
+                        None,
+                        Some(&u_c),
+                        Some(&v_c),
+                        None,
+                        false,
+                        ncol,
+                        1,
+                    )
+                    .unwrap();
+                }
+                let StreamingColumnIntegralOutput::ColumnEnergy(got) = acc.finalize().unwrap()
+                else {
+                    panic!("expected ColumnEnergy");
+                };
+                assert_close_nan(&got.dse, &mono.dse, 1e-12, 1e-10);
+                assert_close_nan(
+                    got.mse.as_ref().unwrap(),
+                    mono.mse.as_ref().unwrap(),
+                    1e-12,
+                    1e-10,
+                );
+                assert_close_nan(
+                    got.ke.as_ref().unwrap(),
+                    mono.ke.as_ref().unwrap(),
+                    1e-12,
+                    1e-10,
+                );
+
+                // Strided layout n_outer=1, n_inner=2 (eval_tile_level)
+                let mut t_str = vec![0.0; ncol * nlev];
+                let mut q_str = vec![0.0; ncol * nlev];
+                let mut u_str = vec![0.0; ncol * nlev];
+                let mut v_str = vec![0.0; ncol * nlev];
+                for j in 0..ncol {
+                    for k in 0..nlev {
+                        t_str[k * ncol + j] = t_base[j * nlev + k];
+                        q_str[k * ncol + j] = q_base[j * nlev + k];
+                        u_str[k * ncol + j] = u_base[j * nlev + k];
+                        v_str[k * ncol + j] = v_base[j * nlev + k];
+                    }
+                }
+                let mut acc_str = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+                    mode,
+                    ncol,
+                    p_half,
+                    ps_opt,
+                    Some(&phis),
+                    pt,
+                    pb,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                for (ks, ke) in [(3, 6), (0, 3)] {
+                    acc_str
+                        .update_energy_chunk::<f64, f64, f64>(
+                            ks,
+                            ke,
+                            &t_str[ks * ncol..ke * ncol],
+                            Some(&q_str[ks * ncol..ke * ncol]),
+                            None,
+                            Some(&u_str[ks * ncol..ke * ncol]),
+                            Some(&v_str[ks * ncol..ke * ncol]),
+                            None,
+                            false,
+                            1,
+                            ncol,
+                        )
+                        .unwrap();
+                }
+                let StreamingColumnIntegralOutput::ColumnEnergy(got_str) =
+                    acc_str.finalize_with_consume(true).unwrap()
+                else {
+                    panic!("expected ColumnEnergy");
+                };
+                assert_close_nan(&got_str.dse, &mono.dse, 1e-12, 1e-10);
+                assert_close_nan(
+                    got_str.mse.as_ref().unwrap(),
+                    mono.mse.as_ref().unwrap(),
+                    1e-12,
+                    1e-10,
+                );
+                assert_close_nan(
+                    got_str.ke.as_ref().unwrap(),
+                    mono.ke.as_ref().unwrap(),
+                    1e-12,
+                    1e-10,
+                );
+            }
+        }
+
+        // 1D full-pressure with interior gap (including clamped top edge <= top_pressure)
+        let p_full = [2_000.0, 15_000.0, 35_000.0, 60_000.0, 82_000.0, 96_000.0];
+        let mono_full = diagnose_column_energy_strided(
+            &t_base,
+            Some(&q_base),
+            None,
+            Some(&u_base),
+            Some(&v_base),
+            BoundSpec::PerColumn(&phis),
+            ncol,
+            nlev,
+            1,
+            VerticalCoord::FullPressures {
+                p_full: &p_full,
+                is_1d: true,
+                ps: None,
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            true,
+        )
+        .unwrap();
+        let mut acc_full = StreamingColumnIntegralAccumulator::new_full_pressure_1d(
+            mode,
+            ncol,
+            &p_full,
+            None,
+            Some(&phis),
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        for (ks, ke) in [(3, 6), (0, 3)] {
+            let t_c = [&t_base[ks..ke], &t_base[nlev + ks..nlev + ke]].concat();
+            let q_c = [&q_base[ks..ke], &q_base[nlev + ks..nlev + ke]].concat();
+            let u_c = [&u_base[ks..ke], &u_base[nlev + ks..nlev + ke]].concat();
+            let v_c = [&v_base[ks..ke], &v_base[nlev + ks..nlev + ke]].concat();
+            acc_full
+                .update_energy_chunk::<f64, f64, f64>(
+                    ks,
+                    ke,
+                    &t_c,
+                    Some(&q_c),
+                    None,
+                    Some(&u_c),
+                    Some(&v_c),
+                    None,
+                    false,
+                    ncol,
+                    1,
+                )
+                .unwrap();
+        }
+        let StreamingColumnIntegralOutput::ColumnEnergy(got_full) = acc_full.finalize().unwrap()
+        else {
+            panic!("expected ColumnEnergy");
+        };
+        assert_close_nan(&got_full.dse, &mono_full.dse, 1e-12, 1e-10);
+        assert_close_nan(
+            got_full.mse.as_ref().unwrap(),
+            mono_full.mse.as_ref().unwrap(),
+            1e-12,
+            1e-10,
+        );
+        assert_close_nan(
+            got_full.ke.as_ref().unwrap(),
+            mono_full.ke.as_ref().unwrap(),
+            1e-12,
+            1e-10,
+        );
+    }
+
+    #[test]
+    fn test_column_energy_nonfinite_phis_poisons_all_outputs_parity() {
+        let tc = ThermodynamicConstants::default();
+        let ak = [0.0, 5_000.0, 20_000.0, 40_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.2, 0.5, 1.0];
+        let p_half = [1_000.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0];
+        let nlev = 4usize;
+        let ncol = 3usize;
+        let ps = [101_000.0, 99_500.0, 100_200.0];
+        let phis = [f64::NAN, 2_500.0, f64::INFINITY];
+        let t = [
+            220.0, 250.0, 275.0, 292.0, // col 0: phis = NaN
+            222.0, 252.0, 277.0, 294.0, // col 1: phis finite
+            218.0, 248.0, 272.0, 290.0, // col 2: phis = +inf
+        ];
+        let q = [
+            0.0005, 0.003, 0.007, 0.011, 0.0006, 0.0035, 0.0075, 0.012, 0.0004, 0.0025, 0.006,
+            0.010,
+        ];
+        let u = [
+            15.0, 12.0, 8.0, 4.0, -10.0, -8.0, -5.0, -2.0, 9.0, 7.0, 5.0, 3.0,
+        ];
+        let v = [
+            3.0, 2.0, 1.0, 0.5, 4.0, 3.0, 2.0, 1.0, -2.0, -1.5, -1.0, -0.5,
+        ];
+
+        for skipna in [false, true] {
+            let mode = StreamingColumnIntegralMode::ColumnEnergy {
+                has_q: true,
+                has_ke: true,
+                skipna,
+            };
+
+            // Hybrid hydrostatic path
+            let mono_hyb = diagnose_column_energy_strided(
+                &t,
+                Some(&q),
+                None,
+                Some(&u),
+                Some(&v),
+                BoundSpec::PerColumn(&phis),
+                ncol,
+                nlev,
+                1,
+                VerticalCoord::<f64>::Hybrid {
+                    ak: &ak,
+                    bk: &bk,
+                    ps: &ps,
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+
+            let mut acc_hyb = StreamingColumnIntegralAccumulator::new_hybrid(
+                mode,
+                &ak,
+                &bk,
+                &ps,
+                Some(&phis),
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            for (ks, ke) in [(2, 4), (0, 2)] {
+                let t_c: Vec<f64> = (0..ncol)
+                    .flat_map(|j| t[j * nlev + ks..j * nlev + ke].iter().copied())
+                    .collect();
+                let q_c: Vec<f64> = (0..ncol)
+                    .flat_map(|j| q[j * nlev + ks..j * nlev + ke].iter().copied())
+                    .collect();
+                let u_c: Vec<f64> = (0..ncol)
+                    .flat_map(|j| u[j * nlev + ks..j * nlev + ke].iter().copied())
+                    .collect();
+                let v_c: Vec<f64> = (0..ncol)
+                    .flat_map(|j| v[j * nlev + ks..j * nlev + ke].iter().copied())
+                    .collect();
+                acc_hyb
+                    .update_energy_chunk::<f64, f64, f64>(
+                        ks,
+                        ke,
+                        &t_c,
+                        Some(&q_c),
+                        None,
+                        Some(&u_c),
+                        Some(&v_c),
+                        None,
+                        false,
+                        ncol,
+                        1,
+                    )
+                    .unwrap();
+            }
+
+            let StreamingColumnIntegralOutput::ColumnEnergy(got_hyb) = acc_hyb.finalize().unwrap()
+            else {
+                panic!("expected ColumnEnergy");
+            };
+            assert!(got_hyb.dse[0].is_nan() && got_hyb.dse[2].is_nan());
+            assert!(got_hyb.mse.as_ref().unwrap()[0].is_nan());
+            assert!(got_hyb.mse.as_ref().unwrap()[2].is_nan());
+            assert!(got_hyb.ke.as_ref().unwrap()[0].is_nan());
+            assert!(got_hyb.ke.as_ref().unwrap()[2].is_nan());
+            assert!(got_hyb.ke.as_ref().unwrap()[1].is_finite());
+            assert_close_nan(&got_hyb.dse, &mono_hyb.dse, 1e-12, 1e-10);
+            assert_close_nan(
+                got_hyb.mse.as_ref().unwrap(),
+                mono_hyb.mse.as_ref().unwrap(),
+                1e-12,
+                1e-10,
+            );
+            assert_close_nan(
+                got_hyb.ke.as_ref().unwrap(),
+                mono_hyb.ke.as_ref().unwrap(),
+                1e-12,
+                1e-10,
+            );
+
+            let StreamingColumnIntegralOutput::ColumnEnergy(got_hyb_c) =
+                acc_hyb.finalize_with_consume(true).unwrap()
+            else {
+                panic!("expected ColumnEnergy");
+            };
+            assert_close_nan(&got_hyb_c.dse, &mono_hyb.dse, 1e-12, 1e-10);
+            assert_close_nan(
+                got_hyb_c.mse.as_ref().unwrap(),
+                mono_hyb.mse.as_ref().unwrap(),
+                1e-12,
+                1e-10,
+            );
+            assert_close_nan(
+                got_hyb_c.ke.as_ref().unwrap(),
+                mono_hyb.ke.as_ref().unwrap(),
+                1e-12,
+                1e-10,
+            );
+
+            // 1D half-pressure hydrostatic path
+            let mono_p1d = diagnose_column_energy_strided(
+                &t,
+                Some(&q),
+                None,
+                Some(&u),
+                Some(&v),
+                BoundSpec::PerColumn(&phis),
+                ncol,
+                nlev,
+                1,
+                VerticalCoord::HalfPressures {
+                    p_half: &p_half,
+                    is_1d: true,
+                    ps: None,
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+
+            let mut acc_p1d = StreamingColumnIntegralAccumulator::new_half_pressure_1d(
+                mode,
+                ncol,
+                &p_half,
+                None,
+                Some(&phis),
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            acc_p1d
+                .update_energy_chunk::<f64, f64, f64>(
+                    0,
+                    nlev,
+                    &t,
+                    Some(&q),
+                    None,
+                    Some(&u),
+                    Some(&v),
+                    None,
+                    false,
+                    ncol,
+                    1,
+                )
+                .unwrap();
+            let StreamingColumnIntegralOutput::ColumnEnergy(got_p1d) =
+                acc_p1d.finalize_with_consume(true).unwrap()
+            else {
+                panic!("expected ColumnEnergy");
+            };
+            assert!(got_p1d.ke.as_ref().unwrap()[0].is_nan());
+            assert!(got_p1d.ke.as_ref().unwrap()[2].is_nan());
+            assert!(got_p1d.ke.as_ref().unwrap()[1].is_finite());
+            assert_close_nan(&got_p1d.dse, &mono_p1d.dse, 1e-12, 1e-10);
+            assert_close_nan(
+                got_p1d.mse.as_ref().unwrap(),
+                mono_p1d.mse.as_ref().unwrap(),
+                1e-12,
+                1e-10,
+            );
+            assert_close_nan(
+                got_p1d.ke.as_ref().unwrap(),
+                mono_p1d.ke.as_ref().unwrap(),
+                1e-12,
+                1e-10,
+            );
+        }
+    }
+
+    #[test]
+    fn test_column_energy_finite_phis_mid_column_t_nan_keeps_ke_finite_parity() {
+        let tc = ThermodynamicConstants::default();
+        let ak = [0.0, 5_000.0, 20_000.0, 40_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.2, 0.5, 1.0];
+        let ps = [100_500.0];
+        let phis = [1_200.0];
+        let t = [220.0, f64::NAN, 275.0, 292.0];
+        let q = [0.0005, 0.003, 0.007, 0.011];
+        let u = [16.0, 12.0, 8.0, 4.0];
+        let v = [4.0, 3.0, 2.0, 1.0];
+
+        for skipna in [false, true] {
+            let mode = StreamingColumnIntegralMode::ColumnEnergy {
+                has_q: true,
+                has_ke: true,
+                skipna,
+            };
+            let mono = diagnose_column_energy_strided(
+                &t,
+                Some(&q),
+                None,
+                Some(&u),
+                Some(&v),
+                BoundSpec::PerColumn(&phis),
+                1,
+                4,
+                1,
+                VerticalCoord::<f64>::Hybrid {
+                    ak: &ak,
+                    bk: &bk,
+                    ps: &ps,
+                },
+                BoundSpec::None,
+                BoundSpec::None,
+                skipna,
+            )
+            .unwrap();
+
+            let mut acc = StreamingColumnIntegralAccumulator::new_hybrid(
+                mode,
+                &ak,
+                &bk,
+                &ps,
+                Some(&phis),
+                BoundSpec::None,
+                BoundSpec::None,
+                tc,
+                8,
+            )
+            .unwrap();
+            acc.update_energy_chunk::<f64, f64, f64>(
+                2,
+                4,
+                &t[2..4],
+                Some(&q[2..4]),
+                None,
+                Some(&u[2..4]),
+                Some(&v[2..4]),
+                None,
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+            acc.update_energy_chunk::<f64, f64, f64>(
+                0,
+                2,
+                &t[0..2],
+                Some(&q[0..2]),
+                None,
+                Some(&u[0..2]),
+                Some(&v[0..2]),
+                None,
+                false,
+                1,
+                1,
+            )
+            .unwrap();
+            let StreamingColumnIntegralOutput::ColumnEnergy(got) = acc.finalize().unwrap() else {
+                panic!("expected ColumnEnergy");
+            };
+            assert!(got.ke.as_ref().unwrap()[0].is_finite());
+            assert_close_nan(&got.dse, &mono.dse, 1e-12, 1e-10);
+            assert_close_nan(
+                got.mse.as_ref().unwrap(),
+                mono.mse.as_ref().unwrap(),
+                1e-12,
+                1e-10,
+            );
+            assert_close_nan(
+                got.ke.as_ref().unwrap(),
+                mono.ke.as_ref().unwrap(),
+                1e-12,
+                1e-10,
+            );
+        }
+    }
+
+    #[test]
+    fn test_column_energy_explicit_phi_ignores_nonfinite_phis_parity() {
+        let tc = ThermodynamicConstants::default();
+        let ak = [0.0, 5_000.0, 20_000.0, 40_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.2, 0.5, 1.0];
+        let ps = [100_000.0];
+        let phis = [f64::NAN];
+        let t = [220.0, 250.0, 275.0, 292.0];
+        let q = [0.0005, 0.003, 0.007, 0.011];
+        let phi = [140_000.0, 85_000.0, 42_000.0, 8_000.0];
+        let u = [16.0, 12.0, 8.0, 4.0];
+        let v = [4.0, 3.0, 2.0, 1.0];
+
+        let mode = StreamingColumnIntegralMode::ColumnEnergy {
+            has_q: true,
+            has_ke: true,
+            skipna: false,
+        };
+        let mono = diagnose_column_energy_strided(
+            &t,
+            Some(&q),
+            Some(&phi),
+            Some(&u),
+            Some(&v),
+            BoundSpec::PerColumn(&phis),
+            1,
+            4,
+            1,
+            VerticalCoord::<f64>::Hybrid {
+                ak: &ak,
+                bk: &bk,
+                ps: &ps,
+            },
+            BoundSpec::None,
+            BoundSpec::None,
+            false,
+        )
+        .unwrap();
+
+        let mut acc = StreamingColumnIntegralAccumulator::new_hybrid(
+            mode,
+            &ak,
+            &bk,
+            &ps,
+            Some(&phis),
+            BoundSpec::None,
+            BoundSpec::None,
+            tc,
+            8,
+        )
+        .unwrap();
+        acc.update_energy_chunk::<f64, f64, f64>(
+            0,
+            4,
+            &t,
+            Some(&q),
+            Some(&phi),
+            Some(&u),
+            Some(&v),
+            None,
+            false,
+            1,
+            1,
+        )
+        .unwrap();
+        let StreamingColumnIntegralOutput::ColumnEnergy(got) = acc.finalize().unwrap() else {
+            panic!("expected ColumnEnergy");
+        };
+        assert!(got.dse[0].is_finite());
+        assert!(got.mse.as_ref().unwrap()[0].is_finite());
+        assert!(got.ke.as_ref().unwrap()[0].is_finite());
+        assert_close_nan(&got.dse, &mono.dse, 1e-12, 1e-10);
+        assert_close_nan(
+            got.mse.as_ref().unwrap(),
+            mono.mse.as_ref().unwrap(),
+            1e-12,
+            1e-10,
+        );
+        assert_close_nan(
+            got.ke.as_ref().unwrap(),
+            mono.ke.as_ref().unwrap(),
+            1e-12,
+            1e-10,
+        );
     }
 }
