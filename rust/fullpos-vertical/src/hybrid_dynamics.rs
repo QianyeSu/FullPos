@@ -2523,11 +2523,7 @@ impl StreamingColumnTracerAccumulator {
                     let mut p_prev = ak[k_start] + bk[k_start] * p_s;
                     for lk in 0..chunk_nlev {
                         let kg = k_start + lk;
-                        let p_next = if kg + 1 == self.nlev {
-                            p_s
-                        } else {
-                            ak[kg + 1] + bk[kg + 1] * p_s
-                        };
+                        let p_next = ak[kg + 1] + bk[kg + 1] * p_s;
                         let d = p_next - p_prev;
                         if !d.is_finite() || d < 0.0 {
                             return Err(FullposError::NumericalError(format!(
@@ -2553,7 +2549,6 @@ impl StreamingColumnTracerAccumulator {
             Vec::new()
         };
         let zrgi = 1.0 / self.constants.g;
-        let nlev = self.nlev;
         let coord = &self.coord;
         let acc_tiles = make_out_tiles([&mut self.acc], [1], self.ncol);
         let out_tiles = make_out_tiles([&mut out], [out_nlev], self.ncol);
@@ -2597,11 +2592,7 @@ impl StreamingColumnTracerAccumulator {
                         let mut p_prev = ak[k_start] + bk[k_start] * p_s;
                         for lk in 0..chunk_nlev {
                             let kg = k_start + lk;
-                            let p_next = if kg + 1 == nlev {
-                                p_s
-                            } else {
-                                ak[kg + 1] + bk[kg + 1] * p_s
-                            };
+                            let p_next = ak[kg + 1] + bk[kg + 1] * p_s;
                             step(lk, p_next - p_prev)?;
                             p_prev = p_next;
                         }
