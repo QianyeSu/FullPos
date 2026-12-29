@@ -58,8 +58,40 @@ _DEFAULT_FPW_STREAM_CHUNK_BYTES = 4 * 1024 * 1024
 _MIN_FPW_STREAM_CHUNK_BYTES = 4096
 DEFAULT_MAX_METADATA_BYTES = 16 * 1024 * 1024
 DEFAULT_MAX_GRID_METADATA_BYTES = 128 * 1024 * 1024
+_DEFAULT_METADATA_BYTES_PER_POINT = 32
+_DEFAULT_GRID_METADATA_BYTES_PER_POINT = 64
+_MAX_SCALED_METADATA_BYTES = 1024 * 1024 * 1024
+_MAX_SCALED_GRID_METADATA_BYTES = 2048 * 1024 * 1024
+_JSON_METADATA_OVERHEAD_BYTES = 2 * 1024 * 1024
 _ZLIB_DECOMPRESS_CHUNK_BYTES = 256 * 1024
 _ALLOWED_NDARRAY_DTYPE_KINDS = frozenset({"b", "i", "u", "f", "c"})
+
+
+def _default_metadata_budget_bytes(n_src: int, n_tgt: int) -> int:
+    """Compute default metadata decompression budget scaled to validated header grid sizes."""
+    total_points = max(0, int(n_src)) + max(0, int(n_tgt))
+    scaled = total_points * _DEFAULT_METADATA_BYTES_PER_POINT
+    return min(_MAX_SCALED_METADATA_BYTES, max(DEFAULT_MAX_METADATA_BYTES, scaled))
+
+
+def _default_grid_metadata_budget_bytes(n_src: int, n_tgt: int) -> int:
+    """Compute default grid coordinate decompression budget scaled to validated header grid sizes."""
+    total_points = max(0, int(n_src)) + max(0, int(n_tgt))
+    scaled = total_points * _DEFAULT_GRID_METADATA_BYTES_PER_POINT
+    return min(_MAX_SCALED_GRID_METADATA_BYTES, max(DEFAULT_MAX_GRID_METADATA_BYTES, scaled))
+
+
+def _max_base64_zlib_length(expected_bytes: int) -> int:
+    """Upper bound on base64-encoded zlib payload length for ``expected_bytes`` uncompressed bytes."""
+    max_compressed = expected_bytes + (expected_bytes // 16384 + 1) * 16 + 64
+    return 4 * ((max_compressed + 2) // 3)
+
+
+def _max_raw_json_metadata_bytes(grid_budget_bytes: int, meta_budget_bytes: int) -> int:
+    """Upper bound on raw UTF-8 JSON metadata section length consistent with decompression budgets."""
+    total_decomp = max(0, grid_budget_bytes) + max(0, meta_budget_bytes)
+    # Worst-case base64 overhead (4/3) plus fixed allowance for JSON structure and 1D coordinate lists.
+    return _JSON_METADATA_OVERHEAD_BYTES + total_decomp + (total_decomp // 3) + 4096
 
 
 def _validate_non_negative_int(value: Any, *, name: str) -> int:
@@ -87,7 +119,8 @@ class _DecompressionBudget:
         if nbytes < 0 or nbytes > self.remaining:
             raise ValueError(
                 f"decompressed .fpw metadata size {self.used_bytes + nbytes} bytes "
-                f"exceeds cumulative budget of {self.max_bytes} bytes"
+                f"exceeds cumulative budget of {self.max_bytes} bytes; pass "
+                f"max_metadata_bytes=... to raise the limit for trusted files"
             )
         self.used_bytes += nbytes
 
@@ -234,13 +267,22 @@ def _decode_ndarray(
     if expected_bytes > per_array_limit:
         raise ValueError(
             f".fpw metadata ndarray expected size {expected_bytes} bytes "
-            f"exceeds limit of {per_array_limit} bytes"
+            f"exceeds limit of {per_array_limit} bytes; pass max_metadata_bytes=... "
+            f"to raise the limit for trusted files"
         )
     if budget is not None and expected_bytes > budget.remaining:
         raise ValueError(
             f".fpw metadata ndarray expected size {expected_bytes} bytes "
             f"exceeds remaining decompression budget of {budget.remaining} bytes "
-            f"(limit {budget.max_bytes} bytes)"
+            f"(limit {budget.max_bytes} bytes); pass max_metadata_bytes=... "
+            f"to raise the limit for trusted files"
+        )
+
+    max_b64_len = _max_base64_zlib_length(expected_bytes)
+    if len(b64_payload) > max_b64_len:
+        raise ValueError(
+            f".fpw metadata ndarray base64 payload length {len(b64_payload)} exceeds "
+            f"maximum allowed {max_b64_len} bytes for declared size {expected_bytes} bytes"
         )
 
     try:
@@ -251,27 +293,27 @@ def _decode_ndarray(
     # Use max_out = expected_bytes + 1 so max_length is never 0 (which means
     # unbounded in Python's zlib) and a valid stream of exact length cleanly
     # consumes its trailer and sets eof=True, while any oversized stream stops
-    # after at most expected_bytes + 1 bytes.
+    # after at most expected_bytes + 1 bytes. Drain any remaining buffered
+    # output solely via bounded decompress(b"", chunk_limit) calls rather than
+    # flush(), whose length parameter is only an initial allocation hint.
     max_out = expected_bytes + 1
     decompressor = zlib.decompressobj()
     buf = bytearray()
     pending = compressed
     try:
-        while True:
-            remaining_out = max_out - len(buf)
-            if remaining_out <= 0:
-                break
-            chunk_limit = min(_ZLIB_DECOMPRESS_CHUNK_BYTES, remaining_out)
+        while len(buf) < max_out and not decompressor.eof:
+            chunk_limit = min(_ZLIB_DECOMPRESS_CHUNK_BYTES, max_out - len(buf))
             chunk = decompressor.decompress(pending, chunk_limit)
             if chunk:
                 buf.extend(chunk)
-            if decompressor.eof or not decompressor.unconsumed_tail:
+            if decompressor.eof:
                 break
-            pending = decompressor.unconsumed_tail
-        if not decompressor.eof and len(buf) < max_out:
-            tail = decompressor.flush(max_out - len(buf))
-            if tail:
-                buf.extend(tail)
+            if decompressor.unconsumed_tail:
+                pending = decompressor.unconsumed_tail
+            elif pending:
+                pending = b""
+            elif not chunk:
+                break
     except zlib.error as exc:
         raise ValueError(f"corrupt zlib-compressed ndarray in .fpw metadata: {exc}") from exc
 
@@ -889,6 +931,7 @@ def read_fpw(
     chunk_bytes: int | None = None,
     budget: Any = None,
     max_metadata_bytes: int | None = None,
+    max_grid_metadata_bytes: int | None = None,
 ) -> LoadedFpwWeights:
     """Load and validate a ``.fpw`` weight file, returning read-only ``mmap`` views when enabled.
 
@@ -896,20 +939,25 @@ def read_fpw(
     SHA-256, and source/target geometry hashes. Set ``verify_checksum=False`` to skip
     the full-array payload SHA-256 pass on trusted local files for faster cold opens.
 
-    ``max_metadata_bytes`` overrides the cumulative byte cap for zlib-compressed
-    metadata arrays decoded from JSON (default: 16 MiB for ``method_kwargs`` +
-    ``weight_metadata`` and 128 MiB for ``UnstructuredGrid`` / ``CurvilinearGrid``
-    coordinate arrays).
+    By default, independent decompression budgets are scaled from validated header
+    ``n_src + n_tgt`` with floors of 16 MiB for ``method_kwargs`` + ``weight_metadata``
+    and 128 MiB for ``UnstructuredGrid`` / ``CurvilinearGrid`` coordinate arrays.
+    Pass ``max_metadata_bytes`` to override the metadata budget (without shrinking the
+    grid budget below its default) and/or ``max_grid_metadata_bytes`` to override the
+    grid coordinate budget independently.
     """
     if sys.byteorder != "little":
         raise NotImplementedError(".fpw weight loading requires a little-endian host")
-    if max_metadata_bytes is not None:
-        shared_decomp_budget = _DecompressionBudget(max_metadata_bytes)
-        grid_decomp_budget = shared_decomp_budget
-        meta_decomp_budget = shared_decomp_budget
-    else:
-        grid_decomp_budget = _DecompressionBudget(DEFAULT_MAX_GRID_METADATA_BYTES)
-        meta_decomp_budget = _DecompressionBudget(DEFAULT_MAX_METADATA_BYTES)
+    validated_max_meta = (
+        _validate_non_negative_int(max_metadata_bytes, name="max_metadata_bytes")
+        if max_metadata_bytes is not None
+        else None
+    )
+    validated_max_grid = (
+        _validate_non_negative_int(max_grid_metadata_bytes, name="max_grid_metadata_bytes")
+        if max_grid_metadata_bytes is not None
+        else None
+    )
 
     src_path = Path(path)
     if not src_path.is_file():
@@ -981,6 +1029,27 @@ def read_fpw(
             or weights_offset + weights_bytes > total_file_size
         ):
             raise ValueError(f"invalid or overlapping section bounds in .fpw file {src_path}")
+
+        default_grid_limit = _default_grid_metadata_budget_bytes(n_src, n_tgt)
+        default_meta_limit = _default_metadata_budget_bytes(n_src, n_tgt)
+        meta_limit = default_meta_limit if validated_max_meta is None else validated_max_meta
+        if validated_max_grid is not None:
+            grid_limit = validated_max_grid
+        elif validated_max_meta is not None:
+            grid_limit = max(default_grid_limit, validated_max_meta)
+        else:
+            grid_limit = default_grid_limit
+
+        grid_decomp_budget = _DecompressionBudget(grid_limit)
+        meta_decomp_budget = _DecompressionBudget(meta_limit)
+
+        max_raw_meta_bytes = _max_raw_json_metadata_bytes(grid_limit, meta_limit)
+        if meta_len > max_raw_meta_bytes:
+            raise ValueError(
+                f".fpw raw JSON metadata size {meta_len} bytes exceeds limit of "
+                f"{max_raw_meta_bytes} bytes in {src_path}; pass max_metadata_bytes=... "
+                f"to raise the limit for trusted files"
+            )
 
         f.seek(meta_offset)
         meta_bytes = f.read(meta_len)

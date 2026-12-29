@@ -357,6 +357,7 @@ class Regridder:
             )
         self._fpw: LoadedFpwWeights | None = None
         self._fpw_max_metadata_bytes: int | None = None
+        self._fpw_max_grid_metadata_bytes: int | None = None
         self._weight_metadata: dict[str, Any] = {}
         self._vec_coord_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
         self._vec_rot_cache: dict[
@@ -485,20 +486,23 @@ class Regridder:
         nonlinear: str | None = None,
         chunk_size: ChunkSizeSpec | object = _USE_INSTANCE_CHUNK_SIZE,
         max_metadata_bytes: int | None = None,
+        max_grid_metadata_bytes: int | None = None,
     ) -> Regridder:
         """Load a precomputed CSR or 12-point monotonic stencil :class:`Regridder` from ``.fpw``.
 
         By default opens ``path`` via zero-copy read-only ``mmap`` and verifies SHA-256
         header, metadata, geometry, and payload checksums. Pickled ``mmap``-backed
         instances serialize only ``_fpw_path`` and re-open with ``verify_checksum=False``
-        in workers. Pass ``max_metadata_bytes`` to override the cumulative zlib
-        decompression cap for embedded grid coordinates and metadata arrays.
+        in workers. Pass ``max_metadata_bytes`` and/or ``max_grid_metadata_bytes`` to
+        override the independent zlib decompression caps for metadata and embedded grid
+        coordinate arrays.
         """
         loaded = read_fpw(
             path,
             mmap_mode=mmap,
             verify_checksum=verify_checksum,
             max_metadata_bytes=max_metadata_bytes,
+            max_grid_metadata_bytes=max_grid_metadata_bytes,
         )
         obj = cls.__new__(cls)
         obj.source_grid = loaded.source_grid
@@ -513,6 +517,7 @@ class Regridder:
         obj.method_kwargs = dict(loaded.method_kwargs)
         obj._fpw = loaded
         obj._fpw_max_metadata_bytes = max_metadata_bytes
+        obj._fpw_max_grid_metadata_bytes = max_grid_metadata_bytes
         obj._weight_metadata = dict(loaded.weight_metadata)
         obj._vec_coord_cache = None
         obj._vec_rot_cache = {}
@@ -616,6 +621,9 @@ class Regridder:
             max_meta = getattr(self, "_fpw_max_metadata_bytes", None)
             if max_meta is not None:
                 state_out["_fpw_max_metadata_bytes"] = max_meta
+            max_grid_meta = getattr(self, "_fpw_max_grid_metadata_bytes", None)
+            if max_grid_meta is not None:
+                state_out["_fpw_max_grid_metadata_bytes"] = max_grid_meta
             return state_out
         state = self.__dict__.copy()
         state.pop("_vec_coord_cache", None)
@@ -632,6 +640,7 @@ class Regridder:
                 nonlinear=state.get("nonlinear"),
                 chunk_size=state.get("chunk_size", DEFAULT_CHUNK_SIZE),
                 max_metadata_bytes=state.get("_fpw_max_metadata_bytes"),
+                max_grid_metadata_bytes=state.get("_fpw_max_grid_metadata_bytes"),
             )
             self.__dict__.update(reopened.__dict__)
             # Prevent the temporary `reopened` wrapper from closing our newly acquired mmap on GC.
@@ -3690,6 +3699,7 @@ def load_weights(
     nonlinear: str | None = None,
     chunk_size: int | None | object = _USE_INSTANCE_CHUNK_SIZE,
     max_metadata_bytes: int | None = None,
+    max_grid_metadata_bytes: int | None = None,
 ) -> Regridder:
     """Load a :class:`Regridder` from a binary ``.fpw`` file (read-only ``mmap`` by default); see :meth:`Regridder.from_weights`."""
     return Regridder.from_weights(
@@ -3700,6 +3710,7 @@ def load_weights(
         nonlinear=nonlinear,
         chunk_size=chunk_size,
         max_metadata_bytes=max_metadata_bytes,
+        max_grid_metadata_bytes=max_grid_metadata_bytes,
     )
 
 
