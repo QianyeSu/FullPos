@@ -162,10 +162,10 @@ def _prepare_lazy_mask_arg(
     perm: tuple[int, ...],
     is_identity_perm: bool,
     grid: Any = None,
-) -> tuple[np.ndarray | None, Any]:
-    """Split ``raw_mask`` into ``(static_spatial_mask, dask_per_field_mask)``."""
+) -> tuple[np.ndarray | None, Any, bool]:
+    """Split ``raw_mask`` into ``(static_spatial_mask, dask_mask, mask_is_static_dask)``."""
     if raw_mask is None:
-        return None, None
+        return None, None, False
     n_src = int(math.prod(expected_shape))
     is_da_mask = is_dataarray(raw_mask)
     if is_da_mask:
@@ -180,25 +180,37 @@ def _prepare_lazy_mask_arg(
     m_obj: Any = raw_mask if is_dask_m else np.asarray(raw_mask)
     m_shape = tuple(int(s) for s in m_obj.shape)
 
+    def _pack_static_lazy_mask(m_arr: Any) -> Any:
+        m_spatial = m_arr if tuple(int(s) for s in m_arr.shape) == expected_shape else m_arr.reshape(expected_shape)
+        m_bool = coerce_lazy_bool_mask(m_spatial, name="src_mask").rechunk(
+            {i: -1 for i in range(len(expected_shape))}
+        )
+        if leading_shape:
+            return m_bool[(None,) * len(leading_shape) + (slice(None),) * len(expected_shape)]
+        return m_bool
+
     if not leading_shape:
         if not is_da_mask and m_shape == input_shape:
             m_static = m_obj if is_identity_perm else m_obj.transpose(perm)
-            m_np = coerce_bool_mask(
-                m_static.compute() if _is_dask_array(m_static) else m_static,
-                name="src_mask",
-            )
-            return m_np, None
+            if _is_dask_array(m_static):
+                return None, _pack_static_lazy_mask(m_static), True
+            m_np = coerce_bool_mask(m_static, name="src_mask")
+            return m_np, None, False
         if m_shape == expected_shape or m_shape == (n_src,):
-            m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
-            return m_np, None
+            if is_dask_m:
+                return None, _pack_static_lazy_mask(m_obj), True
+            m_np = coerce_bool_mask(m_obj, name="src_mask")
+            return m_np, None, False
         raise FullposDimensionError(
             f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}",
             hint=f"Reshape src_mask to {expected_shape} or ({n_src},).",
         )
 
     if m_shape == expected_shape or m_shape == (n_src,):
-        m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
-        return m_np, None
+        if is_dask_m:
+            return None, _pack_static_lazy_mask(m_obj), True
+        m_np = coerce_bool_mask(m_obj, name="src_mask")
+        return m_np, None, False
 
     nfields = int(math.prod(leading_shape))
     full_expected = leading_shape + expected_shape
@@ -228,7 +240,7 @@ def _prepare_lazy_mask_arg(
             coerce_bool_mask(m_moved, name="src_mask"),
             chunks=target_chunks,
         )
-    return None, m_da
+    return None, m_da, False
 
 
 def _lazy_regrid_block(
@@ -238,6 +250,7 @@ def _lazy_regrid_block(
     regridder: Regridder,
     chunk_size: ChunkSizeSpec,
     num_threads: int | None = None,
+    static_dask_mask: bool = False,
 ) -> np.ndarray:
     """Execute one concrete chunk inside ``dask.array.map_blocks``."""
     if block.size == 0:
@@ -245,6 +258,8 @@ def _lazy_regrid_block(
         leading_shape = block.shape[: block.ndim - horiz_ndim]
         work_dtype = np.float32 if block.dtype == np.float32 else np.float64
         return np.empty(leading_shape + regridder.target_shape, dtype=work_dtype)
+    if block_mask is not None and static_dask_mask:
+        block_mask = np.asarray(block_mask, dtype=bool).reshape(regridder.source_shape)
     eff_regridder = regridder if block_mask is None else regridder._clone_with_src_mask(block_mask)
     return eff_regridder.regrid_values(
         block,
@@ -264,6 +279,7 @@ def _lazy_regrid_vector_block(
     src_mask: np.ndarray | None,
     chunk_size: ChunkSizeSpec,
     num_threads: int | None = None,
+    static_dask_mask: bool = False,
 ) -> np.ndarray:
     """Execute one stacked ``(2, ..., *source_shape)`` vector chunk inside ``map_blocks``."""
     if block.size == 0:
@@ -271,6 +287,8 @@ def _lazy_regrid_vector_block(
         leading_shape = block.shape[1 : block.ndim - horiz_ndim]
         work_dtype = np.float32 if block.dtype == np.float32 else np.float64
         return np.empty((2, *leading_shape, *regridder.target_shape), dtype=work_dtype)
+    if block_mask is not None and static_dask_mask:
+        block_mask = np.asarray(block_mask, dtype=bool).reshape(regridder.source_shape)
     eff_mask = block_mask if block_mask is not None else src_mask
     with scoped_threads(num_threads):
         u_out, v_out = regridder._apply_vector_eager(
@@ -1465,7 +1483,7 @@ class Regridder:
         new_axis = list(range(horiz_start, horiz_start + target_ndim))
 
         raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
-        static_mask, mask_da = _prepare_lazy_mask_arg(
+        static_mask, mask_da, mask_is_static_dask = _prepare_lazy_mask_arg(
             raw_mask,
             input_shape=tuple(int(s) for s in values.shape),
             expected_shape=expected_shape,
@@ -1483,6 +1501,7 @@ class Regridder:
             regridder=eff_regridder,
             chunk_size=chunk_size,
             num_threads=num_threads,
+            static_dask_mask=mask_is_static_dask,
             dtype=work_dtype,
             chunks=out_chunks,
             drop_axis=drop_axis,
@@ -1704,7 +1723,7 @@ class Regridder:
             raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
             if raw_mask is not None:
                 norm_mask, _ = self._normalize_da_mask_for_chunking(
-                    raw_mask, obj, hdims, leading_dims
+                    raw_mask, obj, hdims, leading_dims, keep_lazy=is_dask
                 )
                 if norm_mask is not raw_mask:
                     eff_rg = self._clone_with_src_mask(norm_mask)
@@ -2411,7 +2430,7 @@ class Regridder:
             if src_mask is not None
             else self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
         )
-        static_mask, mask_da = _prepare_lazy_mask_arg(
+        static_mask, mask_da, mask_is_static_dask = _prepare_lazy_mask_arg(
             eff_mask,
             input_shape=tuple(int(s) for s in u.shape),
             expected_shape=expected_shape,
@@ -2431,6 +2450,7 @@ class Regridder:
             src_mask=static_mask,
             chunk_size=chunk_size,
             num_threads=num_threads,
+            static_dask_mask=mask_is_static_dask,
             dtype=work_dtype,
             chunks=out_chunks,
             drop_axis=drop_axis,
@@ -2750,6 +2770,8 @@ class Regridder:
         da: xr.DataArray,
         hdims: tuple[str, ...],
         leading_dims: list[str],
+        *,
+        keep_lazy: bool = False,
     ) -> tuple[Any, bool]:
         if src_mask is None:
             return None, False
@@ -2787,9 +2809,13 @@ class Regridder:
         if da.dims != target_order and m_shape == da.shape:
             perm = tuple(da.get_axis_num(d) for d in target_order)
             m = m.transpose(perm)
-            return (np.asarray(m.compute()) if (not leading_shape and _is_dask_array(m)) else m), bool(leading_shape)
+            if not keep_lazy and not leading_shape and _is_dask_array(m):
+                return np.asarray(m.compute()), False
+            return m, bool(leading_shape)
         if m_shape == hshape or m_shape == (n_src,):
-            return (np.asarray(m.compute()) if _is_dask_array(m) else m), False
+            if not keep_lazy and _is_dask_array(m):
+                return np.asarray(m.compute()), False
+            return m, False
         if leading_shape and m_shape == full_expected:
             return m, True
         if leading_shape and (m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src)):
