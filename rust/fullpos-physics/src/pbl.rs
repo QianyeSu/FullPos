@@ -3314,8 +3314,12 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                     let qk = q[idx].to_f64();
                     let pk = p[idx].to_f64();
                     let zk = geom[idx].to_f64() * inv_g;
-                    let p_invalid = !pk.is_finite() || pk <= 0.0;
-                    let zn = if p_invalid || !tk.is_finite() || tk <= 0.0 || !qk.is_finite() {
+                    let zn = if !pk.is_finite()
+                        || pk <= 0.0
+                        || !tk.is_finite()
+                        || tk <= 0.0
+                        || !qk.is_finite()
+                    {
                         f64::NAN
                     } else {
                         let ze = qk * pk * (retv + 1.0) / (1.0 + retv * qk);
@@ -3334,11 +3338,7 @@ impl<T: FullposFloat> StreamingDuctingAccumulator<T> {
                     }
                     let level_nan = zn.is_nan() || zm.is_nan();
                     if level_nan
-                        && (p_invalid
-                            || k_glob == nlev - 1
-                            || zk <= zmax
-                            || zk.is_nan()
-                            || c.ll_duct != 0)
+                        && (k_glob == nlev - 1 || zk <= zmax || zk.is_nan() || c.ll_duct != 0)
                     {
                         c.nan_corrupted = 1;
                         col_done = true;

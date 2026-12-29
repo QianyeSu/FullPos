@@ -1277,7 +1277,7 @@ fn lightning_and_nox_reject_bottom_up_vertical_ordering() {
 }
 
 #[test]
-fn probe_p1_lightning_nonpositive_psfc_aborts_batch() {
+fn lightning_nonpositive_psfc_poisons_only_affected_column() {
     let mut fx = build_convective_fixture(2);
     let nlev = fx.nlev;
     let ncol = fx.ncol;
@@ -1349,7 +1349,7 @@ fn probe_p1_lightning_nonpositive_psfc_aborts_batch() {
 }
 
 #[test]
-fn probe_p2_lightning_negative_p_half_top_inflates_dp() {
+fn lightning_negative_p_half_top_poisons_only_affected_column() {
     let mut fx = build_convective_fixture(2);
     let nlev = fx.nlev;
     let ncol = fx.ncol;

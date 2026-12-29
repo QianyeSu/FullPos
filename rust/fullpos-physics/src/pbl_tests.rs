@@ -1213,7 +1213,7 @@ fn pbl_inversion_ducting_edr_nan_and_ordering_guards_419_422_424() {
 }
 
 #[test]
-fn probe_p3_inversion_nonpositive_surface_p_aborts_batch() {
+fn inversion_nonpositive_surface_p_poisons_only_affected_column() {
     let g = DefaultThermo.g();
     let nlev = 5;
     let ncol = 2;
@@ -1340,6 +1340,115 @@ fn ducting_nonpositive_pressure_poisons_only_affected_column() {
             );
 
             acc.reset();
+        }
+    }
+}
+
+#[test]
+fn ducting_nonpositive_pressure_above_zmax_matches_nan_and_chunked_streaming() {
+    let g = DefaultThermo.g();
+    let zmax = DefaultPbl.duct_zmax_m();
+    let nlev = 6;
+    let ncol = 2;
+    // Level 0 is strictly above zmax; levels 1..nlev are below zmax.
+    // Column 0 is clear-sky (no trapping layer, so col_done remains false above zmax).
+    // Column 1 has a trapping layer that closes below zmax (col_done becomes true before k = 0).
+    let z = [zmax + 1000.0, 2000.0, 1400.0, 1000.0, 600.0, 50.0];
+    let p_healthy = [
+        65_000.0, 65_000.0, 80_000.0, 80_000.0, 86_000.0, 86_000.0, 90_000.0, 90_000.0, 94_500.0,
+        94_500.0, 100_500.0, 100_500.0,
+    ];
+    let t_healthy = [
+        268.0, 268.0, 276.0, 276.0, 281.0, 281.0, 284.0, 287.0, 287.0, 285.0, 290.0, 289.0,
+    ];
+    let q = [
+        0.001, 0.001, 0.002, 0.002, 0.003, 0.0025, 0.004, 0.002, 0.005, 0.015, 0.006, 0.010,
+    ];
+    let mut geom = vec![0.0; nlev * ncol];
+    for k in 0..nlev {
+        for j in 0..ncol {
+            geom[k * ncol + j] = z[k] * g;
+        }
+    }
+
+    let ref_healthy = diagnose_refractivity_ducting_batch(
+        &t_healthy, &q, &p_healthy, &geom, nlev, ncol, false, None,
+    )
+    .unwrap();
+    // Verify column 0 is clear-sky and column 1 has a valid trapping layer.
+    assert_eq!(
+        ref_healthy.duct_base_height[0],
+        DefaultPbl.duct_missing_value()
+    );
+    assert!(ref_healthy.duct_base_height[1] > 0.0);
+
+    // Reference with t = NaN above zmax on both columns.
+    let mut t_nan_top = t_healthy;
+    t_nan_top[0] = f64::NAN;
+    t_nan_top[1] = f64::NAN;
+    let ref_nan_top = diagnose_refractivity_ducting_batch(
+        &t_nan_top, &q, &p_healthy, &geom, nlev, ncol, false, None,
+    )
+    .unwrap();
+
+    for bad_p in [0.0_f64, -100.0_f64] {
+        let mut p_bad_top = p_healthy;
+        p_bad_top[0] = bad_p;
+        p_bad_top[1] = bad_p;
+
+        // Monolithic execution (with refractivity output to verify NaN at invalid top level).
+        let mono = diagnose_refractivity_ducting_batch(
+            &t_healthy, &q, &p_bad_top, &geom, nlev, ncol, true, None,
+        )
+        .unwrap();
+        let refr = mono.refractivity.as_ref().unwrap();
+        assert!(refr[0].is_nan());
+        assert!(refr[1].is_nan());
+        assert!(refr[ncol..].iter().all(|v| v.is_finite()));
+
+        // Chunked streaming execution across multiple chunk boundaries.
+        for chunks in [
+            &[(3usize, 6usize), (1, 3), (0, 1)][..],
+            &[(4, 6), (2, 4), (0, 2)],
+        ] {
+            let mut acc = StreamingDuctingAccumulator::<f64>::new(nlev, ncol, None, None).unwrap();
+            for &(ks, ke) in chunks {
+                let (s, e) = (ks * ncol, ke * ncol);
+                acc.feed_chunk(
+                    &t_healthy[s..e],
+                    &q[s..e],
+                    &p_bad_top[s..e],
+                    &geom[s..e],
+                    ks,
+                    ke,
+                )
+                .unwrap();
+            }
+            let streamed = acc.finalize().unwrap();
+
+            for j in 0..ncol {
+                // Neither clear-sky nor early-exited trapping column should be poisoned.
+                assert!(!mono.dndz_min[j].is_nan());
+                assert!(!mono.duct_base_height[j].is_nan());
+
+                // Bit-identical across monolithic, chunked streaming, t = NaN above zmax, and healthy.
+                for other in [&streamed, &ref_nan_top, &ref_healthy] {
+                    assert_eq!(mono.dndz_min[j].to_bits(), other.dndz_min[j].to_bits());
+                    assert_eq!(mono.dndz_avg[j].to_bits(), other.dndz_avg[j].to_bits());
+                    assert_eq!(
+                        mono.duct_base_height[j].to_bits(),
+                        other.duct_base_height[j].to_bits()
+                    );
+                    assert_eq!(
+                        mono.trapping_base_height[j].to_bits(),
+                        other.trapping_base_height[j].to_bits()
+                    );
+                    assert_eq!(
+                        mono.trapping_top_height[j].to_bits(),
+                        other.trapping_top_height[j].to_bits()
+                    );
+                }
+            }
         }
     }
 }
