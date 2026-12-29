@@ -91,6 +91,45 @@ def test_live_api_rst_covers_all_object_exports() -> None:
     assert guardrails.scan_api_doc_coverage(REPO_ROOT) == []
 
 
+def test_api_rst_code_block_import_validation_catches_duplicates_and_missing() -> None:
+    bad_rst = """
+API Reference
+=============
+
+.. code-block:: python
+
+   from fullpos import (
+       regrid,
+       regrid,
+       VfeConfig,
+       VfeConfigLike,
+       coerce_vfe_config,
+   )
+   from fullpos.vertical import (
+       verderfe,
+       verderfe,
+       nonexistent_vertical_fn,
+   )
+   from fullpos.nonexistent_module import foo
+   import fullpos.nonexistent_submod
+
+.. code-block:: python
+
+   from fullpos import (
+"""
+    errors = guardrails.check_api_rst_code_block_imports(REPO_ROOT, bad_rst)
+    joined = "\n".join(errors)
+    assert "duplicate import 'regrid' from 'fullpos'" in joined
+    assert "VfeConfig" not in joined.replace("VfeConfigLike", "")
+    assert "unresolvable import 'VfeConfigLike' from 'fullpos'" in joined
+    assert "unresolvable import 'coerce_vfe_config' from 'fullpos'" in joined
+    assert "duplicate import 'verderfe' from 'fullpos.vertical'" in joined
+    assert "unresolvable import 'nonexistent_vertical_fn' from 'fullpos.vertical'" in joined
+    assert "unresolvable module 'fullpos.nonexistent_module'" in joined
+    assert "unresolvable module import 'fullpos.nonexistent_submod'" in joined
+    assert "invalid Python syntax in code block" in joined
+
+
 def test_extract_object_exports_supports_plain_and_annotated_dicts() -> None:
     plain_src = """
 _OBJECT_EXPORTS = {

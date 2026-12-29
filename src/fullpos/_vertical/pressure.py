@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..native import get_native_module
 
@@ -18,6 +19,7 @@ from ._lazy_blocks import (
     map_lazy_apache_coupled,
 )
 from ._level_order import hybrid_levels_reversed
+from ._shape_utils import shapes_equal
 from ._hybrid import (
     _coefficients_from_grib_pv,
     _coefficients_from_source,
@@ -421,7 +423,7 @@ def _interpolate_pressure_coupled(
 
     t_n, u_n, v_n, q_n = _resolve_core_tuvq_names(obj, hybrid_dim=request.hybrid_dim)
     assert t_n is not None
-    t = obj[t_n]
+    t, _ = convert_to_si(obj[t_n], "temperature", name=t_n)
     if require_all_core:
         assert u_n is not None and v_n is not None and q_n is not None
         has_uv = True
@@ -441,11 +443,23 @@ def _interpolate_pressure_coupled(
         active_core.append(q_n)
     for name in active_core:
         candidate = obj[name]
-        if t.dims != candidate.dims or t.shape != candidate.shape:
+        if t.dims != candidate.dims or not shapes_equal(t.shape, candidate.shape):
             raise ValueError(
                 f"{t_n} and {name} variables must have matching dimensions and shapes for FULLPOS APACHE"
             )
         _validate_same_coords(t, candidate)
+
+    q_da: xr.DataArray | None = None
+    if has_q and q_n is not None:
+        q_da, _ = convert_to_si(obj[q_n], "specific_humidity", name=q_n)
+    if source_orography is not None:
+        source_orography, _ = convert_to_si(
+            source_orography, "geopotential", name="source_orography"
+        )
+    if target_orography is not None:
+        target_orography, _ = convert_to_si(
+            target_orography, "geopotential", name="target_orography"
+        )
 
     core = (
         {t_n}
@@ -457,7 +471,7 @@ def _interpolate_pressure_coupled(
         for name in selected
         if name not in core
         and name in obj.data_vars
-        and obj[name].shape == t.shape
+        and shapes_equal(obj[name].shape, t.shape)
         and obj[name].dims == t.dims
     ]
     out_names = (
@@ -466,7 +480,15 @@ def _interpolate_pressure_coupled(
         + ([q_n] if has_q and q_n is not None else [])
         + tracer_names
     )
-    work_dtype = _detect_apache_work_dtype(obj, out_names)
+    templates: dict[str, xr.DataArray] = {name: obj[name] for name in out_names}
+    templates[t_n] = t
+    if has_q and q_n is not None and q_da is not None:
+        templates[q_n] = q_da
+    work_dtype = (
+        np.dtype(np.float32)
+        if (out_names and all(np.dtype(templates[name].dtype) == np.float32 for name in out_names))
+        else np.dtype(np.float64)
+    )
 
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in t.dims)
@@ -498,7 +520,7 @@ def _interpolate_pressure_coupled(
         else _align_surface_to_target(target_orography, t_sfc_dims, "target_orography")
     )
     if has_lazy_input(
-        *(obj[n] for n in out_names),
+        *(templates[n] for n in out_names),
         source_ps_da,
         None if same_target_ps else target_ps_da,
         oro1_aligned,
@@ -514,7 +536,7 @@ def _interpolate_pressure_coupled(
             v_axis=t.dims.index(hybrid_dim),
             u=obj[u_n] if (has_uv and u_n is not None) else None,
             v=obj[v_n] if (has_uv and v_n is not None) else None,
-            q=obj[q_n] if (has_q and q_n is not None) else None,
+            q=q_da if (has_q and q_n is not None) else None,
             tracers=[obj[n] for n in tracer_names],
             surface_pressure=source_ps_da,
             target_surface_pressure=None if same_target_ps else target_ps_da,
@@ -610,11 +632,11 @@ def _interpolate_pressure_coupled(
             ),
             q=(
                 _flatten_hybrid_columns(
-                    obj[q_n].isel(selection) if selection else obj[q_n],
+                    q_da.isel(selection) if selection else q_da,
                     hybrid_dim,
                     dtype=work_dtype,
                 )
-                if has_q and q_n is not None
+                if has_q and q_da is not None
                 else None
             ),
             tracers=(
@@ -665,7 +687,7 @@ def _interpolate_pressure_coupled(
     }
     return {
         name: wrap_vertical_target_output(
-            obj[name],
+            templates[name],
             values,
             out_dims,
             "pressure",

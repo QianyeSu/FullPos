@@ -26,6 +26,9 @@ Common imports:
        FullposBackendError,
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
+       FullposWarning,
+       FullposOptionWarning,
+       FullposFallbackWarning,
        register_xarray_accessor,
        regrid,
        regrid_values,
@@ -353,9 +356,6 @@ Common imports:
        diagnose_continuity_vertical_velocity,
        diagnose_cumulative_column_tracer_mass,
        diagnose_total_column_tracer_mass,
-       VfeConfig,
-       VfeConfigLike,
-       coerce_vfe_config,
        MassCorrectionConstants,
        solve_spherical_poisson,
        spectral_flux_divergence,
@@ -730,8 +730,8 @@ their plain-English replacements.
 .. automodule:: fullpos.compat
    :members:
 
-Errors
-------
+Errors and Warnings
+-------------------
 
 .. automodule:: fullpos.errors
    :members:

@@ -28,6 +28,7 @@ import numpy as np
 from .._deprecation import resolve_legacy_kwarg, warn_deprecated_kwarg
 from .._grid_utils import _referenced_grid_mapping_names, is_grid_mapping_coord
 from .._resource_budget import scoped_threads
+from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import (
     append_history,
@@ -36,6 +37,11 @@ from ..metadata import (
     update_target_grid_attrs,
 )
 from ..native import add_native_runtime_dir
+from ._common import (
+    normalize_pressure_input,
+    normalize_surface_pressure_to_pa,
+    pressure_array_in_pa,
+)
 from ._hybrid import (
     _coefficients_from_source,
     _find_hybrid_dim,
@@ -550,22 +556,49 @@ def apache_pressure_interpolate(
         use_ctstar=use_ctstar,
     )
 
-    t_arr = np.asarray(t)
+    t_si, _ = convert_to_si(t, "temperature", name="t")
+    q_si = None if q is None else convert_to_si(q, "specific_humidity", name="q")[0]
+    ps_si = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+    eff_target_ps_si = (
+        None
+        if eff_target_ps is None
+        else normalize_surface_pressure_to_pa(eff_target_ps, allow_lnsp=True, update_attrs=True)
+    )
+    oro_qty = "geopotential" if orography_is_geopotential else "height"
+    source_orography_si = (
+        None
+        if source_orography is None
+        else convert_to_si(source_orography, oro_qty, name="source_orography")[0]
+    )
+    target_orography_si = (
+        None
+        if target_orography is None
+        else convert_to_si(target_orography, oro_qty, name="target_orography")[0]
+    )
+    pts1_si = None if pts1 is None else convert_to_si(pts1, "temperature", name="pts1")[0]
+    pts2_si = None if pts2 is None else convert_to_si(pts2, "temperature", name="pts2")[0]
+    targets_si = (
+        None
+        if targets is None
+        else normalize_pressure_input(targets, dim_name="targets")
+    )
+
+    t_arr = np.asarray(t_si)
     u_arr = None if u is None else np.asarray(u)
     v_arr = None if v is None else np.asarray(v)
-    q_arr = None if q is None else np.asarray(q)
+    q_arr = None if q_si is None else np.asarray(q_si)
     tr_arrs = [] if tracers is None else [np.asarray(tr) for tr in tracers]
 
     work_dtype = _resolve_work_dtype(t_arr, u_arr, v_arr, q_arr, extra=tr_arrs)
 
     native = _get_vertical_native()
     oro1_arr = _scale_orography_to_geopotential(
-        source_orography,
+        source_orography_si,
         orography_is_geopotential=orography_is_geopotential,
         g_val=g_val,
     )
     oro2_arr = _scale_orography_to_geopotential(
-        target_orography,
+        target_orography_si,
         orography_is_geopotential=orography_is_geopotential,
         g_val=g_val,
     )
@@ -588,7 +621,7 @@ def apache_pressure_interpolate(
             + int(v_arr is not None)
             + int(q_arr is not None)
             + len(tr_arrs)
-            + int(targets is not None and np.asarray(targets).ndim > 1)
+            + int(targets_si is not None and np.asarray(targets_si).ndim > 1)
         )
         batch_est = _resolve_col_batch_size(
             ncol,
@@ -608,12 +641,12 @@ def apache_pressure_interpolate(
             and q_arr is not None
             and not tr_arrs
             and target_ak is None
-            and targets is not None
-            and np.asarray(targets).ndim == 2
+            and targets_si is not None
+            and np.asarray(targets_si).ndim == 2
             and oro1_arr is None
             and oro2_arr is None
-            and pts1 is None
-            and pts2 is None
+            and pts1_si is None
+            and pts2_si is None
             and float(eff_pdpblc) == 0.0
             and not eff_use_ctstar
             and work_dtype == np.dtype(np.float64)
@@ -626,9 +659,9 @@ def apache_pressure_interpolate(
                 q_arr,
                 ak,
                 bk,
-                ps,
-                targets,
-                eff_target_ps,
+                np.asarray(ps_si, dtype=np.float64),
+                np.asarray(targets_si, dtype=np.float64),
+                None if eff_target_ps_si is None else np.asarray(eff_target_ps_si, dtype=np.float64),
                 eff_lescale,
                 constants=tc,
             )
@@ -653,17 +686,17 @@ def apache_pressure_interpolate(
                 )
             return arr.reshape(-1)
 
-        ps_1d = _surface_1d(ps, "ps")
+        ps_1d = _surface_1d(ps_si, "ps")
         assert ps_1d is not None
-        tps_1d = _surface_1d(eff_target_ps, "target_ps")
+        tps_1d = _surface_1d(eff_target_ps_si, "target_ps")
         oro1_1d = _surface_1d(oro1_arr, "source_orography")
         oro2_1d = _surface_1d(oro2_arr, "target_orography")
-        pts1_1d = _surface_1d(pts1, "pts1")
-        pts2_1d = _surface_1d(pts2, "pts2")
+        pts1_1d = _surface_1d(pts1_si, "pts1")
+        pts2_1d = _surface_1d(pts2_si, "pts2")
 
         kw_targets: dict[str, Any] = {}
         if target_ak is not None:
-            if targets is not None:
+            if targets_si is not None:
                 raise ValueError("specify either targets or (target_ak, target_bk), not both")
             tak_arr = np.ascontiguousarray(target_ak, dtype=np.float64).reshape(-1)
             tbk_arr = np.ascontiguousarray(target_bk, dtype=np.float64).reshape(-1)
@@ -671,9 +704,9 @@ def apache_pressure_interpolate(
             kw_targets["target_bk"] = tbk_arr
             nout = tak_arr.size - 1
         else:
-            if targets is None:
+            if targets_si is None:
                 raise ValueError("targets (or target_ak/target_bk) is required")
-            tgt_arr = np.ascontiguousarray(targets, dtype=np.float64)
+            tgt_arr = np.ascontiguousarray(targets_si, dtype=np.float64)
             if tgt_arr.ndim == 1:
                 kw_targets["target_levels"] = tgt_arr
                 nout = tgt_arr.size
@@ -898,7 +931,7 @@ def _resolve_target_vertical_spec(
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, int, str, np.ndarray, dict[str, Any], np.ndarray | None, str]:
     """Resolve target vertical coordinates, hybrid coefficients, and metadata."""
     if target_pressure_levels is not None:
-        tgt_p = np.ascontiguousarray(target_pressure_levels, dtype=np.float64).reshape(-1)
+        tgt_p = pressure_array_in_pa(target_pressure_levels, ravel=True)
         if tgt_p.size == 0 or not np.isfinite(tgt_p).all() or np.any(tgt_p <= 0.0):
             raise ValueError("target_pressure_levels must be positive and finite")
         return (
@@ -1196,8 +1229,7 @@ def _resolve_dataset_surface_pressure(
         raise ValueError(
             "surface_pressure is required (pass surface_pressure=... or include 'sp'/'lnsp'/'PS' in Dataset)"
         )
-    if is_dataarray(sp_in):
-        sp_in = _normalize_surface_pressure(sp_in)
+    sp_in = normalize_surface_pressure_to_pa(sp_in, allow_lnsp=True, update_attrs=True)
     return sp_in, resolved_sp_var
 
 
@@ -1419,7 +1451,7 @@ def remap_model_levels_3d(
         if t_name is None or t_name not in values.data_vars:
             raise ValueError("temperature variable ('t') is required in Dataset for 927 APACHE remapping")
 
-        t_da = values[t_name]
+        t_da, _ = convert_to_si(values[t_name], "temperature", name=t_name)
         hybrid_dim = _find_hybrid_dim(t_da)
         assert hybrid_dim is not None
 
@@ -1497,6 +1529,11 @@ def remap_model_levels_3d(
             and (selected_set is None or u_name in selected_set or v_name in selected_set)
         )
         include_q = q_name is not None and (selected_set is None or q_name in selected_set)
+        q_da = (
+            convert_to_si(values[q_name], "specific_humidity", name=q_name)[0]
+            if include_q and q_name is not None
+            else None
+        )
 
         # Extract hybrid A/B coefficients.
         ak_src, bk_src = _extract_hybrid_ab(t_da, hybrid_coefficients, nlev_in, dataset=values)
@@ -1534,7 +1571,16 @@ def remap_model_levels_3d(
         else:
             oro1_in = None
 
-        if oro1_in is None and target_orography is not None:
+        oro_qty = "geopotential" if orography_is_geopotential else "height"
+        if oro1_in is not None:
+            oro1_in, _ = convert_to_si(oro1_in, oro_qty, name="source_orography")
+        target_orography_si = (
+            None
+            if target_orography is None
+            else convert_to_si(target_orography, oro_qty, name="target_orography")[0]
+        )
+
+        if oro1_in is None and target_orography_si is not None:
             raise ValueError(
                 "source_orography is required when target_orography is provided "
                 "(pass source_orography=... or include surface 'z'/'orog' in Dataset)"
@@ -1544,7 +1590,7 @@ def remap_model_levels_3d(
             t_da,
             values[u_name] if include_uv and u_name is not None else None,
             values[v_name] if include_uv and v_name is not None else None,
-            values[q_name] if include_q and q_name is not None else None,
+            q_da,
             extra=[values[tr] for tr in tracer_names],
         )
 
@@ -1689,13 +1735,13 @@ def remap_model_levels_3d(
                     g_val=g_val,
                 )
             )
-            if target_orography is not None:
+            if target_orography_si is not None:
                 tgt_h_dims_oro = (
                     active_regridder.target_dims if active_regridder is not None else h_dims_in
                 )
                 oro2_h = _scale_orography_to_geopotential(
                     _prep_surface_blk(
-                        target_orography,
+                        target_orography_si,
                         h_dims=tgt_h_dims_oro,
                         h_shape=tgt_h_shape,
                         regridder_arg=None,
@@ -1720,8 +1766,8 @@ def remap_model_levels_3d(
                 else None
             )
             q_in = (
-                _prep_3d_arr(values[q_name].isel(selection) if selection else values[q_name], t_blk_ref.shape)
-                if include_q and q_name is not None
+                _prep_3d_arr(q_da.isel(selection) if selection else q_da, t_blk_ref.shape)
+                if include_q and q_da is not None
                 else None
             )
             tr_ins = [
@@ -1923,8 +1969,8 @@ def remap_model_levels_3d(
     ]
     if include_uv and u_name is not None and v_name is not None and u_out is not None and v_out is not None:
         out_3d_items.extend([(u_name, u_out, values[u_name].attrs), (v_name, v_out, values[v_name].attrs)])
-    if include_q and q_name is not None and q_out is not None:
-        out_3d_items.append((q_name, q_out, values[q_name].attrs))
+    if include_q and q_name is not None and q_out is not None and q_da is not None:
+        out_3d_items.append((q_name, q_out, q_da.attrs))
     out_3d_items.extend((tr_name, tr_arr, values[tr_name].attrs) for tr_name, tr_arr in zip(tracer_names, tr_outs))
     data_vars: dict[str, Any] = {
         name: xr.Variable(out_3d_dims, arr.reshape(out_3d_shape), _var_attrs(orig_attrs, pv=grib_pv))
@@ -1939,7 +1985,8 @@ def remap_model_levels_3d(
     )
     if resolved_sp_var is not None and (selected_set is None or resolved_sp_var in selected_set or out_sp_name in selected_set):
         sp_out_arr = ps_tgt.astype(sp_dtype, copy=False) if sp_dtype == np.float32 else ps_tgt
-        sp_attrs = _var_attrs(values[resolved_sp_var].attrs, pv=None)
+        sp_orig_attrs = sp_in.attrs if is_dataarray(sp_in) else values[resolved_sp_var].attrs
+        sp_attrs = _var_attrs(sp_orig_attrs, pv=None)
         if keep_attrs and resolved_sp_var == "lnsp":
             sp_attrs["GRIB_shortName"] = "sp"
             sp_attrs["long_name"] = "surface pressure"
@@ -1953,10 +2000,15 @@ def remap_model_levels_3d(
         oro_orig_dtype = values[resolved_oro_var].dtype
         if oro_orig_dtype == np.float32:
             oro_out_vals = oro_out_vals.astype(np.float32, copy=False)
+        oro_orig_attrs = (
+            target_orography_si.attrs
+            if is_dataarray(target_orography_si)
+            else (oro1_in.attrs if is_dataarray(oro1_in) else values[resolved_oro_var].attrs)
+        )
         data_vars[resolved_oro_var] = xr.Variable(
             out_2d_dims,
             oro_out_vals,
-            _var_attrs(values[resolved_oro_var].attrs, pv=None),
+            _var_attrs(oro_orig_attrs, pv=None),
         )
 
     ds_attrs = dict(values.attrs) if keep_attrs else {}

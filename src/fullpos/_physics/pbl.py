@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
-from .._units import convert_to_si, is_pint_dataarray, merge_pint_context
+from .._units import convert_to_si, is_pint_dataarray, is_pint_quantity, merge_pint_context
 from .._vertical._stream_dispatch import detect_vertical_dim, resolve_leading_slab_chunks
 from .._vertical.config import _ConfigMixin, _check_nonneg, _check_pos, _coerce_config_obj
 from .._vertical.constants import (
@@ -249,7 +249,7 @@ class _PblStreamAccAdapter:
 
 def _slice_axis_index(arr: Any, axis: int, index: int) -> Any:
     view = arr[tuple(index if ax == axis else slice(None) for ax in range(arr.ndim))]
-    if is_dask_array(arr):
+    if is_dask_array(arr) or is_pint_quantity(arr):
         return view
     return view if isinstance(view, np.ndarray) else np.asarray(view)
 
@@ -801,7 +801,7 @@ def _extract_bot_level(
                 arr, vertical_dim, allow_height_dims=True, allow_single_dim=True
             )
         return arr.isel({vdim: -1}, drop=True)
-    if is_dask_array(arr):
+    if is_dask_array(arr) or is_pint_quantity(arr):
         return _slice_axis_index(arr, u_v_axis, -1)
     return _slice_axis_index(_extract_eager_array(arr), u_v_axis, -1)
 
@@ -1308,7 +1308,9 @@ def diagnose_tofd(
     resolved_pbl = coerce_pbl_constants(pbl_constants)
 
     def _slice_sigflt_if_3d(val: Any, target_shape: tuple[Any, ...], v_ax: int) -> Any:
-        if is_dask_array(val) or (is_dataarray(val) and is_dask_array(val.data)):
+        if is_dask_array(val) or is_pint_quantity(val) or (
+            is_dataarray(val) and (is_dask_array(val.data) or is_pint_quantity(val.data))
+        ):
             raw = val.data if is_dataarray(val) else val
             return (
                 _slice_axis_index(raw, v_ax, 0)
