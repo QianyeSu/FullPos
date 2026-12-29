@@ -934,14 +934,25 @@ class StreamingBudgetAccumulator(_AccumulatorMixin):
     ``L_v0`` (``lv``), and ``T_ref`` (``t_ref``) come from ``constants``
     (:class:`~fullpos.ThermodynamicConstants`).
 
-    The storage moment ``m_h_storage`` integrates :math:`h - r_{\\mathrm{storage}} T`
-    using absolute temperature :math:`T` (K), with
-    :math:`r_{\\mathrm{storage}} = (1 - q) R_d` for ``"coupled"`` / ``"atmospheric"``
-    and :math:`R_d` for ``"classic"``. Using absolute :math:`T` preserves exact
-    First-Law :math:`T_0`-invariance of the energy budget
-    :math:`\\partial E / \\partial t + \\nabla \\cdot \\mathbf{F}_E`. Conventions
-    that set :math:`u_d(T_0) = 0` (such as Mayer CDS v1.0) are recovered exactly
-    via the 2D identity ``m_total_storage + R_d * T_0 * m_dry``.
+    The storage moment ``m_h_storage`` integrates :math:`h - R_m T` using
+    absolute temperature :math:`T` (K) and the exact moist gas constant
+    :math:`R_m = (1 - q) R_d + q R_v` (honoring explicit ``retv`` overrides,
+    consistent with hydrostatic :math:`\\Phi` integration). Under hydrostatic
+    balance with :math:`p_{\\mathrm{top}} = 0`, subtracting :math:`R_m T`
+    eliminates water-vapor expansion-work double-counting and matches
+    :math:`h_{\\mathrm{sens}} + \\Phi_s` while remaining exact for truncated
+    columns (:math:`p_{\\mathrm{top}} > 0`, yielding the boundary term
+    :math:`-p_{\\mathrm{top}} (\\Phi_{\\mathrm{top}} - \\Phi_s) / g`) and
+    explicit 3D :math:`\\Phi`.
+
+    Exact :math:`T_0`-invariance of the energy budget
+    :math:`\\partial E / \\partial t + \\nabla \\cdot \\mathbf{F}_E` under
+    dry-mass continuity (:math:`\\partial M_d / \\partial t + \\nabla \\cdot \\mathbf{F}_d = 0`)
+    holds specifically for ``"atmospheric"``; ``"coupled"`` requires paired
+    surface water enthalpy fluxes :math:`F_e, F_p`, and ``"classic"`` uses
+    total-air :math:`c_{pd}`. Relative to ``"atmospheric"``
+    ``m_total_storage``, Mayer CDS v1.0 omits both :math:`-R_d T_0 M_d` and
+    :math:`-\\frac{1}{g} \\int q R_v T \\, dp`.
     """
 
     def __init__(
@@ -1234,11 +1245,15 @@ def finalize_budget(
     integrating the full column; closing the quadratic kinetic/moisture/enthalpy
     terms analytically from the stored column moments avoids a second 3D disk pass.
     Includes ``m_total_storage`` (``m_h_storage + m_lq + m_k``, where
-    ``m_h_storage`` integrates ``h - r_storage * T`` with absolute temperature
-    ``T`` in K for strict First-Law ``T_0``-invariance) when ``m_h_storage`` is
-    present in ``moments``, while preserving compatibility with 17-moment inputs.
-    Conventions setting ``u_d(T_0) = 0`` (e.g., Mayer CDS v1.0) are recovered
-    exactly via ``m_total_storage + R_d * T_0 * m_dry``.
+    ``m_h_storage`` integrates ``h - R_m * T`` using absolute temperature
+    ``T`` in K and moist gas constant ``R_m = (1 - q) * R_d + q * R_v``,
+    consistent with hydrostatic ``Phi``) when ``m_h_storage`` is present in
+    ``moments``, while preserving compatibility with 17-moment inputs. Exact
+    ``T_0``-invariance of ``dE/dt + div(F_E)`` under dry-mass continuity holds
+    for ``"atmospheric"`` (``"coupled"`` requires paired surface water enthalpy
+    fluxes ``F_e, F_p``; ``"classic"`` uses total-air ``c_pd``). Relative to
+    ``"atmospheric"`` ``m_total_storage``, Mayer CDS v1.0 omits both
+    ``-R_d * T_0 * M_dry`` and ``-(1/g) * int(q * R_v * T dp)``.
     """
     spatial_dims: tuple[str, ...] | None = None
     spatial_coords: dict[str, Any] | None = None

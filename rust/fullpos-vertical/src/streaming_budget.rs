@@ -125,14 +125,25 @@ pub struct BudgetMomentResult {
     pub m_lq: Vec<f64>,
     pub m_h: Vec<f64>,
     /// Column internal energy + 3D geopotential storage:
-    /// `(1/g) ∫ [h - r_storage * T] dp`, where `T` is absolute temperature in K
-    /// (`r_storage = (1 - q) * R_d` for `coupled`/`atmospheric`, `R_d` for `classic`).
+    /// `(1/g) ∫ [h - R_m * T] dp`, where `T` is absolute temperature in K (never
+    /// `T - T_0`) and `R_m = (1 - q) * R_d + q * R_v` (via `thermo.r_moist(q)`,
+    /// honoring explicit `retv` overrides and matching hydrostatic `Phi` integration).
     ///
-    /// Using absolute `T` (never `T - T_0`) enforces the First-Law identity
-    /// `u + phi = h - R * T` and guarantees exact `T_0`-invariance of
-    /// `dE/dt + div(F_E)` under dry-mass continuity (`dM_dry/dt + div(F_dry) = 0`).
-    /// Conventions that set `u_d(T_0) = 0` (e.g., Mayer CDS v1.0) are recovered
-    /// exactly via `m_total_storage + R_d * T_0 * m_dry`.
+    /// Using moist `R_m * T` with absolute `T` enforces the strict Moist First-Law
+    /// identity `u + Phi = h - R_m * T`, eliminating water-vapor expansion-work
+    /// double-counting while matching hydrostatic `h_sens + Phi_s` exactly for
+    /// full columns (`p_top = 0`) and remaining exact for truncated columns
+    /// (`p_top > 0`, where the discrete hydrostatic boundary term is
+    /// `-p_top * (Phi_top - Phi_s) / g`) and explicit 3D `phi`.
+    ///
+    /// Exact `T_0`-invariance of `dE/dt + div(F_E)` under dry-mass continuity
+    /// (`dM_dry/dt + div(F_dry) = 0`) holds specifically for
+    /// [`BudgetFormulation::Atmospheric`]; [`BudgetFormulation::Coupled`] requires
+    /// paired surface water enthalpy fluxes `F_e, F_p`, and
+    /// [`BudgetFormulation::Classic`] uses total-air `c_pd`. Mayer CDS v1.0
+    /// (`derived-reanalysis-energy-moisture-budget`) omits both `-R_d * T_0 * M_dry`
+    /// and `-(1/g) ∫ q * R_v * T dp` relative to [`BudgetFormulation::Atmospheric`]
+    /// `m_total_storage`.
     pub m_h_storage: Vec<f64>,
     pub f_dry_u: Vec<f64>,
     pub f_dry_v: Vec<f64>,
@@ -1871,30 +1882,27 @@ fn eval_enthalpy_and_lq<C: ThermoConstSource>(
     thermo: C,
     formulation: BudgetFormulation,
 ) -> (f64, f64, f64) {
-    let (lv_t, cp_eff, r_storage) = match formulation {
+    let (lv_t, cp_eff) = match formulation {
         BudgetFormulation::Coupled => (
             thermo.folh(t0, 0.0),
             dry * thermo.cp_dry() + q0 * thermo.c_liquid(),
-            dry * thermo.rd(),
         ),
-        BudgetFormulation::Atmospheric => (
-            thermo.folh(t0, 0.0),
-            dry * thermo.cp_dry(),
-            dry * thermo.rd(),
-        ),
-        BudgetFormulation::Classic => (thermo.lv(), thermo.cp_dry(), thermo.rd()),
+        BudgetFormulation::Atmospheric => (thermo.folh(t0, 0.0), dry * thermo.cp_dry()),
+        BudgetFormulation::Classic => (thermo.lv(), thermo.cp_dry()),
     };
     let lq = lv_t * q0;
     let dt = t0 - t_ref_h;
     let h = cp_eff * dt + phi_k;
-    // Strict First-Law internal energy + 3D geopotential: u + phi = h - R * T
-    // using absolute temperature `t0` [K] (never `t0 - t_ref_h`).
-    // This guarantees exact `t_ref_h`-invariance of `dE/dt + div(F_E)` under
-    // dry-mass continuity. Subtracting `t_ref_h` inside `c_v` (setting both
-    // `h(T_0) = 0` and `u(T_0) = 0`) leaves an uncancelled `+R_d * T_0 * dM_dry/dt`
-    // residual (~222 W/m^2 per hPa/hr when `T_0 = 273.15 K`). Downstream
-    // conventions setting `u_d(T_0) = 0` (e.g. Mayer CDS v1.0) are recovered
-    // exactly via the 2D identity `m_total_storage + R_d * T_0 * m_dry`.
+    // Strict Moist First-Law internal energy + 3D geopotential:
+    // u + Phi = h - R_m * T using absolute temperature `t0` [K] (never `t0 - t_ref_h`)
+    // and exact moist gas constant `R_m = (1 - q) * R_d + q * R_v` (honoring explicit
+    // `retv` overrides via `thermo.r_moist(q0)`, consistent with hydrostatic `Phi`
+    // integration in `step_budget_layer`).
+    // Under dry-mass continuity, exact `t_ref_h`-invariance of `dE/dt + div(F_E)`
+    // holds for `Atmospheric` (`Coupled` requires paired surface water enthalpy
+    // fluxes `F_e, F_p`; `Classic` uses total-air `c_pd`). Mayer CDS v1.0 omits both
+    // `-R_d * T_0 * M_dry` and `-(1/g) ∫ q * R_v * T dp` relative to `Atmospheric`.
+    let r_storage = thermo.r_moist(q0);
     let h_storage = h - r_storage * t0;
     (h, h_storage, lq)
 }
@@ -2619,7 +2627,9 @@ mod tests {
         assert_close_nan(&got_skip.m_h_storage, &ref_skip.m_h_storage, 1e-12, 1e-12);
         assert_close_nan(&got_skip.f_h_u, &ref_skip.f_h_u, 1e-12, 1e-12);
 
-        // Verify exact First-Law identity m_h - m_h_storage == (R_d/g) ∫ (1-q)*T dp (absolute T) and consume=False/True parity
+        // Verify exact Moist First-Law identity m_h - m_h_storage == (1/g) ∫ R_m * T dp (absolute T),
+        // hydrostatic h - R_m*T + Phi vs h_sens + Phi_s boundary parity for p_top > 0,
+        // explicit retv override, two-T_ref Atmospheric invariance, and consume=False/True parity.
         let orog = [1_500.0_f64, 4_200.0_f64];
         let mut with_phis =
             StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg).unwrap();
@@ -2650,19 +2660,144 @@ mod tests {
             )
             .unwrap();
         let mom_nc = with_phis.finalize().unwrap();
-        let mut ref_rd_t = vec![0.0_f64; ncol];
+        let mut ref_rm_t = vec![0.0_f64; ncol];
+        let mut ref_hs_phis = vec![0.0_f64; ncol];
         for j in 0..ncol {
+            let mut phi_b = orog[j];
+            for k in (0..nlev).rev() {
+                let p0 = ak[k] + bk[k] * ps[j];
+                let p1 = ak[k + 1] + bk[k + 1] * ps[j];
+                let idx = j * nlev + k;
+                let rm = custom.r_moist(q[idx]);
+                let (lnpr, _alph) =
+                    eval_gphpre_layer_fast(p0, p1, k == 0, false, custom.top_pressure());
+                phi_b += rm * t[idx] * lnpr;
+                ref_rm_t[j] += (rm * t[idx] * (p1 - p0)) / tc.g;
+                let cp_eff = (1.0 - q[idx]) * tc.cp_dry + q[idx] * tc.c_liquid;
+                ref_hs_phis[j] += ((cp_eff * t[idx] + orog[j]) * (p1 - p0)) / tc.g;
+            }
+            let p_top = ak[0] + bk[0] * ps[j];
+            let boundary_term = p_top * (phi_b - orog[j]) / tc.g;
+            assert_close_nan(
+                &[mom_nc.m_h[j] - mom_nc.m_h_storage[j]],
+                &[ref_rm_t[j]],
+                1e-12,
+                1e-9,
+            );
+            assert_close_nan(
+                &[mom_nc.m_h_storage[j]],
+                &[ref_hs_phis[j] - boundary_term],
+                1e-12,
+                1e-8,
+            );
+        }
+
+        // Explicit retv override must propagate identically into r_moist(q) for both Phi and m_h_storage.
+        let tc_retv = ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            Some(0.62),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut acc_retv =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc_retv, cfg)
+                .unwrap();
+        acc_retv
+            .update_hybrid_chunk::<f64, f64>(
+                3,
+                6,
+                &slice_cols(&u, 3, 6),
+                &slice_cols(&v, 3, 6),
+                &slice_cols(&q, 3, 6),
+                &slice_cols(&t, 3, 6),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        acc_retv
+            .update_hybrid_chunk::<f64, f64>(
+                0,
+                3,
+                &slice_cols(&u, 0, 3),
+                &slice_cols(&v, 0, 3),
+                &slice_cols(&q, 0, 3),
+                &slice_cols(&t, 0, 3),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        let mom_retv = acc_retv.finalize().unwrap();
+        for j in 0..ncol {
+            let mut expected_diff = 0.0_f64;
             for k in 0..nlev {
                 let p0 = ak[k] + bk[k] * ps[j];
                 let p1 = ak[k + 1] + bk[k + 1] * ps[j];
                 let idx = j * nlev + k;
-                ref_rd_t[j] += (tc.rd / tc.g) * (1.0 - q[idx]) * t[idx] * (p1 - p0);
+                expected_diff +=
+                    tc_retv.rd * (1.0 + 0.62 * q[idx]) * t[idx] * (p1 - p0) / tc_retv.g;
             }
             assert_close_nan(
-                &[mom_nc.m_h[j] - mom_nc.m_h_storage[j]],
-                &[ref_rd_t[j]],
+                &[mom_retv.m_h[j] - mom_retv.m_h_storage[j]],
+                &[expected_diff],
                 1e-12,
                 1e-9,
+            );
+            assert!((mom_retv.m_h_storage[j] - mom_nc.m_h_storage[j]).abs() > 1.0);
+        }
+
+        // Two-T_ref invariance for Atmospheric: shifting T_0 shifts both m_h and m_h_storage
+        // by exact -c_pd * T_0 * m_dry.
+        let cfg_atmo_0 = BudgetConfig {
+            input_itemsize: 8,
+            enthalpy_reference_temp: Some(0.0),
+            formulation: BudgetFormulation::Atmospheric,
+            ..BudgetConfig::default()
+        };
+        let cfg_atmo_t0 = BudgetConfig {
+            enthalpy_reference_temp: Some(273.15),
+            ..cfg_atmo_0
+        };
+        let mut atmo_0 =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg_atmo_0)
+                .unwrap();
+        let mut atmo_t0 =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg_atmo_t0)
+                .unwrap();
+        for (ks, ke) in [(3, 6), (0, 3)] {
+            let uc = slice_cols(&u, ks, ke);
+            let vc = slice_cols(&v, ks, ke);
+            let qc = slice_cols(&q, ks, ke);
+            let tc_s = slice_cols(&t, ks, ke);
+            atmo_0
+                .update_hybrid_chunk::<f64, f64>(ks, ke, &uc, &vc, &qc, &tc_s, None::<&[f64]>, 2, 1)
+                .unwrap();
+            atmo_t0
+                .update_hybrid_chunk::<f64, f64>(ks, ke, &uc, &vc, &qc, &tc_s, None::<&[f64]>, 2, 1)
+                .unwrap();
+        }
+        let m_a0 = atmo_0.finalize().unwrap();
+        let m_at0 = atmo_t0.finalize().unwrap();
+        for j in 0..ncol {
+            let expected_shift = -tc.cp_dry * 273.15 * m_a0.m_dry[j];
+            assert_close_nan(
+                &[m_at0.m_h[j] - m_a0.m_h[j]],
+                &[expected_shift],
+                1e-12,
+                1e-8,
+            );
+            assert_close_nan(
+                &[m_at0.m_h_storage[j] - m_a0.m_h_storage[j]],
+                &[expected_shift],
+                1e-12,
+                1e-8,
             );
         }
         let fin_nc = with_phis

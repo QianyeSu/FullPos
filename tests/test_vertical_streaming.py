@@ -846,18 +846,17 @@ def _analytical_budget_reference(
     if norm == "coupled":
         lv_t = tc.lv + (tc.cp_vapor - tc.c_liquid) * (t64 - tc.t_ref)
         cp_eff = dry * tc.cp_dry + q64 * tc.c_liquid
-        r_storage = dry * tc.rd
     elif norm == "atmospheric":
         lv_t = tc.lv + (tc.cp_vapor - tc.c_liquid) * (t64 - tc.t_ref)
         cp_eff = dry * tc.cp_dry
-        r_storage = dry * tc.rd
     elif norm == "classic":
         lv_t = np.full_like(t64, tc.lv)
         cp_eff = np.full_like(t64, tc.cp_dry)
-        r_storage = np.full_like(t64, tc.rd)
     else:
         raise ValueError(f"Unknown formulation {formulation!r}")
 
+    retv_explicit = tc.retv != (tc.rv / tc.rd - 1.0)
+    r_storage = tc.rd * (1.0 + tc.retv * q64) if retv_explicit else tc.rd + (tc.rv - tc.rd) * q64
     lq = lv_t * q64
     h = cp_eff * dt_h + phi64
     h_storage = h - r_storage * t64
@@ -1616,13 +1615,10 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
     for form in ("coupled", "atmospheric", "classic"):
         if form == "coupled":
             cp_eff = (1.0 - q) * tc.cp_dry + q * tc.c_liquid
-            rd_eff = (1.0 - q) * tc.rd
         elif form == "atmospheric":
             cp_eff = (1.0 - q) * tc.cp_dry
-            rd_eff = (1.0 - q) * tc.rd
         else:
             cp_eff = np.full_like(q, tc.cp_dry)
-            rd_eff = np.full_like(q, tc.rd)
 
         # Reconstruct exact hydrostatic full-level geopotential from surface phis
         r_moist = tc.rd + (tc.rv - tc.rd) * q
@@ -1642,8 +1638,14 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
             phi_full[:, k] = phi_half + alpha_k * rt_k
             phi_half = phi_half + ln_r * rt_k
 
-        expected_h_storage = np.sum(w * (cp_eff * (t - t_ref_h) + phi_full - rd_eff * t), axis=1)
-        expected_rd_t = np.sum(w * rd_eff * t, axis=1)
+        expected_h_storage = np.sum(w * (cp_eff * (t - t_ref_h) + phi_full - r_moist * t), axis=1)
+        expected_rm_t = np.sum(w * r_moist * t, axis=1)
+        # Hydrostatic telescoping with zero-top (ak[0] == 0):
+        # integral(Phi - R_m * T) dp/g == Phi_s * M_tot + (ln(2) - 1) * p_{1/2} * R_m,0 * T_0 / g
+        expected_telescoped = (
+            np.sum(w * (cp_eff * (t - t_ref_h) + orog[:, None]), axis=1)
+            + (np.log(2.0) - 1.0) * p_half[:, 1] * r_moist[:, 0] * t[:, 0] / tc.g
+        )
 
         acc_h = fp.StreamingBudgetAccumulator.hybrid(
             ak,
@@ -1679,8 +1681,9 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
         mom_p = acc_p.finalize(consume=False)
         np.testing.assert_allclose(mom_h["m_h_storage"], expected_h_storage, rtol=1e-12, atol=1e-9, err_msg=form)
         np.testing.assert_allclose(mom_p["m_h_storage"], expected_h_storage, rtol=1e-12, atol=1e-9, err_msg=form)
-        np.testing.assert_allclose(mom_h["m_h"] - mom_h["m_h_storage"], expected_rd_t, rtol=1e-12, atol=1e-9, err_msg=form)
-        np.testing.assert_allclose(mom_p["m_h"] - mom_p["m_h_storage"], expected_rd_t, rtol=1e-12, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(mom_h["m_h_storage"], expected_telescoped, rtol=1e-12, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(mom_h["m_h"] - mom_h["m_h_storage"], expected_rm_t, rtol=1e-12, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(mom_p["m_h"] - mom_p["m_h_storage"], expected_rm_t, rtol=1e-12, atol=1e-9, err_msg=form)
         assert np.all(mom_h["m_h_storage"] < mom_h["m_h"])
 
         fin_h = acc_h.finalize_budget(du, dv, consume=True)
@@ -1689,7 +1692,8 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
         np.testing.assert_allclose(fin_h["m_total_storage"], expected_total, rtol=1e-14, atol=1e-9, err_msg=form)
         np.testing.assert_allclose(fin_fn["m_total_storage"], expected_total, rtol=1e-14, atol=1e-9, err_msg=form)
 
-        # Two-T_ref invariance: shifting T_0 shifts m_h_storage and m_h identically
+        # Two-T_ref invariance: shifting T_0 shifts m_h_storage and m_h identically;
+        # for Atmospheric this equals -cp_dry * T_0 * m_dry (cancelling under dry-mass continuity).
         acc_t0 = fp.StreamingBudgetAccumulator.hybrid(
             ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=0.0, formulation=form
         )
@@ -1703,6 +1707,13 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
             atol=1e-6,
             err_msg=form,
         )
+        if form == "atmospheric":
+            np.testing.assert_allclose(
+                mom_h["m_h_storage"] - mom_t0["m_h_storage"],
+                -tc.cp_dry * t_ref_h * mom_t0["m_dry"],
+                rtol=1e-12,
+                atol=1e-6,
+            )
 
         # Shifting phis shifts m_h_storage by delta_phis * (m_dry + m_q)
         acc_zero = fp.StreamingBudgetAccumulator.hybrid(
@@ -1717,6 +1728,56 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
             rtol=1e-12,
             atol=1e-9,
         )
+
+    # Truncated column (p_top > 0) hydrostatic parity and explicit retv override
+    ak_trunc = ak.copy()
+    ak_trunc[0] = 500.0
+    p_half_trunc = ak_trunc[None, :] + bk[None, :] * ps[:, None]
+    dp_trunc = p_half_trunc[:, 1:] - p_half_trunc[:, :-1]
+    tc_retv = fp.ThermodynamicConstants(
+        rd=tc.rd,
+        rv=tc.rv,
+        retv=0.62,
+        g=tc.g,
+        cp_dry=tc.cp_dry,
+        cp_vapor=tc.cp_vapor,
+        c_liquid=tc.c_liquid,
+        lv=tc.lv,
+        t_ref=tc.t_ref,
+    )
+    acc_trunc = fp.StreamingBudgetAccumulator.hybrid(
+        ak_trunc,
+        bk,
+        ps,
+        phis=orog,
+        constants=tc_retv,
+        enthalpy_reference_temp=t_ref_h,
+        formulation="atmospheric",
+    )
+    for ks, ke in _bottom_up_ranges(nlev, 5):
+        acc_trunc.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
+    mom_trunc = acc_trunc.finalize()
+    r_moist_retv = tc_retv.rd * (1.0 + tc_retv.retv * q)
+    phi_top = orog.copy()
+    for k in range(nlev - 1, -1, -1):
+        phi_top = phi_top + r_moist_retv[:, k] * t[:, k] * np.log(p_half_trunc[:, k + 1] / p_half_trunc[:, k])
+    expected_trunc_rm_t = np.sum((dp_trunc / tc_retv.g) * r_moist_retv * t, axis=1)
+    expected_trunc_storage = (
+        np.sum((dp_trunc / tc_retv.g) * ((1.0 - q) * tc_retv.cp_dry * (t - t_ref_h) + orog[:, None]), axis=1)
+        - p_half_trunc[:, 0] * (phi_top - orog) / tc_retv.g
+    )
+    np.testing.assert_allclose(
+        mom_trunc["m_h"] - mom_trunc["m_h_storage"],
+        expected_trunc_rm_t,
+        rtol=1e-12,
+        atol=1e-9,
+    )
+    np.testing.assert_allclose(
+        mom_trunc["m_h_storage"],
+        expected_trunc_storage,
+        rtol=1e-12,
+        atol=1e-8,
+    )
 
     # Scaling g=1.0 scales m_h_storage and m_total_storage by tc.g
     tc_g1 = fp.ThermodynamicConstants(

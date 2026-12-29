@@ -1574,7 +1574,8 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
         let mut ref_f_hu_classic = vec![0.0_f64; ncol];
         let mut ref_f_hv_classic = vec![0.0_f64; ncol];
         let mut ref_phi_diff_storage = vec![0.0_f64; ncol];
-        let mut ref_phi_diff_classic = vec![0.0_f64; ncol];
+        let mut ref_m_hs_phis_atmo = vec![0.0_f64; ncol];
+        let mut ref_top_boundary_term = vec![0.0_f64; ncol];
         let mut ref_m_lq_folh = vec![0.0_f64; ncol];
         let mut ref_f_lqu_folh = vec![0.0_f64; ncol];
         let mut ref_f_lqv_folh = vec![0.0_f64; ncol];
@@ -1618,9 +1619,9 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
                     let h_c = (dry * custom_tc.cp_dry + q0 * custom_tc.c_liquid) * dt + phi_k;
                     let h_a = (dry * custom_tc.cp_dry) * dt + phi_k;
                     let h_k = custom_tc.cp_dry * dt + phi_k;
-                    let hs_c = h_c - dry * custom_tc.rd * t0;
-                    let hs_a = h_a - dry * custom_tc.rd * t0;
-                    let hs_k = h_k - custom_tc.rd * t0;
+                    let hs_c = h_c - rt;
+                    let hs_a = h_a - rt;
+                    let hs_k = h_k - rt;
                     let dh = q0 * custom_tc.c_liquid * dt;
 
                     let lv_t = folh_with_constants(t0, 0.0, &custom_tc).unwrap();
@@ -1641,8 +1642,15 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
                     ref_m_hs_classic[j] += hs_k * w;
                     ref_f_hu_classic[j] += h_k * u0 * w;
                     ref_f_hv_classic[j] += h_k * v0 * w;
-                    ref_phi_diff_storage[j] += (dry * custom_tc.rd * t0) * w;
-                    ref_phi_diff_classic[j] += (custom_tc.rd * t0) * w;
+                    ref_phi_diff_storage[j] += rt * w;
+                    ref_m_hs_phis_atmo[j] += ((dry * custom_tc.cp_dry) * dt + orog[j]) * w;
+                    if k == 0 {
+                        ref_top_boundary_term[j] = if p_top <= 0.1 {
+                            (core::f64::consts::LN_2 - 1.0) * p_bot * rt * inv_g
+                        } else {
+                            -p_top * (phi_b - orog[j]) * inv_g
+                        };
+                    }
                     ref_m_lq_folh[j] += lq_f * w;
                     ref_f_lqu_folh[j] += lq_f * u0 * w;
                     ref_f_lqv_folh[j] += lq_f * v0 * w;
@@ -1765,8 +1773,9 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
             assert_close_slice(&mom_k.f_lq_u, &ref_f_lqu_const, 1e-12, 1e-5, tag);
             assert_close_slice(&mom_k.f_lq_v, &ref_f_lqv_const, 1e-12, 1e-5, tag);
 
-            // Exact First-Law enthalpy-minus-internal-energy identity (R * T with absolute T)
-            // and m_total_storage parity across all 3 formulations.
+            // Exact Moist First-Law enthalpy-minus-internal-energy identity
+            // (R_m * T with absolute T) and hydrostatic h - R_m*T + Phi vs h_sens + Phi_s
+            // parity across all 3 formulations.
             let diff_phi_c: Vec<f64> = mom_c
                 .m_h
                 .iter()
@@ -1787,7 +1796,19 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
                 .collect();
             assert_close_slice(&diff_phi_c, &ref_phi_diff_storage, 1e-12, 1e-6, tag);
             assert_close_slice(&diff_phi_a, &ref_phi_diff_storage, 1e-12, 1e-6, tag);
-            assert_close_slice(&diff_phi_k, &ref_phi_diff_classic, 1e-12, 1e-6, tag);
+            assert_close_slice(&diff_phi_k, &ref_phi_diff_storage, 1e-12, 1e-6, tag);
+            let ref_atmo_telescoped: Vec<f64> = ref_m_hs_phis_atmo
+                .iter()
+                .zip(&ref_top_boundary_term)
+                .map(|(a, b)| a + b)
+                .collect();
+            assert_close_slice(
+                &mom_a.m_h_storage,
+                &ref_atmo_telescoped,
+                1e-12,
+                1e-6,
+                "hydrostatic h_sens + Phi_s parity",
+            );
             for j in 0..ncol {
                 assert!(
                     mom_c.m_h_storage[j] < mom_c.m_h[j]
@@ -1850,7 +1871,108 @@ fn test_budget_formulations_hybrid_and_pressure_parity() {
                         .map(|(a, b)| a - b)
                         .collect();
                     assert_close_slice(&d_mhs, &d_mh, 1e-12, 1e-6, "T_ref shift invariance");
+                    if form == BudgetFormulation::Atmospheric {
+                        let expected_atmo_shift: Vec<f64> = mom0
+                            .m_dry
+                            .iter()
+                            .map(|md| -custom_tc.cp_dry * t_ref_h * md)
+                            .collect();
+                        assert_close_slice(
+                            &d_mhs,
+                            &expected_atmo_shift,
+                            1e-12,
+                            1e-6,
+                            "Atmospheric T_ref shift equals -cp_dry * T_0 * m_dry",
+                        );
+                    }
                 }
+
+                // Truncated column (p_top > 0) exact hydrostatic h - R_m*T + Phi vs h_sens + Phi_s
+                // parity after accounting for the exact -p_top * (Phi_top - Phi_s) / g boundary term,
+                // plus explicit retv override propagation.
+                let mut ak_trunc = ak.clone();
+                ak_trunc[0] = 500.0;
+                let tc_retv = ThermodynamicConstants {
+                    retv: 0.62,
+                    ..custom_tc
+                };
+                let cfg_trunc = BudgetConfig {
+                    divide_by_g: true,
+                    skipna: false,
+                    enthalpy_reference_temp: Some(t_ref_h),
+                    input_itemsize: 8,
+                    formulation: BudgetFormulation::Atmospheric,
+                };
+                let mut acc_trunc = StreamingBudgetAccumulator::new_hybrid(
+                    &ak_trunc,
+                    &bk,
+                    &ps,
+                    Some(&orog),
+                    tc_retv,
+                    cfg_trunc,
+                )
+                .unwrap();
+                for (ks, ke) in chunk_ranges_bottom_up(nlev, cl) {
+                    let uc = slice_chunk(&u, n_outer, nlev, n_inner, ks, ke);
+                    let vc = slice_chunk(&v, n_outer, nlev, n_inner, ks, ke);
+                    let qc = slice_chunk(&q, n_outer, nlev, n_inner, ks, ke);
+                    let tc_c = slice_chunk(&t, n_outer, nlev, n_inner, ks, ke);
+                    acc_trunc
+                        .update_hybrid_chunk::<f64, f64>(
+                            ks, ke, &uc, &vc, &qc, &tc_c, None, n_outer, n_inner,
+                        )
+                        .unwrap();
+                }
+                let mom_trunc = acc_trunc.finalize().unwrap();
+                let mut ref_trunc_storage = vec![0.0_f64; ncol];
+                let mut ref_trunc_rm_t = vec![0.0_f64; ncol];
+                for o in 0..n_outer {
+                    for ci in 0..n_inner {
+                        let j = o * n_inner + ci;
+                        let mut phi_b = orog[j];
+                        for k in (0..nlev).rev() {
+                            let p_top = ak_trunc[k] + bk[k] * ps[j];
+                            let p_bot = ak_trunc[k + 1] + bk[k + 1] * ps[j];
+                            let dp = p_bot - p_top;
+                            let lr = (p_bot / p_top).ln();
+                            let idx = if n_inner == 1 {
+                                j * nlev + k
+                            } else {
+                                (o * nlev + k) * n_inner + ci
+                            };
+                            let q0 = q[idx];
+                            let t0 = t[idx];
+                            let rm = tc_retv.rd * (1.0 + tc_retv.retv * q0);
+                            phi_b += rm * t0 * lr;
+                            let w = dp / tc_retv.g;
+                            ref_trunc_rm_t[j] += rm * t0 * w;
+                            ref_trunc_storage[j] +=
+                                ((1.0 - q0) * tc_retv.cp_dry * (t0 - t_ref_h) + orog[j]) * w;
+                        }
+                        let p_top_col = ak_trunc[0] + bk[0] * ps[j];
+                        ref_trunc_storage[j] -= p_top_col * (phi_b - orog[j]) / tc_retv.g;
+                    }
+                }
+                let diff_trunc: Vec<f64> = mom_trunc
+                    .m_h
+                    .iter()
+                    .zip(&mom_trunc.m_h_storage)
+                    .map(|(h, hs)| h - hs)
+                    .collect();
+                assert_close_slice(
+                    &diff_trunc,
+                    &ref_trunc_rm_t,
+                    1e-12,
+                    1e-6,
+                    "explicit retv R_m*T",
+                );
+                assert_close_slice(
+                    &mom_trunc.m_h_storage,
+                    &ref_trunc_storage,
+                    1e-12,
+                    1e-6,
+                    "truncated p_top>0 hydrostatic boundary parity",
+                );
 
                 // divide_by_g: false scales m_h_storage and m_total_storage by custom_tc.g.
                 let cfg_nog = BudgetConfig {
