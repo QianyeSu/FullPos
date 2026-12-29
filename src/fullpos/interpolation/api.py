@@ -44,6 +44,8 @@ from ..metadata import (
 from ..surface import masked_regrid_values
 from ._geom_cache import use_prepared_geom
 from ._grid_utils import (
+    _CF_LAT_ATTRS,
+    _CF_LON_ATTRS,
     _copy_non_horiz_coords,
     _copy_skipped_non_horiz_vars,
     _grid_horiz_shape,
@@ -839,6 +841,12 @@ def _regrid_impl(
     num_threads: int | None = None,
     **method_kwargs: Any,
 ) -> Any:
+    if is_xarray(target_grid):
+        from ..metadata import resolve_target_grid
+
+        target_grid = resolve_target_grid(obj, target_grid)
+    if source_grid is not None and is_xarray(source_grid):
+        source_grid = resolve_source_grid(obj, source_grid)
     if is_xarray(obj) and _is_dask_xarray(obj):
         return _regrid_chunked(
             obj,
@@ -1913,7 +1921,10 @@ def _assign_regular_latlon_dims(out, *, latitudes: np.ndarray, longitudes: np.nd
         rename["target_x"] = "longitude"
     if rename:
         out = out.drop_vars(["latitude", "longitude"], errors="ignore").rename(rename)
-    return out.assign_coords(latitude=latitudes, longitude=longitudes)
+    return out.assign_coords(
+        latitude=("latitude", latitudes, dict(_CF_LAT_ATTRS)),
+        longitude=("longitude", longitudes, dict(_CF_LON_ATTRS)),
+    )
 
 
 def _regular_ll_attrs(
