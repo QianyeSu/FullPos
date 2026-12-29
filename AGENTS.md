@@ -233,6 +233,7 @@ Every vertical kernel and streaming accumulator accepts `constants=` (accepting 
 ## 6. Build & Test Hygiene
 
 - **Pure-Python / Docs checks**: Always invoke Python with `PYTHONDONTWRITEBYTECODE=1 python3 -B ...` to avoid writing `__pycache__` / `.pyc` files.
+- **CI & supply-chain guardrails**: Run `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/check_ci_guardrails.py` locally (optionally with `--base-ref origin/main` for PR-diff checks) to enforce workflow action SHA pins, digest-pinned Dockerfiles, `rust-toolchain.toml` alignment, zero `:latest` / `curl | sh` regressions, lazy-import boundaries, and privacy scans.
 - **Test command**: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest --noconftest -p no:cacheprovider -q tests/`
 - **Rust workspace tests**: `RUSTFLAGS="-D warnings" PROPTEST_CASES=128 cargo test --release --workspace --exclude fullpos-py`
 - **Default PR CI matrix & wheel size gate**: Public non-docs pull requests run `python-test` on `ubuntu-24.04` (Python `3.10` and `3.12`) and `windows-latest` (Python `3.12`), and `rust-test` on `ubuntu-24.04` with `PROPTEST_CASES=128` (`256` on `main`, `schedule`, and `full-ci`-labeled PRs, which also promote to the full 4-OS / 6-cell matrix). Private repositories stay on Linux-only cells (`ubuntu-24.04` Python `3.10` and `3.12`) unless `workflow_dispatch` sets `full_matrix=true`. Every `python-test` cell enforces a stripped release wheel size ceiling of `<= 9.25 MiB` (`9699328` bytes), `py.typed` / `_fullpos_rs.pyi` packaging, and zero Fortran/BLAS dynamic linkage.

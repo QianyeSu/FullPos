@@ -118,8 +118,9 @@ jobs:
         with:
           python-version: "3.12"
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: "1.101.0"
           components: rustfmt, clippy
 
       - if: github.event_name != 'schedule'
@@ -164,7 +165,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
 
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -225,7 +228,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.101.0"
 
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -280,13 +285,17 @@ jobs:
           fetch-depth: 0
 
       - name: Lint GitHub Actions workflows
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          ACTIONLINT_VERSION="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          TARBALL="$RUNNER_TEMP/actionlint/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
           mkdir -p "$RUNNER_TEMP/actionlint"
-          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP/actionlint"
-          tar -xzf "$RUNNER_TEMP/actionlint"/*_linux_amd64.tar.gz -C "$RUNNER_TEMP/actionlint" actionlint
+          curl --proto "=https" --tlsv1.2 -sSfL --retry 5 --retry-delay 2 \
+            -o "$TARBALL" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${TARBALL}" | sha256sum -c -
+          tar -xzf "$TARBALL" -C "$RUNNER_TEMP/actionlint" actionlint
           "$RUNNER_TEMP/actionlint/actionlint"
 
       - name: Privacy, lazy-import, and PR-diff architectural guardrails

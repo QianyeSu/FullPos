@@ -356,4 +356,54 @@ jobs:
 
 def test_live_workflows_pass_supply_chain_guardrail() -> None:
     assert guardrails.scan_workflow_supply_chain(REPO_ROOT) == []
+    assert guardrails.scan_dockerfile_supply_chain(REPO_ROOT) == []
+    assert guardrails.scan_rust_toolchain_consistency(REPO_ROOT) == []
+
+
+def test_dockerfile_and_rust_toolchain_guardrails(tmp_path: pathlib.Path) -> None:
+    bad_df = """
+FROM quay.io/pypa/manylinux2014_x86_64:latest
+ARG RUST_TOOLCHAIN=1.99.0
+RUN curl -sSf https://sh.rustup.rs | sh -s -- -y
+"""
+    df_errs = guardrails.check_dockerfile_supply_chain_source(
+        bad_df, ".github/docker/Dockerfile.bad"
+    )
+    assert any("unpinned Dockerfile base image" in e for e in df_errs)
+    assert any("mutable :latest container image" in e for e in df_errs)
+    assert any("unverified curl-to-shell pipe" in e for e in df_errs)
+
+    good_df = """
+FROM quay.io/pypa/manylinux2014_x86_64@sha256:f81113e126974508e12937930bb5a5bcee46584068c63bad39b0c2f55b9ed302 AS builder
+ARG RUST_TOOLCHAIN=1.101.0
+FROM builder
+RUN echo "ok"
+"""
+    assert (
+        guardrails.check_dockerfile_supply_chain_source(
+            good_df, ".github/docker/Dockerfile.good"
+        )
+        == []
+    )
+
+    (tmp_path / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "1.101.0"\nprofile = "minimal"\n',
+        encoding="utf-8",
+    )
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "ci.yml").write_text(
+        "steps:\n  - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master\n"
+        "    with:\n      toolchain: '1.99.0'\n",
+        encoding="utf-8",
+    )
+    docker_dir = tmp_path / ".github" / "docker"
+    docker_dir.mkdir(parents=True)
+    (docker_dir / "Dockerfile.manylinux2014_x86_64").write_text(
+        good_df.replace("1.101.0", "1.99.0"),
+        encoding="utf-8",
+    )
+    tc_errs = guardrails.scan_rust_toolchain_consistency(tmp_path)
+    assert any(".github/workflows/ci.yml:" in e for e in tc_errs)
+    assert any(".github/docker/Dockerfile.manylinux2014_x86_64:" in e for e in tc_errs)
 

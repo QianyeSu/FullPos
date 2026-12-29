@@ -1,0 +1,27 @@
+FROM quay.io/pypa/manylinux2014_aarch64@sha256:e4d7d26b1d37a6b0d7a81375578c40f30caeed714f4c4e4ef0d2bce2468dc8db
+
+ARG RUST_TOOLCHAIN=1.101.0
+ARG RUSTUP_VERSION=1.29.4
+ARG RUSTUP_SHA256=62688ed6e38d7331725d3d7d6029811188350be85d74f07f6edf22929a8a9125
+
+ENV RUSTUP_HOME="/root/.rustup" \
+    CARGO_HOME="/root/.cargo" \
+    PATH="/root/.cargo/bin:${PATH}"
+
+RUN set -euxo pipefail \
+    && curl --proto "=https" --tlsv1.2 -sSf --retry 5 --retry-delay 2 \
+        -o /tmp/rustup-init \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/aarch64-unknown-linux-gnu/rustup-init" \
+    && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" --no-modify-path \
+    && rm -f /tmp/rustup-init \
+    && rustc --version \
+    && cargo --version
+
+COPY requirements-build.txt /tmp/requirements-build.txt
+
+RUN set -euxo pipefail \
+    && /opt/python/cp312-cp312/bin/pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/requirements-build.txt \
+    && rm -f /tmp/requirements-build.txt \
+    && /opt/python/cp312-cp312/bin/maturin --version

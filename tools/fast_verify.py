@@ -66,6 +66,7 @@ GLOBAL_TRIGGER_GLOBS: tuple[str, ...] = (
     "Cargo.lock",
     "clippy.toml",
     "pyproject.toml",
+    "rust-toolchain.toml",
     ".cargo/*",
     ".cargo/**",
     ".github/workflows/ci.yml",

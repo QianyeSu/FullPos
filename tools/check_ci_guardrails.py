@@ -90,6 +90,13 @@ WORKFLOW_LATEST_IMAGE_RE = re.compile(r":latest(?=$|[\s'\"`,;)])")
 WORKFLOW_CURL_PIPE_SH_RE = re.compile(
     r"\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba|da|z)?sh\b"
 )
+DOCKER_FROM_RE = re.compile(
+    r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
+    re.IGNORECASE,
+)
+RUST_TOOLCHAIN_CHANNEL_RE = re.compile(r'^\s*channel\s*=\s*"([^"]+)"', re.MULTILINE)
+DOCKER_RUST_TOOLCHAIN_ARG_RE = re.compile(r"^\s*ARG\s+RUST_TOOLCHAIN=([^\s#]+)")
+WORKFLOW_TOOLCHAIN_INPUT_RE = re.compile(r"^\s*toolchain:\s*['\"]?([^'\"#\s]+)['\"]?")
 
 CPD_SKIP_DIRS = {"tests", "target", "extern", "archive"}
 PYTHON_TOKEN_RE = re.compile(
@@ -1074,6 +1081,137 @@ def scan_workflow_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_dockerfile_supply_chain_source(source: str, label: str) -> list[str]:
+    """Check one Dockerfile for unpinned FROM images, :latest tags, or curl|sh pipes."""
+    errors: list[str] = []
+    stages: set[str] = {"scratch"}
+    logical_start: int | None = None
+    logical_parts: list[str] = []
+
+    def _flush_logical() -> None:
+        nonlocal logical_start, logical_parts
+        if logical_start is not None and logical_parts:
+            combined = " ".join(logical_parts)
+            if WORKFLOW_CURL_PIPE_SH_RE.search(combined):
+                errors.append(
+                    f"unverified curl-to-shell pipe in Dockerfile: {label}:{logical_start}: "
+                    f"{combined.strip()}"
+                )
+        logical_start = None
+        logical_parts = []
+
+    for lineno, line in enumerate(source.splitlines(), 1):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            _flush_logical()
+            continue
+
+        from_match = DOCKER_FROM_RE.match(line)
+        if from_match:
+            image = from_match.group(1)
+            alias = from_match.group(2)
+            if image.lower() not in stages and not WORKFLOW_DOCKER_DIGEST_RE.search(image):
+                errors.append(
+                    f"unpinned Dockerfile base image: {label}:{lineno}: {image} "
+                    "(pin to an immutable @sha256:<digest>)"
+                )
+            if alias:
+                stages.add(alias.lower())
+
+        code_line = re.sub(r"\s+#.*$", "", line)
+        if WORKFLOW_LATEST_IMAGE_RE.search(code_line):
+            errors.append(
+                f"mutable :latest container image in Dockerfile: {label}:{lineno}: "
+                f"{code_line.strip()}"
+            )
+
+        if logical_start is None:
+            logical_start = lineno
+        if code_line.rstrip().endswith("\\"):
+            logical_parts.append(code_line.rstrip()[:-1].strip())
+        else:
+            logical_parts.append(code_line.strip())
+            _flush_logical()
+
+    _flush_logical()
+    return errors
+
+
+def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
+    """Fail if any .github/docker/Dockerfile* uses unpinned FROM images, :latest, or curl|sh."""
+    docker_dir = root / ".github" / "docker"
+    if not docker_dir.is_dir():
+        return []
+    errors: list[str] = []
+    dockerfiles = sorted(
+        p
+        for p in docker_dir.iterdir()
+        if p.is_file() and (p.name.startswith("Dockerfile") or p.name.endswith(".Dockerfile"))
+    )
+    for path in dockerfiles:
+        rel = path.relative_to(root).as_posix()
+        source = path.read_text(encoding="utf-8")
+        errors.extend(check_dockerfile_supply_chain_source(source, rel))
+    return errors
+
+
+def scan_rust_toolchain_consistency(root: pathlib.Path) -> list[str]:
+    """Verify rust-toolchain.toml pins an explicit version aligned with workflows and Dockerfiles."""
+    toolchain_path = root / "rust-toolchain.toml"
+    if not toolchain_path.is_file():
+        return []
+    text = toolchain_path.read_text(encoding="utf-8")
+    m = RUST_TOOLCHAIN_CHANNEL_RE.search(text)
+    if m is None:
+        return ["rust-toolchain.toml must declare an explicit channel = \"<version>\""]
+    channel = m.group(1).strip()
+    if channel in {"stable", "beta", "nightly"} or not re.match(r"^\d+\.\d+\.\d+$", channel):
+        return [
+            f"rust-toolchain.toml channel must be an explicit X.Y.Z release, got {channel!r}"
+        ]
+
+    errors: list[str] = []
+    workflows_dir = root / ".github" / "workflows"
+    if workflows_dir.is_dir():
+        for path in sorted(workflows_dir.iterdir()):
+            if not (path.is_file() and path.suffix in {".yml", ".yaml"}):
+                continue
+            rel = path.relative_to(root).as_posix()
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for idx, line in enumerate(lines):
+                uses_match = WORKFLOW_USES_RE.match(line)
+                if not uses_match or not uses_match.group(1).startswith("dtolnay/rust-toolchain@"):
+                    continue
+                found_tc: str | None = None
+                for look_ahead in lines[idx + 1 : idx + 8]:
+                    if WORKFLOW_USES_RE.match(look_ahead) or look_ahead.lstrip().startswith("- "):
+                        break
+                    tc_match = WORKFLOW_TOOLCHAIN_INPUT_RE.match(look_ahead)
+                    if tc_match:
+                        found_tc = tc_match.group(1)
+                        break
+                if found_tc != channel:
+                    errors.append(
+                        f"rust-toolchain mismatch: {rel}:{idx + 1}: "
+                        f"dtolnay/rust-toolchain uses {found_tc!r}, expected {channel!r} from rust-toolchain.toml"
+                    )
+
+    docker_dir = root / ".github" / "docker"
+    if docker_dir.is_dir():
+        for path in sorted(docker_dir.iterdir()):
+            if not (path.is_file() and (path.name.startswith("Dockerfile") or path.name.endswith(".Dockerfile"))):
+                continue
+            rel = path.relative_to(root).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                arg_match = DOCKER_RUST_TOOLCHAIN_ARG_RE.match(line)
+                if arg_match and arg_match.group(1) != channel:
+                    errors.append(
+                        f"rust-toolchain mismatch: {rel}:{lineno}: "
+                        f"ARG RUST_TOOLCHAIN={arg_match.group(1)!r}, expected {channel!r} from rust-toolchain.toml"
+                    )
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1087,6 +1225,8 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
+    errors.extend(scan_dockerfile_supply_chain(root))
+    errors.extend(scan_rust_toolchain_consistency(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))
