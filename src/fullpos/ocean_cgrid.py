@@ -107,7 +107,9 @@ def _normalize_north_fold(north_fold: str) -> str:
     raise ValueError(f"unknown north_fold {north_fold!r}; expected 'none', 'T', or 'F'")
 
 
-def _extract_grid_latlon_deg(grid_obj: Any, expected_shape: tuple[int, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+def _extract_grid_latlon_deg(
+    grid_obj: Any, expected_shape: tuple[int, int] | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     if isinstance(grid_obj, CurvilinearGrid):
         la, lo = grid_obj.lats_2d, grid_obj.lons_2d
     elif isinstance(grid_obj, ProjectedGrid):
@@ -128,7 +130,9 @@ def _extract_grid_latlon_deg(grid_obj: Any, expected_shape: tuple[int, int] | No
 
 
 def _coerce_2d_f64(val: Any, name: str, expected_shape: tuple[int, int]) -> np.ndarray:
-    arr = np.ascontiguousarray(np.asarray(val.values if is_dataarray(val) else val, dtype=np.float64))
+    arr = np.ascontiguousarray(
+        np.asarray(val.values if is_dataarray(val) else val, dtype=np.float64)
+    )
     if arr.shape != expected_shape:
         raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
     return arr
@@ -245,7 +249,9 @@ class ArakawaCGrid:
             if t_lat is not None or t_lon is not None:
                 raise ValueError("pass either t_lat/t_lon or t_grid, not both")
             src_t_grid: Any = t_grid
-        elif isinstance(t_lat, (CurvilinearGrid, ProjectedGrid, RegularLatLonGrid)) and t_lon is None:
+        elif (
+            isinstance(t_lat, (CurvilinearGrid, ProjectedGrid, RegularLatLonGrid)) and t_lon is None
+        ):
             src_t_grid = t_lat
         else:
             src_t_grid = None
@@ -557,9 +563,7 @@ def _resolve_dataset_pair(
             raise KeyError(f"vector variable(s) not found in Dataset: {missing}")
         return uk, vk
     matches = [
-        (un, vn)
-        for un, vn in _CANONICAL_CGRID_PAIRS
-        if un in ds.data_vars and vn in ds.data_vars
+        (un, vn) for un, vn in _CANONICAL_CGRID_PAIRS if un in ds.data_vars and vn in ds.data_vars
     ]
     if len(matches) == 1:
         return matches[0]
@@ -567,12 +571,12 @@ def _resolve_dataset_pair(
         raise ValueError(
             f"multiple vector pairs found in Dataset {matches}; specify u_name= and v_name="
         )
-    raise ValueError(
-        "could not infer ocean vector pair from Dataset; specify u_name= and v_name="
-    )
+    raise ValueError("could not infer ocean vector pair from Dataset; specify u_name= and v_name=")
 
 
-def _extract_cgrid_da_dims(da: xr.DataArray, shape: tuple[int, int]) -> tuple[tuple[str, str], list[str]]:
+def _extract_cgrid_da_dims(
+    da: xr.DataArray, shape: tuple[int, int]
+) -> tuple[tuple[str, str], list[str]]:
     if da.ndim < 2 or da.shape[-2:] != shape:
         for i in range(da.ndim - 1):
             for j in range(i + 1, da.ndim):
@@ -681,7 +685,11 @@ def _prepare_e3_array(
     if arr.ndim == expected_ndim:
         if da_shape is not None and arr.shape != da_shape and arr.shape == leading_shape + shape:
             return arr
-        eff_axis = da_haxis if (da_haxis is not None and (da_shape is None or arr.shape == da_shape)) else axis
+        eff_axis = (
+            da_haxis
+            if (da_haxis is not None and (da_shape is None or arr.shape == da_shape))
+            else axis
+        )
         norm_axis = _normalize_horizontal_axes(arr.ndim, 2, eff_axis)
         if norm_axis != (arr.ndim - 2, arr.ndim - 1):
             if is_dask:
@@ -800,7 +808,10 @@ def _extract_e3_block(
         if kind == "2d":
             resolved[key] = arr_np
         else:
-            sl = tuple(slice(loc[i][0], loc[i][1]) for i in range(lead_ndim)) + (slice(None), slice(None))
+            sl = tuple(slice(loc[i][0], loc[i][1]) for i in range(lead_ndim)) + (
+                slice(None),
+                slice(None),
+            )
             resolved[key] = np.ascontiguousarray(arr_np[sl], dtype=np.float64)
     for (key, is_2d), blk in zip(dask_e3_meta, extra_blks, strict=False):
         arr_b = np.asarray(blk, dtype=np.float64)
@@ -854,7 +865,9 @@ def _lazy_map_cgrid_vector(
     return stacked[0], stacked[1]
 
 
-def _move_lazy_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tuple[int, ...] | None, n_h: int) -> Any:
+def _move_lazy_h_from_end(
+    arr: Any, tgt_shape: tuple[int, ...], moved_back: tuple[int, ...] | None, n_h: int
+) -> Any:
     if moved_back is None:
         return arr
     mod: Any
@@ -999,11 +1012,7 @@ def _run_cgrid_slabbed(
         }
         with scoped_threads(num_threads):
             res = kernel_fn(u_c, v_c, e3_c)
-        return (
-            (np.asarray(res[0]), np.asarray(res[1]))
-            if n_outputs == 2
-            else np.asarray(res)
-        )
+        return (np.asarray(res[0]), np.asarray(res[1])) if n_outputs == 2 else np.asarray(res)
 
     u_flat, u_ok = _flatten_leading_no_copy(u_m, n_outer, src_shape)
     v_flat, v_ok = _flatten_leading_no_copy(v_m, n_outer, src_shape)
@@ -1077,7 +1086,9 @@ def _dispatch_cgrid_op(
         dask_e3_meta = [(k, is_2d) for k, _, is_2d in dask_e3]
         lead_ndim = len(leading_shape)
 
-        def _block(ub: np.ndarray, vb: np.ndarray, *extra: np.ndarray, block_info: Any = None) -> np.ndarray:
+        def _block(
+            ub: np.ndarray, vb: np.ndarray, *extra: np.ndarray, block_info: Any = None
+        ) -> np.ndarray:
             loc = block_info[0]["array-location"]
             e3_res = _extract_e3_block(np_e3, dask_e3_meta, extra, loc, lead_ndim)
             blk_lead = tuple(int(s) for s in ub.shape[:-2])
@@ -1181,9 +1192,7 @@ def _preserve_ds_gm_coords(
         return
     referenced = _referenced_grid_mapping_names(src_ds)
     for cname, coord in src_ds.coords.items():
-        if coord.ndim == 0 and is_grid_mapping_coord(
-            cname, coord, referenced_names=referenced
-        ):
+        if coord.ndim == 0 and is_grid_mapping_coord(cname, coord, referenced_names=referenced):
             dst_coords[str(cname)] = getattr(coord, "variable", coord)
 
 
@@ -1326,7 +1335,9 @@ def cgrid_divergence(
             num_threads=num_threads,
         )
         xr = import_xarray()
-        coords, attrs, _ = _cgrid_coords_and_gm(u_t, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs)
+        coords, attrs, _ = _cgrid_coords_and_gm(
+            u_t, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs
+        )
         attrs["standard_name"] = "divergence_of_sea_water_velocity"
         attrs["long_name"] = "Horizontal divergence on Arakawa-C T-grid"
         attrs["units"] = "s-1"
@@ -1430,7 +1441,9 @@ def cgrid_vorticity(
         )
         xr = import_xarray()
         assert cg.f_lat is not None and cg.f_lon is not None
-        coords, attrs, _ = _cgrid_coords_and_gm(u_t, lead_u, cg.f_lat, cg.f_lon, keep_attrs=keep_attrs)
+        coords, attrs, _ = _cgrid_coords_and_gm(
+            u_t, lead_u, cg.f_lat, cg.f_lon, keep_attrs=keep_attrs
+        )
         attrs["standard_name"] = "ocean_relative_vorticity"
         attrs["long_name"] = "Relative vorticity on Arakawa-C F-grid"
         attrs["units"] = "s-1"
@@ -1561,12 +1574,18 @@ def cgrid_to_agrid(
         hist = f"fullpos cgrid_to_agrid grid={cg.name} weighting={weighting} rotate={rotate_to_geographic}"
 
         def _make_da(src_da: xr.DataArray, arr: Any, default_name: str) -> xr.DataArray:
-            coords, attrs, _ = _cgrid_coords_and_gm(src_da, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs)
+            coords, attrs, _ = _cgrid_coords_and_gm(
+                src_da, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs
+            )
             attrs["GRIB_uvRelativeToGrid"] = 0 if rotate_to_geographic else 1
             attrs["fullpos_grid_kind"] = "arakawa_c_agrid"
             attrs = append_history(attrs, hist)
             return xr_mod.DataArray(
-                arr, dims=(*lead_u, "y", "x"), coords=coords, name=src_da.name or default_name, attrs=attrs
+                arr,
+                dims=(*lead_u, "y", "x"),
+                coords=coords,
+                name=src_da.name or default_name,
+                attrs=attrs,
             )
 
         return _make_da(u_t, ua, "u"), _make_da(v_t, va, "v")
@@ -1687,13 +1706,29 @@ def agrid_to_cgrid(
         assert cg.u_lat is not None and cg.u_lon is not None
         assert cg.v_lat is not None and cg.v_lon is not None
         hist = f"fullpos agrid_to_cgrid grid={cg.name} geographic={geographic}"
-        u_lat_n, u_lon_n = ("latitude_u", "longitude_u") if _staggered_ds_coords else ("latitude", "longitude")
-        v_lat_n, v_lon_n = ("latitude_v", "longitude_v") if _staggered_ds_coords else ("latitude", "longitude")
+        u_lat_n, u_lon_n = (
+            ("latitude_u", "longitude_u") if _staggered_ds_coords else ("latitude", "longitude")
+        )
+        v_lat_n, v_lon_n = (
+            ("latitude_v", "longitude_v") if _staggered_ds_coords else ("latitude", "longitude")
+        )
         c_u, a_u, _ = _cgrid_coords_and_gm(
-            u_t, lead_u, cg.u_lat, cg.u_lon, keep_attrs=keep_attrs, lat_name=u_lat_n, lon_name=u_lon_n
+            u_t,
+            lead_u,
+            cg.u_lat,
+            cg.u_lon,
+            keep_attrs=keep_attrs,
+            lat_name=u_lat_n,
+            lon_name=u_lon_n,
         )
         c_v, a_v, _ = _cgrid_coords_and_gm(
-            v_t, lead_v, cg.v_lat, cg.v_lon, keep_attrs=keep_attrs, lat_name=v_lat_n, lon_name=v_lon_n
+            v_t,
+            lead_v,
+            cg.v_lat,
+            cg.v_lon,
+            keep_attrs=keep_attrs,
+            lat_name=v_lat_n,
+            lon_name=v_lon_n,
         )
         for attrs in (a_u, a_v):
             attrs["GRIB_uvRelativeToGrid"] = 1
@@ -2000,7 +2035,9 @@ def regrid_staggered_vector(
             method=f"{method}:cgrid_vector_3d",
         )
 
-        def _build_out_da(src_da: xr.DataArray, arr: np.ndarray, default_name: str, is_u: bool) -> xr.DataArray:
+        def _build_out_da(
+            src_da: xr.DataArray, arr: np.ndarray, default_name: str, is_u: bool
+        ) -> xr.DataArray:
             coords = _leading_coords(src_da, lead_u, drop_grid_mapping=True)
             if isinstance(parsed_tgt, ArakawaCGrid):
                 coords["y"] = np.arange(parsed_tgt.ny)
@@ -2008,11 +2045,21 @@ def regrid_staggered_vector(
                 lat2d = parsed_tgt.u_lat if is_u else parsed_tgt.v_lat
                 lon2d = parsed_tgt.u_lon if is_u else parsed_tgt.v_lon
                 if _staggered_ds_coords:
-                    lat_n, lon_n = ("latitude_u", "longitude_u") if is_u else ("latitude_v", "longitude_v")
+                    lat_n, lon_n = (
+                        ("latitude_u", "longitude_u") if is_u else ("latitude_v", "longitude_v")
+                    )
                 else:
                     lat_n, lon_n = ("latitude", "longitude")
-                coords[lat_n] = (("y", "x"), lat2d, {"standard_name": "latitude", "units": "degrees_north"})
-                coords[lon_n] = (("y", "x"), lon2d, {"standard_name": "longitude", "units": "degrees_east"})
+                coords[lat_n] = (
+                    ("y", "x"),
+                    lat2d,
+                    {"standard_name": "latitude", "units": "degrees_north"},
+                )
+                coords[lon_n] = (
+                    ("y", "x"),
+                    lon2d,
+                    {"standard_name": "longitude", "units": "degrees_east"},
+                )
             else:
                 coords.update(tgt_info["coords"])
 
@@ -2023,7 +2070,9 @@ def regrid_staggered_vector(
                 attrs["fullpos_grid_kind"] = "arakawa_c"
                 attrs["GRIB_uvRelativeToGrid"] = 1
                 if _staggered_ds_coords:
-                    attrs["coordinates"] = "latitude_u longitude_u" if is_u else "latitude_v longitude_v"
+                    attrs["coordinates"] = (
+                        "latitude_u longitude_u" if is_u else "latitude_v longitude_v"
+                    )
             else:
                 attrs = update_target_grid_attrs(attrs, parsed_tgt)
                 if isinstance(parsed_tgt, (ProjectedGrid, CurvilinearGrid)):

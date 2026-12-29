@@ -358,13 +358,15 @@ class _CloudOpticsMcicaDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> Any:
         """Diagnose Stoelinga-Warner hydrometeor visibility from variables in this ``Dataset``."""
-        rho_da, qr_da, qi_da, qs_da, qg_da = self._resolve_ds((
-            (rho, ("rho", "air_density", "density"), "rho"),
-            (qr, ("qr", "q_rain", "crwc"), "qr"),
-            (qi, ("qi", "q_ice", "ciwc"), "qi"),
-            (qs, ("qs", "q_snow", "cswc"), "qs"),
-            (qg, ("qg", "q_graupel", "cgrwc", "grwc"), "qg"),
-        ))
+        rho_da, qr_da, qi_da, qs_da, qg_da = self._resolve_ds(
+            (
+                (rho, ("rho", "air_density", "density"), "rho"),
+                (qr, ("qr", "q_rain", "crwc"), "qr"),
+                (qi, ("qi", "q_ice", "ciwc"), "qi"),
+                (qs, ("qs", "q_snow", "cswc"), "qs"),
+                (qg, ("qg", "q_graupel", "cgrwc", "grwc"), "qg"),
+            )
+        )
         return self._call_physics(
             "diagnose_hydrometeor_visibility",
             rho_da,
@@ -443,15 +445,17 @@ class _CloudOpticsMcicaDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Diagnose ACRANEB cloud optics from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (pdelp, ("pdelp", "delp", "dp"), "pdelp"),
-            (pneb, ("pneb", "neb", "cc", "cloud_frac", "a"), "pneb"),
-            (pqi, ("pqi", "qi", "q_ice", "ciwc"), "pqi"),
-            (pql, ("pql", "ql", "q_liq", "clwc"), "pql"),
-            (pr, ("pr", "r", "r_moist"), "pr"),
-            (paprsf, ("paprsf", "pap", "p", "pressure", "pres"), "paprsf"),
-            (pt, ("pt", "t", "temperature", "temp"), "pt"),
-        ))
+        req = self._resolve_ds(
+            (
+                (pdelp, ("pdelp", "delp", "dp"), "pdelp"),
+                (pneb, ("pneb", "neb", "cc", "cloud_frac", "a"), "pneb"),
+                (pqi, ("pqi", "qi", "q_ice", "ciwc"), "pqi"),
+                (pql, ("pql", "ql", "q_liq", "clwc"), "pql"),
+                (pr, ("pr", "r", "r_moist"), "pr"),
+                (paprsf, ("paprsf", "pap", "p", "pressure", "pres"), "paprsf"),
+                (pt, ("pt", "t", "temperature", "temp"), "pt"),
+            )
+        )
         return self._call_physics(
             "diagnose_ac_cloud_model",
             *req,
@@ -495,16 +499,18 @@ class _CloudOpticsMcicaDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Diagnose ACRANEB2 cloud optics from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (pdelp, ("pdelp", "delp", "dp"), "pdelp"),
-            (pneb, ("pneb", "neb", "cc", "cloud_frac", "a"), "pneb"),
-            (pqi, ("pqi", "qi", "q_ice", "ciwc"), "pqi"),
-            (pql, ("pql", "ql", "q_liq", "clwc"), "pql"),
-            (pr, ("pr", "r", "r_moist"), "pr"),
-            (paprsf, ("paprsf", "pap", "p", "pressure", "pres"), "paprsf"),
-            (pt, ("pt", "t", "temperature", "temp"), "pt"),
-            (pdeosa, ("pdeosa", "deosa"), "pdeosa"),
-        ))
+        req = self._resolve_ds(
+            (
+                (pdelp, ("pdelp", "delp", "dp"), "pdelp"),
+                (pneb, ("pneb", "neb", "cc", "cloud_frac", "a"), "pneb"),
+                (pqi, ("pqi", "qi", "q_ice", "ciwc"), "pqi"),
+                (pql, ("pql", "ql", "q_liq", "clwc"), "pql"),
+                (pr, ("pr", "r", "r_moist"), "pr"),
+                (paprsf, ("paprsf", "pap", "p", "pressure", "pres"), "paprsf"),
+                (pt, ("pt", "t", "temperature", "temp"), "pt"),
+                (pdeosa, ("pdeosa", "deosa"), "pdeosa"),
+            )
+        )
         return self._call_physics(
             "diagnose_ac_cloud_model2",
             *req,
@@ -555,19 +561,21 @@ class _CloudOpticsMcicaDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Generate McICA cloud subcolumns from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (pnua, ("pnua", "cc", "cloud_frac", "a"), "pnua"),
-            (pliqwcin, ("pliqwcin", "ql", "q_liq", "clwc"), "pliqwcin"),
-            (picewcin, ("picewcin", "qi", "q_ice", "ciwc"), "picewcin"),
-            (psnowcin, ("psnowcin", "qs", "q_snow", "cswc"), "psnowcin"),
-            (prlc_cf, ("prlc_cf", "rlc_cf"), "prlc_cf"),
-            (prlc_cw, ("prlc_cw", "rlc_cw"), "prlc_cw"),
-            (pglat, ("pglat", "lat", "latitude"), "pglat"),
-            (pglon, ("pglon", "lon", "longitude"), "pglon"),
-            (psigma_qcw, ("psigma_qcw", "sigma_qcw"), "psigma_qcw"),
-            (pt, ("pt", "t", "temperature", "temp"), "pt"),
-            (pap, ("pap", "p", "pressure", "pres"), "pap"),
-        ))
+        req = self._resolve_ds(
+            (
+                (pnua, ("pnua", "cc", "cloud_frac", "a"), "pnua"),
+                (pliqwcin, ("pliqwcin", "ql", "q_liq", "clwc"), "pliqwcin"),
+                (picewcin, ("picewcin", "qi", "q_ice", "ciwc"), "picewcin"),
+                (psnowcin, ("psnowcin", "qs", "q_snow", "cswc"), "psnowcin"),
+                (prlc_cf, ("prlc_cf", "rlc_cf"), "prlc_cf"),
+                (prlc_cw, ("prlc_cw", "rlc_cw"), "prlc_cw"),
+                (pglat, ("pglat", "lat", "latitude"), "pglat"),
+                (pglon, ("pglon", "lon", "longitude"), "pglon"),
+                (psigma_qcw, ("psigma_qcw", "sigma_qcw"), "psigma_qcw"),
+                (pt, ("pt", "t", "temperature", "temp"), "pt"),
+                (pap, ("pap", "p", "pressure", "pres"), "pap"),
+            )
+        )
         return self._call_physics(
             "diagnose_mcica_clouds",
             *req,
@@ -619,18 +627,20 @@ class _CloudOpticsMcicaDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Generate McICA cloud subcolumns from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (pzf, ("pzf", "zf", "dz"), "pzf"),
-            (pavg_cf, ("pavg_cf", "pnua", "cc", "cloud_frac", "a"), "pavg_cf"),
-            (pavg_qlw, ("pavg_qlw", "qlw"), "pavg_qlw"),
-            (pavg_qiw, ("pavg_qiw", "qiw"), "pavg_qiw"),
-            (pavg_qsw, ("pavg_qsw", "qsw"), "pavg_qsw"),
-            (pglat, ("pglat", "lat", "latitude"), "pglat"),
-            (pglon, ("pglon", "lon", "longitude"), "pglon"),
-            (prlc_cf, ("prlc_cf", "rlc_cf"), "prlc_cf"),
-            (prlc_cw, ("prlc_cw", "rlc_cw"), "prlc_cw"),
-            (psigma_qcw, ("psigma_qcw", "sigma_qcw"), "psigma_qcw"),
-        ))
+        req = self._resolve_ds(
+            (
+                (pzf, ("pzf", "zf", "dz"), "pzf"),
+                (pavg_cf, ("pavg_cf", "pnua", "cc", "cloud_frac", "a"), "pavg_cf"),
+                (pavg_qlw, ("pavg_qlw", "qlw"), "pavg_qlw"),
+                (pavg_qiw, ("pavg_qiw", "qiw"), "pavg_qiw"),
+                (pavg_qsw, ("pavg_qsw", "qsw"), "pavg_qsw"),
+                (pglat, ("pglat", "lat", "latitude"), "pglat"),
+                (pglon, ("pglon", "lon", "longitude"), "pglon"),
+                (prlc_cf, ("prlc_cf", "rlc_cf"), "prlc_cf"),
+                (prlc_cw, ("prlc_cw", "rlc_cw"), "prlc_cw"),
+                (psigma_qcw, ("psigma_qcw", "sigma_qcw"), "psigma_qcw"),
+            )
+        )
         return self._call_physics(
             "diagnose_mcica_generator",
             *req,

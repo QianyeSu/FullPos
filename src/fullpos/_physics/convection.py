@@ -167,8 +167,14 @@ _LINOX_PROFILE_ALIASES: dict[str, str] = {
 
 _CONV_FIELD_ATTRS: dict[str, dict[str, str]] = {
     "cell_area": {"units": "km2", "long_name": "Gaussian grid cell area"},
-    "cape_thetae": {"units": "J kg-1", "long_name": "Theta-e convective available potential energy"},
-    "mucape": {"units": "J kg-1", "long_name": "Most-unstable convective available potential energy"},
+    "cape_thetae": {
+        "units": "J kg-1",
+        "long_name": "Theta-e convective available potential energy",
+    },
+    "mucape": {
+        "units": "J kg-1",
+        "long_name": "Most-unstable convective available potential energy",
+    },
     "mlcape_50": {"units": "J kg-1", "long_name": "50 hPa mixed-layer CAPE"},
     "mlcape_100": {"units": "J kg-1", "long_name": "100 hPa mixed-layer CAPE"},
     "mucin": {"units": "J kg-1", "long_name": "Most-unstable convective inhibition"},
@@ -225,30 +231,54 @@ _CONV_FIELD_ATTRS: dict[str, dict[str, str]] = {
     "ktopc": {"units": "1", "long_name": "0-based radiation convective cloud top index"},
     "kbasec": {"units": "1", "long_name": "0-based radiation convective cloud base index"},
     "flash_total": {"units": "flashes km-2 day-1", "long_name": "Total lightning flash density"},
-    "flash_ctg": {"units": "flashes km-2 day-1", "long_name": "Cloud-to-ground lightning flash density"},
+    "flash_ctg": {
+        "units": "flashes km-2 day-1",
+        "long_name": "Cloud-to-ground lightning flash density",
+    },
     "ctop_height_km": {"units": "km", "long_name": "Convective cloud depth"},
-    "precip_max": {"units": "kg m-2 s-1", "long_name": "Column maximum convective precipitation flux"},
+    "precip_max": {
+        "units": "kg m-2 s-1",
+        "long_name": "Column maximum convective precipitation flux",
+    },
     "cloud_ice_kg_m2": {"units": "kg m-2", "long_name": "Column convective cloud ice path"},
-    "cold_depth_km": {"units": "km", "long_name": "Cold cloud depth between freezing level and top"},
+    "cold_depth_km": {
+        "units": "km",
+        "long_name": "Cold cloud depth between freezing level and top",
+    },
     "mean_updraft_w": {"units": "m s-1", "long_name": "Mean lightning updraft vertical velocity"},
     "charge_rate": {"units": "1", "long_name": "Convective charge separation proxy"},
     "ldlinox": {"units": "1", "long_name": "Lightning NOx eligibility mask"},
     "no_emission_3d": {"units": "kg NO m-2 s-1", "long_name": "3D lightning NO emission flux"},
-    "no_emission_2d": {"units": "kg NO m-2 s-1", "long_name": "Column-integrated lightning NO emission"},
+    "no_emission_2d": {
+        "units": "kg NO m-2 s-1",
+        "long_name": "Column-integrated lightning NO emission",
+    },
     "prfl": {"units": "kg m-2 s-1", "long_name": "Convective precipitation flux rate"},
     "mfd": {"units": "kg m-2 s-1", "long_name": "Convective downdraft mass flux"},
     "mfd_s": {"units": "J m-2 s-1", "long_name": "Convective downdraft dry static energy flux"},
     "mfd_q": {"units": "kg m-2 s-1", "long_name": "Convective downdraft moisture flux"},
-    "dmf_dp": {"units": "kg m-2 s-1", "long_name": "Convective downdraft precipitation flux difference"},
-    "dmf_de": {"units": "kg m-2 s-1", "long_name": "Convective downdraft net entrainment minus detrainment"},
-    "mfd_de_rate": {"units": "kg m-2 s-1", "long_name": "Convective downdraft detrainment mass-flux rate"},
+    "dmf_dp": {
+        "units": "kg m-2 s-1",
+        "long_name": "Convective downdraft precipitation flux difference",
+    },
+    "dmf_de": {
+        "units": "kg m-2 s-1",
+        "long_name": "Convective downdraft net entrainment minus detrainment",
+    },
+    "mfd_de_rate": {
+        "units": "kg m-2 s-1",
+        "long_name": "Convective downdraft detrainment mass-flux rate",
+    },
     "kine_d": {"units": "m2 s-2", "long_name": "Convective downdraft kinetic energy"},
     "kdtop": {"units": "1", "long_name": "0-based convective downdraft top level index"},
     "lddraf": {"units": "1", "long_name": "Active convective downdraft mask"},
     "s_uh": {"units": "J kg-1", "long_name": "Half-level updraft dry static energy"},
     "buo_h": {"units": "m s-2", "long_name": "Half-level updraft buoyancy"},
     "l_glac": {"units": "kg kg-1", "long_name": "Updraft frozen cloud water increment"},
-    "q_prcv": {"units": "kg kg-1", "long_name": "Simplified updraft convective precipitation content"},
+    "q_prcv": {
+        "units": "kg kg-1",
+        "long_name": "Simplified updraft convective precipitation content",
+    },
     "llgo_on": {"units": "1", "long_name": "Active simplified updraft continuation mask"},
     "kstup": {"units": "1", "long_name": "0-based simplified updraft starting level index"},
 }
@@ -284,9 +314,7 @@ def coerce_njkt_levels(njkt: NjktLevelsLike) -> NjktLevels | None:
         return njkt
     if isinstance(njkt, Mapping):
         return cls.from_mapping(njkt)
-    raise TypeError(
-        f"njkt must be NjktLevels, mapping, or None, got {type(njkt).__name__!r}"
-    )
+    raise TypeError(f"njkt must be NjktLevels, mapping, or None, got {type(njkt).__name__!r}")
 
 
 def _format_conv_history(
@@ -330,7 +358,9 @@ def _run_convection_column_op(
     full_items: Sequence[tuple[str, Any, str]],
     half_items: Sequence[tuple[str, Any, str]],
     sfc_items: Sequence[tuple[str, Any, str]],
-    kernel: Callable[[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]], dict[str, np.ndarray]],
+    kernel: Callable[
+        [dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]], dict[str, np.ndarray]
+    ],
     output_specs: Sequence[tuple[str, str, str]],
     vertical_dim: str | None,
     half_level_dim: str | None,
@@ -382,7 +412,11 @@ def _chunk_slice_2d(
     dtype: np.dtype[Any],
 ) -> np.ndarray:
     blk = _slice_3d_block(item, selection, dims=dims, vdim=vdim, v_axis=v_axis, k_slice=k_slice)
-    axis_in_blk = blk.dims.index(vdim) if (is_dataarray(item) and vdim is not None and hasattr(blk, "dims")) else v_axis
+    axis_in_blk = (
+        blk.dims.index(vdim)
+        if (is_dataarray(item) and vdim is not None and hasattr(blk, "dims"))
+        else v_axis
+    )
     return _chunk_to_2d(blk, axis_in_blk, dtype)
 
 
@@ -1065,20 +1099,48 @@ def _diagnose_lightning_streamed(
     aligned_qpf = None if pqpfroz is None else _align_3d_input(p, pqpfroz, p_shape, "pqpfroz")
 
     aligned_ph, ph_vdim = _align_half_level_input(
-        p, p_half, is_da=is_da, primary_shape=p_shape, v_axis=v_axis, nlev=nlev,
-        spatial_dims=spatial_dims, half_level_dim=half_level_dim, name="p_half",
+        p,
+        p_half,
+        is_da=is_da,
+        primary_shape=p_shape,
+        v_axis=v_axis,
+        nlev=nlev,
+        spatial_dims=spatial_dims,
+        half_level_dim=half_level_dim,
+        name="p_half",
     )
     aligned_gh, gh_vdim = _align_half_level_input(
-        p, geoh, is_da=is_da, primary_shape=p_shape, v_axis=v_axis, nlev=nlev,
-        spatial_dims=spatial_dims, half_level_dim=half_level_dim, name="geoh",
+        p,
+        geoh,
+        is_da=is_da,
+        primary_shape=p_shape,
+        v_axis=v_axis,
+        nlev=nlev,
+        spatial_dims=spatial_dims,
+        half_level_dim=half_level_dim,
+        name="geoh",
     )
     aligned_plcl, plcl_vdim = _align_half_level_input(
-        p, pfplcl, is_da=is_da, primary_shape=p_shape, v_axis=v_axis, nlev=nlev,
-        spatial_dims=spatial_dims, half_level_dim=half_level_dim, name="pfplcl",
+        p,
+        pfplcl,
+        is_da=is_da,
+        primary_shape=p_shape,
+        v_axis=v_axis,
+        nlev=nlev,
+        spatial_dims=spatial_dims,
+        half_level_dim=half_level_dim,
+        name="pfplcl",
     )
     aligned_plcn, plcn_vdim = _align_half_level_input(
-        p, pfplcn, is_da=is_da, primary_shape=p_shape, v_axis=v_axis, nlev=nlev,
-        spatial_dims=spatial_dims, half_level_dim=half_level_dim, name="pfplcn",
+        p,
+        pfplcn,
+        is_da=is_da,
+        primary_shape=p_shape,
+        v_axis=v_axis,
+        nlev=nlev,
+        spatial_dims=spatial_dims,
+        half_level_dim=half_level_dim,
+        name="pfplcn",
     )
 
     def _sfc_align(name: str, val: Any) -> Any:
@@ -1092,7 +1154,14 @@ def _diagnose_lightning_streamed(
 
     work_dtype = _resolve_work_dtype(
         [
-            p, *aligned_full, aligned_ph, aligned_gh, aligned_plcl, aligned_plcn, a_pgaw, a_cape,
+            p,
+            *aligned_full,
+            aligned_ph,
+            aligned_gh,
+            aligned_plcl,
+            aligned_plcn,
+            a_pgaw,
+            a_cape,
             *([aligned_qpf] if aligned_qpf is not None else []),
         ]
     )
@@ -1110,8 +1179,12 @@ def _diagnose_lightning_streamed(
     gh_sfc_obj = _half_sfc(aligned_gh, gh_vdim)
     ph_dims = tuple(str(d) for d in aligned_ph.dims) if is_dataarray(aligned_ph) else prim_dims
     gh_dims = tuple(str(d) for d in aligned_gh.dims) if is_dataarray(aligned_gh) else prim_dims
-    plcl_dims = tuple(str(d) for d in aligned_plcl.dims) if is_dataarray(aligned_plcl) else prim_dims
-    plcn_dims = tuple(str(d) for d in aligned_plcn.dims) if is_dataarray(aligned_plcn) else prim_dims
+    plcl_dims = (
+        tuple(str(d) for d in aligned_plcl.dims) if is_dataarray(aligned_plcl) else prim_dims
+    )
+    plcn_dims = (
+        tuple(str(d) for d in aligned_plcn.dims) if is_dataarray(aligned_plcn) else prim_dims
+    )
 
     def _make_accumulator(block: Any, selection: dict[str, slice]) -> _CfStreamAccAdapter:
         blk_shape = tuple(int(s) for s in block.shape)
@@ -1149,7 +1222,13 @@ def _diagnose_lightning_streamed(
         k_bot = slice(k_start + 1, k_stop + 1)
         geof_2d, t_2d, plu_2d, pmfu_2d = (
             _chunk_slice_2d(
-                it, selection, dims=prim_dims, vdim=vdim, v_axis=v_axis, k_slice=k_full, dtype=work_dtype
+                it,
+                selection,
+                dims=prim_dims,
+                vdim=vdim,
+                v_axis=v_axis,
+                k_slice=k_full,
+                dtype=work_dtype,
             )
             for it in aligned_full
         )
@@ -1193,13 +1272,29 @@ def _diagnose_lightning_streamed(
             None
             if aligned_qpf is None
             else _chunk_slice_2d(
-                aligned_qpf, selection, dims=prim_dims, vdim=vdim, v_axis=v_axis, k_slice=k_full, dtype=work_dtype
+                aligned_qpf,
+                selection,
+                dims=prim_dims,
+                vdim=vdim,
+                v_axis=v_axis,
+                k_slice=k_full,
+                dtype=work_dtype,
             )
         )
         return bool(
             acc._rs.feed_chunk(
-                p_2d, t_2d, plu_2d, pmfu_2d, ph_top, gh_top, geof_2d, plcl_bot, plcn_bot,
-                k_start, k_stop, pqpfroz=qpf_2d,
+                p_2d,
+                t_2d,
+                plu_2d,
+                pmfu_2d,
+                ph_top,
+                gh_top,
+                geof_2d,
+                plcl_bot,
+                plcn_bot,
+                k_start,
+                k_stop,
+                pqpfroz=qpf_2d,
             )
         )
 
@@ -1215,14 +1310,24 @@ def _diagnose_lightning_streamed(
         n_fields=11 if aligned_qpf is not None else 10,
         n_output_fields=9,
         operator="diagnose_lightning",
-        history_op=_format_conv_history(f"fullpos diagnose_lightning(mode={eff_mode})", resolved_conv),
+        history_op=_format_conv_history(
+            f"fullpos diagnose_lightning(mode={eff_mode})", resolved_conv
+        ),
         constants=resolved_constants,
         num_threads=num_threads,
         keep_attrs=keep_attrs,
         budget=budget,
         extra_attrs=None,
         extra_arrays=[
-            a for a in (*aligned_full, aligned_ph, aligned_gh, aligned_plcl, aligned_plcn, aligned_qpf)
+            a
+            for a in (
+                *aligned_full,
+                aligned_ph,
+                aligned_gh,
+                aligned_plcl,
+                aligned_plcn,
+                aligned_qpf,
+            )
             if a is not None
         ],
         drop_vertical_dim=True,
@@ -1268,8 +1373,22 @@ def diagnose_lightning(
     resolved_conv = coerce_convection_constants(conv_constants)
 
     inputs = (
-        p, p_half, geoh, geof, t, plu, pmfu, pfplcl, pfplcn, pgaw, cape,
-        ldcum, ldland, kcbot, kctop, pqpfroz,
+        p,
+        p_half,
+        geoh,
+        geof,
+        t,
+        plu,
+        pmfu,
+        pfplcl,
+        pfplcn,
+        pgaw,
+        cape,
+        ldcum,
+        ldland,
+        kcbot,
+        kctop,
+        pqpfroz,
     )
     if any(_has_lazy_storage(item) for item in inputs if item is not None):
         native_fn = load_native_fn("physics_diagnose_lightning")
@@ -1298,11 +1417,25 @@ def diagnose_lightning(
                 ("kctop", kctop, "u32"),
             ],
             kernel=lambda full, half, sfc: native_fn(
-                full["p"], half["p_half"], half["geoh"], full["geof"], full["t"],
-                full["plu"], full["pmfu"], half["pfplcl"], half["pfplcn"],
-                sfc["pgaw"], sfc["cape"], sfc["ldcum"], sfc["ldland"], sfc["kcbot"], sfc["kctop"],
-                pqpfroz=full.get("pqpfroz"), mode=eff_mode,
-                constants=resolved_constants, conv_constants=resolved_conv,
+                full["p"],
+                half["p_half"],
+                half["geoh"],
+                full["geof"],
+                full["t"],
+                full["plu"],
+                full["pmfu"],
+                half["pfplcl"],
+                half["pfplcn"],
+                sfc["pgaw"],
+                sfc["cape"],
+                sfc["ldcum"],
+                sfc["ldland"],
+                sfc["kcbot"],
+                sfc["kctop"],
+                pqpfroz=full.get("pqpfroz"),
+                mode=eff_mode,
+                constants=resolved_constants,
+                conv_constants=resolved_conv,
             ),
             output_specs=[
                 ("flash_total", "sfc", "float"),
@@ -1321,7 +1454,9 @@ def diagnose_lightning(
             chunks=chunks,
             n_fields=11 if pqpfroz is not None else 10,
             operator="diagnose_lightning",
-            history_op=_format_conv_history(f"fullpos diagnose_lightning(mode={eff_mode})", resolved_conv),
+            history_op=_format_conv_history(
+                f"fullpos diagnose_lightning(mode={eff_mode})", resolved_conv
+            ),
             resolved_constants=resolved_constants,
             num_threads=num_threads,
             keep_attrs=keep_attrs,
@@ -1330,10 +1465,33 @@ def diagnose_lightning(
         )
 
     return _diagnose_lightning_streamed(
-        p, p_half, geoh, geof, t, plu, pmfu, pfplcl, pfplcn, pgaw, cape, ldcum, ldland, kcbot, kctop,
-        pqpfroz=pqpfroz, eff_mode=eff_mode, vertical_dim=vertical_dim, half_level_dim=half_level_dim,
-        axis=axis, chunks=chunks, auto_stream=auto_stream, resolved_constants=resolved_constants,
-        resolved_conv=resolved_conv, num_threads=num_threads, keep_attrs=keep_attrs, budget=budget,
+        p,
+        p_half,
+        geoh,
+        geof,
+        t,
+        plu,
+        pmfu,
+        pfplcl,
+        pfplcn,
+        pgaw,
+        cape,
+        ldcum,
+        ldland,
+        kcbot,
+        kctop,
+        pqpfroz=pqpfroz,
+        eff_mode=eff_mode,
+        vertical_dim=vertical_dim,
+        half_level_dim=half_level_dim,
+        axis=axis,
+        chunks=chunks,
+        auto_stream=auto_stream,
+        resolved_constants=resolved_constants,
+        resolved_conv=resolved_conv,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=budget,
     )
 
 
@@ -1872,5 +2030,3 @@ def diagnose_simplified_updraft(
         policy=policy,
         min_nlev=3,
     )
-
-

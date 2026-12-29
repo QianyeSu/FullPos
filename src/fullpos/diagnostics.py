@@ -65,13 +65,19 @@ def doctor() -> dict:
         _check(
             "native prefix exists",
             standalone or bool(info["native_prefix_exists"]),
-            info["native_prefix"] if info["native_prefix_exists"] else (standalone_note if standalone else info["native_prefix"]),
+            info["native_prefix"]
+            if info["native_prefix_exists"]
+            else (standalone_note if standalone else info["native_prefix"]),
         ),
-        _check("native module importable", bool(info["native_available"]), info.get("import_error")),
+        _check(
+            "native module importable", bool(info["native_available"]), info.get("import_error")
+        ),
         _check(
             "native runtime directory exists",
             standalone or bool(info["native_runtime_dir_exists"]),
-            info["native_runtime_dir"] if info["native_runtime_dir_exists"] else (standalone_note if standalone else info["native_runtime_dir"]),
+            info["native_runtime_dir"]
+            if info["native_runtime_dir_exists"]
+            else (standalone_note if standalone else info["native_runtime_dir"]),
         ),
         _check(
             "required native libraries present",
@@ -104,9 +110,7 @@ def _native_smoke_check() -> dict:
 
 def _missing_libraries(info: dict) -> str:
     missing = [
-        name
-        for name, present in info.get("required_native_libraries", {}).items()
-        if not present
+        name for name, present in info.get("required_native_libraries", {}).items() if not present
     ]
     if not missing:
         return "all required native libraries present"

@@ -76,9 +76,7 @@ def coerce_eddy_diffusivity_constants(
     eddy_constants: EddyDiffusivityConstantsLike,
 ) -> EddyDiffusivityConstants | None:
     """Normalize ``eddy_constants`` to a validated :class:`EddyDiffusivityConstants` or ``None``."""
-    return _coerce_domain_constants(
-        eddy_constants, "EddyDiffusivityConstants", "eddy_constants"
-    )
+    return _coerce_domain_constants(eddy_constants, "EddyDiffusivityConstants", "eddy_constants")
 
 
 def _resolve_budget(
@@ -127,15 +125,11 @@ def diagnose_low_level_edr(
     """Diagnose OpenIFS CY50R1 ``FPEDRD_LL`` low-level clear-air turbulence EDR (``EDRDC``)."""
     primary = next((item for item in (wind_speed, edr, tke) if item is not None), None)
     if primary is None:
-        raise ValueError(
-            "diagnose_low_level_edr requires at least one of wind_speed, edr, or tke"
-        )
+        raise ValueError("diagnose_low_level_edr requires at least one of wind_speed, edr, or tke")
 
     h_arr = np.ascontiguousarray(_extract_eager_array(height_levels), dtype=np.float64)
     if h_arr.ndim != 1 or h_arr.size < 1:
-        raise ValueError(
-            f"height_levels must be a non-empty 1D array, got shape {h_arr.shape!r}"
-        )
+        raise ValueError(f"height_levels must be a non-empty 1D array, got shape {h_arr.shape!r}")
 
     resolved_cfg = coerce_low_level_edr_config(config)
     resolved_budget = _resolve_budget(budget, max_mem, clamp_low_ram)

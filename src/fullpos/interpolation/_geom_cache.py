@@ -316,9 +316,7 @@ class _PreparedGeometryCache:
             self._healpix_target_rad = entry
             return entry
 
-    def get_healpix_target_deg(
-        self, target_grid: Any
-    ) -> tuple[np.ndarray, np.ndarray] | None:
+    def get_healpix_target_deg(self, target_grid: Any) -> tuple[np.ndarray, np.ndarray] | None:
         if not self.matches_target(target_grid):
             return None
         cached = self._healpix_target_deg

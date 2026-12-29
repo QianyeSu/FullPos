@@ -637,7 +637,9 @@ def write_fpw(
     }
     if weight_metadata:
         meta_skeleton["weight_metadata"] = _json_safe_value(weight_metadata)
-    meta_bytes_pre = json.dumps(meta_skeleton, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    meta_bytes_pre = json.dumps(meta_skeleton, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
     # Compute 64-byte-aligned offsets from pre-sized metadata, then finalize offsets in metadata.
     # Offsets are fixed-width numbers inside JSON? No, embedding offsets in JSON changes meta_len!
     # Therefore keep offsets strictly in the binary header (canonical), or pad meta_bytes to 64 B.
@@ -825,9 +827,7 @@ def read_fpw(
         if len(meta_bytes) != meta_len:
             raise ValueError(f"truncated .fpw metadata in {src_path}")
 
-        actual_hm_sha = hashlib.sha256(
-            header_bytes[:_HEADER_PREFIX_END] + meta_bytes
-        ).digest()
+        actual_hm_sha = hashlib.sha256(header_bytes[:_HEADER_PREFIX_END] + meta_bytes).digest()
         if actual_hm_sha != header_meta_sha:
             raise ValueError(f"corrupt .fpw header/metadata checksum in {src_path}")
 
@@ -838,7 +838,11 @@ def read_fpw(
 
         if meta.get("schema") != "fullpos.weights.v1":
             raise ValueError(f"unsupported .fpw metadata schema: {meta.get('schema')!r}")
-        if int(meta.get("n_src", -1)) != n_src or int(meta.get("n_tgt", -1)) != n_tgt or int(meta.get("nnz", -1)) != nnz:
+        if (
+            int(meta.get("n_src", -1)) != n_src
+            or int(meta.get("n_tgt", -1)) != n_tgt
+            or int(meta.get("nnz", -1)) != nnz
+        ):
             raise ValueError(f".fpw metadata shape mismatch vs header in {src_path}")
 
         source_grid = deserialize_grid_spec(meta["source_grid"])

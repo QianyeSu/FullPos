@@ -102,9 +102,7 @@ _CF_LAT_UNITS: frozenset[str] = frozenset(
 _CF_LON_UNITS: frozenset[str] = frozenset(
     {"degrees_east", "degree_east", "degree_e", "degrees_e", "degreee", "degreese"}
 )
-_PROJECTED_AXIS_UNITS: frozenset[str] = frozenset(
-    {"m", "km", "meter", "meters", "metre", "metres"}
-)
+_PROJECTED_AXIS_UNITS: frozenset[str] = frozenset({"m", "km", "meter", "meters", "metre", "metres"})
 _NON_GEO_STANDARD_NAMES: frozenset[str] = frozenset(
     {
         "projection_x_coordinate",
@@ -115,7 +113,9 @@ _NON_GEO_STANDARD_NAMES: frozenset[str] = frozenset(
 )
 
 
-def _match_coord_role_in_mapping(mapping) -> tuple[list[tuple[str, object]], list[tuple[str, object]]]:
+def _match_coord_role_in_mapping(
+    mapping,
+) -> tuple[list[tuple[str, object]], list[tuple[str, object]]]:
     """Classify 1D/2D geographic variables in ``mapping`` into prioritized lat/lon candidates.
 
     Projected/rotated axes (``projection_x_coordinate``, ``projection_y_coordinate``,
@@ -343,9 +343,7 @@ def _classify_coord_pair(
         return curvilinear_grid(lats_2d, lons_2d)
 
     if lat_ndim != 1:
-        raise ValueError(
-            f"horizontal coordinates must be 1D or 2D, got {lat_ndim}D"
-        )
+        raise ValueError(f"horizontal coordinates must be 1D or 2D, got {lat_ndim}D")
 
     lats = np.asarray(lat_coord.values, dtype=np.float64).reshape(-1)
     lons = np.asarray(lon_coord.values, dtype=np.float64).reshape(-1)
@@ -779,7 +777,9 @@ def update_cropped_grid_attrs(
             if (grid_kind == "irregular_ll" and nlon > 1 and float(lon_arr[-1]) < float(lon_arr[0]))
             else 0
         )
-        out["GRIB_jScansPositively"] = 1 if (nlat > 1 and float(lat_arr[-1]) > float(lat_arr[0])) else 0
+        out["GRIB_jScansPositively"] = (
+            1 if (nlat > 1 and float(lat_arr[-1]) > float(lat_arr[0])) else 0
+        )
         if grid_kind == "regular_ll":
             if nlon > 1:
                 out["GRIB_iDirectionIncrementInDegrees"] = float(abs(lon_arr[1] - lon_arr[0]))
@@ -822,14 +822,18 @@ def update_cropped_grid_attrs(
         out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[0]))
         out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_arr[-1]))
         out["GRIB_iScansNegatively"] = 0
-        out["GRIB_jScansPositively"] = 1 if (lat_arr.size > 1 and float(lat_arr[-1]) > float(lat_arr[0])) else 0
+        out["GRIB_jScansPositively"] = (
+            1 if (lat_arr.size > 1 and float(lat_arr[-1]) > float(lat_arr[0])) else 0
+        )
         return out
 
     if grid_kind == "projected":
         if isinstance(grid, ProjectedGrid):
             out.update(grid.to_grib_attrs())
-        if lats is not None and lons is not None and (
-            not isinstance(grid, ProjectedGrid) or grid.projection != "rotated_latlon"
+        if (
+            lats is not None
+            and lons is not None
+            and (not isinstance(grid, ProjectedGrid) or grid.projection != "rotated_latlon")
         ):
             lat_2d: np.ndarray = np.asarray(lats, dtype=np.float64)
             lon_2d: np.ndarray = np.asarray(lons, dtype=np.float64)
@@ -840,9 +844,13 @@ def update_cropped_grid_attrs(
             out["GRIB_Ny"] = ny
             out["GRIB_numberOfPoints"] = ny * nx
             out["GRIB_latitudeOfFirstGridPointInDegrees"] = float(lat_2d[0, 0])
-            out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(float(lon_2d[0, 0]))
+            out["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(
+                float(lon_2d[0, 0])
+            )
             out["GRIB_latitudeOfLastGridPointInDegrees"] = float(lat_2d[-1, -1])
-            out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(float(lon_2d[-1, -1]))
+            out["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(
+                float(lon_2d[-1, -1])
+            )
         return out
 
     if grid_kind == "curvilinear":
@@ -1024,11 +1032,7 @@ def _classic_reduced_grid_from_current_attrs(attrs, n: int | None) -> GaussianGr
         grid = infer_grid_from_attrs(attrs)
     except ValueError:
         return None
-    if (
-        isinstance(grid, GaussianGrid)
-        and grid.kind == "classic_reduced"
-        and grid.n == int(n)
-    ):
+    if isinstance(grid, GaussianGrid) and grid.kind == "classic_reduced" and grid.n == int(n):
         return grid
     return None
 

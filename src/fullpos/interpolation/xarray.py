@@ -93,9 +93,7 @@ def regrid_data_array(
     target_dims = (*leading_dims, *horizontal_dims)
     transposed = obj if obj.dims == target_dims else obj.transpose(*target_dims)
     tgt_horiz_shape: tuple[int, ...] = (
-        (target_grid.size,)
-        if target_grid.is_reduced
-        else (target_grid.nlat, target_grid.work_nlon)
+        (target_grid.size,) if target_grid.is_reduced else (target_grid.nlat, target_grid.work_nlon)
     )
 
     budget_ctx: Any = resource_budget(max_mem=max_mem) if max_mem is not None else nullcontext()

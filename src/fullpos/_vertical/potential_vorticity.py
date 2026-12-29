@@ -123,6 +123,7 @@ def interpolate_to_potential_vorticity(
                 chunks=chunks,
                 required=False,
             )
+
             def _geop_tp(sel: dict[str, slice], _t: Any, ps_b: Any, _q: Any, _o: Any) -> np.ndarray:
                 return cache.get_or_compute(
                     sel,
@@ -263,7 +264,9 @@ def prepare_potential_vorticity_request(
         hybrid_coefficients=hybrid_coefficients,
         surface_pressure=surface_pressure,
     )
-    corio = _resolve_coriolis(reference, hybrid_dim=hybrid_dim, coriolis=coriolis, source_grid=source_grid)
+    corio = _resolve_coriolis(
+        reference, hybrid_dim=hybrid_dim, coriolis=coriolis, source_grid=source_grid
+    )
     pv = _resolve_pv_field(
         values,
         reference,
@@ -334,7 +337,10 @@ def _resolve_pv_field(
                 if name in values:
                     potential_vorticity = values[name]
                     break
-        elif is_dataarray(values) and str(values.name or "").lower() in {"potential_vorticity", "pv"}:
+        elif is_dataarray(values) and str(values.name or "").lower() in {
+            "potential_vorticity",
+            "pv",
+        }:
             potential_vorticity = values
     if potential_vorticity is None:
         potential_vorticity = _diagnose_pv_from_dataset(
@@ -358,9 +364,13 @@ def _resolve_pv_field(
         )
     if not is_dataarray(potential_vorticity):
         raise TypeError("potential_vorticity must be an xarray.DataArray")
-    validate_hybrid_data_array(potential_vorticity, chunks=chunks, variable_name="potential_vorticity")
+    validate_hybrid_data_array(
+        potential_vorticity, chunks=chunks, variable_name="potential_vorticity"
+    )
     if potential_vorticity.dims != reference.dims or potential_vorticity.shape != reference.shape:
-        raise ValueError("potential_vorticity must have the same dimensions and shape as the interpolated fields")
+        raise ValueError(
+            "potential_vorticity must have the same dimensions and shape as the interpolated fields"
+        )
     validate_same_coords(reference, potential_vorticity)
     return potential_vorticity
 
@@ -385,17 +395,25 @@ def _diagnose_pv_from_dataset(
     u = _find_dataset_field(values, ("u", "U", "ua", "eastward_wind", "u_component_of_wind"))
     v = _find_dataset_field(values, ("v", "V", "va", "northward_wind", "v_component_of_wind"))
     temperature = _find_dataset_field(values, ("t", "T", "ta", "temperature", "air_temperature"))
-    humidity = specific_humidity if specific_humidity is not None else _find_dataset_field(values, ("q", "Q", "hus", "specific_humidity"))
+    humidity = (
+        specific_humidity
+        if specific_humidity is not None
+        else _find_dataset_field(values, ("q", "Q", "hus", "specific_humidity"))
+    )
     if u is None or v is None or temperature is None or humidity is None:
         return None
     for name, obj in {"u": u, "v": v, "temperature": temperature}.items():
         if obj.dims != reference.dims or obj.shape != reference.shape:
-            raise ValueError(f"automatic PV diagnostic field {name!r} must match the interpolated field dimensions and shape")
+            raise ValueError(
+                f"automatic PV diagnostic field {name!r} must match the interpolated field dimensions and shape"
+            )
         validate_same_coords(reference, obj)
     if not is_dataarray(humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
     if humidity.dims != reference.dims or humidity.shape != reference.shape:
-        raise ValueError("automatic PV diagnostic field 'specific_humidity' must match the interpolated field dimensions and shape")
+        raise ValueError(
+            "automatic PV diagnostic field 'specific_humidity' must match the interpolated field dimensions and shape"
+        )
     validate_same_coords(reference, humidity)
     temperature = _with_reference_attrs_for_diagnostic(temperature, reference)
 
@@ -412,7 +430,11 @@ def _diagnose_pv_from_dataset(
         ak, bk = _resolve_checked_hybrid_coefficients(
             temperature, vdim, hybrid_coefficients=hybrid_coefficients
         )
-        ps_probe = None if is_streaming_dataarray(surface_pressure) else np.asarray(surface_pressure.values, dtype=np.float64)
+        ps_probe = (
+            None
+            if is_streaming_dataarray(surface_pressure)
+            else np.asarray(surface_pressure.values, dtype=np.float64)
+        )
         is_rev = hybrid_levels_reversed(ak, bk, ps_probe)
         if is_rev:
             rev_sel = {vdim: slice(None, None, -1)}
@@ -441,7 +463,9 @@ def _diagnose_pv_from_dataset(
     return pv_da
 
 
-def _with_reference_attrs_for_diagnostic(temperature: xr.DataArray, reference: xr.DataArray) -> xr.DataArray:
+def _with_reference_attrs_for_diagnostic(
+    temperature: xr.DataArray, reference: xr.DataArray
+) -> xr.DataArray:
     """Copy selected GRIB metadata onto a diagnostic field for native use."""
     missing = [
         name
@@ -487,7 +511,9 @@ def _resolve_coriolis(
     if coriolis is None:
         coriolis = _infer_coriolis_from_coords(reference)
         if coriolis is None and source_grid is not None:
-            coriolis = _infer_coriolis_from_grid(reference, hybrid_dim=hybrid_dim, source_grid=source_grid)
+            coriolis = _infer_coriolis_from_grid(
+                reference, hybrid_dim=hybrid_dim, source_grid=source_grid
+            )
         if coriolis is None:
             raise ValueError(
                 "coriolis is required when it cannot be inferred from latitude coordinates; "
@@ -501,7 +527,9 @@ def _resolve_coriolis(
     try:
         aligned = coriolis.broadcast_like(base)
     except Exception as exc:
-        raise ValueError("coriolis dimensions must be broadcastable to the input horizontal grid") from exc
+        raise ValueError(
+            "coriolis dimensions must be broadcastable to the input horizontal grid"
+        ) from exc
     return aligned
 
 
@@ -626,7 +654,9 @@ def _interpolate_wind_pair(
         surface_pressure=request.surface_pressure,
         target_dim="potential_vorticity",
         levels=request.levels,
-        target_pressures_fn=lambda sel, ps_b, ps_f: _pv_target_pressures_for_sel(request, sel, ps_b, ps_f),
+        target_pressures_fn=lambda sel, ps_b, ps_f: _pv_target_pressures_for_sel(
+            request, sel, ps_b, ps_f
+        ),
         get_native=get_native_module,
         chunks=chunks,
         keep_attrs=keep_attrs,
@@ -663,7 +693,9 @@ def _apply_native_scalar_kernel(
         surface_pressure=request.surface_pressure,
         target_dim="potential_vorticity",
         levels=request.levels,
-        target_pressures_fn=lambda sel, ps_b, ps_f: _pv_target_pressures_for_sel(request, sel, ps_b, ps_f),
+        target_pressures_fn=lambda sel, ps_b, ps_f: _pv_target_pressures_for_sel(
+            request, sel, ps_b, ps_f
+        ),
         get_native=get_native_module,
         chunks=chunks,
         variable_name=variable_name,

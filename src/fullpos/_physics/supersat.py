@@ -188,9 +188,7 @@ def coerce_cloud_satadj_constants(
     cloud_constants: CloudSatAdjConstantsLike,
 ) -> CloudSatAdjConstants | None:
     """Normalize ``cloud_constants`` to a validated bundle or ``None`` for defaults."""
-    return _coerce_domain_constants(
-        cloud_constants, "CloudSatAdjConstants", "cloud_constants"
-    )
+    return _coerce_domain_constants(cloud_constants, "CloudSatAdjConstants", "cloud_constants")
 
 
 def _resolve_budget(

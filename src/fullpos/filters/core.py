@@ -206,7 +206,9 @@ class SpectralFilter:
                             weights_ro,
                             out=out_flat[start + idx_i],
                         )
-            return out_moved if coeff_axis == arr.ndim - 1 else np.moveaxis(out_moved, -1, coeff_axis)
+            return (
+                out_moved if coeff_axis == arr.ndim - 1 else np.moveaxis(out_moved, -1, coeff_axis)
+            )
 
     def apply(
         self,

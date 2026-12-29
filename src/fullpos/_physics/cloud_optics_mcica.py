@@ -63,15 +63,9 @@ if TYPE_CHECKING:
 MeteoFranceVisibilityConstantsLike = Union[
     "MeteoFranceVisibilityConstants", Mapping[str, float], None
 ]
-MeteoFrancePrecipConstantsLike = Union[
-    "MeteoFrancePrecipConstants", Mapping[str, Any], None
-]
-AcranebCloudOpticsConstantsLike = Union[
-    "AcranebCloudOpticsConstants", Mapping[str, Any], None
-]
-Acraneb2CloudOpticsConstantsLike = Union[
-    "Acraneb2CloudOpticsConstants", Mapping[str, Any], None
-]
+MeteoFrancePrecipConstantsLike = Union["MeteoFrancePrecipConstants", Mapping[str, Any], None]
+AcranebCloudOpticsConstantsLike = Union["AcranebCloudOpticsConstants", Mapping[str, Any], None]
+Acraneb2CloudOpticsConstantsLike = Union["Acraneb2CloudOpticsConstants", Mapping[str, Any], None]
 McicaConstantsLike = Union["McicaConstants", Mapping[str, Any], None]
 
 PRECIP_XFU_STATS: tuple[str, ...] = ("frequent", "severe")
@@ -168,8 +162,14 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "eodsl": {"units": "Pa-1", "long_name": "Solar scattering coefficient for cloud liquid"},
     "eodti": {"units": "Pa-1", "long_name": "Thermal scattering coefficient for cloud ice"},
     "eodtl": {"units": "Pa-1", "long_name": "Thermal scattering coefficient for cloud liquid"},
-    "eos_i_dir": {"units": "Pa-1", "long_name": "Unscaled solar extinction coefficient for cloud ice"},
-    "eos_l_dir": {"units": "Pa-1", "long_name": "Unscaled solar extinction coefficient for cloud liquid"},
+    "eos_i_dir": {
+        "units": "Pa-1",
+        "long_name": "Unscaled solar extinction coefficient for cloud ice",
+    },
+    "eos_l_dir": {
+        "units": "Pa-1",
+        "long_name": "Unscaled solar extinction coefficient for cloud liquid",
+    },
     "usai": {"units": "1", "long_name": "Solar upscatter numerator coefficient for cloud ice"},
     "usal": {"units": "1", "long_name": "Solar upscatter numerator coefficient for cloud liquid"},
     "usbi": {"units": "1", "long_name": "Solar upscatter denominator coefficient for cloud ice"},
@@ -183,7 +183,10 @@ _MCICA_GEN_ATTRS: dict[str, dict[str, str]] = {
     "psnowcin_s": {"units": "g m-3", "long_name": "McICA subcolumn snow water content"},
 }
 _MCICA_CLD_ATTRS: dict[str, dict[str, str]] = {
-    "pliqwcin_s": {"units": "kg kg-1", "long_name": "McICA subcolumn cloud liquid water mixing ratio"},
+    "pliqwcin_s": {
+        "units": "kg kg-1",
+        "long_name": "McICA subcolumn cloud liquid water mixing ratio",
+    },
     "picewcin_s": {"units": "kg kg-1", "long_name": "McICA subcolumn cloud ice water mixing ratio"},
     "psnowcin_s": {"units": "kg kg-1", "long_name": "McICA subcolumn snow mixing ratio"},
 }
@@ -625,7 +628,9 @@ def _run_mcica_op(
     resolved_tc = coerce_constants(thermo_constants) if use_thermo else None
     resolved_budget = _resolve_budget_and_policy(budget, policy, max_mem, clamp_low_ram)
 
-    xcw_arr = None if xcw is None else np.ascontiguousarray(_extract_eager_array(xcw), dtype=np.float64)
+    xcw_arr = (
+        None if xcw is None else np.ascontiguousarray(_extract_eager_array(xcw), dtype=np.float64)
+    )
     if n_sub > 0 and not ldpph and xcw_arr is None and resolved_mc is not None:
         def_mc = load_native_fn("McicaConstants")()
         if (
@@ -700,7 +705,9 @@ def _run_mcica_op(
         full_args = [_chunk_to_2d(np.asarray(arr), blk_v_axis, work_dtype) for arr in blk_full]
         lat_1d = _extract_sfc_flat(blk_sfc[0], work_dtype, blk_spatial)
         lon_1d = _extract_sfc_flat(blk_sfc[1], work_dtype, blk_spatial)
-        budget_ctx = resource_budget(resolved_budget) if resolved_budget is not None else nullcontext()
+        budget_ctx = (
+            resource_budget(resolved_budget) if resolved_budget is not None else nullcontext()
+        )
         with budget_ctx, scoped_threads(num_threads):
             if use_thermo:
                 # diagnose_mcica_clouds order: pnua, pliq, pice, psnow, rlc_cf, rlc_cw, lat, lon, sigma, pt, pap

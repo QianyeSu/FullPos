@@ -89,9 +89,7 @@ def _normalize_msf_axis(axis: str) -> str:
 def _normalize_below_surface(policy: str) -> str:
     norm = str(policy).strip().lower()
     if norm not in {"mask", "clamp", "zero"}:
-        raise ValueError(
-            f"below_surface must be 'mask', 'clamp', or 'zero', got {policy!r}"
-        )
+        raise ValueError(f"below_surface must be 'mask', 'clamp', or 'zero', got {policy!r}")
     return norm
 
 
@@ -151,14 +149,24 @@ def _resolve_msf_grid_spec(
         grid = unstructured_grid(
             np.asarray(lat, dtype=np.float64).reshape(-1),
             np.asarray(lon, dtype=np.float64).reshape(-1),
-            cell_areas=None if cell_area is None else np.asarray(cell_area, dtype=np.float64).reshape(-1),
+            cell_areas=None
+            if cell_area is None
+            else np.asarray(cell_area, dtype=np.float64).reshape(-1),
         )
     elif grid is None and reference_da is not None:
         try:
             grid = parse_grid(infer_source_grid(reference_da))
         except Exception:
-            lat_name = "latitude" if "latitude" in reference_da.coords else ("lat" if "lat" in reference_da.coords else None)
-            lon_name = "longitude" if "longitude" in reference_da.coords else ("lon" if "lon" in reference_da.coords else None)
+            lat_name = (
+                "latitude"
+                if "latitude" in reference_da.coords
+                else ("lat" if "lat" in reference_da.coords else None)
+            )
+            lon_name = (
+                "longitude"
+                if "longitude" in reference_da.coords
+                else ("lon" if "lon" in reference_da.coords else None)
+            )
             if lat_name is not None and lon_name is not None:
                 lc = reference_da.coords[lat_name]
                 oc = reference_da.coords[lon_name]
@@ -327,9 +335,9 @@ def _resolve_msf_grid_spec(
             dlat_r = math.radians(abs(float(parsed.dlat)))
             dlon_r = math.radians(abs(float(parsed.dlon)))
             rlats_2d = np.broadcast_to(parsed.y_values()[:, None], parsed.shape)
-            areas_sr = (
-                np.maximum(np.cos(np.deg2rad(rlats_2d)), 0.0) * (dlat_r * dlon_r)
-            ).reshape(-1)
+            areas_sr = (np.maximum(np.cos(np.deg2rad(rlats_2d)), 0.0) * (dlat_r * dlon_r)).reshape(
+                -1
+            )
         elif parsed.projection == "space_view":
             valid = parsed.earth_disk_mask()
             h, k = parsed.scale_factors()
@@ -431,9 +439,15 @@ def _reshape_wind_to_3d(
             if vertical_axis < 0:
                 norm_v = len(lead_and_v) - 1
             else:
-                raise ValueError(f"vertical axis {vertical_axis} out of bounds for shape {arr.shape}")
+                raise ValueError(
+                    f"vertical axis {vertical_axis} out of bounds for shape {arr.shape}"
+                )
         if norm_v != len(lead_and_v) - 1:
-            perm = [i for i in range(len(lead_and_v)) if i != norm_v] + [norm_v] + list(range(len(lead_and_v), ndim))
+            perm = (
+                [i for i in range(len(lead_and_v)) if i != norm_v]
+                + [norm_v]
+                + list(range(len(lead_and_v), ndim))
+            )
             arr = np.transpose(arr, perm)
             lead_shape = tuple(arr.shape[: len(lead_and_v) - 1])
         else:
@@ -468,7 +482,9 @@ def _reshape_wind_to_3d(
     return contig.reshape((n_outer, nlev, npoints)), lead_shape, True
 
 
-def _flatten_surface_for_msf(val, lead_shape: tuple[int, ...], expected_horiz_shape: tuple[int, ...], name: str) -> np.ndarray | None:
+def _flatten_surface_for_msf(
+    val, lead_shape: tuple[int, ...], expected_horiz_shape: tuple[int, ...], name: str
+) -> np.ndarray | None:
     if val is None:
         return None
     if name == "surface_pressure":
@@ -481,8 +497,12 @@ def _flatten_surface_for_msf(val, lead_shape: tuple[int, ...], expected_horiz_sh
     arr = np.ascontiguousarray(raw, dtype=np.float64)
     if arr.shape == expected_horiz_shape or arr.shape == (npoints,):
         flat = arr.reshape((npoints,))
-        return flat if n_outer == 1 else np.broadcast_to(flat, (n_outer, npoints)).reshape(-1).copy()
-    if lead_shape and (arr.shape == lead_shape + expected_horiz_shape or arr.shape == lead_shape + (npoints,)):
+        return (
+            flat if n_outer == 1 else np.broadcast_to(flat, (n_outer, npoints)).reshape(-1).copy()
+        )
+    if lead_shape and (
+        arr.shape == lead_shape + expected_horiz_shape or arr.shape == lead_shape + (npoints,)
+    ):
         return arr.reshape((n_outer * npoints,))
     raise ValueError(
         f"{name} shape {arr.shape} does not match horizontal shape {expected_horiz_shape} or {lead_shape + expected_horiz_shape}"
@@ -554,7 +574,9 @@ def _run_msf_da_branch(
             explicit_chunk_levels=v_chunk_explicit,
             storage_chunk_levels=storage_chunk_levels,
         ):
-            acc.update(da_stream.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop)
+            acc.update(
+                da_stream.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop
+            )
         return acc.finalize(_pre_flattened_bw=bw_flat)
 
     raw_vals = np.asarray(da_ord.values)
@@ -563,7 +585,11 @@ def _run_msf_da_branch(
         if (raw_vals.dtype == w_dtype and raw_vals.flags.c_contiguous)
         else np.ascontiguousarray(raw_vals, dtype=w_dtype)
     )
-    w_in = w_contig.reshape((_prod(lead_shape), nlev, npoints)) if lead_shape else w_contig.reshape((nlev, npoints))
+    w_in = (
+        w_contig.reshape((_prod(lead_shape), nlev, npoints))
+        if lead_shape
+        else w_contig.reshape((nlev, npoints))
+    )
     return _native_col_fn("mass_streamfunction_native")(
         w_in,
         grid_spec=grid_spec,
@@ -682,7 +708,11 @@ def _mass_streamfunction_impl(
     if is_xarray(wind):
         xr_mod = import_xarray()
         if is_dataset(wind):
-            cands = ("v", "V", "va", "northward_wind") if eff_axis == "meridional" else ("u", "U", "ua", "eastward_wind")
+            cands = (
+                ("v", "V", "va", "northward_wind")
+                if eff_axis == "meridional"
+                else ("u", "U", "ua", "eastward_wind")
+            )
             var = next((c for c in cands if c in wind.data_vars), None)
             if var is None:
                 raise KeyError(f"Dataset must contain {cands[0]!r} for axis={eff_axis!r}")
@@ -717,7 +747,9 @@ def _mass_streamfunction_impl(
             )
         lead_dims = [str(d) for d in da.dims if str(d) not in hdims and str(d) != vdim]
         ordered_dims = (*lead_dims, vdim, *hdims)
-        da_ord = da if tuple(str(d) for d in da.dims) == ordered_dims else da.transpose(*ordered_dims)
+        da_ord = (
+            da if tuple(str(d) for d in da.dims) == ordered_dims else da.transpose(*ordered_dims)
+        )
         lead_shape = tuple(da_ord.sizes[d] for d in lead_dims)
         nlev = da_ord.sizes[vdim]
         w_dtype = np.dtype(np.float32) if da_ord.dtype == np.float32 else np.dtype(np.float64)
@@ -744,7 +776,11 @@ def _mass_streamfunction_impl(
 
         # Resolve vertical coordinates
         has_mode = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
-        has_cf_hybrid = ds_ctx is not None and _dataset_has_hybrid_coeffs(ds_ctx) and _find_hybrid_dim(da) == vdim
+        has_cf_hybrid = (
+            ds_ctx is not None
+            and _dataset_has_hybrid_coeffs(ds_ctx)
+            and _find_hybrid_dim(da) == vdim
+        )
         use_hybrid = hybrid_coefficients is not None
         auto_p = None
         if has_mode == 0:
@@ -780,11 +816,11 @@ def _mass_streamfunction_impl(
                 expected_half_levels=nlev + 1,
             )
             if resolved is None:
-                raise ValueError(
-                    "hybrid coefficients are required for hybrid mass_streamfunction"
-                )
+                raise ValueError("hybrid coefficients are required for hybrid mass_streamfunction")
             ak, bk = resolved
-            ak, bk = _select_hybrid_subset(da, vertical_dim=vdim, ak=ak, bk=bk, expected_half=nlev + 1)
+            ak, bk = _select_hybrid_subset(
+                da, vertical_dim=vdim, ak=ak, bk=bk, expected_half=nlev + 1
+            )
             if surface_pressure is None and ds_ctx is not None:
                 surface_pressure = _find_surface_pressure_in_dataset(ds_ctx, vertical_dim=vdim)
             if surface_pressure is None:
@@ -813,9 +849,7 @@ def _mass_streamfunction_impl(
                 native_coord_kw = {"p_half": p_vals}
             else:
                 p_vals = (
-                    auto_p
-                    if auto_p is not None
-                    else pressure_array_in_pa(pressure, ravel=True)
+                    auto_p if auto_p is not None else pressure_array_in_pa(pressure, ravel=True)
                 )
                 native_coord_kw = {"p_full": p_vals}
             p_stream, p_in_coord, default_stream_targets, reverse_stream_v = (
@@ -942,7 +976,9 @@ def _mass_streamfunction_impl(
             if vertical_axis < 0:
                 norm_v = len(lead_and_v) - 1
             else:
-                raise ValueError(f"vertical axis {vertical_axis} out of bounds for shape {arr.shape}")
+                raise ValueError(
+                    f"vertical axis {vertical_axis} out of bounds for shape {arr.shape}"
+                )
         tail_shape = horiz_shape
     elif arr.shape[-1] == npoints and arr.ndim >= 2:
         lead_and_v = arr.shape[:-1]
@@ -968,12 +1004,14 @@ def _mass_streamfunction_impl(
     if should_stream:
         lead_shape = tuple(lead_and_v[i] for i in range(len(lead_and_v)) if i != norm_v)
         nlev = int(lead_and_v[norm_v])
-        ps_flat = _flatten_surface_for_msf(surface_pressure, lead_shape, horiz_shape, "surface_pressure")
-        bw_flat = _flatten_surface_for_msf(barotropic_wind, lead_shape, horiz_shape, "barotropic_wind")
+        ps_flat = _flatten_surface_for_msf(
+            surface_pressure, lead_shape, horiz_shape, "surface_pressure"
+        )
+        bw_flat = _flatten_surface_for_msf(
+            barotropic_wind, lead_shape, horiz_shape, "barotropic_wind"
+        )
         tgt_pa_np = (
-            None
-            if target_pressures is None
-            else pressure_array_in_pa(target_pressures, ravel=True)
+            None if target_pressures is None else pressure_array_in_pa(target_pressures, ravel=True)
         )
         mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
         if mode_count != 1:
@@ -1044,19 +1082,17 @@ def _mass_streamfunction_impl(
         return acc.finalize(consume=True, _pre_flattened_bw=bw_flat)
 
     w_in, lead_shape, is_3d = _reshape_wind_to_3d(arr, horiz_shape, vertical_axis)
-    ps_flat = _flatten_surface_for_msf(surface_pressure, lead_shape, horiz_shape, "surface_pressure")
+    ps_flat = _flatten_surface_for_msf(
+        surface_pressure, lead_shape, horiz_shape, "surface_pressure"
+    )
     bw_flat = _flatten_surface_for_msf(barotropic_wind, lead_shape, horiz_shape, "barotropic_wind")
     tgt_pa_np_m: np.ndarray | None = (
-        None
-        if target_pressures is None
-        else pressure_array_in_pa(target_pressures, ravel=True)
+        None if target_pressures is None else pressure_array_in_pa(target_pressures, ravel=True)
     )
 
     mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
     if mode_count != 1:
-        raise ValueError(
-            "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
-        )
+        raise ValueError("specify exactly one of pressure, half_pressures, or hybrid_coefficients")
     coord_kw: dict[str, Any]
     if hybrid_coefficients is not None:
         ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
@@ -1158,9 +1194,7 @@ class StreamingMassStreamfunctionAccumulator:
         elif len(shape_t) >= 2 and shape_t[-1] == self._npoints:
             lead_and_v = shape_t[:-1]
         else:
-            raise ValueError(
-                f"shape {shape_t} does not match grid horizontal shape {horiz_shape}"
-            )
+            raise ValueError(f"shape {shape_t} does not match grid horizontal shape {horiz_shape}")
         norm_v = vertical_axis + len(lead_and_v) if vertical_axis < 0 else vertical_axis
         if norm_v != len(lead_and_v) - 1:
             raise ValueError(
@@ -1175,7 +1209,9 @@ class StreamingMassStreamfunctionAccumulator:
         ps_flat = (
             _pre_flattened_ps
             if _pre_flattened_ps is not None
-            else _flatten_surface_for_msf(surface_pressure, self._lead_shape, horiz_shape, "surface_pressure")
+            else _flatten_surface_for_msf(
+                surface_pressure, self._lead_shape, horiz_shape, "surface_pressure"
+            )
         )
 
         mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))

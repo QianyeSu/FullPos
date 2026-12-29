@@ -320,7 +320,9 @@ def _extract_var_with_optional_bounds(
             if bnds_item is not None:
                 b_units = getattr(bnds_item, "attrs", {}).get("units") or units
                 return (
-                    _collapse_bounds_to_half(np.asarray(bnds_item.values, dtype=np.float64), bnds_name),
+                    _collapse_bounds_to_half(
+                        np.asarray(bnds_item.values, dtype=np.float64), bnds_name
+                    ),
                     b_units,
                 )
     return raw_arr.reshape(-1), units
@@ -368,7 +370,11 @@ def _parse_dataset_hybrid_coeffs(
     expected_half_levels: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Parse half-level ``(ak, bk)`` [Pa, 1] from a CF or GRIB-backed xarray Dataset."""
-    target_half = expected_half_levels if expected_half_levels is not None else _infer_expected_half_from_ds(ds)
+    target_half = (
+        expected_half_levels
+        if expected_half_levels is not None
+        else _infer_expected_half_from_ds(ds)
+    )
     ft_entries = _collect_dataset_formula_terms(ds)
 
     candidates: list[tuple[np.ndarray, np.ndarray]] = []
@@ -403,7 +409,10 @@ def _parse_dataset_hybrid_coeffs(
         candidates.append((ak, bk))
 
     for a_name, b_name, is_ap in _FALLBACK_COEFF_PAIRS:
-        if _lookup_dataset_item(ds, a_name) is not None and _lookup_dataset_item(ds, b_name) is not None:
+        if (
+            _lookup_dataset_item(ds, a_name) is not None
+            and _lookup_dataset_item(ds, b_name) is not None
+        ):
             ak, bk = _extract_pair_from_dataset(
                 ds,
                 a_name,
@@ -437,7 +446,10 @@ def _dataset_has_hybrid_coeffs(ds: Any) -> bool:
     if _collect_dataset_formula_terms(ds):
         return True
     for a_name, b_name, _ in _FALLBACK_COEFF_PAIRS:
-        if _lookup_dataset_item(ds, a_name) is not None and _lookup_dataset_item(ds, b_name) is not None:
+        if (
+            _lookup_dataset_item(ds, a_name) is not None
+            and _lookup_dataset_item(ds, b_name) is not None
+        ):
             return True
     return False
 
@@ -478,7 +490,9 @@ def _parse_hybrid_coeffs(
     return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(bk, dtype=np.float64)
 
 
-def _coefficients_from_source(source, *, expected_half_levels: int | None = None) -> tuple[np.ndarray, np.ndarray]:
+def _coefficients_from_source(
+    source, *, expected_half_levels: int | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     return _parse_hybrid_coeffs(
         source,
         min_len=0,
@@ -614,7 +628,9 @@ def _normalize_surface_pressure(
     units = getattr(ps, "attrs", {}).get("units")
     scale = _pressure_unit_scale_to_pa(units)
     if scale is not None and scale != 1.0:
-        out = ps * np.asarray(scale, dtype=np.float64 if getattr(ps, "dtype", None) != np.float32 else np.float32)
+        out = ps * np.asarray(
+            scale, dtype=np.float64 if getattr(ps, "dtype", None) != np.float32 else np.float32
+        )
         out.name = getattr(ps, "name", None)
         if update_attrs:
             out.attrs = dict(ps.attrs)

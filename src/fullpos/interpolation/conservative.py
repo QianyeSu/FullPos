@@ -259,7 +259,11 @@ def _run_horiz_slabbed_moved(
 
     if not leading_shape:
         _validate_chunk_size_arg(chunk_size, 1)
-        moved_c = moved if (moved.dtype == work_dtype and moved.flags.c_contiguous) else np.ascontiguousarray(moved, dtype=work_dtype)
+        moved_c = (
+            moved
+            if (moved.dtype == work_dtype and moved.flags.c_contiguous)
+            else np.ascontiguousarray(moved, dtype=work_dtype)
+        )
         flat = moved_c.reshape((n_src,))
         with scoped_threads(num_threads):
             out_raw = np.asarray(run_slab(flat, mask_arg, *aux_arrays))
@@ -378,7 +382,9 @@ def _run_horiz_lazy_array(
     if rechunk_spec:
         moved = moved.rechunk(rechunk_spec)
 
-    work_dtype = np.dtype(np.float32) if np.dtype(moved.dtype) == np.float32 else np.dtype(np.float64)
+    work_dtype = (
+        np.dtype(np.float32) if np.dtype(moved.dtype) == np.float32 else np.dtype(np.float64)
+    )
     out_dtype = work_dtype if out_dtype_override is None else np.dtype(out_dtype_override)
     target_ndim = len(tgt_shape)
     leading_chunks = moved.chunks[:horiz_start]
@@ -426,9 +432,7 @@ def _run_horiz_lazy_array(
         return out
     if preserve_axis_order:
         return out.transpose(inv_perm)
-    output_order = _restore_horizontal_order(
-        len(leading_axes), target_ndim, axes, horiz_ndim
-    )
+    output_order = _restore_horizontal_order(len(leading_axes), target_ndim, axes, horiz_ndim)
     return out.transpose(output_order)
 
 
@@ -650,9 +654,7 @@ def _normalize_conservative_order_and_limiter(
     if limiter is None:
         return resolved_order, "none"
     if not isinstance(limiter, str):
-        raise ValueError(
-            f"limiter must be 'barth_jespersen', 'none', or None, got {limiter!r}"
-        )
+        raise ValueError(f"limiter must be 'barth_jespersen', 'none', or None, got {limiter!r}")
     key = limiter.strip().lower().replace("-", "_")
     if key in {"barth_jespersen", "bj", "monotone"}:
         return resolved_order, "barth_jespersen"
@@ -734,7 +736,9 @@ def _call_conservative_native(
                 f"property_preservation={property_preservation!r} is not supported for CubedSphereGrid; use caas_filter() post-remapping"
             )
         fn = _load_native_fn("apply_cubed_sphere_conservative_batch")
-        return np.asarray(fn(flat, src_spec, tgt_spec, src_mask=src_mask, missing_mode=missing_mode))
+        return np.asarray(
+            fn(flat, src_spec, tgt_spec, src_mask=src_mask, missing_mode=missing_mode)
+        )
     if property_preservation is not None or (flat.ndim >= 2 and flat.shape[0] == 0):
         fn = _load_native_fn("apply_conservative_fct_batch")
         return np.asarray(
@@ -754,7 +758,9 @@ def _call_conservative_native(
         )
     if order == 1:
         fn = _load_native_fn("apply_conservative_batch")
-        return np.asarray(fn(flat, src_spec, tgt_spec, src_mask=src_mask, missing_mode=missing_mode))
+        return np.asarray(
+            fn(flat, src_spec, tgt_spec, src_mask=src_mask, missing_mode=missing_mode)
+        )
     fn = _load_native_fn("apply_conservative_2nd_batch")
     return np.asarray(
         fn(
@@ -824,9 +830,7 @@ def _run_masked_da_arrays(
         def _lazy_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
             blk_lead = blk.shape[: blk.ndim - len(hdims)]
             blk_mask = (
-                aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
-                if aux_blks
-                else mask_arg
+                aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False) if aux_blks else mask_arg
             )
             return run_moved(blk, blk_lead, blk_mask)
 
@@ -942,9 +946,7 @@ def _dispatch_horiz_masked_values(
         def _lazy_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
             blk_lead = blk.shape[: blk.ndim - len(eff_src_shape)]
             blk_mask = (
-                aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False)
-                if aux_blks
-                else mask_arg
+                aux_blks[0].reshape((-1, n_src)).astype(bool, copy=False) if aux_blks else mask_arg
             )
             return run_moved(blk, blk_lead, eff_src_shape, blk_mask)
 
@@ -1040,11 +1042,7 @@ def _run_conservative_dataset(
             src_parsed = eff_src if eff_src is not None else resolve_source_fn(da, None)
             hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
         except ValueError:
-            if (
-                variables is None
-                and skip_non_horizontal
-                and not _is_invalid_grid_metadata(da)
-            ):
+            if variables is None and skip_non_horizontal and not _is_invalid_grid_metadata(da):
                 continue
             raise
         src_spec = src_spec_cache.get(src_parsed)
@@ -1242,9 +1240,7 @@ def conservative_interpolate(
                 "property_preservation is not supported with stat/quantile gridbox_statistics"
             )
         if resolved_order != 1:
-            raise ValueError(
-                "conservative_interpolate with stat/quantile only supports order=1"
-            )
+            raise ValueError("conservative_interpolate with stat/quantile only supports order=1")
         from .gridbox_stats import gridbox_statistics
 
         return gridbox_statistics(
@@ -1420,7 +1416,11 @@ def _resolve_hybrid_ab_for_mass_weighted(
         )
 
     expected_half = nlev + 1
-    if da is not None and hybrid_dim is not None and (ak.size != expected_half or bk.size != expected_half):
+    if (
+        da is not None
+        and hybrid_dim is not None
+        and (ak.size != expected_half or bk.size != expected_half)
+    ):
         from .._vertical.pressure import _select_hybrid_coefficients_for_levels
 
         ak, bk = _select_hybrid_coefficients_for_levels(
@@ -1447,7 +1447,9 @@ def _resolve_empty_dp_mode(empty_dp: str | float) -> tuple[str, float]:
             return "fill", 0.0
         if key == "error":
             return "error", 0.0
-        raise ValueError(f"unknown empty_dp={empty_dp!r}; expected 'nan', 'zero', 'error', or float")
+        raise ValueError(
+            f"unknown empty_dp={empty_dp!r}; expected 'nan', 'zero', 'error', or float"
+        )
     return "fill", float(empty_dp)
 
 
@@ -1569,13 +1571,9 @@ def _resolve_hybrid_sp_layout(
     else:
         nlev = int(leading_shape[lev_pos])
         if da.size != nlev:
-            raise ValueError(
-                f"level axis size {nlev} does not match hybrid layer count {da.size}"
-            )
+            raise ValueError(f"level axis size {nlev} does not match hybrid layer count {da.size}")
         inner_stride = (
-            int(np.prod(leading_shape[lev_pos + 1 :]))
-            if lev_pos + 1 < len(leading_shape)
-            else 1
+            int(np.prod(leading_shape[lev_pos + 1 :])) if lev_pos + 1 < len(leading_shape) else 1
         )
         outer_inner_shape = leading_shape[:lev_pos] + leading_shape[lev_pos + 1 :]
 
@@ -1583,7 +1581,9 @@ def _resolve_hybrid_sp_layout(
         sp_flat = sp_vals.reshape((n_src,))
     else:
         expected_shape = outer_inner_shape + src_shape
-        sp_b = sp_vals if sp_vals.shape == expected_shape else np.broadcast_to(sp_vals, expected_shape)
+        sp_b = (
+            sp_vals if sp_vals.shape == expected_shape else np.broadcast_to(sp_vals, expected_shape)
+        )
         sp_flat = sp_b.reshape((-1, n_src))
     return sp_flat, da, db, nlev, inner_stride
 
@@ -1623,55 +1623,106 @@ def _block_hybrid_layout(
 
 @overload
 def mass_weighted_conservative_interpolate(
-    values: _TArray, *, source_grid: Any = None, target_grid: Any,
-    dp: Any = None, surface_pressure: Any = None, sp: Any = None,
-    hybrid_coefficients: Any = None, a: Any = None, b: Any = None,
-    order: int = 1, limiter: str | None = "barth_jespersen",
-    property_preservation: str | None = None, bounds: str = "local",
-    min_val: float | None = None, max_val: float | None = None,
-    src_mask: Any = None, source_mask: Any = None,
-    missing_policy: str | None = None, nonlinear: str | None = None,
-    axis: int | tuple[int, ...] = -1, level_axis: int | None = None,
-    empty_dp: str | float = "nan", keep_attrs: bool = True,
-    variables: Any = None, skip_non_horizontal: bool = True,
-    chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
-    num_threads: int | None = None, return_dp: Literal[False] = False,
+    values: _TArray,
+    *,
+    source_grid: Any = None,
+    target_grid: Any,
+    dp: Any = None,
+    surface_pressure: Any = None,
+    sp: Any = None,
+    hybrid_coefficients: Any = None,
+    a: Any = None,
+    b: Any = None,
+    order: int = 1,
+    limiter: str | None = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    axis: int | tuple[int, ...] = -1,
+    level_axis: int | None = None,
+    empty_dp: str | float = "nan",
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+    return_dp: Literal[False] = False,
 ) -> _TArray: ...
 
 
 @overload
 def mass_weighted_conservative_interpolate(
-    values: _TArray, *, source_grid: Any = None, target_grid: Any,
-    dp: Any = None, surface_pressure: Any = None, sp: Any = None,
-    hybrid_coefficients: Any = None, a: Any = None, b: Any = None,
-    order: int = 1, limiter: str | None = "barth_jespersen",
-    property_preservation: str | None = None, bounds: str = "local",
-    min_val: float | None = None, max_val: float | None = None,
-    src_mask: Any = None, source_mask: Any = None,
-    missing_policy: str | None = None, nonlinear: str | None = None,
-    axis: int | tuple[int, ...] = -1, level_axis: int | None = None,
-    empty_dp: str | float = "nan", keep_attrs: bool = True,
-    variables: Any = None, skip_non_horizontal: bool = True,
-    chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
-    num_threads: int | None = None, return_dp: Literal[True],
+    values: _TArray,
+    *,
+    source_grid: Any = None,
+    target_grid: Any,
+    dp: Any = None,
+    surface_pressure: Any = None,
+    sp: Any = None,
+    hybrid_coefficients: Any = None,
+    a: Any = None,
+    b: Any = None,
+    order: int = 1,
+    limiter: str | None = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    axis: int | tuple[int, ...] = -1,
+    level_axis: int | None = None,
+    empty_dp: str | float = "nan",
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+    return_dp: Literal[True],
 ) -> tuple[_TArray, _TArray]: ...
 
 
 @overload
 def mass_weighted_conservative_interpolate(
-    values: xr.Dataset, *, source_grid: Any = None, target_grid: Any,
-    dp: Any = None, surface_pressure: Any = None, sp: Any = None,
-    hybrid_coefficients: Any = None, a: Any = None, b: Any = None,
-    order: int = 1, limiter: str | None = "barth_jespersen",
-    property_preservation: str | None = None, bounds: str = "local",
-    min_val: float | None = None, max_val: float | None = None,
-    src_mask: Any = None, source_mask: Any = None,
-    missing_policy: str | None = None, nonlinear: str | None = None,
-    axis: int | tuple[int, ...] = -1, level_axis: int | None = None,
-    empty_dp: str | float = "nan", keep_attrs: bool = True,
-    variables: Any = None, skip_non_horizontal: bool = True,
-    chunk_size: ChunkSizeSpec = "auto", chunks: dict[str, int] | None = None,
-    num_threads: int | None = None, return_dp: bool = False,
+    values: xr.Dataset,
+    *,
+    source_grid: Any = None,
+    target_grid: Any,
+    dp: Any = None,
+    surface_pressure: Any = None,
+    sp: Any = None,
+    hybrid_coefficients: Any = None,
+    a: Any = None,
+    b: Any = None,
+    order: int = 1,
+    limiter: str | None = "barth_jespersen",
+    property_preservation: str | None = None,
+    bounds: str = "local",
+    min_val: float | None = None,
+    max_val: float | None = None,
+    src_mask: Any = None,
+    source_mask: Any = None,
+    missing_policy: str | None = None,
+    nonlinear: str | None = None,
+    axis: int | tuple[int, ...] = -1,
+    level_axis: int | None = None,
+    empty_dp: str | float = "nan",
+    keep_attrs: bool = True,
+    variables: Any = None,
+    skip_non_horizontal: bool = True,
+    chunk_size: ChunkSizeSpec = "auto",
+    chunks: dict[str, int] | None = None,
+    num_threads: int | None = None,
+    return_dp: bool = False,
 ) -> xr.Dataset | tuple[xr.Dataset, xr.DataArray | dict[str, xr.DataArray]]: ...
 
 
@@ -1748,9 +1799,7 @@ def mass_weighted_conservative_interpolate(
     tgt_shape = _grid_horiz_shape(tgt_parsed)
     n_tgt = math.prod(tgt_shape)
     method_label = (
-        "mass_weighted_conservative"
-        if resolved_order == 1
-        else "mass_weighted_conservative_2nd"
+        "mass_weighted_conservative" if resolved_order == 1 else "mass_weighted_conservative_2nd"
     )
 
     def _run_mw_moved(
@@ -1808,7 +1857,11 @@ def mass_weighted_conservative_interpolate(
             )
 
         if not leading_shape:
-            q_c = moved_q if (moved_q.dtype == work_dtype and moved_q.flags.c_contiguous) else np.ascontiguousarray(moved_q, dtype=work_dtype)
+            q_c = (
+                moved_q
+                if (moved_q.dtype == work_dtype and moved_q.flags.c_contiguous)
+                else np.ascontiguousarray(moved_q, dtype=work_dtype)
+            )
             with scoped_threads(num_threads):
                 q_raw, dp_raw = _call_mw(
                     q_c.reshape((n_src,)), mask_arg, flat_dp, sp_flat, da_c, db_c, nlev
@@ -1848,9 +1901,15 @@ def mass_weighted_conservative_interpolate(
                     q_slab = _extract_contiguous_slab_flat(
                         moved_q, leading_shape, n_src, work_dtype, start, stop
                     )
-                    m_slab = _slice_per_field_arg(mask_arg, n_fields=n_fields, start=start, stop=stop)
-                    dp_slab = _slice_per_field_arg(flat_dp, n_fields=n_fields, start=start, stop=stop)
-                    sp_slab = _slice_per_field_arg(sp_flat, n_fields=n_fields, start=start, stop=stop)
+                    m_slab = _slice_per_field_arg(
+                        mask_arg, n_fields=n_fields, start=start, stop=stop
+                    )
+                    dp_slab = _slice_per_field_arg(
+                        flat_dp, n_fields=n_fields, start=start, stop=stop
+                    )
+                    sp_slab = _slice_per_field_arg(
+                        sp_flat, n_fields=n_fields, start=start, stop=stop
+                    )
                     q_s, dp_s = _call_mw(q_slab, m_slab, dp_slab, sp_slab, da_c, db_c, 1)
                     q_buf[start:stop] = np.asarray(q_s).reshape((stop - start, *tgt_shape))
                     if dp_buf is not None and dp_s is not None:
@@ -1869,9 +1928,17 @@ def mass_weighted_conservative_interpolate(
                     q_slab = _extract_contiguous_slab_flat(
                         moved_q, leading_shape, n_src, work_dtype, start, stop
                     )
-                    m_slab = _slice_per_field_arg(mask_arg, n_fields=n_fields, start=start, stop=stop)
+                    m_slab = _slice_per_field_arg(
+                        mask_arg, n_fields=n_fields, start=start, stop=stop
+                    )
                     q_s, dp_s = _call_mw(
-                        q_slab, m_slab, None, sp_flat, da_c[start:stop], db_c[start:stop], stop - start
+                        q_slab,
+                        m_slab,
+                        None,
+                        sp_flat,
+                        da_c[start:stop],
+                        db_c[start:stop],
+                        stop - start,
                     )
                     q_buf[start:stop] = np.asarray(q_s).reshape((stop - start, *tgt_shape))
                     if dp_buf is not None and dp_s is not None:
@@ -1886,14 +1953,18 @@ def mass_weighted_conservative_interpolate(
                 outer_k = max(1, eff_k // nlev)
                 if outer_k < n_outer:
                     q_buf = np.empty((n_fields, *tgt_shape), dtype=work_dtype)
-                    dp_buf = np.empty((n_fields, *tgt_shape), dtype=work_dtype) if return_dp else None
+                    dp_buf = (
+                        np.empty((n_fields, *tgt_shape), dtype=work_dtype) if return_dp else None
+                    )
                     for o0 in range(0, n_outer, outer_k):
                         o1 = min(n_outer, o0 + outer_k)
                         f0, f1 = o0 * nlev, o1 * nlev
                         q_slab = _extract_contiguous_slab_flat(
                             moved_q, leading_shape, n_src, work_dtype, f0, f1
                         )
-                        m_slab = _slice_per_field_arg(mask_arg, n_fields=n_fields, start=f0, stop=f1)
+                        m_slab = _slice_per_field_arg(
+                            mask_arg, n_fields=n_fields, start=f0, stop=f1
+                        )
                         sp_slab = _slice_per_field_arg(sp_flat, n_fields=n_outer, start=o0, stop=o1)
                         q_s, dp_s = _call_mw(q_slab, m_slab, None, sp_slab, da_c, db_c, nlev)
                         q_buf[f0:f1] = np.asarray(q_s).reshape((f1 - f0, *tgt_shape))
@@ -1931,19 +2002,27 @@ def mass_weighted_conservative_interpolate(
 
         if is_dask_xarray(transposed):
             if return_dp:
-                raise ValueError("return_dp=True is not supported for lazy Dask inputs; compute or pass eager arrays")
+                raise ValueError(
+                    "return_dp=True is not supported for lazy Dask inputs; compute or pass eager arrays"
+                )
             if is_dask_xarray(raw_mask) or is_dask_array(raw_mask):
                 raise ValueError("Dask-backed src_mask is not supported; pass NumPy/eager mask")
             if dp is not None and (is_dask_xarray(dp) or is_dask_array(dp)):
                 raise ValueError("Dask-backed dp is not supported yet; pass NumPy/eager dp")
             if raw_sp is not None and (is_dask_xarray(raw_sp) or is_dask_array(raw_sp)):
-                raise ValueError("Dask-backed surface_pressure is not supported yet; pass NumPy/eager surface_pressure")
+                raise ValueError(
+                    "Dask-backed surface_pressure is not supported yet; pass NumPy/eager surface_pressure"
+                )
             aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
             if dp is None:
                 hdim = _find_hybrid_dim(aligned)
                 if (hdim is None or hdim not in leading_dims) and leading_dims:
                     hdim = leading_dims[-1]
-                if hdim is not None and aligned.chunks is not None and len(aligned.chunksizes[hdim]) > 1:
+                if (
+                    hdim is not None
+                    and aligned.chunks is not None
+                    and len(aligned.chunksizes[hdim]) > 1
+                ):
                     aligned = aligned.chunk({hdim: -1})
             # Re-use eager layout preparation for dp/sp/mask metadata without touching transposed.data.
             # Extract metadata shapes using transposed.shape / coords.
@@ -2090,18 +2169,30 @@ def mass_weighted_conservative_interpolate(
                     dp_vals = np.asarray(dp.transpose(*hdims).values)
                     flat_dp = dp_vals.reshape((n_src,))
                 else:
-                    dp_b = dp.broadcast_like(transposed) if set(dp.dims).issubset(transposed.dims) else dp
+                    dp_b = (
+                        dp.broadcast_like(transposed)
+                        if set(dp.dims).issubset(transposed.dims)
+                        else dp
+                    )
                     if dp_b.dims != transposed.dims:
                         dp_b = dp_b.transpose(*transposed.dims)
                     dp_vals = np.asarray(dp_b.values)
-                    flat_dp = dp_vals.reshape((n_src,)) if not leading_shape else dp_vals.reshape((-1, n_src))
+                    flat_dp = (
+                        dp_vals.reshape((n_src,))
+                        if not leading_shape
+                        else dp_vals.reshape((-1, n_src))
+                    )
             else:
                 dp_np = np.asarray(dp)
                 if dp_np.shape == src_shape:
                     flat_dp = dp_np.reshape((n_src,))
                 else:
                     dp_arr = np.broadcast_to(dp_np, transposed.shape)
-                    flat_dp = dp_arr.reshape((n_src,)) if not leading_shape else dp_arr.reshape((-1, n_src))
+                    flat_dp = (
+                        dp_arr.reshape((n_src,))
+                        if not leading_shape
+                        else dp_arr.reshape((-1, n_src))
+                    )
         else:
             sp_obj = raw_sp if raw_sp is not None else sp_override
             if sp_obj is None:
@@ -2130,11 +2221,17 @@ def mass_weighted_conservative_interpolate(
                     sp_vals = np.asarray(sp_t.values)
                 elif set(sp_norm.dims).issubset(non_lev_dims):
                     sp_order = [d for d in non_lev_dims if d in sp_norm.dims]
-                    sp_t = sp_norm if sp_norm.dims == tuple(sp_order) else sp_norm.transpose(*sp_order)
+                    sp_t = (
+                        sp_norm if sp_norm.dims == tuple(sp_order) else sp_norm.transpose(*sp_order)
+                    )
                     for d in non_lev_dims:
                         if d not in sp_t.dims:
                             sp_t = sp_t.expand_dims(
-                                {d: transposed.coords[d] if d in transposed.coords else transposed.sizes[d]}
+                                {
+                                    d: transposed.coords[d]
+                                    if d in transposed.coords
+                                    else transposed.sizes[d]
+                                }
                             )
                     sp_t = sp_t.transpose(*non_lev_dims)
                     sp_vals = np.asarray(sp_t.values)
@@ -2217,18 +2314,10 @@ def mass_weighted_conservative_interpolate(
             da = values[name]
             try:
                 eff_src = _effective_dataset_var_source_grid(da, explicit_src, ds_source_grid)
-                src_parsed = (
-                    eff_src
-                    if eff_src is not None
-                    else _resolve_source_for_obj(da, None)
-                )
+                src_parsed = eff_src if eff_src is not None else _resolve_source_for_obj(da, None)
                 hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
             except ValueError:
-                if (
-                    variables is None
-                    and skip_non_horizontal
-                    and not _is_invalid_grid_metadata(da)
-                ):
+                if variables is None and skip_non_horizontal and not _is_invalid_grid_metadata(da):
                     continue
                 raise
             src_spec = src_spec_cache.get(src_parsed)
@@ -2329,7 +2418,9 @@ def mass_weighted_conservative_interpolate(
             sp_t = sp_da if sp_da.dims == sp_target_dims else sp_da.transpose(*sp_target_dims)
             sp_lead_shape = sp_t.shape[: len(sp_leading)]
             sp_arr, _ = _ensure_contiguous_typed(np.asarray(sp_t.values))
-            ds_sp_flat = sp_arr.reshape((sp_n_src,)) if not sp_lead_shape else sp_arr.reshape((-1, sp_n_src))
+            ds_sp_flat = (
+                sp_arr.reshape((sp_n_src,)) if not sp_lead_shape else sp_arr.reshape((-1, sp_n_src))
+            )
             sp_mask = _prepare_conservative_mask(
                 raw_mask,
                 src_shape=sp_src_shape,
@@ -2595,7 +2686,9 @@ def mass_weighted_conservative_interpolate(
         dp_np = np.asarray(dp)
         if dp_np.shape == arr.shape:
             dp_moved, _, _ = _move_horiz_to_end(dp_np, src_shape, axis)
-            flat_dp = dp_moved.reshape((n_src,)) if not leading_shape else dp_moved.reshape((-1, n_src))
+            flat_dp = (
+                dp_moved.reshape((n_src,)) if not leading_shape else dp_moved.reshape((-1, n_src))
+            )
         elif dp_np.shape == src_shape:
             flat_dp = dp_np.reshape((n_src,))
         elif dp_np.ndim >= len(src_shape) and dp_np.shape[-len(src_shape) :] == src_shape:
@@ -2628,9 +2721,7 @@ def mass_weighted_conservative_interpolate(
             sp_val = np.asarray(_normalize_surface_pressure(raw_sp).values)
         else:
             sp_val = np.asarray(raw_sp)
-        arr_no_lev_shape = tuple(
-            arr.shape[i] for i in range(arr.ndim) if i != orig_lev_ax
-        )
+        arr_no_lev_shape = tuple(arr.shape[i] for i in range(arr.ndim) if i != orig_lev_ax)
         if (
             orig_axes is not None
             and sp_val.shape != src_shape
@@ -2638,8 +2729,7 @@ def mass_weighted_conservative_interpolate(
             and sp_val.shape == arr_no_lev_shape
         ):
             sp_axes = tuple(
-                a - 1 if (orig_lev_ax is not None and orig_lev_ax < a) else a
-                for a in orig_axes
+                a - 1 if (orig_lev_ax is not None and orig_lev_ax < a) else a for a in orig_axes
             )
             sp_moved, _, _ = _move_horiz_to_end(sp_val, src_shape, sp_axes)
         else:
@@ -2784,7 +2874,9 @@ def caas_filter(
         elif b_key in {"none", "off", "explicit"}:
             norm_bounds = None
         else:
-            raise ValueError(f"caas_filter bounds must be 'global', 'none', or None, got {bounds!r}")
+            raise ValueError(
+                f"caas_filter bounds must be 'global', 'none', or None, got {bounds!r}"
+            )
     else:
         raise ValueError(f"caas_filter bounds must be 'global', 'none', or None, got {bounds!r}")
 
@@ -2853,7 +2945,11 @@ def caas_filter(
         if aux is None:
             return None
         if is_dataarray(aux):
-            if leading_dims is not None and hdims is not None and set(aux.dims) == set(leading_dims) | set(hdims):
+            if (
+                leading_dims is not None
+                and hdims is not None
+                and set(aux.dims) == set(leading_dims) | set(hdims)
+            ):
                 raw_aux = aux.transpose(*leading_dims, *hdims).values
             elif hdims is not None and set(aux.dims) == set(hdims):
                 raw_aux = aux.transpose(*hdims).values
@@ -3002,21 +3098,13 @@ def caas_filter(
             da = values[name]
             var_grid = _effective_dataset_var_source_grid(da, parsed_grid, ds_source_grid)
             if da.ndim == 0:
-                if (
-                    variables is None
-                    and skip_non_horizontal
-                    and not _is_invalid_grid_metadata(da)
-                ):
+                if variables is None and skip_non_horizontal and not _is_invalid_grid_metadata(da):
                     continue
                 raise ValueError(f"variable {name!r} has 0 dimensions")
             try:
                 out_arr, out_dims = _run_da_arr(da, var_grid, area_cache)
             except ValueError:
-                if (
-                    variables is None
-                    and skip_non_horizontal
-                    and not _is_invalid_grid_metadata(da)
-                ):
+                if variables is None and skip_non_horizontal and not _is_invalid_grid_metadata(da):
                     continue
                 raise
             var_attrs = dict(da.attrs) if keep_attrs else {}
@@ -3046,7 +3134,9 @@ def caas_filter(
         if values.dims != out_dims:
             order_map = {d: i for i, d in enumerate(out_dims)}
             perm = [order_map[str(d)] for d in values.dims]
-            out_arr = out_arr.transpose(perm) if is_dask_array(out_arr) else np.transpose(out_arr, perm)
+            out_arr = (
+                out_arr.transpose(perm) if is_dask_array(out_arr) else np.transpose(out_arr, perm)
+            )
         coords = dict(values.coords)
         attrs = dict(values.attrs) if keep_attrs else {}
         attrs = append_history(attrs, "fullpos caas_filter")
@@ -3061,7 +3151,12 @@ def caas_filter(
         w_np = np.asarray(weights)
         if isinstance(eff_axis, tuple):
             horiz_shape = tuple(values.shape[int(a)] for a in eff_axis)
-        elif int(eff_axis) == -1 and w_np.ndim >= 2 and values.ndim >= w_np.ndim and values.shape[-w_np.ndim :] == w_np.shape:
+        elif (
+            int(eff_axis) == -1
+            and w_np.ndim >= 2
+            and values.ndim >= w_np.ndim
+            and values.shape[-w_np.ndim :] == w_np.shape
+        ):
             horiz_shape = w_np.shape
         else:
             ax = int(eff_axis) + values.ndim if int(eff_axis) < 0 else int(eff_axis)
@@ -3081,8 +3176,12 @@ def caas_filter(
                 weights, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="weights"
             )
         )
-        lo_arg_d = _prepare_aux_array(lo, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="lo")
-        hi_arg_d = _prepare_aux_array(hi, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="hi")
+        lo_arg_d = _prepare_aux_array(
+            lo, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="lo"
+        )
+        hi_arg_d = _prepare_aux_array(
+            hi, horiz_shape=horiz_shape, leading_shape=(), n_pts=n_pts, name="hi"
+        )
         return _run_horiz_lazy_array(
             values,
             horiz_shape=horiz_shape,
@@ -3093,7 +3192,12 @@ def caas_filter(
             num_threads=num_threads,
             preserve_axis_order=True,
             run_block=lambda blk: _run_caas_moved(
-                blk, blk.shape[: blk.ndim - len(horiz_shape)], horiz_shape, w_arg_d, lo_arg_d, hi_arg_d
+                blk,
+                blk.shape[: blk.ndim - len(horiz_shape)],
+                horiz_shape,
+                w_arg_d,
+                lo_arg_d,
+                hi_arg_d,
             ),
         )
 
@@ -3398,7 +3502,13 @@ def healpix_interpolate(
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
         )
-    if norm_method in {"conservative_2nd", "conservative2", "conservative2nd", "gridbox_2nd", "area_weighted_2nd"}:
+    if norm_method in {
+        "conservative_2nd",
+        "conservative2",
+        "conservative2nd",
+        "gridbox_2nd",
+        "area_weighted_2nd",
+    }:
         if target_grid is None:
             raise ValueError("target_grid is required for conservative_2nd interpolation")
         if order is not None and int(order) != 2:
@@ -3447,10 +3557,14 @@ def healpix_interpolate(
         raise ValueError("either target_grid or both target_lats and target_lons are required")
 
     geom_cache = get_active_prepared_geom()
-    target_rad_cache: tuple[np.ndarray, np.ndarray, tuple[int, ...], np.ndarray | None] | None = None
+    target_rad_cache: tuple[np.ndarray, np.ndarray, tuple[int, ...], np.ndarray | None] | None = (
+        None
+    )
     hp_deg_cache: tuple[np.ndarray, np.ndarray] | None = None
 
-    def _run_core(src_parsed, flat_in: np.ndarray, is_single: bool) -> tuple[np.ndarray, tuple[int, ...]]:
+    def _run_core(
+        src_parsed, flat_in: np.ndarray, is_single: bool
+    ) -> tuple[np.ndarray, tuple[int, ...]]:
         nonlocal target_rad_cache, hp_deg_cache
         # Case 1: HEALPix -> HEALPix
         if isinstance(src_parsed, HealpixGrid) and isinstance(tgt_parsed, HealpixGrid):
@@ -3632,7 +3746,9 @@ def healpix_interpolate(
                 return out_arr, (tgt_parsed.npoints,)
             raise ValueError(f"unsupported source_grid for HEALPix target: {src_parsed!r}")
 
-        raise ValueError("healpix_interpolate requires at least one of source_grid or target_grid to be HEALPix")
+        raise ValueError(
+            "healpix_interpolate requires at least one of source_grid or target_grid to be HEALPix"
+        )
 
     def _resolve_hp_tgt_shape(src_parsed) -> tuple[int, ...]:
         if isinstance(src_parsed, HealpixGrid) and isinstance(tgt_parsed, HealpixGrid):
@@ -3665,9 +3781,7 @@ def healpix_interpolate(
             num_threads=num_threads,
             operator_name=f"healpix_{norm_method}",
             rust_self_chunked=True,
-            run_slab=lambda flat_s, _m: _run_core(
-                src_parsed, flat_s, flat_s.ndim == 1
-            )[0],
+            run_slab=lambda flat_s, _m: _run_core(src_parsed, flat_s, flat_s.ndim == 1)[0],
         )
         return out_arr, tgt_shape
 
@@ -3713,9 +3827,7 @@ def healpix_interpolate(
             chunks=chunks,
             num_threads=num_threads,
             operator_name=f"healpix_{norm_method}",
-            run_moved=lambda moved, lead, _s_shape, _m: _run_hp_moved(
-                moved, lead, src_parsed
-            )[0],
+            run_moved=lambda moved, lead, _s_shape, _m: _run_hp_moved(moved, lead, src_parsed)[0],
             wrap_da=lambda out_arr, da_in, lead_dims: _wrap_da_hp(
                 out_arr, da_in, lead_dims, src_parsed
             ),
@@ -3737,18 +3849,10 @@ def healpix_interpolate(
             da = values[name]
             try:
                 eff_src = _effective_dataset_var_source_grid(da, explicit_src, ds_source_grid)
-                src_parsed = (
-                    eff_src
-                    if eff_src is not None
-                    else _resolve_source_for_obj(da, None)
-                )
+                src_parsed = eff_src if eff_src is not None else _resolve_source_for_obj(da, None)
                 hdims, leading_dims = _extract_da_horiz_dims(da, src_parsed)
             except ValueError:
-                if (
-                    variables is None
-                    and skip_non_horizontal
-                    and not _is_invalid_grid_metadata(da)
-                ):
+                if variables is None and skip_non_horizontal and not _is_invalid_grid_metadata(da):
                     continue
                 raise
             out[name] = _run_hp_obj(da, src_parsed, pre_hdims=(hdims, leading_dims))

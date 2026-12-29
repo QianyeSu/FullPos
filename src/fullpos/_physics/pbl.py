@@ -280,9 +280,7 @@ def _run_pbl_column_streamed(
         raise TypeError(f"{operator} expects an array or xarray.DataArray, not Dataset")
 
     primary, is_da, primary_shape = _coerce_eager_primary_shape(primary)
-    aligned_3d = [
-        _align_3d_input(primary, item, primary_shape, name) for name, item in extra_3d
-    ]
+    aligned_3d = [_align_3d_input(primary, item, primary_shape, name) for name, item in extra_3d]
 
     vdim, v_axis, spatial_dims, spatial_shape = _resolve_vertical_layout(
         primary,
@@ -390,7 +388,13 @@ def _run_3d_column_op(
     k_type: Any = None,
     paph: Any = None,
     kernel: Callable[
-        [list[np.ndarray], list[np.ndarray | None], list[np.ndarray | None], np.ndarray | None, np.ndarray | None],
+        [
+            list[np.ndarray],
+            list[np.ndarray | None],
+            list[np.ndarray | None],
+            np.ndarray | None,
+            np.ndarray | None,
+        ],
         Any,
     ],
     single_output_name: str | None,
@@ -562,9 +566,7 @@ def diagnose_eis(
     if p_mid is None:
         in_dtype = _resolve_work_dtype((t_sfc, q_sfc, p_sfc, t_upper, p_upper, geom_upper, lcl))
         default_pmid = (
-            float(resolved_pbl.eis_p_mid_pa)
-            if resolved_pbl is not None
-            else _DEFAULT_EIS_P_MID_PA
+            float(resolved_pbl.eis_p_mid_pa) if resolved_pbl is not None else _DEFAULT_EIS_P_MID_PA
         )
         eff_p_mid: Any = in_dtype.type(default_pmid)
     else:
@@ -691,9 +693,7 @@ def diagnose_convective_velocity_scale(
         extra_inputs=extras,
         kernel=_kernel,
         operator="diagnose_convective_velocity_scale",
-        history_op=_format_pbl_history(
-            "fullpos diagnose_convective_velocity_scale", resolved_pbl
-        ),
+        history_op=_format_pbl_history("fullpos diagnose_convective_velocity_scale", resolved_pbl),
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
@@ -702,7 +702,9 @@ def diagnose_convective_velocity_scale(
         output_names=_CONV_VEL_FIELDS,
         n_outputs=2,
     )
-    return _apply_dict_attrs(dict(zip(_CONV_VEL_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
+    return _apply_dict_attrs(
+        dict(zip(_CONV_VEL_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs
+    )
 
 
 def _extract_bot_level(
@@ -799,8 +801,7 @@ def diagnose_layer_richardson(
         u_v_axis = _normalize_axis(axis, len(u_shape))
         u_spatial_dims = ()
         u_spatial_shape = tuple(
-            s if _is_nan_val(s) else int(s)
-            for s in (u_shape[:u_v_axis] + u_shape[u_v_axis + 1 :])
+            s if _is_nan_val(s) else int(s) for s in (u_shape[:u_v_axis] + u_shape[u_v_axis + 1 :])
         )
 
     t_bot = _align_surface_input(
@@ -860,7 +861,11 @@ def diagnose_layer_richardson(
         elif u_is_da:
             u_sp = [str(d) for d in u.dims if str(d) != u_vdim]
             first_sp = next((d for d in u_sp if _dim_gt1(u.sizes[d])), u_sp[0] if u_sp else None)
-            if first_sp is not None and first_sp in stripped and stripped[first_sp] not in (None, -1):
+            if (
+                first_sp is not None
+                and first_sp in stripped
+                and stripped[first_sp] not in (None, -1)
+            ):
                 child_chunks = int(stripped[first_sp])
             else:
                 child_chunks = None
@@ -1018,9 +1023,7 @@ def diagnose_cat_ellrod(
     has_any_gwd = any(x is not None for x in gwd_items)
     has_all_gwd = all(x is not None for x in gwd_items)
     if has_any_gwd and not has_all_gwd:
-        raise ValueError(
-            "orog, orog_std, and uv_low must all be provided together or all be None"
-        )
+        raise ValueError("orog, orog_std, and uv_low must all be provided together or all be None")
 
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)
@@ -1669,13 +1672,15 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> Any:
         """Diagnose CY49R1 ``VDFDPBL`` boundary-layer height from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_pbl(
             "diagnose_pbl_height",
             *req,
@@ -1715,14 +1720,16 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose 2D ``VDFEIS`` Estimated Inversion Strength from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t_sfc, ("t_sfc", "t2m", "skt", "ts", "t"), "t_sfc"),
-            (q_sfc, ("q_sfc", "q2m", "q"), "q_sfc"),
-            (p_sfc, ("p_sfc", "sp", "ps", "p"), "p_sfc"),
-            (t_upper, ("t_upper", "t700"), "t_upper"),
-            (p_upper, ("p_upper", "p700"), "p_upper"),
-            (geom_upper, ("geom_upper", "z700"), "geom_upper"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t_sfc, ("t_sfc", "t2m", "skt", "ts", "t"), "t_sfc"),
+                (q_sfc, ("q_sfc", "q2m", "q"), "q_sfc"),
+                (p_sfc, ("p_sfc", "sp", "ps", "p"), "p_sfc"),
+                (t_upper, ("t_upper", "t700"), "t_upper"),
+                (p_upper, ("p_upper", "p700"), "p_upper"),
+                (geom_upper, ("geom_upper", "z700"), "geom_upper"),
+            )
+        )
         return self._call_pbl(
             "diagnose_eis",
             *req,
@@ -1761,12 +1768,14 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose 3D ``VDFEIS`` and marine BL inversion from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_pbl(
             "diagnose_inversion_strength",
             *req,
@@ -1803,13 +1812,15 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose ``khvfl`` and ``w_*`` from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (khfl, ("khfl",), "khfl"),
-            (kqfl, ("kqfl",), "kqfl"),
-            (t_bot, ("t_bot", "t"), "t_bot"),
-            (q_bot, ("q_bot", "q"), "q_bot"),
-            (blh, ("blh", "pblh"), "blh"),
-        ))
+        req = self._resolve_ds(
+            (
+                (khfl, ("khfl",), "khfl"),
+                (kqfl, ("kqfl",), "kqfl"),
+                (t_bot, ("t_bot", "t"), "t_bot"),
+                (q_bot, ("q_bot", "q"), "q_bot"),
+                (blh, ("blh", "pblh"), "blh"),
+            )
+        )
         return self._call_pbl(
             "diagnose_convective_velocity_scale",
             *req,
@@ -1844,13 +1855,15 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> Any:
         """Diagnose layer Richardson number from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_pbl(
             "diagnose_layer_richardson",
             *req,
@@ -1896,15 +1909,17 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose ``DIAG_TURB`` turbulence EDR from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (tend_udif, ("tend_udif",), "tend_udif"),
-            (tend_vdif, ("tend_vdif",), "tend_vdif"),
-            (tenogw_u, ("tenogw_u",), "tenogw_u"),
-            (tenogw_v, ("tenogw_v",), "tenogw_v"),
-            (disscu, ("disscu", "pdisscu"), "disscu"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (tend_udif, ("tend_udif",), "tend_udif"),
+                (tend_vdif, ("tend_vdif",), "tend_vdif"),
+                (tenogw_u, ("tenogw_u",), "tenogw_u"),
+                (tenogw_v, ("tenogw_v",), "tenogw_v"),
+                (disscu, ("disscu", "pdisscu"), "disscu"),
+            )
+        )
         return self._call_pbl(
             "diagnose_turbulence_edr",
             *req,
@@ -1956,17 +1971,19 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose Ellrod-1 CAT and optional F3D MWT from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-            (dudx, ("dudx",), "dudx"),
-            (dvdx, ("dvdx",), "dvdx"),
-            (vor, ("vor", "vo"), "vor"),
-            (div, ("div", "d"), "div"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+                (dudx, ("dudx",), "dudx"),
+                (dvdx, ("dvdx",), "dvdx"),
+                (vor, ("vor", "vo"), "vor"),
+                (div, ("div", "d"), "div"),
+            )
+        )
         return self._call_pbl(
             "diagnose_cat_ellrod",
             *req,
@@ -2008,12 +2025,14 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose ``DUCTDIA`` refractivity ducting from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_pbl(
             "diagnose_refractivity_ducting",
             *req,
@@ -2048,12 +2067,14 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> Any:
         """Diagnose ``VDFTOFDC`` TOFD coefficients from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-            (sigflt, ("sigflt", "sdor"), "sigflt"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+                (sigflt, ("sigflt", "sdor"), "sigflt"),
+            )
+        )
         return self._call_pbl(
             "diagnose_tofd",
             *req,

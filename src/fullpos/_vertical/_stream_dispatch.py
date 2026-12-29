@@ -177,7 +177,9 @@ def _detect_lazy_vertical_chunks(
         v_chunks = da_chunks[dims.index(vdim)]
         if v_chunks:
             sc = max(1, int(v_chunks[0]))
-            storage_chunk_levels = sc if storage_chunk_levels is None else min(storage_chunk_levels, sc)
+            storage_chunk_levels = (
+                sc if storage_chunk_levels is None else min(storage_chunk_levels, sc)
+            )
             if len(v_chunks) > 1:
                 has_lazy_v = True
     return has_lazy_v, storage_chunk_levels
@@ -343,8 +345,7 @@ def resolve_leading_slab_chunks(
         # Output state + seam + a modest vertical slab working set per column.
         bytes_per_col = max(
             1,
-            (eff_nout + 3 * eff_fields) * max(eff_item, 8)
-            + min(nlev, 16) * eff_fields * eff_item,
+            (eff_nout + 3 * eff_fields) * max(eff_item, 8) + min(nlev, 16) * eff_fields * eff_item,
         )
     else:
         # Full-column monolithic operators hold all nlev levels simultaneously.
@@ -365,7 +366,11 @@ def resolve_leading_slab_chunks(
             target_cols = budget_cols if target_cols is None else min(target_cols, budget_cols)
 
     if eff_budget is not None or explicit_policy is not None:
-        if eff_budget is not None and eff_budget.vertical_chunk_levels is not None and not vertical_streaming_supported:
+        if (
+            eff_budget is not None
+            and eff_budget.vertical_chunk_levels is not None
+            and not vertical_streaming_supported
+        ):
             v_levels = max(1, int(eff_budget.vertical_chunk_levels))
             if v_levels < nlev:
                 v_cols = max(1, (ncol * v_levels) // nlev)
@@ -407,7 +412,9 @@ def resolve_leading_slab_chunks(
             else bool(eff_budget.clamp_low_ram)
         )
         if clamp_low and eff_policy.low_ram_ceiling_bytes > 0:
-            if explicit_policy is not None or (eff_budget is not None and eff_budget.policy is not None):
+            if explicit_policy is not None or (
+                eff_budget is not None and eff_budget.policy is not None
+            ):
                 low_cap = max(
                     bytes_per_col,
                     int(eff_policy.low_ram_ceiling_bytes * float(eff_policy.slab_budget_fraction)),
@@ -417,9 +424,15 @@ def resolve_leading_slab_chunks(
                     target_cols = cap_cols if target_cols is None else min(target_cols, cap_cols)
             if total_size > _AUTO_CHUNK_ELEMENTS:
                 probe = _probe_system_memory_safe()
-                if probe is not None and int(probe.get("total_bytes", 0)) <= eff_policy.low_ram_ceiling_bytes:
+                if (
+                    probe is not None
+                    and int(probe.get("total_bytes", 0)) <= eff_policy.low_ram_ceiling_bytes
+                ):
                     low_cols = _AUTO_CHUNK_TARGET_COLS
-                    if int(probe.get("available_bytes", 0)) <= eff_policy.ultra_low_ram_ceiling_bytes:
+                    if (
+                        int(probe.get("available_bytes", 0))
+                        <= eff_policy.ultra_low_ram_ceiling_bytes
+                    ):
                         low_cols = max(1, _AUTO_CHUNK_TARGET_COLS // 2)
                     target_cols = low_cols if target_cols is None else min(target_cols, low_cols)
 
@@ -517,7 +530,12 @@ def resolve_interp_streaming_plan(
             if est["peak_bytes"] > threshold:
                 should_stream = True
 
-    if not should_stream and lead_chunks is None and isinstance(chunks, int) and hasattr(obj, "dims"):
+    if (
+        not should_stream
+        and lead_chunks is None
+        and isinstance(chunks, int)
+        and hasattr(obj, "dims")
+    ):
         lead_chunks = resolve_leading_chunks_arg(chunks, obj.dims, vdim=vdim, label="input")
 
     if lead_chunks is None and auto_stream is not False:
@@ -561,7 +579,11 @@ def iter_vertical_ranges(
     """Yield ``(k_start, k_stop)`` slices planned via ``AdaptiveVerticalChunker``."""
     from .streaming import AdaptiveVerticalChunker
 
-    sc = storage_chunk_levels if storage_chunk_levels is not None else (plan.storage_chunk_levels if plan is not None else None)
+    sc = (
+        storage_chunk_levels
+        if storage_chunk_levels is not None
+        else (plan.storage_chunk_levels if plan is not None else None)
+    )
     chunker = AdaptiveVerticalChunker.from_accumulator(
         accumulator,
         direction=direction,
@@ -598,7 +620,11 @@ def extract_chunk_strided(
     outer = _prod(raw.shape[:v_axis])
     inner = _prod(raw.shape[v_axis + 1 :])
     cl = raw.shape[v_axis]
-    contig = raw if (raw.dtype == dtype and raw.flags.c_contiguous) else np.ascontiguousarray(raw, dtype=dtype)
+    contig = (
+        raw
+        if (raw.dtype == dtype and raw.flags.c_contiguous)
+        else np.ascontiguousarray(raw, dtype=dtype)
+    )
     if inner == 1:
         return contig.reshape((outer, cl))
     return contig.reshape((outer, cl, inner))
@@ -612,7 +638,11 @@ def unflatten_strided_output(
     out_dtype: np.dtype,
 ) -> np.ndarray:
     """Restore `(ncol, nout)` accumulator output to `outer_shape + (nout,) + inner_shape`."""
-    arr = native if (isinstance(native, np.ndarray) and native.dtype == out_dtype) else np.asarray(native, dtype=out_dtype)
+    arr = (
+        native
+        if (isinstance(native, np.ndarray) and native.dtype == out_dtype)
+        else np.asarray(native, dtype=out_dtype)
+    )
     n_outer = _prod(outer_shape)
     n_inner = _prod(inner_shape)
     if n_inner == 1:
@@ -645,12 +675,7 @@ def _stream_interp_block(
     is_rev = hybrid_levels_reversed(ak, bk, ps_flat)
     ak_eff = np.asarray(ak[::-1] if is_rev else ak, dtype=np.float64)
     bk_eff = np.asarray(bk[::-1] if is_rev else bk, dtype=np.float64)
-    if (
-        mode != "ppgeop"
-        and ak_eff.size > 0
-        and float(ak_eff[0]) <= 0.0
-        and float(bk_eff[0]) == 0.0
-    ):
+    if mode != "ppgeop" and ak_eff.size > 0 and float(ak_eff[0]) <= 0.0 and float(bk_eff[0]) == 0.0:
         # Match compute_pp_pressures_col's PP_PRESSURE_FLOOR (0.1 Pa) at top half-level.
         ak_eff = ak_eff.copy()
         ak_eff[0] = 0.1
@@ -957,7 +982,9 @@ class TargetPressureCache:
     __slots__ = ("_entries", "_max_bytes", "_nbytes")
 
     def __init__(self, max_bytes: int | Callable[[], int] | None = None) -> None:
-        self._entries: dict[tuple[tuple[str, int | None, int | None, int | None], ...], np.ndarray] = {}
+        self._entries: dict[
+            tuple[tuple[str, int | None, int | None, int | None], ...], np.ndarray
+        ] = {}
         self._max_bytes: int | Callable[[], int] | None = max_bytes
         self._nbytes: int = 0
 
@@ -979,9 +1006,7 @@ class TargetPressureCache:
         )
         per_worker_budget = _resolve_per_worker_budget_bytes(get_active_resource_budget())
         max_bytes = (
-            min(cap, max(0, per_worker_budget // 4))
-            if per_worker_budget is not None
-            else cap
+            min(cap, max(0, per_worker_budget // 4)) if per_worker_budget is not None else cap
         )
         if self._nbytes + arr.nbytes <= max_bytes:
             self._entries[key] = arr
@@ -1006,14 +1031,18 @@ def validate_hybrid_data_array(
         elif isinstance(chunks, Mapping):
             unknown = set(chunks) - set(obj.dims)
             if unknown:
-                raise ValueError(f"chunks contains dimensions not present in object: {sorted(unknown)}")
+                raise ValueError(
+                    f"chunks contains dimensions not present in object: {sorted(unknown)}"
+                )
             for size in chunks.values():
                 if size is None or size == -1:
                     continue
                 if isinstance(size, bool) or int(size) <= 0:
                     raise ValueError("chunk sizes must be positive")
         else:
-            raise TypeError(f"chunks must be a mapping, int, or None; got {type(chunks).__name__!r}")
+            raise TypeError(
+                f"chunks must be a mapping, int, or None; got {type(chunks).__name__!r}"
+            )
     if hybrid_dim is None:
         label = "data array" if variable_name is None else f"variable {variable_name!r}"
         raise ValueError(f"{label} does not have a supported hybrid/model-level dimension")
@@ -1030,7 +1059,9 @@ def align_surface_pressure(
     hybrid_dim = _find_hybrid_dim(ref)
     if "time" in ref.dims:
         if "time" not in ps.dims:
-            raise ValueError("surface_pressure must include a time dimension when the input field has time")
+            raise ValueError(
+                "surface_pressure must include a time dimension when the input field has time"
+            )
         same_time = (
             "time" in ps.coords
             and "time" in ref.coords
@@ -1045,7 +1076,9 @@ def align_surface_pressure(
             try:
                 ps = ps.sel(time=ref["time"])
             except Exception as exc:
-                raise ValueError("surface_pressure time coordinate does not cover the input field times") from exc
+                raise ValueError(
+                    "surface_pressure time coordinate does not cover the input field times"
+                ) from exc
 
     ref_horizontal_dims = tuple(dim for dim in ref.dims if dim != hybrid_dim and dim != "time")
     ps_dims = tuple(dim for dim in ps.dims if dim != "time")
@@ -1132,7 +1165,12 @@ def validate_hybrid_target_request(
             f"{target_label} interpolation currently requires xarray DataArray or Dataset input"
         )
 
-    if check_surface_pressure_type and surface_pressure is not None and is_xarray(values) and not is_dataarray(surface_pressure):
+    if (
+        check_surface_pressure_type
+        and surface_pressure is not None
+        and is_xarray(values)
+        and not is_dataarray(surface_pressure)
+    ):
         raise TypeError("surface_pressure must be an xarray.DataArray when values is xarray")
     return reference, selected
 
@@ -1260,7 +1298,9 @@ def dispatch_scalar_interp(
     surface_pressure: xr.DataArray,
     nout: int,
     mode: str,
-    monolithic_fn: Callable[[xr.DataArray, xr.DataArray, dict[str, slice], np.ndarray, np.dtype[Any]], np.ndarray],
+    monolithic_fn: Callable[
+        [xr.DataArray, xr.DataArray, dict[str, slice], np.ndarray, np.dtype[Any]], np.ndarray
+    ],
     target_pressures_fn: Callable[[dict[str, slice], xr.DataArray, np.ndarray], np.ndarray],
     chunks: Any,
     auto_stream: bool | None = None,
@@ -1285,7 +1325,11 @@ def dispatch_scalar_interp(
         bk0=bk0,
     )
     out_shape = tuple(nout if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
-    sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
+    sel_fn = (
+        leading_chunk_selections
+        if leading_chunk_selections_fn is None
+        else leading_chunk_selections_fn
+    )
     selections = list(sel_fn(obj, hybrid_dim=hybrid_dim, chunks=plan.lead_chunks))
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=work_dtype)
@@ -1363,7 +1407,11 @@ def dispatch_wind_pair_interp(
         bk0=bk0,
     )
     out_shape = tuple(nout if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
-    sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
+    sel_fn = (
+        leading_chunk_selections
+        if leading_chunk_selections_fn is None
+        else leading_chunk_selections_fn
+    )
     selections = list(sel_fn(u, hybrid_dim=hybrid_dim, chunks=plan.lead_chunks))
     single_chunk = len(selections) == 1
     u_values = None if single_chunk else np.empty(out_shape, dtype=work_dtype)
@@ -1389,7 +1437,9 @@ def dispatch_wind_pair_interp(
                 plan=plan,
             )
         else:
-            u_native, v_native = monolithic_fn(u_block, v_block, ps_block, selection, ps_flat, work_dtype)
+            u_native, v_native = monolithic_fn(
+                u_block, v_block, ps_block, selection, ps_flat, work_dtype
+            )
         u_unflat = unflatten_output_columns(u_native, u_block, hybrid_dim, nout)
         v_unflat = unflatten_output_columns(v_native, v_block, hybrid_dim, nout)
         if single_chunk:
@@ -1449,8 +1499,14 @@ def dispatch_geopotential_interp(
         has_hydro=True,
         allow_vertical_stream=True,
     )
-    out_shape = tuple(nout if dim == hybrid_dim else temperature.sizes[dim] for dim in temperature.dims)
-    sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
+    out_shape = tuple(
+        nout if dim == hybrid_dim else temperature.sizes[dim] for dim in temperature.dims
+    )
+    sel_fn = (
+        leading_chunk_selections
+        if leading_chunk_selections_fn is None
+        else leading_chunk_selections_fn
+    )
     selections = list(sel_fn(temperature, hybrid_dim=hybrid_dim, chunks=plan.lead_chunks))
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
@@ -1484,7 +1540,9 @@ def dispatch_geopotential_interp(
                 extrap_config=extrap_config,
             )
             if height:
-                native = (np.asarray(native, dtype=np.float64) / g_val).astype(out_dtype, copy=False)
+                native = (np.asarray(native, dtype=np.float64) / g_val).astype(
+                    out_dtype, copy=False
+                )
         else:
             native = monolithic_fn(t_block, q_block, ps_block, orog_block, selection)
         unflat = unflatten_output_columns(native, t_block, hybrid_dim, nout)
@@ -1572,6 +1630,7 @@ def apply_column_pressure_scalar(
 
     def _get_tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
         if tp_cache is not None:
+
             def _compute_tp() -> np.ndarray:
                 return target_pressures_fn(sel, ps_b, ps_f)
 
@@ -1673,13 +1732,16 @@ def apply_column_pressure_wind_pair(
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Shared driver for paired ``(u, v)`` wind interpolation via native ``PPUV`` kernels."""
     if u.dims != v.dims or u.shape != v.shape:
-        raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
+        raise ValueError(
+            "u and v variables must have matching dimensions and shapes for FULLPOS PPUV"
+        )
     validate_same_coords(u, v)
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in u.dims)
     nout = int(np.asarray(levels).size)
 
     def _get_tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
         if tp_cache is not None:
+
             def _compute_tp() -> np.ndarray:
                 return target_pressures_fn(sel, ps_b, ps_f)
 
@@ -1836,7 +1898,9 @@ def dispatch_vertical_target_dataset(
             else:
                 if rh_interp_cache is None:
                     if derive_rh_inputs is None or interpolate_rh is None:
-                        raise ValueError(f"derived variable {name!r} is not supported for this target")
+                        raise ValueError(
+                            f"derived variable {name!r} is not supported for this target"
+                        )
                     temp_da, hum_da = derive_rh_inputs()
                     rh_ml = _compute_derived_rh_model_levels(
                         temperature=temp_da,
@@ -1852,9 +1916,7 @@ def dispatch_vertical_target_dataset(
                     )
                     rh_interp_cache = interpolate_rh(rh_ml, cache)
                 path_str = (
-                    rh_native_path(rh_interp_cache)
-                    if callable(rh_native_path)
-                    else rh_native_path
+                    rh_native_path(rh_interp_cache) if callable(rh_native_path) else rh_native_path
                 )
                 outputs[name] = _finalize_derived_rh_output(
                     rh_interp_cache,

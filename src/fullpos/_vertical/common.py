@@ -27,9 +27,7 @@ def normalize_vertical_target(target: str) -> str:
     normalized = str(target).lower()
     normalized = _VERTICAL_TARGET_ALIASES.get(normalized, normalized)
     if normalized not in SUPPORTED_VERTICAL_TARGETS:
-        raise ValueError(
-            "target must be one of: " + ", ".join(SUPPORTED_VERTICAL_TARGETS)
-        )
+        raise ValueError("target must be one of: " + ", ".join(SUPPORTED_VERTICAL_TARGETS))
     return normalized
 
 

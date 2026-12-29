@@ -134,7 +134,9 @@ def _resolve_vfe_axis(
     if getattr(obj, "ndim", 0) < 1:
         raise ValueError(f"{op_name} requires at least 1D input")
     if is_dataarray(obj):
-        vdim: str | None = half_level_dim if (prefer_half and half_level_dim is not None) else vertical_dim
+        vdim: str | None = (
+            half_level_dim if (prefer_half and half_level_dim is not None) else vertical_dim
+        )
         if vdim is None:
             cands = _VFE_HALF_DIM_CANDIDATES if prefer_half else _VFE_FULL_DIM_CANDIDATES
             for cand in cands:
@@ -255,9 +257,7 @@ def _align_verderfe_aux(
                     f"{name} dims {val_dims!r} do not match expected spatial dims {spatial_dims!r} "
                     "plus a vertical dim"
                 )
-            target_dims = tuple(
-                other_vdims[0] if str(d) == vdim else str(d) for d in primary.dims
-            )
+            target_dims = tuple(other_vdims[0] if str(d) == vdim else str(d) for d in primary.dims)
             if val_dims != target_dims:
                 val = val.transpose(*target_dims)
 
@@ -412,7 +412,9 @@ def _run_verderfe_block(
     ax = v_axis + pin_blk.ndim if v_axis < 0 else v_axis
     spatial_shape = pin_blk.shape[:ax] + pin_blk.shape[ax + 1 :]
     axis_first = _use_axis_first(pin_blk, ax, work_dtype)
-    pin_2d = _to_lev_col(pin_blk, work_dtype) if axis_first else _to_col_lev(pin_blk, ax, work_dtype)
+    pin_2d = (
+        _to_lev_col(pin_blk, work_dtype) if axis_first else _to_col_lev(pin_blk, ax, work_dtype)
+    )
     ncol = pin_2d.shape[1] if axis_first else pin_2d.shape[0]
     if ncol == 0:
         return np.empty(pin_blk.shape, dtype=work_dtype)
@@ -494,7 +496,9 @@ def _run_verints_block(
     ax = v_axis + pin_blk.ndim if v_axis < 0 else v_axis
     spatial_shape = pin_blk.shape[:ax] + pin_blk.shape[ax + 1 :]
     axis_first = _use_axis_first(pin_blk, ax, work_dtype)
-    pin_2d = _to_lev_col(pin_blk, work_dtype) if axis_first else _to_col_lev(pin_blk, ax, work_dtype)
+    pin_2d = (
+        _to_lev_col(pin_blk, work_dtype) if axis_first else _to_col_lev(pin_blk, ax, work_dtype)
+    )
     ncol = pin_2d.shape[1] if axis_first else pin_2d.shape[0]
     if ncol == 0:
         return np.empty(spatial_shape, dtype=work_dtype)
@@ -649,7 +653,11 @@ def verderfe(
         import dask
         import dask.array as lazy_da
 
-        pin_d = pin_raw if is_dask_array(pin_raw) else lazy_da.from_array(np.asarray(pin_raw), chunks=pin_raw.shape)
+        pin_d = (
+            pin_raw
+            if is_dask_array(pin_raw)
+            else lazy_da.from_array(np.asarray(pin_raw), chunks=pin_raw.shape)
+        )
         if len(pin_d.chunks[v_axis]) > 1:
             pin_d = pin_d.rechunk({v_axis: -1})
         sp_chunks = pin_d.chunks[:v_axis] + pin_d.chunks[v_axis + 1 :]
@@ -737,7 +745,9 @@ def verderfe(
 
             def _bw_verderfe(*blk_args: Any) -> np.ndarray:
                 p_blk = np.asarray(blk_args[0])
-                deta_local = np.ascontiguousarray(_extract(deta_spec, "deta", blk_args), dtype=np.float64)
+                deta_local = np.ascontiguousarray(
+                    _extract(deta_spec, "deta", blk_args), dtype=np.float64
+                )
                 dp_blk = _extract(delph_spec, "delph", blk_args)
                 rd_blk = _extract(rdelpf_spec, "rdelpf", blk_args)
                 pc_blk = _extract(pcorr_spec, "pcorr", blk_args)
@@ -776,7 +786,11 @@ def verderfe(
             def _prep_nd(arr: Any, shared: bool, target_chunks: tuple[tuple[int, ...], ...]) -> Any:
                 if shared:
                     return None
-                da_arr = arr if is_dask_array(arr) else lazy_da.from_array(np.asarray(arr), chunks=target_chunks)
+                da_arr = (
+                    arr
+                    if is_dask_array(arr)
+                    else lazy_da.from_array(np.asarray(arr), chunks=target_chunks)
+                )
                 if da_arr.chunks != target_chunks:
                     da_arr = da_arr.rechunk(target_chunks)
                 return da_arr.to_delayed()
@@ -800,14 +814,20 @@ def verderfe(
             elif pcorr_scalar:
                 d_pcorr = None
                 pcorr_shared_arg = (
-                    pcorr_raw.to_delayed()[()] if is_dask_array(pcorr_raw) else np.asarray(pcorr_raw)
+                    pcorr_raw.to_delayed()[()]
+                    if is_dask_array(pcorr_raw)
+                    else np.asarray(pcorr_raw)
                 )
             else:
                 d_pcorr = (
-                    pcorr_raw
-                    if is_dask_array(pcorr_raw)
-                    else lazy_da.from_array(np.asarray(pcorr_raw), chunks=sp_chunks)
-                ).rechunk(sp_chunks).to_delayed()
+                    (
+                        pcorr_raw
+                        if is_dask_array(pcorr_raw)
+                        else lazy_da.from_array(np.asarray(pcorr_raw), chunks=sp_chunks)
+                    )
+                    .rechunk(sp_chunks)
+                    .to_delayed()
+                )
 
             out_grid = np.empty((*sp_grid[:v_axis], 1, *sp_grid[v_axis:]), dtype=object)
 
@@ -855,7 +875,9 @@ def verderfe(
                     d_deta,
                     pc_arg,
                 )
-                out_grid[idx_3d] = lazy_da.from_delayed(delayed_tile, shape=blk_shape, dtype=work_dtype)
+                out_grid[idx_3d] = lazy_da.from_delayed(
+                    delayed_tile, shape=blk_shape, dtype=work_dtype
+                )
 
             out_arr = out_grid.item() if out_grid.ndim == 0 else lazy_da.block(out_grid.tolist())
     else:
@@ -955,9 +977,7 @@ def verints(
         raise ValueError(f"pinte must be 1D or 2D, got {pinte_raw.ndim}D")
     pinte_shape = tuple(int(s) for s in pinte_arr.shape)
     if len(pinte_shape) != 2 or pinte_shape[1] != klevin or pinte_shape[0] < 1:
-        raise ValueError(
-            f"pinte shape {pinte_shape!r} incompatible with klevin={klevin}"
-        )
+        raise ValueError(f"pinte shape {pinte_shape!r} incompatible with klevin={klevin}")
 
     pin_raw = _raw_array(pin)
     work_dtype = _resolve_work_dtype([pin_raw])
@@ -983,7 +1003,11 @@ def verints(
     if _is_lazy_any(pin):
         import dask.array as lazy_da
 
-        pin_d = pin_raw if is_dask_array(pin_raw) else lazy_da.from_array(np.asarray(pin_raw), chunks=pin_raw.shape)
+        pin_d = (
+            pin_raw
+            if is_dask_array(pin_raw)
+            else lazy_da.from_array(np.asarray(pin_raw), chunks=pin_raw.shape)
+        )
         if len(pin_d.chunks[v_axis]) > 1:
             pin_d = pin_d.rechunk({v_axis: -1})
         out_chunks = pin_d.chunks[:v_axis] + pin_d.chunks[v_axis + 1 :]

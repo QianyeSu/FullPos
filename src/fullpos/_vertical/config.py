@@ -361,9 +361,7 @@ class WindGustConfig(_ConfigMixin):
                 f"WindGustConfig.shear_low_pressure_pa ({self.shear_low_pressure_pa}) must be > shear_high_pressure_pa ({self.shear_high_pressure_pa})"
             )
         if self.stable_cap < 1.0:
-            raise ValueError(
-                f"WindGustConfig.stable_cap must be >= 1.0, got {self.stable_cap}"
-            )
+            raise ValueError(f"WindGustConfig.stable_cap must be >= 1.0, got {self.stable_cap}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,9 +381,7 @@ class PpThpwConfig(_ConfigMixin):
         _check_pos(self.ztmin, "PpThpwConfig.ztmin")
         _check_pos(self.ztmax, "PpThpwConfig.ztmax")
         if self.ztmax <= self.ztmin:
-            raise ValueError(
-                f"PpThpwConfig.ztmax ({self.ztmax}) must be > ztmin ({self.ztmin})"
-            )
+            raise ValueError(f"PpThpwConfig.ztmax ({self.ztmax}) must be > ztmin ({self.ztmin})")
 
 
 @dataclass(frozen=True, slots=True)
@@ -516,9 +512,7 @@ def coerce_tropopause_config(
     config: TropopauseConfig | Mapping[str, Any] | str | None,
 ) -> TropopauseConfig | None:
     """Normalize ``config`` into :class:`TropopauseConfig` or ``None``."""
-    return _coerce_config_obj(
-        config, TropopauseConfig, _DEFAULT_TROPOPAUSE_CONFIG, name="config"
-    )
+    return _coerce_config_obj(config, TropopauseConfig, _DEFAULT_TROPOPAUSE_CONFIG, name="config")
 
 
 def coerce_ptype_thresholds(
@@ -559,9 +553,7 @@ def coerce_ppthpw_config(config: PpThpwConfigLike) -> PpThpwConfig | None:
 
 def coerce_bunkers_config(config: BunkersConfigLike) -> BunkersConfig | None:
     """Normalize ``config`` into :class:`BunkersConfig` or ``None``."""
-    return _coerce_config_obj(
-        config, BunkersConfig, _DEFAULT_BUNKERS_CONFIG, name="bunkers_config"
-    )
+    return _coerce_config_obj(config, BunkersConfig, _DEFAULT_BUNKERS_CONFIG, name="bunkers_config")
 
 
 def coerce_pp_extrap_config(config: PpExtrapConfigLike) -> PpExtrapConfig | None:

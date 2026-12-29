@@ -98,7 +98,9 @@ def _parse_int_nonneg(value: Any, name: str) -> int:
     return iv
 
 
-def _parse_int_pair(value: int | Sequence[int], name: str, *, allow_scalar: bool) -> tuple[int, int]:
+def _parse_int_pair(
+    value: int | Sequence[int], name: str, *, allow_scalar: bool
+) -> tuple[int, int]:
     if allow_scalar and not isinstance(value, bool) and isinstance(value, (int, np.integer)):
         iv = _parse_int_nonneg(value, name)
         return (iv, iv)
@@ -188,7 +190,13 @@ def _detect_spatial_dims(
     if attrs_hint:
         ay = da.attrs.get("fullpos_ezone_y_dim")
         ax = da.attrs.get("fullpos_ezone_x_dim")
-        if isinstance(ay, str) and isinstance(ax, str) and ay in da_dims and ax in da_dims and ay != ax:
+        if (
+            isinstance(ay, str)
+            and isinstance(ax, str)
+            and ay in da_dims
+            and ax in da_dims
+            and ay != ax
+        ):
             return (ay, ax)
     dim_set = set(da_dims)
     for y_cand, x_cand in _PREFERRED_SPATIAL_DIM_PAIRS:
@@ -216,7 +224,9 @@ def _extend_1d_coord_values(coord_vals: np.ndarray, n_ext: int) -> np.ndarray | 
         return np.concatenate([coord_vals, tail])
 
     out_dtype = coord_vals.dtype if np.issubdtype(coord_vals.dtype, np.floating) else np.float64
-    tail = (float(coord_vals[-1]) + step * np.arange(1, e_len + 1, dtype=np.float64)).astype(out_dtype)
+    tail = (float(coord_vals[-1]) + step * np.arange(1, e_len + 1, dtype=np.float64)).astype(
+        out_dtype
+    )
     return np.concatenate([coord_vals.astype(out_dtype, copy=False), tail])
 
 
@@ -288,7 +298,11 @@ def _run_ezone_slabbed(
 
     out_ny, out_nx = out_shape_2d
     out_flat = np.empty((nfield, out_ny, out_nx), dtype=work_dtype)
-    arr_view = arr.reshape((nfield, ny_in, nx_in)) if (arr.flags.c_contiguous and arr.dtype == work_dtype) else None
+    arr_view = (
+        arr.reshape((nfield, ny_in, nx_in))
+        if (arr.flags.c_contiguous and arr.dtype == work_dtype)
+        else None
+    )
     with scoped_threads(num_threads):
         for start, stop in slices:
             if arr_view is not None:
@@ -440,7 +454,11 @@ def _resolve_crop_window(
             raise ValueError(
                 f"e_width=({ey}, {ex}) with offset=({oy}, {ox}) leaves non-positive C+I shape ({ny_ci}, {nx_ci})"
             )
-    elif da_attrs is not None and "fullpos_ezone_ci_ny" in da_attrs and "fullpos_ezone_ci_nx" in da_attrs:
+    elif (
+        da_attrs is not None
+        and "fullpos_ezone_ci_ny" in da_attrs
+        and "fullpos_ezone_ci_nx" in da_attrs
+    ):
         ny_ci = _parse_int_nonneg(da_attrs["fullpos_ezone_ci_ny"], "fullpos_ezone_ci_ny")
         nx_ci = _parse_int_nonneg(da_attrs["fullpos_ezone_ci_nx"], "fullpos_ezone_ci_nx")
     else:
@@ -739,7 +757,9 @@ def lam_crop_ci_domain(
 
     fn = _load_native_fn("lam_crop_ci_domain")
 
-    def _run_crop(arr_in: Any, ny_ext: int, nx_ext: int, ny_ci: int, nx_ci: int, oy: int, ox: int) -> Any:
+    def _run_crop(
+        arr_in: Any, ny_ext: int, nx_ext: int, ny_ci: int, nx_ci: int, oy: int, ox: int
+    ) -> Any:
         return _dispatch_ezone_array(
             arr_in,
             out_shape_2d=(int(ny_ci), int(nx_ci)),
@@ -747,7 +767,9 @@ def lam_crop_ci_domain(
             chunk_size=chunk_size,
             num_threads=num_threads,
             op_name="lam_crop_ci_domain",
-            kernel_fn=lambda slab: fn(slab, int(ny_ci), int(nx_ci), offset_y=int(oy), offset_x=int(ox)),
+            kernel_fn=lambda slab: fn(
+                slab, int(ny_ci), int(nx_ci), offset_y=int(oy), offset_x=int(ox)
+            ),
         )
 
     if is_dataarray(values):

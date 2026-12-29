@@ -144,7 +144,9 @@ def masked_surface_interpolate(
         chunk_size=chunk_size,
         budget=budget,
     )
-    eff_fallback = max(2, int(average_radius) + 1) if fallback_radius is None else int(fallback_radius)
+    eff_fallback = (
+        max(2, int(average_radius) + 1) if fallback_radius is None else int(fallback_radius)
+    )
     ctx = (
         resource_budget(
             max_mem=budget.max_mem,
@@ -225,7 +227,9 @@ def land_sea_mask_to_grid(
         else parse_grid(target_grid)
     )
     if not isinstance(grid, (GaussianGrid, RegularLatLonGrid)):
-        raise ValueError(f"land_sea_mask_to_grid requires a Gaussian or RegularLatLon grid, got {grid!r}")
+        raise ValueError(
+            f"land_sea_mask_to_grid requires a Gaussian or RegularLatLon grid, got {grid!r}"
+        )
     (target_lats, target_lons), dims, coords = _target_points(grid)
     mask = _sample_regular_ll_nearest_mask(
         lsm,
@@ -277,7 +281,9 @@ def _sample_regular_ll_nearest_mask(
 ) -> np.ndarray:
     if "latitude" not in lsm.dims or "longitude" not in lsm.dims:
         raise ValueError("lsm must have latitude and longitude dimensions")
-    source = lsm if lsm.dims == ("latitude", "longitude") else lsm.transpose("latitude", "longitude")
+    source = (
+        lsm if lsm.dims == ("latitude", "longitude") else lsm.transpose("latitude", "longitude")
+    )
     if source.ndim != 2:
         raise ValueError("lsm must be a 2D DataArray")
     src_lats = np.asarray(source["latitude"].values, dtype=np.float64)

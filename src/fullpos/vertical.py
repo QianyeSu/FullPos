@@ -30,23 +30,41 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         "._vertical.column_cumsum",
         "StreamingColumnCumsumAccumulator",
     ),
-    "StreamingColumnIntegralAccumulator": ("._vertical.streaming", "StreamingColumnIntegralAccumulator"),
+    "StreamingColumnIntegralAccumulator": (
+        "._vertical.streaming",
+        "StreamingColumnIntegralAccumulator",
+    ),
     "StreamingColumnTracerAccumulator": (
         "._vertical.hybrid_dynamics",
         "StreamingColumnTracerAccumulator",
     ),
-    "StreamingConservativeRemapAccumulator": ("._vertical.streaming", "StreamingConservativeRemapAccumulator"),
-    "StreamingFreezingLevelAccumulator": ("._vertical.streaming", "StreamingFreezingLevelAccumulator"),
+    "StreamingConservativeRemapAccumulator": (
+        "._vertical.streaming",
+        "StreamingConservativeRemapAccumulator",
+    ),
+    "StreamingFreezingLevelAccumulator": (
+        "._vertical.streaming",
+        "StreamingFreezingLevelAccumulator",
+    ),
     "StreamingMassStreamfunctionAccumulator": (
         "._vertical.mass_streamfunction",
         "StreamingMassStreamfunctionAccumulator",
     ),
     "StreamingMemoryEstimate": ("._vertical.streaming", "StreamingMemoryEstimate"),
-    "StreamingOceanVerticalAccumulator": ("._vertical.streaming", "StreamingOceanVerticalAccumulator"),
-    "StreamingPrecipitationTypeAccumulator": ("._vertical.streaming", "StreamingPrecipitationTypeAccumulator"),
+    "StreamingOceanVerticalAccumulator": (
+        "._vertical.streaming",
+        "StreamingOceanVerticalAccumulator",
+    ),
+    "StreamingPrecipitationTypeAccumulator": (
+        "._vertical.streaming",
+        "StreamingPrecipitationTypeAccumulator",
+    ),
     "StreamingSrhAccumulator": ("._vertical.streaming", "StreamingSrhAccumulator"),
     "StreamingTropopauseAccumulator": ("._vertical.streaming", "StreamingTropopauseAccumulator"),
-    "StreamingVerticalInterpAccumulator": ("._vertical.streaming", "StreamingVerticalInterpAccumulator"),
+    "StreamingVerticalInterpAccumulator": (
+        "._vertical.streaming",
+        "StreamingVerticalInterpAccumulator",
+    ),
     "StreamingVerticalVelocityAccumulator": (
         "._vertical.vertical_velocity",
         "StreamingVerticalVelocityAccumulator",
@@ -109,7 +127,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "ocean_potential_density": (".ocean", "ocean_potential_density"),
     "ocean_vertical_interpolate": (".ocean", "ocean_vertical_interpolate"),
     "plan_vertical_chunk_levels": ("._vertical.streaming", "plan_vertical_chunk_levels"),
-    "pressure_half_levels_from_centers": ("._vertical.conservative", "pressure_half_levels_from_centers"),
+    "pressure_half_levels_from_centers": (
+        "._vertical.conservative",
+        "pressure_half_levels_from_centers",
+    ),
     "pressure_pp2dint": ("._vertical.thermodynamics", "pressure_pp2dint"),
     "remap_model_levels_3d": ("._vertical.remap_927", "remap_model_levels_3d"),
     "sample_trajectories": ("._vertical.sl3d", "sample_trajectories"),

@@ -107,7 +107,9 @@ def pressure_array_in_pa(
     dt = np.dtype(dtype) if dtype is not None else arr.dtype
     if ravel:
         return np.ascontiguousarray(arr, dtype=dt).reshape(-1)
-    return arr if (arr.dtype == dt and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=dt)
+    return (
+        arr if (arr.dtype == dt and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=dt)
+    )
 
 
 def normalize_surface_pressure_to_pa(

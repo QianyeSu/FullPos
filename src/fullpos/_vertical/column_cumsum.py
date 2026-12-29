@@ -124,7 +124,9 @@ def _levels_reversed(
 ) -> bool:
     """Return ``True`` when level index 0 is the bottom (pressure decreasing with index)."""
     if hybrid_coefficients is not None:
-        return hybrid_levels_reversed(hybrid_coefficients[0], hybrid_coefficients[1], surface_pressure)
+        return hybrid_levels_reversed(
+            hybrid_coefficients[0], hybrid_coefficients[1], surface_pressure
+        )
     p_raw = half_pressures if half_pressures is not None else pressure
     return False if p_raw is None else pressure_levels_reversed(p_raw)
 
@@ -249,8 +251,14 @@ def _run_column_cumsum_da_values(
             out_view = (
                 out_values
                 if single_chunk
-                else out_values[tuple(slice(None) if d == out_vdim else selection.get(d, slice(None)) for d in out_dims)]
+                else out_values[
+                    tuple(
+                        slice(None) if d == out_vdim else selection.get(d, slice(None))
+                        for d in out_dims
+                    )
+                ]
             )
+
             def _fetch_da_chunk(ks: int, ke: int, blk: xr.DataArray = block) -> xr.DataArray:
                 return blk.isel({vertical_dim: slice(ks, ke)})
 
@@ -295,8 +303,7 @@ def _run_column_cumsum_da_values(
         else:
             assert out_values is not None
             idx = tuple(
-                slice(None) if d == out_vdim else selection.get(d, slice(None))
-                for d in out_dims
+                slice(None) if d == out_vdim else selection.get(d, slice(None)) for d in out_dims
             )
             out_values[idx] = unflat
 
@@ -652,7 +659,9 @@ def _stream_column_cumsum(
             arr.shape,
             axis=norm_axis,
             pressure=p_in if (hybrid_coefficients is None and half_pressures is None) else pressure,
-            half_pressures=p_in if (hybrid_coefficients is None and half_pressures is not None) else half_pressures,
+            half_pressures=p_in
+            if (hybrid_coefficients is None and half_pressures is not None)
+            else half_pressures,
             hybrid_coefficients=hybrid_coefficients,
             surface_pressure=surface_pressure,
             p_top=p_top,
@@ -690,19 +699,27 @@ def _stream_column_cumsum(
     p_name = "half_pressures" if is_half else "pressure"
     p_arr = p_in if is_dataarray(p_in) else np.asarray(p_in)
     if p_arr.ndim != arr.ndim:
-        raise ValueError(f"{p_name} must be 1D or have the same ndim ({arr.ndim}) as values, got {p_arr.ndim}D")
+        raise ValueError(
+            f"{p_name} must be 1D or have the same ndim ({arr.ndim}) as values, got {p_arr.ndim}D"
+        )
     p_other = tuple(s for i, s in enumerate(p_arr.shape) if i != norm_axis)
     if p_other != other_shape:
-        raise ValueError(f"{p_name} non-vertical shape {p_other} must match values non-vertical shape {other_shape}")
+        raise ValueError(
+            f"{p_name} non-vertical shape {p_other} must match values non-vertical shape {other_shape}"
+        )
     if p_arr.shape[norm_axis] != expected_p:
-        raise ValueError(f"{p_name} axis {norm_axis} size {p_arr.shape[norm_axis]} must equal {expected_p}")
+        raise ValueError(
+            f"{p_name} axis {norm_axis} size {p_arr.shape[norm_axis]} must equal {expected_p}"
+        )
 
     def _slice_surf(val: Any, sl_nd: tuple[slice, ...], label: str) -> Any:
         if val is None or np.ndim(val) == 0:
             return val
         s_arr = np.asarray(val.values if is_dataarray(val) else val)
         if s_arr.shape != other_shape:
-            raise ValueError(f"{label} shape {s_arr.shape} must match non-vertical shape {other_shape}")
+            raise ValueError(
+                f"{label} shape {s_arr.shape} must match non-vertical shape {other_shape}"
+            )
         sl_other = sl_nd[:norm_axis] + sl_nd[norm_axis + 1 :]
         return s_arr[sl_other]
 
@@ -719,7 +736,9 @@ def _stream_column_cumsum(
             pressure=None if is_half else p_sub,
             half_pressures=p_sub if is_half else None,
             hybrid_coefficients=None,
-            surface_pressure=surface_pressure if single_slice else _slice_surf(surface_pressure, sl_nd, "surface_pressure"),
+            surface_pressure=surface_pressure
+            if single_slice
+            else _slice_surf(surface_pressure, sl_nd, "surface_pressure"),
             p_top=p_top if single_slice else _slice_surf(p_top, sl_nd, "p_top"),
             p_bottom=p_bottom if single_slice else _slice_surf(p_bottom, sl_nd, "p_bottom"),
             outer_shape=s_outer,
@@ -805,17 +824,13 @@ class StreamingColumnCumsumAccumulator:
 
         def _unwrap_pressure_bound(v: Any, *, allow_lnsp: bool) -> Any:
             if v is not None and is_dataarray(v):
-                v = normalize_surface_pressure_to_pa(
-                    v, allow_lnsp=allow_lnsp, update_attrs=True
-                )
+                v = normalize_surface_pressure_to_pa(v, allow_lnsp=allow_lnsp, update_attrs=True)
                 return np.asarray(v.values)
             return v
 
         def _unwrap_coord(v: Any) -> Any:
             if v is not None and is_dataarray(v):
-                return pressure_to_pa_obj(
-                    v, dim_name=str(v.dims[0]) if v.ndim == 1 else None
-                )
+                return pressure_to_pa_obj(v, dim_name=str(v.dims[0]) if v.ndim == 1 else None)
             return v
 
         sp_val = _unwrap_pressure_bound(surface_pressure, allow_lnsp=True)
@@ -860,9 +875,7 @@ class StreamingColumnCumsumAccumulator:
                     f"pressure must be 1D for StreamingColumnCumsumAccumulator, got {p_raw.ndim}D shape {p_raw.shape}"
                 )
             if p_raw.size != self._nlev:
-                raise ValueError(
-                    f"pressure length {p_raw.size} must equal nlev ({self._nlev})"
-                )
+                raise ValueError(f"pressure length {p_raw.size} must equal nlev ({self._nlev})")
             p_arr = np.ascontiguousarray(p_raw, dtype=np.float64)
             coord_kw = {"p_full": p_arr, "ps": ps_arg}
 
@@ -902,11 +915,12 @@ class StreamingColumnCumsumAccumulator:
             else np.ascontiguousarray(raw, dtype=self._dtype)
         )
         if arr.ndim != len(self._shape):
-            raise ValueError(
-                f"chunk ndim {arr.ndim} does not match expected {len(self._shape)}"
-            )
+            raise ValueError(f"chunk ndim {arr.ndim} does not match expected {len(self._shape)}")
         chunk_levels = int(arr.shape[self._axis])
-        if arr.shape[: self._axis] != self._outer_shape or arr.shape[self._axis + 1 :] != self._inner_shape:
+        if (
+            arr.shape[: self._axis] != self._outer_shape
+            or arr.shape[self._axis + 1 :] != self._inner_shape
+        ):
             raise ValueError(
                 f"chunk shape {arr.shape} non-vertical dims do not match {self._shape}"
             )

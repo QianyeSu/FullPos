@@ -76,9 +76,7 @@ def coerce_moist_constants(
     moist_constants: MoistThermoConstantsLike,
 ) -> MoistThermoConstants | None:
     """Normalize ``moist_constants`` to a validated native bundle or ``None`` for defaults."""
-    return _coerce_domain_constants(
-        moist_constants, "MoistThermoConstants", "moist_constants"
-    )
+    return _coerce_domain_constants(moist_constants, "MoistThermoConstants", "moist_constants")
 
 
 _SATUR_FLAG_ALIASES: dict[str, str] = {
@@ -126,9 +124,7 @@ def _normalize_satur_flag(flag: str | int) -> str:
         raise TypeError(f"flag must be str or int, got {type(flag).__name__!r}")
     resolved = _SATUR_FLAG_ALIASES.get(key)
     if resolved is None:
-        raise ValueError(
-            f"unknown satur flag {flag!r}; expected 'convection' (1) or 'cloud' (2)"
-        )
+        raise ValueError(f"unknown satur flag {flag!r}; expected 'convection' (1) or 'cloud' (2)")
     return resolved
 
 

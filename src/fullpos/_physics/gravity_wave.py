@@ -166,7 +166,12 @@ def _run_gwd_column_op(
     sfc_items: Sequence[tuple[str, Any, str]],
     ref_profiles: Sequence[tuple[str, Any, int]] = (),
     kernel: Callable[
-        [dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]],
+        [
+            dict[str, np.ndarray],
+            dict[str, np.ndarray],
+            dict[str, np.ndarray],
+            dict[str, np.ndarray],
+        ],
         dict[str, np.ndarray],
     ],
     output_specs: Sequence[tuple[str, str, str]],
@@ -473,9 +478,7 @@ def _resolve_half_vdim(
     if cand is not None:
         return cand
     try:
-        return detect_vertical_dim(
-            p_h, None, allow_height_dims=True, allow_single_dim=True
-        )
+        return detect_vertical_dim(p_h, None, allow_height_dims=True, allow_single_dim=True)
     except ValueError as exc:
         if (
             p_h.ndim == len(p_shape)
@@ -485,9 +488,7 @@ def _resolve_half_vdim(
             and int(p_h.sizes[p_h.dims[v_axis]]) == int(p_shape[v_axis]) + 1
         ):
             return str(p_h.dims[v_axis])
-        raise ValueError(
-            f"could not infer half_level_dim from p_h dims {p_h.dims!r}"
-        ) from exc
+        raise ValueError(f"could not infer half_level_dim from p_h dims {p_h.dims!r}") from exc
 
 
 def _broadcast_1d_half_to_full(
@@ -521,9 +522,7 @@ def _resolve_full_primary_from_half(
     if not is_dataarray(p_h):
         return p, vertical_dim, p_h, half_level_dim, axis
     if is_dataarray(p):
-        h_vdim = _resolve_half_vdim(
-            p_h, half_level_dim, p_shape=tuple(p.shape), v_axis=None
-        )
+        h_vdim = _resolve_half_vdim(p_h, half_level_dim, p_shape=tuple(p.shape), v_axis=None)
         if p_h.ndim == 1 and p.ndim > 1:
             p_vdim = detect_vertical_dim(
                 p, vertical_dim, allow_height_dims=True, allow_single_dim=True
@@ -629,9 +628,7 @@ def _resolve_full_primary_from_half(
             if cand not in forbidden:
                 sp_dims.append(cand)
         sp_iter = iter(sp_dims)
-        full_dims = tuple(
-            full_vdim if i == v_axis else next(sp_iter) for i in range(len(p_shape))
-        )
+        full_dims = tuple(full_vdim if i == v_axis else next(sp_iter) for i in range(len(p_shape)))
         full_dim_set = set(full_dims)
         coords = {
             str(k): v
@@ -644,9 +641,7 @@ def _resolve_full_primary_from_half(
         )
         return p_da, full_vdim, eff_p_h, h_vdim, axis
 
-    raise ValueError(
-        f"p_h ndim ({p_h.ndim}) must match p ndim ({len(p_shape)}) or be 1D"
-    )
+    raise ValueError(f"p_h ndim ({p_h.ndim}) must match p ndim ({len(p_shape)}) or be 1D")
 
 
 def diagnose_sso_drag(
@@ -1223,17 +1218,19 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWSETUP`` SSO parameters from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (phstd, ("phstd", "hstd", "sdor"), "phstd"),
-            (pgamma, ("pgamma", "gamma", "anisor"), "pgamma"),
-            (ptheta, ("ptheta", "theta", "slor"), "ptheta"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (phstd, ("phstd", "hstd", "sdor"), "phstd"),
+                (pgamma, ("pgamma", "gamma", "anisor"), "pgamma"),
+                (ptheta, ("ptheta", "theta", "slor"), "ptheta"),
+            )
+        )
         return self._call_physics(
             "diagnose_sso_setup",
             *req,
@@ -1281,22 +1278,24 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWPROFIL`` SSO stress profile from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (rho, ("rho",), "rho"),
-            (stab, ("stab",), "stab"),
-            (vph, ("vph",), "vph"),
-            (ri, ("ri",), "ri"),
-            (tau_init, ("tau_init", "tau"), "tau_init"),
-            (dmod, ("dmod",), "dmod"),
-            (psig, ("psig", "sig", "isor"), "psig"),
-            (phstd, ("phstd", "hstd", "sdor"), "phstd"),
-            (kkcrith, ("kkcrith",), "kkcrith"),
-            (kcrit, ("kcrit",), "kcrit"),
-            (kkenvh, ("kkenvh",), "kkenvh"),
-            (kknu, ("kknu",), "kknu"),
-            (kknu2, ("kknu2",), "kknu2"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (rho, ("rho",), "rho"),
+                (stab, ("stab",), "stab"),
+                (vph, ("vph",), "vph"),
+                (ri, ("ri",), "ri"),
+                (tau_init, ("tau_init", "tau"), "tau_init"),
+                (dmod, ("dmod",), "dmod"),
+                (psig, ("psig", "sig", "isor"), "psig"),
+                (phstd, ("phstd", "hstd", "sdor"), "phstd"),
+                (kkcrith, ("kkcrith",), "kkcrith"),
+                (kcrit, ("kcrit",), "kcrit"),
+                (kkenvh, ("kkenvh",), "kkenvh"),
+                (kknu, ("kknu",), "kknu"),
+                (kknu2, ("kknu2",), "kknu2"),
+            )
+        )
         return self._call_physics(
             "diagnose_sso_profile",
             *req,
@@ -1338,18 +1337,20 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWDRAG`` SSO drag tendencies from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (phstd, ("phstd", "hstd", "sdor"), "phstd"),
-            (pgamma, ("pgamma", "gamma", "anisor"), "pgamma"),
-            (ptheta, ("ptheta", "theta", "slor"), "ptheta"),
-            (psig, ("psig", "sig", "isor"), "psig"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (phstd, ("phstd", "hstd", "sdor"), "phstd"),
+                (pgamma, ("pgamma", "gamma", "anisor"), "pgamma"),
+                (ptheta, ("ptheta", "theta", "slor"), "ptheta"),
+                (psig, ("psig", "sig", "isor"), "psig"),
+            )
+        )
         return self._call_physics(
             "diagnose_sso_drag",
             *req,
@@ -1396,16 +1397,18 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWDRAG_WMS`` spectral GWD from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (lat, ("lat", "lat_rad", "latitude"), "lat"),
-            (gaw, ("gaw", "pgaw", "gaussian_weights"), "gaw"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (lat, ("lat", "lat_rad", "latitude"), "lat"),
+                (gaw, ("gaw", "pgaw", "gaussian_weights"), "gaw"),
+            )
+        )
         return self._call_physics(
             "diagnose_spectral_gwd",
             *req,
@@ -1453,16 +1456,18 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWDRAG_WMSS`` simplified spectral GWD from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (lat, ("lat", "lat_rad", "latitude"), "lat"),
-            (gaw, ("gaw", "pgaw", "gaussian_weights"), "gaw"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (lat, ("lat", "lat_rad", "latitude"), "lat"),
+                (gaw, ("gaw", "pgaw", "gaussian_weights"), "gaw"),
+            )
+        )
         return self._call_physics(
             "diagnose_spectral_gwd_simplified",
             *req,

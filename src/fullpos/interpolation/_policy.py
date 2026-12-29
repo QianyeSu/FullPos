@@ -93,11 +93,7 @@ def resolve_optional_nonlinear_policy(
     whose default ``missing_policy`` is ``"error"`` for spectral backward compatibility), an
     unmodified ``missing_policy="error"`` is treated as unset (``None``) for weighted methods.
     """
-    eff_mp = (
-        None
-        if (allow_spectral_default and missing_policy == "error")
-        else missing_policy
-    )
+    eff_mp = None if (allow_spectral_default and missing_policy == "error") else missing_policy
     if nonlinear is None and eff_mp is None:
         return None
     return normalize_nonlinear_policy(nonlinear=nonlinear, missing_policy=eff_mp)

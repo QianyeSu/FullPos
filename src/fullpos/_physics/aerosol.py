@@ -189,9 +189,7 @@ def coerce_aerosol_constants(
     aerosol_constants: AerosolConstantsLike,
 ) -> AerosolConstants | None:
     """Normalize ``aerosol_constants`` to a validated native bundle or ``None`` for defaults."""
-    return _coerce_domain_constants(
-        aerosol_constants, "AerosolConstants", "aerosol_constants"
-    )
+    return _coerce_domain_constants(aerosol_constants, "AerosolConstants", "aerosol_constants")
 
 
 def _format_aero_history(
@@ -203,9 +201,7 @@ def _format_aero_history(
     return _append_domain_history(hist, "moist_constants", moist_consts)
 
 
-def _apply_aero_dict_attrs(
-    result: dict[str, Any], *, keep_attrs: bool = True
-) -> dict[str, Any]:
+def _apply_aero_dict_attrs(result: dict[str, Any], *, keep_attrs: bool = True) -> dict[str, Any]:
     return _apply_dict_field_attrs(result, _AERO_FIELD_ATTRS, keep_attrs=keep_attrs)
 
 
@@ -335,9 +331,7 @@ def diagnose_dust_emission_potential(
     policy: PlannerPolicy | None = None,
 ) -> Any:
     """Diagnose 3-bin OpenIFS desert dust surface emission ``[kg m-2 s-1]`` with shape ``(3, *shape)``."""
-    eff_scheme = _normalize_enum(
-        scheme, "scheme", _DUST_EMISSION_ALIASES, "'cy49r1' or 'tactic'"
-    )
+    eff_scheme = _normalize_enum(scheme, "scheme", _DUST_EMISSION_ALIASES, "'cy49r1' or 'tactic'")
     resolved_constants = coerce_constants(constants)
     resolved_aero = coerce_aerosol_constants(aerosol_constants)
     native_fn = load_native_fn("physics_diagnose_dust_emission_potential")
@@ -442,9 +436,7 @@ def _run_aerosol_column_op(
         ("primary", primary, "float"),
         *((name, item, "float") for name, item in extra_3d),
     ]
-    out_specs = [
-        (key, "full" if is_3d else "sfc", "float") for key, is_3d in output_specs
-    ]
+    out_specs = [(key, "full" if is_3d else "sfc", "float") for key, is_3d in output_specs]
     res = run_multi_field_column_op(
         primary,
         full_items=full_items,
@@ -893,9 +885,7 @@ class _AerosolDatasetMixin:
         if species is not None:
             resolved = _resolve_species_list(species, kw_species)
             return dict(resolved)
-        specs = tuple(
-            (kw_species[k], (k,), k) for k in AERO_SPECIES_NAMES
-        )
+        specs = tuple((kw_species[k], (k,), k) for k in AERO_SPECIES_NAMES)
         vals = self._resolve_ds(specs)
         return dict(zip(AERO_SPECIES_NAMES, vals, strict=False))
 
@@ -919,14 +909,16 @@ class _AerosolDatasetMixin:
         policy: PlannerPolicy | None = None,
     ) -> Any:
         """Diagnose 3-bin OpenIFS sea-salt emissions from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (wind10, ("wind10", "si10", "u10"), "wind10"),
-            (lsm, ("lsm", "land_sea_mask"), "lsm"),
-            (lake_cover, ("lake_cover", "cl"), "lake_cover"),
-            (sea_ice, ("sea_ice", "ci", "siconc"), "sea_ice"),
-            (sst, ("sst", "tos"), "sst"),
-            (rh, ("rh", "r", "rh2m", "relative_humidity"), "rh"),
-        ))
+        req = self._resolve_ds(
+            (
+                (wind10, ("wind10", "si10", "u10"), "wind10"),
+                (lsm, ("lsm", "land_sea_mask"), "lsm"),
+                (lake_cover, ("lake_cover", "cl"), "lake_cover"),
+                (sea_ice, ("sea_ice", "ci", "siconc"), "sea_ice"),
+                (sst, ("sst", "tos"), "sst"),
+                (rh, ("rh", "r", "rh2m", "relative_humidity"), "rh"),
+            )
+        )
         return self._call_physics(
             "diagnose_sea_salt_emission",
             *req,
@@ -968,16 +960,18 @@ class _AerosolDatasetMixin:
         eff_scheme = _normalize_enum(
             scheme, "scheme", _DUST_EMISSION_ALIASES, "'cy49r1' or 'tactic'"
         )
-        req = self._resolve_ds((
-            (u_star, ("u_star", "ustar"), "u_star"),
-            (wind_gust, ("wind_gust", "fg10", "wind10"), "wind_gust"),
-            (bare_soil_frac, ("bare_soil_frac", "bare"), "bare_soil_frac"),
-            (clay_frac, ("clay_frac", "clay"), "clay_frac"),
-            (soil_moisture, ("soil_moisture", "swvl1"), "soil_moisture"),
-            (snow_depth, ("snow_depth", "sd"), "snow_depth"),
-            (z0m, ("z0m", "fsr"), "z0m"),
-            (rho_air, ("rho_air", "rho"), "rho_air"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u_star, ("u_star", "ustar"), "u_star"),
+                (wind_gust, ("wind_gust", "fg10", "wind10"), "wind_gust"),
+                (bare_soil_frac, ("bare_soil_frac", "bare"), "bare_soil_frac"),
+                (clay_frac, ("clay_frac", "clay"), "clay_frac"),
+                (soil_moisture, ("soil_moisture", "swvl1"), "soil_moisture"),
+                (snow_depth, ("snow_depth", "sd"), "snow_depth"),
+                (z0m, ("z0m", "fsr"), "z0m"),
+                (rho_air, ("rho_air", "rho"), "rho_air"),
+            )
+        )
         resolved_sand = (
             self._resolve_optional_ds_candidates(
                 sand_frac, ("sand_frac", "sand", "paerdep"), "sand_frac"
@@ -1039,12 +1033,14 @@ class _AerosolDatasetMixin:
         policy: PlannerPolicy | None = None,
     ) -> dict[str, Any]:
         """Diagnose 550 nm aerosol optics from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure", "pres"), "p"),
-            (dp, ("dp", "dpres"), "dp"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure", "pres"), "p"),
+                (dp, ("dp", "dpres"), "dp"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+            )
+        )
         sp_map = self._resolve_ds_species(
             species,
             {
@@ -1112,13 +1108,15 @@ class _AerosolDatasetMixin:
         policy: PlannerPolicy | None = None,
     ) -> dict[str, Any]:
         """Diagnose 532 nm lidar backscatter from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure", "pres"), "p"),
-            (dp, ("dp", "dpres"), "dp"),
-            (dz, ("dz",), "dz"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (rh, ("rh", "r", "relative_humidity"), "rh"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure", "pres"), "p"),
+                (dp, ("dp", "dpres"), "dp"),
+                (dz, ("dz",), "dz"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (rh, ("rh", "r", "relative_humidity"), "rh"),
+            )
+        )
         sp_map = self._resolve_ds_species(
             species,
             {

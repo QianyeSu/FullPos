@@ -152,9 +152,7 @@ def _resolve_dataset_vector_pair(
         return u_key, v_key
 
     matches = [
-        (un, vn)
-        for un, vn in _CANONICAL_VECTOR_PAIRS
-        if un in ds.data_vars and vn in ds.data_vars
+        (un, vn) for un, vn in _CANONICAL_VECTOR_PAIRS if un in ds.data_vars and vn in ds.data_vars
     ]
     if len(matches) == 1:
         return matches[0]
@@ -234,7 +232,9 @@ def _run_named_eager_slabs(
             if dim_len == 0
             else [slice(start, min(dim_len, start + step)) for start in range(0, dim_len, step)]
         )
-    out_arrs = tuple(np.empty((*leading_shape, *expected_shape), dtype=work_dtype) for _ in range(n_out))
+    out_arrs = tuple(
+        np.empty((*leading_shape, *expected_shape), dtype=work_dtype) for _ in range(n_out)
+    )
     horiz_tail = (slice(None),) * len(expected_shape)
     for lslice in itertools.product(*axis_ranges):
         full_sl = lslice + horiz_tail
@@ -272,11 +272,16 @@ def _prepare_da_vector_inputs(
     if parsed is not None:
         hdims, leading_dims = _extract_da_horiz_dims(primary, parsed)
         target_order = (*leading_dims, *hdims)
-        aligned = tuple(d if d.dims == target_order else d.transpose(*target_order) for d in da_list)
+        aligned = tuple(
+            d if d.dims == target_order else d.transpose(*target_order) for d in da_list
+        )
         eff_grid: GridLike | None = parsed
         eff_axis: int | tuple[int, ...] = -1
     else:
-        aligned = (primary, *(d if d.dims == primary.dims else d.transpose(*primary.dims) for d in da_list[1:]))
+        aligned = (
+            primary,
+            *(d if d.dims == primary.dims else d.transpose(*primary.dims) for d in da_list[1:]),
+        )
         eff_grid = None
         eff_axis = axis
     ref_shape = aligned[0].shape
@@ -323,10 +328,11 @@ def _lazy_cartesian_transform(
     axes = _resolve_horizontal_axes(ref, expected_shape, axis)
     leading_axes = tuple(i for i in range(ref.ndim) if i not in axes)
     perm = leading_axes + axes
-    inv_perm = None if perm == tuple(range(ref.ndim)) else tuple(perm.index(i) for i in range(ref.ndim))
+    inv_perm = (
+        None if perm == tuple(range(ref.ndim)) else tuple(perm.index(i) for i in range(ref.ndim))
+    )
     dask_inputs = [
-        a if is_dask_array(a) else da.from_array(np.asarray(a), chunks=ref.chunks)
-        for a in arrays
+        a if is_dask_array(a) else da.from_array(np.asarray(a), chunks=ref.chunks) for a in arrays
     ]
     if inv_perm is not None:
         dask_inputs = [a.transpose(perm) for a in dask_inputs]
@@ -350,8 +356,7 @@ def _lazy_cartesian_transform(
     all_f32 = all(np.dtype(a.dtype) == np.float32 for a in dask_inputs)
     work_dtype = np.dtype(np.float32) if all_f32 else np.dtype(np.float64)
     dask_inputs = [
-        a if np.dtype(a.dtype) == work_dtype else a.astype(work_dtype)
-        for a in dask_inputs
+        a if np.dtype(a.dtype) == work_dtype else a.astype(work_dtype) for a in dask_inputs
     ]
     stacked = da.stack(dask_inputs, axis=0).rechunk({0: -1})
     out_chunks = ((n_out,),) + ref_chunks
@@ -514,7 +519,9 @@ def _uv_to_cartesian_3d_array(
         )
         fn = _load_vector_fn("uv_to_cartesian_3d")
 
-        def _uv_blk(pair: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        def _uv_blk(
+            pair: tuple[np.ndarray, np.ndarray],
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             ub, vb = pair
             lead = ub.shape[: ub.ndim - len(expected_shape)]
             npts = int(lats_rad.size)
@@ -552,7 +559,11 @@ def _uv_to_cartesian_3d_array(
     u_m, leading_shape, inv_perm = _move_horizontal_to_end_inv_perm(u_arr, expected_shape, axis)
     v_m, _, _ = _move_horizontal_to_end_inv_perm(v_arr, expected_shape, axis)
 
-    work_dtype = np.dtype(np.float32) if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32) else np.dtype(np.float64)
+    work_dtype = (
+        np.dtype(np.float32)
+        if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+        else np.dtype(np.float64)
+    )
     npts = int(lats_rad.size)
     if leading_shape and 0 in leading_shape:
         out_empty = np.empty(leading_shape + expected_shape, dtype=work_dtype)
@@ -567,7 +578,9 @@ def _uv_to_cartesian_3d_array(
     )
     fn = _load_vector_fn("uv_to_cartesian_3d")
 
-    def _run_uv_slab(u_flat_s: np.ndarray, v_flat_s: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _run_uv_slab(
+        u_flat_s: np.ndarray, v_flat_s: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if ca is not None and sa is not None:
             u_flat_s, v_flat_s = _rotate_flat_pair(u_flat_s, v_flat_s, ca, sa, inverse=True)
         vx_f, vy_f, vz_f = fn(u_flat_s, v_flat_s, lats_rad, lons_rad)
@@ -575,8 +588,16 @@ def _uv_to_cartesian_3d_array(
 
     with scoped_threads(num_threads):
         if not leading_shape:
-            uc = u_m if (u_m.flags.c_contiguous and u_m.dtype == work_dtype) else np.ascontiguousarray(u_m, dtype=work_dtype)
-            vc = v_m if (v_m.flags.c_contiguous and v_m.dtype == work_dtype) else np.ascontiguousarray(v_m, dtype=work_dtype)
+            uc = (
+                u_m
+                if (u_m.flags.c_contiguous and u_m.dtype == work_dtype)
+                else np.ascontiguousarray(u_m, dtype=work_dtype)
+            )
+            vc = (
+                v_m
+                if (v_m.flags.c_contiguous and v_m.dtype == work_dtype)
+                else np.ascontiguousarray(v_m, dtype=work_dtype)
+            )
             vx_a, vy_a, vz_a = _run_uv_slab(uc.reshape((npts,)), vc.reshape((npts,)))
         elif chunks is not None and dims is not None:
             vx_a, vy_a, vz_a = _run_named_eager_slabs(
@@ -613,17 +634,31 @@ def _uv_to_cartesian_3d_array(
                 rust_self_chunked=False,
             )
             if eff_k >= n_fields:
-                uc = u_m if (u_m.flags.c_contiguous and u_m.dtype == work_dtype) else np.ascontiguousarray(u_m, dtype=work_dtype)
-                vc = v_m if (v_m.flags.c_contiguous and v_m.dtype == work_dtype) else np.ascontiguousarray(v_m, dtype=work_dtype)
-                vx_a, vy_a, vz_a = _run_uv_slab(uc.reshape((n_fields, npts)), vc.reshape((n_fields, npts)))
+                uc = (
+                    u_m
+                    if (u_m.flags.c_contiguous and u_m.dtype == work_dtype)
+                    else np.ascontiguousarray(u_m, dtype=work_dtype)
+                )
+                vc = (
+                    v_m
+                    if (v_m.flags.c_contiguous and v_m.dtype == work_dtype)
+                    else np.ascontiguousarray(v_m, dtype=work_dtype)
+                )
+                vx_a, vy_a, vz_a = _run_uv_slab(
+                    uc.reshape((n_fields, npts)), vc.reshape((n_fields, npts))
+                )
             else:
                 vx_a = np.empty((n_fields, *expected_shape), dtype=work_dtype)
                 vy_a = np.empty((n_fields, *expected_shape), dtype=work_dtype)
                 vz_a = np.empty((n_fields, *expected_shape), dtype=work_dtype)
                 for start in range(0, n_fields, eff_k):
                     stop = min(n_fields, start + eff_k)
-                    u_s = _extract_contiguous_slab_flat(u_m, leading_shape, npts, work_dtype, start, stop)
-                    v_s = _extract_contiguous_slab_flat(v_m, leading_shape, npts, work_dtype, start, stop)
+                    u_s = _extract_contiguous_slab_flat(
+                        u_m, leading_shape, npts, work_dtype, start, stop
+                    )
+                    v_s = _extract_contiguous_slab_flat(
+                        v_m, leading_shape, npts, work_dtype, start, stop
+                    )
                     rx, ry, rz = _run_uv_slab(u_s, v_s)
                     vx_a[start:stop] = rx.reshape((stop - start, *expected_shape))
                     vy_a[start:stop] = ry.reshape((stop - start, *expected_shape))
@@ -763,9 +798,7 @@ def _cartesian_3d_to_uv_array(
     )
     if is_dask_array(vx) or is_dask_array(vy) or is_dask_array(vz):
         if vx.shape != vy.shape or vx.shape != vz.shape:
-            raise ValueError(
-                f"vx/vy/vz shapes must match: {vx.shape}, {vy.shape}, {vz.shape}"
-            )
+            raise ValueError(f"vx/vy/vz shapes must match: {vx.shape}, {vy.shape}, {vz.shape}")
         expected_shape = _resolve_input_horiz_shape(vx.shape, expected_shape, parsed, axis)
         ca_d, sa_d = (
             _grid_rotation_cos_sin_1d(parsed)
@@ -774,7 +807,9 @@ def _cartesian_3d_to_uv_array(
         )
         fn = _load_vector_fn("cartesian_3d_to_uv")
 
-        def _cart_blk(triple: tuple[np.ndarray, np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+        def _cart_blk(
+            triple: tuple[np.ndarray, np.ndarray, np.ndarray],
+        ) -> tuple[np.ndarray, np.ndarray]:
             xb, yb, zb = triple
             lead = xb.shape[: xb.ndim - len(expected_shape)]
             npts = int(lats_rad.size)
@@ -821,7 +856,9 @@ def _cartesian_3d_to_uv_array(
 
     work_dtype = (
         np.dtype(np.float32)
-        if (vx_arr.dtype == np.float32 and vy_arr.dtype == np.float32 and vz_arr.dtype == np.float32)
+        if (
+            vx_arr.dtype == np.float32 and vy_arr.dtype == np.float32 and vz_arr.dtype == np.float32
+        )
         else np.dtype(np.float64)
     )
     npts = int(lats_rad.size)
@@ -838,7 +875,9 @@ def _cartesian_3d_to_uv_array(
     )
     fn = _load_vector_fn("cartesian_3d_to_uv")
 
-    def _run_cart_slab(xf_s: np.ndarray, yf_s: np.ndarray, zf_s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _run_cart_slab(
+        xf_s: np.ndarray, yf_s: np.ndarray, zf_s: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         u_f, v_f = fn(xf_s, yf_s, zf_s, lats_rad, lons_rad)
         ua = np.asarray(u_f)
         va = np.asarray(v_f)
@@ -848,10 +887,24 @@ def _cartesian_3d_to_uv_array(
 
     with scoped_threads(num_threads):
         if not leading_shape:
-            xc = vx_m if (vx_m.flags.c_contiguous and vx_m.dtype == work_dtype) else np.ascontiguousarray(vx_m, dtype=work_dtype)
-            yc = vy_m if (vy_m.flags.c_contiguous and vy_m.dtype == work_dtype) else np.ascontiguousarray(vy_m, dtype=work_dtype)
-            zc = vz_m if (vz_m.flags.c_contiguous and vz_m.dtype == work_dtype) else np.ascontiguousarray(vz_m, dtype=work_dtype)
-            u_arr, v_arr = _run_cart_slab(xc.reshape((npts,)), yc.reshape((npts,)), zc.reshape((npts,)))
+            xc = (
+                vx_m
+                if (vx_m.flags.c_contiguous and vx_m.dtype == work_dtype)
+                else np.ascontiguousarray(vx_m, dtype=work_dtype)
+            )
+            yc = (
+                vy_m
+                if (vy_m.flags.c_contiguous and vy_m.dtype == work_dtype)
+                else np.ascontiguousarray(vy_m, dtype=work_dtype)
+            )
+            zc = (
+                vz_m
+                if (vz_m.flags.c_contiguous and vz_m.dtype == work_dtype)
+                else np.ascontiguousarray(vz_m, dtype=work_dtype)
+            )
+            u_arr, v_arr = _run_cart_slab(
+                xc.reshape((npts,)), yc.reshape((npts,)), zc.reshape((npts,))
+            )
         elif chunks is not None and dims is not None:
             u_arr, v_arr = _run_named_eager_slabs(
                 (vx_m, vy_m, vz_m),
@@ -889,9 +942,21 @@ def _cartesian_3d_to_uv_array(
                 rust_self_chunked=False,
             )
             if eff_k >= n_fields:
-                xc = vx_m if (vx_m.flags.c_contiguous and vx_m.dtype == work_dtype) else np.ascontiguousarray(vx_m, dtype=work_dtype)
-                yc = vy_m if (vy_m.flags.c_contiguous and vy_m.dtype == work_dtype) else np.ascontiguousarray(vy_m, dtype=work_dtype)
-                zc = vz_m if (vz_m.flags.c_contiguous and vz_m.dtype == work_dtype) else np.ascontiguousarray(vz_m, dtype=work_dtype)
+                xc = (
+                    vx_m
+                    if (vx_m.flags.c_contiguous and vx_m.dtype == work_dtype)
+                    else np.ascontiguousarray(vx_m, dtype=work_dtype)
+                )
+                yc = (
+                    vy_m
+                    if (vy_m.flags.c_contiguous and vy_m.dtype == work_dtype)
+                    else np.ascontiguousarray(vy_m, dtype=work_dtype)
+                )
+                zc = (
+                    vz_m
+                    if (vz_m.flags.c_contiguous and vz_m.dtype == work_dtype)
+                    else np.ascontiguousarray(vz_m, dtype=work_dtype)
+                )
                 u_arr, v_arr = _run_cart_slab(
                     xc.reshape((n_fields, npts)),
                     yc.reshape((n_fields, npts)),
@@ -902,9 +967,15 @@ def _cartesian_3d_to_uv_array(
                 v_arr = np.empty((n_fields, *expected_shape), dtype=work_dtype)
                 for start in range(0, n_fields, eff_k):
                     stop = min(n_fields, start + eff_k)
-                    x_s = _extract_contiguous_slab_flat(vx_m, leading_shape, npts, work_dtype, start, stop)
-                    y_s = _extract_contiguous_slab_flat(vy_m, leading_shape, npts, work_dtype, start, stop)
-                    z_s = _extract_contiguous_slab_flat(vz_m, leading_shape, npts, work_dtype, start, stop)
+                    x_s = _extract_contiguous_slab_flat(
+                        vx_m, leading_shape, npts, work_dtype, start, stop
+                    )
+                    y_s = _extract_contiguous_slab_flat(
+                        vy_m, leading_shape, npts, work_dtype, start, stop
+                    )
+                    z_s = _extract_contiguous_slab_flat(
+                        vz_m, leading_shape, npts, work_dtype, start, stop
+                    )
                     ru, rv = _run_cart_slab(x_s, y_s, z_s)
                     u_arr[start:stop] = ru.reshape((stop - start, *expected_shape))
                     v_arr[start:stop] = rv.reshape((stop - start, *expected_shape))

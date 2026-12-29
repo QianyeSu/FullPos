@@ -473,7 +473,9 @@ def _normalize_nonnegative_levels(levels, *, label: str, noun: str) -> np.ndarra
 
 def _normalize_height_levels(levels) -> np.ndarray:
     """Normalize above-orography or above-sea target heights in metres."""
-    return _normalize_nonnegative_levels(levels, label="height-above-orography", noun="target height")
+    return _normalize_nonnegative_levels(
+        levels, label="height-above-orography", noun="target height"
+    )
 
 
 def _normalize_flight_levels(levels) -> np.ndarray:
@@ -491,7 +493,16 @@ def _resolve_orography_geopotential(
     """Resolve the surface geopotential needed by native height targets."""
     if orography_geopotential is None:
         if is_dataset(values):
-            for name in ("orography_geopotential", "surface_geopotential", "z", "fis", "phis", "PHIS", "geopotential", "orog"):
+            for name in (
+                "orography_geopotential",
+                "surface_geopotential",
+                "z",
+                "fis",
+                "phis",
+                "PHIS",
+                "geopotential",
+                "orog",
+            ):
                 if name in values and _find_hybrid_dim(values[name]) is None:
                     orography_geopotential = values[name]
                     break
@@ -522,7 +533,11 @@ def _resolve_specific_humidity(
         q_name = _find_prognostic_var(values, ("q", "Q", "hus", "specific_humidity"))
         if q_name is not None:
             specific_humidity = values[q_name]
-        elif is_dataarray(values) and str(values.name or "").lower() in {"q", "specific_humidity", "hus"}:
+        elif is_dataarray(values) and str(values.name or "").lower() in {
+            "q",
+            "specific_humidity",
+            "hus",
+        }:
             specific_humidity = values
         else:
             return None
@@ -530,7 +545,9 @@ def _resolve_specific_humidity(
         raise TypeError("specific_humidity must be an xarray.DataArray")
     validate_hybrid_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
     if specific_humidity.dims != reference.dims or specific_humidity.shape != reference.shape:
-        raise ValueError("specific_humidity must have the same dimensions and shape as the interpolated fields")
+        raise ValueError(
+            "specific_humidity must have the same dimensions and shape as the interpolated fields"
+        )
     validate_same_coords(reference, specific_humidity)
     return specific_humidity
 
@@ -551,22 +568,26 @@ def _align_surface_like(
         )
     aligned = field
     for dim in field.dims:
-        if dim in template.coords and dim in aligned.coords and template.coords[dim].ndim == 1 and aligned.coords[dim].ndim == 1:
+        if (
+            dim in template.coords
+            and dim in aligned.coords
+            and template.coords[dim].ndim == 1
+            and aligned.coords[dim].ndim == 1
+        ):
             tv = template.coords[dim].values
             av = aligned.coords[dim].values
             same_coord = (
                 aligned.sizes[dim] == template.sizes[dim]
-                and (
-                    (av is tv and np.issubdtype(av.dtype, np.integer))
-                    or np.array_equal(av, tv)
-                )
+                and ((av is tv and np.issubdtype(av.dtype, np.integer)) or np.array_equal(av, tv))
                 and (dim not in aligned.indexes or aligned.indexes[dim].is_unique)
             )
             if not same_coord:
                 try:
                     aligned = aligned.sel({dim: template.coords[dim]})
                 except Exception as exc:
-                    raise ValueError(f"{field_name} coordinate {dim!r} does not cover the input field") from exc
+                    raise ValueError(
+                        f"{field_name} coordinate {dim!r} does not cover the input field"
+                    ) from exc
         elif aligned.sizes[dim] != template.sizes[dim]:
             raise ValueError(
                 f"{field_name} dimension {dim!r} has size {aligned.sizes[dim]}, expected {template.sizes[dim]}"
@@ -575,7 +596,11 @@ def _align_surface_like(
     for dim in target_dims:
         if dim in aligned.dims:
             continue
-        coord = template.coords[dim].values if dim in template.coords and template.coords[dim].ndim == 1 else np.arange(template.sizes[dim])
+        coord = (
+            template.coords[dim].values
+            if dim in template.coords and template.coords[dim].ndim == 1
+            else np.arange(template.sizes[dim])
+        )
         aligned = aligned.expand_dims({dim: coord})
 
     if aligned.dims != target_dims:

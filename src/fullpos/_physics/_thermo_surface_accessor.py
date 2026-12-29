@@ -439,10 +439,12 @@ class _ThermoSurfaceDatasetMixin:
         num_threads: int | None = None,
     ) -> xr.DataArray:
         """Compute saturation specific humidity from variables in this ``Dataset``."""
-        p_da, t_da = self._resolve_ds((
-            (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
-            (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
-        ))
+        p_da, t_da = self._resolve_ds(
+            (
+                (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
+                (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
+            )
+        )
         return self._call_physics(
             "diagnose_satur",
             p_da,
@@ -471,11 +473,13 @@ class _ThermoSurfaceDatasetMixin:
         num_threads: int | None = None,
     ) -> tuple[xr.DataArray, xr.DataArray]:
         """Compute ``CUADJTQ`` adjustment from variables in this ``Dataset``."""
-        p_da, t_da, q_da = self._resolve_ds((
-            (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
-            (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
-            (specific_humidity, ("specific_humidity", "q", "hus", "q2m"), "specific_humidity"),
-        ))
+        p_da, t_da, q_da = self._resolve_ds(
+            (
+                (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
+                (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
+                (specific_humidity, ("specific_humidity", "q", "hus", "q2m"), "specific_humidity"),
+            )
+        )
         return self._call_physics(
             "diagnose_cuadjtq",
             p_da,
@@ -503,11 +507,13 @@ class _ThermoSurfaceDatasetMixin:
         num_threads: int | None = None,
     ) -> xr.DataArray:
         """Compute wet-bulb temperature from variables in this ``Dataset``."""
-        p_da, t_da, q_da = self._resolve_ds((
-            (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
-            (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
-            (specific_humidity, ("specific_humidity", "q", "hus", "q2m"), "specific_humidity"),
-        ))
+        p_da, t_da, q_da = self._resolve_ds(
+            (
+                (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
+                (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
+                (specific_humidity, ("specific_humidity", "q", "hus", "q2m"), "specific_humidity"),
+            )
+        )
         return self._call_physics(
             "diagnose_wet_bulb_temperature",
             p_da,
@@ -533,11 +539,13 @@ class _ThermoSurfaceDatasetMixin:
         num_threads: int | None = None,
     ) -> tuple[xr.DataArray, xr.DataArray]:
         """Compute LCL ``(p_lcl, t_lcl)`` from variables in this ``Dataset``."""
-        p_da, t_da, q_da = self._resolve_ds((
-            (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
-            (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
-            (specific_humidity, ("specific_humidity", "q", "hus", "q2m"), "specific_humidity"),
-        ))
+        p_da, t_da, q_da = self._resolve_ds(
+            (
+                (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
+                (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
+                (specific_humidity, ("specific_humidity", "q", "hus", "q2m"), "specific_humidity"),
+            )
+        )
         return self._call_physics(
             "diagnose_lcl",
             p_da,
@@ -564,11 +572,13 @@ class _ThermoSurfaceDatasetMixin:
         num_threads: int | None = None,
     ) -> xr.DataArray:
         """Clip specific humidity to saturation from variables in this ``Dataset``."""
-        p_da, t_da, q_da = self._resolve_ds((
-            (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
-            (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
-            (specific_humidity, ("specific_humidity", "q", "hus", "q2m"), "specific_humidity"),
-        ))
+        p_da, t_da, q_da = self._resolve_ds(
+            (
+                (pressure, ("pressure", "p", "pres", "sp", "level"), "pressure"),
+                (temperature, ("temperature", "t", "temp", "t2m"), "temperature"),
+                (specific_humidity, ("specific_humidity", "q", "hus", "q2m"), "specific_humidity"),
+            )
+        )
         return self._call_physics(
             "clip_supersaturation",
             p_da,
@@ -609,16 +619,18 @@ class _ThermoSurfaceDatasetMixin:
         policy: Any = None,
     ) -> xr.Dataset:
         """Diagnose Monin-Obukhov scales from surface flux variables in this ``Dataset``."""
-        args = self._resolve_ds((
-            (sshf, ("sshf", "hfss"), "sshf"),
-            (slhf, ("slhf", "hfls"), "slhf"),
-            (ewss, ("ewss", "tauu"), "ewss"),
-            (nsss, ("nsss", "tauv"), "nsss"),
-            (temperature, ("temperature", "t", "t2m"), "temperature"),
-            (specific_humidity, ("specific_humidity", "q", "q2m"), "specific_humidity"),
-            (pressure, ("pressure", "sp", "ps", "p"), "pressure"),
-            (height_m, ("height_m", "z_m", "z"), "height_m"),
-        ))
+        args = self._resolve_ds(
+            (
+                (sshf, ("sshf", "hfss"), "sshf"),
+                (slhf, ("slhf", "hfls"), "slhf"),
+                (ewss, ("ewss", "tauu"), "ewss"),
+                (nsss, ("nsss", "tauv"), "nsss"),
+                (temperature, ("temperature", "t", "t2m"), "temperature"),
+                (specific_humidity, ("specific_humidity", "q", "q2m"), "specific_humidity"),
+                (pressure, ("pressure", "sp", "ps", "p"), "pressure"),
+                (height_m, ("height_m", "z_m", "z"), "height_m"),
+            )
+        )
         return self._call_physics(
             "diagnose_monin_obukhov_from_fluxes",
             *args,
@@ -670,29 +682,31 @@ class _ThermoSurfaceDatasetMixin:
         policy: Any = None,
     ) -> xr.Dataset:
         """Diagnose Monin-Obukhov exchange coefficients from profile variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u", "uas"), "u"),
-            (v, ("v", "vas"), "v"),
-            (temperature, ("temperature", "t"), "temperature"),
-            (specific_humidity, ("specific_humidity", "q"), "specific_humidity"),
-            (pressure, ("pressure", "sp", "ps", "p"), "pressure"),
-            (geopotential, ("geopotential", "z", "geomlev"), "geopotential"),
-            (dry_static_energy, ("dry_static_energy", "cptgzlev"), "dry_static_energy"),
+        req = self._resolve_ds(
             (
-                surface_dry_static_energy,
-                ("surface_dry_static_energy", "cpts"),
-                "surface_dry_static_energy",
-            ),
-            (
-                surface_specific_humidity,
-                ("surface_specific_humidity", "qsam", "qsa"),
-                "surface_specific_humidity",
-            ),
-            (z0m, ("z0m",), "z0m"),
-            (z0h, ("z0h",), "z0h"),
-            (z0q, ("z0q",), "z0q"),
-            (buoyancy_flux, ("buoyancy_flux", "buom"), "buoyancy_flux"),
-        ))
+                (u, ("u", "uas"), "u"),
+                (v, ("v", "vas"), "v"),
+                (temperature, ("temperature", "t"), "temperature"),
+                (specific_humidity, ("specific_humidity", "q"), "specific_humidity"),
+                (pressure, ("pressure", "sp", "ps", "p"), "pressure"),
+                (geopotential, ("geopotential", "z", "geomlev"), "geopotential"),
+                (dry_static_energy, ("dry_static_energy", "cptgzlev"), "dry_static_energy"),
+                (
+                    surface_dry_static_energy,
+                    ("surface_dry_static_energy", "cpts"),
+                    "surface_dry_static_energy",
+                ),
+                (
+                    surface_specific_humidity,
+                    ("surface_specific_humidity", "qsam", "qsa"),
+                    "surface_specific_humidity",
+                ),
+                (z0m, ("z0m",), "z0m"),
+                (z0h, ("z0h",), "z0h"),
+                (z0q, ("z0q",), "z0q"),
+                (buoyancy_flux, ("buoyancy_flux", "buom"), "buoyancy_flux"),
+            )
+        )
         return self._call_physics(
             "diagnose_monin_obukhov_from_profile",
             *req,
@@ -779,30 +793,32 @@ class _ThermoSurfaceDatasetMixin:
         policy: Any = None,
     ) -> xr.Dataset:
         """Compute screen-level 10 m winds and 2 m T/Td/q from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (specific_humidity, ("specific_humidity", "q"), "specific_humidity"),
-            (geopotential, ("geopotential", "z", "geomlev"), "geopotential"),
+        req = self._resolve_ds(
             (
-                surface_dry_static_energy,
-                ("surface_dry_static_energy", "cpts"),
-                "surface_dry_static_energy",
-            ),
-            (dry_static_energy, ("dry_static_energy", "cptgzlev"), "dry_static_energy"),
-            (pressure, ("pressure", "sp", "ps", "p"), "pressure"),
-            (z0m, ("z0m",), "z0m"),
-            (zdl_wind, ("zdl_wind", "zdl", "zeta"), "zdl_wind"),
-            (z0ms, ("z0ms", "z0m"), "z0ms"),
-            (z0h, ("z0h",), "z0h"),
-            (z0q, ("z0q",), "z0q"),
-            (zdl, ("zdl", "zeta"), "zdl"),
-            (
-                surface_specific_humidity,
-                ("surface_specific_humidity", "qsa", "qsam"),
-                "surface_specific_humidity",
-            ),
-        ))
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (specific_humidity, ("specific_humidity", "q"), "specific_humidity"),
+                (geopotential, ("geopotential", "z", "geomlev"), "geopotential"),
+                (
+                    surface_dry_static_energy,
+                    ("surface_dry_static_energy", "cpts"),
+                    "surface_dry_static_energy",
+                ),
+                (dry_static_energy, ("dry_static_energy", "cptgzlev"), "dry_static_energy"),
+                (pressure, ("pressure", "sp", "ps", "p"), "pressure"),
+                (z0m, ("z0m",), "z0m"),
+                (zdl_wind, ("zdl_wind", "zdl", "zeta"), "zdl_wind"),
+                (z0ms, ("z0ms", "z0m"), "z0ms"),
+                (z0h, ("z0h",), "z0h"),
+                (z0q, ("z0q",), "z0q"),
+                (zdl, ("zdl", "zeta"), "zdl"),
+                (
+                    surface_specific_humidity,
+                    ("surface_specific_humidity", "qsa", "qsam"),
+                    "surface_specific_humidity",
+                ),
+            )
+        )
         return self._call_physics(
             "diagnose_screen_level",
             *req,
@@ -852,18 +868,20 @@ class _ThermoSurfaceDatasetMixin:
         policy: Any = None,
     ) -> xr.Dataset:
         """Compute ocean cool-skin / warm-layer skin temperature from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (ssr, ("ssr",), "ssr"),
-            (slr, ("slr",), "slr"),
-            (sshf, ("sshf", "hfss"), "sshf"),
-            (slhf, ("slhf", "hfls"), "slhf"),
-            (ewss, ("ewss", "tauu"), "ewss"),
-            (nsss, ("nsss", "tauv"), "nsss"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (t_skin_prev, ("t_skin_prev", "skt"), "t_skin_prev"),
-            (sst, ("sst", "tos"), "sst"),
-        ))
+        req = self._resolve_ds(
+            (
+                (ssr, ("ssr",), "ssr"),
+                (slr, ("slr",), "slr"),
+                (sshf, ("sshf", "hfss"), "sshf"),
+                (slhf, ("slhf", "hfls"), "slhf"),
+                (ewss, ("ewss", "tauu"), "ewss"),
+                (nsss, ("nsss", "tauv"), "nsss"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (t_skin_prev, ("t_skin_prev", "skt"), "t_skin_prev"),
+                (sst, ("sst", "tos"), "sst"),
+            )
+        )
         return self._call_physics(
             "diagnose_ocean_skin_temperature",
             *req,

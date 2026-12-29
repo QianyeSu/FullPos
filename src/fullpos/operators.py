@@ -90,6 +90,7 @@ def _grid_to_nabla_spec(grid) -> dict[str, object]:
     if cached is not None and cached[0]() is grid:
         return cached[1]
     spec = _build_grid_nabla_spec(grid)
+
     def _evict_cb(_r: object, key: int = gid) -> None:
         _evict_grid_spec(key)
 
@@ -314,9 +315,7 @@ def _resolve_axes(
         a_norm = int(axis) + arr.ndim if int(axis) < 0 else int(axis)
         if 0 <= a_norm < arr.ndim and arr.shape[a_norm] == npoints:
             return (a_norm,), (npoints,)
-        raise ValueError(
-            f"grid {expected_shape} requires {hndim}D axis tuple or axis=-1"
-        )
+        raise ValueError(f"grid {expected_shape} requires {hndim}D axis tuple or axis=-1")
 
     axes = tuple(a + arr.ndim if a < 0 else a for a in axes)
     if len(axes) != len(eff_shape) or len(set(axes)) != len(eff_shape):
@@ -453,7 +452,11 @@ def _resolve_mask_arg(mask, src_mask):
 
 
 def _space_view_disk_mask(resolved) -> np.ndarray | None:
-    if isinstance(resolved, ProjectedGrid) and resolved.projection in {"space_view", "albers", "laea"}:
+    if isinstance(resolved, ProjectedGrid) and resolved.projection in {
+        "space_view",
+        "albers",
+        "laea",
+    }:
         mask = resolved.earth_disk_mask()
         if not bool(mask.all()):
             return mask
@@ -491,7 +494,9 @@ def _apply_space_view_mask_inplace(
     return arr
 
 
-def _merge_space_view_mask(mask_arr: np.ndarray | None, disk_mask: np.ndarray | None) -> np.ndarray | None:
+def _merge_space_view_mask(
+    mask_arr: np.ndarray | None, disk_mask: np.ndarray | None
+) -> np.ndarray | None:
     if disk_mask is None:
         return mask_arr
     flat_disk = disk_mask.reshape(-1)
@@ -569,7 +574,9 @@ def _run_nabla_slabs(
     nfields = 1 if not lead_shape else int(np.prod(lead_shape))
     slab_k = nfields if nfields <= 1 else min(nfields, eff_chunk_size)
 
-    def _call_native(flat_args: tuple[np.ndarray, ...], mask_arg: np.ndarray | None) -> tuple[np.ndarray, ...]:
+    def _call_native(
+        flat_args: tuple[np.ndarray, ...], mask_arg: np.ndarray | None
+    ) -> tuple[np.ndarray, ...]:
         res = native_fn(
             *flat_args,
             grid_spec,
@@ -618,10 +625,16 @@ def _run_nabla_slabs(
                 )
                 for a in raw_inputs
             )
-            slab_mask = merged_mask[start:stop] if per_field_mask and merged_mask is not None else merged_mask
+            slab_mask = (
+                merged_mask[start:stop]
+                if per_field_mask and merged_mask is not None
+                else merged_mask
+            )
             slab_outs = _call_native(slab_args, slab_mask)
             for out_flat, slab_o in zip(out_flats, slab_outs, strict=True):
-                out_flat[start:stop] = np.asarray(slab_o, dtype=work_dtype).reshape((stop - start, npoints))
+                out_flat[start:stop] = np.asarray(slab_o, dtype=work_dtype).reshape(
+                    (stop - start, npoints)
+                )
         for o in out_arrs:
             _apply_space_view_mask_inplace(o, disk_mask)
         return out_arrs
@@ -691,11 +704,7 @@ def _run_nabla_operator(
         )
         orig_hdims = tuple(d for d in primary.dims if d in hdims)
         da_orig_horiz_shape = tuple(int(primary.sizes[d]) for d in orig_hdims)
-        da_spatial_perm = (
-            None
-            if orig_hdims == hdims
-            else tuple(orig_hdims.index(d) for d in hdims)
-        )
+        da_spatial_perm = None if orig_hdims == hdims else tuple(orig_hdims.index(d) for d in hdims)
         raw_list: list[Any] = []
         for inp in inputs:
             if is_dataarray(inp):
@@ -706,9 +715,13 @@ def _run_nabla_operator(
             else:
                 raw = inp if is_dask_array(inp) else np.asarray(inp)
                 if tuple(raw.shape) != da_orig_shape:
-                    raise ValueError(f"u shape {da_orig_shape} must match v shape {tuple(raw.shape)}")
+                    raise ValueError(
+                        f"u shape {da_orig_shape} must match v shape {tuple(raw.shape)}"
+                    )
                 if da_perm is not None:
-                    raw = raw.transpose(da_perm) if is_dask_array(raw) else np.transpose(raw, da_perm)
+                    raw = (
+                        raw.transpose(da_perm) if is_dask_array(raw) else np.transpose(raw, da_perm)
+                    )
                 raw_list.append(raw)
         if len(raw_list) == 2 and raw_list[0].shape != raw_list[1].shape:
             raise ValueError(f"u shape {raw_list[0].shape} must match v shape {raw_list[1].shape}")
@@ -728,14 +741,22 @@ def _run_nabla_operator(
         moved_list: list[Any] = [mv0]
         if template_da is not None:
             if expected_shape is None:
-                raise ValueError("xarray DataArray input requires a FullPos grid object or specifier")
+                raise ValueError(
+                    "xarray DataArray input requires a FullPos grid object or specifier"
+                )
             hdims, leading_dims = _extract_da_horiz_dims(
                 template_da, grid=resolved, expected_shape=expected_shape
             )
             target_dims = (*leading_dims, *hdims)
             if set(template_da.dims) != set(target_dims):
-                raise ValueError(f"input dims {template_da.dims!r} incompatible with {target_dims!r}")
-            t_da = template_da if template_da.dims == target_dims else template_da.transpose(*target_dims)
+                raise ValueError(
+                    f"input dims {template_da.dims!r} incompatible with {target_dims!r}"
+                )
+            t_da = (
+                template_da
+                if template_da.dims == target_dims
+                else template_da.transpose(*target_dims)
+            )
             mv_i = t_da.data
             if mv0.shape != mv_i.shape:
                 raise ValueError(f"u shape {mv0.shape} must match v shape {mv_i.shape}")
@@ -822,7 +843,9 @@ def _run_nabla_operator(
                 arr_blocks = tuple(np.asarray(b) for b in blocks[:-1])
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]
                 blk_n = 1 if not blk_lead else int(np.prod(blk_lead))
-                blk_mask: np.ndarray | None = np.asarray(blocks[-1], dtype=bool).reshape((blk_n, npoints))
+                blk_mask: np.ndarray | None = np.asarray(blocks[-1], dtype=bool).reshape(
+                    (blk_n, npoints)
+                )
             else:
                 arr_blocks = tuple(np.asarray(b) for b in blocks)
                 blk_lead = arr_blocks[0].shape[:d_lead_ndim]

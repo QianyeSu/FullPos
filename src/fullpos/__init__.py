@@ -94,14 +94,20 @@ _OBJECT_EXPORTS = {
         "fullpos.vertical",
         "StreamingColumnCumsumAccumulator",
     ),
-    "StreamingColumnIntegralAccumulator": ("fullpos.vertical", "StreamingColumnIntegralAccumulator"),
+    "StreamingColumnIntegralAccumulator": (
+        "fullpos.vertical",
+        "StreamingColumnIntegralAccumulator",
+    ),
     "StreamingColumnTracerAccumulator": (
         "fullpos.vertical",
         "StreamingColumnTracerAccumulator",
     ),
     "SimRefMaxConfig": ("fullpos.surface", "SimRefMaxConfig"),
     "SimReflectivityConfig": ("fullpos.surface", "SimReflectivityConfig"),
-    "StreamingConservativeRemapAccumulator": ("fullpos.vertical", "StreamingConservativeRemapAccumulator"),
+    "StreamingConservativeRemapAccumulator": (
+        "fullpos.vertical",
+        "StreamingConservativeRemapAccumulator",
+    ),
     "StreamingFreezingLevelAccumulator": ("fullpos.vertical", "StreamingFreezingLevelAccumulator"),
     "StreamingMassStreamfunctionAccumulator": (
         "fullpos.vertical",
@@ -109,10 +115,16 @@ _OBJECT_EXPORTS = {
     ),
     "StreamingMemoryEstimate": ("fullpos.vertical", "StreamingMemoryEstimate"),
     "StreamingOceanVerticalAccumulator": ("fullpos.vertical", "StreamingOceanVerticalAccumulator"),
-    "StreamingPrecipitationTypeAccumulator": ("fullpos.vertical", "StreamingPrecipitationTypeAccumulator"),
+    "StreamingPrecipitationTypeAccumulator": (
+        "fullpos.vertical",
+        "StreamingPrecipitationTypeAccumulator",
+    ),
     "StreamingSrhAccumulator": ("fullpos.vertical", "StreamingSrhAccumulator"),
     "StreamingTropopauseAccumulator": ("fullpos.vertical", "StreamingTropopauseAccumulator"),
-    "StreamingVerticalInterpAccumulator": ("fullpos.vertical", "StreamingVerticalInterpAccumulator"),
+    "StreamingVerticalInterpAccumulator": (
+        "fullpos.vertical",
+        "StreamingVerticalInterpAccumulator",
+    ),
     "StreamingVerticalVelocityAccumulator": (
         "fullpos.vertical",
         "StreamingVerticalVelocityAccumulator",

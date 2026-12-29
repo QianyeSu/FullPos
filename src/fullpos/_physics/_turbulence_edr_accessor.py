@@ -95,7 +95,8 @@ class _TurbulenceEdrDatasetMixin:
             )
             for name, val in zip(
                 ("t", "p", "geom", "dudx", "dvdx", "vor", "div"),
-                self._resolve_ds(grad_specs), strict=False,
+                self._resolve_ds(grad_specs),
+                strict=False,
             ):
                 kwargs[name] = val
 
@@ -142,8 +143,7 @@ class _TurbulenceEdrDatasetMixin:
         names = ("dfr", "edr", "tke", "invritw", "vvsq", "wnd", "dut")
         if all(v is None for v in explicit):
             resolved = {
-                name: (self._obj[name] if name in self._obj.data_vars else None)
-                for name in names
+                name: (self._obj[name] if name in self._obj.data_vars else None) for name in names
             }
         else:
             resolved = {

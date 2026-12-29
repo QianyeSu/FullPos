@@ -73,9 +73,7 @@ def coerce_surface_constants(
     surface_constants: SurfaceLayerConstantsLike,
 ) -> SurfaceLayerConstants | None:
     """Normalize ``surface_constants`` to a validated native bundle or ``None`` for defaults."""
-    return _coerce_domain_constants(
-        surface_constants, "SurfaceLayerConstants", "surface_constants"
-    )
+    return _coerce_domain_constants(surface_constants, "SurfaceLayerConstants", "surface_constants")
 
 
 _FLUX_SIGN_ALIASES: dict[str, str] = {

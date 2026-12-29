@@ -190,15 +190,27 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
                 ("values",),
                 {
                     "values": np.arange(target_grid.size),
-                    "latitude": ("values", _packed_latitudes_ro(target_grid).copy(), dict(_CF_LAT_ATTRS)),
-                    "longitude": ("values", _packed_longitudes_ro(target_grid).copy(), dict(_CF_LON_ATTRS)),
+                    "latitude": (
+                        "values",
+                        _packed_latitudes_ro(target_grid).copy(),
+                        dict(_CF_LAT_ATTRS),
+                    ),
+                    "longitude": (
+                        "values",
+                        _packed_longitudes_ro(target_grid).copy(),
+                        dict(_CF_LON_ATTRS),
+                    ),
                 },
             )
         return (
             ("latitude", "longitude"),
             {
                 "latitude": ("latitude", gaussian_latitudes(target_grid.nlat), dict(_CF_LAT_ATTRS)),
-                "longitude": ("longitude", regular_longitudes(target_grid.work_nlon), dict(_CF_LON_ATTRS)),
+                "longitude": (
+                    "longitude",
+                    regular_longitudes(target_grid.work_nlon),
+                    dict(_CF_LON_ATTRS),
+                ),
             },
         )
     if isinstance(target_grid, RegularLatLonGrid):
@@ -457,24 +469,18 @@ def _align_labeled_mask(
 
     if raw_hdims is not None and raw_lead is not None:
         if not raw_lead:
-            aligned = (
-                mask_da if tuple(mask_da.dims) == raw_hdims else mask_da.transpose(*raw_hdims)
-            )
+            aligned = mask_da if tuple(mask_da.dims) == raw_hdims else mask_da.transpose(*raw_hdims)
             return _extract(aligned), False
         if leading_dims is not None and set(raw_lead).issubset(set(leading_dims)):
             eff_lead = [d for d in leading_dims if d in raw_lead]
             sub_order = (*eff_lead, *raw_hdims)
-            aligned = (
-                mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
-            )
+            aligned = mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
             if len(eff_lead) == len(leading_dims):
                 return _extract(aligned), True
             return _broadcast_subset(aligned, sub_order, (*leading_dims, *raw_hdims)), True
         if leading_dims is None and tuple(int(mask_da.sizes[d]) for d in raw_lead) == leading_shape:
             sub_order = (*raw_lead, *raw_hdims)
-            aligned = (
-                mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
-            )
+            aligned = mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
             return _extract(aligned), True
 
     return _extract(mask_da), False
@@ -638,9 +644,7 @@ def _finalize_dataset_coords_and_attrs(
             continue
         if not c_dims.issubset(used_dims):
             continue
-        if coord.ndim == 0 and is_grid_mapping_coord(
-            cname_str, coord, referenced_names=ds_refs
-        ):
+        if coord.ndim == 0 and is_grid_mapping_coord(cname_str, coord, referenced_names=ds_refs):
             continue
         ds_coords[cname_str] = coord.variable
 
@@ -685,7 +689,9 @@ def _copy_skipped_non_horiz_vars(
     keep_attrs: bool,
     referenced_names: set[str] | None = None,
 ) -> None:
-    ds_refs = _referenced_grid_mapping_names(source) if referenced_names is None else referenced_names
+    ds_refs = (
+        _referenced_grid_mapping_names(source) if referenced_names is None else referenced_names
+    )
     for name, da in source.data_vars.items():
         if name in target.data_vars:
             continue

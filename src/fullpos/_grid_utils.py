@@ -76,7 +76,11 @@ def _extract_cubed_sphere_da_dims(
     n = int(grid.n)
     npts = int(grid.size)
     for candidates in (("panel", "y", "x"), ("face", "y", "x"), ("nf", "Ydim", "Xdim")):
-        if all(d in da.dims for d in candidates) and tuple(da.sizes[d] for d in candidates) == (6, n, n):
+        if all(d in da.dims for d in candidates) and tuple(da.sizes[d] for d in candidates) == (
+            6,
+            n,
+            n,
+        ):
             return candidates, [str(d) for d in da.dims if d not in candidates]
     if da.ndim >= 3 and da.shape[-3:] == (6, n, n):
         hdims = (str(da.dims[-3]), str(da.dims[-2]), str(da.dims[-1]))
@@ -163,11 +167,7 @@ def is_grid_mapping_coord(
     if getattr(coord, "ndim", None) != 0:
         return False
     attrs = getattr(coord, "attrs", None)
-    if attrs and (
-        "grid_mapping_name" in attrs
-        or "crs_wkt" in attrs
-        or "spatial_ref" in attrs
-    ):
+    if attrs and ("grid_mapping_name" in attrs or "crs_wkt" in attrs or "spatial_ref" in attrs):
         return True
     return bool(referenced_names and str(name) in referenced_names)
 
@@ -177,8 +177,7 @@ def _strip_grid_mapping_coords(obj, referenced_names: set[str] | None = None):
     stale = [
         name
         for name, coord in obj.coords.items()
-        if coord.ndim == 0
-        and is_grid_mapping_coord(name, coord, referenced_names=referenced_names)
+        if coord.ndim == 0 and is_grid_mapping_coord(name, coord, referenced_names=referenced_names)
     ]
     if not stale:
         return obj
@@ -245,8 +244,7 @@ def _normalize_horizontal_axes(
         axes = tuple(range(ndim - horizontal_ndim, ndim))
     else:
         raise ValueError(
-            "2D horizontal input uses two horizontal dimensions; "
-            "pass axis=(row_axis, col_axis)"
+            "2D horizontal input uses two horizontal dimensions; pass axis=(row_axis, col_axis)"
         )
 
     axes = tuple(a + ndim if a < 0 else a for a in axes)
@@ -390,9 +388,7 @@ def _match_lazy_chunks(
         lead_n = arr.ndim - horizontal_ndim
         ref_lead_n = ref_lazy.ndim - horizontal_ndim
         if lead_n == ref_lead_n and arr.shape[:lead_n] == ref_lazy.shape[:lead_n]:
-            target_chunks = ref_lazy.chunks[:lead_n] + tuple(
-                (int(s),) for s in arr.shape[lead_n:]
-            )
+            target_chunks = ref_lazy.chunks[:lead_n] + tuple((int(s),) for s in arr.shape[lead_n:])
             return lazy_mod.from_array(arr, chunks=target_chunks)
     return lazy_mod.from_array(arr, chunks="auto")
 

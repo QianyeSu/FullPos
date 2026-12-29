@@ -12,8 +12,8 @@ from typing import Any, Literal
 
 from ._runtime_config import parse_memory_size_bytes
 
-_ACTIVE_RESOURCE_BUDGET: contextvars.ContextVar[ResourceBudget | None] = (
-    contextvars.ContextVar("fullpos_active_resource_budget", default=None)
+_ACTIVE_RESOURCE_BUDGET: contextvars.ContextVar[ResourceBudget | None] = contextvars.ContextVar(
+    "fullpos_active_resource_budget", default=None
 )
 
 _THREAD_ENV_NAMES: tuple[str, ...] = ("FULLPOS_NUM_THREADS", "SKYBORN_NUM_THREADS")
@@ -177,15 +177,15 @@ class PlannerPolicy:
             r = float(val)
             if not math.isfinite(r) or r <= 0.0 or r > 1.0:
                 raise ValueError(f"PlannerPolicy.{name} must lie in (0.0, 1.0], got {r}")
-        if isinstance(self.spike_multiplier, bool) or not isinstance(self.spike_multiplier, numbers.Real):
+        if isinstance(self.spike_multiplier, bool) or not isinstance(
+            self.spike_multiplier, numbers.Real
+        ):
             raise ValueError(
                 f"PlannerPolicy.spike_multiplier must be a real number, got {self.spike_multiplier!r}"
             )
         sm = float(self.spike_multiplier)
         if not math.isfinite(sm) or sm <= 0.0:
-            raise ValueError(
-                f"PlannerPolicy.spike_multiplier must be finite and > 0.0, got {sm}"
-            )
+            raise ValueError(f"PlannerPolicy.spike_multiplier must be finite and > 0.0, got {sm}")
         for name in (
             "low_ram_ceiling_bytes",
             "ultra_low_ram_ceiling_bytes",
@@ -274,7 +274,9 @@ def coerce_planner_policy(
                 if isinstance(raw_val, str):
                     resolved[key] = parse_memory_size_bytes(raw_val, name=f"PlannerPolicy.{key}")
                 elif isinstance(raw_val, bool) or not isinstance(raw_val, numbers.Integral):
-                    raise ValueError(f"PlannerPolicy.{key} must be an integer or size string, got {raw_val!r}")
+                    raise ValueError(
+                        f"PlannerPolicy.{key} must be an integer or size string, got {raw_val!r}"
+                    )
                 else:
                     resolved[key] = int(raw_val)
             elif key in _PLANNER_INT_FIELDS:
@@ -489,7 +491,9 @@ def _extract_from_plan_or_mapping(obj: Any) -> dict[str, Any]:
         if mval is not None:
             out[bkey_mem] = _parse_slab_bytes(mval, bkey_mem)
     if getter("slab_budget_fraction") is not None:
-        out["slab_budget_fraction"] = _parse_slab_ratio(getter("slab_budget_fraction"), "slab_budget_fraction")
+        out["slab_budget_fraction"] = _parse_slab_ratio(
+            getter("slab_budget_fraction"), "slab_budget_fraction"
+        )
     for bkey in ("clamp_low_ram", "prefer_physical_cores"):
         bval = getter(bkey)
         if bval is not None:
@@ -538,7 +542,13 @@ class resource_budget:
     ) -> None:
         parent = get_active_resource_budget()
         base: dict[str, Any] = _extract_from_plan_or_mapping(parent)
-        base.update({k: v for k, v in _extract_from_plan_or_mapping(plan_or_budget).items() if v is not None})
+        base.update(
+            {
+                k: v
+                for k, v in _extract_from_plan_or_mapping(plan_or_budget).items()
+                if v is not None
+            }
+        )
 
         raw_threads = (
             num_threads
@@ -551,7 +561,9 @@ class resource_budget:
         _validate_max_mem_spec(max_mem)
         explicit: dict[str, Any] = {
             "max_mem": max_mem,
-            "num_workers": _parse_positive_int(num_workers, "num_workers") if num_workers is not None else None,
+            "num_workers": _parse_positive_int(num_workers, "num_workers")
+            if num_workers is not None
+            else None,
             "threads_per_worker": eff_threads,
             "shared_mmap_bytes": (
                 _validate_non_negative_int(shared_mmap_bytes, "shared_mmap_bytes")
@@ -564,7 +576,9 @@ class resource_budget:
                 else None
             ),
             "clamp_low_ram": bool(clamp_low_ram) if clamp_low_ram is not None else None,
-            "prefer_physical_cores": bool(prefer_physical_cores) if prefer_physical_cores is not None else None,
+            "prefer_physical_cores": bool(prefer_physical_cores)
+            if prefer_physical_cores is not None
+            else None,
             "storage_chunk_levels": (
                 _parse_positive_int(storage_chunk_levels, "storage_chunk_levels")
                 if storage_chunk_levels is not None
@@ -857,7 +871,9 @@ class HardwareSnapshot:
                 ),
             )
         if not isinstance(self.source, str) or not self.source.strip():
-            raise ValueError(f"HardwareSnapshot.source must be a non-empty string, got {self.source!r}")
+            raise ValueError(
+                f"HardwareSnapshot.source must be a non-empty string, got {self.source!r}"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -874,7 +890,9 @@ class OperatorCostProfile:
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
-            raise ValueError(f"OperatorCostProfile.name must be a non-empty string, got {self.name!r}")
+            raise ValueError(
+                f"OperatorCostProfile.name must be a non-empty string, got {self.name!r}"
+            )
         object.__setattr__(
             self,
             "fixed_table_bytes",
@@ -899,16 +917,12 @@ class OperatorCostProfile:
         object.__setattr__(
             self,
             "optimal_min_batch",
-            _parse_positive_int(
-                self.optimal_min_batch, "OperatorCostProfile.optimal_min_batch"
-            ),
+            _parse_positive_int(self.optimal_min_batch, "OperatorCostProfile.optimal_min_batch"),
         )
         object.__setattr__(
             self,
             "optimal_max_batch",
-            _parse_positive_int(
-                self.optimal_max_batch, "OperatorCostProfile.optimal_max_batch"
-            ),
+            _parse_positive_int(self.optimal_max_batch, "OperatorCostProfile.optimal_max_batch"),
         )
         if self.optimal_max_batch < self.optimal_min_batch:
             raise ValueError(
@@ -956,9 +970,7 @@ class DataFootprint:
             object.__setattr__(
                 self,
                 "storage_chunk_units",
-                _parse_positive_int(
-                    self.storage_chunk_units, "DataFootprint.storage_chunk_units"
-                ),
+                _parse_positive_int(self.storage_chunk_units, "DataFootprint.storage_chunk_units"),
             )
         object.__setattr__(
             self,
@@ -1181,7 +1193,9 @@ def plan_dynamic_batch_size(
     if hardware is not None:
         hw_avail = hardware.per_worker_available_bytes
         if hw_avail is None and hardware.available_bytes is not None:
-            hw_headroom = max(1, int(hardware.available_bytes * float(eff_policy.node_headroom_ratio)))
+            hw_headroom = max(
+                1, int(hardware.available_bytes * float(eff_policy.node_headroom_ratio))
+            )
             hw_avail = max(1, hw_headroom // max(1, hardware.num_workers))
     elif operator is not None:
         hw_avail = probe_hardware_snapshot(eff_budget, policy=eff_policy).per_worker_available_bytes
@@ -1265,7 +1279,9 @@ def plan_dynamic_batch_size(
             operator.optimal_max_batch if operator is not None else eff_nlev,
         )
     else:
-        eff_max_levels = int(_resolve_slab_knob("slab_max_levels", explicit_policy, eff_budget, None))
+        eff_max_levels = int(
+            _resolve_slab_knob("slab_max_levels", explicit_policy, eff_budget, None)
+        )
     if eff_max_levels < eff_min_levels:
         raise ValueError(
             f"slab_max_levels ({eff_max_levels}) must be >= slab_min_levels ({eff_min_levels})"
@@ -1529,9 +1545,7 @@ def can_monolithic_auto_slab(
         if avail <= 0:
             return False
         raw_bytes = (
-            sum(int(arr.nbytes) for arr in arrays)
-            if arrays
-            else max(0, int(est_input_bytes or 0))
+            sum(int(arr.nbytes) for arr in arrays) if arrays else max(0, int(est_input_bytes or 0))
         )
         est_bytes = raw_bytes * max(1, int(work_mult)) + max(0, int(extra_bytes))
         if est_bytes > int(avail * 0.5):

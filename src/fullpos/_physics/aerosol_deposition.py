@@ -194,7 +194,10 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "no3_ca": {"units": "mol m-3", "long_name": "Calcium-associated coarse nitrate"},
     "no3_other": {"units": "mol m-3", "long_name": "Potassium/magnesium-associated nitrate"},
     "pm_dry_umol": {"units": "umol m-3", "long_name": "Dry particulate matter molar concentration"},
-    "pm_aq_umol": {"units": "umol m-3", "long_name": "Aqueous particulate matter molar concentration"},
+    "pm_aq_umol": {
+        "units": "umol m-3",
+        "long_name": "Aqueous particulate matter molar concentration",
+    },
     "pm_dry_ug": {"units": "ug m-3", "long_name": "Dry particulate matter mass concentration"},
     "pm_total_ug": {"units": "ug m-3", "long_name": "Total particulate matter mass concentration"},
     "wet_density": {"units": "g cm-3", "long_name": "Aerosol particle density"},
@@ -220,7 +223,10 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "paerwat": {"units": "kg m-3", "long_name": "Aerosol liquid water content"},
     "pad": {"units": "1", "long_name": "Lowest-level EQSAM4clim aerosol domain index"},
     "v_grav": {"units": "m s-1", "long_name": "Aerosol gravitational settling velocity"},
-    "surface_resistance": {"units": "s m-1", "long_name": "Aerosol dry-deposition surface resistance"},
+    "surface_resistance": {
+        "units": "s m-1",
+        "long_name": "Aerosol dry-deposition surface resistance",
+    },
     "deposition_velocity": {"units": "m s-1", "long_name": "Aerosol dry-deposition velocity"},
     "season": {"units": "1", "long_name": "Dry-deposition seasonal category index"},
     "veg_type": {"units": "1", "long_name": "Mapped dry-deposition land-use index"},
@@ -273,9 +279,7 @@ def coerce_drydep_constants(
     drydep_constants: DryDepositionConstantsLike,
 ) -> DryDepositionConstants | None:
     """Normalize ``drydep_constants`` to a validated bundle or ``None`` for defaults."""
-    return _coerce_domain_constants(
-        drydep_constants, "DryDepositionConstants", "drydep_constants"
-    )
+    return _coerce_domain_constants(drydep_constants, "DryDepositionConstants", "drydep_constants")
 
 
 def _validate_int_index_array(val: Any, name: str) -> None:
@@ -364,9 +368,7 @@ def diagnose_eqsam4clim(
     resolved_consts = coerce_constants(constants)
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
     native_fn = load_native_fn("physics_diagnose_eqsam4clim")
-    hist = _append_domain_history(
-        "fullpos diagnose_eqsam4clim()", "eqsam_constants", resolved_ec
-    )
+    hist = _append_domain_history("fullpos diagnose_eqsam4clim()", "eqsam_constants", resolved_ec)
     opt_items = (
         temperature,
         rh,
@@ -495,7 +497,9 @@ def diagnose_eqsam4clim_ifs(
     """Compute OpenIFS CY50R1 ``AER_EQSAM4CLIM_IFS`` column gas/aerosol partitioning."""
     eff_dt = float(dt)
     if isinstance(trop_offset, bool) or not isinstance(trop_offset, (int, np.integer)):
-        raise TypeError(f"trop_offset must be a non-negative int, got {type(trop_offset).__name__!r}")
+        raise TypeError(
+            f"trop_offset must be a non-negative int, got {type(trop_offset).__name__!r}"
+        )
     eff_offset = int(trop_offset)
     if eff_offset < 0:
         raise ValueError(f"trop_offset must be >= 0, got {eff_offset}")

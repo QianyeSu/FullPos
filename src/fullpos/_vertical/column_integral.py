@@ -64,9 +64,7 @@ from .constants import (
 if TYPE_CHECKING:
     import xarray as xr
 
-_PRESSURE_DIM_NAMES = frozenset(
-    {"pressure", "plev", "isobaricInPa", "isobaricInhPa"}
-)
+_PRESSURE_DIM_NAMES = frozenset({"pressure", "plev", "isobaricInPa", "isobaricInhPa"})
 _STALE_VERTICAL_ATTRS = frozenset(
     {
         "GRIB_pv",
@@ -194,35 +192,25 @@ def _resolve_coord_kwargs(
 ) -> tuple[dict[str, Any], Any, Any]:
     other_shape = outer_shape + inner_shape
     ncol = _prod(other_shape)
-    mode_count = sum(
-        x is not None for x in (pressure, half_pressures, hybrid_coefficients)
-    )
+    mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
     if mode_count != 1:
-        raise ValueError(
-            "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
-        )
+        raise ValueError("specify exactly one of pressure, half_pressures, or hybrid_coefficients")
 
     pt_arg = _prepare_surface_field(p_top, other_shape, ncol, "p_top")
     pb_arg = _prepare_surface_field(p_bottom, other_shape, ncol, "p_bottom")
 
     if hybrid_coefficients is not None:
         if surface_pressure is None:
-            raise ValueError(
-                "surface_pressure is required when hybrid_coefficients is provided"
-            )
+            raise ValueError("surface_pressure is required when hybrid_coefficients is provided")
         ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
         if ak.size != nlev + 1:
             raise ValueError(
                 f"hybrid coefficients length {ak.size} must equal nlev + 1 ({nlev + 1})"
             )
-        ps_arg = _prepare_surface_field(
-            surface_pressure, other_shape, ncol, "surface_pressure"
-        )
+        ps_arg = _prepare_surface_field(surface_pressure, other_shape, ncol, "surface_pressure")
         return {"ak": ak, "bk": bk, "ps": ps_arg}, pt_arg, pb_arg
 
-    ps_arg = _prepare_surface_field(
-        surface_pressure, other_shape, ncol, "surface_pressure"
-    )
+    ps_arg = _prepare_surface_field(surface_pressure, other_shape, ncol, "surface_pressure")
     if half_pressures is not None:
         p_in = _prepare_pressure(
             half_pressures,
@@ -293,9 +281,7 @@ def _normalize_da_surface_field(
         # Allow time-invariant 2D surface fields (e.g. orography `z`) when dims match spatial dims,
         # except surface_pressure which normally varies with time if time is present.
         if name == "surface_pressure":
-            raise ValueError(
-                "surface_pressure must include a time dimension when values has time"
-            )
+            raise ValueError("surface_pressure must include a time dimension when values has time")
     if "time" in reference.dims and "time" in val.dims:
         same_time = (
             "time" in val.coords
@@ -332,14 +318,10 @@ def _normalize_da_surface_field(
                     raise ValueError(
                         f"{name} dimension {d!r} has size {val.sizes[d]}, expected {reference.sizes[d]}"
                     )
-            expand_dims = {
-                d: reference.sizes[d] for d in target_dims if d not in val.dims
-            }
+            expand_dims = {d: reference.sizes[d] for d in target_dims if d not in val.dims}
             val = val.expand_dims(expand_dims)
         else:
-            raise ValueError(
-                f"{name} dims {val.dims} must match non-vertical dims {target_dims}"
-            )
+            raise ValueError(f"{name} dims {val.dims} must match non-vertical dims {target_dims}")
 
     for d in target_dims:
         if val.sizes[d] != reference.sizes[d]:
@@ -381,9 +363,7 @@ def _align_da_pressure(
                 f"{name} non-vertical shape {p_other} must match values non-vertical shape {ref_other}"
             )
         if arr.shape[v_axis] != expected_n:
-            raise ValueError(
-                f"{name} vertical size {arr.shape[v_axis]} must equal {expected_n}"
-            )
+            raise ValueError(f"{name} vertical size {arr.shape[v_axis]} must equal {expected_n}")
         p_vdim = f"__fullpos_{name}_vdim__"
         p_dims = tuple(p_vdim if d == vertical_dim else d for d in reference.dims)
         return False, xr_mod.DataArray(arr, dims=p_dims), p_vdim
@@ -559,13 +539,9 @@ def _resolve_da_coord_mode(
     xr_mod,
 ):
     nlev = reference.sizes[vertical_dim]
-    has_explicit_mode = sum(
-        x is not None for x in (pressure, half_pressures, hybrid_coefficients)
-    )
+    has_explicit_mode = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
     if has_explicit_mode > 1:
-        raise ValueError(
-            "specify at most one of pressure, half_pressures, or hybrid_coefficients"
-        )
+        raise ValueError("specify at most one of pressure, half_pressures, or hybrid_coefficients")
 
     has_cf_hybrid = (
         ds_context is not None
@@ -575,12 +551,13 @@ def _resolve_da_coord_mode(
     use_hybrid = hybrid_coefficients is not None
     auto_pressure_1d = None
     if has_explicit_mode == 0:
-        if ("GRIB_pv" in reference.attrs and (vertical_dim in _HYBRID_DIM_NAMES or surface_pressure is not None)) or has_cf_hybrid:
+        if (
+            "GRIB_pv" in reference.attrs
+            and (vertical_dim in _HYBRID_DIM_NAMES or surface_pressure is not None)
+        ) or has_cf_hybrid:
             use_hybrid = True
         elif vertical_dim in _PRESSURE_DIM_NAMES and vertical_dim in reference.coords:
-            auto_pressure_1d = _pressure_coord_in_pa(
-                reference.coords[vertical_dim], vertical_dim
-            )
+            auto_pressure_1d = _pressure_coord_in_pa(reference.coords[vertical_dim], vertical_dim)
         elif "pressure" in reference.coords and vertical_dim in reference.coords["pressure"].dims:
             pressure = reference.coords["pressure"]
         elif "GRIB_pv" in reference.attrs:
@@ -759,7 +736,9 @@ def _build_vertical_cost_profile(
     return OperatorCostProfile(
         name=name,
         fixed_table_bytes=max(0, int(fixed_table_bytes)),
-        scratch_bytes_per_unit=max(0, int(ncol) * max(1, int(n_fields)) * max(1, int(scratch_per_col_level))),
+        scratch_bytes_per_unit=max(
+            0, int(ncol) * max(1, int(n_fields)) * max(1, int(scratch_per_col_level))
+        ),
         output_state_bytes=max(0, int(ncol) * max(0, int(state_bytes_per_col))),
         optimal_min_batch=max(1, int(optimal_min_batch)),
         optimal_max_batch=max(1, int(optimal_max_batch)),
@@ -785,7 +764,9 @@ def _resolve_col_batch_size(
     budget = get_active_resource_budget()
     op = OperatorCostProfile(
         name=name,
-        scratch_bytes_per_unit=max(1, int(nlev)) * max(1, int(scratch_per_col_level)) * max(1, int(n_fields)),
+        scratch_bytes_per_unit=max(1, int(nlev))
+        * max(1, int(scratch_per_col_level))
+        * max(1, int(n_fields)),
         output_state_bytes=max(0, int(state_bytes_per_col)),
         optimal_min_batch=1,
         optimal_max_batch=eff_ncol,
@@ -985,7 +966,9 @@ def _auto_lead_chunks_for_budget(
                     remaining_inner *= sz
                 else:
                     step = max(1, target_cols // remaining_inner)
-                    merged[str(d_str)] = min(merged[str(d_str)], step) if str(d_str) in merged else step
+                    merged[str(d_str)] = (
+                        min(merged[str(d_str)], step) if str(d_str) in merged else step
+                    )
                     remaining_inner *= step
     return merged or None
 
@@ -1050,9 +1033,7 @@ def _resolve_vertical_streaming_plan(
     if isinstance(chunks, Mapping):
         unknown = {str(k) for k in chunks} - {str(d) for d in da.dims}
         if unknown:
-            raise ValueError(
-                f"chunks contains dimensions not present in {name}: {sorted(unknown)}"
-            )
+            raise ValueError(f"chunks contains dimensions not present in {name}: {sorted(unknown)}")
     v_chunk_explicit, lead_chunks = parse_chunks_arg(chunks, vdim)
 
     storage_chunk_levels: int | None = None
@@ -1205,7 +1186,9 @@ def _resolve_column_stream_dir(
     return ("top_down" if is_rev else "bottom_up", is_rev)
 
 
-def _slice_da_p_chunk(p_blk_base: Any, p_vdim: str | None, coord_mode: str, k_start: int, k_stop: int) -> Any:
+def _slice_da_p_chunk(
+    p_blk_base: Any, p_vdim: str | None, coord_mode: str, k_start: int, k_stop: int
+) -> Any:
     if p_blk_base is None:
         return None
     assert p_vdim is not None
@@ -1528,7 +1511,9 @@ def column_integral(
                     constants=tc,
                 )
 
-            all_out_dims = list(dict.fromkeys(str(d) for name in selected for d in values[name].dims if d != vdim))
+            all_out_dims = list(
+                dict.fromkeys(str(d) for name in selected for d in values[name].dims if d != vdim)
+            )
             shared_coords = _build_shared_ds_coords(values, vdim, tuple(all_out_dims), xr_mod)
             data_vars: dict[str, Any] = {}
             for name in selected:
@@ -1653,9 +1638,7 @@ def _build_stream_acc(
     """Construct a ``StreamingColumnIntegralAccumulator`` from NumPy coordinate inputs."""
     mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
     if mode_count != 1:
-        raise ValueError(
-            "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
-        )
+        raise ValueError("specify exactly one of pressure, half_pressures, or hybrid_coefficients")
     pt_arg = _prepare_surface_field(p_top, other_shape, ncol, "p_top")
     pb_arg = _prepare_surface_field(p_bottom, other_shape, ncol, "p_bottom")
     ps_arg = _prepare_surface_field(surface_pressure, other_shape, ncol, "surface_pressure")
@@ -1665,9 +1648,7 @@ def _build_stream_acc(
     is_half = False
     if hybrid_coefficients is not None:
         if ps_arg is None:
-            raise ValueError(
-                "surface_pressure is required when hybrid_coefficients is provided"
-            )
+            raise ValueError("surface_pressure is required when hybrid_coefficients is provided")
         ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
         if ak.size != nlev + 1:
             raise ValueError(
@@ -2010,7 +1991,9 @@ def _stream_column_energy(
             ke,
             _view_nd_strided_3d(t_arr[v_sl], norm_axis, work_dtype)[0],
             q=None if q_arr is None else _view_nd_strided_3d(q_arr[v_sl], norm_axis, work_dtype)[0],
-            phi=None if phi_arr is None else _view_nd_strided_3d(phi_arr[v_sl], norm_axis, work_dtype)[0],
+            phi=None
+            if phi_arr is None
+            else _view_nd_strided_3d(phi_arr[v_sl], norm_axis, work_dtype)[0],
             u=None if u_arr is None else _view_nd_strided_3d(u_arr[v_sl], norm_axis, work_dtype)[0],
             v=None if v_arr is None else _view_nd_strided_3d(v_arr[v_sl], norm_axis, work_dtype)[0],
             p_chunk=p_chunk,
@@ -2019,8 +2002,16 @@ def _stream_column_energy(
     rd_c = _reshape_collapsed(np.asarray(res["dse"], dtype=work_dtype), outer_shape, inner_shape)
     rm_raw = res.get("mse")
     rk_raw = res.get("ke")
-    rm_c = None if rm_raw is None else _reshape_collapsed(np.asarray(rm_raw, dtype=work_dtype), outer_shape, inner_shape)
-    rk_c = None if rk_raw is None else _reshape_collapsed(np.asarray(rk_raw, dtype=work_dtype), outer_shape, inner_shape)
+    rm_c = (
+        None
+        if rm_raw is None
+        else _reshape_collapsed(np.asarray(rm_raw, dtype=work_dtype), outer_shape, inner_shape)
+    )
+    rk_c = (
+        None
+        if rk_raw is None
+        else _reshape_collapsed(np.asarray(rk_raw, dtype=work_dtype), outer_shape, inner_shape)
+    )
     return rd_c, rm_c, rk_c
 
 
@@ -2276,7 +2267,9 @@ def diagnose_ivt(
                     explicit_chunks=lead_chunks,
                     raw_chunks=chunks,
                 )
-            selections = list(_leading_chunk_selections(q_da, vertical_dim=vdim, chunks=lead_chunks))
+            selections = list(
+                _leading_chunk_selections(q_da, vertical_dim=vdim, chunks=lead_chunks)
+            )
             single_chunk = len(selections) == 1
             iu_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
             iv_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
@@ -2629,11 +2622,17 @@ def diagnose_column_energy(
                     explicit_chunks=lead_chunks,
                     raw_chunks=chunks,
                 )
-            selections = list(_leading_chunk_selections(t_da, vertical_dim=vdim, chunks=lead_chunks))
+            selections = list(
+                _leading_chunk_selections(t_da, vertical_dim=vdim, chunks=lead_chunks)
+            )
             single_chunk = len(selections) == 1
             dse_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
-            mse_out = None if (single_chunk or q_da is None) else np.empty(out_shape, dtype=out_dtype)
-            ke_out = None if (single_chunk or u_da is None) else np.empty(out_shape, dtype=out_dtype)
+            mse_out = (
+                None if (single_chunk or q_da is None) else np.empty(out_shape, dtype=out_dtype)
+            )
+            ke_out = (
+                None if (single_chunk or u_da is None) else np.empty(out_shape, dtype=out_dtype)
+            )
 
             fn = _native_col_fn("diagnose_column_energy")
             for selection in selections:
@@ -2690,12 +2689,30 @@ def diagnose_column_energy(
                     ):
                         sl_v = {vdim: slice(k_start, k_stop)}
                         t_s = _view_da_strided_3d(tb.isel(sl_v), vdim, out_dtype)[0]
-                        q_s = None if qb is None else _view_da_strided_3d(qb.isel(sl_v), vdim, out_dtype)[0]
-                        phi_s = None if pb is None else _view_da_strided_3d(pb.isel(sl_v), vdim, out_dtype)[0]
-                        u_s = None if ub is None else _view_da_strided_3d(ub.isel(sl_v), vdim, out_dtype)[0]
-                        v_s = None if vb is None else _view_da_strided_3d(vb.isel(sl_v), vdim, out_dtype)[0]
+                        q_s = (
+                            None
+                            if qb is None
+                            else _view_da_strided_3d(qb.isel(sl_v), vdim, out_dtype)[0]
+                        )
+                        phi_s = (
+                            None
+                            if pb is None
+                            else _view_da_strided_3d(pb.isel(sl_v), vdim, out_dtype)[0]
+                        )
+                        u_s = (
+                            None
+                            if ub is None
+                            else _view_da_strided_3d(ub.isel(sl_v), vdim, out_dtype)[0]
+                        )
+                        v_s = (
+                            None
+                            if vb is None
+                            else _view_da_strided_3d(vb.isel(sl_v), vdim, out_dtype)[0]
+                        )
                         p_chunk = _slice_da_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
-                        acc.update_energy(k_start, k_stop, t_s, q=q_s, phi=phi_s, u=u_s, v=v_s, p_chunk=p_chunk)
+                        acc.update_energy(
+                            k_start, k_stop, t_s, q=q_s, phi=phi_s, u=u_s, v=v_s, p_chunk=p_chunk
+                        )
                     res = acc.finalize(consume=True, as_xarray=False)
                     rd = np.asarray(res["dse"], dtype=out_dtype)
                     rm = None if res.get("mse") is None else np.asarray(res["mse"], dtype=out_dtype)
@@ -2795,7 +2812,9 @@ def diagnose_column_energy(
         ("v", v_arr),
     ):
         if other is not None and other.shape != t_arr.shape:
-            raise ValueError(f"{name} shape {other.shape} must match temperature shape {t_arr.shape}")
+            raise ValueError(
+                f"{name} shape {other.shape} must match temperature shape {t_arr.shape}"
+            )
     norm_axis = _validate_nd_axis(t_arr, axis)
     work_dtype = _resolve_work_dtype(t_arr, q_arr, phi_arr, u_arr, v_arr)
     n_3d = 1 + int(q_arr is not None) + int(phi_arr is not None) + 2 * int(u_arr is not None)

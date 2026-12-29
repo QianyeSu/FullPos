@@ -206,7 +206,9 @@ def _resolve_effective_chunk_size(
     profile = OperatorCostProfile(
         name=name,
         fixed_table_bytes=max(4096, npoints * 16 + nspec2 * 8),
-        scratch_bytes_per_unit=max(1024, (npoints + nspec2) * work_dtype.itemsize * n_active_fields),
+        scratch_bytes_per_unit=max(
+            1024, (npoints + nspec2) * work_dtype.itemsize * n_active_fields
+        ),
         output_state_bytes=0,
         optimal_min_batch=8,
         optimal_max_batch=64,
@@ -303,11 +305,7 @@ def _run_horiz_batch_op(
         )
         orig_hdims = tuple(d for d in primary.dims if d in hdims)
         orig_horiz_shape = tuple(int(primary.sizes[d]) for d in orig_hdims)
-        spatial_perm = (
-            None
-            if orig_hdims == hdims
-            else tuple(orig_hdims.index(d) for d in hdims)
-        )
+        spatial_perm = None if orig_hdims == hdims else tuple(orig_hdims.index(d) for d in hdims)
         primary_view: Any = primary if perm is None else primary.transpose(*target_dims)
         aligned_items: list[tuple[str, Any]] = [
             ("primary", primary_view),
@@ -405,7 +403,11 @@ def _run_horiz_batch_op(
         flat_in: dict[str, np.ndarray] = {}
         for k, arr in chunk_map.items():
             dt = work_dtype
-            c_arr = arr if (arr.dtype == dt and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=dt)
+            c_arr = (
+                arr
+                if (arr.dtype == dt and arr.flags.c_contiguous)
+                else np.ascontiguousarray(arr, dtype=dt)
+            )
             if k in allow_spatial_only_names and c_arr.shape == horiz_shape:
                 flat_in[k] = c_arr.reshape(npoints)
             else:
@@ -511,20 +513,31 @@ def _run_horiz_batch_op(
         ) -> np.ndarray:
             if arr_c.ndim != len(target_chunks_full):
                 return np.asarray(arr_c)
-            if locs and len(locs) == arr_c.ndim and not any(
-                (isinstance(lo, float) and math.isnan(lo)) or (isinstance(hi, float) and math.isnan(hi))
-                for lo, hi in locs
+            if (
+                locs
+                and len(locs) == arr_c.ndim
+                and not any(
+                    (isinstance(lo, float) and math.isnan(lo))
+                    or (isinstance(hi, float) and math.isnan(hi))
+                    for lo, hi in locs
+                )
             ):
                 return np.asarray(arr_c[tuple(slice(int(lo), int(hi)) for lo, hi in locs)])
             if chunk_loc is not None and len(chunk_loc) == arr_c.ndim:
                 slices: list[slice] = []
                 for ax in range(arr_c.ndim):
-                    d_len, b_len, n_chk = int(arr_c.shape[ax]), int(blk_shape[ax]), len(sp_chunks[ax])
+                    d_len, b_len, n_chk = (
+                        int(arr_c.shape[ax]),
+                        int(blk_shape[ax]),
+                        len(sp_chunks[ax]),
+                    )
                     if n_chk == 1 or d_len == b_len:
                         slices.append(slice(None))
                     elif d_len % n_chk == 0 and (d_len // n_chk) == b_len:
                         step = d_len // n_chk
-                        slices.append(slice(int(chunk_loc[ax]) * step, (int(chunk_loc[ax]) + 1) * step))
+                        slices.append(
+                            slice(int(chunk_loc[ax]) * step, (int(chunk_loc[ax]) + 1) * step)
+                        )
                     else:
                         raise ValueError(
                             f"cannot align eager array length {d_len} across {n_chk} unknown chunks on axis {ax}"
@@ -550,7 +563,8 @@ def _run_horiz_batch_op(
                 s_work = s_work.reshape(leading_shape)
             lead_locs = locs[:n_lead] if locs and len(locs) >= n_lead else None
             if lead_locs and not any(
-                (isinstance(lo, float) and math.isnan(lo)) or (isinstance(hi, float) and math.isnan(hi))
+                (isinstance(lo, float) and math.isnan(lo))
+                or (isinstance(hi, float) and math.isnan(hi))
                 for lo, hi in lead_locs
             ):
                 if s_work.ndim == n_lead:
@@ -559,17 +573,25 @@ def _run_horiz_batch_op(
                         dtype=np.float64,
                     ).reshape(-1)
                 if s_work.ndim == 1 and n_lead == 1:
-                    return np.asarray(s_work[int(lead_locs[0][0]) : int(lead_locs[0][1])], dtype=np.float64)
+                    return np.asarray(
+                        s_work[int(lead_locs[0][0]) : int(lead_locs[0][1])], dtype=np.float64
+                    )
             if chunk_loc is not None and len(chunk_loc) >= n_lead:
                 if s_work.ndim == n_lead:
                     slices: list[slice] = []
                     for ax in range(n_lead):
-                        d_len, b_len, n_chk = int(s_work.shape[ax]), int(blk_lead[ax]), len(lead_chunks[ax])
+                        d_len, b_len, n_chk = (
+                            int(s_work.shape[ax]),
+                            int(blk_lead[ax]),
+                            len(lead_chunks[ax]),
+                        )
                         if n_chk == 1 or d_len == b_len:
                             slices.append(slice(None))
                         elif d_len % n_chk == 0 and (d_len // n_chk) == b_len:
                             step = d_len // n_chk
-                            slices.append(slice(int(chunk_loc[ax]) * step, (int(chunk_loc[ax]) + 1) * step))
+                            slices.append(
+                                slice(int(chunk_loc[ax]) * step, (int(chunk_loc[ax]) + 1) * step)
+                            )
                         else:
                             raise ValueError(
                                 f"cannot align scalar array length {d_len} across {n_chk} unknown chunks on axis {ax}"
@@ -578,11 +600,16 @@ def _run_horiz_batch_op(
                 if s_work.ndim == 1 and n_lead == 1:
                     step = int(blk_lead[0])
                     c0 = int(chunk_loc[0])
-                    if s_work.shape[0] % len(lead_chunks[0]) == 0 and (s_work.shape[0] // len(lead_chunks[0])) == step:
+                    if (
+                        s_work.shape[0] % len(lead_chunks[0]) == 0
+                        and (s_work.shape[0] // len(lead_chunks[0])) == step
+                    ):
                         return np.asarray(s_work[c0 * step : (c0 + 1) * step], dtype=np.float64)
             return s_work.reshape(-1)
 
-        def _pack_horiz(*blocks: np.ndarray, block_info: dict[Any, Any] | None = None) -> np.ndarray:
+        def _pack_horiz(
+            *blocks: np.ndarray, block_info: dict[Any, Any] | None = None
+        ) -> np.ndarray:
             bi = block_info or {}
             info0 = bi.get(0) or {}
             locs = info0.get("array-location")
@@ -635,16 +662,20 @@ def _run_horiz_batch_op(
             )
     else:
         eager_map = {
-            name: _extract_eager_array(val)
-            for name, val in aligned_items
-            if val is not None
+            name: _extract_eager_array(val) for name, val in aligned_items if val is not None
         }
         p_eager = eager_map["primary"]
         lead = p_eager.shape[:-horiz_ndim]
         nfld = int(math.prod(lead)) if lead else 1
         work_mult = 6 if isinstance(resolved_grid, RegularLatLonGrid) else 3
-        if nfld <= 1 or chunk_size is None or (
-            isinstance(chunk_size, int) and not isinstance(chunk_size, bool) and chunk_size >= nfld
+        if (
+            nfld <= 1
+            or chunk_size is None
+            or (
+                isinstance(chunk_size, int)
+                and not isinstance(chunk_size, bool)
+                and chunk_size >= nfld
+            )
         ):
             _validate_chunk_size_arg(chunk_size, max(1, nfld))
             eff_chunk: int | None = None
@@ -662,7 +693,9 @@ def _run_horiz_batch_op(
                 work_dtype,
                 npoints,
                 _default_fit_ntrunc(
-                    resolved_grid if isinstance(resolved_grid, GaussianGrid) else _get_bridge(resolved_grid)[2],
+                    resolved_grid
+                    if isinstance(resolved_grid, GaussianGrid)
+                    else _get_bridge(resolved_grid)[2],
                     None,
                 ),
                 chunk_size,
@@ -689,12 +722,15 @@ def _run_horiz_batch_op(
             accum: dict[str, np.ndarray] = {}
             for start, stop in _chunk_slices(nfld, eff_chunk):
                 sub = {
-                    k: (arr if (k in allow_spatial_only_names and arr.shape == horiz_shape) else arr[start:stop])
+                    k: (
+                        arr
+                        if (k in allow_spatial_only_names and arr.shape == horiz_shape)
+                        else arr[start:stop]
+                    )
                     for k, arr in flat_eager.items()
                 }
                 sub_s = {
-                    sk: (sv if sv.size == 1 else sv[start:stop])
-                    for sk, sv in flat_scalars.items()
+                    sk: (sv if sv.size == 1 else sv[start:stop]) for sk, sv in flat_scalars.items()
                 }
                 part = _run_eager_chunk(sub, sub_s)
                 for k, v in part.items():
@@ -785,7 +821,9 @@ def _eval_poisson_kernel(
         )
         rhs_gg = np.asarray(fwd.regrid_values(rhs_2d, axis=-1), dtype=work_dtype)
         rhs_arg = rhs_gg.reshape(-1, gg.size) if rhs.ndim == 2 else rhs_gg.reshape(gg.size)
-        raw = native_fn(rhs_arg, _native_pl(gg), trunc, include_chi=include_chi, constants=resolved_mc)
+        raw = native_fn(
+            rhs_arg, _native_pl(gg), trunc, include_chi=include_chi, constants=resolved_mc
+        )
         gu_gg = np.asarray(raw["grad_chi_u"]).reshape(*rhs_gg.shape)
         gv_gg = np.asarray(raw["grad_chi_v"]).reshape(*rhs_gg.shape)
         gu_ll, gv_ll = bwd.apply_vector(gu_gg, gv_gg, axis=-1)
@@ -815,7 +853,9 @@ def solve_spherical_poisson(
 ) -> dict[str, Any]:
     """Solve ``nabla^2 chi = rhs'`` globally on a Gaussian or global RegularLatLon grid."""
     resolved_mc = coerce_mass_correction_constants(constants)
-    horiz_outs = ("grad_chi_u", "grad_chi_v", "chi") if include_chi else ("grad_chi_u", "grad_chi_v")
+    horiz_outs = (
+        ("grad_chi_u", "grad_chi_v", "chi") if include_chi else ("grad_chi_u", "grad_chi_v")
+    )
     return _run_horiz_batch_op(
         rhs,
         (),

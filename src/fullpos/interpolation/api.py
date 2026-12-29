@@ -163,7 +163,11 @@ def _extract_conservative_kwargs(
         resolved_order = 2
     else:
         resolved_order = 1 if order is None else int(order)
-        if normalized in {"gridbox_statistics", "gridbox_stats"} and stat is None and quantile is None:
+        if (
+            normalized in {"gridbox_statistics", "gridbox_stats"}
+            and stat is None
+            and quantile is None
+        ):
             stat = "mean"
     return {
         "order": resolved_order,
@@ -472,11 +476,7 @@ def _regrid_dataset_with_cache(
         try:
             resolved_src = resolve_source_grid(da, eff_src)
         except ValueError as exc:
-            if (
-                variables is None
-                and skip_non_horizontal
-                and not _is_invalid_grid_metadata(da)
-            ):
+            if variables is None and skip_non_horizontal and not _is_invalid_grid_metadata(da):
                 continue
             raise ValueError(f"cannot infer source grid for variable {name!r}") from exc
 
@@ -758,9 +758,7 @@ def _dispatch_healpix_route(
                 t_hdims, _ = _target_horiz_coords(tgt_parsed)
                 xr = import_xarray()
                 t_mask_da = xr.DataArray(t_mask, dims=t_hdims)
-                selected_set = (
-                    None if variables is None else {str(v) for v in variables}
-                )
+                selected_set = None if variables is None else {str(v) for v in variables}
                 ds_source_grid = (
                     _infer_dataset_source_grid_fallback(obj_or_values)
                     if (
@@ -801,12 +799,12 @@ def _dispatch_healpix_route(
                     ):
                         out[_name] = da.where(t_mask_da)
             else:
-                in_ndim = eff_input.ndim if hasattr(eff_input, "ndim") else np.asarray(eff_input).ndim
+                in_ndim = (
+                    eff_input.ndim if hasattr(eff_input, "ndim") else np.asarray(eff_input).ndim
+                )
                 src_axis = _normalize_horizontal_axes(in_ndim, 1, axis)[0]
                 b_shape = (
-                    (1,) * src_axis
-                    + t_shape
-                    + (1,) * (int(out.ndim) - src_axis - len(t_shape))
+                    (1,) * src_axis + t_shape + (1,) * (int(out.ndim) - src_axis - len(t_shape))
                 )
                 t_mask_b = t_mask.reshape(b_shape)
                 if _is_dask_array(out):
@@ -993,32 +991,28 @@ def _regrid_impl(
             num_threads=num_threads,
             **horiz_pass_kwargs,
         )
-    if (
-        normalized_top
-        in {
-            "bilinear",
-            "fpint4",
-            "fpint4x",
-            "4",
-            "quadratic12",
-            "fpint12",
-            "12",
-            "quadratic",
-            "fpint12_monotonic",
-            "quadratic12_monotonic",
-            "average",
-            "avg",
-            "fpavg",
-            "cubic_qm",
-            "bicubic_qm",
-            "laqmlimiter",
-            "weno",
-            "laitri_weno",
-        }
-        or (
-            is_xarray(obj)
-            and normalized_top in {"nearest", "nearest_neighbour", "nearest_neighbor", "fpnear", "nn"}
-        )
+    if normalized_top in {
+        "bilinear",
+        "fpint4",
+        "fpint4x",
+        "4",
+        "quadratic12",
+        "fpint12",
+        "12",
+        "quadratic",
+        "fpint12_monotonic",
+        "quadratic12_monotonic",
+        "average",
+        "avg",
+        "fpavg",
+        "cubic_qm",
+        "bicubic_qm",
+        "laqmlimiter",
+        "weno",
+        "laitri_weno",
+    } or (
+        is_xarray(obj)
+        and normalized_top in {"nearest", "nearest_neighbour", "nearest_neighbor", "fpnear", "nn"}
     ):
         policy = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,
@@ -1066,9 +1060,7 @@ def _regrid_impl(
                 chunk_size=chunk_size,
                 num_threads=num_threads,
             )
-        return regridder.regrid_data_array(
-            obj, keep_attrs=keep_attrs, num_threads=num_threads
-        )
+        return regridder.regrid_data_array(obj, keep_attrs=keep_attrs, num_threads=num_threads)
 
     if is_dataset(obj):
         return _regrid_dataset_with_cache(
@@ -1259,9 +1251,7 @@ def _regrid_values_impl(
             if not isinstance(src_parsed, (GaussianGrid, RegularLatLonGrid)) or not isinstance(
                 tgt_parsed, (GaussianGrid, RegularLatLonGrid)
             ):
-                raise ValueError(
-                    "masked_regrid_values requires Gaussian or RegularLatLon grids"
-                )
+                raise ValueError("masked_regrid_values requires Gaussian or RegularLatLon grids")
             with scoped_threads(num_threads):
                 return masked_regrid_values(
                     values,
@@ -1460,9 +1450,7 @@ def spectral_regrid_values(
 ):
     """Regrid NumPy-like values between Gaussian grids with native ECTRANS."""
     if _is_non_gaussian_spectral_grid(source_grid, target_grid):
-        raise ValueError(
-            "spectral_regrid_values only supports Gaussian O*/F*/N* grids"
-        )
+        raise ValueError("spectral_regrid_values only supports Gaussian O*/F*/N* grids")
     return regrid_values(
         values,
         source_grid=source_grid,
@@ -1603,8 +1591,7 @@ def _regrid_regular_latlon(
     )
     if not is_xarray(obj):
         raise TypeError(
-            "regular latitude/longitude regridding requires xarray DataArray "
-            "or Dataset input"
+            "regular latitude/longitude regridding requires xarray DataArray or Dataset input"
         )
 
     latitudes = target["latitude"]
@@ -1666,7 +1653,9 @@ def _regrid_regular_latlon(
         target_lons=target_lons,
         method=horizontal_method,
         polar_mode=polar_mode,
-        missing_value=missing_value if not is_masked else (missing_value if missing_value is not None else float("nan")),
+        missing_value=missing_value
+        if not is_masked
+        else (missing_value if missing_value is not None else float("nan")),
         missing_policy=policy,
         variables=variables,
         chunk_size=chunk_size,
@@ -1714,9 +1703,7 @@ def _maybe_promote_regular_ll_source(
     kw = method_kwargs or {}
     raw_norm = str(method).strip().lower().replace("-", "_")
     canon_method, implied_mono = _normalize_method(method)
-    is_shape_preserving = implied_mono or bool(
-        kw.get("shape_preserving") or kw.get("monotonic")
-    )
+    is_shape_preserving = implied_mono or bool(kw.get("shape_preserving") or kw.get("monotonic"))
     policy = resolve_optional_nonlinear_policy(
         nonlinear=nonlinear,
         missing_policy=missing_policy,
@@ -1871,9 +1858,7 @@ def _finalize_regular_latlon_output(
     if is_dataset(out):
         out = _assign_regular_latlon_dims(out, latitudes=latitudes, longitudes=longitudes)
         if keep_attrs:
-            ll_attrs = _regular_ll_attrs(
-                latitudes=latitudes, longitudes=longitudes, grid=grid
-            )
+            ll_attrs = _regular_ll_attrs(latitudes=latitudes, longitudes=longitudes, grid=grid)
             attrs = clear_grid_grib_attrs(out.attrs)
             attrs.update(ll_attrs)
             attrs = append_history(
@@ -1898,9 +1883,7 @@ def _finalize_regular_latlon_output(
     out = _assign_regular_latlon_dims(out, latitudes=latitudes, longitudes=longitudes)
     if keep_attrs:
         attrs = clear_grid_grib_attrs(out.attrs)
-        attrs.update(
-            _regular_ll_attrs(latitudes=latitudes, longitudes=longitudes, grid=grid)
-        )
+        attrs.update(_regular_ll_attrs(latitudes=latitudes, longitudes=longitudes, grid=grid))
         attrs = append_history(
             attrs,
             _regular_ll_history(source_grid=source_grid, target_name=target_name, method=method),

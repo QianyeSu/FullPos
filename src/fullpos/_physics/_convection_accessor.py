@@ -818,12 +818,14 @@ class _ConvectionDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``CUANCAPE2`` CAPE/CIN from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure", "pres"), "p"),
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure", "pres"), "p"),
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+            )
+        )
         return self._call_physics(
             "diagnose_cape_cin",
             *req,
@@ -866,14 +868,16 @@ class _ConvectionDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``CUININ`` environment initialization from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t_en, ("t_en", "t", "temperature"), "t_en"),
-            (q_en, ("q_en", "q", "specific_humidity"), "q_en"),
-            (q_sen, ("q_sen", "qs"), "q_sen"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (geom_h, ("geom_h", "geoh"), "geom_h"),
-            (p_h, ("p_h", "p_half", "paph"), "p_h"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t_en, ("t_en", "t", "temperature"), "t_en"),
+                (q_en, ("q_en", "q", "specific_humidity"), "q_en"),
+                (q_sen, ("q_sen", "qs"), "q_sen"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (geom_h, ("geom_h", "geoh"), "geom_h"),
+                (p_h, ("p_h", "p_half", "paph"), "p_h"),
+            )
+        )
         return self._call_physics(
             "diagnose_convective_env_init",
             *req,
@@ -926,20 +930,22 @@ class _ConvectionDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``CUBASEN`` convective base from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t_enh, ("t_enh",), "t_enh"),
-            (q_enh, ("q_enh",), "q_enh"),
-            (geom_h, ("geom_h", "geoh"), "geom_h"),
-            (p_h, ("p_h", "p_half", "paph"), "p_h"),
-            (q_hfl_sfc, ("q_hfl_sfc", "kqfl"), "q_hfl_sfc"),
-            (ahfs_sfc, ("ahfs_sfc", "khfl"), "ahfs_sfc"),
-            (kmfl_sfc, ("kmfl_sfc", "kmfl"), "kmfl_sfc"),
-            (t_en, ("t_en", "t"), "t_en"),
-            (q_en, ("q_en", "q"), "q_en"),
-            (q_sen, ("q_sen",), "q_sen"),
-            (geom, ("geom", "geof"), "geom"),
-            (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t_enh, ("t_enh",), "t_enh"),
+                (q_enh, ("q_enh",), "q_enh"),
+                (geom_h, ("geom_h", "geoh"), "geom_h"),
+                (p_h, ("p_h", "p_half", "paph"), "p_h"),
+                (q_hfl_sfc, ("q_hfl_sfc", "kqfl"), "q_hfl_sfc"),
+                (ahfs_sfc, ("ahfs_sfc", "khfl"), "ahfs_sfc"),
+                (kmfl_sfc, ("kmfl_sfc", "kmfl"), "kmfl_sfc"),
+                (t_en, ("t_en", "t"), "t_en"),
+                (q_en, ("q_en", "q"), "q_en"),
+                (q_sen, ("q_sen",), "q_sen"),
+                (geom, ("geom", "geof"), "geom"),
+                (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
+            )
+        )
         return self._call_physics(
             "diagnose_convective_base",
             *req,
@@ -1001,21 +1007,23 @@ class _ConvectionDatasetMixin:
         ``conv_constants=ConvectionConstants(edmf_dry_mflx_exp=2.0)`` for legacy
         OpenIFS CY49R1 / CY50R1 (``19586bc``) / ERA5 parity aloft.
         """
-        req = self._resolve_ds((
-            (t, ("t", "temperature"), "t"),
-            (q, ("q", "specific_humidity"), "q"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (p, ("p", "pressure"), "p"),
-            (p_h, ("p_h", "p_half", "paph"), "p_h"),
-            (geom, ("geom", "geof"), "geom"),
-            (geom_h, ("geom_h", "geoh"), "geom_h"),
-            (pblh, ("pblh", "blh"), "pblh"),
-            (kmfl, ("kmfl", "kmfl_sfc"), "kmfl"),
-            (khfl, ("khfl",), "khfl"),
-            (kqfl, ("kqfl",), "kqfl"),
-            (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature"), "t"),
+                (q, ("q", "specific_humidity"), "q"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (p, ("p", "pressure"), "p"),
+                (p_h, ("p_h", "p_half", "paph"), "p_h"),
+                (geom, ("geom", "geof"), "geom"),
+                (geom_h, ("geom_h", "geoh"), "geom_h"),
+                (pblh, ("pblh", "blh"), "pblh"),
+                (kmfl, ("kmfl", "kmfl_sfc"), "kmfl"),
+                (khfl, ("khfl",), "khfl"),
+                (kqfl, ("kqfl",), "kqfl"),
+                (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
+            )
+        )
         return self._call_physics(
             "diagnose_edmf_pbl",
             *req,
@@ -1077,29 +1085,31 @@ class _ConvectionDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``CUASCN`` convective ascent from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t_enh, ("t_enh",), "t_enh"),
-            (q_enh, ("q_enh",), "q_enh"),
-            (t_en, ("t_en", "t"), "t_en"),
-            (q_en, ("q_en", "q"), "q_en"),
-            (q_sen, ("q_sen",), "q_sen"),
-            (litot, ("litot",), "litot"),
-            (geom, ("geom", "geof"), "geom"),
-            (geom_h, ("geom_h", "geoh"), "geom_h"),
-            (p, ("p", "pressure"), "p"),
-            (p_h, ("p_h", "p_half", "paph"), "p_h"),
-            (vervel, ("vervel", "omega", "w"), "vervel"),
-            (t_u, ("t_u",), "t_u"),
-            (q_u, ("q_u",), "q_u"),
-            (l_u, ("l_u",), "l_u"),
-            (klab, ("klab",), "klab"),
-            (w_ubase, ("w_ubase",), "w_ubase"),
-            (mfub, ("mfub",), "mfub"),
-            (ldcum, ("ldcum",), "ldcum"),
-            (ktype, ("ktype",), "ktype"),
-            (kcbot, ("kcbot",), "kcbot"),
-            (kdpl, ("kdpl",), "kdpl"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t_enh, ("t_enh",), "t_enh"),
+                (q_enh, ("q_enh",), "q_enh"),
+                (t_en, ("t_en", "t"), "t_en"),
+                (q_en, ("q_en", "q"), "q_en"),
+                (q_sen, ("q_sen",), "q_sen"),
+                (litot, ("litot",), "litot"),
+                (geom, ("geom", "geof"), "geom"),
+                (geom_h, ("geom_h", "geoh"), "geom_h"),
+                (p, ("p", "pressure"), "p"),
+                (p_h, ("p_h", "p_half", "paph"), "p_h"),
+                (vervel, ("vervel", "omega", "w"), "vervel"),
+                (t_u, ("t_u",), "t_u"),
+                (q_u, ("q_u",), "q_u"),
+                (l_u, ("l_u",), "l_u"),
+                (klab, ("klab",), "klab"),
+                (w_ubase, ("w_ubase",), "w_ubase"),
+                (mfub, ("mfub",), "mfub"),
+                (ldcum, ("ldcum",), "ldcum"),
+                (ktype, ("ktype",), "ktype"),
+                (kcbot, ("kcbot",), "kcbot"),
+                (kdpl, ("kdpl",), "kdpl"),
+            )
+        )
         return self._call_physics(
             "diagnose_convective_ascent",
             *req,
@@ -1148,15 +1158,17 @@ class _ConvectionDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``CUCCDIA`` convective cloud diagnostics from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (q_u, ("q_u",), "q_u"),
-            (l_u, ("l_u",), "l_u"),
-            (mfu, ("mfu",), "mfu"),
-            (rain, ("rain",), "rain"),
-            (kcbot, ("kcbot",), "kcbot"),
-            (kctop, ("kctop",), "kctop"),
-            (ldcum, ("ldcum",), "ldcum"),
-        ))
+        req = self._resolve_ds(
+            (
+                (q_u, ("q_u",), "q_u"),
+                (l_u, ("l_u",), "l_u"),
+                (mfu, ("mfu",), "mfu"),
+                (rain, ("rain",), "rain"),
+                (kcbot, ("kcbot",), "kcbot"),
+                (kctop, ("kctop",), "kctop"),
+                (ldcum, ("ldcum",), "ldcum"),
+            )
+        )
         return self._call_physics(
             "diagnose_convective_cloud_diag",
             *req,
@@ -1212,23 +1224,25 @@ class _ConvectionDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``CULIGHT`` flash density from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure"), "p"),
-            (p_half, ("p_half", "p_h", "paph"), "p_half"),
-            (geoh, ("geoh", "geom_h"), "geoh"),
-            (geof, ("geof", "geom"), "geof"),
-            (t, ("t", "temperature"), "t"),
-            (plu, ("plu", "l_u"), "plu"),
-            (pmfu, ("pmfu", "mfu"), "pmfu"),
-            (pfplcl, ("pfplcl", "fplcl"), "pfplcl"),
-            (pfplcn, ("pfplcn", "fplcn"), "pfplcn"),
-            (pgaw, ("pgaw", "gaw"), "pgaw"),
-            (cape, ("cape",), "cape"),
-            (ldcum, ("ldcum",), "ldcum"),
-            (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
-            (kcbot, ("kcbot",), "kcbot"),
-            (kctop, ("kctop",), "kctop"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure"), "p"),
+                (p_half, ("p_half", "p_h", "paph"), "p_half"),
+                (geoh, ("geoh", "geom_h"), "geoh"),
+                (geof, ("geof", "geom"), "geof"),
+                (t, ("t", "temperature"), "t"),
+                (plu, ("plu", "l_u"), "plu"),
+                (pmfu, ("pmfu", "mfu"), "pmfu"),
+                (pfplcl, ("pfplcl", "fplcl"), "pfplcl"),
+                (pfplcn, ("pfplcn", "fplcn"), "pfplcn"),
+                (pgaw, ("pgaw", "gaw"), "pgaw"),
+                (cape, ("cape",), "cape"),
+                (ldcum, ("ldcum",), "ldcum"),
+                (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
+                (kcbot, ("kcbot",), "kcbot"),
+                (kctop, ("kctop",), "kctop"),
+            )
+        )
         return self._call_physics(
             "diagnose_lightning",
             *req,
@@ -1273,18 +1287,20 @@ class _ConvectionDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``CULINOX`` lightning NO emissions from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (lat_rad, ("lat_rad",), "lat_rad"),
-            (p_half, ("p_half", "p_h", "paph"), "p_half"),
-            (geoh, ("geoh", "geom_h"), "geoh"),
-            (geof, ("geof", "geom"), "geof"),
-            (t, ("t", "temperature"), "t"),
-            (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
-            (ldlinox, ("ldlinox",), "ldlinox"),
-            (kctop, ("kctop",), "kctop"),
-            (flash_total, ("flash_total",), "flash_total"),
-            (flash_ctg, ("flash_ctg",), "flash_ctg"),
-        ))
+        req = self._resolve_ds(
+            (
+                (lat_rad, ("lat_rad",), "lat_rad"),
+                (p_half, ("p_half", "p_h", "paph"), "p_half"),
+                (geoh, ("geoh", "geom_h"), "geoh"),
+                (geof, ("geof", "geom"), "geof"),
+                (t, ("t", "temperature"), "t"),
+                (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
+                (ldlinox, ("ldlinox",), "ldlinox"),
+                (kctop, ("kctop",), "kctop"),
+                (flash_total, ("flash_total",), "flash_total"),
+                (flash_ctg, ("flash_ctg",), "flash_ctg"),
+            )
+        )
         return self._call_physics(
             "diagnose_lightning_nox",
             *req,
@@ -1335,24 +1351,26 @@ class _ConvectionDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose coupled CY49R1 lightning and NOx from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure"), "p"),
-            (p_half, ("p_half", "p_h", "paph"), "p_half"),
-            (geoh, ("geoh", "geom_h"), "geoh"),
-            (geof, ("geof", "geom"), "geof"),
-            (t, ("t", "temperature"), "t"),
-            (plu, ("plu", "l_u"), "plu"),
-            (pmfu, ("pmfu", "mfu"), "pmfu"),
-            (pfplcl, ("pfplcl", "fplcl"), "pfplcl"),
-            (pfplcn, ("pfplcn", "fplcn"), "pfplcn"),
-            (pgaw, ("pgaw", "gaw"), "pgaw"),
-            (lat_rad, ("lat_rad",), "lat_rad"),
-            (cape, ("cape",), "cape"),
-            (ldcum, ("ldcum",), "ldcum"),
-            (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
-            (kcbot, ("kcbot",), "kcbot"),
-            (kctop, ("kctop",), "kctop"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure"), "p"),
+                (p_half, ("p_half", "p_h", "paph"), "p_half"),
+                (geoh, ("geoh", "geom_h"), "geoh"),
+                (geof, ("geof", "geom"), "geof"),
+                (t, ("t", "temperature"), "t"),
+                (plu, ("plu", "l_u"), "plu"),
+                (pmfu, ("pmfu", "mfu"), "pmfu"),
+                (pfplcl, ("pfplcl", "fplcl"), "pfplcl"),
+                (pfplcn, ("pfplcn", "fplcn"), "pfplcn"),
+                (pgaw, ("pgaw", "gaw"), "pgaw"),
+                (lat_rad, ("lat_rad",), "lat_rad"),
+                (cape, ("cape",), "cape"),
+                (ldcum, ("ldcum",), "ldcum"),
+                (ldland, ("ldland", "land_mask", "lsm"), "ldland"),
+                (kcbot, ("kcbot",), "kcbot"),
+                (kctop, ("kctop",), "kctop"),
+            )
+        )
         return self._call_physics(
             "diagnose_lightning_and_nox",
             *req,
@@ -1403,23 +1421,25 @@ class _ConvectionDatasetMixin:
         policy: Any = None,
     ) -> dict[str, Any]:
         """Diagnose CY50R1 ``CUDLFSN`` convective LFS from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t_enh, ("t_enh",), "t_enh"),
-            (q_enh, ("q_enh",), "q_enh"),
-            (t_en, ("t_en", "t"), "t_en"),
-            (q_sen, ("q_sen",), "q_sen"),
-            (geom, ("geom", "geof"), "geom"),
-            (geom_h, ("geom_h", "geoh"), "geom_h"),
-            (p_h, ("p_h", "p_half", "paph"), "p_h"),
-            (t_u, ("t_u",), "t_u"),
-            (q_u, ("q_u",), "q_u"),
-            (mfub, ("mfub",), "mfub"),
-            (prfl, ("prfl",), "prfl"),
-            (kcbot, ("kcbot",), "kcbot"),
-            (kctop, ("kctop",), "kctop"),
-            (ktype, ("ktype",), "ktype"),
-            (ldcum, ("ldcum",), "ldcum"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t_enh, ("t_enh",), "t_enh"),
+                (q_enh, ("q_enh",), "q_enh"),
+                (t_en, ("t_en", "t"), "t_en"),
+                (q_sen, ("q_sen",), "q_sen"),
+                (geom, ("geom", "geof"), "geom"),
+                (geom_h, ("geom_h", "geoh"), "geom_h"),
+                (p_h, ("p_h", "p_half", "paph"), "p_h"),
+                (t_u, ("t_u",), "t_u"),
+                (q_u, ("q_u",), "q_u"),
+                (mfub, ("mfub",), "mfub"),
+                (prfl, ("prfl",), "prfl"),
+                (kcbot, ("kcbot",), "kcbot"),
+                (kctop, ("kctop",), "kctop"),
+                (ktype, ("ktype",), "ktype"),
+                (ldcum, ("ldcum",), "ldcum"),
+            )
+        )
         return self._call_physics(
             "diagnose_convective_lfs",
             *req,
@@ -1469,21 +1489,23 @@ class _ConvectionDatasetMixin:
         policy: Any = None,
     ) -> dict[str, Any]:
         """Diagnose CY50R1 ``CUDDRAFN`` convective downdraft from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t_enh, ("t_enh",), "t_enh"),
-            (q_enh, ("q_enh",), "q_enh"),
-            (geom, ("geom", "geof"), "geom"),
-            (geom_h, ("geom_h", "geoh"), "geom_h"),
-            (p_h, ("p_h", "p_half", "paph"), "p_h"),
-            (t_d, ("t_d",), "t_d"),
-            (q_d, ("q_d",), "q_d"),
-            (mfu, ("mfu",), "mfu"),
-            (mfd, ("mfd",), "mfd"),
-            (mfd_s, ("mfd_s",), "mfd_s"),
-            (mfd_q, ("mfd_q",), "mfd_q"),
-            (prfl, ("prfl",), "prfl"),
-            (lddraf, ("lddraf",), "lddraf"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t_enh, ("t_enh",), "t_enh"),
+                (q_enh, ("q_enh",), "q_enh"),
+                (geom, ("geom", "geof"), "geom"),
+                (geom_h, ("geom_h", "geoh"), "geom_h"),
+                (p_h, ("p_h", "p_half", "paph"), "p_h"),
+                (t_d, ("t_d",), "t_d"),
+                (q_d, ("q_d",), "q_d"),
+                (mfu, ("mfu",), "mfu"),
+                (mfd, ("mfd",), "mfd"),
+                (mfd_s, ("mfd_s",), "mfd_s"),
+                (mfd_q, ("mfd_q",), "mfd_q"),
+                (prfl, ("prfl",), "prfl"),
+                (lddraf, ("lddraf",), "lddraf"),
+            )
+        )
         return self._call_physics(
             "diagnose_convective_downdraft",
             *req,
@@ -1547,22 +1569,24 @@ class _ConvectionDatasetMixin:
         policy: Any = None,
     ) -> dict[str, Any]:
         """Diagnose CY50R1 ``CUPDRA`` simplified updraft from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (q_enh, ("q_enh",), "q_enh"),
-            (geom, ("geom", "geof"), "geom"),
-            (geom_h, ("geom_h", "geoh"), "geom_h"),
-            (p_h, ("p_h", "p_half", "paph"), "p_h"),
-            (q_sen, ("q_sen",), "q_sen"),
-            (s_enh, ("s_enh",), "s_enh"),
-            (t_u, ("t_u",), "t_u"),
-            (q_u, ("q_u",), "q_u"),
-            (l_u, ("l_u",), "l_u"),
-            (wu2_h, ("wu2_h",), "wu2_h"),
-            (s_uh, ("s_uh",), "s_uh"),
-            (buo_h, ("buo_h",), "buo_h"),
-            (klab, ("klab",), "klab"),
-            (llgo_on, ("llgo_on",), "llgo_on"),
-        ))
+        req = self._resolve_ds(
+            (
+                (q_enh, ("q_enh",), "q_enh"),
+                (geom, ("geom", "geof"), "geom"),
+                (geom_h, ("geom_h", "geoh"), "geom_h"),
+                (p_h, ("p_h", "p_half", "paph"), "p_h"),
+                (q_sen, ("q_sen",), "q_sen"),
+                (s_enh, ("s_enh",), "s_enh"),
+                (t_u, ("t_u",), "t_u"),
+                (q_u, ("q_u",), "q_u"),
+                (l_u, ("l_u",), "l_u"),
+                (wu2_h, ("wu2_h",), "wu2_h"),
+                (s_uh, ("s_uh",), "s_uh"),
+                (buo_h, ("buo_h",), "buo_h"),
+                (klab, ("klab",), "klab"),
+                (llgo_on, ("llgo_on",), "llgo_on"),
+            )
+        )
         return self._call_physics(
             "diagnose_simplified_updraft",
             *req,

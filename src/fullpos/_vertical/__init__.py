@@ -36,7 +36,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
         ".hybrid_dynamics",
         "StreamingColumnTracerAccumulator",
     ),
-    "StreamingConservativeRemapAccumulator": (".streaming", "StreamingConservativeRemapAccumulator"),
+    "StreamingConservativeRemapAccumulator": (
+        ".streaming",
+        "StreamingConservativeRemapAccumulator",
+    ),
     "StreamingFreezingLevelAccumulator": (".streaming", "StreamingFreezingLevelAccumulator"),
     "StreamingMassStreamfunctionAccumulator": (
         ".mass_streamfunction",
@@ -44,7 +47,10 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     ),
     "StreamingMemoryEstimate": (".streaming", "StreamingMemoryEstimate"),
     "StreamingOceanVerticalAccumulator": (".streaming", "StreamingOceanVerticalAccumulator"),
-    "StreamingPrecipitationTypeAccumulator": (".streaming", "StreamingPrecipitationTypeAccumulator"),
+    "StreamingPrecipitationTypeAccumulator": (
+        ".streaming",
+        "StreamingPrecipitationTypeAccumulator",
+    ),
     "StreamingSrhAccumulator": (".streaming", "StreamingSrhAccumulator"),
     "StreamingTropopauseAccumulator": (".streaming", "StreamingTropopauseAccumulator"),
     "StreamingVerticalInterpAccumulator": (".streaming", "StreamingVerticalInterpAccumulator"),

@@ -188,12 +188,8 @@ def diagnose_upper_level_edr(
         raise ValueError(
             "t, p, geom, dudx, dvdx, vor, and div are required when compute_ellrod or dtdx/dtdy is enabled"
         )
-    if f3d_active and (
-        orog is None or orog_std is None or (eff_k950 is None and uv_low is None)
-    ):
-        raise ValueError(
-            "f3d requires orog, orog_std, and either (k_950, k_850) or uv_low"
-        )
+    if f3d_active and (orog is None or orog_std is None or (eff_k950 is None and uv_low is None)):
+        raise ValueError("f3d requires orog, orog_std, and either (k_950, k_850) or uv_low")
 
     gwd_items = (k_type, k_launch, k_heat_top, k_heat_bot, tend_t, paph)
     has_any_gwd = any(x is not None for x in gwd_items)
@@ -240,9 +236,7 @@ def diagnose_upper_level_edr(
     if has_all_gwd:
         full_items.append(("tend_t", tend_t, "float"))
 
-    half_items: list[tuple[str, Any, str]] = (
-        [("paph", paph, "float")] if has_all_gwd else []
-    )
+    half_items: list[tuple[str, Any, str]] = [("paph", paph, "float")] if has_all_gwd else []
 
     sfc_items: list[tuple[str, Any, str]] = []
     if f3d_active:
@@ -257,9 +251,7 @@ def diagnose_upper_level_edr(
         ("edr_mwt", "full", "float"),
     ]
     if compute_ellrod:
-        output_specs.extend(
-            [("ellrod1", "full", "float"), ("edr_ellrod", "full", "float")]
-        )
+        output_specs.extend([("ellrod1", "full", "float"), ("edr_ellrod", "full", "float")])
     if f3d_active:
         output_specs.append(("f3d_abs", "full", "float"))
 

@@ -107,7 +107,9 @@ class PressureRequest:
 
 
 def _pressure_history_line(levels: np.ndarray) -> str:
-    return f"fullpos vertical_interpolate target=pressure levels={','.join(f'{x:g}' for x in levels)}"
+    return (
+        f"fullpos vertical_interpolate target=pressure levels={','.join(f'{x:g}' for x in levels)}"
+    )
 
 
 def interpolate_to_pressure(
@@ -422,11 +424,7 @@ def _interpolate_pressure_coupled(
         has_uv = True
         has_q = True
     else:
-        has_uv = (
-            u_n is not None
-            and v_n is not None
-            and (u_n in selected or v_n in selected)
-        )
+        has_uv = u_n is not None and v_n is not None and (u_n in selected or v_n in selected)
         has_q = q_n is not None and q_n in selected
 
     active_core: list[str] = []
@@ -465,9 +463,7 @@ def _interpolate_pressure_coupled(
 
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("pressure" if dim == hybrid_dim else str(dim) for dim in t.dims)
-    out_shape = tuple(
-        request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims
-    )
+    out_shape = tuple(request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
 
     lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
     # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
@@ -481,27 +477,25 @@ def _interpolate_pressure_coupled(
             bk0=_top_bk0(request.ak, request.bk),
         )
     )
-    selections = list(
-        _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks)
-    )
+    selections = list(_leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks))
     single_chunk = len(selections) == 1
     output_values = (
-        {}
-        if single_chunk
-        else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
+        {} if single_chunk else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
     )
     t_sfc_dims = tuple(str(d) for d in t.dims if d != hybrid_dim)
     same_target_ps = target_surface_pressure is request.surface_pressure
-    source_ps_da = _align_surface_to_target(request.surface_pressure, t_sfc_dims, "surface_pressure")
+    source_ps_da = _align_surface_to_target(
+        request.surface_pressure, t_sfc_dims, "surface_pressure"
+    )
     target_ps_da = (
         source_ps_da
         if same_target_ps
-        else _align_surface_to_target(target_surface_pressure, t_sfc_dims, "target_surface_pressure")
+        else _align_surface_to_target(
+            target_surface_pressure, t_sfc_dims, "target_surface_pressure"
+        )
     )
     use_927_orog = (
-        source_orography is not None
-        or target_orography is not None
-        or float(pdpblc) != 0.0
+        source_orography is not None or target_orography is not None or float(pdpblc) != 0.0
     )
     oro1_aligned = (
         None
@@ -830,8 +824,7 @@ def _midlevel_coefficients_from_half_levels(
     bk = np.asarray(bk, dtype=np.float64).reshape(-1)
     if ak.shape != bk.shape:
         raise ValueError(
-            "hybrid half-level coefficients must have matching shapes: "
-            f"{ak.shape} vs {bk.shape}"
+            f"hybrid half-level coefficients must have matching shapes: {ak.shape} vs {bk.shape}"
         )
     if ak.size < 2:
         raise ValueError("at least two half levels are required to form one model level")

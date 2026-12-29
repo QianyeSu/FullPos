@@ -202,12 +202,8 @@ def _resolve_known_spatial_chunks(
     return ref_chunks, resolved_sp, prep_full, prep_half, prep_sfc
 
 
-def _rechunk_single_block_axes(
-    arr: Any, axis_pairs: Sequence[tuple[int, tuple[Any, ...]]]
-) -> Any:
-    updates = {
-        ax: -1 for ax, target in axis_pairs if len(target) == 1 and len(arr.chunks[ax]) != 1
-    }
+def _rechunk_single_block_axes(arr: Any, axis_pairs: Sequence[tuple[int, tuple[Any, ...]]]) -> Any:
+    updates = {ax: -1 for ax, target in axis_pairs if len(target) == 1 and len(arr.chunks[ax]) != 1}
     return arr.rechunk(updates) if updates else arr
 
 
@@ -239,7 +235,11 @@ def _build_unknown_chunk_outputs(
     expand_idx = tuple(None if ax == v_axis else slice(None) for ax in range(primary_ndim))
     full_chunks = (*sp_chunks[:v_axis], (nlev,), *sp_chunks[v_axis:])
     half_chunks = (*sp_chunks[:v_axis], (nlev + 1,), *sp_chunks[v_axis:])
-    pack_chunks = (*tuple((1,) * len(c) for c in sp_chunks[:v_axis]), (1,), *tuple((1,) * len(c) for c in sp_chunks[v_axis:]))
+    pack_chunks = (
+        *tuple((1,) * len(c) for c in sp_chunks[:v_axis]),
+        (1,),
+        *tuple((1,) * len(c) for c in sp_chunks[v_axis:]),
+    )
     axis_targets_nd = [(ax, sp_chunks[sp_i]) for sp_i, ax in enumerate(sp_axes)]
     axis_targets_sfc = [(sp_i, sp_chunks[sp_i]) for sp_i in range(len(sp_axes))]
 
@@ -340,7 +340,9 @@ def _build_unknown_chunk_outputs(
             if not sp_axes or arr.ndim == 0 or (arr.size == 1 and math.prod(blk_sp) > 1):
                 return arr
             if arr.ndim == len(sp_axes):
-                return arr[tuple(_slice_axis(ax, int(arr.shape[sp_i])) for sp_i, ax in enumerate(sp_axes))]
+                return arr[
+                    tuple(_slice_axis(ax, int(arr.shape[sp_i])) for sp_i, ax in enumerate(sp_axes))
+                ]
             return arr
 
         blk_full = [
@@ -468,9 +470,7 @@ def _build_lazy_outputs(
         blk_sub = None if subcolumn_count is None else (subcolumn_count, *blk_full)
         blk_f_args = [None if g is None else g[idx_3d] for g in d_full]
         blk_h_args = [None if g is None else g[idx_3d] for g in d_half]
-        blk_s_args = [
-            None if g is None else (g[()] if g.ndim == 0 else g[sp_idx]) for g in d_sfc
-        ]
+        blk_s_args = [None if g is None else (g[()] if g.ndim == 0 else g[sp_idx]) for g in d_sfc]
         d_outs = dask.delayed(run_block, nout=len(output_specs))(
             blk_f_args, blk_h_args, blk_s_args, v_axis, blk_sp
         )
@@ -744,9 +744,7 @@ def run_multi_field_column_op(
         k: np.ascontiguousarray(v, dtype=work_dtype) for k, v in raw_refs.items()
     }
 
-    all_inputs = [
-        it for _, it, _ in (*aligned_full, *aligned_half, *aligned_sfc) if it is not None
-    ]
+    all_inputs = [it for _, it, _ in (*aligned_full, *aligned_half, *aligned_sfc) if it is not None]
     has_lazy = any(_has_lazy_storage(item) for item in all_inputs)
 
     to_2d = _chunk_to_col_lev if layout == "col_lev" else _chunk_to_2d

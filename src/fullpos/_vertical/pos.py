@@ -30,7 +30,9 @@ class VerticalTargetPlan:
 
 
 _VERTICAL_TARGET_PLAN_REGISTRY: dict[str, VerticalTargetPlan] = {
-    "model_level": VerticalTargetPlan("model_level", "PP_CHAIN", "native_pp_chain", interpolate_to_model_levels),
+    "model_level": VerticalTargetPlan(
+        "model_level", "PP_CHAIN", "native_pp_chain", interpolate_to_model_levels
+    ),
     "pressure": VerticalTargetPlan("pressure", "APACHE", "native", interpolate_to_pressure),
     "height_above_orography": VerticalTargetPlan(
         "height_above_orography",
@@ -62,7 +64,9 @@ _VERTICAL_TARGET_PLAN_REGISTRY: dict[str, VerticalTargetPlan] = {
         "native_ppltp",
         interpolate_to_potential_vorticity,
     ),
-    "temperature": VerticalTargetPlan("temperature", "PP_CHAIN", "native_pp_chain", interpolate_to_temperature),
+    "temperature": VerticalTargetPlan(
+        "temperature", "PP_CHAIN", "native_pp_chain", interpolate_to_temperature
+    ),
     "eta": VerticalTargetPlan("eta", "PPLETA", "native_ppleta", interpolate_to_eta),
 }
 

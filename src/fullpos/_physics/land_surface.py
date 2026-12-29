@@ -835,9 +835,7 @@ def diagnose_urban_canyon_albedo(
     )
     prim, extras = _prepare_pointwise_inputs(mu0, (wall_albedo, road_albedo, canyon_hwr))
 
-    def _kernel(
-        mu0_a: Any, wa_a: Any, ra_a: Any, hwr_a: Any
-    ) -> Any:
+    def _kernel(mu0_a: Any, wa_a: Any, ra_a: Any, hwr_a: Any) -> Any:
         return native_fn(
             mu0_a,
             wall_albedo=wa_a,

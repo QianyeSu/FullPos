@@ -85,9 +85,7 @@ def _pick_netcdf_engine(
 
 
 def _has_any_netcdf_engine() -> bool:
-    return any(
-        importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy")
-    )
+    return any(importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy"))
 
 
 def _open_weights_dataset(source: str | os.PathLike[str] | Any) -> tuple[xr.Dataset, bool]:
@@ -109,9 +107,7 @@ def _open_weights_dataset(source: str | os.PathLike[str] | Any) -> tuple[xr.Data
                     "reading NetCDF weight files requires one of 'netCDF4', 'h5netcdf', or 'scipy'"
                 ) from exc
             raise
-    raise TypeError(
-        f"expected a NetCDF file path or xarray.Dataset, got {type(source).__name__}"
-    )
+    raise TypeError(f"expected a NetCDF file path or xarray.Dataset, got {type(source).__name__}")
 
 
 def _detect_weights_format(ds: xr.Dataset) -> str:
@@ -142,9 +138,7 @@ def _coerce_int_index_array(
         enc_dtype = getattr(var, "encoding", {}).get("dtype")
         if enc_dtype is not None and np.issubdtype(np.dtype(enc_dtype), np.integer):
             if not np.all(np.isfinite(arr)):
-                raise ValueError(
-                    f"{name!r} contains masked/non-finite values from _FillValue"
-                )
+                raise ValueError(f"{name!r} contains masked/non-finite values from _FillValue")
             if not np.array_equal(arr, np.trunc(arr)):
                 raise ValueError(f"{name!r} contains non-integer floating values")
             return arr.astype(np.int64, copy=False)
@@ -157,20 +151,16 @@ def _to_degrees(var: Any, *, name: str) -> np.ndarray:
     units = str(raw_units).strip().lower()
     if units in {"rad", "radian", "radians"} or units.startswith("rad"):
         return np.rad2deg(arr)
-    if (
-        units
-        in {
-            "",
-            "deg",
-            "degree",
-            "degrees",
-            "degrees_north",
-            "degrees_east",
-            "degree_north",
-            "degree_east",
-        }
-        or units.startswith("deg")
-    ):
+    if units in {
+        "",
+        "deg",
+        "degree",
+        "degrees",
+        "degrees_north",
+        "degrees_east",
+        "degree_north",
+        "degree_east",
+    } or units.startswith("deg"):
         return arr
     raise ValueError(
         f"unsupported coordinate units {raw_units!r} on {name!r}; expected radians or degrees"
@@ -351,7 +341,9 @@ def _infer_grid_from_weights_ds(
         )
         if dims_vals.size > 0:
             if np.any(dims_vals <= 0):
-                raise ValueError(f"{dims_var_name} must contain positive dimensions, got {dims_vals.tolist()}")
+                raise ValueError(
+                    f"{dims_var_name} must contain positive dimensions, got {dims_vals.tolist()}"
+                )
             if int(np.prod(dims_vals)) != n_pts:
                 raise ValueError(
                     f"{dims_var_name}={dims_vals.tolist()} product {int(np.prod(dims_vals))} "
@@ -428,9 +420,7 @@ def _infer_grid_from_weights_ds(
             )
 
         if n_pts == 0:
-            raise ValueError(
-                f"cannot infer zero-size {role} grid without explicit {role}_grid"
-            )
+            raise ValueError(f"cannot infer zero-size {role} grid without explicit {role}_grid")
         return UnstructuredGrid(
             lats=np.ascontiguousarray(lat_deg.reshape((-1,)), dtype=np.float64),
             lons=np.ascontiguousarray(lon_deg.reshape((-1,)), dtype=np.float64),
@@ -453,9 +443,7 @@ def _infer_grid_from_weights_ds(
         )
 
     if n_pts == 0:
-        raise ValueError(
-            f"cannot infer zero-size {role} grid without explicit {role}_grid"
-        )
+        raise ValueError(f"cannot infer zero-size {role} grid without explicit {role}_grid")
     return UnstructuredGrid(
         lats=np.zeros(n_pts, dtype=np.float64),
         lons=np.zeros(n_pts, dtype=np.float64),
@@ -517,9 +505,7 @@ def _extract_scrip_weights_1d(w_slice: Any) -> np.ndarray:
         return np.ascontiguousarray(w_raw[:, 0], dtype=np.float64)
     if w_raw.ndim == 1:
         return np.ascontiguousarray(w_raw, dtype=np.float64)
-    raise ValueError(
-        f"SCRIP remap_matrix must be 1D or 2D (num_links, 1), got shape {w_raw.shape}"
-    )
+    raise ValueError(f"SCRIP remap_matrix must be 1D or 2D (num_links, 1), got shape {w_raw.shape}")
 
 
 def _canonicalize_csr_rows(
@@ -590,8 +576,9 @@ def _stream_coo_1based_to_csr(
     for s in range(0, n_links, chunk_links):
         e = min(n_links, s + chunk_links)
         r0 = (
-            _coerce_int_index_array(row_var, name=row_var_name, values=row_var[s:e].values)
-            .astype(np.int64, copy=False)
+            _coerce_int_index_array(row_var, name=row_var_name, values=row_var[s:e].values).astype(
+                np.int64, copy=False
+            )
             - 1
         )
         c_i64 = _coerce_int_index_array(
@@ -777,7 +764,9 @@ def _build_regridder_from_sparse_ds(
 
         raw_map_method = ds.attrs.get("map_method", ds.attrs.get("regrid_method"))
         inferred_method = (
-            str(method) if method is not None else _normalize_map_method(raw_map_method, fallback=fmt)
+            str(method)
+            if method is not None
+            else _normalize_map_method(raw_map_method, fallback=fmt)
         )
         resolved_nl = resolve_optional_nonlinear_policy(
             nonlinear=nonlinear,

@@ -1013,8 +1013,7 @@ def _prepare_horizontal_ext(
                 )
         elif arr.shape != (src_lats.size, src_lons.size):
             raise ValueError(
-                "regular values must have shape "
-                f"{(src_lats.size, src_lons.size)}, got {arr.shape}"
+                f"regular values must have shape {(src_lats.size, src_lons.size)}, got {arr.shape}"
             )
         arr_norm, norm_lats, lon0, norm_mask = _normalize_regular_coords_and_values(
             arr, src_lats, src_lons, source_mask=source_mask
@@ -1072,7 +1071,9 @@ def _prepare_horizontal_ext(
     if source_mask is not None:
         if batch:
             mask_arr = np.asarray(source_mask, dtype=bool)
-            if (mask_arr.ndim == 1 and mask_arr.size == arr.shape[1]) or mask_arr.shape == arr.shape:
+            if (
+                mask_arr.ndim == 1 and mask_arr.size == arr.shape[1]
+            ) or mask_arr.shape == arr.shape:
                 flat_mask = np.ascontiguousarray(mask_arr, dtype=bool)
             else:
                 raise ValueError(
@@ -1081,9 +1082,7 @@ def _prepare_horizontal_ext(
         else:
             mask_arr = np.asarray(source_mask, dtype=bool).reshape(-1)
             if mask_arr.size != arr.size:
-                raise ValueError(
-                    f"source_mask has {mask_arr.size} points, expected {arr.size}"
-                )
+                raise ValueError(f"source_mask has {mask_arr.size} points, expected {arr.size}")
             flat_mask = np.ascontiguousarray(mask_arr, dtype=bool)
     return np.ascontiguousarray(arr, dtype=val_dtype), nloen, src_lats, 0.0, flat_mask
 
@@ -1241,7 +1240,12 @@ def _normalize_regular_method(method: str) -> str:
 
 def _normalize_polar_mode(polar_mode: str) -> str:
     normalized = str(polar_mode).strip().lower().replace("-", "_")
-    aliases = {"guard": "legacy", "default": "legacy", "across_pole": "slextpol", "polar": "slextpol"}
+    aliases = {
+        "guard": "legacy",
+        "default": "legacy",
+        "across_pole": "slextpol",
+        "polar": "slextpol",
+    }
     normalized = aliases.get(normalized, normalized)
     if normalized not in {"legacy", "slextpol"}:
         raise ValueError(f"polar_mode must be 'legacy' or 'slextpol', got {polar_mode!r}")
@@ -1565,7 +1569,5 @@ def _normalize_any_method(method: str) -> str:
     }
     normalized = aliases.get(normalized, normalized)
     if normalized not in {"bilinear", "quadratic12", "nearest", "average"}:
-        raise ValueError(
-            "method must be 'bilinear', 'quadratic12', 'nearest', or 'average'"
-        )
+        raise ValueError("method must be 'bilinear', 'quadratic12', 'nearest', or 'average'")
     return normalized

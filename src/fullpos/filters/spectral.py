@@ -324,7 +324,9 @@ def _fused_diagonal_chunks(
         )
 
     def _diag_kernel(chunk_in: np.ndarray, start: int, stop: int) -> np.ndarray:
-        chunk_w = weights_c[start:stop] if (weights_c is not None and per_field_weights) else weights_c
+        chunk_w = (
+            weights_c[start:stop] if (weights_c is not None and per_field_weights) else weights_c
+        )
         try:
             return backend.spectral_filter_fused(chunk_in, pl, int(ntrunc), chunk_w)
         except Exception as exc:
@@ -948,9 +950,7 @@ def level_specific_spectral_filter(
         target_dims = (*other_dims, level_dim, *horizontal_dims)
         transposed = values if values.dims == target_dims else values.transpose(*target_dims)
         lvl_pos = len(other_dims)
-        horiz_axis: int | tuple[int, ...] = (
-            -1 if resolved_grid.is_reduced else (-2, -1)
-        )
+        horiz_axis: int | tuple[int, ...] = -1 if resolved_grid.is_reduced else (-2, -1)
         filtered = level_specific_spectral_filter(
             transposed.data,
             grid=resolved_grid,
@@ -996,7 +996,11 @@ def level_specific_spectral_filter(
     source_grid = _ensure_grid(grid)
     expected_shape = _horizontal_shape(source_grid)
     is_dask = is_dask_array(values)
-    h_axes = _lazy_resolve_axes(values.ndim, values.shape, expected_shape, axis) if is_dask else _resolve_horizontal_axes(np.asarray(values), expected_shape, axis)
+    h_axes = (
+        _lazy_resolve_axes(values.ndim, values.shape, expected_shape, axis)
+        if is_dask
+        else _resolve_horizontal_axes(np.asarray(values), expected_shape, axis)
+    )
 
     if isinstance(level_axis, str):
         raise ValueError("string level_axis is only supported for xarray.DataArray inputs")
@@ -1083,7 +1087,9 @@ def level_specific_spectral_filter(
     perm = other_axes + (lvl_ax,) + h_axes
     backend = _import_native_filter_backend()
     pl = _native_pl(source_grid)
-    work_dtype = np.dtype(np.float32) if np.dtype(values.dtype) == np.float32 else np.dtype(np.float64)
+    work_dtype = (
+        np.dtype(np.float32) if np.dtype(values.dtype) == np.float32 else np.dtype(np.float64)
+    )
     eff_chunk_size = _resolve_grid_filter_chunk_size(
         backend,
         grid=source_grid,
@@ -1299,8 +1305,8 @@ def _guard_stretched_filter_budget(
     if max_mem_bytes is not None and peak_bytes > max_mem_bytes:
         raise MemoryError(
             f"build_stretched_filter_matrix(nsmax={nsmax}, rstret={rstret}) estimated peak "
-            f"{peak_bytes / (1024 ** 2):.2f} MiB exceeds configured max_mem budget "
-            f"{max_mem_bytes / (1024 ** 2):.2f} MiB"
+            f"{peak_bytes / (1024**2):.2f} MiB exceeds configured max_mem budget "
+            f"{max_mem_bytes / (1024**2):.2f} MiB"
         )
     try:
         cache_max_bytes = int(get_runtime_config().spectral_cache_max_bytes)
@@ -1309,8 +1315,8 @@ def _guard_stretched_filter_budget(
     if cache_max_bytes > 0 and blocks_bytes > cache_max_bytes:
         raise MemoryError(
             f"build_stretched_filter_matrix(nsmax={nsmax}, rstret={rstret}) matrix size "
-            f"{blocks_bytes / (1024 ** 2):.2f} MiB exceeds spectral_cache_max_bytes "
-            f"{cache_max_bytes / (1024 ** 2):.2f} MiB"
+            f"{blocks_bytes / (1024**2):.2f} MiB exceeds spectral_cache_max_bytes "
+            f"{cache_max_bytes / (1024**2):.2f} MiB"
         )
     return (blocks_bytes, peak_bytes)
 
@@ -1357,7 +1363,9 @@ def build_stretched_filter_matrix(
         raw = backend.build_stretched_filter_matrix(
             int(nsmax),
             float(rstret),
-            profile=None if profile_arg is None else np.ascontiguousarray(profile_arg, dtype=np.float64),
+            profile=None
+            if profile_arg is None
+            else np.ascontiguousarray(profile_arg, dtype=np.float64),
             filter_kind=kind_str,
             cutoff=None if cutoff is None else int(cutoff),
             selectivity=float(selectivity),
@@ -1472,7 +1480,9 @@ def apply_stretched_filter(
             ntrunc=mat_nsmax,
             axis=coeff_axis,
             run_kernel=lambda _trunc: (
-                lambda arr_in: backend.apply_stretched_filter_spectral(arr_in, int(mat_nsmax), packed)
+                lambda arr_in: backend.apply_stretched_filter_spectral(
+                    arr_in, int(mat_nsmax), packed
+                )
             ),
             chunk_size=chunk_size,
             num_threads=num_threads,
@@ -1491,7 +1501,9 @@ def apply_stretched_filter(
         extra_bytes = int(packed_g.nbytes)
 
         def _stretched_kernel(chunk_in: np.ndarray, _s: int, _e: int) -> np.ndarray:
-            return backend.apply_stretched_filter_grid(chunk_in, pl, int(resolved_nsmax_g), packed_g)
+            return backend.apply_stretched_filter_grid(
+                chunk_in, pl, int(resolved_nsmax_g), packed_g
+            )
     else:
         if rstret is None:
             raise ValueError("filter_matrix or rstret must be provided")
@@ -1718,7 +1730,9 @@ def _filter_spectral_coeffs_array(
     lead_shape = tuple(s for i, s in enumerate(values_or_coeffs.shape) if i != coeff_axis)
     nfields = 1 if not lead_shape else int(np.prod(lead_shape))
     work_dtype = (
-        np.dtype(np.float32) if np.dtype(values_or_coeffs.dtype) == np.float32 else np.dtype(np.float64)
+        np.dtype(np.float32)
+        if np.dtype(values_or_coeffs.dtype) == np.float32
+        else np.dtype(np.float64)
     )
     op_profile = OperatorCostProfile(
         name=op_name,
@@ -1781,7 +1795,11 @@ def _filter_spectral_coeffs_array(
                 return _run_coeff_slabs(b_arr, b_arr.shape[:-1])
 
         mapped = _lazy_map_tail(moved_d, n_tail=1, block_fn=_spec_block, out_dtype=work_dtype)
-        return mapped if coeff_axis == values_or_coeffs.ndim - 1 else dask_da.moveaxis(mapped, -1, coeff_axis)
+        return (
+            mapped
+            if coeff_axis == values_or_coeffs.ndim - 1
+            else dask_da.moveaxis(mapped, -1, coeff_axis)
+        )
 
     arr = np.asarray(values_or_coeffs)
     moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
@@ -2013,7 +2031,7 @@ def cesaro_summation_filter(
             values_or_coeffs,
             ntrunc=ntrunc,
             axis=axis,
-            run_kernel=lambda trunc: (lambda arr_in: fn(arr_in, int(trunc), float(k), int(tmin))),
+            run_kernel=lambda trunc: lambda arr_in: fn(arr_in, int(trunc), float(k), int(tmin)),
             chunk_size=chunk_size,
             num_threads=num_threads,
             op_name="cesaro_summation_filter_spectral",

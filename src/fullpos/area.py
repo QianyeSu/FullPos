@@ -151,7 +151,9 @@ def _parse_area(area) -> tuple[float, float, float, float]:
     if not (np.isfinite(north) and np.isfinite(west) and np.isfinite(south) and np.isfinite(east)):
         raise ValueError(f"area bounds must be finite, got ({north}, {west}, {south}, {east})")
     if south < -90.0 - 1.0e-9 or north > 90.0 + 1.0e-9:
-        raise ValueError(f"area latitudes must lie within [-90, 90], got south={south}, north={north}")
+        raise ValueError(
+            f"area latitudes must lie within [-90, 90], got south={south}, north={north}"
+        )
     if north < south - 1.0e-11:
         raise ValueError(f"area north ({north}) must be >= south ({south})")
     return (north, west, south, east)
@@ -334,7 +336,9 @@ def _extract_subarea_reduced_gg(da: xr.DataArray, dim_1d: str) -> dict[str, Any]
     global_n = int(n_val) if n_val is not None else None
 
     second_idx = np.minimum(offsets + 1, max(0, lons_1d.size - 1))
-    fallback_dlon = (360.0 / float(4 * global_n)) if (global_n is not None and global_n > 0) else 360.0
+    fallback_dlon = (
+        (360.0 / float(4 * global_n)) if (global_n is not None and global_n > 0) else 360.0
+    )
     ring_dlons = np.where(pl > 1, lons_1d[second_idx] - ring_first_lons, fallback_dlon)
 
     canonical_dlon = 360.0 / np.maximum(pl, 1)
@@ -352,7 +356,11 @@ def _extract_subarea_reduced_gg(da: xr.DataArray, dim_1d: str) -> dict[str, Any]
     )
     is_global = bool(
         is_full_lon_rings
-        and (pl.size == 2 * global_n if global_n is not None else (pl.size % 2 == 0 and lat_span_full))
+        and (
+            pl.size == 2 * global_n
+            if global_n is not None
+            else (pl.size % 2 == 0 and lat_span_full)
+        )
     )
     grid_obj = (
         GaussianGrid(
@@ -568,9 +576,7 @@ def _describe_da(
     dims: tuple[str, str] | str | None = None,
 ) -> dict[str, Any]:
     if grid is not None or lats is not None or lons is not None or pl is not None:
-        spec = _describe_grid(
-            grid=grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x
-        )
+        spec = _describe_grid(grid=grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x)
         if spec["kind"] == "ambiguous_1d":
             is_2d = da.ndim >= 2 and (
                 isinstance(dims, tuple)
@@ -662,7 +668,12 @@ def _describe_da(
         if pair is not None:
             yd, xd = pair
             # Check 1D lat/lon coords first
-            if yd in da.coords and xd in da.coords and da.coords[yd].ndim == 1 and da.coords[xd].ndim == 1:
+            if (
+                yd in da.coords
+                and xd in da.coords
+                and da.coords[yd].ndim == 1
+                and da.coords[xd].ndim == 1
+            ):
                 lats_1d = np.asarray(da.coords[yd].values, dtype=np.float64)
                 lons_1d = np.asarray(da.coords[xd].values, dtype=np.float64)
                 if lats_1d.size == da.sizes[yd] and lons_1d.size == da.sizes[xd]:
@@ -703,9 +714,7 @@ def _describe_da(
                 and lat_c_2d.dims == (yd, xd)
                 and lon_c_2d.dims == (yd, xd)
             ):
-                return _make_2d_mesh_spec(
-                    da, yd, xd, lat_c_2d, lon_c_2d, periodic_x, None, None
-                )
+                return _make_2d_mesh_spec(da, yd, xd, lat_c_2d, lon_c_2d, periodic_x, None, None)
 
     # Fallback: 1D unstructured with latitude/longitude coords
     d1 = _detect_1d_dim_from_da(da, dims=dims)
@@ -744,7 +753,11 @@ def _cropped_projected_grid(
     is_cropped = new_ny != grid.ny or new_nx != grid.nx
     eff_name = (
         None
-        if (is_cropped and grid.name is not None and grid.name.upper() in {"LAEA-EFAS-5KM", "SMUFF-OPERA-2KM"})
+        if (
+            is_cropped
+            and grid.name is not None
+            and grid.name.upper() in {"LAEA-EFAS-5KM", "SMUFF-OPERA-2KM"}
+        )
         else grid.name
     )
     if grid.projection == "rotated_latlon":
@@ -868,7 +881,14 @@ def _crop_core(
                 (npts,),
                 axis,
                 lambda work: idx_fn(
-                    work, spec["lats_1d"], spec["lons_1d"], north, west, south, east, bool(need_coords)
+                    work,
+                    spec["lats_1d"],
+                    spec["lons_1d"],
+                    north,
+                    west,
+                    south,
+                    east,
+                    bool(need_coords),
                 ),
             )
             return out_arr, {
@@ -1102,7 +1122,9 @@ def _spatial_dims_for_spec(spec: dict[str, Any]) -> tuple[str, ...]:
     return (spec["dim"],)
 
 
-def _spec_spatial_shape(spec: dict[str, Any], arr_shape: tuple[int, ...] | None = None) -> tuple[int, ...]:
+def _spec_spatial_shape(
+    spec: dict[str, Any], arr_shape: tuple[int, ...] | None = None
+) -> tuple[int, ...]:
     kind = spec["kind"]
     if kind == "ambiguous_1d":
         exp_2d = (int(spec["lats_1d"].size), int(spec["lons_1d"].size))
@@ -1487,9 +1509,7 @@ def _crop_da_raw(
             elif x_dim in da.coords and da.coords[x_dim].ndim == 1:
                 xr_spatial[x_dim] = xr.IndexVariable(
                     x_dim,
-                    _slice_x_or_y_coord(
-                        np.asarray(da.coords[x_dim].values), out_spec["col_runs"]
-                    ),
+                    _slice_x_or_y_coord(np.asarray(da.coords[x_dim].values), out_spec["col_runs"]),
                 )
             xr_spatial["latitude"] = xr.Variable((y_dim, x_dim), out_spec["lats"])
             xr_spatial["longitude"] = xr.Variable((y_dim, x_dim), out_spec["lons"])
@@ -1561,7 +1581,9 @@ def _crop_dataarray_with_spec(
     )
 
     out_kind = out_spec["kind"]
-    keep_crs = bool(out_kind in _REGULAR_2D_KINDS or out_kind in {"reduced_gg", "projected", "curvilinear"})
+    keep_crs = bool(
+        out_kind in _REGULAR_2D_KINDS or out_kind in {"reduced_gg", "projected", "curvilinear"}
+    )
     referenced_gm = _referenced_grid_mapping_names(da)
     new_coords: dict[str, Any] = {}
     for cname, coord in da.coords.items():
@@ -1593,7 +1615,9 @@ def _crop_dataarray_with_spec(
             area=area_tuple,
             grid_label=_grid_name(spec.get("grid")) if spec.get("grid") is not None else out_kind,
             mode=mode if kind in {"projected", "curvilinear"} else None,
-            mask_outside=mask_outside if kind in {"projected", "curvilinear"} and mode == "bbox" else False,
+            mask_outside=mask_outside
+            if kind in {"projected", "curvilinear"} and mode == "bbox"
+            else False,
         ),
     )
 
@@ -1622,9 +1646,7 @@ def _prepare_dataset_horizontal_op(
 ) -> tuple[Any, list[str], dict[str, Any], set[str], dict[str, Any]]:
     xr_mod = import_xarray()
     selected_names = (
-        [str(v) for v in variables]
-        if variables is not None
-        else [str(v) for v in ds.data_vars]
+        [str(v) for v in variables] if variables is not None else [str(v) for v in ds.data_vars]
     )
     if variables is not None:
         missing = [v for v in selected_names if v not in ds.data_vars]
@@ -1637,7 +1659,11 @@ def _prepare_dataset_horizontal_op(
         try:
             cand_for_spec = (
                 cand.assign_attrs({**ds.attrs, **cand.attrs})
-                if (eff_grid is None and not has_grid_metadata(cand.attrs) and has_grid_metadata(ds.attrs))
+                if (
+                    eff_grid is None
+                    and not has_grid_metadata(cand.attrs)
+                    and has_grid_metadata(ds.attrs)
+                )
                 else cand
             )
             template_spec = _describe_da(
@@ -1896,17 +1922,19 @@ def crop_area(
 
     if is_dataset(obj):
         ds: xr.Dataset = obj
-        xr_mod, selected_names, template_spec, horiz_set, out_data_vars = _prepare_dataset_horizontal_op(
-            ds,
-            variables=variables,
-            skip_non_horizontal=skip_non_horizontal,
-            keep_attrs=keep_attrs,
-            eff_grid=eff_grid,
-            lats=lats,
-            lons=lons,
-            pl=pl,
-            periodic_x=periodic_x,
-            dims=dims,
+        xr_mod, selected_names, template_spec, horiz_set, out_data_vars = (
+            _prepare_dataset_horizontal_op(
+                ds,
+                variables=variables,
+                skip_non_horizontal=skip_non_horizontal,
+                keep_attrs=keep_attrs,
+                eff_grid=eff_grid,
+                lats=lats,
+                lons=lons,
+                pl=pl,
+                periodic_x=periodic_x,
+                dims=dims,
+            )
         )
 
         cached_plan: dict[str, Any] | None = None
@@ -1915,7 +1943,9 @@ def crop_area(
         var_grid_patch: dict[str, Any] | None = None
 
         for vname, da in ds.data_vars.items():
-            if (variables is not None and str(vname) not in selected_names) or str(vname) in out_data_vars:
+            if (variables is not None and str(vname) not in selected_names) or str(
+                vname
+            ) in out_data_vars:
                 continue
             out_arr, restore_dims, cached_plan = _crop_da_raw(
                 da,
@@ -2010,9 +2040,7 @@ def crop_area(
         return xr_mod.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
     arr = obj if is_dask_array(obj) else np.asarray(obj)
-    spec = _describe_grid(
-        grid=eff_grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x
-    )
+    spec = _describe_grid(grid=eff_grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x)
     need_coords = bool(return_coords or return_grid)
     out_arr, out_spec = _crop_array_with_budget(
         arr,
@@ -2061,7 +2089,9 @@ def _is_global_irregular_lons(lons_1d: np.ndarray) -> bool:
     if span > 360.0 + 1.0e-4 or span <= 180.0:
         return False
     wrap_gap = 360.0 - span
-    return bool(wrap_gap <= 90.0 + 1.0e-6 and wrap_gap <= max(1.5 * float(np.max(abs_diffs)), 1.0e-6))
+    return bool(
+        wrap_gap <= 90.0 + 1.0e-6 and wrap_gap <= max(1.5 * float(np.max(abs_diffs)), 1.0e-6)
+    )
 
 
 def _shift_core(
@@ -2085,9 +2115,7 @@ def _shift_core(
     if kind in _REGULAR_2D_KINDS:
         lats_1d = spec["lats_1d"]
         lons_1d = spec["lons_1d"]
-        target_west = _resolve_target_west(
-            lons_1d, convention=convention, west=west, shift=shift
-        )
+        target_west = _resolve_target_west(lons_1d, convention=convention, west=west, shift=shift)
         is_glob = (
             _is_global_irregular_lons(lons_1d)
             if kind == "irregular_ll"
@@ -2142,13 +2170,17 @@ def _shift_core(
         grid: HealpixGrid = spec["grid"]
         cur_lons = grid.lon_values()
         target_west = _resolve_target_west(cur_lons, convention=convention, west=west, shift=shift)
-        out_lons = _load_native_fn("wrap_longitudes")(cur_lons, target_west) if compute_coords else None
+        out_lons = (
+            _load_native_fn("wrap_longitudes")(cur_lons, target_west) if compute_coords else None
+        )
         return _copy_shift_output(arr), out_lons, target_west, "healpix"
 
     if kind == "unstructured":
         lons_1d = spec["lons_1d"]
         target_west = _resolve_target_west(lons_1d, convention=convention, west=west, shift=shift)
-        out_lons = _load_native_fn("wrap_longitudes")(lons_1d, target_west) if compute_coords else None
+        out_lons = (
+            _load_native_fn("wrap_longitudes")(lons_1d, target_west) if compute_coords else None
+        )
         return _copy_shift_output(arr), out_lons, target_west, "unstructured"
 
     # ProjectedGrid / CurvilinearGrid
@@ -2366,9 +2398,7 @@ def _shift_dataarray_with_spec(
         budget=budget,
     )
     new_coords = dict(da.coords)
-    new_coords.update(
-        _build_shift_da_spatial(da.coords, spec, out_kind, out_lons, spatial_dims)
-    )
+    new_coords.update(_build_shift_da_spatial(da.coords, spec, out_kind, out_lons, spatial_dims))
 
     base_attrs = dict(da.attrs) if keep_attrs else {}
     attrs = update_shifted_longitude_attrs(
@@ -2544,7 +2574,10 @@ def shift_longitude(
             )
             if is_glob:
                 _, out_lons = _load_native_fn("roll_regular_longitude")(
-                    np.empty((0, glats.size, glons.size), dtype=np.float32), glons, target_west, True
+                    np.empty((0, glats.size, glons.size), dtype=np.float32),
+                    glons,
+                    target_west,
+                    True,
                 )
             else:
                 out_lons = _load_native_fn("wrap_longitudes")(glons, target_west)
@@ -2655,7 +2688,9 @@ def shift_longitude(
         var_shift_patch: dict[str, Any] | None = None
 
         for vname, da in ds.data_vars.items():
-            if (variables is not None and str(vname) not in selected_names) or str(vname) in out_data_vars:
+            if (variables is not None and str(vname) not in selected_names) or str(
+                vname
+            ) in out_data_vars:
                 continue
             out_arr, orig_dims, out_lons, resolved_west, resolved_kind, spatial_dims = (
                 _shift_da_raw(
@@ -2728,9 +2763,7 @@ def shift_longitude(
         return xr_mod.Dataset(data_vars=out_data_vars, coords=ds_coords, attrs=ds_attrs)
 
     arr = obj if is_dask_array(obj) else np.asarray(obj)
-    spec = _describe_grid(
-        grid=eff_grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x
-    )
+    spec = _describe_grid(grid=eff_grid, lats=lats, lons=lons, pl=pl, periodic_x=periodic_x)
     need_coords = bool(return_coords or return_grid)
     out_arr, out_lons, target_west, out_kind = _shift_array_with_budget(
         arr,
@@ -2781,7 +2814,10 @@ def _build_target_grid_from_shift(spec: dict[str, Any], out_lons: np.ndarray | N
         name = _grid_name(src_grid) if src_grid is not None else None
         eff_kind = (
             "irregular_ll"
-            if (out_kind == "irregular_ll" or (isinstance(src_grid, RegularLatLonGrid) and src_grid.is_irregular_ll))
+            if (
+                out_kind == "irregular_ll"
+                or (isinstance(src_grid, RegularLatLonGrid) and src_grid.is_irregular_ll)
+            )
             else "regular_ll"
         )
         return _build_regular_ll_target_grid(lats_1d, out_lons, name=name, kind=eff_kind)
