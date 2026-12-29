@@ -596,9 +596,9 @@ def write_fpw(
 
     Little-endian only. Computes dual SHA-256 digests (header+JSON metadata and
     64-byte-padded ``row_ptr``/``col_idx``/``weights`` payload), embeds deterministic
-    source/target geometry hashes, stages output in an exclusive random sibling
-    temporary file (owner-only ``0o600`` permissions), and atomically replaces
-    ``path`` via ``os.replace``.
+    source/target geometry hashes, stages output inside a private ``0o700`` sibling
+    temporary directory so final file permissions follow the process umask, and
+    atomically replaces ``path`` via ``os.replace``.
     """
     if sys.byteorder != "little":
         raise NotImplementedError(".fpw weight persistence requires a little-endian host")
@@ -710,16 +710,9 @@ def write_fpw(
     )
     assert len(header) == FPW_HEADER_SIZE
 
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=dest.parent,
-            prefix=f".{dest.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as f:
-            tmp_path = Path(f.name)
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}.") as staging_dir:
+        tmp_path = Path(staging_dir) / dest.name
+        with open(tmp_path, "wb") as f:
             f.write(header)
             f.write(meta_bytes_pre)
             pad1 = row_ptr_offset - (meta_offset + meta_len)
@@ -736,13 +729,6 @@ def write_fpw(
                 f.write(b"\x00" * pad4_bytes)
             f.flush()
         _atomic_replace_file(tmp_path, dest)
-    except BaseException:
-        if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        raise
     return dest
 
 

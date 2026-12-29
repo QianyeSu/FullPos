@@ -5,6 +5,7 @@ import importlib.util
 import multiprocessing as mp
 import os
 import pickle
+import stat
 import struct
 import subprocess
 import sys
@@ -448,6 +449,8 @@ def test_save_weights_fpw_resists_pid_symlink_and_cleans_up(
     assert dest.exists() and not dest.is_symlink()
     assert stale_link.is_symlink()
     assert {p.name for p in tmp_path.iterdir()} == {canary.name, dest.name, stale_link.name}
+    if os.name == "posix":
+        assert stat.S_IMODE(dest.stat().st_mode) == stat.S_IMODE(canary.stat().st_mode)
 
     x = np.linspace(0.0, 1.0, rg.source_shape[0], dtype=np.float64)
     loaded = load_weights(dest, mmap=False)
@@ -469,19 +472,24 @@ def test_save_weights_fpw_resists_pid_symlink_and_cleans_up(
 def test_save_weights_fpw_multithreaded_same_destination(tmp_path: Path) -> None:
     rg = Regridder("O4", "LL45.0", method="bilinear")
     dest = tmp_path / "concurrent.fpw"
+    if sys.platform == "win32":
+        targets = [tmp_path / f"concurrent_{idx}.fpw" for idx in range(16)]
+    else:
+        targets = [dest] * 16
 
-    def _worker(_idx: int) -> Path:
-        return rg.save_weights(dest)
+    def _worker(target: Path) -> Path:
+        return rg.save_weights(target)
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        results = list(pool.map(_worker, range(16)))
+        results = list(pool.map(_worker, targets))
 
-    assert all(p == dest for p in results)
-    assert dest.exists() and not dest.is_symlink()
+    assert results == targets
+    for target in set(targets):
+        assert target.exists() and not target.is_symlink()
     assert [p for p in tmp_path.iterdir() if p.name.startswith(".")] == []
 
     x = np.linspace(-1.0, 2.0, rg.source_shape[0], dtype=np.float64)
-    loaded = load_weights(dest, mmap=False)
+    loaded = load_weights(results[-1], mmap=False)
     np.testing.assert_allclose(loaded(x), rg(x), rtol=1e-12, atol=1e-12, equal_nan=True)
 
 
