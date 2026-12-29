@@ -29,7 +29,13 @@ from .._resource_budget import (
     resolve_slab_chunk_size,
     scoped_threads,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import (
+    import_xarray,
+    is_dataarray,
+    is_dataset,
+    is_xarray,
+    lazy_chunks,
+)
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
@@ -178,7 +184,7 @@ def _detect_lazy_vertical_chunks(
     for arr in arrays:
         if arr is None:
             continue
-        da_chunks = getattr(arr, "chunks", None)
+        da_chunks = lazy_chunks(arr)
         dims = getattr(arr, "dims", ())
         if da_chunks is None or vdim not in dims:
             continue
@@ -1972,7 +1978,7 @@ def is_streaming_dataarray(da: Any) -> bool:
     """Return ``True`` when ``da`` is a lazy/Dask-backed DataArray."""
     if not is_dataarray(da):
         return False
-    if getattr(da, "chunks", None) is not None:
+    if lazy_chunks(da) is not None:
         return True
     var = getattr(da, "variable", None)
     return var is not None and getattr(var, "_in_memory", True) is False
