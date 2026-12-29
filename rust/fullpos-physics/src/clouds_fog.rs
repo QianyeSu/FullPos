@@ -1011,6 +1011,45 @@ fn update_last_finite<T: FullposFloat>(
 }
 
 #[inline]
+fn validate_non_negative_dp<T: FullposFloat>(
+    caller: &str,
+    dp: &[T],
+    k_start: usize,
+    chunk_levels: usize,
+    ncol: usize,
+    par: bool,
+) -> Result<()> {
+    if chunk_levels == 0 || ncol == 0 {
+        return Ok(());
+    }
+    let check_tile = |tile_idx: usize| -> Result<()> {
+        let start = tile_idx * STREAM_TILE_COLS;
+        let w = (ncol - start).min(STREAM_TILE_COLS);
+        for lk in 0..chunk_levels {
+            let row = lk * ncol + start;
+            let dp_row = &dp[row..row + w];
+            for (lj, v) in dp_row.iter().enumerate() {
+                let d = v.to_f64();
+                if d.is_finite() && d < 0.0 {
+                    return Err(FullposError::InvalidArgument(format!(
+                        "{caller}: layer pressure thickness dp must be non-negative, got {d} at level {}, col {}",
+                        k_start + lk,
+                        start + lj
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+    let n_tiles = ncol.div_ceil(STREAM_TILE_COLS);
+    if par {
+        (0..n_tiles).into_par_iter().try_for_each(check_tile)
+    } else {
+        (0..n_tiles).try_for_each(check_tile)
+    }
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn validate_top_down_p_geom<T: FullposFloat>(
     caller: &str,
@@ -2977,17 +3016,23 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
             &[("dp", opt_dp)],
         )?;
         let ncol = self.tracker.ncol;
-        if let DpSlice::HalfP(ph) = dp_src {
-            validate_top_down_field(
-                caller,
-                "p_half",
-                ph,
-                self.tracker.nlev + 1,
-                ncol,
-                VerticalOrder::Pressure,
-            )?;
-        }
         let par = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels)).0;
+        match dp_src {
+            DpSlice::HalfP(ph) => {
+                validate_top_down_field(
+                    caller,
+                    "p_half",
+                    ph,
+                    self.tracker.nlev + 1,
+                    ncol,
+                    VerticalOrder::Pressure,
+                )?;
+            }
+            DpSlice::LayerDp(dp) => {
+                validate_non_negative_dp(caller, dp, k_start, chunk_levels, ncol, par)?;
+            }
+            DpSlice::None => {}
+        }
         validate_top_down_p_geom(
             caller,
             p,
@@ -3125,15 +3170,11 @@ impl<T: FullposFloat> StreamingSeaFogAccumulator<T> {
                         let dp_opt = match dp_src {
                             DpSlice::LayerDp(s) => {
                                 let d = s[idx].to_f64();
-                                Some(if d.is_finite() { d.max(0.0) } else { f64::NAN })
+                                Some(if d.is_finite() { d } else { f64::NAN })
                             }
                             DpSlice::HalfP(ph) => {
                                 let dp = ph[idx + ncol].to_f64() - ph[idx].to_f64();
-                                Some(if dp.is_finite() {
-                                    dp.max(0.0)
-                                } else {
-                                    f64::NAN
-                                })
+                                Some(if dp.is_finite() { dp } else { f64::NAN })
                             }
                             DpSlice::None => None,
                         };

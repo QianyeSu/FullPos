@@ -1242,7 +1242,7 @@ def _resolve_column_stream_dir(
     hybrid_reversed: bool = False,
 ) -> tuple[str, bool]:
     """Return ``(chunker_direction, reversed_p)`` respecting hydrostatic bottom-up ordering."""
-    if not need_bottom_up:
+    if not need_bottom_up and (coord_mode != "p_half" or p_1d):
         return ("top_down", False)
     if coord_mode == "hybrid":
         return ("top_down" if hybrid_reversed else "bottom_up", False)
@@ -1261,6 +1261,8 @@ def _resolve_column_stream_dir(
         p1 = np.asarray(p_obj[sl1], dtype=np.float64)
     assert p0 is not None and p1 is not None
     is_rev = bool(np.nanmedian(p1) < np.nanmedian(p0))
+    if not need_bottom_up:
+        return ("top_down", is_rev)
     return ("top_down" if is_rev else "bottom_up", is_rev)
 
 
