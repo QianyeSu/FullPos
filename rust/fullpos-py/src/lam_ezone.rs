@@ -2,17 +2,16 @@
 //! (`E-zone`, `FPGELZ0` / `EBI_GRID` / Boyd & Davies blending).
 
 use fullpos_spectral::{
-    auto_ezone_total_dim, lam_crop_ci_domain_into as rs_lam_crop_ci_domain_into, next_fft_smooth,
-    EzoneMethod, LamEzonePlan, DEFAULT_MIN_EZONE_WIDTH,
+    auto_ezone_total_dim, lam_crop_ci_domain_into_f32, lam_crop_ci_domain_into_f64,
+    next_fft_smooth, EzoneMethod, LamEzonePlan, DEFAULT_MIN_EZONE_WIDTH,
 };
 use numpy::{PyArrayDyn, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::ffi::{
-    borrow_nd_c_min_ndim, dispatch_f32_f64, is_f32_ndarray, leading_count,
-    parse_nonneg_usize as parse_nonneg, parse_opt_nonneg_usize as parse_opt_nonneg, value_err,
-    BufND, FfiFloat,
+    borrow_nd_c_min_ndim, is_f32_ndarray, leading_count, parse_nonneg_usize as parse_nonneg,
+    parse_opt_nonneg_usize as parse_opt_nonneg, value_err, BufND, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -91,6 +90,7 @@ fn lam_extend_ezone_typed<'py, T: FfiFloat>(
     ex: Option<usize>,
     method: EzoneMethod,
     fft_friendly: bool,
+    extend_fn: fn(&LamEzonePlan, &[T], usize, &mut [T]) -> fullpos_core::Result<()>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (arr, leading, nfields, ny_ci, nx_ci) =
         extract_nd_lam::<T>(py, values, "lam_extend_ezone")?;
@@ -104,7 +104,7 @@ fn lam_extend_ezone_typed<'py, T: FfiFloat>(
         plan.geometry.ny_ext,
         plan.geometry.nx_ext,
         nfields > 0,
-        |out_slice| plan.extend_into(in_slice, nfields, out_slice),
+        |out_slice| extend_fn(&plan, in_slice, nfields, out_slice),
     )
 }
 
@@ -130,11 +130,27 @@ fn lam_extend_ezone<'py>(
     let seam_w = parse_opt_nonneg(seam_width, "seam_width")?;
     let ez_method = EzoneMethod::parse_with_seam(method, boyd_scale, seam_w, seam_mix_scale)
         .map_err(error_to_py)?;
-    dispatch_f32_f64!(
-        is_f32_ndarray(py, values),
-        lam_extend_ezone_typed,
-        (py, values, ey_u, ex_u, ez_method, fft_friendly)
-    )
+    if is_f32_ndarray(py, values) {
+        lam_extend_ezone_typed::<f32>(
+            py,
+            values,
+            ey_u,
+            ex_u,
+            ez_method,
+            fft_friendly,
+            LamEzonePlan::extend_into_f32,
+        )
+    } else {
+        lam_extend_ezone_typed::<f64>(
+            py,
+            values,
+            ey_u,
+            ex_u,
+            ez_method,
+            fft_friendly,
+            LamEzonePlan::extend_into_f64,
+        )
+    }
 }
 
 fn lam_crop_ci_domain_typed<'py, T: FfiFloat>(
@@ -144,12 +160,23 @@ fn lam_crop_ci_domain_typed<'py, T: FfiFloat>(
     nx_ci: usize,
     offset_y: usize,
     offset_x: usize,
+    crop_fn: fn(
+        &[T],
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        &mut [T],
+    ) -> fullpos_core::Result<()>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (arr, leading, nfields, ny_ext, nx_ext) =
         extract_nd_lam::<T>(py, values, "lam_crop_ci_domain")?;
     let in_slice = arr.as_slice();
     run_lam_out::<T>(py, leading, ny_ci, nx_ci, true, |out_slice| {
-        rs_lam_crop_ci_domain_into(
+        crop_fn(
             in_slice, nfields, ny_ext, nx_ext, ny_ci, nx_ci, offset_y, offset_x, out_slice,
         )
     })
@@ -171,11 +198,27 @@ fn lam_crop_ci_domain<'py>(
     let nx_u = parse_nonneg(nx_ci, "nx_ci")?;
     let oy_u = parse_nonneg(offset_y, "offset_y")?;
     let ox_u = parse_nonneg(offset_x, "offset_x")?;
-    dispatch_f32_f64!(
-        is_f32_ndarray(py, values),
-        lam_crop_ci_domain_typed,
-        (py, values, ny_u, nx_u, oy_u, ox_u)
-    )
+    if is_f32_ndarray(py, values) {
+        lam_crop_ci_domain_typed::<f32>(
+            py,
+            values,
+            ny_u,
+            nx_u,
+            oy_u,
+            ox_u,
+            lam_crop_ci_domain_into_f32,
+        )
+    } else {
+        lam_crop_ci_domain_typed::<f64>(
+            py,
+            values,
+            ny_u,
+            nx_u,
+            oy_u,
+            ox_u,
+            lam_crop_ci_domain_into_f64,
+        )
+    }
 }
 
 /// Return the smallest even 5-smooth (`2^a * 3^b * 5^c`) FFT-friendly dimension `>= n`.

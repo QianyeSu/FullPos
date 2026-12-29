@@ -8,6 +8,7 @@ pub mod aerosol;
 pub mod aerosol_deposition;
 pub mod cloud_optics;
 pub mod clouds_fog;
+pub mod concrete;
 pub mod convection;
 pub mod eddy_diffusivity;
 pub mod execution;
@@ -29,6 +30,7 @@ pub use cloud_optics::{
     Acraneb2CloudOpticsBatch, Acraneb2CloudOpticsConstants, AcranebCloudOpticsBatch,
     AcranebCloudOpticsConstants,
 };
+pub use concrete::*;
 pub use execution::{capabilities, eval_pointwise_tiled, PhysicsCapabilities};
 pub use fullpos_core::ThermodynamicConstants;
 pub use mcica::{

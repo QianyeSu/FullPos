@@ -390,3 +390,32 @@ RUN echo "ok"
     scan_errs = guardrails.scan_dockerfile_supply_chain(tmp_path)
     assert scan_errs and all(".github/docker/Dockerfile.bad:" in e for e in scan_errs)
 
+
+def test_py_concrete_dispatch_guardrail(tmp_path: pathlib.Path) -> None:
+    bad_rs = """
+fn run<T>() {
+    let _ = fullpos_horizontal::rotate_vector_field::<T>();
+}
+struct PyFeDigest256;
+"""
+    errs = guardrails.check_py_concrete_dispatch_source(
+        bad_rs, "rust/fullpos-py/src/bad.rs"
+    )
+    assert any("generic core kernel call in fullpos-py" in e for e in errs)
+    assert any("PyFeDigest256" in e for e in errs)
+
+    good_rs = """
+// fullpos_horizontal::rotate_vector_field::<T>() in comment is allowed
+fn run() {
+    let _ = fullpos_horizontal::rotate_vector_field_f64();
+}
+"""
+    assert (
+        guardrails.check_py_concrete_dispatch_source(
+            good_rs, "rust/fullpos-py/src/good.rs"
+        )
+        == []
+    )
+    assert guardrails.scan_py_concrete_dispatch(REPO_ROOT) == []
+
+

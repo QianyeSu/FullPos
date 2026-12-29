@@ -5,11 +5,7 @@ use std::collections::HashSet;
 
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::aerosol::{
-    diagnose_aerosol_lidar_532nm_batch_with_constants,
-    diagnose_aerosol_optics_550nm_batch_with_constants,
-    diagnose_dust_emission_potential_batch_with_scheme,
-    diagnose_sea_salt_emission_batch_with_constants, AerosolConstants as RustAerosolConstants,
-    AerosolExtinctionModel, AerosolSpeciesSlices,
+    AerosolConstants as RustAerosolConstants, AerosolExtinctionModel, AerosolSpeciesSlices,
     CamsHygroscopicExtinction as RustCamsHygroscopicExtinction, DustEmissionScheme, SeaSaltScheme,
     ZeroAerosolExtinction, NUM_AERO_SPECIES,
 };
@@ -21,8 +17,9 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::constants::extract_constants;
 use crate::ffi::{
     dispatch_f32_f64, extract_mapping_items, extract_opt_f64, extract_opt_f64_array,
-    extract_opt_u64, into_pyarray1, into_pyarray_dyn, type_name_str, unknown_key_err, FfiFloat,
+    extract_opt_u64, into_pyarray1, into_pyarray_dyn, type_name_str, unknown_key_err,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -651,7 +648,7 @@ fn species_from_slices<'a, T>(s: &[&'a [T]], offset: usize) -> AerosolSpeciesSli
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sea_salt_typed<'py, T: FfiFloat>(
+fn run_sea_salt_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     wind10: &Bound<'py, PyAny>,
     lsm: &Bound<'py, PyAny>,
@@ -676,7 +673,7 @@ fn run_sea_salt_typed<'py, T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     let out = detach_scoped(py, || {
-        diagnose_sea_salt_emission_batch_with_constants(
+        T::diagnose_sea_salt_emission_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -696,7 +693,7 @@ fn run_sea_salt_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_dust_potential_typed<'py, T: FfiFloat>(
+fn run_dust_potential_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u_star: &Bound<'py, PyAny>,
     wind_gust: &Bound<'py, PyAny>,
@@ -729,7 +726,7 @@ fn run_dust_potential_typed<'py, T: FfiFloat>(
     let s = slices_of(&bufs);
     let opt_s = opt_slices_of(&opt_bufs);
     let out = detach_scoped(py, || {
-        diagnose_dust_emission_potential_batch_with_scheme(
+        T::diagnose_dust_emission_potential_batch_with_scheme(
             s[0],
             s[1],
             s[2],
@@ -753,7 +750,7 @@ fn run_dust_potential_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_aerosol_optics_typed<'py, T: FfiFloat>(
+fn run_aerosol_optics_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     dp: &Bound<'py, PyAny>,
@@ -798,7 +795,7 @@ fn run_aerosol_optics_typed<'py, T: FfiFloat>(
     let s = slices_of(&bufs);
     let species = species_from_slices(&s, 4);
     let res = detach_scoped(py, || {
-        diagnose_aerosol_optics_550nm_batch_with_constants(
+        T::diagnose_aerosol_optics_550nm_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -828,7 +825,7 @@ fn run_aerosol_optics_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_aerosol_lidar_typed<'py, T: FfiFloat>(
+fn run_aerosol_lidar_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     dp: &Bound<'py, PyAny>,
@@ -874,7 +871,7 @@ fn run_aerosol_lidar_typed<'py, T: FfiFloat>(
     let s = slices_of(&bufs);
     let species = species_from_slices(&s, 4);
     let res = detach_scoped(py, || {
-        diagnose_aerosol_lidar_532nm_batch_with_constants(
+        T::diagnose_aerosol_lidar_532nm_batch_with_constants(
             s[0],
             s[1],
             s[2],

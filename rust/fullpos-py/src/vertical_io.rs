@@ -396,19 +396,14 @@ pub(crate) fn extract_vertical_coord<'py>(
 }
 
 macro_rules! run_coord {
-    ($py:expr, $coord:expr, |$c:ident| $call:expr) => {
-        match $coord {
+    ($py:expr, $coord:expr, |$c:ident| $call:expr) => {{
+        let $c = match $coord {
             $crate::vertical_io::ExtractedCoord::Hybrid { ak, bk, ps } => {
-                let (ak_s, bk_s, ps_s) = (ak.as_slice(), bk.as_slice(), ps.as_slice());
-                $crate::detach_scoped($py, || {
-                    let $c = fullpos_vertical::VerticalCoord::<f64>::Hybrid {
-                        ak: ak_s,
-                        bk: bk_s,
-                        ps: ps_s,
-                    };
-                    $call
+                fullpos_vertical::VerticalCoordAny::F64(fullpos_vertical::VerticalCoord::Hybrid {
+                    ak: ak.as_slice(),
+                    bk: bk.as_slice(),
+                    ps: ps.as_slice(),
                 })
-                .map_err($crate::error_to_py)
             }
             $crate::vertical_io::ExtractedCoord::PressuresF32 {
                 is_full,
@@ -416,13 +411,12 @@ macro_rules! run_coord {
                 p,
                 ps,
             } => {
-                let p_s = p.as_slice();
-                let ps_s = ps.as_ref().map($crate::vertical_io::Buf1D::as_slice);
-                $crate::detach_scoped($py, || {
-                    let $c = $crate::vertical_io::build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
-                    $call
-                })
-                .map_err($crate::error_to_py)
+                fullpos_vertical::VerticalCoordAny::F32($crate::vertical_io::build_pressure_coord(
+                    *is_full,
+                    p.as_slice(),
+                    *is_1d,
+                    ps.as_ref().map($crate::vertical_io::Buf1D::as_slice),
+                ))
             }
             $crate::vertical_io::ExtractedCoord::PressuresF64 {
                 is_full,
@@ -430,29 +424,24 @@ macro_rules! run_coord {
                 p,
                 ps,
             } => {
-                let p_s = p.as_slice();
-                let ps_s = ps.as_ref().map($crate::vertical_io::Buf1D::as_slice);
-                $crate::detach_scoped($py, || {
-                    let $c = $crate::vertical_io::build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
-                    $call
-                })
-                .map_err($crate::error_to_py)
+                fullpos_vertical::VerticalCoordAny::F64($crate::vertical_io::build_pressure_coord(
+                    *is_full,
+                    p.as_slice(),
+                    *is_1d,
+                    ps.as_ref().map($crate::vertical_io::Buf1D::as_slice),
+                ))
             }
-        }
-    };
-    (f64_only, $py:expr, $coord:expr, |$c:ident| $call:expr) => {
-        match $coord {
+        };
+        $crate::detach_scoped($py, || $call).map_err($crate::error_to_py)
+    }};
+    (f64_only, $py:expr, $coord:expr, |$c:ident| $call:expr) => {{
+        let $c = match $coord {
             $crate::vertical_io::ExtractedCoord::Hybrid { ak, bk, ps } => {
-                let (ak_s, bk_s, ps_s) = (ak.as_slice(), bk.as_slice(), ps.as_slice());
-                $crate::detach_scoped($py, || {
-                    let $c = fullpos_vertical::VerticalCoord::<f64>::Hybrid {
-                        ak: ak_s,
-                        bk: bk_s,
-                        ps: ps_s,
-                    };
-                    $call
+                fullpos_vertical::VerticalCoordAny::F64(fullpos_vertical::VerticalCoord::Hybrid {
+                    ak: ak.as_slice(),
+                    bk: bk.as_slice(),
+                    ps: ps.as_slice(),
                 })
-                .map_err($crate::error_to_py)
             }
             $crate::vertical_io::ExtractedCoord::PressuresF64 {
                 is_full,
@@ -460,19 +449,19 @@ macro_rules! run_coord {
                 p,
                 ps,
             } => {
-                let p_s = p.as_slice();
-                let ps_s = ps.as_ref().map($crate::vertical_io::Buf1D::as_slice);
-                $crate::detach_scoped($py, || {
-                    let $c = $crate::vertical_io::build_pressure_coord(*is_full, p_s, *is_1d, ps_s);
-                    $call
-                })
-                .map_err($crate::error_to_py)
+                fullpos_vertical::VerticalCoordAny::F64($crate::vertical_io::build_pressure_coord(
+                    *is_full,
+                    p.as_slice(),
+                    *is_1d,
+                    ps.as_ref().map($crate::vertical_io::Buf1D::as_slice),
+                ))
             }
             $crate::vertical_io::ExtractedCoord::PressuresF32 { .. } => {
                 unreachable!("allow_f32_pressure=false")
             }
-        }
-    };
+        };
+        $crate::detach_scoped($py, || $call).map_err($crate::error_to_py)
+    }};
 }
 pub(crate) use run_coord;
 

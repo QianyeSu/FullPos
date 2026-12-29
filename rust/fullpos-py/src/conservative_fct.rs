@@ -1,12 +1,11 @@
 //! PyO3 zero-copy bindings for positive-definite flux-corrected (FCT / CAAS)
 //! conservative remapping (`fullpos_horizontal::conservative_fct`).
 
-use fullpos_horizontal::conservative_fct::{
-    apply_caas_filter_batch_slices as rs_apply_caas_filter_batch_slices, CaasAuxSlice,
-};
+use fullpos_horizontal::conservative_fct::CaasAuxSlice;
 use fullpos_horizontal::{
-    apply_conservative_fct_batch as rs_apply_conservative_fct_batch,
-    apply_mass_weighted_conservative_fct_batch as rs_apply_mass_weighted_conservative_fct_batch,
+    apply_caas_filter_batch_slices_f32, apply_caas_filter_batch_slices_f64,
+    apply_conservative_fct_batch_f32, apply_conservative_fct_batch_f64,
+    apply_mass_weighted_conservative_fct_batch_f32, apply_mass_weighted_conservative_fct_batch_f64,
     ExtremaBounds, MassWeightDpInput, MissingValueMode, PropertyPreservation,
     PropertyPreservationOptions, SlopeLimiter,
 };
@@ -16,8 +15,8 @@ use pyo3::types::PyTuple;
 
 use crate::ffi::{
     borrow_float_nd_c, borrow_nd_c_min_ndim, borrow_optional_bool_mask_nd,
-    check_optional_matching_shape, dispatch_float_vec, into_pyarray_float_dyn, is_f32_ndarray,
-    leading_count, BufND, FloatBufND, FloatSlice, OwnedFloatVec,
+    check_optional_matching_shape, into_pyarray_float_dyn, is_f32_ndarray, leading_count, BufND,
+    FloatBufND, FloatSlice, OwnedFloatVec,
 };
 use crate::horizontal::parse_conservative_grid;
 use crate::{detach_scoped, error_to_py};
@@ -161,11 +160,17 @@ fn apply_conservative_fct_batch<'py>(
     let mut out_shape = leading.to_vec();
     out_shape.push(n_tgt);
 
-    let out = dispatch_float_vec!(py, val_s, |s| {
-        rs_apply_conservative_fct_batch(
+    let out = detach_scoped(py, || match val_s {
+        FloatSlice::F32(s) => apply_conservative_fct_batch_f32(
             s, nfields, &src, &tgt, order, lim_enum, mask_s, miss_enum, &opts,
         )
-    });
+        .map(OwnedFloatVec::F32),
+        FloatSlice::F64(s) => apply_conservative_fct_batch_f64(
+            s, nfields, &src, &tgt, order, lim_enum, mask_s, miss_enum, &opts,
+        )
+        .map(OwnedFloatVec::F64),
+    })
+    .map_err(error_to_py)?;
     into_pyarray_float_dyn(py, out, &out_shape)
 }
 
@@ -272,7 +277,7 @@ fn conservative_mass_weighted_fct_batch<'py>(
         let dp_s = dp_b.as_slice();
         detach_scoped(py, || match (val_s, dp_s) {
             (FloatSlice::F32(qs), FloatSlice::F32(ds)) => {
-                rs_apply_mass_weighted_conservative_fct_batch(
+                apply_mass_weighted_conservative_fct_batch_f32(
                     qs,
                     MassWeightDpInput::Explicit { dp: ds, shared },
                     nfields,
@@ -290,7 +295,7 @@ fn conservative_mass_weighted_fct_batch<'py>(
                 .map(|(q, d)| (OwnedFloatVec::F32(q), d.map(OwnedFloatVec::F32)))
             }
             (FloatSlice::F64(qs), FloatSlice::F64(ds)) => {
-                rs_apply_mass_weighted_conservative_fct_batch(
+                apply_mass_weighted_conservative_fct_batch_f64(
                     qs,
                     MassWeightDpInput::Explicit { dp: ds, shared },
                     nfields,
@@ -354,7 +359,7 @@ fn conservative_mass_weighted_fct_batch<'py>(
         let db_s = db_b.as_slice();
         detach_scoped(py, || match (val_s, sp_s) {
             (FloatSlice::F32(qs), FloatSlice::F32(sps)) => {
-                rs_apply_mass_weighted_conservative_fct_batch(
+                apply_mass_weighted_conservative_fct_batch_f32(
                     qs,
                     MassWeightDpInput::HybridSp {
                         sp: sps,
@@ -379,7 +384,7 @@ fn conservative_mass_weighted_fct_batch<'py>(
                 .map(|(q, d)| (OwnedFloatVec::F32(q), d.map(OwnedFloatVec::F32)))
             }
             (FloatSlice::F64(qs), FloatSlice::F64(sps)) => {
-                rs_apply_mass_weighted_conservative_fct_batch(
+                apply_mass_weighted_conservative_fct_batch_f64(
                     qs,
                     MassWeightDpInput::HybridSp {
                         sp: sps,
@@ -486,11 +491,17 @@ fn caas_filter_batch<'py>(
     let lo_s = lo_b.as_ref().map(|b| to_caas_aux(b.as_slice()));
     let hi_s = hi_b.as_ref().map(|b| to_caas_aux(b.as_slice()));
 
-    let out = dispatch_float_vec!(py, val_s, |s| {
-        rs_apply_caas_filter_batch_slices(
+    let out = detach_scoped(py, || match val_s {
+        FloatSlice::F32(s) => apply_caas_filter_batch_slices_f32(
             s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
         )
-    });
+        .map(OwnedFloatVec::F32),
+        FloatSlice::F64(s) => apply_caas_filter_batch_slices_f64(
+            s, nfields, n_pts, w_s, lo_s, hi_s, use_global, min_val, max_val,
+        )
+        .map(OwnedFloatVec::F64),
+    })
+    .map_err(error_to_py)?;
     into_pyarray_float_dyn(py, out, &shape)
 }
 

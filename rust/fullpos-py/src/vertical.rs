@@ -23,6 +23,7 @@ use crate::ffi::{
     into_pyarray_float_2d, into_pyarray_float_dyn, is_f32_ndarray, is_f32_ndim, value_err, Buf1D,
     Buf1Or2D, Buf2D, FfiFloat, FloatBuf1D, FloatBuf2D, FloatSlice, OwnedFloatVec,
 };
+use crate::vertical_dispatch::VerticalDispatch;
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
 // ===========================================================================
@@ -317,7 +318,7 @@ fn pack_float_pair<'py>(
 }
 
 #[inline(never)]
-fn pack_srh_res<'py, T: FfiFloat>(
+fn pack_srh_res<'py, T: VerticalDispatch>(
     py: Python<'py>,
     r: fullpos_vertical::SrhResult<T>,
 ) -> (Bound<'py, PyAny>, Bound<'py, PyAny>, Bound<'py, PyAny>) {
@@ -330,7 +331,7 @@ fn pack_srh_res<'py, T: FfiFloat>(
 
 #[allow(clippy::type_complexity)]
 #[inline(never)]
-fn pack_tropopause_res<'py, T: FfiFloat>(
+fn pack_tropopause_res<'py, T: VerticalDispatch>(
     py: Python<'py>,
     r: fullpos_vertical::TropopauseResult<T>,
 ) -> (
@@ -349,7 +350,7 @@ fn pack_tropopause_res<'py, T: FfiFloat>(
 
 #[allow(clippy::type_complexity)]
 #[inline(never)]
-fn pack_cape_res<'py, T: FfiFloat>(
+fn pack_cape_res<'py, T: VerticalDispatch>(
     py: Python<'py>,
     r: fullpos_vertical::CapeCinResult<T>,
 ) -> (
@@ -477,7 +478,7 @@ fn pressure_ppq<'py>(
         ps,
         levels,
         |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
-            fullpos_vertical::pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+            T::pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
         }
     )
 }
@@ -507,7 +508,7 @@ fn pressure_ppt<'py>(
         ps,
         levels,
         |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
-            fullpos_vertical::pressure_ppt_with_config(
+            T::pressure_ppt_with_config(
                 v_s,
                 ncol,
                 nlev,
@@ -543,7 +544,7 @@ fn pressure_ppuv<'py>(
     );
     let (u_b, v_b, ncol, nlev) = borrow_2d_uv(py, u, v)?;
     let pair = dispatch_float_2pair!(py, u_b.as_slice(), v_b.as_slice(), |u_s, v_s| {
-        fullpos_vertical::pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
+        T::pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s)
     });
     pack_float_pair(py, pair, ncol, lv_s.len())
 }
@@ -612,8 +613,8 @@ fn apache_pressure_interpolate<'py>(
         let res = call_tc!(
             detach py,
             tc_opt.as_ref(),
-            fullpos_vertical::apache_pressure_interpolate_with_constants,
-            fullpos_vertical::apache_pressure_interpolate,
+            T::apache_pressure_interpolate_with_constants,
+            T::apache_pressure_interpolate,
             (
                 ncol,
                 nlev,
@@ -665,7 +666,7 @@ fn column_pressure_ppq<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            fullpos_vertical::column_pressure_ppq(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+            T::column_pressure_ppq(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
         }
     )
 }
@@ -695,7 +696,7 @@ fn column_pressure_ppt<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            fullpos_vertical::column_pressure_ppt_with_config(
+            T::column_pressure_ppt_with_config(
                 v_s,
                 ncol,
                 nlev,
@@ -734,7 +735,7 @@ fn column_pressure_ppuv<'py>(
     let (u_b, v_b, ncol, nlev) = borrow_2d_uv(py, u, v)?;
     check_targets_ncol(tncol, ncol, "u")?;
     let pair = dispatch_float_2pair!(py, u_b.as_slice(), v_b.as_slice(), |u_s, v_s| {
-        fullpos_vertical::column_pressure_ppuv(u_s, v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
+        T::column_pressure_ppuv(u_s, v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s)
     });
     pack_float_pair(py, pair, ncol, nout)
 }
@@ -760,7 +761,7 @@ fn hybrid_pressure_ppq<'py>(
         target_ak,
         target_bk,
         |v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s| {
-            fullpos_vertical::hybrid_pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+            T::hybrid_pressure_ppq(v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
         }
     )
 }
@@ -791,7 +792,7 @@ fn hybrid_pressure_ppt<'py>(
         target_ak,
         target_bk,
         |v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s| {
-            fullpos_vertical::hybrid_pressure_ppt_with_config(
+            T::hybrid_pressure_ppt_with_config(
                 v_s,
                 ncol,
                 nlev,
@@ -831,7 +832,7 @@ fn hybrid_pressure_ppuv<'py>(
     );
     let (u_b, v_b, ncol, nlev) = borrow_2d_uv(py, u, v)?;
     let pair = dispatch_float_2pair!(py, u_b.as_slice(), v_b.as_slice(), |u_s, v_s| {
-        fullpos_vertical::hybrid_pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
+        T::hybrid_pressure_ppuv(u_s, v_s, ncol, nlev, ak_s, bk_s, ps_s, tak_s, tbk_s)
     });
     pack_float_pair(py, pair, ncol, nout)
 }
@@ -1141,8 +1142,8 @@ fn gprcp_kappa<'py>(
     let out = dispatch_float_vec!(py, q_b.as_slice(), |q_s| {
         call_tc!(
             tc_opt.as_ref(),
-            fullpos_vertical::gprcp_kappa_with_constants,
-            fullpos_vertical::gprcp_kappa,
+            T::gprcp_kappa_with_constants,
+            T::gprcp_kappa,
             (q_s, ncol, nlev)
         )
     });
@@ -1208,8 +1209,8 @@ fn diagnose_potential_vorticity<'py>(
         let diag = call_tc!(
             detach py,
             tc_opt.as_ref(),
-            fullpos_vertical::diagnose_potential_vorticity_with_constants,
-            fullpos_vertical::diagnose_potential_vorticity,
+            T::diagnose_potential_vorticity_with_constants,
+            T::diagnose_potential_vorticity,
             (
                 ncol, nlev, u_s, v_s, t_s, vo_s, tm_s, tl_s, spm_s, spl_s, kap_s, ak_s, bk_s,
                 ps_s, cor_s,
@@ -1272,7 +1273,7 @@ fn pressure_ppgeop<'py>(
     let out = dispatch_f32_f64!(use_f32, |T| {
         let (t_s, q_s) = (T::from_2d(&t_b)?, T::opt_2d(&q_b)?);
         let res = detach_scoped(py, || {
-            fullpos_vertical::pressure_ppgeop_with_config(
+            T::pressure_ppgeop_with_config(
                 t_s,
                 q_s,
                 ncol,
@@ -1344,7 +1345,7 @@ fn column_pressure_ppgeop<'py>(
     let out = dispatch_f32_f64!(use_f32, |T| {
         let (t_s, q_s) = (T::from_2d(&t_b)?, T::opt_2d(&q_b)?);
         let res = detach_scoped(py, || {
-            fullpos_vertical::column_pressure_ppgeop_with_config(
+            T::column_pressure_ppgeop_with_config(
                 t_s,
                 q_s,
                 ncol,
@@ -1407,7 +1408,7 @@ fn diagnose_msl_pressure<'py>(
             T::opt_1d(&t0_b)?,
         );
         let res = detach_scoped(py, || {
-            fullpos_vertical::diagnose_msl_with_config(
+            T::diagnose_msl_with_config(
                 ps_s,
                 orog_s,
                 ts_s,
@@ -1462,8 +1463,8 @@ fn diagnose_relative_humidity<'py>(
         let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
             call_tc!(
                 tc_opt.as_ref(),
-                fullpos_vertical::gprh_hybrid_with_constants,
-                fullpos_vertical::gprh_hybrid,
+                T::gprh_hybrid_with_constants,
+                T::gprh_hybrid,
                 (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, water_only, clip, rh_min, rh_max)
             )
         });
@@ -1484,8 +1485,8 @@ fn diagnose_relative_humidity<'py>(
         let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
             call_tc!(
                 tc_opt.as_ref(),
-                fullpos_vertical::gprh_with_constants,
-                fullpos_vertical::gprh,
+                T::gprh_with_constants,
+                T::gprh,
                 (t_s, q_s, p_s, ncol, nlev, p_is_1d, water_only, clip, rh_min, rh_max)
             )
         });
@@ -1715,7 +1716,7 @@ fn diagnose_tropopause_pressure<'py>(
         Ok(dispatch_f32_f64!(use_f32, |T| {
             let (t_s, q_s) = (T::from_2d(&t_b)?, T::opt_2d(&q_b)?);
             let r = detach_scoped(py, || {
-                fullpos_vertical::diagnose_tropopause_hybrid_with_config(
+                T::diagnose_tropopause_hybrid_with_config(
                     t_s,
                     q_s,
                     ncol,
@@ -1756,7 +1757,7 @@ fn diagnose_tropopause_pressure<'py>(
         Ok(dispatch_f32_f64!(use_f32, |T| {
             let (t_s, q_s) = (T::from_2d(&t_b)?, T::opt_2d(&q_b)?);
             let r = detach_scoped(py, || {
-                fullpos_vertical::diagnose_tropopause_pressure_with_config(
+                T::diagnose_tropopause_pressure_with_config(
                     t_s,
                     q_s,
                     p_s,
@@ -1796,7 +1797,7 @@ fn pressure_ppvvel<'py>(
         ps,
         levels,
         |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
-            fullpos_vertical::pressure_ppvvel(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, omega_over_p)
+            T::pressure_ppvvel(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, omega_over_p)
         }
     )
 }
@@ -1822,17 +1823,7 @@ fn column_pressure_ppvvel<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            fullpos_vertical::column_pressure_ppvvel(
-                v_s,
-                ncol,
-                nlev,
-                nout,
-                ak_s,
-                bk_s,
-                ps_s,
-                tgt_s,
-                omega_over_p,
-            )
+            T::column_pressure_ppvvel(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s, omega_over_p)
         }
     )
 }
@@ -1877,8 +1868,8 @@ fn convert_vertical_velocity<'py>(
             T::into_owned(call_tc!(
                 detach py,
                 tc_opt.as_ref(),
-                fullpos_vertical::convert_vertical_velocity_hybrid_with_constants,
-                fullpos_vertical::convert_vertical_velocity_hybrid,
+                T::convert_vertical_velocity_hybrid_with_constants,
+                T::convert_vertical_velocity_hybrid,
                 (v_s, t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s, to_geometric_w)
             ))
         });
@@ -1902,8 +1893,8 @@ fn convert_vertical_velocity<'py>(
             T::into_owned(call_tc!(
                 detach py,
                 tc_opt.as_ref(),
-                fullpos_vertical::convert_vertical_velocity_with_constants,
-                fullpos_vertical::convert_vertical_velocity,
+                T::convert_vertical_velocity_with_constants,
+                T::convert_vertical_velocity,
                 (v_s, t_s, q_s, p_s, ncol, nlev, p_is_1d, to_geometric_w)
             ))
         });
@@ -1965,7 +1956,7 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
                 T::opt_2d(&qi_b)?,
             );
             let res = detach_scoped(py, || {
-                fullpos_vertical::ppthpw_hybrid_with_config(
+                T::ppthpw_hybrid_with_config(
                     t_s,
                     q_s,
                     ql_s,
@@ -2008,7 +1999,7 @@ fn diagnose_wet_bulb_potential_temperature<'py>(
                 T::opt_2d(&qi_b)?,
             );
             let res = detach_scoped(py, || {
-                fullpos_vertical::ppthpw_with_config(
+                T::ppthpw_with_config(
                     t_s,
                     q_s,
                     ql_s,
@@ -2172,7 +2163,7 @@ fn diagnose_cape_cin<'py>(
         Ok(dispatch_f32_f64!(use_f32, |T| {
             let (t_s, q_s) = (T::from_2d(&t_b)?, T::from_2d(&q_b)?);
             let r = detach_scoped(py, || {
-                fullpos_vertical::fpcica_hybrid_with_config_and_bounds(
+                T::fpcica_hybrid_with_config_and_bounds(
                     t_s,
                     q_s,
                     ncol,
@@ -2205,7 +2196,7 @@ fn diagnose_cape_cin<'py>(
         Ok(dispatch_f32_f64!(use_f32, |T| {
             let (t_s, q_s) = (T::from_2d(&t_b)?, T::from_2d(&q_b)?);
             let r = detach_scoped(py, || match klevst {
-                Some(k) => fullpos_vertical::fpcincape_with_config_and_bounds(
+                Some(k) => T::fpcincape_with_config_and_bounds(
                     t_s,
                     q_s,
                     p_s,
@@ -2217,7 +2208,7 @@ fn diagnose_cape_cin<'py>(
                     tc_opt.as_ref(),
                     &cape_bounds,
                 ),
-                None => fullpos_vertical::fpcica_with_config_and_bounds(
+                None => T::fpcica_with_config_and_bounds(
                     t_s,
                     q_s,
                     p_s,
@@ -2352,7 +2343,7 @@ fn diagnose_srh<'py>(
                 T::opt_2d(&q_b)?,
             );
             let res = detach_scoped(py, || {
-                fullpos_vertical::diagnose_srh_hybrid_with_bunkers(
+                T::diagnose_srh_hybrid_with_bunkers(
                     u_s,
                     v_s,
                     t_s,
@@ -2392,7 +2383,7 @@ fn diagnose_srh<'py>(
         dispatch_f32_f64!(use_f32, |T| {
             let (u_s, v_s) = (T::from_2d(&u_b)?, T::from_2d(&v_b)?);
             let res = detach_scoped(py, || {
-                fullpos_vertical::diagnose_srh_geopotential_with_bunkers(
+                T::diagnose_srh_geopotential_with_bunkers(
                     u_s,
                     v_s,
                     g_s,
@@ -2437,16 +2428,7 @@ fn pressure_pp2dint<'py>(
         ps,
         levels,
         |v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s| {
-            fullpos_vertical::pressure_pp2dint(
-                v_s,
-                ncol,
-                nlev,
-                ak_s,
-                bk_s,
-                ps_s,
-                lv_s,
-                log_pressure,
-            )
+            T::pressure_pp2dint(v_s, ncol, nlev, ak_s, bk_s, ps_s, lv_s, log_pressure)
         }
     )
 }
@@ -2472,17 +2454,7 @@ fn column_pressure_pp2dint<'py>(
         ps,
         targets,
         |v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s| {
-            fullpos_vertical::column_pressure_pp2dint(
-                v_s,
-                ncol,
-                nlev,
-                nout,
-                ak_s,
-                bk_s,
-                ps_s,
-                tgt_s,
-                log_pressure,
-            )
+            T::column_pressure_pp2dint(v_s, ncol, nlev, nout, ak_s, bk_s, ps_s, tgt_s, log_pressure)
         }
     )
 }
@@ -2513,8 +2485,8 @@ fn cap_saturation_humidity<'py>(
     let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
         call_tc!(
             tc_opt.as_ref(),
-            fullpos_vertical::cap_saturation_humidity_with_constants,
-            fullpos_vertical::cap_saturation_humidity,
+            T::cap_saturation_humidity_with_constants,
+            T::cap_saturation_humidity,
             (t_s, q_s, p_s, ncol, nlev, p_1d)
         )
     });
@@ -2551,8 +2523,8 @@ fn cap_saturation_humidity_hybrid<'py>(
     let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
         call_tc!(
             tc_opt.as_ref(),
-            fullpos_vertical::cap_saturation_humidity_hybrid_with_constants,
-            fullpos_vertical::cap_saturation_humidity_hybrid,
+            T::cap_saturation_humidity_hybrid_with_constants,
+            T::cap_saturation_humidity_hybrid,
             (t_s, q_s, ncol, nlev, ak_s, bk_s, ps_s)
         )
     });
@@ -2582,8 +2554,8 @@ fn gpept<'py>(
         T::into_owned(call_tc!(
             detach py,
             tc_opt.as_ref(),
-            fullpos_vertical::gpept_with_constants,
-            fullpos_vertical::gpept,
+            T::gpept_with_constants,
+            T::gpept,
             (t_s, p_s, th_s, ncol, nlev, p_1d, lneige)
         ))
     });
@@ -2617,8 +2589,8 @@ fn gpept_hybrid<'py>(
         T::into_owned(call_tc!(
             detach py,
             tc_opt.as_ref(),
-            fullpos_vertical::gpept_hybrid_with_constants,
-            fullpos_vertical::gpept_hybrid,
+            T::gpept_hybrid_with_constants,
+            T::gpept_hybrid,
             (t_s, th_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
         ))
     });
@@ -2657,8 +2629,8 @@ fn gpiet<'py>(
         T::into_owned(call_tc!(
             detach py,
             tc_opt.as_ref(),
-            fullpos_vertical::gpiet_with_constants,
-            fullpos_vertical::gpiet,
+            T::gpiet_with_constants,
+            T::gpiet,
             (t_s, q_s, p_s, cp_s, ncol, nlev, p_1d, lneige)
         ))
     });
@@ -2701,8 +2673,8 @@ fn gpiet_hybrid<'py>(
         T::into_owned(call_tc!(
             detach py,
             tc_opt.as_ref(),
-            fullpos_vertical::gpiet_hybrid_with_constants,
-            fullpos_vertical::gpiet_hybrid,
+            T::gpiet_hybrid_with_constants,
+            T::gpiet_hybrid,
             (t_s, q_s, cp_s, ncol, nlev, ak_s, bk_s, ps_s, lneige)
         ))
     });
@@ -2733,8 +2705,8 @@ fn ctvtot<'py>(
     let out = dispatch_float_2vec!(py, t_b.as_slice(), q_b.as_slice(), |t_s, q_s| {
         call_tc!(
             tc_opt.as_ref(),
-            fullpos_vertical::ctvtot_with_constants,
-            fullpos_vertical::ctvtot,
+            T::ctvtot_with_constants,
+            T::ctvtot,
             (t_s, q_s, to_virtual)
         )
     });

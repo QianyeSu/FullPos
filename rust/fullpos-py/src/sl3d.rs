@@ -7,17 +7,6 @@
 //! - `Sl3dPlan` (`from_pressure`, `from_hybrid`, `apply`) for zero-redundant-weight
 //!   multi-variable Dataset interpolation.
 
-use fullpos_vertical::sl3d::{
-    apply_qm_limiter as rs_apply_qm_limiter,
-    sl3d_interpolate_hybrid_into_with_options as rs_sl3d_interpolate_hybrid_into,
-    sl3d_interpolate_hybrid_many_into_with_options as rs_sl3d_interpolate_hybrid_many_into,
-    sl3d_interpolate_hybrid_many_with_options as rs_sl3d_interpolate_hybrid_many,
-    sl3d_interpolate_hybrid_with_options as rs_sl3d_interpolate_hybrid,
-    sl3d_interpolate_pressure_into_with_options as rs_sl3d_interpolate_pressure_into,
-    sl3d_interpolate_pressure_many_into_with_options as rs_sl3d_interpolate_pressure_many_into,
-    sl3d_interpolate_pressure_many_with_options as rs_sl3d_interpolate_pressure_many,
-    sl3d_interpolate_pressure_with_options as rs_sl3d_interpolate_pressure,
-};
 use fullpos_vertical::{
     Sl3dApplyOptions, Sl3dBounds, Sl3dComadWeights, Sl3dHorizontalGrid, Sl3dMethod, Sl3dPlan,
     Sl3dStencil,
@@ -27,8 +16,9 @@ use pyo3::prelude::*;
 use crate::ffi::{
     borrow_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_mut_c_array, borrow_nd_c,
     dispatch_f32_f64, into_c_pyarray2, into_pyarray1, into_pyarray_1d_or_2d, into_pyarray_float_2d,
-    is_f32_ndarray, value_err, Buf1D, BufND, FfiFloat, FloatSlice, OwnedFloatVec,
+    is_f32_ndarray, value_err, Buf1D, BufND, FloatSlice, OwnedFloatVec,
 };
+use crate::vertical_dispatch::VerticalDispatch;
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
 enum ComadInput<'py> {
@@ -296,7 +286,7 @@ fn build_horiz_grid(
         .map_err(error_to_py)
 }
 
-fn out_to_py<'py, T: FfiFloat>(
+fn out_to_py<'py, T: VerticalDispatch>(
     py: Python<'py>,
     out: Vec<T>,
     batch_fields: bool,
@@ -347,7 +337,7 @@ fn borrow_target_coords<'py>(
     ))
 }
 
-fn borrow_many_fields<'py, T: FfiFloat>(
+fn borrow_many_fields<'py, T: VerticalDispatch>(
     py: Python<'py>,
     fields: &[Bound<'py, PyAny>],
     batched: bool,
@@ -384,7 +374,7 @@ fn borrow_many_fields<'py, T: FfiFloat>(
     Ok((bufs, common_nbatch.unwrap_or(1), common_nlev.unwrap_or(0)))
 }
 
-fn collect_field_slices<'a, T: FfiFloat>(
+fn collect_field_slices<'a, T: VerticalDispatch>(
     bufs: &'a [BufND<'_, T>],
     nbatch: usize,
     field_len: usize,
@@ -407,7 +397,7 @@ pub(crate) struct PySl3dPlan {
 
 impl PySl3dPlan {
     #[allow(clippy::too_many_arguments)]
-    fn apply_typed<'py, T: FfiFloat>(
+    fn apply_typed<'py, T: VerticalDispatch>(
         &self,
         py: Python<'py>,
         data: &Bound<'py, PyAny>,
@@ -434,14 +424,15 @@ impl PySl3dPlan {
                 .as_slice_mut()
                 .map_err(|e| value_err(format!("out buffer error: {e}")))?;
             detach_scoped(py, || {
-                self.inner
-                    .apply_batch_into_with_options(s, nbatch, out_slice, opts)
+                T::sl3d_plan_apply_batch_into_with_options(&self.inner, s, nbatch, out_slice, opts)
             })
             .map_err(error_to_py)?;
             return Ok(out_arr.clone());
         }
-        let out_vec = detach_scoped(py, || self.inner.apply_batch_with_options(s, nbatch, opts))
-            .map_err(error_to_py)?;
+        let out_vec = detach_scoped(py, || {
+            T::sl3d_plan_apply_batch_with_options(&self.inner, s, nbatch, opts)
+        })
+        .map_err(error_to_py)?;
         out_to_py(py, out_vec, batched, nbatch, out_pts)
     }
 }
@@ -620,7 +611,7 @@ impl PySl3dPlan {
         );
         let comad_w = comad_buf.as_weights();
         let inner = detach_scoped(py, || {
-            Sl3dPlan::from_hybrid_with_comad(
+            f64::sl3d_plan_from_hybrid_with_comad(
                 &s.grid, ak_s, bk_s, sp_s, nlev, qlat_s, qlon_s, qlev_s, s.method, s.stencil,
                 log_p, s.bounds, comad_w,
             )
@@ -707,13 +698,13 @@ fn sl3d_apply_qm_limiter<'py>(
     let out = match (field_b.as_slice(), min_b.as_slice(), max_b.as_slice()) {
         (FloatSlice::F32(pxf), FloatSlice::F32(zmin), FloatSlice::F32(zmax)) => OwnedFloatVec::F32(
             detach_scoped(py, || {
-                rs_apply_qm_limiter(pxf, zmin, zmax, vetah_s, nlev, ncol, conserve_vertical)
+                f32::apply_qm_limiter(pxf, zmin, zmax, vetah_s, nlev, ncol, conserve_vertical)
             })
             .map_err(error_to_py)?,
         ),
         (FloatSlice::F64(pxf), FloatSlice::F64(zmin), FloatSlice::F64(zmax)) => OwnedFloatVec::F64(
             detach_scoped(py, || {
-                rs_apply_qm_limiter(pxf, zmin, zmax, vetah_s, nlev, ncol, conserve_vertical)
+                f64::apply_qm_limiter(pxf, zmin, zmax, vetah_s, nlev, ncol, conserve_vertical)
             })
             .map_err(error_to_py)?,
         ),
@@ -722,7 +713,7 @@ fn sl3d_apply_qm_limiter<'py>(
     into_pyarray_float_2d(py, out, nlev, ncol)
 }
 
-fn sl3d_pressure_typed<'py, T: FfiFloat>(
+fn sl3d_pressure_typed<'py, T: VerticalDispatch>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
     batched: bool,
@@ -749,7 +740,7 @@ fn sl3d_pressure_typed<'py, T: FfiFloat>(
             .as_slice_mut()
             .map_err(|e| value_err(format!("out buffer error: {e}")))?;
         detach_scoped(py, || {
-            rs_sl3d_interpolate_pressure_into(
+            T::sl3d_interpolate_pressure_into_with_options(
                 d_s,
                 nbatch,
                 tgt.grid,
@@ -770,7 +761,7 @@ fn sl3d_pressure_typed<'py, T: FfiFloat>(
         return Ok(out_arr.clone());
     }
     let out_vec = detach_scoped(py, || {
-        rs_sl3d_interpolate_pressure(
+        T::sl3d_interpolate_pressure_with_options(
             d_s,
             nbatch,
             tgt.grid,
@@ -923,7 +914,7 @@ define_sl3d_interp_fn! {
     }
 }
 
-fn many_outs_to_py<'py, T: FfiFloat>(
+fn many_outs_to_py<'py, T: VerticalDispatch>(
     py: Python<'py>,
     outs: Vec<Vec<T>>,
     n_fields: usize,
@@ -949,7 +940,7 @@ fn many_outs_to_py<'py, T: FfiFloat>(
     Ok(result)
 }
 
-fn borrow_many_outs<'py, T: FfiFloat>(
+fn borrow_many_outs<'py, T: VerticalDispatch>(
     outs: &'py [Bound<'py, PyAny>],
     n_fields: usize,
     nbatch: usize,
@@ -976,7 +967,7 @@ fn borrow_many_outs<'py, T: FfiFloat>(
     Ok(rws)
 }
 
-fn collect_mut_out_slices<'a, T: FfiFloat>(
+fn collect_mut_out_slices<'a, T: VerticalDispatch>(
     rws: &'a mut [numpy::PyReadwriteArrayDyn<'_, T>],
     nbatch: usize,
     out_pts: usize,
@@ -1002,7 +993,7 @@ fn collect_mut_out_slices<'a, T: FfiFloat>(
     Ok(slices)
 }
 
-fn sl3d_pressure_many_typed<'py, T: FfiFloat>(
+fn sl3d_pressure_many_typed<'py, T: VerticalDispatch>(
     py: Python<'py>,
     fields: &[Bound<'py, PyAny>],
     batched: bool,
@@ -1019,7 +1010,7 @@ fn sl3d_pressure_many_typed<'py, T: FfiFloat>(
             let mut rws = borrow_many_outs::<T>(&out_list, fields.len(), nbatch, out_pts)?;
             let mut out_slices = collect_mut_out_slices(&mut rws, nbatch, out_pts)?;
             detach_scoped(py, || {
-                rs_sl3d_interpolate_pressure_many_into(
+                T::sl3d_interpolate_pressure_many_into_with_options(
                     &slices,
                     tgt.grid,
                     lev_s,
@@ -1040,7 +1031,7 @@ fn sl3d_pressure_many_typed<'py, T: FfiFloat>(
         return Ok(out_list);
     }
     let outs = detach_scoped(py, || {
-        rs_sl3d_interpolate_pressure_many(
+        T::sl3d_interpolate_pressure_many_with_options(
             &slices,
             tgt.grid,
             lev_s,
@@ -1095,7 +1086,7 @@ define_sl3d_interp_fn! {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
+fn sl3d_hybrid_many_typed<'py, T: VerticalDispatch>(
     py: Python<'py>,
     fields: &[Bound<'py, PyAny>],
     sp: &Bound<'py, PyAny>,
@@ -1122,7 +1113,7 @@ fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
             let mut rws = borrow_many_outs::<T>(&out_list, fields.len(), nbatch, out_pts)?;
             let mut out_slices = collect_mut_out_slices(&mut rws, nbatch, out_pts)?;
             detach_scoped(py, || {
-                rs_sl3d_interpolate_hybrid_many_into(
+                T::sl3d_interpolate_hybrid_many_into_with_options(
                     &slices,
                     nlev,
                     tgt.grid,
@@ -1146,7 +1137,7 @@ fn sl3d_hybrid_many_typed<'py, T: FfiFloat>(
         return Ok(out_list);
     }
     let outs = detach_scoped(py, || {
-        rs_sl3d_interpolate_hybrid_many(
+        T::sl3d_interpolate_hybrid_many_with_options(
             &slices,
             nlev,
             tgt.grid,
@@ -1199,7 +1190,7 @@ define_sl3d_interp_fn! {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sl3d_hybrid_typed<'py, T: FfiFloat>(
+fn sl3d_hybrid_typed<'py, T: VerticalDispatch>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
     sp: &Bound<'py, PyAny>,
@@ -1224,7 +1215,7 @@ fn sl3d_hybrid_typed<'py, T: FfiFloat>(
             .as_slice_mut()
             .map_err(|e| value_err(format!("out buffer error: {e}")))?;
         detach_scoped(py, || {
-            rs_sl3d_interpolate_hybrid_into(
+            T::sl3d_interpolate_hybrid_into_with_options(
                 d_s,
                 nbatch,
                 nlev,
@@ -1249,7 +1240,7 @@ fn sl3d_hybrid_typed<'py, T: FfiFloat>(
         return Ok(out_arr.clone());
     }
     let out_vec = detach_scoped(py, || {
-        rs_sl3d_interpolate_hybrid(
+        T::sl3d_interpolate_hybrid_with_options(
             d_s,
             nbatch,
             nlev,

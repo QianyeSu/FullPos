@@ -5,14 +5,6 @@
 use std::collections::HashSet;
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::gravity_wave::orographic::{
-    diagnose_sso_drag_batch_with_constants, diagnose_sso_profile_batch_with_constants,
-    diagnose_sso_setup_batch_with_constants,
-};
-use fullpos_physics::gravity_wave::spectral::{
-    diagnose_spectral_gwd_batch_with_constants,
-    diagnose_spectral_gwd_simplified_batch_with_constants,
-};
 use fullpos_physics::gravity_wave::{
     compute_gwd_levels_from_pressure, GravityWaveConfig as RustGravityWaveConfig,
     GravityWaveConstants as RustGravityWaveConstants, GwdLevels as RustGwdLevels,
@@ -24,8 +16,9 @@ use pyo3::types::{PyBool, PyDict, PyMapping, PyTuple};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, dispatch_f32_f64, extract_mapping_items, extract_opt_1d_f64, extract_opt_f64,
-    extract_opt_u64, type_name_str, unknown_key_err, value_err, FfiFloat,
+    extract_opt_u64, type_name_str, unknown_key_err, value_err,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::physics_convection::{borrow_req_elem, parse_idx_arg, set_arrays};
@@ -848,7 +841,7 @@ fn extract_gwd_levels(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sso_setup_typed<'py, T: FfiFloat>(
+fn run_sso_setup_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     u: &Bound<'py, PyAny>,
@@ -883,7 +876,7 @@ fn run_sso_setup_typed<'py, T: FfiFloat>(
     let (fs, hs, ss) = (slices_of(&full), slices_of(&half), slices_of(&sfc));
     let ld_s = ld_opt.as_ref().map(|v| v[0].as_slice());
     let res = detach_scoped(py, || {
-        diagnose_sso_setup_batch_with_constants(
+        T::diagnose_sso_setup_batch_with_constants(
             hs[0],
             fs[3],
             fs[1],
@@ -948,7 +941,7 @@ fn run_sso_setup_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sso_profile_typed<'py, T: FfiFloat>(
+fn run_sso_profile_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p_h: &Bound<'py, PyAny>,
     rho: &Bound<'py, PyAny>,
@@ -1009,7 +1002,7 @@ fn run_sso_profile_typed<'py, T: FfiFloat>(
     let (hs, sf, su) = (slices_of(&half), slices_of(&sfc_f), slices_of(&sfc_u));
     let ld_s = ld_opt.as_ref().map(|v| v[0].as_slice());
     let res = detach_scoped(py, || {
-        diagnose_sso_profile_batch_with_constants(
+        T::diagnose_sso_profile_batch_with_constants(
             hs[0],
             hs[1],
             hs[2],
@@ -1035,7 +1028,7 @@ fn run_sso_profile_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sso_drag_typed<'py, T: FfiFloat>(
+fn run_sso_drag_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p_h: &Bound<'py, PyAny>,
     p: &Bound<'py, PyAny>,
@@ -1069,7 +1062,7 @@ fn run_sso_drag_typed<'py, T: FfiFloat>(
     )?;
     let (fs, hs, ss) = (slices_of(&full), slices_of(&half), slices_of(&sfc));
     let res = detach_scoped(py, || {
-        diagnose_sso_drag_batch_with_constants(
+        T::diagnose_sso_drag_batch_with_constants(
             hs[0],
             fs[0],
             fs[1],
@@ -1116,7 +1109,7 @@ fn run_sso_drag_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_spectral_gwd_typed<'py, T: FfiFloat>(
+fn run_spectral_gwd_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     u: &Bound<'py, PyAny>,
@@ -1170,7 +1163,7 @@ fn run_spectral_gwd_typed<'py, T: FfiFloat>(
         .map(|(sh, sp_st)| (sh[0].as_slice(), sp_st[0].as_slice(), sp_st[1].as_slice()));
 
     let res = detach_scoped(py, || {
-        diagnose_spectral_gwd_batch_with_constants(
+        T::diagnose_spectral_gwd_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],
@@ -1209,7 +1202,7 @@ fn run_spectral_gwd_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_spectral_gwd_simplified_typed<'py, T: FfiFloat>(
+fn run_spectral_gwd_simplified_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     u: &Bound<'py, PyAny>,
@@ -1233,7 +1226,7 @@ fn run_spectral_gwd_simplified_typed<'py, T: FfiFloat>(
     let (fs, hs, ss) = (slices_of(&full), slices_of(&half), slices_of(&sfc));
 
     let res = detach_scoped(py, || {
-        diagnose_spectral_gwd_simplified_batch_with_constants(
+        T::diagnose_spectral_gwd_simplified_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],

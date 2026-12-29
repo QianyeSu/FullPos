@@ -3,12 +3,16 @@
 
 use fullpos_core::FullposFloat;
 use fullpos_horizontal::frame::{
-    frame_count_2d, frame_count_reduced, frame_expand_2d_batch, frame_expand_reduced_batch,
-    frame_extract_2d_batch, frame_extract_reduced_batch, frame_indices_2d as rs_frame_indices_2d,
-    frame_indices_reduced as rs_frame_indices_reduced, frame_mask_2d_batch,
-    frame_mask_reduced_batch,
+    frame_count_2d, frame_count_reduced, frame_indices_2d as rs_frame_indices_2d,
+    frame_indices_reduced as rs_frame_indices_reduced,
 };
 use fullpos_horizontal::vector::ZeroAllocFloat;
+use fullpos_horizontal::{
+    frame_expand_2d_batch_f32, frame_expand_2d_batch_f64, frame_expand_reduced_batch_f32,
+    frame_expand_reduced_batch_f64, frame_extract_2d_batch_f32, frame_extract_2d_batch_f64,
+    frame_extract_reduced_batch_f32, frame_extract_reduced_batch_f64, frame_mask_2d_batch_f32,
+    frame_mask_2d_batch_f64, frame_mask_reduced_batch_f32, frame_mask_reduced_batch_f64,
+};
 use numpy::{IntoPyArray, PyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -18,6 +22,129 @@ use crate::ffi::{
     is_f32_ndarray, leading_count, parse_pos_usize, value_err, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
+
+trait FrameDispatch: FfiFloat + ZeroAllocFloat {
+    fn mask_2d(
+        v: &[Self],
+        n: usize,
+        ny: usize,
+        nx: usize,
+        f: usize,
+        fill: Self,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn extract_2d(
+        v: &[Self],
+        n: usize,
+        ny: usize,
+        nx: usize,
+        f: usize,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn expand_2d(
+        v: &[Self],
+        n: usize,
+        ny: usize,
+        nx: usize,
+        f: usize,
+        fill: Self,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn mask_red(
+        v: &[Self],
+        n: usize,
+        pl: &[usize],
+        f: usize,
+        fill: Self,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn extract_red(v: &[Self], n: usize, pl: &[usize], f: usize)
+        -> fullpos_core::Result<Vec<Self>>;
+    fn expand_red(
+        v: &[Self],
+        n: usize,
+        pl: &[usize],
+        f: usize,
+        fill: Self,
+    ) -> fullpos_core::Result<Vec<Self>>;
+}
+
+macro_rules! impl_frame_dispatch {
+    ($T:ty, $m2:ident, $e2:ident, $x2:ident, $mr:ident, $er:ident, $xr:ident) => {
+        impl FrameDispatch for $T {
+            fn mask_2d(
+                v: &[$T],
+                n: usize,
+                ny: usize,
+                nx: usize,
+                f: usize,
+                fill: $T,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $m2(v, n, ny, nx, f, fill)
+            }
+            fn extract_2d(
+                v: &[$T],
+                n: usize,
+                ny: usize,
+                nx: usize,
+                f: usize,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $e2(v, n, ny, nx, f)
+            }
+            fn expand_2d(
+                v: &[$T],
+                n: usize,
+                ny: usize,
+                nx: usize,
+                f: usize,
+                fill: $T,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $x2(v, n, ny, nx, f, fill)
+            }
+            fn mask_red(
+                v: &[$T],
+                n: usize,
+                pl: &[usize],
+                f: usize,
+                fill: $T,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $mr(v, n, pl, f, fill)
+            }
+            fn extract_red(
+                v: &[$T],
+                n: usize,
+                pl: &[usize],
+                f: usize,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $er(v, n, pl, f)
+            }
+            fn expand_red(
+                v: &[$T],
+                n: usize,
+                pl: &[usize],
+                f: usize,
+                fill: $T,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $xr(v, n, pl, f, fill)
+            }
+        }
+    };
+}
+
+impl_frame_dispatch!(
+    f32,
+    frame_mask_2d_batch_f32,
+    frame_extract_2d_batch_f32,
+    frame_expand_2d_batch_f32,
+    frame_mask_reduced_batch_f32,
+    frame_extract_reduced_batch_f32,
+    frame_expand_reduced_batch_f32
+);
+impl_frame_dispatch!(
+    f64,
+    frame_mask_2d_batch_f64,
+    frame_extract_2d_batch_f64,
+    frame_expand_2d_batch_f64,
+    frame_mask_reduced_batch_f64,
+    frame_extract_reduced_batch_f64,
+    frame_expand_reduced_batch_f64
+);
 
 fn parse_pl(py: Python<'_>, pl_obj: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
     let out = borrow_nonneg_usize_1d(py, pl_obj, "pl", false)?;
@@ -95,7 +222,14 @@ fn frame_mask_2d<'py>(
         values,
         "frame_mask_2d",
         |shape, _, _| Ok(shape.to_vec()),
-        |s, nfields, ny, nx| frame_mask_2d_batch(s, nfields, ny, nx, f, T::from_f64(fill_value)),
+        |s, nfields, ny, nx| <T as FrameDispatch>::mask_2d(
+            s,
+            nfields,
+            ny,
+            nx,
+            f,
+            T::from_f64(fill_value)
+        ),
     ))
 }
 
@@ -118,7 +252,7 @@ fn frame_extract_2d<'py>(
             out.push(n_frame);
             Ok(out)
         },
-        |s, nfields, ny, nx| frame_extract_2d_batch(s, nfields, ny, nx, f),
+        |s, nfields, ny, nx| <T as FrameDispatch>::extract_2d(s, nfields, ny, nx, f),
     ))
 }
 
@@ -153,7 +287,14 @@ fn frame_expand_2d<'py>(
             out.push(nx_u);
             Ok(out)
         },
-        |s, nfields| frame_expand_2d_batch(s, nfields, ny_u, nx_u, f, T::from_f64(fill_value)),
+        |s, nfields| <T as FrameDispatch>::expand_2d(
+            s,
+            nfields,
+            ny_u,
+            nx_u,
+            f,
+            T::from_f64(fill_value)
+        ),
     ))
 }
 
@@ -175,7 +316,13 @@ fn frame_mask_reduced<'py>(
         values,
         "frame_mask_reduced",
         |shape, _| Ok(shape.to_vec()),
-        |s, nfields| frame_mask_reduced_batch(s, nfields, &pl_vec, f, T::from_f64(fill_value)),
+        |s, nfields| <T as FrameDispatch>::mask_red(
+            s,
+            nfields,
+            &pl_vec,
+            f,
+            T::from_f64(fill_value)
+        ),
     ))
 }
 
@@ -199,7 +346,7 @@ fn frame_extract_reduced<'py>(
             let n_frame = frame_count_reduced(&pl_vec, f).map_err(error_to_py)?;
             Ok(replace_tail_dim(shape, n_frame))
         },
-        |s, nfields| frame_extract_reduced_batch(s, nfields, &pl_vec, f),
+        |s, nfields| <T as FrameDispatch>::extract_red(s, nfields, &pl_vec, f),
     ))
 }
 
@@ -222,7 +369,13 @@ fn frame_expand_reduced<'py>(
         values,
         "frame_expand_reduced",
         |shape, _| Ok(replace_tail_dim(shape, npoints)),
-        |s, nfields| frame_expand_reduced_batch(s, nfields, &pl_vec, f, T::from_f64(fill_value)),
+        |s, nfields| <T as FrameDispatch>::expand_red(
+            s,
+            nfields,
+            &pl_vec,
+            f,
+            T::from_f64(fill_value)
+        ),
     ))
 }
 

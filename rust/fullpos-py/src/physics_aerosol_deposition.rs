@@ -3,14 +3,7 @@
 
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::aerosol_deposition::{
-    diagnose_aerosol_dry_deposition_velocity_batch_with_constants,
-    diagnose_aerosol_gravitational_settling_batch_with_constants,
-    diagnose_drydep_laminar_resistance_batch_with_constants,
-    diagnose_drydep_season_landuse_batch_with_constants,
-    diagnose_drydep_surface_resistance_batch_with_constants,
-    diagnose_eqsam4clim_batch_with_constants, diagnose_eqsam4clim_ifs_batch_with_constants,
-    diagnose_gas_dry_deposition_velocity_batch_with_constants, AerosolDryDepScheme,
-    DryDepSeasonScheme, DryDepositionConstants as RustDryDepositionConstants,
+    AerosolDryDepScheme, DryDepSeasonScheme, DryDepositionConstants as RustDryDepositionConstants,
     Eqsam4ClimConstants as RustEqsam4ClimConstants, GasDryDepScheme, LaminarResScheme,
     SurfResScheme,
 };
@@ -22,8 +15,9 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64, into_pyarray_dyn,
-    unknown_key_err, value_err, BufND, FfiFloat,
+    unknown_key_err, value_err, BufND,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -586,7 +580,7 @@ fn parse_gas_scheme(obj: Option<&Bound<'_, PyAny>>) -> PyResult<GasDryDepScheme>
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_eqsam4clim_typed<'py, T: FfiFloat>(
+fn run_eqsam4clim_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     temperature: &Bound<'py, PyAny>,
@@ -637,7 +631,7 @@ fn run_eqsam4clim_typed<'py, T: FfiFloat>(
     let r = slices_of(&req);
     let o = opt_slices_of(&opt);
     let b = detach_scoped(py, || {
-        diagnose_eqsam4clim_batch_with_constants(
+        T::diagnose_eqsam4clim_batch_with_constants(
             r[0],
             r[1],
             r[2],
@@ -791,7 +785,7 @@ struct EqsamIfsRawInputs<'a, 'py> {
 }
 
 #[inline(never)]
-fn run_eqsam4clim_ifs_typed<'py, T: FfiFloat>(
+fn run_eqsam4clim_ifs_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     inp: &EqsamIfsRawInputs<'_, 'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -810,7 +804,7 @@ fn run_eqsam4clim_ifs_typed<'py, T: FfiFloat>(
         (inp.dt, inp.trop_offset, inp.tc.as_ref(), inp.ec.as_ref());
 
     let b = detach_scoped(py, || {
-        diagnose_eqsam4clim_ifs_batch_with_constants(
+        T::diagnose_eqsam4clim_ifs_batch_with_constants(
             r[0],
             r[1],
             r[2],
@@ -1047,7 +1041,7 @@ fn physics_diagnose_eqsam4clim_ifs<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_vgrav_typed<'py, T: FfiFloat>(
+fn run_vgrav_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     diameter: &Bound<'py, PyAny>,
     sigma: &Bound<'py, PyAny>,
@@ -1070,7 +1064,7 @@ fn run_vgrav_typed<'py, T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     let out = detach_scoped(py, || {
-        diagnose_aerosol_gravitational_settling_batch_with_constants(
+        T::diagnose_aerosol_gravitational_settling_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1117,7 +1111,7 @@ fn physics_diagnose_aerosol_gravitational_settling<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_aer_drydep_typed<'py, T: FfiFloat>(
+fn run_aer_drydep_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     season_we: &Bound<'py, PyAny>,
     veg_zh: &Bound<'py, PyAny>,
@@ -1162,7 +1156,7 @@ fn run_aer_drydep_typed<'py, T: FfiFloat>(
     let veg_zh_s = veg_zh_b.as_slice();
     let veg_ifs_s = veg_ifs_b.as_ref().map(BufND::as_slice);
     let batch = detach_scoped(py, || {
-        diagnose_aerosol_dry_deposition_velocity_batch_with_constants(
+        T::diagnose_aerosol_dry_deposition_velocity_batch_with_constants(
             season_s,
             veg_zh_s,
             r[0],
@@ -1260,7 +1254,7 @@ fn physics_diagnose_aerosol_dry_deposition_velocity<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_season_typed<'py, T: FfiFloat>(
+fn run_season_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     lat: &Bound<'py, PyAny>,
     tile: &Bound<'py, PyAny>,
@@ -1277,7 +1271,7 @@ fn run_season_typed<'py, T: FfiFloat>(
     let tile_s = tile_b.as_slice();
     let veg_s = veg_b.as_slice();
     let b = detach_scoped(py, || {
-        diagnose_drydep_season_landuse_batch_with_constants(
+        T::diagnose_drydep_season_landuse_batch_with_constants(
             lat_s,
             tile_s,
             veg_s,
@@ -1326,7 +1320,7 @@ fn physics_diagnose_drydep_season_landuse<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_laminar_typed<'py, T: FfiFloat>(
+fn run_laminar_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     ustar: &Bound<'py, PyAny>,
     diffusivity_ratio: &Bound<'py, PyAny>,
@@ -1353,7 +1347,7 @@ fn run_laminar_typed<'py, T: FfiFloat>(
     let r = slices_of(&req);
     let o = opt_slices_of(&opt);
     let out = detach_scoped(py, || {
-        diagnose_drydep_laminar_resistance_batch_with_constants(
+        T::diagnose_drydep_laminar_resistance_batch_with_constants(
             r[0],
             r[1],
             o[0],
@@ -1416,7 +1410,7 @@ fn physics_diagnose_drydep_laminar_resistance<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_surf_res_typed<'py, T: FfiFloat>(
+fn run_surf_res_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     ts: &Bound<'py, PyAny>,
     solar_rad: &Bound<'py, PyAny>,
@@ -1457,7 +1451,7 @@ fn run_surf_res_typed<'py, T: FfiFloat>(
     let veg_s = veg_b.as_slice();
     let sea_s = sea_b.as_ref().map(BufND::as_slice);
     let out = detach_scoped(py, || {
-        diagnose_drydep_surface_resistance_batch_with_constants(
+        T::diagnose_drydep_surface_resistance_batch_with_constants(
             r[0],
             r[1],
             r[2],
@@ -1568,7 +1562,7 @@ fn physics_diagnose_drydep_surface_resistance<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_gas_drydep_typed<'py, T: FfiFloat>(
+fn run_gas_drydep_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     tile_fracs: &Bound<'py, PyAny>,
     lat: &Bound<'py, PyAny>,
@@ -1638,7 +1632,7 @@ fn run_gas_drydep_typed<'py, T: FfiFloat>(
     let ust_s = ust_b.as_slice();
 
     let out = detach_scoped(py, || {
-        diagnose_gas_dry_deposition_velocity_batch_with_constants(
+        T::diagnose_gas_dry_deposition_velocity_batch_with_constants(
             tf_s,
             lat_s,
             pcvl_s,

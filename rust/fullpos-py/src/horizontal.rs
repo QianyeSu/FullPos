@@ -11,60 +11,21 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fullpos_core::constants::{RA, RDTDZ1};
-use fullpos_core::{
-    apply_optional_mask_to_nan, healpix_reorder_batch as rs_healpix_reorder_batch, FullposError,
-    HealpixGridSpec, HealpixOrder, ThermodynamicConstants,
-};
+use fullpos_core::{FullposError, HealpixGridSpec, HealpixOrder, ThermodynamicConstants};
 use fullpos_horizontal::{
-    apply_conservative_2nd_batch_with_mode as rs_apply_conservative_2nd_batch_with_mode,
-    apply_conservative_2nd_single_with_mode as rs_apply_conservative_2nd_single_with_mode,
-    apply_conservative_batch_with_mode as rs_apply_conservative_batch_with_mode,
-    apply_conservative_single_with_mode as rs_apply_conservative_single_with_mode,
-    apply_csr_batch as rs_apply_csr_batch, apply_csr_into_slice as rs_apply_csr_into_slice,
-    apply_knn_batch_with_options as rs_apply_knn_batch_with_options,
-    apply_knn_single_with_options as rs_apply_knn_single_with_options,
-    apply_mass_weighted_conservative_batch as rs_apply_mass_weighted_conservative_batch,
-    apply_quadratic12_monotonic_stencil_batch as rs_apply_quadratic12_monotonic_stencil_batch,
-    apply_restructure_batch as rs_apply_restructure_batch,
-    apply_restructure_single as rs_apply_restructure_single,
-    apply_voronoi_batch_with_mode as rs_apply_voronoi_batch_with_mode,
-    apply_voronoi_single_with_mode as rs_apply_voronoi_single_with_mode,
-    apply_voronoi_stats_batch_with_mode as rs_apply_voronoi_stats_batch_with_mode,
-    apply_voronoi_stats_single_with_mode as rs_apply_voronoi_stats_single_with_mode,
     calculate_cell_longest_diagonal_with_figure as rs_calculate_cell_longest_diagonal_with_figure,
-    clip_physical_field as rs_clip_physical_field,
-    correct_surface_orography_with_constants as rs_correct_surface_orography_with_constants,
-    diagnose_sim_ref_max as rs_diagnose_sim_ref_max,
-    diagnose_simulated_reflectivity as rs_diagnose_simulated_reflectivity,
-    diagnose_surface_achmt_with_constants as rs_diagnose_surface_achmt_with_constants,
-    extract_healpix_same_nside_csr as rs_extract_healpix_same_nside_csr,
-    fpavg_kernel as rs_fpavg_kernel, fphor12_clip as rs_fphor12_clip,
-    fpint12_kernel as rs_fpint12_kernel, fpint4_kernel as rs_fpint4_kernel,
-    fpint4x_kernel as rs_fpint4x_kernel, fpnear_kernel as rs_fpnear_kernel,
-    global_conservative_cache, global_healpix_cache, global_horizontal_cache, global_knn_cache,
-    global_restructure_cache, global_voronoi_cache, grid_cell_areas as rs_grid_cell_areas,
-    grid_to_healpix_batch as rs_grid_to_healpix_batch,
-    healpix_interpolate_batch as rs_healpix_interpolate_batch,
-    healpix_interpolate_single as rs_healpix_interpolate_single,
-    healpix_pixel_latlon_rad as rs_healpix_pixel_latlon_rad,
-    healpix_to_healpix_batch as rs_healpix_to_healpix_batch, horizontal_halo_kernel_batch_for_grid,
-    horizontal_halo_kernel_for_grid, horizontal_masked_kernel_batch_field_major_for_grid,
-    horizontal_masked_kernel_for_grid,
-    horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode,
-    horizontal_regular_kernel_batch_for_grid_with_polar_mode,
-    horizontal_regular_kernel_for_grid_with_polar_mode,
-    modify_precipitation_field as rs_modify_precipitation_field,
-    modify_precipitation_field_batch as rs_modify_precipitation_field_batch,
-    rotate_tensor_field as rs_rotate_tensor_field, rotate_vector_field as rs_rotate_vector_field,
-    validate_unrotated_lambert_south_pole, AchmtOptions, ClipFieldOptions, ConservativeGrid,
-    CsrWeights, DistanceWeighting, FeMesh, FeOptions, FePlan, FeProjectionFail, FeQuadMode,
-    Fphor12Mode, Fpint12Inputs, Fpint4Inputs, Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod,
+    extract_healpix_same_nside_csr as rs_extract_healpix_same_nside_csr, global_conservative_cache,
+    global_healpix_cache, global_horizontal_cache, global_knn_cache, global_restructure_cache,
+    global_voronoi_cache, grid_cell_areas as rs_grid_cell_areas,
+    healpix_pixel_latlon_rad as rs_healpix_pixel_latlon_rad, validate_unrotated_lambert_south_pole,
+    AchmtOptions, ClipFieldOptions, ConservativeGrid, CsrWeights, DistanceWeighting, FeDigest256,
+    FeMesh, FeOptions, FePlan, FeProjectionFail, FeQuadMode, Fphor12Mode, Fpint12Inputs,
+    Fpint4Inputs, Fpint4xInputs, HaloKernelInputs, HealpixInterpMethod,
     HorizontalSurfaceConstants as RustHorizontalSurfaceConstants, InterpolationMethod, KnnOptions,
     KnnPick, LsmWeightConfig, MaskedApplyOptions, MassWeightDpInput, MissingValueMode,
     MonotonicMode, OrographyCorrectionOptions, PhysicalFieldKind, PolarMode, ProjectionSpec,
     SimRefMaxOptions, SimReflectivityConfig, SlopeLimiter, SourceRowGrid, SpaceViewSweep,
-    VoronoiConfig, VoronoiStat, ZeroAllocFloat, DEFAULT_CLIMATE_FILTER_DELTA_M,
-    DEFAULT_LSM_WEIGHT_ADJUSTMENT,
+    VoronoiConfig, VoronoiStat, DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
 };
 use numpy::{
     PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArrayDyn,
@@ -82,8 +43,8 @@ use crate::ffi::{
     extract_opt_usize, into_c_pyarray2, into_fortran_pyarray2, into_pyarray1,
     into_pyarray_1d_or_2d, into_pyarray_dyn as into_c_pyarray_nd, is_f32_ndarray, is_f32_ndim,
     normalize_axis, reject_bool_like, unknown_key_err, value_err, Buf1D, Buf2D, BufBoolMask,
-    FfiFloat,
 };
+use crate::horizontal_dispatch::HorizontalDispatch;
 use crate::{detach_scoped, error_to_py, extract_truthy};
 
 #[inline(never)]
@@ -187,7 +148,7 @@ fn parse_grid_and_coords<'py>(
 
 /// Helper to read `pbuf`, `pwxx`, `pwxy` in `T` (`f32` or `f64`) and dispatch `FPINT4`.
 #[allow(clippy::too_many_arguments)]
-fn run_fpint4_typed<'py, T: FfiFloat>(
+fn run_fpint4_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     pbuf_obj: &Bound<'py, PyAny>,
     kl0: &Buf2D<'py, i32>,
@@ -253,7 +214,7 @@ fn run_fpint4_typed<'py, T: FfiFloat>(
             ldml,
             pundef: pundef_t,
         };
-        rs_fpint4_kernel(&inputs)
+        T::fpint4_kernel(&inputs)
     })
     .map_err(error_to_py)?;
 
@@ -308,7 +269,7 @@ fn fpint4_kernel<'py>(
 
 /// Helper to dispatch `FPINT12` for `f32` or `f64`.
 #[allow(clippy::too_many_arguments)]
-fn run_fpint12_typed<'py, T: FfiFloat>(
+fn run_fpint12_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     pbuf_obj: &Bound<'py, PyAny>,
     kl0: &Buf2D<'py, i32>,
@@ -369,7 +330,7 @@ fn run_fpint12_typed<'py, T: FfiFloat>(
             ldml,
             pundef: pundef_t,
         };
-        rs_fpint12_kernel(&inputs)
+        T::fpint12_kernel(&inputs)
     })
     .map_err(error_to_py)?;
 
@@ -427,7 +388,7 @@ fn fpint12_kernel<'py>(
 
 /// Shared typed dispatcher for low-level `FPAVG` and `FPNEAR`.
 #[allow(clippy::too_many_arguments)]
-fn run_fpavg_or_near_typed<'py, T: FfiFloat>(
+fn run_fpavg_or_near_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     pbuf_obj: &Bound<'py, PyAny>,
     ks0: &Buf2D<'py, i32>,
@@ -475,9 +436,9 @@ fn run_fpavg_or_near_typed<'py, T: FfiFloat>(
             pundef: pundef_t,
         };
         if use_near {
-            rs_fpnear_kernel(&inputs)
+            T::fpnear_kernel(&inputs)
         } else {
-            rs_fpavg_kernel(&inputs)
+            T::fpavg_kernel(&inputs)
         }
     })
     .map_err(error_to_py)?;
@@ -564,7 +525,7 @@ fn parse_regular_options(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_horizontal_regular_typed<'py, T: FfiFloat>(
+fn run_horizontal_regular_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -578,7 +539,7 @@ fn run_horizontal_regular_typed<'py, T: FfiFloat>(
     let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_regular_kernel_for_grid_with_polar_mode(
+        T::horizontal_regular_kernel_for_grid_with_polar_mode(
             vals,
             grid,
             src_lats,
@@ -629,7 +590,7 @@ fn horizontal_regular_kernel<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_horizontal_regular_batch_typed<'py, T: FfiFloat>(
+fn run_horizontal_regular_batch_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -645,7 +606,7 @@ fn run_horizontal_regular_batch_typed<'py, T: FfiFloat>(
     validate_batch_fields(&grid, nfields, nsrc)?;
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_regular_kernel_batch_for_grid_with_polar_mode(
+        T::horizontal_regular_kernel_batch_for_grid_with_polar_mode(
             vals,
             nfields,
             grid,
@@ -697,7 +658,7 @@ fn horizontal_regular_kernel_batch<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_horizontal_regular_batch_field_major_typed<'py, T: FfiFloat>(
+fn run_horizontal_regular_batch_field_major_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -713,7 +674,7 @@ fn run_horizontal_regular_batch_field_major_typed<'py, T: FfiFloat>(
     validate_batch_fields(&grid, nfields, nsrc)?;
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
+        T::horizontal_regular_kernel_batch_field_major_for_grid_with_polar_mode(
             vals,
             nfields,
             grid,
@@ -765,7 +726,7 @@ fn horizontal_regular_kernel_batch_field_major<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_regular_batch_field_major_into_typed<'py, T: FfiFloat>(
+fn run_regular_batch_field_major_into_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -800,7 +761,7 @@ fn run_regular_batch_field_major_into_typed<'py, T: FfiFloat>(
             mono,
             parsed_polar,
         )?;
-        plan.apply_batch_field_major_into(vals, nfields, out_slice)
+        T::plan_apply_batch_field_major_into(&plan, vals, nfields, out_slice)
     })
     .map_err(error_to_py)?;
 
@@ -856,7 +817,7 @@ fn parse_halo_options(method: &str, kslwide: i32) -> PyResult<(InterpolationMeth
     Ok((parsed_method, kslwide as usize))
 }
 
-fn run_horizontal_halo_typed<'py, T: FfiFloat>(
+fn run_horizontal_halo_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -869,7 +830,7 @@ fn run_horizontal_halo_typed<'py, T: FfiFloat>(
     let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_halo_kernel_for_grid(
+        T::horizontal_halo_kernel_for_grid(
             vals,
             grid,
             src_lats,
@@ -916,7 +877,7 @@ fn horizontal_halo_kernel<'py>(
     )
 }
 
-fn run_horizontal_halo_batch_typed<'py, T: FfiFloat>(
+fn run_horizontal_halo_batch_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -931,7 +892,7 @@ fn run_horizontal_halo_batch_typed<'py, T: FfiFloat>(
     validate_batch_fields(&grid, nfields, nsrc)?;
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_halo_kernel_batch_for_grid(
+        T::horizontal_halo_kernel_batch_for_grid(
             vals,
             nfields,
             grid,
@@ -980,7 +941,7 @@ fn horizontal_halo_kernel_batch<'py>(
 }
 
 /// Dispatch low-level OpenIFS `FPINT4X` for `f32` or `f64`.
-fn run_fpint4x_typed<'py, T: FfiFloat>(
+fn run_fpint4x_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     pbuf_obj: &Bound<'py, PyAny>,
     kl0: &Buf2D<'py, i32>,
@@ -1022,7 +983,7 @@ fn run_fpint4x_typed<'py, T: FfiFloat>(
             ldmask,
             pundef: pundef_t,
         };
-        rs_fpint4x_kernel(&inputs)
+        T::fpint4x_kernel(&inputs)
     })
     .map_err(error_to_py)?;
 
@@ -1105,7 +1066,7 @@ fn parse_masked_options(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
+fn run_horizontal_masked_regular_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -1120,7 +1081,7 @@ fn run_horizontal_masked_regular_typed<'py, T: FfiFloat>(
     let vals_b = borrow_1d::<T>(py, values, "array", T::DTYPE_NAME)?;
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_masked_kernel_for_grid(
+        T::horizontal_masked_kernel_for_grid(
             vals,
             grid,
             src_lats,
@@ -1213,7 +1174,7 @@ fn horizontal_masked_regular_kernel<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
+fn run_horizontal_masked_regular_batch_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: SourceRowGrid,
@@ -1245,7 +1206,7 @@ fn run_horizontal_masked_regular_batch_typed<'py, T: FfiFloat>(
     };
     let vals = vals_b.as_slice();
     let out = detach_scoped(py, move || {
-        horizontal_masked_kernel_batch_field_major_for_grid(
+        T::horizontal_masked_kernel_batch_field_major_for_grid(
             vals,
             nfields,
             grid,
@@ -1551,7 +1512,7 @@ fn extract_horizontal_surface_bundle(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_correct_surface_orography_typed<'py, T: FfiFloat>(
+fn run_correct_surface_orography_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     source_orography: &Bound<'py, PyAny>,
     target_orography: &Bound<'py, PyAny>,
@@ -1582,7 +1543,7 @@ fn run_correct_surface_orography_typed<'py, T: FfiFloat>(
     let rh2m_s = rh2m_b.as_ref().map(|b| b.as_slice());
 
     let out = detach_scoped(py, move || {
-        rs_correct_surface_orography_with_constants(
+        T::correct_surface_orography_with_constants(
             src_s,
             tgt_s,
             sp_s,
@@ -1693,7 +1654,7 @@ fn correct_surface_orography<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_clip_physical_field_typed<'py, T: FfiFloat>(
+fn run_clip_physical_field_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     kind: PhysicalFieldKind,
@@ -1716,7 +1677,7 @@ fn run_clip_physical_field_typed<'py, T: FfiFloat>(
         sea_val,
         threshold,
     };
-    let out = detach_scoped(py, move || rs_clip_physical_field(vals_s, kind, opts))
+    let out = detach_scoped(py, move || T::clip_physical_field(vals_s, kind, opts))
         .map_err(error_to_py)?;
     into_c_pyarray_nd(py, out, vals_b.shape())
 }
@@ -1768,7 +1729,7 @@ fn clip_physical_field<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_fphor12_clip_typed<'py, T: FfiFloat>(
+fn run_fphor12_clip_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     mode: Fphor12Mode,
@@ -1800,7 +1761,7 @@ fn run_fphor12_clip_typed<'py, T: FfiFloat>(
     let sc_s = sc_b.as_ref().map(|b| b.as_slice());
     let tt_s = tt_b.as_ref().map(|b| b.as_slice());
     let out = detach_scoped(py, move || {
-        rs_fphor12_clip(
+        T::fphor12_clip(
             vals_s,
             mode,
             lsm_s,
@@ -1882,7 +1843,7 @@ fn fphor12_clip<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_diagnose_surface_achmt_typed<'py, T: FfiFloat>(
+fn run_diagnose_surface_achmt_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     t_low: &Bound<'py, PyAny>,
     q_low: &Bound<'py, PyAny>,
@@ -1926,7 +1887,7 @@ fn run_diagnose_surface_achmt_typed<'py, T: FfiFloat>(
     let ps_s = ps_b.as_ref().map(|b| b.as_slice());
 
     let out = detach_scoped(py, move || {
-        rs_diagnose_surface_achmt_with_constants(
+        T::diagnose_surface_achmt_with_constants(
             tl_s,
             ql_s,
             ul_s,
@@ -2039,7 +2000,7 @@ fn sim_ref_max_output_shape(
 }
 
 #[inline(never)]
-fn run_diagnose_sim_ref_max_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_diagnose_sim_ref_max_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     reflectivity: &Bound<'py, PyAny>,
     geopotential: &Bound<'py, PyAny>,
@@ -2075,7 +2036,7 @@ fn run_diagnose_sim_ref_max_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let orog_s = orog_b.as_ref().map(|b| b.as_slice());
 
     let out = detach_scoped(py, move || {
-        rs_diagnose_sim_ref_max(refl_s, geo_s, orog_s, n_outer, nlev, n_inner, opts)
+        T::diagnose_sim_ref_max(refl_s, geo_s, orog_s, n_outer, nlev, n_inner, opts)
     })
     .map_err(error_to_py)?;
     into_c_pyarray_nd(py, out, &out_shape)
@@ -2231,7 +2192,7 @@ fn parse_sim_reflectivity_config(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_diagnose_simulated_reflectivity_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_diagnose_simulated_reflectivity_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
     pressure: &Bound<'py, PyAny>,
@@ -2293,7 +2254,7 @@ fn run_diagnose_simulated_reflectivity_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let rm_s = rm_b.as_ref().map(|b| b.as_slice());
 
     let (mmh_out, dbz_out) = detach_scoped(py, move || {
-        rs_diagnose_simulated_reflectivity(
+        T::diagnose_simulated_reflectivity(
             t_s,
             p_s,
             q_s,
@@ -2375,7 +2336,7 @@ fn diagnose_simulated_reflectivity<'py>(
     Ok(dict.into_any())
 }
 
-fn run_rotate_vector_field_typed<'py, T: FfiFloat>(
+fn run_rotate_vector_field_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -2394,7 +2355,7 @@ fn run_rotate_vector_field_typed<'py, T: FfiFloat>(
         c_b.as_slice(),
         s_b.as_slice(),
     );
-    let (uo, vo) = detach_scoped(py, move || rs_rotate_vector_field(us, vs, cs, ss, inverse))
+    let (uo, vo) = detach_scoped(py, move || T::rotate_vector_field(us, vs, cs, ss, inverse))
         .map_err(error_to_py)?;
     Ok((
         into_c_pyarray_nd(py, uo, shape)?,
@@ -2420,7 +2381,7 @@ fn rotate_vector_field<'py>(
     )
 }
 
-fn run_rotate_tensor_field_typed<'py, T: FfiFloat>(
+fn run_rotate_tensor_field_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     t11: &Bound<'py, PyAny>,
     t12: &Bound<'py, PyAny>,
@@ -2443,7 +2404,7 @@ fn run_rotate_tensor_field_typed<'py, T: FfiFloat>(
         s_b.as_slice(),
     );
     let (o11, o12, o22) = detach_scoped(py, move || {
-        rs_rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse)
+        T::rotate_tensor_field(as_, bs_, ds_, cs, ss, inverse)
     })
     .map_err(error_to_py)?;
     Ok((
@@ -2955,7 +2916,7 @@ fn parse_source_row_grid_and_nfields(
     }
 }
 
-fn modify_precipitation_typed<'py, T: FfiFloat>(
+fn modify_precipitation_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source_pl: Option<&Bound<'py, PyAny>>,
@@ -2967,9 +2928,9 @@ fn modify_precipitation_typed<'py, T: FfiFloat>(
         parse_source_row_grid_and_nfields(py, shape, source_pl, "modify_precipitation_field")?;
     let out = detach_scoped(py, || {
         if is_single {
-            rs_modify_precipitation_field(val_s, &grid)
+            T::modify_precipitation_field(val_s, &grid)
         } else {
-            rs_modify_precipitation_field_batch(val_s, &grid, nfields)
+            T::modify_precipitation_field_batch(val_s, &grid, nfields)
         }
     })
     .map_err(error_to_py)?;
@@ -3003,7 +2964,7 @@ fn grid_cell_areas<'py>(
     Ok(into_pyarray1(py, areas))
 }
 
-fn apply_conservative_typed<'py, T: FfiFloat>(
+fn apply_conservative_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
@@ -3024,9 +2985,9 @@ fn apply_conservative_typed<'py, T: FfiFloat>(
     let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let out = detach_scoped(py, || match nfields_opt {
-        None => rs_apply_conservative_single_with_mode(val_s, src, tgt, mask_s, missing_mode),
+        None => T::apply_conservative_single_with_mode(val_s, src, tgt, mask_s, missing_mode),
         Some(nf) => {
-            rs_apply_conservative_batch_with_mode(val_s, nf, src, tgt, mask_s, missing_mode)
+            T::apply_conservative_batch_with_mode(val_s, nf, src, tgt, mask_s, missing_mode)
         }
     })
     .map_err(error_to_py)?;
@@ -3060,7 +3021,7 @@ fn apply_conservative_batch<'py>(
     )
 }
 
-fn apply_conservative_2nd_typed<'py, T: FfiFloat>(
+fn apply_conservative_2nd_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
@@ -3082,7 +3043,7 @@ fn apply_conservative_2nd_typed<'py, T: FfiFloat>(
     let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let out = detach_scoped(py, || match nfields_opt {
-        None => rs_apply_conservative_2nd_single_with_mode(
+        None => T::apply_conservative_2nd_single_with_mode(
             val_s,
             src,
             tgt,
@@ -3090,7 +3051,7 @@ fn apply_conservative_2nd_typed<'py, T: FfiFloat>(
             limiter,
             missing_mode,
         ),
-        Some(nf) => rs_apply_conservative_2nd_batch_with_mode(
+        Some(nf) => T::apply_conservative_2nd_batch_with_mode(
             val_s,
             nf,
             src,
@@ -3134,7 +3095,7 @@ fn apply_conservative_2nd_batch<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_mass_weighted_typed<'py, T: FfiFloat>(
+fn apply_mass_weighted_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
@@ -3186,7 +3147,7 @@ fn apply_mass_weighted_typed<'py, T: FfiFloat>(
             shared,
         };
         detach_scoped(py, || {
-            rs_apply_mass_weighted_conservative_batch(
+            T::apply_mass_weighted_conservative_batch(
                 val_s,
                 dp_in,
                 nfields,
@@ -3225,7 +3186,7 @@ fn apply_mass_weighted_typed<'py, T: FfiFloat>(
             inner_stride,
         };
         detach_scoped(py, || {
-            rs_apply_mass_weighted_conservative_batch(
+            T::apply_mass_weighted_conservative_batch(
                 val_s,
                 dp_in,
                 nfields,
@@ -3374,7 +3335,7 @@ fn healpix_pixel_latlon_rad<'py>(
     Ok((into_pyarray1(py, lats), into_pyarray1(py, lons)))
 }
 
-fn healpix_reorder_typed<'py, T: FfiFloat>(
+fn healpix_reorder_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     spec: HealpixGridSpec,
@@ -3391,7 +3352,7 @@ fn healpix_reorder_typed<'py, T: FfiFloat>(
     )?;
     let nfields = nfields_opt.unwrap_or(1);
     let out = detach_scoped(py, || {
-        rs_healpix_reorder_batch(val_s, nfields, spec, to_order)
+        T::healpix_reorder_batch(val_s, nfields, spec, to_order)
     })
     .map_err(error_to_py)?;
     into_c_pyarray_nd(py, out, shape)
@@ -3416,7 +3377,7 @@ fn healpix_reorder_batch<'py>(
     )
 }
 
-fn healpix_interpolate_typed<'py, T: FfiFloat>(
+fn healpix_interpolate_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source: HealpixGridSpec,
@@ -3436,7 +3397,7 @@ fn healpix_interpolate_typed<'py, T: FfiFloat>(
     match nfields_opt {
         None => {
             let out = detach_scoped(py, || {
-                rs_healpix_interpolate_single(
+                T::healpix_interpolate_single(
                     val_s,
                     source,
                     target_lats_rad,
@@ -3449,7 +3410,7 @@ fn healpix_interpolate_typed<'py, T: FfiFloat>(
         }
         Some(nf) => {
             let out = detach_scoped(py, || {
-                rs_healpix_interpolate_batch(
+                T::healpix_interpolate_batch(
                     val_s,
                     nf,
                     source,
@@ -3508,7 +3469,7 @@ fn healpix_interpolate_batch<'py>(
     )
 }
 
-fn healpix_to_healpix_typed<'py, T: FfiFloat>(
+fn healpix_to_healpix_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source: HealpixGridSpec,
@@ -3525,7 +3486,7 @@ fn healpix_to_healpix_typed<'py, T: FfiFloat>(
     )?;
     let nfields = nfields_opt.unwrap_or(1);
     let out = detach_scoped(py, || {
-        rs_healpix_to_healpix_batch(val_s, nfields, source, target, method)
+        T::healpix_to_healpix_batch(val_s, nfields, source, target, method)
     })
     .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(
@@ -3560,7 +3521,7 @@ fn healpix_to_healpix_batch<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn grid_to_healpix_typed<'py, T: FfiFloat>(
+fn grid_to_healpix_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     source_lats_rad: &[f64],
@@ -3583,7 +3544,7 @@ fn grid_to_healpix_typed<'py, T: FfiFloat>(
     }
 
     let out = detach_scoped(py, || {
-        rs_grid_to_healpix_batch(
+        T::grid_to_healpix_batch(
             val_s,
             nfields,
             source_grid,
@@ -3844,7 +3805,7 @@ fn borrow_optional_lsm_pair<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn knn_interpolate_typed<'py, T: FfiFloat>(
+fn knn_interpolate_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats: &[f64],
@@ -3882,7 +3843,7 @@ fn knn_interpolate_typed<'py, T: FfiFloat>(
             _ => None,
         };
         match nfields_opt {
-            None => rs_apply_knn_single_with_options(
+            None => T::apply_knn_single_with_options(
                 val_s,
                 src_lats,
                 src_lons,
@@ -3895,7 +3856,7 @@ fn knn_interpolate_typed<'py, T: FfiFloat>(
                 missing_mode,
                 options,
             ),
-            Some(nf) => rs_apply_knn_batch_with_options(
+            Some(nf) => T::apply_knn_batch_with_options(
                 val_s,
                 nf,
                 src_lats,
@@ -4066,7 +4027,7 @@ fn knn_interpolate_batch<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn restructure_typed<'py, T: FfiFloat>(
+fn restructure_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats: &[f64],
@@ -4090,7 +4051,7 @@ fn restructure_typed<'py, T: FfiFloat>(
     let mask_b = borrow_src_mask_for_shape(py, src_mask, nfields_opt, n_src)?;
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let out = detach_scoped(py, || match nfields_opt {
-        None => rs_apply_restructure_single(
+        None => T::apply_restructure_single(
             val_s,
             src_lats,
             src_lons,
@@ -4100,7 +4061,7 @@ fn restructure_typed<'py, T: FfiFloat>(
             mask_s,
             fill_value,
         ),
-        Some(nf) => rs_apply_restructure_batch(
+        Some(nf) => T::apply_restructure_batch(
             val_s,
             nf,
             src_lats,
@@ -4272,7 +4233,7 @@ fn prepare_voronoi_inputs<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn voronoi_dispatch_typed<'py, T: FfiFloat>(
+fn voronoi_dispatch_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats: &[f64],
@@ -4301,10 +4262,10 @@ fn voronoi_dispatch_typed<'py, T: FfiFloat>(
     let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
     let nf = nfields_opt.unwrap_or(1);
     let out = detach_scoped(py, || {
-        let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
+        let masked = T::apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
         let input = masked.as_deref().unwrap_or(val_s);
         match (nfields_opt, stat) {
-            (None, Some(st)) => rs_apply_voronoi_stats_single_with_mode(
+            (None, Some(st)) => T::apply_voronoi_stats_single_with_mode(
                 input,
                 src_lats,
                 src_lons,
@@ -4317,7 +4278,7 @@ fn voronoi_dispatch_typed<'py, T: FfiFloat>(
                 st,
                 missing_mode,
             ),
-            (None, None) => rs_apply_voronoi_single_with_mode(
+            (None, None) => T::apply_voronoi_single_with_mode(
                 input,
                 src_lats,
                 src_lons,
@@ -4329,7 +4290,7 @@ fn voronoi_dispatch_typed<'py, T: FfiFloat>(
                 config,
                 missing_mode,
             ),
-            (Some(nf), Some(st)) => rs_apply_voronoi_stats_batch_with_mode(
+            (Some(nf), Some(st)) => T::apply_voronoi_stats_batch_with_mode(
                 input,
                 nf,
                 src_lats,
@@ -4343,7 +4304,7 @@ fn voronoi_dispatch_typed<'py, T: FfiFloat>(
                 st,
                 missing_mode,
             ),
-            (Some(nf), None) => rs_apply_voronoi_batch_with_mode(
+            (Some(nf), None) => T::apply_voronoi_batch_with_mode(
                 input,
                 nf,
                 src_lats,
@@ -4554,118 +4515,6 @@ define_voronoi_batch_pyfn!(
     stat = "mean"
 );
 
-#[inline]
-fn fe_mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
-
-/// Fast 4-lane ILP 256-bit streaming digest for zero-copy `FePlan` cache lookup in `fullpos-py`.
-#[derive(Debug, Clone, Copy)]
-struct PyFeDigest256 {
-    s0: u64,
-    s1: u64,
-    s2: u64,
-    s3: u64,
-}
-
-impl PyFeDigest256 {
-    #[inline]
-    const fn new() -> Self {
-        Self {
-            s0: 0x243f_6a88_85a3_08d3,
-            s1: 0x1319_8a2e_0370_7344,
-            s2: 0xa409_3822_299f_31d0,
-            s3: 0x082e_fa98_ec4e_6c89,
-        }
-    }
-
-    #[inline]
-    fn mix_u64(&mut self, v: u64) {
-        self.s0 = fe_mix64(self.s0 ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        self.s1 = self.s1.rotate_left(13).wrapping_add(self.s0);
-    }
-
-    #[inline]
-    fn mix_4(&mut self, a: u64, b: u64, c: u64, d: u64) {
-        self.s0 = self
-            .s0
-            .wrapping_add(a.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            .rotate_left(27)
-            .wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        self.s1 = self
-            .s1
-            .wrapping_add(b.wrapping_mul(0x94d0_49bb_1331_11eb))
-            .rotate_left(31)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.s2 = self
-            .s2
-            .wrapping_add(c.wrapping_mul(0xd6e8_feb8_6659_fd93))
-            .rotate_left(23)
-            .wrapping_mul(0x94d0_49bb_1331_11eb);
-        self.s3 = self
-            .s3
-            .wrapping_add(d.wrapping_mul(0xa076_1d64_78bd_642f))
-            .rotate_left(29)
-            .wrapping_mul(0xd6e8_feb8_6659_fd93);
-    }
-
-    fn mix_f64_slice(&mut self, data: &[f64]) {
-        self.mix_u64(data.len() as u64);
-        let mut chunks = data.chunks_exact(4);
-        for ch in &mut chunks {
-            self.mix_4(
-                ch[0].to_bits(),
-                ch[1].to_bits(),
-                ch[2].to_bits(),
-                ch[3].to_bits(),
-            );
-        }
-        for &v in chunks.remainder() {
-            self.mix_u64(v.to_bits());
-        }
-    }
-
-    fn mix_bool_slice(&mut self, data: &[bool]) {
-        self.mix_u64(data.len() as u64);
-        let mut chunks = data.chunks_exact(32);
-        for ch in &mut chunks {
-            let mut w = [0_u64; 4];
-            for (lane, grp) in w.iter_mut().zip(ch.chunks_exact(8)) {
-                let mut b = 0_u64;
-                for (i, &flag) in grp.iter().enumerate() {
-                    if flag {
-                        b |= 1_u64 << i;
-                    }
-                }
-                *lane = b;
-            }
-            self.mix_4(w[0], w[1], w[2], w[3]);
-        }
-        let mut rem = 0_u64;
-        for (i, &flag) in chunks.remainder().iter().enumerate() {
-            if flag {
-                rem |= 1_u64 << i;
-            }
-        }
-        if !chunks.remainder().is_empty() {
-            self.mix_u64(rem);
-        }
-    }
-
-    #[inline]
-    fn finish(self) -> [u64; 4] {
-        let a = fe_mix64(self.s0 ^ self.s2.rotate_left(17));
-        let b = fe_mix64(self.s1 ^ self.s3.rotate_left(29));
-        let c = fe_mix64(self.s2 ^ a.rotate_left(41));
-        let d = fe_mix64(self.s3 ^ b.rotate_left(11));
-        [a, b, c, d]
-    }
-}
-
 /// Zero-copy borrowed connectivity slice supporting C-contiguous `u32`, `i32`, and `i64`
 /// arrays directly under Python's buffer protocol, with an owned fallback for non-contiguous
 /// or exotic integer inputs.
@@ -4709,45 +4558,11 @@ impl<'py> BorrowedIndexSlice<'py> {
 }
 
 impl IndexSliceRef<'_> {
-    fn mix_digest(self, h: &mut PyFeDigest256) {
+    fn mix_digest(self, h: &mut FeDigest256) {
         match self {
-            Self::U32(s) => {
-                h.mix_u64(s.len() as u64);
-                let mut chunks = s.chunks_exact(4);
-                for ch in &mut chunks {
-                    h.mix_4(ch[0] as u64, ch[1] as u64, ch[2] as u64, ch[3] as u64);
-                }
-                for &v in chunks.remainder() {
-                    h.mix_u64(v as u64);
-                }
-            }
-            Self::I32(s) => {
-                h.mix_u64(s.len() as u64);
-                let mut chunks = s.chunks_exact(4);
-                for ch in &mut chunks {
-                    // Non-negative `i32` widens identically to `u32 as u64`; negative values
-                    // sign-extend with bit 63 set so they can never collide with valid `u32` keys.
-                    h.mix_4(
-                        (ch[0] as i64) as u64,
-                        (ch[1] as i64) as u64,
-                        (ch[2] as i64) as u64,
-                        (ch[3] as i64) as u64,
-                    );
-                }
-                for &v in chunks.remainder() {
-                    h.mix_u64((v as i64) as u64);
-                }
-            }
-            Self::I64(s) => {
-                h.mix_u64(s.len() as u64);
-                let mut chunks = s.chunks_exact(4);
-                for ch in &mut chunks {
-                    h.mix_4(ch[0] as u64, ch[1] as u64, ch[2] as u64, ch[3] as u64);
-                }
-                for &v in chunks.remainder() {
-                    h.mix_u64(v as u64);
-                }
-            }
+            Self::U32(s) => h.mix_u32_slice(s),
+            Self::I32(s) => h.mix_i32_slice(s),
+            Self::I64(s) => h.mix_i64_slice(s),
         }
     }
 
@@ -5120,7 +4935,7 @@ impl FeMeshSpecRef<'_> {
         }
     }
 
-    fn mix_digest(self, h: &mut PyFeDigest256) {
+    fn mix_digest(self, h: &mut FeDigest256) {
         h.mix_u64(self.tag() as u64);
         match self {
             Self::Curvilinear {
@@ -5374,7 +5189,7 @@ fn compute_py_fe_key(
     max_epsilon_attempts: usize,
     quad_newton_max_iters: usize,
 ) -> PyFeKey {
-    let mut h = PyFeDigest256::new();
+    let mut h = FeDigest256::new();
     h.mix_f64_slice(src_lats);
     h.mix_f64_slice(src_lons);
     h.mix_f64_slice(tgt_lats);
@@ -5584,7 +5399,7 @@ fn prepare_fe_inputs<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fe_interpolate_typed<'py, T: FfiFloat>(
+fn fe_interpolate_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_lats: &[f64],
@@ -5627,12 +5442,12 @@ fn fe_interpolate_typed<'py, T: FfiFloat>(
             max_epsilon_attempts,
             quad_newton_max_iters,
         )?;
-        let masked = apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
+        let masked = T::apply_optional_mask_to_nan(val_s, nf, n_src, mask_s);
         let input = masked.as_deref().unwrap_or(val_s);
         match nfields_opt {
             None => {
                 let mut out = vec![T::ZERO; plan.n_tgt()];
-                plan.apply_single_into_with_mode(input, &mut out, options.missing_mode)?;
+                T::fe_apply_single_into_with_mode(&plan, input, &mut out, options.missing_mode)?;
                 Ok::<Vec<T>, FullposError>(out)
             }
             Some(nf) => {
@@ -5640,7 +5455,7 @@ fn fe_interpolate_typed<'py, T: FfiFloat>(
                     FullposError::InvalidArgument("FE output batch size overflow".into())
                 })?;
                 let mut out = vec![T::ZERO; total];
-                plan.apply_batch_into_with_mode(input, nf, &mut out, options.missing_mode)?;
+                T::fe_apply_batch_into_with_mode(&plan, input, nf, &mut out, options.missing_mode)?;
                 Ok::<Vec<T>, FullposError>(out)
             }
         }
@@ -5848,7 +5663,7 @@ fn csr_to_py_tuple<'py>(py: Python<'py>, csr: CsrWeights) -> PyResult<Bound<'py,
     )
 }
 
-fn csr_apply_typed<'py, T: FfiFloat>(
+fn csr_apply_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     row_ptr: &[u64],
@@ -5866,7 +5681,7 @@ fn csr_apply_typed<'py, T: FfiFloat>(
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
         let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let out = detach_scoped(py, || {
-            rs_apply_csr_batch(
+            T::apply_csr_batch(
                 row_ptr,
                 col_idx,
                 weights,
@@ -5891,7 +5706,7 @@ fn csr_apply_typed<'py, T: FfiFloat>(
         let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let vals = vals_b.as_slice();
         let out = detach_scoped(py, || {
-            rs_apply_csr_batch(
+            T::apply_csr_batch(
                 row_ptr,
                 col_idx,
                 weights,
@@ -5947,7 +5762,7 @@ fn csr_apply_batch<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn csr_apply_into_typed<'py, T: FfiFloat>(
+fn csr_apply_into_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     row_ptr: &[u64],
@@ -5976,7 +5791,7 @@ fn csr_apply_into_typed<'py, T: FfiFloat>(
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
         detach_scoped(py, || {
-            rs_apply_csr_into_slice(
+            T::apply_csr_into_slice(
                 row_ptr,
                 col_idx,
                 weights,
@@ -6014,7 +5829,7 @@ fn csr_apply_into_typed<'py, T: FfiFloat>(
             .as_slice_mut()
             .map_err(|e| PyValueError::new_err(format!("out buffer error: {e}")))?;
         detach_scoped(py, || {
-            rs_apply_csr_into_slice(
+            T::apply_csr_into_slice(
                 row_ptr,
                 col_idx,
                 weights,
@@ -6632,7 +6447,7 @@ fn csr_extract_fe<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stencil_apply_typed<'py, T: FfiFloat>(
+fn stencil_apply_typed<'py, T: HorizontalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     col_idx: &[u32],
@@ -6654,7 +6469,7 @@ fn stencil_apply_typed<'py, T: FfiFloat>(
         let mask_b = borrow_optional_bool_mask_1d(py, src_mask, n_src, "src_mask")?;
         let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let out = detach_scoped(py, || {
-            rs_apply_quadratic12_monotonic_stencil_batch(
+            T::apply_quadratic12_monotonic_stencil_batch(
                 col_idx,
                 weights,
                 n_src,
@@ -6678,7 +6493,7 @@ fn stencil_apply_typed<'py, T: FfiFloat>(
         let mask_s = mask_b.as_ref().map(BufBoolMask::as_slice);
         let vals = vals_b.as_slice();
         let out = detach_scoped(py, || {
-            rs_apply_quadratic12_monotonic_stencil_batch(
+            T::apply_quadratic12_monotonic_stencil_batch(
                 col_idx,
                 weights,
                 n_src,

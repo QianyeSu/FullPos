@@ -3,18 +3,11 @@
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::execution::capabilities;
 use fullpos_physics::moist_thermo::{
-    cuadjtq_batch_with_moist_constants, lcl_batch_with_moist_constants,
-    qsupersatclip_batch_with_moist_constants, satur_batch_with_moist_constants,
-    wet_bulb_temperature_batch_with_moist_constants, CuadjtqMode,
-    MoistThermoConstants as RustMoistThermoConstants, SaturFlag,
+    CuadjtqMode, MoistThermoConstants as RustMoistThermoConstants, SaturFlag,
 };
 use fullpos_physics::surface_layer::{
-    diagnose_ocean_skin_batch_with_surface_constants,
-    diagnose_screen_level_batch_with_surface_constants,
-    monin_obukhov_from_fluxes_batch_with_surface_constants,
-    monin_obukhov_from_profile_batch_with_surface_constants,
-    sea_roughness_batch_with_surface_constants, FluxSignConvention, MoninObukhovFluxConfig,
-    MoninObukhovProfileConfig, OceanSkinConfig, SurfaceLayerConstants as RustSurfaceLayerConstants,
+    FluxSignConvention, MoninObukhovFluxConfig, MoninObukhovProfileConfig, OceanSkinConfig,
+    SurfaceLayerConstants as RustSurfaceLayerConstants,
 };
 use numpy::Element;
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -24,8 +17,9 @@ use pyo3::types::{PyBool, PyDict};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_nd_c, dispatch_f32_f64, into_pyarray_dyn, is_f32_ndarray, type_name_str, value_err,
-    BufND, FfiFloat,
+    BufND,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 #[inline(never)]
@@ -459,7 +453,7 @@ pub(crate) fn all_f32(
             .all(|obj| is_f32_ndarray(py, obj))
 }
 
-pub(crate) fn borrow_req_typed<'py, T: FfiFloat>(
+pub(crate) fn borrow_req_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
 ) -> PyResult<(Vec<usize>, Vec<BufND<'py, T>>)> {
@@ -482,7 +476,7 @@ pub(crate) fn borrow_req_typed<'py, T: FfiFloat>(
     Ok((expected_shape.unwrap_or_default(), bufs))
 }
 
-pub(crate) fn borrow_req_one<'py, T: FfiFloat>(
+pub(crate) fn borrow_req_one<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     name: &str,
     obj: &Bound<'py, PyAny>,
@@ -501,7 +495,7 @@ pub(crate) fn borrow_req_one<'py, T: FfiFloat>(
     Ok(buf)
 }
 
-pub(crate) fn borrow_req_shaped<'py, T: FfiFloat>(
+pub(crate) fn borrow_req_shaped<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
     expected_shape: &[usize],
@@ -520,7 +514,7 @@ pub(crate) fn require_opt_arg<'a, 'py>(
         .ok_or_else(|| value_err(msg.to_owned()))
 }
 
-pub(crate) fn borrow_opt_typed<'py, T: FfiFloat>(
+pub(crate) fn borrow_opt_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items: &[(&str, Option<&Bound<'py, PyAny>>)],
     expected_shape: &[usize],
@@ -557,7 +551,7 @@ pub(crate) fn opt_slices_of<'a, T: Element>(
         .collect()
 }
 
-pub(crate) fn borrow_2d_cols<'py, T: FfiFloat>(
+pub(crate) fn borrow_2d_cols<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
 ) -> PyResult<(usize, usize, Vec<BufND<'py, T>>)> {
@@ -776,7 +770,7 @@ fn parse_kitt(obj: Option<&Bound<'_, PyAny>>) -> PyResult<usize> {
     Ok(v as usize)
 }
 
-fn run_satur_typed<'py, T: FfiFloat>(
+fn run_satur_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     temperature: &Bound<'py, PyAny>,
@@ -789,14 +783,14 @@ fn run_satur_typed<'py, T: FfiFloat>(
         borrow_req_typed::<T>(py, &[("pressure", pressure), ("temperature", temperature)])?;
     let (p, t) = (bufs[0].as_slice(), bufs[1].as_slice());
     let out = detach_scoped(py, || {
-        satur_batch_with_moist_constants(p, t, flag, linear_mixed, tc.as_ref(), mc.as_ref())
+        T::satur_batch_with_moist_constants(p, t, flag, linear_mixed, tc.as_ref(), mc.as_ref())
     })
     .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_cuadjtq_typed<'py, T: FfiFloat>(
+fn run_cuadjtq_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     temperature: &Bound<'py, PyAny>,
@@ -816,13 +810,13 @@ fn run_cuadjtq_typed<'py, T: FfiFloat>(
     )?;
     let (p, t, q) = (bufs[0].as_slice(), bufs[1].as_slice(), bufs[2].as_slice());
     let (t_adj, q_adj) = detach_scoped(py, || {
-        cuadjtq_batch_with_moist_constants(p, t, q, mode, linear_mixed, tc.as_ref(), mc.as_ref())
+        T::cuadjtq_batch_with_moist_constants(p, t, q, mode, linear_mixed, tc.as_ref(), mc.as_ref())
     })
     .map_err(error_to_py)?;
     box_tuple2(py, t_adj, q_adj, &shape)
 }
 
-fn run_wet_bulb_typed<'py, T: FfiFloat>(
+fn run_wet_bulb_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     temperature: &Bound<'py, PyAny>,
@@ -840,13 +834,13 @@ fn run_wet_bulb_typed<'py, T: FfiFloat>(
     )?;
     let (p, t, q) = (bufs[0].as_slice(), bufs[1].as_slice(), bufs[2].as_slice());
     let out = detach_scoped(py, || {
-        wet_bulb_temperature_batch_with_moist_constants(p, t, q, tc.as_ref(), mc.as_ref())
+        T::wet_bulb_temperature_batch_with_moist_constants(p, t, q, tc.as_ref(), mc.as_ref())
     })
     .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
 }
 
-fn run_lcl_typed<'py, T: FfiFloat>(
+fn run_lcl_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     temperature: &Bound<'py, PyAny>,
@@ -864,13 +858,13 @@ fn run_lcl_typed<'py, T: FfiFloat>(
     )?;
     let (p, t, q) = (bufs[0].as_slice(), bufs[1].as_slice(), bufs[2].as_slice());
     let (p_lcl, t_lcl) = detach_scoped(py, || {
-        lcl_batch_with_moist_constants(p, t, q, tc.as_ref(), mc.as_ref())
+        T::lcl_batch_with_moist_constants(p, t, q, tc.as_ref(), mc.as_ref())
     })
     .map_err(error_to_py)?;
     box_tuple2(py, p_lcl, t_lcl, &shape)
 }
 
-fn run_qsupersatclip_typed<'py, T: FfiFloat>(
+fn run_qsupersatclip_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     temperature: &Bound<'py, PyAny>,
@@ -889,14 +883,14 @@ fn run_qsupersatclip_typed<'py, T: FfiFloat>(
     )?;
     let (p, t, q) = (bufs[0].as_slice(), bufs[1].as_slice(), bufs[2].as_slice());
     let out = detach_scoped(py, || {
-        qsupersatclip_batch_with_moist_constants(p, t, q, flag, tc.as_ref(), mc.as_ref())
+        T::qsupersatclip_batch_with_moist_constants(p, t, q, flag, tc.as_ref(), mc.as_ref())
     })
     .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_mo_from_fluxes_typed<'py, T: FfiFloat>(
+fn run_mo_from_fluxes_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     sshf: &Bound<'py, PyAny>,
     slhf: &Bound<'py, PyAny>,
@@ -925,7 +919,7 @@ fn run_mo_from_fluxes_typed<'py, T: FfiFloat>(
     )?;
     let s: Vec<&[T]> = bufs.iter().map(BufND::as_slice).collect();
     let res = detach_scoped(py, || {
-        monin_obukhov_from_fluxes_batch_with_surface_constants(
+        T::monin_obukhov_from_fluxes_batch_with_surface_constants(
             s[0],
             s[1],
             s[2],
@@ -958,7 +952,7 @@ fn run_mo_from_fluxes_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_mo_from_profile_typed<'py, T: FfiFloat>(
+fn run_mo_from_profile_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -1012,7 +1006,7 @@ fn run_mo_from_profile_typed<'py, T: FfiFloat>(
     let vc = opt_bufs[1].as_ref().map(BufND::as_slice);
     let iz = opt_bufs[2].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        monin_obukhov_from_profile_batch_with_surface_constants(
+        T::monin_obukhov_from_profile_batch_with_surface_constants(
             s[0],
             s[1],
             s[2],
@@ -1057,7 +1051,7 @@ fn run_mo_from_profile_typed<'py, T: FfiFloat>(
     )
 }
 
-fn run_sea_roughness_typed<'py, T: FfiFloat>(
+fn run_sea_roughness_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u_star: &Bound<'py, PyAny>,
     charnock: Option<f64>,
@@ -1069,7 +1063,7 @@ fn run_sea_roughness_typed<'py, T: FfiFloat>(
     let (shape, bufs) = borrow_req_typed::<T>(py, &[("u_star", u_star)])?;
     let u_s = bufs[0].as_slice();
     let (z0m, z0h, z0q) = detach_scoped(py, || {
-        sea_roughness_batch_with_surface_constants(
+        T::sea_roughness_batch_with_surface_constants(
             u_s,
             charnock,
             sea_state_heat,
@@ -1083,7 +1077,7 @@ fn run_sea_roughness_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_screen_level_typed<'py, T: FfiFloat>(
+fn run_screen_level_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -1143,7 +1137,7 @@ fn run_screen_level_typed<'py, T: FfiFloat>(
     let uc = opt_bufs[2].as_ref().map(BufND::as_slice);
     let vc = opt_bufs[3].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_screen_level_batch_with_surface_constants(
+        T::diagnose_screen_level_batch_with_surface_constants(
             s[0],
             s[1],
             s[2],
@@ -1186,7 +1180,7 @@ fn run_screen_level_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_ocean_skin_typed<'py, T: FfiFloat>(
+fn run_ocean_skin_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     ssr: &Bound<'py, PyAny>,
     slr: &Bound<'py, PyAny>,
@@ -1228,7 +1222,7 @@ fn run_ocean_skin_typed<'py, T: FfiFloat>(
     let ust = opt_bufs[0].as_ref().map(BufND::as_slice);
     let vst = opt_bufs[1].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_ocean_skin_batch_with_surface_constants(
+        T::diagnose_ocean_skin_batch_with_surface_constants(
             s[0],
             s[1],
             s[2],

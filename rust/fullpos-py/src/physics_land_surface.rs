@@ -4,16 +4,7 @@
 use std::collections::HashSet;
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::land_surface::{
-    diagnose_skin_conductivity_batch_with_constants,
-    diagnose_surface_canopy_resistance_batch_with_constants,
-    diagnose_surface_energy_balance_batch_with_constants,
-    diagnose_surface_evap_partition_batch_with_constants,
-    diagnose_surface_gust_batch_with_constants,
-    diagnose_surface_kinematic_fluxes_batch_with_constants,
-    diagnose_urban_canyon_albedo_batch_with_constants,
-    LandSurfaceConstants as RustLandSurfaceConstants,
-};
+use fullpos_physics::land_surface::LandSurfaceConstants as RustLandSurfaceConstants;
 use fullpos_physics::moist_thermo::MoistThermoConstants as RustMoistThermoConstants;
 use numpy::Element;
 use pyo3::exceptions::PyValueError;
@@ -23,8 +14,9 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, dispatch_f32_f64, extract_mapping_items, extract_opt_f64, into_pyarray_dyn,
-    unknown_key_err, BufND, FfiFloat,
+    unknown_key_err, BufND,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::physics_convection::{borrow_opt_elem, borrow_req_elem};
@@ -312,7 +304,7 @@ define_land_surface_constants_bindings!(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_vsflx_typed<'py, T: FfiFloat>(
+fn run_vsflx_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -356,7 +348,7 @@ fn run_vsflx_typed<'py, T: FfiFloat>(
     let s: [&[T]; 13] = slice_arr(&req);
     let o: [Option<&[T]>; 2] = opt_slice_arr(&opt);
     let batch = detach_scoped(py, || {
-        diagnose_surface_kinematic_fluxes_batch_with_constants(
+        T::diagnose_surface_kinematic_fluxes_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -450,7 +442,7 @@ fn physics_diagnose_surface_kinematic_fluxes<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_vlamsk_typed<'py, T: FfiFloat>(
+fn run_vlamsk_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     tskm1m: &Bound<'py, PyAny>,
     tsrf: &Bound<'py, PyAny>,
@@ -512,7 +504,7 @@ fn run_vlamsk_typed<'py, T: FfiFloat>(
     let ksoty_s = col_opt_u[0].as_ref().map(|b| b.as_slice());
 
     let out = detach_scoped(py, || {
-        diagnose_skin_conductivity_batch_with_constants(
+        T::diagnose_skin_conductivity_batch_with_constants(
             tr[0],
             tr[1],
             cr[0],
@@ -648,7 +640,7 @@ fn physics_diagnose_skin_conductivity<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_surfseb_typed<'py, T: FfiFloat>(
+fn run_surfseb_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     sskm1m: &Bound<'py, PyAny>,
     tskm1m: &Bound<'py, PyAny>,
@@ -713,7 +705,7 @@ fn run_surfseb_typed<'py, T: FfiFloat>(
     let hlice_s = col_opt[0].as_ref().map(|b| b.as_slice());
 
     let batch = detach_scoped(py, || {
-        diagnose_surface_energy_balance_batch_with_constants(
+        T::diagnose_surface_energy_balance_batch_with_constants(
             t[0],
             t[1],
             t[2],
@@ -844,7 +836,7 @@ struct VsurfRawInputs<'a, 'py> {
 }
 
 #[inline(never)]
-fn run_vsurf_typed<'py, T: FfiFloat>(
+fn run_vsurf_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     inp: &VsurfRawInputs<'_, 'py>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -873,7 +865,7 @@ fn run_vsurf_typed<'py, T: FfiFloat>(
     );
 
     let batch = detach_scoped(py, || {
-        diagnose_surface_canopy_resistance_batch_with_constants(
+        T::diagnose_surface_canopy_resistance_batch_with_constants(
             l[0], l[1], f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], u[0],
             u[1], u[2], sd, o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10],
             o[11], klevs, ncol, tile, leocsa, levgen, leurban, tc_ref, mc_ref, ls_ref,
@@ -1027,7 +1019,7 @@ fn physics_diagnose_surface_canopy_resistance<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_vevap_typed<'py, T: FfiFloat>(
+fn run_vevap_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     wlmx: &Bound<'py, PyAny>,
     t_lev: &Bound<'py, PyAny>,
@@ -1067,7 +1059,7 @@ fn run_vevap_typed<'py, T: FfiFloat>(
     )?;
     let s: [&[T]; 13] = slice_arr(&req);
     let batch = detach_scoped(py, || {
-        diagnose_surface_evap_partition_batch_with_constants(
+        T::diagnose_surface_evap_partition_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1158,7 +1150,7 @@ fn physics_diagnose_surface_evap_partition<'py>(
 // ---------------------------------------------------------------------------
 
 #[inline(never)]
-fn run_canalb_typed<'py, T: FfiFloat>(
+fn run_canalb_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     mu0: &Bound<'py, PyAny>,
     wall_albedo: Option<&Bound<'py, PyAny>>,
@@ -1179,7 +1171,7 @@ fn run_canalb_typed<'py, T: FfiFloat>(
     let mu0_s = req[0].as_slice();
     let o: [Option<&[T]>; 3] = opt_slice_arr(&opt);
     let out = detach_scoped(py, || {
-        diagnose_urban_canyon_albedo_batch_with_constants(mu0_s, o[0], o[1], o[2], ls.as_ref())
+        T::diagnose_urban_canyon_albedo_batch_with_constants(mu0_s, o[0], o[1], o[2], ls.as_ref())
     })
     .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
@@ -1217,7 +1209,7 @@ fn physics_diagnose_urban_canyon_albedo<'py>(
 // ---------------------------------------------------------------------------
 
 #[inline(never)]
-fn run_sppgust_typed<'py, T: FfiFloat>(
+fn run_sppgust_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     z0m: &Bound<'py, PyAny>,
     buom: &Bound<'py, PyAny>,
@@ -1238,7 +1230,7 @@ fn run_sppgust_typed<'py, T: FfiFloat>(
     )?;
     let s: [&[T]; 5] = slice_arr(&req);
     let out = detach_scoped(py, || {
-        diagnose_surface_gust_batch_with_constants(s[0], s[1], s[2], s[3], s[4], ls.as_ref())
+        T::diagnose_surface_gust_batch_with_constants(s[0], s[1], s[2], s[3], s[4], ls.as_ref())
     })
     .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
@@ -1293,8 +1285,7 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use fullpos_core::wind_gust_turbulent_term;
     use fullpos_physics::land_surface::{
-        diagnose_surface_gust_batch, diagnose_surface_gust_point, DEFAULT_KAPPA,
-        DEFAULT_PBL_HEIGHT_M, DEFAULT_RUGN,
+        diagnose_surface_gust_point, DEFAULT_KAPPA, DEFAULT_PBL_HEIGHT_M, DEFAULT_RUGN,
     };
     use fullpos_vertical::weather::diagnose_wind_gust;
 
@@ -1322,7 +1313,8 @@ mod tests {
                 -(ustar * ustar * ustar) / (DEFAULT_KAPPA * buom)
             };
             let g_land_b =
-                diagnose_surface_gust_batch(&[z0m], &[buom], &[ustar], &[u10m], &[v10m]).unwrap();
+                T::diagnose_surface_gust_batch(&[z0m], &[buom], &[ustar], &[u10m], &[v10m])
+                    .unwrap();
             let g_vert = diagnose_wind_gust(
                 &[u10m],
                 Some(&[v10m]),

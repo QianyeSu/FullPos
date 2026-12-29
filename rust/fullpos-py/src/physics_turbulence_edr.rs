@@ -2,12 +2,11 @@
 //! `DIAG_TURB` turbulence EDR and 3-layer `SUEDRD` / `TYPES_FPCAT` multi-level EDR.
 
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::FullposFloat;
 use fullpos_physics::turbulence_edr::{
-    diagnose_multilayer_edr_batch, diagnose_upper_level_edr_batch, CatIndexCurve,
-    DiagTurbClimatology, DiagTurbResolution, LowLevelWindInput, MultiLayerCatIndices,
-    MultiLayerEdrConstants as RustMultiLayerEdrConstants, PressureLevels, UpperConvectiveGwdInput,
-    UpperF3dInput, UpperGradKinematicsInput, UpperLevelEdrConstants as RustUpperLevelEdrConstants,
+    CatIndexCurve, DiagTurbClimatology, DiagTurbResolution, LowLevelWindInput,
+    MultiLayerCatIndices, MultiLayerEdrConstants as RustMultiLayerEdrConstants, PressureLevels,
+    UpperConvectiveGwdInput, UpperF3dInput, UpperGradKinematicsInput,
+    UpperLevelEdrConstants as RustUpperLevelEdrConstants,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -17,8 +16,9 @@ use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
     extract_opt_f64_array, extract_opt_fixed_vec, extract_opt_nonneg_usize, into_pyarray_dyn,
-    unknown_key_err, value_err, FfiFloat,
+    unknown_key_err, value_err,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -920,7 +920,7 @@ impl_multi_edr_pymethods!(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn run_upper_level_edr_typed<'py, T: FfiFloat + FullposFloat>(
+fn run_upper_level_edr_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -1078,7 +1078,7 @@ fn run_upper_level_edr_typed<'py, T: FfiFloat + FullposFloat>(
         });
 
     let res = detach_scoped(py, || {
-        diagnose_upper_level_edr_batch::<T>(
+        T::diagnose_upper_level_edr_batch(
             req_s[0],
             req_s[1],
             req_s[2],
@@ -1291,7 +1291,7 @@ fn physics_diagnose_upper_level_edr<'py>(
     )
 }
 
-fn run_multilayer_edr_typed<'py, T: FfiFloat + FullposFloat>(
+fn run_multilayer_edr_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     active_objs: &[(&str, &Bound<'py, PyAny>)],
@@ -1339,7 +1339,7 @@ fn run_multilayer_edr_typed<'py, T: FfiFloat + FullposFloat>(
     };
 
     let res = detach_scoped(py, || {
-        diagnose_multilayer_edr_batch::<T>(p_levels, &indices, nlev, ncol, cfg)
+        T::diagnose_multilayer_edr_batch(p_levels, &indices, nlev, ncol, cfg)
     })
     .map_err(error_to_py)?;
 

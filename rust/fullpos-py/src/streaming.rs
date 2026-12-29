@@ -4,7 +4,7 @@ use fullpos_core::FullposError;
 use fullpos_vertical::{
     finalize_budget as rs_finalize_budget, BoundSpec, BudgetConfig, BudgetFormulation,
     BudgetMomentResult, CapeConfig, ChunkSeamState as RsChunkSeamState, ConservativeRemapConfig,
-    ConservativeRemapMethod, FinalizedBudgetResult, FreezingCrossingMode,
+    ConservativeRemapMethod, FinalizedBudgetResult, FloatSliceAny, FreezingCrossingMode,
     HydrostaticStreamState as RsHydrostaticStreamState, IsopycnalInversionMode,
     MergeableAccumulator, OceanDepthMethod, OceanEos, OceanExtrapolateMode, OceanStreamMode,
     OutOfBoundsPolicy, PtypeOptions as RsPtypeOptions, StreamDirection, StreamingAccumulator,
@@ -622,52 +622,35 @@ fn merge_acc<A: MergeableAccumulator>(dst: &mut A, src: &A) -> PyResult<()> {
 // Declarative Macros for Chunk Dispatch & Unified #[pymethods] Generation
 // ============================================================================
 
+#[inline]
+fn to_float_slice_any(s: FloatSlice<'_>) -> FloatSliceAny<'_> {
+    match s {
+        FloatSlice::F32(a) => FloatSliceAny::F32(a),
+        FloatSlice::F64(a) => FloatSliceAny::F64(a),
+    }
+}
+
 macro_rules! dispatch_strided_chunk_update {
     (
         $py:expr,
         req: [$($req:ident),+ $(,)?],
         opt: [$($opt:ident),* $(,)?],
-        |$T:ident, ($($req_arg:ident),+), ($($opt_arg:ident),*)| $body:expr
+        ($($req_arg:ident),+), ($($opt_arg:ident),*) => $recv:ident.$field:ident.($m32:ident, $m64:ident)($($arg:expr),* $(,)?)
     ) => {
         detach_scoped($py, || {
             if $($req.is_f32())&&+ $(&& $opt.is_none_or(|x| x.is_f32()))* {
-                type $T = f32;
                 $(let $req_arg = $req.as_f32()?;)+
                 $(let $opt_arg = $opt.map(|x| x.as_f32()).transpose()?;)*
-                $body
+                $recv.$field.$m32($($arg),*)
             } else {
-                type $T = f64;
                 $(let $req_arg = $req.as_f64_cow();)+
                 $(let $opt_arg = $opt.map(|x| x.as_f64_cow());)*
                 $(let $req_arg: &[f64] = &$req_arg;)+
                 $(let $opt_arg: Option<&[f64]> = $opt_arg.as_deref();)*
-                $body
+                $recv.$field.$m64($($arg),*)
             }
         })
         .map_err(error_to_py)
-    };
-}
-
-macro_rules! dispatch_opt_coord_arms {
-    ($P:ident, $pr:expr, $ps:ident, $p1d:ident, $body:expr) => {
-        match $pr {
-            None => {
-                type $P = f64;
-                let $ps: Option<&[f64]> = None;
-                let $p1d = false;
-                $body
-            }
-            Some((p_raw, $p1d)) if p_raw.is_f32() => {
-                type $P = f32;
-                let $ps = Some(p_raw.as_f32()?);
-                $body
-            }
-            Some((p_raw, $p1d)) => {
-                type $P = f64;
-                let $ps = Some(p_raw.as_f64()?);
-                $body
-            }
-        }
     };
 }
 
@@ -676,35 +659,23 @@ macro_rules! dispatch_chunk_opt_coord {
         $py:expr,
         req: [$($req:ident),+ $(,)?],
         coord: $pr:expr,
-        |$T:ident, $P:ident, ($($req_arg:ident),+), $ps:ident, $p1d:ident| $body:expr
+        ($($req_arg:ident),+), $ps:ident, $p1d:ident => $recv:ident.$field:ident.($m32:ident, $m64:ident)($($arg:expr),* $(,)?)
     ) => {
         detach_scoped($py, || {
+            let ($ps, $p1d) = match $pr {
+                None => (None, false),
+                Some((p_raw, p1d)) => (Some(to_float_slice_any(p_raw)), p1d),
+            };
             if $($req.is_f32())&&+ {
-                type $T = f32;
                 $(let $req_arg = $req.as_f32()?;)+
-                dispatch_opt_coord_arms!($P, $pr, $ps, $p1d, $body)
+                $recv.$field.$m32($($arg),*)
             } else {
-                type $T = f64;
                 $(let $req_arg = $req.as_f64_cow();)+
                 $(let $req_arg: &[f64] = &$req_arg;)+
-                dispatch_opt_coord_arms!($P, $pr, $ps, $p1d, $body)
+                $recv.$field.$m64($($arg),*)
             }
         })
         .map_err(error_to_py)
-    };
-}
-
-macro_rules! dispatch_req_coord_arms {
-    ($C:ident, $cr:expr, $cs:ident, $body:expr) => {
-        if $cr.is_f32() {
-            type $C = f32;
-            let $cs = $cr.as_f32()?;
-            $body
-        } else {
-            type $C = f64;
-            let $cs = $cr.as_f64()?;
-            $body
-        }
     };
 }
 
@@ -714,21 +685,20 @@ macro_rules! dispatch_chunk_req_coord {
         req: [$($req:ident),+ $(,)?],
         opt: [$($opt:ident),* $(,)?],
         coord: $cr:expr,
-        |$T:ident, $C:ident, ($($req_arg:ident),+), ($($opt_arg:ident),*), $cs:ident| $body:expr
+        ($($req_arg:ident),+), ($($opt_arg:ident),*), $cs:ident => $recv:ident.$field:ident.($m32:ident, $m64:ident)($($arg:expr),* $(,)?)
     ) => {
         detach_scoped($py, || {
+            let $cs = to_float_slice_any($cr);
             if $($req.is_f32())&&+ $(&& $opt.is_none_or(|x| x.is_f32()))* {
-                type $T = f32;
                 $(let $req_arg = $req.as_f32()?;)+
                 $(let $opt_arg = $opt.map(|x| x.as_f32()).transpose()?;)*
-                dispatch_req_coord_arms!($C, $cr, $cs, $body)
+                $recv.$field.$m32($($arg),*)
             } else {
-                type $T = f64;
                 $(let $req_arg = $req.as_f64_cow();)+
                 $(let $opt_arg = $opt.map(|x| x.as_f64_cow());)*
                 $(let $req_arg: &[f64] = &$req_arg;)+
                 $(let $opt_arg: Option<&[f64]> = $opt_arg.as_deref();)*
-                dispatch_req_coord_arms!($C, $cr, $cs, $body)
+                $recv.$field.$m64($($arg),*)
             }
         })
         .map_err(error_to_py)
@@ -1172,7 +1142,7 @@ impl_streaming_pymethods!(
             let ps_v = extract_opt_flat_f64(ps, "ps")?;
             let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
             let tc = parse_constants(py, constants)?;
-            let inner = RsStreamingColumnIntegralAccumulator::new_half_pressure_1d(
+            let inner = RsStreamingColumnIntegralAccumulator::new_half_pressure_1d_f64(
                 m,
                 ncol,
                 &ph_v,
@@ -1251,7 +1221,7 @@ impl_streaming_pymethods!(
             let ps_v = extract_opt_flat_f64(ps, "ps")?;
             let (phis_v, pt_b, pb_b) = extract_col_common_opts(ncol, phis, p_top, p_bottom)?;
             let tc = parse_constants(py, constants)?;
-            let inner = RsStreamingColumnIntegralAccumulator::new_full_pressure_1d(
+            let inner = RsStreamingColumnIntegralAccumulator::new_full_pressure_1d_f64(
                 m,
                 ncol,
                 &pf_v,
@@ -1331,10 +1301,7 @@ impl_streaming_pymethods!(
             let vr = vbuf.as_slice();
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
 
-            dispatch_chunk_opt_coord!(py, req: [vr], coord: pr, |T, P, (vs), ps, p1d| {
-                self.inner
-                    .update_scalar_chunk::<T, P>(ks, ke, vs, ps, p1d, n_outer, n_inner)
-            })
+            dispatch_chunk_opt_coord!(py, req: [vr], coord: pr, (vs), ps, p1d => self.inner.(update_scalar_chunk_f32, update_scalar_chunk_f64)(ks, ke, vs, ps, p1d, n_outer, n_inner))
         }
 
         #[pyo3(signature = (k_start, k_stop, q, u, v, p_chunk=None))]
@@ -1365,10 +1332,7 @@ impl_streaming_pymethods!(
             let (qr, ur, vr) = (qbuf.as_slice(), ubuf.as_slice(), vbuf.as_slice());
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
 
-            dispatch_chunk_opt_coord!(py, req: [qr, ur, vr], coord: pr, |T, P, (qs, us, vs), ps, p1d| {
-                self.inner
-                    .update_ivt_chunk::<T, P>(ks, ke, qs, us, vs, ps, p1d, n_outer, n_inner)
-            })
+            dispatch_chunk_opt_coord!(py, req: [qr, ur, vr], coord: pr, (qs, us, vs), ps, p1d => self.inner.(update_ivt_chunk_f32, update_ivt_chunk_f64)(ks, ke, qs, us, vs, ps, p1d, n_outer, n_inner))
         }
 
         #[pyo3(signature = (k_start, k_stop, t, q=None, phi=None, u=None, v=None, p_chunk=None))]
@@ -1418,43 +1382,37 @@ impl_streaming_pymethods!(
                 && ur.is_none_or(|r| r.is_f32())
                 && vr.is_none_or(|r| r.is_f32());
 
-            macro_rules! call_energy_coord {
-                ($t:ty, $phi:ty, $ts:expr, $qs:expr, $phs:expr, $us:expr, $vs:expr) => {
-                    dispatch_opt_coord_arms!(P, pr, ps, p1d, {
-                        self.inner.update_energy_chunk::<$t, $phi, P>(
-                            ks, ke, $ts, $qs, $phs, $us, $vs, ps, p1d, n_outer, n_inner,
-                        )
-                    })
-                };
-            }
-
             detach_scoped(py, || {
+                let phi_any = phir.map(to_float_slice_any);
+                let (ps, p1d) = match pr {
+                    None => (None, false),
+                    Some((p_raw, p1d)) => (Some(to_float_slice_any(p_raw)), p1d),
+                };
                 if all_t_f32 {
                     let ts = tr.as_f32()?;
                     let qs = qr.map(|r| r.as_f32()).transpose()?;
                     let us = ur.map(|r| r.as_f32()).transpose()?;
                     let vs = vr.map(|r| r.as_f32()).transpose()?;
-                    match phir {
-                        None => call_energy_coord!(f32, f32, ts, qs, None, us, vs),
-                        Some(pb) if pb.is_f32() => {
-                            call_energy_coord!(f32, f32, ts, qs, Some(pb.as_f32()?), us, vs)
-                        }
-                        Some(pb) => call_energy_coord!(f32, f64, ts, qs, Some(pb.as_f64()?), us, vs),
-                    }
+                    self.inner.update_energy_chunk_f32(
+                        ks, ke, ts, qs, phi_any, us, vs, ps, p1d, n_outer, n_inner,
+                    )
                 } else {
                     let t64 = tr.as_f64_cow();
                     let q64 = qr.map(|r| r.as_f64_cow());
                     let u64 = ur.map(|r| r.as_f64_cow());
                     let v64 = vr.map(|r| r.as_f64_cow());
-                    let phi64 = phir.map(|b| b.as_f64_cow());
-                    call_energy_coord!(
-                        f64,
-                        f64,
+                    self.inner.update_energy_chunk_f64(
+                        ks,
+                        ke,
                         &t64,
                         q64.as_deref(),
-                        phi64.as_deref(),
+                        phi_any,
                         u64.as_deref(),
-                        v64.as_deref()
+                        v64.as_deref(),
+                        ps,
+                        p1d,
+                        n_outer,
+                        n_inner,
                     )
                 }
             })
@@ -1712,63 +1670,15 @@ impl_streaming_pymethods!(
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
             let all_f32 = ur.is_f32() && vr.is_f32() && qr.is_f32() && tr.is_f32();
 
-            macro_rules! call_hyb {
-                ($phi:ty, $us:expr, $vs:expr, $qs:expr, $ts:expr, $phs:expr) => {
-                    self.inner.update_hybrid_chunk::<f32, $phi>(
-                        ks, ke, $us, $vs, $qs, $ts, $phs, n_outer, n_inner,
-                    )
-                };
-            }
-            macro_rules! call_pres_phi {
-                ($p:ty, $us:expr, $vs:expr, $qs:expr, $ts:expr, $ps:expr, $p1d:expr) => {
-                    match phir {
-                        None => self.inner.update_pressure_chunk::<f32, $p, f64>(
-                            ks, ke, $us, $vs, $qs, $ts, $ps, $p1d, None, n_outer, n_inner,
-                        ),
-                        Some(qb) if qb.is_f32() => {
-                            self.inner.update_pressure_chunk::<f32, $p, f32>(
-                                ks,
-                                ke,
-                                $us,
-                                $vs,
-                                $qs,
-                                $ts,
-                                $ps,
-                                $p1d,
-                                Some(qb.as_f32()?),
-                                n_outer,
-                                n_inner,
-                            )
-                        }
-                        Some(qb) => self.inner.update_pressure_chunk::<f32, $p, f64>(
-                            ks,
-                            ke,
-                            $us,
-                            $vs,
-                            $qs,
-                            $ts,
-                            $ps,
-                            $p1d,
-                            Some(qb.as_f64()?),
-                            n_outer,
-                            n_inner,
-                        ),
-                    }
-                };
-            }
-
             detach_scoped(py, || {
+                let phi_any = phir.map(to_float_slice_any);
                 if is_hyb {
                     if all_f32 {
                         let (us, vs, qs, ts) =
                             (ur.as_f32()?, vr.as_f32()?, qr.as_f32()?, tr.as_f32()?);
-                        match phir {
-                            None => call_hyb!(f64, us, vs, qs, ts, None),
-                            Some(pb) if pb.is_f32() => {
-                                call_hyb!(f32, us, vs, qs, ts, Some(pb.as_f32()?))
-                            }
-                            Some(pb) => call_hyb!(f64, us, vs, qs, ts, Some(pb.as_f64()?)),
-                        }
+                        self.inner.update_hybrid_chunk_f32(
+                            ks, ke, us, vs, qs, ts, phi_any, n_outer, n_inner,
+                        )
                     } else {
                         let (u64, v64, q64, t64) = (
                             ur.as_f64_cow(),
@@ -1776,17 +1686,8 @@ impl_streaming_pymethods!(
                             qr.as_f64_cow(),
                             tr.as_f64_cow(),
                         );
-                        let p64 = phir.map(|b| b.as_f64_cow());
-                        self.inner.update_hybrid_chunk::<f64, f64>(
-                            ks,
-                            ke,
-                            &u64,
-                            &v64,
-                            &q64,
-                            &t64,
-                            p64.as_deref(),
-                            n_outer,
-                            n_inner,
+                        self.inner.update_hybrid_chunk_f64(
+                            ks, ke, &u64, &v64, &q64, &t64, phi_any, n_outer, n_inner,
                         )
                     }
                 } else {
@@ -1796,14 +1697,13 @@ impl_streaming_pymethods!(
                                 .to_owned(),
                         ));
                     };
+                    let ps = to_float_slice_any(pb);
                     if all_f32 {
                         let (us, vs, qs, ts) =
                             (ur.as_f32()?, vr.as_f32()?, qr.as_f32()?, tr.as_f32()?);
-                        if pb.is_f32() {
-                            call_pres_phi!(f32, us, vs, qs, ts, pb.as_f32()?, p1d)
-                        } else {
-                            call_pres_phi!(f64, us, vs, qs, ts, pb.as_f64()?, p1d)
-                        }
+                        self.inner.update_pressure_chunk_f32(
+                            ks, ke, us, vs, qs, ts, ps, p1d, phi_any, n_outer, n_inner,
+                        )
                     } else {
                         let (u64, v64, q64, t64) = (
                             ur.as_f64_cow(),
@@ -1811,22 +1711,9 @@ impl_streaming_pymethods!(
                             qr.as_f64_cow(),
                             tr.as_f64_cow(),
                         );
-                        let phi64 = phir.map(|b| b.as_f64_cow());
-                        dispatch_req_coord_arms!(P, pb, ps, {
-                            self.inner.update_pressure_chunk::<f64, P, f64>(
-                                ks,
-                                ke,
-                                &u64,
-                                &v64,
-                                &q64,
-                                &t64,
-                                ps,
-                                p1d,
-                                phi64.as_deref(),
-                                n_outer,
-                                n_inner,
-                            )
-                        })
+                        self.inner.update_pressure_chunk_f64(
+                            ks, ke, &u64, &v64, &q64, &t64, ps, p1d, phi_any, n_outer, n_inner,
+                        )
                     }
                 }
             })
@@ -1972,7 +1859,7 @@ impl_streaming_pymethods!(
             let (tgt_v, tgt_is_1d, nout) =
                 extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
             let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
-            let inner = RsStreamingConservativeRemapAccumulator::new_hybrid_to_pressures(
+            let inner = RsStreamingConservativeRemapAccumulator::new_hybrid_to_pressures_f64(
                 &ak_v,
                 &bk_v,
                 &ps_v,
@@ -2003,7 +1890,7 @@ impl_streaming_pymethods!(
             let (tgt_v, tgt_is_1d, nout) =
                 extract_target_1d_or_2d(tgt_p_half, ncol, "invalid tgt_p_half shape", 2, true)?;
             let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
-            let inner = RsStreamingConservativeRemapAccumulator::new_pressures(
+            let inner = RsStreamingConservativeRemapAccumulator::new_pressures_f64(
                 ncol,
                 nlev,
                 src_v.as_deref(),
@@ -2076,7 +1963,7 @@ impl_streaming_pymethods!(
             let tgt_bk_v = extract_1d_f64(tgt_bk, "tgt_bk")?;
             let tgt_ps_v = extract_flat_f64(tgt_ps, "tgt_ps")?;
             let cfg = parse_remap_cfg(method, out_of_bounds, positive_definite)?;
-            let inner = RsStreamingConservativeRemapAccumulator::new_pressures_to_hybrid(
+            let inner = RsStreamingConservativeRemapAccumulator::new_pressures_to_hybrid_f64(
                 ncol,
                 nlev,
                 src_v.as_deref(),
@@ -2119,10 +2006,7 @@ impl_streaming_pymethods!(
             let vr = vbuf.as_slice();
             let pr = p_parsed.as_ref().map(|(pb, p1d)| (pb.as_slice(), *p1d));
 
-            dispatch_chunk_opt_coord!(py, req: [vr], coord: pr, |T, P, (vs), ps, p1d| {
-                self.inner
-                    .update_chunk::<T, P>(ks, ke, vs, ps, p1d, n_outer, n_inner)
-            })
+            dispatch_chunk_opt_coord!(py, req: [vr], coord: pr, (vs), ps, p1d => self.inner.(update_chunk_f32, update_chunk_f64)(ks, ke, vs, ps, p1d, n_outer, n_inner))
         }
     }
 );
@@ -2175,7 +2059,7 @@ impl_streaming_pymethods!(
                 0,
                 false,
             )?;
-            let inner = RsStreamingVerticalInterpAccumulator::new_hybrid_with_extrap(
+            let inner = RsStreamingVerticalInterpAccumulator::new_hybrid_with_extrap_f64(
                 vm,
                 &ak_v,
                 &bk_v,
@@ -2211,10 +2095,7 @@ impl_streaming_pymethods!(
             let r0 = b0.as_slice();
             let r1 = b1.as_ref().map(|x| x.as_slice());
 
-            dispatch_strided_chunk_update!(py, req: [r0], opt: [r1], |T, (s0), (s1)| {
-                self.inner
-                    .update_chunk::<T>(ks, ke, s0, s1, n_outer, n_inner)
-            })
+            dispatch_strided_chunk_update!(py, req: [r0], opt: [r1], (s0), (s1) => self.inner.(update_chunk_f32, update_chunk_f64)(ks, ke, s0, s1, n_outer, n_inner))
         }
 
         #[pyo3(signature = (consume=false))]
@@ -2330,7 +2211,7 @@ impl_streaming_pymethods!(
                 subtract_one,
             )?;
             let bd_v = extract_opt_flat_f64(bottom_depth, "bottom_depth")?;
-            let inner = RsStreamingOceanVerticalAccumulator::new(
+            let inner = RsStreamingOceanVerticalAccumulator::new_f64(
                 om,
                 ncol,
                 nlev,
@@ -2394,10 +2275,7 @@ impl_streaming_pymethods!(
                 req: [vr],
                 opt: [tr, sr],
                 coord: cr,
-                |T, C, (vs), (ts, ss), cs| {
-                    self.inner
-                        .update_chunk::<T, C>(ks, ke, vs, cs, coord_1d, ts, ss, n_outer, n_inner)
-                }
+                (vs), (ts, ss), cs => self.inner.(update_chunk_f32, update_chunk_f64)(ks, ke, vs, cs, coord_1d, ts, ss, n_outer, n_inner)
             )
         }
     }
@@ -2471,9 +2349,7 @@ define_bottom_up_accumulator!(
             let (tb, qb, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
             let tr = tb.as_slice();
             let qr = qb.as_ref().map(|x| x.as_slice());
-            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
-                self.inner.update_chunk::<T>(ks, ke, ts, qs, no, ni)
-            })
+            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], (ts), (qs) => self.inner.(update_chunk_f32, update_chunk_f64)(ks, ke, ts, qs, no, ni))
         }
 
         #[pyo3(signature = (consume=false))]
@@ -2548,10 +2424,7 @@ define_bottom_up_accumulator!(
             let qb = extract_opt_strided_chunk_matching(q, "q", self.ncol, cl, (no, ni), "cc")?;
             let (ccr, tr) = (ccb.as_slice(), tb.as_slice());
             let qr = qb.as_ref().map(|x| x.as_slice());
-            dispatch_strided_chunk_update!(py, req: [ccr, tr], opt: [qr], |T, (ccs, ts), (qs)| {
-                self.inner
-                    .update_chunk::<T>(ks, ke, ccs, ts, qs, no, ni)
-            })
+            dispatch_strided_chunk_update!(py, req: [ccr, tr], opt: [qr], (ccs, ts), (qs) => self.inner.(update_chunk_f32, update_chunk_f64)(ks, ke, ccs, ts, qs, no, ni))
         }
 
         #[pyo3(signature = (consume=false))]
@@ -2640,10 +2513,7 @@ define_bottom_up_accumulator!(
                 py,
                 req: [ur, vr, tr],
                 opt: [qr],
-                |T, (us, vs, ts), (qs)| {
-                    self.inner
-                        .update_chunk::<T>(ks, ke, us, vs, ts, qs, no, ni)
-                }
+                (us, vs, ts), (qs) => self.inner.(update_chunk_f32, update_chunk_f64)(ks, ke, us, vs, ts, qs, no, ni)
             )
         }
 
@@ -2788,9 +2658,7 @@ define_bottom_up_accumulator!(
             let (ub, no, ni) = extract_strided_chunk(u, "u", self.ncol, cl)?;
             let vb = extract_strided_chunk_matching(v, "v", self.ncol, cl, (no, ni), "u")?;
             let (ur, vr) = (ub.as_slice(), vb.as_slice());
-            dispatch_strided_chunk_update!(py, req: [ur, vr], opt: [], |T, (us, vs), ()| {
-                self.inner.update_chunk::<T>(ks, ke, us, vs, no, ni)
-            })
+            dispatch_strided_chunk_update!(py, req: [ur, vr], opt: [], (us, vs), () => self.inner.(update_chunk_f32, update_chunk_f64)(ks, ke, us, vs, no, ni))
         }
     }
 );
@@ -2873,10 +2741,7 @@ define_bottom_up_accumulator!(
             let pr_v = extract_opt_flat_f64(precip, "precip")?;
             let tr = tb.as_slice();
             let qr = q_ext.as_ref().map(|qb| qb.as_slice());
-            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
-                self.inner
-                    .update_chunk_with_humidity::<T>(ks, ke, ts, qs, pr_v.as_deref(), no, ni)
-            })
+            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], (ts), (qs) => self.inner.(update_chunk_with_humidity_f32, update_chunk_with_humidity_f64)(ks, ke, ts, qs, pr_v.as_deref(), no, ni))
         }
     }
 );
@@ -2935,9 +2800,7 @@ define_bottom_up_accumulator!(
             let (tb, no, ni) = extract_strided_chunk(t, "t", self.ncol, cl)?;
             let qb = extract_strided_chunk_matching(q, "q", self.ncol, cl, (no, ni), "t")?;
             let (tr, qr) = (tb.as_slice(), qb.as_slice());
-            dispatch_strided_chunk_update!(py, req: [tr, qr], opt: [], |T, (ts, qs), ()| {
-                self.inner.update_chunk::<T>(ks, ke, ts, qs, no, ni)
-            })
+            dispatch_strided_chunk_update!(py, req: [tr, qr], opt: [], (ts, qs), () => self.inner.(update_chunk_f32, update_chunk_f64)(ks, ke, ts, qs, no, ni))
         }
 
         #[pyo3(signature = (consume=false))]
@@ -3035,10 +2898,7 @@ define_bottom_up_accumulator!(
             let (tb, q_ext, no, ni) = extract_t_and_checked_opt_q(t, q, self.ncol, cl)?;
             let tr = tb.as_slice();
             let qr = q_ext.as_ref().map(|qb| qb.as_slice());
-            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], |T, (ts), (qs)| {
-                self.inner
-                    .update_chunk_with_humidity::<T>(ks, ke, ts, qs, no, ni)
-            })
+            dispatch_strided_chunk_update!(py, req: [tr], opt: [qr], (ts), (qs) => self.inner.(update_chunk_with_humidity_f32, update_chunk_with_humidity_f64)(ks, ke, ts, qs, no, ni))
         }
 
         #[pyo3(signature = (consume=false))]

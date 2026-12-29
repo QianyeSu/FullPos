@@ -5,10 +5,10 @@ use std::collections::HashSet;
 
 use fullpos_core::{FullposError, GaussianGridSpec};
 use fullpos_spectral::{
-    gpmasscor_surface_pressure as rs_gpmasscor_surface_pressure,
-    solve_spherical_poisson as rs_solve_spherical_poisson,
-    spectral_flux_divergence as rs_spectral_flux_divergence, GpmasscorMode,
-    MassCorrectionConstants as RustMassCorrectionConstants,
+    gpmasscor_surface_pressure_f32, gpmasscor_surface_pressure_f64, solve_spherical_poisson_f32,
+    solve_spherical_poisson_f64, spectral_flux_divergence_f32, spectral_flux_divergence_f64,
+    GpmasscorMode, GpmasscorResult, MassCorrectionConstants as RustMassCorrectionConstants,
+    SphericalPoissonResult,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -292,7 +292,136 @@ impl MassCorrectionConstants {
     }
 }
 
-fn run_poisson_typed<'py, T: FfiFloat>(
+trait MassCorrectionDispatch: FfiFloat {
+    fn solve_poisson(
+        rhs: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        include_chi: bool,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<SphericalPoissonResult<Self>>;
+
+    fn flux_div(
+        flux_u: &[Self],
+        flux_v: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<Vec<Self>>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn gpmasscor(
+        lnsp: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        orog: Option<&[Self]>,
+        mass_target: &[f64],
+        mass_current: Option<&[f64]>,
+        mode: GpmasscorMode,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<GpmasscorResult<Self>>;
+}
+
+impl MassCorrectionDispatch for f32 {
+    fn solve_poisson(
+        rhs: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        include_chi: bool,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<SphericalPoissonResult<Self>> {
+        solve_spherical_poisson_f32(rhs, nfld, spec, trunc, include_chi, mc)
+    }
+
+    fn flux_div(
+        flux_u: &[Self],
+        flux_v: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<Vec<Self>> {
+        spectral_flux_divergence_f32(flux_u, flux_v, nfld, spec, trunc, mc)
+    }
+
+    fn gpmasscor(
+        lnsp: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        orog: Option<&[Self]>,
+        mass_target: &[f64],
+        mass_current: Option<&[f64]>,
+        mode: GpmasscorMode,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<GpmasscorResult<Self>> {
+        gpmasscor_surface_pressure_f32(
+            lnsp,
+            nfld,
+            spec,
+            trunc,
+            orog,
+            mass_target,
+            mass_current,
+            mode,
+            mc,
+        )
+    }
+}
+
+impl MassCorrectionDispatch for f64 {
+    fn solve_poisson(
+        rhs: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        include_chi: bool,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<SphericalPoissonResult<Self>> {
+        solve_spherical_poisson_f64(rhs, nfld, spec, trunc, include_chi, mc)
+    }
+
+    fn flux_div(
+        flux_u: &[Self],
+        flux_v: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<Vec<Self>> {
+        spectral_flux_divergence_f64(flux_u, flux_v, nfld, spec, trunc, mc)
+    }
+
+    fn gpmasscor(
+        lnsp: &[Self],
+        nfld: usize,
+        spec: GaussianGridSpec,
+        trunc: usize,
+        orog: Option<&[Self]>,
+        mass_target: &[f64],
+        mass_current: Option<&[f64]>,
+        mode: GpmasscorMode,
+        mc: &RustMassCorrectionConstants,
+    ) -> fullpos_core::Result<GpmasscorResult<Self>> {
+        gpmasscor_surface_pressure_f64(
+            lnsp,
+            nfld,
+            spec,
+            trunc,
+            orog,
+            mass_target,
+            mass_current,
+            mode,
+            mc,
+        )
+    }
+}
+
+fn run_poisson_typed<'py, T: MassCorrectionDispatch>(
     py: Python<'py>,
     rhs: &Bound<'py, PyAny>,
     spec: GaussianGridSpec,
@@ -310,7 +439,7 @@ fn run_poisson_typed<'py, T: FfiFloat>(
     }
     let rhs_s = rhs_b.as_slice();
     let res = detach_scoped(py, || {
-        rs_solve_spherical_poisson::<T>(rhs_s, nfld, spec, trunc, include_chi, mc)
+        T::solve_poisson(rhs_s, nfld, spec, trunc, include_chi, mc)
     })
     .map_err(error_to_py)?;
     let dict = PyDict::new(py);
@@ -353,7 +482,7 @@ fn solve_spherical_poisson<'py>(
     )
 }
 
-fn run_flux_div_typed<'py, T: FfiFloat>(
+fn run_flux_div_typed<'py, T: MassCorrectionDispatch>(
     py: Python<'py>,
     flux_u: &Bound<'py, PyAny>,
     flux_v: &Bound<'py, PyAny>,
@@ -371,10 +500,8 @@ fn run_flux_div_typed<'py, T: FfiFloat>(
     }
     let fv_b = extract_1d_or_2d_checked::<T>(py, flux_v, "flux_v", ndim, nfld, cols)?;
     let (fu_s, fv_s) = (fu_b.as_slice(), fv_b.as_slice());
-    let div = detach_scoped(py, || {
-        rs_spectral_flux_divergence::<T>(fu_s, fv_s, nfld, spec, trunc, mc)
-    })
-    .map_err(error_to_py)?;
+    let div = detach_scoped(py, || T::flux_div(fu_s, fv_s, nfld, spec, trunc, mc))
+        .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(py, div, ndim, nfld, cols)
 }
 
@@ -400,7 +527,7 @@ fn spectral_flux_divergence<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_gpmasscor_typed<'py, T: FfiFloat>(
+fn run_gpmasscor_typed<'py, T: MassCorrectionDispatch>(
     py: Python<'py>,
     lnsp: &Bound<'py, PyAny>,
     spec: GaussianGridSpec,
@@ -442,7 +569,7 @@ fn run_gpmasscor_typed<'py, T: FfiFloat>(
     let lnsp_s = lnsp_b.as_slice();
     let orog_s = orog_b.as_ref().map(|b| b.as_slice());
     let res = detach_scoped(py, || {
-        rs_gpmasscor_surface_pressure::<T>(
+        T::gpmasscor(
             lnsp_s,
             nfld,
             spec,

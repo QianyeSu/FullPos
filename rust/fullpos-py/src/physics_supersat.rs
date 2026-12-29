@@ -4,19 +4,17 @@
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::moist_thermo::MoistThermoConstants as RustMoistThermoConstants;
 use fullpos_physics::supersat::{
-    diagnose_cloud_satadj_batch_with_constants, diagnose_cloud_supersatcheck_batch_with_constants,
-    diagnose_supsat_batch_with_constants, CloudSatAdjConstants as RustCloudSatAdjConstants,
-    SupersatPhasePartition,
+    CloudSatAdjConstants as RustCloudSatAdjConstants, SupersatPhasePartition,
 };
 use fullpos_physics::surface_blending::{
-    diagnose_blending_wind_batch_with_constants, diagnose_height_wind_batch_with_constants,
     HeightTarget, SurfaceBlendingConstants as RustSurfaceBlendingConstants,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::constants::extract_constants;
-use crate::ffi::{dispatch_f32_f64, into_pyarray_dyn, is_f32_ndarray, value_err, BufND, FfiFloat};
+use crate::ffi::{dispatch_f32_f64, into_pyarray_dyn, is_f32_ndarray, value_err, BufND};
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -82,7 +80,7 @@ fn try_extract_scalar_height(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Opt
     crate::ffi::extract_scalar_f64_checked(obj, name)
 }
 
-fn borrow_height_target<'py, T: FfiFloat>(
+fn borrow_height_target<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
@@ -108,7 +106,7 @@ fn all_f32_with_target(
     target_ok && all_f32(py, required, optional)
 }
 
-fn borrow_half_pressure<'py, T: FfiFloat>(
+fn borrow_half_pressure<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     half_pressure: &Bound<'py, PyAny>,
     nlev: usize,
@@ -127,7 +125,7 @@ fn borrow_half_pressure<'py, T: FfiFloat>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_height_wind_typed<'py, T: FfiFloat>(
+fn run_height_wind_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -146,7 +144,7 @@ fn run_height_wind_typed<'py, T: FfiFloat>(
         _ => unreachable!(),
     };
     let batch = detach_scoped(py, || {
-        diagnose_height_wind_batch_with_constants(
+        T::diagnose_height_wind_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -188,7 +186,7 @@ fn physics_diagnose_height_wind<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_blending_wind_typed<'py, T: FfiFloat>(
+fn run_blending_wind_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -212,7 +210,7 @@ fn run_blending_wind_typed<'py, T: FfiFloat>(
         _ => unreachable!(),
     };
     let out = detach_scoped(py, || {
-        diagnose_blending_wind_batch_with_constants(
+        T::diagnose_blending_wind_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -279,7 +277,7 @@ fn physics_diagnose_blending_wind<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_supersatcheck_typed<'py, T: FfiFloat>(
+fn run_supersatcheck_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
     specific_humidity: &Bound<'py, PyAny>,
@@ -304,7 +302,7 @@ fn run_supersatcheck_typed<'py, T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     let batch = detach_scoped(py, || {
-        diagnose_cloud_supersatcheck_batch_with_constants(
+        T::diagnose_cloud_supersatcheck_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -393,7 +391,7 @@ fn physics_diagnose_cloud_supersatcheck<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_supsat_typed<'py, T: FfiFloat>(
+fn run_supsat_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
     specific_humidity: &Bound<'py, PyAny>,
@@ -443,7 +441,7 @@ fn run_supsat_typed<'py, T: FfiFloat>(
     let o = opt_slices_of(&opt_bufs);
     let ph_s = ph_buf.as_slice();
     let batch = detach_scoped(py, || {
-        diagnose_supsat_batch_with_constants(
+        T::diagnose_supsat_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -572,7 +570,7 @@ fn physics_diagnose_supsat<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_cloud_satadj_typed<'py, T: FfiFloat>(
+fn run_cloud_satadj_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     half_pressure: &Bound<'py, PyAny>,
@@ -633,7 +631,7 @@ fn run_cloud_satadj_typed<'py, T: FfiFloat>(
     let o = opt_slices_of(&opt_bufs);
     let ph_s = ph_buf.as_slice();
     let batch = detach_scoped(py, || {
-        diagnose_cloud_satadj_batch_with_constants(
+        T::diagnose_cloud_satadj_batch_with_constants(
             s[0],
             ph_s,
             s[1],

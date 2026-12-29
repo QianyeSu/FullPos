@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod area;
+pub mod concrete;
 pub mod conservative;
 pub mod conservative_2nd;
 pub mod conservative_fct;
@@ -104,6 +105,8 @@ pub use healpix::{
     HealpixInterpMethod, HealpixPlan, HealpixPlanCache,
 };
 
+pub use concrete::*;
+pub use digest::FeDigest256;
 pub use kernels::{
     fpavg_kernel, fpint12_kernel, fpint4_kernel, fpint4x_kernel, fpnear_kernel, Fpint12Inputs,
     Fpint4Inputs, Fpint4xInputs, HaloKernelInputs,

@@ -1152,6 +1152,54 @@ def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
+_PY_GENERIC_CORE_CALL_RE = re.compile(
+    r"\bfullpos_(?:core|horizontal|vertical|physics|spectral)::[A-Za-z0-9_:]+::<\s*(?:T|f32|f64|Self)\b"
+)
+_PY_FORBIDDEN_KERNEL_STRUCT_RE = re.compile(r"\bstruct\s+PyFeDigest256\b")
+
+
+def check_py_concrete_dispatch_source(source: str, label: str) -> list[str]:
+    """Ensure fullpos-py calls concrete f32/f64 core entry points rather than generic kernels."""
+    errors: list[str] = []
+    for lineno, line in enumerate(source.splitlines(), start=1):
+        stripped = line.strip()
+        if stripped.startswith("//"):
+            continue
+        if _PY_GENERIC_CORE_CALL_RE.search(line):
+            errors.append(
+                f"{label}:{lineno}: generic core kernel call in fullpos-py "
+                "(monomorphizes under opt-level='z'); call a concrete *_f32/*_f64 entry point instead"
+            )
+        if _PY_FORBIDDEN_KERNEL_STRUCT_RE.search(line):
+            errors.append(
+                f"{label}:{lineno}: PyFeDigest256 must live in fullpos-horizontal, not fullpos-py"
+            )
+    return errors
+
+
+def scan_py_concrete_dispatch(root: pathlib.Path) -> list[str]:
+    """Verify fullpos-py avoids generic core monomorphization and preserves opt-level='z'."""
+    errors: list[str] = []
+    py_src = root / "rust" / "fullpos-py" / "src"
+    if py_src.is_dir():
+        for path in sorted(py_src.glob("*.rs")):
+            rel = path.relative_to(root).as_posix()
+            errors.extend(
+                check_py_concrete_dispatch_source(path.read_text(encoding="utf-8"), rel)
+            )
+    cargo_toml = root / "Cargo.toml"
+    if cargo_toml.is_file():
+        cargo_text = cargo_toml.read_text(encoding="utf-8")
+        for profile in ("release", "dist"):
+            for pkg in ("fullpos-py", "pyo3", "numpy"):
+                header = f"[profile.{profile}.package.{pkg}]"
+                if header not in cargo_text:
+                    errors.append(
+                        f"Cargo.toml: missing {header} with opt-level = \"z\""
+                    )
+    return errors
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1166,6 +1214,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
     errors.extend(scan_dockerfile_supply_chain(root))
+    errors.extend(scan_py_concrete_dispatch(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))

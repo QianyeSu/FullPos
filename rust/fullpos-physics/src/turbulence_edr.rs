@@ -854,6 +854,7 @@ pub fn diagnose_upper_level_edr_batch<T: FullposFloat>(
 
 /// Diagnose OpenIFS CY50R1 `DIAG_TURB` upper-level CAT/MWT EDR in pure `f64`.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 pub fn diagnose_upper_level_edr_batch_f64(
     u: &[f64],
     v: &[f64],
@@ -1562,6 +1563,7 @@ pub fn diagnose_multilayer_edr_batch<T: FullposFloat>(
 
 /// Diagnose 3-layer (`HIGH`, `MEDIUM`, `LOW`) blended `EDRDC` and `(ncol,)` layer maxima
 /// (`edrdc_high`, `edrdc_medium`, `edrdc_low`) in pure `f64`.
+#[inline(never)]
 pub fn diagnose_multilayer_edr_batch_f64(
     pressure: PressureLevels<'_, f64>,
     indices: &MultiLayerCatIndices<'_, f64>,

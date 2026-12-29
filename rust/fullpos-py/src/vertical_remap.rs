@@ -8,15 +8,12 @@
 //! - `vertical_conservative_remap_hybrid_to_pressures`
 //! - `vertical_conservative_remap_pressures_to_hybrid`
 
-use fullpos_vertical::{
-    conservative_remap_hybrid_to_hybrid_strided, conservative_remap_hybrid_to_pressures_strided,
-    conservative_remap_pressures_strided, conservative_remap_pressures_to_hybrid_strided,
-    ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy, ZeroAllocFloat,
-};
+use crate::vertical_dispatch::VerticalDispatch;
+use fullpos_vertical::{ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
-use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64, FfiFloat};
+use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64};
 use crate::vertical_io::{
     extract_1d, extract_pressures_1_2_3d, extract_values_2d_or_3d, is_f32_pressures, is_f32_values,
     vec_to_vertical_pyarray as vec_to_pyarray_out, Buf1D,
@@ -110,7 +107,7 @@ fn validate_ak_tgt(ak_t: &[f64]) -> PyResult<usize> {
     Ok(ak_t.len() - 1)
 }
 
-fn run_remap_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+fn run_remap_pressures<'py, V: VerticalDispatch, P: VerticalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     p_half_src: &Bound<'py, PyAny>,
@@ -136,9 +133,13 @@ fn run_remap_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
     )?;
     let (t_1d, nout) =
         validate_pressure_layout(td, to, tn, ti, is_3d, n_outer, n_inner, None, "p_half_tgt")?;
-    let (v_s, s_s, t_s) = (v_b.as_slice(), s_b.as_slice(), t_b.as_slice());
+    let (v_s, s_s, t_s) = (
+        v_b.as_slice(),
+        P::as_float_slice_any(s_b.as_slice()),
+        P::as_float_slice_any(t_b.as_slice()),
+    );
     let out = detach_scoped(py, || {
-        conservative_remap_pressures_strided(
+        V::conservative_remap_pressures_strided(
             v_s, n_outer, nlev, n_inner, s_s, s_1d, t_s, nout, t_1d, cfg,
         )
     })
@@ -147,7 +148,7 @@ fn run_remap_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_remap_hybrid<'py, V: FfiFloat + ZeroAllocFloat>(
+fn run_remap_hybrid<'py, V: VerticalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     ak_s: &[f64],
@@ -163,7 +164,7 @@ fn run_remap_hybrid<'py, V: FfiFloat + ZeroAllocFloat>(
         extract_values_2d_or_3d::<V>(py, values, "values", V::DTYPE_NAME)?;
     let v_s = v_b.as_slice();
     let out = detach_scoped(py, || {
-        conservative_remap_hybrid_to_hybrid_strided(
+        V::conservative_remap_hybrid_to_hybrid_strided(
             v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, ak_t, bk_t, ps_t, cfg,
         )
     })
@@ -172,7 +173,7 @@ fn run_remap_hybrid<'py, V: FfiFloat + ZeroAllocFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_remap_hybrid_to_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+fn run_remap_hybrid_to_pressures<'py, V: VerticalDispatch, P: VerticalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     ak_s: &[f64],
@@ -187,9 +188,9 @@ fn run_remap_hybrid_to_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>
         extract_pressures_1_2_3d::<P>(py, p_half_tgt, "p_half_tgt", P::DTYPE_NAME)?;
     let (t_1d, nout) =
         validate_pressure_layout(td, to, tn, ti, is_3d, n_outer, n_inner, None, "p_half_tgt")?;
-    let (v_s, t_s) = (v_b.as_slice(), t_b.as_slice());
+    let (v_s, t_s) = (v_b.as_slice(), P::as_float_slice_any(t_b.as_slice()));
     let out = detach_scoped(py, || {
-        conservative_remap_hybrid_to_pressures_strided(
+        V::conservative_remap_hybrid_to_pressures_strided(
             v_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, t_s, nout, t_1d, cfg,
         )
     })
@@ -198,7 +199,7 @@ fn run_remap_hybrid_to_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_remap_pressures_to_hybrid<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+fn run_remap_pressures_to_hybrid<'py, V: VerticalDispatch, P: VerticalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     p_half_src: &Bound<'py, PyAny>,
@@ -223,9 +224,9 @@ fn run_remap_pressures_to_hybrid<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>
         Some(nlev + 1),
         "p_half_src",
     )?;
-    let (v_s, s_s) = (v_b.as_slice(), s_b.as_slice());
+    let (v_s, s_s) = (v_b.as_slice(), P::as_float_slice_any(s_b.as_slice()));
     let out = detach_scoped(py, || {
-        conservative_remap_pressures_to_hybrid_strided(
+        V::conservative_remap_pressures_to_hybrid_strided(
             v_s, n_outer, nlev, n_inner, s_s, s_1d, ak_t, bk_t, ps_t, cfg,
         )
     })

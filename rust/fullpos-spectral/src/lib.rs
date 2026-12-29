@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod concrete;
 pub mod engine;
 pub mod fft;
 pub mod filter;
@@ -30,6 +31,7 @@ pub mod legendre;
 pub mod mass_correction;
 pub mod schmidt;
 
+pub use concrete::*;
 pub use engine::{
     clear_caches, fit, global_spectral_cache, regrid, sync_cache_limits, synthesis,
     vector_scalar_diagnostics, vordiv_synthesis, SpectralPlan, SpectralPlanCache, SpectralPlanKey,

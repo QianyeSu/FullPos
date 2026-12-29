@@ -7,17 +7,17 @@ use std::sync::{Mutex, OnceLock};
 use fullpos_core::constants::RA;
 use fullpos_core::{HealpixGridSpec, HealpixOrder};
 use fullpos_horizontal::{
-    apply_csr_batch, global_cubed_sphere_conservative_cache, ConservativeGrid, CubedSphereLayout,
-    CubedSphereOrConservative, CubedSphereSpec, MissingValueMode,
+    apply_csr_batch_f32, apply_csr_batch_f64, global_cubed_sphere_conservative_cache,
+    ConservativeGrid, CubedSphereLayout, CubedSphereOrConservative, CubedSphereSpec,
+    MissingValueMode,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::ffi::{
-    borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_opt_nd_c, dispatch_f32_f64,
-    extract_opt_1d_f64, into_c_pyarray3, into_pyarray1, into_pyarray_dyn, is_f32_ndarray,
-    value_err, BufND, FfiFloat,
+    borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_opt_nd_c, extract_opt_1d_f64,
+    into_c_pyarray3, into_pyarray1, into_pyarray_dyn, is_f32_ndarray, value_err, BufND, FfiFloat,
 };
 use crate::horizontal::parse_missing_value_mode;
 use crate::{detach_scoped, error_to_py};
@@ -263,6 +263,17 @@ fn csr_extract_cubed_sphere_conservative<'py>(
     Ok((rp, ci, ws, (csr.n_tgt, csr.n_src)))
 }
 
+type ApplyCsrFn<T> = fn(
+    &[u64],
+    &[u32],
+    &[f64],
+    usize,
+    &[T],
+    usize,
+    Option<&[bool]>,
+    MissingValueMode,
+) -> fullpos_core::Result<Vec<T>>;
+
 fn apply_cs_cons_typed<'py, T: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
@@ -270,6 +281,7 @@ fn apply_cs_cons_typed<'py, T: FfiFloat>(
     tgt: &CubedSphereOrConservative,
     src_mask: Option<&Bound<'py, PyAny>>,
     missing_mode: MissingValueMode,
+    kernel: ApplyCsrFn<T>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let val_b = borrow_nd_c::<T>(py, values, "values", T::DTYPE_NAME)?;
     let n_src = src.npoints();
@@ -308,7 +320,7 @@ fn apply_cs_cons_typed<'py, T: FfiFloat>(
     let mask_s = mask_b.as_ref().map(BufND::as_slice);
     let out = detach_scoped(py, || {
         let csr = global_cubed_sphere_conservative_cache().get_or_build(src, tgt)?;
-        apply_csr_batch(
+        kernel(
             &csr.row_ptr,
             &csr.col_idx,
             &csr.weights,
@@ -337,11 +349,11 @@ fn apply_cubed_sphere_conservative_batch<'py>(
     let src = parse_cs_or_conservative_grid(py, source_spec)?;
     let tgt = parse_cs_or_conservative_grid(py, target_spec)?;
     let mode = parse_missing_value_mode(missing_mode)?;
-    dispatch_f32_f64!(
-        is_f32_ndarray(py, values),
-        apply_cs_cons_typed,
-        (py, values, &src, &tgt, src_mask, mode)
-    )
+    if is_f32_ndarray(py, values) {
+        apply_cs_cons_typed::<f32>(py, values, &src, &tgt, src_mask, mode, apply_csr_batch_f32)
+    } else {
+        apply_cs_cons_typed::<f64>(py, values, &src, &tgt, src_mask, mode, apply_csr_batch_f64)
+    }
 }
 
 pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {

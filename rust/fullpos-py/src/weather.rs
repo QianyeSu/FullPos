@@ -13,14 +13,7 @@
 
 use fullpos_vertical::ocean::{StridedLayout, SurfaceLayout};
 use fullpos_vertical::weather::{
-    diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,
-    diagnose_cloud_base_pressure, diagnose_cloud_base_pressure_with_constants,
-    diagnose_freezing_level_hybrid, diagnose_freezing_level_hybrid_with_constants,
-    diagnose_freezing_level_pressure, diagnose_freezing_level_pressure_with_constants,
-    diagnose_precipitation_type_hybrid_with_thresholds,
-    diagnose_precipitation_type_pressure_with_thresholds,
-    diagnose_wind_gust_with_config as rust_diagnose_wind_gust_with_config, FreezingCrossingMode,
-    PtypeThresholds, SubfreezingMode, WindGustConfig,
+    FreezingCrossingMode, PtypeThresholds, SubfreezingMode, WindGustConfig,
 };
 use fullpos_vertical::ThermodynamicConstants;
 use numpy::Element;
@@ -30,8 +23,9 @@ use pyo3::prelude::*;
 use crate::constants::extract_constants;
 use crate::ffi::{
     apply_f64_mapping_overrides, borrow_1d, borrow_nd_c, borrow_opt_nd_c, dispatch_f32_f64,
-    into_pyarray_dyn, is_f32_ndarray, normalize_axis, Buf1D, BufND, FfiFloat,
+    into_pyarray_dyn, is_f32_ndarray, normalize_axis, Buf1D, BufND,
 };
+use crate::vertical_dispatch::VerticalDispatch;
 use crate::{detach_scoped, error_to_py};
 
 #[inline(never)]
@@ -171,7 +165,7 @@ struct HybridInputs<'py, T: Element> {
     sp: BufND<'py, T>,
 }
 
-fn borrow_hybrid_inputs<'py, T: FfiFloat>(
+fn borrow_hybrid_inputs<'py, T: VerticalDispatch>(
     py: Python<'py>,
     ak_obj: &Bound<'py, PyAny>,
     bk_obj: &Bound<'py, PyAny>,
@@ -184,7 +178,7 @@ fn borrow_hybrid_inputs<'py, T: FfiFloat>(
     })
 }
 
-fn borrow_opt_matching<'py, T: FfiFloat>(
+fn borrow_opt_matching<'py, T: VerticalDispatch>(
     py: Python<'py>,
     arg: Option<&Bound<'py, PyAny>>,
     shape: &[usize],
@@ -335,7 +329,7 @@ fn diagnose_freezing_level<'py>(
     .all(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         temperature: &Bound<'py, PyAny>,
         pressure: Option<&Bound<'py, PyAny>>,
@@ -365,7 +359,7 @@ fn diagnose_freezing_level<'py>(
             let sp_layout = axes.surface(&hyb.sp, "surface_pressure")?;
             let (ak_s, bk_s) = (hyb.ak.as_slice(), hyb.bk.as_slice());
             detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => diagnose_freezing_level_hybrid_with_constants(
+                Some(tc) => T::diagnose_freezing_level_hybrid_with_constants(
                     t_layout,
                     q_layout,
                     ak_s,
@@ -380,7 +374,7 @@ fn diagnose_freezing_level<'py>(
                     s_mode,
                     tc,
                 ),
-                None => diagnose_freezing_level_hybrid(
+                None => T::diagnose_freezing_level_hybrid(
                     t_layout,
                     q_layout,
                     ak_s,
@@ -402,7 +396,7 @@ fn diagnose_freezing_level<'py>(
             let gh_b = borrow_opt_nd_c::<T>(py, geopotential_height, "array", T::DTYPE_NAME)?;
             let gh_layout = axes.opt_strided(&gh_b, "geopotential_height")?;
             detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => diagnose_freezing_level_pressure_with_constants(
+                Some(tc) => T::diagnose_freezing_level_pressure_with_constants(
                     t_layout,
                     p_layout,
                     gh_layout,
@@ -416,7 +410,7 @@ fn diagnose_freezing_level<'py>(
                     s_mode,
                     tc,
                 ),
-                None => diagnose_freezing_level_pressure(
+                None => T::diagnose_freezing_level_pressure(
                     t_layout,
                     p_layout,
                     gh_layout,
@@ -548,7 +542,7 @@ fn diagnose_wind_gust<'py>(
     .all(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         u10: &Bound<'py, PyAny>,
         v10: Option<&Bound<'py, PyAny>>,
@@ -591,7 +585,7 @@ fn diagnose_wind_gust<'py>(
             opt_bufs.each_ref().map(|b| b.as_ref().map(BufND::as_slice));
 
         let out = detach_scoped(py, || {
-            rust_diagnose_wind_gust_with_config(
+            T::diagnose_wind_gust_with_config(
                 u_s,
                 v10_s,
                 ust_s,
@@ -685,7 +679,7 @@ fn diagnose_precipitation_type<'py>(
     .all(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         temperature: &Bound<'py, PyAny>,
         pressure: Option<&Bound<'py, PyAny>>,
@@ -717,7 +711,7 @@ fn diagnose_precipitation_type<'py>(
             let sp_layout = axes.surface(&hyb.sp, "surface_pressure")?;
             let (ak_s, bk_s) = (hyb.ak.as_slice(), hyb.bk.as_slice());
             detach_scoped(py, || {
-                diagnose_precipitation_type_hybrid_with_thresholds(
+                T::diagnose_precipitation_type_hybrid_with_thresholds(
                     t_layout,
                     q_layout,
                     ak_s,
@@ -739,7 +733,7 @@ fn diagnose_precipitation_type<'py>(
             let p_b = borrow_nd_c::<T>(py, p_obj, "array", T::DTYPE_NAME)?;
             let p_layout = axes.strided(&p_b, "pressure")?;
             detach_scoped(py, || {
-                diagnose_precipitation_type_pressure_with_thresholds(
+                T::diagnose_precipitation_type_pressure_with_thresholds(
                     t_layout,
                     p_layout,
                     q_layout,
@@ -846,7 +840,7 @@ fn diagnose_cloud_base<'py>(
     .flatten()
     .all(|o| is_f32_ndarray(py, o));
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         cloud_cover: &Bound<'py, PyAny>,
         pressure: Option<&Bound<'py, PyAny>>,
@@ -887,7 +881,7 @@ fn diagnose_cloud_base<'py>(
             let sp_layout = axes.surface(&hyb.sp, "surface_pressure")?;
             let (ak_s, bk_s) = (hyb.ak.as_slice(), hyb.bk.as_slice());
             detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => diagnose_cloud_base_hybrid_with_constants(
+                Some(tc) => T::diagnose_cloud_base_hybrid_with_constants(
                     cc_layout,
                     ak_s,
                     bk_s,
@@ -904,7 +898,7 @@ fn diagnose_cloud_base<'py>(
                     interpolate,
                     tc,
                 ),
-                None => diagnose_cloud_base_hybrid(
+                None => T::diagnose_cloud_base_hybrid(
                     cc_layout,
                     ak_s,
                     bk_s,
@@ -928,7 +922,7 @@ fn diagnose_cloud_base<'py>(
             let h_b = borrow_opt_nd_c::<T>(py, height, "array", T::DTYPE_NAME)?;
             let h_layout = axes.opt_strided(&h_b, "height")?;
             detach_scoped(py, || match tc_opt.as_ref() {
-                Some(tc) => diagnose_cloud_base_pressure_with_constants(
+                Some(tc) => T::diagnose_cloud_base_pressure_with_constants(
                     cc_layout,
                     p_layout,
                     h_layout,
@@ -944,7 +938,7 @@ fn diagnose_cloud_base<'py>(
                     interpolate,
                     tc,
                 ),
-                None => diagnose_cloud_base_pressure(
+                None => T::diagnose_cloud_base_pressure(
                     cc_layout,
                     p_layout,
                     h_layout,

@@ -7,12 +7,7 @@ use std::collections::HashSet;
 use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_vertical::{
-    diagnose_geopotential_gradient_batch, diagnose_pressure_gradient_force_batch,
-    gpcty_batch_with_constants, gpgrgeo_batch_with_constants, gpgrp_batch_with_constants,
-    gpgrxyb_batch_with_constants, gphpre_extended_with_constants,
-    gppwc_hybrid_batch_with_constants, gppwc_presh_batch_with_constants,
-    gptco3_delp_batch_with_constants, gptco3_hybrid_batch_with_constants,
-    HybridDynamicsConstants as RustHybridDynamicsConstants,
+    gphpre_extended_with_constants, HybridDynamicsConstants as RustHybridDynamicsConstants,
     StreamingColumnTracerAccumulator as RsStreamingColumnTracerAccumulator,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -24,8 +19,9 @@ use crate::ffi::{
     borrow_1d, borrow_float_2d_c, borrow_float_2d_c_checked, borrow_opt_float_2d_c_checked,
     dispatch_f32_f64, extract_mapping_items, extract_opt_f64, into_c_pyarray2, into_pyarray1,
     into_pyarray_float_1d, into_pyarray_float_2d, is_f32_ndarray, mem_est_to_pydict, type_name_str,
-    unknown_key_err, value_err, Buf1D, FfiFloat, FloatBuf1D, FloatSlice, OwnedFloatVec,
+    unknown_key_err, value_err, Buf1D, FloatBuf1D, FloatSlice, OwnedFloatVec,
 };
+use crate::vertical_dispatch::VerticalDispatch;
 use crate::{detach_scoped, error_to_py};
 
 const HD_FIELDS: [&str; 2] = ["top_pressure_pa", "ndlnpr"];
@@ -185,11 +181,11 @@ fn dict_2d_entries<'py>(
     Ok(dict)
 }
 
-fn as_slice_t<'a, T: FfiFloat>(s: FloatSlice<'a>) -> PyResult<&'a [T]> {
+fn as_slice_t<'a, T: VerticalDispatch>(s: FloatSlice<'a>) -> PyResult<&'a [T]> {
     T::slice_from_float_slice(s).map_err(error_to_py)
 }
 
-fn wrap_vec_t<T: FfiFloat>(v: Vec<T>) -> OwnedFloatVec {
+fn wrap_vec_t<T: VerticalDispatch>(v: Vec<T>) -> OwnedFloatVec {
     T::into_owned_float_vec(v)
 }
 
@@ -376,7 +372,7 @@ fn gpgrxyb<'py>(
         let prel_s = as_slice_t::<T>(prel_b.as_slice())?;
         let prem_s = as_slice_t::<T>(prem_b.as_slice())?;
         let res = detach_scoped(py, || {
-            gpgrxyb_batch_with_constants::<T>(ak_s, bk_s, ps_s, prel_s, prem_s, &hdc)
+            T::gpgrxyb_batch_with_constants(ak_s, bk_s, ps_s, prel_s, prem_s, &hdc)
         })
         .map_err(error_to_py)?;
         (
@@ -459,7 +455,7 @@ fn gpgrgeo<'py>(
         let orogl_s = as_slice_t::<T>(orogl_b.as_slice())?;
         let orogm_s = as_slice_t::<T>(orogm_b.as_slice())?;
         let res = detach_scoped(py, || {
-            gpgrgeo_batch_with_constants::<T>(
+            T::gpgrgeo_batch_with_constants(
                 ncol, nlev, rt_s, rtl_s, rtm_s, lnpr_s, alph_s, lnprl_s, lnprm_s, alphl_s, alphm_s,
                 orogl_s, orogm_s,
             )
@@ -524,7 +520,7 @@ fn gpgrp<'py>(
         let phihl_s = as_slice_t::<T>(phihl_b.as_slice())?;
         let phihm_s = as_slice_t::<T>(phihm_b.as_slice())?;
         let res = detach_scoped(py, || {
-            gpgrp_batch_with_constants::<T>(
+            T::gpgrp_batch_with_constants(
                 ncol, nlev, rt_s, rtl_s, rtm_s, alph_s, apl_s, apm_s, phihl_s, phihm_s,
             )
         })
@@ -600,7 +596,7 @@ fn run_fused_geo_or_pgf<'py>(
             .transpose()?;
         if compute_pgf {
             let res = detach_scoped(py, || {
-                diagnose_pressure_gradient_force_batch::<T>(
+                T::diagnose_pressure_gradient_force_batch(
                     ak_s, bk_s, ps_s, prel_s, prem_s, t_s, tl_s, tm_s, orogl_s, orogm_s, q_s, ql_s,
                     qm_s, &tc, &hdc,
                 )
@@ -615,7 +611,7 @@ fn run_fused_geo_or_pgf<'py>(
             )
         } else {
             let res = detach_scoped(py, || {
-                diagnose_geopotential_gradient_batch::<T>(
+                T::diagnose_geopotential_gradient_batch(
                     ak_s, bk_s, ps_s, prel_s, prem_s, t_s, tl_s, tm_s, orogl_s, orogm_s, q_s, ql_s,
                     qm_s, &tc, &hdc,
                 )
@@ -750,7 +746,7 @@ fn gpcty<'py>(
             .map(|b| as_slice_t::<T>(b.as_slice()))
             .transpose()?;
         let res = detach_scoped(py, || {
-            gpcty_batch_with_constants::<T>(
+            T::gpcty_batch_with_constants(
                 ak_s, bk_s, ps_s, u_s, v_s, div_s, prel_s, prem_s, pevt_s, dphy_s, ldrubc, &hdc,
             )
         })
@@ -809,7 +805,7 @@ fn gppwc<'py>(
                 let q_s = as_slice_t::<T>(q_b.as_slice())?;
                 let ph_s = as_slice_t::<T>(ph_b.as_slice())?;
                 let res = detach_scoped(py, || {
-                    gppwc_presh_batch_with_constants::<T>(q_s, ph_s, ncol, nlev, &tc)
+                    T::gppwc_presh_batch_with_constants(q_s, ph_s, ncol, nlev, &tc)
                 })
                 .map_err(error_to_py)?;
                 wrap_vec_t(res)
@@ -833,7 +829,7 @@ fn gppwc<'py>(
             let out = dispatch_f32_f64!(use_f32, |T| {
                 let q_s = as_slice_t::<T>(q_b.as_slice())?;
                 let res = detach_scoped(py, || {
-                    gppwc_hybrid_batch_with_constants::<T>(ak_s, bk_s, ps_s, q_s, &tc)
+                    T::gppwc_hybrid_batch_with_constants(ak_s, bk_s, ps_s, q_s, &tc)
                 })
                 .map_err(error_to_py)?;
                 wrap_vec_t(res)
@@ -874,7 +870,7 @@ fn gptco3<'py>(
                 let o3_s = as_slice_t::<T>(o3_b.as_slice())?;
                 let dp_s = as_slice_t::<T>(dp_b.as_slice())?;
                 let res = detach_scoped(py, || {
-                    gptco3_delp_batch_with_constants::<T>(o3_s, dp_s, ncol, nlev, &tc)
+                    T::gptco3_delp_batch_with_constants(o3_s, dp_s, ncol, nlev, &tc)
                 })
                 .map_err(error_to_py)?;
                 wrap_vec_t(res)
@@ -898,7 +894,7 @@ fn gptco3<'py>(
             let out = dispatch_f32_f64!(use_f32, |T| {
                 let o3_s = as_slice_t::<T>(o3_b.as_slice())?;
                 let res = detach_scoped(py, || {
-                    gptco3_hybrid_batch_with_constants::<T>(ak_s, bk_s, ps_s, o3_s, &tc)
+                    T::gptco3_hybrid_batch_with_constants(ak_s, bk_s, ps_s, o3_s, &tc)
                 })
                 .map_err(error_to_py)?;
                 wrap_vec_t(res)
@@ -1018,9 +1014,13 @@ impl StreamingColumnTracerAccumulator {
                 match dp_b.as_ref() {
                     Some(dp) => {
                         let dp_s = as_slice_t::<T>(dp.as_slice())?;
-                        detach_scoped(py, || self.inner.update_delp_chunk::<T>(ks, ke, tr_s, dp_s))
+                        detach_scoped(py, || {
+                            T::tracer_update_delp_chunk(&mut self.inner, ks, ke, tr_s, dp_s)
+                        })
                     }
-                    None => detach_scoped(py, || self.inner.update_hybrid_chunk::<T>(ks, ke, tr_s)),
+                    None => detach_scoped(py, || {
+                        T::tracer_update_hybrid_chunk(&mut self.inner, ks, ke, tr_s)
+                    }),
                 }
                 .map_err(error_to_py)?;
             });
@@ -1034,11 +1034,11 @@ impl StreamingColumnTracerAccumulator {
                 Some(dp) => {
                     let dp_s = as_slice_t::<T>(dp.as_slice())?;
                     detach_scoped(py, || {
-                        self.inner.update_delp_chunk_pwch::<T>(ks, ke, tr_s, dp_s)
+                        T::tracer_update_delp_chunk_pwch(&mut self.inner, ks, ke, tr_s, dp_s)
                     })
                 }
                 None => detach_scoped(py, || {
-                    self.inner.update_hybrid_chunk_pwch::<T>(ks, ke, tr_s)
+                    T::tracer_update_hybrid_chunk_pwch(&mut self.inner, ks, ke, tr_s)
                 }),
             }
             .map_err(error_to_py)?;

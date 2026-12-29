@@ -4,10 +4,13 @@
 use fullpos_core::{nspec2_for_truncation, FullposError, GaussianGridSpec};
 use fullpos_spectral::{
     geographic_to_schmidt, schmidt_grid_coordinates, schmidt_map_factor_at_mu_comp,
-    schmidt_map_factor_geo, schmidt_map_factor_per_lat, schmidt_rotate_winds_grid_into,
-    schmidt_rotate_winds_into, schmidt_spectral_fit_into, schmidt_spectral_regrid_into,
-    schmidt_spectral_regrid_vector_into, schmidt_spectral_synthesis_into, schmidt_to_geographic,
-    stretched_map_factor_grid, sugaw, SchmidtParams, WindFrame,
+    schmidt_map_factor_geo, schmidt_map_factor_per_lat, schmidt_rotate_winds_grid_into_f32,
+    schmidt_rotate_winds_grid_into_f64, schmidt_rotate_winds_into_f32,
+    schmidt_rotate_winds_into_f64, schmidt_spectral_fit_into_f32, schmidt_spectral_fit_into_f64,
+    schmidt_spectral_regrid_into_f32, schmidt_spectral_regrid_into_f64,
+    schmidt_spectral_regrid_vector_into_f32, schmidt_spectral_regrid_vector_into_f64,
+    schmidt_spectral_synthesis_into_f32, schmidt_spectral_synthesis_into_f64,
+    schmidt_to_geographic, stretched_map_factor_grid, sugaw, SchmidtParams, WindFrame,
 };
 use numpy::{IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -267,8 +270,220 @@ fn schmidt_map_factor_points<'py>(
 // Wind Rotation Bindings
 // ---------------------------------------------------------------------------
 
+trait SchmidtDispatch: FfiFloat {
+    #[allow(clippy::too_many_arguments)]
+    fn rotate_winds_into(
+        u: &[Self],
+        v: &[Self],
+        nfld: usize,
+        cos_alpha: &[f64],
+        sin_alpha: &[f64],
+        map_factor: Option<&[f64]>,
+        inverse: bool,
+        scale_by_map_factor: bool,
+        out_u: &mut [Self],
+        out_v: &mut [Self],
+    ) -> fullpos_core::Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn rotate_winds_grid_into(
+        u: &[Self],
+        v: &[Self],
+        nfld: usize,
+        grid: &GaussianGridSpec,
+        params: &SchmidtParams,
+        inverse: bool,
+        scale_by_map_factor: bool,
+        out_u: &mut [Self],
+        out_v: &mut [Self],
+    ) -> fullpos_core::Result<()>;
+
+    fn spectral_fit_into(
+        values: &[Self],
+        nfld: usize,
+        grid: &GaussianGridSpec,
+        trunc: usize,
+        params: &SchmidtParams,
+        map_factor_power: i8,
+        out: &mut [Self],
+    ) -> fullpos_core::Result<()>;
+
+    fn spectral_synthesis_into(
+        coeffs: &[Self],
+        nfld: usize,
+        grid: &GaussianGridSpec,
+        trunc: usize,
+        params: &SchmidtParams,
+        map_factor_power: i8,
+        out: &mut [Self],
+    ) -> fullpos_core::Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn spectral_regrid_into(
+        values: &[Self],
+        nfld: usize,
+        src_grid: &GaussianGridSpec,
+        src_params: &SchmidtParams,
+        tgt_grid: &GaussianGridSpec,
+        tgt_params: &SchmidtParams,
+        trunc: usize,
+        out: &mut [Self],
+    ) -> fullpos_core::Result<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn spectral_regrid_vector_into(
+        u: &[Self],
+        v: &[Self],
+        nfld: usize,
+        src_grid: &GaussianGridSpec,
+        src_params: &SchmidtParams,
+        tgt_grid: &GaussianGridSpec,
+        tgt_params: &SchmidtParams,
+        trunc: usize,
+        src_frame: WindFrame,
+        tgt_frame: WindFrame,
+        out_u: &mut [Self],
+        out_v: &mut [Self],
+    ) -> fullpos_core::Result<()>;
+}
+
+macro_rules! impl_schmidt_dispatch {
+    ($T:ty, $rot:ident, $rotg:ident, $fit:ident, $synth:ident, $regrid:ident, $regridv:ident) => {
+        impl SchmidtDispatch for $T {
+            fn rotate_winds_into(
+                u: &[Self],
+                v: &[Self],
+                nfld: usize,
+                cos_alpha: &[f64],
+                sin_alpha: &[f64],
+                map_factor: Option<&[f64]>,
+                inverse: bool,
+                scale_by_map_factor: bool,
+                out_u: &mut [Self],
+                out_v: &mut [Self],
+            ) -> fullpos_core::Result<()> {
+                $rot(
+                    u,
+                    v,
+                    nfld,
+                    cos_alpha,
+                    sin_alpha,
+                    map_factor,
+                    inverse,
+                    scale_by_map_factor,
+                    out_u,
+                    out_v,
+                )
+            }
+
+            fn rotate_winds_grid_into(
+                u: &[Self],
+                v: &[Self],
+                nfld: usize,
+                grid: &GaussianGridSpec,
+                params: &SchmidtParams,
+                inverse: bool,
+                scale_by_map_factor: bool,
+                out_u: &mut [Self],
+                out_v: &mut [Self],
+            ) -> fullpos_core::Result<()> {
+                $rotg(
+                    u,
+                    v,
+                    nfld,
+                    grid,
+                    params,
+                    inverse,
+                    scale_by_map_factor,
+                    out_u,
+                    out_v,
+                )
+            }
+
+            fn spectral_fit_into(
+                values: &[Self],
+                nfld: usize,
+                grid: &GaussianGridSpec,
+                trunc: usize,
+                params: &SchmidtParams,
+                map_factor_power: i8,
+                out: &mut [Self],
+            ) -> fullpos_core::Result<()> {
+                $fit(values, nfld, grid, trunc, params, map_factor_power, out)
+            }
+
+            fn spectral_synthesis_into(
+                coeffs: &[Self],
+                nfld: usize,
+                grid: &GaussianGridSpec,
+                trunc: usize,
+                params: &SchmidtParams,
+                map_factor_power: i8,
+                out: &mut [Self],
+            ) -> fullpos_core::Result<()> {
+                $synth(coeffs, nfld, grid, trunc, params, map_factor_power, out)
+            }
+
+            fn spectral_regrid_into(
+                values: &[Self],
+                nfld: usize,
+                src_grid: &GaussianGridSpec,
+                src_params: &SchmidtParams,
+                tgt_grid: &GaussianGridSpec,
+                tgt_params: &SchmidtParams,
+                trunc: usize,
+                out: &mut [Self],
+            ) -> fullpos_core::Result<()> {
+                $regrid(
+                    values, nfld, src_grid, src_params, tgt_grid, tgt_params, trunc, out,
+                )
+            }
+
+            fn spectral_regrid_vector_into(
+                u: &[Self],
+                v: &[Self],
+                nfld: usize,
+                src_grid: &GaussianGridSpec,
+                src_params: &SchmidtParams,
+                tgt_grid: &GaussianGridSpec,
+                tgt_params: &SchmidtParams,
+                trunc: usize,
+                src_frame: WindFrame,
+                tgt_frame: WindFrame,
+                out_u: &mut [Self],
+                out_v: &mut [Self],
+            ) -> fullpos_core::Result<()> {
+                $regridv(
+                    u, v, nfld, src_grid, src_params, tgt_grid, tgt_params, trunc, src_frame,
+                    tgt_frame, out_u, out_v,
+                )
+            }
+        }
+    };
+}
+
+impl_schmidt_dispatch!(
+    f32,
+    schmidt_rotate_winds_into_f32,
+    schmidt_rotate_winds_grid_into_f32,
+    schmidt_spectral_fit_into_f32,
+    schmidt_spectral_synthesis_into_f32,
+    schmidt_spectral_regrid_into_f32,
+    schmidt_spectral_regrid_vector_into_f32
+);
+
+impl_schmidt_dispatch!(
+    f64,
+    schmidt_rotate_winds_into_f64,
+    schmidt_rotate_winds_grid_into_f64,
+    schmidt_spectral_fit_into_f64,
+    schmidt_spectral_synthesis_into_f64,
+    schmidt_spectral_regrid_into_f64,
+    schmidt_spectral_regrid_vector_into_f64
+);
+
 #[allow(clippy::too_many_arguments)]
-fn schmidt_rotate_winds_typed<'py, T: FfiFloat>(
+fn schmidt_rotate_winds_typed<'py, T: SchmidtDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -327,7 +542,7 @@ fn schmidt_rotate_winds_typed<'py, T: FfiFloat>(
         let mf_arr = borrow_opt_nd_c::<f64>(py, map_factor, "map_factor", "float64")?;
         let mf_s = mf_arr.as_ref().map(BufND::as_slice);
         run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), nfld, |out_u_s, out_v_s| {
-            schmidt_rotate_winds_into(
+            T::rotate_winds_into(
                 u_s,
                 v_s,
                 nfld,
@@ -349,7 +564,7 @@ fn schmidt_rotate_winds_typed<'py, T: FfiFloat>(
             )));
         }
         run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), nfld, |out_u_s, out_v_s| {
-            schmidt_rotate_winds_grid_into(
+            T::rotate_winds_grid_into(
                 u_s,
                 v_s,
                 nfld,
@@ -408,7 +623,7 @@ fn schmidt_rotate_winds<'py>(
 // Spectral Fit / Synthesis / Regrid Bindings
 // ---------------------------------------------------------------------------
 
-fn schmidt_fit_typed<'py, T: FfiFloat>(
+fn schmidt_fit_typed<'py, T: SchmidtDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: GaussianGridSpec,
@@ -427,7 +642,7 @@ fn schmidt_fit_typed<'py, T: FfiFloat>(
     out_shape.push(nspec2);
     let in_s = arr.as_slice();
     run_dyn_into::<T, _>(py, out_shape.as_slice(), nfld, |out_s| {
-        schmidt_spectral_fit_into(in_s, nfld, &grid, trunc, &params, map_factor_power, out_s)
+        T::spectral_fit_into(in_s, nfld, &grid, trunc, &params, map_factor_power, out_s)
     })
 }
 
@@ -454,7 +669,7 @@ fn schmidt_spectral_fit<'py>(
     )
 }
 
-fn schmidt_synthesis_typed<'py, T: FfiFloat>(
+fn schmidt_synthesis_typed<'py, T: SchmidtDispatch>(
     py: Python<'py>,
     coefficients: &Bound<'py, PyAny>,
     grid: GaussianGridSpec,
@@ -473,7 +688,7 @@ fn schmidt_synthesis_typed<'py, T: FfiFloat>(
     out_shape.push(grid.npoints);
     let in_s = arr.as_slice();
     run_dyn_into::<T, _>(py, out_shape.as_slice(), nfld, |out_s| {
-        schmidt_spectral_synthesis_into(in_s, nfld, &grid, trunc, &params, map_factor_power, out_s)
+        T::spectral_synthesis_into(in_s, nfld, &grid, trunc, &params, map_factor_power, out_s)
     })
 }
 
@@ -501,7 +716,7 @@ fn schmidt_spectral_synthesis<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn schmidt_regrid_typed<'py, T: FfiFloat>(
+fn schmidt_regrid_typed<'py, T: SchmidtDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src_grid: GaussianGridSpec,
@@ -520,7 +735,7 @@ fn schmidt_regrid_typed<'py, T: FfiFloat>(
     out_shape.push(tgt_grid.npoints);
     let in_s = arr.as_slice();
     run_dyn_into::<T, _>(py, out_shape.as_slice(), nfld, |out_s| {
-        schmidt_spectral_regrid_into(
+        T::spectral_regrid_into(
             in_s,
             nfld,
             &src_grid,
@@ -562,7 +777,7 @@ fn schmidt_spectral_regrid<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn schmidt_regrid_vector_typed<'py, T: FfiFloat>(
+fn schmidt_regrid_vector_typed<'py, T: SchmidtDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -594,7 +809,7 @@ fn schmidt_regrid_vector_typed<'py, T: FfiFloat>(
     let u_s = u_arr.as_slice();
     let v_s = v_arr.as_slice();
     run_dyn_pair_into::<T, _>(py, out_shape.as_slice(), nfld, |out_u_s, out_v_s| {
-        schmidt_spectral_regrid_vector_into(
+        T::spectral_regrid_vector_into(
             u_s,
             v_s,
             nfld,

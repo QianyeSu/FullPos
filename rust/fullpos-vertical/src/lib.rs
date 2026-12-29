@@ -13,6 +13,7 @@
 pub mod apache;
 pub mod column_cumsum;
 pub mod column_integral;
+pub mod concrete;
 pub mod conservative_remap;
 pub mod constants;
 pub mod diagnostics;
@@ -25,6 +26,7 @@ pub mod targets;
 pub mod vertical_velocity;
 pub mod vfe;
 
+pub use concrete::*;
 pub use constants::ThermodynamicConstants;
 
 pub use apache::{

@@ -1003,6 +1003,32 @@ pub fn healpix_reorder_batch<T: Copy + Send + Sync>(
     Ok(reorder_width(values, nfields, spec, &plan))
 }
 
+macro_rules! define_concrete_healpix_reorder {
+    ($fn_name:ident, $T:ty, $doc:literal) => {
+        #[doc = $doc]
+        #[inline(never)]
+        pub fn $fn_name(
+            values: &[$T],
+            nfields: usize,
+            spec: HealpixGridSpec,
+            to_order: HealpixOrder,
+        ) -> Result<Vec<$T>> {
+            healpix_reorder_batch::<$T>(values, nfields, spec, to_order)
+        }
+    };
+}
+
+define_concrete_healpix_reorder!(
+    healpix_reorder_batch_f32,
+    f32,
+    "Non-generic `f32` entry point for [`healpix_reorder_batch`]."
+);
+define_concrete_healpix_reorder!(
+    healpix_reorder_batch_f64,
+    f64,
+    "Non-generic `f64` entry point for [`healpix_reorder_batch`]."
+);
+
 const PLL: [usize; 12] = [1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7];
 
 const NEST_MASKS: [u64; 6] = [

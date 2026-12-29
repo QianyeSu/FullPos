@@ -7,14 +7,8 @@ use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::moist_thermo::MoistThermoConstants as RustMoistThermoConstants;
 use fullpos_physics::pbl::{
-    diagnose_cat_ellrod_batch_with_constants,
-    diagnose_convective_velocity_scale_batch_with_constants, diagnose_eis_batch_with_constants,
-    diagnose_inversion_strength_batch_with_constants,
-    diagnose_layer_richardson_batch_with_constants, diagnose_pbl_height_batch_with_constants,
-    diagnose_refractivity_ducting_batch_with_constants, diagnose_tofd_batch_with_constants,
-    diagnose_turbulence_edr_batch_with_constants, ConvectiveGwdInput, DuctingBatch,
-    InversionStrengthBatch, PblConstants as RustPblConstants, PblHeightBatch,
-    StreamingDuctingAccumulator as RsStreamingDuctingAccumulator,
+    ConvectiveGwdInput, DuctingBatch, InversionStrengthBatch, PblConstants as RustPblConstants,
+    PblHeightBatch, StreamingDuctingAccumulator as RsStreamingDuctingAccumulator,
     StreamingInversionAccumulator as RsStreamingInversionAccumulator,
     StreamingPblHeightAccumulator as RsStreamingPblHeightAccumulator,
 };
@@ -27,8 +21,9 @@ use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
     extract_opt_f64_array, into_pyarray1, into_pyarray_dyn, mem_est_to_pydict, type_name_str,
-    unknown_key_err, value_err, BufND, FfiFloat,
+    unknown_key_err, value_err, BufND,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -386,7 +381,7 @@ fn parse_acc_is_f32(dtype: Option<&Bound<'_, PyAny>>) -> PyResult<bool> {
     }
 }
 
-fn borrow_col_2d_req<'py, T: FfiFloat>(
+fn borrow_col_2d_req<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
 ) -> PyResult<(usize, usize, Vec<BufND<'py, T>>)> {
@@ -399,7 +394,7 @@ fn borrow_col_2d_req<'py, T: FfiFloat>(
     Ok((shape[0], shape[1], bufs))
 }
 
-fn borrow_chunk_arrays<'py, T: FfiFloat>(
+fn borrow_chunk_arrays<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
     cl: usize,
@@ -476,7 +471,7 @@ fn ducting_batch_to_py<'py, T: Element>(
     Ok(d)
 }
 
-trait FeedTqpgAcc<T: FfiFloat>: Send {
+trait FeedTqpgAcc<T: PhysicsDispatch>: Send {
     fn feed_tqpg(
         &mut self,
         t: &[T],
@@ -488,7 +483,7 @@ trait FeedTqpgAcc<T: FfiFloat>: Send {
     ) -> fullpos_core::Result<bool>;
 }
 
-impl<T: FfiFloat> FeedTqpgAcc<T> for RsStreamingInversionAccumulator<T> {
+impl<T: PhysicsDispatch> FeedTqpgAcc<T> for RsStreamingInversionAccumulator<T> {
     fn feed_tqpg(
         &mut self,
         t: &[T],
@@ -498,11 +493,11 @@ impl<T: FfiFloat> FeedTqpgAcc<T> for RsStreamingInversionAccumulator<T> {
         ks: usize,
         ke: usize,
     ) -> fullpos_core::Result<bool> {
-        self.feed_chunk(t, q, p, geom, ks, ke)
+        T::streaming_inversion_feed_chunk(self, t, q, p, geom, ks, ke)
     }
 }
 
-impl<T: FfiFloat> FeedTqpgAcc<T> for RsStreamingDuctingAccumulator<T> {
+impl<T: PhysicsDispatch> FeedTqpgAcc<T> for RsStreamingDuctingAccumulator<T> {
     fn feed_tqpg(
         &mut self,
         t: &[T],
@@ -512,7 +507,7 @@ impl<T: FfiFloat> FeedTqpgAcc<T> for RsStreamingDuctingAccumulator<T> {
         ks: usize,
         ke: usize,
     ) -> fullpos_core::Result<bool> {
-        self.feed_chunk(t, q, p, geom, ks, ke)
+        T::streaming_ducting_feed_chunk(self, t, q, p, geom, ks, ke)
     }
 }
 
@@ -658,12 +653,12 @@ impl_pbl_streaming_methods!(
     |self, py, consume| {
         match &mut self.inner {
             DualAcc::F32(acc) => {
-                let res = detach_scoped(py, || acc.finalize_with_consume(consume))
+                let res = detach_scoped(py, || acc.finalize_with_consume_f32(consume))
                     .map_err(error_to_py)?;
                 pbl_height_batch_to_py(py, res, self.ncol)
             }
             DualAcc::F64(acc) => {
-                let res = detach_scoped(py, || acc.finalize_with_consume(consume))
+                let res = detach_scoped(py, || acc.finalize_with_consume_f64(consume))
                     .map_err(error_to_py)?;
                 pbl_height_batch_to_py(py, res, self.ncol)
             }
@@ -697,7 +692,7 @@ impl_pbl_streaming_methods!(
             }
 
             let inner = if use_f32 {
-                let mut acc = RsStreamingPblHeightAccumulator::<f32>::new(
+                let mut acc = RsStreamingPblHeightAccumulator::<f32>::new_f32(
                     nlev_u,
                     ncol_u,
                     tc.as_ref(),
@@ -712,7 +707,7 @@ impl_pbl_streaming_methods!(
                 }
                 DualAcc::F32(acc)
             } else {
-                let mut acc = RsStreamingPblHeightAccumulator::<f64>::new(
+                let mut acc = RsStreamingPblHeightAccumulator::<f64>::new_f64(
                     nlev_u,
                     ncol_u,
                     tc.as_ref(),
@@ -754,14 +749,18 @@ impl_pbl_streaming_methods!(
                 DualAcc::F32(acc) => {
                     let bufs = borrow_chunk_arrays::<f32>(py, &items, cl, self.ncol)?;
                     let s = slices_of(&bufs);
-                    detach_scoped(py, || acc.feed_chunk(s[0], s[1], s[2], s[3], s[4], ks, ke))
-                        .map_err(error_to_py)
+                    detach_scoped(py, || {
+                        acc.feed_chunk_f32(s[0], s[1], s[2], s[3], s[4], ks, ke)
+                    })
+                    .map_err(error_to_py)
                 }
                 DualAcc::F64(acc) => {
                     let bufs = borrow_chunk_arrays::<f64>(py, &items, cl, self.ncol)?;
                     let s = slices_of(&bufs);
-                    detach_scoped(py, || acc.feed_chunk(s[0], s[1], s[2], s[3], s[4], ks, ke))
-                        .map_err(error_to_py)
+                    detach_scoped(py, || {
+                        acc.feed_chunk_f64(s[0], s[1], s[2], s[3], s[4], ks, ke)
+                    })
+                    .map_err(error_to_py)
                 }
             }
         }
@@ -781,12 +780,12 @@ impl_pbl_streaming_methods!(
     |self, py, consume| {
         match &mut self.inner {
             DualAcc::F32(acc) => {
-                let res = detach_scoped(py, || acc.finalize_with_consume(consume))
+                let res = detach_scoped(py, || acc.finalize_with_consume_f32(consume))
                     .map_err(error_to_py)?;
                 inversion_batch_to_py(py, res, self.ncol)
             }
             DualAcc::F64(acc) => {
-                let res = detach_scoped(py, || acc.finalize_with_consume(consume))
+                let res = detach_scoped(py, || acc.finalize_with_consume_f64(consume))
                     .map_err(error_to_py)?;
                 inversion_batch_to_py(py, res, self.ncol)
             }
@@ -819,7 +818,7 @@ impl_pbl_streaming_methods!(
             let lcl_opt = lcl.filter(|v| !v.is_none());
 
             let inner = if use_f32 {
-                let mut acc = RsStreamingInversionAccumulator::<f32>::new(
+                let mut acc = RsStreamingInversionAccumulator::<f32>::new_f32(
                     nlev_u,
                     ncol_u,
                     ku,
@@ -835,7 +834,7 @@ impl_pbl_streaming_methods!(
                 }
                 DualAcc::F32(acc)
             } else {
-                let mut acc = RsStreamingInversionAccumulator::<f64>::new(
+                let mut acc = RsStreamingInversionAccumulator::<f64>::new_f64(
                     nlev_u,
                     ncol_u,
                     ku,
@@ -873,12 +872,12 @@ impl_pbl_streaming_methods!(
     |self, py, consume| {
         match &mut self.inner {
             DualAcc::F32(acc) => {
-                let res = detach_scoped(py, || acc.finalize_with_consume(consume))
+                let res = detach_scoped(py, || acc.finalize_with_consume_f32(consume))
                     .map_err(error_to_py)?;
                 ducting_batch_to_py(py, res, self.nlev, self.ncol)
             }
             DualAcc::F64(acc) => {
-                let res = detach_scoped(py, || acc.finalize_with_consume(consume))
+                let res = detach_scoped(py, || acc.finalize_with_consume_f64(consume))
                     .map_err(error_to_py)?;
                 ducting_batch_to_py(py, res, self.nlev, self.ncol)
             }
@@ -902,7 +901,7 @@ impl_pbl_streaming_methods!(
             let pc = extract_pbl_constants(py, pbl_constants)?;
             let inner = if use_f32 {
                 DualAcc::F32(
-                    RsStreamingDuctingAccumulator::<f32>::new(
+                    RsStreamingDuctingAccumulator::<f32>::new_f32(
                         nlev_u,
                         ncol_u,
                         tc.as_ref(),
@@ -912,7 +911,7 @@ impl_pbl_streaming_methods!(
                 )
             } else {
                 DualAcc::F64(
-                    RsStreamingDuctingAccumulator::<f64>::new(
+                    RsStreamingDuctingAccumulator::<f64>::new_f64(
                         nlev_u,
                         ncol_u,
                         tc.as_ref(),
@@ -931,7 +930,7 @@ impl_pbl_streaming_methods!(
 );
 
 #[allow(clippy::too_many_arguments)]
-fn run_pbl_height_typed<'py, T: FfiFloat>(
+fn run_pbl_height_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -952,7 +951,7 @@ fn run_pbl_height_typed<'py, T: FfiFloat>(
     let kh = opt[0].as_ref().map(BufND::as_slice);
     let kq = opt[1].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_pbl_height_batch_with_constants(
+        T::diagnose_pbl_height_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -971,7 +970,7 @@ fn run_pbl_height_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_eis_typed<'py, T: FfiFloat>(
+fn run_eis_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t_sfc: &Bound<'py, PyAny>,
     q_sfc: &Bound<'py, PyAny>,
@@ -1001,7 +1000,7 @@ fn run_eis_typed<'py, T: FfiFloat>(
     let s = slices_of(&bufs);
     let lcl_s = opt[0].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_eis_batch_with_constants(
+        T::diagnose_eis_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1034,7 +1033,7 @@ fn run_eis_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_inversion_strength_typed<'py, T: FfiFloat>(
+fn run_inversion_strength_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     q: &Bound<'py, PyAny>,
@@ -1053,7 +1052,7 @@ fn run_inversion_strength_typed<'py, T: FfiFloat>(
     let s = slices_of(&bufs);
     let lcl_s = opt[0].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_inversion_strength_batch_with_constants(
+        T::diagnose_inversion_strength_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1073,7 +1072,7 @@ fn run_inversion_strength_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_conv_vel_typed<'py, T: FfiFloat>(
+fn run_conv_vel_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     khfl: &Bound<'py, PyAny>,
     kqfl: &Bound<'py, PyAny>,
@@ -1095,7 +1094,7 @@ fn run_conv_vel_typed<'py, T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     let res = detach_scoped(py, || {
-        diagnose_convective_velocity_scale_batch_with_constants(
+        T::diagnose_convective_velocity_scale_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1114,7 +1113,7 @@ fn run_conv_vel_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_layer_ri_typed<'py, T: FfiFloat>(
+fn run_layer_ri_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -1130,7 +1129,7 @@ fn run_layer_ri_typed<'py, T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     let out = detach_scoped(py, || {
-        diagnose_layer_richardson_batch_with_constants(
+        T::diagnose_layer_richardson_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1156,7 +1155,7 @@ struct GwdArgs<'a, 'py> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_turb_edr_typed<'py, T: FfiFloat>(
+fn run_turb_edr_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -1223,7 +1222,7 @@ fn run_turb_edr_typed<'py, T: FfiFloat>(
             paph: ph.as_slice(),
         });
     let res = detach_scoped(py, || {
-        diagnose_turbulence_edr_batch_with_constants(
+        T::diagnose_turbulence_edr_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1248,7 +1247,7 @@ fn run_turb_edr_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_cat_ellrod_typed<'py, T: FfiFloat>(
+fn run_cat_ellrod_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -1297,7 +1296,7 @@ fn run_cat_ellrod_typed<'py, T: FfiFloat>(
     let s3 = opt_slices_of(&opt3);
     let s2 = opt_slices_of(&opt2);
     let res = detach_scoped(py, || {
-        diagnose_cat_ellrod_batch_with_constants(
+        T::diagnose_cat_ellrod_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1335,7 +1334,7 @@ fn run_cat_ellrod_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_ducting_typed<'py, T: FfiFloat>(
+fn run_ducting_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     q: &Bound<'py, PyAny>,
@@ -1349,7 +1348,7 @@ fn run_ducting_typed<'py, T: FfiFloat>(
         borrow_col_2d_req::<T>(py, &[("t", t), ("q", q), ("p", p), ("geom", geom)])?;
     let s = slices_of(&bufs);
     let res = detach_scoped(py, || {
-        diagnose_refractivity_ducting_batch_with_constants(
+        T::diagnose_refractivity_ducting_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1365,7 +1364,7 @@ fn run_ducting_typed<'py, T: FfiFloat>(
     ducting_batch_to_py(py, res, nlev, ncol)
 }
 
-fn run_tofd_typed<'py, T: FfiFloat>(
+fn run_tofd_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -1379,7 +1378,7 @@ fn run_tofd_typed<'py, T: FfiFloat>(
     let s = slices_of(&bufs);
     let sig_s = sig_buf.as_slice();
     let out = detach_scoped(py, || {
-        diagnose_tofd_batch_with_constants(
+        T::diagnose_tofd_batch_with_constants(
             s[0],
             s[1],
             s[2],

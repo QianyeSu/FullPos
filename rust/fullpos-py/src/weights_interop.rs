@@ -1,10 +1,10 @@
 //! PyO3 zero-copy bindings for 1-based COO <-> 0-based CSR sparse weight conversions
 //! (`fullpos_horizontal::weights_interop`).
 
-use fullpos_horizontal::vector::ZeroAllocFloat;
 use fullpos_horizontal::{
-    canonicalize_csr_rows as rs_canonicalize_csr_rows, coo_1based_to_csr as rs_coo_1based_to_csr,
-    csr_to_coo_1based as rs_csr_to_coo_1based, CsrWeights, OneBasedIndex,
+    canonicalize_csr_rows as rs_canonicalize_csr_rows, coo_1based_to_csr_f32,
+    coo_1based_to_csr_f64, csr_to_coo_1based_i32, csr_to_coo_1based_i64, csr_to_coo_1based_u32,
+    csr_to_coo_1based_u64, CsrWeights, OneBasedIndexSlice,
 };
 use numpy::{
     dtype, Element, IntoPyArray, PyArrayDescrMethods, PyUntypedArray, PyUntypedArrayMethods,
@@ -13,7 +13,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
-use crate::ffi::{borrow_1d, dispatch_f32_f64, ensure_int_1d_obj, is_f32_ndim, Buf1D, FfiFloat};
+use crate::ffi::{borrow_1d, ensure_int_1d_obj, is_f32_ndim, Buf1D, FfiFloat};
 use crate::{detach_scoped, error_to_py};
 
 enum BorrowedIndex1D<'py> {
@@ -74,67 +74,37 @@ fn csr_to_py_tuple<'py>(py: Python<'py>, csr: CsrWeights) -> PyResult<Bound<'py,
     )
 }
 
-fn coo_to_csr_with_col_and_weight<'py, R: OneBasedIndex, W: FfiFloat + ZeroAllocFloat>(
-    py: Python<'py>,
-    row_slice: &[R],
-    col_b: &BorrowedIndex1D<'py>,
-    w_slice: &[W],
-    n_tgt: usize,
-    n_src: usize,
-) -> PyResult<CsrWeights> {
-    let res = match col_b {
-        BorrowedIndex1D::I32(c) => {
-            let col_slice = c.as_slice();
-            detach_scoped(py, || {
-                rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src)
-            })
+impl BorrowedIndex1D<'_> {
+    fn as_one_based_slice(&self) -> OneBasedIndexSlice<'_> {
+        match self {
+            Self::I32(b) => OneBasedIndexSlice::I32(b.as_slice()),
+            Self::I64(b) => OneBasedIndexSlice::I64(b.as_slice()),
+            Self::U32(b) => OneBasedIndexSlice::U32(b.as_slice()),
+            Self::U64(b) => OneBasedIndexSlice::U64(b.as_slice()),
         }
-        BorrowedIndex1D::I64(c) => {
-            let col_slice = c.as_slice();
-            detach_scoped(py, || {
-                rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src)
-            })
-        }
-        BorrowedIndex1D::U32(c) => {
-            let col_slice = c.as_slice();
-            detach_scoped(py, || {
-                rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src)
-            })
-        }
-        BorrowedIndex1D::U64(c) => {
-            let col_slice = c.as_slice();
-            detach_scoped(py, || {
-                rs_coo_1based_to_csr(row_slice, col_slice, w_slice, n_tgt, n_src)
-            })
-        }
-    };
-    res.map_err(error_to_py)
+    }
 }
 
-fn coo_to_csr_typed<'py, W: FfiFloat + ZeroAllocFloat>(
+fn coo_to_csr_typed<'py, W: FfiFloat>(
     py: Python<'py>,
     row_b: &BorrowedIndex1D<'py>,
     col_b: &BorrowedIndex1D<'py>,
     weights_obj: &Bound<'py, PyAny>,
     n_tgt: usize,
     n_src: usize,
+    kernel: fn(
+        OneBasedIndexSlice<'_>,
+        OneBasedIndexSlice<'_>,
+        &[W],
+        usize,
+        usize,
+    ) -> fullpos_core::Result<CsrWeights>,
 ) -> PyResult<Bound<'py, PyTuple>> {
     let w_b = borrow_1d::<W>(py, weights_obj, "weights", W::DTYPE_NAME)?;
     let w_s = w_b.as_slice();
-    let csr = match row_b {
-        BorrowedIndex1D::I32(r) => {
-            coo_to_csr_with_col_and_weight(py, r.as_slice(), col_b, w_s, n_tgt, n_src)?
-        }
-        BorrowedIndex1D::I64(r) => {
-            coo_to_csr_with_col_and_weight(py, r.as_slice(), col_b, w_s, n_tgt, n_src)?
-        }
-        BorrowedIndex1D::U32(r) => {
-            coo_to_csr_with_col_and_weight(py, r.as_slice(), col_b, w_s, n_tgt, n_src)?
-        }
-        BorrowedIndex1D::U64(r) => {
-            coo_to_csr_with_col_and_weight(py, r.as_slice(), col_b, w_s, n_tgt, n_src)?
-        }
-    };
+    let row_s = row_b.as_one_based_slice();
+    let col_s = col_b.as_one_based_slice();
+    let csr = detach_scoped(py, || kernel(row_s, col_s, w_s, n_tgt, n_src)).map_err(error_to_py)?;
     csr_to_py_tuple(py, csr)
 }
 
@@ -152,21 +122,37 @@ fn coo_1based_to_csr<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let row_b = borrow_index_1d(py, row_1based, "row_1based")?;
     let col_b = borrow_index_1d(py, col_1based, "col_1based")?;
-    dispatch_f32_f64!(
-        is_f32_ndim(py, weights, 1),
-        coo_to_csr_typed,
-        (py, &row_b, &col_b, weights, n_tgt, n_src)
-    )
+    if is_f32_ndim(py, weights, 1) {
+        coo_to_csr_typed::<f32>(
+            py,
+            &row_b,
+            &col_b,
+            weights,
+            n_tgt,
+            n_src,
+            coo_1based_to_csr_f32,
+        )
+    } else {
+        coo_to_csr_typed::<f64>(
+            py,
+            &row_b,
+            &col_b,
+            weights,
+            n_tgt,
+            n_src,
+            coo_1based_to_csr_f64,
+        )
+    }
 }
 
-fn csr_to_coo_typed<'py, I: OneBasedIndex + Element>(
+fn csr_to_coo_typed<'py, I: Element + Send>(
     py: Python<'py>,
     rp: &[u64],
     ci: &[u32],
     n_src: usize,
+    kernel: fn(&[u64], &[u32], usize) -> fullpos_core::Result<(Vec<I>, Vec<I>)>,
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let (row_1, col_1) =
-        detach_scoped(py, || rs_csr_to_coo_1based::<I, I>(rp, ci, n_src)).map_err(error_to_py)?;
+    let (row_1, col_1) = detach_scoped(py, || kernel(rp, ci, n_src)).map_err(error_to_py)?;
     PyTuple::new(
         py,
         [
@@ -191,10 +177,10 @@ fn csr_to_coo_1based<'py>(
     let rp = rp_b.as_slice();
     let ci = ci_b.as_slice();
     match index_dtype.trim().to_ascii_lowercase().as_str() {
-        "int32" | "i4" => csr_to_coo_typed::<i32>(py, rp, ci, n_src),
-        "int64" | "i8" => csr_to_coo_typed::<i64>(py, rp, ci, n_src),
-        "uint32" | "u4" => csr_to_coo_typed::<u32>(py, rp, ci, n_src),
-        "uint64" | "u8" => csr_to_coo_typed::<u64>(py, rp, ci, n_src),
+        "int32" | "i4" => csr_to_coo_typed::<i32>(py, rp, ci, n_src, csr_to_coo_1based_i32),
+        "int64" | "i8" => csr_to_coo_typed::<i64>(py, rp, ci, n_src, csr_to_coo_1based_i64),
+        "uint32" | "u4" => csr_to_coo_typed::<u32>(py, rp, ci, n_src, csr_to_coo_1based_u32),
+        "uint64" | "u8" => csr_to_coo_typed::<u64>(py, rp, ci, n_src, csr_to_coo_1based_u64),
         other => Err(PyValueError::new_err(format!(
             "unsupported index_dtype {other:?}; expected 'int32', 'int64', 'uint32', or 'uint64'"
         ))),

@@ -1,12 +1,13 @@
 //! PyO3 zero-copy bindings for ECMWF `MIR 1.30.2` `GridBoxStatistics` area-overlap
 //! statistical reductions (`fullpos_horizontal::gridbox_stats`).
 
-use fullpos_horizontal::gridbox_stats::{
-    apply_gridbox_stats_batch_with_mode, apply_gridbox_stats_single_with_mode, GridBoxStat,
-    GridBoxStatsOptions,
-};
+use fullpos_horizontal::gridbox_stats::{GridBoxStat, GridBoxStatsOptions};
 use fullpos_horizontal::vector::ZeroAllocFloat;
-use fullpos_horizontal::{ConservativeGrid, MissingValueMode};
+use fullpos_horizontal::{
+    apply_gridbox_stats_batch_with_mode_f32, apply_gridbox_stats_batch_with_mode_f64,
+    apply_gridbox_stats_single_with_mode_f32, apply_gridbox_stats_single_with_mode_f64,
+    ConservativeGrid, MissingValueMode,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -33,8 +34,83 @@ fn parse_missing_mode(mode: &str) -> PyResult<MissingValueMode> {
     }
 }
 
+trait GridBoxStatsDispatch: FfiFloat + ZeroAllocFloat {
+    fn single(
+        v: &[Self],
+        s: &ConservativeGrid,
+        t: &ConservativeGrid,
+        m: Option<&[bool]>,
+        st: GridBoxStat,
+        o: &GridBoxStatsOptions,
+        mm: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    #[allow(clippy::too_many_arguments)]
+    fn batch(
+        v: &[Self],
+        nf: usize,
+        s: &ConservativeGrid,
+        t: &ConservativeGrid,
+        m: Option<&[bool]>,
+        st: GridBoxStat,
+        o: &GridBoxStatsOptions,
+        mm: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<Self>>;
+}
+
+impl GridBoxStatsDispatch for f32 {
+    fn single(
+        v: &[f32],
+        s: &ConservativeGrid,
+        t: &ConservativeGrid,
+        m: Option<&[bool]>,
+        st: GridBoxStat,
+        o: &GridBoxStatsOptions,
+        mm: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<f32>> {
+        apply_gridbox_stats_single_with_mode_f32(v, s, t, m, st, o, mm)
+    }
+    fn batch(
+        v: &[f32],
+        nf: usize,
+        s: &ConservativeGrid,
+        t: &ConservativeGrid,
+        m: Option<&[bool]>,
+        st: GridBoxStat,
+        o: &GridBoxStatsOptions,
+        mm: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<f32>> {
+        apply_gridbox_stats_batch_with_mode_f32(v, nf, s, t, m, st, o, mm)
+    }
+}
+
+impl GridBoxStatsDispatch for f64 {
+    fn single(
+        v: &[f64],
+        s: &ConservativeGrid,
+        t: &ConservativeGrid,
+        m: Option<&[bool]>,
+        st: GridBoxStat,
+        o: &GridBoxStatsOptions,
+        mm: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<f64>> {
+        apply_gridbox_stats_single_with_mode_f64(v, s, t, m, st, o, mm)
+    }
+    fn batch(
+        v: &[f64],
+        nf: usize,
+        s: &ConservativeGrid,
+        t: &ConservativeGrid,
+        m: Option<&[bool]>,
+        st: GridBoxStat,
+        o: &GridBoxStatsOptions,
+        mm: MissingValueMode,
+    ) -> fullpos_core::Result<Vec<f64>> {
+        apply_gridbox_stats_batch_with_mode_f64(v, nf, s, t, m, st, o, mm)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn gridbox_statistics_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn gridbox_statistics_typed<'py, T: GridBoxStatsDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     src: &ConservativeGrid,
@@ -62,15 +138,7 @@ fn gridbox_statistics_typed<'py, T: FfiFloat + ZeroAllocFloat>(
         let mask_b = borrow_optional_bool_mask_nd(py, src_mask, &[], 1, n_src, "src_mask")?;
         let mask_s = mask_b.as_ref().map(BufND::as_slice);
         let out = detach_scoped(py, || {
-            apply_gridbox_stats_single_with_mode(
-                val_s,
-                src,
-                tgt,
-                mask_s,
-                stat,
-                options,
-                missing_mode,
-            )
+            T::single(val_s, src, tgt, mask_s, stat, options, missing_mode)
         })
         .map_err(error_to_py)?;
         return into_pyarray_dyn(py, out, &[n_tgt]);
@@ -84,7 +152,7 @@ fn gridbox_statistics_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     out_shape.push(n_tgt);
 
     let out = detach_scoped(py, || {
-        apply_gridbox_stats_batch_with_mode(
+        T::batch(
             val_s,
             nfields,
             src,

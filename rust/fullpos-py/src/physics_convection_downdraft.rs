@@ -2,17 +2,14 @@
 //! downdraft descent (`CUDDRAFN`), and simplified updraft (`CUPDRA`).
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::convection::downdraft::{
-    diagnose_convective_downdraft_batch_with_constants,
-    diagnose_convective_lfs_batch_with_constants, diagnose_simplified_updraft_batch_with_constants,
-    SimplifiedUpdraftOptions,
-};
+use fullpos_physics::convection::downdraft::SimplifiedUpdraftOptions;
 use fullpos_physics::convection::ConvectionConstants as RustConvectionConstants;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::constants::extract_constants;
-use crate::ffi::{dispatch_f32_f64, into_pyarray1, into_pyarray_dyn, BufND, FfiFloat};
+use crate::ffi::{dispatch_f32_f64, into_pyarray1, into_pyarray_dyn, BufND};
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -21,7 +18,7 @@ use super::{
 use crate::physics::{all_f32, borrow_2d_cols, borrow_opt_typed, opt_slices_of, slices_of};
 
 #[allow(clippy::too_many_arguments)]
-fn run_conv_lfs_typed<'py, T: FfiFloat>(
+fn run_conv_lfs_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t_enh: &Bound<'py, PyAny>,
     q_enh: &Bound<'py, PyAny>,
@@ -81,7 +78,7 @@ fn run_conv_lfs_typed<'py, T: FfiFloat>(
     let ldcum_s = sfc_b[0].as_slice();
 
     let res = detach_scoped(py, || {
-        diagnose_convective_lfs_batch_with_constants(
+        T::diagnose_convective_lfs_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],
@@ -127,7 +124,7 @@ fn run_conv_lfs_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_conv_downdraft_typed<'py, T: FfiFloat>(
+fn run_conv_downdraft_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t_enh: &Bound<'py, PyAny>,
     q_enh: &Bound<'py, PyAny>,
@@ -178,7 +175,7 @@ fn run_conv_downdraft_typed<'py, T: FfiFloat>(
     let dmf_dp_s = opt_full[0].as_ref().map(BufND::as_slice);
 
     let res = detach_scoped(py, || {
-        diagnose_convective_downdraft_batch_with_constants(
+        T::diagnose_convective_downdraft_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],
@@ -225,7 +222,7 @@ fn run_conv_downdraft_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_simplified_updraft_typed<'py, T: FfiFloat>(
+fn run_simplified_updraft_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     q_enh: &Bound<'py, PyAny>,
     geom: &Bound<'py, PyAny>,
@@ -330,7 +327,7 @@ fn run_simplified_updraft_typed<'py, T: FfiFloat>(
             ldmixs,
             ldphylin,
         };
-        diagnose_simplified_updraft_batch_with_constants(
+        T::diagnose_simplified_updraft_batch_with_constants(
             fs[0],
             fs[1],
             hs[0],

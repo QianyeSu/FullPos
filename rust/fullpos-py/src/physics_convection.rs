@@ -10,17 +10,8 @@ mod lightning;
 use std::collections::HashSet;
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::convection::cape_plume::{
-    diagnose_cape_cin_batch_with_constants, diagnose_convective_base_batch_with_constants,
-    diagnose_edmf_pbl_batch_with_constants,
-};
-use fullpos_physics::convection::updraft::{
-    diagnose_convective_ascent_batch_with_constants,
-    diagnose_convective_cloud_diag_batch_with_constants,
-};
 use fullpos_physics::convection::{
-    compute_njkt_from_pressure, diagnose_convective_env_init_batch_with_constants,
-    ConvectionConstants as RustConvectionConstants,
+    compute_njkt_from_pressure, ConvectionConstants as RustConvectionConstants,
     ConvectionDiagConfig as RustConvectionDiagConfig, NjktLevels as RustNjktLevels,
 };
 use numpy::Element;
@@ -32,8 +23,9 @@ use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
     extract_opt_f64_array, extract_opt_u64, into_pyarray1, into_pyarray_dyn, type_name_str,
-    unknown_key_err, value_err, BufND, FfiFloat,
+    unknown_key_err, value_err, BufND,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -983,7 +975,7 @@ pub(super) fn set_arrays<'py, E: Element>(
     Ok(())
 }
 
-fn run_cape_cin_typed<'py, T: FfiFloat>(
+fn run_cape_cin_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     p_h: &Bound<'py, PyAny>,
@@ -999,7 +991,7 @@ fn run_cape_cin_typed<'py, T: FfiFloat>(
     let fs = slices_of(&full);
     let ph_s = half[0].as_slice();
     let res = detach_scoped(py, || {
-        diagnose_cape_cin_batch_with_constants(
+        T::diagnose_cape_cin_batch_with_constants(
             fs[0],
             ph_s,
             fs[1],
@@ -1033,7 +1025,7 @@ fn run_cape_cin_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_env_init_typed<'py, T: FfiFloat>(
+fn run_env_init_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t_en: &Bound<'py, PyAny>,
     q_en: &Bound<'py, PyAny>,
@@ -1068,7 +1060,7 @@ fn run_env_init_typed<'py, T: FfiFloat>(
     let os = opt_slices_of(&opt);
     let hs = slices_of(&half);
     let res = detach_scoped(py, || {
-        diagnose_convective_env_init_batch_with_constants(
+        T::diagnose_convective_env_init_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],
@@ -1111,7 +1103,7 @@ fn run_env_init_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_conv_base_typed<'py, T: FfiFloat>(
+fn run_conv_base_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t_enh: &Bound<'py, PyAny>,
     q_enh: &Bound<'py, PyAny>,
@@ -1167,7 +1159,7 @@ fn run_conv_base_typed<'py, T: FfiFloat>(
     let t_enqa_s = opt_full[0].as_ref().map(BufND::as_slice);
     let ldland_s = b_land[0].as_slice();
     let res = detach_scoped(py, || {
-        diagnose_convective_base_batch_with_constants(
+        T::diagnose_convective_base_batch_with_constants(
             fs[0],
             fs[1],
             hs[0],
@@ -1233,7 +1225,7 @@ fn run_conv_base_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_edmf_pbl_typed<'py, T: FfiFloat>(
+fn run_edmf_pbl_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     q: &Bound<'py, PyAny>,
@@ -1295,7 +1287,7 @@ fn run_edmf_pbl_typed<'py, T: FfiFloat>(
     );
     let ldland_s = b_land[0].as_slice();
     let res = detach_scoped(py, || {
-        diagnose_edmf_pbl_batch_with_constants(
+        T::diagnose_edmf_pbl_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],
@@ -1359,7 +1351,7 @@ fn run_edmf_pbl_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_conv_ascent_typed<'py, T: FfiFloat>(
+fn run_conv_ascent_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t_enh: &Bound<'py, PyAny>,
     q_enh: &Bound<'py, PyAny>,
@@ -1431,7 +1423,7 @@ fn run_conv_ascent_typed<'py, T: FfiFloat>(
         slices_of(&sfc_u32),
     );
     let res = detach_scoped(py, || {
-        diagnose_convective_ascent_batch_with_constants(
+        T::diagnose_convective_ascent_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],
@@ -1504,7 +1496,7 @@ fn run_conv_ascent_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_conv_cloud_diag_typed<'py, T: FfiFloat>(
+fn run_conv_cloud_diag_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     q_u: &Bound<'py, PyAny>,
     l_u: &Bound<'py, PyAny>,
@@ -1545,7 +1537,7 @@ fn run_conv_cloud_diag_typed<'py, T: FfiFloat>(
     let arprc_s = arprc_opt[0].as_ref().map(BufND::as_slice);
     let ldcum_s = b_req[0].as_slice();
     let res = detach_scoped(py, || {
-        diagnose_convective_cloud_diag_batch_with_constants(
+        T::diagnose_convective_cloud_diag_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],

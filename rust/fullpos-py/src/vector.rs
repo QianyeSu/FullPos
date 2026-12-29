@@ -3,10 +3,9 @@
 
 use fullpos_horizontal::vector::ZeroAllocFloat;
 use fullpos_horizontal::{
-    apply_weights_csr_vector as rs_apply_weights_csr_vector,
-    cartesian_3d_to_uv as rs_cartesian_3d_to_uv,
-    curvilinear_rotation_angles as rs_curvilinear_rotation_angles,
-    uv_to_cartesian_3d as rs_uv_to_cartesian_3d, MissingValueMode,
+    apply_weights_csr_vector_f32, apply_weights_csr_vector_f64, cartesian_3d_to_uv_f32,
+    cartesian_3d_to_uv_f64, curvilinear_rotation_angles as rs_curvilinear_rotation_angles,
+    uv_to_cartesian_3d_f32, uv_to_cartesian_3d_f64, MissingValueMode,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -21,6 +20,102 @@ use crate::ffi::{
 use crate::horizontal::parse_missing_value_mode;
 use crate::{detach_scoped, error_to_py};
 
+trait VectorDispatch: FfiFloat + ZeroAllocFloat {
+    fn uv_to_cart(
+        u: &[Self],
+        v: &[Self],
+        lats: &[f64],
+        lons: &[f64],
+        nf: usize,
+    ) -> fullpos_core::Result<(Vec<Self>, Vec<Self>, Vec<Self>)>;
+    fn cart_to_uv(
+        vx: &[Self],
+        vy: &[Self],
+        vz: &[Self],
+        lats: &[f64],
+        lons: &[f64],
+        nf: usize,
+    ) -> fullpos_core::Result<(Vec<Self>, Vec<Self>)>;
+    #[allow(clippy::too_many_arguments)]
+    fn csr_vector(
+        rp: &[u64],
+        ci: &[u32],
+        w: &[f64],
+        n_src: usize,
+        slat: &[f64],
+        slon: &[f64],
+        tlat: &[f64],
+        tlon: &[f64],
+        u: &[Self],
+        v: &[Self],
+        nf: usize,
+        mask: Option<&[bool]>,
+        mode: MissingValueMode,
+        srot: Option<(&[f64], &[f64])>,
+        trot: Option<(&[f64], &[f64])>,
+    ) -> fullpos_core::Result<(Vec<Self>, Vec<Self>)>;
+}
+
+macro_rules! impl_vector_dispatch {
+    ($T:ty, $u2c:ident, $c2u:ident, $csrv:ident) => {
+        impl VectorDispatch for $T {
+            fn uv_to_cart(
+                u: &[$T],
+                v: &[$T],
+                lats: &[f64],
+                lons: &[f64],
+                nf: usize,
+            ) -> fullpos_core::Result<(Vec<$T>, Vec<$T>, Vec<$T>)> {
+                $u2c(u, v, lats, lons, nf)
+            }
+            fn cart_to_uv(
+                vx: &[$T],
+                vy: &[$T],
+                vz: &[$T],
+                lats: &[f64],
+                lons: &[f64],
+                nf: usize,
+            ) -> fullpos_core::Result<(Vec<$T>, Vec<$T>)> {
+                $c2u(vx, vy, vz, lats, lons, nf)
+            }
+            fn csr_vector(
+                rp: &[u64],
+                ci: &[u32],
+                w: &[f64],
+                n_src: usize,
+                slat: &[f64],
+                slon: &[f64],
+                tlat: &[f64],
+                tlon: &[f64],
+                u: &[$T],
+                v: &[$T],
+                nf: usize,
+                mask: Option<&[bool]>,
+                mode: MissingValueMode,
+                srot: Option<(&[f64], &[f64])>,
+                trot: Option<(&[f64], &[f64])>,
+            ) -> fullpos_core::Result<(Vec<$T>, Vec<$T>)> {
+                $csrv(
+                    rp, ci, w, n_src, slat, slon, tlat, tlon, u, v, nf, mask, mode, srot, trot,
+                )
+            }
+        }
+    };
+}
+
+impl_vector_dispatch!(
+    f32,
+    uv_to_cartesian_3d_f32,
+    cartesian_3d_to_uv_f32,
+    apply_weights_csr_vector_f32
+);
+impl_vector_dispatch!(
+    f64,
+    uv_to_cartesian_3d_f64,
+    cartesian_3d_to_uv_f64,
+    apply_weights_csr_vector_f64
+);
+
 fn borrow_optional_bool_mask<'py>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
@@ -30,7 +125,7 @@ fn borrow_optional_bool_mask<'py>(
     borrow_optional_bool_mask_batch(py, obj, nfields, n_src, "src_mask")
 }
 
-fn uv_to_cart_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn uv_to_cart_typed<'py, T: VectorDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -64,10 +159,8 @@ fn uv_to_cart_typed<'py, T: FfiFloat + ZeroAllocFloat>(
         .unwrap_or_else(|| shape[..shape.len() - 1].iter().product::<usize>().max(1));
     let u_s = u_b.as_slice();
     let v_s = v_b.as_slice();
-    let (vx, vy, vz) = detach_scoped(py, || {
-        rs_uv_to_cartesian_3d(u_s, v_s, lats_rad, lons_rad, nfields)
-    })
-    .map_err(error_to_py)?;
+    let (vx, vy, vz) = detach_scoped(py, || T::uv_to_cart(u_s, v_s, lats_rad, lons_rad, nfields))
+        .map_err(error_to_py)?;
     let vx_py = into_c_pyarray_nd(py, vx, &shape)?;
     let vy_py = into_c_pyarray_nd(py, vy, &shape)?;
     let vz_py = into_c_pyarray_nd(py, vz, &shape)?;
@@ -93,7 +186,7 @@ fn uv_to_cartesian_3d<'py>(
     )
 }
 
-fn cart_to_uv_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn cart_to_uv_typed<'py, T: VectorDispatch>(
     py: Python<'py>,
     vx: &Bound<'py, PyAny>,
     vy: &Bound<'py, PyAny>,
@@ -132,7 +225,7 @@ fn cart_to_uv_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let vy_s = vy_b.as_slice();
     let vz_s = vz_b.as_slice();
     let (u, v) = detach_scoped(py, || {
-        rs_cartesian_3d_to_uv(vx_s, vy_s, vz_s, lats_rad, lons_rad, nfields)
+        T::cart_to_uv(vx_s, vy_s, vz_s, lats_rad, lons_rad, nfields)
     })
     .map_err(error_to_py)?;
     let u_py = into_c_pyarray_nd(py, u, &shape)?;
@@ -195,7 +288,7 @@ fn curvilinear_rotation_angles<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn csr_vector_apply_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn csr_vector_apply_typed<'py, T: VectorDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -271,7 +364,7 @@ fn csr_vector_apply_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let u_s = u_buf.as_slice();
     let v_s = v_buf.as_slice();
     let (u_out, v_out) = detach_scoped(py, || {
-        rs_apply_weights_csr_vector(
+        T::csr_vector(
             row_ptr,
             col_idx,
             weights,

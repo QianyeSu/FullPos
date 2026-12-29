@@ -17,6 +17,7 @@ pub mod planner;
 pub mod precision;
 pub mod runtime_config;
 pub mod streaming;
+pub mod strided_copy;
 pub mod thermo;
 pub mod thermo_constants;
 pub mod thread_pool;
@@ -27,10 +28,20 @@ pub use col_tile::{
 };
 pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
-pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};
+pub use healpix::{
+    fij_corner_to_z_lon, healpix_reorder_batch, healpix_reorder_batch_f32,
+    healpix_reorder_batch_f64, HealpixGridSpec, HealpixOrder,
+};
 pub use layout::{
-    apply_optional_mask_to_nan, pack_c_contiguous, pack_strided, stitch_bytes_into,
-    transpose_2d_row_to_col, transpose_3d_row_to_col, unpack_c_contiguous, unpack_strided_2d,
+    apply_optional_mask_to_nan, apply_optional_mask_to_nan_f32, apply_optional_mask_to_nan_f64,
+    pack_c_contiguous, pack_c_contiguous_f32, pack_c_contiguous_f32_to_f64, pack_c_contiguous_f64,
+    pack_c_contiguous_f64_to_f32, pack_c_contiguous_u32, pack_c_contiguous_u64,
+    pack_c_contiguous_u8, pack_strided, pack_strided_f32, pack_strided_f32_to_f64,
+    pack_strided_f64, pack_strided_f64_to_f32, pack_strided_u32, pack_strided_u64, pack_strided_u8,
+    stitch_bytes_into, transpose_2d_row_to_col, transpose_3d_row_to_col, unpack_c_contiguous,
+    unpack_c_contiguous_f32, unpack_c_contiguous_f64, unpack_c_contiguous_u32,
+    unpack_c_contiguous_u64, unpack_c_contiguous_u8, unpack_strided_2d, unpack_strided_2d_f32,
+    unpack_strided_2d_f64, unpack_strided_2d_u32, unpack_strided_2d_u64, unpack_strided_2d_u8,
     ColumnLayout, SyncConstBytePtr, SyncMutBytePtr,
 };
 pub use planner::{

@@ -4,10 +4,6 @@
 
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::radiation_microphysics::{
-    diagnose_cdnc_activation_batch_with_constants,
-    diagnose_cdnc_activation_climatology_batch_with_constants,
-    diagnose_cos_sza_batch_with_constants, diagnose_ice_effective_radius_batch_with_constants,
-    diagnose_liquid_effective_radius_batch_with_constants,
     CdncActivationConstants as RustCdncActivationConstants,
     IceEffectiveRadiusConstants as RustIceEffectiveRadiusConstants, IceEffectiveRadiusScheme,
     LiquidEffectiveRadiusConstants as RustLiquidEffectiveRadiusConstants,
@@ -17,7 +13,8 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::constants::extract_constants;
-use crate::ffi::{borrow_1d, dispatch_f32_f64, into_pyarray_dyn, value_err, FfiFloat};
+use crate::ffi::{borrow_1d, dispatch_f32_f64, into_pyarray_dyn, value_err};
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -211,7 +208,7 @@ fn parse_ice_scheme(obj: Option<&Bound<'_, PyAny>>) -> PyResult<IceEffectiveRadi
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_cos_sza_typed<'py, T: FfiFloat>(
+fn run_cos_sza_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     sin_lat: &Bound<'py, PyAny>,
     lon_rad: &Bound<'py, PyAny>,
@@ -228,7 +225,7 @@ fn run_cos_sza_typed<'py, T: FfiFloat>(
     let (shape, bufs) = borrow_req_typed::<T>(py, &[("sin_lat", sin_lat), ("lon_rad", lon_rad)])?;
     let s = slices_of(&bufs);
     let out = detach_scoped(py, || {
-        diagnose_cos_sza_batch_with_constants(
+        T::diagnose_cos_sza_batch_with_constants(
             s[0],
             s[1],
             sin_decl,
@@ -299,7 +296,7 @@ fn physics_diagnose_cos_sza<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_liquid_re_typed<'py, T: FfiFloat>(
+fn run_liquid_re_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     temperature: &Bound<'py, PyAny>,
@@ -336,7 +333,7 @@ fn run_liquid_re_typed<'py, T: FfiFloat>(
     let o = opt_slices_of(&opt_bufs);
     let land_s = land_buf.as_slice();
     let out = detach_scoped(py, || {
-        diagnose_liquid_effective_radius_batch_with_constants(
+        T::diagnose_liquid_effective_radius_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -425,7 +422,7 @@ fn physics_diagnose_liquid_effective_radius<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_ice_re_typed<'py, T: FfiFloat>(
+fn run_ice_re_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pressure: &Bound<'py, PyAny>,
     temperature: &Bound<'py, PyAny>,
@@ -456,7 +453,7 @@ fn run_ice_re_typed<'py, T: FfiFloat>(
     let o = opt_slices_of(&opt_bufs);
     let sin_lat_s = sin_lat_buf.as_slice();
     let out = detach_scoped(py, || {
-        diagnose_ice_effective_radius_batch_with_constants(
+        T::diagnose_ice_effective_radius_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -537,7 +534,7 @@ fn physics_diagnose_ice_effective_radius<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_cdnc_activation_typed<'py, T: FfiFloat>(
+fn run_cdnc_activation_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     aero_ss: &Bound<'py, PyAny>,
     aero_om: &Bound<'py, PyAny>,
@@ -571,7 +568,7 @@ fn run_cdnc_activation_typed<'py, T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     let batch = detach_scoped(py, || {
-        diagnose_cdnc_activation_batch_with_constants(
+        T::diagnose_cdnc_activation_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -656,7 +653,7 @@ fn physics_diagnose_cdnc_activation<'py>(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_cdnc_activation_climatology_typed<'py, T: FfiFloat>(
+fn run_cdnc_activation_climatology_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     qaer_su: &Bound<'py, PyAny>,
     qaer_ss: &Bound<'py, PyAny>,
@@ -702,7 +699,7 @@ fn run_cdnc_activation_climatology_typed<'py, T: FfiFloat>(
     let ph_s = ph_bufs[0].as_slice();
     let o = opt_slices_of(&opt_bufs);
     let batch = detach_scoped(py, || {
-        diagnose_cdnc_activation_climatology_batch_with_constants(
+        T::diagnose_cdnc_activation_climatology_batch_with_constants(
             s[0],
             s[1],
             s[2],

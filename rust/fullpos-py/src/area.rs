@@ -3,11 +3,17 @@
 
 use fullpos_core::HealpixOrder;
 use fullpos_horizontal::area::{
-    checked_col_runs_width, crop_2d_bbox_batch, crop_indexed_1d_batch, crop_reduced_gaussian_batch,
-    crop_regular_2d_batch, materialize_reduced_gaussian_crop_coords, plan_2d_bbox_crop,
+    checked_col_runs_width, materialize_reduced_gaussian_crop_coords, plan_2d_bbox_crop,
     plan_healpix_crop, plan_indexed_1d_crop, plan_reduced_gaussian_crop, plan_reduced_subgrid_crop,
-    plan_regular_2d_crop, roll_regular_longitude_batch, shift_reduced_gaussian_longitude_batch,
-    wrap_longitudes_into, AreaBox, Bbox2DCropPlan, ZeroAllocFloat,
+    plan_regular_2d_crop, wrap_longitudes_into, AreaBox, Bbox2DCropPlan, ReducedGaussianCropPlan,
+    Regular2DCropPlan, ZeroAllocFloat,
+};
+use fullpos_horizontal::{
+    crop_2d_bbox_batch_f32, crop_2d_bbox_batch_f64, crop_indexed_1d_batch_f32,
+    crop_indexed_1d_batch_f64, crop_reduced_gaussian_batch_f32, crop_reduced_gaussian_batch_f64,
+    crop_regular_2d_batch_f32, crop_regular_2d_batch_f64, roll_regular_longitude_batch_f32,
+    roll_regular_longitude_batch_f64, shift_reduced_gaussian_longitude_batch_f32,
+    shift_reduced_gaussian_longitude_batch_f64,
 };
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -19,6 +25,135 @@ use crate::ffi::{
     into_pyarray1, into_pyarray_dyn, is_f32_array, split_outer_tail_2d, value_err, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
+
+trait AreaDispatch: FfiFloat + ZeroAllocFloat {
+    fn crop_regular_2d(
+        v: &[Self],
+        n: usize,
+        ny: usize,
+        nx: usize,
+        p: &Regular2DCropPlan,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn roll_regular_lon(
+        v: &[Self],
+        n: usize,
+        ny: usize,
+        nx: usize,
+        lons: &[f64],
+        w: f64,
+    ) -> fullpos_core::Result<(Vec<Self>, Vec<f64>)>;
+    fn crop_reduced_gaussian(
+        v: &[Self],
+        n: usize,
+        npts: usize,
+        p: &ReducedGaussianCropPlan,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn shift_reduced_lon(
+        v: &[Self],
+        n: usize,
+        npts: usize,
+        pl: &[usize],
+        fl: Option<&[f64]>,
+        w: f64,
+        cc: bool,
+    ) -> fullpos_core::Result<(Vec<Self>, Option<Vec<f64>>)>;
+    fn crop_indexed_1d(
+        v: &[Self],
+        n: usize,
+        npts: usize,
+        idx: &[usize],
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn crop_2d_bbox(
+        v: &[Self],
+        n: usize,
+        ny: usize,
+        nx: usize,
+        p: &Bbox2DCropPlan,
+        m: bool,
+    ) -> fullpos_core::Result<Vec<Self>>;
+}
+
+macro_rules! impl_area_dispatch {
+    ($T:ty, $cr:ident, $rr:ident, $cg:ident, $sg:ident, $ci:ident, $cb:ident) => {
+        impl AreaDispatch for $T {
+            fn crop_regular_2d(
+                v: &[$T],
+                n: usize,
+                ny: usize,
+                nx: usize,
+                p: &Regular2DCropPlan,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $cr(v, n, ny, nx, p)
+            }
+            fn roll_regular_lon(
+                v: &[$T],
+                n: usize,
+                ny: usize,
+                nx: usize,
+                lons: &[f64],
+                w: f64,
+            ) -> fullpos_core::Result<(Vec<$T>, Vec<f64>)> {
+                $rr(v, n, ny, nx, lons, w)
+            }
+            fn crop_reduced_gaussian(
+                v: &[$T],
+                n: usize,
+                npts: usize,
+                p: &ReducedGaussianCropPlan,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $cg(v, n, npts, p)
+            }
+            fn shift_reduced_lon(
+                v: &[$T],
+                n: usize,
+                npts: usize,
+                pl: &[usize],
+                fl: Option<&[f64]>,
+                w: f64,
+                cc: bool,
+            ) -> fullpos_core::Result<(Vec<$T>, Option<Vec<f64>>)> {
+                $sg(v, n, npts, pl, fl, w, cc)
+            }
+            fn crop_indexed_1d(
+                v: &[$T],
+                n: usize,
+                npts: usize,
+                idx: &[usize],
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $ci(v, n, npts, idx)
+            }
+            fn crop_2d_bbox(
+                v: &[$T],
+                n: usize,
+                ny: usize,
+                nx: usize,
+                p: &Bbox2DCropPlan,
+                m: bool,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                $cb(v, n, ny, nx, p, m)
+            }
+        }
+    };
+}
+
+impl_area_dispatch!(
+    f32,
+    crop_regular_2d_batch_f32,
+    roll_regular_longitude_batch_f32,
+    crop_reduced_gaussian_batch_f32,
+    shift_reduced_gaussian_longitude_batch_f32,
+    crop_indexed_1d_batch_f32,
+    crop_2d_bbox_batch_f32
+);
+impl_area_dispatch!(
+    f64,
+    crop_regular_2d_batch_f64,
+    roll_regular_longitude_batch_f64,
+    crop_reduced_gaussian_batch_f64,
+    shift_reduced_gaussian_longitude_batch_f64,
+    crop_indexed_1d_batch_f64,
+    crop_2d_bbox_batch_f64
+);
 
 fn split_outer_tail_1d(shape: &[usize], npts: usize) -> PyResult<(Vec<usize>, usize)> {
     if shape.is_empty() {
@@ -111,7 +246,7 @@ fn pack_shift_result<'py>(
     Ok(PyTuple::new(py, [arr_py, lons_py])?.into_any().unbind())
 }
 
-fn crop_regular_2d_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn crop_regular_2d_typed<'py, T: AreaDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     lats: &[f64],
@@ -122,7 +257,7 @@ fn crop_regular_2d_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let (nlat, nlon) = (lats.len(), lons.len());
     let (arr_py, coords) = run_tail_2d::<T, _>(py, values, nlat, nlon, |vals_slice, n_outer| {
         let plan = plan_regular_2d_crop(lats, lons, area)?;
-        let out_vals = crop_regular_2d_batch(vals_slice, n_outer, nlat, nlon, &plan)?;
+        let out_vals = T::crop_regular_2d(vals_slice, n_outer, nlat, nlon, &plan)?;
         let coords = return_coords.then_some((plan.out_lats, plan.out_lons));
         Ok((
             out_vals,
@@ -165,7 +300,7 @@ fn crop_regular_2d<'py>(
     )
 }
 
-fn roll_regular_lon_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn roll_regular_lon_typed<'py, T: AreaDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     lons: &[f64],
@@ -185,7 +320,7 @@ fn roll_regular_lon_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let vals_slice = vals_b.as_slice();
 
     let (out_vals, out_lons) = detach_scoped(py, || {
-        roll_regular_longitude_batch(vals_slice, n_outer, nlat, nlon, lons, target_west)
+        T::roll_regular_lon(vals_slice, n_outer, nlat, nlon, lons, target_west)
     })
     .map_err(error_to_py)?;
 
@@ -211,7 +346,7 @@ fn roll_regular_longitude<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn crop_reduced_gaussian_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn crop_reduced_gaussian_typed<'py, T: AreaDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     ring_lats: &[f64],
@@ -232,7 +367,7 @@ fn crop_reduced_gaussian_typed<'py, T: FfiFloat + ZeroAllocFloat>(
                 }
                 (_, None) => plan_reduced_gaussian_crop(ring_lats, pl, ring_first_lons, area)?,
             };
-            let out_vals = crop_reduced_gaussian_batch(vals_slice, n_outer, npts_in, &plan)?;
+            let out_vals = T::crop_reduced_gaussian(vals_slice, n_outer, npts_in, &plan)?;
             let coords_opt = return_coords.then(|| materialize_reduced_gaussian_crop_coords(&plan));
             let out_npts: usize = plan.pl_out.iter().sum();
             Ok((out_vals, out_npts, (plan.pl_out, coords_opt)))
@@ -277,7 +412,7 @@ fn crop_reduced_gaussian<'py>(
     )
 }
 
-fn shift_reduced_gaussian_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn shift_reduced_gaussian_typed<'py, T: AreaDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     pl: &[usize],
@@ -287,7 +422,7 @@ fn shift_reduced_gaussian_typed<'py, T: FfiFloat + ZeroAllocFloat>(
 ) -> PyResult<Py<PyAny>> {
     let npts: usize = pl.iter().sum();
     let (arr_py, out_lons_opt) = run_tail_1d::<T, _>(py, values, npts, |vals_slice, n_outer| {
-        let (out_vals, out_lons_opt) = shift_reduced_gaussian_longitude_batch(
+        let (out_vals, out_lons_opt) = T::shift_reduced_lon(
             vals_slice,
             n_outer,
             npts,
@@ -327,7 +462,7 @@ fn shift_reduced_gaussian_longitude<'py>(
     )
 }
 
-fn run_indexed_crop_1d_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_indexed_crop_1d_typed<'py, T: AreaDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     npts_in: usize,
@@ -337,7 +472,7 @@ fn run_indexed_crop_1d_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let (arr_py, (indices, coords)) =
         run_tail_1d::<T, _>(py, values, npts_in, |vals_slice, n_outer| {
             let (indices, out_lats, out_lons) = plan_fn()?;
-            let out_vals = crop_indexed_1d_batch(vals_slice, n_outer, npts_in, &indices)?;
+            let out_vals = T::crop_indexed_1d(vals_slice, n_outer, npts_in, &indices)?;
             let out_npts = indices.len();
             let coords = return_coords.then_some((out_lats, out_lons));
             Ok((out_vals, out_npts, (indices, coords)))
@@ -403,7 +538,8 @@ fn gather_indexed_1d<'py>(
     let idx_vec = borrow_nonneg_usize_1d(py, indices, "indices", true)?;
     dispatch_f32_f64!(is_f32_array(py, values), |T| {
         run_tail_1d::<T, _>(py, values, npts_in, |vals_slice, n_outer| {
-            let out_vals = crop_indexed_1d_batch(vals_slice, n_outer, npts_in, &idx_vec)?;
+            let out_vals =
+                <T as AreaDispatch>::crop_indexed_1d(vals_slice, n_outer, npts_in, &idx_vec)?;
             Ok((out_vals, idx_vec.len(), ()))
         })
         .map(|(arr_py, ())| arr_py)
@@ -411,7 +547,7 @@ fn gather_indexed_1d<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn crop_2d_bbox_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn crop_2d_bbox_typed<'py, T: AreaDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     lats_2d: &[f64],
@@ -426,11 +562,11 @@ fn crop_2d_bbox_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let (arr_py, (plan, out_lats_opt, out_lons_opt)) =
         run_tail_2d::<T, _>(py, values, ny, nx, |vals_slice, n_outer| {
             let plan = plan_2d_bbox_crop(lats_2d, lons_2d, ny, nx, area, periodic_x)?;
-            let out_vals = crop_2d_bbox_batch(vals_slice, n_outer, ny, nx, &plan, mask_outside)?;
+            let out_vals = T::crop_2d_bbox(vals_slice, n_outer, ny, nx, &plan, mask_outside)?;
             let (lats_opt, lons_opt) = if return_coords {
                 (
-                    Some(crop_2d_bbox_batch(lats_2d, 1, ny, nx, &plan, false)?),
-                    Some(crop_2d_bbox_batch(lons_2d, 1, ny, nx, &plan, false)?),
+                    Some(crop_2d_bbox_batch_f64(lats_2d, 1, ny, nx, &plan, false)?),
+                    Some(crop_2d_bbox_batch_f64(lons_2d, 1, ny, nx, &plan, false)?),
                 )
             } else {
                 (None, None)
@@ -573,8 +709,14 @@ fn gather_2d_bbox<'py>(
     };
     dispatch_f32_f64!(is_f32_array(py, values), |T| {
         run_tail_2d::<T, _>(py, values, ny, nx, |vals_slice, n_outer| {
-            let out_vals =
-                crop_2d_bbox_batch(vals_slice, n_outer, ny, nx, &plan, effective_mask_outside)?;
+            let out_vals = <T as AreaDispatch>::crop_2d_bbox(
+                vals_slice,
+                n_outer,
+                ny,
+                nx,
+                &plan,
+                effective_mask_outside,
+            )?;
             Ok((out_vals, plan.out_ny, plan.out_nx, ()))
         })
         .map(|(arr_py, ())| arr_py)

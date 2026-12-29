@@ -7,17 +7,14 @@
 //! - `diagnose_ivt`
 //! - `diagnose_column_energy`
 
-use fullpos_vertical::{
-    column_integral_strided_with_constants, diagnose_column_energy_strided_with_constants,
-    diagnose_ivt_strided_with_constants, diagnose_tcwv_strided_with_constants,
-    ColumnIntegralConfig, ThermodynamicConstants, ZeroAllocFloat,
-};
+use fullpos_vertical::{ColumnIntegralConfig, ThermodynamicConstants};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 use crate::constants::extract_constants;
 use crate::extract_truthy;
-use crate::ffi::{dispatch_f32_f64, FfiFloat};
+use crate::ffi::dispatch_f32_f64;
+use crate::vertical_dispatch::VerticalDispatch;
 use crate::vertical_io::{
     extract_bound_arg, extract_values_2d_or_3d, extract_vertical_coord, is_f32_values,
     resolve_coord_kind, run_coord, validate_matching_shape, vec_to_collapsed_pyarray, Buf2Or3D,
@@ -25,7 +22,7 @@ use crate::vertical_io::{
 };
 
 #[inline(never)]
-fn extract_matching<'py, T: FfiFloat>(
+fn extract_matching<'py, T: VerticalDispatch>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
@@ -47,7 +44,7 @@ fn extract_matching<'py, T: FfiFloat>(
 }
 
 #[inline(never)]
-fn extract_matching_opt<'py, T: FfiFloat>(
+fn extract_matching_opt<'py, T: VerticalDispatch>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
@@ -58,7 +55,7 @@ fn extract_matching_opt<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_scalar_integral<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_scalar_integral<'py, T: VerticalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     val_name: &str,
@@ -84,11 +81,11 @@ fn run_scalar_integral<'py, T: FfiFloat + ZeroAllocFloat>(
     let (val_s, pt_s, pb_s) = (val_buf.as_slice(), pt_buf.as_spec(), pb_buf.as_spec());
     let out = run_coord!(py, &coord_data, |c| {
         if is_tcwv {
-            diagnose_tcwv_strided_with_constants::<T, _>(
+            T::diagnose_tcwv_strided_with_constants(
                 val_s, n_outer, nlev, n_inner, c, pt_s, pb_s, cfg.skipna, tc,
             )
         } else {
-            column_integral_strided_with_constants::<T, _>(
+            T::column_integral_strided_with_constants(
                 val_s, n_outer, nlev, n_inner, c, pt_s, pb_s, cfg, tc,
             )
         }
@@ -97,7 +94,7 @@ fn run_scalar_integral<'py, T: FfiFloat + ZeroAllocFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_ivt<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_ivt<'py, T: VerticalDispatch>(
     py: Python<'py>,
     q: &Bound<'py, PyAny>,
     u: &Bound<'py, PyAny>,
@@ -126,7 +123,7 @@ fn run_ivt<'py, T: FfiFloat + ZeroAllocFloat>(
     let (qs, us, vs) = (q_buf.as_slice(), u_buf.as_slice(), v_buf.as_slice());
     let (pt_s, pb_s) = (pt_buf.as_spec(), pb_buf.as_spec());
     let (iu, iv, im) = run_coord!(py, &coord_data, |c| {
-        diagnose_ivt_strided_with_constants::<T, _>(
+        T::diagnose_ivt_strided_with_constants(
             qs, us, vs, n_outer, nlev, n_inner, c, pt_s, pb_s, skipna_b, tc,
         )
     })?;
@@ -138,7 +135,7 @@ fn run_ivt<'py, T: FfiFloat + ZeroAllocFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_column_energy<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_column_energy<'py, T: VerticalDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     q: Option<&Bound<'py, PyAny>>,
@@ -177,7 +174,7 @@ fn run_column_energy<'py, T: FfiFloat + ZeroAllocFloat>(
     let v_s = v_buf.as_ref().map(Buf2Or3D::as_slice);
     let (orog_s, pt_s, pb_s) = (orog_buf.as_spec(), pt_buf.as_spec(), pb_buf.as_spec());
     let res = run_coord!(py, &coord_data, |c| {
-        diagnose_column_energy_strided_with_constants::<T, _>(
+        T::diagnose_column_energy_strided_with_constants(
             t_s, q_s, phi_s, u_s, v_s, orog_s, n_outer, nlev, n_inner, c, pt_s, pb_s, skipna_b, tc,
         )
     })?;

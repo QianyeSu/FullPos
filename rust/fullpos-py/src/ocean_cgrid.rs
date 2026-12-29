@@ -3,11 +3,11 @@
 
 use fullpos_core::{HealpixGridSpec, HealpixOrder};
 use fullpos_horizontal::{
-    agrid_to_cgrid as rs_agrid_to_cgrid, cgrid_divergence as rs_cgrid_divergence,
-    cgrid_to_agrid as rs_cgrid_to_agrid, cgrid_vorticity as rs_cgrid_vorticity,
-    infer_cgrid_geometry as rs_infer_cgrid_geometry, regrid_cgrid_vector as rs_regrid_cgrid_vector,
-    CGridRegridMethod, CGridTarget, CGridView, CoastlineMode, CoastlineSlip, ConservativeGrid,
-    E3Slice, MissingValueMode, NorthFold, StaggerWeighting,
+    agrid_to_cgrid_f32, agrid_to_cgrid_f64, cgrid_divergence_f32, cgrid_divergence_f64,
+    cgrid_to_agrid_f32, cgrid_to_agrid_f64, cgrid_vorticity_f32, cgrid_vorticity_f64,
+    infer_cgrid_geometry as rs_infer_cgrid_geometry, regrid_cgrid_vector_f32,
+    regrid_cgrid_vector_f64, CGridRegridMethod, CGridTarget, CGridView, CoastlineMode,
+    CoastlineSlip, ConservativeGrid, E3Slice, MissingValueMode, NorthFold, StaggerWeighting,
 };
 use numpy::Element;
 use pyo3::exceptions::PyValueError;
@@ -16,9 +16,8 @@ use pyo3::types::{PyDict, PyTuple};
 
 use crate::ffi::{
     borrow_1d, borrow_2d_c, borrow_2d_c_checked, borrow_float_nd_c, borrow_nonneg_usize_1d,
-    borrow_opt_2d_c_checked, borrow_opt_nd_c, dispatch_float_2pair, dispatch_float_2vec,
-    extract_opt_1d_f64, into_c_pyarray2, into_pyarray_float_dyn, is_f32_array, Buf2D, BufND,
-    FloatBufND, OwnedFloatVec,
+    borrow_opt_2d_c_checked, borrow_opt_nd_c, extract_opt_1d_f64, into_c_pyarray2,
+    into_pyarray_float_dyn, is_f32_array, Buf2D, BufND, FloatBufND, FloatSlice, OwnedFloatVec,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -527,9 +526,21 @@ fn cgrid_divergence<'py>(
     let e3v_s = as_e3_slice(&b_e3v, ny, nx);
     let e3t_s = as_e3_slice(&b_e3t, ny, nx);
 
-    let out = dispatch_float_2vec!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
-        rs_cgrid_divergence(us, vs, n_outer, &view, e3u_s, e3v_s, e3t_s)
-    });
+    let out = match (ub.as_slice(), vb.as_slice()) {
+        (FloatSlice::F32(us), FloatSlice::F32(vs)) => OwnedFloatVec::F32(
+            detach_scoped(py, move || {
+                cgrid_divergence_f32(us, vs, n_outer, &view, e3u_s, e3v_s, e3t_s)
+            })
+            .map_err(error_to_py)?,
+        ),
+        (FloatSlice::F64(us), FloatSlice::F64(vs)) => OwnedFloatVec::F64(
+            detach_scoped(py, move || {
+                cgrid_divergence_f64(us, vs, n_outer, &view, e3u_s, e3v_s, e3t_s)
+            })
+            .map_err(error_to_py)?,
+        ),
+        _ => unreachable!("borrow_uv_float guarantees matching float dtypes"),
+    };
     into_pyarray_float_dyn(py, out, &shape)
 }
 
@@ -581,9 +592,21 @@ fn cgrid_vorticity<'py>(
         ..base_cgrid_view(ny, nx, periodic_x, fold)
     };
 
-    let out = dispatch_float_2vec!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
-        rs_cgrid_vorticity(us, vs, n_outer, &view, slip)
-    });
+    let out = match (ub.as_slice(), vb.as_slice()) {
+        (FloatSlice::F32(us), FloatSlice::F32(vs)) => OwnedFloatVec::F32(
+            detach_scoped(py, move || {
+                cgrid_vorticity_f32(us, vs, n_outer, &view, slip)
+            })
+            .map_err(error_to_py)?,
+        ),
+        (FloatSlice::F64(us), FloatSlice::F64(vs)) => OwnedFloatVec::F64(
+            detach_scoped(py, move || {
+                cgrid_vorticity_f64(us, vs, n_outer, &view, slip)
+            })
+            .map_err(error_to_py)?,
+        ),
+        _ => unreachable!("borrow_uv_float guarantees matching float dtypes"),
+    };
     into_pyarray_float_dyn(py, out, &shape)
 }
 
@@ -697,19 +720,43 @@ fn cgrid_to_agrid<'py>(
     let e3u_s = as_e3_slice(&b_e3u, ny, nx);
     let e3v_s = as_e3_slice(&b_e3v, ny, nx);
 
-    let (uo, vo) = dispatch_float_2pair!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
-        rs_cgrid_to_agrid(
-            us,
-            vs,
-            n_outer,
-            &view,
-            wt,
-            cm,
-            rotate_to_geographic,
-            e3u_s,
-            e3v_s,
-        )
-    });
+    let (uo, vo) = match (ub.as_slice(), vb.as_slice()) {
+        (FloatSlice::F32(us), FloatSlice::F32(vs)) => {
+            let (u_out, v_out) = detach_scoped(py, move || {
+                cgrid_to_agrid_f32(
+                    us,
+                    vs,
+                    n_outer,
+                    &view,
+                    wt,
+                    cm,
+                    rotate_to_geographic,
+                    e3u_s,
+                    e3v_s,
+                )
+            })
+            .map_err(error_to_py)?;
+            (OwnedFloatVec::F32(u_out), OwnedFloatVec::F32(v_out))
+        }
+        (FloatSlice::F64(us), FloatSlice::F64(vs)) => {
+            let (u_out, v_out) = detach_scoped(py, move || {
+                cgrid_to_agrid_f64(
+                    us,
+                    vs,
+                    n_outer,
+                    &view,
+                    wt,
+                    cm,
+                    rotate_to_geographic,
+                    e3u_s,
+                    e3v_s,
+                )
+            })
+            .map_err(error_to_py)?;
+            (OwnedFloatVec::F64(u_out), OwnedFloatVec::F64(v_out))
+        }
+        _ => unreachable!("borrow_uv_float guarantees matching float dtypes"),
+    };
     into_float_pair_tuple(py, uo, vo, &shape)
 }
 
@@ -798,9 +845,23 @@ fn agrid_to_cgrid<'py>(
         ..base_cgrid_view(ny, nx, periodic_x, fold)
     };
 
-    let (uo, vo) = dispatch_float_2pair!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
-        rs_agrid_to_cgrid(us, vs, n_outer, &view, geographic, wt, dry_value)
-    });
+    let (uo, vo) = match (ub.as_slice(), vb.as_slice()) {
+        (FloatSlice::F32(us), FloatSlice::F32(vs)) => {
+            let (u_out, v_out) = detach_scoped(py, move || {
+                agrid_to_cgrid_f32(us, vs, n_outer, &view, geographic, wt, dry_value)
+            })
+            .map_err(error_to_py)?;
+            (OwnedFloatVec::F32(u_out), OwnedFloatVec::F32(v_out))
+        }
+        (FloatSlice::F64(us), FloatSlice::F64(vs)) => {
+            let (u_out, v_out) = detach_scoped(py, move || {
+                agrid_to_cgrid_f64(us, vs, n_outer, &view, geographic, wt, dry_value)
+            })
+            .map_err(error_to_py)?;
+            (OwnedFloatVec::F64(u_out), OwnedFloatVec::F64(v_out))
+        }
+        _ => unreachable!("borrow_uv_float guarantees matching float dtypes"),
+    };
     into_float_pair_tuple(py, uo, vo, &shape)
 }
 
@@ -1133,22 +1194,49 @@ fn regrid_cgrid_vector<'py>(
     let e3u_s = as_e3_slice(&b_e3u, sy, sx);
     let e3v_s = as_e3_slice(&b_e3v, sy, sx);
 
-    let (uo, vo) = dispatch_float_2pair!(py, ub.as_slice(), vb.as_slice(), |us, vs| {
-        rs_regrid_cgrid_vector(
-            us,
-            vs,
-            n_outer,
-            &src_view,
-            &tgt_target,
-            method_enum,
-            miss_enum,
-            wt_enum,
-            cm_enum,
-            e3u_s,
-            e3v_s,
-            tgt_mask_s,
-        )
-    });
+    let (uo, vo) = match (ub.as_slice(), vb.as_slice()) {
+        (FloatSlice::F32(us), FloatSlice::F32(vs)) => {
+            let (u_out, v_out) = detach_scoped(py, move || {
+                regrid_cgrid_vector_f32(
+                    us,
+                    vs,
+                    n_outer,
+                    &src_view,
+                    &tgt_target,
+                    method_enum,
+                    miss_enum,
+                    wt_enum,
+                    cm_enum,
+                    e3u_s,
+                    e3v_s,
+                    tgt_mask_s,
+                )
+            })
+            .map_err(error_to_py)?;
+            (OwnedFloatVec::F32(u_out), OwnedFloatVec::F32(v_out))
+        }
+        (FloatSlice::F64(us), FloatSlice::F64(vs)) => {
+            let (u_out, v_out) = detach_scoped(py, move || {
+                regrid_cgrid_vector_f64(
+                    us,
+                    vs,
+                    n_outer,
+                    &src_view,
+                    &tgt_target,
+                    method_enum,
+                    miss_enum,
+                    wt_enum,
+                    cm_enum,
+                    e3u_s,
+                    e3v_s,
+                    tgt_mask_s,
+                )
+            })
+            .map_err(error_to_py)?;
+            (OwnedFloatVec::F64(u_out), OwnedFloatVec::F64(v_out))
+        }
+        _ => unreachable!("borrow_uv_float guarantees matching float dtypes"),
+    };
 
     let mut out_shape = in_shape[..in_shape.len() - 2].to_vec();
     out_shape.extend_from_slice(&tgt_shape);

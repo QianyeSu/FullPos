@@ -3,12 +3,10 @@
 
 use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid};
 use fullpos_vertical::{
-    column_cumsum_strided_with_constants, mass_streamfunction_hybrid,
-    mass_streamfunction_pressure_1d, vertical_velocity_strided, vertical_velocity_strided_fused,
     BelowSurfacePolicy, ColumnCumsumConfig, CumsumDirection, FusedUGradLnps, LevelLocation,
     MsfAxis, MsfHorizontalMap, StreamingAccumulator, StreamingColumnCumsumState,
     StreamingMassStreamfunctionState, StreamingVerticalVelocityState, VerticalVelocityConfig,
-    VerticalVelocityOutput, ZeroAllocFloat, DEFAULT_EARTH_RADIUS,
+    VerticalVelocityOutput, DEFAULT_EARTH_RADIUS,
 };
 use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
@@ -16,7 +14,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
 
 use crate::constants::extract_constants;
-use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64, mem_est_to_pydict, FfiFloat};
+use crate::ffi::{dispatch_f32_f64, extract_opt_1d_f64, mem_est_to_pydict};
+use crate::vertical_dispatch::VerticalDispatch;
 use crate::vertical_io::{
     extract_1d, extract_bound_arg, extract_ps_optional, extract_ps_required,
     extract_values_2d_or_3d, extract_vertical_coord, is_f32_values, resolve_coord_kind, run_coord,
@@ -99,7 +98,7 @@ fn dict_bool_or(dict: &Bound<'_, PyDict>, key: &str, default: bool) -> PyResult<
     }
 }
 
-fn extract_opt_values<'py, T: FfiFloat>(
+fn extract_opt_values<'py, T: VerticalDispatch>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
@@ -281,7 +280,7 @@ fn parse_msf_horizontal_map(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_column_cumsum<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_column_cumsum<'py, T: VerticalDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     kind: &CoordKind,
@@ -310,7 +309,7 @@ fn run_column_cumsum<'py, T: FfiFloat + ZeroAllocFloat>(
         py, kind, p_half, p_full, ak, bk, ps, is_3d, n_outer, nlev, n_inner, true, true,
     )?;
     let out: Vec<T> = run_coord!(py, &coord_data, |c| {
-        column_cumsum_strided_with_constants::<T, _>(
+        T::column_cumsum_strided_with_constants(
             val_s, n_outer, nlev, n_inner, c, pt_s, pb_s, cfg, tc,
         )
     })?;
@@ -370,7 +369,7 @@ fn column_cumsum<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_mass_streamfunction_native<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_mass_streamfunction_native<'py, T: VerticalDispatch>(
     py: Python<'py>,
     wind: &Bound<'py, PyAny>,
     kind: &CoordKind,
@@ -412,7 +411,7 @@ fn run_mass_streamfunction_native<'py, T: FfiFloat + ZeroAllocFloat>(
             let ak_s = ak_b.as_slice();
             let bk_s = bk_b.as_slice();
             detach_scoped(py, || {
-                mass_streamfunction_hybrid::<T>(
+                T::mass_streamfunction_hybrid(
                     w_s, n_outer, nlev, hmap, ak_s, bk_s, ps_req, tgt_s, bs_policy, skipna_b, bw_s,
                     tc,
                 )
@@ -432,7 +431,7 @@ fn run_mass_streamfunction_native<'py, T: FfiFloat + ZeroAllocFloat>(
             let p_s = p_b.as_slice();
             out_nlev = targets_s.map_or(nlev, <[f64]>::len);
             detach_scoped(py, || {
-                mass_streamfunction_pressure_1d::<T, f64>(
+                T::mass_streamfunction_pressure_1d(
                     w_s, n_outer, nlev, hmap, p_s, is_full, ps_s, targets_s, bs_policy, skipna_b,
                     bw_s, tc,
                 )
@@ -557,7 +556,7 @@ fn mass_streamfunction_native<'py>(
 
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::type_complexity)]
-fn extract_fused_ugrad_args<'py, T: FfiFloat>(
+fn extract_fused_ugrad_args<'py, T: VerticalDispatch>(
     py: Python<'py>,
     fused_args: [Option<&Bound<'py, PyAny>>; 4],
     has_ug: bool,
@@ -598,7 +597,7 @@ fn extract_fused_ugrad_args<'py, T: FfiFloat>(
     Ok(Some((u_b, v_b, gx_b, gy_b)))
 }
 
-fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_vertical_velocity<'py, T: VerticalDispatch>(
     py: Python<'py>,
     div: &Bound<'py, PyAny>,
     u_grad_lnps: Option<&Bound<'py, PyAny>>,
@@ -647,10 +646,10 @@ fn run_vertical_velocity<'py, T: FfiFloat + ZeroAllocFloat>(
     };
     let out: Vec<T> = run_coord!(f64_only, py, &coord_data, |c| {
         match fused_s {
-            Some(f) => vertical_velocity_strided_fused::<T, _>(
+            Some(f) => T::vertical_velocity_strided_fused(
                 div_s, f, dt_s, t_s, q_s, n_outer, nlev, n_inner, c, cfg, tc,
             ),
-            None => vertical_velocity_strided::<T, _>(
+            None => T::vertical_velocity_strided(
                 div_s, ug_s, dt_s, t_s, q_s, n_outer, nlev, n_inner, c, cfg, tc,
             ),
         }
@@ -777,7 +776,7 @@ pub struct PyStreamingColumnCumsumAccumulator {
 }
 
 impl PyStreamingColumnCumsumAccumulator {
-    fn update_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+    fn update_typed<'py, T: VerticalDispatch>(
         &mut self,
         py: Python<'py>,
         chunk: &Bound<'py, PyAny>,
@@ -797,8 +796,7 @@ impl PyStreamingColumnCumsumAccumulator {
         let out_nlev = self.inner.next_chunk_output_levels(chunk_levels);
         let s = buf.as_slice();
         let out = detach_scoped(py, || {
-            self.inner
-                .update_chunk::<T>(s, chunk_levels, k_start, k_stop)
+            T::cumsum_update_chunk(&mut self.inner, s, chunk_levels, k_start, k_stop)
         })
         .map_err(error_to_py)?;
         vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
@@ -896,7 +894,7 @@ impl_streaming_pymethods!(
                 CoordKind::HalfPressures | CoordKind::FullPressures => {
                     let (is_full, p_b, ps_opt) =
                         extract_pressure_1d_and_ps(py, &kind, p_half, p_full, ps, ncol)?;
-                    StreamingColumnCumsumState::new_pressure_1d(
+                    StreamingColumnCumsumState::new_pressure_1d_f64(
                         n_outer,
                         nlev,
                         n_inner,
@@ -936,7 +934,7 @@ impl_streaming_pymethods!(
             if self.is_f32 {
                 let out = self
                     .inner
-                    .finalize_with_consume::<f32>(consume)
+                    .finalize_with_consume_f32(consume)
                     .map_err(error_to_py)?;
                 vec_to_collapsed_pyarray(
                     py,
@@ -971,7 +969,7 @@ pub struct PyStreamingMassStreamfunctionAccumulator {
 }
 
 impl PyStreamingMassStreamfunctionAccumulator {
-    fn update_typed<T: FfiFloat + ZeroAllocFloat>(
+    fn update_typed<T: VerticalDispatch>(
         &mut self,
         py: Python<'_>,
         wind_chunk: &Bound<'_, PyAny>,
@@ -992,8 +990,10 @@ impl PyStreamingMassStreamfunctionAccumulator {
             )));
         }
         let s = buf.as_slice();
-        detach_scoped(py, || self.inner.update_chunk::<T>(s, el, k_start, k_stop))
-            .map_err(error_to_py)
+        detach_scoped(py, || {
+            T::msf_update_chunk(&mut self.inner, s, el, k_start, k_stop)
+        })
+        .map_err(error_to_py)
     }
 
     fn update_dispatch(
@@ -1096,7 +1096,7 @@ impl_streaming_pymethods!(
                 CoordKind::HalfPressures | CoordKind::FullPressures => {
                     let (is_full, p_b, ps_opt) =
                         extract_pressure_1d_and_ps(py, &kind, p_half, p_full, ps, total_cols)?;
-                    StreamingMassStreamfunctionState::new_pressure_1d(
+                    StreamingMassStreamfunctionState::new_pressure_1d_f64(
                         n_outer,
                         nlev,
                         hmap,
@@ -1185,7 +1185,7 @@ pub struct PyStreamingVerticalVelocityAccumulator {
 
 impl PyStreamingVerticalVelocityAccumulator {
     #[allow(clippy::too_many_arguments)]
-    fn update_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+    fn update_typed<'py, T: VerticalDispatch>(
         &mut self,
         py: Python<'py>,
         div_chunk: &Bound<'py, PyAny>,
@@ -1232,7 +1232,8 @@ impl PyStreamingVerticalVelocityAccumulator {
         let t_s = t_buf.as_ref().map(Buf2Or3D::as_slice);
         let q_s = q_buf.as_ref().map(Buf2Or3D::as_slice);
         let out = detach_scoped(py, || match fused_s {
-            Some(f) => self.inner.update_chunk_fused::<T>(
+            Some(f) => T::vvel_update_chunk_fused(
+                &mut self.inner,
                 div_s,
                 f,
                 t_s,
@@ -1241,10 +1242,16 @@ impl PyStreamingVerticalVelocityAccumulator {
                 k_start,
                 k_stop,
             ),
-            None => {
-                self.inner
-                    .update_chunk::<T>(div_s, ug_s, t_s, q_s, chunk_levels, k_start, k_stop)
-            }
+            None => T::vvel_update_chunk(
+                &mut self.inner,
+                div_s,
+                ug_s,
+                t_s,
+                q_s,
+                chunk_levels,
+                k_start,
+                k_stop,
+            ),
         })
         .map_err(error_to_py)?;
         vec_to_vertical_pyarray(py, out, self.is_3d, n_outer, out_nlev, n_inner)
@@ -1348,7 +1355,7 @@ impl_streaming_pymethods!(
                 CoordKind::HalfPressures | CoordKind::FullPressures => {
                     let (is_full, p_b, ps_opt) =
                         extract_pressure_1d_and_ps(py, &kind, p_half, p_full, ps, ncol)?;
-                    StreamingVerticalVelocityState::new_pressure_1d(
+                    StreamingVerticalVelocityState::new_pressure_1d_f64(
                         n_outer,
                         nlev,
                         n_inner,

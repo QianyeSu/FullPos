@@ -7,7 +7,6 @@ use std::collections::HashSet;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::convection::NO_LEVEL_U32;
 use fullpos_physics::eddy_diffusivity::{
-    diagnose_eddy_diffusivity_batch_with_constants, diagnose_low_level_edr_batch,
     EddyDiffusivityConstants as RustEddyDiffusivityConstants,
     LowLevelEdrConfig as RustLowLevelEdrConfig,
 };
@@ -19,8 +18,9 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d, borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64,
-    extract_opt_u64, into_pyarray_dyn, unknown_key_err, value_err, BufND, FfiFloat,
+    extract_opt_u64, into_pyarray_dyn, unknown_key_err, value_err, BufND,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::physics_convection::{borrow_req_elem, set_arrays};
@@ -742,7 +742,7 @@ fn extract_eddy_constants(
 // FFI wrappers for `FPEDRD_LL` and `VDFEXCU`
 // ---------------------------------------------------------------------------
 
-fn borrow_opt_2d_edr<'py, T: FfiFloat>(
+fn borrow_opt_2d_edr<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     name: &str,
     obj: Option<&Bound<'py, PyAny>>,
@@ -779,7 +779,7 @@ fn borrow_opt_2d_edr<'py, T: FfiFloat>(
 }
 
 #[inline(never)]
-fn run_low_level_edr_typed<'py, T: FfiFloat>(
+fn run_low_level_edr_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     height_levels: &Bound<'py, PyAny>,
     wind_speed: Option<&Bound<'py, PyAny>>,
@@ -803,7 +803,7 @@ fn run_low_level_edr_typed<'py, T: FfiFloat>(
     let e_s = e_buf.as_ref().map(BufND::as_slice);
     let t_s = t_buf.as_ref().map(BufND::as_slice);
     let out = detach_scoped(py, || {
-        diagnose_low_level_edr_batch(h_s, w_s, e_s, t_s, ncol, height_level_mode, cfg.as_ref())
+        T::diagnose_low_level_edr_batch(h_s, w_s, e_s, t_s, ncol, height_level_mode, cfg.as_ref())
     })
     .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &[nlev, ncol])
@@ -859,7 +859,7 @@ fn physics_diagnose_low_level_edr<'py>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_eddy_diffusivity_typed<'py, T: FfiFloat>(
+fn run_eddy_diffusivity_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -974,7 +974,7 @@ fn run_eddy_diffusivity_typed<'py, T: FfiFloat>(
         .map_or_else(|| pbl_def.as_deref().unwrap_or(&[]), BufND::as_slice);
 
     let res = detach_scoped(py, || {
-        diagnose_eddy_diffusivity_batch_with_constants(
+        T::diagnose_eddy_diffusivity_batch_with_constants(
             fs[0],
             fs[1],
             fs[2],

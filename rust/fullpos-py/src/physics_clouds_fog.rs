@@ -6,10 +6,6 @@ use std::collections::HashSet;
 use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::clouds_fog::{
-    diagnose_cloud_base_and_levels_batch_with_constants, diagnose_cloud_cover_batch_with_constants,
-    diagnose_icing_batch_with_constants, diagnose_precip_type_batch_with_constants,
-    diagnose_sea_fog_batch_with_constants, diagnose_visibility_batch_with_constants,
-    diagnose_visibility_with_concrete_aerosol_model_batch_with_constants,
     CloudFogConstants as RustCloudFogConstants, CloudOverlapScheme, DecorrLatMode,
     IcingConstants as RustIcingConstants, SeaFogBatch,
     StreamingCloudBaseAccumulator as RsStreamingCloudBaseAccumulator,
@@ -26,8 +22,9 @@ use pyo3::types::{PyDict, PyTuple};
 use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_nd_c, dispatch_f32_f64, extract_mapping_items, extract_opt_f64, extract_opt_u64,
-    into_pyarray1, into_pyarray_dyn, type_name_str, unknown_key_err, value_err, BufND, FfiFloat,
+    into_pyarray1, into_pyarray_dyn, type_name_str, unknown_key_err, value_err, BufND,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::physics_aerosol::{extract_aerosol_model, PyAerosolModel};
@@ -468,7 +465,7 @@ fn parse_visibility_algorithm(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Visibi
         ],
     )
 }
-fn borrow_chunk_slice<'py, T: FfiFloat>(
+fn borrow_chunk_slice<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
@@ -485,7 +482,7 @@ fn borrow_chunk_slice<'py, T: FfiFloat>(
     Ok(buf)
 }
 
-fn borrow_chunk_list<'py, T: FfiFloat>(
+fn borrow_chunk_list<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
     cl: usize,
@@ -544,7 +541,7 @@ fn sea_fog_batch_to_py<'py, T: Element>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn init_cloud_cover_acc<T: FfiFloat>(
+fn init_cloud_cover_acc<T: PhysicsDispatch>(
     py: Python<'_>,
     nlev: usize,
     ncol: usize,
@@ -557,7 +554,7 @@ fn init_cloud_cover_acc<T: FfiFloat>(
 ) -> PyResult<RsStreamingCloudCoverAccumulator<T>> {
     let ps_b = borrow_req_one::<T>(py, "p_sfc", p_sfc, &[ncol])?;
     let lat_b = borrow_opt_typed::<T>(py, &[("lat_rad", lat_rad)], &[ncol])?;
-    RsStreamingCloudCoverAccumulator::<T>::new(
+    T::streaming_cloud_cover_new(
         nlev,
         ncol,
         ps_b.as_slice(),
@@ -571,7 +568,7 @@ fn init_cloud_cover_acc<T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn feed_cloud_cover_acc<T: FfiFloat>(
+fn feed_cloud_cover_acc<T: PhysicsDispatch>(
     py: Python<'_>,
     acc: &mut RsStreamingCloudCoverAccumulator<T>,
     ncol: usize,
@@ -597,7 +594,10 @@ fn feed_cloud_cover_acc<T: FfiFloat>(
     let cc_s = cc_b.as_slice();
     let pm_s = pm_b.as_ref().map(BufND::as_slice);
     let t_s = t_b.as_ref().map(BufND::as_slice);
-    detach_scoped(py, || acc.feed_chunk(ph_s, cc_s, pm_s, t_s, ks, ke)).map_err(error_to_py)
+    detach_scoped(py, || {
+        T::streaming_cloud_cover_feed_chunk(acc, ph_s, cc_s, pm_s, t_s, ks, ke)
+    })
+    .map_err(error_to_py)
 }
 
 /// Top-down streaming accumulator for CY49R1 `CLDPP` total/high/mid/low cloud cover.
@@ -707,7 +707,7 @@ impl_dual_stream_acc_common!(
     }
 );
 
-fn init_cloud_base_acc<T: FfiFloat>(
+fn init_cloud_base_acc<T: PhysicsDispatch>(
     py: Python<'_>,
     nlev: usize,
     ncol: usize,
@@ -715,17 +715,16 @@ fn init_cloud_base_acc<T: FfiFloat>(
     tc: Option<&ThermodynamicConstants>,
     cf: Option<&RustCloudFogConstants>,
 ) -> PyResult<RsStreamingCloudBaseAccumulator<T>> {
-    let mut acc =
-        RsStreamingCloudBaseAccumulator::<T>::new(nlev, ncol, tc, cf).map_err(error_to_py)?;
+    let mut acc = T::streaming_cloud_base_new(nlev, ncol, tc, cf).map_err(error_to_py)?;
     if let Some(cb) = cbase_conv_m.filter(|v| !v.is_none()) {
         let b = borrow_req_one::<T>(py, "cbase_conv_m", cb, &[ncol])?;
-        acc.set_convective_base(b.as_slice()).map_err(error_to_py)?;
+        T::streaming_cloud_base_set_convective_base(&mut acc, b.as_slice()).map_err(error_to_py)?;
     }
     Ok(acc)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn feed_cloud_base_acc<T: FfiFloat>(
+fn feed_cloud_base_acc<T: PhysicsDispatch>(
     py: Python<'_>,
     acc: &mut RsStreamingCloudBaseAccumulator<T>,
     ncol: usize,
@@ -756,7 +755,7 @@ fn feed_cloud_base_acc<T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     detach_scoped(py, || {
-        acc.feed_chunk(s[0], s[1], s[2], s[3], s[4], s[5], s[6], ks, ke)
+        T::streaming_cloud_base_feed_chunk(acc, s[0], s[1], s[2], s[3], s[4], s[5], s[6], ks, ke)
     })
     .map_err(error_to_py)
 }
@@ -842,10 +841,18 @@ impl_dual_stream_acc_common!(
             py: Python<'_>,
             cbase_conv_m: &Bound<'_, PyAny>,
         ) -> PyResult<()> {
-            match_dual!(&mut self.inner, |acc| {
-                let b = borrow_req_one(py, "cbase_conv_m", cbase_conv_m, &[self.ncol])?;
-                acc.set_convective_base(b.as_slice()).map_err(error_to_py)
-            })
+            match &mut self.inner {
+                DualStreamAcc::F32(acc) => {
+                    let b = borrow_req_one::<f32>(py, "cbase_conv_m", cbase_conv_m, &[self.ncol])?;
+                    acc.set_convective_base_f32(b.as_slice())
+                        .map_err(error_to_py)
+                }
+                DualStreamAcc::F64(acc) => {
+                    let b = borrow_req_one::<f64>(py, "cbase_conv_m", cbase_conv_m, &[self.ncol])?;
+                    acc.set_convective_base_f64(b.as_slice())
+                        .map_err(error_to_py)
+                }
+            }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -872,7 +879,7 @@ impl_dual_stream_acc_common!(
 );
 
 #[allow(clippy::too_many_arguments)]
-fn init_sea_fog_acc<T: FfiFloat>(
+fn init_sea_fog_acc<T: PhysicsDispatch>(
     py: Python<'_>,
     nlev: usize,
     ncol: usize,
@@ -884,21 +891,19 @@ fn init_sea_fog_acc<T: FfiFloat>(
     mc: Option<&RustMoistThermoConstants>,
     cf: Option<&RustCloudFogConstants>,
 ) -> PyResult<RsStreamingSeaFogAccumulator<T>> {
-    let mut acc =
-        RsStreamingSeaFogAccumulator::<T>::new(nlev, ncol, alg, tc, mc, cf).map_err(error_to_py)?;
+    let mut acc = T::streaming_sea_fog_new(nlev, ncol, alg, tc, mc, cf).map_err(error_to_py)?;
     let b = borrow_opt_typed::<T>(
         py,
         &[("sst", sst), ("aer_ext_sfc", aer_ext_sfc), ("eis", eis)],
         &[ncol],
     )?;
     let s = opt_slices_of(&b);
-    acc.set_surface_context(s[0], s[1], s[2])
-        .map_err(error_to_py)?;
+    T::streaming_sea_fog_set_surface_context(&mut acc, s[0], s[1], s[2]).map_err(error_to_py)?;
     Ok(acc)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn feed_sea_fog_acc<T: FfiFloat>(
+fn feed_sea_fog_acc<T: PhysicsDispatch>(
     py: Python<'_>,
     acc: &mut RsStreamingSeaFogAccumulator<T>,
     ncol: usize,
@@ -939,8 +944,8 @@ fn feed_sea_fog_acc<T: FfiFloat>(
     let s = slices_of(&bufs);
     let dp_s = dp_b.as_ref().map(BufND::as_slice);
     detach_scoped(py, || {
-        acc.feed_chunk(
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], dp_s, ks, ke,
+        T::streaming_sea_fog_feed_chunk(
+            acc, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], dp_s, ks, ke,
         )
     })
     .map_err(error_to_py)
@@ -1030,16 +1035,28 @@ impl_dual_stream_acc_common!(
             aer_ext_sfc: Option<&Bound<'_, PyAny>>,
             eis: Option<&Bound<'_, PyAny>>,
         ) -> PyResult<()> {
-            match_dual!(&mut self.inner, |acc| {
-                let b = borrow_opt_typed(
-                    py,
-                    &[("sst", sst), ("aer_ext_sfc", aer_ext_sfc), ("eis", eis)],
-                    &[self.ncol],
-                )?;
-                let s = opt_slices_of(&b);
-                acc.set_surface_context(s[0], s[1], s[2])
-                    .map_err(error_to_py)
-            })
+            match &mut self.inner {
+                DualStreamAcc::F32(acc) => {
+                    let b = borrow_opt_typed::<f32>(
+                        py,
+                        &[("sst", sst), ("aer_ext_sfc", aer_ext_sfc), ("eis", eis)],
+                        &[self.ncol],
+                    )?;
+                    let s = opt_slices_of(&b);
+                    acc.set_surface_context_f32(s[0], s[1], s[2])
+                        .map_err(error_to_py)
+                }
+                DualStreamAcc::F64(acc) => {
+                    let b = borrow_opt_typed::<f64>(
+                        py,
+                        &[("sst", sst), ("aer_ext_sfc", aer_ext_sfc), ("eis", eis)],
+                        &[self.ncol],
+                    )?;
+                    let s = opt_slices_of(&b);
+                    acc.set_surface_context_f64(s[0], s[1], s[2])
+                        .map_err(error_to_py)
+                }
+            }
         }
 
         #[pyo3(signature = (t, q, p, geom, ql, qi, qr, qs, cc, k_start, k_stop, *, dp=None))]
@@ -1074,7 +1091,7 @@ impl_dual_stream_acc_common!(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn run_cloud_cover_typed<'py, T: FfiFloat>(
+fn run_cloud_cover_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p_half: &Bound<'py, PyAny>,
     cc: &Bound<'py, PyAny>,
@@ -1104,7 +1121,7 @@ fn run_cloud_cover_typed<'py, T: FfiFloat>(
         opt1[0].as_ref().map(BufND::as_slice),
     );
     let res = detach_scoped(py, || {
-        diagnose_cloud_cover_batch_with_constants(
+        T::diagnose_cloud_cover_batch_with_constants(
             ph_s,
             cc_s,
             nlev,
@@ -1132,7 +1149,7 @@ fn run_cloud_cover_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_cloud_base_typed<'py, T: FfiFloat>(
+fn run_cloud_base_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     t: &Bound<'py, PyAny>,
@@ -1161,7 +1178,7 @@ fn run_cloud_base_typed<'py, T: FfiFloat>(
     let s = slices_of(&bufs);
     let cb_s = opt[0].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_cloud_base_and_levels_batch_with_constants(
+        T::diagnose_cloud_base_and_levels_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1192,7 +1209,7 @@ fn run_cloud_base_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_precip_type_typed<'py, T: FfiFloat>(
+fn run_precip_type_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     fplcl: &Bound<'py, PyAny>,
     fplcn: &Bound<'py, PyAny>,
@@ -1216,7 +1233,7 @@ fn run_precip_type_typed<'py, T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     let res = detach_scoped(py, || {
-        diagnose_precip_type_batch_with_constants(
+        T::diagnose_precip_type_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1241,7 +1258,7 @@ fn run_precip_type_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_visibility_typed<'py, T: FfiFloat>(
+fn run_visibility_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     t: &Bound<'py, PyAny>,
@@ -1269,7 +1286,7 @@ fn run_visibility_typed<'py, T: FfiFloat>(
     let s = slices_of(&bufs);
     let aer_s = opt[0].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_visibility_batch_with_constants(
+        T::diagnose_visibility_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1287,7 +1304,7 @@ fn run_visibility_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_visibility_model_typed<'py, T: FfiFloat>(
+fn run_visibility_model_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     t: &Bound<'py, PyAny>,
@@ -1320,12 +1337,12 @@ fn run_visibility_model_typed<'py, T: FfiFloat>(
     let cf_ref = cf.as_ref();
     let res = detach_scoped(py, || match model {
         PyAerosolModel::Zero(mdl) => {
-            diagnose_visibility_with_concrete_aerosol_model_batch_with_constants(
+            T::diagnose_visibility_with_zero_aerosol_model_batch_with_constants(
                 s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], algorithm, mdl, tc_ref, cf_ref,
             )
         }
         PyAerosolModel::Cams(mdl) => {
-            diagnose_visibility_with_concrete_aerosol_model_batch_with_constants(
+            T::diagnose_visibility_with_cams_aerosol_model_batch_with_constants(
                 s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], algorithm, mdl, tc_ref, cf_ref,
             )
         }
@@ -1335,7 +1352,7 @@ fn run_visibility_model_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_sea_fog_typed<'py, T: FfiFloat>(
+fn run_sea_fog_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     q: &Bound<'py, PyAny>,
@@ -1392,7 +1409,7 @@ fn run_sea_fog_typed<'py, T: FfiFloat>(
     let ph_dp_s = ph_dp_b.as_ref().map(BufND::as_slice);
     let s2 = opt_slices_of(&opt2);
     let res = detach_scoped(py, || {
-        diagnose_sea_fog_batch_with_constants(
+        T::diagnose_sea_fog_batch_with_constants(
             s[0],
             s[1],
             s[2],
@@ -1635,7 +1652,7 @@ fn physics_diagnose_sea_fog<'py>(
 }
 
 #[inline(never)]
-fn run_icing_typed<'py, T: FfiFloat>(
+fn run_icing_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     temperature: &Bound<'py, PyAny>,
     relative_humidity: &Bound<'py, PyAny>,
@@ -1651,7 +1668,7 @@ fn run_icing_typed<'py, T: FfiFloat>(
     )?;
     let s = slices_of(&bufs);
     let out = detach_scoped(py, || {
-        diagnose_icing_batch_with_constants(s[0], s[1], rh_in_percent, ic.as_ref())
+        T::diagnose_icing_batch_with_constants(s[0], s[1], rh_in_percent, ic.as_ref())
     })
     .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)

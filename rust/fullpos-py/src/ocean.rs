@@ -9,9 +9,6 @@
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
 use fullpos_vertical::ocean::{
-    ocean_conservative_remap_depth_strided, ocean_potential_density_typed,
-    ocean_sigma_to_depth_strided, ocean_vertical_interp_depth_strided,
-    ocean_vertical_interp_isopycnal_strided, ocean_vertical_interp_sigma_strided,
     IsopycnalInversionMode, OceanDepthMethod, OceanEos, OceanExtrapolateMode, StridedLayout,
     SurfaceLayout,
 };
@@ -21,8 +18,9 @@ use pyo3::prelude::*;
 
 use crate::ffi::{
     borrow_1d, borrow_nd_c, borrow_opt_nd_c, dispatch_f32_f64, into_pyarray_dyn, is_f32_ndarray,
-    normalize_axis, BufND, FfiFloat,
+    normalize_axis, BufND,
 };
+use crate::vertical_dispatch::VerticalDispatch;
 use crate::{detach_scoped, error_to_py};
 
 fn is_1d_ndarray(obj: &Bound<'_, PyAny>) -> bool {
@@ -215,7 +213,7 @@ fn ocean_potential_density<'py>(
         && is_f32_ndarray(py, salinity)
         && pressure.is_none_or(|o| is_f32_ndarray(py, o));
 
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         temperature: &Bound<'py, PyAny>,
         salinity: &Bound<'py, PyAny>,
@@ -249,7 +247,7 @@ fn ocean_potential_density<'py>(
         let p_sl = p_buf.as_ref().map(|b| b.as_slice());
 
         let out = detach_scoped(py, || {
-            ocean_potential_density_typed(t_sl, s_sl, p_sl, p_ref, eos, anomaly)
+            T::ocean_potential_density_typed(t_sl, s_sl, p_sl, p_ref, eos, anomaly)
         })
         .map_err(error_to_py)?;
         into_pyarray_dyn(py, out, &out_shape)
@@ -294,7 +292,7 @@ fn ocean_vertical_interp_depth<'py>(
         && bottom_depth.is_none_or(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         values: &Bound<'py, PyAny>,
         src_z: &Bound<'py, PyAny>,
@@ -323,7 +321,7 @@ fn ocean_vertical_interp_depth<'py>(
         let v_sl = v_buf.as_slice();
 
         let out = detach_scoped(py, || {
-            ocean_vertical_interp_depth_strided(
+            T::ocean_vertical_interp_depth_strided(
                 v_sl,
                 n_outer,
                 nlev,
@@ -375,7 +373,7 @@ fn ocean_conservative_remap_depth<'py>(
         && (is_1d_ndarray(dst_edges) || is_f32_ndarray(py, dst_edges))
         && bottom_depth.is_none_or(|o| is_f32_ndarray(py, o));
 
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         values: &Bound<'py, PyAny>,
         src_edges: &Bound<'py, PyAny>,
@@ -409,7 +407,7 @@ fn ocean_conservative_remap_depth<'py>(
         let v_sl = v_buf.as_slice();
 
         let out = detach_scoped(py, || {
-            ocean_conservative_remap_depth_strided(
+            T::ocean_conservative_remap_depth_strided(
                 v_sl,
                 n_outer,
                 nlev,
@@ -472,7 +470,7 @@ fn ocean_vertical_interp_sigma<'py>(
         && ssh.is_none_or(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         values: &Bound<'py, PyAny>,
         src_z: &Bound<'py, PyAny>,
@@ -526,7 +524,7 @@ fn ocean_vertical_interp_sigma<'py>(
         let v_sl = v_buf.as_slice();
 
         let out = detach_scoped(py, || {
-            ocean_vertical_interp_sigma_strided(
+            T::ocean_vertical_interp_sigma_strided(
                 v_sl,
                 n_outer,
                 nlev,
@@ -592,7 +590,7 @@ fn ocean_vertical_interp_isopycnal<'py>(
         && (is_1d_ndarray(target_sigma) || is_f32_ndarray(py, target_sigma));
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         values: &Bound<'py, PyAny>,
         density: &Bound<'py, PyAny>,
@@ -627,7 +625,7 @@ fn ocean_vertical_interp_isopycnal<'py>(
         out_shape[ax] = nout;
 
         let out = detach_scoped(py, || {
-            ocean_vertical_interp_isopycnal_strided(
+            T::ocean_vertical_interp_isopycnal_strided(
                 v_layout,
                 d_layout,
                 n_outer,
@@ -678,7 +676,7 @@ fn ocean_sigma_to_depth<'py>(
     let use_f32 = is_f32_ndarray(py, bathymetry) && ssh.is_none_or(|o| is_f32_ndarray(py, o));
 
     #[allow(clippy::too_many_arguments)]
-    fn run_typed<'py, T: FfiFloat>(
+    fn run_typed<'py, T: VerticalDispatch>(
         py: Python<'py>,
         s_levels: &Bound<'py, PyAny>,
         bathymetry: &Bound<'py, PyAny>,
@@ -732,7 +730,7 @@ fn ocean_sigma_to_depth<'py>(
         out_shape.extend_from_slice(trailing);
 
         let out = detach_scoped(py, || {
-            ocean_sigma_to_depth_strided(
+            T::ocean_sigma_to_depth_strided(
                 s_sl,
                 bathy_layout,
                 ssh_layout,

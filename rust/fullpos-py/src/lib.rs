@@ -17,6 +17,7 @@ mod ffi;
 mod frame;
 mod gridbox_stats;
 mod horizontal;
+mod horizontal_dispatch;
 mod hybrid_dynamics;
 mod lam_ezone;
 mod layout_transpose;
@@ -26,15 +27,19 @@ mod ocean;
 mod ocean_cgrid;
 #[cfg(feature = "physics")]
 mod physics;
+#[cfg(feature = "physics")]
+mod physics_dispatch;
 mod planner;
 mod remap_927;
 mod runtime_config;
 mod schmidt;
 mod sl3d;
 mod spectral;
+mod spectral_dispatch;
 mod streaming;
 mod vector;
 mod vertical;
+mod vertical_dispatch;
 mod vertical_io;
 mod vertical_remap;
 mod vfe;

@@ -9,11 +9,7 @@
 //! - GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled kernels.
 //! - Zero-copy output transfer (`Array2`/`Array3::from_shape_vec(...).into_pyarray(py)`).
 
-use fullpos_vertical::{
-    apache_remap_927_strided, apache_remap_927_strided_with_constants, fpps_terrain_ps_strided,
-    fpps_terrain_ps_strided_with_constants, ApacheConfig, ApacheTarget, ThermodynamicConstants,
-    ZeroAllocFloat,
-};
+use fullpos_vertical::{ApacheConfig, ApacheTarget, ThermodynamicConstants};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
@@ -21,12 +17,13 @@ use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_1d as extract_1d, borrow_1d_or_2d as extract_1d_or_2d,
     borrow_2d_or_3d as extract_2d_or_3d, dispatch_f32_f64, extract_opt_1d_f64, into_c_pyarray2,
-    into_pyarray1, into_pyarray_2d_or_3d as vec_to_py_values, Buf1Or2D, Buf2Or3D, FfiFloat,
+    into_pyarray1, into_pyarray_2d_or_3d as vec_to_py_values, Buf1Or2D, Buf2Or3D,
 };
+use crate::vertical_dispatch::VerticalDispatch;
 use crate::vertical_io::is_f32_values;
 use crate::{detach_scoped, error_to_py};
 
-fn extract_2d_or_3d_checked<'py, T: FfiFloat>(
+fn extract_2d_or_3d_checked<'py, T: VerticalDispatch>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     name: &str,
@@ -37,7 +34,7 @@ fn extract_2d_or_3d_checked<'py, T: FfiFloat>(
     Ok(buf)
 }
 
-fn extract_opt_2d_or_3d_checked<'py, T: FfiFloat>(
+fn extract_opt_2d_or_3d_checked<'py, T: VerticalDispatch>(
     py: Python<'py>,
     obj: Option<&Bound<'py, PyAny>>,
     name: &str,
@@ -105,7 +102,7 @@ type Apache927PyReturn<'py> = (
 );
 
 #[allow(clippy::too_many_arguments)]
-fn run_apache_927_typed<'py, T: FfiFloat + ZeroAllocFloat>(
+fn run_apache_927_typed<'py, T: VerticalDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     u: Option<&Bound<'py, PyAny>>,
@@ -160,11 +157,11 @@ fn run_apache_927_typed<'py, T: FfiFloat + ZeroAllocFloat>(
     let tr_slices: Vec<&[T]> = tr_bufs.iter().map(Buf2Or3D::as_slice).collect();
 
     let res = detach_scoped(py, || match tc_opt.as_ref() {
-        Some(tc) => apache_remap_927_strided_with_constants(
+        Some(tc) => T::apache_remap_927_strided_with_constants(
             n_outer, nlev, n_inner, nout, t_s, u_s, v_s, q_s, &tr_slices, ak_s, bk_s, ps_s, target,
             tps_s, oro1_s, oro2_s, pts1_s, pts2_s, config, tc,
         ),
-        None => apache_remap_927_strided(
+        None => T::apache_remap_927_strided(
             n_outer, nlev, n_inner, nout, t_s, u_s, v_s, q_s, &tr_slices, ak_s, bk_s, ps_s, target,
             tps_s, oro1_s, oro2_s, pts1_s, pts2_s, config,
         ),
@@ -185,7 +182,7 @@ fn run_apache_927_typed<'py, T: FfiFloat + ZeroAllocFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_fpps_typed<'py, T: FfiFloat>(
+fn run_fpps_typed<'py, T: VerticalDispatch>(
     py: Python<'py>,
     t: &Bound<'py, PyAny>,
     q: Option<&Bound<'py, PyAny>>,
@@ -205,10 +202,10 @@ fn run_fpps_typed<'py, T: FfiFloat>(
     let t_s = t_b.as_slice();
     let q_s = q_b.as_ref().map(Buf2Or3D::as_slice);
     detach_scoped(py, || match tc_opt {
-        Some(tc) => fpps_terrain_ps_strided_with_constants(
+        Some(tc) => T::fpps_terrain_ps_strided_with_constants(
             t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s, tc,
         ),
-        None => fpps_terrain_ps_strided(
+        None => T::fpps_terrain_ps_strided(
             t_s, q_s, n_outer, nlev, n_inner, ak_s, bk_s, ps_s, oro1_s, oro2_s,
         ),
     })

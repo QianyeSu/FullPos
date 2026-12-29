@@ -3,20 +3,13 @@
 //! and McICA stochastic cloud subcolumn generation.
 
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::FullposFloat;
-use fullpos_physics::cloud_optics::{
-    diagnose_ac_cloud_model2_batch_with_constants, diagnose_ac_cloud_model_batch_with_constants,
-    Acraneb2CloudOpticsConstants, AcranebCloudOpticsConstants,
-};
+use fullpos_physics::cloud_optics::{Acraneb2CloudOpticsConstants, AcranebCloudOpticsConstants};
 use fullpos_physics::mcica::{
-    diagnose_mcica_clouds_batch_with_constants, diagnose_mcica_generator_batch_with_constants,
     tabulate_mcica_xcw_with_constants, McicaConstants, McicaXcwTable, DEFAULT_MCICA_NMCI1,
     DEFAULT_MCICA_NMCI2,
 };
 use fullpos_physics::meteofrance_diag::{
-    diagnose_dprecips_xfu_batch_with_constants,
-    diagnose_hydrometeor_visibility_batch_with_constants, MeteoFrancePrecipConstants,
-    MeteoFranceVisibilityConstants, PrecipXfuStat,
+    MeteoFrancePrecipConstants, MeteoFranceVisibilityConstants, PrecipXfuStat,
 };
 use numpy::Element;
 use pyo3::prelude::*;
@@ -26,8 +19,9 @@ use crate::constants::extract_constants;
 use crate::ffi::{
     borrow_float_2d_c, borrow_nd_c, borrow_optional_bool_mask_1d, dispatch_f32_f64,
     into_c_pyarray2, into_pyarray1, into_pyarray_dyn, is_f32_ndarray, parse_nonneg_usize,
-    value_err, FfiFloat,
+    value_err,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::physics_cloud_optics_constants::{
@@ -98,7 +92,7 @@ fn extract_opt_xcw(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_mcica_typed<'py, T: FfiFloat + FullposFloat>(
+fn run_mcica_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items_2d: &[(&str, &Bound<'py, PyAny>)],
     pglat: &Bound<'py, PyAny>,
@@ -119,12 +113,12 @@ fn run_mcica_typed<'py, T: FfiFloat + FullposFloat>(
     let lon = lon_b.as_slice();
     let res = detach_scoped(py, || {
         if is_clouds_mode {
-            diagnose_mcica_clouds_batch_with_constants::<T>(
+            T::diagnose_mcica_clouds_batch_with_constants(
                 s2d[0], s2d[1], s2d[2], s2d[3], s2d[4], s2d[5], lat, lon, s2d[6], s2d[7], s2d[8],
                 nlev, ncol, n_sub, ldpph, ldmaxran, xcw_tbl, mc, tc,
             )
         } else {
-            diagnose_mcica_generator_batch_with_constants::<T>(
+            T::diagnose_mcica_generator_batch_with_constants(
                 s2d[0], s2d[1], s2d[2], s2d[3], s2d[4], lat, lon, s2d[5], s2d[6], s2d[7], nlev,
                 ncol, n_sub, ldpph, ldmaxran, xcw_tbl, mc,
             )
@@ -189,7 +183,7 @@ fn run_mcica_py<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_hydrometeor_vis_typed<'py, T: FfiFloat + FullposFloat>(
+fn run_hydrometeor_vis_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     rho: &Bound<'py, PyAny>,
     qr: &Bound<'py, PyAny>,
@@ -207,7 +201,7 @@ fn run_hydrometeor_vis_typed<'py, T: FfiFloat + FullposFloat>(
     let s = slices_of(&bufs);
     let bc = opt_slices_of(&opt_bc);
     let out = detach_scoped(py, || {
-        diagnose_hydrometeor_visibility_batch_with_constants::<T>(
+        T::diagnose_hydrometeor_visibility_batch_with_constants(
             s[0], s[1], s[2], s[3], s[4], bc[0], vc,
         )
     })
@@ -244,7 +238,7 @@ fn physics_diagnose_hydrometeor_visibility<'py>(
     )
 }
 
-fn run_dprecips_xfu_typed<'py, T: FfiFloat + FullposFloat>(
+fn run_dprecips_xfu_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     dprecips: &Bound<'py, PyAny>,
     eff_stat: PrecipXfuStat,
@@ -254,7 +248,7 @@ fn run_dprecips_xfu_typed<'py, T: FfiFloat + FullposFloat>(
     let (ndtprec, ncol, bufs) = borrow_2d_cols::<T>(py, &[("dprecips", dprecips)])?;
     let d_slice = bufs[0].as_slice();
     let out = detach_scoped(py, || {
-        diagnose_dprecips_xfu_batch_with_constants::<T>(d_slice, ndtprec, ncol, eff_stat, reset, pc)
+        T::diagnose_dprecips_xfu_batch_with_constants(d_slice, ndtprec, ncol, eff_stat, reset, pc)
     })
     .map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &[ncol])
@@ -288,7 +282,7 @@ fn physics_diagnose_dprecips_xfu<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_ac_cloud_model_typed<'py, T: FfiFloat + FullposFloat>(
+fn run_ac_cloud_model_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pdelp: &Bound<'py, PyAny>,
     pneb: &Bound<'py, PyAny>,
@@ -315,7 +309,7 @@ fn run_ac_cloud_model_typed<'py, T: FfiFloat + FullposFloat>(
     )?;
     let s = slices_of(&bufs);
     let res = detach_scoped(py, || {
-        diagnose_ac_cloud_model_batch_with_constants::<T>(
+        T::diagnose_ac_cloud_model_batch_with_constants(
             s[0], s[1], s[2], s[3], s[4], s[5], s[6], pepsneb, nlev, ncol, tc, oc,
         )
     })
@@ -391,7 +385,7 @@ fn physics_diagnose_ac_cloud_model<'py>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_ac_cloud_model2_typed<'py, T: FfiFloat + FullposFloat>(
+fn run_ac_cloud_model2_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pdelp: &Bound<'py, PyAny>,
     pneb: &Bound<'py, PyAny>,
@@ -430,7 +424,7 @@ fn run_ac_cloud_model2_typed<'py, T: FfiFloat + FullposFloat>(
     let deosa_slice = pdeosa_buf.as_slice();
     let mask_slice = mask_buf.as_ref().map(|m| m.as_slice());
     let res = detach_scoped(py, || {
-        diagnose_ac_cloud_model2_batch_with_constants::<T>(
+        T::diagnose_ac_cloud_model2_batch_with_constants(
             s[0],
             s[1],
             s[2],

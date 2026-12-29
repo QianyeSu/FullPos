@@ -826,6 +826,206 @@ pub unsafe fn stitch_bytes_into(
     }
 }
 
+macro_rules! define_concrete_mask_to_nan {
+    ($fn_name:ident, $T:ty, $doc:literal) => {
+        #[doc = $doc]
+        #[inline(never)]
+        pub fn $fn_name(
+            values: &[$T],
+            nfields: usize,
+            n_src: usize,
+            mask: Option<&[bool]>,
+        ) -> Option<Vec<$T>> {
+            apply_optional_mask_to_nan::<$T>(values, nfields, n_src, mask)
+        }
+    };
+}
+
+define_concrete_mask_to_nan!(
+    apply_optional_mask_to_nan_f32,
+    f32,
+    "Non-generic `f32` entry point for [`apply_optional_mask_to_nan`]."
+);
+define_concrete_mask_to_nan!(
+    apply_optional_mask_to_nan_f64,
+    f64,
+    "Non-generic `f64` entry point for [`apply_optional_mask_to_nan`]."
+);
+
+macro_rules! define_concrete_pack_same {
+    ($pack_c:ident, $pack_s:ident, $unpack_c:ident, $unpack_s:ident, $T:ty, $doc_pc:literal, $doc_ps:literal, $doc_uc:literal, $doc_us:literal) => {
+        #[doc = $doc_pc]
+        #[inline(never)]
+        pub fn $pack_c(
+            src: &[$T],
+            n_outer: usize,
+            nlev: usize,
+            n_inner: usize,
+            layout: ColumnLayout,
+        ) -> Vec<$T> {
+            pack_c_contiguous::<$T, $T>(src, n_outer, nlev, n_inner, layout, |x| x)
+        }
+
+        #[doc = $doc_ps]
+        ///
+        /// # Safety
+        /// `src_p` must be valid for all offsets reachable by `shape` and `strides`.
+        #[inline(never)]
+        pub unsafe fn $pack_s(
+            src_p: SyncConstBytePtr,
+            shape: &[usize],
+            strides: &[isize],
+            v_axis: usize,
+            layout: ColumnLayout,
+        ) -> Vec<$T> {
+            // SAFETY: Caller guarantees `src_p` is valid for all offsets reachable by `shape` and `strides`.
+            unsafe { pack_strided::<$T, $T>(src_p, shape, strides, v_axis, layout, |x| x) }
+        }
+
+        #[doc = $doc_uc]
+        #[inline(never)]
+        pub fn $unpack_c(
+            src: &[$T],
+            n_outer: usize,
+            nlev: usize,
+            n_inner: usize,
+            layout: ColumnLayout,
+        ) -> Vec<$T> {
+            unpack_c_contiguous::<$T>(src, n_outer, nlev, n_inner, layout)
+        }
+
+        #[doc = $doc_us]
+        ///
+        /// # Safety
+        /// `src_p` must be valid for all offsets in `0..rows` and `0..cols` with strides `s0`, `s1`.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
+        pub unsafe fn $unpack_s(
+            src_p: SyncConstBytePtr,
+            rows: usize,
+            cols: usize,
+            s0: isize,
+            s1: isize,
+            n_outer: usize,
+            nlev: usize,
+            n_inner: usize,
+            layout: ColumnLayout,
+        ) -> Vec<$T> {
+            // SAFETY: Caller guarantees `src_p` is valid for all offsets in `0..rows` and `0..cols`.
+            unsafe {
+                unpack_strided_2d::<$T>(src_p, rows, cols, s0, s1, n_outer, nlev, n_inner, layout)
+            }
+        }
+    };
+}
+
+define_concrete_pack_same!(
+    pack_c_contiguous_u8,
+    pack_strided_u8,
+    unpack_c_contiguous_u8,
+    unpack_strided_2d_u8,
+    u8,
+    "Non-generic `u8` identity entry point for [`pack_c_contiguous`].",
+    "Non-generic `u8` identity entry point for [`pack_strided`].",
+    "Non-generic `u8` entry point for [`unpack_c_contiguous`].",
+    "Non-generic `u8` entry point for [`unpack_strided_2d`]."
+);
+define_concrete_pack_same!(
+    pack_c_contiguous_u32,
+    pack_strided_u32,
+    unpack_c_contiguous_u32,
+    unpack_strided_2d_u32,
+    u32,
+    "Non-generic `u32` identity entry point for [`pack_c_contiguous`].",
+    "Non-generic `u32` identity entry point for [`pack_strided`].",
+    "Non-generic `u32` entry point for [`unpack_c_contiguous`].",
+    "Non-generic `u32` entry point for [`unpack_strided_2d`]."
+);
+define_concrete_pack_same!(
+    pack_c_contiguous_u64,
+    pack_strided_u64,
+    unpack_c_contiguous_u64,
+    unpack_strided_2d_u64,
+    u64,
+    "Non-generic `u64` identity entry point for [`pack_c_contiguous`].",
+    "Non-generic `u64` identity entry point for [`pack_strided`].",
+    "Non-generic `u64` entry point for [`unpack_c_contiguous`].",
+    "Non-generic `u64` entry point for [`unpack_strided_2d`]."
+);
+define_concrete_pack_same!(
+    pack_c_contiguous_f32,
+    pack_strided_f32,
+    unpack_c_contiguous_f32,
+    unpack_strided_2d_f32,
+    f32,
+    "Non-generic `f32` identity entry point for [`pack_c_contiguous`].",
+    "Non-generic `f32` identity entry point for [`pack_strided`].",
+    "Non-generic `f32` entry point for [`unpack_c_contiguous`].",
+    "Non-generic `f32` entry point for [`unpack_strided_2d`]."
+);
+define_concrete_pack_same!(
+    pack_c_contiguous_f64,
+    pack_strided_f64,
+    unpack_c_contiguous_f64,
+    unpack_strided_2d_f64,
+    f64,
+    "Non-generic `f64` identity entry point for [`pack_c_contiguous`].",
+    "Non-generic `f64` identity entry point for [`pack_strided`].",
+    "Non-generic `f64` entry point for [`unpack_c_contiguous`].",
+    "Non-generic `f64` entry point for [`unpack_strided_2d`]."
+);
+
+macro_rules! define_concrete_pack_cast {
+    ($pack_c:ident, $pack_s:ident, $S:ty, $D:ty, $cast:expr, $doc_pc:literal, $doc_ps:literal) => {
+        #[doc = $doc_pc]
+        #[inline(never)]
+        pub fn $pack_c(
+            src: &[$S],
+            n_outer: usize,
+            nlev: usize,
+            n_inner: usize,
+            layout: ColumnLayout,
+        ) -> Vec<$D> {
+            pack_c_contiguous::<$S, $D>(src, n_outer, nlev, n_inner, layout, $cast)
+        }
+
+        #[doc = $doc_ps]
+        ///
+        /// # Safety
+        /// `src_p` must be valid for all offsets reachable by `shape` and `strides`.
+        #[inline(never)]
+        pub unsafe fn $pack_s(
+            src_p: SyncConstBytePtr,
+            shape: &[usize],
+            strides: &[isize],
+            v_axis: usize,
+            layout: ColumnLayout,
+        ) -> Vec<$D> {
+            // SAFETY: Caller guarantees `src_p` is valid for all offsets reachable by `shape` and `strides`.
+            unsafe { pack_strided::<$S, $D>(src_p, shape, strides, v_axis, layout, $cast) }
+        }
+    };
+}
+
+define_concrete_pack_cast!(
+    pack_c_contiguous_f64_to_f32,
+    pack_strided_f64_to_f32,
+    f64,
+    f32,
+    |x| x as f32,
+    "Non-generic `f64 -> f32` casting entry point for [`pack_c_contiguous`].",
+    "Non-generic `f64 -> f32` casting entry point for [`pack_strided`]."
+);
+define_concrete_pack_cast!(
+    pack_c_contiguous_f32_to_f64,
+    pack_strided_f32_to_f64,
+    f32,
+    f64,
+    |x| x as f64,
+    "Non-generic `f32 -> f64` casting entry point for [`pack_c_contiguous`].",
+    "Non-generic `f32 -> f64` casting entry point for [`pack_strided`]."
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

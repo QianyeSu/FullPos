@@ -7,7 +7,7 @@ use std::sync::{Mutex, OnceLock};
 
 use fullpos_core::constants::RA;
 use fullpos_core::{HealpixGridSpec, HealpixOrder};
-use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid, NablaOptions};
+use fullpos_horizontal::{global_nabla_cache, FeMesh, NablaGrid, NablaOptions, NablaPlan};
 use numpy::{PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -369,7 +369,100 @@ fn validate_batch_shape(shape: &[usize], npoints: usize, label: &str) -> PyResul
     }
 }
 
-fn gradient_typed<'py, T: FfiFloat>(
+trait NablaDispatch: FfiFloat {
+    fn gradient(
+        plan: &NablaPlan,
+        v: &[Self],
+        nf: usize,
+        m: Option<&[bool]>,
+        o: NablaOptions,
+    ) -> fullpos_core::Result<(Vec<Self>, Vec<Self>)>;
+    fn divergence(
+        plan: &NablaPlan,
+        u: &[Self],
+        v: &[Self],
+        nf: usize,
+        m: Option<&[bool]>,
+        o: NablaOptions,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn curl(
+        plan: &NablaPlan,
+        u: &[Self],
+        v: &[Self],
+        nf: usize,
+        m: Option<&[bool]>,
+        o: NablaOptions,
+    ) -> fullpos_core::Result<Vec<Self>>;
+    fn laplacian(
+        plan: &NablaPlan,
+        v: &[Self],
+        nf: usize,
+        m: Option<&[bool]>,
+        o: NablaOptions,
+    ) -> fullpos_core::Result<Vec<Self>>;
+}
+
+macro_rules! impl_nabla_dispatch {
+    ($T:ty, $g:ident, $d:ident, $c:ident, $l:ident) => {
+        impl NablaDispatch for $T {
+            fn gradient(
+                p: &NablaPlan,
+                v: &[$T],
+                nf: usize,
+                m: Option<&[bool]>,
+                o: NablaOptions,
+            ) -> fullpos_core::Result<(Vec<$T>, Vec<$T>)> {
+                p.$g(v, nf, m, o)
+            }
+            fn divergence(
+                p: &NablaPlan,
+                u: &[$T],
+                v: &[$T],
+                nf: usize,
+                m: Option<&[bool]>,
+                o: NablaOptions,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                p.$d(u, v, nf, m, o)
+            }
+            fn curl(
+                p: &NablaPlan,
+                u: &[$T],
+                v: &[$T],
+                nf: usize,
+                m: Option<&[bool]>,
+                o: NablaOptions,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                p.$c(u, v, nf, m, o)
+            }
+            fn laplacian(
+                p: &NablaPlan,
+                v: &[$T],
+                nf: usize,
+                m: Option<&[bool]>,
+                o: NablaOptions,
+            ) -> fullpos_core::Result<Vec<$T>> {
+                p.$l(v, nf, m, o)
+            }
+        }
+    };
+}
+
+impl_nabla_dispatch!(
+    f32,
+    gradient_batch_f32,
+    divergence_batch_f32,
+    curl_batch_f32,
+    laplacian_batch_f32
+);
+impl_nabla_dispatch!(
+    f64,
+    gradient_batch_f64,
+    divergence_batch_f64,
+    curl_batch_f64,
+    laplacian_batch_f64
+);
+
+fn gradient_typed<'py, T: NablaDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: NablaGrid,
@@ -384,7 +477,7 @@ fn gradient_typed<'py, T: FfiFloat>(
     let val_s = val_b.as_slice();
     let (gx, gy) = detach_scoped(py, || {
         let plan = global_nabla_cache().get_or_build(&grid)?;
-        plan.gradient_batch(val_s, nfields, mask_s, options)
+        T::gradient(&plan, val_s, nfields, mask_s, options)
     })
     .map_err(error_to_py)?;
     Ok((
@@ -394,7 +487,7 @@ fn gradient_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn div_or_curl_typed<'py, T: FfiFloat>(
+fn div_or_curl_typed<'py, T: NablaDispatch>(
     py: Python<'py>,
     u: &Bound<'py, PyAny>,
     v: &Bound<'py, PyAny>,
@@ -421,16 +514,16 @@ fn div_or_curl_typed<'py, T: FfiFloat>(
     let out = detach_scoped(py, || {
         let plan = global_nabla_cache().get_or_build(&grid)?;
         if curl_mode {
-            plan.curl_batch(u_s, v_s, nfields, mask_s, options)
+            T::curl(&plan, u_s, v_s, nfields, mask_s, options)
         } else {
-            plan.divergence_batch(u_s, v_s, nfields, mask_s, options)
+            T::divergence(&plan, u_s, v_s, nfields, mask_s, options)
         }
     })
     .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(py, out, ndim, nfields, npoints)
 }
 
-fn laplacian_typed<'py, T: FfiFloat>(
+fn laplacian_typed<'py, T: NablaDispatch>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     grid: NablaGrid,
@@ -445,7 +538,7 @@ fn laplacian_typed<'py, T: FfiFloat>(
     let val_s = val_b.as_slice();
     let out = detach_scoped(py, || {
         let plan = global_nabla_cache().get_or_build(&grid)?;
-        plan.laplacian_batch(val_s, nfields, mask_s, options)
+        T::laplacian(&plan, val_s, nfields, mask_s, options)
     })
     .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(py, out, ndim, nfields, npoints)

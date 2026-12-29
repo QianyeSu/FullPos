@@ -3,8 +3,6 @@
 use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::convection::lightning::{
-    cell_area_km2_batch, diagnose_lightning_and_nox_batch_with_constants,
-    diagnose_lightning_batch_with_constants, diagnose_lightning_nox_batch_with_constants,
     LightningBatch, LightningMode, LightningNoxBatch, LinoxProfileMode,
     StreamingLightningAccumulator as RsStreamingLightningAccumulator,
 };
@@ -15,8 +13,9 @@ use pyo3::types::PyDict;
 
 use crate::constants::extract_constants;
 use crate::ffi::{
-    borrow_nd_c, dispatch_f32_f64, into_pyarray1, into_pyarray_dyn, value_err, BufND, FfiFloat,
+    borrow_nd_c, dispatch_f32_f64, into_pyarray1, into_pyarray_dyn, value_err, BufND,
 };
+use crate::physics_dispatch::PhysicsDispatch;
 use crate::{detach_scoped, error_to_py};
 
 use super::{
@@ -119,7 +118,7 @@ fn apply_linox_profile_mode(
     (!resolved.is_default()).then_some(resolved)
 }
 
-fn borrow_chunk_2d<'py, T: FfiFloat>(
+fn borrow_chunk_2d<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     items: &[(&str, &Bound<'py, PyAny>)],
     cl: usize,
@@ -184,7 +183,7 @@ fn box_nox_entries<'py, T: Element>(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn init_lightning_acc<T: FfiFloat>(
+fn init_lightning_acc<T: PhysicsDispatch>(
     py: Python<'_>,
     nlev: usize,
     ncol: usize,
@@ -216,14 +215,14 @@ fn init_lightning_acc<T: FfiFloat>(
     let fs = slices_of(&f1);
     let bs = slices_of(&b1);
     let us = slices_of(&u1);
-    RsStreamingLightningAccumulator::<T>::new(
+    T::streaming_lightning_new(
         nlev, ncol, mode, fs[0], fs[1], fs[2], fs[3], bs[0], bs[1], us[0], us[1], tc, cc,
     )
     .map_err(error_to_py)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn feed_lightning_acc<T: FfiFloat>(
+fn feed_lightning_acc<T: PhysicsDispatch>(
     py: Python<'_>,
     acc: &mut RsStreamingLightningAccumulator<T>,
     ncol: usize,
@@ -264,8 +263,8 @@ fn feed_lightning_acc<T: FfiFloat>(
     let s = slices_of(&bufs);
     let qpf_s = qpf_b.as_ref().map(|v| v[0].as_slice());
     detach_scoped(py, || {
-        acc.feed_chunk(
-            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], qpf_s, ks, ke,
+        T::streaming_lightning_feed_chunk(
+            acc, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], qpf_s, ks, ke,
         )
     })
     .map_err(error_to_py)
@@ -407,17 +406,17 @@ impl_dual_stream_acc_common!(
 // Typed batch runners
 // ---------------------------------------------------------------------------
 
-fn run_cell_area_typed<'py, T: FfiFloat>(
+fn run_cell_area_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     pgaw: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyAny>> {
     let (shape, bufs) = borrow_req_typed::<T>(py, &[("pgaw", pgaw)])?;
     let pgaw_s = bufs[0].as_slice();
-    let out = detach_scoped(py, || cell_area_km2_batch(pgaw_s)).map_err(error_to_py)?;
+    let out = detach_scoped(py, || T::cell_area_km2_batch(pgaw_s)).map_err(error_to_py)?;
     into_pyarray_dyn(py, out, &shape)
 }
 
-struct LightningBorrowed<'py, T: FfiFloat> {
+struct LightningBorrowed<'py, T: PhysicsDispatch> {
     nlev: usize,
     ncol: usize,
     full: Vec<BufND<'py, T>>,
@@ -429,7 +428,7 @@ struct LightningBorrowed<'py, T: FfiFloat> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn borrow_lightning_inputs<'py, T: FfiFloat>(
+fn borrow_lightning_inputs<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     p_half: &Bound<'py, PyAny>,
@@ -487,7 +486,7 @@ fn borrow_lightning_inputs<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_lightning_typed<'py, T: FfiFloat>(
+fn run_lightning_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     p_half: &Bound<'py, PyAny>,
@@ -536,7 +535,7 @@ fn run_lightning_typed<'py, T: FfiFloat>(
     );
     let qpf_s = b.opt_full[0].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_lightning_batch_with_constants(
+        T::diagnose_lightning_batch_with_constants(
             fs[0],
             hs[0],
             hs[1],
@@ -567,7 +566,7 @@ fn run_lightning_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_lightning_nox_typed<'py, T: FfiFloat>(
+fn run_lightning_nox_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     lat_rad: &Bound<'py, PyAny>,
     p_half: &Bound<'py, PyAny>,
@@ -614,7 +613,7 @@ fn run_lightning_nox_typed<'py, T: FfiFloat>(
     );
     let kctop_s = sfc_u[0].as_slice();
     let res = detach_scoped(py, || {
-        diagnose_lightning_nox_batch_with_constants(
+        T::diagnose_lightning_nox_batch_with_constants(
             sf[0],
             hs[0],
             hs[1],
@@ -638,7 +637,7 @@ fn run_lightning_nox_typed<'py, T: FfiFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_lightning_and_nox_typed<'py, T: FfiFloat>(
+fn run_lightning_and_nox_typed<'py, T: PhysicsDispatch>(
     py: Python<'py>,
     p: &Bound<'py, PyAny>,
     p_half: &Bound<'py, PyAny>,
@@ -688,7 +687,7 @@ fn run_lightning_and_nox_typed<'py, T: FfiFloat>(
     );
     let qpf_s = b.opt_full[0].as_ref().map(BufND::as_slice);
     let res = detach_scoped(py, || {
-        diagnose_lightning_and_nox_batch_with_constants(
+        T::diagnose_lightning_and_nox_batch_with_constants(
             fs[0],
             hs[0],
             hs[1],
