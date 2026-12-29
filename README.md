@@ -52,7 +52,7 @@
 - **Standalone Binary Wheel (&le; 9.0 MiB CI Ceiling)**: Prebuilt **30** binary wheels for Python **3.10–3.15** across Linux `manylinux2014` (`x86_64` `8.68 MiB` &amp; `aarch64` `8.71 MiB`, `glibc >= 2.17`), macOS 11+ (`arm64` `7.94 MiB` &amp; `x86_64` `8.01 MiB`), and Windows (`x86_64` `8.60 MiB`). Zero `gfortran`, `libopenblas`, `libfftw`, `ecTrans`, `FIAT`, or MPI runtime dependencies.
 - **Authentic OpenIFS CY49R1 / CY50R1 Numerics**: Direct Pure-Rust port verified across **698** Rust workspace release tests (incl. 23 `proptest` invariants @ 256 cases), **188** compiled CY49R1/CY50R1 Golden Reference parity tests across **16** suites (**21** version-pinned JSON fixtures, **3,494** Python tests passed on Linux/Windows and **3,493** on macOS `arm64`, `0` failed), plus a **44-kernel** OpenIFS parity/scaling/auto-slab gate (`ecTrans 1.6.2` CY50R1 sped up **`1.17×–11.16×`**, `GPCTY` **`1.45×`**, `GPPRS0D`+`GPPSIMRX` **`1.86×`** vs compiled Fortran at 40–52 threads), resolving 5 legacy C/Fortran wrapper bugs (`RA = 6,371,229 m`, `RKAPPA = 2/7`, `APACHE` moist `GPRCP`, `SLEXTPOL` North Pole clamping, zero-initialized masked columns).
 - **Up to 95.7× Faster &amp; −94.8% Peak Memory**: Zero-copy NumPy borrowing, GIL release (`detach_scoped` + `scoped_threads`), adaptive `rayon` multithreading, `faer` DGEMM Legendre transforms, `realfft` per-ring FFTs, rolling L2 zonal caches, and cache-resident column tiling.
-- **Unified Grid, Physics &amp; Dynamics Ecosystem**: Spectral spherical harmonics (up to explicit transform limit `T_L` + Schmidt stretched / LAM E-zone), `GPMASSCOR` &amp; global spherical Poisson/flux-divergence, CY49R1 `arpifs/adiab` hybrid dynamics (`GPGRXYB`/`GPGRGEO`/`GPGRP`/`GPCTY`/`GPPWC`/`GPTCO3`), CY50R1 VFE (`VERDERFE`/`VERINTS`) &amp; `LAQMLIMITER`/`TROPLEV`, all **17** `fullpos.physics` CY49R1/CY50R1 modules (incl. `RADVIS` visibility, 4-layer marine sea-fog, `ACRANEB`/`McICA`, `EQSAM4clim`, and Ko &amp; Bechtold 2024 `DIAG_TURB`/`SUEDRD` EDR), Gaussian (`F`/`N`/`O`), `irregular_latlon_grid`, nested **HEALPix** (`quadtree` + SH), ORCA / Cubed-Sphere / LFRic cubed-sphere (`CS-LFR-*`), **MIR 2.0** projections (`TransverseMercator`, `Albers`, `lambert_lam`, `LAEA`, `space_view`, `named_grid`, and `gridSpec` round-trips), xarray `.fp` accessor, Zarr v3 / Icechunk `O(1)` streaming, and companion [`gribx>=0.5.0`](https://github.com/skyborn-org/gribx) I/O.
+- **Unified Grid, Physics &amp; Dynamics Ecosystem**: Spectral spherical harmonics (up to explicit transform limit `T_L` + Schmidt stretched / LAM E-zone), `GPMASSCOR` &amp; global spherical Poisson/flux-divergence, CY49R1 `arpifs/adiab` hybrid dynamics (`GPGRXYB`/`GPGRGEO`/`GPGRP`/`GPCTY`/`GPPWC`/`GPTCO3`), CY50R1 VFE (`VERDERFE`/`VERINTS`) &amp; `LAQMLIMITER`/`TROPLEV`, all **17** `fullpos.physics` CY49R1/CY50R1 modules (incl. `RADVIS` visibility, 4-layer marine sea-fog, `ACRANEB`/`McICA`, `EQSAM4clim`, and Ko &amp; Bechtold 2024 `DIAG_TURB`/`SUEDRD` EDR), Gaussian (`F`/`N`/`O`), `irregular_latlon_grid`, nested **HEALPix** (`quadtree` + SH), ORCA / Cubed-Sphere / LFRic cubed-sphere (`CS-LFR-*`), **MIR 2.0** projections (`TransverseMercator`, `Albers`, `lambert_lam`, `LAEA`, `space_view`, `named_grid`, and `gridSpec` round-trips), xarray `.fp` accessor (via `fullpos.register_xarray_accessor()`), Zarr v3 / Icechunk `O(1)` streaming, and companion [`gribx>=0.5.0`](https://github.com/skyborn-org/gribx) I/O.
 - **Runtime Governance &amp; Open Domain Constants**: Zero-recompile `PlannerPolicy` &amp; `RuntimeConfig` resource/cache governance alongside immutable, validated domain constant bundles across all vertical, dynamics, spectral mass-correction, and physics modules (`ThermodynamicConstants`, `HybridDynamicsConstants`, `MassCorrectionConstants`, `MoistThermoConstants`, `SurfaceLayerConstants`, `PblConstants`, `CloudFogConstants`, `IcingConstants`, `VisibilityThresholds`, `AerosolConstants`, `ConvectionConstants`, `ConvectionDiagConfig`, `GravityWaveConstants`, `EddyDiffusivityConstants`, `LandSurfaceConstants`, `Eqsam4ClimConstants`, `DryDepositionConstants`, `McicaConstants`, `UpperLevelEdrConstants`, `MultiLayerEdrConstants`, and companion `*Config`/`*Constants` bundles).
 - **Native `float32` &amp; `float64` End-to-End**: Full `f64` internal Legendre quadrature, physics, and thermodynamic recurrences with native `f32` I/O buffers (`~1e-8` relative accuracy at ~50% peak RSS).
 
@@ -124,7 +124,7 @@ rust/
   fullpos-vertical/    GPHPRE/GPGEO/GPRCP, adiab (GPGRXYB/GPGRGEO/GPGRP/GPCTY/GPPWC/GPTCO3), CY50R1 VFE & LAQMLIMITER, APACHE/LESCALE (927), PPM conservative, SL3D, ocean, CAPE/SRH, MSF/vvel, open constants
   fullpos-py/          Single PyO3 extension module fullpos._fullpos_rs (GIL-free native exports)
 src/fullpos/
-  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor, Zarr streaming & planners)
+  api.py               High-level xarray / NumPy regrid, horizontal, spectral, vertical & surface APIs (+ .fp accessor via fullpos.register_xarray_accessor(), Zarr streaming & planners)
   physics.py           PEP 562 lazy public facade for all 17 CY49R1/CY50R1 atmospheric physics modules, sea-fog/visibility, and domain constants
   mass_correction.py   CY49R1 GPMASSCOR surface-pressure mass conservation, solve_spherical_poisson, spectral_flux_divergence & MassCorrectionConstants
   _fullpos_rs.pyi      PEP 561 static type stubs (py.typed)
@@ -153,11 +153,63 @@ pip install "gribx>=0.5.0"    # pure-Rust GRIB1/GRIB2 reader & writer (optional 
 
 Control worker threads at runtime with `RAYON_NUM_THREADS=<N>` (defaults to physical/available cores). For multi-process pools and low-RAM (`<= 32 GiB`) personal machines, use `plan_worker_pool(...)` / `plan_vertical_chunk_levels(...)` with optional `PlannerPolicy` to prevent RSS duplication, swap, and thread oversubscription.
 
-### 1. Spectral Regridding &amp; Wind Synthesis
+### Verify Installation
+
+Run the packaged runtime health check from any directory (no repository checkout required):
+
+```bash
+python -m fullpos doctor
+fullpos doctor --json
+```
+
+### Synthetic Quick Start (No External Data Required)
+
+Copy-paste and run immediately after `pip install fullpos` using only `numpy`, `xarray`, and `fullpos`:
+
+```python
+import numpy as np
+import xarray as xr
+import fullpos
+from fullpos import Regridder, grid_latitudes, grid_longitudes, regrid
+
+# Build a synthetic global temperature field on a regular F8 Gaussian grid (16 x 32)
+lats = grid_latitudes("F8")
+lons = grid_longitudes("F8")
+lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
+t = 288.0 - 25.0 * np.sin(np.deg2rad(lat2d)) ** 2 + 2.0 * np.cos(np.deg2rad(lon2d))
+
+da = xr.DataArray(
+    t.astype(np.float64),
+    dims=("latitude", "longitude"),
+    coords={"latitude": lats, "longitude": lons},
+    name="t",
+    attrs={"units": "K"},
+)
+
+# 1. One-shot spectral regrid and reusable Regridder (F8 -> F16)
+out = regrid(da, source_grid="F8", target_grid="F16")
+regridder = Regridder("F8", "F16")
+out2 = regridder.regrid_data_array(da)
+assert out.shape == (32, 64) and np.allclose(out.values, out2.values)
+
+# 2. Explicitly register .fp (import fullpos stays lazy) and chain operations
+fullpos.register_xarray_accessor()
+filtered = da.fp.regrid("F16", source_grid="F8").fp.spectral_filter(7, grid="F16")
+assert filtered.shape == (32, 64) and np.isfinite(filtered.values).all()
+```
+
+---
+
+<a id="optional-recipes"></a>
+## Optional Recipes (GRIB2, Zarr &amp; ERA5 Datasets)
+
+The recipes below illustrate production workflows on real ERA5 model-level datasets and require optional dependencies (`gribx>=0.5.0` for GRIB2 I/O or `zarr` for out-of-core Zarr streaming) plus local data files.
+
+### 1. Spectral Regridding from GRIB2 (Optional: requires `gribx>=0.5.0` &amp; GRIB2 file)
 
 ```python
 import xarray as xr
-from fullpos import Regridder, regrid, spectral_wind_synthesis
+from fullpos import Regridder, regrid
 
 ds = xr.open_dataset(
     "path/to/model-level-o320.grib2",
@@ -174,7 +226,7 @@ regridder = Regridder.from_dataarray(ds["t"], target_grid="O480", chunk_size=64)
 out2 = regridder.regrid_data_array(ds["t"].isel(time=0))
 ```
 
-### 2. Horizontal &amp; Masked Surface Interpolation
+### 2. Horizontal &amp; Masked Surface Interpolation (Optional: requires model-level &amp; SST datasets)
 
 ```python
 from fullpos import horizontal_interpolate, masked_surface_interpolate
@@ -198,7 +250,7 @@ sst_f480 = masked_surface_interpolate(
 )
 ```
 
-### 3. Vertical Interpolation &amp; Severe-Weather Diagnostics
+### 3. Vertical Interpolation &amp; Severe-Weather Diagnostics (Optional: requires hybrid-level dataset)
 
 ```python
 from fullpos import (
@@ -225,7 +277,7 @@ trop = diagnose_tropopause(t_ml, pressure=p_ml)
 cape = diagnose_cape_cin(t_ml, q_ml, pressure=p_ml, parcel="most_unstable")
 ```
 
-### 4. Vertical Calculus, Multi-Grid Mass Streamfunction &amp; Continuity Vertical Velocity
+### 4. Vertical Calculus, Multi-Grid Mass Streamfunction &amp; Continuity Vertical Velocity (Optional: requires hybrid-level dataset)
 
 ```python
 from fullpos import (
@@ -267,7 +319,7 @@ omega = vertical_velocity(
 )
 ```
 
-### 5. Out-of-Core Streaming, Bounded-Memory Accumulators &amp; Worker-Pool Planning
+### 5. Out-of-Core Zarr Streaming, Bounded-Memory Accumulators &amp; Worker-Pool Planning (Optional: requires `zarr` &amp; Zarr store)
 
 ```python
 from concurrent.futures import ProcessPoolExecutor
@@ -290,7 +342,7 @@ plan = plan_stream_regrid("era5_o320.zarr", target_grid="LL0.25", max_mem="auto"
 ds_out = plan.execute()
 ```
 
-### 6. Spectral Filtering, HEALPix SH &amp; Helmholtz Decomposition
+### 6. Spectral Filtering, HEALPix SH &amp; Helmholtz Decomposition (Optional: requires Gaussian grid fields)
 
 ```python
 from fullpos import helmholtz_decomposition, spectral_filter, spectral_filter_fused
@@ -308,7 +360,7 @@ smooth_np = spectral_filter_fused(t_np, grid="O320", ntrunc=159, chunk_size=64)
 helm = helmholtz_decomposition(u_gg, v_gg, grid="F480", ntrunc=639)
 ```
 
-### 7. Diagnostics &amp; GRIB Export (`gribx>=0.5.0`)
+### 7. Diagnostics &amp; GRIB2 Export (Optional: requires `gribx>=0.5.0`)
 
 ```python
 import gribx
