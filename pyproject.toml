@@ -24,12 +24,32 @@ classifiers = [
 ]
 
 [project.scripts]
-fullpos = "fullpos.__main__:main"
+fullpos = "fullpos.cli:main"
 
 [project.optional-dependencies]
 io = [
     "netCDF4",
     "h5netcdf",
+]
+grib = [
+    "gribx>=0.5.0",
+]
+zarr = [
+    "zarr>=3",
+]
+dask = [
+    "dask[array]",
+]
+scipy = [
+    "scipy",
+]
+all = [
+    "netCDF4",
+    "h5netcdf",
+    "gribx>=0.5.0",
+    "zarr>=3",
+    "dask[array]",
+    "scipy",
 ]
 dev = [
     "pytest",

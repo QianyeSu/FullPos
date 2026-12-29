@@ -13,6 +13,7 @@ needed):
 
 .. code-block:: bash
 
+   fullpos doctor
    python -m fullpos doctor
    fullpos doctor --json
 
@@ -22,27 +23,17 @@ Both commands exit with status ``0`` when the standalone Pure-Rust backend
 Synthetic Gaussian Regrid
 -------------------------
 
-Build a synthetic global temperature field on a regular ``F8`` Gaussian grid
-(16 × 32) and spectrally regrid it to ``F16`` (32 × 64):
+Build a synthetic global dataset on a regular ``F8`` Gaussian grid (16 × 32)
+with :func:`fullpos.example_dataset` and spectrally regrid its temperature
+field ``t`` to ``F16`` (32 × 64):
 
 .. code-block:: python
 
    import numpy as np
-   import xarray as xr
-   from fullpos import Regridder, grid_latitudes, grid_longitudes, regrid
+   from fullpos import Regridder, example_dataset, regrid
 
-   lats = grid_latitudes("F8")
-   lons = grid_longitudes("F8")
-   lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
-   t = 288.0 - 25.0 * np.sin(np.deg2rad(lat2d)) ** 2 + 2.0 * np.cos(np.deg2rad(lon2d))
-
-   da = xr.DataArray(
-       t.astype(np.float64),
-       dims=("latitude", "longitude"),
-       coords={"latitude": lats, "longitude": lons},
-       name="t",
-       attrs={"units": "K"},
-   )
+   ds = example_dataset("F8")
+   da = ds["t"]
 
    out = regrid(da, source_grid="F8", target_grid="F16")
    regridder = Regridder("F8", "F16")
@@ -62,24 +53,12 @@ Because ``import fullpos`` uses PEP 562 lazy imports and never eagerly imports
 .. code-block:: python
 
    import numpy as np
-   import xarray as xr
    import fullpos
-   from fullpos import grid_latitudes, grid_longitudes
+   from fullpos import example_dataset
 
    fullpos.register_xarray_accessor()
 
-   lats = grid_latitudes("F8")
-   lons = grid_longitudes("F8")
-   lat2d, lon2d = np.meshgrid(lats, lons, indexing="ij")
-   t = 288.0 - 25.0 * np.sin(np.deg2rad(lat2d)) ** 2 + 2.0 * np.cos(np.deg2rad(lon2d))
-
-   da = xr.DataArray(
-       t.astype(np.float64),
-       dims=("latitude", "longitude"),
-       coords={"latitude": lats, "longitude": lons},
-       name="t",
-       attrs={"units": "K"},
-   )
+   da = example_dataset("F8")["t"]
 
    filtered = (
        da.fp.regrid("F16", source_grid="F8")

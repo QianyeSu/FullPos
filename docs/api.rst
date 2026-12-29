@@ -114,6 +114,8 @@ Common imports:
        backend_info,
        capabilities,
        doctor,
+       example_dataset,
+       wave_smooth,
        ThermodynamicConstants,
        TropopauseConfig,
        VfeConfig,
