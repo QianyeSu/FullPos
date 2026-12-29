@@ -578,3 +578,168 @@ def test_rotate_vector_and_tensor_non_trailing_lazy_dask_factors_zero_compute() 
     ru3, rv3 = dask.compute(lu3, lv3)
     np.testing.assert_allclose(ru3.values, u_ref_1d, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(rv3.values, v_ref_1d, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("ntime", [2, 4])
+def test_mass_weighted_conservative_noncanonical_dask_eager_sp_parity(ntime: int) -> None:
+    """Non-canonical (lat, time, lev, lon) Dask and eager NumPy match canonical for ntime!=nlat and ntime==nlat."""
+    src_grid = parse_grid("LL45.0")
+    tgt_grid = parse_grid("LL90.0")
+    assert isinstance(src_grid, RegularLatLonGrid) and isinstance(tgt_grid, RegularLatLonGrid)
+    nlat, nlon = src_grid.nlat, src_grid.nlon
+    nlev = 3
+    rng = np.random.default_rng(193 + ntime)
+
+    ak = np.array([0.0, 15000.0, 35000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.15, 0.55, 1.0], dtype=np.float64)
+
+    q_canon = rng.uniform(240.0, 310.0, size=(ntime, nlev, nlat, nlon))
+    # Vary strongly along both time and lat so any silent (time, lat) transpose causes large error.
+    t_scale = np.linspace(88000.0, 103000.0, ntime)[:, None, None]
+    lat_grad = np.linspace(-4000.0, 4000.0, nlat)[None, :, None]
+    lon_grad = np.linspace(-1500.0, 1500.0, nlon)[None, None, :]
+    sp_canon = t_scale + lat_grad + lon_grad
+
+    ref = fp.mass_weighted_conservative_interpolate(
+        q_canon,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_canon,
+        hybrid_coefficients=(ak, bk),
+        level_axis=1,
+    )
+
+    # Permute to non-canonical (lat, time, lev, lon) with axis=(0, 3), level_axis=2
+    q_perm = np.transpose(q_canon, (2, 0, 1, 3)).copy()
+    sp_perm = np.transpose(sp_canon, (1, 0, 2)).copy()
+
+    eager_perm = fp.mass_weighted_conservative_interpolate(
+        q_perm,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_perm,
+        hybrid_coefficients=(ak, bk),
+        axis=(0, 3),
+        level_axis=2,
+    )
+    q_perm_dask = da.from_array(q_perm, chunks=(nlat, 1, nlev, nlon))
+    dask_perm = fp.mass_weighted_conservative_interpolate(
+        q_perm_dask,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        surface_pressure=sp_perm,
+        hybrid_coefficients=(ak, bk),
+        axis=(0, 3),
+        level_axis=2,
+    ).compute()
+
+    expected_perm = np.transpose(ref, (2, 3, 0, 1))
+    np.testing.assert_allclose(eager_perm, expected_perm, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dask_perm, expected_perm, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(dask_perm, eager_perm, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("square_grid", [False, True])
+def test_mass_weighted_conservative_eager_and_dask_transposed_da_dp_parity(square_grid: bool) -> None:
+    """Eager NumPy and raw Dask both align transposed DataArray dp (rectangular and square grids)."""
+    if square_grid:
+        src_grid = _square_ll_grid(4)
+        tgt_grid = _square_ll_grid(3)
+    else:
+        src_grid = parse_grid("LL45.0")
+        tgt_grid = parse_grid("LL90.0")
+    assert isinstance(src_grid, RegularLatLonGrid) and isinstance(tgt_grid, RegularLatLonGrid)
+    nlat, nlon = src_grid.nlat, src_grid.nlon
+    ntime, nlev = 2, 3
+    rng = np.random.default_rng(211 + int(square_grid))
+
+    q_np = rng.uniform(250.0, 305.0, size=(ntime, nlev, nlat, nlon))
+    dp_np = rng.uniform(5000.0, 25000.0, size=(ntime, nlev, nlat, nlon))
+    lats = np.asarray(src_grid.latitudes, dtype=np.float64)
+    lons = np.asarray(src_grid.longitudes, dtype=np.float64)
+
+    dp_da_trans = xr.DataArray(
+        np.transpose(dp_np, (0, 1, 3, 2)).copy(),
+        dims=("time", "level", "longitude", "latitude"),
+        coords={"time": [0, 1], "level": [0, 1, 2], "longitude": lons, "latitude": lats},
+    )
+
+    ref = fp.mass_weighted_conservative_interpolate(
+        q_np, source_grid=src_grid, target_grid=tgt_grid, dp=dp_np
+    )
+    got_eager = fp.mass_weighted_conservative_interpolate(
+        q_np, source_grid=src_grid, target_grid=tgt_grid, dp=dp_da_trans
+    )
+    got_dask = fp.mass_weighted_conservative_interpolate(
+        da.from_array(q_np, chunks=(1, nlev, nlat, nlon)),
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        dp=dp_da_trans,
+    ).compute()
+
+    np.testing.assert_allclose(got_eager, ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_dask, ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(got_dask, got_eager, rtol=0.0, atol=0.0)
+
+
+def test_mass_weighted_conservative_raw_dask_rejects_lazy_sp_dp_mask_without_compute() -> None:
+    """Raw Dask mass_weighted_conservative_interpolate rejects Dask sp/dp/mask without computing."""
+    dask = pytest.importorskip("dask")
+    src_grid = _square_ll_grid(4)
+    tgt_grid = _square_ll_grid(3)
+    ak = np.array([0.0, 20000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.4, 1.0], dtype=np.float64)
+    q_d = da.from_array(np.ones((2, 2, 4, 4), dtype=np.float64) * 280.0, chunks=(1, 2, 4, 4))
+
+    calls = {"n": 0}
+
+    def _boom_sp() -> np.ndarray:
+        calls["n"] += 1
+        return np.full((4, 4), 100000.0, dtype=np.float64)
+
+    def _boom_dp() -> np.ndarray:
+        calls["n"] += 1
+        return np.full((4, 4), 50000.0, dtype=np.float64)
+
+    def _boom_mask() -> np.ndarray:
+        calls["n"] += 1
+        return np.ones((4, 4), dtype=bool)
+
+    sp_lazy = da.from_delayed(dask.delayed(_boom_sp)(), shape=(4, 4), dtype=np.float64)
+    sp_da_lazy = xr.DataArray(sp_lazy, dims=("latitude", "longitude"))
+    dp_lazy = da.from_delayed(dask.delayed(_boom_dp)(), shape=(4, 4), dtype=np.float64)
+    dp_da_lazy = xr.DataArray(dp_lazy, dims=("latitude", "longitude"))
+    mask_lazy = da.from_delayed(dask.delayed(_boom_mask)(), shape=(4, 4), dtype=bool)
+    mask_da_lazy = xr.DataArray(mask_lazy, dims=("latitude", "longitude"))
+
+    for bad_sp in (sp_lazy, sp_da_lazy):
+        with pytest.raises(ValueError, match="Dask-backed surface_pressure"):
+            fp.mass_weighted_conservative_interpolate(
+                q_d,
+                source_grid=src_grid,
+                target_grid=tgt_grid,
+                surface_pressure=bad_sp,
+                hybrid_coefficients=(ak, bk),
+                level_axis=1,
+            )
+
+    for bad_dp in (dp_lazy, dp_da_lazy):
+        with pytest.raises(ValueError, match="Dask-backed dp"):
+            fp.mass_weighted_conservative_interpolate(
+                q_d,
+                source_grid=src_grid,
+                target_grid=tgt_grid,
+                dp=bad_dp,
+            )
+
+    for bad_mask in (mask_lazy, mask_da_lazy):
+        with pytest.raises(ValueError, match="Dask-backed src_mask"):
+            fp.mass_weighted_conservative_interpolate(
+                q_d,
+                source_grid=src_grid,
+                target_grid=tgt_grid,
+                dp=np.full((4, 4), 50000.0, dtype=np.float64),
+                src_mask=bad_mask,
+            )
+
+    assert calls["n"] == 0

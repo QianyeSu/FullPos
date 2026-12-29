@@ -1613,6 +1613,83 @@ def _align_labeled_surface_pressure(
     return np.asarray(sp_aligned.values)
 
 
+def _prepare_raw_dp(
+    dp: Any,
+    *,
+    values_shape: tuple[int, ...],
+    leading_shape: tuple[int, ...],
+    src_shape: tuple[int, ...],
+    n_src: int,
+    axis: int | tuple[int, ...],
+    grid: Any,
+) -> tuple[np.ndarray, bool]:
+    """Align ``dp`` for raw NumPy/Dask paths, returning ``(dp_aligned, is_spatial_only)``."""
+    dp_da_aligned = False
+    if is_dataarray(dp):
+        try:
+            dp_hdims, dp_lead = _extract_da_horiz_dims(dp, grid)
+        except ValueError:
+            dp_np = np.asarray(dp.values)
+        else:
+            dp_order = (*dp_lead, *dp_hdims)
+            dp_aligned = dp if tuple(dp.dims) == dp_order else dp.transpose(*dp_order)
+            dp_np = np.asarray(dp_aligned.values)
+            dp_da_aligned = True
+    else:
+        dp_np = np.asarray(dp)
+
+    if dp_np.shape == src_shape or dp_np.shape == (n_src,):
+        return dp_np.reshape((n_src,)), True
+    if not dp_da_aligned and dp_np.shape == values_shape:
+        dp_moved, _, _ = _move_horiz_to_end(dp_np, src_shape, axis)
+        return dp_moved, False
+    if (
+        leading_shape
+        and dp_np.ndim >= len(src_shape)
+        and dp_np.shape[-len(src_shape) :] == src_shape
+    ):
+        return np.broadcast_to(dp_np, leading_shape + src_shape), False
+    raise ValueError(
+        f"dp shape {dp_np.shape} is incompatible with values shape {values_shape} and source shape {src_shape}"
+    )
+
+
+def _prepare_raw_surface_pressure(
+    raw_sp: Any,
+    *,
+    values_shape: tuple[int, ...],
+    src_shape: tuple[int, ...],
+    n_src: int,
+    grid: Any,
+    orig_axes: tuple[int, ...] | None,
+    orig_lev_ax: int | None,
+) -> np.ndarray:
+    """Align surface pressure for raw NumPy/Dask mass-weighted conservative paths."""
+    sp_is_da = is_dataarray(raw_sp)
+    sp_val = _align_labeled_surface_pressure(
+        raw_sp,
+        src_shape=src_shape,
+        grid=grid,
+    )
+    arr_no_lev_shape = tuple(
+        values_shape[i] for i in range(len(values_shape)) if i != orig_lev_ax
+    )
+    if (
+        not sp_is_da
+        and orig_axes is not None
+        and sp_val.shape != src_shape
+        and sp_val.shape != (n_src,)
+        and sp_val.shape == arr_no_lev_shape
+    ):
+        sp_axes = tuple(
+            a - 1 if (orig_lev_ax is not None and orig_lev_ax < a) else a
+            for a in orig_axes
+        )
+        sp_moved, _, _ = _move_horiz_to_end(sp_val, src_shape, sp_axes)
+        return sp_moved
+    return sp_val
+
+
 def _expand_sp_for_lazy_aux(
     sp_flat: np.ndarray,
     *,
@@ -2019,7 +2096,7 @@ def mass_weighted_conservative_interpolate(
         leading_dims: list[str],
         sp_override=None,
     ) -> tuple[Any, Any]:
-        from .._vertical.pressure import _find_hybrid_dim, _normalize_surface_pressure
+        from .._vertical.pressure import _find_hybrid_dim
 
         src_shape = _grid_horiz_shape(src_parsed)
         target_dims = (*leading_dims, *hdims)
@@ -2034,7 +2111,8 @@ def mass_weighted_conservative_interpolate(
                 raise ValueError("Dask-backed src_mask is not supported; pass NumPy/eager mask")
             if dp is not None and (is_dask_xarray(dp) or is_dask_array(dp)):
                 raise ValueError("Dask-backed dp is not supported yet; pass NumPy/eager dp")
-            if raw_sp is not None and (is_dask_xarray(raw_sp) or is_dask_array(raw_sp)):
+            sp_check = raw_sp if raw_sp is not None else sp_override
+            if sp_check is not None and (is_dask_xarray(sp_check) or is_dask_array(sp_check)):
                 raise ValueError("Dask-backed surface_pressure is not supported yet; pass NumPy/eager surface_pressure")
             aligned = _apply_lazy_da_named_chunks(transposed, leading_dims, hdims, chunks)
             if dp is None:
@@ -2538,9 +2616,18 @@ def mass_weighted_conservative_interpolate(
     if is_dask_array(values):
         if return_dp:
             raise ValueError("return_dp=True is not supported for lazy Dask inputs")
-        if dp is not None and is_dask_array(dp):
-            raise ValueError("Dask-backed dp is not supported yet; pass NumPy dp")
+        if is_dask_xarray(raw_mask) or is_dask_array(raw_mask):
+            raise ValueError("Dask-backed src_mask is not supported; pass NumPy/eager mask")
+        if dp is not None and (is_dask_xarray(dp) or is_dask_array(dp)):
+            raise ValueError("Dask-backed dp is not supported yet; pass NumPy/eager dp")
+        if raw_sp is not None and (is_dask_xarray(raw_sp) or is_dask_array(raw_sp)):
+            raise ValueError("Dask-backed surface_pressure is not supported yet; pass NumPy/eager surface_pressure")
         axes = _resolve_horizontal_axes(values, src_shape, axis)
+        orig_axes_d: tuple[int, ...] | None = (
+            None
+            if axes == tuple(range(values.ndim - len(src_shape), values.ndim))
+            else axes
+        )
         leading_axes = tuple(i for i in range(values.ndim) if i not in axes)
         leading_shape = tuple(int(values.shape[i]) for i in leading_axes)
         perm = leading_axes + axes
@@ -2554,37 +2641,21 @@ def mass_weighted_conservative_interpolate(
         has_aux_mask = False
         flat_dp_d: np.ndarray | None = None
         if dp is not None:
-            if is_dataarray(dp):
-                try:
-                    dp_hdims, dp_lead = _extract_da_horiz_dims(dp, src_parsed)
-                except ValueError:
-                    dp_np = np.asarray(dp.values)
-                else:
-                    dp_order = (*dp_lead, *dp_hdims)
-                    dp_aligned = dp if tuple(dp.dims) == dp_order else dp.transpose(*dp_order)
-                    dp_np = np.asarray(dp_aligned.values)
+            dp_prepared, dp_is_spatial = _prepare_raw_dp(
+                dp,
+                values_shape=tuple(int(s) for s in values.shape),
+                leading_shape=leading_shape,
+                src_shape=src_shape,
+                n_src=n_src,
+                axis=axis,
+                grid=src_parsed,
+            )
+            if dp_is_spatial:
+                flat_dp_d = dp_prepared
             else:
-                dp_np = np.asarray(dp)
-            if dp_np.shape == src_shape or dp_np.shape == (n_src,):
-                flat_dp_d = dp_np.reshape((n_src,))
-            elif dp_np.shape == values.shape:
-                dp_moved, _, _ = _move_horiz_to_end(dp_np, src_shape, axis)
-                dp_aux = dp_moved if inv_perm is None else np.transpose(dp_moved, inv_perm)
+                dp_aux = dp_prepared if inv_perm is None else np.transpose(dp_prepared, inv_perm)
                 aux_list.append(dp_aux)
                 has_aux_dp = True
-            elif (
-                leading_shape
-                and dp_np.ndim >= len(src_shape)
-                and dp_np.shape[-len(src_shape) :] == src_shape
-            ):
-                dp_b = np.broadcast_to(dp_np, leading_shape + src_shape)
-                dp_aux = dp_b if inv_perm is None else np.transpose(dp_b, inv_perm)
-                aux_list.append(dp_aux)
-                has_aux_dp = True
-            else:
-                raise ValueError(
-                    f"dp shape {dp_np.shape} is incompatible with values shape {values.shape} and source shape {src_shape}"
-                )
         sp_flat_d = None
         da_d = None
         db_d = None
@@ -2607,13 +2678,17 @@ def mass_weighted_conservative_interpolate(
             ak, bk = _resolve_hybrid_ab_for_mass_weighted(
                 nlev=nlev_in, hybrid_coefficients=hybrid_coefficients, a=a, b=b
             )
-            sp_val = _align_labeled_surface_pressure(
+            sp_moved_d = _prepare_raw_surface_pressure(
                 raw_sp,
+                values_shape=tuple(int(s) for s in values.shape),
                 src_shape=src_shape,
+                n_src=n_src,
                 grid=src_parsed,
+                orig_axes=orig_axes_d,
+                orig_lev_ax=orig_lev_ax,
             )
             sp_flat_d, da_d, db_d, _, _ = _resolve_hybrid_sp_layout(
-                sp_val,
+                sp_moved_d,
                 ak=ak,
                 bk=bk,
                 leading_shape=leading_shape,
@@ -2707,18 +2782,22 @@ def mass_weighted_conservative_interpolate(
     inner_stride = 1
 
     if dp is not None:
-        dp_np = np.asarray(dp)
-        if dp_np.shape == arr.shape:
-            dp_moved, _, _ = _move_horiz_to_end(dp_np, src_shape, axis)
-            flat_dp = dp_moved.reshape((n_src,)) if not leading_shape else dp_moved.reshape((-1, n_src))
-        elif dp_np.shape == src_shape:
-            flat_dp = dp_np.reshape((n_src,))
-        elif dp_np.ndim >= len(src_shape) and dp_np.shape[-len(src_shape) :] == src_shape:
-            dp_b = np.broadcast_to(dp_np, moved.shape)
-            flat_dp = dp_b.reshape((n_src,)) if not leading_shape else dp_b.reshape((-1, n_src))
+        dp_prepared, dp_is_spatial = _prepare_raw_dp(
+            dp,
+            values_shape=arr.shape,
+            leading_shape=leading_shape,
+            src_shape=src_shape,
+            n_src=n_src,
+            axis=axis,
+            grid=src_parsed,
+        )
+        if dp_is_spatial:
+            flat_dp = dp_prepared
         else:
-            raise ValueError(
-                f"dp shape {dp_np.shape} is incompatible with values shape {arr.shape} and source shape {src_shape}"
+            flat_dp = (
+                dp_prepared.reshape((n_src,))
+                if not leading_shape
+                else dp_prepared.reshape((-1, n_src))
             )
     else:
         if raw_sp is None:
@@ -2737,29 +2816,15 @@ def mass_weighted_conservative_interpolate(
             a=a,
             b=b,
         )
-        sp_is_da = is_dataarray(raw_sp)
-        sp_val = _align_labeled_surface_pressure(
+        sp_moved = _prepare_raw_surface_pressure(
             raw_sp,
+            values_shape=arr.shape,
             src_shape=src_shape,
+            n_src=n_src,
             grid=src_parsed,
+            orig_axes=orig_axes,
+            orig_lev_ax=orig_lev_ax,
         )
-        arr_no_lev_shape = tuple(
-            arr.shape[i] for i in range(arr.ndim) if i != orig_lev_ax
-        )
-        if (
-            not sp_is_da
-            and orig_axes is not None
-            and sp_val.shape != src_shape
-            and sp_val.shape != (n_src,)
-            and sp_val.shape == arr_no_lev_shape
-        ):
-            sp_axes = tuple(
-                a - 1 if (orig_lev_ax is not None and orig_lev_ax < a) else a
-                for a in orig_axes
-            )
-            sp_moved, _, _ = _move_horiz_to_end(sp_val, src_shape, sp_axes)
-        else:
-            sp_moved = sp_val
         sp_flat, da_c, db_c, nlev, inner_stride = _resolve_hybrid_sp_layout(
             sp_moved,
             ak=ak,
@@ -2777,6 +2842,7 @@ def mass_weighted_conservative_interpolate(
         leading_shape=leading_shape,
         n_src=n_src,
         axis=axis,
+        grid=src_parsed,
     )
     q_out_m, dp_out_m = _run_mw_moved(
         moved,
