@@ -994,9 +994,10 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
             tiles.into_par_iter().for_each_init(
-                || AscentMicroTileScratch::new(max_micro_cap, nlev),
-                run_tile,
+                || scratch_pool.checkout(|| AscentMicroTileScratch::new(max_micro_cap, nlev)),
+                |mt, tile| run_tile(mt, tile),
             );
         } else {
             let mut mt = AscentMicroTileScratch::new(max_micro_cap, nlev);

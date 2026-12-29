@@ -1,9 +1,9 @@
 //! Single-pass, cache-tiled, Rayon-parallel fused column budget moment accumulator.
 //!
-//! Accumulates the 17 exact `float64` column moments required for closed-form
+//! Accumulates the 18 exact `float64` column moments required for closed-form
 //! barotropic wind-correction `(du, dv)` energy and moisture budget reconstruction
 //! without allocating any 3D intermediate buffers or whole-chunk `f32 -> f64` copies:
-//! - Mass & moisture moments: `m_dry`, `m_q`, `m_lq`, `m_h`
+//! - Mass, moisture & enthalpy moments: `m_dry`, `m_q`, `m_lq`, `m_h`, `m_h_storage`
 //! - Unadjusted flux moments: `f_dry_{u,v}`, `f_q_{u,v}`, `f_lq_{u,v}`, `f_h_{u,v}`
 //! - Kinetic moments: `m_uu`, `m_uv`, `m_vv`, `f_ku`, `f_kv`
 
@@ -29,7 +29,7 @@ use crate::stream_state::{
     MergeableAccumulator, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
-const NUM_BUDGET_MOMENTS: usize = 17;
+const NUM_BUDGET_MOMENTS: usize = 18;
 
 /// Energy and latent-heat thermodynamic formulation for [`StreamingBudgetAccumulator`].
 ///
@@ -117,13 +117,34 @@ impl Default for BudgetConfig {
     }
 }
 
-/// The 17 exact `float64` column moments produced by [`StreamingBudgetAccumulator::finalize`].
+/// The 18 exact `float64` column moments produced by [`StreamingBudgetAccumulator::finalize`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BudgetMomentResult {
     pub m_dry: Vec<f64>,
     pub m_q: Vec<f64>,
     pub m_lq: Vec<f64>,
     pub m_h: Vec<f64>,
+    /// Column internal energy + 3D geopotential storage:
+    /// `(1/g) ∫ [h - R_m * T] dp`, where `T` is absolute temperature in K (never
+    /// `T - T_0`) and `R_m = (1 - q) * R_d + q * R_v` (via `thermo.r_moist(q)`,
+    /// honoring explicit `retv` overrides and matching hydrostatic `Phi` integration).
+    ///
+    /// Using moist `R_m * T` with absolute `T` enforces the strict Moist First-Law
+    /// identity `u + Phi = h - R_m * T`, eliminating water-vapor expansion-work
+    /// double-counting while matching hydrostatic `h_sens + Phi_s` exactly for
+    /// full columns (`p_top = 0`) and remaining exact for truncated columns
+    /// (`p_top > 0`, where the discrete hydrostatic boundary term is
+    /// `-p_top * (Phi_top - Phi_s) / g`) and explicit 3D `phi`.
+    ///
+    /// Exact `T_0`-invariance of `dE/dt + div(F_E)` under dry-mass continuity
+    /// (`dM_dry/dt + div(F_dry) = 0`) holds specifically for
+    /// [`BudgetFormulation::Atmospheric`]; [`BudgetFormulation::Coupled`] requires
+    /// paired surface water enthalpy fluxes `F_e, F_p`, and
+    /// [`BudgetFormulation::Classic`] uses total-air `c_pd`. Mayer CDS v1.0
+    /// (`derived-reanalysis-energy-moisture-budget`) omits both `-R_d * T_0 * M_dry`
+    /// and `-(1/g) ∫ q * R_v * T dp` relative to [`BudgetFormulation::Atmospheric`]
+    /// `m_total_storage`.
+    pub m_h_storage: Vec<f64>,
     pub f_dry_u: Vec<f64>,
     pub f_dry_v: Vec<f64>,
     pub f_q_u: Vec<f64>,
@@ -155,6 +176,8 @@ pub struct FinalizedBudgetResult {
     pub f_kv: Vec<f64>,
     pub f_total_u: Vec<f64>,
     pub f_total_v: Vec<f64>,
+    /// Column total energy storage `m_h_storage + m_lq + m_k`.
+    pub m_total_storage: Vec<f64>,
 }
 
 /// Shared 64-bit-word bitmask tracking ingested vertical level indices `[0, nlev)`.
@@ -391,7 +414,7 @@ pub(crate) fn step_hydrostatic_phi_gap_aware(
     pk
 }
 
-/// Single-pass cache-tiled streaming accumulator for the 17 column energy/moisture moments.
+/// Single-pass cache-tiled streaming accumulator for the 18 column energy/moisture moments.
 #[derive(Debug, Clone)]
 pub struct StreamingBudgetAccumulator {
     ncol: usize,
@@ -406,6 +429,7 @@ pub struct StreamingBudgetAccumulator {
     m_q: Vec<f64>,
     m_lq: Vec<f64>,
     m_h: Vec<f64>,
+    m_h_storage: Vec<f64>,
     f_dry_u: Vec<f64>,
     f_dry_v: Vec<f64>,
     f_q_u: Vec<f64>,
@@ -484,6 +508,7 @@ impl StreamingBudgetAccumulator {
             m_q: vec![0.0; ncol],
             m_lq: vec![0.0; ncol],
             m_h: vec![0.0; ncol],
+            m_h_storage: vec![0.0; ncol],
             f_dry_u: vec![0.0; ncol],
             f_dry_v: vec![0.0; ncol],
             f_q_u: vec![0.0; ncol],
@@ -543,7 +568,7 @@ impl StreamingBudgetAccumulator {
         &self.hydrostatic
     }
 
-    /// Update the 17 moments across a contiguous hybrid chunk `[k_start, k_stop)` in
+    /// Update the 18 moments across a contiguous hybrid chunk `[k_start, k_stop)` in
     /// `(n_outer, chunk_levels, n_inner)` strided C-order, reading `f32` or `f64` inputs
     /// directly without whole-chunk conversion copies.
     #[allow(clippy::too_many_arguments)]
@@ -650,7 +675,7 @@ impl StreamingBudgetAccumulator {
         Ok(())
     }
 
-    /// Update the 17 moments across a contiguous explicit half-pressure chunk `[k_start, k_stop)`.
+    /// Update the 18 moments across a contiguous explicit half-pressure chunk `[k_start, k_stop)`.
     ///
     /// `p_half_chunk` has `chunk_levels + 1` levels when `p_is_1d == true` or
     /// `(n_outer, chunk_levels + 1, n_inner)` when `p_is_1d == false`.
@@ -883,6 +908,7 @@ impl StreamingBudgetAccumulator {
                 &mut self.m_q,
                 &mut self.m_lq,
                 &mut self.m_h,
+                &mut self.m_h_storage,
                 &mut self.f_dry_u,
                 &mut self.f_dry_v,
                 &mut self.f_q_u,
@@ -950,6 +976,7 @@ impl StreamingBudgetAccumulator {
             &mut self.m_q,
             &mut self.m_lq,
             &mut self.m_h,
+            &mut self.m_h_storage,
             &mut self.f_dry_u,
             &mut self.f_dry_v,
             &mut self.f_q_u,
@@ -1139,6 +1166,7 @@ impl StreamingBudgetAccumulator {
                 &mut self.m_q,
                 &mut self.m_lq,
                 &mut self.m_h,
+                &mut self.m_h_storage,
                 &mut self.f_dry_u,
                 &mut self.f_dry_v,
                 &mut self.f_q_u,
@@ -1215,6 +1243,7 @@ impl StreamingBudgetAccumulator {
             &mut self.m_q,
             &mut self.m_lq,
             &mut self.m_h,
+            &mut self.m_h_storage,
             &mut self.f_dry_u,
             &mut self.f_dry_v,
             &mut self.f_q_u,
@@ -1411,6 +1440,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
         reset_vec_with(&mut self.m_q, n, 0.0);
         reset_vec_with(&mut self.m_lq, n, 0.0);
         reset_vec_with(&mut self.m_h, n, 0.0);
+        reset_vec_with(&mut self.m_h_storage, n, 0.0);
         reset_vec_with(&mut self.f_dry_u, n, 0.0);
         reset_vec_with(&mut self.f_dry_v, n, 0.0);
         reset_vec_with(&mut self.f_q_u, n, 0.0);
@@ -1446,6 +1476,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             m_q: self.m_q.clone(),
             m_lq: self.m_lq.clone(),
             m_h: self.m_h.clone(),
+            m_h_storage: self.m_h_storage.clone(),
             f_dry_u: self.f_dry_u.clone(),
             f_dry_v: self.f_dry_v.clone(),
             f_q_u: self.f_q_u.clone(),
@@ -1485,6 +1516,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             m_q: std::mem::take(&mut self.m_q),
             m_lq: std::mem::take(&mut self.m_lq),
             m_h: std::mem::take(&mut self.m_h),
+            m_h_storage: std::mem::take(&mut self.m_h_storage),
             f_dry_u: std::mem::take(&mut self.f_dry_u),
             f_dry_v: std::mem::take(&mut self.f_dry_v),
             f_q_u: std::mem::take(&mut self.f_q_u),
@@ -1516,11 +1548,12 @@ fn scale_budget_moments_in_place(
     inv_g: f64,
     skipna: bool,
 ) {
-    let slices: [&mut [f64]; 17] = [
+    let slices: [&mut [f64]; 18] = [
         &mut m.m_dry,
         &mut m.m_q,
         &mut m.m_lq,
         &mut m.m_h,
+        &mut m.m_h_storage,
         &mut m.f_dry_u,
         &mut m.f_dry_v,
         &mut m.f_q_u,
@@ -1562,6 +1595,7 @@ fn finalize_budget_owned(
         let m_q = moments.m_q[j];
         let m_lq = moments.m_lq[j];
         let m_h = moments.m_h[j];
+        let m_h_storage = moments.m_h_storage[j];
         let m_air = m_dry + m_q;
         let f_air_u0 = moments.f_dry_u[j] + moments.f_q_u[j];
         let f_air_v0 = moments.f_dry_v[j] + moments.f_q_v[j];
@@ -1608,6 +1642,7 @@ fn finalize_budget_owned(
         moments.f_kv[j] = fkv;
         moments.m_dry[j] = fhu + flqu + fku;
         moments.m_q[j] = fhv + flqv + fkv;
+        moments.m_h_storage[j] = m_h_storage + m_lq + mk;
     }
     Ok(FinalizedBudgetResult {
         f_dry_u: moments.f_dry_u,
@@ -1623,6 +1658,7 @@ fn finalize_budget_owned(
         f_kv: moments.f_kv,
         f_total_u: moments.m_dry,
         f_total_v: moments.m_q,
+        m_total_storage: moments.m_h_storage,
     })
 }
 
@@ -1689,6 +1725,7 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
         add_slice(&mut self.m_q, &other.m_q);
         add_slice(&mut self.m_lq, &other.m_lq);
         add_slice(&mut self.m_h, &other.m_h);
+        add_slice(&mut self.m_h_storage, &other.m_h_storage);
         add_slice(&mut self.f_dry_u, &other.f_dry_u);
         add_slice(&mut self.f_dry_v, &other.f_dry_v);
         add_slice(&mut self.f_q_u, &other.f_q_u);
@@ -1713,7 +1750,7 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
 }
 
 /// Closed-form reconstruction of barotropically adjusted atmospheric energy and moisture
-/// fluxes from the 17 column moments and 2D wind corrections `(du, dv)`.
+/// fluxes from the 18 column moments and 2D wind corrections `(du, dv)`.
 pub fn finalize_budget(
     moments: &BudgetMomentResult,
     du: &[f64],
@@ -1730,6 +1767,7 @@ pub fn finalize_budget(
         ("m_q", moments.m_q.len()),
         ("m_lq", moments.m_lq.len()),
         ("m_h", moments.m_h.len()),
+        ("m_h_storage", moments.m_h_storage.len()),
         ("f_dry_u", moments.f_dry_u.len()),
         ("f_dry_v", moments.f_dry_v.len()),
         ("f_q_u", moments.f_q_u.len()),
@@ -1766,6 +1804,7 @@ pub fn finalize_budget(
         f_kv: vec![0.0; ncol],
         f_total_u: vec![0.0; ncol],
         f_total_v: vec![0.0; ncol],
+        m_total_storage: vec![0.0; ncol],
     };
 
     for j in 0..ncol {
@@ -1775,6 +1814,7 @@ pub fn finalize_budget(
         let m_q = moments.m_q[j];
         let m_lq = moments.m_lq[j];
         let m_h = moments.m_h[j];
+        let m_h_storage = moments.m_h_storage[j];
         let m_air = m_dry + m_q;
         let f_air_u0 = moments.f_dry_u[j] + moments.f_q_u[j];
         let f_air_v0 = moments.f_dry_v[j] + moments.f_q_v[j];
@@ -1826,6 +1866,7 @@ pub fn finalize_budget(
         out.f_kv[j] = fkv;
         out.f_total_u[j] = fhu + flqu + fku;
         out.f_total_v[j] = fhv + flqv + fkv;
+        out.m_total_storage[j] = m_h_storage + m_lq + mk;
     }
 
     Ok(out)
@@ -1840,7 +1881,7 @@ fn eval_enthalpy_and_lq<C: ThermoConstSource>(
     t_ref_h: f64,
     thermo: C,
     formulation: BudgetFormulation,
-) -> (f64, f64) {
+) -> (f64, f64, f64) {
     let (lv_t, cp_eff) = match formulation {
         BudgetFormulation::Coupled => (
             thermo.folh(t0, 0.0),
@@ -1850,8 +1891,20 @@ fn eval_enthalpy_and_lq<C: ThermoConstSource>(
         BudgetFormulation::Classic => (thermo.lv(), thermo.cp_dry()),
     };
     let lq = lv_t * q0;
-    let h = cp_eff * (t0 - t_ref_h) + phi_k;
-    (h, lq)
+    let dt = t0 - t_ref_h;
+    let h = cp_eff * dt + phi_k;
+    // Strict Moist First-Law internal energy + 3D geopotential:
+    // u + Phi = h - R_m * T using absolute temperature `t0` [K] (never `t0 - t_ref_h`)
+    // and exact moist gas constant `R_m = (1 - q) * R_d + q * R_v` (honoring explicit
+    // `retv` overrides via `thermo.r_moist(q0)`, consistent with hydrostatic `Phi`
+    // integration in `step_budget_layer`).
+    // Under dry-mass continuity, exact `t_ref_h`-invariance of `dE/dt + div(F_E)`
+    // holds for `Atmospheric` (`Coupled` requires paired surface water enthalpy
+    // fluxes `F_e, F_p`; `Classic` uses total-air `c_pd`). Mayer CDS v1.0 omits both
+    // `-R_d * T_0 * M_dry` and `-(1/g) ∫ q * R_v * T dp` relative to `Atmospheric`.
+    let r_storage = thermo.r_moist(q0);
+    let h_storage = h - r_storage * t0;
+    (h, h_storage, lq)
 }
 
 #[inline]
@@ -1870,19 +1923,21 @@ fn accumulate_layer_moments<C: ThermoConstSource>(
     formulation: BudgetFormulation,
 ) {
     let dry = 1.0 - q0;
-    let (h, lq) = eval_enthalpy_and_lq(q0, dry, t0, phi_k, t_ref_h, thermo, formulation);
+    let (h, h_storage, lq) = eval_enthalpy_and_lq(q0, dry, t0, phi_k, t_ref_h, thermo, formulation);
     let ke0 = 0.5 * (u0 * u0 + v0 * v0);
 
     let dry_dp = dry * dp;
     let q_dp = q0 * dp;
     let lq_dp = lq * dp;
     let h_dp = h * dp;
+    let h_storage_dp = h_storage * dp;
     let ke_dp = ke0 * dp;
 
     tile.m_dry[lj] += dry_dp;
     tile.m_q[lj] += q_dp;
     tile.m_lq[lj] += lq_dp;
     tile.m_h[lj] += h_dp;
+    tile.m_h_storage[lj] += h_storage_dp;
 
     tile.f_dry_u[lj] += dry_dp * u0;
     tile.f_dry_v[lj] += dry_dp * v0;
@@ -2060,6 +2115,7 @@ struct BudgetTile<'a> {
     m_q: &'a mut [f64],
     m_lq: &'a mut [f64],
     m_h: &'a mut [f64],
+    m_h_storage: &'a mut [f64],
     f_dry_u: &'a mut [f64],
     f_dry_v: &'a mut [f64],
     f_q_u: &'a mut [f64],
@@ -2085,6 +2141,7 @@ fn collect_budget_tiles_1d<'a>(
     m_q: &'a mut [f64],
     m_lq: &'a mut [f64],
     m_h: &'a mut [f64],
+    m_h_storage: &'a mut [f64],
     f_dry_u: &'a mut [f64],
     f_dry_v: &'a mut [f64],
     f_q_u: &'a mut [f64],
@@ -2110,6 +2167,7 @@ fn collect_budget_tiles_1d<'a>(
     let mut it_mq = m_q.chunks_mut(tile_w);
     let mut it_ml = m_lq.chunks_mut(tile_w);
     let mut it_mh = m_h.chunks_mut(tile_w);
+    let mut it_ms = m_h_storage.chunks_mut(tile_w);
     let mut it_fdu = f_dry_u.chunks_mut(tile_w);
     let mut it_fdv = f_dry_v.chunks_mut(tile_w);
     let mut it_fqu = f_q_u.chunks_mut(tile_w);
@@ -2133,6 +2191,7 @@ fn collect_budget_tiles_1d<'a>(
         Some(mq),
         Some(ml),
         Some(mh),
+        Some(ms),
         Some(fdu),
         Some(fdv),
         Some(fqu),
@@ -2155,6 +2214,7 @@ fn collect_budget_tiles_1d<'a>(
         it_mq.next(),
         it_ml.next(),
         it_mh.next(),
+        it_ms.next(),
         it_fdu.next(),
         it_fdv.next(),
         it_fqu.next(),
@@ -2178,6 +2238,7 @@ fn collect_budget_tiles_1d<'a>(
             m_q: mq,
             m_lq: ml,
             m_h: mh,
+            m_h_storage: ms,
             f_dry_u: fdu,
             f_dry_v: fdv,
             f_q_u: fqu,
@@ -2206,6 +2267,7 @@ fn collect_budget_tiles_strided<'a>(
     m_q: &'a mut [f64],
     m_lq: &'a mut [f64],
     m_h: &'a mut [f64],
+    m_h_storage: &'a mut [f64],
     f_dry_u: &'a mut [f64],
     f_dry_v: &'a mut [f64],
     f_q_u: &'a mut [f64],
@@ -2237,6 +2299,7 @@ fn collect_budget_tiles_strided<'a>(
     let mut r_mq = m_q.chunks_exact_mut(n_inner);
     let mut r_ml = m_lq.chunks_exact_mut(n_inner);
     let mut r_mh = m_h.chunks_exact_mut(n_inner);
+    let mut r_ms = m_h_storage.chunks_exact_mut(n_inner);
     let mut r_fdu = f_dry_u.chunks_exact_mut(n_inner);
     let mut r_fdv = f_dry_v.chunks_exact_mut(n_inner);
     let mut r_fqu = f_q_u.chunks_exact_mut(n_inner);
@@ -2261,6 +2324,7 @@ fn collect_budget_tiles_strided<'a>(
         Some(mq),
         Some(ml),
         Some(mh),
+        Some(ms),
         Some(fdu),
         Some(fdv),
         Some(fqu),
@@ -2283,6 +2347,7 @@ fn collect_budget_tiles_strided<'a>(
         r_mq.next(),
         r_ml.next(),
         r_mh.next(),
+        r_ms.next(),
         r_fdu.next(),
         r_fdv.next(),
         r_fqu.next(),
@@ -2309,6 +2374,7 @@ fn collect_budget_tiles_strided<'a>(
             mq,
             ml,
             mh,
+            ms,
             fdu,
             fdv,
             fqu,
@@ -2433,6 +2499,7 @@ mod tests {
         let got_m = merged.finalize().unwrap();
         assert_close_nan(&got_m.m_dry, &ref_m.m_dry, 1e-11, 1e-12);
         assert_close_nan(&got_m.m_h, &ref_m.m_h, 1e-11, 1e-12);
+        assert_close_nan(&got_m.m_h_storage, &ref_m.m_h_storage, 1e-11, 1e-12);
         assert_close_nan(&got_m.f_h_u, &ref_m.f_h_u, 1e-11, 1e-12);
         assert_close_nan(&got_m.f_ku, &ref_m.f_ku, 1e-11, 1e-12);
 
@@ -2557,6 +2624,241 @@ mod tests {
             .unwrap();
         let got_skip = hydro_acc.finalize().unwrap();
         assert_close_nan(&got_skip.m_h, &ref_skip.m_h, 1e-12, 1e-12);
+        assert_close_nan(&got_skip.m_h_storage, &ref_skip.m_h_storage, 1e-12, 1e-12);
         assert_close_nan(&got_skip.f_h_u, &ref_skip.f_h_u, 1e-12, 1e-12);
+
+        // Verify exact Moist First-Law identity m_h - m_h_storage == (1/g) ∫ R_m * T dp (absolute T),
+        // hydrostatic h - R_m*T + Phi vs h_sens + Phi_s boundary parity for p_top > 0,
+        // explicit retv override, two-T_ref Atmospheric invariance, and consume=False/True parity.
+        let orog = [1_500.0_f64, 4_200.0_f64];
+        let mut with_phis =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg).unwrap();
+        with_phis
+            .update_hybrid_chunk::<f64, f64>(
+                3,
+                6,
+                &slice_cols(&u, 3, 6),
+                &slice_cols(&v, 3, 6),
+                &slice_cols(&q, 3, 6),
+                &slice_cols(&t, 3, 6),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        with_phis
+            .update_hybrid_chunk::<f64, f64>(
+                0,
+                3,
+                &slice_cols(&u, 0, 3),
+                &slice_cols(&v, 0, 3),
+                &slice_cols(&q, 0, 3),
+                &slice_cols(&t, 0, 3),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        let mom_nc = with_phis.finalize().unwrap();
+        let mut ref_rm_t = vec![0.0_f64; ncol];
+        let mut ref_hs_phis = vec![0.0_f64; ncol];
+        for j in 0..ncol {
+            let mut phi_b = orog[j];
+            for k in (0..nlev).rev() {
+                let p0 = ak[k] + bk[k] * ps[j];
+                let p1 = ak[k + 1] + bk[k + 1] * ps[j];
+                let idx = j * nlev + k;
+                let rm = custom.r_moist(q[idx]);
+                let (lnpr, _alph) =
+                    eval_gphpre_layer_fast(p0, p1, k == 0, false, custom.top_pressure());
+                phi_b += rm * t[idx] * lnpr;
+                ref_rm_t[j] += (rm * t[idx] * (p1 - p0)) / tc.g;
+                let cp_eff = (1.0 - q[idx]) * tc.cp_dry + q[idx] * tc.c_liquid;
+                ref_hs_phis[j] += ((cp_eff * t[idx] + orog[j]) * (p1 - p0)) / tc.g;
+            }
+            let p_top = ak[0] + bk[0] * ps[j];
+            let boundary_term = p_top * (phi_b - orog[j]) / tc.g;
+            assert_close_nan(
+                &[mom_nc.m_h[j] - mom_nc.m_h_storage[j]],
+                &[ref_rm_t[j]],
+                1e-12,
+                1e-9,
+            );
+            assert_close_nan(
+                &[mom_nc.m_h_storage[j]],
+                &[ref_hs_phis[j] - boundary_term],
+                1e-12,
+                1e-8,
+            );
+        }
+
+        // Explicit retv override must propagate identically into r_moist(q) for both Phi and m_h_storage.
+        let tc_retv = ThermodynamicConstants::from_overrides(
+            None,
+            None,
+            Some(0.62),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mut acc_retv =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc_retv, cfg)
+                .unwrap();
+        acc_retv
+            .update_hybrid_chunk::<f64, f64>(
+                3,
+                6,
+                &slice_cols(&u, 3, 6),
+                &slice_cols(&v, 3, 6),
+                &slice_cols(&q, 3, 6),
+                &slice_cols(&t, 3, 6),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        acc_retv
+            .update_hybrid_chunk::<f64, f64>(
+                0,
+                3,
+                &slice_cols(&u, 0, 3),
+                &slice_cols(&v, 0, 3),
+                &slice_cols(&q, 0, 3),
+                &slice_cols(&t, 0, 3),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        let mom_retv = acc_retv.finalize().unwrap();
+        for j in 0..ncol {
+            let mut expected_diff = 0.0_f64;
+            for k in 0..nlev {
+                let p0 = ak[k] + bk[k] * ps[j];
+                let p1 = ak[k + 1] + bk[k + 1] * ps[j];
+                let idx = j * nlev + k;
+                expected_diff +=
+                    tc_retv.rd * (1.0 + 0.62 * q[idx]) * t[idx] * (p1 - p0) / tc_retv.g;
+            }
+            assert_close_nan(
+                &[mom_retv.m_h[j] - mom_retv.m_h_storage[j]],
+                &[expected_diff],
+                1e-12,
+                1e-9,
+            );
+            assert!((mom_retv.m_h_storage[j] - mom_nc.m_h_storage[j]).abs() > 1.0);
+        }
+
+        // Two-T_ref invariance for Atmospheric: shifting T_0 shifts both m_h and m_h_storage
+        // by exact -c_pd * T_0 * m_dry.
+        let cfg_atmo_0 = BudgetConfig {
+            input_itemsize: 8,
+            enthalpy_reference_temp: Some(0.0),
+            formulation: BudgetFormulation::Atmospheric,
+            ..BudgetConfig::default()
+        };
+        let cfg_atmo_t0 = BudgetConfig {
+            enthalpy_reference_temp: Some(273.15),
+            ..cfg_atmo_0
+        };
+        let mut atmo_0 =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg_atmo_0)
+                .unwrap();
+        let mut atmo_t0 =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, Some(&orog), tc, cfg_atmo_t0)
+                .unwrap();
+        for (ks, ke) in [(3, 6), (0, 3)] {
+            let uc = slice_cols(&u, ks, ke);
+            let vc = slice_cols(&v, ks, ke);
+            let qc = slice_cols(&q, ks, ke);
+            let tc_s = slice_cols(&t, ks, ke);
+            atmo_0
+                .update_hybrid_chunk::<f64, f64>(ks, ke, &uc, &vc, &qc, &tc_s, None::<&[f64]>, 2, 1)
+                .unwrap();
+            atmo_t0
+                .update_hybrid_chunk::<f64, f64>(ks, ke, &uc, &vc, &qc, &tc_s, None::<&[f64]>, 2, 1)
+                .unwrap();
+        }
+        let m_a0 = atmo_0.finalize().unwrap();
+        let m_at0 = atmo_t0.finalize().unwrap();
+        for j in 0..ncol {
+            let expected_shift = -tc.cp_dry * 273.15 * m_a0.m_dry[j];
+            assert_close_nan(
+                &[m_at0.m_h[j] - m_a0.m_h[j]],
+                &[expected_shift],
+                1e-12,
+                1e-8,
+            );
+            assert_close_nan(
+                &[m_at0.m_h_storage[j] - m_a0.m_h_storage[j]],
+                &[expected_shift],
+                1e-12,
+                1e-8,
+            );
+        }
+        let fin_nc = with_phis
+            .finalize_budget(&[0.2, -0.3], &[-0.1, 0.4])
+            .unwrap();
+        let fin_c = with_phis
+            .finalize_budget_with_consume(&[0.2, -0.3], &[-0.1, 0.4], true)
+            .unwrap();
+        assert_eq!(fin_nc.m_total_storage, fin_c.m_total_storage);
+        for j in 0..ncol {
+            assert_eq!(
+                fin_nc.m_total_storage[j],
+                mom_nc.m_h_storage[j] + mom_nc.m_lq[j] + fin_nc.m_k[j]
+            );
+        }
+        // Shifting surface geopotential adds delta_phis * (m_dry + m_q) to m_h_storage
+        let mut without_phis =
+            StreamingBudgetAccumulator::new_hybrid(&ak, &bk, &ps, None, tc, cfg).unwrap();
+        without_phis
+            .update_hybrid_chunk::<f64, f64>(
+                3,
+                6,
+                &slice_cols(&u, 3, 6),
+                &slice_cols(&v, 3, 6),
+                &slice_cols(&q, 3, 6),
+                &slice_cols(&t, 3, 6),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        without_phis
+            .update_hybrid_chunk::<f64, f64>(
+                0,
+                3,
+                &slice_cols(&u, 0, 3),
+                &slice_cols(&v, 0, 3),
+                &slice_cols(&q, 0, 3),
+                &slice_cols(&t, 0, 3),
+                None::<&[f64]>,
+                2,
+                1,
+            )
+            .unwrap();
+        let mom_zero = without_phis.finalize().unwrap();
+        for j in 0..ncol {
+            let expected_shift = orog[j] * (mom_zero.m_dry[j] + mom_zero.m_q[j]);
+            assert_close_nan(
+                &[mom_nc.m_h_storage[j] - mom_zero.m_h_storage[j]],
+                &[expected_shift],
+                1e-12,
+                1e-10,
+            );
+        }
+
+        // Empty (ncol == 0) boundary
+        let empty_acc =
+            StreamingBudgetAccumulator::new_pressure(0, nlev, false, None, tc, cfg).unwrap();
+        let empty_mom = empty_acc.finalize().unwrap();
+        assert!(empty_mom.m_h_storage.is_empty());
+        let empty_fin = empty_acc.finalize_budget(&[], &[]).unwrap();
+        assert!(empty_fin.m_total_storage.is_empty());
     }
 }

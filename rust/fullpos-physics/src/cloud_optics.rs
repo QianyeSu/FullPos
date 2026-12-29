@@ -1167,15 +1167,18 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
             }
         };
     if par {
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
         tiles.into_par_iter().for_each_init(
             || {
-                (
-                    AcranebScratch::new(nlev),
-                    AcranebInputMicroBuf::new(max_micro_cap, nlev),
-                    CommonOpticsMicroBuf::new(max_micro_cap, nlev),
-                )
+                scratch_pool.checkout(|| {
+                    (
+                        AcranebScratch::new(nlev),
+                        AcranebInputMicroBuf::new(max_micro_cap, nlev),
+                        CommonOpticsMicroBuf::new(max_micro_cap, nlev),
+                    )
+                })
             },
-            run_tile,
+            |state, tile| run_tile(state, tile),
         );
     } else {
         let mut state = (
@@ -2122,16 +2125,19 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
         }
     };
     if par {
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
         tiles.into_par_iter().for_each_init(
             || {
-                (
-                    Acraneb2Scratch::new(nlev),
-                    AcranebInputMicroBuf::new(max_micro_cap, nlev),
-                    vec![0.0_f64; max_micro_cap * nh],
-                    Acraneb2MicroBuf::new(max_micro_cap, nlev),
-                )
+                scratch_pool.checkout(|| {
+                    (
+                        Acraneb2Scratch::new(nlev),
+                        AcranebInputMicroBuf::new(max_micro_cap, nlev),
+                        vec![0.0_f64; max_micro_cap * nh],
+                        Acraneb2MicroBuf::new(max_micro_cap, nlev),
+                    )
+                })
             },
-            run_tile,
+            |state, tile| run_tile(state, tile),
         );
     } else {
         let mut state = (

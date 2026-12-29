@@ -524,14 +524,17 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
             tiles.into_par_iter().for_each_init(
                 || {
-                    (
-                        CapeColScratch::new(nlev),
-                        CapeMicroTileScratch::new(max_micro_cap, nlev),
-                    )
+                    scratch_pool.checkout(|| {
+                        (
+                            CapeColScratch::new(nlev),
+                            CapeMicroTileScratch::new(max_micro_cap, nlev),
+                        )
+                    })
                 },
-                run_tile,
+                |state, tile| run_tile(state, tile),
             );
         } else {
             let mut state = (
@@ -1226,10 +1229,9 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        let run_tile = |mut tile: CubasenTile<'_, T>| {
+        let run_tile = |sc: &mut CubasenScratch, mut tile: CubasenTile<'_, T>| {
             let j0 = tile.t_u.col_start();
             let width = tile.t_u.width();
-            let mut sc = CubasenScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let njkt_col = njkt
@@ -1263,7 +1265,7 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
                     j,
                     tc,
                     cc,
-                    &mut sc,
+                    sc,
                 );
                 tile.t_u.write_col_f64(lj, &sc.t_u);
                 tile.q_u.write_col_f64(lj, &sc.q_u);
@@ -1281,9 +1283,14 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| CubasenScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = CubasenScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })
@@ -1550,10 +1557,9 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
         let edmf_exp = cc.edmf_dry_mflx_exp();
         let zcons10 = cc.rmfcfl() / (g * ptmst);
 
-        let run_tile = |mut tile: EdmfPblTile<'_, T>| {
+        let run_tile = |sc: &mut VdfColScratch, mut tile: EdmfPblTile<'_, T>| {
             let j0 = tile.mflx.col_start();
             let width = tile.mflx.width();
-            let mut sc = VdfColScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let njkt_col = njkt
@@ -1827,9 +1833,14 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| VdfColScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = VdfColScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })

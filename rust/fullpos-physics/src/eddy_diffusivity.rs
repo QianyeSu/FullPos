@@ -1048,17 +1048,20 @@ fn run_vdfexcu_with_tc<C: ThermoConstSource, T: FullposFloat>(
         }
     };
     if par {
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
         tiles.into_par_iter().for_each_init(
             || {
-                ExcuMicroTileScratch::new(
-                    max_micro_cap,
-                    nlev,
-                    phr_lw.is_some(),
-                    phr_sw.is_some(),
-                    pri.is_some(),
-                )
+                scratch_pool.checkout(|| {
+                    ExcuMicroTileScratch::new(
+                        max_micro_cap,
+                        nlev,
+                        phr_lw.is_some(),
+                        phr_sw.is_some(),
+                        pri.is_some(),
+                    )
+                })
             },
-            run_tile,
+            |mt, tile| run_tile(mt, tile),
         );
     } else {
         let mut mt = ExcuMicroTileScratch::new(
