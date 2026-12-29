@@ -46,18 +46,23 @@ Or build a standalone wheel:
 Optional Extras
 ---------------
 
+Install optional ecosystem stacks directly from PyPI:
+
 .. code-block:: bash
 
-   python -m pip install -e ".[io]"   --no-build-isolation   # netCDF4 + h5netcdf
-   python -m pip install -e ".[docs]" --no-build-isolation   # Sphinx docs
+   python -m pip install "fullpos[all]"    # io + grib + zarr + dask + scipy
+   python -m pip install "fullpos[io]"     # netCDF4 + h5netcdf
+   python -m pip install "fullpos[grib]"   # pure-Rust GRIB1/GRIB2 (gribx>=0.5.0)
+   python -m pip install "fullpos[zarr]"   # Zarr v3 out-of-core streaming (zarr>=3)
+   python -m pip install "fullpos[dask]"   # Dask lazy array support (dask[array])
+   python -m pip install "fullpos[scipy]"  # SciPy sparse weights interop
+
+For local development or Sphinx documentation builds from a source checkout:
+
+.. code-block:: bash
+
    python -m pip install -e ".[dev]"  --no-build-isolation   # pytest + maturin
-
-For pure-Rust GRIB1/GRIB2 reading and writing, install ``gribx>=0.5.0`` alongside
-``fullpos`` (see :doc:`grib`):
-
-.. code-block:: bash
-
-   python -m pip install "gribx>=0.5.0"
+   python -m pip install -e ".[docs]" --no-build-isolation   # Sphinx docs
 
 HPC / CentOS 7 (glibc 2.17) Compute-Node Build
 ----------------------------------------------
@@ -86,6 +91,7 @@ Verify the installed extension and runtime status:
 
 .. code-block:: bash
 
+   fullpos doctor
    python -m fullpos doctor
    fullpos doctor --json
 
@@ -99,6 +105,7 @@ Or from Python:
    report = doctor()
    assert report["ok"], report
 
-Expected fields in ``backend_info()`` include ``backend == "rust"``,
-``standalone == True``, ``openifs_cycle == "CY49R1"``, and
-``phase == "pure-rust-cy49r1"``.
+Expected fields in ``backend_info()`` include ``fullpos`` (package version,
+``0.8.0``), ``packages`` (installed versions of optional ecosystem libraries),
+``backend == "rust"``, ``standalone == True``, ``openifs_cycle == "CY49R1"``,
+and ``phase == "pure-rust-cy49r1"``.

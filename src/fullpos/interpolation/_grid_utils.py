@@ -19,6 +19,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._mask_validation import coerce_bool_mask
 from .._xarray_compat import is_dask_xarray, is_dataarray
 from ..grids import (
     CubedSphereGrid,
@@ -383,10 +384,12 @@ def _prepare_horiz_aux_or_mask(
             f"{name} shape {arr.shape} must match source shape {expected_shape} or ({npoints},)"
         )
     target_dtype = np.dtype(dtype)
-    if target_dtype == np.bool_ and threshold_float and arr.dtype != np.bool_:
-        if np.issubdtype(arr.dtype, np.floating):
-            return np.ascontiguousarray(arr >= 0.5, dtype=bool).reshape((npoints,))
-        return np.ascontiguousarray(arr != 0, dtype=bool).reshape((npoints,))
+    if target_dtype == np.bool_:
+        if threshold_float and arr.dtype != np.bool_:
+            if np.issubdtype(arr.dtype, np.floating):
+                return np.ascontiguousarray(arr >= 0.5, dtype=bool).reshape((npoints,))
+            return np.ascontiguousarray(arr != 0, dtype=bool).reshape((npoints,))
+        return coerce_bool_mask(arr, name=name).reshape((npoints,))
     if arr.dtype == target_dtype and arr.flags.c_contiguous:
         return arr.reshape((npoints,))
     return np.ascontiguousarray(arr, dtype=target_dtype).reshape((npoints,))
@@ -525,12 +528,7 @@ def _prepare_horiz_batch_mask(
                     m = np.transpose(m, perm)
 
     def _as_bool_flat(arr_in: np.ndarray, out_shape: tuple[int, ...]) -> np.ndarray:
-        mc = (
-            arr_in
-            if (arr_in.dtype == np.bool_ and arr_in.flags.c_contiguous)
-            else np.ascontiguousarray(arr_in, dtype=bool)
-        )
-        return mc.reshape(out_shape)
+        return coerce_bool_mask(arr_in, name="src_mask").reshape(out_shape)
 
     full_expected = leading_shape + src_shape
     nfields = 1 if not leading_shape else int(np.prod(leading_shape))

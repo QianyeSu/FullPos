@@ -2733,7 +2733,7 @@ class FullposDatasetAccessor(
         du: Any = None,
         dv: Any = None,
         skipna: bool = False,
-        enthalpy_reference_temp: float = 0.0,
+        enthalpy_reference_temp: float | None = None,
         formulation: str = "coupled",
         keep_attrs: bool = True,
         constants: ThermodynamicConstantsLike = None,

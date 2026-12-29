@@ -36,13 +36,15 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "FullposNumericalError": ("fullpos.errors", "FullposNumericalError"),
     "FullposTypeError": ("fullpos.errors", "FullposTypeError"),
     "FullposValueError": ("fullpos.errors", "FullposValueError"),
-    # Core xarray accessor & diagnostics
+    # Core xarray accessor, diagnostics & sample data
     "FullposDataArrayAccessor": ("fullpos.xarray_accessor", "FullposDataArrayAccessor"),
     "FullposDatasetAccessor": ("fullpos.xarray_accessor", "FullposDatasetAccessor"),
     "backend_info": ("fullpos.diagnostics", "backend_info"),
     "capabilities": ("fullpos.diagnostics", "capabilities"),
     "doctor": ("fullpos.diagnostics", "doctor"),
+    "example_dataset": ("fullpos.data", "example_dataset"),
     "register_xarray_accessor": ("fullpos._xarray_compat", "register_xarray_accessor"),
+    "wave_smooth": ("fullpos.data", "wave_smooth"),
     # Runtime configuration & resource budgeting
     "DataFootprint": ("fullpos._resource_budget", "DataFootprint"),
     "HardwareSnapshot": ("fullpos._resource_budget", "HardwareSnapshot"),
@@ -417,6 +419,8 @@ _DEPRECATED_EXPORTS: dict[str, tuple[str, str]] = {
 _CANONICAL_SUBMODULES: frozenset[str] = frozenset(
     {
         "area",
+        "cli",
+        "data",
         "diagnostics",
         "errors",
         "filters",
@@ -447,6 +451,8 @@ if TYPE_CHECKING:
     from . import (
         api as api,
         area as area,
+        cli as cli,
+        data as data,
         diagnostics as diagnostics,
         errors as errors,
         filters as filters,
@@ -479,6 +485,10 @@ if TYPE_CHECKING:
     from .area import (
         crop_area as crop_area,
         shift_longitude as shift_longitude,
+    )
+    from .data import (
+        example_dataset as example_dataset,
+        wave_smooth as wave_smooth,
     )
     from .mass_correction import (
         MassCorrectionConstants as MassCorrectionConstants,

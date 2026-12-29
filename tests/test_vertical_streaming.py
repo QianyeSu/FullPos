@@ -1861,3 +1861,223 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
     assert empty_mom["m_h_storage"].shape == (0,)
     empty_fin = empty_acc.finalize_budget(np.zeros(0), np.zeros(0))
     assert empty_fin["m_total_storage"].shape == (0,)
+
+
+def test_streaming_budget_skipna_hydrostatic_nan_gaps_parity() -> None:
+    """skipna=True hydrostatic NaN gaps match StreamingColumnIntegralAccumulator & monolithic."""
+    nlev, n_outer, n_inner = 6, 2, 3
+    ncol = n_outer * n_inner
+    ak = np.array([0.0, 12_000.0, 28_000.0, 48_000.0, 68_000.0, 86_000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    ps = np.array([100_000.0, 99_500.0, 101_000.0, 98_500.0, 100_500.0, 100_000.0], dtype=np.float64)
+    phis = np.array([0.0, 1_200.0, 500.0, 2_400.0, 800.0, 300.0], dtype=np.float64)
+
+    # Shape (nlev, ncol) top-to-bottom covering bottom single/multi, interior cross-chunk,
+    # top-most, combined bottom+interior, and all-NaN columns.
+    base_t = np.array([210.0, 228.0, 246.0, 264.0, 280.0, 294.0], dtype=np.float64)
+    t = base_t[:, None] + np.arange(ncol, dtype=np.float64)[None, :] * 1.3
+    t[5, 0] = np.nan
+    t[4:, 1] = np.nan
+    t[2:4, 2] = np.nan
+    t[0, 3] = np.nan
+    t[5, 4] = np.nan
+    t[2, 4] = np.nan
+    t[:, 5] = np.nan
+
+    q = np.zeros_like(t)
+    u = 4.0 + np.arange(nlev, dtype=np.float64)[:, None] * 0.7 - np.arange(ncol)[None, :] * 0.5
+    v = -2.0 + np.arange(nlev, dtype=np.float64)[:, None] * 0.3 + np.arange(ncol)[None, :] * 0.2
+
+    # Reference 1: monolithic diagnose_column_energy (skipna=True)
+    dse_raw, _mse_raw = fp.diagnose_column_energy(
+        t,
+        q,
+        orography_geopotential=phis,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=0,
+        skipna=True,
+        auto_stream=False,
+    )
+    dse_mono = np.asarray(dse_raw, dtype=np.float64)
+
+    # Reference 2: StreamingColumnIntegralAccumulator (column_energy, skipna=True)
+    c_acc = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "column_energy", ak, bk, ps, phis=phis, has_q=True, skipna=True, vertical_axis=0
+    )
+    c_acc.update_energy(0, nlev, t, q=q)
+    dse_stream = np.asarray(c_acc.finalize()["dse"], dtype=np.float64)
+    np.testing.assert_allclose(dse_stream, dse_mono, rtol=1e-12, atol=1e-12, equal_nan=True)
+    assert np.isnan(dse_mono[5])
+    assert np.all(np.isfinite(dse_mono[:5]))
+
+    # Single-chunk StreamingBudgetAccumulator (hybrid)
+    b_single = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, phis=phis, skipna=True, enthalpy_reference_temp=0.0, formulation="classic", vertical_axis=0
+    )
+    b_single.update(0, nlev, u, v, q, t)
+    ref_mom = b_single.finalize()
+    np.testing.assert_allclose(ref_mom["m_h"], dse_mono, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(ref_mom["m_h"], dse_stream, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    # Chunked hybrid (chunk_levels=1 and 3) in both 1D (nlev, ncol) and strided (n_outer, nlev, n_inner)
+    u3 = np.ascontiguousarray(u.T.reshape(n_outer, n_inner, nlev).transpose(0, 2, 1))
+    v3 = np.ascontiguousarray(v.T.reshape(n_outer, n_inner, nlev).transpose(0, 2, 1))
+    q3 = np.ascontiguousarray(q.T.reshape(n_outer, n_inner, nlev).transpose(0, 2, 1))
+    t3 = np.ascontiguousarray(t.T.reshape(n_outer, n_inner, nlev).transpose(0, 2, 1))
+    ps2 = ps.reshape(n_outer, n_inner)
+    phis2 = phis.reshape(n_outer, n_inner)
+
+    for cl in (1, 3):
+        b_1d = fp.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps, phis=phis, skipna=True, enthalpy_reference_temp=None, formulation="classic", vertical_axis=0
+        )
+        b_3d = fp.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps2, phis=phis2, skipna=True, enthalpy_reference_temp=None, formulation="classic", vertical_axis=1
+        )
+        for ks, ke in _bottom_up_ranges(nlev, cl):
+            b_1d.update(ks, ke, u[ks:ke], v[ks:ke], q[ks:ke], t[ks:ke])
+            b_3d.update(ks, ke, u3[:, ks:ke, :], v3[:, ks:ke, :], q3[:, ks:ke, :], t3[:, ks:ke, :])
+        m_1d = b_1d.finalize()
+        m_3d = b_3d.finalize()
+        for key in ("m_h", "m_h_storage", "f_h_u", "f_h_v"):
+            np.testing.assert_allclose(m_1d[key], ref_mom[key], rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(m_3d[key].reshape(-1), ref_mom[key], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+    # Pressure mode (reversed=False and reversed=True) with chunk_levels=1 and 3
+    p_half = ak[:, None] + bk[:, None] * ps[None, :]
+    p_half_rev = np.ascontiguousarray(p_half[::-1, :])
+    u_rev = np.ascontiguousarray(u[::-1, :])
+    v_rev = np.ascontiguousarray(v[::-1, :])
+    q_rev = np.ascontiguousarray(q[::-1, :])
+    t_rev = np.ascontiguousarray(t[::-1, :])
+    for reversed_flag in (False, True):
+        us, vs, qs, ts, phs = (
+            (u_rev, v_rev, q_rev, t_rev, p_half_rev) if reversed_flag else (u, v, q, t, p_half)
+        )
+        for cl in (1, 3):
+            bp = fp.StreamingBudgetAccumulator.pressure(
+                ncol, nlev, reversed=reversed_flag, phis=phis, skipna=True,
+                enthalpy_reference_temp=None, formulation="classic", vertical_axis=0,
+            )
+            ranges = (
+                [(ks, min(nlev, ks + cl)) for ks in range(0, nlev, cl)]
+                if reversed_flag
+                else _bottom_up_ranges(nlev, cl)
+            )
+            for ks, ke in ranges:
+                bp.update(ks, ke, us[ks:ke], vs[ks:ke], qs[ks:ke], ts[ks:ke], p_half=phs[ks : ke + 1])
+            mp = bp.finalize()
+            np.testing.assert_allclose(mp["m_h"], dse_mono, rtol=1e-11, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(mp["m_h_storage"], ref_mom["m_h_storage"], rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(mp["f_h_u"], ref_mom["f_h_u"], rtol=1e-12, atol=1e-12, equal_nan=True)
+
+
+def test_streaming_budget_ref_temp_none_merge_memory_and_empty_finalize() -> None:
+    """Validate enthalpy_reference_temp=None, merge None vs 0.0, pressure p_half memory, and empty finalize."""
+    xr = pytest.importorskip("xarray")
+    import fullpos._fullpos_rs as rs
+
+    nlev, ncol = 4, 3
+    ak = np.array([0.0, 20_000.0, 50_000.0, 80_000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    ps = np.array([100_000.0, 98_000.0, 96_000.0], dtype=np.float64)
+    phis = np.array([0.0, 400.0, 1_000.0], dtype=np.float64)
+    p_half_1d = np.array([0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0], dtype=np.float64)
+
+    u = np.full((nlev, ncol), 6.0, dtype=np.float64)
+    v = np.full((nlev, ncol), -3.0, dtype=np.float64)
+    q = np.full((nlev, ncol), 0.005, dtype=np.float64)
+    t = np.array([[220.0], [250.0], [275.0], [290.0]], dtype=np.float64) + np.arange(ncol)[None, :]
+    phi = np.array([[120_000.0], [60_000.0], [25_000.0], [5_000.0]], dtype=np.float64) + np.zeros((1, ncol))
+
+    # 1. enthalpy_reference_temp=None accepted across Python wrapper, native class, and xarray accessor
+    b_none = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis, enthalpy_reference_temp=None, vertical_axis=0)
+    b_zero = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis, enthalpy_reference_temp=0.0, vertical_axis=0)
+    b_none.update(0, nlev, u, v, q, t)
+    b_zero.update(0, nlev, u, v, q, t)
+    m_none = b_none.finalize()
+    m_zero = b_zero.finalize()
+    for key in ("m_h", "m_h_storage", "f_h_u"):
+        np.testing.assert_allclose(m_none[key], m_zero[key], rtol=1e-15, atol=0.0)
+
+    # Native Rust bindings accept None and reject NaN/inf/bool
+    rs_h_none = rs.StreamingBudgetAccumulator.hybrid(ak, bk, ps, enthalpy_reference_temp=None)
+    rs_p_none = rs.StreamingBudgetAccumulator.pressure(ncol, nlev, enthalpy_reference_temp=None)
+    assert rs_h_none.levels_accumulated == 0 and rs_p_none.levels_accumulated == 0
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, enthalpy_reference_temp=bad_val)
+        with pytest.raises(ValueError):
+            fp.StreamingBudgetAccumulator.pressure(ncol, nlev, enthalpy_reference_temp=bad_val)
+    with pytest.raises(TypeError):
+        fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, enthalpy_reference_temp=True)
+
+    # xarray accessor accepts enthalpy_reference_temp=None cleanly
+    ds = xr.Dataset(
+        {
+            "u": (("level", "col"), u),
+            "v": (("level", "col"), v),
+            "q": (("level", "col"), q),
+            "t": (("level", "col"), t),
+            "sp": (("col",), ps),
+        }
+    )
+    out_none = ds.fp.streaming_budget(
+        hybrid_coefficients=(ak, bk), surface_pressure="sp", enthalpy_reference_temp=None
+    )
+    out_zero = ds.fp.streaming_budget(
+        hybrid_coefficients=(ak, bk), surface_pressure="sp", enthalpy_reference_temp=0.0
+    )
+    np.testing.assert_allclose(out_none["m_h"].values, out_zero["m_h"].values, rtol=1e-15, atol=0.0)
+
+    # 2. merge() with enthalpy_reference_temp=None vs 0.0 matches unsplit accumulation
+    p_unsplit = fp.StreamingBudgetAccumulator.pressure(
+        ncol, nlev, phis=phis, enthalpy_reference_temp=None, vertical_axis=0
+    )
+    p_unsplit.update(0, nlev, u, v, q, t, phi=phi, p_half=p_half_1d)
+    p_ref = p_unsplit.finalize()
+
+    p_a = fp.StreamingBudgetAccumulator.pressure(
+        ncol, nlev, phis=phis, enthalpy_reference_temp=None, vertical_axis=0
+    )
+    p_b = fp.StreamingBudgetAccumulator.pressure(
+        ncol, nlev, phis=phis, enthalpy_reference_temp=0.0, vertical_axis=0
+    )
+    p_a.update(0, 2, u[:2], v[:2], q[:2], t[:2], phi=phi[:2], p_half=p_half_1d[:3])
+    p_b.update(2, 4, u[2:], v[2:], q[2:], t[2:], phi=phi[2:], p_half=p_half_1d[2:])
+    p_a.merge(p_b)
+    p_got = p_a.finalize()
+    for key in ("m_dry", "m_h", "m_h_storage", "f_h_u"):
+        np.testing.assert_allclose(p_got[key], p_ref[key], rtol=1e-12, atol=1e-12)
+
+    p_diff = fp.StreamingBudgetAccumulator.pressure(
+        ncol, nlev, phis=phis, enthalpy_reference_temp=273.15, vertical_axis=0
+    )
+    with pytest.raises(ValueError):
+        p_a.merge(p_diff)
+
+    # 3. Pressure-mode estimate_memory_bytes accounts for p_half (+1 input per level vs hybrid)
+    est_hyb = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis).estimate_memory_bytes(2)
+    est_pres = fp.StreamingBudgetAccumulator.pressure(ncol, nlev, phis=phis).estimate_memory_bytes(2)
+    assert est_pres.per_level_input_bytes == 5 * ncol * 4
+    assert est_hyb.per_level_input_bytes == 4 * ncol * 4
+    assert est_pres.per_level_input_bytes > est_hyb.per_level_input_bytes
+
+    # 4. Empty finalize() (levels_accumulated == 0) consistently emits 0.0 for skipna=False and skipna=True
+    for skipna in (False, True):
+        h_empty = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis, skipna=skipna)
+        p_empty = fp.StreamingBudgetAccumulator.pressure(ncol, nlev, phis=phis, skipna=skipna)
+        for mom in (h_empty.finalize(), p_empty.finalize()):
+            np.testing.assert_array_equal(mom["m_dry"], np.zeros(ncol, dtype=np.float64))
+            np.testing.assert_array_equal(mom["m_h"], np.zeros(ncol, dtype=np.float64))
+            np.testing.assert_array_equal(mom["m_h_storage"], np.zeros(ncol, dtype=np.float64))
+        fin_empty = p_empty.finalize_budget(np.ones(ncol), -np.ones(ncol))
+        np.testing.assert_array_equal(fin_empty["m_total_storage"], np.zeros(ncol, dtype=np.float64))
+
+        # After ingesting all-NaN layers, both skipna=False and skipna=True still emit NaN
+        all_nan = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis, skipna=skipna, vertical_axis=0)
+        all_nan.update(0, nlev, u, v, q, np.full_like(t, np.nan))
+        nan_mom = all_nan.finalize()
+        assert np.all(np.isnan(nan_mom["m_h"]))
+        assert np.all(np.isnan(nan_mom["m_h_storage"]))

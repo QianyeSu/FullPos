@@ -73,13 +73,15 @@ Core imports:
        FullposNumericalError,
        FullposNotImplementedError,
        FullposBackendError,
-       # xarray accessor & diagnostics
+       # xarray accessor, diagnostics & sample data
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
        register_xarray_accessor,
        backend_info,
        capabilities,
        doctor,
+       example_dataset,
+       wave_smooth,
        # Runtime configuration & resource budgeting
        RuntimeConfig,
        get_runtime_config,
@@ -106,6 +108,8 @@ Domain submodules:
 
    from fullpos import (
        area,
+       cli,
+       data,
        diagnostics,
        errors,
        filters,
