@@ -535,3 +535,60 @@ def test_registered_physics_accessor_canonical_and_deprecated_aliases() -> None:
             ps="my_ps",
         )
 
+
+def test_weather_cloud_base_hybrid_coefficients_precedence_over_level_coord() -> None:
+    xr = pytest.importorskip("xarray")
+    from fullpos import diagnose_cloud_base
+
+    ak = np.array([0.0, 20_000.0, 50_000.0, 0.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.0, 0.7, 1.0], dtype=np.float64)
+    nlev = len(ak) - 1
+    cc_np = np.zeros((2, nlev, 2, 2), dtype=np.float64)
+    cc_np[:, 2:, :, :] = 0.8
+    t_np = np.broadcast_to(np.linspace(230.0, 290.0, nlev)[None, :, None, None], cc_np.shape).copy()
+    q_np = np.full(cc_np.shape, 0.006, dtype=np.float64)
+    sp_np = np.full((2, 2, 2), 100_000.0, dtype=np.float64)
+
+    cc_da = xr.DataArray(
+        cc_np,
+        dims=("time", "level", "y", "x"),
+        coords={"time": [0, 1], "level": np.arange(1, nlev + 1), "y": [0, 1], "x": [0, 1]},
+    )
+
+    ref = _assert_no_deprecation_warnings(
+        lambda: diagnose_cloud_base(
+            cc_np,
+            temperature=t_np,
+            specific_humidity=q_np,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=sp_np,
+            axis=1,
+            auto_stream=False,
+        )
+    )
+    can = _assert_no_deprecation_warnings(
+        lambda: diagnose_cloud_base(
+            cc_da,
+            temperature=t_np,
+            specific_humidity=q_np,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=sp_np,
+            auto_stream=False,
+        )
+    )
+    old = _assert_deprecated_call(
+        lambda: diagnose_cloud_base(
+            cc_da,
+            temperature=t_np,
+            specific_humidity=q_np,
+            ak=ak,
+            bk=bk,
+            surface_pressure=sp_np,
+            auto_stream=False,
+        ),
+        expected_canonical="hybrid_coefficients",
+    )
+    np.testing.assert_allclose(can["cloud_base"].values, ref["cloud_base"], rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(old["cloud_base"].values, ref["cloud_base"], rtol=1e-11, atol=1e-12)
+
+

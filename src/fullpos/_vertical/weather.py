@@ -250,10 +250,8 @@ def _resolve_da_hybrid(
         sp_obj = _find_surface_pressure_in_dataset(ds, vertical_dim=vert_dim)
     if sp_obj is None:
         raise ValueError("surface_pressure is required for hybrid model-level diagnostics")
-    if is_dataarray(sp_obj):
-        sp_obj = normalize_surface_pressure_to_pa(sp_obj)
-        return ak, bk, _align_labeled_obj(sp_obj, tuple(str(d) for d in template.dims), vert_dim)
-    return ak, bk, np.asarray(sp_obj)
+    sp_obj = normalize_surface_pressure_to_pa(sp_obj)
+    return ak, bk, _align_labeled_obj(sp_obj, tuple(str(d) for d in template.dims), vert_dim)
 
 
 def _align_labeled_obj(
@@ -509,6 +507,15 @@ def _resolve_weather_da_coords(
             None,
             height_obj,
         )
+    if hybrid_coefficients is not None:
+        ak_np, bk_np, sp_obj = _resolve_da_hybrid(
+            da,
+            vdim,
+            hybrid_coefficients=hybrid_coefficients,
+            surface_pressure=surface_pressure,
+            ds=ds,
+        )
+        return ("hybrid", ak_np, bk_np, sp_obj, None, height_obj)
     if pressure is not None:
         p_obj = pressure_to_pa_obj(pressure, dim_name=vdim) if is_dataarray(pressure) else np.asarray(pressure)
         if is_dataarray(p_obj):
