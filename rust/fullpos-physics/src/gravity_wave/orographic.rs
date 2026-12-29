@@ -663,10 +663,9 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
-        let run_tile = |mut tile: SsoSetupTile<'_, T>| {
+        let run_tile = |sc: &mut SsoColScratch, mut tile: SsoSetupTile<'_, T>| {
             let j0 = tile.zdep.col_start();
             let width = tile.zdep.width();
-            let mut sc = SsoColScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let finite_ok = column_has_finite_levels(&[p, u, v, t, geom], nlev, ncol, j)
@@ -712,7 +711,7 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                     j,
                     tc,
                     gc,
-                    &mut sc,
+                    sc,
                 );
 
                 tile.kkcrith[lj] = s.kkcrith as u32;
@@ -737,9 +736,14 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| SsoColScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = SsoColScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })
@@ -864,15 +868,30 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
     let tiles = split_col_tiles(&mut out.tau, nlev + 1, ncol, tile_cols)?;
 
+    struct GwprofilScratch {
+        rho_col: Vec<f64>,
+        stab_col: Vec<f64>,
+        vph_col: Vec<f64>,
+        ri_col: Vec<f64>,
+        tau_col: Vec<f64>,
+    }
+
+    impl GwprofilScratch {
+        fn new(nlev: usize) -> Self {
+            Self {
+                rho_col: vec![0.0_f64; nlev + 1],
+                stab_col: vec![0.0_f64; nlev + 1],
+                vph_col: vec![0.0_f64; nlev + 1],
+                ri_col: vec![0.0_f64; nlev + 1],
+                tau_col: vec![0.0_f64; nlev + 1],
+            }
+        }
+    }
+
     dispatch_gwd!(None, gwd_constants, |_tc, gc| {
-        let run_tile = |mut tau_tile: ColTileMut<'_, T>| {
+        let run_tile = |sc: &mut GwprofilScratch, mut tau_tile: ColTileMut<'_, T>| {
             let j0 = tau_tile.col_start();
             let width = tau_tile.width();
-            let mut rho_col = vec![0.0_f64; nlev + 1];
-            let mut stab_col = vec![0.0_f64; nlev + 1];
-            let mut vph_col = vec![0.0_f64; nlev + 1];
-            let mut ri_col = vec![0.0_f64; nlev + 1];
-            let mut tau_col = vec![0.0_f64; nlev + 1];
             for lj in 0..width {
                 let j = j0 + lj;
                 let finite_ok = column_has_finite_levels(
@@ -888,11 +907,11 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
 
                 for k in 0..=nlev {
                     let idx = k * ncol + j;
-                    rho_col[k] = rho[idx].to_f64();
-                    stab_col[k] = stab[idx].to_f64();
-                    vph_col[k] = vph[idx].to_f64();
-                    ri_col[k] = ri[idx].to_f64();
-                    tau_col[k] = tau_init[idx].to_f64();
+                    sc.rho_col[k] = rho[idx].to_f64();
+                    sc.stab_col[k] = stab[idx].to_f64();
+                    sc.vph_col[k] = vph[idx].to_f64();
+                    sc.ri_col[k] = ri[idx].to_f64();
+                    sc.tau_col[k] = tau_init[idx].to_f64();
                 }
 
                 let hstd_j = hstd[j].to_f64();
@@ -900,11 +919,11 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                 if active {
                     gwprofil_col(
                         p_h,
-                        &rho_col,
-                        &stab_col,
-                        &vph_col,
-                        &ri_col,
-                        &mut tau_col,
+                        &sc.rho_col,
+                        &sc.stab_col,
+                        &sc.vph_col,
+                        &sc.ri_col,
+                        &mut sc.tau_col,
                         dmod[j].to_f64(),
                         sig[j].to_f64(),
                         hstd_j,
@@ -919,13 +938,18 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                     );
                 }
 
-                tau_tile.write_col_f64(lj, &tau_col);
+                tau_tile.write_col_f64(lj, &sc.tau_col);
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| GwprofilScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = GwprofilScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })
@@ -1080,10 +1104,9 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
         let grfplm = gc.grfplm();
         let gtenlim = gc.gtenlim();
 
-        let run_tile = |mut tile: SsoDragTile<'_, T>| {
+        let run_tile = |sc: &mut SsoColScratch, mut tile: SsoDragTile<'_, T>| {
             let j0 = tile.soteu.col_start();
             let width = tile.soteu.width();
-            let mut sc = SsoColScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let finite_ok = column_has_finite_levels(&[p, geom, t, u, v], nlev, ncol, j)
@@ -1119,7 +1142,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                     j,
                     tc,
                     gc,
-                    &mut sc,
+                    sc,
                 );
 
                 tile.kkenvh[lj] = s.kkenvh as u32;
@@ -1210,9 +1233,14 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| SsoColScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = SsoColScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })

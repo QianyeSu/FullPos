@@ -902,8 +902,13 @@ fn apply_stretched_filter_spectral_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, nspec2, |out_slice| {
-        let mat = StretchedFilterMatrix::from_packed_blocks(nsmax, packed_slice)?;
-        mat.apply_spectral_into(in_slice, nfld, out_slice)
+        StretchedFilterMatrix::apply_spectral_packed_into(
+            nsmax,
+            packed_slice,
+            in_slice,
+            nfld,
+            out_slice,
+        )
     })
 }
 
@@ -941,8 +946,7 @@ fn apply_stretched_filter_grid_typed<'py, T: FfiFloat>(
     let in_slice = arr.as_slice();
 
     run_into_c_1d_or_2d::<T, _>(py, ndim, nfld, npoints, |out_slice| {
-        let mat = StretchedFilterMatrix::from_packed_blocks(nsmax, packed_slice)?;
-        plan.filter_stretched_into(in_slice, nfld, &mat, out_slice)
+        plan.filter_stretched_packed_into(in_slice, nfld, nsmax, packed_slice, out_slice)
     })
 }
 
