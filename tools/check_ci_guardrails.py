@@ -1152,6 +1152,58 @@ def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def check_cargo_profile_opt_level_source(source: str, label: str = "Cargo.toml") -> list[str]:
+    """Fail if release/dist Cargo profiles set opt-level = "z" on fullpos-py or the base profile."""
+    errors: list[str] = []
+    guarded_sections = {
+        "profile.release",
+        "profile.dist",
+        "profile.release.package.fullpos-py",
+        "profile.dist.package.fullpos-py",
+    }
+    package_parent_sections = {
+        "profile.release.package",
+        "profile.dist.package",
+    }
+    section_re = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+    opt_z_re = re.compile(r"""^\s*opt-level\s*=\s*(['"])z\1\s*$""")
+    inline_pkg_opt_z_re = re.compile(
+        r"""^\s*(?:(['"])fullpos-py\1|fullpos-py)\s*=\s*\{[^}]*\bopt-level\s*=\s*(['"])z\2[^}]*\}\s*$"""
+    )
+    current_section = ""
+    for lineno, raw_line in enumerate(source.splitlines(), 1):
+        code = raw_line.split("#", 1)[0].strip()
+        if not code:
+            continue
+        sec_match = section_re.match(code)
+        if sec_match:
+            current_section = ".".join(
+                part.strip().strip("\"'") for part in sec_match.group(1).split(".")
+            )
+            continue
+        if current_section in guarded_sections and opt_z_re.match(code):
+            errors.append(
+                f'forbidden opt-level = "z" in [{current_section}]: {label}:{lineno}: '
+                "fullpos-py must not use opt-level = \"z\" (LLVM minsize disables vectorization on monomorphized kernels)"
+            )
+        elif current_section in package_parent_sections and inline_pkg_opt_z_re.match(code):
+            errors.append(
+                f'forbidden opt-level = "z" for fullpos-py in [{current_section}]: {label}:{lineno}: '
+                "fullpos-py must not use opt-level = \"z\" (LLVM minsize disables vectorization on monomorphized kernels)"
+            )
+    return errors
+
+
+def scan_cargo_profile_opt_level(root: pathlib.Path) -> list[str]:
+    """Fail if root Cargo.toml sets opt-level = "z" on fullpos-py in release or dist profiles."""
+    cargo_toml = root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return []
+    return check_cargo_profile_opt_level_source(
+        cargo_toml.read_text(encoding="utf-8"), "Cargo.toml"
+    )
+
+
 def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     """Run all guardrail checks and return diagnostic messages."""
     errors: list[str] = []
@@ -1166,6 +1218,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_golden_fixtures(root))
     errors.extend(scan_workflow_supply_chain(root))
     errors.extend(scan_dockerfile_supply_chain(root))
+    errors.extend(scan_cargo_profile_opt_level(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
         errors.extend(scan_new_undocumented_exports(root, base_ref))

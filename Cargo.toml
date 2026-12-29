@@ -56,7 +56,7 @@ codegen-units = 4
 strip = "symbols"
 
 [profile.release.package.fullpos-py]
-opt-level = "z"
+opt-level = "s"
 
 [profile.release.package.pyo3]
 opt-level = "z"
@@ -71,7 +71,7 @@ codegen-units = 1
 strip = "symbols"
 
 [profile.dist.package.fullpos-py]
-opt-level = "z"
+opt-level = "s"
 
 [profile.dist.package.pyo3]
 opt-level = "z"

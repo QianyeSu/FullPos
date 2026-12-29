@@ -390,3 +390,58 @@ RUN echo "ok"
     scan_errs = guardrails.scan_dockerfile_supply_chain(tmp_path)
     assert scan_errs and all(".github/docker/Dockerfile.bad:" in e for e in scan_errs)
 
+
+def test_cargo_profile_opt_level_guardrail() -> None:
+    bad_cargo = """
+[profile.release]
+opt-level = 3
+
+[profile.release.package.fullpos-py]
+opt-level = "z"
+
+[profile.release.package.pyo3]
+opt-level = "z"
+
+[profile.dist]
+inherits = "release"
+
+[profile.dist.package]
+fullpos-py = { opt-level = "z" }
+"""
+    errs = guardrails.check_cargo_profile_opt_level_source(bad_cargo, "Cargo.toml")
+    assert len(errs) == 2
+    assert any("[profile.release.package.fullpos-py]" in e for e in errs)
+    assert any("[profile.dist.package]" in e for e in errs)
+
+    good_cargo = """
+[profile.release]
+opt-level = 3
+
+[profile.release.package.fullpos-py]
+opt-level = "s"
+
+[profile.release.package.pyo3]
+opt-level = "z"
+
+[profile.release.package.numpy]
+opt-level = "z"
+
+[profile.dist]
+inherits = "release"
+
+[profile.dist.package.fullpos-py]
+opt-level = "s"
+
+[profile.dist.package.pyo3]
+opt-level = "z"
+
+[profile.dist.package.numpy]
+opt-level = "z"
+"""
+    assert guardrails.check_cargo_profile_opt_level_source(good_cargo, "Cargo.toml") == []
+
+
+def test_live_cargo_toml_passes_opt_level_guardrail() -> None:
+    assert guardrails.scan_cargo_profile_opt_level(REPO_ROOT) == []
+
+
