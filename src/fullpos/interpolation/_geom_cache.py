@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 import contextlib
 import contextvars
 import threading
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -39,6 +40,21 @@ def _freeze_mapping_arrays(mapping: dict[str, Any]) -> dict[str, Any]:
         if isinstance(val, np.ndarray):
             mapping[key] = _freeze_ro_array(val)
     return mapping
+
+
+def _freeze_coord_entry(val: Any) -> Any:
+    """Freeze a coordinate entry (ndarray, 2-tuple, or CF-1.8 3-tuple) for safe cache storage."""
+    if isinstance(val, tuple):
+        if len(val) == 3:
+            dims, arr, attrs = val
+            frozen_attrs: Any = (
+                MappingProxyType(dict(attrs)) if isinstance(attrs, Mapping) else attrs
+            )
+            return (dims, _freeze_ro_array(arr), frozen_attrs)
+        if len(val) == 2:
+            return (val[0], _freeze_ro_array(val[1]))
+        return val
+    return _freeze_ro_array(val)
 
 
 @contextlib.contextmanager
@@ -353,18 +369,11 @@ class _PreparedGeometryCache:
                 coords: dict[str, Any] = {
                     "y": _freeze_ro_array(target_grid.y_values()),
                     "x": _freeze_ro_array(target_grid.x_values()),
-                    "latitude": (("y", "x"), raw_lats, dict(_CF_LAT_ATTRS)),
-                    "longitude": (("y", "x"), raw_lons, dict(_CF_LON_ATTRS)),
+                    "latitude": (("y", "x"), raw_lats, MappingProxyType(dict(_CF_LAT_ATTRS))),
+                    "longitude": (("y", "x"), raw_lons, MappingProxyType(dict(_CF_LON_ATTRS))),
                 }
             else:
                 _, raw_coords = _target_horiz_coords(target_grid)
-                coords = {}
-                for k, v in raw_coords.items():
-                    if isinstance(v, tuple) and len(v) == 3:
-                        coords[k] = (v[0], _freeze_ro_array(v[1]), dict(v[2]))
-                    elif isinstance(v, tuple) and len(v) == 2:
-                        coords[k] = (v[0], _freeze_ro_array(v[1]))
-                    else:
-                        coords[k] = _freeze_ro_array(v)
+                coords = {k: _freeze_coord_entry(v) for k, v in raw_coords.items()}
             self._target_coords = coords
             return coords

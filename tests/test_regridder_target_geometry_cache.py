@@ -547,30 +547,43 @@ def test_caller_input_arrays_remain_writable() -> None:
 def test_target_coords_returns_writable_copies_isolated_from_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    xr = pytest.importorskip("xarray")
     src = parse_grid("F16")
     assert isinstance(src, GaussianGrid)
+    expected_lat_attrs = {"standard_name": "latitude", "units": "degrees_north"}
+    expected_lon_attrs = {"standard_name": "longitude", "units": "degrees_east"}
 
-    # 1D regular lat-lon target coords
+    # 1D regular lat-lon target coords: CF-1.8 3-tuple (dims, writable copy, fresh mutable attrs)
     tgt_ll = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
     rg_ll = Regridder(src, tgt_ll, method="bilinear")
     coords_a = rg_ll.target_coords
+    assert isinstance(coords_a["latitude"], tuple) and len(coords_a["latitude"]) == 3
+    assert isinstance(coords_a["longitude"], tuple) and len(coords_a["longitude"]) == 3
     assert coords_a["latitude"][0] == "latitude"
     assert coords_a["longitude"][0] == "longitude"
     assert coords_a["latitude"][1].flags.writeable
     assert coords_a["longitude"][1].flags.writeable
+    assert isinstance(coords_a["latitude"][2], dict)
+    assert isinstance(coords_a["longitude"][2], dict)
+    assert coords_a["latitude"][2] == expected_lat_attrs
+    assert coords_a["longitude"][2] == expected_lon_attrs
+
     orig_lat0 = float(coords_a["latitude"][1][0])
     coords_a["latitude"][1][0] = -999.0
-    coords_a["latitude"][2]["units"] = "mutated"
+    coords_a["latitude"][2]["units"] = "corrupted"
+    coords_a["latitude"][2]["extra"] = "mutated"
 
     coords_b = rg_ll.target_coords
     assert float(coords_b["latitude"][1][0]) == orig_lat0
-    assert coords_b["latitude"][2]["units"] == "degrees_north"
+    assert coords_b["latitude"][2] == expected_lat_attrs
     cached_ll = rg_ll._get_geom_cache()._target_coords
     assert cached_ll is not None
     assert not cached_ll["latitude"][1].flags.writeable
-    assert cached_ll["latitude"][2]["units"] == "degrees_north"
+    assert not cached_ll["longitude"][1].flags.writeable
+    with pytest.raises(TypeError):
+        cached_ll["latitude"][2]["units"] = "poison"
 
-    # 2D ProjectedGrid target coords (single latlon_and_rotation call, writable copies)
+    # 2D ProjectedGrid target coords (single latlon_and_rotation call, CF-1.8 attrs preserved)
     rot_calls = 0
     orig_rot = ProjectedGrid.latlon_and_rotation
 
@@ -586,22 +599,100 @@ def test_target_coords_returns_writable_copies_isolated_from_cache(
     proj_a = rg_proj.target_coords
     assert proj_a["x"].flags.writeable
     assert proj_a["y"].flags.writeable
+    assert isinstance(proj_a["latitude"], tuple) and len(proj_a["latitude"]) == 3
+    assert isinstance(proj_a["longitude"], tuple) and len(proj_a["longitude"]) == 3
+    assert proj_a["latitude"][0] == ("y", "x")
+    assert proj_a["longitude"][0] == ("y", "x")
     assert proj_a["latitude"][1].flags.writeable
     assert proj_a["longitude"][1].flags.writeable
-    assert proj_a["latitude"][2]["standard_name"] == "latitude"
-    assert proj_a["longitude"][2]["standard_name"] == "longitude"
+    assert isinstance(proj_a["latitude"][2], dict)
+    assert isinstance(proj_a["longitude"][2], dict)
+    assert proj_a["latitude"][2] == expected_lat_attrs
+    assert proj_a["longitude"][2] == expected_lon_attrs
+
     orig_proj_lat = float(proj_a["latitude"][1][0, 0])
     proj_a["latitude"][1][0, 0] = -888.0
-    proj_a["latitude"][2]["units"] = "mutated"
+    proj_a["latitude"][2]["units"] = "corrupted"
+    proj_a["longitude"][2]["standard_name"] = "corrupted"
 
     proj_b = rg_proj.target_coords
     assert float(proj_b["latitude"][1][0, 0]) == orig_proj_lat
-    assert proj_b["latitude"][2]["units"] == "degrees_north"
+    assert proj_b["latitude"][2] == expected_lat_attrs
+    assert proj_b["longitude"][2] == expected_lon_attrs
     assert rot_calls == 1
     cached_proj = rg_proj._get_geom_cache()._target_coords
     assert cached_proj is not None
+    assert not cached_proj["x"].flags.writeable
+    assert not cached_proj["y"].flags.writeable
     assert not cached_proj["latitude"][1].flags.writeable
-    assert cached_proj["latitude"][2]["units"] == "degrees_north"
+    assert not cached_proj["longitude"][1].flags.writeable
+    with pytest.raises(TypeError):
+        cached_proj["latitude"][2]["units"] = "poison"
+
+    # ProjectedGrid DataArray regridding preserves CF-1.8 coordinate attrs on output
+    da_in = xr.DataArray(
+        np.ones((src.nlat, src.work_nlon), dtype=np.float64),
+        dims=("latitude", "longitude"),
+    )
+    da_out = rg_proj.regrid_data_array(da_in)
+    assert da_out.coords["latitude"].attrs["standard_name"] == "latitude"
+    assert da_out.coords["latitude"].attrs["units"] == "degrees_north"
+    assert da_out.coords["longitude"].attrs["standard_name"] == "longitude"
+    assert da_out.coords["longitude"].attrs["units"] == "degrees_east"
+
+
+def test_target_coords_cache_handles_bare_two_tuple_and_cf_three_tuple() -> None:
+    from fullpos.interpolation._geom_cache import _freeze_coord_entry
+
+    bare = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+    two = ("y", np.array([10.0, 20.0], dtype=np.float64))
+    src_attrs = {"standard_name": "latitude", "units": "degrees_north"}
+    three = ("latitude", np.array([-30.0, 30.0], dtype=np.float64), src_attrs)
+
+    f_bare = _freeze_coord_entry(bare)
+    f_two = _freeze_coord_entry(two)
+    f_three = _freeze_coord_entry(three)
+
+    # Zero-copy read-only views without mutating caller array flags
+    assert not f_bare.flags.writeable and bare.flags.writeable
+    assert not f_two[1].flags.writeable and two[1].flags.writeable
+    assert not f_three[1].flags.writeable and three[1].flags.writeable
+    assert np.shares_memory(f_bare, bare)
+    assert np.shares_memory(f_two[1], two[1])
+    assert np.shares_memory(f_three[1], three[1])
+
+    # Mutating original attrs dict does not affect frozen cache entry
+    src_attrs["units"] = "changed"
+    assert f_three[2]["units"] == "degrees_north"
+    with pytest.raises(TypeError):
+        f_three[2]["units"] = "poison"
+
+    # Regridder.target_coords returns isolated writable copies for all three forms
+    src = parse_grid("F16")
+    tgt = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
+    rg = Regridder(src, tgt, method="bilinear")
+    cache = rg._get_geom_cache()
+    cache._target_coords = {
+        "bare": f_bare,
+        "two": f_two,
+        "three": f_three,
+    }
+    copied = rg.target_coords
+    assert copied["bare"].flags.writeable
+    assert copied["two"][1].flags.writeable
+    assert copied["three"][1].flags.writeable
+    assert isinstance(copied["three"][2], dict)
+
+    copied["bare"][0] = -1.0
+    copied["two"][1][0] = -2.0
+    copied["three"][1][0] = -3.0
+    copied["three"][2]["units"] = "corrupted"
+
+    copied_again = rg.target_coords
+    assert float(copied_again["bare"][0]) == 1.0
+    assert float(copied_again["two"][1][0]) == 10.0
+    assert float(copied_again["three"][1][0]) == -30.0
+    assert copied_again["three"][2]["units"] == "degrees_north"
 
 
 def test_regional_and_non_prepared_horizontal_paths_preserve_semantics(
