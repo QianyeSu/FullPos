@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._resource_budget import scoped_threads
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset, is_xarray
 from ..grids import (
     EARTH_RADIUS_ECMWF,
     CubedSphereGrid,
@@ -41,6 +41,8 @@ from ._hybrid import (
     _parse_hybrid_coeffs,
     _resolve_hybrid_coeffs_from_context,
 )
+from ._level_order import hybrid_levels_reversed
+from ._stream_dispatch import is_streaming_dataarray
 from .column_integral import (
     _clean_surface_attrs,
     _detect_vertical_dim,
@@ -522,6 +524,7 @@ def _run_msf_da_branch(
     native_targets: np.ndarray | None,
     tc: Any,
     reverse_v: bool = False,
+    reverse_native_v: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     if should_stream:
         da_stream = da_ord.isel({vdim: slice(None, None, -1)}) if reverse_v else da_ord
@@ -557,7 +560,8 @@ def _run_msf_da_branch(
             acc.update(da_stream.isel({vdim: slice(k_start, k_stop)}), k_start=k_start, k_stop=k_stop)
         return acc.finalize(_pre_flattened_bw=bw_flat)
 
-    raw_vals = np.asarray(da_ord.values)
+    da_native = da_ord.isel({vdim: slice(None, None, -1)}) if reverse_native_v else da_ord
+    raw_vals = np.asarray(da_native.values)
     w_contig = (
         raw_vals
         if (raw_vals.dtype == w_dtype and raw_vals.flags.c_contiguous)
@@ -772,6 +776,7 @@ def _mass_streamfunction_impl(
             return val
 
         reverse_stream_v = False
+        reverse_native_v = False
         if use_hybrid:
             resolved = _resolve_hybrid_coeffs_from_context(
                 da,
@@ -794,6 +799,30 @@ def _mass_streamfunction_impl(
             if target_pressures is None:
                 raise ValueError("target_pressures is required for hybrid mass_streamfunction")
             tgt_pa_hyb = pressure_array_in_pa(target_pressures, ravel=True)
+            ps_probe: np.ndarray | None
+            if is_dataarray(ps_src):
+                ps_data = getattr(ps_src, "data", None)
+                ps_mag = getattr(ps_data, "magnitude", None)
+                ps_is_lazy = (
+                    is_streaming_dataarray(ps_src)
+                    or is_dask_array(ps_data)
+                    or is_dask_array(ps_mag)
+                )
+                ps_probe = None if ps_is_lazy else np.asarray(ps_src.values, dtype=np.float64)
+            elif is_dask_array(ps_src) or is_dask_array(getattr(ps_src, "magnitude", None)):
+                ps_probe = None
+            else:
+                norm_ps_probe = normalize_surface_pressure_to_pa(ps_src, allow_lnsp=True)
+                ps_probe = (
+                    None
+                    if is_dask_array(norm_ps_probe)
+                    else np.asarray(norm_ps_probe, dtype=np.float64)
+                )
+            if hybrid_levels_reversed(ak, bk, ps_probe):
+                ak = ak[::-1].copy()
+                bk = bk[::-1].copy()
+                reverse_stream_v = True
+                reverse_native_v = True
             stream_coord_kw: dict[str, Any] = {"hybrid_coefficients": (ak, bk)}
             native_coord_kw: dict[str, Any] = {"ak": ak, "bk": bk}
             stream_targets = tgt_pa_hyb
@@ -871,6 +900,7 @@ def _mass_streamfunction_impl(
                 native_targets=native_targets,
                 tc=tc,
                 reverse_v=reverse_stream_v,
+                reverse_native_v=reverse_native_v,
             )
             n_ax = int(np.asarray(ax_coords).size)
             sub_psi = np.asarray(psi_sub).reshape(sub_lead_shape + (p_out_coord.size, n_ax))
@@ -985,6 +1015,10 @@ def _mass_streamfunction_impl(
             ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
             if tgt_pa_np is None:
                 raise ValueError("target_pressures is required for hybrid mass_streamfunction")
+            if hybrid_levels_reversed(ak, bk, ps_flat):
+                ak = ak[::-1].copy()
+                bk = bk[::-1].copy()
+                is_desc_np = True
             stream_coord_kw_np: dict[str, Any] = {"hybrid_coefficients": (ak, bk)}
             stream_targets_np = tgt_pa_np
         else:
@@ -1062,6 +1096,10 @@ def _mass_streamfunction_impl(
         ak, bk = _parse_hybrid_coeffs(hybrid_coefficients)
         if tgt_pa_np_m is None:
             raise ValueError("target_pressures is required for hybrid mass_streamfunction")
+        if hybrid_levels_reversed(ak, bk, ps_flat):
+            ak = ak[::-1].copy()
+            bk = bk[::-1].copy()
+            w_in = np.ascontiguousarray(w_in[:, ::-1, :] if is_3d else w_in[::-1, :])
         coord_kw = {"ak": ak, "bk": bk, "ps": ps_flat, "target_pressures": tgt_pa_np_m}
     elif half_pressures is not None:
         coord_kw = {
