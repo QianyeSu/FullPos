@@ -40,7 +40,7 @@ from .._grid_utils import (
     _resolve_horizontal_axes,
     _resolve_input_horiz_shape,
 )
-from .._resource_budget import _validate_chunk_size_arg, scoped_threads
+from .._resource_budget import _validate_chunk_size_arg, map_blocks_with_context, scoped_threads
 from .._types import GridLike
 from .._xarray_compat import (
     import_xarray,
@@ -410,9 +410,10 @@ def _lazy_cartesian_transform(
             res = block_fn(tuple(blk[i] for i in range(len(arrays))))
             return np.stack([np.asarray(x, dtype=work_dtype) for x in res], axis=0)
 
-    out_stacked = da.map_blocks(
+    out_stacked = map_blocks_with_context(
         _run_blk,
         stacked,
+        context_num_threads=num_threads,
         dtype=work_dtype,
         chunks=out_chunks,
         drop_axis=drop_axis,

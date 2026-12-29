@@ -25,6 +25,7 @@ from .._resource_budget import (
     _resolve_per_worker_budget_bytes,
     _validate_chunk_size_arg,
     get_active_resource_budget,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -380,11 +381,9 @@ def _lazy_map_tail(
     block_fn: Any,
     out_dtype: np.dtype,
 ) -> Any:
-    import dask.array as dask_da
-
     rechunk_spec = {i: -1 for i in range(darr.ndim - n_tail, darr.ndim)}
     d_in = darr.rechunk(rechunk_spec) if n_tail > 0 else darr
-    return dask_da.map_blocks(
+    return map_blocks_with_context(
         block_fn,
         d_in,
         chunks=d_in.chunks,

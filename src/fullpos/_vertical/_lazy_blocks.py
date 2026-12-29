@@ -12,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from .._resource_budget import active_num_threads, scoped_threads
+from .._resource_budget import active_num_threads, map_blocks_with_context, scoped_threads
 from .._units import is_pint_quantity
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..errors import FullposDimensionError
@@ -763,13 +763,11 @@ def map_lazy_scalar_interp(
     constants: Any = None,
 ) -> Any:
     """Build a lazy Dask array for scalar vertical interpolation via ``map_blocks``."""
-    import dask.array as da
-
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         obj, v_axis, ((surface_pressure, False), *aux_items)
     )
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
-    return da.map_blocks(
+    return map_blocks_with_context(
         _lazy_scalar_block,
         primary,
         *aligned_aux,
@@ -803,13 +801,11 @@ def map_lazy_wind_pair_interp(
     aux_items: Sequence[tuple[Any, bool]] = (),
 ) -> tuple[Any, Any]:
     """Build two lazy Dask arrays sharing a single coupled ``PPUV`` block graph."""
-    import dask.array as da
-
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         u, v_axis, ((v, True), (surface_pressure, False), *aux_items)
     )
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
-    stacked = da.map_blocks(
+    stacked = map_blocks_with_context(
         _lazy_wind_pair_block,
         primary,
         *aligned_aux,
@@ -848,8 +844,6 @@ def map_lazy_geopotential_interp(
     extrap_config: dict[str, Any] | None = None,
 ) -> Any:
     """Build a lazy Dask array for ``PPGEOP`` geopotential/height interpolation."""
-    import dask.array as da
-
     items: list[tuple[Any, bool]] = [
         (surface_pressure, False),
         (orography_geopotential, False),
@@ -861,7 +855,7 @@ def map_lazy_geopotential_interp(
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(temperature, v_axis, items)
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
-    return da.map_blocks(
+    return map_blocks_with_context(
         _lazy_geopotential_block,
         primary,
         *aligned_aux,
@@ -908,8 +902,6 @@ def map_lazy_apache_coupled(
     constants: Any = None,
 ) -> list[Any]:
     """Build lazy Dask arrays for coupled APACHE/927 interpolation evaluated once per chunk."""
-    import dask.array as da
-
     has_uv = u is not None and v is not None
     has_q = q is not None
     has_target_ps = target_surface_pressure is not None
@@ -934,7 +926,7 @@ def map_lazy_apache_coupled(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(t, v_axis, items)
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
     n_out = 1 + (2 if has_uv else 0) + (1 if has_q else 0) + len(tracers)
-    stacked = da.map_blocks(
+    stacked = map_blocks_with_context(
         _lazy_apache_block,
         primary,
         *aligned_aux,
@@ -974,8 +966,6 @@ def map_lazy_model_level_identity(
     bk: np.ndarray,
 ) -> Any:
     """Build a lazy Dask array for CDCONF='M' identity copy with per-block validation."""
-    import dask.array as da
-
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         obj, v_axis, ((surface_pressure, False),)
     )
@@ -984,7 +974,7 @@ def map_lazy_model_level_identity(
         + (primary.chunks[v_axis],)
         + non_v_chunks[v_axis:]
     )
-    return da.map_blocks(
+    return map_blocks_with_context(
         _lazy_identity_block,
         primary,
         aligned_aux[0],
@@ -1020,8 +1010,6 @@ def map_lazy_conservative_remap(
     positive_definite: bool,
 ) -> Any:
     """Build a lazy Dask array for conservative vertical remapping via ``map_blocks``."""
-    import dask.array as da
-
     items: list[tuple[Any, bool]] = []
     has_ps_src = src_mode == "hybrid" and ps_src is not None
     if has_ps_src:
@@ -1072,7 +1060,7 @@ def map_lazy_conservative_remap(
         ordered_aux.append(_broadcast_1d_lazy(p_tgt_obj))
 
     out_chunks = non_v_chunks[:v_axis] + ((int(nout),),) + non_v_chunks[v_axis:]
-    return da.map_blocks(
+    return map_blocks_with_context(
         _lazy_conservative_block,
         primary,
         *ordered_aux,
@@ -1180,8 +1168,6 @@ def map_lazy_relative_humidity(
     ps: Any | None = None,
 ) -> Any:
     """Build a lazy Dask array for ``GPRH`` relative humidity via ``map_blocks``."""
-    import dask.array as da
-
     has_p_nd = p_nd is not None
     has_ps = ps is not None and not has_p_nd
     items: list[tuple[Any, bool]] = [(specific_humidity, True)]
@@ -1196,7 +1182,7 @@ def map_lazy_relative_humidity(
         + (primary.chunks[v_axis],)
         + non_v_chunks[v_axis:]
     )
-    return da.map_blocks(
+    return map_blocks_with_context(
         _lazy_rh_block,
         primary,
         *aligned_aux,
@@ -1274,8 +1260,6 @@ def map_lazy_fpps_terrain_ps(
     constants: Any = None,
 ) -> Any:
     """Build a lazy Dask surface-pressure array for changed-orography 927 ``fpps_terrain_ps``."""
-    import dask.array as da
-
     has_q = q is not None
     items: list[tuple[Any, bool]] = [
         (surface_pressure, False),
@@ -1286,7 +1270,7 @@ def map_lazy_fpps_terrain_ps(
         items.append((q, True))
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(temperature, v_axis, items)
-    return da.map_blocks(
+    return map_blocks_with_context(
         _lazy_fpps_terrain_ps_block,
         primary,
         *aligned_aux,
@@ -1449,8 +1433,6 @@ def map_lazy_srh(
     storm_v: Any | None = None,
 ) -> tuple[Any, Any, Any]:
     """Build lazy Dask surface arrays ``(srh, storm_u, storm_v)`` for ``diagnose_srh``."""
-    import dask.array as da
-
     items: list[tuple[Any, bool]] = [(v, True), (orography, False)]
     has_q = specific_humidity is not None and not use_geop
     has_p = pressure is not None and use_geop
@@ -1476,7 +1458,7 @@ def map_lazy_srh(
         items.append((storm_v, False))
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(u, v_axis, items)
-    stacked = da.map_blocks(
+    stacked = map_blocks_with_context(
         _lazy_srh_block,
         primary,
         *aligned_aux,

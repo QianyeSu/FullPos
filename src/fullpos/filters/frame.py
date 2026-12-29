@@ -28,7 +28,12 @@ from .._grid_utils import (
     _referenced_grid_mapping_names,
     is_grid_mapping_coord,
 )
-from .._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from .._resource_budget import (
+    OperatorCostProfile,
+    map_blocks_with_context,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..grids import (
     CurvilinearGrid,
@@ -556,7 +561,9 @@ def _run_frame_op(
             map_kwargs["drop_axis"] = d_in.ndim - 1
         elif n_tail == 1 and len(out_spatial_shape) == 2:
             map_kwargs["new_axis"] = d_in.ndim
-        return dask_da.map_blocks(_block, d_in, **map_kwargs)
+        return map_blocks_with_context(
+            _block, d_in, context_num_threads=num_threads, **map_kwargs
+        )
 
     return _eval_block(np.asarray(data), lead_shape)
 

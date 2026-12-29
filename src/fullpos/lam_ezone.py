@@ -28,6 +28,7 @@ from ._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
     can_monolithic_auto_slab,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -345,7 +346,7 @@ def _run_ezone_lazy_slabbed(
 
     d_in = darr.rechunk(rechunk_spec) if rechunk_spec else darr
     out_chunks = d_in.chunks[:-2] + ((int(out_ny),), (int(out_nx),))
-    return dask_da.map_blocks(
+    return map_blocks_with_context(
         blk_fn,
         d_in,
         chunks=out_chunks,

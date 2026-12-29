@@ -41,6 +41,7 @@ from ._resource_budget import (
     _validate_chunk_size_arg,
     can_monolithic_auto_slab,
     has_explicit_slab_override,
+    map_blocks_with_context,
     probe_hardware_snapshot,
     resolve_slab_chunk_size,
     scoped_threads,
@@ -3555,10 +3556,10 @@ class LamSpectralTransform:
             map_args = (d_in, v_d)
 
         if n_outputs == 1:
-            return dask_da.map_blocks(
+            return map_blocks_with_context(
                 blk_fn, d_in, chunks=d_in.chunks, dtype=out_dtype, meta=np.empty((), dtype=out_dtype)
             )
-        stacked = dask_da.map_blocks(
+        stacked = map_blocks_with_context(
             blk_fn,
             *map_args,
             new_axis=0,

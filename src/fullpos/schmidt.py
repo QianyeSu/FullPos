@@ -40,6 +40,7 @@ from ._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
     can_monolithic_auto_slab,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -598,7 +599,7 @@ def _map_blocks_schmidt_single(
         kwargs["drop_axis"] = [d_ready.ndim - 1]
     elif src_hndim == 1 and len(out_cols) == 2:
         kwargs["new_axis"] = [d_ready.ndim]
-    return dask_da.map_blocks(blk_fn, d_ready, **kwargs)
+    return map_blocks_with_context(blk_fn, d_ready, **kwargs)
 
 
 def _map_blocks_schmidt_pair(
@@ -631,7 +632,7 @@ def _map_blocks_schmidt_pair(
         kwargs["new_axis"] = [0, u_ready.ndim + 1]
     else:
         kwargs["new_axis"] = [0]
-    stacked = dask_da.map_blocks(blk_fn, u_ready, v_ready, **kwargs)
+    stacked = map_blocks_with_context(blk_fn, u_ready, v_ready, **kwargs)
     return stacked[0], stacked[1]
 
 

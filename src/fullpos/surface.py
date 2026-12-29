@@ -32,6 +32,7 @@ from ._resource_budget import (
     _validate_chunk_size_arg,
     can_monolithic_auto_slab,
     coerce_planner_policy,
+    map_blocks_with_context,
     resolve_slab_chunk_size,
     scoped_threads,
 )
@@ -349,9 +350,10 @@ def _lazy_masked_regrid_array(
         map_args.append(sm_d)
     if tm_d is not None:
         map_args.append(tm_d)
-    out_d = dask_da.map_blocks(
+    out_d = map_blocks_with_context(
         _run_block,
         *map_args,
+        context_budget=budget,
         dtype=val_dtype,
         chunks=out_chunks,
         drop_axis=drop_axis,
@@ -1314,14 +1316,14 @@ def _lazy_map_aligned_arrays(
             return fn(*full_blocks)
 
         if out_keys_len is not None:
-            return dask_da.map_blocks(
+            return map_blocks_with_context(
                 _unk_blk,
                 *dask_slots,
                 dtype=out_dtype,
                 chunks=((out_keys_len,), *eff_chunks),
                 new_axis=0,
             )
-        return dask_da.map_blocks(_unk_blk, *dask_slots, dtype=out_dtype, chunks=eff_chunks)
+        return map_blocks_with_context(_unk_blk, *dask_slots, dtype=out_dtype, chunks=eff_chunks)
     dask_items = [a for a in arrays if is_dask_array(a)]
     d_primary = max(dask_items, key=lambda x: x.ndim)
     raw_chunks = d_primary.chunks if target_chunks is None else target_chunks
@@ -1351,14 +1353,14 @@ def _lazy_map_aligned_arrays(
             da_item = da_item.rechunk(eff_chunks)
         aligned.append(da_item)
     if out_keys_len is not None:
-        return dask_da.map_blocks(
+        return map_blocks_with_context(
             fn,
             *aligned,
             dtype=out_dtype,
             chunks=((out_keys_len,), *eff_chunks),
             new_axis=0,
         )
-    return dask_da.map_blocks(fn, *aligned, dtype=out_dtype, chunks=eff_chunks)
+    return map_blocks_with_context(fn, *aligned, dtype=out_dtype, chunks=eff_chunks)
 
 
 def _run_dict_slabbed(
@@ -2037,7 +2039,14 @@ def _lazy_modify_precip(
             policy=policy,
         )
 
-    return dask_da.map_blocks(_blk, d_ready, dtype=work_dtype, chunks=d_ready.chunks)
+    return map_blocks_with_context(
+        _blk,
+        d_ready,
+        context_budget=budget,
+        context_policy=policy,
+        dtype=work_dtype,
+        chunks=d_ready.chunks,
+    )
 
 
 def modify_precipitation_field(
@@ -2633,11 +2642,14 @@ def diagnose_sim_ref_max(
             def _blk_with_o(rb: np.ndarray, gb: np.ndarray, ob: np.ndarray) -> np.ndarray:
                 return _run_kernel(rb, gb, ob[..., 0], -1)
 
-            return dask_da.map_blocks(
+            return map_blocks_with_context(
                 _blk_with_o,
                 r_m,
                 g_m,
                 o_d,
+                context_num_threads=num_threads,
+                context_budget=budget,
+                context_policy=policy,
                 dtype=work_dtype,
                 chunks=lead_chunks,
                 drop_axis=r_m.ndim - 1,
@@ -2646,10 +2658,13 @@ def diagnose_sim_ref_max(
         def _blk_no_o(rb: np.ndarray, gb: np.ndarray) -> np.ndarray:
             return _run_kernel(rb, gb, None, -1)
 
-        return dask_da.map_blocks(
+        return map_blocks_with_context(
             _blk_no_o,
             r_m,
             g_m,
+            context_num_threads=num_threads,
+            context_budget=budget,
+            context_policy=policy,
             dtype=work_dtype,
             chunks=lead_chunks,
             drop_axis=r_m.ndim - 1,

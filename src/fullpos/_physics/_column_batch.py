@@ -13,6 +13,7 @@ import numpy as np
 from .._resource_budget import (
     PlannerPolicy,
     ResourceBudget,
+    map_blocks_with_context,
     resource_budget,
     scoped_threads,
 )
@@ -368,7 +369,7 @@ def _build_unknown_chunk_outputs(
         out_tuple = run_block(blk_full, blk_half, blk_sfc, v_axis, blk_sp)
         return _pack_boxed_tuple(out_tuple, primary_ndim)
 
-    packed = lazy_da.map_blocks(
+    packed = map_blocks_with_context(
         _pack_block,
         *lazy_slots,
         dtype=object,
@@ -384,7 +385,7 @@ def _build_unknown_chunk_outputs(
             return _unpack_boxed_slot(pack_blk, _idx)
 
         if kind == "sfc":
-            out_arrays[key] = lazy_da.map_blocks(
+            out_arrays[key] = map_blocks_with_context(
                 _unpack_slot,
                 packed,
                 dtype=out_dtype,
@@ -394,7 +395,7 @@ def _build_unknown_chunk_outputs(
             )
         elif kind == "sub":
             assert subcolumn_count is not None
-            out_arrays[key] = lazy_da.map_blocks(
+            out_arrays[key] = map_blocks_with_context(
                 _unpack_slot,
                 packed,
                 dtype=out_dtype,
@@ -404,7 +405,7 @@ def _build_unknown_chunk_outputs(
             )
         else:
             target_chunks = full_chunks if kind == "full" else half_chunks
-            out_arrays[key] = lazy_da.map_blocks(
+            out_arrays[key] = map_blocks_with_context(
                 _unpack_slot,
                 packed,
                 dtype=out_dtype,
