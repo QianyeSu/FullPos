@@ -12,7 +12,9 @@ use fullpos_physics::cloud_optics::{
 use fullpos_physics::convection::cape_plume::diagnose_cape_cin_batch_with_constants;
 use fullpos_physics::convection::updraft::diagnose_convective_ascent_batch_with_constants;
 use fullpos_physics::eddy_diffusivity::diagnose_eddy_diffusivity_batch_with_constants;
-use fullpos_physics::gravity_wave::orographic::diagnose_sso_setup_batch_with_constants;
+use fullpos_physics::gravity_wave::orographic::{
+    diagnose_sso_drag_batch_with_constants, diagnose_sso_setup_batch_with_constants,
+};
 
 const TEST_NCOLS: &[usize] = &[1, 17, 257];
 
@@ -420,6 +422,102 @@ fn check_eddy_diffusivity_parity<T: FullposFloat>() {
             assert_2d_col_parity(&batch.cfh, &single.cfh, nlev, ncol, col, "cfh");
             assert_eq!(batch.k_trop[col], single.k_trop[0], "k_trop col={col}");
         }
+
+        // Sub-case exercising optional 3D inputs (`phr_lw`, `phr_sw`, `pri`) with
+        // `pbl_type == 2` stratocumulus columns so radiative cooling enters `zdradflx`.
+        let mut phr_lw = vec![T::from_f64(0.0); nlev * ncol];
+        let mut phr_sw = vec![T::from_f64(0.0); nlev * ncol];
+        let mut pri = vec![T::from_f64(0.0); nlev * ncol];
+        let mut pbl_type_opt = pbl_type.clone();
+        for col in 0..ncol {
+            if ncol == 1 || col % 2 == 0 {
+                pbl_type_opt[col] = 2;
+            }
+            for k in 0..nlev {
+                let frac = k as f64 / nlev as f64;
+                phr_lw[k * ncol + col] =
+                    T::from_f64(-1.8e-4 * (0.5 + frac) - 1.5e-5 * (col % 5) as f64);
+                phr_sw[k * ncol + col] =
+                    T::from_f64(4.0e-5 * (1.0 - 0.5 * frac) + 5.0e-6 * (col % 3) as f64);
+                pri[k * ncol + col] = T::from_f64(-0.15 + 0.6 * frac + 0.05 * (col % 7) as f64);
+            }
+        }
+
+        let batch_opt = diagnose_eddy_diffusivity_batch_with_constants(
+            &u,
+            &v,
+            &t,
+            &q,
+            &p_full,
+            &geom_full,
+            &cptgz,
+            Some(&phr_lw),
+            Some(&phr_sw),
+            Some(&pri),
+            &p_half,
+            &geom_half,
+            &z0m,
+            &kmfl,
+            &khfl,
+            &kqfl,
+            &khvfl,
+            None,
+            &k_inv,
+            &k_cbase,
+            &k_ctop,
+            &pbl_type_opt,
+            nlev,
+            ncol,
+            None,
+            None,
+            None,
+        )
+        .expect("eddy_diffusivity optional-3d batch should succeed");
+
+        for col in 0..ncol {
+            let lw_col = extract_col(&phr_lw, nlev, ncol, col);
+            let sw_col = extract_col(&phr_sw, nlev, ncol, col);
+            let pri_col = extract_col(&pri, nlev, ncol, col);
+            let single_opt = diagnose_eddy_diffusivity_batch_with_constants(
+                &extract_col(&u, nlev, ncol, col),
+                &extract_col(&v, nlev, ncol, col),
+                &extract_col(&t, nlev, ncol, col),
+                &extract_col(&q, nlev, ncol, col),
+                &extract_col(&p_full, nlev, ncol, col),
+                &extract_col(&geom_full, nlev, ncol, col),
+                &extract_col(&cptgz, nlev, ncol, col),
+                Some(&lw_col),
+                Some(&sw_col),
+                Some(&pri_col),
+                &extract_col(&p_half, nlev + 1, ncol, col),
+                &extract_col(&geom_half, nlev + 1, ncol, col),
+                &[z0m[col]],
+                &[kmfl[col]],
+                &[khfl[col]],
+                &[kqfl[col]],
+                &[khvfl[col]],
+                None,
+                &[k_inv[col]],
+                &[k_cbase[col]],
+                &[k_ctop[col]],
+                &[pbl_type_opt[col]],
+                nlev,
+                1,
+                None,
+                None,
+                None,
+            )
+            .expect("eddy_diffusivity optional-3d single col should succeed");
+
+            assert_2d_col_parity(&batch_opt.km, &single_opt.km, nlev, ncol, col, "opt.km");
+            assert_2d_col_parity(&batch_opt.kh, &single_opt.kh, nlev, ncol, col, "opt.kh");
+            assert_2d_col_parity(&batch_opt.cfm, &single_opt.cfm, nlev, ncol, col, "opt.cfm");
+            assert_2d_col_parity(&batch_opt.cfh, &single_opt.cfh, nlev, ncol, col, "opt.cfh");
+            assert_eq!(
+                batch_opt.k_trop[col], single_opt.k_trop[0],
+                "opt.k_trop col={col}"
+            );
+        }
     }
 }
 
@@ -522,6 +620,99 @@ fn check_sso_setup_parity<T: FullposFloat>() {
 fn regression_sso_setup_micro_tile_parity_f64_and_f32() {
     check_sso_setup_parity::<f64>();
     check_sso_setup_parity::<f32>();
+}
+
+fn check_sso_drag_parity<T: FullposFloat>() {
+    let nlev = 24;
+    for &ncol in TEST_NCOLS {
+        let mut p_h = vec![T::from_f64(0.0); (nlev + 1) * ncol];
+        let mut p = vec![T::from_f64(0.0); nlev * ncol];
+        let mut geom = vec![T::from_f64(0.0); nlev * ncol];
+        let mut t = vec![T::from_f64(0.0); nlev * ncol];
+        let mut u = vec![T::from_f64(0.0); nlev * ncol];
+        let mut v = vec![T::from_f64(0.0); nlev * ncol];
+        let mut hstd = vec![T::from_f64(0.0); ncol];
+        let mut gamma = vec![T::from_f64(0.0); ncol];
+        let mut theta = vec![T::from_f64(0.0); ncol];
+        let mut sig = vec![T::from_f64(0.0); ncol];
+
+        for col in 0..ncol {
+            let (pc, phc, tc, _, gc, _) = build_hydrostatic_column(nlev, col);
+            // Mix inactive (`hstd <= 50 m`) and active (`hstd > 50 m`) columns across subtiles.
+            hstd[col] = T::from_f64(if col % 5 == 0 {
+                25.0
+            } else {
+                160.0 + 30.0 * (col % 6) as f64
+            });
+            gamma[col] = T::from_f64(0.3 + 0.1 * (col % 5) as f64);
+            theta[col] = T::from_f64(0.2 * (col % 8) as f64);
+            sig[col] = T::from_f64(0.015 + 0.004 * (col % 5) as f64);
+
+            for k in 0..nlev {
+                let frac = k as f64 / nlev as f64;
+                p[k * ncol + col] = T::from_f64(pc[k]);
+                geom[k * ncol + col] = T::from_f64(gc[k]);
+                t[k * ncol + col] = T::from_f64(tc[k]);
+                u[k * ncol + col] = T::from_f64(15.0 * (1.0 - 0.3 * frac) + 0.5 * (col % 5) as f64);
+                v[k * ncol + col] = T::from_f64(4.0 * (0.5 - frac) + 0.3 * (col % 4) as f64);
+            }
+            for k in 0..=nlev {
+                p_h[k * ncol + col] = T::from_f64(phc[k]);
+            }
+            inject_nonfinite_pattern(col, nlev, &mut v, ncol);
+        }
+
+        let batch = diagnose_sso_drag_batch_with_constants(
+            &p_h, &p, &geom, &t, &u, &v, &hstd, &gamma, &theta, &sig, None, nlev, ncol, None, None,
+        )
+        .expect("sso_drag batch should succeed");
+
+        for col in 0..ncol {
+            let single = diagnose_sso_drag_batch_with_constants(
+                &extract_col(&p_h, nlev + 1, ncol, col),
+                &extract_col(&p, nlev, ncol, col),
+                &extract_col(&geom, nlev, ncol, col),
+                &extract_col(&t, nlev, ncol, col),
+                &extract_col(&u, nlev, ncol, col),
+                &extract_col(&v, nlev, ncol, col),
+                &[hstd[col]],
+                &[gamma[col]],
+                &[theta[col]],
+                &[sig[col]],
+                None,
+                nlev,
+                1,
+                None,
+                None,
+            )
+            .expect("sso_drag single col should succeed");
+
+            assert_2d_col_parity(&batch.soteu, &single.soteu, nlev, ncol, col, "drag.soteu");
+            assert_2d_col_parity(&batch.sotev, &single.sotev, nlev, ncol, col, "drag.sotev");
+            assert_2d_col_parity(
+                &batch.sobeta,
+                &single.sobeta,
+                nlev,
+                ncol,
+                col,
+                "drag.sobeta",
+            );
+            assert_2d_col_parity(&batch.tau, &single.tau, nlev + 1, ncol, col, "drag.tau");
+            assert_eq!(batch.kkenvh[col], single.kkenvh[0], "drag.kkenvh col={col}");
+            assert_eq!(
+                batch.kkcrith[col], single.kkcrith[0],
+                "drag.kkcrith col={col}"
+            );
+            assert_eq!(batch.kcrit[col], single.kcrit[0], "drag.kcrit col={col}");
+            assert_eq!(batch.ldgwd[col], single.ldgwd[0], "drag.ldgwd col={col}");
+        }
+    }
+}
+
+#[test]
+fn regression_sso_drag_micro_tile_parity_f64_and_f32() {
+    check_sso_drag_parity::<f64>();
+    check_sso_drag_parity::<f32>();
 }
 
 // =========================================================================

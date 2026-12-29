@@ -466,8 +466,8 @@ fn gwsetup_col<C: ThermoConstSource, G: GravityWaveConstSource>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gwprofil_col<G: GravityWaveConstSource, T: FullposFloat>(
-    p_h: &[T],
+fn gwprofil_col<G: GravityWaveConstSource>(
+    p_h: &[f64],
     rho: &[f64],
     stab: &[f64],
     vph: &[f64],
@@ -481,8 +481,6 @@ fn gwprofil_col<G: GravityWaveConstSource, T: FullposFloat>(
     kkenvh: usize,
     kknu2: usize,
     nlev: usize,
-    ncol: usize,
-    j: usize,
     gc: G,
 ) {
     let zkdrag = gc.zkdrag();
@@ -521,10 +519,10 @@ fn gwprofil_col<G: GravityWaveConstSource, T: FullposFloat>(
 
     let tau_envh = tau[kkenvh];
     let tau_crith = tau[kkcrith];
-    let zdelpt = p_h[kkcrith * ncol + j].to_f64() - p_h[kkenvh * ncol + j].to_f64();
+    let zdelpt = p_h[kkcrith] - p_h[kkenvh];
     if zdelpt != 0.0 {
         for k in (kkcrith + 1)..kkenvh {
-            let zdelp = p_h[k * ncol + j].to_f64() - p_h[kkenvh * ncol + j].to_f64();
+            let zdelp = p_h[k] - p_h[kkenvh];
             tau[k] = tau_envh + (tau_crith - tau_envh) * zdelp / zdelpt;
         }
     }
@@ -973,6 +971,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
     let tiles = split_col_tiles(&mut out.tau, nlev + 1, ncol, tile_cols)?;
 
     struct GwprofilScratch {
+        ph_col: Vec<f64>,
         rho_col: Vec<f64>,
         stab_col: Vec<f64>,
         vph_col: Vec<f64>,
@@ -983,6 +982,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
     impl GwprofilScratch {
         fn new(nlev: usize) -> Self {
             Self {
+                ph_col: vec![0.0_f64; nlev + 1],
                 rho_col: vec![0.0_f64; nlev + 1],
                 stab_col: vec![0.0_f64; nlev + 1],
                 vph_col: vec![0.0_f64; nlev + 1],
@@ -1011,6 +1011,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
 
                 for k in 0..=nlev {
                     let idx = k * ncol + j;
+                    sc.ph_col[k] = p_h[idx].to_f64();
                     sc.rho_col[k] = rho[idx].to_f64();
                     sc.stab_col[k] = stab[idx].to_f64();
                     sc.vph_col[k] = vph[idx].to_f64();
@@ -1022,7 +1023,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                 let active = ld_gwd.map_or(hstd_j > gc.sso_active_hstd_min_m(), |m| m[j]);
                 if active {
                     gwprofil_col(
-                        p_h,
+                        &sc.ph_col,
                         &sc.rho_col,
                         &sc.stab_col,
                         &sc.vph_col,
@@ -1036,8 +1037,6 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                         kkenvh[j] as usize,
                         kknu2[j] as usize,
                         nlev,
-                        ncol,
-                        j,
                         gc,
                     );
                 }
@@ -1295,7 +1294,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                         * sc.stab[nlev].sqrt();
 
                     gwprofil_col(
-                        p_h,
+                        ph_col,
                         &sc.rho,
                         &sc.stab,
                         &sc.vph,
@@ -1309,8 +1308,6 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                         s.kkenvh,
                         s.kknu2,
                         nlev,
-                        ncol,
-                        j,
                         gc,
                     );
 
