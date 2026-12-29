@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
-from .._units import convert_to_si, merge_pint_context
+from .._units import convert_to_si, is_pint_dataarray, merge_pint_context
 from .._vertical._stream_dispatch import detect_vertical_dim, resolve_leading_slab_chunks
 from .._vertical.config import _ConfigMixin, _check_nonneg, _check_pos, _coerce_config_obj
 from .._vertical.constants import (
@@ -193,7 +193,11 @@ def _format_pbl_history(
 def _apply_field_attrs(out: Any, field_name: str, *, keep_attrs: bool) -> Any:
     if is_dataarray(out):
         if keep_attrs and field_name in _PBL_FIELD_ATTRS:
-            out.attrs.update(_PBL_FIELD_ATTRS[field_name])
+            attrs = _PBL_FIELD_ATTRS[field_name]
+            if is_pint_dataarray(out):
+                out.attrs.update({k: v for k, v in attrs.items() if k != "units"})
+            else:
+                out.attrs.update(attrs)
         if out.name != field_name:
             out = out.rename(field_name)
     return out

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._resource_budget import scoped_threads
-from .._units import convert_to_si, merge_pint_context, wrap_pint_output
+from .._units import convert_to_si, extract_pint_context, merge_pint_context, wrap_pint_output
 from .._xarray_compat import import_xarray, is_dataarray
 from ..grids import GaussianGrid
 from ..metadata import append_history
@@ -2377,6 +2377,11 @@ def gpept(
     if theta is not None:
         theta, th_pint = convert_to_si(theta, "temperature", name="theta")
         pint_ctx = merge_pint_context(pint_ctx, th_pint)
+    pint_ctx = merge_pint_context(
+        pint_ctx,
+        extract_pint_context(pressure),
+        extract_pint_context(surface_pressure),
+    )
     if is_dataarray(temperature):
         xr_mod = import_xarray()
         if theta is not None and is_dataarray(theta):
@@ -2419,7 +2424,7 @@ def gpept(
                     else _fn(t_f, _p, theta=f_fs[0], lneige=bool(lneige), constants=tc)
                 ),
             )
-        return _wrap_thermo_field_da(
+        out_da = _wrap_thermo_field_da(
             temperature,
             out,
             name="theta_e",
@@ -2430,6 +2435,7 @@ def gpept(
             constants=tc,
             coords=temperature.coords,
         )
+        return wrap_pint_output(out_da, pint_ctx, "K")
 
     t_arr = np.asarray(temperature)
     if t_arr.ndim < 2:
@@ -2441,7 +2447,7 @@ def gpept(
         else np.dtype(np.float64)
     )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        return _run_per_col_thermo(
+        res = _run_per_col_thermo(
             t_arr,
             fields=(th_arr,),
             out_dtype=out_dtype,
@@ -2457,6 +2463,7 @@ def gpept(
                 else _fn(t_2d, ak_1d, bk_1d, ps_1d, theta=f_2ds[0], lneige=bool(lneige), constants=tc)
             ),
         )
+    return wrap_pint_output(res, pint_ctx, "K")
 
 
 def gpiet(
@@ -2641,7 +2648,7 @@ def ctvtot(
                     assert res is not None
                     res[tuple(selection.get(str(d), slice(None)) for d in temperature.dims)] = r_b
         assert res is not None
-        return _wrap_thermo_field_da(
+        out_da = _wrap_thermo_field_da(
             temperature,
             res,
             name="tv" if to_virtual else "t",
@@ -2652,6 +2659,7 @@ def ctvtot(
             constants=tc,
             coords=temperature.coords,
         )
+        return wrap_pint_output(out_da, pint_ctx, "K")
 
     t_arr = np.asarray(temperature)
     q_arr = np.asarray(specific_humidity)
@@ -2673,10 +2681,11 @@ def ctvtot(
         if batch_elems >= max(1, int(t_arr.size)):
             t_c = _ensure_c_typed(t_arr, out_dtype)
             q_c = _ensure_c_typed(q_arr, out_dtype)
-            return np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+            out = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+            return wrap_pint_output(out, pint_ctx, "K")
         out = np.empty(t_arr.shape, dtype=out_dtype)
         for nd_sl, _, _ in _iter_contiguous_col_slices(t_arr.shape, batch_elems):
             t_c = _ensure_c_typed(t_arr[nd_sl], out_dtype)
             q_c = _ensure_c_typed(q_arr[nd_sl], out_dtype)
             out[nd_sl] = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
-        return out
+        return wrap_pint_output(out, pint_ctx, "K")

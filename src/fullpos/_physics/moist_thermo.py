@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
-from .._units import is_pint_quantity
+from .._units import is_pint_dataarray, is_pint_quantity
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..native import load_native_fn
@@ -200,7 +200,10 @@ def _prepare_pointwise_inputs(
 
 def _set_da_attrs(obj: Any, attrs: dict[str, str]) -> None:
     if is_dataarray(obj):
-        obj.attrs.update(attrs)
+        if is_pint_dataarray(obj):
+            obj.attrs.update({k: v for k, v in attrs.items() if k != "units"})
+        else:
+            obj.attrs.update(attrs)
 
 
 def diagnose_satur(

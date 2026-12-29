@@ -40,6 +40,7 @@ from .._vertical.constants import (
 from .._units import (
     PintContext,
     convert_to_si,
+    is_pint_dataarray,
     merge_pint_context,
     wrap_pint_output,
 )
@@ -116,7 +117,11 @@ def _apply_dict_field_attrs(
     for key, val in result.items():
         if is_dataarray(val):
             if keep_attrs and key in field_attrs:
-                val.attrs.update(field_attrs[key])
+                attrs = field_attrs[key]
+                if is_pint_dataarray(val):
+                    val.attrs.update({k: v for k, v in attrs.items() if k != "units"})
+                else:
+                    val.attrs.update(attrs)
             if val.name != key:
                 result[key] = val.rename(key)
     return result

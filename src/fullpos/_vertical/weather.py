@@ -192,21 +192,26 @@ def _resolve_surface_z_sfc_obj(
     if z_sfc is not None and orography_geopotential is not None:
         raise ValueError("pass either z_sfc (m) or orography_geopotential (m2 s-2), not both")
     if z_sfc is not None:
-        return ds[z_sfc] if (ds is not None and isinstance(z_sfc, str)) else z_sfc
+        obj = ds[z_sfc] if (ds is not None and isinstance(z_sfc, str)) else z_sfc
+        obj, _ = convert_to_si(obj, "height", name="z_sfc")
+        return obj
     if orography_geopotential is not None:
         obj = (
             ds[orography_geopotential]
             if (ds is not None and isinstance(orography_geopotential, str))
             else orography_geopotential
         )
+        obj, _ = convert_to_si(obj, "geopotential", name="orography_geopotential")
         return obj / g_val if is_dataarray(obj) else (np.asarray(obj) / g_val)
     if ds is not None:
         for name in ("z_sfc", "orog", "surface_altitude", "hgt_sfc"):
             if name in ds.data_vars and (vert_dim is None or vert_dim not in ds[name].dims):
-                return ds[name]
+                obj, _ = convert_to_si(ds[name], "height", name=name)
+                return obj
         for geop_name in ("z", "phis", "PHIS", "fis", "surface_geopotential", "orography_geopotential"):
             if geop_name in ds.data_vars and (vert_dim is None or vert_dim not in ds[geop_name].dims):
-                return ds[geop_name] / g_val
+                obj, _ = convert_to_si(ds[geop_name], "geopotential", name=geop_name)
+                return obj / g_val
     return None
 
 

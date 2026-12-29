@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
-from .._units import is_pint_quantity
+from .._units import is_pint_dataarray, is_pint_quantity
 from .._vertical._stream_dispatch import resolve_leading_slab_chunks
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
@@ -258,9 +258,11 @@ def _run_3bin_surface_emission(
         out = xr_mod.concat([b0, b1, b2], dim="bin").assign_coords(bin=list(bin_names))
         out = out.rename(out_name)
         if keep_attrs:
-            out.attrs = dict(_AERO_FIELD_ATTRS[out_name])
+            attrs = dict(_AERO_FIELD_ATTRS[out_name])
+            if is_pint_dataarray(out):
+                attrs.pop("units", None)
             out.attrs = append_history(
-                out.attrs, format_history_with_constants(history_op, resolved_constants)
+                attrs, format_history_with_constants(history_op, resolved_constants)
             )
         else:
             out.attrs = {}

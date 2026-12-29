@@ -555,7 +555,342 @@ def test_pint_xarray_dataarray_roundtrip() -> None:
     assert isinstance(out_da, xr.DataArray)
     assert isinstance(out_da.data, ureg.Quantity)
     assert out_da.data._REGISTRY is ureg
+    assert "units" not in out_da.attrs
     np.testing.assert_allclose(out_da.data.to("kg / kg").magnitude, ref, rtol=1e-12, atol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# 5b. Review regression tests: height case, normalization, Pint invariants,
+#     column-batch cache keys, vertical Pint propagation, sibling gaps, CF exp
+# ---------------------------------------------------------------------------
+
+
+def test_height_case_sensitivity_megameter_vs_millimeter() -> None:
+    scale_mm, off_mm = resolve_unit_conversion("mm", "height", name="z")
+    scale_megam, off_megam = resolve_unit_conversion("Mm", "height", name="z")
+    assert scale_mm == pytest.approx(1e-3)
+    assert off_mm == 0.0
+    assert scale_megam == pytest.approx(1e6)
+    assert off_megam == 0.0
+
+    # Without pint loaded, case-ambiguous uppercase SI symbols must not silently alias lowercase
+    code = """
+import sys
+from fullpos._units import resolve_unit_conversion
+assert "pint" not in sys.modules
+assert resolve_unit_conversion("mm", "height", name="z") == (1e-3, 0.0)
+assert resolve_unit_conversion("Mm", "height", name="z") == (1e6, 0.0)
+for bad in ("MM", "KM", "CM"):
+    try:
+        resolve_unit_conversion(bad, "height", name="z")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError(f"expected ValueError for {bad!r}")
+"""
+    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+def test_spaced_slash_udunits_dot_and_space_temperature_normalization() -> None:
+    assert resolve_unit_conversion("g / kg", "specific_humidity", name="q") == (pytest.approx(1e-3), 0.0)
+    assert resolve_unit_conversion("kg / kg", "specific_humidity", name="q") == (pytest.approx(1.0), 0.0)
+    assert resolve_unit_conversion("kg.kg-1", "specific_humidity", name="q") == (pytest.approx(1.0), 0.0)
+    assert resolve_unit_conversion("m / s", "wind_speed", name="u") == (pytest.approx(1.0), 0.0)
+    assert resolve_unit_conversion("m.s-1", "wind_speed", name="u") == (pytest.approx(1.0), 0.0)
+    assert resolve_unit_conversion("m·s-1", "wind_speed", name="u") == (pytest.approx(1.0), 0.0)
+    assert resolve_unit_conversion("m2 / s2", "geopotential", name="z") == (pytest.approx(1.0), 0.0)
+    assert resolve_unit_conversion("m2.s-2", "geopotential", name="z") == (pytest.approx(1.0), 0.0)
+    assert resolve_unit_conversion("degrees c", "temperature", name="t") == (pytest.approx(1.0), pytest.approx(273.15))
+    assert resolve_unit_conversion("degree c", "temperature", name="t") == (pytest.approx(1.0), pytest.approx(273.15))
+    s_f, o_f = resolve_unit_conversion("degrees f", "temperature", name="t")
+    assert 32.0 * s_f + o_f == pytest.approx(273.15)
+    s_f2, o_f2 = resolve_unit_conversion("degree f", "temperature", name="t")
+    assert 32.0 * s_f2 + o_f2 == pytest.approx(273.15)
+
+
+def test_pint_dataarray_outputs_preserve_no_units_attr_invariant() -> None:
+    pint = pytest.importorskip("pint")
+    import fullpos.physics as fpp
+
+    ureg = pint.UnitRegistry()
+    ny, nx = 2, 3
+
+    p_da = xr.DataArray(ureg.Quantity(np.full((ny, nx), 850.0), "hPa"), dims=("y", "x"))
+    t_da = xr.DataArray(ureg.Quantity(np.full((ny, nx), 15.0), "degC"), dims=("y", "x"))
+    q_da = xr.DataArray(ureg.Quantity(np.full((ny, nx), 12.0), "g / kg"), dims=("y", "x"))
+
+    # moist_thermo: diagnose_cuadjtq & diagnose_lcl
+    t_adj, q_adj = fpp.diagnose_cuadjtq(p_da, t_da, q_da)
+    for da in (t_adj, q_adj):
+        assert isinstance(da.data, ureg.Quantity)
+        assert "units" not in da.attrs
+
+    p_lcl, t_lcl = fpp.diagnose_lcl(p_da, t_da, q_da)
+    for da in (p_lcl, t_lcl):
+        assert isinstance(da.data, ureg.Quantity)
+        assert "units" not in da.attrs
+
+    # surface_layer: diagnose_sea_roughness
+    u_da = xr.DataArray(ureg.Quantity(np.full((ny, nx), 10.0), "m / s"), dims=("y", "x"))
+    u_star_da = xr.DataArray(ureg.Quantity(np.full((ny, nx), 0.3), "m / s"), dims=("y", "x"))
+    sr = fpp.diagnose_sea_roughness(u_star_da)
+    for da in sr:
+        assert isinstance(da.data, ureg.Quantity)
+        assert "units" not in da.attrs
+
+    # aerosol: diagnose_sea_salt_emission (_run_3bin_surface_emission)
+    ss = fpp.diagnose_sea_salt_emission(
+        u_da,
+        xr.DataArray(np.zeros((ny, nx)), dims=("y", "x")),
+        xr.DataArray(np.zeros((ny, nx)), dims=("y", "x")),
+        xr.DataArray(np.zeros((ny, nx)), dims=("y", "x")),
+        t_da,
+        xr.DataArray(np.full((ny, nx), 0.8), dims=("y", "x")),
+    )
+    assert isinstance(ss.data, ureg.Quantity)
+    assert "units" not in ss.attrs
+
+    # pbl: diagnose_eis (_apply_dict_attrs)
+    eis = fpp.diagnose_eis(
+        t_da,
+        q_da,
+        xr.DataArray(ureg.Quantity(np.full((ny, nx), 1013.0), "hPa"), dims=("y", "x")),
+        xr.DataArray(ureg.Quantity(np.full((ny, nx), 2.0), "degC"), dims=("y", "x")),
+        xr.DataArray(ureg.Quantity(np.full((ny, nx), 700.0), "hPa"), dims=("y", "x")),
+        xr.DataArray(ureg.Quantity(np.full((ny, nx), 30000.0), "m**2 / s**2"), dims=("y", "x")),
+    )
+    for name, da in eis.items():
+        if da.dtype.kind == "f":
+            assert isinstance(da.data, ureg.Quantity), f"{name} should be Pint-backed"
+            assert "units" not in da.attrs, f"{name} must not re-attach attrs['units']"
+
+
+def test_column_batch_cache_key_prevents_aliasing_across_unit_specs() -> None:
+    from fullpos._physics._column_batch import run_multi_field_column_op
+
+    shared_p = xr.DataArray(
+        np.full((3, 2), 850.0, dtype=np.float64),
+        dims=("level", "x"),
+        attrs={"units": "hPa"},
+    )
+    with pytest.raises(ValueError, match="temperature"):
+        run_multi_field_column_op(
+            shared_p,
+            full_items=[("p", shared_p, "float"), ("t", shared_p, "float")],
+            half_items=(),
+            sfc_items=(),
+            kernel=lambda full, _h, _s: {"out": full["p"]},
+            output_specs=[("out", "full", "float")],
+            field_attrs={"out": {"units": "Pa"}},
+            vertical_dim="level",
+            half_level_dim=None,
+            axis=0,
+            chunks=None,
+            n_fields=2,
+            operator="test_cache_alias",
+            history_op="test_cache_alias",
+            resolved_constants=None,
+            num_threads=1,
+            keep_attrs=True,
+            budget=None,
+            input_units={"p": "pressure", "t": "temperature"},
+        )
+
+
+def test_vertical_diagnostics_pint_propagation_and_wrapping() -> None:
+    pint = pytest.importorskip("pint")
+    import fullpos as fp
+    from fullpos._vertical.thermodynamics import ctvtot, gpept
+
+    ureg = pint.UnitRegistry()
+    nlev, ny, nx = 4, 2, 2
+    ak = np.array([0.0, 5000.0, 15000.0, 10000.0, 0.0], dtype=np.float64)
+    bk = np.array([0.0, 0.0, 0.1, 0.5, 1.0], dtype=np.float64)
+
+    t_vals = np.linspace(230.0, 290.0, nlev).reshape(nlev, 1, 1) * np.ones((1, ny, nx))
+    q_vals = np.full((nlev, ny, nx), 0.005, dtype=np.float64)
+    p_vals = np.array([20000.0, 50000.0, 80000.0, 95000.0], dtype=np.float64)
+    ps_vals = np.full((ny, nx), 101325.0, dtype=np.float64)
+    orog_vals = np.full((ny, nx), 1000.0, dtype=np.float64)
+
+    # 1. gpept & ctvtot wrap Pint outputs (both DataArray and raw Quantity)
+    t_da_pint = xr.DataArray(ureg.Quantity(t_vals - 273.15, "degC"), dims=("hybrid", "y", "x"))
+    q_da_pint = xr.DataArray(ureg.Quantity(q_vals * 1000.0, "g / kg"), dims=("hybrid", "y", "x"))
+    p_1d = xr.DataArray(p_vals / 100.0, dims=("hybrid",), attrs={"units": "hPa"})
+
+    te_da = gpept(t_da_pint, pressure=p_1d)
+    assert isinstance(te_da, xr.DataArray) and isinstance(te_da.data, ureg.Quantity)
+    assert "units" not in te_da.attrs
+
+    te_q = gpept(
+        ureg.Quantity(np.moveaxis(t_vals, 0, -1) - 273.15, "degC"),
+        pressure=ureg.Quantity(p_vals / 100.0, "hPa"),
+    )
+    assert isinstance(te_q, ureg.Quantity)
+    assert te_q._REGISTRY is ureg
+
+    tv_da = ctvtot(t_da_pint, q_da_pint)
+    assert isinstance(tv_da, xr.DataArray) and isinstance(tv_da.data, ureg.Quantity)
+    assert "units" not in tv_da.attrs
+
+    tv_q = ctvtot(ureg.Quantity(t_vals - 273.15, "degC"), ureg.Quantity(q_vals * 1000.0, "g / kg"))
+    assert isinstance(tv_q, ureg.Quantity)
+
+    # 2. diagnose_geopotential, diagnose_msl, diagnose_relative_humidity preserve Pint when only sp or pressure is Pint
+    t_da_plain = xr.DataArray(t_vals, dims=("hybrid", "y", "x"), attrs={"units": "K"})
+    q_da_plain = xr.DataArray(q_vals, dims=("hybrid", "y", "x"), attrs={"units": "kg kg-1"})
+    orog_da_plain = xr.DataArray(orog_vals, dims=("y", "x"), attrs={"units": "m2 s-2"})
+    ps_da_pint = xr.DataArray(ureg.Quantity(ps_vals / 100.0, "hPa"), dims=("y", "x"))
+
+    z_out = fp.diagnose_geopotential(
+        t_da_plain,
+        levels=[85000.0, 50000.0],
+        surface_pressure=ps_da_pint,
+        orography_geopotential=orog_da_plain,
+        hybrid_coefficients=(ak, bk),
+    )
+    assert isinstance(z_out.data, ureg.Quantity)
+    assert "units" not in z_out.attrs
+
+    msl_out = fp.diagnose_msl(
+        ps_da_pint,
+        orography_geopotential=orog_da_plain,
+        temperature=t_da_plain,
+        hybrid_coefficients=(ak, bk),
+    )
+    assert isinstance(msl_out.data, ureg.Quantity)
+    assert "units" not in msl_out.attrs
+
+    rh_hyb = fp.diagnose_relative_humidity(
+        t_da_plain,
+        q_da_plain,
+        surface_pressure=ps_da_pint,
+        hybrid_coefficients=(ak, bk),
+    )
+    assert isinstance(rh_hyb.data, ureg.Quantity)
+    assert "units" not in rh_hyb.attrs
+
+    p_da_pint = xr.DataArray(ureg.Quantity(p_vals / 100.0, "hPa"), dims=("hybrid",))
+    rh_pres = fp.diagnose_relative_humidity(t_da_plain, q_da_plain, pressure=p_da_pint)
+    assert isinstance(rh_pres.data, ureg.Quantity)
+    assert "units" not in rh_pres.attrs
+
+
+def test_sibling_unit_conversion_gaps() -> None:
+    pint = pytest.importorskip("pint")
+    import fullpos as fp
+    import fullpos.physics as fpp
+
+    ureg = pint.UnitRegistry()
+
+    # 1. diagnose_eqsam4clim_ifs: % RH vs fraction RH
+    nlev, ny, nx = 2, 2, 2
+    p = xr.DataArray(np.full((nlev, ny, nx), 85000.0), dims=("level", "y", "x"), attrs={"units": "Pa"})
+    t = xr.DataArray(np.full((nlev, ny, nx), 285.0), dims=("level", "y", "x"), attrs={"units": "K"})
+    rh_frac = xr.DataArray(np.full((nlev, ny, nx), 0.75), dims=("level", "y", "x"), attrs={"units": "1"})
+    rh_pct = xr.DataArray(np.full((nlev, ny, nx), 75.0), dims=("level", "y", "x"), attrs={"units": "%"})
+    rho = xr.DataArray(np.full((nlev, ny, nx), 1.1), dims=("level", "y", "x"), attrs={"units": "kg m-3"})
+    dz = xr.DataArray(np.full((nlev, ny, nx), 500.0), dims=("level", "y", "x"), attrs={"units": "m"})
+    dp = xr.DataArray(np.full((nlev, ny, nx), 5000.0), dims=("level", "y", "x"), attrs={"units": "Pa"})
+    z0 = xr.DataArray(np.full((nlev, ny, nx), 1e-9), dims=("level", "y", "x"))
+    out_frac = fpp.diagnose_eqsam4clim_ifs(
+        p, t, rho, dz, dp, rh_frac, z0, z0, z0, z0, z0, z0, vertical_dim="level"
+    )
+    out_pct = fpp.diagnose_eqsam4clim_ifs(
+        p, t, rho, dz, dp, rh_pct, z0, z0, z0, z0, z0, z0, vertical_dim="level"
+    )
+    for k in out_frac:
+        np.testing.assert_allclose(out_pct[k].values, out_frac[k].values, rtol=1e-12, atol=1e-12)
+
+    # 2. weather.py: z_sfc in km vs m for diagnose_freezing_level and diagnose_cloud_base
+    t_prof = xr.DataArray(
+        np.array([260.0, 270.0, 280.0, 290.0])[:, None, None] * np.ones((1, 2, 2)),
+        dims=("level", "y", "x"),
+        attrs={"units": "K"},
+    )
+    gh_prof = xr.DataArray(
+        np.array([4500.0, 3000.0, 1500.0, 500.0])[:, None, None] * np.ones((1, 2, 2)),
+        dims=("level", "y", "x"),
+        attrs={"units": "m"},
+    )
+    zs_m = xr.DataArray(np.full((2, 2), 200.0), dims=("y", "x"), attrs={"units": "m"})
+    zs_km = xr.DataArray(np.full((2, 2), 0.2), dims=("y", "x"), attrs={"units": "km"})
+    p_prof = xr.DataArray(
+        np.array([500.0, 700.0, 850.0, 1000.0]), dims=("level",), attrs={"units": "hPa"}
+    )
+    fl_m = fp.diagnose_freezing_level(
+        t_prof, pressure=p_prof, geopotential_height=gh_prof, z_sfc=zs_m
+    )
+    fl_km = fp.diagnose_freezing_level(
+        t_prof, pressure=p_prof, geopotential_height=gh_prof, z_sfc=zs_km
+    )
+    np.testing.assert_allclose(
+        fl_km["height_above_orography"].values,
+        fl_m["height_above_orography"].values,
+        rtol=1e-12,
+    )
+
+    cc_prof = xr.DataArray(
+        np.array([0.1, 0.8, 0.6, 0.0])[:, None, None] * np.ones((1, 2, 2)),
+        dims=("level", "y", "x"),
+        attrs={"units": "1"},
+    )
+    cb_m = fp.diagnose_cloud_base(cc_prof, pressure=p_prof, height=gh_prof, z_sfc=zs_m)
+    cb_km = fp.diagnose_cloud_base(cc_prof, pressure=p_prof, height=gh_prof, z_sfc=zs_km)
+    np.testing.assert_allclose(
+        cb_km["cloud_base_above_orography"].values,
+        cb_m["cloud_base_above_orography"].values,
+        rtol=1e-12,
+    )
+
+    # 3. column_integral.py: non-xarray Pint inputs for diagnose_ivt and diagnose_column_energy
+    p_1d = np.array([20000.0, 50000.0, 80000.0, 100000.0], dtype=np.float64)
+    q_np = np.full((4, 2, 2), 0.005, dtype=np.float64)
+    u_np = np.full((4, 2, 2), 10.0, dtype=np.float64)
+    v_np = np.full((4, 2, 2), -5.0, dtype=np.float64)
+    t_np = np.full((4, 2, 2), 280.0, dtype=np.float64)
+
+    ivt_ref = fp.diagnose_ivt(q_np, u_np, v_np, pressure=p_1d, axis=0)
+    ivt_pint = fp.diagnose_ivt(
+        ureg.Quantity(q_np * 1000.0, "g / kg"),
+        ureg.Quantity(u_np * 3.6, "km / h"),
+        ureg.Quantity(v_np * 3.6, "km / h"),
+        pressure=ureg.Quantity(p_1d / 100.0, "hPa"),
+        axis=0,
+    )
+    np.testing.assert_allclose(ivt_pint[2], ivt_ref[2], rtol=1e-12, atol=1e-12)
+
+    en_ref = fp.diagnose_column_energy(t_np, q_np, u=u_np, v=v_np, pressure=p_1d, axis=0)
+    en_pint = fp.diagnose_column_energy(
+        ureg.Quantity(t_np - 273.15, "degC"),
+        ureg.Quantity(q_np * 1000.0, "g / kg"),
+        u=ureg.Quantity(u_np * 3.6, "km / h"),
+        v=ureg.Quantity(v_np * 3.6, "km / h"),
+        pressure=ureg.Quantity(p_1d / 100.0, "hPa"),
+        axis=0,
+    )
+    np.testing.assert_allclose(en_pint[1], en_ref[1], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(en_pint[2], en_ref[2], rtol=1e-12, atol=1e-12)
+
+
+def test_generic_cf_exponents_wrap_pint_output() -> None:
+    pint = pytest.importorskip("pint")
+    from fullpos._units import PintContext, wrap_pint_output
+
+    ureg = pint.UnitRegistry()
+    ctx = PintContext(kind="quantity", registry=ureg)
+    arr = np.array([1.5, 2.5], dtype=np.float64)
+
+    for cf_unit, expected_pint in (
+        ("km-2 day-1", "km**-2 * day**-1"),
+        ("m2 s-3", "m**2 * s**-3"),
+        ("m-1", "m**-1"),
+    ):
+        wrapped = wrap_pint_output(arr, ctx, cf_unit)
+        assert isinstance(wrapped, ureg.Quantity), f"failed to wrap CF unit {cf_unit!r}"
+        assert wrapped.units == ureg.Unit(expected_pint)
+        np.testing.assert_allclose(wrapped.magnitude, arr)
 
 
 # ---------------------------------------------------------------------------

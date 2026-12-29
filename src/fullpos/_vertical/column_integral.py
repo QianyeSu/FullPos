@@ -153,6 +153,8 @@ def _prepare_pressure(
 ) -> np.ndarray:
     if is_dataarray(p):
         p = pressure_to_pa_obj(p, dim_name=str(p.dims[0]) if p.ndim == 1 else None)
+    else:
+        p, _ = convert_to_si(p, "pressure", name=name)
     arr = np.asarray(p)
     p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
     other_shape = outer_shape + inner_shape
@@ -2039,7 +2041,8 @@ def _can_v_stream_multi(
     if hybrid_coefficients is not None or half_pressures is not None:
         return True
     if pressure is not None:
-        return np.asarray(pressure).ndim == 1
+        ndim = getattr(pressure, "ndim", None)
+        return (ndim == 1) if isinstance(ndim, int) else (np.asarray(pressure).ndim == 1)
     return True
 
 
@@ -2414,6 +2417,11 @@ def diagnose_ivt(
 
     if u is None or v is None:
         raise ValueError("u and v are required for diagnose_ivt")
+    specific_humidity, _ = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
+    u, _ = convert_to_si(u, "wind_speed", name="u")
+    v, _ = convert_to_si(v, "wind_speed", name="v")
     q_arr = np.asarray(specific_humidity)
     u_arr = np.asarray(u)
     v_arr = np.asarray(v)
@@ -2802,6 +2810,22 @@ def diagnose_column_energy(
         )
 
     u, v = _validate_ke_inputs(u, v, include_ke)
+
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    if specific_humidity is not None:
+        specific_humidity, _ = convert_to_si(
+            specific_humidity, "specific_humidity", name="specific_humidity"
+        )
+    if geopotential is not None:
+        geopotential, _ = convert_to_si(geopotential, "geopotential", name="geopotential")
+    if u is not None:
+        u, _ = convert_to_si(u, "wind_speed", name="u")
+    if v is not None:
+        v, _ = convert_to_si(v, "wind_speed", name="v")
+    if orography_geopotential is not None:
+        orography_geopotential, _ = convert_to_si(
+            orography_geopotential, "geopotential", name="orography_geopotential"
+        )
 
     t_arr = np.asarray(temperature)
     q_arr = None if specific_humidity is None else np.asarray(specific_humidity)

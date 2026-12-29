@@ -8,7 +8,7 @@ import numpy as np
 
 from .._grid_utils import _find_packed_dim, _native_pl
 from .._resource_budget import resolve_slab_chunk_size, scoped_threads
-from .._units import convert_to_si, merge_pint_context, wrap_pint_output
+from .._units import convert_to_si, extract_pint_context, merge_pint_context, wrap_pint_output
 from .._xarray_compat import import_xarray, is_dataarray
 
 if TYPE_CHECKING:
@@ -932,6 +932,7 @@ def diagnose_geopotential(
     assert hybrid_dim is not None
 
     temperature, pint_ctx = convert_to_si(temperature, "temperature", name="temperature")
+    pint_ctx = merge_pint_context(pint_ctx, extract_pint_context(surface_pressure))
     normalized_levels = _normalize_diagnostic_pressure_levels(levels)
     ak, bk = _resolve_checked_hybrid_coefficients(
         temperature, hybrid_dim, hybrid_coefficients=hybrid_coefficients
@@ -1107,7 +1108,11 @@ def diagnose_msl(
     orography_geopotential, orog_pint = convert_to_si(
         orography_geopotential, "geopotential", name="orography_geopotential"
     )
-    pint_ctx = merge_pint_context(pint_ctx, orog_pint)
+    pint_ctx = merge_pint_context(
+        pint_ctx,
+        orog_pint,
+        extract_pint_context(surface_pressure),
+    )
 
     xr_mod = import_xarray()
     if _is_lnsp_dataarray(surface_pressure) and is_streaming_dataarray(surface_pressure):
@@ -1456,6 +1461,7 @@ def diagnose_relative_humidity(
         # Mode 1: explicit pressure array (1-D or matching N-D)
         if pressure is not None:
             if is_dataarray(pressure):
+                pint_ctx = merge_pint_context(pint_ctx, extract_pint_context(pressure))
                 if pressure.dims == temperature.dims and pressure.shape == temperature.shape:
                     vert_dim = hybrid_dim or pressure_dim or str(temperature.dims[0])
                     out_values = _run_rh_slabbed(
@@ -1501,6 +1507,7 @@ def diagnose_relative_humidity(
                     )
         # Mode 2: hybrid model levels -> zero-3D-pressure-copy tiled GPHPRE + GPRH
         elif hybrid_dim is not None:
+            pint_ctx = merge_pint_context(pint_ctx, extract_pint_context(surface_pressure))
             ak, bk = _resolve_checked_hybrid_coefficients(
                 temperature, hybrid_dim, hybrid_coefficients=hybrid_coefficients
             )
@@ -1512,6 +1519,9 @@ def diagnose_relative_humidity(
         elif pressure_dim is not None:
             if pressure_dim not in temperature.coords:
                 raise ValueError(f"pressure dimension {pressure_dim!r} has no coordinate values; pass pressure=...")
+            pint_ctx = merge_pint_context(
+                pint_ctx, extract_pint_context(temperature.coords[pressure_dim])
+            )
             p_1d = pressure_coord_in_pa(temperature.coords[pressure_dim], pressure_dim)
             out_values = _run_rh_slabbed(
                 temperature, specific_humidity, vert_dim=pressure_dim, p_1d=p_1d, **rh_kw

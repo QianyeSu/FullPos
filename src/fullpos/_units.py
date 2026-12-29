@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import re
 import sys
 from typing import Any
 
@@ -42,13 +43,22 @@ class PintContext:
     registry: Any
 
 
+_WS_SLASH_RE = re.compile(r"\s*/\s*")
+_EXPONENT_OP_RE = re.compile(r"\s*(?:\*\*|\^)\s*")
+_UDUNITS_DOT_RE = re.compile(r"\s*(?:[·⋅]|\.(?=[A-Za-zµ°%]))\s*")
+_CF_EXPONENT_RE = re.compile(r"([A-Za-zµ°%]+)([-+]?\d+)")
+
+
 def _normalize_unit_str(raw: str) -> str:
-    """Normalize whitespace and exponent syntax in a CF unit string."""
+    """Normalize whitespace, slashes, UDUNITS dot-multipliers, and exponent syntax."""
     s = " ".join(raw.strip().split())
-    if "**" in s:
-        s = s.replace("**", "")
-    if "^" in s:
-        s = s.replace("^", "")
+    if "**" in s or "^" in s:
+        s = _EXPONENT_OP_RE.sub("", s)
+    if "/" in s:
+        s = _WS_SLASH_RE.sub("/", s)
+    if "." in s or "·" in s or "⋅" in s:
+        s = _UDUNITS_DOT_RE.sub(" ", s)
+        s = " ".join(s.split())
     return s
 
 
@@ -124,6 +134,10 @@ _TEMPERATURE_SPEC = _make_spec(
         "deg_k": (1.0, 0.0),
         "degree_kelvin": (1.0, 0.0),
         "degrees_kelvin": (1.0, 0.0),
+        "degree kelvin": (1.0, 0.0),
+        "degrees kelvin": (1.0, 0.0),
+        "degree k": (1.0, 0.0),
+        "degrees k": (1.0, 0.0),
         "degc": (1.0, 273.15),
         "deg_c": (1.0, 273.15),
         "c": (1.0, 273.15),
@@ -131,8 +145,12 @@ _TEMPERATURE_SPEC = _make_spec(
         "celsius": (1.0, 273.15),
         "degree_c": (1.0, 273.15),
         "degrees_c": (1.0, 273.15),
+        "degree c": (1.0, 273.15),
+        "degrees c": (1.0, 273.15),
         "degree_celsius": (1.0, 273.15),
         "degrees_celsius": (1.0, 273.15),
+        "degree celsius": (1.0, 273.15),
+        "degrees celsius": (1.0, 273.15),
         "degf": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
         "deg_f": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
         "f": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
@@ -140,8 +158,12 @@ _TEMPERATURE_SPEC = _make_spec(
         "fahrenheit": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
         "degree_f": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
         "degrees_f": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
+        "degree f": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
+        "degrees f": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
         "degree_fahrenheit": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
         "degrees_fahrenheit": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
+        "degree fahrenheit": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
+        "degrees fahrenheit": (_F_TO_K_SCALE, _F_TO_K_OFFSET),
     },
 )
 
@@ -215,11 +237,11 @@ _HEIGHT_SPEC = _make_spec(
         "dam": (10.0, 0.0),
         "hm": (100.0, 0.0),
         "km": (1000.0, 0.0),
+        "Mm": (1e6, 0.0),
         "um": (1e-6, 0.0),
         "µm": (1e-6, 0.0),
     },
     lower={
-        "m": (1.0, 0.0),
         "meter": (1.0, 0.0),
         "meters": (1.0, 0.0),
         "metre": (1.0, 0.0),
@@ -227,27 +249,31 @@ _HEIGHT_SPEC = _make_spec(
         "gpm": (1.0, 0.0),
         "geopotential_meter": (1.0, 0.0),
         "geopotential_meters": (1.0, 0.0),
-        "km": (1000.0, 0.0),
         "kilometer": (1000.0, 0.0),
         "kilometers": (1000.0, 0.0),
         "kilometre": (1000.0, 0.0),
         "kilometres": (1000.0, 0.0),
-        "cm": (1e-2, 0.0),
+        "megameter": (1e6, 0.0),
+        "megameters": (1e6, 0.0),
+        "megametre": (1e6, 0.0),
+        "megametres": (1e6, 0.0),
         "centimeter": (1e-2, 0.0),
         "centimeters": (1e-2, 0.0),
-        "mm": (1e-3, 0.0),
+        "centimetre": (1e-2, 0.0),
+        "centimetres": (1e-2, 0.0),
         "millimeter": (1e-3, 0.0),
         "millimeters": (1e-3, 0.0),
-        "um": (1e-6, 0.0),
-        "µm": (1e-6, 0.0),
+        "millimetre": (1e-3, 0.0),
+        "millimetres": (1e-3, 0.0),
         "micron": (1e-6, 0.0),
         "microns": (1e-6, 0.0),
         "micrometer": (1e-6, 0.0),
         "micrometers": (1e-6, 0.0),
+        "micrometre": (1e-6, 0.0),
+        "micrometres": (1e-6, 0.0),
         "ft": (0.3048, 0.0),
         "foot": (0.3048, 0.0),
         "feet": (0.3048, 0.0),
-        "dam": (10.0, 0.0),
     },
 )
 
@@ -892,6 +918,17 @@ def convert_to_si(
     return value, None
 
 
+def extract_pint_context(value: Any) -> PintContext | None:
+    """Return a ``PintContext`` if ``value`` is a ``pint.Quantity`` or Pint-backed DataArray."""
+    if value is None or type(value).__module__ in _FAST_NON_UNIT_MODULES:
+        return None
+    if is_pint_quantity(value):
+        return PintContext(kind="quantity", registry=value._REGISTRY)
+    if is_dataarray(value) and is_pint_quantity(value.data):
+        return PintContext(kind="dataarray", registry=value.data._REGISTRY)
+    return None
+
+
 def merge_pint_context(
     *contexts: PintContext | None,
 ) -> PintContext | None:
@@ -917,7 +954,7 @@ def _to_pint_unit_expr(cf_unit: str) -> str:
     hit = _CF_OUTPUT_TO_PINT.get(norm)
     if hit is not None:
         return hit
-    return stripped
+    return _CF_EXPONENT_RE.sub(r"\1**\2", norm)
 
 
 def _wrap_single_pint(
@@ -989,6 +1026,7 @@ __all__ = [
     "QUANTITY_SPECS",
     "QuantitySpec",
     "convert_to_si",
+    "extract_pint_context",
     "get_quantity_spec",
     "is_pint_dataarray",
     "is_pint_quantity",

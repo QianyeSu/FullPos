@@ -629,7 +629,13 @@ def run_multi_field_column_op(
 
     pint_ctx: PintContext | None = None
     if input_units:
-        converted_by_id: dict[int, Any] = {}
+        converted_by_key: dict[tuple[int, str], Any] = {}
+        primary_items = half_items if primary_is_half else full_items
+        primary_q_spec: str | None = None
+        for n, v, _ in primary_items:
+            if v is primary:
+                primary_q_spec = input_units.get(n)
+                break
 
         def _conv_field(fname: str, val: Any) -> Any:
             nonlocal pint_ctx
@@ -638,20 +644,20 @@ def run_multi_field_column_op(
             q_spec = input_units.get(fname)
             if q_spec is None:
                 return val
-            vid = id(val)
-            if vid in converted_by_id:
-                return converted_by_id[vid]
+            cache_key = (id(val), q_spec)
+            if cache_key in converted_by_key:
+                return converted_by_key[cache_key]
             c_val, f_pint = convert_to_si(val, q_spec, name=fname)
             pint_ctx = merge_pint_context(pint_ctx, f_pint)
-            converted_by_id[vid] = c_val
+            converted_by_key[cache_key] = c_val
             return c_val
 
         full_items = [(n, _conv_field(n, v), dk) for n, v, dk in full_items]
         half_items = [(n, _conv_field(n, v), dk) for n, v, dk in half_items]
         sfc_items = [(n, _conv_field(n, v), dk) for n, v, dk in sfc_items]
         ref_profiles = [(n, _conv_field(n, v), off) for n, v, off in ref_profiles]
-        if id(primary) in converted_by_id:
-            primary = converted_by_id[id(primary)]
+        if primary_q_spec is not None and (id(primary), primary_q_spec) in converted_by_key:
+            primary = converted_by_key[(id(primary), primary_q_spec)]
 
     eff_budget = _merge_budget_policy(budget, policy)
     primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev = (

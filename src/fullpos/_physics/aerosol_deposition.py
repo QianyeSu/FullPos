@@ -635,6 +635,7 @@ def diagnose_eqsam4clim_ifs(
         input_units={
             "pressure": "pressure",
             "temperature": "temperature",
+            "rh": "dimensionless",
             "rho": "density",
             "dz": "height",
             "dp": "pressure",
