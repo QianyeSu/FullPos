@@ -29,7 +29,7 @@ from .._resource_budget import (
     resolve_slab_chunk_size,
     scoped_threads,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import import_xarray, is_dask_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
@@ -1252,6 +1252,10 @@ def resolve_vertical_dataset_selection(
     return is_ds, reference, selected, vdim
 
 
+def _any_lazy_input(*objs: Any) -> bool:
+    return any(obj is not None and is_dask_xarray(obj) for obj in objs)
+
+
 def dispatch_scalar_interp(
     obj: xr.DataArray,
     *,
@@ -1270,8 +1274,8 @@ def dispatch_scalar_interp(
     bk0: float | None = None,
     operator_name: str = "vertical_interp",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
-) -> np.ndarray:
-    """Shared scalar vertical-interpolation dispatcher (monolithic or streaming)."""
+) -> Any:
+    """Shared scalar vertical-interpolation dispatcher (monolithic, streaming, or lazy Dask)."""
     work_dtype = np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
     plan = resolve_interp_streaming_plan(
         obj,
@@ -1285,6 +1289,25 @@ def dispatch_scalar_interp(
         operator_name=operator_name,
         bk0=bk0,
     )
+    if _any_lazy_input(obj, surface_pressure, *extra_arrays):
+        from ._lazy_graph import build_lazy_scalar_interp
+
+        _, explicit_lead = parse_chunks_arg(chunks, hybrid_dim)
+        return build_lazy_scalar_interp(
+            obj,
+            hybrid_dim=hybrid_dim,
+            ak=ak,
+            bk=bk,
+            surface_pressure=surface_pressure,
+            nout=nout,
+            mode=mode,
+            target_pressures_fn=target_pressures_fn,
+            work_dtype=work_dtype,
+            lead_chunks=explicit_lead if explicit_lead is not None else plan.lead_chunks,
+            v_chunk_levels=plan.v_chunk_levels,
+            constants=constants,
+            extra_arrays=extra_arrays,
+        )
     out_shape = tuple(nout if dim == hybrid_dim else obj.sizes[dim] for dim in obj.dims)
     sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
     selections = list(sel_fn(obj, hybrid_dim=hybrid_dim, chunks=plan.lead_chunks))
@@ -1344,8 +1367,8 @@ def dispatch_wind_pair_interp(
     bk0: float | None = None,
     operator_name: str = "vertical_interp_ppuv",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Shared wind-pair ``PPUV`` dispatcher (monolithic or streaming)."""
+) -> tuple[Any, Any]:
+    """Shared wind-pair ``PPUV`` dispatcher (monolithic, streaming, or lazy Dask)."""
     work_dtype = (
         np.dtype(np.float32)
         if (u.dtype == np.float32 and v.dtype == np.float32)
@@ -1363,6 +1386,24 @@ def dispatch_wind_pair_interp(
         operator_name=operator_name,
         bk0=bk0,
     )
+    if _any_lazy_input(u, v, surface_pressure, *extra_arrays):
+        from ._lazy_graph import build_lazy_wind_pair_interp
+
+        _, explicit_lead = parse_chunks_arg(chunks, hybrid_dim)
+        return build_lazy_wind_pair_interp(
+            u,
+            v,
+            hybrid_dim=hybrid_dim,
+            ak=ak,
+            bk=bk,
+            surface_pressure=surface_pressure,
+            nout=nout,
+            target_pressures_fn=target_pressures_fn,
+            work_dtype=work_dtype,
+            lead_chunks=explicit_lead if explicit_lead is not None else plan.lead_chunks,
+            v_chunk_levels=plan.v_chunk_levels,
+            extra_arrays=extra_arrays,
+        )
     out_shape = tuple(nout if dim == hybrid_dim else u.sizes[dim] for dim in u.dims)
     sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
     selections = list(sel_fn(u, hybrid_dim=hybrid_dim, chunks=plan.lead_chunks))
@@ -1432,8 +1473,8 @@ def dispatch_geopotential_interp(
     operator_name: str = "diagnose_geopotential",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
     extrap_config: dict[str, Any] | None = None,
-) -> np.ndarray:
-    """Shared ``PPGEOP`` dispatcher (monolithic or ``StreamingVerticalInterpAccumulator``)."""
+) -> Any:
+    """Shared ``PPGEOP`` dispatcher (monolithic, streaming, or lazy Dask)."""
     from .constants import gravity_for_constants
 
     has_q = specific_humidity is not None
@@ -1450,12 +1491,34 @@ def dispatch_geopotential_interp(
         has_hydro=True,
         allow_vertical_stream=True,
     )
+    g_val = gravity_for_constants(constants)
+    if _any_lazy_input(temperature, specific_humidity, surface_pressure, orography_geopotential):
+        from ._lazy_graph import build_lazy_geopotential_interp
+
+        _, explicit_lead = parse_chunks_arg(chunks, hybrid_dim)
+        return build_lazy_geopotential_interp(
+            temperature,
+            specific_humidity=specific_humidity,
+            surface_pressure=surface_pressure,
+            orography_geopotential=orography_geopotential,
+            ak=ak,
+            bk=bk,
+            hybrid_dim=hybrid_dim,
+            nout=nout,
+            height=height,
+            g_val=g_val,
+            out_dtype=out_dtype,
+            target_pressures_fn=target_pressures_fn,
+            lead_chunks=explicit_lead if explicit_lead is not None else plan.lead_chunks,
+            v_chunk_levels=plan.v_chunk_levels,
+            constants=constants,
+            extrap_config=extrap_config,
+        )
     out_shape = tuple(nout if dim == hybrid_dim else temperature.sizes[dim] for dim in temperature.dims)
     sel_fn = leading_chunk_selections if leading_chunk_selections_fn is None else leading_chunk_selections_fn
     selections = list(sel_fn(temperature, hybrid_dim=hybrid_dim, chunks=plan.lead_chunks))
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
-    g_val = gravity_for_constants(constants)
 
     for selection in selections:
         t_block = temperature.isel(selection) if selection else temperature
@@ -1502,7 +1565,7 @@ def dispatch_geopotential_interp(
 
 def wrap_vertical_target_output(
     template: xr.DataArray,
-    values: np.ndarray,
+    values: Any,
     dims: tuple[str, ...],
     target_dim: str,
     target_levels: Any,

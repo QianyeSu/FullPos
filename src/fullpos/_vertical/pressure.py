@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dask_xarray, is_dataarray, is_dataset
 from ..native import get_native_module
 
 if TYPE_CHECKING:
@@ -513,6 +513,64 @@ def _interpolate_pressure_coupled(
         if (not use_927_orog or target_orography is None)
         else _align_surface_to_target(target_orography, t_sfc_dims, "target_orography")
     )
+    lazy_candidates = [
+        t,
+        obj[u_n] if (has_uv and u_n is not None) else None,
+        obj[v_n] if (has_uv and v_n is not None) else None,
+        obj[q_n] if (has_q and q_n is not None) else None,
+        *(obj[n] for n in tracer_names),
+        source_ps_da,
+        target_ps_da,
+        oro1_aligned,
+        oro2_aligned,
+    ]
+    if any(c is not None and is_dask_xarray(c) for c in lazy_candidates):
+        from ._lazy_graph import build_lazy_coupled_apache
+
+        output_values = build_lazy_coupled_apache(
+            t=t,
+            u=obj[u_n] if (has_uv and u_n is not None) else None,
+            v=obj[v_n] if (has_uv and v_n is not None) else None,
+            q=obj[q_n] if (has_q and q_n is not None) else None,
+            tracers=[obj[n] for n in tracer_names],
+            out_names=out_names,
+            hybrid_dim=hybrid_dim,
+            ak=request.ak,
+            bk=request.bk,
+            levels=request.levels,
+            source_ps=source_ps_da,
+            target_ps=target_ps_da,
+            same_target_ps=same_target_ps,
+            oro1=oro1_aligned,
+            oro2=oro2_aligned,
+            lescale=lescale,
+            pdpblc=pdpblc,
+            use_ctstar=use_ctstar,
+            work_dtype=work_dtype,
+            lead_chunks=lead_chunks if lead_chunks is not None else effective_chunks,
+            constants=constants,
+        )
+        history = _pressure_history_line(request.levels)
+        apache_attrs = {
+            "pressure_units": "Pa",
+            "vertical_native_path": "APACHE",
+            "vertical_lescale": "enabled" if lescale else "disabled",
+        }
+        return {
+            name: wrap_vertical_target_output(
+                obj[name],
+                values,
+                out_dims,
+                "pressure",
+                request.levels,
+                extra_attrs=apache_attrs,
+                history_line=history,
+                constants=constants,
+                keep_attrs=keep_attrs,
+            )
+            for name, values in output_values.items()
+            if name in selected
+        }
     for selection in selections:
         t_block = t.isel(selection) if selection else t
         ps_flat = _flatten_surface_columns(_surface_block(source_ps_da, selection))

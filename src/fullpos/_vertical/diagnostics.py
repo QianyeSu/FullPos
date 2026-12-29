@@ -8,7 +8,7 @@ import numpy as np
 
 from .._grid_utils import _find_packed_dim, _native_pl
 from .._resource_budget import resolve_slab_chunk_size, scoped_threads
-from .._xarray_compat import import_xarray, is_dataarray
+from .._xarray_compat import import_xarray, is_dask_xarray, is_dataarray
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -168,7 +168,7 @@ def _extract_1d_coords(template: xr.DataArray) -> dict[str, Any]:
 
 def _wrap_diagnostic_da(
     template: xr.DataArray,
-    values: np.ndarray,
+    values: Any,
     *,
     dims: tuple[str, ...] | None = None,
     coords: dict[str, Any] | None = None,
@@ -995,7 +995,7 @@ def diagnose_geopotential(
 
 def _wrap_geopotential_output(
     template: xr.DataArray,
-    values: np.ndarray,
+    values: Any,
     dims: tuple[str, ...],
     level_dim: str,
     levels: np.ndarray,
@@ -1236,8 +1236,8 @@ def _run_rh_slabbed(
     ak: np.ndarray | None = None,
     bk: np.ndarray | None = None,
     ps: xr.DataArray | None = None,
-) -> np.ndarray:
-    """Execute ``GPRH`` over budget-aware leading and/or vertical slabs."""
+) -> Any:
+    """Execute ``GPRH`` over budget-aware leading and/or vertical slabs (or lazily for Dask)."""
     nlev = int(temperature.sizes[vert_dim])
     extra = (specific_humidity, p_nd) if p_nd is not None else (specific_humidity,)
     plan = resolve_interp_streaming_plan(
@@ -1252,6 +1252,33 @@ def _run_rh_slabbed(
         operator_name="diagnose_relative_humidity",
         has_seam=False,
     )
+    if any(
+        x is not None and is_dask_xarray(x)
+        for x in (temperature, specific_humidity, p_nd, ps)
+    ):
+        from ._lazy_graph import build_lazy_rh
+        from ._stream_dispatch import parse_chunks_arg
+
+        _, explicit_lead = parse_chunks_arg(chunks, vert_dim)
+        return build_lazy_rh(
+            temperature,
+            specific_humidity,
+            vert_dim=vert_dim,
+            out_dtype=out_dtype,
+            rh_fn=rh_fn,
+            water_only=water_only,
+            clip=clip,
+            rh_min=rh_min,
+            rh_max=rh_max,
+            constants=constants,
+            lead_chunks=explicit_lead if explicit_lead is not None else plan.lead_chunks,
+            v_chunk_levels=plan.v_chunk_levels,
+            p_1d=p_1d,
+            p_nd=p_nd,
+            ak=ak,
+            bk=bk,
+            ps=ps,
+        )
     selections = list(leading_chunk_selections(temperature, hybrid_dim=vert_dim, chunks=plan.lead_chunks))
     single_chunk = len(selections) == 1
     out_values: np.ndarray | None = None if (single_chunk and not plan.should_stream) else np.empty(

@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import import_xarray, is_dask_xarray, is_dataarray, is_dataset
 from ..native import get_native_module
 from ._hybrid import _coefficients_from_source, _find_hybrid_dim, _resolve_core_tuvq_names
 from ._stream_dispatch import (
@@ -184,9 +184,14 @@ def interpolate_to_model_levels(
         orog_same = (
             oro1_da is None
             or oro2_da is None
-            or np.array_equal(
-                np.asarray(oro1_da.values, dtype=np.float64),
-                np.asarray(oro2_da.values, dtype=np.float64),
+            or oro1_da is oro2_da
+            or (
+                not is_dask_xarray(oro1_da)
+                and not is_dask_xarray(oro2_da)
+                and np.array_equal(
+                    np.asarray(oro1_da.values, dtype=np.float64),
+                    np.asarray(oro2_da.values, dtype=np.float64),
+                )
             )
         )
         is_identity = _is_identity_model_level_request(effective_request) and orog_same
@@ -650,6 +655,10 @@ def _is_identity_model_level_request(request: ModelLevelRequest) -> bool:
         return False
     if request.target_surface_pressure is None:
         return True
+    if request.surface_pressure is request.target_surface_pressure:
+        return True
+    if is_dask_xarray(request.surface_pressure) or is_dask_xarray(request.target_surface_pressure):
+        return False
     return bool(
         np.array_equal(
             np.asarray(request.surface_pressure.values, dtype=np.float64),
@@ -660,6 +669,8 @@ def _is_identity_model_level_request(request: ModelLevelRequest) -> bool:
 
 def _validate_identity_model_level_pressures(request: ModelLevelRequest) -> None:
     """Validate surface and full-level pressures before taking the CDCONF='M' identity copy."""
+    if is_dask_xarray(request.surface_pressure):
+        return
     surface = flatten_surface_columns(request.surface_pressure)
     if not np.isfinite(surface).all() or np.any(surface <= 0.0):
         raise ValueError("surface pressure must be positive and finite")
@@ -687,9 +698,12 @@ def _interpolate_data_array(
     out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in obj.dims)
     is_identity = _is_identity_model_level_request(request) if pre_identity is None else pre_identity
     if is_identity:
-        if pre_identity is None:
-            _validate_identity_model_level_pressures(request)
-        copied = np.asarray(obj.values, dtype=np.float64).copy()
+        if is_dask_xarray(obj) or is_dask_xarray(request.surface_pressure):
+            copied: Any = obj.data.astype(np.float64)
+        else:
+            if pre_identity is None:
+                _validate_identity_model_level_pressures(request)
+            copied = np.asarray(obj.values, dtype=np.float64).copy()
         return _wrap_model_level_output(
             obj,
             copied,
@@ -736,12 +750,18 @@ def _interpolate_wind_pair(
     if is_identity:
         if u.dims != v.dims or u.shape != v.shape:
             raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
-        if pre_identity is None:
-            _validate_identity_model_level_pressures(request)
+        if is_dask_xarray(u) or is_dask_xarray(v) or is_dask_xarray(request.surface_pressure):
+            u_copy: Any = u.data.astype(np.float64)
+            v_copy: Any = v.data.astype(np.float64)
+        else:
+            if pre_identity is None:
+                _validate_identity_model_level_pressures(request)
+            u_copy = np.asarray(u.values, dtype=np.float64).copy()
+            v_copy = np.asarray(v.values, dtype=np.float64).copy()
         return (
             _wrap_model_level_output(
                 u,
-                np.asarray(u.values, dtype=np.float64).copy(),
+                u_copy,
                 out_dims,
                 nout,
                 keep_attrs=keep_attrs,
@@ -750,7 +770,7 @@ def _interpolate_wind_pair(
             ),
             _wrap_model_level_output(
                 v,
-                np.asarray(v.values, dtype=np.float64).copy(),
+                v_copy,
                 out_dims,
                 nout,
                 keep_attrs=keep_attrs,
