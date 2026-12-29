@@ -810,17 +810,16 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
         let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
         let g = tc.g();
 
-        let run_tile = |mut tile: SpectralTile<'_, T>| {
+        let run_tile = |sc: &mut SpectralTileScratch, mut tile: SpectralTile<'_, T>| {
             let j0 = tile.tenu.col_start();
             let width = tile.tenu.width();
-            let mut sc = SpectralTileScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let lv =
                     levels_opt.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
                 let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, _, _, T>(
                     t, u, v, p, p_h, geom, lat, gaw, precip, std_atm, nlev, ncol, j, lv, klaunch,
-                    dt, tc, gc, &tables, &mut sc,
+                    dt, tc, gc, &tables, sc,
                 ) else {
                     let nan = T::from_f64(f64::NAN);
                     tile.tenu.fill_col(lj, nan);
@@ -849,9 +848,14 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| SpectralTileScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = SpectralTileScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })
