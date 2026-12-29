@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ._xarray_compat import is_xarray
 from .errors import FullposGridError
 
 EARTH_RADIUS_ECMWF = 6_371_229.0
@@ -934,6 +935,11 @@ def parse_grid(
         if stripped.startswith("{"):
             return from_grid_spec(stripped)
         return _parse_grid_str(name)
+    if is_xarray(name):
+        from .metadata import infer_source_grid
+
+        inferred = infer_source_grid(name)
+        return parse_grid(inferred) if isinstance(inferred, str) else inferred
     if isinstance(name, Mapping):
         return from_grid_spec(name)
     raise FullposGridError(

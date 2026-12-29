@@ -865,3 +865,8 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(__all__) | set(_LAZY_SUBMODULES))
+
+
+from ._xarray_compat import _install_accessor_hook as _install_accessor_hook  # noqa: E402
+
+_install_accessor_hook()
