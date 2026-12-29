@@ -1000,22 +1000,26 @@ pub fn diagnose_ac_cloud_model_batch_with_constants<T: FullposFloat>(
     let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
     let tiles = acraneb_common_tiles(&mut out, nlev, ncol, tile_cols)?;
 
-    let run_tile = |mut tile: CommonOpticsTiles<'_, T>| {
+    let run_tile = |sc: &mut AcranebScratch, mut tile: CommonOpticsTiles<'_, T>| {
         let start = tile.bsfsi.col_start();
         let width = tile.bsfsi.width();
-        let mut sc = AcranebScratch::new(nlev);
         for lj in 0..width {
             let j = start + lj;
             ac_cloud_model_col_f64(
                 pdelp, pneb, pqi, pql, pr, paprsf, pt, nlev, ncol, j, lj, zepsneb1, zrrg, &cfg,
-                &bands, &mut sc, &mut tile,
+                &bands, sc, &mut tile,
             );
         }
     };
     if par {
-        tiles.into_par_iter().for_each(run_tile);
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+        tiles.into_par_iter().for_each_init(
+            || scratch_pool.checkout(|| AcranebScratch::new(nlev)),
+            |sc, tile| run_tile(sc, tile),
+        );
     } else {
-        tiles.into_iter().for_each(run_tile);
+        let mut sc = AcranebScratch::new(nlev);
+        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
     Ok(out)
@@ -1875,23 +1879,27 @@ pub fn diagnose_ac_cloud_model2_batch_with_constants<T: FullposFloat>(
     let (par, tile_cols) = adaptive_tile_plan(ncol, n_full);
     let tiles = Acraneb2Tiles::split(&mut out, nlev, ncol, tile_cols)?;
 
-    let run_tile = |mut tile: Acraneb2Tiles<'_, T>| {
+    let run_tile = |sc: &mut Acraneb2Scratch, mut tile: Acraneb2Tiles<'_, T>| {
         let start = tile.eos_i_dir.col_start();
         let width = tile.eos_i_dir.width();
-        let mut sc = Acraneb2Scratch::new(nlev);
         for lj in 0..width {
             let j = start + lj;
             let is_day = daylight_mask.is_none_or(|m| m[j]);
             ac_cloud_model2_col_f64(
                 pdelp, pneb, pqi, pql, pr, paprsf, pt, pdeosa, is_day, nlev, ncol, j, lj, zrrg,
-                zai2l, zdi2l, &cfg, &mut sc, &mut tile,
+                zai2l, zdi2l, &cfg, sc, &mut tile,
             );
         }
     };
     if par {
-        tiles.into_par_iter().for_each(run_tile);
+        let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+        tiles.into_par_iter().for_each_init(
+            || scratch_pool.checkout(|| Acraneb2Scratch::new(nlev)),
+            |sc, tile| run_tile(sc, tile),
+        );
     } else {
-        tiles.into_iter().for_each(run_tile);
+        let mut sc = Acraneb2Scratch::new(nlev);
+        tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
     Ok(out)

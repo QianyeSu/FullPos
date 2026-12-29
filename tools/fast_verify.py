@@ -88,6 +88,12 @@ FULL_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
     {"os": "windows-latest", "python-version": "3.12"},
 )
 FAST_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
+    {"os": "ubuntu-24.04", "python-version": "3.10"},
+    {"os": "ubuntu-24.04", "python-version": "3.12"},
+    {"os": "windows-latest", "python-version": "3.12"},
+)
+PRIVATE_PYTHON_MATRIX: tuple[dict[str, str], ...] = (
+    {"os": "ubuntu-24.04", "python-version": "3.10"},
     {"os": "ubuntu-24.04", "python-version": "3.12"},
 )
 
@@ -193,7 +199,12 @@ def build_verification_plan(
         event_name == "workflow_dispatch" and input_full_matrix
     )
     rust_os_matrix = FULL_RUST_OS_MATRIX if use_full_matrix else FAST_RUST_OS_MATRIX
-    python_matrix = FULL_PYTHON_MATRIX if use_full_matrix else FAST_PYTHON_MATRIX
+    if use_full_matrix:
+        python_matrix = FULL_PYTHON_MATRIX
+    elif repo_private:
+        python_matrix = PRIVATE_PYTHON_MATRIX
+    else:
+        python_matrix = FAST_PYTHON_MATRIX
 
     if event_name in {"schedule", "workflow_dispatch"} or not normalized:
         rust_crates = tuple(sorted(PURE_RUST_CRATES))

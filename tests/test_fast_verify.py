@@ -93,6 +93,11 @@ def test_pure_python_pr_runs_l1_on_fast_linux_matrix() -> None:
     assert plan.rust_crates == ()
     assert plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
     assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+    assert plan.python_matrix == (
+        {"os": "ubuntu-24.04", "python-version": "3.10"},
+        {"os": "ubuntu-24.04", "python-version": "3.12"},
+        {"os": "windows-latest", "python-version": "3.12"},
+    )
 
 
 @pytest.mark.parametrize(
@@ -123,6 +128,7 @@ def test_single_crate_rust_pr_selects_only_touched_crate(
     assert plan.rust_test_args == f"-p {expected_crate}"
     assert plan.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
     assert plan.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+    assert len(plan.python_matrix) == 3
 
 
 def test_core_crate_pr_expands_transitively_to_all_pure_rust_crates() -> None:
@@ -238,7 +244,19 @@ def test_private_repo_respects_single_os_unless_workflow_dispatch_full_matrix() 
         input_full_matrix=False,
     )
     assert private_push.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
-    assert private_push.python_matrix == fast_verify.FAST_PYTHON_MATRIX
+    assert private_push.python_matrix == fast_verify.PRIVATE_PYTHON_MATRIX
+    assert all(cell["os"] == "ubuntu-24.04" for cell in private_push.python_matrix)
+
+    private_pr = fast_verify.build_verification_plan(
+        ["src/fullpos/api.py"],
+        event_name="pull_request",
+        repo_private=True,
+        input_full_matrix=False,
+        pr_has_full_ci_label=False,
+    )
+    assert private_pr.rust_os_matrix == fast_verify.FAST_RUST_OS_MATRIX
+    assert private_pr.python_matrix == fast_verify.PRIVATE_PYTHON_MATRIX
+    assert all(cell["os"] == "ubuntu-24.04" for cell in private_pr.python_matrix)
 
     dispatch_full = fast_verify.build_verification_plan(
         [],
@@ -308,8 +326,45 @@ def test_ci_plan_cli_writes_all_expected_github_outputs(
     assert parsed["full_ci"] == "false"
     assert json.loads(parsed["rust_os_matrix"]) == ["ubuntu-24.04"]
     assert json.loads(parsed["python_matrix"]) == [
-        {"os": "ubuntu-24.04", "python-version": "3.12"}
+        {"os": "ubuntu-24.04", "python-version": "3.10"},
+        {"os": "ubuntu-24.04", "python-version": "3.12"},
+        {"os": "windows-latest", "python-version": "3.12"},
     ]
+
+
+def test_ci_plan_cli_private_repo_omits_windows(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    out_file = tmp_path / "github_output_private.txt"
+    monkeypatch.setenv("EVENT_NAME", "pull_request")
+    monkeypatch.setenv("REPO_PRIVATE", "true")
+    monkeypatch.setenv("INPUT_FULL_MATRIX", "false")
+    monkeypatch.setenv("PR_HAS_FULL_CI_LABEL", "false")
+
+    rc = fast_verify.main(
+        [
+            "--ci-plan",
+            "--github-output",
+            str(out_file),
+            "--files",
+            "src/fullpos/api.py",
+        ]
+    )
+    assert rc == 0
+
+    parsed: dict[str, str] = {}
+    for line in out_file.read_text(encoding="utf-8").splitlines():
+        key, value = line.split("=", 1)
+        parsed[key] = value
+
+    assert json.loads(parsed["rust_os_matrix"]) == ["ubuntu-24.04"]
+    python_matrix = json.loads(parsed["python_matrix"])
+    assert python_matrix == [
+        {"os": "ubuntu-24.04", "python-version": "3.10"},
+        {"os": "ubuntu-24.04", "python-version": "3.12"},
+    ]
+    assert all(cell["os"] != "windows-latest" for cell in python_matrix)
 
 
 def test_build_local_commands_l1_python_targets_and_cpd() -> None:
@@ -566,4 +621,3 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         if len(cmd) >= 2 and cmd[:2] == ["cargo", "clippy"]
     ]
     assert local_clippy_normalized == ci_clippy_normalized
-
