@@ -554,16 +554,21 @@ def test_target_coords_returns_writable_copies_isolated_from_cache(
     tgt_ll = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
     rg_ll = Regridder(src, tgt_ll, method="bilinear")
     coords_a = rg_ll.target_coords
-    assert coords_a["latitude"].flags.writeable
-    assert coords_a["longitude"].flags.writeable
-    orig_lat0 = float(coords_a["latitude"][0])
-    coords_a["latitude"][0] = -999.0
+    assert coords_a["latitude"][0] == "latitude"
+    assert coords_a["longitude"][0] == "longitude"
+    assert coords_a["latitude"][1].flags.writeable
+    assert coords_a["longitude"][1].flags.writeable
+    orig_lat0 = float(coords_a["latitude"][1][0])
+    coords_a["latitude"][1][0] = -999.0
+    coords_a["latitude"][2]["units"] = "mutated"
 
     coords_b = rg_ll.target_coords
-    assert float(coords_b["latitude"][0]) == orig_lat0
+    assert float(coords_b["latitude"][1][0]) == orig_lat0
+    assert coords_b["latitude"][2]["units"] == "degrees_north"
     cached_ll = rg_ll._get_geom_cache()._target_coords
     assert cached_ll is not None
-    assert not cached_ll["latitude"].flags.writeable
+    assert not cached_ll["latitude"][1].flags.writeable
+    assert cached_ll["latitude"][2]["units"] == "degrees_north"
 
     # 2D ProjectedGrid target coords (single latlon_and_rotation call, writable copies)
     rot_calls = 0
@@ -583,15 +588,20 @@ def test_target_coords_returns_writable_copies_isolated_from_cache(
     assert proj_a["y"].flags.writeable
     assert proj_a["latitude"][1].flags.writeable
     assert proj_a["longitude"][1].flags.writeable
+    assert proj_a["latitude"][2]["standard_name"] == "latitude"
+    assert proj_a["longitude"][2]["standard_name"] == "longitude"
     orig_proj_lat = float(proj_a["latitude"][1][0, 0])
     proj_a["latitude"][1][0, 0] = -888.0
+    proj_a["latitude"][2]["units"] = "mutated"
 
     proj_b = rg_proj.target_coords
     assert float(proj_b["latitude"][1][0, 0]) == orig_proj_lat
+    assert proj_b["latitude"][2]["units"] == "degrees_north"
     assert rot_calls == 1
     cached_proj = rg_proj._get_geom_cache()._target_coords
     assert cached_proj is not None
     assert not cached_proj["latitude"][1].flags.writeable
+    assert cached_proj["latitude"][2]["units"] == "degrees_north"
 
 
 def test_regional_and_non_prepared_horizontal_paths_preserve_semantics(

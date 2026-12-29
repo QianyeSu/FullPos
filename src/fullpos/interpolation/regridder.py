@@ -688,7 +688,9 @@ class Regridder:
         cached = self._get_geom_cache().get_target_coords(self.target_grid)
         out: dict[str, Any] = {}
         for key, val in cached.items():
-            if isinstance(val, tuple) and len(val) == 2 and isinstance(val[1], np.ndarray):
+            if isinstance(val, tuple) and len(val) == 3 and isinstance(val[1], np.ndarray):
+                out[key] = (val[0], val[1].copy(), dict(val[2]))
+            elif isinstance(val, tuple) and len(val) == 2 and isinstance(val[1], np.ndarray):
                 out[key] = (val[0], val[1].copy())
             elif isinstance(val, np.ndarray):
                 out[key] = val.copy()

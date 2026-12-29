@@ -699,6 +699,8 @@ def _copy_skipped_non_horiz_vars(
 
 
 __all__ = [
+    "_CF_LAT_ATTRS",
+    "_CF_LON_ATTRS",
     "_apply_lon_shift_and_nextafter_deg",
     "_apply_var_attrs_patch",
     "_build_grid_attr_patch",
