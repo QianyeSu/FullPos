@@ -2235,6 +2235,9 @@ class Regridder:
             out_stacked = np.asarray(
                 eff_regridder.regrid_values(stacked_src, axis=-1, chunk_size=None)
             ).reshape((3, slab_fields, n_tgt))
+            vx_out: np.ndarray
+            vy_out: np.ndarray
+            vz_out: np.ndarray
             if u_flat_slab.ndim == 1:
                 vx_out, vy_out, vz_out = out_stacked[0, 0], out_stacked[1, 0], out_stacked[2, 0]
             else:
