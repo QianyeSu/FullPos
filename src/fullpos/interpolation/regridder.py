@@ -31,6 +31,7 @@ from .._grid_utils import (
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
 )
+from .._mask_validation import coerce_bool_mask, coerce_lazy_bool_mask
 from .._resource_budget import (
     OperatorCostProfile,
     _validate_chunk_size_arg,
@@ -182,19 +183,22 @@ def _prepare_lazy_mask_arg(
     if not leading_shape:
         if not is_da_mask and m_shape == input_shape:
             m_static = m_obj if is_identity_perm else m_obj.transpose(perm)
-            m_np = np.asarray(m_static.compute() if _is_dask_array(m_static) else m_static, dtype=bool)
-            return np.ascontiguousarray(m_np), None
+            m_np = coerce_bool_mask(
+                m_static.compute() if _is_dask_array(m_static) else m_static,
+                name="src_mask",
+            )
+            return m_np, None
         if m_shape == expected_shape or m_shape == (n_src,):
-            m_np = np.asarray(m_obj.compute() if is_dask_m else m_obj, dtype=bool)
-            return np.ascontiguousarray(m_np), None
+            m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
+            return m_np, None
         raise FullposDimensionError(
             f"src_mask shape {m_shape} does not match source horizontal shape {expected_shape}",
             hint=f"Reshape src_mask to {expected_shape} or ({n_src},).",
         )
 
     if m_shape == expected_shape or m_shape == (n_src,):
-        m_np = np.asarray(m_obj.compute() if is_dask_m else m_obj, dtype=bool)
-        return np.ascontiguousarray(m_np), None
+        m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
+        return m_np, None
 
     nfields = int(math.prod(leading_shape))
     full_expected = leading_shape + expected_shape
@@ -218,10 +222,10 @@ def _prepare_lazy_mask_arg(
 
     target_chunks = leading_chunks + tuple((int(dim),) for dim in expected_shape)
     if _is_dask_array(m_moved):
-        m_da = m_moved.astype(bool).rechunk(target_chunks)
+        m_da = coerce_lazy_bool_mask(m_moved, name="src_mask").rechunk(target_chunks)
     else:
         m_da = da.from_array(
-            np.ascontiguousarray(np.asarray(m_moved, dtype=bool)),
+            coerce_bool_mask(m_moved, name="src_mask"),
             chunks=target_chunks,
         )
     return None, m_da
