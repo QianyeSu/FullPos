@@ -14,7 +14,7 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, use_default_thermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{
-    clamp_nan, max_nan, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
+    clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
 use rayon::prelude::*;
 
@@ -939,10 +939,13 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
         };
     }
 
-    if cfg.lrnumx {
+    let use_lrnumx_sweep = if cfg.lrnumx && (1.0 / zepsneb1).is_finite() {
         sc.order
             .sort_unstable_by(|&a, &b| sc.zneb1[a].total_cmp(&sc.zneb1[b]));
-    }
+        sc.zneb1[sc.order[nlev - 1]].is_finite()
+    } else {
+        false
+    };
 
     for (jb, bp) in bands.iter().enumerate() {
         let zmua = bp.zmua;
@@ -995,10 +998,12 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
         }
 
         if cfg.lrnumx {
-            if jb == 0 {
-                compute_lrnumx_eff_solar(nlev, zepsneb1, sc);
-            } else {
-                compute_lrnumx_eff2_thermal(nlev, zepsneb1, sc);
+            if use_lrnumx_sweep {
+                if jb == 0 {
+                    compute_lrnumx_eff_solar(nlev, zepsneb1, sc);
+                } else {
+                    compute_lrnumx_eff2_thermal(nlev, zepsneb1, sc);
+                }
             }
         } else {
             sc.suffix[nlev - 1] = 0.0;
@@ -1010,7 +1015,21 @@ fn ac_cloud_model_col_f64<T: FullposFloat>(
         let mut prefix_sum = 0.0;
         for k in 0..nlev {
             let (zdel0_eff, zdel0_eff2) = if cfg.lrnumx {
-                (if jb == 0 { sc.eff[k] } else { 0.0 }, sc.eff2[k])
+                if use_lrnumx_sweep {
+                    (if jb == 0 { sc.eff[k] } else { 0.0 }, sc.eff2[k])
+                } else {
+                    let rneb1 = 1.0 / max_nan(sc.zneb1[k], zepsneb1);
+                    let mut eff = 0.0;
+                    for m in 0..k {
+                        eff += min_nan(1.0, sc.zneb1[m] * rneb1) * sc.zdel0[m];
+                    }
+                    eff += sc.zdel0[k];
+                    let mut eff2 = eff;
+                    for m in (k + 1)..nlev {
+                        eff2 += min_nan(1.0, sc.zneb1[m] * rneb1) * sc.zdel0[m];
+                    }
+                    (eff, eff2)
+                }
             } else {
                 let eff = prefix_sum + sc.zdel0[k];
                 let eff2 = eff + sc.suffix[k];
@@ -2561,6 +2580,170 @@ mod tests {
             assert_slice_close(&got.usal, &expected.usal, &format!("{label} usal"));
             assert_slice_close(&got.usbi, &expected.usbi, &format!("{label} usbi"));
             assert_slice_close(&got.usbl, &expected.usbl, &format!("{label} usbl"));
+        }
+    }
+
+    #[test]
+    fn ac_cloud_model_lrnumx_extreme_exponent_matches_direct_reference() {
+        let cfg = AcranebCloudOpticsConstants {
+            rexp_neb: 26.0,
+            ..AcranebCloudOpticsConstants::default()
+        };
+        assert!(cfg.validate().is_ok());
+        let pepsneb = 1.0e-12_f64;
+        assert!(!(1.0 / pepsneb.powf(cfg.rexp_neb)).is_finite());
+
+        let nlev = 6;
+        let ncol = 3;
+        let n = nlev * ncol;
+        let pdelp = vec![12_000.0_f64; n];
+        let mut pneb = vec![0.0_f64; n];
+        let mut pqi = vec![0.0_f64; n];
+        let mut pql = vec![0.0_f64; n];
+        let pr = vec![287.0597_f64; n];
+        let paprsf = vec![70_000.0_f64; n];
+        let pt = vec![260.0_f64; n];
+
+        for k in 0..nlev {
+            for j in 0..ncol {
+                let idx = k * ncol + j;
+                // col 0: single clear layer mixed with cloudy layers (direct formula stays finite)
+                // col 1: multiple clear layers mixed with cloudy layers
+                // col 2: cloudy layers with large neb overflowing zneb1 to +inf
+                pneb[idx] = match j {
+                    0 => {
+                        if k == 2 {
+                            0.0
+                        } else {
+                            0.25 + 0.12 * (k as f64)
+                        }
+                    }
+                    1 => {
+                        if k % 2 == 0 {
+                            0.0
+                        } else {
+                            0.4 + 0.1 * (k as f64)
+                        }
+                    }
+                    _ => {
+                        if k == 1 || k == 4 {
+                            1.0e20
+                        } else {
+                            0.5
+                        }
+                    }
+                };
+                pqi[idx] = if k % 2 == 0 { 0.0 } else { 2.5e-5 };
+                pql[idx] = if k % 2 == 0 { 3.5e-5 } else { 0.0 };
+            }
+        }
+
+        let got = diagnose_ac_cloud_model_batch_with_constants(
+            &pdelp,
+            &pneb,
+            &pqi,
+            &pql,
+            &pr,
+            &paprsf,
+            &pt,
+            pepsneb,
+            nlev,
+            ncol,
+            None,
+            Some(&cfg),
+        )
+        .unwrap();
+        let expected = direct_ac_cloud_model_lrnumx_reference(
+            &pdelp, &pneb, &pqi, &pql, &pr, &paprsf, &pt, pepsneb, nlev, ncol, &cfg,
+        );
+
+        let pairs: [(&str, &[f64], &[f64]); 16] = [
+            ("bsfsi", &got.bsfsi, &expected.bsfsi),
+            ("bsfsl", &got.bsfsl, &expected.bsfsl),
+            ("bsfti", &got.bsfti, &expected.bsfti),
+            ("bsftl", &got.bsftl, &expected.bsftl),
+            ("eoasi", &got.eoasi, &expected.eoasi),
+            ("eoasl", &got.eoasl, &expected.eoasl),
+            ("eoati", &got.eoati, &expected.eoati),
+            ("eoatl", &got.eoatl, &expected.eoatl),
+            ("eodsi", &got.eodsi, &expected.eodsi),
+            ("eodsl", &got.eodsl, &expected.eodsl),
+            ("eodti", &got.eodti, &expected.eodti),
+            ("eodtl", &got.eodtl, &expected.eodtl),
+            ("usai", &got.usai, &expected.usai),
+            ("usal", &got.usal, &expected.usal),
+            ("usbi", &got.usbi, &expected.usbi),
+            ("usbl", &got.usbl, &expected.usbl),
+        ];
+
+        for (name, actual, exp) in pairs {
+            assert_eq!(actual.len(), exp.len(), "{name} length mismatch");
+            for k in 0..nlev {
+                let col0_idx = k * ncol;
+                assert!(
+                    actual[col0_idx].is_finite(),
+                    "{name}[k={k}, col=0] must remain finite on mixed clear/cloudy profile"
+                );
+            }
+            for (i, (&a, &e)) in actual.iter().zip(exp.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "{name}[{i}]: actual={a:.16e}, expected={e:.16e}"
+                );
+            }
+        }
+
+        // Also exercise the overflow-only branch at default rexp_neb where 1.0 / zepsneb1 is finite
+        // while sc.zneb1 overflows to +inf.
+        let cfg_default = AcranebCloudOpticsConstants::default();
+        assert!((1.0 / pepsneb.powf(cfg_default.rexp_neb)).is_finite());
+        let pneb_overflow = vec![0.5, 1.0e50, 0.2, 1.0e50, 0.8, 0.0];
+        let got_ovf = diagnose_ac_cloud_model_batch_with_constants(
+            &pdelp[..nlev],
+            &pneb_overflow,
+            &pqi[..nlev],
+            &pql[..nlev],
+            &pr[..nlev],
+            &paprsf[..nlev],
+            &pt[..nlev],
+            pepsneb,
+            nlev,
+            1,
+            None,
+            Some(&cfg_default),
+        )
+        .unwrap();
+        let expected_ovf = direct_ac_cloud_model_lrnumx_reference(
+            &pdelp[..nlev],
+            &pneb_overflow,
+            &pqi[..nlev],
+            &pql[..nlev],
+            &pr[..nlev],
+            &paprsf[..nlev],
+            &pt[..nlev],
+            pepsneb,
+            nlev,
+            1,
+            &cfg_default,
+        );
+        for (name, actual, exp) in [
+            ("eoasi", &got_ovf.eoasi, &expected_ovf.eoasi),
+            ("eoasl", &got_ovf.eoasl, &expected_ovf.eoasl),
+            ("eoati", &got_ovf.eoati, &expected_ovf.eoati),
+            ("eoatl", &got_ovf.eoatl, &expected_ovf.eoatl),
+            ("eodsi", &got_ovf.eodsi, &expected_ovf.eodsi),
+            ("eodsl", &got_ovf.eodsl, &expected_ovf.eodsl),
+            ("eodti", &got_ovf.eodti, &expected_ovf.eodti),
+            ("eodtl", &got_ovf.eodtl, &expected_ovf.eodtl),
+        ] {
+            for (i, (&a, &e)) in actual.iter().zip(exp.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    e.to_bits(),
+                    "overflow {name}[{i}]: actual={a:.16e}, expected={e:.16e}"
+                );
+            }
         }
     }
 }
