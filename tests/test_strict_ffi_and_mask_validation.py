@@ -8,6 +8,7 @@ import xarray as xr
 
 import fullpos._fullpos_rs as rs
 from fullpos._mask_validation import coerce_bool_mask
+from fullpos.errors import FullposArgumentError, FullposTypeError
 from fullpos.grids import parse_grid
 from fullpos.interpolation.conservative import (
     conservative_interpolate,
@@ -724,4 +725,57 @@ def test_lazy_dask_bool_and_binary_integer_masks_fast_path_and_parity() -> None:
     float_dask = dask_da.from_array(np.ones((2, 3), dtype=np.float64), chunks=(1, 3))
     with pytest.raises(TypeError, match=r"src_mask.*boolean or binary"):
         coerce_lazy_bool_mask(float_dask, name="src_mask")
+
+
+def test_strict_validation_errors_map_to_fullpos_error_hierarchy() -> None:
+    """Strict FFI and Python mask validation errors map to FullposTypeError / FullposArgumentError."""
+    nlat, nlon = 4, 4
+    nloen = np.full(nlat, nlon, dtype=np.int32)
+    src_lats = np.deg2rad(np.linspace(60.0, -60.0, nlat))
+    tgt_lats = np.deg2rad(np.array([0.0, 10.0]))
+    tgt_lons = np.deg2rad(np.array([0.0, 10.0]))
+    vals = np.ones(nlat * nlon, dtype=np.float64)
+
+    # Rust FFI integer validation: wrong dtype -> FullposTypeError, out-of-range -> FullposArgumentError
+    with pytest.raises(FullposTypeError, match=r"expected integer values"):
+        rs.horizontal_masked_regular_kernel(
+            vals, np.full(nlat, float(nlon), dtype=np.float64), src_lats, tgt_lats, tgt_lons
+        )
+    with pytest.raises(FullposArgumentError, match=r"values must be in"):
+        rs.horizontal_masked_regular_kernel(
+            vals, np.full(nlat, 2**32, dtype=np.int64), src_lats, tgt_lats, tgt_lons
+        )
+
+    # Rust FFI real float validation: complex/bool -> FullposTypeError
+    with pytest.raises(FullposTypeError, match=r"real numeric"):
+        rs.horizontal_masked_regular_kernel(
+            np.ones(nlat * nlon, dtype=np.complex128) + 1j, nloen, src_lats, tgt_lats, tgt_lons
+        )
+
+    # Rust FFI boolean mask validation: float -> FullposTypeError, non-binary int -> FullposArgumentError
+    with pytest.raises(FullposTypeError, match=r"boolean or binary"):
+        rs.horizontal_masked_regular_kernel(
+            vals,
+            nloen,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            source_mask=np.array([np.nan] + [1.0] * (nlat * nlon - 1), dtype=np.float64),
+        )
+    with pytest.raises(FullposArgumentError, match=r"binary \(0 or 1\)"):
+        rs.horizontal_masked_regular_kernel(
+            vals,
+            nloen,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
+            source_mask=np.full(nlat * nlon, 2, dtype=np.int32),
+        )
+
+    # Python mask validation: float -> FullposTypeError, non-binary int -> FullposArgumentError
+    with pytest.raises(FullposTypeError, match=r"boolean or binary"):
+        coerce_bool_mask(np.array([1.0, np.nan], dtype=np.float64), name="source_mask")
+    with pytest.raises(FullposArgumentError, match=r"binary \(0 or 1\)"):
+        coerce_bool_mask(np.array([0, 2], dtype=np.int32), name="source_mask")
+
 
