@@ -42,7 +42,10 @@ from ..metadata import (
     update_target_grid_attrs,
 )
 from ..surface import masked_regrid_values
+from ._geom_cache import use_prepared_geom
 from ._grid_utils import (
+    _CF_LAT_ATTRS,
+    _CF_LON_ATTRS,
     _copy_non_horiz_coords,
     _copy_skipped_non_horiz_vars,
     _grid_horiz_shape,
@@ -349,6 +352,7 @@ def _try_dispatch_unstructured_or_conservative(
     variables: Any = None,
     skip_non_horizontal: bool = True,
     method_kwargs: dict[str, Any],
+    _prepared_geom: Any = None,
 ) -> Any:
     normalized = str(method).strip().lower().replace("-", "_")
     if normalized in _CONSERVATIVE_1ST_METHODS or normalized in _CONSERVATIVE_2ND_METHODS:
@@ -358,30 +362,31 @@ def _try_dispatch_unstructured_or_conservative(
             missing_policy=missing_policy,
             allow_spectral_default=True,
         )
-        if is_xarray_mode:
+        with use_prepared_geom(_prepared_geom):
+            if is_xarray_mode:
+                return conservative_interpolate(
+                    obj_or_values,
+                    source_grid=source_grid,
+                    target_grid=target_grid,
+                    missing_policy=policy,
+                    chunk_size=chunk_size,
+                    chunks=chunks,
+                    keep_attrs=keep_attrs,
+                    variables=variables,
+                    skip_non_horizontal=skip_non_horizontal,
+                    num_threads=num_threads,
+                    **cons_kw,
+                )
             return conservative_interpolate(
                 obj_or_values,
                 source_grid=source_grid,
                 target_grid=target_grid,
                 missing_policy=policy,
+                axis=axis,
                 chunk_size=chunk_size,
-                chunks=chunks,
-                keep_attrs=keep_attrs,
-                variables=variables,
-                skip_non_horizontal=skip_non_horizontal,
                 num_threads=num_threads,
                 **cons_kw,
             )
-        return conservative_interpolate(
-            obj_or_values,
-            source_grid=source_grid,
-            target_grid=target_grid,
-            missing_policy=policy,
-            axis=axis,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
-            **cons_kw,
-        )
 
     dispatched = resolve_unstructured_dispatch(source_grid, method, method_kwargs)
     if dispatched is None:
@@ -406,6 +411,7 @@ def _try_dispatch_unstructured_or_conservative(
             variables=variables,
             skip_non_horizontal=skip_non_horizontal,
             num_threads=num_threads,
+            _prepared_geom=_prepared_geom,
             **eff_kwargs,
         )
     return dispatch_unstructured_method(
@@ -416,6 +422,7 @@ def _try_dispatch_unstructured_or_conservative(
         axis=axis,
         chunk_size=chunk_size,
         num_threads=num_threads,
+        _prepared_geom=_prepared_geom,
         **eff_kwargs,
     )
 
@@ -622,6 +629,7 @@ def _dispatch_healpix_route(
     num_threads: int | None = None,
     is_xarray_mode: bool,
     horiz_pass_kwargs: dict[str, Any],
+    _prepared_geom: Any = None,
 ) -> Any:
     policy = resolve_optional_nonlinear_policy(
         nonlinear=nonlinear,
@@ -630,7 +638,23 @@ def _dispatch_healpix_route(
     )
     if normalized != "masked":
         hp_method = "bilinear" if normalized == "linear" else method
-        if is_xarray_mode:
+        with use_prepared_geom(_prepared_geom):
+            if is_xarray_mode:
+                return healpix_interpolate(
+                    obj_or_values,
+                    source_grid=source_grid,
+                    target_grid=target_grid,
+                    method=hp_method,
+                    polar_mode=polar_mode,
+                    missing_policy=policy,
+                    chunk_size=chunk_size,
+                    chunks=chunks,
+                    keep_attrs=keep_attrs,
+                    variables=variables,
+                    skip_non_horizontal=skip_non_horizontal,
+                    num_threads=num_threads,
+                    **horiz_pass_kwargs,
+                )
             return healpix_interpolate(
                 obj_or_values,
                 source_grid=source_grid,
@@ -638,26 +662,11 @@ def _dispatch_healpix_route(
                 method=hp_method,
                 polar_mode=polar_mode,
                 missing_policy=policy,
+                axis=axis,
                 chunk_size=chunk_size,
-                chunks=chunks,
-                keep_attrs=keep_attrs,
-                variables=variables,
-                skip_non_horizontal=skip_non_horizontal,
                 num_threads=num_threads,
                 **horiz_pass_kwargs,
             )
-        return healpix_interpolate(
-            obj_or_values,
-            source_grid=source_grid,
-            target_grid=target_grid,
-            method=hp_method,
-            polar_mode=polar_mode,
-            missing_policy=policy,
-            axis=axis,
-            chunk_size=chunk_size,
-            num_threads=num_threads,
-            **horiz_pass_kwargs,
-        )
 
     eff_mv = missing_value if missing_value is not None else float("nan")
     if not src_is_hp:
@@ -676,6 +685,7 @@ def _dispatch_healpix_route(
                 keep_attrs=keep_attrs,
                 skip_non_horizontal=skip_non_horizontal,
                 num_threads=num_threads,
+                _prepared_geom=_prepared_geom,
                 **horiz_pass_kwargs,
             )
             if keep_attrs and is_xarray(out):
@@ -692,6 +702,7 @@ def _dispatch_healpix_route(
             missing_value=eff_mv,
             missing_policy=policy,
             num_threads=num_threads,
+            _prepared_geom=_prepared_geom,
             **horiz_pass_kwargs,
         )
 
@@ -830,6 +841,12 @@ def _regrid_impl(
     num_threads: int | None = None,
     **method_kwargs: Any,
 ) -> Any:
+    if is_xarray(target_grid):
+        from ..metadata import resolve_target_grid
+
+        target_grid = resolve_target_grid(obj, target_grid)
+    if source_grid is not None and is_xarray(source_grid):
+        source_grid = resolve_source_grid(obj, source_grid)
     if is_xarray(obj) and _is_dask_xarray(obj):
         return _regrid_chunked(
             obj,
@@ -1134,6 +1151,7 @@ def _regrid_values_impl(
     polar_mode="legacy",
     missing_value=None,
     num_threads: int | None = None,
+    _prepared_geom: Any = None,
     **method_kwargs,
 ):
     if _is_dask_array(values):
@@ -1163,6 +1181,7 @@ def _regrid_values_impl(
         chunk_size=chunk_size,
         num_threads=num_threads,
         method_kwargs=method_kwargs,
+        _prepared_geom=_prepared_geom,
     )
     if early is not _UNSET:
         return early
@@ -1191,6 +1210,7 @@ def _regrid_values_impl(
             num_threads=num_threads,
             is_xarray_mode=False,
             horiz_pass_kwargs=horiz_pass_kwargs,
+            _prepared_geom=_prepared_geom,
         )
     if (
         is_projected_grid(target_grid)
@@ -1221,6 +1241,7 @@ def _regrid_values_impl(
             else (missing_value if missing_value is not None else float("nan")),
             missing_policy=policy,
             num_threads=num_threads,
+            _prepared_geom=_prepared_geom,
             **horiz_pass_kwargs,
         )
     if _is_latlon_grid_spec(source_grid) or _is_latlon_grid_spec(target_grid):
@@ -1266,6 +1287,7 @@ def _regrid_values_impl(
             missing_value=missing_value,
             missing_policy=policy,
             num_threads=num_threads,
+            _prepared_geom=_prepared_geom,
             **horiz_pass_kwargs,
         )
     if normalized in {
@@ -1309,6 +1331,7 @@ def _regrid_values_impl(
             missing_value=missing_value,
             missing_policy=policy,
             num_threads=num_threads,
+            _prepared_geom=_prepared_geom,
             **horiz_pass_kwargs,
         )
     if method not in {"linear", "spectral", "masked"}:
@@ -1898,7 +1921,10 @@ def _assign_regular_latlon_dims(out, *, latitudes: np.ndarray, longitudes: np.nd
         rename["target_x"] = "longitude"
     if rename:
         out = out.drop_vars(["latitude", "longitude"], errors="ignore").rename(rename)
-    return out.assign_coords(latitude=latitudes, longitude=longitudes)
+    return out.assign_coords(
+        latitude=("latitude", latitudes, dict(_CF_LAT_ATTRS)),
+        longitude=("longitude", longitudes, dict(_CF_LON_ATTRS)),
+    )
 
 
 def _regular_ll_attrs(

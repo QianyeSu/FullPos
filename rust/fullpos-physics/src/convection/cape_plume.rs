@@ -6,15 +6,16 @@ use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::thermo::foealfa_with_span;
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut,
-    FullposError, FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, gather_level_major_tile_f64, max_nan, min_nan,
+    split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
 use rayon::prelude::*;
 
 use super::{
-    adaptive_tile_plan, cuinin_col, dispatch_conv, njkt_from_half_pressure, njkt_from_strided,
-    verify_all_lens, verify_len, verify_nlev_min, ColLevels, ConvectionConstSource,
-    ConvectionConstants, LevelReader, NjktLevels, StridedLevels, NO_LEVEL_U32,
+    adaptive_tile_plan, compute_njkt_from_pressure, cuinin_col, dispatch_conv,
+    njkt_from_half_pressure, njkt_from_strided, verify_all_lens, verify_len, verify_nlev_min,
+    ColLevels, ConvectionConstSource, ConvectionConstants, LevelReader, NjktLevels, StridedLevels,
+    NO_LEVEL_U32,
 };
 use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
@@ -104,15 +105,34 @@ fn cuancape_lcl_pressure<C: MoistThermoSource, K: ConvectionConstSource>(
     RATM * fast_exp_f64(zorkappa * fast_ln_f64(ztlcl_clamped / th_mix))
 }
 
+const CAPE_MICRO_TILE_COLS: usize = 32;
+
+struct CapeMicroTileScratch {
+    p: Vec<f64>,
+    p_h: Vec<f64>,
+    t: Vec<f64>,
+    q: Vec<f64>,
+}
+
+impl CapeMicroTileScratch {
+    fn new(micro_cols: usize, nlev: usize) -> Self {
+        let nh = nlev + 1;
+        Self {
+            p: vec![0.0; micro_cols * nlev],
+            p_h: vec![0.0; micro_cols * nh],
+            t: vec![0.0; micro_cols * nlev],
+            q: vec![0.0; micro_cols * nlev],
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>(
-    p: &[T],
-    p_h: &[T],
-    t: &[T],
-    q: &[T],
+fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource>(
+    p: &[f64],
+    p_h: &[f64],
+    t: &[f64],
+    q: &[f64],
     nlev: usize,
-    ncol: usize,
-    j: usize,
     njkt: NjktLevels,
     ldphylin: bool,
     tc: C,
@@ -141,12 +161,11 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
     let njkt4 = njkt.njkt4.clamp(1, nlev - 1);
 
     for k in 0..nlev {
-        let idx = k * ncol + j;
-        let pk = p[idx].to_f64();
-        let tk = t[idx].to_f64();
-        let qk = q[idx].to_f64();
-        let ph_top = p_h[idx].to_f64();
-        let ph_bot = p_h[(k + 1) * ncol + j].to_f64();
+        let pk = p[k];
+        let tk = t[k];
+        let qk = q[k];
+        let ph_top = p_h[k];
+        let ph_bot = p_h[k + 1];
         if !pk.is_finite()
             || !tk.is_finite()
             || !qk.is_finite()
@@ -161,18 +180,15 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
         sc.llpap[k] = false;
         sc.zcape[k] = 0.0;
     }
-    let ph_sfc = p_h[nlev * ncol + j].to_f64();
+    let ph_sfc = p_h[nlev];
     if !ph_sfc.is_finite() {
         return [f64::NAN; 8];
     }
 
-    let bot_idx = (nlev - 1) * ncol + j;
-
     for k in (njkt2..=(nlev - 2)).rev() {
-        let idx = k * ncol + j;
-        let pk = p[idx].to_f64();
-        let tk = t[idx].to_f64();
-        let qk = q[idx].to_f64();
+        let pk = p[k];
+        let tk = t[k];
+        let qk = q[k];
         let active = pk > p_low;
         sc.llpap[k] = active;
         if active {
@@ -183,7 +199,7 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
             let zthetes = zth * fast_exp_f64(foeldcp_with_tc(tk, tc) * zqs / tk);
             sc.zthetad[k] = 1.0 / zthetes;
             sc.zthv[k] = 1.0 / (zth * (1.0 + retv * qk));
-            let dp = p_h[(k + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
+            let dp = p_h[k + 1] - p_h[k];
             sc.zzdz[k] = dp * zrpap * rd * tk * (1.0 + retv * qk);
         }
     }
@@ -191,29 +207,27 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
     for jkk in (njkt1..=(nlev - 2)).rev() {
         sc.zcape[jkk] = 0.0;
         let ztmix;
-        if ph_sfc - p_h[(jkk - 1) * ncol + j].to_f64() < ml_scan_dp {
+        if ph_sfc - p_h[jkk - 1] < ml_scan_dp {
             let mut th_sum = 0.0;
             let mut q_sum = 0.0;
             let mut p_sum = 0.0;
             for jk in (jkk - 1..=jkk + 1).rev() {
                 if p_sum <= ml_depth {
-                    let idx = jk * ncol + j;
-                    let zdp = p_h[(jk + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
+                    let zdp = p_h[jk + 1] - p_h[jk];
                     p_sum += zdp;
-                    th_sum += t[idx].to_f64() * zdp * sc.zexn[jk];
-                    q_sum += q[idx].to_f64() * zdp;
+                    th_sum += t[jk] * zdp * sc.zexn[jk];
+                    q_sum += q[jk] * zdp;
                 }
             }
             let zp = 1.0 / p_sum;
             sc.zqmix[jkk] = q_sum * zp;
-            sc.zpmix[jkk] = p_h[(jkk + 2) * ncol + j].to_f64() - 0.5 * p_sum;
+            sc.zpmix[jkk] = p_h[jkk + 2] - 0.5 * p_sum;
             sc.zthmix[jkk] = th_sum * zp;
             ztmix = sc.zthmix[jkk] * fast_exp_f64(rkappa * fast_ln_f64(sc.zpmix[jkk] / RATM));
         } else {
-            let idx = jkk * ncol + j;
-            let qk = q[idx].to_f64();
-            let pk = p[idx].to_f64();
-            let tk = t[idx].to_f64();
+            let qk = q[jkk];
+            let pk = p[jkk];
+            let tk = t[jkk];
             sc.zqmix[jkk] = qk;
             sc.zpmix[jkk] = pk;
             ztmix = tk;
@@ -221,7 +235,7 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
         }
         let ztheteu =
             sc.zthmix[jkk] * fast_exp_f64(foeldcp_with_tc(ztmix, tc) * sc.zqmix[jkk] / ztmix);
-        let llz = (ph_sfc - p_h[jkk * ncol + j].to_f64()) < max_dp;
+        let llz = (ph_sfc - p_h[jkk]) < max_dp;
         let zplcl = cuancape_lcl_pressure(
             sc.zqmix[jkk],
             sc.zpmix[jkk],
@@ -238,7 +252,7 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
             for jk in (njkt2..=jkk).rev() {
                 if sc.llpap[jk] {
                     let ztemp = ztheteu * sc.zthetad[jk] - 1.0;
-                    if p[jk * ncol + j].to_f64() <= zplcl && ztemp > 0.0 {
+                    if p[jk] <= zplcl && ztemp > 0.0 {
                         sc.zcape[jkk] += ztemp * sc.zzdz[jk];
                     }
                 }
@@ -254,23 +268,22 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
             jdep0 = jk;
         }
     }
-    let p_depl = p[jdep0 * ncol + j].to_f64();
+    let p_depl = p[jdep0];
 
     // Mixed-layer 50 hPa and 100 hPa parcels
-    let zdp_bot = ph_sfc - p_h[(nlev - 1) * ncol + j].to_f64();
+    let zdp_bot = ph_sfc - p_h[nlev - 1];
     let mut ml_pmix = [zdp_bot; 2];
-    let mut ml_thmix = [t[bot_idx].to_f64() * zdp_bot * sc.zexn[nlev - 1]; 2];
-    let mut ml_qmix = [q[bot_idx].to_f64() * zdp_bot; 2];
+    let mut ml_thmix = [t[nlev - 1] * zdp_bot * sc.zexn[nlev - 1]; 2];
+    let mut ml_qmix = [q[nlev - 1] * zdp_bot; 2];
     let mut zpmixa = zdp_bot;
     for jk in (njkt4..=(nlev - 2)).rev() {
-        let idx = jk * ncol + j;
-        let zdp = p_h[(jk + 1) * ncol + j].to_f64() - p_h[idx].to_f64();
+        let zdp = p_h[jk + 1] - p_h[jk];
         zpmixa += zdp;
         for m in 0..2 {
             if zpmixa <= ml_depths[m] {
                 ml_pmix[m] += zdp;
-                ml_thmix[m] += t[idx].to_f64() * zdp * sc.zexn[jk];
-                ml_qmix[m] += q[idx].to_f64() * zdp;
+                ml_thmix[m] += t[jk] * zdp * sc.zexn[jk];
+                ml_qmix[m] += q[jk] * zdp;
             }
         }
     }
@@ -323,7 +336,7 @@ fn cuancape_col<C: MoistThermoSource, K: ConvectionConstSource, T: FullposFloat>
         if nlev >= 3 && njkt2 <= nlev - 3 {
             for jk in (njkt2..=(nlev - 3)).rev() {
                 if sc.llpap[jk] {
-                    let pk = p[jk * ncol + j].to_f64();
+                    let pk = p[jk];
                     let mut ztu = ztu_prev * sc.zexn[jk + 1] / sc.zexn[jk];
                     let mut zqs = zqs_prev;
                     if pk <= plcl {
@@ -471,31 +484,66 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
         start += w;
     }
 
+    let max_micro_cap = ncol.min(tile_cols).min(CAPE_MICRO_TILE_COLS);
+    let nh = nlev + 1;
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        let run_tile = |tile: CapeCinTile<'_, T>| {
-            let mut sc = CapeColScratch::new(nlev);
-            for lj in 0..tile.cape_thetae.len() {
-                let j = tile.start + lj;
-                let njkt_col = njkt
-                    .unwrap_or_else(|| njkt_from_strided(p, nlev, ncol, j))
-                    .clamp_for_nlev(nlev);
-                let res = cuancape_col(
-                    p, p_h, t, q, nlev, ncol, j, njkt_col, ldphylin, tc, cc, &mut sc,
-                );
-                tile.cape_thetae[lj] = T::from_f64(res[0]);
-                tile.mucape[lj] = T::from_f64(res[1]);
-                tile.mlcape_50[lj] = T::from_f64(res[2]);
-                tile.mlcape_100[lj] = T::from_f64(res[3]);
-                tile.mucin[lj] = T::from_f64(res[4]);
-                tile.mlcin_50[lj] = T::from_f64(res[5]);
-                tile.mlcin_100[lj] = T::from_f64(res[6]);
-                tile.p_depl[lj] = T::from_f64(res[7]);
+        let run_tile = |(sc, mt): &mut (CapeColScratch, CapeMicroTileScratch),
+                        tile: CapeCinTile<'_, T>| {
+            let width = tile.cape_thetae.len();
+            let micro_cap = width.min(max_micro_cap);
+            let mut sub_off = 0usize;
+            while sub_off < width {
+                let sub_w = (width - sub_off).min(micro_cap);
+                let col_off = tile.start + sub_off;
+                gather_level_major_tile_f64(p, nlev, ncol, col_off, sub_w, &mut mt.p);
+                gather_level_major_tile_f64(p_h, nh, ncol, col_off, sub_w, &mut mt.p_h);
+                gather_level_major_tile_f64(t, nlev, ncol, col_off, sub_w, &mut mt.t);
+                gather_level_major_tile_f64(q, nlev, ncol, col_off, sub_w, &mut mt.q);
+                for mj in 0..sub_w {
+                    let lj = sub_off + mj;
+                    let p_col = &mt.p[mj * nlev..(mj + 1) * nlev];
+                    let ph_col = &mt.p_h[mj * nh..(mj + 1) * nh];
+                    let t_col = &mt.t[mj * nlev..(mj + 1) * nlev];
+                    let q_col = &mt.q[mj * nlev..(mj + 1) * nlev];
+                    let njkt_col = njkt
+                        .unwrap_or_else(|| compute_njkt_from_pressure(p_col))
+                        .clamp_for_nlev(nlev);
+                    let res = cuancape_col(
+                        p_col, ph_col, t_col, q_col, nlev, njkt_col, ldphylin, tc, cc, sc,
+                    );
+                    tile.cape_thetae[lj] = T::from_f64(res[0]);
+                    tile.mucape[lj] = T::from_f64(res[1]);
+                    tile.mlcape_50[lj] = T::from_f64(res[2]);
+                    tile.mlcape_100[lj] = T::from_f64(res[3]);
+                    tile.mucin[lj] = T::from_f64(res[4]);
+                    tile.mlcin_50[lj] = T::from_f64(res[5]);
+                    tile.mlcin_100[lj] = T::from_f64(res[6]);
+                    tile.p_depl[lj] = T::from_f64(res[7]);
+                }
+                sub_off += sub_w;
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || {
+                    scratch_pool.checkout(|| {
+                        (
+                            CapeColScratch::new(nlev),
+                            CapeMicroTileScratch::new(max_micro_cap, nlev),
+                        )
+                    })
+                },
+                |state, tile| run_tile(state, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut state = (
+                CapeColScratch::new(nlev),
+                CapeMicroTileScratch::new(max_micro_cap, nlev),
+            );
+            for tile in tiles {
+                run_tile(&mut state, tile);
+            }
         }
         Ok(out)
     })
@@ -1181,10 +1229,9 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        let run_tile = |mut tile: CubasenTile<'_, T>| {
+        let run_tile = |sc: &mut CubasenScratch, mut tile: CubasenTile<'_, T>| {
             let j0 = tile.t_u.col_start();
             let width = tile.t_u.width();
-            let mut sc = CubasenScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let njkt_col = njkt
@@ -1218,7 +1265,7 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
                     j,
                     tc,
                     cc,
-                    &mut sc,
+                    sc,
                 );
                 tile.t_u.write_col_f64(lj, &sc.t_u);
                 tile.q_u.write_col_f64(lj, &sc.q_u);
@@ -1236,9 +1283,14 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| CubasenScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = CubasenScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })
@@ -1505,10 +1557,9 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
         let edmf_exp = cc.edmf_dry_mflx_exp();
         let zcons10 = cc.rmfcfl() / (g * ptmst);
 
-        let run_tile = |mut tile: EdmfPblTile<'_, T>| {
+        let run_tile = |sc: &mut VdfColScratch, mut tile: EdmfPblTile<'_, T>| {
             let j0 = tile.mflx.col_start();
             let width = tile.mflx.width();
-            let mut sc = VdfColScratch::new(nlev);
             for lj in 0..width {
                 let j = j0 + lj;
                 let njkt_col = njkt
@@ -1782,9 +1833,14 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
             }
         };
         if par {
-            tiles.into_par_iter().for_each(run_tile);
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| VdfColScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
         } else {
-            tiles.into_iter().for_each(run_tile);
+            let mut sc = VdfColScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
         }
         Ok(out)
     })

@@ -13,19 +13,21 @@ fluently without breaking PEP 562 lazy startup.
 Registration
 ------------
 
-Importing :mod:`fullpos` alone does **not** import ``xarray`` or register
-``.fp``. Enable ``.fp`` explicitly via
-:func:`~fullpos.register_xarray_accessor` or by importing
-``fullpos.xarray_accessor``:
+Importing :mod:`fullpos` automatically registers ``.fp`` whenever ``xarray`` is
+imported (whether ``import xarray`` runs before or after ``import fullpos``),
+while keeping pure-NumPy workflows free of eager ``xarray`` imports:
 
 .. code-block:: python
 
    import fullpos
+   import xarray as xr
 
-   fullpos.register_xarray_accessor()  # idempotent, zero warnings
-   # or: import fullpos.xarray_accessor
+   # ``.fp`` is already registered on xr.DataArray and xr.Dataset
 
-To register under a custom attribute name (or override an existing attribute):
+If a third-party library has already registered ``.fp``, automatic registration
+skips cleanly without error. To register under a custom attribute name or
+explicitly override an existing attribute, call
+:func:`~fullpos.register_xarray_accessor`:
 
 .. code-block:: python
 

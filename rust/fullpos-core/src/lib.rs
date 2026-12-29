@@ -21,7 +21,10 @@ pub mod thermo;
 pub mod thermo_constants;
 pub mod thread_pool;
 
-pub use col_tile::{split_col_tiles, split_opt_col_tiles, ColTileMut};
+pub use col_tile::{
+    gather_level_major_tile, gather_level_major_tile_f64, split_col_tiles, split_opt_col_tiles,
+    ColTileMut,
+};
 pub use error::{FullposError, Result};
 pub use grid::{nspec2_for_truncation, octahedral_pl, regular_pl, GaussianGridSpec};
 pub use healpix::{fij_corner_to_z_lon, healpix_reorder_batch, HealpixGridSpec, HealpixOrder};

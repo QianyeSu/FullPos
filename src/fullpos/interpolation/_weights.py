@@ -18,7 +18,10 @@ import mmap
 import os
 import struct
 import sys
+import tempfile
+import time
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -756,6 +759,40 @@ class LoadedFpwWeights:
             self._mmap_file = None
 
 
+def _atomic_replace_file(
+    src: Path,
+    dst: Path,
+    *,
+    replace_fn: Callable[[Path, Path], None] | None = None,
+) -> None:
+    """Atomically replace ``dst`` with ``src``, retrying transient Windows access/sharing locks."""
+    replacer = os.replace if replace_fn is None else replace_fn
+    try:
+        if sys.platform != "win32":
+            replacer(src, dst)
+            return
+        max_attempts = 16
+        delay = 0.005
+        for attempt in range(max_attempts):
+            try:
+                replacer(src, dst)
+                return
+            except PermissionError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if winerr is not None and winerr not in (5, 32):
+                    raise
+                if attempt + 1 >= max_attempts:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 2.0, 0.1)
+    except BaseException:
+        try:
+            src.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def write_fpw(
     path: str | os.PathLike[str],
     *,
@@ -781,8 +818,9 @@ def write_fpw(
 
     Little-endian only. Computes dual SHA-256 digests (header+JSON metadata and
     64-byte-padded ``row_ptr``/``col_idx``/``weights`` payload), embeds deterministic
-    source/target geometry hashes, writes to a sibling temporary file, and atomically
-    replaces ``path`` via ``os.replace``.
+    source/target geometry hashes, stages output inside a private ``0o700`` sibling
+    temporary directory so final file permissions follow the process umask, and
+    atomically replaces ``path`` via ``os.replace``.
     """
     if sys.byteorder != "little":
         raise NotImplementedError(".fpw weight persistence requires a little-endian host")
@@ -894,8 +932,8 @@ def write_fpw(
     )
     assert len(header) == FPW_HEADER_SIZE
 
-    tmp_path = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-    try:
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}.") as staging_dir:
+        tmp_path = Path(staging_dir) / dest.name
         with open(tmp_path, "wb") as f:
             f.write(header)
             f.write(meta_bytes_pre)
@@ -912,14 +950,7 @@ def write_fpw(
             if pad4_bytes > 0:
                 f.write(b"\x00" * pad4_bytes)
             f.flush()
-        os.replace(tmp_path, dest)
-    except BaseException:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+        _atomic_replace_file(tmp_path, dest)
     return dest
 
 
