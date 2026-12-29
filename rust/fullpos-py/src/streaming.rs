@@ -1556,15 +1556,28 @@ fn finalized_budget_to_py<'py>(
 fn parse_budget_config(
     divide_by_g: bool,
     skipna: bool,
-    enthalpy_reference_temp: f64,
+    enthalpy_reference_temp: Option<&Bound<'_, PyAny>>,
     input_itemsize: usize,
     formulation: &str,
 ) -> PyResult<BudgetConfig> {
     let formulation = BudgetFormulation::parse(formulation).map_err(error_to_py)?;
+    let t_ref = match enthalpy_reference_temp {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            let val = crate::ffi::extract_scalar_f64_checked(obj, "enthalpy_reference_temp")?
+                .ok_or_else(|| {
+                    crate::type_err(
+                        "enthalpy_reference_temp must be a real float or None".to_owned(),
+                    )
+                })?;
+            Some(val)
+        }
+    };
     Ok(BudgetConfig {
         divide_by_g,
         skipna,
-        enthalpy_reference_temp: Some(enthalpy_reference_temp),
+        enthalpy_reference_temp: t_ref,
         input_itemsize: input_itemsize.max(4),
         formulation,
     })
@@ -1582,7 +1595,7 @@ impl_streaming_pymethods!(
     merge: merge,
     {
         #[staticmethod]
-        #[pyo3(signature = (ak, bk, ps, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
+        #[pyo3(signature = (ak, bk, ps, phis=None, constants=None, skipna=false, enthalpy_reference_temp=None, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
         #[allow(clippy::too_many_arguments)]
         fn hybrid(
             py: Python<'_>,
@@ -1592,7 +1605,7 @@ impl_streaming_pymethods!(
             phis: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
             skipna: bool,
-            enthalpy_reference_temp: f64,
+            enthalpy_reference_temp: Option<&Bound<'_, PyAny>>,
             divide_by_g: bool,
             input_itemsize: usize,
             formulation: &str,
@@ -1619,7 +1632,7 @@ impl_streaming_pymethods!(
         }
 
         #[staticmethod]
-        #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None, skipna=false, enthalpy_reference_temp=0.0, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
+        #[pyo3(signature = (ncol, nlev, reversed=false, phis=None, constants=None, skipna=false, enthalpy_reference_temp=None, divide_by_g=true, input_itemsize=4, formulation="coupled"))]
         #[allow(clippy::too_many_arguments)]
         fn pressure(
             py: Python<'_>,
@@ -1629,7 +1642,7 @@ impl_streaming_pymethods!(
             phis: Option<&Bound<'_, PyAny>>,
             constants: Option<&Bound<'_, PyAny>>,
             skipna: bool,
-            enthalpy_reference_temp: f64,
+            enthalpy_reference_temp: Option<&Bound<'_, PyAny>>,
             divide_by_g: bool,
             input_itemsize: usize,
             formulation: &str,

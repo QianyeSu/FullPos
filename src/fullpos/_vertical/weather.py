@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from .._resource_budget import scoped_threads
+from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import append_history
 from ..native import get_native_module, load_native_fn
@@ -193,21 +194,26 @@ def _resolve_surface_z_sfc_obj(
     if z_sfc is not None and orography_geopotential is not None:
         raise ValueError("pass either z_sfc (m) or orography_geopotential (m2 s-2), not both")
     if z_sfc is not None:
-        return ds[z_sfc] if (ds is not None and isinstance(z_sfc, str)) else z_sfc
+        obj = ds[z_sfc] if (ds is not None and isinstance(z_sfc, str)) else z_sfc
+        obj, _ = convert_to_si(obj, "height", name="z_sfc")
+        return obj
     if orography_geopotential is not None:
         obj = (
             ds[orography_geopotential]
             if (ds is not None and isinstance(orography_geopotential, str))
             else orography_geopotential
         )
+        obj, _ = convert_to_si(obj, "geopotential", name="orography_geopotential")
         return obj / g_val if is_dataarray(obj) else (np.asarray(obj) / g_val)
     if ds is not None:
         for name in ("z_sfc", "orog", "surface_altitude", "hgt_sfc"):
             if name in ds.data_vars and (vert_dim is None or vert_dim not in ds[name].dims):
-                return ds[name]
+                obj, _ = convert_to_si(ds[name], "height", name=name)
+                return obj
         for geop_name in ("z", "phis", "PHIS", "fis", "surface_geopotential", "orography_geopotential"):
             if geop_name in ds.data_vars and (vert_dim is None or vert_dim not in ds[geop_name].dims):
-                return ds[geop_name] / g_val
+                obj, _ = convert_to_si(ds[geop_name], "geopotential", name=geop_name)
+                return obj / g_val
     return None
 
 
@@ -592,11 +598,17 @@ def diagnose_freezing_level(
         t_da = _pick_var(ds, None, ("t", "T", "temperature", "temp", "ta"))
         if t_da is None:
             raise ValueError("Dataset must contain temperature variable ('t' or 'temperature')")
+        t_da, _ = convert_to_si(t_da, "temperature", name="temperature")
         vdim = _detect_vertical_dim(t_da, dim)
         q_da = _pick_var(ds, specific_humidity, ("q", "Q", "specific_humidity", "hus"), require_dim=vdim)
+        if q_da is not None:
+            q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
         gh_da = _pick_var(ds, geopotential_height, ("gh", "height", "geopotential_height"), require_dim=vdim)
+        if gh_da is not None:
+            gh_da, _ = convert_to_si(gh_da, "height", name="geopotential_height")
         if gh_da is None and "z" in ds.data_vars and vdim in ds["z"].dims:
-            gh_da = ds["z"] / g_val
+            z_si, _ = convert_to_si(ds["z"], "geopotential", name="z")
+            gh_da = z_si / g_val
         zs_obj = _resolve_surface_z_sfc_obj(
             z_sfc=z_sfc,
             orography_geopotential=orography_geopotential,
@@ -627,6 +639,20 @@ def diagnose_freezing_level(
                 xr=xr,
                 constants=tc,
             )
+
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    if specific_humidity is not None:
+        specific_humidity, _ = convert_to_si(
+            specific_humidity, "specific_humidity", name="specific_humidity"
+        )
+    if geopotential_height is not None:
+        geopotential_height, _ = convert_to_si(
+            geopotential_height, "height", name="geopotential_height"
+        )
+    if orography_geopotential is not None:
+        orography_geopotential, _ = convert_to_si(
+            orography_geopotential, "geopotential", name="orography_geopotential"
+        )
 
     if is_dataarray(temperature):
         xr = import_xarray()
@@ -1191,6 +1217,32 @@ def diagnose_wind_gust(
                 v,
             )
 
+        u10_in, _ = convert_to_si(u10_in, "wind_speed", name="u10")
+        if v10_in is not None:
+            v10_in, _ = convert_to_si(v10_in, "wind_speed", name="v10")
+        if ust_in is not None:
+            ust_in, _ = convert_to_si(ust_in, "wind_speed", name="u_star")
+        if z0_in is not None:
+            z0_in, _ = convert_to_si(z0_in, "height", name="roughness_length")
+        if ob_in is not None:
+            ob_in, _ = convert_to_si(ob_in, "height", name="obukhov_length")
+        if t2_in is not None:
+            t2_in, _ = convert_to_si(t2_in, "temperature", name="t2m")
+        if ts_in is not None:
+            ts_in, _ = convert_to_si(ts_in, "temperature", name="t_skin")
+        if u8_in is not None:
+            u8_in, _ = convert_to_si(u8_in, "wind_speed", name="u850")
+        if v8_in is not None:
+            v8_in, _ = convert_to_si(v8_in, "wind_speed", name="v850")
+        if u9_in is not None:
+            u9_in, _ = convert_to_si(u9_in, "wind_speed", name="u950")
+        if v9_in is not None:
+            v9_in, _ = convert_to_si(v9_in, "wind_speed", name="v950")
+        if u_in is not None:
+            u_in, _ = convert_to_si(u_in, "wind_speed", name="u")
+        if v_in is not None:
+            v_in, _ = convert_to_si(v_in, "wind_speed", name="v")
+
         def _wrap_fg10(
             values: np.ndarray,
             dims: tuple[str, ...],
@@ -1569,9 +1621,14 @@ def diagnose_precipitation_type(
             t_da = _pick_var(ds, None, ("t", "T", "temperature", "temp", "ta"))
             if t_da is None:
                 raise ValueError("Dataset must contain temperature variable ('t' or 'temperature')")
+            t_da, _ = convert_to_si(t_da, "temperature", name="temperature")
             vdim = _detect_vertical_dim(t_da, dim)
             q_da = _pick_var(ds, specific_humidity, ("q", "Q", "specific_humidity", "hus"), require_dim=vdim)
+            if q_da is not None:
+                q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
             ts_da = _pick_var(ds, t_sfc, ("t2m", "2t", "t_sfc", "skt", "ts", "TS"))
+            if ts_da is not None:
+                ts_da, _ = convert_to_si(ts_da, "temperature", name="t_sfc")
             pr_da = _pick_var(ds, precip, ("tp", "precip", "pr"))
             return _ptype(
                 t_da,
@@ -1595,6 +1652,14 @@ def diagnose_precipitation_type(
                 constants=tc,
                 thresholds=thresh_dict,
             )
+
+        temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+        if specific_humidity is not None:
+            specific_humidity, _ = convert_to_si(
+                specific_humidity, "specific_humidity", name="specific_humidity"
+            )
+        if t_sfc is not None:
+            t_sfc, _ = convert_to_si(t_sfc, "temperature", name="t_sfc")
 
         if is_dataarray(temperature):
             xr = import_xarray()
@@ -1961,12 +2026,20 @@ def diagnose_cloud_base(
             cc_da = _pick_var(ds, None, ("cc", "cl", "cloud_cover", "clt"))
             if cc_da is None:
                 raise ValueError("Dataset must contain cloud fraction variable ('cc' or 'cloud_cover')")
+            cc_da, _ = convert_to_si(cc_da, "dimensionless", name="cloud_cover")
             vdim = _detect_vertical_dim(cc_da, dim)
             t_da = _pick_var(ds, temperature, ("t", "T", "temperature", "temp", "ta"), require_dim=vdim)
+            if t_da is not None:
+                t_da, _ = convert_to_si(t_da, "temperature", name="temperature")
             q_da = _pick_var(ds, specific_humidity, ("q", "Q", "specific_humidity", "hus"), require_dim=vdim)
+            if q_da is not None:
+                q_da, _ = convert_to_si(q_da, "specific_humidity", name="specific_humidity")
             h_da = _pick_var(ds, height, ("gh", "height", "geopotential_height"), require_dim=vdim)
+            if h_da is not None:
+                h_da, _ = convert_to_si(h_da, "height", name="height")
             if h_da is None and "z" in ds.data_vars and vdim in ds["z"].dims:
-                h_da = ds["z"] / g_val
+                z_si, _ = convert_to_si(ds["z"], "geopotential", name="z")
+                h_da = z_si / g_val
             zs_obj = _resolve_surface_z_sfc_obj(
                 z_sfc=z_sfc,
                 orography_geopotential=orography_geopotential,
@@ -1997,6 +2070,22 @@ def diagnose_cloud_base(
                 fn=fn,
                 xr=xr,
                 constants=tc,
+            )
+
+        cloud_cover, _ = convert_to_si(cloud_cover, "dimensionless", name="cloud_cover")
+        if height is not None:
+            height, _ = convert_to_si(height, "height", name="height")
+        if temperature is not None:
+            temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+        if specific_humidity is not None:
+            specific_humidity, _ = convert_to_si(
+                specific_humidity, "specific_humidity", name="specific_humidity"
+            )
+        if z_sfc is not None:
+            z_sfc, _ = convert_to_si(z_sfc, "height", name="z_sfc")
+        if orography_geopotential is not None:
+            orography_geopotential, _ = convert_to_si(
+                orography_geopotential, "geopotential", name="orography_geopotential"
             )
 
         if is_dataarray(cloud_cover):

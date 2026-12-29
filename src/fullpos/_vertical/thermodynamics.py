@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._resource_budget import scoped_threads
+from .._units import convert_to_si, extract_pint_context, merge_pint_context, wrap_pint_output
 from .._xarray_compat import import_xarray, is_dataarray
 from ..grids import GaussianGrid
 from ..metadata import append_history
@@ -436,6 +437,11 @@ def diagnose_tropopause(
         cfg_dict = None if cfg_obj is None else cfg_obj.to_dict()
     if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    if specific_humidity is not None:
+        specific_humidity, _ = convert_to_si(
+            specific_humidity, "specific_humidity", name="specific_humidity"
+        )
     norm_method = method.strip().lower()
     if norm_method in {"pv", "dynamical"}:
         with _budget_ctx(max_mem), scoped_threads(num_threads):
@@ -453,6 +459,12 @@ def diagnose_tropopause(
                 keep_attrs=keep_attrs,
                 constants=tc,
             )
+    if orography_geopotential is not None:
+        orography_geopotential, _ = convert_to_si(
+            orography_geopotential, "geopotential", name="orography_geopotential"
+        )
+    if geopotential is not None:
+        geopotential, _ = convert_to_si(geopotential, "geopotential", name="geopotential")
 
     mode_map = {
         "troplev": 0,
@@ -705,6 +717,13 @@ def _diagnose_pv_tropopause(
         )
     if pv_threshold <= 0.0 or not np.isfinite(pv_threshold):
         raise ValueError(f"pv_threshold must be positive and finite, got {pv_threshold}")
+    potential_vorticity, _ = convert_to_si(
+        potential_vorticity, "potential_vorticity", name="potential_vorticity"
+    )
+    if orography_geopotential is not None:
+        orography_geopotential, _ = convert_to_si(
+            orography_geopotential, "geopotential", name="orography_geopotential"
+        )
 
     from .potential_vorticity import _resolve_coriolis
 
@@ -1079,6 +1098,16 @@ def diagnose_wet_bulb_potential_temperature(
         if carr is not None:
             _validate_matching_field(carr, temperature, name=cname, ref_label="temperature")
 
+    temperature, pint_ctx = convert_to_si(temperature, "temperature", name="temperature")
+    specific_humidity, q_pint = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
+    pint_ctx = merge_pint_context(pint_ctx, q_pint)
+    if ql is not None:
+        ql, _ = convert_to_si(ql, "specific_humidity", name="ql")
+    if qi is not None:
+        qi, _ = convert_to_si(qi, "specific_humidity", name="qi")
+
     coord_mode, vert_dim, p_resolved, ak, bk, ps = _resolve_vertical_axis_and_pressure(
         temperature,
         pressure=pressure,
@@ -1143,7 +1172,7 @@ def diagnose_wet_bulb_potential_temperature(
             ),
         )
     assert isinstance(out_vals, np.ndarray)
-    return _wrap_thermo_field_da(
+    out_da = _wrap_thermo_field_da(
         temperature,
         out_vals,
         name="theta_w",
@@ -1159,6 +1188,7 @@ def diagnose_wet_bulb_potential_temperature(
         constants=tc,
         history_configs=(("ppthpw_config", cfg),),
     )
+    return wrap_pint_output(out_da, pint_ctx, "K")
 
 
 # ---------------------------------------------------------------------------
@@ -1234,6 +1264,17 @@ def diagnose_cape_cin(
     if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
     _validate_matching_field(specific_humidity, temperature, name="specific_humidity", ref_label="temperature")
+
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    specific_humidity, _ = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
+    if t_cls is not None:
+        t_cls, _ = convert_to_si(t_cls, "temperature", name="t_cls")
+    if p_cls is not None:
+        p_cls, _ = convert_to_si(p_cls, "pressure", name="p_cls")
+    if rh_cls is not None:
+        rh_cls, _ = convert_to_si(rh_cls, "dimensionless", name="rh_cls")
 
     if cfg is not None:
         if cape_type is not None and int(cape_type) != cfg.cape_type:
@@ -1592,6 +1633,23 @@ def diagnose_srh(
     if u.dims != v.dims or u.shape != v.shape:
         raise ValueError("u and v must have matching dimensions and shape")
     validate_same_coords(u, v)
+    u, _ = convert_to_si(u, "wind_speed", name="u")
+    v, _ = convert_to_si(v, "wind_speed", name="v")
+    orography_geopotential, _ = convert_to_si(
+        orography_geopotential, "geopotential", name="orography_geopotential"
+    )
+    if temperature is not None:
+        temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    if specific_humidity is not None:
+        specific_humidity, _ = convert_to_si(
+            specific_humidity, "specific_humidity", name="specific_humidity"
+        )
+    if geopotential is not None:
+        geopotential, _ = convert_to_si(geopotential, "geopotential", name="geopotential")
+    if storm_u is not None:
+        storm_u, _ = convert_to_si(storm_u, "wind_speed", name="storm_u")
+    if storm_v is not None:
+        storm_v, _ = convert_to_si(storm_v, "wind_speed", name="storm_v")
 
     if storm_motion is None:
         resolved_motion = "explicit" if (storm_u is not None or storm_v is not None) else "fpstrmm"
@@ -2351,6 +2409,15 @@ def diagnose_equivalent_potential_temperature(
         )
     )
     tc = coerce_constants(constants)
+    temperature, pint_ctx = convert_to_si(temperature, "temperature", name="temperature")
+    if theta is not None:
+        theta, th_pint = convert_to_si(theta, "temperature", name="theta")
+        pint_ctx = merge_pint_context(pint_ctx, th_pint)
+    pint_ctx = merge_pint_context(
+        pint_ctx,
+        extract_pint_context(pressure),
+        extract_pint_context(surface_pressure),
+    )
     if is_dataarray(temperature):
         xr_mod = import_xarray()
         if theta is not None and is_dataarray(theta):
@@ -2393,7 +2460,7 @@ def diagnose_equivalent_potential_temperature(
                     else _fn(t_f, _p, theta=f_fs[0], lneige=eff_lneige, constants=tc)
                 ),
             )
-        return _wrap_thermo_field_da(
+        out_da = _wrap_thermo_field_da(
             temperature,
             out,
             name="theta_e",
@@ -2404,6 +2471,7 @@ def diagnose_equivalent_potential_temperature(
             constants=tc,
             coords=temperature.coords,
         )
+        return wrap_pint_output(out_da, pint_ctx, "K")
 
     t_arr = np.asarray(temperature)
     if t_arr.ndim < 2:
@@ -2415,7 +2483,7 @@ def diagnose_equivalent_potential_temperature(
         else np.dtype(np.float64)
     )
     with _budget_ctx(max_mem), scoped_threads(num_threads):
-        return _run_per_col_thermo(
+        res = _run_per_col_thermo(
             t_arr,
             fields=(th_arr,),
             out_dtype=out_dtype,
@@ -2431,6 +2499,7 @@ def diagnose_equivalent_potential_temperature(
                 else _fn(t_2d, ak_1d, bk_1d, ps_1d, theta=f_2ds[0], lneige=eff_lneige, constants=tc)
             ),
         )
+    return wrap_pint_output(res, pint_ctx, "K")
 
 
 def diagnose_isobaric_equivalent_temperature(
@@ -2465,6 +2534,10 @@ def diagnose_isobaric_equivalent_temperature(
         )
     )
     tc = coerce_constants(constants)
+    temperature, _ = convert_to_si(temperature, "temperature", name="temperature")
+    specific_humidity, _ = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
         xr_mod = import_xarray()
         _validate_matching_field(
@@ -2576,6 +2649,11 @@ def convert_virtual_temperature(
     Preserves arbitrary N-D array/DataArray shapes and native ``float32`` / ``float64`` precision.
     """
     tc = coerce_constants(constants)
+    temperature, pint_ctx = convert_to_si(temperature, "temperature", name="temperature")
+    specific_humidity, q_pint = convert_to_si(
+        specific_humidity, "specific_humidity", name="specific_humidity"
+    )
+    pint_ctx = merge_pint_context(pint_ctx, q_pint)
     fn = _native_vertical_fn("ctvtot")
     if is_dataarray(temperature) and is_dataarray(specific_humidity):
         _validate_matching_field(
@@ -2617,7 +2695,7 @@ def convert_virtual_temperature(
                     assert res is not None
                     res[tuple(selection.get(str(d), slice(None)) for d in temperature.dims)] = r_b
         assert res is not None
-        return _wrap_thermo_field_da(
+        out_da = _wrap_thermo_field_da(
             temperature,
             res,
             name="tv" if to_virtual else "t",
@@ -2628,6 +2706,7 @@ def convert_virtual_temperature(
             constants=tc,
             coords=temperature.coords,
         )
+        return wrap_pint_output(out_da, pint_ctx, "K")
 
     t_arr = np.asarray(temperature)
     q_arr = np.asarray(specific_humidity)
@@ -2649,13 +2728,14 @@ def convert_virtual_temperature(
         if batch_elems >= max(1, int(t_arr.size)):
             t_c = _ensure_c_typed(t_arr, out_dtype)
             q_c = _ensure_c_typed(q_arr, out_dtype)
-            return np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+            out = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
+            return wrap_pint_output(out, pint_ctx, "K")
         out = np.empty(t_arr.shape, dtype=out_dtype)
         for nd_sl, _, _ in _iter_contiguous_col_slices(t_arr.shape, batch_elems):
             t_c = _ensure_c_typed(t_arr[nd_sl], out_dtype)
             q_c = _ensure_c_typed(q_arr[nd_sl], out_dtype)
             out[nd_sl] = np.asarray(fn(t_c, q_c, bool(to_virtual), constants=tc), dtype=out_dtype)
-        return out
+        return wrap_pint_output(out, pint_ctx, "K")
 
 
 diagnose_seapre = make_deprecated_alias(

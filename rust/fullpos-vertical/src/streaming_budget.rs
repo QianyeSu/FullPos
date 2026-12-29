@@ -117,6 +117,23 @@ impl Default for BudgetConfig {
     }
 }
 
+impl BudgetConfig {
+    /// Return the effective enthalpy reference temperature `T_0` \[K\] (`None` -> `0.0 K`).
+    #[inline]
+    pub fn effective_enthalpy_reference_temp(self) -> f64 {
+        self.enthalpy_reference_temp.unwrap_or(0.0)
+    }
+
+    /// Return `true` when two configs are semantically compatible for [`StreamingBudgetAccumulator::merge`].
+    #[inline]
+    pub(crate) fn is_compatible_for_merge(self, other: Self) -> bool {
+        self.divide_by_g == other.divide_by_g
+            && self.skipna == other.skipna
+            && self.formulation == other.formulation
+            && self.effective_enthalpy_reference_temp() == other.effective_enthalpy_reference_temp()
+    }
+}
+
 /// The 18 exact `float64` column moments produced by [`StreamingBudgetAccumulator::finalize`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BudgetMomentResult {
@@ -277,34 +294,6 @@ pub(crate) fn hydro_states_match(a: &HydrostaticStreamState, b: &HydrostaticStre
         && slices_match_f64(a.phis(), b.phis())
 }
 
-#[inline(always)]
-pub(crate) fn step_hydrostatic_phi_with_last_t(
-    tk: f64,
-    r_moist: f64,
-    lnpr: f64,
-    alph: f64,
-    skipna: bool,
-    phi_b: &mut f64,
-    last_t: &mut f64,
-) -> f64 {
-    if !tk.is_finite() {
-        if skipna {
-            if last_t.is_finite() {
-                *phi_b += r_moist * (*last_t) * lnpr;
-            }
-        } else {
-            *phi_b = f64::NAN;
-        }
-        f64::NAN
-    } else {
-        *last_t = tk;
-        let rt = r_moist * tk;
-        let pk = *phi_b + alph * rt;
-        *phi_b += rt * lnpr;
-        pk
-    }
-}
-
 /// Per-column streaming state that reproduces the monolithic `skipna` hydrostatic `NaN`-gap
 /// fallback of `column_integral` (`step_hydrostatic_phi_nan_fallback`) across vertical chunks.
 ///
@@ -424,7 +413,7 @@ pub struct StreamingBudgetAccumulator {
     has_explicit_phi: bool,
     levels_accumulated: usize,
     level_mask: LevelMask,
-    last_t: Vec<f64>,
+    last_t: Vec<HydroGapState>,
     m_dry: Vec<f64>,
     m_q: Vec<f64>,
     m_lq: Vec<f64>,
@@ -503,7 +492,7 @@ impl StreamingBudgetAccumulator {
             has_explicit_phi: false,
             levels_accumulated: 0,
             level_mask: LevelMask::new(nlev),
-            last_t: vec![f64::NAN; ncol],
+            last_t: vec![HydroGapState::EMPTY; ncol],
             m_dry: vec![0.0; ncol],
             m_q: vec![0.0; ncol],
             m_lq: vec![0.0; ncol],
@@ -883,7 +872,7 @@ impl StreamingBudgetAccumulator {
         let nlev = self.nlev;
         let last_lev = nlev.saturating_sub(1);
         let skipna = self.config.skipna;
-        let t_ref_h = self.config.enthalpy_reference_temp.unwrap_or(0.0);
+        let t_ref_h = self.config.effective_enthalpy_reference_temp();
         let formulation = self.config.formulation;
 
         let hydro = self.hydrostatic.update_parts_mut();
@@ -947,9 +936,15 @@ impl StreamingBudgetAccumulator {
                 |j, lk, need_phi| {
                     let k_glob = k_start.saturating_add(lk);
                     if !reversed && k_glob < n_pure_p {
-                        (prefix_dp[k_glob], prefix_lnpr[k_glob], prefix_alph[k_glob])
+                        let k_next = k_glob.saturating_add(1);
+                        (
+                            prefix_dp[k_glob],
+                            prefix_lnpr[k_glob],
+                            prefix_alph[k_glob],
+                            0.5 * (ak[k_glob] + ak[k_next]),
+                        )
                     } else if !need_phi {
-                        (da[k_glob] + db[k_glob] * ps[j], 0.0, 0.0)
+                        (da[k_glob] + db[k_glob] * ps[j], 0.0, 0.0, f64::NAN)
                     } else {
                         let ps_j = ps[j];
                         let k_next = k_glob.saturating_add(1);
@@ -963,7 +958,7 @@ impl StreamingBudgetAccumulator {
                         };
                         let (lp, al) =
                             eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
-                        (pb - pt, lp, al)
+                        (pb - pt, lp, al, 0.5 * (pt + pb))
                     }
                 },
             );
@@ -1022,6 +1017,7 @@ impl StreamingBudgetAccumulator {
                     let dp = prefix_dp[k_glob];
                     let lnpr = prefix_lnpr[k_glob];
                     let alph = prefix_alph[k_glob];
+                    let p_mid = 0.5 * (ak[k_glob] + ak[k_glob.saturating_add(1)]);
                     for lj in 0..tile_cols {
                         if !skipna && tile.nan_hit[lj] != 0 {
                             continue;
@@ -1038,6 +1034,7 @@ impl StreamingBudgetAccumulator {
                             dp,
                             lnpr,
                             alph,
+                            p_mid,
                             phi_row.map(|pr| pr[lj].to_f64()),
                             &mut phi_b,
                             &mut lt,
@@ -1070,15 +1067,15 @@ impl StreamingBudgetAccumulator {
                             continue;
                         }
                         let ps_j = ps_row[lj];
-                        let (dp, lnpr, alph) = if phi_row.is_some() {
-                            (da_k + db_k * ps_j, 0.0, 0.0)
+                        let (dp, lnpr, alph, p_mid) = if phi_row.is_some() {
+                            (da_k + db_k * ps_j, 0.0, 0.0, f64::NAN)
                         } else {
                             let p0 = a0 + b0 * ps_j;
                             let p1 = a1 + b1 * ps_j;
                             let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                             let (lp, al) =
                                 eval_gphpre_layer_fast(pt, pb, is_top, has_zero_top, top_pressure);
-                            (pb - pt, lp, al)
+                            (pb - pt, lp, al, 0.5 * (pt + pb))
                         };
                         let mut phi_b = tile.phi_half[lj];
                         let mut lt = tile.last_t[lj];
@@ -1092,6 +1089,7 @@ impl StreamingBudgetAccumulator {
                             dp,
                             lnpr,
                             alph,
+                            p_mid,
                             phi_row.map(|pr| pr[lj].to_f64()),
                             &mut phi_b,
                             &mut lt,
@@ -1154,7 +1152,7 @@ impl StreamingBudgetAccumulator {
         let nlev = self.nlev;
         let last_lev = nlev.saturating_sub(1);
         let skipna = self.config.skipna;
-        let t_ref_h = self.config.enthalpy_reference_temp.unwrap_or(0.0);
+        let t_ref_h = self.config.effective_enthalpy_reference_temp();
         let formulation = self.config.formulation;
         let top_pressure = thermo.top_pressure();
         let stream_tile = fullpos_core::runtime_config::stream_tile_cols().max(1);
@@ -1216,7 +1214,7 @@ impl StreamingBudgetAccumulator {
                     let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                     let dp = pb - pt;
                     if !need_phi || !pt.is_finite() || !pb.is_finite() {
-                        (dp, 0.0, 0.0)
+                        (dp, 0.0, 0.0, f64::NAN)
                     } else {
                         let k_glob = k_start.saturating_add(lk);
                         let is_top = if !reversed {
@@ -1231,7 +1229,7 @@ impl StreamingBudgetAccumulator {
                             pt <= top_pressure,
                             top_pressure,
                         );
-                        (dp, lp, al)
+                        (dp, lp, al, 0.5 * (pt + pb))
                     }
                 },
             );
@@ -1314,11 +1312,19 @@ impl StreamingBudgetAccumulator {
                     };
                     let (pt, pb) = if !reversed { (p0, p1) } else { (p1, p0) };
                     let dp = pb - pt;
-                    let (lnpr, alph) = if phi_row.is_some() || !pt.is_finite() || !pb.is_finite() {
-                        (0.0, 0.0)
-                    } else {
-                        eval_gphpre_layer_fast(pt, pb, is_top, pt <= top_pressure, top_pressure)
-                    };
+                    let (lnpr, alph, p_mid) =
+                        if phi_row.is_some() || !pt.is_finite() || !pb.is_finite() {
+                            (0.0, 0.0, f64::NAN)
+                        } else {
+                            let (lp, al) = eval_gphpre_layer_fast(
+                                pt,
+                                pb,
+                                is_top,
+                                pt <= top_pressure,
+                                top_pressure,
+                            );
+                            (lp, al, 0.5 * (pt + pb))
+                        };
                     let mut phi_b = tile.phi_half[lj];
                     let mut lt = tile.last_t[lj];
                     let ok = step_budget_layer(
@@ -1331,6 +1337,7 @@ impl StreamingBudgetAccumulator {
                         dp,
                         lnpr,
                         alph,
+                        p_mid,
                         phi_row.map(|pr| pr[lj].to_f64()),
                         &mut phi_b,
                         &mut lt,
@@ -1409,12 +1416,18 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             .saturating_mul(to_u64(std::mem::size_of::<f64>())?);
         let flags_bytes = to_u64(self.any_finite.len().saturating_add(self.nan_hit.len()))?
             .saturating_add(self.level_mask.memory_bytes())
-            .saturating_add(to_u64(self.last_t.len())?.saturating_mul(8));
+            .saturating_add(
+                to_u64(self.last_t.len())?
+                    .saturating_mul(to_u64(std::mem::size_of::<HydroGapState>())?),
+            );
         let state_bytes = moments_bytes
             .saturating_add(self.hydrostatic.memory_bytes())
             .saturating_add(flags_bytes);
 
-        let n_inputs = if self.has_explicit_phi { 5_u64 } else { 4_u64 };
+        // Per-chunk inputs: (u, v, q, t) = 4; +1 for explicit phi; +1 in pressure mode for p_half.
+        let n_inputs = 4_u64
+            .saturating_add(u64::from(self.has_explicit_phi))
+            .saturating_add(u64::from(!self.hydrostatic.is_hybrid()));
         let per_level_input_bytes = n_inputs
             .saturating_mul(ncol_u64)
             .saturating_mul(to_u64(self.config.input_itemsize)?);
@@ -1456,7 +1469,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
         reset_vec_with(&mut self.f_kv, n, 0.0);
         reset_vec_with(&mut self.any_finite, n, 0);
         reset_vec_with(&mut self.nan_hit, n, 0);
-        reset_vec_with(&mut self.last_t, n, f64::NAN);
+        reset_vec_with(&mut self.last_t, n, HydroGapState::EMPTY);
         self.level_mask.reset();
         self.levels_accumulated = 0;
         self.has_explicit_phi = false;
@@ -1497,6 +1510,7 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
             &self.nan_hit,
             inv_g,
             self.config.skipna,
+            self.levels_accumulated,
         );
         Ok(res)
     }
@@ -1534,7 +1548,14 @@ impl StreamingAccumulator for StreamingBudgetAccumulator {
         let any_finite = std::mem::take(&mut self.any_finite);
         let nan_hit = std::mem::take(&mut self.nan_hit);
         drop(std::mem::take(&mut self.last_t));
-        scale_budget_moments_in_place(&mut res, &any_finite, &nan_hit, inv_g, self.config.skipna);
+        scale_budget_moments_in_place(
+            &mut res,
+            &any_finite,
+            &nan_hit,
+            inv_g,
+            self.config.skipna,
+            self.levels_accumulated,
+        );
         self.hydrostatic.release_working_buffers();
         self.consumed = true;
         Ok(res)
@@ -1547,6 +1568,7 @@ fn scale_budget_moments_in_place(
     nan_hit: &[u8],
     inv_g: f64,
     skipna: bool,
+    levels_accumulated: usize,
 ) {
     let slices: [&mut [f64]; 18] = [
         &mut m.m_dry,
@@ -1570,7 +1592,10 @@ fn scale_budget_moments_in_place(
     ];
     for s in slices {
         for (j, v) in s.iter_mut().enumerate() {
-            let bad = nan_hit[j] != 0 || (skipna && any_finite[j] == 0);
+            // An empty accumulator (levels_accumulated == 0) integrates over zero layers
+            // and consistently emits 0.0 under both skipna=false and skipna=true. Once
+            // levels have been ingested, an all-NaN column (any_finite == 0) emits NaN.
+            let bad = nan_hit[j] != 0 || (skipna && levels_accumulated > 0 && any_finite[j] == 0);
             *v = if bad { f64::NAN } else { *v * inv_g };
         }
     }
@@ -1673,7 +1698,7 @@ impl MergeableAccumulator for StreamingBudgetAccumulator {
             });
         }
         if self.hydrostatic.constants() != other.hydrostatic.constants()
-            || self.config != other.config
+            || !self.config.is_compatible_for_merge(other.config)
         {
             return Err(FullposError::InvalidArgument(
                 "cannot merge StreamingBudgetAccumulator with mismatched constants or config"
@@ -1970,9 +1995,10 @@ fn step_budget_layer<C: ThermoConstSource>(
     dp: f64,
     lnpr: f64,
     alph: f64,
+    p_mid: f64,
     phi_explicit: Option<f64>,
     phi_b: &mut f64,
-    last_t: &mut f64,
+    last_t: &mut HydroGapState,
     skipna: bool,
     t_ref_h: f64,
     thermo: C,
@@ -1989,7 +2015,9 @@ fn step_budget_layer<C: ThermoConstSource>(
                 } else {
                     thermo.rd()
                 };
-                step_hydrostatic_phi_with_last_t(t0, r_moist, lnpr, alph, skipna, phi_b, last_t)
+                step_hydrostatic_phi_gap_aware(
+                    t0, r_moist, lnpr, alph, p_mid, skipna, phi_b, last_t,
+                )
             }
         }
     };
@@ -2041,7 +2069,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
     phi_chunk: Option<&[Q]>,
     layer_geom: F,
 ) where
-    F: Fn(usize, usize, bool) -> (f64, f64, f64) + Sync,
+    F: Fn(usize, usize, bool) -> (f64, f64, f64, f64) + Sync,
 {
     let run_tile = |(t_idx, mut tile): (usize, BudgetTile<'_>)| {
         let col_start = t_idx.saturating_mul(stream_tile);
@@ -2062,7 +2090,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
             let mut lt = tile.last_t[lj];
 
             let mut step_k = |lk: usize| -> bool {
-                let (dp, lnpr, alph) = layer_geom(j, lk, phi_col.is_none());
+                let (dp, lnpr, alph, p_mid) = layer_geom(j, lk, phi_col.is_none());
                 step_budget_layer(
                     &mut tile,
                     lj,
@@ -2073,6 +2101,7 @@ fn run_budget_1d_tiles<T: FullposFloat, Q: FullposFloat, C: ThermoConstSource, F
                     dp,
                     lnpr,
                     alph,
+                    p_mid,
                     phi_col.map(|pc| pc[lk].to_f64()),
                     &mut phi_b,
                     &mut lt,
@@ -2130,7 +2159,7 @@ struct BudgetTile<'a> {
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
     phi_half: &'a mut [f64],
-    last_t: &'a mut [f64],
+    last_t: &'a mut [HydroGapState],
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
 }
@@ -2156,7 +2185,7 @@ fn collect_budget_tiles_1d<'a>(
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
     phi_half: &'a mut [f64],
-    last_t: &'a mut [f64],
+    last_t: &'a mut [HydroGapState],
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
     tile_w: usize,
@@ -2282,7 +2311,7 @@ fn collect_budget_tiles_strided<'a>(
     f_ku: &'a mut [f64],
     f_kv: &'a mut [f64],
     phi_half: &'a mut [f64],
-    last_t: &'a mut [f64],
+    last_t: &'a mut [HydroGapState],
     any_finite: &'a mut [u8],
     nan_hit: &'a mut [u8],
     n_outer: usize,

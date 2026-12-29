@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Union
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
+from .._units import is_pint_dataarray, is_pint_quantity
 from .._vertical._stream_dispatch import resolve_leading_slab_chunks
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
@@ -224,6 +225,8 @@ def _run_3bin_surface_emission(
     keep_attrs: bool,
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
+    input_units: Sequence[str | None] | None = None,
+    input_names: Sequence[str] | None = None,
 ) -> Any:
     prim, prepared = _prepare_pointwise_inputs(primary, extras)
 
@@ -231,6 +234,7 @@ def _run_3bin_surface_emission(
         arr = kernel(*args)
         return arr[0], arr[1], arr[2]
 
+    out_unit = _AERO_FIELD_ATTRS[out_name]["units"]
     b0, b1, b2 = run_pointwise_slabbed(
         prim,
         extra_inputs=prepared,
@@ -245,19 +249,28 @@ def _run_3bin_surface_emission(
         policy=policy,
         output_names=bin_names,
         n_outputs=3,
+        input_units=input_units,
+        input_names=input_names,
+        output_units=(out_unit, out_unit, out_unit),
     )
     if is_dataarray(b0):
         xr_mod = import_xarray()
         out = xr_mod.concat([b0, b1, b2], dim="bin").assign_coords(bin=list(bin_names))
         out = out.rename(out_name)
         if keep_attrs:
-            out.attrs = dict(_AERO_FIELD_ATTRS[out_name])
+            attrs = dict(_AERO_FIELD_ATTRS[out_name])
+            if is_pint_dataarray(out):
+                attrs.pop("units", None)
             out.attrs = append_history(
-                out.attrs, format_history_with_constants(history_op, resolved_constants)
+                attrs, format_history_with_constants(history_op, resolved_constants)
             )
         else:
             out.attrs = {}
         return out
+    if is_pint_quantity(b0):
+        return b0._REGISTRY.Quantity(
+            np.stack((b0.magnitude, b1.magnitude, b2.magnitude), axis=0), b0.units
+        )
     return np.stack((b0, b1, b2), axis=0)
 
 
@@ -310,6 +323,8 @@ def diagnose_sea_salt_emission(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
+        input_units=("wind_speed", "dimensionless", "dimensionless", "dimensionless", "temperature", None),
+        input_names=("wind10", "lsm", "lake_cover", "sea_ice", "sst", "rh"),
     )
 
 
@@ -382,6 +397,30 @@ def diagnose_dust_emission_potential(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
+        input_units=(
+            "wind_speed",
+            "wind_speed",
+            "dimensionless",
+            "dimensionless",
+            None,
+            "height",
+            "height",
+            "density",
+            "dimensionless",
+            "dimensionless",
+        ),
+        input_names=(
+            "u_star",
+            "wind_gust",
+            "bare_soil_frac",
+            "clay_frac",
+            "soil_moisture",
+            "snow_depth",
+            "z0m",
+            "rho_air",
+            "sand_frac",
+            "lsm",
+        ),
     )
 
 
@@ -437,6 +476,7 @@ def _run_aerosol_column_op(
     keep_attrs: bool,
     budget: ResourceBudget | None,
     policy: PlannerPolicy | None = None,
+    input_units: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     full_items: list[tuple[str, Any, str]] = [
         ("primary", primary, "float"),
@@ -467,6 +507,7 @@ def _run_aerosol_column_op(
         policy=policy,
         min_nlev=1,
         resolve_chunks_fn=resolve_leading_slab_chunks,
+        input_units=input_units,
     )
     return _apply_aero_dict_attrs(res, keep_attrs=keep_attrs) if is_dataarray(primary) else res
 
@@ -556,6 +597,13 @@ def diagnose_aerosol_optics_550nm(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
+        input_units={
+            "primary": "pressure",
+            "dp": "pressure",
+            "t": "temperature",
+            "q": "specific_humidity",
+            **{k: "mixing_ratio" for k in AERO_SPECIES_NAMES},
+        },
     )
 
 
@@ -640,6 +688,13 @@ def diagnose_aerosol_lidar_532nm(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
+        input_units={
+            "primary": "pressure",
+            "dp": "pressure",
+            "dz": "height",
+            "t": "temperature",
+            **{k: "mixing_ratio" for k in AERO_SPECIES_NAMES},
+        },
     )
 
 

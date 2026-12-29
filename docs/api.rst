@@ -15,6 +15,15 @@ Common imports:
    from fullpos import (
        Regridder,
        SpectralFilter,
+       FullposError,
+       FullposValueError,
+       FullposArgumentError,
+       FullposDimensionError,
+       FullposGridError,
+       FullposTypeError,
+       FullposNumericalError,
+       FullposNotImplementedError,
+       FullposBackendError,
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
        register_xarray_accessor,
@@ -116,6 +125,8 @@ Common imports:
        backend_info,
        capabilities,
        doctor,
+       example_dataset,
+       wave_smooth,
        ThermodynamicConstants,
        TropopauseConfig,
        VfeConfig,
@@ -717,4 +728,10 @@ lazily via ``fullpos.<legacy_name>``) with ``DeprecationWarning`` pointing to
 their plain-English replacements.
 
 .. automodule:: fullpos.compat
+   :members:
+
+Errors
+------
+
+.. automodule:: fullpos.errors
    :members:

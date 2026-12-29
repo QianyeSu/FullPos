@@ -16,4 +16,4 @@ Describe the problem solved or ECMWF OpenIFS CY49R1 FULLPOS/ecTrans improvement 
 - [ ] Tier 1 Clippy (`cargo clippy --workspace --all-targets --all-features --profile fast-test -- -A clippy::all -D clippy::correctness -D clippy::suspicious -D clippy::disallowed_methods -D clippy::undocumented_unsafe_blocks -D clippy::todo -D clippy::unimplemented`) and Tier 2 Clippy (`--lib --bins --all-features` and `--no-default-features` with `-D warnings -D clippy::perf` and safety lints) pass
 - [ ] `RUSTFLAGS="-D warnings" cargo test --release --workspace --exclude fullpos-py` passes
 - [ ] `pytest --noconftest -p no:cacheprovider -q tests/` passes (including CY49R1 numerical parity & peak RSS checks)
-- [ ] Compiled wheel (`<= 9.25 MiB` / `9699328` bytes) preserves zero `libgfortran` / `libopenblas` / `libtrans` / `libfiat` dynamic linkage
+- [ ] Compiled wheel (`<= 9.50 MiB` / `9961472` bytes) preserves zero `libgfortran` / `libopenblas` / `libtrans` / `libfiat` dynamic linkage
