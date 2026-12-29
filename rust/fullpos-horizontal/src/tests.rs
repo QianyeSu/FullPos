@@ -6042,3 +6042,372 @@ fn issue_438_halo_and_regular_nan_targets_polar_nearest_and_csr() {
         }
     }
 }
+
+#[test]
+fn test_digest256_cache_key_sensitivity_all_four_caches() {
+    use std::sync::Arc;
+
+    use fullpos_core::{HealpixGridSpec, HealpixOrder};
+
+    use crate::{FeConnectivity, FeMesh, HealpixPlanCache, NablaGrid, NablaPlanCache};
+
+    let src_grid = SourceRowGrid::from_nloen(vec![16; 8]).unwrap();
+    let src_lats: Vec<f64> = (0..8)
+        .map(|i| std::f64::consts::FRAC_PI_2 - ((i as f64 + 0.5) / 8.0) * std::f64::consts::PI)
+        .collect();
+    let tgt_lats = vec![0.4_f64, 0.4, -0.3, -0.3];
+    let tgt_lons = vec![0.2_f64, 1.5, 0.2, 1.5];
+
+    let mut tgt_lats_flip = tgt_lats.clone();
+    tgt_lats_flip[2] = f64::from_bits(tgt_lats_flip[2].to_bits() ^ 1);
+    let mut tgt_lons_flip = tgt_lons.clone();
+    tgt_lons_flip[1] = f64::from_bits(tgt_lons_flip[1].to_bits() ^ 1);
+    let mut src_lats_flip = src_lats.clone();
+    src_lats_flip[3] = f64::from_bits(src_lats_flip[3].to_bits() ^ 1);
+    let mut tgt_lats_swap = tgt_lats.clone();
+    let mut tgt_lons_swap = tgt_lons.clone();
+    tgt_lats_swap.swap(0, 3);
+    tgt_lons_swap.swap(0, 3);
+
+    // 1. HorizontalPlanCache (regular & halo)
+    let hcache = HorizontalPlanCache::new();
+    let reg_base = hcache
+        .get_or_build_regular_for_grid_with_polar_mode(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+    let reg_hit = hcache
+        .get_or_build_regular_for_grid_with_polar_mode(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&reg_base, &reg_hit));
+
+    // Single-bit flips & swapped coordinate pairs must miss
+    for (sl, tl, to) in [
+        (&src_lats_flip, &tgt_lats, &tgt_lons),
+        (&src_lats, &tgt_lats_flip, &tgt_lons),
+        (&src_lats, &tgt_lats, &tgt_lons_flip),
+        (&src_lats, &tgt_lats_swap, &tgt_lons_swap),
+    ] {
+        let p = hcache
+            .get_or_build_regular_for_grid_with_polar_mode(
+                src_grid.clone(),
+                sl,
+                tl,
+                to,
+                InterpolationMethod::Bilinear,
+                MonotonicMode::Off,
+                PolarMode::Legacy,
+            )
+            .unwrap();
+        assert!(!Arc::ptr_eq(&reg_base, &p));
+    }
+    // Option changes must miss
+    let reg_polar = hcache
+        .get_or_build_regular_for_grid_with_polar_mode(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Bilinear,
+            MonotonicMode::Off,
+            PolarMode::Slextpol,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&reg_base, &reg_polar));
+    let reg_quad = hcache
+        .get_or_build_regular_for_grid_with_polar_mode(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Quadratic12,
+            MonotonicMode::Clamp4Point,
+            PolarMode::Legacy,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&reg_base, &reg_quad));
+
+    // Halo cache
+    let halo_base = hcache
+        .get_or_build_halo_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Nearest,
+            1,
+        )
+        .unwrap();
+    let halo_hit = hcache
+        .get_or_build_halo_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Nearest,
+            1,
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&halo_base, &halo_hit));
+    let halo_flip = hcache
+        .get_or_build_halo_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats_flip,
+            &tgt_lons,
+            InterpolationMethod::Nearest,
+            1,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&halo_base, &halo_flip));
+    let halo_wide = hcache
+        .get_or_build_halo_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Nearest,
+            2,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&halo_base, &halo_wide));
+
+    // 2. MaskedPlanCache
+    let mcache = MaskedPlanCache::new();
+    let m_base = mcache
+        .get_or_build_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Nearest,
+            MonotonicMode::Off,
+            1,
+        )
+        .unwrap();
+    let m_hit = mcache
+        .get_or_build_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Nearest,
+            MonotonicMode::Off,
+            1,
+        )
+        .unwrap();
+    assert!(Arc::ptr_eq(&m_base, &m_hit));
+    let m_flip = mcache
+        .get_or_build_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons_flip,
+            InterpolationMethod::Nearest,
+            MonotonicMode::Off,
+            1,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&m_base, &m_flip));
+    let m_swap = mcache
+        .get_or_build_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats_swap,
+            &tgt_lons_swap,
+            InterpolationMethod::Nearest,
+            MonotonicMode::Off,
+            1,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&m_base, &m_swap));
+    let m_opt = mcache
+        .get_or_build_for_grid(
+            src_grid.clone(),
+            &src_lats,
+            &tgt_lats,
+            &tgt_lons,
+            InterpolationMethod::Nearest,
+            MonotonicMode::Off,
+            2,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&m_base, &m_opt));
+
+    // 3. HealpixPlanCache
+    let hp_ring = HealpixGridSpec::new(4, HealpixOrder::Ring).unwrap();
+    let hp_nested = HealpixGridSpec::new(4, HealpixOrder::Nested).unwrap();
+    let hpcache = HealpixPlanCache::new();
+    let hp_base = hpcache
+        .get_or_build(hp_ring, &tgt_lats, &tgt_lons, HealpixInterpMethod::Bilinear)
+        .unwrap();
+    let hp_hit = hpcache
+        .get_or_build(hp_ring, &tgt_lats, &tgt_lons, HealpixInterpMethod::Bilinear)
+        .unwrap();
+    assert!(Arc::ptr_eq(&hp_base, &hp_hit));
+    let hp_flip = hpcache
+        .get_or_build(
+            hp_ring,
+            &tgt_lats_flip,
+            &tgt_lons,
+            HealpixInterpMethod::Bilinear,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&hp_base, &hp_flip));
+    let hp_swap = hpcache
+        .get_or_build(
+            hp_ring,
+            &tgt_lats_swap,
+            &tgt_lons_swap,
+            HealpixInterpMethod::Bilinear,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&hp_base, &hp_swap));
+    let hp_ord = hpcache
+        .get_or_build(
+            hp_nested,
+            &tgt_lats,
+            &tgt_lons,
+            HealpixInterpMethod::Bilinear,
+        )
+        .unwrap();
+    assert!(!Arc::ptr_eq(&hp_base, &hp_ord));
+    let hp_near = hpcache
+        .get_or_build(hp_ring, &tgt_lats, &tgt_lons, HealpixInterpMethod::Nearest)
+        .unwrap();
+    assert!(!Arc::ptr_eq(&hp_base, &hp_near));
+
+    // 4. NablaPlanCache (curvilinear bit-flip/swap/options + unstructured mesh connectivity)
+    let ncache = NablaPlanCache::new();
+    let ny = 4_usize;
+    let nx = 6_usize;
+    let mut clats = Vec::with_capacity(ny * nx);
+    let mut clons = Vec::with_capacity(ny * nx);
+    for r in 0..ny {
+        let lat = 0.6 - (r as f64) * 0.4;
+        for c in 0..nx {
+            let lon = (c as f64) * (std::f64::consts::TAU / nx as f64);
+            clats.push(lat);
+            clons.push(lon);
+        }
+    }
+    let curv_base = NablaGrid::Curvilinear {
+        lats_rad: clats.clone(),
+        lons_rad: clons.clone(),
+        ny,
+        nx,
+        periodic_x: true,
+        tripolar_north: false,
+    };
+    let n_base = ncache.get_or_build(&curv_base).unwrap();
+    let n_hit = ncache.get_or_build(&curv_base).unwrap();
+    assert!(Arc::ptr_eq(&n_base, &n_hit));
+
+    let mut clats_flip = clats.clone();
+    clats_flip[5] = f64::from_bits(clats_flip[5].to_bits() ^ 1);
+    let curv_flip = NablaGrid::Curvilinear {
+        lats_rad: clats_flip,
+        lons_rad: clons.clone(),
+        ny,
+        nx,
+        periodic_x: true,
+        tripolar_north: false,
+    };
+    assert!(!Arc::ptr_eq(
+        &n_base,
+        &ncache.get_or_build(&curv_flip).unwrap()
+    ));
+
+    let mut clats_swap = clats.clone();
+    let mut clons_swap = clons.clone();
+    clats_swap.swap(1, 2);
+    clons_swap.swap(1, 2);
+    let curv_swap = NablaGrid::Curvilinear {
+        lats_rad: clats_swap,
+        lons_rad: clons_swap,
+        ny,
+        nx,
+        periodic_x: true,
+        tripolar_north: false,
+    };
+    assert!(!Arc::ptr_eq(
+        &n_base,
+        &ncache.get_or_build(&curv_swap).unwrap()
+    ));
+
+    let curv_opt = NablaGrid::Curvilinear {
+        lats_rad: clats,
+        lons_rad: clons,
+        ny,
+        nx,
+        periodic_x: false,
+        tripolar_north: false,
+    };
+    assert!(!Arc::ptr_eq(
+        &n_base,
+        &ncache.get_or_build(&curv_opt).unwrap()
+    ));
+
+    // UnstructuredMesh connectivity mutations (Triangles, Quads, Mixed)
+    let mesh_lats = vec![0.0, 0.0, 0.5, 0.5, -0.5];
+    let mesh_lons = vec![0.0, 0.5, 0.5, 0.0, 0.25];
+    let tri_a = NablaGrid::UnstructuredMesh(FeMesh {
+        lats_rad: mesh_lats.clone(),
+        lons_rad: mesh_lons.clone(),
+        connectivity: FeConnectivity::Triangles(vec![[0, 1, 2], [0, 2, 3], [0, 4, 1]]),
+    });
+    let tri_b = NablaGrid::UnstructuredMesh(FeMesh {
+        lats_rad: mesh_lats.clone(),
+        lons_rad: mesh_lons.clone(),
+        connectivity: FeConnectivity::Triangles(vec![[0, 1, 2], [0, 2, 3], [1, 4, 0]]),
+    });
+    let p_tri_a = ncache.get_or_build(&tri_a).unwrap();
+    let p_tri_a_hit = ncache.get_or_build(&tri_a).unwrap();
+    assert!(Arc::ptr_eq(&p_tri_a, &p_tri_a_hit));
+    let p_tri_b = ncache.get_or_build(&tri_b).unwrap();
+    assert!(!Arc::ptr_eq(&p_tri_a, &p_tri_b));
+
+    let quad_a = NablaGrid::UnstructuredMesh(FeMesh {
+        lats_rad: mesh_lats.clone(),
+        lons_rad: mesh_lons.clone(),
+        connectivity: FeConnectivity::Quads(vec![[0, 1, 2, 3]]),
+    });
+    let quad_b = NablaGrid::UnstructuredMesh(FeMesh {
+        lats_rad: mesh_lats.clone(),
+        lons_rad: mesh_lons.clone(),
+        connectivity: FeConnectivity::Quads(vec![[0, 1, 3, 2]]),
+    });
+    assert_ne!(quad_a.digest256(), quad_b.digest256());
+
+    let mixed_a = NablaGrid::UnstructuredMesh(FeMesh {
+        lats_rad: mesh_lats.clone(),
+        lons_rad: mesh_lons.clone(),
+        connectivity: FeConnectivity::Mixed {
+            offsets: vec![0, 3, 7],
+            vertices: vec![0, 4, 1, 0, 1, 2, 3],
+        },
+    });
+    let mixed_b = NablaGrid::UnstructuredMesh(FeMesh {
+        lats_rad: mesh_lats,
+        lons_rad: mesh_lons,
+        connectivity: FeConnectivity::Mixed {
+            offsets: vec![0, 3, 7],
+            vertices: vec![0, 1, 4, 0, 1, 2, 3],
+        },
+    });
+    assert_ne!(mixed_a.digest256(), mixed_b.digest256());
+}

@@ -25,9 +25,10 @@ use rayon::prelude::*;
 
 use crate::conservative::{
     apply_hp_target_rings, band_dz, band_integral_cos_z, build_ring_lon_pieces,
-    equatorial_lon_breakpoints, finalize_csr_weights, for_each_ring_pixel_fij,
-    global_conservative_cache, healpix_convex_pieces_ring, healpix_ring_j_k_to_fij, hp_fij_to_nest,
-    hp_fij_to_ring, polar_lon_breakpoints, precompute_healpix_target_geoms, quad_pieces_bbox,
+    csr_slab_budget_bytes, equatorial_lon_breakpoints, finalize_csr_weights,
+    for_each_ring_pixel_fij, global_conservative_cache, healpix_convex_pieces_ring,
+    healpix_ring_j_k_to_fij, hp_fij_to_nest, hp_fij_to_ring, partition_csr_row_ranges,
+    polar_lon_breakpoints, precompute_healpix_target_geoms, quad_pieces_bbox,
     visit_lon_piece_overlaps, AreaSpec, ConservativeGrid, ConservativePlan,
     ConservativePlanScratch, HealpixAnalyticHalf, HealpixAnalyticPixel, Poly2D, Quad2D,
     QuadtreeMode, RingBandR, RingGridDesc, RingLonSpec, SepRowDenAccum,
@@ -2507,15 +2508,130 @@ fn triplets_2nd_to_csr(
     } else {
         triplets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     }
+
+    let valid_end = triplets.partition_point(|x| (x.0 as usize) < n_tgt);
+    let valid_triplets = &triplets[..valid_end];
+
+    if should_parallelize(valid_triplets.len()) && n_tgt > 0 {
+        let len = valid_triplets.len();
+        let n_threads = fullpos_core::active_rayon_threads().max(1);
+        let n_tiles = (n_threads * 4).min(len.div_ceil(4096)).max(1);
+
+        // Partition `valid_triplets` at target-row boundaries so every target row
+        // `0..n_tgt` belongs to exactly one tile and no row is split across tiles.
+        let mut tile_bounds: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(n_tiles);
+        let mut tri_pos = 0_usize;
+        let mut row_pos = 0_usize;
+        for ti in 0..n_tiles {
+            if ti + 1 == n_tiles {
+                tile_bounds.push((tri_pos, len, row_pos, n_tgt));
+                break;
+            }
+            let target_tri = ((len as u128 * (ti + 1) as u128) / (n_tiles as u128)) as usize;
+            if target_tri <= tri_pos || target_tri >= len {
+                continue;
+            }
+            let boundary_row = valid_triplets[target_tri].0 as usize;
+            let split_tri = tri_pos
+                + valid_triplets[tri_pos..].partition_point(|x| (x.0 as usize) < boundary_row);
+            if split_tri > tri_pos {
+                tile_bounds.push((tri_pos, split_tri, row_pos, boundary_row));
+                tri_pos = split_tri;
+                row_pos = boundary_row;
+            } else {
+                let next_row = boundary_row + 1;
+                let split_tri2 = tri_pos
+                    + valid_triplets[tri_pos..].partition_point(|x| (x.0 as usize) < next_row);
+                if split_tri2 < len {
+                    tile_bounds.push((tri_pos, split_tri2, row_pos, next_row));
+                    tri_pos = split_tri2;
+                    row_pos = next_row;
+                }
+            }
+        }
+
+        struct Tile2nd {
+            row_counts: Vec<u32>,
+            col_idx: Vec<u32>,
+            areas: Vec<f64>,
+            j_xyz: Vec<[f64; 3]>,
+        }
+
+        let tiles: Vec<Tile2nd> = tile_bounds
+            .par_iter()
+            .map(|&(tri_start, tri_end, row_start, row_end)| {
+                let slice = &valid_triplets[tri_start..tri_end];
+                let mut row_counts = vec![0_u32; row_end - row_start];
+                let mut col_idx = Vec::with_capacity(slice.len());
+                let mut areas = Vec::with_capacity(slice.len());
+                let mut j_xyz: Vec<[f64; 3]> = Vec::with_capacity(slice.len());
+
+                for &(t_u32, s_u32, area, jv) in slice {
+                    if area <= 0.0 {
+                        continue;
+                    }
+                    let rel_t = (t_u32 as usize) - row_start;
+                    match (
+                        row_counts[rel_t] > 0,
+                        col_idx.last(),
+                        areas.last_mut(),
+                        j_xyz.last_mut(),
+                    ) {
+                        (true, Some(&last_s), Some(last_area), Some(last_j)) if last_s == s_u32 => {
+                            *last_area += area;
+                            last_j[0] += jv[0];
+                            last_j[1] += jv[1];
+                            last_j[2] += jv[2];
+                        }
+                        _ => {
+                            col_idx.push(s_u32);
+                            areas.push(area);
+                            j_xyz.push(jv);
+                            row_counts[rel_t] += 1;
+                        }
+                    }
+                }
+                Tile2nd {
+                    row_counts,
+                    col_idx,
+                    areas,
+                    j_xyz,
+                }
+            })
+            .collect();
+
+        // Release raw triplet buffer before allocating final merged CSR arrays.
+        drop(triplets);
+
+        let total_nnz: usize = tiles.iter().map(|t| t.col_idx.len()).sum();
+        let mut row_ptr = Vec::with_capacity(n_tgt + 1);
+        row_ptr.push(0_usize);
+        let mut col_idx = Vec::with_capacity(total_nnz);
+        let mut areas = Vec::with_capacity(total_nnz);
+        let mut j_xyz: Vec<[f64; 3]> = Vec::with_capacity(total_nnz);
+
+        let mut offset = 0_usize;
+        for tile in tiles {
+            for cnt in tile.row_counts {
+                offset += cnt as usize;
+                row_ptr.push(offset);
+            }
+            col_idx.extend_from_slice(&tile.col_idx);
+            areas.extend_from_slice(&tile.areas);
+            j_xyz.extend_from_slice(&tile.j_xyz);
+        }
+        return (row_ptr, col_idx, areas, j_xyz);
+    }
+
     let mut row_ptr = vec![0_usize; n_tgt + 1];
-    let mut col_idx = Vec::with_capacity(triplets.len());
-    let mut areas = Vec::with_capacity(triplets.len());
-    let mut j_xyz: Vec<[f64; 3]> = Vec::with_capacity(triplets.len());
+    let mut col_idx = Vec::with_capacity(valid_triplets.len());
+    let mut areas = Vec::with_capacity(valid_triplets.len());
+    let mut j_xyz: Vec<[f64; 3]> = Vec::with_capacity(valid_triplets.len());
 
     let mut cur_t = 0_usize;
-    for &(t_u32, s_u32, area, jv) in &triplets {
+    for &(t_u32, s_u32, area, jv) in valid_triplets {
         let t = t_u32 as usize;
-        if t >= n_tgt || area <= 0.0 {
+        if area <= 0.0 {
             continue;
         }
         while cur_t < t {
@@ -2561,6 +2677,8 @@ fn finalize_csr_2nd_weights(
     a_tgt: AreaSpec<'_>,
     both_global: bool,
 ) -> Vec<[f64; 3]> {
+    const MOMENT_CHUNK: usize = 4096;
+
     let raw_areas = areas_and_weights.to_vec();
     finalize_csr_weights(
         n_src,
@@ -2574,53 +2692,156 @@ fn finalize_csr_2nd_weights(
     );
 
     let nnz = col_idx.len();
+    let use_par = should_parallelize(nnz);
     let mut moments = vec![[0.0_f64; 3]; nnz];
-    for k in 0..nnz {
-        let a_raw = raw_areas[k];
-        let w = areas_and_weights[k];
-        let scale = if a_raw > 0.0 { w / a_raw } else { 0.0 };
-        let j = j_xyz[k];
-        let c = src_centroids[col_idx[k] as usize];
-        moments[k] = [
-            scale * (j[0] - a_raw * c[0]),
-            scale * (j[1] - a_raw * c[1]),
-            scale * (j[2] - a_raw * c[2]),
-        ];
+
+    if use_par {
+        moments
+            .par_chunks_mut(MOMENT_CHUNK)
+            .enumerate()
+            .for_each(|(ci, m_chunk)| {
+                let k0 = ci * MOMENT_CHUNK;
+                for (off, m_slot) in m_chunk.iter_mut().enumerate() {
+                    let k = k0 + off;
+                    let a_raw = raw_areas[k];
+                    let w = areas_and_weights[k];
+                    let scale = if a_raw > 0.0 { w / a_raw } else { 0.0 };
+                    let j = j_xyz[k];
+                    let c = src_centroids[col_idx[k] as usize];
+                    *m_slot = [
+                        scale * (j[0] - a_raw * c[0]),
+                        scale * (j[1] - a_raw * c[1]),
+                        scale * (j[2] - a_raw * c[2]),
+                    ];
+                }
+            });
+    } else {
+        for k in 0..nnz {
+            let a_raw = raw_areas[k];
+            let w = areas_and_weights[k];
+            let scale = if a_raw > 0.0 { w / a_raw } else { 0.0 };
+            let j = j_xyz[k];
+            let c = src_centroids[col_idx[k] as usize];
+            moments[k] = [
+                scale * (j[0] - a_raw * c[0]),
+                scale * (j[1] - a_raw * c[1]),
+                scale * (j[2] - a_raw * c[2]),
+            ];
+        }
     }
+    drop(raw_areas);
 
     if both_global && n_src > 0 && n_tgt > 0 {
-        let mut r_src = vec![[0.0_f64; 3]; n_src];
-        let mut col_area_sum = vec![0.0_f64; n_src];
-        for t in 0..n_tgt {
-            let at = a_tgt.get(t);
-            let start = row_ptr[t];
-            let end = row_ptr[t + 1];
-            for k in start..end {
+        let per_part_bytes = n_src
+            .saturating_mul(core::mem::size_of::<[f64; 3]>() + core::mem::size_of::<f64>())
+            .max(1);
+        let n_threads = fullpos_core::active_rayon_threads().max(1);
+        let max_parts = (csr_slab_budget_bytes() / per_part_bytes).min(n_threads);
+
+        let r_src = if use_par && max_parts >= 2 {
+            let ranges = partition_csr_row_ranges(row_ptr, n_tgt, max_parts);
+            let partials: Vec<(Vec<[f64; 3]>, Vec<f64>)> = ranges
+                .par_iter()
+                .map(|&(r0, r1)| {
+                    let mut local_r = vec![[0.0_f64; 3]; n_src];
+                    let mut local_a = vec![0.0_f64; n_src];
+                    for t in r0..r1 {
+                        let at = a_tgt.get(t);
+                        let start = row_ptr[t];
+                        let end = row_ptr[t + 1];
+                        for k in start..end {
+                            let s = col_idx[k] as usize;
+                            let m = moments[k];
+                            local_r[s][0] += at * m[0];
+                            local_r[s][1] += at * m[1];
+                            local_r[s][2] += at * m[2];
+                            local_a[s] += at * areas_and_weights[k];
+                        }
+                    }
+                    (local_r, local_a)
+                })
+                .collect();
+
+            let mut r_src = vec![[0.0_f64; 3]; n_src];
+            r_src
+                .par_chunks_mut(MOMENT_CHUNK)
+                .enumerate()
+                .for_each(|(ci, dst_chunk)| {
+                    let s0 = ci * MOMENT_CHUNK;
+                    for (off, dst) in dst_chunk.iter_mut().enumerate() {
+                        let s = s0 + off;
+                        let mut rx = 0.0_f64;
+                        let mut ry = 0.0_f64;
+                        let mut rz = 0.0_f64;
+                        let mut area_s = 0.0_f64;
+                        for (local_r, local_a) in &partials {
+                            rx += local_r[s][0];
+                            ry += local_r[s][1];
+                            rz += local_r[s][2];
+                            area_s += local_a[s];
+                        }
+                        if area_s > 0.0 {
+                            *dst = [rx / area_s, ry / area_s, rz / area_s];
+                        } else {
+                            *dst = [0.0; 3];
+                        }
+                    }
+                });
+            r_src
+        } else {
+            let mut r_src = vec![[0.0_f64; 3]; n_src];
+            let mut col_area_sum = vec![0.0_f64; n_src];
+            for t in 0..n_tgt {
+                let at = a_tgt.get(t);
+                let start = row_ptr[t];
+                let end = row_ptr[t + 1];
+                for k in start..end {
+                    let s = col_idx[k] as usize;
+                    let m = moments[k];
+                    r_src[s][0] += at * m[0];
+                    r_src[s][1] += at * m[1];
+                    r_src[s][2] += at * m[2];
+                    col_area_sum[s] += at * areas_and_weights[k];
+                }
+            }
+            for s in 0..n_src {
+                let area_s = col_area_sum[s];
+                if area_s > 0.0 {
+                    r_src[s][0] /= area_s;
+                    r_src[s][1] /= area_s;
+                    r_src[s][2] /= area_s;
+                } else {
+                    r_src[s] = [0.0; 3];
+                }
+            }
+            r_src
+        };
+
+        if use_par {
+            moments
+                .par_chunks_mut(MOMENT_CHUNK)
+                .enumerate()
+                .for_each(|(ci, m_chunk)| {
+                    let k0 = ci * MOMENT_CHUNK;
+                    for (off, m_slot) in m_chunk.iter_mut().enumerate() {
+                        let k = k0 + off;
+                        let s = col_idx[k] as usize;
+                        let w = areas_and_weights[k];
+                        let rs = r_src[s];
+                        m_slot[0] -= w * rs[0];
+                        m_slot[1] -= w * rs[1];
+                        m_slot[2] -= w * rs[2];
+                    }
+                });
+        } else {
+            for k in 0..nnz {
                 let s = col_idx[k] as usize;
-                let m = moments[k];
-                r_src[s][0] += at * m[0];
-                r_src[s][1] += at * m[1];
-                r_src[s][2] += at * m[2];
-                col_area_sum[s] += at * areas_and_weights[k];
+                let w = areas_and_weights[k];
+                let rs = r_src[s];
+                moments[k][0] -= w * rs[0];
+                moments[k][1] -= w * rs[1];
+                moments[k][2] -= w * rs[2];
             }
-        }
-        for s in 0..n_src {
-            let area_s = col_area_sum[s];
-            if area_s > 0.0 {
-                r_src[s][0] /= area_s;
-                r_src[s][1] /= area_s;
-                r_src[s][2] /= area_s;
-            } else {
-                r_src[s] = [0.0; 3];
-            }
-        }
-        for k in 0..nnz {
-            let s = col_idx[k] as usize;
-            let w = areas_and_weights[k];
-            let rs = r_src[s];
-            moments[k][0] -= w * rs[0];
-            moments[k][1] -= w * rs[1];
-            moments[k][2] -= w * rs[2];
         }
     }
 
@@ -3133,6 +3354,20 @@ pub struct Conservative2ndPlan {
 }
 
 impl Conservative2ndPlan {
+    #[cfg(test)]
+    pub(crate) fn sparse_csr(&self) -> Option<(&[usize], &[u32], &[f64], &[[f64; 3]])> {
+        match &self.kernel {
+            Conservative2ndKernel::SparseCsr {
+                row_ptr,
+                col_idx,
+                weights,
+                moments,
+                ..
+            } => Some((row_ptr, col_idx, weights, moments)),
+            _ => None,
+        }
+    }
+
     /// Build a [`Conservative2ndPlan`] between any pair of [`ConservativeGrid`]s; see [`Conservative2ndPlanCache`] for cached reuse.
     pub fn build(src: &ConservativeGrid, tgt: &ConservativeGrid) -> Result<Self> {
         let n_src = src.npoints();
