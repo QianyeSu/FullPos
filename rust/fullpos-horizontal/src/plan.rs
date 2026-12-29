@@ -10,7 +10,7 @@
 //! - Native Rust polar guard rows (`~safe` points outside `[source_lats[nlat-3], source_lats[2]]`)
 //!   handled inside the same single pass with zero Python fallback loops and exact `< 1e-13` parity
 //!   with legacy `fullpos` across 100% of rows (interior + poles).
-//! - Zero-allocation cache lookup via 128-bit slice fingerprinting + direct slice bit comparison.
+//! - Zero-allocation O(1) lock-held cache lookup via shared 256-bit `Digest256` keys computed outside the lock.
 //! - Strictly bounded LRU cache (`MAX_CACHED_PLANS = 8` per kind) so RSS stays bounded.
 //! - Direct streaming over caller `&[T]` (`f32`/`f64`) with zero `pbuf_ext` copies, zero transpose
 //!   copies, and Rayon parallelization across fields/tiles when work >= `PAR_WORK_THRESHOLD`.
@@ -24,6 +24,7 @@ use fullpos_core::{
 };
 use rayon::prelude::*;
 
+use crate::digest::Digest256;
 use crate::suhow::{
     clamp_nan_preserving, compute_bilinear_point, compute_cubic_qm_point, compute_halo_point_rows,
     compute_quadratic12_point, cubic_lagrange_nonuniform_weights, cubic_lagrange_uniform_weights,
@@ -175,94 +176,6 @@ pub struct HaloPlanKey {
     pub kslwide: usize,
 }
 
-/// Compact target-coordinate key stored inside the LRU cache so separable grids
-/// store only `n_tlat + n_tlon` coordinates (~23 KB for `F480` instead of ~30 MB).
-#[derive(Debug, Clone)]
-pub(crate) enum CompactTargetKey {
-    Separable {
-        n_tlat: usize,
-        n_tlon: usize,
-        unique_lats_bits: Vec<u64>,
-        unique_lons_bits: Vec<u64>,
-    },
-    Unstructured {
-        lats_bits: Vec<u64>,
-        lons_bits: Vec<u64>,
-    },
-}
-
-impl CompactTargetKey {
-    pub(crate) fn from_slices(
-        target_lats: &[f64],
-        target_lons: &[f64],
-        separable: Option<(usize, usize)>,
-    ) -> Self {
-        if let Some((n_tlat, n_tlon)) = separable {
-            let unique_lats_bits = (0..n_tlat)
-                .map(|r| target_lats[r * n_tlon].to_bits())
-                .collect();
-            let unique_lons_bits = target_lons[..n_tlon].iter().map(|v| v.to_bits()).collect();
-            Self::Separable {
-                n_tlat,
-                n_tlon,
-                unique_lats_bits,
-                unique_lons_bits,
-            }
-        } else {
-            Self::Unstructured {
-                lats_bits: target_lats.iter().map(|v| v.to_bits()).collect(),
-                lons_bits: target_lons.iter().map(|v| v.to_bits()).collect(),
-            }
-        }
-    }
-
-    pub(crate) fn matches(&self, target_lats: &[f64], target_lons: &[f64]) -> bool {
-        match self {
-            Self::Separable {
-                n_tlat,
-                n_tlon,
-                unique_lats_bits,
-                unique_lons_bits,
-            } => {
-                if target_lats.len() != n_tlat * n_tlon || target_lons.len() != n_tlat * n_tlon {
-                    return false;
-                }
-                for (r, &lat_bits) in unique_lats_bits.iter().enumerate() {
-                    let row_start = r * n_tlon;
-                    let lat_row = &target_lats[row_start..row_start + n_tlon];
-                    if !lat_row.iter().all(|v| v.to_bits() == lat_bits) {
-                        return false;
-                    }
-                    let lon_row = &target_lons[row_start..row_start + n_tlon];
-                    if !lon_row
-                        .iter()
-                        .zip(unique_lons_bits.iter())
-                        .all(|(v, &b)| v.to_bits() == b)
-                    {
-                        return false;
-                    }
-                }
-                true
-            }
-            Self::Unstructured {
-                lats_bits,
-                lons_bits,
-            } => {
-                target_lats.len() == lats_bits.len()
-                    && target_lons.len() == lons_bits.len()
-                    && target_lats
-                        .iter()
-                        .zip(lats_bits.iter())
-                        .all(|(v, &b)| v.to_bits() == b)
-                    && target_lons
-                        .iter()
-                        .zip(lons_bits.iter())
-                        .all(|(v, &b)| v.to_bits() == b)
-            }
-        }
-    }
-}
-
 /// Fast, zero-allocation 128-bit fingerprint for cache candidate filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Fingerprint(pub(crate) u64, pub(crate) u64);
@@ -333,37 +246,24 @@ pub(crate) fn slice_mask_for_field(
     })
 }
 
-pub(crate) fn fingerprint_inputs(
+/// Compute a single-pass 256-bit digest for row-grid horizontal plan cache keys outside the lock.
+#[inline]
+pub(crate) fn digest_row_grid_inputs(
+    seed: u64,
     nloen: &[usize],
     source_lats: &[f64],
     target_lats: &[f64],
     target_lons: &[f64],
     tag_a: u64,
     tag_b: u64,
-) -> Fingerprint {
-    let mut h1 = mix64(tag_a ^ ((nloen.len() as u64) << 16) ^ (target_lats.len() as u64));
-    let mut h2 = mix64(tag_b ^ ((source_lats.len() as u64) << 24) ^ (target_lons.len() as u64));
-
-    for &n in nloen {
-        h1 = h1.rotate_left(13).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (n as u64);
-        h2 = h2.wrapping_add(mix64(n as u64));
-    }
-    for &lat in source_lats {
-        let b = lat.to_bits();
-        h1 = h1.rotate_left(17).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ b;
-        h2 = h2.wrapping_add(mix64(b));
-    }
-    for (&lat, &lon) in target_lats.iter().zip(target_lons.iter()) {
-        let bl = lat.to_bits();
-        let bo = lon.to_bits();
-        h1 = h1
-            .rotate_left(11)
-            .wrapping_add(bl)
-            .wrapping_mul(0x517c_c1b7_2722_0a95)
-            ^ bo;
-        h2 = h2.rotate_left(7).wrapping_add(bo) ^ bl.rotate_left(29);
-    }
-    Fingerprint(mix64(h1), mix64(h2))
+) -> Digest256 {
+    let mut digest = Digest256::new(seed);
+    digest.mix_u64(tag_a);
+    digest.mix_u64(tag_b);
+    digest.mix_usize_slice(nloen);
+    digest.mix_f64_slice(source_lats);
+    digest.mix_f64_pair_slice(target_lats, target_lons);
+    digest
 }
 
 /// Detect whether flat `(target_lats, target_lons)` form a separable 2D `(n_tlat, n_tlon)` mesh
@@ -3244,23 +3144,25 @@ impl<K, V> BoundedLruCache<K, V> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct RegularCacheKey {
-    fingerprint: Fingerprint,
-    nloen: Vec<usize>,
-    source_lats_bits: Vec<u64>,
-    target_key: CompactTargetKey,
+    digest: Digest256,
+    n_nloen: usize,
+    n_src_lats: usize,
+    n_tgt_lats: usize,
+    n_tgt_lons: usize,
     method: InterpolationMethod,
     monotonic: MonotonicMode,
     polar_mode: PolarMode,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct HaloCacheKey {
-    fingerprint: Fingerprint,
-    nloen: Vec<usize>,
-    source_lats_bits: Vec<u64>,
-    target_key: CompactTargetKey,
+    digest: Digest256,
+    n_nloen: usize,
+    n_src_lats: usize,
+    n_tgt_lats: usize,
+    n_tgt_lons: usize,
     method: InterpolationMethod,
     kslwide: usize,
 }
@@ -3268,9 +3170,9 @@ struct HaloCacheKey {
 /// Thread-safe, zero-allocation-lookup, bounded-LRU plan cache for [`RegularHorizontalPlan`]
 /// and [`HaloHorizontalPlan`].
 ///
-/// Retains up to [`MAX_CACHED_PLANS`] entries per kind and verifies hits by 128-bit
-/// fingerprint plus exact IEEE-754 coordinate bit comparison, building misses outside
-/// the cache mutex so concurrent readers never stall.
+/// Retains up to [`MAX_CACHED_PLANS`] entries per kind and verifies hits in O(1) under the
+/// cache mutex using a 256-bit `Digest256` key computed outside the lock, building misses
+/// outside the cache mutex so concurrent readers never stall.
 #[derive(Debug, Default)]
 pub struct HorizontalPlanCache {
     regular: BoundedLruCache<RegularCacheKey, RegularHorizontalPlan>,
@@ -3381,7 +3283,8 @@ impl HorizontalPlanCache {
             InterpolationMethod::CubicQm | InterpolationMethod::Weno => PolarMode::Slextpol,
             _ => polar_mode,
         };
-        let fp = fingerprint_inputs(
+        let digest = digest_row_grid_inputs(
+            0x5245_4750_4c41_4e31,
             &source_grid.nloen,
             source_lats,
             target_lats,
@@ -3389,59 +3292,33 @@ impl HorizontalPlanCache {
             (method as u64) | ((eff_polar_mode as u64) << 8),
             monotonic as u64,
         );
-
-        let matches = |k: &RegularCacheKey| {
-            k.fingerprint == fp
-                && k.method == method
-                && k.monotonic == monotonic
-                && k.polar_mode == eff_polar_mode
-                && k.nloen == source_grid.nloen
-                && k.source_lats_bits.len() == source_lats.len()
-                && k.source_lats_bits
-                    .iter()
-                    .zip(source_lats.iter())
-                    .all(|(&b, v)| b == v.to_bits())
-                && k.target_key.matches(target_lats, target_lons)
-        };
-        if let Some(hit) = self.regular.get_by(matches) {
-            return Ok(hit);
-        }
-
-        // Build outside the lock so concurrent builders don't block cache readers.
-        let separable = detect_separable_mesh(target_lats, target_lons);
-        let nloen_key = source_grid.nloen.clone();
-        let plan = Arc::new(RegularHorizontalPlan::build_for_grid_with_hint(
-            source_grid,
-            source_lats,
-            target_lats,
-            target_lons,
-            method,
-            monotonic,
-            eff_polar_mode,
-            separable,
-        )?);
-
         let key = RegularCacheKey {
-            fingerprint: fp,
-            nloen: nloen_key,
-            source_lats_bits: source_lats.iter().map(|v| v.to_bits()).collect(),
-            target_key: CompactTargetKey::from_slices(target_lats, target_lons, separable),
+            digest,
+            n_nloen: source_grid.nloen.len(),
+            n_src_lats: source_lats.len(),
+            n_tgt_lats: target_lats.len(),
+            n_tgt_lons: target_lons.len(),
             method,
             monotonic,
             polar_mode: eff_polar_mode,
         };
-        let bytes = plan.estimated_bytes();
-        Ok(self
-            .regular
-            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
-                a.fingerprint == b.fingerprint
-                    && a.method == b.method
-                    && a.monotonic == b.monotonic
-                    && a.polar_mode == b.polar_mode
-                    && a.nloen == b.nloen
-                    && a.source_lats_bits == b.source_lats_bits
-                    && a.target_key.matches(target_lats, target_lons)
-            }))
+        self.regular.get_or_build_with_bytes(
+            key,
+            || {
+                let separable = detect_separable_mesh(target_lats, target_lons);
+                RegularHorizontalPlan::build_for_grid_with_hint(
+                    source_grid,
+                    source_lats,
+                    target_lats,
+                    target_lons,
+                    method,
+                    monotonic,
+                    eff_polar_mode,
+                    separable,
+                )
+            },
+            RegularHorizontalPlan::estimated_bytes,
+        )
     }
 
     /// Retrieve a cached [`HaloHorizontalPlan`] or build and insert a new one (`GaussianGridSpec`).
@@ -3474,7 +3351,8 @@ impl HorizontalPlanCache {
         method: InterpolationMethod,
         kslwide: usize,
     ) -> Result<Arc<HaloHorizontalPlan>> {
-        let fp = fingerprint_inputs(
+        let digest = digest_row_grid_inputs(
+            0x4841_4c4f_504c_414e,
             &source_grid.nloen,
             source_lats,
             target_lats,
@@ -3482,54 +3360,31 @@ impl HorizontalPlanCache {
             (method as u64) | 0x100,
             kslwide as u64,
         );
-
-        let matches = |k: &HaloCacheKey| {
-            k.fingerprint == fp
-                && k.method == method
-                && k.kslwide == kslwide
-                && k.nloen == source_grid.nloen
-                && k.source_lats_bits.len() == source_lats.len()
-                && k.source_lats_bits
-                    .iter()
-                    .zip(source_lats.iter())
-                    .all(|(&b, v)| b == v.to_bits())
-                && k.target_key.matches(target_lats, target_lons)
-        };
-        if let Some(hit) = self.halo.get_by(matches) {
-            return Ok(hit);
-        }
-
-        let separable = detect_separable_mesh(target_lats, target_lons);
-        let nloen_key = source_grid.nloen.clone();
-        let plan = Arc::new(HaloHorizontalPlan::build_for_grid_with_hint(
-            source_grid,
-            source_lats,
-            target_lats,
-            target_lons,
-            method,
-            kslwide,
-            separable,
-        )?);
-
         let key = HaloCacheKey {
-            fingerprint: fp,
-            nloen: nloen_key,
-            source_lats_bits: source_lats.iter().map(|v| v.to_bits()).collect(),
-            target_key: CompactTargetKey::from_slices(target_lats, target_lons, separable),
+            digest,
+            n_nloen: source_grid.nloen.len(),
+            n_src_lats: source_lats.len(),
+            n_tgt_lats: target_lats.len(),
+            n_tgt_lons: target_lons.len(),
             method,
             kslwide,
         };
-        let bytes = plan.estimated_bytes();
-        Ok(self
-            .halo
-            .insert_or_get_with_bytes(key, plan, bytes, |a, b| {
-                a.fingerprint == b.fingerprint
-                    && a.method == b.method
-                    && a.kslwide == b.kslwide
-                    && a.nloen == b.nloen
-                    && a.source_lats_bits == b.source_lats_bits
-                    && a.target_key.matches(target_lats, target_lons)
-            }))
+        self.halo.get_or_build_with_bytes(
+            key,
+            || {
+                let separable = detect_separable_mesh(target_lats, target_lons);
+                HaloHorizontalPlan::build_for_grid_with_hint(
+                    source_grid,
+                    source_lats,
+                    target_lats,
+                    target_lons,
+                    method,
+                    kslwide,
+                    separable,
+                )
+            },
+            HaloHorizontalPlan::estimated_bytes,
+        )
     }
 
     /// Evict all cached horizontal plans.
