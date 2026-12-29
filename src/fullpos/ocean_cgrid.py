@@ -84,6 +84,9 @@ _STANDARD_CGRID_HDIM_PAIRS: tuple[tuple[str, str], ...] = (
     ("lat", "lon"),
     ("latitude", "longitude"),
     ("j", "i"),
+    ("j", "i_g"),
+    ("j_g", "i"),
+    ("j_g", "i_g"),
     ("nj", "ni"),
     ("yh", "xh"),
     ("yq", "xq"),
@@ -93,8 +96,30 @@ _STANDARD_CGRID_HDIM_PAIRS: tuple[tuple[str, str], ...] = (
     ("eta_u", "xi_u"),
     ("eta_v", "xi_v"),
     ("eta_psi", "xi_psi"),
+    ("YC", "XC"),
+    ("YC", "XG"),
+    ("YG", "XC"),
+    ("YG", "XG"),
+    ("yt_ocean", "xt_ocean"),
+    ("yu_ocean", "xu_ocean"),
+    ("y_T", "x_T"),
+    ("y_C", "x_C"),
+    ("y_U", "x_U"),
+    ("y_V", "x_V"),
+    ("y_F", "x_F"),
     ("ny", "nx"),
     ("nlat", "nlon"),
+)
+
+_STANDARD_CGRID_HDIM_PAIR_SET: frozenset[tuple[str, str]] = frozenset(_STANDARD_CGRID_HDIM_PAIRS)
+
+_STAGGERED_CGRID_FAMILIES: tuple[frozenset[tuple[str, str]], ...] = (
+    frozenset({("yh", "xh"), ("yh", "xq"), ("yq", "xh"), ("yq", "xq")}),
+    frozenset({("eta_rho", "xi_rho"), ("eta_u", "xi_u"), ("eta_v", "xi_v"), ("eta_psi", "xi_psi")}),
+    frozenset({("j", "i"), ("j", "i_g"), ("j_g", "i"), ("j_g", "i_g")}),
+    frozenset({("YC", "XC"), ("YC", "XG"), ("YG", "XC"), ("YG", "XG")}),
+    frozenset({("yt_ocean", "xt_ocean"), ("yu_ocean", "xu_ocean")}),
+    frozenset({("y_T", "x_T"), ("y_C", "x_C"), ("y_U", "x_U"), ("y_V", "x_V"), ("y_F", "x_F")}),
 )
 
 __all__ = [
@@ -140,6 +165,63 @@ def _extract_grid_latlon_deg(grid_obj: Any, expected_shape: tuple[int, int] | No
     if expected_shape is not None and (la.shape != expected_shape or lo.shape != expected_shape):
         raise ValueError(f"grid shape {la.shape} does not match expected shape {expected_shape}")
     return la, lo
+
+
+def _canonicalize_staggered_dims(
+    raw_dims: tuple[str, str],
+    canonical_t_dims: tuple[str, str] | None,
+) -> tuple[str, str]:
+    if canonical_t_dims is not None and set(raw_dims) == set(canonical_t_dims):
+        return canonical_t_dims
+    if raw_dims in _STANDARD_CGRID_HDIM_PAIR_SET:
+        return raw_dims
+    rev_dims = (raw_dims[1], raw_dims[0])
+    if rev_dims in _STANDARD_CGRID_HDIM_PAIR_SET:
+        return rev_dims
+    if canonical_t_dims is not None and (
+        raw_dims[1] == canonical_t_dims[0] or raw_dims[0] == canonical_t_dims[1]
+    ):
+        return rev_dims
+    return raw_dims
+
+
+def _resolve_staggered_point_dims(
+    candidates: tuple[Any, ...],
+    canonical_t_dims: tuple[str, str] | None,
+) -> tuple[str, str] | None:
+    for val in candidates:
+        if is_dataarray(val) and val.ndim == 2:
+            raw_dims = (str(val.dims[0]), str(val.dims[1]))
+            return _canonicalize_staggered_dims(raw_dims, canonical_t_dims)
+    return canonical_t_dims
+
+
+def _are_compatible_staggered_hdims(
+    hdims_u: tuple[str, str],
+    hdims_v: tuple[str, str],
+    *,
+    u_grid_hdims: tuple[str, str] | None = None,
+    v_grid_hdims: tuple[str, str] | None = None,
+    t_grid_hdims: tuple[str, str] | None = None,
+) -> bool:
+    if set(hdims_u) == set(hdims_v):
+        return True
+    if (
+        u_grid_hdims is not None
+        and v_grid_hdims is not None
+        and set(hdims_u) == set(u_grid_hdims)
+        and set(hdims_v) == set(v_grid_hdims)
+    ):
+        return True
+    if any(hdims_u in fam and hdims_v in fam for fam in _STAGGERED_CGRID_FAMILIES):
+        return True
+    if (
+        t_grid_hdims is not None
+        and hdims_u[0] == t_grid_hdims[0]
+        and hdims_v[1] == t_grid_hdims[1]
+    ):
+        return True
+    return False
 
 
 def _align_2d_da(val: Any, name: str, expected_dims: tuple[str, str] | None) -> Any:
@@ -250,6 +332,9 @@ class ArakawaCGrid:
     _f_lat_rad: np.ndarray = field(init=False, repr=False)
     _f_lon_rad: np.ndarray = field(init=False, repr=False)
     _hdims: tuple[str, str] | None = field(init=False, default=None, repr=False)
+    _u_hdims: tuple[str, str] | None = field(init=False, default=None, repr=False)
+    _v_hdims: tuple[str, str] | None = field(init=False, default=None, repr=False)
+    _f_hdims: tuple[str, str] | None = field(init=False, default=None, repr=False)
 
     def __init__(
         self,
@@ -351,18 +436,22 @@ class ArakawaCGrid:
         t_lat_rad = np.ascontiguousarray(np.deg2rad(t_la_arr), dtype=np.float64)
         t_lon_rad = np.ascontiguousarray(np.deg2rad(t_lo_arr), dtype=np.float64)
 
+        u_dims = _resolve_staggered_point_dims((u_lat, u_lon, e1u, e2u, umask), canonical_dims)
+        v_dims = _resolve_staggered_point_dims((v_lat, v_lon, e1v, e2v, vmask), canonical_dims)
+        f_dims = _resolve_staggered_point_dims((f_lat, f_lon, e1f, e2f, fmask), canonical_dims)
+
         staggered_deg: dict[str, np.ndarray | None] = {}
         staggered_rad_in: dict[str, np.ndarray | None] = {}
-        for k, raw in (
-            ("u_lat", u_lat),
-            ("u_lon", u_lon),
-            ("v_lat", v_lat),
-            ("v_lon", v_lon),
-            ("f_lat", f_lat),
-            ("f_lon", f_lon),
+        for k, raw, pt_dims in (
+            ("u_lat", u_lat, u_dims),
+            ("u_lon", u_lon, u_dims),
+            ("v_lat", v_lat, v_dims),
+            ("v_lon", v_lon, v_dims),
+            ("f_lat", f_lat, f_dims),
+            ("f_lon", f_lon, f_dims),
         ):
             if raw is not None:
-                deg_arr = _coerce_2d_f64(raw, k, shape, expected_dims=canonical_dims)
+                deg_arr = _coerce_2d_f64(raw, k, shape, expected_dims=pt_dims)
                 staggered_deg[k] = deg_arr
                 staggered_rad_in[f"{k}_rad"] = np.deg2rad(deg_arr)
             else:
@@ -375,16 +464,16 @@ class ArakawaCGrid:
             **staggered_rad_in,
             e1t=_coerce_2d_f64(e1t, "e1t", shape, expected_dims=canonical_dims) if e1t is not None else None,
             e2t=_coerce_2d_f64(e2t, "e2t", shape, expected_dims=canonical_dims) if e2t is not None else None,
-            e1u=_coerce_2d_f64(e1u, "e1u", shape, expected_dims=canonical_dims) if e1u is not None else None,
-            e2u=_coerce_2d_f64(e2u, "e2u", shape, expected_dims=canonical_dims) if e2u is not None else None,
-            e1v=_coerce_2d_f64(e1v, "e1v", shape, expected_dims=canonical_dims) if e1v is not None else None,
-            e2v=_coerce_2d_f64(e2v, "e2v", shape, expected_dims=canonical_dims) if e2v is not None else None,
-            e1f=_coerce_2d_f64(e1f, "e1f", shape, expected_dims=canonical_dims) if e1f is not None else None,
-            e2f=_coerce_2d_f64(e2f, "e2f", shape, expected_dims=canonical_dims) if e2f is not None else None,
+            e1u=_coerce_2d_f64(e1u, "e1u", shape, expected_dims=u_dims) if e1u is not None else None,
+            e2u=_coerce_2d_f64(e2u, "e2u", shape, expected_dims=u_dims) if e2u is not None else None,
+            e1v=_coerce_2d_f64(e1v, "e1v", shape, expected_dims=v_dims) if e1v is not None else None,
+            e2v=_coerce_2d_f64(e2v, "e2v", shape, expected_dims=v_dims) if e2v is not None else None,
+            e1f=_coerce_2d_f64(e1f, "e1f", shape, expected_dims=f_dims) if e1f is not None else None,
+            e2f=_coerce_2d_f64(e2f, "e2f", shape, expected_dims=f_dims) if e2f is not None else None,
             tmask=_coerce_2d_bool(tmask, "tmask", shape, expected_dims=canonical_dims) if tmask is not None else None,
-            umask=_coerce_2d_bool(umask, "umask", shape, expected_dims=canonical_dims) if umask is not None else None,
-            vmask=_coerce_2d_bool(vmask, "vmask", shape, expected_dims=canonical_dims) if vmask is not None else None,
-            fmask=_coerce_2d_bool(fmask, "fmask", shape, expected_dims=canonical_dims) if fmask is not None else None,
+            umask=_coerce_2d_bool(umask, "umask", shape, expected_dims=u_dims) if umask is not None else None,
+            vmask=_coerce_2d_bool(vmask, "vmask", shape, expected_dims=v_dims) if vmask is not None else None,
+            fmask=_coerce_2d_bool(fmask, "fmask", shape, expected_dims=f_dims) if fmask is not None else None,
             periodic_x=eff_periodic_x,
             north_fold=norm_fold,
             radius=eff_radius,
@@ -410,6 +499,9 @@ class ArakawaCGrid:
         object.__setattr__(self, "radius", eff_radius)
         object.__setattr__(self, "name", str(name))
         object.__setattr__(self, "_hdims", canonical_dims)
+        object.__setattr__(self, "_u_hdims", u_dims)
+        object.__setattr__(self, "_v_hdims", v_dims)
+        object.__setattr__(self, "_f_hdims", f_dims)
 
     @classmethod
     def from_xarray(
@@ -437,19 +529,19 @@ class ArakawaCGrid:
                     return ds.data_vars[c]
             return None
 
-        t_lat = _pick("t_lat", "gphit", "nav_lat_t", "nav_lat", "latitude", "lat")
-        t_lon = _pick("t_lon", "glamt", "nav_lon_t", "nav_lon", "longitude", "lon")
+        t_lat = _pick("t_lat", "gphit", "nav_lat_t", "nav_lat", "geolat", "lat_rho", "latitude", "lat")
+        t_lon = _pick("t_lon", "glamt", "nav_lon_t", "nav_lon", "geolon", "lon_rho", "longitude", "lon")
         if t_lat is None or t_lon is None:
             raise ValueError("could not locate 2D T-point latitude/longitude in Dataset")
         return cls(
             t_lat=t_lat,
             t_lon=t_lon,
-            u_lat=_pick("u_lat", "gphiu", "nav_lat_u", "latitude_u"),
-            u_lon=_pick("u_lon", "glamu", "nav_lon_u", "longitude_u"),
-            v_lat=_pick("v_lat", "gphiv", "nav_lat_v", "latitude_v"),
-            v_lon=_pick("v_lon", "glamv", "nav_lon_v", "longitude_v"),
-            f_lat=_pick("f_lat", "gphif", "nav_lat_f"),
-            f_lon=_pick("f_lon", "glamf", "nav_lon_f"),
+            u_lat=_pick("u_lat", "gphiu", "nav_lat_u", "latitude_u", "geolat_u", "lat_u"),
+            u_lon=_pick("u_lon", "glamu", "nav_lon_u", "longitude_u", "geolon_u", "lon_u"),
+            v_lat=_pick("v_lat", "gphiv", "nav_lat_v", "latitude_v", "geolat_v", "lat_v"),
+            v_lon=_pick("v_lon", "glamv", "nav_lon_v", "longitude_v", "geolon_v", "lon_v"),
+            f_lat=_pick("f_lat", "gphif", "nav_lat_f", "geolat_c", "lat_psi"),
+            f_lon=_pick("f_lon", "glamf", "nav_lon_f", "geolon_c", "lon_psi"),
             e1t=_pick("e1t"),
             e2t=_pick("e2t"),
             e1u=_pick("e1u"),
@@ -648,14 +740,16 @@ def _extract_cgrid_da_dims(
         leading = [d for d in dim_names if d not in grid_hdims]
         return (gy, gx), leading
     for y_dim, x_dim in _STANDARD_CGRID_HDIM_PAIRS:
-        if (
-            y_dim in dim_names
-            and x_dim in dim_names
-            and (int(da.sizes[y_dim]), int(da.sizes[x_dim])) == shape
-        ):
-            hdims = (y_dim, x_dim)
-            leading = [d for d in dim_names if d not in hdims]
-            return hdims, leading
+        if y_dim in dim_names and x_dim in dim_names:
+            found_shape = (int(da.sizes[y_dim]), int(da.sizes[x_dim]))
+            if found_shape == shape:
+                hdims = (y_dim, x_dim)
+                leading = [d for d in dim_names if d not in hdims]
+                return hdims, leading
+            raise ValueError(
+                f"DataArray dims {da.dims} have canonical horizontal dims {(y_dim, x_dim)} "
+                f"with shape {found_shape}, expected {shape}"
+            )
     if da.shape[-2:] == shape:
         hdims = (dim_names[-2], dim_names[-1])
         leading = list(dim_names[:-2])
@@ -1306,11 +1400,15 @@ def _prepare_cgrid_da_pair(
     e3v: Any = None,
     e3t: Any = None,
     grid_hdims: tuple[str, str] | None = None,
+    u_grid_hdims: tuple[str, str] | None = None,
+    v_grid_hdims: tuple[str, str] | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray, list[str], list[str], Any, Any, Any]:
     if not (is_dataarray(u) and is_dataarray(v)):
         raise TypeError("u and v must both be xarray.DataArray")
-    hdims_u, lead_u = _extract_cgrid_da_dims(u, shape, grid_hdims=grid_hdims)
-    hdims_v, lead_v = _extract_cgrid_da_dims(v, shape, grid_hdims=grid_hdims)
+    eff_u_grid_hdims = u_grid_hdims if u_grid_hdims is not None else grid_hdims
+    eff_v_grid_hdims = v_grid_hdims if v_grid_hdims is not None else grid_hdims
+    hdims_u, lead_u = _extract_cgrid_da_dims(u, shape, grid_hdims=eff_u_grid_hdims)
+    hdims_v, lead_v = _extract_cgrid_da_dims(v, shape, grid_hdims=eff_v_grid_hdims)
     u_dim_set = {str(d) for d in u.dims}
     v_dim_set = {str(d) for d in v.dims}
     if u_dim_set == v_dim_set:
@@ -1324,15 +1422,23 @@ def _prepare_cgrid_da_pair(
     else:
         if set(lead_u) != set(lead_v):
             raise ValueError(f"u leading dims {lead_u} do not match v leading dims {lead_v}")
-        if set(hdims_u) != set(hdims_v):
+        if not _are_compatible_staggered_hdims(
+            hdims_u,
+            hdims_v,
+            u_grid_hdims=eff_u_grid_hdims,
+            v_grid_hdims=eff_v_grid_hdims,
+            t_grid_hdims=grid_hdims,
+        ):
             raise ValueError(
                 f"u horizontal dims {hdims_u} conflict with v horizontal dims {hdims_v}"
             )
-        hdims_v = hdims_u
+        if set(hdims_u) == set(hdims_v):
+            hdims_v = hdims_u
         lead_v = list(lead_u)
-    target_dims = (*lead_u, *hdims_u)
-    u_t = u if tuple(str(d) for d in u.dims) == target_dims else u.transpose(*target_dims)
-    v_t = v if tuple(str(d) for d in v.dims) == target_dims else v.transpose(*target_dims)
+    u_target_dims = (*lead_u, *hdims_u)
+    v_target_dims = (*lead_v, *hdims_v)
+    u_t = u if tuple(str(d) for d in u.dims) == u_target_dims else u.transpose(*u_target_dims)
+    v_t = v if tuple(str(d) for d in v.dims) == v_target_dims else v.transpose(*v_target_dims)
     if u_t.shape != v_t.shape:
         raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
     lead_shape = u_t.shape[:-2]
@@ -1360,13 +1466,23 @@ def _prepare_cgrid_da_pair(
         da_haxis=haxis_v,
         name="e3v",
     )
+    e3t_hdims = hdims_u
+    if is_dataarray(e3t):
+        e3t_dim_set = {str(d) for d in e3t.dims}
+        if grid_hdims is not None and set(grid_hdims).issubset(e3t_dim_set):
+            e3t_hdims = grid_hdims
+        elif not set(hdims_u).issubset(e3t_dim_set):
+            try:
+                e3t_hdims, _ = _extract_cgrid_da_dims(e3t, shape, grid_hdims=grid_hdims)
+            except ValueError:
+                e3t_hdims = grid_hdims or hdims_u
     e3t_arr = _prepare_e3_data(
         e3t,
         shape=shape,
         leading_shape=lead_shape,
         axis=haxis_u,
         da_leading_dims=lead_u,
-        da_hdims=hdims_u,
+        da_hdims=e3t_hdims,
         da_shape=u.shape,
         da_haxis=haxis_u,
         name="e3t",
@@ -1443,7 +1559,15 @@ def cgrid_divergence(
 
     if is_dataarray(u) or is_dataarray(v):
         u_t, v_t, lead_u, _, e3u_arr, e3v_arr, e3t_arr = _prepare_cgrid_da_pair(
-            u, v, cg.shape, e3u=e3u, e3v=e3v, e3t=e3t, grid_hdims=cg._hdims
+            u,
+            v,
+            cg.shape,
+            e3u=e3u,
+            e3v=e3v,
+            e3t=e3t,
+            grid_hdims=cg._hdims,
+            u_grid_hdims=cg._u_hdims,
+            v_grid_hdims=cg._v_hdims,
         )
         div_arr = cgrid_divergence(
             u_t.data,
@@ -1550,7 +1674,12 @@ def cgrid_vorticity(
 
     if is_dataarray(u) or is_dataarray(v):
         u_t, v_t, lead_u, _, _, _, _ = _prepare_cgrid_da_pair(
-            u, v, cg.shape, grid_hdims=cg._hdims
+            u,
+            v,
+            cg.shape,
+            grid_hdims=cg._hdims,
+            u_grid_hdims=cg._u_hdims,
+            v_grid_hdims=cg._v_hdims,
         )
         vort_arr = cgrid_vorticity(
             u_t.data,
@@ -1675,7 +1804,14 @@ def cgrid_to_agrid(
 
     if is_dataarray(u) or is_dataarray(v):
         u_t, v_t, lead_u, _, e3u_arr, e3v_arr, _ = _prepare_cgrid_da_pair(
-            u, v, cg.shape, e3u=e3u, e3v=e3v, grid_hdims=cg._hdims
+            u,
+            v,
+            cg.shape,
+            e3u=e3u,
+            e3v=e3v,
+            grid_hdims=cg._hdims,
+            u_grid_hdims=cg._u_hdims,
+            v_grid_hdims=cg._v_hdims,
         )
         ua, va = cgrid_to_agrid(
             u_t.data,
@@ -2091,7 +2227,9 @@ def regrid_staggered_vector(
         )
         out = xr_mod.Dataset(attrs=ds_attrs)
         referenced = _referenced_grid_mapping_names(u)
-        _, src_lead = _extract_cgrid_da_dims(u[un], src.shape, grid_hdims=src._hdims)
+        _, src_lead = _extract_cgrid_da_dims(
+            u[un], src.shape, grid_hdims=src._u_hdims or src._hdims
+        )
         lead_set = set(src_lead)
         for cname, coord in u.coords.items():
             if not set(coord.dims).issubset(lead_set):
@@ -2105,7 +2243,14 @@ def regrid_staggered_vector(
 
     if is_dataarray(u) or is_dataarray(v):
         u_t, v_t, lead_u, _, e3u_arr, e3v_arr, _ = _prepare_cgrid_da_pair(
-            u, v, src.shape, e3u=e3u, e3v=e3v, grid_hdims=src._hdims
+            u,
+            v,
+            src.shape,
+            e3u=e3u,
+            e3v=e3v,
+            grid_hdims=src._hdims,
+            u_grid_hdims=src._u_hdims,
+            v_grid_hdims=src._v_hdims,
         )
         u_arr, v_arr = regrid_staggered_vector(
             u_t.data,

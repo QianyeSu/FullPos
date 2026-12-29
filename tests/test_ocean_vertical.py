@@ -730,4 +730,3 @@ def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: n
     assert got_2d3d_d.dims == ("depth", "lat", "lon")
     assert got_2d3d_d.dtype == dtype
     np.testing.assert_allclose(got_2d3d_d.compute().values, ref_2d3d.values, rtol=1.0e-12, atol=1.0e-12)
-
