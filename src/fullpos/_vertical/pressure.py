@@ -28,6 +28,7 @@ from ._hybrid import (
 from ._stream_dispatch import (
     TargetPressureCache,
     align_surface_pressure,
+    any_dask_input,
     apply_column_pressure_scalar,
     apply_column_pressure_wind_pair,
     dispatch_vertical_target_dataset,
@@ -56,6 +57,7 @@ from .model_level import (
     _align_surface_to_target,
     _compute_fpps_target_ps_da,
     _resolve_optional_orography,
+    _run_apache_927_lazy,
 )
 
 _TP_CACHE_MAX_BYTES = 128 * 1024 * 1024
@@ -469,27 +471,6 @@ def _interpolate_pressure_coupled(
         request.levels.size if dim == hybrid_dim else t.sizes[dim] for dim in t.dims
     )
 
-    lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
-    # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
-    effective_chunks = (
-        lead_chunks
-        if auto_stream is False
-        else _auto_chunks_for_pressure(
-            t,
-            hybrid_dim=hybrid_dim,
-            chunks=lead_chunks,
-            bk0=_top_bk0(request.ak, request.bk),
-        )
-    )
-    selections = list(
-        _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks)
-    )
-    single_chunk = len(selections) == 1
-    output_values = (
-        {}
-        if single_chunk
-        else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
-    )
     t_sfc_dims = tuple(str(d) for d in t.dims if d != hybrid_dim)
     same_target_ps = target_surface_pressure is request.surface_pressure
     source_ps_da = _align_surface_to_target(request.surface_pressure, t_sfc_dims, "surface_pressure")
@@ -512,6 +493,89 @@ def _interpolate_pressure_coupled(
         None
         if (not use_927_orog or target_orography is None)
         else _align_surface_to_target(target_orography, t_sfc_dims, "target_orography")
+    )
+    u_da_in = obj[u_n] if (has_uv and u_n is not None) else None
+    v_da_in = obj[v_n] if (has_uv and v_n is not None) else None
+    q_da_in = obj[q_n] if (has_q and q_n is not None) else None
+    tracer_das_in = [obj[n] for n in tracer_names]
+    if any_dask_input(
+        t, u_da_in, v_da_in, q_da_in, *tracer_das_in, source_ps_da, target_ps_da, oro1_aligned, oro2_aligned
+    ):
+        eff_pdpblc = float(pdpblc) if use_927_orog else 0.0
+        eff_use_ctstar = (
+            bool(use_ctstar)
+            if use_ctstar is not None
+            else (oro1_aligned is not None or oro2_aligned is not None)
+        )
+        lazy_arrays = _run_apache_927_lazy(
+            t_da=t,
+            u_da=u_da_in,
+            v_da=v_da_in,
+            q_da=q_da_in,
+            tracer_das=tracer_das_in,
+            out_names=out_names,
+            hybrid_dim=hybrid_dim,
+            target_dim="pressure",
+            out_dims=out_dims,
+            nout=int(request.levels.size),
+            work_dtype=work_dtype,
+            ak=request.ak,
+            bk=request.bk,
+            source_ps_da=source_ps_da,
+            target_ps_da=target_ps_da,
+            oro1_da=oro1_aligned,
+            oro2_da=oro2_aligned,
+            target_ak=None,
+            target_bk=None,
+            target_levels=request.levels,
+            lescale=bool(lescale),
+            pdpblc=eff_pdpblc,
+            use_ctstar=eff_use_ctstar,
+            constants=constants,
+            native=_vertical_native,
+        )
+        history = _pressure_history_line(request.levels)
+        apache_attrs = {
+            "pressure_units": "Pa",
+            "vertical_native_path": "APACHE",
+            "vertical_lescale": "enabled" if lescale else "disabled",
+        }
+        return {
+            name: wrap_vertical_target_output(
+                obj[name],
+                values,
+                out_dims,
+                "pressure",
+                request.levels,
+                extra_attrs=apache_attrs,
+                history_line=history,
+                constants=constants,
+                keep_attrs=keep_attrs,
+            )
+            for name, values in lazy_arrays.items()
+            if name in selected
+        }
+
+    lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
+    # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
+    effective_chunks = (
+        lead_chunks
+        if auto_stream is False
+        else _auto_chunks_for_pressure(
+            t,
+            hybrid_dim=hybrid_dim,
+            chunks=lead_chunks,
+            bk0=_top_bk0(request.ak, request.bk),
+        )
+    )
+    selections = list(
+        _leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=effective_chunks)
+    )
+    single_chunk = len(selections) == 1
+    output_values = (
+        {}
+        if single_chunk
+        else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
     )
     for selection in selections:
         t_block = t.isel(selection) if selection else t
@@ -691,6 +755,7 @@ def _interpolate_data_array(
         ppt_kernel_name="pressure_ppt",
         ppq_kernel_name="pressure_ppq",
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        block_target_pressures_fn=lambda _ps_f: request.levels,
     )
 
 
@@ -724,6 +789,7 @@ def _interpolate_wind_pair(
         history_line=_pressure_history_line(request.levels),
         ppuv_kernel_name="pressure_ppuv",
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        block_target_pressures_fn=lambda _ps_f: request.levels,
     )
 
 

@@ -29,7 +29,14 @@ from .._resource_budget import (
     resolve_slab_chunk_size,
     scoped_threads,
 )
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dask_xarray,
+    is_dataarray,
+    is_dataset,
+    is_xarray,
+)
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
@@ -1406,6 +1413,126 @@ def dispatch_wind_pair_interp(
     return u_values, v_values
 
 
+def any_dask_input(*objs: Any) -> bool:
+    """Return ``True`` if any non-``None`` input is a Dask-backed xarray object or Dask array."""
+    for obj in objs:
+        if obj is None:
+            continue
+        if is_dask_xarray(obj) or is_dask_array(obj):
+            return True
+    return False
+
+
+def rechunk_core_dim_lazy(da: xr.DataArray, core_dim: str) -> xr.DataArray:
+    """Lazily rechunk a multi-chunk core vertical dimension to a single chunk for ``apply_ufunc``."""
+    da_chunks = getattr(da, "chunks", None)
+    if da_chunks is None or core_dim not in da.dims:
+        return da
+    v_chunks = da_chunks[da.dims.index(core_dim)]
+    if len(v_chunks) > 1:
+        return da.chunk({core_dim: -1})
+    return da
+
+
+def flatten_block_vertical(
+    arr: np.ndarray,
+    batch_shape: tuple[int, ...],
+    dtype: np.dtype[Any] | type[np.floating[Any]] = np.float64,
+) -> np.ndarray:
+    """Pack a block array ``(*batch_shape, nlev)`` into contiguous 2-D ``(ncol, nlev)``."""
+    nlev = int(arr.shape[-1])
+    target_shape = (*batch_shape, nlev)
+    if arr.shape != target_shape:
+        arr = np.broadcast_to(arr, target_shape)
+    target_dtype = np.dtype(dtype)
+    if arr.dtype == target_dtype and arr.flags.c_contiguous:
+        return arr.reshape((-1, nlev))
+    return np.ascontiguousarray(arr, dtype=target_dtype).reshape((-1, nlev))
+
+
+def flatten_block_surface(arr: np.ndarray, batch_shape: tuple[int, ...]) -> np.ndarray:
+    """Pack a block surface array ``batch_shape`` into contiguous 1-D ``(ncol,)`` float64."""
+    if arr.shape != batch_shape:
+        arr = np.broadcast_to(arr, batch_shape)
+    if arr.dtype == np.float64 and arr.flags.c_contiguous:
+        return arr.reshape(-1)
+    return np.ascontiguousarray(arr, dtype=np.float64).reshape(-1)
+
+
+def unflatten_block_vertical(
+    native: np.ndarray,
+    batch_shape: tuple[int, ...],
+    nout: int,
+) -> np.ndarray:
+    """Restore native ``(ncol, nout)`` block output to ``(*batch_shape, nout)``."""
+    arr = native if isinstance(native, np.ndarray) else np.asarray(native)
+    return arr.reshape((*batch_shape, nout))
+
+
+def run_apply_ufunc_vertical(
+    block_fn: Callable[..., Any],
+    inputs: Sequence[xr.DataArray],
+    input_core_dims: Sequence[Sequence[str]],
+    *,
+    target_dim: str,
+    nout: int,
+    out_dims: tuple[str, ...],
+    output_dtypes: Sequence[np.dtype[Any]],
+) -> Any:
+    """Execute a block kernel lazily via ``xr.apply_ufunc`` with single-chunk core dims."""
+    xr_mod = import_xarray()
+    prepared: list[xr.DataArray] = []
+    for da, core_dims in zip(inputs, input_core_dims):
+        cur = da
+        for cdim in core_dims:
+            cur = rechunk_core_dim_lazy(cur, cdim)
+        prepared.append(cur)
+
+    all_input_dims = {str(d) for da in prepared for d in da.dims}
+    ufunc_target_dim = (
+        f"__fullpos_out_{target_dim}__" if target_dim in all_input_dims else target_dim
+    )
+    n_out = len(output_dtypes)
+    output_core_dims = [[ufunc_target_dim] for _ in range(n_out)]
+    res = xr_mod.apply_ufunc(
+        block_fn,
+        *prepared,
+        input_core_dims=[list(c) for c in input_core_dims],
+        output_core_dims=output_core_dims,
+        dask="parallelized",
+        dask_gufunc_kwargs={
+            "output_sizes": {ufunc_target_dim: int(nout)},
+            "allow_rechunk": True,
+        },
+        output_dtypes=[np.dtype(dt) for dt in output_dtypes],
+    )
+
+    def _finalize_one(da_out: xr.DataArray) -> xr.DataArray:
+        if ufunc_target_dim != target_dim:
+            da_out = da_out.rename({ufunc_target_dim: target_dim})
+        if tuple(str(d) for d in da_out.dims) != out_dims and set(da_out.dims) == set(out_dims):
+            da_out = da_out.transpose(*out_dims)
+        return da_out
+
+    if n_out == 1:
+        return _finalize_one(res)
+    return tuple(_finalize_one(item) for item in res)
+
+
+def _flatten_block_aux(
+    aux_arrays: Sequence[np.ndarray],
+    aux_has_vdim: Sequence[bool],
+    batch_shape: tuple[int, ...],
+) -> list[np.ndarray]:
+    """Flatten auxiliary block arrays to ``(ncol, nlev)`` or ``(ncol,)`` float64."""
+    return [
+        flatten_block_vertical(arr, batch_shape, np.float64)
+        if has_v
+        else flatten_block_surface(arr, batch_shape)
+        for arr, has_v in zip(aux_arrays, aux_has_vdim)
+    ]
+
+
 def dispatch_geopotential_interp(
     temperature: xr.DataArray,
     *,
@@ -1432,11 +1559,69 @@ def dispatch_geopotential_interp(
     operator_name: str = "diagnose_geopotential",
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
     extrap_config: dict[str, Any] | None = None,
-) -> np.ndarray:
-    """Shared ``PPGEOP`` dispatcher (monolithic or ``StreamingVerticalInterpAccumulator``)."""
+    target_dim: str = "pressure",
+    block_ppgeop_fn: Callable[..., np.ndarray] | None = None,
+    block_aux_inputs: Sequence[tuple[xr.DataArray, bool]] = (),
+) -> Any:
+    """Shared ``PPGEOP`` dispatcher (lazy ``xr.apply_ufunc``, monolithic, or streaming)."""
     from .constants import gravity_for_constants
 
     has_q = specific_humidity is not None
+    if block_ppgeop_fn is not None and any_dask_input(
+        temperature,
+        specific_humidity,
+        surface_pressure,
+        orography_geopotential,
+        *(da for da, _ in block_aux_inputs),
+    ):
+        out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in temperature.dims)
+        inputs: list[xr.DataArray] = [temperature]
+        core_dims: list[list[str]] = [[hybrid_dim]]
+        if specific_humidity is not None:
+            inputs.append(specific_humidity)
+            core_dims.append([hybrid_dim])
+        inputs.extend([surface_pressure, orography_geopotential])
+        core_dims.extend([[], []])
+        aux_has_vdim: list[bool] = []
+        for aux_da, has_v in block_aux_inputs:
+            inputs.append(aux_da)
+            core_dims.append([hybrid_dim] if has_v else [])
+            aux_has_vdim.append(bool(has_v))
+
+        def _geop_block(*blocks: np.ndarray) -> np.ndarray:
+            idx = 0
+            t_blk = blocks[idx]
+            idx += 1
+            batch_shape = t_blk.shape[:-1]
+            q_blk = None
+            if has_q:
+                q_blk = blocks[idx]
+                idx += 1
+            ps_blk = blocks[idx]
+            orog_blk = blocks[idx + 1]
+            aux_blks = blocks[idx + 2 :]
+            ncol = int(np.prod(batch_shape)) if batch_shape else 1
+            if ncol == 0:
+                return np.empty((*batch_shape, nout), dtype=out_dtype)
+            t_flat = flatten_block_vertical(t_blk, batch_shape, out_dtype)
+            q_flat = None if q_blk is None else flatten_block_vertical(q_blk, batch_shape, out_dtype)
+            ps_flat = flatten_block_surface(ps_blk, batch_shape)
+            orog_flat = flatten_block_surface(orog_blk, batch_shape)
+            aux_flats = _flatten_block_aux(aux_blks, aux_has_vdim, batch_shape)
+            native = block_ppgeop_fn(t_flat, q_flat, ps_flat, orog_flat, *aux_flats)
+            return unflatten_block_vertical(native, batch_shape, nout)
+
+        lazy_da = run_apply_ufunc_vertical(
+            _geop_block,
+            inputs,
+            core_dims,
+            target_dim=target_dim,
+            nout=nout,
+            out_dims=out_dims,
+            output_dtypes=(out_dtype,),
+        )
+        return lazy_da.data
+
     plan = resolve_interp_streaming_plan(
         temperature,
         vdim=hybrid_dim,
@@ -1502,7 +1687,7 @@ def dispatch_geopotential_interp(
 
 def wrap_vertical_target_output(
     template: xr.DataArray,
-    values: np.ndarray,
+    values: Any,
     dims: tuple[str, ...],
     target_dim: str,
     target_levels: Any,
@@ -1514,6 +1699,7 @@ def wrap_vertical_target_output(
     keep_attrs: bool = True,
 ) -> xr.DataArray:
     """Attach coordinates, FULLPOS metadata, and optional history after vertical interpolation."""
+    data = values.data if is_dataarray(values) else values
     coords = build_vertical_coords(template, dims, target_dim, target_levels)
     attrs = dict(template.attrs) if keep_attrs else {}
     attrs["vertical_target"] = vertical_target if vertical_target is not None else target_dim
@@ -1526,7 +1712,7 @@ def wrap_vertical_target_output(
             format_history_with_constants(history_line, constants),
         )
     xr_mod = import_xarray()
-    return xr_mod.DataArray(values, dims=dims, coords=coords, attrs=attrs, name=template.name)
+    return xr_mod.DataArray(data, dims=dims, coords=coords, attrs=attrs, name=template.name)
 
 
 def apply_column_pressure_scalar(
@@ -1563,6 +1749,9 @@ def apply_column_pressure_scalar(
     ]
     | None = None,
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    block_target_pressures_fn: Callable[..., np.ndarray] | None = None,
+    block_aux_inputs: Sequence[tuple[xr.DataArray, bool]] = (),
+    block_kernel_fn: Callable[..., np.ndarray] | None = None,
 ) -> xr.DataArray:
     """Shared driver for scalar vertical interpolation via native column-pressure or hybrid kernels."""
     eff_history_constants = history_constants if history_constants is not None else constants
@@ -1570,6 +1759,75 @@ def apply_column_pressure_scalar(
     mode = "ppt" if eff_temp else "ppq"
     nout = int(np.asarray(levels).size)
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in obj.dims)
+
+    if (block_kernel_fn is not None or block_target_pressures_fn is not None) and any_dask_input(
+        obj,
+        surface_pressure,
+        *(da for da, _ in block_aux_inputs),
+    ):
+        work_dtype = np.dtype(np.float32) if obj.dtype == np.float32 else np.dtype(np.float64)
+        inputs: list[xr.DataArray] = [obj, surface_pressure]
+        core_dims: list[list[str]] = [[hybrid_dim], []]
+        aux_has_vdim: list[bool] = []
+        for aux_da, has_v in block_aux_inputs:
+            inputs.append(aux_da)
+            core_dims.append([hybrid_dim] if has_v else [])
+            aux_has_vdim.append(bool(has_v))
+
+        if block_kernel_fn is not None:
+            resolved_block_fn = block_kernel_fn
+        else:
+            native_mod = get_native()
+            resolved_kernel = (
+                kernel
+                if kernel is not None
+                else getattr(native_mod, ppt_kernel_name if eff_temp else ppq_kernel_name)
+            )
+            native_constants = constants if eff_temp else None
+            assert block_target_pressures_fn is not None
+
+            def _default_block_kernel(
+                flat: np.ndarray, ps_f: np.ndarray, *aux_flats: np.ndarray
+            ) -> np.ndarray:
+                tp = block_target_pressures_fn(ps_f, *aux_flats)
+                if native_constants is not None:
+                    return resolved_kernel(flat, ak, bk, ps_f, tp, constants=native_constants)
+                return resolved_kernel(flat, ak, bk, ps_f, tp)
+
+            resolved_block_fn = _default_block_kernel
+
+        def _scalar_block(val_blk: np.ndarray, ps_blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
+            batch_shape = val_blk.shape[:-1]
+            ncol = int(np.prod(batch_shape)) if batch_shape else 1
+            if ncol == 0:
+                return np.empty((*batch_shape, nout), dtype=work_dtype)
+            flat = flatten_block_vertical(val_blk, batch_shape, work_dtype)
+            ps_flat = flatten_block_surface(ps_blk, batch_shape)
+            aux_flats = _flatten_block_aux(aux_blks, aux_has_vdim, batch_shape)
+            native = resolved_block_fn(flat, ps_flat, *aux_flats)
+            return unflatten_block_vertical(native, batch_shape, nout)
+
+        lazy_out = run_apply_ufunc_vertical(
+            _scalar_block,
+            inputs,
+            core_dims,
+            target_dim=target_dim,
+            nout=nout,
+            out_dims=out_dims,
+            output_dtypes=(work_dtype,),
+        )
+        return wrap_vertical_target_output(
+            obj,
+            lazy_out.data,
+            out_dims,
+            target_dim,
+            levels,
+            vertical_target=vertical_target,
+            extra_attrs=extra_attrs,
+            history_line=history_line,
+            constants=eff_history_constants,
+            keep_attrs=keep_attrs,
+        )
 
     def _get_tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
         if tp_cache is not None:
@@ -1671,6 +1929,9 @@ def apply_column_pressure_wind_pair(
     ]
     | None = None,
     leading_chunk_selections_fn: Callable[..., Iterable[dict[str, slice]]] | None = None,
+    block_target_pressures_fn: Callable[..., np.ndarray] | None = None,
+    block_aux_inputs: Sequence[tuple[xr.DataArray, bool]] = (),
+    block_kernel_fn: Callable[..., tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Shared driver for paired ``(u, v)`` wind interpolation via native ``PPUV`` kernels."""
     if u.dims != v.dims or u.shape != v.shape:
@@ -1678,6 +1939,95 @@ def apply_column_pressure_wind_pair(
     validate_same_coords(u, v)
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in u.dims)
     nout = int(np.asarray(levels).size)
+
+    if (block_kernel_fn is not None or block_target_pressures_fn is not None) and any_dask_input(
+        u,
+        v,
+        surface_pressure,
+        *(da for da, _ in block_aux_inputs),
+    ):
+        work_dtype = (
+            np.dtype(np.float32)
+            if (u.dtype == np.float32 and v.dtype == np.float32)
+            else np.dtype(np.float64)
+        )
+        inputs: list[xr.DataArray] = [u, v, surface_pressure]
+        core_dims: list[list[str]] = [[hybrid_dim], [hybrid_dim], []]
+        aux_has_vdim: list[bool] = []
+        for aux_da, has_v in block_aux_inputs:
+            inputs.append(aux_da)
+            core_dims.append([hybrid_dim] if has_v else [])
+            aux_has_vdim.append(bool(has_v))
+
+        if block_kernel_fn is not None:
+            resolved_block_fn = block_kernel_fn
+        else:
+            ppuv_fn = getattr(get_native(), ppuv_kernel_name)
+            assert block_target_pressures_fn is not None
+
+            def _default_wind_block_kernel(
+                u_flat: np.ndarray, v_flat: np.ndarray, ps_f: np.ndarray, *aux_flats: np.ndarray
+            ) -> tuple[np.ndarray, np.ndarray]:
+                return ppuv_fn(u_flat, v_flat, ak, bk, ps_f, block_target_pressures_fn(ps_f, *aux_flats))
+
+            resolved_block_fn = _default_wind_block_kernel
+
+        def _wind_block(
+            u_blk: np.ndarray,
+            v_blk: np.ndarray,
+            ps_blk: np.ndarray,
+            *aux_blks: np.ndarray,
+        ) -> tuple[np.ndarray, np.ndarray]:
+            batch_shape = u_blk.shape[:-1]
+            ncol = int(np.prod(batch_shape)) if batch_shape else 1
+            if ncol == 0:
+                empty = np.empty((*batch_shape, nout), dtype=work_dtype)
+                return empty, empty.copy()
+            u_flat = flatten_block_vertical(u_blk, batch_shape, work_dtype)
+            v_flat = flatten_block_vertical(v_blk, batch_shape, work_dtype)
+            ps_flat = flatten_block_surface(ps_blk, batch_shape)
+            aux_flats = _flatten_block_aux(aux_blks, aux_has_vdim, batch_shape)
+            u_nat, v_nat = resolved_block_fn(u_flat, v_flat, ps_flat, *aux_flats)
+            return (
+                unflatten_block_vertical(u_nat, batch_shape, nout),
+                unflatten_block_vertical(v_nat, batch_shape, nout),
+            )
+
+        u_lazy, v_lazy = run_apply_ufunc_vertical(
+            _wind_block,
+            inputs,
+            core_dims,
+            target_dim=target_dim,
+            nout=nout,
+            out_dims=out_dims,
+            output_dtypes=(work_dtype, work_dtype),
+        )
+        return (
+            wrap_vertical_target_output(
+                u,
+                u_lazy.data,
+                out_dims,
+                target_dim,
+                levels,
+                vertical_target=vertical_target,
+                extra_attrs=extra_attrs,
+                history_line=history_line,
+                constants=constants,
+                keep_attrs=keep_attrs,
+            ),
+            wrap_vertical_target_output(
+                v,
+                v_lazy.data,
+                out_dims,
+                target_dim,
+                levels,
+                vertical_target=vertical_target,
+                extra_attrs=extra_attrs,
+                history_line=history_line,
+                constants=constants,
+                keep_attrs=keep_attrs,
+            ),
+        )
 
     def _get_tp(sel: dict[str, slice], ps_b: xr.DataArray, ps_f: np.ndarray) -> np.ndarray:
         if tp_cache is not None:
@@ -1889,6 +2239,7 @@ __all__ = [
     "TargetPressureCache",
     "VerticalStreamPlan",
     "align_surface_pressure",
+    "any_dask_input",
     "apply_column_pressure_scalar",
     "apply_column_pressure_wind_pair",
     "build_vertical_operator_profile",
@@ -1899,6 +2250,8 @@ __all__ = [
     "dispatch_wind_pair_interp",
     "estimate_vertical_interp_memory",
     "extract_chunk_strided",
+    "flatten_block_surface",
+    "flatten_block_vertical",
     "flatten_hybrid_columns",
     "flatten_surface_columns",
     "is_streaming_dataarray",
@@ -1908,6 +2261,7 @@ __all__ = [
     "output_selection",
     "parse_chunks_arg",
     "pressure_coord_in_pa",
+    "rechunk_core_dim_lazy",
     "resolve_auto_chunks_for_vertical",
     "resolve_hybrid_target_geometry",
     "resolve_interp_streaming_plan",
@@ -1915,7 +2269,9 @@ __all__ = [
     "resolve_leading_slab_chunks",
     "resolve_surface_pressure",
     "resolve_vertical_dataset_selection",
+    "run_apply_ufunc_vertical",
     "slice_aligned",
+    "unflatten_block_vertical",
     "unflatten_output_columns",
     "unflatten_strided_output",
     "validate_hybrid_data_array",

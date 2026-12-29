@@ -233,6 +233,7 @@ def _interpolate_to_height(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                block_target_pressures_fn=_height_geop_block_tp_fn(request, tc),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -662,6 +663,8 @@ def _interpolate_wind_pair(
         operator_name="height_ppuv",
         extra_attrs=_height_extra_attrs(request.target_name),
         history_line=_height_history_line(request.target_name, request.levels),
+        block_target_pressures_fn=_height_block_tp_fn(request, constants),
+        block_aux_inputs=_height_block_inputs(request),
     )
 
 
@@ -706,7 +709,75 @@ def _apply_native_scalar_kernel(
         extra_attrs=_height_extra_attrs(request.target_name),
         history_line=_height_history_line(request.target_name, request.levels),
         kernel=kernel,
+        block_target_pressures_fn=_height_block_tp_fn(request, tp_const),
+        block_aux_inputs=_height_block_inputs(request),
     )
+
+
+def _height_block_inputs(request: HeightTargetRequest) -> tuple[tuple[xr.DataArray, bool], ...]:
+    if request.specific_humidity is not None:
+        return (
+            (request.temperature, True),
+            (request.orography_geopotential, False),
+            (request.specific_humidity, True),
+        )
+    return (
+        (request.temperature, True),
+        (request.orography_geopotential, False),
+    )
+
+
+def _height_block_tp_fn(request: HeightTargetRequest, constants: Any):
+    has_q = request.specific_humidity is not None
+    is_sea = request.target_name in {"height_above_sea", "flight_level"}
+
+    def _block_tp(ps_flat: np.ndarray, *aux_flats: np.ndarray) -> np.ndarray:
+        native = get_native_module()
+        pressure_func = (
+            native.height_above_sea_pressures if is_sea else native.height_above_orography_pressures
+        )
+        temp_flat = aux_flats[0]
+        orog_flat = aux_flats[1]
+        q_flat = aux_flats[2] if has_q else None
+        return pressure_func(
+            temp_flat,
+            q_flat,
+            request.ak,
+            request.bk,
+            ps_flat,
+            orog_flat,
+            request.target_levels_m,
+            constants=constants,
+        )
+
+    return _block_tp
+
+
+def _height_geop_block_tp_fn(request: HeightTargetRequest, constants: Any):
+    is_sea = request.target_name in {"height_above_sea", "flight_level"}
+
+    def _block_tp(
+        t_flat: np.ndarray,
+        q_flat: np.ndarray | None,
+        ps_flat: np.ndarray,
+        orog_flat: np.ndarray,
+    ) -> np.ndarray:
+        native = get_native_module()
+        pressure_func = (
+            native.height_above_sea_pressures if is_sea else native.height_above_orography_pressures
+        )
+        return pressure_func(
+            t_flat,
+            q_flat,
+            request.ak,
+            request.bk,
+            ps_flat,
+            orog_flat,
+            request.target_levels_m,
+            constants=constants,
+        )
+
+    return _block_tp
 
 
 def _height_target_pressures(

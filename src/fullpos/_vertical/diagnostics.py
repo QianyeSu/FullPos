@@ -32,8 +32,11 @@ from ._hybrid import (
 from ._level_order import hybrid_levels_reversed
 from ._stream_dispatch import (
     align_surface_pressure,
+    any_dask_input,
     build_vertical_operator_profile,
     dispatch_geopotential_interp,
+    flatten_block_surface,
+    flatten_block_vertical,
     flatten_hybrid_columns,
     flatten_surface_columns,
     is_streaming_dataarray,
@@ -44,7 +47,9 @@ from ._stream_dispatch import (
     resolve_leading_chunks_arg,
     resolve_leading_slab_chunks,
     resolve_surface_pressure,
+    run_apply_ufunc_vertical,
     slice_aligned,
+    unflatten_block_vertical,
     unflatten_output_columns,
     validate_hybrid_data_array,
     validate_matching_field,
@@ -958,6 +963,21 @@ def diagnose_geopotential(
             **extrap_kw,
         )
 
+    def _block_ppgeop(t_flat, q_flat, ps_flat, orog_flat):
+        extrap_kw = {"extrap_config": extrap_dict} if extrap_dict is not None else {}
+        return ppgeop_fn(
+            t_flat,
+            ak,
+            bk,
+            ps_flat,
+            orog_flat,
+            normalized_levels,
+            q_flat,
+            bool(height),
+            constants=tc,
+            **extrap_kw,
+        )
+
     with scoped_threads(num_threads):
         out_values = dispatch_geopotential_interp(
             temperature,
@@ -977,6 +997,8 @@ def diagnose_geopotential(
             constants=tc,
             operator_name="diagnose_geopotential",
             extrap_config=extrap_dict,
+            target_dim="pressure",
+            block_ppgeop_fn=_block_ppgeop,
         )
 
     return _wrap_geopotential_output(
@@ -1236,9 +1258,67 @@ def _run_rh_slabbed(
     ak: np.ndarray | None = None,
     bk: np.ndarray | None = None,
     ps: xr.DataArray | None = None,
-) -> np.ndarray:
-    """Execute ``GPRH`` over budget-aware leading and/or vertical slabs."""
+) -> Any:
+    """Execute ``GPRH`` lazily via ``xr.apply_ufunc`` or over budget-aware slabs."""
     nlev = int(temperature.sizes[vert_dim])
+    if any_dask_input(temperature, specific_humidity, p_nd, ps):
+        out_dims = tuple(str(d) for d in temperature.dims)
+        inputs: list[xr.DataArray] = [temperature, specific_humidity]
+        core_dims: list[list[str]] = [[vert_dim], [vert_dim]]
+        if p_nd is not None:
+            inputs.append(p_nd)
+            core_dims.append([vert_dim])
+        elif ps is not None:
+            inputs.append(ps)
+            core_dims.append([])
+
+        def _rh_block(*blocks: np.ndarray) -> np.ndarray:
+            t_blk, q_blk = blocks[0], blocks[1]
+            batch_shape = t_blk.shape[:-1]
+            ncol = int(np.prod(batch_shape)) if batch_shape else 1
+            if ncol == 0:
+                return np.empty((*batch_shape, nlev), dtype=out_dtype)
+            t_flat = flatten_block_vertical(t_blk, batch_shape, out_dtype)
+            q_flat = flatten_block_vertical(q_blk, batch_shape, out_dtype)
+            p_arg: Any = None
+            ak_arg: Any = None
+            bk_arg: Any = None
+            ps_arg: Any = None
+            if p_nd is not None:
+                p_arg = flatten_block_vertical(blocks[2], batch_shape, np.float64)
+            elif p_1d is not None:
+                p_arg = p_1d
+            else:
+                ak_arg = ak
+                bk_arg = bk
+                ps_arg = flatten_block_surface(blocks[2], batch_shape)
+            native = rh_fn(
+                t_flat,
+                q_flat,
+                p_arg,
+                ak_arg,
+                bk_arg,
+                ps_arg,
+                bool(water_only),
+                bool(clip),
+                float(rh_min),
+                float(rh_max),
+                constants=constants,
+            )
+            arr = np.asarray(native, dtype=out_dtype)
+            return unflatten_block_vertical(arr, batch_shape, nlev)
+
+        lazy_rh = run_apply_ufunc_vertical(
+            _rh_block,
+            inputs,
+            core_dims,
+            target_dim=vert_dim,
+            nout=nlev,
+            out_dims=out_dims,
+            output_dtypes=(out_dtype,),
+        )
+        return lazy_rh.data
+
     extra = (specific_humidity, p_nd) if p_nd is not None else (specific_humidity,)
     plan = resolve_interp_streaming_plan(
         temperature,
@@ -1726,6 +1806,8 @@ def _compute_derived_geopotential_column_target(
     constants: ThermodynamicConstantsLike = None,
     auto_stream: bool | None = None,
     extrap_config: PpExtrapConfigLike = None,
+    block_target_pressures_fn: Any = None,
+    block_aux_inputs: Any = (),
 ) -> xr.DataArray:
     """Diagnose derived `z`/`gh` on arbitrary per-column target pressures via native `column_pressure_ppgeop`."""
     tc = coerce_constants(constants)
@@ -1750,6 +1832,26 @@ def _compute_derived_geopotential_column_target(
             **extrap_kw,
         )
 
+    block_ppgeop_fn = None
+    if block_target_pressures_fn is not None:
+        def _block_ppgeop(t_flat, q_flat, ps_flat, orog_flat, *aux_flats):
+            tp = block_target_pressures_fn(t_flat, q_flat, ps_flat, orog_flat, *aux_flats)
+            extrap_kw = {"extrap_config": extrap_dict} if extrap_dict is not None else {}
+            return col_ppgeop(
+                t_flat,
+                ak,
+                bk,
+                ps_flat,
+                orog_flat,
+                tp,
+                q_flat,
+                bool(height),
+                constants=tc,
+                **extrap_kw,
+            )
+
+        block_ppgeop_fn = _block_ppgeop
+
     out_values = dispatch_geopotential_interp(
         temperature,
         specific_humidity=specific_humidity,
@@ -1768,6 +1870,9 @@ def _compute_derived_geopotential_column_target(
         constants=tc,
         operator_name="derived_ppgeop",
         extrap_config=extrap_dict,
+        target_dim=target_dim,
+        block_ppgeop_fn=block_ppgeop_fn,
+        block_aux_inputs=block_aux_inputs,
     )
 
     return _wrap_geopotential_output(

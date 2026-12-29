@@ -68,6 +68,29 @@ def _theta_extra_attrs(moist: bool) -> dict[str, str]:
     }
 
 
+def _theta_block_inputs(request: PotentialTemperatureRequest) -> tuple[tuple[xr.DataArray, bool], ...]:
+    if request.specific_humidity is not None:
+        return ((request.temperature, True), (request.specific_humidity, True))
+    return ((request.temperature, True),)
+
+
+def _theta_block_tp_fn(request: PotentialTemperatureRequest, constants: Any):
+    has_q = request.specific_humidity is not None
+
+    def _block_tp(ps_flat: np.ndarray, *aux_flats: np.ndarray) -> np.ndarray:
+        temp_flat = aux_flats[0]
+        native = _get_vertical_native()
+        if has_q:
+            return native.theta_pressures(
+                temp_flat, request.ak, request.bk, ps_flat, request.levels, aux_flats[1], constants=constants
+            )
+        return native.theta_pressures(
+            temp_flat, request.ak, request.bk, ps_flat, request.levels, constants=constants
+        )
+
+    return _block_tp
+
+
 def _theta_tp_fn(
     request: PotentialTemperatureRequest,
     constants: Any,
@@ -164,6 +187,17 @@ def interpolate_to_potential_temperature(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                block_target_pressures_fn=(
+                    lambda t_f, q_f, ps_f, _o_f: (
+                        _get_vertical_native().theta_pressures(
+                            t_f, request.ak, request.bk, ps_f, request.levels, q_f, constants=tc
+                        )
+                        if q_f is not None
+                        else _get_vertical_native().theta_pressures(
+                            t_f, request.ak, request.bk, ps_f, request.levels, constants=tc
+                        )
+                    )
+                ),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -414,6 +448,8 @@ def _interpolate_data_array(
         extra_attrs=_theta_extra_attrs(request.specific_humidity is not None),
         history_line=_theta_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        block_target_pressures_fn=_theta_block_tp_fn(request, eff_history),
+        block_aux_inputs=_theta_block_inputs(request),
     )
 
 
@@ -450,6 +486,8 @@ def _interpolate_wind_pair(
         extra_attrs=_theta_extra_attrs(request.specific_humidity is not None),
         history_line=_theta_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        block_target_pressures_fn=_theta_block_tp_fn(request, constants),
+        block_aux_inputs=_theta_block_inputs(request),
     )
 
 

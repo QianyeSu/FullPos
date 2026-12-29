@@ -49,6 +49,20 @@ def _temperature_history_line(levels: np.ndarray) -> str:
     )
 
 
+def _temperature_block_tp_fn(request: TemperatureRequest, constants: Any):
+    def _block_tp(ps_flat: np.ndarray, temp_flat: np.ndarray) -> np.ndarray:
+        return _get_vertical_native().temperature_pressures(
+            temp_flat,
+            request.ak,
+            request.bk,
+            ps_flat,
+            request.levels,
+            constants=constants,
+        )
+
+    return _block_tp
+
+
 def _temperature_tp_fn(
     request: TemperatureRequest,
     constants: Any,
@@ -146,6 +160,9 @@ def interpolate_to_temperature(
                 var_name=name,
                 keep_attrs=keep_attrs,
                 constants=tc,
+                block_target_pressures_fn=lambda t_f, _q_f, ps_f, _o_f: _get_vertical_native().temperature_pressures(
+                    t_f, request.ak, request.bk, ps_f, request.levels, constants=tc
+                ),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -315,6 +332,8 @@ def _interpolate_data_array(
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        block_target_pressures_fn=_temperature_block_tp_fn(request, eff_history),
+        block_aux_inputs=((request.temperature, True),),
     )
 
 
@@ -351,6 +370,8 @@ def _interpolate_wind_pair(
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        block_target_pressures_fn=_temperature_block_tp_fn(request, constants),
+        block_aux_inputs=((request.temperature, True),),
     )
 
 

@@ -186,6 +186,20 @@ def _normalize_eta_levels(levels) -> np.ndarray:
     return rounded.astype(np.int32)
 
 
+def _eta_block_tp_fn(request: EtaRequest):
+    levels_f64 = request.levels.astype(np.float64)
+
+    def _block_tp(ps_flat: np.ndarray) -> np.ndarray:
+        return _get_vertical_native().eta_pressures(
+            request.ak,
+            request.bk,
+            ps_flat,
+            levels_f64,
+        )
+
+    return _block_tp
+
+
 def _interpolate_data_array(
     obj: xr.DataArray,
     *,
@@ -221,6 +235,7 @@ def _interpolate_data_array(
         extra_attrs=_ETA_EXTRA_ATTRS,
         history_line=_eta_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        block_target_pressures_fn=_eta_block_tp_fn(request),
     )
 
 
@@ -258,6 +273,7 @@ def _interpolate_wind_pair(
         extra_attrs=_ETA_EXTRA_ATTRS,
         history_line=_eta_history_line(request.levels),
         leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        block_target_pressures_fn=_eta_block_tp_fn(request),
     )
 
 

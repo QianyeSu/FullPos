@@ -152,6 +152,10 @@ def interpolate_to_potential_vorticity(
                 var_name=name,
                 constants=tc,
                 keep_attrs=keep_attrs,
+                block_target_pressures_fn=lambda _t_f, _q_f, ps_f, _o_f, pv_f, cor_f: get_native_module().potential_vorticity_pressures(
+                    pv_f, request.ak, request.bk, ps_f, cor_f, request.levels
+                ),
+                block_aux_inputs=((request.potential_vorticity, True), (request.coriolis, False)),
             )
 
         def _derive_rh_inputs() -> tuple[xr.DataArray, xr.DataArray]:
@@ -634,6 +638,10 @@ def _interpolate_wind_pair(
         operator_name="pv_ppuv",
         extra_attrs=_PV_EXTRA_ATTRS,
         history_line=_pv_history_line(request.levels),
+        block_target_pressures_fn=lambda ps_f, pv_f, cor_f: get_native_module().potential_vorticity_pressures(
+            pv_f, request.ak, request.bk, ps_f, cor_f, request.levels
+        ),
+        block_aux_inputs=((request.potential_vorticity, True), (request.coriolis, False)),
     )
 
 
@@ -675,6 +683,10 @@ def _apply_native_scalar_kernel(
         extra_attrs=_PV_EXTRA_ATTRS,
         history_line=_pv_history_line(request.levels),
         kernel=kernel,
+        block_target_pressures_fn=lambda ps_f, pv_f, cor_f: get_native_module().potential_vorticity_pressures(
+            pv_f, request.ak, request.bk, ps_f, cor_f, request.levels
+        ),
+        block_aux_inputs=((request.potential_vorticity, True), (request.coriolis, False)),
     )
 
 
