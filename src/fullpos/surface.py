@@ -169,7 +169,12 @@ def _restore_regrid_axes(
     return mod.transpose(arr, output_order)
 
 
-def _align_target_mask_da(target_mask: Any, tgt_grid: GaussianGrid | RegularLatLonGrid) -> Any:
+def _align_target_mask_da(
+    target_mask: Any,
+    tgt_grid: GaussianGrid | RegularLatLonGrid,
+    *,
+    keep_lazy: bool = False,
+) -> Any:
     if target_mask is None or not is_dataarray(target_mask):
         return target_mask
     tgt_shape = _horizontal_shape(tgt_grid)
@@ -180,18 +185,22 @@ def _align_target_mask_da(target_mask: Any, tgt_grid: GaussianGrid | RegularLatL
             raise ValueError(
                 f"target_mask dims {tuple(target_mask.dims)} must be ({pdim!r},) for reduced target grid"
             )
+        if keep_lazy and is_dask_array(target_mask.data):
+            return coerce_lazy_bool_mask(target_mask.data, name="target_mask")
         return coerce_bool_mask(target_mask.values, name="target_mask")
     tm_dims = tuple(str(d) for d in target_mask.dims)
     for expected_dims in (("latitude", "longitude"), ("lat", "lon")):
         if set(tm_dims) == set(expected_dims) and target_mask.ndim == 2:
             if tm_dims != expected_dims:
                 target_mask = target_mask.transpose(*expected_dims)
-            arr = coerce_bool_mask(target_mask.values, name="target_mask")
-            if arr.shape != tgt_shape:
+            tm_shape = tuple(int(s) for s in target_mask.shape)
+            if tm_shape != tgt_shape:
                 raise ValueError(
-                    f"target_mask shape {arr.shape} does not match target shape {tgt_shape}"
+                    f"target_mask shape {tm_shape} does not match target shape {tgt_shape}"
                 )
-            return arr
+            if keep_lazy and is_dask_array(target_mask.data):
+                return coerce_lazy_bool_mask(target_mask.data, name="target_mask")
+            return coerce_bool_mask(target_mask.values, name="target_mask")
     raise ValueError(
         f"target_mask dims {tm_dims} must be ('latitude', 'longitude') or ('lat', 'lon') for regular target grid"
     )
@@ -228,7 +237,19 @@ def _lazy_masked_regrid_array(
     lead_chunks = moved_r.chunks[: len(lead_shape)]
     out_chunks = lead_chunks + tuple((int(s),) for s in target_shape)
 
-    eff_target_mask = _align_target_mask_da(target_mask, tgt_grid)
+    eff_target_mask = _align_target_mask_da(target_mask, tgt_grid, keep_lazy=True)
+    tm_d: Any = None
+    static_tgt_mask: Any = eff_target_mask
+    if eff_target_mask is not None and is_dask_array(eff_target_mask):
+        tm_shape = tuple(int(s) for s in eff_target_mask.shape)
+        if tm_shape != target_shape and tm_shape != (tgt_grid.size,):
+            raise ValueError(
+                f"target_mask shape {tm_shape} does not match target shape {target_shape}"
+            )
+        tm_bool = coerce_lazy_bool_mask(eff_target_mask, name="target_mask")
+        tm_flat = tm_bool.rechunk({i: -1 for i in range(tm_bool.ndim)}).reshape((tgt_grid.size,))
+        tm_d = tm_flat[(None,) * len(lead_shape) + (slice(None),) + (None,) * (horiz_ndim - 1)]
+        static_tgt_mask = None
 
     static_src_mask = None
     sm_d: Any = None
@@ -283,13 +304,16 @@ def _lazy_masked_regrid_array(
     drop_axis = tuple(range(len(lead_shape), moved_r.ndim))
     new_axis = tuple(range(len(lead_shape), len(lead_shape) + len(target_shape)))
 
-    def _run_block(block: np.ndarray, m_block: np.ndarray | None = None) -> np.ndarray:
+    def _run_block(block: np.ndarray, *aux_blocks: np.ndarray) -> np.ndarray:
         b_lead = block.shape[: len(lead_shape)]
         if block.size == 0:
             return np.empty(b_lead + target_shape, dtype=val_dtype)
         b_flat = block.reshape((-1, src_grid.size))
+        aux_idx = 0
         b_mask: np.ndarray[Any, Any] | None
-        if m_block is not None:
+        if sm_d is not None:
+            m_block = aux_blocks[aux_idx]
+            aux_idx += 1
             b_mask = (
                 m_block.reshape((src_grid.size,))
                 if mask_is_static_dask
@@ -297,6 +321,11 @@ def _lazy_masked_regrid_array(
             )
         else:
             b_mask = static_src_mask
+        if tm_d is not None:
+            t_block = aux_blocks[aux_idx]
+            b_tgt_mask: Any = np.asarray(t_block, dtype=bool).reshape(target_shape)
+        else:
+            b_tgt_mask = static_tgt_mask
         out_flat = masked_regrid_chunks(
             b_flat,
             source_grid=src_grid,
@@ -306,7 +335,7 @@ def _lazy_masked_regrid_array(
             method=method,
             shape_preserving=shape_preserving,
             source_mask=b_mask,
-            target_mask=eff_target_mask,
+            target_mask=b_tgt_mask,
             average_radius=average_radius,
             fallback_radius=fallback_radius,
             missing_policy=missing_policy,
@@ -315,25 +344,19 @@ def _lazy_masked_regrid_array(
         )
         return out_flat.reshape(b_lead + target_shape)
 
+    map_args: list[Any] = [moved_r]
     if sm_d is not None:
-        out_d = dask_da.map_blocks(
-            _run_block,
-            moved_r,
-            sm_d,
-            dtype=val_dtype,
-            chunks=out_chunks,
-            drop_axis=drop_axis,
-            new_axis=new_axis,
-        )
-    else:
-        out_d = dask_da.map_blocks(
-            _run_block,
-            moved_r,
-            dtype=val_dtype,
-            chunks=out_chunks,
-            drop_axis=drop_axis,
-            new_axis=new_axis,
-        )
+        map_args.append(sm_d)
+    if tm_d is not None:
+        map_args.append(tm_d)
+    out_d = dask_da.map_blocks(
+        _run_block,
+        *map_args,
+        dtype=val_dtype,
+        chunks=out_chunks,
+        drop_axis=drop_axis,
+        new_axis=new_axis,
+    )
 
     return _restore_regrid_axes(
         out_d,
@@ -493,7 +516,13 @@ def masked_regrid_values(
         _copy_non_horiz_coords(values, out_ds, horiz_dims=src_hnames, drop_grid_mapping=True)
         _copy_skipped_non_horiz_vars(values, out_ds, keep_attrs=True)
         return out_ds
-    if is_dask_array(values) or is_dask_array(source_mask) or is_dask_xarray(source_mask):
+    if (
+        is_dask_array(values)
+        or is_dask_array(source_mask)
+        or is_dask_xarray(source_mask)
+        or is_dask_array(target_mask)
+        or is_dask_xarray(target_mask)
+    ):
         import dask.array as dask_da
 
         if is_dask_array(values):
@@ -659,9 +688,13 @@ def masked_regrid_data_array(
                 f"source_mask shape {sm_raw.shape} does not match source shape {expected_hshape} or {transposed.shape}"
             )
 
-    eff_target_mask = _align_target_mask_da(target_mask, tgt_grid)
+    eff_target_mask = _align_target_mask_da(target_mask, tgt_grid, keep_lazy=True)
 
-    if is_dask_xarray(transposed) or is_dask_array(aligned_source_mask):
+    if (
+        is_dask_xarray(transposed)
+        or is_dask_array(aligned_source_mask)
+        or is_dask_array(eff_target_mask)
+    ):
         d_vals = transposed.data
         if not is_dask_array(d_vals):
             import dask.array as dask_da

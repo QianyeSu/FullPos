@@ -378,9 +378,13 @@ def _resolve_target_coord_vals(
     if levels_arr is not None and levels_arr.ndim == 1 and levels_arr.size == nout:
         return levels_arr
     if dst_z_arr is not None and dst_z_arr.ndim == 1 and dst_z_arr.size == nout:
-        return np.asarray(dst_z_arr.compute() if is_dask_array(dst_z_arr) else dst_z_arr)
+        if is_dask_array(dst_z_arr):
+            return None
+        return np.asarray(dst_z_arr)
     if dst_e_arr is not None and dst_e_arr.ndim == 1 and dst_e_arr.size == nout + 1:
-        de_np = np.asarray(dst_e_arr.compute() if is_dask_array(dst_e_arr) else dst_e_arr)
+        if is_dask_array(dst_e_arr):
+            return None
+        de_np = np.asarray(dst_e_arr)
         return 0.5 * (de_np[:-1] + de_np[1:])
     if levels_arr is not None and levels_arr.ndim == 1 and levels_arr.size == nout + 1:
         return 0.5 * (levels_arr[:-1] + levels_arr[1:])
@@ -1661,10 +1665,12 @@ def _infer_positive_down_arr(arr: np.ndarray) -> bool:
     return _is_positive_down_minmax(float(finite.min()), float(finite.max()))
 
 
-def _infer_positive_down_lazy(c_arr: Any, lazy_mod: Any) -> bool:
-    """Infer ``positive_down`` across all finite ocean values of a lazy coordinate array."""
+def _infer_positive_down_delayed(c_arr: Any, lazy_mod: Any) -> Any:
+    """Return a ``dask.delayed`` bool inferring ``positive_down`` lazily across a Dask array."""
+    import dask
+
     if c_arr.ndim <= 1 or c_arr.size <= 65536:
-        return _infer_positive_down_arr(np.asarray(c_arr.compute()))
+        return dask.delayed(_infer_positive_down_arr)(c_arr)
 
     def _blk_minmax(blk: np.ndarray) -> np.ndarray:
         arr = np.asarray(blk, dtype=np.float64).ravel()
@@ -1678,21 +1684,24 @@ def _infer_positive_down_lazy(c_arr: Any, lazy_mod: Any) -> bool:
             return np.array([math.inf, -math.inf], dtype=np.float64).reshape(out_shape)
         return np.array([float(finite.min()), float(finite.max())], dtype=np.float64).reshape(out_shape)
 
+    def _reduce_minmax(pairs: np.ndarray) -> bool:
+        mins = pairs[..., 0]
+        maxs = pairs[..., 1]
+        finite_mins = mins[np.isfinite(mins)]
+        finite_maxs = maxs[np.isfinite(maxs)]
+        if finite_mins.size == 0 or finite_maxs.size == 0:
+            return True
+        return _is_positive_down_minmax(float(finite_mins.min()), float(finite_maxs.max()))
+
     out_chunks = tuple((1,) * len(c) for c in c_arr.chunks) + ((2,),)
-    pairs = lazy_mod.map_blocks(
+    pairs_d = lazy_mod.map_blocks(
         _blk_minmax,
         c_arr,
         chunks=out_chunks,
         new_axis=c_arr.ndim,
         dtype=np.float64,
-    ).compute()
-    mins = pairs[..., 0]
-    maxs = pairs[..., 1]
-    finite_mins = mins[np.isfinite(mins)]
-    finite_maxs = maxs[np.isfinite(maxs)]
-    if finite_mins.size == 0 or finite_maxs.size == 0:
-        return True
-    return _is_positive_down_minmax(float(finite_mins.min()), float(finite_maxs.max()))
+    )
+    return dask.delayed(_reduce_minmax)(pairs_d)
 
 
 def _ocean_interp_cost_profile(
@@ -2380,7 +2389,9 @@ def _ocean_stream_tile_init(
     bathy_blk: np.ndarray | None,
     dst_blk: np.ndarray | None,
     num_threads: int | None,
+    eff_pos_down: bool = True,
 ) -> dict[str, Any]:
+    eff_pos = bool(eff_pos_down)
     outer_shape = tile_shape[:axis]
     inner_shape = tile_shape[axis + 1 :]
     ncol = max(1, math.prod(outer_shape) * math.prod(inner_shape))
@@ -2391,15 +2402,34 @@ def _ocean_stream_tile_init(
         ).ravel()
     else:
         bathy_flat = None
+    dst_mode = cfg.get("dst_mode", "direct")
     if dst_blk is not None:
         d_arr = np.asarray(dst_blk, dtype=np.float64)
-        d_ax = cfg["dst_ax"]
-        d_moved = np.moveaxis(d_arr, d_ax, -1)
-        n_v = d_moved.shape[-1]
-        dst_coords = np.ascontiguousarray(
-            np.broadcast_to(d_moved, (*outer_shape, *inner_shape, n_v)),
-            dtype=np.float64,
-        ).reshape((ncol, n_v))
+        if d_arr.ndim == 1:
+            if dst_mode == "thickness":
+                dst_coords = np.ascontiguousarray(
+                    _edges_from_thickness(d_arr, axis=0, positive_down=eff_pos),
+                    dtype=np.float64,
+                )
+            elif dst_mode == "centers":
+                dst_coords = np.ascontiguousarray(
+                    _edges_from_centers(d_arr, axis=0, positive_down=eff_pos),
+                    dtype=np.float64,
+                )
+            else:
+                dst_coords = np.ascontiguousarray(d_arr, dtype=np.float64)
+        else:
+            d_ax = cfg["dst_ax"]
+            if dst_mode == "thickness":
+                d_arr = _edges_from_thickness(d_arr, axis=d_ax, positive_down=eff_pos)
+            elif dst_mode == "centers":
+                d_arr = _edges_from_centers(d_arr, axis=d_ax, positive_down=eff_pos)
+            d_moved = np.moveaxis(d_arr, d_ax, -1)
+            n_v = d_moved.shape[-1]
+            dst_coords = np.ascontiguousarray(
+                np.broadcast_to(d_moved, (*outer_shape, *inner_shape, n_v)),
+                dtype=np.float64,
+            ).reshape((ncol, n_v))
     else:
         dst_coords = cfg["dst_coords_fixed"]
 
@@ -2415,7 +2445,7 @@ def _ocean_stream_tile_init(
             nlev=nlev,
             dst_coords=dst_coords,
             bathy_flat=bathy_flat,
-            eff_pos_down=cfg["eff_pos_down"],
+            eff_pos_down=eff_pos,
             itemsize=cfg["itemsize"],
         )
     return {
@@ -2426,7 +2456,7 @@ def _ocean_stream_tile_init(
         "target_kind": cfg["target_kind"],
         "method_kind": cfg["method_kind"],
         "extrapolate": cfg["extrapolate"],
-        "eff_pos_down": cfg["eff_pos_down"],
+        "eff_pos_down": eff_pos,
     }
 
 
@@ -2444,6 +2474,7 @@ def _ocean_stream_tile_step(
     sub_k: int,
     cfg: dict[str, Any],
     num_threads: int | None,
+    src_e_1d: np.ndarray | None = None,
 ) -> dict[str, Any]:
     acc = state["acc"]
     cum_dz = state["cum_dz"]
@@ -2505,11 +2536,12 @@ def _ocean_stream_tile_step(
                     th_sub = c_norm[:, off : off + sub_len, :] if c_norm.ndim == 3 else np.broadcast_to(
                         c_norm[off : off + sub_len].reshape((1, sub_len, 1)), (n_outer, sub_len, n_inner)
                     )
-                    cs, cum_dz = _compute_thickness_edges_slab(th_sub, cum_dz, cfg["eff_pos_down"])
+                    cs, cum_dz = _compute_thickness_edges_slab(th_sub, cum_dz, state["eff_pos_down"])
                 elif c_norm is not None:
                     cs = c_norm[off : off + sub_len + 1] if c_norm.ndim == 1 else c_norm[:, off : off + sub_len + 1, :]
                 else:
-                    cs = np.asarray(cfg["src_e_1d"][sk0 : sk1 + 1])
+                    eff_src_e_1d = src_e_1d if src_e_1d is not None else cfg["src_e_1d"]
+                    cs = np.asarray(eff_src_e_1d[sk0 : sk1 + 1])
             elif cfg["target_kind"] == "isopycnal":
                 if c_norm is not None:
                     cs = c_norm[off : off + sub_len] if c_norm.ndim == 1 else c_norm[:, off : off + sub_len, :]
@@ -2575,7 +2607,7 @@ def _stream_ocean_lazy_vertical(
     vdim: str | None,
     axis: int,
     v_is_1d: bool,
-    v_1d_np: np.ndarray | None,
+    v_1d_arg: Any,
     nout: int,
     out_dtype: np.dtype[Any],
     target_kind: str,
@@ -2606,58 +2638,84 @@ def _stream_ocean_lazy_vertical(
     non_v_numblocks = tuple(len(c) for c in non_v_chunks)
     non_v_dims = base_dims[:axis] + base_dims[axis + 1 :]
 
-    def _infer_pos() -> bool:
-        if positive_down is not None:
-            return bool(positive_down)
-        coord_entry = src_z if src_z is not None else src_e
-        if coord_entry is not None:
-            c_arr = coord_entry[0]
+    pos_down_is_delayed = False
+    if positive_down is not None:
+        eff_pos_down_arg: Any = bool(positive_down)
+    else:
+        pos_coord_entry = src_z if src_z is not None else src_e
+        if pos_coord_entry is not None:
+            c_arr = pos_coord_entry[0]
             if not is_dask_array(c_arr):
-                return _infer_positive_down_arr(np.asarray(c_arr))
-            return _infer_positive_down_lazy(c_arr, dask_da)
-        return True
-
-    eff_pos_down = _infer_pos()
+                eff_pos_down_arg = _infer_positive_down_arr(np.asarray(c_arr))
+            else:
+                eff_pos_down_arg = _infer_positive_down_delayed(c_arr, dask_da)
+                pos_down_is_delayed = True
+        else:
+            eff_pos_down_arg = True
 
     def _align_non_v_only(arr: Any, arr_dims: tuple[str, ...], *, keep_v: bool = True, v_target: Any = None) -> tuple[Any, tuple[int, ...]]:
         if keep_v:
             return _align_lazy_aux_to_base(arr, arr_dims, base_dims, base_dask.chunks, vdim, v_chunk_target=v_target)
         return _align_lazy_aux_to_base(arr, arr_dims, non_v_dims, non_v_chunks, None, v_chunk_target=None)
 
-    # Prepare dst_coords (fixed 1D/NumPy or per-tile Dask).
+    # Prepare dst_coords (fixed 1D/NumPy, lazy 1D Dask, or per-tile Dask/NumPy).
     dst_dask_aligned: Any = None
     dst_sq_axes: tuple[int, ...] = ()
     dst_np_entry: tuple[np.ndarray, tuple[str, ...]] | None = None
     dst_coords_fixed: np.ndarray | None = None
+    dst_1d_arg: Any = None
+    dst_mode = "direct"
     dst_ax = axis
 
     if method_kind == "conservative":
         if dst_e is not None and dst_e[0].ndim > 1 and any(d != vdim for d in dst_e[1]):
+            dst_mode = "edges"
             if is_dask_array(dst_e[0]):
                 dst_dask_aligned, dst_sq_axes = _align_non_v_only(dst_e[0], dst_e[1], v_target=-1)
             else:
                 dst_np_entry = (np.asarray(dst_e[0]), dst_e[1])
         elif dst_th is not None and dst_th[0].ndim > 1 and any(d != vdim for d in dst_th[1]):
-            dth_np = np.asarray(dst_th[0].compute() if is_dask_array(dst_th[0]) else dst_th[0])
-            d_ax_i = dst_th[1].index(vdim) if (vdim and vdim in dst_th[1]) else -1
-            dst_np_entry = (_edges_from_thickness(dth_np, axis=d_ax_i, positive_down=eff_pos_down), dst_th[1])
+            dst_mode = "thickness"
+            if is_dask_array(dst_th[0]):
+                dst_dask_aligned, dst_sq_axes = _align_non_v_only(dst_th[0], dst_th[1], v_target=-1)
+            else:
+                dst_np_entry = (np.asarray(dst_th[0]), dst_th[1])
         elif dst_e is None and dst_th is None and dst_z is not None and dst_z[0].ndim > 1 and any(d != vdim for d in dst_z[1]):
-            dz_np = np.asarray(dst_z[0].compute() if is_dask_array(dst_z[0]) else dst_z[0])
-            dz_ax_i = dst_z[1].index(vdim) if (vdim and vdim in dst_z[1]) else -1
-            dst_np_entry = (_edges_from_centers(dz_np, axis=dz_ax_i, positive_down=eff_pos_down), dst_z[1])
+            dst_mode = "centers"
+            if is_dask_array(dst_z[0]):
+                dst_dask_aligned, dst_sq_axes = _align_non_v_only(dst_z[0], dst_z[1], v_target=-1)
+            else:
+                dst_np_entry = (np.asarray(dst_z[0]), dst_z[1])
+        elif dst_e is not None:
+            dst_mode = "edges"
+            if is_dask_array(dst_e[0]):
+                dst_1d_arg = dst_e[0]
+            else:
+                dst_coords_fixed = np.ascontiguousarray(dst_e[0], dtype=np.float64)
+        elif dst_th is not None:
+            dst_mode = "thickness"
+            if is_dask_array(dst_th[0]) or pos_down_is_delayed:
+                dst_1d_arg = dst_th[0] if is_dask_array(dst_th[0]) else np.asarray(dst_th[0])
+            else:
+                dst_coords_fixed = np.ascontiguousarray(
+                    _edges_from_thickness(
+                        np.asarray(dst_th[0]), axis=0, positive_down=bool(eff_pos_down_arg)
+                    ),
+                    dtype=np.float64,
+                )
         else:
-            dst_coords_fixed, _ = _prepare_acc_dst_coords(
-                method_kind="conservative",
-                levels_arr=levels_arr,
-                dst_z=dst_z,
-                dst_e=dst_e,
-                dst_th=dst_th,
-                base_dims=base_dims,
-                vdim=vdim,
-                outer_shape=base_dask.shape[:axis],
-                inner_shape=base_dask.shape[axis + 1 :],
-                eff_pos_down=eff_pos_down,
-            )
+            dst_mode = "centers"
+            c_raw_any: Any = dst_z[0] if dst_z is not None else levels_arr
+            assert c_raw_any is not None
+            if is_dask_array(c_raw_any) or pos_down_is_delayed:
+                dst_1d_arg = c_raw_any if is_dask_array(c_raw_any) else np.asarray(c_raw_any)
+            else:
+                dst_coords_fixed = np.ascontiguousarray(
+                    _edges_from_centers(
+                        np.asarray(c_raw_any), axis=0, positive_down=bool(eff_pos_down_arg)
+                    ),
+                    dtype=np.float64,
+                )
     else:
         if dst_z is not None and dst_z[0].ndim > 1 and is_dask_array(dst_z[0]) and any(d != vdim for d in dst_z[1]):
             dst_dask_aligned, dst_sq_axes = _align_non_v_only(dst_z[0], dst_z[1], v_target=-1)
@@ -2667,11 +2725,14 @@ def _stream_ocean_lazy_vertical(
             )
             assert dst_entry is not None
             d_raw_any: Any = dst_entry[0]
-            d_raw = np.asarray(d_raw_any.compute() if is_dask_array(d_raw_any) else d_raw_any)
-            if d_raw.ndim == 1:
-                dst_coords_fixed = np.ascontiguousarray(d_raw, dtype=np.float64)
+            if is_dask_array(d_raw_any):
+                dst_1d_arg = d_raw_any
             else:
-                dst_np_entry = (d_raw, dst_entry[1])
+                d_raw = np.asarray(d_raw_any)
+                if d_raw.ndim == 1:
+                    dst_coords_fixed = np.ascontiguousarray(d_raw, dtype=np.float64)
+                else:
+                    dst_np_entry = (d_raw, dst_entry[1])
 
     # Prepare bathy (Dask or NumPy)
     bathy_dask_aligned: Any = None
@@ -2685,23 +2746,29 @@ def _stream_ocean_lazy_vertical(
 
     # Prepare vertical source coord / thickness / temp / sal
     src_e_1d: np.ndarray | None = None
+    src_e_1d_delayed: Any = None
     src_th_edges = False
     coord_entry: tuple[Any, tuple[str, ...]] | None = None
     if method_kind == "conservative":
         if src_e is not None:
             coord_entry = src_e
         elif src_th is not None:
-            if src_th[0].ndim == 1 and not is_dask_array(src_th[0]):
-                src_e_1d = _edges_from_thickness(np.asarray(src_th[0]), axis=0, positive_down=eff_pos_down)
+            if src_th[0].ndim == 1 and not is_dask_array(src_th[0]) and not pos_down_is_delayed:
+                src_e_1d = _edges_from_thickness(
+                    np.asarray(src_th[0]), axis=0, positive_down=bool(eff_pos_down_arg)
+                )
             else:
                 src_th_edges = True
                 coord_entry = src_th
         elif src_z is not None:
-            src_e_1d = _edges_from_centers(
-                np.asarray(src_z[0].compute() if is_dask_array(src_z[0]) else src_z[0]),
-                axis=0,
-                positive_down=eff_pos_down,
-            )
+            if is_dask_array(src_z[0]) or pos_down_is_delayed:
+                src_e_1d_delayed = dask.delayed(_edges_from_centers)(
+                    src_z[0], axis=0, positive_down=eff_pos_down_arg
+                )
+            else:
+                src_e_1d = _edges_from_centers(
+                    np.asarray(src_z[0]), axis=0, positive_down=bool(eff_pos_down_arg)
+                )
     elif target_kind == "isopycnal":
         if bathy is not None and src_z is not None:
             coord_entry = src_z
@@ -2715,7 +2782,12 @@ def _stream_ocean_lazy_vertical(
             return None, (), None, None, None
         arr, dims = entry
         if arr.ndim == 1 and (not any(d != vdim for d in dims) or dims[0] not in base_dims):
-            return None, (), None, np.asarray(arr.compute() if is_dask_array(arr) else arr), dims
+            if is_dask_array(arr):
+                if is_edges:
+                    return arr, (), None, None, None
+                al_1d = arr if arr.chunks[0] == v_chunks else arr.rechunk({0: v_chunks})
+                return al_1d, (), al_1d.to_delayed(), None, None
+            return None, (), None, np.asarray(arr), dims
         if is_dask_array(arr):
             v_tgt = None if is_edges else v_chunks
             al, sq = _align_non_v_only(arr, dims, keep_v=True, v_target=v_tgt)
@@ -2729,9 +2801,16 @@ def _stream_ocean_lazy_vertical(
     temp_al, temp_sq, temp_grid, temp_np, temp_dims = _prep_vert_aux(temp)
     sal_al, sal_sq, sal_grid, sal_np, sal_dims = _prep_vert_aux(sal)
 
+    v_1d_grid: Any = None
+    if v_is_1d and is_dask_array(v_1d_arg):
+        v_1d_rechunked = v_1d_arg if v_1d_arg.chunks[0] == v_chunks else v_1d_arg.rechunk({0: v_chunks})
+        v_1d_grid = v_1d_rechunked.to_delayed()
+
     base_grid = base_dask.to_delayed()
     dst_grid = dst_dask_aligned.to_delayed() if dst_dask_aligned is not None else None
     bathy_grid = bathy_dask_aligned.to_delayed() if bathy_dask_aligned is not None else None
+    if dst_1d_arg is not None and is_dask_array(dst_1d_arg):
+        dst_1d_arg = dask.delayed(np.asarray)(dst_1d_arg)
 
     cfg = {
         "target_kind": target_kind,
@@ -2740,10 +2819,10 @@ def _stream_ocean_lazy_vertical(
         "eos": eos,
         "p_ref_val": p_ref_val,
         "inversion_mode": inversion_mode,
-        "eff_pos_down": eff_pos_down,
         "itemsize": out_dtype.itemsize,
         "v_is_1d": v_is_1d,
         "dst_ax": dst_ax,
+        "dst_mode": dst_mode,
         "dst_coords_fixed": dst_coords_fixed,
         "src_th_edges": src_th_edges,
         "src_e_1d": src_e_1d,
@@ -2787,6 +2866,7 @@ def _stream_ocean_lazy_vertical(
             ]
             d_idx = tuple(d_idx_list[:axis]) + (0,) + tuple(d_idx_list[axis:])
             dst_blk_arg = dst_grid[d_idx]
+            cfg_tile = cfg
         elif dst_np_entry is not None:
             loc_dst = full_loc_prefix + ((0, dst_np_entry[0].shape[0] if dst_np_entry[0].ndim == 1 else nout),) + full_loc_suffix
             d_sliced = _slice_aux_for_block(
@@ -2794,10 +2874,11 @@ def _stream_ocean_lazy_vertical(
             )
             dst_blk_arg = _align_sliced_to_dims(d_sliced, dst_np_entry[1], base_dims)
             cfg_tile = dict(cfg, dst_ax=axis)
+        elif dst_1d_arg is not None:
+            dst_blk_arg = dst_1d_arg
+            cfg_tile = cfg
         else:
             dst_blk_arg = None
-            cfg_tile = cfg
-        if dst_grid is not None:
             cfg_tile = cfg
 
         acc_state = dask.delayed(_ocean_stream_tile_init)(
@@ -2808,6 +2889,7 @@ def _stream_ocean_lazy_vertical(
             bathy_blk_arg,
             dst_blk_arg,
             num_threads,
+            eff_pos_down_arg,
         )
 
         def _blk_for_chunk(
@@ -2821,12 +2903,17 @@ def _stream_ocean_lazy_vertical(
             extra: int = 0,
         ) -> Any:
             if grid is not None:
+                if darr.ndim == 1:
+                    return grid[kb]
                 b_idx = tuple(
                     0 if darr.chunks[d if d < axis else d + 1] == (1,) else nv_idx[d]
                     for d in range(len(nv_idx))
                 )
                 return grid[b_idx[:axis] + (kb,) + b_idx[axis:]]
             if darr is not None:
+                if darr.ndim == 1:
+                    sub = darr[ks : ke + extra].rechunk({0: -1})
+                    return sub.to_delayed().ravel()[0]
                 # Rechunk only the single chunk slice of src_edges `[ks:ke+1]` on this tile.
                 sl = tuple(
                     slice(None) if darr.chunks[d if d < axis else d + 1] == (1,) else slice(*nv_loc_list[d])
@@ -2847,8 +2934,11 @@ def _stream_ocean_lazy_vertical(
         for kb, k_len in enumerate(v_chunks):
             k_stop = k_start + k_len
             if v_is_1d:
-                assert v_1d_np is not None
-                v_blk_d = np.asarray(v_1d_np[k_start:k_stop])
+                if v_1d_grid is not None:
+                    v_blk_d = v_1d_grid[kb]
+                else:
+                    assert v_1d_arg is not None
+                    v_blk_d = np.asarray(v_1d_arg[k_start:k_stop])
             else:
                 v_blk_d = base_grid[nv_idx[:axis] + (kb,) + nv_idx[axis:]]
             c_blk_d = _blk_for_chunk(
@@ -2876,6 +2966,7 @@ def _stream_ocean_lazy_vertical(
                 sub_k=sub_k,
                 cfg=cfg_tile,
                 num_threads=num_threads,
+                src_e_1d=src_e_1d_delayed,
             )
             k_start = k_stop
 
@@ -3218,10 +3309,10 @@ def _interpolate_chunked(
         else:
             assert temp is not None and sal is not None
             base_raw, base_dims = temp if temp[0].ndim >= sal[0].ndim else sal
-        v_1d_np: np.ndarray | None = np.asarray(v_data.compute() if is_dask_array(v_data) else v_data)
+        v_1d_arg: Any = v_data if is_dask_array(v_data) else np.asarray(v_data)
     else:
         base_raw, base_dims = v_data, v_dims
-        v_1d_np = None
+        v_1d_arg = None
 
     base_dask = base_raw if is_dask_array(base_raw) else dask_da.from_array(np.asarray(base_raw))
     nout = _infer_nout()
@@ -3281,7 +3372,7 @@ def _interpolate_chunked(
             vdim=vdim,
             axis=axis,
             v_is_1d=v_is_1d,
-            v_1d_np=v_1d_np,
+            v_1d_arg=v_1d_arg,
             nout=nout,
             out_dtype=out_dtype,
             target_kind=target_kind,
@@ -3317,6 +3408,20 @@ def _interpolate_chunked(
     np_fixed: dict[str, np.ndarray] = {}
     np_sliced: dict[str, tuple[np.ndarray, tuple[str, ...]]] = {}
 
+    def _expand_1d_lazy(arr_1d: Any) -> tuple[Any, tuple[int, ...]]:
+        arr_1c = arr_1d.rechunk((-1,)) if len(arr_1d.chunks[0]) > 1 else arr_1d
+        idx_t = tuple(slice(None) if bi == axis else None for bi in range(base_dask.ndim))
+        sq = tuple(bi for bi in range(base_dask.ndim) if bi != axis)
+        return arr_1c[idx_t], sq
+
+    v_1d_is_dask = v_is_1d and is_dask_array(v_1d_arg)
+    if v_1d_is_dask:
+        v_1d_exp, v_1d_sq = _expand_1d_lazy(v_1d_arg)
+        dask_names.append("__v_1d__")
+        dask_arrays.append(v_1d_exp)
+        dask_squeeze.append(v_1d_sq)
+        dask_dims.append(v_dims)
+
     for key, entry in aux_entries.items():
         if entry is None:
             continue
@@ -3328,7 +3433,14 @@ def _interpolate_chunked(
         arr, dims = entry
         has_non_vert = any(d != vdim for d in dims) and (arr.ndim > 1 or dims[0] in base_dims)
         if not has_non_vert:
-            np_fixed[key] = np.asarray(arr.compute() if is_dask_array(arr) else arr)
+            if is_dask_array(arr):
+                aligned_1d, sq_1d = _expand_1d_lazy(arr)
+                dask_names.append(key)
+                dask_arrays.append(aligned_1d)
+                dask_squeeze.append(sq_1d)
+                dask_dims.append(dims)
+            else:
+                np_fixed[key] = np.asarray(arr)
         elif is_dask_array(arr):
             aligned, sq_axes = _align_lazy_aux_to_base(arr, dims, base_dims, base_dask.chunks, vdim)
             dask_names.append(key)
@@ -3347,16 +3459,20 @@ def _interpolate_chunked(
         resolved.update(np_fixed)
         for k, (arr_np, arr_dims) in np_sliced.items():
             resolved[k] = _slice_aux_for_block(arr_np, arr_dims, base_dims, loc, vdim)
+        v_1d_blk: np.ndarray | None = None
         for k, blk, sq_axes, post_dims in zip(dask_names, extra_blks, dask_squeeze, dask_dims):
             b_np = np.asarray(blk)
             if sq_axes:
                 b_np = np.squeeze(b_np, axis=sq_axes)
-            resolved[k] = b_np
-            resolved_dims[k] = post_dims
+            if k == "__v_1d__":
+                v_1d_blk = b_np
+            else:
+                resolved[k] = b_np
+                resolved_dims[k] = post_dims
 
         if v_is_1d:
-            assert v_1d_np is not None
-            vals_blk = v_1d_np
+            vals_blk = v_1d_blk if v_1d_is_dask else np.asarray(v_1d_arg)
+            assert vals_blk is not None
             if dens is not None:
                 resolved["dens"] = np.asarray(base_blk)
                 resolved_dims["dens"] = base_dims

@@ -2265,9 +2265,15 @@ def _rotate_field_tuple(
     else:
         aligned_fields = fields
 
-    c_arr = np.asarray(cos_alpha.data if is_dataarray(cos_alpha) else cos_alpha)
-    s_arr = np.asarray(sin_alpha.data if is_dataarray(sin_alpha) else sin_alpha)
-    has_dask = any(is_dask_xarray(f) or is_dask_array(f) for f in aligned_fields)
+    c_raw = cos_alpha.data if is_dataarray(cos_alpha) else cos_alpha
+    s_raw = sin_alpha.data if is_dataarray(sin_alpha) else sin_alpha
+    c_is_dask = is_dask_array(c_raw)
+    s_is_dask = is_dask_array(s_raw)
+    has_dask = (
+        any(is_dask_xarray(f) or is_dask_array(f) for f in aligned_fields)
+        or c_is_dask
+        or s_is_dask
+    )
 
     def _wrap_out(raw_outs: tuple[Any, ...]) -> tuple[Any, ...]:
         if not is_xr:
@@ -2281,6 +2287,8 @@ def _rotate_field_tuple(
     if has_dask:
         import dask.array as da
 
+        c_obj: Any = c_raw if c_is_dask else np.asarray(c_raw)
+        s_obj: Any = s_raw if s_is_dask else np.asarray(s_raw)
         raws = [f.data if is_dataarray(f) else f for f in aligned_fields]
         if is_xr and chunks:
             first_da = aligned_fields[0]
@@ -2295,16 +2303,24 @@ def _rotate_field_tuple(
         ref = next((r for r in raws if is_dask_array(r)), raws[0])
         if any(r.shape != ref.shape for r in raws):
             raise ValueError(f"all fields must have matching shapes, got {[r.shape for r in raws]}")
-        dask_inputs = [
-            r if is_dask_array(r) else da.from_array(np.asarray(r), chunks=ref.chunks)
-            for r in raws
-        ]
-        if c_arr.ndim >= 1 and ref.ndim >= c_arr.ndim and ref.shape[-c_arr.ndim :] == c_arr.shape:
-            eff_hndim = c_arr.ndim
+        if is_dask_array(ref):
+            dask_inputs = [
+                r if is_dask_array(r) else da.from_array(np.asarray(r), chunks=ref.chunks)
+                for r in raws
+            ]
+        else:
+            cs_ref = c_obj if c_is_dask else s_obj
+            base_chunks: Any = cs_ref.chunks if cs_ref.shape == ref.shape else "auto"
+            dask_inputs = [
+                da.from_array(np.asarray(r), chunks=base_chunks)
+                for r in raws
+            ]
+        if c_obj.ndim >= 1 and ref.ndim >= c_obj.ndim and ref.shape[-c_obj.ndim :] == c_obj.shape:
+            eff_hndim = c_obj.ndim
         else:
             eff_hndim = next(
-                (k for k in range(1, ref.ndim + 1) if math.prod(ref.shape[-k:]) == c_arr.size),
-                c_arr.ndim,
+                (k for k in range(1, ref.ndim + 1) if math.prod(ref.shape[-k:]) == c_obj.size),
+                c_obj.ndim,
             )
         if eff_hndim > 0:
             horiz_start = max(0, ref.ndim - eff_hndim)
@@ -2331,21 +2347,54 @@ def _rotate_field_tuple(
         ]
         stacked = da.stack(dask_inputs, axis=0).rechunk({0: -1})
 
-        def _rot_block(blk: np.ndarray) -> np.ndarray:
+        def _prep_lazy_factor(f_d: Any) -> Any:
+            if f_d.shape == ref.shape:
+                return f_d if f_d.chunks == ref_chunks else f_d.rechunk(ref_chunks)
+            if f_d.ndim == 0:
+                return f_d
+            rechunk_all = {ax: -1 for ax in range(f_d.ndim) if len(f_d.chunks[ax]) > 1}
+            return f_d.rechunk(rechunk_all) if rechunk_all else f_d
+
+        extra_args: list[Any] = []
+        if c_is_dask:
+            extra_args.append(_prep_lazy_factor(c_obj))
+        if s_is_dask:
+            extra_args.append(_prep_lazy_factor(s_obj))
+
+        def _rot_block(blk: np.ndarray, *factor_blks: np.ndarray) -> np.ndarray:
             if blk.size == 0:
                 return np.empty(blk.shape, dtype=out_dtype)
+            f_idx = 0
+            if c_is_dask:
+                c_blk = np.asarray(factor_blks[f_idx])
+                f_idx += 1
+            else:
+                c_blk = c_obj
+            if s_is_dask:
+                s_blk = np.asarray(factor_blks[f_idx])
+            else:
+                s_blk = s_obj
             with scoped_threads(num_threads):
-                res = kernel(*(blk[i] for i in range(len(aligned_fields))), c_arr, s_arr, inverse=inverse)
+                res = kernel(
+                    *(blk[i] for i in range(len(aligned_fields))),
+                    c_blk,
+                    s_blk,
+                    inverse=inverse,
+                )
                 return np.stack([np.asarray(x, dtype=out_dtype) for x in res], axis=0)
 
         mapped = da.map_blocks(
             _rot_block,
             stacked,
+            *extra_args,
             dtype=out_dtype,
             chunks=stacked.chunks,
             meta=np.empty((), dtype=out_dtype),
         )
         return _wrap_out(tuple(mapped[i] for i in range(len(aligned_fields))))
+
+    c_arr = np.asarray(c_raw)
+    s_arr = np.asarray(s_raw)
 
     arrs = [np.asarray(f.data if is_dataarray(f) else f) for f in aligned_fields]
     ref_arr = arrs[0]
