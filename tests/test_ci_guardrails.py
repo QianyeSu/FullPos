@@ -91,6 +91,45 @@ def test_live_api_rst_covers_all_object_exports() -> None:
     assert guardrails.scan_api_doc_coverage(REPO_ROOT) == []
 
 
+def test_api_rst_code_block_import_validation_catches_duplicates_and_missing() -> None:
+    bad_rst = """
+API Reference
+=============
+
+.. code-block:: python
+
+   from fullpos import (
+       regrid,
+       regrid,
+       VfeConfig,
+       VfeConfigLike,
+       coerce_vfe_config,
+   )
+   from fullpos.vertical import (
+       verderfe,
+       verderfe,
+       nonexistent_vertical_fn,
+   )
+   from fullpos.nonexistent_module import foo
+   import fullpos.nonexistent_submod
+
+.. code-block:: python
+
+   from fullpos import (
+"""
+    errors = guardrails.check_api_rst_code_block_imports(REPO_ROOT, bad_rst)
+    joined = "\n".join(errors)
+    assert "duplicate import 'regrid' from 'fullpos'" in joined
+    assert "VfeConfig" not in joined.replace("VfeConfigLike", "")
+    assert "unresolvable import 'VfeConfigLike' from 'fullpos'" in joined
+    assert "unresolvable import 'coerce_vfe_config' from 'fullpos'" in joined
+    assert "duplicate import 'verderfe' from 'fullpos.vertical'" in joined
+    assert "unresolvable import 'nonexistent_vertical_fn' from 'fullpos.vertical'" in joined
+    assert "unresolvable module 'fullpos.nonexistent_module'" in joined
+    assert "unresolvable module import 'fullpos.nonexistent_submod'" in joined
+    assert "invalid Python syntax in code block" in joined
+
+
 def test_extract_object_exports_supports_plain_and_annotated_dicts() -> None:
     plain_src = """
 _OBJECT_EXPORTS = {
@@ -390,3 +429,55 @@ RUN echo "ok"
     scan_errs = guardrails.scan_dockerfile_supply_chain(tmp_path)
     assert scan_errs and all(".github/docker/Dockerfile.bad:" in e for e in scan_errs)
 
+
+def test_workflow_supply_chain_guardrail_checks_gh_release_download() -> None:
+    bad_gh_workflow = """
+name: Bad Release Download
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download without tag or checksum
+        run: |
+          gh release download --repo rhysd/actionlint --pattern '*_linux_amd64.tar.gz' --dir "$RUNNER_TEMP"
+      - name: Download latest tag
+        run: |
+          gh release download --repo rhysd/actionlint latest --pattern '*_linux_amd64.tar.gz'
+          echo "deadbeef  foo.tar.gz" | sha256sum -c -
+      - name: Download pinned tag after flags without sha256sum in same run
+        run: |
+          gh release download --repo rhysd/actionlint "v1.7.12" \\
+            --pattern 'actionlint_1.7.12_linux_amd64.tar.gz' \\
+            --dir "$RUNNER_TEMP"
+      - name: Unrelated sha256sum in another step must not satisfy prior step
+        run: |
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  foo" | sha256sum -c -
+      - run: gh release download --repo rhysd/actionlint "v1.7.12" --pattern 'a.tar.gz'
+        env:
+          NOTE: "sha256sum in sibling key must not satisfy inline run"
+"""
+    errs = guardrails.check_workflow_supply_chain_source(
+        bad_gh_workflow, ".github/workflows/bad_gh.yml"
+    )
+    assert sum("unpinned gh release download" in e for e in errs) == 2
+    assert sum("unverified gh release download" in e for e in errs) == 3
+
+    good_gh_workflow = """
+name: Good Release Download
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download pinned tag after flags with sha256sum
+        run: |
+          gh release download --repo rhysd/actionlint "v1.7.12" \\
+            --pattern "actionlint_1.7.12_linux_amd64.tar.gz" \\
+            --dir "$RUNNER_TEMP/actionlint"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${RUNNER_TEMP}/actionlint/actionlint_1.7.12_linux_amd64.tar.gz" | sha256sum -c -
+"""
+    assert (
+        guardrails.check_workflow_supply_chain_source(
+            good_gh_workflow, ".github/workflows/good_gh.yml"
+        )
+        == []
+    )

@@ -155,11 +155,23 @@ def _install_accessor_hook() -> None:
 
 def is_dask_array(obj: Any) -> bool:
     """Return ``True`` if ``obj`` is a Dask array without eagerly importing ``dask``."""
-    if type(obj).__module__ in _FAST_NON_XARRAY_MODULES:
+    if obj is None:
+        return False
+    mod = type(obj).__module__
+    if mod in _FAST_NON_XARRAY_MODULES:
+        return False
+    if mod == "pint" or mod.startswith("pint."):
         return False
     da_mod = sys.modules.get("dask.array")
     if da_mod is not None and isinstance(obj, da_mod.Array):
         return True
+    pint_mod = sys.modules.get("pint")
+    if pint_mod is not None:
+        qty_cls = getattr(pint_mod, "Quantity", None)
+        if qty_cls is not None and isinstance(obj, qty_cls):
+            return False
+    if hasattr(obj, "_REGISTRY") and hasattr(obj, "magnitude") and hasattr(obj, "units"):
+        return False
     return (
         hasattr(obj, "dask")
         and hasattr(obj, "chunks")

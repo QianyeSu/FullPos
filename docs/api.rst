@@ -26,6 +26,9 @@ Common imports:
        FullposBackendError,
        FullposDataArrayAccessor,
        FullposDatasetAccessor,
+       FullposWarning,
+       FullposOptionWarning,
+       FullposFallbackWarning,
        register_xarray_accessor,
        regrid,
        regrid_values,
@@ -123,6 +126,8 @@ Common imports:
        backend_info,
        capabilities,
        doctor,
+       example_dataset,
+       wave_smooth,
        ThermodynamicConstants,
        TropopauseConfig,
        VfeConfig,
@@ -321,11 +326,6 @@ Common imports:
        diagnose_gpcty,
        diagnose_gppwc,
        diagnose_gptco3,
-       VfeConfig,
-       VfeConfigLike,
-       coerce_vfe_config,
-       verderfe,
-       verints,
        MassCorrectionConstants,
        solve_spherical_poisson,
        spectral_flux_divergence,
@@ -674,8 +674,8 @@ See :doc:`xarray` for usage examples and :class:`~fullpos.xarray_accessor.Fullpo
 .. automodule:: fullpos.xarray_accessor
    :members:
 
-Errors
-------
+Errors and Warnings
+-------------------
 
 .. automodule:: fullpos.errors
    :members:

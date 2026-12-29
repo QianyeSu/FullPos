@@ -11,6 +11,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -90,6 +91,13 @@ WORKFLOW_LATEST_IMAGE_RE = re.compile(r":latest(?=$|[\s'\"`,;)])")
 WORKFLOW_CURL_PIPE_SH_RE = re.compile(
     r"\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:/(?:usr/)?bin/)?(?:ba|da|z)?sh\b"
 )
+WORKFLOW_GH_RELEASE_DOWNLOAD_RE = re.compile(r"\bgh\s+release\s+download\b")
+WORKFLOW_SHA256SUM_RE = re.compile(r"\bsha256sum\b")
+WORKFLOW_RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)run:\s*(.*)$")
+WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS = frozenset(
+    {"-R", "--repo", "-p", "--pattern", "-D", "--dir", "-O", "--output", "-A", "--archive"}
+)
+WORKFLOW_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", ">", ">>"})
 DOCKER_FROM_RE = re.compile(
     r"^\s*FROM\s+(?:--platform=\S+\s+)?([^\s#]+)(?:\s+[Aa][Ss]\s+([^\s#]+))?",
     re.IGNORECASE,
@@ -787,26 +795,223 @@ def collect_oversized_file_advisories(
     return advisories
 
 
-def extract_object_exports_source(source: str) -> set[str]:
-    """Extract exported symbol keys from _OBJECT_EXPORTS in src/fullpos/__init__.py."""
+def _extract_dict_keys_source(source: str, var_name: str) -> set[str]:
+    """Extract string keys from a top-level dict assignment ``var_name`` via AST."""
     tree = ast.parse(source)
-    exports: set[str] = set()
+    keys: set[str] = set()
     for node in tree.body:
         value: ast.expr | None = None
         if isinstance(node, ast.Assign):
-            if any(isinstance(t, ast.Name) and t.id == "_OBJECT_EXPORTS" for t in node.targets):
+            if any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
                 value = node.value
         elif (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
-            and node.target.id == "_OBJECT_EXPORTS"
+            and node.target.id == var_name
         ):
             value = node.value
         if isinstance(value, ast.Dict):
             for key in value.keys:
                 if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                    exports.add(key.value)
-    return exports
+                    keys.add(key.value)
+    return keys
+
+
+def _extract_string_collection_source(source: str, var_name: str) -> set[str]:
+    """Extract string constants from a top-level set/frozenset/list/tuple assignment."""
+    tree = ast.parse(source)
+    items: set[str] = set()
+    for node in tree.body:
+        value: ast.expr | None = None
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == var_name for t in node.targets):
+                value = node.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == var_name
+        ):
+            value = node.value
+        if value is not None:
+            for sub in ast.walk(value):
+                if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                    items.add(sub.value)
+    return items
+
+
+def extract_object_exports_source(source: str) -> set[str]:
+    """Extract exported symbol keys from _OBJECT_EXPORTS in src/fullpos/__init__.py."""
+    return _extract_dict_keys_source(source, "_OBJECT_EXPORTS")
+
+
+def extract_rst_python_code_blocks(rst_text: str) -> list[tuple[int, str]]:
+    """Extract ``.. code-block:: python`` blocks from reStructuredText as (start_line, code)."""
+    lines = rst_text.splitlines()
+    blocks: list[tuple[int, str]] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if stripped in {".. code-block:: python", ".. code-block:: py"}:
+            i += 1
+            while i < n and (not lines[i].strip() or lines[i].lstrip().startswith(":")):
+                i += 1
+            start_line = i + 1
+            block_lines: list[str] = []
+            base_indent: int | None = None
+            while i < n:
+                raw = lines[i]
+                if not raw.strip():
+                    block_lines.append("")
+                    i += 1
+                    continue
+                indent = len(raw) - len(raw.lstrip(" "))
+                if base_indent is None:
+                    if indent == 0:
+                        break
+                    base_indent = indent
+                if indent < base_indent:
+                    break
+                block_lines.append(raw[base_indent:])
+                i += 1
+            code = "\n".join(block_lines).strip()
+            if code:
+                blocks.append((start_line, code))
+        else:
+            i += 1
+    return blocks
+
+
+def _resolve_module_exports_ast(root: pathlib.Path, module_name: str) -> set[str] | None:
+    """Return the set of statically resolvable attribute names for ``fullpos.*``."""
+    parts = module_name.split(".")
+    if not parts or parts[0] != "fullpos":
+        return None
+    base = root / "src" / pathlib.Path(*parts)
+    mod_file: pathlib.Path | None = None
+    pkg_dir: pathlib.Path | None = None
+    if base.with_suffix(".py").is_file():
+        mod_file = base.with_suffix(".py")
+    elif (base / "__init__.py").is_file():
+        mod_file = base / "__init__.py"
+        pkg_dir = base
+    else:
+        return None
+
+    source = mod_file.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(mod_file))
+    names: set[str] = set()
+    names.update(_extract_dict_keys_source(source, "_OBJECT_EXPORTS"))
+    names.update(_extract_string_collection_source(source, "_LAZY_SUBMODULES"))
+    names.update(_extract_string_collection_source(source, "__all__"))
+
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names.add(node.target.id)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".", 1)[0])
+
+    if pkg_dir is not None:
+        for child in pkg_dir.iterdir():
+            if child.is_file() and child.suffix == ".py" and child.stem != "__init__":
+                names.add(child.stem)
+            elif child.is_dir() and (child / "__init__.py").is_file():
+                names.add(child.name)
+    return names
+
+
+def check_api_rst_code_block_imports(
+    root: pathlib.Path,
+    api_rst_text: str,
+) -> list[str]:
+    """Verify every Python code-block import in docs/api.rst has no duplicates and resolves."""
+    init_path = root / "src" / "fullpos" / "__init__.py"
+    if not init_path.is_file():
+        return []
+    init_source = init_path.read_text(encoding="utf-8")
+    root_exports = (
+        extract_object_exports_source(init_source)
+        | _extract_string_collection_source(init_source, "_LAZY_SUBMODULES")
+        | {"__version__"}
+    )
+
+    errors: list[str] = []
+    module_cache: dict[str, set[str] | None] = {}
+
+    for block_start, code in extract_rst_python_code_blocks(api_rst_text):
+        try:
+            tree = ast.parse(code, filename="docs/api.rst")
+        except SyntaxError as exc:
+            errors.append(
+                f"docs/api.rst:{block_start}: invalid Python syntax in code block: {exc.msg}"
+            )
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    mod = alias.name
+                    if mod == "fullpos" or mod.startswith("fullpos."):
+                        if mod not in module_cache:
+                            module_cache[mod] = _resolve_module_exports_ast(root, mod)
+                        if module_cache[mod] is None:
+                            errors.append(
+                                f"docs/api.rst:{block_start + node.lineno - 1}: "
+                                f"unresolvable module import '{mod}'"
+                            )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod != "fullpos" and not mod.startswith("fullpos."):
+                    continue
+                line_no = block_start + node.lineno - 1
+                seen: set[str] = set()
+                if mod == "fullpos":
+                    for alias in node.names:
+                        sym = alias.name
+                        if sym in seen:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: duplicate import '{sym}' from 'fullpos'"
+                            )
+                            continue
+                        seen.add(sym)
+                        if sym not in root_exports:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: unresolvable import '{sym}' "
+                                "from 'fullpos'"
+                            )
+                else:
+                    if mod not in module_cache:
+                        module_cache[mod] = _resolve_module_exports_ast(root, mod)
+                    available = module_cache[mod]
+                    if available is None:
+                        errors.append(
+                            f"docs/api.rst:{line_no}: unresolvable module '{mod}'"
+                        )
+                        continue
+                    for alias in node.names:
+                        sym = alias.name
+                        if sym in seen:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: duplicate import '{sym}' from '{mod}'"
+                            )
+                            continue
+                        seen.add(sym)
+                        if sym not in available:
+                            errors.append(
+                                f"docs/api.rst:{line_no}: unresolvable import '{sym}' from '{mod}'"
+                            )
+    return errors
 
 
 def check_new_exports_documented(
@@ -866,6 +1071,7 @@ def scan_api_doc_coverage(root: pathlib.Path) -> list[str]:
     for sym in sorted(exports):
         if not re.search(rf"\b{re.escape(sym)}\b", api_rst_text):
             errors.append(f"undocumented public export in docs/api.rst: {sym}")
+    errors.extend(check_api_rst_code_block_imports(root, api_rst_text))
     return errors
 
 
@@ -1000,14 +1206,69 @@ def scan_roadmap_stage_filenames(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _extract_gh_release_download_tag(command: str) -> str | None:
+    """Return the explicit release tag argument passed to `gh release download`, or None."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+
+    for idx in range(len(tokens) - 2):
+        if tokens[idx : idx + 3] != ["gh", "release", "download"]:
+            continue
+        pos = idx + 3
+        while pos < len(tokens):
+            tok = tokens[pos]
+            if tok in WORKFLOW_SHELL_SEPARATORS:
+                break
+            if tok == "--":
+                pos += 1
+                if pos < len(tokens) and tokens[pos] not in WORKFLOW_SHELL_SEPARATORS:
+                    return tokens[pos]
+                break
+            if tok in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS:
+                pos += 2
+                continue
+            if any(tok.startswith(f"{flag}=") for flag in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS):
+                pos += 1
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            return tok
+        return None
+    return None
+
+
 def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
-    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, or curl|sh."""
+    """Check one GitHub Actions workflow YAML for unpinned uses:, :latest images, curl|sh, or unverified gh downloads."""
     errors: list[str] = []
     logical_start: int | None = None
     logical_parts: list[str] = []
+    run_indent: int | None = None
+    run_gh_downloads: list[tuple[int, str]] = []
+    run_has_sha256sum = False
+
+    def _flush_run_block() -> None:
+        nonlocal run_indent, run_gh_downloads, run_has_sha256sum
+        for dl_lineno, dl_cmd in run_gh_downloads:
+            tag = _extract_gh_release_download_tag(dl_cmd)
+            if tag is None or tag.lower() == "latest":
+                errors.append(
+                    f"unpinned gh release download in workflow: {label}:{dl_lineno}: "
+                    f"{dl_cmd.strip()} (pin an explicit release tag)"
+                )
+            if not run_has_sha256sum:
+                errors.append(
+                    f"unverified gh release download in workflow: {label}:{dl_lineno}: "
+                    f"{dl_cmd.strip()} (verify downloaded artifacts with sha256sum)"
+                )
+        run_indent = None
+        run_gh_downloads = []
+        run_has_sha256sum = False
 
     def _flush_logical() -> None:
-        nonlocal logical_start, logical_parts
+        nonlocal logical_start, logical_parts, run_has_sha256sum
         if logical_start is not None and logical_parts:
             combined = " ".join(logical_parts)
             if WORKFLOW_CURL_PIPE_SH_RE.search(combined):
@@ -1015,6 +1276,11 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
                     f"unverified curl-to-shell pipe in workflow: {label}:{logical_start}: "
                     f"{combined.strip()}"
                 )
+            if run_indent is not None:
+                if WORKFLOW_SHA256SUM_RE.search(combined):
+                    run_has_sha256sum = True
+                if WORKFLOW_GH_RELEASE_DOWNLOAD_RE.search(combined):
+                    run_gh_downloads.append((logical_start, combined))
         logical_start = None
         logical_parts = []
 
@@ -1023,6 +1289,12 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
         if not stripped or stripped.startswith("#"):
             _flush_logical()
             continue
+
+        indent = len(line) - len(line.lstrip(" "))
+        run_match = WORKFLOW_RUN_KEY_RE.match(line)
+        if run_indent is not None and indent <= run_indent:
+            _flush_logical()
+            _flush_run_block()
 
         uses_match = WORKFLOW_USES_RE.match(line)
         if uses_match:
@@ -1048,6 +1320,16 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
                 f"{code_line.strip()}"
             )
 
+        if run_match and run_indent is None:
+            _flush_logical()
+            run_indent = len(run_match.group(1))
+            run_gh_downloads = []
+            run_has_sha256sum = False
+            inline = run_match.group(2).strip()
+            if inline in {"|", "|-", "|+", ">", ">-", ">+"}:
+                continue
+            code_line = re.sub(r"\s+#.*$", "", inline)
+
         if logical_start is None:
             logical_start = lineno
         if code_line.rstrip().endswith("\\"):
@@ -1057,6 +1339,7 @@ def check_workflow_supply_chain_source(source: str, label: str) -> list[str]:
             _flush_logical()
 
     _flush_logical()
+    _flush_run_block()
     return errors
 
 

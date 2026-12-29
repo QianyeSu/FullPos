@@ -17,10 +17,12 @@ from .._resource_budget import (
     scoped_threads,
 )
 from .._xarray_compat import import_xarray, is_dataarray, is_xarray
+from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
+from ._shape_utils import shape_has_unknown
 from ._stream_dispatch import (
     _prod,
     leading_chunk_selections,
@@ -186,6 +188,11 @@ def _run_column_cumsum_da_values(
     history_entry: str,
     constants=None,
 ) -> tuple[tuple[str, ...], np.ndarray, dict[str, Any]]:
+    if shape_has_unknown(da.shape):
+        raise FullposDimensionError(
+            f"column_cumsum: cannot run cumulative integral on Dask input with unknown (nan) "
+            f"chunk sizes {tuple(da.shape)!r}; call .compute_chunk_sizes() on the input first"
+        )
     out_dtype = _resolve_work_dtype(da)
     nlev = da.sizes[vertical_dim]
     out_nlev = nlev + 1 if level_location == "half" else nlev
@@ -799,26 +806,30 @@ class StreamingColumnCumsumAccumulator:
         other_shape = self._outer_shape + self._inner_shape
         ncol = self._n_outer * self._n_inner
 
-        def _unwrap_pressure_bound(v: Any, *, allow_lnsp: bool) -> Any:
-            if v is not None and is_dataarray(v):
-                v = normalize_surface_pressure_to_pa(
-                    v, allow_lnsp=allow_lnsp, update_attrs=True
-                )
+        def _unwrap_pressure_bound(v: Any, *, allow_lnsp: bool, label: str) -> Any:
+            if v is None:
+                return None
+            v = normalize_surface_pressure_to_pa(
+                v, allow_lnsp=allow_lnsp, update_attrs=True, name=label
+            )
+            if is_dataarray(v):
                 return np.asarray(v.values)
             return v
 
-        def _unwrap_coord(v: Any) -> Any:
-            if v is not None and is_dataarray(v):
+        def _unwrap_coord(v: Any, *, label: str) -> Any:
+            if v is None:
+                return None
+            if is_dataarray(v):
                 return pressure_to_pa_obj(
                     v, dim_name=str(v.dims[0]) if v.ndim == 1 else None
                 )
-            return v
+            return normalize_pressure_input(v, dim_name=label)
 
-        sp_val = _unwrap_pressure_bound(surface_pressure, allow_lnsp=True)
-        pt_val = _unwrap_pressure_bound(p_top, allow_lnsp=False)
-        pb_val = _unwrap_pressure_bound(p_bottom, allow_lnsp=False)
-        p_val = _unwrap_coord(pressure)
-        ph_val = _unwrap_coord(half_pressures)
+        sp_val = _unwrap_pressure_bound(surface_pressure, allow_lnsp=True, label="surface_pressure")
+        pt_val = _unwrap_pressure_bound(p_top, allow_lnsp=False, label="p_top")
+        pb_val = _unwrap_pressure_bound(p_bottom, allow_lnsp=False, label="p_bottom")
+        p_val = _unwrap_coord(pressure, label="pressure")
+        ph_val = _unwrap_coord(half_pressures, label="half_pressures")
 
         mode_count = sum(x is not None for x in (p_val, ph_val, hybrid_coefficients))
         if mode_count != 1:

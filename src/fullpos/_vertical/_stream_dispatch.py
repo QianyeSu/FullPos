@@ -30,6 +30,7 @@ from .._resource_budget import (
     resolve_slab_chunk_size,
     scoped_threads,
 )
+from .._units import convert_to_si
 from .._xarray_compat import (
     import_xarray,
     is_dataarray,
@@ -37,6 +38,7 @@ from .._xarray_compat import (
     is_xarray,
     lazy_chunks,
 )
+from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
@@ -48,6 +50,12 @@ from ._lazy_blocks import (
     map_lazy_wind_pair_interp,
 )
 from ._level_order import hybrid_stream_direction
+from ._shape_utils import (
+    dim_sizes_equal as _dim_sizes_equal,
+    is_unknown_size as _is_unknown_size,
+    shape_has_unknown as _shape_has_unknown,
+    shapes_equal as _shapes_equal,
+)
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
     _find_hybrid_dim,
@@ -329,6 +337,14 @@ def resolve_leading_slab_chunks(
     force_stream: bool = False,
 ) -> dict[str, int] | None:
     """Choose budget-bounded leading-dimension chunks without splitting excluded dims."""
+    obj_sizes = getattr(obj, "shape", None)
+    if obj_sizes is None:
+        obj_sizes = tuple(obj.sizes.values()) if hasattr(obj, "sizes") else ()
+    if _shape_has_unknown(obj_sizes) or _is_unknown_size(getattr(obj, "size", 0)):
+        raise FullposDimensionError(
+            f"cannot plan leading slabs for Dask input with unknown (nan) chunk sizes "
+            f"{tuple(obj_sizes)!r}; call .compute_chunk_sizes() on the input first"
+        )
     if explicit_chunks is not None:
         return explicit_chunks
     excluded = set(exclude_dims)
@@ -477,6 +493,14 @@ def resolve_interp_streaming_plan(
     allow_vertical_stream: bool = True,
 ) -> VerticalStreamPlan:
     """Decide whether to stream vertically and/or slab horizontally."""
+    obj_sizes = getattr(obj, "shape", None)
+    if obj_sizes is None:
+        obj_sizes = tuple(obj.sizes.values()) if hasattr(obj, "sizes") else ()
+    if _shape_has_unknown(obj_sizes) or _is_unknown_size(getattr(obj, "size", 0)):
+        raise FullposDimensionError(
+            f"{operator_name}: cannot plan streaming execution for Dask input with unknown "
+            f"(nan) chunk sizes {tuple(obj_sizes)!r}; call .compute_chunk_sizes() on the input first"
+        )
     v_chunk_explicit, lead_chunks = parse_chunks_arg(chunks, vdim)
     has_lazy_v, storage_chunk_levels = _detect_lazy_vertical_chunks((obj, *extra_arrays), vdim)
     nlev = max(1, int(obj.sizes[vdim])) if vdim in obj.dims else 1
@@ -786,6 +810,11 @@ def leading_chunk_selections(
         raw_step = chunks[dim]
         if raw_step is None or raw_step == -1:
             continue
+        if _is_unknown_size(obj.sizes[dim]):
+            raise FullposDimensionError(
+                f"cannot slice leading chunks along dimension {dim!r} with unknown (nan) Dask "
+                "chunk size; call .compute_chunk_sizes() on the input first"
+            )
         size = int(obj.sizes[dim])
         step = int(raw_step)
         if step >= size:
@@ -948,19 +977,6 @@ def validate_same_coords(a: xr.DataArray, b: xr.DataArray, *, label: str = "u an
                 continue
             if not np.array_equal(av, bv):
                 raise ValueError(f"{label} coordinate {dim!r} must match")
-
-
-def _dim_sizes_equal(a: Any, b: Any) -> bool:
-    """Compare two dimension sizes, treating ``(nan, nan)`` from unknown Dask chunks as equal."""
-    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
-        return True
-    return bool(a == b)
-
-
-def _shapes_equal(shape_a: tuple[Any, ...], shape_b: tuple[Any, ...]) -> bool:
-    return len(shape_a) == len(shape_b) and all(
-        _dim_sizes_equal(a, b) for a, b in zip(shape_a, shape_b)
-    )
 
 
 def validate_matching_field(
@@ -1288,7 +1304,7 @@ def resolve_vertical_dataset_selection(
                 raise ValueError(
                     f"dataset variable {name!r} does not contain vertical dimension {vdim!r}"
                 )
-            if da.sizes[vdim] != reference.sizes[vdim]:
+            if not _dim_sizes_equal(da.sizes[vdim], reference.sizes[vdim]):
                 raise ValueError(
                     f"dataset variable {name!r} has {vdim}={da.sizes[vdim]}, expected {reference.sizes[vdim]}"
                 )
@@ -1682,6 +1698,12 @@ def apply_column_pressure_scalar(
     """Shared driver for scalar vertical interpolation via native column-pressure or hybrid kernels."""
     eff_history_constants = history_constants if history_constants is not None else constants
     eff_temp = is_temperature_name(variable_name, obj) if is_temp is None else bool(is_temp)
+    if eff_temp:
+        obj, _ = convert_to_si(
+            obj,
+            "temperature",
+            name=variable_name or str(obj.name or "temperature"),
+        )
     mode = "ppt" if eff_temp else "ppq"
     nout = int(np.asarray(levels).size)
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in obj.dims)
@@ -1799,7 +1821,7 @@ def apply_column_pressure_wind_pair(
     lazy_kernel_name: str | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Shared driver for paired ``(u, v)`` wind interpolation via native ``PPUV`` kernels."""
-    if u.dims != v.dims or u.shape != v.shape:
+    if u.dims != v.dims or not _shapes_equal(u.shape, v.shape):
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     validate_same_coords(u, v)
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in u.dims)
@@ -1995,13 +2017,123 @@ def dispatch_vertical_target_dataset(
             continue
         outputs[name] = interpolate_scalar(values[name], name, cache)
 
-    out = xr_mod.Dataset(outputs, attrs=dict(values.attrs) if keep_attrs else {})
+    out = construct_dataset_nan_safe(
+        xr_mod,
+        outputs,
+        attrs=dict(values.attrs) if keep_attrs else {},
+    )
     if keep_attrs:
         out.attrs = append_history(
             out.attrs,
             format_history_with_constants(history_line, constants),
         )
     return out
+
+
+def construct_dataset_nan_safe(
+    xr_mod: Any,
+    data_vars: Mapping[str, xr.DataArray],
+    *,
+    attrs: Mapping[str, Any] | None = None,
+) -> xr.Dataset:
+    """Build an ``xarray.Dataset`` safely even when multiple DataArrays share ``nan`` chunk sizes."""
+    if len(data_vars) <= 1 or not any(_shape_has_unknown(da.shape) for da in data_vars.values()):
+        return xr_mod.Dataset(data_vars, attrs=dict(attrs) if attrs is not None else {})
+
+    variables: dict[Any, Any] = {}
+    coord_names: set[Any] = set()
+    dims: dict[Any, Any] = {}
+    indexes: dict[Any, Any] = {}
+    for name, da in data_vars.items():
+        variables[name] = xr_mod.Variable(da.dims, da.data, dict(da.attrs))
+        for dim, size in zip(da.dims, da.shape):
+            if dim in dims:
+                if not _dim_sizes_equal(dims[dim], size):
+                    raise ValueError(
+                        f"conflicting sizes for dimension {dim!r}: {size} vs {dims[dim]}"
+                    )
+            else:
+                dims[dim] = size
+        for cname, cda in da.coords.items():
+            if cname not in variables:
+                variables[cname] = xr_mod.Variable(cda.dims, cda.data, dict(cda.attrs))
+                coord_names.add(cname)
+        da_indexes = getattr(da, "xindexes", None)
+        if da_indexes is not None:
+            for iname, idx in da_indexes.items():
+                if iname not in indexes:
+                    indexes[iname] = idx
+    return xr_mod.Dataset._construct_direct(
+        variables,
+        coord_names=coord_names,
+        dims=dims,
+        attrs=dict(attrs) if attrs is not None else {},
+        indexes=indexes or None,
+    )
+
+
+def dispatch_request_dataset(
+    values: xr.Dataset,
+    *,
+    request: Any,
+    selected: tuple[str, ...],
+    interpolate_data_array: Callable[..., xr.DataArray],
+    interpolate_wind_pair: Callable[..., tuple[xr.DataArray, xr.DataArray]],
+    interpolate_rh: Callable[[xr.DataArray, TargetPressureCache], xr.DataArray],
+    derive_geopotential: Callable[[str, TargetPressureCache], xr.DataArray],
+    derive_rh_inputs: Callable[[], tuple[xr.DataArray, xr.DataArray]],
+    history_line: str,
+    rh_native_path: str,
+    constants: Any,
+    chunks: Any,
+    keep_attrs: bool,
+    auto_stream: bool | None,
+    explicit_variables: bool,
+    allow_surface_z_override: bool,
+    tp_cache: TargetPressureCache | None = None,
+) -> xr.Dataset:
+    """Shared Dataset dispatcher binding a validated vertical-target request."""
+    return dispatch_vertical_target_dataset(
+        values,
+        selected=selected,
+        hybrid_dim=request.hybrid_dim,
+        ak=request.ak,
+        bk=request.bk,
+        surface_pressure=request.surface_pressure,
+        interpolate_scalar=lambda da, name, cache: interpolate_data_array(
+            da,
+            request=request,
+            chunks=chunks,
+            variable_name=name,
+            keep_attrs=keep_attrs,
+            tp_cache=cache,
+            constants=constants,
+            auto_stream=auto_stream,
+        ),
+        interpolate_wind_pair=lambda u_da, v_da, cache: interpolate_wind_pair(
+            u_da,
+            v_da,
+            request=request,
+            chunks=chunks,
+            keep_attrs=keep_attrs,
+            tp_cache=cache,
+            constants=constants,
+            auto_stream=auto_stream,
+        ),
+        history_line=history_line,
+        constants=constants,
+        keep_attrs=keep_attrs,
+        allow_derived=True,
+        explicit_variables=explicit_variables,
+        allow_surface_z_override=allow_surface_z_override,
+        derive_geopotential=derive_geopotential,
+        derive_rh_inputs=derive_rh_inputs,
+        interpolate_rh=interpolate_rh,
+        rh_native_path=rh_native_path,
+        chunks=chunks,
+        auto_stream=auto_stream,
+        tp_cache=tp_cache,
+    )
 
 
 def is_streaming_dataarray(da: Any) -> bool:
@@ -2021,8 +2153,10 @@ __all__ = [
     "apply_column_pressure_scalar",
     "apply_column_pressure_wind_pair",
     "build_vertical_operator_profile",
+    "construct_dataset_nan_safe",
     "detect_vertical_dim",
     "dispatch_geopotential_interp",
+    "dispatch_request_dataset",
     "dispatch_scalar_interp",
     "dispatch_vertical_target_dataset",
     "dispatch_wind_pair_interp",

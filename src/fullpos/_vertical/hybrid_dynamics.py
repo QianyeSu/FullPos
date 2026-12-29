@@ -24,6 +24,7 @@ from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import normalize_surface_pressure_to_pa
 from ._hybrid import _resolve_hybrid_coeffs_from_context
+from ._shape_utils import shapes_equal
 from ._stream_dispatch import resolve_leading_slab_chunks
 from .constants import ThermodynamicConstantsLike, coerce_constants, format_history_with_constants
 
@@ -190,7 +191,7 @@ def _normalize_surface_item(
         )
     if is_dask_array(item) or (is_dataarray(item) and is_dask_array(item.data)):
         raw = item.data if is_dataarray(item) else item
-        if tuple(raw.shape) != spatial_shape:
+        if not shapes_equal(tuple(raw.shape), spatial_shape):
             raise ValueError(f"{name} shape {tuple(raw.shape)!r} does not match {spatial_shape!r}")
         return raw
     arr = _extract_eager_array(item)
