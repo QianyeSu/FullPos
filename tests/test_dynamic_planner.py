@@ -1388,18 +1388,23 @@ def test_cooperative_ledger_uid_scoping_and_symlink_hardening(
         assert canary_target.exists()
         assert symlink_lease.is_symlink()
 
-        # Verify O_NOFOLLOW still rejects symlink even if lstat race occurs
+        # Verify O_NOFOLLOW still rejects symlink even if stat race occurs
         if hasattr(os, "O_NOFOLLOW"):
-            real_lstat = os.lstat
+            real_stat = os.stat
+            raced_stat_hits = 0
 
-            def _raced_lstat(path, *args, **kwargs):
-                if Path(path).name == symlink_lease.name:
-                    return real_lstat(canary_target)
-                return real_lstat(path, *args, **kwargs)
+            def _raced_stat(path, *args, **kwargs):
+                nonlocal raced_stat_hits
+                if isinstance(path, (str, os.PathLike)) and Path(path).name == symlink_lease.name:
+                    raced_stat_hits += 1
+                    return real_stat(canary_target)
+                return real_stat(path, *args, **kwargs)
 
-            monkeypatch.setattr(zarr_io.os, "lstat", _raced_lstat)
+            monkeypatch.setattr(zarr_io.os, "stat", _raced_stat)
             raced_snap = read_cooperative_ledger(ledger_dir)
-            monkeypatch.setattr(zarr_io.os, "lstat", real_lstat)
+            monkeypatch.setattr(zarr_io.os, "stat", real_stat)
+            if zarr_io._supports_posix_dir_fd():
+                assert raced_stat_hits >= 1
             assert raced_snap.active_leases == 0
             assert raced_snap.reserved_bytes == 0
             assert canary_target.exists()

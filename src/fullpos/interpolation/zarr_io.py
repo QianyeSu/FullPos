@@ -677,15 +677,17 @@ def _is_sole_member_user_private_group(uid: int, gid: int) -> bool:
     )
 
 
+_POSIX_DIR_FD_SUPPORTED: bool = (
+    hasattr(os, "O_DIRECTORY")
+    and os.open in os.supports_dir_fd
+    and os.unlink in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.listdir in os.supports_fd
+)
+
+
 def _supports_posix_dir_fd() -> bool:
-    return (
-        sys.platform != "win32"
-        and hasattr(os, "O_DIRECTORY")
-        and os.open in os.supports_dir_fd
-        and os.unlink in os.supports_dir_fd
-        and (os.lstat in os.supports_dir_fd or os.stat in os.supports_dir_fd)
-        and os.listdir in os.supports_fd
-    )
+    return sys.platform != "win32" and _POSIX_DIR_FD_SUPPORTED
 
 
 def _is_safe_xdg_runtime_dir(path: Path, uid: int) -> bool:
@@ -767,7 +769,7 @@ def _open_validated_ledger_dir_fd(
     """Open and ``fstat``-validate ``ledger_dir`` with ``O_RDONLY | O_DIRECTORY | O_NOFOLLOW``.
 
     Returns an open directory file descriptor pinned to the validated inode so
-    subsequent ``os.listdir`` / ``os.lstat`` / ``os.open`` / ``os.unlink`` calls
+    subsequent ``os.listdir`` / ``os.stat`` / ``os.open`` / ``os.unlink`` calls
     cannot race with parent-directory swaps.
     """
     if _is_junction(ledger_dir):
@@ -1164,7 +1166,7 @@ def read_cooperative_ledger(
                 continue
             try:
                 if dir_fd is not None:
-                    entry_st = os.lstat(entry_name, dir_fd=dir_fd)
+                    entry_st = os.stat(entry_name, dir_fd=dir_fd, follow_symlinks=False)
                 else:
                     if _is_junction(entry):
                         continue
