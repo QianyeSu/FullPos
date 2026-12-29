@@ -587,16 +587,18 @@ def test_target_coords_returns_writable_copies_isolated_from_cache(
     tgt_ll = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
     rg_ll = Regridder(src, tgt_ll, method="bilinear")
     coords_a = rg_ll.target_coords
-    assert coords_a["latitude"].flags.writeable
-    assert coords_a["longitude"].flags.writeable
-    orig_lat0 = float(coords_a["latitude"][0])
-    coords_a["latitude"][0] = -999.0
+    assert coords_a["latitude"][1].flags.writeable
+    assert coords_a["longitude"][1].flags.writeable
+    orig_lat0 = float(coords_a["latitude"][1][0])
+    coords_a["latitude"][1][0] = -999.0
+    coords_a["latitude"][2]["units"] = "mutated"
 
     coords_b = rg_ll.target_coords
-    assert float(coords_b["latitude"][0]) == orig_lat0
+    assert float(coords_b["latitude"][1][0]) == orig_lat0
+    assert coords_b["latitude"][2]["units"] == "degrees_north"
     cached_ll = rg_ll._get_geom_cache()._target_coords
     assert cached_ll is not None
-    assert not cached_ll["latitude"].flags.writeable
+    assert not cached_ll["latitude"][1].flags.writeable
 
     # 2D ProjectedGrid target coords (single latlon_and_rotation call, writable copies)
     rot_calls = 0

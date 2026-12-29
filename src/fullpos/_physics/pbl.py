@@ -47,6 +47,9 @@ from ._dispatch import (
     run_column_streamed,
     run_pointwise_slabbed,
 )
+from ._dispatch import (
+    _pack_vertical_2d as _pack_vertical_2d,
+)
 from .moist_thermo import (
     MoistThermoConstantsLike,
     _append_domain_history,

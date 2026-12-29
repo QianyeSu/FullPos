@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
 import contextlib
 import contextvars
 import threading
+from collections.abc import Iterator
 from typing import Any
 
 import numpy as np
@@ -15,7 +15,12 @@ from ..grids import (
     ProjectedGrid,
     RegularLatLonGrid,
 )
-from ._grid_utils import _grid_horiz_shape, _target_horiz_coords
+from ._grid_utils import (
+    _CF_LAT_ATTRS,
+    _CF_LON_ATTRS,
+    _grid_horiz_shape,
+    _target_horiz_coords,
+)
 
 _ACTIVE_PREPARED_GEOM: contextvars.ContextVar[_PreparedGeometryCache | None] = (
     contextvars.ContextVar("fullpos_active_prepared_geom", default=None)
@@ -144,7 +149,9 @@ class _PreparedGeometryCache:
                 _resolve_source_pl,
             )
 
-            nloen = _resolve_source_pl(source_pl=None, source_grid=source_grid, attrs=None)
+            nloen = _resolve_source_pl(
+                source_pl=None, source_grid=source_grid, attrs=None
+            )
             source_shape, src_lats, src_lons = _resolve_source_geometry(
                 source_pl=nloen,
                 source_grid=source_grid,
@@ -353,14 +360,16 @@ class _PreparedGeometryCache:
                 coords: dict[str, Any] = {
                     "y": _freeze_ro_array(target_grid.y_values()),
                     "x": _freeze_ro_array(target_grid.x_values()),
-                    "latitude": (("y", "x"), raw_lats),
-                    "longitude": (("y", "x"), raw_lons),
+                    "latitude": (("y", "x"), raw_lats, dict(_CF_LAT_ATTRS)),
+                    "longitude": (("y", "x"), raw_lons, dict(_CF_LON_ATTRS)),
                 }
             else:
                 _, raw_coords = _target_horiz_coords(target_grid)
                 coords = {}
                 for k, v in raw_coords.items():
-                    if isinstance(v, tuple) and len(v) == 2:
+                    if isinstance(v, tuple) and len(v) == 3:
+                        coords[k] = (v[0], _freeze_ro_array(v[1]), dict(v[2]))
+                    elif isinstance(v, tuple) and len(v) == 2:
                         coords[k] = (v[0], _freeze_ro_array(v[1]))
                     else:
                         coords[k] = _freeze_ro_array(v)

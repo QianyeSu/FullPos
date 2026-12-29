@@ -9,10 +9,10 @@ regridding, sparse CSR weight export/import (``.fpw``, ESMF, SCRIP), and lazy
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
 import copy
 import math
 import os
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -40,10 +40,14 @@ from .._resource_budget import (
 from .._xarray_compat import (
     import_xarray,
     is_dataarray,
-    is_dask_array as _is_dask_array,
-    is_dask_xarray as _is_dask_xarray,
     is_dataset,
     is_xarray,
+)
+from .._xarray_compat import (
+    is_dask_array as _is_dask_array,
+)
+from .._xarray_compat import (
+    is_dask_xarray as _is_dask_xarray,
 )
 from ..grids import (
     CubedSphereGrid,
@@ -70,15 +74,17 @@ from ..metadata import (
 from ..native import load_native_fn
 from ..spectral import _slab_ranges, spectral_regrid_chunks
 from ..surface import masked_regrid_data_array, masked_regrid_values
-from ._geom_cache import _PreparedGeometryCache, _freeze_ro_array
+from ._geom_cache import _freeze_ro_array, _PreparedGeometryCache
 from ._grid_utils import (
     _align_labeled_mask,
     _copy_non_horiz_coords,
     _copy_skipped_non_horiz_vars,
     _extract_da_horiz_dims,
-    _grid_latlon_rad_1d as _target_latlon_rad_1d,
     _prepare_horiz_batch_mask,
     _target_horiz_coords,
+)
+from ._grid_utils import (
+    _grid_latlon_rad_1d as _target_latlon_rad_1d,
 )
 from ._policy import normalize_nonlinear_policy, resolve_optional_nonlinear_policy
 from ._weights import LoadedFpwWeights, read_fpw, write_fpw
@@ -176,7 +182,9 @@ def _prepare_lazy_mask_arg(
     if not leading_shape:
         if not is_da_mask and m_shape == input_shape:
             m_static = m_obj if is_identity_perm else m_obj.transpose(perm)
-            m_np = np.asarray(m_static.compute() if _is_dask_array(m_static) else m_static, dtype=bool)
+            m_np = np.asarray(
+                m_static.compute() if _is_dask_array(m_static) else m_static, dtype=bool
+            )
             return np.ascontiguousarray(m_np), None
         if m_shape == expected_shape or m_shape == (n_src,):
             m_np = np.asarray(m_obj.compute() if is_dask_m else m_obj, dtype=bool)
@@ -233,7 +241,9 @@ def _lazy_regrid_block(
         leading_shape = block.shape[: block.ndim - horiz_ndim]
         work_dtype = np.float32 if block.dtype == np.float32 else np.float64
         return np.empty(leading_shape + regridder.target_shape, dtype=work_dtype)
-    eff_regridder = regridder if block_mask is None else regridder._clone_with_src_mask(block_mask)
+    eff_regridder = (
+        regridder if block_mask is None else regridder._clone_with_src_mask(block_mask)
+    )
     return eff_regridder.regrid_values(
         block,
         axis=-1,
@@ -338,7 +348,10 @@ class Regridder:
             kwargs.setdefault("shape_preserving", True)
         if "monotonic" in kwargs:
             mono_flag = bool(kwargs.pop("monotonic"))
-            if "shape_preserving" in kwargs and bool(kwargs["shape_preserving"]) != mono_flag:
+            if (
+                "shape_preserving" in kwargs
+                and bool(kwargs["shape_preserving"]) != mono_flag
+            ):
                 raise ValueError("conflicting monotonic and shape_preserving arguments")
             kwargs["shape_preserving"] = mono_flag
         if self.method == "conservative" and kwargs.get("order") is not None:
@@ -348,7 +361,8 @@ class Regridder:
         if (
             isinstance(self.source_grid, RegularLatLonGrid)
             and self.source_grid.is_irregular_ll
-            and self.method not in {"linear", "bilinear", "nearest", "conservative", "conservative_2nd"}
+            and self.method
+            not in {"linear", "bilinear", "nearest", "conservative", "conservative_2nd"}
             and not is_unstructured_method(self.method)
         ):
             raise ValueError(
@@ -358,14 +372,31 @@ class Regridder:
             )
         self._fpw: LoadedFpwWeights | None = None
         self._weight_metadata: dict[str, Any] = {}
-        self._vec_coord_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._vec_coord_cache: (
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+        ) = None
         self._vec_rot_cache: dict[
             tuple[bool, bool],
-            tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None],
+            tuple[
+                np.ndarray | None,
+                np.ndarray | None,
+                np.ndarray | None,
+                np.ndarray | None,
+            ],
         ] = {}
-        self._regular_into_geom: tuple[
-            np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, int, str, np.ndarray | None
-        ] | None = None
+        self._regular_into_geom: (
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                str,
+                int,
+                str,
+                np.ndarray | None,
+            ]
+            | None
+        ) = None
         self._geom_cache: _PreparedGeometryCache = _PreparedGeometryCache(
             self.source_grid, self.target_grid
         )
@@ -674,7 +705,17 @@ class Regridder:
         cached = self._get_geom_cache().get_target_coords(self.target_grid)
         out: dict[str, Any] = {}
         for key, val in cached.items():
-            if isinstance(val, tuple) and len(val) == 2 and isinstance(val[1], np.ndarray):
+            if (
+                isinstance(val, tuple)
+                and len(val) == 3
+                and isinstance(val[1], np.ndarray)
+            ):
+                out[key] = (val[0], val[1].copy(), dict(val[2]))
+            elif (
+                isinstance(val, tuple)
+                and len(val) == 2
+                and isinstance(val[1], np.ndarray)
+            ):
                 out[key] = (val[0], val[1].copy())
             elif isinstance(val, np.ndarray):
                 out[key] = val.copy()
@@ -691,8 +732,12 @@ class Regridder:
             "method": self.method,
             "source_shape": self.source_shape,
             "target_shape": self.target_shape,
-            "source_size": getattr(self.source_grid, "size", int(np.prod(self.source_shape))),
-            "target_size": getattr(self.target_grid, "size", int(np.prod(self.target_shape))),
+            "source_size": getattr(
+                self.source_grid, "size", int(np.prod(self.source_shape))
+            ),
+            "target_size": getattr(
+                self.target_grid, "size", int(np.prod(self.target_shape))
+            ),
             "ntrunc": self.ntrunc,
             "chunk_size": self.chunk_size,
             "missing_policy": self.missing_policy,
@@ -737,7 +782,9 @@ class Regridder:
         """Optional target integer masks preserved from ESMF/SCRIP weight metadata."""
         return getattr(self, "_weight_metadata", {}).get("mask_b")
 
-    def to_csr_buffers(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
+    def to_csr_buffers(
+        self,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
         """Extract or return CSR buffers ``(row_ptr, col_idx, weights, (n_tgt, n_src))``.
 
         Works without ``scipy`` installed. Raises ``ValueError`` for non-linear or
@@ -767,7 +814,9 @@ class Regridder:
         row_ptr, col_idx, weights, shape = self.to_csr_buffers()
         import scipy.sparse as sp
 
-        idx_dtype = np.int32 if (shape[1] < 2**31 and col_idx.size < 2**31) else np.int64
+        idx_dtype = (
+            np.int32 if (shape[1] < 2**31 and col_idx.size < 2**31) else np.int64
+        )
         return sp.csr_matrix(
             (
                 np.asarray(weights, dtype=np.float64),
@@ -801,9 +850,15 @@ class Regridder:
             self.method == "quadratic12"
             and bool(self.method_kwargs.get("shape_preserving", False))
             and isinstance(self.source_grid, (GaussianGrid, RegularLatLonGrid))
-            and not (isinstance(self.source_grid, RegularLatLonGrid) and self.source_grid.is_irregular_ll)
+            and not (
+                isinstance(self.source_grid, RegularLatLonGrid)
+                and self.source_grid.is_irregular_ll
+            )
             and not isinstance(self.target_grid, HealpixGrid)
-            and not any(k in self.method_kwargs for k in ("src_mask", "source_mask", "target_mask"))
+            and not any(
+                k in self.method_kwargs
+                for k in ("src_mask", "source_mask", "target_mask")
+            )
         ):
             row_ptr, col_idx, weights, (n_tgt, n_src) = _extract_regular_or_halo_csr(
                 self.source_grid,
@@ -885,7 +940,9 @@ class Regridder:
         n_tgt = getattr(self.target_grid, "size", int(math.prod(self.target_shape)))
         if self._fpw is not None:
             fixed_table_bytes = int(
-                self._fpw.row_ptr.nbytes + self._fpw.col_idx.nbytes + self._fpw.weights.nbytes
+                self._fpw.row_ptr.nbytes
+                + self._fpw.col_idx.nbytes
+                + self._fpw.weights.nbytes
             )
             op_name = f"regridder_fpw_{self.method}"
         elif (
@@ -901,27 +958,35 @@ class Regridder:
                 _resolve_spectral_native_fn,
             )
 
-            resolved_ntrunc = _default_ntrunc(self.source_grid, self.target_grid, self.ntrunc)
+            resolved_ntrunc = _default_ntrunc(
+                self.source_grid, self.target_grid, self.ntrunc
+            )
             try:
                 _ectrans = _import_native_backend()
-                probe_fn = _resolve_spectral_native_fn(_ectrans, "spectral_plan_footprint_bytes")
+                probe_fn = _resolve_spectral_native_fn(
+                    _ectrans, "spectral_plan_footprint_bytes"
+                )
             except Exception:
                 probe_fn = None
             src_pl = _native_pl(self.source_grid)
             tgt_pl = _native_pl(self.target_grid)
             if probe_fn is not None:
                 try:
-                    fixed_table_bytes = int(probe_fn(src_pl, int(resolved_ntrunc))) + int(
-                        probe_fn(tgt_pl, int(resolved_ntrunc))
-                    )
+                    fixed_table_bytes = int(
+                        probe_fn(src_pl, int(resolved_ntrunc))
+                    ) + int(probe_fn(tgt_pl, int(resolved_ntrunc)))
                 except Exception:
                     fixed_table_bytes = _analytic_spectral_plan_footprint_bytes(
                         src_pl, int(resolved_ntrunc)
-                    ) + _analytic_spectral_plan_footprint_bytes(tgt_pl, int(resolved_ntrunc))
+                    ) + _analytic_spectral_plan_footprint_bytes(
+                        tgt_pl, int(resolved_ntrunc)
+                    )
             else:
                 fixed_table_bytes = _analytic_spectral_plan_footprint_bytes(
                     src_pl, int(resolved_ntrunc)
-                ) + _analytic_spectral_plan_footprint_bytes(tgt_pl, int(resolved_ntrunc))
+                ) + _analytic_spectral_plan_footprint_bytes(
+                    tgt_pl, int(resolved_ntrunc)
+                )
             op_name = "regridder_spectral"
         else:
             op_name = f"regridder_{self.method}"
@@ -973,7 +1038,12 @@ class Regridder:
             return normalize_nonlinear_policy(self.nonlinear)
         if self.method in {"conservative", "voronoi"}:
             return "missing_if_all_missing"
-        if self.method in {"knn", "nearest_lsm", "nearest_lsm_lowest_index", "restructure"}:
+        if self.method in {
+            "knn",
+            "nearest_lsm",
+            "nearest_lsm_lowest_index",
+            "restructure",
+        }:
             return "missing_if_heaviest_missing"
         return "missing_if_any_missing"
 
@@ -992,10 +1062,16 @@ class Regridder:
 
         assert self._fpw is not None
         arr = np.asarray(values)
-        expected_shape = _resolve_input_horiz_shape(arr.shape, self.source_shape, self.source_grid, axis)
+        expected_shape = _resolve_input_horiz_shape(
+            arr.shape, self.source_shape, self.source_grid, axis
+        )
         horizontal_ndim = len(expected_shape)
-        arr_m, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
-        work_dtype = np.dtype(np.float32) if arr_m.dtype == np.float32 else np.dtype(np.float64)
+        arr_m, leading_shape, moved_back = _move_horizontal_to_end(
+            arr, expected_shape, axis
+        )
+        work_dtype = (
+            np.dtype(np.float32) if arr_m.dtype == np.float32 else np.dtype(np.float64)
+        )
         n_src = self._fpw.n_src
         target_shape = self.target_shape
         n_tgt = int(math.prod(target_shape))
@@ -1004,9 +1080,13 @@ class Regridder:
             result = np.empty(leading_shape + target_shape, dtype=work_dtype)
             if moved_back is None:
                 return result
-            return _move_regrid_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
+            return _move_regrid_horizontal_from_end(
+                result, target_shape, moved_back, horizontal_ndim
+            )
 
-        raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
+        raw_mask = self.method_kwargs.get(
+            "src_mask", self.method_kwargs.get("source_mask")
+        )
         mask_arg = _prepare_horiz_batch_mask(
             raw_mask,
             src_shape=expected_shape,
@@ -1018,7 +1098,9 @@ class Regridder:
         missing_mode = self._effective_csr_missing_mode()
         is_stencil = bool(self._fpw.is_stencil_monotonic)
         fixed_bytes = int(
-            self._fpw.row_ptr.nbytes + self._fpw.col_idx.nbytes + self._fpw.weights.nbytes
+            self._fpw.row_ptr.nbytes
+            + self._fpw.col_idx.nbytes
+            + self._fpw.weights.nbytes
         )
 
         if not leading_shape:
@@ -1057,7 +1139,9 @@ class Regridder:
             result = out.reshape(target_shape)
             if moved_back is None:
                 return result
-            return _move_regrid_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
+            return _move_regrid_horizontal_from_end(
+                result, target_shape, moved_back, horizontal_ndim
+            )
 
         n_fields = math.prod(leading_shape)
         inputs_contig = bool(arr_m.flags.c_contiguous and arr_m.dtype == work_dtype)
@@ -1073,7 +1157,11 @@ class Regridder:
             rust_self_chunked=True,
         )
         if eff_k >= n_fields:
-            arr_c = arr_m if inputs_contig else np.ascontiguousarray(arr_m, dtype=work_dtype)
+            arr_c = (
+                arr_m
+                if inputs_contig
+                else np.ascontiguousarray(arr_m, dtype=work_dtype)
+            )
             flat_2d = arr_c.reshape((n_fields, n_src))
             if is_stencil:
                 stencil_fn = _load_rs_fn("stencil_apply_quadratic12_monotonic_batch")
@@ -1110,7 +1198,9 @@ class Regridder:
                     sub_flat = _extract_contiguous_slab_flat(
                         arr_m, leading_shape, n_src, work_dtype, start, stop
                     )
-                    sub_mask = _slice_per_field_arg(mask_arg, n_fields=n_fields, start=start, stop=stop)
+                    sub_mask = _slice_per_field_arg(
+                        mask_arg, n_fields=n_fields, start=start, stop=stop
+                    )
                     out_buf[start:stop] = np.asarray(
                         stencil_fn(
                             sub_flat,
@@ -1126,13 +1216,17 @@ class Regridder:
                     csr_into_fn = _load_rs_fn("csr_apply_batch_into")
                 except (ImportError, AttributeError):
                     csr_into_fn = None
-                csr_fn = None if csr_into_fn is not None else _load_rs_fn("csr_apply_batch")
+                csr_fn = (
+                    None if csr_into_fn is not None else _load_rs_fn("csr_apply_batch")
+                )
                 for start in range(0, n_fields, eff_k):
                     stop = min(n_fields, start + eff_k)
                     sub_flat = _extract_contiguous_slab_flat(
                         arr_m, leading_shape, n_src, work_dtype, start, stop
                     )
-                    sub_mask = _slice_per_field_arg(mask_arg, n_fields=n_fields, start=start, stop=stop)
+                    sub_mask = _slice_per_field_arg(
+                        mask_arg, n_fields=n_fields, start=start, stop=stop
+                    )
                     if csr_into_fn is not None:
                         csr_into_fn(
                             sub_flat,
@@ -1161,7 +1255,9 @@ class Regridder:
 
         if moved_back is None:
             return result
-        return _move_regrid_horizontal_from_end(result, target_shape, moved_back, horizontal_ndim)
+        return _move_regrid_horizontal_from_end(
+            result, target_shape, moved_back, horizontal_ndim
+        )
 
     def _validate_src_mask_supported(self) -> None:
         if (
@@ -1195,7 +1291,19 @@ class Regridder:
 
     def _get_regular_into_geom(
         self,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, str, int, str, np.ndarray | None] | None:
+    ) -> (
+        tuple[
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            np.ndarray,
+            str,
+            int,
+            str,
+            np.ndarray | None,
+        ]
+        | None
+    ):
         """Lazily prepare native coordinates for zero-alloc ``horizontal_regular_kernel_batch_field_major_into``."""
         cached = getattr(self, "_regular_into_geom", None)
         if cached is not None:
@@ -1238,7 +1346,9 @@ class Regridder:
                 None
                 if tgt_disk_mask is None
                 else _freeze_ro_array(
-                    np.ascontiguousarray(~tgt_disk_mask.reshape(self.target_shape), dtype=bool)
+                    np.ascontiguousarray(
+                        ~tgt_disk_mask.reshape(self.target_shape), dtype=bool
+                    )
                 )
             )
             mono = int(bool(self.method_kwargs.get("shape_preserving", False)))
@@ -1263,7 +1373,11 @@ class Regridder:
             and isinstance(self.target_grid, GaussianGrid)
         ):
             return np.dtype(np.float32)
-        return np.dtype(np.float32) if np.dtype(input_dtype) == np.float32 else np.dtype(np.float64)
+        return (
+            np.dtype(np.float32)
+            if np.dtype(input_dtype) == np.float32
+            else np.dtype(np.float64)
+        )
 
     def _regrid_into(
         self,
@@ -1280,7 +1394,9 @@ class Regridder:
             expected_shape = _resolve_input_horiz_shape(
                 arr.shape, self.source_shape, self.source_grid, axis
             )
-            arr_moved, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
+            arr_moved, leading_shape, moved_back = _move_horizontal_to_end(
+                arr, expected_shape, axis
+            )
             work_dtype = np.float32 if arr_moved.dtype == np.float32 else np.float64
             out_dtype = self._regrid_output_dtype(arr_moved.dtype)
             if not arr_moved.flags.c_contiguous or arr_moved.dtype != work_dtype:
@@ -1288,15 +1404,25 @@ class Regridder:
             target_shape = self.target_shape
             expected_out_shape = leading_shape + target_shape
             if out.shape != expected_out_shape:
-                raise ValueError(f"out must have shape {expected_out_shape}, got {out.shape}")
-            if out.dtype != out_dtype or not out.flags.c_contiguous or not out.flags.writeable:
-                raise ValueError("out must be a C-contiguous writable array matching output dtype")
+                raise ValueError(
+                    f"out must have shape {expected_out_shape}, got {out.shape}"
+                )
+            if (
+                out.dtype != out_dtype
+                or not out.flags.c_contiguous
+                or not out.flags.writeable
+            ):
+                raise ValueError(
+                    "out must be a C-contiguous writable array matching output dtype"
+                )
             if leading_shape and 0 in leading_shape:
                 return out
 
             if self._fpw is not None and not self._fpw.is_stencil_monotonic:
                 n_src = self._fpw.n_src
-                raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
+                raw_mask = self.method_kwargs.get(
+                    "src_mask", self.method_kwargs.get("source_mask")
+                )
                 mask_arg = _prepare_horiz_batch_mask(
                     raw_mask,
                     src_shape=expected_shape,
@@ -1304,7 +1430,11 @@ class Regridder:
                     n_src=n_src,
                     axis=axis,
                 )
-                flat = arr_moved.reshape((n_src,)) if not leading_shape else arr_moved.reshape((-1, n_src))
+                flat = (
+                    arr_moved.reshape((n_src,))
+                    if not leading_shape
+                    else arr_moved.reshape((-1, n_src))
+                )
                 try:
                     csr_into_fn = _load_rs_fn("csr_apply_batch_into")
                 except (ImportError, AttributeError):
@@ -1325,7 +1455,9 @@ class Regridder:
             reg_geom = self._get_regular_into_geom()
             if reg_geom is not None:
                 try:
-                    reg_into_fn = _load_rs_fn("horizontal_regular_kernel_batch_field_major_into")
+                    reg_into_fn = _load_rs_fn(
+                        "horizontal_regular_kernel_batch_field_major_into"
+                    )
                 except (ImportError, AttributeError):
                     reg_into_fn = None
                 if reg_into_fn is not None:
@@ -1417,7 +1549,9 @@ class Regridder:
         drop_axis = list(range(horiz_start, moved.ndim))
         new_axis = list(range(horiz_start, horiz_start + target_ndim))
 
-        raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
+        raw_mask = self.method_kwargs.get(
+            "src_mask", self.method_kwargs.get("source_mask")
+        )
         static_mask, mask_da = _prepare_lazy_mask_arg(
             raw_mask,
             input_shape=tuple(int(s) for s in values.shape),
@@ -1428,7 +1562,9 @@ class Regridder:
             is_identity_perm=(moved_back is None),
             grid=self.source_grid,
         )
-        eff_regridder = self if static_mask is None else self._clone_with_src_mask(static_mask)
+        eff_regridder = (
+            self if static_mask is None else self._clone_with_src_mask(static_mask)
+        )
         map_inputs = (moved, mask_da) if mask_da is not None else (moved,)
         out = da.map_blocks(
             _lazy_regrid_block,
@@ -1476,24 +1612,37 @@ class Regridder:
 
             arr_probe = np.asarray(values)
             if arr_probe.ndim > len(self.source_shape):
-                axes_probe = _resolve_horizontal_axes(arr_probe, self.source_shape, axis)
+                axes_probe = _resolve_horizontal_axes(
+                    arr_probe, self.source_shape, axis
+                )
                 leading_probe = tuple(
-                    arr_probe.shape[i] for i in range(arr_probe.ndim) if i not in axes_probe
+                    arr_probe.shape[i]
+                    for i in range(arr_probe.ndim)
+                    if i not in axes_probe
                 )
                 if 0 in leading_probe:
-                    work_dtype = np.float32 if arr_probe.dtype == np.float32 else np.float64
+                    work_dtype = (
+                        np.float32 if arr_probe.dtype == np.float32 else np.float64
+                    )
                     _, _, moved_back_probe = _move_horizontal_to_end(
                         arr_probe, self.source_shape, axis
                     )
-                    empty_res = np.empty(leading_probe + self.target_shape, dtype=work_dtype)
+                    empty_res = np.empty(
+                        leading_probe + self.target_shape, dtype=work_dtype
+                    )
                     if moved_back_probe is None:
                         return empty_res
                     return _move_regrid_horizontal_from_end(
-                        empty_res, self.target_shape, moved_back_probe, len(self.source_shape)
+                        empty_res,
+                        self.target_shape,
+                        moved_back_probe,
+                        len(self.source_shape),
                     )
 
             if self._fpw is not None:
-                return self._regrid_csr(values, axis=axis, chunk_size=resolved_chunk_size)
+                return self._regrid_csr(
+                    values, axis=axis, chunk_size=resolved_chunk_size
+                )
 
             if (
                 self.method == "masked"
@@ -1503,7 +1652,9 @@ class Regridder:
                 expected_m = _resolve_input_horiz_shape(
                     arr_probe.shape, self.source_shape, self.source_grid, axis
                 )
-                arr_m, _, moved_back_m = _move_horizontal_to_end(arr_probe, expected_m, axis)
+                arr_m, _, moved_back_m = _move_horizontal_to_end(
+                    arr_probe, expected_m, axis
+                )
                 res_m = masked_regrid_values(
                     arr_m,
                     source_grid=self.source_grid,
@@ -1527,7 +1678,9 @@ class Regridder:
                 arr = arr_probe
                 expected_shape = _horizontal_shape(self.source_grid)
                 horizontal_ndim = len(expected_shape)
-                arr, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
+                arr, leading_shape, moved_back = _move_horizontal_to_end(
+                    arr, expected_shape, axis
+                )
                 if not arr.flags.c_contiguous:
                     work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
                     arr = np.ascontiguousarray(arr, dtype=work_dtype)
@@ -1554,7 +1707,9 @@ class Regridder:
             expected_api = _resolve_input_horiz_shape(
                 arr_probe.shape, self.source_shape, self.source_grid, axis
             )
-            arr_api, _, moved_back_api = _move_horizontal_to_end(arr_probe, expected_api, axis)
+            arr_api, _, moved_back_api = _move_horizontal_to_end(
+                arr_probe, expected_api, axis
+            )
             eff_kw = dict(self.method_kwargs)
             if moved_back_api is not None:
                 for mk in ("src_mask", "source_mask"):
@@ -1651,17 +1806,23 @@ class Regridder:
                 )
 
             target_order = (*leading_dims, *hdims)
-            transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
+            transposed = (
+                obj if obj.dims == target_order else obj.transpose(*target_order)
+            )
             data_in = transposed.data if is_dask else np.asarray(transposed.values)
             eff_rg = self
-            raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
+            raw_mask = self.method_kwargs.get(
+                "src_mask", self.method_kwargs.get("source_mask")
+            )
             if raw_mask is not None:
                 norm_mask, _ = self._normalize_da_mask_for_chunking(
                     raw_mask, obj, hdims, leading_dims
                 )
                 if norm_mask is not raw_mask:
                     eff_rg = self._clone_with_src_mask(norm_mask)
-            if is_dask or not (leading_dims and 0 in transposed.shape[: len(leading_dims)]):
+            if is_dask or not (
+                leading_dims and 0 in transposed.shape[: len(leading_dims)]
+            ):
                 data_out = eff_rg.regrid_values(
                     data_in,
                     axis=-1,
@@ -1676,7 +1837,11 @@ class Regridder:
                 )
 
             return self._wrap_scalar_da(
-                obj, data_out, leading_dims, keep_attrs=keep_attrs, chunk_size=resolved_chunk_size
+                obj,
+                data_out,
+                leading_dims,
+                keep_attrs=keep_attrs,
+                chunk_size=resolved_chunk_size,
             )
 
     def _wrap_scalar_da(
@@ -1692,8 +1857,12 @@ class Regridder:
         out_dims = tuple(leading_dims) + self.target_dims
         coords = _leading_coords(obj, leading_dims)
         coords.update(self.target_coords)
-        attrs = self._build_scalar_da_attrs(obj.attrs, keep_attrs=keep_attrs, chunk_size=chunk_size)
-        return xr.DataArray(data_out, dims=out_dims, coords=coords, name=obj.name, attrs=attrs)
+        attrs = self._build_scalar_da_attrs(
+            obj.attrs, keep_attrs=keep_attrs, chunk_size=chunk_size
+        )
+        return xr.DataArray(
+            data_out, dims=out_dims, coords=coords, name=obj.name, attrs=attrs
+        )
 
     def _base_da_attrs(self, src_attrs, *, keep_attrs: bool) -> dict[str, Any]:
         if not keep_attrs:
@@ -1775,7 +1944,14 @@ class Regridder:
             ds_attrs = {}
         out = xr.Dataset(attrs=ds_attrs)
         src_hnames = set(self.source_dims) | {
-            "values", "latitude", "longitude", "lat", "lon", "y", "x", *extra_hnames
+            "values",
+            "latitude",
+            "longitude",
+            "lat",
+            "lon",
+            "y",
+            "x",
+            *extra_hnames,
         }
         _copy_non_horiz_coords(obj, out, horiz_dims=src_hnames, drop_grid_mapping=True)
         return out
@@ -1797,7 +1973,11 @@ class Regridder:
         coordinate variables referencing the old grid are stripped cleanly.
         """
         with scoped_threads(num_threads):
-            selected = list(obj.data_vars) if variables is None else [str(v) for v in variables]
+            selected = (
+                list(obj.data_vars)
+                if variables is None
+                else [str(v) for v in variables]
+            )
             missing = [name for name in selected if name not in obj.data_vars]
             if missing:
                 raise KeyError(f"variables not found in dataset: {missing}")
@@ -1900,7 +2080,9 @@ class Regridder:
                         chunk_size=chunk_size,
                         num_threads=num_threads,
                     )
-            return self.regrid_values(obj, axis=axis, chunk_size=chunk_size, num_threads=num_threads)
+            return self.regrid_values(
+                obj, axis=axis, chunk_size=chunk_size, num_threads=num_threads
+            )
 
     @overload
     def __call__(
@@ -1990,26 +2172,44 @@ class Regridder:
             return False
         if self.method in {"masked", "cubic_qm", "weno", "conservative_2nd"}:
             return False
-        if self.method == "quadratic12" and bool(self.method_kwargs.get("shape_preserving", False)):
+        if self.method == "quadratic12" and bool(
+            self.method_kwargs.get("shape_preserving", False)
+        ):
             return False
-        if self.method == "conservative" and int(self.method_kwargs.get("order", 1)) == 2:
+        if (
+            self.method == "conservative"
+            and int(self.method_kwargs.get("order", 1)) == 2
+        ):
             return False
         if self.method == "conservative" and (
             self.method_kwargs.get("stat") is not None
             or self.method_kwargs.get("quantile") is not None
         ):
             stat = self.method_kwargs.get("stat")
-            norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
-            if norm_stat not in {"weighted_mean", "weighted", "area_mean", "gridbox_average"}:
+            norm_stat = (
+                None if stat is None else str(stat).strip().lower().replace("-", "_")
+            )
+            if norm_stat not in {
+                "weighted_mean",
+                "weighted",
+                "area_mean",
+                "gridbox_average",
+            }:
                 return False
-        if self.method == "conservative" and self.method_kwargs.get("property_preservation") not in (None, "none", "off"):
+        if self.method == "conservative" and self.method_kwargs.get(
+            "property_preservation"
+        ) not in (None, "none", "off"):
             return False
         if self.method == "voronoi":
             stat = self.method_kwargs.get("stat")
-            norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
+            norm_stat = (
+                None if stat is None else str(stat).strip().lower().replace("-", "_")
+            )
             if norm_stat not in _LINEAR_VORONOI_STATS:
                 return False
-        if any(k in self.method_kwargs for k in ("src_mask", "source_mask", "target_mask")):
+        if any(
+            k in self.method_kwargs for k in ("src_mask", "source_mask", "target_mask")
+        ):
             return False
         return True
 
@@ -2035,8 +2235,12 @@ class Regridder:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         cached = getattr(self, "_vec_coord_cache", None)
         if cached is None:
-            src_lats_rad, src_lons_rad, _ = _safe_latlon_rad_with_disk_mask(self.source_grid)
-            tgt_lats_rad, tgt_lons_rad, _ = _safe_latlon_rad_with_disk_mask(self.target_grid)
+            src_lats_rad, src_lons_rad, _ = _safe_latlon_rad_with_disk_mask(
+                self.source_grid
+            )
+            tgt_lats_rad, tgt_lons_rad, _ = _safe_latlon_rad_with_disk_mask(
+                self.target_grid
+            )
             cached = (src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad)
             self._vec_coord_cache = cached
         return cached
@@ -2045,7 +2249,9 @@ class Regridder:
         self,
         rotate_from_grid: bool,
         rotate_to_grid: bool,
-    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    ) -> tuple[
+        np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None
+    ]:
         key = (bool(rotate_from_grid), bool(rotate_to_grid))
         if not key[0] and not key[1]:
             return None, None, None, None
@@ -2060,20 +2266,28 @@ class Regridder:
                 from .vector import _grid_rotation_cos_sin_1d
 
                 src_ca, src_sa = (
-                    _grid_rotation_cos_sin_1d(self.source_grid) if key[0] else (None, None)
+                    _grid_rotation_cos_sin_1d(self.source_grid)
+                    if key[0]
+                    else (None, None)
                 )
                 if key[1] and isinstance(self.target_grid, ProjectedGrid):
                     resolved = geom_cache.get_resolved_target(self.target_grid)
                     assert resolved is not None
                     tgt_ca = _freeze_ro_array(
-                        np.ascontiguousarray(resolved["rot_cos"].ravel(), dtype=np.float64)
+                        np.ascontiguousarray(
+                            resolved["rot_cos"].ravel(), dtype=np.float64
+                        )
                     )
                     tgt_sa = _freeze_ro_array(
-                        np.ascontiguousarray(resolved["rot_sin"].ravel(), dtype=np.float64)
+                        np.ascontiguousarray(
+                            resolved["rot_sin"].ravel(), dtype=np.float64
+                        )
                     )
                 else:
                     tgt_ca, tgt_sa = (
-                        _grid_rotation_cos_sin_1d(self.target_grid) if key[1] else (None, None)
+                        _grid_rotation_cos_sin_1d(self.target_grid)
+                        if key[1]
+                        else (None, None)
                     )
                 cached = (
                     _freeze_ro_array(src_ca),
@@ -2104,17 +2318,25 @@ class Regridder:
 
         u_arr = np.asarray(u)
         v_arr = np.asarray(v)
-        expected_shape = _resolve_input_horiz_shape(u_arr.shape, self.source_shape, self.source_grid, axis)
+        expected_shape = _resolve_input_horiz_shape(
+            u_arr.shape, self.source_shape, self.source_grid, axis
+        )
         horizontal_ndim = len(expected_shape)
-        u_m, leading_shape, moved_back = _move_horizontal_to_end(u_arr, expected_shape, axis)
-        v_m, leading_shape_v, moved_back_v = _move_horizontal_to_end(v_arr, expected_shape, axis)
+        u_m, leading_shape, moved_back = _move_horizontal_to_end(
+            u_arr, expected_shape, axis
+        )
+        v_m, leading_shape_v, moved_back_v = _move_horizontal_to_end(
+            v_arr, expected_shape, axis
+        )
         if leading_shape != leading_shape_v or moved_back != moved_back_v:
             raise ValueError(
                 f"u shape {u_arr.shape} does not match v shape {v_arr.shape} along axis={axis!r}"
             )
 
         work_dtype = (
-            np.float32 if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32) else np.float64
+            np.float32
+            if (u_arr.dtype == np.float32 and v_arr.dtype == np.float32)
+            else np.float64
         )
         target_shape = self.target_shape
         if leading_shape and 0 in leading_shape:
@@ -2123,8 +2345,12 @@ class Regridder:
             if moved_back is None:
                 return u_res, v_res
             return (
-                _move_regrid_horizontal_from_end(u_res, target_shape, moved_back, horizontal_ndim),
-                _move_regrid_horizontal_from_end(v_res, target_shape, moved_back, horizontal_ndim),
+                _move_regrid_horizontal_from_end(
+                    u_res, target_shape, moved_back, horizontal_ndim
+                ),
+                _move_regrid_horizontal_from_end(
+                    v_res, target_shape, moved_back, horizontal_ndim
+                ),
             )
 
         n_src = int(np.prod(expected_shape))
@@ -2137,8 +2363,12 @@ class Regridder:
             and v_m.dtype == work_dtype
         )
 
-        raw_mask = src_mask if src_mask is not None else self.method_kwargs.get(
-            "src_mask", self.method_kwargs.get("source_mask")
+        raw_mask = (
+            src_mask
+            if src_mask is not None
+            else self.method_kwargs.get(
+                "src_mask", self.method_kwargs.get("source_mask")
+            )
         )
         mask_arg = self._prepare_vector_mask_arg(
             raw_mask,
@@ -2148,14 +2378,20 @@ class Regridder:
             axis=axis,
         )
 
-        src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad = self._get_vector_latlon_rad()
+        src_lats_rad, src_lons_rad, tgt_lats_rad, tgt_lons_rad = (
+            self._get_vector_latlon_rad()
+        )
         src_ca, src_sa, tgt_ca, tgt_sa = self._get_vector_rot_cos_sin(
             rotate_from_grid, rotate_to_grid
         )
 
         is_csr_vec = self._is_csr_vector_supported()
         fixed_bytes = (
-            int(self._fpw.row_ptr.nbytes + self._fpw.col_idx.nbytes + self._fpw.weights.nbytes)
+            int(
+                self._fpw.row_ptr.nbytes
+                + self._fpw.col_idx.nbytes
+                + self._fpw.weights.nbytes
+            )
             if self._fpw is not None
             else None
         )
@@ -2209,7 +2445,9 @@ class Regridder:
                 return np.asarray(u_o), np.asarray(v_o)
 
             u_in_s, v_in_s = (
-                _rotate_flat_pair(u_flat_slab, v_flat_slab, src_ca, src_sa, inverse=True)
+                _rotate_flat_pair(
+                    u_flat_slab, v_flat_slab, src_ca, src_sa, inverse=True
+                )
                 if (src_ca is not None and src_sa is not None)
                 else (u_flat_slab, v_flat_slab)
             )
@@ -2248,14 +2486,20 @@ class Regridder:
             vy_out: np.ndarray
             vz_out: np.ndarray
             if u_flat_slab.ndim == 1:
-                vx_out, vy_out, vz_out = out_stacked[0, 0], out_stacked[1, 0], out_stacked[2, 0]
+                vx_out, vy_out, vz_out = (
+                    out_stacked[0, 0],
+                    out_stacked[1, 0],
+                    out_stacked[2, 0],
+                )
             else:
                 vx_out, vy_out, vz_out = out_stacked[0], out_stacked[1], out_stacked[2]
             u_o, v_o = cart_to_uv(vx_out, vy_out, vz_out, tgt_lats_rad, tgt_lons_rad)
             u_oa = np.asarray(u_o)
             v_oa = np.asarray(v_o)
             if tgt_ca is not None and tgt_sa is not None:
-                u_oa, v_oa = _rotate_flat_pair(u_oa, v_oa, tgt_ca, tgt_sa, inverse=False)
+                u_oa, v_oa = _rotate_flat_pair(
+                    u_oa, v_oa, tgt_ca, tgt_sa, inverse=False
+                )
             return u_oa, v_oa
 
         if not leading_shape or eff_k >= nfields:
@@ -2263,8 +2507,12 @@ class Regridder:
                 u_m = np.ascontiguousarray(u_m, dtype=work_dtype)
             if not v_m.flags.c_contiguous or v_m.dtype != work_dtype:
                 v_m = np.ascontiguousarray(v_m, dtype=work_dtype)
-            u_flat = u_m.reshape((n_src,)) if not leading_shape else u_m.reshape((-1, n_src))
-            v_flat = v_m.reshape((n_src,)) if not leading_shape else v_m.reshape((-1, n_src))
+            u_flat = (
+                u_m.reshape((n_src,)) if not leading_shape else u_m.reshape((-1, n_src))
+            )
+            v_flat = (
+                v_m.reshape((n_src,)) if not leading_shape else v_m.reshape((-1, n_src))
+            )
             u_out_arr, v_out_arr = _run_vector_slab(u_flat, v_flat, mask_arg, nfields)
         else:
             u_out_arr = np.empty((nfields, n_tgt), dtype=work_dtype)
@@ -2272,14 +2520,22 @@ class Regridder:
             wd = np.dtype(work_dtype)
             for start in range(0, nfields, eff_k):
                 stop = min(nfields, start + eff_k)
-                u_sub = _extract_contiguous_slab_flat(u_m, leading_shape, n_src, wd, start, stop)
-                v_sub = _extract_contiguous_slab_flat(v_m, leading_shape, n_src, wd, start, stop)
-                mask_sub = _slice_per_field_arg(mask_arg, n_fields=nfields, start=start, stop=stop)
+                u_sub = _extract_contiguous_slab_flat(
+                    u_m, leading_shape, n_src, wd, start, stop
+                )
+                v_sub = _extract_contiguous_slab_flat(
+                    v_m, leading_shape, n_src, wd, start, stop
+                )
+                mask_sub = _slice_per_field_arg(
+                    mask_arg, n_fields=nfields, start=start, stop=stop
+                )
                 u_out_arr[start:stop], v_out_arr[start:stop] = _run_vector_slab(
                     u_sub, v_sub, mask_sub, stop - start
                 )
 
-        if isinstance(self.target_grid, ProjectedGrid) and self.target_grid.projection in {
+        if isinstance(
+            self.target_grid, ProjectedGrid
+        ) and self.target_grid.projection in {
             "space_view",
             "albers",
             "laea",
@@ -2296,8 +2552,12 @@ class Regridder:
         if moved_back is None:
             return u_res, v_res
         return (
-            _move_regrid_horizontal_from_end(u_res, target_shape, moved_back, horizontal_ndim),
-            _move_regrid_horizontal_from_end(v_res, target_shape, moved_back, horizontal_ndim),
+            _move_regrid_horizontal_from_end(
+                u_res, target_shape, moved_back, horizontal_ndim
+            ),
+            _move_regrid_horizontal_from_end(
+                v_res, target_shape, moved_back, horizontal_ndim
+            ),
         )
 
     def _regrid_lazy_vector(
@@ -2335,24 +2595,39 @@ class Regridder:
             moved_back = None
 
         horiz_start = u_moved.ndim - horizontal_ndim
-        rechunk_u = {ax: -1 for ax in range(horiz_start, u_moved.ndim) if len(u_moved.chunks[ax]) > 1}
+        rechunk_u = {
+            ax: -1
+            for ax in range(horiz_start, u_moved.ndim)
+            if len(u_moved.chunks[ax]) > 1
+        }
         if rechunk_u:
             u_moved = u_moved.rechunk(rechunk_u)
-        rechunk_v = {ax: -1 for ax in range(horiz_start, v_moved.ndim) if len(v_moved.chunks[ax]) > 1}
+        rechunk_v = {
+            ax: -1
+            for ax in range(horiz_start, v_moved.ndim)
+            if len(v_moved.chunks[ax]) > 1
+        }
         if rechunk_v:
             v_moved = v_moved.rechunk(rechunk_v)
         if u_moved.chunks[:horiz_start] != v_moved.chunks[:horiz_start]:
-            v_moved = v_moved.rechunk(u_moved.chunks[:horiz_start] + (-1,) * horizontal_ndim)
+            v_moved = v_moved.rechunk(
+                u_moved.chunks[:horiz_start] + (-1,) * horizontal_ndim
+            )
 
         work_dtype = (
             np.float32
-            if (np.dtype(u_moved.dtype) == np.float32 and np.dtype(v_moved.dtype) == np.float32)
+            if (
+                np.dtype(u_moved.dtype) == np.float32
+                and np.dtype(v_moved.dtype) == np.float32
+            )
             else np.float64
         )
         target_shape = self.target_shape
         target_ndim = len(target_shape)
         leading_chunks = u_moved.chunks[:horiz_start]
-        out_chunks = ((2,),) + leading_chunks + tuple((int(dim),) for dim in target_shape)
+        out_chunks = (
+            ((2,),) + leading_chunks + tuple((int(dim),) for dim in target_shape)
+        )
 
         uv = da.stack([u_moved, v_moved], axis=0).rechunk({0: -1})
         horiz_start_uv = uv.ndim - horizontal_ndim
@@ -2362,7 +2637,9 @@ class Regridder:
         eff_mask = (
             src_mask
             if src_mask is not None
-            else self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
+            else self.method_kwargs.get(
+                "src_mask", self.method_kwargs.get("source_mask")
+            )
         )
         static_mask, mask_da = _prepare_lazy_mask_arg(
             eff_mask,
@@ -2468,7 +2745,9 @@ class Regridder:
                 keep_lazy=True,
             )
         elif src_mask is not None:
-            mask_np: Any = src_mask if _is_dask_array(src_mask) else np.asarray(src_mask)
+            mask_np: Any = (
+                src_mask if _is_dask_array(src_mask) else np.asarray(src_mask)
+            )
             m_shape = tuple(int(s) for s in mask_np.shape)
             if m_shape == hshape or m_shape == (n_src,):
                 mask_arr = mask_np
@@ -2584,10 +2863,16 @@ class Regridder:
                 if skip_non_horizontal:
                     referenced = _referenced_grid_mapping_names(u)
                     for name, da in u.data_vars.items():
-                        if name not in (un, vn) and not _has_horizontal_dims_for_grid(da, self.source_grid):
-                            if is_grid_mapping_coord(name, da, referenced_names=referenced):
+                        if name not in (un, vn) and not _has_horizontal_dims_for_grid(
+                            da, self.source_grid
+                        ):
+                            if is_grid_mapping_coord(
+                                name, da, referenced_names=referenced
+                            ):
                                 continue
-                            nh = _strip_grid_mapping_coords(da, referenced_names=referenced)
+                            nh = _strip_grid_mapping_coords(
+                                da, referenced_names=referenced
+                            )
                             if not keep_attrs:
                                 nh = nh.copy(deep=False)
                                 nh.attrs = {}
@@ -2597,7 +2882,9 @@ class Regridder:
             if is_dataarray(u) or is_dataarray(v):
                 if not (is_dataarray(u) and is_dataarray(v)):
                     raise TypeError("u and v must both be xarray.DataArray")
-                u_t, v_t, _, leading_dims, mask_in, _ = self._prepare_vector_da_pair(u, v, src_mask)
+                u_t, v_t, _, leading_dims, mask_in, _ = self._prepare_vector_da_pair(
+                    u, v, src_mask
+                )
 
                 is_dask = _is_dask_xarray(u_t) or _is_dask_xarray(v_t)
                 if not is_dask and chunks is not None:
@@ -2671,7 +2958,9 @@ class Regridder:
             if obj.chunks is not None and len(obj.chunksizes[h]) > 1:
                 rechunk_map[h] = -1
         if leading_dims and (
-            chunks is not None or batch_size is not None or _has_explicit_horiz_budget_override()
+            chunks is not None
+            or batch_size is not None
+            or _has_explicit_horiz_budget_override()
         ):
             leading_shape = tuple(int(obj.sizes[d]) for d in leading_dims)
             itemsize = 4 if np.dtype(obj.dtype) == np.float32 else 8
@@ -2681,7 +2970,9 @@ class Regridder:
                 itemsize=itemsize,
             )
             default_batch = (
-                concrete_cs if isinstance(concrete_cs, int) and concrete_cs > 0 else DEFAULT_CHUNK_SIZE
+                concrete_cs
+                if isinstance(concrete_cs, int) and concrete_cs > 0
+                else DEFAULT_CHUNK_SIZE
             )
             eff_sizes = _resolve_outer_chunk_sizes(
                 tuple(leading_dims),
@@ -2740,12 +3031,18 @@ class Regridder:
         if da.dims != target_order and m_shape == da.shape:
             perm = tuple(da.get_axis_num(d) for d in target_order)
             m = m.transpose(perm)
-            return (np.asarray(m.compute()) if (not leading_shape and _is_dask_array(m)) else m), bool(leading_shape)
+            return (
+                np.asarray(m.compute())
+                if (not leading_shape and _is_dask_array(m))
+                else m
+            ), bool(leading_shape)
         if m_shape == hshape or m_shape == (n_src,):
             return (np.asarray(m.compute()) if _is_dask_array(m) else m), False
         if leading_shape and m_shape == full_expected:
             return m, True
-        if leading_shape and (m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src)):
+        if leading_shape and (
+            m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src)
+        ):
             return m.reshape((*leading_shape, n_src)), True
         if leading_shape and m_shape == (nfields, *hshape):
             return m.reshape(full_expected), True
@@ -2769,11 +3066,15 @@ class Regridder:
         eff_mask = (
             src_mask
             if src_mask is not None
-            else self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
+            else self.method_kwargs.get(
+                "src_mask", self.method_kwargs.get("source_mask")
+            )
         )
         if not leading_dims or any(int(obj.sizes[d]) == 0 for d in leading_dims):
             eff_rg = self if src_mask is None else self._clone_with_src_mask(src_mask)
-            return eff_rg.regrid_data_array(obj, keep_attrs=keep_attrs, chunk_size=chunk_size)
+            return eff_rg.regrid_data_array(
+                obj, keep_attrs=keep_attrs, chunk_size=chunk_size
+            )
 
         mask_arr, mask_is_leading = self._normalize_da_mask_for_chunking(
             eff_mask, obj, hdims, leading_dims
@@ -2785,7 +3086,11 @@ class Regridder:
             nlev=math.prod(leading_shape),
             itemsize=4 if np.dtype(obj.dtype) == np.float32 else 8,
         )
-        default_batch = concrete_cs if isinstance(concrete_cs, int) and concrete_cs > 0 else DEFAULT_CHUNK_SIZE
+        default_batch = (
+            concrete_cs
+            if isinstance(concrete_cs, int) and concrete_cs > 0
+            else DEFAULT_CHUNK_SIZE
+        )
         outer_chunks = _resolve_outer_chunk_sizes(
             tuple(leading_dims),
             leading_shape,
@@ -2815,7 +3120,9 @@ class Regridder:
                 chunk_size=concrete_cs,
             )
             if out_arr is None:
-                out_arr = np.empty(leading_shape + self.target_shape, dtype=chunk_out.dtype)
+                out_arr = np.empty(
+                    leading_shape + self.target_shape, dtype=chunk_out.dtype
+                )
             out_arr[slice_tuple] = chunk_out
 
         assert out_arr is not None
@@ -2838,8 +3145,8 @@ class Regridder:
     ) -> tuple[xr.DataArray, xr.DataArray]:
         from .zarr_io import _iter_dim_slices, _resolve_outer_chunk_sizes
 
-        u_t, v_t, _, leading_dims, mask_arr, mask_is_leading = self._prepare_vector_da_pair(
-            u, v, src_mask
+        u_t, v_t, _, leading_dims, mask_arr, mask_is_leading = (
+            self._prepare_vector_da_pair(u, v, src_mask)
         )
         if not leading_dims or any(int(u.sizes[d]) == 0 for d in leading_dims):
             return self.apply_vector(
@@ -2854,7 +3161,9 @@ class Regridder:
 
         leading_shape = tuple(int(u_t.sizes[d]) for d in leading_dims)
         vec_itemsize = (
-            4 if (np.dtype(u_t.dtype) == np.float32 and np.dtype(v_t.dtype) == np.float32) else 8
+            4
+            if (np.dtype(u_t.dtype) == np.float32 and np.dtype(v_t.dtype) == np.float32)
+            else 8
         )
         concrete_cs = self._resolve_concrete_chunk_size(
             chunk_size,
@@ -2862,7 +3171,11 @@ class Regridder:
             itemsize=vec_itemsize,
             n_active_fields=2,
         )
-        default_batch = concrete_cs if isinstance(concrete_cs, int) and concrete_cs > 0 else DEFAULT_CHUNK_SIZE
+        default_batch = (
+            concrete_cs
+            if isinstance(concrete_cs, int) and concrete_cs > 0
+            else DEFAULT_CHUNK_SIZE
+        )
         outer_chunks = _resolve_outer_chunk_sizes(
             tuple(leading_dims),
             leading_shape,
@@ -2949,7 +3262,9 @@ class Regridder:
             eff_mask = (
                 src_mask
                 if src_mask is not None
-                else self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
+                else self.method_kwargs.get(
+                    "src_mask", self.method_kwargs.get("source_mask")
+                )
             )
             if eff_mask is not None:
                 self._validate_src_mask_supported()
@@ -2981,15 +3296,21 @@ class Regridder:
                             ax_i = int(ax_key)
                             ax_norm = ax_i + obj.ndim if ax_i < 0 else ax_i
                             if ax_norm not in axes:
-                                rechunk_spec[ax_norm] = -1 if cval is None else int(cval)
+                                rechunk_spec[ax_norm] = (
+                                    -1 if cval is None else int(cval)
+                                )
                     elif isinstance(chunks, tuple):
                         if len(chunks) == obj.ndim:
                             for ax_norm in leading_axes:
                                 cval = chunks[ax_norm]
-                                rechunk_spec[ax_norm] = -1 if cval is None else int(cval)
+                                rechunk_spec[ax_norm] = (
+                                    -1 if cval is None else int(cval)
+                                )
                         elif len(chunks) == len(leading_axes):
                             for ax_norm, cval in zip(leading_axes, chunks):
-                                rechunk_spec[ax_norm] = -1 if cval is None else int(cval)
+                                rechunk_spec[ax_norm] = (
+                                    -1 if cval is None else int(cval)
+                                )
                         else:
                             raise ValueError(
                                 f"chunks tuple length {len(chunks)} does not match array ndim {obj.ndim}"
@@ -3003,12 +3324,20 @@ class Regridder:
                             default_batch=default_batch,
                         )
                         for ax_norm, csz in zip(leading_axes, eff_sizes):
-                            if chunks is not None or ax_norm == leading_axes[0] or csz < obj.shape[ax_norm]:
+                            if (
+                                chunks is not None
+                                or ax_norm == leading_axes[0]
+                                or csz < obj.shape[ax_norm]
+                            ):
                                 rechunk_spec[ax_norm] = csz
                     for ax in axes:
                         rechunk_spec[ax] = -1
                 arr_dask = obj.rechunk(rechunk_spec) if rechunk_spec else obj
-                eff_rg = self._clone_with_src_mask(src_mask) if src_mask is not None else self
+                eff_rg = (
+                    self._clone_with_src_mask(src_mask)
+                    if src_mask is not None
+                    else self
+                )
                 return eff_rg.regrid_values(
                     arr_dask,
                     axis=axis,
@@ -3018,12 +3347,21 @@ class Regridder:
 
             if is_dataarray(obj):
                 if vector_pairs is not None:
-                    raise ValueError("vector_pairs is only supported for xarray.Dataset inputs")
+                    raise ValueError(
+                        "vector_pairs is only supported for xarray.Dataset inputs"
+                    )
                 if _is_dask_xarray(obj):
                     aligned = self._align_lazy_da_chunks(
-                        obj, chunks=chunks, batch_size=batch_size, chunk_size=resolved_chunk_size
+                        obj,
+                        chunks=chunks,
+                        batch_size=batch_size,
+                        chunk_size=resolved_chunk_size,
                     )
-                    eff_rg = self if src_mask is None else self._clone_with_src_mask(src_mask)
+                    eff_rg = (
+                        self
+                        if src_mask is None
+                        else self._clone_with_src_mask(src_mask)
+                    )
                     return eff_rg.regrid_data_array(
                         aligned,
                         keep_attrs=keep_attrs,
@@ -3062,9 +3400,16 @@ class Regridder:
                     da = obj[name]
                     if _is_dask_xarray(da):
                         aligned = self._align_lazy_da_chunks(
-                            da, chunks=chunks, batch_size=batch_size, chunk_size=resolved_chunk_size
+                            da,
+                            chunks=chunks,
+                            batch_size=batch_size,
+                            chunk_size=resolved_chunk_size,
                         )
-                        eff_rg = self if src_mask is None else self._clone_with_src_mask(src_mask)
+                        eff_rg = (
+                            self
+                            if src_mask is None
+                            else self._clone_with_src_mask(src_mask)
+                        )
                         out[name] = eff_rg.regrid_data_array(
                             aligned,
                             keep_attrs=keep_attrs,
@@ -3087,14 +3432,20 @@ class Regridder:
                     if _is_dask_xarray(u_da) or _is_dask_xarray(v_da):
                         u_aligned = (
                             self._align_lazy_da_chunks(
-                                u_da, chunks=chunks, batch_size=batch_size, chunk_size=resolved_chunk_size
+                                u_da,
+                                chunks=chunks,
+                                batch_size=batch_size,
+                                chunk_size=resolved_chunk_size,
                             )
                             if _is_dask_xarray(u_da)
                             else u_da
                         )
                         v_aligned = (
                             self._align_lazy_da_chunks(
-                                v_da, chunks=chunks, batch_size=batch_size, chunk_size=resolved_chunk_size
+                                v_da,
+                                chunks=chunks,
+                                batch_size=batch_size,
+                                chunk_size=resolved_chunk_size,
                             )
                             if _is_dask_xarray(v_da)
                             else v_da
@@ -3126,7 +3477,9 @@ class Regridder:
 
                 referenced = _referenced_grid_mapping_names(obj)
                 for name in non_horiz_vars:
-                    nh = _strip_grid_mapping_coords(obj[name], referenced_names=referenced)
+                    nh = _strip_grid_mapping_coords(
+                        obj[name], referenced_names=referenced
+                    )
                     if not keep_attrs:
                         nh = nh.copy(deep=False)
                         nh.attrs = {}
@@ -3139,20 +3492,34 @@ class Regridder:
                 arr.shape, self.source_shape, self.source_grid, axis
             )
             horizontal_ndim = len(expected_shape)
-            moved, leading_shape, moved_back = _move_horizontal_to_end(arr, expected_shape, axis)
+            moved, leading_shape, moved_back = _move_horizontal_to_end(
+                arr, expected_shape, axis
+            )
             if not leading_shape:
-                eff_rg = self._clone_with_src_mask(src_mask) if src_mask is not None else self
-                return eff_rg.regrid_values(arr, axis=axis, chunk_size=resolved_chunk_size)
+                eff_rg = (
+                    self._clone_with_src_mask(src_mask)
+                    if src_mask is not None
+                    else self
+                )
+                return eff_rg.regrid_values(
+                    arr, axis=axis, chunk_size=resolved_chunk_size
+                )
             if 0 in leading_shape:
                 work_dtype = np.float32 if arr.dtype == np.float32 else np.float64
-                empty_res = np.empty(leading_shape + self.target_shape, dtype=work_dtype)
+                empty_res = np.empty(
+                    leading_shape + self.target_shape, dtype=work_dtype
+                )
                 if moved_back is None:
                     return empty_res
                 return _move_regrid_horizontal_from_end(
                     empty_res, self.target_shape, moved_back, horizontal_ndim
                 )
 
-            leading_axes = tuple(i for i in range(arr.ndim) if i not in _resolve_horizontal_axes(arr, expected_shape, axis))
+            leading_axes = tuple(
+                i
+                for i in range(arr.ndim)
+                if i not in _resolve_horizontal_axes(arr, expected_shape, axis)
+            )
             concrete_numpy_cs = self._resolve_concrete_chunk_size(
                 resolved_chunk_size,
                 nlev=math.prod(leading_shape),
@@ -3220,7 +3587,10 @@ class Regridder:
                 elif m_np.shape == (nfields, *expected_shape):
                     mask_moved = m_np.reshape(leading_shape + expected_shape)
                     mask_is_leading = True
-                elif m_np.shape == (nfields, n_src) or m_np.shape == (*leading_shape, n_src):
+                elif m_np.shape == (nfields, n_src) or m_np.shape == (
+                    *leading_shape,
+                    n_src,
+                ):
                     mask_moved = m_np.reshape((*leading_shape, n_src))
                     mask_is_leading = True
                 else:
@@ -3246,7 +3616,9 @@ class Regridder:
                     chunk_size=concrete_numpy_cs,
                 )
                 if out_arr is None:
-                    out_arr = np.empty(leading_shape + self.target_shape, dtype=chunk_out.dtype)
+                    out_arr = np.empty(
+                        leading_shape + self.target_shape, dtype=chunk_out.dtype
+                    )
                 out_arr[slice_tuple] = chunk_out
 
             assert out_arr is not None
@@ -3266,16 +3638,26 @@ class Regridder:
         if is_dataarray(obj):
             hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
             target_order = (*leading_dims, *hdims)
-            transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
-            moved = transposed.data if _is_dask_xarray(transposed) else np.asarray(transposed.data)
+            transposed = (
+                obj if obj.dims == target_order else obj.transpose(*target_order)
+            )
+            moved = (
+                transposed.data
+                if _is_dask_xarray(transposed)
+                else np.asarray(transposed.data)
+            )
             leading_shape = tuple(int(transposed.sizes[d]) for d in leading_dims)
             expected_shape = tuple(int(transposed.sizes[d]) for d in hdims)
             moved_back = (
-                tuple(obj.get_axis_num(d) for d in hdims) if obj.dims != target_order else None
+                tuple(obj.get_axis_num(d) for d in hdims)
+                if obj.dims != target_order
+                else None
             )
             return moved, leading_shape, expected_shape, moved_back
         arr = obj if _is_dask_array(obj) else np.asarray(obj)
-        expected_shape = _resolve_input_horiz_shape(arr.shape, self.source_shape, self.source_grid, axis)
+        expected_shape = _resolve_input_horiz_shape(
+            arr.shape, self.source_shape, self.source_grid, axis
+        )
         axes = _resolve_horizontal_axes(arr, expected_shape, axis)
         leading_axes = tuple(i for i in range(arr.ndim) if i not in axes)
         perm = leading_axes + axes
@@ -3324,7 +3706,11 @@ class Regridder:
             chunk_size=eff_spec,
             operator=op_profile,
         )
-        return eff_spec, _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up), inner_leading
+        return (
+            eff_spec,
+            _slab_ranges(nlev, eff_chunk_size, bottom_up=bottom_up),
+            inner_leading,
+        )
 
     @staticmethod
     def _materialize_slab_slice(
@@ -3357,7 +3743,11 @@ class Regridder:
         """
         moved, leading_shape, _, _ = self._normalize_regrid_slab_source(obj, axis=axis)
 
-        work_dtype = np.dtype(np.float32) if np.dtype(moved.dtype) == np.float32 else np.dtype(np.float64)
+        work_dtype = (
+            np.dtype(np.float32)
+            if np.dtype(moved.dtype) == np.float32
+            else np.dtype(np.float64)
+        )
         out_dtype = self._regrid_output_dtype(work_dtype)
         eff_spec, ranges, inner_leading = self._plan_slab_ranges(
             leading_shape,
@@ -3373,7 +3763,9 @@ class Regridder:
         use_buf = bool(reuse_buffer or out is not None)
         max_k = max((k1 - k0 for k0, k1 in ranges), default=1)
         expected_buf_shape = (
-            (max_k, *inner_leading, *self.target_shape) if leading_shape else self.target_shape
+            (max_k, *inner_leading, *self.target_shape)
+            if leading_shape
+            else self.target_shape
         )
         shared_buf: np.ndarray | None = None
         if use_buf:
@@ -3381,21 +3773,41 @@ class Regridder:
                 shared_buf = np.empty(expected_buf_shape, dtype=out_dtype)
             else:
                 if not isinstance(out, np.ndarray):
-                    raise ValueError(f"out must be a numpy.ndarray, got {type(out).__name__}")
-                if out.dtype != out_dtype or not out.flags.c_contiguous or not out.flags.writeable:
-                    raise ValueError("out must be a C-contiguous writable array matching output dtype")
+                    raise ValueError(
+                        f"out must be a numpy.ndarray, got {type(out).__name__}"
+                    )
+                if (
+                    out.dtype != out_dtype
+                    or not out.flags.c_contiguous
+                    or not out.flags.writeable
+                ):
+                    raise ValueError(
+                        "out must be a C-contiguous writable array matching output dtype"
+                    )
                 if leading_shape:
-                    if out.ndim != len(expected_buf_shape) or out.shape[0] < max_k or out.shape[1:] != expected_buf_shape[1:]:
-                        raise ValueError(f"out must have shape (>= {max_k}, *{expected_buf_shape[1:]}), got {out.shape}")
+                    if (
+                        out.ndim != len(expected_buf_shape)
+                        or out.shape[0] < max_k
+                        or out.shape[1:] != expected_buf_shape[1:]
+                    ):
+                        raise ValueError(
+                            f"out must have shape (>= {max_k}, *{expected_buf_shape[1:]}), got {out.shape}"
+                        )
                 elif out.shape != self.target_shape:
-                    raise ValueError(f"out must have shape {self.target_shape}, got {out.shape}")
+                    raise ValueError(
+                        f"out must have shape {self.target_shape}, got {out.shape}"
+                    )
                 shared_buf = out
 
         def _iter() -> Iterator[tuple[int, int, np.ndarray]]:
             for k_start, k_stop in ranges:
-                sub = self._materialize_slab_slice(moved, leading_shape, k_start, k_stop)
+                sub = self._materialize_slab_slice(
+                    moved, leading_shape, k_start, k_stop
+                )
                 if shared_buf is not None:
-                    slab_buf = shared_buf[: k_stop - k_start] if leading_shape else shared_buf
+                    slab_buf = (
+                        shared_buf[: k_stop - k_start] if leading_shape else shared_buf
+                    )
                     self._regrid_into(
                         sub,
                         out=slab_buf,
@@ -3420,7 +3832,13 @@ class Regridder:
         fields: Sequence[Any],
         *,
         axis: int | tuple[int, ...],
-    ) -> tuple[list[Any], tuple[int, ...], tuple[int, ...], tuple[int, ...] | None, np.dtype[Any]]:
+    ) -> tuple[
+        list[Any],
+        tuple[int, ...],
+        tuple[int, ...],
+        tuple[int, ...] | None,
+        np.dtype[Any],
+    ]:
         fields_seq = tuple(fields)
         if not fields_seq:
             raise ValueError("fields must not be empty")
@@ -3429,8 +3847,8 @@ class Regridder:
         ref_expected: tuple[int, ...] | None = None
         ref_moved_back: tuple[int, ...] | None = None
         for idx, fld in enumerate(fields_seq):
-            moved, leading_shape, expected_shape, moved_back = self._normalize_regrid_slab_source(
-                fld, axis=axis
+            moved, leading_shape, expected_shape, moved_back = (
+                self._normalize_regrid_slab_source(fld, axis=axis)
             )
             if idx == 0:
                 ref_leading = leading_shape
@@ -3484,7 +3902,9 @@ class Regridder:
             out_dtype = self._regrid_output_dtype(work_dtype)
             if leading_shape and 0 in leading_shape:
                 return tuple(
-                    _restore(np.empty(leading_shape + self.target_shape, dtype=out_dtype))
+                    _restore(
+                        np.empty(leading_shape + self.target_shape, dtype=out_dtype)
+                    )
                     for _ in range(n_fields)
                 )
 
@@ -3492,7 +3912,8 @@ class Regridder:
                 import dask.array as da
 
                 dask_inputs = [
-                    m if _is_dask_array(m) else da.from_array(m, chunks=m.shape) for m in moved_list
+                    m if _is_dask_array(m) else da.from_array(m, chunks=m.shape)
+                    for m in moved_list
                 ]
                 stacked_da = da.stack(dask_inputs, axis=0)
                 resolved_cs = self._resolve_chunk_size(chunk_size)
@@ -3504,7 +3925,9 @@ class Regridder:
                 )
                 return tuple(_restore(out_da[i]) for i in range(n_fields))
 
-            use_direct_per_field = self._fpw is None and self._get_regular_into_geom() is not None
+            use_direct_per_field = (
+                self._fpw is None and self._get_regular_into_geom() is not None
+            )
             nlev = leading_shape[0] if leading_shape else 1
             eff_chunk_size = self._resolve_concrete_chunk_size(
                 chunk_size,
@@ -3591,7 +4014,9 @@ class Regridder:
         if not ranges:
             return iter(())
         max_k = max((k1 - k0 for k0, k1 in ranges), default=1)
-        use_direct_per_field = self._fpw is None and self._get_regular_into_geom() is not None
+        use_direct_per_field = (
+            self._fpw is None and self._get_regular_into_geom() is not None
+        )
         out_dtype = self._regrid_output_dtype(work_dtype)
 
         if use_direct_per_field:
@@ -3609,7 +4034,9 @@ class Regridder:
                     actual_k = k_stop - k_start
                     slabs: list[np.ndarray] = []
                     for idx, moved in enumerate(moved_list):
-                        sub_m = self._materialize_slab_slice(moved, leading_shape, k_start, k_stop)
+                        sub_m = self._materialize_slab_slice(
+                            moved, leading_shape, k_start, k_stop
+                        )
                         if np.dtype(sub_m.dtype) != work_dtype:
                             sub_m = np.ascontiguousarray(sub_m, dtype=work_dtype)
                         if direct_out_buf is not None:
@@ -3662,7 +4089,9 @@ class Regridder:
                 n_rows = n_fields * actual_k
                 in_view = in_buf[:n_rows]
                 in_reshaped = (
-                    in_view.reshape((n_fields, actual_k, *inner_leading, *expected_shape))
+                    in_view.reshape(
+                        (n_fields, actual_k, *inner_leading, *expected_shape)
+                    )
                     if leading_shape
                     else in_view
                 )
@@ -3691,11 +4120,17 @@ class Regridder:
                         )
                     )
                 out_reshaped = (
-                    out_raw.reshape((n_fields, actual_k, *inner_leading, *self.target_shape))
+                    out_raw.reshape(
+                        (n_fields, actual_k, *inner_leading, *self.target_shape)
+                    )
                     if leading_shape
                     else out_raw
                 )
-                yield k_start, k_stop, tuple(out_reshaped[idx] for idx in range(n_fields))
+                yield (
+                    k_start,
+                    k_stop,
+                    tuple(out_reshaped[idx] for idx in range(n_fields)),
+                )
 
         return _iter()
 
@@ -3716,7 +4151,9 @@ class Regridder:
         if spec is None:
             return None
         ncol = max(int(np.prod(self.source_shape)), int(np.prod(self.target_shape)))
-        op_profile = self.operator_cost_profile(max(1, int(itemsize)), n_active_fields=n_active_fields)
+        op_profile = self.operator_cost_profile(
+            max(1, int(itemsize)), n_active_fields=n_active_fields
+        )
         return resolve_slab_chunk_size(
             max(1, int(nlev)),
             ncol,
@@ -3730,7 +4167,9 @@ class Regridder:
 def save_weights(regridder: Regridder, path: str | os.PathLike[str]) -> Path:
     """Save a :class:`Regridder`'s CSR or 12-point monotonic stencil weights to ``.fpw``; see :meth:`Regridder.save_weights`."""
     if not isinstance(regridder, Regridder):
-        raise TypeError(f"save_weights expects a Regridder instance, got {type(regridder).__name__}")
+        raise TypeError(
+            f"save_weights expects a Regridder instance, got {type(regridder).__name__}"
+        )
     return regridder.save_weights(path)
 
 
@@ -3767,8 +4206,13 @@ def _normalize_method(
     normalized = str(method).strip().lower().replace("-", "_")
     if normalized == "spectral":
         if source_grid is not None and target_grid is not None:
-            if not (isinstance(source_grid, GaussianGrid) and isinstance(target_grid, GaussianGrid)):
-                raise ValueError("method='spectral' only supports Gaussian O*/F*/N* grid pairs")
+            if not (
+                isinstance(source_grid, GaussianGrid)
+                and isinstance(target_grid, GaussianGrid)
+            ):
+                raise ValueError(
+                    "method='spectral' only supports Gaussian O*/F*/N* grid pairs"
+                )
         return "linear", False
     implied_mono = normalized in {
         "fpint12_monotonic",
@@ -3841,8 +4285,14 @@ def _safe_latlon_rad_with_disk_mask(
     lon0: float = 0.0,
     nextafter_lon: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    lats_rad, lons_rad = _target_latlon_rad_1d(grid, lon0=lon0, nextafter_lon=nextafter_lon)
-    if isinstance(grid, ProjectedGrid) and grid.projection in {"space_view", "albers", "laea"}:
+    lats_rad, lons_rad = _target_latlon_rad_1d(
+        grid, lon0=lon0, nextafter_lon=nextafter_lon
+    )
+    if isinstance(grid, ProjectedGrid) and grid.projection in {
+        "space_view",
+        "albers",
+        "laea",
+    }:
         valid = np.isfinite(lats_rad) & np.isfinite(lons_rad)
         if not bool(valid.all()):
             return (
@@ -3886,7 +4336,11 @@ def _extract_csr_for_regridder(
     kw = dict(regridder.method_kwargs)
 
     # Reject non-linear / data-dependent methods cleanly.
-    if method == "linear" and isinstance(src, GaussianGrid) and isinstance(tgt, GaussianGrid):
+    if (
+        method == "linear"
+        and isinstance(src, GaussianGrid)
+        and isinstance(tgt, GaussianGrid)
+    ):
         raise ValueError(
             "spectral Gaussian regridding (method='linear'/'spectral' between Gaussian grids) "
             "operates in spherical harmonic space and has no static CSR spatial weight matrix; "
@@ -3905,7 +4359,9 @@ def _extract_csr_for_regridder(
             "method='quadratic12' with shape_preserving/monotonic=True is non-linear (data-dependent clamping) "
             "and cannot be represented as a static CSR weight matrix"
         )
-    if method == "conservative_2nd" or (method == "conservative" and int(kw.get("order", 1)) == 2):
+    if method == "conservative_2nd" or (
+        method == "conservative" and int(kw.get("order", 1)) == 2
+    ):
         raise ValueError(
             "method='conservative_2nd' (order=2) uses gradient reconstruction/slope limiting; "
             "use method='conservative' (order=1) for static CSR weight extraction and .fpw persistence"
@@ -3921,14 +4377,24 @@ def _extract_csr_for_regridder(
         from .conservative import grid_to_conservative_spec
 
         pp = kw.get("property_preservation")
-        if pp is not None and str(pp).strip().lower().replace("-", "_") not in {"none", "off"}:
+        if pp is not None and str(pp).strip().lower().replace("-", "_") not in {
+            "none",
+            "off",
+        }:
             raise ValueError(
                 f"conservative property_preservation={pp!r} is a non-linear data-dependent filter and has no static CSR weight matrix"
             )
         stat = kw.get("stat")
         if stat is not None or kw.get("quantile") is not None:
-            norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
-            if norm_stat not in {"weighted_mean", "weighted", "area_mean", "gridbox_average"}:
+            norm_stat = (
+                None if stat is None else str(stat).strip().lower().replace("-", "_")
+            )
+            if norm_stat not in {
+                "weighted_mean",
+                "weighted",
+                "area_mean",
+                "gridbox_average",
+            }:
                 raise ValueError(
                     f"conservative stat={stat!r} is a non-linear reduction and has no static CSR weight matrix; "
                     "use stat='weighted_mean' (or omit stat) for CSR extraction and .fpw persistence"
@@ -3951,27 +4417,37 @@ def _extract_csr_for_regridder(
             }
         }
         if bad_kw:
-            raise TypeError(f"unexpected kwargs for conservative CSR extraction: {sorted(bad_kw)}")
+            raise TypeError(
+                f"unexpected kwargs for conservative CSR extraction: {sorted(bad_kw)}"
+            )
         src_spec = grid_to_conservative_spec(src)
         tgt_spec = grid_to_conservative_spec(tgt)
         if isinstance(src, CubedSphereGrid) or isinstance(tgt, CubedSphereGrid):
-            return _load_rs_fn("csr_extract_cubed_sphere_conservative")(src_spec, tgt_spec)
+            return _load_rs_fn("csr_extract_cubed_sphere_conservative")(
+                src_spec, tgt_spec
+            )
         return _load_rs_fn("csr_extract_conservative")(src_spec, tgt_spec)
 
     # 2. Unstructured methods & Unstructured/Curvilinear/Projected/CubedSphere sources
     if (
         is_unstructured_method(method)
-        or isinstance(src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid))
+        or isinstance(
+            src, (UnstructuredGrid, CurvilinearGrid, ProjectedGrid, CubedSphereGrid)
+        )
         or (isinstance(src, RegularLatLonGrid) and src.is_irregular_ll)
     ):
         return _extract_unstructured_csr(src, tgt, method, kw)
 
     # 3. HEALPix source or target
     if isinstance(src, HealpixGrid) or isinstance(tgt, HealpixGrid):
-        return _extract_healpix_csr(src, tgt, method, kw, polar_mode=regridder.polar_mode)
+        return _extract_healpix_csr(
+            src, tgt, method, kw, polar_mode=regridder.polar_mode
+        )
 
     # 4. Regular/Reduced Gaussian or RegularLatLon source -> any non-HEALPix target
-    return _extract_regular_or_halo_csr(src, tgt, method, kw, polar_mode=regridder.polar_mode)
+    return _extract_regular_or_halo_csr(
+        src, tgt, method, kw, polar_mode=regridder.polar_mode
+    )
 
 
 def _extract_unstructured_csr(
@@ -3980,7 +4456,11 @@ def _extract_unstructured_csr(
     method: str,
     kw: dict[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
-    from .unstructured import _float_no_bool, _prepare_1d_f64_weights, _prepare_bool_1d_lsm
+    from .unstructured import (
+        _float_no_bool,
+        _prepare_1d_f64_weights,
+        _prepare_bool_1d_lsm,
+    )
 
     dispatched = resolve_unstructured_dispatch(src, method, kw)
     assert dispatched is not None
@@ -3994,7 +4474,13 @@ def _extract_unstructured_csr(
     tgt_n = int(np.prod(tgt_shape))
     src_valid_idx = None if src_disk_mask is None else np.flatnonzero(src_disk_mask)
 
-    if eff_method in {"knn", "k_nearest", "knearest", "nearest_lsm", "nearest_lsm_lowest_index"}:
+    if eff_method in {
+        "knn",
+        "k_nearest",
+        "knearest",
+        "nearest_lsm",
+        "nearest_lsm_lowest_index",
+    }:
         weighting = kw.get("weighting", "inverse_distance")
         if eff_method in {"nearest_lsm", "nearest_lsm_lowest_index"}:
             weighting = kw.get("weighting", eff_method)
@@ -4006,7 +4492,9 @@ def _extract_unstructured_csr(
         )
         eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
         eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
-        eff_s_lsm = s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+        eff_s_lsm = (
+            s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+        )
         rp, ci, ws, sh = _load_rs_fn("csr_extract_knn")(
             eff_s_lats,
             eff_s_lons,
@@ -4022,7 +4510,9 @@ def _extract_unstructured_csr(
             delta_m=kw.get("delta_m"),
             src_lsm=eff_s_lsm,
             tgt_lsm=t_lsm,
-            lsm_adjustment=_float_no_bool(kw.get("lsm_adjustment", 0.2), "lsm_adjustment"),
+            lsm_adjustment=_float_no_bool(
+                kw.get("lsm_adjustment", 0.2), "lsm_adjustment"
+            ),
             cressman_fallback_nearest=bool(kw.get("cressman_fallback_nearest", True)),
             stable_ties=bool(kw.get("stable_ties", True)),
             distance_tolerance_m=kw.get("distance_tolerance_m"),
@@ -4050,7 +4540,9 @@ def _extract_unstructured_csr(
 
     if eff_method in {"voronoi", "voronoi_statistics", "voronoi_stats"}:
         stat = kw.get("stat")
-        norm_stat = None if stat is None else str(stat).strip().lower().replace("-", "_")
+        norm_stat = (
+            None if stat is None else str(stat).strip().lower().replace("-", "_")
+        )
         if norm_stat not in _LINEAR_VORONOI_STATS:
             raise ValueError(
                 f"voronoi stat={stat!r} is a non-linear reduction and has no static CSR weight matrix; "
@@ -4085,9 +4577,19 @@ def _extract_unstructured_csr(
         )
         eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
         eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
-        eff_s_areas = s_areas if (s_areas is None or src_valid_idx is None) else s_areas[src_valid_idx]
-        eff_s_weights = s_weights if (s_weights is None or src_valid_idx is None) else s_weights[src_valid_idx]
-        eff_s_lsm = s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+        eff_s_areas = (
+            s_areas
+            if (s_areas is None or src_valid_idx is None)
+            else s_areas[src_valid_idx]
+        )
+        eff_s_weights = (
+            s_weights
+            if (s_weights is None or src_valid_idx is None)
+            else s_weights[src_valid_idx]
+        )
+        eff_s_lsm = (
+            s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+        )
         rp, ci, ws, sh = _load_rs_fn("csr_extract_voronoi")(
             eff_s_lats,
             eff_s_lons,
@@ -4131,7 +4633,9 @@ def _extract_unstructured_csr(
     )
     eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
     eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
-    eff_s_lsm = s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+    eff_s_lsm = (
+        s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
+    )
     eff_a, eff_b = _resolve_fe_figure_axes(
         src, kw.get("semi_major_axis"), kw.get("semi_minor_axis")
     )
@@ -4239,8 +4743,8 @@ def _extract_regular_or_halo_csr(
         lats_deg, lons_deg = _regular_latlon_axes_ro(src)
         orig_nlat = int(lats_deg.size)
         orig_nlon = int(lons_deg.size)
-        flip_lat, flip_lon, _, norm_lats_deg, lon0, eff_nlon = _normalize_regular_axes_meta(
-            lats_deg, lons_deg
+        flip_lat, flip_lon, _, norm_lats_deg, lon0, eff_nlon = (
+            _normalize_regular_axes_meta(lats_deg, lons_deg)
         )
         s_lats_rad = np.deg2rad(norm_lats_deg)
         nloen = np.full(orig_nlat, eff_nlon, dtype=np.int32)
@@ -4256,7 +4760,9 @@ def _extract_regular_or_halo_csr(
     if extract_stencil and eff_method == "quadratic12":
         # RegularLatLon sources always execute on MaskedHorizontalPlan (slextpol polar rows).
         eff_polar = "slextpol" if isinstance(src, RegularLatLonGrid) else polar_mode
-        row_ptr, col_idx, weights, shape = _load_rs_fn("stencil_extract_quadratic12_monotonic")(
+        row_ptr, col_idx, weights, shape = _load_rs_fn(
+            "stencil_extract_quadratic12_monotonic"
+        )(
             nloen,
             s_lats_rad,
             t_lats_rad,
@@ -4298,7 +4804,9 @@ def _extract_regular_or_halo_csr(
     if extract_stencil:
         if tgt_disk_mask is not None:
             row_keep = tgt_disk_mask.astype(bool, copy=False)
-            weights_2d = np.array(weights, dtype=np.float64, copy=True).reshape((-1, 12))
+            weights_2d = np.array(weights, dtype=np.float64, copy=True).reshape(
+                (-1, 12)
+            )
             weights_2d[~row_keep, :] = 0.0
             weights = np.ascontiguousarray(weights_2d.reshape((-1,)))
         return row_ptr, col_idx, weights, shape
