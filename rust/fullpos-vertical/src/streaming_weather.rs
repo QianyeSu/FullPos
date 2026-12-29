@@ -22,8 +22,8 @@ use crate::fast_math::{fast_ln_f64, foqs_with_tc};
 use crate::hydrostatic::gprcp_point_with;
 use crate::pp_chain::{ppsta_t_fast_with_tc, should_parallelize};
 use crate::stream_state::{
-    ensure_not_consumed, eval_gphpre_layer_fast, reset_vec_with, take_or_clone_vec,
-    validate_hybrid_coeffs, validate_surface_pressures, ChunkSeamState, FloatSlice,
+    ensure_not_consumed, eval_gphpre_layer_fast, finite_positive_surface_pressure_range,
+    reset_vec_with, take_or_clone_vec, validate_hybrid_coeffs, ChunkSeamState, FloatSlice,
     HydrostaticStreamState, RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 use crate::weather::{
@@ -281,17 +281,27 @@ fn is_invalid_surface_col(ps: f64, zs: f64) -> bool {
     !zs.is_finite() || !ps.is_finite() || ps <= 0.0
 }
 
-fn init_freezing_t_state(ps: &[f64], zs: &[f64]) -> Vec<u8> {
-    ps.iter()
-        .zip(zs.iter())
-        .map(|(&p, &z)| {
-            if is_invalid_surface_col(p, z) {
-                FZ_INVALID_COL
-            } else {
-                0
-            }
-        })
-        .collect()
+fn init_freezing_t_state_and_mark(
+    ps: &[f64],
+    zs: &[f64],
+    seam: &mut ChunkSeamState,
+    skip_scan: bool,
+) -> (Vec<u8>, bool) {
+    if skip_scan {
+        return (vec![0; ps.len()], false);
+    }
+    let sm = seam.split_mut();
+    let mut t_state = vec![0_u8; ps.len()];
+    let mut has_invalid = false;
+    for (j, (&p, &z)) in ps.iter().zip(zs.iter()).enumerate() {
+        if is_invalid_surface_col(p, z) {
+            t_state[j] = FZ_INVALID_COL;
+            sm.done[j] = 1;
+            *sm.done_count += 1;
+            has_invalid = true;
+        }
+    }
+    (t_state, has_invalid)
 }
 
 #[inline(always)]
@@ -327,6 +337,7 @@ pub struct StreamingFreezingLevelAccumulator {
     found: Vec<u8>,
     found_up: Vec<u8>,
     t_state: Vec<u8>,
+    has_invalid_col: bool,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -374,12 +385,15 @@ impl StreamingFreezingLevelAccumulator {
             None => vec![0.0; ncol],
         };
         let phis: Vec<f64> = zs.iter().map(|&z| z * constants.g).collect();
-        let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, Some(&phis), constants)?;
+        let hydro =
+            HydrostaticStreamState::new_hybrid_tolerant(ak, bk, ps, Some(&phis), constants)?;
         let nlev = hydro.nlev();
         let mut seam =
             ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?.with_half_seam();
         seam.fill_nan();
-        let t_state = init_freezing_t_state(hydro.ps(), &zs);
+        let skip_scan = !hydro.has_invalid_ps() && z_sfc.is_none();
+        let (t_state, has_invalid_col) =
+            init_freezing_t_state_and_mark(hydro.ps(), &zs, &mut seam, skip_scan);
         Ok(Self {
             ncol,
             nlev,
@@ -396,6 +410,7 @@ impl StreamingFreezingLevelAccumulator {
             found: vec![0; ncol],
             found_up: vec![0; ncol],
             t_state,
+            has_invalid_col,
             input_itemsize,
             consumed: false,
         })
@@ -514,6 +529,7 @@ impl StreamingFreezingLevelAccumulator {
             n_inner,
             &|col_start, mut tile| {
                 let tile_cols = tile.done.len();
+                let mut tile_done = 0usize;
                 for lj in 0..tile_cols {
                     if (tile.t_state[lj] & (FZ_INVALID_COL | FZ_GAP)) != 0 {
                         continue;
@@ -529,6 +545,7 @@ impl StreamingFreezingLevelAccumulator {
                         if can_early_exit && tile.done[lj] != 0 {
                             record_freezing_t_state(&mut tile.t_state[lj], t_k);
                             if (tile.t_state[lj] & FZ_GAP) != 0 {
+                                tile_done += 1;
                                 break;
                             }
                             continue;
@@ -537,9 +554,13 @@ impl StreamingFreezingLevelAccumulator {
                         let p1 = ak[k_glob + 1] + bk[k_glob + 1] * ps_j;
                         let q_k = q_chunk.map_or(0.0, |q| clamp_finite_nonneg(q.get_f64(off + lk)));
                         tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_j), (t_k, q_k));
+                        if (tile.t_state[lj] & FZ_GAP) != 0 {
+                            tile_done += 1;
+                            break;
+                        }
                     }
                 }
-                0
+                tile_done
             },
             &|o, col_start, mut tile| {
                 let tile_cols = tile.done.len();
@@ -556,6 +577,7 @@ impl StreamingFreezingLevelAccumulator {
                 let zs_row = &z_sfc[global_col_start..global_col_start + tile_cols];
                 let mut t_scratch = RowBuf::new();
                 let mut q_scratch = RowBuf::new();
+                let mut tile_done = 0usize;
                 for step in 0..chunk_levels {
                     if active_cols == 0 {
                         break;
@@ -578,6 +600,7 @@ impl StreamingFreezingLevelAccumulator {
                         if can_early_exit && tile.done[lj] != 0 {
                             record_freezing_t_state(&mut tile.t_state[lj], t_k);
                             if (tile.t_state[lj] & FZ_GAP) != 0 {
+                                tile_done += 1;
                                 active_cols -= 1;
                             }
                             continue;
@@ -588,22 +611,19 @@ impl StreamingFreezingLevelAccumulator {
                         let q_k = q_row.map_or(0.0, |q| clamp_finite_nonneg(q[lj]));
                         tile.step_col(lj, &ctx, k_glob, (p0, p1), (ps_j, zs_row[lj]), (t_k, q_k));
                         if (tile.t_state[lj] & FZ_GAP) != 0 {
+                            tile_done += 1;
                             active_cols -= 1;
                         }
                     }
                 }
-                0
+                tile_done
             },
         );
         *sm.done_count += newly_done;
 
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 1)?;
-        Ok(seam.populated_levels >= nlev
-            || self
-                .t_state
-                .iter()
-                .all(|&st| (st & (FZ_INVALID_COL | FZ_GAP)) != 0))
+        Ok(seam.is_complete() || seam.is_all_done())
     }
 
     fn finalize_outputs(&self, h: &mut [f64], h_agl: &mut [f64], p: &mut [f64]) {
@@ -800,7 +820,13 @@ impl StreamingAccumulator for StreamingFreezingLevelAccumulator {
         reset_vec_with(&mut self.out_p, self.ncol, f64::NAN);
         reset_vec_with(&mut self.found, self.ncol, 0);
         reset_vec_with(&mut self.found_up, self.ncol, 0);
-        self.t_state = init_freezing_t_state(self.hydro.ps(), &self.z_sfc);
+        if self.has_invalid_col {
+            let (t_state, _) =
+                init_freezing_t_state_and_mark(self.hydro.ps(), &self.z_sfc, &mut self.seam, false);
+            self.t_state = t_state;
+        } else {
+            reset_vec_with(&mut self.t_state, self.ncol, 0);
+        }
         self.consumed = false;
     }
 
@@ -903,7 +929,8 @@ impl StreamingCloudBaseAccumulator {
             None => vec![0.0; ncol],
         };
         let phis: Vec<f64> = zs.iter().map(|&z| z * constants.g).collect();
-        let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, Some(&phis), constants)?;
+        let hydro =
+            HydrostaticStreamState::new_hybrid_tolerant(ak, bk, ps, Some(&phis), constants)?;
         let nlev = hydro.nlev();
         let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?;
         seam.fill_nan();
@@ -1294,6 +1321,7 @@ pub struct StreamingSrhAccumulator {
     hydro: HydrostaticStreamState,
     seam: ChunkSeamState,
     srh: Vec<f64>,
+    has_invalid_surface: bool,
     input_itemsize: usize,
     consumed: bool,
 }
@@ -1336,10 +1364,17 @@ impl StreamingSrhAccumulator {
             Some(o) => o.to_vec(),
             None => vec![0.0; ncol],
         };
-        let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, Some(&orog_v), constants)?;
+        let hydro =
+            HydrostaticStreamState::new_hybrid_tolerant(ak, bk, ps, Some(&orog_v), constants)?;
         let nlev = hydro.nlev();
-        let seam =
+        let mut seam =
             ChunkSeamState::new(ncol, nlev, 1, 2, weather_seam_dir(&hydro), true)?.with_half_seam();
+        let mut srh = vec![0.0; ncol];
+        let has_invalid_surface =
+            hydro.has_invalid_ps() || orog.is_some_and(|o| o.iter().any(|v| !v.is_finite()));
+        if has_invalid_surface {
+            Self::mark_invalid_columns(&mut seam, &mut srh, hydro.ps(), &orog_v);
+        }
         Ok(Self {
             ncol,
             nlev,
@@ -1350,7 +1385,8 @@ impl StreamingSrhAccumulator {
             orog: orog_v,
             hydro,
             seam,
-            srh: vec![0.0; ncol],
+            srh,
+            has_invalid_surface,
             input_itemsize,
             consumed: false,
         })
@@ -1577,6 +1613,17 @@ impl StreamingSrhAccumulator {
         seam.commit_chunk_range(k_start, k_stop, 1)?;
         Ok(seam.is_all_done())
     }
+
+    fn mark_invalid_columns(seam: &mut ChunkSeamState, srh: &mut [f64], ps: &[f64], orog: &[f64]) {
+        let sm = seam.split_mut();
+        for (j, (&p, &o)) in ps.iter().zip(orog.iter()).enumerate() {
+            if is_invalid_surface_col(p, o) {
+                srh[j] = f64::NAN;
+                sm.done[j] = 1;
+                *sm.done_count += 1;
+            }
+        }
+    }
 }
 
 define_weather_tile!(SrhTile, {
@@ -1709,6 +1756,9 @@ impl StreamingAccumulator for StreamingSrhAccumulator {
         self.hydro.reset();
         self.seam.reset();
         reset_vec_with(&mut self.srh, self.ncol, 0.0);
+        if self.has_invalid_surface {
+            Self::mark_invalid_columns(&mut self.seam, &mut self.srh, self.hydro.ps(), &self.orog);
+        }
         self.consumed = false;
     }
 
@@ -1801,14 +1851,30 @@ impl Default for WindGustOptions<'_> {
     }
 }
 
-fn validate_ascending_hybrid_half_pressures(ak: &[f64], bk: &[f64], ps: &[f64]) -> Result<()> {
+fn validate_ascending_hybrid_half_pressures(
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+) -> Result<(Option<(f64, f64)>, bool)> {
     let nlev = ak.len().saturating_sub(1);
     validate_hybrid_coeffs(ak, bk, nlev)?;
-    let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
-    if !ps.is_empty() {
+    let (range, has_invalid) = finite_positive_surface_pressure_range(ps, ps.len())?;
+    if let Some((ps_min, ps_max)) = range {
         validate_ascending_half_pressure_range(ak, bk, ps_min, ps_max)?;
+    } else if !ps.is_empty() {
+        validate_ascending_half_pressure_range(ak, bk, 101_325.0, 101_325.0)?;
     }
-    Ok(())
+    Ok((range, has_invalid))
+}
+
+fn mark_invalid_ps_columns(seam: &mut ChunkSeamState, ps: &[f64]) {
+    let sm = seam.split_mut();
+    for (j, &p) in ps.iter().enumerate() {
+        if !p.is_finite() || p <= 0.0 {
+            sm.done[j] = 1;
+            *sm.done_count += 1;
+        }
+    }
 }
 
 /// Bottom-up PBL & 850/950 hPa wind-gust accumulator (`SPPGUST`) with early exit above 850 hPa.
@@ -1834,6 +1900,7 @@ pub struct StreamingWindGustAccumulator {
     v850: Vec<f64>,
     got_950: Vec<u8>,
     got_850: Vec<u8>,
+    has_invalid_ps: bool,
     config: WindGustConfig,
     thermo: CustomThermo,
     input_itemsize: usize,
@@ -1859,7 +1926,7 @@ impl StreamingWindGustAccumulator {
                 "invalid dimensions for StreamingWindGustAccumulator".to_string(),
             ));
         }
-        validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
+        let (_, has_invalid_ps) = validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
         for (opt, name) in [
             (options.u_star, "u_star"),
             (options.roughness_length, "roughness_length"),
@@ -1891,6 +1958,9 @@ impl StreamingWindGustAccumulator {
         let thermo = resolve_custom_thermo(options.constants)?;
         let mut seam = ChunkSeamState::new(ncol, nlev, 1, 2, StreamDirection::BottomUp, true)?;
         seam.fill_nan();
+        if has_invalid_ps {
+            mark_invalid_ps_columns(&mut seam, ps);
+        }
         Ok(Self {
             ncol,
             nlev,
@@ -1912,6 +1982,7 @@ impl StreamingWindGustAccumulator {
             v850: vec![f64::NAN; ncol],
             got_950: vec![0; ncol],
             got_850: vec![0; ncol],
+            has_invalid_ps,
             config,
             thermo,
             input_itemsize,
@@ -2176,7 +2247,7 @@ impl WindGustTile<'_> {
 
 impl StreamingWindGustAccumulator {
     fn compute_gust(&self) -> Result<Vec<f64>> {
-        crate::weather::diagnose_wind_gust_f64_with_config(
+        let mut out = crate::weather::diagnose_wind_gust_f64_with_config(
             &self.u10,
             Some(&self.v10),
             self.u_star.as_deref(),
@@ -2191,7 +2262,15 @@ impl StreamingWindGustAccumulator {
             self.convective_precip.as_deref(),
             &self.config,
             self.thermo,
-        )
+        )?;
+        if self.has_invalid_ps {
+            for (j, &p) in self.ps.iter().enumerate() {
+                if !p.is_finite() || p <= 0.0 {
+                    out[j] = f64::NAN;
+                }
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -2226,6 +2305,9 @@ impl StreamingAccumulator for StreamingWindGustAccumulator {
     fn reset(&mut self) {
         self.seam.reset();
         self.seam.fill_nan();
+        if self.has_invalid_ps {
+            mark_invalid_ps_columns(&mut self.seam, &self.ps);
+        }
         reset_vec_with(&mut self.u950, self.ncol, f64::NAN);
         reset_vec_with(&mut self.v950, self.ncol, f64::NAN);
         reset_vec_with(&mut self.u850, self.ncol, f64::NAN);
@@ -2338,7 +2420,7 @@ impl StreamingPrecipitationTypeAccumulator {
                 "invalid ak/bk or ps for StreamingPrecipitationTypeAccumulator (requires ncol >= 1 and nlev >= 2, got ({ncol}, {nlev}))"
             )));
         }
-        validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
+        let _ = validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
         let t_sfc_opt = if let Some(ts) = options.t_sfc {
             if ts.len() != ncol {
                 return Err(FullposError::DimensionMismatch {
@@ -3023,12 +3105,17 @@ impl StreamingCapeCinAccumulator {
         }
         let bounds = CapeBounds::from_runtime_config();
         bounds.validate()?;
-        let hydro = HydrostaticStreamState::new_hybrid(ak, bk, ps, orog, constants)?;
+        let hydro = HydrostaticStreamState::new_hybrid_tolerant(ak, bk, ps, orog, constants)?;
         let ncol = hydro.ncol();
         let nlev = hydro.nlev();
         validate_cape_config(&config, nlev)?;
         let mut seam = ChunkSeamState::new(ncol, nlev, 1, 1, weather_seam_dir(&hydro), true)?;
         seam.fill_nan();
+        let mut cape = vec![0.0; ncol];
+        let mut cin = vec![0.0; ncol];
+        if hydro.has_invalid_ps() {
+            Self::mark_invalid_columns(&mut seam, &mut cape, &mut cin, hydro.ps());
+        }
         Ok(Self {
             ncol,
             nlev,
@@ -3041,8 +3128,8 @@ impl StreamingCapeCinAccumulator {
             zqv: vec![f64::NAN; ncol],
             cached_zqs: vec![f64::NAN; ncol],
             prev_zlog: vec![0.0; ncol],
-            cape: vec![0.0; ncol],
-            cin: vec![0.0; ncol],
+            cape,
+            cin,
             klcl: vec![-1; ncol],
             kfcl: vec![-1; ncol],
             klnb: vec![-1; ncol],
@@ -3235,6 +3322,23 @@ impl StreamingCapeCinAccumulator {
         hydro.commit_chunk_range(k_start, k_stop)?;
         seam.commit_chunk_range(k_start, k_stop, 0)?;
         Ok(seam.is_all_done())
+    }
+
+    fn mark_invalid_columns(
+        seam: &mut ChunkSeamState,
+        cape: &mut [f64],
+        cin: &mut [f64],
+        ps: &[f64],
+    ) {
+        let sm = seam.split_mut();
+        for (j, &p) in ps.iter().enumerate() {
+            if !p.is_finite() || p <= 0.0 {
+                cape[j] = f64::NAN;
+                cin[j] = f64::NAN;
+                sm.done[j] = 1;
+                *sm.done_count += 1;
+            }
+        }
     }
 }
 
@@ -3508,6 +3612,14 @@ impl StreamingAccumulator for StreamingCapeCinAccumulator {
         reset_vec_with(&mut self.prev_zlog, self.ncol, 0.0);
         reset_vec_with(&mut self.cape, self.ncol, 0.0);
         reset_vec_with(&mut self.cin, self.ncol, 0.0);
+        if self.hydro.has_invalid_ps() {
+            Self::mark_invalid_columns(
+                &mut self.seam,
+                &mut self.cape,
+                &mut self.cin,
+                self.hydro.ps(),
+            );
+        }
         reset_vec_with(&mut self.klcl, self.ncol, -1);
         reset_vec_with(&mut self.kfcl, self.ncol, -1);
         reset_vec_with(&mut self.klnb, self.ncol, -1);
@@ -4013,6 +4125,7 @@ pub struct StreamingTropopauseAccumulator {
     config: TropopauseConfig,
     thermo: CustomThermo,
     has_zero_top: bool,
+    has_invalid_ps: bool,
     top_pressure: f64,
     want_geop: bool,
     need_gpgeo: bool,
@@ -4105,7 +4218,7 @@ impl StreamingTropopauseAccumulator {
                 "invalid ak/bk for StreamingTropopauseAccumulator (requires nlev >= 3)".to_string(),
             ));
         }
-        validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
+        let (ps_range, has_invalid_ps) = validate_ascending_hybrid_half_pressures(ak, bk, ps)?;
         let ncol = ps.len();
         if ncol == 0 {
             return Err(FullposError::InvalidArgument(
@@ -4122,10 +4235,15 @@ impl StreamingTropopauseAccumulator {
         }
 
         let top_pressure = thermo.top_pressure();
-        let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
+        let has_zero_top = ps_range.is_some_and(|(ps_min, ps_max)| {
+            ak[0] + bk[0] * ps_min <= top_pressure || ak[0] + bk[0] * ps_max <= top_pressure
+        });
         let want_geop = options.orography_geopotential.is_some();
         let need_gpgeo = want_geop || mode == 2;
-        let seam = ChunkSeamState::new(ncol, nlev, 0, 0, StreamDirection::BottomUp, true)?;
+        let mut seam = ChunkSeamState::new(ncol, nlev, 0, 0, StreamDirection::BottomUp, true)?;
+        if has_invalid_ps {
+            mark_invalid_ps_columns(&mut seam, ps);
+        }
 
         let orog_init = options.orography_geopotential.map(|o| o.to_vec());
         let phi_half = if need_gpgeo {
@@ -4170,6 +4288,7 @@ impl StreamingTropopauseAccumulator {
             config,
             thermo,
             has_zero_top,
+            has_invalid_ps,
             top_pressure,
             want_geop,
             need_gpgeo,
@@ -5304,6 +5423,9 @@ impl StreamingAccumulator for StreamingTropopauseAccumulator {
 
     fn reset(&mut self) {
         self.seam.reset();
+        if self.has_invalid_ps {
+            mark_invalid_ps_columns(&mut self.seam, &self.ps);
+        }
         reset_vec_with(&mut self.hist, self.ncol, TropColHist::default());
         if self.mode == 1 {
             reset_vec_with(&mut self.q_hist, self.ncol, [f64::NAN; 2]);

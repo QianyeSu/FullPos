@@ -297,10 +297,21 @@ def test_streaming_weather_constructor_validation_and_cloud_agl_211_255() -> Non
         rs.StreamingWindGustAccumulator.hybrid(ak_rev, bk_rev, ps, np.zeros(1), np.zeros(1))
     with pytest.raises(ValueError):
         rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_rev, bk_rev, ps)
-    with pytest.raises(ValueError):
-        rs.StreamingPrecipitationTypeAccumulator.hybrid(ak, bk, np.array([0.0], dtype=np.float64))
-    with pytest.raises(ValueError):
-        rs.StreamingPrecipitationTypeAccumulator.hybrid(ak, bk, np.array([np.nan], dtype=np.float64))
+    for masked_ps in (
+        np.array([0.0], dtype=np.float64),
+        np.array([np.nan], dtype=np.float64),
+    ):
+        with pytest.raises(ValueError):
+            rs.StreamingPrecipitationTypeAccumulator.hybrid(ak_rev, bk_rev, masked_ps)
+        acc_pt = rs.StreamingPrecipitationTypeAccumulator.hybrid(ak, bk, masked_ps)
+        t_col = np.array([[220.0, 235.0, 250.0, 270.0, 285.0]], dtype=np.float64)
+        acc_pt.update(0, 5, t_col)
+        pt_stream = acc_pt.finalize()
+        pt_batch = rs.diagnose_precipitation_type(
+            t_col.T.copy(), ak=ak, bk=bk, surface_pressure=masked_ps, axis=0
+        )
+        np.testing.assert_array_equal(pt_stream, pt_batch)
+        assert int(pt_stream[0]) == 0
     with pytest.raises(ValueError):
         rs.StreamingTropopauseAccumulator.hybrid(ak_rev, bk_rev, ps)
 

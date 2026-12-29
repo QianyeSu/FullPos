@@ -348,6 +348,38 @@ pub(crate) fn validate_bound_pair(
     Ok(())
 }
 
+/// Compute `(ps_min, ps_max)` over finite positive surface pressures alongside whether any
+/// column is masked (`NaN`, non-finite, or `<= 0.0`), returning `None` for the range when
+/// every column is masked.
+pub(crate) fn finite_positive_surface_pressure_range(
+    ps: &[f64],
+    ncol: usize,
+) -> Result<(Option<(f64, f64)>, bool)> {
+    if ps.len() != ncol {
+        return Err(dim_mismatch(
+            format!("surface_pressure len {ncol}"),
+            ps.len(),
+        ));
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    let mut has_invalid = false;
+    for &p in ps {
+        if p > 0.0 && p < f64::INFINITY {
+            if p < lo {
+                lo = p;
+            }
+            if p > hi {
+                hi = p;
+            }
+        } else {
+            has_invalid = true;
+        }
+    }
+    let range = if lo <= hi { Some((lo, hi)) } else { None };
+    Ok((range, has_invalid))
+}
+
 /// Validate `ps.len() == ncol`, positivity/finiteness, and return `(ps_min, ps_max)`.
 pub(crate) fn validate_surface_pressures(ps: &[f64], ncol: usize) -> Result<(f64, f64)> {
     if ps.len() != ncol {
@@ -527,14 +559,13 @@ pub(crate) fn validate_hybrid_monotonicity_range(
     Ok(rev_min)
 }
 
-fn prepare_hybrid_geom_validated(
+fn build_hybrid_geom_core(
     ak: &[f64],
     bk: &[f64],
     nlev: usize,
-    ps: &[f64],
-    ncol: usize,
+    ps_min: f64,
+    ps_max: f64,
 ) -> Result<HybridGeomCore> {
-    let (ps_min, ps_max) = validate_surface_pressures(ps, ncol)?;
     let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
 
     let mut da = Vec::with_capacity(nlev);
@@ -558,6 +589,32 @@ fn prepare_hybrid_geom_validated(
         ps_min,
         ps_max,
     })
+}
+
+fn prepare_hybrid_geom_validated(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps: &[f64],
+    ncol: usize,
+) -> Result<HybridGeomCore> {
+    let (ps_min, ps_max) = validate_surface_pressures(ps, ncol)?;
+    build_hybrid_geom_core(ak, bk, nlev, ps_min, ps_max)
+}
+
+fn prepare_hybrid_geom_tolerant(
+    ak: &[f64],
+    bk: &[f64],
+    nlev: usize,
+    ps: &[f64],
+    ncol: usize,
+) -> Result<(HybridGeomCore, bool)> {
+    let (range, has_invalid) = finite_positive_surface_pressure_range(ps, ncol)?;
+    let (ps_min, ps_max) = range.unwrap_or((101_325.0, 101_325.0));
+    Ok((
+        build_hybrid_geom_core(ak, bk, nlev, ps_min, ps_max)?,
+        has_invalid,
+    ))
 }
 
 /// Validate hybrid `(ak, bk, ps)`, check monotonicity across `[ps_min, ps_max]`, and build `(da, db)`.
@@ -1176,6 +1233,7 @@ pub struct HydrostaticStreamState {
     reversed: bool,
     has_zero_top: bool,
     is_hybrid: bool,
+    has_invalid_ps: bool,
     ak: Vec<f64>,
     bk: Vec<f64>,
     da: Vec<f64>,
@@ -1201,6 +1259,30 @@ impl HydrostaticStreamState {
         ps: &[f64],
         phis: Option<&[f64]>,
         constants: ThermodynamicConstants,
+    ) -> Result<Self> {
+        Self::new_hybrid_impl(ak, bk, ps, phis, constants, false)
+    }
+
+    /// Create a hybrid-coordinate [`HydrostaticStreamState`] that tolerates masked (`NaN` or
+    /// nonpositive) surface pressures, validating hybrid monotonicity across finite positive
+    /// columns (or standard sea-level pressure when every column is masked).
+    pub(crate) fn new_hybrid_tolerant(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        phis: Option<&[f64]>,
+        constants: ThermodynamicConstants,
+    ) -> Result<Self> {
+        Self::new_hybrid_impl(ak, bk, ps, phis, constants, true)
+    }
+
+    fn new_hybrid_impl(
+        ak: &[f64],
+        bk: &[f64],
+        ps: &[f64],
+        phis: Option<&[f64]>,
+        constants: ThermodynamicConstants,
+        tolerant_ps: bool,
     ) -> Result<Self> {
         constants.validate()?;
         if ak.len() != bk.len() || ak.len() < 2 {
@@ -1228,6 +1310,7 @@ impl HydrostaticStreamState {
                 reversed: false,
                 has_zero_top: ak[0] <= top_pressure,
                 is_hybrid: true,
+                has_invalid_ps: false,
                 ak: ak.to_vec(),
                 bk: bk.to_vec(),
                 da: vec![0.0; nlev],
@@ -1243,7 +1326,14 @@ impl HydrostaticStreamState {
             });
         }
 
-        let core = prepare_hybrid_geom_validated(ak, bk, nlev, ps, ncol)?;
+        let (core, has_invalid_ps) = if tolerant_ps {
+            prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?
+        } else {
+            (
+                prepare_hybrid_geom_validated(ak, bk, nlev, ps, ncol)?,
+                false,
+            )
+        };
         let prefix = prepare_hybrid_prefix(
             ak,
             bk,
@@ -1269,6 +1359,7 @@ impl HydrostaticStreamState {
             reversed: core.reversed,
             has_zero_top: prefix.has_zero_top,
             is_hybrid: true,
+            has_invalid_ps,
             ak: ak.to_vec(),
             bk: bk.to_vec(),
             da: core.da,
@@ -1321,6 +1412,7 @@ impl HydrostaticStreamState {
             reversed,
             has_zero_top: false,
             is_hybrid: false,
+            has_invalid_ps: false,
             ak: Vec::new(),
             bk: Vec::new(),
             da: Vec::new(),
@@ -1344,6 +1436,11 @@ impl HydrostaticStreamState {
     #[inline]
     pub fn nlev(&self) -> usize {
         self.nlev
+    }
+
+    #[inline]
+    pub(crate) fn has_invalid_ps(&self) -> bool {
+        self.has_invalid_ps
     }
 
     #[inline]
