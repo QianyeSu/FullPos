@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from ._dask_utils import from_array_matching_chunks, shapes_equal
 from .grids import (
     CubedSphereGrid,
     GaussianGrid,
@@ -384,16 +385,16 @@ def _match_lazy_chunks(
     if hasattr(raw, "chunks"):
         return raw
     arr = np.asarray(raw)
-    if arr.shape == ref_lazy.shape:
-        return lazy_mod.from_array(arr, chunks=ref_lazy.chunks)
+    if shapes_equal(arr.shape, ref_lazy.shape):
+        return from_array_matching_chunks(arr, ref_lazy.chunks)
     if horizontal_ndim is not None and horizontal_ndim > 0 and arr.ndim >= horizontal_ndim:
         lead_n = arr.ndim - horizontal_ndim
         ref_lead_n = ref_lazy.ndim - horizontal_ndim
-        if lead_n == ref_lead_n and arr.shape[:lead_n] == ref_lazy.shape[:lead_n]:
+        if lead_n == ref_lead_n and shapes_equal(arr.shape[:lead_n], ref_lazy.shape[:lead_n]):
             target_chunks = ref_lazy.chunks[:lead_n] + tuple(
                 (int(s),) for s in arr.shape[lead_n:]
             )
-            return lazy_mod.from_array(arr, chunks=target_chunks)
+            return from_array_matching_chunks(arr, target_chunks)
     return lazy_mod.from_array(arr, chunks="auto")
 
 

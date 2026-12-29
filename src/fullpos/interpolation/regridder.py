@@ -18,6 +18,15 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
+from .._dask_utils import (
+    from_array_matching_chunks,
+    has_unknown_size,
+    rechunk_matching,
+    require_known_size,
+    safe_prod,
+    safe_shape,
+    shapes_equal,
+)
 from .._grid_utils import (
     _grid_name,
     _horizontal_shape,
@@ -155,10 +164,10 @@ def _move_mask_if_matching_input(
 def _prepare_lazy_mask_arg(
     raw_mask: Any,
     *,
-    input_shape: tuple[int, ...],
+    input_shape: tuple[int | float, ...],
     expected_shape: tuple[int, ...],
-    leading_shape: tuple[int, ...],
-    leading_chunks: tuple[tuple[int, ...], ...],
+    leading_shape: tuple[int | float, ...],
+    leading_chunks: tuple[tuple[Any, ...], ...],
     perm: tuple[int, ...],
     is_identity_perm: bool,
     grid: Any = None,
@@ -178,17 +187,17 @@ def _prepare_lazy_mask_arg(
         )
     is_dask_m = _is_dask_array(raw_mask)
     m_obj: Any = raw_mask if is_dask_m else np.asarray(raw_mask)
-    m_shape = tuple(int(s) for s in m_obj.shape)
+    m_shape = safe_shape(m_obj.shape)
 
     if not leading_shape:
-        if not is_da_mask and m_shape == input_shape:
+        if not is_da_mask and shapes_equal(m_shape, input_shape):
             m_static = m_obj if is_identity_perm else m_obj.transpose(perm)
             m_np = coerce_bool_mask(
                 m_static.compute() if _is_dask_array(m_static) else m_static,
                 name="src_mask",
             )
             return m_np, None
-        if m_shape == expected_shape or m_shape == (n_src,):
+        if shapes_equal(m_shape, expected_shape) or shapes_equal(m_shape, (n_src,)):
             m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
             return m_np, None
         raise FullposDimensionError(
@@ -196,20 +205,22 @@ def _prepare_lazy_mask_arg(
             hint=f"Reshape src_mask to {expected_shape} or ({n_src},).",
         )
 
-    if m_shape == expected_shape or m_shape == (n_src,):
+    if shapes_equal(m_shape, expected_shape) or shapes_equal(m_shape, (n_src,)):
         m_np = coerce_bool_mask(m_obj.compute() if is_dask_m else m_obj, name="src_mask")
         return m_np, None
 
-    nfields = int(math.prod(leading_shape))
+    nfields = safe_prod(leading_shape)
     full_expected = leading_shape + expected_shape
     m_moved: Any
-    if not is_da_mask and m_shape == input_shape:
+    if not is_da_mask and shapes_equal(m_shape, input_shape):
         m_moved = m_obj if is_identity_perm else m_obj.transpose(perm)
-    elif m_shape == full_expected:
+    elif shapes_equal(m_shape, full_expected):
         m_moved = m_obj
-    elif m_shape == (nfields, *expected_shape):
+    elif nfields is not None and shapes_equal(m_shape, (nfields, *expected_shape)):
         m_moved = m_obj.reshape(full_expected)
-    elif m_shape == (nfields, n_src) or m_shape == (*leading_shape, n_src):
+    elif (nfields is not None and shapes_equal(m_shape, (nfields, n_src))) or shapes_equal(
+        m_shape, (*leading_shape, n_src)
+    ):
         m_moved = m_obj.reshape(full_expected)
     else:
         raise FullposDimensionError(
@@ -218,15 +229,13 @@ def _prepare_lazy_mask_arg(
             hint=f"Pass a static spatial mask of shape {expected_shape} or a per-field mask of shape {full_expected}.",
         )
 
-    import dask.array as da
-
     target_chunks = leading_chunks + tuple((int(dim),) for dim in expected_shape)
     if _is_dask_array(m_moved):
-        m_da = coerce_lazy_bool_mask(m_moved, name="src_mask").rechunk(target_chunks)
+        m_da = rechunk_matching(coerce_lazy_bool_mask(m_moved, name="src_mask"), target_chunks)
     else:
-        m_da = da.from_array(
+        m_da = from_array_matching_chunks(
             coerce_bool_mask(m_moved, name="src_mask"),
-            chunks=target_chunks,
+            target_chunks,
         )
     return None, m_da
 
@@ -1467,9 +1476,9 @@ class Regridder:
         raw_mask = self.method_kwargs.get("src_mask", self.method_kwargs.get("source_mask"))
         static_mask, mask_da = _prepare_lazy_mask_arg(
             raw_mask,
-            input_shape=tuple(int(s) for s in values.shape),
+            input_shape=safe_shape(values.shape),
             expected_shape=expected_shape,
-            leading_shape=tuple(int(s) for s in moved.shape[:horiz_start]),
+            leading_shape=safe_shape(moved.shape[:horiz_start]),
             leading_chunks=leading_chunks,
             perm=perm,
             is_identity_perm=(moved_back is None),
@@ -2365,7 +2374,7 @@ class Regridder:
         horizontal_ndim = len(expected_shape)
         axes_u = _resolve_horizontal_axes(u, expected_shape, axis)
         axes_v = _resolve_horizontal_axes(v, expected_shape, axis)
-        if axes_u != axes_v or u.shape != v.shape:
+        if axes_u != axes_v or not shapes_equal(u.shape, v.shape):
             raise ValueError(
                 f"u shape {u.shape} (axes={axes_u}) must match v shape {v.shape} (axes={axes_v})"
             )
@@ -2388,8 +2397,7 @@ class Regridder:
         rechunk_v = {ax: -1 for ax in range(horiz_start, v_moved.ndim) if len(v_moved.chunks[ax]) > 1}
         if rechunk_v:
             v_moved = v_moved.rechunk(rechunk_v)
-        if u_moved.chunks[:horiz_start] != v_moved.chunks[:horiz_start]:
-            v_moved = v_moved.rechunk(u_moved.chunks[:horiz_start] + (-1,) * horizontal_ndim)
+        v_moved = rechunk_matching(v_moved, u_moved.chunks[:horiz_start] + (-1,) * horizontal_ndim)
 
         work_dtype = (
             np.float32
@@ -2401,7 +2409,7 @@ class Regridder:
         leading_chunks = u_moved.chunks[:horiz_start]
         out_chunks = ((2,),) + leading_chunks + tuple((int(dim),) for dim in target_shape)
 
-        uv = da.stack([u_moved, v_moved], axis=0).rechunk({0: -1})
+        uv = da.stack([u_moved, v_moved], axis=0, allow_unknown_chunksizes=True).rechunk({0: -1})
         horiz_start_uv = uv.ndim - horizontal_ndim
         drop_axis = list(range(horiz_start_uv, uv.ndim))
         new_axis = list(range(horiz_start_uv, horiz_start_uv + target_ndim))
@@ -2413,9 +2421,9 @@ class Regridder:
         )
         static_mask, mask_da = _prepare_lazy_mask_arg(
             eff_mask,
-            input_shape=tuple(int(s) for s in u.shape),
+            input_shape=safe_shape(u.shape),
             expected_shape=expected_shape,
-            leading_shape=tuple(int(s) for s in u_moved.shape[:horiz_start]),
+            leading_shape=safe_shape(u_moved.shape[:horiz_start]),
             leading_chunks=leading_chunks,
             perm=perm,
             is_identity_perm=(moved_back is None),
@@ -2496,11 +2504,11 @@ class Regridder:
             raise ValueError(f"v dims {v.dims} do not match u dims {u.dims}")
         u_t = u if u.dims == target_order else u.transpose(*target_order)
         v_t = v if v.dims == target_order else v.transpose(*target_order)
-        if u_t.shape != v_t.shape:
+        if not shapes_equal(u_t.shape, v_t.shape):
             raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
 
-        hshape = tuple(int(u_t.sizes[d]) for d in hdims)
-        leading_shape = tuple(int(u_t.sizes[d]) for d in leading_dims)
+        hshape = tuple(require_known_size(u_t.sizes[d], label=f"horizontal dimension {d!r}") for d in hdims)
+        leading_shape = safe_shape(tuple(u_t.sizes[d] for d in leading_dims))
         n_src = int(math.prod(hshape))
         mask_is_leading = False
         mask_arr = src_mask
@@ -2516,8 +2524,8 @@ class Regridder:
             )
         elif src_mask is not None:
             mask_np: Any = src_mask if _is_dask_array(src_mask) else np.asarray(src_mask)
-            m_shape = tuple(int(s) for s in mask_np.shape)
-            if m_shape == hshape or m_shape == (n_src,):
+            m_shape = safe_shape(mask_np.shape)
+            if shapes_equal(m_shape, hshape) or shapes_equal(m_shape, (n_src,)):
                 mask_arr = mask_np
             elif leading_dims and u.dims != target_order and m_shape == u.shape:
                 perm = tuple(u.get_axis_num(d) for d in target_order)
@@ -2720,28 +2728,30 @@ class Regridder:
         if leading_dims and (
             chunks is not None or batch_size is not None or _has_explicit_horiz_budget_override()
         ):
-            leading_shape = tuple(int(obj.sizes[d]) for d in leading_dims)
-            itemsize = 4 if np.dtype(obj.dtype) == np.float32 else 8
-            concrete_cs = self._resolve_concrete_chunk_size(
-                chunk_size,
-                nlev=max(1, math.prod(leading_shape)),
-                itemsize=itemsize,
-            )
-            default_batch = (
-                concrete_cs if isinstance(concrete_cs, int) and concrete_cs > 0 else DEFAULT_CHUNK_SIZE
-            )
-            eff_sizes = _resolve_outer_chunk_sizes(
-                tuple(leading_dims),
-                leading_shape,
-                chunks=chunks,
-                batch_size=batch_size,
-                default_batch=default_batch,
-            )
-            for d, csz in zip(leading_dims, eff_sizes):
-                if chunks is not None or d == leading_dims[0] or csz < obj.sizes[d]:
-                    rechunk_map[d] = csz
-            for h in hdims:
-                rechunk_map[h] = -1
+            raw_lead_sizes = tuple(obj.sizes[d] for d in leading_dims)
+            if not has_unknown_size(raw_lead_sizes):
+                leading_shape = tuple(int(s) for s in raw_lead_sizes)
+                itemsize = 4 if np.dtype(obj.dtype) == np.float32 else 8
+                concrete_cs = self._resolve_concrete_chunk_size(
+                    chunk_size,
+                    nlev=max(1, math.prod(leading_shape)),
+                    itemsize=itemsize,
+                )
+                default_batch = (
+                    concrete_cs if isinstance(concrete_cs, int) and concrete_cs > 0 else DEFAULT_CHUNK_SIZE
+                )
+                eff_sizes = _resolve_outer_chunk_sizes(
+                    tuple(leading_dims),
+                    leading_shape,
+                    chunks=chunks,
+                    batch_size=batch_size,
+                    default_batch=default_batch,
+                )
+                for d, csz in zip(leading_dims, eff_sizes):
+                    if chunks is not None or d == leading_dims[0] or csz < obj.sizes[d]:
+                        rechunk_map[d] = csz
+                for h in hdims:
+                    rechunk_map[h] = -1
         return obj.chunk(rechunk_map) if rechunk_map else obj
 
     def _normalize_da_mask_for_chunking(
@@ -2754,9 +2764,9 @@ class Regridder:
         if src_mask is None:
             return None, False
         target_order = (*leading_dims, *hdims)
-        hshape = tuple(int(da.sizes[d]) for d in hdims)
+        hshape = tuple(require_known_size(da.sizes[d], label=f"horizontal dimension {d!r}") for d in hdims)
         n_src = int(math.prod(hshape))
-        leading_shape = tuple(int(da.sizes[d]) for d in leading_dims)
+        leading_shape = safe_shape(tuple(da.sizes[d] for d in leading_dims))
 
         if is_dataarray(src_mask):
             aligned_raw, has_lead = _align_labeled_mask(
@@ -2768,12 +2778,12 @@ class Regridder:
                 grid=self.source_grid,
                 keep_lazy=True,
             )
-            aligned_shape = tuple(int(s) for s in aligned_raw.shape)
-            if aligned_shape == hshape or aligned_shape == (n_src,):
+            aligned_shape = safe_shape(aligned_raw.shape)
+            if shapes_equal(aligned_shape, hshape) or shapes_equal(aligned_shape, (n_src,)):
                 return aligned_raw, False
             if leading_shape and (
-                aligned_shape == leading_shape + hshape
-                or aligned_shape == (*leading_shape, n_src)
+                shapes_equal(aligned_shape, leading_shape + hshape)
+                or shapes_equal(aligned_shape, (*leading_shape, n_src))
             ):
                 return aligned_raw, bool(has_lead or leading_dims)
             raise ValueError(
@@ -3308,15 +3318,18 @@ class Regridder:
         obj: Any,
         *,
         axis: int | tuple[int, ...],
-    ) -> tuple[Any, tuple[int, ...], tuple[int, ...], tuple[int, ...] | None]:
+    ) -> tuple[Any, tuple[int | float, ...], tuple[int, ...], tuple[int, ...] | None]:
         """Move horizontal dimension(s) of ``obj`` to the trailing axes."""
         if is_dataarray(obj):
             hdims, leading_dims = _extract_da_horiz_dims(obj, self.source_grid)
             target_order = (*leading_dims, *hdims)
             transposed = obj if obj.dims == target_order else obj.transpose(*target_order)
             moved = transposed.data if _is_dask_xarray(transposed) else np.asarray(transposed.data)
-            leading_shape = tuple(int(transposed.sizes[d]) for d in leading_dims)
-            expected_shape = tuple(int(transposed.sizes[d]) for d in hdims)
+            leading_shape = safe_shape(tuple(transposed.sizes[d] for d in leading_dims))
+            expected_shape = tuple(
+                require_known_size(transposed.sizes[d], label=f"horizontal dimension {d!r}")
+                for d in hdims
+            )
             moved_back = (
                 tuple(obj.get_axis_num(d) for d in hdims) if obj.dims != target_order else None
             )
@@ -3336,7 +3349,7 @@ class Regridder:
         else:
             moved = np.transpose(arr, perm)
             moved_back_arr = axes
-        leading_shape = tuple(int(moved.shape[i]) for i in range(len(leading_axes)))
+        leading_shape = safe_shape(tuple(moved.shape[i] for i in range(len(leading_axes))))
         return moved, leading_shape, expected_shape, moved_back_arr
 
     def _plan_slab_ranges(
@@ -3402,7 +3415,10 @@ class Regridder:
         (or ``out`` is supplied), a single slab workspace is allocated once and
         reused across iterations via ``*_into`` kernels or in-place writes.
         """
-        moved, leading_shape, _, _ = self._normalize_regrid_slab_source(obj, axis=axis)
+        moved, raw_leading_shape, _, _ = self._normalize_regrid_slab_source(obj, axis=axis)
+        leading_shape = tuple(
+            require_known_size(s, label="iter_regrid_slabs leading dim") for s in raw_leading_shape
+        )
 
         work_dtype = np.dtype(np.float32) if np.dtype(moved.dtype) == np.float32 else np.dtype(np.float64)
         out_dtype = self._regrid_output_dtype(work_dtype)
@@ -3467,12 +3483,12 @@ class Regridder:
         fields: Sequence[Any],
         *,
         axis: int | tuple[int, ...],
-    ) -> tuple[list[Any], tuple[int, ...], tuple[int, ...], tuple[int, ...] | None, np.dtype[Any]]:
+    ) -> tuple[list[Any], tuple[int | float, ...], tuple[int, ...], tuple[int, ...] | None, np.dtype[Any]]:
         fields_seq = tuple(fields)
         if not fields_seq:
             raise ValueError("fields must not be empty")
         moved_list: list[Any] = []
-        ref_leading: tuple[int, ...] | None = None
+        ref_leading: tuple[int | float, ...] | None = None
         ref_expected: tuple[int, ...] | None = None
         ref_moved_back: tuple[int, ...] | None = None
         for idx, fld in enumerate(fields_seq):
@@ -3484,7 +3500,8 @@ class Regridder:
                 ref_expected = expected_shape
                 ref_moved_back = moved_back
             else:
-                if leading_shape != ref_leading:
+                assert ref_leading is not None
+                if not shapes_equal(leading_shape, ref_leading):
                     raise ValueError(
                         f"all fields must have identical non-horizontal shapes; "
                         f"field 0 has {ref_leading}, field {idx} has {leading_shape}"
@@ -3529,19 +3546,13 @@ class Regridder:
                 )
 
             out_dtype = self._regrid_output_dtype(work_dtype)
-            if leading_shape and 0 in leading_shape:
-                return tuple(
-                    _restore(np.empty(leading_shape + self.target_shape, dtype=out_dtype))
-                    for _ in range(n_fields)
-                )
-
             if any(_is_dask_array(m) for m in moved_list):
                 import dask.array as da
 
                 dask_inputs = [
                     m if _is_dask_array(m) else da.from_array(m, chunks=m.shape) for m in moved_list
                 ]
-                stacked_da = da.stack(dask_inputs, axis=0)
+                stacked_da = da.stack(dask_inputs, axis=0, allow_unknown_chunksizes=True)
                 resolved_cs = self._resolve_chunk_size(chunk_size)
                 out_da = self._regrid_lazy_values(
                     stacked_da,
@@ -3551,17 +3562,24 @@ class Regridder:
                 )
                 return tuple(_restore(out_da[i]) for i in range(n_fields))
 
+            concrete_leading = tuple(int(s) for s in leading_shape)
+            if concrete_leading and 0 in concrete_leading:
+                return tuple(
+                    _restore(np.empty(concrete_leading + self.target_shape, dtype=out_dtype))
+                    for _ in range(n_fields)
+                )
+
             use_direct_per_field = self._fpw is None and self._get_regular_into_geom() is not None
-            nlev = leading_shape[0] if leading_shape else 1
+            nlev = concrete_leading[0] if concrete_leading else 1
             eff_chunk_size = self._resolve_concrete_chunk_size(
                 chunk_size,
                 nlev=nlev,
                 itemsize=work_dtype.itemsize,
                 n_active_fields=n_fields,
             )
-            if eff_chunk_size is None or eff_chunk_size >= nlev or not leading_shape:
+            if eff_chunk_size is None or eff_chunk_size >= nlev or not concrete_leading:
                 out_stacked = np.empty(
-                    (n_fields, *leading_shape, *self.target_shape), dtype=out_dtype
+                    (n_fields, *concrete_leading, *self.target_shape), dtype=out_dtype
                 )
                 if use_direct_per_field:
                     for idx, m in enumerate(moved_list):
@@ -3579,7 +3597,7 @@ class Regridder:
                         )
                 else:
                     in_stacked = np.empty(
-                        (n_fields, *leading_shape, *expected_shape), dtype=work_dtype
+                        (n_fields, *concrete_leading, *expected_shape), dtype=work_dtype
                     )
                     for idx, m in enumerate(moved_list):
                         in_stacked[idx] = m
@@ -3593,7 +3611,7 @@ class Regridder:
                 return tuple(_restore(out_stacked[i]) for i in range(n_fields))
 
             outs = [
-                np.empty(leading_shape + self.target_shape, dtype=out_dtype)
+                np.empty(concrete_leading + self.target_shape, dtype=out_dtype)
                 for _ in range(n_fields)
             ]
             for k_start, k_stop, slabs in self.iter_regrid_fields_slabs(
@@ -3623,8 +3641,12 @@ class Regridder:
         Stacks ``(n_fields * slab_k, ...)`` per slab into one ``*_into`` / ``regrid_values``
         sweep, cutting CSR/plan table traversals from ``len(fields)`` to ``1``.
         """
-        moved_list, leading_shape, expected_shape, _, work_dtype = (
+        moved_list, raw_leading_shape, expected_shape, _, work_dtype = (
             self._prepare_multi_field_inputs(fields, axis=axis)
+        )
+        leading_shape = tuple(
+            require_known_size(s, label="iter_regrid_fields_slabs leading dim")
+            for s in raw_leading_shape
         )
         n_fields = len(moved_list)
         _, ranges, inner_leading = self._plan_slab_ranges(

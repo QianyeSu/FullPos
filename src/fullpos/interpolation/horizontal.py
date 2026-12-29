@@ -5,6 +5,13 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
+from .._dask_utils import (
+    from_array_matching_chunks,
+    rechunk_matching,
+    safe_prod,
+    safe_shape,
+    shapes_equal,
+)
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
     _infer_dataset_source_grid_fallback,
@@ -1193,9 +1200,10 @@ def _horizontal_interpolate(
         if is_dask_xarray(source_mask) or is_dask_array(source_mask):
             raise ValueError("Dask-backed source_mask is not supported; pass NumPy mask")
         axes = _normalize_axis(axis, values.ndim, len(source_shape))
-        lead_count = math.prod(
-            int(values.shape[i]) for i in range(values.ndim) if i not in axes
+        lead_count_opt = safe_prod(
+            tuple(values.shape[i] for i in range(values.ndim) if i not in axes)
         )
+        lead_count = 1 if lead_count_opt is None else lead_count_opt
         static_mask = _prepare_source_mask(
             source_mask,
             values_shape=values.shape,
@@ -1855,7 +1863,7 @@ def _validate_horizontal_request(
     resolved_pl = _resolve_source_pl(source_pl=source_pl, source_grid=source_grid, attrs=None)
     if is_dask_array(values):
         arr_ndim = values.ndim
-        arr_shape = tuple(int(d) for d in values.shape)
+        arr_shape: tuple[int | float, ...] = safe_shape(values.shape)
     else:
         arr = np.asarray(values)
         arr_ndim = arr.ndim
@@ -2247,7 +2255,7 @@ def _rotate_field_tuple(
                     f"all fields must have matching dimensions, got {ref_da.dims} and {f.dims}"
                 )
             f_aligned = f if f.dims == ref_da.dims else f.transpose(*ref_da.dims)
-            if f_aligned.shape != ref_da.shape:
+            if not shapes_equal(f_aligned.shape, ref_da.shape):
                 raise ValueError(
                     f"all fields must have matching shapes, got {ref_da.shape} and {f_aligned.shape}"
                 )
@@ -2292,13 +2300,13 @@ def _rotate_field_tuple(
                     for i in range(len(aligned_fields))
                 ]
         ref = next((r for r in raws if is_dask_array(r)), raws[0])
-        if any(r.shape != ref.shape for r in raws):
+        if any(not shapes_equal(r.shape, ref.shape) for r in raws):
             raise ValueError(f"all fields must have matching shapes, got {[r.shape for r in raws]}")
         dask_inputs = [
-            r if is_dask_array(r) else da.from_array(np.asarray(r), chunks=ref.chunks)
+            r if is_dask_array(r) else from_array_matching_chunks(r, ref.chunks)
             for r in raws
         ]
-        if c_arr.ndim >= 1 and ref.ndim >= c_arr.ndim and ref.shape[-c_arr.ndim :] == c_arr.shape:
+        if c_arr.ndim >= 1 and ref.ndim >= c_arr.ndim and shapes_equal(ref.shape[-c_arr.ndim :], c_arr.shape):
             eff_hndim = c_arr.ndim
         else:
             eff_hndim = next(
@@ -2315,10 +2323,7 @@ def _rotate_field_tuple(
             if rechunk_spec:
                 dask_inputs = [inp.rechunk(rechunk_spec) for inp in dask_inputs]
         ref_chunks = dask_inputs[0].chunks
-        dask_inputs = [
-            inp if inp.chunks == ref_chunks else inp.rechunk(ref_chunks)
-            for inp in dask_inputs
-        ]
+        dask_inputs = [rechunk_matching(inp, ref_chunks) for inp in dask_inputs]
         out_dtype = (
             np.dtype(np.float32)
             if all(np.dtype(inp.dtype) == np.float32 for inp in dask_inputs)
@@ -2328,7 +2333,7 @@ def _rotate_field_tuple(
             inp if np.dtype(inp.dtype) == out_dtype else inp.astype(out_dtype)
             for inp in dask_inputs
         ]
-        stacked = da.stack(dask_inputs, axis=0).rechunk({0: -1})
+        stacked = da.stack(dask_inputs, axis=0, allow_unknown_chunksizes=True).rechunk({0: -1})
 
         def _rot_block(blk: np.ndarray) -> np.ndarray:
             if blk.size == 0:

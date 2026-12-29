@@ -29,6 +29,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from ._dask_utils import (
+    is_unknown_size,
+    rechunk_matching,
+    safe_max_chunk,
+    shapes_equal,
+)
 from ._grid_utils import (
     _chunk_slices,
     _horizontal_shape,
@@ -3384,8 +3390,9 @@ class LamSpectralTransform:
             rechunk_spec[darr.ndim - 2] = -1
         if len(darr.chunks[-1]) > 1:
             rechunk_spec[darr.ndim - 1] = -1
-        lead_0 = int(darr.shape[0]) if darr.ndim >= 3 else 1
-        if darr.ndim >= 3 and lead_0 > 1:
+        raw_lead_0 = darr.shape[0] if darr.ndim >= 3 else 1
+        lead_0 = 1 if is_unknown_size(raw_lead_0) else int(raw_lead_0)
+        if darr.ndim >= 3 and not is_unknown_size(raw_lead_0) and lead_0 > 1:
             op_profile = _lam_operator_cost_profile(
                 self.nx,
                 self.ny,
@@ -3404,7 +3411,8 @@ class LamSpectralTransform:
                 chunk_size=chunk_size,
                 operator=op_profile,
             )
-            if chunk_size is not None and eff_k < max(darr.chunks[0]):
+            max_c0 = safe_max_chunk(darr.chunks[0])
+            if chunk_size is not None and max_c0 is not None and eff_k < max_c0:
                 rechunk_spec[0] = eff_k
         else:
             _validate_chunk_size_arg(chunk_size, max(1, lead_0))
@@ -3517,12 +3525,12 @@ class LamSpectralTransform:
         else:
             u_d_in = arrays[0] if is_dask_array(arrays[0]) else dask_da.from_array(np.asarray(arrays[0]))
             v_d_in = arrays[1] if is_dask_array(arrays[1]) else dask_da.from_array(np.asarray(arrays[1]))
-            if u_d_in.ndim < 2 or u_d_in.shape != v_d_in.shape:
+            if u_d_in.ndim < 2 or not shapes_equal(u_d_in.shape, v_d_in.shape):
                 raise ValueError(err_msg)
             d_in, u_dt = self._rechunk_ci(
                 u_d_in, chunk_size=chunk_size, op_name=op_name, n_active_fields=n_active_fields
             )
-            v_d = v_d_in.rechunk(d_in.chunks)
+            v_d = rechunk_matching(v_d_in, d_in.chunks)
             out_dtype = (
                 np.dtype(np.float32) if (u_dt == np.float32 and v_d.dtype == np.float32) else np.dtype(np.float64)
             )

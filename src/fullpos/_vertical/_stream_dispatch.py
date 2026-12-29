@@ -16,6 +16,13 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from .._dask_utils import (
+    dim_sizes_equal as _dim_sizes_equal,
+    is_unknown_size,
+    require_known_size,
+    safe_first_chunk,
+    shapes_equal as _shapes_equal,
+)
 from .._resource_budget import (
     _DEFAULT_PLANNER_POLICY,
     OperatorCostProfile,
@@ -191,8 +198,10 @@ def _detect_lazy_vertical_chunks(
             continue
         v_chunks = da_chunks[dims.index(vdim)]
         if v_chunks:
-            sc = max(1, int(v_chunks[0]))
-            storage_chunk_levels = sc if storage_chunk_levels is None else min(storage_chunk_levels, sc)
+            first_c = safe_first_chunk(v_chunks)
+            if first_c is not None:
+                sc = max(1, first_c)
+                storage_chunk_levels = sc if storage_chunk_levels is None else min(storage_chunk_levels, sc)
             if len(v_chunks) > 1:
                 has_lazy_v = True
     return has_lazy_v, storage_chunk_levels
@@ -341,9 +350,13 @@ def resolve_leading_slab_chunks(
     eff_policy = policy_obj if policy_obj is not None else _DEFAULT_PLANNER_POLICY
     per_worker_budget = _resolve_per_worker_budget_bytes(eff_budget)
 
-    nlev = max(1, int(obj.sizes[vdim])) if (vdim is not None and vdim in obj.dims) else 1
+    raw_nlev = obj.sizes[vdim] if (vdim is not None and vdim in obj.dims) else 1
+    raw_total = getattr(obj, "size", 0)
+    if is_unknown_size(raw_nlev) or is_unknown_size(raw_total):
+        return None
+    nlev = max(1, int(raw_nlev))
     eff_nout = max(1, int(nout)) if nout is not None else nlev
-    total_size = int(getattr(obj, "size", 0))
+    total_size = int(raw_total)
     ncol = max(1, total_size // nlev) if total_size > 0 else 0
     if ncol <= 1:
         return None
@@ -444,7 +457,10 @@ def resolve_leading_slab_chunks(
     auto: dict[str, int] = {}
     remaining_inner = 1
     for dim_str in reversed(leading_dims):
-        size = int(obj.sizes[dim_str])
+        raw_sz = obj.sizes[dim_str]
+        if is_unknown_size(raw_sz):
+            continue
+        size = int(raw_sz)
         if size * remaining_inner <= target_cols:
             remaining_inner *= size
         else:
@@ -472,8 +488,10 @@ def resolve_interp_streaming_plan(
     """Decide whether to stream vertically and/or slab horizontally."""
     v_chunk_explicit, lead_chunks = parse_chunks_arg(chunks, vdim)
     has_lazy_v, storage_chunk_levels = _detect_lazy_vertical_chunks((obj, *extra_arrays), vdim)
-    nlev = max(1, int(obj.sizes[vdim])) if vdim in obj.dims else 1
-    total_size = int(getattr(obj, "size", 0))
+    raw_nlev = obj.sizes[vdim] if vdim in obj.dims else 1
+    raw_total = getattr(obj, "size", 0)
+    nlev = 1 if is_unknown_size(raw_nlev) else max(1, int(raw_nlev))
+    total_size = 0 if is_unknown_size(raw_total) else int(raw_total)
     ncol = max(1, total_size // nlev) if total_size > 0 else 0
     itemsize = max(1, int(getattr(getattr(obj, "dtype", None), "itemsize", 8)))
 
@@ -941,19 +959,6 @@ def validate_same_coords(a: xr.DataArray, b: xr.DataArray, *, label: str = "u an
                 raise ValueError(f"{label} coordinate {dim!r} must match")
 
 
-def _dim_sizes_equal(a: Any, b: Any) -> bool:
-    """Compare two dimension sizes, treating ``(nan, nan)`` from unknown Dask chunks as equal."""
-    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
-        return True
-    return bool(a == b)
-
-
-def _shapes_equal(shape_a: tuple[Any, ...], shape_b: tuple[Any, ...]) -> bool:
-    return len(shape_a) == len(shape_b) and all(
-        _dim_sizes_equal(a, b) for a, b in zip(shape_a, shape_b)
-    )
-
-
 def validate_matching_field(
     field: Any,
     reference: xr.DataArray,
@@ -1184,7 +1189,10 @@ def resolve_hybrid_target_geometry(
     hybrid_dim = _find_hybrid_dim(reference)
     if hybrid_dim is None:
         raise ValueError("data array does not have a supported hybrid/model-level dimension")
-    expected_half_levels = int(reference.sizes[hybrid_dim]) + 1
+    expected_half_levels = require_known_size(
+        reference.sizes[hybrid_dim],
+        label=f"hybrid dimension {hybrid_dim!r}",
+    ) + 1
     ds_ctx = values if is_dataset(values) else None
     resolved = _resolve_hybrid_coeffs_from_context(
         reference,
@@ -1279,7 +1287,7 @@ def resolve_vertical_dataset_selection(
                 raise ValueError(
                     f"dataset variable {name!r} does not contain vertical dimension {vdim!r}"
                 )
-            if da.sizes[vdim] != reference.sizes[vdim]:
+            if not _dim_sizes_equal(da.sizes[vdim], reference.sizes[vdim]):
                 raise ValueError(
                     f"dataset variable {name!r} has {vdim}={da.sizes[vdim]}, expected {reference.sizes[vdim]}"
                 )
@@ -1790,7 +1798,7 @@ def apply_column_pressure_wind_pair(
     lazy_kernel_name: str | None = None,
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Shared driver for paired ``(u, v)`` wind interpolation via native ``PPUV`` kernels."""
-    if u.dims != v.dims or u.shape != v.shape:
+    if u.dims != v.dims or not _shapes_equal(u.shape, v.shape):
         raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
     validate_same_coords(u, v)
     out_dims = tuple(target_dim if dim == hybrid_dim else str(dim) for dim in u.dims)

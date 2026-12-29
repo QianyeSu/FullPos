@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
+from ._dask_utils import is_unknown_size, safe_max_chunk
 from ._grid_utils import _chunk_slices
 from ._resource_budget import (
     OperatorCostProfile,
@@ -327,8 +328,9 @@ def _run_ezone_lazy_slabbed(
     if len(darr.chunks[-1]) > 1:
         rechunk_spec[darr.ndim - 1] = -1
 
-    lead_0 = int(darr.shape[0]) if darr.ndim >= 3 else 1
-    if darr.ndim >= 3 and lead_0 > 1:
+    raw_lead_0 = darr.shape[0] if darr.ndim >= 3 else 1
+    lead_0 = 1 if is_unknown_size(raw_lead_0) else int(raw_lead_0)
+    if darr.ndim >= 3 and not is_unknown_size(raw_lead_0) and lead_0 > 1:
         op_profile = _ezone_operator_cost_profile(op_ny, op_nx, work_dtype.itemsize, name=op_name)
         eff_k = resolve_slab_chunk_size(
             lead_0,
@@ -338,7 +340,8 @@ def _run_ezone_lazy_slabbed(
             chunk_size=chunk_size,
             operator=op_profile,
         )
-        if chunk_size is not None and eff_k < max(darr.chunks[0]):
+        max_c0 = safe_max_chunk(darr.chunks[0])
+        if chunk_size is not None and max_c0 is not None and eff_k < max_c0:
             rechunk_spec[0] = eff_k
     else:
         _validate_chunk_size_arg(chunk_size, max(1, lead_0))

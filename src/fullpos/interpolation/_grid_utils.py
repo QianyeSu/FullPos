@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._dask_utils import has_unknown_size, safe_prod
 from .._grid_utils import (
     _extract_cubed_sphere_da_dims,
     _leading_coords,
@@ -399,7 +400,7 @@ def _align_labeled_mask(
     mask_da: xr.DataArray,
     *,
     expected_shape: tuple[int, ...],
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
     hdims: tuple[str, ...] | None = None,
     leading_dims: list[str] | tuple[str, ...] | None = None,
     grid: Any = None,
@@ -429,7 +430,12 @@ def _align_labeled_mask(
             import dask.array as lazy_mod
 
             return lazy_mod.broadcast_to(raw[idx], full_shape)
-        return np.ascontiguousarray(np.broadcast_to(raw[idx], full_shape))
+        if has_unknown_size(full_shape):
+            raise ValueError(
+                f"Cannot broadcast eager mask to shape with unknown dimensions: {full_shape}"
+            )
+        concrete_full = tuple(int(s) for s in full_shape)
+        return np.ascontiguousarray(np.broadcast_to(raw[idx], concrete_full))
 
     if leading_dims is not None and hdims is not None:
         target_order = (*leading_dims, *hdims)
@@ -487,7 +493,7 @@ def _prepare_horiz_batch_mask(
     raw_mask,
     *,
     src_shape: tuple[int, ...],
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
     n_src: int,
     axis: int | tuple[int, ...] = -1,
     da_dims: tuple[str, ...] | None = None,
@@ -531,7 +537,7 @@ def _prepare_horiz_batch_mask(
         return coerce_bool_mask(arr_in, name="src_mask").reshape(out_shape)
 
     full_expected = leading_shape + src_shape
-    nfields = 1 if not leading_shape else int(np.prod(leading_shape))
+    nfields = 1 if not leading_shape else safe_prod(leading_shape)
 
     if not is_da_mask and da_dims is None:
         hndim = len(src_shape)
@@ -544,7 +550,7 @@ def _prepare_horiz_batch_mask(
                     pass
                 else:
                     return _as_bool_flat(moved_m, (n_src,))
-        if leading_shape and m.ndim == len(full_expected):
+        if leading_shape and nfields is not None and m.ndim == len(full_expected):
             norm_axes = _normalize_axis(axis, m.ndim, hndim)
             if norm_axes != tuple(range(len(leading_shape), m.ndim)):
                 try:
@@ -558,11 +564,15 @@ def _prepare_horiz_batch_mask(
     if m.shape == src_shape or m.shape == (n_src,):
         return _as_bool_flat(m, (n_src,))
 
-    if leading_shape and (
-        m.shape == full_expected
-        or m.shape == (nfields, n_src)
-        or m.shape == (*leading_shape, n_src)
-        or m.shape == (nfields, *src_shape)
+    if (
+        leading_shape
+        and nfields is not None
+        and (
+            m.shape == full_expected
+            or m.shape == (nfields, n_src)
+            or m.shape == (*leading_shape, n_src)
+            or m.shape == (nfields, *src_shape)
+        )
     ):
         return _as_bool_flat(m, (nfields, n_src))
 

@@ -29,6 +29,14 @@ import weakref
 
 import numpy as np
 
+from ._dask_utils import (
+    from_array_matching_chunks,
+    rechunk_matching,
+    require_known_size,
+    safe_prod,
+    safe_shape,
+    shapes_equal,
+)
 from ._grid_utils import _chunk_slices
 from ._mask_validation import coerce_bool_mask
 from ._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
@@ -356,12 +364,12 @@ def _prepare_mask(
     raw_mask,
     *,
     horiz_shape: tuple[int, ...],
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
     npoints: int,
     axes: tuple[int, ...] | None = None,
     leading_dims: list[str] | None = None,
     hdims: tuple[str, ...] | None = None,
-    orig_shape: tuple[int, ...] | None = None,
+    orig_shape: tuple[int | float, ...] | None = None,
     perm: tuple[int, ...] | None = None,
     orig_horiz_shape: tuple[int, ...] | None = None,
     spatial_perm: tuple[int, ...] | None = None,
@@ -381,28 +389,30 @@ def _prepare_mask(
     else:
         m = np.asarray(raw_mask)
         if axes is None:
-            if orig_shape is not None and m.shape == orig_shape:
+            if orig_shape is not None and shapes_equal(m.shape, orig_shape):
                 if perm is not None:
                     m = np.transpose(m, perm)
-            elif orig_horiz_shape is not None and m.shape == orig_horiz_shape:
+            elif orig_horiz_shape is not None and shapes_equal(m.shape, orig_horiz_shape):
                 if spatial_perm is not None:
                     m = np.transpose(m, spatial_perm)
 
-    nfields = 1 if not leading_shape else int(np.prod(leading_shape))
+    nfields = 1 if not leading_shape else safe_prod(leading_shape)
     full_expected = leading_shape + horiz_shape
 
     if axes is not None:
         canonical_axes = tuple(range(len(leading_shape), len(leading_shape) + len(axes)))
         if axes != canonical_axes and m.ndim == len(full_expected):
             moved_m, _, _ = _move_to_end(m, axes)
-            if moved_m.shape == full_expected:
+            if shapes_equal(moved_m.shape, full_expected) and nfields is not None:
                 out_shape = (npoints,) if not leading_shape else (nfields, npoints)
                 return coerce_bool_mask(moved_m, name="src_mask").reshape(out_shape)
 
-    if m.shape == horiz_shape or m.shape == (npoints,):
+    if shapes_equal(m.shape, horiz_shape) or shapes_equal(m.shape, (npoints,)):
         return coerce_bool_mask(m, name="src_mask").reshape((npoints,))
 
-    if leading_shape and (m.shape == full_expected or m.shape == (nfields, npoints)):
+    if leading_shape and nfields is not None and (
+        shapes_equal(m.shape, full_expected) or shapes_equal(m.shape, (nfields, npoints))
+    ):
         return coerce_bool_mask(m, name="src_mask").reshape((nfields, npoints))
 
     raise ValueError(
@@ -665,7 +675,7 @@ def _run_nabla_operator(
     target_dims: tuple[str, ...] | None = None
     axes: tuple[int, ...] | None = None
     inv_perm: tuple[int, ...] | None = None
-    da_orig_shape: tuple[int, ...] | None = None
+    da_orig_shape: tuple[int | float, ...] | None = None
     da_perm: tuple[int, ...] | None = None
     da_orig_horiz_shape: tuple[int, ...] | None = None
     da_spatial_perm: tuple[int, ...] | None = None
@@ -677,16 +687,20 @@ def _run_nabla_operator(
         hdims, leading_dims = _extract_da_horiz_dims(
             primary, grid=resolved, expected_shape=expected_shape
         )
-        eff_shape = tuple(int(primary.sizes[d]) for d in hdims)
+        eff_shape = tuple(
+            require_known_size(primary.sizes[d], label=f"horizontal dimension {d!r}") for d in hdims
+        )
         target_dims = (*leading_dims, *hdims)
-        da_orig_shape = tuple(int(s) for s in primary.shape)
+        da_orig_shape = safe_shape(primary.shape)
         da_perm = (
             None
             if primary.dims == target_dims
             else tuple(primary.dims.index(d) for d in target_dims)
         )
         orig_hdims = tuple(d for d in primary.dims if d in hdims)
-        da_orig_horiz_shape = tuple(int(primary.sizes[d]) for d in orig_hdims)
+        da_orig_horiz_shape = tuple(
+            require_known_size(primary.sizes[d], label=f"horizontal dimension {d!r}") for d in orig_hdims
+        )
         da_spatial_perm = (
             None
             if orig_hdims == hdims
@@ -701,12 +715,12 @@ def _run_nabla_operator(
                 raw_list.append(t_da.data)
             else:
                 raw = inp if is_dask_array(inp) else np.asarray(inp)
-                if tuple(raw.shape) != da_orig_shape:
+                if not shapes_equal(raw.shape, da_orig_shape):
                     raise ValueError(f"u shape {da_orig_shape} must match v shape {tuple(raw.shape)}")
                 if da_perm is not None:
                     raw = raw.transpose(da_perm) if is_dask_array(raw) else np.transpose(raw, da_perm)
                 raw_list.append(raw)
-        if len(raw_list) == 2 and raw_list[0].shape != raw_list[1].shape:
+        if len(raw_list) == 2 and not shapes_equal(raw_list[0].shape, raw_list[1].shape):
             raise ValueError(f"u shape {raw_list[0].shape} must match v shape {raw_list[1].shape}")
         moved_raws = tuple(raw_list)
         leading_shape = moved_raws[0].shape[: len(leading_dims)]
@@ -714,9 +728,10 @@ def _run_nabla_operator(
     else:
         raw0 = inputs[0] if is_dask_array(inputs[0]) else np.asarray(inputs[0])
         if expected_shape is None:
-            eff_shape = (int(raw0.shape[-1]),)
+            n_last = require_known_size(raw0.shape[-1], label="horizontal dimension")
+            eff_shape = (n_last,)
             axes = (raw0.ndim - 1,)
-            npoints = int(raw0.shape[-1])
+            npoints = n_last
         else:
             npoints = int(np.prod(expected_shape))
             axes, eff_shape = _resolve_axes(raw0, expected_shape, npoints, axis)
@@ -733,14 +748,14 @@ def _run_nabla_operator(
                 raise ValueError(f"input dims {template_da.dims!r} incompatible with {target_dims!r}")
             t_da = template_da if template_da.dims == target_dims else template_da.transpose(*target_dims)
             mv_i = t_da.data
-            if mv0.shape != mv_i.shape:
+            if not shapes_equal(mv0.shape, mv_i.shape):
                 raise ValueError(f"u shape {mv0.shape} must match v shape {mv_i.shape}")
             moved_list.append(mv_i)
             inv_perm = None
         else:
             for inp in inputs[1:]:
                 raw = inp if is_dask_array(inp) else np.asarray(inp)
-                if raw.shape != raw0.shape:
+                if not shapes_equal(raw.shape, raw0.shape):
                     raise ValueError(f"u shape {raw0.shape} must match v shape {raw.shape}")
                 mv_i, _, _ = _move_to_end(raw, axes, is_dask=is_dask_array(raw))
                 moved_list.append(mv_i)
@@ -751,7 +766,8 @@ def _run_nabla_operator(
         if all(np.dtype(r.dtype) == np.float32 for r in moved_raws)
         else np.dtype(np.float64)
     )
-    nfields = 1 if not leading_shape else int(np.prod(leading_shape))
+    nfields_opt = 1 if not leading_shape else safe_prod(leading_shape)
+    nfields = 1 if nfields_opt is None else nfields_opt
     op_profile = _nabla_operator_cost_profile(
         op_name,
         npoints=npoints,
@@ -801,9 +817,9 @@ def _run_nabla_operator(
         d_inputs: list[Any] = []
         for raw in moved_raws:
             if is_dask_array(raw):
-                d_arr = raw if raw.chunks == target_chunks else raw.rechunk(target_chunks)
+                d_arr = rechunk_matching(raw, target_chunks)
             else:
-                d_arr = dask_da.from_array(raw, chunks=target_chunks)
+                d_arr = from_array_matching_chunks(raw, target_chunks)
             d_inputs.append(d_arr)
 
         d_lead_ndim = d_inputs[0].ndim - n_tail
@@ -811,7 +827,7 @@ def _run_nabla_operator(
         d_mask: Any = None
         if per_field_mask and merged_mask is not None:
             m_shaped = merged_mask.reshape(leading_shape + eff_shape)
-            d_mask = dask_da.from_array(m_shaped, chunks=d_inputs[0].chunks)
+            d_mask = from_array_matching_chunks(m_shaped, d_inputs[0].chunks)
 
         def _lazy_block(*blocks: np.ndarray) -> np.ndarray:
             if d_mask is not None:

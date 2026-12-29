@@ -9,6 +9,14 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
+from .._dask_utils import (
+    from_array_matching_chunks,
+    has_unknown_size,
+    rechunk_matching,
+    require_known_size,
+    safe_prod,
+    safe_shape,
+)
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
     _infer_dataset_source_grid_fallback,
@@ -401,9 +409,8 @@ def _run_horiz_lazy_array(
             aux_np = np.asarray(aux)
             if inv_perm is not None:
                 aux_np = aux_np.transpose(perm)
-            aux_da = da.from_array(aux_np, chunks=moved.chunks)
-        if aux_da.chunks != moved.chunks:
-            aux_da = aux_da.rechunk(moved.chunks)
+            aux_da = from_array_matching_chunks(aux_np, moved.chunks)
+        aux_da = rechunk_matching(aux_da, moved.chunks)
         aligned_aux.append(aux_da)
 
     def _wrapped_block(blk: np.ndarray, *aux_blks: np.ndarray) -> np.ndarray:
@@ -924,7 +931,7 @@ def _dispatch_horiz_masked_values(
         eff_src_shape = _resolve_input_horiz_shape(values.shape, src_shape, src_parsed, axis)
         axes = _resolve_horizontal_axes(values, eff_src_shape, axis)
         leading_axes = tuple(i for i in range(values.ndim) if i not in axes)
-        leading_shape = tuple(int(values.shape[i]) for i in leading_axes)
+        leading_shape = safe_shape(tuple(values.shape[i] for i in leading_axes))
         mask_arg = _prepare_conservative_mask(
             raw_mask,
             src_shape=eff_src_shape,
@@ -934,9 +941,10 @@ def _dispatch_horiz_masked_values(
             grid=src_parsed,
         )
         aux_lead: tuple[Any, ...] = ()
-        if mask_arg is not None and mask_arg.ndim >= 2:
+        if mask_arg is not None and mask_arg.ndim >= 2 and not has_unknown_size(leading_shape):
             perm = leading_axes + axes
-            mask_moved = mask_arg.reshape((*leading_shape, *eff_src_shape))
+            concrete_lead = tuple(int(s) for s in leading_shape)
+            mask_moved = mask_arg.reshape((*concrete_lead, *eff_src_shape))
             if perm != tuple(range(values.ndim)):
                 inv_perm = tuple(perm.index(i) for i in range(values.ndim))
                 mask_aux = mask_moved.transpose(inv_perm)
@@ -1544,7 +1552,7 @@ def _resolve_hybrid_sp_layout(
     *,
     ak: np.ndarray,
     bk: np.ndarray,
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
     horiz_ndim: int,
     lev_pos: int | None,
     src_shape: tuple[int, ...],
@@ -1570,24 +1578,24 @@ def _resolve_hybrid_sp_layout(
     if lev_pos is None:
         nlev = 1
         inner_stride = 1
-        outer_inner_shape: tuple[int, ...] = ()
+        outer_inner_shape: tuple[int | float, ...] = ()
     else:
-        nlev = int(leading_shape[lev_pos])
+        nlev = require_known_size(leading_shape[lev_pos], label="level axis")
         if da.size != nlev:
             raise ValueError(
                 f"level axis size {nlev} does not match hybrid layer count {da.size}"
             )
-        inner_stride = (
-            int(np.prod(leading_shape[lev_pos + 1 :]))
-            if lev_pos + 1 < len(leading_shape)
-            else 1
-        )
+        inner_prod = safe_prod(leading_shape[lev_pos + 1 :]) if lev_pos + 1 < len(leading_shape) else 1
+        inner_stride = 1 if inner_prod is None else inner_prod
         outer_inner_shape = leading_shape[:lev_pos] + leading_shape[lev_pos + 1 :]
 
     if sp_vals.shape == src_shape or sp_vals.shape == (n_src,):
         sp_flat = sp_vals.reshape((n_src,))
     else:
-        expected_shape = outer_inner_shape + src_shape
+        concrete_outer = tuple(
+            require_known_size(s, label="surface_pressure leading dim") for s in outer_inner_shape
+        )
+        expected_shape = concrete_outer + src_shape
         sp_b = sp_vals if sp_vals.shape == expected_shape else np.broadcast_to(sp_vals, expected_shape)
         sp_flat = sp_b.reshape((-1, n_src))
     return sp_flat, da, db, nlev, inner_stride
@@ -1596,21 +1604,25 @@ def _resolve_hybrid_sp_layout(
 def _resolve_level_axis_in_leading(
     ndim: int,
     leading_axes: list[int] | tuple[int, ...],
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
     level_axis: int | None,
 ) -> tuple[int | None, int | None, int]:
     """Resolve hybrid level axis in original and leading-only coordinates."""
     if level_axis is None:
         if not leading_shape:
             return None, None, 1
-        return int(leading_axes[-1]), len(leading_shape) - 1, int(leading_shape[-1])
+        return (
+            int(leading_axes[-1]),
+            len(leading_shape) - 1,
+            require_known_size(leading_shape[-1], label="level axis"),
+        )
     ax = int(level_axis) + ndim if int(level_axis) < 0 else int(level_axis)
     if ax < 0 or ax >= ndim:
         raise ValueError(f"level_axis={level_axis!r} is out of bounds for ndim={ndim}")
     if ax not in leading_axes:
         raise ValueError(f"level_axis={level_axis!r} overlaps horizontal axis")
     mapped_ax = list(leading_axes).index(ax)
-    return ax, mapped_ax, int(leading_shape[mapped_ax])
+    return ax, mapped_ax, require_known_size(leading_shape[mapped_ax], label="level axis")
 
 
 def _block_hybrid_layout(
@@ -2449,7 +2461,7 @@ def mass_weighted_conservative_interpolate(
             raise ValueError("Dask-backed dp is not supported yet; pass NumPy dp")
         axes = _resolve_horizontal_axes(values, src_shape, axis)
         leading_axes = tuple(i for i in range(values.ndim) if i not in axes)
-        leading_shape = tuple(int(values.shape[i]) for i in leading_axes)
+        leading_shape = safe_shape(tuple(values.shape[i] for i in leading_axes))
         perm = leading_axes + axes
         inv_perm = (
             None
@@ -2481,10 +2493,12 @@ def mass_weighted_conservative_interpolate(
                 has_aux_dp = True
             elif (
                 leading_shape
+                and not has_unknown_size(leading_shape)
                 and dp_np.ndim >= len(src_shape)
                 and dp_np.shape[-len(src_shape) :] == src_shape
             ):
-                dp_b = np.broadcast_to(dp_np, leading_shape + src_shape)
+                concrete_lead = tuple(int(s) for s in leading_shape)
+                dp_b = np.broadcast_to(dp_np, concrete_lead + src_shape)
                 dp_aux = dp_b if inv_perm is None else np.transpose(dp_b, inv_perm)
                 aux_list.append(dp_aux)
                 has_aux_dp = True
@@ -2541,8 +2555,9 @@ def mass_weighted_conservative_interpolate(
             axis=axis,
             grid=src_parsed,
         )
-        if mask_arg_d is not None and mask_arg_d.ndim >= 2:
-            m_moved = mask_arg_d.reshape((*leading_shape, *src_shape))
+        if mask_arg_d is not None and mask_arg_d.ndim >= 2 and not has_unknown_size(leading_shape):
+            concrete_lead = tuple(int(s) for s in leading_shape)
+            m_moved = mask_arg_d.reshape((*concrete_lead, *src_shape))
             m_aux = m_moved if inv_perm is None else np.transpose(m_moved, inv_perm)
             aux_list.append(m_aux)
             has_aux_mask = True

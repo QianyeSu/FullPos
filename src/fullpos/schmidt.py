@@ -28,6 +28,13 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
+from ._dask_utils import (
+    rechunk_matching,
+    safe_max_chunk,
+    safe_prod,
+    safe_shape,
+    shapes_equal,
+)
 from ._grid_utils import (
     _chunk_slices,
     _horizontal_shape,
@@ -292,11 +299,12 @@ def _resolve_view_chunk_size(
     chunk_size: int | Literal["auto"] | None,
     operator: OperatorCostProfile,
     is_dask: bool,
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
 ) -> int:
-    nfields = math.prod(leading_shape) if leading_shape else 1
+    nfields_opt = safe_prod(leading_shape) if leading_shape else 1
+    nfields = 1 if nfields_opt is None else nfields_opt
     storage_chunk = (
-        int(max(moved.chunks[0])) if (is_dask and moved.ndim == hndim + 1) else None
+        safe_max_chunk(moved.chunks[0]) if (is_dask and moved.ndim == hndim + 1) else None
     )
     arrays = (moved, *others)
     already_contiguous = not is_dask and all(
@@ -570,8 +578,10 @@ def _run_slabbed_pair(
 
 def _rechunk_for_schmidt(d_in: Any, src_hndim: int, eff_chunk: int) -> Any:
     spec: dict[int, int] = {d_in.ndim - src_hndim + i: -1 for i in range(src_hndim)}
-    if d_in.ndim == src_hndim + 1 and eff_chunk > 0 and max(d_in.chunks[0]) > eff_chunk:
-        spec[0] = int(eff_chunk)
+    if d_in.ndim == src_hndim + 1 and eff_chunk > 0:
+        max_c0 = safe_max_chunk(d_in.chunks[0])
+        if max_c0 is not None and max_c0 > eff_chunk:
+            spec[0] = int(eff_chunk)
     return d_in.rechunk(spec)
 
 
@@ -616,7 +626,7 @@ def _map_blocks_schmidt_pair(
     u_d_in = u_raw if is_dask_array(u_raw) else dask_da.from_array(np.asarray(u_raw), chunks=-1)
     v_d_in = v_raw if is_dask_array(v_raw) else dask_da.from_array(np.asarray(v_raw), chunks=-1)
     u_ready = _rechunk_for_schmidt(u_d_in, src_hndim, eff_chunk)
-    v_ready = v_d_in.rechunk(u_ready.chunks)
+    v_ready = rechunk_matching(v_d_in, u_ready.chunks)
     lead_chunks = u_ready.chunks if src_hndim == 0 else u_ready.chunks[:-src_hndim]
     tgt_chunks = tuple((int(dim),) for dim in out_cols)
     kwargs: dict[str, Any] = {
@@ -993,7 +1003,7 @@ def schmidt_rotate_winds(
         v_moved, v_lead, v_axes, v_inv_perm, v_dt, _, v_da, v_is_dask = _prepare_grid_view(
             v, g, axis=axis
         )
-        if u_lead != v_lead or u_axes != v_axes:
+        if not shapes_equal(u_lead, v_lead) or u_axes != v_axes:
             raise ValueError(f"u leading shape {u_lead} does not match v leading shape {v_lead}")
         work_dtype = (
             np.dtype(np.float32) if (u_dt == np.float32 and v_dt == np.float32) else np.dtype(np.float64)
@@ -1097,18 +1107,18 @@ def schmidt_rotate_winds(
     v_is_dask = is_dask_array(v_raw)
     u_obj: Any = u_raw if u_is_dask else np.asarray(u_raw)
     v_obj: Any = v_raw if v_is_dask else np.asarray(v_raw)
-    if u_obj.shape != v_obj.shape:
+    if not shapes_equal(u_obj.shape, v_obj.shape):
         raise ValueError(f"u shape {u_obj.shape} does not match v shape {v_obj.shape}")
     pt_shape = ca.shape
     pt_ndim = len(pt_shape)
     if pt_ndim > 0 and (
-        u_obj.ndim < pt_ndim or tuple(int(s) for s in u_obj.shape[-pt_ndim:]) != pt_shape
+        u_obj.ndim < pt_ndim or not shapes_equal(u_obj.shape[-pt_ndim:], pt_shape)
     ):
         raise ValueError(f"u/v trailing shape must match coordinate shape {pt_shape}, got {u_obj.shape}")
     work_dtype = (
         np.dtype(np.float32) if (u_obj.dtype == np.float32 and v_obj.dtype == np.float32) else np.dtype(np.float64)
     )
-    u_lead = tuple(int(s) for s in u_obj.shape[: u_obj.ndim - pt_ndim])
+    u_lead = safe_shape(u_obj.shape[: u_obj.ndim - pt_ndim])
     eff_chunk = _resolve_view_chunk_size(
         u_obj,
         v_obj,
@@ -1166,10 +1176,11 @@ def schmidt_rotate_winds(
             blk_fn=_rot_pt_blk,
         )
     else:
+        concrete_u_lead = tuple(int(s) for s in u_lead)
         uo_end, vo_end = _run_slabbed_pair(
             np.asarray(u_obj),
             np.asarray(v_obj),
-            u_lead,
+            concrete_u_lead,
             ca.size,
             ca.size,
             work_dtype,
@@ -1745,7 +1756,7 @@ def schmidt_spectral_regrid_vector(
     v_moved, v_lead, v_axes, _, v_dt, _, v_da, v_is_dask = _prepare_grid_view(
         v, src_g, axis=axis
     )
-    if u_lead != v_lead or u_axes != v_axes:
+    if not shapes_equal(u_lead, v_lead) or u_axes != v_axes:
         raise ValueError(f"u leading shape {u_lead} does not match v leading shape {v_lead}")
     work_dtype = (
         np.dtype(np.float32) if (u_dt == np.float32 and v_dt == np.float32) else np.dtype(np.float64)

@@ -31,6 +31,11 @@ from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
 
+from .._dask_utils import (
+    from_array_matching_chunks,
+    rechunk_matching,
+    shapes_equal,
+)
 from .._grid_utils import (
     _effective_dataset_var_source_grid,
     _grid_name,
@@ -287,7 +292,7 @@ def _prepare_da_vector_inputs(
         eff_grid = None
         eff_axis = axis
     ref_shape = aligned[0].shape
-    if any(d.shape != ref_shape for d in aligned[1:]):
+    if any(not shapes_equal(d.shape, ref_shape) for d in aligned[1:]):
         raise ValueError(f"{names} shapes must match: {[d.shape for d in aligned]}")
     dims_tuple = tuple(str(d) for d in aligned[0].dims)
     _validate_named_chunks(chunks, dims_tuple)
@@ -370,7 +375,7 @@ def _lazy_cartesian_transform(
     perm = leading_axes + axes
     inv_perm = None if perm == tuple(range(ref.ndim)) else tuple(perm.index(i) for i in range(ref.ndim))
     dask_inputs = [
-        a if is_dask_array(a) else da.from_array(np.asarray(a), chunks=ref.chunks)
+        a if is_dask_array(a) else from_array_matching_chunks(a, ref.chunks)
         for a in arrays
     ]
     if inv_perm is not None:
@@ -390,7 +395,7 @@ def _lazy_cartesian_transform(
     if rechunk_spec:
         dask_inputs = [a.rechunk(rechunk_spec) for a in dask_inputs]
     ref_chunks = dask_inputs[0].chunks
-    dask_inputs = [a if a.chunks == ref_chunks else a.rechunk(ref_chunks) for a in dask_inputs]
+    dask_inputs = [rechunk_matching(a, ref_chunks) for a in dask_inputs]
 
     all_f32 = all(np.dtype(a.dtype) == np.float32 for a in dask_inputs)
     work_dtype = np.dtype(np.float32) if all_f32 else np.dtype(np.float64)
@@ -398,7 +403,7 @@ def _lazy_cartesian_transform(
         a if np.dtype(a.dtype) == work_dtype else a.astype(work_dtype)
         for a in dask_inputs
     ]
-    stacked = da.stack(dask_inputs, axis=0).rechunk({0: -1})
+    stacked = da.stack(dask_inputs, axis=0, allow_unknown_chunksizes=True).rechunk({0: -1})
     out_chunks = ((n_out,),) + ref_chunks
     drop_axis = [0]
     new_axis = [0]
@@ -561,7 +566,7 @@ def _uv_to_cartesian_3d_array(
     )
     is_dask = is_dask_array(u) or is_dask_array(v)
     if is_dask:
-        if u.shape != v.shape:
+        if not shapes_equal(u.shape, v.shape):
             raise ValueError(f"u shape {u.shape} does not match v shape {v.shape}")
         expected_shape = _resolve_input_horiz_shape(u.shape, expected_shape, parsed, axis)
         ca_d, sa_d = (
@@ -831,7 +836,7 @@ def _cartesian_3d_to_uv_array(
         grid=grid, lats=lats, lons=lons
     )
     if is_dask_array(vx) or is_dask_array(vy) or is_dask_array(vz):
-        if vx.shape != vy.shape or vx.shape != vz.shape:
+        if not shapes_equal(vx.shape, vy.shape) or not shapes_equal(vx.shape, vz.shape):
             raise ValueError(
                 f"vx/vy/vz shapes must match: {vx.shape}, {vy.shape}, {vz.shape}"
             )

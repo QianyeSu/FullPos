@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
+from .._dask_utils import safe_first_chunk
 from .._grid_utils import (
     _referenced_grid_mapping_names,
     _strip_grid_mapping_coords,
@@ -359,8 +360,9 @@ def _extract_source_outer_chunks(
         chunksizes = getattr(da, "chunksizes", None) if is_dask_xarray(da) else None
         if chunksizes:
             for d, cs in chunksizes.items():
-                if cs:
-                    dim_map[str(d)] = max(1, int(cs[0]))
+                first_c = safe_first_chunk(cs)
+                if first_c is not None:
+                    dim_map[str(d)] = max(1, first_c)
         else:
             enc_chunks = da.encoding.get("preferred_chunks") or da.encoding.get("chunks")
             if isinstance(enc_chunks, Mapping):

@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from ._dask_utils import rechunk_matching, safe_shape, shapes_equal
 from ._grid_utils import (
     _leading_coords,
     _move_horizontal_to_end,
@@ -590,7 +591,7 @@ def _prepare_uv_data(
     v: Any,
     shape: tuple[int, int],
     axis: int | tuple[int, ...],
-) -> tuple[Any, Any, tuple[int, ...], tuple[int, ...] | None, np.dtype, bool]:
+) -> tuple[Any, Any, tuple[int | float, ...], tuple[int, ...] | None, np.dtype, bool]:
     has_dask = is_dask_array(u) or is_dask_array(v)
     if not has_dask:
         u_m, v_m, leading_shape, moved_back, work_dtype = _prepare_uv(u, v, shape, axis)
@@ -600,7 +601,7 @@ def _prepare_uv_data(
 
     u_d = u if is_dask_array(u) else dask_da.from_array(np.asarray(u))
     v_d = v if is_dask_array(v) else dask_da.from_array(np.asarray(v))
-    if u_d.shape != v_d.shape:
+    if not shapes_equal(u_d.shape, v_d.shape):
         raise ValueError(f"u shape {u_d.shape} does not match v shape {v_d.shape}")
     h_axes = _resolve_horizontal_axes(u_d, shape, axis)
     if h_axes != (u_d.ndim - 2, u_d.ndim - 1):
@@ -609,7 +610,7 @@ def _prepare_uv_data(
         moved_back = h_axes
     else:
         u_m, v_m, moved_back = u_d, v_d, None
-    leading_shape = tuple(int(s) for s in u_m.shape[:-2])
+    lead_shape = safe_shape(u_m.shape[:-2])
     work_dtype = (
         np.dtype(np.float32)
         if (np.dtype(u_d.dtype) == np.float32 and np.dtype(v_d.dtype) == np.float32)
@@ -619,7 +620,7 @@ def _prepare_uv_data(
         u_m = u_m.astype(work_dtype)
     if v_m.dtype != work_dtype:
         v_m = v_m.astype(work_dtype)
-    return u_m, v_m, leading_shape, moved_back, work_dtype, True
+    return u_m, v_m, lead_shape, moved_back, work_dtype, True
 
 
 def _prepare_uv(
@@ -663,7 +664,7 @@ def _prepare_e3_array(
     *,
     is_dask: bool,
     shape: tuple[int, int],
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
     axis: int | tuple[int, ...],
     da_shape: tuple[int, ...] | None = None,
     da_haxis: tuple[int, int] | None = None,
@@ -676,9 +677,17 @@ def _prepare_e3_array(
 
     expected_ndim = len(leading_shape) + 2
     if arr.ndim == expected_ndim:
-        if da_shape is not None and arr.shape != da_shape and arr.shape == leading_shape + shape:
+        if (
+            da_shape is not None
+            and not shapes_equal(arr.shape, da_shape)
+            and shapes_equal(arr.shape, leading_shape + shape)
+        ):
             return arr
-        eff_axis = da_haxis if (da_haxis is not None and (da_shape is None or arr.shape == da_shape)) else axis
+        eff_axis = (
+            da_haxis
+            if (da_haxis is not None and (da_shape is None or shapes_equal(arr.shape, da_shape)))
+            else axis
+        )
         norm_axis = _normalize_horizontal_axes(arr.ndim, 2, eff_axis)
         if norm_axis != (arr.ndim - 2, arr.ndim - 1):
             if is_dask:
@@ -689,7 +698,7 @@ def _prepare_e3_array(
                 moved = np.moveaxis(arr, norm_axis, (-2, -1))
         else:
             moved = arr
-        if moved.shape == leading_shape + shape:
+        if shapes_equal(moved.shape, leading_shape + shape):
             return moved
 
     raise ValueError(f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}")
@@ -699,7 +708,7 @@ def _prepare_e3_data(
     e3: Any,
     *,
     shape: tuple[int, int],
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
     axis: int | tuple[int, ...],
     da_leading_dims: list[str] | None = None,
     da_hdims: tuple[str, str] | None = None,
@@ -754,13 +763,13 @@ def _align_cgrid_lazy_inputs(
     u_m: Any,
     v_m: Any,
     e3_items: dict[str, Any | None],
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
 ) -> tuple[Any, Any, dict[str, tuple[str, Any]], list[tuple[str, Any, bool]]]:
     """Rechunk horizontal axes to -1 and separate Dask vs NumPy ``e3`` arguments."""
     ndim = u_m.ndim
     h_rechunk = {ndim - 2: -1, ndim - 1: -1}
     u_d = u_m.rechunk(h_rechunk)
-    v_d = v_m.rechunk(u_d.chunks)
+    v_d = rechunk_matching(v_m, u_d.chunks)
     lead_chunks = u_d.chunks[:-2]
     dask_e3: list[tuple[str, Any, bool]] = []
     np_e3: dict[str, tuple[str, Any]] = {}
@@ -774,10 +783,7 @@ def _align_cgrid_lazy_inputs(
                 )
                 dask_e3.append((key, val_exp, True))
             else:
-                rechunk_spec = {i: lead_chunks[i] for i in range(len(leading_shape))}
-                rechunk_spec[ndim - 2] = -1
-                rechunk_spec[ndim - 1] = -1
-                val_exp = val.rechunk(rechunk_spec)
+                val_exp = rechunk_matching(val, (*lead_chunks, -1, -1))
                 dask_e3.append((key, val_exp, False))
         else:
             arr_np = np.asarray(val, dtype=np.float64)
@@ -873,7 +879,7 @@ def _prepare_e3(
     e3: Any,
     *,
     shape: tuple[int, int],
-    leading_shape: tuple[int, ...],
+    leading_shape: tuple[int | float, ...],
     axis: int | tuple[int, ...],
     da_leading_dims: list[str] | None = None,
     da_hdims: tuple[str, str] | None = None,
@@ -1120,7 +1126,7 @@ def _dispatch_cgrid_op(
         op_name=op_name,
         u_m=u_m,
         v_m=v_m,
-        leading_shape=leading_shape,
+        leading_shape=tuple(int(s) for s in leading_shape),
         work_dtype=work_dtype,
         src_shape=src_shape,
         tgt_shape=tgt_shape,

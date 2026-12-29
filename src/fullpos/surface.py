@@ -8,6 +8,11 @@ from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 import numpy as np
 
+from ._dask_utils import (
+    from_array_matching_chunks,
+    rechunk_matching,
+    shapes_equal,
+)
 from ._physics._dispatch import _shapes_compatible, _validate_shared_dataarray_coords
 
 from ._grid_utils import (
@@ -249,32 +254,32 @@ def _lazy_masked_regrid_array(
             sm_in = source_mask
         if is_dask_array(sm_in):
             sm_bool: Any = coerce_lazy_bool_mask(sm_in, name="source_mask")
-            if sm_bool.shape == expected_shape:
+            if shapes_equal(sm_bool.shape, expected_shape):
                 mask_is_static_dask = True
                 if lead_shape:
                     sm_exp = sm_bool[(None,) * len(lead_shape) + (slice(None),) * horiz_ndim]
                     sm_d = sm_exp.rechunk({len(lead_shape) + i: -1 for i in range(horiz_ndim)})
                 else:
                     sm_d = sm_bool.rechunk({i: -1 for i in range(horiz_ndim)})
-            elif is_da_mask and sm_bool.shape == moved_r.shape:
-                sm_d = sm_bool.rechunk(moved_r.chunks)
-            elif not is_da_mask and sm_bool.shape == darr.shape:
+            elif is_da_mask and shapes_equal(sm_bool.shape, moved_r.shape):
+                sm_d = rechunk_matching(sm_bool, moved_r.chunks)
+            elif not is_da_mask and shapes_equal(sm_bool.shape, darr.shape):
                 sm_moved, _, _, _ = _lazy_move_axes_to_end(sm_bool, expected_shape, axis)
-                sm_d = sm_moved.rechunk(moved_r.chunks)
+                sm_d = rechunk_matching(sm_moved, moved_r.chunks)
             else:
                 raise ValueError(
                     f"source_mask shape {sm_bool.shape} does not match source shape {expected_shape} or {darr.shape}"
                 )
         else:
             sm = coerce_bool_mask(sm_in, name="source_mask")
-            if sm.shape == expected_shape or sm.shape == (src_grid.size,):
+            if shapes_equal(sm.shape, expected_shape) or shapes_equal(sm.shape, (src_grid.size,)):
                 static_src_mask = sm.reshape((src_grid.size,))
-            elif is_da_mask and sm.shape == moved_r.shape:
+            elif is_da_mask and shapes_equal(sm.shape, moved_r.shape):
                 sm_moved = np.ascontiguousarray(sm)
-                sm_d = dask_da.from_array(sm_moved, chunks=moved_r.chunks)
-            elif not is_da_mask and sm.shape == darr.shape:
+                sm_d = from_array_matching_chunks(sm_moved, moved_r.chunks)
+            elif not is_da_mask and shapes_equal(sm.shape, darr.shape):
                 sm_moved, _, _ = _move_horizontal_to_end(sm, expected_shape, axis)
-                sm_d = dask_da.from_array(sm_moved, chunks=moved_r.chunks)
+                sm_d = from_array_matching_chunks(sm_moved, moved_r.chunks)
             else:
                 raise ValueError(
                     f"source_mask shape {sm.shape} does not match source shape {expected_shape} or {darr.shape}"
@@ -2561,25 +2566,24 @@ def diagnose_sim_ref_max(
             g_d = geo_raw if is_dask_array(geo_raw) else _match_lazy_chunks(geo_raw, refl_raw)
         else:
             o_ref = orog_raw
-            if o_ref.shape != out_shape:
+            if not shapes_equal(o_ref.shape, out_shape):
                 o_ref = dask_da.broadcast_to(o_ref, out_shape)
             ax_norm = ax if ax >= 0 else ax + refl_raw.ndim
             r_chunks = o_ref.chunks[:ax_norm] + ((int(refl_raw.shape[ax_norm]),),) + o_ref.chunks[ax_norm:]
-            r_d = dask_da.from_array(refl_raw, chunks=r_chunks)
-            g_d = dask_da.from_array(geo_raw, chunks=r_chunks)
+            r_d = from_array_matching_chunks(refl_raw, r_chunks)
+            g_d = from_array_matching_chunks(geo_raw, r_chunks)
         r_m = dask_da.moveaxis(r_d, ax, -1).rechunk({r_d.ndim - 1: -1})
-        g_m = (
-            dask_da.moveaxis(g_d, ax, -1)
-            if dask_da.moveaxis(g_d, ax, -1).chunks == r_m.chunks
-            else dask_da.moveaxis(g_d, ax, -1).rechunk(r_m.chunks)
-        )
+        g_m = rechunk_matching(dask_da.moveaxis(g_d, ax, -1), r_m.chunks)
         lead_chunks = r_m.chunks[:-1]
         if orog_raw is not None:
-            o_d = orog_raw if is_dask_array(orog_raw) else dask_da.from_array(orog_raw, chunks="auto")
-            if o_d.shape != out_shape:
+            o_d = (
+                orog_raw
+                if is_dask_array(orog_raw)
+                else from_array_matching_chunks(orog_raw, lead_chunks)
+            )
+            if not shapes_equal(o_d.shape, out_shape):
                 o_d = dask_da.broadcast_to(o_d, out_shape)
-            if o_d.chunks != lead_chunks:
-                o_d = o_d.rechunk(lead_chunks)
+            o_d = rechunk_matching(o_d, lead_chunks)
             o_d = o_d[..., None]
 
             def _blk_with_o(rb: np.ndarray, gb: np.ndarray, ob: np.ndarray) -> np.ndarray:
