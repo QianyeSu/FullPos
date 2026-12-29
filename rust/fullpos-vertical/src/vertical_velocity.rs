@@ -1611,10 +1611,12 @@ impl StreamingVerticalVelocityState {
         let ncol = self.cumsum.ncol();
         self.cumsum.reset();
         reset_vec_with(&mut self.prev_s, ncol, 0.0);
-        if !self.prev_ug.is_empty() {
+        if self.hyb.is_some() && self.config.level_location == LevelLocation::Half {
             reset_vec_with(&mut self.prev_ug, ncol, 0.0);
         }
-        if !self.prev_t.is_empty() {
+        if self.config.level_location == LevelLocation::Half
+            && self.config.output == VerticalVelocityOutput::W
+        {
             reset_vec_with(&mut self.prev_t, ncol, 0.0);
         }
         if let Some(ref mut pq) = self.prev_q {
@@ -4395,6 +4397,263 @@ mod tests {
                         .unwrap();
                     assert_bits_eq(&got, &want);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn test_streaming_vvel_reset_after_consume_restores_seam_buffers() {
+        let nlev = 5;
+        let ak = [0.0, 2000.0, 6000.0, 5000.0, 1500.0, 0.0];
+        let bk = [0.0, 0.0, 0.1, 0.4, 0.75, 1.0];
+        let p_half = [10_000.0, 25_000.0, 50_000.0, 75_000.0, 95_000.0, 101_325.0];
+        let tc = ThermodynamicConstants::default();
+
+        let extract_chunk =
+            |src: &[f64], n_outer: usize, n_inner: usize, ks: usize, ke: usize| -> Vec<f64> {
+                let cl = ke - ks;
+                let mut out = vec![0.0_f64; n_outer * cl * n_inner];
+                for o in 0..n_outer {
+                    for lk in 0..cl {
+                        for c in 0..n_inner {
+                            let src_i = if n_inner == 1 {
+                                o * nlev + ks + lk
+                            } else {
+                                (o * nlev + ks + lk) * n_inner + c
+                            };
+                            let dst_i = if n_inner == 1 {
+                                o * cl + lk
+                            } else {
+                                (o * cl + lk) * n_inner + c
+                            };
+                            out[dst_i] = src[src_i];
+                        }
+                    }
+                }
+                out
+            };
+
+        let run_pass = |acc: &mut StreamingVerticalVelocityState,
+                        div: &[f64],
+                        ug: Option<&[f64]>,
+                        temp: Option<&[f64]>,
+                        q: Option<&[f64]>,
+                        n_outer: usize,
+                        n_inner: usize|
+         -> (Vec<f64>, Vec<f64>) {
+            let mut pieces = Vec::new();
+            for (ks, ke) in [(0_usize, 2_usize), (2, nlev)] {
+                let cl = ke - ks;
+                let d_c = extract_chunk(div, n_outer, n_inner, ks, ke);
+                let ug_c = ug.map(|s| extract_chunk(s, n_outer, n_inner, ks, ke));
+                let t_c = temp.map(|s| extract_chunk(s, n_outer, n_inner, ks, ke));
+                let q_c = q.map(|s| extract_chunk(s, n_outer, n_inner, ks, ke));
+                let piece = acc
+                    .update_chunk(
+                        &d_c,
+                        ug_c.as_deref(),
+                        t_c.as_deref(),
+                        q_c.as_deref(),
+                        cl,
+                        Some(ks),
+                        Some(ke),
+                    )
+                    .unwrap();
+                pieces.extend_from_slice(&piece);
+            }
+            let dps = acc.finalize_with_consume(true).unwrap();
+            (pieces, dps)
+        };
+
+        for (n_outer, n_inner) in [(4_usize, 1_usize), (2, 3)] {
+            let ncol = n_outer * n_inner;
+            let total = ncol * nlev;
+            let ps: Vec<f64> = (0..ncol)
+                .map(|j| 96_000.0 + (j % 5) as f64 * 900.0)
+                .collect();
+            let div: Vec<f64> = (0..total)
+                .map(|k| ((k % 11) as f64 - 5.0) * 1.5e-5)
+                .collect();
+            let ug: Vec<f64> = (0..total)
+                .map(|k| ((k % 7) as f64 - 3.0) * 2.0e-5)
+                .collect();
+            let temp: Vec<f64> = (0..total).map(|k| 225.0 + (k % 9) as f64 * 6.5).collect();
+            let q: Vec<f64> = (0..total)
+                .map(|k| 1.5e-4 * ((k % 6) as f64 + 1.0))
+                .collect();
+
+            // 1. Hybrid half-level Omega (restores prev_ug, keeps prev_t empty)
+            {
+                let cfg = VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::Omega,
+                    level_location: LevelLocation::Half,
+                    skipna: false,
+                };
+                let mut acc = StreamingVerticalVelocityState::new_hybrid(
+                    n_outer, nlev, n_inner, &ak, &bk, &ps, None, cfg, tc,
+                )
+                .unwrap();
+                let est_before = acc.estimate_memory_bytes_typed(2, false).unwrap();
+                let (p1, dps1) = run_pass(&mut acc, &div, Some(&ug), None, None, n_outer, n_inner);
+                assert!(acc.prev_ug.is_empty());
+                acc.reset();
+                assert_eq!(acc.prev_ug.len(), ncol);
+                assert!(acc.prev_t.is_empty());
+                assert_eq!(
+                    acc.estimate_memory_bytes_typed(2, false)
+                        .unwrap()
+                        .state_bytes,
+                    est_before.state_bytes
+                );
+                let (p2, dps2) = run_pass(&mut acc, &div, Some(&ug), None, None, n_outer, n_inner);
+                assert_bits_eq(&p2, &p1);
+                assert_bits_eq(&dps2, &dps1);
+            }
+
+            // 2. Hybrid half-level W (without q and with q)
+            for use_q in [false, true] {
+                let cfg = VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::W,
+                    level_location: LevelLocation::Half,
+                    skipna: false,
+                };
+                let mut acc = StreamingVerticalVelocityState::new_hybrid(
+                    n_outer, nlev, n_inner, &ak, &bk, &ps, None, cfg, tc,
+                )
+                .unwrap();
+                let est_before = acc.estimate_memory_bytes_typed(2, false).unwrap();
+                let q_opt = use_q.then_some(q.as_slice());
+                let (p1, dps1) = run_pass(
+                    &mut acc,
+                    &div,
+                    Some(&ug),
+                    Some(&temp),
+                    q_opt,
+                    n_outer,
+                    n_inner,
+                );
+                assert!(acc.prev_ug.is_empty());
+                assert!(acc.prev_t.is_empty());
+                assert!(acc.prev_q.is_none());
+                acc.reset();
+                assert_eq!(acc.prev_ug.len(), ncol);
+                assert_eq!(acc.prev_t.len(), ncol);
+                assert!(acc.prev_q.is_none());
+                assert_eq!(
+                    acc.estimate_memory_bytes_typed(2, false)
+                        .unwrap()
+                        .state_bytes,
+                    est_before.state_bytes
+                );
+                let (p2, dps2) = run_pass(
+                    &mut acc,
+                    &div,
+                    Some(&ug),
+                    Some(&temp),
+                    q_opt,
+                    n_outer,
+                    n_inner,
+                );
+                assert_bits_eq(&p2, &p1);
+                assert_bits_eq(&dps2, &dps1);
+            }
+
+            // 3. 1D pressure half-level W (n_inner == 1 and n_inner > 1, with and without q)
+            for use_q in [false, true] {
+                let cfg = VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::W,
+                    level_location: LevelLocation::Half,
+                    skipna: false,
+                };
+                let mut acc = StreamingVerticalVelocityState::new_pressure_1d(
+                    n_outer, nlev, n_inner, &p_half, false, None, cfg, tc,
+                )
+                .unwrap();
+                let est_before = acc.estimate_memory_bytes_typed(2, false).unwrap();
+                let q_opt = use_q.then_some(q.as_slice());
+                let (p1, dps1) =
+                    run_pass(&mut acc, &div, None, Some(&temp), q_opt, n_outer, n_inner);
+                assert!(acc.prev_t.is_empty());
+                acc.reset();
+                assert!(acc.prev_ug.is_empty());
+                assert_eq!(acc.prev_t.len(), ncol);
+                assert!(acc.prev_q.is_none());
+                assert_eq!(
+                    acc.estimate_memory_bytes_typed(2, false)
+                        .unwrap()
+                        .state_bytes,
+                    est_before.state_bytes
+                );
+                let (p2, dps2) =
+                    run_pass(&mut acc, &div, None, Some(&temp), q_opt, n_outer, n_inner);
+                assert_bits_eq(&p2, &p1);
+                assert_bits_eq(&dps2, &dps1);
+            }
+
+            // 4. Full-level mode keeps prev_ug and prev_t empty after reset
+            {
+                let cfg = VerticalVelocityConfig {
+                    output: VerticalVelocityOutput::W,
+                    level_location: LevelLocation::Full,
+                    skipna: false,
+                };
+                let mut acc_hyb = StreamingVerticalVelocityState::new_hybrid(
+                    n_outer, nlev, n_inner, &ak, &bk, &ps, None, cfg, tc,
+                )
+                .unwrap();
+                let (p1, dps1) = run_pass(
+                    &mut acc_hyb,
+                    &div,
+                    Some(&ug),
+                    Some(&temp),
+                    Some(&q),
+                    n_outer,
+                    n_inner,
+                );
+                acc_hyb.reset();
+                assert!(acc_hyb.prev_ug.is_empty());
+                assert!(acc_hyb.prev_t.is_empty());
+                assert!(acc_hyb.prev_q.is_none());
+                let (p2, dps2) = run_pass(
+                    &mut acc_hyb,
+                    &div,
+                    Some(&ug),
+                    Some(&temp),
+                    Some(&q),
+                    n_outer,
+                    n_inner,
+                );
+                assert_bits_eq(&p2, &p1);
+                assert_bits_eq(&dps2, &dps1);
+
+                let mut acc_p1d = StreamingVerticalVelocityState::new_pressure_1d(
+                    n_outer, nlev, n_inner, &p_half, false, None, cfg, tc,
+                )
+                .unwrap();
+                let (pp1, pdps1) = run_pass(
+                    &mut acc_p1d,
+                    &div,
+                    None,
+                    Some(&temp),
+                    Some(&q),
+                    n_outer,
+                    n_inner,
+                );
+                acc_p1d.reset();
+                assert!(acc_p1d.prev_ug.is_empty());
+                assert!(acc_p1d.prev_t.is_empty());
+                assert!(acc_p1d.prev_q.is_none());
+                let (pp2, pdps2) = run_pass(
+                    &mut acc_p1d,
+                    &div,
+                    None,
+                    Some(&temp),
+                    Some(&q),
+                    n_outer,
+                    n_inner,
+                );
+                assert_bits_eq(&pp2, &pp1);
+                assert_bits_eq(&pdps2, &pdps1);
             }
         }
     }

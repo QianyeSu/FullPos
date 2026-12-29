@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from .._mask_validation import coerce_bool_mask
 from ..grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -237,12 +238,12 @@ def _prepare_target_coords_and_mask(
         eff_tgt_lons = np.nextafter(eff_tgt_lons, np.inf)
     flat_tgt_mask = None
     if target_mask is not None:
-        tmask_arr = np.asarray(target_mask, dtype=bool)
+        tmask_arr = coerce_bool_mask(target_mask, name="target_mask")
         if tmask_arr.shape != tgt_lats.shape:
             raise ValueError(
                 f"target_mask must have target shape {tgt_lats.shape}, got {tmask_arr.shape}"
             )
-        flat_tgt_mask = np.ascontiguousarray(tmask_arr.reshape(-1), dtype=bool)
+        flat_tgt_mask = tmask_arr.reshape(-1)
     return (
         tgt_lats.shape,
         np.ascontiguousarray(np.deg2rad(tgt_lats.reshape(-1)), dtype=np.float64),
@@ -722,7 +723,7 @@ def _normalize_regular_coords_and_values(
     """
     flip_lat, flip_lon, drop_seam, lats, lon0, _ = _normalize_regular_axes_meta(src_lats, src_lons)
 
-    mask_arr = None if source_mask is None else np.asarray(source_mask, dtype=bool)
+    mask_arr = None if source_mask is None else coerce_bool_mask(source_mask, name="source_mask")
     if mask_arr is not None and mask_arr.shape not in {arr.shape, arr.shape[-2:]}:
         raise ValueError(
             f"source_mask shape {mask_arr.shape} does not match source shape {arr.shape}"
@@ -1071,20 +1072,20 @@ def _prepare_horizontal_ext(
     flat_mask = None
     if source_mask is not None:
         if batch:
-            mask_arr = np.asarray(source_mask, dtype=bool)
+            mask_arr = coerce_bool_mask(source_mask, name="source_mask")
             if (mask_arr.ndim == 1 and mask_arr.size == arr.shape[1]) or mask_arr.shape == arr.shape:
-                flat_mask = np.ascontiguousarray(mask_arr, dtype=bool)
+                flat_mask = mask_arr
             else:
                 raise ValueError(
                     f"source_mask shape {mask_arr.shape} incompatible with batch shape {arr.shape}"
                 )
         else:
-            mask_arr = np.asarray(source_mask, dtype=bool).reshape(-1)
+            mask_arr = coerce_bool_mask(source_mask, name="source_mask").reshape(-1)
             if mask_arr.size != arr.size:
                 raise ValueError(
                     f"source_mask has {mask_arr.size} points, expected {arr.size}"
                 )
-            flat_mask = np.ascontiguousarray(mask_arr, dtype=bool)
+            flat_mask = mask_arr
     return np.ascontiguousarray(arr, dtype=val_dtype), nloen, src_lats, 0.0, flat_mask
 
 

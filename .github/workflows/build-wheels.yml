@@ -614,23 +614,16 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
-  publish:
-    name: Verify binary-only wheels, create GitHub Release & publish to PyPI
+  verify-wheels:
+    name: Verify binary-only wheels & source-leak guard
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
     needs: [preflight, build_linux, build_linux_aarch64, build_macos, build_windows]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       actions: read
-      attestations: write
-      contents: write
-      id-token: write
+      contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "wheels-*"
@@ -699,14 +692,39 @@ jobs:
           print(f"BINARY_ONLY_SOURCE_GUARD_OK wheels={len(files)}")
           PY
 
-      - name: Stage GitHub Release assets with SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p release-dist
-          cp dist-wheels/*.whl release-dist/
-          (cd release-dist && sha256sum -- *.whl > SHA256SUMS.txt)
-          cat release-dist/SHA256SUMS.txt
+          (cd dist-wheels && LC_ALL=C sha256sum -- *.whl > SHA256SUMS.txt)
+          cat dist-wheels/SHA256SUMS.txt
+
+      - name: Upload verified wheels artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verified-wheels
+          path: |
+            dist-wheels/*.whl
+            dist-wheels/SHA256SUMS.txt
+          retention-days: 1
+          if-no-files-found: error
+
+  attest-release:
+    name: Attest verified wheels & SHA256SUMS.txt
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    needs: verify-wheels
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-wheels
+          path: release-dist
 
       - name: Attest staged wheels and SHA256SUMS.txt
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -714,6 +732,34 @@ jobs:
           subject-path: |
             release-dist/*.whl
             release-dist/SHA256SUMS.txt
+
+  publish-github-release:
+    name: Publish GitHub Release
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    needs: [verify-wheels, attest-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Configure a GitHub Deployment Environment before adding an `environment:` gate here.
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-wheels
+          path: release-dist
+
+      - name: Verify staged SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd release-dist && sha256sum -c SHA256SUMS.txt)
+          cat release-dist/SHA256SUMS.txt
 
       - name: Extract release notes from CHANGELOG.md
         id: release_notes
@@ -781,8 +827,32 @@ jobs:
           overwrite_files: true
           generate_release_notes: true
 
+  publish-pypi:
+    name: Publish binary wheels to PyPI
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'release' && github.event.action == 'published')
+    needs: publish-github-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Enabling `environment: pypi` here requires configuring the GitHub `pypi` environment
+    # and updating the PyPI Trusted Publisher `Environment name` in lockstep.
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: verified-wheels
+          path: dist-wheels
+
+      - name: Stage binary wheels only for PyPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p pypi-dist
+          cp dist-wheels/*.whl pypi-dist/
+
       - name: Publish binary wheels only to PyPI (Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          packages-dir: dist-wheels
+          packages-dir: pypi-dist
           skip-existing: true
