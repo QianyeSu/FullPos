@@ -61,6 +61,7 @@ from ._stream_dispatch import (
     parse_chunks_arg,
     pressure_coord_in_pa as _pressure_coord_in_pa,
     resolve_leading_chunks_arg,
+    resolve_numpy_column_slab_size,
     resolve_vertical_dataset_selection,
     slice_aligned as _slice_aligned,
     view_da_strided_3d as _view_da_strided_3d,
@@ -827,32 +828,16 @@ def _resolve_col_batch_size(
     state_bytes_per_col: int = 64,
     explicit_batch: int | None = None,
 ) -> int:
-    """Resolve column/point batch size via ``OperatorCostProfile`` and ``plan_dynamic_batch_size``."""
-    eff_ncol = max(1, int(ncol))
-    if explicit_batch is not None:
-        return min(eff_ncol, max(1, int(explicit_batch)))
-    budget = get_active_resource_budget()
-    op = OperatorCostProfile(
+    """Resolve column/point batch size via ``resolve_numpy_column_slab_size``."""
+    return resolve_numpy_column_slab_size(
+        ncol,
+        nlev,
+        itemsize,
         name=name,
-        scratch_bytes_per_unit=max(1, int(nlev)) * max(1, int(scratch_per_col_level)) * max(1, int(n_fields)),
-        output_state_bytes=max(0, int(state_bytes_per_col)),
-        optimal_min_batch=1,
-        optimal_max_batch=eff_ncol,
-        batch_axis_kind="point",
-    )
-    return int(
-        plan_dynamic_batch_size(
-            DataFootprint(
-                n_units=eff_ncol,
-                cols_per_unit=max(1, int(nlev)),
-                itemsize=max(1, int(itemsize)),
-                n_active_fields=max(1, int(n_fields)),
-            ),
-            operator=op,
-            chunk_size="auto",
-            budget=budget,
-            policy=None,
-        )
+        n_fields=n_fields,
+        explicit_batch=explicit_batch,
+        scratch_per_col_level=scratch_per_col_level,
+        state_bytes_per_col=state_bytes_per_col,
     )
 
 

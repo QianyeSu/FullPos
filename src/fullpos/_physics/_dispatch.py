@@ -29,6 +29,7 @@ from .._vertical._stream_dispatch import (
     leading_chunk_selections,
     parse_chunks_arg,
     resolve_interp_streaming_plan,
+    resolve_leading_chunks_arg,
     resolve_leading_slab_chunks,
     slice_aligned,
 )
@@ -749,8 +750,10 @@ def _extract_surface_1d(
         raw = _extract_eager_array(sub)
     else:
         raw = _extract_eager_array(item)
-        if selection and spatial_dims and raw.ndim == len(spatial_dims):
-            raw = raw[tuple(selection.get(d, slice(None)) for d in spatial_dims)]
+        if selection:
+            eff_sp_dims = spatial_dims or tuple(f"_sp_{i}" for i in range(raw.ndim))
+            if raw.ndim == len(eff_sp_dims):
+                raw = raw[tuple(selection.get(d, slice(None)) for d in eff_sp_dims)]
     if raw.shape != spatial_shape:
         if raw.ndim == 0 or (math.prod(spatial_shape) == 1 and raw.size == 1):
             raw = np.broadcast_to(raw.reshape(()), spatial_shape)
@@ -866,12 +869,23 @@ def _slice_3d_block(
             sub = sub.isel({vdim: k_slice})
         return _extract_eager_array(sub)
     raw = _extract_eager_array(item)
-    if selection and dims:
-        np_vdim = vdim if vdim is not None else (str(dims[v_axis]) if v_axis < len(dims) else None)
-        idx = tuple(
-            k_slice if (k_slice is not None and str(d) == np_vdim) else selection.get(str(d), slice(None))
-            for d in dims
-        )
+    if selection:
+        if dims:
+            np_vdim = vdim if vdim is not None else (str(dims[v_axis]) if v_axis < len(dims) else None)
+            idx = tuple(
+                k_slice if (k_slice is not None and str(d) == np_vdim) else selection.get(str(d), slice(None))
+                for d in dims
+            )
+        else:
+            idx_list: list[slice] = []
+            sp_i = 0
+            for ax in range(raw.ndim):
+                if ax == v_axis:
+                    idx_list.append(k_slice if k_slice is not None else slice(None))
+                else:
+                    idx_list.append(selection.get(f"_sp_{sp_i}", slice(None)))
+                    sp_i += 1
+            idx = tuple(idx_list)
         return raw[idx]
     if k_slice is not None:
         idx = tuple(k_slice if ax == v_axis else slice(None) for ax in range(raw.ndim))
@@ -1866,31 +1880,37 @@ def _stitch_column_outputs(
     *,
     vdim: str,
     drop_vertical_dim: bool,
+    out_dims: tuple[str, ...] | None = None,
+    out_shape: tuple[int, ...] | None = None,
 ) -> Any:
     if len(block_results) == 1:
         return block_results[0][1]
-    assert template is not None
-    out_dims = tuple(
-        str(d) for d in template.dims if not (drop_vertical_dim and str(d) == vdim)
-    )
-    out_shape = tuple(int(template.sizes[d]) for d in out_dims)
+    if template is not None:
+        eff_out_dims = tuple(
+            str(d) for d in template.dims if not (drop_vertical_dim and str(d) == vdim)
+        )
+        eff_out_shape = tuple(int(template.sizes[d]) for d in eff_out_dims)
+    else:
+        assert out_dims is not None and out_shape is not None
+        eff_out_dims = out_dims
+        eff_out_shape = out_shape
 
     first = block_results[0][1]
     if isinstance(first, Mapping):
         stitched: dict[str, np.ndarray] = {}
         for key, sample in first.items():
             sample_arr = np.asarray(sample)
-            buf = np.empty(out_shape, dtype=sample_arr.dtype)
+            buf = np.empty(eff_out_shape, dtype=sample_arr.dtype)
             for selection, res_map in block_results:
-                target = tuple(selection.get(d, slice(None)) for d in out_dims)
+                target = tuple(selection.get(d, slice(None)) for d in eff_out_dims)
                 _stitch_target_into(buf, np.asarray(res_map[key]), target)
             stitched[str(key)] = buf
         return stitched
 
     first_arr = np.asarray(first)
-    buf = np.empty(out_shape, dtype=first_arr.dtype)
+    buf = np.empty(eff_out_shape, dtype=first_arr.dtype)
     for selection, res_val in block_results:
-        target = tuple(selection.get(d, slice(None)) for d in out_dims)
+        target = tuple(selection.get(d, slice(None)) for d in eff_out_dims)
         _stitch_target_into(buf, np.asarray(res_val), target)
     return buf
 
@@ -2024,6 +2044,9 @@ def run_column_streamed(
                 leading_chunk_selections(template, vertical_dim=vdim, chunks=plan.lead_chunks)
             )
             raw_arr: np.ndarray | None = None
+            np_dims: tuple[str, ...] = ()
+            np_out_dims: tuple[str, ...] | None = None
+            np_out_shape: tuple[int, ...] | None = None
         else:
             raw_arr = _extract_eager_array(primary)
             if raw_arr.ndim == 0:
@@ -2039,10 +2062,11 @@ def run_column_streamed(
             if lead_chunks is not None:
                 raise TypeError("mapping chunks with non-vertical dims require an xarray.DataArray")
             ncol = max(1, raw_arr.size // nlev)
+            eff_itemsize = max(1, raw_arr.dtype.itemsize)
             planned_k = resolve_slab_chunk_size(
                 nlev,
                 ncol,
-                max(1, raw_arr.dtype.itemsize),
+                eff_itemsize,
                 n_active_fields=max(1, int(n_fields)),
                 chunk_size=v_chunk_explicit if v_chunk_explicit is not None else "auto",
                 budget=budget,
@@ -2061,14 +2085,62 @@ def run_column_streamed(
                     )
                 )
             )
+            dims_list: list[str] = []
+            sp_idx = 0
+            for ax_i in range(raw_arr.ndim):
+                if ax_i == v_axis:
+                    dims_list.append(vdim)
+                else:
+                    dims_list.append(f"_sp_{sp_idx}")
+                    sp_idx += 1
+            np_dims = tuple(dims_list)
+            np_spatial_dims = tuple(d for d in np_dims if d != vdim)
+            np_out_dims = tuple(d for d in np_dims if not (drop_vertical_dim and d == vdim))
+            np_out_shape = tuple(
+                int(raw_arr.shape[i])
+                for i in range(raw_arr.ndim)
+                if not (drop_vertical_dim and i == v_axis)
+            )
+            explicit_np_lead: dict[str, int] | None = None
+            if not should_stream and isinstance(chunks, int) and np_spatial_dims:
+                explicit_np_lead = resolve_leading_chunks_arg(
+                    chunks, np_dims, vdim=vdim, label="input"
+                )
+            np_lead_chunks: dict[str, int] | None = explicit_np_lead
+            if np_spatial_dims:
+                np_plan_obj = type(
+                    "_ColStreamStub",
+                    (),
+                    {
+                        "dims": np_dims,
+                        "sizes": dict(zip(np_dims, raw_arr.shape)),
+                        "size": int(raw_arr.size),
+                        "dtype": raw_arr.dtype,
+                    },
+                )()
+                if auto_stream is not False and (not should_stream or v_chunk_explicit is None):
+                    np_lead_chunks = resolve_leading_slab_chunks(
+                        np_plan_obj,
+                        exclude_dims=(vdim,),
+                        vdim=vdim,
+                        nout=1,
+                        n_fields=n_fields,
+                        itemsize=eff_itemsize,
+                        vertical_streaming_supported=allow_vertical_stream,
+                        explicit_chunks=explicit_np_lead,
+                    )
+                selections = list(
+                    leading_chunk_selections(np_plan_obj, vertical_dim=vdim, chunks=np_lead_chunks)
+                )
+            else:
+                selections = [{}]
             plan = VerticalStreamPlan(
                 should_stream=should_stream,
-                v_chunk_levels=v_chunk_explicit,
-                lead_chunks=None,
+                v_chunk_levels=v_chunk_explicit if should_stream else None,
+                lead_chunks=np_lead_chunks,
                 storage_chunk_levels=None,
                 planned_chunk_levels=planned_k,
             )
-            selections = [{}]
 
         if auto_stream is False and (plan.should_stream or plan.v_chunk_levels is not None):
             plan = dataclasses.replace(
@@ -2083,8 +2155,12 @@ def run_column_streamed(
                     block_nlev = int(block.sizes[vdim])
                 else:
                     assert raw_arr is not None
-                    block = raw_arr
-                    block_nlev = nlev
+                    block = (
+                        raw_arr[tuple(selection.get(d, slice(None)) for d in np_dims)]
+                        if selection
+                        else raw_arr
+                    )
+                    block_nlev = int(block.shape[v_axis])
 
                 acc = _invoke_with_optional_args(make_accumulator, block, selection)
                 ranges = _resolve_column_ranges(
@@ -2112,6 +2188,8 @@ def run_column_streamed(
                 template,
                 vdim=vdim,
                 drop_vertical_dim=drop_vertical_dim,
+                out_dims=np_out_dims,
+                out_shape=np_out_shape,
             )
     return wrap_pint_output(
         _wrap_column_output(

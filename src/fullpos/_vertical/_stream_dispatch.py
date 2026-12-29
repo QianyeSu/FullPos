@@ -18,6 +18,7 @@ import numpy as np
 
 from .._resource_budget import (
     _DEFAULT_PLANNER_POLICY,
+    DataFootprint,
     OperatorCostProfile,
     PlannerPolicy,
     ResourceBudget,
@@ -25,6 +26,7 @@ from .._resource_budget import (
     active_num_threads,
     coerce_planner_policy,
     get_active_resource_budget,
+    plan_dynamic_batch_size,
     resolve_budget_value,
     resolve_planner_policy_dict,
     resolve_slab_chunk_size,
@@ -274,6 +276,67 @@ def estimate_vertical_interp_memory(
         "per_chunk_input_bytes": per_chunk_input_bytes,
         "peak_bytes": state_bytes + per_chunk_input_bytes,
     }
+
+
+def resolve_numpy_column_slab_size(
+    ncol: int,
+    nlev: int,
+    itemsize: int,
+    *,
+    name: str,
+    n_fields: int = 1,
+    chunks: Any = None,
+    explicit_batch: int | None = None,
+    scratch_per_col_level: int = 8,
+    state_bytes_per_col: int = 64,
+    budget: ResourceBudget | None = None,
+    policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
+) -> int:
+    """Resolve column/element slab size for pure-NumPy and mapping entry points.
+
+    Honors explicit integer (or mapping) ``chunks`` and/or ``explicit_batch``, and
+    otherwise plans a memory-bounded batch size against the active ``ResourceBudget``.
+    """
+    explicit_chunk, lead_chunks = parse_chunks_arg(chunks, None)
+    if explicit_chunk is None and lead_chunks:
+        explicit_chunk = min(lead_chunks.values())
+    eff_ncol = max(1, int(ncol))
+    eff_explicit: int | None = None
+    if explicit_chunk is not None and explicit_batch is not None:
+        eff_explicit = min(max(1, int(explicit_chunk)), max(1, int(explicit_batch)))
+    elif explicit_chunk is not None:
+        eff_explicit = max(1, int(explicit_chunk))
+    elif explicit_batch is not None:
+        eff_explicit = max(1, int(explicit_batch))
+    if eff_explicit is not None:
+        return min(eff_ncol, eff_explicit)
+
+    eff_budget = budget if budget is not None else get_active_resource_budget()
+    explicit_policy = coerce_planner_policy(policy)
+    op = OperatorCostProfile(
+        name=name,
+        scratch_bytes_per_unit=(
+            max(1, int(nlev)) * max(1, int(scratch_per_col_level)) * max(1, int(n_fields))
+        ),
+        output_state_bytes=max(0, int(state_bytes_per_col)),
+        optimal_min_batch=1,
+        optimal_max_batch=eff_ncol,
+        batch_axis_kind="point",
+    )
+    return int(
+        plan_dynamic_batch_size(
+            DataFootprint(
+                n_units=eff_ncol,
+                cols_per_unit=max(1, int(nlev)),
+                itemsize=max(1, int(itemsize)),
+                n_active_fields=max(1, int(n_fields)),
+            ),
+            operator=op,
+            chunk_size="auto",
+            budget=eff_budget,
+            policy=explicit_policy,
+        )
+    )
 
 
 def resolve_column_slab_size(

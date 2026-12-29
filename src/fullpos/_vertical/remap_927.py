@@ -55,6 +55,7 @@ from ._stream_dispatch import (
     leading_chunk_selections,
     parse_chunks_arg,
     resolve_leading_chunks_arg,
+    resolve_numpy_column_slab_size,
     slice_aligned,
     view_nd_strided_3d,
 )
@@ -204,6 +205,7 @@ def _apache_remap_batched(
     nout: int,
     native: Any,
     op_name: str,
+    chunks: Any = None,
     explicit_batch: int | None = None,
     compute_sp_method: str | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, list[np.ndarray], np.ndarray | None]:
@@ -218,14 +220,15 @@ def _apache_remap_batched(
         + len(tr_3ds)
         + int(tgt_3d is not None)
     )
-    batch_cols = _resolve_col_batch_size(
+    batch_cols = resolve_numpy_column_slab_size(
         ncol,
         max(nlev_in, nout),
         t_3d.dtype.itemsize,
         name=op_name,
         n_fields=n_fields,
-        scratch_per_col_level=24,
+        chunks=chunks,
         explicit_batch=explicit_batch,
+        scratch_per_col_level=24,
     )
     if batch_cols >= ncol or ncol == 0:
         ps_tgt_1d = target_ps_1d
@@ -1239,6 +1242,7 @@ def remap_model_levels_3d(
                     regridder=regridder,
                     method=method,
                     ntrunc=ntrunc,
+                    chunks=chunks,
                     chunk_size=chunk_size,
                     missing_policy=missing_policy,
                     hybrid_coefficients=hybrid_coefficients,
@@ -1899,6 +1903,7 @@ def _remap_mapping_3d(
     regridder,
     method: str,
     ntrunc: int | None,
+    chunks: Any = None,
     chunk_size: int | None,
     missing_policy: str,
     hybrid_coefficients,
@@ -2075,6 +2080,7 @@ def _remap_mapping_3d(
         nout=nout,
         native=native,
         op_name="remap_model_levels_3d",
+        chunks=chunks,
         explicit_batch=chunk_size,
         compute_sp_method=sp_correction_method if ps_tgt is None else None,
     )
