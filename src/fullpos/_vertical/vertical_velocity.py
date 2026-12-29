@@ -21,18 +21,19 @@ from ..grids import GaussianGrid, parse_grid
 from ..metadata import append_history, infer_source_grid
 from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
 from ..spectral import spectral_synthesis, spectral_vordiv
-from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
+from ._common import (
+    normalize_pressure_input,
+    normalize_surface_pressure_to_pa,
+    pressure_to_pa_obj,
+)
 from ._level_order import pressure_levels_reversed
 from ._stream_dispatch import resolve_leading_chunks_arg
 from .column_cumsum import _build_cumsum_da_coords, _iter_nd_non_vertical_slices
 from .column_integral import (
     _align_matching_da,
-    _align_da_pressure,
     _auto_lead_chunks_for_budget,
     _build_coord_kwargs_for_selection,
-    _build_shared_ds_coords,
     _clean_surface_attrs,
-    _coefficients_from_grib_pv,
     _detect_vertical_dim,
     _flatten_surface,
     _iter_adaptive_vertical_ranges,
@@ -43,10 +44,9 @@ from .column_integral import (
     _prepare_surface_field,
     _prod,
     _resolve_coord_kwargs,
+    _resolve_da_coord_mode,
     _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
-    _resolve_da_coord_mode,
-    _select_hybrid_subset,
     _slice_aligned,
     _view_da_strided_3d,
     _view_nd_strided_3d,

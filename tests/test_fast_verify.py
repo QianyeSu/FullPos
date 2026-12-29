@@ -385,6 +385,13 @@ def test_build_local_commands_l1_python_targets_and_cpd() -> None:
         "tools",
         "docs/conf.py",
     ]
+    assert commands[1] == [
+        "ruff",
+        "format",
+        "--check",
+        "--no-cache",
+        "src/fullpos",
+    ]
     mypy_cmds = [cmd for cmd in commands if "mypy" in cmd]
     assert len(mypy_cmds) == 2
     for py_ver, cmd in zip(("3.10", "3.12"), mypy_cmds, strict=True):
@@ -586,9 +593,11 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
     assert len(ci_ruff_check_cmds) == 1
     assert ci_ruff_check_cmds[0] in commands
     ci_ruff_format_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "format"]
+    assert len(ci_ruff_format_cmds) == 1
     for fmt_cmd in ci_ruff_format_cmds:
         assert fmt_cmd[2:4] == ["--check", "--no-cache"]
-        assert fmt_cmd[4:] == ci_ruff_check_cmds[0][3:]
+        assert set(fmt_cmd[4:]).issubset(set(ci_ruff_check_cmds[0][3:]))
+        assert fmt_cmd in commands
 
     # 2. mypy Python versions and target scopes match CI
     ci_mypy_lines = re.findall(r"python -B -m mypy\s+(.+)", ci_text)

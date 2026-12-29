@@ -440,7 +440,7 @@ def diagnose_cloud_supersatcheck(
     if is_dataarray(outputs[0]):
         xr_mod = import_xarray()
         data_vars = {}
-        for name, da in zip(_SUPERSATCHECK_FIELDS, outputs):
+        for name, da in zip(_SUPERSATCHECK_FIELDS, outputs, strict=False):
             if keep_attrs and name in _FIELD_ATTRS:
                 _set_da_attrs(da, _FIELD_ATTRS[name])
             data_vars[name] = da
@@ -450,7 +450,7 @@ def diagnose_cloud_supersatcheck(
             else {}
         )
         return xr_mod.Dataset(data_vars, attrs=ds_attrs)
-    return dict(zip(_SUPERSATCHECK_FIELDS, outputs))
+    return dict(zip(_SUPERSATCHECK_FIELDS, outputs, strict=False))
 
 
 def diagnose_supsat(

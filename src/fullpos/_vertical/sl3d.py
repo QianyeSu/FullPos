@@ -2025,7 +2025,7 @@ def _interpolate_3d_dataarray(
                 targs.qlat_rad,
                 targs.qlon_rad,
                 targs.qlev_flat,
-                lambda la, lo, lv, su, sv, sw, _vals=vals, _bat=batched: fn(
+                lambda la, lo, lv, su, sv, sw, _vals=vals, _bat=batched, _fn=fn: _fn(
                     _vals,
                     nloen_i32,
                     src_lats_rad,
@@ -2060,7 +2060,7 @@ def _interpolate_3d_dataarray(
                 targs.qlat_rad,
                 targs.qlon_rad,
                 targs.qlev_flat,
-                lambda la, lo, lv, su, sv, sw, _vals=vals, _sp=sp_vals, _bat=batched: fn(
+                lambda la, lo, lv, su, sv, sw, _vals=vals, _sp=sp_vals, _bat=batched, _fn=fn: _fn(
                     _vals,
                     nloen_i32,
                     src_lats_rad,
@@ -2281,7 +2281,7 @@ def _interpolate_3d_dataset(
                         targs.qlat_rad,
                         targs.qlon_rad,
                         targs.qlev_flat,
-                        lambda la, lo, lv, su, sv, sw, _gv=group_vals: press_many(
+                        lambda la, lo, lv, su, sv, sw, _gv=group_vals, _fn=press_many: _fn(
                             _gv,
                             nloen_i32,
                             src_lats_rad,
@@ -2309,7 +2309,7 @@ def _interpolate_3d_dataset(
                             targs.qlat_rad,
                             targs.qlon_rad,
                             targs.qlev_flat,
-                            lambda la, lo, lv, su, sv, sw, _gv=group_vals, _sp=sp_vals: hybrid_many(
+                            lambda la, lo, lv, su, sv, sw, _gv=group_vals, _sp=sp_vals, _fn=hybrid_many: _fn(
                                 _gv,
                                 nloen_i32,
                                 src_lats_rad,
@@ -2344,7 +2344,7 @@ def _interpolate_3d_dataset(
                                 targs.qlat_rad,
                                 targs.qlon_rad,
                                 targs.qlev_flat,
-                                lambda la, lo, lv, su, sv, sw, _gvb=gv_b, _spb=sp_flat[b]: hybrid_many(
+                                lambda la, lo, lv, su, sv, sw, _gvb=gv_b, _spb=sp_flat[b], _fn=hybrid_many: _fn(
                                     _gvb,
                                     nloen_i32,
                                     src_lats_rad,
@@ -2371,7 +2371,7 @@ def _interpolate_3d_dataset(
                     tuple(selection.get(d, slice(None)) for d in batch_dims)
                     + (slice(None),) * len(targs.q_shape)
                 )
-                for idx_orig, res_arr in zip(idx_group, res_list):
+                for idx_orig, res_arr in zip(idx_group, res_list, strict=False):
                     blk_arr = _restore_vertical_axis(
                         np.asarray(res_arr),
                         batch_shape=blk_batch_shape,

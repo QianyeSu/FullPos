@@ -6,7 +6,7 @@ import math
 import numbers
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace as dc_replace
-from typing import Any, TypeVar, Union
+from typing import Any, TypeVar
 
 _T = TypeVar(
     "_T",
@@ -451,12 +451,12 @@ class PpExtrapConfig(_ConfigMixin):
         _check_nonneg(self.hextrap_m, "PpExtrapConfig.hextrap_m")
 
 
-CapeConfigLike = Union[CapeConfig, Mapping[str, Any], str, None]
-ApacheConfigLike = Union[ApacheConfig, Mapping[str, Any], str, None]
-WindGustConfigLike = Union[WindGustConfig, Mapping[str, Any], str, None]
-PpThpwConfigLike = Union[PpThpwConfig, Mapping[str, Any], str, None]
-BunkersConfigLike = Union[BunkersConfig, Mapping[str, Any], str, None]
-PpExtrapConfigLike = Union[PpExtrapConfig, Mapping[str, Any], str, None]
+CapeConfigLike = CapeConfig | Mapping[str, Any] | str | None
+ApacheConfigLike = ApacheConfig | Mapping[str, Any] | str | None
+WindGustConfigLike = WindGustConfig | Mapping[str, Any] | str | None
+PpThpwConfigLike = PpThpwConfig | Mapping[str, Any] | str | None
+BunkersConfigLike = BunkersConfig | Mapping[str, Any] | str | None
+PpExtrapConfigLike = PpExtrapConfig | Mapping[str, Any] | str | None
 
 _DEFAULT_TROPOPAUSE_CONFIG = TropopauseConfig()
 _DEFAULT_PTYPE_THRESHOLDS = PtypeThresholds()

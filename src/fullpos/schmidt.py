@@ -22,7 +22,6 @@ regridding between arbitrary Gaussian grids and tilted/stretched Schmidt poles:
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, overload
 

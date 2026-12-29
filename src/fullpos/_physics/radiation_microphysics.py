@@ -5,8 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Union
 
-import numpy as np
-
 from .._resource_budget import PlannerPolicy, ResourceBudget, resource_budget
 from .._vertical.constants import ThermodynamicConstantsLike, coerce_constants
 from ..native import load_native_fn
@@ -218,7 +216,7 @@ def _resolve_prog_aerosols(
             seq = list(species)
             if len(seq) == 5:
                 order = ("aero_ss", "aero_om", "aero_bc", "aero_su", "aero_du")
-                for target, item in zip(order, seq):
+                for target, item in zip(order, seq, strict=False):
                     if slots[target] is None:
                         slots[target] = item
             elif len(seq) >= 11:
@@ -273,7 +271,7 @@ def _resolve_clim_qaer(
                 raise ValueError(
                     f"qaer sequence must contain at least 4 aerosol optical depth fields, got {len(seq)}"
                 )
-            for target, item in zip(("qaer_su", "qaer_ss", "qaer_dd", "qaer_bc"), seq[:4]):
+            for target, item in zip(("qaer_su", "qaer_ss", "qaer_dd", "qaer_bc"), seq[:4], strict=False):
                 if slots[target] is None:
                     slots[target] = item
     missing = [k for k, v in slots.items() if v is None]

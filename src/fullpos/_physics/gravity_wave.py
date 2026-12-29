@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import math
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
@@ -563,7 +563,7 @@ def _resolve_full_primary_from_half(
     if p_h.ndim == len(p_shape):
         ph_axis = p_h.dims.index(h_vdim)
         _validate_half_level_len(p_h, h_vdim, p_shape[ph_axis])
-        for ax, (ph_len, p_len) in enumerate(zip(p_h.shape, p_shape)):
+        for ax, (ph_len, p_len) in enumerate(zip(p_h.shape, p_shape, strict=False)):
             if ax == ph_axis:
                 continue
             if (

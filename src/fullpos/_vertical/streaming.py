@@ -19,10 +19,10 @@ Design invariants
 
 from __future__ import annotations
 
+import numbers
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace as dc_replace
-import numbers
 from typing import Any, Generic, Literal, TypeVar
 
 import numpy as np

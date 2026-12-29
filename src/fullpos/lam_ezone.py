@@ -16,9 +16,8 @@ transforms (:class:`fullpos.spectral.LamSpectralTransform`):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 import math
-import os
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np

@@ -6,13 +6,12 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import is_dataarray, is_dataset
 from ..native import get_native_module
 
 if TYPE_CHECKING:
     import xarray as xr
 from ._common import pressure_array_in_pa
-from ._level_order import hybrid_levels_reversed
 from ._hybrid import (
     _coefficients_from_grib_pv,
     _coefficients_from_source,
@@ -25,6 +24,7 @@ from ._hybrid import (
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
+from ._level_order import hybrid_levels_reversed
 from ._stream_dispatch import (
     TargetPressureCache,
     align_surface_pressure,
@@ -600,7 +600,7 @@ def _interpolate_pressure_coupled(
             pairs.extend([(u_n, nu), (v_n, nv)])
         if has_q and nq is not None and q_n is not None:
             pairs.append((q_n, nq))
-        pairs.extend(zip(tracer_names, ntrs))
+        pairs.extend(zip(tracer_names, ntrs, strict=False))
         if single_chunk:
             for name, native_arr in pairs:
                 output_values[name] = _unflatten_output_columns(

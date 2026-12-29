@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import math
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
@@ -32,7 +32,11 @@ from ._dispatch import (
     run_pointwise_slabbed,
 )
 from .clouds_fog import _CfStreamAccAdapter, _normalize_enum
-from .moist_thermo import _append_domain_history, _coerce_domain_constants, _set_da_attrs
+from .moist_thermo import (
+    _append_domain_history,
+    _coerce_domain_constants,
+    _set_da_attrs,
+)
 from .pbl import _chunk_to_2d
 
 if TYPE_CHECKING:
@@ -1870,7 +1874,3 @@ def diagnose_simplified_updraft(
     )
 
 
-from ._convection_accessor import (  # noqa: E402
-    _ConvectionDataArrayMixin,
-    _ConvectionDatasetMixin,
-)

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
 import math
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
@@ -718,7 +718,7 @@ def diagnose_precip_type(
         n_outputs=2,
         output_dtypes=(np.dtype(np.uint8), None),
     )
-    return _apply_cf_attrs(dict(zip(_PRECIP_TYPE_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(dict(zip(_PRECIP_TYPE_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
 
 def diagnose_visibility(
@@ -773,7 +773,7 @@ def diagnose_visibility(
         n_outputs=len(_VISIBILITY_FIELDS),
         output_dtypes=(None, None, None, None, None, np.dtype(np.uint8)),
     )
-    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
 
 def diagnose_visibility_with_aerosol_model(
@@ -829,7 +829,7 @@ def diagnose_visibility_with_aerosol_model(
         n_outputs=len(_VISIBILITY_FIELDS),
         output_dtypes=(None, None, None, None, None, np.dtype(np.uint8)),
     )
-    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_cf_attrs(dict(zip(_VISIBILITY_FIELDS, outputs, strict=False)), keep_attrs=keep_attrs)
 
 
 def diagnose_sea_fog(

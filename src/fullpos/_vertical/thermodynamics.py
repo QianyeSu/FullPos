@@ -15,13 +15,13 @@ from ._common import (
     pressure_array_in_pa,
     pressure_to_pa_da,
 )
-from ._level_order import hybrid_stream_direction
 from ._hybrid import (
     _coefficients_from_source,
     _find_hybrid_dim,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
+from ._level_order import hybrid_stream_direction
 from ._stream_dispatch import (
     flatten_surface_columns,
     leading_chunk_selections,
@@ -39,7 +39,6 @@ from ._stream_dispatch import (
 from .column_integral import (
     _auto_lead_chunks_for_budget,
     _budget_ctx,
-    _has_lazy_vertical_chunks,
     _iter_contiguous_col_slices,
     _prod,
     _resolve_col_batch_size,
@@ -64,7 +63,6 @@ from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
     format_history_with_configs,
-    format_history_with_constants,
     gravity_for_constants,
 )
 from .diagnostics import (
@@ -888,7 +886,7 @@ def diagnose_vertical_velocity(
 
         assert out_vals is not None
         coords: dict[str, Any] = {}
-        for old_d, new_d in zip(vertical_velocity.dims, out_dims):
+        for old_d, new_d in zip(vertical_velocity.dims, out_dims, strict=False):
             if new_d == "pressure":
                 coords[new_d] = norm_levels
             elif old_d in vertical_velocity.coords and vertical_velocity.coords[old_d].ndim == 1:

@@ -24,13 +24,13 @@ methods always return writable copies.
 
 from __future__ import annotations
 
+import json
+import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import import_module
-import json
-import math
-import re
 from typing import TYPE_CHECKING, Any
 
 import numpy as np

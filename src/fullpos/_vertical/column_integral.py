@@ -12,7 +12,6 @@ from .._resource_budget import (
     _DEFAULT_PLANNER_POLICY,
     DataFootprint,
     OperatorCostProfile,
-    PlannerPolicy,
     _resolve_per_worker_budget_bytes,
     get_active_resource_budget,
     plan_dynamic_batch_size,
@@ -24,7 +23,6 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
-from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._common import (
     normalize_pressure_input,
     normalize_surface_pressure_to_pa,
@@ -43,6 +41,7 @@ from ._hybrid import (
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_subset,
 )
+from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._stream_dispatch import (
     _prod,
     detect_vertical_dim as _detect_vertical_dim,

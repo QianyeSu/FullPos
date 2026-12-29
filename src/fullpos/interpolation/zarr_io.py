@@ -366,7 +366,7 @@ def _extract_source_outer_chunks(
                     if c is not None and int(c) > 0:
                         dim_map[str(d)] = int(c)
             elif isinstance(enc_chunks, (tuple, list)) and len(enc_chunks) == da.ndim:
-                for d, c in zip(da.dims, enc_chunks):
+                for d, c in zip(da.dims, enc_chunks, strict=False):
                     if c is not None and int(c) > 0:
                         dim_map[str(d)] = int(c)
         hits = sum(1 for d in stream_dims if d in dim_map)
@@ -451,7 +451,7 @@ def _resolve_chunk_tuple(
 ) -> tuple[list[int], bool]:
     out: list[int] = []
     has_split = False
-    for raw, sz in zip(raw_chunks, shape):
+    for raw, sz in zip(raw_chunks, shape, strict=False):
         c = _coerce_dim_chunk_val(raw, sz)
         if check_split and sz > 0 and c < int(sz):
             has_split = True
@@ -486,7 +486,7 @@ def _resolve_target_chunk_spec(
         dim0_inherited = False
         if any(d in chunks for d in stream_dims):
             outer_out = []
-            for idx, (d, sz) in enumerate(zip(stream_dims, stream_shape)):
+            for idx, (d, sz) in enumerate(zip(stream_dims, stream_shape, strict=False)):
                 if d in chunks:
                     c = _coerce_dim_chunk_val(chunks[d], sz, dim_name=d)
                 elif idx == 0 and explicit_batch_size is not None:
@@ -502,7 +502,7 @@ def _resolve_target_chunk_spec(
         if any(d in chunks for d in target_dims):
             cand_horiz: list[int] = []
             has_split = False
-            for d, sz in zip(target_dims, target_shape):
+            for d, sz in zip(target_dims, target_shape, strict=False):
                 c = _coerce_dim_chunk_val(chunks[d], sz, dim_name=d) if d in chunks else max(1, int(sz))
                 if sz > 0 and c < int(sz):
                     has_split = True
@@ -1374,7 +1374,7 @@ def _resolve_outer_chunk_sizes(
 
     if isinstance(chunks, Mapping):
         resolved: list[int] = []
-        for idx, (dim, size) in enumerate(zip(dims, shape)):
+        for idx, (dim, size) in enumerate(zip(dims, shape, strict=False)):
             if dim in chunks and not _is_auto_chunk(chunks[dim]):
                 c = _coerce_dim_chunk_val(chunks[dim], size, dim_name=dim)
             elif batch_size is not None and idx == 0:
@@ -1972,7 +1972,7 @@ def _compute_var_shards(
     if shard_chunk_map is None:
         return None
     shards_out: list[int] = []
-    for dim, sz, c in zip(out_dims, out_shape, var_chunks):
+    for dim, sz, c in zip(out_dims, out_shape, var_chunks, strict=False):
         raw_s = shard_chunk_map.get(dim, sz)
         s_target = max(c, int(raw_s))
         mult = max(1, (s_target + c - 1) // c)
@@ -2126,7 +2126,7 @@ def _build_template_dataset(
 
     def _var_chunks(out_dims: tuple[str, ...], out_shape: tuple[int, ...]) -> tuple[int, ...]:
         chunks_out: list[int] = []
-        for dim, sz in zip(out_dims, out_shape):
+        for dim, sz in zip(out_dims, out_shape, strict=False):
             if write_chunk_map is not None and dim in write_chunk_map:
                 c = max(1, int(write_chunk_map[dim]))
                 chunks_out.append(min(c, int(sz)) if sz > 0 else c)
@@ -2295,7 +2295,7 @@ def _build_template_from_sample(
                 return max(1, int(stream_chunk_map[d]))
             return max(1, int(sz))
 
-        chunks_out = tuple(_dim_chunk(d, sz) for d, sz in zip(dims, full_shape))
+        chunks_out = tuple(_dim_chunk(d, sz) for d, sz in zip(dims, full_shape, strict=False))
         shards_out = _compute_var_shards(dims, full_shape, chunks_out, shard_chunk_map)
         if not stream_set.intersection(dims):
             tpl[name_s] = (dims, np.asarray(sda.values), attrs)
@@ -3084,11 +3084,11 @@ def _compute_stream_plan(
     )
 
     full_dims = (*stream_dims, *rg.target_dims)
-    batch_sizes_map = dict(zip(stream_dims, (int(x) for x in raw_plan["batch_sizes"])))
-    read_chunks_map = dict(zip(full_dims, (int(x) for x in raw_plan["read_chunks"])))
-    write_chunks_map = dict(zip(full_dims, (int(x) for x in raw_plan["write_chunks"])))
+    batch_sizes_map = dict(zip(stream_dims, (int(x) for x in raw_plan["batch_sizes"]), strict=False))
+    read_chunks_map = dict(zip(full_dims, (int(x) for x in raw_plan["read_chunks"]), strict=False))
+    write_chunks_map = dict(zip(full_dims, (int(x) for x in raw_plan["write_chunks"]), strict=False))
     shard_chunks_map = (
-        dict(zip(full_dims, (int(x) for x in raw_plan["shard_chunks"])))
+        dict(zip(full_dims, (int(x) for x in raw_plan["shard_chunks"]), strict=False))
         if raw_plan["shard_chunks"] is not None
         else None
     )
@@ -3192,7 +3192,7 @@ def _write_rechunk_block(
         write_grp[name_s][box_slices] = block
         return
 
-    sub_region = dict(zip(var_dims, box_slices))
+    sub_region = dict(zip(var_dims, box_slices, strict=False))
     _zarr_write_payload(xr_mod.Dataset({name_s: (var_dims, block)}), dst_info, region=sub_region)
 
 
@@ -3269,8 +3269,8 @@ def _stream_to_zarr_direct(
     eff_commit_message = ctx.commit_message if commit_message is _UNSET else commit_message
 
     with _plan_execution_context(plan, ctx.num_threads):
-        zero_dims = {d for d, sz in zip(stream_dims, stream_shape) if sz == 0}
-        nonempty_dims = tuple(d for d, sz in zip(stream_dims, stream_shape) if sz > 0)
+        zero_dims = {d for d, sz in zip(stream_dims, stream_shape, strict=False) if sz == 0}
+        nonempty_dims = tuple(d for d, sz in zip(stream_dims, stream_shape, strict=False) if sz > 0)
         nonempty_shape = tuple(int(src_ds.sizes[d]) for d in nonempty_dims)
         nonempty_set = set(nonempty_dims)
         stream_chunk_map = {d: int(batch_size_map.get(d, 1)) for d in stream_dims}
@@ -3322,7 +3322,7 @@ def _stream_to_zarr_direct(
                     tail_iter = _iter_dim_slices(nonempty_shape[1:], tuple(cur_batch[1:]))
 
                 for tail_slices in tail_iter:
-                    region_dict = dict(zip(nonempty_dims, (sl0, *tail_slices)))
+                    region_dict = dict(zip(nonempty_dims, (sl0, *tail_slices), strict=False))
                     on_region(region_dict, _sample_peak)
 
                 start0 += step0
@@ -3578,7 +3578,7 @@ def _execute_two_stage_rechunk(
                 consolidated=False,
             )
             stage1_write_map = dict(plan.read_chunks)
-            for td, ts in zip(rg.target_dims, rg.target_shape):
+            for td, ts in zip(rg.target_dims, rg.target_shape, strict=False):
                 stage1_write_map[td] = max(1, int(ts))
 
             stage1_ds = _stream_to_zarr_direct(
@@ -3616,8 +3616,8 @@ def _execute_two_stage_rechunk(
             for st_idx, st in enumerate(rechunk_stages):
                 is_last = st_idx == len(rechunk_stages) - 1
                 st_dims = tuple(st.get("dims", tuple(plan.write_chunks)))
-                st_write_map = dict(zip(st_dims, (int(x) for x in st["write_chunks"])))
-                st_read_map = dict(zip(st_dims, (int(x) for x in st["read_chunks"])))
+                st_write_map = dict(zip(st_dims, (int(x) for x in st["write_chunks"]), strict=False))
+                st_read_map = dict(zip(st_dims, (int(x) for x in st["read_chunks"]), strict=False))
 
                 if is_last:
                     cur_dst_info = target_info
@@ -3677,16 +3677,21 @@ def _execute_two_stage_rechunk(
                             clean_encoding[name_s] = var_enc
                         continue
 
-                    def _stage2_dim_chunk(d: str, sz: int) -> int:
+                    def _stage2_dim_chunk(
+                        d: str,
+                        sz: int,
+                        _st_write_map: Mapping[str, int] = st_write_map,
+                        _extra_chunk_map: Mapping[str, Any] | None = extra_chunk_map,
+                    ) -> int:
                         if sz <= 0:
                             return 1
-                        if d in st_write_map:
-                            return min(max(1, int(st_write_map[d])), int(sz))
-                        if extra_chunk_map is not None and d in extra_chunk_map:
-                            return _coerce_dim_chunk_val(extra_chunk_map[d], sz, dim_name=d)
+                        if d in _st_write_map:
+                            return min(max(1, int(_st_write_map[d])), int(sz))
+                        if _extra_chunk_map is not None and d in _extra_chunk_map:
+                            return _coerce_dim_chunk_val(_extra_chunk_map[d], sz, dim_name=d)
                         return max(1, int(sz))
 
-                    var_chunks = tuple(_stage2_dim_chunk(d, sz) for d, sz in zip(dims, shape))
+                    var_chunks = tuple(_stage2_dim_chunk(d, sz) for d, sz in zip(dims, shape, strict=False))
                     _attach_stream_template_var(
                         tpl,
                         clean_encoding,
@@ -3722,10 +3727,10 @@ def _execute_two_stage_rechunk(
 
                     planned_box = [
                         min(max(1, int(st_read_map.get(d, wc))), sz)
-                        for d, wc, sz in zip(var_dims, var_chunks, var_shape)
+                        for d, wc, sz in zip(var_dims, var_chunks, var_shape, strict=False)
                     ]
                     box_input = (
-                        [min(b, c) for b, c in zip(planned_box, var_chunks)]
+                        [min(b, c) for b, c in zip(planned_box, var_chunks, strict=False)]
                         if int(np.prod(planned_box)) * itemsize > stage_budget
                         else planned_box
                     )
@@ -3752,7 +3757,7 @@ def _execute_two_stage_rechunk(
                             block = np.asarray(arr_in[box_slices])
                         else:
                             block = np.asarray(
-                                var_da.isel(dict(zip(var_dims, box_slices))).values
+                                var_da.isel(dict(zip(var_dims, box_slices, strict=False))).values
                             )
                         _write_rechunk_block(
                             rs_planner,
@@ -3906,6 +3911,7 @@ def _open_resolved_stream_source(
                 opened_session.close()
 
 
+# fmt: off
 def plan_stream_regrid(
     source: Any, *, target_grid: Any = None, regridder: Regridder | None = None,
     source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
@@ -3926,6 +3932,7 @@ def plan_stream_regrid(
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
     accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
 ) -> StreamRegridPlan:
+# fmt: on
     """Compute a memory-adaptive streaming and rechunking plan without executing I/O.
 
     Inspects input store chunk geometry and live OS/cgroup/scheduler RAM via the
@@ -3989,6 +3996,7 @@ def plan_stream_regrid(
         return plan
 
 
+# fmt: off
 @overload
 def stream_regrid(
     source: xr.DataArray, *, target_grid: Any = None, regridder: Regridder | None = None,
@@ -4103,6 +4111,7 @@ def stream_regrid(
     prefetch_buffers: int = 1, clamp_low_ram: bool | None = None, memory_estimate: Any = None,
     accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
 ) -> xr.DataArray | xr.Dataset:
+# fmt: on
     """Stream out-of-core horizontal (and optional vertical) regridding over xarray, Zarr v3, or Icechunk.
 
     Plans swap-safe outer batch windows via :func:`plan_stream_regrid`, adapts batch

@@ -9,10 +9,10 @@ regridding, sparse CSR weight export/import (``.fpw``, ESMF, SCRIP), and lazy
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
 import copy
 import math
 import os
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -39,9 +39,9 @@ from .._resource_budget import (
 )
 from .._xarray_compat import (
     import_xarray,
-    is_dataarray,
     is_dask_array as _is_dask_array,
     is_dask_xarray as _is_dask_xarray,
+    is_dataarray,
     is_dataset,
     is_xarray,
 )
@@ -70,7 +70,7 @@ from ..metadata import (
 from ..native import load_native_fn
 from ..spectral import _slab_ranges, spectral_regrid_chunks
 from ..surface import masked_regrid_data_array, masked_regrid_values
-from ._geom_cache import _PreparedGeometryCache, _freeze_ro_array
+from ._geom_cache import _freeze_ro_array, _PreparedGeometryCache
 from ._grid_utils import (
     _align_labeled_mask,
     _copy_non_horiz_coords,
@@ -2690,7 +2690,7 @@ class Regridder:
                 batch_size=batch_size,
                 default_batch=default_batch,
             )
-            for d, csz in zip(leading_dims, eff_sizes):
+            for d, csz in zip(leading_dims, eff_sizes, strict=False):
                 if chunks is not None or d == leading_dims[0] or csz < obj.sizes[d]:
                     rechunk_map[d] = csz
             for h in hdims:
@@ -2801,7 +2801,7 @@ class Regridder:
         )
         out_arr: np.ndarray | None = None
         for slice_tuple in _iter_dim_slices(leading_shape, outer_chunks):
-            sub = obj.isel(dict(zip(leading_dims, slice_tuple)))
+            sub = obj.isel(dict(zip(leading_dims, slice_tuple, strict=False)))
             if sub.dims != target_order:
                 sub = sub.transpose(*target_order)
             if mask_is_leading:
@@ -2874,7 +2874,7 @@ class Regridder:
         u_out_arr: np.ndarray | None = None
         v_out_arr: np.ndarray | None = None
         for slice_tuple in _iter_dim_slices(leading_shape, outer_chunks):
-            idx = dict(zip(leading_dims, slice_tuple))
+            idx = dict(zip(leading_dims, slice_tuple, strict=False))
             u_sub = np.asarray(u_t.isel(idx).values)
             v_sub = np.asarray(v_t.isel(idx).values)
             sub_mask = mask_arr[slice_tuple] if mask_is_leading else mask_arr
@@ -2988,7 +2988,7 @@ class Regridder:
                                 cval = chunks[ax_norm]
                                 rechunk_spec[ax_norm] = -1 if cval is None else int(cval)
                         elif len(chunks) == len(leading_axes):
-                            for ax_norm, cval in zip(leading_axes, chunks):
+                            for ax_norm, cval in zip(leading_axes, chunks, strict=False):
                                 rechunk_spec[ax_norm] = -1 if cval is None else int(cval)
                         else:
                             raise ValueError(
@@ -3002,7 +3002,7 @@ class Regridder:
                             batch_size=batch_size,
                             default_batch=default_batch,
                         )
-                        for ax_norm, csz in zip(leading_axes, eff_sizes):
+                        for ax_norm, csz in zip(leading_axes, eff_sizes, strict=False):
                             if chunks is not None or ax_norm == leading_axes[0] or csz < obj.shape[ax_norm]:
                                 rechunk_spec[ax_norm] = csz
                     for ax in axes:
@@ -3980,7 +3980,11 @@ def _extract_unstructured_csr(
     method: str,
     kw: dict[str, Any],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
-    from .unstructured import _float_no_bool, _prepare_1d_f64_weights, _prepare_bool_1d_lsm
+    from .unstructured import (
+        _float_no_bool,
+        _prepare_1d_f64_weights,
+        _prepare_bool_1d_lsm,
+    )
 
     dispatched = resolve_unstructured_dispatch(src, method, kw)
     assert dispatched is not None

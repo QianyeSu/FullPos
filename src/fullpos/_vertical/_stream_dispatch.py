@@ -33,7 +33,6 @@ from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
 from ._common import pressure_coord_in_pa
-from ._level_order import hybrid_stream_direction
 from ._hybrid import (
     _HYBRID_DIM_CANDIDATES,
     _find_hybrid_dim,

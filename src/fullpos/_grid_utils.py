@@ -315,7 +315,7 @@ def _restore_horizontal_order(
     leading_result_axes = list(range(leading_count))
     target_result_axes = list(range(leading_count, leading_count + target_horizontal_ndim))
 
-    result_axis_by_label = dict(zip(leading_source_axes, leading_result_axes))
+    result_axis_by_label = dict(zip(leading_source_axes, leading_result_axes, strict=False))
     insert_at = min(source_axes)
     desired_labels: list[tuple[str, int]] = []
     inserted_target = False

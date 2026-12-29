@@ -8,12 +8,12 @@ differential-operator, vertical, ocean, Arakawa-C, and streaming pipelines.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
-from importlib import import_module
 import inspect
 import math
 import numbers
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from importlib import import_module
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from . import _xarray_compat
@@ -50,8 +50,8 @@ from ._vertical._hybrid_dynamics_accessor import (
 )
 from ._xarray_compat import (
     import_xarray,
-    is_dataarray,
     is_dask_xarray,
+    is_dataarray,
     is_dataset,
     register_xarray_accessor,
 )
@@ -1634,6 +1634,7 @@ class FullposDataArrayAccessor(
             forward_chunk_size=True, max_mem=max_mem, num_threads=num_threads,
         )
 
+    # fmt: off
     def plan_stream_regrid(
         self, target_grid: Any = None, *, regridder: Any = None,
         source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
@@ -1656,6 +1657,7 @@ class FullposDataArrayAccessor(
         clamp_low_ram: bool | None = None, memory_estimate: Any = None,
         accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
     ) -> StreamRegridPlan:
+    # fmt: on
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
         return _call_op(
             ".interpolation.zarr_io", "plan_stream_regrid", self._obj,
@@ -1708,6 +1710,7 @@ class FullposDataArrayAccessor(
             constants=eff_constants, num_threads=num_threads,
         )
 
+    # fmt: off
     def stream_regrid(
         self, target_grid: Any = None, *, regridder: Any = None,
         source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
@@ -1730,6 +1733,7 @@ class FullposDataArrayAccessor(
         clamp_low_ram: bool | None = None, memory_estimate: Any = None,
         accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
     ) -> xr.DataArray | xr.Dataset:
+    # fmt: on
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
         return _call_op(
             ".interpolation.zarr_io", "stream_regrid", self._obj,
@@ -2623,6 +2627,7 @@ class FullposDatasetAccessor(
             num_threads=num_threads,
         )
 
+    # fmt: off
     def plan_stream_regrid(
         self, target_grid: Any = None, *, regridder: Any = None,
         source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
@@ -2647,6 +2652,7 @@ class FullposDatasetAccessor(
         clamp_low_ram: bool | None = None, memory_estimate: Any = None,
         accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
     ) -> StreamRegridPlan:
+    # fmt: on
         """Compute a memory-adaptive streaming plan via :func:`fullpos.plan_stream_regrid`."""
         return _call_op(
             ".interpolation.zarr_io", "plan_stream_regrid", self._obj,
@@ -2983,6 +2989,7 @@ class FullposDatasetAccessor(
             ds_attrs = append_history(ds_attrs, hist)
         return xr.Dataset(data_vars=data_vars, coords=shared_coords, attrs=ds_attrs)
 
+    # fmt: off
     def stream_regrid(
         self, target_grid: Any = None, *, regridder: Any = None,
         source_grid: Any = None, method: str = "linear", ntrunc: int | None = None,
@@ -3007,6 +3014,7 @@ class FullposDatasetAccessor(
         clamp_low_ram: bool | None = None, memory_estimate: Any = None,
         accumulator: Any = None, policy: Any = None, **method_kwargs: Any,
     ) -> xr.Dataset:
+    # fmt: on
         """Stream out-of-core regridding via :func:`fullpos.stream_regrid`."""
         return _call_op(
             ".interpolation.zarr_io", "stream_regrid", self._obj,

@@ -19,7 +19,11 @@ from .._resource_budget import (
 from .._xarray_compat import import_xarray, is_dataarray, is_xarray
 from ..metadata import append_history
 from ..native import load_native_fn
-from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
+from ._common import (
+    normalize_pressure_input,
+    normalize_surface_pressure_to_pa,
+    pressure_to_pa_obj,
+)
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._stream_dispatch import (
     _prod,

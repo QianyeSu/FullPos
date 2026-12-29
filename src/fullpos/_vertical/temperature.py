@@ -27,11 +27,11 @@ from .potential_temperature import (
     _resolve_temperature,
 )
 from .pressure import (
-    _TargetPressureCache,
     _flatten_hybrid_columns,
     _flatten_surface_columns,
     _get_vertical_native,
     _leading_chunk_selections,
+    _TargetPressureCache,
 )
 
 TemperatureRequest = PotentialTemperatureRequest

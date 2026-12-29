@@ -324,7 +324,14 @@ jobs:
       - name: Python static lint (ruff)
         uses: astral-sh/ruff-action@4919ec5cf1f49eff0871dbcea0da843445b837e6 # v3.6.1
         with:
+          version: "0.17.6"
           args: "check --no-cache src/fullpos tests tools docs/conf.py"
+
+      - name: Python formatting check (ruff format)
+        uses: astral-sh/ruff-action@4919ec5cf1f49eff0871dbcea0da843445b837e6 # v3.6.1
+        with:
+          version: "0.17.6"
+          args: "format --check --no-cache src/fullpos"
 
       - name: Copy-paste duplication guard (multiprocess CPD <= 0.3%)
         run: |

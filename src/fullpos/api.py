@@ -399,12 +399,6 @@ if TYPE_CHECKING:
         crop_area as crop_area,
         shift_longitude as shift_longitude,
     )
-    from .mass_correction import (
-        MassCorrectionConstants as MassCorrectionConstants,
-        diagnose_gpmasscor as diagnose_gpmasscor,
-        solve_spherical_poisson as solve_spherical_poisson,
-        spectral_flux_divergence as spectral_flux_divergence,
-    )
     from .diagnostics import (
         backend_info as backend_info,
         capabilities as capabilities,
@@ -544,6 +538,12 @@ if TYPE_CHECKING:
         land_sea_mask_to_grid as land_sea_mask_to_grid,
         masked_surface_interpolate as masked_surface_interpolate,
     )
+    from .mass_correction import (
+        MassCorrectionConstants as MassCorrectionConstants,
+        diagnose_gpmasscor as diagnose_gpmasscor,
+        solve_spherical_poisson as solve_spherical_poisson,
+        spectral_flux_divergence as spectral_flux_divergence,
+    )
     from .ocean import (
         ocean_potential_density as ocean_potential_density,
         ocean_sigma_to_depth as ocean_sigma_to_depth,
@@ -562,60 +562,6 @@ if TYPE_CHECKING:
         nabla_divergence as nabla_divergence,
         nabla_gradient as nabla_gradient,
         nabla_laplacian as nabla_laplacian,
-    )
-    from .regridder import (
-        Regridder as Regridder,
-        load_weights as load_weights,
-        save_weights as save_weights,
-    )
-    from .schmidt import (
-        schmidt_coordinates as schmidt_coordinates,
-        schmidt_map_factor as schmidt_map_factor,
-        schmidt_rotate_winds as schmidt_rotate_winds,
-        schmidt_spectral_fit as schmidt_spectral_fit,
-        schmidt_spectral_regrid as schmidt_spectral_regrid,
-        schmidt_spectral_regrid_vector as schmidt_spectral_regrid_vector,
-        schmidt_spectral_synthesis as schmidt_spectral_synthesis,
-    )
-    from .spectral import (
-        LamSpectralTransform as LamSpectralTransform,
-        fpuv2kp as fpuv2kp,
-        healpix_fit as healpix_fit,
-        healpix_synthesis as healpix_synthesis,
-        healpix_vordiv_synthesis as healpix_vordiv_synthesis,
-        helmholtz_decomposition as helmholtz_decomposition,
-        iter_spectral_synthesis_slabs as iter_spectral_synthesis_slabs,
-        iter_spectral_wind_synthesis_slabs as iter_spectral_wind_synthesis_slabs,
-        kinetic_energy_spectrum as kinetic_energy_spectrum,
-        lam_derivatives as lam_derivatives,
-        lam_derivatives_spectral as lam_derivatives_spectral,
-        lam_fit as lam_fit,
-        lam_geometry_info as lam_geometry_info,
-        lam_spectral_filter as lam_spectral_filter,
-        lam_spectral_filter_coeffs as lam_spectral_filter_coeffs,
-        lam_spectral_norms as lam_spectral_norms,
-        lam_synthesis as lam_synthesis,
-        lam_uv_to_vordiv as lam_uv_to_vordiv,
-        lam_vordiv_to_uv as lam_vordiv_to_uv,
-        spectral_fit as spectral_fit,
-        spectral_fit_values as spectral_fit_values,
-        spectral_norms as spectral_norms,
-        spectral_streamfunction_velocity_potential as spectral_streamfunction_velocity_potential,
-        spectral_synthesis as spectral_synthesis,
-        spectral_synthesis_values as spectral_synthesis_values,
-        spectral_vordiv as spectral_vordiv,
-        spectral_wind_synthesis as spectral_wind_synthesis,
-        stretched_map_factor as stretched_map_factor,
-    )
-    from .surface import (
-        SimRefMaxConfig as SimRefMaxConfig,
-        SimReflectivityConfig as SimReflectivityConfig,
-        clip_physical_fields as clip_physical_fields,
-        correct_surface_orography as correct_surface_orography,
-        diagnose_sim_ref_max as diagnose_sim_ref_max,
-        diagnose_simulated_reflectivity as diagnose_simulated_reflectivity,
-        diagnose_surface_achmt as diagnose_surface_achmt,
-        modify_precipitation_field as modify_precipitation_field,
     )
     from .physics import (
         PRECIP_XFU_STATS as PRECIP_XFU_STATS,
@@ -669,6 +615,60 @@ if TYPE_CHECKING:
         diagnose_upper_level_edr as diagnose_upper_level_edr,
         diagnose_urban_canyon_albedo as diagnose_urban_canyon_albedo,
         tabulate_mcica_xcw as tabulate_mcica_xcw,
+    )
+    from .regridder import (
+        Regridder as Regridder,
+        load_weights as load_weights,
+        save_weights as save_weights,
+    )
+    from .schmidt import (
+        schmidt_coordinates as schmidt_coordinates,
+        schmidt_map_factor as schmidt_map_factor,
+        schmidt_rotate_winds as schmidt_rotate_winds,
+        schmidt_spectral_fit as schmidt_spectral_fit,
+        schmidt_spectral_regrid as schmidt_spectral_regrid,
+        schmidt_spectral_regrid_vector as schmidt_spectral_regrid_vector,
+        schmidt_spectral_synthesis as schmidt_spectral_synthesis,
+    )
+    from .spectral import (
+        LamSpectralTransform as LamSpectralTransform,
+        fpuv2kp as fpuv2kp,
+        healpix_fit as healpix_fit,
+        healpix_synthesis as healpix_synthesis,
+        healpix_vordiv_synthesis as healpix_vordiv_synthesis,
+        helmholtz_decomposition as helmholtz_decomposition,
+        iter_spectral_synthesis_slabs as iter_spectral_synthesis_slabs,
+        iter_spectral_wind_synthesis_slabs as iter_spectral_wind_synthesis_slabs,
+        kinetic_energy_spectrum as kinetic_energy_spectrum,
+        lam_derivatives as lam_derivatives,
+        lam_derivatives_spectral as lam_derivatives_spectral,
+        lam_fit as lam_fit,
+        lam_geometry_info as lam_geometry_info,
+        lam_spectral_filter as lam_spectral_filter,
+        lam_spectral_filter_coeffs as lam_spectral_filter_coeffs,
+        lam_spectral_norms as lam_spectral_norms,
+        lam_synthesis as lam_synthesis,
+        lam_uv_to_vordiv as lam_uv_to_vordiv,
+        lam_vordiv_to_uv as lam_vordiv_to_uv,
+        spectral_fit as spectral_fit,
+        spectral_fit_values as spectral_fit_values,
+        spectral_norms as spectral_norms,
+        spectral_streamfunction_velocity_potential as spectral_streamfunction_velocity_potential,
+        spectral_synthesis as spectral_synthesis,
+        spectral_synthesis_values as spectral_synthesis_values,
+        spectral_vordiv as spectral_vordiv,
+        spectral_wind_synthesis as spectral_wind_synthesis,
+        stretched_map_factor as stretched_map_factor,
+    )
+    from .surface import (
+        SimReflectivityConfig as SimReflectivityConfig,
+        SimRefMaxConfig as SimRefMaxConfig,
+        clip_physical_fields as clip_physical_fields,
+        correct_surface_orography as correct_surface_orography,
+        diagnose_sim_ref_max as diagnose_sim_ref_max,
+        diagnose_simulated_reflectivity as diagnose_simulated_reflectivity,
+        diagnose_surface_achmt as diagnose_surface_achmt,
+        modify_precipitation_field as modify_precipitation_field,
     )
     from .vertical import (
         AdaptiveVerticalChunker as AdaptiveVerticalChunker,

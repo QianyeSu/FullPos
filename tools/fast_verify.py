@@ -425,6 +425,9 @@ def build_local_commands(
         commands.append(
             ["ruff", "check", "--no-cache", "src/fullpos", "tests", "tools", "docs/conf.py"]
         )
+        commands.append(
+            ["ruff", "format", "--check", "--no-cache", "src/fullpos"]
+        )
         for py_ver in ("3.10", "3.12"):
             commands.append(
                 [

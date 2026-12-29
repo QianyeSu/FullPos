@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from contextlib import nullcontext
-import math
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np

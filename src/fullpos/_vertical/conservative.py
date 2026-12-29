@@ -510,7 +510,6 @@ def _array_vertical_chunks(chunks: Any, *, axis: int, ndim: int) -> Any:
     """
     if not isinstance(chunks, Mapping):
         return chunks
-    norm = axis % ndim
     out: dict[str, Any] = {}
     for key, size in chunks.items():
         is_axis = isinstance(key, int) and not isinstance(key, bool) and -ndim <= key < ndim

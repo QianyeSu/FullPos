@@ -1192,7 +1192,10 @@ def _resolve_nloen(
     return _native_pl_i32(grid)
 
 
-def _default_pwxy(kfproma: int, pwxy, dtype: np.dtype = np.dtype(np.float64)) -> np.ndarray:
+_FLOAT64_DTYPE: np.dtype = np.dtype(np.float64)
+
+
+def _default_pwxy(kfproma: int, pwxy, dtype: np.dtype = _FLOAT64_DTYPE) -> np.ndarray:
     if pwxy is None:
         return np.zeros((kfproma, 12), dtype=dtype, order="F")
     return np.asfortranarray(pwxy, dtype=dtype)

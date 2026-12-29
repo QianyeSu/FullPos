@@ -22,9 +22,8 @@ Conventions & contracts:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
 import math
-import os
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
@@ -59,7 +58,6 @@ from ._xarray_compat import is_dask_array
 from .errors import FullposBackendError
 from .grids import GaussianGrid
 from .native import add_native_runtime_dir, native_runtime_info
-
 
 _NATIVE_FAILURE = None
 _NATIVE_LAST_OK = False

@@ -28,7 +28,11 @@ from .._grid_utils import (
     _referenced_grid_mapping_names,
     is_grid_mapping_coord,
 )
-from .._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from .._resource_budget import (
+    OperatorCostProfile,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset
 from ..grids import (
     CurvilinearGrid,

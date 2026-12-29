@@ -12,8 +12,7 @@ from datetime import datetime
 
 import numpy as np
 
-from ._grid_utils import _grid_name
-from ._grid_utils import is_grid_mapping_coord as is_grid_mapping_coord
+from ._grid_utils import _grid_name, is_grid_mapping_coord as is_grid_mapping_coord
 from ._xarray_compat import is_dataarray, is_dataset, is_xarray
 from .grids import (
     CubedSphereGrid,
@@ -36,7 +35,6 @@ from .grids import (
     regular_longitudes,
     unstructured_grid,
 )
-
 
 _GRID_DESCRIPTOR_TYPES = (
     GaussianGrid,
@@ -435,7 +433,7 @@ def infer_source_grid(
                     tuple(str(d) for d in obj.dims),
                 )
             except ValueError:
-                raise exc
+                raise exc from None
         if isinstance(inferred, RegularLatLonGrid):
             _verify_regular_ll_coords(obj, inferred)
         return inferred

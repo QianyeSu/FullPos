@@ -58,7 +58,6 @@ from .column_integral import (
     _resolve_col_batch_size,
 )
 from .config import (
-    ApacheConfig,
     ApacheConfigLike,
     coerce_apache_config,
     resolve_config_fields,
@@ -332,7 +331,7 @@ def _apache_remap_batched(
             v_buf[o0:o1, :, i0:i1] = vb
         if q_buf is not None and qb is not None:
             q_buf[o0:o1, :, i0:i1] = qb
-        for dst, src in zip(tr_bufs, trbs):
+        for dst, src in zip(tr_bufs, trbs, strict=False):
             dst[o0:o1, :, i0:i1] = src
 
     return t_buf, u_buf, v_buf, q_buf, tr_bufs, ps_tgt_buf
@@ -1308,12 +1307,6 @@ def remap_model_levels_3d(
         leading_without_v_shape = tuple(t_da.sizes[d] for d in leading_without_v_dims)
         h_shape_in = tuple(t_da.sizes[d] for d in h_dims_in)
         nlev_in = t_da.sizes[hybrid_dim]
-        n_outer = int(np.prod(leading_shape[:v_axis_in_order], dtype=np.int64)) if v_axis_in_order > 0 else 1
-        n_inner_base = (
-            int(np.prod(leading_shape[v_axis_in_order + 1 :], dtype=np.int64))
-            if v_axis_in_order + 1 < len(leading_shape)
-            else 1
-        )
 
         # Resolve passive tracers to remap alongside core variables.
         core_names = {t_name}
@@ -1496,14 +1489,16 @@ def remap_model_levels_3d(
                 regridder_arg: Any,
                 allow_lnsp: bool,
                 field_name: str,
+                _selection: Any = selection,
+                _blk_lead_shape: tuple[int, ...] = blk_lead_shape,
             ) -> tuple[np.ndarray, np.dtype[Any]]:
                 blk = _slice_lead_block(
-                    raw_obj, selection, leading_without_v_dims, leading_without_v_shape, len(h_shape)
+                    raw_obj, _selection, leading_without_v_dims, leading_without_v_shape, len(h_shape)
                 )
                 return _surface_array_for_columns(
                     blk,
                     leading_without_v_dims=leading_without_v_dims,
-                    leading_without_v_shape=blk_lead_shape,
+                    leading_without_v_shape=_blk_lead_shape,
                     h_dims=h_dims,
                     h_shape=h_shape,
                     regridder=regridder_arg,
@@ -1594,13 +1589,16 @@ def remap_model_levels_3d(
             n_inner = blk_n_inner_base * int(np.prod(tgt_h_shape, dtype=np.int64))
             strided_in_shape = (blk_n_outer, nlev_in, n_inner)
 
-            def _as_strided_in(arr: np.ndarray) -> np.ndarray:
+            def _as_strided_in(
+                arr: np.ndarray,
+                _strided_in_shape: tuple[int, int, int] = strided_in_shape,
+            ) -> np.ndarray:
                 c = (
                     arr
                     if (arr.dtype == work_dtype and arr.flags.c_contiguous)
                     else np.ascontiguousarray(arr, dtype=work_dtype)
                 )
-                return c.reshape(strided_in_shape)
+                return c.reshape(_strided_in_shape)
 
             t_3d = _as_strided_in(t_h)
             u_3d = None if u_h is None else _as_strided_in(u_h)
@@ -1696,7 +1694,7 @@ def remap_model_levels_3d(
                     v_out_full[idx_3d] = v_out_b.reshape(blk_out_3d_shape)
                 if q_out_full is not None and q_out_b is not None:
                     q_out_full[idx_3d] = q_out_b.reshape(blk_out_3d_shape)
-                for dst, src in zip(tr_out_fulls, tr_outs_b):
+                for dst, src in zip(tr_out_fulls, tr_outs_b, strict=False):
                     dst[idx_3d] = src.reshape(blk_out_3d_shape)
                 if ps_tgt_full is None:
                     ps_tgt_full = np.empty(out_2d_shape, dtype=ps_tgt_blk.dtype)
@@ -1772,7 +1770,7 @@ def remap_model_levels_3d(
         out_3d_items.extend([(u_name, u_out, values[u_name].attrs), (v_name, v_out, values[v_name].attrs)])
     if include_q and q_name is not None and q_out is not None:
         out_3d_items.append((q_name, q_out, values[q_name].attrs))
-    out_3d_items.extend((tr_name, tr_arr, values[tr_name].attrs) for tr_name, tr_arr in zip(tracer_names, tr_outs))
+    out_3d_items.extend((tr_name, tr_arr, values[tr_name].attrs) for tr_name, tr_arr in zip(tracer_names, tr_outs, strict=False))
     data_vars: dict[str, Any] = {
         name: xr.Variable(out_3d_dims, arr.reshape(out_3d_shape), _var_attrs(orig_attrs, pv=grib_pv))
         for name, arr, orig_attrs in out_3d_items
@@ -2037,7 +2035,7 @@ def _remap_mapping_3d(
         out["v"] = v_out.reshape(out_shape)
     if q_out is not None:
         out["q"] = q_out.reshape(out_shape)
-    for k, tr in zip(tracer_keys, tr_outs):
+    for k, tr in zip(tracer_keys, tr_outs, strict=False):
         out[k] = tr.reshape(out_shape)
     sp_key = "sp" if "sp" in values else ("ps" if "ps" in values else "sp")
     out[sp_key] = ps_tgt.astype(sp_dtype, copy=False) if sp_dtype == np.float32 else ps_tgt

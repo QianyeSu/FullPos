@@ -36,6 +36,7 @@ dev = [
     "pytest-cov",
     "build",
     "maturin>=1.0,<2.0",
+    "ruff==0.17.6",
 ]
 docs = [
     "sphinx>=7",
@@ -73,7 +74,20 @@ files = ["src/fullpos", "tools"]
 
 [tool.ruff]
 target-version = "py310"
+line-length = 100
 extend-exclude = ["extern", "tools/archive", "rust/target", "target", "vendor"]
 
 [tool.ruff.lint]
-select = ["E9", "F63", "F7", "F82"]
+select = ["E9", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.ruff.lint.per-file-ignores]
+# Temporary phased rollout (Phase 1 enforces E9,F,I,B,UP + ruff format on src/fullpos).
+# Fatal rules E9, F63, F7, and F82 remain active across all targets below.
+# Phase 2 follow-up: remove tools/** and docs/conf.py ignores and add them to ruff format --check.
+"tools/**" = ["F4", "F5", "F60", "F62", "F81", "F84", "F9", "I", "B", "UP"]
+"docs/conf.py" = ["F4", "F5", "F60", "F62", "F81", "F84", "F9", "I", "B", "UP"]
+# Phase 3 follow-up: remove tests/** ignores and add tests to ruff format --check.
+"tests/**" = ["F4", "F5", "F60", "F62", "F81", "F84", "F9", "I", "B", "UP"]

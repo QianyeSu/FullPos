@@ -24,7 +24,6 @@ from .grids import (
     regular_longitudes,
 )
 
-
 if TYPE_CHECKING:
     import xarray as xr
 

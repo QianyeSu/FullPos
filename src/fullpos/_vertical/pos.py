@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from .common import normalize_vertical_target
 from .eta import interpolate_to_eta
 from .height import (
     interpolate_to_flight_level,
@@ -14,7 +15,6 @@ from .potential_temperature import interpolate_to_potential_temperature
 from .potential_vorticity import interpolate_to_potential_vorticity
 from .pressure import interpolate_to_pressure
 from .temperature import interpolate_to_temperature
-from .common import normalize_vertical_target
 
 
 @dataclass(frozen=True, slots=True)

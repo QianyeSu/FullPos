@@ -19,7 +19,7 @@ Covers:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
@@ -304,7 +304,7 @@ def _wrap_pointwise_dict(
     if is_dataarray(outputs[0]):
         xr_mod = import_xarray()
         data_vars = {}
-        for name, da in zip(names, outputs):
+        for name, da in zip(names, outputs, strict=False):
             if keep_attrs and name in _FIELD_ATTRS:
                 _set_da_attrs(da, _FIELD_ATTRS[name])
             data_vars[name] = da
@@ -314,7 +314,7 @@ def _wrap_pointwise_dict(
             else {}
         )
         return xr_mod.Dataset(data_vars, attrs=ds_attrs)
-    return dict(zip(names, outputs))
+    return dict(zip(names, outputs, strict=False))
 
 
 def _check_positive_int(val: int, name: str, lo: int, hi: int) -> int:

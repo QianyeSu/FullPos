@@ -224,7 +224,7 @@ def _wrap_multi_outputs(
     if is_dataarray(outputs[0]):
         xr_mod = import_xarray()
         data_vars = {}
-        for name, da in zip(names, outputs):
+        for name, da in zip(names, outputs, strict=False):
             if keep_attrs and name in _FIELD_ATTRS:
                 _set_da_attrs(da, _FIELD_ATTRS[name])
             data_vars[name] = da
@@ -234,7 +234,7 @@ def _wrap_multi_outputs(
             else {}
         )
         return xr_mod.Dataset(data_vars, attrs=ds_attrs)
-    return dict(zip(names, outputs))
+    return dict(zip(names, outputs, strict=False))
 
 
 def diagnose_surface_kinematic_fluxes(

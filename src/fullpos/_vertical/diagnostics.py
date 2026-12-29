@@ -55,7 +55,6 @@ from .constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
     format_history_with_configs,
-    format_history_with_constants,
 )
 
 DERIVED_POS_VARIABLES = frozenset({"z", "gh", "r", "rh"})
@@ -510,7 +509,10 @@ def diagnose_potential_vorticity(
     return PotentialVorticityDiagnostic(potential_vorticity=pv, potential_temperature=theta)
 
 
-def _flatten_hybrid_array(arr: np.ndarray, h_axis: int, dtype: np.dtype = np.dtype(np.float64)) -> np.ndarray:
+_FLOAT64_DTYPE: np.dtype[Any] = np.dtype(np.float64)
+
+
+def _flatten_hybrid_array(arr: np.ndarray, h_axis: int, dtype: np.dtype = _FLOAT64_DTYPE) -> np.ndarray:
     target = np.dtype(dtype)
     moved = arr if h_axis == arr.ndim - 1 else np.moveaxis(arr, h_axis, -1)
     nlev = arr.shape[h_axis]
@@ -571,7 +573,7 @@ def _run_ectrans_diagnostics_block(
     horizontal_dims: tuple[str, ...],
     hybrid_dim: str,
     ntrunc: int,
-    work_dtype: np.dtype = np.dtype(np.float64),
+    work_dtype: np.dtype = _FLOAT64_DTYPE,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run one native ECTRANS diagnostic block for PV preparation."""
     _ectrans = _get_ectrans_mod()
@@ -734,7 +736,7 @@ def _flatten_grid_block(
     obj: xr.DataArray,
     target_dims: tuple[str, ...],
     horizontal_dims: tuple[str, ...],
-    dtype: np.dtype = np.dtype(np.float64),
+    dtype: np.dtype = _FLOAT64_DTYPE,
 ) -> np.ndarray:
     """Flatten a grid block to ``(-1, n_horiz)`` in the native ECTRANS layout."""
     target = np.dtype(dtype)
@@ -751,7 +753,7 @@ def _unflatten_grid_block(
     template: xr.DataArray,
     dims: tuple[str, ...],
     shape: tuple[int, ...],
-    dtype: np.dtype = np.dtype(np.float64),
+    dtype: np.dtype = _FLOAT64_DTYPE,
 ) -> np.ndarray:
     """Restore a native ECTRANS block to ``template.dims`` order."""
     arr = np.asarray(values, dtype=np.dtype(dtype)).reshape(shape)
@@ -1014,7 +1016,7 @@ def _wrap_geopotential_output(
             if new_dim == level_dim
             else template.coords[old_dim].values
         )
-        for old_dim, new_dim in zip(template.dims, dims)
+        for old_dim, new_dim in zip(template.dims, dims, strict=False)
         if new_dim == level_dim or (old_dim in template.coords and template.coords[old_dim].ndim == 1)
     }
     updates: dict[str, Any] = {

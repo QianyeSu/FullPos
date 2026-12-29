@@ -519,7 +519,7 @@ def _prepare_horiz_batch_mask(
         ):
             target_order = (*leading_dims, *hdims)
             if da_dims != target_order:
-                size_map = dict(zip(target_order, leading_shape + src_shape))
+                size_map = dict(zip(target_order, leading_shape + src_shape, strict=False))
                 if m.shape == tuple(size_map[d] for d in da_dims):
                     perm = tuple(da_dims.index(d) for d in target_order)
                     m = np.transpose(m, perm)
