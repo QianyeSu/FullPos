@@ -161,7 +161,7 @@ def coerce_monin_obukhov_flux_config(
     config: MoninObukhovFluxConfigLike,
 ) -> MoninObukhovFluxConfig | None:
     """Normalize ``config`` into :class:`MoninObukhovFluxConfig` or ``None``."""
-    return _coerce_config_obj(  # type: ignore[type-var]
+    return _coerce_config_obj(
         config, MoninObukhovFluxConfig, _DEFAULT_MO_FLUX_CONFIG, name="config"
     )
 
@@ -170,7 +170,7 @@ def coerce_monin_obukhov_profile_config(
     config: MoninObukhovProfileConfigLike,
 ) -> MoninObukhovProfileConfig | None:
     """Normalize ``config`` into :class:`MoninObukhovProfileConfig` or ``None``."""
-    return _coerce_config_obj(  # type: ignore[type-var]
+    return _coerce_config_obj(
         config, MoninObukhovProfileConfig, _DEFAULT_MO_PROFILE_CONFIG, name="config"
     )
 
@@ -179,7 +179,7 @@ def coerce_ocean_skin_config(
     config: OceanSkinConfigLike,
 ) -> OceanSkinConfig | None:
     """Normalize ``config`` into :class:`OceanSkinConfig` or ``None``."""
-    return _coerce_config_obj(  # type: ignore[type-var]
+    return _coerce_config_obj(
         config, OceanSkinConfig, _DEFAULT_OCEAN_SKIN_CONFIG, name="config"
     )
 

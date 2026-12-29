@@ -473,6 +473,8 @@ PHYSICS_ACCESSOR_REGISTRY: tuple[DiagnosticSpec, ...] = (
             *_LAND_CONST_PARAMS,
             *_TILE_DIM_PARAMS,
             *_BUDGET_PARAMS,
+            ParamSpec("inputs", None),
+            ParamSpec("options", None),
         ),
     ),
     DiagnosticSpec(
@@ -507,6 +509,8 @@ PHYSICS_ACCESSOR_REGISTRY: tuple[DiagnosticSpec, ...] = (
             *_LAND_CONST_PARAMS,
             *_TILE_DIM_PARAMS,
             *_BUDGET_PARAMS,
+            ParamSpec("inputs", None),
+            ParamSpec("options", None),
         ),
     ),
     DiagnosticSpec(
@@ -556,6 +560,8 @@ PHYSICS_ACCESSOR_REGISTRY: tuple[DiagnosticSpec, ...] = (
             ParamSpec("constants", None),
             *_SOIL_DIM_PARAMS,
             *_BUDGET_PARAMS,
+            ParamSpec("inputs", None),
+            ParamSpec("options", None),
         ),
     ),
     DiagnosticSpec(

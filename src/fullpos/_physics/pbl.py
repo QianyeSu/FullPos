@@ -80,7 +80,7 @@ _DEFAULT_PBL_HEIGHT_CONFIG = PblHeightConfig()
 
 def coerce_pbl_height_config(config: PblHeightConfigLike) -> PblHeightConfig | None:
     """Normalize ``config`` into :class:`PblHeightConfig` or ``None``."""
-    return _coerce_config_obj(  # type: ignore[type-var]
+    return _coerce_config_obj(
         config, PblHeightConfig, _DEFAULT_PBL_HEIGHT_CONFIG, name="config"
     )
 
