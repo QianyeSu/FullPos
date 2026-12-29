@@ -934,11 +934,7 @@ pub fn diagnose_convective_ascent_batch_with_constants<T: FullposFloat>(
                 tile.lscvflag[lj] = s.lscvflag;
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
         Ok(out)
     })
 }

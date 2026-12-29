@@ -9,7 +9,6 @@ use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut,
     FullposError, FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use super::{
     adaptive_tile_plan, cuinin_col, dispatch_conv, njkt_from_half_pressure, njkt_from_strided,
@@ -492,11 +491,7 @@ pub fn diagnose_cape_cin_batch_with_constants<T: FullposFloat>(
                 tile.p_depl[lj] = T::from_f64(res[7]);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
         Ok(out)
     })
 }
@@ -1235,11 +1230,7 @@ pub fn diagnose_convective_base_batch_with_constants<T: FullposFloat>(
                 tile.cape[lj] = T::from_f64(s.cape);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
         Ok(out)
     })
 }
@@ -1781,11 +1772,7 @@ pub fn diagnose_edmf_pbl_batch_with_constants<T: FullposFloat>(
                 tile.eis[lj] = T::from_f64(eis_val);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
         Ok(out)
     })
 }

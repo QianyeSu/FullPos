@@ -3,11 +3,13 @@
 //! and aerosol-cloud CDNC/IN activation (`AER_CLD`, `AER_CLCLD`).
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::radiation_microphysics::{
+use fullpos_kernels::physics::{
     diagnose_cdnc_activation_batch_with_constants,
     diagnose_cdnc_activation_climatology_batch_with_constants,
     diagnose_cos_sza_batch_with_constants, diagnose_ice_effective_radius_batch_with_constants,
     diagnose_liquid_effective_radius_batch_with_constants,
+};
+use fullpos_physics::radiation_microphysics::{
     CdncActivationConstants as RustCdncActivationConstants,
     IceEffectiveRadiusConstants as RustIceEffectiveRadiusConstants, IceEffectiveRadiusScheme,
     LiquidEffectiveRadiusConstants as RustLiquidEffectiveRadiusConstants,

@@ -6,6 +6,7 @@ members = [
     "rust/fullpos-physics",
     "rust/fullpos-spectral",
     "rust/fullpos-vertical",
+    "rust/fullpos-kernels",
     "rust/fullpos-py",
 ]
 
@@ -24,6 +25,7 @@ undocumented_unsafe_blocks = "deny"
 [workspace.dependencies]
 fullpos-core = { path = "rust/fullpos-core" }
 fullpos-horizontal = { path = "rust/fullpos-horizontal" }
+fullpos-kernels = { path = "rust/fullpos-kernels", default-features = false }
 fullpos-physics = { path = "rust/fullpos-physics" }
 fullpos-spectral = { path = "rust/fullpos-spectral" }
 fullpos-vertical = { path = "rust/fullpos-vertical" }
@@ -52,8 +54,23 @@ opt-level = 2
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 4
+codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.fullpos-core]
+opt-level = 2
+
+[profile.release.package.fullpos-horizontal]
+opt-level = 2
+
+[profile.release.package.fullpos-spectral]
+opt-level = 2
+
+[profile.release.package.fullpos-vertical]
+opt-level = 2
+
+[profile.release.package.fullpos-physics]
+opt-level = 2
 
 [profile.release.package.fullpos-py]
 opt-level = "z"
@@ -61,8 +78,68 @@ opt-level = "z"
 [profile.release.package.pyo3]
 opt-level = "z"
 
+[profile.release.package.pyo3-ffi]
+opt-level = "z"
+
 [profile.release.package.numpy]
 opt-level = "z"
+
+[profile.release.package.ndarray]
+opt-level = "z"
+
+[profile.release.package.rayon-core]
+opt-level = "z"
+
+[profile.release.package.crossbeam-deque]
+opt-level = "z"
+
+[profile.release.package.crossbeam-epoch]
+opt-level = "z"
+
+[profile.release.package.crossbeam-utils]
+opt-level = "z"
+
+[profile.release.package.once_cell]
+opt-level = "z"
+
+[profile.release.package.rustc-hash]
+opt-level = "z"
+
+[profile.release.package.thiserror]
+opt-level = "z"
+
+[profile.release.package.raw-cpuid]
+opt-level = "z"
+
+[profile.release.package.spindle]
+opt-level = "z"
+
+[profile.release.package.num_cpus]
+opt-level = "z"
+
+[profile.release.package.atomic-wait]
+opt-level = "z"
+
+[profile.release.package.strength_reduce]
+opt-level = "z"
+
+[profile.release.package.primal-check]
+opt-level = "z"
+
+[profile.release.package.equator]
+opt-level = "z"
+
+[profile.release.package.bitflags]
+opt-level = "z"
+
+[profile.release.package.either]
+opt-level = "z"
+
+[profile.release.package.rustfft]
+opt-level = 2
+
+[profile.release.package.faer]
+opt-level = 2
 
 [profile.dist]
 inherits = "release"
@@ -70,11 +147,86 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[profile.dist.package.fullpos-core]
+opt-level = 2
+
+[profile.dist.package.fullpos-horizontal]
+opt-level = 2
+
+[profile.dist.package.fullpos-spectral]
+opt-level = 2
+
+[profile.dist.package.fullpos-vertical]
+opt-level = 2
+
+[profile.dist.package.fullpos-physics]
+opt-level = 2
+
 [profile.dist.package.fullpos-py]
 opt-level = "z"
 
 [profile.dist.package.pyo3]
 opt-level = "z"
 
+[profile.dist.package.pyo3-ffi]
+opt-level = "z"
+
 [profile.dist.package.numpy]
 opt-level = "z"
+
+[profile.dist.package.ndarray]
+opt-level = "z"
+
+[profile.dist.package.rayon-core]
+opt-level = "z"
+
+[profile.dist.package.crossbeam-deque]
+opt-level = "z"
+
+[profile.dist.package.crossbeam-epoch]
+opt-level = "z"
+
+[profile.dist.package.crossbeam-utils]
+opt-level = "z"
+
+[profile.dist.package.once_cell]
+opt-level = "z"
+
+[profile.dist.package.rustc-hash]
+opt-level = "z"
+
+[profile.dist.package.thiserror]
+opt-level = "z"
+
+[profile.dist.package.raw-cpuid]
+opt-level = "z"
+
+[profile.dist.package.spindle]
+opt-level = "z"
+
+[profile.dist.package.num_cpus]
+opt-level = "z"
+
+[profile.dist.package.atomic-wait]
+opt-level = "z"
+
+[profile.dist.package.strength_reduce]
+opt-level = "z"
+
+[profile.dist.package.primal-check]
+opt-level = "z"
+
+[profile.dist.package.equator]
+opt-level = "z"
+
+[profile.dist.package.bitflags]
+opt-level = "z"
+
+[profile.dist.package.either]
+opt-level = "z"
+
+[profile.dist.package.rustfft]
+opt-level = 2
+
+[profile.dist.package.faer]
+opt-level = 2

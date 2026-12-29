@@ -384,7 +384,7 @@ fn gradient_typed<'py, T: FfiFloat>(
     let val_s = val_b.as_slice();
     let (gx, gy) = detach_scoped(py, || {
         let plan = global_nabla_cache().get_or_build(&grid)?;
-        plan.gradient_batch(val_s, nfields, mask_s, options)
+        fullpos_kernels::horizontal::nabla_gradient_batch(&plan, val_s, nfields, mask_s, options)
     })
     .map_err(error_to_py)?;
     Ok((
@@ -421,9 +421,11 @@ fn div_or_curl_typed<'py, T: FfiFloat>(
     let out = detach_scoped(py, || {
         let plan = global_nabla_cache().get_or_build(&grid)?;
         if curl_mode {
-            plan.curl_batch(u_s, v_s, nfields, mask_s, options)
+            fullpos_kernels::horizontal::nabla_curl_batch(&plan, u_s, v_s, nfields, mask_s, options)
         } else {
-            plan.divergence_batch(u_s, v_s, nfields, mask_s, options)
+            fullpos_kernels::horizontal::nabla_divergence_batch(
+                &plan, u_s, v_s, nfields, mask_s, options,
+            )
         }
     })
     .map_err(error_to_py)?;
@@ -445,7 +447,7 @@ fn laplacian_typed<'py, T: FfiFloat>(
     let val_s = val_b.as_slice();
     let out = detach_scoped(py, || {
         let plan = global_nabla_cache().get_or_build(&grid)?;
-        plan.laplacian_batch(val_s, nfields, mask_s, options)
+        fullpos_kernels::horizontal::nabla_laplacian_batch(&plan, val_s, nfields, mask_s, options)
     })
     .map_err(error_to_py)?;
     into_pyarray_1d_or_2d(py, out, ndim, nfields, npoints)

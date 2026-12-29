@@ -3,11 +3,13 @@
 
 use fullpos_core::HealpixOrder;
 use fullpos_horizontal::area::{
-    checked_col_runs_width, crop_2d_bbox_batch, crop_indexed_1d_batch, crop_reduced_gaussian_batch,
-    crop_regular_2d_batch, materialize_reduced_gaussian_crop_coords, plan_2d_bbox_crop,
+    checked_col_runs_width, materialize_reduced_gaussian_crop_coords, plan_2d_bbox_crop,
     plan_healpix_crop, plan_indexed_1d_crop, plan_reduced_gaussian_crop, plan_reduced_subgrid_crop,
-    plan_regular_2d_crop, roll_regular_longitude_batch, shift_reduced_gaussian_longitude_batch,
-    wrap_longitudes_into, AreaBox, Bbox2DCropPlan, ZeroAllocFloat,
+    plan_regular_2d_crop, wrap_longitudes_into, AreaBox, Bbox2DCropPlan, ZeroAllocFloat,
+};
+use fullpos_kernels::horizontal::{
+    crop_2d_bbox_batch, crop_indexed_1d_batch, crop_reduced_gaussian_batch, crop_regular_2d_batch,
+    roll_regular_longitude_batch, shift_reduced_gaussian_longitude_batch,
 };
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;

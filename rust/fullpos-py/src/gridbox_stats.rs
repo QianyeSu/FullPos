@@ -1,12 +1,12 @@
 //! PyO3 zero-copy bindings for ECMWF `MIR 1.30.2` `GridBoxStatistics` area-overlap
 //! statistical reductions (`fullpos_horizontal::gridbox_stats`).
 
-use fullpos_horizontal::gridbox_stats::{
-    apply_gridbox_stats_batch_with_mode, apply_gridbox_stats_single_with_mode, GridBoxStat,
-    GridBoxStatsOptions,
-};
+use fullpos_horizontal::gridbox_stats::{GridBoxStat, GridBoxStatsOptions};
 use fullpos_horizontal::vector::ZeroAllocFloat;
 use fullpos_horizontal::{ConservativeGrid, MissingValueMode};
+use fullpos_kernels::horizontal::{
+    apply_gridbox_stats_batch_with_mode, apply_gridbox_stats_single_with_mode,
+};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 

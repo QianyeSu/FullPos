@@ -2,14 +2,16 @@
 //! and supersaturation / cloud saturation adjustment (`CLOUD_SUPERSATCHECK`, `SUPSAT`, `CLOUD_SATADJ`).
 
 use fullpos_core::ThermodynamicConstants;
+use fullpos_kernels::physics::{
+    diagnose_blending_wind_batch_with_constants, diagnose_cloud_satadj_batch_with_constants,
+    diagnose_cloud_supersatcheck_batch_with_constants, diagnose_height_wind_batch_with_constants,
+    diagnose_supsat_batch_with_constants,
+};
 use fullpos_physics::moist_thermo::MoistThermoConstants as RustMoistThermoConstants;
 use fullpos_physics::supersat::{
-    diagnose_cloud_satadj_batch_with_constants, diagnose_cloud_supersatcheck_batch_with_constants,
-    diagnose_supsat_batch_with_constants, CloudSatAdjConstants as RustCloudSatAdjConstants,
-    SupersatPhasePartition,
+    CloudSatAdjConstants as RustCloudSatAdjConstants, SupersatPhasePartition,
 };
 use fullpos_physics::surface_blending::{
-    diagnose_blending_wind_batch_with_constants, diagnose_height_wind_batch_with_constants,
     HeightTarget, SurfaceBlendingConstants as RustSurfaceBlendingConstants,
 };
 use pyo3::prelude::*;

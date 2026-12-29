@@ -1401,11 +1401,7 @@ fn run_culinox_kernel<C: ThermoConstSource, K: ConvectionConstSource, T: Fullpos
             }
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(tiles, par, &run_tile);
     Ok(())
 }
 

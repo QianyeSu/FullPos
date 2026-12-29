@@ -1,15 +1,17 @@
 //! PyO3 bindings for Pure-Rust ECMWF OpenIFS CY49R1 aerosol surface emissions,
 //! 550 nm optical properties (`AER_RAD`), and 532 nm lidar backscatter (`AER_LIDSIM`).
 
+use fullpos_kernels::physics::{
+    diagnose_aerosol_lidar_532nm_batch_with_constants,
+    diagnose_aerosol_optics_550nm_batch_with_constants,
+    diagnose_dust_emission_potential_batch_with_scheme,
+    diagnose_sea_salt_emission_batch_with_constants,
+};
 use std::collections::HashSet;
 
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::aerosol::{
-    diagnose_aerosol_lidar_532nm_batch_with_constants,
-    diagnose_aerosol_optics_550nm_batch_with_constants,
-    diagnose_dust_emission_potential_batch_with_scheme,
-    diagnose_sea_salt_emission_batch_with_constants, AerosolConstants as RustAerosolConstants,
-    AerosolExtinctionModel, AerosolSpeciesSlices,
+    AerosolConstants as RustAerosolConstants, AerosolExtinctionModel, AerosolSpeciesSlices,
     CamsHygroscopicExtinction as RustCamsHygroscopicExtinction, DustEmissionScheme, SeaSaltScheme,
     ZeroAerosolExtinction, NUM_AERO_SPECIES,
 };

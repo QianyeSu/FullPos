@@ -15,7 +15,6 @@ use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, split_col_tiles, ColTileMut, FullposError,
     FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use super::{
     adaptive_tile_plan, njkt_from_half_pressure, verify_all_lens, verify_len, verify_nlev_min,
@@ -459,11 +458,7 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
             tile.lddraf[lj] = lddraf_out;
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(tiles, par, &run_tile);
 
     Ok(out)
 }
@@ -903,11 +898,7 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             tile.prfl[lj] = T::from_f64(prfl_out);
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(tiles, par, &run_tile);
 
     Ok(out)
 }
@@ -1550,11 +1541,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             tile.kstup[lj] = st_out.kstup;
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(tiles, par, &run_tile);
 
     Ok(out)
 }

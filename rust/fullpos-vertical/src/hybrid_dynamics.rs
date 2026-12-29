@@ -351,18 +351,46 @@ fn make_out_tiles<'a, T, const M: usize>(
     tiles
 }
 
+#[inline(never)]
+fn try_run_indices_par(n: usize, f: &(dyn Fn(usize) -> Result<()> + Sync)) -> Result<()> {
+    (0..n).into_par_iter().try_for_each(f)
+}
+
+#[inline(never)]
+fn dispatch_tile_work_dyn<W: Send>(
+    work_items: usize,
+    tiles: Vec<W>,
+    f: &(dyn Fn(W) -> Result<()> + Sync),
+) -> Result<()> {
+    if !should_parallelize(work_items) || tiles.len() <= 1 {
+        for tile in tiles {
+            f(tile)?;
+        }
+        return Ok(());
+    }
+    let slots: Vec<std::sync::Mutex<Option<W>>> = tiles
+        .into_iter()
+        .map(|t| std::sync::Mutex::new(Some(t)))
+        .collect();
+    try_run_indices_par(slots.len(), &|i| {
+        if let Some(slot) = slots.get(i) {
+            let tile = match slot.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(poisoned) => poisoned.into_inner().take(),
+            };
+            if let Some(t) = tile {
+                return f(t);
+            }
+        }
+        Ok(())
+    })
+}
+
 fn dispatch_tile_work<W: Send, F>(work_items: usize, tiles: Vec<W>, f: F) -> Result<()>
 where
     F: Fn(W) -> Result<()> + Send + Sync,
 {
-    if should_parallelize(work_items) && tiles.len() > 1 {
-        tiles.into_par_iter().try_for_each(f)
-    } else {
-        for tile in tiles {
-            f(tile)?;
-        }
-        Ok(())
-    }
+    dispatch_tile_work_dyn(work_items, tiles, &f)
 }
 
 fn check_batch_finite<T: FullposFloat>(expected: usize, checks: &[(&str, &[T])]) -> Result<()> {

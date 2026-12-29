@@ -306,11 +306,15 @@ pub(crate) fn uv_sym_asym_pair_to_vordiv_m(
 /// Pairing `(k, trunc - k)` balances linearly-skewed triangular work (`n_deg(k) + n_deg(trunc - k)
 /// = trunc + 2` constant for every pair), avoids `LinkedList` collect merges, and visits the
 /// larger wavenumber `k` first so per-task scratch sizes once without reallocating on `trunc - k`.
-pub(crate) fn map_wavenumbers_balanced<S, R, F>(trunc: usize, use_par: bool, f: F) -> Vec<R>
+#[inline(never)]
+fn map_wavenumbers_balanced_dyn<S, R>(
+    trunc: usize,
+    use_par: bool,
+    f: &(dyn Fn(&mut S, usize) -> R + Sync),
+) -> Vec<R>
 where
     S: Default,
     R: Send + Default,
-    F: Fn(&mut S, usize) -> R + Sync,
 {
     let len = trunc + 1;
     if !use_par {
@@ -333,6 +337,16 @@ where
         *slot_mid = f(&mut scratch, half);
     }
     out
+}
+
+#[inline]
+pub(crate) fn map_wavenumbers_balanced<S, R, F>(trunc: usize, use_par: bool, f: F) -> Vec<R>
+where
+    S: Default,
+    R: Send + Default,
+    F: Fn(&mut S, usize) -> R + Sync,
+{
+    map_wavenumbers_balanced_dyn(trunc, use_par, &f)
 }
 
 enum FtinvSpecBufs {

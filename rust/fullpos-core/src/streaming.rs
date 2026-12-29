@@ -28,11 +28,8 @@ pub fn should_parallelize(work_items: usize) -> bool {
     crate::thread_pool::active_rayon_threads() > 1
 }
 
-/// Execute `f(col_start, col_end)` across `0..ncol` in cache-resident tiles,
-/// dispatching via Rayon when [`should_parallelize`] is `true` for `work_items`
-/// and sequentially otherwise.
-#[inline]
-pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_items: usize, f: F) {
+#[inline(never)]
+fn for_each_col_tile_work_dyn(ncol: usize, work_items: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     if ncol == 0 {
         return;
     }
@@ -62,6 +59,14 @@ pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_item
         let end = start.saturating_add(STREAM_TILE_COLS).min(ncol);
         f(start, end);
     }
+}
+
+/// Execute `f(col_start, col_end)` across `0..ncol` in cache-resident tiles,
+/// dispatching via Rayon when [`should_parallelize`] is `true` for `work_items`
+/// and sequentially otherwise.
+#[inline]
+pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_items: usize, f: F) {
+    for_each_col_tile_work_dyn(ncol, work_items, &f);
 }
 
 /// Execute `f(col_start, col_end)` across `0..ncol` in [`STREAM_TILE_COLS`] tiles,

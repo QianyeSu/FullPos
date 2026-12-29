@@ -2,17 +2,15 @@
 //! and spectral non-orographic gravity wave drag (`SUGWD`, `SUGWWMS`, `GWSETUP`,
 //! `GWPROFIL`, `GWDRAG`, `GWDRAG_WMS`, `GWDRAG_WMSS`).
 
+use fullpos_kernels::physics::{
+    diagnose_spectral_gwd_batch_with_constants,
+    diagnose_spectral_gwd_simplified_batch_with_constants, diagnose_sso_drag_batch_with_constants,
+    diagnose_sso_profile_batch_with_constants, diagnose_sso_setup_batch_with_constants,
+};
 use std::collections::HashSet;
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::gravity_wave::orographic::{
-    diagnose_sso_drag_batch_with_constants, diagnose_sso_profile_batch_with_constants,
-    diagnose_sso_setup_batch_with_constants,
-};
-use fullpos_physics::gravity_wave::spectral::{
-    diagnose_spectral_gwd_batch_with_constants,
-    diagnose_spectral_gwd_simplified_batch_with_constants,
-};
+
 use fullpos_physics::gravity_wave::{
     compute_gwd_levels_from_pressure, GravityWaveConfig as RustGravityWaveConfig,
     GravityWaveConstants as RustGravityWaveConstants, GwdLevels as RustGwdLevels,

@@ -1,15 +1,18 @@
 //! PyO3 bindings for Pure-Rust ECMWF OpenIFS CY49R1 cloud overlap, cloud base/levels,
 //! precipitation type, meteorological visibility, and coupled marine sea-fog diagnostics.
 
+use fullpos_kernels::physics::{
+    diagnose_cloud_base_and_levels_batch_with_constants, diagnose_cloud_cover_batch_with_constants,
+    diagnose_icing_batch_with_constants, diagnose_precip_type_batch_with_constants,
+    diagnose_sea_fog_batch_with_constants, diagnose_visibility_batch_with_constants,
+    diagnose_visibility_cams_aerosol_batch_with_constants,
+    diagnose_visibility_zero_aerosol_batch_with_constants,
+};
 use std::collections::HashSet;
 
 use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
 use fullpos_physics::clouds_fog::{
-    diagnose_cloud_base_and_levels_batch_with_constants, diagnose_cloud_cover_batch_with_constants,
-    diagnose_icing_batch_with_constants, diagnose_precip_type_batch_with_constants,
-    diagnose_sea_fog_batch_with_constants, diagnose_visibility_batch_with_constants,
-    diagnose_visibility_with_concrete_aerosol_model_batch_with_constants,
     CloudFogConstants as RustCloudFogConstants, CloudOverlapScheme, DecorrLatMode,
     IcingConstants as RustIcingConstants, SeaFogBatch,
     StreamingCloudBaseAccumulator as RsStreamingCloudBaseAccumulator,
@@ -1319,16 +1322,12 @@ fn run_visibility_model_typed<'py, T: FfiFloat>(
     let tc_ref = tc.as_ref();
     let cf_ref = cf.as_ref();
     let res = detach_scoped(py, || match model {
-        PyAerosolModel::Zero(mdl) => {
-            diagnose_visibility_with_concrete_aerosol_model_batch_with_constants(
-                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], algorithm, mdl, tc_ref, cf_ref,
-            )
-        }
-        PyAerosolModel::Cams(mdl) => {
-            diagnose_visibility_with_concrete_aerosol_model_batch_with_constants(
-                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], algorithm, mdl, tc_ref, cf_ref,
-            )
-        }
+        PyAerosolModel::Zero(mdl) => diagnose_visibility_zero_aerosol_batch_with_constants(
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], algorithm, mdl, tc_ref, cf_ref,
+        ),
+        PyAerosolModel::Cams(mdl) => diagnose_visibility_cams_aerosol_batch_with_constants(
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], algorithm, mdl, tc_ref, cf_ref,
+        ),
     })
     .map_err(error_to_py)?;
     visibility_batch_to_py(py, res, &shape)

@@ -13,7 +13,6 @@ use fullpos_core::constants::{
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::adaptive_tile_plan;
 use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
@@ -848,11 +847,7 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
         Ok(out)
     })
 }

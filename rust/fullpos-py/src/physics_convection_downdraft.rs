@@ -2,11 +2,11 @@
 //! downdraft descent (`CUDDRAFN`), and simplified updraft (`CUPDRA`).
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::convection::downdraft::{
+use fullpos_kernels::physics::{
     diagnose_convective_downdraft_batch_with_constants,
     diagnose_convective_lfs_batch_with_constants, diagnose_simplified_updraft_batch_with_constants,
-    SimplifiedUpdraftOptions,
 };
+use fullpos_physics::convection::downdraft::SimplifiedUpdraftOptions;
 use fullpos_physics::convection::ConvectionConstants as RustConvectionConstants;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;

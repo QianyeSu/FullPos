@@ -82,13 +82,57 @@ pub(crate) fn adaptive_tile_plan(ncol: usize, work_items: usize) -> (bool, usize
     (false, STREAM_TILE_COLS)
 }
 
-/// Apply `f(start_col, tile_slice)` across `STREAM_TILE_COLS`-sized chunks of `out`,
-/// parallelized via Rayon when `should_parallelize(work_items)` holds.
-#[inline]
-pub(crate) fn eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) + Sync>(
+#[inline(never)]
+fn run_indices_par(n: usize, f: &(dyn Fn(usize) + Sync)) {
+    (0..n).into_par_iter().for_each(f);
+}
+
+/// Dispatch a vector of disjoint tiles either in parallel via Rayon or sequentially,
+/// erasing both the closure type and the tile tuple type at the Rayon boundary so
+/// `rayon_core` is instantiated once instead of once per physics kernel signature.
+#[inline(never)]
+pub(crate) fn run_tiles<Tile: Send>(tiles: Vec<Tile>, par: bool, run: &(dyn Fn(Tile) + Sync)) {
+    if !par || tiles.len() <= 1 {
+        for tile in tiles {
+            run(tile);
+        }
+        return;
+    }
+    let slots: Vec<std::sync::Mutex<Option<Tile>>> = tiles
+        .into_iter()
+        .map(|t| std::sync::Mutex::new(Some(t)))
+        .collect();
+    run_indices_par(slots.len(), &|i| {
+        if let Some(slot) = slots.get(i) {
+            let tile = match slot.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(poisoned) => poisoned.into_inner().take(),
+            };
+            if let Some(t) = tile {
+                run(t);
+            }
+        }
+    });
+}
+
+#[inline(never)]
+pub(crate) fn try_for_each_tile_index(
+    n_tiles: usize,
+    par: bool,
+    f: &(dyn Fn(usize) -> Result<()> + Sync),
+) -> Result<()> {
+    if par {
+        (0..n_tiles).into_par_iter().try_for_each(f)
+    } else {
+        (0..n_tiles).try_for_each(f)
+    }
+}
+
+#[inline(never)]
+fn eval_chunks_1d_dyn<T: Send>(
     out: &mut [T],
     work_items: usize,
-    f: F,
+    f: &(dyn Fn(usize, &mut [T]) + Sync),
 ) {
     if should_parallelize(work_items) {
         out.par_chunks_mut(STREAM_TILE_COLS)
@@ -101,12 +145,22 @@ pub(crate) fn eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     }
 }
 
-/// Fallible variant of [`eval_chunks_1d`]: the first `Err` returned by `f` aborts the sweep.
+/// Apply `f(start_col, tile_slice)` across `STREAM_TILE_COLS`-sized chunks of `out`,
+/// parallelized via Rayon when `should_parallelize(work_items)` holds.
 #[inline]
-pub(crate) fn try_eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) -> Result<()> + Sync>(
+pub(crate) fn eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     out: &mut [T],
     work_items: usize,
     f: F,
+) {
+    eval_chunks_1d_dyn(out, work_items, &f);
+}
+
+#[inline(never)]
+fn try_eval_chunks_1d_dyn<T: Send>(
+    out: &mut [T],
+    work_items: usize,
+    f: &(dyn Fn(usize, &mut [T]) -> Result<()> + Sync),
 ) -> Result<()> {
     if should_parallelize(work_items) {
         out.par_chunks_mut(STREAM_TILE_COLS)
@@ -117,6 +171,16 @@ pub(crate) fn try_eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) -> Result<()> +
             .enumerate()
             .try_for_each(|(tile_idx, tile)| f(tile_idx * STREAM_TILE_COLS, tile))
     }
+}
+
+/// Fallible variant of [`eval_chunks_1d`]: the first `Err` returned by `f` aborts the sweep.
+#[inline]
+pub(crate) fn try_eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) -> Result<()> + Sync>(
+    out: &mut [T],
+    work_items: usize,
+    f: F,
+) -> Result<()> {
+    try_eval_chunks_1d_dyn(out, work_items, &f)
 }
 
 /// Evaluate `f(index)` across `0..n` in cache-resident `STREAM_TILE_COLS` tiles,
@@ -130,15 +194,9 @@ pub fn eval_pointwise_tiled<T: FullposFloat, F: Fn(usize) -> f64 + Sync>(
         return Ok(Vec::new());
     }
     let mut out = vec![T::ZERO; n];
-    if should_parallelize(n) {
-        out.par_chunks_mut(STREAM_TILE_COLS)
-            .enumerate()
-            .for_each(|(tile_idx, tile)| eval_tile(tile_idx, tile, &f));
-    } else {
-        for (tile_idx, tile) in out.chunks_mut(STREAM_TILE_COLS).enumerate() {
-            eval_tile(tile_idx, tile, &f);
-        }
-    }
+    eval_chunks_1d(&mut out, n, |start, tile| {
+        eval_tile(start / STREAM_TILE_COLS, tile, &f);
+    });
     Ok(out)
 }
 
@@ -225,11 +283,7 @@ pub(crate) fn validate_top_down_field<T: FullposFloat>(
         }
         Ok(())
     };
-    if par {
-        (0..n_tiles).into_par_iter().try_for_each(check_tile)
-    } else {
-        (0..n_tiles).try_for_each(check_tile)
-    }
+    try_for_each_tile_index(n_tiles, par, &check_tile)
 }
 
 #[inline]
@@ -288,11 +342,7 @@ pub(crate) fn validate_bottom_up_chunk_field<T: FullposFloat>(
         }
         Ok(())
     };
-    if par {
-        (0..n_tiles).into_par_iter().try_for_each(check_tile)
-    } else {
-        (0..n_tiles).try_for_each(check_tile)
-    }
+    try_for_each_tile_index(n_tiles, par, &check_tile)
 }
 
 pub(crate) fn update_last_finite_bottom_up<T: FullposFloat>(

@@ -3,7 +3,6 @@
 
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
-use rayon::prelude::*;
 
 use crate::convection::adaptive_tile_plan;
 use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
@@ -736,11 +735,7 @@ pub fn diagnose_sso_setup_batch_with_constants<T: FullposFloat>(
                 tile.zdep.write_col_f64(lj, &sc.zdep);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
         Ok(out)
     })
 }
@@ -922,11 +917,7 @@ pub fn diagnose_sso_profile_batch_with_constants<T: FullposFloat>(
                 tau_tile.write_col_f64(lj, &tau_col);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
         Ok(out)
     })
 }
@@ -1209,11 +1200,7 @@ pub fn diagnose_sso_drag_batch_with_constants<T: FullposFloat>(
                 }
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
         Ok(out)
     })
 }

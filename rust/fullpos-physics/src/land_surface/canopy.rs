@@ -611,11 +611,7 @@ pub fn diagnose_surface_canopy_resistance_batch_with_constants<T: FullposFloat>(
             out_tile.weths[lj] = T::from_f64(res[8]);
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(tiles, par, &run_tile);
 
     Ok(out)
 }
@@ -923,11 +919,7 @@ pub fn diagnose_surface_evap_partition_batch_with_constants<T: FullposFloat>(
             out_tile.csnw[lj] = T::from_f64(res[6]);
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(tiles, par, &run_tile);
 
     Ok(out)
 }

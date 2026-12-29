@@ -2191,6 +2191,41 @@ fn dispatch_msf_tiles<F>(
         ) + Sync
         + Send,
 {
+    dispatch_msf_tiles_dyn(
+        seam_bufs,
+        poison_plane,
+        psi_plane,
+        cnt_plane,
+        stream_tile,
+        plane_out_len,
+        ncol,
+        chunk_levels,
+        &process_tile,
+    );
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn dispatch_msf_tiles_dyn(
+    seam_bufs: Option<(&mut [f64], &mut [f64], &mut [f64])>,
+    poison_plane: &mut [u8],
+    psi_plane: &mut [f64],
+    cnt_plane: &mut [u64],
+    stream_tile: usize,
+    plane_out_len: usize,
+    ncol: usize,
+    chunk_levels: usize,
+    process_tile: &(dyn Fn(
+        usize,
+        &mut [f64],
+        &mut [f64],
+        &mut [f64],
+        &mut [u8],
+        &mut [f64],
+        &mut [u64],
+        &mut [usize],
+    ) + Sync),
+) {
     let tile_count = ncol.div_ceil(stream_tile);
     let parallel = should_parallelize(ncol * chunk_levels) && tile_count > 1;
     let min_tiles = (tile_count / (fullpos_core::active_rayon_threads().max(1) * 2)).max(1);

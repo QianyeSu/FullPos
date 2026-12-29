@@ -3,8 +3,11 @@
 use std::mem::{align_of, ManuallyDrop};
 
 use fullpos_core::{
-    pack_c_contiguous, pack_strided, stitch_bytes_into, unpack_c_contiguous, unpack_strided_2d,
-    ColumnLayout, SyncConstBytePtr, SyncMutBytePtr, PAR_WORK_THRESHOLD,
+    stitch_bytes_into, ColumnLayout, SyncConstBytePtr, SyncMutBytePtr, PAR_WORK_THRESHOLD,
+};
+use fullpos_kernels::core::{
+    pack_c_contiguous_f32_to_f64, pack_c_contiguous_f64_to_f32, pack_strided_f32_to_f64,
+    pack_strided_f64_to_f32, PodLayoutElem,
 };
 use numpy::npyffi::NPY_ARRAY_WRITEABLE;
 use numpy::{
@@ -199,7 +202,7 @@ fn vec_u8_to_pydyn<'py>(
     }
 }
 
-fn pack_pod<'py, T: Copy + Send + Sync>(
+fn pack_pod<'py, T: PodLayoutElem>(
     py: Python<'py>,
     arr: &Bound<'py, PyUntypedArray>,
     v_axis: usize,
@@ -219,7 +222,7 @@ fn pack_pod<'py, T: Copy + Send + Sync>(
             unsafe { std::slice::from_raw_parts(data_ptr.cast::<T>(), nelem) }
         };
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
-            pack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout, |x| x)
+            T::pack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout)
         }))
     } else {
         let shape = arr.shape().to_vec();
@@ -227,11 +230,12 @@ fn pack_pod<'py, T: Copy + Send + Sync>(
         let src_p = SyncConstBytePtr(data_ptr);
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
             // SAFETY: `src_p` points into the pinned NumPy array described by `shape` and `strides`.
-            unsafe { pack_strided::<T, T>(src_p, &shape, &strides, v_axis, layout, |x| x) }
+            unsafe { T::pack_strided(src_p, &shape, &strides, v_axis, layout) }
         }))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
     py: Python<'py>,
     arr: &Bound<'py, PyUntypedArray>,
@@ -240,7 +244,8 @@ fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
     n_outer: usize,
     n_inner: usize,
     layout: ColumnLayout,
-    cast: fn(S) -> D,
+    pack_c: fn(&[S], usize, usize, usize, ColumnLayout) -> Vec<D>,
+    pack_s: unsafe fn(SyncConstBytePtr, &[usize], &[isize], usize, ColumnLayout) -> Vec<D>,
 ) -> PyResult<Vec<D>> {
     let nelem = arr.len();
     let data_ptr = untyped_data_ptr(arr)?;
@@ -253,7 +258,7 @@ fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
             unsafe { std::slice::from_raw_parts(data_ptr.cast::<S>(), nelem) }
         };
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
-            pack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout, cast)
+            pack_c(src_slice, n_outer, nlev, n_inner, layout)
         }))
     } else {
         let shape = arr.shape().to_vec();
@@ -261,12 +266,12 @@ fn pack_cast<'py, S: Copy + Sync, D: Element + Copy + Send + Sync>(
         let src_p = SyncConstBytePtr(data_ptr);
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
             // SAFETY: `src_p` points into the pinned NumPy array described by `shape` and `strides`.
-            unsafe { pack_strided::<S, D>(src_p, &shape, &strides, v_axis, layout, cast) }
+            unsafe { pack_s(src_p, &shape, &strides, v_axis, layout) }
         }))
     }
 }
 
-fn unpack_pod<'py, T: Copy + Send + Sync>(
+fn unpack_pod<'py, T: PodLayoutElem>(
     py: Python<'py>,
     arr_2d: &Bound<'py, PyUntypedArray>,
     n_outer: usize,
@@ -285,7 +290,7 @@ fn unpack_pod<'py, T: Copy + Send + Sync>(
             unsafe { std::slice::from_raw_parts(data_ptr.cast::<T>(), nelem) }
         };
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
-            unpack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout)
+            T::unpack_c_contiguous(src_slice, n_outer, nlev, n_inner, layout)
         }))
     } else {
         let shape_2d = arr_2d.shape();
@@ -295,7 +300,7 @@ fn unpack_pod<'py, T: Copy + Send + Sync>(
         Ok(run_maybe_detached(py, nelem, PAR_WORK_THRESHOLD, || {
             // SAFETY: `src_p` points into the pinned 2D NumPy array with strides `(s0, s1)`.
             unsafe {
-                unpack_strided_2d::<T>(src_p, rows, cols, s0, s1, n_outer, nlev, n_inner, layout)
+                T::unpack_strided_2d(src_p, rows, cols, s0, s1, n_outer, nlev, n_inner, layout)
             }
         }))
     }
@@ -397,15 +402,31 @@ fn pack_vertical_to_2d<'py>(
             into_c_pyarray2(py, casted, rows, cols)?
         }
         (DTypeKind::F64, DTypeKind::F32) => {
-            let v = pack_cast::<f64, f32>(py, arr, ax, nlev, n_outer, n_inner, col_layout, |x| {
-                x as f32
-            })?;
+            let v = pack_cast::<f64, f32>(
+                py,
+                arr,
+                ax,
+                nlev,
+                n_outer,
+                n_inner,
+                col_layout,
+                pack_c_contiguous_f64_to_f32,
+                pack_strided_f64_to_f32,
+            )?;
             into_c_pyarray2(py, v, rows, cols)?
         }
         (DTypeKind::F32, DTypeKind::F64) => {
-            let v = pack_cast::<f32, f64>(py, arr, ax, nlev, n_outer, n_inner, col_layout, |x| {
-                x as f64
-            })?;
+            let v = pack_cast::<f32, f64>(
+                py,
+                arr,
+                ax,
+                nlev,
+                n_outer,
+                n_inner,
+                col_layout,
+                pack_c_contiguous_f32_to_f64,
+                pack_strided_f32_to_f64,
+            )?;
             into_c_pyarray2(py, v, rows, cols)?
         }
         _ => unreachable!(),

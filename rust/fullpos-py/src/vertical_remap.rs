@@ -8,9 +8,12 @@
 //! - `vertical_conservative_remap_hybrid_to_pressures`
 //! - `vertical_conservative_remap_pressures_to_hybrid`
 
-use fullpos_vertical::{
+use fullpos_kernels::vertical::{
     conservative_remap_hybrid_to_hybrid_strided, conservative_remap_hybrid_to_pressures_strided,
     conservative_remap_pressures_strided, conservative_remap_pressures_to_hybrid_strided,
+    VerticalFloatPair,
+};
+use fullpos_vertical::{
     ConservativeRemapConfig, ConservativeRemapMethod, OutOfBoundsPolicy, ZeroAllocFloat,
 };
 use pyo3::exceptions::PyValueError;
@@ -110,7 +113,7 @@ fn validate_ak_tgt(ak_t: &[f64]) -> PyResult<usize> {
     Ok(ak_t.len() - 1)
 }
 
-fn run_remap_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+fn run_remap_pressures<'py, V: FfiFloat + ZeroAllocFloat + VerticalFloatPair<P>, P: FfiFloat>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     p_half_src: &Bound<'py, PyAny>,
@@ -172,7 +175,11 @@ fn run_remap_hybrid<'py, V: FfiFloat + ZeroAllocFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_remap_hybrid_to_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+fn run_remap_hybrid_to_pressures<
+    'py,
+    V: FfiFloat + ZeroAllocFloat + VerticalFloatPair<P>,
+    P: FfiFloat,
+>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     ak_s: &[f64],
@@ -198,7 +205,11 @@ fn run_remap_hybrid_to_pressures<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_remap_pressures_to_hybrid<'py, V: FfiFloat + ZeroAllocFloat, P: FfiFloat>(
+fn run_remap_pressures_to_hybrid<
+    'py,
+    V: FfiFloat + ZeroAllocFloat + VerticalFloatPair<P>,
+    P: FfiFloat,
+>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
     p_half_src: &Bound<'py, PyAny>,

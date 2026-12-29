@@ -670,11 +670,7 @@ pub fn diagnose_skin_conductivity_batch_with_constants<T: FullposFloat>(
             tile.write_col_f64(lj, &out_col[..ntiles]);
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(tiles, par, &run_tile);
 
     Ok(out)
 }
@@ -1183,11 +1179,7 @@ pub fn diagnose_surface_energy_balance_batch_with_constants<T: FullposFloat>(
             out_tile.g0.write_col_f64(lj, &o_g0[..ntiles]);
         }
     };
-    if par {
-        out_tiles.into_par_iter().for_each(run_tile);
-    } else {
-        out_tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(out_tiles, par, &run_tile);
 
     Ok(out)
 }

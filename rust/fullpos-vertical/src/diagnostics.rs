@@ -356,16 +356,15 @@ impl FloatSliceOut<'_> {
     }
 }
 
-fn dispatch_out_tiles<S, F>(
+#[inline(never)]
+fn dispatch_out_tiles_dyn<S>(
     out: &mut FloatVecOut,
     parallel: bool,
     chunk_len: usize,
     tile_cols: usize,
-    init_scratch: impl Fn() -> S + Sync + Send,
-    run_tile: F,
-) where
-    F: Fn(&mut S, usize, FloatSliceOut<'_>) + Sync + Send,
-{
+    init_scratch: &(dyn Fn() -> S + Sync),
+    run_tile: &(dyn Fn(&mut S, usize, FloatSliceOut<'_>) + Sync),
+) {
     if parallel {
         match out {
             FloatVecOut::F32(v) => {
@@ -389,6 +388,27 @@ fn dispatch_out_tiles<S, F>(
         let mut scratch = init_scratch();
         run_tile(&mut scratch, 0, out.as_mut_slice());
     }
+}
+
+#[inline]
+fn dispatch_out_tiles<S, F>(
+    out: &mut FloatVecOut,
+    parallel: bool,
+    chunk_len: usize,
+    tile_cols: usize,
+    init_scratch: impl Fn() -> S + Sync + Send,
+    run_tile: F,
+) where
+    F: Fn(&mut S, usize, FloatSliceOut<'_>) + Sync + Send,
+{
+    dispatch_out_tiles_dyn(
+        out,
+        parallel,
+        chunk_len,
+        tile_cols,
+        &init_scratch,
+        &run_tile,
+    );
 }
 
 // ===========================================================================

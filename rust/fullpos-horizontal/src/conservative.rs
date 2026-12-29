@@ -2955,10 +2955,19 @@ fn sort_dedup_row_slices(cols: &mut [u32], weights: &mut [f64]) -> usize {
 
 /// Build canonical sorted, duplicate-coalesced CSR directly in target-row tiles without
 /// materializing a global `(tgt, src, area)` triplet vector.
+#[inline]
 pub(crate) fn build_row_tiled_csr<F>(n_tgt: usize, eval_row: F) -> (Vec<usize>, Vec<u32>, Vec<f64>)
 where
     F: Fn(usize, &mut Vec<(u32, f64)>) + Sync,
 {
+    build_row_tiled_csr_dyn(n_tgt, &eval_row)
+}
+
+#[inline(never)]
+fn build_row_tiled_csr_dyn(
+    n_tgt: usize,
+    eval_row: &(dyn Fn(usize, &mut Vec<(u32, f64)>) + Sync),
+) -> (Vec<usize>, Vec<u32>, Vec<f64>) {
     if n_tgt == 0 {
         return (vec![0], Vec::new(), Vec::new());
     }
@@ -3286,16 +3295,20 @@ where
     }
 }
 
-/// Apply `f(j_ring, out_ring_slice)` across all rings of `t_hp`, optionally parallelized in strips.
-pub(crate) fn apply_hp_target_rings<T, F>(
+#[inline(never)]
+fn par_chunks_mut_dyn<T: Send>(out: &mut [T], tile: usize, f: &(dyn Fn(usize, &mut [T]) + Sync)) {
+    out.par_chunks_mut(tile)
+        .enumerate()
+        .for_each(|(c_idx, chunk)| f(c_idx * tile, chunk));
+}
+
+#[inline(never)]
+fn apply_hp_target_rings_dyn<T: FullposFloat>(
     t_hp: HealpixGridSpec,
     out: &mut [T],
     parallelize_inner: bool,
-    f: F,
-) where
-    T: FullposFloat,
-    F: Fn(usize, &mut [T]) + Sync,
-{
+    f: &(dyn Fn(usize, &mut [T]) + Sync),
+) {
     if parallelize_inner
         && should_parallelize(t_hp.npoints)
         && t_hp.nrings > CONSERVATIVE_STRIP_ROWS
@@ -3324,6 +3337,20 @@ pub(crate) fn apply_hp_target_rings<T, F>(
             rem = tail;
         }
     }
+}
+
+/// Apply `f(j_ring, out_ring_slice)` across all rings of `t_hp`, optionally parallelized in strips.
+#[inline]
+pub(crate) fn apply_hp_target_rings<T, F>(
+    t_hp: HealpixGridSpec,
+    out: &mut [T],
+    parallelize_inner: bool,
+    f: F,
+) where
+    T: FullposFloat,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    apply_hp_target_rings_dyn(t_hp, out, parallelize_inner, &f);
 }
 
 /// Shared fast-path/masked-path denominator accumulator and finalizer for separable ring rows.
@@ -3874,14 +3901,11 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                 (HealpixOrder::Ring, HealpixOrder::Nested, None) => {
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (k, dst) in chunk.iter_mut().enumerate() {
-                                    *dst = src[s_hp.nest_to_ring(base + k)];
-                                }
-                            });
+                        par_chunks_mut_dyn(out, tile, &|base, chunk| {
+                            for (k, dst) in chunk.iter_mut().enumerate() {
+                                *dst = src[s_hp.nest_to_ring(base + k)];
+                            }
+                        });
                     } else {
                         for (t_nest, dst) in out.iter_mut().enumerate() {
                             *dst = src[s_hp.nest_to_ring(t_nest)];
@@ -3892,15 +3916,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     let nan = T::from_f64(f64::NAN);
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (k, dst) in chunk.iter_mut().enumerate() {
-                                    let s_idx = s_hp.nest_to_ring(base + k);
-                                    *dst = if mask[s_idx] { src[s_idx] } else { nan };
-                                }
-                            });
+                        par_chunks_mut_dyn(out, tile, &|base, chunk| {
+                            for (k, dst) in chunk.iter_mut().enumerate() {
+                                let s_idx = s_hp.nest_to_ring(base + k);
+                                *dst = if mask[s_idx] { src[s_idx] } else { nan };
+                            }
+                        });
                     } else {
                         for (t_nest, dst) in out.iter_mut().enumerate() {
                             let s_idx = s_hp.nest_to_ring(t_nest);
@@ -4168,15 +4189,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     let t_k = t_hp.nside.trailing_zeros();
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (k, dst) in chunk.iter_mut().enumerate() {
-                                    let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
-                                    *dst = mean_ring_block_unmasked(f, tx, ty);
-                                }
-                            });
+                        par_chunks_mut_dyn(out, tile, &|base, chunk| {
+                            for (k, dst) in chunk.iter_mut().enumerate() {
+                                let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
+                                *dst = mean_ring_block_unmasked(f, tx, ty);
+                            }
+                        });
                     } else {
                         for (p_nest, dst) in out.iter_mut().enumerate() {
                             let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
@@ -4188,15 +4206,12 @@ fn apply_healpix_quadtree_into<T: FullposFloat>(
                     let t_k = t_hp.nside.trailing_zeros();
                     if par {
                         let tile = target_tile_size();
-                        out.par_chunks_mut(tile)
-                            .enumerate()
-                            .for_each(|(c_idx, chunk)| {
-                                let base = c_idx * tile;
-                                for (k, dst) in chunk.iter_mut().enumerate() {
-                                    let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
-                                    *dst = mean_ring_block_masked(mask, f, tx, ty);
-                                }
-                            });
+                        par_chunks_mut_dyn(out, tile, &|base, chunk| {
+                            for (k, dst) in chunk.iter_mut().enumerate() {
+                                let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
+                                *dst = mean_ring_block_masked(mask, f, tx, ty);
+                            }
+                        });
                     } else {
                         for (p_nest, dst) in out.iter_mut().enumerate() {
                             let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
@@ -4802,9 +4817,7 @@ impl ConservativePlan {
                 };
                 if parallelize_inner && should_parallelize(self.n_tgt) {
                     let tile = target_tile_size();
-                    out.par_chunks_mut(tile)
-                        .enumerate()
-                        .for_each(|(c_idx, chunk)| eval_fast(c_idx * tile, chunk));
+                    par_chunks_mut_dyn(out, tile, &eval_fast);
                 } else {
                     eval_fast(0, out);
                 }
@@ -5179,14 +5192,11 @@ fn eval_healpix_coarsen_heaviest<T: FullposFloat>(
         (HealpixOrder::Nested, HealpixOrder::Nested) => {
             if par {
                 let tile = target_tile_size();
-                out.par_chunks_mut(tile)
-                    .enumerate()
-                    .for_each(|(c_idx, chunk)| {
-                        let base = c_idx * tile;
-                        for (k, dst) in chunk.iter_mut().enumerate() {
-                            *dst = pick_slice((base + k) << shift);
-                        }
-                    });
+                par_chunks_mut_dyn(out, tile, &|base, chunk| {
+                    for (k, dst) in chunk.iter_mut().enumerate() {
+                        *dst = pick_slice((base + k) << shift);
+                    }
+                });
             } else {
                 for (t_nest, dst) in out.iter_mut().enumerate() {
                     *dst = pick_slice(t_nest << shift);
@@ -5213,15 +5223,12 @@ fn eval_healpix_coarsen_heaviest<T: FullposFloat>(
             let t_k = t_hp.nside.trailing_zeros();
             if par {
                 let tile = target_tile_size();
-                out.par_chunks_mut(tile)
-                    .enumerate()
-                    .for_each(|(c_idx, chunk)| {
-                        let base = c_idx * tile;
-                        for (k, dst) in chunk.iter_mut().enumerate() {
-                            let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
-                            *dst = pick_ring_block(f, tx, ty);
-                        }
-                    });
+                par_chunks_mut_dyn(out, tile, &|base, chunk| {
+                    for (k, dst) in chunk.iter_mut().enumerate() {
+                        let (f, tx, ty) = hp_nest_to_fij(base + k, t_k);
+                        *dst = pick_ring_block(f, tx, ty);
+                    }
+                });
             } else {
                 for (p_nest, dst) in out.iter_mut().enumerate() {
                     let (f, tx, ty) = hp_nest_to_fij(p_nest, t_k);
@@ -5260,9 +5267,7 @@ fn eval_sparse_csr_slow<T: FullposFloat>(
     };
     if parallelize_inner && should_parallelize(n_tgt) {
         let tile = target_tile_size();
-        out.par_chunks_mut(tile)
-            .enumerate()
-            .for_each(|(c_idx, chunk)| eval_range(c_idx * tile, chunk));
+        par_chunks_mut_dyn(out, tile, &eval_range);
     } else {
         eval_range(0, out);
     }

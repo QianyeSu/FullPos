@@ -11,16 +11,18 @@
 //! - Python GIL released (`crate::detach_scoped(...)`) across all Rayon-tiled kernels.
 //! - Zero-copy NumPy output transfer (`ArrayD::from_shape_vec(...).into_pyarray(py)`).
 
-use fullpos_vertical::ocean::{StridedLayout, SurfaceLayout};
-use fullpos_vertical::weather::{
+use fullpos_kernels::vertical::{
     diagnose_cloud_base_hybrid, diagnose_cloud_base_hybrid_with_constants,
     diagnose_cloud_base_pressure, diagnose_cloud_base_pressure_with_constants,
     diagnose_freezing_level_hybrid, diagnose_freezing_level_hybrid_with_constants,
     diagnose_freezing_level_pressure, diagnose_freezing_level_pressure_with_constants,
     diagnose_precipitation_type_hybrid_with_thresholds,
     diagnose_precipitation_type_pressure_with_thresholds,
-    diagnose_wind_gust_with_config as rust_diagnose_wind_gust_with_config, FreezingCrossingMode,
-    PtypeThresholds, SubfreezingMode, WindGustConfig,
+    diagnose_wind_gust_with_config as rust_diagnose_wind_gust_with_config,
+};
+use fullpos_vertical::ocean::{StridedLayout, SurfaceLayout};
+use fullpos_vertical::weather::{
+    FreezingCrossingMode, PtypeThresholds, SubfreezingMode, WindGustConfig,
 };
 use fullpos_vertical::ThermodynamicConstants;
 use numpy::Element;

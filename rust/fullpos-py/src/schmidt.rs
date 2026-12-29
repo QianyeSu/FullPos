@@ -2,11 +2,14 @@
 //! conformal spherical harmonic transforms (`RSTRET` / `RLOCEN` / `RMUCEN`).
 
 use fullpos_core::{nspec2_for_truncation, FullposError, GaussianGridSpec};
+use fullpos_kernels::spectral::{
+    schmidt_rotate_winds_grid_into, schmidt_rotate_winds_into, schmidt_spectral_fit_into,
+    schmidt_spectral_regrid_into, schmidt_spectral_regrid_vector_into,
+    schmidt_spectral_synthesis_into,
+};
 use fullpos_spectral::{
     geographic_to_schmidt, schmidt_grid_coordinates, schmidt_map_factor_at_mu_comp,
-    schmidt_map_factor_geo, schmidt_map_factor_per_lat, schmidt_rotate_winds_grid_into,
-    schmidt_rotate_winds_into, schmidt_spectral_fit_into, schmidt_spectral_regrid_into,
-    schmidt_spectral_regrid_vector_into, schmidt_spectral_synthesis_into, schmidt_to_geographic,
+    schmidt_map_factor_geo, schmidt_map_factor_per_lat, schmidt_to_geographic,
     stretched_map_factor_grid, sugaw, SchmidtParams, WindFrame,
 };
 use numpy::{IntoPyArray, PyArray1, PyArrayDyn, PyArrayMethods};

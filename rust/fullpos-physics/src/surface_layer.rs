@@ -1490,11 +1490,7 @@ pub fn monin_obukhov_from_fluxes_batch_with_surface_constants<T: FullposFloat>(
                 tile.z0q[lj] = T::from_f64(res.z0q);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
 
         Ok(MoninObukhovFluxBatch {
             u_star,
@@ -2086,11 +2082,7 @@ pub fn monin_obukhov_from_profile_batch_with_surface_constants<T: FullposFloat>(
                 tile.psi_h[lj] = T::from_f64(res.psi_h);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
 
         Ok(MoninObukhovProfileBatch {
             u_star,
@@ -2586,11 +2578,7 @@ pub fn diagnose_screen_level_batch_with_surface_constants<T: FullposFloat>(
                 tile.q2m[lj] = T::from_f64(res.q2m);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
 
         Ok(ScreenLevelBatch {
             u10,
@@ -3044,11 +3032,7 @@ pub fn diagnose_ocean_skin_batch_with_surface_constants<T: FullposFloat>(
                 tile.u_star_air[lj] = T::from_f64(res.u_star_air);
             }
         };
-        if par {
-            tiles.into_par_iter().for_each(run_tile);
-        } else {
-            tiles.into_iter().for_each(run_tile);
-        }
+        crate::execution::run_tiles(tiles, par, &run_tile);
 
         Ok(OceanSkinBatch {
             t_skin,

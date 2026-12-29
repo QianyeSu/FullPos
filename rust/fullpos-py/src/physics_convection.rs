@@ -7,20 +7,18 @@ mod downdraft;
 #[path = "physics_convection_lightning.rs"]
 mod lightning;
 
+use fullpos_kernels::physics::{
+    diagnose_cape_cin_batch_with_constants, diagnose_convective_ascent_batch_with_constants,
+    diagnose_convective_base_batch_with_constants,
+    diagnose_convective_cloud_diag_batch_with_constants,
+    diagnose_convective_env_init_batch_with_constants, diagnose_edmf_pbl_batch_with_constants,
+};
 use std::collections::HashSet;
 
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::convection::cape_plume::{
-    diagnose_cape_cin_batch_with_constants, diagnose_convective_base_batch_with_constants,
-    diagnose_edmf_pbl_batch_with_constants,
-};
-use fullpos_physics::convection::updraft::{
-    diagnose_convective_ascent_batch_with_constants,
-    diagnose_convective_cloud_diag_batch_with_constants,
-};
+
 use fullpos_physics::convection::{
-    compute_njkt_from_pressure, diagnose_convective_env_init_batch_with_constants,
-    ConvectionConstants as RustConvectionConstants,
+    compute_njkt_from_pressure, ConvectionConstants as RustConvectionConstants,
     ConvectionDiagConfig as RustConvectionDiagConfig, NjktLevels as RustNjktLevels,
 };
 use numpy::Element;

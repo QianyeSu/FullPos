@@ -20,7 +20,6 @@ use fullpos_core::{
     active_rayon_threads, clamp_nan, max_nan, min_nan, split_col_tiles, ColTileMut, FullposError,
     FullposFloat, Result,
 };
-use rayon::prelude::*;
 
 use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
 use crate::execution::{validate_top_down_field, VerticalOrder};
@@ -1348,11 +1347,7 @@ fn run_mcica_tiled<T: FullposFloat>(
             );
         }
     };
-    if par {
-        tiles.into_par_iter().for_each(run_tile);
-    } else {
-        tiles.into_iter().for_each(run_tile);
-    }
+    crate::execution::run_tiles(tiles, par, &run_tile);
 
     Ok(McicaBatch {
         kncldy,

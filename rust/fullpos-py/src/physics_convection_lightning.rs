@@ -2,9 +2,11 @@
 
 use fullpos_core::streaming::StreamingAccumulator;
 use fullpos_core::ThermodynamicConstants;
-use fullpos_physics::convection::lightning::{
+use fullpos_kernels::physics::{
     cell_area_km2_batch, diagnose_lightning_and_nox_batch_with_constants,
     diagnose_lightning_batch_with_constants, diagnose_lightning_nox_batch_with_constants,
+};
+use fullpos_physics::convection::lightning::{
     LightningBatch, LightningMode, LightningNoxBatch, LinoxProfileMode,
     StreamingLightningAccumulator as RsStreamingLightningAccumulator,
 };

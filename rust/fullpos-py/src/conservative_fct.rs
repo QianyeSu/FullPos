@@ -1,14 +1,15 @@
 //! PyO3 zero-copy bindings for positive-definite flux-corrected (FCT / CAAS)
 //! conservative remapping (`fullpos_horizontal::conservative_fct`).
 
-use fullpos_horizontal::conservative_fct::{
-    apply_caas_filter_batch_slices as rs_apply_caas_filter_batch_slices, CaasAuxSlice,
-};
+use fullpos_horizontal::conservative_fct::CaasAuxSlice;
 use fullpos_horizontal::{
-    apply_conservative_fct_batch as rs_apply_conservative_fct_batch,
-    apply_mass_weighted_conservative_fct_batch as rs_apply_mass_weighted_conservative_fct_batch,
     ExtremaBounds, MassWeightDpInput, MissingValueMode, PropertyPreservation,
     PropertyPreservationOptions, SlopeLimiter,
+};
+use fullpos_kernels::horizontal::{
+    apply_caas_filter_batch_slices as rs_apply_caas_filter_batch_slices,
+    apply_conservative_fct_batch as rs_apply_conservative_fct_batch,
+    apply_mass_weighted_conservative_fct_batch as rs_apply_mass_weighted_conservative_fct_batch,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
