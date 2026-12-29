@@ -14,7 +14,6 @@ import numpy as np
 import pytest
 import xarray as xr
 
-import fullpos
 import fullpos.physics as fp_phys
 from fullpos import (
     Acraneb2CloudOpticsConstants,
@@ -75,8 +74,12 @@ def _to_cols_first(flat: list[float], nlev: int, ncol: int, dtype: Any) -> np.nd
     return np.asarray(flat, dtype=dtype).reshape(nlev, ncol).T.copy()
 
 
-def _mcica_expected_sub(flat: list[float], nx_loc: int, nlev: int, ncol: int) -> np.ndarray:
-    return np.moveaxis(np.asarray(flat, dtype=np.float64).reshape(nx_loc, nlev, ncol), 1, 2)
+def _mcica_expected_sub(
+    flat: list[float], nx_loc: int, nlev: int, ncol: int
+) -> np.ndarray:
+    return np.moveaxis(
+        np.asarray(flat, dtype=np.float64).reshape(nx_loc, nlev, ncol), 1, 2
+    )
 
 
 def test_lazy_imports_issue181() -> None:
@@ -115,7 +118,9 @@ for sym in (
 blocked_after = sorted({{"numpy", "xarray", "dask", "pandas", "fullpos._fullpos_rs", "fullpos.xarray_accessor"}} & set(sys.modules))
 assert not blocked_after, f"Unexpected imports inspecting exports: {{blocked_after}}"
 """
-    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
@@ -134,9 +139,21 @@ def test_all_five_constants_bundles_lifecycle_and_validation() -> None:
             {"hail_code": 12, "severity_order": (12, 11, 1, 7, 8, 9, 5, 6, 193, 10, 3)},
             "hail_code",
         ),
-        (AcranebCloudOpticsConstants(), {"lclsatur": False, "eps_tau": 1.0e-10}, "eps_tau"),
-        (Acraneb2CloudOpticsConstants(), {"lclsatur": False, "ztrli": 1.0e-100}, "ztrli"),
-        (McicaConstants(), {"sigma_scale": 50.0, "sigma_offset": 2.0, "nstep": 7}, "sigma_scale"),
+        (
+            AcranebCloudOpticsConstants(),
+            {"lclsatur": False, "eps_tau": 1.0e-10},
+            "eps_tau",
+        ),
+        (
+            Acraneb2CloudOpticsConstants(),
+            {"lclsatur": False, "ztrli": 1.0e-100},
+            "ztrli",
+        ),
+        (
+            McicaConstants(),
+            {"sigma_scale": 50.0, "sigma_offset": 2.0, "nstep": 7},
+            "sigma_scale",
+        ),
     ]
     for base, patch, key in bundles:
         cls = type(base)
@@ -156,7 +173,9 @@ def test_all_five_constants_bundles_lifecycle_and_validation() -> None:
             cls.from_mapping({"unknown_field_xyz": 1.0})
 
     with pytest.raises(ValueError, match="duplicate"):
-        MeteoFrancePrecipConstants(severity_order=(11, 11, 7, 8, 9, 5, 6, 193, 10, 12, 3))
+        MeteoFrancePrecipConstants(
+            severity_order=(11, 11, 7, 8, 9, 5, 6, 193, 10, 12, 3)
+        )
     with pytest.raises(ValueError, match="non-zero"):
         MeteoFrancePrecipConstants(hail_code=0)
     with pytest.raises(ValueError):
@@ -189,7 +208,9 @@ def test_golden_sudvisi_and_hydrometeor_visibility() -> None:
     arome = MeteoFranceVisibilityConstants.arome()
     arpege = MeteoFranceVisibilityConstants.arpege()
 
-    vis_arome = diagnose_hydrometeor_visibility(rho, qr, qi, qs, qg, visibility_constants=arome)
+    vis_arome = diagnose_hydrometeor_visibility(
+        rho, qr, qi, qs, qg, visibility_constants=arome
+    )
     vis_custom = diagnose_hydrometeor_visibility(
         rho,
         qr,
@@ -231,7 +252,9 @@ def test_golden_sudvisi_and_hydrometeor_visibility() -> None:
         visibility_constants=arome,
     )
     assert vis_f32.dtype == np.float32
-    np.testing.assert_allclose(vis_f32, expected.astype(np.float32), rtol=1e-5, atol=1e-4)
+    np.testing.assert_allclose(
+        vis_f32, expected.astype(np.float32), rtol=1e-5, atol=1e-4
+    )
 
     qr_nan = qr.copy()
     qr_nan[2] = np.nan
@@ -248,7 +271,9 @@ def test_golden_dprecips_xfu_and_custom_severity() -> None:
 
     for tag in ("n12", "n24", "n6"):
         c = cases["dprecips_xfu"][tag]
-        arr64 = np.asarray(c["dprecips"], dtype=np.float64).reshape(c["ndtprec"], c["ncol"])
+        arr64 = np.asarray(c["dprecips"], dtype=np.float64).reshape(
+            c["ndtprec"], c["ncol"]
+        )
         arr32 = arr64.astype(np.float32)
 
         freq_r = diagnose_dprecips_xfu(arr64, stat="frequent", reset=True, axis=0)
@@ -267,7 +292,12 @@ def test_golden_dprecips_xfu_and_custom_severity() -> None:
         # float32 parity
         freq_32 = diagnose_dprecips_xfu(arr32, stat="frequent", reset=True, axis=0)
         assert freq_32.dtype == np.float32
-        np.testing.assert_allclose(freq_32, np.asarray(c["frequent_reset"], dtype=np.float32), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(
+            freq_32,
+            np.asarray(c["frequent_reset"], dtype=np.float32),
+            rtol=1e-5,
+            atol=1e-5,
+        )
 
         if "frequent_noreset" in c:
             np.testing.assert_allclose(
@@ -284,7 +314,9 @@ def test_golden_dprecips_xfu_and_custom_severity() -> None:
             )
 
     # Custom severity_order and hail_code sensitivity
-    step_codes = np.array([[11.0], [11.0], [11.0], [3.0], [3.0], [3.0]], dtype=np.float64)
+    step_codes = np.array(
+        [[11.0], [11.0], [11.0], [3.0], [3.0], [3.0]], dtype=np.float64
+    )
     default_sev = diagnose_dprecips_xfu(step_codes, stat="severe", reset=True, axis=0)
     assert default_sev[0] == pytest.approx(3.0)
     custom_pc = MeteoFrancePrecipConstants(
@@ -318,7 +350,9 @@ def test_golden_ac_cloud_model() -> None:
             lclsatur=bool(mode["lclsatur"]),
             lrnumx=bool(mode.get("lrnumx", True)),
         )
-        out64 = diagnose_ac_cloud_model(**inputs64, pepsneb=pepsneb, optics_constants=oc)
+        out64 = diagnose_ac_cloud_model(
+            **inputs64, pepsneb=pepsneb, optics_constants=oc
+        )
         assert tuple(sorted(out64)) == ACRANEB_KEYS
         for key in ACRANEB_KEYS:
             assert out64[key].dtype == np.float64
@@ -331,9 +365,13 @@ def test_golden_ac_cloud_model() -> None:
             **inputs64_axis0, pepsneb=pepsneb, optics_constants=oc, axis=0
         )
         for key in ACRANEB_KEYS:
-            np.testing.assert_allclose(out64_axis0[key].T, out64[key], rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(
+                out64_axis0[key].T, out64[key], rtol=1e-12, atol=1e-12
+            )
 
-        out32 = diagnose_ac_cloud_model(**inputs32, pepsneb=pepsneb, optics_constants=oc)
+        out32 = diagnose_ac_cloud_model(
+            **inputs32, pepsneb=pepsneb, optics_constants=oc
+        )
         for key in ACRANEB_KEYS:
             assert out32[key].dtype == np.float32
             expected32 = _to_cols_first(mode["outputs"][key], nlev, ncol, np.float32)
@@ -342,7 +380,9 @@ def test_golden_ac_cloud_model() -> None:
     # NaN propagation on one column
     pdelp_nan = inputs64["pdelp"].copy()
     pdelp_nan[1, 0] = np.nan
-    out_nan = diagnose_ac_cloud_model(**{**inputs64, "pdelp": pdelp_nan}, pepsneb=pepsneb)
+    out_nan = diagnose_ac_cloud_model(
+        **{**inputs64, "pdelp": pdelp_nan}, pepsneb=pepsneb
+    )
     for key in ACRANEB_KEYS:
         assert np.all(np.isnan(out_nan[key][1, :]))
         assert np.all(np.isfinite(out_nan[key][0, :]))
@@ -361,7 +401,11 @@ def test_golden_ac_cloud_model2() -> None:
 
     for _mode_name, mode in case["modes"].items():
         oc = Acraneb2CloudOpticsConstants(lclsatur=bool(mode["lclsatur"]))
-        mask = None if mode.get("daylight_mask") is None else np.asarray(mode["daylight_mask"], dtype=bool)
+        mask = (
+            None
+            if mode.get("daylight_mask") is None
+            else np.asarray(mode["daylight_mask"], dtype=bool)
+        )
         out64 = diagnose_ac_cloud_model2(
             **inputs64, pdeosa=pdeosa64, daylight_mask=mask, optics_constants=oc
         )
@@ -381,7 +425,9 @@ def test_golden_ac_cloud_model2() -> None:
 
     pneb_nan = inputs64["pneb"].copy()
     pneb_nan[2, 1] = np.nan
-    out_nan = diagnose_ac_cloud_model2(**{**inputs64, "pneb": pneb_nan}, pdeosa=pdeosa64)
+    out_nan = diagnose_ac_cloud_model2(
+        **{**inputs64, "pneb": pneb_nan}, pdeosa=pdeosa64
+    )
     for key in ACRANEB2_KEYS:
         assert np.all(np.isnan(out_nan[key][2, :]))
         assert np.all(np.isfinite(out_nan[key][0, :]))
@@ -398,13 +444,17 @@ def test_golden_mcica_xcw_clouds_and_generator() -> None:
         rplrg=case["rplrg"],
     )
 
-    xcw_expected = np.asarray(case["xcw"], dtype=np.float64).reshape(case["nmci1"], case["nmci2"])
+    xcw_expected = np.asarray(case["xcw"], dtype=np.float64).reshape(
+        case["nmci1"], case["nmci2"]
+    )
 
     # Closed-form Gamma(nu=1, scale=1) == Exponential(1) quantile oracle (sigma = 1.0)
     mc_exp = McicaConstants(sigma_scale=1.0, sigma_offset=0.0)
     xcw_exp = tabulate_mcica_xcw(64, 2, mcica_constants=mc_exp)
     probs_exp = (np.arange(64, dtype=np.float64) + 0.5) / 64.0
-    np.testing.assert_allclose(xcw_exp[:, 0], -np.log(1.0 - probs_exp), rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        xcw_exp[:, 0], -np.log(1.0 - probs_exp), rtol=1e-11, atol=1e-12
+    )
 
     xcw_built = tabulate_mcica_xcw(200, 12, mcica_constants=mc)
     assert xcw_built.shape == (200, 12)
@@ -480,7 +530,9 @@ def test_golden_mcica_xcw_clouds_and_generator() -> None:
             mcica_constants=mc,
         )
         assert tuple(out64.keys()) == MCICA_KEYS
-        np.testing.assert_array_equal(out64["kncldy"], np.asarray(mode["kncldy"], dtype=np.int32))
+        np.testing.assert_array_equal(
+            out64["kncldy"], np.asarray(mode["kncldy"], dtype=np.int32)
+        )
         for sk in ("pliqwcin_s", "picewcin_s", "psnowcin_s"):
             assert out64[sk].dtype == np.float64
             np.testing.assert_allclose(
@@ -511,7 +563,9 @@ def test_golden_mcica_xcw_clouds_and_generator() -> None:
         np.testing.assert_array_equal(out32["kncldy"], out64["kncldy"])
         for sk in ("pliqwcin_s", "picewcin_s", "psnowcin_s"):
             assert out32[sk].dtype == np.float32
-            np.testing.assert_allclose(out32[sk], out64[sk].astype(np.float32), rtol=1e-4, atol=1e-5)
+            np.testing.assert_allclose(
+                out32[sk], out64[sk].astype(np.float32), rtol=1e-4, atol=1e-5
+            )
 
     for _mode_name, mode in case["mcica_cld_generator"].items():
         ldpph = bool(mode["ldpph"])
@@ -534,7 +588,9 @@ def test_golden_mcica_xcw_clouds_and_generator() -> None:
             mcica_constants=mc,
         )
         assert tuple(out64.keys()) == MCICA_KEYS
-        np.testing.assert_array_equal(out64["kncldy"], np.asarray(mode["kncldy"], dtype=np.int32))
+        np.testing.assert_array_equal(
+            out64["kncldy"], np.asarray(mode["kncldy"], dtype=np.int32)
+        )
         for sk in ("pliqwcin_s", "picewcin_s", "psnowcin_s"):
             assert out64[sk].dtype == np.float64
             np.testing.assert_allclose(
@@ -565,7 +621,9 @@ def test_golden_mcica_xcw_clouds_and_generator() -> None:
         np.testing.assert_array_equal(out32["kncldy"], out64["kncldy"])
         for sk in ("pliqwcin_s", "picewcin_s", "psnowcin_s"):
             assert out32[sk].dtype == np.float32
-            np.testing.assert_allclose(out32[sk], out64[sk].astype(np.float32), rtol=1e-4, atol=1e-5)
+            np.testing.assert_allclose(
+                out32[sk], out64[sk].astype(np.float32), rtol=1e-4, atol=1e-5
+            )
 
     # NaN propagation on clouds & generator
     pnua_nan = f64["pnua"].copy()
@@ -679,33 +737,55 @@ def test_xarray_fp_accessors_slabbed_budget_and_dask() -> None:
     qi_da = xr.DataArray(np.full((2, 3), 1.0e-5), dims=dims_2d, name="qi")
     qs_da = xr.DataArray(np.full((2, 3), 5.0e-5), dims=dims_2d, name="qs")
     qg_da = xr.DataArray(np.zeros((2, 3)), dims=dims_2d, name="qg")
-    vis_ds = xr.Dataset({"rho": rho_da, "qr": qr_da, "qi": qi_da, "qs": qs_da, "qg": qg_da})
+    vis_ds = xr.Dataset(
+        {"rho": rho_da, "qr": qr_da, "qi": qi_da, "qs": qs_da, "qg": qg_da}
+    )
 
-    vis_ref = fp_phys.diagnose_hydrometeor_visibility(rho_da, qr_da, qi_da, qs_da, qg_da)
-    xr.testing.assert_allclose(rho_da.fp.diagnose_hydrometeor_visibility(qr_da, qi_da, qs_da, qg_da), vis_ref)
+    vis_ref = fp_phys.diagnose_hydrometeor_visibility(
+        rho_da, qr_da, qi_da, qs_da, qg_da
+    )
+    xr.testing.assert_allclose(
+        rho_da.fp.diagnose_hydrometeor_visibility(qr_da, qi_da, qs_da, qg_da), vis_ref
+    )
     xr.testing.assert_allclose(vis_ds.fp.diagnose_hydrometeor_visibility(), vis_ref)
     assert "diagnose_hydrometeor_visibility" in vis_ref.attrs["history"]
     vis_slab = diagnose_hydrometeor_visibility(
-        rho_da.values, qr_da.values, qi_da.values, qs_da.values, qg_da.values, chunks=1, budget=ResourceBudget(max_mem=256)
+        rho_da.values,
+        qr_da.values,
+        qi_da.values,
+        qs_da.values,
+        qg_da.values,
+        chunks=1,
+        budget=ResourceBudget(max_mem=256),
     )
     np.testing.assert_allclose(vis_slab, vis_ref.values, equal_nan=True)
     if has_dask:
         vis_dask = rho_da.chunk({"lat": 1}).fp.diagnose_hydrometeor_visibility(
-            qr_da.chunk({"lat": 1}), qi_da.chunk({"lat": 1}), qs_da.chunk({"lat": 1}), qg_da.chunk({"lat": 1})
+            qr_da.chunk({"lat": 1}),
+            qi_da.chunk({"lat": 1}),
+            qs_da.chunk({"lat": 1}),
+            qg_da.chunk({"lat": 1}),
         )
         xr.testing.assert_allclose(vis_dask.compute(), vis_ref)
 
     # 2) dprecips_xfu DataArray + Dataset + non-trailing dim + slabbed + Dask
     dc = cp_fx["dprecips_xfu"]["n12"]
-    dp_arr = np.asarray(dc["dprecips"], dtype=np.float64).reshape(dc["ndtprec"], 2, dc["ncol"] // 2)
+    dp_arr = np.asarray(dc["dprecips"], dtype=np.float64).reshape(
+        dc["ndtprec"], 2, dc["ncol"] // 2
+    )
     dp_da = xr.DataArray(dp_arr, dims=("step", "lat", "lon"), name="dprecips")
     dp_ds = xr.Dataset({"dprecips": dp_da})
     dp_ref = diagnose_dprecips_xfu(dp_da, dim="step")
     xr.testing.assert_allclose(dp_da.fp.diagnose_dprecips_xfu(dim="step"), dp_ref)
     xr.testing.assert_allclose(dp_ds.fp.diagnose_dprecips_xfu(dim="step"), dp_ref)
-    xr.testing.assert_allclose(diagnose_dprecips_xfu(dp_da, dim="step", chunks={"lat": 1}), dp_ref)
+    xr.testing.assert_allclose(
+        diagnose_dprecips_xfu(dp_da, dim="step", chunks={"lat": 1}), dp_ref
+    )
     if has_dask:
-        xr.testing.assert_allclose(dp_da.chunk({"lat": 1}).fp.diagnose_dprecips_xfu(dim="step").compute(), dp_ref)
+        xr.testing.assert_allclose(
+            dp_da.chunk({"lat": 1}).fp.diagnose_dprecips_xfu(dim="step").compute(),
+            dp_ref,
+        )
 
     # 3) ACRANEB / ACRANEB2 DataArray + Dataset + non-trailing vertical_dim + slabbed + Dask
     ac2 = cp_fx["ac_cloud_model2"]
@@ -714,11 +794,19 @@ def test_xarray_fp_accessors_slabbed_budget_and_dask() -> None:
     shp_4d = (1, nlev, ncol, 1)
     shp_half = (1, nlev + 1, ncol, 1)
     ac_vars = {
-        k: xr.DataArray(np.asarray(ac2[k], dtype=np.float64).reshape(nlev, 1, ncol, 1).swapaxes(0, 1), dims=("time", "level", "lat", "lon"), name=k)
+        k: xr.DataArray(
+            np.asarray(ac2[k], dtype=np.float64)
+            .reshape(nlev, 1, ncol, 1)
+            .swapaxes(0, 1),
+            dims=("time", "level", "lat", "lon"),
+            name=k,
+        )
         for k in ("pdelp", "pneb", "pqi", "pql", "pr", "paprsf", "pt")
     }
     pdeosa_da = xr.DataArray(
-        np.asarray(ac2["pdeosa"], dtype=np.float64).reshape(nlev + 1, 1, ncol, 1).swapaxes(0, 1),
+        np.asarray(ac2["pdeosa"], dtype=np.float64)
+        .reshape(nlev + 1, 1, ncol, 1)
+        .swapaxes(0, 1),
         dims=("time", "half_level", "lat", "lon"),
         name="pdeosa",
     )
@@ -728,76 +816,173 @@ def test_xarray_fp_accessors_slabbed_budget_and_dask() -> None:
     ac1_ds = xr.Dataset(ac_vars)
     ac1_ref = diagnose_ac_cloud_model(**ac_vars, vertical_dim="level")
     ac1_da = ac_vars["pdelp"].fp.diagnose_ac_cloud_model(
-        ac_vars["pneb"], ac_vars["pqi"], ac_vars["pql"], ac_vars["pr"], ac_vars["paprsf"], ac_vars["pt"], vertical_dim="level"
+        ac_vars["pneb"],
+        ac_vars["pqi"],
+        ac_vars["pql"],
+        ac_vars["pr"],
+        ac_vars["paprsf"],
+        ac_vars["pt"],
+        vertical_dim="level",
     )
     ac1_ds_out = ac1_ds.fp.diagnose_ac_cloud_model(vertical_dim="level")
-    ac1_slab = diagnose_ac_cloud_model(**ac_vars, vertical_dim="level", chunks={"lat": 2})
+    ac1_slab = diagnose_ac_cloud_model(
+        **ac_vars, vertical_dim="level", chunks={"lat": 2}
+    )
     for k in ACRANEB_KEYS:
         xr.testing.assert_allclose(ac1_da[k], ac1_ref[k])
         xr.testing.assert_allclose(ac1_ds_out[k], ac1_ref[k])
         xr.testing.assert_allclose(ac1_slab[k], ac1_ref[k])
     if has_dask:
-        ac1_dask = ac1_ds.chunk({"lat": 2}).fp.diagnose_ac_cloud_model(vertical_dim="level")
+        ac1_dask = ac1_ds.chunk({"lat": 2}).fp.diagnose_ac_cloud_model(
+            vertical_dim="level"
+        )
         xr.testing.assert_allclose(ac1_dask["bsfsi"].compute(), ac1_ref["bsfsi"])
 
     ac2_ds = xr.Dataset({**ac_vars, "pdeosa": pdeosa_da})
-    ac2_ref = diagnose_ac_cloud_model2(**ac_vars, pdeosa=pdeosa_da, vertical_dim="level", half_level_dim="half_level")
-    ac2_ds_out = ac2_ds.fp.diagnose_ac_cloud_model2(vertical_dim="level", half_level_dim="half_level")
+    ac2_ref = diagnose_ac_cloud_model2(
+        **ac_vars, pdeosa=pdeosa_da, vertical_dim="level", half_level_dim="half_level"
+    )
+    ac2_ds_out = ac2_ds.fp.diagnose_ac_cloud_model2(
+        vertical_dim="level", half_level_dim="half_level"
+    )
     for k in ACRANEB2_KEYS:
         xr.testing.assert_allclose(ac2_ds_out[k], ac2_ref[k])
     if has_dask:
-        ac2_dask = ac2_ds.chunk({"lat": 2}).fp.diagnose_ac_cloud_model2(vertical_dim="level", half_level_dim="half_level")
-        xr.testing.assert_allclose(ac2_dask["eos_l_dir"].compute(), ac2_ref["eos_l_dir"])
+        ac2_dask = ac2_ds.chunk({"lat": 2}).fp.diagnose_ac_cloud_model2(
+            vertical_dim="level", half_level_dim="half_level"
+        )
+        xr.testing.assert_allclose(
+            ac2_dask["eos_l_dir"].compute(), ac2_ref["eos_l_dir"]
+        )
 
     # 4) McICA DataArray + Dataset + non-trailing vertical axis + eager/DA slabbing + Dask
     mnlev, mncol, msub = mc_fx["nlev"], mc_fx["ncol"], 4
-    mc = McicaConstants(nindat=mc_fx["nindat"], nsssss=mc_fx["nsssss"], nstep=mc_fx["nstep"], tstep=mc_fx["tstep"], rplrg=mc_fx["rplrg"])
+    mc = McicaConstants(
+        nindat=mc_fx["nindat"],
+        nsssss=mc_fx["nsssss"],
+        nstep=mc_fx["nstep"],
+        tstep=mc_fx["tstep"],
+        rplrg=mc_fx["rplrg"],
+    )
     mc_full = {
         k: xr.DataArray(
-            np.asarray(mc_fx[k], dtype=np.float64).reshape(mnlev, 2, mncol // 2).swapaxes(0, 1),
+            np.asarray(mc_fx[k], dtype=np.float64)
+            .reshape(mnlev, 2, mncol // 2)
+            .swapaxes(0, 1),
             dims=("lat", "level", "lon"),
             name=k,
         )
-        for k in ("pnua", "pliqwcin", "picewcin", "psnowcin", "pzf", "pavg_qlw", "pavg_qiw", "pavg_qsw", "prlc_cf", "prlc_cw", "psigma_qcw", "pt", "pap")
+        for k in (
+            "pnua",
+            "pliqwcin",
+            "picewcin",
+            "psnowcin",
+            "pzf",
+            "pavg_qlw",
+            "pavg_qiw",
+            "pavg_qsw",
+            "prlc_cf",
+            "prlc_cw",
+            "psigma_qcw",
+            "pt",
+            "pap",
+        )
     }
     mc_sfc = {
-        k: xr.DataArray(np.asarray(mc_fx[k], dtype=np.float64).reshape(2, mncol // 2), dims=("lat", "lon"), name=k)
+        k: xr.DataArray(
+            np.asarray(mc_fx[k], dtype=np.float64).reshape(2, mncol // 2),
+            dims=("lat", "lon"),
+            name=k,
+        )
         for k in ("pglat", "pglon")
     }
     mc_ds = xr.Dataset({**mc_full, **mc_sfc, "pavg_cf": mc_full["pnua"]})
     assert mc_ds.fp.tabulate_mcica_xcw(8, 12).shape == (8, 12)
 
     mc_cld_ref = diagnose_mcica_clouds(
-        mc_full["pnua"], mc_full["pliqwcin"], mc_full["picewcin"], mc_full["psnowcin"],
-        mc_full["prlc_cf"], mc_full["prlc_cw"], mc_sfc["pglat"], mc_sfc["pglon"],
-        mc_full["psigma_qcw"], mc_full["pt"], mc_full["pap"],
-        nx_loc=msub, mcica_constants=mc, vertical_dim="level",
+        mc_full["pnua"],
+        mc_full["pliqwcin"],
+        mc_full["picewcin"],
+        mc_full["psnowcin"],
+        mc_full["prlc_cf"],
+        mc_full["prlc_cw"],
+        mc_sfc["pglat"],
+        mc_sfc["pglon"],
+        mc_full["psigma_qcw"],
+        mc_full["pt"],
+        mc_full["pap"],
+        nx_loc=msub,
+        mcica_constants=mc,
+        vertical_dim="level",
     )
-    mc_cld_ds = mc_ds.fp.diagnose_mcica_clouds(nx_loc=msub, mcica_constants=mc, vertical_dim="level")
+    mc_cld_ds = mc_ds.fp.diagnose_mcica_clouds(
+        nx_loc=msub, mcica_constants=mc, vertical_dim="level"
+    )
     mc_cld_da = mc_full["pnua"].fp.diagnose_mcica_clouds(
-        mc_full["pliqwcin"], mc_full["picewcin"], mc_full["psnowcin"],
-        mc_full["prlc_cf"], mc_full["prlc_cw"], mc_sfc["pglat"], mc_sfc["pglon"],
-        mc_full["psigma_qcw"], mc_full["pt"], mc_full["pap"],
-        nx_loc=msub, mcica_constants=mc, vertical_dim="level",
+        mc_full["pliqwcin"],
+        mc_full["picewcin"],
+        mc_full["psnowcin"],
+        mc_full["prlc_cf"],
+        mc_full["prlc_cw"],
+        mc_sfc["pglat"],
+        mc_sfc["pglon"],
+        mc_full["psigma_qcw"],
+        mc_full["pt"],
+        mc_full["pap"],
+        nx_loc=msub,
+        mcica_constants=mc,
+        vertical_dim="level",
     )
     mc_cld_slab = diagnose_mcica_clouds(
-        mc_full["pnua"], mc_full["pliqwcin"], mc_full["picewcin"], mc_full["psnowcin"],
-        mc_full["prlc_cf"], mc_full["prlc_cw"], mc_sfc["pglat"], mc_sfc["pglon"],
-        mc_full["psigma_qcw"], mc_full["pt"], mc_full["pap"],
-        nx_loc=msub, mcica_constants=mc, vertical_dim="level", chunks={"lat": 1},
+        mc_full["pnua"],
+        mc_full["pliqwcin"],
+        mc_full["picewcin"],
+        mc_full["psnowcin"],
+        mc_full["prlc_cf"],
+        mc_full["prlc_cw"],
+        mc_sfc["pglat"],
+        mc_sfc["pglon"],
+        mc_full["psigma_qcw"],
+        mc_full["pt"],
+        mc_full["pap"],
+        nx_loc=msub,
+        mcica_constants=mc,
+        vertical_dim="level",
+        chunks={"lat": 1},
     )
     # NumPy slabbed vs NumPy unchunked with non-trailing axis=1
     mc_cld_np_ref = diagnose_mcica_clouds(
-        mc_full["pnua"].values, mc_full["pliqwcin"].values, mc_full["picewcin"].values, mc_full["psnowcin"].values,
-        mc_full["prlc_cf"].values, mc_full["prlc_cw"].values, mc_sfc["pglat"].values, mc_sfc["pglon"].values,
-        mc_full["psigma_qcw"].values, mc_full["pt"].values, mc_full["pap"].values,
-        nx_loc=msub, mcica_constants=mc, axis=1,
+        mc_full["pnua"].values,
+        mc_full["pliqwcin"].values,
+        mc_full["picewcin"].values,
+        mc_full["psnowcin"].values,
+        mc_full["prlc_cf"].values,
+        mc_full["prlc_cw"].values,
+        mc_sfc["pglat"].values,
+        mc_sfc["pglon"].values,
+        mc_full["psigma_qcw"].values,
+        mc_full["pt"].values,
+        mc_full["pap"].values,
+        nx_loc=msub,
+        mcica_constants=mc,
+        axis=1,
     )
     mc_cld_np_slab = diagnose_mcica_clouds(
-        mc_full["pnua"].values, mc_full["pliqwcin"].values, mc_full["picewcin"].values, mc_full["psnowcin"].values,
-        mc_full["prlc_cf"].values, mc_full["prlc_cw"].values, mc_sfc["pglat"].values, mc_sfc["pglon"].values,
-        mc_full["psigma_qcw"].values, mc_full["pt"].values, mc_full["pap"].values,
-        nx_loc=msub, mcica_constants=mc, axis=1, chunks=2,
+        mc_full["pnua"].values,
+        mc_full["pliqwcin"].values,
+        mc_full["picewcin"].values,
+        mc_full["psnowcin"].values,
+        mc_full["prlc_cf"].values,
+        mc_full["prlc_cw"].values,
+        mc_sfc["pglat"].values,
+        mc_sfc["pglon"].values,
+        mc_full["psigma_qcw"].values,
+        mc_full["pt"].values,
+        mc_full["pap"].values,
+        nx_loc=msub,
+        mcica_constants=mc,
+        axis=1,
+        chunks=2,
     )
     for k in MCICA_KEYS:
         xr.testing.assert_allclose(mc_cld_ds[k], mc_cld_ref[k])
@@ -806,11 +991,23 @@ def test_xarray_fp_accessors_slabbed_budget_and_dask() -> None:
         np.testing.assert_allclose(mc_cld_np_slab[k], mc_cld_np_ref[k], equal_nan=True)
 
     mc_gen_ref = diagnose_mcica_generator(
-        mc_full["pzf"], mc_full["pnua"], mc_full["pavg_qlw"], mc_full["pavg_qiw"], mc_full["pavg_qsw"],
-        mc_sfc["pglat"], mc_sfc["pglon"], mc_full["prlc_cf"], mc_full["prlc_cw"], mc_full["psigma_qcw"],
-        nx_loc=msub, mcica_constants=mc, vertical_dim="level",
+        mc_full["pzf"],
+        mc_full["pnua"],
+        mc_full["pavg_qlw"],
+        mc_full["pavg_qiw"],
+        mc_full["pavg_qsw"],
+        mc_sfc["pglat"],
+        mc_sfc["pglon"],
+        mc_full["prlc_cf"],
+        mc_full["prlc_cw"],
+        mc_full["psigma_qcw"],
+        nx_loc=msub,
+        mcica_constants=mc,
+        vertical_dim="level",
     )
-    mc_gen_ds = mc_ds.fp.diagnose_mcica_generator(nx_loc=msub, mcica_constants=mc, vertical_dim="level")
+    mc_gen_ds = mc_ds.fp.diagnose_mcica_generator(
+        nx_loc=msub, mcica_constants=mc, vertical_dim="level"
+    )
     for k in MCICA_KEYS:
         xr.testing.assert_allclose(mc_gen_ds[k], mc_gen_ref[k])
 

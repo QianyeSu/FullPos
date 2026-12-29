@@ -8,12 +8,13 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 GOLDEN_DIR = REPO_ROOT / "tests" / "fixtures" / "golden"
-PHYSICS_CONVECTION_FIXTURE_PATH = GOLDEN_DIR / "openifs_cy49r1_physics_convection_v1.json"
+PHYSICS_CONVECTION_FIXTURE_PATH = (
+    GOLDEN_DIR / "openifs_cy49r1_physics_convection_v1.json"
+)
 EXPECTED_COMMIT = "cd4484bf471c6fb55c4c58e22846e837df9e9190"
 
 
@@ -82,16 +83,17 @@ def test_openifs_cy49r1_physics_convection_golden_fixture_valid() -> None:
     prov = payload["provenance"]
     assert prov["upstream_version"] == "CY49R1"
     assert prov["upstream_commit_sha"] == EXPECTED_COMMIT
-    assert prov["generated_by"] == "tools/golden_drivers/gen_openifs_cy49r1_convection.py"
     assert (
-        prov["routine_or_api"]
-        == "SUCUMF,SATUR,CUADJTQ,CUADJTQS,CUANCAPE2,CUININ,"
+        prov["generated_by"] == "tools/golden_drivers/gen_openifs_cy49r1_convection.py"
+    )
+    assert (
+        prov["routine_or_api"] == "SUCUMF,SATUR,CUADJTQ,CUADJTQS,CUANCAPE2,CUININ,"
         "CUBASEN,CUBASMCN,CUENTR,CUASCN,CUCCDIA,VDFEIS,VDFHGHTN,"
         "CULIGHT,CULINOX"
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_CONVECTION_FIXTURE_PATH)["cases"]
 
@@ -109,7 +111,9 @@ def _to_0idx(values: Any, no_level: int) -> np.ndarray:
 def test_golden_convection_constants_and_njkt_parity() -> None:
     if not _has_convection_native():
         pytest.skip("compiled fullpos._fullpos_rs convection extension not available")
-    ConvectionConstants, *_, compute_njkt_from_pressure, _cell_area = _import_convection_api()[:7]
+    ConvectionConstants, *_, compute_njkt_from_pressure, _cell_area = (
+        _import_convection_api()[:7]
+    )
 
     c_gold = _load_cases()["constants"]
     cc = ConvectionConstants()
@@ -131,10 +135,19 @@ def test_golden_convection_constants_and_njkt_parity() -> None:
         "rmincin",
         "rlmin",
     ):
-        assert np.isclose(getattr(cc, field), float(c_gold[field]), rtol=1e-12, atol=0.0)
+        assert np.isclose(
+            getattr(cc, field), float(c_gold[field]), rtol=1e-12, atol=0.0
+        )
 
-    assert np.isclose(cc.vdf_eis_sc_threshold_k, float(c_gold["reisthsc"]), rtol=1e-12, atol=0.0)
-    assert np.isclose(cc.ligh_linox_scaling, float(c_gold["rchem_linox_scaling"]), rtol=1e-12, atol=0.0)
+    assert np.isclose(
+        cc.vdf_eis_sc_threshold_k, float(c_gold["reisthsc"]), rtol=1e-12, atol=0.0
+    )
+    assert np.isclose(
+        cc.ligh_linox_scaling,
+        float(c_gold["rchem_linox_scaling"]),
+        rtol=1e-12,
+        atol=0.0,
+    )
     assert cc.lmfpen is bool(c_gold["lmfpen"])
     assert cc.lmfscv is bool(c_gold["lmfscv"])
     assert cc.lmfmid is bool(c_gold["lmfmid"])
@@ -144,7 +157,9 @@ def test_golden_convection_constants_and_njkt_parity() -> None:
     assert cc.lmfwetb is bool(c_gold["lmfwetb"])
     assert cc.ligh_cshape is bool(c_gold["lchem_cshape"])
 
-    njkt = compute_njkt_from_pressure(np.asarray(c_gold["njkt_18lev_p_ref"], dtype=np.float64))
+    njkt = compute_njkt_from_pressure(
+        np.asarray(c_gold["njkt_18lev_p_ref"], dtype=np.float64)
+    )
     njkt_gold = c_gold["njkt_18lev"]
     for idx in range(1, 9):
         assert getattr(njkt, f"njkt{idx}") == int(njkt_gold[f"njkt{idx}"]) - 1
@@ -191,7 +206,10 @@ def test_golden_cuancape2_parity(dtype: type[np.floating[Any]]) -> None:
             )
         assert res["p_depl"].dtype == dt
         np.testing.assert_allclose(
-            res["p_depl"], np.asarray(exp["p_depl"], dtype=np.float64), rtol=rtol, atol=atol_p
+            res["p_depl"],
+            np.asarray(exp["p_depl"], dtype=np.float64),
+            rtol=rtol,
+            atol=atol_p,
         )
 
 
@@ -257,11 +275,16 @@ def test_golden_cuinin_and_cubasen_parity(dtype: type[np.floating[Any]]) -> None
     ):
         assert env[py_key].dtype == dt
         np.testing.assert_allclose(
-            env[py_key], np.asarray(exp_ini[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+            env[py_key],
+            np.asarray(exp_ini[fort_key], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
     assert env["l_u"].dtype == dt
     np.testing.assert_array_equal(env["l_u"], np.zeros_like(env["l_u"]))
-    np.testing.assert_array_equal(env["klab"], np.asarray(exp_ini["klab"], dtype=np.uint8))
+    np.testing.assert_array_equal(
+        env["klab"], np.asarray(exp_ini["klab"], dtype=np.uint8)
+    )
 
     njkt = NjktLevels(
         njkt1=int(case["njkt1"]) - 1,
@@ -319,9 +342,15 @@ def test_golden_cuinin_and_cubasen_parity(dtype: type[np.floating[Any]]) -> None
                 atol=1.0 if (is_f32 and py_key in ("wu2_h", "cape")) else atol,
             )
         if not is_f32:
-            np.testing.assert_array_equal(base["ldcum"], np.asarray(exp_b["ldcum"], dtype=np.bool_))
-            np.testing.assert_array_equal(base["ldsc"], np.asarray(exp_b["ldsc"], dtype=np.bool_))
-            np.testing.assert_array_equal(base["klab"], np.asarray(exp_b["klab"], dtype=np.uint8))
+            np.testing.assert_array_equal(
+                base["ldcum"], np.asarray(exp_b["ldcum"], dtype=np.bool_)
+            )
+            np.testing.assert_array_equal(
+                base["ldsc"], np.asarray(exp_b["ldsc"], dtype=np.bool_)
+            )
+            np.testing.assert_array_equal(
+                base["klab"], np.asarray(exp_b["klab"], dtype=np.uint8)
+            )
             np.testing.assert_array_equal(
                 base["kcbot"], _to_0idx(exp_b["kcbot_1idx"], NO_LEVEL_U32)
             )
@@ -385,7 +414,9 @@ def test_golden_vdfhghtn_edmf_pbl_parity(dtype: type[np.floating[Any]]) -> None:
     )
     exp = case["golden"]
     assert res["kpbltype"].dtype == np.uint8
-    np.testing.assert_array_equal(res["kpbltype"], np.asarray(exp["kpbltype"], dtype=np.uint8))
+    np.testing.assert_array_equal(
+        res["kpbltype"], np.asarray(exp["kpbltype"], dtype=np.uint8)
+    )
     assert list(res["kpbltype"]) == [0, 1, 2, 3]
 
     for py_key, fort_key in (
@@ -410,14 +441,18 @@ def test_golden_vdfhghtn_edmf_pbl_parity(dtype: type[np.floating[Any]]) -> None:
             ("kcldbase", "kcldbase_1idx"),
             ("kcldtop", "kcldtop_1idx"),
         ):
-            np.testing.assert_array_equal(res[py_key], _to_0idx(exp[fort_key], NO_LEVEL_U32))
+            np.testing.assert_array_equal(
+                res[py_key], _to_0idx(exp[fort_key], NO_LEVEL_U32)
+            )
 
     # Default edmf_dry_mflx_exp=0.5 (IFS Part IV Eq. 3.38) yields strictly higher dry mflx aloft
     res_def = diagnose_edmf_pbl(*common_args, **common_kw)
     np.testing.assert_array_equal(res_def["kpbltype"], res["kpbltype"])
     np.testing.assert_allclose(res_def["zinv"], res["zinv"], rtol=0.0, atol=0.0)
     nlev = int(common_args[0].shape[0])
-    np.testing.assert_allclose(res_def["mflx"][nlev - 1], res["mflx"][nlev - 1], rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(
+        res_def["mflx"][nlev - 1], res["mflx"][nlev - 1], rtol=0.0, atol=0.0
+    )
 
     g = 9.80665
     zcons10 = 3.0 / (g * float(case["ptmst"]))
@@ -431,7 +466,12 @@ def test_golden_vdfhghtn_edmf_pbl_parity(dtype: type[np.floating[Any]]) -> None:
         if z_k < zinv_1:
             zmfmax = float(p_col1[k] - p_col1[k - 1]) * zcons10
             frac = 1.0 - z_k / zinv_1
-            expected_05 = min(mflx_bot_1 * (float(gh_col1[k]) / float(gh_col1[nlev - 1])) * (frac ** 0.5), zmfmax)
+            expected_05 = min(
+                mflx_bot_1
+                * (float(gh_col1[k]) / float(gh_col1[nlev - 1]))
+                * (frac**0.5),
+                zmfmax,
+            )
             np.testing.assert_allclose(
                 float(res_def["mflx"][k, 1]),
                 expected_05,
@@ -529,12 +569,18 @@ def test_golden_cuascn_and_cuccdia_parity(dtype: type[np.floating[Any]]) -> None
                 atol=5.0 if (is_f32 and py_key in ("mfu_s", "kine_u")) else atol,
             )
         if not is_f32:
-            np.testing.assert_array_equal(res["ktype"], np.asarray(exp["ktype"], dtype=np.uint8))
-            np.testing.assert_array_equal(res["ldcum"], np.asarray(exp["ldcum"], dtype=np.bool_))
+            np.testing.assert_array_equal(
+                res["ktype"], np.asarray(exp["ktype"], dtype=np.uint8)
+            )
+            np.testing.assert_array_equal(
+                res["ldcum"], np.asarray(exp["ldcum"], dtype=np.bool_)
+            )
             np.testing.assert_array_equal(
                 res["lscvflag"], np.asarray(exp["lscvflag"], dtype=np.bool_)
             )
-            np.testing.assert_array_equal(res["klab"], np.asarray(exp["klab"], dtype=np.uint8))
+            np.testing.assert_array_equal(
+                res["klab"], np.asarray(exp["klab"], dtype=np.uint8)
+            )
             np.testing.assert_array_equal(
                 res["kcbot"], _to_0idx(exp["kcbot_1idx"], NO_LEVEL_U32)
             )
@@ -581,7 +627,9 @@ def test_golden_cuascn_and_cuccdia_parity(dtype: type[np.floating[Any]]) -> None
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_golden_culight_all_8_modes_and_culinox_parity(dtype: type[np.floating[Any]]) -> None:
+def test_golden_culight_all_8_modes_and_culinox_parity(
+    dtype: type[np.floating[Any]],
+) -> None:
     if not _has_convection_native():
         pytest.skip("compiled fullpos._fullpos_rs convection extension not available")
     (
@@ -630,8 +678,12 @@ def test_golden_culight_all_8_modes_and_culinox_parity(dtype: type[np.floating[A
     configs: list[tuple[str, Any, str]] = [
         (LIGHTNING_MODES[m - 1], None, f"mode_{m}_lmfpen_true") for m in range(1, 9)
     ]
-    configs.append(("lopez2016", ConvectionConstants(lmfpen=False), "mode_6_lmfpen_false"))
-    configs.append(("lopez2005_v1", ConvectionConstants(lmfglac=False), "mode_1_lmfglac_false"))
+    configs.append(
+        ("lopez2016", ConvectionConstants(lmfpen=False), "mode_6_lmfpen_false")
+    )
+    configs.append(
+        ("lopez2005_v1", ConvectionConstants(lmfglac=False), "mode_1_lmfglac_false")
+    )
 
     for mode_name, cc, gold_key in configs:
         res = diagnose_lightning(
@@ -656,7 +708,9 @@ def test_golden_culight_all_8_modes_and_culinox_parity(dtype: type[np.floating[A
             axis=0,
         )
         exp = case["culight_golden"][gold_key]
-        np.testing.assert_array_equal(res["ldlinox"], np.asarray(exp["ldlinox"], dtype=np.bool_))
+        np.testing.assert_array_equal(
+            res["ldlinox"], np.asarray(exp["ldlinox"], dtype=np.bool_)
+        )
         for py_key, fort_key in (
             ("flash_total", "pligh_tot"),
             ("flash_ctg", "pligh_ctg"),
@@ -669,7 +723,10 @@ def test_golden_culight_all_8_modes_and_culinox_parity(dtype: type[np.floating[A
         ):
             assert res[py_key].dtype == dt
             np.testing.assert_allclose(
-                res[py_key], np.asarray(exp[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+                res[py_key],
+                np.asarray(exp[fort_key], dtype=np.float64),
+                rtol=rtol,
+                atol=atol,
             )
 
     # CULINOX: Ott2010 (all 4 regimes) & Tm5CShape
@@ -696,7 +753,10 @@ def test_golden_culight_all_8_modes_and_culinox_parity(dtype: type[np.floating[A
             axis=0,
         )
         exp_nox = case["culinox_golden"][profile_mode]
-        for py_key, fort_key in (("no_emission_3d", "pnoemi"), ("no_emission_2d", "pnoemi2d")):
+        for py_key, fort_key in (
+            ("no_emission_3d", "pnoemi"),
+            ("no_emission_2d", "pnoemi2d"),
+        ):
             assert nox[py_key].dtype == dt
             np.testing.assert_allclose(
                 nox[py_key],
@@ -776,18 +836,18 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
         njkt4=int(ccase["njkt4"]) - 1,
     )
     cape_chunked = diagnose_cape_cin(
-        xr.DataArray(np.asarray(ccase["pap"], dtype=np.float64), dims=("level", "column")).chunk(
-            {"column": 2}
-        ),
+        xr.DataArray(
+            np.asarray(ccase["pap"], dtype=np.float64), dims=("level", "column")
+        ).chunk({"column": 2}),
         xr.DataArray(
             np.asarray(ccase["paph"], dtype=np.float64), dims=("half_level", "column")
         ).chunk({"column": 2}),
-        xr.DataArray(np.asarray(ccase["pt"], dtype=np.float64), dims=("level", "column")).chunk(
-            {"column": 2}
-        ),
-        xr.DataArray(np.asarray(ccase["pq"], dtype=np.float64), dims=("level", "column")).chunk(
-            {"column": 2}
-        ),
+        xr.DataArray(
+            np.asarray(ccase["pt"], dtype=np.float64), dims=("level", "column")
+        ).chunk({"column": 2}),
+        xr.DataArray(
+            np.asarray(ccase["pq"], dtype=np.float64), dims=("level", "column")
+        ).chunk({"column": 2}),
         njkt=njkt,
         vertical_dim="level",
         half_level_dim="half_level",
@@ -803,20 +863,22 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
 
     # 2. Chunked EDMF PBL parity
     vcase = cases["vdfhghtn"]
-    vnjkt = NjktLevels(**{f"njkt{i}": int(vcase["njkt"][f"njkt{i}"]) - 1 for i in range(1, 9)})
+    vnjkt = NjktLevels(
+        **{f"njkt{i}": int(vcase["njkt"][f"njkt{i}"]) - 1 for i in range(1, 9)}
+    )
     pbl_chunked = diagnose_edmf_pbl(
-        xr.DataArray(np.asarray(vcase["ptm1"], dtype=np.float64), dims=("level", "column")).chunk(
-            {"column": 2}
-        ),
-        xr.DataArray(np.asarray(vcase["pqm1"], dtype=np.float64), dims=("level", "column")).chunk(
-            {"column": 2}
-        ),
-        xr.DataArray(np.asarray(vcase["pum1"], dtype=np.float64), dims=("level", "column")).chunk(
-            {"column": 2}
-        ),
-        xr.DataArray(np.asarray(vcase["pvm1"], dtype=np.float64), dims=("level", "column")).chunk(
-            {"column": 2}
-        ),
+        xr.DataArray(
+            np.asarray(vcase["ptm1"], dtype=np.float64), dims=("level", "column")
+        ).chunk({"column": 2}),
+        xr.DataArray(
+            np.asarray(vcase["pqm1"], dtype=np.float64), dims=("level", "column")
+        ).chunk({"column": 2}),
+        xr.DataArray(
+            np.asarray(vcase["pum1"], dtype=np.float64), dims=("level", "column")
+        ).chunk({"column": 2}),
+        xr.DataArray(
+            np.asarray(vcase["pvm1"], dtype=np.float64), dims=("level", "column")
+        ).chunk({"column": 2}),
         xr.DataArray(
             np.asarray(vcase["papm1"], dtype=np.float64), dims=("level", "column")
         ).chunk({"column": 2}),
@@ -829,21 +891,21 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
         xr.DataArray(
             np.asarray(vcase["pgeoh"], dtype=np.float64), dims=("half_level", "column")
         ).chunk({"column": 2}),
-        xr.DataArray(np.asarray(vcase["pblh"], dtype=np.float64), dims=("column",)).chunk(
-            {"column": 2}
-        ),
-        xr.DataArray(np.asarray(vcase["pkmfl"], dtype=np.float64), dims=("column",)).chunk(
-            {"column": 2}
-        ),
-        xr.DataArray(np.asarray(vcase["pkhfl"], dtype=np.float64), dims=("column",)).chunk(
-            {"column": 2}
-        ),
-        xr.DataArray(np.asarray(vcase["pkqfl"], dtype=np.float64), dims=("column",)).chunk(
-            {"column": 2}
-        ),
-        xr.DataArray(np.asarray(vcase["ldland"], dtype=np.bool_), dims=("column",)).chunk(
-            {"column": 2}
-        ),
+        xr.DataArray(
+            np.asarray(vcase["pblh"], dtype=np.float64), dims=("column",)
+        ).chunk({"column": 2}),
+        xr.DataArray(
+            np.asarray(vcase["pkmfl"], dtype=np.float64), dims=("column",)
+        ).chunk({"column": 2}),
+        xr.DataArray(
+            np.asarray(vcase["pkhfl"], dtype=np.float64), dims=("column",)
+        ).chunk({"column": 2}),
+        xr.DataArray(
+            np.asarray(vcase["pkqfl"], dtype=np.float64), dims=("column",)
+        ).chunk({"column": 2}),
+        xr.DataArray(
+            np.asarray(vcase["ldland"], dtype=np.bool_), dims=("column",)
+        ).chunk({"column": 2}),
         slgsm1=xr.DataArray(
             np.asarray(vcase["pslgsm1"], dtype=np.float64), dims=("level", "column")
         ).chunk({"column": 2}),
@@ -869,28 +931,42 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
     hdims = ("half_level", "column")
     cdims = ("column",)
     lig_chunked = diagnose_lightning(
-        xr.DataArray(np.asarray(lcase["pap"], dtype=np.float64), dims=dims).chunk({"column": 3}),
-        xr.DataArray(np.asarray(lcase["paph"], dtype=np.float64), dims=hdims).chunk({"column": 3}),
+        xr.DataArray(np.asarray(lcase["pap"], dtype=np.float64), dims=dims).chunk(
+            {"column": 3}
+        ),
+        xr.DataArray(np.asarray(lcase["paph"], dtype=np.float64), dims=hdims).chunk(
+            {"column": 3}
+        ),
         xr.DataArray(np.asarray(lcase["paphi"], dtype=np.float64), dims=hdims).chunk(
             {"column": 3}
         ),
         xr.DataArray(np.asarray(lcase["paphif"], dtype=np.float64), dims=dims).chunk(
             {"column": 3}
         ),
-        xr.DataArray(np.asarray(lcase["pt"], dtype=np.float64), dims=dims).chunk({"column": 3}),
-        xr.DataArray(np.asarray(lcase["plu"], dtype=np.float64), dims=dims).chunk({"column": 3}),
-        xr.DataArray(np.asarray(lcase["pmfu"], dtype=np.float64), dims=dims).chunk({"column": 3}),
+        xr.DataArray(np.asarray(lcase["pt"], dtype=np.float64), dims=dims).chunk(
+            {"column": 3}
+        ),
+        xr.DataArray(np.asarray(lcase["plu"], dtype=np.float64), dims=dims).chunk(
+            {"column": 3}
+        ),
+        xr.DataArray(np.asarray(lcase["pmfu"], dtype=np.float64), dims=dims).chunk(
+            {"column": 3}
+        ),
         xr.DataArray(np.asarray(lcase["pfplcl"], dtype=np.float64), dims=hdims).chunk(
             {"column": 3}
         ),
         xr.DataArray(np.asarray(lcase["pfplcn"], dtype=np.float64), dims=hdims).chunk(
             {"column": 3}
         ),
-        xr.DataArray(np.asarray(lcase["pgaw"], dtype=np.float64), dims=cdims).chunk({"column": 3}),
+        xr.DataArray(np.asarray(lcase["pgaw"], dtype=np.float64), dims=cdims).chunk(
+            {"column": 3}
+        ),
         xr.DataArray(np.asarray(lcase["pcape"], dtype=np.float64), dims=cdims).chunk(
             {"column": 3}
         ),
-        xr.DataArray(np.asarray(lcase["ldcum"], dtype=np.bool_), dims=cdims).chunk({"column": 3}),
+        xr.DataArray(np.asarray(lcase["ldcum"], dtype=np.bool_), dims=cdims).chunk(
+            {"column": 3}
+        ),
         xr.DataArray(np.asarray(lcase["ldland"], dtype=np.bool_), dims=cdims).chunk(
             {"column": 3}
         ),
@@ -900,9 +976,9 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
         xr.DataArray(_to_0idx(lcase["kctop_1idx"], NO_LEVEL_U32), dims=cdims).chunk(
             {"column": 3}
         ),
-        pqpfroz=xr.DataArray(np.asarray(lcase["pqpfroz"], dtype=np.float64), dims=dims).chunk(
-            {"column": 3}
-        ),
+        pqpfroz=xr.DataArray(
+            np.asarray(lcase["pqpfroz"], dtype=np.float64), dims=dims
+        ).chunk({"column": 3}),
         mode="lopez2016",
         vertical_dim="level",
         half_level_dim="half_level",
@@ -917,14 +993,18 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
         xr.DataArray(np.asarray(lcase["pgelat"], dtype=np.float64), dims=cdims).chunk(
             {"column": 3}
         ),
-        xr.DataArray(np.asarray(lcase["paph"], dtype=np.float64), dims=hdims).chunk({"column": 3}),
+        xr.DataArray(np.asarray(lcase["paph"], dtype=np.float64), dims=hdims).chunk(
+            {"column": 3}
+        ),
         xr.DataArray(np.asarray(lcase["paphi"], dtype=np.float64), dims=hdims).chunk(
             {"column": 3}
         ),
         xr.DataArray(np.asarray(lcase["paphif"], dtype=np.float64), dims=dims).chunk(
             {"column": 3}
         ),
-        xr.DataArray(np.asarray(lcase["pt"], dtype=np.float64), dims=dims).chunk({"column": 3}),
+        xr.DataArray(np.asarray(lcase["pt"], dtype=np.float64), dims=dims).chunk(
+            {"column": 3}
+        ),
         xr.DataArray(np.asarray(lcase["ldland"], dtype=np.bool_), dims=cdims).chunk(
             {"column": 3}
         ),
@@ -934,14 +1014,16 @@ def test_golden_physics_convection_xarray_chunked_parity() -> None:
         xr.DataArray(_to_0idx(lcase["kctop_1idx"], NO_LEVEL_U32), dims=cdims).chunk(
             {"column": 3}
         ),
-        xr.DataArray(np.asarray(mode6["pligh_tot"], dtype=np.float64), dims=cdims).chunk(
-            {"column": 3}
-        ),
-        xr.DataArray(np.asarray(mode6["pligh_ctg"], dtype=np.float64), dims=cdims).chunk(
-            {"column": 3}
-        ),
+        xr.DataArray(
+            np.asarray(mode6["pligh_tot"], dtype=np.float64), dims=cdims
+        ).chunk({"column": 3}),
+        xr.DataArray(
+            np.asarray(mode6["pligh_ctg"], dtype=np.float64), dims=cdims
+        ).chunk({"column": 3}),
         profile_mode="ott2010",
-        conv_constants=ConvectionConstants(ligh_linox_scaling=float(lcase["culinox_scaling"])),
+        conv_constants=ConvectionConstants(
+            ligh_linox_scaling=float(lcase["culinox_scaling"])
+        ),
         vertical_dim="level",
         half_level_dim="half_level",
         chunks={"column": 3},

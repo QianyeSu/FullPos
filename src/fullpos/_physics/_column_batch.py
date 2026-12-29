@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from functools import partial
-import math
 from typing import Any
 
 import numpy as np
@@ -35,17 +35,18 @@ from ._dispatch import (
     _merge_budget_policy,
     _pack_boxed_tuple,
     _pack_vertical_2d,
-    _plan_eager_leading_slabs,
     _resolve_column_primary,
     _resolve_work_dtype,
     _restore_3d_from_2d,
     _run_eager_column_slabs,
-    _slice_3d_block,
     _to_lazy_block_array,
     _unpack_boxed_slot,
     _unpack_vertical_2d,
     _validate_shared_dataarray_coords,
     preserve_coords,
+)
+from ._dispatch import (
+    _plan_eager_leading_slabs as _plan_eager_leading_slabs,
 )
 
 _BOOL_DTYPE = np.dtype(np.bool_)
@@ -78,7 +79,9 @@ _restore_3d_from_col_lev = partial(_unpack_vertical_2d, layout="col_lev")
 
 def _normalize_nonneg_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{name} must be a non-negative integer, got {type(value).__name__!r}")
+        raise TypeError(
+            f"{name} must be a non-negative integer, got {type(value).__name__!r}"
+        )
     out = int(value)
     if out < 0:
         raise ValueError(f"{name} must be >= 0, got {out}")
@@ -108,9 +111,13 @@ def _raw_chunk_sizes(item: Any) -> tuple[tuple[Any, ...], ...] | None:
     if item is None:
         return None
     if is_dataarray(item) and is_dask_array(item.data):
-        return tuple(tuple(x if math.isnan(x) else int(x) for x in c) for c in item.data.chunks)
+        return tuple(
+            tuple(x if math.isnan(x) else int(x) for x in c) for c in item.data.chunks
+        )
     if is_dask_array(item):
-        return tuple(tuple(x if math.isnan(x) else int(x) for x in c) for c in item.chunks)
+        return tuple(
+            tuple(x if math.isnan(x) else int(x) for x in c) for c in item.chunks
+        )
     return None
 
 
@@ -208,7 +215,9 @@ def _rechunk_single_block_axes(
     arr: Any, axis_pairs: Sequence[tuple[int, tuple[Any, ...]]]
 ) -> Any:
     updates = {
-        ax: -1 for ax, target in axis_pairs if len(target) == 1 and len(arr.chunks[ax]) != 1
+        ax: -1
+        for ax, target in axis_pairs
+        if len(target) == 1 and len(arr.chunks[ax]) != 1
     }
     return arr.rechunk(updates) if updates else arr
 
@@ -238,10 +247,16 @@ def _build_unknown_chunk_outputs(
     )
     primary_ndim = len(primary.shape)
     sp_axes = [ax for ax in range(primary_ndim) if ax != v_axis]
-    expand_idx = tuple(None if ax == v_axis else slice(None) for ax in range(primary_ndim))
+    expand_idx = tuple(
+        None if ax == v_axis else slice(None) for ax in range(primary_ndim)
+    )
     full_chunks = (*sp_chunks[:v_axis], (nlev,), *sp_chunks[v_axis:])
     half_chunks = (*sp_chunks[:v_axis], (nlev + 1,), *sp_chunks[v_axis:])
-    pack_chunks = (*tuple((1,) * len(c) for c in sp_chunks[:v_axis]), (1,), *tuple((1,) * len(c) for c in sp_chunks[v_axis:]))
+    pack_chunks = (
+        *tuple((1,) * len(c) for c in sp_chunks[:v_axis]),
+        (1,),
+        *tuple((1,) * len(c) for c in sp_chunks[v_axis:]),
+    )
     axis_targets_nd = [(ax, sp_chunks[sp_i]) for sp_i, ax in enumerate(sp_axes)]
     axis_targets_sfc = [(sp_i, sp_chunks[sp_i]) for sp_i in range(len(sp_axes))]
 
@@ -255,7 +270,9 @@ def _build_unknown_chunk_outputs(
             return False, None
         raw = item.data if is_dataarray(item) else item
         if is_dask_array(raw):
-            rechunked = raw.rechunk({v_axis: -1}) if len(raw.chunks[v_axis]) != 1 else raw
+            rechunked = (
+                raw.rechunk({v_axis: -1}) if len(raw.chunks[v_axis]) != 1 else raw
+            )
             rechunked = _rechunk_single_block_axes(rechunked, axis_targets_nd)
             slot = len(lazy_slots)
             lazy_slots.append(rechunked)
@@ -339,10 +356,19 @@ def _build_unknown_chunk_outputs(
             ]
 
         def _slice_eager_sfc(arr: np.ndarray) -> np.ndarray:
-            if not sp_axes or arr.ndim == 0 or (arr.size == 1 and math.prod(blk_sp) > 1):
+            if (
+                not sp_axes
+                or arr.ndim == 0
+                or (arr.size == 1 and math.prod(blk_sp) > 1)
+            ):
                 return arr
             if arr.ndim == len(sp_axes):
-                return arr[tuple(_slice_axis(ax, int(arr.shape[sp_i])) for sp_i, ax in enumerate(sp_axes))]
+                return arr[
+                    tuple(
+                        _slice_axis(ax, int(arr.shape[sp_i]))
+                        for sp_i, ax in enumerate(sp_axes)
+                    )
+                ]
             return arr
 
         blk_full = [
@@ -424,7 +450,9 @@ def _build_lazy_outputs(
     import dask
     import dask.array as lazy_da
 
-    resolved = _resolve_known_spatial_chunks(primary, v_axis, full_specs, half_specs, sfc_specs)
+    resolved = _resolve_known_spatial_chunks(
+        primary, v_axis, full_specs, half_specs, sfc_specs
+    )
     if resolved is None:
         return _build_unknown_chunk_outputs(
             primary,
@@ -487,7 +515,9 @@ def _build_lazy_outputs(
             else:
                 out_shape = blk_sp
             tile = lazy_da.from_delayed(
-                d_outs[out_i], shape=out_shape, dtype=_dtype_from_kind(okind, work_dtype)
+                d_outs[out_i],
+                shape=out_shape,
+                dtype=_dtype_from_kind(okind, work_dtype),
             )
             grid = tile_grids[key]
             if grid.ndim == 0:
@@ -562,7 +592,9 @@ def _wrap_column_outputs(
                 )
             else:
                 out_vdim = ph_vdim or f"{vdim}_half"
-                out_dims = tuple(out_vdim if str(d) == vdim else str(d) for d in primary.dims)
+                out_dims = tuple(
+                    out_vdim if str(d) == vdim else str(d) for d in primary.dims
+                )
                 coords = {k: v for k, v in primary.coords.items() if vdim not in v.dims}
                 da_attrs: dict[str, Any] = {}
                 if keep_attrs:
@@ -618,7 +650,9 @@ def run_multi_field_column_op(
 ) -> dict[str, Any]:
     """Run a multi-field 3D/2D column physics operator with lazy Dask or 1x slabbed execution."""
     if layout not in ("lev_col", "col_lev"):
-        raise ValueError(f"unsupported column layout {layout!r}; expected 'lev_col' or 'col_lev'")
+        raise ValueError(
+            f"unsupported column layout {layout!r}; expected 'lev_col' or 'col_lev'"
+        )
 
     eff_budget = _merge_budget_policy(budget, policy)
     primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev = (
@@ -639,13 +673,19 @@ def run_multi_field_column_op(
         else primary_shape
     )
     aligned_full: list[tuple[str, Any, str]] = [
-        (name, None if val is None else _align_3d_input(primary, val, full_shape, name), dkind)
+        (
+            name,
+            None if val is None else _align_3d_input(primary, val, full_shape, name),
+            dkind,
+        )
         for name, val, dkind in full_items
     ]
 
     aligned_half: list[tuple[str, Any, str]] = []
     half_template: Any = primary if (primary_is_half and is_da) else None
-    ph_vdim_resolved: str | None = vdim if (primary_is_half and is_da) else half_level_dim
+    ph_vdim_resolved: str | None = (
+        vdim if (primary_is_half and is_da) else half_level_dim
+    )
     for name, val, dkind in half_items:
         if val is None:
             aligned_half.append((name, None, dkind))
@@ -747,12 +787,16 @@ def run_multi_field_column_op(
     }
 
     all_inputs = [
-        it for _, it, _ in (*aligned_full, *aligned_half, *aligned_sfc) if it is not None
+        it
+        for _, it, _ in (*aligned_full, *aligned_half, *aligned_sfc)
+        if it is not None
     ]
     has_lazy = any(_has_lazy_storage(item) for item in all_inputs)
 
     to_2d = _chunk_to_col_lev if layout == "col_lev" else _chunk_to_2d
-    restore_3d = _restore_3d_from_col_lev if layout == "col_lev" else _restore_3d_from_2d
+    restore_3d = (
+        _restore_3d_from_col_lev if layout == "col_lev" else _restore_3d_from_2d
+    )
 
     def _run_block(
         blk_full: Sequence[Any],
@@ -761,20 +805,28 @@ def run_multi_field_column_op(
         blk_v_axis: int,
         blk_spatial: tuple[int, ...],
     ) -> tuple[np.ndarray, ...]:
-        budget_ctx = resource_budget(eff_budget) if eff_budget is not None else nullcontext()
+        budget_ctx = (
+            resource_budget(eff_budget) if eff_budget is not None else nullcontext()
+        )
         with budget_ctx, scoped_threads(num_threads):
             full_2d = {
-                name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
+                name: to_2d(
+                    np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype)
+                )
                 for (name, _, dkind), arr in zip(aligned_full, blk_full)
                 if arr is not None
             }
             half_2d = {
-                name: to_2d(np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype))
+                name: to_2d(
+                    np.asarray(arr), blk_v_axis, _dtype_from_kind(dkind, work_dtype)
+                )
                 for (name, _, dkind), arr in zip(aligned_half, blk_half)
                 if arr is not None
             }
             sfc_1d = {
-                name: _extract_sfc_flat(arr, _dtype_from_kind(dkind, work_dtype), blk_spatial)
+                name: _extract_sfc_flat(
+                    arr, _dtype_from_kind(dkind, work_dtype), blk_spatial
+                )
                 for (name, _, dkind), arr in zip(aligned_sfc, blk_sfc)
                 if arr is not None
             }

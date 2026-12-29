@@ -22,7 +22,6 @@ regridding between arbitrary Gaussian grids and tilted/stretched Schmidt poles:
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, overload
 
@@ -45,10 +44,12 @@ from ._resource_budget import (
 )
 from ._spectral_common import (
     _default_fit_ntrunc,
-    _ensure_grid as _ensure_spectral_grid,
     _infer_ntrunc_from_nspec2,
     _max_gaussian_ntrunc,
     _normalize_missing_policy,
+)
+from ._spectral_common import (
+    _ensure_grid as _ensure_spectral_grid,
 )
 from ._xarray_compat import import_xarray, is_dask_array, is_dataarray
 from .grids import GaussianGrid
@@ -108,7 +109,9 @@ def _ensure_grid(grid: str | GaussianGrid) -> GaussianGrid:
     return _ensure_spectral_grid(grid, context="Schmidt transforms")
 
 
-def _validate_schmidt_params(rstret: float, lon_p: float, lat_p: float) -> tuple[float, float, float]:
+def _validate_schmidt_params(
+    rstret: float, lon_p: float, lat_p: float
+) -> tuple[float, float, float]:
     c = float(rstret)
     lp = float(lon_p)
     latp = float(lat_p)
@@ -228,13 +231,17 @@ def _schmidt_spectral_cost_profile(
     fixed = _analytic_spectral_plan_footprint_bytes(_native_pl(grid), int(trunc))
     max_nlat = int(grid.nlat)
     if tgt_grid is not None:
-        fixed += _analytic_spectral_plan_footprint_bytes(_native_pl(tgt_grid), int(trunc))
+        fixed += _analytic_spectral_plan_footprint_bytes(
+            _native_pl(tgt_grid), int(trunc)
+        )
         max_nlat = max(max_nlat, int(tgt_grid.nlat))
     nspec2 = (int(trunc) + 1) * (int(trunc) + 2)
     per_level = max(1, max_nlat) * 16 * max(1, int(n_active_fields)) + nspec2 * 8 * max(
         1, int(n_active_fields)
     )
-    out_state = max(1, max_nlat) * max(1, int(trunc) + 1) * 16 * max(1, int(n_active_fields))
+    out_state = (
+        max(1, max_nlat) * max(1, int(trunc) + 1) * 16 * max(1, int(n_active_fields))
+    )
     return OperatorCostProfile(
         name=name,
         fixed_table_bytes=max(0, int(fixed)),
@@ -261,7 +268,9 @@ def _resolve_schmidt_chunk_size(
     if nfields <= 1:
         _validate_chunk_size_arg(chunk_size, 1)
         return 1
-    est_bytes = eff_n * max(1, int(ncol)) * max(1, int(itemsize)) * max(1, int(n_active_fields))
+    est_bytes = (
+        eff_n * max(1, int(ncol)) * max(1, int(itemsize)) * max(1, int(n_active_fields))
+    )
     if storage_chunk_levels is None and can_monolithic_auto_slab(
         nfield=eff_n,
         chunk_size=chunk_size,
@@ -392,8 +401,19 @@ def _prepare_grid_view(
     leading_shape = tuple(
         s if (isinstance(s, float) and math.isnan(s)) else int(s) for s in raw_lead
     )
-    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
-    return moved, leading_shape, orig_axes, inv_perm, work_dtype, expected_shape, da, is_dask
+    work_dtype = (
+        np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+    )
+    return (
+        moved,
+        leading_shape,
+        orig_axes,
+        inv_perm,
+        work_dtype,
+        expected_shape,
+        da,
+        is_dask,
+    )
 
 
 def _align_wind_dataarrays(u: Any, v: Any) -> tuple[Any, Any]:
@@ -428,7 +448,9 @@ def _prepare_spectral_view(
         moved = arr.transpose(*perm)
     else:
         moved = np.moveaxis(arr, ax, -1)
-    work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+    work_dtype = (
+        np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+    )
     lead_shape = tuple(int(s) for s in moved.shape[:-1])
     return moved, lead_shape, ax, work_dtype, da, is_dask
 
@@ -450,7 +472,9 @@ def _extract_slab(
             slab = np.ascontiguousarray(slab, dtype=work_dtype)
         return slab, scratch
     if len(leading_shape) <= 1:
-        slab = np.ascontiguousarray(moved[start:stop], dtype=work_dtype).reshape((cnt, in_cols))
+        slab = np.ascontiguousarray(moved[start:stop], dtype=work_dtype).reshape(
+            (cnt, in_cols)
+        )
         return slab, scratch
     if scratch is None or scratch.shape[0] < cnt or scratch.shape[1] != in_cols:
         scratch = np.empty((cnt, in_cols), dtype=work_dtype)
@@ -467,7 +491,11 @@ def _ensure_contiguous_2d(
     cols: int,
     work_dtype: np.dtype,
 ) -> np.ndarray:
-    c = arr if (arr.dtype == work_dtype and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=work_dtype)
+    c = (
+        arr
+        if (arr.dtype == work_dtype and arr.flags.c_contiguous)
+        else np.ascontiguousarray(arr, dtype=work_dtype)
+    )
     return c.reshape((nfields, cols))
 
 
@@ -487,17 +515,25 @@ def _run_slabbed_fields(
     out_shape = leading_shape + (out_cols,)
     with scoped_threads(num_threads):
         if nfields == 0:
-            return tuple(np.empty(out_shape, dtype=work_dtype) for _ in range(n_outputs))
+            return tuple(
+                np.empty(out_shape, dtype=work_dtype) for _ in range(n_outputs)
+            )
         if eff_chunk >= nfields or nfields <= 1:
-            flat_ins = tuple(_ensure_contiguous_2d(a, nfields, in_cols, work_dtype) for a in inputs)
+            flat_ins = tuple(
+                _ensure_contiguous_2d(a, nfields, in_cols, work_dtype) for a in inputs
+            )
             if missing_policy is not None:
                 for arr_in in flat_ins:
                     _check_missing(arr_in, missing_policy)
             raw_outs = kernel_fn(*flat_ins)
             outs = raw_outs if n_outputs > 1 else (raw_outs,)
-            return tuple(np.asarray(o, dtype=work_dtype).reshape(out_shape) for o in outs)
+            return tuple(
+                np.asarray(o, dtype=work_dtype).reshape(out_shape) for o in outs
+            )
 
-        out_flats = tuple(np.empty((nfields, out_cols), dtype=work_dtype) for _ in range(n_outputs))
+        out_flats = tuple(
+            np.empty((nfields, out_cols), dtype=work_dtype) for _ in range(n_outputs)
+        )
         scratches: list[np.ndarray | None] = [None] * len(inputs)
         for start, stop in _chunk_slices(nfields, eff_chunk):
             slabs: list[np.ndarray] = []
@@ -512,7 +548,9 @@ def _run_slabbed_fields(
             outs = raw_outs if n_outputs > 1 else (raw_outs,)
             cnt = stop - start
             for out_flat, out_c in zip(out_flats, outs, strict=True):
-                out_flat[start:stop] = np.asarray(out_c, dtype=work_dtype).reshape((cnt, out_cols))
+                out_flat[start:stop] = np.asarray(out_c, dtype=work_dtype).reshape(
+                    (cnt, out_cols)
+                )
         return tuple(o.reshape(out_shape) for o in out_flats)
 
 
@@ -613,8 +651,16 @@ def _map_blocks_schmidt_pair(
 ) -> tuple[Any, Any]:
     import dask.array as dask_da
 
-    u_d_in = u_raw if is_dask_array(u_raw) else dask_da.from_array(np.asarray(u_raw), chunks=-1)
-    v_d_in = v_raw if is_dask_array(v_raw) else dask_da.from_array(np.asarray(v_raw), chunks=-1)
+    u_d_in = (
+        u_raw
+        if is_dask_array(u_raw)
+        else dask_da.from_array(np.asarray(u_raw), chunks=-1)
+    )
+    v_d_in = (
+        v_raw
+        if is_dask_array(v_raw)
+        else dask_da.from_array(np.asarray(v_raw), chunks=-1)
+    )
     u_ready = _rechunk_for_schmidt(u_d_in, src_hndim, eff_chunk)
     v_ready = v_d_in.rechunk(u_ready.chunks)
     lead_chunks = u_ready.chunks if src_hndim == 0 else u_ready.chunks[:-src_hndim]
@@ -653,7 +699,9 @@ def _build_schmidt_fit_da(
     src_axes_set = set(orig_axes)
     leading_dims = [d for i, d in enumerate(src_dims) if i not in src_axes_set]
     coords = _leading_coords(da, leading_dims)
-    out_arr = _move_horizontal_from_end(out_nd, (nspec2,), orig_axes, source_horizontal_ndim)
+    out_arr = _move_horizontal_from_end(
+        out_nd, (nspec2,), orig_axes, source_horizontal_ndim
+    )
     out_dims = _splice_replaced_dims(src_dims, orig_axes, ("spectral",))
     attrs = clear_grid_grib_attrs(da.attrs)
     for k in ("gridType", "N", "Nside", "orderingConvention", "pl", "numberOfPoints"):
@@ -668,7 +716,9 @@ def _build_schmidt_fit_da(
         attrs,
         f"schmidt_spectral_fit(grid={grid.name}, ntrunc={trunc}, rstret={rstret}, lon_p={lon_p}, lat_p={lat_p})",
     )
-    return xr.DataArray(out_arr, dims=out_dims, coords=coords, attrs=attrs, name=da.name)
+    return xr.DataArray(
+        out_arr, dims=out_dims, coords=coords, attrs=attrs, name=da.name
+    )
 
 
 def _build_schmidt_target_da(
@@ -687,7 +737,9 @@ def _build_schmidt_target_da(
     xr = import_xarray()
     target_shape = _horizontal_shape(target_grid)
     # Place target horizontal dims where source horizontal dims were.
-    out_arr = _move_horizontal_from_end(data_np, target_shape, orig_axes, source_horizontal_ndim)
+    out_arr = _move_horizontal_from_end(
+        data_np, target_shape, orig_axes, source_horizontal_ndim
+    )
 
     src_dims = [str(d) for d in template.dims]
     src_axes_set = set(orig_axes)
@@ -727,12 +779,16 @@ def _build_schmidt_target_da(
         coords["longitude"] = (("longitude",), lon_1d, dict(_LON_ATTRS))
     else:
         target_dims = ("y", "x")
-        lat_comp = np.asarray(coords_native["lat_comp"], dtype=np.float64).reshape(
-            target_grid.nlat, target_grid.work_nlon
-        )[:, 0].copy()
-        lon_comp = np.asarray(coords_native["lon_comp"], dtype=np.float64).reshape(
-            target_grid.nlat, target_grid.work_nlon
-        )[0, :].copy()
+        lat_comp = (
+            np.asarray(coords_native["lat_comp"], dtype=np.float64)
+            .reshape(target_grid.nlat, target_grid.work_nlon)[:, 0]
+            .copy()
+        )
+        lon_comp = (
+            np.asarray(coords_native["lon_comp"], dtype=np.float64)
+            .reshape(target_grid.nlat, target_grid.work_nlon)[0, :]
+            .copy()
+        )
         coords["y"] = (
             ("y",),
             lat_comp,
@@ -770,7 +826,9 @@ def _build_schmidt_target_da(
     da_name = template.name
     if da_name and name_suffix:
         da_name = f"{da_name}{name_suffix}"
-    return xr.DataArray(out_arr, dims=out_dims, coords=coords, attrs=attrs, name=da_name)
+    return xr.DataArray(
+        out_arr, dims=out_dims, coords=coords, attrs=attrs, name=da_name
+    )
 
 
 def schmidt_map_factor(
@@ -813,7 +871,9 @@ def schmidt_map_factor(
 
     if lon is None or lat is None:
         raise ValueError("must provide either grid or both lon and lat")
-    lon_arr, lat_arr = np.broadcast_arrays(np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64))
+    lon_arr, lat_arr = np.broadcast_arrays(
+        np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64)
+    )
     fn_pts = _load_native_fn("schmidt_map_factor_points")
     out = fn_pts(
         np.ascontiguousarray(lon_arr, dtype=np.float64),
@@ -859,21 +919,54 @@ def schmidt_coordinates(
         raw = fn(_native_pl(g), rstret=c, lon_p=lp, lat_p=latp)
         shape = _horizontal_shape(g)
         result = {
-            k: np.asarray(v, dtype=np.float64).reshape(shape)
-            for k, v in raw.items()
+            k: np.asarray(v, dtype=np.float64).reshape(shape) for k, v in raw.items()
         }
         if not as_dataset:
             return result
         xr = import_xarray()
         dims = ("values",) if g.is_reduced else ("y", "x")
         data_vars = {
-            "lon_geo": (dims, result["lon_geo"], {"units": "degrees_east", "standard_name": "longitude"}),
-            "lat_geo": (dims, result["lat_geo"], {"units": "degrees_north", "standard_name": "latitude"}),
-            "lon_comp": (dims, result["lon_comp"], {"units": "degrees_east", "long_name": "computational Schmidt longitude"}),
-            "lat_comp": (dims, result["lat_comp"], {"units": "degrees_north", "long_name": "computational Schmidt latitude"}),
-            "map_factor": (dims, result["map_factor"], {"units": "1", "long_name": "Schmidt conformal map factor"}),
-            "cos_alpha": (dims, result["cos_alpha"], {"units": "1", "long_name": "cosine of local compass rotation"}),
-            "sin_alpha": (dims, result["sin_alpha"], {"units": "1", "long_name": "sine of local compass rotation"}),
+            "lon_geo": (
+                dims,
+                result["lon_geo"],
+                {"units": "degrees_east", "standard_name": "longitude"},
+            ),
+            "lat_geo": (
+                dims,
+                result["lat_geo"],
+                {"units": "degrees_north", "standard_name": "latitude"},
+            ),
+            "lon_comp": (
+                dims,
+                result["lon_comp"],
+                {
+                    "units": "degrees_east",
+                    "long_name": "computational Schmidt longitude",
+                },
+            ),
+            "lat_comp": (
+                dims,
+                result["lat_comp"],
+                {
+                    "units": "degrees_north",
+                    "long_name": "computational Schmidt latitude",
+                },
+            ),
+            "map_factor": (
+                dims,
+                result["map_factor"],
+                {"units": "1", "long_name": "Schmidt conformal map factor"},
+            ),
+            "cos_alpha": (
+                dims,
+                result["cos_alpha"],
+                {"units": "1", "long_name": "cosine of local compass rotation"},
+            ),
+            "sin_alpha": (
+                dims,
+                result["sin_alpha"],
+                {"units": "1", "long_name": "sine of local compass rotation"},
+            ),
         }
         attrs = {
             "fullpos_grid": g.name,
@@ -885,7 +978,9 @@ def schmidt_coordinates(
 
     if lon is None or lat is None:
         raise ValueError("must provide either grid or both lon and lat")
-    lon_arr, lat_arr = np.broadcast_arrays(np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64))
+    lon_arr, lat_arr = np.broadcast_arrays(
+        np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64)
+    )
     fn_pts = _load_native_fn("schmidt_transform_points")
     raw = fn_pts(
         np.ascontiguousarray(lon_arr, dtype=np.float64),
@@ -987,16 +1082,20 @@ def schmidt_rotate_winds(
         if lon is not None or lat is not None:
             raise ValueError("specify either grid or (lon, lat), not both")
         g = _ensure_grid(grid)
-        u_moved, u_lead, u_axes, u_inv_perm, u_dt, u_hshape, u_da, u_is_dask = _prepare_grid_view(
-            u, g, axis=axis
+        u_moved, u_lead, u_axes, u_inv_perm, u_dt, u_hshape, u_da, u_is_dask = (
+            _prepare_grid_view(u, g, axis=axis)
         )
-        v_moved, v_lead, v_axes, v_inv_perm, v_dt, _, v_da, v_is_dask = _prepare_grid_view(
-            v, g, axis=axis
+        v_moved, v_lead, v_axes, v_inv_perm, v_dt, _, v_da, v_is_dask = (
+            _prepare_grid_view(v, g, axis=axis)
         )
         if u_lead != v_lead or u_axes != v_axes:
-            raise ValueError(f"u leading shape {u_lead} does not match v leading shape {v_lead}")
+            raise ValueError(
+                f"u leading shape {u_lead} does not match v leading shape {v_lead}"
+            )
         work_dtype = (
-            np.dtype(np.float32) if (u_dt == np.float32 and v_dt == np.float32) else np.dtype(np.float64)
+            np.dtype(np.float32)
+            if (u_dt == np.float32 and v_dt == np.float32)
+            else np.dtype(np.float64)
         )
         eff_chunk = _resolve_view_chunk_size(
             u_moved,
@@ -1014,6 +1113,7 @@ def schmidt_rotate_winds(
         )
 
         if u_is_dask or v_is_dask:
+
             def _rot_grid_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
                 uo_b, vo_b = schmidt_rotate_winds(
                     np.asarray(ub),
@@ -1038,8 +1138,12 @@ def schmidt_rotate_winds(
                 eff_chunk=eff_chunk,
                 blk_fn=_rot_grid_blk,
             )
-            uo_restored = uo_end if u_inv_perm is None else uo_end.transpose(*u_inv_perm)
-            vo_restored = vo_end if v_inv_perm is None else vo_end.transpose(*v_inv_perm)
+            uo_restored = (
+                uo_end if u_inv_perm is None else uo_end.transpose(*u_inv_perm)
+            )
+            vo_restored = (
+                vo_end if v_inv_perm is None else vo_end.transpose(*v_inv_perm)
+            )
         else:
             fn = _load_native_fn("schmidt_rotate_winds")
             pl = _native_pl(g)
@@ -1075,16 +1179,36 @@ def schmidt_rotate_winds(
             u_attrs = append_history(dict(u_da.attrs), msg)
             v_attrs = append_history(dict(v_da.attrs), msg)
             return (
-                xr.DataArray(uo_restored, dims=u_da.dims, coords=u_da.coords, attrs=u_attrs, name=u_da.name),
-                xr.DataArray(vo_restored, dims=v_da.dims, coords=v_da.coords, attrs=v_attrs, name=v_da.name),
+                xr.DataArray(
+                    uo_restored,
+                    dims=u_da.dims,
+                    coords=u_da.coords,
+                    attrs=u_attrs,
+                    name=u_da.name,
+                ),
+                xr.DataArray(
+                    vo_restored,
+                    dims=v_da.dims,
+                    coords=v_da.coords,
+                    attrs=v_attrs,
+                    name=v_da.name,
+                ),
             )
         return uo_restored, vo_restored
 
     if lon is None or lat is None:
         raise ValueError("must provide either grid or both lon and lat")
-    pt_dir = "comp_to_geo" if str(coord_type).strip().lower() in {"computational", "comp"} else "geo_to_comp"
-    lon_b, lat_b = np.broadcast_arrays(np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64))
-    pts = schmidt_coordinates(rstret=c, lon_p=lp, lat_p=latp, lon=lon_b, lat=lat_b, direction=pt_dir)
+    pt_dir = (
+        "comp_to_geo"
+        if str(coord_type).strip().lower() in {"computational", "comp"}
+        else "geo_to_comp"
+    )
+    lon_b, lat_b = np.broadcast_arrays(
+        np.asarray(lon, dtype=np.float64), np.asarray(lat, dtype=np.float64)
+    )
+    pts = schmidt_coordinates(
+        rstret=c, lon_p=lp, lat_p=latp, lon=lon_b, lat=lat_b, direction=pt_dir
+    )
     ca = np.ascontiguousarray(pts["cos_alpha"], dtype=np.float64).reshape(lon_b.shape)
     sa = np.ascontiguousarray(pts["sin_alpha"], dtype=np.float64).reshape(lon_b.shape)
     mf = np.ascontiguousarray(pts["map_factor"], dtype=np.float64).reshape(lon_b.shape)
@@ -1102,11 +1226,16 @@ def schmidt_rotate_winds(
     pt_shape = ca.shape
     pt_ndim = len(pt_shape)
     if pt_ndim > 0 and (
-        u_obj.ndim < pt_ndim or tuple(int(s) for s in u_obj.shape[-pt_ndim:]) != pt_shape
+        u_obj.ndim < pt_ndim
+        or tuple(int(s) for s in u_obj.shape[-pt_ndim:]) != pt_shape
     ):
-        raise ValueError(f"u/v trailing shape must match coordinate shape {pt_shape}, got {u_obj.shape}")
+        raise ValueError(
+            f"u/v trailing shape must match coordinate shape {pt_shape}, got {u_obj.shape}"
+        )
     work_dtype = (
-        np.dtype(np.float32) if (u_obj.dtype == np.float32 and v_obj.dtype == np.float32) else np.dtype(np.float64)
+        np.dtype(np.float32)
+        if (u_obj.dtype == np.float32 and v_obj.dtype == np.float32)
+        else np.dtype(np.float64)
     )
     u_lead = tuple(int(s) for s in u_obj.shape[: u_obj.ndim - pt_ndim])
     eff_chunk = _resolve_view_chunk_size(
@@ -1130,6 +1259,7 @@ def schmidt_rotate_winds(
     mf_flat = mf.reshape(-1)
 
     if u_is_dask or v_is_dask:
+
         def _rot_pt_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
             ub_arr = np.asarray(ub)
             vb_arr = np.asarray(vb)
@@ -1154,7 +1284,9 @@ def schmidt_rotate_winds(
                     scale_by_map_factor=bool(scale_by_map_factor),
                 ),
             )
-            return np.stack([uo_end.reshape(ub_arr.shape), vo_end.reshape(vb_arr.shape)], axis=0)
+            return np.stack(
+                [uo_end.reshape(ub_arr.shape), vo_end.reshape(vb_arr.shape)], axis=0
+            )
 
         uo_out, vo_out = _map_blocks_schmidt_pair(
             u_obj,
@@ -1192,8 +1324,20 @@ def schmidt_rotate_winds(
     if u_da is not None and v_da is not None:
         xr = import_xarray()
         return (
-            xr.DataArray(uo_out, dims=u_da.dims, coords=u_da.coords, attrs=dict(u_da.attrs), name=u_da.name),
-            xr.DataArray(vo_out, dims=v_da.dims, coords=v_da.coords, attrs=dict(v_da.attrs), name=v_da.name),
+            xr.DataArray(
+                uo_out,
+                dims=u_da.dims,
+                coords=u_da.coords,
+                attrs=dict(u_da.attrs),
+                name=u_da.name,
+            ),
+            xr.DataArray(
+                vo_out,
+                dims=v_da.dims,
+                coords=v_da.coords,
+                attrs=dict(v_da.attrs),
+                name=v_da.name,
+            ),
         )
     return uo_out, vo_out
 
@@ -1268,8 +1412,8 @@ def schmidt_spectral_fit(
     if abs(p_pow) > 127:
         raise ValueError(f"map_factor_power out of range: {map_factor_power}")
 
-    moved, leading_shape, orig_axes, _, work_dtype, hshape, da, is_dask = _prepare_grid_view(
-        values, g, axis=axis
+    moved, leading_shape, orig_axes, _, work_dtype, hshape, da, is_dask = (
+        _prepare_grid_view(values, g, axis=axis)
     )
     eff_chunk = _resolve_view_chunk_size(
         moved,
@@ -1407,7 +1551,9 @@ def schmidt_spectral_synthesis(
         raise ValueError(f"ntrunc must be between 0 and {max_trunc}, got {trunc}")
     expected_spec = (trunc + 1) * (trunc + 2)
     if coeff_count != expected_spec:
-        raise ValueError(f"coefficients have {coeff_count} values, T{trunc} expects {expected_spec}")
+        raise ValueError(
+            f"coefficients have {coeff_count} values, T{trunc} expects {expected_spec}"
+        )
 
     p_pow = int(map_factor_power)
     if abs(p_pow) > 127:
@@ -1421,7 +1567,9 @@ def schmidt_spectral_synthesis(
         hndim=1,
         n_active_fields=1,
         chunk_size=chunk_size,
-        operator=_schmidt_spectral_cost_profile(g, trunc, name="schmidt_spectral_synthesis"),
+        operator=_schmidt_spectral_cost_profile(
+            g, trunc, name="schmidt_spectral_synthesis"
+        ),
         is_dask=is_dask,
         leading_shape=lead_shape,
     )
@@ -1559,14 +1707,16 @@ def schmidt_spectral_regrid(
     """
     src_g = _ensure_grid(source_grid)
     tgt_g = _ensure_grid(target_grid)
-    c1, lp1, latp1 = _resolve_schmidt_from_attrs(values, src_rstret, src_lon_p, src_lat_p)
+    c1, lp1, latp1 = _resolve_schmidt_from_attrs(
+        values, src_rstret, src_lon_p, src_lat_p
+    )
     c2, lp2, latp2 = _validate_schmidt_params(tgt_rstret, tgt_lon_p, tgt_lat_p)
 
     same_cfg = _is_same_schmidt(c1, lp1, latp1, c2, lp2, latp2)
     trunc = _resolve_regrid_ntrunc(src_g, tgt_g, ntrunc, same_cfg=same_cfg)
 
-    moved, lead_shape, orig_axes, _, work_dtype, src_hshape, da, is_dask = _prepare_grid_view(
-        values, src_g, axis=axis
+    moved, lead_shape, orig_axes, _, work_dtype, src_hshape, da, is_dask = (
+        _prepare_grid_view(values, src_g, axis=axis)
     )
     tgt_hshape = _horizontal_shape(tgt_g)
     eff_chunk = _resolve_view_chunk_size(
@@ -1746,9 +1896,13 @@ def schmidt_spectral_regrid_vector(
         v, src_g, axis=axis
     )
     if u_lead != v_lead or u_axes != v_axes:
-        raise ValueError(f"u leading shape {u_lead} does not match v leading shape {v_lead}")
+        raise ValueError(
+            f"u leading shape {u_lead} does not match v leading shape {v_lead}"
+        )
     work_dtype = (
-        np.dtype(np.float32) if (u_dt == np.float32 and v_dt == np.float32) else np.dtype(np.float64)
+        np.dtype(np.float32)
+        if (u_dt == np.float32 and v_dt == np.float32)
+        else np.dtype(np.float64)
     )
     tgt_hshape = _horizontal_shape(tgt_g)
     eff_chunk = _resolve_view_chunk_size(
@@ -1760,13 +1914,18 @@ def schmidt_spectral_regrid_vector(
         n_active_fields=2,
         chunk_size=chunk_size,
         operator=_schmidt_spectral_cost_profile(
-            src_g, trunc, name="schmidt_spectral_regrid_vector", n_active_fields=2, tgt_grid=tgt_g
+            src_g,
+            trunc,
+            name="schmidt_spectral_regrid_vector",
+            n_active_fields=2,
+            tgt_grid=tgt_g,
         ),
         is_dask=(u_is_dask or v_is_dask),
         leading_shape=u_lead,
     )
 
     if u_is_dask or v_is_dask:
+
         def _vec_blk(ub: np.ndarray, vb: np.ndarray) -> np.ndarray:
             uo_b, vo_b = schmidt_spectral_regrid_vector(
                 np.asarray(ub),

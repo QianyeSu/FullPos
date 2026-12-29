@@ -66,22 +66,35 @@ def _y22_analytical(
     return f, df_dx, df_dy, lap
 
 
-def _rel_l2(actual: np.ndarray, expected: np.ndarray, weights: np.ndarray | None = None) -> float:
+def _rel_l2(
+    actual: np.ndarray, expected: np.ndarray, weights: np.ndarray | None = None
+) -> float:
     diff2 = (actual - expected) ** 2
     ref2 = expected**2
     if weights is None:
         return float(np.sqrt(np.sum(diff2) / max(float(np.sum(ref2)), 1.0e-30)))
-    return float(np.sqrt(np.sum(weights * diff2) / max(float(np.sum(weights * ref2)), 1.0e-30)))
+    return float(
+        np.sqrt(np.sum(weights * diff2) / max(float(np.sum(weights * ref2)), 1.0e-30))
+    )
 
 
 def _grid_latlon_rad(grid) -> tuple[np.ndarray, np.ndarray]:
     parsed = parse_grid(grid) if isinstance(grid, str) else grid
-    if hasattr(parsed, "is_reduced") and parsed.is_reduced and not hasattr(parsed, "nside") and not hasattr(parsed, "lats"):
+    if (
+        hasattr(parsed, "is_reduced")
+        and parsed.is_reduced
+        and not hasattr(parsed, "nside")
+        and not hasattr(parsed, "lats")
+    ):
         lats_1d = np.deg2rad(gaussian_latitudes(parsed.nlat))
         assert parsed.pl is not None
-        lat_parts = [np.full(int(n), float(la), dtype=np.float64) for la, n in zip(lats_1d, parsed.pl)]
+        lat_parts = [
+            np.full(int(n), float(la), dtype=np.float64)
+            for la, n in zip(lats_1d, parsed.pl)
+        ]
         lon_parts = [
-            np.arange(int(n), dtype=np.float64) * (2.0 * np.pi / int(n)) for n in parsed.pl
+            np.arange(int(n), dtype=np.float64) * (2.0 * np.pi / int(n))
+            for n in parsed.pl
         ]
         return np.concatenate(lat_parts), np.concatenate(lon_parts)
     if hasattr(parsed, "latlon_rad"):
@@ -94,7 +107,9 @@ def _grid_latlon_rad(grid) -> tuple[np.ndarray, np.ndarray]:
     return np.meshgrid(la_1d, lo_1d, indexing="ij")
 
 
-def _icosphere_mesh(subdivisions: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def _icosphere_mesh(
+    subdivisions: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Generate a closed subdivided icosahedron `(lats_deg, lons_deg, triangles, dual_areas_sr)`."""
     phi = 0.5 * (1.0 + np.sqrt(5.0))
     verts = np.array(
@@ -116,24 +131,44 @@ def _icosphere_mesh(subdivisions: int) -> tuple[np.ndarray, np.ndarray, np.ndarr
     )
     verts /= np.linalg.norm(verts, axis=1, keepdims=True)
     faces = [
-        (0, 11, 5), (0, 5, 1), (0, 1, 7), (0, 7, 10), (0, 10, 11),
-        (1, 5, 9), (5, 11, 4), (11, 10, 2), (10, 7, 6), (7, 1, 8),
-        (3, 9, 4), (3, 4, 2), (3, 2, 6), (3, 6, 8), (3, 8, 9),
-        (4, 9, 5), (2, 4, 11), (6, 2, 10), (8, 6, 7), (9, 8, 1),
+        (0, 11, 5),
+        (0, 5, 1),
+        (0, 1, 7),
+        (0, 7, 10),
+        (0, 10, 11),
+        (1, 5, 9),
+        (5, 11, 4),
+        (11, 10, 2),
+        (10, 7, 6),
+        (7, 1, 8),
+        (3, 9, 4),
+        (3, 4, 2),
+        (3, 2, 6),
+        (3, 6, 8),
+        (3, 8, 9),
+        (4, 9, 5),
+        (2, 4, 11),
+        (6, 2, 10),
+        (8, 6, 7),
+        (9, 8, 1),
     ]
     v_list = [v.copy() for v in verts]
     for _ in range(subdivisions):
         mid_cache: dict[tuple[int, int], int] = {}
 
-        def midpoint(a: int, b: int) -> int:
+        def midpoint(
+            a: int,
+            b: int,
+            _mid_cache: dict[tuple[int, int], int] = mid_cache,
+        ) -> int:
             key = (a, b) if a < b else (b, a)
-            if key in mid_cache:
-                return mid_cache[key]
+            if key in _mid_cache:
+                return _mid_cache[key]
             m = v_list[a] + v_list[b]
             m /= np.linalg.norm(m)
             idx = len(v_list)
             v_list.append(m)
-            mid_cache[key] = idx
+            _mid_cache[key] = idx
             return idx
 
         new_faces = []
@@ -185,8 +220,12 @@ def _synthetic_orca_curvilinear(ny: int, nx: int):
     # Smooth Arctic curvilinear warp (non-orthogonal quads, strictly monotonic)
     arctic = np.clip((la2d - 40.0) / 50.0, 0.0, 1.0) ** 2
     lo_warped = lo2d + 2.5 * arctic * np.sin(np.deg2rad(2.0 * lo2d))
-    la_warped = np.clip(la2d + 0.8 * arctic * np.cos(np.deg2rad(2.0 * lo2d)), -85.0, 88.5)
-    return curvilinear_grid(la_warped, lo_warped, periodic_x=True, tripolar_north=False, name="orca_test")
+    la_warped = np.clip(
+        la2d + 0.8 * arctic * np.cos(np.deg2rad(2.0 * lo2d)), -85.0, 88.5
+    )
+    return curvilinear_grid(
+        la_warped, lo_warped, periodic_x=True, tripolar_north=False, name="orca_test"
+    )
 
 
 def test_pep562_lazy_import_operators() -> None:
@@ -194,7 +233,9 @@ def test_pep562_lazy_import_operators() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -232,7 +273,9 @@ assert fullpos.nabla_laplacian is fullpos.operators.nabla_laplacian
         ["H8", "H16", "H32"],
     ],
 )
-def test_analytical_spherical_harmonics_o_h2_convergence_and_conservation(grids: list[str]) -> None:
+def test_analytical_spherical_harmonics_o_h2_convergence_and_conservation(
+    grids: list[str],
+) -> None:
     grad_errs: list[float] = []
     div_errs: list[float] = []
     curl_errs: list[float] = []
@@ -302,7 +345,10 @@ def test_classic_reduced_gaussian_and_healpix_nested_parity() -> None:
     assert _rel_l2(lap, lap_ref, areas) < 2.5e-2
     assert abs(float(np.sum(areas * div))) < 1.0e-12 / EARTH_RADIUS_ECMWF
     assert abs(float(np.sum(areas * lap))) < 1.0e-12 / (EARTH_RADIUS_ECMWF**2)
-    assert float(np.sqrt(np.sum(areas * curl**2) / (4.0 * np.pi))) < 2.0e-2 / EARTH_RADIUS_ECMWF
+    assert (
+        float(np.sqrt(np.sum(areas * curl**2) / (4.0 * np.pi)))
+        < 2.0e-2 / EARTH_RADIUS_ECMWF
+    )
 
     # HEALPix Ring vs Nested bit-level mathematical equivalence
     h_ring = healpix_grid(16, order="ring")
@@ -323,19 +369,29 @@ def test_classic_reduced_gaussian_and_healpix_nested_parity() -> None:
     lap_n = nabla_laplacian(f_n, grid=h_nest, radius=1.0)
 
     np.testing.assert_allclose(
-        healpix_reorder(gxr, nside=16, from_order="ring", to_order="nested"), gxn, atol=1.0e-13
+        healpix_reorder(gxr, nside=16, from_order="ring", to_order="nested"),
+        gxn,
+        atol=1.0e-13,
     )
     np.testing.assert_allclose(
-        healpix_reorder(gyr, nside=16, from_order="ring", to_order="nested"), gyn, atol=1.0e-13
+        healpix_reorder(gyr, nside=16, from_order="ring", to_order="nested"),
+        gyn,
+        atol=1.0e-13,
     )
     np.testing.assert_allclose(
-        healpix_reorder(div_r, nside=16, from_order="ring", to_order="nested"), div_n, atol=1.0e-13
+        healpix_reorder(div_r, nside=16, from_order="ring", to_order="nested"),
+        div_n,
+        atol=1.0e-13,
     )
     np.testing.assert_allclose(
-        healpix_reorder(curl_r, nside=16, from_order="ring", to_order="nested"), curl_n, atol=1.0e-13
+        healpix_reorder(curl_r, nside=16, from_order="ring", to_order="nested"),
+        curl_n,
+        atol=1.0e-13,
     )
     np.testing.assert_allclose(
-        healpix_reorder(lap_r, nside=16, from_order="ring", to_order="nested"), lap_n, atol=1.0e-13
+        healpix_reorder(lap_r, nside=16, from_order="ring", to_order="nested"),
+        lap_n,
+        atol=1.0e-13,
     )
 
 
@@ -354,7 +410,10 @@ def test_solid_body_rotation_all_global_grids(grid_spec: str) -> None:
     if not grid_spec.startswith("H"):
         assert float(np.max(np.abs(div))) < 1.0e-16
     else:
-        assert float(np.sqrt(np.sum(areas * div**2) / (4.0 * np.pi))) < 2.0e-2 / EARTH_RADIUS_ECMWF
+        assert (
+            float(np.sqrt(np.sum(areas * div**2) / (4.0 * np.pi)))
+            < 2.0e-2 / EARTH_RADIUS_ECMWF
+        )
 
 
 def test_regular_ll_variants_include_poles_ascending_and_regional() -> None:
@@ -395,7 +454,9 @@ def test_regular_ll_variants_include_poles_ascending_and_regional() -> None:
     la_r, lo_r = _grid_latlon_rad(g_reg)
     fr, gxr_ref, gyr_ref, lapr_ref = _y21_analytical(la_r, lo_r, radius=1.0)
     gxr, gyr = nabla_gradient(fr, grid=g_reg, radius=1.0, poles_missing_values=True)
-    divr = nabla_divergence(gxr_ref, gyr_ref, grid=g_reg, radius=1.0, poles_missing_values=True)
+    divr = nabla_divergence(
+        gxr_ref, gyr_ref, grid=g_reg, radius=1.0, poles_missing_values=True
+    )
     lapr = nabla_laplacian(fr, grid=g_reg, radius=1.0, poles_missing_values=True)
     assert np.all(np.isfinite(gxr)) and np.all(np.isfinite(gyr))
     assert np.all(np.isfinite(divr)) and np.all(np.isfinite(lapr))
@@ -417,7 +478,11 @@ def test_curvilinear_orca_and_tripolar_fold() -> None:
         lap = nabla_laplacian(f, grid=grid, radius=1.0)
 
         assert np.all(np.isfinite(gx)) and np.all(np.isfinite(gy))
-        assert np.all(np.isfinite(div)) and np.all(np.isfinite(curl)) and np.all(np.isfinite(lap))
+        assert (
+            np.all(np.isfinite(div))
+            and np.all(np.isfinite(curl))
+            and np.all(np.isfinite(lap))
+        )
         sl = (slice(2, -2), slice(None))
         errs_g.append(max(_rel_l2(gx[sl], gx_ref[sl]), _rel_l2(gy[sl], gy_ref[sl])))
         errs_l.append(_rel_l2(lap[sl], lap_ref[sl]))
@@ -440,7 +505,11 @@ def test_curvilinear_orca_and_tripolar_fold() -> None:
         curl = nabla_curl(gx_ref, gy_ref, grid=g_tri, radius=1.0)
         lap = nabla_laplacian(f, grid=g_tri, radius=1.0)
         assert np.all(np.isfinite(gx)) and np.all(np.isfinite(gy))
-        assert np.all(np.isfinite(div)) and np.all(np.isfinite(curl)) and np.all(np.isfinite(lap))
+        assert (
+            np.all(np.isfinite(div))
+            and np.all(np.isfinite(curl))
+            and np.all(np.isfinite(lap))
+        )
 
 
 def test_unstructured_mesh_and_point_cloud() -> None:
@@ -504,7 +573,10 @@ def test_unstructured_mesh_and_point_cloud() -> None:
         lap_q = nabla_laplacian(f_q, grid=ug_q, radius=1.0)
         interior = np.abs(la2d.reshape(-1)) < 48.0
         q_errs_g.append(
-            max(_rel_l2(gx_q[interior], gx_q_ref[interior]), _rel_l2(gy_q[interior], gy_q_ref[interior]))
+            max(
+                _rel_l2(gx_q[interior], gx_q_ref[interior]),
+                _rel_l2(gy_q[interior], gy_q_ref[interior]),
+            )
         )
         q_errs_d.append(_rel_l2(div_q[interior], lap_q_ref[interior]))
         q_errs_l.append(_rel_l2(lap_q[interior], lap_q_ref[interior]))
@@ -576,8 +648,18 @@ def test_unstructured_mesh_and_point_cloud() -> None:
         # Solid-body rotation on connectivity-free sphere
         u_sb = np.cos(la_r)
         v_sb = np.zeros_like(la_r)
-        assert float(np.sqrt(np.mean(nabla_divergence(u_sb, v_sb, grid=ug_pc, radius=1.0) ** 2))) < 3.0e-2
-        assert _rel_l2(nabla_curl(u_sb, v_sb, grid=ug_pc, radius=1.0), 2.0 * np.sin(la_r)) < 3.0e-2
+        assert (
+            float(
+                np.sqrt(
+                    np.mean(nabla_divergence(u_sb, v_sb, grid=ug_pc, radius=1.0) ** 2)
+                )
+            )
+            < 3.0e-2
+        )
+        assert (
+            _rel_l2(nabla_curl(u_sb, v_sb, grid=ug_pc, radius=1.0), 2.0 * np.sin(la_r))
+            < 3.0e-2
+        )
 
     assert pc_errs_g[0] / pc_errs_g[1] > 3.0
     assert pc_errs_d[0] / pc_errs_d[1] > 3.0
@@ -588,17 +670,25 @@ def test_projected_grids_analytical_and_xarray_crs() -> None:
     xr = pytest.importorskip("xarray")
 
     proj_grids = [
-        lambert_conformal_grid(nx=41, ny=33, dx=50_000.0, dy=50_000.0, lat1=35.0, lat2=55.0, lon0=10.0),
-        rotated_latlon_grid(nx=41, ny=33, dlat=0.5, dlon=0.5, south_pole_lat=-35.0, south_pole_lon=15.0),
+        lambert_conformal_grid(
+            nx=41, ny=33, dx=50_000.0, dy=50_000.0, lat1=35.0, lat2=55.0, lon0=10.0
+        ),
+        rotated_latlon_grid(
+            nx=41, ny=33, dlat=0.5, dlon=0.5, south_pole_lat=-35.0, south_pole_lon=15.0
+        ),
         mercator_grid(nx=35, ny=25, dx=60_000.0, dy=60_000.0, lat_ts=20.0, lon0=120.0),
-        polar_stereographic_grid(nx=33, ny=33, dx=50_000.0, dy=50_000.0, north_pole=True, lon0=0.0),
+        polar_stereographic_grid(
+            nx=33, ny=33, dx=50_000.0, dy=50_000.0, north_pole=True, lon0=0.0
+        ),
     ]
 
     for pg in proj_grids:
         lat_deg, lon_deg, _, _, _ = pg.latlon_and_rotation()
         lat_r = np.deg2rad(lat_deg)
         lon_r = np.deg2rad(lon_deg)
-        f, gx_ref, gy_ref, lap_ref = _y21_analytical(lat_r, lon_r, radius=EARTH_RADIUS_ECMWF)
+        f, gx_ref, gy_ref, lap_ref = _y21_analytical(
+            lat_r, lon_r, radius=EARTH_RADIUS_ECMWF
+        )
 
         gx, gy = nabla_gradient(f, grid=pg)
         div = nabla_divergence(gx_ref, gy_ref, grid=pg)
@@ -607,7 +697,11 @@ def test_projected_grids_analytical_and_xarray_crs() -> None:
 
         sl = (slice(2, -2), slice(2, -2))
         assert np.all(np.isfinite(gx)) and np.all(np.isfinite(gy))
-        assert np.all(np.isfinite(div)) and np.all(np.isfinite(curl)) and np.all(np.isfinite(lap))
+        assert (
+            np.all(np.isfinite(div))
+            and np.all(np.isfinite(curl))
+            and np.all(np.isfinite(lap))
+        )
         assert _rel_l2(gx[sl], gx_ref[sl]) < 1.5e-2
         assert _rel_l2(gy[sl], gy_ref[sl]) < 1.5e-2
         assert _rel_l2(div[sl], lap_ref[sl]) < 2.0e-2
@@ -618,7 +712,11 @@ def test_projected_grids_analytical_and_xarray_crs() -> None:
     lcc = proj_grids[0]
     lat_deg, lon_deg, _, _, _ = lcc.latlon_and_rotation()
     f, _, _, _ = _y21_analytical(np.deg2rad(lat_deg), np.deg2rad(lon_deg))
-    crs_coord = ((), np.int32(0), {"grid_mapping_name": "lambert_conformal_conic", "crs_wkt": 'PROJCRS["LCC"]'})
+    crs_coord = (
+        (),
+        np.int32(0),
+        {"grid_mapping_name": "lambert_conformal_conic", "crs_wkt": 'PROJCRS["LCC"]'},
+    )
     da = xr.DataArray(
         f,
         dims=("y", "x"),
@@ -637,7 +735,9 @@ def test_projected_grids_analytical_and_xarray_crs() -> None:
     for out_da in (da_dx, da_dy, da_lap):
         assert out_da.dims == ("y", "x")
         assert "crs" in out_da.coords
-        assert out_da.coords["crs"].attrs["grid_mapping_name"] == "lambert_conformal_conic"
+        assert (
+            out_da.coords["crs"].attrs["grid_mapping_name"] == "lambert_conformal_conic"
+        )
         assert out_da.attrs["grid_mapping"] == "crs"
         assert "history" in out_da.attrs
         assert "nabla_" in out_da.attrs["history"]
@@ -648,7 +748,12 @@ def test_masking_and_nan_zero_bleed_across_coastlines(grid_spec: str) -> None:
     lat, lon = _grid_latlon_rad(grid_spec)
     f, u_ref, v_ref, _ = _y21_analytical(lat, lon, radius=1.0)
     # Create a continental land mask (False = land, True = ocean)
-    ocean_mask = ~((lat > np.deg2rad(-15.0)) & (lat < np.deg2rad(35.0)) & (lon > np.deg2rad(20.0)) & (lon < np.deg2rad(110.0)))
+    ocean_mask = ~(
+        (lat > np.deg2rad(-15.0))
+        & (lat < np.deg2rad(35.0))
+        & (lon > np.deg2rad(20.0))
+        & (lon < np.deg2rad(110.0))
+    )
     assert not np.all(ocean_mask) and np.any(ocean_mask)
 
     f_poison_a = f.copy()
@@ -667,15 +772,25 @@ def test_masking_and_nan_zero_bleed_across_coastlines(grid_spec: str) -> None:
 
     gx_a, gy_a = nabla_gradient(f_poison_a, grid=grid_spec, mask=ocean_mask, radius=1.0)
     gx_b, gy_b = nabla_gradient(f_poison_b, grid=grid_spec, radius=1.0)
-    div_a = nabla_divergence(u_poison_a, v_poison_a, grid=grid_spec, src_mask=ocean_mask, radius=1.0)
+    div_a = nabla_divergence(
+        u_poison_a, v_poison_a, grid=grid_spec, src_mask=ocean_mask, radius=1.0
+    )
     div_b = nabla_divergence(u_poison_b, v_poison_b, grid=grid_spec, radius=1.0)
-    curl_a = nabla_curl(u_poison_a, v_poison_a, grid=grid_spec, src_mask=ocean_mask, radius=1.0)
+    curl_a = nabla_curl(
+        u_poison_a, v_poison_a, grid=grid_spec, src_mask=ocean_mask, radius=1.0
+    )
     curl_b = nabla_curl(u_poison_b, v_poison_b, grid=grid_spec, radius=1.0)
     lap_a = nabla_laplacian(f_poison_a, grid=grid_spec, mask=ocean_mask, radius=1.0)
     lap_b = nabla_laplacian(f_poison_b, grid=grid_spec, radius=1.0)
 
     # Zero land bleed: huge garbage under mask gives bit-identical result to NaN mask
-    for arr_a, arr_b in ((gx_a, gx_b), (gy_a, gy_b), (div_a, div_b), (curl_a, curl_b), (lap_a, lap_b)):
+    for arr_a, arr_b in (
+        (gx_a, gx_b),
+        (gy_a, gy_b),
+        (div_a, div_b),
+        (curl_a, curl_b),
+        (lap_a, lap_b),
+    ):
         assert np.all(np.isnan(arr_a[~ocean_mask]))
         assert np.all(np.isnan(arr_b[~ocean_mask]))
         assert np.all(np.isfinite(arr_a[ocean_mask]))
@@ -695,16 +810,30 @@ def test_poles_missing_values_behavior(grid_spec: str) -> None:
     lat, lon = _grid_latlon_rad(grid_spec)
     f, u, v, _ = _y21_analytical(lat, lon, radius=1.0)
 
-    gx_f, gy_f = nabla_gradient(f, grid=grid_spec, poles_missing_values=False, radius=1.0)
-    gx_t, gy_t = nabla_gradient(f, grid=grid_spec, poles_missing_values=True, radius=1.0)
-    div_f = nabla_divergence(u, v, grid=grid_spec, poles_missing_values=False, radius=1.0)
-    div_t = nabla_divergence(u, v, grid=grid_spec, poles_missing_values=True, radius=1.0)
+    gx_f, gy_f = nabla_gradient(
+        f, grid=grid_spec, poles_missing_values=False, radius=1.0
+    )
+    gx_t, gy_t = nabla_gradient(
+        f, grid=grid_spec, poles_missing_values=True, radius=1.0
+    )
+    div_f = nabla_divergence(
+        u, v, grid=grid_spec, poles_missing_values=False, radius=1.0
+    )
+    div_t = nabla_divergence(
+        u, v, grid=grid_spec, poles_missing_values=True, radius=1.0
+    )
     curl_f = nabla_curl(u, v, grid=grid_spec, poles_missing_values=False, radius=1.0)
     curl_t = nabla_curl(u, v, grid=grid_spec, poles_missing_values=True, radius=1.0)
     lap_f = nabla_laplacian(f, grid=grid_spec, poles_missing_values=False, radius=1.0)
     lap_t = nabla_laplacian(f, grid=grid_spec, poles_missing_values=True, radius=1.0)
 
-    for arr_f, arr_t in ((gx_f, gx_t), (gy_f, gy_t), (div_f, div_t), (curl_f, curl_t), (lap_f, lap_t)):
+    for arr_f, arr_t in (
+        (gx_f, gx_t),
+        (gy_f, gy_t),
+        (div_f, div_t),
+        (curl_f, curl_t),
+        (lap_f, lap_t),
+    ):
         assert np.all(np.isfinite(arr_f))
         nan_mask = np.isnan(arr_t)
         assert np.any(nan_mask) and not np.all(nan_mask)
@@ -717,7 +846,9 @@ def test_f32_f64_batch_and_custom_axis() -> None:
     f1, u1, v1, _ = _y21_analytical(lat, lon, radius=EARTH_RADIUS_ECMWF)
     f2, u2, v2, _ = _y22_analytical(lat, lon, radius=EARTH_RADIUS_ECMWF)
 
-    batch_f64 = np.stack([np.stack([f1, f2]), np.stack([2.0 * f1, -f2])], axis=0)  # (2, 2, 32, 64)
+    batch_f64 = np.stack(
+        [np.stack([f1, f2]), np.stack([2.0 * f1, -f2])], axis=0
+    )  # (2, 2, 32, 64)
     batch_u64 = np.stack([np.stack([u1, u2]), np.stack([2.0 * u1, -u2])], axis=0)
     batch_v64 = np.stack([np.stack([v1, v2]), np.stack([2.0 * v1, -v2])], axis=0)
 
@@ -727,7 +858,11 @@ def test_f32_f64_batch_and_custom_axis() -> None:
     lap64 = nabla_laplacian(batch_f64, grid="F16")
 
     assert gx64.dtype == np.float64 and gx64.shape == batch_f64.shape
-    assert div64.dtype == np.float64 and curl64.dtype == np.float64 and lap64.dtype == np.float64
+    assert (
+        div64.dtype == np.float64
+        and curl64.dtype == np.float64
+        and lap64.dtype == np.float64
+    )
 
     # Matches single-slice execution bit-for-bit
     s_gx, s_gy = nabla_gradient(f2, grid="F16")
@@ -737,11 +872,19 @@ def test_f32_f64_batch_and_custom_axis() -> None:
 
     # Native float32 precision preserved
     gx32, gy32 = nabla_gradient(batch_f64.astype(np.float32), grid="F16")
-    div32 = nabla_divergence(batch_u64.astype(np.float32), batch_v64.astype(np.float32), grid="F16")
-    curl32 = nabla_curl(batch_u64.astype(np.float32), batch_v64.astype(np.float32), grid="F16")
+    div32 = nabla_divergence(
+        batch_u64.astype(np.float32), batch_v64.astype(np.float32), grid="F16"
+    )
+    curl32 = nabla_curl(
+        batch_u64.astype(np.float32), batch_v64.astype(np.float32), grid="F16"
+    )
     lap32 = nabla_laplacian(batch_f64.astype(np.float32), grid="F16")
     assert gx32.dtype == np.float32 and gy32.dtype == np.float32
-    assert div32.dtype == np.float32 and curl32.dtype == np.float32 and lap32.dtype == np.float32
+    assert (
+        div32.dtype == np.float32
+        and curl32.dtype == np.float32
+        and lap32.dtype == np.float32
+    )
     np.testing.assert_allclose(gx32, gx64, rtol=1.0e-5, atol=1.0e-11)
     np.testing.assert_allclose(div32, div64, rtol=1.0e-5, atol=1.0e-11)
     np.testing.assert_allclose(curl32, curl64, rtol=1.0e-5, atol=1.0e-11)
@@ -762,7 +905,11 @@ def test_xarray_same_grid_crs_auto_infer_and_validation() -> None:
     lat, lon = _grid_latlon_rad(g)
     f, u, v, _ = _y21_analytical(lat, lon, radius=EARTH_RADIUS_ECMWF)
 
-    crs_var = ((), np.int32(0), {"grid_mapping_name": "latitude_longitude", "crs_wkt": 'GEOGCRS["WGS84"]'})
+    crs_var = (
+        (),
+        np.int32(0),
+        {"grid_mapping_name": "latitude_longitude", "crs_wkt": 'GEOGCRS["WGS84"]'},
+    )
     da = xr.DataArray(
         np.stack([f, 2.0 * f], axis=0),
         dims=("time", "latitude", "longitude"),
@@ -776,8 +923,20 @@ def test_xarray_same_grid_crs_auto_infer_and_validation() -> None:
         attrs={**g.to_grib_attrs(), "grid_mapping": "crs", "units": "K"},
         name="t",
     )
-    da_u = xr.DataArray(np.stack([u, 2.0 * u], axis=0), dims=da.dims, coords=da.coords, attrs=da.attrs, name="u")
-    da_v = xr.DataArray(np.stack([v, 2.0 * v], axis=0), dims=da.dims, coords=da.coords, attrs=da.attrs, name="v")
+    da_u = xr.DataArray(
+        np.stack([u, 2.0 * u], axis=0),
+        dims=da.dims,
+        coords=da.coords,
+        attrs=da.attrs,
+        name="u",
+    )
+    da_v = xr.DataArray(
+        np.stack([v, 2.0 * v], axis=0),
+        dims=da.dims,
+        coords=da.coords,
+        attrs=da.attrs,
+        name="v",
+    )
 
     # Auto-inferred from GRIB attrs (grid=None), preserves CF-1.8 CRS + coords + history
     dx, dy = nabla_gradient(da)
@@ -805,13 +964,20 @@ def test_xarray_same_grid_crs_auto_infer_and_validation() -> None:
     da_perm = da.transpose("latitude", "time", "longitude")
     lap_perm = nabla_laplacian(da_perm)
     assert lap_perm.dims == ("latitude", "time", "longitude")
-    np.testing.assert_allclose(lap_perm.transpose(*da.dims).values, lap.values, atol=1.0e-18)
+    np.testing.assert_allclose(
+        lap_perm.transpose(*da.dims).values, lap.values, atol=1.0e-18
+    )
 
     # Validation checks
     with pytest.raises(ValueError, match="either grid or source_grid"):
         nabla_gradient(f, grid="F16", source_grid="F16")
     with pytest.raises(ValueError, match="either mask or src_mask"):
-        nabla_laplacian(f, grid="F16", mask=np.ones_like(f, dtype=bool), src_mask=np.ones_like(f, dtype=bool))
+        nabla_laplacian(
+            f,
+            grid="F16",
+            mask=np.ones_like(f, dtype=bool),
+            src_mask=np.ones_like(f, dtype=bool),
+        )
     with pytest.raises(ValueError, match="radius"):
         nabla_gradient(f, grid="F16", radius=0.0)
     with pytest.raises(ValueError, match="shape"):

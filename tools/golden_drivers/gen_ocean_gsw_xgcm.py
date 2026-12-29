@@ -366,7 +366,6 @@ def _build_xgcm_cgrid_cases() -> dict[str, Any]:
         0.0,
     )
 
-    nz = 2
     t_lat_r = np.deg2rad(geom1["t_lat"])
     t_lon_r = np.deg2rad(geom1["t_lon"])
     e3t_base = 12.0 + 2.5 * np.cos(t_lat_r) * np.sin(t_lon_r)

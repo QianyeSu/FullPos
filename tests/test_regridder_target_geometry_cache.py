@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import pickle
 import tracemalloc
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -21,7 +21,6 @@ from fullpos.grids import (
     GaussianGrid,
     HealpixGrid,
     ProjectedGrid,
-    RegularLatLonGrid,
     UnstructuredGrid,
     gaussian_latitudes,
     lambert_conformal_grid,
@@ -45,7 +44,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _make_gaussian_field(grid: GaussianGrid, seed: int = 0, dtype: Any = np.float64) -> np.ndarray:
+def _make_gaussian_field(
+    grid: GaussianGrid, seed: int = 0, dtype: Any = np.float64
+) -> np.ndarray:
     rng = np.random.default_rng(seed)
     shape = (grid.size,) if grid.is_reduced else (grid.nlat, grid.work_nlon)
     return rng.standard_normal(shape).astype(dtype)
@@ -78,7 +79,9 @@ def _make_curvilinear_grid(ny: int = 12, nx: int = 16) -> CurvilinearGrid:
     lons_1d = np.linspace(0.0, 340.0, nx)
     lat2d, lon2d = np.meshgrid(lats_1d, lons_1d, indexing="ij")
     lat2d = lat2d + 0.5 * np.sin(np.deg2rad(lon2d))
-    return CurvilinearGrid(lats_2d=lat2d, lons_2d=lon2d, periodic_x=False, tripolar_north=False)
+    return CurvilinearGrid(
+        lats_2d=lat2d, lons_2d=lon2d, periodic_x=False, tripolar_north=False
+    )
 
 
 def _make_unstructured_grid(n: int = 64) -> UnstructuredGrid:
@@ -178,7 +181,9 @@ def test_single_build_projected_grid_dataset_and_dask(
     resolve_calls = 0
     rot_calls = 0
     rg_dask = Regridder(src, tgt, method="bilinear")
-    arr_3d = np.stack([_make_gaussian_field(src, seed=20 + i) for i in range(8)], axis=0)
+    arr_3d = np.stack(
+        [_make_gaussian_field(src, seed=20 + i) for i in range(8)], axis=0
+    )
     dask_arr = da_mod.from_array(arr_3d, chunks=(2, src.nlat, src.work_nlon))
     out_dask = rg_dask.regrid_values(dask_arr).compute(scheduler="threads")
     ref_eager = rg_dask.regrid_values(arr_3d)
@@ -223,7 +228,10 @@ def test_single_build_zarr_streaming(
         {
             f"v{i}": (
                 ("time", "latitude", "longitude"),
-                np.stack([_make_gaussian_field(src, seed=i * 10 + t) for t in range(4)], axis=0),
+                np.stack(
+                    [_make_gaussian_field(src, seed=i * 10 + t) for t in range(4)],
+                    axis=0,
+                ),
             )
             for i in range(3)
         },
@@ -320,13 +328,19 @@ def test_clone_with_src_mask_shares_cache_and_isolates_mask(
     out_unmasked = rg.regrid_values(field)
     assert resolve_calls == 1
 
-    ref_a = regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear", src_mask=mask_a)
-    ref_b = regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear", src_mask=mask_b)
+    ref_a = regrid_values(
+        field, source_grid=src, target_grid=tgt, method="bilinear", src_mask=mask_a
+    )
+    ref_b = regrid_values(
+        field, source_grid=src, target_grid=tgt, method="bilinear", src_mask=mask_b
+    )
     ref_u = regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear")
 
     np.testing.assert_allclose(out_a, ref_a, rtol=1e-11, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(out_b, ref_b, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(out_unmasked, ref_u, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_unmasked, ref_u, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
     assert not np.allclose(np.nan_to_num(out_a), np.nan_to_num(out_b))
 
 
@@ -381,7 +395,16 @@ def test_thread_safety_concurrent_cache_population(
 
 @pytest.mark.parametrize(
     "method",
-    ["bilinear", "quadratic12", "cubic_qm", "weno", "nearest", "average", "conservative", "knn"],
+    [
+        "bilinear",
+        "quadratic12",
+        "cubic_qm",
+        "weno",
+        "nearest",
+        "average",
+        "conservative",
+        "knn",
+    ],
 )
 def test_numerical_parity_all_methods_f64_and_f32(method: str) -> None:
     src = parse_grid("F16")
@@ -411,7 +434,9 @@ def test_numerical_parity_fe_and_all_target_grid_families() -> None:
     rng = np.random.default_rng(123)
     curv_field = rng.standard_normal((curv.ny, curv.nx)).astype(np.float64)
     rg_fe = Regridder(curv, tgt_ll, method="fe")
-    ref_fe = regrid_values(curv_field, source_grid=curv, target_grid=tgt_ll, method="fe")
+    ref_fe = regrid_values(
+        curv_field, source_grid=curv, target_grid=tgt_ll, method="fe"
+    )
     out_fe_1 = rg_fe.regrid_values(curv_field)
     out_fe_2 = rg_fe.regrid_values(curv_field)
     np.testing.assert_allclose(out_fe_1, ref_fe, rtol=1e-11, atol=1e-12, equal_nan=True)
@@ -464,14 +489,18 @@ def test_cumulative_target_coord_allocation_reduction() -> None:
         diffs = snap1.compare_to(snap0, "filename")
         # Sum positive allocations from horizontal.py
         return sum(
-            d.size_diff for d in diffs if d.size_diff > 0 and "horizontal.py" in str(d.traceback)
+            d.size_diff
+            for d in diffs
+            if d.size_diff > 0 and "horizontal.py" in str(d.traceback)
         )
 
     # Also measure direct cumulative allocation per call via tracemalloc peak in _target_rad_arrays
     cached_rad_calls = 0
     orig_rad = horiz_mod._target_rad_arrays
 
-    def _counting_rad(resolved_target: dict[str, Any], *, lon0: float, nextafter_lon: bool):
+    def _counting_rad(
+        resolved_target: dict[str, Any], *, lon0: float, nextafter_lon: bool
+    ):
         nonlocal cached_rad_calls
         key = (float(lon0), bool(nextafter_lon))
         if key not in resolved_target["rad_cache"]:
@@ -487,13 +516,17 @@ def test_cumulative_target_coord_allocation_reduction() -> None:
 
         cached_rad_calls = 0
         for _ in range(n_calls):
-            api_mod.regrid_values(field, source_grid=src, target_grid=tgt, method="bilinear")
+            api_mod.regrid_values(
+                field, source_grid=src, target_grid=tgt, method="bilinear"
+            )
         assert cached_rad_calls == n_calls
     finally:
         horiz_mod._target_rad_arrays = orig_rad  # type: ignore[assignment]
 
     cached_bytes = _measure_target_rad_bytes(lambda: rg.regrid_values(field))
-    assert cached_bytes < 1024 * 1024  # < 1 MB total across 20 calls (vs ~330 MB uncached)
+    assert (
+        cached_bytes < 1024 * 1024
+    )  # < 1 MB total across 20 calls (vs ~330 MB uncached)
 
 
 def test_caller_input_arrays_remain_writable() -> None:
@@ -622,12 +655,16 @@ def test_regional_and_non_prepared_horizontal_paths_preserve_semantics(
             target_mask=bad_mask,
         )
     with pytest.raises(ValueError) as rg_mask_exc:
-        Regridder(regional_src, tgt, method="bilinear", target_mask=bad_mask).regrid_values(field)
+        Regridder(
+            regional_src, tgt, method="bilinear", target_mask=bad_mask
+        ).regrid_values(field)
     assert str(rg_mask_exc.value) == str(ref_mask_exc.value)
 
     # Standard prepared path raises the same ValueError as stateless regrid_values
     with pytest.raises(ValueError, match="360 degrees"):
-        regrid_values(field, source_grid=regional_src, target_grid=tgt, method="bilinear")
+        regrid_values(
+            field, source_grid=regional_src, target_grid=tgt, method="bilinear"
+        )
     with pytest.raises(ValueError, match="360 degrees"):
         rg.regrid_values(field)
     assert rg._get_geom_cache()._horiz_prepared_source_meta is None
@@ -642,10 +679,13 @@ def test_regional_and_non_prepared_horizontal_paths_preserve_semantics(
         return np.full(tgt_lats.shape, 7.25, dtype=np.float64)
 
     monkeypatch.setattr(horiz_mod, "horizontal_regular_kernel", _custom_regular_kernel)
-    monkeypatch.setattr(horiz_mod, "horizontal_masked_regular_kernel", _custom_regular_kernel)
-    ref_fb = regrid_values(field, source_grid=regional_src, target_grid=tgt, method="bilinear")
+    monkeypatch.setattr(
+        horiz_mod, "horizontal_masked_regular_kernel", _custom_regular_kernel
+    )
+    ref_fb = regrid_values(
+        field, source_grid=regional_src, target_grid=tgt, method="bilinear"
+    )
     out_fb = rg.regrid_values(field)
     np.testing.assert_array_equal(out_fb, ref_fb)
     assert fallback_calls == 2
     assert rg._get_geom_cache()._horiz_prepared_source_meta is None
-

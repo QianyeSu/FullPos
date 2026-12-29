@@ -16,9 +16,8 @@ transforms (:class:`fullpos.spectral.LamSpectralTransform`):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
 import math
-import os
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
@@ -99,11 +98,21 @@ def _parse_int_nonneg(value: Any, name: str) -> int:
     return iv
 
 
-def _parse_int_pair(value: int | Sequence[int], name: str, *, allow_scalar: bool) -> tuple[int, int]:
-    if allow_scalar and not isinstance(value, bool) and isinstance(value, (int, np.integer)):
+def _parse_int_pair(
+    value: int | Sequence[int], name: str, *, allow_scalar: bool
+) -> tuple[int, int]:
+    if (
+        allow_scalar
+        and not isinstance(value, bool)
+        and isinstance(value, (int, np.integer))
+    ):
         iv = _parse_int_nonneg(value, name)
         return (iv, iv)
-    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence) or len(value) != 2:
+    if (
+        isinstance(value, (str, bytes))
+        or not isinstance(value, Sequence)
+        or len(value) != 2
+    ):
         expected = "an int or a 2-tuple (y, x)" if allow_scalar else "a 2-tuple (y, x)"
         raise ValueError(f"{name} must be {expected}, got {value!r}")
     return (
@@ -146,7 +155,9 @@ def _resolve_ezone_dims(
         raise ValueError("specify at most one of e_width or target_shape")
 
     if target_shape is not None:
-        ny_base, nx_base = _parse_int_pair(target_shape, "target_shape", allow_scalar=False)
+        ny_base, nx_base = _parse_int_pair(
+            target_shape, "target_shape", allow_scalar=False
+        )
         if ny_base < ny_ci or nx_base < nx_ci:
             raise ValueError(
                 f"target_shape ({ny_base}, {nx_base}) must be >= C+I shape ({ny_ci}, {nx_ci})"
@@ -176,7 +187,9 @@ def _detect_spatial_dims(
 ) -> tuple[str, str]:
     da_dims = tuple(str(d) for d in da.dims)
     if len(da_dims) < 2:
-        raise ValueError(f"expected DataArray with at least 2 dimensions, got dims={da_dims!r}")
+        raise ValueError(
+            f"expected DataArray with at least 2 dimensions, got dims={da_dims!r}"
+        )
     if dims is not None:
         if len(dims) != 2:
             raise ValueError(f"dims must be a 2-tuple (y_dim, x_dim), got {dims!r}")
@@ -189,7 +202,13 @@ def _detect_spatial_dims(
     if attrs_hint:
         ay = da.attrs.get("fullpos_ezone_y_dim")
         ax = da.attrs.get("fullpos_ezone_x_dim")
-        if isinstance(ay, str) and isinstance(ax, str) and ay in da_dims and ax in da_dims and ay != ax:
+        if (
+            isinstance(ay, str)
+            and isinstance(ax, str)
+            and ay in da_dims
+            and ax in da_dims
+            and ay != ax
+        ):
             return (ay, ax)
     dim_set = set(da_dims)
     for y_cand, x_cand in _PREFERRED_SPATIAL_DIM_PAIRS:
@@ -203,7 +222,9 @@ def _extend_1d_coord_values(coord_vals: np.ndarray, n_ext: int) -> np.ndarray | 
     if n_ext == n_ci:
         return coord_vals.copy()
     e_len = n_ext - n_ci
-    if not np.issubdtype(coord_vals.dtype, np.number) or np.issubdtype(coord_vals.dtype, np.bool_):
+    if not np.issubdtype(coord_vals.dtype, np.number) or np.issubdtype(
+        coord_vals.dtype, np.bool_
+    ):
         return None
     if n_ci >= 2:
         step = float(coord_vals[-1] - coord_vals[-2])
@@ -213,11 +234,17 @@ def _extend_1d_coord_values(coord_vals: np.ndarray, n_ext: int) -> np.ndarray | 
         step = 1.0
 
     if np.issubdtype(coord_vals.dtype, np.integer) and step.is_integer():
-        tail = coord_vals[-1] + int(step) * np.arange(1, e_len + 1, dtype=coord_vals.dtype)
+        tail = coord_vals[-1] + int(step) * np.arange(
+            1, e_len + 1, dtype=coord_vals.dtype
+        )
         return np.concatenate([coord_vals, tail])
 
-    out_dtype = coord_vals.dtype if np.issubdtype(coord_vals.dtype, np.floating) else np.float64
-    tail = (float(coord_vals[-1]) + step * np.arange(1, e_len + 1, dtype=np.float64)).astype(out_dtype)
+    out_dtype = (
+        coord_vals.dtype if np.issubdtype(coord_vals.dtype, np.floating) else np.float64
+    )
+    tail = (
+        float(coord_vals[-1]) + step * np.arange(1, e_len + 1, dtype=np.float64)
+    ).astype(out_dtype)
     return np.concatenate([coord_vals.astype(out_dtype, copy=False), tail])
 
 
@@ -255,7 +282,9 @@ def _run_ezone_slabbed(
     ny_in, nx_in = int(arr.shape[-2]), int(arr.shape[-1])
     lead_shape = arr.shape[:-2]
     nfield = math.prod(lead_shape) if lead_shape else 1
-    work_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    work_dtype = (
+        np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+    )
 
     if nfield <= 1:
         _validate_chunk_size_arg(chunk_size, max(1, nfield))
@@ -273,7 +302,9 @@ def _run_ezone_slabbed(
         with scoped_threads(num_threads):
             return np.asarray(kernel_fn(arr), dtype=work_dtype)
 
-    op_profile = _ezone_operator_cost_profile(op_ny, op_nx, work_dtype.itemsize, name=op_name)
+    op_profile = _ezone_operator_cost_profile(
+        op_ny, op_nx, work_dtype.itemsize, name=op_name
+    )
     eff_chunk_size = resolve_slab_chunk_size(
         nfield,
         max(1, op_ny * op_nx),
@@ -289,7 +320,11 @@ def _run_ezone_slabbed(
 
     out_ny, out_nx = out_shape_2d
     out_flat = np.empty((nfield, out_ny, out_nx), dtype=work_dtype)
-    arr_view = arr.reshape((nfield, ny_in, nx_in)) if (arr.flags.c_contiguous and arr.dtype == work_dtype) else None
+    arr_view = (
+        arr.reshape((nfield, ny_in, nx_in))
+        if (arr.flags.c_contiguous and arr.dtype == work_dtype)
+        else None
+    )
     with scoped_threads(num_threads):
         for start, stop in slices:
             if arr_view is not None:
@@ -317,7 +352,9 @@ def _run_ezone_lazy_slabbed(
     """Run a LAM E-zone kernel lazily over a Dask array, honoring planner leading-chunk sizing."""
     import dask.array as dask_da
 
-    work_dtype = np.dtype(np.float32) if darr.dtype == np.float32 else np.dtype(np.float64)
+    work_dtype = (
+        np.dtype(np.float32) if darr.dtype == np.float32 else np.dtype(np.float64)
+    )
     out_ny, out_nx = out_shape_2d
     op_ny, op_nx = op_shape_2d
 
@@ -329,7 +366,9 @@ def _run_ezone_lazy_slabbed(
 
     lead_0 = int(darr.shape[0]) if darr.ndim >= 3 else 1
     if darr.ndim >= 3 and lead_0 > 1:
-        op_profile = _ezone_operator_cost_profile(op_ny, op_nx, work_dtype.itemsize, name=op_name)
+        op_profile = _ezone_operator_cost_profile(
+            op_ny, op_nx, work_dtype.itemsize, name=op_name
+        )
         eff_k = resolve_slab_chunk_size(
             lead_0,
             max(1, op_ny * op_nx),
@@ -441,9 +480,17 @@ def _resolve_crop_window(
             raise ValueError(
                 f"e_width=({ey}, {ex}) with offset=({oy}, {ox}) leaves non-positive C+I shape ({ny_ci}, {nx_ci})"
             )
-    elif da_attrs is not None and "fullpos_ezone_ci_ny" in da_attrs and "fullpos_ezone_ci_nx" in da_attrs:
-        ny_ci = _parse_int_nonneg(da_attrs["fullpos_ezone_ci_ny"], "fullpos_ezone_ci_ny")
-        nx_ci = _parse_int_nonneg(da_attrs["fullpos_ezone_ci_nx"], "fullpos_ezone_ci_nx")
+    elif (
+        da_attrs is not None
+        and "fullpos_ezone_ci_ny" in da_attrs
+        and "fullpos_ezone_ci_nx" in da_attrs
+    ):
+        ny_ci = _parse_int_nonneg(
+            da_attrs["fullpos_ezone_ci_ny"], "fullpos_ezone_ci_ny"
+        )
+        nx_ci = _parse_int_nonneg(
+            da_attrs["fullpos_ezone_ci_nx"], "fullpos_ezone_ci_nx"
+        )
     else:
         msg = (
             "ci_shape or e_width is required when fullpos_ezone_* attributes are not present"
@@ -564,10 +611,16 @@ def lam_extend_ezone(
     scale_arg = None if boyd_scale is None else float(boyd_scale)
     if scale_arg is not None and (not np.isfinite(scale_arg) or scale_arg <= 0.0):
         raise ValueError(f"boyd_scale must be finite and > 0, got {boyd_scale!r}")
-    seam_w_arg = None if seam_width is None else _parse_int_nonneg(seam_width, "seam_width")
+    seam_w_arg = (
+        None if seam_width is None else _parse_int_nonneg(seam_width, "seam_width")
+    )
     seam_mix_arg = None if seam_mix_scale is None else float(seam_mix_scale)
-    if seam_mix_arg is not None and (not np.isfinite(seam_mix_arg) or seam_mix_arg <= 0.0):
-        raise ValueError(f"seam_mix_scale must be finite and > 0, got {seam_mix_scale!r}")
+    if seam_mix_arg is not None and (
+        not np.isfinite(seam_mix_arg) or seam_mix_arg <= 0.0
+    ):
+        raise ValueError(
+            f"seam_mix_scale must be finite and > 0, got {seam_mix_scale!r}"
+        )
     _validate_chunk_size_arg(chunk_size, 1)
 
     fn = _load_native_fn("lam_extend_ezone")
@@ -600,7 +653,11 @@ def lam_extend_ezone(
         ny_ci = int(da_ord.sizes[y_dim])
         nx_ci = int(da_ord.sizes[x_dim])
         ey, ex, ny_ext, nx_ext = _resolve_ezone_dims(
-            ny_ci, nx_ci, e_width=e_width, target_shape=target_shape, fft_friendly=fft_friendly
+            ny_ci,
+            nx_ci,
+            e_width=e_width,
+            target_shape=target_shape,
+            fft_friendly=fft_friendly,
         )
         raw_out = _run_extend(da_ord.data, ny_ext, nx_ext, ey, ex)
 
@@ -666,7 +723,11 @@ def lam_extend_ezone(
         )
     ny_ci, nx_ci = int(arr_or_dask.shape[-2]), int(arr_or_dask.shape[-1])
     ey, ex, ny_ext, nx_ext = _resolve_ezone_dims(
-        ny_ci, nx_ci, e_width=e_width, target_shape=target_shape, fft_friendly=fft_friendly
+        ny_ci,
+        nx_ci,
+        e_width=e_width,
+        target_shape=target_shape,
+        fft_friendly=fft_friendly,
     )
     return _run_extend(arr_or_dask, ny_ext, nx_ext, ey, ex)
 
@@ -740,7 +801,9 @@ def lam_crop_ci_domain(
 
     fn = _load_native_fn("lam_crop_ci_domain")
 
-    def _run_crop(arr_in: Any, ny_ext: int, nx_ext: int, ny_ci: int, nx_ci: int, oy: int, ox: int) -> Any:
+    def _run_crop(
+        arr_in: Any, ny_ext: int, nx_ext: int, ny_ci: int, nx_ci: int, oy: int, ox: int
+    ) -> Any:
         return _dispatch_ezone_array(
             arr_in,
             out_shape_2d=(int(ny_ci), int(nx_ci)),
@@ -748,7 +811,9 @@ def lam_crop_ci_domain(
             chunk_size=chunk_size,
             num_threads=num_threads,
             op_name="lam_crop_ci_domain",
-            kernel_fn=lambda slab: fn(slab, int(ny_ci), int(nx_ci), offset_y=int(oy), offset_x=int(ox)),
+            kernel_fn=lambda slab: fn(
+                slab, int(ny_ci), int(nx_ci), offset_y=int(oy), offset_x=int(ox)
+            ),
         )
 
     if is_dataarray(values):
@@ -761,8 +826,12 @@ def lam_crop_ci_domain(
         if offset is not None:
             oy, ox = _parse_int_pair(offset, "offset", allow_scalar=False)
         else:
-            oy = _parse_int_nonneg(da.attrs.get("fullpos_ezone_offset_y", 0), "offset_y")
-            ox = _parse_int_nonneg(da.attrs.get("fullpos_ezone_offset_x", 0), "offset_x")
+            oy = _parse_int_nonneg(
+                da.attrs.get("fullpos_ezone_offset_y", 0), "offset_y"
+            )
+            ox = _parse_int_nonneg(
+                da.attrs.get("fullpos_ezone_offset_x", 0), "offset_x"
+            )
 
         ny_ci, nx_ci = _resolve_crop_window(
             ny_ext,
@@ -805,7 +874,11 @@ def lam_crop_ci_domain(
             f"lam_crop_ci_domain expects at least a 2D array (..., ny_ext, nx_ext), got {arr_or_dask.ndim}D"
         )
     ny_ext, nx_ext = int(arr_or_dask.shape[-2]), int(arr_or_dask.shape[-1])
-    oy, ox = (0, 0) if offset is None else _parse_int_pair(offset, "offset", allow_scalar=False)
+    oy, ox = (
+        (0, 0)
+        if offset is None
+        else _parse_int_pair(offset, "offset", allow_scalar=False)
+    )
     ny_ci, nx_ci = _resolve_crop_window(
         ny_ext,
         nx_ext,

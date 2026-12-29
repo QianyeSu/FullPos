@@ -486,7 +486,9 @@ def test_build_local_commands_l2_rust_doc_and_clippy_tiers(
     ]
 
 
-def test_build_local_commands_pyo3_only_runs_doc_and_scoped_clippy_without_rust_tests() -> None:
+def test_build_local_commands_pyo3_only_runs_doc_and_scoped_clippy_without_rust_tests() -> (
+    None
+):
     plan = fast_verify.build_verification_plan(
         ["rust/fullpos-py/src/lib.rs"],
         event_name="pull_request",
@@ -557,7 +559,9 @@ def test_main_local_mode_sets_rustdocflags_in_subprocess_env(
 
 
 def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
-    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
 
     plan = fast_verify.build_verification_plan(
         ["Cargo.toml"],
@@ -582,13 +586,26 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         if src_match is not None:
             cmd.extend(shlex.split(src_match.group(1)))
         ci_ruff_cmds.append(cmd)
-    ci_ruff_check_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "check"]
+    ci_ruff_check_cmds = [
+        cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "check"
+    ]
     assert len(ci_ruff_check_cmds) == 1
     assert ci_ruff_check_cmds[0] in commands
-    ci_ruff_format_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "format"]
+    ci_ruff_format_cmds = [
+        cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "format"
+    ]
     for fmt_cmd in ci_ruff_format_cmds:
         assert fmt_cmd[2:4] == ["--check", "--no-cache"]
         assert fmt_cmd[4:] == ci_ruff_check_cmds[0][3:]
+
+    ci_ruff_normalized_version = re.search(
+        r'uses:\s*astral-sh/ruff-action@[^\n]+\n\s+with:\n(?:\s+\S+:[^\n]+\n)*?\s+version:\s*"([^"]+)"',
+        ci_text,
+    )
+    assert ci_ruff_normalized_version is not None
+    assert ci_ruff_normalized_version.group(1) == "0.17.6"
+    assert "ruff format --check --no-cache" in ci_text
+    assert "ruff check --no-cache --select I" in ci_text
 
     # 2. mypy Python versions and target scopes match CI
     ci_mypy_lines = re.findall(r"python -B -m mypy\s+(.+)", ci_text)
@@ -602,7 +619,10 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         ci_text,
     )
     assert cpd_match is not None
-    expected_cpd_tail = ["tools/check_ci_guardrails.py", *shlex.split(cpd_match.group(1))]
+    expected_cpd_tail = [
+        "tools/check_ci_guardrails.py",
+        *shlex.split(cpd_match.group(1)),
+    ]
     assert any(cmd[2:] == expected_cpd_tail for cmd in commands)
 
     # 4. cargo fmt & cargo doc (+ RUSTDOCFLAGS) match CI
@@ -631,10 +651,105 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
                 idx += 1
         return out
 
-    ci_clippy_normalized = [_strip_crate_scope(shlex.split(line)) for line in ci_clippy_lines]
+    ci_clippy_normalized = [
+        _strip_crate_scope(shlex.split(line)) for line in ci_clippy_lines
+    ]
     local_clippy_normalized = [
         _strip_crate_scope(cmd)
         for cmd in commands
         if len(cmd) >= 2 and cmd[:2] == ["cargo", "clippy"]
     ]
     assert local_clippy_normalized == ci_clippy_normalized
+
+
+def test_filter_diff_python_files_respects_extend_exclude_and_missing_paths(
+    tmp_path: pathlib.Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[tool.ruff]\nextend-exclude = ["extern", "tools/archive", "rust/target", "target", "vendor"]\n',
+        encoding="utf-8",
+    )
+    for rel in (
+        "src/fullpos/ok.py",
+        "docs/conf.py",
+        "README.md",
+        "extern/mod.py",
+        "tools/archive/old.py",
+        "rust/target/gen.py",
+        "target/gen.py",
+        "vendor/pkg.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x = 1\n", encoding="utf-8")
+
+    result = fast_verify.filter_diff_python_files(
+        [
+            "src/fullpos/ok.py",
+            "./docs/conf.py",
+            "README.md",
+            "src/fullpos/deleted.py",
+            "extern/mod.py",
+            "tools/archive/old.py",
+            "rust/target/gen.py",
+            "target/gen.py",
+            "vendor/pkg.py",
+        ],
+        root=tmp_path,
+    )
+    assert result == ["docs/conf.py", "src/fullpos/ok.py"]
+
+
+def test_build_local_commands_emits_diff_scoped_ruff_format_and_import_sort() -> None:
+    plan = fast_verify.build_verification_plan(
+        ["src/fullpos/spectral.py", "tools/fast_verify.py", "tests/does_not_exist.py"],
+        event_name="pull_request",
+        repo_private=False,
+        input_full_matrix=False,
+    )
+    commands = fast_verify.build_local_commands(plan, base_ref="origin/main")
+
+    assert commands[0] == [
+        "ruff",
+        "check",
+        "--no-cache",
+        "src/fullpos",
+        "tests",
+        "tools",
+        "docs/conf.py",
+    ]
+    assert commands[1] == [
+        "ruff",
+        "format",
+        "--check",
+        "--no-cache",
+        "src/fullpos/spectral.py",
+        "tools/fast_verify.py",
+    ]
+    assert commands[2] == [
+        "ruff",
+        "check",
+        "--no-cache",
+        "--select",
+        "I",
+        "src/fullpos/spectral.py",
+        "tools/fast_verify.py",
+    ]
+
+
+def test_diff_python_files_cli_filters_files(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    rc = fast_verify.main(
+        [
+            "--diff-python-files",
+            "--files",
+            "tools/fast_verify.py",
+            "README.md",
+            "extern/ignored.py",
+            "src/fullpos/deleted_missing.py",
+        ]
+    )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ["tools/fast_verify.py"]

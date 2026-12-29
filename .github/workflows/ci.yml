@@ -324,7 +324,27 @@ jobs:
       - name: Python static lint (ruff)
         uses: astral-sh/ruff-action@4919ec5cf1f49eff0871dbcea0da843445b837e6 # v3.6.1
         with:
+          version: "0.17.6"
           args: "check --no-cache src/fullpos tests tools docs/conf.py"
+
+      - name: Python PR-diff format & import sort (ruff)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BASE_REF}" ] || ! git rev-parse --verify "origin/${BASE_REF}" >/dev/null 2>&1; then
+            echo "No PR base ref available; skipping PR-diff ruff format & import sort check."
+            exit 0
+          fi
+          py_output="$(python3 -B tools/fast_verify.py --diff-python-files --base-ref "origin/${BASE_REF}")"
+          if [ -z "${py_output}" ]; then
+            echo "No modified Python files to check."
+            exit 0
+          fi
+          mapfile -t py_files <<< "${py_output}"
+          ruff format --check --no-cache "${py_files[@]}"
+          ruff check --no-cache --select I "${py_files[@]}"
 
       - name: Copy-paste duplication guard (multiprocess CPD <= 0.3%)
         run: |

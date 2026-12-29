@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -70,7 +69,7 @@ def test_openifs_cy49r1_physics_pbl_golden_fixture_valid() -> None:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_pbl_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_PBL_FIXTURE_PATH)["cases"]
 
@@ -175,12 +174,12 @@ def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
         p_sfc_64 = p[-1].astype(np.float64)
         t_up_64 = t[k_upper].astype(np.float64)
         p_up_64 = p[k_upper].astype(np.float64)
-        geom_up_64 = geom[k_upper].astype(np.float64)
         p_mid_64 = p[k_mid].astype(np.float64)
 
-        exp_lts = t_up_64 * (pc.eis_p_ref_pa / p_up_64) ** tc.rkappa - t_sfc_64 * (
-            pc.eis_p_ref_pa / p_sfc_64
-        ) ** tc.rkappa
+        exp_lts = (
+            t_up_64 * (pc.eis_p_ref_pa / p_up_64) ** tc.rkappa
+            - t_sfc_64 * (pc.eis_p_ref_pa / p_sfc_64) ** tc.rkappa
+        )
         if lcl_arg is None:
             za = np.log(np.maximum(q_sfc_64, pc.eis_q_min) * p_sfc_64 / pc.eis_e0_pa)
             td = (mc.r4les * za - mc.r3les * tc.t_ref) / (za - mc.r3les)
@@ -192,11 +191,13 @@ def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
         exp_gamma_m = (tc.g / tc.cp_dry) * (
             1.0
             - (1.0 + tc.lv * qs_850 / (tc.rd * t_bar))
-            / (1.0 + (tc.lv ** 2) * qs_850 / (tc.cp_dry * tc.rv * t_bar ** 2))
+            / (1.0 + (tc.lv**2) * qs_850 / (tc.cp_dry * tc.rv * t_bar**2))
         )
         np.testing.assert_allclose(res_2d["lts"], exp_lts, rtol=rtol, atol=atol)
         np.testing.assert_allclose(res_2d["lcl_m"], exp_lcl, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(res_2d["gamma_m_850"], exp_gamma_m, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(
+            res_2d["gamma_m_850"], exp_gamma_m, rtol=rtol, atol=atol
+        )
 
         res_3d = diagnose_inversion_strength(
             t,
@@ -212,15 +213,25 @@ def test_golden_vdfeis_parity(dtype: type[np.floating[Any]]) -> None:
         np.testing.assert_allclose(res_3d["eis"], exp, rtol=rtol, atol=atol)
         np.testing.assert_allclose(res_3d["lts"], exp_lts, rtol=rtol, atol=atol)
         np.testing.assert_allclose(res_3d["lcl_m"], exp_lcl, rtol=rtol, atol=atol)
-        np.testing.assert_allclose(res_3d["gamma_m_850"], exp_gamma_m, rtol=rtol, atol=atol)
+        np.testing.assert_allclose(
+            res_3d["gamma_m_850"], exp_gamma_m, rtol=rtol, atol=atol
+        )
         np.testing.assert_array_equal(res_3d["is_stratocumulus"], exp > 5.0)
         z_4 = float(geom[4, 0]) / tc.g
         z_3 = float(geom[3, 0]) / tc.g
-        exp_inv_base = np.array([z_4, z_4, np.nan, np.nan, np.nan, np.nan], dtype=np.float64)
-        exp_inv_top = np.array([z_3, z_3, np.nan, np.nan, np.nan, np.nan], dtype=np.float64)
+        exp_inv_base = np.array(
+            [z_4, z_4, np.nan, np.nan, np.nan, np.nan], dtype=np.float64
+        )
+        exp_inv_top = np.array(
+            [z_3, z_3, np.nan, np.nan, np.nan, np.nan], dtype=np.float64
+        )
         exp_inv_str = np.array([2.5, 2.5, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
         np.testing.assert_allclose(
-            res_3d["inversion_base_m"], exp_inv_base, rtol=rtol, atol=atol, equal_nan=True
+            res_3d["inversion_base_m"],
+            exp_inv_base,
+            rtol=rtol,
+            atol=atol,
+            equal_nan=True,
         )
         np.testing.assert_allclose(
             res_3d["inversion_top_m"], exp_inv_top, rtol=rtol, atol=atol, equal_nan=True
@@ -321,10 +332,16 @@ def test_golden_diag_turb_parity(dtype: type[np.floating[Any]]) -> None:
     assert res_off["edr_cat"].dtype == dt
     assert res_off["edr_mwt"].dtype == dt
     np.testing.assert_allclose(
-        res_off["edr_cat"], np.asarray(exp_off["pedrp1"], dtype=np.float64), rtol=rtol, atol=atol
+        res_off["edr_cat"],
+        np.asarray(exp_off["pedrp1"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
     )
     np.testing.assert_allclose(
-        res_off["edr_mwt"], np.asarray(exp_off["pedrp2"], dtype=np.float64), rtol=rtol, atol=atol
+        res_off["edr_mwt"],
+        np.asarray(exp_off["pedrp2"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
     )
 
     res_on = diagnose_turbulence_edr(
@@ -346,10 +363,16 @@ def test_golden_diag_turb_parity(dtype: type[np.floating[Any]]) -> None:
     )
     exp_on = case["golden"]["legwwms_true"]
     np.testing.assert_allclose(
-        res_on["edr_cat"], np.asarray(exp_on["pedrp1"], dtype=np.float64), rtol=rtol, atol=atol
+        res_on["edr_cat"],
+        np.asarray(exp_on["pedrp1"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
     )
     np.testing.assert_allclose(
-        res_on["edr_mwt"], np.asarray(exp_on["pedrp2"], dtype=np.float64), rtol=rtol, atol=atol
+        res_on["edr_mwt"],
+        np.asarray(exp_on["pedrp2"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
     )
 
 
@@ -371,8 +394,12 @@ def test_golden_ductdia_parity(dtype: type[np.floating[Any]]) -> None:
     geom = _arr(case["geom"], dt)
     exp = case["golden"]
 
-    res_full = diagnose_refractivity_ducting(t, q, p, geom, return_refractivity=True, axis=0)
-    res_stream = diagnose_refractivity_ducting(t, q, p, geom, return_refractivity=False, axis=0)
+    res_full = diagnose_refractivity_ducting(
+        t, q, p, geom, return_refractivity=True, axis=0
+    )
+    res_stream = diagnose_refractivity_ducting(
+        t, q, p, geom, return_refractivity=False, axis=0
+    )
 
     assert res_full["refractivity"].dtype == dt
     np.testing.assert_allclose(
@@ -447,8 +474,12 @@ def test_golden_vdftofdc_parity(dtype: type[np.floating[Any]]) -> None:
         np.testing.assert_allclose(got_exact, exp, rtol=1e-11, atol=1e-12)
 
     # Levels strictly above 5000 m (indices 0..2) and flat terrain column (col 3) are 0.0.
-    np.testing.assert_array_equal(got_default[:3], np.zeros((3, int(case["ncol"])), dtype=dt))
-    np.testing.assert_array_equal(got_default[:, 3], np.zeros(int(case["nlev"]), dtype=dt))
+    np.testing.assert_array_equal(
+        got_default[:3], np.zeros((3, int(case["ncol"])), dtype=dt)
+    )
+    np.testing.assert_array_equal(
+        got_default[:, 3], np.zeros(int(case["nlev"]), dtype=dt)
+    )
 
 
 def test_golden_physics_pbl_xarray_chunked_parity() -> None:
@@ -466,7 +497,9 @@ def test_golden_physics_pbl_xarray_chunked_parity() -> None:
     q_da = xr.DataArray(np.asarray(pbl_case["q"], dtype=np.float64), dims=dims)
     geom_da = xr.DataArray(np.asarray(pbl_case["geom"], dtype=np.float64), dims=dims)
 
-    got_mono = diagnose_pbl_height(u_da, v_da, t_da, q_da, geom_da, vertical_dim="level")
+    got_mono = diagnose_pbl_height(
+        u_da, v_da, t_da, q_da, geom_da, vertical_dim="level"
+    )
     got_chunked = diagnose_pbl_height(
         u_da.chunk({"level": 4, "column": 3}),
         v_da.chunk({"level": 4, "column": 3}),
@@ -484,7 +517,9 @@ def test_golden_physics_pbl_xarray_chunked_parity() -> None:
     u_t = xr.DataArray(np.asarray(tofd_case["u"], dtype=np.float64), dims=dims)
     v_t = xr.DataArray(np.asarray(tofd_case["v"], dtype=np.float64), dims=dims)
     g_t = xr.DataArray(np.asarray(tofd_case["geom"], dtype=np.float64), dims=dims)
-    sig_t = xr.DataArray(np.asarray(tofd_case["sigflt"], dtype=np.float64), dims=("column",))
+    sig_t = xr.DataArray(
+        np.asarray(tofd_case["sigflt"], dtype=np.float64), dims=("column",)
+    )
 
     tofd_mono = diagnose_tofd(u_t, v_t, g_t, sig_t, vertical_dim="level")
     tofd_chunked = diagnose_tofd(

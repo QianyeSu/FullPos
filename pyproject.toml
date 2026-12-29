@@ -36,6 +36,7 @@ dev = [
     "pytest-cov",
     "build",
     "maturin>=1.0,<2.0",
+    "ruff==0.17.6",
 ]
 docs = [
     "sphinx>=7",
@@ -76,4 +77,4 @@ target-version = "py310"
 extend-exclude = ["extern", "tools/archive", "rust/target", "target", "vendor"]
 
 [tool.ruff.lint]
-select = ["E9", "F63", "F7", "F82"]
+select = ["E9", "F", "B008", "B023", "B904", "UP"]

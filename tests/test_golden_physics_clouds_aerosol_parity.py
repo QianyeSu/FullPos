@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -62,21 +61,25 @@ def test_openifs_cy49r1_physics_clouds_aerosol_golden_fixture_valid() -> None:
     assert PHYSICS_CLOUDS_AEROSOL_FIXTURE_PATH.is_file(), (
         f"Missing Golden fixture: {PHYSICS_CLOUDS_AEROSOL_FIXTURE_PATH}"
     )
-    assert PHYSICS_CLOUDS_AEROSOL_FIXTURE_PATH.stat().st_size <= MAX_GOLDEN_FIXTURE_BYTES
+    assert (
+        PHYSICS_CLOUDS_AEROSOL_FIXTURE_PATH.stat().st_size <= MAX_GOLDEN_FIXTURE_BYTES
+    )
     payload = load_golden_fixture(PHYSICS_CLOUDS_AEROSOL_FIXTURE_PATH)
     prov = payload["provenance"]
     assert prov["upstream_version"] == "CY49R1"
     assert prov["upstream_commit_sha"] == EXPECTED_COMMIT
-    assert prov["generated_by"] == "tools/golden_drivers/gen_openifs_cy49r1_clouds_aerosol.py"
     assert (
-        prov["routine_or_api"]
-        == "RADVIS,SUSRTCOP,CLDPP,CLOUD_OVERLAP_DECORR_LEN,"
+        prov["generated_by"]
+        == "tools/golden_drivers/gen_openifs_cy49r1_clouds_aerosol.py"
+    )
+    assert (
+        prov["routine_or_api"] == "RADVIS,SUSRTCOP,CLDPP,CLOUD_OVERLAP_DECORR_LEN,"
         "DIAG_CLOUDS,AER_SSALT,AER_SSALT_GRYTHE,AER_SSALT_ALBERT,"
         "SU_AERP,AER_RAD,SU_AEROP"
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(PHYSICS_CLOUDS_AEROSOL_FIXTURE_PATH)["cases"]
 
@@ -88,8 +91,12 @@ def _arr(values: Any, dt: np.dtype[Any]) -> np.ndarray:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_radvis_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_clouds_aerosol_native():
-        pytest.skip("compiled fullpos._fullpos_rs clouds/aerosol extension not available")
-    _, _, CloudFogConstants, _, _, _, diagnose_visibility, *_ = _import_clouds_aerosol_api()
+        pytest.skip(
+            "compiled fullpos._fullpos_rs clouds/aerosol extension not available"
+        )
+    _, _, CloudFogConstants, _, _, _, diagnose_visibility, *_ = (
+        _import_clouds_aerosol_api()
+    )
 
     case = _load_cases()["radvis"]
     dt = np.dtype(dtype)
@@ -100,10 +107,18 @@ def test_golden_radvis_parity(dtype: type[np.floating[Any]]) -> None:
     if not is_f32:
         cf = CloudFogConstants()
         jsw10 = case["yoesrtcop_jsw10"]
-        assert np.isclose(cf.ifsrad_rsaswa, float(jsw10["rsaswa"]), rtol=1e-12, atol=0.0)
-        assert np.isclose(cf.ifsrad_rsaswb, float(jsw10["rsaswb"]), rtol=1e-12, atol=0.0)
-        assert np.isclose(cf.ifsrad_rsfua0, float(jsw10["rsfua0"]), rtol=1e-12, atol=0.0)
-        assert np.isclose(cf.ifsrad_rsfua1, float(jsw10["rsfua1"]), rtol=1e-12, atol=0.0)
+        assert np.isclose(
+            cf.ifsrad_rsaswa, float(jsw10["rsaswa"]), rtol=1e-12, atol=0.0
+        )
+        assert np.isclose(
+            cf.ifsrad_rsaswb, float(jsw10["rsaswb"]), rtol=1e-12, atol=0.0
+        )
+        assert np.isclose(
+            cf.ifsrad_rsfua0, float(jsw10["rsfua0"]), rtol=1e-12, atol=0.0
+        )
+        assert np.isclose(
+            cf.ifsrad_rsfua1, float(jsw10["rsfua1"]), rtol=1e-12, atol=0.0
+        )
 
     p_sfc = _arr(case["p"][-1], dt)
     t_sfc = _arr(case["t"][-1], dt)
@@ -115,7 +130,14 @@ def test_golden_radvis_parity(dtype: type[np.floating[Any]]) -> None:
 
     for alg_py, gold_key in (("obs_fit", "obsfit"), ("ifs_rad", "ifsrad")):
         res = diagnose_visibility(
-            p_sfc, t_sfc, ql_sfc, qi_sfc, qr_sfc, qs_sfc, aer_ext=aer_ext, algorithm=alg_py
+            p_sfc,
+            t_sfc,
+            ql_sfc,
+            qi_sfc,
+            qr_sfc,
+            qs_sfc,
+            aer_ext=aer_ext,
+            algorithm=alg_py,
         )
         exp = case["golden"][gold_key]
         for py_key, fort_key in (
@@ -125,11 +147,21 @@ def test_golden_radvis_parity(dtype: type[np.floating[Any]]) -> None:
         ):
             assert res[py_key].dtype == dt
             np.testing.assert_allclose(
-                res[py_key], np.asarray(exp[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+                res[py_key],
+                np.asarray(exp[fort_key], dtype=np.float64),
+                rtol=rtol,
+                atol=atol,
             )
 
     res_obs = diagnose_visibility(
-        p_sfc, t_sfc, ql_sfc, qi_sfc, qr_sfc, qs_sfc, aer_ext=aer_ext, algorithm="obs_fit"
+        p_sfc,
+        t_sfc,
+        ql_sfc,
+        qi_sfc,
+        qr_sfc,
+        qs_sfc,
+        aer_ext=aer_ext,
+        algorithm="obs_fit",
     )
     assert res_obs["vis_regime"].dtype == np.uint8
     assert list(res_obs["vis_regime"][:4]) == [0, 1, 2, 3]
@@ -138,7 +170,9 @@ def test_golden_radvis_parity(dtype: type[np.floating[Any]]) -> None:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_cldpp_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_clouds_aerosol_native():
-        pytest.skip("compiled fullpos._fullpos_rs clouds/aerosol extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs clouds/aerosol extension not available"
+        )
     _, _, _, diagnose_cloud_cover, *_ = _import_clouds_aerosol_api()
 
     case = _load_cases()["cldpp"]
@@ -155,13 +189,25 @@ def test_golden_cldpp_parity(dtype: type[np.floating[Any]]) -> None:
 
     res_maxran = diagnose_cloud_cover(paph, pa, scheme="maximum_random", axis=0)
     exp_maxran = case["golden"]["pre2017_max_ran"]
-    for py_key, fort_key in (("tcc", "pct"), ("hcc", "pch"), ("mcc", "pcm"), ("lcc", "pcl")):
+    for py_key, fort_key in (
+        ("tcc", "pct"),
+        ("hcc", "pch"),
+        ("mcc", "pcm"),
+        ("lcc", "pcl"),
+    ):
         assert res_maxran[py_key].dtype == dt
         np.testing.assert_allclose(
-            res_maxran[py_key], np.asarray(exp_maxran[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+            res_maxran[py_key],
+            np.asarray(exp_maxran[fort_key], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
 
-    for mode_name, ndecolat in (("constant", 0), ("linear_lat", 1), ("cosine_sq_lat", 2)):
+    for mode_name, ndecolat in (
+        ("constant", 0),
+        ("linear_lat", 1),
+        ("cosine_sq_lat", 2),
+    ):
         res_exp = diagnose_cloud_cover(
             paph,
             pa,
@@ -173,17 +219,29 @@ def test_golden_cldpp_parity(dtype: type[np.floating[Any]]) -> None:
             axis=0,
         )
         exp_gen = case["golden"][f"ecrad_exp_ran_ndecolat_{ndecolat}"]
-        for py_key, fort_key in (("tcc", "pct"), ("hcc", "pch"), ("mcc", "pcm"), ("lcc", "pcl")):
+        for py_key, fort_key in (
+            ("tcc", "pct"),
+            ("hcc", "pch"),
+            ("mcc", "pcm"),
+            ("lcc", "pcl"),
+        ):
             assert res_exp[py_key].dtype == dt
             np.testing.assert_allclose(
-                res_exp[py_key], np.asarray(exp_gen[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+                res_exp[py_key],
+                np.asarray(exp_gen[fort_key], dtype=np.float64),
+                rtol=rtol,
+                atol=atol,
             )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_golden_diag_clouds_levels_and_base_parity(dtype: type[np.floating[Any]]) -> None:
+def test_golden_diag_clouds_levels_and_base_parity(
+    dtype: type[np.floating[Any]],
+) -> None:
     if not _has_clouds_aerosol_native():
-        pytest.skip("compiled fullpos._fullpos_rs clouds/aerosol extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs clouds/aerosol extension not available"
+        )
     _, _, _, _, diagnose_cloud_base_and_levels, *_ = _import_clouds_aerosol_api()
 
     case = _load_cases()["diag_clouds"]["levels_and_base"]
@@ -224,14 +282,19 @@ def test_golden_diag_clouds_levels_and_base_parity(dtype: type[np.floating[Any]]
     ):
         assert res[py_key].dtype == dt
         np.testing.assert_allclose(
-            res[py_key], np.asarray(exp[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+            res[py_key],
+            np.asarray(exp[fort_key], dtype=np.float64),
+            rtol=rtol,
+            atol=atol,
         )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_diag_clouds_precip_type_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_clouds_aerosol_native():
-        pytest.skip("compiled fullpos._fullpos_rs clouds/aerosol extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs clouds/aerosol extension not available"
+        )
     _, _, _, _, _, diagnose_precip_type, *_ = _import_clouds_aerosol_api()
 
     case = _load_cases()["diag_clouds"]["precip_type"]
@@ -250,18 +313,27 @@ def test_golden_diag_clouds_precip_type_parity(dtype: type[np.floating[Any]]) ->
     )
     exp = case["golden"]
     assert res["precip_type"].dtype == np.uint8
-    np.testing.assert_array_equal(res["precip_type"], np.asarray(exp["pprectype"], dtype=np.uint8))
+    np.testing.assert_array_equal(
+        res["precip_type"], np.asarray(exp["pprectype"], dtype=np.uint8)
+    )
     assert res["freezing_rain_flux"].dtype == dt
     np.testing.assert_allclose(
-        res["freezing_rain_flux"], np.asarray(exp["pfzra"], dtype=np.float64), rtol=rtol, atol=atol
+        res["freezing_rain_flux"],
+        np.asarray(exp["pfzra"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
     )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_aer_ssalt_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_clouds_aerosol_native():
-        pytest.skip("compiled fullpos._fullpos_rs clouds/aerosol extension not available")
-    _, AerosolConstants, *_, diagnose_sea_salt_emission, _ = _import_clouds_aerosol_api()
+        pytest.skip(
+            "compiled fullpos._fullpos_rs clouds/aerosol extension not available"
+        )
+    _, AerosolConstants, *_, diagnose_sea_salt_emission, _ = (
+        _import_clouds_aerosol_api()
+    )
 
     case = _load_cases()["aer_ssalt"]
     dt = np.dtype(dtype)
@@ -272,11 +344,21 @@ def test_golden_aer_ssalt_parity(dtype: type[np.floating[Any]]) -> None:
     if not is_f32:
         ac_default = AerosolConstants()
         c_true = case["constants"]["rh80_true"]
-        assert np.isclose(ac_default.rssflx_bin1, c_true["zssflx3"][0], rtol=1e-12, atol=0.0)
-        assert np.isclose(ac_default.rssflx_bin2, c_true["zssflx3"][1], rtol=1e-12, atol=0.0)
-        assert np.isclose(ac_default.rssflx_bin3, c_true["zssflx3"][2], rtol=1e-12, atol=0.0)
-        assert np.isclose(ac_default.rss_rh80_massfac, c_true["rss_rh80_massfac"], rtol=1e-12)
-        assert np.isclose(ac_default.rss_dry_massfac, c_true["rss_dry_massfac"], rtol=1e-12)
+        assert np.isclose(
+            ac_default.rssflx_bin1, c_true["zssflx3"][0], rtol=1e-12, atol=0.0
+        )
+        assert np.isclose(
+            ac_default.rssflx_bin2, c_true["zssflx3"][1], rtol=1e-12, atol=0.0
+        )
+        assert np.isclose(
+            ac_default.rssflx_bin3, c_true["zssflx3"][2], rtol=1e-12, atol=0.0
+        )
+        assert np.isclose(
+            ac_default.rss_rh80_massfac, c_true["rss_rh80_massfac"], rtol=1e-12
+        )
+        assert np.isclose(
+            ac_default.rss_dry_massfac, c_true["rss_dry_massfac"], rtol=1e-12
+        )
 
     pci = _arr(case["pci"], dt)
     plsm = _arr(case["plsm"], dt)
@@ -304,7 +386,9 @@ def test_golden_aer_ssalt_parity(dtype: type[np.floating[Any]]) -> None:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_golden_aer_rad_550nm_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_clouds_aerosol_native():
-        pytest.skip("compiled fullpos._fullpos_rs clouds/aerosol extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs clouds/aerosol extension not available"
+        )
     from fullpos import ThermodynamicConstants
 
     tc = ThermodynamicConstants()
@@ -322,7 +406,9 @@ def test_golden_aer_rad_550nm_parity(dtype: type[np.floating[Any]]) -> None:
     pt = _arr(case["pt"], dt)
     pq = _arr(case["pq"], dt)
     paero = np.asarray(case["paero"], dtype=np.float64)
-    species = {name: _arr(paero[idx], dt) for idx, name in enumerate(AERO_SPECIES_NAMES)}
+    species = {
+        name: _arr(paero[idx], dt) for idx, name in enumerate(AERO_SPECIES_NAMES)
+    }
 
     for ss_rh80_flag, mode_label in ((True, "rh80_true"), (False, "rh80_false")):
         res = diagnose_aerosol_optics_550nm(
@@ -337,10 +423,15 @@ def test_golden_aer_rad_550nm_parity(dtype: type[np.floating[Any]]) -> None:
         ):
             assert res[py_key].dtype == dt
             np.testing.assert_allclose(
-                res[py_key], np.asarray(exp[fort_key], dtype=np.float64), rtol=rtol, atol=atol
+                res[py_key],
+                np.asarray(exp[fort_key], dtype=np.float64),
+                rtol=rtol,
+                atol=atol,
             )
         assert res["extinction_m1"].dtype == dt
-        dz_64 = (dp.astype(np.float64) / tc.g) * (tc.rd * pt.astype(np.float64) / pap.astype(np.float64))
+        dz_64 = (dp.astype(np.float64) / tc.g) * (
+            tc.rd * pt.astype(np.float64) / pap.astype(np.float64)
+        )
         exp_ext = np.where(
             dp.astype(np.float64) == 0.0,
             0.0,
@@ -351,7 +442,9 @@ def test_golden_aer_rad_550nm_parity(dtype: type[np.floating[Any]]) -> None:
 
 def test_golden_physics_clouds_aerosol_xarray_chunked_parity() -> None:
     if not _has_clouds_aerosol_native():
-        pytest.skip("compiled fullpos._fullpos_rs clouds/aerosol extension not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs clouds/aerosol extension not available"
+        )
     xr = pytest.importorskip("xarray")
     pytest.importorskip("dask.array")
     (
@@ -372,10 +465,18 @@ def test_golden_physics_clouds_aerosol_xarray_chunked_parity() -> None:
     paph_da = xr.DataArray(
         np.asarray(cld_case["paph"], dtype=np.float64), dims=("half_level", "column")
     )
-    pa_da = xr.DataArray(np.asarray(cld_case["pa"], dtype=np.float64), dims=("level", "column"))
-    pap_da = xr.DataArray(np.asarray(cld_case["pap"], dtype=np.float64), dims=("level", "column"))
-    t_da = xr.DataArray(np.asarray(cld_case["t"], dtype=np.float64), dims=("level", "column"))
-    lat_da = xr.DataArray(np.asarray(cld_case["lat_rad"], dtype=np.float64), dims=("column",))
+    pa_da = xr.DataArray(
+        np.asarray(cld_case["pa"], dtype=np.float64), dims=("level", "column")
+    )
+    pap_da = xr.DataArray(
+        np.asarray(cld_case["pap"], dtype=np.float64), dims=("level", "column")
+    )
+    t_da = xr.DataArray(
+        np.asarray(cld_case["t"], dtype=np.float64), dims=("level", "column")
+    )
+    lat_da = xr.DataArray(
+        np.asarray(cld_case["lat_rad"], dtype=np.float64), dims=("column",)
+    )
 
     cc_mono = diagnose_cloud_cover(
         paph_da,
@@ -401,7 +502,12 @@ def test_golden_physics_clouds_aerosol_xarray_chunked_parity() -> None:
         chunks={"level": 3, "column": 3},
     )
     exp_cc = cld_case["golden"]["ecrad_exp_ran_ndecolat_2"]
-    for py_key, fort_key in (("tcc", "pct"), ("hcc", "pch"), ("mcc", "pcm"), ("lcc", "pcl")):
+    for py_key, fort_key in (
+        ("tcc", "pct"),
+        ("hcc", "pch"),
+        ("mcc", "pcm"),
+        ("lcc", "pcl"),
+    ):
         np.testing.assert_allclose(
             cc_mono[py_key].values, exp_cc[fort_key], rtol=1e-11, atol=1e-12
         )
@@ -411,13 +517,27 @@ def test_golden_physics_clouds_aerosol_xarray_chunked_parity() -> None:
 
     # 2. Cloud base & levels chunked parity
     dc_case = cases["diag_clouds"]["levels_and_base"]
-    p_dc = xr.DataArray(np.asarray(dc_case["pap"], dtype=np.float64), dims=("level", "column"))
-    t_dc = xr.DataArray(np.asarray(dc_case["pt"], dtype=np.float64), dims=("level", "column"))
-    q_dc = xr.DataArray(np.asarray(dc_case["pq"], dtype=np.float64), dims=("level", "column"))
-    ql_dc = xr.DataArray(np.asarray(dc_case["pl"], dtype=np.float64), dims=("level", "column"))
-    qi_dc = xr.DataArray(np.asarray(dc_case["pi"], dtype=np.float64), dims=("level", "column"))
-    pa_dc = xr.DataArray(np.asarray(dc_case["pa"], dtype=np.float64), dims=("level", "column"))
-    g_dc = xr.DataArray(np.asarray(dc_case["pgeo"], dtype=np.float64), dims=("level", "column"))
+    p_dc = xr.DataArray(
+        np.asarray(dc_case["pap"], dtype=np.float64), dims=("level", "column")
+    )
+    t_dc = xr.DataArray(
+        np.asarray(dc_case["pt"], dtype=np.float64), dims=("level", "column")
+    )
+    q_dc = xr.DataArray(
+        np.asarray(dc_case["pq"], dtype=np.float64), dims=("level", "column")
+    )
+    ql_dc = xr.DataArray(
+        np.asarray(dc_case["pl"], dtype=np.float64), dims=("level", "column")
+    )
+    qi_dc = xr.DataArray(
+        np.asarray(dc_case["pi"], dtype=np.float64), dims=("level", "column")
+    )
+    pa_dc = xr.DataArray(
+        np.asarray(dc_case["pa"], dtype=np.float64), dims=("level", "column")
+    )
+    g_dc = xr.DataArray(
+        np.asarray(dc_case["pgeo"], dtype=np.float64), dims=("level", "column")
+    )
     pgeoh_dc = np.asarray(dc_case["pgeoh"], dtype=np.float64)
     ldcum_dc = np.asarray(dc_case["ldcum"], dtype=np.int32)
     kcbot_dc = np.asarray(dc_case["kcbot_0idx"], dtype=np.int32)
@@ -452,31 +572,34 @@ def test_golden_physics_clouds_aerosol_xarray_chunked_parity() -> None:
         ("twetb_1c_level_m", "pztwetb_1c"),
     ):
         np.testing.assert_allclose(
-            dc_chunked[py_key].values, dc_case["golden"][fort_key], rtol=1e-11, atol=1e-10
+            dc_chunked[py_key].values,
+            dc_case["golden"][fort_key],
+            rtol=1e-11,
+            atol=1e-10,
         )
 
     # 3. RADVIS visibility chunked parity
     rv_case = cases["radvis"]
     rv_dims = ("column",)
     vis_chunked = diagnose_visibility(
-        xr.DataArray(np.asarray(rv_case["p"][-1], dtype=np.float64), dims=rv_dims).chunk(
-            {"column": 4}
-        ),
-        xr.DataArray(np.asarray(rv_case["t"][-1], dtype=np.float64), dims=rv_dims).chunk(
-            {"column": 4}
-        ),
-        xr.DataArray(np.asarray(rv_case["ql"][-1], dtype=np.float64), dims=rv_dims).chunk(
-            {"column": 4}
-        ),
-        xr.DataArray(np.asarray(rv_case["qi"][-1], dtype=np.float64), dims=rv_dims).chunk(
-            {"column": 4}
-        ),
-        xr.DataArray(np.asarray(rv_case["qr"][-1], dtype=np.float64), dims=rv_dims).chunk(
-            {"column": 4}
-        ),
-        xr.DataArray(np.asarray(rv_case["qs"][-1], dtype=np.float64), dims=rv_dims).chunk(
-            {"column": 4}
-        ),
+        xr.DataArray(
+            np.asarray(rv_case["p"][-1], dtype=np.float64), dims=rv_dims
+        ).chunk({"column": 4}),
+        xr.DataArray(
+            np.asarray(rv_case["t"][-1], dtype=np.float64), dims=rv_dims
+        ).chunk({"column": 4}),
+        xr.DataArray(
+            np.asarray(rv_case["ql"][-1], dtype=np.float64), dims=rv_dims
+        ).chunk({"column": 4}),
+        xr.DataArray(
+            np.asarray(rv_case["qi"][-1], dtype=np.float64), dims=rv_dims
+        ).chunk({"column": 4}),
+        xr.DataArray(
+            np.asarray(rv_case["qr"][-1], dtype=np.float64), dims=rv_dims
+        ).chunk({"column": 4}),
+        xr.DataArray(
+            np.asarray(rv_case["qs"][-1], dtype=np.float64), dims=rv_dims
+        ).chunk({"column": 4}),
         aer_ext=xr.DataArray(
             np.asarray(rv_case["aer_ext"], dtype=np.float64), dims=rv_dims
         ).chunk({"column": 4}),
@@ -493,9 +616,9 @@ def test_golden_physics_clouds_aerosol_xarray_chunked_parity() -> None:
     # 4. Sea-salt emission & 550 nm aerosol optics chunked parity
     ss_case = cases["aer_ssalt"]
     ss_chunked = diagnose_sea_salt_emission(
-        xr.DataArray(np.asarray(ss_case["pwind"], dtype=np.float64), dims=rv_dims).chunk(
-            {"column": 3}
-        ),
+        xr.DataArray(
+            np.asarray(ss_case["pwind"], dtype=np.float64), dims=rv_dims
+        ).chunk({"column": 3}),
         xr.DataArray(np.asarray(ss_case["plsm"], dtype=np.float64), dims=rv_dims).chunk(
             {"column": 3}
         ),

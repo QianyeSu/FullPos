@@ -4,20 +4,34 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
-from dataclasses import dataclass
 import fnmatch
 import json
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+tomllib: Any = None
+if sys.version_info >= (3, 11):
+    import tomllib
 
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+RUFF_EXTEND_EXCLUDE_DEFAULT: tuple[str, ...] = (
+    "extern",
+    "tools/archive",
+    "rust/target",
+    "target",
+    "vendor",
+)
 
 PURE_RUST_CRATES: tuple[str, ...] = (
     "fullpos-core",
@@ -126,8 +140,12 @@ class VerificationPlan:
             "type_check": _bool_str(self.type_check),
             "python_test": _bool_str(self.python_test),
             "full_ci": _bool_str(self.full_ci),
-            "rust_os_matrix": json.dumps(list(self.rust_os_matrix), separators=(",", ":")),
-            "python_matrix": json.dumps(list(self.python_matrix), separators=(",", ":")),
+            "rust_os_matrix": json.dumps(
+                list(self.rust_os_matrix), separators=(",", ":")
+            ),
+            "python_matrix": json.dumps(
+                list(self.python_matrix), separators=(",", ":")
+            ),
         }
 
     def to_dict(self) -> dict[str, object]:
@@ -175,6 +193,95 @@ def _normalize_path(raw: str) -> str:
     while norm.startswith("./"):
         norm = norm[2:]
     return norm.lstrip("/")
+
+
+def load_ruff_extend_exclude(root: pathlib.Path = REPO_ROOT) -> tuple[str, ...]:
+    """Read ``[tool.ruff].extend-exclude`` from ``pyproject.toml`` with a safe fallback."""
+    pyproject_path = root / "pyproject.toml"
+    if not pyproject_path.is_file():
+        return RUFF_EXTEND_EXCLUDE_DEFAULT
+    text = pyproject_path.read_text(encoding="utf-8")
+    if tomllib is not None:
+        data = tomllib.loads(text)
+        ruff_cfg = data.get("tool", {}).get("ruff", {})
+        raw_excludes = ruff_cfg.get("extend-exclude")
+        if isinstance(raw_excludes, list):
+            return tuple(
+                norm
+                for item in raw_excludes
+                if isinstance(item, str) and (norm := _normalize_path(item).rstrip("/"))
+            )
+        return RUFF_EXTEND_EXCLUDE_DEFAULT
+    section_match = re.search(r"(?ms)^\[tool\.ruff\]\s*(.*?)(?:^\[|\Z)", text)
+    if section_match is None:
+        return RUFF_EXTEND_EXCLUDE_DEFAULT
+    exclude_match = re.search(
+        r"extend-exclude\s*=\s*\[(.*?)\]",
+        section_match.group(1),
+        re.DOTALL,
+    )
+    if exclude_match is None:
+        return RUFF_EXTEND_EXCLUDE_DEFAULT
+    items = re.findall(r"""['"]([^'"]+)['"]""", exclude_match.group(1))
+    return tuple(norm for item in items if (norm := _normalize_path(item).rstrip("/")))
+
+
+def _is_ruff_excluded(path: str, excludes: Sequence[str]) -> bool:
+    norm_path = _normalize_path(path)
+    for raw_pat in excludes:
+        pat = _normalize_path(raw_pat).rstrip("/")
+        if not pat:
+            continue
+        if (
+            norm_path == pat
+            or norm_path.startswith(f"{pat}/")
+            or fnmatch.fnmatch(norm_path, pat)
+        ):
+            return True
+    return False
+
+
+def filter_diff_python_files(
+    paths: Sequence[str],
+    *,
+    root: pathlib.Path = REPO_ROOT,
+    excludes: Sequence[str] | None = None,
+) -> list[str]:
+    """Filter candidate changed paths to existing, non-excluded ``.py`` files."""
+    active_excludes = (
+        load_ruff_extend_exclude(root) if excludes is None else tuple(excludes)
+    )
+    selected: set[str] = set()
+    for raw in paths:
+        norm = _normalize_path(raw)
+        if not norm.endswith(".py"):
+            continue
+        if _is_ruff_excluded(norm, active_excludes):
+            continue
+        if not (root / norm).is_file():
+            continue
+        selected.add(norm)
+    return sorted(selected)
+
+
+def collect_diff_python_files(root: pathlib.Path, base_ref: str) -> list[str]:
+    """Collect added/copied/modified/renamed existing Python files vs ``base_ref``."""
+    if (
+        not base_ref
+        or subprocess.run(
+            ["git", "rev-parse", "--verify", base_ref],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        != 0
+    ):
+        return []
+    raw = _git_lines(
+        root, ["diff", "--name-only", "--diff-filter=ACMR", f"{base_ref}...HEAD"]
+    )
+    return filter_diff_python_files(raw, root=root)
 
 
 def build_verification_plan(
@@ -365,13 +472,16 @@ def collect_ci_changed_files(
 def collect_local_changed_files(root: pathlib.Path, base_ref: str) -> list[str]:
     """Collect committed diff vs base_ref plus unstaged/untracked local files."""
     files: set[str] = set()
-    if subprocess.run(
-        ["git", "rev-parse", "--verify", base_ref],
-        cwd=root,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0:
+    if (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", base_ref],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
+    ):
         files.update(_git_lines(root, ["diff", "--name-only", f"{base_ref}...HEAD"]))
     files.update(_git_lines(root, ["diff", "--name-only"]))
     files.update(_git_lines(root, ["diff", "--cached", "--name-only"]))
@@ -416,15 +526,30 @@ def build_local_commands(
     skip_rust: bool = False,
     use_ramdisk: bool = False,
     run_pytest: bool = True,
+    root: pathlib.Path = REPO_ROOT,
 ) -> list[list[str]]:
     """Build ordered local verification commands matching the computed plan tier."""
     commands: list[list[str]] = []
     py_exe = sys.executable
+    diff_py_files = filter_diff_python_files(plan.changed_files, root=root)
 
     if plan.type_check or plan.python_test:
         commands.append(
-            ["ruff", "check", "--no-cache", "src/fullpos", "tests", "tools", "docs/conf.py"]
+            [
+                "ruff",
+                "check",
+                "--no-cache",
+                "src/fullpos",
+                "tests",
+                "tools",
+                "docs/conf.py",
+            ]
         )
+        if diff_py_files:
+            commands.append(["ruff", "format", "--check", "--no-cache", *diff_py_files])
+            commands.append(
+                ["ruff", "check", "--no-cache", "--select", "I", *diff_py_files]
+            )
         for py_ver in ("3.10", "3.12"):
             commands.append(
                 [
@@ -447,9 +572,20 @@ def build_local_commands(
             [py_exe, "-B", "tools/check_ci_guardrails.py", "--base-ref", base_ref]
         )
         commands.append(
-            [py_exe, "-B", "tools/check_ci_guardrails.py", "--cpd", "--cpd-threshold", "0.3"]
+            [
+                py_exe,
+                "-B",
+                "tools/check_ci_guardrails.py",
+                "--cpd",
+                "--cpd-threshold",
+                "0.3",
+            ]
         )
-        if run_pytest and plan.tier == "L1" and (REPO_ROOT / "tests" / "test_fast_verify.py").is_file():
+        if (
+            run_pytest
+            and plan.tier == "L1"
+            and (REPO_ROOT / "tests" / "test_fast_verify.py").is_file()
+        ):
             commands.append(
                 [
                     py_exe,
@@ -463,9 +599,18 @@ def build_local_commands(
                     "tests/test_fast_verify.py",
                 ]
             )
+    elif diff_py_files:
+        commands.append(["ruff", "format", "--check", "--no-cache", *diff_py_files])
+        commands.append(
+            ["ruff", "check", "--no-cache", "--select", "I", *diff_py_files]
+        )
 
     if not skip_rust and (plan.rust_quality or plan.rust_test):
-        prefix = ["./tools/with_ramdisk.sh"] if use_ramdisk and sys.platform == "darwin" else []
+        prefix = (
+            ["./tools/with_ramdisk.sh"]
+            if use_ramdisk and sys.platform == "darwin"
+            else []
+        )
         clippy_flags = _pkg_flags(plan.clippy_targets)
         commands.append(prefix + ["cargo", "fmt", "--all", "--", "--check"])
         commands.append(
@@ -558,7 +703,14 @@ def build_local_commands(
             if shutil.which("cargo-nextest"):
                 commands.append(
                     prefix
-                    + ["cargo", "nextest", "run", "--cargo-profile", "fast-test", *test_flags]
+                    + [
+                        "cargo",
+                        "nextest",
+                        "run",
+                        "--cargo-profile",
+                        "fast-test",
+                        *test_flags,
+                    ]
                 )
             else:
                 commands.append(
@@ -584,6 +736,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--ci-plan",
         action="store_true",
         help="Emit CI routing plan (and optionally write --github-output).",
+    )
+    parser.add_argument(
+        "--diff-python-files",
+        action="store_true",
+        help="Print changed non-excluded existing Python files vs --base-ref (one per line).",
     )
     parser.add_argument(
         "--github-output",
@@ -626,13 +783,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    if args.diff_python_files:
+        py_files = (
+            filter_diff_python_files(args.files, root=REPO_ROOT)
+            if args.files is not None
+            else collect_diff_python_files(REPO_ROOT, args.base_ref)
+        )
+        for rel in py_files:
+            print(rel)
+        return 0
+
     if args.ci_plan:
         event_name = os.environ.get("EVENT_NAME", "pull_request")
         base_ref = os.environ.get("BASE_REF", "")
         push_before = os.environ.get("PUSH_BEFORE", "")
         push_sha = os.environ.get("PUSH_SHA", "")
         repo_private = _parse_bool(os.environ.get("REPO_PRIVATE"), default=False)
-        input_full_matrix = _parse_bool(os.environ.get("INPUT_FULL_MATRIX"), default=True)
+        input_full_matrix = _parse_bool(
+            os.environ.get("INPUT_FULL_MATRIX"), default=True
+        )
         pr_has_full_ci_label = _parse_bool(
             os.environ.get("PR_HAS_FULL_CI_LABEL"), default=False
         )

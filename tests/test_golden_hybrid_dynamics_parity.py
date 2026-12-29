@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -45,10 +44,12 @@ def _has_gpmasscor_native() -> bool:
         import fullpos._fullpos_rs as rs
     except ImportError:
         return False
-    return hasattr(rs, "MassCorrectionConstants") and hasattr(rs, "gpmasscor_surface_pressure")
+    return hasattr(rs, "MassCorrectionConstants") and hasattr(
+        rs, "gpmasscor_surface_pressure"
+    )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(HYBRID_DYN_FIXTURE_PATH)["cases"]
 
@@ -155,7 +156,9 @@ def test_openifs_cy49r1_hybrid_dynamics_golden_fixture_valid() -> None:
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_golden_gphpre_extended_and_gpgrxyb_parity(dtype: type[np.floating[Any]]) -> None:
+def test_golden_gphpre_extended_and_gpgrxyb_parity(
+    dtype: type[np.floating[Any]],
+) -> None:
     if not _has_hybrid_dynamics_native():
         pytest.skip("compiled fullpos._fullpos_rs hybrid dynamics API not available")
     import fullpos as fp
@@ -179,7 +182,17 @@ def test_golden_gphpre_extended_and_gpgrxyb_parity(dtype: type[np.floating[Any]]
             ext = fp.diagnose_gphpre_extended(
                 ps, ak=ak, bk=bk, laprxpk=bool(c["laprxpk"]), hd_constants=hd, axis=0
             )
-            for key in ("presh", "presf", "delp", "rdelp", "lnpr", "alph", "rtgr", "rpre", "rpp"):
+            for key in (
+                "presh",
+                "presf",
+                "delp",
+                "rdelp",
+                "lnpr",
+                "alph",
+                "rtgr",
+                "rpre",
+                "rpp",
+            ):
                 np.testing.assert_allclose(
                     ext[key],
                     np.asarray(c[key], dtype=np.float64),
@@ -297,7 +310,9 @@ def test_golden_gpgrgeo_and_gpgrp_parity(dtype: type[np.floating[Any]]) -> None:
                 fused[key],
                 np.asarray(c[key], dtype=np.float64)[:, :2],
                 rtol=rtol,
-                atol=atol_pgf if key.startswith("psgrt") else (1e-5 if is_f32 else 1e-12),
+                atol=atol_pgf
+                if key.startswith("psgrt")
+                else (1e-5 if is_f32 else 1e-12),
                 err_msg=f"fused_pgf {name}:{key}",
             )
 
@@ -358,7 +373,9 @@ def test_golden_gpcty_parity(dtype: type[np.floating[Any]]) -> None:
             )
         assert res["omega"].dtype == dt
         assert res["dps_dt"].dtype == dt
-        exp_omega = np.asarray(var["vvel"], dtype=np.float64) * np.asarray(c["presf"], dtype=np.float64)
+        exp_omega = np.asarray(var["vvel"], dtype=np.float64) * np.asarray(
+            c["presf"], dtype=np.float64
+        )
         exp_dps_dt = -np.asarray(var["psdvbc"], dtype=np.float64)[-1]
         np.testing.assert_allclose(
             res["omega"],
@@ -396,11 +413,15 @@ def test_golden_gppwc_and_gptco3_parity(dtype: type[np.floating[Any]]) -> None:
 
     pwch = fp.diagnose_gppwc(pq, presh=presh, axis=0)
     assert pwch.dtype == dt
-    np.testing.assert_allclose(pwch, np.asarray(c["pwch"], dtype=np.float64), rtol=rtol, atol=atol)
+    np.testing.assert_allclose(
+        pwch, np.asarray(c["pwch"], dtype=np.float64), rtol=rtol, atol=atol
+    )
 
     tco3 = fp.diagnose_gptco3(po3, delp=delp, axis=0)
     assert tco3.dtype == dt
-    np.testing.assert_allclose(tco3, np.asarray(c["pdtco3"], dtype=np.float64), rtol=rtol, atol=atol)
+    np.testing.assert_allclose(
+        tco3, np.asarray(c["pdtco3"], dtype=np.float64), rtol=rtol, atol=atol
+    )
 
     # Tier 3 O(ncol) StreamingColumnTracerAccumulator parity (GPPWC + GPTCO3)
     nlev, ncol = int(c["klev"]), int(c["ncol"])
@@ -420,13 +441,23 @@ def test_golden_gppwc_and_gptco3_parity(dtype: type[np.floating[Any]]) -> None:
         rtol=1e-11,
         atol=1e-12,
     )
-    np.testing.assert_allclose(fin_q, np.asarray(c["pwch"], dtype=np.float64)[-1], rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        fin_q, np.asarray(c["pwch"], dtype=np.float64)[-1], rtol=1e-11, atol=1e-12
+    )
 
     acc_o3 = rs.StreamingColumnTracerAccumulator.delp(ncol, nlev)
-    assert acc_o3.update(0, mid, po3_col[:, :mid], delp_col[:, :mid], emit_pwch=False) is None
-    assert acc_o3.update(mid, nlev, po3_col[:, mid:], delp_col[:, mid:], emit_pwch=False) is None
+    assert (
+        acc_o3.update(0, mid, po3_col[:, :mid], delp_col[:, :mid], emit_pwch=False)
+        is None
+    )
+    assert (
+        acc_o3.update(mid, nlev, po3_col[:, mid:], delp_col[:, mid:], emit_pwch=False)
+        is None
+    )
     fin_o3 = acc_o3.finalize()
-    np.testing.assert_allclose(fin_o3, np.asarray(c["pdtco3"], dtype=np.float64), rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        fin_o3, np.asarray(c["pdtco3"], dtype=np.float64), rtol=1e-11, atol=1e-12
+    )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -454,7 +485,7 @@ def test_golden_gpmasscor_f8_parity(dtype: type[np.floating[Any]]) -> None:
     )
 
     ps_in_f64 = np.exp(np.asarray(mc["lnsp_in"], dtype=np.float64).reshape(nlat, nlon))
-    rms_ps_in_f64 = float(np.sqrt(np.mean(ps_in_f64 ** 2)))
+    rms_ps_in_f64 = float(np.sqrt(np.mean(ps_in_f64**2)))
     _, gauss_w = np.polynomial.legendre.leggauss(nlat)
     area_w = (gauss_w[:, None] / (2.0 * nlon)) * np.ones((1, nlon), dtype=np.float64)
     exp_mass_current = float(mc["pgmass0"])
@@ -468,7 +499,9 @@ def test_golden_gpmasscor_f8_parity(dtype: type[np.floating[Any]]) -> None:
         ps_gold = np.exp(lnsp_gold)
         delta_gold = ps_gold - ps_in_f64
         exp_max_diff_pct = 100.0 * float(np.max(np.abs(delta_gold))) / rms_ps_in_f64
-        exp_rms_diff_pct = 100.0 * float(np.sqrt(np.mean(delta_gold ** 2))) / rms_ps_in_f64
+        exp_rms_diff_pct = (
+            100.0 * float(np.sqrt(np.mean(delta_gold**2))) / rms_ps_in_f64
+        )
         res = fp.diagnose_gpmasscor(
             lnsp_in,
             grid=grid,
@@ -504,18 +537,34 @@ def test_golden_gpmasscor_f8_parity(dtype: type[np.floating[Any]]) -> None:
             atol=5e-2 if is_f32 else 1e-6,
             err_msg=f"gpmasscor {mode_name}:delta_ps",
         )
-        np.testing.assert_allclose(res["mass_current"], exp_mass_current, rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(res["mass_target"], exp_mass_target, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            res["mass_current"], exp_mass_current, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            res["mass_target"], exp_mass_target, rtol=1e-12, atol=1e-12
+        )
         if not is_f32:
             np.testing.assert_allclose(res["dm"], exp_dm, rtol=1e-11, atol=1e-11)
-            np.testing.assert_allclose(res["dm_ratio_pct"], exp_dm_ratio_pct, rtol=1e-11, atol=1e-11)
-            np.testing.assert_allclose(res["max_diff_pct"], exp_max_diff_pct, rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(res["rms_diff_pct"], exp_rms_diff_pct, rtol=1e-10, atol=1e-10)
+            np.testing.assert_allclose(
+                res["dm_ratio_pct"], exp_dm_ratio_pct, rtol=1e-11, atol=1e-11
+            )
+            np.testing.assert_allclose(
+                res["max_diff_pct"], exp_max_diff_pct, rtol=1e-10, atol=1e-10
+            )
+            np.testing.assert_allclose(
+                res["rms_diff_pct"], exp_rms_diff_pct, rtol=1e-10, atol=1e-10
+            )
         else:
             np.testing.assert_allclose(res["dm"], exp_dm, rtol=1e-4, atol=1e-2)
-            np.testing.assert_allclose(res["dm_ratio_pct"], exp_dm_ratio_pct, rtol=1e-4, atol=1e-4)
-            np.testing.assert_allclose(res["max_diff_pct"], exp_max_diff_pct, rtol=5e-4, atol=5e-4)
-            np.testing.assert_allclose(res["rms_diff_pct"], exp_rms_diff_pct, rtol=5e-4, atol=5e-4)
+            np.testing.assert_allclose(
+                res["dm_ratio_pct"], exp_dm_ratio_pct, rtol=1e-4, atol=1e-4
+            )
+            np.testing.assert_allclose(
+                res["max_diff_pct"], exp_max_diff_pct, rtol=5e-4, atol=5e-4
+            )
+            np.testing.assert_allclose(
+                res["rms_diff_pct"], exp_rms_diff_pct, rtol=5e-4, atol=5e-4
+            )
 
         if mode_name == "proportional":
             assert "weights" not in res
@@ -523,7 +572,9 @@ def test_golden_gpmasscor_f8_parity(dtype: type[np.floating[Any]]) -> None:
             assert "weights" in res
             assert res["weights"].dtype == dt
             assert np.all(res["weights"] >= 0.0)
-            w_mean = float(np.sum(area_w * np.asarray(res["weights"], dtype=np.float64)))
+            w_mean = float(
+                np.sum(area_w * np.asarray(res["weights"], dtype=np.float64))
+            )
             assert w_mean > 0.0
             lam = float(res["dm"]) / w_mean
             np.testing.assert_allclose(
@@ -555,7 +606,9 @@ def test_golden_gpmasscor_f8_parity(dtype: type[np.floating[Any]]) -> None:
 
 def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
     if not (_has_hybrid_dynamics_native() and _has_gpmasscor_native()):
-        pytest.skip("compiled fullpos._fullpos_rs hybrid dynamics / gpmasscor API not available")
+        pytest.skip(
+            "compiled fullpos._fullpos_rs hybrid dynamics / gpmasscor API not available"
+        )
     xr = pytest.importorskip("xarray")
     pytest.importorskip("dask.array")
     import fullpos as fp
@@ -572,15 +625,29 @@ def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
     dims_full = ("level", "column")
     dims_sfc = ("column",)
     cty_res = fp.diagnose_gpcty(
-        xr.DataArray(np.asarray(c_cty["pu"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        xr.DataArray(np.asarray(c_cty["pv"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        xr.DataArray(np.asarray(c_cty["pd"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        xr.DataArray(np.asarray(c_cty["pspl"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks),
-        xr.DataArray(np.asarray(c_cty["pspm"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks),
+        xr.DataArray(np.asarray(c_cty["pu"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(c_cty["pv"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(c_cty["pd"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(c_cty["pspl"], dtype=np.float64), dims=dims_sfc).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(c_cty["pspm"], dtype=np.float64), dims=dims_sfc).chunk(
+            col_chunks
+        ),
         ak=ak,
         bk=bk,
-        ps=xr.DataArray(np.asarray(c_cty["ps"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks),
-        pevt=xr.DataArray(np.asarray(c_cty["pevt"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks),
+        ps=xr.DataArray(np.asarray(c_cty["ps"], dtype=np.float64), dims=dims_sfc).chunk(
+            col_chunks
+        ),
+        pevt=xr.DataArray(
+            np.asarray(c_cty["pevt"], dtype=np.float64), dims=dims_sfc
+        ).chunk(col_chunks),
         ldrubc=True,
         hd_constants=hd,
         vertical_dim="level",
@@ -596,7 +663,9 @@ def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
             rtol=1e-11,
             atol=1e-12,
         )
-    exp_omega = np.asarray(gold_rubc["vvel"], dtype=np.float64) * np.asarray(c_cty["presf"], dtype=np.float64)
+    exp_omega = np.asarray(gold_rubc["vvel"], dtype=np.float64) * np.asarray(
+        c_cty["presf"], dtype=np.float64
+    )
     exp_dps_dt = -np.asarray(gold_rubc["psdvbc"], dtype=np.float64)[-1]
     np.testing.assert_allclose(
         cty_res["omega"].compute().values,
@@ -613,14 +682,23 @@ def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
 
     c_pwc = cases["gppwc_gptco3"]
     pwch_da = fp.diagnose_gppwc(
-        xr.DataArray(np.asarray(c_pwc["pq"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        presh=xr.DataArray(np.asarray(c_pwc["presh"], dtype=np.float64), dims=("half_level", "column")).chunk(col_chunks),
+        xr.DataArray(np.asarray(c_pwc["pq"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        presh=xr.DataArray(
+            np.asarray(c_pwc["presh"], dtype=np.float64), dims=("half_level", "column")
+        ).chunk(col_chunks),
         vertical_dim="level",
         half_level_dim="half_level",
         chunks=col_chunks,
     )
     assert hasattr(pwch_da.data, "__dask_graph__")
-    np.testing.assert_allclose(pwch_da.compute().values, np.asarray(c_pwc["pwch"], dtype=np.float64), rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        pwch_da.compute().values,
+        np.asarray(c_pwc["pwch"], dtype=np.float64),
+        rtol=1e-11,
+        atol=1e-12,
+    )
 
     mc = cases["gpmasscor"]
     nlat, nlon = int(mc["nlat"]), int(mc["nlon"])
@@ -643,13 +721,17 @@ def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
         ntrunc=int(mc["trunc"]),
         axis=(-2, -1),
     )
-    w_gold_lnsp = np.asarray(mc["modes"]["weighted"]["lnsp_out"], dtype=np.float64).reshape(nlat, nlon)
+    w_gold_lnsp = np.asarray(
+        mc["modes"]["weighted"]["lnsp_out"], dtype=np.float64
+    ).reshape(nlat, nlon)
     w_gold_ps = np.exp(w_gold_lnsp)
     ps_in_mc = np.exp(np.asarray(mc["lnsp_in"], dtype=np.float64).reshape(nlat, nlon))
     w_gold_delta = w_gold_ps - ps_in_mc
-    rms_ps_mc = float(np.sqrt(np.mean(ps_in_mc ** 2)))
+    rms_ps_mc = float(np.sqrt(np.mean(ps_in_mc**2)))
     _, gauss_w_mc = np.polynomial.legendre.leggauss(nlat)
-    area_w_mc = (gauss_w_mc[:, None] / (2.0 * nlon)) * np.ones((1, nlon), dtype=np.float64)
+    area_w_mc = (gauss_w_mc[:, None] / (2.0 * nlon)) * np.ones(
+        (1, nlon), dtype=np.float64
+    )
     exp_mc_cur = float(mc["pgmass0"])
     exp_mc_tgt = float(mc["pgmassi"])
     exp_mc_dm = exp_mc_cur - exp_mc_tgt
@@ -666,17 +748,32 @@ def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
         "rms_diff_pct",
     ):
         assert hasattr(mc_res[key].data, "__dask_graph__")
-    np.testing.assert_allclose(mc_res["lnsp_corrected"].compute().values[0], w_gold_lnsp, rtol=1e-11, atol=1e-11)
-    np.testing.assert_allclose(mc_res["ps_corrected"].compute().values[0], w_gold_ps, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(
+        mc_res["lnsp_corrected"].compute().values[0],
+        w_gold_lnsp,
+        rtol=1e-11,
+        atol=1e-11,
+    )
+    np.testing.assert_allclose(
+        mc_res["ps_corrected"].compute().values[0], w_gold_ps, rtol=1e-11, atol=1e-11
+    )
     w_delta_got = mc_res["delta_ps"].compute().values[0]
     w_weights_got = mc_res["weights"].compute().values[0]
     np.testing.assert_allclose(w_delta_got, w_gold_delta, rtol=1e-8, atol=1e-6)
     assert np.all(w_weights_got >= 0.0)
     lam_mc = exp_mc_dm / float(np.sum(area_w_mc * w_weights_got))
-    np.testing.assert_allclose(w_delta_got, -lam_mc * w_weights_got, rtol=1e-12, atol=1e-10)
-    np.testing.assert_allclose(mc_res["mass_current"].compute().values[0], exp_mc_cur, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(mc_res["mass_target"].compute().values[0], exp_mc_tgt, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(mc_res["dm"].compute().values[0], exp_mc_dm, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(
+        w_delta_got, -lam_mc * w_weights_got, rtol=1e-12, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        mc_res["mass_current"].compute().values[0], exp_mc_cur, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        mc_res["mass_target"].compute().values[0], exp_mc_tgt, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        mc_res["dm"].compute().values[0], exp_mc_dm, rtol=1e-11, atol=1e-11
+    )
     np.testing.assert_allclose(
         mc_res["dm_ratio_pct"].compute().values[0],
         100.0 * exp_mc_dm / exp_mc_tgt,
@@ -691,7 +788,7 @@ def test_golden_hybrid_dynamics_xarray_chunked_parity() -> None:
     )
     np.testing.assert_allclose(
         mc_res["rms_diff_pct"].compute().values[0],
-        100.0 * float(np.sqrt(np.mean(w_gold_delta ** 2))) / rms_ps_mc,
+        100.0 * float(np.sqrt(np.mean(w_gold_delta**2))) / rms_ps_mc,
         rtol=1e-10,
         atol=1e-10,
     )

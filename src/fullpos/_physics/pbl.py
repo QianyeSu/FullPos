@@ -2,16 +2,24 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-import math
 from typing import TYPE_CHECKING, Any, Union
 
 import numpy as np
 
 from .._resource_budget import PlannerPolicy, ResourceBudget
-from .._vertical._stream_dispatch import detect_vertical_dim, resolve_leading_slab_chunks
-from .._vertical.config import _ConfigMixin, _check_nonneg, _check_pos, _coerce_config_obj
+from .._vertical._stream_dispatch import (
+    detect_vertical_dim,
+    resolve_leading_slab_chunks,
+)
+from .._vertical.config import (
+    _check_nonneg,
+    _check_pos,
+    _coerce_config_obj,
+    _ConfigMixin,
+)
 from .._vertical.constants import (
     ThermodynamicConstantsLike,
     coerce_constants,
@@ -31,13 +39,10 @@ from ._dispatch import (
     _extract_surface_1d,
     _is_nan_val,
     _normalize_axis,
-    _pack_vertical_2d,
     _resolve_vertical_layout,
     _resolve_work_dtype,
-    _restore_3d_from_2d,
     _shapes_compatible,
     _slice_3d_block,
-    _unpack_vertical_2d,
     preserve_coords,
     run_column_streamed,
     run_pointwise_slabbed,
@@ -72,7 +77,7 @@ class PblHeightConfig(_ConfigMixin):
         return load_native_fn("PblConstants")(ri_crit=float(self.ri_crit))
 
 
-PblHeightConfigLike = Union[PblHeightConfig, Mapping[str, Any], str, None]
+PblHeightConfigLike = PblHeightConfig | Mapping[str, Any] | str | None
 
 _DEFAULT_PBL_HEIGHT_CONFIG = PblHeightConfig()
 
@@ -104,7 +109,13 @@ __all__ = [
 
 _DEFAULT_EIS_P_MID_PA = 85_000.0
 
-_EIS_FIELDS: tuple[str, ...] = ("eis", "lts", "lcl_m", "gamma_m_850", "is_stratocumulus")
+_EIS_FIELDS: tuple[str, ...] = (
+    "eis",
+    "lts",
+    "lcl_m",
+    "gamma_m_850",
+    "is_stratocumulus",
+)
 _INVERSION_FIELDS: tuple[str, ...] = (
     *_EIS_FIELDS,
     "inversion_base_m",
@@ -113,7 +124,12 @@ _INVERSION_FIELDS: tuple[str, ...] = (
 )
 _CONV_VEL_FIELDS: tuple[str, ...] = ("khvfl", "w_star")
 _TURB_EDR_FIELDS: tuple[str, ...] = ("edr_cat", "edr_mwt")
-_CAT_ELLROD_BASE_FIELDS: tuple[str, ...] = ("shear", "deformation", "ellrod1", "edr_ellrod")
+_CAT_ELLROD_BASE_FIELDS: tuple[str, ...] = (
+    "shear",
+    "deformation",
+    "ellrod1",
+    "edr_ellrod",
+)
 _DUCTING_2D_FIELDS: tuple[str, ...] = (
     "dndz_min",
     "dndz_avg",
@@ -129,26 +145,56 @@ _PBL_FIELD_ATTRS: dict[str, dict[str, str]] = {
     "eis": {"units": "K", "long_name": "Estimated inversion strength"},
     "lts": {"units": "K", "long_name": "Lower tropospheric stability"},
     "lcl_m": {"units": "m", "long_name": "Lifting condensation level height"},
-    "gamma_m_850": {"units": "K m-1", "long_name": "Moist adiabatic lapse rate at mid-level"},
+    "gamma_m_850": {
+        "units": "K m-1",
+        "long_name": "Moist adiabatic lapse rate at mid-level",
+    },
     "is_stratocumulus": {"units": "1", "long_name": "Stratocumulus regime mask"},
-    "inversion_base_m": {"units": "m", "long_name": "Marine boundary-layer inversion base height"},
-    "inversion_top_m": {"units": "m", "long_name": "Marine boundary-layer inversion top height"},
-    "inversion_strength_k": {"units": "K", "long_name": "Marine boundary-layer inversion strength"},
+    "inversion_base_m": {
+        "units": "m",
+        "long_name": "Marine boundary-layer inversion base height",
+    },
+    "inversion_top_m": {
+        "units": "m",
+        "long_name": "Marine boundary-layer inversion top height",
+    },
+    "inversion_strength_k": {
+        "units": "K",
+        "long_name": "Marine boundary-layer inversion strength",
+    },
     "pri": {"units": "1", "long_name": "Layer-to-layer Richardson number"},
-    "edr_cat": {"units": "m2/3 s-1", "long_name": "Clear-air turbulence eddy dissipation rate"},
-    "edr_mwt": {"units": "m2/3 s-1", "long_name": "Mountain-wave turbulence eddy dissipation rate"},
+    "edr_cat": {
+        "units": "m2/3 s-1",
+        "long_name": "Clear-air turbulence eddy dissipation rate",
+    },
+    "edr_mwt": {
+        "units": "m2/3 s-1",
+        "long_name": "Mountain-wave turbulence eddy dissipation rate",
+    },
     "shear": {"units": "s-1", "long_name": "Vertical wind shear magnitude"},
     "deformation": {"units": "s-1", "long_name": "Total horizontal wind deformation"},
     "ellrod1": {"units": "s-2", "long_name": "Ellrod-1 turbulence index"},
-    "edr_ellrod": {"units": "m2/3 s-1", "long_name": "Ellrod-1 clear-air turbulence EDR"},
+    "edr_ellrod": {
+        "units": "m2/3 s-1",
+        "long_name": "Ellrod-1 clear-air turbulence EDR",
+    },
     "f3d": {"units": "K m-1 s-1", "long_name": "3D frontogenesis function magnitude"},
-    "dndz_min": {"units": "m-1", "long_name": "Minimum negative refractivity vertical gradient"},
-    "dndz_avg": {"units": "m-1", "long_name": "Mean negative refractivity vertical gradient"},
+    "dndz_min": {
+        "units": "m-1",
+        "long_name": "Minimum negative refractivity vertical gradient",
+    },
+    "dndz_avg": {
+        "units": "m-1",
+        "long_name": "Mean negative refractivity vertical gradient",
+    },
     "duct_base_height": {"units": "m", "long_name": "Radar duct base height"},
     "trapping_base_height": {"units": "m", "long_name": "Trapping layer base height"},
     "trapping_top_height": {"units": "m", "long_name": "Trapping layer top height"},
     "refractivity": {"units": "1", "long_name": "Atmospheric radio refractivity"},
-    "ptofdc": {"units": "s-1", "long_name": "Turbulent orographic form drag coefficient"},
+    "ptofdc": {
+        "units": "s-1",
+        "long_name": "Turbulent orographic form drag coefficient",
+    },
 }
 
 
@@ -167,7 +213,9 @@ def coerce_pbl_constants(pbl_constants: PblConstantsLike) -> PblConstants | None
 
 def _normalize_nonneg_int(value: Any, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
-        raise TypeError(f"{name} must be a non-negative integer, got {type(value).__name__!r}")
+        raise TypeError(
+            f"{name} must be a non-negative integer, got {type(value).__name__!r}"
+        )
     ival = int(value)
     if ival < 0:
         raise ValueError(f"{name} must be >= 0, got {ival}")
@@ -236,7 +284,9 @@ class _PblStreamAccAdapter:
 
     def finalize(self, consume: bool = False) -> Any:
         raw_dict = self._rs.finalize(consume=consume)
-        reshaped = {k: np.asarray(v).reshape(self._spatial_shape) for k, v in raw_dict.items()}
+        reshaped = {
+            k: np.asarray(v).reshape(self._spatial_shape) for k, v in raw_dict.items()
+        }
         if self._single_key is not None:
             return reshaped[self._single_key]
         return reshaped
@@ -301,17 +351,23 @@ def _run_pbl_column_streamed(
         )
         for name, item in extra_2d
     ]
-    work_dtype = _resolve_work_dtype((primary, *aligned_3d, *(it for _, it in aligned_2d)))
+    work_dtype = _resolve_work_dtype(
+        (primary, *aligned_3d, *(it for _, it in aligned_2d))
+    )
     acc_cls = load_native_fn(acc_cls_name)
 
-    def _make_accumulator(block: Any, selection: dict[str, slice]) -> _PblStreamAccAdapter:
+    def _make_accumulator(
+        block: Any, selection: dict[str, slice]
+    ) -> _PblStreamAccAdapter:
         blk_shape = tuple(int(s) for s in block.shape)
         blk_v_axis = block.dims.index(vdim) if (is_da and vdim is not None) else v_axis
         blk_nlev = int(blk_shape[blk_v_axis])
         blk_spatial = blk_shape[:blk_v_axis] + blk_shape[blk_v_axis + 1 :]
         blk_ncol = math.prod(blk_spatial)
         surf_map = {
-            name: _extract_surface_1d(item, selection, spatial_dims, blk_spatial, work_dtype)
+            name: _extract_surface_1d(
+                item, selection, spatial_dims, blk_spatial, work_dtype
+            )
             for name, item in aligned_2d
         }
         rs_acc = acc_cls(
@@ -329,7 +385,9 @@ def _run_pbl_column_streamed(
         k_stop: int,
         selection: dict[str, slice],
     ) -> bool:
-        blk_v_axis = v_chunk.dims.index(vdim) if (is_da and vdim is not None) else v_axis
+        blk_v_axis = (
+            v_chunk.dims.index(vdim) if (is_da and vdim is not None) else v_axis
+        )
         p_2d = _chunk_to_2d(_extract_eager_array(v_chunk), blk_v_axis, work_dtype)
         k_slc = slice(k_start, k_stop)
         prim_dims = tuple(str(d) for d in primary.dims) if is_da else ()
@@ -344,7 +402,9 @@ def _run_pbl_column_streamed(
                 k_slice=k_slc,
             )
             extra_2d_chunks.append(
-                _chunk_to_2d(arr, blk_v_axis if is_dataarray(item) else v_axis, work_dtype)
+                _chunk_to_2d(
+                    arr, blk_v_axis if is_dataarray(item) else v_axis, work_dtype
+                )
             )
         ordered = feed_order(p_2d, extra_2d_chunks)
         return bool(acc._rs.feed_chunk(*ordered, k_start, k_stop))
@@ -385,7 +445,13 @@ def _run_3d_column_op(
     k_type: Any = None,
     paph: Any = None,
     kernel: Callable[
-        [list[np.ndarray], list[np.ndarray | None], list[np.ndarray | None], np.ndarray | None, np.ndarray | None],
+        [
+            list[np.ndarray],
+            list[np.ndarray | None],
+            list[np.ndarray | None],
+            np.ndarray | None,
+            np.ndarray | None,
+        ],
         Any,
     ],
     single_output_name: str | None,
@@ -407,7 +473,9 @@ def _run_3d_column_op(
         *((name, item, "float") for name, item in extra_3d),
         *((name, item, "float") for name, item in extra_opt_3d),
     ]
-    half_items: list[tuple[str, Any, str]] = [("paph", paph, "float")] if paph is not None else []
+    half_items: list[tuple[str, Any, str]] = (
+        [("paph", paph, "float")] if paph is not None else []
+    )
     sfc_items: list[tuple[str, Any, str]] = [
         *((name, item, "float") for name, item in extra_2d),
         *((("k_type", k_type, "i32"),) if k_type is not None else ()),
@@ -555,7 +623,9 @@ def diagnose_eis(
     resolved_pbl = coerce_pbl_constants(pbl_constants)
 
     if p_mid is None:
-        in_dtype = _resolve_work_dtype((t_sfc, q_sfc, p_sfc, t_upper, p_upper, geom_upper, lcl))
+        in_dtype = _resolve_work_dtype(
+            (t_sfc, q_sfc, p_sfc, t_upper, p_upper, geom_upper, lcl)
+        )
         default_pmid = (
             float(resolved_pbl.eis_p_mid_pa)
             if resolved_pbl is not None
@@ -586,7 +656,9 @@ def diagnose_eis(
         extra_inputs=extras,
         kernel=_kernel,
         operator="diagnose_eis",
-        history_op=_format_pbl_history("fullpos diagnose_eis", resolved_pbl, resolved_moist),
+        history_op=_format_pbl_history(
+            "fullpos diagnose_eis", resolved_pbl, resolved_moist
+        ),
         constants=resolved_constants,
         chunks=chunks,
         num_threads=num_threads,
@@ -697,7 +769,9 @@ def diagnose_convective_velocity_scale(
         output_names=_CONV_VEL_FIELDS,
         n_outputs=2,
     )
-    return _apply_dict_attrs(dict(zip(_CONV_VEL_FIELDS, outputs)), keep_attrs=keep_attrs)
+    return _apply_dict_attrs(
+        dict(zip(_CONV_VEL_FIELDS, outputs)), keep_attrs=keep_attrs
+    )
 
 
 def _extract_bot_level(
@@ -753,7 +827,9 @@ def diagnose_layer_richardson(
     any_flux = any(x is not None for x in flux_opts)
     all_flux = all(x is not None for x in flux_opts)
     if any_flux and not all_flux:
-        raise ValueError("khfl, kqfl, and blh must all be provided together or all be None")
+        raise ValueError(
+            "khfl, kqfl, and blh must all be provided together or all be None"
+        )
 
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)
@@ -761,9 +837,9 @@ def diagnose_layer_richardson(
     pri = _run_3d_column_op(
         u,
         extra_3d=[("v", v), ("t", t), ("q", q), ("geom", geom)],
-        kernel=lambda req, _opt, _s, _kt, _ph: load_native_fn("physics_diagnose_layer_richardson")(
-            *req, constants=resolved_constants, pbl_constants=resolved_pbl
-        ),
+        kernel=lambda req, _opt, _s, _kt, _ph: load_native_fn(
+            "physics_diagnose_layer_richardson"
+        )(*req, constants=resolved_constants, pbl_constants=resolved_pbl),
         single_output_name="pri",
         output_specs=[("pri", "full", "float")],
         vertical_dim=vertical_dim,
@@ -771,7 +847,9 @@ def diagnose_layer_richardson(
         chunks=chunks,
         n_fields=5,
         operator="diagnose_layer_richardson",
-        history_op=_format_pbl_history("fullpos diagnose_layer_richardson", resolved_pbl),
+        history_op=_format_pbl_history(
+            "fullpos diagnose_layer_richardson", resolved_pbl
+        ),
         resolved_constants=resolved_constants,
         num_threads=num_threads,
         keep_attrs=keep_attrs,
@@ -787,10 +865,14 @@ def diagnose_layer_richardson(
         )
         u_v_axis = u.dims.index(u_vdim)
         u_spatial_dims = tuple(str(d) for d in u.dims if str(d) != u_vdim)
-        u_spatial_shape: tuple[Any, ...] = tuple(_dim_size(u.sizes[d]) for d in u_spatial_dims)
+        u_spatial_shape: tuple[Any, ...] = tuple(
+            _dim_size(u.sizes[d]) for d in u_spatial_dims
+        )
     else:
         u_vdim = vertical_dim
-        u_shape = tuple(u.shape) if hasattr(u, "shape") else _extract_eager_array(u).shape
+        u_shape = (
+            tuple(u.shape) if hasattr(u, "shape") else _extract_eager_array(u).shape
+        )
         u_v_axis = _normalize_axis(axis, len(u_shape))
         u_spatial_dims = ()
         u_spatial_shape = tuple(
@@ -800,7 +882,9 @@ def diagnose_layer_richardson(
 
     t_bot = _align_surface_input(
         u,
-        _extract_bot_level(t, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim),
+        _extract_bot_level(
+            t, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim
+        ),
         is_da=u_is_da,
         vdim=u_vdim,
         spatial_dims=u_spatial_dims,
@@ -809,7 +893,9 @@ def diagnose_layer_richardson(
     )
     q_bot = _align_surface_input(
         u,
-        _extract_bot_level(q, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim),
+        _extract_bot_level(
+            q, u_vdim=u_vdim, u_v_axis=u_v_axis, vertical_dim=vertical_dim
+        ),
         is_da=u_is_da,
         vdim=u_vdim,
         spatial_dims=u_spatial_dims,
@@ -854,8 +940,14 @@ def diagnose_layer_richardson(
             child_chunks = stripped
         elif u_is_da:
             u_sp = [str(d) for d in u.dims if str(d) != u_vdim]
-            first_sp = next((d for d in u_sp if _dim_gt1(u.sizes[d])), u_sp[0] if u_sp else None)
-            if first_sp is not None and first_sp in stripped and stripped[first_sp] not in (None, -1):
+            first_sp = next(
+                (d for d in u_sp if _dim_gt1(u.sizes[d])), u_sp[0] if u_sp else None
+            )
+            if (
+                first_sp is not None
+                and first_sp in stripped
+                and stripped[first_sp] not in (None, -1)
+            ):
                 child_chunks = int(stripped[first_sp])
             else:
                 child_chunks = None
@@ -877,7 +969,9 @@ def diagnose_layer_richardson(
     )
     if u_is_da and not is_dataarray(conv["khvfl"]):
         assert u_vdim is not None
-        conv_hist = _format_pbl_history("fullpos diagnose_convective_velocity_scale", resolved_pbl)
+        conv_hist = _format_pbl_history(
+            "fullpos diagnose_convective_velocity_scale", resolved_pbl
+        )
         conv = {
             k: preserve_coords(
                 u,
@@ -949,7 +1043,9 @@ def diagnose_turbulence_edr(
         extra_opt_3d=[("tend_t", tend_t)] if has_all_gwd else (),
         k_type=k_type if has_all_gwd else None,
         paph=paph if has_all_gwd else None,
-        kernel=lambda req, opt, _s, kt, ph: load_native_fn("physics_diagnose_turbulence_edr")(
+        kernel=lambda req, opt, _s, kt, ph: load_native_fn(
+            "physics_diagnose_turbulence_edr"
+        )(
             *req,
             k_top=eff_k_top,
             k_type=kt,
@@ -1043,7 +1139,9 @@ def diagnose_cat_ellrod(
         ],
         extra_opt_3d=[("ri", ri), ("dtdx", dtdx), ("dtdy", dtdy)],
         extra_2d=[("orog", orog), ("orog_std", orog_std), ("uv_low", uv_low)],
-        kernel=lambda req, opt, surf, _kt, _ph: load_native_fn("physics_diagnose_cat_ellrod")(
+        kernel=lambda req, opt, surf, _kt, _ph: load_native_fn(
+            "physics_diagnose_cat_ellrod"
+        )(
             *req,
             k_top=eff_k_top,
             ri=opt[0],
@@ -1101,7 +1199,8 @@ def diagnose_refractivity_ducting(
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)
     history_op = _format_pbl_history(
-        f"fullpos diagnose_refractivity_ducting(return_refractivity={eff_refr})", resolved_pbl
+        f"fullpos diagnose_refractivity_ducting(return_refractivity={eff_refr})",
+        resolved_pbl,
     )
     if not eff_refr:
         return _run_pbl_column_streamed(
@@ -1181,7 +1280,9 @@ def diagnose_tofd(
 ) -> Any:
     """Diagnose CY49R1 ``VDFTOFDC`` turbulent orographic form drag coefficients."""
     if is_dataset(u):
-        raise TypeError("diagnose_tofd expects an array or xarray.DataArray, not Dataset")
+        raise TypeError(
+            "diagnose_tofd expects an array or xarray.DataArray, not Dataset"
+        )
     resolved_constants = coerce_constants(constants)
     resolved_pbl = coerce_pbl_constants(pbl_constants)
 
@@ -1201,7 +1302,9 @@ def diagnose_tofd(
         )
 
     if is_dataarray(u):
-        vdim = detect_vertical_dim(u, vertical_dim, allow_height_dims=True, allow_single_dim=True)
+        vdim = detect_vertical_dim(
+            u, vertical_dim, allow_height_dims=True, allow_single_dim=True
+        )
         eff_sigflt = (
             sigflt.isel({vdim: 0}, drop=True)
             if (is_dataarray(sigflt) and vdim in sigflt.dims)
@@ -1212,7 +1315,9 @@ def diagnose_tofd(
                 eff_sigflt, tuple(_dim_size(s) for s in u.shape), u.dims.index(vdim)
             )
     else:
-        u_shape = tuple(u.shape) if hasattr(u, "shape") else _extract_eager_array(u).shape
+        u_shape = (
+            tuple(u.shape) if hasattr(u, "shape") else _extract_eager_array(u).shape
+        )
         ax = _normalize_axis(axis, len(u_shape))
         eff_sigflt = _slice_sigflt_if_3d(sigflt, u_shape, ax)
 
@@ -1220,9 +1325,9 @@ def diagnose_tofd(
         u,
         extra_3d=[("v", v), ("geom", geom)],
         extra_2d=[("sigflt", eff_sigflt)],
-        kernel=lambda req, _opt, surf, _kt, _ph: load_native_fn("physics_diagnose_tofd")(
-            *req, surf[0], constants=resolved_constants, pbl_constants=resolved_pbl
-        ),
+        kernel=lambda req, _opt, surf, _kt, _ph: load_native_fn(
+            "physics_diagnose_tofd"
+        )(*req, surf[0], constants=resolved_constants, pbl_constants=resolved_pbl),
         single_output_name="ptofdc",
         output_specs=[("ptofdc", "full", "float")],
         vertical_dim=vertical_dim,
@@ -1664,13 +1769,15 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> Any:
         """Diagnose CY49R1 ``VDFDPBL`` boundary-layer height from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_pbl(
             "diagnose_pbl_height",
             *req,
@@ -1710,14 +1817,16 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose 2D ``VDFEIS`` Estimated Inversion Strength from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t_sfc, ("t_sfc", "t2m", "skt", "ts", "t"), "t_sfc"),
-            (q_sfc, ("q_sfc", "q2m", "q"), "q_sfc"),
-            (p_sfc, ("p_sfc", "sp", "ps", "p"), "p_sfc"),
-            (t_upper, ("t_upper", "t700"), "t_upper"),
-            (p_upper, ("p_upper", "p700"), "p_upper"),
-            (geom_upper, ("geom_upper", "z700"), "geom_upper"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t_sfc, ("t_sfc", "t2m", "skt", "ts", "t"), "t_sfc"),
+                (q_sfc, ("q_sfc", "q2m", "q"), "q_sfc"),
+                (p_sfc, ("p_sfc", "sp", "ps", "p"), "p_sfc"),
+                (t_upper, ("t_upper", "t700"), "t_upper"),
+                (p_upper, ("p_upper", "p700"), "p_upper"),
+                (geom_upper, ("geom_upper", "z700"), "geom_upper"),
+            )
+        )
         return self._call_pbl(
             "diagnose_eis",
             *req,
@@ -1756,12 +1865,14 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose 3D ``VDFEIS`` and marine BL inversion from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_pbl(
             "diagnose_inversion_strength",
             *req,
@@ -1798,13 +1909,15 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose ``khvfl`` and ``w_*`` from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (khfl, ("khfl",), "khfl"),
-            (kqfl, ("kqfl",), "kqfl"),
-            (t_bot, ("t_bot", "t"), "t_bot"),
-            (q_bot, ("q_bot", "q"), "q_bot"),
-            (blh, ("blh", "pblh"), "blh"),
-        ))
+        req = self._resolve_ds(
+            (
+                (khfl, ("khfl",), "khfl"),
+                (kqfl, ("kqfl",), "kqfl"),
+                (t_bot, ("t_bot", "t"), "t_bot"),
+                (q_bot, ("q_bot", "q"), "q_bot"),
+                (blh, ("blh", "pblh"), "blh"),
+            )
+        )
         return self._call_pbl(
             "diagnose_convective_velocity_scale",
             *req,
@@ -1839,13 +1952,15 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> Any:
         """Diagnose layer Richardson number from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_pbl(
             "diagnose_layer_richardson",
             *req,
@@ -1891,15 +2006,17 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose ``DIAG_TURB`` turbulence EDR from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (tend_udif, ("tend_udif",), "tend_udif"),
-            (tend_vdif, ("tend_vdif",), "tend_vdif"),
-            (tenogw_u, ("tenogw_u",), "tenogw_u"),
-            (tenogw_v, ("tenogw_v",), "tenogw_v"),
-            (disscu, ("disscu", "pdisscu"), "disscu"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (tend_udif, ("tend_udif",), "tend_udif"),
+                (tend_vdif, ("tend_vdif",), "tend_vdif"),
+                (tenogw_u, ("tenogw_u",), "tenogw_u"),
+                (tenogw_v, ("tenogw_v",), "tenogw_v"),
+                (disscu, ("disscu", "pdisscu"), "disscu"),
+            )
+        )
         return self._call_pbl(
             "diagnose_turbulence_edr",
             *req,
@@ -1951,17 +2068,19 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose Ellrod-1 CAT and optional F3D MWT from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-            (dudx, ("dudx",), "dudx"),
-            (dvdx, ("dvdx",), "dvdx"),
-            (vor, ("vor", "vo"), "vor"),
-            (div, ("div", "d"), "div"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+                (dudx, ("dudx",), "dudx"),
+                (dvdx, ("dvdx",), "dvdx"),
+                (vor, ("vor", "vo"), "vor"),
+                (div, ("div", "d"), "div"),
+            )
+        )
         return self._call_pbl(
             "diagnose_cat_ellrod",
             *req,
@@ -2003,12 +2122,14 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose ``DUCTDIA`` refractivity ducting from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+            )
+        )
         return self._call_pbl(
             "diagnose_refractivity_ducting",
             *req,
@@ -2043,12 +2164,14 @@ class _PblDatasetMixin:
         keep_attrs: bool = True,
     ) -> Any:
         """Diagnose ``VDFTOFDC`` TOFD coefficients from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (geom, ("geom", "geopotential", "z", "phi"), "geom"),
-            (sigflt, ("sigflt", "sdor"), "sigflt"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (geom, ("geom", "geopotential", "z", "phi"), "geom"),
+                (sigflt, ("sigflt", "sdor"), "sigflt"),
+            )
+        )
         return self._call_pbl(
             "diagnose_tofd",
             *req,
