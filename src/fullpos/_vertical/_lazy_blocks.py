@@ -8,14 +8,19 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-import math
 from typing import Any
 
 import numpy as np
 
 from .._resource_budget import active_num_threads, scoped_threads
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
+from ..errors import FullposDimensionError
 from ..native import get_native_module, load_native_fn
+from ._shape_utils import (
+    axis_has_unknown_chunks,
+    chunk_axis_equal,
+    is_unknown_size,
+)
 from .constants import coerce_constants
 
 
@@ -93,31 +98,6 @@ def _unflatten_block_vertical(
     return np.moveaxis(arr, -1, v_axis)
 
 
-def _is_unknown_size(size: Any) -> bool:
-    """Return True when a Dask dimension or chunk size is unknown (``nan``)."""
-    return isinstance(size, float) and math.isnan(size)
-
-
-def _chunk_size_equal(a: Any, b: Any) -> bool:
-    """Compare two Dask chunk sizes, treating ``(nan, nan)`` as matching."""
-    if _is_unknown_size(a) and _is_unknown_size(b):
-        return True
-    return bool(a == b)
-
-
-def _chunks_equal(
-    chunks_a: tuple[tuple[Any, ...], ...],
-    chunks_b: tuple[tuple[Any, ...], ...],
-) -> bool:
-    """Compare two Dask chunk tuples safely when unknown (``nan``) chunks are present."""
-    if len(chunks_a) != len(chunks_b):
-        return False
-    return all(
-        len(ax_a) == len(ax_b) and all(_chunk_size_equal(x, y) for x, y in zip(ax_a, ax_b))
-        for ax_a, ax_b in zip(chunks_a, chunks_b)
-    )
-
-
 def _align_labeled_aux(
     item: Any,
     primary_obj: Any,
@@ -145,14 +125,9 @@ def _align_labeled_aux(
             return item
         if set(item.dims).issubset(set(target_dims)):
             missing = [d for d in non_v_dims if d not in item.dims]
-            if missing:
-                expand_dict = {
-                    d: int(primary_obj.sizes[d])
-                    for d in missing
-                    if not _is_unknown_size(primary_obj.sizes[d])
-                }
-                if expand_dict:
-                    item = item.expand_dims(expand_dict)
+            if missing and all(not is_unknown_size(primary_obj.sizes[d]) for d in missing):
+                expand_dict = {d: int(primary_obj.sizes[d]) for d in missing}
+                item = item.expand_dims(expand_dict)
             if item.dims != target_dims and set(item.dims) == set(target_dims):
                 item = item.transpose(*target_dims)
         return item
@@ -161,14 +136,9 @@ def _align_labeled_aux(
         return item
     if set(item.dims).issubset(set(non_v_dims)):
         missing = [d for d in non_v_dims if d not in item.dims]
-        if missing:
-            expand_dict = {
-                d: int(primary_obj.sizes[d])
-                for d in missing
-                if not _is_unknown_size(primary_obj.sizes[d])
-            }
-            if expand_dict:
-                item = item.expand_dims(expand_dict)
+        if missing and all(not is_unknown_size(primary_obj.sizes[d]) for d in missing):
+            expand_dict = {d: int(primary_obj.sizes[d]) for d in missing}
+            item = item.expand_dims(expand_dict)
         if item.dims != non_v_dims and set(item.dims) == set(non_v_dims):
             item = item.transpose(*non_v_dims)
     return item
@@ -191,11 +161,45 @@ def _inherit_non_v_chunks_for_eager_primary(
         )
         if len(cand) != len(expected_non_v_shape):
             continue
-        if any(_is_unknown_size(c) for ax in cand for c in ax):
+        if any(is_unknown_size(c) for ax in cand for c in ax):
             continue
         if tuple(sum(int(c) for c in ax) for ax in cand) == expected_non_v_shape:
             return cand
     return None
+
+
+def _rechunk_lazy_axiswise(
+    arr: Any,
+    target_chunks: tuple[tuple[Any, ...], ...],
+    *,
+    v_axis_to_merge: int | None,
+) -> Any:
+    """Rechunk only axes whose chunk tuples differ, rejecting unknown-chunk rechunks cleanly."""
+    if len(arr.chunks) != len(target_chunks):
+        raise FullposDimensionError(
+            f"cannot align lazy auxiliary with {len(arr.chunks)} dims to target with {len(target_chunks)} dims"
+        )
+    rechunk_map: dict[int, Any] = {}
+    for ax, (cur_ax, tgt_ax) in enumerate(zip(arr.chunks, target_chunks)):
+        if v_axis_to_merge is not None and ax == v_axis_to_merge:
+            if len(cur_ax) > 1:
+                if axis_has_unknown_chunks(cur_ax):
+                    raise FullposDimensionError(
+                        "cannot rechunk auxiliary vertical axis with unknown (nan) Dask chunk "
+                        "sizes; call .compute_chunk_sizes() on the input first"
+                    )
+                rechunk_map[ax] = -1
+            continue
+        if chunk_axis_equal(cur_ax, tgt_ax):
+            continue
+        if axis_has_unknown_chunks(cur_ax) or axis_has_unknown_chunks(tgt_ax):
+            raise FullposDimensionError(
+                f"cannot rechunk axis {ax} across unknown (nan) Dask chunk sizes "
+                f"({cur_ax!r} vs {tgt_ax!r}); call .compute_chunk_sizes() on inputs with "
+                "unknown chunks before running lazy vertical operations"
+            )
+        rechunk_map[ax] = tgt_ax
+    return arr.rechunk(rechunk_map) if rechunk_map else arr
 
 
 def _align_lazy_inputs(
@@ -234,30 +238,70 @@ def _align_lazy_inputs(
             primary = da.from_array(primary_np, chunks="auto")
 
     if len(primary.chunks[v_axis]) > 1:
+        if axis_has_unknown_chunks(primary.chunks[v_axis]):
+            raise FullposDimensionError(
+                "cannot rechunk vertical axis with unknown (nan) Dask chunk sizes; "
+                "call .compute_chunk_sizes() on the input first"
+            )
         primary = primary.rechunk({v_axis: -1})
 
     non_v_chunks = primary.chunks[:v_axis] + primary.chunks[v_axis + 1 :]
+    has_unknown_non_v = any(axis_has_unknown_chunks(ax) for ax in non_v_chunks)
+    full_target_chunks = non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
     aligned_aux: list[Any] = []
     for raw, has_v in aligned_raws:
         if has_v:
-            target_chunks = non_v_chunks[:v_axis] + (-1,) + non_v_chunks[v_axis:]
             if is_dask_array(raw):
-                raw_non_v = raw.chunks[:v_axis] + raw.chunks[v_axis + 1 :]
-                if len(raw.chunks[v_axis]) == 1 and _chunks_equal(raw_non_v, non_v_chunks):
-                    arr = raw
-                else:
-                    arr = raw.rechunk(target_chunks)
-            else:
-                arr = da.from_array(np.asarray(raw), chunks=target_chunks)
-        else:
-            if is_dask_array(raw):
-                arr = raw if _chunks_equal(raw.chunks, non_v_chunks) else raw.rechunk(non_v_chunks)
+                arr = _rechunk_lazy_axiswise(
+                    raw,
+                    full_target_chunks,
+                    v_axis_to_merge=v_axis,
+                )
             else:
                 np_arr = np.asarray(raw)
-                if not non_v_chunks and np_arr.ndim > 0:
-                    np_arr = np_arr.reshape(())
-                arr = da.from_array(np_arr, chunks=non_v_chunks)
-            arr = arr[(slice(None),) * v_axis + (None,)]
+                if has_unknown_non_v:
+                    raise FullposDimensionError(
+                        "cannot align eager auxiliary array against a Dask input with unknown "
+                        "(nan) non-vertical chunk sizes; call .compute_chunk_sizes() on the "
+                        "Dask input first"
+                    )
+                target_chunks = non_v_chunks[:v_axis] + (-1,) + non_v_chunks[v_axis:]
+                arr = da.from_array(np_arr, chunks=target_chunks)
+        else:
+            if is_dask_array(raw):
+                arr = _rechunk_lazy_axiswise(
+                    raw,
+                    non_v_chunks,
+                    v_axis_to_merge=None,
+                )
+                arr = arr[(slice(None),) * v_axis + (None,)]
+            else:
+                np_arr = np.asarray(raw)
+                if not non_v_chunks:
+                    if np_arr.ndim > 0:
+                        np_arr = np_arr.reshape(())
+                    arr = da.from_array(np_arr, chunks=non_v_chunks)
+                    arr = arr[(slice(None),) * v_axis + (None,)]
+                elif np_arr.ndim == 0:
+                    if has_unknown_non_v:
+                        surf_ref = primary[(slice(None),) * v_axis + (slice(0, 1),)]
+                        arr = da.full_like(surf_ref, np_arr.item(), dtype=np_arr.dtype)
+                    else:
+                        target_shape = tuple(sum(int(c) for c in ax) for ax in non_v_chunks)
+                        arr = da.from_array(
+                            np.broadcast_to(np_arr, target_shape),
+                            chunks=non_v_chunks,
+                        )
+                        arr = arr[(slice(None),) * v_axis + (None,)]
+                else:
+                    if has_unknown_non_v:
+                        raise FullposDimensionError(
+                            "cannot align eager surface auxiliary array against a Dask input "
+                            "with unknown (nan) non-vertical chunk sizes; call "
+                            ".compute_chunk_sizes() on the Dask input first"
+                        )
+                    arr = da.from_array(np_arr, chunks=non_v_chunks)
+                    arr = arr[(slice(None),) * v_axis + (None,)]
         aligned_aux.append(arr)
 
     return primary, aligned_aux, non_v_chunks
@@ -1255,6 +1299,209 @@ def map_lazy_fpps_terrain_ps(
     )
 
 
+def _lazy_srh_block(
+    u_block: np.ndarray,
+    v_block: np.ndarray,
+    orog_block: np.ndarray,
+    *rest_blocks: np.ndarray,
+    v_axis: int,
+    use_geop: bool,
+    has_q: bool,
+    has_p: bool,
+    has_dp: bool,
+    has_su: bool,
+    has_sv: bool,
+    ak: np.ndarray | None,
+    bk: np.ndarray | None,
+    top_height: float,
+    resolved_motion: str,
+    storm_motion_height: float,
+    storm_deviation: float,
+    bunkers_config: dict[str, Any] | None,
+    out_dtype: np.dtype[Any],
+    constants_dict: dict[str, float] | None,
+    num_threads: int | None,
+) -> np.ndarray:
+    """Pure, pickleable block callback for ``diagnose_srh``."""
+    out_shape = u_block.shape[:v_axis] + u_block.shape[v_axis + 1 :]
+    if u_block.size == 0:
+        return np.empty((3, *out_shape), dtype=out_dtype)
+    idx = 0
+    t_block = None
+    q_block = None
+    ps_block = None
+    g_block = None
+    p_block = None
+    dp_block = None
+    if not use_geop:
+        t_block = rest_blocks[idx]
+        idx += 1
+        if has_q:
+            q_block = rest_blocks[idx]
+            idx += 1
+        ps_block = rest_blocks[idx]
+        idx += 1
+    else:
+        g_block = rest_blocks[idx]
+        idx += 1
+        if has_p:
+            p_block = rest_blocks[idx]
+            idx += 1
+        if has_dp:
+            dp_block = rest_blocks[idx]
+            idx += 1
+    su_block = rest_blocks[idx] if has_su else None
+    if has_su:
+        idx += 1
+    sv_block = rest_blocks[idx] if has_sv else None
+
+    with scoped_threads(num_threads):
+        u_flat = _flatten_block_vertical(u_block, v_axis, out_dtype)
+        v_flat = _flatten_block_vertical(v_block, v_axis, out_dtype)
+        orog_flat = _flatten_block_surface(orog_block)
+        su_flat = None if su_block is None else _flatten_block_surface(su_block)
+        sv_flat = None if sv_block is None else _flatten_block_surface(sv_block)
+        tc = coerce_constants(constants_dict) if constants_dict is not None else None
+        fn = load_native_fn("diagnose_srh")
+        if not use_geop:
+            assert t_block is not None and ps_block is not None
+            srh_r, su_r, sv_r = fn(
+                u_flat,
+                v_flat,
+                orog_flat,
+                _flatten_block_vertical(t_block, v_axis, out_dtype),
+                None if q_block is None else _flatten_block_vertical(q_block, v_axis, out_dtype),
+                ak,
+                bk,
+                _flatten_block_surface(ps_block),
+                None,
+                None,
+                None,
+                float(top_height),
+                resolved_motion,
+                float(storm_motion_height),
+                su_flat,
+                sv_flat,
+                constants=tc,
+                storm_deviation=float(storm_deviation),
+                bunkers_config=bunkers_config,
+            )
+        else:
+            assert g_block is not None
+            srh_r, su_r, sv_r = fn(
+                u_flat,
+                v_flat,
+                orog_flat,
+                None,
+                None,
+                None,
+                None,
+                None,
+                _flatten_block_vertical(g_block, v_axis, np.dtype(np.float64)),
+                None if p_block is None else _flatten_block_vertical(p_block, v_axis, np.dtype(np.float64)),
+                None if dp_block is None else _flatten_block_vertical(dp_block, v_axis, np.dtype(np.float64)),
+                float(top_height),
+                resolved_motion,
+                float(storm_motion_height),
+                su_flat,
+                sv_flat,
+                constants=tc,
+                storm_deviation=float(storm_deviation),
+                bunkers_config=bunkers_config,
+            )
+    return np.stack(
+        (
+            np.asarray(srh_r, dtype=out_dtype).reshape(out_shape),
+            np.asarray(su_r, dtype=out_dtype).reshape(out_shape),
+            np.asarray(sv_r, dtype=out_dtype).reshape(out_shape),
+        ),
+        axis=0,
+    )
+
+
+def map_lazy_srh(
+    u: Any,
+    v: Any,
+    *,
+    v_axis: int,
+    orography: Any,
+    use_geop: bool,
+    out_dtype: np.dtype[Any],
+    top_height: float,
+    resolved_motion: str,
+    storm_motion_height: float,
+    storm_deviation: float,
+    bunkers_config: dict[str, Any] | None,
+    constants: Any = None,
+    temperature: Any | None = None,
+    specific_humidity: Any | None = None,
+    ak: np.ndarray | None = None,
+    bk: np.ndarray | None = None,
+    ps: Any | None = None,
+    geopotential: Any | None = None,
+    pressure: Any | None = None,
+    delp_neg: Any | None = None,
+    storm_u: Any | None = None,
+    storm_v: Any | None = None,
+) -> tuple[Any, Any, Any]:
+    """Build lazy Dask surface arrays ``(srh, storm_u, storm_v)`` for ``diagnose_srh``."""
+    import dask.array as da
+
+    items: list[tuple[Any, bool]] = [(v, True), (orography, False)]
+    has_q = specific_humidity is not None and not use_geop
+    has_p = pressure is not None and use_geop
+    has_dp = delp_neg is not None and use_geop
+    has_su = storm_u is not None
+    has_sv = storm_v is not None
+    if not use_geop:
+        assert temperature is not None and ps is not None
+        items.append((temperature, True))
+        if has_q:
+            items.append((specific_humidity, True))
+        items.append((ps, False))
+    else:
+        assert geopotential is not None
+        items.append((geopotential, True))
+        if has_p:
+            items.append((pressure, True))
+        if has_dp:
+            items.append((delp_neg, True))
+    if has_su:
+        items.append((storm_u, False))
+    if has_sv:
+        items.append((storm_v, False))
+
+    primary, aligned_aux, non_v_chunks = _align_lazy_inputs(u, v_axis, items)
+    stacked = da.map_blocks(
+        _lazy_srh_block,
+        primary,
+        *aligned_aux,
+        v_axis=v_axis,
+        use_geop=bool(use_geop),
+        has_q=has_q,
+        has_p=has_p,
+        has_dp=has_dp,
+        has_su=has_su,
+        has_sv=has_sv,
+        ak=ak,
+        bk=bk,
+        top_height=float(top_height),
+        resolved_motion=resolved_motion,
+        storm_motion_height=float(storm_motion_height),
+        storm_deviation=float(storm_deviation),
+        bunkers_config=bunkers_config,
+        out_dtype=out_dtype,
+        constants_dict=serialize_constants(constants),
+        num_threads=active_num_threads(),
+        drop_axis=v_axis,
+        new_axis=0,
+        dtype=out_dtype,
+        chunks=(3,) + non_v_chunks,
+        meta=np.empty((), dtype=out_dtype),
+    )
+    return stacked[0], stacked[1], stacked[2]
+
+
 __all__ = [
     "TargetPressureSpec",
     "has_lazy_input",
@@ -1265,6 +1512,7 @@ __all__ = [
     "map_lazy_model_level_identity",
     "map_lazy_relative_humidity",
     "map_lazy_scalar_interp",
+    "map_lazy_srh",
     "map_lazy_wind_pair_interp",
     "serialize_constants",
 ]

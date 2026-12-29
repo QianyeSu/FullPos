@@ -37,6 +37,10 @@ from ._hybrid import (
     _select_hybrid_subset,
 )
 from ._lazy_blocks import has_lazy_input, map_lazy_conservative_remap
+from ._shape_utils import (
+    dim_sizes_equal as _dim_size_equal,
+    shapes_equal as _shapes_equal,
+)
 from ._stream_dispatch import (
     VerticalStreamPlan,
     _prod,
@@ -155,18 +159,6 @@ def _reshape_from_strided_3d(
     nout: int,
 ) -> np.ndarray:
     return arr_3d.reshape(outer_shape + (nout,) + inner_shape)
-
-
-def _dim_size_equal(a: Any, b: Any) -> bool:
-    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
-        return True
-    return bool(a == b)
-
-
-def _shapes_equal(shape_a: tuple[Any, ...], shape_b: tuple[Any, ...]) -> bool:
-    return len(shape_a) == len(shape_b) and all(
-        _dim_size_equal(a, b) for a, b in zip(shape_a, shape_b)
-    )
 
 
 def _prepare_surface_pressure(
@@ -787,6 +779,7 @@ def _normalize_da_surface_pressure(
     xr_mod,
 ) -> xr.DataArray:
     if not is_dataarray(ps):
+        ps = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
         other_dims = tuple(d for d in reference.dims if d != vertical_dim)
         expected_shape = tuple(reference.sizes[d] for d in other_dims)
         if is_dask_array(ps):
@@ -862,6 +855,7 @@ def _align_da_half_pressures(
     Returns ``(is_1d, aligned_obj_or_ndarray, p_vdim, n_layers)``.
     """
     if not is_dataarray(p_half):
+        p_half = normalize_pressure_input(p_half, dim_name=name)
         if is_dask_array(p_half):
             if p_half.ndim == 1:
                 n_if = int(p_half.shape[0])
