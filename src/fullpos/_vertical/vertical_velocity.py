@@ -16,15 +16,15 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._resource_budget import scoped_threads
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset, is_xarray
 from ..grids import GaussianGrid, parse_grid
 from ..metadata import append_history, infer_source_grid
 from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
 from ..spectral import spectral_synthesis, spectral_vordiv
 from ._common import normalize_pressure_input, normalize_surface_pressure_to_pa, pressure_to_pa_obj
-from ._level_order import pressure_levels_reversed
+from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._shape_utils import dim_sizes_equal, shape_has_unknown
-from ._stream_dispatch import resolve_leading_chunks_arg
+from ._stream_dispatch import is_streaming_dataarray, resolve_leading_chunks_arg
 from .column_cumsum import _build_cumsum_da_coords, _iter_nd_non_vertical_slices
 from .column_integral import (
     _align_matching_da,
@@ -405,21 +405,46 @@ def _single_pass_stream_supported(
     output: str,
     dlnps_dt: Any,
     p_1d: Any,
+    hybrid_reversed: bool = False,
 ) -> bool:
     """Whether the top-down single-pass accumulator can reproduce the monolithic result.
 
     The accumulator emits slabs from the model top downwards, which needs
-    ``dlnps_dt`` up front for ``sigma_dot`` and ascending 1-D pressure
-    coordinates. Other inputs are routed to the column-wise monolithic kernel
-    (NumPy: whole array; xarray: bounded leading-dimension chunks), so an explicit
-    ``auto_stream=True`` is honoured only when the accumulator can reproduce it.
+    ``dlnps_dt`` up front for ``sigma_dot``, top-to-bottom hybrid ordering, and
+    ascending 1-D pressure coordinates. Other inputs are routed to the
+    column-wise monolithic kernel (NumPy: whole array; xarray: bounded
+    leading-dimension chunks), so an explicit ``auto_stream=True`` is honoured
+    only when the accumulator can reproduce it.
     """
     if output == "sigma_dot" and dlnps_dt is None:
+        return False
+    if hybrid_reversed:
         return False
     if p_1d is not None:
         if pressure_levels_reversed(p_1d):
             return False
     return True
+
+
+def _flip_vvel_3d_inputs(
+    div_3d: np.ndarray,
+    ug_3d: np.ndarray | None,
+    fused_kw: dict[str, Any],
+    t_3d: np.ndarray | None,
+    q_3d: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any], np.ndarray | None, np.ndarray | None]:
+    """Reverse vertical axis (axis=1) of 3-D ``(n_outer, nlev, n_inner)`` continuity inputs."""
+    div_rev = np.ascontiguousarray(div_3d[:, ::-1, :])
+    ug_rev = None if ug_3d is None else np.ascontiguousarray(ug_3d[:, ::-1, :])
+    if "u" in fused_kw:
+        fused_rev = dict(fused_kw)
+        fused_rev["u"] = np.ascontiguousarray(fused_kw["u"][:, ::-1, :])
+        fused_rev["v"] = np.ascontiguousarray(fused_kw["v"][:, ::-1, :])
+    else:
+        fused_rev = fused_kw
+    t_rev = None if t_3d is None else np.ascontiguousarray(t_3d[:, ::-1, :])
+    q_rev = None if q_3d is None else np.ascontiguousarray(q_3d[:, ::-1, :])
+    return div_rev, ug_rev, fused_rev, t_rev, q_rev
 
 
 def _flatten_surface_dlnps_dt(
@@ -624,6 +649,30 @@ def _vertical_velocity_impl(
                 include_output_3d=True,
             )
         )
+        is_rev_hybrid = False
+        if coord_mode == "hybrid":
+            assert ak is not None and bk is not None
+            ps_probe: np.ndarray | None
+            if ps is None:
+                ps_probe = None
+            elif is_dataarray(ps):
+                ps_data = getattr(ps, "data", None)
+                ps_mag = getattr(ps_data, "magnitude", None)
+                ps_is_lazy = (
+                    is_streaming_dataarray(ps)
+                    or is_dask_array(ps_data)
+                    or is_dask_array(ps_mag)
+                )
+                ps_probe = None if ps_is_lazy else np.asarray(ps.values, dtype=np.float64)
+            elif is_dask_array(ps) or is_dask_array(getattr(ps, "magnitude", None)):
+                ps_probe = None
+            else:
+                ps_probe = np.asarray(ps, dtype=np.float64)
+            is_rev_hybrid = hybrid_levels_reversed(ak, bk, ps_probe)
+            if is_rev_hybrid:
+                ak = ak[::-1].copy()
+                bk = bk[::-1].copy()
+
         can_stream = (
             should_stream
             and (coord_mode == "hybrid" or p_1d)
@@ -631,6 +680,7 @@ def _vertical_velocity_impl(
                 output=eff_out,
                 dlnps_dt=dlnps_dt,
                 p_1d=None if coord_mode == "hybrid" else p_obj,
+                hybrid_reversed=is_rev_hybrid,
             )
         )
         need_stream_grid = (div is None) or (
@@ -837,6 +887,10 @@ def _vertical_velocity_impl(
                 p_vdim,
                 sel,
             )
+            if is_rev_hybrid:
+                div_3d, ug_3d, fused_kw, t_3d, q_3d = _flip_vvel_3d_inputs(
+                    div_3d, ug_3d, fused_kw, t_3d, q_3d
+                )
             res = fn(
                 div_3d,
                 u_grad_lnps=ug_3d,
@@ -850,7 +904,9 @@ def _vertical_velocity_impl(
                 skipna=bool(skipna),
                 constants=tc,
             )
-            res_nd = np.asarray(res, dtype=out_dtype).reshape(outer_s + (out_nlev,) + inner_s)
+            res_nd: np.ndarray = np.asarray(res, dtype=out_dtype).reshape(outer_s + (out_nlev,) + inner_s)
+            if is_rev_hybrid:
+                res_nd = np.ascontiguousarray(np.flip(res_nd, axis=len(outer_s)))
             moved = res_nd if len(outer_s) == v_pos else np.moveaxis(res_nd, len(outer_s), v_pos)
             if single_chunk:
                 out_arr = moved
@@ -1029,6 +1085,17 @@ def _vertical_velocity_impl(
         norm_axis=norm_axis,
         nlev=nlev,
     )
+    is_rev_hybrid_np = False
+    if "ak" in coord_kw and "bk" in coord_kw:
+        is_rev_hybrid_np = hybrid_levels_reversed(
+            coord_kw["ak"], coord_kw["bk"], coord_kw.get("ps")
+        )
+        if is_rev_hybrid_np:
+            coord_kw["ak"] = coord_kw["ak"][::-1].copy()
+            coord_kw["bk"] = coord_kw["bk"][::-1].copy()
+            div_3d, ug_3d, fused_kw, t_3d, q_3d = _flip_vvel_3d_inputs(
+                div_3d, ug_3d, fused_kw, t_3d, q_3d
+            )
     out = _native_col_fn("vertical_velocity_continuity")(
         div_3d,
         u_grad_lnps=ug_3d,
@@ -1043,7 +1110,10 @@ def _vertical_velocity_impl(
         constants=tc,
     )
     out_nlev = nlev + 1 if eff_loc == "half" else nlev
-    return np.asarray(out).reshape(outer_shape + (out_nlev,) + inner_shape)
+    out_arr_np: np.ndarray = np.asarray(out).reshape(outer_shape + (out_nlev,) + inner_shape)
+    if is_rev_hybrid_np:
+        out_arr_np = np.ascontiguousarray(np.flip(out_arr_np, axis=len(outer_shape)))
+    return out_arr_np
 
 
 def _stream_vertical_velocity(
@@ -1107,10 +1177,35 @@ def _stream_vertical_velocity(
     q_arr = _validate_opt_nd(specific_humidity, "specific_humidity")
 
     if not p_is_nd:
+        is_rev_hybrid_s = False
+        if hybrid_coefficients is not None:
+            ak_s, bk_s = _parse_hybrid_coeffs(hybrid_coefficients)
+            ps_probe_s: np.ndarray | None
+            if surface_pressure is None:
+                ps_probe_s = None
+            elif is_dataarray(surface_pressure):
+                ps_s_data = getattr(surface_pressure, "data", None)
+                ps_s_mag = getattr(ps_s_data, "magnitude", None)
+                ps_s_lazy = (
+                    is_streaming_dataarray(surface_pressure)
+                    or is_dask_array(ps_s_data)
+                    or is_dask_array(ps_s_mag)
+                )
+                ps_probe_s = (
+                    None if ps_s_lazy else np.asarray(surface_pressure.values, dtype=np.float64)
+                )
+            elif is_dask_array(surface_pressure) or is_dask_array(
+                getattr(surface_pressure, "magnitude", None)
+            ):
+                ps_probe_s = None
+            else:
+                ps_probe_s = np.asarray(surface_pressure, dtype=np.float64)
+            is_rev_hybrid_s = hybrid_levels_reversed(ak_s, bk_s, ps_probe_s)
         if not _single_pass_stream_supported(
             output=output,
             dlnps_dt=dlnps_dt,
             p_1d=None if hybrid_coefficients is not None else p_raw,
+            hybrid_reversed=is_rev_hybrid_s,
         ):
             return None
         need_uv_grad = (
