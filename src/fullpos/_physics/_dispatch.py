@@ -12,6 +12,18 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from .._column_layout import (
+    _RUST_FLOAT_DTYPES as _RUST_FLOAT_DTYPES,
+    _RUST_PACK_DTYPES as _RUST_PACK_DTYPES,
+    _get_pack_vertical_2d as _get_pack_vertical_2d,
+    _get_stitch_slab_into as _get_stitch_slab_into,
+    _get_unpack_vertical_2d as _get_unpack_vertical_2d,
+    _normalize_axis as _normalize_axis,
+    _validate_integer_cast as _validate_integer_cast,
+    pack_vertical_2d as _pack_vertical_2d,
+    stitch_target_into as _stitch_target_into,
+    unpack_vertical_2d as _unpack_vertical_2d,
+)
 from .._resource_budget import (
     OperatorCostProfile,
     PlannerPolicy,
@@ -138,105 +150,12 @@ def _resolve_work_dtype(items: Sequence[Any]) -> np.dtype[Any]:
     return np.dtype(np.float32) if saw_item else np.dtype(np.float64)
 
 
-def _validate_integer_cast(arr: np.ndarray, target_dtype: np.dtype[Any]) -> None:
-    if target_dtype.kind not in ("u", "i") or arr.dtype == target_dtype:
-        return
-    if arr.dtype.kind == "b" or arr.dtype.kind not in ("i", "u"):
-        raise FullposTypeError(
-            f"expected integer values for {target_dtype}, got dtype {arr.dtype}",
-            hint=f"Cast the array explicitly to an integer dtype such as np.{target_dtype}.",
-        )
-    if arr.size > 0:
-        arr_min = int(np.min(arr))
-        arr_max = int(np.max(arr))
-        info = np.iinfo(target_dtype)
-        if arr_min < int(info.min) or arr_max > int(info.max):
-            raise FullposArgumentError(
-                f"{target_dtype} values must be in {int(info.min)}..={int(info.max)}, "
-                f"got range {arr_min}..={arr_max}",
-                hint=f"Clip or rescale values into [{int(info.min)}, {int(info.max)}].",
-            )
-
-
 def _as_contiguous_work_array(arr: Any, work_dtype: np.dtype[Any]) -> np.ndarray:
     np_arr = np.asarray(arr)
     _validate_integer_cast(np_arr, work_dtype)
     if np_arr.dtype == work_dtype and np_arr.flags.c_contiguous:
         return np_arr
     return np.ascontiguousarray(np_arr, dtype=work_dtype)
-
-
-_RUST_PACK_DTYPES = frozenset(
-    (
-        np.dtype(np.float32),
-        np.dtype(np.float64),
-        np.dtype(np.int32),
-        np.dtype(np.bool_),
-        np.dtype(np.uint8),
-        np.dtype(np.uint32),
-    )
-)
-_RUST_FLOAT_DTYPES = frozenset((np.dtype(np.float32), np.dtype(np.float64)))
-
-
-@lru_cache(maxsize=1)
-def _get_pack_vertical_2d() -> Any:
-    return load_native_fn("pack_vertical_to_2d")
-
-
-@lru_cache(maxsize=1)
-def _get_unpack_vertical_2d() -> Any:
-    return load_native_fn("unpack_2d_to_vertical")
-
-
-def _pack_vertical_2d(
-    arr: np.ndarray,
-    v_axis: int,
-    dtype: np.dtype[Any],
-    layout: str,
-) -> np.ndarray:
-    dt = np.dtype(dtype)
-    src_arr = np.asarray(arr)
-    ax = _normalize_axis(v_axis, src_arr.ndim)
-    _validate_integer_cast(src_arr, dt)
-    if dt in _RUST_PACK_DTYPES:
-        src = src_arr
-        if src.dtype != dt and not (
-            src.dtype in _RUST_FLOAT_DTYPES and dt in _RUST_FLOAT_DTYPES
-        ):
-            src = np.asarray(src, dtype=dt)
-        return _get_pack_vertical_2d()(src, ax, dt, layout)
-    target_ax = -1 if layout == "col_lev" else 0
-    norm_target = src_arr.ndim - 1 if target_ax < 0 else target_ax
-    moved = src_arr if ax == norm_target else np.moveaxis(src_arr, ax, target_ax)
-    nlev_c = moved.shape[target_ax]
-    ncol_c = int(math.prod(s for i, s in enumerate(src_arr.shape) if i != ax))
-    contig = (
-        moved
-        if (moved.dtype == dt and moved.flags.c_contiguous)
-        else np.ascontiguousarray(moved, dtype=dt)
-    )
-    out_shape = (ncol_c, nlev_c) if layout == "col_lev" else (nlev_c, ncol_c)
-    return contig.reshape(out_shape)
-
-
-def _unpack_vertical_2d(
-    arr_2d: np.ndarray,
-    spatial_shape: tuple[int, ...],
-    v_axis: int,
-    layout: str,
-) -> np.ndarray:
-    if arr_2d.dtype in _RUST_PACK_DTYPES:
-        return _get_unpack_vertical_2d()(arr_2d, spatial_shape, v_axis, layout)
-    out_ndim = len(spatial_shape) + 1
-    ax = _normalize_axis(v_axis, out_ndim)
-    if layout == "col_lev":
-        nlev_c = arr_2d.shape[1]
-        reshaped = arr_2d.reshape((*spatial_shape, nlev_c))
-        return reshaped if ax == out_ndim - 1 else np.moveaxis(reshaped, -1, ax)
-    nlev_c = arr_2d.shape[0]
-    reshaped = arr_2d.reshape((nlev_c, *spatial_shape))
-    return reshaped if ax == 0 else np.moveaxis(reshaped, 0, ax)
 
 
 def _chunk_to_2d(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
@@ -533,21 +452,6 @@ def _plan_eager_leading_slabs(
         leading_chunk_selections(plan_obj, vertical_dim=plan_vdim, chunks=lead_chunks)
     )
     return selections, eff_dims, eff_spatial_dims
-
-
-def _normalize_axis(axis: int, ndim: int) -> int:
-    if ndim == 0:
-        raise FullposDimensionError(
-            "column diagnostics require at least 1D input",
-            hint="Pass a 1D or higher-dimensional array with a vertical level axis.",
-        )
-    ax = int(axis) + ndim if int(axis) < 0 else int(axis)
-    if ax < 0 or ax >= ndim:
-        raise FullposArgumentError(
-            f"axis {axis} is out of bounds for {ndim}D input",
-            hint=f"Pass an axis in range [{-ndim}, {ndim - 1}].",
-        )
-    return ax
 
 
 _HALF_DIM_CANDIDATES: tuple[str, ...] = (
@@ -1961,29 +1865,6 @@ def _resolve_column_ranges(
                 )
         _ = acc.estimate_memory_bytes(nlev)
     return list(_iter_fixed_vertical_ranges(nlev, step_hint, direction=direction))
-
-
-@lru_cache(maxsize=1)
-def _get_stitch_slab_into() -> Any:
-    return load_native_fn("stitch_slab_into")
-
-
-def _stitch_target_into(
-    dst: np.ndarray, src: np.ndarray, target: tuple[slice, ...]
-) -> None:
-    if (
-        dst.ndim > 0
-        and dst.flags.c_contiguous
-        and src.flags.c_contiguous
-        and dst.dtype == src.dtype
-        and dst.ndim == src.ndim
-        and all(s.step is None and (s.start is None or s.start >= 0) for s in target)
-        and not np.shares_memory(dst, src)
-    ):
-        starts = [0 if s.start is None else int(s.start) for s in target]
-        _get_stitch_slab_into()(dst, src, starts)
-        return
-    dst[target] = src
 
 
 def _stitch_column_outputs(

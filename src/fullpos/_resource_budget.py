@@ -6,7 +6,9 @@ import contextvars
 import math
 import numbers
 import os
-from collections.abc import Callable, Mapping
+import sys
+import threading
+from collections.abc import Callable, Collection, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, fields
 from typing import Any, Literal
@@ -18,6 +20,8 @@ _ACTIVE_RESOURCE_BUDGET: contextvars.ContextVar[ResourceBudget | None] = (
 )
 
 _THREAD_ENV_NAMES: tuple[str, ...] = ("FULLPOS_NUM_THREADS", "SKYBORN_NUM_THREADS")
+_DASK_AUTO_THREADS_ENV = "FULLPOS_DASK_AUTO_THREADS"
+_FALSY_ENV_VALUES: frozenset[str] = frozenset({"0", "false", "no", "off"})
 
 
 def _parse_positive_threads(value: Any, name: str) -> int:
@@ -1694,6 +1698,139 @@ def capture_dask_runtime_context(
     return DaskRuntimeContext(budget=captured_budget, num_threads=eff_threads)
 
 
+def _block_auto_threads_enabled() -> bool:
+    """Return True unless ``FULLPOS_DASK_AUTO_THREADS`` explicitly disables auto-scoping."""
+    raw = os.environ.get(_DASK_AUTO_THREADS_ENV)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in _FALSY_ENV_VALUES
+
+
+def _pool_max_workers(pool: Any) -> int | None:
+    for candidate in (
+        pool,
+        getattr(pool, "pool", None),
+        getattr(pool, "_pool", None),
+    ):
+        if candidate is None:
+            continue
+        max_workers = getattr(candidate, "_max_workers", None)
+        if isinstance(max_workers, int) and not isinstance(max_workers, bool):
+            return max_workers
+        processes = getattr(candidate, "_processes", None)
+        if isinstance(processes, int) and not isinstance(processes, bool):
+            return processes
+    return None
+
+
+def _thread_container_contains(container: Any, curr: threading.Thread) -> bool:
+    if not isinstance(container, Collection) or isinstance(
+        container, (str, bytes, Mapping)
+    ):
+        return False
+    try:
+        return curr in container
+    except Exception:
+        return False
+
+
+def _pool_has_concurrent_thread(pool: Any, curr: threading.Thread) -> bool | None:
+    if pool is None:
+        return None
+    inner = getattr(pool, "pool", None)
+    inner_priv = getattr(pool, "_pool", None)
+    containers = (
+        getattr(pool, "_threads", None),
+        inner_priv,
+        getattr(inner, "_threads", None) if inner is not None else None,
+        getattr(inner, "_pool", None) if inner is not None else None,
+        getattr(inner_priv, "_threads", None) if inner_priv is not None else None,
+        getattr(inner_priv, "_pool", None) if inner_priv is not None else None,
+    )
+    matched = any(
+        _thread_container_contains(container, curr) for container in containers
+    )
+    if not matched:
+        for candidate in (pool, inner, inner_priv):
+            prefix = getattr(candidate, "_thread_name_prefix", None)
+            if (
+                isinstance(prefix, str)
+                and prefix
+                and curr.name.startswith(f"{prefix}_")
+            ):
+                matched = True
+                break
+    if matched:
+        mw = _pool_max_workers(pool)
+        return True if mw is None else mw > 1
+    return None
+
+
+def _is_concurrent_worker_thread() -> bool:
+    """Detect whether the current block is running on a multi-threaded worker.
+
+    Uses ``sys.modules`` inspection only so ``dask`` and ``distributed`` are never
+    imported eagerly.
+    """
+    dist_mod = sys.modules.get("distributed")
+    if dist_mod is not None:
+        get_worker = getattr(dist_mod, "get_worker", None)
+        if callable(get_worker):
+            try:
+                worker = get_worker()
+            except Exception:
+                worker = None
+            if worker is not None:
+                state = getattr(worker, "state", None)
+                nthreads = getattr(state, "nthreads", None)
+                if nthreads is None:
+                    nthreads = getattr(worker, "nthreads", None)
+                if isinstance(nthreads, int) and not isinstance(nthreads, bool):
+                    return nthreads > 1
+                return False
+
+    curr = threading.current_thread()
+    if curr is threading.main_thread():
+        return False
+
+    dask_threaded = sys.modules.get("dask.threaded")
+    if dask_threaded is not None:
+        matched = _pool_has_concurrent_thread(
+            getattr(dask_threaded, "default_pool", None), curr
+        )
+        if matched is not None:
+            return matched
+
+        pools_lock = getattr(dask_threaded, "pools_lock", None)
+        pools = getattr(dask_threaded, "pools", None)
+        if pools is not None:
+            try:
+                lock_ctx: Any = pools_lock if pools_lock is not None else nullcontext()
+                with lock_ctx:
+                    pool_list = [
+                        p for per_thread in pools.values() for p in per_thread.values()
+                    ]
+            except Exception:
+                pool_list = []
+            for pool in pool_list:
+                matched = _pool_has_concurrent_thread(pool, curr)
+                if matched is not None:
+                    return matched
+
+    dask_mod = sys.modules.get("dask")
+    if dask_mod is not None:
+        dask_config = getattr(dask_mod, "config", None)
+        if dask_config is not None:
+            sched = dask_config.get("scheduler", None)
+            if sched in ("synchronous", "single-threaded"):
+                return False
+            matched = _pool_has_concurrent_thread(dask_config.get("pool", None), curr)
+            if matched is not None:
+                return matched
+
+    return curr.name.startswith("ThreadPoolExecutor-")
+
+
 class _ContextAwareBlockCallable:
     """Top-level pickleable wrapper that restores FullPos runtime context inside Dask blocks."""
 
@@ -1716,15 +1853,20 @@ class _ContextAwareBlockCallable:
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
         ctx = self._context
-        if ctx.budget is None and ctx.num_threads is None:
+        eff_threads = ctx.num_threads
+        if eff_threads is None:
+            runtime_threads = active_num_threads()
+            if runtime_threads is not None:
+                eff_threads = runtime_threads
+            elif _block_auto_threads_enabled() and _is_concurrent_worker_thread():
+                eff_threads = 1
+        if ctx.budget is None and eff_threads is None:
             return self._func(*args, **kwargs)
         budget_ctx: Any = (
             resource_budget(ctx.budget) if ctx.budget is not None else nullcontext()
         )
         thread_ctx: Any = (
-            scoped_threads(ctx.num_threads)
-            if ctx.num_threads is not None
-            else nullcontext()
+            scoped_threads(eff_threads) if eff_threads is not None else nullcontext()
         )
         with budget_ctx, thread_ctx:
             return self._func(*args, **kwargs)

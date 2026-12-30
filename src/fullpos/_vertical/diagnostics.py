@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._column_layout import pack_vertical_2d, stitch_target_into
 from .._grid_utils import _find_packed_dim, _native_pl
 from .._resource_budget import resolve_slab_chunk_size, scoped_threads
 from .._units import (
@@ -553,8 +554,8 @@ def diagnose_potential_vorticity(
                 target = output_selection(
                     selection, temperature, hybrid_dim=hybrid_dim, nlevels=nlev
                 )
-                pv_values[target] = pv_unflat
-                theta_values[target] = theta_unflat
+                stitch_target_into(pv_values, pv_unflat, target)
+                stitch_target_into(theta_values, theta_unflat, target)
 
     assert pv_values is not None and theta_values is not None
     if is_rev:
@@ -588,12 +589,7 @@ def diagnose_potential_vorticity(
 def _flatten_hybrid_array(
     arr: np.ndarray, h_axis: int, dtype: np.dtype = _FLOAT64_DTYPE
 ) -> np.ndarray:
-    target = np.dtype(dtype)
-    moved = arr if h_axis == arr.ndim - 1 else np.moveaxis(arr, h_axis, -1)
-    nlev = arr.shape[h_axis]
-    if moved.dtype == target and moved.flags.c_contiguous:
-        return moved.reshape((-1, nlev))
-    return np.ascontiguousarray(moved, dtype=target).reshape((-1, nlev))
+    return pack_vertical_2d(arr, h_axis, dtype, "col_lev")
 
 
 def _validate_pv_core_inputs(
@@ -1586,7 +1582,7 @@ def _run_rh_slabbed(
                     else selection.get(str(dim), slice(None))
                     for dim in temperature.dims
                 )
-                out_values[target] = unflat
+                stitch_target_into(out_values, unflat, target)
             continue
 
         if p_nd_block is not None:
@@ -1616,7 +1612,7 @@ def _run_rh_slabbed(
             target = output_selection(
                 selection, temperature, hybrid_dim=vert_dim, nlevels=nlev
             )
-            out_values[target] = unflat
+            stitch_target_into(out_values, unflat, target)
 
     assert out_values is not None
     return out_values

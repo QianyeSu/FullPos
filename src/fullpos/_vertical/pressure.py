@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._column_layout import stitch_target_into
 from .._units import convert_to_si
 from .._xarray_compat import is_dataarray, is_dataset
 from ..native import get_native_module
@@ -699,9 +700,10 @@ def _interpolate_pressure_coupled(
                 selection, t, hybrid_dim=hybrid_dim, nlevels=request.levels.size
             )
             for name, native_arr in pairs:
-                output_values[name][target] = _unflatten_output_columns(
+                unflat = _unflatten_output_columns(
                     native_arr, t_block, hybrid_dim, request.levels.size
                 )
+                stitch_target_into(output_values[name], unflat, target)
 
     history = _pressure_history_line(request.levels)
     apache_attrs = {
