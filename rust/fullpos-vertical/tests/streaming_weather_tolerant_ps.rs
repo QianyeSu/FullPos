@@ -1,8 +1,9 @@
 use fullpos_core::FullposError;
 use fullpos_vertical::{
     diagnose_cloud_base_hybrid, diagnose_freezing_level_hybrid, diagnose_precipitation_type_hybrid,
-    diagnose_srh_hybrid, diagnose_tropopause_hybrid_with_config, fpcincape, BoundSpec,
-    BudgetConfig, CapeConfig, FreezingCrossingMode, HydrostaticStreamState, PtypeOptions,
+    diagnose_srh_hybrid, diagnose_srh_hybrid_with_bunkers, diagnose_tropopause_hybrid_with_config,
+    fpcica_hybrid_with_config_and_bounds, fpcincape, BoundSpec, BudgetConfig, BunkersConfig,
+    CapeBounds, CapeConfig, FreezingCrossingMode, HydrostaticStreamState, PtypeOptions,
     StormMotionMode, StreamingAccumulator, StreamingBudgetAccumulator, StreamingCapeCinAccumulator,
     StreamingCloudBaseAccumulator, StreamingColumnIntegralAccumulator, StreamingColumnIntegralMode,
     StreamingFreezingLevelAccumulator, StreamingPrecipitationTypeAccumulator,
@@ -831,5 +832,332 @@ fn test_non_weather_streaming_retains_strict_surface_pressure_validation() {
             ),
             Err(FullposError::InvalidArgument(_))
         ));
+    }
+}
+
+#[test]
+fn test_monolithic_thermo_hybrid_masked_surface_pressure_parity() {
+    let (ak_asc, bk_asc) = build_l20_hybrid();
+    let nlev = ak_asc.len() - 1;
+    let tc = ThermodynamicConstants::default();
+    let bounds = CapeBounds::default();
+    let tropo_cfg = TropopauseConfig::default();
+    let bunkers = BunkersConfig::default();
+
+    let ps_cases: &[(&str, [f64; 6])] = &[
+        (
+            "mixed",
+            [101_325.0, f64::NAN, 0.0, -50.0, f64::INFINITY, 99_200.0],
+        ),
+        (
+            "all_masked",
+            [f64::NAN, 0.0, -50.0, -1.0, f64::INFINITY, f64::NEG_INFINITY],
+        ),
+    ];
+
+    for reversed in [false, true] {
+        let (ak, bk): (Vec<f64>, Vec<f64>) = if reversed {
+            (
+                ak_asc.iter().copied().rev().collect(),
+                bk_asc.iter().copied().rev().collect(),
+            )
+        } else {
+            (ak_asc.clone(), bk_asc.clone())
+        };
+        let ranges = if reversed {
+            (0..nlev)
+                .step_by(4)
+                .map(|ks| (ks, (ks + 4).min(nlev)))
+                .collect::<Vec<_>>()
+        } else {
+            chunk_ranges_bottom_up(nlev, 4)
+        };
+
+        for &(_label, ps) in ps_cases {
+            let ncol = ps.len();
+            let mut t = vec![0.0_f64; ncol * nlev];
+            let mut q = vec![0.0_f64; ncol * nlev];
+            let mut u = vec![0.0_f64; ncol * nlev];
+            let mut v = vec![0.0_f64; ncol * nlev];
+            let orog = [0.0, 250.0, 500.0, 100.0, 750.0, 300.0];
+            let storm_u = [6.0, 7.0, 8.0, 5.0, 4.0, 6.5];
+            let storm_v = [2.0, 3.0, 1.5, 2.5, 1.0, 2.2];
+            for j in 0..ncol {
+                for k in 0..nlev {
+                    let k_canon = if reversed { nlev - 1 - k } else { k };
+                    let eta = (k_canon as f64 + 0.5) / (nlev as f64);
+                    t[j * nlev + k] = if eta < 0.25 {
+                        210.0 + 25.0 * (0.25 - eta)
+                    } else {
+                        212.0 + 88.0 * (eta - 0.25)
+                    };
+                    q[j * nlev + k] = (0.015 * eta.powf(2.5)).clamp(1e-6, 0.018);
+                    u[j * nlev + k] = 26.0 - 18.0 * eta + (j as f64) * 0.2;
+                    v[j * nlev + k] = -4.0 + 14.0 * (std::f64::consts::PI * eta).sin();
+                }
+            }
+
+            // 1. Tropopause modes 0..=4 (monolithic == streaming, f64 & f32)
+            for mode in 0..=4u8 {
+                let q_opt = if mode == 1 || mode == 3 {
+                    Some(q.as_slice())
+                } else {
+                    None
+                };
+                let mono = diagnose_tropopause_hybrid_with_config(
+                    &t,
+                    q_opt,
+                    ncol,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &ps,
+                    Some(&orog),
+                    mode,
+                    Some(&tc),
+                    &tropo_cfg,
+                )
+                .unwrap();
+                let mut tr_acc = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                    &ak,
+                    &bk,
+                    &ps,
+                    TropopauseOptions {
+                        mode,
+                        config: Some(tropo_cfg),
+                        orography_geopotential: Some(&orog),
+                        constants: Some(&tc),
+                    },
+                    8,
+                )
+                .unwrap();
+                for &(ks, ke) in &ranges {
+                    let t_c = slice_chunk(&t, ncol, nlev, 1, ks, ke);
+                    let done = if let Some(qs) = q_opt {
+                        let q_c = slice_chunk(qs, ncol, nlev, 1, ks, ke);
+                        tr_acc
+                            .update_chunk_with_humidity(ks, ke, &t_c, Some(&q_c), ncol, 1)
+                            .unwrap()
+                    } else {
+                        tr_acc.update_chunk(ks, ke, &t_c, ncol, 1).unwrap()
+                    };
+                    if done {
+                        break;
+                    }
+                }
+                let st = tr_acc.finalize().unwrap();
+                assert_eq!(mono.level_index, st.level_index);
+                let mono_z = mono.geopotential.as_ref().unwrap();
+                let st_z = st.geopotential.as_ref().unwrap();
+                for j in 0..ncol {
+                    if !ps[j].is_finite() || ps[j] <= 0.0 {
+                        assert_eq!(mono.level_index[j], -1);
+                        assert!(mono.pressure[j].is_nan());
+                        assert!(mono.temperature[j].is_nan());
+                        assert!(mono_z[j].is_nan());
+                    } else {
+                        assert!((mono.pressure[j] - st.pressure[j]).abs() <= 1e-8);
+                        assert!((mono.temperature[j] - st.temperature[j]).abs() <= 1e-10);
+                        assert!((mono_z[j] - st_z[j]).abs() <= 1e-8);
+                    }
+                }
+            }
+
+            // 2. CAPE/CIN (surface streaming parity + mixed_layer/most_unstable/cls sentinels)
+            let cape_sb = CapeConfig {
+                cape_type: 1,
+                ..CapeConfig::default()
+            };
+            let mono_cape = fpcica_hybrid_with_config_and_bounds(
+                &t,
+                &q,
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                None,
+                &cape_sb,
+                Some(&tc),
+                &bounds,
+            )
+            .unwrap();
+            let mut cape_acc = StreamingCapeCinAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                cape_sb,
+                0.0,
+                tc,
+                8,
+            )
+            .unwrap();
+            for &(ks, ke) in &ranges {
+                let t_c = slice_chunk(&t, ncol, nlev, 1, ks, ke);
+                let q_c = slice_chunk(&q, ncol, nlev, 1, ks, ke);
+                if cape_acc.update_chunk(ks, ke, &t_c, &q_c, ncol, 1).unwrap() {
+                    break;
+                }
+            }
+            let st_cape = cape_acc.finalize().unwrap();
+            assert_eq!(mono_cape.lcl_level, st_cape.lcl_level);
+            assert_eq!(mono_cape.lfc_level, st_cape.lfc_level);
+            assert_eq!(mono_cape.el_level, st_cape.el_level);
+            for j in 0..ncol {
+                if !ps[j].is_finite() || ps[j] <= 0.0 {
+                    assert!(mono_cape.cape[j].is_nan());
+                    assert!(mono_cape.cin[j].is_nan());
+                    assert_eq!(mono_cape.lcl_level[j], -1);
+                    assert!(mono_cape.lcl_pressure[j].is_nan());
+                    assert_eq!(mono_cape.tcvs[j], 0.0);
+                    assert_eq!(mono_cape.mlcape[j], 0.0);
+                } else {
+                    assert!((mono_cape.cape[j] - st_cape.cape[j]).abs() <= 1e-10);
+                    assert!((mono_cape.cin[j] - st_cape.cin[j]).abs() <= 1e-10);
+                }
+            }
+
+            let cape_ml = CapeConfig {
+                cape_type: 6,
+                ..CapeConfig::default()
+            };
+            let mono_ml = fpcica_hybrid_with_config_and_bounds(
+                &t,
+                &q,
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                None,
+                &cape_ml,
+                Some(&tc),
+                &bounds,
+            )
+            .unwrap();
+            let t_cls = vec![298.0; ncol];
+            let p_cls = vec![100_500.0; ncol];
+            let rh_cls = vec![0.75; ncol];
+            let cape_cls = CapeConfig {
+                cape_type: 3,
+                ..CapeConfig::default()
+            };
+            let mono_cls = fpcica_hybrid_with_config_and_bounds(
+                &t,
+                &q,
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                Some((&t_cls, &p_cls, &rh_cls)),
+                &cape_cls,
+                Some(&tc),
+                &bounds,
+            )
+            .unwrap();
+            for (j, &p_j) in ps.iter().enumerate() {
+                if !p_j.is_finite() || p_j <= 0.0 {
+                    assert!(mono_ml.mlcape[j].is_nan());
+                    assert!(mono_cls.tcvs[j].is_nan());
+                }
+            }
+
+            // 3. SRH (Explicit streaming parity + BunkersRight/BunkersLeft/Fpstrmm sentinels)
+            let mono_srh = diagnose_srh_hybrid_with_bunkers(
+                &u,
+                &v,
+                &t,
+                Some(&q),
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                &orog,
+                3000.0,
+                StormMotionMode::Explicit,
+                Some(&storm_u),
+                Some(&storm_v),
+                Some(&tc),
+                &bunkers,
+            )
+            .unwrap();
+            let mut srh_acc = StreamingSrhAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                3000.0,
+                &storm_u,
+                &storm_v,
+                tc,
+                8,
+            )
+            .unwrap();
+            for &(ks, ke) in &ranges {
+                let u_c = slice_chunk(&u, ncol, nlev, 1, ks, ke);
+                let v_c = slice_chunk(&v, ncol, nlev, 1, ks, ke);
+                let t_c = slice_chunk(&t, ncol, nlev, 1, ks, ke);
+                let q_c = slice_chunk(&q, ncol, nlev, 1, ks, ke);
+                if srh_acc
+                    .update_chunk(ks, ke, &u_c, &v_c, &t_c, Some(&q_c), ncol, 1)
+                    .unwrap()
+                {
+                    break;
+                }
+            }
+            let st_srh = srh_acc.finalize().unwrap();
+            for j in 0..ncol {
+                assert_eq!(mono_srh.storm_u[j], st_srh.storm_u[j]);
+                assert_eq!(mono_srh.storm_v[j], st_srh.storm_v[j]);
+                if !ps[j].is_finite() || ps[j] <= 0.0 {
+                    assert!(mono_srh.srh[j].is_nan());
+                    assert!(st_srh.srh[j].is_nan());
+                } else {
+                    assert!((mono_srh.srh[j] - st_srh.srh[j]).abs() <= 1e-10);
+                }
+            }
+
+            for mode in [
+                StormMotionMode::BunkersRight,
+                StormMotionMode::BunkersLeft,
+                StormMotionMode::Fpstrmm {
+                    top_height_m: 6000.0,
+                },
+            ] {
+                let res = diagnose_srh_hybrid_with_bunkers(
+                    &u,
+                    &v,
+                    &t,
+                    Some(&q),
+                    ncol,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &ps,
+                    &orog,
+                    3000.0,
+                    mode,
+                    None,
+                    None,
+                    Some(&tc),
+                    &bunkers,
+                )
+                .unwrap();
+                for (j, &p_j) in ps.iter().enumerate() {
+                    if !p_j.is_finite() || p_j <= 0.0 {
+                        assert!(res.srh[j].is_nan());
+                        assert!(res.storm_u[j].is_nan());
+                        assert!(res.storm_v[j].is_nan());
+                    } else {
+                        assert!(res.srh[j].is_finite());
+                        assert!(res.storm_u[j].is_finite());
+                        assert!(res.storm_v[j].is_finite());
+                    }
+                }
+            }
+        }
     }
 }
