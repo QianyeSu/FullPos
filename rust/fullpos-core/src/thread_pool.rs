@@ -8,20 +8,58 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::mem::{ManuallyDrop, MaybeUninit};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::runtime_config::thread_pool_cache_size;
 
 static INITIAL_PID: OnceLock<u32> = OnceLock::new();
 
-type PoolCacheEntry = (usize, Arc<rayon::ThreadPool>);
-type PidPoolCache = (u32, VecDeque<PoolCacheEntry>);
+struct PoolEntry {
+    num_threads: usize,
+    pool: Arc<rayon::ThreadPool>,
+    active_leases: usize,
+    evict_on_return: bool,
+}
 
-static POOL_CACHE: OnceLock<Mutex<PidPoolCache>> = OnceLock::new();
+struct PidPoolCache {
+    pid: u32,
+    entries: VecDeque<PoolEntry>,
+    pending_sizes: Vec<usize>,
+    leased_threads: usize,
+}
+
+impl PidPoolCache {
+    fn new(pid: u32, cap: usize) -> Self {
+        Self {
+            pid,
+            entries: VecDeque::with_capacity(cap),
+            pending_sizes: Vec::new(),
+            leased_threads: 0,
+        }
+    }
+
+    fn evict_idle_down_to(
+        &mut self,
+        max_entries: usize,
+        to_drop: &mut Vec<Arc<rayon::ThreadPool>>,
+    ) {
+        while self.entries.len() > max_entries {
+            if let Some(pos) = self.entries.iter().position(|e| e.active_leases == 0) {
+                if let Some(entry) = self.entries.remove(pos) {
+                    to_drop.push(entry.pool);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static POOL_CACHE: OnceLock<(Mutex<PidPoolCache>, Condvar)> = OnceLock::new();
 
 thread_local! {
     static SCOPED_THREADS: Cell<Option<usize>> = const { Cell::new(None) };
-    /// `(pid, threads)` when executing inside a cached `get_or_build_pool(threads).install(...)`
+    /// `(pid, threads)` when executing inside a leased `lease_pool(threads)`
     /// created in the current OS process.
     static LIVE_POOL: Cell<Option<(u32, usize)>> = const { Cell::new(None) };
 }
@@ -29,6 +67,13 @@ thread_local! {
 #[inline]
 fn initial_pid() -> u32 {
     *INITIAL_PID.get_or_init(std::process::id)
+}
+
+#[inline]
+fn host_cpu_budget() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .max(1)
 }
 
 #[inline]
@@ -40,9 +85,7 @@ fn default_post_fork_threads() -> usize {
             }
         }
     }
-    std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .max(1)
+    host_cpu_budget()
 }
 
 #[inline]
@@ -94,87 +137,288 @@ impl Drop for LivePoolGuard {
 
 #[inline]
 fn evict_stale_pid_pools(guard: &mut PidPoolCache, pid: u32) {
-    if guard.0 != pid {
+    if guard.pid != pid {
         // Pre-fork Rayon pools own threads that no longer exist in a forked child;
         // dropping them would deadlock trying to join vanished OS threads.
-        let stale = std::mem::take(&mut guard.1);
+        let stale = std::mem::take(&mut guard.entries);
         std::mem::forget(stale);
-        guard.0 = pid;
+        guard.pending_sizes.clear();
+        guard.leased_threads = 0;
+        guard.pid = pid;
     }
 }
 
-fn pool_cache() -> &'static Mutex<PidPoolCache> {
+fn pool_cache() -> &'static (Mutex<PidPoolCache>, Condvar) {
     let _ = initial_pid();
     POOL_CACHE.get_or_init(|| {
-        Mutex::new((
-            std::process::id(),
-            VecDeque::with_capacity(thread_pool_cache_size()),
-        ))
+        (
+            Mutex::new(PidPoolCache::new(
+                std::process::id(),
+                thread_pool_cache_size(),
+            )),
+            Condvar::new(),
+        )
     })
 }
 
-/// Evict oldest cached thread pools down to the current configured limit.
+/// RAII guard returning a leased Rayon pool back to [`POOL_CACHE`] on drop or panic.
+struct PoolLease {
+    pid: u32,
+    pool: ManuallyDrop<Arc<rayon::ThreadPool>>,
+}
+
+impl PoolLease {
+    #[inline]
+    fn new(pid: u32, pool: Arc<rayon::ThreadPool>) -> Self {
+        Self {
+            pid,
+            pool: ManuallyDrop::new(pool),
+        }
+    }
+
+    #[inline]
+    fn pool(&self) -> &rayon::ThreadPool {
+        &self.pool
+    }
+}
+
+impl Drop for PoolLease {
+    fn drop(&mut self) {
+        // SAFETY: `self.pool` is initialized in `PoolLease::new` and taken once here in `Drop`.
+        let pool = unsafe { ManuallyDrop::take(&mut self.pool) };
+        let current_pid = std::process::id();
+        if current_pid != self.pid {
+            // Never drop/join a pre-fork Rayon thread pool in a forked child process.
+            std::mem::forget(pool);
+            return;
+        }
+        let mut to_drop: Vec<Arc<rayon::ThreadPool>> = Vec::new();
+        if let Some((lock, cvar)) = POOL_CACHE.get() {
+            let cap = thread_pool_cache_size().max(1);
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            evict_stale_pid_pools(&mut guard, current_pid);
+            if let Some(pos) = guard
+                .entries
+                .iter()
+                .position(|entry| Arc::ptr_eq(&entry.pool, &pool))
+            {
+                if let Some(mut entry) = guard.entries.remove(pos) {
+                    entry.active_leases = entry.active_leases.saturating_sub(1);
+                    if entry.active_leases == 0 {
+                        guard.leased_threads =
+                            guard.leased_threads.saturating_sub(entry.num_threads);
+                        if entry.evict_on_return {
+                            to_drop.push(entry.pool);
+                        } else {
+                            guard.entries.push_back(entry);
+                            guard.evict_idle_down_to(cap, &mut to_drop);
+                        }
+                    } else {
+                        guard.entries.push_back(entry);
+                    }
+                }
+            }
+            cvar.notify_all();
+        }
+        drop(to_drop);
+        drop(pool);
+    }
+}
+
+/// RAII guard rolling back a pending pool build reservation on error or panic.
+struct PendingBuildGuard {
+    pid: u32,
+    num_threads: usize,
+    armed: bool,
+}
+
+impl PendingBuildGuard {
+    #[inline]
+    fn new(pid: u32, num_threads: usize) -> Self {
+        Self {
+            pid,
+            num_threads,
+            armed: true,
+        }
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PendingBuildGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some((lock, cvar)) = POOL_CACHE.get() {
+            let current_pid = std::process::id();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.pid == current_pid && current_pid == self.pid {
+                if let Some(pos) = guard
+                    .pending_sizes
+                    .iter()
+                    .position(|&n| n == self.num_threads)
+                {
+                    guard.pending_sizes.swap_remove(pos);
+                }
+                guard.leased_threads = guard.leased_threads.saturating_sub(self.num_threads);
+            } else {
+                evict_stale_pid_pools(&mut guard, current_pid);
+            }
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Evict oldest idle cached thread pools down to the current configured limit.
 pub fn sync_pool_cache_limit() {
-    if let Some(cache) = POOL_CACHE.get() {
+    let mut to_drop: Vec<Arc<rayon::ThreadPool>> = Vec::new();
+    if let Some((lock, _)) = POOL_CACHE.get() {
         let pid = std::process::id();
         let cap = thread_pool_cache_size().max(1);
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         evict_stale_pid_pools(&mut guard, pid);
-        while guard.1.len() > cap {
-            guard.1.pop_front();
-        }
+        guard.evict_idle_down_to(cap, &mut to_drop);
     }
+    drop(to_drop);
 }
 
-/// Clear all cached scoped Rayon thread pools.
+/// Clear all idle cached scoped Rayon thread pools and mark active ones for eviction on return.
 pub fn clear_pool_cache() {
-    if let Some(cache) = POOL_CACHE.get() {
+    let mut to_drop: Vec<Arc<rayon::ThreadPool>> = Vec::new();
+    if let Some((lock, _)) = POOL_CACHE.get() {
         let pid = std::process::id();
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         evict_stale_pid_pools(&mut guard, pid);
-        guard.1.clear();
-    }
-}
-
-fn get_or_build_pool(
-    num_threads: usize,
-) -> std::result::Result<Arc<rayon::ThreadPool>, rayon::ThreadPoolBuildError> {
-    let pid = std::process::id();
-    let cache = pool_cache();
-    {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        evict_stale_pid_pools(&mut guard, pid);
-        if let Some(pos) = guard.1.iter().position(|(n, _)| *n == num_threads) {
-            if let Some(entry) = guard.1.remove(pos) {
-                let pool = Arc::clone(&entry.1);
-                guard.1.push_back(entry);
-                return Ok(pool);
+        let mut remaining = VecDeque::with_capacity(guard.entries.len());
+        while let Some(mut entry) = guard.entries.pop_front() {
+            if entry.active_leases == 0 {
+                to_drop.push(entry.pool);
+            } else {
+                entry.evict_on_return = true;
+                remaining.push_back(entry);
             }
         }
+        guard.entries = remaining;
     }
+    drop(to_drop);
+}
 
-    // Construct outside the cache mutex so concurrent callers for distinct sizes do not stall.
+fn build_and_register_pool(
+    pid: u32,
+    num_threads: usize,
+) -> std::result::Result<PoolLease, rayon::ThreadPoolBuildError> {
+    let mut pending = PendingBuildGuard::new(pid, num_threads);
+
+    // Construct outside the cache mutex so concurrent callers do not stall.
     let pool = Arc::new(
         rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .build()?,
     );
 
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    evict_stale_pid_pools(&mut guard, pid);
-    if let Some(pos) = guard.1.iter().position(|(n, _)| *n == num_threads) {
-        if let Some(entry) = guard.1.remove(pos) {
-            let existing = Arc::clone(&entry.1);
-            guard.1.push_back(entry);
-            return Ok(existing);
+    let (lock, cvar) = pool_cache();
+    let mut to_drop: Vec<Arc<rayon::ThreadPool>> = Vec::new();
+    let lease = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current_pid = std::process::id();
+        let forked = guard.pid != current_pid || current_pid != pid;
+        evict_stale_pid_pools(&mut guard, current_pid);
+        pending.disarm();
+        if forked {
+            guard.leased_threads = guard.leased_threads.saturating_add(num_threads);
+        } else if let Some(pos) = guard.pending_sizes.iter().position(|&n| n == num_threads) {
+            guard.pending_sizes.swap_remove(pos);
         }
+
+        let cap = thread_pool_cache_size().max(1);
+        guard.evict_idle_down_to(cap.saturating_sub(1), &mut to_drop);
+        let evict_on_return = guard.entries.len() >= cap;
+        guard.entries.push_back(PoolEntry {
+            num_threads,
+            pool: Arc::clone(&pool),
+            active_leases: 1,
+            evict_on_return,
+        });
+        cvar.notify_all();
+        PoolLease::new(current_pid, pool)
+    };
+    drop(to_drop);
+    Ok(lease)
+}
+
+fn lease_pool(num_threads: usize) -> std::result::Result<PoolLease, rayon::ThreadPoolBuildError> {
+    let pid = std::process::id();
+    let budget = host_cpu_budget();
+    let (lock, cvar) = pool_cache();
+
+    loop {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        evict_stale_pid_pools(&mut guard, pid);
+        let cap = thread_pool_cache_size().max(1);
+
+        // 1. Checkout an idle cached pool of size `num_threads` (prefer MRU).
+        if let Some(pos) = guard.entries.iter().rposition(|entry| {
+            entry.num_threads == num_threads && entry.active_leases == 0 && !entry.evict_on_return
+        }) {
+            if let Some(mut entry) = guard.entries.remove(pos) {
+                entry.active_leases = 1;
+                let pool = Arc::clone(&entry.pool);
+                guard.leased_threads = guard.leased_threads.saturating_add(num_threads);
+                guard.entries.push_back(entry);
+                return Ok(PoolLease::new(pid, pool));
+            }
+        }
+
+        // 2. Build a new pool if within both the host CPU budget and `thread_pool_cache_size`.
+        let active_entries = guard
+            .entries
+            .iter()
+            .filter(|entry| entry.active_leases > 0)
+            .count();
+        let active_or_pending = active_entries.saturating_add(guard.pending_sizes.len());
+        let within_cpu_budget = guard.leased_threads.saturating_add(num_threads) <= budget;
+        let within_cache_cap = active_or_pending < cap;
+
+        if within_cpu_budget && within_cache_cap {
+            guard.leased_threads = guard.leased_threads.saturating_add(num_threads);
+            guard.pending_sizes.push(num_threads);
+            drop(guard);
+            return build_and_register_pool(pid, num_threads);
+        }
+
+        // 3. Budget or cache cap saturated: share the least-loaded active pool of size `num_threads`.
+        if let Some(pos) = guard
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.num_threads == num_threads && entry.active_leases > 0)
+            .min_by_key(|(_, entry)| entry.active_leases)
+            .map(|(idx, _)| idx)
+        {
+            if let Some(entry) = guard.entries.get_mut(pos) {
+                entry.active_leases = entry.active_leases.saturating_add(1);
+                let pool = Arc::clone(&entry.pool);
+                return Ok(PoolLease::new(pid, pool));
+            }
+        }
+
+        // 4. Another thread is currently constructing a pool of this size; wait to avoid overshoot.
+        if guard.pending_sizes.contains(&num_threads) {
+            let _guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+
+        // 5. No idle, active, or pending pool of size `num_threads` exists (e.g. `num_threads > budget`
+        // or all active pools have other sizes). Build one to honor the caller's requested size.
+        guard.leased_threads = guard.leased_threads.saturating_add(num_threads);
+        guard.pending_sizes.push(num_threads);
+        drop(guard);
+        return build_and_register_pool(pid, num_threads);
     }
-    let cap = thread_pool_cache_size().max(1);
-    while guard.1.len() >= cap {
-        guard.1.pop_front();
-    }
-    guard.1.push_back((num_threads, Arc::clone(&pool)));
-    Ok(pool)
 }
 
 /// Set or clear the calling OS thread's scoped Rayon thread count override.
@@ -243,8 +487,8 @@ pub fn run_with_resolved_dyn(target: Option<usize>, f: &mut (dyn FnMut() + Send)
             f();
             return;
         }
-        match get_or_build_pool(default_threads) {
-            Ok(pool) => pool.install(|| {
+        match lease_pool(default_threads) {
+            Ok(lease) => lease.pool().install(|| {
                 let _scoped = ScopedThreadsGuard::enter(Some(default_threads));
                 let _live = LivePoolGuard::enter(pid, default_threads);
                 f();
@@ -273,8 +517,8 @@ pub fn run_with_resolved_dyn(target: Option<usize>, f: &mut (dyn FnMut() + Send)
         f();
         return;
     }
-    match get_or_build_pool(eff) {
-        Ok(pool) => pool.install(|| {
+    match lease_pool(eff) {
+        Ok(lease) => lease.pool().install(|| {
             let _scoped = ScopedThreadsGuard::enter(Some(eff));
             let _live = LivePoolGuard::enter(pid, eff);
             f();
@@ -353,6 +597,7 @@ mod tests {
 
     #[test]
     fn run_with_threads_switches_active_pool_and_computes_correctly() {
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sum_with = |n: Option<usize>| {
             run_with_threads(n, || {
                 let active = active_rayon_threads();
@@ -409,15 +654,20 @@ mod tests {
         assert_eq!(active_rayon_threads(), 2);
     }
 
+    static TEST_CACHE_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn bounded_pool_cache_evicts_cleanly_without_unbounded_growth() {
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_pool_cache();
         let cap = thread_pool_cache_size();
         for k in 1..=(cap + 3) {
             let observed = run_with_threads(Some(k), active_rayon_threads);
             assert_eq!(observed, k);
         }
-        let guard = pool_cache().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(guard.1.len() <= cap);
+        let (lock, _) = pool_cache();
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.entries.len() <= cap);
     }
 
     #[test]
@@ -431,19 +681,26 @@ mod tests {
         let before = Arc::strong_count(&pool);
         assert_eq!(before, 1);
 
-        let mut cache: PidPoolCache = (0, VecDeque::new());
-        cache.1.push_back((2, Arc::clone(&pool)));
+        let mut cache = PidPoolCache::new(0, 4);
+        cache.entries.push_back(PoolEntry {
+            num_threads: 2,
+            pool: Arc::clone(&pool),
+            active_leases: 1,
+            evict_on_return: false,
+        });
+        cache.leased_threads = 2;
         assert_eq!(Arc::strong_count(&pool), 2);
 
         evict_stale_pid_pools(&mut cache, 42);
-        assert_eq!(cache.0, 42);
-        assert!(cache.1.is_empty());
+        assert_eq!(cache.pid, 42);
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.leased_threads, 0);
         // `std::mem::forget` kept the Arc refcount at 2 instead of dropping/joining the pool.
         assert_eq!(Arc::strong_count(&pool), 2);
 
         // Same-PID call is a no-op.
         evict_stale_pid_pools(&mut cache, 42);
-        assert_eq!(cache.0, 42);
+        assert_eq!(cache.pid, 42);
 
         // Rebalance the intentionally leaked Arc count in this synthetic test before dropping `pool`.
         // SAFETY: `Arc::clone(&pool)` above incremented the strong count for `cache` which was forgotten.
@@ -455,6 +712,7 @@ mod tests {
 
     #[test]
     fn panic_propagates_and_preserves_scoped_state() {
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _g = ScopedGuard::enter(Some(2));
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_with_threads(Some(3), || {
@@ -464,5 +722,110 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(current_scoped_threads(), Some(2));
         assert_eq!(active_rayon_threads(), 2);
+    }
+
+    #[test]
+    fn concurrent_pool_leases_respect_cpu_budget_and_return_cleanly() {
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_pool_cache();
+        let budget = host_cpu_budget();
+        let cap = thread_pool_cache_size().max(1);
+        let k = 2usize;
+        let expected_max_distinct = (budget / k).clamp(1, cap);
+        let callers = expected_max_distinct + 2;
+
+        // Hold `callers` simultaneous leases and inspect their underlying pool pointers.
+        let mut leases = Vec::with_capacity(callers);
+        for _ in 0..callers {
+            leases.push(lease_pool(k).unwrap());
+        }
+
+        let mut distinct_ptrs: Vec<*const rayon::ThreadPool> = leases
+            .iter()
+            .map(|lease| lease.pool() as *const rayon::ThreadPool)
+            .collect();
+        distinct_ptrs.sort_unstable();
+        distinct_ptrs.dedup();
+        assert_eq!(distinct_ptrs.len(), expected_max_distinct);
+
+        {
+            let (lock, _) = pool_cache();
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let active_for_k: usize = guard
+                .entries
+                .iter()
+                .filter(|e| e.num_threads == k && e.active_leases > 0)
+                .count();
+            assert_eq!(active_for_k, expected_max_distinct);
+            let total_leases_for_k: usize = guard
+                .entries
+                .iter()
+                .filter(|e| e.num_threads == k)
+                .map(|e| e.active_leases)
+                .sum();
+            assert_eq!(total_leases_for_k, callers);
+            assert_eq!(guard.leased_threads, expected_max_distinct * k);
+        }
+
+        // Release all leases and confirm they return cleanly and are reused on next checkout.
+        drop(leases);
+
+        {
+            let (lock, _) = pool_cache();
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(guard.leased_threads, 0);
+        }
+
+        let reused = lease_pool(k).unwrap();
+        let reused_ptr = reused.pool() as *const rayon::ThreadPool;
+        assert!(distinct_ptrs.contains(&reused_ptr));
+        drop(reused);
+    }
+
+    #[test]
+    fn concurrent_threads_lease_distinct_pools_and_recover_from_panic() {
+        let _serial = TEST_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_pool_cache();
+        let budget = host_cpu_budget();
+        let cap = thread_pool_cache_size().max(1);
+        let k = 2usize;
+        let expected_distinct = (budget / k).clamp(1, cap);
+
+        let barrier = Arc::new(std::sync::Barrier::new(expected_distinct));
+        let mut handles = Vec::with_capacity(expected_distinct);
+        for idx in 0..expected_distinct {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run_with_threads(Some(k), || {
+                        assert_eq!(active_rayon_threads(), k);
+                        let worker_tid = std::thread::current().id();
+                        b.wait();
+                        if idx == 0 {
+                            panic!("intentional panic inside leased pool");
+                        }
+                        worker_tid
+                    })
+                }));
+                if idx == 0 {
+                    assert!(res.is_err());
+                    None
+                } else {
+                    Some(res.unwrap())
+                }
+            }));
+        }
+
+        let mut observed_tids = std::collections::HashSet::new();
+        for h in handles {
+            if let Some(tid) = h.join().unwrap() {
+                observed_tids.insert(tid);
+            }
+        }
+        assert_eq!(observed_tids.len(), expected_distinct.saturating_sub(1));
+
+        // Verify a subsequent lease works cleanly after the panic unwound.
+        let active = run_with_threads(Some(k), active_rayon_threads);
+        assert_eq!(active, k);
     }
 }

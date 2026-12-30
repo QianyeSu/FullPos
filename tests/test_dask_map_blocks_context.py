@@ -498,3 +498,232 @@ def test_resource_budget_module_does_not_import_dask_eagerly() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_default_dask_threads_auto_scopes_to_single_rayon_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    monkeypatch.delenv("FULLPOS_DASK_AUTO_THREADS", raising=False)
+
+    default_rayon = active_rayon_threads()
+    n_chunks = max(2, default_rayon)
+    barrier = threading.Barrier(n_chunks)
+    lock = threading.Lock()
+    observed_threads: list[tuple[int | None, int, int]] = []
+    observed_sync: list[tuple[int | None, int, int]] = []
+
+    def _probe_block(
+        block: np.ndarray, *, target_list: list[Any], sync_barrier: bool = False
+    ) -> np.ndarray:
+        if sync_barrier:
+            barrier.wait(timeout=10.0)
+        with lock:
+            target_list.append(
+                (active_num_threads(), active_rayon_threads(), threading.get_ident())
+            )
+        return block + 1.0
+
+    meta = np.empty((0, 0), dtype=np.float64)
+    x = da.from_array(np.zeros((n_chunks * 2, 4), dtype=np.float64), chunks=(2, 4))
+    y_thr = map_blocks_with_context(
+        _probe_block,
+        x,
+        target_list=observed_threads,
+        sync_barrier=default_rayon > 1,
+        dtype=np.float64,
+        meta=meta,
+    )
+    y_sync = map_blocks_with_context(
+        _probe_block,
+        x,
+        target_list=observed_sync,
+        sync_barrier=False,
+        dtype=np.float64,
+        meta=meta,
+    )
+
+    with dask.config.set(scheduler="threads"):
+        out_thr = y_thr.compute()
+    np.testing.assert_allclose(out_thr, np.ones((n_chunks * 2, 4), dtype=np.float64))
+    assert len(observed_threads) == n_chunks
+    if default_rayon > 1:
+        worker_tids = {tid for _, _, tid in observed_threads}
+        assert len(worker_tids) == n_chunks
+        for obs_num, obs_rayon, _ in observed_threads:
+            assert obs_num == 1
+            assert obs_rayon == 1
+
+    # Synchronous and single-threaded schedulers preserve full Rayon parallelism.
+    for sched in ("synchronous", "single-threaded"):
+        observed_sync.clear()
+        with dask.config.set(scheduler=sched):
+            out_sync = y_sync.compute()
+        np.testing.assert_allclose(
+            out_sync, np.ones((n_chunks * 2, 4), dtype=np.float64)
+        )
+        assert len(observed_sync) == n_chunks
+        for obs_num, obs_rayon, _ in observed_sync:
+            assert obs_num is None
+            assert obs_rayon == default_rayon
+
+    assert active_num_threads() is None
+    assert active_rayon_threads() == default_rayon
+
+
+def test_dask_auto_threads_opt_out_and_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    monkeypatch.delenv("FULLPOS_DASK_AUTO_THREADS", raising=False)
+
+    default_rayon = active_rayon_threads()
+    lock = threading.Lock()
+    observed: list[tuple[int | None, int]] = []
+
+    def _probe_block(block: np.ndarray) -> np.ndarray:
+        with lock:
+            observed.append((active_num_threads(), active_rayon_threads()))
+        return block + 1.0
+
+    meta = np.empty((0, 0), dtype=np.float64)
+    x = da.from_array(np.zeros((4, 4), dtype=np.float64), chunks=(2, 4))
+
+    # 1. FULLPOS_DASK_AUTO_THREADS=0 disables auto-scoping.
+    monkeypatch.setenv("FULLPOS_DASK_AUTO_THREADS", "0")
+    y_opt_out = map_blocks_with_context(_probe_block, x, dtype=np.float64, meta=meta)
+    with dask.config.set(scheduler="threads"):
+        y_opt_out.compute()
+    assert len(observed) == 2
+    for obs_num, obs_rayon in observed:
+        assert obs_num is None
+        assert obs_rayon == default_rayon
+
+    # 2. Explicit FULLPOS_NUM_THREADS overrides auto-scoping even when auto-scoping is enabled.
+    monkeypatch.delenv("FULLPOS_DASK_AUTO_THREADS", raising=False)
+    observed.clear()
+    y_default_graph = map_blocks_with_context(
+        _probe_block, x, dtype=np.float64, meta=meta
+    )
+    monkeypatch.setenv("FULLPOS_NUM_THREADS", "2")
+    with dask.config.set(scheduler="threads"):
+        y_default_graph.compute()
+    assert len(observed) == 2
+    for obs_num, obs_rayon in observed:
+        assert obs_num == 2
+        assert obs_rayon == 2
+
+    # 3. Active resource_budget(num_threads=2) and scoped_threads(2) override auto-scoping.
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    for cm in (resource_budget(num_threads=2), scoped_threads(2)):
+        observed.clear()
+        with cm:
+            y_scoped = map_blocks_with_context(
+                _probe_block, x, dtype=np.float64, meta=meta
+            )
+        with dask.config.set(scheduler="threads"):
+            y_scoped.compute()
+        assert len(observed) == 2
+        for obs_num, obs_rayon in observed:
+            assert obs_num == 2
+            assert obs_rayon == 2
+
+    assert active_num_threads() is None
+    assert active_rayon_threads() == default_rayon
+
+
+def test_dask_distributed_worker_nthreads_detection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    distributed = pytest.importorskip("distributed")
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    monkeypatch.delenv("FULLPOS_DASK_AUTO_THREADS", raising=False)
+
+    default_rayon = active_rayon_threads()
+
+    def _probe_rayon(block: np.ndarray) -> np.ndarray:
+        return np.full_like(block, float(active_rayon_threads()))
+
+    x = da.from_array(np.zeros((4, 2), dtype=np.float64), chunks=(2, 2))
+    y = map_blocks_with_context(_probe_rayon, x, dtype=np.float64)
+
+    with distributed.Client(
+        n_workers=1, threads_per_worker=1, processes=False
+    ) as _client_1t:
+        out_1t = y.compute()
+    np.testing.assert_allclose(out_1t, float(default_rayon))
+
+    with distributed.Client(
+        n_workers=1, threads_per_worker=2, processes=False
+    ) as _client_2t:
+        out_2t = y.compute()
+    np.testing.assert_allclose(out_2t, 1.0)
+
+
+def test_dask_synchronous_vs_threads_parity_regrid_vertical_physics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
+    monkeypatch.delenv("SKYBORN_NUM_THREADS", raising=False)
+    monkeypatch.delenv("FULLPOS_DASK_AUTO_THREADS", raising=False)
+
+    rng = np.random.default_rng(42)
+
+    # 1. Regridding parity (bilinear + spectral)
+    src_ll = parse_grid("LL30")
+    tgt_ll = parse_grid("LL45")
+    rg = fp.Regridder(src_ll, tgt_ll, method="linear")
+    arr_ll = da.from_array(
+        rng.normal(280.0, 10.0, size=(4, src_ll.nlat, src_ll.nlon)),
+        chunks=(1, src_ll.nlat, src_ll.nlon),
+    )
+    lazy_regrid = rg.regrid_values(arr_ll)
+    regrid_sync = lazy_regrid.compute(scheduler="synchronous")
+    regrid_thr = lazy_regrid.compute(scheduler="threads")
+    np.testing.assert_allclose(
+        regrid_thr, regrid_sync, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+    # 2. Vertical interpolation parity (hybrid -> pressure)
+    nlev = 6
+    ak = np.array(
+        [0.0, 2000.0, 8000.0, 15000.0, 12000.0, 4000.0, 0.0], dtype=np.float64
+    )
+    bk = np.array([0.0, 0.0, 0.05, 0.25, 0.55, 0.85, 1.0], dtype=np.float64)
+    t_vals = np.broadcast_to(
+        np.linspace(215.0, 292.0, nlev)[None, :, None], (4, nlev, 12)
+    ) + rng.normal(0.0, 0.5, size=(4, nlev, 12))
+    sp_vals = 101325.0 + rng.normal(0.0, 500.0, size=(4, 12))
+    t_da = xr.DataArray(
+        da.from_array(t_vals, chunks=(1, nlev, 12)),
+        dims=("time", "hybrid", "x"),
+    )
+    sp_da = xr.DataArray(
+        da.from_array(sp_vals, chunks=(1, 12)),
+        dims=("time", "x"),
+    )
+    lazy_vert = fp.vertical_interpolate(
+        t_da,
+        target="pressure",
+        levels=np.array([50000.0, 70000.0, 85000.0], dtype=np.float64),
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp_da,
+    )
+    vert_sync = lazy_vert.compute(scheduler="synchronous").values
+    vert_thr = lazy_vert.compute(scheduler="threads").values
+    np.testing.assert_allclose(
+        vert_thr, vert_sync, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+    # 3. Physics diagnostics parity (diagnose_satur)
+    p_da = da.from_array(rng.uniform(30000.0, 100000.0, size=(8, 16)), chunks=(2, 16))
+    temp_da = da.from_array(rng.uniform(230.0, 305.0, size=(8, 16)), chunks=(2, 16))
+    lazy_phys = diagnose_satur(p_da, temp_da)
+    phys_sync = lazy_phys.compute(scheduler="synchronous")
+    phys_thr = lazy_phys.compute(scheduler="threads")
+    np.testing.assert_allclose(
+        phys_thr, phys_sync, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
