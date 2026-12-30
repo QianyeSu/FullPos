@@ -596,20 +596,24 @@ fn reject_strict_bool(obj: &Bound<'_, PyAny>, expected: &str) -> PyResult<()> {
     Ok(())
 }
 
+macro_rules! define_strict_extract_fn {
+    ($inner:ty, $helper:ident, $expected:literal) => {
+        #[inline(never)]
+        pub(crate) fn $helper(obj: &Bound<'_, PyAny>) -> PyResult<$inner> {
+            reject_strict_bool(obj, $expected)?;
+            obj.extract::<$inner>()
+        }
+    };
+}
+
 macro_rules! define_strict_numeric {
     ($(#[$meta:meta])* $name:ident, $inner:ty, $helper:ident, $expected:literal) => {
         $(#[$meta])*
         #[repr(transparent)]
         #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
-        #[allow(dead_code)]
         pub(crate) struct $name(pub(crate) $inner);
 
-        #[inline(never)]
-        #[allow(dead_code)]
-        pub(crate) fn $helper(obj: &Bound<'_, PyAny>) -> PyResult<$inner> {
-            reject_strict_bool(obj, $expected)?;
-            obj.extract::<$inner>()
-        }
+        define_strict_extract_fn!($inner, $helper, $expected);
 
         impl<'a, 'py> FromPyObject<'a, 'py> for $name {
             type Error = PyErr;
@@ -622,10 +626,8 @@ macro_rules! define_strict_numeric {
 }
 
 define_strict_numeric!(StrictF64, f64, extract_strict_f64, "a float");
-define_strict_numeric!(StrictF32, f32, extract_strict_f32, "a float");
 define_strict_numeric!(StrictI64, i64, extract_strict_i64, "an integer");
 define_strict_numeric!(StrictI32, i32, extract_strict_i32, "an integer");
-define_strict_numeric!(StrictI8, i8, extract_strict_i8, "an integer");
 define_strict_numeric!(StrictIsize, isize, extract_strict_isize, "an integer");
 define_strict_numeric!(
     StrictUsize,
@@ -640,8 +642,8 @@ define_strict_numeric!(
     extract_strict_u128,
     "a non-negative integer"
 );
-define_strict_numeric!(StrictU32, u32, extract_strict_u32, "a non-negative integer");
-define_strict_numeric!(StrictU8, u8, extract_strict_u8, "a non-negative integer");
+define_strict_extract_fn!(i8, extract_strict_i8, "an integer");
+define_strict_extract_fn!(u8, extract_strict_u8, "a non-negative integer");
 
 /// Extract an optional strict boolean accepting `None`, Python `bool`, and 0-D
 /// NumPy boolean scalars (`ndim == 0` and `dtype.kind == "b"`).
