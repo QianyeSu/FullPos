@@ -42,7 +42,9 @@ def _clean_planner_env(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
 
-def _make_spectral_op(table_mib: int = 808, scratch_per_lvl: int = 0) -> OperatorCostProfile:
+def _make_spectral_op(
+    table_mib: int = 808, scratch_per_lvl: int = 0
+) -> OperatorCostProfile:
     return OperatorCostProfile(
         name="spectral_synthesis",
         fixed_table_bytes=table_mib * MIB,
@@ -54,7 +56,9 @@ def _make_spectral_op(table_mib: int = 808, scratch_per_lvl: int = 0) -> Operato
     )
 
 
-def _make_hw(avail_gib: float, *, num_workers: int = 1, headroom_ratio: float = 0.70) -> HardwareSnapshot:
+def _make_hw(
+    avail_gib: float, *, num_workers: int = 1, headroom_ratio: float = 0.70
+) -> HardwareSnapshot:
     avail = int(avail_gib * GIB)
     per_worker = max(1, int(avail * headroom_ratio) // num_workers)
     return HardwareSnapshot(
@@ -111,7 +115,9 @@ def test_resource_budget_all_exports_and_frozen_dataclasses() -> None:
         )
 
 
-def test_probe_hardware_snapshot_native_budget_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_probe_hardware_snapshot_native_budget_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     fake_rs = types.SimpleNamespace(
         probe_system_memory=lambda: {
             "total_bytes": 64 * GIB,
@@ -140,7 +146,9 @@ def test_probe_hardware_snapshot_native_budget_and_fallback(monkeypatch: pytest.
 
     # Looser max_mem never exceeds host headroom per worker.
     loose = ResourceBudget(max_mem="512GiB", num_workers=4)
-    snap_loose = probe_hardware_snapshot(loose, policy=PlannerPolicy(node_headroom_ratio=0.5))
+    snap_loose = probe_hardware_snapshot(
+        loose, policy=PlannerPolicy(node_headroom_ratio=0.5)
+    )
     assert snap_loose.per_worker_available_bytes == (40 * GIB * 0.5) // 4
 
     # Fallback when _fullpos_rs import/probe fails -> uses _probe_available_bytes + os.cpu_count().
@@ -190,7 +198,9 @@ def test_large_ram_f480_f64_reaches_sweet_spot_k32() -> None:
 
     data = DataFootprint(n_units=137, cols_per_unit=F480_COLS, itemsize=8)
     assert plan_dynamic_batch_size(data, operator=op, hardware=hw_large) == 32
-    assert plan_dynamic_batch_size(data, operator=op_with_scratch, hardware=hw_large) == 32
+    assert (
+        plan_dynamic_batch_size(data, operator=op_with_scratch, hardware=hw_large) == 32
+    )
     assert plan_dynamic_batch_size(data, operator=op, hardware=hw_16g_worker) == 32
 
     k_via_resolve = resolve_slab_chunk_size(
@@ -334,8 +344,16 @@ def test_precedence_contiguity_and_small_field_table_guard(
             )
             == 8
         )
-        assert plan_dynamic_batch_size(data, operator=op, chunk_size=None, hardware=hw_large) == 137
-        assert plan_dynamic_batch_size(data, operator=op, chunk_size=20, hardware=hw_large) == 20
+        assert (
+            plan_dynamic_batch_size(
+                data, operator=op, chunk_size=None, hardware=hw_large
+            )
+            == 137
+        )
+        assert (
+            plan_dynamic_batch_size(data, operator=op, chunk_size=20, hardware=hw_large)
+            == 20
+        )
 
     # Custom policy changing non-target knob (node_headroom_ratio) still uses 3-pillar solver.
     monkeypatch.delenv("FULLPOS_SLAB_LEVELS")
@@ -352,12 +370,16 @@ def test_precedence_contiguity_and_small_field_table_guard(
 
     # Non-contiguous copy overhead and shared_grid_fields reduce per-batch depth safely.
     k_noncontig = plan_dynamic_batch_size(
-        DataFootprint(n_units=137, cols_per_unit=F480_COLS, itemsize=8, is_contiguous=False),
+        DataFootprint(
+            n_units=137, cols_per_unit=F480_COLS, itemsize=8, is_contiguous=False
+        ),
         operator=op,
         hardware=hw_large,
     )
     k_shared3 = plan_dynamic_batch_size(
-        DataFootprint(n_units=137, cols_per_unit=F480_COLS, itemsize=8, shared_grid_fields=3),
+        DataFootprint(
+            n_units=137, cols_per_unit=F480_COLS, itemsize=8, shared_grid_fields=3
+        ),
         operator=op,
         hardware=hw_large,
     )
@@ -402,18 +424,27 @@ def test_precedence_contiguity_and_small_field_table_guard(
 
     # Small field (<= slab_min_chunk_bytes=256MiB) stays monolithic on large RAM,
     # but slabs when tight max_mem cannot hold field + fixed_table_bytes + output_state_bytes.
-    small_data = DataFootprint(n_units=16, cols_per_unit=600_000, itemsize=8)  # ~73 MiB total
+    small_data = DataFootprint(
+        n_units=16, cols_per_unit=600_000, itemsize=8
+    )  # ~73 MiB total
     assert plan_dynamic_batch_size(small_data, operator=op, hardware=hw_large) == 16
     with resource_budget(max_mem="512MiB"):
         # 512 MiB * 0.25 = 128 MiB < 73 MiB + 808 MiB -> must slab (< 16).
-        k_tight_small = plan_dynamic_batch_size(small_data, operator=op, hardware=hw_large)
+        k_tight_small = plan_dynamic_batch_size(
+            small_data, operator=op, hardware=hw_large
+        )
         assert k_tight_small < 16
 
 
 def test_tight_budget_respected_when_operator_is_none() -> None:
     tight = ResourceBudget(max_mem="32KiB")
-    assert resolve_slab_chunk_size(64, 1000, 8, storage_chunk_levels=4, budget=tight) < 64
-    assert plan_dynamic_batch_size(DataFootprint(64, 1000, 8), operator=None, budget=tight) < 64
+    assert (
+        resolve_slab_chunk_size(64, 1000, 8, storage_chunk_levels=4, budget=tight) < 64
+    )
+    assert (
+        plan_dynamic_batch_size(DataFootprint(64, 1000, 8), operator=None, budget=tight)
+        < 64
+    )
 
     # Non-contiguous copy overhead doubles working bytes past eff_avail * eff_budget_fraction.
     noncontig = DataFootprint(16, 100, 8, is_contiguous=False)
@@ -422,8 +453,16 @@ def test_tight_budget_respected_when_operator_is_none() -> None:
 
     # Generous explicit budget keeps small footprints monolithic.
     generous = ResourceBudget(max_mem="256MiB")
-    assert resolve_slab_chunk_size(64, 1000, 8, storage_chunk_levels=4, budget=generous) == 64
-    assert plan_dynamic_batch_size(DataFootprint(64, 1000, 8), operator=None, budget=generous) == 64
+    assert (
+        resolve_slab_chunk_size(64, 1000, 8, storage_chunk_levels=4, budget=generous)
+        == 64
+    )
+    assert (
+        plan_dynamic_batch_size(
+            DataFootprint(64, 1000, 8), operator=None, budget=generous
+        )
+        == 64
+    )
 
     # Hardware snapshot without operator or storage_chunk_levels is honored by resolve_slab_chunk_size.
     tiny_hw = HardwareSnapshot(

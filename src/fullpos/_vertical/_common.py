@@ -74,7 +74,9 @@ _STANDARD_VERT_DIM_NAMES = frozenset(
 pressure_unit_scale_to_pa = _pressure_unit_scale_to_pa
 
 
-def resolve_pressure_scale_to_pa(p_da: Any, *, dim_name: str | None = None) -> float | None:
+def resolve_pressure_scale_to_pa(
+    p_da: Any, *, dim_name: str | None = None
+) -> float | None:
     """Resolve multiplicative factor to convert a pressure coordinate or DataArray to Pa."""
     attrs = getattr(p_da, "attrs", {}) or {}
     units = attrs.get("units")
@@ -96,10 +98,16 @@ def resolve_pressure_scale_to_pa(p_da: Any, *, dim_name: str | None = None) -> f
     return None
 
 
-def pressure_coord_in_pa(coord: xr.DataArray, dim_name: str | None = None) -> np.ndarray:
+def pressure_coord_in_pa(
+    coord: xr.DataArray, dim_name: str | None = None
+) -> np.ndarray:
     """Extract 1-D pressure values in Pa (auto-converting hPa/mb/hectopascal coordinates)."""
     if is_pint_dataarray(coord):
-        coord, _ = convert_to_si(coord, "pressure", name=str(getattr(coord, "name", None) or dim_name or "pressure"))
+        coord, _ = convert_to_si(
+            coord,
+            "pressure",
+            name=str(getattr(coord, "name", None) or dim_name or "pressure"),
+        )
     vals = np.asarray(coord.values, dtype=np.float64).reshape(-1)
     scale = resolve_pressure_scale_to_pa(coord, dim_name=dim_name)
     if scale is not None and scale != 1.0:
@@ -125,7 +133,9 @@ def pressure_to_pa_da(
     scale = resolve_pressure_scale_to_pa(p_da, dim_name=dim_name)
     if scale is None or scale == 1.0:
         return p_da
-    scale_dtype = np.float32 if getattr(p_da, "dtype", None) == np.float32 else np.float64
+    scale_dtype = (
+        np.float32 if getattr(p_da, "dtype", None) == np.float32 else np.float64
+    )
     out = p_da * np.asarray(scale, dtype=scale_dtype)
     if hasattr(p_da, "name"):
         out.name = p_da.name
@@ -154,7 +164,11 @@ def pressure_to_pa_obj(p_da: Any, *, dim_name: str | None = None) -> Any:
     eff_dim = _infer_1d_dim_name(p_da, dim_name)
     if getattr(p_da, "ndim", 0) <= 1:
         if is_pint_dataarray(p_da):
-            p_da, _ = convert_to_si(p_da, "pressure", name=str(getattr(p_da, "name", None) or eff_dim or "pressure"))
+            p_da, _ = convert_to_si(
+                p_da,
+                "pressure",
+                name=str(getattr(p_da, "name", None) or eff_dim or "pressure"),
+            )
         vals = np.asarray(p_da.values)
         scale = resolve_pressure_scale_to_pa(p_da, dim_name=eff_dim)
         if scale is not None and scale != 1.0:
@@ -186,7 +200,11 @@ def pressure_array_in_pa(
     dt = np.dtype(dtype) if dtype is not None else arr.dtype
     if ravel:
         return np.ascontiguousarray(arr, dtype=dt).reshape(-1)
-    return arr if (arr.dtype == dt and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=dt)
+    return (
+        arr
+        if (arr.dtype == dt and arr.flags.c_contiguous)
+        else np.ascontiguousarray(arr, dtype=dt)
+    )
 
 
 def normalize_surface_pressure_to_pa(
@@ -302,7 +320,9 @@ def extract_non_vertical_horiz_dims(
     exclude_dims: tuple[str, ...] = (),
 ) -> tuple[tuple[str, ...], list[str]]:
     """Extract canonical horizontal dims from ``da`` excluding ``vdim`` and ``exclude_dims``."""
-    to_drop = tuple(d for d in ((vdim,) if vdim is not None else ()) + exclude_dims if d in da.dims)
+    to_drop = tuple(
+        d for d in ((vdim,) if vdim is not None else ()) + exclude_dims if d in da.dims
+    )
     non_v = _drop_dims_lazy(da, to_drop)
     try:
         hdims, lead_dims = _extract_horiz_dims_dispatch(
@@ -345,14 +365,17 @@ def align_surface_da_canonical(
     ):
         cs_shape = expected_shape[-3:]
         for cands in _CUBED_SPHERE_DIM_TRIPLES:
-            if (
-                all(d in val.dims for d in cands)
-                and shapes_equal(tuple(val.sizes[d] for d in cands), cs_shape)
+            if all(d in val.dims for d in cands) and shapes_equal(
+                tuple(val.sizes[d] for d in cands), cs_shape
             ):
                 lead = [str(d) for d in val.dims if str(d) not in cands]
                 if shapes_equal(tuple(val.sizes[d] for d in lead), expected_shape[:-3]):
                     target = (*lead, *cands)
-                    return val if tuple(str(d) for d in val.dims) == target else val.transpose(*target)
+                    return (
+                        val
+                        if tuple(str(d) for d in val.dims) == target
+                        else val.transpose(*target)
+                    )
 
     horiz_tail = expected_shape[-2:]
     try:
@@ -364,7 +387,11 @@ def align_surface_da_canonical(
     if not shapes_equal(tuple(val.sizes[d] for d in raw_lead), expected_shape[:-2]):
         return val
     target_dims = (*raw_lead, *raw_hdims)
-    return val if tuple(str(d) for d in val.dims) == target_dims else val.transpose(*target_dims)
+    return (
+        val
+        if tuple(str(d) for d in val.dims) == target_dims
+        else val.transpose(*target_dims)
+    )
 
 
 def align_nd_da_canonical(
@@ -391,15 +418,16 @@ def align_nd_da_canonical(
     else:
         for d in val.dims:
             ds = str(d)
-            if ds in _STANDARD_VERT_DIM_NAMES and dim_sizes_equal(val.sizes[d], expected_v_size):
+            if ds in _STANDARD_VERT_DIM_NAMES and dim_sizes_equal(
+                val.sizes[d], expected_v_size
+            ):
                 vdim = ds
                 break
         if vdim is None:
             for d in val.dims:
                 ds = str(d)
-                if (
-                    ds not in _STANDARD_HORIZ_DIM_NAMES
-                    and dim_sizes_equal(val.sizes[d], expected_v_size)
+                if ds not in _STANDARD_HORIZ_DIM_NAMES and dim_sizes_equal(
+                    val.sizes[d], expected_v_size
                 ):
                     vdim = ds
                     break
@@ -410,7 +438,11 @@ def align_nd_da_canonical(
     aligned_non_v = align_surface_da_canonical(non_v, other_shape, grid=grid)
     non_v_dims = tuple(str(d) for d in aligned_non_v.dims)
     target_dims = (*non_v_dims[:norm_axis], vdim, *non_v_dims[norm_axis:])
-    return val if tuple(str(d) for d in val.dims) == target_dims else val.transpose(*target_dims)
+    return (
+        val
+        if tuple(str(d) for d in val.dims) == target_dims
+        else val.transpose(*target_dims)
+    )
 
 
 __all__ = [

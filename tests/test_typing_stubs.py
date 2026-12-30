@@ -59,7 +59,9 @@ def test_native_extension_stub_parity() -> None:
     runtime_top = {name for name in dir(rs) if not name.startswith("_")}
     missing_from_stub = sorted(runtime_top - stub_top)
     phantom_in_stub = sorted(stub_top - runtime_top)
-    assert not missing_from_stub, f"Exports missing from _fullpos_rs.pyi: {missing_from_stub}"
+    assert not missing_from_stub, (
+        f"Exports missing from _fullpos_rs.pyi: {missing_from_stub}"
+    )
     assert not phantom_in_stub, f"Stale symbols in _fullpos_rs.pyi: {phantom_in_stub}"
 
     for cls_name, stub_members in stub_classes.items():
@@ -67,8 +69,12 @@ def test_native_extension_stub_parity() -> None:
         runtime_members = {name for name in dir(cls_obj) if not name.startswith("_")}
         missing_members = sorted(runtime_members - stub_members)
         phantom_members = sorted(stub_members - runtime_members)
-        assert not missing_members, f"Class {cls_name} members missing from stub: {missing_members}"
-        assert not phantom_members, f"Class {cls_name} stale stub members: {phantom_members}"
+        assert not missing_members, (
+            f"Class {cls_name} members missing from stub: {missing_members}"
+        )
+        assert not phantom_members, (
+            f"Class {cls_name} stale stub members: {phantom_members}"
+        )
 
 
 def test_pep562_lazy_import_keeps_optional_deps_unloaded() -> None:
@@ -158,7 +164,9 @@ def test_overloaded_public_apis_preserve_runtime_signatures() -> None:
         assert sig is not None
         if sys.version_info >= (3, 11):
             overloads = typing.get_overloads(fn)
-            assert len(overloads) >= 2, f"Expected @overload definitions on {fn.__qualname__}"
+            assert len(overloads) >= 2, (
+                f"Expected @overload definitions on {fn.__qualname__}"
+            )
 
 
 def test_dataclass_slots_preserve_pickling() -> None:
@@ -193,7 +201,11 @@ def test_pep562_hubs_declare_explicit_type_checking_reexports() -> None:
         for node in tree.body:
             target_id: str | None = None
             value_node: ast.expr | None = None
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
                 target_id = node.targets[0].id
                 value_node = node.value
             elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
@@ -213,7 +225,9 @@ def test_pep562_hubs_declare_explicit_type_checking_reexports() -> None:
                         for alias in stmt.names:
                             tc_exports.add(alias.asname or alias.name)
         missing = sorted(object_exports - tc_exports)
-        assert not missing, f"{hub} missing TYPE_CHECKING re-exports for _OBJECT_EXPORTS: {missing}"
+        assert not missing, (
+            f"{hub} missing TYPE_CHECKING re-exports for _OBJECT_EXPORTS: {missing}"
+        )
 
 
 def test_mypy_passes_when_installed(tmp_path: Path) -> None:
@@ -242,7 +256,9 @@ def test_mypy_passes_when_installed(tmp_path: Path) -> None:
             text=True,
             check=False,
         )
-        assert proc.returncode == 0, f"mypy --python-version {py_ver} failed:\n{proc.stdout}{proc.stderr}"
+        assert proc.returncode == 0, (
+            f"mypy --python-version {py_ver} failed:\n{proc.stdout}{proc.stderr}"
+        )
 
     consumer = tmp_path / "consumer_typing_check.py"
     consumer.write_text(

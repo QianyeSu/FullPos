@@ -18,9 +18,15 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "cartesian_3d_to_uv": (".vector", "cartesian_3d_to_uv"),
     "clip_physical_field_kernel": (".kernels", "clip_physical_field_kernel"),
     "conservative_interpolate": (".conservative", "conservative_interpolate"),
-    "correct_surface_orography_kernel": (".kernels", "correct_surface_orography_kernel"),
+    "correct_surface_orography_kernel": (
+        ".kernels",
+        "correct_surface_orography_kernel",
+    ),
     "diagnose_sim_ref_max_kernel": (".kernels", "diagnose_sim_ref_max_kernel"),
-    "diagnose_simulated_reflectivity_kernel": (".kernels", "diagnose_simulated_reflectivity_kernel"),
+    "diagnose_simulated_reflectivity_kernel": (
+        ".kernels",
+        "diagnose_simulated_reflectivity_kernel",
+    ),
     "diagnose_surface_achmt_kernel": (".kernels", "diagnose_surface_achmt_kernel"),
     "fe_interpolate": (".unstructured", "fe_interpolate"),
     "fe_longest_diagonal": (".unstructured", "fe_longest_diagonal"),
@@ -36,8 +42,14 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "healpix_reorder": (".conservative", "healpix_reorder"),
     "horizontal_halo_kernel": (".kernels", "horizontal_halo_kernel"),
     "horizontal_interpolate": (".horizontal", "horizontal_interpolate"),
-    "horizontal_masked_regular_kernel": (".kernels", "horizontal_masked_regular_kernel"),
-    "horizontal_masked_regular_kernel_batch": (".kernels", "horizontal_masked_regular_kernel_batch"),
+    "horizontal_masked_regular_kernel": (
+        ".kernels",
+        "horizontal_masked_regular_kernel",
+    ),
+    "horizontal_masked_regular_kernel_batch": (
+        ".kernels",
+        "horizontal_masked_regular_kernel_batch",
+    ),
     "horizontal_regular_kernel": (".kernels", "horizontal_regular_kernel"),
     "knn_interpolate": (".unstructured", "knn_interpolate"),
     "land_sea_mask_to_grid": ("fullpos.masks", "land_sea_mask_to_grid"),
@@ -226,7 +238,11 @@ def __getattr__(name: str) -> Any:
     target = _OBJECT_EXPORTS.get(name)
     if target is not None:
         mod_name, attr_name = target
-        mod = import_module(mod_name, __name__) if mod_name.startswith(".") else import_module(mod_name)
+        mod = (
+            import_module(mod_name, __name__)
+            if mod_name.startswith(".")
+            else import_module(mod_name)
+        )
         value = getattr(mod, attr_name)
         globals()[name] = value
         return value

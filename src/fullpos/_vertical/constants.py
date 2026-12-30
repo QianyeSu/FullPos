@@ -33,7 +33,9 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def coerce_constants(constants: ThermodynamicConstantsLike) -> ThermodynamicConstants | None:
+def coerce_constants(
+    constants: ThermodynamicConstantsLike,
+) -> ThermodynamicConstants | None:
     """Normalize ``constants`` to a validated native bundle or ``None`` for defaults.
 
     Returns ``None`` when ``constants`` is ``None`` or matches OpenIFS CY49R1
@@ -61,7 +63,9 @@ def constants_history_tag(constants: ThermodynamicConstants | None) -> str | Non
     overrides = constants.overrides()
     if not overrides:
         return None
-    items = ", ".join(f"{name}={float(value):.12g}" for name, value in overrides.items())
+    items = ", ".join(
+        f"{name}={float(value):.12g}" for name, value in overrides.items()
+    )
     return f"constants({items})"
 
 

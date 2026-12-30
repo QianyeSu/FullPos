@@ -45,7 +45,8 @@ def _resolve_regular_gaussian_orient(
     if lat_coord.ndim != 1 or lon_coord.ndim != 1:
         return False, False, False, 0
     if not (
-        np.issubdtype(lat_coord.dtype, np.number) and np.issubdtype(lon_coord.dtype, np.number)
+        np.issubdtype(lat_coord.dtype, np.number)
+        and np.issubdtype(lon_coord.dtype, np.number)
     ):
         return False, False, False, 0
 
@@ -53,7 +54,9 @@ def _resolve_regular_gaussian_orient(
 
     src_lats = np.asarray(lat_coord.values, dtype=np.float64)
     src_lons = np.asarray(lon_coord.values, dtype=np.float64)
-    flip_lat, flip_lon, drop_seam, _, lon0, nlon = _normalize_regular_axes_meta(src_lats, src_lons)
+    flip_lat, flip_lon, drop_seam, _, lon0, nlon = _normalize_regular_axes_meta(
+        src_lats, src_lons
+    )
     lon_shift = 0
     if nlon > 0 and abs(lon0) > 1.0e-12:
         dlon = 360.0 / float(nlon)
@@ -119,7 +122,9 @@ def _derive_chunk_size_from_mapping(
     return max(
         1,
         math.prod(
-            min(int(obj.sizes[d]), max(1, int(chunks[d]))) if d in chunks else int(obj.sizes[d])
+            min(int(obj.sizes[d]), max(1, int(chunks[d])))
+            if d in chunks
+            else int(obj.sizes[d])
             for d in leading_dims
         ),
     )
@@ -151,7 +156,9 @@ def regrid_data_array(
         else (target_grid.nlat, target_grid.work_nlon)
     )
 
-    budget_ctx: Any = resource_budget(max_mem=max_mem) if max_mem is not None else nullcontext()
+    budget_ctx: Any = (
+        resource_budget(max_mem=max_mem) if max_mem is not None else nullcontext()
+    )
     with budget_ctx, scoped_threads(num_threads):
         if is_dask_xarray(transposed):
             if chunks:
@@ -161,12 +168,18 @@ def regrid_data_array(
             horiz_start = len(leading_dims)
             d_in = transposed.data
             rechunk_spec = {
-                ax: -1 for ax in range(horiz_start, d_in.ndim) if len(d_in.chunks[ax]) > 1
+                ax: -1
+                for ax in range(horiz_start, d_in.ndim)
+                if len(d_in.chunks[ax]) > 1
             }
             if rechunk_spec:
                 d_in = d_in.rechunk(rechunk_spec)
-            work_dtype = np.float32 if np.dtype(d_in.dtype) == np.float32 else np.float64
-            out_chunks = d_in.chunks[:horiz_start] + tuple((int(s),) for s in tgt_horiz_shape)
+            work_dtype = (
+                np.float32 if np.dtype(d_in.dtype) == np.float32 else np.float64
+            )
+            out_chunks = d_in.chunks[:horiz_start] + tuple(
+                (int(s),) for s in tgt_horiz_shape
+            )
             eff_threads = active_num_threads(num_threads)
             stacked: Any = map_blocks_with_context(
                 _lazy_spectral_regrid_block,
@@ -193,7 +206,9 @@ def regrid_data_array(
         else:
             eff_chunk_size = chunk_size
             if eff_chunk_size == "auto" and chunks is not None:
-                derived = _derive_chunk_size_from_mapping(transposed, leading_dims, chunks)
+                derived = _derive_chunk_size_from_mapping(
+                    transposed, leading_dims, chunks
+                )
                 if derived is not None:
                     eff_chunk_size = derived
             stacked = _lazy_spectral_regrid_block(

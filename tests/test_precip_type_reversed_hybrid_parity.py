@@ -45,7 +45,9 @@ def _fields(dtype, reverse_levels: bool = False):
     )
 
 
-def _call(kind, dtype, ak, bk, auto_stream, *, reverse_levels: bool = False, chunks=None):
+def _call(
+    kind, dtype, ak, bk, auto_stream, *, reverse_levels: bool = False, chunks=None
+):
     t, _q, ps, precip, t_sfc = _fields(dtype, reverse_levels=reverse_levels)
     kw = dict(ak=ak, bk=bk, auto_stream=auto_stream)
     if chunks is not None:
@@ -72,7 +74,9 @@ def _call(kind, dtype, ak, bk, auto_stream, *, reverse_levels: bool = False, chu
 def test_reversed_hybrid_matches_ascending_across_all_modes(kind, dtype, auto_stream):
     ak, bk = _coefficients(dtype)
     ref = np.asarray(_call(kind, dtype, ak, bk, False))
-    chunk_arg = (2 if kind == "numpy" else {"level": 2}) if auto_stream is True else None
+    chunk_arg = (
+        (2 if kind == "numpy" else {"level": 2}) if auto_stream is True else None
+    )
     got = np.asarray(
         _call(
             kind,
@@ -91,11 +95,15 @@ def test_reversed_hybrid_matches_ascending_across_all_modes(kind, dtype, auto_st
 @pytest.mark.parametrize("kind", ["numpy", "xarray"])
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("auto_stream", MODES)
-def test_reversed_bk_only_matches_ascending_and_rejects_non_monotonic(kind, dtype, auto_stream):
+def test_reversed_bk_only_matches_ascending_and_rejects_non_monotonic(
+    kind, dtype, auto_stream
+):
     ak, bk = _coefficients(dtype)
     ak = np.zeros_like(ak)
     ref = np.asarray(_call(kind, dtype, ak, bk, False))
-    chunk_arg = (2 if kind == "numpy" else {"level": 2}) if auto_stream is True else None
+    chunk_arg = (
+        (2 if kind == "numpy" else {"level": 2}) if auto_stream is True else None
+    )
     got = np.asarray(
         _call(
             kind,

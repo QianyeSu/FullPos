@@ -14,8 +14,12 @@ import fullpos.physics as fp_physics
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-CY50_PHYS_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "openifs_cy50r1_physics_v1.json"
-CY50_UPG_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "openifs_cy50r1_upgrades_v1.json"
+CY50_PHYS_PATH = (
+    REPO_ROOT / "tests" / "fixtures" / "golden" / "openifs_cy50r1_physics_v1.json"
+)
+CY50_UPG_PATH = (
+    REPO_ROOT / "tests" / "fixtures" / "golden" / "openifs_cy50r1_upgrades_v1.json"
+)
 
 
 def _load_fixture(path: pathlib.Path) -> dict[str, Any]:
@@ -55,7 +59,15 @@ def test_radiation_microphysics_nan_propagation_and_zero_aerosol_parity() -> Non
     pgemu_nan = pgemu.copy()
     pgemu_nan[1] = np.nan
     re_sr = fp_physics.diagnose_ice_effective_radius(
-        p, t, cc_cloud, qi_cloud, qs, pgemu_nan, scheme="sun_rikus", lat_varying_min_ice=True, axis=0
+        p,
+        t,
+        cc_cloud,
+        qi_cloud,
+        qs,
+        pgemu_nan,
+        scheme="sun_rikus",
+        lat_varying_min_ice=True,
+        axis=0,
     )
     assert np.all(np.isfinite(re_sr[:, 0]))
     assert np.all(np.isnan(re_sr[:, 1]))
@@ -79,7 +91,13 @@ def test_radiation_microphysics_nan_propagation_and_zero_aerosol_parity() -> Non
         pl,
         pi,
         pa,
-        species=(aero_ss_zero, np.zeros_like(paero[0]), paero[8], np.zeros_like(paero[0]), paero[3]),
+        species=(
+            aero_ss_zero,
+            np.zeros_like(paero[0]),
+            paero[8],
+            np.zeros_like(paero[0]),
+            paero[3],
+        ),
         axis=0,
     )
     res_zepstau = fp_physics.diagnose_cdnc_activation(
@@ -91,7 +109,9 @@ def test_radiation_microphysics_nan_propagation_and_zero_aerosol_parity() -> Non
         species=(aero_ss_zepstau, aero_ss_zepstau, paero[8], aero_ss_zepstau, paero[3]),
         axis=0,
     )
-    np.testing.assert_allclose(res_zero["pccn"], res_zepstau["pccn"], rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(
+        res_zero["pccn"], res_zepstau["pccn"], rtol=1e-11, atol=1e-12
+    )
     assert np.all(np.isfinite(res_zero["pccn"]))
 
     res_nan = fp_physics.diagnose_cdnc_activation(
@@ -100,7 +120,13 @@ def test_radiation_microphysics_nan_propagation_and_zero_aerosol_parity() -> Non
         pl,
         pi,
         pa,
-        species=(aero_ss_nan, np.zeros_like(paero[0]), paero[8], np.zeros_like(paero[0]), paero[3]),
+        species=(
+            aero_ss_nan,
+            np.zeros_like(paero[0]),
+            paero[8],
+            np.zeros_like(paero[0]),
+            paero[3],
+        ),
         axis=0,
     )
     assert np.isnan(res_nan["pccn"][0, 0])
@@ -232,8 +258,22 @@ def test_convection_downdraft_nan_propagation() -> None:
     ldcum = np.asarray(c["ldcum"], dtype=bool)
 
     lfs = fp_physics.diagnose_convective_lfs(
-        ptenh, pqenh, pten, pqsen, pgeo, pgeoh, paph, ptu, pqu, pmfub, prfl_in,
-        kcbot, kctop, ktype, ldcum, axis=0,
+        ptenh,
+        pqenh,
+        pten,
+        pqsen,
+        pgeo,
+        pgeoh,
+        paph,
+        ptu,
+        pqu,
+        pmfub,
+        prfl_in,
+        kcbot,
+        kctop,
+        ktype,
+        ldcum,
+        axis=0,
     )
     active_cols = np.flatnonzero(lfs["lddraf"])
     assert active_cols.size >= 1
@@ -243,9 +283,21 @@ def test_convection_downdraft_nan_propagation() -> None:
     t_d_nan[kt, col] = np.nan
 
     dd = fp_physics.diagnose_convective_downdraft(
-        ptenh, pqenh, pgeo, pgeoh, paph,
-        t_d_nan, lfs["q_d"], pmfu, lfs["mfd"], lfs["mfd_s"], lfs["mfd_q"],
-        lfs["prfl"], lfs["lddraf"], dmf_dp_in=lfs["dmf_dp"], axis=0,
+        ptenh,
+        pqenh,
+        pgeo,
+        pgeoh,
+        paph,
+        t_d_nan,
+        lfs["q_d"],
+        pmfu,
+        lfs["mfd"],
+        lfs["mfd_s"],
+        lfs["mfd_q"],
+        lfs["prfl"],
+        lfs["lddraf"],
+        dmf_dp_in=lfs["dmf_dp"],
+        axis=0,
     )
     assert np.all(np.isnan(dd["t_d"][kt + 1 :, col]))
     assert np.all(np.isnan(dd["kine_d"][kt + 1 :, col]))

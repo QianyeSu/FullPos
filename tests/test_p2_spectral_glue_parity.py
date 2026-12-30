@@ -63,7 +63,9 @@ def test_239_low_pass_filter_profile_large_selectivity_no_nan() -> None:
         low_pass_filter_profile(10, cutoff=5, exponent=float("inf"))
 
 
-def test_239_stretched_filter_cache_validates_max_deviation_on_hit_and_unit_stretch() -> None:
+def test_239_stretched_filter_cache_validates_max_deviation_on_hit_and_unit_stretch() -> (
+    None
+):
     build_stretched_filter_matrix(8, rstret=1.5)
     for bad in (float("nan"), -1.0, float("-inf")):
         with pytest.raises(ValueError):
@@ -81,9 +83,13 @@ def test_239_dataset_kinetic_energy_spectrum_rejects_half_specified_names() -> N
             "my_vor": (("spectral",), np.full(nspec2, 5.0)),
         }
     )
-    with pytest.raises(ValueError, match="both u_name and v_name must be provided together"):
+    with pytest.raises(
+        ValueError, match="both u_name and v_name must be provided together"
+    ):
         ds.fp.kinetic_energy_spectrum(u_name="my_vor", spectral_input=True)
-    with pytest.raises(ValueError, match="both u_name and v_name must be provided together"):
+    with pytest.raises(
+        ValueError, match="both u_name and v_name must be provided together"
+    ):
         ds.fp.kinetic_energy_spectrum(v_name="div", spectral_input=True)
 
 
@@ -169,11 +175,18 @@ def test_272_slice_batch_contiguous_empty_multi_leading_dim() -> None:
     assert out_unflat.shape == (0, 8) and out_unflat.dtype == np.float32
 
 
-def test_272_plan_stream_regrid_retains_memory_estimate_and_accumulator(tmp_path) -> None:
+def test_272_plan_stream_regrid_retains_memory_estimate_and_accumulator(
+    tmp_path,
+) -> None:
     pytest.importorskip("zarr")
     g_src = parse_grid("F8")
     ds = xr.Dataset(
-        {"t": (("time", "latitude", "longitude"), np.ones((4, g_src.nlat, g_src.work_nlon)))},
+        {
+            "t": (
+                ("time", "latitude", "longitude"),
+                np.ones((4, g_src.nlat, g_src.work_nlon)),
+            )
+        },
         coords={"time": np.arange(4)},
     )
     mem_est = {
@@ -261,7 +274,10 @@ def test_272_xarray_accessor_validation_and_metadata() -> None:
     )
     ke = u_da.fp.kinetic_energy_spectrum(v_da, ntrunc=7)
     assert "time" in ke.coords and int(ke.coords["time"].values) == 42
-    assert "isobaricInhPa" in ke.coords and float(ke.coords["isobaricInhPa"].values) == 500.0
+    assert (
+        "isobaricInhPa" in ke.coords
+        and float(ke.coords["isobaricInhPa"].values) == 500.0
+    )
 
     # _run_dataset_nabla with keep_attrs=False strips attrs on skipped non-horizontal vars
     ds_nab = xr.Dataset(
@@ -293,7 +309,9 @@ def test_272_regular_latlon_validation_and_grib_lon_normalization() -> None:
     with pytest.raises(ValueError, match="monotonic"):
         regular_latlon_grid(latitudes=[45.0, -45.0], longitudes=[0.0, 90.0, 90.0])
 
-    g = regular_latlon_grid(latitudes=[45.0, -45.0], longitudes=[-180.0, -90.0, 0.0, 90.0])
+    g = regular_latlon_grid(
+        latitudes=[45.0, -45.0], longitudes=[-180.0, -90.0, 0.0, 90.0]
+    )
     attrs = g.to_grib_attrs()
     assert attrs["GRIB_longitudeOfFirstGridPointInDegrees"] == 180.0
     assert attrs["GRIB_longitudeOfLastGridPointInDegrees"] == 90.0
@@ -320,10 +338,14 @@ def test_272_api_masked_num_threads_polar_promotion_and_weights_io() -> None:
     # regrid_values(..., method="masked") respects num_threads
     g_src = parse_grid("F8")
     arr = np.ones((g_src.nlat, g_src.work_nlon), dtype=np.float64)
-    out = regrid_values(arr, source_grid="F8", target_grid="LL10.0", method="masked", num_threads=1)
+    out = regrid_values(
+        arr, source_grid="F8", target_grid="LL10.0", method="masked", num_threads=1
+    )
     assert out.shape == (18, 36)
     with pytest.raises(ValueError, match="num_threads"):
-        regrid_values(arr, source_grid="F8", target_grid="LL10.0", method="masked", num_threads=0)
+        regrid_values(
+            arr, source_grid="F8", target_grid="LL10.0", method="masked", num_threads=0
+        )
 
     # Classic N16 polar promotion preserves custom pl
     from fullpos.grids import classic_reduced_grid_from_pl
@@ -334,8 +356,12 @@ def test_272_api_masked_num_threads_polar_promotion_and_weights_io() -> None:
     g_n16 = classic_reduced_grid_from_pl(16, pl_custom)
     da_n = xr.DataArray(np.ones(g_n16.size), dims=("values",))
     # Target close to pole triggers _promote_source_if_regular_ll_needs_polar_coverage
-    tgt_polar = regular_latlon_grid(latitudes=[89.9, 89.0], longitudes=[0.0, 90.0, 180.0, 270.0])
-    out_p = regrid_values(da_n.values, source_grid=g_n16, target_grid=tgt_polar, method="linear")
+    tgt_polar = regular_latlon_grid(
+        latitudes=[89.9, 89.0], longitudes=[0.0, 90.0, 180.0, 270.0]
+    )
+    out_p = regrid_values(
+        da_n.values, source_grid=g_n16, target_grid=tgt_polar, method="linear"
+    )
     assert out_p.shape == (2, 4)
 
     # weights_io._load_interop_rs resolves native fn and _stream_coo_1based_to_csr checks u32::MAX
@@ -386,7 +412,12 @@ def test_272_pyo3_integer_dtype_and_masscor_nfld0_and_fused_nan_parity() -> None
     # extract_optional_mean_vec rejects bool / np.bool_ / bool array
     nspec2 = _fullpos_rs.lam_geometry_info(8, 8, 1000.0, 1000.0, 3, 3)["nspec2"]
     zspec = np.zeros((2, nspec2), dtype=np.float64)
-    for bad_mean in (True, np.bool_(False), np.array([True, False], dtype=bool), [True, False]):
+    for bad_mean in (
+        True,
+        np.bool_(False),
+        np.array([True, False], dtype=bool),
+        [True, False],
+    ):
         with pytest.raises(ValueError):
             _fullpos_rs.lam_vordiv_to_uv(
                 zspec, zspec, 8, 8, 1000.0, 1000.0, 3, 3, mean_u=bad_mean
@@ -454,11 +485,15 @@ def test_278_square_and_rect_batch_mask_axis_permutations() -> None:
     mask[0, :] = False
     mask[1, 3] = False
 
-    ref_2d = conservative_interpolate(vals, source_grid=sq, target_grid="LL45.0", src_mask=mask)
+    ref_2d = conservative_interpolate(
+        vals, source_grid=sq, target_grid="LL45.0", src_mask=mask
+    )
     got_2d = conservative_interpolate(
         vals.T, source_grid=sq, target_grid="LL45.0", src_mask=mask.T, axis=(1, 0)
     )
-    np.testing.assert_allclose(got_2d, ref_2d, rtol=1.0e-13, atol=1.0e-14, equal_nan=True)
+    np.testing.assert_allclose(
+        got_2d, ref_2d, rtol=1.0e-13, atol=1.0e-14, equal_nan=True
+    )
 
     # 3D batch with leading dim == 4 (tied square shape (4, 4, 4)) across permutations
     vals_3d = np.stack([vals + 10.0 * k for k in range(4)], axis=0)
@@ -545,7 +580,9 @@ def test_278_fe_space_view_no_quads_rejects_off_disk_fallback() -> None:
     sv_small = space_view_grid(nx=3, ny=3, dx=0.14, sat_lon=0.0, sat_lat=0.0)
     disk = sv_small.earth_disk_mask()
     assert int(disk.sum()) >= 1
-    assert not bool((disk[:-1, :-1] & disk[:-1, 1:] & disk[1:, 1:] & disk[1:, :-1]).any())
+    assert not bool(
+        (disk[:-1, :-1] & disk[:-1, 1:] & disk[1:, 1:] & disk[1:, :-1]).any()
+    )
     field_sv = np.where(disk, 1.0, np.nan)
     with pytest.raises(ValueError, match="on-disk 2x2 quad"):
         fe_interpolate(field_sv, source_grid=sv_small, target_grid="LL60.0")
@@ -619,7 +656,9 @@ def test_278_dask_mass_weighted_conservative_axis_spatial_mask_parity() -> None:
     np.testing.assert_allclose(got, ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
 
 
-def test_438_regrid_ll_spectral_polar_promotion_guards_and_dask_parity(monkeypatch) -> None:
+def test_438_regrid_ll_spectral_polar_promotion_guards_and_dask_parity(
+    monkeypatch,
+) -> None:
     dask_da = pytest.importorskip("dask.array")
     import fullpos.interpolation.api as interp_api
     from fullpos.interpolation import horizontal_interpolate
@@ -640,7 +679,11 @@ def test_438_regrid_ll_spectral_polar_promotion_guards_and_dask_parity(monkeypat
     # 4d: missing_value sentinel must bypass spectral polar promotion across eager & Dask paths
     sent = np.full((2, g16.size), 10.0, dtype=np.float64)
     sent[:, 0] = -9999.0
-    da_sent = xr.DataArray(sent, dims=("time", "values"), attrs={"GRIB_gridType": "reduced_gg", "GRIB_N": 16, "GRIB_pl": g16.pl})
+    da_sent = xr.DataArray(
+        sent,
+        dims=("time", "values"),
+        attrs={"GRIB_gridType": "reduced_gg", "GRIB_N": 16, "GRIB_pl": g16.pl},
+    )
     ds_sent = xr.Dataset({"t": da_sent})
     da_sent_dask = da_sent.chunk({"time": 1})
     ds_sent_dask = ds_sent.chunk({"time": 1})
@@ -669,19 +712,27 @@ def test_438_regrid_ll_spectral_polar_promotion_guards_and_dask_parity(monkeypat
     binary = rng.integers(0, 2, size=g16.size).astype(np.float64)
     da_bin = xr.DataArray(binary, dims=("values",))
     ds_bin = xr.Dataset({"lsm": da_bin})
-    da_bin_dask = xr.DataArray(dask_da.from_array(binary, chunks=(g16.size,)), dims=("values",))
+    da_bin_dask = xr.DataArray(
+        dask_da.from_array(binary, chunks=(g16.size,)), dims=("values",)
+    )
     ds_bin_dask = xr.Dataset({"lsm": da_bin_dask})
 
     for m in ("nearest", "fpnear", "nn", "average", "fpavg", "avg"):
-        ref_bin = horizontal_interpolate(da_bin, source_grid="O16", target_grid="LL1.0", method=m)
+        ref_bin = horizontal_interpolate(
+            da_bin, source_grid="O16", target_grid="LL1.0", method=m
+        )
         for obj_in, extract in [
             (da_bin, lambda o: o.values),
             (ds_bin, lambda o: o["lsm"].values),
             (da_bin_dask, lambda o: o.compute().values),
             (ds_bin_dask, lambda o: o.compute()["lsm"].values),
         ]:
-            arr_out = extract(regrid(obj_in, source_grid="O16", target_grid="LL1.0", method=m))
-            np.testing.assert_allclose(arr_out, ref_bin.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+            arr_out = extract(
+                regrid(obj_in, source_grid="O16", target_grid="LL1.0", method=m)
+            )
+            np.testing.assert_allclose(
+                arr_out, ref_bin.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+            )
             if m in {"nearest", "fpnear", "nn"}:
                 assert set(np.unique(arr_out)).issubset({0.0, 1.0})
             else:
@@ -693,7 +744,9 @@ def test_438_regrid_ll_spectral_polar_promotion_guards_and_dask_parity(monkeypat
     smooth_1d = 280.0 + 15.0 * np.cos(lats_src) ** 2
     da_sm = xr.DataArray(smooth_1d, dims=("values",))
     ds_sm = xr.Dataset({"t": da_sm})
-    da_sm_dask = xr.DataArray(dask_da.from_array(smooth_1d, chunks=(g16.size,)), dims=("values",))
+    da_sm_dask = xr.DataArray(
+        dask_da.from_array(smooth_1d, chunks=(g16.size,)), dims=("values",)
+    )
     ds_sm_dask = xr.Dataset({"t": da_sm_dask})
 
     for m, extra_kw in [
@@ -705,28 +758,42 @@ def test_438_regrid_ll_spectral_polar_promotion_guards_and_dask_parity(monkeypat
         ("fpint12_monotonic", {}),
         ("quadratic12", {"shape_preserving": True}),
     ]:
-        ref_sm = horizontal_interpolate(da_sm, source_grid="O16", target_grid="LL1.0", method=m, **extra_kw)
+        ref_sm = horizontal_interpolate(
+            da_sm, source_grid="O16", target_grid="LL1.0", method=m, **extra_kw
+        )
         for obj_in, extract in [
             (da_sm, lambda o: o.values),
             (ds_sm, lambda o: o["t"].values),
             (da_sm_dask, lambda o: o.compute().values),
             (ds_sm_dask, lambda o: o.compute()["t"].values),
         ]:
-            got_sm = extract(regrid(obj_in, source_grid="O16", target_grid="LL1.0", method=m, **extra_kw))
-            np.testing.assert_allclose(got_sm, ref_sm.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+            got_sm = extract(
+                regrid(
+                    obj_in, source_grid="O16", target_grid="LL1.0", method=m, **extra_kw
+                )
+            )
+            np.testing.assert_allclose(
+                got_sm, ref_sm.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+            )
     assert promote_calls == 0
 
     # 4b: include_poles=True must bypass spectral polar promotion without ValueError
     ll_poles = regular_latlon_grid(resolution=1.0, include_poles=True)
-    ref_poles = horizontal_interpolate(da_sm, source_grid="O16", target_grid=ll_poles, method="bilinear")
+    ref_poles = horizontal_interpolate(
+        da_sm, source_grid="O16", target_grid=ll_poles, method="bilinear"
+    )
     for obj_in, extract in [
         (da_sm, lambda o: o.values),
         (ds_sm, lambda o: o["t"].values),
         (da_sm_dask, lambda o: o.compute().values),
         (ds_sm_dask, lambda o: o.compute()["t"].values),
     ]:
-        got_p = extract(regrid(obj_in, source_grid="O16", target_grid=ll_poles, method="linear"))
-        np.testing.assert_allclose(got_p, ref_poles.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        got_p = extract(
+            regrid(obj_in, source_grid="O16", target_grid=ll_poles, method="linear")
+        )
+        np.testing.assert_allclose(
+            got_p, ref_poles.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
     assert promote_calls == 0
 
     # 4c: Dask Dataset vs eager Dataset parity when promotion IS active (LL1.0 without poles)
@@ -750,7 +817,11 @@ def test_438_regrid_ll_spectral_polar_promotion_guards_and_dask_parity(monkeypat
     assert promote_calls == 3  # 1 per horizontal DataArray in Dask Dataset
     for var in ("t", "q", "z_1d"):
         np.testing.assert_allclose(
-            out_dask_ds[var].values, out_eager_ds[var].values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+            out_dask_ds[var].values,
+            out_eager_ds[var].values,
+            rtol=1.0e-12,
+            atol=1.0e-12,
+            equal_nan=True,
         )
 
 
@@ -773,23 +844,33 @@ def test_438_halo_nan_targets_polar_nearest_and_quad12_csr(tmp_path: Path) -> No
         rp, ci, w, sh = rg_u.to_csr_buffers()
         assert not np.isnan(w).any() and np.all(np.isfinite(w))
         assert rp[1] > rp[0] and np.all(np.diff(rp[1:]) == 0)
-        np.testing.assert_allclose(rg_u.regrid_values(src), out_u, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            rg_u.regrid_values(src), out_u, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
         s_lats = np.array([[10.0, 10.0], [np.nan, np.nan]])
         s_lons = np.array([[0.0, np.nan], [0.0, np.nan]])
         out_s = horizontal_interpolate(
             src, source_grid="F4", target_lats=s_lats, target_lons=s_lons, method=method
         )
-        assert np.isfinite(out_s[0, 0]) and np.isnan(out_s[0, 1]) and np.all(np.isnan(out_s[1, :]))
+        assert (
+            np.isfinite(out_s[0, 0])
+            and np.isnan(out_s[0, 1])
+            and np.all(np.isnan(out_s[1, :]))
+        )
 
-        rg_s = Regridder("F4", UnstructuredGrid(s_lats.ravel(), s_lons.ravel()), method=method)
+        rg_s = Regridder(
+            "F4", UnstructuredGrid(s_lats.ravel(), s_lons.ravel()), method=method
+        )
         rp_s, _, w_s, _ = rg_s.to_csr_buffers()
         assert not np.isnan(w_s).any()
         assert rp_s[1] > rp_s[0] and np.all(np.diff(rp_s[1:]) == 0)
 
     # Unstructured Quadratic12 CSR NaN guard
     rg_q = Regridder(
-        "F4", UnstructuredGrid(np.array([0.0, np.nan]), np.array([0.0, 0.0])), method="quadratic12"
+        "F4",
+        UnstructuredGrid(np.array([0.0, np.nan]), np.array([0.0, 0.0])),
+        method="quadratic12",
     )
     rp_q, _, w_q, _ = rg_q.to_csr_buffers()
     assert not np.isnan(w_q).any()
@@ -798,7 +879,11 @@ def test_438_halo_nan_targets_polar_nearest_and_quad12_csr(tmp_path: Path) -> No
     # Separable PolarNearest (±90°, NaN) across bilinear, quadratic12, quadratic12(shape_preserving=True)
     pole_lats = np.array([[90.0, 90.0], [-90.0, -90.0], [10.0, 10.0]])
     pole_lons = np.array([[0.0, np.nan], [0.0, np.nan], [0.0, np.nan]])
-    for method, sp in [("bilinear", False), ("quadratic12", False), ("quadratic12", True)]:
+    for method, sp in [
+        ("bilinear", False),
+        ("quadratic12", False),
+        ("quadratic12", True),
+    ]:
         out_p = horizontal_interpolate(
             src,
             source_grid="F4",
@@ -820,7 +905,9 @@ def test_438_halo_nan_targets_polar_nearest_and_quad12_csr(tmp_path: Path) -> No
         rg_p.save_weights(fpw_p)
         loaded_p = Regridder.from_weights(fpw_p)
         out_fpw = loaded_p.regrid_values(src).reshape(pole_lats.shape)
-        np.testing.assert_allclose(out_fpw, out_p, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            out_fpw, out_p, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
 
 
 def test_438_fe_space_view_off_disk_fallback_and_coastal_lsm(tmp_path: Path) -> None:
@@ -910,13 +997,15 @@ def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
         # Nearest center on S^2
         lat_r = np.radians(lat_b)
         lon_r = np.radians(lon_b)
-        dots = np.sin(lat_r) * np.sin(lats_hp) + np.cos(lat_r) * np.cos(lats_hp) * np.cos(
-            lon_r - lons_hp
-        )
+        dots = np.sin(lat_r) * np.sin(lats_hp) + np.cos(lat_r) * np.cos(
+            lats_hp
+        ) * np.cos(lon_r - lons_hp)
         min_d = np.arccos(np.clip(np.max(dots), -1.0, 1.0))
         picked_idx = int(out_hp[0])
         picked_d = np.arccos(np.clip(dots[picked_idx], -1.0, 1.0))
-        assert abs(picked_d - min_d) < 1.0e-11, f"{gname}: picked_d={picked_d} min_d={min_d}"
+        assert abs(picked_d - min_d) < 1.0e-11, (
+            f"{gname}: picked_d={picked_d} min_d={min_d}"
+        )
 
     # 2. resolve_map_factor enforces exact 2D (nlat, nlon) on regular grids & rejects 2D on reduced grids
     f16 = parse_grid("F16")
@@ -928,17 +1017,23 @@ def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
     u_o16 = np.zeros(o16.size, dtype=np.float64)
     v_o16 = np.zeros(o16.size, dtype=np.float64)
 
-    bad_gm_f16 = np.ones((f16.work_nlon, f16.nlat), dtype=np.float64)  # transposed (64, 32)
+    bad_gm_f16 = np.ones(
+        (f16.work_nlon, f16.nlat), dtype=np.float64
+    )  # transposed (64, 32)
     good_gm_f16 = np.ones((f16.nlat, f16.work_nlon), dtype=np.float64)
     bad_gm_o16_nlat = np.ones((2, o16.nlat // 2), dtype=np.float64)
     bad_gm_o16_npts = np.ones((2, o16.size // 2), dtype=np.float64)
 
     spectral_ops = [
         lambda u, v, pl, t, gm: _fullpos_rs.uv_to_vordiv(u, v, pl, t, gm=gm),
-        lambda u, v, pl, t, gm: _fullpos_rs.streamfunction_velocity_potential(u, v, pl, t, gm=gm),
+        lambda u, v, pl, t, gm: _fullpos_rs.streamfunction_velocity_potential(
+            u, v, pl, t, gm=gm
+        ),
         lambda u, v, pl, t, gm: _fullpos_rs.helmholtz_decomposition(u, v, pl, t, gm=gm),
         lambda u, v, pl, t, gm: _fullpos_rs.fpuv2kp_grid(u, v, pl, t, gm=gm),
-        lambda u, v, pl, t, gm: _fullpos_rs.kinetic_energy_spectrum_grid(u, v, pl, t, gm=gm),
+        lambda u, v, pl, t, gm: _fullpos_rs.kinetic_energy_spectrum_grid(
+            u, v, pl, t, gm=gm
+        ),
     ]
     for op in spectral_ops:
         op(u_f16, v_f16, pl_f16, 15, good_gm_f16)
@@ -992,7 +1087,10 @@ def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
         schmidt_spectral_synthesis(np.empty((0, nspec2_f8)), grid="F8", ntrunc=99)
     with pytest.raises(ValueError):
         schmidt_spectral_regrid(
-            np.empty((0, f8.nlat, f8.work_nlon)), source_grid="F8", target_grid="F8", ntrunc=99
+            np.empty((0, f8.nlat, f8.work_nlon)),
+            source_grid="F8",
+            target_grid="F8",
+            ntrunc=99,
         )
     with pytest.raises(ValueError):
         schmidt_spectral_regrid_vector(
@@ -1005,7 +1103,9 @@ def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
     with pytest.raises(ValueError):
         _fullpos_rs.schmidt_spectral_fit(np.empty((0, f8.size)), pl_f8, 99)
     with pytest.raises(ValueError):
-        _fullpos_rs.schmidt_spectral_synthesis(np.empty((0, (99 + 1) * (99 + 2))), pl_f8, 99)
+        _fullpos_rs.schmidt_spectral_synthesis(
+            np.empty((0, (99 + 1) * (99 + 2))), pl_f8, 99
+        )
     with pytest.raises(ValueError):
         _fullpos_rs.schmidt_spectral_regrid(np.empty((0, f8.size)), pl_f8, pl_f8, 99)
     with pytest.raises(ValueError):
@@ -1022,7 +1122,14 @@ def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
     v_da = da.from_array(v_np, chunks=(1, 3, 4))
 
     ref_uo, ref_vo = schmidt_rotate_winds(
-        u_np, v_np, rstret=1.8, lon_p=10.0, lat_p=50.0, lon=lon_pt, lat=lat_pt, scale_by_map_factor=True
+        u_np,
+        v_np,
+        rstret=1.8,
+        lon_p=10.0,
+        lat_p=50.0,
+        lon=lon_pt,
+        lat=lat_pt,
+        scale_by_map_factor=True,
     )
     coord_calls = 0
     orig_sc = schmidt_mod.schmidt_coordinates
@@ -1035,7 +1142,14 @@ def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
     schmidt_mod.schmidt_coordinates = _spy_sc
     try:
         da_uo, da_vo = schmidt_rotate_winds(
-            u_da, v_da, rstret=1.8, lon_p=10.0, lat_p=50.0, lon=lon_pt, lat=lat_pt, scale_by_map_factor=True
+            u_da,
+            v_da,
+            rstret=1.8,
+            lon_p=10.0,
+            lat_p=50.0,
+            lon=lon_pt,
+            lat=lat_pt,
+            scale_by_map_factor=True,
         )
         got_uo, got_vo = da_uo.compute(), da_vo.compute()
     finally:
@@ -1078,7 +1192,9 @@ def test_464_healpix_gm_schmidt_and_filter_root_causes() -> None:
         )
         bp_unfused = spectral_synthesis(
             bandpass_spectral_filter(
-                spectral_fit(gp_o16_nan, grid=o16, ntrunc=trunc, missing_policy="ignore"),
+                spectral_fit(
+                    gp_o16_nan, grid=o16, ntrunc=trunc, missing_policy="ignore"
+                ),
                 min_m=min_m,
                 max_m=max_m,
                 min_n=min_n,

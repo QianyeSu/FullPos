@@ -113,7 +113,9 @@ def test_golden_gsw_eos_parity(dtype: type[np.floating]) -> None:
             got_chk = fp.ocean_potential_density(
                 ct, sa, p_ref=p_ref, eos="teos10", anomaly=True, chunk_size=3
             )
-            assert got_mono.dtype == dt and got_chk.dtype == dt, f"{name} {key} dtype mismatch"
+            assert got_mono.dtype == dt and got_chk.dtype == dt, (
+                f"{name} {key} dtype mismatch"
+            )
             np.testing.assert_allclose(got_mono, exp, rtol=rtol, atol=atol_sig)
             np.testing.assert_allclose(got_chk, got_mono, rtol=rtol, atol=atol_sig)
 
@@ -134,11 +136,18 @@ def test_golden_gsw_eos_parity(dtype: type[np.floating]) -> None:
 
         # UNESCO 1983 EOS-80 (S_P, T_in) & Jackett-McDougall 1995 (S_P, theta_0) differ from
         # TEOS-10 GSW (S_A, CT) by composition anomaly (S_A - S_R) & ITS-90/IPTS-68 (< 0.08 kg m-3).
-        rho_eos80 = fp.ocean_potential_density(t_in, sp, pressure=p, eos="eos80", anomaly=False)
-        sig0_jm95 = fp.ocean_potential_density(pt0, sp, p_ref=0.0, eos="jm95", anomaly=True)
+        rho_eos80 = fp.ocean_potential_density(
+            t_in, sp, pressure=p, eos="eos80", anomaly=False
+        )
+        sig0_jm95 = fp.ocean_potential_density(
+            pt0, sp, p_ref=0.0, eos="jm95", anomaly=True
+        )
         np.testing.assert_allclose(rho_eos80, exp_rho, rtol=0.0, atol=0.08)
         np.testing.assert_allclose(
-            sig0_jm95, np.asarray(prof["gsw_sigma0"], dtype=np.float64), rtol=0.0, atol=0.08
+            sig0_jm95,
+            np.asarray(prof["gsw_sigma0"], dtype=np.float64),
+            rtol=0.0,
+            atol=0.08,
         )
 
 
@@ -184,21 +193,43 @@ def test_golden_ocean_vertical_and_streaming_parity(dtype: type[np.floating]) ->
 
     ct_in = ct_4d.astype(dt)
     sa_in = sa_4d.astype(dt)
-    ct_da = xr.DataArray(ct_in, dims=("time", "depth", "y", "x"), coords={"depth": src_z})
-    sa_da = xr.DataArray(sa_in, dims=("time", "depth", "y", "x"), coords={"depth": src_z})
+    ct_da = xr.DataArray(
+        ct_in, dims=("time", "depth", "y", "x"), coords={"depth": src_z}
+    )
+    sa_da = xr.DataArray(
+        sa_in, dims=("time", "depth", "y", "x"), coords={"depth": src_z}
+    )
     ct_lazy = ct_da.chunk({"time": 1, "depth": 3})
     sa_lazy = sa_da.chunk({"time": 1, "depth": 3})
 
     # 1. Depth linear & pchip: monolithic == auto_stream == dask == StreamingOceanVerticalAccumulator
     for meth in ("linear", "pchip"):
         out_mono = fp.ocean_vertical_interpolate(
-            ct_in, target="depth", source_depth=src_z, levels=dst_z, method=meth, axis=1, auto_stream=False
+            ct_in,
+            target="depth",
+            source_depth=src_z,
+            levels=dst_z,
+            method=meth,
+            axis=1,
+            auto_stream=False,
         )
         out_str = fp.ocean_vertical_interpolate(
-            ct_in, target="depth", source_depth=src_z, levels=dst_z, method=meth, axis=1, chunk_size=3, auto_stream=True
+            ct_in,
+            target="depth",
+            source_depth=src_z,
+            levels=dst_z,
+            method=meth,
+            axis=1,
+            chunk_size=3,
+            auto_stream=True,
         )
         out_lazy = fp.ocean_vertical_interpolate(
-            ct_lazy, target="depth", levels=dst_z, method=meth, chunk_size=3, auto_stream=True
+            ct_lazy,
+            target="depth",
+            levels=dst_z,
+            method=meth,
+            chunk_size=3,
+            auto_stream=True,
         )
         acc = StreamingOceanVerticalAccumulator.create(
             "depth",
@@ -211,34 +242,84 @@ def test_golden_ocean_vertical_and_streaming_parity(dtype: type[np.floating]) ->
             input_itemsize=dt.itemsize,
         )
         for k0, k1 in ((0, 4), (4, 8)):
-            acc.update(k0, k1, ct_in[:, k0:k1].reshape(nt, k1 - k0, ny * nx), src_z[k0:k1])
-        out_acc = np.moveaxis(acc.finalize(consume=True).reshape((nt, ny, nx, dst_z.size)), -1, 1)
+            acc.update(
+                k0, k1, ct_in[:, k0:k1].reshape(nt, k1 - k0, ny * nx), src_z[k0:k1]
+            )
+        out_acc = np.moveaxis(
+            acc.finalize(consume=True).reshape((nt, ny, nx, dst_z.size)), -1, 1
+        )
 
         assert out_mono.dtype == dt and out_str.dtype == dt
-        np.testing.assert_allclose(out_str, out_mono, rtol=rtol, atol=atol, equal_nan=True)
-        np.testing.assert_allclose(out_lazy.values, out_mono, rtol=rtol, atol=atol, equal_nan=True)
-        np.testing.assert_allclose(out_acc, out_mono, rtol=rtol, atol=atol, equal_nan=True)
+        np.testing.assert_allclose(
+            out_str, out_mono, rtol=rtol, atol=atol, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            out_lazy.values, out_mono, rtol=rtol, atol=atol, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            out_acc, out_mono, rtol=rtol, atol=atol, equal_nan=True
+        )
         assert np.all(np.isnan(out_mono[:, -1, 1, 1]))
 
     # Bathymetry floor mask with extrapolate="clamp": 2400 m > bathy 2200 m stays NaN
     clamp_mono = fp.ocean_vertical_interpolate(
-        ct_in, target="depth", source_depth=src_z, levels=dst_z, method="linear", extrapolate="clamp", bathymetry=bathy_2d, axis=1, auto_stream=False
+        ct_in,
+        target="depth",
+        source_depth=src_z,
+        levels=dst_z,
+        method="linear",
+        extrapolate="clamp",
+        bathymetry=bathy_2d,
+        axis=1,
+        auto_stream=False,
     )
     clamp_str = fp.ocean_vertical_interpolate(
-        ct_in, target="depth", source_depth=src_z, levels=dst_z, method="linear", extrapolate="clamp", bathymetry=bathy_2d, axis=1, chunk_size=3, auto_stream=True
+        ct_in,
+        target="depth",
+        source_depth=src_z,
+        levels=dst_z,
+        method="linear",
+        extrapolate="clamp",
+        bathymetry=bathy_2d,
+        axis=1,
+        chunk_size=3,
+        auto_stream=True,
     )
-    np.testing.assert_allclose(clamp_str, clamp_mono, rtol=rtol, atol=atol, equal_nan=True)
-    assert np.all(np.isnan(clamp_mono[:, -1, 1, 1])) and np.all(np.isfinite(clamp_mono[:, -1, 0, 0]))
+    np.testing.assert_allclose(
+        clamp_str, clamp_mono, rtol=rtol, atol=atol, equal_nan=True
+    )
+    assert np.all(np.isnan(clamp_mono[:, -1, 1, 1])) and np.all(
+        np.isfinite(clamp_mono[:, -1, 0, 0])
+    )
 
     # 2. Depth conservative: monolithic == streaming == dask == StreamingOceanVerticalAccumulator + conservation
     c_mono = fp.ocean_vertical_interpolate(
-        ct_in, target="depth", method="conservative", source_edges=src_edges, target_edges=dst_edges, axis=1, auto_stream=False
+        ct_in,
+        target="depth",
+        method="conservative",
+        source_edges=src_edges,
+        target_edges=dst_edges,
+        axis=1,
+        auto_stream=False,
     )
     c_str = fp.ocean_vertical_interpolate(
-        ct_in, target="depth", method="conservative", source_edges=src_edges, target_edges=dst_edges, axis=1, chunk_size=3, auto_stream=True
+        ct_in,
+        target="depth",
+        method="conservative",
+        source_edges=src_edges,
+        target_edges=dst_edges,
+        axis=1,
+        chunk_size=3,
+        auto_stream=True,
     )
     c_lazy = fp.ocean_vertical_interpolate(
-        ct_lazy, target="depth", method="conservative", source_edges=src_edges, target_edges=dst_edges, chunk_size=3, auto_stream=True
+        ct_lazy,
+        target="depth",
+        method="conservative",
+        source_edges=src_edges,
+        target_edges=dst_edges,
+        chunk_size=3,
+        auto_stream=True,
     )
     acc_c = StreamingOceanVerticalAccumulator.create(
         "conservative",
@@ -250,16 +331,27 @@ def test_golden_ocean_vertical_and_streaming_parity(dtype: type[np.floating]) ->
         input_itemsize=dt.itemsize,
     )
     for k0, k1 in ((0, 4), (4, 8)):
-        acc_c.update(k0, k1, ct_in[:, k0:k1].reshape(nt, k1 - k0, ny * nx), src_edges[k0 : k1 + 1])
-    c_acc = np.moveaxis(acc_c.finalize(consume=True).reshape((nt, ny, nx, dst_edges.size - 1)), -1, 1)
+        acc_c.update(
+            k0,
+            k1,
+            ct_in[:, k0:k1].reshape(nt, k1 - k0, ny * nx),
+            src_edges[k0 : k1 + 1],
+        )
+    c_acc = np.moveaxis(
+        acc_c.finalize(consume=True).reshape((nt, ny, nx, dst_edges.size - 1)), -1, 1
+    )
 
     np.testing.assert_allclose(c_str, c_mono, rtol=rtol, atol=atol, equal_nan=True)
-    np.testing.assert_allclose(c_lazy.values, c_mono, rtol=rtol, atol=atol, equal_nan=True)
+    np.testing.assert_allclose(
+        c_lazy.values, c_mono, rtol=rtol, atol=atol, equal_nan=True
+    )
     np.testing.assert_allclose(c_acc, c_mono, rtol=rtol, atol=atol, equal_nan=True)
     src_col_int = np.sum(ct_4d[0, :6, 1, 1] * np.diff(src_edges[:7]))
     wet_dst_dz = np.diff(np.minimum(dst_edges, src_edges[6]))
     dst_col_int = np.sum(c_mono[0, :, 1, 1] * wet_dst_dz)
-    np.testing.assert_allclose(dst_col_int, src_col_int, rtol=1e-5 if is_f32 else 1e-13, atol=0.0)
+    np.testing.assert_allclose(
+        dst_col_int, src_col_int, rtol=1e-5 if is_f32 else 1e-13, atol=0.0
+    )
     # Full-depth column (0, 0) integral over [0, 2200] m
     full_dst_dz = np.diff(dst_edges)
     np.testing.assert_allclose(
@@ -277,16 +369,47 @@ def test_golden_ocean_vertical_and_streaming_parity(dtype: type[np.floating]) ->
         iso_levs = np.asarray(vcase[levs_key], dtype=np.float64)
         # On frame 0, ct_4d[0] matches subtropical_gyre exactly so auto-TEOS10 density == gsw_sig[0]
         ref_gsw = fp.ocean_vertical_interpolate(
-            ct_in[:1], target="isopycnal", density=gsw_sig[:1], levels=iso_levs, method="linear", axis=1, auto_stream=False
+            ct_in[:1],
+            target="isopycnal",
+            density=gsw_sig[:1],
+            levels=iso_levs,
+            method="linear",
+            axis=1,
+            auto_stream=False,
         )
         auto_mono = fp.ocean_vertical_interpolate(
-            ct_in[:1], target=tgt_name, temperature=ct_in[:1], salinity=sa_in[:1], levels=iso_levs, eos="teos10", method="linear", axis=1, auto_stream=False
+            ct_in[:1],
+            target=tgt_name,
+            temperature=ct_in[:1],
+            salinity=sa_in[:1],
+            levels=iso_levs,
+            eos="teos10",
+            method="linear",
+            axis=1,
+            auto_stream=False,
         )
         auto_str = fp.ocean_vertical_interpolate(
-            ct_in[:1], target=tgt_name, temperature=ct_in[:1], salinity=sa_in[:1], levels=iso_levs, eos="teos10", method="linear", axis=1, chunk_size=3, auto_stream=True
+            ct_in[:1],
+            target=tgt_name,
+            temperature=ct_in[:1],
+            salinity=sa_in[:1],
+            levels=iso_levs,
+            eos="teos10",
+            method="linear",
+            axis=1,
+            chunk_size=3,
+            auto_stream=True,
         )
         auto_lazy = fp.ocean_vertical_interpolate(
-            ct_lazy.isel(time=slice(0, 1)), target=tgt_name, temperature=ct_lazy.isel(time=slice(0, 1)), salinity=sa_lazy.isel(time=slice(0, 1)), levels=iso_levs, eos="teos10", method="linear", chunk_size=3, auto_stream=True
+            ct_lazy.isel(time=slice(0, 1)),
+            target=tgt_name,
+            temperature=ct_lazy.isel(time=slice(0, 1)),
+            salinity=sa_lazy.isel(time=slice(0, 1)),
+            levels=iso_levs,
+            eos="teos10",
+            method="linear",
+            chunk_size=3,
+            auto_stream=True,
         )
         acc_iso = StreamingOceanVerticalAccumulator.create(
             "isopycnal",
@@ -310,13 +433,23 @@ def test_golden_ocean_vertical_and_streaming_parity(dtype: type[np.floating]) ->
                 temp=ct_in[:1, k0:k1].reshape(1, k1 - k0, ny * nx),
                 sal=sa_in[:1, k0:k1].reshape(1, k1 - k0, ny * nx),
             )
-        out_iso_acc = np.moveaxis(acc_iso.finalize(consume=True).reshape((1, ny, nx, iso_levs.size)), -1, 1)
+        out_iso_acc = np.moveaxis(
+            acc_iso.finalize(consume=True).reshape((1, ny, nx, iso_levs.size)), -1, 1
+        )
 
         tol_iso = 1e-2 if is_f32 else 1e-11
-        np.testing.assert_allclose(auto_mono, ref_gsw, rtol=rtol, atol=tol_iso, equal_nan=True)
-        np.testing.assert_allclose(auto_str, auto_mono, rtol=rtol, atol=tol_iso, equal_nan=True)
-        np.testing.assert_allclose(auto_lazy.values, auto_mono, rtol=rtol, atol=tol_iso, equal_nan=True)
-        np.testing.assert_allclose(out_iso_acc, auto_mono, rtol=rtol, atol=tol_iso, equal_nan=True)
+        np.testing.assert_allclose(
+            auto_mono, ref_gsw, rtol=rtol, atol=tol_iso, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            auto_str, auto_mono, rtol=rtol, atol=tol_iso, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            auto_lazy.values, auto_mono, rtol=rtol, atol=tol_iso, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            out_iso_acc, auto_mono, rtol=rtol, atol=tol_iso, equal_nan=True
+        )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -339,28 +472,48 @@ def test_golden_xgcm_cgrid_operators_parity(dtype: type[np.floating]) -> None:
         gold = case["xgcm_golden"]
 
         # Poison dry faces with 1e6 sentinel to enforce zero coastline bleeding
-        u_in = np.where(cg.umask, np.asarray(case["u_2d"], dtype=np.float64), 1.0e6).astype(dt)
-        v_in = np.where(cg.vmask, np.asarray(case["v_2d"], dtype=np.float64), -1.0e6).astype(dt)
+        u_in = np.where(
+            cg.umask, np.asarray(case["u_2d"], dtype=np.float64), 1.0e6
+        ).astype(dt)
+        v_in = np.where(
+            cg.vmask, np.asarray(case["v_2d"], dtype=np.float64), -1.0e6
+        ).astype(dt)
 
         # 1. Divergence (T-cell)
         div_mono = fp.cgrid_divergence(u_in, v_in, cg, chunk_size=None)
-        div_chk = fp.cgrid_divergence(np.stack([u_in, 0.5 * u_in]), np.stack([v_in, 0.5 * v_in]), cg, chunk_size=1)
+        div_chk = fp.cgrid_divergence(
+            np.stack([u_in, 0.5 * u_in]), np.stack([v_in, 0.5 * v_in]), cg, chunk_size=1
+        )
         assert div_mono.dtype == dt and div_chk.dtype == dt
         assert np.all(np.isnan(div_mono[~cg.tmask]))
         exp_div = np.asarray(gold["div_2d"], dtype=np.float64)
-        np.testing.assert_allclose(div_mono[cg.tmask], exp_div[cg.tmask], rtol=rtol, atol=atol_op)
-        np.testing.assert_allclose(div_chk[0], div_mono, rtol=rtol, atol=atol_op, equal_nan=True)
+        np.testing.assert_allclose(
+            div_mono[cg.tmask], exp_div[cg.tmask], rtol=rtol, atol=atol_op
+        )
+        np.testing.assert_allclose(
+            div_chk[0], div_mono, rtol=rtol, atol=atol_op, equal_nan=True
+        )
 
         # 2. Vorticity (F-point: masked & free_slip)
-        vort_masked = fp.cgrid_vorticity(u_in, v_in, cg, coastline="masked", chunk_size=None)
+        vort_masked = fp.cgrid_vorticity(
+            u_in, v_in, cg, coastline="masked", chunk_size=None
+        )
         vort_free = fp.cgrid_vorticity(
-            np.stack([u_in, u_in]), np.stack([v_in, v_in]), cg, coastline="free_slip", chunk_size=1
+            np.stack([u_in, u_in]),
+            np.stack([v_in, v_in]),
+            cg,
+            coastline="free_slip",
+            chunk_size=1,
         )
         assert vort_masked.dtype == dt and vort_free.dtype == dt
         assert np.all(np.isnan(vort_masked[~cg.fmask]))
         exp_vort = np.asarray(gold["vort_2d"], dtype=np.float64)
-        np.testing.assert_allclose(vort_masked[cg.fmask], exp_vort[cg.fmask], rtol=rtol, atol=atol_op)
-        np.testing.assert_allclose(vort_free[0, cg.fmask], exp_vort[cg.fmask], rtol=rtol, atol=atol_op)
+        np.testing.assert_allclose(
+            vort_masked[cg.fmask], exp_vort[cg.fmask], rtol=rtol, atol=atol_op
+        )
+        np.testing.assert_allclose(
+            vort_free[0, cg.fmask], exp_vort[cg.fmask], rtol=rtol, atol=atol_op
+        )
         assert float(np.nanmax(np.abs(vort_free[0]))) < 1.0e-3
 
         # 3. C -> A (arithmetic & flux weighting, unrotated grid components)
@@ -369,47 +522,114 @@ def test_golden_xgcm_cgrid_operators_parity(dtype: type[np.floating]) -> None:
             ("flux", "u_a_flux", "v_a_flux"),
         ):
             ua_m, va_m = fp.cgrid_to_agrid(
-                u_in, v_in, cg, weighting=weight_mode, coastline_mode="zero_flux", rotate_to_geographic=False, chunk_size=None
+                u_in,
+                v_in,
+                cg,
+                weighting=weight_mode,
+                coastline_mode="zero_flux",
+                rotate_to_geographic=False,
+                chunk_size=None,
             )
             ua_c, va_c = fp.cgrid_to_agrid(
-                np.stack([u_in, u_in]), np.stack([v_in, v_in]), cg, weighting=weight_mode, coastline_mode="zero_flux", rotate_to_geographic=False, chunk_size=1
+                np.stack([u_in, u_in]),
+                np.stack([v_in, v_in]),
+                cg,
+                weighting=weight_mode,
+                coastline_mode="zero_flux",
+                rotate_to_geographic=False,
+                chunk_size=1,
             )
             assert ua_m.dtype == dt and va_m.dtype == dt
-            assert np.all(np.isnan(ua_m[~cg.tmask])) and np.all(np.isnan(va_m[~cg.tmask]))
-            np.testing.assert_allclose(ua_m[cg.tmask], np.asarray(gold[u_key], dtype=np.float64)[cg.tmask], rtol=rtol, atol=atol_vel)
-            np.testing.assert_allclose(va_m[cg.tmask], np.asarray(gold[v_key], dtype=np.float64)[cg.tmask], rtol=rtol, atol=atol_vel)
-            np.testing.assert_allclose(ua_c[0], ua_m, rtol=rtol, atol=atol_vel, equal_nan=True)
-            np.testing.assert_allclose(va_c[0], va_m, rtol=rtol, atol=atol_vel, equal_nan=True)
+            assert np.all(np.isnan(ua_m[~cg.tmask])) and np.all(
+                np.isnan(va_m[~cg.tmask])
+            )
+            np.testing.assert_allclose(
+                ua_m[cg.tmask],
+                np.asarray(gold[u_key], dtype=np.float64)[cg.tmask],
+                rtol=rtol,
+                atol=atol_vel,
+            )
+            np.testing.assert_allclose(
+                va_m[cg.tmask],
+                np.asarray(gold[v_key], dtype=np.float64)[cg.tmask],
+                rtol=rtol,
+                atol=atol_vel,
+            )
+            np.testing.assert_allclose(
+                ua_c[0], ua_m, rtol=rtol, atol=atol_vel, equal_nan=True
+            )
+            np.testing.assert_allclose(
+                va_c[0], va_m, rtol=rtol, atol=atol_vel, equal_nan=True
+            )
 
         # 4. 3D e3u/e3v/e3t volume-transport divergence & flux-weighted C -> A when present
         if "div_3d" in gold:
-            u3 = np.where(cg.umask, np.asarray(case["u_3d"], dtype=np.float64), 1.0e6).astype(dt)
-            v3 = np.where(cg.vmask, np.asarray(case["v_3d"], dtype=np.float64), -1.0e6).astype(dt)
+            u3 = np.where(
+                cg.umask, np.asarray(case["u_3d"], dtype=np.float64), 1.0e6
+            ).astype(dt)
+            v3 = np.where(
+                cg.vmask, np.asarray(case["v_3d"], dtype=np.float64), -1.0e6
+            ).astype(dt)
             e3t = np.asarray(case["e3t_3d"], dtype=np.float64)
             e3u = np.asarray(case["e3u_3d"], dtype=np.float64)
             e3v = np.asarray(case["e3v_3d"], dtype=np.float64)
 
-            div3_m = fp.cgrid_divergence(u3, v3, cg, e3u=e3u, e3v=e3v, e3t=e3t, chunk_size=None)
-            div3_c = fp.cgrid_divergence(u3, v3, cg, e3u=e3u, e3v=e3v, e3t=e3t, chunk_size=1)
-            np.testing.assert_allclose(
-                div3_m[:, cg.tmask], np.asarray(gold["div_3d"], dtype=np.float64)[:, cg.tmask], rtol=rtol, atol=atol_op
+            div3_m = fp.cgrid_divergence(
+                u3, v3, cg, e3u=e3u, e3v=e3v, e3t=e3t, chunk_size=None
             )
-            np.testing.assert_allclose(div3_c, div3_m, rtol=rtol, atol=atol_op, equal_nan=True)
+            div3_c = fp.cgrid_divergence(
+                u3, v3, cg, e3u=e3u, e3v=e3v, e3t=e3t, chunk_size=1
+            )
+            np.testing.assert_allclose(
+                div3_m[:, cg.tmask],
+                np.asarray(gold["div_3d"], dtype=np.float64)[:, cg.tmask],
+                rtol=rtol,
+                atol=atol_op,
+            )
+            np.testing.assert_allclose(
+                div3_c, div3_m, rtol=rtol, atol=atol_op, equal_nan=True
+            )
 
             uf3_m, vf3_m = fp.cgrid_to_agrid(
-                u3, v3, cg, weighting="flux", coastline_mode="zero_flux", rotate_to_geographic=False, e3u=e3u, e3v=e3v, chunk_size=None
+                u3,
+                v3,
+                cg,
+                weighting="flux",
+                coastline_mode="zero_flux",
+                rotate_to_geographic=False,
+                e3u=e3u,
+                e3v=e3v,
+                chunk_size=None,
             )
             uf3_c, vf3_c = fp.cgrid_to_agrid(
-                u3, v3, cg, weighting="flux", coastline_mode="zero_flux", rotate_to_geographic=False, e3u=e3u, e3v=e3v, chunk_size=1
+                u3,
+                v3,
+                cg,
+                weighting="flux",
+                coastline_mode="zero_flux",
+                rotate_to_geographic=False,
+                e3u=e3u,
+                e3v=e3v,
+                chunk_size=1,
             )
             np.testing.assert_allclose(
-                uf3_m[:, cg.tmask], np.asarray(gold["u_a_flux_3d"], dtype=np.float64)[:, cg.tmask], rtol=rtol, atol=atol_vel
+                uf3_m[:, cg.tmask],
+                np.asarray(gold["u_a_flux_3d"], dtype=np.float64)[:, cg.tmask],
+                rtol=rtol,
+                atol=atol_vel,
             )
             np.testing.assert_allclose(
-                vf3_m[:, cg.tmask], np.asarray(gold["v_a_flux_3d"], dtype=np.float64)[:, cg.tmask], rtol=rtol, atol=atol_vel
+                vf3_m[:, cg.tmask],
+                np.asarray(gold["v_a_flux_3d"], dtype=np.float64)[:, cg.tmask],
+                rtol=rtol,
+                atol=atol_vel,
             )
-            np.testing.assert_allclose(uf3_c, uf3_m, rtol=rtol, atol=atol_vel, equal_nan=True)
-            np.testing.assert_allclose(vf3_c, vf3_m, rtol=rtol, atol=atol_vel, equal_nan=True)
+            np.testing.assert_allclose(
+                uf3_c, uf3_m, rtol=rtol, atol=atol_vel, equal_nan=True
+            )
+            np.testing.assert_allclose(
+                vf3_c, vf3_m, rtol=rtol, atol=atol_vel, equal_nan=True
+            )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -431,11 +651,22 @@ def test_golden_xgcm_agrid_to_cgrid_and_regrid_parity(dtype: type[np.floating]) 
     cg_p = _build_cgrid_from_case(patch)
     gold_p = patch["xgcm_golden"]
 
-    ua_in = np.where(cg_p.tmask, np.asarray(patch["ua_in"], dtype=np.float64), 1.0e6).astype(dt)
-    va_in = np.where(cg_p.tmask, np.asarray(patch["va_in"], dtype=np.float64), -1.0e6).astype(dt)
-    uc_m, vc_m = fp.agrid_to_cgrid(ua_in, va_in, cg_p, geographic=True, weighting="arithmetic", chunk_size=None)
+    ua_in = np.where(
+        cg_p.tmask, np.asarray(patch["ua_in"], dtype=np.float64), 1.0e6
+    ).astype(dt)
+    va_in = np.where(
+        cg_p.tmask, np.asarray(patch["va_in"], dtype=np.float64), -1.0e6
+    ).astype(dt)
+    uc_m, vc_m = fp.agrid_to_cgrid(
+        ua_in, va_in, cg_p, geographic=True, weighting="arithmetic", chunk_size=None
+    )
     uc_c, vc_c = fp.agrid_to_cgrid(
-        np.stack([ua_in, 0.5 * ua_in]), np.stack([va_in, 0.5 * va_in]), cg_p, geographic=True, weighting="arithmetic", chunk_size=1
+        np.stack([ua_in, 0.5 * ua_in]),
+        np.stack([va_in, 0.5 * va_in]),
+        cg_p,
+        geographic=True,
+        weighting="arithmetic",
+        chunk_size=1,
     )
     assert uc_m.dtype == dt and vc_m.dtype == dt
     assert np.all(np.isnan(uc_m[~cg_p.umask])) and np.all(np.isnan(vc_m[~cg_p.vmask]))
@@ -474,47 +705,111 @@ def test_golden_xgcm_agrid_to_cgrid_and_regrid_parity(dtype: type[np.floating]) 
     # 2. regrid_staggered_vector on periodic_channel_coastal: C -> A (same grid & LL45.0) and C -> C
     chan = xgcm_cases["periodic_channel_coastal"]
     cg_c = _build_cgrid_from_case(chan)
-    u2 = np.where(cg_c.umask, np.asarray(chan["u_3d"], dtype=np.float64), 1.0e6).astype(dt)
-    v2 = np.where(cg_c.vmask, np.asarray(chan["v_3d"], dtype=np.float64), -1.0e6).astype(dt)
+    u2 = np.where(cg_c.umask, np.asarray(chan["u_3d"], dtype=np.float64), 1.0e6).astype(
+        dt
+    )
+    v2 = np.where(
+        cg_c.vmask, np.asarray(chan["v_3d"], dtype=np.float64), -1.0e6
+    ).astype(dt)
     e3u = np.asarray(chan["e3u_3d"], dtype=np.float64)
     e3v = np.asarray(chan["e3v_3d"], dtype=np.float64)
 
     a_same = fp.curvilinear_grid(cg_c.t_lat, cg_c.t_lon, periodic_x=True)
     ur_near, vr_near = fp.regrid_staggered_vector(
-        u2[0], v2[0], source_grid=cg_c, target_grid=a_same, method="nearest", coastline_mode="zero_flux", e3u=e3u[0], e3v=e3v[0], chunk_size=None
+        u2[0],
+        v2[0],
+        source_grid=cg_c,
+        target_grid=a_same,
+        method="nearest",
+        coastline_mode="zero_flux",
+        e3u=e3u[0],
+        e3v=e3v[0],
+        chunk_size=None,
     )
     ug_ref, vg_ref = fp.cgrid_to_agrid(
-        u2[0], v2[0], cg_c, weighting="flux", coastline_mode="zero_flux", rotate_to_geographic=True, e3u=e3u[0], e3v=e3v[0], chunk_size=None
+        u2[0],
+        v2[0],
+        cg_c,
+        weighting="flux",
+        coastline_mode="zero_flux",
+        rotate_to_geographic=True,
+        e3u=e3u[0],
+        e3v=e3v[0],
+        chunk_size=None,
     )
-    np.testing.assert_allclose(ur_near[cg_c.tmask], ug_ref[cg_c.tmask], rtol=rtol, atol=atol)
-    np.testing.assert_allclose(vr_near[cg_c.tmask], vg_ref[cg_c.tmask], rtol=rtol, atol=atol)
-    assert np.all(np.isnan(ur_near[~cg_c.tmask])) and np.all(np.isnan(vr_near[~cg_c.tmask]))
+    np.testing.assert_allclose(
+        ur_near[cg_c.tmask], ug_ref[cg_c.tmask], rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        vr_near[cg_c.tmask], vg_ref[cg_c.tmask], rtol=rtol, atol=atol
+    )
+    assert np.all(np.isnan(ur_near[~cg_c.tmask])) and np.all(
+        np.isnan(vr_near[~cg_c.tmask])
+    )
 
     # Conservative C -> A ("LL45.0") monolithic == streaming parity & zero 1e6 bleed
     ua_ll_m, va_ll_m = fp.regrid_staggered_vector(
-        u2, v2, source_grid=cg_c, target_grid="LL45.0", method="conservative", coastline_mode="wet_only", e3u=e3u, e3v=e3v, chunk_size=None
+        u2,
+        v2,
+        source_grid=cg_c,
+        target_grid="LL45.0",
+        method="conservative",
+        coastline_mode="wet_only",
+        e3u=e3u,
+        e3v=e3v,
+        chunk_size=None,
     )
     ua_ll_c, va_ll_c = fp.regrid_staggered_vector(
-        u2, v2, source_grid=cg_c, target_grid="LL45.0", method="conservative", coastline_mode="wet_only", e3u=e3u, e3v=e3v, chunk_size=1
+        u2,
+        v2,
+        source_grid=cg_c,
+        target_grid="LL45.0",
+        method="conservative",
+        coastline_mode="wet_only",
+        e3u=e3u,
+        e3v=e3v,
+        chunk_size=1,
     )
     assert ua_ll_m.dtype == dt and ua_ll_c.dtype == dt
     np.testing.assert_allclose(ua_ll_c, ua_ll_m, rtol=rtol, atol=atol, equal_nan=True)
     np.testing.assert_allclose(va_ll_c, va_ll_m, rtol=rtol, atol=atol, equal_nan=True)
     fin = np.isfinite(ua_ll_m)
-    assert fin.any() and float(np.max(np.abs(ua_ll_m[fin]))) < 10.0 and float(np.max(np.abs(va_ll_m[fin]))) < 10.0
+    assert (
+        fin.any()
+        and float(np.max(np.abs(ua_ll_m[fin]))) < 10.0
+        and float(np.max(np.abs(va_ll_m[fin]))) < 10.0
+    )
 
     # Conservative C -> C onto coarser ArakawaCGrid
-    tgt_lat, tgt_lon = np.meshgrid(np.linspace(-30.0, 30.0, 4), np.linspace(0.0, 300.0, 6), indexing="ij")
+    tgt_lat, tgt_lon = np.meshgrid(
+        np.linspace(-30.0, 30.0, 4), np.linspace(0.0, 300.0, 6), indexing="ij"
+    )
     tgt_mask = np.ones((4, 6), dtype=bool)
     tgt_mask[0, :] = False
-    tgt_cg = fp.ArakawaCGrid(tgt_lat, tgt_lon, tmask=tgt_mask, periodic_x=True, north_fold="none")
+    tgt_cg = fp.ArakawaCGrid(
+        tgt_lat, tgt_lon, tmask=tgt_mask, periodic_x=True, north_fold="none"
+    )
     uc_cc_m, vc_cc_m = fp.regrid_staggered_vector(
-        u2, v2, source_grid=cg_c, target_grid=tgt_cg, method="conservative", coastline_mode="wet_only", chunk_size=None
+        u2,
+        v2,
+        source_grid=cg_c,
+        target_grid=tgt_cg,
+        method="conservative",
+        coastline_mode="wet_only",
+        chunk_size=None,
     )
     uc_cc_c, vc_cc_c = fp.regrid_staggered_vector(
-        u2, v2, source_grid=cg_c, target_grid=tgt_cg, method="conservative", coastline_mode="wet_only", chunk_size=1
+        u2,
+        v2,
+        source_grid=cg_c,
+        target_grid=tgt_cg,
+        method="conservative",
+        coastline_mode="wet_only",
+        chunk_size=1,
     )
     assert uc_cc_m.dtype == dt and uc_cc_c.dtype == dt
-    assert np.all(np.isnan(uc_cc_m[:, ~tgt_cg.umask])) and np.all(np.isnan(vc_cc_m[:, ~tgt_cg.vmask]))
+    assert np.all(np.isnan(uc_cc_m[:, ~tgt_cg.umask])) and np.all(
+        np.isnan(vc_cc_m[:, ~tgt_cg.vmask])
+    )
     np.testing.assert_allclose(uc_cc_c, uc_cc_m, rtol=rtol, atol=atol, equal_nan=True)
     np.testing.assert_allclose(vc_cc_c, vc_cc_m, rtol=rtol, atol=atol, equal_nan=True)

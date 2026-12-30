@@ -177,7 +177,15 @@ def _compile_cy49r1_physics_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy49r1_physics_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -197,28 +205,104 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
     lib.cy49r1_satur_c.argtypes = [c_i, c_i, c_i, c_dp, c_dp, c_dp]
     lib.cy49r1_cuadjtq_c.argtypes = [c_i, c_i, c_i, c_ip, c_ip, c_dp, c_dp, c_dp]
     lib.cy49r1_vexcs_c.argtypes = [
-        c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_vupdz0_sea_c.argtypes = [
-        c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_sppcfl_c.argtypes = [
-        c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_voskin_c.argtypes = [
-        c_i, c_d, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_d,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
 
     lib.cy49r1_physics_init_constants_c()
@@ -281,7 +365,14 @@ def _build_satur_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     for kflag, flag_name in ((1, "convection"), (2, "cloud")):
         for ldphylin, lin_name in ((0, "nonlinear"), (1, "linear")):
             pqsat = _f64(np.zeros(n))
-            lib.cy49r1_satur_c(n, kflag, ldphylin, _ptr_f64(pressure), _ptr_f64(temperature), _ptr_f64(pqsat))
+            lib.cy49r1_satur_c(
+                n,
+                kflag,
+                ldphylin,
+                _ptr_f64(pressure),
+                _ptr_f64(temperature),
+                _ptr_f64(pqsat),
+            )
             outputs[f"{flag_name}_{lin_name}"] = pqsat.tolist()
     return {
         "n": n,
@@ -351,7 +442,7 @@ def _build_cuadjtq_cases(lib: ctypes.CDLL) -> dict[str, Any]:
             0.0045,  # supersaturated mixed
             0.0220,  # supersaturated warm
             0.0080,  # supersaturated mid-trop mixed
-            0.00005, # subsaturated ice
+            0.00005,  # subsaturated ice
             0.0004,  # subsaturated mixed
             0.0030,  # subsaturated warm
             0.0100,  # subsaturated warm surface
@@ -361,7 +452,9 @@ def _build_cuadjtq_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
     nonlinear: dict[str, dict[str, list[float]]] = {}
     for kcall in (0, 1, 2, 3, 4, 5):
-        t_adj, q_adj = _run_cuadjtq(lib, kcall, 0, pressure, temperature, specific_humidity)
+        t_adj, q_adj = _run_cuadjtq(
+            lib, kcall, 0, pressure, temperature, specific_humidity
+        )
         nonlinear[f"kcall_{kcall}"] = {"t": t_adj, "q": q_adj}
 
     for ldo_val, suffix in ((0, "water_false"), (1, "water_true")):
@@ -372,7 +465,9 @@ def _build_cuadjtq_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
     linear: dict[str, dict[str, list[float]]] = {}
     for kcall in (0, 1, 2, 4):
-        t_adj, q_adj = _run_cuadjtq(lib, kcall, 1, pressure, temperature, specific_humidity)
+        t_adj, q_adj = _run_cuadjtq(
+            lib, kcall, 1, pressure, temperature, specific_humidity
+        )
         linear[f"kcall_{kcall}"] = {"t": t_adj, "q": q_adj}
 
     return {
@@ -403,12 +498,12 @@ def _build_vexcs_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     cptgzlev = cp_d * t + geomlev
     cpts = _f64(
         [
-            cp_d * 302.0,   # strong unstable: surface warmer than lowest level
-            cp_d * 292.0,   # moderate unstable
+            cp_d * 302.0,  # strong unstable: surface warmer than lowest level
+            cp_d * 292.0,  # moderate unstable
             cp_d * 285.0 + geomlev[2],  # neutral
-            cp_d * 273.5,   # moderately stable
-            cp_d * 260.5,   # very stable inversion -> zeta > 5
-            cp_d * 296.5,   # unstable with ocean current
+            cp_d * 273.5,  # moderately stable
+            cp_d * 260.5,  # very stable inversion -> zeta > 5
+            cp_d * 296.5,  # unstable with ocean current
         ]
     )
     qsam = _f64([0.020, 0.012, 0.007, 0.003, 0.001, 0.016])
@@ -779,7 +874,9 @@ def main() -> None:
             openifs_root = tmp_path / "openifs_src"
             fetch_upstream_tree(openifs_root)
 
-        so_path = _compile_cy49r1_physics_shared(openifs_root, tmp_path / "build", fc=args.fc)
+        so_path = _compile_cy49r1_physics_shared(
+            openifs_root, tmp_path / "build", fc=args.fc
+        )
         lib = _bind_library(so_path)
 
         payload: dict[str, Any] = {

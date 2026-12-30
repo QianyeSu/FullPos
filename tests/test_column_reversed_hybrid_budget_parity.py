@@ -34,11 +34,16 @@ def _fields(out: Any) -> dict[str, np.ndarray]:
     return {"out": np.asarray(out)}
 
 
-def _layout(axis: int, dtype: Any) -> tuple[np.ndarray, tuple[str, ...], tuple[int, ...]]:
+def _layout(
+    axis: int, dtype: Any
+) -> tuple[np.ndarray, tuple[str, ...], tuple[int, ...]]:
     rng = np.random.default_rng(7)
     spatial = (4, 3)
     shape = (*spatial[:axis], NLEV, *spatial[axis:])
-    dims = tuple("lev" if i == axis else n for i, n in enumerate(("y", "x")[:axis] + ("lev",) + ("y", "x")[axis:]))
+    dims = tuple(
+        "lev" if i == axis else n
+        for i, n in enumerate(("y", "x")[:axis] + ("lev",) + ("y", "x")[axis:])
+    )
     return rng.random(shape).astype(dtype) + 0.5, dims, spatial
 
 
@@ -60,7 +65,13 @@ def _coord_kwargs(kind: str, ps: np.ndarray) -> dict[str, Any]:
 @pytest.mark.parametrize("mode", ["chunks", "budget"])
 @pytest.mark.parametrize("use_xarray", [False, True])
 def test_column_cumsum_reversed_levels_streaming_matches_monolithic(
-    dtype: Any, axis: int, kind: str, direction: str, level_location: str, mode: str, use_xarray: bool
+    dtype: Any,
+    axis: int,
+    kind: str,
+    direction: str,
+    level_location: str,
+    mode: str,
+    use_xarray: bool,
 ) -> None:
     vals, dims, spatial = _layout(axis, dtype)
     ps = np.full(spatial, 100000.0)
@@ -94,7 +105,11 @@ def test_column_energy_reversed_hybrid_streaming_matches_monolithic(
     ps = np.full(spatial, 100000.0)
     data: Any = xr.DataArray(t, dims=dims) if use_xarray else t
     loc = {"vertical_dim": "lev"} if use_xarray else {"axis": axis}
-    ps_arg: Any = xr.DataArray(ps, dims=tuple(d for d in dims if d != "lev")) if use_xarray else ps
+    ps_arg: Any = (
+        xr.DataArray(ps, dims=tuple(d for d in dims if d != "lev"))
+        if use_xarray
+        else ps
+    )
     kw = dict(hybrid_coefficients=(ak, bk), surface_pressure=ps_arg, **loc)
     ref = diagnose_column_energy(data, auto_stream=False, **kw)
     if mode == "chunks":
@@ -112,7 +127,9 @@ def test_level_order_helpers() -> None:
     ak = np.zeros(NLEV + 1)
     bk_rev = np.linspace(1.0, 0.0, NLEV + 1)
     assert hybrid_levels_reversed(ak, bk_rev, np.array([np.nan, 90000.0, 101325.0]))
-    assert not hybrid_levels_reversed(ak, bk_rev[::-1], np.array([np.nan, 90000.0, 101325.0]))
+    assert not hybrid_levels_reversed(
+        ak, bk_rev[::-1], np.array([np.nan, 90000.0, 101325.0])
+    )
     assert hybrid_levels_reversed(ak, bk_rev, None)
     assert not hybrid_levels_reversed(ak, bk_rev[::-1], np.array([np.nan]))
     # Column-varying ps that flips the sign of the top-minus-bottom pressure is ambiguous.
@@ -142,7 +159,9 @@ def test_reversed_hybrid_with_column_varying_surface_pressure(use_xarray: bool) 
     _g, _r = _fields(got), _fields(ref)
     assert set(_g) == set(_r)
     for _key in _r:
-        np.testing.assert_allclose(_g[_key], _r[_key], equal_nan=True, **_tols(np.float64))
+        np.testing.assert_allclose(
+            _g[_key], _r[_key], equal_nan=True, **_tols(np.float64)
+        )
 
 
 def test_hybrid_dynamics_explicit_max_mem_matches_context_budget_slab_plan(
@@ -168,5 +187,9 @@ def test_hybrid_dynamics_explicit_max_mem_matches_context_budget_slab_plan(
     assert set(out_a) == set(out_b)
     for key in out_a:
         np.testing.assert_allclose(
-            np.asarray(out_a[key]), np.asarray(out_b[key]), rtol=1e-11, atol=1e-12, equal_nan=True
+            np.asarray(out_a[key]),
+            np.asarray(out_b[key]),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )

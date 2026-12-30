@@ -94,7 +94,9 @@ def finalize_dataset_result(
         if (
             drop_grid_mapping
             and coord.ndim == 0
-            and is_grid_mapping_coord(cname_s, coord, referenced_names=referenced_grid_mappings)
+            and is_grid_mapping_coord(
+                cname_s, coord, referenced_names=referenced_grid_mappings
+            )
         ):
             continue
         extra_coords[cname_s] = coord
@@ -171,7 +173,9 @@ def dispatch_dataset_variables(
                     continue
                 if non_target_error is not None:
                     raise non_target_error(name_s, da)
-                raise ValueError(f"variable {name_s!r} is not eligible for transformation")
+                raise ValueError(
+                    f"variable {name_s!r} is not eligible for transformation"
+                )
 
         try:
             transformed = transform_var(name_s, da)
@@ -191,7 +195,9 @@ def dispatch_dataset_variables(
         out_vars[name_s] = transformed
 
     resolved_target = target_grid() if callable(target_grid) else target_grid
-    resolved_history = history_entry(selected) if callable(history_entry) else history_entry
+    resolved_history = (
+        history_entry(selected) if callable(history_entry) else history_entry
+    )
     return finalize_dataset_result(
         ds,
         out_vars,

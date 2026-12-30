@@ -35,7 +35,9 @@ if TYPE_CHECKING:
         CamsHygroscopicExtinction as CamsHygroscopicExtinction,
     )
 
-AerosolConstantsLike = Union["AerosolConstants", Mapping[str, float | int | Sequence[float]], None]
+AerosolConstantsLike = Union[
+    "AerosolConstants", Mapping[str, float | int | Sequence[float]], None
+]
 AerosolModelLike = Union["CamsHygroscopicExtinction", str, Mapping[str, Any], None]
 
 NUM_RH_BINS: int = 12
@@ -95,7 +97,13 @@ RSSDENS_RHTAB: tuple[float, ...] = (
     1111.6,
     1063.1,
 )
-SEA_SALT_SCHEMES: tuple[str, ...] = ("gong", "grythe2014", "albert2016", "tactic", "tactic_nosst")
+SEA_SALT_SCHEMES: tuple[str, ...] = (
+    "gong",
+    "grythe2014",
+    "albert2016",
+    "tactic",
+    "tactic_nosst",
+)
 DUST_EMISSION_SCHEMES: tuple[str, ...] = ("cy49r1", "tactic")
 
 __all__ = [
@@ -149,16 +157,31 @@ _DUST_EMISSION_ALIASES: dict[str, str] = {
 }
 
 _AERO_FIELD_ATTRS: dict[str, dict[str, str]] = {
-    "sea_salt_emission": {"units": "kg m-2 s-1", "long_name": "Sea-salt surface emission flux"},
+    "sea_salt_emission": {
+        "units": "kg m-2 s-1",
+        "long_name": "Sea-salt surface emission flux",
+    },
     "dust_emission_potential": {
         "units": "kg m-2 s-1",
         "long_name": "Desert dust surface emission potential",
     },
-    "extinction_m1": {"units": "m-1", "long_name": "550 nm aerosol extinction coefficient"},
+    "extinction_m1": {
+        "units": "m-1",
+        "long_name": "550 nm aerosol extinction coefficient",
+    },
     "aod_550": {"units": "1", "long_name": "Layer 550 nm aerosol optical depth"},
-    "ssa_550": {"units": "1", "long_name": "Layer 550 nm aerosol single-scattering albedo"},
-    "asymmetry_550": {"units": "1", "long_name": "Layer 550 nm aerosol asymmetry factor"},
-    "total_aod_550": {"units": "1", "long_name": "Column-integrated 550 nm aerosol optical depth"},
+    "ssa_550": {
+        "units": "1",
+        "long_name": "Layer 550 nm aerosol single-scattering albedo",
+    },
+    "asymmetry_550": {
+        "units": "1",
+        "long_name": "Layer 550 nm aerosol asymmetry factor",
+    },
+    "total_aod_550": {
+        "units": "1",
+        "long_name": "Column-integrated 550 nm aerosol optical depth",
+    },
     "backscatter_mol": {
         "units": "m-1 sr-1",
         "long_name": "532 nm molecular Rayleigh backscatter coefficient",
@@ -323,7 +346,14 @@ def diagnose_sea_salt_emission(
         keep_attrs=keep_attrs,
         budget=budget,
         policy=policy,
-        input_units=("wind_speed", "dimensionless", "dimensionless", "dimensionless", "temperature", None),
+        input_units=(
+            "wind_speed",
+            "dimensionless",
+            "dimensionless",
+            "dimensionless",
+            "temperature",
+            None,
+        ),
         input_names=("wind10", "lsm", "lake_cover", "sea_ice", "sst", "rh"),
     )
 
@@ -389,7 +419,8 @@ def diagnose_dust_emission_potential(
         out_name="dust_emission_potential",
         operator="diagnose_dust_emission_potential",
         history_op=_format_aero_history(
-            f"fullpos diagnose_dust_emission_potential(scheme={eff_scheme})", resolved_aero
+            f"fullpos diagnose_dust_emission_potential(scheme={eff_scheme})",
+            resolved_aero,
         ),
         resolved_constants=resolved_constants,
         chunks=chunks,
@@ -430,13 +461,17 @@ def _resolve_species_list(
 ) -> list[tuple[str, Any]]:
     has_kw = any(v is not None for v in kw_species.values())
     if species is not None and has_kw:
-        raise ValueError("pass either 'species' or individual species keyword arguments, not both")
+        raise ValueError(
+            "pass either 'species' or individual species keyword arguments, not both"
+        )
 
     if species is not None:
         if is_dataset(species):
             missing = [k for k in AERO_SPECIES_NAMES if k not in species.data_vars]
             if missing:
-                raise KeyError(f"Dataset species is missing aerosol variables: {missing}")
+                raise KeyError(
+                    f"Dataset species is missing aerosol variables: {missing}"
+                )
             return [(k, species[k]) for k in AERO_SPECIES_NAMES]
         if isinstance(species, Mapping):
             missing = [k for k in AERO_SPECIES_NAMES if k not in species]
@@ -490,7 +525,9 @@ def _run_aerosol_column_op(
         full_items=full_items,
         half_items=(),
         sfc_items=(),
-        kernel=lambda full, _half, _sfc: kernel([full[name] for name, _, _ in full_items]),
+        kernel=lambda full, _half, _sfc: kernel(
+            [full[name] for name, _, _ in full_items]
+        ),
         output_specs=out_specs,
         field_attrs=_AERO_FIELD_ATTRS,
         vertical_dim=vertical_dim,
@@ -509,7 +546,11 @@ def _run_aerosol_column_op(
         resolve_chunks_fn=resolve_leading_slab_chunks,
         input_units=input_units,
     )
-    return _apply_aero_dict_attrs(res, keep_attrs=keep_attrs) if is_dataarray(primary) else res
+    return (
+        _apply_aero_dict_attrs(res, keep_attrs=keep_attrs)
+        if is_dataarray(primary)
+        else res
+    )
 
 
 def diagnose_aerosol_optics_550nm(
@@ -948,9 +989,7 @@ class _AerosolDatasetMixin:
         if species is not None:
             resolved = _resolve_species_list(species, kw_species)
             return dict(resolved)
-        specs = tuple(
-            (kw_species[k], (k,), k) for k in AERO_SPECIES_NAMES
-        )
+        specs = tuple((kw_species[k], (k,), k) for k in AERO_SPECIES_NAMES)
         vals = self._resolve_ds(specs)
         return dict(zip(AERO_SPECIES_NAMES, vals, strict=False))
 
@@ -974,14 +1013,16 @@ class _AerosolDatasetMixin:
         policy: PlannerPolicy | None = None,
     ) -> Any:
         """Diagnose 3-bin OpenIFS sea-salt emissions from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (wind10, ("wind10", "si10", "u10"), "wind10"),
-            (lsm, ("lsm", "land_sea_mask"), "lsm"),
-            (lake_cover, ("lake_cover", "cl"), "lake_cover"),
-            (sea_ice, ("sea_ice", "ci", "siconc"), "sea_ice"),
-            (sst, ("sst", "tos"), "sst"),
-            (rh, ("rh", "r", "rh2m", "relative_humidity"), "rh"),
-        ))
+        req = self._resolve_ds(
+            (
+                (wind10, ("wind10", "si10", "u10"), "wind10"),
+                (lsm, ("lsm", "land_sea_mask"), "lsm"),
+                (lake_cover, ("lake_cover", "cl"), "lake_cover"),
+                (sea_ice, ("sea_ice", "ci", "siconc"), "sea_ice"),
+                (sst, ("sst", "tos"), "sst"),
+                (rh, ("rh", "r", "rh2m", "relative_humidity"), "rh"),
+            )
+        )
         return self._call_physics(
             "diagnose_sea_salt_emission",
             *req,
@@ -1023,16 +1064,18 @@ class _AerosolDatasetMixin:
         eff_scheme = _normalize_enum(
             scheme, "scheme", _DUST_EMISSION_ALIASES, "'cy49r1' or 'tactic'"
         )
-        req = self._resolve_ds((
-            (u_star, ("u_star", "ustar"), "u_star"),
-            (wind_gust, ("wind_gust", "fg10", "wind10"), "wind_gust"),
-            (bare_soil_frac, ("bare_soil_frac", "bare"), "bare_soil_frac"),
-            (clay_frac, ("clay_frac", "clay"), "clay_frac"),
-            (soil_moisture, ("soil_moisture", "swvl1"), "soil_moisture"),
-            (snow_depth, ("snow_depth", "sd"), "snow_depth"),
-            (z0m, ("z0m", "fsr"), "z0m"),
-            (rho_air, ("rho_air", "rho"), "rho_air"),
-        ))
+        req = self._resolve_ds(
+            (
+                (u_star, ("u_star", "ustar"), "u_star"),
+                (wind_gust, ("wind_gust", "fg10", "wind10"), "wind_gust"),
+                (bare_soil_frac, ("bare_soil_frac", "bare"), "bare_soil_frac"),
+                (clay_frac, ("clay_frac", "clay"), "clay_frac"),
+                (soil_moisture, ("soil_moisture", "swvl1"), "soil_moisture"),
+                (snow_depth, ("snow_depth", "sd"), "snow_depth"),
+                (z0m, ("z0m", "fsr"), "z0m"),
+                (rho_air, ("rho_air", "rho"), "rho_air"),
+            )
+        )
         resolved_sand = (
             self._resolve_optional_ds_candidates(
                 sand_frac, ("sand_frac", "sand", "paerdep"), "sand_frac"
@@ -1094,12 +1137,14 @@ class _AerosolDatasetMixin:
         policy: PlannerPolicy | None = None,
     ) -> dict[str, Any]:
         """Diagnose 550 nm aerosol optics from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure", "pres"), "p"),
-            (dp, ("dp", "dpres"), "dp"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (q, ("q", "specific_humidity", "hus"), "q"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure", "pres"), "p"),
+                (dp, ("dp", "dpres"), "dp"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (q, ("q", "specific_humidity", "hus"), "q"),
+            )
+        )
         sp_map = self._resolve_ds_species(
             species,
             {
@@ -1167,13 +1212,15 @@ class _AerosolDatasetMixin:
         policy: PlannerPolicy | None = None,
     ) -> dict[str, Any]:
         """Diagnose 532 nm lidar backscatter from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p, ("p", "pressure", "pres"), "p"),
-            (dp, ("dp", "dpres"), "dp"),
-            (dz, ("dz",), "dz"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (rh, ("rh", "r", "relative_humidity"), "rh"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p, ("p", "pressure", "pres"), "p"),
+                (dp, ("dp", "dpres"), "dp"),
+                (dz, ("dz",), "dz"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (rh, ("rh", "r", "relative_humidity"), "rh"),
+            )
+        )
         sp_map = self._resolve_ds_species(
             species,
             {

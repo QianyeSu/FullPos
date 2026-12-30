@@ -221,7 +221,9 @@ def _interpolate_data_array(
         operator_prefix="eta",
         extra_attrs=_ETA_EXTRA_ATTRS,
         history_line=_eta_history_line(request.levels),
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=TargetPressureSpec(kind="eta", levels=request.levels),
     )
 
@@ -259,7 +261,9 @@ def _interpolate_wind_pair(
         operator_name="eta_ppuv",
         extra_attrs=_ETA_EXTRA_ATTRS,
         history_line=_eta_history_line(request.levels),
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=TargetPressureSpec(kind="eta", levels=request.levels),
     )
 

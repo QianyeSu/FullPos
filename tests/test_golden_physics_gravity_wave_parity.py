@@ -86,7 +86,9 @@ def _arr(values: Any, dt: np.dtype[Any]) -> np.ndarray:
 
 
 def _u32_0idx(values_1b: Any) -> np.ndarray:
-    return np.ascontiguousarray(np.asarray(values_1b, dtype=np.int64) - 1, dtype=np.uint32)
+    return np.ascontiguousarray(
+        np.asarray(values_1b, dtype=np.int64) - 1, dtype=np.uint32
+    )
 
 
 def test_golden_gravity_wave_constants_and_levels_parity() -> None:
@@ -117,7 +119,16 @@ def test_golden_gravity_wave_constants_and_levels_parity() -> None:
 
     assert gc.nlaunchlev == int(sugwwms["nlaunchlev"])
     assert np.isclose(gc.gfluxlaun, float(sugwwms["gfluxlaun"]), rtol=1e-12, atol=0.0)
-    assert np.isclose(gc.gfluxlaun2, float(sugwwms["gfluxlaun2" if "gfluxlaun2" in sugwwms else "gfluxlaunl"][1] if "gfluxlaunl" in sugwwms else 0.0), rtol=1e-12, atol=0.0)
+    assert np.isclose(
+        gc.gfluxlaun2,
+        float(
+            sugwwms["gfluxlaun2" if "gfluxlaun2" in sugwwms else "gfluxlaunl"][1]
+            if "gfluxlaunl" in sugwwms
+            else 0.0
+        ),
+        rtol=1e-12,
+        atol=0.0,
+    )
     assert np.isclose(gc.gmstar_l1, float(sugwwms["gmstar_l"][0]), rtol=1e-12, atol=0.0)
     assert np.isclose(gc.gcstar, float(sugwwms["gcstar"]), rtol=1e-12, atol=0.0)
     assert gc.nslope == int(sugwwms["nslope"])
@@ -296,7 +307,16 @@ def test_golden_gwdrag_parity(dtype: type[np.floating[Any]]) -> None:
     ):
         gc = GravityWaveConstants(lphylin=lphylin, rlpdrag=rlpdrag)
         res = diagnose_sso_drag(
-            p_h, p, geom, t, u, v, phstd, pgamma, ptheta, psig,
+            p_h,
+            p,
+            geom,
+            t,
+            u,
+            v,
+            phstd,
+            pgamma,
+            ptheta,
+            psig,
             levels=levels,
             gwd_constants=gc,
             axis=0,
@@ -332,7 +352,16 @@ def test_golden_gwdrag_parity(dtype: type[np.floating[Any]]) -> None:
             np.testing.assert_array_equal(res["tau"], np.zeros_like(res["tau"]))
 
     res_nl = diagnose_sso_drag(
-        p_h, p, geom, t, u, v, phstd, pgamma, ptheta, psig,
+        p_h,
+        p,
+        geom,
+        t,
+        u,
+        v,
+        phstd,
+        pgamma,
+        ptheta,
+        psig,
         levels=levels,
         axis=0,
     )
@@ -368,7 +397,9 @@ def test_golden_gwdrag_wms_parity(dtype: type[np.floating[Any]]) -> None:
     atol_flux = 1e-6 if is_f32 else 1e-12
 
     nlaunch_0b = int(case["nlaunch_1b"]) - 1
-    levels = GwdLevels(nlaunch=nlaunch_0b, nlaunchl=[nlaunch_0b, nlaunch_0b, nlaunch_0b])
+    levels = GwdLevels(
+        nlaunch=nlaunch_0b, nlaunchl=[nlaunch_0b, nlaunch_0b, nlaunch_0b]
+    )
     klaunch_0b = int(case["klaunch"]) - 1
     ptstep = float(case["ptstep"])
 
@@ -397,7 +428,14 @@ def test_golden_gwdrag_wms_parity(dtype: type[np.floating[Any]]) -> None:
             lgacalc=bool(cfg["lgacalc"]),
         )
         res = diagnose_spectral_gwd(
-            t, u, v, p, p_h, geom, lat, gaw,
+            t,
+            u,
+            v,
+            p,
+            p_h,
+            geom,
+            lat,
+            gaw,
             precip=precip,
             stpreh=stpreh if cfg["lgindl"] else None,
             stphi=stphi if cfg["lgindl"] else None,
@@ -428,7 +466,9 @@ def test_golden_gwdrag_wms_parity(dtype: type[np.floating[Any]]) -> None:
 def test_golden_gwdrag_wmss_parity(dtype: type[np.floating[Any]]) -> None:
     if not _has_gwd_native():
         pytest.skip("compiled fullpos._fullpos_rs GWD extension not available")
-    GravityWaveConstants, GwdLevels, *_, diagnose_spectral_gwd_simplified = _import_gwd_api()
+    GravityWaveConstants, GwdLevels, *_, diagnose_spectral_gwd_simplified = (
+        _import_gwd_api()
+    )
 
     case = _load_cases()["spectral"]
     dt = np.dtype(dtype)
@@ -438,7 +478,9 @@ def test_golden_gwdrag_wmss_parity(dtype: type[np.floating[Any]]) -> None:
     atol_flux = 1e-6 if is_f32 else 1e-12
 
     nlaunch_0b = int(case["nlaunch_1b"]) - 1
-    levels = GwdLevels(nlaunch=nlaunch_0b, nlaunchl=[nlaunch_0b, nlaunch_0b, nlaunch_0b])
+    levels = GwdLevels(
+        nlaunch=nlaunch_0b, nlaunchl=[nlaunch_0b, nlaunch_0b, nlaunch_0b]
+    )
     ptstep = float(case["ptstep"])
 
     t = _arr(case["pt"], dt)
@@ -453,7 +495,14 @@ def test_golden_gwdrag_wmss_parity(dtype: type[np.floating[Any]]) -> None:
     for variant_name, gold in case["gwdrag_wmss_golden"].items():
         gc = GravityWaveConstants(lozpr=bool(gold["lozpr"]))
         res = diagnose_spectral_gwd_simplified(
-            t, u, v, p, p_h, geom, lat, gaw,
+            t,
+            u,
+            v,
+            p,
+            p_h,
+            geom,
+            lat,
+            gaw,
             levels=levels,
             ptstep=ptstep,
             gwd_constants=gc,
@@ -480,9 +529,14 @@ def test_golden_physics_gravity_wave_xarray_chunked_parity() -> None:
         pytest.skip("compiled fullpos._fullpos_rs GWD extension not available")
     xr = pytest.importorskip("xarray")
     pytest.importorskip("dask.array")
-    _, GwdLevels, *_, diagnose_sso_drag, diagnose_spectral_gwd, diagnose_spectral_gwd_simplified = (
-        _import_gwd_api()
-    )
+    (
+        _,
+        GwdLevels,
+        *_,
+        diagnose_sso_drag,
+        diagnose_spectral_gwd,
+        diagnose_spectral_gwd_simplified,
+    ) = _import_gwd_api()
 
     cases = _load_cases()
     sso = cases["sso"]
@@ -497,16 +551,36 @@ def test_golden_physics_gravity_wave_xarray_chunked_parity() -> None:
     col_chunks = {"column": 2}
 
     sso_res = diagnose_sso_drag(
-        xr.DataArray(np.asarray(sso["paph"], dtype=np.float64), dims=dims_half).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["pap"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["pgeo"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["pt"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["pu"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["pv"], dtype=np.float64), dims=dims_full).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["phstd"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["pgamma"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["ptheta"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks),
-        xr.DataArray(np.asarray(sso["psig"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks),
+        xr.DataArray(np.asarray(sso["paph"], dtype=np.float64), dims=dims_half).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["pap"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["pgeo"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["pt"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["pu"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["pv"], dtype=np.float64), dims=dims_full).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["phstd"], dtype=np.float64), dims=dims_sfc).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["pgamma"], dtype=np.float64), dims=dims_sfc).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["ptheta"], dtype=np.float64), dims=dims_sfc).chunk(
+            col_chunks
+        ),
+        xr.DataArray(np.asarray(sso["psig"], dtype=np.float64), dims=dims_sfc).chunk(
+            col_chunks
+        ),
         levels=sso_levels,
         vertical_dim="level",
         half_level_dim="half_level",
@@ -514,7 +588,11 @@ def test_golden_physics_gravity_wave_xarray_chunked_parity() -> None:
     )
     assert hasattr(sso_res["soteu"].data, "__dask_graph__")
     sso_gold = sso["gwdrag_golden"]["lphylin_false"]
-    for py_key, fort_key in (("soteu", "psoteu"), ("sotev", "psotev"), ("sobeta", "psobeta")):
+    for py_key, fort_key in (
+        ("soteu", "psoteu"),
+        ("sotev", "psotev"),
+        ("sobeta", "psobeta"),
+    ):
         np.testing.assert_allclose(
             sso_res[py_key].compute().values,
             np.asarray(sso_gold[fort_key], dtype=np.float64),
@@ -524,22 +602,49 @@ def test_golden_physics_gravity_wave_xarray_chunked_parity() -> None:
 
     spec = cases["spectral"]
     nlaunch_0b = int(spec["nlaunch_1b"]) - 1
-    spec_levels = GwdLevels(nlaunch=nlaunch_0b, nlaunchl=[nlaunch_0b, nlaunch_0b, nlaunch_0b])
+    spec_levels = GwdLevels(
+        nlaunch=nlaunch_0b, nlaunchl=[nlaunch_0b, nlaunch_0b, nlaunch_0b]
+    )
     klaunch_0b = int(spec["klaunch"]) - 1
     ptstep = float(spec["ptstep"])
 
-    t_da = xr.DataArray(np.asarray(spec["pt"], dtype=np.float64), dims=dims_full).chunk(col_chunks)
-    u_da = xr.DataArray(np.asarray(spec["pu"], dtype=np.float64), dims=dims_full).chunk(col_chunks)
-    v_da = xr.DataArray(np.asarray(spec["pv"], dtype=np.float64), dims=dims_full).chunk(col_chunks)
-    p_da = xr.DataArray(np.asarray(spec["pap"], dtype=np.float64), dims=dims_full).chunk(col_chunks)
-    ph_da = xr.DataArray(np.asarray(spec["paph"], dtype=np.float64), dims=dims_half).chunk(col_chunks)
-    g_da = xr.DataArray(np.asarray(spec["pgeo"], dtype=np.float64), dims=dims_full).chunk(col_chunks)
-    lat_da = xr.DataArray(np.asarray(spec["pgelat"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks)
-    gaw_da = xr.DataArray(np.asarray(spec["pgaw"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks)
-    prec_da = xr.DataArray(np.asarray(spec["pprecip"], dtype=np.float64), dims=dims_sfc).chunk(col_chunks)
+    t_da = xr.DataArray(np.asarray(spec["pt"], dtype=np.float64), dims=dims_full).chunk(
+        col_chunks
+    )
+    u_da = xr.DataArray(np.asarray(spec["pu"], dtype=np.float64), dims=dims_full).chunk(
+        col_chunks
+    )
+    v_da = xr.DataArray(np.asarray(spec["pv"], dtype=np.float64), dims=dims_full).chunk(
+        col_chunks
+    )
+    p_da = xr.DataArray(
+        np.asarray(spec["pap"], dtype=np.float64), dims=dims_full
+    ).chunk(col_chunks)
+    ph_da = xr.DataArray(
+        np.asarray(spec["paph"], dtype=np.float64), dims=dims_half
+    ).chunk(col_chunks)
+    g_da = xr.DataArray(
+        np.asarray(spec["pgeo"], dtype=np.float64), dims=dims_full
+    ).chunk(col_chunks)
+    lat_da = xr.DataArray(
+        np.asarray(spec["pgelat"], dtype=np.float64), dims=dims_sfc
+    ).chunk(col_chunks)
+    gaw_da = xr.DataArray(
+        np.asarray(spec["pgaw"], dtype=np.float64), dims=dims_sfc
+    ).chunk(col_chunks)
+    prec_da = xr.DataArray(
+        np.asarray(spec["pprecip"], dtype=np.float64), dims=dims_sfc
+    ).chunk(col_chunks)
 
     wms_res = diagnose_spectral_gwd(
-        t_da, u_da, v_da, p_da, ph_da, g_da, lat_da, gaw_da,
+        t_da,
+        u_da,
+        v_da,
+        p_da,
+        ph_da,
+        g_da,
+        lat_da,
+        gaw_da,
         precip=prec_da,
         levels=spec_levels,
         klaunch=klaunch_0b,
@@ -564,7 +669,14 @@ def test_golden_physics_gravity_wave_xarray_chunked_parity() -> None:
         )
 
     wmss_res = diagnose_spectral_gwd_simplified(
-        t_da, u_da, v_da, p_da, ph_da, g_da, lat_da, gaw_da,
+        t_da,
+        u_da,
+        v_da,
+        p_da,
+        ph_da,
+        g_da,
+        lat_da,
+        gaw_da,
         levels=spec_levels,
         ptstep=ptstep,
         vertical_dim="level",

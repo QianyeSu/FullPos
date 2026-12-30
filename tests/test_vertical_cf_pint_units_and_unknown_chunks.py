@@ -48,14 +48,18 @@ def _make_vertical_state(
     nlon: int = 5,
 ) -> dict[str, Any]:
     """Create a realistic synthetic hybrid-level atmospheric column state in SI units."""
-    ak = np.array([0.0, 5000.0, 15000.0, 20000.0, 15000.0, 5000.0, 0.0], dtype=np.float64)
+    ak = np.array(
+        [0.0, 5000.0, 15000.0, 20000.0, 15000.0, 5000.0, 0.0], dtype=np.float64
+    )
     bk = np.array([0.0, 0.0, 0.05, 0.25, 0.55, 0.82, 1.0], dtype=np.float64)
     tgt_ak = np.array([0.0, 8000.0, 18000.0, 12000.0, 4000.0, 0.0], dtype=np.float64)
     tgt_bk = np.array([0.0, 0.02, 0.20, 0.55, 0.85, 1.0], dtype=np.float64)
     pv_coeff = np.concatenate([ak, bk])
     rng = np.random.default_rng(seed)
 
-    t_np = np.linspace(215.0, 295.0, nlev)[:, None, None] + rng.uniform(-2.0, 2.0, (nlev, nlat, nlon))
+    t_np = np.linspace(215.0, 295.0, nlev)[:, None, None] + rng.uniform(
+        -2.0, 2.0, (nlev, nlat, nlon)
+    )
     q_np = np.clip(
         np.linspace(1e-5, 1.2e-2, nlev)[:, None, None]
         * (1.0 + 0.1 * rng.standard_normal((nlev, nlat, nlon))),
@@ -70,9 +74,12 @@ def _make_vertical_state(
     z_tgt_np = z_src_np + rng.uniform(-400.0, 800.0, (nlat, nlon))
     lats = np.linspace(60.0, 30.0, nlat)
     lons = np.linspace(0.0, 20.0, nlon)
-    corio_np = (2.0 * 7.2921150e-5 * np.sin(np.deg2rad(lats)))[:, None] * np.ones((1, nlon))
+    corio_np = (2.0 * 7.2921150e-5 * np.sin(np.deg2rad(lats)))[:, None] * np.ones(
+        (1, nlon)
+    )
     p3d_np = 0.5 * (
-        (ak[:-1] + ak[1:])[:, None, None] + (bk[:-1] + bk[1:])[:, None, None] * ps_np[None, :, :]
+        (ak[:-1] + ak[1:])[:, None, None]
+        + (bk[:-1] + bk[1:])[:, None, None] * ps_np[None, :, :]
     )
 
     coords_h = {"hybrid": np.arange(1, nlev + 1), "latitude": lats, "longitude": lons}
@@ -80,16 +87,56 @@ def _make_vertical_state(
     dims_h = ("hybrid", "latitude", "longitude")
     dims_s = ("latitude", "longitude")
 
-    t_si = xr.DataArray(t_np, dims=dims_h, coords=coords_h, name="t", attrs={"GRIB_pv": pv_coeff, "units": "K"})
-    q_si = xr.DataArray(q_np, dims=dims_h, coords=coords_h, name="q", attrs={"GRIB_pv": pv_coeff, "units": "kg kg-1"})
-    u_si = xr.DataArray(u_np, dims=dims_h, coords=coords_h, name="u", attrs={"GRIB_pv": pv_coeff, "units": "m s-1"})
-    v_si = xr.DataArray(v_np, dims=dims_h, coords=coords_h, name="v", attrs={"GRIB_pv": pv_coeff, "units": "m s-1"})
-    pv_si = xr.DataArray(pv_np, dims=dims_h, coords=coords_h, name="pv", attrs={"GRIB_pv": pv_coeff, "units": "K m2 kg-1 s-1"})
-    ps_si = xr.DataArray(ps_np, dims=dims_s, coords=coords_s, name="sp", attrs={"units": "Pa"})
-    z_src_si = xr.DataArray(z_src_np, dims=dims_s, coords=coords_s, name="z", attrs={"units": "m2 s-2"})
-    z_tgt_si = xr.DataArray(z_tgt_np, dims=dims_s, coords=coords_s, name="z", attrs={"units": "m2 s-2"})
-    corio_si = xr.DataArray(corio_np, dims=dims_s, coords=coords_s, name="coriolis", attrs={"units": "s-1"})
-    p3d_si = xr.DataArray(p3d_np, dims=dims_h, coords=coords_h, name="p", attrs={"units": "Pa"})
+    t_si = xr.DataArray(
+        t_np,
+        dims=dims_h,
+        coords=coords_h,
+        name="t",
+        attrs={"GRIB_pv": pv_coeff, "units": "K"},
+    )
+    q_si = xr.DataArray(
+        q_np,
+        dims=dims_h,
+        coords=coords_h,
+        name="q",
+        attrs={"GRIB_pv": pv_coeff, "units": "kg kg-1"},
+    )
+    u_si = xr.DataArray(
+        u_np,
+        dims=dims_h,
+        coords=coords_h,
+        name="u",
+        attrs={"GRIB_pv": pv_coeff, "units": "m s-1"},
+    )
+    v_si = xr.DataArray(
+        v_np,
+        dims=dims_h,
+        coords=coords_h,
+        name="v",
+        attrs={"GRIB_pv": pv_coeff, "units": "m s-1"},
+    )
+    pv_si = xr.DataArray(
+        pv_np,
+        dims=dims_h,
+        coords=coords_h,
+        name="pv",
+        attrs={"GRIB_pv": pv_coeff, "units": "K m2 kg-1 s-1"},
+    )
+    ps_si = xr.DataArray(
+        ps_np, dims=dims_s, coords=coords_s, name="sp", attrs={"units": "Pa"}
+    )
+    z_src_si = xr.DataArray(
+        z_src_np, dims=dims_s, coords=coords_s, name="z", attrs={"units": "m2 s-2"}
+    )
+    z_tgt_si = xr.DataArray(
+        z_tgt_np, dims=dims_s, coords=coords_s, name="z", attrs={"units": "m2 s-2"}
+    )
+    corio_si = xr.DataArray(
+        corio_np, dims=dims_s, coords=coords_s, name="coriolis", attrs={"units": "s-1"}
+    )
+    p3d_si = xr.DataArray(
+        p3d_np, dims=dims_h, coords=coords_h, name="p", attrs={"units": "Pa"}
+    )
 
     return {
         "ak": ak,
@@ -188,7 +235,9 @@ def test_height_targets_non_si_cf_units_eager_streaming_and_lazy(
         specific_humidity=non_si["q_gkg"],
         orography_geopotential=non_si["z_src_kj"],
     )
-    np.testing.assert_allclose(eager_cf.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        eager_cf.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     stream_cf = fp.vertical_interpolate(
         st["u_si"],
@@ -201,7 +250,9 @@ def test_height_targets_non_si_cf_units_eager_streaming_and_lazy(
         chunks={"latitude": 2},
         auto_stream=True,
     )
-    np.testing.assert_allclose(stream_cf.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        stream_cf.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     with _ComputeSpy() as spy:
         lazy_cf = fp.vertical_interpolate(
@@ -209,9 +260,15 @@ def test_height_targets_non_si_cf_units_eager_streaming_and_lazy(
             target=target,
             levels=levels,
             surface_pressure=non_si["ps_hpa"].chunk({"latitude": 2, "longitude": 5}),
-            temperature=non_si["t_c"].chunk({"hybrid": 3, "latitude": 2, "longitude": 5}),
-            specific_humidity=non_si["q_gkg"].chunk({"hybrid": 3, "latitude": 2, "longitude": 5}),
-            orography_geopotential=non_si["z_src_kj"].chunk({"latitude": 2, "longitude": 5}),
+            temperature=non_si["t_c"].chunk(
+                {"hybrid": 3, "latitude": 2, "longitude": 5}
+            ),
+            specific_humidity=non_si["q_gkg"].chunk(
+                {"hybrid": 3, "latitude": 2, "longitude": 5}
+            ),
+            orography_geopotential=non_si["z_src_kj"].chunk(
+                {"latitude": 2, "longitude": 5}
+            ),
         )
     assert spy.tasks_executed == 0
     assert is_dask_array(lazy_cf.data)
@@ -226,7 +283,9 @@ def test_apache_pressure_coupled_non_si_cf_units_and_attrs() -> None:
     non_si = _to_non_si_copies(st)
     levels = [50000.0, 85000.0, 105000.0]
 
-    ds_si = xr.Dataset({"t": st["t_si"], "u": st["u_si"], "v": st["v_si"], "q": st["q_si"]})
+    ds_si = xr.Dataset(
+        {"t": st["t_si"], "u": st["u_si"], "v": st["v_si"], "q": st["q_si"]}
+    )
     ds_cf = xr.Dataset(
         {"t": non_si["t_c"], "u": st["u_si"], "v": st["v_si"], "q": non_si["q_gkg"]}
     )
@@ -274,8 +333,14 @@ def test_apache_pressure_coupled_non_si_cf_units_and_attrs() -> None:
         assert res["t"].attrs["units"] == "K"
         assert res["q"].attrs["units"] == "kg kg-1"
         for var in ("t", "u", "v", "q"):
-            vals = res[var].data.compute() if is_dask_array(res[var].data) else res[var].values
-            np.testing.assert_allclose(vals, ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True)
+            vals = (
+                res[var].data.compute()
+                if is_dask_array(res[var].data)
+                else res[var].values
+            )
+            np.testing.assert_allclose(
+                vals, ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
 
 
 def test_apache_model_level_non_si_cf_units_and_attrs() -> None:
@@ -284,7 +349,9 @@ def test_apache_model_level_non_si_cf_units_and_attrs() -> None:
     non_si = _to_non_si_copies(st)
     g0 = 9.80665
 
-    ds_si = xr.Dataset({"t": st["t_si"], "u": st["u_si"], "v": st["v_si"], "q": st["q_si"]})
+    ds_si = xr.Dataset(
+        {"t": st["t_si"], "u": st["u_si"], "v": st["v_si"], "q": st["q_si"]}
+    )
     ds_cf = xr.Dataset(
         {"t": non_si["t_c"], "u": st["u_si"], "v": st["v_si"], "q": non_si["q_gkg"]}
     )
@@ -334,8 +401,14 @@ def test_apache_model_level_non_si_cf_units_and_attrs() -> None:
         assert res["t"].attrs["units"] == "K"
         assert res["q"].attrs["units"] == "kg kg-1"
         for var in ("t", "u", "v", "q"):
-            vals = res[var].data.compute() if is_dask_array(res[var].data) else res[var].values
-            np.testing.assert_allclose(vals, ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True)
+            vals = (
+                res[var].data.compute()
+                if is_dask_array(res[var].data)
+                else res[var].values
+            )
+            np.testing.assert_allclose(
+                vals, ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
 
 
 def test_potential_vorticity_pvu_units_eager_streaming_and_lazy() -> None:
@@ -376,14 +449,20 @@ def test_potential_vorticity_pvu_units_eager_streaming_and_lazy() -> None:
             target="potential_vorticity",
             levels=levels,
             surface_pressure=non_si["ps_hpa"].chunk({"latitude": 2, "longitude": 5}),
-            potential_vorticity=non_si["pv_pvu"].chunk({"hybrid": 3, "latitude": 2, "longitude": 5}),
+            potential_vorticity=non_si["pv_pvu"].chunk(
+                {"hybrid": 3, "latitude": 2, "longitude": 5}
+            ),
             coriolis=st["corio_si"].chunk({"latitude": 2, "longitude": 5}),
         )
     assert spy.tasks_executed == 0
     assert is_dask_array(got_lazy.data)
 
-    np.testing.assert_allclose(got_eager.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(got_stream.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_eager.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        got_stream.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
     np.testing.assert_allclose(
         got_lazy.data.compute(), ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
     )
@@ -420,7 +499,9 @@ def test_single_field_temperature_and_remap_927_non_si_cf_units() -> None:
     assert spy.tasks_executed == 0
     assert got_t_eager.attrs["units"] == "K"
     assert got_t_lazy.attrs["units"] == "K"
-    np.testing.assert_allclose(got_t_eager.values, ref_t.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_t_eager.values, ref_t.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
     np.testing.assert_allclose(
         got_t_lazy.data.compute(), ref_t.values, rtol=1e-11, atol=1e-12, equal_nan=True
     )
@@ -462,7 +543,11 @@ def test_single_field_temperature_and_remap_927_non_si_cf_units() -> None:
     assert remap_cf["z"].attrs["units"] == "m2 s-2"
     for var in ("t", "u", "v", "q", "sp", "z"):
         np.testing.assert_allclose(
-            remap_cf[var].values, remap_ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            remap_cf[var].values,
+            remap_ref[var].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -508,17 +593,23 @@ def test_diagnose_relative_humidity_pint_dask_pressure_lazy_and_accurate() -> No
         da.from_array(st["p3d_np"] / 100.0, chunks=(3, 2, 5)),
         "hPa",
     )
-    rh_ref = fp.diagnose_relative_humidity(st["t_si"], st["q_si"], pressure=st["p3d_np"])
+    rh_ref = fp.diagnose_relative_humidity(
+        st["t_si"], st["q_si"], pressure=st["p3d_np"]
+    )
 
     with _ComputeSpy() as spy:
-        rh_got = fp.diagnose_relative_humidity(st["t_si"], st["q_si"], pressure=p_pint_dask_hpa)
+        rh_got = fp.diagnose_relative_humidity(
+            st["t_si"], st["q_si"], pressure=p_pint_dask_hpa
+        )
     assert spy.tasks_executed == 0
     assert hasattr(rh_got.data, "magnitude")
     assert hasattr(rh_got.data, "units")
     assert is_dask_array(rh_got.data.magnitude)
 
     got_vals = rh_got.data.magnitude.compute()
-    np.testing.assert_allclose(got_vals, rh_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_vals, rh_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
 def test_sibling_pint_dask_inputs_preserve_units_and_laziness() -> None:
@@ -548,11 +639,17 @@ def test_sibling_pint_dask_inputs_preserve_units_and_laziness() -> None:
     assert spy.tasks_executed == 0
     assert is_dask_array(lazy_cons.data)
     np.testing.assert_allclose(
-        lazy_cons.data.compute(), ref_cons.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        lazy_cons.data.compute(),
+        ref_cons.values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     # 2. model_level APACHE with Pint-wrapped Dask orographies in kJ kg-1
-    ds_si = xr.Dataset({"t": st["t_si"], "u": st["u_si"], "v": st["v_si"], "q": st["q_si"]})
+    ds_si = xr.Dataset(
+        {"t": st["t_si"], "u": st["u_si"], "v": st["v_si"], "q": st["q_si"]}
+    )
     ref_ml = fp.vertical_interpolate(
         ds_si,
         target="model_level",
@@ -561,8 +658,12 @@ def test_sibling_pint_dask_inputs_preserve_units_and_laziness() -> None:
         source_orography=st["z_src_si"],
         target_orography=st["z_tgt_si"],
     )
-    oro1_pint_dask = ureg.Quantity(da.from_array(st["z_src_np"] / 1000.0, chunks=(2, 5)), "kJ / kg")
-    oro2_pint_dask = ureg.Quantity(da.from_array(st["z_tgt_np"] / 1000.0, chunks=(2, 5)), "kJ / kg")
+    oro1_pint_dask = ureg.Quantity(
+        da.from_array(st["z_src_np"] / 1000.0, chunks=(2, 5)), "kJ / kg"
+    )
+    oro2_pint_dask = ureg.Quantity(
+        da.from_array(st["z_tgt_np"] / 1000.0, chunks=(2, 5)), "kJ / kg"
+    )
     with _ComputeSpy() as spy:
         lazy_ml = fp.vertical_interpolate(
             ds_si.chunk({"hybrid": 3, "latitude": 2, "longitude": 5}),
@@ -575,19 +676,27 @@ def test_sibling_pint_dask_inputs_preserve_units_and_laziness() -> None:
     assert spy.tasks_executed == 0
     assert is_dask_array(lazy_ml["t"].data)
     np.testing.assert_allclose(
-        lazy_ml["t"].data.compute(), ref_ml["t"].values, rtol=1e-11, atol=1e-12, equal_nan=True
+        lazy_ml["t"].data.compute(),
+        ref_ml["t"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     # 3. _physics/pbl diagnose_tofd with Pint-wrapped Dask sigflt (3-D sliced to 2-D)
     from fullpos.physics import diagnose_tofd
 
-    geom_np = np.linspace(120000.0, 2000.0, st["t_np"].shape[0])[:, None, None] * np.ones((1, 4, 5))
+    geom_np = np.linspace(120000.0, 2000.0, st["t_np"].shape[0])[
+        :, None, None
+    ] * np.ones((1, 4, 5))
     sigflt_np = np.full(st["t_np"].shape, 50.0, dtype=np.float64)
     u_da = xr.DataArray(st["u_np"], dims=("level", "y", "x"), attrs={"units": "m s-1"})
     v_da = xr.DataArray(st["v_np"], dims=("level", "y", "x"), attrs={"units": "m s-1"})
     geom_da = xr.DataArray(geom_np, dims=("level", "y", "x"), attrs={"units": "m2 s-2"})
     sigflt_ref = diagnose_tofd(u_da, v_da, geom_da, sigflt_np[0])
-    sigflt_pint_dask = ureg.Quantity(da.from_array(sigflt_np / 1000.0, chunks=(3, 2, 5)), "km")
+    sigflt_pint_dask = ureg.Quantity(
+        da.from_array(sigflt_np / 1000.0, chunks=(3, 2, 5)), "km"
+    )
     with _ComputeSpy() as spy:
         tofd_lazy = diagnose_tofd(
             u_da.chunk({"level": 3, "y": 2, "x": 5}),
@@ -622,7 +731,9 @@ def _make_unknown_chunk_state(st: dict[str, Any]) -> dict[str, xr.DataArray]:
 
     def _unk3d(arr: np.ndarray, name: str, extra: dict[str, Any]) -> xr.DataArray:
         d = da.from_array(arr, chunks=(2, 2, 5))[:, mask_y, :]
-        return xr.DataArray(d, dims=("hybrid", "y", "x"), coords=h_coord, name=name, attrs=extra)
+        return xr.DataArray(
+            d, dims=("hybrid", "y", "x"), coords=h_coord, name=name, attrs=extra
+        )
 
     def _unk2d(arr: np.ndarray, name: str, extra: dict[str, Any]) -> xr.DataArray:
         d = da.from_array(arr, chunks=(2, 5))[mask_y, :]
@@ -652,64 +763,146 @@ def test_unknown_chunk_vertical_diagnostics_and_interpolation_parity() -> None:
     nlev = st["t_np"].shape[0]
     h_coord = {"hybrid": np.arange(1, nlev + 1)}
     pv_attrs = {"GRIB_pv": st["pv_coeff"]}
-    t_e = xr.DataArray(st["t_np"], dims=("hybrid", "y", "x"), coords=h_coord, name="t", attrs={**pv_attrs, "units": "K"})
-    q_e = xr.DataArray(st["q_np"], dims=("hybrid", "y", "x"), coords=h_coord, name="q", attrs={**pv_attrs, "units": "kg kg-1"})
-    u_e = xr.DataArray(st["u_np"], dims=("hybrid", "y", "x"), coords=h_coord, name="u", attrs={**pv_attrs, "units": "m s-1"})
-    v_e = xr.DataArray(st["v_np"], dims=("hybrid", "y", "x"), coords=h_coord, name="v", attrs={**pv_attrs, "units": "m s-1"})
-    pv_e = xr.DataArray(st["pv_np"], dims=("hybrid", "y", "x"), coords=h_coord, name="pv", attrs={**pv_attrs, "units": "K m2 kg-1 s-1"})
-    p3d_e = xr.DataArray(st["p3d_np"], dims=("hybrid", "y", "x"), coords=h_coord, name="p", attrs={"units": "Pa"})
+    t_e = xr.DataArray(
+        st["t_np"],
+        dims=("hybrid", "y", "x"),
+        coords=h_coord,
+        name="t",
+        attrs={**pv_attrs, "units": "K"},
+    )
+    q_e = xr.DataArray(
+        st["q_np"],
+        dims=("hybrid", "y", "x"),
+        coords=h_coord,
+        name="q",
+        attrs={**pv_attrs, "units": "kg kg-1"},
+    )
+    u_e = xr.DataArray(
+        st["u_np"],
+        dims=("hybrid", "y", "x"),
+        coords=h_coord,
+        name="u",
+        attrs={**pv_attrs, "units": "m s-1"},
+    )
+    v_e = xr.DataArray(
+        st["v_np"],
+        dims=("hybrid", "y", "x"),
+        coords=h_coord,
+        name="v",
+        attrs={**pv_attrs, "units": "m s-1"},
+    )
+    pv_e = xr.DataArray(
+        st["pv_np"],
+        dims=("hybrid", "y", "x"),
+        coords=h_coord,
+        name="pv",
+        attrs={**pv_attrs, "units": "K m2 kg-1 s-1"},
+    )
+    p3d_e = xr.DataArray(
+        st["p3d_np"],
+        dims=("hybrid", "y", "x"),
+        coords=h_coord,
+        name="p",
+        attrs={"units": "Pa"},
+    )
     sp_e = xr.DataArray(st["ps_np"], dims=("y", "x"), name="sp", attrs={"units": "Pa"})
-    z_src_e = xr.DataArray(st["z_src_np"], dims=("y", "x"), name="z", attrs={"units": "m2 s-2"})
-    z_tgt_e = xr.DataArray(st["z_tgt_np"], dims=("y", "x"), name="z", attrs={"units": "m2 s-2"})
-    corio_e = xr.DataArray(st["corio_np"], dims=("y", "x"), name="coriolis", attrs={"units": "s-1"})
+    z_src_e = xr.DataArray(
+        st["z_src_np"], dims=("y", "x"), name="z", attrs={"units": "m2 s-2"}
+    )
+    z_tgt_e = xr.DataArray(
+        st["z_tgt_np"], dims=("y", "x"), name="z", attrs={"units": "m2 s-2"}
+    )
+    corio_e = xr.DataArray(
+        st["corio_np"], dims=("y", "x"), name="coriolis", attrs={"units": "s-1"}
+    )
 
     # 1. diagnose_relative_humidity (DataArray pressure and raw Dask pressure)
     rh_ref = fp.diagnose_relative_humidity(t_e, q_e, pressure=p3d_e)
     with _ComputeSpy() as spy:
-        rh_unk_da = fp.diagnose_relative_humidity(unk["t"], unk["q"], pressure=unk["p3d"])
-        rh_unk_raw = fp.diagnose_relative_humidity(unk["t"], unk["q"], pressure=unk["p3d"].data)
+        rh_unk_da = fp.diagnose_relative_humidity(
+            unk["t"], unk["q"], pressure=unk["p3d"]
+        )
+        rh_unk_raw = fp.diagnose_relative_humidity(
+            unk["t"], unk["q"], pressure=unk["p3d"].data
+        )
     assert spy.tasks_executed == 0
     assert is_dask_array(rh_unk_da.data) and is_dask_array(rh_unk_raw.data)
-    np.testing.assert_allclose(rh_unk_da.data.compute(), rh_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(rh_unk_raw.data.compute(), rh_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        rh_unk_da.data.compute(), rh_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        rh_unk_raw.data.compute(), rh_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # 2. diagnose_geopotential
     gh_ref = fp.diagnose_geopotential(
-        t_e, levels=[50000.0, 85000.0], surface_pressure=sp_e, orography_geopotential=z_src_e, specific_humidity=q_e
+        t_e,
+        levels=[50000.0, 85000.0],
+        surface_pressure=sp_e,
+        orography_geopotential=z_src_e,
+        specific_humidity=q_e,
     )
     with _ComputeSpy() as spy:
         gh_unk = fp.diagnose_geopotential(
-            unk["t"], levels=[50000.0, 85000.0], surface_pressure=unk["sp"], orography_geopotential=unk["z_src"], specific_humidity=unk["q"]
+            unk["t"],
+            levels=[50000.0, 85000.0],
+            surface_pressure=unk["sp"],
+            orography_geopotential=unk["z_src"],
+            specific_humidity=unk["q"],
         )
     assert spy.tasks_executed == 0
     assert is_dask_array(gh_unk.data)
-    np.testing.assert_allclose(gh_unk.data.compute(), gh_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        gh_unk.data.compute(), gh_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # 3. diagnose_srh (default fpstrmm and explicit scalar storm motion)
     srh_ref = fp.diagnose_srh(
         u_e, v_e, orography_geopotential=z_src_e, temperature=t_e, surface_pressure=sp_e
     )
     srh_exp_ref = fp.diagnose_srh(
-        u_e, v_e, orography_geopotential=z_src_e, temperature=t_e, surface_pressure=sp_e,
-        storm_u=4.0, storm_v=1.5,
+        u_e,
+        v_e,
+        orography_geopotential=z_src_e,
+        temperature=t_e,
+        surface_pressure=sp_e,
+        storm_u=4.0,
+        storm_v=1.5,
     )
     with _ComputeSpy() as spy:
         srh_unk = fp.diagnose_srh(
-            unk["u"], unk["v"], orography_geopotential=unk["z_src"], temperature=unk["t"], surface_pressure=unk["sp"]
+            unk["u"],
+            unk["v"],
+            orography_geopotential=unk["z_src"],
+            temperature=unk["t"],
+            surface_pressure=unk["sp"],
         )
         srh_exp_unk = fp.diagnose_srh(
-            unk["u"], unk["v"], orography_geopotential=unk["z_src"], temperature=unk["t"], surface_pressure=unk["sp"],
-            storm_u=4.0, storm_v=1.5,
+            unk["u"],
+            unk["v"],
+            orography_geopotential=unk["z_src"],
+            temperature=unk["t"],
+            surface_pressure=unk["sp"],
+            storm_u=4.0,
+            storm_v=1.5,
         )
     assert spy.tasks_executed == 0
     for key in ("srh", "storm_u", "storm_v"):
         assert is_dask_array(srh_unk[key].data)
         assert is_dask_array(srh_exp_unk[key].data)
         np.testing.assert_allclose(
-            srh_unk[key].data.compute(), srh_ref[key].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            srh_unk[key].data.compute(),
+            srh_ref[key].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
         np.testing.assert_allclose(
-            srh_exp_unk[key].data.compute(), srh_exp_ref[key].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            srh_exp_unk[key].data.compute(),
+            srh_exp_ref[key].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
     # 4. vertical_interpolate across all targets
@@ -721,23 +914,55 @@ def test_unknown_chunk_vertical_diagnostics_and_interpolation_parity() -> None:
         ),
         (
             "height_above_sea",
-            {"levels": [1500.0, 3000.0], "temperature": t_e, "specific_humidity": q_e, "orography_geopotential": z_src_e},
-            {"levels": [1500.0, 3000.0], "temperature": unk["t"], "specific_humidity": unk["q"], "orography_geopotential": unk["z_src"]},
+            {
+                "levels": [1500.0, 3000.0],
+                "temperature": t_e,
+                "specific_humidity": q_e,
+                "orography_geopotential": z_src_e,
+            },
+            {
+                "levels": [1500.0, 3000.0],
+                "temperature": unk["t"],
+                "specific_humidity": unk["q"],
+                "orography_geopotential": unk["z_src"],
+            },
         ),
         (
             "height_above_orography",
-            {"levels": [500.0, 1500.0], "temperature": t_e, "specific_humidity": q_e, "orography_geopotential": z_src_e},
-            {"levels": [500.0, 1500.0], "temperature": unk["t"], "specific_humidity": unk["q"], "orography_geopotential": unk["z_src"]},
+            {
+                "levels": [500.0, 1500.0],
+                "temperature": t_e,
+                "specific_humidity": q_e,
+                "orography_geopotential": z_src_e,
+            },
+            {
+                "levels": [500.0, 1500.0],
+                "temperature": unk["t"],
+                "specific_humidity": unk["q"],
+                "orography_geopotential": unk["z_src"],
+            },
         ),
         (
             "flight_level",
-            {"levels": [50.0, 150.0], "temperature": t_e, "orography_geopotential": z_src_e},
-            {"levels": [50.0, 150.0], "temperature": unk["t"], "orography_geopotential": unk["z_src"]},
+            {
+                "levels": [50.0, 150.0],
+                "temperature": t_e,
+                "orography_geopotential": z_src_e,
+            },
+            {
+                "levels": [50.0, 150.0],
+                "temperature": unk["t"],
+                "orography_geopotential": unk["z_src"],
+            },
         ),
         (
             "potential_temperature",
             {"levels": [300.0, 320.0], "temperature": t_e, "specific_humidity": q_e},
-            {"levels": [300.0, 320.0], "temperature": unk["t"], "specific_humidity": unk["q"]},
+            {
+                "levels": [300.0, 320.0],
+                "temperature": unk["t"],
+                "specific_humidity": unk["q"],
+            },
         ),
         (
             "temperature",
@@ -746,8 +971,16 @@ def test_unknown_chunk_vertical_diagnostics_and_interpolation_parity() -> None:
         ),
         (
             "potential_vorticity",
-            {"levels": [1.5e-6, 2.0e-6], "potential_vorticity": pv_e, "coriolis": corio_e},
-            {"levels": [1.5e-6, 2.0e-6], "potential_vorticity": unk["pv"], "coriolis": unk["corio"]},
+            {
+                "levels": [1.5e-6, 2.0e-6],
+                "potential_vorticity": pv_e,
+                "coriolis": corio_e,
+            },
+            {
+                "levels": [1.5e-6, 2.0e-6],
+                "potential_vorticity": unk["pv"],
+                "coriolis": unk["corio"],
+            },
         ),
         (
             "model_level",
@@ -757,9 +990,13 @@ def test_unknown_chunk_vertical_diagnostics_and_interpolation_parity() -> None:
     ]
     for target, e_kw, u_kw in cases:
         eff_u_kw = e_kw if not u_kw else u_kw
-        ref_v = fp.vertical_interpolate(u_e, target=target, surface_pressure=sp_e, **e_kw)
+        ref_v = fp.vertical_interpolate(
+            u_e, target=target, surface_pressure=sp_e, **e_kw
+        )
         with _ComputeSpy() as spy:
-            unk_v = fp.vertical_interpolate(unk["u"], target=target, surface_pressure=unk["sp"], **eff_u_kw)
+            unk_v = fp.vertical_interpolate(
+                unk["u"], target=target, surface_pressure=unk["sp"], **eff_u_kw
+            )
         assert spy.tasks_executed == 0, target
         assert is_dask_array(unk_v.data), target
         np.testing.assert_allclose(
@@ -780,31 +1017,55 @@ def test_unknown_chunk_vertical_diagnostics_and_interpolation_parity() -> None:
         {"t": unk["t"], "u": unk["u"], "v": unk["v"], "q": unk["q"]},
     )
     ap_p_ref = fp.vertical_interpolate(
-        ds_e, target="pressure", levels=[50000.0, 85000.0], surface_pressure=sp_e,
-        source_orography=z_src_e, target_orography=z_tgt_e,
+        ds_e,
+        target="pressure",
+        levels=[50000.0, 85000.0],
+        surface_pressure=sp_e,
+        source_orography=z_src_e,
+        target_orography=z_tgt_e,
     )
     ap_ml_ref = fp.vertical_interpolate(
-        ds_e, target="model_level", target_hybrid_coefficients=(st["tgt_ak"], st["tgt_bk"]),
-        surface_pressure=sp_e, source_orography=z_src_e, target_orography=z_tgt_e,
+        ds_e,
+        target="model_level",
+        target_hybrid_coefficients=(st["tgt_ak"], st["tgt_bk"]),
+        surface_pressure=sp_e,
+        source_orography=z_src_e,
+        target_orography=z_tgt_e,
     )
     with _ComputeSpy() as spy:
         ap_p_unk = fp.vertical_interpolate(
-            ds_unk, target="pressure", levels=[50000.0, 85000.0], surface_pressure=unk["sp"],
-            source_orography=unk["z_src"], target_orography=unk["z_tgt"],
+            ds_unk,
+            target="pressure",
+            levels=[50000.0, 85000.0],
+            surface_pressure=unk["sp"],
+            source_orography=unk["z_src"],
+            target_orography=unk["z_tgt"],
         )
         ap_ml_unk = fp.vertical_interpolate(
-            ds_unk, target="model_level", target_hybrid_coefficients=(st["tgt_ak"], st["tgt_bk"]),
-            surface_pressure=unk["sp"], source_orography=unk["z_src"], target_orography=unk["z_tgt"],
+            ds_unk,
+            target="model_level",
+            target_hybrid_coefficients=(st["tgt_ak"], st["tgt_bk"]),
+            surface_pressure=unk["sp"],
+            source_orography=unk["z_src"],
+            target_orography=unk["z_tgt"],
         )
     assert spy.tasks_executed == 0
     for var in ("t", "u", "v", "q"):
         assert is_dask_array(ap_p_unk[var].data)
         assert is_dask_array(ap_ml_unk[var].data)
         np.testing.assert_allclose(
-            ap_p_unk[var].data.compute(), ap_p_ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            ap_p_unk[var].data.compute(),
+            ap_p_ref[var].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
         np.testing.assert_allclose(
-            ap_ml_unk[var].data.compute(), ap_ml_ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            ap_ml_unk[var].data.compute(),
+            ap_ml_ref[var].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -853,13 +1114,20 @@ def test_unknown_chunk_eager_streaming_apis_raise_actionable_dimension_error() -
         fp.column_integral(unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"])
     with pytest.raises(FullposDimensionError, match=pattern):
         fp.column_integral(
-            unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"], auto_stream=False
+            unk["t"],
+            hybrid_coefficients=hc,
+            surface_pressure=unk["sp"],
+            auto_stream=False,
         )
     with pytest.raises(FullposDimensionError, match=pattern):
         fp.diagnose_tcwv(unk["q"], hybrid_coefficients=hc, surface_pressure=unk["sp"])
     with pytest.raises(FullposDimensionError, match=pattern):
         fp.diagnose_ivt(
-            unk["q"], unk["u"], unk["v"], hybrid_coefficients=hc, surface_pressure=unk["sp"]
+            unk["q"],
+            unk["u"],
+            unk["v"],
+            hybrid_coefficients=hc,
+            surface_pressure=unk["sp"],
         )
     with pytest.raises(FullposDimensionError, match=pattern):
         fp.diagnose_column_energy(
@@ -875,15 +1143,22 @@ def test_unknown_chunk_eager_streaming_apis_raise_actionable_dimension_error() -
             unk["t"], unk["q"], hybrid_coefficients=hc, surface_pressure=unk["sp"]
         )
     with pytest.raises(FullposDimensionError, match=pattern):
-        fp.diagnose_wet_bulb_potential_temperature(unk["t"], unk["q"], pressure=unk["p3d"])
+        fp.diagnose_wet_bulb_potential_temperature(
+            unk["t"], unk["q"], pressure=unk["p3d"]
+        )
     with pytest.raises(FullposDimensionError, match=pattern):
         fp.diagnose_tropopause(unk["t"], pressure=unk["p3d"])
     with pytest.raises(FullposDimensionError, match=pattern):
         fp.diagnose_tropopause(
-            unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"], auto_stream=False
+            unk["t"],
+            hybrid_coefficients=hc,
+            surface_pressure=unk["sp"],
+            auto_stream=False,
         )
     with pytest.raises(FullposDimensionError, match=pattern):
-        fp.diagnose_tropopause(unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"])
+        fp.diagnose_tropopause(
+            unk["t"], hybrid_coefficients=hc, surface_pressure=unk["sp"]
+        )
     with pytest.raises(FullposDimensionError, match=pattern):
         fp.diagnose_msl(
             unk["sp"],
@@ -950,7 +1225,11 @@ def test_conservative_remap_pint_dask_values_and_pressure_lazy_parity() -> None:
     assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught_da)
     assert hasattr(got_da.data, "magnitude") and is_dask_array(got_da.data.magnitude)
     np.testing.assert_allclose(
-        got_da.data.magnitude.compute(), ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        got_da.data.magnitude.compute(),
+        ref_da.values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
     )
 
 
@@ -975,7 +1254,9 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
     q_np = np.full((nlev, nlat, nlon), 5e-3, dtype=np.float64)
     u_np = np.full((nlev, nlat, nlon), 10.0, dtype=np.float64)
     v_np = np.zeros((nlev, nlat, nlon), dtype=np.float64)
-    t_np = np.linspace(230.0, 290.0, nlev, dtype=np.float64)[:, None, None] * np.ones((1, nlat, nlon))
+    t_np = np.linspace(230.0, 290.0, nlev, dtype=np.float64)[:, None, None] * np.ones(
+        (1, nlat, nlon)
+    )
     orog_np = np.full((nlat, nlon), 1500.0, dtype=np.float64)
     orog_pint_kj = ureg.Quantity(orog_np / 1000.0, "kJ / kg")
 
@@ -990,7 +1271,9 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
         warnings.simplefilter("always")
 
         # 1. column_integral (full + bounded p_top/p_bottom + streaming + Pint-Dask ps)
-        ci_ref = fp.column_integral(ones_np, hybrid_coefficients=hc, surface_pressure=ps_pa, axis=0)
+        ci_ref = fp.column_integral(
+            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pa, axis=0
+        )
         ci_raw_np = fp.column_integral(
             ones_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, axis=0
         )
@@ -998,7 +1281,11 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
             ones_np, hybrid_coefficients=hc, surface_pressure=ps_pint_dask, axis=0
         )
         ci_raw_stream = fp.column_integral(
-            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, axis=0, auto_stream=True
+            ones_np,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+            axis=0,
+            auto_stream=True,
         )
         ci_da_np = fp.column_integral(
             ones_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np
@@ -1006,7 +1293,13 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
         ci_da_dask = fp.column_integral(
             ones_da, hybrid_coefficients=hc, surface_pressure=ps_pint_dask
         )
-        for got in (ci_raw_np, ci_raw_dask, ci_raw_stream, ci_da_np.values, ci_da_dask.values):
+        for got in (
+            ci_raw_np,
+            ci_raw_dask,
+            ci_raw_stream,
+            ci_da_np.values,
+            ci_da_dask.values,
+        ):
             np.testing.assert_allclose(got, ci_ref, rtol=1e-11, atol=1e-12)
 
         ci_bnd_ref = fp.column_integral(
@@ -1037,10 +1330,18 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
 
         # 2. column_cumsum (raw + streaming + DataArray + Pint p_top)
         cs_ref = fp.column_cumsum(
-            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pa, p_top=p_top_pa, axis=0
+            ones_np,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pa,
+            p_top=p_top_pa,
+            axis=0,
         )
         cs_raw = fp.column_cumsum(
-            ones_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, p_top=p_top_pint, axis=0
+            ones_np,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+            p_top=p_top_pint,
+            axis=0,
         )
         cs_stream = fp.column_cumsum(
             ones_np,
@@ -1051,17 +1352,24 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
             auto_stream=True,
         )
         cs_da = fp.column_cumsum(
-            ones_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np, p_top=p_top_pint
+            ones_da,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+            p_top=p_top_pint,
         )
         for got in (cs_raw, cs_stream, cs_da.values):
             np.testing.assert_allclose(got, cs_ref, rtol=1e-11, atol=1e-12)
 
         # 3. diagnose_tcwv (raw + DataArray)
-        tcwv_ref = fp.diagnose_tcwv(q_np, hybrid_coefficients=hc, surface_pressure=ps_pa, axis=0)
+        tcwv_ref = fp.diagnose_tcwv(
+            q_np, hybrid_coefficients=hc, surface_pressure=ps_pa, axis=0
+        )
         tcwv_raw = fp.diagnose_tcwv(
             q_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, axis=0
         )
-        tcwv_da = fp.diagnose_tcwv(q_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np)
+        tcwv_da = fp.diagnose_tcwv(
+            q_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np
+        )
         np.testing.assert_allclose(tcwv_raw, tcwv_ref, rtol=1e-11, atol=1e-12)
         np.testing.assert_allclose(tcwv_da.values, tcwv_ref, rtol=1e-11, atol=1e-12)
 
@@ -1070,13 +1378,20 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
             q_np, u_np, v_np, hybrid_coefficients=hc, surface_pressure=ps_pa, axis=0
         )
         ivt_raw = fp.diagnose_ivt(
-            q_np, u_np, v_np, hybrid_coefficients=hc, surface_pressure=ps_pint_np, axis=0
+            q_np,
+            u_np,
+            v_np,
+            hybrid_coefficients=hc,
+            surface_pressure=ps_pint_np,
+            axis=0,
         )
         ivt_da = fp.diagnose_ivt(
             q_da, u_da, v_da, hybrid_coefficients=hc, surface_pressure=ps_pint_np
         )
         np.testing.assert_allclose(ivt_raw[2], ivt_ref[2], rtol=1e-11, atol=1e-12)
-        np.testing.assert_allclose(ivt_da["ivt"].values, ivt_ref[2], rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            ivt_da["ivt"].values, ivt_ref[2], rtol=1e-11, atol=1e-12
+        )
 
         # 5. diagnose_column_energy (raw + DataArray + Pint orography)
         ce_ref = fp.diagnose_column_energy(
@@ -1103,7 +1418,9 @@ def test_column_integral_family_raw_pint_surface_pressure_and_bounds_parity() ->
             surface_pressure=ps_pint_np,
         )
         np.testing.assert_allclose(ce_raw[0], ce_ref[0], rtol=1e-11, atol=1e-12)
-        np.testing.assert_allclose(ce_da["dse"].values, ce_ref[0], rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            ce_da["dse"].values, ce_ref[0], rtol=1e-11, atol=1e-12
+        )
 
     assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught)
 
@@ -1139,17 +1456,41 @@ def test_pint_dask_dataarray_vertical_interpolate_stays_lazy_all_targets() -> No
         ("pressure", {"levels": [50000.0, 85000.0]}, {}),
         (
             "height_above_orography",
-            {"levels": [500.0, 1500.0], "temperature": st["t_si"], "specific_humidity": st["q_si"], "orography_geopotential": st["z_src_si"]},
-            {"levels": [500.0, 1500.0], "temperature": t_d, "specific_humidity": q_d, "orography_geopotential": z_d},
+            {
+                "levels": [500.0, 1500.0],
+                "temperature": st["t_si"],
+                "specific_humidity": st["q_si"],
+                "orography_geopotential": st["z_src_si"],
+            },
+            {
+                "levels": [500.0, 1500.0],
+                "temperature": t_d,
+                "specific_humidity": q_d,
+                "orography_geopotential": z_d,
+            },
         ),
         (
             "height_above_sea",
-            {"levels": [1500.0, 3000.0], "temperature": st["t_si"], "specific_humidity": st["q_si"], "orography_geopotential": st["z_src_si"]},
-            {"levels": [1500.0, 3000.0], "temperature": t_d, "specific_humidity": q_d, "orography_geopotential": z_d},
+            {
+                "levels": [1500.0, 3000.0],
+                "temperature": st["t_si"],
+                "specific_humidity": st["q_si"],
+                "orography_geopotential": st["z_src_si"],
+            },
+            {
+                "levels": [1500.0, 3000.0],
+                "temperature": t_d,
+                "specific_humidity": q_d,
+                "orography_geopotential": z_d,
+            },
         ),
         (
             "potential_temperature",
-            {"levels": [300.0, 320.0], "temperature": st["t_si"], "specific_humidity": st["q_si"]},
+            {
+                "levels": [300.0, 320.0],
+                "temperature": st["t_si"],
+                "specific_humidity": st["q_si"],
+            },
             {"levels": [300.0, 320.0], "temperature": t_d, "specific_humidity": q_d},
         ),
         (
@@ -1159,8 +1500,16 @@ def test_pint_dask_dataarray_vertical_interpolate_stays_lazy_all_targets() -> No
         ),
         (
             "potential_vorticity",
-            {"levels": [1.5e-6, 2.0e-6], "potential_vorticity": st["pv_si"], "coriolis": st["corio_si"]},
-            {"levels": [1.5e-6, 2.0e-6], "potential_vorticity": pv_d, "coriolis": corio_d},
+            {
+                "levels": [1.5e-6, 2.0e-6],
+                "potential_vorticity": st["pv_si"],
+                "coriolis": st["corio_si"],
+            },
+            {
+                "levels": [1.5e-6, 2.0e-6],
+                "potential_vorticity": pv_d,
+                "coriolis": corio_d,
+            },
         ),
         (
             "model_level",
@@ -1204,13 +1553,19 @@ def test_pint_dask_dataarray_vertical_interpolate_stays_lazy_all_targets() -> No
         for name in ("u", "v"):
             assert is_dask_array(ds_got[name].data)
             np.testing.assert_allclose(
-                ds_got[name].data.compute(), ds_ref[name].values, rtol=1e-11, atol=1e-12, equal_nan=True
+                ds_got[name].data.compute(),
+                ds_ref[name].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
             )
 
     assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught)
 
 
-def test_pint_target_levels_conversion_across_vertical_targets_and_conservative() -> None:
+def test_pint_target_levels_conversion_across_vertical_targets_and_conservative() -> (
+    None
+):
     pint = pytest.importorskip("pint")
     ureg = pint.UnitRegistry()
     st = _make_vertical_state(seed=306)
@@ -1233,7 +1588,11 @@ def test_pint_target_levels_conversion_across_vertical_targets_and_conservative(
             target_levels=ureg.Quantity([300.0, 500.0, 850.0], "hPa"),
         )
         np.testing.assert_allclose(
-            cons_da_got.values, cons_da_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+            cons_da_got.values,
+            cons_da_ref.values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
         ds_t = xr.Dataset({"t": st["t_si"], "q": st["q_si"]})
@@ -1251,7 +1610,11 @@ def test_pint_target_levels_conversion_across_vertical_targets_and_conservative(
         )
         for var in ("t", "q"):
             np.testing.assert_allclose(
-                cons_ds_got[var].values, cons_ds_ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+                cons_ds_got[var].values,
+                cons_ds_ref[var].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
             )
 
         # 2. height_above_orography and height_above_sea with Pint km levels
@@ -1275,7 +1638,9 @@ def test_pint_target_levels_conversion_across_vertical_targets_and_conservative(
                 temperature=st["t_si"],
                 orography_geopotential=st["z_src_si"],
             )
-            np.testing.assert_allclose(h_got.values, h_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                h_got.values, h_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
 
         # 3. potential_temperature with Pint degC levels
         th_ref = fp.vertical_interpolate(
@@ -1292,7 +1657,9 @@ def test_pint_target_levels_conversion_across_vertical_targets_and_conservative(
             surface_pressure=st["ps_si"],
             temperature=st["t_si"],
         )
-        np.testing.assert_allclose(th_got.values, th_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            th_got.values, th_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
         # 4. temperature with negative degC Pint levels
         t_ref = fp.vertical_interpolate(
@@ -1309,7 +1676,9 @@ def test_pint_target_levels_conversion_across_vertical_targets_and_conservative(
             surface_pressure=st["ps_si"],
             temperature=st["t_si"],
         )
-        np.testing.assert_allclose(t_got.values, t_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            t_got.values, t_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
         # 5. potential_vorticity with Pint mK*m**2/kg/s levels and CF PVU DataArray levels
         pv_ref = fp.vertical_interpolate(
@@ -1336,7 +1705,11 @@ def test_pint_target_levels_conversion_across_vertical_targets_and_conservative(
             potential_vorticity=st["pv_si"],
             coriolis=st["corio_si"],
         )
-        np.testing.assert_allclose(pv_pint.values, pv_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(pv_cf_da.values, pv_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            pv_pint.values, pv_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            pv_cf_da.values, pv_ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
     assert not any("UnitStrippedWarning" in w.category.__name__ for w in caught)

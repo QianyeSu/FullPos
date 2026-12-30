@@ -68,7 +68,9 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def coerce_low_level_edr_config(config: LowLevelEdrConfigLike) -> LowLevelEdrConfig | None:
+def coerce_low_level_edr_config(
+    config: LowLevelEdrConfigLike,
+) -> LowLevelEdrConfig | None:
     """Normalize ``config`` to a validated :class:`LowLevelEdrConfig` or ``None`` for defaults."""
     return _coerce_domain_constants(config, "LowLevelEdrConfig", "config")
 

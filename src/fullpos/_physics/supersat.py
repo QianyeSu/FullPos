@@ -43,7 +43,9 @@ if TYPE_CHECKING:
         SurfaceBlendingConstants as SurfaceBlendingConstants,
     )
 
-SurfaceBlendingConstantsLike = Union["SurfaceBlendingConstants", Mapping[str, float], None]
+SurfaceBlendingConstantsLike = Union[
+    "SurfaceBlendingConstants", Mapping[str, float], None
+]
 CloudSatAdjConstantsLike = Union["CloudSatAdjConstants", Mapping[str, float], None]
 
 SUPERSAT_PHASE_PARTITIONS: tuple[str, ...] = (
@@ -66,14 +68,23 @@ _PHASE_PARTITION_ALIASES: dict[str, str] = {
 
 _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "u_z": {"units": "m s-1", "long_name": "Zonal wind interpolated to target height"},
-    "v_z": {"units": "m s-1", "long_name": "Meridional wind interpolated to target height"},
+    "v_z": {
+        "units": "m s-1",
+        "long_name": "Meridional wind interpolated to target height",
+    },
     "fblend": {"units": "m s-1", "long_name": "Wind speed at blending height"},
-    "t_adj": {"units": "K", "long_name": "Supersaturation check temperature adjustment"},
+    "t_adj": {
+        "units": "K",
+        "long_name": "Supersaturation check temperature adjustment",
+    },
     "q_adj": {
         "units": "kg kg-1",
         "long_name": "Supersaturation check specific humidity adjustment",
     },
-    "a_adj": {"units": "1", "long_name": "Supersaturation check cloud fraction adjustment"},
+    "a_adj": {
+        "units": "1",
+        "long_name": "Supersaturation check cloud fraction adjustment",
+    },
     "ql_adj": {
         "units": "kg kg-1",
         "long_name": "Supersaturation check cloud liquid water adjustment",
@@ -82,12 +93,18 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
         "units": "kg kg-1",
         "long_name": "Supersaturation check cloud ice water adjustment",
     },
-    "ptent": {"units": "K s-1", "long_name": "Updated temperature tendency after SUPSAT"},
+    "ptent": {
+        "units": "K s-1",
+        "long_name": "Updated temperature tendency after SUPSAT",
+    },
     "ptenq": {
         "units": "kg kg-1 s-1",
         "long_name": "Updated specific humidity tendency after SUPSAT",
     },
-    "ptena": {"units": "s-1", "long_name": "Updated cloud fraction tendency after SUPSAT"},
+    "ptena": {
+        "units": "s-1",
+        "long_name": "Updated cloud fraction tendency after SUPSAT",
+    },
     "ptenql": {
         "units": "kg kg-1 s-1",
         "long_name": "Updated cloud liquid water tendency after SUPSAT",
@@ -215,7 +232,9 @@ def _is_scalar_number(val: Any) -> bool:
 
 def _validate_top_level(top_level: int) -> int:
     if isinstance(top_level, bool) or not isinstance(top_level, (int, np.integer)):
-        raise TypeError(f"top_level must be a non-negative int, got {type(top_level).__name__!r}")
+        raise TypeError(
+            f"top_level must be a non-negative int, got {type(top_level).__name__!r}"
+        )
     idx = int(top_level)
     if idx < 0:
         raise ValueError(f"top_level must be >= 0, got {idx}")
@@ -450,8 +469,20 @@ def diagnose_cloud_supersatcheck(
         budget=resolved_budget,
         output_names=_SUPERSATCHECK_FIELDS,
         n_outputs=len(_SUPERSATCHECK_FIELDS),
-        input_units=("temperature", "specific_humidity", "dimensionless", "pressure", "pressure"),
-        input_names=("temperature", "specific_humidity", "cloud_frac", "pressure", "surface_pressure"),
+        input_units=(
+            "temperature",
+            "specific_humidity",
+            "dimensionless",
+            "pressure",
+            "pressure",
+        ),
+        input_names=(
+            "temperature",
+            "specific_humidity",
+            "cloud_frac",
+            "pressure",
+            "surface_pressure",
+        ),
         output_units=tuple(_FIELD_ATTRS[n]["units"] for n in _SUPERSATCHECK_FIELDS),
     )
     if is_dataarray(outputs[0]):

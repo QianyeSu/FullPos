@@ -312,9 +312,7 @@ def test_streaming_accumulators_unaligned_and_sub_element_strides() -> None:
     p_tgt = np.array([30000.0, 70000.0, 90000.0], dtype=np.float64)
     t_chunk = np.linspace(210.0, 290.0, ncol * 3, dtype=np.float64).reshape(ncol, 3)
 
-    hyb_ref = rs.StreamingVerticalInterpAccumulator.hybrid(
-        "ppq", ak, bk, ps, p_tgt
-    )
+    hyb_ref = rs.StreamingVerticalInterpAccumulator.hybrid("ppq", ak, bk, ps, p_tgt)
     hyb_ref.update(0, 3, t_chunk)
     ref_hyb = hyb_ref.finalize(consume=True)
 
@@ -354,9 +352,7 @@ def test_nonneg_usize_1d_and_grid_spec_unaligned_and_sub_element_strides(
     pl = np.array([4, 8, 8, 4], dtype=int_dtype)
     ring_lats = np.array([60.0, 20.0, -20.0, -60.0], dtype=np.float64)
     rg_vals = np.arange(int(pl.sum()), dtype=np.float64)
-    ref_crop = rs.crop_reduced_gaussian(
-        rg_vals, ring_lats, pl, 70.0, 0.0, -70.0, 180.0
-    )
+    ref_crop = rs.crop_reduced_gaussian(rg_vals, ring_lats, pl, 70.0, 0.0, -70.0, 180.0)
     for pl_view in (_make_unaligned(pl), _make_padded_field(pl)):
         got_crop = rs.crop_reduced_gaussian(
             rg_vals, ring_lats, pl_view, 70.0, 0.0, -70.0, 180.0
@@ -367,7 +363,9 @@ def test_nonneg_usize_1d_and_grid_spec_unaligned_and_sub_element_strides(
     spec_pl = np.full(8, 16, dtype=int_dtype)
     spec_vals = np.sin(np.linspace(0.0, np.pi, int(spec_pl.sum()), dtype=np.float64))
     ref_fit = rs.fit(spec_vals, spec_pl, 3)
-    np.testing.assert_array_equal(rs.fit(spec_vals, _make_unaligned(spec_pl), 3), ref_fit)
+    np.testing.assert_array_equal(
+        rs.fit(spec_vals, _make_unaligned(spec_pl), 3), ref_fit
+    )
     np.testing.assert_array_equal(
         rs.fit(spec_vals, _make_padded_field(spec_pl), 3), ref_fit
     )
@@ -538,7 +536,9 @@ def test_pack_vertical_to_2d_zero_size_overflow_raises_value_error() -> None:
         (2, 0, 10**9, 10**9),
     )
     # When the zero dimension is folded into ncol, the 2D shape is (2, 0), which is valid.
-    packed_ok = rs.pack_vertical_to_2d(huge_f32_bcast, 0, np.dtype(np.float64), "lev_col")
+    packed_ok = rs.pack_vertical_to_2d(
+        huge_f32_bcast, 0, np.dtype(np.float64), "lev_col"
+    )
     assert packed_ok.shape == (2, 0)
     assert packed_ok.dtype == np.float64
 
@@ -577,7 +577,9 @@ def test_csr_row_ptr_uint64_rejects_floats_bools_and_negative_ints() -> None:
             rs.csr_apply_batch(vals, bad_type_rp, col_idx, weights, 2, None)
         out_buf = np.empty((1,), dtype=np.float64)
         with pytest.raises(TypeError):
-            rs.csr_apply_batch_into(vals, bad_type_rp, col_idx, weights, 2, out_buf, None)
+            rs.csr_apply_batch_into(
+                vals, bad_type_rp, col_idx, weights, 2, out_buf, None
+            )
         with pytest.raises(TypeError):
             rs.apply_weights_csr_vector(
                 u_vals, v_vals, bad_type_rp, col_idx, weights, 2, slat, slon, tlat, tlon

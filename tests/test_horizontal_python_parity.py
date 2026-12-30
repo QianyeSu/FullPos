@@ -54,7 +54,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_dataset_grid_fallback_all_entrypoints_with_empty_attrs_and_invalid_var_guard() -> None:
+def test_dataset_grid_fallback_all_entrypoints_with_empty_attrs_and_invalid_var_guard() -> (
+    None
+):
     """Dataset-level fallback infers missing per-var attrs while still rejecting invalid GRIB attrs."""
     g16 = parse_grid("O16")
     rng = np.random.default_rng(101)
@@ -73,56 +75,94 @@ def test_dataset_grid_fallback_all_entrypoints_with_empty_attrs_and_invalid_var_
     # 1. api.regrid
     out_regrid = regrid(ds_o16, target_grid="LL10.0", method="linear")
     assert out_regrid["q"].shape == out_regrid["t"].shape == (2, 18, 36)
-    np.testing.assert_allclose(out_regrid["q"].values, out_regrid["t"].values * 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_regrid["q"].values, out_regrid["t"].values * 0.1, rtol=1e-12, atol=1e-12
+    )
     assert out_regrid["z_1d"].shape == (2,)
 
     # 2. horizontal_interpolate
     out_horiz = horizontal_interpolate(ds_o16, target_grid="LL10.0", method="bilinear")
     assert out_horiz["q"].shape == out_horiz["t"].shape == (2, 18, 36)
-    np.testing.assert_allclose(out_horiz["q"].values, out_horiz["t"].values * 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_horiz["q"].values, out_horiz["t"].values * 0.1, rtol=1e-12, atol=1e-12
+    )
 
     # 3. conservative_interpolate
     out_cons = conservative_interpolate(ds_o16, target_grid="LL10.0")
     assert out_cons["q"].shape == out_cons["t"].shape == (2, 18, 36)
-    np.testing.assert_allclose(out_cons["q"].values, out_cons["t"].values * 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_cons["q"].values, out_cons["t"].values * 0.1, rtol=1e-12, atol=1e-12
+    )
 
     # 4. mass_weighted_conservative_interpolate
     dp_1d = np.full((g16.size,), 5000.0, dtype=np.float64)
-    out_mw = mass_weighted_conservative_interpolate(ds_o16, target_grid="LL10.0", dp=dp_1d)
+    out_mw = mass_weighted_conservative_interpolate(
+        ds_o16, target_grid="LL10.0", dp=dp_1d
+    )
     assert out_mw["q"].shape == out_mw["t"].shape == (2, 18, 36)
-    np.testing.assert_allclose(out_mw["q"].values, out_mw["t"].values * 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_mw["q"].values, out_mw["t"].values * 0.1, rtol=1e-12, atol=1e-12
+    )
 
     # 5. caas_filter (must use O16 spherical cell weights for q too)
     out_caas = caas_filter(ds_o16, min_val=0.0)
     ref_q_caas = caas_filter(da_q.assign_attrs(da_t.attrs), min_val=0.0)
-    np.testing.assert_allclose(out_caas["q"].values, ref_q_caas.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_caas["q"].values, ref_q_caas.values, rtol=1e-12, atol=1e-12
+    )
 
     # 6. gridbox_statistics
     out_gb = gridbox_statistics(ds_o16, target_grid="LL10.0", stat="mean")
     assert out_gb["q"].shape == out_gb["t"].shape == (2, 18, 36)
-    np.testing.assert_allclose(out_gb["q"].values, out_gb["t"].values * 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_gb["q"].values, out_gb["t"].values * 0.1, rtol=1e-12, atol=1e-12
+    )
 
     # 7. unstructured knn_interpolate
     out_knn = knn_interpolate(ds_o16, target_grid="LL10.0")
     assert out_knn["q"].shape == out_knn["t"].shape == (2, 18, 36)
-    np.testing.assert_allclose(out_knn["q"].values, out_knn["t"].values * 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_knn["q"].values, out_knn["t"].values * 0.1, rtol=1e-12, atol=1e-12
+    )
 
     # 8. healpix_interpolate (no AlignmentError on mixed attrs={})
     h4 = healpix_grid(4)
     hp_vals = 270.0 + rng.normal(scale=1.5, size=(2, h4.npoints))
     da_hp = xr.DataArray(hp_vals, dims=("time", "values"), attrs=h4.to_grib_attrs())
-    ds_hp = xr.Dataset({"t": da_hp, "q": xr.DataArray(hp_vals * 0.1, dims=("time", "values"), attrs={}), "z_1d": da_z})
+    ds_hp = xr.Dataset(
+        {
+            "t": da_hp,
+            "q": xr.DataArray(hp_vals * 0.1, dims=("time", "values"), attrs={}),
+            "z_1d": da_z,
+        }
+    )
     out_hp = healpix_interpolate(ds_hp, target_grid="LL10.0")
     assert out_hp["q"].shape == out_hp["t"].shape == (2, 18, 36)
-    np.testing.assert_allclose(out_hp["q"].values, out_hp["t"].values * 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_hp["q"].values, out_hp["t"].values * 0.1, rtol=1e-12, atol=1e-12
+    )
 
     # 9. spectral_filter
     f8 = parse_grid("F8")
     f8_vals = rng.normal(size=(2, f8.nlat, f8.work_nlon))
-    da_f8 = xr.DataArray(f8_vals, dims=("time", "latitude", "longitude"), attrs={"GRIB_gridType": "regular_gg", "GRIB_N": 8})
-    ds_f8 = xr.Dataset({"t": da_f8, "q": xr.DataArray(f8_vals * 0.1, dims=("time", "latitude", "longitude"), attrs={}), "z_1d": da_z})
+    da_f8 = xr.DataArray(
+        f8_vals,
+        dims=("time", "latitude", "longitude"),
+        attrs={"GRIB_gridType": "regular_gg", "GRIB_N": 8},
+    )
+    ds_f8 = xr.Dataset(
+        {
+            "t": da_f8,
+            "q": xr.DataArray(
+                f8_vals * 0.1, dims=("time", "latitude", "longitude"), attrs={}
+            ),
+            "z_1d": da_z,
+        }
+    )
     out_sf = spectral_filter(ds_f8, ntrunc=5)
-    np.testing.assert_allclose(out_sf["q"].values, out_sf["t"].values * 0.1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_sf["q"].values, out_sf["t"].values * 0.1, rtol=1e-12, atol=1e-12
+    )
 
     # 10. regrid_vector when primary component u has attrs={} and v carries GRIB attrs
     ds_vec = xr.Dataset(
@@ -138,7 +178,11 @@ def test_dataset_grid_fallback_all_entrypoints_with_empty_attrs_and_invalid_var_
     ds_bad = xr.Dataset(
         {
             "t": da_t,
-            "bad": xr.DataArray(vals_q, dims=("time", "values"), attrs={"GRIB_gridType": "invalid_grid_type"}),
+            "bad": xr.DataArray(
+                vals_q,
+                dims=("time", "values"),
+                attrs={"GRIB_gridType": "invalid_grid_type"},
+            ),
         }
     )
     for fn_call in (
@@ -168,7 +212,12 @@ def test_sibling_mask_transpose_and_subset_broadcast_parity(
     da = xr.DataArray(
         vals,
         dims=("time", "level", "latitude", "longitude"),
-        coords={"time": [0, 1], "level": [10, 20, 30], "latitude": src.lat_values(), "longitude": src.lon_values()},
+        coords={
+            "time": [0, 1],
+            "level": [10, 20, 30],
+            "latitude": src.lat_values(),
+            "longitude": src.lon_values(),
+        },
     )
     mask_2d = np.ones((nlat, nlon), dtype=bool)
     mask_2d[0, :] = False
@@ -179,38 +228,101 @@ def test_sibling_mask_transpose_and_subset_broadcast_parity(
     mask_3d = np.ones((2, nlat, nlon), dtype=bool)
     mask_3d[0, :2, :] = False
     mask_3d[1, :, -1] = False
-    mask_3d_da_subset = xr.DataArray(mask_3d, dims=("time", "latitude", "longitude")).transpose(
-        "longitude", "time", "latitude"
-    )
+    mask_3d_da_subset = xr.DataArray(
+        mask_3d, dims=("time", "latitude", "longitude")
+    ).transpose("longitude", "time", "latitude")
     mask_4d_full = np.broadcast_to(mask_3d[:, None, :, :], vals.shape).copy()
 
     # 1. horizontal_interpolate (eager & Dask)
-    ref_h = horizontal_interpolate(da, source_grid=src, target_grid=tgt, method="bilinear", source_mask=mask_2d_da_ref)
-    got_h = horizontal_interpolate(da, source_grid=src, target_grid=tgt, method="bilinear", source_mask=mask_2d_da_transposed)
-    np.testing.assert_allclose(got_h.values, ref_h.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    ref_h = horizontal_interpolate(
+        da,
+        source_grid=src,
+        target_grid=tgt,
+        method="bilinear",
+        source_mask=mask_2d_da_ref,
+    )
+    got_h = horizontal_interpolate(
+        da,
+        source_grid=src,
+        target_grid=tgt,
+        method="bilinear",
+        source_mask=mask_2d_da_transposed,
+    )
+    np.testing.assert_allclose(
+        got_h.values, ref_h.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
-    ref_h_sub = horizontal_interpolate(da, source_grid=src, target_grid=tgt, method="bilinear", source_mask=mask_4d_full)
-    got_h_sub = horizontal_interpolate(da, source_grid=src, target_grid=tgt, method="bilinear", source_mask=mask_3d_da_subset)
-    np.testing.assert_allclose(got_h_sub.values, ref_h_sub.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    ref_h_sub = horizontal_interpolate(
+        da,
+        source_grid=src,
+        target_grid=tgt,
+        method="bilinear",
+        source_mask=mask_4d_full,
+    )
+    got_h_sub = horizontal_interpolate(
+        da,
+        source_grid=src,
+        target_grid=tgt,
+        method="bilinear",
+        source_mask=mask_3d_da_subset,
+    )
+    np.testing.assert_allclose(
+        got_h_sub.values, ref_h_sub.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 2. conservative, gridbox_statistics, knn, voronoi
     for op_fn in (
-        lambda m: conservative_interpolate(da, source_grid=src, target_grid=tgt, src_mask=m, missing_policy="renormalize"),
-        lambda m: gridbox_statistics(da, source_grid=src, target_grid=tgt, stat="mean", src_mask=m, missing_policy="renormalize"),
-        lambda m: knn_interpolate(da, source_grid=src, target_grid=tgt, src_mask=m, missing_policy="renormalize"),
-        lambda m: voronoi_interpolate(da, source_grid=src, target_grid=tgt, src_mask=m, missing_policy="renormalize"),
+        lambda m: conservative_interpolate(
+            da,
+            source_grid=src,
+            target_grid=tgt,
+            src_mask=m,
+            missing_policy="renormalize",
+        ),
+        lambda m: gridbox_statistics(
+            da,
+            source_grid=src,
+            target_grid=tgt,
+            stat="mean",
+            src_mask=m,
+            missing_policy="renormalize",
+        ),
+        lambda m: knn_interpolate(
+            da,
+            source_grid=src,
+            target_grid=tgt,
+            src_mask=m,
+            missing_policy="renormalize",
+        ),
+        lambda m: voronoi_interpolate(
+            da,
+            source_grid=src,
+            target_grid=tgt,
+            src_mask=m,
+            missing_policy="renormalize",
+        ),
     ):
         r2 = op_fn(mask_2d_da_ref)
         g2 = op_fn(mask_2d_da_transposed)
-        np.testing.assert_allclose(g2.values, r2.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            g2.values, r2.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
         r3 = op_fn(mask_4d_full)
         g3 = op_fn(mask_3d_da_subset)
-        np.testing.assert_allclose(g3.values, r3.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            g3.values, r3.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # 3. surface.masked_regrid_data_array
-    ref_s = masked_regrid_data_array(da, source_grid=src, target_grid=tgt, source_mask=mask_2d_da_ref)
-    got_s = masked_regrid_data_array(da, source_grid=src, target_grid=tgt, source_mask=mask_2d_da_transposed)
-    np.testing.assert_allclose(got_s.values, ref_s.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    ref_s = masked_regrid_data_array(
+        da, source_grid=src, target_grid=tgt, source_mask=mask_2d_da_ref
+    )
+    got_s = masked_regrid_data_array(
+        da, source_grid=src, target_grid=tgt, source_mask=mask_2d_da_transposed
+    )
+    np.testing.assert_allclose(
+        got_s.values, ref_s.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 4. Regridder apply_chunked & vector paths
     rg = Regridder(src, tgt, method="bilinear", src_mask=mask_2d_da_transposed)
@@ -224,13 +336,25 @@ def test_sibling_mask_transpose_and_subset_broadcast_parity(
     )
     da_t = da.transpose("latitude", "longitude", "level", "time")
     mask_t_np = np.transpose(mask_4d_full, (2, 3, 1, 0)).copy()
-    u_ref, v_ref = rg_ref.apply_vector(da, da * 0.5, src_mask=mask_4d_full, chunks={"time": 1})
-    u_got, v_got = rg_ref.apply_vector(da_t, da_t * 0.5, src_mask=mask_t_np, chunks={"time": 1})
-    np.testing.assert_allclose(
-        u_got.transpose(*u_ref.dims).values, u_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    u_ref, v_ref = rg_ref.apply_vector(
+        da, da * 0.5, src_mask=mask_4d_full, chunks={"time": 1}
+    )
+    u_got, v_got = rg_ref.apply_vector(
+        da_t, da_t * 0.5, src_mask=mask_t_np, chunks={"time": 1}
     )
     np.testing.assert_allclose(
-        v_got.transpose(*v_ref.dims).values, v_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        u_got.transpose(*u_ref.dims).values,
+        u_ref.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        v_got.transpose(*v_ref.dims).values,
+        v_ref.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     if _HAS_DASK:
@@ -241,36 +365,70 @@ def test_sibling_mask_transpose_and_subset_broadcast_parity(
         got_d = rg.regrid_values(d_arr).compute()
         np.testing.assert_allclose(got_d, ref_d, rtol=1e-12, atol=1e-12, equal_nan=True)
 
-        ref_sd = masked_regrid_values(d_arr, source_grid=src, target_grid=tgt, source_mask=mask_2d_da_ref).compute()
-        got_sd = masked_regrid_values(d_arr, source_grid=src, target_grid=tgt, source_mask=mask_2d_da_transposed).compute()
-        np.testing.assert_allclose(got_sd, ref_sd, rtol=1e-12, atol=1e-12, equal_nan=True)
+        ref_sd = masked_regrid_values(
+            d_arr, source_grid=src, target_grid=tgt, source_mask=mask_2d_da_ref
+        ).compute()
+        got_sd = masked_regrid_values(
+            d_arr, source_grid=src, target_grid=tgt, source_mask=mask_2d_da_transposed
+        ).compute()
+        np.testing.assert_allclose(
+            got_sd, ref_sd, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
         # conservative.py 3D Dask dp and src_mask (trailing and non-trailing axis)
         dp_4d = rng.uniform(100.0, 500.0, size=vals.shape)
         ref_mw = mass_weighted_conservative_interpolate(
-            vals, source_grid=src, target_grid=tgt, dp=dp_4d, src_mask=mask_4d_full, axis=(2, 3)
+            vals,
+            source_grid=src,
+            target_grid=tgt,
+            dp=dp_4d,
+            src_mask=mask_4d_full,
+            axis=(2, 3),
         )
         got_mw_dask = mass_weighted_conservative_interpolate(
-            d_arr, source_grid=src, target_grid=tgt, dp=dp_4d, src_mask=mask_4d_full, axis=(2, 3)
+            d_arr,
+            source_grid=src,
+            target_grid=tgt,
+            dp=dp_4d,
+            src_mask=mask_4d_full,
+            axis=(2, 3),
         ).compute()
-        np.testing.assert_allclose(got_mw_dask, ref_mw, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_mw_dask, ref_mw, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
         vals_nt = np.moveaxis(vals, 1, -1).copy()  # (2, nlat, nlon, 3) -> axis=(1, 2)
         dp_nt = np.moveaxis(dp_4d, 1, -1).copy()
         mask_nt = np.moveaxis(mask_4d_full, 1, -1).copy()
         d_nt = da_mod.from_array(vals_nt, chunks=(1, nlat, nlon, 2))
         ref_nt = mass_weighted_conservative_interpolate(
-            vals_nt, source_grid=src, target_grid=tgt, dp=dp_nt, src_mask=mask_nt, axis=(1, 2), level_axis=-1
+            vals_nt,
+            source_grid=src,
+            target_grid=tgt,
+            dp=dp_nt,
+            src_mask=mask_nt,
+            axis=(1, 2),
+            level_axis=-1,
         )
         got_nt = mass_weighted_conservative_interpolate(
-            d_nt, source_grid=src, target_grid=tgt, dp=dp_nt, src_mask=mask_nt, axis=(1, 2), level_axis=-1
+            d_nt,
+            source_grid=src,
+            target_grid=tgt,
+            dp=dp_nt,
+            src_mask=mask_nt,
+            axis=(1, 2),
+            level_axis=-1,
         ).compute()
-        np.testing.assert_allclose(got_nt, ref_nt, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_nt, ref_nt, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
 
 def test_space_view_operators_1d_batched_axis0_and_mixed_chunk_preservation() -> None:
     """SpaceView operators handle 1D/batched/axis=0/Dask, and mixed (ndarray, dask) keeps chunks."""
-    sv = space_view_grid(nx=11, ny=11, dx=0.03, sat_lon=0.0, sat_lat=0.0, sweep_axis="y")
+    sv = space_view_grid(
+        nx=11, ny=11, dx=0.03, sat_lon=0.0, sat_lat=0.0, sweep_axis="y"
+    )
     disk = sv.earth_disk_mask()
     assert bool(disk.any()) and not bool(disk.all())
     npts = sv.ny * sv.nx  # 121
@@ -289,21 +447,51 @@ def test_space_view_operators_1d_batched_axis0_and_mixed_chunk_preservation() ->
     u_batch_1d = u_2d.reshape((4, npts))
     v_batch_1d = v_2d.reshape((4, npts))
 
-    np.testing.assert_allclose(nabla_laplacian(f_1d, grid=sv), ref_lap[0].reshape((npts,)), rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(nabla_laplacian(f_batch_1d, grid=sv, chunk_size=1), ref_lap.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        nabla_laplacian(f_1d, grid=sv),
+        ref_lap[0].reshape((npts,)),
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        nabla_laplacian(f_batch_1d, grid=sv, chunk_size=1),
+        ref_lap.reshape((4, npts)),
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
     gx_0, gy_0 = nabla_gradient(f_batch_1d.T.copy(), grid=sv, axis=0, chunk_size=1)
-    np.testing.assert_allclose(gx_0.T, ref_gx.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(gy_0.T, ref_gy.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True)
-    div_0 = nabla_divergence(u_batch_1d.T.copy(), v_batch_1d.T.copy(), grid=sv, axis=0, chunk_size=1)
-    curl_0 = nabla_curl(u_batch_1d.T.copy(), v_batch_1d.T.copy(), grid=sv, axis=0, chunk_size=1)
-    np.testing.assert_allclose(div_0.T, ref_div.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(curl_0.T, ref_curl.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        gx_0.T, ref_gx.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        gy_0.T, ref_gy.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    div_0 = nabla_divergence(
+        u_batch_1d.T.copy(), v_batch_1d.T.copy(), grid=sv, axis=0, chunk_size=1
+    )
+    curl_0 = nabla_curl(
+        u_batch_1d.T.copy(), v_batch_1d.T.copy(), grid=sv, axis=0, chunk_size=1
+    )
+    np.testing.assert_allclose(
+        div_0.T, ref_div.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        curl_0.T, ref_curl.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     if _HAS_DASK:
         import dask.array as da_mod
 
         f_d = da_mod.from_array(f_batch_1d, chunks=(1, npts))
-        np.testing.assert_allclose(nabla_laplacian(f_d, grid=sv).compute(), ref_lap.reshape((4, npts)), rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            nabla_laplacian(f_d, grid=sv).compute(),
+            ref_lap.reshape((4, npts)),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
         # All 4 mixed (ndarray, dask) chunk-collapse siblings must keep leading chunks (1, 1, 1, 1)
         src = regular_latlon_grid(resolution=30.0)
@@ -315,7 +503,13 @@ def test_space_view_operators_1d_batched_axis0_and_mixed_chunk_preservation() ->
         # 1. operators.py
         div_mixed = nabla_divergence(u_np, v_d, grid=src)
         assert div_mixed.chunks[0] == (1, 1, 1, 1)
-        np.testing.assert_allclose(div_mixed.compute(), nabla_divergence(u_np, v_np, grid=src), rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            div_mixed.compute(),
+            nabla_divergence(u_np, v_np, grid=src),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
         # 2. regridder.py apply_vector / regrid_vector
         rg_vec = Regridder(src, tgt, method="bilinear")
@@ -323,41 +517,77 @@ def test_space_view_operators_1d_batched_axis0_and_mixed_chunk_preservation() ->
         assert uv_mixed_u.chunks[0] == (1, 1, 1, 1)
         assert uv_mixed_v.chunks[0] == (1, 1, 1, 1)
         ref_u_v, ref_v_v = rg_vec.apply_vector(u_np, v_np)
-        np.testing.assert_allclose(uv_mixed_u.compute(), ref_u_v, rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(uv_mixed_v.compute(), ref_v_v, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            uv_mixed_u.compute(), ref_u_v, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            uv_mixed_v.compute(), ref_v_v, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
         rv_u, rv_v = regrid_vector(u_np, v_d, source_grid=src, target_grid=tgt)
         assert rv_u.chunks[0] == (1, 1, 1, 1)
         assert rv_v.chunks[0] == (1, 1, 1, 1)
-        np.testing.assert_allclose(rv_u.compute(), ref_u_v, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            rv_u.compute(), ref_u_v, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
         # 3. surface.py masked_regrid_data_array / masked_regrid_values with ndarray data + Dask mask
         m_np = np.ones((4, src.nlat, src.nlon), dtype=bool)
         m_np[:, 0, :] = False
         m_d = da_mod.from_array(m_np, chunks=(1, src.nlat, src.nlon))
         da_eager = xr.DataArray(u_np, dims=("time", "latitude", "longitude"))
-        surf_mixed = masked_regrid_data_array(da_eager, source_grid=src, target_grid=tgt, source_mask=m_d)
+        surf_mixed = masked_regrid_data_array(
+            da_eager, source_grid=src, target_grid=tgt, source_mask=m_d
+        )
         assert surf_mixed.data.chunks[0] == (1, 1, 1, 1)
-        surf_ref = masked_regrid_data_array(da_eager, source_grid=src, target_grid=tgt, source_mask=m_np)
-        np.testing.assert_allclose(surf_mixed.compute().values, surf_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-        surf_val_mixed = masked_regrid_values(u_np, source_grid=src, target_grid=tgt, source_mask=m_d)
+        surf_ref = masked_regrid_data_array(
+            da_eager, source_grid=src, target_grid=tgt, source_mask=m_np
+        )
+        np.testing.assert_allclose(
+            surf_mixed.compute().values,
+            surf_ref.values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        surf_val_mixed = masked_regrid_values(
+            u_np, source_grid=src, target_grid=tgt, source_mask=m_d
+        )
         assert surf_val_mixed.chunks[0] == (1, 1, 1, 1)
-        np.testing.assert_allclose(surf_val_mixed.compute(), surf_ref.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            surf_val_mixed.compute(),
+            surf_ref.values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
         # 4. surface.py diagnose_sim_ref_max with ndarray refl + Dask geopotential, and Dask orog
         refl_np = rng.uniform(-10.0, 50.0, size=(4, 5, 6, 12))
-        geo_np = np.broadcast_to(np.linspace(20000.0, 500.0, 5)[None, :, None, None], refl_np.shape).copy()
+        geo_np = np.broadcast_to(
+            np.linspace(20000.0, 500.0, 5)[None, :, None, None], refl_np.shape
+        ).copy()
         orog_np = np.full((4, 6, 12), 100.0)
         geo_d = da_mod.from_array(geo_np, chunks=(1, 5, 6, 12))
         orog_d = da_mod.from_array(orog_np, chunks=(1, 6, 12))
 
-        ref_sim = diagnose_sim_ref_max(refl_np, geopotential=geo_np, orography=orog_np, axis=1)
-        got_sim_g = diagnose_sim_ref_max(refl_np, geopotential=geo_d, orography=orog_np, axis=1)
+        ref_sim = diagnose_sim_ref_max(
+            refl_np, geopotential=geo_np, orography=orog_np, axis=1
+        )
+        got_sim_g = diagnose_sim_ref_max(
+            refl_np, geopotential=geo_d, orography=orog_np, axis=1
+        )
         assert got_sim_g.chunks[0] == (1, 1, 1, 1)
-        np.testing.assert_allclose(got_sim_g.compute(), ref_sim, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_sim_g.compute(), ref_sim, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
-        got_sim_o = diagnose_sim_ref_max(refl_np, geopotential=geo_np, orography=orog_d, axis=1)
+        got_sim_o = diagnose_sim_ref_max(
+            refl_np, geopotential=geo_np, orography=orog_d, axis=1
+        )
         assert got_sim_o.chunks[0] == (1, 1, 1, 1)
-        np.testing.assert_allclose(got_sim_o.compute(), ref_sim, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_sim_o.compute(), ref_sim, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
 
 def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None:
@@ -384,7 +614,11 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
     assert out_o2h.shape == (2, g_h4.npoints)
     assert float(np.nanmin(out_o2h)) > 200.0
 
-    da_o16 = xr.DataArray(o16_vals, dims=("time", "values"), attrs={"GRIB_gridType": "reduced_gg", "GRIB_N": 16, "GRIB_pl": g_o16.pl})
+    da_o16 = xr.DataArray(
+        o16_vals,
+        dims=("time", "values"),
+        attrs={"GRIB_gridType": "reduced_gg", "GRIB_N": 16, "GRIB_pl": g_o16.pl},
+    )
     out_o2h_da = regrid(
         da_o16,
         target_grid="H4",
@@ -395,7 +629,9 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
         missing_policy="renormalize",
     )
     assert out_o2h_da.attrs["fullpos_regrid_method"] == "masked"
-    np.testing.assert_allclose(out_o2h_da.values, out_o2h, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_o2h_da.values, out_o2h, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # HEALPix -> RegularLatLon and HEALPix -> HEALPix
     h4_vals = 285.0 + rng.normal(scale=1.0, size=(2, g_h4.npoints))
@@ -443,7 +679,13 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
     )
     assert out_h2ll_tm.shape == (2, 6, 12)
     assert np.all(np.isnan(out_h2ll_tm.values[:, 0, :]))
-    np.testing.assert_allclose(out_h2ll_tm.values[:, 1:, :], out_h2ll[:, 1:, :], rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_h2ll_tm.values[:, 1:, :],
+        out_h2ll[:, 1:, :],
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
 
     ds_h4 = xr.Dataset(
         {"t2m": da_h4, "meta": xr.DataArray(np.array([1.0, 2.0]), dims=("time",))},
@@ -457,7 +699,13 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
         source_mask=h4_mask,
         target_mask=t_mask_ll,
     )
-    np.testing.assert_allclose(out_ds_tm["t2m"].values, out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_ds_tm["t2m"].values,
+        out_h2ll_tm.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
     np.testing.assert_array_equal(out_ds_tm["meta"].values, np.array([1.0, 2.0]))
 
     out_axis0_tm = regrid_values(
@@ -472,7 +720,13 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
     )
     assert out_axis0_tm.shape == (6, 12, 2)
     assert np.all(np.isnan(out_axis0_tm[0, :, :]))
-    np.testing.assert_allclose(np.moveaxis(out_axis0_tm, -1, 0), out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        np.moveaxis(out_axis0_tm, -1, 0),
+        out_h2ll_tm.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
 
     if _HAS_DASK:
         import dask.array as da_mod
@@ -486,7 +740,13 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
             target_mask=t_mask_ll,
             chunks={"time": 1},
         )
-        np.testing.assert_allclose(out_chunks_tm.values, out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            out_chunks_tm.values,
+            out_h2ll_tm.values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
         out_dask_tm = regrid(
             da_h4.chunk({"time": 1}),
@@ -498,7 +758,13 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
         )
         assert out_dask_tm.chunks is not None
         assert out_dask_tm.chunks[0] == (1, 1)
-        np.testing.assert_allclose(out_dask_tm.compute().values, out_h2ll_tm.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            out_dask_tm.compute().values,
+            out_h2ll_tm.values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
         out_dask_axis0_tm = regrid_values(
             da_mod.from_array(h4_vals.T.copy(), chunks=(g_h4.npoints, 1)),
@@ -512,7 +778,13 @@ def test_healpix_masked_routing_missing_value_mask_fallback_and_policy() -> None
         )
         assert out_dask_axis0_tm.chunks is not None
         assert out_dask_axis0_tm.chunks[2] == (1, 1)
-        np.testing.assert_allclose(out_dask_axis0_tm.compute(), out_axis0_tm, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            out_dask_axis0_tm.compute(),
+            out_axis0_tm,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
 
 def test_area_regional_shift_explicit_axis_slab_spy_healpix_cache_and_csr_parity(
@@ -570,38 +842,63 @@ def test_area_regional_shift_explicit_axis_slab_spy_healpix_cache_and_csr_parity
     monkeypatch.setattr(area_mod, "_shift_core", _spy_shift)
 
     ll = regular_latlon_grid(resolution=30.0)
-    arr_3d = np.arange(6 * ll.nlat * ll.nlon, dtype=np.float64).reshape(6, ll.nlat, ll.nlon)
+    arr_3d = np.arange(6 * ll.nlat * ll.nlon, dtype=np.float64).reshape(
+        6, ll.nlat, ll.nlon
+    )
     arr_tail = np.moveaxis(arr_3d, 0, -1).copy()  # (nlat, nlon, 6)
     box = (60.0, -60.0, -30.0, 90.0)
     tight_budget = ResourceBudget(
-        max_mem="16MiB", threads_per_worker=1, slab_min_chunk_bytes=64, slab_target_bytes=512
+        max_mem="16MiB",
+        threads_per_worker=1,
+        slab_min_chunk_bytes=64,
+        slab_target_bytes=512,
     )
 
     c_ref = crop_area(arr_3d, box, grid=ll, chunk_size=None)
     crop_calls = 0
     crop_block_calls = 0
-    c_12 = crop_area(arr_3d, box, grid=ll, axis=(1, 2), chunk_size=2, budget=tight_budget)
+    c_12 = crop_area(
+        arr_3d, box, grid=ll, axis=(1, 2), chunk_size=2, budget=tight_budget
+    )
     assert crop_calls >= 2 and crop_block_calls == 2
     np.testing.assert_array_equal(c_12, c_ref)
 
     crop_block_calls = 0
-    c_01 = crop_area(arr_tail, box, grid=ll, axis=(0, 1), chunk_size=2, budget=tight_budget)
+    c_01 = crop_area(
+        arr_tail, box, grid=ll, axis=(0, 1), chunk_size=2, budget=tight_budget
+    )
     assert crop_block_calls == 2
     np.testing.assert_array_equal(np.moveaxis(c_01, -1, 0), c_ref)
 
     # Also test auto chunk_size with tight ResourceBudget on explicit axis
     crop_block_calls = 0
-    c_auto = crop_area(arr_tail, box, grid=ll, axis=(0, 1), chunk_size="auto", budget=tight_budget)
+    c_auto = crop_area(
+        arr_tail, box, grid=ll, axis=(0, 1), chunk_size="auto", budget=tight_budget
+    )
     assert crop_block_calls >= 1
     np.testing.assert_array_equal(np.moveaxis(c_auto, -1, 0), c_ref)
 
     s_ref = shift_longitude(arr_3d, grid=ll, convention="[-180, 180)", chunk_size=None)
     shift_calls = 0
-    s_12 = shift_longitude(arr_3d, grid=ll, convention="[-180, 180)", axis=(1, 2), chunk_size=2, budget=tight_budget)
+    s_12 = shift_longitude(
+        arr_3d,
+        grid=ll,
+        convention="[-180, 180)",
+        axis=(1, 2),
+        chunk_size=2,
+        budget=tight_budget,
+    )
     assert shift_calls == 3
     np.testing.assert_array_equal(s_12, s_ref)
 
-    s_01 = shift_longitude(arr_tail, grid=ll, convention="[-180, 180)", axis=(0, 1), chunk_size=2, budget=tight_budget)
+    s_01 = shift_longitude(
+        arr_tail,
+        grid=ll,
+        convention="[-180, 180)",
+        axis=(0, 1),
+        chunk_size=2,
+        budget=tight_budget,
+    )
     assert shift_calls == 6
     np.testing.assert_array_equal(np.moveaxis(s_01, -1, 0), s_ref)
 
@@ -616,10 +913,12 @@ def test_area_regional_shift_explicit_axis_slab_spy_healpix_cache_and_csr_parity
     def _spy_loader(name: str):
         fn = orig_loader(name)
         if name == "crop_healpix":
+
             def _wrapped(*a, **kw):
                 nonlocal hp_calls
                 hp_calls += 1
                 return fn(*a, **kw)
+
             return _wrapped
         return fn
 

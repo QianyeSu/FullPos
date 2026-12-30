@@ -92,7 +92,9 @@ def test_dask_mass_weighted_non_trailing_hybrid_dim_and_level_axis(
         coords={"latitude": lats, "longitude": lons},
         attrs={"GRIB_gridType": "regular_gg", "GRIB_N": 4},
     )
-    da_dask = da_canon.chunk({"time": 1, "lev": 2, "member": 2, "latitude": 4, "longitude": 8})
+    da_dask = da_canon.chunk(
+        {"time": 1, "lev": 2, "member": 2, "latitude": 4, "longitude": 8}
+    )
     out_da = mass_weighted_conservative_interpolate(
         da_dask,
         source_grid=src_grid,
@@ -102,7 +104,9 @@ def test_dask_mass_weighted_non_trailing_hybrid_dim_and_level_axis(
         b=bk,
     )
     assert out_da.dims == ("time", "lev", "member", "latitude", "longitude")
-    np.testing.assert_allclose(out_da.compute().values, ref_np, rtol=1e-13, atol=1e-14, equal_nan=True)
+    np.testing.assert_allclose(
+        out_da.compute().values, ref_np, rtol=1e-13, atol=1e-14, equal_nan=True
+    )
 
     # 2) Dask DataArray with ("lev", "member", "latitude", "longitude") (no time dim)
     q_3d = q_canon[0]
@@ -120,7 +124,9 @@ def test_dask_mass_weighted_non_trailing_hybrid_dim_and_level_axis(
         a=ak,
         b=bk,
     )
-    np.testing.assert_allclose(out_3d.compute().values, ref_3d, rtol=1e-13, atol=1e-14, equal_nan=True)
+    np.testing.assert_allclose(
+        out_3d.compute().values, ref_3d, rtol=1e-13, atol=1e-14, equal_nan=True
+    )
 
     # 3) Raw Dask arrays with level_axis=0 and non-trailing horizontal axes
     dask_canon = da.from_array(q_canon, chunks=(1, 2, 2, 4, 8))
@@ -133,7 +139,9 @@ def test_dask_mass_weighted_non_trailing_hybrid_dim_and_level_axis(
         b=bk,
         level_axis=1,
     )
-    np.testing.assert_allclose(out_raw_1.compute(), ref_np, rtol=1e-13, atol=1e-14, equal_nan=True)
+    np.testing.assert_allclose(
+        out_raw_1.compute(), ref_np, rtol=1e-13, atol=1e-14, equal_nan=True
+    )
 
     # Permute to (lev, lat, member, lon, time): axis=(1, 3), level_axis=0
     # Note: non-adjacent horizontal axes (1, 3) restore target (tgt_lat, tgt_lon) contiguously at min(axis)=1.
@@ -171,7 +179,9 @@ def test_dask_mass_weighted_non_trailing_hybrid_dim_and_level_axis(
         return_dp=True,
     )[1]
     mass_src = np.sum(q_3d[:, 0, :, :] * dp_src * src_areas[None, :, :])
-    mass_tgt = np.sum(out_3d.compute().values[:, 0, :, :] * dp_tgt * tgt_areas[None, :, :])
+    mass_tgt = np.sum(
+        out_3d.compute().values[:, 0, :, :] * dp_tgt * tgt_areas[None, :, :]
+    )
     np.testing.assert_allclose(mass_tgt, mass_src, rtol=1e-12, atol=1e-12)
 
 
@@ -225,7 +235,9 @@ def test_dask_horizontal_interpolate_2d_spatial_mask_parity(
         + 10.0 * np.cos(np.deg2rad(lat2d)) * np.cos(np.deg2rad(lon2d))
         + 3.0 * np.sin(np.deg2rad(lat2d))
     )
-    arr = np.stack([base * (1.0 + 0.05 * k) for k in range(n_fields)], axis=0).astype(dtype)
+    arr = np.stack([base * (1.0 + 0.05 * k) for k in range(n_fields)], axis=0).astype(
+        dtype
+    )
     mask_2d = np.ones((nlat, nlon), dtype=bool)
     mask_2d[:2, :4] = False
     mask_2d[-1, -3:] = False
@@ -265,7 +277,9 @@ def test_dask_horizontal_interpolate_2d_spatial_mask_parity(
         source_mask=mask_2d,
         chunk_size=chunk_size,
     ).compute()
-    np.testing.assert_allclose(got_da.values, ref_da.values, rtol=0.0, atol=0.0, equal_nan=True)
+    np.testing.assert_allclose(
+        got_da.values, ref_da.values, rtol=0.0, atol=0.0, equal_nan=True
+    )
 
     ref_raw = horizontal_interpolate(
         raw_eager,
@@ -309,7 +323,9 @@ def test_dask_horizontal_interpolate_rejects_per_field_mask_cleanly() -> None:
             method="bilinear",
             source_mask=spatial_mask,
         ).compute()
-        np.testing.assert_allclose(got_spatial, ref_spatial, rtol=0.0, atol=0.0, equal_nan=True)
+        np.testing.assert_allclose(
+            got_spatial, ref_spatial, rtol=0.0, atol=0.0, equal_nan=True
+        )
 
         per_field_mask = np.ones((n_fields, 8, 16), dtype=bool)
         with pytest.raises(ValueError, match="spatial source_mask"):
@@ -325,7 +341,9 @@ def test_dask_horizontal_interpolate_rejects_per_field_mask_cleanly() -> None:
             np.ones((2, 8, 16), dtype=np.float64),
             dims=("level", "latitude", "longitude"),
         ).chunk({"level": 1})
-        mask_bad_dims = xr.DataArray(np.ones((2, 16), dtype=bool), dims=("level", "longitude"))
+        mask_bad_dims = xr.DataArray(
+            np.ones((2, 16), dtype=bool), dims=("level", "longitude")
+        )
         with pytest.raises(ValueError, match="spatial source_mask"):
             horizontal_interpolate(
                 da_bad,
@@ -358,7 +376,11 @@ def test_rotate_vector_and_tensor_dask_horizontally_chunked_and_mixed() -> None:
     t11_ref, t12_ref, t22_ref = rotate_tensor_field(t11_np, t12_np, t22_np, ca, sa)
 
     # 1) Silent corruption trap: chunk shape (4, 4, 4) has chunk.size == 64 == ca.size
-    for chunks_u, chunks_v in [((4, 4, 4), (4, 4, 4)), ((2, 4, 4), (2, 4, 4)), ((2, 4, 8), (4, 8, 4))]:
+    for chunks_u, chunks_v in [
+        ((4, 4, 4), (4, 4, 4)),
+        ((2, 4, 4), (2, 4, 4)),
+        ((2, 4, 8), (4, 8, 4)),
+    ]:
         u_da = da.from_array(u_np, chunks=chunks_u)
         v_da = da.from_array(v_np, chunks=chunks_v)
         ur_got, vr_got = rotate_vector_field(u_da, v_da, ca, sa)
@@ -387,7 +409,11 @@ def test_rotate_vector_and_tensor_dask_horizontally_chunked_and_mixed() -> None:
     for t11_in, t12_in, t22_in in [
         (t11_np, da.from_array(t12_np, chunks=(4, 4, 4)), t22_np),
         (t11_np, t12_np, da.from_array(t22_np, chunks=(2, 4, 4))),
-        (da.from_array(t11_np, chunks=(4, 4, 4)), t12_np, da.from_array(t22_np, chunks=(2, 8, 4))),
+        (
+            da.from_array(t11_np, chunks=(4, 4, 4)),
+            t12_np,
+            da.from_array(t22_np, chunks=(2, 8, 4)),
+        ),
     ]:
         r11, r12, r22 = rotate_tensor_field(t11_in, t12_in, t22_in, ca, sa)
         r11_v, r12_v, r22_v = r11.compute(), r12.compute(), r22.compute()
@@ -395,9 +421,14 @@ def test_rotate_vector_and_tensor_dask_horizontally_chunked_and_mixed() -> None:
         np.testing.assert_allclose(r12_v, t12_ref, rtol=1e-13, atol=1e-14)
         np.testing.assert_allclose(r22_v, t22_ref, rtol=1e-13, atol=1e-14)
         # Tensor trace & determinant invariants
-        np.testing.assert_allclose(r11_v + r22_v, t11_np + t22_np, rtol=1e-13, atol=1e-14)
         np.testing.assert_allclose(
-            r11_v * r22_v - r12_v**2, t11_np * t22_np - t12_np**2, rtol=1e-13, atol=1e-14
+            r11_v + r22_v, t11_np + t22_np, rtol=1e-13, atol=1e-14
+        )
+        np.testing.assert_allclose(
+            r11_v * r22_v - r12_v**2,
+            t11_np * t22_np - t12_np**2,
+            rtol=1e-13,
+            atol=1e-14,
         )
 
     # 3) Mixed float32 + float64 promotes to float64 cleanly
@@ -447,7 +478,9 @@ def test_uv_cartesian_mixed_numpy_dask_and_heterogeneous_chunks() -> None:
     np.testing.assert_allclose(v_rt_ref, v_np, rtol=1e-13, atol=1e-14)
 
     # Component 0 NumPy + Component 1 Dask (horizontally chunked)
-    vx, vy, vz = uv_to_cartesian_3d(u_np, da.from_array(v_np, chunks=(2, 4, 8)), grid="F4")
+    vx, vy, vz = uv_to_cartesian_3d(
+        u_np, da.from_array(v_np, chunks=(2, 4, 8)), grid="F4"
+    )
     np.testing.assert_allclose(vx.compute(), vx_ref, rtol=1e-13, atol=1e-14)
     np.testing.assert_allclose(vy.compute(), vy_ref, rtol=1e-13, atol=1e-14)
     np.testing.assert_allclose(vz.compute(), vz_ref, rtol=1e-13, atol=1e-14)
@@ -456,7 +489,11 @@ def test_uv_cartesian_mixed_numpy_dask_and_heterogeneous_chunks() -> None:
     for args in [
         (vx_ref, da.from_array(vy_ref, chunks=(2, 4, 8)), vz_ref),
         (vx_ref, vy_ref, da.from_array(vz_ref, chunks=(1, 4, 8))),
-        (da.from_array(vx_ref, chunks=(1, 4, 8)), da.from_array(vy_ref, chunks=(2, 8, 4)), vz_ref),
+        (
+            da.from_array(vx_ref, chunks=(1, 4, 8)),
+            da.from_array(vy_ref, chunks=(2, 8, 4)),
+            vz_ref,
+        ),
     ]:
         ug, vg = cartesian_3d_to_uv(*args, grid="F4")
         np.testing.assert_allclose(ug.compute(), u_np, rtol=1e-13, atol=1e-14)
@@ -536,7 +573,9 @@ def test_caas_filter_dask_vs_eager_reversed_and_nonadjacent_axes(
 
     rng = np.random.default_rng(2370)
     f_np = rng.uniform(-0.5, 1.5, size=shape)
-    out_np = caas_filter(f_np, grid=grid, bounds="none", min_val=0.0, max_val=1.0, axis=axis)
+    out_np = caas_filter(
+        f_np, grid=grid, bounds="none", min_val=0.0, max_val=1.0, axis=axis
+    )
     assert out_np.shape == shape
 
     chunks = tuple(max(1, d // 2) for d in shape)
@@ -570,7 +609,9 @@ def test_caas_filter_dask_vs_eager_reversed_and_nonadjacent_axes(
 
 
 @pytest.mark.parametrize("square_trap", [False, True])
-def test_mass_weighted_all_dim_permutations_eager_dask_and_xarray(square_trap: bool) -> None:
+def test_mass_weighted_all_dim_permutations_eager_dask_and_xarray(
+    square_trap: bool,
+) -> None:
     da = pytest.importorskip("dask.array")
     xr = pytest.importorskip("xarray")
 
@@ -695,7 +736,12 @@ def test_mass_weighted_all_dim_permutations_eager_dask_and_xarray(square_trap: b
         lead_expected = [d for d in target_dims if d not in ("latitude", "longitude")]
         expected_e = np.transpose(
             ref_canon,
-            (dim_names.index(lead_expected[0]), dim_names.index(lead_expected[1]), 2, 3),
+            (
+                dim_names.index(lead_expected[0]),
+                dim_names.index(lead_expected[1]),
+                2,
+                3,
+            ),
         )
         np.testing.assert_allclose(out_xr_e.values, expected_e, rtol=1e-13, atol=1e-14)
 
@@ -709,7 +755,12 @@ def test_mass_weighted_all_dim_permutations_eager_dask_and_xarray(square_trap: b
         ).compute()
         expected_d = np.transpose(
             ref_2d_sp,
-            (dim_names.index(lead_expected[0]), dim_names.index(lead_expected[1]), 2, 3),
+            (
+                dim_names.index(lead_expected[0]),
+                dim_names.index(lead_expected[1]),
+                2,
+                3,
+            ),
         )
         np.testing.assert_allclose(out_xr_d.values, expected_d, rtol=1e-13, atol=1e-14)
 
@@ -717,8 +768,14 @@ def test_mass_weighted_all_dim_permutations_eager_dask_and_xarray(square_trap: b
 @pytest.mark.parametrize(
     "fn,extra_kwargs",
     [
-        (conservative_interpolate, {"order": 1, "missing_policy": "missing_if_all_missing"}),
-        (conservative_interpolate, {"order": 2, "missing_policy": "missing_if_all_missing"}),
+        (
+            conservative_interpolate,
+            {"order": 1, "missing_policy": "missing_if_all_missing"},
+        ),
+        (
+            conservative_interpolate,
+            {"order": 2, "missing_policy": "missing_if_all_missing"},
+        ),
         (knn_interpolate, {"k": 4, "missing_policy": "missing_if_all_missing"}),
         (voronoi_interpolate, {"missing_policy": "missing_if_all_missing"}),
         (fe_interpolate, {"missing_policy": "missing_if_all_missing"}),
@@ -787,7 +844,12 @@ def test_raw_dask_per_field_src_mask_and_nontrailing_aux_parity(
         ((16, 8), (1, 0), "F4", "F6"),
         ((8, 8), (1, 0), regular_latlon_grid(lat_step=22.5, lon_step=45.0), "LL30.0"),
         ((8, 16, 3), (0, 1), "F4", "F6"),
-        ((8, 8, 8), (0, 1), regular_latlon_grid(lat_step=22.5, lon_step=45.0), "LL30.0"),
+        (
+            (8, 8, 8),
+            (0, 1),
+            regular_latlon_grid(lat_step=22.5, lon_step=45.0),
+            "LL30.0",
+        ),
         ((8, 3, 16), (0, 2), "F4", "F6"),
         ((8, 16, 16), (0, 2), "F4", "F6"),
     ],
@@ -829,4 +891,6 @@ def test_regridder_regrid_into_axis_and_mask_parity(
     np.testing.assert_allclose(got, ref_moved, rtol=1e-13, atol=1e-14, equal_nan=True)
 
     ref_axis_at_end = np.transpose(ref_axis, leading_axes + axis)
-    np.testing.assert_allclose(got, ref_axis_at_end, rtol=1e-13, atol=1e-14, equal_nan=True)
+    np.testing.assert_allclose(
+        got, ref_axis_at_end, rtol=1e-13, atol=1e-14, equal_nan=True
+    )

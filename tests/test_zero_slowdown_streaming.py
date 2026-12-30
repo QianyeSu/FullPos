@@ -83,11 +83,15 @@ def test_lazy_exports_issue_106() -> None:
         "    assert sym in fullpos.__all__, sym\n"
         "    assert hasattr(fullpos, sym), sym\n"
     )
-    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True
+    )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_spectral_operator_cost_profile_wiring_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_spectral_operator_cost_profile_wiring_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     coeffs = _make_scalar_coeffs("F8", 5, dtype=np.float64)
     vor, div = _make_vordiv_coeffs("O8", 5, dtype=np.float64)
     for var in (
@@ -134,7 +138,9 @@ def test_spectral_operator_cost_profile_wiring_and_fallback(monkeypatch: pytest.
         assert op.optimal_max_batch == 64
 
     # Analytic fallback when spectral_plan_footprint_bytes is absent
-    monkeypatch.setattr(spectral_mod, "_resolve_spectral_native_fn", lambda _ec, _name: None)
+    monkeypatch.setattr(
+        spectral_mod, "_resolve_spectral_native_fn", lambda _ec, _name: None
+    )
     pl = np.full(16, 32, dtype=np.int32)
     op_fb = spectral_mod._spectral_operator_cost_profile(
         types.SimpleNamespace(),
@@ -163,7 +169,9 @@ def test_spectral_reuse_buffer_parity(
     ref = spectral_synthesis(coeffs, grid=g, chunk_size=None)
 
     fresh_slabs = list(
-        iter_spectral_synthesis_slabs(coeffs, grid=g, chunk_size=3, bottom_up=bottom_up, reuse_buffer=False)
+        iter_spectral_synthesis_slabs(
+            coeffs, grid=g, chunk_size=3, bottom_up=bottom_up, reuse_buffer=False
+        )
     )
     assert len(fresh_slabs) == 3
     assert fresh_slabs[0][2].base is not fresh_slabs[1][2].base
@@ -220,7 +228,9 @@ def test_spectral_reuse_buffer_parity(
     np.testing.assert_allclose(v_recon, v_ref, rtol=tol, atol=tol)
 
 
-def test_spectral_reuse_buffer_fallback_when_into_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_spectral_reuse_buffer_fallback_when_into_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     coeffs = _make_scalar_coeffs("F8", 5, dtype=np.float64)
     vor, div = _make_vordiv_coeffs("F8", 5, dtype=np.float64)
     ref = spectral_synthesis(coeffs, grid="F8", chunk_size=None)
@@ -230,16 +240,24 @@ def test_spectral_reuse_buffer_fallback_when_into_absent(monkeypatch: pytest.Mon
     monkeypatch.setattr(
         spectral_mod,
         "_resolve_spectral_native_fn",
-        lambda ec, name: None if name in ("synthesis_into", "vordiv_synthesis_into") else orig_resolve(ec, name),
+        lambda ec, name: (
+            None
+            if name in ("synthesis_into", "vordiv_synthesis_into")
+            else orig_resolve(ec, name)
+        ),
     )
 
     ptrs: list[int] = []
     parts: list[np.ndarray] = []
-    for _k0, _k1, slab in iter_spectral_synthesis_slabs(coeffs, grid="F8", chunk_size=2, reuse_buffer=True):
+    for _k0, _k1, slab in iter_spectral_synthesis_slabs(
+        coeffs, grid="F8", chunk_size=2, reuse_buffer=True
+    ):
         ptrs.append(slab.ctypes.data)
         parts.append(slab.copy())
     assert len(set(ptrs)) == 1
-    np.testing.assert_allclose(np.concatenate(parts, axis=0), ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        np.concatenate(parts, axis=0), ref, rtol=1e-13, atol=1e-13
+    )
 
     u_parts: list[np.ndarray] = []
     v_parts: list[np.ndarray] = []
@@ -248,8 +266,12 @@ def test_spectral_reuse_buffer_fallback_when_into_absent(monkeypatch: pytest.Mon
     ):
         u_parts.append(u_s.copy())
         v_parts.append(v_s.copy())
-    np.testing.assert_allclose(np.concatenate(u_parts, axis=0), u_ref, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(np.concatenate(v_parts, axis=0), v_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        np.concatenate(u_parts, axis=0), u_ref, rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        np.concatenate(v_parts, axis=0), v_ref, rtol=1e-13, atol=1e-13
+    )
 
 
 def test_regridder_operator_cost_profile_and_wiring(
@@ -269,7 +291,9 @@ def test_regridder_operator_cost_profile_and_wiring(
     rg_fpw = fp.Regridder.from_weights(fpw_path)
     op_fpw = rg_fpw.operator_cost_profile(4)
     expected_csr_bytes = (
-        rg_fpw._fpw.row_ptr.nbytes + rg_fpw._fpw.col_idx.nbytes + rg_fpw._fpw.weights.nbytes  # type: ignore[union-attr]
+        rg_fpw._fpw.row_ptr.nbytes
+        + rg_fpw._fpw.col_idx.nbytes
+        + rg_fpw._fpw.weights.nbytes  # type: ignore[union-attr]
     )
     assert op_fpw.fixed_table_bytes == expected_csr_bytes
     rg_fpw.close()
@@ -307,7 +331,10 @@ def test_regridder_reuse_buffer_and_multi_field_ivt_parity(
     vor, div = _make_vordiv_coeffs("O8", nlev, dtype=dtype)
     q_coeffs = _make_scalar_coeffs("O8", nlev, dtype=dtype)
     u_src, v_src = spectral_wind_synthesis(vor, div, grid=g_src, chunk_size=None)
-    q_src = np.abs(spectral_synthesis(q_coeffs, grid=g_src, chunk_size=None)).astype(dtype) * 1e-4
+    q_src = (
+        np.abs(spectral_synthesis(q_coeffs, grid=g_src, chunk_size=None)).astype(dtype)
+        * 1e-4
+    )
 
     rng = np.random.default_rng(77)
     ps = (100_000.0 + 2_000.0 * rng.normal(size=_grid_shape(g_tgt))).astype(np.float64)
@@ -338,14 +365,21 @@ def test_regridder_reuse_buffer_and_multi_field_ivt_parity(
 
         # 2. regrid_fields_batch parity (chunked and monolithic)
         for cs in (None, 4):
-            u_b, v_b, q_b = active_rg.regrid_fields_batch([u_src, v_src, q_src], chunk_size=cs)
+            u_b, v_b, q_b = active_rg.regrid_fields_batch(
+                [u_src, v_src, q_src], chunk_size=cs
+            )
             np.testing.assert_allclose(u_b, u_ref, rtol=tol, atol=tol)
             np.testing.assert_allclose(v_b, v_ref, rtol=tol, atol=tol)
             np.testing.assert_allclose(q_b, q_ref, rtol=tol, atol=tol)
 
         # 3. iter_regrid_fields_slabs -> StreamingColumnIntegralAccumulator.hybrid("ivt")
         ref_uq, ref_vq, ref_ivt = fp.diagnose_ivt(
-            q_ref, u_ref, v_ref, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0
+            q_ref,
+            u_ref,
+            v_ref,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=ps,
+            axis=0,
         )
         acc = fp.StreamingColumnIntegralAccumulator.hybrid(
             "ivt", ak, bk, ps, input_itemsize=q_ref.dtype.itemsize
@@ -360,9 +394,15 @@ def test_regridder_reuse_buffer_and_multi_field_ivt_parity(
         got_uq, got_vq, got_ivt = acc.finalize(consume=True)
         tgt_shape = _grid_shape(g_tgt)
         ivt_tol = 1e-11 if dtype == np.float64 else 1e-4
-        np.testing.assert_allclose(got_uq.reshape(tgt_shape), ref_uq, rtol=ivt_tol, atol=ivt_tol)
-        np.testing.assert_allclose(got_vq.reshape(tgt_shape), ref_vq, rtol=ivt_tol, atol=ivt_tol)
-        np.testing.assert_allclose(got_ivt.reshape(tgt_shape), ref_ivt, rtol=ivt_tol, atol=ivt_tol)
+        np.testing.assert_allclose(
+            got_uq.reshape(tgt_shape), ref_uq, rtol=ivt_tol, atol=ivt_tol
+        )
+        np.testing.assert_allclose(
+            got_vq.reshape(tgt_shape), ref_vq, rtol=ivt_tol, atol=ivt_tol
+        )
+        np.testing.assert_allclose(
+            got_ivt.reshape(tgt_shape), ref_ivt, rtol=ivt_tol, atol=ivt_tol
+        )
 
     rg_fpw.close()
 
@@ -378,9 +418,15 @@ def test_regrid_fields_batch_axis_spectral_and_validation() -> None:
     rg_bilin = fp.Regridder(g_src, g_tgt, method="bilinear")
     u_t = np.moveaxis(u, 0, -1)
     v_t = np.moveaxis(v, 0, -1)
-    u_out_t, v_out_t = rg_bilin.regrid_fields_batch([u_t, v_t], axis=(0, 1), chunk_size=2)
-    np.testing.assert_allclose(u_out_t, rg_bilin.regrid_values(u_t, axis=(0, 1), chunk_size=None))
-    np.testing.assert_allclose(v_out_t, rg_bilin.regrid_values(v_t, axis=(0, 1), chunk_size=None))
+    u_out_t, v_out_t = rg_bilin.regrid_fields_batch(
+        [u_t, v_t], axis=(0, 1), chunk_size=2
+    )
+    np.testing.assert_allclose(
+        u_out_t, rg_bilin.regrid_values(u_t, axis=(0, 1), chunk_size=None)
+    )
+    np.testing.assert_allclose(
+        v_out_t, rg_bilin.regrid_values(v_t, axis=(0, 1), chunk_size=None)
+    )
 
     # 2D single-level batch
     u2_out, v2_out = rg_bilin.regrid_fields_batch([u[0], v[0]])
@@ -392,8 +438,12 @@ def test_regrid_fields_batch_axis_spectral_and_validation() -> None:
     u_sp, v_sp = rg_spec.regrid_fields_batch([u, v], chunk_size=2)
     assert u_sp.dtype == np.float32
     assert v_sp.dtype == np.float32
-    np.testing.assert_allclose(u_sp, rg_spec.regrid_values(u, chunk_size=None), rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(v_sp, rg_spec.regrid_values(v, chunk_size=None), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        u_sp, rg_spec.regrid_values(u, chunk_size=None), rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        v_sp, rg_spec.regrid_values(v, chunk_size=None), rtol=1e-6, atol=1e-6
+    )
 
     with pytest.raises(ValueError, match="empty"):
         rg_bilin.regrid_fields_batch([])

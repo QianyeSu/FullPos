@@ -145,8 +145,8 @@ def test_thermo_surface_mocked_moist_thermo_slabbing_xarray_and_accessor(
     def _fake_load(name: str) -> Any:
         if name == "physics_satur":
             return lambda p, t, *, flag, linear_mixed, constants, moist_constants: (
-                (0.01 * np.exp((t - 273.15) * 0.05) * (100000.0 / p)).astype(p.dtype, copy=False)
-            )
+                0.01 * np.exp((t - 273.15) * 0.05) * (100000.0 / p)
+            ).astype(p.dtype, copy=False)
         if name == "physics_cuadjtq":
             return lambda p, t, q, *, mode, linear_mixed, constants, moist_constants: (
                 (t + t.dtype.type(0.5)).astype(t.dtype, copy=False),
@@ -195,7 +195,10 @@ def test_thermo_surface_mocked_moist_thermo_slabbing_xarray_and_accessor(
     assert qs_da.dtype == np.float32
     assert qs_da.name == "qsat"
     assert qs_da.attrs["units"] == "kg kg-1"
-    assert "fullpos diagnose_satur(flag=convection, linear_mixed=True)" in qs_da.attrs["history"]
+    assert (
+        "fullpos diagnose_satur(flag=convection, linear_mixed=True)"
+        in qs_da.attrs["history"]
+    )
 
     ds = xr.Dataset({"pressure": p_da, "temperature": t_da, "specific_humidity": q_da})
     t_adj, q_adj = ds.fp.diagnose_cuadjtq(mode="updraft")
@@ -221,10 +224,12 @@ def test_thermo_surface_mocked_surface_layer_dict_dataset_and_dask(
 
     def _fake_load(name: str) -> Any:
         if name == "physics_sea_roughness":
-            return lambda u_star, *, charnock, sea_state_heat, charnock_hq, constants, surface_constants: (
-                u_star * u_star.dtype.type(0.01),
-                u_star * u_star.dtype.type(0.001),
-                u_star * u_star.dtype.type(0.002),
+            return (
+                lambda u_star, *, charnock, sea_state_heat, charnock_hq, constants, surface_constants: (
+                    u_star * u_star.dtype.type(0.01),
+                    u_star * u_star.dtype.type(0.001),
+                    u_star * u_star.dtype.type(0.002),
+                )
             )
         if name == "physics_monin_obukhov_from_fluxes":
             return lambda *args, **kwargs: {
@@ -267,8 +272,18 @@ def test_thermo_surface_mocked_surface_layer_dict_dataset_and_dask(
 
     prof_da = xr.DataArray(arr, dims=("y", "x"))
     prof_ds = prof_da.fp.diagnose_monin_obukhov_from_profile(
-        prof_da, prof_da, prof_da, prof_da, prof_da, prof_da, prof_da, prof_da,
-        prof_da, prof_da, prof_da, prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
+        prof_da,
     )
     assert isinstance(prof_ds, xr.Dataset)
     assert set(prof_ds.data_vars) == set(sl_mod._MO_PROFILE_FIELDS)
@@ -299,7 +314,9 @@ def test_thermo_surface_mocked_surface_layer_dict_dataset_and_dask(
         assert isinstance(lazy_ds, xr.Dataset)
         assert is_dask_xarray(lazy_ds["u_star"])
         computed = lazy_ds.compute()
-        np.testing.assert_allclose(computed["u_star"].values, np.ones((4, 4), dtype=np.float32))
+        np.testing.assert_allclose(
+            computed["u_star"].values, np.ones((4, 4), dtype=np.float32)
+        )
 
 
 @pytest.mark.skipif(
@@ -326,7 +343,19 @@ def test_native_moist_thermo_end_to_end(dtype: Any) -> None:
     )
     assert qs_con_override[2] != qs_cld[2]
 
-    for mode in (0, 1, 2, 3, 4, 5, 6, "env_init", "updraft", "downdraft", "moist_masked"):
+    for mode in (
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        "env_init",
+        "updraft",
+        "downdraft",
+        "moist_masked",
+    ):
         t_adj, q_adj = fp_physics.diagnose_cuadjtq(p, t, q, mode=mode)
         assert t_adj.dtype == np.dtype(dtype)
         assert q_adj.dtype == np.dtype(dtype)
@@ -473,7 +502,19 @@ def test_native_surface_layer_end_to_end(dtype: Any) -> None:
     buom = np.array([0.01, 0.0, -0.02], dtype=dtype)
 
     prof = fp_physics.diagnose_monin_obukhov_from_profile(
-        u, v, t, q, ps, geom, cptgz, cpts, qsam, z0m, z0h, z0q, buom,
+        u,
+        v,
+        t,
+        q,
+        ps,
+        geom,
+        cptgz,
+        cpts,
+        qsam,
+        z0m,
+        z0h,
+        z0q,
+        buom,
         u_curr=np.zeros((3,), dtype=dtype),
         v_curr=np.zeros((3,), dtype=dtype),
     )
@@ -482,12 +523,36 @@ def test_native_surface_layer_end_to_end(dtype: Any) -> None:
     assert prof["zeta"][0] < 0.0 and prof["zeta"][2] > 0.0
 
     scr_default = fp_physics.diagnose_screen_level(
-        u, v, q, geom, cpts, cptgz, ps,
-        z0m, prof["zeta"], z0m, z0h, z0q, prof["zeta"], qsam,
+        u,
+        v,
+        q,
+        geom,
+        cpts,
+        cptgz,
+        ps,
+        z0m,
+        prof["zeta"],
+        z0m,
+        z0h,
+        z0q,
+        prof["zeta"],
+        qsam,
     )
     scr_nowind = fp_physics.diagnose_screen_level(
-        u, v, q, geom, cpts, cptgz, ps,
-        z0m, prof["zeta"], z0m, z0h, z0q, prof["zeta"], qsam,
+        u,
+        v,
+        q,
+        geom,
+        cpts,
+        cptgz,
+        ps,
+        z0m,
+        prof["zeta"],
+        z0m,
+        z0h,
+        z0q,
+        prof["zeta"],
+        qsam,
         pblend=np.full((3,), 40.0, dtype=dtype),
         fblend=np.full((3,), 6.0, dtype=dtype),
         compute_wind=False,
@@ -511,12 +576,30 @@ def test_native_surface_layer_end_to_end(dtype: Any) -> None:
     v_stokes_o = np.array([0.01, -0.02], dtype=dtype)
 
     skin_default = fp_physics.diagnose_ocean_skin_temperature(
-        ssr, slr, sshf_o, slhf_o, ewss_o, nsss_o, u_o, v_o, t_prev, sst,
+        ssr,
+        slr,
+        sshf_o,
+        slhf_o,
+        ewss_o,
+        nsss_o,
+        u_o,
+        v_o,
+        t_prev,
+        sst,
         u_stokes=u_stokes_o,
         v_stokes=v_stokes_o,
     )
     skin_explicit_rust_default = fp_physics.diagnose_ocean_skin_temperature(
-        ssr, slr, sshf_o, slhf_o, ewss_o, nsss_o, u_o, v_o, t_prev, sst,
+        ssr,
+        slr,
+        sshf_o,
+        slhf_o,
+        ewss_o,
+        nsss_o,
+        u_o,
+        v_o,
+        t_prev,
+        sst,
         u_stokes=u_stokes_o,
         v_stokes=v_stokes_o,
         dt_seconds=900.0,
@@ -525,7 +608,16 @@ def test_native_surface_layer_end_to_end(dtype: Any) -> None:
         langmuir=True,
     )
     skin_nolang = fp_physics.diagnose_ocean_skin_temperature(
-        ssr, slr, sshf_o, slhf_o, ewss_o, nsss_o, u_o, v_o, t_prev, sst,
+        ssr,
+        slr,
+        sshf_o,
+        slhf_o,
+        ewss_o,
+        nsss_o,
+        u_o,
+        v_o,
+        t_prev,
+        sst,
         u_stokes=u_stokes_o,
         v_stokes=v_stokes_o,
         dt_seconds=900.0,
@@ -557,8 +649,12 @@ def test_ocean_skin_defaults_match_rust_ocean_skin_config() -> None:
         "langmuir": True,
     }
     fullpos.register_xarray_accessor()
-    da_sig = inspect.signature(xa.FullposDataArrayAccessor.diagnose_ocean_skin_temperature)
-    ds_sig = inspect.signature(xa.FullposDatasetAccessor.diagnose_ocean_skin_temperature)
+    da_sig = inspect.signature(
+        xa.FullposDataArrayAccessor.diagnose_ocean_skin_temperature
+    )
+    ds_sig = inspect.signature(
+        xa.FullposDatasetAccessor.diagnose_ocean_skin_temperature
+    )
     py_sig = inspect.signature(fp_physics.diagnose_ocean_skin_temperature)
     for sig in (py_sig, da_sig, ds_sig):
         for param_name, exp_val in expected.items():
@@ -615,7 +711,9 @@ def test_native_domain_constants_runtime_overrides() -> None:
     q = np.array([0.015, 0.004], dtype=np.float64)
     qs_base = fp_physics.diagnose_satur(p, t)
     qs_cls = fp_physics.diagnose_satur(p, t, moist_constants=mc_alt)
-    qs_map = fp_physics.diagnose_satur(p, t, moist_constants={"r3les": 17.67, "zqmax": 0.6})
+    qs_map = fp_physics.diagnose_satur(
+        p, t, moist_constants={"r3les": 17.67, "zqmax": 0.6}
+    )
     np.testing.assert_allclose(qs_cls, qs_map)
     assert not np.allclose(qs_base, qs_cls)
 
@@ -632,7 +730,9 @@ def test_native_domain_constants_runtime_overrides() -> None:
     sc_def = fp_physics.SurfaceLayerConstants()
     assert sc_def.is_default is True
     assert sc_def.overrides() == {}
-    sc_alt = fp_physics.SurfaceLayerConstants(kappa=0.38, rcheta=4.5, ocean_rho_w=1030.0)
+    sc_alt = fp_physics.SurfaceLayerConstants(
+        kappa=0.38, rcheta=4.5, ocean_rho_w=1030.0
+    )
     assert sc_alt.is_default is False
     assert sc_alt.overrides() == {"kappa": 0.38, "rcheta": 4.5, "ocean_rho_w": 1030.0}
     assert sc_def.replace(kappa=0.38, rcheta=4.5, ocean_rho_w=1030.0) == sc_alt
@@ -648,7 +748,9 @@ def test_native_domain_constants_runtime_overrides() -> None:
     assert np.all(z0m_c > z0m_b)
 
     with pytest.raises(ValueError, match="unknown SurfaceLayerConstants field"):
-        fp_physics.diagnose_sea_roughness(u_star, surface_constants={"invalid_key": 1.0})
+        fp_physics.diagnose_sea_roughness(
+            u_star, surface_constants={"invalid_key": 1.0}
+        )
     with pytest.raises(ValueError):
         fp_physics.SurfaceLayerConstants(kappa=-0.4)
     with pytest.raises(ValueError):
@@ -681,18 +783,47 @@ def test_native_domain_constants_runtime_overrides() -> None:
     u_s = np.full((2,), 5.0, dtype=np.float64)
     v_s = np.full((2,), 1.0, dtype=np.float64)
     scr_base = fp_physics.diagnose_screen_level(
-        u_s, v_s, q_s, geom, cpts, cptgz, ps, z0_s, zeta_s, z0_s, z0_s, z0_s, zeta_s, qsa
+        u_s,
+        v_s,
+        q_s,
+        geom,
+        cpts,
+        cptgz,
+        ps,
+        z0_s,
+        zeta_s,
+        z0_s,
+        z0_s,
+        z0_s,
+        zeta_s,
+        qsa,
     )
     scr_mc = fp_physics.diagnose_screen_level(
-        u_s, v_s, q_s, geom, cpts, cptgz, ps, z0_s, zeta_s, z0_s, z0_s, z0_s, zeta_s, qsa,
+        u_s,
+        v_s,
+        q_s,
+        geom,
+        cpts,
+        cptgz,
+        ps,
+        z0_s,
+        zeta_s,
+        z0_s,
+        z0_s,
+        z0_s,
+        zeta_s,
+        qsa,
         moist_constants={"r3les": 17.625, "r4les": 30.11},
     )
     assert not np.allclose(scr_base["d2m"], scr_mc["d2m"])
 
     # #424: explicit charnock=0.018 / pbl_height_m=1000.0 must override custom SurfaceLayerConstants
     import xarray as xr
+
     sc_custom = {"charnock": 0.030, "pbl_height_m": 2000.0}
-    z0m_sc, _, _ = fp_physics.diagnose_sea_roughness(u_star, surface_constants=sc_custom)
+    z0m_sc, _, _ = fp_physics.diagnose_sea_roughness(
+        u_star, surface_constants=sc_custom
+    )
     z0m_ov, _, _ = fp_physics.diagnose_sea_roughness(
         u_star, charnock=0.018, surface_constants=sc_custom
     )
@@ -719,7 +850,9 @@ def test_native_domain_constants_runtime_overrides() -> None:
         budget=fullpos.ResourceBudget(max_mem=4096),
     )
     assert "CC" in prof_ds["kc"].attrs["long_name"]
-    prof_ds_noattrs = xr.DataArray(u_s, dims=("pt",)).fp.diagnose_monin_obukhov_from_profile(
+    prof_ds_noattrs = xr.DataArray(
+        u_s, dims=("pt",)
+    ).fp.diagnose_monin_obukhov_from_profile(
         xr.DataArray(v_s, dims=("pt",)),
         xr.DataArray(np.full((2,), 290.0), dims=("pt",)),
         xr.DataArray(q_s, dims=("pt",)),
@@ -759,24 +892,59 @@ def test_surface_layer_option_overrides_budget_policy_and_accessors(
 
     with pytest.raises(ValueError, match="charnock"):
         fp_physics.diagnose_monin_obukhov_from_fluxes(
-            sshf, slhf, ewss, nsss, t_f, q_f, ps_f, zm_f,
+            sshf,
+            slhf,
+            ewss,
+            nsss,
+            t_f,
+            q_f,
+            ps_f,
+            zm_f,
             charnock=0.018,
             config=fp_physics.MoninObukhovFluxConfig(charnock=0.025),
         )
 
     flux_cfg_inh = fp_physics.diagnose_monin_obukhov_from_fluxes(
-        sshf, slhf, ewss, nsss, t_f, q_f, ps_f, zm_f,
+        sshf,
+        slhf,
+        ewss,
+        nsss,
+        t_f,
+        q_f,
+        ps_f,
+        zm_f,
         config=fp_physics.MoninObukhovFluxConfig(pbl_height_m=1500.0, charnock=0.025),
     )
     flux_sc_inh = fp_physics.diagnose_monin_obukhov_from_fluxes(
-        sshf, slhf, ewss, nsss, t_f, q_f, ps_f, zm_f,
+        sshf,
+        slhf,
+        ewss,
+        nsss,
+        t_f,
+        q_f,
+        ps_f,
+        zm_f,
         surface_constants={"pbl_height_m": 1500.0, "charnock": 0.025},
     )
     flux_def = fp_physics.diagnose_monin_obukhov_from_fluxes(
-        sshf, slhf, ewss, nsss, t_f, q_f, ps_f, zm_f,
+        sshf,
+        slhf,
+        ewss,
+        nsss,
+        t_f,
+        q_f,
+        ps_f,
+        zm_f,
     )
     flux_sc_ovr = fp_physics.diagnose_monin_obukhov_from_fluxes(
-        sshf, slhf, ewss, nsss, t_f, q_f, ps_f, zm_f,
+        sshf,
+        slhf,
+        ewss,
+        nsss,
+        t_f,
+        q_f,
+        ps_f,
+        zm_f,
         pbl_height_m=1000.0,
         charnock=0.018,
         surface_constants={"pbl_height_m": 1500.0, "charnock": 0.025},
@@ -802,24 +970,84 @@ def test_surface_layer_option_overrides_budget_policy_and_accessors(
 
     with pytest.raises(ValueError, match="pbl_height_m"):
         fp_physics.diagnose_monin_obukhov_from_profile(
-            u_p, v_p, t_f, q_p, ps_f, geom_p, cptgz_p, cpts_p, qsa_p, z0_p, z0_p, z0_p, buom_p,
+            u_p,
+            v_p,
+            t_f,
+            q_p,
+            ps_f,
+            geom_p,
+            cptgz_p,
+            cpts_p,
+            qsa_p,
+            z0_p,
+            z0_p,
+            z0_p,
+            buom_p,
             pbl_height_m=1000.0,
             config=fp_physics.MoninObukhovProfileConfig(pbl_height_m=1500.0),
         )
 
     prof_cfg_inh = fp_physics.diagnose_monin_obukhov_from_profile(
-        u_p, v_p, t_f, q_p, ps_f, geom_p, cptgz_p, cpts_p, qsa_p, z0_p, z0_p, z0_p, buom_p,
+        u_p,
+        v_p,
+        t_f,
+        q_p,
+        ps_f,
+        geom_p,
+        cptgz_p,
+        cpts_p,
+        qsa_p,
+        z0_p,
+        z0_p,
+        z0_p,
+        buom_p,
         config=fp_physics.MoninObukhovProfileConfig(pbl_height_m=1500.0),
     )
     prof_sc_inh = fp_physics.diagnose_monin_obukhov_from_profile(
-        u_p, v_p, t_f, q_p, ps_f, geom_p, cptgz_p, cpts_p, qsa_p, z0_p, z0_p, z0_p, buom_p,
+        u_p,
+        v_p,
+        t_f,
+        q_p,
+        ps_f,
+        geom_p,
+        cptgz_p,
+        cpts_p,
+        qsa_p,
+        z0_p,
+        z0_p,
+        z0_p,
+        buom_p,
         surface_constants={"pbl_height_m": 1500.0},
     )
     prof_def = fp_physics.diagnose_monin_obukhov_from_profile(
-        u_p, v_p, t_f, q_p, ps_f, geom_p, cptgz_p, cpts_p, qsa_p, z0_p, z0_p, z0_p, buom_p,
+        u_p,
+        v_p,
+        t_f,
+        q_p,
+        ps_f,
+        geom_p,
+        cptgz_p,
+        cpts_p,
+        qsa_p,
+        z0_p,
+        z0_p,
+        z0_p,
+        buom_p,
     )
     prof_sc_ovr = fp_physics.diagnose_monin_obukhov_from_profile(
-        u_p, v_p, t_f, q_p, ps_f, geom_p, cptgz_p, cpts_p, qsa_p, z0_p, z0_p, z0_p, buom_p,
+        u_p,
+        v_p,
+        t_f,
+        q_p,
+        ps_f,
+        geom_p,
+        cptgz_p,
+        cpts_p,
+        qsa_p,
+        z0_p,
+        z0_p,
+        z0_p,
+        buom_p,
         pbl_height_m=1000.0,
         surface_constants={"pbl_height_m": 1500.0},
     )
@@ -849,7 +1077,9 @@ def test_surface_layer_option_overrides_budget_policy_and_accessors(
         slab_target_bytes=128,
     )
 
-    u_star_32 = np.linspace(0.2, 0.9, n_rows * n_cols, dtype=np.float64).reshape(n_rows, n_cols)
+    u_star_32 = np.linspace(0.2, 0.9, n_rows * n_cols, dtype=np.float64).reshape(
+        n_rows, n_cols
+    )
     ref_sea = fp_physics.diagnose_sea_roughness(u_star_32)
     spy_calls.clear()
     slab_sea = fp_physics.diagnose_sea_roughness(
@@ -863,16 +1093,30 @@ def test_surface_layer_option_overrides_budget_policy_and_accessors(
 
     # .fp DataArray & Dataset accessors with budget, policy, and keep_attrs=False
     dims = ("lat", "lon")
+
     def _da(val: float | np.ndarray) -> xr.DataArray:
-        arr = np.full((n_rows, n_cols), val, dtype=np.float64) if np.isscalar(val) else val
+        arr = (
+            np.full((n_rows, n_cols), val, dtype=np.float64)
+            if np.isscalar(val)
+            else val
+        )
         return xr.DataArray(arr, dims=dims, attrs={"seed": "keep"})
 
     flux_ref = fp_physics.diagnose_monin_obukhov_from_fluxes(
-        *[_da(x).values for x in (-50.0, -120.0, -0.08, -0.03, 290.0, 0.010, 101325.0, 10.0)]
+        *[
+            _da(x).values
+            for x in (-50.0, -120.0, -0.08, -0.03, 290.0, 0.010, 101325.0, 10.0)
+        ]
     )
     spy_calls.clear()
     flux_acc = _da(-50.0).fp.diagnose_monin_obukhov_from_fluxes(
-        _da(-120.0), _da(-0.08), _da(-0.03), _da(290.0), _da(0.010), _da(101325.0), _da(10.0),
+        _da(-120.0),
+        _da(-0.08),
+        _da(-0.03),
+        _da(290.0),
+        _da(0.010),
+        _da(101325.0),
+        _da(10.0),
         budget=tight_budget,
         policy=tight_policy,
         keep_attrs=False,
@@ -901,18 +1145,36 @@ def test_surface_layer_option_overrides_budget_policy_and_accessors(
     # Screen level accessor with budget, policy, keep_attrs
     zeta_32 = np.full((n_rows, n_cols), -0.1, dtype=np.float64)
     scr_ref = fp_physics.diagnose_screen_level(
-        np.full_like(sst_32, 5.0), np.full_like(sst_32, 1.0), np.full_like(sst_32, 0.008),
-        np.full_like(sst_32, 10.0 * g), np.full_like(sst_32, cp * 290.0),
-        np.full_like(sst_32, cp * 289.0 + 10.0 * g), np.full_like(sst_32, 101325.0),
-        np.full_like(sst_32, 1.0e-4), zeta_32, np.full_like(sst_32, 1.0e-4),
-        np.full_like(sst_32, 1.0e-4), np.full_like(sst_32, 1.0e-4), zeta_32,
+        np.full_like(sst_32, 5.0),
+        np.full_like(sst_32, 1.0),
+        np.full_like(sst_32, 0.008),
+        np.full_like(sst_32, 10.0 * g),
+        np.full_like(sst_32, cp * 290.0),
+        np.full_like(sst_32, cp * 289.0 + 10.0 * g),
+        np.full_like(sst_32, 101325.0),
+        np.full_like(sst_32, 1.0e-4),
+        zeta_32,
+        np.full_like(sst_32, 1.0e-4),
+        np.full_like(sst_32, 1.0e-4),
+        np.full_like(sst_32, 1.0e-4),
+        zeta_32,
         np.full_like(sst_32, 0.011),
     )
     spy_calls.clear()
     scr_acc = _da(5.0).fp.diagnose_screen_level(
-        _da(1.0), _da(0.008), _da(10.0 * g), _da(cp * 290.0), _da(cp * 289.0 + 10.0 * g),
-        _da(101325.0), _da(1.0e-4), _da(zeta_32), _da(1.0e-4), _da(1.0e-4),
-        _da(1.0e-4), _da(zeta_32), _da(0.011),
+        _da(1.0),
+        _da(0.008),
+        _da(10.0 * g),
+        _da(cp * 290.0),
+        _da(cp * 289.0 + 10.0 * g),
+        _da(101325.0),
+        _da(1.0e-4),
+        _da(zeta_32),
+        _da(1.0e-4),
+        _da(1.0e-4),
+        _da(1.0e-4),
+        _da(zeta_32),
+        _da(0.011),
         budget=tight_budget,
         policy=tight_policy,
         keep_attrs=False,
@@ -924,18 +1186,35 @@ def test_surface_layer_option_overrides_budget_policy_and_accessors(
 
     # Profile .fp accessor with explicit pbl_height_m=None inheriting surface_constants
     prof_ref_32 = fp_physics.diagnose_monin_obukhov_from_profile(
-        np.full_like(sst_32, 6.0), np.full_like(sst_32, 1.5), np.full_like(sst_32, 290.0),
-        np.full_like(sst_32, 0.008), np.full_like(sst_32, 101325.0), np.full_like(sst_32, 10.0 * g),
-        np.full_like(sst_32, cp * 289.0 + 10.0 * g), np.full_like(sst_32, cp * 292.0),
-        np.full_like(sst_32, 0.012), np.full_like(sst_32, 1.0e-4), np.full_like(sst_32, 1.0e-4),
-        np.full_like(sst_32, 1.0e-4), np.full_like(sst_32, 0.003),
+        np.full_like(sst_32, 6.0),
+        np.full_like(sst_32, 1.5),
+        np.full_like(sst_32, 290.0),
+        np.full_like(sst_32, 0.008),
+        np.full_like(sst_32, 101325.0),
+        np.full_like(sst_32, 10.0 * g),
+        np.full_like(sst_32, cp * 289.0 + 10.0 * g),
+        np.full_like(sst_32, cp * 292.0),
+        np.full_like(sst_32, 0.012),
+        np.full_like(sst_32, 1.0e-4),
+        np.full_like(sst_32, 1.0e-4),
+        np.full_like(sst_32, 1.0e-4),
+        np.full_like(sst_32, 0.003),
         surface_constants={"pbl_height_m": 1500.0},
     )
     spy_calls.clear()
     prof_acc_32 = _da(6.0).fp.diagnose_monin_obukhov_from_profile(
-        _da(1.5), _da(290.0), _da(0.008), _da(101325.0), _da(10.0 * g),
-        _da(cp * 289.0 + 10.0 * g), _da(cp * 292.0), _da(0.012),
-        _da(1.0e-4), _da(1.0e-4), _da(1.0e-4), _da(0.003),
+        _da(1.5),
+        _da(290.0),
+        _da(0.008),
+        _da(101325.0),
+        _da(10.0 * g),
+        _da(cp * 289.0 + 10.0 * g),
+        _da(cp * 292.0),
+        _da(0.012),
+        _da(1.0e-4),
+        _da(1.0e-4),
+        _da(1.0e-4),
+        _da(0.003),
         surface_constants={"pbl_height_m": 1500.0},
         budget=tight_budget,
         policy=tight_policy,
@@ -968,4 +1247,3 @@ def test_surface_layer_option_overrides_budget_policy_and_accessors(
     assert spy_calls[-1][2] is tight_budget and spy_calls[-1][3] is tight_policy
     assert flux_ds_out["z0m"].attrs == {}
     np.testing.assert_allclose(flux_ds_out["w_star"].values, flux_ref["w_star"])
-

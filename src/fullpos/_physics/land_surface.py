@@ -47,7 +47,10 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "kmfl": {"units": "m2 s-2", "long_name": "Surface kinematic momentum flux"},
     "khfl": {"units": "K m s-1", "long_name": "Surface kinematic sensible heat flux"},
     "kqfl": {"units": "kg kg-1 m s-1", "long_name": "Surface kinematic moisture flux"},
-    "lamsk": {"units": "W m-2 K-1", "long_name": "Tiled skin-layer thermal conductivity"},
+    "lamsk": {
+        "units": "W m-2 K-1",
+        "long_name": "Tiled skin-layer thermal conductivity",
+    },
     "js": {"units": "W m-2", "long_name": "Tiled dry static energy surface flux"},
     "jq": {"units": "kg m-2 s-1", "long_name": "Tiled surface moisture flux"},
     "ssk": {"units": "J kg-1", "long_name": "Updated tiled skin dry static energy"},
@@ -56,8 +59,14 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "slh": {"units": "W m-2", "long_name": "Tiled surface latent heat flux"},
     "str": {"units": "W m-2", "long_name": "Tiled net thermal longwave radiation"},
     "g0": {"units": "W m-2", "long_name": "Tiled ground heat flux"},
-    "sl": {"units": "J kg-1", "long_name": "Updated lowest-model-level dry static energy"},
-    "ql": {"units": "kg kg-1", "long_name": "Updated lowest-model-level specific humidity"},
+    "sl": {
+        "units": "J kg-1",
+        "long_name": "Updated lowest-model-level dry static energy",
+    },
+    "ql": {
+        "units": "kg kg-1",
+        "long_name": "Updated lowest-model-level specific humidity",
+    },
     "qs": {"units": "kg kg-1", "long_name": "Surface saturation specific humidity"},
     "dqs_dt": {
         "units": "kg kg-1 K-1",
@@ -67,11 +76,23 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "cpts": {"units": "J kg-1", "long_name": "Surface dry static energy"},
     "wetb": {"units": "s m-1", "long_name": "Bare soil surface resistance"},
     "wetl": {"units": "s m-1", "long_name": "Low-vegetation canopy resistance"},
-    "wetlu": {"units": "s m-1", "long_name": "Unstressed low-vegetation canopy resistance"},
+    "wetlu": {
+        "units": "s m-1",
+        "long_name": "Unstressed low-vegetation canopy resistance",
+    },
     "weth": {"units": "s m-1", "long_name": "High-vegetation canopy resistance"},
-    "weths": {"units": "s m-1", "long_name": "High-vegetation canopy resistance over snow"},
-    "csat": {"units": "1", "long_name": "Evaporation weighting factor for saturation term"},
-    "cair": {"units": "1", "long_name": "Evaporation weighting factor for atmospheric term"},
+    "weths": {
+        "units": "s m-1",
+        "long_name": "High-vegetation canopy resistance over snow",
+    },
+    "csat": {
+        "units": "1",
+        "long_name": "Evaporation weighting factor for saturation term",
+    },
+    "cair": {
+        "units": "1",
+        "long_name": "Evaporation weighting factor for atmospheric term",
+    },
     "cptsu": {"units": "J kg-1", "long_name": "Unstressed surface dry static energy"},
     "csatu": {
         "units": "1",
@@ -81,13 +102,24 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
         "units": "1",
         "long_name": "Unstressed evaporation weighting factor for atmospheric term",
     },
-    "csnw": {"units": "1", "long_name": "Snow/high-canopy evaporation weighting factor"},
+    "csnw": {
+        "units": "1",
+        "long_name": "Snow/high-canopy evaporation weighting factor",
+    },
     "canalb": {"units": "1", "long_name": "Urban canyon bulk solar albedo"},
     "gust": {"units": "m s-1", "long_name": "10 m turbulent wind gust speed"},
 }
 
 _VSFLX_FIELDS: tuple[str, ...] = ("kmfl", "khfl", "kqfl")
-_VEVAP_FIELDS: tuple[str, ...] = ("cpts", "csat", "cair", "cptsu", "csatu", "cairu", "csnw")
+_VEVAP_FIELDS: tuple[str, ...] = (
+    "cpts",
+    "csat",
+    "cair",
+    "cptsu",
+    "csatu",
+    "cairu",
+    "csnw",
+)
 
 _SURFSEB_OUTPUT_SPECS: tuple[tuple[str, str, str], ...] = (
     ("js", "full", "float"),
@@ -151,7 +183,9 @@ def coerce_land_surface_constants(
     land_constants: LandSurfaceConstantsLike,
 ) -> LandSurfaceConstants | None:
     """Normalize ``land_constants`` to a validated bundle or ``None`` for defaults."""
-    return _coerce_domain_constants(land_constants, "LandSurfaceConstants", "land_constants")
+    return _coerce_domain_constants(
+        land_constants, "LandSurfaceConstants", "land_constants"
+    )
 
 
 def _resolve_budget(
@@ -172,7 +206,9 @@ def _resolve_budget(
 
 def _validate_tile(tile: int) -> int:
     if isinstance(tile, bool) or not isinstance(tile, (int, np.integer)):
-        raise TypeError(f"tile must be an integer in 1..=10, got {type(tile).__name__!r}")
+        raise TypeError(
+            f"tile must be an integer in 1..=10, got {type(tile).__name__!r}"
+        )
     t = int(tile)
     if not (1 <= t <= 10):
         raise ValueError(f"tile must be in 1..=10, got {t}")
@@ -397,7 +433,11 @@ def diagnose_skin_conductivity(
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
     native_fn = load_native_fn("physics_diagnose_skin_conductivity")
     vdim = _resolve_axis_dim(
-        tskm1m, tile_dim, candidates=_TILE_DIM_CANDIDATES, axis=axis, dim_kwarg_name="tile_dim"
+        tskm1m,
+        tile_dim,
+        candidates=_TILE_DIM_CANDIDATES,
+        axis=axis,
+        dim_kwarg_name="tile_dim",
     )
     hist = _append_domain_history(
         f"fullpos diagnose_skin_conductivity(dt={eff_dt:g}, lsicoup={bool(lsicoup)})",
@@ -527,7 +567,11 @@ def diagnose_surface_energy_balance(
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
     native_fn = load_native_fn("physics_diagnose_surface_energy_balance")
     vdim = _resolve_axis_dim(
-        tskm1m, tile_dim, candidates=_TILE_DIM_CANDIDATES, axis=axis, dim_kwarg_name="tile_dim"
+        tskm1m,
+        tile_dim,
+        candidates=_TILE_DIM_CANDIDATES,
+        axis=axis,
+        dim_kwarg_name="tile_dim",
     )
     hist = _append_domain_history(
         f"fullpos diagnose_surface_energy_balance(lelwdd={bool(lelwdd)}, lelwtl={bool(lelwtl)})",
@@ -680,7 +724,11 @@ def diagnose_surface_canopy_resistance(
     resolved_budget = _resolve_budget(budget, policy, max_mem, clamp_low_ram)
     native_fn = load_native_fn("physics_diagnose_surface_canopy_resistance")
     vdim = _resolve_axis_dim(
-        wsa_m1m, soil_dim, candidates=_SOIL_DIM_CANDIDATES, axis=axis, dim_kwarg_name="soil_dim"
+        wsa_m1m,
+        soil_dim,
+        candidates=_SOIL_DIM_CANDIDATES,
+        axis=axis,
+        dim_kwarg_name="soil_dim",
     )
     if soil_depths is not None:
         soil_depths, _ = convert_to_si(soil_depths, "height", name="soil_depths")
@@ -852,7 +900,21 @@ def diagnose_surface_evap_partition(
         resolved_ls,
     )
     prim, extras = _prepare_pointwise_inputs(
-        wlmx, (t_lev, q_lev, p_surf, tsk_m1m, tsa_m1m, qs, cfq, wetb, wetl, wetlu, weth, weths)
+        wlmx,
+        (
+            t_lev,
+            q_lev,
+            p_surf,
+            tsk_m1m,
+            tsa_m1m,
+            qs,
+            cfq,
+            wetb,
+            wetl,
+            wetlu,
+            weth,
+            weths,
+        ),
     )
 
     def _kernel(*args: Any) -> tuple[Any, ...]:
@@ -943,11 +1005,11 @@ def diagnose_urban_canyon_albedo(
         "land_constants",
         resolved_ls,
     )
-    prim, extras = _prepare_pointwise_inputs(mu0, (wall_albedo, road_albedo, canyon_hwr))
+    prim, extras = _prepare_pointwise_inputs(
+        mu0, (wall_albedo, road_albedo, canyon_hwr)
+    )
 
-    def _kernel(
-        mu0_a: Any, wa_a: Any, ra_a: Any, hwr_a: Any
-    ) -> Any:
+    def _kernel(mu0_a: Any, wa_a: Any, ra_a: Any, hwr_a: Any) -> Any:
         return native_fn(
             mu0_a,
             wall_albedo=wa_a,
@@ -969,7 +1031,12 @@ def diagnose_urban_canyon_albedo(
         budget=resolved_budget,
         extra_attrs=_FIELD_ATTRS["canalb"] if keep_attrs else None,
         output_names=("canalb",),
-        input_units=("dimensionless", "dimensionless", "dimensionless", "dimensionless"),
+        input_units=(
+            "dimensionless",
+            "dimensionless",
+            "dimensionless",
+            "dimensionless",
+        ),
         input_names=("mu0", "wall_albedo", "road_albedo", "canyon_hwr"),
         output_units=("1",),
     )

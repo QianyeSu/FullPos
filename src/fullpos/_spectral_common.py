@@ -61,7 +61,9 @@ def _validate_grid_batch(
         raise ValueError("cannot filter an empty field batch")
     expected = grid.size
     if arr.shape[1] != expected:
-        raise ValueError(f"batch fields have {arr.shape[1]} points, expected {expected}")
+        raise ValueError(
+            f"batch fields have {arr.shape[1]} points, expected {expected}"
+        )
     policy = _normalize_missing_policy(missing_policy)
     if policy == "error" and _has_nonfinite(arr):
         missing_count = int(arr.size - np.isfinite(arr).sum())
@@ -116,7 +118,9 @@ def _default_ntrunc(
     if ntrunc is None:
         return min(source_grid.n - 1, target_grid.n - 1)
     value = int(ntrunc)
-    max_ntrunc = min(_max_gaussian_ntrunc(source_grid), _max_gaussian_ntrunc(target_grid))
+    max_ntrunc = min(
+        _max_gaussian_ntrunc(source_grid), _max_gaussian_ntrunc(target_grid)
+    )
     if value < 0 or value > max_ntrunc:
         raise ValueError(f"ntrunc must be between 0 and {max_ntrunc}, got {ntrunc}")
     return value

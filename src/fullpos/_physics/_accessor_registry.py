@@ -66,7 +66,9 @@ class DiagnosticSpec:
     optional_vars: tuple[VarSpec, ...] = ()
     params: tuple[ParamSpec, ...] = ()
     primary_group: PrimaryGroupSpec | None = None
-    mutually_exclusive_opt_groups: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()
+    mutually_exclusive_opt_groups: tuple[
+        tuple[tuple[str, ...], tuple[str, ...]], ...
+    ] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -1086,7 +1088,9 @@ def _build_ds_method(spec: DiagnosticSpec) -> Callable[..., Any]:
 
     _method.__name__ = spec.name
     _method.__qualname__ = f"_RegisteredPhysicsDatasetMixin.{spec.name}"
-    _method.__doc__ = spec.doc.replace(" via :", " from variables in this ``Dataset`` via :")
+    _method.__doc__ = spec.doc.replace(
+        " via :", " from variables in this ``Dataset`` via :"
+    )
     _method.__signature__ = sig  # type: ignore[attr-defined]
     return _method
 

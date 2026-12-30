@@ -236,7 +236,9 @@ def prepare_temperature_request(
         hybrid_coefficients=hybrid_coefficients,
         surface_pressure=surface_pressure,
     )
-    temp = _resolve_temperature(values, reference, temperature=temperature, chunks=chunks)
+    temp = _resolve_temperature(
+        values, reference, temperature=temperature, chunks=chunks
+    )
     return TemperatureRequest(
         levels=normalized_levels,
         hybrid_dim=hybrid_dim,
@@ -253,7 +255,9 @@ def _normalize_temperature_levels(levels) -> np.ndarray:
     levels_si, _ = convert_to_si(levels, "temperature", name="levels")
     arr = np.asarray(levels_si, dtype=np.float64).reshape(-1)
     if arr.size == 0:
-        raise ValueError("temperature interpolation requires at least one target temperature level")
+        raise ValueError(
+            "temperature interpolation requires at least one target temperature level"
+        )
     if not np.isfinite(arr).all():
         raise ValueError("temperature levels must be finite")
     if np.any(arr <= 0.0):
@@ -298,7 +302,9 @@ def _interpolate_data_array(
         operator_prefix="temperature",
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=(_lazy := _lazy_target_args(request, eff_history))[0],
         lazy_aux=_lazy[1],
     )
@@ -352,7 +358,9 @@ def _interpolate_wind_pair(
         operator_name="temperature_ppuv",
         extra_attrs=_TEMPERATURE_EXTRA_ATTRS,
         history_line=_temperature_history_line(request.levels),
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=lazy_spec,
         lazy_aux=lazy_aux,
     )

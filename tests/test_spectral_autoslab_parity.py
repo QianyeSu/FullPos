@@ -22,7 +22,9 @@ from fullpos.spectral import (
 )
 
 
-def _make_coeffs(nfields: int, ntrunc: int, dtype: np.dtype[Any], seed: int) -> np.ndarray:
+def _make_coeffs(
+    nfields: int, ntrunc: int, dtype: np.dtype[Any], seed: int
+) -> np.ndarray:
     rng = np.random.default_rng(seed)
     nspec2 = (ntrunc + 1) * (ntrunc + 2)
     return rng.normal(scale=0.1, size=(nfields, nspec2)).astype(dtype)
@@ -62,26 +64,42 @@ def test_spectral_synthesis_monolithic_auto_and_parity(
 
     monkeypatch.setattr(ectrans, "synthesis", _spy_synth)
 
-    ref_chunks = spectral_synthesis_chunks(coeffs, grid=grid, ntrunc=ntrunc, chunk_size=None)
+    ref_chunks = spectral_synthesis_chunks(
+        coeffs, grid=grid, ntrunc=ntrunc, chunk_size=None
+    )
     seen_chunks.clear()
-    auto_chunks = spectral_synthesis_chunks(coeffs, grid=grid, ntrunc=ntrunc, chunk_size="auto")
+    auto_chunks = spectral_synthesis_chunks(
+        coeffs, grid=grid, ntrunc=ntrunc, chunk_size="auto"
+    )
     assert seen_chunks == [nfields]
     np.testing.assert_array_equal(auto_chunks, ref_chunks)
 
     # Multi-axis spectral_synthesis
     coeffs_3d = coeffs.reshape((3, 4, -1))
     coeffs_mid = np.ascontiguousarray(np.moveaxis(coeffs_3d, -1, 1))
-    ref_nd = spectral_synthesis(coeffs_mid, grid=grid, ntrunc=ntrunc, axis=1, chunk_size=None)
+    ref_nd = spectral_synthesis(
+        coeffs_mid, grid=grid, ntrunc=ntrunc, axis=1, chunk_size=None
+    )
     seen_chunks.clear()
-    auto_nd = spectral_synthesis(coeffs_mid, grid=grid, ntrunc=ntrunc, axis=1, chunk_size="auto")
+    auto_nd = spectral_synthesis(
+        coeffs_mid, grid=grid, ntrunc=ntrunc, axis=1, chunk_size="auto"
+    )
     assert seen_chunks == [nfields]
     np.testing.assert_array_equal(auto_nd, ref_nd)
 
-    tol = {"rtol": 1e-11, "atol": 1e-12} if np.dtype(dtype) == np.float64 else {"rtol": 1e-5, "atol": 1e-6}
+    tol = (
+        {"rtol": 1e-11, "atol": 1e-12}
+        if np.dtype(dtype) == np.float64
+        else {"rtol": 1e-5, "atol": 1e-6}
+    )
     # Bounded-memory streaming under explicit ResourceBudget & explicit int chunk_size
     seen_chunks.clear()
-    with resource_budget(max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
-        budget_out = spectral_synthesis_chunks(coeffs, grid=grid, ntrunc=ntrunc, chunk_size="auto")
+    with resource_budget(
+        max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"
+    ):
+        budget_out = spectral_synthesis_chunks(
+            coeffs, grid=grid, ntrunc=ntrunc, chunk_size="auto"
+        )
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
     np.testing.assert_allclose(budget_out, ref_chunks, equal_nan=True, **tol)
@@ -109,15 +127,21 @@ def test_spectral_wind_synthesis_monolithic_auto_and_parity(
     ectrans = spectral_mod._import_native_backend()
     orig_vordiv = ectrans.vordiv_synthesis
 
-    def _spy_vordiv(v_arr: np.ndarray, d_arr: np.ndarray, *args: Any, **kwargs: Any) -> Any:
+    def _spy_vordiv(
+        v_arr: np.ndarray, d_arr: np.ndarray, *args: Any, **kwargs: Any
+    ) -> Any:
         seen_chunks.append(int(v_arr.shape[0]))
         return orig_vordiv(v_arr, d_arr, *args, **kwargs)
 
     monkeypatch.setattr(ectrans, "vordiv_synthesis", _spy_vordiv)
 
-    ref_u, ref_v = spectral_wind_synthesis(vor, div, grid=grid, ntrunc=ntrunc, chunk_size=None)
+    ref_u, ref_v = spectral_wind_synthesis(
+        vor, div, grid=grid, ntrunc=ntrunc, chunk_size=None
+    )
     seen_chunks.clear()
-    auto_u, auto_v = spectral_wind_synthesis(vor, div, grid=grid, ntrunc=ntrunc, chunk_size="auto")
+    auto_u, auto_v = spectral_wind_synthesis(
+        vor, div, grid=grid, ntrunc=ntrunc, chunk_size="auto"
+    )
     assert seen_chunks == [nfields]
     np.testing.assert_array_equal(auto_u, ref_u)
     np.testing.assert_array_equal(auto_v, ref_v)
@@ -127,8 +151,12 @@ def test_spectral_wind_synthesis_monolithic_auto_and_parity(
     atol_u = base_atol * max(1.0, float(np.max(np.abs(ref_u))))
     atol_v = base_atol * max(1.0, float(np.max(np.abs(ref_v))))
     seen_chunks.clear()
-    with resource_budget(max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
-        b_u, b_v = spectral_wind_synthesis(vor, div, grid=grid, ntrunc=ntrunc, chunk_size="auto")
+    with resource_budget(
+        max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"
+    ):
+        b_u, b_v = spectral_wind_synthesis(
+            vor, div, grid=grid, ntrunc=ntrunc, chunk_size="auto"
+        )
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
     np.testing.assert_allclose(b_u, ref_u, equal_nan=True, rtol=rtol, atol=atol_u)
@@ -169,9 +197,15 @@ def test_regridder_linear_gaussian_monolithic_auto_and_parity(
     assert seen_chunks == [nfields]
     np.testing.assert_array_equal(auto, ref)
 
-    tol = {"rtol": 1e-11, "atol": 1e-12} if np.dtype(dtype) == np.float64 else {"rtol": 1e-5, "atol": 1e-6}
+    tol = (
+        {"rtol": 1e-11, "atol": 1e-12}
+        if np.dtype(dtype) == np.float64
+        else {"rtol": 1e-5, "atol": 1e-6}
+    )
     seen_chunks.clear()
-    with resource_budget(max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
+    with resource_budget(
+        max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"
+    ):
         budget_out = rg.regrid_values(arr, chunk_size="auto")
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
@@ -224,10 +258,16 @@ def test_spectral_filters_monolithic_auto_and_parity(
     assert seen_chunks == [nfields]
     np.testing.assert_array_equal(auto_fused, ref_fused)
 
-    tol = {"rtol": 1e-11, "atol": 1e-12} if np.dtype(dtype) == np.float64 else {"rtol": 1e-5, "atol": 1e-6}
+    tol = (
+        {"rtol": 1e-11, "atol": 1e-12}
+        if np.dtype(dtype) == np.float64
+        else {"rtol": 1e-5, "atol": 1e-6}
+    )
     # Bounded-memory streaming under ResourceBudget & explicit int chunk_size
     seen_chunks.clear()
-    with resource_budget(max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
+    with resource_budget(
+        max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"
+    ):
         budget_fused = spectral_filter_fused(
             arr, grid=grid, ntrunc=ntrunc, weights=weights, chunk_size="auto"
         )
@@ -258,7 +298,9 @@ def test_spectral_flux_divergence_monolithic_auto_and_parity(
     seen_chunks: list[int] = []
     orig_eval = mass_corr_mod._eval_flux_div_kernel
 
-    def _spy_eval(flat_in: dict[str, np.ndarray], *args: Any, **kwargs: Any) -> dict[str, np.ndarray]:
+    def _spy_eval(
+        flat_in: dict[str, np.ndarray], *args: Any, **kwargs: Any
+    ) -> dict[str, np.ndarray]:
         seen_chunks.append(int(flat_in["primary"].shape[0]))
         return orig_eval(flat_in, *args, **kwargs)
 
@@ -270,9 +312,15 @@ def test_spectral_flux_divergence_monolithic_auto_and_parity(
     assert seen_chunks == [nfields]
     np.testing.assert_array_equal(auto, ref)
 
-    tol = {"rtol": 1e-11, "atol": 1e-12} if np.dtype(dtype) == np.float64 else {"rtol": 1e-5, "atol": 1e-6}
+    tol = (
+        {"rtol": 1e-11, "atol": 1e-12}
+        if np.dtype(dtype) == np.float64
+        else {"rtol": 1e-5, "atol": 1e-6}
+    )
     seen_chunks.clear()
-    with resource_budget(max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
+    with resource_budget(
+        max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"
+    ):
         budget_out = spectral_flux_divergence(fx, fy, grid=grid, chunk_size="auto")
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
@@ -352,7 +400,9 @@ def test_regridder_data_array_linear_monolithic_auto_and_budget(
     np.testing.assert_array_equal(auto.values, ref.values)
 
     seen_chunks.clear()
-    with resource_budget(max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
+    with resource_budget(
+        max_mem="16KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"
+    ):
         budget_out = rg.regrid_data_array(da_in, chunk_size="auto")
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
@@ -380,12 +430,18 @@ def test_slab_overrides_and_low_ram_hardware_snapshot_fallback(
 
     monkeypatch.setattr(ectrans, "synthesis", _spy_synth)
 
-    ref = spectral_synthesis_chunks(coeffs, grid=grid, ntrunc=grid.n - 1, chunk_size=None)
+    ref = spectral_synthesis_chunks(
+        coeffs, grid=grid, ntrunc=grid.n - 1, chunk_size=None
+    )
 
     # slab_budget_fraction override triggers bounded slabbing
     seen_chunks.clear()
-    with resource_budget(slab_budget_fraction=1e-6, slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
-        frac_out = spectral_synthesis_chunks(coeffs, grid=grid, ntrunc=grid.n - 1, chunk_size="auto")
+    with resource_budget(
+        slab_budget_fraction=1e-6, slab_min_levels=1, slab_min_chunk_bytes="1KiB"
+    ):
+        frac_out = spectral_synthesis_chunks(
+            coeffs, grid=grid, ntrunc=grid.n - 1, chunk_size="auto"
+        )
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
     np.testing.assert_allclose(frac_out, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
@@ -394,7 +450,9 @@ def test_slab_overrides_and_low_ram_hardware_snapshot_fallback(
     seen_chunks.clear()
     monkeypatch.setenv("FULLPOS_MIN_CHUNK_BYTES", "1KiB")
     with resource_budget(max_mem="16KiB", slab_min_levels=1):
-        env_out = spectral_synthesis_chunks(coeffs, grid=grid, ntrunc=grid.n - 1, chunk_size="auto")
+        env_out = spectral_synthesis_chunks(
+            coeffs, grid=grid, ntrunc=grid.n - 1, chunk_size="auto"
+        )
     monkeypatch.delenv("FULLPOS_MIN_CHUNK_BYTES", raising=False)
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
@@ -414,9 +472,13 @@ def test_slab_overrides_and_low_ram_hardware_snapshot_fallback(
         source="test",
     )
     seen_chunks.clear()
-    monkeypatch.setattr(spectral_mod, "probe_hardware_snapshot", lambda *_a, **_kw: low_hw)
+    monkeypatch.setattr(
+        spectral_mod, "probe_hardware_snapshot", lambda *_a, **_kw: low_hw
+    )
     monkeypatch.setattr(rb_mod, "probe_hardware_snapshot", lambda *_a, **_kw: low_hw)
-    low_ram_out = spectral_synthesis_chunks(coeffs, grid=grid, ntrunc=grid.n - 1, chunk_size="auto")
+    low_ram_out = spectral_synthesis_chunks(
+        coeffs, grid=grid, ntrunc=grid.n - 1, chunk_size="auto"
+    )
     assert len(seen_chunks) > 1
     assert max(seen_chunks) < nfields
     np.testing.assert_allclose(low_ram_out, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
@@ -448,7 +510,9 @@ def test_464_run_slabbed_batch_respects_operator_table_budget_and_synthesis_no_f
     )
     import fullpos._resource_budget as rb_mod
 
-    monkeypatch.setattr(spectral_mod, "probe_hardware_snapshot", lambda *_a, **_kw: tight_hw)
+    monkeypatch.setattr(
+        spectral_mod, "probe_hardware_snapshot", lambda *_a, **_kw: tight_hw
+    )
     monkeypatch.setattr(rb_mod, "probe_hardware_snapshot", lambda *_a, **_kw: tight_hw)
 
     op = OperatorCostProfile(
@@ -506,9 +570,15 @@ def test_464_run_slabbed_batch_respects_operator_table_budget_and_synthesis_no_f
         return orig_ensure(a, work_dtype)
 
     monkeypatch.setattr(spectral_mod, "_ensure_work_contiguous", _spy_ensure)
-    ref_nc = spectral_synthesis(non_contig, grid=grid, ntrunc=ntrunc, axis=0, chunk_size=None)
+    ref_nc = spectral_synthesis(
+        non_contig, grid=grid, ntrunc=ntrunc, axis=0, chunk_size=None
+    )
     copy_shapes.clear()
-    slab_nc = spectral_synthesis(non_contig, grid=grid, ntrunc=ntrunc, axis=0, chunk_size=3)
+    slab_nc = spectral_synthesis(
+        non_contig, grid=grid, ntrunc=ntrunc, axis=0, chunk_size=3
+    )
     assert copy_shapes
-    assert all(s[0] <= 3 for s in copy_shapes), f"unexpected full copy shapes: {copy_shapes}"
+    assert all(s[0] <= 3 for s in copy_shapes), (
+        f"unexpected full copy shapes: {copy_shapes}"
+    )
     np.testing.assert_allclose(slab_nc, ref_nc, rtol=1e-11, atol=1e-12)

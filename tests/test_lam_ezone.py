@@ -44,7 +44,9 @@ def _nonperiodic_front_2d(
     xx, yy = np.meshgrid(x, y)
     tx = (xx - 0.5 * nx) / (nx / 6.0)
     ty = (yy - 0.5 * ny) / (ny / 6.0)
-    field = 285.0 + 4.0 * (xx / nx) - 3.0 * (yy / ny) + 2.5 * np.tanh(tx) * np.cos(0.4 * ty)
+    field = (
+        285.0 + 4.0 * (xx / nx) - 3.0 * (yy / ny) + 2.5 * np.tanh(tx) * np.cos(0.4 * ty)
+    )
     sech2 = 1.0 / (np.cosh(tx) ** 2)
     df_dx = (4.0 / nx + 2.5 * (sech2 / (nx / 6.0)) * np.cos(0.4 * ty)) / dx
     df_dy = (-3.0 / ny - 2.5 * np.tanh(tx) * np.sin(0.4 * ty) * (0.4 / (ny / 6.0))) / dy
@@ -125,10 +127,22 @@ def test_fft_smooth_dimensions_and_auto_sizing() -> None:
 
 @pytest.mark.parametrize(
     "method",
-    ["boyd", "boyd_tanh", "spline", "cosine", "davies", "hermite", "fpgelz0", "seam", "eseam"],
+    [
+        "boyd",
+        "boyd_tanh",
+        "spline",
+        "cosine",
+        "davies",
+        "hermite",
+        "fpgelz0",
+        "seam",
+        "eseam",
+    ],
 )
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_exact_ci_and_constant_preservation_and_crop_roundtrip(method: str, dtype) -> None:
+def test_exact_ci_and_constant_preservation_and_crop_roundtrip(
+    method: str, dtype
+) -> None:
     ny, nx = 24, 32
     rng = np.random.default_rng(42)
     batch = (101_325.0 + 15.0 * rng.standard_normal((3, ny, nx))).astype(dtype)
@@ -155,10 +169,14 @@ def test_exact_ci_and_constant_preservation_and_crop_roundtrip(method: str, dtyp
     const_val = dtype(101_325.25)
     const_field = np.full((ny, nx), const_val, dtype=dtype)
     ext_const = lam_extend_ezone(const_field, e_width=12, method=method)
-    assert np.array_equal(ext_const, np.full((ny + 12, nx + 12), const_val, dtype=dtype))
+    assert np.array_equal(
+        ext_const, np.full((ny + 12, nx + 12), const_val, dtype=dtype)
+    )
 
 
-@pytest.mark.parametrize("method", ["boyd", "boyd_tanh", "spline", "cosine", "davies", "seam"])
+@pytest.mark.parametrize(
+    "method", ["boyd", "boyd_tanh", "spline", "cosine", "davies", "seam"]
+)
 def test_periodic_seam_c0_c1_smoothness_and_symmetry(method: str) -> None:
     ny, nx = 40, 48
     ey, ex = 16, 16
@@ -193,19 +211,36 @@ def test_periodic_seam_c0_c1_smoothness_and_symmetry(method: str) -> None:
 
     # Doubling E-zone width from 16 -> 32 shrinks discrete curvature/slope mismatch cleanly
     ext_wide = lam_extend_ezone(field, e_width=(2 * ey, 2 * ex), method=method)
-    slope_in_r_wide = 1.5 * ext_wide[:, nx - 1] - 2.0 * ext_wide[:, nx - 2] + 0.5 * ext_wide[:, nx - 3]
-    slope_out_r_wide = -1.5 * ext_wide[:, nx - 1] + 2.0 * ext_wide[:, nx] - 0.5 * ext_wide[:, nx + 1]
+    slope_in_r_wide = (
+        1.5 * ext_wide[:, nx - 1]
+        - 2.0 * ext_wide[:, nx - 2]
+        + 0.5 * ext_wide[:, nx - 3]
+    )
+    slope_out_r_wide = (
+        -1.5 * ext_wide[:, nx - 1] + 2.0 * ext_wide[:, nx] - 0.5 * ext_wide[:, nx + 1]
+    )
     assert float(np.max(np.abs(slope_out_r_wide - slope_in_r_wide))) < 0.005
-    d2_narrow = float(np.max(np.abs((ext[:, nx] - ext[:, nx - 1]) - (ext[:, nx - 1] - ext[:, nx - 2]))))
+    d2_narrow = float(
+        np.max(
+            np.abs((ext[:, nx] - ext[:, nx - 1]) - (ext[:, nx - 1] - ext[:, nx - 2]))
+        )
+    )
     d2_wide = float(
-        np.max(np.abs((ext_wide[:, nx] - ext_wide[:, nx - 1]) - (ext_wide[:, nx - 1] - ext_wide[:, nx - 2])))
+        np.max(
+            np.abs(
+                (ext_wide[:, nx] - ext_wide[:, nx - 1])
+                - (ext_wide[:, nx - 1] - ext_wide[:, nx - 2])
+            )
+        )
     )
     assert d2_wide <= max(d2_narrow / 2.5, 1e-3)
 
     # Spatial reversal equivariance: reversing C+I in X reverses E-zone in X
     ext_flip_x = lam_extend_ezone(field[:, ::-1], e_width=(0, ex), method=method)
     ext_x = lam_extend_ezone(field, e_width=(0, ex), method=method)
-    np.testing.assert_allclose(ext_flip_x[:, nx:], ext_x[:, nx:][:, ::-1], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        ext_flip_x[:, nx:], ext_x[:, nx:][:, ::-1], rtol=1e-12, atol=1e-12
+    )
 
 
 def test_boyd_erf_matches_analytical_math_erfc() -> None:
@@ -222,12 +257,16 @@ def test_boyd_erf_matches_analytical_math_erfc() -> None:
         t = (k + 1) / span
         z = scale * (2.0 * t - 1.0) / math.sqrt(4.0 * t * (1.0 - t))
         w = 0.5 * math.erfc(-z)
-        expected[k] = (1.0 - w) * (f_r + span * m * t) + w * (f_l - span * m * (1.0 - t))
+        expected[k] = (1.0 - w) * (f_r + span * m * t) + w * (
+            f_l - span * m * (1.0 - t)
+        )
 
     np.testing.assert_allclose(ext[0, n:], expected, rtol=1e-13, atol=1e-13)
 
 
-@pytest.mark.parametrize("method", ["boyd", "boyd_tanh", "spline", "cosine", "davies", "seam"])
+@pytest.mark.parametrize(
+    "method", ["boyd", "boyd_tanh", "spline", "cosine", "davies", "seam"]
+)
 def test_gibbs_ringing_suppression_filter_derivatives_and_vordiv(method: str) -> None:
     ny, nx = 48, 64
     dx, dy = 2500.0, 2500.0
@@ -266,12 +305,16 @@ def test_gibbs_ringing_suppression_filter_derivatives_and_vordiv(method: str) ->
     ez_dx_err = float(np.max(np.abs(dx_ci - true_dx)))
     ez_dy_err = float(np.max(np.abs(dy_ci - true_dy)))
 
-    assert ez_filt_err < naive_filt_err / 100.0, f"{method}: {ez_filt_err} vs {naive_filt_err}"
+    assert ez_filt_err < naive_filt_err / 100.0, (
+        f"{method}: {ez_filt_err} vs {naive_filt_err}"
+    )
     assert ez_dx_err < naive_dx_err / 50.0, f"{method}: {ez_dx_err} vs {naive_dx_err}"
     assert ez_dy_err < naive_dy_err / 50.0, f"{method}: {ez_dy_err} vs {naive_dy_err}"
 
     # Verify manual chain matches convenience methods bit-for-bit
-    manual_filt = lam_crop_ci_domain(lam.filter(lam.extend_ezone(field), kind="elliptic"), (ny, nx))
+    manual_filt = lam_crop_ci_domain(
+        lam.filter(lam.extend_ezone(field), kind="elliptic"), (ny, nx)
+    )
     np.testing.assert_array_equal(filt_ci, manual_filt)
 
     # Non-periodic wind field -> vorticity & divergence via vordiv_ci vs naive EUVTVD
@@ -282,12 +325,13 @@ def test_gibbs_ringing_suppression_filter_derivatives_and_vordiv(method: str) ->
     u = 10.0 + 6.0 * (yy / ly) + 3.0 * np.tanh((xx - 0.5 * lx) / (lx / 5.0))
     v = -4.0 + 5.0 * (xx / lx) - 2.0 * np.tanh((yy - 0.5 * ly) / (ly / 5.0))
     true_vor = 5.0 / lx - 6.0 / ly
-    true_div = (
-        3.0 / (lx / 5.0) / (np.cosh((xx - 0.5 * lx) / (lx / 5.0)) ** 2)
-        - 2.0 / (ly / 5.0) / (np.cosh((yy - 0.5 * ly) / (ly / 5.0)) ** 2)
-    )
+    true_div = 3.0 / (lx / 5.0) / (np.cosh((xx - 0.5 * lx) / (lx / 5.0)) ** 2) - 2.0 / (
+        ly / 5.0
+    ) / (np.cosh((yy - 0.5 * ly) / (ly / 5.0)) ** 2)
 
-    naive_lam = LamSpectralTransform(nx, ny, dx, dy, nmsmax=nx * 3 // 8, nsmax=ny * 3 // 8)
+    naive_lam = LamSpectralTransform(
+        nx, ny, dx, dy, nmsmax=nx * 3 // 8, nsmax=ny * 3 // 8
+    )
     nv_spec, nd_spec, _, _ = lam_uv_to_vordiv(
         lam_fit(u, dx=dx, dy=dy, nmsmax=naive_lam.nmsmax, nsmax=naive_lam.nsmax),
         lam_fit(v, dx=dx, dy=dy, nmsmax=naive_lam.nmsmax, nsmax=naive_lam.nsmax),
@@ -299,15 +343,31 @@ def test_gibbs_ringing_suppression_filter_derivatives_and_vordiv(method: str) ->
         nsmax=naive_lam.nsmax,
     )
     naive_vor = lam_synthesis(
-        nv_spec, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=naive_lam.nmsmax, nsmax=naive_lam.nsmax
+        nv_spec,
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        nmsmax=naive_lam.nmsmax,
+        nsmax=naive_lam.nsmax,
     )
     naive_div = lam_synthesis(
-        nd_spec, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=naive_lam.nmsmax, nsmax=naive_lam.nsmax
+        nd_spec,
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        nmsmax=naive_lam.nmsmax,
+        nsmax=naive_lam.nsmax,
     )
 
     vor_ci, div_ci = lam.vordiv_ci(u, v)
-    assert np.max(np.abs(vor_ci - true_vor)) < np.max(np.abs(naive_vor - true_vor)) / 50.0
-    assert np.max(np.abs(div_ci - true_div)) < np.max(np.abs(naive_div - true_div)) / 50.0
+    assert (
+        np.max(np.abs(vor_ci - true_vor)) < np.max(np.abs(naive_vor - true_vor)) / 50.0
+    )
+    assert (
+        np.max(np.abs(div_ci - true_div)) < np.max(np.abs(naive_div - true_div)) / 50.0
+    )
 
 
 def test_nd_batches_strided_edge_shapes_and_offset_crop() -> None:
@@ -367,14 +427,26 @@ def test_xarray_dataarray_roundtrip_coords_metadata_and_lam_methods() -> None:
         dims=("level", "y", "x"),
         coords={
             "level": ("level", [850, 500], {"units": "hPa"}),
-            "y": ("y", y_coord, {"units": "m", "standard_name": "projection_y_coordinate"}),
-            "x": ("x", x_coord, {"units": "m", "standard_name": "projection_x_coordinate"}),
+            "y": (
+                "y",
+                y_coord,
+                {"units": "m", "standard_name": "projection_y_coordinate"},
+            ),
+            "x": (
+                "x",
+                x_coord,
+                {"units": "m", "standard_name": "projection_x_coordinate"},
+            ),
             "latitude": (("y", "x"), lat2d, {"units": "degrees_north"}),
             "longitude": (("y", "x"), lon2d, {"units": "degrees_east"}),
             "lambert_crs": ((), 0, {"grid_mapping_name": "lambert_conformal_conic"}),
         },
         name="t",
-        attrs={"units": "K", "standard_name": "air_temperature", "grid_mapping": "lambert_crs"},
+        attrs={
+            "units": "K",
+            "standard_name": "air_temperature",
+            "grid_mapping": "lambert_crs",
+        },
     )
 
     ext_da = lam_extend_ezone(da, method="boyd")
@@ -469,7 +541,12 @@ def test_validation_errors() -> None:
 def test_seam_extension_api_and_xarray_attrs() -> None:
     arr = np.linspace(270.0, 305.0, 20 * 24, dtype=np.float32).reshape(20, 24)
     ext = lam_extend_ezone(
-        arr, e_width=(8, 10), method="seam", boyd_scale=2.0, seam_width=6, seam_mix_scale=1.5
+        arr,
+        e_width=(8, 10),
+        method="seam",
+        boyd_scale=2.0,
+        seam_width=6,
+        seam_mix_scale=1.5,
     )
     assert ext.dtype == np.float32
     assert ext.shape == (28, 34)
@@ -477,7 +554,9 @@ def test_seam_extension_api_and_xarray_attrs() -> None:
 
     xr = pytest.importorskip("xarray")
     da = xr.DataArray(arr.astype(np.float64), dims=("y", "x"))
-    ext_da = lam_extend_ezone(da, e_width=8, method="seam", seam_width=5, seam_mix_scale=1.8)
+    ext_da = lam_extend_ezone(
+        da, e_width=8, method="seam", seam_width=5, seam_mix_scale=1.8
+    )
     assert ext_da.attrs["fullpos_ezone_method"] == "seam"
     assert ext_da.attrs["fullpos_ezone_seam_width"] == 5
     assert ext_da.attrs["fullpos_ezone_seam_mix_scale"] == 1.8
@@ -520,9 +599,16 @@ def test_lam_transform_per_call_seam_overrides() -> None:
     np.testing.assert_array_equal(ext_ovr, lam_seam_cfg.extend_ezone(field))
 
     filt_ovr = lam_default.filter_ci(
-        field, kind="elliptic", method="seam", boyd_scale=1.75, seam_width=4, seam_mix_scale=1.4
+        field,
+        kind="elliptic",
+        method="seam",
+        boyd_scale=1.75,
+        seam_width=4,
+        seam_mix_scale=1.4,
     )
-    np.testing.assert_array_equal(filt_ovr, lam_seam_cfg.filter_ci(field, kind="elliptic"))
+    np.testing.assert_array_equal(
+        filt_ovr, lam_seam_cfg.filter_ci(field, kind="elliptic")
+    )
 
     dx_ovr, dy_ovr = lam_default.derivatives_ci(
         field, method="seam", boyd_scale=1.75, seam_width=4, seam_mix_scale=1.4
@@ -541,6 +627,11 @@ def test_lam_transform_per_call_seam_overrides() -> None:
     xr = pytest.importorskip("xarray")
     da = xr.DataArray(field, dims=("y", "x"))
     da_filt_ovr = lam_default.filter_ci(
-        da, kind="elliptic", method="seam", boyd_scale=1.75, seam_width=4, seam_mix_scale=1.4
+        da,
+        kind="elliptic",
+        method="seam",
+        boyd_scale=1.75,
+        seam_width=4,
+        seam_mix_scale=1.4,
     )
     np.testing.assert_array_equal(da_filt_ovr.values, filt_ovr)

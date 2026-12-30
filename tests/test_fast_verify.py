@@ -518,7 +518,9 @@ def test_build_local_commands_l2_rust_doc_and_clippy_tiers(
     ]
 
 
-def test_build_local_commands_pyo3_only_runs_doc_and_scoped_clippy_without_rust_tests() -> None:
+def test_build_local_commands_pyo3_only_runs_doc_and_scoped_clippy_without_rust_tests() -> (
+    None
+):
     plan = fast_verify.build_verification_plan(
         ["rust/fullpos-py/src/lib.rs"],
         event_name="pull_request",
@@ -589,7 +591,9 @@ def test_main_local_mode_sets_rustdocflags_in_subprocess_env(
 
 
 def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
-    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(
+        encoding="utf-8"
+    )
 
     plan = fast_verify.build_verification_plan(
         ["Cargo.toml"],
@@ -614,10 +618,14 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         if src_match is not None:
             cmd.extend(shlex.split(src_match.group(1)))
         ci_ruff_cmds.append(cmd)
-    ci_ruff_check_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "check"]
+    ci_ruff_check_cmds = [
+        cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "check"
+    ]
     assert len(ci_ruff_check_cmds) == 1
     assert ci_ruff_check_cmds[0] in commands
-    ci_ruff_format_cmds = [cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "format"]
+    ci_ruff_format_cmds = [
+        cmd for cmd in ci_ruff_cmds if len(cmd) >= 2 and cmd[1] == "format"
+    ]
     for fmt_cmd in ci_ruff_format_cmds:
         assert fmt_cmd[2:4] == ["--check", "--no-cache"]
         assert fmt_cmd[4:] == ci_ruff_check_cmds[0][3:]
@@ -634,7 +642,10 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         ci_text,
     )
     assert cpd_match is not None
-    expected_cpd_tail = ["tools/check_ci_guardrails.py", *shlex.split(cpd_match.group(1))]
+    expected_cpd_tail = [
+        "tools/check_ci_guardrails.py",
+        *shlex.split(cpd_match.group(1)),
+    ]
     assert any(cmd[2:] == expected_cpd_tail for cmd in commands)
 
     # 4. cargo fmt & cargo doc (+ RUSTDOCFLAGS) match CI
@@ -663,7 +674,9 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
                 idx += 1
         return out
 
-    ci_clippy_normalized = [_strip_crate_scope(shlex.split(line)) for line in ci_clippy_lines]
+    ci_clippy_normalized = [
+        _strip_crate_scope(shlex.split(line)) for line in ci_clippy_lines
+    ]
     local_clippy_normalized = [
         _strip_crate_scope(cmd)
         for cmd in commands

@@ -181,22 +181,52 @@ _GAS_DEPVEL_SPECS: tuple[tuple[str, str, str], ...] = (("v_dep", "sfc", "float")
 
 _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "aer_water": {"units": "kg m-3", "long_name": "EQSAM4clim aerosol water content"},
-    "total_water": {"units": "kg m-3", "long_name": "EQSAM4clim total liquid water content"},
-    "hno3_gas": {"units": "mol m-3", "long_name": "Equilibrium gaseous HNO3 concentration"},
-    "hcl_gas": {"units": "mol m-3", "long_name": "Equilibrium gaseous HCl concentration"},
-    "nh3_gas": {"units": "mol m-3", "long_name": "Equilibrium gaseous NH3 concentration"},
-    "h2so4_gas": {"units": "mol m-3", "long_name": "Equilibrium gaseous H2SO4 concentration"},
+    "total_water": {
+        "units": "kg m-3",
+        "long_name": "EQSAM4clim total liquid water content",
+    },
+    "hno3_gas": {
+        "units": "mol m-3",
+        "long_name": "Equilibrium gaseous HNO3 concentration",
+    },
+    "hcl_gas": {
+        "units": "mol m-3",
+        "long_name": "Equilibrium gaseous HCl concentration",
+    },
+    "nh3_gas": {
+        "units": "mol m-3",
+        "long_name": "Equilibrium gaseous NH3 concentration",
+    },
+    "h2so4_gas": {
+        "units": "mol m-3",
+        "long_name": "Equilibrium gaseous H2SO4 concentration",
+    },
     "nh4_aq": {"units": "mol m-3", "long_name": "Aqueous-phase NH4+ concentration"},
     "nh4_solid": {"units": "mol m-3", "long_name": "Solid-phase NH4+ concentration"},
     "no3_aq": {"units": "mol m-3", "long_name": "Aqueous-phase NO3- concentration"},
     "no3_solid": {"units": "mol m-3", "long_name": "Solid-phase NO3- concentration"},
     "no3_na": {"units": "mol m-3", "long_name": "Sodium-associated coarse nitrate"},
     "no3_ca": {"units": "mol m-3", "long_name": "Calcium-associated coarse nitrate"},
-    "no3_other": {"units": "mol m-3", "long_name": "Potassium/magnesium-associated nitrate"},
-    "pm_dry_umol": {"units": "umol m-3", "long_name": "Dry particulate matter molar concentration"},
-    "pm_aq_umol": {"units": "umol m-3", "long_name": "Aqueous particulate matter molar concentration"},
-    "pm_dry_ug": {"units": "ug m-3", "long_name": "Dry particulate matter mass concentration"},
-    "pm_total_ug": {"units": "ug m-3", "long_name": "Total particulate matter mass concentration"},
+    "no3_other": {
+        "units": "mol m-3",
+        "long_name": "Potassium/magnesium-associated nitrate",
+    },
+    "pm_dry_umol": {
+        "units": "umol m-3",
+        "long_name": "Dry particulate matter molar concentration",
+    },
+    "pm_aq_umol": {
+        "units": "umol m-3",
+        "long_name": "Aqueous particulate matter molar concentration",
+    },
+    "pm_dry_ug": {
+        "units": "ug m-3",
+        "long_name": "Dry particulate matter mass concentration",
+    },
+    "pm_total_ug": {
+        "units": "ug m-3",
+        "long_name": "Total particulate matter mass concentration",
+    },
     "wet_density": {"units": "g cm-3", "long_name": "Aerosol particle density"},
     "volume": {"units": "cm3 m-3", "long_name": "Aerosol dry/wet volume concentration"},
     "ph": {"units": "1", "long_name": "Total aerosol-cloud-rain aqueous pH"},
@@ -206,22 +236,49 @@ _FIELD_ATTRS: dict[str, dict[str, str]] = {
     "h_plus": {"units": "mol kg-1", "long_name": "Aqueous H+ molality"},
     "growth_factor": {"units": "1", "long_name": "Aerosol hygroscopic growth factor"},
     "domain": {"units": "1", "long_name": "EQSAM4clim neutralization domain index"},
-    "ptno3_1": {"units": "kg kg-1 s-1", "long_name": "Fine nitrate mixing-ratio tendency"},
-    "ptno3_2": {"units": "kg kg-1 s-1", "long_name": "Coarse nitrate mixing-ratio tendency"},
+    "ptno3_1": {
+        "units": "kg kg-1 s-1",
+        "long_name": "Fine nitrate mixing-ratio tendency",
+    },
+    "ptno3_2": {
+        "units": "kg kg-1 s-1",
+        "long_name": "Coarse nitrate mixing-ratio tendency",
+    },
     "ptnh4": {"units": "kg kg-1 s-1", "long_name": "Ammonium mixing-ratio tendency"},
     "ptnh3": {"units": "kg kg-1 s-1", "long_name": "Ammonia mixing-ratio tendency"},
-    "pthno3": {"units": "kg kg-1 s-1", "long_name": "Nitric acid mixing-ratio tendency"},
-    "pfno3_1": {"units": "kg m-2 s-1", "long_name": "Column-integrated fine nitrate tendency"},
-    "pfno3_2": {"units": "kg m-2 s-1", "long_name": "Column-integrated coarse nitrate tendency"},
-    "pfnh4": {"units": "kg m-2 s-1", "long_name": "Column-integrated ammonium tendency"},
+    "pthno3": {
+        "units": "kg kg-1 s-1",
+        "long_name": "Nitric acid mixing-ratio tendency",
+    },
+    "pfno3_1": {
+        "units": "kg m-2 s-1",
+        "long_name": "Column-integrated fine nitrate tendency",
+    },
+    "pfno3_2": {
+        "units": "kg m-2 s-1",
+        "long_name": "Column-integrated coarse nitrate tendency",
+    },
+    "pfnh4": {
+        "units": "kg m-2 s-1",
+        "long_name": "Column-integrated ammonium tendency",
+    },
     "paerph": {"units": "1", "long_name": "Aerosol water pH"},
     "pcloudph": {"units": "1", "long_name": "Cloud water pH"},
     "prainph": {"units": "1", "long_name": "Rain water pH"},
     "paerwat": {"units": "kg m-3", "long_name": "Aerosol liquid water content"},
     "pad": {"units": "1", "long_name": "Lowest-level EQSAM4clim aerosol domain index"},
-    "v_grav": {"units": "m s-1", "long_name": "Aerosol gravitational settling velocity"},
-    "surface_resistance": {"units": "s m-1", "long_name": "Aerosol dry-deposition surface resistance"},
-    "deposition_velocity": {"units": "m s-1", "long_name": "Aerosol dry-deposition velocity"},
+    "v_grav": {
+        "units": "m s-1",
+        "long_name": "Aerosol gravitational settling velocity",
+    },
+    "surface_resistance": {
+        "units": "s m-1",
+        "long_name": "Aerosol dry-deposition surface resistance",
+    },
+    "deposition_velocity": {
+        "units": "m s-1",
+        "long_name": "Aerosol dry-deposition velocity",
+    },
     "season": {"units": "1", "long_name": "Dry-deposition seasonal category index"},
     "veg_type": {"units": "1", "long_name": "Mapped dry-deposition land-use index"},
     "rb": {"units": "s m-1", "long_name": "Quasi-laminar boundary-layer resistance"},
@@ -266,7 +323,9 @@ def coerce_eqsam4clim_constants(
     eqsam_constants: Eqsam4ClimConstantsLike,
 ) -> Eqsam4ClimConstants | None:
     """Normalize ``eqsam_constants`` to a validated bundle or ``None`` for defaults."""
-    return _coerce_domain_constants(eqsam_constants, "Eqsam4ClimConstants", "eqsam_constants")
+    return _coerce_domain_constants(
+        eqsam_constants, "Eqsam4ClimConstants", "eqsam_constants"
+    )
 
 
 def coerce_drydep_constants(
@@ -284,7 +343,9 @@ def _validate_int_index_array(val: Any, name: str) -> None:
     raw_dt = getattr(val, "dtype", None)
     dt = np.dtype(raw_dt) if raw_dt is not None else np.asarray(val).dtype
     if not np.issubdtype(dt, np.integer) or np.issubdtype(dt, np.bool_):
-        raise TypeError(f"{name} must have an integer dtype (not bool/float), got {dt!s}")
+        raise TypeError(
+            f"{name} must have an integer dtype (not bool/float), got {dt!s}"
+        )
 
 
 def _cast_opt(arr: np.ndarray | None, dtype: np.dtype[Any]) -> np.ndarray | None:
@@ -423,7 +484,13 @@ def diagnose_eqsam4clim(
         policy=coerce_planner_policy(policy),
         output_names=_EQSAM_FIELDS,
         n_outputs=len(_EQSAM_FIELDS),
-        input_units=("pressure", "temperature", "dimensionless", *(None,) * 12, "length"),
+        input_units=(
+            "pressure",
+            "temperature",
+            "dimensionless",
+            *(None,) * 12,
+            "length",
+        ),
         input_names=(
             "pressure",
             "temperature",
@@ -515,7 +582,9 @@ def diagnose_eqsam4clim_ifs(
     """Compute OpenIFS CY50R1 ``AER_EQSAM4CLIM_IFS`` column gas/aerosol partitioning."""
     eff_dt = float(dt)
     if isinstance(trop_offset, bool) or not isinstance(trop_offset, (int, np.integer)):
-        raise TypeError(f"trop_offset must be a non-negative int, got {type(trop_offset).__name__!r}")
+        raise TypeError(
+            f"trop_offset must be a non-negative int, got {type(trop_offset).__name__!r}"
+        )
     eff_offset = int(trop_offset)
     if eff_offset < 0:
         raise ValueError(f"trop_offset must be >= 0, got {eff_offset}")
@@ -768,7 +837,18 @@ def diagnose_aerosol_dry_deposition_velocity(
         resolved_dc,
     )
     float_dt = _resolve_work_dtype(
-        (rho_p, wet_diameter, sigma, z0m, ustar, temperature, rho_air, lai, dust_rebound, ra)
+        (
+            rho_p,
+            wet_diameter,
+            sigma,
+            z0m,
+            ustar,
+            temperature,
+            rho_air,
+            lai,
+            dust_rebound,
+            ra,
+        )
     )
     i32 = np.dtype(np.int32)
     prim, extras = _prepare_pointwise_inputs(
@@ -938,7 +1018,9 @@ def diagnose_drydep_season_landuse(
     )
     prim, extras = _prepare_pointwise_inputs(lat, (tile, veg_ifs))
 
-    def _kernel(lat_a: np.ndarray, tile_a: np.ndarray, veg_a: np.ndarray) -> tuple[Any, Any]:
+    def _kernel(
+        lat_a: np.ndarray, tile_a: np.ndarray, veg_a: np.ndarray
+    ) -> tuple[Any, Any]:
         res = native_fn(
             lat_a,
             tile_a,
@@ -1006,7 +1088,9 @@ def diagnose_drydep_laminar_resistance(
         _LAMINAR_ALIASES,
         "one of 'wesely' or 'geos_chem'",
     )
-    if eff_scheme == "geos_chem" and (ts is None or pressure is None or molar_mass is None):
+    if eff_scheme == "geos_chem" and (
+        ts is None or pressure is None or molar_mass is None
+    ):
         raise ValueError("scheme='geos_chem' requires ts, pressure, and molar_mass")
     resolved_dc = coerce_drydep_constants(drydep_constants)
     resolved_consts = coerce_constants(constants)
@@ -1017,7 +1101,9 @@ def diagnose_drydep_laminar_resistance(
         "drydep_constants",
         resolved_dc,
     )
-    prim, extras = _prepare_pointwise_inputs(ustar, (diffusivity_ratio, ts, pressure, molar_mass))
+    prim, extras = _prepare_pointwise_inputs(
+        ustar, (diffusivity_ratio, ts, pressure, molar_mass)
+    )
     return run_pointwise_slabbed(
         prim,
         extra_inputs=extras,
@@ -1115,7 +1201,17 @@ def diagnose_drydep_surface_resistance(
     i32 = np.dtype(np.int32)
     prim, extras = _prepare_pointwise_inputs(
         ts,
-        (solar_rad, rsto, tile, tile_nowet, veg_type, season_we, lai, cos_sza, pressure),
+        (
+            solar_rad,
+            rsto,
+            tile,
+            tile_nowet,
+            veg_type,
+            season_we,
+            lai,
+            cos_sza,
+            pressure,
+        ),
     )
 
     def _kernel(
@@ -1261,7 +1357,11 @@ def diagnose_gas_dry_deposition_velocity(
     _validate_int_index_array(ktvl, "ktvl")
     _validate_int_index_array(ktvh, "ktvh")
     resolved_vdim = _resolve_axis_dim(
-        tile_fracs, tile_dim, candidates=_TILE_DIM_CANDIDATES, axis=axis, dim_kwarg_name="tile_dim"
+        tile_fracs,
+        tile_dim,
+        candidates=_TILE_DIM_CANDIDATES,
+        axis=axis,
+        dim_kwarg_name="tile_dim",
     )
     resolved_dc = coerce_drydep_constants(drydep_constants)
     resolved_consts = coerce_constants(constants)

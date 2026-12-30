@@ -53,7 +53,9 @@ _REQUIRES_NATIVE = pytest.mark.skipif(
 )
 
 
-def _synthetic_gaussian_batch(grid_name: str, shape_prefix: tuple[int, ...], *, dtype=np.float64) -> np.ndarray:
+def _synthetic_gaussian_batch(
+    grid_name: str, shape_prefix: tuple[int, ...], *, dtype=np.float64
+) -> np.ndarray:
     grid = parse_grid(grid_name)
     rng = np.random.default_rng(100 + grid.n + int(np.prod(shape_prefix)))
     horiz = (grid.size,) if grid.is_reduced else (grid.nlat, grid.work_nlon)
@@ -66,7 +68,9 @@ def test_lazy_imports_and_auto_chunk_signatures() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = (
         "import sys\n"
         "import fullpos\n"
@@ -145,14 +149,20 @@ def test_stretched_filter_budget_guard_blocks_before_rust_allocation(
         def build_stretched_filter_matrix(self, *args, **kwargs):
             nonlocal calls
             calls += 1
-            raise AssertionError("Rust backend must not be called when budget overflows")
+            raise AssertionError(
+                "Rust backend must not be called when budget overflows"
+            )
 
         def stretched_filter_fused(self, *args, **kwargs):
             nonlocal calls
             calls += 1
-            raise AssertionError("Rust backend must not be called when budget overflows")
+            raise AssertionError(
+                "Rust backend must not be called when budget overflows"
+            )
 
-    monkeypatch.setattr(fspec, "_import_native_filter_backend", lambda: _SentinelBackend())
+    monkeypatch.setattr(
+        fspec, "_import_native_filter_backend", lambda: _SentinelBackend()
+    )
 
     with resource_budget(max_mem="1MiB"):
         with pytest.raises(MemoryError, match="max_mem"):
@@ -166,7 +176,9 @@ def test_stretched_filter_budget_guard_blocks_before_rust_allocation(
             )
 
     with pytest.raises(MemoryError, match="max_mem"):
-        build_stretched_filter_matrix(63, rstret=1.5, budget=ResourceBudget(max_mem="1MiB"))
+        build_stretched_filter_matrix(
+            63, rstret=1.5, budget=ResourceBudget(max_mem="1MiB")
+        )
 
     class _TightCfg:
         spectral_cache_max_bytes = 1024 * 1024
@@ -202,7 +214,9 @@ def test_nabla_and_filters_mocked_slabbing_and_dask_laziness(
 
     slab_sizes: list[int] = []
 
-    def fake_grad(flat, grid_spec, *, src_mask=None, poles_missing_values=False, radius=1.0):
+    def fake_grad(
+        flat, grid_spec, *, src_mask=None, poles_missing_values=False, radius=1.0
+    ):
         arr = np.asarray(flat)
         if arr.ndim == 2:
             slab_sizes.append(arr.shape[0])
@@ -227,13 +241,17 @@ def test_nabla_and_filters_mocked_slabbing_and_dask_laziness(
 
     # Single-level 2D remains monolithic
     slab_sizes.clear()
-    gx_2d, _ = nabla_gradient(np.ones((16, 32), dtype=np.float64), grid="F8", chunk_size=1, num_threads=1)
+    gx_2d, _ = nabla_gradient(
+        np.ones((16, 32), dtype=np.float64), grid="F8", chunk_size=1, num_threads=1
+    )
     assert slab_sizes == [1]
     assert gx_2d.shape == (16, 32)
 
     # Dask DataArray remains lazy (zero .values eager materialization) and runs 1 task per block
     slab_sizes.clear()
-    d_arr = dask_da.from_array(np.ones((5, 16, 32), dtype=np.float64), chunks=(2, 8, 16))
+    d_arr = dask_da.from_array(
+        np.ones((5, 16, 32), dtype=np.float64), chunks=(2, 8, 16)
+    )
     da_dask = xr.DataArray(d_arr, dims=("level", "latitude", "longitude"))
     da_dx, da_dy = nabla_gradient(da_dask, grid="F8", chunk_size="auto", num_threads=1)
     assert is_dask_array(da_dx.data)
@@ -248,7 +266,9 @@ def test_nabla_and_filters_mocked_slabbing_and_dask_laziness(
 @_REQUIRES_NATIVE
 @pytest.mark.parametrize("grid_name", ["F8", "O8"])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_nabla_operators_slab_budget_and_dask_parity(grid_name: str, dtype: Any) -> None:
+def test_nabla_operators_slab_budget_and_dask_parity(
+    grid_name: str, dtype: Any
+) -> None:
     dask_da = pytest.importorskip("dask.array")
     xr = pytest.importorskip("xarray")
 
@@ -304,12 +324,19 @@ def test_nabla_operators_slab_budget_and_dask_parity(grid_name: str, dtype: Any)
     np.testing.assert_array_equal(d_lap.transpose(*dims).compute().values, ref_lap)
 
     # Bare Dask array with non-trailing axis
-    bare_d = dask_da.from_array(np.swapaxes(f, 0, -1), chunks=(f.shape[-1], 3, 1) if g.is_reduced else (1, 3, f.shape[-2], f.shape[-1]))
+    bare_d = dask_da.from_array(
+        np.swapaxes(f, 0, -1),
+        chunks=(f.shape[-1], 3, 1)
+        if g.is_reduced
+        else (1, 3, f.shape[-2], f.shape[-1]),
+    )
     if not g.is_reduced:
         bare_d = dask_da.from_array(np.transpose(f, (2, 0, 1, 3)), chunks=(8, 1, 3, 16))
         bare_lap = nabla_laplacian(bare_d, grid=g, axis=(0, 3), num_threads=1)
         assert is_dask_array(bare_lap)
-        np.testing.assert_array_equal(np.transpose(bare_lap.compute(), (1, 2, 0, 3)), ref_lap)
+        np.testing.assert_array_equal(
+            np.transpose(bare_lap.compute(), (1, 2, 0, 3)), ref_lap
+        )
 
 
 @_REQUIRES_NATIVE
@@ -326,21 +353,45 @@ def test_spectral_filters_slab_fused_and_dask_parity(grid_name: str) -> None:
 
     # Compare SpectralFilter.apply (now fused) against explicit fit -> apply_coefficients -> synthesis
     coeffs = fp.spectral_fit(vals, grid=g, ntrunc=ntrunc, chunk_size=None)
-    ref_diag = fp.spectral_synthesis(filt.apply_coefficients(coeffs, chunk_size=2, num_threads=1), grid=g, ntrunc=ntrunc)
+    ref_diag = fp.spectral_synthesis(
+        filt.apply_coefficients(coeffs, chunk_size=2, num_threads=1),
+        grid=g,
+        ntrunc=ntrunc,
+    )
     got_diag = filt.apply(vals, grid=g, chunk_size=2, num_threads=1)
     np.testing.assert_allclose(got_diag, ref_diag, rtol=1e-13, atol=1e-13)
 
     # Compare Cesaro, Bandpass, Stretched across chunk_size modes and tight ResourceBudget
     ref_ces = cesaro_summation_filter(vals, grid=g, ntrunc=ntrunc, chunk_size=None)
-    ref_bp = bandpass_spectral_filter(vals, grid=g, ntrunc=ntrunc, min_m=1, max_m=4, min_n=1, max_n=5, chunk_size=None)
+    ref_bp = bandpass_spectral_filter(
+        vals, grid=g, ntrunc=ntrunc, min_m=1, max_m=4, min_n=1, max_n=5, chunk_size=None
+    )
     ref_str = apply_stretched_filter(vals, sfilt, grid=g, chunk_size=None)
-    ref_lvl = level_specific_spectral_filter(vals, grid=g, ntrunc=ntrunc, cutoffs=[3, 4, 5, 6, None, 4], chunk_size=None)
+    ref_lvl = level_specific_spectral_filter(
+        vals, grid=g, ntrunc=ntrunc, cutoffs=[3, 4, 5, 6, None, 4], chunk_size=None
+    )
 
-    with resource_budget(slab_min_chunk_bytes="1KiB", slab_target_bytes="4KiB", slab_min_levels=1, slab_max_levels=2):
+    with resource_budget(
+        slab_min_chunk_bytes="1KiB",
+        slab_target_bytes="4KiB",
+        slab_min_levels=1,
+        slab_max_levels=2,
+    ):
         got_ces = cesaro_summation_filter(vals, grid=g, ntrunc=ntrunc, num_threads=1)
-        got_bp = bandpass_spectral_filter(vals, grid=g, ntrunc=ntrunc, min_m=1, max_m=4, min_n=1, max_n=5, num_threads=1)
+        got_bp = bandpass_spectral_filter(
+            vals,
+            grid=g,
+            ntrunc=ntrunc,
+            min_m=1,
+            max_m=4,
+            min_n=1,
+            max_n=5,
+            num_threads=1,
+        )
         got_str = apply_stretched_filter(vals, sfilt, grid=g, num_threads=1)
-        got_lvl = level_specific_spectral_filter(vals, grid=g, ntrunc=ntrunc, cutoffs=[3, 4, 5, 6, None, 4], num_threads=1)
+        got_lvl = level_specific_spectral_filter(
+            vals, grid=g, ntrunc=ntrunc, cutoffs=[3, 4, 5, 6, None, 4], num_threads=1
+        )
         got_str_spec = sfilt.apply_coefficients(coeffs, chunk_size=2, num_threads=1)
         ref_str_spec = apply_stretched_filter(coeffs, sfilt, chunk_size=None)
 
@@ -363,8 +414,19 @@ def test_spectral_filters_slab_fused_and_dask_parity(grid_name: str) -> None:
         spectral_filter_fused(d_vals, grid=g, ntrunc=ntrunc, num_threads=1),
         cesaro_summation_filter(da_vals, grid=g, ntrunc=ntrunc, num_threads=1),
         cesaro_summation_filter(d_coeffs, ntrunc=ntrunc, num_threads=1),
-        bandpass_spectral_filter(da_vals, grid=g, ntrunc=ntrunc, min_m=1, max_m=4, min_n=1, max_n=5, num_threads=1),
-        bandpass_spectral_filter(d_coeffs, ntrunc=ntrunc, min_m=1, max_m=4, min_n=1, max_n=5, num_threads=1),
+        bandpass_spectral_filter(
+            da_vals,
+            grid=g,
+            ntrunc=ntrunc,
+            min_m=1,
+            max_m=4,
+            min_n=1,
+            max_n=5,
+            num_threads=1,
+        ),
+        bandpass_spectral_filter(
+            d_coeffs, ntrunc=ntrunc, min_m=1, max_m=4, min_n=1, max_n=5, num_threads=1
+        ),
         apply_stretched_filter(d_vals, sfilt, grid=g, num_threads=1),
         apply_stretched_filter(d_coeffs, sfilt, num_threads=1),
     )
@@ -372,11 +434,19 @@ def test_spectral_filters_slab_fused_and_dask_parity(grid_name: str) -> None:
         arr_data = item.data if hasattr(item, "data") else item
         assert is_dask_array(arr_data)
 
-    np.testing.assert_allclose(lazy_items[0].compute(), ref_diag, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(lazy_items[4].compute().values, ref_ces, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(lazy_items[6].compute().values, ref_bp, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        lazy_items[0].compute(), ref_diag, rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        lazy_items[4].compute().values, ref_ces, rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        lazy_items[6].compute().values, ref_bp, rtol=1e-13, atol=1e-13
+    )
     np.testing.assert_allclose(lazy_items[8].compute(), ref_str, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(lazy_items[9].compute(), ref_str_spec, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        lazy_items[9].compute(), ref_str_spec, rtol=1e-13, atol=1e-13
+    )
 
 
 @_REQUIRES_NATIVE
@@ -395,10 +465,21 @@ def test_frame_filter_and_expand_slab_and_dask_lazy(grid_name: str) -> None:
     ref_compact = frame_filter(vals, 2, mode="compact", grid=g, chunk_size=None)
     ref_expand = frame_expand(ref_compact, 2, grid=g, chunk_size=None)
 
-    with resource_budget(slab_min_chunk_bytes="1KiB", slab_target_bytes="4KiB", slab_min_levels=1, slab_max_levels=2):
-        np.testing.assert_array_equal(frame_filter(vals, 2, mode="mask", grid=g, num_threads=1), ref_mask)
-        np.testing.assert_array_equal(frame_filter(vals, 2, mode="compact", grid=g, num_threads=1), ref_compact)
-        np.testing.assert_array_equal(frame_expand(ref_compact, 2, grid=g, num_threads=1), ref_expand)
+    with resource_budget(
+        slab_min_chunk_bytes="1KiB",
+        slab_target_bytes="4KiB",
+        slab_min_levels=1,
+        slab_max_levels=2,
+    ):
+        np.testing.assert_array_equal(
+            frame_filter(vals, 2, mode="mask", grid=g, num_threads=1), ref_mask
+        )
+        np.testing.assert_array_equal(
+            frame_filter(vals, 2, mode="compact", grid=g, num_threads=1), ref_compact
+        )
+        np.testing.assert_array_equal(
+            frame_expand(ref_compact, 2, grid=g, num_threads=1), ref_expand
+        )
 
     da = xr.DataArray(
         dask_da.from_array(vals, chunks=chunks),

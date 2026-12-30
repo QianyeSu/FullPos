@@ -26,7 +26,9 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_hybrid_sp_n_sp_fields_validation_and_baselines(dtype: type[np.floating]) -> None:
+def test_hybrid_sp_n_sp_fields_validation_and_baselines(
+    dtype: type[np.floating],
+) -> None:
     import fullpos._fullpos_rs as rs
 
     src_spec = {"kind": "healpix", "nside": 4, "order": "ring"}
@@ -79,7 +81,9 @@ def test_hybrid_sp_n_sp_fields_validation_and_baselines(dtype: type[np.floating]
             property_preservation="fct",
         )
         assert out_fct.shape == (nfields, n_src)
-        np.testing.assert_allclose(out_fct, vals, rtol=1e-6 if dtype == np.float32 else 1e-12)
+        np.testing.assert_allclose(
+            out_fct, vals, rtol=1e-6 if dtype == np.float32 else 1e-12
+        )
 
         out_2nd = rs.conservative_mass_weighted_batch(
             vals,
@@ -92,7 +96,9 @@ def test_hybrid_sp_n_sp_fields_validation_and_baselines(dtype: type[np.floating]
             inner_stride=1,
         )
         assert out_2nd.shape == (nfields, n_src)
-        np.testing.assert_allclose(out_2nd, vals, rtol=1e-6 if dtype == np.float32 else 1e-12)
+        np.testing.assert_allclose(
+            out_2nd, vals, rtol=1e-6 if dtype == np.float32 else 1e-12
+        )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -122,13 +128,13 @@ def test_gather_2d_bbox_rejects_malformed_bounds_and_preserves_baselines(
 
     # inside_mask shorter than out_ny * out_nx with mask_outside=True
     with pytest.raises(ValueError):
-        rs.gather_2d_bbox(vals, ny, nx, 0, 2, [(0, 2)], np.array([True], dtype=bool), True)
+        rs.gather_2d_bbox(
+            vals, ny, nx, 0, 2, [(0, 2)], np.array([True], dtype=bool), True
+        )
 
     # inside_mask longer than out_ny * out_nx with mask_outside=True
     with pytest.raises(ValueError):
-        rs.gather_2d_bbox(
-            vals, ny, nx, 0, 2, [(0, 2)], np.ones(6, dtype=bool), True
-        )
+        rs.gather_2d_bbox(vals, ny, nx, 0, 2, [(0, 2)], np.ones(6, dtype=bool), True)
 
     # Valid periodic multi-run gather without mask
     out_nomask = rs.gather_2d_bbox(vals, ny, nx, 1, 3, [(3, 1), (0, 2)], None, False)
@@ -148,5 +154,7 @@ def test_gather_2d_bbox_rejects_malformed_bounds_and_preserves_baselines(
         indexing="ij",
     )
     grid = curvilinear_grid(lats_2d=lats_2d, lons_2d=lons_2d, periodic_x=True)
-    cropped = crop_area(vals, area=(10.0, 260.0, -10.0, 100.0), grid=grid, mask_outside=False)
+    cropped = crop_area(
+        vals, area=(10.0, 260.0, -10.0, 100.0), grid=grid, mask_outside=False
+    )
     np.testing.assert_array_equal(cropped, np.array([[7, 4, 5]], dtype=dtype))

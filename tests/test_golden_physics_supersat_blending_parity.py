@@ -116,9 +116,7 @@ def test_vdffblend_cy50r1_golden_parity(dtype: Any) -> None:
     vc = _arr(case["v_curr"], dt)
     rtol, atol = (1e-11, 1e-12) if dt == np.float64 else (1e-5, 1e-5)
 
-    got_curr = diagnose_blending_wind(
-        u, v, geop, bheight, u_curr=uc, v_curr=vc, axis=0
-    )
+    got_curr = diagnose_blending_wind(u, v, geop, bheight, u_curr=uc, v_curr=vc, axis=0)
     assert got_curr.dtype == dt
     np.testing.assert_allclose(
         got_curr,

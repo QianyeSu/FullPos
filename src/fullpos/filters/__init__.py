@@ -32,7 +32,9 @@ _OBJECT_EXPORTS: dict[str, tuple[str, str]] = {
     "spectral_filter_fused": (".spectral", "spectral_filter_fused"),
 }
 
-_LAZY_SUBMODULES: frozenset[str] = frozenset({"core", "frame", "io", "profiles", "spectral"})
+_LAZY_SUBMODULES: frozenset[str] = frozenset(
+    {"core", "frame", "io", "profiles", "spectral"}
+)
 
 __all__ = sorted(_OBJECT_EXPORTS)
 

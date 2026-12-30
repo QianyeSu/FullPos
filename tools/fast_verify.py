@@ -126,8 +126,12 @@ class VerificationPlan:
             "type_check": _bool_str(self.type_check),
             "python_test": _bool_str(self.python_test),
             "full_ci": _bool_str(self.full_ci),
-            "rust_os_matrix": json.dumps(list(self.rust_os_matrix), separators=(",", ":")),
-            "python_matrix": json.dumps(list(self.python_matrix), separators=(",", ":")),
+            "rust_os_matrix": json.dumps(
+                list(self.rust_os_matrix), separators=(",", ":")
+            ),
+            "python_matrix": json.dumps(
+                list(self.python_matrix), separators=(",", ":")
+            ),
         }
 
     def to_dict(self) -> dict[str, object]:
@@ -365,13 +369,16 @@ def collect_ci_changed_files(
 def collect_local_changed_files(root: pathlib.Path, base_ref: str) -> list[str]:
     """Collect committed diff vs base_ref plus unstaged/untracked local files."""
     files: set[str] = set()
-    if subprocess.run(
-        ["git", "rev-parse", "--verify", base_ref],
-        cwd=root,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    ).returncode == 0:
+    if (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", base_ref],
+            cwd=root,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
+    ):
         files.update(_git_lines(root, ["diff", "--name-only", f"{base_ref}...HEAD"]))
     files.update(_git_lines(root, ["diff", "--name-only"]))
     files.update(_git_lines(root, ["diff", "--cached", "--name-only"]))
@@ -423,7 +430,15 @@ def build_local_commands(
 
     if plan.type_check or plan.python_test:
         commands.append(
-            ["ruff", "check", "--no-cache", "src/fullpos", "tests", "tools", "docs/conf.py"]
+            [
+                "ruff",
+                "check",
+                "--no-cache",
+                "src/fullpos",
+                "tests",
+                "tools",
+                "docs/conf.py",
+            ]
         )
         commands.append(
             [
@@ -459,9 +474,20 @@ def build_local_commands(
             [py_exe, "-B", "tools/check_ci_guardrails.py", "--base-ref", base_ref]
         )
         commands.append(
-            [py_exe, "-B", "tools/check_ci_guardrails.py", "--cpd", "--cpd-threshold", "0.3"]
+            [
+                py_exe,
+                "-B",
+                "tools/check_ci_guardrails.py",
+                "--cpd",
+                "--cpd-threshold",
+                "0.3",
+            ]
         )
-        if run_pytest and plan.tier == "L1" and (REPO_ROOT / "tests" / "test_fast_verify.py").is_file():
+        if (
+            run_pytest
+            and plan.tier == "L1"
+            and (REPO_ROOT / "tests" / "test_fast_verify.py").is_file()
+        ):
             commands.append(
                 [
                     py_exe,
@@ -477,7 +503,11 @@ def build_local_commands(
             )
 
     if not skip_rust and (plan.rust_quality or plan.rust_test):
-        prefix = ["./tools/with_ramdisk.sh"] if use_ramdisk and sys.platform == "darwin" else []
+        prefix = (
+            ["./tools/with_ramdisk.sh"]
+            if use_ramdisk and sys.platform == "darwin"
+            else []
+        )
         clippy_flags = _pkg_flags(plan.clippy_targets)
         commands.append(prefix + ["cargo", "fmt", "--all", "--", "--check"])
         commands.append(
@@ -570,7 +600,14 @@ def build_local_commands(
             if shutil.which("cargo-nextest"):
                 commands.append(
                     prefix
-                    + ["cargo", "nextest", "run", "--cargo-profile", "fast-test", *test_flags]
+                    + [
+                        "cargo",
+                        "nextest",
+                        "run",
+                        "--cargo-profile",
+                        "fast-test",
+                        *test_flags,
+                    ]
                 )
             else:
                 commands.append(
@@ -644,7 +681,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         push_before = os.environ.get("PUSH_BEFORE", "")
         push_sha = os.environ.get("PUSH_SHA", "")
         repo_private = _parse_bool(os.environ.get("REPO_PRIVATE"), default=False)
-        input_full_matrix = _parse_bool(os.environ.get("INPUT_FULL_MATRIX"), default=True)
+        input_full_matrix = _parse_bool(
+            os.environ.get("INPUT_FULL_MATRIX"), default=True
+        )
         pr_has_full_ci_label = _parse_bool(
             os.environ.get("PR_HAS_FULL_CI_LABEL"), default=False
         )

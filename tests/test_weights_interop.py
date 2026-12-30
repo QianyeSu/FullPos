@@ -42,7 +42,8 @@ def _has_native_backend() -> bool:
 
 def _has_any_netcdf_engine() -> bool:
     return any(
-        importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy")
+        importlib.util.find_spec(m) is not None
+        for m in ("netCDF4", "h5netcdf", "scipy")
     )
 
 
@@ -51,7 +52,9 @@ def test_pep562_lazy_import_weights_interop_stays_lightweight() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -82,7 +85,10 @@ assert not blocked_after, f"unexpected eager imports after resolving symbols: {b
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("row_dtype", [np.int32, np.int64, np.uint32, np.uint64])
 @pytest.mark.parametrize("col_dtype", [np.int32, np.int64, np.uint32, np.uint64])
 @pytest.mark.parametrize("weight_dtype", [np.float32, np.float64])
@@ -111,19 +117,46 @@ def test_coo_1based_to_csr_sorts_coalesces_and_supports_all_dtypes(
     np.testing.assert_array_equal(c1, [1, 3, 1, 4])
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_synthetic_esmf_and_scrip_validation_errors_and_empty_nnz() -> None:
     from fullpos._fullpos_rs import coo_1based_to_csr
 
     # 1-based bounds errors
     with pytest.raises(ValueError, match=">= 1"):
-        coo_1based_to_csr(np.array([0], dtype=np.int32), np.array([1], dtype=np.int32), np.array([1.0]), 2, 2)
+        coo_1based_to_csr(
+            np.array([0], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.array([1.0]),
+            2,
+            2,
+        )
     with pytest.raises(ValueError, match=">= 1"):
-        coo_1based_to_csr(np.array([1], dtype=np.int32), np.array([0], dtype=np.int32), np.array([1.0]), 2, 2)
+        coo_1based_to_csr(
+            np.array([1], dtype=np.int32),
+            np.array([0], dtype=np.int32),
+            np.array([1.0]),
+            2,
+            2,
+        )
     with pytest.raises(ValueError, match="exceeds n_tgt"):
-        coo_1based_to_csr(np.array([3], dtype=np.int32), np.array([1], dtype=np.int32), np.array([1.0]), 2, 2)
+        coo_1based_to_csr(
+            np.array([3], dtype=np.int32),
+            np.array([1], dtype=np.int32),
+            np.array([1.0]),
+            2,
+            2,
+        )
     with pytest.raises(ValueError, match="exceeds n_src"):
-        coo_1based_to_csr(np.array([1], dtype=np.int32), np.array([3], dtype=np.int32), np.array([1.0]), 2, 2)
+        coo_1based_to_csr(
+            np.array([1], dtype=np.int32),
+            np.array([3], dtype=np.int32),
+            np.array([1.0]),
+            2,
+            2,
+        )
 
     # Empty nnz == 0 ESMF dataset
     ds_empty = xr.Dataset(
@@ -155,7 +188,10 @@ def test_synthetic_esmf_and_scrip_validation_errors_and_empty_nnz() -> None:
         data_vars={
             "dst_address": ("num_links", np.array([1], dtype=np.int32)),
             "src_address": ("num_links", np.array([1], dtype=np.int32)),
-            "remap_matrix": (("num_links", "num_wgts"), np.ones((1, 4), dtype=np.float64)),
+            "remap_matrix": (
+                ("num_links", "num_wgts"),
+                np.ones((1, 4), dtype=np.float64),
+            ),
         },
         attrs={"src_grid_size": 2, "dst_grid_size": 2},
     )
@@ -163,8 +199,13 @@ def test_synthetic_esmf_and_scrip_validation_errors_and_empty_nnz() -> None:
         Regridder.from_scrip_weights(ds_bad_wgts)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
-def test_scrip_radians_grid_inference_and_aux_metadata_preservation(tmp_path: Path) -> None:
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+def test_scrip_radians_grid_inference_and_aux_metadata_preservation(
+    tmp_path: Path,
+) -> None:
     # 2x3 curvilinear source in radians -> 2x2 regular lat/lon target in degrees
     src_lats_deg = np.array([[0.0, 1.0, 2.0], [10.5, 11.0, 11.5]])
     src_lons_deg = np.array([[0.0, 10.0, 20.0], [1.0, 11.0, 21.0]])
@@ -182,10 +223,26 @@ def test_scrip_radians_grid_inference_and_aux_metadata_preservation(tmp_path: Pa
         data_vars={
             "src_grid_dims": ("src_grid_rank", np.array([3, 2], dtype=np.int32)),
             "dst_grid_dims": ("dst_grid_rank", np.array([2, 2], dtype=np.int32)),
-            "src_grid_center_lat": ("src_grid_size", np.deg2rad(src_lats_deg).ravel(), {"units": "radians"}),
-            "src_grid_center_lon": ("src_grid_size", np.deg2rad(src_lons_deg).ravel(), {"units": "radians"}),
-            "dst_grid_center_lat": ("dst_grid_size", tgt_lats_deg.ravel(), {"units": "degrees"}),
-            "dst_grid_center_lon": ("dst_grid_size", tgt_lons_deg.ravel(), {"units": "degrees"}),
+            "src_grid_center_lat": (
+                "src_grid_size",
+                np.deg2rad(src_lats_deg).ravel(),
+                {"units": "radians"},
+            ),
+            "src_grid_center_lon": (
+                "src_grid_size",
+                np.deg2rad(src_lons_deg).ravel(),
+                {"units": "radians"},
+            ),
+            "dst_grid_center_lat": (
+                "dst_grid_size",
+                tgt_lats_deg.ravel(),
+                {"units": "degrees"},
+            ),
+            "dst_grid_center_lon": (
+                "dst_grid_size",
+                tgt_lons_deg.ravel(),
+                {"units": "degrees"},
+            ),
             "src_grid_area": ("src_grid_size", area_a),
             "dst_grid_area": ("dst_grid_size", area_b),
             "src_grid_frac": ("src_grid_size", frac_a),
@@ -195,7 +252,10 @@ def test_scrip_radians_grid_inference_and_aux_metadata_preservation(tmp_path: Pa
             # Unsorted links with duplicate (2, 2) summing to 1.0
             "dst_address": ("num_links", np.array([3, 1, 2, 1, 2], dtype=np.int32)),
             "src_address": ("num_links", np.array([4, 2, 2, 1, 2], dtype=np.int32)),
-            "remap_matrix": (("num_links", "num_wgts"), np.array([[1.0], [0.6], [0.3], [0.4], [0.7]])),
+            "remap_matrix": (
+                ("num_links", "num_wgts"),
+                np.array([[1.0], [0.6], [0.3], [0.4], [0.7]]),
+            ),
         },
         attrs={"conventions": "SCRIP", "map_method": "Bilinear remapping"},
     )
@@ -239,16 +299,23 @@ def test_scrip_radians_grid_inference_and_aux_metadata_preservation(tmp_path: Pa
     np.testing.assert_array_equal(ds_esmf["mask_a"].values, mask_a)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_esmf_and_scrip_roundtrips_across_methods(tmp_path: Path, dtype) -> None:
     rng = np.random.default_rng(123)
-    curv_lats, curv_lons = np.meshgrid(np.linspace(-25.0, 25.0, 5), np.linspace(10.0, 60.0, 6), indexing="ij")
+    curv_lats, curv_lons = np.meshgrid(
+        np.linspace(-25.0, 25.0, 5), np.linspace(10.0, 60.0, 6), indexing="ij"
+    )
     g_curv = curvilinear_grid(curv_lats, curv_lons, periodic_x=False, name="curv5x6")
     g_unstr = unstructured_grid(
         np.array([-20.0, -20.0, 20.0, 20.0, 0.0]),
         np.array([10.0, 50.0, 50.0, 10.0, 30.0]),
-        triangles=np.array([[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.uint32),
+        triangles=np.array(
+            [[0, 1, 4], [1, 2, 4], [2, 3, 4], [3, 0, 4]], dtype=np.uint32
+        ),
         cell_areas=np.array([1.0, 1.0, 1.0, 1.0, 0.5]),
         name="tri5",
     )
@@ -291,8 +358,12 @@ def test_esmf_and_scrip_roundtrips_across_methods(tmp_path: Path, dtype) -> None
         rg_min_auto = Regridder.from_esmf_weights(ds_min)
         assert rg_min_auto.source_shape == rg.source_shape
         assert rg_min_auto.target_shape == rg.target_shape
-        np.testing.assert_allclose(rg_min_auto(x), ref, rtol=tol, atol=tol, equal_nan=True)
-        rg_min = Regridder.from_esmf_weights(ds_min, source_grid=rg.source_grid, target_grid=rg.target_grid)
+        np.testing.assert_allclose(
+            rg_min_auto(x), ref, rtol=tol, atol=tol, equal_nan=True
+        )
+        rg_min = Regridder.from_esmf_weights(
+            ds_min, source_grid=rg.source_grid, target_grid=rg.target_grid
+        )
         np.testing.assert_allclose(rg_min(x), ref, rtol=tol, atol=tol, equal_nan=True)
 
         # Disk NetCDF round-trip whenever any NetCDF engine is installed
@@ -303,11 +374,18 @@ def test_esmf_and_scrip_roundtrips_across_methods(tmp_path: Path, dtype) -> None
             assert save_scrip_weights(rg, nc_scrip) == nc_scrip
             rg_disk_e = load_esmf_weights(nc_esmf)
             rg_disk_s = load_scrip_weights(nc_scrip)
-            np.testing.assert_allclose(rg_disk_e(x), ref, rtol=tol, atol=tol, equal_nan=True)
-            np.testing.assert_allclose(rg_disk_s(x), ref, rtol=tol, atol=tol, equal_nan=True)
+            np.testing.assert_allclose(
+                rg_disk_e(x), ref, rtol=tol, atol=tol, equal_nan=True
+            )
+            np.testing.assert_allclose(
+                rg_disk_s(x), ref, rtol=tol, atol=tol, equal_nan=True
+            )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_netcdf_missing_engine_error_is_clean(tmp_path: Path, monkeypatch) -> None:
     rg = Regridder("F4", "LL45.0", method="bilinear")
     monkeypatch.setattr(
@@ -324,7 +402,10 @@ def test_netcdf_missing_engine_error_is_clean(tmp_path: Path, monkeypatch) -> No
         rg.to_scrip_weights(tmp_path / "out_scrip.nc")
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_loaded_weights_full_feature_parity_policies_vector_dask_fpw_empty_batch(
     tmp_path: Path,
 ) -> None:
@@ -342,9 +423,13 @@ def test_loaded_weights_full_feature_parity_policies_vector_dask_fpw_empty_batch
         "missing_if_heaviest_missing",
         "heaviest",
     ):
-        rg_ref = Regridder("F8", "LL30.0", method="bilinear", polar_mode="slextpol", nonlinear=policy)
+        rg_ref = Regridder(
+            "F8", "LL30.0", method="bilinear", polar_mode="slextpol", nonlinear=policy
+        )
         rg_loaded = Regridder.from_scrip_weights(ds_scrip, nonlinear=policy)
-        np.testing.assert_allclose(rg_loaded(x), rg_ref(x), rtol=1e-13, atol=1e-13, equal_nan=True)
+        np.testing.assert_allclose(
+            rg_loaded(x), rg_ref(x), rtol=1e-13, atol=1e-13, equal_nan=True
+        )
 
     # 2. Vector 3D Cartesian apply_vector
     rg_loaded = Regridder.from_scrip_weights(ds_scrip)
@@ -372,24 +457,32 @@ def test_loaded_weights_full_feature_parity_policies_vector_dask_fpw_empty_batch
     out_ds = rg_loaded(ds_in)
     assert isinstance(out_ds, xr.Dataset)
     assert out_ds["t"].shape == (2, *rg_base.target_shape)
-    np.testing.assert_allclose(out_ds["t"].values, rg_base(x), rtol=1e-14, atol=1e-14, equal_nan=True)
+    np.testing.assert_allclose(
+        out_ds["t"].values, rg_base(x), rtol=1e-14, atol=1e-14, equal_nan=True
+    )
 
     rg_unpickled = pickle.loads(pickle.dumps(rg_loaded))
-    np.testing.assert_allclose(rg_unpickled(x), rg_base(x), rtol=1e-14, atol=1e-14, equal_nan=True)
+    np.testing.assert_allclose(
+        rg_unpickled(x), rg_base(x), rtol=1e-14, atol=1e-14, equal_nan=True
+    )
 
     # 5. .fpw mmap + to_scipy_csr
     fpw_path = tmp_path / "f8_ll30_from_scrip.fpw"
     rg_loaded.save_weights(fpw_path)
     rg_mmap = Regridder.from_weights(fpw_path, mmap=True)
     try:
-        np.testing.assert_allclose(rg_mmap(x), rg_base(x), rtol=1e-14, atol=1e-14, equal_nan=True)
+        np.testing.assert_allclose(
+            rg_mmap(x), rg_base(x), rtol=1e-14, atol=1e-14, equal_nan=True
+        )
     finally:
         rg_mmap.close()
 
     if importlib.util.find_spec("scipy") is not None:
         sp_mat = rg_loaded.to_scipy_csr()
         assert sp_mat.shape == (rg_base.target_grid.size, rg_base.source_grid.size)
-        np.testing.assert_allclose(sp_mat.toarray(), rg_base.to_scipy_csr().toarray(), rtol=1e-15, atol=1e-15)
+        np.testing.assert_allclose(
+            sp_mat.toarray(), rg_base.to_scipy_csr().toarray(), rtol=1e-15, atol=1e-15
+        )
 
     # 6. Lazy dask.array.map_blocks
     da = pytest.importorskip("dask.array")
@@ -398,11 +491,18 @@ def test_loaded_weights_full_feature_parity_policies_vector_dask_fpw_empty_batch
     lazy_out = rg_loaded(d_arr)
     assert dask.is_dask_collection(lazy_out)
     assert lazy_out.dtype == np.float32
-    np.testing.assert_allclose(lazy_out.compute(), rg_base(x.astype(np.float32)), rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        lazy_out.compute(), rg_base(x.astype(np.float32)), rtol=1e-6, atol=1e-6
+    )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
-def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path) -> None:
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(
+    tmp_path: Path,
+) -> None:
     nc4 = pytest.importorskip("netCDF4")
     fill_i32 = -2147483647
 
@@ -430,14 +530,21 @@ def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path)
             var = f.createVariable(vname, "i4", dim, fill_value=fill_i32)
             var[:] = np.asarray(arr, dtype=np.int32)
         f.createVariable("S", "f8", ("n_s",))[:] = ds_esmf["S"].values
-        for cname, dim in (("yc_a", ("n_a",)), ("xc_a", ("n_a",)), ("yc_b", ("n_b",)), ("xc_b", ("n_b",))):
+        for cname, dim in (
+            ("yc_a", ("n_a",)),
+            ("xc_a", ("n_a",)),
+            ("yc_b", ("n_b",)),
+            ("xc_b", ("n_b",)),
+        ):
             cv = f.createVariable(cname, "f8", dim)
             cv.units = "degrees"
             cv[:] = ds_esmf[cname].values
 
     # Both path-based load AND user-opened xr.open_dataset(path) (mask_and_scale=True) must work
     rg_e_path = load_esmf_weights(esmf_path)
-    np.testing.assert_allclose(rg_e_path(x), ref, rtol=1e-15, atol=1e-15, equal_nan=True)
+    np.testing.assert_allclose(
+        rg_e_path(x), ref, rtol=1e-15, atol=1e-15, equal_nan=True
+    )
     with xr.open_dataset(esmf_path) as ds_opened:
         assert np.issubdtype(ds_opened["row"].dtype, np.floating)
         rg_e_ds = load_esmf_weights(ds_opened)
@@ -458,12 +565,22 @@ def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path)
             ("src_address", ("num_links",), ds_scrip["src_address"].values),
             ("src_grid_dims", ("src_grid_rank",), ds_scrip["src_grid_dims"].values),
             ("dst_grid_dims", ("dst_grid_rank",), ds_scrip["dst_grid_dims"].values),
-            ("src_grid_imask", ("src_grid_size",), np.ones(ds_scrip.sizes["src_grid_size"], dtype=np.int32)),
-            ("dst_grid_imask", ("dst_grid_size",), np.ones(ds_scrip.sizes["dst_grid_size"], dtype=np.int32)),
+            (
+                "src_grid_imask",
+                ("src_grid_size",),
+                np.ones(ds_scrip.sizes["src_grid_size"], dtype=np.int32),
+            ),
+            (
+                "dst_grid_imask",
+                ("dst_grid_size",),
+                np.ones(ds_scrip.sizes["dst_grid_size"], dtype=np.int32),
+            ),
         ):
             var = f.createVariable(vname, "i4", dim, fill_value=fill_i32)
             var[:] = np.asarray(arr, dtype=np.int32)
-        f.createVariable("remap_matrix", "f8", ("num_links", "num_wgts"))[:] = ds_scrip["remap_matrix"].values
+        f.createVariable("remap_matrix", "f8", ("num_links", "num_wgts"))[:] = ds_scrip[
+            "remap_matrix"
+        ].values
         for cname, dim in (
             ("src_grid_center_lat", ("src_grid_size",)),
             ("src_grid_center_lon", ("src_grid_size",)),
@@ -475,7 +592,9 @@ def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path)
             cv[:] = ds_scrip[cname].values
 
     rg_s_path = load_scrip_weights(scrip_path)
-    np.testing.assert_allclose(rg_s_path(x), ref, rtol=1e-15, atol=1e-15, equal_nan=True)
+    np.testing.assert_allclose(
+        rg_s_path(x), ref, rtol=1e-15, atol=1e-15, equal_nan=True
+    )
     with xr.open_dataset(scrip_path) as ds_opened_s:
         assert np.issubdtype(ds_opened_s["dst_address"].dtype, np.floating)
         rg_s_ds = load_scrip_weights(ds_opened_s)
@@ -502,7 +621,9 @@ def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path)
         rv[:] = np.array([1, fill_i32], dtype=np.int32)
         cv = f.createVariable("col", "i4", ("n_s",), fill_value=fill_i32)
         cv[:] = np.array([1, 2], dtype=np.int32)
-        f.createVariable("S", "f8", ("n_s",))[:] = np.array([0.5, 0.5], dtype=np.float64)
+        f.createVariable("S", "f8", ("n_s",))[:] = np.array(
+            [0.5, 0.5], dtype=np.float64
+        )
         f.setncattr("n_a", 2)
         f.setncattr("n_b", 2)
     with pytest.raises(ValueError, match=">= 1"):
@@ -512,7 +633,10 @@ def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path)
             load_esmf_weights(ds_bad_opened)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize(
     "lons_1d",
     [
@@ -521,7 +645,9 @@ def test_netcdf4_fill_value_on_int32_indices_and_float_rejection(tmp_path: Path)
         np.array([0.0, 10.0, 10.0, 20.0]),
     ],
 )
-def test_wrapped_or_nonmonotonic_regular_grid_falls_back_to_curvilinear(lons_1d: np.ndarray) -> None:
+def test_wrapped_or_nonmonotonic_regular_grid_falls_back_to_curvilinear(
+    lons_1d: np.ndarray,
+) -> None:
     la2, lo2 = np.meshgrid(np.array([-10.0, 10.0]), lons_1d, indexing="ij")
     n_pts = la2.size
     ds_esmf = xr.Dataset(
@@ -533,8 +659,14 @@ def test_wrapped_or_nonmonotonic_regular_grid_falls_back_to_curvilinear(lons_1d:
             "xc_a": ("n_a", lo2.ravel(), {"units": "degrees"}),
             "yc_b": ("n_b", la2.ravel(), {"units": "degrees"}),
             "xc_b": ("n_b", lo2.ravel(), {"units": "degrees"}),
-            "src_grid_dims": ("src_grid_rank", np.array([lons_1d.size, 2], dtype=np.int32)),
-            "dst_grid_dims": ("dst_grid_rank", np.array([lons_1d.size, 2], dtype=np.int32)),
+            "src_grid_dims": (
+                "src_grid_rank",
+                np.array([lons_1d.size, 2], dtype=np.int32),
+            ),
+            "dst_grid_dims": (
+                "dst_grid_rank",
+                np.array([lons_1d.size, 2], dtype=np.int32),
+            ),
         },
         attrs={"n_a": n_pts, "n_b": n_pts},
     )
@@ -549,13 +681,22 @@ def test_wrapped_or_nonmonotonic_regular_grid_falls_back_to_curvilinear(lons_1d:
         {
             "dst_address": ("num_links", np.arange(1, n_pts + 1, dtype=np.int32)),
             "src_address": ("num_links", np.arange(1, n_pts + 1, dtype=np.int32)),
-            "remap_matrix": (("num_links", "num_wgts"), np.ones((n_pts, 1), dtype=np.float64)),
+            "remap_matrix": (
+                ("num_links", "num_wgts"),
+                np.ones((n_pts, 1), dtype=np.float64),
+            ),
             "src_grid_center_lat": ("src_grid_size", la2.ravel(), {"units": "degrees"}),
             "src_grid_center_lon": ("src_grid_size", lo2.ravel(), {"units": "degrees"}),
             "dst_grid_center_lat": ("dst_grid_size", la2.ravel(), {"units": "degrees"}),
             "dst_grid_center_lon": ("dst_grid_size", lo2.ravel(), {"units": "degrees"}),
-            "src_grid_dims": ("src_grid_rank", np.array([lons_1d.size, 2], dtype=np.int32)),
-            "dst_grid_dims": ("dst_grid_rank", np.array([lons_1d.size, 2], dtype=np.int32)),
+            "src_grid_dims": (
+                "src_grid_rank",
+                np.array([lons_1d.size, 2], dtype=np.int32),
+            ),
+            "dst_grid_dims": (
+                "dst_grid_rank",
+                np.array([lons_1d.size, 2], dtype=np.int32),
+            ),
         },
         attrs={"src_grid_size": n_pts, "dst_grid_size": n_pts},
     )
@@ -565,8 +706,13 @@ def test_wrapped_or_nonmonotonic_regular_grid_falls_back_to_curvilinear(lons_1d:
     np.testing.assert_allclose(rg_scrip(x), x)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
-@pytest.mark.skipif(not _has_any_netcdf_engine(), reason="no NetCDF writer engine installed")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+@pytest.mark.skipif(
+    not _has_any_netcdf_engine(), reason="no NetCDF writer engine installed"
+)
 @pytest.mark.parametrize(
     ("saver", "loader", "filename"),
     [
@@ -596,7 +742,11 @@ def test_netcdf_weight_export_resists_pid_symlink_and_cleans_staging_dir(
     assert canary.read_bytes() == b"CANARY_ORIGINAL"
     assert dest.exists() and not dest.is_symlink()
     assert stale_link.is_symlink()
-    assert {p.name for p in tmp_path.iterdir()} == {canary.name, dest.name, stale_link.name}
+    assert {p.name for p in tmp_path.iterdir()} == {
+        canary.name,
+        dest.name,
+        stale_link.name,
+    }
     if os.name == "posix":
         assert stat.S_IMODE(dest.stat().st_mode) == stat.S_IMODE(canary.stat().st_mode)
 
@@ -613,11 +763,18 @@ def test_netcdf_weight_export_resists_pid_symlink_and_cleans_staging_dir(
     with pytest.raises(OSError, match="simulated replace failure"):
         saver(rg, fail_dest)
     assert not fail_dest.exists()
-    assert [p for p in tmp_path.iterdir() if p.name.startswith(f".{fail_dest.name}.")] == []
+    assert [
+        p for p in tmp_path.iterdir() if p.name.startswith(f".{fail_dest.name}.")
+    ] == []
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
-@pytest.mark.skipif(not _has_any_netcdf_engine(), reason="no NetCDF writer engine installed")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+@pytest.mark.skipif(
+    not _has_any_netcdf_engine(), reason="no NetCDF writer engine installed"
+)
 def test_netcdf_weight_export_multithreaded_same_destination(tmp_path: Path) -> None:
     rg = Regridder("O4", "LL45.0", method="bilinear")
     dest = tmp_path / "concurrent_esmf.nc"
@@ -640,4 +797,3 @@ def test_netcdf_weight_export_multithreaded_same_destination(tmp_path: Path) -> 
     x = np.linspace(-1.0, 2.0, rg.source_shape[0], dtype=np.float64)
     loaded = load_esmf_weights(results[-1])
     np.testing.assert_allclose(loaded(x), rg(x), rtol=1e-12, atol=1e-12, equal_nan=True)
-

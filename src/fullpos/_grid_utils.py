@@ -76,7 +76,9 @@ def _extract_cubed_sphere_da_dims(
     n = int(grid.n)
     npts = int(grid.size)
     for candidates in (("panel", "y", "x"), ("face", "y", "x"), ("nf", "Ydim", "Xdim")):
-        if all(d in da.dims for d in candidates) and tuple(da.sizes[d] for d in candidates) == (6, n, n):
+        if all(d in da.dims for d in candidates) and tuple(
+            da.sizes[d] for d in candidates
+        ) == (6, n, n):
             return candidates, [str(d) for d in da.dims if d not in candidates]
     if da.ndim >= 3 and da.shape[-3:] == (6, n, n):
         hdims = (str(da.dims[-3]), str(da.dims[-2]), str(da.dims[-1]))
@@ -164,9 +166,7 @@ def is_grid_mapping_coord(
         return False
     attrs = getattr(coord, "attrs", None)
     if attrs and (
-        "grid_mapping_name" in attrs
-        or "crs_wkt" in attrs
-        or "spatial_ref" in attrs
+        "grid_mapping_name" in attrs or "crs_wkt" in attrs or "spatial_ref" in attrs
     ):
         return True
     return bool(referenced_names and str(name) in referenced_names)
@@ -251,7 +251,9 @@ def _normalize_horizontal_axes(
 
     axes = tuple(a + ndim if a < 0 else a for a in axes)
     if len(axes) != horizontal_ndim or len(set(axes)) != horizontal_ndim:
-        raise ValueError(f"axis must identify {horizontal_ndim} horizontal dimension(s)")
+        raise ValueError(
+            f"axis must identify {horizontal_ndim} horizontal dimension(s)"
+        )
     if any(a < 0 or a >= ndim for a in axes):
         raise ValueError("axis is out of bounds")
     return axes
@@ -265,7 +267,9 @@ def _resolve_horizontal_axes(
     axes = _normalize_horizontal_axes(arr.ndim, len(expected_shape), axis)
     actual_shape = tuple(arr.shape[a] for a in axes)
     if actual_shape != expected_shape:
-        raise ValueError(f"horizontal shape must be {expected_shape}, got {actual_shape}")
+        raise ValueError(
+            f"horizontal shape must be {expected_shape}, got {actual_shape}"
+        )
     return axes
 
 
@@ -290,7 +294,9 @@ def _move_horizontal_to_end(
     expected_shape: tuple[int, ...],
     axis: int | tuple[int, ...] | None = -1,
 ) -> tuple[np.ndarray, tuple[int, ...], tuple[int, ...] | None]:
-    moved, leading_shape, axes, inv_perm = _move_horizontal_axes_to_end(arr, expected_shape, axis)
+    moved, leading_shape, axes, inv_perm = _move_horizontal_axes_to_end(
+        arr, expected_shape, axis
+    )
     return moved, leading_shape, (None if inv_perm is None else axes)
 
 
@@ -299,7 +305,9 @@ def _move_horizontal_to_end_inv_perm(
     expected_shape: tuple[int, ...],
     axis: int | tuple[int, ...] | None = -1,
 ) -> tuple[Any, tuple[Any, ...], tuple[int, ...] | None]:
-    moved, leading_shape, _, inv_perm = _move_horizontal_axes_to_end(arr, expected_shape, axis)
+    moved, leading_shape, _, inv_perm = _move_horizontal_axes_to_end(
+        arr, expected_shape, axis
+    )
     return moved, leading_shape, inv_perm
 
 
@@ -310,18 +318,28 @@ def _restore_horizontal_order(
     source_horizontal_ndim: int,
 ) -> list[int]:
     input_ndim = leading_count + source_horizontal_ndim
-    source_axes = tuple(axis if axis >= 0 else axis + input_ndim for axis in original_axes)
-    leading_source_axes = [axis for axis in range(input_ndim) if axis not in source_axes]
+    source_axes = tuple(
+        axis if axis >= 0 else axis + input_ndim for axis in original_axes
+    )
+    leading_source_axes = [
+        axis for axis in range(input_ndim) if axis not in source_axes
+    ]
     leading_result_axes = list(range(leading_count))
-    target_result_axes = list(range(leading_count, leading_count + target_horizontal_ndim))
+    target_result_axes = list(
+        range(leading_count, leading_count + target_horizontal_ndim)
+    )
 
-    result_axis_by_label = dict(zip(leading_source_axes, leading_result_axes, strict=False))
+    result_axis_by_label = dict(
+        zip(leading_source_axes, leading_result_axes, strict=False)
+    )
     insert_at = min(source_axes)
     desired_labels: list[tuple[str, int]] = []
     inserted_target = False
     for axis in range(input_ndim):
         if axis == insert_at:
-            desired_labels.extend(("target", idx) for idx in range(target_horizontal_ndim))
+            desired_labels.extend(
+                ("target", idx) for idx in range(target_horizontal_ndim)
+            )
             inserted_target = True
         if axis not in source_axes:
             desired_labels.append(("leading", axis))
@@ -386,7 +404,11 @@ def _match_lazy_chunks(
     arr = np.asarray(raw)
     if arr.shape == ref_lazy.shape:
         return lazy_mod.from_array(arr, chunks=ref_lazy.chunks)
-    if horizontal_ndim is not None and horizontal_ndim > 0 and arr.ndim >= horizontal_ndim:
+    if (
+        horizontal_ndim is not None
+        and horizontal_ndim > 0
+        and arr.ndim >= horizontal_ndim
+    ):
         lead_n = arr.ndim - horizontal_ndim
         ref_lead_n = ref_lazy.ndim - horizontal_ndim
         if lead_n == ref_lead_n and arr.shape[:lead_n] == ref_lazy.shape[:lead_n]:

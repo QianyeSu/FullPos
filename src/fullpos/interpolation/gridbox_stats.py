@@ -82,11 +82,15 @@ def _normalize_gridbox_stat_and_quantile(
             raise ValueError("stat='quantile' requires quantile in [0.0, 1.0]")
         q = float(quantile)
         if not np.isfinite(q) or q < 0.0 or q > 1.0:
-            raise ValueError(f"quantile must be finite and in [0.0, 1.0], got {quantile!r}")
+            raise ValueError(
+                f"quantile must be finite and in [0.0, 1.0], got {quantile!r}"
+            )
         method_label = f"gridbox:quantile({q:g})"
         return eff_stat, q, method_label
     if quantile is not None:
-        raise ValueError(f"quantile is only valid with stat='quantile', got stat={stat!r}")
+        raise ValueError(
+            f"quantile is only valid with stat='quantile', got stat={stat!r}"
+        )
     return eff_stat, None, f"gridbox:{eff_stat}"
 
 
@@ -203,7 +207,9 @@ def gridbox_statistics(
     if src_mask is not None and source_mask is not None:
         raise ValueError("pass either src_mask or source_mask, not both")
     _validate_chunk_size_arg(chunk_size, 1)
-    norm_stat, resolved_q, method_label = _normalize_gridbox_stat_and_quantile(stat, quantile)
+    norm_stat, resolved_q, method_label = _normalize_gridbox_stat_and_quantile(
+        stat, quantile
+    )
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,
@@ -213,9 +219,15 @@ def gridbox_statistics(
     tgt_parsed = parse_grid(target_grid)
     geom_cache = get_active_prepared_geom()
     cached_tgt_spec = (
-        geom_cache.get_conservative_target_spec(tgt_parsed) if geom_cache is not None else None
+        geom_cache.get_conservative_target_spec(tgt_parsed)
+        if geom_cache is not None
+        else None
     )
-    tgt_spec = cached_tgt_spec if cached_tgt_spec is not None else grid_to_conservative_spec(tgt_parsed)
+    tgt_spec = (
+        cached_tgt_spec
+        if cached_tgt_spec is not None
+        else grid_to_conservative_spec(tgt_parsed)
+    )
     tgt_shape = _grid_horiz_shape(tgt_parsed)
     native_fn = _load_native_fn("gridbox_statistics_batch")
 
@@ -226,7 +238,9 @@ def gridbox_statistics(
         src_spec: dict[str, object],
         mask_arg: np.ndarray | None,
     ) -> np.ndarray:
-        work_dtype = np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+        work_dtype = (
+            np.dtype(np.float32) if moved.dtype == np.float32 else np.dtype(np.float64)
+        )
         return _run_horiz_slabbed_moved(
             moved,
             leading_shape=leading_shape,
@@ -293,9 +307,15 @@ def gridbox_statistics(
 
     src_parsed = _resolve_source_for_obj(values, source_grid)
     cached_src_spec = (
-        geom_cache.get_conservative_source_spec(src_parsed) if geom_cache is not None else None
+        geom_cache.get_conservative_source_spec(src_parsed)
+        if geom_cache is not None
+        else None
     )
-    src_spec = cached_src_spec if cached_src_spec is not None else grid_to_conservative_spec(src_parsed)
+    src_spec = (
+        cached_src_spec
+        if cached_src_spec is not None
+        else grid_to_conservative_spec(src_parsed)
+    )
     return _dispatch_horiz_masked_values(
         values,
         src_parsed=src_parsed,

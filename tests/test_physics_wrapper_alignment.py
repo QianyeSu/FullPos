@@ -34,7 +34,9 @@ def _cloud_cover_inputs(
 ) -> tuple[xr.DataArray, xr.DataArray]:
     ph_1d = np.linspace(5_000.0, 101_325.0, nlev + 1, dtype=np.float64)
     ph_3d = np.broadcast_to(ph_1d[:, None, None], (nlev + 1, ny, nx)).copy()
-    cc_3d = np.linspace(0.05, 0.85, nlev * ny * nx, dtype=np.float64).reshape((nlev, ny, nx))
+    cc_3d = np.linspace(0.05, 0.85, nlev * ny * nx, dtype=np.float64).reshape(
+        (nlev, ny, nx)
+    )
     coords_sp = {
         "y": np.arange(ny, dtype=np.float64) * 10.0,
         "x": np.arange(nx, dtype=np.float64) * 20.0,
@@ -85,17 +87,25 @@ def _pbl_3d_inputs(
 
 def _aerosol_inputs(
     nlev: int = 4, ny: int = 4, nx: int = 3
-) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray, xr.DataArray, dict[str, xr.DataArray]]:
+) -> tuple[
+    xr.DataArray, xr.DataArray, xr.DataArray, xr.DataArray, dict[str, xr.DataArray]
+]:
     shape = (nlev, ny, nx)
     coords = {"level": np.arange(nlev), "y": np.arange(ny), "x": np.arange(nx)}
     dims = ("level", "y", "x")
     p_1d = np.linspace(20_000.0, 100_000.0, nlev, dtype=np.float64)
-    p = xr.DataArray(np.broadcast_to(p_1d[:, None, None], shape).copy(), dims=dims, coords=coords)
-    dp = xr.DataArray(np.full(shape, 5_000.0, dtype=np.float64), dims=dims, coords=coords)
+    p = xr.DataArray(
+        np.broadcast_to(p_1d[:, None, None], shape).copy(), dims=dims, coords=coords
+    )
+    dp = xr.DataArray(
+        np.full(shape, 5_000.0, dtype=np.float64), dims=dims, coords=coords
+    )
     t = xr.DataArray(np.full(shape, 282.0, dtype=np.float64), dims=dims, coords=coords)
     q = xr.DataArray(np.full(shape, 0.007, dtype=np.float64), dims=dims, coords=coords)
     species = {
-        name: xr.DataArray(np.full(shape, 1e-8, dtype=np.float64), dims=dims, coords=coords)
+        name: xr.DataArray(
+            np.full(shape, 1e-8, dtype=np.float64), dims=dims, coords=coords
+        )
         for name in aero_mod.AERO_SPECIES_NAMES
     }
     return p, dp, t, q, species
@@ -109,18 +119,40 @@ def _mcica_inputs(
     dims = ("level", "y", "x")
     p_1d = np.linspace(25_000.0, 95_000.0, nlev, dtype=np.float64)
     pnua = xr.DataArray(np.full(shape, 0.6, dtype=np.float64), dims=dims, coords=coords)
-    pliq = xr.DataArray(np.full(shape, 2e-4, dtype=np.float64), dims=dims, coords=coords)
-    pice = xr.DataArray(np.full(shape, 5e-5, dtype=np.float64), dims=dims, coords=coords)
-    psnow = xr.DataArray(np.full(shape, 1e-5, dtype=np.float64), dims=dims, coords=coords)
-    rlc_cf = xr.DataArray(np.full(shape, 1.0, dtype=np.float64), dims=dims, coords=coords)
-    rlc_cw = xr.DataArray(np.full(shape, 0.3, dtype=np.float64), dims=dims, coords=coords)
-    sigma = xr.DataArray(np.full(shape, 0.5, dtype=np.float64), dims=dims, coords=coords)
+    pliq = xr.DataArray(
+        np.full(shape, 2e-4, dtype=np.float64), dims=dims, coords=coords
+    )
+    pice = xr.DataArray(
+        np.full(shape, 5e-5, dtype=np.float64), dims=dims, coords=coords
+    )
+    psnow = xr.DataArray(
+        np.full(shape, 1e-5, dtype=np.float64), dims=dims, coords=coords
+    )
+    rlc_cf = xr.DataArray(
+        np.full(shape, 1.0, dtype=np.float64), dims=dims, coords=coords
+    )
+    rlc_cw = xr.DataArray(
+        np.full(shape, 0.3, dtype=np.float64), dims=dims, coords=coords
+    )
+    sigma = xr.DataArray(
+        np.full(shape, 0.5, dtype=np.float64), dims=dims, coords=coords
+    )
     pt = xr.DataArray(np.full(shape, 272.0, dtype=np.float64), dims=dims, coords=coords)
-    pap = xr.DataArray(np.broadcast_to(p_1d[:, None, None], shape).copy(), dims=dims, coords=coords)
+    pap = xr.DataArray(
+        np.broadcast_to(p_1d[:, None, None], shape).copy(), dims=dims, coords=coords
+    )
     sp_coords = {"y": coords["y"], "x": coords["x"]}
-    pglat = xr.DataArray(np.full((ny, nx), 0.3, dtype=np.float64), dims=("y", "x"), coords=sp_coords)
-    pglon = xr.DataArray(np.full((ny, nx), 1.1, dtype=np.float64), dims=("y", "x"), coords=sp_coords)
-    return [pnua, pliq, pice, psnow, rlc_cf, rlc_cw, pglat, pglon, sigma, pt, pap], pglat, pglon
+    pglat = xr.DataArray(
+        np.full((ny, nx), 0.3, dtype=np.float64), dims=("y", "x"), coords=sp_coords
+    )
+    pglon = xr.DataArray(
+        np.full((ny, nx), 1.1, dtype=np.float64), dims=("y", "x"), coords=sp_coords
+    )
+    return (
+        [pnua, pliq, pice, psnow, rlc_cf, rlc_cw, pglat, pglon, sigma, pt, pap],
+        pglat,
+        pglon,
+    )
 
 
 @pytest.mark.skipif(
@@ -144,17 +176,25 @@ def test_equal_product_shape_and_2d_coord_mismatch_parity() -> None:
             fp_physics.diagnose_cloud_cover(ph_bad, cc_da, vertical_dim="level", **kw)
 
     # Mismatched spatial coordinates on p_half fail identically across modes
-    ph_bad_coord = ph_da.assign_coords(lat2d=(("y", "x"), np.zeros((2, 3), dtype=np.float64)))
+    ph_bad_coord = ph_da.assign_coords(
+        lat2d=(("y", "x"), np.zeros((2, 3), dtype=np.float64))
+    )
     for kw in ({"auto_stream": False}, {"chunks": {"y": 1}, "auto_stream": False}):
         with pytest.raises(ValueError, match="coordinate 'lat2d' must match"):
-            fp_physics.diagnose_cloud_cover(ph_bad_coord, cc_da, vertical_dim="level", **kw)
+            fp_physics.diagnose_cloud_cover(
+                ph_bad_coord, cc_da, vertical_dim="level", **kw
+            )
 
     # Pointwise slabbed: (2, 3) vs (3, 2) fails identically in monolithic, slabbed, and Dask
     a_da = xr.DataArray(np.ones((2, 3), dtype=np.float64), dims=("y", "x"))
     b_bad = xr.DataArray(np.ones((3, 2), dtype=np.float64), dims=("y", "x"))
     with pytest.raises(ValueError, match="does not match"):
         disp_mod.run_pointwise_slabbed(
-            a_da, extra_inputs=(b_bad,), kernel=lambda x, y: x + y, operator="t", history_op="t"
+            a_da,
+            extra_inputs=(b_bad,),
+            kernel=lambda x, y: x + y,
+            operator="t",
+            history_op="t",
         )
     with pytest.raises(ValueError, match="does not match"):
         disp_mod.run_pointwise_slabbed(
@@ -178,20 +218,30 @@ def test_equal_product_shape_and_2d_coord_mismatch_parity() -> None:
     # PBL 3D & 2D surface alignment: (2, 3) vs (3, 2) and mismatched 2D coordinates
     u, v, t, q, geom = _pbl_3d_inputs(nlev=4, ny=2, nx=3)
     v_bad = xr.DataArray(np.ones((4, 3, 2), dtype=np.float64), dims=("level", "y", "x"))
-    khfl_bad_shape = xr.DataArray(np.full((3, 2), -0.1, dtype=np.float64), dims=("y", "x"))
+    khfl_bad_shape = xr.DataArray(
+        np.full((3, 2), -0.1, dtype=np.float64), dims=("y", "x")
+    )
     khfl_bad_coord = xr.DataArray(
         np.full((2, 3), -0.1, dtype=np.float64),
         dims=("y", "x"),
-        coords={"y": u.coords["y"], "x": u.coords["x"], "lat2d": (("y", "x"), np.zeros((2, 3)))},
+        coords={
+            "y": u.coords["y"],
+            "x": u.coords["x"],
+            "lat2d": (("y", "x"), np.zeros((2, 3))),
+        },
     )
     kqfl_ok = xr.DataArray(np.full((2, 3), -1e-5, dtype=np.float64), dims=("y", "x"))
     for kw in ({"auto_stream": False}, {"chunks": {"y": 1}, "auto_stream": False}):
         with pytest.raises(ValueError, match="does not match"):
             fp_physics.diagnose_pbl_height(u, v_bad, t, q, geom, **kw)
         with pytest.raises(ValueError, match="does not match"):
-            fp_physics.diagnose_pbl_height(u, v, t, q, geom, khfl=khfl_bad_shape, kqfl=kqfl_ok, **kw)
+            fp_physics.diagnose_pbl_height(
+                u, v, t, q, geom, khfl=khfl_bad_shape, kqfl=kqfl_ok, **kw
+            )
         with pytest.raises(ValueError, match="coordinate 'lat2d' must match"):
-            fp_physics.diagnose_pbl_height(u, v, t, q, geom, khfl=khfl_bad_coord, kqfl=kqfl_ok, **kw)
+            fp_physics.diagnose_pbl_height(
+                u, v, t, q, geom, khfl=khfl_bad_coord, kqfl=kqfl_ok, **kw
+            )
 
     # Transposed matching 2D surface input with matching 2D coords succeeds and matches
     khfl_ref = xr.DataArray(
@@ -200,11 +250,19 @@ def test_equal_product_shape_and_2d_coord_mismatch_parity() -> None:
         coords={"y": u.coords["y"], "x": u.coords["x"], "lat2d": u.coords["lat2d"]},
     )
     khfl_tr = khfl_ref.transpose("x", "y")
-    pbl_ref = fp_physics.diagnose_pbl_height(u, v, t, q, geom, khfl=khfl_ref, kqfl=kqfl_ok, auto_stream=False)
-    pbl_tr = fp_physics.diagnose_pbl_height(u, v, t, q, geom, khfl=khfl_tr, kqfl=kqfl_ok, chunks={"y": 1})
+    pbl_ref = fp_physics.diagnose_pbl_height(
+        u, v, t, q, geom, khfl=khfl_ref, kqfl=kqfl_ok, auto_stream=False
+    )
+    pbl_tr = fp_physics.diagnose_pbl_height(
+        u, v, t, q, geom, khfl=khfl_tr, kqfl=kqfl_ok, chunks={"y": 1}
+    )
     for key in pbl_ref:
         np.testing.assert_allclose(
-            np.asarray(pbl_tr[key]), np.asarray(pbl_ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+            np.asarray(pbl_tr[key]),
+            np.asarray(pbl_ref[key]),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
     # Aerosol & McICA: (2, 3) vs (3, 2) fails across monolithic, slabbed, and Dask
@@ -213,11 +271,17 @@ def test_equal_product_shape_and_2d_coord_mismatch_parity() -> None:
     with pytest.raises(ValueError, match="does not match"):
         fp_physics.diagnose_aerosol_optics_550nm(p, dp, t_bad, qa, **sp)
     with pytest.raises(ValueError, match="does not match"):
-        fp_physics.diagnose_aerosol_optics_550nm(p, dp, t_bad, qa, chunks={"y": 1}, **sp)
+        fp_physics.diagnose_aerosol_optics_550nm(
+            p, dp, t_bad, qa, chunks={"y": 1}, **sp
+        )
     if HAS_DASK:
         with pytest.raises(ValueError, match="does not match"):
             fp_physics.diagnose_aerosol_optics_550nm(
-                p.chunk({"y": 1}), dp.chunk({"y": 1}), t_bad.chunk({"y": 1}), qa.chunk({"y": 1}), **sp
+                p.chunk({"y": 1}),
+                dp.chunk({"y": 1}),
+                t_bad.chunk({"y": 1}),
+                qa.chunk({"y": 1}),
+                **sp,
             )
 
     mc_args, _, _ = _mcica_inputs(nlev=4, ny=2, nx=3)
@@ -244,15 +308,23 @@ def test_1d_phalf_dataarray_broadcast_parity() -> None:
         dims=("half_level",),
         coords={"half_level": ph_da.coords["half_level"]},
     )
-    ref = fp_physics.diagnose_cloud_cover(ph_da, cc_da, vertical_dim="level", auto_stream=False)
-    got_mono = fp_physics.diagnose_cloud_cover(ph_1d, cc_da, vertical_dim="level", auto_stream=False)
+    ref = fp_physics.diagnose_cloud_cover(
+        ph_da, cc_da, vertical_dim="level", auto_stream=False
+    )
+    got_mono = fp_physics.diagnose_cloud_cover(
+        ph_1d, cc_da, vertical_dim="level", auto_stream=False
+    )
     got_slab = fp_physics.diagnose_cloud_cover(
         ph_1d, cc_da, vertical_dim="level", chunks={"y": 1}, auto_stream=True
     )
     for got in (got_mono, got_slab):
         for key in ref:
             np.testing.assert_allclose(
-                np.asarray(got[key]), np.asarray(ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+                np.asarray(got[key]),
+                np.asarray(ref[key]),
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
             )
 
     if HAS_DASK:
@@ -261,7 +333,11 @@ def test_1d_phalf_dataarray_broadcast_parity() -> None:
         )
         for key in ref:
             np.testing.assert_allclose(
-                np.asarray(got_dask[key]), np.asarray(ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+                np.asarray(got_dask[key]),
+                np.asarray(ref[key]),
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
             )
 
     # Also check sea_fog with 1D p_half DataArray and leading-spatial chunks
@@ -271,21 +347,51 @@ def test_1d_phalf_dataarray_broadcast_parity() -> None:
     dims = ("level", "y", "x")
     t_da = xr.DataArray(np.full(shp, 280.0), dims=dims, coords=coords)
     q_da = xr.DataArray(np.full(shp, 0.008), dims=dims, coords=coords)
-    p_da = xr.DataArray(0.5 * (ph_da.values[:-1] + ph_da.values[1:]), dims=dims, coords=coords)
-    z_da = xr.DataArray(np.broadcast_to(np.linspace(2000.0, 20.0, nlev)[:, None, None], shp).copy(), dims=dims, coords=coords)
+    p_da = xr.DataArray(
+        0.5 * (ph_da.values[:-1] + ph_da.values[1:]), dims=dims, coords=coords
+    )
+    z_da = xr.DataArray(
+        np.broadcast_to(np.linspace(2000.0, 20.0, nlev)[:, None, None], shp).copy(),
+        dims=dims,
+        coords=coords,
+    )
     ql_da = xr.DataArray(np.full(shp, 1e-4), dims=dims, coords=coords)
     qi_da = xr.DataArray(np.zeros(shp), dims=dims, coords=coords)
     qr_da = xr.DataArray(np.zeros(shp), dims=dims, coords=coords)
     qs_da = xr.DataArray(np.zeros(shp), dims=dims, coords=coords)
     sf_ref = fp_physics.diagnose_sea_fog(
-        t_da, q_da, p_da, z_da, ql_da, qi_da, qr_da, qs_da, cc_da, p_half=ph_da, auto_stream=False
+        t_da,
+        q_da,
+        p_da,
+        z_da,
+        ql_da,
+        qi_da,
+        qr_da,
+        qs_da,
+        cc_da,
+        p_half=ph_da,
+        auto_stream=False,
     )
     sf_1d = fp_physics.diagnose_sea_fog(
-        t_da, q_da, p_da, z_da, ql_da, qi_da, qr_da, qs_da, cc_da, p_half=ph_1d, chunks={"y": 1}
+        t_da,
+        q_da,
+        p_da,
+        z_da,
+        ql_da,
+        qi_da,
+        qr_da,
+        qs_da,
+        cc_da,
+        p_half=ph_1d,
+        chunks={"y": 1},
     )
     for key in sf_ref:
         np.testing.assert_allclose(
-            np.asarray(sf_1d[key]), np.asarray(sf_ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+            np.asarray(sf_1d[key]),
+            np.asarray(sf_ref[key]),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -308,22 +414,30 @@ def test_integer_chunks_and_tight_budget_dispatch_observability(
     def spy_pbl_load(name: str) -> Any:
         fn = orig_pbl_load(name)
         if name == "physics_diagnose_layer_richardson":
+
             def _wrapped(*args: Any, **kwargs: Any) -> Any:
                 pbl_calls.append(args[0].shape[1])
                 return fn(*args, **kwargs)
+
             return _wrapped
         return fn
 
     monkeypatch.setattr(pbl_mod, "load_native_fn", spy_pbl_load)
 
-    ref_da = fp_physics.diagnose_layer_richardson(u, v, t, q, geom, vertical_dim="level")
+    ref_da = fp_physics.diagnose_layer_richardson(
+        u, v, t, q, geom, vertical_dim="level"
+    )
     pbl_calls.clear()
     got_da_int = fp_physics.diagnose_layer_richardson(
         u, v, t, q, geom, vertical_dim="level", chunks=2
     )
     assert pbl_calls == [6, 6]
     np.testing.assert_allclose(
-        np.asarray(got_da_int), np.asarray(ref_da), rtol=1e-12, atol=1e-12, equal_nan=True
+        np.asarray(got_da_int),
+        np.asarray(ref_da),
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
     pbl_calls.clear()
@@ -354,15 +468,19 @@ def test_integer_chunks_and_tight_budget_dispatch_observability(
     def spy_aero_load(name: str) -> Any:
         fn = orig_aero_load(name)
         if name == "physics_diagnose_aerosol_optics_550nm":
+
             def _wrapped(*args: Any, **kwargs: Any) -> Any:
                 aero_calls.append(args[0].shape[1])
                 return fn(*args, **kwargs)
+
             return _wrapped
         return fn
 
     monkeypatch.setattr(aero_mod, "load_native_fn", spy_aero_load)
 
-    aero_ref = fp_physics.diagnose_aerosol_optics_550nm(p, dp, ta, qa, vertical_dim="level", **sp)
+    aero_ref = fp_physics.diagnose_aerosol_optics_550nm(
+        p, dp, ta, qa, vertical_dim="level", **sp
+    )
     aero_calls.clear()
     aero_da_int = fp_physics.diagnose_aerosol_optics_550nm(
         p, dp, ta, qa, vertical_dim="level", chunks=2, **sp
@@ -389,13 +507,25 @@ def test_integer_chunks_and_tight_budget_dispatch_observability(
     assert len(aero_calls) > 1
     for key in aero_ref:
         np.testing.assert_allclose(
-            np.asarray(aero_da_int[key]), np.asarray(aero_ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+            np.asarray(aero_da_int[key]),
+            np.asarray(aero_ref[key]),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
         np.testing.assert_allclose(
-            aero_np_int[key], aero_ref[key].values, rtol=1e-12, atol=1e-12, equal_nan=True
+            aero_np_int[key],
+            aero_ref[key].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
         np.testing.assert_allclose(
-            aero_np_budget[key], aero_ref[key].values, rtol=1e-12, atol=1e-12, equal_nan=True
+            aero_np_budget[key],
+            aero_ref[key].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
     # 3) McICA (_run_mcica_op)
@@ -407,9 +537,11 @@ def test_integer_chunks_and_tight_budget_dispatch_observability(
     def spy_mc_load(name: str) -> Any:
         fn = orig_mc_load(name)
         if name == "physics_diagnose_mcica_clouds":
+
             def _wrapped(*args: Any, **kwargs: Any) -> Any:
                 mc_calls.append(args[0].shape[1])
                 return fn(*args, **kwargs)
+
             return _wrapped
         return fn
 
@@ -443,13 +575,21 @@ def test_integer_chunks_and_tight_budget_dispatch_observability(
     assert len(mc_calls) > 1
     for key in mc_ref:
         np.testing.assert_allclose(
-            np.asarray(mc_da_int[key]), np.asarray(mc_ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+            np.asarray(mc_da_int[key]),
+            np.asarray(mc_ref[key]),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
         np.testing.assert_allclose(
             mc_np_int[key], mc_ref[key].values, rtol=1e-12, atol=1e-12, equal_nan=True
         )
         np.testing.assert_allclose(
-            mc_np_budget[key], mc_ref[key].values, rtol=1e-12, atol=1e-12, equal_nan=True
+            mc_np_budget[key],
+            mc_ref[key].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -467,19 +607,29 @@ def test_layer_richardson_strips_vdim_chunks_and_slices_numpy_v_axis(
     u, v, t, q, geom = _pbl_3d_inputs(nlev=4, ny=3, nx=2)
     # Non-trailing vertical axis (level, y, x) with v_axis=0
     sp_coords = {"y": u.coords["y"], "x": u.coords["x"]}
-    khfl = xr.DataArray(np.full((3, 2), -0.15, dtype=np.float64), dims=("y", "x"), coords=sp_coords)
-    kqfl = xr.DataArray(np.full((3, 2), -1e-5, dtype=np.float64), dims=("y", "x"), coords=sp_coords)
-    blh = xr.DataArray(np.full((3, 2), 900.0, dtype=np.float64), dims=("y", "x"), coords=sp_coords)
-
-    ref = u.fp.diagnose_layer_richardson(
-        v, t, q, geom, khfl=khfl, kqfl=kqfl, blh=blh
+    khfl = xr.DataArray(
+        np.full((3, 2), -0.15, dtype=np.float64), dims=("y", "x"), coords=sp_coords
     )
+    kqfl = xr.DataArray(
+        np.full((3, 2), -1e-5, dtype=np.float64), dims=("y", "x"), coords=sp_coords
+    )
+    blh = xr.DataArray(
+        np.full((3, 2), 900.0, dtype=np.float64), dims=("y", "x"), coords=sp_coords
+    )
+
+    ref = u.fp.diagnose_layer_richardson(v, t, q, geom, khfl=khfl, kqfl=kqfl, blh=blh)
 
     child_calls: list[dict[str, Any]] = []
     orig_child = pbl_mod.diagnose_convective_velocity_scale
 
     def spy_child(*args: Any, **kwargs: Any) -> Any:
-        child_calls.append({"t_bot_shape": tuple(np.asarray(args[2]).shape), "q_bot_shape": tuple(np.asarray(args[3]).shape), "chunks": kwargs.get("chunks")})
+        child_calls.append(
+            {
+                "t_bot_shape": tuple(np.asarray(args[2]).shape),
+                "q_bot_shape": tuple(np.asarray(args[3]).shape),
+                "chunks": kwargs.get("chunks"),
+            }
+        )
         return orig_child(*args, **kwargs)
 
     monkeypatch.setattr(pbl_mod, "diagnose_convective_velocity_scale", spy_child)
@@ -494,7 +644,14 @@ def test_layer_richardson_strips_vdim_chunks_and_slices_numpy_v_axis(
     # 2) chunks={"level": 2, "y": 1} strips "level" -> child receives {"y": 1}
     #    AND NumPy t / q sliced along u's resolved v_axis=0 (not hardcoded axis=-1!)
     res_mixed = u.fp.diagnose_layer_richardson(
-        v, t.values, q.values, geom, khfl=khfl, kqfl=kqfl, blh=blh, chunks={"level": 2, "y": 1}
+        v,
+        t.values,
+        q.values,
+        geom,
+        khfl=khfl,
+        kqfl=kqfl,
+        blh=blh,
+        chunks={"level": 2, "y": 1},
     )
     assert child_calls[-1]["chunks"] == {"y": 1}
     assert child_calls[-1]["t_bot_shape"] == (3, 2)
@@ -520,7 +677,11 @@ def test_layer_richardson_strips_vdim_chunks_and_slices_numpy_v_axis(
         assert set(got) == set(ref)
         for key in ref:
             np.testing.assert_allclose(
-                np.asarray(got[key]), np.asarray(ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+                np.asarray(got[key]),
+                np.asarray(ref[key]),
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
             )
 
 
@@ -542,24 +703,55 @@ def test_cat_ellrod_rejects_partial_gwd_tuple_standalone_and_accessors() -> None
     ):
         with pytest.raises(ValueError, match="orog, orog_std, and uv_low"):
             fp_physics.diagnose_cat_ellrod(
-                arr3.values, arr3.values, arr3.values, arr3.values, arr3.values,
-                arr3.values, arr3.values, arr3.values, arr3.values,
-                dtdx=arr3.values, dtdy=arr3.values,
+                arr3.values,
+                arr3.values,
+                arr3.values,
+                arr3.values,
+                arr3.values,
+                arr3.values,
+                arr3.values,
+                arr3.values,
+                arr3.values,
+                dtdx=arr3.values,
+                dtdy=arr3.values,
                 **{k: v.values for k, v in gwd_kw.items()},
             )
         with pytest.raises(ValueError, match="orog, orog_std, and uv_low"):
             arr3.fp.diagnose_cat_ellrod(
-                arr3, arr3, arr3, arr3, arr3, arr3, arr3, arr3,
-                dtdx=arr3, dtdy=arr3, **gwd_kw
+                arr3,
+                arr3,
+                arr3,
+                arr3,
+                arr3,
+                arr3,
+                arr3,
+                arr3,
+                dtdx=arr3,
+                dtdy=arr3,
+                **gwd_kw,
             )
 
-    ds = xr.Dataset({
-        "u": arr3, "v": arr3, "t": arr3, "p": arr3, "geom": arr3,
-        "dudx": arr3, "dvdx": arr3, "vor": arr3, "div": arr3,
-        "dtdx": arr3, "dtdy": arr3, "orog": arr2, "orog_std": arr2,
-    })
+    ds = xr.Dataset(
+        {
+            "u": arr3,
+            "v": arr3,
+            "t": arr3,
+            "p": arr3,
+            "geom": arr3,
+            "dudx": arr3,
+            "dvdx": arr3,
+            "vor": arr3,
+            "div": arr3,
+            "dtdx": arr3,
+            "dtdy": arr3,
+            "orog": arr2,
+            "orog_std": arr2,
+        }
+    )
     with pytest.raises(ValueError, match="orog, orog_std, and uv_low"):
-        ds.fp.diagnose_cat_ellrod(dtdx="dtdx", dtdy="dtdy", orog="orog", orog_std="orog_std")
+        ds.fp.diagnose_cat_ellrod(
+            dtdx="dtdx", dtdy="dtdy", orog="orog", orog_std="orog_std"
+        )
 
 
 @pytest.mark.skipif(
@@ -592,7 +784,11 @@ def test_unknown_chunk_dask_arrays_across_physics_wrappers() -> None:
     assert any(np.isnan(c) for c in aero_unk["extinction_m1"].chunks[1])
     for key in aero_ref:
         np.testing.assert_allclose(
-            aero_unk[key].compute(), aero_ref[key], rtol=1e-12, atol=1e-12, equal_nan=True
+            aero_unk[key].compute(),
+            aero_ref[key],
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
     # 2) McICA lazy unknown-chunk Dask
@@ -627,9 +823,16 @@ def test_unknown_chunk_dask_arrays_across_physics_wrappers() -> None:
         )
 
     u, v, t, q, geom = _pbl_3d_inputs(nlev=nlev, ny=ny, nx=nx)
-    blh_ref = fp_physics.diagnose_pbl_height(u.values, v.values, t.values, q.values, geom.values, axis=0)
+    blh_ref = fp_physics.diagnose_pbl_height(
+        u.values, v.values, t.values, q.values, geom.values, axis=0
+    )
     blh_unk = fp_physics.diagnose_pbl_height(
-        unk(u.values), unk(v.values), unk(t.values), unk(q.values), unk(geom.values), axis=0
+        unk(u.values),
+        unk(v.values),
+        unk(t.values),
+        unk(q.values),
+        unk(geom.values),
+        axis=0,
     )
     np.testing.assert_allclose(blh_unk, blh_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
 
@@ -656,14 +859,19 @@ def test_phalf_da_accessor_numpy_cc_and_aligned_ph_planning(
 
     got = ph_da.fp.diagnose_cloud_cover(cc_da.values, axis=0)
     assert len(recorded_extras) == 1 and len(recorded_extras[0]) >= 1
-    assert is_dataarray(recorded_extras[0][0]) and recorded_extras[0][0].sizes["half_level"] == 5
+    assert (
+        is_dataarray(recorded_extras[0][0])
+        and recorded_extras[0][0].sizes["half_level"] == 5
+    )
     for key in ref:
         out_da = got[key]
         assert is_dataarray(out_da)
         assert out_da.dims == ("y", "x")
         np.testing.assert_allclose(out_da.coords["y"].values, ph_da.coords["y"].values)
         np.testing.assert_allclose(out_da.coords["x"].values, ph_da.coords["x"].values)
-        np.testing.assert_allclose(out_da.coords["lat2d"].values, ph_da.coords["lat2d"].values)
+        np.testing.assert_allclose(
+            out_da.coords["lat2d"].values, ph_da.coords["lat2d"].values
+        )
         assert out_da.attrs["source"] == "unit_test"
         assert "seed_ph" in out_da.attrs["history"]
         np.testing.assert_allclose(
@@ -673,10 +881,18 @@ def test_phalf_da_accessor_numpy_cc_and_aligned_ph_planning(
     # Sea fog includes aligned_ph in extra_arrays for memory planning
     recorded_extras.clear()
     shp = cc_da.shape
-    z_da = xr.DataArray(np.broadcast_to(np.linspace(2000.0, 20.0, 4)[:, None, None], shp).copy(), dims=cc_da.dims, coords=cc_da.coords)
+    z_da = xr.DataArray(
+        np.broadcast_to(np.linspace(2000.0, 20.0, 4)[:, None, None], shp).copy(),
+        dims=cc_da.dims,
+        coords=cc_da.coords,
+    )
     t_da = xr.DataArray(np.full(shp, 280.0), dims=cc_da.dims, coords=cc_da.coords)
     q_da = xr.DataArray(np.full(shp, 0.008), dims=cc_da.dims, coords=cc_da.coords)
-    p_da = xr.DataArray(0.5 * (ph_da.values[:-1] + ph_da.values[1:]), dims=cc_da.dims, coords=cc_da.coords)
+    p_da = xr.DataArray(
+        0.5 * (ph_da.values[:-1] + ph_da.values[1:]),
+        dims=cc_da.dims,
+        coords=cc_da.coords,
+    )
     ql_da = xr.DataArray(np.full(shp, 1e-4), dims=cc_da.dims, coords=cc_da.coords)
     z0 = xr.DataArray(np.zeros(shp), dims=cc_da.dims, coords=cc_da.coords)
     sf_out = fp_physics.diagnose_sea_fog(
@@ -695,7 +911,11 @@ def test_phalf_da_accessor_numpy_cc_and_aligned_ph_planning(
         assert got_ph_level[key].dims == ("y", "x")
         assert got_ph_level[key].attrs["source"] == "unit_test"
         np.testing.assert_allclose(
-            got_ph_level[key].values, ref[key].values, rtol=1e-12, atol=1e-12, equal_nan=True
+            got_ph_level[key].values,
+            ref[key].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -710,7 +930,9 @@ def test_turbulence_edr_paph_alignment_and_1d_broadcast() -> None:
     tend_v = v * 1e-4
     ogw_u = u * 5e-5
     ogw_v = v * 5e-5
-    disscu = xr.DataArray(np.full((4, 2, 3), 1e-4, dtype=np.float64), dims=u.dims, coords=u.coords)
+    disscu = xr.DataArray(
+        np.full((4, 2, 3), 1e-4, dtype=np.float64), dims=u.dims, coords=u.coords
+    )
     tend_t = t * 1e-5
     k_type = xr.DataArray(
         np.ones((2, 3), dtype=np.int32),
@@ -721,33 +943,85 @@ def test_turbulence_edr_paph_alignment_and_1d_broadcast() -> None:
     paph_3d = xr.DataArray(
         np.broadcast_to(ph_1d_vals[:, None, None], (5, 2, 3)).copy(),
         dims=("half_level", "y", "x"),
-        coords={"half_level": np.arange(5), "y": u.coords["y"], "x": u.coords["x"], "lat2d": u.coords["lat2d"]},
+        coords={
+            "half_level": np.arange(5),
+            "y": u.coords["y"],
+            "x": u.coords["x"],
+            "lat2d": u.coords["lat2d"],
+        },
     )
-    paph_1d = xr.DataArray(ph_1d_vals, dims=("half_level",), coords={"half_level": np.arange(5)})
+    paph_1d = xr.DataArray(
+        ph_1d_vals, dims=("half_level",), coords={"half_level": np.arange(5)}
+    )
 
     ref = fp_physics.diagnose_turbulence_edr(
-        u, v, tend_u, tend_v, ogw_u, ogw_v, disscu,
-        k_top=1, k_type=k_type, k_launch=3, k_heat_top=1, k_heat_bot=3, tend_t=tend_t, paph=paph_3d,
+        u,
+        v,
+        tend_u,
+        tend_v,
+        ogw_u,
+        ogw_v,
+        disscu,
+        k_top=1,
+        k_type=k_type,
+        k_launch=3,
+        k_heat_top=1,
+        k_heat_bot=3,
+        tend_t=tend_t,
+        paph=paph_3d,
     )
     got_1d = fp_physics.diagnose_turbulence_edr(
-        u, v, tend_u, tend_v, ogw_u, ogw_v, disscu,
-        k_top=1, k_type=k_type, k_launch=3, k_heat_top=1, k_heat_bot=3, tend_t=tend_t, paph=paph_1d,
+        u,
+        v,
+        tend_u,
+        tend_v,
+        ogw_u,
+        ogw_v,
+        disscu,
+        k_top=1,
+        k_type=k_type,
+        k_launch=3,
+        k_heat_top=1,
+        k_heat_bot=3,
+        tend_t=tend_t,
+        paph=paph_1d,
         chunks={"y": 1},
     )
     for key in ref:
         np.testing.assert_allclose(
-            np.asarray(got_1d[key]), np.asarray(ref[key]), rtol=1e-12, atol=1e-12, equal_nan=True
+            np.asarray(got_1d[key]),
+            np.asarray(ref[key]),
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
         )
 
-    paph_bad_shape = xr.DataArray(np.ones((5, 3, 2), dtype=np.float64), dims=("half_level", "y", "x"))
+    paph_bad_shape = xr.DataArray(
+        np.ones((5, 3, 2), dtype=np.float64), dims=("half_level", "y", "x")
+    )
     paph_bad_coord = paph_3d.assign_coords(lat2d=(("y", "x"), np.zeros((2, 3))))
-    for bad_paph, pat in ((paph_bad_shape, "does not match"), (paph_bad_coord, "coordinate 'lat2d'")):
+    for bad_paph, pat in (
+        (paph_bad_shape, "does not match"),
+        (paph_bad_coord, "coordinate 'lat2d'"),
+    ):
         for kw in ({}, {"chunks": {"y": 1}}):
             with pytest.raises(ValueError, match=pat):
                 fp_physics.diagnose_turbulence_edr(
-                    u, v, tend_u, tend_v, ogw_u, ogw_v, disscu,
-                    k_top=1, k_type=k_type, k_launch=3, k_heat_top=1, k_heat_bot=3,
-                    tend_t=tend_t, paph=bad_paph, **kw,
+                    u,
+                    v,
+                    tend_u,
+                    tend_v,
+                    ogw_u,
+                    ogw_v,
+                    disscu,
+                    k_top=1,
+                    k_type=k_type,
+                    k_launch=3,
+                    k_heat_top=1,
+                    k_heat_bot=3,
+                    tend_t=tend_t,
+                    paph=bad_paph,
+                    **kw,
                 )
 
 

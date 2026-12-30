@@ -37,7 +37,9 @@ def _wrap_lon_pm180(lon_deg: np.ndarray) -> np.ndarray:
 
 
 @pytest.mark.parametrize("lat0", [90.0, -90.0])
-def test_polar_laea_snyder_radii_equator_continuity_and_opposite_hemisphere(lat0: float) -> None:
+def test_polar_laea_snyder_radii_equator_continuity_and_opposite_hemisphere(
+    lat0: float,
+) -> None:
     r = 6_371_229.0
     h = 1.0 if lat0 > 0.0 else -1.0
     g_pole = ProjectedGrid.laea(
@@ -71,7 +73,9 @@ def test_polar_laea_snyder_radii_equator_continuity_and_opposite_hemisphere(lat0
         semi_minor_axis=r * (1.0 - 1.0e-12),
     )
 
-    sample_lats = np.array([80.0, 60.0, 30.0, 0.001, -0.001, -30.0, -60.0], dtype=np.float64)
+    sample_lats = np.array(
+        [80.0, 60.0, 30.0, 0.001, -0.001, -30.0, -60.0], dtype=np.float64
+    )
     sample_lons = np.full_like(sample_lats, 70.0)
 
     x, y = g_pole.forward(sample_lats, sample_lons)
@@ -94,7 +98,9 @@ def test_polar_laea_snyder_radii_equator_continuity_and_opposite_hemisphere(lat0
     # Round-trip across both same and opposite hemispheres
     rt_lat, rt_lon = g_pole.inverse(x, y)
     np.testing.assert_allclose(rt_lat, sample_lats, rtol=0.0, atol=1.0e-11)
-    np.testing.assert_allclose(_wrap_lon_pm180(rt_lon - sample_lons), 0.0, rtol=0.0, atol=1.0e-11)
+    np.testing.assert_allclose(
+        _wrap_lon_pm180(rt_lon - sample_lons), 0.0, rtol=0.0, atol=1.0e-11
+    )
 
     # Equal-area h*k == 1
     h_sf, k_sf = g_pole.scale_factors()
@@ -108,7 +114,9 @@ def test_polar_laea_snyder_radii_equator_continuity_and_opposite_hemisphere(lat0
 
 @pytest.mark.parametrize("layout", ["equiangular", "equidistant"])
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 8])
-def test_cubed_sphere_equator_crossing_band_panel5_conservation(layout: str, n: int) -> None:
+def test_cubed_sphere_equator_crossing_band_panel5_conservation(
+    layout: str, n: int
+) -> None:
     cs = cubed_sphere_grid(n, layout=layout)
     assert isinstance(cs, CubedSphereGrid)
 
@@ -133,11 +141,15 @@ def test_cubed_sphere_equator_crossing_band_panel5_conservation(layout: str, n: 
 
     cs_areas = grid_cell_areas(cs)
     total_sphere_sr = 4.0 * np.pi
-    np.testing.assert_allclose(np.sum(cs_areas), total_sphere_sr, rtol=1.0e-11, atol=1.0e-12)
+    np.testing.assert_allclose(
+        np.sum(cs_areas), total_sphere_sr, rtol=1.0e-11, atol=1.0e-12
+    )
 
     for ll in (ll_asym, ll_single):
         ll_areas = grid_cell_areas(ll)
-        np.testing.assert_allclose(np.sum(ll_areas), total_sphere_sr, rtol=1.0e-11, atol=1.0e-12)
+        np.testing.assert_allclose(
+            np.sum(ll_areas), total_sphere_sr, rtol=1.0e-11, atol=1.0e-12
+        )
 
         # Constant 1.0 preservation across all panels including Panel-5 South Pole
         ones_ll = np.ones((ll.nlat, ll.nlon), dtype=np.float64)
@@ -224,7 +236,9 @@ def test_ocean_cgrid_concave_quad_no_exterior_notch_bleed(reflex_pos: str) -> No
     )
     assert np.all(np.isfinite(uo)) and np.all(np.isfinite(vo))
     # Any bleed from the 999.0 concave cell would push uo far above 1.0
-    assert float(np.max(uo)) < 2.0, f"reflex={reflex_pos}: exterior notch leaked into target: {uo}"
+    assert float(np.max(uo)) < 2.0, (
+        f"reflex={reflex_pos}: exterior notch leaked into target: {uo}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -243,23 +257,39 @@ def test_regional_regular_nabla_laplacian_boundary_rows_converge_first_order() -
         f = np.broadcast_to(np.sin(phi), (lats.size, lons.size)).copy()
         lap_ref = -2.0 * f
 
-        lap_unmasked = nabla_laplacian(f, grid=grid, radius=1.0, poles_missing_values=False)
+        lap_unmasked = nabla_laplacian(
+            f, grid=grid, radius=1.0, poles_missing_values=False
+        )
         # Exercise masked path with interior nan outside the central test column
         f_masked = f.copy()
         f_masked[lats.size // 2, 0] = np.nan
-        lap_masked = nabla_laplacian(f_masked, grid=grid, radius=1.0, poles_missing_values=False)
+        lap_masked = nabla_laplacian(
+            f_masked, grid=grid, radius=1.0, poles_missing_values=False
+        )
 
         mid_c = lons.size // 2
-        n_err = abs(float((lap_unmasked[0, mid_c] - lap_ref[0, mid_c]) / lap_ref[0, mid_c]))
-        s_err = abs(float((lap_unmasked[-1, mid_c] - lap_ref[-1, mid_c]) / lap_ref[-1, mid_c]))
-        np.testing.assert_allclose(lap_masked[0, mid_c], lap_unmasked[0, mid_c], rtol=0.0, atol=1.0e-13)
-        np.testing.assert_allclose(lap_masked[-1, mid_c], lap_unmasked[-1, mid_c], rtol=0.0, atol=1.0e-13)
+        n_err = abs(
+            float((lap_unmasked[0, mid_c] - lap_ref[0, mid_c]) / lap_ref[0, mid_c])
+        )
+        s_err = abs(
+            float((lap_unmasked[-1, mid_c] - lap_ref[-1, mid_c]) / lap_ref[-1, mid_c])
+        )
+        np.testing.assert_allclose(
+            lap_masked[0, mid_c], lap_unmasked[0, mid_c], rtol=0.0, atol=1.0e-13
+        )
+        np.testing.assert_allclose(
+            lap_masked[-1, mid_c], lap_unmasked[-1, mid_c], rtol=0.0, atol=1.0e-13
+        )
         north_errs.append(n_err)
         south_errs.append(s_err)
 
     for k in range(3):
-        assert north_errs[k] / north_errs[k + 1] > 1.8, f"north O(h) failed: {north_errs}"
-        assert south_errs[k] / south_errs[k + 1] > 1.8, f"south O(h) failed: {south_errs}"
+        assert north_errs[k] / north_errs[k + 1] > 1.8, (
+            f"north O(h) failed: {north_errs}"
+        )
+        assert south_errs[k] / south_errs[k + 1] > 1.8, (
+            f"south O(h) failed: {south_errs}"
+        )
     assert north_errs[-1] < 2.0e-3
     assert south_errs[-1] < 5.0e-3
 
@@ -337,7 +367,9 @@ def test_knn_and_mir_voronoi_linear_tie_tolerance_100km() -> None:
         mir_tie_tolerance_m=1.0,
         fill_unassigned_nearest=False,
     )
-    np.testing.assert_allclose(out_vor_lim[:2], [42.0, 42.0], rtol=1.0e-11, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_vor_lim[:2], [42.0, 42.0], rtol=1.0e-11, atol=1.0e-12
+    )
     assert np.isnan(out_vor_lim[2])
 
     out_vor_notie = voronoi_interpolate(
@@ -360,15 +392,21 @@ def test_knn_and_mir_voronoi_linear_tie_tolerance_100km() -> None:
 
 @pytest.mark.parametrize("order", ["ring", "nested"])
 @pytest.mark.parametrize("method", ["nearest", "bilinear"])
-def test_healpix_offdisk_space_view_and_nan_targets_emit_nan(order: str, method: str) -> None:
+def test_healpix_offdisk_space_view_and_nan_targets_emit_nan(
+    order: str, method: str
+) -> None:
     src = HealpixGrid(nside=8, order=order)
-    tgt = space_view_grid(nx=35, ny=35, dx=0.0095, sat_lon=0.0, sat_lat=0.0, sweep_axis="y")
+    tgt = space_view_grid(
+        nx=35, ny=35, dx=0.0095, sat_lon=0.0, sat_lat=0.0, sweep_axis="y"
+    )
     disk = tgt.earth_disk_mask()
     assert not bool(disk.all())
 
     vals = np.arange(src.npoints, dtype=np.float64) + 1.0
     out_hp = healpix_interpolate(vals, source_grid=src, target_grid=tgt, method=method)
-    out_horiz = horizontal_interpolate(vals, source_grid=src, target_grid=tgt, method=method)
+    out_horiz = horizontal_interpolate(
+        vals, source_grid=src, target_grid=tgt, method=method
+    )
     rg = Regridder(src, tgt, method=method)
     out_rg = rg.regrid_values(vals)
     csr = rg.to_scipy_csr()
@@ -377,13 +415,23 @@ def test_healpix_offdisk_space_view_and_nan_targets_emit_nan(order: str, method:
 
     assert np.all(np.isnan(out_hp[~disk]))
     assert np.all(np.isfinite(out_hp[disk]))
-    np.testing.assert_allclose(out_hp, out_horiz, rtol=1.0e-11, atol=1.0e-12, equal_nan=True)
-    np.testing.assert_allclose(out_hp, out_rg, rtol=1.0e-11, atol=1.0e-12, equal_nan=True)
-    np.testing.assert_allclose(out_hp, out_csr, rtol=1.0e-11, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_hp, out_horiz, rtol=1.0e-11, atol=1.0e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_hp, out_rg, rtol=1.0e-11, atol=1.0e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_hp, out_csr, rtol=1.0e-11, atol=1.0e-12, equal_nan=True
+    )
 
     # Batched float32 parity
-    vals32 = np.stack([vals.astype(np.float32), (2.0 * vals).astype(np.float32)], axis=0)
-    out32 = fp.healpix_interpolate(vals32, source_grid=src, target_grid=tgt, method=method)
+    vals32 = np.stack(
+        [vals.astype(np.float32), (2.0 * vals).astype(np.float32)], axis=0
+    )
+    out32 = fp.healpix_interpolate(
+        vals32, source_grid=src, target_grid=tgt, method=method
+    )
     assert out32.dtype == np.float32
     assert np.all(np.isnan(out32[:, ~disk]))
     assert np.all(np.isfinite(out32[:, disk]))

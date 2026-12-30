@@ -55,7 +55,9 @@ def test_pep562_lazy_imports_and_exports() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -85,34 +87,68 @@ def test_validation_errors() -> None:
     arr = np.ones((4, 8), dtype=np.float64)
     with pytest.raises(ValueError, match="property_preservation"):
         conservative_interpolate(
-            arr, source_grid="LL45.0", target_grid="LL90.0", order=2, property_preservation="bad"
+            arr,
+            source_grid="LL45.0",
+            target_grid="LL90.0",
+            order=2,
+            property_preservation="bad",
         )
     with pytest.raises(ValueError, match="bounds"):
         conservative_interpolate(
-            arr, source_grid="LL45.0", target_grid="LL90.0", order=2, property_preservation="caas", bounds="bad"
+            arr,
+            source_grid="LL45.0",
+            target_grid="LL90.0",
+            order=2,
+            property_preservation="caas",
+            bounds="bad",
         )
     with pytest.raises(ValueError, match="min_val"):
         conservative_interpolate(
-            arr, source_grid="LL45.0", target_grid="LL90.0", order=2, property_preservation="fct", min_val=2.0, max_val=1.0
+            arr,
+            source_grid="LL45.0",
+            target_grid="LL90.0",
+            order=2,
+            property_preservation="fct",
+            min_val=2.0,
+            max_val=1.0,
         )
     with pytest.raises(ValueError, match="min_val must be finite"):
         conservative_interpolate(
-            arr, source_grid="LL45.0", target_grid="LL90.0", order=2, property_preservation="caas", min_val=np.nan
+            arr,
+            source_grid="LL45.0",
+            target_grid="LL90.0",
+            order=2,
+            property_preservation="caas",
+            min_val=np.nan,
         )
     with pytest.raises(ValueError, match="stat/quantile"):
         conservative_interpolate(
-            arr, source_grid="LL45.0", target_grid="LL90.0", order=1, stat="max", property_preservation="caas"
+            arr,
+            source_grid="LL45.0",
+            target_grid="LL90.0",
+            order=1,
+            stat="max",
+            property_preservation="caas",
         )
     with pytest.raises(ValueError, match="conservative methods"):
         healpix_interpolate(
-            np.ones(12 * 16), source_grid="H4", target_grid="LL45.0", method="bilinear", property_preservation="caas"
+            np.ones(12 * 16),
+            source_grid="H4",
+            target_grid="LL45.0",
+            method="bilinear",
+            property_preservation="caas",
         )
-    rg = Regridder("LL45.0", "LL90.0", method="conservative", property_preservation="caas")
+    rg = Regridder(
+        "LL45.0", "LL90.0", method="conservative", property_preservation="caas"
+    )
     with pytest.raises(ValueError, match="non-linear data-dependent"):
         rg.to_csr_buffers()
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize(
     "src_name,tgt_name",
@@ -125,7 +161,9 @@ def test_validation_errors() -> None:
         ("H8", "H6"),
     ],
 )
-def test_strict_positivity_and_conservation_on_step_and_spike(src_name, tgt_name, dtype) -> None:
+def test_strict_positivity_and_conservation_on_step_and_spike(
+    src_name, tgt_name, dtype
+) -> None:
     src_areas = grid_cell_areas(src_name)
     tgt_areas = grid_cell_areas(tgt_name)
     la_deg, lo_deg, src_shape = _grid_latlon_deg(src_name)
@@ -133,7 +171,9 @@ def test_strict_positivity_and_conservation_on_step_and_spike(src_name, tgt_name
     lo = np.deg2rad(lo_deg)
 
     # Sharp step box [0, 1] and narrow Gaussian spike on 0 background.
-    step = np.where((np.abs(la) < 0.45) & (lo > 1.0) & (lo < 2.2), 1.0, 0.0).astype(dtype)
+    step = np.where((np.abs(la) < 0.45) & (lo > 1.0) & (lo < 2.2), 1.0, 0.0).astype(
+        dtype
+    )
     d2 = (la - 0.25) ** 2 + (lo - 3.5) ** 2
     spike = np.where(d2 < 0.20, 5.0 * np.exp(-d2 / 0.025), 0.0).astype(dtype)
     batch = np.stack([step, spike], axis=0)
@@ -148,7 +188,9 @@ def test_strict_positivity_and_conservation_on_step_and_spike(src_name, tgt_name
     )
     assert float(np.min(raw_unlimited)) < -1.0e-5
 
-    src_mass = np.sum(batch.reshape(2, -1).astype(np.float64) * src_areas[None, :], axis=1)
+    src_mass = np.sum(
+        batch.reshape(2, -1).astype(np.float64) * src_areas[None, :], axis=1
+    )
     tol = 1.0e-13 if dtype == np.float64 else 1.0e-6
 
     for prop in ("caas", "fct"):
@@ -165,15 +207,26 @@ def test_strict_positivity_and_conservation_on_step_and_spike(src_name, tgt_name
             )
             assert out.dtype == dtype
             # 100% elimination of negative undershoots & global overshoot!
-            assert float(np.min(out)) >= 0.0, f"{prop}/{bounds} {src_name}->{tgt_name}: min={np.min(out)}"
+            assert float(np.min(out)) >= 0.0, (
+                f"{prop}/{bounds} {src_name}->{tgt_name}: min={np.min(out)}"
+            )
             for idx in range(2):
-                assert float(np.max(out[idx])) <= float(np.max(batch[idx])) + (0.0 if dtype == np.float64 else 1e-6)
-                tgt_m = float(np.sum(out[idx].reshape(-1).astype(np.float64) * tgt_areas))
+                assert float(np.max(out[idx])) <= float(np.max(batch[idx])) + (
+                    0.0 if dtype == np.float64 else 1e-6
+                )
+                tgt_m = float(
+                    np.sum(out[idx].reshape(-1).astype(np.float64) * tgt_areas)
+                )
                 rel_err = abs(tgt_m - float(src_mass[idx])) / float(src_mass[idx])
-                assert rel_err < tol, f"{prop}/{bounds} {src_name}->{tgt_name} idx={idx}: rel_err={rel_err}"
+                assert rel_err < tol, (
+                    f"{prop}/{bounds} {src_name}->{tgt_name} idx={idx}: rel_err={rel_err}"
+                )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize(
     "src_name,tgt_name",
     [
@@ -185,7 +238,9 @@ def test_strict_positivity_and_conservation_on_step_and_spike(src_name, tgt_name
     ],
 )
 @pytest.mark.parametrize("prop", ["caas", "fct"])
-def test_zero_new_local_extrema_matches_gridbox_stats_stencil(src_name, tgt_name, prop) -> None:
+def test_zero_new_local_extrema_matches_gridbox_stats_stencil(
+    src_name, tgt_name, prop
+) -> None:
     la_deg, lo_deg, src_shape = _grid_latlon_deg(src_name)
     la = np.deg2rad(la_deg)
     lo = np.deg2rad(lo_deg)
@@ -195,8 +250,12 @@ def test_zero_new_local_extrema_matches_gridbox_stats_stencil(src_name, tgt_name
         + np.where((la > -0.3) & (la < 0.3) & (lo > 1.5) & (lo < 2.8), 3.0, 0.0)
     )
 
-    lo_oracle = gridbox_statistics(field, source_grid=src_name, target_grid=tgt_name, stat="min")
-    hi_oracle = gridbox_statistics(field, source_grid=src_name, target_grid=tgt_name, stat="max")
+    lo_oracle = gridbox_statistics(
+        field, source_grid=src_name, target_grid=tgt_name, stat="min"
+    )
+    hi_oracle = gridbox_statistics(
+        field, source_grid=src_name, target_grid=tgt_name, stat="max"
+    )
 
     out = conservative_interpolate(
         field,
@@ -215,10 +274,15 @@ def test_zero_new_local_extrema_matches_gridbox_stats_stencil(src_name, tgt_name
     assert abs(tgt_m - src_m) / abs(src_m) < 1.0e-13
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("src_name,tgt_name", [("O16", "LL10.0"), ("F16", "H8")])
-def test_mass_weighted_conservative_fct_caas_explicit_and_hybrid(src_name, tgt_name, dtype) -> None:
+def test_mass_weighted_conservative_fct_caas_explicit_and_hybrid(
+    src_name, tgt_name, dtype
+) -> None:
     la_deg, lo_deg, _ = _grid_latlon_deg(src_name)
     la = np.deg2rad(la_deg)
     lo = np.deg2rad(lo_deg)
@@ -229,14 +293,21 @@ def test_mass_weighted_conservative_fct_caas_explicit_and_hybrid(src_name, tgt_n
     ak = np.array([0.0, 10000.0, 20000.0, 10000.0, 0.0], dtype=np.float64)
     bk = np.array([0.0, 0.05, 0.25, 0.65, 1.0], dtype=np.float64)
     dp_src = np.stack(
-        [np.abs((ak[k + 1] - ak[k]) + (bk[k + 1] - bk[k]) * sp.astype(np.float64)) for k in range(4)],
+        [
+            np.abs((ak[k + 1] - ak[k]) + (bk[k + 1] - bk[k]) * sp.astype(np.float64))
+            for k in range(4)
+        ],
         axis=0,
     ).astype(dtype)
 
     # Sharp non-negative tracer across 4 vertical levels.
     q_src = np.stack(
         [
-            np.where((np.abs(la - 0.1 * k) < 0.4) & (lo > 1.0) & (lo < 2.2), 0.01 * (k + 1), 0.0)
+            np.where(
+                (np.abs(la - 0.1 * k) < 0.4) & (lo > 1.0) & (lo < 2.2),
+                0.01 * (k + 1),
+                0.0,
+            )
             for k in range(4)
         ],
         axis=0,
@@ -244,11 +315,20 @@ def test_mass_weighted_conservative_fct_caas_explicit_and_hybrid(src_name, tgt_n
 
     # Unlimited 2nd-order mass-weighted remapping undershoots < 0.
     q_raw = mass_weighted_conservative_interpolate(
-        q_src, source_grid=src_name, target_grid=tgt_name, dp=dp_src, order=2, limiter="none"
+        q_src,
+        source_grid=src_name,
+        target_grid=tgt_name,
+        dp=dp_src,
+        order=2,
+        limiter="none",
     )
     assert float(np.min(q_raw)) < -1.0e-6
 
-    src_col_mass = np.sum((q_src.astype(np.float64) * dp_src.astype(np.float64)).reshape(4, -1) * src_areas[None, :], axis=1)
+    src_col_mass = np.sum(
+        (q_src.astype(np.float64) * dp_src.astype(np.float64)).reshape(4, -1)
+        * src_areas[None, :],
+        axis=1,
+    )
     tol = 1.0e-13 if dtype == np.float64 else 1.0e-6
 
     for prop in ("caas", "fct"):
@@ -282,24 +362,40 @@ def test_mass_weighted_conservative_fct_caas_explicit_and_hybrid(src_name, tgt_n
             assert dp_out.dtype == dtype
             np.testing.assert_allclose(q_dp, q_hyb, rtol=tol, atol=tol)
             assert float(np.min(q_dp)) >= 0.0
-            assert float(np.max(q_dp)) <= float(np.max(q_src)) + (0.0 if dtype == np.float64 else 1e-6)
+            assert float(np.max(q_dp)) <= float(np.max(q_src)) + (
+                0.0 if dtype == np.float64 else 1e-6
+            )
 
             tgt_col_mass = np.sum(
-                (q_dp.astype(np.float64) * dp_out.astype(np.float64)).reshape(4, -1) * tgt_areas[None, :],
+                (q_dp.astype(np.float64) * dp_out.astype(np.float64)).reshape(4, -1)
+                * tgt_areas[None, :],
                 axis=1,
             )
-            rel_level = np.max(np.abs(tgt_col_mass - src_col_mass) / np.abs(src_col_mass))
-            assert rel_level < tol, f"{prop}/{bounds} {src_name}->{tgt_name}: rel={rel_level}"
-            rel_3d = abs(float(np.sum(tgt_col_mass) - np.sum(src_col_mass))) / float(np.sum(src_col_mass))
+            rel_level = np.max(
+                np.abs(tgt_col_mass - src_col_mass) / np.abs(src_col_mass)
+            )
+            assert rel_level < tol, (
+                f"{prop}/{bounds} {src_name}->{tgt_name}: rel={rel_level}"
+            )
+            rel_3d = abs(float(np.sum(tgt_col_mass) - np.sum(src_col_mass))) / float(
+                np.sum(src_col_mass)
+            )
             assert rel_3d < tol
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_o_h2_convergence_on_smooth_spherical_field() -> None:
     def field_fn(lat_deg, lon_deg):
         la = np.deg2rad(lat_deg)
         lo = np.deg2rad(lon_deg)
-        return 2.0 + (np.cos(la) ** 2) * np.cos(2.0 * lo) + 0.8 * np.sin(la) * np.cos(la) * np.sin(lo)
+        return (
+            2.0
+            + (np.cos(la) ** 2) * np.cos(2.0 * lo)
+            + 0.8 * np.sin(la) * np.cos(la) * np.sin(lo)
+        )
 
     tgt_name = "LL1.0"
     t_la, t_lo, _ = _grid_latlon_deg(tgt_name)
@@ -315,7 +411,9 @@ def test_o_h2_convergence_on_smooth_spherical_field() -> None:
     for src_name in ("LL10.0", "LL5.0"):
         s_la, s_lo, _ = _grid_latlon_deg(src_name)
         src_vals = field_fn(s_la, s_lo)
-        o1 = conservative_interpolate(src_vals, source_grid=src_name, target_grid=tgt_name, order=1)
+        o1 = conservative_interpolate(
+            src_vals, source_grid=src_name, target_grid=tgt_name, order=1
+        )
         o_caas = conservative_interpolate(
             src_vals,
             source_grid=src_name,
@@ -348,7 +446,10 @@ def test_o_h2_convergence_on_smooth_spherical_field() -> None:
     assert order_fct >= 1.85, f"FCT order={order_fct}"
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_masked_nan_untouched_empty_batch_and_axes(dtype) -> None:
     la_deg, lo_deg, src_shape = _grid_latlon_deg("LL15.0")
@@ -417,7 +518,10 @@ def test_masked_nan_untouched_empty_batch_and_axes(dtype) -> None:
     assert float(np.min(out_moved)) >= 0.0
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_xarray_dataarray_dataset_regrid_and_caas_filter() -> None:
     lats = grid_latitudes("F8")
     lons = grid_longitudes("F8")
@@ -434,9 +538,19 @@ def test_xarray_dataarray_dataset_regrid_and_caas_filter() -> None:
     da_q = xr.DataArray(
         q_vals,
         dims=("hybrid", "latitude", "longitude"),
-        coords={"hybrid": [1, 2], "latitude": lats, "longitude": lons, "step": 6, "crs": crs},
+        coords={
+            "hybrid": [1, 2],
+            "latitude": lats,
+            "longitude": lons,
+            "step": 6,
+            "crs": crs,
+        },
         name="q",
-        attrs={"units": "kg kg-1", "standard_name": "specific_humidity", "grid_mapping": "crs"},
+        attrs={
+            "units": "kg kg-1",
+            "standard_name": "specific_humidity",
+            "grid_mapping": "crs",
+        },
     )
     da_t = xr.DataArray(
         t_vals,
@@ -446,7 +560,11 @@ def test_xarray_dataarray_dataset_regrid_and_caas_filter() -> None:
         attrs={"units": "K", "standard_name": "air_temperature", "grid_mapping": "crs"},
     )
     ds = xr.Dataset(
-        {"q": da_q, "t2m": da_t, "ak": xr.DataArray([0.0, 10000.0, 0.0], dims=("coeff",))},
+        {
+            "q": da_q,
+            "t2m": da_t,
+            "ak": xr.DataArray([0.0, 10000.0, 0.0], dims=("coeff",)),
+        },
         attrs={"Conventions": "CF-1.8", "grid_mapping": "crs", "history": "raw"},
     )
 
@@ -541,10 +659,16 @@ def test_xarray_dataarray_dataset_regrid_and_caas_filter() -> None:
     np.testing.assert_allclose(m_after, m_before, rtol=1.0e-14, atol=1.0e-15)
 
     # Empty caas_filter
-    assert caas_filter(np.empty((0, 10), dtype=np.float32), min_val=0.0).shape == (0, 10)
+    assert caas_filter(np.empty((0, 10), dtype=np.float32), min_val=0.0).shape == (
+        0,
+        10,
+    )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_caas_filter_tuple_axis_and_grib_metadata_preservation() -> None:
     # 1. Tuple axis with weights=None and grid=None (full 2D slice conservation)
     arr3d = np.full((3, 8, 12), 1.0, dtype=np.float64)
@@ -553,17 +677,23 @@ def test_caas_filter_tuple_axis_and_grib_metadata_preservation() -> None:
     out_2d = caas_filter(arr3d, axis=(-2, -1), bounds="none", min_val=0.0)
     assert out_2d.shape == arr3d.shape
     assert float(np.min(out_2d)) >= 0.0
-    np.testing.assert_allclose(np.sum(out_2d, axis=(-2, -1)), np.sum(arr3d, axis=(-2, -1)), rtol=1.0e-14)
+    np.testing.assert_allclose(
+        np.sum(out_2d, axis=(-2, -1)), np.sum(arr3d, axis=(-2, -1)), rtol=1.0e-14
+    )
     # Verify redistribution spans the entire 2D slice (not just the last axis)
     assert not np.allclose(out_2d[0, 1, :], arr3d[0, 1, :])
 
     # Permuted non-trailing tuple axis & single-element tuple axis
     out_perm = caas_filter(arr3d, axis=(0, 2), bounds="none", min_val=0.0)
     assert float(np.min(out_perm)) >= 0.0
-    np.testing.assert_allclose(np.sum(out_perm, axis=(0, 2)), np.sum(arr3d, axis=(0, 2)), rtol=1.0e-14)
+    np.testing.assert_allclose(
+        np.sum(out_perm, axis=(0, 2)), np.sum(arr3d, axis=(0, 2)), rtol=1.0e-14
+    )
     out_1t = caas_filter(arr3d, axis=(-1,), bounds="none", min_val=0.0)
     assert float(np.min(out_1t)) >= 0.0
-    np.testing.assert_allclose(np.sum(out_1t, axis=-1), np.sum(arr3d, axis=-1), rtol=1.0e-14)
+    np.testing.assert_allclose(
+        np.sum(out_1t, axis=-1), np.sum(arr3d, axis=-1), rtol=1.0e-14
+    )
 
     # 2. Same-grid GRIB_* & grid_mapping/crs metadata preserved on DataArray and Dataset
     from fullpos.grids import parse_grid
@@ -582,7 +712,9 @@ def test_caas_filter_tuple_axis_and_grib_metadata_preservation() -> None:
         name="q",
         attrs=grib_attrs,
     )
-    da_filt = caas_filter(da_grib, grid="F8", bounds="none", min_val=0.0, keep_attrs=True)
+    da_filt = caas_filter(
+        da_grib, grid="F8", bounds="none", min_val=0.0, keep_attrs=True
+    )
     assert float(np.min(da_filt.values)) >= 0.0
     assert da_filt.attrs["GRIB_gridType"] == "regular_gg"
     assert da_filt.attrs["GRIB_N"] == 8
@@ -609,7 +741,9 @@ def test_caas_filter_tuple_axis_and_grib_metadata_preservation() -> None:
     assert float(np.min(ds_filt["q"].values)) >= 0.0
     assert ds_filt["q"].attrs["GRIB_gridType"] == "reduced_gg"
     assert ds_filt["q"].attrs["GRIB_N"] == 8
-    np.testing.assert_array_equal(ds_filt["q"].attrs["GRIB_pl"], np.asarray(g_o8.pl, dtype=np.int64))
+    np.testing.assert_array_equal(
+        ds_filt["q"].attrs["GRIB_pl"], np.asarray(g_o8.pl, dtype=np.int64)
+    )
     assert "crs" in ds_filt.coords
     assert "ak" in ds_filt.data_vars
     assert ds_filt.attrs["GRIB_edition"] == 2
@@ -634,5 +768,7 @@ def test_caas_filter_tuple_axis_and_grib_metadata_preservation() -> None:
         )
         assert float(np.min(out_hp)) >= 0.0
         assert float(np.max(out_hp)) <= 1.0 + 1e-12
-        rel = abs(float(np.mean(out_hp)) - float(np.mean(vals_hp))) / float(np.mean(vals_hp))
+        rel = abs(float(np.mean(out_hp)) - float(np.mean(vals_hp))) / float(
+            np.mean(vals_hp)
+        )
         assert rel < 1.0e-13

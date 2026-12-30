@@ -218,7 +218,15 @@ def _compile_cy49r1_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy49r1_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -236,31 +244,176 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
 
     lib.cy49r1_init_constants_c.argtypes = []
     lib.cy49r1_pp_pressure_chain_c.argtypes = [
-        c_i, c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_troplev_c.argtypes = [c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_ip, c_ip]
     lib.cy49r1_fpcincape_c.argtypes = [
-        c_i, c_i, c_i, c_d, c_d, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_ip, c_ip, c_ip,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
     ]
-    lib.cy49r1_ppthpw_c.argtypes = [c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp]
-    lib.cy49r1_ppltw_c.argtypes = [c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_d, c_dp]
-    lib.cy49r1_ppleta_c.argtypes = [c_i, c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp]
-    lib.cy49r1_pplteta_c.argtypes = [c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_d, c_dp, c_dp]
-    lib.cy49r1_ppltp_c.argtypes = [c_i, c_i, c_d, c_i, c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_d, c_dp, c_dp, c_dp, c_dp]
-    lib.cy49r1_fpps_c.argtypes = [c_i, c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp]
+    lib.cy49r1_ppthpw_c.argtypes = [
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.cy49r1_ppltw_c.argtypes = [
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_d,
+        c_dp,
+    ]
+    lib.cy49r1_ppleta_c.argtypes = [
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.cy49r1_pplteta_c.argtypes = [
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_d,
+        c_dp,
+        c_dp,
+    ]
+    lib.cy49r1_ppltp_c.argtypes = [
+        c_i,
+        c_i,
+        c_d,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
+    lib.cy49r1_fpps_c.argtypes = [
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+    ]
     lib.cy49r1_apache_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_d, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_gppvo_c.argtypes = [
-        c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_sppgust_c.argtypes = [c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_d, c_d, c_dp]
     lib.cy49r1_horiz_regular_c.argtypes = [
-        c_i, c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_init_constants_c()
     return lib
@@ -288,7 +441,9 @@ def _hybrid_l31() -> tuple[np.ndarray, np.ndarray]:
     bk[0] = 0.0
     ak[-1] = 0.0
     bk[-1] = 1.0
-    return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(bk, dtype=np.float64)
+    return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(
+        bk, dtype=np.float64
+    )
 
 
 def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
@@ -296,7 +451,10 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     ak, bk = _hybrid_l31()
     g0 = 9.80665
 
-    ps = np.array([101_325.0, 82_500.0, 104_500.0, 99_800.0, 100_800.0, 96_000.0], dtype=np.float64)
+    ps = np.array(
+        [101_325.0, 82_500.0, 104_500.0, 99_800.0, 100_800.0, 96_000.0],
+        dtype=np.float64,
+    )
     orog = np.array([20.0, 1_800.0, 0.0, 150.0, 80.0, 420.0], dtype=np.float64) * g0
 
     p_half = ak[None, :] + bk[None, :] * ps[:, None]
@@ -306,13 +464,17 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     # Base troposphere + stratosphere temperature profile [ncol, nlev] (top=0 .. surface=nlev-1)
     t = np.where(sig > 0.22, 212.0 + 82.0 * (sig - 0.22), 212.0 + 18.0 * (0.22 - sig))
     # Col 0: warm/moist convective profile (active CAPE & freezing level)
-    t[0] = np.where(sig[0] > 0.20, 214.0 + 92.0 * (sig[0] - 0.20), 214.0 + 15.0 * (0.20 - sig[0]))
+    t[0] = np.where(
+        sig[0] > 0.20, 214.0 + 92.0 * (sig[0] - 0.20), 214.0 + 15.0 * (0.20 - sig[0])
+    )
     # Col 1: cold polar subfreezing column
-    t[1] = np.where(sig[1] > 0.28, 206.0 + 46.0 * (sig[1] - 0.28), 206.0 + 12.0 * (0.28 - sig[1]))
+    t[1] = np.where(
+        sig[1] > 0.28, 206.0 + 46.0 * (sig[1] - 0.28), 206.0 + 12.0 * (0.28 - sig[1])
+    )
     # Col 3: stratospheric inversion blip for TROPLEV safeguard check
     t[3, 18] -= 5.5
 
-    q = 0.016 * (sig ** 2.6)
+    q = 0.016 * (sig**2.6)
     q[0] = 0.020 * (sig[0] ** 2.2)  # moist boundary layer -> positive CAPE
     q[1] = 0.0  # completely dry column
     q[2] = 0.011 * (sig[2] ** 3.0)
@@ -322,19 +484,31 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     ql[0, 20:26] = 2.0e-4
     qi[0, 10:18] = 1.0e-4
 
-    u = 6.0 + 26.0 * np.exp(-((sig - 0.24) / 0.14) ** 2) + 0.8 * np.arange(ncol)[:, None]
+    u = (
+        6.0
+        + 26.0 * np.exp(-(((sig - 0.24) / 0.14) ** 2))
+        + 0.8 * np.arange(ncol)[:, None]
+    )
     v = -4.0 + 11.0 * np.sin(np.pi * sig) + 0.5 * np.arange(ncol)[:, None]
 
     # Monotone PV and theta reference inputs for PPLTP / PPLTETA / GPPVO
-    coriolis = np.array([1.0e-4, 1.2e-4, 0.9e-4, 1.1e-4, 0.8e-4, -1.0e-4], dtype=np.float64)
+    coriolis = np.array(
+        [1.0e-4, 1.2e-4, 0.9e-4, 1.1e-4, 0.8e-4, -1.0e-4], dtype=np.float64
+    )
     vor = 1.5e-5 * (sig - 0.35)
     ptm = 2.0e-6 * np.ones_like(t)
     ptl = -1.5e-6 * np.ones_like(t)
-    pspm = np.array([8.0e-3, -6.0e-3, 5.0e-3, 4.0e-3, -7.0e-3, 3.0e-3], dtype=np.float64)
-    pspl = np.array([-4.0e-3, 5.0e-3, -3.0e-3, 6.0e-3, 2.0e-3, -5.0e-3], dtype=np.float64)
+    pspm = np.array(
+        [8.0e-3, -6.0e-3, 5.0e-3, 4.0e-3, -7.0e-3, 3.0e-3], dtype=np.float64
+    )
+    pspl = np.array(
+        [-4.0e-3, 5.0e-3, -3.0e-3, 6.0e-3, 2.0e-3, -5.0e-3], dtype=np.float64
+    )
 
     # Monotone potential vorticity (in PVU*1e-6, strictly decreasing from TOA to surface)
-    pv_mono = np.broadcast_to(np.linspace(12.0e-6, 0.1e-6, nlev)[None, :], (ncol, nlev)).copy()
+    pv_mono = np.broadcast_to(
+        np.linspace(12.0e-6, 0.1e-6, nlev)[None, :], (ncol, nlev)
+    ).copy()
     pv_mono[5] = -pv_mono[5]  # negative hemisphere test for sign(coriolis) handling
 
     # Prepare Fortran-ordered mirrors (shape (ncol, nlev) in F-order = (kproma, klev))
@@ -349,7 +523,9 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     u_f = _f64(u)
     v_f = _f64(v)
 
-    plev = np.array([100_000.0, 85_000.0, 50_000.0, 25_000.0, 10_000.0], dtype=np.float64)
+    plev = np.array(
+        [100_000.0, 85_000.0, 50_000.0, 25_000.0, 10_000.0], dtype=np.float64
+    )
     nplev = plev.size
     plev_f = _f64(plev)
     pqpp = _f64(np.zeros((ncol, nplev)))
@@ -362,19 +538,40 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     pqnh = _f64(np.zeros(ncol))
 
     lib.cy49r1_pp_pressure_chain_c(
-        ncol, nlev, nplev,
-        _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f), _ptr_f64(orog_f),
-        _ptr_f64(t_f), _ptr_f64(q_f), _ptr_f64(u_f), _ptr_f64(v_f), _ptr_f64(plev_f),
-        _ptr_f64(pqpp), _ptr_f64(ptpp), _ptr_f64(ptpp_dry),
-        _ptr_f64(pupp), _ptr_f64(pvpp), _ptr_f64(pzpp),
-        _ptr_f64(pmsl), _ptr_f64(pqnh),
+        ncol,
+        nlev,
+        nplev,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(orog_f),
+        _ptr_f64(t_f),
+        _ptr_f64(q_f),
+        _ptr_f64(u_f),
+        _ptr_f64(v_f),
+        _ptr_f64(plev_f),
+        _ptr_f64(pqpp),
+        _ptr_f64(ptpp),
+        _ptr_f64(ptpp_dry),
+        _ptr_f64(pupp),
+        _ptr_f64(pvpp),
+        _ptr_f64(pzpp),
+        _ptr_f64(pmsl),
+        _ptr_f64(pqnh),
     )
 
     kltrop_th = np.zeros(ncol, dtype=np.int32)
     kltrop_hu = np.zeros(ncol, dtype=np.int32)
     lib.cy49r1_troplev_c(
-        ncol, nlev, _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f),
-        _ptr_f64(t_f), _ptr_f64(q_f), _ptr_i32(kltrop_th), _ptr_i32(kltrop_hu),
+        ncol,
+        nlev,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(t_f),
+        _ptr_f64(q_f),
+        _ptr_i32(kltrop_th),
+        _ptr_i32(kltrop_hu),
     )
 
     cape = _f64(np.zeros(ncol))
@@ -383,15 +580,35 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     kfcl = np.zeros(ncol, dtype=np.int32)
     klnb = np.zeros(ncol, dtype=np.int32)
     lib.cy49r1_fpcincape_c(
-        ncol, nlev, nlev, 0.0, 5000.0,
-        _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f), _ptr_f64(t_f), _ptr_f64(q_f),
-        _ptr_f64(cape), _ptr_f64(cin), _ptr_i32(klcl), _ptr_i32(kfcl), _ptr_i32(klnb),
+        ncol,
+        nlev,
+        nlev,
+        0.0,
+        5000.0,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(t_f),
+        _ptr_f64(q_f),
+        _ptr_f64(cape),
+        _ptr_f64(cin),
+        _ptr_i32(klcl),
+        _ptr_i32(kfcl),
+        _ptr_i32(klnb),
     )
 
     thpw = _f64(np.zeros((ncol, nlev)))
     lib.cy49r1_ppthpw_c(
-        ncol, nlev, _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f),
-        _ptr_f64(t_f), _ptr_f64(q_f), _ptr_f64(ql_f), _ptr_f64(qi_f), _ptr_f64(thpw),
+        ncol,
+        nlev,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(t_f),
+        _ptr_f64(q_f),
+        _ptr_f64(ql_f),
+        _ptr_f64(qi_f),
+        _ptr_f64(thpw),
     )
 
     # PPLTW (dry, PORO=0) + FPPS -> temperature_pressures at 273.15 K
@@ -400,14 +617,30 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     pxtemp = 273.15
     ppltw_geo = _f64(np.zeros(ncol))
     lib.cy49r1_ppltw_c(
-        ncol, nlev, _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f),
-        _ptr_f64(zero_vec), _ptr_f64(t_f), _ptr_f64(zero_3d), pxtemp, _ptr_f64(ppltw_geo),
+        ncol,
+        nlev,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(zero_vec),
+        _ptr_f64(t_f),
+        _ptr_f64(zero_3d),
+        pxtemp,
+        _ptr_f64(ppltw_geo),
     )
     ppltw_pres = _f64(np.zeros((ncol, 1)))
     ppltw_geo_2d = _f64(ppltw_geo[:, None])
     lib.cy49r1_fpps_c(
-        ncol, nlev, 1, _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f),
-        _ptr_f64(zero_vec), _ptr_f64(ppltw_geo_2d), _ptr_f64(t_f), _ptr_f64(zero_3d),
+        ncol,
+        nlev,
+        1,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(zero_vec),
+        _ptr_f64(ppltw_geo_2d),
+        _ptr_f64(t_f),
+        _ptr_f64(zero_3d),
         _ptr_f64(ppltw_pres),
     )
 
@@ -418,9 +651,16 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     eta_preshb = _f64(np.zeros((ncol, eta_levels.size)))
     eta_presht = _f64(np.zeros((ncol, eta_levels.size)))
     lib.cy49r1_ppleta_c(
-        ncol, nlev, eta_levels.size, _ptr_f64(ak_f), _ptr_f64(bk_f),
-        _ptr_f64(eta_f), _ptr_f64(ps_f),
-        _ptr_f64(eta_presf), _ptr_f64(eta_preshb), _ptr_f64(eta_presht),
+        ncol,
+        nlev,
+        eta_levels.size,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(eta_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(eta_presf),
+        _ptr_f64(eta_preshb),
+        _ptr_f64(eta_presht),
     )
 
     # PPLTETA at theta = 320 K (moist q and dry q=0)
@@ -428,8 +668,16 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     theta_pres = _f64(np.zeros(ncol))
     theta_lnp = _f64(np.zeros(ncol))
     lib.cy49r1_pplteta_c(
-        ncol, nlev, _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f),
-        _ptr_f64(t_f), _ptr_f64(q_f), theta_target, _ptr_f64(theta_pres), _ptr_f64(theta_lnp),
+        ncol,
+        nlev,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(t_f),
+        _ptr_f64(q_f),
+        theta_target,
+        _ptr_f64(theta_pres),
+        _ptr_f64(theta_lnp),
     )
 
     # PPLTP at 2 PVU (pvcap=1e-10, kiterpv=1, ldisopv=False, ldcp=False)
@@ -440,9 +688,21 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     pv_lnp = _f64(np.zeros(ncol))
     pv_cp2d = _f64(np.zeros(ncol))
     lib.cy49r1_ppltp_c(
-        ncol, nlev, 1.0e-10, 1, 0, 0, _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f),
-        _ptr_f64(pv_f), pv_target, _ptr_f64(cori_f),
-        _ptr_f64(pv_pres), _ptr_f64(pv_lnp), _ptr_f64(pv_cp2d),
+        ncol,
+        nlev,
+        1.0e-10,
+        1,
+        0,
+        0,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(pv_f),
+        pv_target,
+        _ptr_f64(cori_f),
+        _ptr_f64(pv_pres),
+        _ptr_f64(pv_lnp),
+        _ptr_f64(pv_cp2d),
     )
 
     # FPPS terrain adjustment + APACHE (PORO1 != PORO2, LESCALE=False and LESCALE=True)
@@ -450,8 +710,16 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     orog2_f = _f64(orog2)
     ps_terrain = _f64(np.zeros((ncol, 1)))
     lib.cy49r1_fpps_c(
-        ncol, nlev, 1, _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f),
-        _ptr_f64(orog_f), _ptr_f64(orog2_f[:, None]), _ptr_f64(t_f), _ptr_f64(q_f),
+        ncol,
+        nlev,
+        1,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(orog_f),
+        _ptr_f64(orog2_f[:, None]),
+        _ptr_f64(t_f),
+        _ptr_f64(q_f),
         _ptr_f64(ps_terrain),
     )
     ps2_f = _f64(ps_terrain[:, 0])
@@ -462,10 +730,26 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
         pv2 = _f64(np.zeros((ncol, nplev)))
         pq2 = _f64(np.zeros((ncol, nplev)))
         lib.cy49r1_apache_c(
-            ncol, nlev, nplev, lescale_flag, 17500.0,
-            _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f), _ptr_f64(orog_f), _ptr_f64(orog2_f),
-            _ptr_f64(t_f), _ptr_f64(u_f), _ptr_f64(v_f), _ptr_f64(q_f),
-            _ptr_f64(ps2_f), _ptr_f64(plev_f), _ptr_f64(pt2), _ptr_f64(pu2), _ptr_f64(pv2), _ptr_f64(pq2),
+            ncol,
+            nlev,
+            nplev,
+            lescale_flag,
+            17500.0,
+            _ptr_f64(ak_f),
+            _ptr_f64(bk_f),
+            _ptr_f64(ps_f),
+            _ptr_f64(orog_f),
+            _ptr_f64(orog2_f),
+            _ptr_f64(t_f),
+            _ptr_f64(u_f),
+            _ptr_f64(v_f),
+            _ptr_f64(q_f),
+            _ptr_f64(ps2_f),
+            _ptr_f64(plev_f),
+            _ptr_f64(pt2),
+            _ptr_f64(pu2),
+            _ptr_f64(pv2),
+            _ptr_f64(pq2),
         )
         apache_out[label] = {
             "t": np.ascontiguousarray(pt2).tolist(),
@@ -483,10 +767,23 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     gppvo_pvo = _f64(np.zeros((ncol, nlev)))
     gppvo_teta = _f64(np.zeros((ncol, nlev)))
     lib.cy49r1_gppvo_c(
-        ncol, nlev, _ptr_f64(ak_f), _ptr_f64(bk_f), _ptr_f64(ps_f), _ptr_f64(cori_f),
-        _ptr_f64(vor_f), _ptr_f64(u_f), _ptr_f64(v_f), _ptr_f64(t_f), _ptr_f64(q_f),
-        _ptr_f64(ptm_f), _ptr_f64(ptl_f), _ptr_f64(pspm_f), _ptr_f64(pspl_f),
-        _ptr_f64(gppvo_pvo), _ptr_f64(gppvo_teta),
+        ncol,
+        nlev,
+        _ptr_f64(ak_f),
+        _ptr_f64(bk_f),
+        _ptr_f64(ps_f),
+        _ptr_f64(cori_f),
+        _ptr_f64(vor_f),
+        _ptr_f64(u_f),
+        _ptr_f64(v_f),
+        _ptr_f64(t_f),
+        _ptr_f64(q_f),
+        _ptr_f64(ptm_f),
+        _ptr_f64(ptl_f),
+        _ptr_f64(pspm_f),
+        _ptr_f64(pspl_f),
+        _ptr_f64(gppvo_pvo),
+        _ptr_f64(gppvo_teta),
     )
 
     # SPPGUST (CY49R1 ZUGN=7.20, RKAP=0.4, RPARZI=1000.0)
@@ -496,13 +793,22 @@ def _build_vertical_case(lib: ctypes.CDLL) -> dict[str, Any]:
     u10 = np.array([8.0, 12.0, 5.0, 15.0, -7.0, 10.0, 0.0, 3.5], dtype=np.float64)
     v10 = np.array([6.0, -5.0, 0.0, 8.0, 4.0, -9.0, 0.0, -2.5], dtype=np.float64)
     ustar = np.array([0.45, 0.65, 0.30, 0.80, 0.40, 0.55, 0.15, 0.25], dtype=np.float64)
-    obukhov = np.array([-50.0, -20.0, -200.0, 1.0e12, 100.0, -10.0, -100.0, 40.0], dtype=np.float64)
-    pbuom = -(ustar ** 3) / (0.4 * obukhov)
+    obukhov = np.array(
+        [-50.0, -20.0, -200.0, 1.0e12, 100.0, -10.0, -100.0, 40.0], dtype=np.float64
+    )
+    pbuom = -(ustar**3) / (0.4 * obukhov)
     pbuom[3] = 0.0  # neutral
     pgust = _f64(np.zeros(n_gust))
     lib.cy49r1_sppgust_c(
-        n_gust, _ptr_f64(_f64(z0m)), _ptr_f64(_f64(pbuom)), _ptr_f64(_f64(ustar)),
-        _ptr_f64(_f64(u10)), _ptr_f64(_f64(v10)), 1000.0, 0.4, _ptr_f64(pgust),
+        n_gust,
+        _ptr_f64(_f64(z0m)),
+        _ptr_f64(_f64(pbuom)),
+        _ptr_f64(_f64(ustar)),
+        _ptr_f64(_f64(u10)),
+        _ptr_f64(_f64(v10)),
+        1000.0,
+        0.4,
+        _ptr_f64(pgust),
     )
 
     return {
@@ -600,7 +906,9 @@ def _build_horizontal_case(lib: ctypes.CDLL) -> dict[str, Any]:
     tgt_lats_deg = np.array([75.0, 45.0, 15.0, -15.0, -45.0, -75.0], dtype=np.float64)
     tgt_lons_deg = np.arange(0.0, 360.0, 30.0, dtype=np.float64)
     nlat_out, nlon_out = tgt_lats_deg.size, tgt_lons_deg.size
-    glat, glon = np.meshgrid(np.deg2rad(tgt_lats_deg), np.deg2rad(tgt_lons_deg), indexing="ij")
+    glat, glon = np.meshgrid(
+        np.deg2rad(tgt_lats_deg), np.deg2rad(tgt_lons_deg), indexing="ij"
+    )
     plat_flat = _f64(glat.ravel())
     plon_flat = _f64(glon.ravel())
     kend = int(plat_flat.size)
@@ -613,10 +921,16 @@ def _build_horizontal_case(lib: ctypes.CDLL) -> dict[str, Any]:
     pout_mono = _f64(np.zeros(kend))
 
     lib.cy49r1_horiz_regular_c(
-        ndglg, ndlon, kend,
-        _ptr_f64(platin_f), _ptr_f64(psrc_f),
-        _ptr_f64(plat_flat), _ptr_f64(plon_flat),
-        _ptr_f64(pout_bil), _ptr_f64(pout_q12), _ptr_f64(pout_mono),
+        ndglg,
+        ndlon,
+        kend,
+        _ptr_f64(platin_f),
+        _ptr_f64(psrc_f),
+        _ptr_f64(plat_flat),
+        _ptr_f64(plon_flat),
+        _ptr_f64(pout_bil),
+        _ptr_f64(pout_q12),
+        _ptr_f64(pout_mono),
     )
 
     return {
@@ -632,9 +946,15 @@ def _build_horizontal_case(lib: ctypes.CDLL) -> dict[str, Any]:
             "tgt_lats_deg": tgt_lats_deg.tolist(),
             "tgt_lons_deg": tgt_lons_deg.tolist(),
             "src_field": src_field.tolist(),
-            "golden_fpint4_bilinear": np.ascontiguousarray(pout_bil).reshape(nlat_out, nlon_out).tolist(),
-            "golden_fpint12_quadratic12": np.ascontiguousarray(pout_q12).reshape(nlat_out, nlon_out).tolist(),
-            "golden_fpint12_quasimonotone": np.ascontiguousarray(pout_mono).reshape(nlat_out, nlon_out).tolist(),
+            "golden_fpint4_bilinear": np.ascontiguousarray(pout_bil)
+            .reshape(nlat_out, nlon_out)
+            .tolist(),
+            "golden_fpint12_quadratic12": np.ascontiguousarray(pout_q12)
+            .reshape(nlat_out, nlon_out)
+            .tolist(),
+            "golden_fpint12_quasimonotone": np.ascontiguousarray(pout_mono)
+            .reshape(nlat_out, nlon_out)
+            .tolist(),
         }
     }
 
@@ -708,8 +1028,16 @@ def main() -> None:
             "cases": _build_horizontal_case(lib),
         }
 
-        write_golden_fixture(args.out_dir / "openifs_cy49r1_vertical_v1.json", vert_payload, repo_root=REPO_ROOT)
-        write_golden_fixture(args.out_dir / "openifs_cy49r1_horizontal_v1.json", horiz_payload, repo_root=REPO_ROOT)
+        write_golden_fixture(
+            args.out_dir / "openifs_cy49r1_vertical_v1.json",
+            vert_payload,
+            repo_root=REPO_ROOT,
+        )
+        write_golden_fixture(
+            args.out_dir / "openifs_cy49r1_horizontal_v1.json",
+            horiz_payload,
+            repo_root=REPO_ROOT,
+        )
     finally:
         # ctypes keeps the shared library mapped on NFS until exit; ignore busy .nfs* unlinks
         shutil.rmtree(tmp_path, ignore_errors=True)

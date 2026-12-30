@@ -41,15 +41,20 @@ def _make_hybrid_fixture(nlev: int = 5, ny: int = 3, nx: int = 4):
     ak = np.linspace(0.0, 20000.0, nlev + 1, dtype=np.float64)
     ak[-1] = 0.0
     bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
-    ps_np = np.full((ny, nx), 101325.0, dtype=np.float64) + np.arange(ny * nx).reshape(ny, nx) * 50.0
+    ps_np = (
+        np.full((ny, nx), 101325.0, dtype=np.float64)
+        + np.arange(ny * nx).reshape(ny, nx) * 50.0
+    )
     rng = np.random.default_rng(42)
-    t_np = np.linspace(220.0, 290.0, nlev, dtype=np.float64)[:, None, None] + rng.normal(
-        0.0, 1.0, size=(nlev, ny, nx)
+    t_np = np.linspace(220.0, 290.0, nlev, dtype=np.float64)[
+        :, None, None
+    ] + rng.normal(0.0, 1.0, size=(nlev, ny, nx))
+    q_np = np.linspace(1e-4, 8e-3, nlev, dtype=np.float64)[:, None, None] + np.zeros(
+        (nlev, ny, nx)
     )
-    q_np = np.linspace(1e-4, 8e-3, nlev, dtype=np.float64)[:, None, None] + np.zeros((nlev, ny, nx))
-    omega_np = np.linspace(-0.2, 0.3, nlev, dtype=np.float64)[:, None, None] + rng.normal(
-        0.0, 0.02, size=(nlev, ny, nx)
-    )
+    omega_np = np.linspace(-0.2, 0.3, nlev, dtype=np.float64)[
+        :, None, None
+    ] + rng.normal(0.0, 0.02, size=(nlev, ny, nx))
     lat2d = np.broadcast_to(np.linspace(-10.0, 10.0, ny)[:, None], (ny, nx)).copy()
     lon2d = np.broadcast_to(np.linspace(0.0, 30.0, nx)[None, :], (ny, nx)).copy()
 
@@ -59,7 +64,11 @@ def _make_hybrid_fixture(nlev: int = 5, ny: int = 3, nx: int = 4):
         "x": ("x", np.arange(nx, dtype=np.float64), {"units": "m"}),
         "lat2d": (("y", "x"), lat2d, {"units": "degrees_north"}),
         "lon2d": (("y", "x"), lon2d, {"units": "degrees_east"}),
-        "ref_time": ((), "2025-01-01T00:00:00", {"standard_name": "forecast_reference_time"}),
+        "ref_time": (
+            (),
+            "2025-01-01T00:00:00",
+            {"standard_name": "forecast_reference_time"},
+        ),
     }
     omega_da = xr.DataArray(
         omega_np,
@@ -85,7 +94,11 @@ def _make_hybrid_fixture(nlev: int = 5, ny: int = 3, nx: int = 4):
     ps_da = xr.DataArray(
         ps_np,
         dims=("y", "x"),
-        coords={k: v for k, v in coords.items() if "hybrid" not in (v[0] if isinstance(v[0], tuple) else (v[0],))},
+        coords={
+            k: v
+            for k, v in coords.items()
+            if "hybrid" not in (v[0] if isinstance(v[0], tuple) else (v[0],))
+        },
         name="sp",
         attrs={"units": "Pa"},
     )
@@ -122,11 +135,15 @@ def test_healpix_reorder_dataset_dispatch_and_keep_attrs():
     assert isinstance(out, xr.Dataset)
     np.testing.assert_allclose(
         out["a"].values,
-        healpix_reorder(ds["a"], nside=nside, from_order="ring", to_order="nested").values,
+        healpix_reorder(
+            ds["a"], nside=nside, from_order="ring", to_order="nested"
+        ).values,
     )
     np.testing.assert_allclose(
         out["b"].values,
-        healpix_reorder(ds["b"], nside=nside, from_order="ring", to_order="nested").values,
+        healpix_reorder(
+            ds["b"], nside=nside, from_order="ring", to_order="nested"
+        ).values,
     )
     np.testing.assert_allclose(out["aux"].values, aux_vals)
     assert "meta_coord" in out.coords
@@ -134,16 +151,26 @@ def test_healpix_reorder_dataset_dispatch_and_keep_attrs():
     assert out["aux"].attrs == {"units": "s"}
 
     # Subset selection
-    out_sub = healpix_reorder(ds, nside=nside, from_order="ring", to_order="nested", variables=["a"])
+    out_sub = healpix_reorder(
+        ds, nside=nside, from_order="ring", to_order="nested", variables=["a"]
+    )
     assert list(out_sub.data_vars) == ["a"]
 
     # Missing variable -> KeyError
     with pytest.raises(KeyError, match="missing"):
-        healpix_reorder(ds, nside=nside, from_order="ring", to_order="nested", variables=["missing"])
+        healpix_reorder(
+            ds, nside=nside, from_order="ring", to_order="nested", variables=["missing"]
+        )
 
     # skip_non_horizontal=False raises on 1D non-horizontal var
     with pytest.raises(ValueError):
-        healpix_reorder(ds, nside=nside, from_order="ring", to_order="nested", skip_non_horizontal=False)
+        healpix_reorder(
+            ds,
+            nside=nside,
+            from_order="ring",
+            to_order="nested",
+            skip_non_horizontal=False,
+        )
 
     # keep_attrs=False strips source attrs on transformed, skipped, and dataset
     out_no_attrs = healpix_reorder(
@@ -160,7 +187,11 @@ def test_healpix_interpolate_dataset_keep_attrs_and_unattached_coords():
     rng = np.random.default_rng(11)
     ds = xr.Dataset(
         {
-            "t": (("time", "values"), rng.normal(280.0, 5.0, size=(2, npix)), {"units": "K"}),
+            "t": (
+                ("time", "values"),
+                rng.normal(280.0, 5.0, size=(2, npix)),
+                {"units": "K"},
+            ),
             "aux": (("time",), np.array([1.0, 2.0]), {"units": "1"}),
         },
         coords={
@@ -270,11 +301,18 @@ def test_spectral_filters_dataset_dispatch_parity():
     assert isinstance(out_lvl, xr.Dataset)
     np.testing.assert_allclose(
         out_lvl["v3d"].values,
-        level_specific_spectral_filter(ds["v3d"], grid=grid, ntrunc=t_max, cutoffs=[2, 4, 6]).values,
+        level_specific_spectral_filter(
+            ds["v3d"], grid=grid, ntrunc=t_max, cutoffs=[2, 4, 6]
+        ).values,
     )
     assert "v2d" in out_lvl and "aux" in out_lvl
     out_lvl_drop = level_specific_spectral_filter(
-        ds, grid=grid, ntrunc=t_max, cutoffs=[2, 4, 6], variables=["v3d"], keep_attrs=False
+        ds,
+        grid=grid,
+        ntrunc=t_max,
+        cutoffs=[2, 4, 6],
+        variables=["v3d"],
+        keep_attrs=False,
     )
     assert out_lvl_drop.attrs == {}
     assert out_lvl_drop["aux"].attrs == {}
@@ -293,7 +331,9 @@ def test_spectral_filters_dataset_dispatch_parity():
     np.testing.assert_allclose(out_ces["aux"].values, aux)
     with pytest.raises(KeyError, match="no_such_var"):
         cesaro_summation_filter(ds, grid=grid, ntrunc=t_max, variables=["no_such_var"])
-    out_ces_drop = cesaro_summation_filter(ds, grid=grid, ntrunc=t_max, keep_attrs=False)
+    out_ces_drop = cesaro_summation_filter(
+        ds, grid=grid, ntrunc=t_max, keep_attrs=False
+    )
     assert out_ces_drop.attrs == {}
     assert out_ces_drop["aux"].attrs == {}
 
@@ -302,7 +342,9 @@ def test_spectral_filters_dataset_dispatch_parity():
     assert isinstance(out_bp, xr.Dataset)
     np.testing.assert_allclose(
         out_bp["v3d"].values,
-        bandpass_spectral_filter(ds["v3d"], grid=grid, ntrunc=t_max, min_n=1, max_n=4).values,
+        bandpass_spectral_filter(
+            ds["v3d"], grid=grid, ntrunc=t_max, min_n=1, max_n=4
+        ).values,
     )
     np.testing.assert_allclose(out_bp["aux"].values, aux)
     out_bp_drop = bandpass_spectral_filter(
@@ -319,10 +361,16 @@ def test_spectral_filters_dataset_dispatch_parity():
 
 def test_correct_surface_orography_keep_attrs_and_num_threads():
     ny, nx = 4, 5
-    z_src = xr.DataArray(np.full((ny, nx), 5000.0), dims=("y", "x"), attrs={"units": "m**2 s**-2"})
-    z_tgt = xr.DataArray(np.full((ny, nx), 8000.0), dims=("y", "x"), attrs={"units": "m**2 s**-2"})
+    z_src = xr.DataArray(
+        np.full((ny, nx), 5000.0), dims=("y", "x"), attrs={"units": "m**2 s**-2"}
+    )
+    z_tgt = xr.DataArray(
+        np.full((ny, nx), 8000.0), dims=("y", "x"), attrs={"units": "m**2 s**-2"}
+    )
     t2m = xr.DataArray(np.full((ny, nx), 288.0), dims=("y", "x"), attrs={"units": "K"})
-    sp = xr.DataArray(np.full((ny, nx), 100000.0), dims=("y", "x"), attrs={"units": "Pa"})
+    sp = xr.DataArray(
+        np.full((ny, nx), 100000.0), dims=("y", "x"), attrs={"units": "Pa"}
+    )
 
     out_default = correct_surface_orography(z_src, z_tgt, t2m=t2m, sp=sp)
     out_t1 = correct_surface_orography(z_src, z_tgt, t2m=t2m, sp=sp, num_threads=1)
@@ -339,12 +387,18 @@ def test_correct_surface_orography_keep_attrs_and_num_threads():
 def test_clip_physical_fields_dataset_dispatch_keep_attrs_and_accessor():
     ds = xr.Dataset(
         {
-            "q": (("y", "x"), np.array([[-0.01, 0.02], [0.0, 0.05]]), {"units": "kg kg**-1"}),
+            "q": (
+                ("y", "x"),
+                np.array([[-0.01, 0.02], [0.0, 0.05]]),
+                {"units": "kg kg**-1"},
+            ),
             "sd": (("y", "x"), np.array([[-0.1, 0.4], [0.0, 0.9]]), {"units": "m"}),
         },
         attrs={"source": "clip-test"},
     )
-    out = clip_physical_fields(ds, field_kinds={"q": "non_negative", "sd": "snow"}, num_threads=1)
+    out = clip_physical_fields(
+        ds, field_kinds={"q": "non_negative", "sd": "snow"}, num_threads=1
+    )
     assert isinstance(out, xr.Dataset)
     np.testing.assert_allclose(out["q"].values, [[0.0, 0.02], [0.0, 0.05]])
     np.testing.assert_allclose(out["sd"].values, [[0.0, 0.4], [0.0, 0.9]])
@@ -415,7 +469,9 @@ def test_spectral_synthesis_num_threads_forwarding(monkeypatch):
     assert seen_threads[-1] == 1
 
     chunks_out = list(
-        spectral_synthesis_chunks(coeffs, grid=grid, ntrunc=t_max, chunk_size=1, num_threads=2)
+        spectral_synthesis_chunks(
+            coeffs, grid=grid, ntrunc=t_max, chunk_size=1, num_threads=2
+        )
     )
     assert len(chunks_out) == 2
     assert seen_threads[-1] == 2
@@ -429,7 +485,9 @@ def test_spectral_synthesis_num_threads_forwarding(monkeypatch):
 def test_moist_thermo_keep_attrs_and_budget_parity():
     t = xr.DataArray(np.full((3, 4), 285.0), dims=("y", "x"), attrs={"units": "K"})
     p = xr.DataArray(np.full((3, 4), 85000.0), dims=("y", "x"), attrs={"units": "Pa"})
-    q = xr.DataArray(np.full((3, 4), 0.012), dims=("y", "x"), attrs={"units": "kg kg**-1"})
+    q = xr.DataArray(
+        np.full((3, 4), 0.012), dims=("y", "x"), attrs={"units": "kg kg**-1"}
+    )
     ds = xr.Dataset({"t": t, "p": p, "q": q}, attrs={"source": "moist-test"})
     budget = ResourceBudget(max_mem=64 * 1024 * 1024, threads_per_worker=1)
 
@@ -483,28 +541,46 @@ def test_moist_thermo_keep_attrs_and_budget_parity():
     np.testing.assert_allclose(q_clip_da.values, q_clip.values)
 
     # Dataset .fp accessor calls
-    qs_ds = ds.fp.diagnose_satur(pressure="p", temperature="t", keep_attrs=False, budget=budget)
+    qs_ds = ds.fp.diagnose_satur(
+        pressure="p", temperature="t", keep_attrs=False, budget=budget
+    )
     assert qs_ds.attrs == {}
     np.testing.assert_allclose(qs_ds.values, qs.values)
     t_a3, q_a3 = ds.fp.diagnose_cuadjtq(
-        pressure="p", temperature="t", specific_humidity="q", keep_attrs=False, budget=budget
+        pressure="p",
+        temperature="t",
+        specific_humidity="q",
+        keep_attrs=False,
+        budget=budget,
     )
     assert t_a3.attrs == {} and q_a3.attrs == {}
     np.testing.assert_allclose(t_a3.values, t_adj.values)
     np.testing.assert_allclose(q_a3.values, q_adj.values)
     tw_ds = ds.fp.diagnose_wet_bulb_temperature(
-        pressure="p", temperature="t", specific_humidity="q", keep_attrs=False, budget=budget
+        pressure="p",
+        temperature="t",
+        specific_humidity="q",
+        keep_attrs=False,
+        budget=budget,
     )
     assert tw_ds.attrs == {}
     np.testing.assert_allclose(tw_ds.values, tw.values)
     p_l3, t_l3 = ds.fp.diagnose_lcl(
-        pressure="p", temperature="t", specific_humidity="q", keep_attrs=False, budget=budget
+        pressure="p",
+        temperature="t",
+        specific_humidity="q",
+        keep_attrs=False,
+        budget=budget,
     )
     assert p_l3.attrs == {} and t_l3.attrs == {}
     np.testing.assert_allclose(p_l3.values, p_lcl.values)
     np.testing.assert_allclose(t_l3.values, t_lcl.values)
     q_clip_ds = ds.fp.clip_supersaturation(
-        pressure="p", temperature="t", specific_humidity="q", keep_attrs=False, budget=budget
+        pressure="p",
+        temperature="t",
+        specific_humidity="q",
+        keep_attrs=False,
+        budget=budget,
     )
     assert q_clip_ds.attrs == {}
     np.testing.assert_allclose(q_clip_ds.values, q_clip.values)
@@ -532,7 +608,9 @@ def test_diagnose_vertical_velocity_coords_num_threads_and_lazy_dask():
     assert "ref_time" in eager_omega.coords
     assert eager_omega.coords["y"].attrs == {"units": "m"}
     assert eager_omega.coords["lat2d"].attrs == {"units": "degrees_north"}
-    assert eager_omega.coords["ref_time"].attrs == {"standard_name": "forecast_reference_time"}
+    assert eager_omega.coords["ref_time"].attrs == {
+        "standard_name": "forecast_reference_time"
+    }
 
     # Lazy Dask Branch A (omega)
     omega_lazy = omega_da.chunk({"y": 2, "x": 2})
@@ -603,12 +681,20 @@ def test_pressure_pp2dint_num_threads_and_lazy_dask():
 
     # 1. Xarray + constant levels
     eager_pl = pressure_pp2dint(
-        t_da, levels=levels, surface_pressure=ps_da, hybrid_coefficients=(ak, bk), num_threads=1
+        t_da,
+        levels=levels,
+        surface_pressure=ps_da,
+        hybrid_coefficients=(ak, bk),
+        num_threads=1,
     )
     t_lazy = t_da.chunk({"y": 2, "x": 2})
     ps_lazy = ps_da.chunk({"y": 2, "x": 2})
     lazy_pl = pressure_pp2dint(
-        t_lazy, levels=levels, surface_pressure=ps_lazy, hybrid_coefficients=(ak, bk), num_threads=1
+        t_lazy,
+        levels=levels,
+        surface_pressure=ps_lazy,
+        hybrid_coefficients=(ak, bk),
+        num_threads=1,
     )
     assert isinstance(lazy_pl.data, da.Array)
     np.testing.assert_allclose(lazy_pl.compute().values, eager_pl.values)
@@ -622,7 +708,11 @@ def test_pressure_pp2dint_num_threads_and_lazy_dask():
         coords={"y": t_da.coords["y"], "x": t_da.coords["x"]},
     )
     eager_col = pressure_pp2dint(
-        t_da, target_pressures=tgt_da, surface_pressure=ps_da, hybrid_coefficients=(ak, bk), num_threads=1
+        t_da,
+        target_pressures=tgt_da,
+        surface_pressure=ps_da,
+        hybrid_coefficients=(ak, bk),
+        num_threads=1,
     )
     lazy_col_da = pressure_pp2dint(
         t_lazy,
@@ -648,7 +738,11 @@ def test_pressure_pp2dint_num_threads_and_lazy_dask():
     t_np_last = np.moveaxis(t_da.values, 0, -1)
     ps_np = ps_da.values
     eager_np_lvl = pressure_pp2dint(
-        t_np_last, levels=levels, surface_pressure=ps_np, hybrid_coefficients=(ak, bk), num_threads=1
+        t_np_last,
+        levels=levels,
+        surface_pressure=ps_np,
+        hybrid_coefficients=(ak, bk),
+        num_threads=1,
     )
     lazy_np_lvl = pressure_pp2dint(
         da.from_array(t_np_last, chunks=(2, 2, -1)),
@@ -661,7 +755,11 @@ def test_pressure_pp2dint_num_threads_and_lazy_dask():
     np.testing.assert_allclose(lazy_np_lvl.compute(), eager_np_lvl)
 
     eager_np_col = pressure_pp2dint(
-        t_np_last, target_pressures=tgt_np, surface_pressure=ps_np, hybrid_coefficients=(ak, bk), num_threads=1
+        t_np_last,
+        target_pressures=tgt_np,
+        surface_pressure=ps_np,
+        hybrid_coefficients=(ak, bk),
+        num_threads=1,
     )
     lazy_np_col = pressure_pp2dint(
         da.from_array(t_np_last, chunks=(2, 2, -1)),
@@ -691,5 +789,7 @@ def test_pure_numpy_paths_lazy_import_contract():
         "assert 'xarray' not in sys.modules, 'xarray was imported!'\n"
         "assert 'dask' not in sys.modules, 'dask was imported!'\n"
     )
-    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

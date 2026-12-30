@@ -62,7 +62,9 @@ def test_mapping_grid_spec_resolution_and_dataset_validation() -> None:
     with pytest.raises(ValueError):
         regrid(ds, target_grid="NOT_A_VALID_GRID", skip_non_horizontal=True)
     with pytest.raises(ValueError):
-        regrid(ds, target_grid={"type": "unknown_grid_family"}, skip_non_horizontal=True)
+        regrid(
+            ds, target_grid={"type": "unknown_grid_family"}, skip_non_horizontal=True
+        )
 
     cropped_attrs = update_cropped_grid_attrs(
         {},
@@ -96,13 +98,17 @@ def test_unstructured_dispatch_resolves_named_json_and_mapping_specs() -> None:
 
     lfr_src = parse_grid("CS-LFR-4")
     vals_lfr = np.ones(lfr_src.shape, dtype=np.float64)
-    out_lfr = regrid_values(vals_lfr, source_grid="CS-LFR-4", target_grid="LL30", method="nearest")
+    out_lfr = regrid_values(
+        vals_lfr, source_grid="CS-LFR-4", target_grid="LL30", method="nearest"
+    )
     assert out_lfr.shape == (6, 12)
     assert np.allclose(out_lfr, 1.0, atol=1.0e-12)
 
     cs_src = cubed_sphere_grid(4)
     vals_cs = np.ones(cs_src.shape, dtype=np.float64)
-    out_cs = regrid_values(vals_cs, source_grid=cs_src, target_grid="LL30", method="linear")
+    out_cs = regrid_values(
+        vals_cs, source_grid=cs_src, target_grid="LL30", method="linear"
+    )
     assert out_cs.shape == (6, 12)
     assert np.allclose(out_cs, 1.0, atol=1.0e-12)
 
@@ -120,7 +126,9 @@ def test_irregular_ll_target_routing_linear_and_masked_across_apis() -> None:
     for method_name in ("linear", "masked"):
         rg = Regridder(src, ill_tgt, method=method_name)
         out_rg = rg(vals)
-        out_rv = regrid_values(vals, source_grid=src, target_grid=ill_tgt, method=method_name)
+        out_rv = regrid_values(
+            vals, source_grid=src, target_grid=ill_tgt, method=method_name
+        )
         out_da = regrid(da, target_grid=ill_tgt, method=method_name)
         out_acc = da.fp.regrid(target_grid=ill_tgt, method=method_name)
         out_ds = regrid(ds, target_grid=ill_tgt, method=method_name)
@@ -147,7 +155,9 @@ def test_irregular_ll_global_periodicity_bridge_healpix_masked_and_sl3d() -> Non
     lats_g = np.array([82.0, 50.0, 15.0, -15.0, -50.0, -82.0])
     lons_g = np.array([0.0, 10.0, 45.0, 90.0, 150.0, 220.0, 300.0, 355.0])
     ill_global = irregular_latlon_grid(lats_g, lons_g)
-    field_g = np.cos(np.deg2rad(lats_g))[:, None] * np.ones((1, lons_g.size), dtype=np.float64)
+    field_g = np.cos(np.deg2rad(lats_g))[:, None] * np.ones(
+        (1, lons_g.size), dtype=np.float64
+    )
 
     # Periodic wrap seam between 355 deg and 360/0 deg must interpolate cleanly without NaNs.
     seam_out = fe_interpolate(
@@ -177,15 +187,21 @@ def test_irregular_ll_global_periodicity_bridge_healpix_masked_and_sl3d() -> Non
     assert np.isnan(reg_out[0])
 
     # Spherical mass-correction bridge preserves kind="irregular_ll".
-    rhs = np.sin(np.deg2rad(lats_g))[:, None] * np.ones((1, lons_g.size), dtype=np.float64)
+    rhs = np.sin(np.deg2rad(lats_g))[:, None] * np.ones(
+        (1, lons_g.size), dtype=np.float64
+    )
     chi_res = solve_spherical_poisson(rhs, grid=ill_global)
     chi = chi_res["chi"]
     assert chi.shape == (lats_g.size, lons_g.size)
     assert np.all(np.isfinite(chi))
 
     # healpix_interpolate and masked_regrid_values handle irregular_ll sources cleanly.
-    hp_out_bil = healpix_interpolate(field_g, source_grid=ill_global, target_grid="H4", method="bilinear")
-    hp_out_nn = healpix_interpolate(field_g, source_grid=ill_global, target_grid="H4", method="nearest")
+    hp_out_bil = healpix_interpolate(
+        field_g, source_grid=ill_global, target_grid="H4", method="bilinear"
+    )
+    hp_out_nn = healpix_interpolate(
+        field_g, source_grid=ill_global, target_grid="H4", method="nearest"
+    )
     assert hp_out_bil.shape == (12 * 16,)
     assert np.all(np.isfinite(hp_out_bil))
     assert np.all(np.isfinite(hp_out_nn))
@@ -266,19 +282,25 @@ def test_offdomain_finite_coord_handling_across_space_view_albers_and_laea() -> 
         assert rp_buf.size == pg.size + 1
         assert ci_buf.size == ws_buf.size
 
-        u_to, v_to = vector_interpolate(u_o12, v_o12, source_grid=o12, target_grid=pg, method="bilinear")
+        u_to, v_to = vector_interpolate(
+            u_o12, v_o12, source_grid=o12, target_grid=pg, method="bilinear"
+        )
         assert np.all(np.isfinite(u_to[mask]))
         assert np.all(np.isfinite(v_to[mask]))
         assert np.all(np.isnan(u_to[~mask]))
         assert np.all(np.isnan(v_to[~mask]))
 
-        hp_to = healpix_interpolate(src_hp, source_grid=hp_grid, target_grid=pg, method="bilinear")
+        hp_to = healpix_interpolate(
+            src_hp, source_grid=hp_grid, target_grid=pg, method="bilinear"
+        )
         assert np.all(np.isfinite(hp_to[mask]))
         assert np.all(np.isnan(hp_to[~mask]))
 
         # Source paths: pg -> O12
         lats_2d, lons_2d, _, _, _ = pg.latlon_and_rotation()
-        pg_field = np.where(mask, np.cos(np.deg2rad(np.where(mask, lats_2d, 0.0))), np.nan)
+        pg_field = np.where(
+            mask, np.cos(np.deg2rad(np.where(mask, lats_2d, 0.0))), np.nan
+        )
         out_from = regrid(pg_field, source_grid=pg, target_grid=o12, method="linear")
         assert out_from.shape == (o12.size,)
         assert np.isfinite(out_from).any()
@@ -297,7 +319,9 @@ def test_offdomain_finite_coord_handling_across_space_view_albers_and_laea() -> 
 
         u_pg = np.where(mask, 4.0, np.nan)
         v_pg = np.where(mask, -2.0, np.nan)
-        u_from, v_from = vector_interpolate(u_pg, v_pg, source_grid=pg, target_grid=o12, method="fe")
+        u_from, v_from = vector_interpolate(
+            u_pg, v_pg, source_grid=pg, target_grid=o12, method="fe"
+        )
         assert u_from.shape == (o12.size,)
         assert np.isfinite(u_from).any()
         assert np.isfinite(v_from).any()

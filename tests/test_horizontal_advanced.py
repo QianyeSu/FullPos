@@ -78,7 +78,9 @@ def test_correct_surface_orography_identity_lapse_hydrostatic_and_xarray() -> No
     )
 
     # Exact identity when delta_z == 0
-    ident = correct_surface_orography(phi_src, phi_src, sp=sp, t2m=t2m, ts=ts, q2m=q2m, rh2m=rh2m)
+    ident = correct_surface_orography(
+        phi_src, phi_src, sp=sp, t2m=t2m, ts=ts, q2m=q2m, rh2m=rh2m
+    )
     assert isinstance(ident["sp"], xr.DataArray)
     np.testing.assert_array_equal(ident["sp"].values, sp.values)
     np.testing.assert_array_equal(ident["t2m"].values, t2m.values)
@@ -88,7 +90,9 @@ def test_correct_surface_orography_identity_lapse_hydrostatic_and_xarray() -> No
 
     # Non-zero delta_z: exact RDTDZ1 lapse rate, hydrostatic sp, exact round-trip
     adj = correct_surface_orography(phi_src, phi_tgt, sp=sp, t2m=t2m, ts=ts, q2m=q2m)
-    np.testing.assert_allclose(adj["t2m"].values, t2m.values + rdtdz1 * dz, atol=1.0e-12)
+    np.testing.assert_allclose(
+        adj["t2m"].values, t2m.values + rdtdz1 * dz, atol=1.0e-12
+    )
     np.testing.assert_allclose(adj["ts"].values, ts.values + rdtdz1 * dz, atol=1.0e-12)
     assert adj["sp"].values[0, 0] == sp.values[0, 0]
     assert adj["sp"].values[0, 1] < sp.values[0, 1]
@@ -117,7 +121,9 @@ def test_correct_surface_orography_identity_lapse_hydrostatic_and_xarray() -> No
     adj_rh_clip = correct_surface_orography(
         phi_src, phi_tgt, sp=sp, t2m=t2m, q2m=q2m, rh2m=rh_oob, clip_humidity=True
     )
-    np.testing.assert_array_equal(adj_rh_clip["rh2m"].values, [[0.75, 0.0], [0.55, 1.0]])
+    np.testing.assert_array_equal(
+        adj_rh_clip["rh2m"].values, [[0.75, 0.0], [0.55, 1.0]]
+    )
     assert adj_rh_clip["q2m"].values[0, 1] == 0.0
     assert adj_rh_clip["q2m"].values[1, 1] > 0.0
 
@@ -132,9 +138,17 @@ def test_correct_surface_orography_identity_lapse_hydrostatic_and_xarray() -> No
         name="rh2m",
     )
     adj_rh_pct = correct_surface_orography(
-        phi_src, phi_tgt, sp=sp, t2m=t2m, rh2m=rh_pct, clip_humidity=True, rh_percent=True
+        phi_src,
+        phi_tgt,
+        sp=sp,
+        t2m=t2m,
+        rh2m=rh_pct,
+        clip_humidity=True,
+        rh_percent=True,
     )
-    np.testing.assert_array_equal(adj_rh_pct["rh2m"].values, [[75.0, 0.0], [55.0, 100.0]])
+    np.testing.assert_array_equal(
+        adj_rh_pct["rh2m"].values, [[75.0, 0.0], [55.0, 100.0]]
+    )
 
     # f32 dtype preservation & parity
     adj32 = correct_surface_orography(
@@ -210,12 +224,22 @@ def _achmt_analytical_ref(
     def _es(temp: np.ndarray) -> np.ndarray:
         t_c = np.maximum(temp, 32.19 + 1.0)
         rtice = rtt - 23.0
-        alpha = np.minimum((np.maximum(np.minimum(t_c, rtt), rtice) - rtice) / 23.0, 1.0) ** 2
+        alpha = (
+            np.minimum((np.maximum(np.minimum(t_c, rtt), rtice) - rtice) / 23.0, 1.0)
+            ** 2
+        )
         ew = np.exp(17.502 * (t_c - rtt) / (t_c - 32.19))
         ei = np.exp(22.587 * (t_c - rtt) / (t_c + 0.7))
         return 611.21 * (alpha * ew + (1.0 - alpha) * ei)
 
-    def _geleyn_weight(z_target: float, zl: np.ndarray, z0: np.ndarray, bn: np.ndarray, b_stab: np.ndarray, ri: np.ndarray) -> np.ndarray:
+    def _geleyn_weight(
+        z_target: float,
+        zl: np.ndarray,
+        z0: np.ndarray,
+        bn: np.ndarray,
+        b_stab: np.ndarray,
+        ri: np.ndarray,
+    ) -> np.ndarray:
         ratio = z_target / zl
         b_eff = np.maximum(b_stab, 1.0e-12)
         w_pos = (np.log1p(z_target / z0) + ratio * (b_eff - bn)) / b_eff
@@ -234,20 +258,24 @@ def _achmt_analytical_ref(
 
     sv_low = rcpd * t_low * (1.0 + retv * ql) + rg * zl
     sv_surf = rcpd * ts * (1.0 + retv * qsurf)
-    u2 = np.maximum(u_low ** 2 + v_low ** 2, 1.0e-4)
+    u2 = np.maximum(u_low**2 + v_low**2, 1.0e-4)
     ri = (rg * zl * 2.0 * (sv_low - sv_surf)) / (np.maximum(sv_low + sv_surf, 1.0) * u2)
 
     bnm = np.log1p(zl / zm)
     bnh = np.log1p(zl / zh)
     cdn = (vkarmn / bnm) ** 2
-    chn = (vkarmn ** 2) / (bnm * bnh)
+    chn = (vkarmn**2) / (bnm * bnh)
 
     root = np.sqrt(np.maximum(1.0 + d_louis * ri, 1.0e-30))
     fm_pos = 1.0 / (1.0 + 2.0 * b_louis * ri / root)
     fh_pos = 1.0 / (1.0 + 3.0 * b_louis * ri * root)
     neg_ri = np.maximum(-ri, 0.0)
-    fm_neg = 1.0 - (2.0 * b_louis * ri) / (1.0 + 3.0 * b_louis * c_louis * cdn * np.sqrt(neg_ri * (1.0 + zl / zm)))
-    fh_neg = 1.0 - (3.0 * b_louis * ri) / (1.0 + 3.0 * b_louis * c_louis * chn * np.sqrt(neg_ri * (1.0 + zl / zh)))
+    fm_neg = 1.0 - (2.0 * b_louis * ri) / (
+        1.0 + 3.0 * b_louis * c_louis * cdn * np.sqrt(neg_ri * (1.0 + zl / zm))
+    )
+    fh_neg = 1.0 - (3.0 * b_louis * ri) / (
+        1.0 + 3.0 * b_louis * c_louis * chn * np.sqrt(neg_ri * (1.0 + zl / zh))
+    )
 
     fm = np.where(ri >= 0.0, fm_pos, fm_neg)
     fh = np.where(ri >= 0.0, fh_pos, fh_neg)
@@ -291,7 +319,9 @@ def test_diagnose_surface_achmt_xarray_and_f32_parity() -> None:
     z0h = np.full((2, 2), 0.005, dtype=np.float64)
     z_low = np.full((2, 2), 20.0, dtype=np.float64)
 
-    ds = diagnose_surface_achmt(t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low=z_low)
+    ds = diagnose_surface_achmt(
+        t_low, q_low, u_low, v_low, ts, qs, z0m, z0h, z_low=z_low
+    )
     assert isinstance(ds, xr.Dataset)
     assert set(ds.data_vars) == {"t2m", "q2m", "rh2m", "u10m", "v10m", "wind_speed_10m"}
     ref = _achmt_analytical_ref(
@@ -312,7 +342,9 @@ def test_diagnose_surface_achmt_xarray_and_f32_parity() -> None:
     )
     np.testing.assert_allclose(at_10m["u10m"], u_low, atol=1.0e-13)
     np.testing.assert_allclose(at_10m["v10m"], v_low, atol=1.0e-13)
-    np.testing.assert_allclose(at_10m["wind_speed_10m"], np.hypot(u_low, v_low), atol=1.0e-13)
+    np.testing.assert_allclose(
+        at_10m["wind_speed_10m"], np.hypot(u_low, v_low), atol=1.0e-13
+    )
 
     out32 = diagnose_surface_achmt(
         t_low.values.astype(np.float32),
@@ -344,12 +376,19 @@ def test_rotate_vector_and_tensor_field_orthogonality_broadcast_and_inverse() ->
     sin_a = np.sin(angles)
 
     # 3D (2 levels, 3, 4) broadcast over 2D (3, 4) rotation cosines
-    u = xr.DataArray(np.arange(24, dtype=np.float64).reshape(2, 3, 4) - 8.0, dims=("lev", "y", "x"))
-    v = xr.DataArray(np.arange(24, dtype=np.float64).reshape(2, 3, 4) * 0.5 - 5.0, dims=("lev", "y", "x"))
+    u = xr.DataArray(
+        np.arange(24, dtype=np.float64).reshape(2, 3, 4) - 8.0, dims=("lev", "y", "x")
+    )
+    v = xr.DataArray(
+        np.arange(24, dtype=np.float64).reshape(2, 3, 4) * 0.5 - 5.0,
+        dims=("lev", "y", "x"),
+    )
 
     ur, vr = rotate_vector_field(u, v, cos_a, sin_a)
     assert isinstance(ur, xr.DataArray) and ur.dims == ("lev", "y", "x")
-    np.testing.assert_allclose(np.hypot(ur.values, vr.values), np.hypot(u.values, v.values), atol=1.0e-13)
+    np.testing.assert_allclose(
+        np.hypot(ur.values, vr.values), np.hypot(u.values, v.values), atol=1.0e-13
+    )
     ub, vb = rotate_vector_field(ur, vr, cos_a, sin_a, inverse=True)
     np.testing.assert_allclose(ub.values, u.values, atol=1.0e-14)
     np.testing.assert_allclose(vb.values, v.values, atol=1.0e-14)
@@ -360,7 +399,9 @@ def test_rotate_vector_and_tensor_field_orthogonality_broadcast_and_inverse() ->
     t22 = v.values * v.values + 3.0
     r11, r12, r22 = rotate_tensor_field(t11, t12, t22, cos_a, sin_a)
     np.testing.assert_allclose(r11 + r22, t11 + t22, atol=1.0e-12)
-    np.testing.assert_allclose(r11 * r22 - r12 * r12, t11 * t22 - t12 * t12, atol=1.0e-10)
+    np.testing.assert_allclose(
+        r11 * r22 - r12 * r12, t11 * t22 - t12 * t12, atol=1.0e-10
+    )
     b11, b12, b22 = rotate_tensor_field(r11, r12, r22, cos_a, sin_a, inverse=True)
     np.testing.assert_allclose(b11, t11, atol=1.0e-13)
     np.testing.assert_allclose(b12, t12, atol=1.0e-13)
@@ -378,7 +419,9 @@ def test_rotate_vector_and_tensor_field_orthogonality_broadcast_and_inverse() ->
 
 
 @pytest.mark.parametrize("method", ["cubic_qm", "weno"])
-def test_cubic_qm_and_weno_exact_cubic_and_zero_overshoot_and_f32_parity(method: str) -> None:
+def test_cubic_qm_and_weno_exact_cubic_and_zero_overshoot_and_f32_parity(
+    method: str,
+) -> None:
     f16 = parse_grid("F16")
     src_lats = gaussian_latitudes(f16.nlat)
     src_lons = regular_longitudes(f16.work_nlon)
@@ -388,7 +431,15 @@ def test_cubic_qm_and_weno_exact_cubic_and_zero_overshoot_and_f32_parity(method:
     def poly(lat_deg, lon_deg):
         x = np.deg2rad(lon_deg) - 1.5
         y = np.deg2rad(lat_deg) + 0.5
-        return 280.0 + 4.0 * x + 0.3 * x**2 + 0.15 * x**3 + 5.0 * y + 0.4 * y**2 + 0.2 * y**3
+        return (
+            280.0
+            + 4.0 * x
+            + 0.3 * x**2
+            + 0.15 * x**3
+            + 5.0 * y
+            + 0.4 * y**2
+            + 0.2 * y**3
+        )
 
     da = xr.DataArray(
         poly(lat2d, lon2d),
@@ -399,7 +450,9 @@ def test_cubic_qm_and_weno_exact_cubic_and_zero_overshoot_and_f32_parity(method:
     t_lons = np.linspace(80.0, 260.0, 15)
     tl2d, tlo2d = np.meshgrid(t_lats, t_lons, indexing="ij")
 
-    out = horizontal_interpolate(da, source_grid="F16", target_lats=tl2d, target_lons=tlo2d, method=method)
+    out = horizontal_interpolate(
+        da, source_grid="F16", target_lats=tl2d, target_lons=tlo2d, method=method
+    )
     np.testing.assert_allclose(out.values, poly(tl2d, tlo2d), atol=1.0e-11)
 
     # 2. Sharp step front: zero overshoot/undershoot and f32 parity
@@ -412,14 +465,20 @@ def test_cubic_qm_and_weno_exact_cubic_and_zero_overshoot_and_f32_parity(method:
     assert float(out_step.min()) >= -1.0e-15
     assert float(out_step.max()) <= 1.0 + 1.0e-15
 
-    out_step_f32 = regrid(step.astype(np.float32), source_grid="F16", target_grid="F24", method=method)
+    out_step_f32 = regrid(
+        step.astype(np.float32), source_grid="F16", target_grid="F24", method=method
+    )
     assert out_step_f32.dtype == np.float32
     np.testing.assert_allclose(out_step_f32.values, out_step.values, atol=1.0e-5)
 
 
 def test_polar_mode_slextpol_vs_legacy_opt_in() -> None:
     pl, src_lats, src_lons = _packed_o_grid_coords(24)
-    field = 280.0 + 10.0 * np.sin(np.deg2rad(src_lats)) + 5.0 * np.cos(np.deg2rad(src_lats)) * np.cos(np.deg2rad(src_lons))
+    field = (
+        280.0
+        + 10.0 * np.sin(np.deg2rad(src_lats))
+        + 5.0 * np.cos(np.deg2rad(src_lats)) * np.cos(np.deg2rad(src_lons))
+    )
     da = xr.DataArray(
         field,
         dims=("values",),
@@ -430,10 +489,20 @@ def test_polar_mode_slextpol_vs_legacy_opt_in() -> None:
     tl, tlo = np.meshgrid(pole_lats, pole_lons, indexing="ij")
 
     out_legacy = horizontal_interpolate(
-        da, source_grid="O24", target_lats=tl, target_lons=tlo, method="quadratic12", polar_mode="legacy"
+        da,
+        source_grid="O24",
+        target_lats=tl,
+        target_lons=tlo,
+        method="quadratic12",
+        polar_mode="legacy",
     )
     out_slext = horizontal_interpolate(
-        da, source_grid="O24", target_lats=tl, target_lons=tlo, method="quadratic12", polar_mode="slextpol"
+        da,
+        source_grid="O24",
+        target_lats=tl,
+        target_lons=tlo,
+        method="quadratic12",
+        polar_mode="slextpol",
     )
     err_slext = float(np.max(np.abs(out_slext.values[0] - 290.0)))
     err_legacy = float(np.max(np.abs(out_legacy.values[0] - 290.0)))
@@ -444,13 +513,36 @@ def test_polar_mode_slextpol_vs_legacy_opt_in() -> None:
 @pytest.mark.parametrize(
     "proj_grid",
     [
-        lambert_conformal_grid(nx=11, ny=9, dx=50_000.0, dy=50_000.0, lat1=30.0, lat2=60.0, lat0=45.0, lon0=10.0),
-        mercator_grid(nx=11, ny=9, dx=40_000.0, dy=40_000.0, lat_ts=15.0, lat0=10.0, lon0=115.0),
-        polar_stereographic_grid(nx=11, ny=11, dx=60_000.0, dy=60_000.0, north_pole=True, lat_ts=60.0, lon0=-15.0),
-        rotated_latlon_grid(nx=11, ny=9, dlat=1.5, dlon=1.5, south_pole_lat=-39.25, south_pole_lon=18.0),
+        lambert_conformal_grid(
+            nx=11,
+            ny=9,
+            dx=50_000.0,
+            dy=50_000.0,
+            lat1=30.0,
+            lat2=60.0,
+            lat0=45.0,
+            lon0=10.0,
+        ),
+        mercator_grid(
+            nx=11, ny=9, dx=40_000.0, dy=40_000.0, lat_ts=15.0, lat0=10.0, lon0=115.0
+        ),
+        polar_stereographic_grid(
+            nx=11,
+            ny=11,
+            dx=60_000.0,
+            dy=60_000.0,
+            north_pole=True,
+            lat_ts=60.0,
+            lon0=-15.0,
+        ),
+        rotated_latlon_grid(
+            nx=11, ny=9, dlat=1.5, dlon=1.5, south_pole_lat=-39.25, south_pole_lon=18.0
+        ),
     ],
 )
-def test_regional_projected_grids_roundtrip_o16_regrid_and_wind_rotation(proj_grid: ProjectedGrid) -> None:
+def test_regional_projected_grids_roundtrip_o16_regrid_and_wind_rotation(
+    proj_grid: ProjectedGrid,
+) -> None:
     assert is_projected_grid(proj_grid)
     lats, lons, ca, sa, mf = proj_grid.latlon_and_rotation()
     assert lats.shape == proj_grid.shape
@@ -460,9 +552,15 @@ def test_regional_projected_grids_roundtrip_o16_regrid_and_wind_rotation(proj_gr
 
     # Exact forward/inverse round-trip < 1e-12
     xs, ys = proj_grid.forward(lats, lons)
-    exp_x, exp_y = np.meshgrid(proj_grid.x_values(), proj_grid.y_values(), indexing="xy")
-    np.testing.assert_allclose(xs, exp_x, atol=1.0e-7 if proj_grid.projection != "rotated_latlon" else 1.0e-12)
-    np.testing.assert_allclose(ys, exp_y, atol=1.0e-7 if proj_grid.projection != "rotated_latlon" else 1.0e-12)
+    exp_x, exp_y = np.meshgrid(
+        proj_grid.x_values(), proj_grid.y_values(), indexing="xy"
+    )
+    np.testing.assert_allclose(
+        xs, exp_x, atol=1.0e-7 if proj_grid.projection != "rotated_latlon" else 1.0e-12
+    )
+    np.testing.assert_allclose(
+        ys, exp_y, atol=1.0e-7 if proj_grid.projection != "rotated_latlon" else 1.0e-12
+    )
 
     # Global O16 -> regional projection via both horizontal_interpolate (cubic_qm/weno) and regrid()
     pl, src_lats, src_lons = _packed_o_grid_coords(16)
@@ -490,10 +588,16 @@ def test_regional_projected_grids_roundtrip_o16_regrid_and_wind_rotation(proj_gr
     # NumPy regrid_values & wind vector rotation to regional grid basis
     u_src = np.full(src_lats.shape, 10.0, dtype=np.float64)
     v_src = np.full(src_lats.shape, -5.0, dtype=np.float64)
-    u_reg = regrid_values(u_src, source_grid="O16", target_grid=proj_grid, method="cubic_qm")
-    v_reg = regrid_values(v_src, source_grid="O16", target_grid=proj_grid, method="cubic_qm")
+    u_reg = regrid_values(
+        u_src, source_grid="O16", target_grid=proj_grid, method="cubic_qm"
+    )
+    v_reg = regrid_values(
+        v_src, source_grid="O16", target_grid=proj_grid, method="cubic_qm"
+    )
     u_rot, v_rot = rotate_winds_to_grid(u_reg, v_reg, proj_grid)
-    np.testing.assert_allclose(np.hypot(u_rot, v_rot), np.hypot(10.0, -5.0), atol=1.0e-12)
+    np.testing.assert_allclose(
+        np.hypot(u_rot, v_rot), np.hypot(10.0, -5.0), atol=1.0e-12
+    )
     u_geo, v_geo = rotate_winds_to_grid(u_rot, v_rot, proj_grid, inverse=True)
     np.testing.assert_allclose(u_geo, 10.0, atol=1.0e-12)
     np.testing.assert_allclose(v_geo, -5.0, atol=1.0e-12)
@@ -512,13 +616,17 @@ def test_regional_projected_grids_roundtrip_o16_regrid_and_wind_rotation(proj_gr
         "from fullpos.interpolation.kernels import correct_surface_orography_kernel, clip_physical_field_kernel, fphor12_clip_kernel, diagnose_surface_achmt_kernel",
     ],
 )
-def test_horizontal_advanced_fresh_process_imports_zero_circular_import(import_stmt: str) -> None:
+def test_horizontal_advanced_fresh_process_imports_zero_circular_import(
+    import_stmt: str,
+) -> None:
     import fullpos
 
     pkg_root = str(Path(os.path.abspath(fullpos.__file__)).parent.parent)
     env = os.environ.copy()
     existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
+    env["PYTHONPATH"] = (
+        f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
+    )
     proc = subprocess.run(
         [sys.executable, "-B", "-c", import_stmt],
         capture_output=True,
@@ -530,7 +638,9 @@ def test_horizontal_advanced_fresh_process_imports_zero_circular_import(import_s
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_horizontal_advanced_fortran_contiguous_and_strided_views_match_c_order(dtype) -> None:
+def test_horizontal_advanced_fortran_contiguous_and_strided_views_match_c_order(
+    dtype,
+) -> None:
     """Verify F-contiguous and strided non-contiguous arrays match C-order across horizontal PyO3 kernels."""
     from fullpos.interpolation.kernels import (
         clip_physical_field_kernel,
@@ -589,11 +699,15 @@ def test_horizontal_advanced_fortran_contiguous_and_strided_views_match_c_order(
     rh_raw = rng.uniform(-0.2, 1.3, size=shape).astype(dtype)
     lsm = (rng.uniform(0.0, 1.0, size=shape) > 0.4).astype(dtype)
     np.testing.assert_array_equal(
-        clip_physical_field_kernel(np.asfortranarray(rh_raw), "rh", lsm=np.asfortranarray(lsm)),
+        clip_physical_field_kernel(
+            np.asfortranarray(rh_raw), "rh", lsm=np.asfortranarray(lsm)
+        ),
         clip_physical_field_kernel(rh_raw, "rh", lsm=lsm),
     )
     np.testing.assert_array_equal(
-        fphor12_clip_kernel(np.asfortranarray(rh_raw), korr=3, default_min=0.0, default_max=1.0),
+        fphor12_clip_kernel(
+            np.asfortranarray(rh_raw), korr=3, default_min=0.0, default_max=1.0
+        ),
         fphor12_clip_kernel(rh_raw, korr=3, default_min=0.0, default_max=1.0),
     )
 
@@ -604,7 +718,9 @@ def test_horizontal_advanced_fortran_contiguous_and_strided_views_match_c_order(
     qs = (q2m * 1.05).astype(dtype)
     z0m = np.full(shape, 0.05, dtype=dtype)
     z0h = np.full(shape, 0.005, dtype=dtype)
-    ref_ach = diagnose_surface_achmt_kernel(t2m, q2m, u_l, v_l, ts, qs, z0m, z0h, p_surf=sp)
+    ref_ach = diagnose_surface_achmt_kernel(
+        t2m, q2m, u_l, v_l, ts, qs, z0m, z0h, p_surf=sp
+    )
     for_ach = diagnose_surface_achmt_kernel(
         np.asfortranarray(t2m),
         np.asfortranarray(q2m),
@@ -626,7 +742,10 @@ def test_horizontal_advanced_fortran_contiguous_and_strided_views_match_c_order(
     sa = np.sin(ang).astype(dtype)
     ru_ref, rv_ref = rotate_vector_field_kernel(u_l, v_l, ca, sa)
     ru_for, rv_for = rotate_vector_field_kernel(
-        np.asfortranarray(u_l), np.asfortranarray(v_l), np.asfortranarray(ca), np.asfortranarray(sa)
+        np.asfortranarray(u_l),
+        np.asfortranarray(v_l),
+        np.asfortranarray(ca),
+        np.asfortranarray(sa),
     )
     np.testing.assert_array_equal(ru_for, ru_ref)
     np.testing.assert_array_equal(rv_for, rv_ref)
@@ -690,4 +809,3 @@ def test_horizontal_advanced_fortran_contiguous_and_strided_views_match_c_order(
         )
         assert out_f.dtype == dtype
         np.testing.assert_array_equal(out_f, out_c)
-

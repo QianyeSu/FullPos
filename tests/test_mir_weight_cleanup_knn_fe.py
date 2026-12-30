@@ -100,7 +100,9 @@ def test_knn_singleton_snap_and_cressman_fallback_toggle() -> None:
 
 
 def test_knn_sampling_determinism_and_stable_ties() -> None:
-    s_lons_deg = np.array([_chord_lon_deg(1_000.0 * (i + 1)) for i in range(10)], dtype=np.float64)
+    s_lons_deg = np.array(
+        [_chord_lon_deg(1_000.0 * (i + 1)) for i in range(10)], dtype=np.float64
+    )
     s_lats_deg = np.zeros_like(s_lons_deg)
     s_lats = np.deg2rad(s_lats_deg)
     s_lons = np.deg2rad(s_lons_deg)
@@ -203,7 +205,9 @@ def test_fe_ellipsoid_figure_snap_and_weight_cache_parity(tmp_path) -> None:
         semi_minor_axis=wgs_b,
     )
     d_auto = fe_longest_diagonal(grid_ell)
-    d_explicit = fe_longest_diagonal(grid_ell, semi_major_axis=wgs_a, semi_minor_axis=wgs_b)
+    d_explicit = fe_longest_diagonal(
+        grid_ell, semi_major_axis=wgs_a, semi_minor_axis=wgs_b
+    )
     d_sphere = fe_longest_diagonal(
         laea_grid(nx=12, ny=12, dx=50_000.0, dy=50_000.0, lat0=50.0, lon0=10.0)
     )
@@ -222,7 +226,9 @@ def test_fe_ellipsoid_figure_snap_and_weight_cache_parity(tmp_path) -> None:
         semi_major_axis=None,
         semi_minor_axis=wgs_b,
     )
-    assert fe_longest_diagonal(grid_b_only) == pytest.approx(d_explicit, rel=0.0, abs=1.0e-12)
+    assert fe_longest_diagonal(grid_b_only) == pytest.approx(
+        d_explicit, rel=0.0, abs=1.0e-12
+    )
 
     # Non-default planetary earth_radius propagates cleanly into FE figure resolution.
     mars_r = 3_396_200.0
@@ -439,7 +445,9 @@ def test_fe_cache_respects_runtime_prune_eps_and_pruned_nan_parity(tmp_path) -> 
                 weight_prune_epsilon=0.05,
                 missing_mode=m_mode,
             )
-            csr_m = csr_apply_batch(multi_nan, rp_m, ci_m, ws_m, sh_m[1], missing_mode=m_mode)
+            csr_m = csr_apply_batch(
+                multi_nan, rp_m, ci_m, ws_m, sh_m[1], missing_mode=m_mode
+            )
             assert direct_m[0] == pytest.approx(csr_m[0], rel=0.0, abs=1.0e-12)
     finally:
         reset_runtime_config()
@@ -454,9 +462,13 @@ def test_fe_cache_respects_runtime_prune_eps_and_pruned_nan_parity(tmp_path) -> 
         Regridder(irr, tgt_small, method="quadratic12", shape_preserving=True)
     with pytest.raises(ValueError, match="irregular_ll"):
         Regridder(irr, tgt_small, method="quadratic12")
-    field_irr = np.linspace(270.0, 290.0, irr.nlat * irr.nlon).reshape(irr.nlat, irr.nlon)
+    field_irr = np.linspace(270.0, 290.0, irr.nlat * irr.nlon).reshape(
+        irr.nlat, irr.nlon
+    )
     reg_irr = Regridder(irr, tgt_small, method="bilinear")
     irr_fpw = tmp_path / "irregular_bil.fpw"
     reg_irr.save_weights(irr_fpw)
     loaded_irr = load_weights(irr_fpw)
-    np.testing.assert_allclose(reg_irr(field_irr), loaded_irr(field_irr), equal_nan=True)
+    np.testing.assert_allclose(
+        reg_irr(field_irr), loaded_irr(field_irr), equal_nan=True
+    )

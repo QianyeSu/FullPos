@@ -41,8 +41,12 @@ def test_run_pointwise_slabbed_mixed_dask_and_mixed_rank_parity() -> None:
     # (a) Eager xr.DataArray primary + Dask xr.DataArray extra (same shape and lower-rank)
     p_np = np.full((3, 4), 85000.0, dtype=np.float64)
     t_np = np.linspace(270.0, 290.0, 4, dtype=np.float64)
-    p_da = xr.DataArray(p_np, dims=("y", "x"), coords={"y": [0, 1, 2], "x": [0, 1, 2, 3]})
-    t_dask_1d = xr.DataArray(da.from_array(t_np, chunks=(2,)), dims=("x",), coords={"x": [0, 1, 2, 3]})
+    p_da = xr.DataArray(
+        p_np, dims=("y", "x"), coords={"y": [0, 1, 2], "x": [0, 1, 2, 3]}
+    )
+    t_dask_1d = xr.DataArray(
+        da.from_array(t_np, chunks=(2,)), dims=("x",), coords={"x": [0, 1, 2, 3]}
+    )
     t_dask_2d = xr.DataArray(
         da.from_array(np.broadcast_to(t_np, (3, 4)).copy(), chunks=(2, 2)),
         dims=("y", "x"),
@@ -81,7 +85,9 @@ def test_run_pointwise_slabbed_mixed_dask_and_mixed_rank_parity() -> None:
         assert isinstance(lazy_res, xr.DataArray)
         assert is_dask_xarray(lazy_res)
         assert lazy_res.dims == ("y", "x")
-        np.testing.assert_allclose(lazy_res.compute().values, ref_da.values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            lazy_res.compute().values, ref_da.values, rtol=1e-12, atol=1e-12
+        )
 
     # (b) Higher-rank NumPy primary + lower-rank Dask/eager xr.DataArray extra
     out_mixed_lazy = disp_mod.run_pointwise_slabbed(
@@ -100,7 +106,9 @@ def test_run_pointwise_slabbed_mixed_dask_and_mixed_rank_parity() -> None:
     )
     assert is_dask_array(out_mixed_lazy)
     assert isinstance(out_mixed_eager, np.ndarray)
-    np.testing.assert_allclose(out_mixed_lazy.compute(), ref_da.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_mixed_lazy.compute(), ref_da.values, rtol=1e-12, atol=1e-12
+    )
     np.testing.assert_allclose(out_mixed_eager, ref_da.values, rtol=1e-12, atol=1e-12)
 
     # (c) Lower-rank xr.DataArray primary + higher-rank NumPy extra
@@ -126,13 +134,17 @@ def test_run_pointwise_slabbed_mixed_dask_and_mixed_rank_parity() -> None:
         sat_eager_da_dask = mt.diagnose_satur(p_da, t_dask_1d)
         assert isinstance(sat_eager_da_dask, xr.DataArray)
         assert is_dask_xarray(sat_eager_da_dask)
-        np.testing.assert_allclose(sat_eager_da_dask.compute().values, sat_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            sat_eager_da_dask.compute().values, sat_ref, rtol=1e-12, atol=1e-12
+        )
 
         # (d2) 0D scalar primary + 2D Dask extra
         sat_scalar_dask = mt.diagnose_satur(85000.0, t_dask_2d)
         assert isinstance(sat_scalar_dask, xr.DataArray)
         assert is_dask_xarray(sat_scalar_dask)
-        np.testing.assert_allclose(sat_scalar_dask.compute().values, sat_ref, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            sat_scalar_dask.compute().values, sat_ref, rtol=1e-12, atol=1e-12
+        )
 
     # (d3) 2D Dask + 1D eager & 2D Dask + 0D scalar eager
     out_2d_1d = disp_mod.run_pointwise_slabbed(
@@ -151,8 +163,12 @@ def test_run_pointwise_slabbed_mixed_dask_and_mixed_rank_parity() -> None:
     )
     assert isinstance(out_2d_1d, xr.DataArray) and is_dask_xarray(out_2d_1d)
     assert isinstance(out_2d_0d, xr.DataArray) and is_dask_xarray(out_2d_0d)
-    np.testing.assert_allclose(out_2d_1d.compute().values, p_np + t_np + t_np, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(out_2d_0d.compute().values, p_np + t_np + 0.5, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_2d_1d.compute().values, p_np + t_np + t_np, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        out_2d_0d.compute().values, p_np + t_np + 0.5, rtol=1e-12, atol=1e-12
+    )
 
     # (e) Mapping chunks rejected when no full-rank DataArray covers broadcast shape
     with pytest.raises(TypeError, match="DataArray"):
@@ -172,15 +188,27 @@ def test_run_pointwise_slabbed_mixed_dask_and_mixed_rank_parity() -> None:
 
 
 def test_diagnose_lightning_rejects_negative_and_float_indices_eager_and_dask() -> None:
-    if not _has_native("StreamingLightningAccumulator") or not _has_native("physics_diagnose_lightning"):
+    if not _has_native("StreamingLightningAccumulator") or not _has_native(
+        "physics_diagnose_lightning"
+    ):
         pytest.skip("compiled lightning native bindings not available")
 
     nlev, ny, nx = 4, 2, 2
-    p = np.broadcast_to(np.linspace(30000.0, 95000.0, nlev)[:, None, None], (nlev, ny, nx)).copy()
-    ph = np.broadcast_to(np.linspace(25000.0, 100000.0, nlev + 1)[:, None, None], (nlev + 1, ny, nx)).copy()
-    geoh = np.broadcast_to(np.linspace(100000.0, 0.0, nlev + 1)[:, None, None], (nlev + 1, ny, nx)).copy()
-    geof = np.broadcast_to(np.linspace(90000.0, 5000.0, nlev)[:, None, None], (nlev, ny, nx)).copy()
-    t = np.broadcast_to(np.linspace(240.0, 290.0, nlev)[:, None, None], (nlev, ny, nx)).copy()
+    p = np.broadcast_to(
+        np.linspace(30000.0, 95000.0, nlev)[:, None, None], (nlev, ny, nx)
+    ).copy()
+    ph = np.broadcast_to(
+        np.linspace(25000.0, 100000.0, nlev + 1)[:, None, None], (nlev + 1, ny, nx)
+    ).copy()
+    geoh = np.broadcast_to(
+        np.linspace(100000.0, 0.0, nlev + 1)[:, None, None], (nlev + 1, ny, nx)
+    ).copy()
+    geof = np.broadcast_to(
+        np.linspace(90000.0, 5000.0, nlev)[:, None, None], (nlev, ny, nx)
+    ).copy()
+    t = np.broadcast_to(
+        np.linspace(240.0, 290.0, nlev)[:, None, None], (nlev, ny, nx)
+    ).copy()
     plu = np.full((nlev, ny, nx), 1e-4, dtype=np.float64)
     pmfu = np.full((nlev, ny, nx), 0.05, dtype=np.float64)
     pfplcl = np.full((nlev + 1, ny, nx), 1e-4, dtype=np.float64)
@@ -196,29 +224,93 @@ def test_diagnose_lightning_rejects_negative_and_float_indices_eager_and_dask() 
     bad_bool = np.ones((ny, nx), dtype=bool)
 
     ref_ok = convection.diagnose_lightning(
-        p, ph, geoh, geof, t, plu, pmfu, pfplcl, pfplcn, pgaw, cape,
-        ldcum, ldland, good_idx, good_idx, axis=0,
+        p,
+        ph,
+        geoh,
+        geof,
+        t,
+        plu,
+        pmfu,
+        pfplcl,
+        pfplcn,
+        pgaw,
+        cape,
+        ldcum,
+        ldland,
+        good_idx,
+        good_idx,
+        axis=0,
     )
     lazy_ok = convection.diagnose_lightning(
-        da.from_array(p, chunks=(nlev, 1, 2)), ph, geoh, geof, t, plu, pmfu, pfplcl, pfplcn, pgaw, cape,
-        ldcum, ldland, da.from_array(good_idx.astype(np.int64), chunks=(1, 2)), good_idx, axis=0,
+        da.from_array(p, chunks=(nlev, 1, 2)),
+        ph,
+        geoh,
+        geof,
+        t,
+        plu,
+        pmfu,
+        pfplcl,
+        pfplcn,
+        pgaw,
+        cape,
+        ldcum,
+        ldland,
+        da.from_array(good_idx.astype(np.int64), chunks=(1, 2)),
+        good_idx,
+        axis=0,
     )
     np.testing.assert_allclose(
-        lazy_ok["flash_total"].compute(), ref_ok["flash_total"], rtol=1e-12, atol=1e-12, equal_nan=True
+        lazy_ok["flash_total"].compute(),
+        ref_ok["flash_total"],
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
     )
 
-    for kc_val, exc_cls in ((bad_neg, ValueError), (bad_flt, TypeError), (bad_bool, TypeError)):
+    for kc_val, exc_cls in (
+        (bad_neg, ValueError),
+        (bad_flt, TypeError),
+        (bad_bool, TypeError),
+    ):
         with pytest.raises(exc_cls):
             convection.diagnose_lightning(
-                p, ph, geoh, geof, t, plu, pmfu, pfplcl, pfplcn, pgaw, cape,
-                ldcum, ldland, kc_val, good_idx, axis=0,
+                p,
+                ph,
+                geoh,
+                geof,
+                t,
+                plu,
+                pmfu,
+                pfplcl,
+                pfplcn,
+                pgaw,
+                cape,
+                ldcum,
+                ldland,
+                kc_val,
+                good_idx,
+                axis=0,
             )
         p_d = da.from_array(p, chunks=(nlev, 1, 2))
         kc_d = da.from_array(kc_val, chunks=(1, 2))
         with pytest.raises(exc_cls):
             res_d = convection.diagnose_lightning(
-                p_d, ph, geoh, geof, t, plu, pmfu, pfplcl, pfplcn, pgaw, cape,
-                ldcum, ldland, kc_d, good_idx, axis=0,
+                p_d,
+                ph,
+                geoh,
+                geof,
+                t,
+                plu,
+                pmfu,
+                pfplcl,
+                pfplcn,
+                pgaw,
+                cape,
+                ldcum,
+                ldland,
+                kc_d,
+                good_idx,
+                axis=0,
             )
             res_d["flash_total"].compute()
 
@@ -293,10 +385,16 @@ def test_surface_clip_physical_fields_aux_slabbing_and_chunk_validation() -> Non
     arr = np.linspace(-0.2, 1.2, 24, dtype=np.float64).reshape((6, 4))
     lsm_col = np.array([[1.0], [0.0], [1.0], [0.0], [1.0], [0.0]], dtype=np.float64)
     lsm_full = np.broadcast_to(lsm_col, (6, 4)).copy()
-    ts_col = np.array([[270.0], [275.0], [271.0], [280.0], [269.0], [290.0]], dtype=np.float64)
+    ts_col = np.array(
+        [[270.0], [275.0], [271.0], [280.0], [269.0], [290.0]], dtype=np.float64
+    )
 
-    ref_col = surface.clip_physical_fields(arr, "snow", lsm=lsm_col, surface_temperature=ts_col, chunk_size=None)
-    got_col = surface.clip_physical_fields(arr, "snow", lsm=lsm_col, surface_temperature=ts_col, chunk_size=2)
+    ref_col = surface.clip_physical_fields(
+        arr, "snow", lsm=lsm_col, surface_temperature=ts_col, chunk_size=None
+    )
+    got_col = surface.clip_physical_fields(
+        arr, "snow", lsm=lsm_col, surface_temperature=ts_col, chunk_size=2
+    )
     np.testing.assert_allclose(got_col, ref_col, rtol=1e-12, atol=1e-12, equal_nan=True)
 
     # Same-shape aux must honor chunk_size slabbing & validate chunk_size=0
@@ -313,7 +411,10 @@ def test_surface_clip_physical_fields_aux_slabbing_and_chunk_validation() -> Non
         got_full = surface.clip_physical_fields(arr, "snow", lsm=lsm_full, chunk_size=2)
     assert len(seen_shapes) == 3
     assert all(s == (2, 4) for s in seen_shapes)
-    np.testing.assert_allclose(got_full, surface.clip_physical_fields(arr, "snow", lsm=lsm_full, chunk_size=None))
+    np.testing.assert_allclose(
+        got_full,
+        surface.clip_physical_fields(arr, "snow", lsm=lsm_full, chunk_size=None),
+    )
 
     # chunk_size=0 must raise ValueError across 1D, singleton-leading, 2D, and Dask inputs
     for bad_cs in (0, -1, True):
@@ -322,22 +423,36 @@ def test_surface_clip_physical_fields_aux_slabbing_and_chunk_validation() -> Non
         with pytest.raises(ValueError):
             surface.clip_physical_fields(xr.Dataset(), chunk_size=bad_cs)
         with pytest.raises(ValueError):
-            surface.clip_physical_fields(np.array([0.0, 0.5, 1.0]), "rh", chunk_size=bad_cs)
+            surface.clip_physical_fields(
+                np.array([0.0, 0.5, 1.0]), "rh", chunk_size=bad_cs
+            )
         with pytest.raises(ValueError):
-            surface.clip_physical_fields(np.array([[0.0, 0.5, 1.0]]), "rh", chunk_size=bad_cs)
+            surface.clip_physical_fields(
+                np.array([[0.0, 0.5, 1.0]]), "rh", chunk_size=bad_cs
+            )
         with pytest.raises(ValueError):
             surface.clip_physical_fields(arr, "snow", lsm=lsm_full, chunk_size=bad_cs)
         with pytest.raises(ValueError):
-            surface.clip_physical_fields(da.from_array(arr, chunks=(3, 4)), "rh", chunk_size=bad_cs)
+            surface.clip_physical_fields(
+                da.from_array(arr, chunks=(3, 4)), "rh", chunk_size=bad_cs
+            )
 
         ones_1d = np.array([280.0, 285.0])
         ones_sing = np.ones((1, 3), dtype=np.float64)
         with pytest.raises(ValueError):
-            surface.correct_surface_orography(ones_1d, ones_1d + 10.0, t2m=ones_1d, chunk_size=bad_cs)
+            surface.correct_surface_orography(
+                ones_1d, ones_1d + 10.0, t2m=ones_1d, chunk_size=bad_cs
+            )
         with pytest.raises(ValueError):
             surface.diagnose_surface_achmt(
-                ones_sing, ones_sing * 0.01, ones_sing * 3.0, ones_sing,
-                ones_sing, ones_sing * 0.01, ones_sing * 0.01, ones_sing * 0.001,
+                ones_sing,
+                ones_sing * 0.01,
+                ones_sing * 3.0,
+                ones_sing,
+                ones_sing,
+                ones_sing * 0.01,
+                ones_sing * 0.01,
+                ones_sing * 0.001,
                 chunk_size=bad_cs,
             )
         with pytest.raises(ValueError):
@@ -347,7 +462,9 @@ def test_surface_clip_physical_fields_aux_slabbing_and_chunk_validation() -> Non
         with pytest.raises(ValueError):
             surface.modify_precipitation_field(np.ones((4, 8)), chunk_size=bad_cs)
         with pytest.raises(ValueError):
-            surface.modify_precipitation_field(da.from_array(np.ones((4, 8)), chunks=(4, 8)), chunk_size=bad_cs)
+            surface.modify_precipitation_field(
+                da.from_array(np.ones((4, 8)), chunks=(4, 8)), chunk_size=bad_cs
+            )
         if _has_native("diagnose_sim_ref_max"):
             with pytest.raises(ValueError):
                 surface.diagnose_sim_ref_max(
@@ -370,94 +487,172 @@ def test_surface_broadcast_and_dim_alignment_bugs() -> None:
 
     ach_ref = surface.diagnose_surface_achmt(
         np.broadcast_to(t_1d_da.values, (3, 4)).copy(),
-        q_2d_np, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
+        q_2d_np,
+        u_1d,
+        v_1d,
+        ts_1d,
+        qs_1d,
+        z0m_1d,
+        z0h_1d,
     )
     ach_mixed = surface.diagnose_surface_achmt(
-        t_1d_da, q_2d_np, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
+        t_1d_da,
+        q_2d_np,
+        u_1d,
+        v_1d,
+        ts_1d,
+        qs_1d,
+        z0m_1d,
+        z0h_1d,
     )
     assert isinstance(ach_mixed, dict)
     assert ach_mixed["t2m"].shape == (3, 4)
     np.testing.assert_allclose(ach_mixed["t2m"], ach_ref["t2m"], rtol=1e-12, atol=1e-12)
 
     ach_mixed_dask = surface.diagnose_surface_achmt(
-        t_1d_da, da.from_array(q_2d_np, chunks=(2, 2)), u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
+        t_1d_da,
+        da.from_array(q_2d_np, chunks=(2, 2)),
+        u_1d,
+        v_1d,
+        ts_1d,
+        qs_1d,
+        z0m_1d,
+        z0h_1d,
     )
     assert is_dask_array(ach_mixed_dask["t2m"])
-    np.testing.assert_allclose(ach_mixed_dask["t2m"].compute(), ach_ref["t2m"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        ach_mixed_dask["t2m"].compute(), ach_ref["t2m"], rtol=1e-12, atol=1e-12
+    )
 
     # Unknown-chunk Dask DataArray preserves Dataset / DataArray wrapping
     mask_y = da.from_array(np.ones(3, dtype=bool), chunks=2)
-    unk_2d = da.from_array(np.broadcast_to(t_1d_da.values, (3, 4)).copy(), chunks=(2, 2))[mask_y, :]
+    unk_2d = da.from_array(
+        np.broadcast_to(t_1d_da.values, (3, 4)).copy(), chunks=(2, 2)
+    )[mask_y, :]
     t_unk_da = xr.DataArray(unk_2d, dims=("y", "x"))
     q_1d = np.full((4,), 0.008)
     q_1d_da = xr.DataArray(q_1d, dims=("x",))
     ach_unk_ref = surface.diagnose_surface_achmt(
         np.broadcast_to(t_1d_da.values, (3, 4)).copy(),
-        q_1d, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
+        q_1d,
+        u_1d,
+        v_1d,
+        ts_1d,
+        qs_1d,
+        z0m_1d,
+        z0h_1d,
     )
     ach_unk_ds = surface.diagnose_surface_achmt(
-        t_unk_da, q_1d_da, u_1d, v_1d, ts_1d, qs_1d, z0m_1d, z0h_1d,
+        t_unk_da,
+        q_1d_da,
+        u_1d,
+        v_1d,
+        ts_1d,
+        qs_1d,
+        z0m_1d,
+        z0h_1d,
     )
     assert isinstance(ach_unk_ds, dict)
     assert isinstance(ach_unk_ds["t2m"], xr.DataArray)
     assert is_dask_xarray(ach_unk_ds["t2m"])
-    np.testing.assert_allclose(ach_unk_ds["t2m"].data.compute(), ach_unk_ref["t2m"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        ach_unk_ds["t2m"].data.compute(), ach_unk_ref["t2m"], rtol=1e-12, atol=1e-12
+    )
 
     # 2. diagnose_simulated_reflectivity: 1D t + 2D p (NumPy, DA, Dask) + size/coord validation
     if _has_native("diagnose_simulated_reflectivity"):
         t_1d = np.full((4,), 275.0)
-        p_2d = np.broadcast_to(np.array([50000.0, 70000.0, 90000.0])[:, None], (3, 4)).copy()
+        p_2d = np.broadcast_to(
+            np.array([50000.0, 70000.0, 90000.0])[:, None], (3, 4)
+        ).copy()
         q_2d = np.full((3, 4), 0.008)
         qr_2d = np.full((3, 4), 2e-4)
         ref_refl = surface.diagnose_simulated_reflectivity(
-            np.broadcast_to(t_1d, (3, 4)).copy(), p_2d, specific_humidity=q_2d, rain=qr_2d,
+            np.broadcast_to(t_1d, (3, 4)).copy(),
+            p_2d,
+            specific_humidity=q_2d,
+            rain=qr_2d,
         )
         got_np_bcast = surface.diagnose_simulated_reflectivity(
-            t_1d, p_2d, specific_humidity=q_2d, rain=qr_2d, chunk_size=2,
+            t_1d,
+            p_2d,
+            specific_humidity=q_2d,
+            rain=qr_2d,
+            chunk_size=2,
         )
         assert got_np_bcast["simr"].shape == (3, 4)
-        np.testing.assert_allclose(got_np_bcast["simr"], ref_refl["simr"], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            got_np_bcast["simr"], ref_refl["simr"], rtol=1e-12, atol=1e-12
+        )
 
         t_da_1d = xr.DataArray(t_1d, dims=("x",))
         got_da_np = surface.diagnose_simulated_reflectivity(
-            t_da_1d, p_2d, specific_humidity=q_2d, rain=qr_2d,
+            t_da_1d,
+            p_2d,
+            specific_humidity=q_2d,
+            rain=qr_2d,
         )
         assert isinstance(got_da_np, dict)
         assert got_da_np["simr"].shape == (3, 4)
-        np.testing.assert_allclose(got_da_np["simr"], ref_refl["simr"], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            got_da_np["simr"], ref_refl["simr"], rtol=1e-12, atol=1e-12
+        )
 
         got_da_dask = surface.diagnose_simulated_reflectivity(
-            t_da_1d, da.from_array(p_2d, chunks=(2, 2)), specific_humidity=q_2d, rain=qr_2d,
+            t_da_1d,
+            da.from_array(p_2d, chunks=(2, 2)),
+            specific_humidity=q_2d,
+            rain=qr_2d,
         )
         assert is_dask_array(got_da_dask["simr"])
-        np.testing.assert_allclose(got_da_dask["simr"].compute(), ref_refl["simr"], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            got_da_dask["simr"].compute(), ref_refl["simr"], rtol=1e-12, atol=1e-12
+        )
 
         t_unk_refl = xr.DataArray(
-            da.from_array(np.broadcast_to(t_1d, (3, 4)).copy(), chunks=(2, 2))[mask_y, :],
+            da.from_array(np.broadcast_to(t_1d, (3, 4)).copy(), chunks=(2, 2))[
+                mask_y, :
+            ],
             dims=("y", "x"),
         )
         p_unk = da.from_array(p_2d, chunks=(2, 2))[mask_y, :]
         q_1d_refl = np.full((4,), 0.008)
         qr_1d_refl = np.full((4,), 2e-4)
         ref_unk_refl = surface.diagnose_simulated_reflectivity(
-            np.broadcast_to(t_1d, (3, 4)).copy(), p_2d, specific_humidity=q_1d_refl, rain=qr_1d_refl, units="mm/h",
+            np.broadcast_to(t_1d, (3, 4)).copy(),
+            p_2d,
+            specific_humidity=q_1d_refl,
+            rain=qr_1d_refl,
+            units="mm/h",
         )
         got_unk_refl = surface.diagnose_simulated_reflectivity(
-            t_unk_refl, p_unk, specific_humidity=q_1d_refl, rain=qr_1d_refl, units="mm/h",
+            t_unk_refl,
+            p_unk,
+            specific_humidity=q_1d_refl,
+            rain=qr_1d_refl,
+            units="mm/h",
         )
         assert isinstance(got_unk_refl, xr.DataArray)
         assert is_dask_xarray(got_unk_refl)
-        np.testing.assert_allclose(got_unk_refl.data.compute(), ref_unk_refl, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            got_unk_refl.data.compute(), ref_unk_refl, rtol=1e-12, atol=1e-12
+        )
 
         # Size and coordinate mismatches on DataArrays must raise ValueError
         t_yx = xr.DataArray(
-            np.full((2, 3), 275.0), dims=("y", "x"), coords={"y": [0, 1], "x": [0, 1, 2]}
+            np.full((2, 3), 275.0),
+            dims=("y", "x"),
+            coords={"y": [0, 1], "x": [0, 1, 2]},
         )
         p_swapped = xr.DataArray(
-            np.full((3, 2), 85000.0), dims=("y", "x"), coords={"y": [0, 1, 2], "x": [0, 1]}
+            np.full((3, 2), 85000.0),
+            dims=("y", "x"),
+            coords={"y": [0, 1, 2], "x": [0, 1]},
         )
         p_bad_coord = xr.DataArray(
-            np.full((2, 3), 85000.0), dims=("y", "x"), coords={"y": [0, 1], "x": [10, 20, 30]}
+            np.full((2, 3), 85000.0),
+            dims=("y", "x"),
+            coords={"y": [0, 1], "x": [10, 20, 30]},
         )
         with pytest.raises(ValueError, match="does not match"):
             surface.diagnose_simulated_reflectivity(t_yx, p_swapped)
@@ -469,10 +664,16 @@ def test_surface_broadcast_and_dim_alignment_bugs() -> None:
         refl_da = xr.DataArray(
             np.full((2, 4, 3), 10.0),
             dims=("level", "y", "x"),
-            coords={"level": [0, 1], "y": [10.0, 20.0, 30.0, 40.0], "x": [1.0, 2.0, 3.0]},
+            coords={
+                "level": [0, 1],
+                "y": [10.0, 20.0, 30.0, 40.0],
+                "x": [1.0, 2.0, 3.0],
+            },
         )
         geo_ok = xr.DataArray(
-            np.broadcast_to(np.array([20000.0, 5000.0])[:, None, None], (2, 4, 3)).copy(),
+            np.broadcast_to(
+                np.array([20000.0, 5000.0])[:, None, None], (2, 4, 3)
+            ).copy(),
             dims=("level", "y", "x"),
             coords=refl_da.coords,
         )
@@ -487,11 +688,15 @@ def test_surface_broadcast_and_dim_alignment_bugs() -> None:
         orog_has_vdim = xr.DataArray(np.zeros((2, 4, 3)), dims=("level", "y", "x"))
         orog_bad_size = xr.DataArray(np.zeros((3, 4)), dims=("y", "x"))
         orog_bad_coord = xr.DataArray(
-            np.zeros((4, 3)), dims=("y", "x"), coords={"y": [10.0, 20.0, 30.0, 40.0], "x": [9.0, 8.0, 7.0]}
+            np.zeros((4, 3)),
+            dims=("y", "x"),
+            coords={"y": [10.0, 20.0, 30.0, 40.0], "x": [9.0, 8.0, 7.0]},
         )
         for bad_orog in (orog_bad_dims, orog_has_vdim, orog_bad_size, orog_bad_coord):
             with pytest.raises(ValueError):
-                surface.diagnose_sim_ref_max(refl_da, geopotential=geo_ok, orography=bad_orog)
+                surface.diagnose_sim_ref_max(
+                    refl_da, geopotential=geo_ok, orography=bad_orog
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -503,44 +708,81 @@ def test_masked_regrid_values_dataarray_dataset_and_dask_contract() -> None:
     src_g = "F8"
     tgt_g = "F12"
     nlat, nlon = 16, 32
-    vals = np.linspace(260.0, 300.0, nlat * nlon, dtype=np.float64).reshape((nlat, nlon))
+    vals = np.linspace(260.0, 300.0, nlat * nlon, dtype=np.float64).reshape(
+        (nlat, nlon)
+    )
     vals[2, 5] = np.nan
 
     da_eager = xr.DataArray(
         vals,
         dims=("latitude", "longitude"),
-        coords={"latitude": fp.grid_latitudes(src_g), "longitude": fp.grid_longitudes(src_g)},
+        coords={
+            "latitude": fp.grid_latitudes(src_g),
+            "longitude": fp.grid_longitudes(src_g),
+        },
         name="t2m",
         attrs={"units": "K"},
     )
     da_lazy = da_eager.chunk({"latitude": 8, "longitude": 16})
 
-    ref_da = surface.masked_regrid_data_array(da_eager, source_grid=src_g, target_grid=tgt_g)
-    got_da_eager = surface.masked_regrid_values(da_eager, source_grid=src_g, target_grid=tgt_g)
-    got_da_lazy = surface.masked_regrid_values(da_lazy, source_grid=src_g, target_grid=tgt_g)
+    ref_da = surface.masked_regrid_data_array(
+        da_eager, source_grid=src_g, target_grid=tgt_g
+    )
+    got_da_eager = surface.masked_regrid_values(
+        da_eager, source_grid=src_g, target_grid=tgt_g
+    )
+    got_da_lazy = surface.masked_regrid_values(
+        da_lazy, source_grid=src_g, target_grid=tgt_g
+    )
 
     assert isinstance(got_da_eager, xr.DataArray)
     assert isinstance(got_da_lazy, xr.DataArray)
     assert is_dask_xarray(got_da_lazy)
     assert got_da_eager.dims == ref_da.dims
-    np.testing.assert_allclose(got_da_eager.values, ref_da.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(got_da_lazy.compute().values, ref_da.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_da_eager.values, ref_da.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        got_da_lazy.compute().values,
+        ref_da.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
 
     ds_eager = xr.Dataset({"t2m": da_eager, "aux_1d": ("time", np.array([1.0, 2.0]))})
     ds_lazy = xr.Dataset({"t2m": da_lazy, "aux_1d": ("time", np.array([1.0, 2.0]))})
 
-    got_ds_eager = surface.masked_regrid_values(ds_eager, source_grid=src_g, target_grid=tgt_g)
-    got_ds_lazy = surface.masked_regrid_values(ds_lazy, source_grid=src_g, target_grid=tgt_g)
+    got_ds_eager = surface.masked_regrid_values(
+        ds_eager, source_grid=src_g, target_grid=tgt_g
+    )
+    got_ds_lazy = surface.masked_regrid_values(
+        ds_lazy, source_grid=src_g, target_grid=tgt_g
+    )
     assert isinstance(got_ds_eager, xr.Dataset)
     assert isinstance(got_ds_lazy, xr.Dataset)
     assert is_dask_xarray(got_ds_lazy["t2m"])
     assert "aux_1d" in got_ds_eager.data_vars
-    np.testing.assert_allclose(got_ds_eager["t2m"].values, ref_da.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(got_ds_lazy["t2m"].compute().values, ref_da.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_ds_eager["t2m"].values,
+        ref_da.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        got_ds_lazy["t2m"].compute().values,
+        ref_da.values,
+        rtol=1e-12,
+        atol=1e-12,
+        equal_nan=True,
+    )
 
     got_np = surface.masked_regrid_values(vals, source_grid=src_g, target_grid=tgt_g)
     assert isinstance(got_np, np.ndarray)
-    np.testing.assert_allclose(got_np, ref_da.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_np, ref_da.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -550,17 +792,23 @@ def test_masked_regrid_values_dataarray_dataset_and_dask_contract() -> None:
 
 def test_eddy_diffusivity_resolve_budget_merges_overrides() -> None:
     base = ResourceBudget(max_mem=12345678, clamp_low_ram=True)
-    merged_clamp = eddy_diffusivity._resolve_budget(base, max_mem=None, clamp_low_ram=False)
+    merged_clamp = eddy_diffusivity._resolve_budget(
+        base, max_mem=None, clamp_low_ram=False
+    )
     assert merged_clamp is not None
     assert merged_clamp.max_mem == 12345678
     assert merged_clamp.clamp_low_ram is False
 
-    merged_mem = eddy_diffusivity._resolve_budget(base, max_mem=4096, clamp_low_ram=None)
+    merged_mem = eddy_diffusivity._resolve_budget(
+        base, max_mem=4096, clamp_low_ram=None
+    )
     assert merged_mem is not None
     assert merged_mem.max_mem == 4096
     assert merged_mem.clamp_low_ram is True
 
-    assert eddy_diffusivity._resolve_budget(None, max_mem=None, clamp_low_ram=None) is None
+    assert (
+        eddy_diffusivity._resolve_budget(None, max_mem=None, clamp_low_ram=None) is None
+    )
 
     if _has_native("physics_diagnose_low_level_edr"):
         h = np.array([500.0, 100.0], dtype=np.float64)
@@ -571,7 +819,15 @@ def test_eddy_diffusivity_resolve_budget_merges_overrides() -> None:
             h, wind_speed=ws, edr=edr_in, tke=tke_in, axis=0
         )
         got_edr = eddy_diffusivity.diagnose_low_level_edr(
-            h, wind_speed=ws, edr=edr_in, tke=tke_in, axis=0,
-            budget=base, max_mem=4096, clamp_low_ram=False,
+            h,
+            wind_speed=ws,
+            edr=edr_in,
+            tke=tke_in,
+            axis=0,
+            budget=base,
+            max_mem=4096,
+            clamp_low_ram=False,
         )
-        np.testing.assert_allclose(got_edr, ref_edr, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_edr, ref_edr, rtol=1e-12, atol=1e-12, equal_nan=True
+        )

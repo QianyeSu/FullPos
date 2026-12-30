@@ -29,8 +29,12 @@ SolarZenithConstantsLike = Union["SolarZenithConstants", Mapping[str, float], No
 LiquidEffectiveRadiusConstantsLike = Union[
     "LiquidEffectiveRadiusConstants", Mapping[str, float], None
 ]
-IceEffectiveRadiusConstantsLike = Union["IceEffectiveRadiusConstants", Mapping[str, float], None]
-CdncActivationConstantsLike = Union["CdncActivationConstants", Mapping[str, float], None]
+IceEffectiveRadiusConstantsLike = Union[
+    "IceEffectiveRadiusConstants", Mapping[str, float], None
+]
+CdncActivationConstantsLike = Union[
+    "CdncActivationConstants", Mapping[str, float], None
+]
 
 LIQUID_EFFECTIVE_RADIUS_SCHEMES: tuple[str, ...] = ("pressure", "land_sea", "martin")
 ICE_EFFECTIVE_RADIUS_SCHEMES: tuple[str, ...] = (
@@ -109,7 +113,10 @@ _RAD_MICRO_FIELD_ATTRS: dict[str, dict[str, str]] = {
         "units": "um",
         "long_name": "Diagnosed ice crystal effective radius (AER_CLD/AER_CLCLD)",
     },
-    "pccn": {"units": "cm-3", "long_name": "Liquid cloud condensation nuclei concentration"},
+    "pccn": {
+        "units": "cm-3",
+        "long_name": "Liquid cloud condensation nuclei concentration",
+    },
     "pnice": {"units": "cm-3", "long_name": "Ice crystal number concentration"},
 }
 
@@ -271,7 +278,9 @@ def _resolve_clim_qaer(
                 raise ValueError(
                     f"qaer sequence must contain at least 4 aerosol optical depth fields, got {len(seq)}"
                 )
-            for target, item in zip(("qaer_su", "qaer_ss", "qaer_dd", "qaer_bc"), seq[:4], strict=False):
+            for target, item in zip(
+                ("qaer_su", "qaer_ss", "qaer_dd", "qaer_bc"), seq[:4], strict=False
+            ):
                 if slots[target] is None:
                     slots[target] = item
     missing = [k for k, v in slots.items() if v is None]
@@ -1076,10 +1085,12 @@ class _RadiationMicrophysicsDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> Any:
         """Diagnose cosine of solar zenith angle from variables in this ``Dataset``."""
-        slat_da, lon_da = self._resolve_ds((
-            (sin_lat, ("sin_lat", "pgemu", "gemu"), "sin_lat"),
-            (lon_rad, ("lon_rad", "pgelam", "gelam"), "lon_rad"),
-        ))
+        slat_da, lon_da = self._resolve_ds(
+            (
+                (sin_lat, ("sin_lat", "pgemu", "gemu"), "sin_lat"),
+                (lon_rad, ("lon_rad", "pgelam", "gelam"), "lon_rad"),
+            )
+        )
         return self._call_physics(
             "diagnose_cos_sza",
             slat_da,
@@ -1130,14 +1141,16 @@ class _RadiationMicrophysicsDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> Any:
         """Diagnose liquid effective radius from variables in this ``Dataset``."""
-        p_da, t_da, cc_da, ql_da, qr_da, land_da = self._resolve_ds((
-            (pressure, ("pressure", "p", "pres"), "pressure"),
-            (temperature, ("temperature", "t", "temp"), "temperature"),
-            (cloud_frac, ("cloud_frac", "cc", "a"), "cloud_frac"),
-            (q_liq, ("q_liq", "ql", "clwc"), "q_liq"),
-            (q_rain, ("q_rain", "qr", "crwc"), "q_rain"),
-            (land_frac, ("land_frac", "lsm"), "land_frac"),
-        ))
+        p_da, t_da, cc_da, ql_da, qr_da, land_da = self._resolve_ds(
+            (
+                (pressure, ("pressure", "p", "pres"), "pressure"),
+                (temperature, ("temperature", "t", "temp"), "temperature"),
+                (cloud_frac, ("cloud_frac", "cc", "a"), "cloud_frac"),
+                (q_liq, ("q_liq", "ql", "clwc"), "q_liq"),
+                (q_rain, ("q_rain", "qr", "crwc"), "q_rain"),
+                (land_frac, ("land_frac", "lsm"), "land_frac"),
+            )
+        )
         return self._call_physics(
             "diagnose_liquid_effective_radius",
             p_da,
@@ -1191,14 +1204,16 @@ class _RadiationMicrophysicsDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> Any:
         """Diagnose ice effective radius from variables in this ``Dataset``."""
-        p_da, t_da, cc_da, qi_da, qs_da, slat_da = self._resolve_ds((
-            (pressure, ("pressure", "p", "pres"), "pressure"),
-            (temperature, ("temperature", "t", "temp"), "temperature"),
-            (cloud_frac, ("cloud_frac", "cc", "a"), "cloud_frac"),
-            (q_ice, ("q_ice", "qi", "ciwc"), "q_ice"),
-            (q_snow, ("q_snow", "qs", "cswc"), "q_snow"),
-            (sin_lat, ("sin_lat", "pgemu", "gemu"), "sin_lat"),
-        ))
+        p_da, t_da, cc_da, qi_da, qs_da, slat_da = self._resolve_ds(
+            (
+                (pressure, ("pressure", "p", "pres"), "pressure"),
+                (temperature, ("temperature", "t", "temp"), "temperature"),
+                (cloud_frac, ("cloud_frac", "cc", "a"), "cloud_frac"),
+                (q_ice, ("q_ice", "qi", "ciwc"), "q_ice"),
+                (q_snow, ("q_snow", "qs", "cswc"), "q_snow"),
+                (sin_lat, ("sin_lat", "pgemu", "gemu"), "sin_lat"),
+            )
+        )
         return self._call_physics(
             "diagnose_ice_effective_radius",
             p_da,
@@ -1253,23 +1268,33 @@ class _RadiationMicrophysicsDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Diagnose prognostic CDNC/IN activation from variables in this ``Dataset``."""
-        t_da, p_da, pl_da, pi_da, pa_da = self._resolve_ds((
-            (pt, ("pt", "t", "temperature", "temp"), "pt"),
-            (pap, ("pap", "p", "pressure", "pres"), "pap"),
-            (pl, ("pl", "ql", "q_liq", "clwc"), "pl"),
-            (pi, ("pi", "qi", "q_ice", "ciwc"), "pi"),
-            (pa, ("pa", "cc", "cloud_frac", "a"), "pa"),
-        ))
+        t_da, p_da, pl_da, pi_da, pa_da = self._resolve_ds(
+            (
+                (pt, ("pt", "t", "temperature", "temp"), "pt"),
+                (pap, ("pap", "p", "pressure", "pres"), "pap"),
+                (pl, ("pl", "ql", "q_liq", "clwc"), "pl"),
+                (pi, ("pi", "qi", "q_ice", "ciwc"), "pi"),
+                (pa, ("pa", "cc", "cloud_frac", "a"), "pa"),
+            )
+        )
         if species is None:
-            ss_da, om_da, bc_da, su_da, du_da = self._resolve_ds((
-                (aero_ss, ("aero_ss", "ss", "ss1"), "aero_ss"),
-                (aero_om, ("aero_om", "om", "om_phil"), "aero_om"),
-                (aero_bc, ("aero_bc", "bc", "bc_phil"), "aero_bc"),
-                (aero_su, ("aero_su", "su"), "aero_su"),
-                (aero_du, ("aero_du", "du", "dd", "dd1"), "aero_du"),
-            ))
+            ss_da, om_da, bc_da, su_da, du_da = self._resolve_ds(
+                (
+                    (aero_ss, ("aero_ss", "ss", "ss1"), "aero_ss"),
+                    (aero_om, ("aero_om", "om", "om_phil"), "aero_om"),
+                    (aero_bc, ("aero_bc", "bc", "bc_phil"), "aero_bc"),
+                    (aero_su, ("aero_su", "su"), "aero_su"),
+                    (aero_du, ("aero_du", "du", "dd", "dd1"), "aero_du"),
+                )
+            )
         else:
-            ss_da, om_da, bc_da, su_da, du_da = aero_ss, aero_om, aero_bc, aero_su, aero_du
+            ss_da, om_da, bc_da, su_da, du_da = (
+                aero_ss,
+                aero_om,
+                aero_bc,
+                aero_su,
+                aero_du,
+            )
         return self._call_physics(
             "diagnose_cdnc_activation",
             t_da,
@@ -1330,22 +1355,26 @@ class _RadiationMicrophysicsDatasetMixin:
         policy: PlannerPolicy | Mapping[str, Any] | str | None = None,
     ) -> dict[str, Any]:
         """Diagnose climatological-AOD CDNC/IN activation from variables in this ``Dataset``."""
-        ph_da, p_da, t_da, q_da, pl_da, pi_da, pa_da = self._resolve_ds((
-            (paph, ("paph", "p_half", "ph"), "paph"),
-            (pap, ("pap", "p", "pressure", "pres"), "pap"),
-            (pt, ("pt", "t", "temperature", "temp"), "pt"),
-            (pq, ("pq", "q", "specific_humidity", "hus"), "pq"),
-            (pl, ("pl", "ql", "q_liq", "clwc"), "pl"),
-            (pi, ("pi", "qi", "q_ice", "ciwc"), "pi"),
-            (pa, ("pa", "cc", "cloud_frac", "a"), "pa"),
-        ))
+        ph_da, p_da, t_da, q_da, pl_da, pi_da, pa_da = self._resolve_ds(
+            (
+                (paph, ("paph", "p_half", "ph"), "paph"),
+                (pap, ("pap", "p", "pressure", "pres"), "pap"),
+                (pt, ("pt", "t", "temperature", "temp"), "pt"),
+                (pq, ("pq", "q", "specific_humidity", "hus"), "pq"),
+                (pl, ("pl", "ql", "q_liq", "clwc"), "pl"),
+                (pi, ("pi", "qi", "q_ice", "ciwc"), "pi"),
+                (pa, ("pa", "cc", "cloud_frac", "a"), "pa"),
+            )
+        )
         if qaer is None:
-            qsu_da, qss_da, qdd_da, qbc_da = self._resolve_ds((
-                (qaer_su, ("qaer_su", "su_om"), "qaer_su"),
-                (qaer_ss, ("qaer_ss",), "qaer_ss"),
-                (qaer_dd, ("qaer_dd",), "qaer_dd"),
-                (qaer_bc, ("qaer_bc",), "qaer_bc"),
-            ))
+            qsu_da, qss_da, qdd_da, qbc_da = self._resolve_ds(
+                (
+                    (qaer_su, ("qaer_su", "su_om"), "qaer_su"),
+                    (qaer_ss, ("qaer_ss",), "qaer_ss"),
+                    (qaer_dd, ("qaer_dd",), "qaer_dd"),
+                    (qaer_bc, ("qaer_bc",), "qaer_bc"),
+                )
+            )
         else:
             qsu_da, qss_da, qdd_da, qbc_da = qaer_su, qaer_ss, qaer_dd, qaer_bc
         return self._call_physics(

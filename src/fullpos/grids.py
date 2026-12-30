@@ -56,7 +56,9 @@ def _get_opt_float(mapping: Mapping[str, Any], *keys: str) -> float | None:
     return None if val is None else float(val)
 
 
-def _get_float(mapping: Mapping[str, Any], *keys: str, default: float | None = None) -> float:
+def _get_float(
+    mapping: Mapping[str, Any], *keys: str, default: float | None = None
+) -> float:
     val = _first_non_none(mapping, *keys)
     if val is not None:
         return float(val)
@@ -214,8 +216,12 @@ class RegularLatLonGrid:
             "GRIB_Ny": int(self.nlat),
             "GRIB_latitudeOfFirstGridPointInDegrees": float(lats[0]),
             "GRIB_latitudeOfLastGridPointInDegrees": float(lats[-1]),
-            "GRIB_longitudeOfFirstGridPointInDegrees": _normalize_grib_lon(float(lons[0])),
-            "GRIB_longitudeOfLastGridPointInDegrees": _normalize_grib_lon(float(lons[-1])),
+            "GRIB_longitudeOfFirstGridPointInDegrees": _normalize_grib_lon(
+                float(lons[0])
+            ),
+            "GRIB_longitudeOfLastGridPointInDegrees": _normalize_grib_lon(
+                float(lons[-1])
+            ),
             "GRIB_iScansNegatively": 1 if (lons.size > 1 and lons[-1] < lons[0]) else 0,
             "GRIB_jScansPositively": 1 if (lats.size > 1 and lats[-1] > lats[0]) else 0,
         }
@@ -332,7 +338,9 @@ def regular_latlon_grid(
         lat_arr = 90.0 - np.arange(n_lat_intervals + 1, dtype=np.float64) * eff_lat_step
         lat_arr[-1] = -90.0
     else:
-        lat_arr = 90.0 - (np.arange(n_lat_intervals, dtype=np.float64) + 0.5) * eff_lat_step
+        lat_arr = (
+            90.0 - (np.arange(n_lat_intervals, dtype=np.float64) + 0.5) * eff_lat_step
+        )
     lon_arr = float(lon_start) + np.arange(nlon, dtype=np.float64) * eff_lon_step
 
     if name is None:
@@ -395,7 +403,9 @@ def irregular_latlon_grid(
     lat_arr = np.asarray(latitudes, dtype=np.float64).reshape(-1)
     lon_arr = np.asarray(longitudes, dtype=np.float64).reshape(-1)
     if lat_arr.size < 2 or lon_arr.size < 2:
-        raise ValueError("irregular lat/lon grid requires at least 2 latitudes and 2 longitudes")
+        raise ValueError(
+            "irregular lat/lon grid requires at least 2 latitudes and 2 longitudes"
+        )
     if not (np.all(np.isfinite(lat_arr)) and np.all(np.isfinite(lon_arr))):
         raise ValueError("irregular lat/lon coordinates must be finite")
     if np.any(lat_arr < -90.0) or np.any(lat_arr > 90.0):
@@ -429,7 +439,9 @@ def is_irregular_latlon_grid(spec) -> bool:
                 parsed = parse_grid(stripped)
             except ValueError:
                 return False
-            return isinstance(parsed, RegularLatLonGrid) and parsed.kind == "irregular_ll"
+            return (
+                isinstance(parsed, RegularLatLonGrid) and parsed.kind == "irregular_ll"
+            )
         return stripped.lower() in {"irregular_ll", "irregular_latlon"}
     if isinstance(spec, Mapping):
         kind = str(spec.get("type", spec.get("grid_type", ""))).strip().lower()
@@ -443,7 +455,9 @@ def _regular_latlon_axes_ro(grid: RegularLatLonGrid) -> tuple[np.ndarray, np.nda
         lats = np.asarray(grid.latitudes, dtype=np.float64)
     else:
         assert grid.lat_step is not None
-        lats = 90.0 - (np.arange(grid.nlat, dtype=np.float64) + 0.5) * float(grid.lat_step)
+        lats = 90.0 - (np.arange(grid.nlat, dtype=np.float64) + 0.5) * float(
+            grid.lat_step
+        )
     if grid.longitudes is not None:
         lons = np.asarray(grid.longitudes, dtype=np.float64)
     else:
@@ -490,16 +504,25 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
     if isinstance(spec, Mapping):
         if "family" in spec:
             parsed_gribx = _from_gribx_grid_spec(spec)
-            if not isinstance(parsed_gribx, RegularLatLonGrid) or parsed_gribx.kind != "regular_ll":
+            if (
+                not isinstance(parsed_gribx, RegularLatLonGrid)
+                or parsed_gribx.kind != "regular_ll"
+            ):
                 raise ValueError(
                     f"expected regular_ll gribx grid_spec, got {type(parsed_gribx).__name__}"
                 )
             return parsed_gribx
-        kind = str(spec.get("type", spec.get("grid_type", ""))).strip().lower().replace("-", "_")
+        kind = (
+            str(spec.get("type", spec.get("grid_type", "")))
+            .strip()
+            .lower()
+            .replace("-", "_")
+        )
         if kind not in {"regular_ll", "latlon", "regular_latlon", ""}:
             raise ValueError(f"unsupported regular lat/lon grid mapping type: {kind!r}")
         if (
-            _first_non_none(spec, "latitudes", "latitude", "longitudes", "longitude") is not None
+            _first_non_none(spec, "latitudes", "latitude", "longitudes", "longitude")
+            is not None
             or "latitudes" in spec
             or "longitudes" in spec
             or "latitude" in spec
@@ -533,12 +556,16 @@ def parse_regular_latlon_grid(spec) -> RegularLatLonGrid:
         if lon_step is None:
             lon_step = lon_step_inc if lon_step_inc is not None else resolution
         if lat_step is None or lon_step is None:
-            raise ValueError("regular lat/lon grid mapping requires resolution, 'grid', or lat_step/lon_step")
+            raise ValueError(
+                "regular lat/lon grid mapping requires resolution, 'grid', or lat_step/lon_step"
+            )
         return regular_latlon_grid(
             lat_step=float(lat_step),
             lon_step=float(lon_step),
             include_poles=bool(spec.get("include_poles", False)),
-            lon_start=float(spec.get("lon_start", 0.0) if spec.get("lon_start") is not None else 0.0),
+            lon_start=float(
+                spec.get("lon_start", 0.0) if spec.get("lon_start") is not None else 0.0
+            ),
             name=spec.get("name"),
         )
     raise ValueError(f"unsupported regular lat/lon grid specification: {spec!r}")
@@ -704,7 +731,9 @@ def _gaussian_latitudes_ecmwf_ro(nlat: int) -> np.ndarray:
         )
     if fn is None:
         if fallback_reason is None:
-            fallback_reason = "Native '_ectrans.gaussian_latitudes_ecmwf' is unavailable"
+            fallback_reason = (
+                "Native '_ectrans.gaussian_latitudes_ecmwf' is unavailable"
+            )
     elif not callable(fn):
         fallback_reason = "Native '_ectrans.gaussian_latitudes_ecmwf' is not callable"
     else:
@@ -712,9 +741,7 @@ def _gaussian_latitudes_ecmwf_ro(nlat: int) -> np.ndarray:
             arr = np.asarray(fn(int(nlat)), dtype=np.float64)
         except Exception as exc:
             arr = None
-            fallback_reason = (
-                f"Native '_ectrans.gaussian_latitudes_ecmwf' raised {type(exc).__name__}: {exc}"
-            )
+            fallback_reason = f"Native '_ectrans.gaussian_latitudes_ecmwf' raised {type(exc).__name__}: {exc}"
     if arr is None:
         warnings.warn(
             f"{fallback_reason}; falling back to numpy.polynomial.legendre.leggauss.",
@@ -836,13 +863,22 @@ def _parse_cubed_sphere_str(name: str) -> CubedSphereGrid:
             f"invalid cubed-sphere grid name: {name!r}",
             hint="Use 'C<n>' with a positive integer resolution (e.g. 'C48').",
         ) from exc
-    return CubedSphereGrid(n=n, layout=layout, name=normalized if layout == "equiangular" else None)
+    return CubedSphereGrid(
+        n=n, layout=layout, name=normalized if layout == "equiangular" else None
+    )
 
 
 @lru_cache(maxsize=128)
 def _parse_grid_str(
     name: str,
-) -> GaussianGrid | RegularLatLonGrid | ProjectedGrid | HealpixGrid | UnstructuredGrid | CubedSphereGrid:
+) -> (
+    GaussianGrid
+    | RegularLatLonGrid
+    | ProjectedGrid
+    | HealpixGrid
+    | UnstructuredGrid
+    | CubedSphereGrid
+):
     stripped = name.strip()
     normalized = stripped.upper()
     if not normalized:
@@ -859,7 +895,9 @@ def _parse_grid_str(
                 f"invalid LFRic cubed-sphere grid name: {name!r}",
                 hint="Use 'CS-LFR-<n>' or 'CS-LFR-<n>-C' (e.g. 'CS-LFR-48').",
             )
-        return lfric_cubed_sphere_grid(int(m.group(1)), arrangement=(m.group(2) or "C").upper())
+        return lfric_cubed_sphere_grid(
+            int(m.group(1)), arrangement=(m.group(2) or "C").upper()
+        )
     if normalized.startswith("LL"):
         return _parse_regular_latlon_str(name)
     if normalized.startswith("H"):
@@ -992,7 +1030,9 @@ def infer_grid_from_attrs(
     pl = _pl_attr(attrs, "GRIB_pl", "pl")
 
     if grid_type == "healpix":
-        nside = _int_attr(attrs, "GRIB_Nside", "Nside", "GRIB_nside", "nside", "GRIB_N", "N")
+        nside = _int_attr(
+            attrs, "GRIB_Nside", "Nside", "GRIB_nside", "nside", "GRIB_N", "N"
+        )
         if nside is None:
             npts = _int_attr(attrs, "GRIB_numberOfPoints", "numberOfPoints")
             if npts is not None and npts > 0 and npts % 12 == 0:
@@ -1032,9 +1072,18 @@ def infer_grid_from_attrs(
         return f"N{n}"
 
     if grid_type == "regular_ll":
-        lon_step = _float_attr(attrs, "GRIB_iDirectionIncrementInDegrees", "iDirectionIncrementInDegrees")
-        lat_step = _float_attr(attrs, "GRIB_jDirectionIncrementInDegrees", "jDirectionIncrementInDegrees")
-        if lon_step is not None and lat_step is not None and lon_step > 0.0 and lat_step > 0.0:
+        lon_step = _float_attr(
+            attrs, "GRIB_iDirectionIncrementInDegrees", "iDirectionIncrementInDegrees"
+        )
+        lat_step = _float_attr(
+            attrs, "GRIB_jDirectionIncrementInDegrees", "jDirectionIncrementInDegrees"
+        )
+        if (
+            lon_step is not None
+            and lat_step is not None
+            and lon_step > 0.0
+            and lat_step > 0.0
+        ):
             return _infer_regular_ll_from_grib_attrs(
                 attrs,
                 lon_step=lon_step,
@@ -1047,7 +1096,9 @@ def infer_grid_from_attrs(
 
     if grid_type in {"irregular_ll", "irregular_latlon"}:
         lats_1d = _first_non_none(attrs, "latitudes", "GRIB_latitudes", "latitudes_1d")
-        lons_1d = _first_non_none(attrs, "longitudes", "GRIB_longitudes", "longitudes_1d")
+        lons_1d = _first_non_none(
+            attrs, "longitudes", "GRIB_longitudes", "longitudes_1d"
+        )
         if lats_1d is not None and lons_1d is not None:
             return irregular_latlon_grid(lats_1d, lons_1d)
         raise ValueError(
@@ -1055,7 +1106,9 @@ def infer_grid_from_attrs(
         )
 
     if grid_type:
-        raise ValueError(f"unsupported GRIB_gridType for spectral regridding: {grid_type!r}")
+        raise ValueError(
+            f"unsupported GRIB_gridType for spectral regridding: {grid_type!r}"
+        )
     raise ValueError("source_grid is required when it cannot be inferred from metadata")
 
 
@@ -1068,11 +1121,15 @@ def infer_grid_name_from_attrs(attrs: Mapping | None) -> str:
 def infer_grid_name_from_shape(sizes: Mapping[str, int], dims: tuple[str, ...]) -> str:
     """Infer ``F<n>`` from rectangular ``('latitude', 'longitude')`` sizes when ``nlon == 2 * nlat``."""
     if "latitude" not in dims or "longitude" not in dims:
-        raise ValueError("source_grid is required when it cannot be inferred from metadata")
+        raise ValueError(
+            "source_grid is required when it cannot be inferred from metadata"
+        )
     nlat = int(sizes["latitude"])
     nlon = int(sizes["longitude"])
     if nlat <= 0 or nlat % 2:
-        raise ValueError("regular Gaussian latitude dimension must be a positive even size")
+        raise ValueError(
+            "regular Gaussian latitude dimension must be a positive even size"
+        )
     n = nlat // 2
     if nlon != 4 * n:
         raise ValueError(
@@ -1145,14 +1202,23 @@ def _infer_regular_ll_from_grib_attrs(
         raise ValueError(f"regular_ll GRIB_Ni must be >= 2, got {ni}")
     if nj is not None and nj < 2:
         raise ValueError(f"regular_ll GRIB_Nj must be >= 2, got {nj}")
-    if ni is not None and nj is not None and npts is not None and int(npts) != int(ni) * int(nj):
+    if (
+        ni is not None
+        and nj is not None
+        and npts is not None
+        and int(npts) != int(ni) * int(nj)
+    ):
         raise ValueError(
             f"regular_ll GRIB_numberOfPoints={npts} is inconsistent with Ni={ni}, Nj={nj}"
         )
     if j_scans_pos is not None and j_scans_pos not in (0, 1):
-        raise ValueError(f"regular_ll GRIB_jScansPositively must be 0 or 1, got {j_scans_pos}")
+        raise ValueError(
+            f"regular_ll GRIB_jScansPositively must be 0 or 1, got {j_scans_pos}"
+        )
     if i_scans_neg is not None and i_scans_neg not in (0, 1):
-        raise ValueError(f"regular_ll GRIB_iScansNegatively must be 0 or 1, got {i_scans_neg}")
+        raise ValueError(
+            f"regular_ll GRIB_iScansNegatively must be 0 or 1, got {i_scans_neg}"
+        )
 
     n_lat_div = int(round(180.0 / lat_step))
     n_lon_div = int(round(360.0 / lon_step))
@@ -1171,7 +1237,9 @@ def _infer_regular_ll_from_grib_attrs(
         nlon, nlat = int(ni), int(npts) // int(ni)
     else:
         include_poles_glob = bool(
-            divides_sphere and npts is not None and int(npts) == (n_lat_div + 1) * n_lon_div
+            divides_sphere
+            and npts is not None
+            and int(npts) == (n_lat_div + 1) * n_lon_div
         )
         nlat = (n_lat_div + 1) if include_poles_glob else n_lat_div
         nlon = n_lon_div
@@ -1191,7 +1259,9 @@ def _infer_regular_ll_from_grib_attrs(
             nlon = int(ni)
 
     if nlat < 2 or nlon < 2:
-        raise ValueError(f"regular_ll grid requires at least 2x2 points, got {nlat}x{nlon}")
+        raise ValueError(
+            f"regular_ll grid requires at least 2x2 points, got {nlat}x{nlon}"
+        )
 
     if j_scans_pos is not None:
         j_pos = bool(j_scans_pos == 1)
@@ -1215,8 +1285,12 @@ def _infer_regular_ll_from_grib_attrs(
     if i_scans_neg is not None:
         i_neg = bool(i_scans_neg == 1)
     elif lon_first is not None and lon_last is not None:
-        fwd_err = abs(((lon_first + (nlon - 1) * lon_step - lon_last + 180.0) % 360.0) - 180.0)
-        bwd_err = abs(((lon_first - (nlon - 1) * lon_step - lon_last + 180.0) % 360.0) - 180.0)
+        fwd_err = abs(
+            ((lon_first + (nlon - 1) * lon_step - lon_last + 180.0) % 360.0) - 180.0
+        )
+        bwd_err = abs(
+            ((lon_first - (nlon - 1) * lon_step - lon_last + 180.0) % 360.0) - 180.0
+        )
         i_neg = bool(bwd_err < fwd_err and bwd_err <= max(1.0e-4, 1.0e-3 * lon_step))
     else:
         i_neg = False
@@ -1224,7 +1298,13 @@ def _infer_regular_ll_from_grib_attrs(
     lon_tol = max(1.0e-3, 1.0e-2 * lon_step)
     lat_tol = max(1.0e-3, 1.0e-2 * lat_step)
 
-    if divides_sphere and nlon == n_lon_div and nlat in (n_lat_div, n_lat_div + 1) and not j_pos and not i_neg:
+    if (
+        divides_sphere
+        and nlon == n_lon_div
+        and nlat in (n_lat_div, n_lat_div + 1)
+        and not j_pos
+        and not i_neg
+    ):
         include_poles = nlat == n_lat_div + 1
         exp_lat_first = 90.0 if include_poles else 90.0 - 0.5 * lat_step
         exp_lat_last = -exp_lat_first
@@ -1234,7 +1314,8 @@ def _infer_regular_ll_from_grib_attrs(
             eff_lon_start = 0.0 if lon_first is None else lon_first
             if lon_last is not None:
                 end_err = abs(
-                    ((eff_lon_start + (nlon - 1) * lon_step - lon_last + 180.0) % 360.0) - 180.0
+                    ((eff_lon_start + (nlon - 1) * lon_step - lon_last + 180.0) % 360.0)
+                    - 180.0
                 )
                 if end_err > lon_tol:
                     raise ValueError(
@@ -1257,7 +1338,9 @@ def _infer_regular_ll_from_grib_attrs(
                 f"Nj={nlat}, dlat={lat_step}, jScansPositively={int(j_pos)}"
             )
     elif lat_last is not None:
-        lat_arr = lat_last - np.arange(nlat - 1, -1, -1, dtype=np.float64) * lat_step_signed
+        lat_arr = (
+            lat_last - np.arange(nlat - 1, -1, -1, dtype=np.float64) * lat_step_signed
+        )
     else:
         if divides_sphere and nlat == n_lat_div + 1:
             lat_arr = 90.0 - np.arange(nlat, dtype=np.float64) * lat_step
@@ -1269,7 +1352,9 @@ def _infer_regular_ll_from_grib_attrs(
 
     lon_step_signed = -lon_step if i_neg else lon_step
     if lon_first is None and lon_last is not None:
-        lon_arr = lon_last - np.arange(nlon - 1, -1, -1, dtype=np.float64) * lon_step_signed
+        lon_arr = (
+            lon_last - np.arange(nlon - 1, -1, -1, dtype=np.float64) * lon_step_signed
+        )
     else:
         eff_lon_first = 0.0 if lon_first is None else float(lon_first)
         lon_arr = eff_lon_first + np.arange(nlon, dtype=np.float64) * lon_step_signed
@@ -1340,7 +1425,9 @@ def _first_attr(attrs: Mapping, *names: str):
     return None
 
 
-def _validate_unrotated_lambert_south_pole(south_pole_lat: float, south_pole_lon: float) -> None:
+def _validate_unrotated_lambert_south_pole(
+    south_pole_lat: float, south_pole_lon: float
+) -> None:
     splat = float(south_pole_lat)
     splon = float(south_pole_lon)
     if not math.isfinite(splat) or not math.isfinite(splon):
@@ -1416,13 +1503,20 @@ class ProjectedGrid:
         }:
             raise ValueError(f"unsupported projection: {self.projection!r}")
         if self.projection in {"lambert_conformal", "lambert_lam"}:
-            _validate_unrotated_lambert_south_pole(self.south_pole_lat, self.south_pole_lon)
-            if not math.isfinite(float(self.angle_of_rotation)) or abs(float(self.angle_of_rotation)) > 1.0e-9:
+            _validate_unrotated_lambert_south_pole(
+                self.south_pole_lat, self.south_pole_lon
+            )
+            if (
+                not math.isfinite(float(self.angle_of_rotation))
+                or abs(float(self.angle_of_rotation)) > 1.0e-9
+            ):
                 raise ValueError(
                     "Lambert: rotation (non-zero angle_of_rotation) is not supported"
                 )
         if not math.isfinite(float(self.k0)) or float(self.k0) <= 0.0:
-            raise ValueError(f"ProjectedGrid scale factor k0 must be finite and > 0, got {self.k0}")
+            raise ValueError(
+                f"ProjectedGrid scale factor k0 must be finite and > 0, got {self.k0}"
+            )
         sweep = str(self.sweep_axis).strip().lower()
         if sweep not in {"x", "y"}:
             raise ValueError(f"sweep_axis must be 'x' or 'y', got {self.sweep_axis!r}")
@@ -1437,9 +1531,18 @@ class ProjectedGrid:
             if self.semi_major_axis is not None
             else float(self.earth_radius)
         )
-        eff_b = float(self.semi_minor_axis) if self.semi_minor_axis is not None else eff_a
-        if not math.isfinite(eff_a) or eff_a <= 0.0 or not math.isfinite(eff_b) or eff_b <= 0.0:
-            raise ValueError("earth_radius, semi_major_axis, and semi_minor_axis must be positive")
+        eff_b = (
+            float(self.semi_minor_axis) if self.semi_minor_axis is not None else eff_a
+        )
+        if (
+            not math.isfinite(eff_a)
+            or eff_a <= 0.0
+            or not math.isfinite(eff_b)
+            or eff_b <= 0.0
+        ):
+            raise ValueError(
+                "earth_radius, semi_major_axis, and semi_minor_axis must be positive"
+            )
         if eff_b > eff_a * (1.0 + 1.0e-12):
             raise ValueError("semi_minor_axis cannot exceed semi_major_axis")
 
@@ -1726,7 +1829,11 @@ class ProjectedGrid:
                 if self.semi_major_axis is not None
                 else float(self.earth_radius)
             )
-            eff_b = float(self.semi_minor_axis) if self.semi_minor_axis is not None else eff_a
+            eff_b = (
+                float(self.semi_minor_axis)
+                if self.semi_minor_axis is not None
+                else eff_a
+            )
             ellipsoid = {"semi_major_axis": eff_a, "semi_minor_axis": eff_b}
         else:
             ellipsoid = sphere_only
@@ -1792,8 +1899,12 @@ class ProjectedGrid:
             }
         if self.projection == "mercator":
             if float(self.lat0) != 0.0:
-                rk0 = float(self.earth_radius) * math.cos(math.radians(float(self.lat_ts)))
-                y_off = rk0 * math.log(math.tan(0.25 * math.pi + 0.5 * math.radians(float(self.lat0))))
+                rk0 = float(self.earth_radius) * math.cos(
+                    math.radians(float(self.lat_ts))
+                )
+                y_off = rk0 * math.log(
+                    math.tan(0.25 * math.pi + 0.5 * math.radians(float(self.lat0)))
+                )
                 false_northing = 0.0 if y_off == 0.0 else float(-y_off)
             else:
                 false_northing = 0.0
@@ -1825,7 +1936,9 @@ class ProjectedGrid:
         return {
             "grid_mapping_name": "rotated_latitude_longitude",
             "grid_north_pole_latitude": float(-self.south_pole_lat),
-            "grid_north_pole_longitude": float(_normalize_grib_lon(self.south_pole_lon + 180.0)),
+            "grid_north_pole_longitude": float(
+                _normalize_grib_lon(self.south_pole_lon + 180.0)
+            ),
             "north_pole_grid_longitude": float(self.angle_of_rotation),
             **ellipsoid,
         }
@@ -1854,9 +1967,13 @@ class ProjectedGrid:
         }
         if self.projection in {"lambert_conformal", "lambert_lam"}:
             attrs["GRIB_LaDInDegrees"] = float(self.lat0)
-            attrs["GRIB_Latin1InDegrees"] = float(self.lat1 if self.lat1 is not None else self.lat0)
+            attrs["GRIB_Latin1InDegrees"] = float(
+                self.lat1 if self.lat1 is not None else self.lat0
+            )
             attrs["GRIB_Latin2InDegrees"] = float(
-                self.lat2 if self.lat2 is not None else (self.lat1 if self.lat1 is not None else self.lat0)
+                self.lat2
+                if self.lat2 is not None
+                else (self.lat1 if self.lat1 is not None else self.lat0)
             )
             attrs["GRIB_LoVInDegrees"] = float(self.lon0)
             attrs["GRIB_DxInMetres"] = float(abs(self.dx))
@@ -1864,8 +1981,12 @@ class ProjectedGrid:
             attrs["GRIB_iScansNegatively"] = 0 if self.dx >= 0.0 else 1
             attrs["GRIB_jScansPositively"] = 1 if self.dy > 0.0 else 0
             if self.projection == "lambert_lam":
-                attrs["GRIB_latitudeOfSouthernPoleInDegrees"] = float(self.south_pole_lat)
-                attrs["GRIB_longitudeOfSouthernPoleInDegrees"] = float(self.south_pole_lon)
+                attrs["GRIB_latitudeOfSouthernPoleInDegrees"] = float(
+                    self.south_pole_lat
+                )
+                attrs["GRIB_longitudeOfSouthernPoleInDegrees"] = float(
+                    self.south_pole_lon
+                )
                 attrs["GRIB_angleOfRotationInDegrees"] = float(self.angle_of_rotation)
         elif self.projection == "transverse_mercator":
             attrs["GRIB_LaDInDegrees"] = float(self.lat0)
@@ -1877,9 +1998,13 @@ class ProjectedGrid:
             attrs["GRIB_jScansPositively"] = 1 if self.dy > 0.0 else 0
         elif self.projection == "albers":
             attrs["GRIB_LaDInDegrees"] = float(self.lat0)
-            attrs["GRIB_Latin1InDegrees"] = float(self.lat1 if self.lat1 is not None else self.lat0)
+            attrs["GRIB_Latin1InDegrees"] = float(
+                self.lat1 if self.lat1 is not None else self.lat0
+            )
             attrs["GRIB_Latin2InDegrees"] = float(
-                self.lat2 if self.lat2 is not None else (self.lat1 if self.lat1 is not None else self.lat0)
+                self.lat2
+                if self.lat2 is not None
+                else (self.lat1 if self.lat1 is not None else self.lat0)
             )
             attrs["GRIB_LoVInDegrees"] = float(self.lon0)
             attrs["GRIB_DxInMetres"] = float(abs(self.dx))
@@ -1911,7 +2036,9 @@ class ProjectedGrid:
             attrs["GRIB_latitudeOfLastGridPointInDegrees"] = float(
                 self.rlat_start + (self.ny - 1) * self.dlat
             )
-            attrs["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(self.rlon_start)
+            attrs["GRIB_longitudeOfFirstGridPointInDegrees"] = _normalize_grib_lon(
+                self.rlon_start
+            )
             attrs["GRIB_longitudeOfLastGridPointInDegrees"] = _normalize_grib_lon(
                 self.rlon_start + (self.nx - 1) * self.dlon
             )
@@ -1947,8 +2074,16 @@ class ProjectedGrid:
                 if abs(self.dy) > 0.0
                 else int(self.ny)
             )
-            xp = -float(self.x0) / float(self.dx) if abs(self.dx) > 0.0 else 0.5 * (self.nx - 1)
-            yp = -float(self.y0) / float(self.dy) if abs(self.dy) > 0.0 else 0.5 * (self.ny - 1)
+            xp = (
+                -float(self.x0) / float(self.dx)
+                if abs(self.dx) > 0.0
+                else 0.5 * (self.nx - 1)
+            )
+            yp = (
+                -float(self.y0) / float(self.dy)
+                if abs(self.dy) > 0.0
+                else 0.5 * (self.ny - 1)
+            )
             attrs["GRIB_LapInDegrees"] = float(self.lat0)
             attrs["GRIB_LopInDegrees"] = float(self.lon0)
             attrs["GRIB_NrInRadiusOfEarth"] = float(nr)
@@ -2280,8 +2415,12 @@ def rotated_latlon_grid(
     name: str | None = None,
 ) -> ProjectedGrid:
     """Construct a WMO GRIB2 / COSMO / HARMONIE Rotated Lat-Lon :class:`ProjectedGrid` in rotated degrees."""
-    eff_rlat_start = -0.5 * (int(ny) - 1) * float(dlat) if rlat_start is None else float(rlat_start)
-    eff_rlon_start = -0.5 * (int(nx) - 1) * float(dlon) if rlon_start is None else float(rlon_start)
+    eff_rlat_start = (
+        -0.5 * (int(ny) - 1) * float(dlat) if rlat_start is None else float(rlat_start)
+    )
+    eff_rlon_start = (
+        -0.5 * (int(nx) - 1) * float(dlon) if rlon_start is None else float(rlon_start)
+    )
     return ProjectedGrid(
         projection="rotated_latlon",
         nx=int(nx),
@@ -2371,7 +2510,9 @@ def _normalize_healpix_order(order: str) -> str:
         return "ring"
     if norm in {"nested", "nest", "n"}:
         return "nested"
-    raise ValueError(f"unsupported HEALPix order {order!r}; expected 'ring' or 'nested'")
+    raise ValueError(
+        f"unsupported HEALPix order {order!r}; expected 'ring' or 'nested'"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2393,7 +2534,9 @@ class HealpixGrid:
             raise ValueError(f"HEALPix nside must be >= 1, got {self.nside}")
         norm_order = _normalize_healpix_order(self.order)
         if norm_order == "nested" and (ns & (ns - 1)) != 0:
-            raise ValueError(f"HEALPix nested ordering requires power-of-2 nside, got {ns}")
+            raise ValueError(
+                f"HEALPix nested ordering requires power-of-2 nside, got {ns}"
+            )
         object.__setattr__(self, "nside", ns)
         object.__setattr__(self, "order", norm_order)
 
@@ -2532,12 +2675,19 @@ def is_healpix_grid(grid: object) -> bool:
     if isinstance(grid, HealpixGrid):
         return True
     if isinstance(grid, Mapping):
-        kind = str(
-            grid.get(
-                "gridType",
-                grid.get("kind", grid.get("type", grid.get("grid_type", grid.get("family", "")))),
+        kind = (
+            str(
+                grid.get(
+                    "gridType",
+                    grid.get(
+                        "kind",
+                        grid.get("type", grid.get("grid_type", grid.get("family", ""))),
+                    ),
+                )
             )
-        ).strip().lower()
+            .strip()
+            .lower()
+        )
         if kind == "healpix":
             return True
         if isinstance(grid.get("grid"), str):
@@ -2568,7 +2718,9 @@ def _parse_healpix_str(spec: str) -> HealpixGrid:
     if not upper:
         raise ValueError(f"invalid HEALPix grid specifier: {spec!r}")
     if not upper.startswith("H"):
-        raise ValueError(f"invalid HEALPix grid specifier {spec!r}: must start with 'H'")
+        raise ValueError(
+            f"invalid HEALPix grid specifier {spec!r}: must start with 'H'"
+        )
     rest = upper[1:]
     if rest.startswith("N"):
         order, digits = "nested", rest[1:]
@@ -2616,18 +2768,26 @@ def _coerce_u32_connectivity(
 ) -> np.ndarray:
     raw = np.asarray(arr)
     if raw.ndim != expected_ndim:
-        raise ValueError(f"UnstructuredGrid {name} must be {expected_ndim}D, got shape {raw.shape}")
+        raise ValueError(
+            f"UnstructuredGrid {name} must be {expected_ndim}D, got shape {raw.shape}"
+        )
     if expected_cols is not None and raw.shape[1] != expected_cols:
         raise ValueError(
             f"UnstructuredGrid {name} must have shape (n_cells, {expected_cols}), got {raw.shape}"
         )
     if not np.issubdtype(raw.dtype, np.integer):
-        raise ValueError(f"UnstructuredGrid {name} must have an integer dtype, got {raw.dtype}")
+        raise ValueError(
+            f"UnstructuredGrid {name} must have an integer dtype, got {raw.dtype}"
+        )
     if raw.size > 0:
         if np.issubdtype(raw.dtype, np.signedinteger) and int(raw.min()) < 0:
-            raise ValueError(f"UnstructuredGrid {name} contains negative index {int(raw.min())}")
+            raise ValueError(
+                f"UnstructuredGrid {name} contains negative index {int(raw.min())}"
+            )
         if int(raw.max()) > 0xFFFF_FFFF:
-            raise ValueError(f"UnstructuredGrid {name} index {int(raw.max())} exceeds uint32 range")
+            raise ValueError(
+                f"UnstructuredGrid {name} index {int(raw.max())} exceeds uint32 range"
+            )
     return np.ascontiguousarray(raw, dtype=np.uint32)
 
 
@@ -2656,13 +2816,17 @@ class UnstructuredGrid:
     cell_offsets: np.ndarray | None = None
     cell_vertices: np.ndarray | None = None
     name: str = "unstructured"
-    _lfric_params: tuple[int, str, float | None, tuple[float, float] | None] | None = None
+    _lfric_params: tuple[int, str, float | None, tuple[float, float] | None] | None = (
+        None
+    )
 
     def __post_init__(self) -> None:
         lats_arr = np.ascontiguousarray(np.asarray(self.lats, dtype=np.float64))
         lons_arr = np.ascontiguousarray(np.asarray(self.lons, dtype=np.float64))
         if lats_arr.ndim != 1 or lons_arr.ndim != 1 or lats_arr.size == 0:
-            raise ValueError("UnstructuredGrid requires non-empty 1D lats and lons arrays")
+            raise ValueError(
+                "UnstructuredGrid requires non-empty 1D lats and lons arrays"
+            )
         if lats_arr.shape != lons_arr.shape:
             raise ValueError(
                 f"UnstructuredGrid lats shape {lats_arr.shape} must match lons shape {lons_arr.shape}"
@@ -3029,13 +3193,17 @@ class CubedSphereGrid:
     def __post_init__(self) -> None:
         n_int = int(self.n)
         if n_int <= 0:
-            raise ValueError(f"CubedSphereGrid resolution n must be positive, got {self.n!r}")
+            raise ValueError(
+                f"CubedSphereGrid resolution n must be positive, got {self.n!r}"
+            )
         object.__setattr__(self, "n", n_int)
         norm_layout = _normalize_cubed_sphere_layout(self.layout)
         object.__setattr__(self, "layout", norm_layout)
         r = float(self.earth_radius)
         if not math.isfinite(r) or r <= 0.0:
-            raise ValueError(f"CubedSphereGrid earth_radius must be positive, got {self.earth_radius!r}")
+            raise ValueError(
+                f"CubedSphereGrid earth_radius must be positive, got {self.earth_radius!r}"
+            )
         object.__setattr__(self, "earth_radius", r)
         if (
             self.name is None
@@ -3127,7 +3295,9 @@ class CubedSphereGrid:
 
     def dual_connectivity(self) -> tuple[np.ndarray, np.ndarray]:
         """Return watertight 6-panel dual mesh ``(offsets, vertices)`` over ``6*n*n`` cell centers."""
-        offsets, vertices = _cached_cubed_sphere_connectivity(self.n, self.layout, self.earth_radius)
+        offsets, vertices = _cached_cubed_sphere_connectivity(
+            self.n, self.layout, self.earth_radius
+        )
         return offsets.copy(), vertices.copy()
 
     def to_conservative_spec(self) -> dict[str, object]:
@@ -3223,7 +3393,9 @@ def _parse_lonlat_pair(raw: Any, key: str) -> tuple[float, float]:
             return float(raw["longitude"]), float(raw["latitude"])
     elif isinstance(raw, (list, tuple)) and len(raw) == 2:
         return float(raw[0]), float(raw[1])
-    raise ValueError(f"LFRic '{key}' must be [lon, lat] or {{'lon': ..., 'lat': ...}}, got {raw!r}")
+    raise ValueError(
+        f"LFRic '{key}' must be [lon, lat] or {{'lon': ..., 'lat': ...}}, got {raw!r}"
+    )
 
 
 def _normalise_angle_to_minimum(angle: float, minimum: float) -> float:
@@ -3236,7 +3408,10 @@ def _lfric_rotation_matrix(
     target_south_pole: Any = None,
     target_null_island: Any = None,
 ) -> np.ndarray | None:
-    provided = sum(x is not None for x in (target_north_pole, target_south_pole, target_null_island))
+    provided = sum(
+        x is not None
+        for x in (target_north_pole, target_south_pole, target_null_island)
+    )
     if provided > 1:
         raise ValueError(
             "LFRic: 'target_south_pole', 'target_north_pole' and 'target_null_island' are exclusive"
@@ -3254,7 +3429,12 @@ def _lfric_rotation_matrix(
             slon, slat = plon, plat - 90.0
         else:
             slon, slat = plon + 180.0, -90.0 - plat
-    if not math.isfinite(slat) or not math.isfinite(slon) or slat < -90.0 or slat > 90.0:
+    if (
+        not math.isfinite(slat)
+        or not math.isfinite(slon)
+        or slat < -90.0
+        or slat > 90.0
+    ):
         raise ValueError(f"LFRic target pole coordinates invalid: ({slon}, {slat})")
     slon_norm = slon % 360.0
     lon_pm180 = _normalise_angle_to_minimum(slon_norm + 180.0, -180.0)
@@ -3292,7 +3472,10 @@ def _canonical_lfric_south_pole(
     target_south_pole: Any = None,
     target_null_island: Any = None,
 ) -> tuple[float, float] | None:
-    provided = sum(x is not None for x in (target_north_pole, target_south_pole, target_null_island))
+    provided = sum(
+        x is not None
+        for x in (target_north_pole, target_south_pole, target_null_island)
+    )
     if provided == 0:
         return None
     if target_south_pole is not None:
@@ -3328,7 +3511,9 @@ def lfric_cubed_sphere_grid(
         raise ValueError(f"LFRic cubed-sphere n must be positive, got {n}")
     arr = str(arrangement).strip().upper()
     if arr not in {"C", "V", "E"}:
-        raise ValueError(f"LFRic arrangement must be 'C', 'V', or 'E', got {arrangement!r}")
+        raise ValueError(
+            f"LFRic arrangement must be 'C', 'V', or 'E', got {arrangement!r}"
+        )
     t = _equiangular_tangents(n_int)
     uu, vv = np.meshgrid(t, t, indexing="xy")
     ones = np.ones_like(uu)
@@ -3341,7 +3526,9 @@ def lfric_cubed_sphere_grid(
     if equatorial_latitude is not None:
         eq_lat = float(equatorial_latitude)
         if not math.isfinite(eq_lat) or abs(eq_lat) >= 90.0:
-            raise ValueError(f"LFRic equatorial_latitude must lie in (-90, 90), got {eq_lat}")
+            raise ValueError(
+                f"LFRic equatorial_latitude must lie in (-90, 90), got {eq_lat}"
+            )
         if abs(eq_lat) > 0.0:
             eff_eq_lat = eq_lat
             s = math.sin(math.radians(eq_lat))
@@ -3391,17 +3578,32 @@ def lfric_cubed_sphere_grid(
         ]
         xyz = np.concatenate(blocks, axis=0)
     else:
-        def _edge_side(panel: int, j0: int, j1: int, i0: int, i1: int, sides: str) -> np.ndarray:
+
+        def _edge_side(
+            panel: int, j0: int, j1: int, i0: int, i1: int, sides: str
+        ) -> np.ndarray:
             out_cols: list[np.ndarray] = []
             for side in sides:
                 if side == "N":
-                    s_sum = verts[panel, j0:j1, i0:i1, :] + verts[panel, j0:j1, i0 + 1 : i1 + 1, :]
+                    s_sum = (
+                        verts[panel, j0:j1, i0:i1, :]
+                        + verts[panel, j0:j1, i0 + 1 : i1 + 1, :]
+                    )
                 elif side == "W":
-                    s_sum = verts[panel, j0:j1, i0:i1, :] + verts[panel, j0 + 1 : j1 + 1, i0:i1, :]
+                    s_sum = (
+                        verts[panel, j0:j1, i0:i1, :]
+                        + verts[panel, j0 + 1 : j1 + 1, i0:i1, :]
+                    )
                 elif side == "S":
-                    s_sum = verts[panel, j0 + 1 : j1 + 1, i0:i1, :] + verts[panel, j0 + 1 : j1 + 1, i0 + 1 : i1 + 1, :]
+                    s_sum = (
+                        verts[panel, j0 + 1 : j1 + 1, i0:i1, :]
+                        + verts[panel, j0 + 1 : j1 + 1, i0 + 1 : i1 + 1, :]
+                    )
                 else:  # "E"
-                    s_sum = verts[panel, j0:j1, i0 + 1 : i1 + 1, :] + verts[panel, j0 + 1 : j1 + 1, i0 + 1 : i1 + 1, :]
+                    s_sum = (
+                        verts[panel, j0:j1, i0 + 1 : i1 + 1, :]
+                        + verts[panel, j0 + 1 : j1 + 1, i0 + 1 : i1 + 1, :]
+                    )
                 out_cols.append(s_sum.reshape(-1, 3))
             if len(out_cols) == 1:
                 return out_cols[0]
@@ -3474,17 +3676,31 @@ def named_grid(
     target_north_pole: Any = None,
     target_south_pole: Any = None,
     target_null_island: Any = None,
-) -> ProjectedGrid | UnstructuredGrid | GaussianGrid | RegularLatLonGrid | HealpixGrid | CubedSphereGrid:
+) -> (
+    ProjectedGrid
+    | UnstructuredGrid
+    | GaussianGrid
+    | RegularLatLonGrid
+    | HealpixGrid
+    | CubedSphereGrid
+):
     """Resolve an ``eckit::geo`` named grid (``LAEA-EFAS-5km``, ``SMUFF-OPERA-2km``, ``CS-LFR-<n>[-C|-V|-E]``, or standard shorthands)."""
     raw = str(name).strip()
     upper = raw.upper()
     has_lfric_opts = any(
         x is not None
-        for x in (equatorial_latitude, target_north_pole, target_south_pole, target_null_island)
+        for x in (
+            equatorial_latitude,
+            target_north_pole,
+            target_south_pole,
+            target_null_island,
+        )
     )
     if upper in {"LAEA-EFAS-5KM", "SMUFF-OPERA-2KM"}:
         if has_lfric_opts:
-            raise ValueError(f"LFRic stretching/rotation options are invalid for preset {name!r}")
+            raise ValueError(
+                f"LFRic stretching/rotation options are invalid for preset {name!r}"
+            )
         return _resolve_named_preset(raw)
     if upper.startswith(("CS-LFR", "CS_LFR")):
         m = _CS_LFR_RE.match(raw)
@@ -3501,7 +3717,9 @@ def named_grid(
             target_null_island=target_null_island,
         )
     if has_lfric_opts:
-        raise ValueError(f"LFRic stretching/rotation options require a CS-LFR-* grid name, got {name!r}")
+        raise ValueError(
+            f"LFRic stretching/rotation options require a CS-LFR-* grid name, got {name!r}"
+        )
     return _parse_grid_str(raw)
 
 
@@ -3524,7 +3742,9 @@ def _parse_figure_spec(
                 a = _get_float(raw, "major_axis_m", "semi_major_axis", "a")
                 b = _get_float(raw, "minor_axis_m", "semi_minor_axis", "b")
                 return a, a, b
-            r = _get_float(raw, "radius_m", "radius", "r", "earth_radius", default=default_radius)
+            r = _get_float(
+                raw, "radius_m", "radius", "r", "earth_radius", default=default_radius
+            )
             return r, None, None
         if "name" in raw and len(raw) == 1:
             return _parse_figure_spec(raw["name"], default_radius=default_radius)
@@ -3610,11 +3830,15 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
             span = ((lon1 - lon2) % 360.0) if i_neg else ((lon2 - lon1) % 360.0)
             if span <= 0.0:
                 span = 360.0 * float(ni - 1) / float(ni)
-            lons = lon1 + (-1.0 if i_neg else 1.0) * np.linspace(0.0, span, ni, dtype=np.float64)
+            lons = lon1 + (-1.0 if i_neg else 1.0) * np.linspace(
+                0.0, span, ni, dtype=np.float64
+            )
             return regular_latlon_grid(latitudes=lats, longitudes=lons)
         if spec.get("latitudes") is not None and spec.get("longitudes") is not None:
             return irregular_latlon_grid(spec["latitudes"], spec["longitudes"])
-        raise ValueError("gribx regular_ll spec requires di/dj, lat_last/lon_last, or explicit axes")
+        raise ValueError(
+            "gribx regular_ll spec requires di/dj, lat_last/lon_last, or explicit axes"
+        )
 
     if family == "regular_gg":
         n_val = _get_int(spec, "N", "n")
@@ -3622,11 +3846,21 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
         if npts is not None and npts != 8 * n_val * n_val:
             sub_ni = _get_opt_int(spec, "ni", "Ni", "Nx")
             sub_nj = _get_opt_int(spec, "nj", "Nj", "Ny")
-            sub_lat1 = _get_opt_float(spec, "lat_first", "latitudeOfFirstGridPointInDegrees")
-            sub_lat2 = _get_opt_float(spec, "lat_last", "latitudeOfLastGridPointInDegrees")
-            sub_lon1 = _get_opt_float(spec, "lon_first", "longitudeOfFirstGridPointInDegrees")
-            sub_lon2 = _get_opt_float(spec, "lon_last", "longitudeOfLastGridPointInDegrees")
-            sub_di = _get_opt_float(spec, "di", "di_deg", "iDirectionIncrementInDegrees")
+            sub_lat1 = _get_opt_float(
+                spec, "lat_first", "latitudeOfFirstGridPointInDegrees"
+            )
+            sub_lat2 = _get_opt_float(
+                spec, "lat_last", "latitudeOfLastGridPointInDegrees"
+            )
+            sub_lon1 = _get_opt_float(
+                spec, "lon_first", "longitudeOfFirstGridPointInDegrees"
+            )
+            sub_lon2 = _get_opt_float(
+                spec, "lon_last", "longitudeOfLastGridPointInDegrees"
+            )
+            sub_di = _get_opt_float(
+                spec, "di", "di_deg", "iDirectionIncrementInDegrees"
+            )
             if (
                 sub_ni is not None
                 and sub_nj is not None
@@ -3646,17 +3880,28 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                             else None
                         )
                     else:
-                        sub_lats = glats[j0 : j0 + sub_nj] if j0 + sub_nj <= 2 * n_val else None
+                        sub_lats = (
+                            glats[j0 : j0 + sub_nj]
+                            if j0 + sub_nj <= 2 * n_val
+                            else None
+                        )
                     if (
                         sub_lats is not None
                         and sub_lats.size == sub_nj
-                        and (sub_lat2 is None or abs(float(sub_lats[-1]) - sub_lat2) <= 1.0e-3)
+                        and (
+                            sub_lat2 is None
+                            or abs(float(sub_lats[-1]) - sub_lat2) <= 1.0e-3
+                        )
                     ):
                         if sub_di is not None and sub_di > 0.0:
                             di = -abs(sub_di) if i_neg else abs(sub_di)
-                            sub_lons = sub_lon1 + np.arange(sub_ni, dtype=np.float64) * di
+                            sub_lons = (
+                                sub_lon1 + np.arange(sub_ni, dtype=np.float64) * di
+                            )
                             if sub_lon2 is not None:
-                                delta = ((sub_lon2 - sub_lons[-1] + 180.0) % 360.0) - 180.0
+                                delta = (
+                                    (sub_lon2 - sub_lons[-1] + 180.0) % 360.0
+                                ) - 180.0
                                 if abs(delta) < abs(di):
                                     sub_lons[-1] = sub_lons[-1] + delta
                         elif sub_lon2 is not None:
@@ -3667,13 +3912,17 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                             )
                             if span <= 0.0:
                                 span = 360.0 * float(sub_ni - 1) / float(sub_ni)
-                            sub_lons = sub_lon1 + (-1.0 if i_neg else 1.0) * np.linspace(
-                                0.0, span, sub_ni, dtype=np.float64
-                            )
+                            sub_lons = sub_lon1 + (
+                                -1.0 if i_neg else 1.0
+                            ) * np.linspace(0.0, span, sub_ni, dtype=np.float64)
                         else:
                             di = (-1.0 if i_neg else 1.0) * (360.0 / float(4 * n_val))
-                            sub_lons = sub_lon1 + np.arange(sub_ni, dtype=np.float64) * di
-                        return regular_latlon_grid(latitudes=sub_lats, longitudes=sub_lons)
+                            sub_lons = (
+                                sub_lon1 + np.arange(sub_ni, dtype=np.float64) * di
+                            )
+                        return regular_latlon_grid(
+                            latitudes=sub_lats, longitudes=sub_lons
+                        )
             raise ValueError(
                 f"regional regular_gg spec (number_of_points={npts} != {8 * n_val * n_val}) "
                 "cannot be represented as global F-grid"
@@ -3685,20 +3934,26 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
         pl = spec.get("pl")
         if pl is not None:
             pl_arr = np.asarray(pl, dtype=np.int64)
-            if pl_arr.shape == (2 * n_val,) and np.array_equal(pl_arr, octahedral_pl(n_val)):
+            if pl_arr.shape == (2 * n_val,) and np.array_equal(
+                pl_arr, octahedral_pl(n_val)
+            ):
                 return _parse_grid_str(f"O{n_val}")
             return classic_reduced_grid_from_pl(n_val, pl_arr)
         return _parse_grid_str(f"O{n_val}")
 
     if family == "healpix":
-        return healpix_grid(_get_int(spec, "nside", "Nside"), str(spec.get("ordering") or "ring"))
+        return healpix_grid(
+            _get_int(spec, "nside", "Nside"), str(spec.get("ordering") or "ring")
+        )
 
     if family == "projection":
         if gtype == "varres_ll":
             lats_1d = _first_non_none(spec, "latitudes_1d", "latitudes", "latitude")
             lons_1d = _first_non_none(spec, "longitudes_1d", "longitudes", "longitude")
             if lats_1d is None or lons_1d is None:
-                raise ValueError("gribx varres_ll spec requires 'latitudes_1d' and 'longitudes_1d'")
+                raise ValueError(
+                    "gribx varres_ll spec requires 'latitudes_1d' and 'longitudes_1d'"
+                )
             return irregular_latlon_grid(lats_1d, lons_1d)
 
         ni = _get_int(spec, "ni", "Ni", "Nx", default=1)
@@ -3740,8 +3995,12 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 ny=nj,
                 dlon=dlon,
                 dlat=dlat,
-                south_pole_lat=_get_float(spec, "lat_south_pole", "south_pole_lat", default=-90.0),
-                south_pole_lon=_get_float(spec, "lon_south_pole", "south_pole_lon", default=0.0),
+                south_pole_lat=_get_float(
+                    spec, "lat_south_pole", "south_pole_lat", default=-90.0
+                ),
+                south_pole_lon=_get_float(
+                    spec, "lon_south_pole", "south_pole_lon", default=0.0
+                ),
                 angle_of_rotation=_get_float(spec, "angle_of_rotation", default=0.0),
                 rlat_start=lat_first,
                 rlon_start=lon_first,
@@ -3799,7 +4058,9 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
             dy = dy_m if j_pos else -dy_m
             kw: dict[str, Any] = {
                 "lat0": _get_float(spec, "lat0", "lad", default=0.0),
-                "lon0": _get_float(spec, "central_longitude", "lov", "lon0", default=0.0),
+                "lon0": _get_float(
+                    spec, "central_longitude", "lov", "lon0", default=0.0
+                ),
                 "k0": _get_float(spec, "scale_factor", "k0", default=1.0),
                 "earth_radius": earth_r,
                 "semi_major_axis": semi_a,
@@ -3874,7 +4135,9 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
             kw = {
                 "lat_ts": _get_float(spec, "lad", "lat_ts", default=0.0),
                 "lat0": _get_float(spec, "lat0", default=0.0),
-                "lon0": _get_float(spec, "lov", "orientation_of_grid", "lon0", default=0.0),
+                "lon0": _get_float(
+                    spec, "lov", "orientation_of_grid", "lon0", default=0.0
+                ),
                 "earth_radius": earth_r,
             }
             x_first, y_first = _resolve_projected_origin_from_first_latlon(
@@ -3897,8 +4160,12 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
             npole = not bool(spec.get("south_pole_on_plane", False))
             kw = {
                 "north_pole": npole,
-                "lat_ts": _get_float(spec, "lad", "lat_ts", default=60.0 if npole else -60.0),
-                "lon0": _get_float(spec, "lov", "orientation_of_grid", "lon0", default=0.0),
+                "lat_ts": _get_float(
+                    spec, "lad", "lat_ts", default=60.0 if npole else -60.0
+                ),
+                "lon0": _get_float(
+                    spec, "lov", "orientation_of_grid", "lon0", default=0.0
+                ),
                 "earth_radius": earth_r,
             }
             x_first, y_first = _resolve_projected_origin_from_first_latlon(
@@ -3914,13 +4181,24 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
             x0 = x_first + (ni - 1) * dx_m if i_neg else x_first
             y0 = y_first + (nj - 1) * dy_m if not j_pos else y_first
             return ProjectedGrid(
-                projection="polar_stereographic", nx=ni, ny=nj, dx=dx, dy=dy, x0=x0, y0=y0, **kw
+                projection="polar_stereographic",
+                nx=ni,
+                ny=nj,
+                dx=dx,
+                dy=dy,
+                x0=x0,
+                y0=y0,
+                **kw,
             )
 
         if gtype in {"lambert_azimuthal_equal_area", "laea"}:
             kw = {
-                "lat0": _get_float(spec, "standard_parallel", "lad", "lat0", default=0.0),
-                "lon0": _get_float(spec, "central_longitude", "lov", "lon0", default=0.0),
+                "lat0": _get_float(
+                    spec, "standard_parallel", "lad", "lat0", default=0.0
+                ),
+                "lon0": _get_float(
+                    spec, "central_longitude", "lov", "lon0", default=0.0
+                ),
                 "earth_radius": earth_r,
                 "semi_major_axis": semi_a,
                 "semi_minor_axis": semi_b,
@@ -3935,7 +4213,9 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 lon_first=lon_first,
                 **kw,
             )
-            return ProjectedGrid(projection="laea", nx=ni, ny=nj, dx=dx, dy=dy, x0=x0, y0=y0, **kw)
+            return ProjectedGrid(
+                projection="laea", nx=ni, ny=nj, dx=dx, dy=dy, x0=x0, y0=y0, **kw
+            )
 
         if gtype in {"albers", "aea", "albers_equal_area"}:
             lat1 = _get_float(spec, "latin1", "lad", default=0.0)
@@ -3944,7 +4224,9 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
                 "lat1": lat1,
                 "lat2": lat2,
                 "lat0": _get_float(spec, "lad", default=lat1),
-                "lon0": _get_float(spec, "lov", "central_longitude", "lon0", default=0.0),
+                "lon0": _get_float(
+                    spec, "lov", "central_longitude", "lon0", default=0.0
+                ),
                 "earth_radius": earth_r,
                 "semi_major_axis": semi_a,
                 "semi_minor_axis": semi_b,
@@ -3970,7 +4252,9 @@ def _from_gribx_grid_spec(spec: Mapping[str, Any]) -> Any:
     ):
         return unstructured_grid(spec["latitudes"], spec["longitudes"])
 
-    raise ValueError(f"unsupported gribx grid_spec family/grid_type: {family!r}/{gtype!r}")
+    raise ValueError(
+        f"unsupported gribx grid_spec family/grid_type: {family!r}/{gtype!r}"
+    )
 
 
 def _extract_axis_range(
@@ -3983,9 +4267,19 @@ def _extract_axis_range(
 ) -> tuple[int, float, float]:
     axis = spec.get(axis_key)
     shape = spec.get("shape")
-    inc = spec.get("grid") if isinstance(spec.get("grid"), (list, tuple)) else spec.get("increment")
-    n_hint = shape[shape_idx] if isinstance(shape, (list, tuple)) and len(shape) >= 2 else default_n
-    d_hint = inc[inc_idx] if isinstance(inc, (list, tuple)) and len(inc) >= 2 else default_d
+    inc = (
+        spec.get("grid")
+        if isinstance(spec.get("grid"), (list, tuple))
+        else spec.get("increment")
+    )
+    n_hint = (
+        shape[shape_idx]
+        if isinstance(shape, (list, tuple)) and len(shape) >= 2
+        else default_n
+    )
+    d_hint = (
+        inc[inc_idx] if isinstance(inc, (list, tuple)) and len(inc) >= 2 else default_d
+    )
 
     if isinstance(axis, (list, tuple)) and len(axis) == 3:
         start, stop, step = float(axis[0]), float(axis[1]), float(axis[2])
@@ -4012,12 +4306,16 @@ def _extract_axis_range(
         if n_hint is not None:
             n_val = int(n_hint)
             if n_val <= 0:
-                raise ValueError(f"axis '{axis_key}' size must be positive, got {n_val}")
+                raise ValueError(
+                    f"axis '{axis_key}' size must be positive, got {n_val}"
+                )
             step = 0.0 if n_val <= 1 else (stop - start) / float(n_val - 1)
             return n_val, start, step
     start = float(axis) if isinstance(axis, (int, float)) else 0.0
     if n_hint is None or d_hint is None:
-        raise ValueError(f"projection spec requires '{axis_key}' [start, stop, step] or 'shape' and increment")
+        raise ValueError(
+            f"projection spec requires '{axis_key}' [start, stop, step] or 'shape' and increment"
+        )
     return int(n_hint), start, float(d_hint)
 
 
@@ -4030,7 +4328,7 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
             if not isinstance(parsed_json, Mapping):
                 raise FullposGridError(
                     "JSON grid_spec must decode to an object",
-                    hint="Provide a JSON object such as '{\"grid\": \"O320\"}' or '{\"type\": \"regular_ll\", \"resolution\": 1.0}'.",
+                    hint='Provide a JSON object such as \'{"grid": "O320"}\' or \'{"type": "regular_ll", "resolution": 1.0}\'.',
                 )
             spec = parsed_json
         else:
@@ -4054,7 +4352,12 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
             target_null_island=spec.get("target_null_island"),
         )
 
-    raw_type = str(spec.get("type", spec.get("grid_type", spec.get("gridType", "")))).strip().lower().replace("-", "_")
+    raw_type = (
+        str(spec.get("type", spec.get("grid_type", spec.get("gridType", ""))))
+        .strip()
+        .lower()
+        .replace("-", "_")
+    )
     if raw_type in {"cubed_sphere_lfric", "lfric"}:
         return lfric_cubed_sphere_grid(
             int(spec["n"]),
@@ -4080,7 +4383,9 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
             pl_arr = np.asarray(pl, dtype=np.int64)
             n_raw = _first_non_none(spec, "n", "N")
             n_val = int(n_raw) if n_raw is not None else int(pl_arr.size // 2)
-            if pl_arr.shape == (2 * n_val,) and np.array_equal(pl_arr, octahedral_pl(n_val)):
+            if pl_arr.shape == (2 * n_val,) and np.array_equal(
+                pl_arr, octahedral_pl(n_val)
+            ):
                 return _parse_grid_str(f"O{n_val}")
             return classic_reduced_grid_from_pl(n_val, pl_arr)
         n_raw = _first_non_none(spec, "n", "N")
@@ -4088,26 +4393,36 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
             raise ValueError(f"{raw_type} grid_spec requires 'n'")
         n_val = int(n_raw)
         if raw_type == "reduced_gg" and not bool(spec.get("octahedral", False)):
-            raise ValueError("reduced_gg grid_spec requires 'pl' (or use type='octahedral')")
+            raise ValueError(
+                "reduced_gg grid_spec requires 'pl' (or use type='octahedral')"
+            )
         prefix = "O" if raw_type in {"octahedral", "reduced_gg"} else "F"
         return _parse_grid_str(f"{prefix}{n_val}")
     if raw_type in {"irregular_ll", "irregular_latlon"}:
         lats = _first_non_none(spec, "latitudes", "latitude", "lat")
         lons = _first_non_none(spec, "longitudes", "longitude", "lon")
         if lats is None or lons is None:
-            raise ValueError("irregular_ll grid_spec requires 'latitudes' and 'longitudes'")
+            raise ValueError(
+                "irregular_ll grid_spec requires 'latitudes' and 'longitudes'"
+            )
         return irregular_latlon_grid(lats, lons, name=spec.get("name"))
     if raw_type in {"unstructured", "unstructured_grid"}:
         lats = _first_non_none(spec, "latitudes", "latitude", "lat")
         lons = _first_non_none(spec, "longitudes", "longitude", "lon")
         if lats is None or lons is None:
-            raise ValueError("unstructured grid_spec requires 'latitudes' and 'longitudes'")
-        return unstructured_grid(lats, lons, name=str(spec.get("name") or "unstructured"))
+            raise ValueError(
+                "unstructured grid_spec requires 'latitudes' and 'longitudes'"
+            )
+        return unstructured_grid(
+            lats, lons, name=str(spec.get("name") or "unstructured")
+        )
     if raw_type in {"curvilinear", "curvilinear_grid"}:
         lats = _first_non_none(spec, "latitudes", "latitude", "lats", "lats_2d")
         lons = _first_non_none(spec, "longitudes", "longitude", "lons", "lons_2d")
         if lats is None or lons is None:
-            raise ValueError("curvilinear grid_spec requires 'latitudes' and 'longitudes'")
+            raise ValueError(
+                "curvilinear grid_spec requires 'latitudes' and 'longitudes'"
+            )
         return curvilinear_grid(
             lats,
             lons,
@@ -4139,7 +4454,9 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
     proj_map = spec.get("projection")
     if isinstance(proj_map, Mapping):
         merged = dict(spec)
-        ptype_raw = str(proj_map.get("type", raw_type)).strip().lower().replace("-", "_")
+        ptype_raw = (
+            str(proj_map.get("type", raw_type)).strip().lower().replace("-", "_")
+        )
     else:
         merged = dict(spec)
         ptype_raw = raw_type
@@ -4166,7 +4483,9 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
         "geostationary": "space_view",
     }
     if ptype_raw not in alias_proj:
-        raise ValueError(f"unsupported grid_spec type/projection: {raw_type or ptype_raw!r}")
+        raise ValueError(
+            f"unsupported grid_spec type/projection: {raw_type or ptype_raw!r}"
+        )
     proj = alias_proj[ptype_raw]
 
     p_src = proj_map if isinstance(proj_map, Mapping) else merged
@@ -4175,7 +4494,8 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
         or _first_non_none(merged, "figure", "ellipsoid", "earth")
     )
     if semi_a is None and (
-        merged.get("semi_major_axis") is not None or merged.get("semi_minor_axis") is not None
+        merged.get("semi_major_axis") is not None
+        or merged.get("semi_minor_axis") is not None
     ):
         semi_a = (
             float(merged["semi_major_axis"])
@@ -4204,8 +4524,16 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
         else:
             lat0 = 0.0
 
-    dx_default = _first_non_none(merged, "dx", "dlon") if proj == "rotated_latlon" else merged.get("dx")
-    dy_default = _first_non_none(merged, "dy", "dlat") if proj == "rotated_latlon" else merged.get("dy")
+    dx_default = (
+        _first_non_none(merged, "dx", "dlon")
+        if proj == "rotated_latlon"
+        else merged.get("dx")
+    )
+    dy_default = (
+        _first_non_none(merged, "dy", "dlat")
+        if proj == "rotated_latlon"
+        else merged.get("dy")
+    )
     nx, x_start, dx = _extract_axis_range(
         merged, "x", 1, 0, _first_non_none(merged, "nx", "Ni", "Nx"), dx_default
     )
@@ -4254,12 +4582,18 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
         lat1 = _get_opt_float(p_src, "lat1")
         lat2 = _get_opt_float(p_src, "lat2")
 
-    k0 = _get_float(p_src, "k0", "scale_factor", default=_get_float(merged, "k0", default=1.0))
+    k0 = _get_float(
+        p_src, "k0", "scale_factor", default=_get_float(merged, "k0", default=1.0)
+    )
     lat_ts_raw = _get_opt_float(p_src, "lat_ts")
     lat_ts = (
         lat_ts_raw
         if lat_ts_raw is not None
-        else (float(lat1) if lat1 is not None and proj in {"mercator", "polar_stereographic"} else 0.0)
+        else (
+            float(lat1)
+            if lat1 is not None and proj in {"mercator", "polar_stereographic"}
+            else 0.0
+        )
     )
     if p_src.get("north_pole") is not None:
         north_pole = bool(p_src["north_pole"])
@@ -4284,12 +4618,28 @@ def from_grid_spec(spec: Mapping[str, Any] | str) -> Any:
     elif merged.get("false_lonlat") is not None:
         flon, flat = merged["false_lonlat"]
         fx_fwd, fy_fwd = _resolve_projected_origin_from_first_latlon(
-            projection=proj, nx=nx, ny=ny, dx=dx, dy=dy,
-            lat_first=float(flat), lon_first=float(flon),
-            lat1=lat1, lat2=lat2, lat0=lat0, lon0=lon0, lat_ts=lat_ts,
-            north_pole=north_pole, south_pole_lat=splat, south_pole_lon=splon,
-            angle_of_rotation=ang_rot, earth_radius=earth_r, altitude=alt,
-            sweep_axis=sweep, semi_major_axis=semi_a, semi_minor_axis=semi_b, k0=k0,
+            projection=proj,
+            nx=nx,
+            ny=ny,
+            dx=dx,
+            dy=dy,
+            lat_first=float(flat),
+            lon_first=float(flon),
+            lat1=lat1,
+            lat2=lat2,
+            lat0=lat0,
+            lon0=lon0,
+            lat_ts=lat_ts,
+            north_pole=north_pole,
+            south_pole_lat=splat,
+            south_pole_lon=splon,
+            angle_of_rotation=ang_rot,
+            earth_radius=earth_r,
+            altitude=alt,
+            sweep_axis=sweep,
+            semi_major_axis=semi_a,
+            semi_minor_axis=semi_b,
+            k0=k0,
         )
         x0 = x_start + fx_fwd
         y0 = y_start + fy_fwd
@@ -4330,7 +4680,11 @@ def to_grid_spec(grid: Any) -> dict[str, Any]:
         if grid.kind == "octahedral":
             return {"type": "octahedral", "n": int(grid.n)}
         if grid.kind == "classic_reduced" and grid.pl is not None:
-            return {"type": "reduced_gg", "n": int(grid.n), "pl": [int(v) for v in grid.pl]}
+            return {
+                "type": "reduced_gg",
+                "n": int(grid.n),
+                "pl": [int(v) for v in grid.pl],
+            }
         return {"type": "regular_gg", "n": int(grid.n)}
     if isinstance(grid, RegularLatLonGrid):
         if grid.is_irregular_ll:
@@ -4371,7 +4725,10 @@ def to_grid_spec(grid: Any) -> dict[str, Any]:
             spec_cg["cell_areas"] = grid.cell_areas.tolist()
         return spec_cg
     if isinstance(grid, ProjectedGrid):
-        if grid.name in {"LAEA-EFAS-5km", "SMUFF-OPERA-2km"} and grid == _resolve_named_preset(grid.name):
+        if grid.name in {
+            "LAEA-EFAS-5km",
+            "SMUFF-OPERA-2km",
+        } and grid == _resolve_named_preset(grid.name):
             return {"grid": grid.name}
         spec: dict[str, Any] = {
             "type": grid.projection,
@@ -4432,11 +4789,16 @@ def to_grid_spec(grid: Any) -> dict[str, Any]:
                 if eq_lat is not None:
                     lfric_spec["equatorial_latitude"] = float(eq_lat)
                 if sp_pair is not None:
-                    lfric_spec["target_south_pole"] = [float(sp_pair[0]), float(sp_pair[1])]
+                    lfric_spec["target_south_pole"] = [
+                        float(sp_pair[0]),
+                        float(sp_pair[1]),
+                    ]
                 return lfric_spec
         m = _CS_LFR_RE.match(grid.name)
         if m and not grid.has_connectivity and grid.cell_areas is None:
-            canon = lfric_cubed_sphere_grid(int(m.group(1)), arrangement=(m.group(2) or "C").upper())
+            canon = lfric_cubed_sphere_grid(
+                int(m.group(1)), arrangement=(m.group(2) or "C").upper()
+            )
             if (
                 grid.name == canon.name
                 and np.array_equal(grid.lats, canon.lats)

@@ -251,7 +251,15 @@ def _compile_cy49r1_gwd_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy49r1_gwd_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -269,43 +277,180 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
 
     lib.cy49r1_gwd_init_constants_c.argtypes = [c_dp]
     lib.cy49r1_gwd_setup_levels_c.argtypes = [
-        c_i, c_d, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_i, c_i, c_i,
-        c_ip, c_dp, c_ip, c_dp, c_ip,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_dp,
+        c_ip,
+        c_dp,
+        c_ip,
     ]
     lib.cy49r1_gwsetup_c.argtypes = [
-        c_i, c_i, c_i, c_ip,
-        c_d, c_d, c_d, c_d, c_d, c_d, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_ip, c_ip, c_ip, c_ip, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_gwprofil_c.argtypes = [
-        c_i, c_i, c_ip,
-        c_ip, c_ip, c_ip, c_ip, c_ip,
-        c_d, c_d, c_d, c_d, c_i, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_gwdrag_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i,
-        c_d, c_d, c_d, c_d, c_d, c_d, c_d, c_d, c_d, c_i, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_gwdrag_wms_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_d,
-        c_d, c_d, c_d, c_d, c_i,
-        c_i, c_i, c_d, c_d, c_d,
-        c_i, c_i, c_i, c_d,
-        c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_d,
+        c_d,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_gwdrag_wmss_c.argtypes = [
-        c_i, c_i, c_i, c_d,
-        c_d, c_d, c_i, c_i, c_d, c_d, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_d,
+        c_d,
+        c_i,
+        c_i,
+        c_d,
+        c_d,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     return lib
 
@@ -330,8 +475,10 @@ def _std_atmosphere_temperature(p_pa: np.ndarray) -> np.ndarray:
     """Simple smooth standard-atmosphere temperature profile (K) vs pressure (Pa)."""
     ln_p = np.log(np.maximum(p_pa, 0.1))
     # Troposphere-like cooling up to ~200 hPa, stratosphere warming up to ~1 hPa, mesosphere cooling above.
-    t_trop = 288.15 - 70.0 * np.clip((np.log(101325.0) - ln_p) / np.log(101325.0 / 20000.0), 0.0, 1.0)
-    strat_bump = 52.0 * np.exp(-((ln_p - np.log(100.0)) / 1.8) ** 2)
+    t_trop = 288.15 - 70.0 * np.clip(
+        (np.log(101325.0) - ln_p) / np.log(101325.0 / 20000.0), 0.0, 1.0
+    )
+    strat_bump = 52.0 * np.exp(-(((ln_p - np.log(100.0)) / 1.8) ** 2))
     return np.maximum(195.0, t_trop + strat_bump)
 
 
@@ -353,9 +500,29 @@ def _hybrid_grid_22() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Return 22-level hybrid (pvah, pvbh, p_half_sfc, p_full_sfc) covering < 9.9 Pa to 101325 Pa."""
     p_half = np.array(
         [
-            0.0, 4.0, 9.0, 20.0, 45.0, 100.0, 250.0, 600.0, 1400.0,
-            3000.0, 6000.0, 11000.0, 18000.0, 28000.0, 40000.0, 53000.0,
-            66000.0, 77000.0, 86000.0, 93000.0, 97500.0, 100000.0, 101325.0,
+            0.0,
+            4.0,
+            9.0,
+            20.0,
+            45.0,
+            100.0,
+            250.0,
+            600.0,
+            1400.0,
+            3000.0,
+            6000.0,
+            11000.0,
+            18000.0,
+            28000.0,
+            40000.0,
+            53000.0,
+            66000.0,
+            77000.0,
+            86000.0,
+            93000.0,
+            97500.0,
+            100000.0,
+            101325.0,
         ],
         dtype=np.float64,
     )
@@ -375,9 +542,27 @@ def _spectral_grid_20() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     """Return 20-level pressure grid (pvah, pvbh, p_half, p_full) from 0.5 Pa to 101325 Pa."""
     p_half = np.array(
         [
-            0.5, 2.0, 5.0, 12.0, 30.0, 75.0, 180.0, 420.0, 950.0, 2100.0,
-            4500.0, 9000.0, 16000.0, 26000.0, 38000.0, 51000.0, 65000.0,
-            78000.0, 89000.0, 97000.0, 101325.0,
+            0.5,
+            2.0,
+            5.0,
+            12.0,
+            30.0,
+            75.0,
+            180.0,
+            420.0,
+            950.0,
+            2100.0,
+            4500.0,
+            9000.0,
+            16000.0,
+            26000.0,
+            38000.0,
+            51000.0,
+            65000.0,
+            78000.0,
+            89000.0,
+            97000.0,
+            101325.0,
         ],
         dtype=np.float64,
     )
@@ -414,12 +599,22 @@ def _run_setup_levels(
     wms_flag = _i32(np.zeros(4))
 
     lib.cy49r1_gwd_setup_levels_c(
-        klev, float(tstep),
-        _ptr_f64(_f64(p_ref)), _ptr_f64(_f64(phi_std)), _ptr_f64(_f64(t_std[:, 0])),
-        _ptr_f64(_f64(p_half_ref)), _ptr_f64(_f64(pvah)), _ptr_f64(_f64(pvbh)),
-        1 if lephys else 0, int(nlaunchlev), int(nslope),
-        _ptr_i32(int_out), _ptr_f64(gwd_real), _ptr_i32(gwd_flag),
-        _ptr_f64(wms_real), _ptr_i32(wms_flag),
+        klev,
+        float(tstep),
+        _ptr_f64(_f64(p_ref)),
+        _ptr_f64(_f64(phi_std)),
+        _ptr_f64(_f64(t_std[:, 0])),
+        _ptr_f64(_f64(p_half_ref)),
+        _ptr_f64(_f64(pvah)),
+        _ptr_f64(_f64(pvbh)),
+        1 if lephys else 0,
+        int(nlaunchlev),
+        int(nslope),
+        _ptr_i32(int_out),
+        _ptr_f64(gwd_real),
+        _ptr_i32(gwd_flag),
+        _ptr_f64(wms_real),
+        _ptr_i32(wms_flag),
     )
 
     return {
@@ -469,7 +664,9 @@ def _build_constants_payload(lib: ctypes.CDLL) -> dict[str, Any]:
     pvah20, pvbh20, p_half20, p_full20 = _spectral_grid_20()
 
     lev22 = _run_setup_levels(lib, pvah22, pvbh22, p_full22, p_half22, lephys=True)
-    lev22_nophys = _run_setup_levels(lib, pvah22, pvbh22, p_full22, p_half22, lephys=False)
+    lev22_nophys = _run_setup_levels(
+        lib, pvah22, pvbh22, p_full22, p_half22, lephys=False
+    )
     lev20 = _run_setup_levels(lib, pvah20, pvbh20, p_full20, p_half20, lephys=True)
     lev20_multi = _run_setup_levels(
         lib, pvah20, pvbh20, p_full20, p_half20, lephys=True, nlaunchlev=3, nslope=1
@@ -562,7 +759,9 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
     gwd_def = const_payload["sugwd_defaults"]
 
     # Slightly varied surface pressure per column so hybrid pressure varies realistically.
-    ps_cols = np.array([101200.0, 99500.0, 100800.0, 98500.0, 101325.0, 100200.0], dtype=np.float64)
+    ps_cols = np.array(
+        [101200.0, 99500.0, 100800.0, 98500.0, 101325.0, 100200.0], dtype=np.float64
+    )
     paph = _f64(pvah[:, None] + pvbh[:, None] * ps_cols[None, :])
     pap = _f64(0.5 * (paph[:-1, :] + paph[1:, :]))
 
@@ -587,17 +786,21 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
     pv[:, 0] = np.linspace(8.0, 3.2, nlev)
 
     # Col 1: aloft wave breaking (unblocked: PHSTD=140 m, strong low-level wind -> pnu < GFRCRIT, breaking aloft).
-    pu[:, 1] = np.concatenate([
-        np.linspace(45.0, 26.0, 12),
-        np.linspace(26.0, 28.0, nlev - 12),
-    ])
+    pu[:, 1] = np.concatenate(
+        [
+            np.linspace(45.0, 26.0, 12),
+            np.linspace(26.0, 28.0, nlev - 12),
+        ]
+    )
     pv[:, 1] = np.linspace(8.0, 4.0, nlev)
 
     # Col 2: critical-level wind reversal with nonzero surface stress (PHSTD=160 m, u_low~26 -> kcrit > 1 zeroes nonzero ptau).
-    pu[:, 2] = np.concatenate([
-        np.linspace(-25.0, -5.0, 11),
-        np.array([0.0, 6.0, 14.0, 20.0, 24.0, 26.0, 27.0, 27.5, 28.0, 28.0, 28.0]),
-    ])
+    pu[:, 2] = np.concatenate(
+        [
+            np.linspace(-25.0, -5.0, 11),
+            np.array([0.0, 6.0, 14.0, 20.0, 24.0, 26.0, 27.0, 27.5, 28.0, 28.0, 28.0]),
+        ]
+    )
     pv[:, 2] = np.linspace(-3.0, 2.0, nlev)
 
     # Col 3: near-zero zonal flow (|PULOW| < GVSEC = 0.10), pure meridional flow + tiny gamma.
@@ -609,10 +812,12 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
     pv[:, 4] = np.linspace(5.0, -2.0, nlev)
 
     # Col 5: strong stratospheric limiter (|psoteu| clamped to GTENLIM) & GRFPLM top-layer adjustment.
-    pu[:, 5] = np.concatenate([
-        np.array([6.0, 8.0, 10.0, 12.0, 14.0, 17.0, 21.0, 25.0, 29.0, 32.0]),
-        np.linspace(34.0, 36.0, nlev - 10),
-    ])
+    pu[:, 5] = np.concatenate(
+        [
+            np.array([6.0, 8.0, 10.0, 12.0, 14.0, 17.0, 21.0, 25.0, 29.0, 32.0]),
+            np.linspace(34.0, 36.0, nlev - 10),
+        ]
+    )
     pv[:, 5] = np.linspace(2.0, 5.0, nlev)
 
     pu = _f64(pu)
@@ -646,16 +851,44 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
     pdmod = _f64(np.zeros(ncol))
 
     lib.cy49r1_gwsetup_c(
-        ncol, nlev, nktopg_1b, _ptr_i32(ldgwd),
-        gwd_def["gkdrag"], gwd_def["gkwake"], gwd_def["grcrit"], gwd_def["gfrcrit"],
-        gwd_def["gvsec"], gwd_def["gssec"], gwd_def["gtsec"],
-        _ptr_f64(paph), _ptr_f64(pap), _ptr_f64(pu), _ptr_f64(pv), _ptr_f64(pt),
-        _ptr_f64(pgeo), _ptr_f64(phstd), _ptr_f64(ptheta), _ptr_f64(pgamma_setup),
-        _ptr_i32(kkcrith), _ptr_i32(kcrit), _ptr_i32(kkenvh), _ptr_i32(kknu), _ptr_i32(kknu2),
-        _ptr_f64(prho), _ptr_f64(pri), _ptr_f64(pstab), _ptr_f64(ptau_init),
-        _ptr_f64(pvph), _ptr_f64(ppsi), _ptr_f64(pzdep),
-        _ptr_f64(pulow), _ptr_f64(pvlow), _ptr_f64(pnu),
-        _ptr_f64(pd1), _ptr_f64(pd2), _ptr_f64(pdmod),
+        ncol,
+        nlev,
+        nktopg_1b,
+        _ptr_i32(ldgwd),
+        gwd_def["gkdrag"],
+        gwd_def["gkwake"],
+        gwd_def["grcrit"],
+        gwd_def["gfrcrit"],
+        gwd_def["gvsec"],
+        gwd_def["gssec"],
+        gwd_def["gtsec"],
+        _ptr_f64(paph),
+        _ptr_f64(pap),
+        _ptr_f64(pu),
+        _ptr_f64(pv),
+        _ptr_f64(pt),
+        _ptr_f64(pgeo),
+        _ptr_f64(phstd),
+        _ptr_f64(ptheta),
+        _ptr_f64(pgamma_setup),
+        _ptr_i32(kkcrith),
+        _ptr_i32(kcrit),
+        _ptr_i32(kkenvh),
+        _ptr_i32(kknu),
+        _ptr_i32(kknu2),
+        _ptr_f64(prho),
+        _ptr_f64(pri),
+        _ptr_f64(pstab),
+        _ptr_f64(ptau_init),
+        _ptr_f64(pvph),
+        _ptr_f64(ppsi),
+        _ptr_f64(pzdep),
+        _ptr_f64(pulow),
+        _ptr_f64(pvlow),
+        _ptr_f64(pnu),
+        _ptr_f64(pd1),
+        _ptr_f64(pd2),
+        _ptr_f64(pdmod),
     )
 
     # Compute surface stress tau_sfc matching GWDRAG:228-236 for standalone GWPROFIL input.
@@ -669,7 +902,7 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
                 gwd_def["gkdrag"]
                 * float(prho[nlev, jl])
                 * float(psig[jl])
-                * (zeff ** 2)
+                * (zeff**2)
                 / 9.0
                 / zstd
                 * float(pvph[nlev, jl])
@@ -680,22 +913,56 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
     # 2. Standalone GWPROFIL (LPHYLIN = False and True)
     ptau_nl = ptau_in.copy()
     lib.cy49r1_gwprofil_c(
-        ncol, nlev, _ptr_i32(ldgwd),
-        _ptr_i32(kkcrith), _ptr_i32(kcrit), _ptr_i32(kkenvh), _ptr_i32(kknu), _ptr_i32(kknu2),
-        gwd_def["gkdrag"], gwd_def["grcrit"], gwd_def["gssec"], gwd_def["gtsec"],
-        0, 0.15,
-        _ptr_f64(paph), _ptr_f64(prho), _ptr_f64(pstab), _ptr_f64(pvph),
-        _ptr_f64(pri), _ptr_f64(ptau_nl), _ptr_f64(pdmod), _ptr_f64(psig), _ptr_f64(phstd),
+        ncol,
+        nlev,
+        _ptr_i32(ldgwd),
+        _ptr_i32(kkcrith),
+        _ptr_i32(kcrit),
+        _ptr_i32(kkenvh),
+        _ptr_i32(kknu),
+        _ptr_i32(kknu2),
+        gwd_def["gkdrag"],
+        gwd_def["grcrit"],
+        gwd_def["gssec"],
+        gwd_def["gtsec"],
+        0,
+        0.15,
+        _ptr_f64(paph),
+        _ptr_f64(prho),
+        _ptr_f64(pstab),
+        _ptr_f64(pvph),
+        _ptr_f64(pri),
+        _ptr_f64(ptau_nl),
+        _ptr_f64(pdmod),
+        _ptr_f64(psig),
+        _ptr_f64(phstd),
     )
 
     ptau_lin = ptau_in.copy()
     lib.cy49r1_gwprofil_c(
-        ncol, nlev, _ptr_i32(ldgwd),
-        _ptr_i32(kkcrith), _ptr_i32(kcrit), _ptr_i32(kkenvh), _ptr_i32(kknu), _ptr_i32(kknu2),
-        gwd_def["gkdrag"], gwd_def["grcrit"], gwd_def["gssec"], gwd_def["gtsec"],
-        1, 0.12,
-        _ptr_f64(paph), _ptr_f64(prho), _ptr_f64(pstab), _ptr_f64(pvph),
-        _ptr_f64(pri), _ptr_f64(ptau_lin), _ptr_f64(pdmod), _ptr_f64(psig), _ptr_f64(phstd),
+        ncol,
+        nlev,
+        _ptr_i32(ldgwd),
+        _ptr_i32(kkcrith),
+        _ptr_i32(kcrit),
+        _ptr_i32(kkenvh),
+        _ptr_i32(kknu),
+        _ptr_i32(kknu2),
+        gwd_def["gkdrag"],
+        gwd_def["grcrit"],
+        gwd_def["gssec"],
+        gwd_def["gtsec"],
+        1,
+        0.12,
+        _ptr_f64(paph),
+        _ptr_f64(prho),
+        _ptr_f64(pstab),
+        _ptr_f64(pvph),
+        _ptr_f64(pri),
+        _ptr_f64(ptau_lin),
+        _ptr_f64(pdmod),
+        _ptr_f64(psig),
+        _ptr_f64(phstd),
     )
 
     # 3. Full GWDRAG across LPHYLIN = False, LPHYLIN = True (RLPDRAG=0.0), LPHYLIN = True (RLPDRAG=0.15)
@@ -710,15 +977,35 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
         psotev = _f64(np.zeros((nlev, ncol)))
         psobeta = _f64(np.zeros((nlev, ncol)))
         lib.cy49r1_gwdrag_c(
-            ncol, nlev, nktopg_1b, ngwdtop_1b, ngwdlim_1b,
-            gwd_def["gkdrag"], gwd_def["gkwake"], gwd_def["grcrit"], gwd_def["gfrcrit"],
-            gwd_def["gvsec"], gwd_def["gssec"], gwd_def["gtsec"],
-            gwd_def["grfplm"], gwd_def["gtenlim"],
-            lphylin_int, rlpdrag,
-            _ptr_f64(paph), _ptr_f64(pap), _ptr_f64(pgeo),
-            _ptr_f64(pt), _ptr_f64(pu), _ptr_f64(pv),
-            _ptr_f64(phstd), _ptr_f64(pgamma_tmp), _ptr_f64(ptheta), _ptr_f64(psig),
-            _ptr_f64(psoteu), _ptr_f64(psotev), _ptr_f64(psobeta),
+            ncol,
+            nlev,
+            nktopg_1b,
+            ngwdtop_1b,
+            ngwdlim_1b,
+            gwd_def["gkdrag"],
+            gwd_def["gkwake"],
+            gwd_def["grcrit"],
+            gwd_def["gfrcrit"],
+            gwd_def["gvsec"],
+            gwd_def["gssec"],
+            gwd_def["gtsec"],
+            gwd_def["grfplm"],
+            gwd_def["gtenlim"],
+            lphylin_int,
+            rlpdrag,
+            _ptr_f64(paph),
+            _ptr_f64(pap),
+            _ptr_f64(pgeo),
+            _ptr_f64(pt),
+            _ptr_f64(pu),
+            _ptr_f64(pv),
+            _ptr_f64(phstd),
+            _ptr_f64(pgamma_tmp),
+            _ptr_f64(ptheta),
+            _ptr_f64(psig),
+            _ptr_f64(psoteu),
+            _ptr_f64(psotev),
+            _ptr_f64(psobeta),
         )
         gwdrag_golden[label] = {
             "psoteu": psoteu.tolist(),
@@ -734,12 +1021,21 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
     assert float(ptau_in[nlev, 2]) > 0.0, "Expected nonzero ptau_sfc in col 2"
     assert kcrit[2] > 1, f"Expected critical level in col 2, got kcrit={kcrit[2]}"
     assert abs(float(pulow[3])) < gwd_def["gvsec"], "Expected |PULOW| < GVSEC in col 3"
-    assert float(pgamma_setup[3]) == gwd_def["gtsec"], "Expected PGAMMA clamped to GTSEC"
+    assert float(pgamma_setup[3]) == gwd_def["gtsec"], (
+        "Expected PGAMMA clamped to GTSEC"
+    )
     assert np.all(np.asarray(gwdrag_golden["lphylin_false"]["psoteu"])[:, 4] == 0.0)
     assert np.all(np.asarray(gwdrag_golden["lphylin_false"]["psobeta"])[:, 4] == 0.0)
-    assert float(np.max(np.asarray(gwdrag_golden["lphylin_false"]["psobeta"])[:, 0])) > 0.0
+    assert (
+        float(np.max(np.asarray(gwdrag_golden["lphylin_false"]["psobeta"])[:, 0])) > 0.0
+    )
     assert np.all(np.asarray(gwdrag_golden["lphylin_true_rlpdrag_0"]["psoteu"]) == 0.0)
-    assert float(np.max(np.asarray(gwdrag_golden["lphylin_true_rlpdrag_0"]["psobeta"])[:, 0])) > 0.0
+    assert (
+        float(
+            np.max(np.asarray(gwdrag_golden["lphylin_true_rlpdrag_0"]["psobeta"])[:, 0])
+        )
+        > 0.0
+    )
     assert np.all(ptau_nl[: kcrit[2], 2] == 0.0)
     assert float(ptau_nl[3, 1]) < float(ptau_in[nlev, 1])
 
@@ -799,7 +1095,9 @@ def _build_sso_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[st
     }
 
 
-def _build_spectral_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> dict[str, Any]:
+def _build_spectral_cases(
+    lib: ctypes.CDLL, const_payload: dict[str, Any]
+) -> dict[str, Any]:
     """Build multi-latitude/regime spectral GWD (GWDRAG_WMS & GWDRAG_WMSS) cases."""
     _, _, p_half_1d, p_full_1d = _spectral_grid_20()
     nlev = int(p_full_1d.size)
@@ -813,7 +1111,9 @@ def _build_spectral_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> di
     t_std = _std_atmosphere_temperature(p_full_1d)
     stphi = _hydrostatic_geopotential(p_half_1d, t_std[:, None])[:, 0]
 
-    ps_cols = np.array([101100.0, 100500.0, 99800.0, 101500.0, 101325.0], dtype=np.float64)
+    ps_cols = np.array(
+        [101100.0, 100500.0, 99800.0, 101500.0, 101325.0], dtype=np.float64
+    )
     paph = np.repeat(p_half_1d[:, None], ncol, axis=1)
     paph[-1, :] = ps_cols
     paph = _f64(paph)
@@ -834,10 +1134,10 @@ def _build_spectral_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> di
     pu[:, 0] = 35.0 * np.sin(2.5 * np.pi * z_idx) - 8.0
     pv[:, 0] = 12.0 * np.cos(1.8 * np.pi * z_idx)
     # Col 1: Midlatitude NH strong westerly mesospheric/stratospheric jet
-    pu[:, 1] = 55.0 * np.exp(-((z_idx - 0.25) / 0.22) ** 2) + 8.0 * (1.0 - z_idx)
+    pu[:, 1] = 55.0 * np.exp(-(((z_idx - 0.25) / 0.22) ** 2)) + 8.0 * (1.0 - z_idx)
     pv[:, 1] = 15.0 * np.sin(np.pi * z_idx) - 5.0
     # Col 2: Midlatitude SH winter jet with wind reversal near tropopause
-    pu[:, 2] = -60.0 * np.exp(-((z_idx - 0.20) / 0.20) ** 2) + 18.0 * z_idx
+    pu[:, 2] = -60.0 * np.exp(-(((z_idx - 0.20) / 0.20) ** 2)) + 18.0 * z_idx
     pv[:, 2] = -10.0 * np.cos(2.0 * np.pi * z_idx)
     # Col 3: Polar vortex shear
     pu[:, 3] = 45.0 * (1.0 - 1.3 * z_idx)
@@ -856,19 +1156,162 @@ def _build_spectral_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> di
     ptstep = 900.0
 
     wms_variants: list[tuple[str, dict[str, Any]]] = [
-        ("default_ngauss2_lozpr_true", dict(ngauss=2, lozpr=True, nslope=1, gptwo=2.0, lgsatl=False, lgindl=False, lgacalc=False)),
-        ("ngauss1_precip", dict(ngauss=1, lozpr=True, nslope=1, gptwo=2.0, lgsatl=False, lgindl=False, lgacalc=False)),
-        ("ngauss3_uniform", dict(ngauss=3, lozpr=True, nslope=1, gptwo=2.0, lgsatl=False, lgindl=False, lgacalc=False)),
-        ("ngauss4_sh50s", dict(ngauss=4, lozpr=True, nslope=1, gptwo=2.0, lgsatl=False, lgindl=False, lgacalc=False)),
-        ("lozpr_false", dict(ngauss=2, lozpr=False, nslope=1, gptwo=2.0, lgsatl=False, lgindl=False, lgacalc=False)),
-        ("nslope_0", dict(ngauss=2, lozpr=True, nslope=0, gptwo=2.0, lgsatl=False, lgindl=False, lgacalc=False)),
-        ("nslope_neg1", dict(ngauss=2, lozpr=True, nslope=-1, gptwo=2.0, lgsatl=False, lgindl=False, lgacalc=False)),
-        ("nslope_2_lgsatl_true", dict(ngauss=2, lozpr=True, nslope=2, gptwo=2.0, lgsatl=True, lgindl=False, lgacalc=False)),
-        ("gptwo_3", dict(ngauss=2, lozpr=True, nslope=1, gptwo=3.0, lgsatl=False, lgindl=False, lgacalc=False)),
-        ("lgsatl_true", dict(ngauss=2, lozpr=True, nslope=1, gptwo=2.0, lgsatl=True, lgindl=False, lgacalc=False)),
-        ("lgindl_true", dict(ngauss=2, lozpr=True, nslope=1, gptwo=2.0, lgsatl=False, lgindl=True, lgacalc=False)),
-        ("lgacalc_true", dict(ngauss=2, lozpr=True, nslope=1, gptwo=2.0, lgsatl=False, lgindl=False, lgacalc=True)),
-        ("gptwo3_nslopeneg1_lgacalc_lgindl", dict(ngauss=1, lozpr=True, nslope=-1, gptwo=3.0, lgsatl=False, lgindl=True, lgacalc=True)),
+        (
+            "default_ngauss2_lozpr_true",
+            dict(
+                ngauss=2,
+                lozpr=True,
+                nslope=1,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "ngauss1_precip",
+            dict(
+                ngauss=1,
+                lozpr=True,
+                nslope=1,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "ngauss3_uniform",
+            dict(
+                ngauss=3,
+                lozpr=True,
+                nslope=1,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "ngauss4_sh50s",
+            dict(
+                ngauss=4,
+                lozpr=True,
+                nslope=1,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "lozpr_false",
+            dict(
+                ngauss=2,
+                lozpr=False,
+                nslope=1,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "nslope_0",
+            dict(
+                ngauss=2,
+                lozpr=True,
+                nslope=0,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "nslope_neg1",
+            dict(
+                ngauss=2,
+                lozpr=True,
+                nslope=-1,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "nslope_2_lgsatl_true",
+            dict(
+                ngauss=2,
+                lozpr=True,
+                nslope=2,
+                gptwo=2.0,
+                lgsatl=True,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "gptwo_3",
+            dict(
+                ngauss=2,
+                lozpr=True,
+                nslope=1,
+                gptwo=3.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "lgsatl_true",
+            dict(
+                ngauss=2,
+                lozpr=True,
+                nslope=1,
+                gptwo=2.0,
+                lgsatl=True,
+                lgindl=False,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "lgindl_true",
+            dict(
+                ngauss=2,
+                lozpr=True,
+                nslope=1,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=True,
+                lgacalc=False,
+            ),
+        ),
+        (
+            "lgacalc_true",
+            dict(
+                ngauss=2,
+                lozpr=True,
+                nslope=1,
+                gptwo=2.0,
+                lgsatl=False,
+                lgindl=False,
+                lgacalc=True,
+            ),
+        ),
+        (
+            "gptwo3_nslopeneg1_lgacalc_lgindl",
+            dict(
+                ngauss=1,
+                lozpr=True,
+                nslope=-1,
+                gptwo=3.0,
+                lgsatl=False,
+                lgindl=True,
+                lgacalc=True,
+            ),
+        ),
     ]
 
     wms_golden: dict[str, Any] = {}
@@ -878,22 +1321,49 @@ def _build_spectral_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> di
         pfluxu = _f64(np.zeros((nlev + 1, ncol)))
         pfluxv = _f64(np.zeros((nlev + 1, ncol)))
         lib.cy49r1_gwdrag_wms_c(
-            ncol, nlev, 1, nlaunch_1b, ptstep,
-            wms_def["gfluxlaun"], wms_def["gmstar_l"][0], wms_def["gcstar"],
-            cfg["gptwo"], cfg["nslope"],
-            1 if cfg["lozpr"] else 0, cfg["ngauss"],
-            wms_def["ggaussa"], wms_def["ggaussb"][0], wms_def["gcoeff"],
-            1 if cfg["lgacalc"] else 0, 1 if cfg["lgsatl"] else 0, 1 if cfg["lgindl"] else 0,
+            ncol,
+            nlev,
+            1,
+            nlaunch_1b,
+            ptstep,
+            wms_def["gfluxlaun"],
+            wms_def["gmstar_l"][0],
+            wms_def["gcstar"],
+            cfg["gptwo"],
+            cfg["nslope"],
+            1 if cfg["lozpr"] else 0,
+            cfg["ngauss"],
+            wms_def["ggaussa"],
+            wms_def["ggaussb"][0],
+            wms_def["gcoeff"],
+            1 if cfg["lgacalc"] else 0,
+            1 if cfg["lgsatl"] else 0,
+            1 if cfg["lgindl"] else 0,
             gssec,
-            _ptr_f64(_f64(p_half_1d)), _ptr_f64(_f64(stphi)), _ptr_f64(_f64(t_std)),
-            _ptr_f64(pt), _ptr_f64(pu), _ptr_f64(pv),
-            _ptr_f64(pap), _ptr_f64(paph), _ptr_f64(pgeo),
-            _ptr_f64(pgelat), _ptr_f64(pgaw), _ptr_f64(pprecip),
-            _ptr_f64(ptenu), _ptr_f64(ptenv), _ptr_f64(pfluxu), _ptr_f64(pfluxv),
+            _ptr_f64(_f64(p_half_1d)),
+            _ptr_f64(_f64(stphi)),
+            _ptr_f64(_f64(t_std)),
+            _ptr_f64(pt),
+            _ptr_f64(pu),
+            _ptr_f64(pv),
+            _ptr_f64(pap),
+            _ptr_f64(paph),
+            _ptr_f64(pgeo),
+            _ptr_f64(pgelat),
+            _ptr_f64(pgaw),
+            _ptr_f64(pprecip),
+            _ptr_f64(ptenu),
+            _ptr_f64(ptenv),
+            _ptr_f64(pfluxu),
+            _ptr_f64(pfluxv),
         )
         assert float(np.max(np.abs(ptenu[:, :4]))) > 0.0, f"Zero ptenu in {name}"
-        assert np.all(ptenu[:, 4] == 0.0), f"Expected zero ptenu for ZDX <= 2.35 km col 4 in {name}"
-        assert np.all(ptenu[nlaunch_1b:, :] == 0.0), f"Expected zero tendency below launch in {name}"
+        assert np.all(ptenu[:, 4] == 0.0), (
+            f"Expected zero ptenu for ZDX <= 2.35 km col 4 in {name}"
+        )
+        assert np.all(ptenu[nlaunch_1b:, :] == 0.0), (
+            f"Expected zero tendency below launch in {name}"
+        )
         wms_golden[name] = {
             "config": cfg,
             "ptenu": ptenu.tolist(),
@@ -910,13 +1380,29 @@ def _build_spectral_cases(lib: ctypes.CDLL, const_payload: dict[str, Any]) -> di
         pfluxu = _f64(np.zeros((nlev + 1, ncol)))
         pfluxv = _f64(np.zeros((nlev + 1, ncol)))
         lib.cy49r1_gwdrag_wmss_c(
-            ncol, nlev, nlaunch_1b, ptstep,
-            wms_def["gfluxlaun"], wms_def["gcstar"],
-            1 if lozpr else 0, 2, wms_def["ggaussa"], wms_def["ggaussb"][0], gssec,
-            _ptr_f64(pt), _ptr_f64(pu), _ptr_f64(pv),
-            _ptr_f64(pap), _ptr_f64(paph), _ptr_f64(pgeo),
-            _ptr_f64(pgelat), _ptr_f64(pgaw),
-            _ptr_f64(ptenu), _ptr_f64(ptenv), _ptr_f64(pfluxu), _ptr_f64(pfluxv),
+            ncol,
+            nlev,
+            nlaunch_1b,
+            ptstep,
+            wms_def["gfluxlaun"],
+            wms_def["gcstar"],
+            1 if lozpr else 0,
+            2,
+            wms_def["ggaussa"],
+            wms_def["ggaussb"][0],
+            gssec,
+            _ptr_f64(pt),
+            _ptr_f64(pu),
+            _ptr_f64(pv),
+            _ptr_f64(pap),
+            _ptr_f64(paph),
+            _ptr_f64(pgeo),
+            _ptr_f64(pgelat),
+            _ptr_f64(pgaw),
+            _ptr_f64(ptenu),
+            _ptr_f64(ptenv),
+            _ptr_f64(pfluxu),
+            _ptr_f64(pfluxv),
         )
         assert float(np.max(np.abs(ptenu[:, :4]))) > 0.0, f"Zero ptenu in wmss {name}"
         assert np.all(ptenu[:, 4] == 0.0)
@@ -1011,7 +1497,9 @@ def main() -> None:
             openifs_root = tmp_path / "openifs_src"
             fetch_upstream_tree(openifs_root)
 
-        so_path = _compile_cy49r1_gwd_shared(openifs_root, tmp_path / "build", fc=args.fc)
+        so_path = _compile_cy49r1_gwd_shared(
+            openifs_root, tmp_path / "build", fc=args.fc
+        )
         lib = _bind_library(so_path)
 
         const_payload = _build_constants_payload(lib)
@@ -1025,8 +1513,7 @@ def main() -> None:
                 "upstream_version": OPENIFS_VERSION,
                 "upstream_commit_sha": OPENIFS_COMMIT,
                 "routine_or_api": (
-                    "SUGWD,GWSETUP,GWPROFIL,GWDRAG,"
-                    "SUGWWMS,GWDRAG_WMS,GWDRAG_WMSS"
+                    "SUGWD,GWSETUP,GWPROFIL,GWDRAG,SUGWWMS,GWDRAG_WMS,GWDRAG_WMSS"
                 ),
                 "compiler_or_env": args.compiler_env,
                 "generated_by": "tools/golden_drivers/gen_openifs_cy49r1_gravity_wave.py",

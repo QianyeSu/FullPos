@@ -116,15 +116,26 @@ _STANDARD_CGRID_HDIM_PAIRS: tuple[tuple[str, str], ...] = (
     ("nlat", "nlon"),
 )
 
-_STANDARD_CGRID_HDIM_PAIR_SET: frozenset[tuple[str, str]] = frozenset(_STANDARD_CGRID_HDIM_PAIRS)
+_STANDARD_CGRID_HDIM_PAIR_SET: frozenset[tuple[str, str]] = frozenset(
+    _STANDARD_CGRID_HDIM_PAIRS
+)
 
 _STAGGERED_CGRID_FAMILIES: tuple[frozenset[tuple[str, str]], ...] = (
     frozenset({("yh", "xh"), ("yh", "xq"), ("yq", "xh"), ("yq", "xq")}),
-    frozenset({("eta_rho", "xi_rho"), ("eta_u", "xi_u"), ("eta_v", "xi_v"), ("eta_psi", "xi_psi")}),
+    frozenset(
+        {
+            ("eta_rho", "xi_rho"),
+            ("eta_u", "xi_u"),
+            ("eta_v", "xi_v"),
+            ("eta_psi", "xi_psi"),
+        }
+    ),
     frozenset({("j", "i"), ("j", "i_g"), ("j_g", "i"), ("j_g", "i_g")}),
     frozenset({("YC", "XC"), ("YC", "XG"), ("YG", "XC"), ("YG", "XG")}),
     frozenset({("yt_ocean", "xt_ocean"), ("yu_ocean", "xu_ocean")}),
-    frozenset({("y_T", "x_T"), ("y_C", "x_C"), ("y_U", "x_U"), ("y_V", "x_V"), ("y_F", "x_F")}),
+    frozenset(
+        {("y_T", "x_T"), ("y_C", "x_C"), ("y_U", "x_U"), ("y_V", "x_V"), ("y_F", "x_F")}
+    ),
 )
 
 __all__ = [
@@ -152,7 +163,9 @@ def _normalize_north_fold(north_fold: str) -> str:
     raise ValueError(f"unknown north_fold {north_fold!r}; expected 'none', 'T', or 'F'")
 
 
-def _extract_grid_latlon_deg(grid_obj: Any, expected_shape: tuple[int, int] | None = None) -> tuple[np.ndarray, np.ndarray]:
+def _extract_grid_latlon_deg(
+    grid_obj: Any, expected_shape: tuple[int, int] | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     if isinstance(grid_obj, CurvilinearGrid):
         la, lo = grid_obj.lats_2d, grid_obj.lons_2d
     elif isinstance(grid_obj, ProjectedGrid):
@@ -167,8 +180,12 @@ def _extract_grid_latlon_deg(grid_obj: Any, expected_shape: tuple[int, int] | No
         )
     la = np.ascontiguousarray(la, dtype=np.float64)
     lo = np.ascontiguousarray(lo, dtype=np.float64)
-    if expected_shape is not None and (la.shape != expected_shape or lo.shape != expected_shape):
-        raise ValueError(f"grid shape {la.shape} does not match expected shape {expected_shape}")
+    if expected_shape is not None and (
+        la.shape != expected_shape or lo.shape != expected_shape
+    ):
+        raise ValueError(
+            f"grid shape {la.shape} does not match expected shape {expected_shape}"
+        )
     return la, lo
 
 
@@ -255,7 +272,9 @@ def _coerce_2d_f64(
 ) -> np.ndarray:
     aligned = _align_2d_da(val, name, expected_dims)
     arr = np.ascontiguousarray(
-        np.asarray(aligned.values if is_dataarray(aligned) else aligned, dtype=np.float64)
+        np.asarray(
+            aligned.values if is_dataarray(aligned) else aligned, dtype=np.float64
+        )
     )
     if arr.shape != expected_shape:
         raise ValueError(f"{name} must have shape {expected_shape}, got {arr.shape}")
@@ -384,7 +403,10 @@ class ArakawaCGrid:
             if t_lat is not None or t_lon is not None:
                 raise ValueError("pass either t_lat/t_lon or t_grid, not both")
             src_t_grid: Any = t_grid
-        elif isinstance(t_lat, (CurvilinearGrid, ProjectedGrid, RegularLatLonGrid)) and t_lon is None:
+        elif (
+            isinstance(t_lat, (CurvilinearGrid, ProjectedGrid, RegularLatLonGrid))
+            and t_lon is None
+        ):
             src_t_grid = t_lat
         else:
             src_t_grid = None
@@ -403,7 +425,9 @@ class ArakawaCGrid:
                 canonical_dims = (str(t_lat.dims[0]), str(t_lat.dims[1]))
             t_lon_aligned = _align_2d_da(t_lon, "t_lon", canonical_dims)
             t_la_raw = t_lat.values if is_dataarray(t_lat) else t_lat
-            t_lo_raw = t_lon_aligned.values if is_dataarray(t_lon_aligned) else t_lon_aligned
+            t_lo_raw = (
+                t_lon_aligned.values if is_dataarray(t_lon_aligned) else t_lon_aligned
+            )
             t_la_arr = np.ascontiguousarray(np.asarray(t_la_raw, dtype=np.float64))
             t_lo_arr = np.ascontiguousarray(np.asarray(t_lo_raw, dtype=np.float64))
 
@@ -413,13 +437,17 @@ class ArakawaCGrid:
             )
         ny, nx = int(t_la_arr.shape[0]), int(t_la_arr.shape[1])
         if ny < 2 or nx < 2:
-            raise ValueError(f"ArakawaCGrid requires ny >= 2 and nx >= 2, got {(ny, nx)}")
+            raise ValueError(
+                f"ArakawaCGrid requires ny >= 2 and nx >= 2, got {(ny, nx)}"
+            )
         shape = (ny, nx)
 
         norm_fold = _normalize_north_fold(north_fold)
         eff_periodic_x = bool(periodic_x)
         if norm_fold != "none" and not eff_periodic_x:
-            raise ValueError("tripolar north_fold ('T' or 'F') requires periodic_x=True")
+            raise ValueError(
+                "tripolar north_fold ('T' or 'F') requires periodic_x=True"
+            )
         eff_radius = float(radius)
         if not np.isfinite(eff_radius) or eff_radius <= 0.0:
             raise ValueError(f"radius must be finite and positive, got {radius}")
@@ -441,9 +469,15 @@ class ArakawaCGrid:
         t_lat_rad = np.ascontiguousarray(np.deg2rad(t_la_arr), dtype=np.float64)
         t_lon_rad = np.ascontiguousarray(np.deg2rad(t_lo_arr), dtype=np.float64)
 
-        u_dims = _resolve_staggered_point_dims((u_lat, u_lon, e1u, e2u, umask), canonical_dims)
-        v_dims = _resolve_staggered_point_dims((v_lat, v_lon, e1v, e2v, vmask), canonical_dims)
-        f_dims = _resolve_staggered_point_dims((f_lat, f_lon, e1f, e2f, fmask), canonical_dims)
+        u_dims = _resolve_staggered_point_dims(
+            (u_lat, u_lon, e1u, e2u, umask), canonical_dims
+        )
+        v_dims = _resolve_staggered_point_dims(
+            (v_lat, v_lon, e1v, e2v, vmask), canonical_dims
+        )
+        f_dims = _resolve_staggered_point_dims(
+            (f_lat, f_lon, e1f, e2f, fmask), canonical_dims
+        )
 
         staggered_deg: dict[str, np.ndarray | None] = {}
         staggered_rad_in: dict[str, np.ndarray | None] = {}
@@ -467,18 +501,42 @@ class ArakawaCGrid:
             t_lat_rad,
             t_lon_rad,
             **staggered_rad_in,
-            e1t=_coerce_2d_f64(e1t, "e1t", shape, expected_dims=canonical_dims) if e1t is not None else None,
-            e2t=_coerce_2d_f64(e2t, "e2t", shape, expected_dims=canonical_dims) if e2t is not None else None,
-            e1u=_coerce_2d_f64(e1u, "e1u", shape, expected_dims=u_dims) if e1u is not None else None,
-            e2u=_coerce_2d_f64(e2u, "e2u", shape, expected_dims=u_dims) if e2u is not None else None,
-            e1v=_coerce_2d_f64(e1v, "e1v", shape, expected_dims=v_dims) if e1v is not None else None,
-            e2v=_coerce_2d_f64(e2v, "e2v", shape, expected_dims=v_dims) if e2v is not None else None,
-            e1f=_coerce_2d_f64(e1f, "e1f", shape, expected_dims=f_dims) if e1f is not None else None,
-            e2f=_coerce_2d_f64(e2f, "e2f", shape, expected_dims=f_dims) if e2f is not None else None,
-            tmask=_coerce_2d_bool(tmask, "tmask", shape, expected_dims=canonical_dims) if tmask is not None else None,
-            umask=_coerce_2d_bool(umask, "umask", shape, expected_dims=u_dims) if umask is not None else None,
-            vmask=_coerce_2d_bool(vmask, "vmask", shape, expected_dims=v_dims) if vmask is not None else None,
-            fmask=_coerce_2d_bool(fmask, "fmask", shape, expected_dims=f_dims) if fmask is not None else None,
+            e1t=_coerce_2d_f64(e1t, "e1t", shape, expected_dims=canonical_dims)
+            if e1t is not None
+            else None,
+            e2t=_coerce_2d_f64(e2t, "e2t", shape, expected_dims=canonical_dims)
+            if e2t is not None
+            else None,
+            e1u=_coerce_2d_f64(e1u, "e1u", shape, expected_dims=u_dims)
+            if e1u is not None
+            else None,
+            e2u=_coerce_2d_f64(e2u, "e2u", shape, expected_dims=u_dims)
+            if e2u is not None
+            else None,
+            e1v=_coerce_2d_f64(e1v, "e1v", shape, expected_dims=v_dims)
+            if e1v is not None
+            else None,
+            e2v=_coerce_2d_f64(e2v, "e2v", shape, expected_dims=v_dims)
+            if e2v is not None
+            else None,
+            e1f=_coerce_2d_f64(e1f, "e1f", shape, expected_dims=f_dims)
+            if e1f is not None
+            else None,
+            e2f=_coerce_2d_f64(e2f, "e2f", shape, expected_dims=f_dims)
+            if e2f is not None
+            else None,
+            tmask=_coerce_2d_bool(tmask, "tmask", shape, expected_dims=canonical_dims)
+            if tmask is not None
+            else None,
+            umask=_coerce_2d_bool(umask, "umask", shape, expected_dims=u_dims)
+            if umask is not None
+            else None,
+            vmask=_coerce_2d_bool(vmask, "vmask", shape, expected_dims=v_dims)
+            if vmask is not None
+            else None,
+            fmask=_coerce_2d_bool(fmask, "fmask", shape, expected_dims=f_dims)
+            if fmask is not None
+            else None,
             periodic_x=eff_periodic_x,
             north_fold=norm_fold,
             radius=eff_radius,
@@ -534,17 +592,45 @@ class ArakawaCGrid:
                     return ds.data_vars[c]
             return None
 
-        t_lat = _pick("t_lat", "gphit", "nav_lat_t", "nav_lat", "geolat", "lat_rho", "latitude", "lat")
-        t_lon = _pick("t_lon", "glamt", "nav_lon_t", "nav_lon", "geolon", "lon_rho", "longitude", "lon")
+        t_lat = _pick(
+            "t_lat",
+            "gphit",
+            "nav_lat_t",
+            "nav_lat",
+            "geolat",
+            "lat_rho",
+            "latitude",
+            "lat",
+        )
+        t_lon = _pick(
+            "t_lon",
+            "glamt",
+            "nav_lon_t",
+            "nav_lon",
+            "geolon",
+            "lon_rho",
+            "longitude",
+            "lon",
+        )
         if t_lat is None or t_lon is None:
-            raise ValueError("could not locate 2D T-point latitude/longitude in Dataset")
+            raise ValueError(
+                "could not locate 2D T-point latitude/longitude in Dataset"
+            )
         return cls(
             t_lat=t_lat,
             t_lon=t_lon,
-            u_lat=_pick("u_lat", "gphiu", "nav_lat_u", "latitude_u", "geolat_u", "lat_u"),
-            u_lon=_pick("u_lon", "glamu", "nav_lon_u", "longitude_u", "geolon_u", "lon_u"),
-            v_lat=_pick("v_lat", "gphiv", "nav_lat_v", "latitude_v", "geolat_v", "lat_v"),
-            v_lon=_pick("v_lon", "glamv", "nav_lon_v", "longitude_v", "geolon_v", "lon_v"),
+            u_lat=_pick(
+                "u_lat", "gphiu", "nav_lat_u", "latitude_u", "geolat_u", "lat_u"
+            ),
+            u_lon=_pick(
+                "u_lon", "glamu", "nav_lon_u", "longitude_u", "geolon_u", "lon_u"
+            ),
+            v_lat=_pick(
+                "v_lat", "gphiv", "nav_lat_v", "latitude_v", "geolat_v", "lat_v"
+            ),
+            v_lon=_pick(
+                "v_lon", "glamv", "nav_lon_v", "longitude_v", "geolon_v", "lon_v"
+            ),
             f_lat=_pick("f_lat", "gphif", "nav_lat_f", "geolat_c", "lat_psi"),
             f_lon=_pick("f_lon", "glamf", "nav_lon_f", "geolon_c", "lon_psi"),
             e1t=_pick("e1t"),
@@ -734,7 +820,11 @@ def _extract_cgrid_da_dims(
             f"DataArray shape {da.shape} (dims={da.dims}) does not contain 2D shape {shape}"
         )
     dim_names = tuple(str(d) for d in da.dims)
-    if grid_hdims is not None and grid_hdims[0] in dim_names and grid_hdims[1] in dim_names:
+    if (
+        grid_hdims is not None
+        and grid_hdims[0] in dim_names
+        and grid_hdims[1] in dim_names
+    ):
         gy, gx = grid_hdims
         found_shape = (int(da.sizes[gy]), int(da.sizes[gx]))
         if found_shape != shape:
@@ -835,7 +925,9 @@ def _transpose_e3_da(
     if da_hdims is None:
         return e3, False
     e3_dims = tuple(str(d) for d in e3.dims)
-    if da_leading_dims is not None and set(e3_dims) == set(da_leading_dims) | set(da_hdims):
+    if da_leading_dims is not None and set(e3_dims) == set(da_leading_dims) | set(
+        da_hdims
+    ):
         target = (*da_leading_dims, *da_hdims)
         return (e3 if e3_dims == target else e3.transpose(*target)), True
     if set(e3_dims) == set(da_hdims):
@@ -870,13 +962,23 @@ def _prepare_e3_array(
     if arr.ndim == 2 and leading_shape:
         if arr.shape == shape:
             return arr
-        raise ValueError(f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}")
+        raise ValueError(
+            f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}"
+        )
 
     expected_ndim = len(leading_shape) + 2
     if arr.ndim == expected_ndim:
-        if da_shape is not None and arr.shape != da_shape and arr.shape == leading_shape + shape:
+        if (
+            da_shape is not None
+            and arr.shape != da_shape
+            and arr.shape == leading_shape + shape
+        ):
             return arr
-        eff_axis = da_haxis if (da_haxis is not None and (da_shape is None or arr.shape == da_shape)) else axis
+        eff_axis = (
+            da_haxis
+            if (da_haxis is not None and (da_shape is None or arr.shape == da_shape))
+            else axis
+        )
         norm_axis = _normalize_horizontal_axes(arr.ndim, 2, eff_axis)
         if norm_axis != (arr.ndim - 2, arr.ndim - 1):
             if is_dask:
@@ -890,7 +992,9 @@ def _prepare_e3_array(
         if moved.shape == leading_shape + shape:
             return moved
 
-    raise ValueError(f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}")
+    raise ValueError(
+        f"{name} shape {arr.shape} must match {shape} or {leading_shape + shape}"
+    )
 
 
 def _prepare_e3_data(
@@ -976,9 +1080,9 @@ def _align_cgrid_lazy_inputs(
             continue
         if is_dask_array(val):
             if val.ndim == 2:
-                val_exp = val[(None,) * len(leading_shape) + (slice(None), slice(None))].rechunk(
-                    {len(leading_shape): -1, len(leading_shape) + 1: -1}
-                )
+                val_exp = val[
+                    (None,) * len(leading_shape) + (slice(None), slice(None))
+                ].rechunk({len(leading_shape): -1, len(leading_shape) + 1: -1})
                 dask_e3.append((key, val_exp, True))
             else:
                 rechunk_spec = {i: lead_chunks[i] for i in range(len(leading_shape))}
@@ -1004,7 +1108,10 @@ def _extract_e3_block(
         if kind == "2d":
             resolved[key] = arr_np
         else:
-            sl = tuple(slice(loc[i][0], loc[i][1]) for i in range(lead_ndim)) + (slice(None), slice(None))
+            sl = tuple(slice(loc[i][0], loc[i][1]) for i in range(lead_ndim)) + (
+                slice(None),
+                slice(None),
+            )
             resolved[key] = np.ascontiguousarray(arr_np[sl], dtype=np.float64)
     for (key, is_2d), blk in zip(dask_e3_meta, extra_blks, strict=False):
         arr_b = np.asarray(blk, dtype=np.float64)
@@ -1043,7 +1150,10 @@ def _lazy_map_cgrid_vector(
         tgt_chunks = tuple((int(s),) for s in tgt_shape)
         out_chunks = ((2,), *lead_chunks, *tgt_chunks)
         drop_axis = (src_ndim - 2, src_ndim - 1)
-        new_axis = (0, *range(1 + len(lead_chunks), 1 + len(lead_chunks) + len(tgt_shape)))
+        new_axis = (
+            0,
+            *range(1 + len(lead_chunks), 1 + len(lead_chunks) + len(tgt_shape)),
+        )
         stacked = map_blocks_with_context(
             block_fn,
             u_d,
@@ -1059,7 +1169,9 @@ def _lazy_map_cgrid_vector(
     return stacked[0], stacked[1]
 
 
-def _move_lazy_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tuple[int, ...] | None, n_h: int) -> Any:
+def _move_lazy_h_from_end(
+    arr: Any, tgt_shape: tuple[int, ...], moved_back: tuple[int, ...] | None, n_h: int
+) -> Any:
     if moved_back is None:
         return arr
     mod: Any
@@ -1073,7 +1185,9 @@ def _move_lazy_h_from_end(arr: Any, tgt_shape: tuple[int, ...], moved_back: tupl
         return mod.moveaxis(arr, (-2, -1), moved_back)
     target_ndim = len(tgt_shape)
     leading_count = arr.ndim - target_ndim
-    output_order = _restore_horizontal_order(leading_count, target_ndim, moved_back, n_h)
+    output_order = _restore_horizontal_order(
+        leading_count, target_ndim, moved_back, n_h
+    )
     return mod.transpose(arr, output_order)
 
 
@@ -1185,7 +1299,9 @@ def _run_cgrid_slabbed(
         op_profile = OperatorCostProfile(
             name=op_name,
             fixed_table_bytes=max(0, int(fixed_table_bytes)),
-            scratch_bytes_per_unit=max(1, cols_per_unit * work_dtype.itemsize * max(1, n_outputs)),
+            scratch_bytes_per_unit=max(
+                1, cols_per_unit * work_dtype.itemsize * max(1, n_outputs)
+            ),
             output_state_bytes=0,
             optimal_min_batch=1,
             optimal_max_batch=max(1, n_outer),
@@ -1235,11 +1351,17 @@ def _run_cgrid_slabbed(
     with scoped_threads(num_threads):
         for start in range(0, n_outer, eff_k):
             stop = min(n_outer, start + eff_k)
-            u_sl = _slice_cgrid_slab(u_m, u_flat, u_ok, leading_shape, start, stop, work_dtype)
-            v_sl = _slice_cgrid_slab(v_m, v_flat, v_ok, leading_shape, start, stop, work_dtype)
+            u_sl = _slice_cgrid_slab(
+                u_m, u_flat, u_ok, leading_shape, start, stop, work_dtype
+            )
+            v_sl = _slice_cgrid_slab(
+                v_m, v_flat, v_ok, leading_shape, start, stop, work_dtype
+            )
             e3_sl: dict[str, np.ndarray | None] = dict(e3_2d)
             for k, (earr, ef, e_ok) in e3_nd.items():
-                e3_sl[k] = _slice_cgrid_slab(earr, ef, e_ok, leading_shape, start, stop, f64_dt)
+                e3_sl[k] = _slice_cgrid_slab(
+                    earr, ef, e_ok, leading_shape, start, stop, f64_dt
+                )
             res = kernel_fn(u_sl, v_sl, e3_sl)
             if out1 is not None:
                 out0[start:stop] = np.asarray(res[0])
@@ -1273,7 +1395,9 @@ def _dispatch_cgrid_op(
         u, v, src_shape, axis
     )
     e3_prepped = {
-        k: _prepare_e3_data(val, shape=src_shape, leading_shape=leading_shape, axis=axis, name=k)
+        k: _prepare_e3_data(
+            val, shape=src_shape, leading_shape=leading_shape, axis=axis, name=k
+        )
         for k, val in e3_raw.items()
     }
     if is_dask or any(is_dask_array(val) for val in e3_prepped.values()):
@@ -1287,7 +1411,9 @@ def _dispatch_cgrid_op(
         dask_e3_meta = [(k, is_2d) for k, _, is_2d in dask_e3]
         lead_ndim = len(leading_shape)
 
-        def _block(ub: np.ndarray, vb: np.ndarray, *extra: np.ndarray, block_info: Any = None) -> np.ndarray:
+        def _block(
+            ub: np.ndarray, vb: np.ndarray, *extra: np.ndarray, block_info: Any = None
+        ) -> np.ndarray:
             loc = block_info[0]["array-location"]
             e3_res = _extract_e3_block(np_e3, dask_e3_meta, extra, loc, lead_ndim)
             blk_lead = tuple(int(s) for s in ub.shape[:-2])
@@ -1434,7 +1560,9 @@ def _prepare_cgrid_da_pair(
         lead_v = list(lead_u)
     else:
         if set(lead_u) != set(lead_v):
-            raise ValueError(f"u leading dims {lead_u} do not match v leading dims {lead_v}")
+            raise ValueError(
+                f"u leading dims {lead_u} do not match v leading dims {lead_v}"
+            )
         if not _are_compatible_staggered_hdims(
             hdims_u,
             hdims_v,
@@ -1450,8 +1578,16 @@ def _prepare_cgrid_da_pair(
         lead_v = list(lead_u)
     u_target_dims = (*lead_u, *hdims_u)
     v_target_dims = (*lead_v, *hdims_v)
-    u_t = u if tuple(str(d) for d in u.dims) == u_target_dims else u.transpose(*u_target_dims)
-    v_t = v if tuple(str(d) for d in v.dims) == v_target_dims else v.transpose(*v_target_dims)
+    u_t = (
+        u
+        if tuple(str(d) for d in u.dims) == u_target_dims
+        else u.transpose(*u_target_dims)
+    )
+    v_t = (
+        v
+        if tuple(str(d) for d in v.dims) == v_target_dims
+        else v.transpose(*v_target_dims)
+    )
     if u_t.shape != v_t.shape:
         raise ValueError(f"u shape {u_t.shape} does not match v shape {v_t.shape}")
     lead_shape = u_t.shape[:-2]
@@ -1594,7 +1730,9 @@ def cgrid_divergence(
             num_threads=num_threads,
         )
         xr = import_xarray()
-        coords, attrs, _ = _cgrid_coords_and_gm(u_t, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs)
+        coords, attrs, _ = _cgrid_coords_and_gm(
+            u_t, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs
+        )
         attrs["standard_name"] = "divergence_of_sea_water_velocity"
         attrs["long_name"] = "Horizontal divergence on Arakawa-C T-grid"
         attrs["units"] = "s-1"
@@ -1613,7 +1751,9 @@ def cgrid_divergence(
     if v is None:
         raise ValueError("v is required when u is an array")
 
-    def _div_kernel(ub: np.ndarray, vb: np.ndarray, e3_res: dict[str, np.ndarray | None]) -> Any:
+    def _div_kernel(
+        ub: np.ndarray, vb: np.ndarray, e3_res: dict[str, np.ndarray | None]
+    ) -> Any:
         return _get_native().cgrid_divergence(
             ub,
             vb,
@@ -1705,7 +1845,9 @@ def cgrid_vorticity(
         )
         xr = import_xarray()
         assert cg.f_lat is not None and cg.f_lon is not None
-        coords, attrs, _ = _cgrid_coords_and_gm(u_t, lead_u, cg.f_lat, cg.f_lon, keep_attrs=keep_attrs)
+        coords, attrs, _ = _cgrid_coords_and_gm(
+            u_t, lead_u, cg.f_lat, cg.f_lon, keep_attrs=keep_attrs
+        )
         attrs["standard_name"] = "ocean_relative_vorticity"
         attrs["long_name"] = "Relative vorticity on Arakawa-C F-grid"
         attrs["units"] = "s-1"
@@ -1725,7 +1867,9 @@ def cgrid_vorticity(
     if v is None:
         raise ValueError("v is required when u is an array")
 
-    def _vort_kernel(ub: np.ndarray, vb: np.ndarray, _e3: dict[str, np.ndarray | None]) -> Any:
+    def _vort_kernel(
+        ub: np.ndarray, vb: np.ndarray, _e3: dict[str, np.ndarray | None]
+    ) -> Any:
         return _get_native().cgrid_vorticity(
             ub,
             vb,
@@ -1843,12 +1987,18 @@ def cgrid_to_agrid(
         hist = f"fullpos cgrid_to_agrid grid={cg.name} weighting={weighting} rotate={rotate_to_geographic}"
 
         def _make_da(src_da: xr.DataArray, arr: Any, default_name: str) -> xr.DataArray:
-            coords, attrs, _ = _cgrid_coords_and_gm(src_da, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs)
+            coords, attrs, _ = _cgrid_coords_and_gm(
+                src_da, lead_u, cg.t_lat, cg.t_lon, keep_attrs=keep_attrs
+            )
             attrs["GRIB_uvRelativeToGrid"] = 0 if rotate_to_geographic else 1
             attrs["fullpos_grid_kind"] = "arakawa_c_agrid"
             attrs = append_history(attrs, hist)
             return xr_mod.DataArray(
-                arr, dims=(*lead_u, "y", "x"), coords=coords, name=src_da.name or default_name, attrs=attrs
+                arr,
+                dims=(*lead_u, "y", "x"),
+                coords=coords,
+                name=src_da.name or default_name,
+                attrs=attrs,
             )
 
         return _make_da(u_t, ua, "u"), _make_da(v_t, va, "v")
@@ -1856,7 +2006,9 @@ def cgrid_to_agrid(
     if v is None:
         raise ValueError("v is required when u is an array")
 
-    def _c2a_kernel(ub: np.ndarray, vb: np.ndarray, e3_res: dict[str, np.ndarray | None]) -> Any:
+    def _c2a_kernel(
+        ub: np.ndarray, vb: np.ndarray, e3_res: dict[str, np.ndarray | None]
+    ) -> Any:
         return _get_native().cgrid_to_agrid(
             ub,
             vb,
@@ -1971,13 +2123,33 @@ def agrid_to_cgrid(
         assert cg.u_lat is not None and cg.u_lon is not None
         assert cg.v_lat is not None and cg.v_lon is not None
         hist = f"fullpos agrid_to_cgrid grid={cg.name} geographic={geographic}"
-        u_lat_n, u_lon_n = ("latitude_u", "longitude_u") if _staggered_ds_coords else ("latitude", "longitude")
-        v_lat_n, v_lon_n = ("latitude_v", "longitude_v") if _staggered_ds_coords else ("latitude", "longitude")
+        u_lat_n, u_lon_n = (
+            ("latitude_u", "longitude_u")
+            if _staggered_ds_coords
+            else ("latitude", "longitude")
+        )
+        v_lat_n, v_lon_n = (
+            ("latitude_v", "longitude_v")
+            if _staggered_ds_coords
+            else ("latitude", "longitude")
+        )
         c_u, a_u, _ = _cgrid_coords_and_gm(
-            u_t, lead_u, cg.u_lat, cg.u_lon, keep_attrs=keep_attrs, lat_name=u_lat_n, lon_name=u_lon_n
+            u_t,
+            lead_u,
+            cg.u_lat,
+            cg.u_lon,
+            keep_attrs=keep_attrs,
+            lat_name=u_lat_n,
+            lon_name=u_lon_n,
         )
         c_v, a_v, _ = _cgrid_coords_and_gm(
-            v_t, lead_v, cg.v_lat, cg.v_lon, keep_attrs=keep_attrs, lat_name=v_lat_n, lon_name=v_lon_n
+            v_t,
+            lead_v,
+            cg.v_lat,
+            cg.v_lon,
+            keep_attrs=keep_attrs,
+            lat_name=v_lat_n,
+            lon_name=v_lon_n,
         )
         for attrs in (a_u, a_v):
             attrs["GRIB_uvRelativeToGrid"] = 1
@@ -1988,14 +2160,28 @@ def agrid_to_cgrid(
         a_u = append_history(a_u, hist)
         a_v = append_history(a_v, hist)
         return (
-            xr.DataArray(uc, dims=(*lead_u, "y", "x"), coords=c_u, name=u_t.name or "u", attrs=a_u),
-            xr.DataArray(vc, dims=(*lead_v, "y", "x"), coords=c_v, name=v_t.name or "v", attrs=a_v),
+            xr.DataArray(
+                uc,
+                dims=(*lead_u, "y", "x"),
+                coords=c_u,
+                name=u_t.name or "u",
+                attrs=a_u,
+            ),
+            xr.DataArray(
+                vc,
+                dims=(*lead_v, "y", "x"),
+                coords=c_v,
+                name=v_t.name or "v",
+                attrs=a_v,
+            ),
         )
 
     if v is None:
         raise ValueError("v is required when u is an array")
 
-    def _a2c_kernel(ub: np.ndarray, vb: np.ndarray, _e3: dict[str, np.ndarray | None]) -> Any:
+    def _a2c_kernel(
+        ub: np.ndarray, vb: np.ndarray, _e3: dict[str, np.ndarray | None]
+    ) -> Any:
         return _get_native().agrid_to_cgrid(
             ub,
             vb,
@@ -2044,8 +2230,12 @@ def _resolve_target_payload(
             "parsed": target_grid,
             "shape": target_grid.shape,
             "dims": ("y", "x"),
-            "lats_rad": np.ascontiguousarray(target_grid._t_lat_rad.ravel(), dtype=np.float64),
-            "lons_rad": np.ascontiguousarray(target_grid._t_lon_rad.ravel(), dtype=np.float64),
+            "lats_rad": np.ascontiguousarray(
+                target_grid._t_lat_rad.ravel(), dtype=np.float64
+            ),
+            "lons_rad": np.ascontiguousarray(
+                target_grid._t_lon_rad.ravel(), dtype=np.float64
+            ),
             "spec": None,
             "periodic_x": target_grid.periodic_x,
             "north_fold": target_grid.north_fold,
@@ -2247,7 +2437,9 @@ def regrid_staggered_vector(
         for cname, coord in u.coords.items():
             if not set(coord.dims).issubset(lead_set):
                 continue
-            if coord.ndim == 0 and is_grid_mapping_coord(cname, coord, referenced_names=referenced):
+            if coord.ndim == 0 and is_grid_mapping_coord(
+                cname, coord, referenced_names=referenced
+            ):
                 continue
             out.coords[cname] = getattr(coord, "variable", coord)
         out[un] = u_out_da
@@ -2293,7 +2485,9 @@ def regrid_staggered_vector(
             method=f"{method}:cgrid_vector_3d",
         )
 
-        def _build_out_da(src_da: xr.DataArray, arr: np.ndarray, default_name: str, is_u: bool) -> xr.DataArray:
+        def _build_out_da(
+            src_da: xr.DataArray, arr: np.ndarray, default_name: str, is_u: bool
+        ) -> xr.DataArray:
             coords = _leading_coords(src_da, lead_u, drop_grid_mapping=True)
             if isinstance(parsed_tgt, ArakawaCGrid):
                 coords["y"] = np.arange(parsed_tgt.ny)
@@ -2301,11 +2495,23 @@ def regrid_staggered_vector(
                 lat2d = parsed_tgt.u_lat if is_u else parsed_tgt.v_lat
                 lon2d = parsed_tgt.u_lon if is_u else parsed_tgt.v_lon
                 if _staggered_ds_coords:
-                    lat_n, lon_n = ("latitude_u", "longitude_u") if is_u else ("latitude_v", "longitude_v")
+                    lat_n, lon_n = (
+                        ("latitude_u", "longitude_u")
+                        if is_u
+                        else ("latitude_v", "longitude_v")
+                    )
                 else:
                     lat_n, lon_n = ("latitude", "longitude")
-                coords[lat_n] = (("y", "x"), lat2d, {"standard_name": "latitude", "units": "degrees_north"})
-                coords[lon_n] = (("y", "x"), lon2d, {"standard_name": "longitude", "units": "degrees_east"})
+                coords[lat_n] = (
+                    ("y", "x"),
+                    lat2d,
+                    {"standard_name": "latitude", "units": "degrees_north"},
+                )
+                coords[lon_n] = (
+                    ("y", "x"),
+                    lon2d,
+                    {"standard_name": "longitude", "units": "degrees_east"},
+                )
             else:
                 coords.update(tgt_info["coords"])
 
@@ -2316,7 +2522,9 @@ def regrid_staggered_vector(
                 attrs["fullpos_grid_kind"] = "arakawa_c"
                 attrs["GRIB_uvRelativeToGrid"] = 1
                 if _staggered_ds_coords:
-                    attrs["coordinates"] = "latitude_u longitude_u" if is_u else "latitude_v longitude_v"
+                    attrs["coordinates"] = (
+                        "latitude_u longitude_u" if is_u else "latitude_v longitude_v"
+                    )
             else:
                 attrs = update_target_grid_attrs(attrs, parsed_tgt)
                 if isinstance(parsed_tgt, (ProjectedGrid, CurvilinearGrid)):
@@ -2332,7 +2540,9 @@ def regrid_staggered_vector(
                 attrs=attrs,
             )
 
-        return _build_out_da(u_t, u_arr, "u", True), _build_out_da(v_t, v_arr, "v", False)
+        return _build_out_da(u_t, u_arr, "u", True), _build_out_da(
+            v_t, v_arr, "v", False
+        )
 
     if v is None:
         raise ValueError("v is required when u is an array")
@@ -2364,7 +2574,9 @@ def regrid_staggered_vector(
             "tgt_vmask": parsed_tgt.vmask,
         }
 
-    def _regrid_kernel(ub: np.ndarray, vb: np.ndarray, e3_res: dict[str, np.ndarray | None]) -> Any:
+    def _regrid_kernel(
+        ub: np.ndarray, vb: np.ndarray, e3_res: dict[str, np.ndarray | None]
+    ) -> Any:
         return _get_native().regrid_cgrid_vector(
             ub,
             vb,

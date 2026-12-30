@@ -19,9 +19,15 @@ def parse_args() -> argparse.Namespace:
             "official pressure-level ERA5/OpenIFS field on the same grid."
         )
     )
-    parser.add_argument("model", type=Path, help="Path to model-level GRIB/NetCDF input")
-    parser.add_argument("surface", type=Path, help="Path to surface-pressure GRIB/NetCDF input")
-    parser.add_argument("truth", type=Path, help="Path to pressure-level GRIB/NetCDF truth input")
+    parser.add_argument(
+        "model", type=Path, help="Path to model-level GRIB/NetCDF input"
+    )
+    parser.add_argument(
+        "surface", type=Path, help="Path to surface-pressure GRIB/NetCDF input"
+    )
+    parser.add_argument(
+        "truth", type=Path, help="Path to pressure-level GRIB/NetCDF truth input"
+    )
     parser.add_argument(
         "--variables",
         nargs="+",
@@ -110,8 +116,12 @@ def _open_dataset(path: Path, variables: list[str], type_of_level: str) -> xr.Da
     )
 
 
-def _to_truth_level_coord(candidate: xr.DataArray, levels_hpa: np.ndarray) -> xr.DataArray:
-    return candidate.assign_coords(pressure=("pressure", levels_hpa)).rename(pressure="isobaricInhPa")
+def _to_truth_level_coord(
+    candidate: xr.DataArray, levels_hpa: np.ndarray
+) -> xr.DataArray:
+    return candidate.assign_coords(pressure=("pressure", levels_hpa)).rename(
+        pressure="isobaricInhPa"
+    )
 
 
 def main() -> None:
@@ -141,7 +151,11 @@ def main() -> None:
     }
 
     for short_name in variables:
-        truth = _open_field(args.truth, short_name, "isobaricInhPa").sel(isobaricInhPa=levels_hpa).load()
+        truth = (
+            _open_field(args.truth, short_name, "isobaricInhPa")
+            .sel(isobaricInhPa=levels_hpa)
+            .load()
+        )
         candidate = _to_truth_level_coord(native[short_name], levels_hpa)
         metrics = pressure_metric_summary(truth, candidate, level_dim="isobaricInhPa")
         overall = metrics["overall"]
@@ -183,7 +197,9 @@ def main() -> None:
         if args.max_rmse is not None and overall["rmse"] > args.max_rmse:
             failures.append(f"{name} rmse {overall['rmse']:.6g} > {args.max_rmse:.6g}")
         if args.max_max_abs is not None and overall["max_abs"] > args.max_max_abs:
-            failures.append(f"{name} max_abs {overall['max_abs']:.6g} > {args.max_max_abs:.6g}")
+            failures.append(
+                f"{name} max_abs {overall['max_abs']:.6g} > {args.max_max_abs:.6g}"
+            )
     if failures:
         raise SystemExit("threshold check failed: " + "; ".join(failures))
 

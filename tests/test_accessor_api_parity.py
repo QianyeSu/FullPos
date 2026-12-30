@@ -34,7 +34,9 @@ def _make_sample_cgrid() -> Any:
     lat_1d = np.linspace(-20.0, 20.0, ny)
     lon_1d = np.linspace(0.0, 35.0, nx)
     lon2d, lat2d = np.meshgrid(lon_1d, lat_1d)
-    return fullpos.ArakawaCGrid(t_lat=lat2d, t_lon=lon2d, periodic_x=True, north_fold="none")
+    return fullpos.ArakawaCGrid(
+        t_lat=lat2d, t_lon=lon2d, periodic_x=True, north_fold="none"
+    )
 
 
 def _make_f4_ds(nt: int = 2, nlev: int = 4) -> xr.Dataset:
@@ -42,7 +44,9 @@ def _make_f4_ds(nt: int = 2, nlev: int = 4) -> xr.Dataset:
     lons = fullpos.grids.regular_longitudes(16)
     rng = np.random.default_rng(101)
     t_vals = (275.0 + rng.normal(0.0, 4.0, size=(nt, nlev, 8, 16))).astype(np.float64)
-    q_vals = np.abs(0.005 + rng.normal(0.0, 0.001, size=(nt, nlev, 8, 16))).astype(np.float64)
+    q_vals = np.abs(0.005 + rng.normal(0.0, 0.001, size=(nt, nlev, 8, 16))).astype(
+        np.float64
+    )
     u_vals = rng.normal(3.0, 2.0, size=(nt, nlev, 8, 16)).astype(np.float64)
     v_vals = rng.normal(1.0, 2.0, size=(nt, nlev, 8, 16)).astype(np.float64)
     sp_vals = (100_000.0 + rng.normal(0.0, 500.0, size=(nt, 8, 16))).astype(np.float64)
@@ -52,11 +56,31 @@ def _make_f4_ds(nt: int = 2, nlev: int = 4) -> xr.Dataset:
     grib_attrs = {"GRIB_gridType": "regular_gg", "GRIB_N": 4, "GRIB_pv": pv}
     return xr.Dataset(
         data_vars={
-            "t": (("time", "hybrid", "latitude", "longitude"), t_vals, {**grib_attrs, "units": "K"}),
-            "q": (("time", "hybrid", "latitude", "longitude"), q_vals, {**grib_attrs, "units": "kg kg-1"}),
-            "u": (("time", "hybrid", "latitude", "longitude"), u_vals, {**grib_attrs, "units": "m s-1"}),
-            "v": (("time", "hybrid", "latitude", "longitude"), v_vals, {**grib_attrs, "units": "m s-1"}),
-            "sp": (("time", "latitude", "longitude"), sp_vals, {**grib_attrs, "units": "Pa"}),
+            "t": (
+                ("time", "hybrid", "latitude", "longitude"),
+                t_vals,
+                {**grib_attrs, "units": "K"},
+            ),
+            "q": (
+                ("time", "hybrid", "latitude", "longitude"),
+                q_vals,
+                {**grib_attrs, "units": "kg kg-1"},
+            ),
+            "u": (
+                ("time", "hybrid", "latitude", "longitude"),
+                u_vals,
+                {**grib_attrs, "units": "m s-1"},
+            ),
+            "v": (
+                ("time", "hybrid", "latitude", "longitude"),
+                v_vals,
+                {**grib_attrs, "units": "m s-1"},
+            ),
+            "sp": (
+                ("time", "latitude", "longitude"),
+                sp_vals,
+                {**grib_attrs, "units": "Pa"},
+            ),
         },
         coords={
             "time": np.arange(nt),
@@ -169,7 +193,9 @@ def test_accessor_slots_and_signature_parity_101() -> None:
             "regrid_zarr",
         ):
             params = inspect.signature(getattr(acc, name)).parameters
-            assert params["chunk_size"].default == "auto", f"{name} chunk_size default != 'auto'"
+            assert params["chunk_size"].default == "auto", (
+                f"{name} chunk_size default != 'auto'"
+            )
             assert "max_mem" in params, f"{name} missing max_mem"
             assert "num_threads" in params, f"{name} missing num_threads"
 
@@ -186,7 +212,12 @@ def test_accessor_slots_and_signature_parity_101() -> None:
             ):
                 assert extra in params, f"{name} missing {extra}"
 
-        for name in ("diagnose_tcwv", "diagnose_ivt", "diagnose_column_energy", "remap_vertical"):
+        for name in (
+            "diagnose_tcwv",
+            "diagnose_ivt",
+            "diagnose_column_energy",
+            "remap_vertical",
+        ):
             params = inspect.signature(getattr(acc, name)).parameters
             assert "auto_stream" in params, f"{name} missing auto_stream"
             assert "max_mem" in params, f"{name} missing max_mem"
@@ -220,7 +251,9 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
         dims=("z", "y", "x"),
         coords={"z": [10.0, 20.0]},
     )
-    ds = xr.Dataset({"t": da, "q": da, "u": da, "v": da, "s": da, "bathymetry": da.isel(z=0)})
+    ds = xr.Dataset(
+        {"t": da, "q": da, "u": da, "v": da, "s": da, "bathymetry": da.isel(z=0)}
+    )
 
     recorded: list[tuple[str, dict[str, Any], Any]] = []
 
@@ -228,7 +261,11 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
         ns: dict[str, Any] = {}
         exec(
             f"def _spy{sig_str}:\n    _record({tag!r}, locals())\n    return 'OK'",
-            {"_record": lambda name, loc: recorded.append((name, dict(loc), get_active_resource_budget()))},
+            {
+                "_record": lambda name, loc: recorded.append(
+                    (name, dict(loc), get_active_resource_budget())
+                )
+            },
             ns,
         )
         return ns["_spy"]
@@ -244,52 +281,82 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
     monkeypatch.setattr(
         interp_api,
         "regrid",
-        _make_spy("regrid", "(obj, *, source_grid=None, target_grid=None, method='linear', polar_mode='legacy', variables=None, missing_value=None, ntrunc=None, chunk_size='auto', chunks=None, missing_policy='error', nonlinear=None, keep_attrs=True, skip_non_horizontal=True, num_threads=None, **kw)"),
+        _make_spy(
+            "regrid",
+            "(obj, *, source_grid=None, target_grid=None, method='linear', polar_mode='legacy', variables=None, missing_value=None, ntrunc=None, chunk_size='auto', chunks=None, missing_policy='error', nonlinear=None, keep_attrs=True, skip_non_horizontal=True, num_threads=None, **kw)",
+        ),
     )
     monkeypatch.setattr(
         ocean_mod,
         "ocean_vertical_interpolate",
-        _make_spy("ocean_vi", "(values, *, target='depth', levels=None, source_depth=None, target_depth=None, source_edges=None, target_edges=None, source_thickness=None, target_thickness=None, density=None, temperature=None, salinity=None, p_ref=None, eos='teos10', density_anomaly=True, bathymetry=None, ssh=None, cs=None, hc=0.0, vtransform=2, positive='auto', method='linear', inversion_mode='first_crossing', extrapolate='nan', dim=None, axis=-1, target_dim=None, variables=None, include_depth=False, keep_attrs=True, auto_stream=None, chunk_size='auto', num_threads=None)"),
+        _make_spy(
+            "ocean_vi",
+            "(values, *, target='depth', levels=None, source_depth=None, target_depth=None, source_edges=None, target_edges=None, source_thickness=None, target_thickness=None, density=None, temperature=None, salinity=None, p_ref=None, eos='teos10', density_anomaly=True, bathymetry=None, ssh=None, cs=None, hc=0.0, vtransform=2, positive='auto', method='linear', inversion_mode='first_crossing', extrapolate='nan', dim=None, axis=-1, target_dim=None, variables=None, include_depth=False, keep_attrs=True, auto_stream=None, chunk_size='auto', num_threads=None)",
+        ),
     )
     monkeypatch.setattr(
         ocean_mod,
         "ocean_potential_density",
-        _make_spy("ocean_pd", "(temperature, salinity, *, pressure=None, p_ref=0.0, eos='teos10', anomaly=True, keep_attrs=True, chunk_size='auto', num_threads=None)"),
+        _make_spy(
+            "ocean_pd",
+            "(temperature, salinity, *, pressure=None, p_ref=0.0, eos='teos10', anomaly=True, keep_attrs=True, chunk_size='auto', num_threads=None)",
+        ),
     )
     monkeypatch.setattr(
         ocean_mod,
         "ocean_sigma_to_depth",
-        _make_spy("ocean_s2d", "(s_levels, bathymetry, *, ssh=None, cs=None, hc=0.0, vtransform=2, positive='down', axis=0, keep_attrs=True, chunk_size='auto', num_threads=None)"),
+        _make_spy(
+            "ocean_s2d",
+            "(s_levels, bathymetry, *, ssh=None, cs=None, hc=0.0, vtransform=2, positive='down', axis=0, keep_attrs=True, chunk_size='auto', num_threads=None)",
+        ),
     )
     monkeypatch.setattr(
         cgrid_mod,
         "cgrid_divergence",
-        _make_spy("cgrid_div", "(u, v=None, grid=None, *, e3u=None, e3v=None, e3t=None, u_name=None, v_name=None, axis=(-2, -1), keep_attrs=True, chunk_size='auto', num_threads=None)"),
+        _make_spy(
+            "cgrid_div",
+            "(u, v=None, grid=None, *, e3u=None, e3v=None, e3t=None, u_name=None, v_name=None, axis=(-2, -1), keep_attrs=True, chunk_size='auto', num_threads=None)",
+        ),
     )
     monkeypatch.setattr(
         col_mod,
         "diagnose_tcwv",
-        _make_spy("tcwv", "(q, pressure=None, *, half_pressures=None, hybrid_coefficients=None, surface_pressure=None, p_top=None, p_bottom=None, skipna=False, axis=-1, vertical_dim=None, chunks=None, auto_stream=None, max_mem=None, keep_attrs=True, constants=None, num_threads=None)"),
+        _make_spy(
+            "tcwv",
+            "(q, pressure=None, *, half_pressures=None, hybrid_coefficients=None, surface_pressure=None, p_top=None, p_bottom=None, skipna=False, axis=-1, vertical_dim=None, chunks=None, auto_stream=None, max_mem=None, keep_attrs=True, constants=None, num_threads=None)",
+        ),
     )
     monkeypatch.setattr(
         cons_mod,
         "vertical_conservative_remap",
-        _make_spy("remap_v", "(values, source_half_pressures=None, target_half_pressures=None, *, hybrid_coefficients=None, surface_pressure=None, target_hybrid_coefficients=None, target_surface_pressure=None, target_levels=None, method=None, order=None, out_of_bounds='renormalize', positive_definite=False, axis=-1, vertical_dim=None, target_dim=None, variables=None, chunks=None, keep_attrs=True, num_threads=None, auto_stream=None)"),
+        _make_spy(
+            "remap_v",
+            "(values, source_half_pressures=None, target_half_pressures=None, *, hybrid_coefficients=None, surface_pressure=None, target_hybrid_coefficients=None, target_surface_pressure=None, target_levels=None, method=None, order=None, out_of_bounds='renormalize', positive_definite=False, axis=-1, vertical_dim=None, target_dim=None, variables=None, chunks=None, keep_attrs=True, num_threads=None, auto_stream=None)",
+        ),
     )
     monkeypatch.setattr(
         sl3d_mod,
         "interpolate_3d_points",
-        _make_spy("sl3d_pts", "(data, lat, lon, level, *, source_grid=None, levels=None, ak=None, bk=None, sp=None, method='cubic_qm', stencil=None, vertical_coord='auto', log_p=False, bounds='clamp', batch_fields=None, variables=None, source_lats=None, source_lons=None, source_pl=None, hybrid_coefficients=None, surface_pressure=None, chunks=None, chunk_size=None, max_mem=None, num_threads=None, keep_attrs=True)"),
+        _make_spy(
+            "sl3d_pts",
+            "(data, lat, lon, level, *, source_grid=None, levels=None, ak=None, bk=None, sp=None, method='cubic_qm', stencil=None, vertical_coord='auto', log_p=False, bounds='clamp', batch_fields=None, variables=None, source_lats=None, source_lons=None, source_pl=None, hybrid_coefficients=None, surface_pressure=None, chunks=None, chunk_size=None, max_mem=None, num_threads=None, keep_attrs=True)",
+        ),
     )
     monkeypatch.setattr(
         zarr_io,
         "plan_stream_regrid",
-        _make_spy("plan_stream", "(source, *, target_grid=None, regridder=None, source_grid=None, method='linear', ntrunc=None, chunk_size='auto', missing_policy='error', nonlinear=None, polar_mode='legacy', missing_value=None, chunks=None, batch_size='auto', max_mem='auto', variables=None, vector_pairs=None, vertical_fn=None, output_store=None, zarr_format=3, mode='w', overwrite=False, consolidated=None, commit_message=None, keep_attrs=True, skip_non_horizontal=True, rotate_from_grid=False, rotate_to_grid=False, src_mask=None, group=None, source_group=None, target_group=None, encoding=None, temp_store=None, num_workers=None, num_threads=None, extra_private_bytes=0, shared_mmap_bytes=None, total_levels=None, per_level_bytes=None, storage_chunk_levels=None, prefetch_buffers=1, clamp_low_ram=None, memory_estimate=None, accumulator=None, policy=None, **kw)"),
+        _make_spy(
+            "plan_stream",
+            "(source, *, target_grid=None, regridder=None, source_grid=None, method='linear', ntrunc=None, chunk_size='auto', missing_policy='error', nonlinear=None, polar_mode='legacy', missing_value=None, chunks=None, batch_size='auto', max_mem='auto', variables=None, vector_pairs=None, vertical_fn=None, output_store=None, zarr_format=3, mode='w', overwrite=False, consolidated=None, commit_message=None, keep_attrs=True, skip_non_horizontal=True, rotate_from_grid=False, rotate_to_grid=False, src_mask=None, group=None, source_group=None, target_group=None, encoding=None, temp_store=None, num_workers=None, num_threads=None, extra_private_bytes=0, shared_mmap_bytes=None, total_levels=None, per_level_bytes=None, storage_chunk_levels=None, prefetch_buffers=1, clamp_low_ram=None, memory_estimate=None, accumulator=None, policy=None, **kw)",
+        ),
     )
     monkeypatch.setattr(
         zarr_io,
         "regrid_zarr",
-        _make_spy("regrid_zarr", "(source_store, target_store, *, target_grid=None, regridder=None, source_grid=None, method='linear', ntrunc=None, chunk_size='auto', missing_policy='error', nonlinear=None, polar_mode='legacy', missing_value=None, chunks=None, batch_size='auto', max_mem='auto', variables=None, vector_pairs=None, vertical_fn=None, zarr_format=3, mode='w', overwrite=False, consolidated=None, commit_message=None, keep_attrs=True, skip_non_horizontal=True, rotate_from_grid=False, rotate_to_grid=False, src_mask=None, source_group=None, target_group=None, encoding=None, temp_store=None, num_workers=None, num_threads=None, extra_private_bytes=0, shared_mmap_bytes=None, total_levels=None, per_level_bytes=None, storage_chunk_levels=None, prefetch_buffers=1, clamp_low_ram=None, memory_estimate=None, accumulator=None, policy=None, **kw)"),
+        _make_spy(
+            "regrid_zarr",
+            "(source_store, target_store, *, target_grid=None, regridder=None, source_grid=None, method='linear', ntrunc=None, chunk_size='auto', missing_policy='error', nonlinear=None, polar_mode='legacy', missing_value=None, chunks=None, batch_size='auto', max_mem='auto', variables=None, vector_pairs=None, vertical_fn=None, zarr_format=3, mode='w', overwrite=False, consolidated=None, commit_message=None, keep_attrs=True, skip_non_horizontal=True, rotate_from_grid=False, rotate_to_grid=False, src_mask=None, source_group=None, target_group=None, encoding=None, temp_store=None, num_workers=None, num_threads=None, extra_private_bytes=0, shared_mmap_bytes=None, total_levels=None, per_level_bytes=None, storage_chunk_levels=None, prefetch_buffers=1, clamp_low_ram=None, memory_estimate=None, accumulator=None, policy=None, **kw)",
+        ),
     )
 
     da.fp.regrid("F4", max_mem="64MiB", num_threads=2)
@@ -298,20 +365,31 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
     assert recorded[-1][1]["num_threads"] == 2
     assert recorded[-1][2] is not None and recorded[-1][2].max_mem == "64MiB"
 
-    da.fp.ocean_vertical_interpolate("depth", levels=[15.0], auto_stream=True, chunk_size=3, max_mem="32MiB", num_threads=1)
+    da.fp.ocean_vertical_interpolate(
+        "depth",
+        levels=[15.0],
+        auto_stream=True,
+        chunk_size=3,
+        max_mem="32MiB",
+        num_threads=1,
+    )
     assert recorded[-1][0] == "ocean_vi"
     assert recorded[-1][1]["auto_stream"] is True
     assert recorded[-1][1]["chunk_size"] == 3
     assert recorded[-1][1]["num_threads"] == 1
     assert recorded[-1][2] is not None and recorded[-1][2].max_mem == "32MiB"
 
-    ds.fp.ocean_potential_density(temperature="t", salinity="s", chunk_size=2, max_mem="16MiB", num_threads=2)
+    ds.fp.ocean_potential_density(
+        temperature="t", salinity="s", chunk_size=2, max_mem="16MiB", num_threads=2
+    )
     assert recorded[-1][0] == "ocean_pd"
     assert recorded[-1][1]["chunk_size"] == 2
     assert recorded[-1][1]["num_threads"] == 2
     assert recorded[-1][2] is not None and recorded[-1][2].max_mem == "16MiB"
 
-    ds.fp.ocean_sigma_to_depth(np.array([-0.5, -1.0]), chunk_size=2, max_mem="16MiB", num_threads=1)
+    ds.fp.ocean_sigma_to_depth(
+        np.array([-0.5, -1.0]), chunk_size=2, max_mem="16MiB", num_threads=1
+    )
     assert recorded[-1][0] == "ocean_s2d"
     assert recorded[-1][1]["chunk_size"] == 2
     assert recorded[-1][1]["num_threads"] == 1
@@ -329,13 +407,23 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
     assert recorded[-1][1]["max_mem"] == "64MiB"
     assert recorded[-1][1]["num_threads"] == 2
 
-    da.fp.remap_vertical(target_levels=[50_000.0], auto_stream=True, max_mem="64MiB", num_threads=2)
+    da.fp.remap_vertical(
+        target_levels=[50_000.0], auto_stream=True, max_mem="64MiB", num_threads=2
+    )
     assert recorded[-1][0] == "remap_v"
     assert recorded[-1][1]["auto_stream"] is True
     assert recorded[-1][1]["num_threads"] == 2
     assert recorded[-1][2] is not None and recorded[-1][2].max_mem == "64MiB"
 
-    ds.fp.interpolate_3d_points([0.0], [0.0], [50_000.0], chunks={"z": 1}, chunk_size=5, max_mem="64MiB", num_threads=2)
+    ds.fp.interpolate_3d_points(
+        [0.0],
+        [0.0],
+        [50_000.0],
+        chunks={"z": 1},
+        chunk_size=5,
+        max_mem="64MiB",
+        num_threads=2,
+    )
     assert recorded[-1][0] == "sl3d_pts"
     assert recorded[-1][1]["chunks"] == {"z": 1}
     assert recorded[-1][1]["chunk_size"] == 5
@@ -361,14 +449,18 @@ def test_accessor_forwards_budget_chunks_and_threads_without_dropping(
     assert recorded[-1][1]["memory_estimate"] == "EST"
     assert recorded[-1][1]["accumulator"] == "ACC"
 
-    da.fp.regrid_zarr("out.zarr", target_grid="F4", shared_mmap_bytes=512, prefetch_buffers=2)
+    da.fp.regrid_zarr(
+        "out.zarr", target_grid="F4", shared_mmap_bytes=512, prefetch_buffers=2
+    )
     assert recorded[-1][0] == "regrid_zarr"
     assert recorded[-1][1]["target_store"] == "out.zarr"
     assert recorded[-1][1]["shared_mmap_bytes"] == 512
     assert recorded[-1][1]["prefetch_buffers"] == 2
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled _fullpos_rs not available")
+@pytest.mark.skipif(
+    not _has_native_backend(), reason="compiled _fullpos_rs not available"
+)
 def test_native_ocean_cgrid_and_regrid_data_array_parity_101(tmp_path: Path) -> None:
     fullpos.register_xarray_accessor()
     ds = _make_f4_ds(nt=2, nlev=4)
@@ -378,12 +470,20 @@ def test_native_ocean_cgrid_and_regrid_data_array_parity_101(tmp_path: Path) -> 
 
     src_g = fullpos.grids.parse_grid("F4")
     tgt_g = fullpos.grids.parse_grid("O4")
-    ref_rda = regrid_data_array(ds["t"], source_grid=src_g, target_grid=tgt_g, chunk_size="auto", num_threads=1)
+    ref_rda = regrid_data_array(
+        ds["t"], source_grid=src_g, target_grid=tgt_g, chunk_size="auto", num_threads=1
+    )
     xr.testing.assert_allclose(ref_rda, fullpos.regrid(ds["t"], target_grid="O4"))
 
     if importlib.util.find_spec("dask") is not None:
         da_dask = ds["t"].chunk({"time": 1})
-        lazy_rda = regrid_data_array(da_dask, source_grid=src_g, target_grid=tgt_g, chunks={"time": 1}, max_mem="64MiB")
+        lazy_rda = regrid_data_array(
+            da_dask,
+            source_grid=src_g,
+            target_grid=tgt_g,
+            chunks={"time": 1},
+            max_mem="64MiB",
+        )
         assert is_dask_xarray(lazy_rda)
         xr.testing.assert_allclose(lazy_rda.compute(), ref_rda)
 
@@ -395,11 +495,15 @@ def test_native_ocean_cgrid_and_regrid_data_array_parity_101(tmp_path: Path) -> 
     ocean_ds = xr.Dataset({"temp": temp_da, "sal": sal_da, "bathymetry": bathy_da})
 
     xr.testing.assert_allclose(
-        temp_da.fp.ocean_potential_density(sal_da, chunk_size=2, max_mem="64MiB", num_threads=1),
+        temp_da.fp.ocean_potential_density(
+            sal_da, chunk_size=2, max_mem="64MiB", num_threads=1
+        ),
         fullpos.ocean_potential_density(temp_da, sal_da, chunk_size=2, num_threads=1),
     )
     xr.testing.assert_allclose(
-        ocean_ds.fp.ocean_potential_density(temperature="temp", salinity="sal", chunk_size=2),
+        ocean_ds.fp.ocean_potential_density(
+            temperature="temp", salinity="sal", chunk_size=2
+        ),
         fullpos.ocean_potential_density(temp_da, sal_da, chunk_size=2),
     )
     xr.testing.assert_allclose(
@@ -458,8 +562,12 @@ def test_native_ocean_cgrid_and_regrid_data_array_parity_101(tmp_path: Path) -> 
     xr.testing.assert_allclose(us_fp, us_ref)
     xr.testing.assert_allclose(vs_fp, vs_ref)
     xr.testing.assert_allclose(
-        cgrid_ds.fp.regrid_staggered_vector(source_grid=cg, target_grid="LL10.0", chunk_size=1),
-        fullpos.regrid_staggered_vector(cgrid_ds, source_grid=cg, target_grid="LL10.0", chunk_size=1),
+        cgrid_ds.fp.regrid_staggered_vector(
+            source_grid=cg, target_grid="LL10.0", chunk_size=1
+        ),
+        fullpos.regrid_staggered_vector(
+            cgrid_ds, source_grid=cg, target_grid="LL10.0", chunk_size=1
+        ),
     )
 
     if importlib.util.find_spec("dask") is not None:
@@ -467,7 +575,9 @@ def test_native_ocean_cgrid_and_regrid_data_array_parity_101(tmp_path: Path) -> 
         v_dask = v_c.chunk({"time": 1})
         div_lazy = u_dask.fp.cgrid_divergence(v_dask, cg, chunk_size=1)
         assert is_dask_xarray(div_lazy)
-        xr.testing.assert_allclose(div_lazy.compute(), fullpos.cgrid_divergence(u_c, v_c, cg))
+        xr.testing.assert_allclose(
+            div_lazy.compute(), fullpos.cgrid_divergence(u_c, v_c, cg)
+        )
 
     if importlib.util.find_spec("zarr") is not None:
         z_fp = tmp_path / "fp_regrid.zarr"
@@ -501,8 +611,12 @@ def test_physics_diagnose_accessor_parity_contracts() -> None:
         for name in diag_exports
         if not callable(getattr(xa.FullposDatasetAccessor, name, None))
     ]
-    assert not missing_da, f"FullposDataArrayAccessor missing physics diagnostics: {missing_da}"
-    assert not missing_ds, f"FullposDatasetAccessor missing physics diagnostics: {missing_ds}"
+    assert not missing_da, (
+        f"FullposDataArrayAccessor missing physics diagnostics: {missing_da}"
+    )
+    assert not missing_ds, (
+        f"FullposDatasetAccessor missing physics diagnostics: {missing_ds}"
+    )
 
     for name in diag_exports:
         da_method = getattr(da.fp, name)
@@ -541,4 +655,3 @@ assert not blocked, f"Unexpected eager physics imports: {{blocked}}"
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
-

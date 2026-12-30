@@ -149,8 +149,14 @@ def test_conservative_sinkhorn_constant_preservation_and_global_conservation(
     )
     np.testing.assert_allclose(const_out, 3.25, rtol=1e-12, atol=1e-12)
 
-    smooth_in = (2.0 + np.cos(lats) * np.cos(lons) + 0.5 * np.sin(2.0 * lats)).reshape(src_shape)
-    out_a = conservative_interpolate(smooth_in, source_grid=src, target_grid=tgt, order=order)
-    out_b = conservative_interpolate(smooth_in, source_grid=src, target_grid=tgt, order=order)
+    smooth_in = (2.0 + np.cos(lats) * np.cos(lons) + 0.5 * np.sin(2.0 * lats)).reshape(
+        src_shape
+    )
+    out_a = conservative_interpolate(
+        smooth_in, source_grid=src, target_grid=tgt, order=order
+    )
+    out_b = conservative_interpolate(
+        smooth_in, source_grid=src, target_grid=tgt, order=order
+    )
     np.testing.assert_array_equal(out_a, out_b)
     assert np.all(np.isfinite(out_a))

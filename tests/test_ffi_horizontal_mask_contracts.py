@@ -84,11 +84,17 @@ def test_gpmasscor_single_element_dataarray_matches_ndarray():
     lnsp = np.log(101325.0 + 100.0 * np.sin(np.linspace(0.0, 6.28, g.size)))
     pl = _native_pl(g)
     ref = _fullpos_rs.gpmasscor_surface_pressure(lnsp, pl, 15, np.array([1.0e16]))
-    got = _fullpos_rs.gpmasscor_surface_pressure(lnsp, pl, 15, xr.DataArray([1.0e16], dims=("x",)))
+    got = _fullpos_rs.gpmasscor_surface_pressure(
+        lnsp, pl, 15, xr.DataArray([1.0e16], dims=("x",))
+    )
     assert set(got) == set(ref)
     for key, ref_val in ref.items():
         np.testing.assert_allclose(
-            np.asarray(got[key]), np.asarray(ref_val), rtol=1e-11, atol=1e-12, equal_nan=True
+            np.asarray(got[key]),
+            np.asarray(ref_val),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -166,8 +172,12 @@ def test_sl3d_stddis_rejects_bool(bad):
 
 
 def _grids():
-    src = regular_latlon_grid(latitudes=np.linspace(90, -90, 4), longitudes=np.linspace(0, 315, 8))
-    tgt = regular_latlon_grid(latitudes=np.linspace(60, -60, 3), longitudes=np.linspace(0, 270, 4))
+    src = regular_latlon_grid(
+        latitudes=np.linspace(90, -90, 4), longitudes=np.linspace(0, 315, 8)
+    )
+    tgt = regular_latlon_grid(
+        latitudes=np.linspace(60, -60, 3), longitudes=np.linspace(0, 270, 4)
+    )
     return src, tgt
 
 
@@ -183,11 +193,15 @@ def test_eager_flat_source_mask_matches_dask():
     da = _da(src)
     mask = np.ones(32, dtype=bool)
     mask[::3] = False
-    eager = fp.horizontal_interpolate(da, source_grid=src, target_grid=tgt, source_mask=mask)
+    eager = fp.horizontal_interpolate(
+        da, source_grid=src, target_grid=tgt, source_mask=mask
+    )
     lazy = fp.horizontal_interpolate(
         da.chunk({"time": 1}), source_grid=src, target_grid=tgt, source_mask=mask
     ).compute()
-    np.testing.assert_allclose(eager.values, lazy.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        eager.values, lazy.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
 def test_eager_leading_values_dataarray_source_mask():
@@ -196,7 +210,9 @@ def test_eager_leading_values_dataarray_source_mask():
     rng = np.random.default_rng(1)
     flat = rng.uniform(size=(2, 32)) > 0.3
     mask = xr.DataArray(flat, dims=("time", "values"))
-    got = fp.horizontal_interpolate(da, source_grid=src, target_grid=tgt, source_mask=mask)
+    got = fp.horizontal_interpolate(
+        da, source_grid=src, target_grid=tgt, source_mask=mask
+    )
     for t in range(2):
         ref = fp.horizontal_interpolate(
             da.isel(time=t),
@@ -222,19 +238,25 @@ def test_eager_leading_values_dataarray_source_mask():
 )
 def test_healpix_source_never_silently_drops_options(kwargs):
     hp = fp.healpix_grid(4)
-    tgt = regular_latlon_grid(latitudes=np.linspace(60, -60, 4), longitudes=np.linspace(0, 315, 8))
+    tgt = regular_latlon_grid(
+        latitudes=np.linspace(60, -60, 4), longitudes=np.linspace(0, 315, 8)
+    )
     kw = dict(kwargs)
     if kw.get("source_mask") == "mask":
         kw["source_mask"] = np.zeros(hp.size, dtype=bool)
     if kw.get("target_mask") == "tmask":
         kw["target_mask"] = np.ones((tgt.nlat, tgt.work_nlon), dtype=bool)
     with pytest.raises((NotImplementedError, ValueError)):
-        fp.horizontal_interpolate(np.ones(hp.size), source_grid=hp, target_grid=tgt, **kw)
+        fp.horizontal_interpolate(
+            np.ones(hp.size), source_grid=hp, target_grid=tgt, **kw
+        )
 
 
 def test_regrid_masked_target_mask_skips_non_horizontal_dataset_vars():
     hp = fp.healpix_grid(4)
-    tgt = regular_latlon_grid(latitudes=np.linspace(60, -60, 4), longitudes=np.linspace(0, 315, 8))
+    tgt = regular_latlon_grid(
+        latitudes=np.linspace(60, -60, 4), longitudes=np.linspace(0, 315, 8)
+    )
     ds = xr.Dataset(
         {
             "t": xr.DataArray(
@@ -242,7 +264,9 @@ def test_regrid_masked_target_mask_skips_non_horizontal_dataset_vars():
                 dims=("values",),
                 attrs={"grid_type": "healpix", "nside": 4},
             ),
-            "aux_2d": xr.DataArray(np.full((4, 8), 42.0), dims=("latitude", "longitude")),
+            "aux_2d": xr.DataArray(
+                np.full((4, 8), 42.0), dims=("latitude", "longitude")
+            ),
         }
     )
     tmask = np.ones((tgt.nlat, tgt.work_nlon), dtype=bool)

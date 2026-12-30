@@ -69,7 +69,9 @@ if TYPE_CHECKING:
 EARTH_RADIUS: float = EARTH_RADIUS_ECMWF
 
 _GRID_SPEC_CACHE_MAX = 8
-_GRID_SPEC_CACHE: dict[int, tuple[weakref.ReferenceType[object], dict[str, object]]] = {}
+_GRID_SPEC_CACHE: dict[
+    int, tuple[weakref.ReferenceType[object], dict[str, object]]
+] = {}
 
 
 def _evict_grid_spec(gid: int) -> None:
@@ -83,7 +85,9 @@ def _load_native_fn(name: str):
 def _grid_label(grid) -> str:
     if isinstance(grid, (ProjectedGrid, CubedSphereGrid)):
         return grid.display_name
-    return str(getattr(grid, "canonical_name", getattr(grid, "name", type(grid).__name__)))
+    return str(
+        getattr(grid, "canonical_name", getattr(grid, "name", type(grid).__name__))
+    )
 
 
 def _grid_to_nabla_spec(grid) -> dict[str, object]:
@@ -93,6 +97,7 @@ def _grid_to_nabla_spec(grid) -> dict[str, object]:
     if cached is not None and cached[0]() is grid:
         return cached[1]
     spec = _build_grid_nabla_spec(grid)
+
     def _evict_cb(_r: object, key: int = gid) -> None:
         _evict_grid_spec(key)
 
@@ -169,7 +174,10 @@ def _build_grid_nabla_spec(grid) -> dict[str, object]:
                 safe_lats = np.where(valid_2d, lats_deg, 0.0)
                 safe_lons = np.where(valid_2d, lons_deg, 0.0)
                 cell_ok = (
-                    valid_2d[:-1, :-1] & valid_2d[:-1, 1:] & valid_2d[1:, 1:] & valid_2d[1:, :-1]
+                    valid_2d[:-1, :-1]
+                    & valid_2d[:-1, 1:]
+                    & valid_2d[1:, 1:]
+                    & valid_2d[1:, :-1]
                 )
                 jj, ii = np.nonzero(cell_ok)
                 nx_i = int(grid.nx)
@@ -193,8 +201,12 @@ def _build_grid_nabla_spec(grid) -> dict[str, object]:
                 }
         return {
             "kind": "curvilinear",
-            "lats_rad": np.ascontiguousarray(np.deg2rad(lats_deg).reshape(-1), dtype=np.float64),
-            "lons_rad": np.ascontiguousarray(np.deg2rad(lons_deg).reshape(-1), dtype=np.float64),
+            "lats_rad": np.ascontiguousarray(
+                np.deg2rad(lats_deg).reshape(-1), dtype=np.float64
+            ),
+            "lons_rad": np.ascontiguousarray(
+                np.deg2rad(lons_deg).reshape(-1), dtype=np.float64
+            ),
             "ny": int(grid.ny),
             "nx": int(grid.nx),
             "periodic_x": False,
@@ -220,14 +232,26 @@ def _build_grid_nabla_spec(grid) -> dict[str, object]:
 
 def _infer_grid_from_dataarray_coords(da: xr.DataArray):
     """Fallback coordinate-based grid inference when a DataArray has no GRIB grid attrs."""
-    lat_name = "latitude" if "latitude" in da.coords else ("lat" if "lat" in da.coords else None)
-    lon_name = "longitude" if "longitude" in da.coords else ("lon" if "lon" in da.coords else None)
+    lat_name = (
+        "latitude"
+        if "latitude" in da.coords
+        else ("lat" if "lat" in da.coords else None)
+    )
+    lon_name = (
+        "longitude"
+        if "longitude" in da.coords
+        else ("lon" if "lon" in da.coords else None)
+    )
     if lat_name is None or lon_name is None:
         return None
     lat_c = da.coords[lat_name]
     lon_c = da.coords[lon_name]
     if lat_c.ndim == 1 and lon_c.ndim == 1:
-        if lat_c.dims != lon_c.dims and lat_c.dims[0] in da.dims and lon_c.dims[0] in da.dims:
+        if (
+            lat_c.dims != lon_c.dims
+            and lat_c.dims[0] in da.dims
+            and lon_c.dims[0] in da.dims
+        ):
             return regular_latlon_grid(
                 latitudes=np.asarray(lat_c.values, dtype=np.float64),
                 longitudes=np.asarray(lon_c.values, dtype=np.float64),
@@ -279,7 +303,9 @@ def _resolve_grid(obj, *, grid, source_grid):
         inferred = _infer_grid_from_dataarray_coords(obj)
         if inferred is not None:
             return inferred
-    raise ValueError("grid or source_grid is required when it cannot be inferred from metadata")
+    raise ValueError(
+        "grid or source_grid is required when it cannot be inferred from metadata"
+    )
 
 
 def _resolve_axes(
@@ -305,7 +331,9 @@ def _resolve_axes(
     if hndim == 1:
         if isinstance(axis, tuple):
             if len(axis) != 1:
-                raise ValueError(f"axis must identify 1 horizontal dimension, got {axis!r}")
+                raise ValueError(
+                    f"axis must identify 1 horizontal dimension, got {axis!r}"
+                )
             axes = (int(axis[0]),)
         else:
             axes = (int(axis),)
@@ -323,7 +351,9 @@ def _resolve_axes(
 
     axes = tuple(a + arr.ndim if a < 0 else a for a in axes)
     if len(axes) != len(eff_shape) or len(set(axes)) != len(eff_shape):
-        raise ValueError(f"axis must identify {len(eff_shape)} distinct horizontal dimension(s)")
+        raise ValueError(
+            f"axis must identify {len(eff_shape)} distinct horizontal dimension(s)"
+        )
     if any(a < 0 or a >= arr.ndim for a in axes):
         raise ValueError("axis is out of bounds")
     actual = tuple(arr.shape[a] for a in axes)
@@ -398,7 +428,9 @@ def _prepare_mask(
     full_expected = leading_shape + horiz_shape
 
     if axes is not None:
-        canonical_axes = tuple(range(len(leading_shape), len(leading_shape) + len(axes)))
+        canonical_axes = tuple(
+            range(len(leading_shape), len(leading_shape) + len(axes))
+        )
         if axes != canonical_axes and m.ndim == len(full_expected):
             moved_m, _, _ = _move_to_end(m, axes)
             if moved_m.shape == full_expected:
@@ -435,7 +467,10 @@ def _wrap_same_grid_da(
     coordinates, and valid CF-1.8 ``grid_mapping`` / 0-D CRS coordinates.
     """
     xr = import_xarray()
-    coords = {name: getattr(coord, "variable", coord) for name, coord in template.coords.items()}
+    coords = {
+        name: getattr(coord, "variable", coord)
+        for name, coord in template.coords.items()
+    }
     attrs = dict(template.attrs) if keep_attrs else {}
     attrs = append_history(
         attrs,
@@ -455,7 +490,11 @@ def _resolve_mask_arg(mask, src_mask):
 
 
 def _space_view_disk_mask(resolved) -> np.ndarray | None:
-    if isinstance(resolved, ProjectedGrid) and resolved.projection in {"space_view", "albers", "laea"}:
+    if isinstance(resolved, ProjectedGrid) and resolved.projection in {
+        "space_view",
+        "albers",
+        "laea",
+    }:
         mask = resolved.earth_disk_mask()
         if not bool(mask.all()):
             return mask
@@ -486,14 +525,19 @@ def _apply_space_view_mask_inplace(
         return arr
     eff_disk = (
         disk_mask
-        if (arr.ndim >= disk_mask.ndim and arr.shape[-disk_mask.ndim :] == disk_mask.shape)
+        if (
+            arr.ndim >= disk_mask.ndim
+            and arr.shape[-disk_mask.ndim :] == disk_mask.shape
+        )
         else disk_mask.reshape(-1)
     )
     arr[..., ~eff_disk] = arr.dtype.type(np.nan)
     return arr
 
 
-def _merge_space_view_mask(mask_arr: np.ndarray | None, disk_mask: np.ndarray | None) -> np.ndarray | None:
+def _merge_space_view_mask(
+    mask_arr: np.ndarray | None, disk_mask: np.ndarray | None
+) -> np.ndarray | None:
     if disk_mask is None:
         return mask_arr
     flat_disk = disk_mask.reshape(-1)
@@ -536,7 +580,9 @@ def _extract_slab_flat(
     if not lead_shape:
         return _ensure_contiguous_dtype(arr, work_dtype).reshape((npoints,))
     if len(lead_shape) == 1:
-        return _ensure_contiguous_dtype(arr[start:stop], work_dtype).reshape((-1, npoints))
+        return _ensure_contiguous_dtype(arr[start:stop], work_dtype).reshape(
+            (-1, npoints)
+        )
     if arr.flags.c_contiguous:
         slab = arr.reshape((-1, npoints))[start:stop]
         return _ensure_contiguous_dtype(slab, work_dtype)
@@ -571,7 +617,9 @@ def _run_nabla_slabs(
     nfields = 1 if not lead_shape else int(np.prod(lead_shape))
     slab_k = nfields if nfields <= 1 else min(nfields, eff_chunk_size)
 
-    def _call_native(flat_args: tuple[np.ndarray, ...], mask_arg: np.ndarray | None) -> tuple[np.ndarray, ...]:
+    def _call_native(
+        flat_args: tuple[np.ndarray, ...], mask_arg: np.ndarray | None
+    ) -> tuple[np.ndarray, ...]:
         res = native_fn(
             *flat_args,
             grid_spec,
@@ -604,7 +652,9 @@ def _run_nabla_slabs(
                 outs.append(arr_o)
             return tuple(outs)
 
-        out_arrs = tuple(np.empty(out_shape, dtype=work_dtype) for _ in range(n_outputs))
+        out_arrs = tuple(
+            np.empty(out_shape, dtype=work_dtype) for _ in range(n_outputs)
+        )
         out_flats = tuple(o.reshape((nfields, npoints)) for o in out_arrs)
         per_field_mask = merged_mask is not None and merged_mask.ndim == 2
         for start, stop in _chunk_slices(nfields, slab_k):
@@ -620,10 +670,16 @@ def _run_nabla_slabs(
                 )
                 for a in raw_inputs
             )
-            slab_mask = merged_mask[start:stop] if per_field_mask and merged_mask is not None else merged_mask
+            slab_mask = (
+                merged_mask[start:stop]
+                if per_field_mask and merged_mask is not None
+                else merged_mask
+            )
             slab_outs = _call_native(slab_args, slab_mask)
             for out_flat, slab_o in zip(out_flats, slab_outs, strict=True):
-                out_flat[start:stop] = np.asarray(slab_o, dtype=work_dtype).reshape((stop - start, npoints))
+                out_flat[start:stop] = np.asarray(slab_o, dtype=work_dtype).reshape(
+                    (stop - start, npoints)
+                )
         for o in out_arrs:
             _apply_space_view_mask_inplace(o, disk_mask)
         return out_arrs
@@ -649,13 +705,19 @@ def _run_nabla_operator(
 ):
     raw_mask = _resolve_mask_arg(mask, src_mask)
     primary_is_da = is_dataarray(inputs[0])
-    template_da = inputs[0] if primary_is_da else next((x for x in inputs if is_dataarray(x)), None)
+    template_da = (
+        inputs[0]
+        if primary_is_da
+        else next((x for x in inputs if is_dataarray(x)), None)
+    )
     resolved = _resolve_grid(
         template_da if template_da is not None else inputs[0],
         grid=grid,
         source_grid=source_grid,
     )
-    grid_spec = resolved if isinstance(resolved, dict) else _grid_to_nabla_spec(resolved)
+    grid_spec = (
+        resolved if isinstance(resolved, dict) else _grid_to_nabla_spec(resolved)
+    )
     if isinstance(resolved, dict):
         expected_shape = None
         grid_lbl = str(resolved.get("kind", "custom"))
@@ -679,7 +741,9 @@ def _run_nabla_operator(
     if primary_is_da:
         primary = inputs[0]
         if expected_shape is None:
-            raise ValueError("xarray DataArray input requires a FullPos grid object or specifier")
+            raise ValueError(
+                "xarray DataArray input requires a FullPos grid object or specifier"
+            )
         hdims, leading_dims = _extract_da_horiz_dims(
             primary, grid=resolved, expected_shape=expected_shape
         )
@@ -694,26 +758,34 @@ def _run_nabla_operator(
         orig_hdims = tuple(d for d in primary.dims if d in hdims)
         da_orig_horiz_shape = tuple(int(primary.sizes[d]) for d in orig_hdims)
         da_spatial_perm = (
-            None
-            if orig_hdims == hdims
-            else tuple(orig_hdims.index(d) for d in hdims)
+            None if orig_hdims == hdims else tuple(orig_hdims.index(d) for d in hdims)
         )
         raw_list: list[Any] = []
         for inp in inputs:
             if is_dataarray(inp):
                 if set(inp.dims) != set(target_dims):
-                    raise ValueError(f"input dims {inp.dims!r} incompatible with {target_dims!r}")
+                    raise ValueError(
+                        f"input dims {inp.dims!r} incompatible with {target_dims!r}"
+                    )
                 t_da = inp if inp.dims == target_dims else inp.transpose(*target_dims)
                 raw_list.append(t_da.data)
             else:
                 raw = inp if is_dask_array(inp) else np.asarray(inp)
                 if tuple(raw.shape) != da_orig_shape:
-                    raise ValueError(f"u shape {da_orig_shape} must match v shape {tuple(raw.shape)}")
+                    raise ValueError(
+                        f"u shape {da_orig_shape} must match v shape {tuple(raw.shape)}"
+                    )
                 if da_perm is not None:
-                    raw = raw.transpose(da_perm) if is_dask_array(raw) else np.transpose(raw, da_perm)
+                    raw = (
+                        raw.transpose(da_perm)
+                        if is_dask_array(raw)
+                        else np.transpose(raw, da_perm)
+                    )
                 raw_list.append(raw)
         if len(raw_list) == 2 and raw_list[0].shape != raw_list[1].shape:
-            raise ValueError(f"u shape {raw_list[0].shape} must match v shape {raw_list[1].shape}")
+            raise ValueError(
+                f"u shape {raw_list[0].shape} must match v shape {raw_list[1].shape}"
+            )
         moved_raws = tuple(raw_list)
         leading_shape = moved_raws[0].shape[: len(leading_dims)]
         npoints = int(np.prod(eff_shape))
@@ -726,18 +798,28 @@ def _run_nabla_operator(
         else:
             npoints = int(np.prod(expected_shape))
             axes, eff_shape = _resolve_axes(raw0, expected_shape, npoints, axis)
-        mv0, leading_shape, inv_perm = _move_to_end(raw0, axes, is_dask=is_dask_array(raw0))
+        mv0, leading_shape, inv_perm = _move_to_end(
+            raw0, axes, is_dask=is_dask_array(raw0)
+        )
         moved_list: list[Any] = [mv0]
         if template_da is not None:
             if expected_shape is None:
-                raise ValueError("xarray DataArray input requires a FullPos grid object or specifier")
+                raise ValueError(
+                    "xarray DataArray input requires a FullPos grid object or specifier"
+                )
             hdims, leading_dims = _extract_da_horiz_dims(
                 template_da, grid=resolved, expected_shape=expected_shape
             )
             target_dims = (*leading_dims, *hdims)
             if set(template_da.dims) != set(target_dims):
-                raise ValueError(f"input dims {template_da.dims!r} incompatible with {target_dims!r}")
-            t_da = template_da if template_da.dims == target_dims else template_da.transpose(*target_dims)
+                raise ValueError(
+                    f"input dims {template_da.dims!r} incompatible with {target_dims!r}"
+                )
+            t_da = (
+                template_da
+                if template_da.dims == target_dims
+                else template_da.transpose(*target_dims)
+            )
             mv_i = t_da.data
             if mv0.shape != mv_i.shape:
                 raise ValueError(f"u shape {mv0.shape} must match v shape {mv_i.shape}")
@@ -747,7 +829,9 @@ def _run_nabla_operator(
             for inp in inputs[1:]:
                 raw = inp if is_dask_array(inp) else np.asarray(inp)
                 if raw.shape != raw0.shape:
-                    raise ValueError(f"u shape {raw0.shape} must match v shape {raw.shape}")
+                    raise ValueError(
+                        f"u shape {raw0.shape} must match v shape {raw.shape}"
+                    )
                 mv_i, _, _ = _move_to_end(raw, axes, is_dask=is_dask_array(raw))
                 moved_list.append(mv_i)
         moved_raws = tuple(moved_list)
@@ -807,7 +891,9 @@ def _run_nabla_operator(
         d_inputs: list[Any] = []
         for raw in moved_raws:
             if is_dask_array(raw):
-                d_arr = raw if raw.chunks == target_chunks else raw.rechunk(target_chunks)
+                d_arr = (
+                    raw if raw.chunks == target_chunks else raw.rechunk(target_chunks)
+                )
             else:
                 d_arr = dask_da.from_array(raw, chunks=target_chunks)
             d_inputs.append(d_arr)
@@ -975,7 +1061,9 @@ def nabla_gradient(
     ``ProjectedGrid`` (Lambert, Mercator, Polar Stereographic, Rotated Lat-Lon),
     and ``UnstructuredGrid`` (triangle/quad/mixed meshes and connectivity-free point clouds).
     """
-    base_name = values.name if is_dataarray(values) and isinstance(values.name, str) else None
+    base_name = (
+        values.name if is_dataarray(values) and isinstance(values.name, str) else None
+    )
     out_names = (f"{base_name}_dx", f"{base_name}_dy") if base_name else (None, None)
     return _run_nabla_operator(
         (values,),
@@ -1197,7 +1285,9 @@ def nabla_laplacian(
     num_threads: int | None = None,
 ):
     """Compute conservative spherical finite-volume scalar Laplacian ``nabla^2 f``."""
-    out_name = str(values.name) if is_dataarray(values) and values.name is not None else None
+    out_name = (
+        str(values.name) if is_dataarray(values) and values.name is not None else None
+    )
     return _run_nabla_operator(
         (values,),
         op_name="nabla_laplacian",

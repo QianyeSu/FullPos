@@ -76,8 +76,16 @@ def _make_cam_cf_dataset(
     }
 
     data_vars: dict[str, tuple[Any, ...]] = {
-        "hyai": ("ilev", hyai, {"long_name": "hybrid A coefficient at layer interfaces"}),
-        "hybi": ("ilev", hybi, {"long_name": "hybrid B coefficient at layer interfaces"}),
+        "hyai": (
+            "ilev",
+            hyai,
+            {"long_name": "hybrid A coefficient at layer interfaces"},
+        ),
+        "hybi": (
+            "ilev",
+            hybi,
+            {"long_name": "hybrid B coefficient at layer interfaces"},
+        ),
         "hyam": ("lev", hyam, {"long_name": "hybrid A coefficient at layer midpoints"}),
         "hybm": ("lev", hybm, {"long_name": "hybrid B coefficient at layer midpoints"}),
         "P0": ((), np.array(p0_val, dtype=np.float64), {"units": p0_units}),
@@ -101,12 +109,18 @@ def _make_cam_cf_dataset(
         data_vars["u"] = (("time", "lev", "lat", "lon"), u_vals, {"units": "m s-1"})
         data_vars["v"] = (("time", "lev", "lat", "lon"), v_vals, {"units": "m s-1"})
         data_vars["div"] = (("time", "lev", "lat", "lon"), div_vals, {"units": "s-1"})
-        data_vars["z"] = (("time", "lat", "lon"), np.full((1, ny, nx), 500.0), {"units": "m2 s-2"})
+        data_vars["z"] = (
+            ("time", "lat", "lon"),
+            np.full((1, ny, nx), 500.0),
+            {"units": "m2 s-2"},
+        )
 
     return xr.Dataset(data_vars, coords=coords), ak, bk
 
 
-def _make_ecmwf_grib_dataset(nlev: int = 8, ny: int = 3, nx: int = 4, *, with_winds_and_div: bool = False):
+def _make_ecmwf_grib_dataset(
+    nlev: int = 8, ny: int = 3, nx: int = 4, *, with_winds_and_div: bool = False
+):
     xr = pytest.importorskip("xarray")
     cf_ds, ak, bk = _make_cam_cf_dataset(
         nlev=nlev, ny=ny, nx=nx, with_winds_and_div=with_winds_and_div
@@ -120,18 +134,44 @@ def _make_ecmwf_grib_dataset(nlev: int = 8, ny: int = 3, nx: int = 4, *, with_wi
     }
     data_vars = {
         "sp": (("time", "lat", "lon"), cf_ds["PS"].values.copy(), {"units": "Pa"}),
-        "t": (("time", "hybrid", "lat", "lon"), cf_ds["t"].values.copy(), {"GRIB_pv": grib_pv, "units": "K"}),
-        "q": (("time", "hybrid", "lat", "lon"), cf_ds["q"].values.copy(), {"GRIB_pv": grib_pv, "units": "kg kg-1"}),
+        "t": (
+            ("time", "hybrid", "lat", "lon"),
+            cf_ds["t"].values.copy(),
+            {"GRIB_pv": grib_pv, "units": "K"},
+        ),
+        "q": (
+            ("time", "hybrid", "lat", "lon"),
+            cf_ds["q"].values.copy(),
+            {"GRIB_pv": grib_pv, "units": "kg kg-1"},
+        ),
     }
     if with_winds_and_div:
-        data_vars["u"] = (("time", "hybrid", "lat", "lon"), cf_ds["u"].values.copy(), {"GRIB_pv": grib_pv})
-        data_vars["v"] = (("time", "hybrid", "lat", "lon"), cf_ds["v"].values.copy(), {"GRIB_pv": grib_pv})
-        data_vars["div"] = (("time", "hybrid", "lat", "lon"), cf_ds["div"].values.copy(), {"GRIB_pv": grib_pv})
-        data_vars["z"] = (("time", "lat", "lon"), cf_ds["z"].values.copy(), {"units": "m2 s-2"})
+        data_vars["u"] = (
+            ("time", "hybrid", "lat", "lon"),
+            cf_ds["u"].values.copy(),
+            {"GRIB_pv": grib_pv},
+        )
+        data_vars["v"] = (
+            ("time", "hybrid", "lat", "lon"),
+            cf_ds["v"].values.copy(),
+            {"GRIB_pv": grib_pv},
+        )
+        data_vars["div"] = (
+            ("time", "hybrid", "lat", "lon"),
+            cf_ds["div"].values.copy(),
+            {"GRIB_pv": grib_pv},
+        )
+        data_vars["z"] = (
+            ("time", "lat", "lon"),
+            cf_ds["z"].values.copy(),
+            {"units": "m2 s-2"},
+        )
     return xr.Dataset(data_vars, coords=coords)
 
 
-def test_parse_hybrid_coeffs_scales_dimensionless_hyai_by_p0_and_preserves_legacy() -> None:
+def test_parse_hybrid_coeffs_scales_dimensionless_hyai_by_p0_and_preserves_legacy() -> (
+    None
+):
     xr = pytest.importorskip("xarray")
     hy = importlib.import_module("fullpos._vertical._hybrid")
 
@@ -149,7 +189,9 @@ def test_parse_hybrid_coeffs_scales_dimensionless_hyai_by_p0_and_preserves_legac
 
     # 3. Midpoint-only formula_terms on `lev` still falls back to `hyai/hybi` + P0
     ds_mid_ft = ds_pa.copy()
-    ds_mid_ft["ilev"] = xr.DataArray(np.arange(ak_ref.size, dtype=np.float64), dims=("ilev",))
+    ds_mid_ft["ilev"] = xr.DataArray(
+        np.arange(ak_ref.size, dtype=np.float64), dims=("ilev",)
+    )
     ak_m, bk_m = hy._parse_hybrid_coeffs(ds_mid_ft, expected_half_levels=ak_ref.size)
     np.testing.assert_allclose(ak_m, ak_ref, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(bk_m, bk_ref, rtol=1e-12, atol=1e-12)
@@ -251,7 +293,13 @@ def test_find_hybrid_dim_standardized_and_pressure_coord_safe() -> None:
     da_plev = xr.DataArray(
         np.zeros((2, 3)),
         dims=("lev", "x"),
-        coords={"lev": ("lev", [500.0, 850.0], {"units": "hPa", "standard_name": "air_pressure"})},
+        coords={
+            "lev": (
+                "lev",
+                [500.0, 850.0],
+                {"units": "hPa", "standard_name": "air_pressure"},
+            )
+        },
     )
     assert hy._find_hybrid_dim(da_plev) is None
 
@@ -263,7 +311,9 @@ def test_prepare_pressure_request_and_module_resolvers_accept_cf_dataset() -> No
     pr = importlib.import_module("fullpos._vertical.pressure")
     xr = pytest.importorskip("xarray")
 
-    cf_ds, ak_ref, bk_ref = _make_cam_cf_dataset(p0_val=1000.0, p0_units="hPa", ps_units="hPa")
+    cf_ds, ak_ref, bk_ref = _make_cam_cf_dataset(
+        p0_val=1000.0, p0_units="hPa", ps_units="hPa"
+    )
 
     req = pr.prepare_pressure_request(cf_ds, levels=[50000.0, 85000.0])
     assert req.hybrid_dim == "lev"
@@ -296,7 +346,10 @@ def test_prepare_pressure_request_and_module_resolvers_accept_cf_dataset() -> No
     mixed_ds["z_p"] = xr.DataArray(
         np.full((1, 2, cf_ds.sizes["lat"], cf_ds.sizes["lon"]), 5000.0),
         dims=("time", "plev", "lat", "lon"),
-        coords={"time": mixed_ds.coords["time"], "plev": ("plev", [500.0, 850.0], {"units": "hPa"})},
+        coords={
+            "time": mixed_ds.coords["time"],
+            "plev": ("plev", [500.0, 850.0], {"units": "hPa"}),
+        },
     )
     mixed_mode, _, _, _, mixed_p1d, _, _ = ci._resolve_da_coord_mode(
         mixed_ds["z_p"],
@@ -311,7 +364,9 @@ def test_prepare_pressure_request_and_module_resolvers_accept_cf_dataset() -> No
     assert mixed_mode == "p_full" and mixed_p1d is True
 
 
-def test_cf_hybrid_sigma_end_to_end_matches_ecmwf_grib_pv_across_vertical_apis() -> None:
+def test_cf_hybrid_sigma_end_to_end_matches_ecmwf_grib_pv_across_vertical_apis() -> (
+    None
+):
     pytest.importorskip("fullpos._fullpos_rs")
     import fullpos as fp
 
@@ -325,10 +380,15 @@ def test_cf_hybrid_sigma_end_to_end_matches_ecmwf_grib_pv_across_vertical_apis()
         cf_ds.drop_vars("z"), target="pressure", levels=[30_000.0, 70_000.0, 90_000.0]
     )
     vi_ec = fp.vertical_interpolate(
-        ec_ds, target="pressure", levels=[30_000.0, 70_000.0, 90_000.0], variables=["t", "q", "u", "v", "div"]
+        ec_ds,
+        target="pressure",
+        levels=[30_000.0, 70_000.0, 90_000.0],
+        variables=["t", "q", "u", "v", "div"],
     )
     for var in ("t", "q", "u", "v", "div"):
-        np.testing.assert_allclose(vi_cf[var].values, vi_ec[var].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            vi_cf[var].values, vi_ec[var].values, rtol=1e-12, atol=1e-12
+        )
 
     # 2. vertical_conservative_remap
     cr_cf = fp.vertical_conservative_remap(
@@ -338,15 +398,23 @@ def test_cf_hybrid_sigma_end_to_end_matches_ecmwf_grib_pv_across_vertical_apis()
         ec_ds, target_levels=[25_000.0, 60_000.0, 90_000.0], variables=["t", "q"]
     )
     for var in ("t", "q"):
-        np.testing.assert_allclose(cr_cf[var].values, cr_ec[var].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            cr_cf[var].values, cr_ec[var].values, rtol=1e-12, atol=1e-12
+        )
 
     # 3. column_integral (both Dataset and DataArray)
     ci_cf = fp.column_integral(cf_ds, variables=["t", "q"])
     ci_ec = fp.column_integral(ec_ds, variables=["t", "q"])
     for var in ("t", "q"):
-        np.testing.assert_allclose(ci_cf[var].values, ci_ec[var].values, rtol=1e-12, atol=1e-12)
-    ci_da_cf = fp.column_integral(cf_ds["q"], hybrid_coefficients=cf_ds, surface_pressure=cf_ds["PS"])
-    np.testing.assert_allclose(ci_da_cf.values, ci_ec["q"].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            ci_cf[var].values, ci_ec[var].values, rtol=1e-12, atol=1e-12
+        )
+    ci_da_cf = fp.column_integral(
+        cf_ds["q"], hybrid_coefficients=cf_ds, surface_pressure=cf_ds["PS"]
+    )
+    np.testing.assert_allclose(
+        ci_da_cf.values, ci_ec["q"].values, rtol=1e-12, atol=1e-12
+    )
 
     # 4. vertical_velocity (Dataset)
     vv_cf = fp.vertical_velocity(cf_ds)
@@ -354,13 +422,21 @@ def test_cf_hybrid_sigma_end_to_end_matches_ecmwf_grib_pv_across_vertical_apis()
     np.testing.assert_allclose(vv_cf.values, vv_ec.values, rtol=1e-12, atol=1e-12)
 
     # 5. remap_model_levels_3d (Dataset with T, U, V, Q, hyai, hybi, P0, PS, lev/ilev)
-    rm_cf = fp.remap_model_levels_3d(cf_ds, target_pressure_levels=[30_000.0, 70_000.0, 90_000.0])
-    rm_ec = fp.remap_model_levels_3d(ec_ds, target_pressure_levels=[30_000.0, 70_000.0, 90_000.0])
+    rm_cf = fp.remap_model_levels_3d(
+        cf_ds, target_pressure_levels=[30_000.0, 70_000.0, 90_000.0]
+    )
+    rm_ec = fp.remap_model_levels_3d(
+        ec_ds, target_pressure_levels=[30_000.0, 70_000.0, 90_000.0]
+    )
     for var in ("t", "u", "v", "q"):
-        np.testing.assert_allclose(rm_cf[var].values, rm_ec[var].values, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            rm_cf[var].values, rm_ec[var].values, rtol=1e-12, atol=1e-12
+        )
 
 
-def test_cf_hybrid_ilev_before_lev_uppercase_cam_vars_and_bare_pressure_level_da() -> None:
+def test_cf_hybrid_ilev_before_lev_uppercase_cam_vars_and_bare_pressure_level_da() -> (
+    None
+):
     xr = pytest.importorskip("xarray")
     from fullpos._vertical import _hybrid as hy, sl3d
 

@@ -18,7 +18,9 @@ def _has_native_vfe() -> bool:
         import fullpos._fullpos_rs as rs
     except ImportError:
         return False
-    return all(hasattr(rs, name) for name in ("VfeConfig", "vfe_verderfe", "vfe_verints"))
+    return all(
+        hasattr(rs, name) for name in ("VfeConfig", "vfe_verderfe", "vfe_verints")
+    )
 
 
 def _dense_p1_mass_matrix(
@@ -54,7 +56,9 @@ def _sample_vfe_problem(
     nh = nlev + 1
     deta_ratio = rng.uniform(0.75, 1.35, size=nlev).astype(np.float64)
     delph = rng.uniform(800.0, 15_000.0, size=(*spatial_shape, nlev)).astype(dtype)
-    rdelpf = (1.0 / rng.uniform(500.0, 12_000.0, size=(*spatial_shape, nh))).astype(dtype)
+    rdelpf = (1.0 / rng.uniform(500.0, 12_000.0, size=(*spatial_shape, nh))).astype(
+        dtype
+    )
     x_true = rng.normal(0.0, 1.5, size=(*spatial_shape, nh)).astype(dtype)
     pcorr = rng.uniform(0.8, 1.2, size=spatial_shape).astype(dtype)
 
@@ -104,12 +108,18 @@ def test_vfe_config_surface() -> None:
     assert coerce_vfe_config(None) is None
     assert coerce_vfe_config(cfg) is None
 
-    custom = VfeConfig.from_mapping({"default_pcorr": 0.9, "pinte_row": 0, "apply_pcorr": False})
+    custom = VfeConfig.from_mapping(
+        {"default_pcorr": 0.9, "pinte_row": 0, "apply_pcorr": False}
+    )
     assert not custom.is_default
     assert custom.default_pcorr == pytest.approx(0.9)
     assert custom.pinte_row == 0
     assert custom.apply_pcorr is False
-    assert custom.overrides() == {"default_pcorr": 0.9, "apply_pcorr": False, "pinte_row": 0}
+    assert custom.overrides() == {
+        "default_pcorr": 0.9,
+        "apply_pcorr": False,
+        "pinte_row": 0,
+    }
     assert coerce_vfe_config({"default_pcorr": 0.9}) == VfeConfig(default_pcorr=0.9)
 
     replaced = custom.replace(pinte_row=2, default_pcorr=1.0)
@@ -188,7 +198,9 @@ def test_verderfe_1d_and_shared_profile_broadcast() -> None:
     for idx in np.ndindex(2, 3):
         pin_shared[idx] = mat @ prob["x_true"][idx]
 
-    out_shared = verderfe(pin_shared, delph_1d, rdelpf_1d, prob["deta_ratio"], pcorr=1.15)
+    out_shared = verderfe(
+        pin_shared, delph_1d, rdelpf_1d, prob["deta_ratio"], pcorr=1.15
+    )
     np.testing.assert_allclose(out_shared, prob["x_true"], rtol=1e-12, atol=1e-12)
 
 
@@ -205,7 +217,9 @@ def test_verints_numpy_parity_and_rows(dtype: Any, axis: int) -> None:
     pin = np.moveaxis(pin_base, -1, axis)
 
     out = verints(pin, pinte, axis=axis)
-    expected = np.einsum("ijk,k->ij", pin_base.astype(np.float64), pinte[-1]).astype(dtype)
+    expected = np.einsum("ijk,k->ij", pin_base.astype(np.float64), pinte[-1]).astype(
+        dtype
+    )
     assert out.dtype == np.dtype(dtype)
     assert out.shape == (3, 4)
     rtol = 1e-12 if dtype == np.float64 else 1e-5
@@ -228,10 +242,16 @@ def test_vfe_planner_budget_and_policy_slabbing() -> None:
 
     prob = _sample_vfe_problem((12, 8), nlev=6, dtype=np.float64)
     tight_budget = ResourceBudget(max_mem="4KiB")
-    tight_policy = PlannerPolicy(slab_min_chunk_bytes=64, slab_target_bytes=512, slab_budget_fraction=0.5)
+    tight_policy = PlannerPolicy(
+        slab_min_chunk_bytes=64, slab_target_bytes=512, slab_budget_fraction=0.5
+    )
 
     out_monolithic = verderfe(
-        prob["pin"], prob["delph"], prob["rdelpf"], prob["deta_ratio"], pcorr=prob["pcorr"]
+        prob["pin"],
+        prob["delph"],
+        prob["rdelpf"],
+        prob["deta_ratio"],
+        pcorr=prob["pcorr"],
     )
     out_slabbed = verderfe(
         prob["pin"],
@@ -247,7 +267,9 @@ def test_vfe_planner_budget_and_policy_slabbing() -> None:
     pin_full = prob["delph"]
     pinte = prob["pinte"]
     int_mono = verints(pin_full, pinte)
-    int_slab = verints(pin_full, pinte, budget=tight_budget, policy=tight_policy, chunks=17)
+    int_slab = verints(
+        pin_full, pinte, budget=tight_budget, policy=tight_policy, chunks=17
+    )
     np.testing.assert_allclose(int_slab, int_mono, rtol=1e-13, atol=1e-13)
 
 
@@ -285,7 +307,9 @@ def test_vfe_xarray_dask_and_fp_accessors() -> None:
         dims=("lat", "lon", "half_level"),
         coords={"lat": lat, "lon": lon, "half_level": lev_h},
     )
-    pcorr_da = xr.DataArray(prob["pcorr"], dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
+    pcorr_da = xr.DataArray(
+        prob["pcorr"], dims=("lat", "lon"), coords={"lat": lat, "lon": lon}
+    )
 
     res_da = pin_da.fp.verderfe(delph_da, rdelpf_da, prob["deta_ratio"], pcorr=pcorr_da)
     assert isinstance(res_da, xr.DataArray)
@@ -305,9 +329,15 @@ def test_vfe_xarray_dask_and_fp_accessors() -> None:
     ds_der = ds.fp.verderfe(deta_ratio=prob["deta_ratio"])
     np.testing.assert_allclose(ds_der.values, prob["x_true"], rtol=1e-12, atol=1e-12)
     ds_der_named = ds.fp.verderfe(
-        pin="pin", delph="delph", rdelpf="rdelpf", deta_ratio=prob["deta_ratio"], pcorr="pcorr"
+        pin="pin",
+        delph="delph",
+        rdelpf="rdelpf",
+        deta_ratio=prob["deta_ratio"],
+        pcorr="pcorr",
     )
-    np.testing.assert_allclose(ds_der_named.values, prob["x_true"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        ds_der_named.values, prob["x_true"], rtol=1e-12, atol=1e-12
+    )
 
     pinte_full = prob["pinte"][:, :5]
     ds_int = ds.fp.verints(pinte_full, pin="delph", vertical_dim="level")
@@ -331,11 +361,15 @@ def test_vfe_xarray_dask_and_fp_accessors() -> None:
         policy=PlannerPolicy(slab_budget_fraction=0.5),
     )
     assert dask.is_dask_collection(lazy_der) and isinstance(lazy_der.data, da.Array)
-    np.testing.assert_allclose(lazy_der.compute().values, prob["x_true"], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        lazy_der.compute().values, prob["x_true"], rtol=1e-12, atol=1e-12
+    )
 
     lazy_int = verints(delph_dask, pinte_full, vertical_dim="level")
     assert dask.is_dask_collection(lazy_int) and isinstance(lazy_int.data, da.Array)
-    np.testing.assert_allclose(lazy_int.compute().values, exp_int, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        lazy_int.compute().values, exp_int, rtol=1e-12, atol=1e-12
+    )
 
     # Shared 1D Dask delph/rdelpf + 0D Dask pcorr must stay lazy with zero nested .compute()
     from dask.callbacks import Callback
@@ -368,10 +402,14 @@ def test_vfe_xarray_dask_and_fp_accessors() -> None:
             prob["deta_ratio"],
             pcorr=pcorr_0d_d,
         )
-        assert len(exec_starts) == 0, "verderfe eagerly computed Dask inputs while building graph"
+        assert len(exec_starts) == 0, (
+            "verderfe eagerly computed Dask inputs while building graph"
+        )
         assert dask.is_dask_collection(lazy_shared)
         res_shared = lazy_shared.compute()
-        assert len(exec_starts) == 1, "expected exactly 1 top-level Dask compute (no nested compute)"
+        assert len(exec_starts) == 1, (
+            "expected exactly 1 top-level Dask compute (no nested compute)"
+        )
     np.testing.assert_allclose(res_shared, prob["x_true"], rtol=1e-12, atol=1e-12)
 
 
@@ -429,7 +467,9 @@ def test_vfe_zero_columns_and_zero_length_chunks() -> None:
         delph_nd = np.empty((*sp_shape, nlev), dtype=np.float64)
         rdelpf_nd = np.empty((*sp_shape, nh), dtype=np.float64)
         pcorr_nd = np.empty(sp_shape, dtype=np.float64)
-        out_fe_nd = verderfe(pin_empty, delph_nd, rdelpf_nd, deta_ratio, pcorr=pcorr_nd, axis=-1)
+        out_fe_nd = verderfe(
+            pin_empty, delph_nd, rdelpf_nd, deta_ratio, pcorr=pcorr_nd, axis=-1
+        )
         assert out_fe_nd.shape == (*sp_shape, nh)
 
         out_in = verints(pin_empty, pinte, axis=-1)
@@ -494,14 +534,20 @@ def test_vfe_unknown_chunk_dask() -> None:
     pin_unknown = da.from_array(pin_full, chunks=(4, nh))[mask_d]
     assert np.isnan(pin_unknown.shape[0])
 
-    ref_fe_shared = verderfe(pin_full[mask_np], delph_1d, rdelpf_1d, deta_ratio, pcorr=0.85, axis=-1)
+    ref_fe_shared = verderfe(
+        pin_full[mask_np], delph_1d, rdelpf_1d, deta_ratio, pcorr=0.85, axis=-1
+    )
     ref_in = verints(pin_full[mask_np], pinte, axis=-1)
 
-    lazy_fe_shared = verderfe(pin_unknown, delph_1d, rdelpf_1d, deta_ratio, pcorr=0.85, axis=-1)
+    lazy_fe_shared = verderfe(
+        pin_unknown, delph_1d, rdelpf_1d, deta_ratio, pcorr=0.85, axis=-1
+    )
     lazy_in = verints(pin_unknown, pinte, axis=-1)
     assert dask.is_dask_collection(lazy_fe_shared)
     assert dask.is_dask_collection(lazy_in)
-    np.testing.assert_allclose(lazy_fe_shared.compute(), ref_fe_shared, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        lazy_fe_shared.compute(), ref_fe_shared, rtol=1e-12, atol=1e-12
+    )
     np.testing.assert_allclose(lazy_in.compute(), ref_in, rtol=1e-12, atol=1e-12)
 
     # Also test N-D unknown-chunk aux fields + pcorr
@@ -566,16 +612,22 @@ def test_vfe_pcorr_bool_and_dim_validation() -> None:
     with pytest.raises(ValueError, match="dims"):
         verderfe(pin, delph_1d, rdelpf_1d, deta, pcorr=bad_pcorr_dims)
 
-    bad_delph_nd = xr.DataArray(np.ones((2, 3, nlev), dtype=np.float64), dims=("a", "b", "full_level"))
+    bad_delph_nd = xr.DataArray(
+        np.ones((2, 3, nlev), dtype=np.float64), dims=("a", "b", "full_level")
+    )
     with pytest.raises(ValueError, match="dims"):
         verderfe(pin, bad_delph_nd, rdelpf_1d, deta)
 
-    bad_rdelpf_nd = xr.DataArray(np.ones((2, 3, nh), dtype=np.float64), dims=("x", "z", "half_level"))
+    bad_rdelpf_nd = xr.DataArray(
+        np.ones((2, 3, nh), dtype=np.float64), dims=("x", "z", "half_level")
+    )
     with pytest.raises(ValueError, match="dims"):
         verderfe(pin, delph_1d, bad_rdelpf_nd, deta)
 
     # 1D DataArray whose dim collides with a spatial dim name of matching length
-    pin_collide = xr.DataArray(np.ones((nlev, nh), dtype=np.float64), dims=("x", "half_level"))
+    pin_collide = xr.DataArray(
+        np.ones((nlev, nh), dtype=np.float64), dims=("x", "half_level")
+    )
     delph_collide = xr.DataArray(np.ones((nlev,), dtype=np.float64), dims=("x",))
     with pytest.raises(ValueError, match="collides with spatial dims"):
         verderfe(pin_collide, delph_collide, rdelpf_1d, deta)

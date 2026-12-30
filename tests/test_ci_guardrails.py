@@ -124,7 +124,10 @@ API Reference
     assert "unresolvable import 'VfeConfigLike' from 'fullpos'" in joined
     assert "unresolvable import 'coerce_vfe_config' from 'fullpos'" in joined
     assert "duplicate import 'verderfe' from 'fullpos.vertical'" in joined
-    assert "unresolvable import 'nonexistent_vertical_fn' from 'fullpos.vertical'" in joined
+    assert (
+        "unresolvable import 'nonexistent_vertical_fn' from 'fullpos.vertical'"
+        in joined
+    )
     assert "unresolvable module 'fullpos.nonexistent_module'" in joined
     assert "unresolvable module import 'fullpos.nonexistent_submod'" in joined
     assert "invalid Python syntax in code block" in joined
@@ -172,8 +175,7 @@ API Reference
 
 def test_oversized_file_growth_advisory_thresholds() -> None:
     assert (
-        guardrails.check_oversized_file_growth("src/fullpos/small.py", 100, 500)
-        is None
+        guardrails.check_oversized_file_growth("src/fullpos/small.py", 100, 500) is None
     )
     assert (
         guardrails.check_oversized_file_growth("src/fullpos/shrinking.py", 3500, 3200)
@@ -189,7 +191,9 @@ def test_oversized_file_growth_advisory_thresholds() -> None:
     assert "3500 -> 3520" in adv
 
 
-def test_streaming_value_assertion_guardrail_flags_shape_only_and_allows_contracts() -> None:
+def test_streaming_value_assertion_guardrail_flags_shape_only_and_allows_contracts() -> (
+    None
+):
     sample = """
 import numpy as np
 
@@ -220,7 +224,9 @@ def test_mocked_streaming_wiring():
 def test_budget_guard_only():
     assert True
 """
-    errors = guardrails.check_streaming_value_assertions_source(sample, "test_sample_streaming.py")
+    errors = guardrails.check_streaming_value_assertions_source(
+        sample, "test_sample_streaming.py"
+    )
     assert len(errors) == 2
     assert "test_bad_shape_only_streaming" in errors[0]
     assert "test_nonempty_chunk_parity" in errors[1]
@@ -242,10 +248,19 @@ def test_golden_fixture_validator_and_live_fixtures() -> None:
 
 
 def test_filename_issue_suffix_guardrail_and_live_repo() -> None:
-    assert guardrails.check_test_filename_issue_suffix("test_parity_matrix_116.py") is not None
-    assert guardrails.check_test_filename_issue_suffix("test_vertical_planner_98.py") is not None
+    assert (
+        guardrails.check_test_filename_issue_suffix("test_parity_matrix_116.py")
+        is not None
+    )
+    assert (
+        guardrails.check_test_filename_issue_suffix("test_vertical_planner_98.py")
+        is not None
+    )
     assert guardrails.check_test_filename_issue_suffix("test_parity_matrix.py") is None
-    assert guardrails.check_test_filename_issue_suffix("test_remap_927_pipeline.py") is None
+    assert (
+        guardrails.check_test_filename_issue_suffix("test_remap_927_pipeline.py")
+        is None
+    )
     assert guardrails.check_test_filename_issue_suffix("test_sl3d_streaming.py") is None
     assert guardrails.scan_test_filename_issue_suffixes(REPO_ROOT) == []
 

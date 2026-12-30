@@ -62,7 +62,9 @@ def _make_orca_cgrid(
 
     if with_coastlines:
         tmask[0, :] = False  # Southern continent rim
-        tmask[ny // 3 : ny // 3 + 2, nx // 3 : nx // 3 + 3] = False  # Mid-latitude island
+        tmask[ny // 3 : ny // 3 + 2, nx // 3 : nx // 3 + 3] = (
+            False  # Mid-latitude island
+        )
 
     return ArakawaCGrid(
         t_lat,
@@ -88,7 +90,9 @@ def test_pep562_lazy_import_and_exports() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -190,15 +194,21 @@ def test_discrete_div_curl_identities_and_gauss_theorem(
             phi_n[-1, i] = phi[-2, (nx - i) % nx]
     v_phi[cg.vmask] = ((phi_n - phi) / cg.e2v)[cg.vmask]
 
-    vort_free = cgrid_vorticity(u_phi.astype(dtype), v_phi.astype(dtype), cg, coastline="free_slip")
+    vort_free = cgrid_vorticity(
+        u_phi.astype(dtype), v_phi.astype(dtype), cg, coastline="free_slip"
+    )
     assert vort_free.dtype == dtype
     tol_vort = 1.0e-14 if dtype == np.float64 else 1.0e-9
     assert float(np.max(np.abs(vort_free[cg.fmask]))) < tol_vort
 
     # Coastline options: free_slip gives 0 on coastal F-points, no_slip gives non-zero shear,
     # masked gives NaN on all !fmask; dry sentinel 1e6 never leaks!
-    vort_noslip = cgrid_vorticity(u_phi.astype(dtype), v_phi.astype(dtype), cg, coastline="no_slip")
-    vort_masked = cgrid_vorticity(u_phi.astype(dtype), v_phi.astype(dtype), cg, coastline="masked")
+    vort_noslip = cgrid_vorticity(
+        u_phi.astype(dtype), v_phi.astype(dtype), cg, coastline="no_slip"
+    )
+    vort_masked = cgrid_vorticity(
+        u_phi.astype(dtype), v_phi.astype(dtype), cg, coastline="masked"
+    )
     assert np.all(np.isfinite(vort_free[cg.fmask]))
     assert np.all(np.isnan(vort_masked[~cg.fmask]))
     assert float(np.nanmax(np.abs(vort_noslip))) < 1.0e-2  # 1e6 sentinel did NOT leak
@@ -223,7 +233,9 @@ def test_discrete_div_curl_identities_and_gauss_theorem(
     if north_fold == "T":
         row_w[-1, :] = 0.5
     gauss_sum = float(np.sum(np.where(cg.tmask, div_r * cg.e1t * cg.e2t * row_w, 0.0)))
-    l1_flux = float(np.sum(np.where(cg.tmask, np.abs(div_r) * cg.e1t * cg.e2t * row_w, 0.0)))
+    l1_flux = float(
+        np.sum(np.where(cg.tmask, np.abs(div_r) * cg.e1t * cg.e2t * row_w, 0.0))
+    )
     tol_gauss = 1.0e-13 if dtype == np.float64 else 1.0e-5
     assert abs(gauss_sum) <= tol_gauss * max(l1_flux, 1.0)
 
@@ -234,7 +246,11 @@ def test_e3_volume_transport_and_zero_coastline_bleed() -> None:
     rng = np.random.default_rng(9)
     e3t = 10.0 + rng.uniform(0.0, 5.0, size=cg.shape)
     e3u = 0.5 * (e3t + np.roll(e3t, -1, axis=1))
-    e3v = np.where(np.arange(cg.ny)[:, None] < cg.ny - 1, 0.5 * (e3t + np.roll(e3t, -1, axis=0)), e3t)
+    e3v = np.where(
+        np.arange(cg.ny)[:, None] < cg.ny - 1,
+        0.5 * (e3t + np.roll(e3t, -1, axis=0)),
+        e3t,
+    )
 
     u = np.where(cg.umask, 0.8, 1.0e6)
     v = np.where(cg.vmask, -0.4, -1.0e6)
@@ -254,7 +270,9 @@ def test_e3_volume_transport_and_zero_coastline_bleed() -> None:
 
 
 @pytest.mark.parametrize("north_fold", ["F", "T"])
-def test_tripolar_agrid_to_cgrid_north_fold_symmetry_and_rotation(north_fold: str) -> None:
+def test_tripolar_agrid_to_cgrid_north_fold_symmetry_and_rotation(
+    north_fold: str,
+) -> None:
     """Verify geographic -> C-grid projection preserves tripolar north-fold sign symmetry."""
     cg = _make_orca_cgrid(14, 24, north_fold=north_fold, with_coastlines=False)
     ug, vg = _cross_polar_geo(cg.t_lat, cg.t_lon, omega=20.0)
@@ -281,7 +299,9 @@ def test_tripolar_agrid_to_cgrid_north_fold_symmetry_and_rotation(north_fold: st
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_regrid_staggered_vector_cross_polar_c2a_c2c_and_conservation(dtype: np.dtype) -> None:
+def test_regrid_staggered_vector_cross_polar_c2a_c2c_and_conservation(
+    dtype: np.dtype,
+) -> None:
     """Test C->A (all FullPos grid families), C->C, zero land bleeding, and conservation."""
     src_cg = _make_orca_cgrid(18, 36, north_fold="F", with_coastlines=True)
     ug, vg = _cross_polar_geo(src_cg.t_lat, src_cg.t_lon, omega=25.0)
@@ -302,19 +322,32 @@ def test_regrid_staggered_vector_cross_polar_c2a_c2c_and_conservation(dtype: np.
         (healpix_grid(4), "conservative"),
         (
             lambert_conformal_grid(
-                nx=8, ny=6, dx=100_000.0, dy=100_000.0, lat1=30.0, lat2=60.0, lat0=45.0, lon0=10.0
+                nx=8,
+                ny=6,
+                dx=100_000.0,
+                dy=100_000.0,
+                lat1=30.0,
+                lat2=60.0,
+                lat0=45.0,
+                lon0=10.0,
             ),
             "conservative",
         ),
         (
             curvilinear_grid(
-                *np.meshgrid(np.linspace(-50.0, 50.0, 8), np.linspace(0.0, 330.0, 12), indexing="ij"),
+                *np.meshgrid(
+                    np.linspace(-50.0, 50.0, 8),
+                    np.linspace(0.0, 330.0, 12),
+                    indexing="ij",
+                ),
                 periodic_x=True,
             ),
             "fe",
         ),
         (
-            unstructured_grid(np.array([0.0, 30.0, -30.0]), np.array([10.0, 100.0, 220.0])),
+            unstructured_grid(
+                np.array([0.0, 30.0, -30.0]), np.array([10.0, 100.0, 220.0])
+            ),
             "knn",
         ),
     ]
@@ -357,10 +390,14 @@ def test_regrid_staggered_vector_cross_polar_c2a_c2c_and_conservation(dtype: np.
         for i in range(tgt_cg.nx // 2):
             im = tgt_cg.nx - 1 - i
             if tgt_cg.vmask[-1, i] and tgt_cg.vmask[-1, im]:
-                np.testing.assert_allclose(vc_t[0, -1, im], -vc_t[0, -1, i], atol=1.0e-12)
+                np.testing.assert_allclose(
+                    vc_t[0, -1, im], -vc_t[0, -1, i], atol=1.0e-12
+                )
 
     # 3. Volume/tracer transport & global 3D vector integral conservation on all-wet global C-grid -> F16
-    cg_wet = _make_orca_cgrid(18, 36, north_fold="F", with_coastlines=False, lat_south=-88.0)
+    cg_wet = _make_orca_cgrid(
+        18, 36, north_fold="F", with_coastlines=False, lat_south=-88.0
+    )
     ug_w, vg_w = _cross_polar_geo(cg_wet.t_lat, cg_wet.t_lon, omega=20.0)
     uc_w, vc_w = agrid_to_cgrid(ug_w, vg_w, cg_wet, geographic=True)
     # Regrid conservatively onto F16
@@ -372,7 +409,9 @@ def test_regrid_staggered_vector_cross_polar_c2a_c2c_and_conservation(dtype: np.
     from fullpos import grid_cell_areas, uv_to_cartesian_3d
 
     ua_src, va_src = cgrid_to_agrid(uc_w, vc_w, cg_wet, rotate_to_geographic=True)
-    vx_s, vy_s, vz_s = uv_to_cartesian_3d(ua_src, va_src, lats=cg_wet.t_lat, lons=cg_wet.t_lon)
+    vx_s, vy_s, vz_s = uv_to_cartesian_3d(
+        ua_src, va_src, lats=cg_wet.t_lat, lons=cg_wet.t_lon
+    )
     vx_t, vy_t, vz_t = uv_to_cartesian_3d(u_f16, v_f16, grid="F16")
     a_s = cg_wet.cell_areas
     a_t = np.asarray(grid_cell_areas("F16")).reshape(vx_t.shape)
@@ -388,12 +427,26 @@ def test_xarray_cf_metadata_and_validation_errors() -> None:
 
     nt, nz = 2, 3
     u_data = np.where(cg.umask, 0.5, np.nan)[None, None, :, :] * np.ones((nt, nz, 1, 1))
-    v_data = np.where(cg.vmask, -0.3, np.nan)[None, None, :, :] * np.ones((nt, nz, 1, 1))
-    crs_var = ((), np.int32(0), {"grid_mapping_name": "latitude_longitude", "crs_wkt": 'GEOGCRS["WGS84"]'})
+    v_data = np.where(cg.vmask, -0.3, np.nan)[None, None, :, :] * np.ones(
+        (nt, nz, 1, 1)
+    )
+    crs_var = (
+        (),
+        np.int32(0),
+        {"grid_mapping_name": "latitude_longitude", "crs_wkt": 'GEOGCRS["WGS84"]'},
+    )
     ds = xr.Dataset(
         {
-            "uo": (("time", "deptht", "y", "x"), u_data, {"units": "m s-1", "grid_mapping": "crs"}),
-            "vo": (("time", "deptht", "y", "x"), v_data, {"units": "m s-1", "grid_mapping": "crs"}),
+            "uo": (
+                ("time", "deptht", "y", "x"),
+                u_data,
+                {"units": "m s-1", "grid_mapping": "crs"},
+            ),
+            "vo": (
+                ("time", "deptht", "y", "x"),
+                v_data,
+                {"units": "m s-1", "grid_mapping": "crs"},
+            ),
         },
         coords={
             "time": [0, 1],
@@ -429,7 +482,9 @@ def test_xarray_cf_metadata_and_validation_errors() -> None:
     assert ds_a.attrs["GRIB_uvRelativeToGrid"] == 0
     assert "crs" in ds_a.coords
 
-    ds_ll = regrid_staggered_vector(ds, source_grid=cg_xr, target_grid="LL30.0", method="conservative")
+    ds_ll = regrid_staggered_vector(
+        ds, source_grid=cg_xr, target_grid="LL30.0", method="conservative"
+    )
     assert isinstance(ds_ll, xr.Dataset)
     assert ds_ll["uo"].dims == ("time", "deptht", "latitude", "longitude")
     assert ds_ll.attrs["GRIB_gridType"] == "regular_ll"
@@ -441,7 +496,13 @@ def test_xarray_cf_metadata_and_validation_errors() -> None:
     with pytest.raises(ValueError, match="north_fold"):
         ArakawaCGrid(cg.t_lat, cg.t_lon, periodic_x=True, north_fold="X")
     with pytest.raises(ValueError, match="method"):
-        regrid_staggered_vector(u_data[0, 0], v_data[0, 0], source_grid=cg, target_grid="LL30.0", method="bogus")
+        regrid_staggered_vector(
+            u_data[0, 0],
+            v_data[0, 0],
+            source_grid=cg,
+            target_grid="LL30.0",
+            method="bogus",
+        )
 
     # Zero-length leading batch dimension (n_outer == 0)
     z0 = np.empty((0, cg.ny, cg.nx), dtype=np.float64)
@@ -451,7 +512,9 @@ def test_xarray_cf_metadata_and_validation_errors() -> None:
     assert ua0.shape == (0, cg.ny, cg.nx) and va0.shape == (0, cg.ny, cg.nx)
     uc0, vc0 = agrid_to_cgrid(z0, z0, cg)
     assert uc0.shape == (0, cg.ny, cg.nx) and vc0.shape == (0, cg.ny, cg.nx)
-    ur0, vr0 = regrid_staggered_vector(z0, z0, source_grid=cg, target_grid="LL30.0", method="conservative")
+    ur0, vr0 = regrid_staggered_vector(
+        z0, z0, source_grid=cg, target_grid="LL30.0", method="conservative"
+    )
     assert ur0.shape == (0, *ds_ll["uo"].shape[-2:]) and vr0.shape == ur0.shape
 
 
@@ -465,7 +528,10 @@ def test_cgrid_staggered_ds_coords_cache_eq_and_non_trailing_e3() -> None:
     ug, vg = _cross_polar_geo(cg.t_lat, cg.t_lon, omega=15.0)
     ds_a = xr.Dataset(
         {"uo": (("y", "x"), ug), "vo": (("y", "x"), vg)},
-        coords={"latitude": (("y", "x"), cg.t_lat), "longitude": (("y", "x"), cg.t_lon)},
+        coords={
+            "latitude": (("y", "x"), cg.t_lat),
+            "longitude": (("y", "x"), cg.t_lon),
+        },
     )
     ds_c = agrid_to_cgrid(ds_a, grid=cg, geographic=True)
     assert isinstance(ds_c, xr.Dataset)
@@ -474,7 +540,9 @@ def test_cgrid_staggered_ds_coords_cache_eq_and_non_trailing_e3() -> None:
     np.testing.assert_allclose(ds_c.coords["latitude_v"].values, cg.v_lat)
     np.testing.assert_allclose(ds_c.coords["longitude_v"].values, cg.v_lon)
 
-    ds_cc = regrid_staggered_vector(ds_c, source_grid=cg, target_grid=tgt_cg, method="conservative")
+    ds_cc = regrid_staggered_vector(
+        ds_c, source_grid=cg, target_grid=tgt_cg, method="conservative"
+    )
     assert isinstance(ds_cc, xr.Dataset)
     np.testing.assert_allclose(ds_cc.coords["latitude_u"].values, tgt_cg.u_lat)
     np.testing.assert_allclose(ds_cc.coords["longitude_u"].values, tgt_cg.u_lon)
@@ -485,66 +553,116 @@ def test_cgrid_staggered_ds_coords_cache_eq_and_non_trailing_e3() -> None:
     umask_alt = cg.umask.copy()
     umask_alt[3, 5] = not umask_alt[3, 5]
     cg_diff_mask = ArakawaCGrid(
-        cg.t_lat, cg.t_lon, tmask=cg.tmask, umask=umask_alt, periodic_x=True, north_fold="F", name=cg.name
+        cg.t_lat,
+        cg.t_lon,
+        tmask=cg.tmask,
+        umask=umask_alt,
+        periodic_x=True,
+        north_fold="F",
+        name=cg.name,
     )
     assert cg != cg_diff_mask
     e1t_alt = cg.e1t.copy()
     e1t_alt[3, 5] *= 1.5
     cg_diff_e1t = ArakawaCGrid(
-        cg.t_lat, cg.t_lon, tmask=cg.tmask, e1t=e1t_alt, periodic_x=True, north_fold="F", name=cg.name
+        cg.t_lat,
+        cg.t_lon,
+        tmask=cg.tmask,
+        e1t=e1t_alt,
+        periodic_x=True,
+        north_fold="F",
+        name=cg.name,
     )
     assert cg != cg_diff_e1t
 
     # 3. CSR cache full hashing: interior t_lat perturbation & e1t voronoi perturbation must not collide
     lat_pert = cg.t_lat.copy()
     lat_pert[5, 7] += 1.2
-    cg_pert = ArakawaCGrid(lat_pert, cg.t_lon, tmask=cg.tmask, periodic_x=True, north_fold="F")
+    cg_pert = ArakawaCGrid(
+        lat_pert, cg.t_lon, tmask=cg.tmask, periodic_x=True, north_fold="F"
+    )
     uc, vc = agrid_to_cgrid(ug, vg, cg, geographic=True)
-    u_c1, _ = regrid_staggered_vector(uc, vc, source_grid=cg, target_grid="LL30.0", method="conservative")
-    u_c2, _ = regrid_staggered_vector(uc, vc, source_grid=cg_pert, target_grid="LL30.0", method="conservative")
+    u_c1, _ = regrid_staggered_vector(
+        uc, vc, source_grid=cg, target_grid="LL30.0", method="conservative"
+    )
+    u_c2, _ = regrid_staggered_vector(
+        uc, vc, source_grid=cg_pert, target_grid="LL30.0", method="conservative"
+    )
     assert not np.allclose(np.nan_to_num(u_c1), np.nan_to_num(u_c2))
 
     # Voronoi weighting depends on e1t*e2t even with identical t_lat/t_lon
     e1t_vor = cg.e1t.copy()
     e1t_vor[4, 4] *= 50.0
-    cg_vor = ArakawaCGrid(cg.t_lat, cg.t_lon, tmask=cg.tmask, e1t=e1t_vor, periodic_x=True, north_fold="F")
-    u_v1, _ = regrid_staggered_vector(uc, vc, source_grid=cg, target_grid="LL45.0", method="voronoi")
-    u_v2, _ = regrid_staggered_vector(uc, vc, source_grid=cg_vor, target_grid="LL45.0", method="voronoi")
+    cg_vor = ArakawaCGrid(
+        cg.t_lat, cg.t_lon, tmask=cg.tmask, e1t=e1t_vor, periodic_x=True, north_fold="F"
+    )
+    u_v1, _ = regrid_staggered_vector(
+        uc, vc, source_grid=cg, target_grid="LL45.0", method="voronoi"
+    )
+    u_v2, _ = regrid_staggered_vector(
+        uc, vc, source_grid=cg_vor, target_grid="LL45.0", method="voronoi"
+    )
     assert not np.allclose(np.nan_to_num(u_v1), np.nan_to_num(u_v2))
 
     # 4. Non-trailing DataArray dims ("y", "x", "z") with 3D NumPy e3u/e3v/e3t
     nz = 3
     u_yxz = np.broadcast_to(uc[:, :, None], (cg.ny, cg.nx, nz)).copy()
     v_yxz = np.broadcast_to(vc[:, :, None], (cg.ny, cg.nx, nz)).copy()
-    e3_yxz = 10.0 + np.arange(nz, dtype=np.float64)[None, None, :] * np.ones((cg.ny, cg.nx, 1))
+    e3_yxz = 10.0 + np.arange(nz, dtype=np.float64)[None, None, :] * np.ones(
+        (cg.ny, cg.nx, 1)
+    )
     da_u = xr.DataArray(u_yxz, dims=("y", "x", "z"))
     da_v = xr.DataArray(v_yxz, dims=("y", "x", "z"))
     da_u_ref = da_u.transpose("z", "y", "x")
     da_v_ref = da_v.transpose("z", "y", "x")
     e3_zyx = np.moveaxis(e3_yxz, 2, 0).copy()
 
-    div_ref = cgrid_divergence(da_u_ref, da_v_ref, cg, e3u=e3_zyx, e3v=e3_zyx, e3t=e3_zyx)
+    div_ref = cgrid_divergence(
+        da_u_ref, da_v_ref, cg, e3u=e3_zyx, e3v=e3_zyx, e3t=e3_zyx
+    )
     div_yxz = cgrid_divergence(da_u, da_v, cg, e3u=e3_yxz, e3v=e3_yxz, e3t=e3_yxz)
     assert div_yxz.dims == ("z", "y", "x") and div_yxz.shape == (nz, cg.ny, cg.nx)
-    np.testing.assert_allclose(div_yxz.values, div_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    np.testing.assert_allclose(
+        div_yxz.values, div_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True
+    )
 
     ua_ref, va_ref = cgrid_to_agrid(da_u_ref, da_v_ref, cg, e3u=e3_zyx, e3v=e3_zyx)
     ua_yxz, va_yxz = cgrid_to_agrid(da_u, da_v, cg, e3u=e3_yxz, e3v=e3_yxz)
     assert ua_yxz.dims == ("z", "y", "x") and ua_yxz.shape == (nz, cg.ny, cg.nx)
     assert va_yxz.dims == ("z", "y", "x") and va_yxz.shape == (nz, cg.ny, cg.nx)
-    np.testing.assert_allclose(ua_yxz.values, ua_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
-    np.testing.assert_allclose(va_yxz.values, va_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    np.testing.assert_allclose(
+        ua_yxz.values, ua_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        va_yxz.values, va_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True
+    )
 
     ur_ref, vr_ref = regrid_staggered_vector(
-        da_u_ref, da_v_ref, source_grid=cg, target_grid="LL30.0", method="conservative", e3u=e3_zyx, e3v=e3_zyx
+        da_u_ref,
+        da_v_ref,
+        source_grid=cg,
+        target_grid="LL30.0",
+        method="conservative",
+        e3u=e3_zyx,
+        e3v=e3_zyx,
     )
     ur_yxz, vr_yxz = regrid_staggered_vector(
-        da_u, da_v, source_grid=cg, target_grid="LL30.0", method="conservative", e3u=e3_yxz, e3v=e3_yxz
+        da_u,
+        da_v,
+        source_grid=cg,
+        target_grid="LL30.0",
+        method="conservative",
+        e3u=e3_yxz,
+        e3v=e3_yxz,
     )
     assert ur_yxz.dims[0] == "z" and ur_yxz.shape[0] == nz
     assert vr_yxz.dims == ur_yxz.dims and vr_yxz.shape == ur_yxz.shape
-    np.testing.assert_allclose(ur_yxz.values, ur_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
-    np.testing.assert_allclose(vr_yxz.values, vr_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    np.testing.assert_allclose(
+        ur_yxz.values, ur_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        vr_yxz.values, vr_ref.values, rtol=1.0e-13, atol=1.0e-13, equal_nan=True
+    )
 
 
 def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
@@ -559,10 +677,15 @@ def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
 
     # 1. Square ArakawaCGrid with transposed t_lon("x", "y"), metric, and mask DataArrays
     n = 4
-    yy, xx = np.meshgrid(np.linspace(10.0, 22.0, n), np.linspace(100.0, 112.0, n), indexing="ij")
+    yy, xx = np.meshgrid(
+        np.linspace(10.0, 22.0, n), np.linspace(100.0, 112.0, n), indexing="ij"
+    )
     t_lat_np = yy + 0.15 * np.sin(np.deg2rad(xx))
     t_lon_np = xx + 0.25 * np.cos(np.deg2rad(yy))
-    e1t_np = np.full((n, n), 1.0e5, dtype=np.float64) + np.arange(n * n, dtype=np.float64).reshape(n, n) * 100.0
+    e1t_np = (
+        np.full((n, n), 1.0e5, dtype=np.float64)
+        + np.arange(n * n, dtype=np.float64).reshape(n, n) * 100.0
+    )
     tmask_np = np.ones((n, n), dtype=bool)
     tmask_np[0, -1] = False
 
@@ -595,8 +718,12 @@ def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
     assert hdims == ("y", "x")
     assert leading == ["z"]
 
-    cubic_custom = xr.DataArray(np.zeros((n, n, n), dtype=np.float64), dims=("a", "b", "z"))
-    hdims_c, leading_c = _extract_cgrid_da_dims(cubic_custom, (n, n), grid_hdims=("a", "b"))
+    cubic_custom = xr.DataArray(
+        np.zeros((n, n, n), dtype=np.float64), dims=("a", "b", "z")
+    )
+    hdims_c, leading_c = _extract_cgrid_da_dims(
+        cubic_custom, (n, n), grid_hdims=("a", "b")
+    )
     assert hdims_c == ("a", "b")
     assert leading_c == ["z"]
 
@@ -610,21 +737,33 @@ def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
 
     div_ref = cgrid_divergence(u_da, v_da, cg_ref)
     div_got = cgrid_divergence(u_da, v_da_t, cg_ref)
-    np.testing.assert_allclose(div_got.values, div_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        div_got.values, div_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
 
     vort_ref = cgrid_vorticity(u_da, v_da, cg_ref)
     vort_got = cgrid_vorticity(u_da, v_da_t, cg_ref)
-    np.testing.assert_allclose(vort_got.values, vort_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        vort_got.values, vort_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
 
     ua_ref, va_ref = cgrid_to_agrid(u_da, v_da, cg_ref)
     ua_got, va_got = cgrid_to_agrid(u_da, v_da_t, cg_ref)
-    np.testing.assert_allclose(ua_got.values, ua_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
-    np.testing.assert_allclose(va_got.values, va_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        ua_got.values, ua_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        va_got.values, va_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
 
     uc_ref, vc_ref = agrid_to_cgrid(u_da, v_da, cg_ref)
     uc_got, vc_got = agrid_to_cgrid(u_da, v_da_t, cg_ref)
-    np.testing.assert_allclose(uc_got.values, uc_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
-    np.testing.assert_allclose(vc_got.values, vc_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        uc_got.values, uc_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        vc_got.values, vc_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
 
     # Lazy Dask execution for transposed (u, v)
     u_dask = xr.DataArray(dask_da.from_array(u_np, chunks=(2, 2)), dims=("y", "x"))
@@ -632,7 +771,11 @@ def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
     div_lazy = cgrid_divergence(u_dask, v_dask_t, cg_ref)
     assert isinstance(div_lazy.data, dask_da.Array)
     np.testing.assert_allclose(
-        div_lazy.compute().values, div_ref.values, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        div_lazy.compute().values,
+        div_ref.values,
+        rtol=1.0e-12,
+        atol=1.0e-12,
+        equal_nan=True,
     )
 
     # Conflicting labeled horizontal dims raise ValueError
@@ -641,31 +784,60 @@ def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
 
     # 4. Alias-dimension e3 validation & alignment in _prepare_e3_data and _prepare_e3
     nz = 3
-    e3_bad = xr.DataArray(np.ones((nz + 1, n, n), dtype=np.float64), dims=("deptht", "y", "x"))
+    e3_bad = xr.DataArray(
+        np.ones((nz + 1, n, n), dtype=np.float64), dims=("deptht", "y", "x")
+    )
     with pytest.raises(ValueError, match="must match"):
         _prepare_e3_data(
-            e3_bad, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+            e3_bad,
+            shape=(n, n),
+            leading_shape=(nz,),
+            axis=(-2, -1),
+            da_leading_dims=["z"],
+            da_hdims=("y", "x"),
         )
     with pytest.raises(ValueError, match="must match"):
         _prepare_e3(
-            e3_bad, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+            e3_bad,
+            shape=(n, n),
+            leading_shape=(nz,),
+            axis=(-2, -1),
+            da_leading_dims=["z"],
+            da_hdims=("y", "x"),
         )
 
     e3_bad_2d = xr.DataArray(np.ones((n + 1, n), dtype=np.float64), dims=("lat", "lon"))
     with pytest.raises(ValueError, match="must match"):
         _prepare_e3_data(
-            e3_bad_2d, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+            e3_bad_2d,
+            shape=(n, n),
+            leading_shape=(nz,),
+            axis=(-2, -1),
+            da_leading_dims=["z"],
+            da_hdims=("y", "x"),
         )
     with pytest.raises(ValueError, match="must match"):
         _prepare_e3(
-            e3_bad_2d, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+            e3_bad_2d,
+            shape=(n, n),
+            leading_shape=(nz,),
+            axis=(-2, -1),
+            da_leading_dims=["z"],
+            da_hdims=("y", "x"),
         )
 
     # Valid alias leading dim with transposed horizontal dims aligns cleanly (NumPy & Dask)
     e3_good_np = rng.uniform(5.0, 15.0, size=(nz, n, n))
-    e3_alias = xr.DataArray(np.transpose(e3_good_np, (2, 1, 0)), dims=("x", "y", "deptht"))
+    e3_alias = xr.DataArray(
+        np.transpose(e3_good_np, (2, 1, 0)), dims=("x", "y", "deptht")
+    )
     out_np = _prepare_e3(
-        e3_alias, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        e3_alias,
+        shape=(n, n),
+        leading_shape=(nz,),
+        axis=(-2, -1),
+        da_leading_dims=["z"],
+        da_hdims=("y", "x"),
     )
     assert out_np is not None
     np.testing.assert_array_equal(out_np, e3_good_np)
@@ -675,21 +847,30 @@ def test_cgrid_dataarray_alignment_geometry_dims_operators_and_e3() -> None:
         dims=("x", "y", "deptht"),
     )
     out_dask = _prepare_e3_data(
-        e3_alias_dask, shape=(n, n), leading_shape=(nz,), axis=(-2, -1), da_leading_dims=["z"], da_hdims=("y", "x")
+        e3_alias_dask,
+        shape=(n, n),
+        leading_shape=(nz,),
+        axis=(-2, -1),
+        da_leading_dims=["z"],
+        da_hdims=("y", "x"),
     )
     assert isinstance(out_dask, dask_da.Array)
     np.testing.assert_array_equal(out_dask.compute(), e3_good_np)
 
 
 @pytest.mark.parametrize("shape", [(4, 5), (4, 4)])
-def test_cgrid_staggered_mom6_and_roms_dimensions_and_from_xarray(shape: tuple[int, int]) -> None:
+def test_cgrid_staggered_mom6_and_roms_dimensions_and_from_xarray(
+    shape: tuple[int, int],
+) -> None:
     """Verify MOM6 and ROMS staggered C-grid dim conventions across constructors and operators."""
     xr = pytest.importorskip("xarray")
     dask_da = pytest.importorskip("dask.array")
 
     ny, nx = shape
     nz = 3
-    yy, xx = np.meshgrid(np.linspace(12.0, 24.0, ny), np.linspace(110.0, 126.0, nx), indexing="ij")
+    yy, xx = np.meshgrid(
+        np.linspace(12.0, 24.0, ny), np.linspace(110.0, 126.0, nx), indexing="ij"
+    )
     t_lat = yy + 0.1 * np.sin(np.deg2rad(xx))
     t_lon = xx + 0.15 * np.cos(np.deg2rad(yy))
     u_lat = t_lat + 0.05
@@ -767,7 +948,16 @@ def test_cgrid_staggered_mom6_and_roms_dimensions_and_from_xarray(shape: tuple[i
             ("yh", "xq"),
             ("yq", "xh"),
             ("yq", "xq"),
-            ("geolat", "geolon", "geolat_u", "geolon_u", "geolat_v", "geolon_v", "geolat_c", "geolon_c"),
+            (
+                "geolat",
+                "geolon",
+                "geolat_u",
+                "geolon_u",
+                "geolat_v",
+                "geolon_v",
+                "geolat_c",
+                "geolon_c",
+            ),
         ),
         (
             "roms",
@@ -775,7 +965,16 @@ def test_cgrid_staggered_mom6_and_roms_dimensions_and_from_xarray(shape: tuple[i
             ("eta_u", "xi_u"),
             ("eta_v", "xi_v"),
             ("eta_psi", "xi_psi"),
-            ("lat_rho", "lon_rho", "lat_u", "lon_u", "lat_v", "lon_v", "lat_psi", "lon_psi"),
+            (
+                "lat_rho",
+                "lon_rho",
+                "lat_u",
+                "lon_u",
+                "lat_v",
+                "lon_v",
+                "lat_psi",
+                "lon_psi",
+            ),
         ),
     )
 
@@ -843,27 +1042,49 @@ def test_cgrid_staggered_mom6_and_roms_dimensions_and_from_xarray(shape: tuple[i
         v_da_t = v_da.transpose(v_dims[1], v_dims[0], "z")
         e3u_da = xr.DataArray(e3u_np, dims=("z", *u_dims))
         e3v_da = xr.DataArray(e3v_np, dims=("z", *v_dims))
-        e3t_da_t = xr.DataArray(np.transpose(e3t_np, (2, 1, 0)), dims=(t_dims[1], t_dims[0], "z"))
+        e3t_da_t = xr.DataArray(
+            np.transpose(e3t_np, (2, 1, 0)), dims=(t_dims[1], t_dims[0], "z")
+        )
 
-        div_got = cgrid_divergence(u_da, v_da, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t)
-        div_got_t = cgrid_divergence(u_da_t, v_da_t, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t)
-        np.testing.assert_allclose(div_got.values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
-        np.testing.assert_allclose(div_got_t.values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        div_got = cgrid_divergence(
+            u_da, v_da, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t
+        )
+        div_got_t = cgrid_divergence(
+            u_da_t, v_da_t, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t
+        )
+        np.testing.assert_allclose(
+            div_got.values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            div_got_t.values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
 
         vort_got = cgrid_vorticity(u_da_t, v_da_t, cg_xr)
-        np.testing.assert_allclose(vort_got.values, vort_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            vort_got.values, vort_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
 
         ua_got, va_got = cgrid_to_agrid(u_da_t, v_da_t, cg_xr, e3u=e3u_da, e3v=e3v_da)
-        np.testing.assert_allclose(ua_got.values, ua_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
-        np.testing.assert_allclose(va_got.values, va_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            ua_got.values, ua_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            va_got.values, va_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
 
         uc_got, vc_got = agrid_to_cgrid(
             xr.DataArray(ua_ref, dims=("z", *t_dims)),
-            xr.DataArray(va_ref, dims=("z", *t_dims)).transpose("z", t_dims[1], t_dims[0]),
+            xr.DataArray(va_ref, dims=("z", *t_dims)).transpose(
+                "z", t_dims[1], t_dims[0]
+            ),
             cg_xr,
         )
-        np.testing.assert_allclose(uc_got.values, uc_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
-        np.testing.assert_allclose(vc_got.values, vc_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            uc_got.values, uc_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            vc_got.values, vc_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
 
         ds_vec = xr.Dataset({"u": u_da, "v": v_da})
         ds_regrid = regrid_staggered_vector(
@@ -874,23 +1095,37 @@ def test_cgrid_staggered_mom6_and_roms_dimensions_and_from_xarray(shape: tuple[i
             e3u=e3u_da,
             e3v=e3v_da,
         )
-        np.testing.assert_allclose(ds_regrid["u"].values, ur_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
-        np.testing.assert_allclose(ds_regrid["v"].values, vr_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            ds_regrid["u"].values, ur_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            ds_regrid["v"].values, vr_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
 
         # Lazy Dask staggered pair stays lazy and matches eager
-        u_dask = xr.DataArray(dask_da.from_array(u_np, chunks=(2, ny, nx)), dims=("z", *u_dims))
+        u_dask = xr.DataArray(
+            dask_da.from_array(u_np, chunks=(2, ny, nx)), dims=("z", *u_dims)
+        )
         v_dask = xr.DataArray(
             dask_da.from_array(np.transpose(v_np, (0, 2, 1)), chunks=(2, nx, ny)),
             dims=("z", v_dims[1], v_dims[0]),
         )
-        div_dask = cgrid_divergence(u_dask, v_dask, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t)
+        div_dask = cgrid_divergence(
+            u_dask, v_dask, cg_xr, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t
+        )
         assert isinstance(div_dask.data, dask_da.Array)
         np.testing.assert_allclose(
-            div_dask.compute().values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+            div_dask.compute().values,
+            div_ref,
+            rtol=1.0e-12,
+            atol=1.0e-12,
+            equal_nan=True,
         )
 
         # Staggered operator works even when grid was constructed from plain NumPy arrays
-        div_np_grid = cgrid_divergence(u_da_t, v_da_t, cg_ref, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t)
+        div_np_grid = cgrid_divergence(
+            u_da_t, v_da_t, cg_ref, e3u=e3u_da, e3v=e3v_da, e3t=e3t_da_t
+        )
         np.testing.assert_allclose(
             div_np_grid.values, div_ref, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
         )

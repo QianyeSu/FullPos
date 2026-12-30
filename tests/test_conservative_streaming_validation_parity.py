@@ -13,7 +13,10 @@ xr = pytest.importorskip("xarray")
 NLEV = 6
 HORIZ = (3, 2)
 DIMS = ("level", "y", "x")
-TOL = {np.float64: {"rtol": 1e-11, "atol": 1e-12}, np.float32: {"rtol": 1e-5, "atol": 1e-6}}
+TOL = {
+    np.float64: {"rtol": 1e-11, "atol": 1e-12},
+    np.float32: {"rtol": 1e-5, "atol": 1e-6},
+}
 
 SRC_GOOD = np.linspace(0.0, 1000.0, NLEV + 1)
 TGT_HALF = np.array([0.0, 250.0, 600.0, 1000.0])
@@ -76,7 +79,9 @@ def _expect_error(call_ref, call_stream, match):
 
 @pytest.mark.parametrize("axis", [0, 1, 2])
 @pytest.mark.parametrize("kind", sorted(INVALID_1D))
-@pytest.mark.parametrize(("stream", "budget"), [m.values for m in STREAM_MODES], ids=["true", "none_tight"])
+@pytest.mark.parametrize(
+    ("stream", "budget"), [m.values for m in STREAM_MODES], ids=["true", "none_tight"]
+)
 @pytest.mark.parametrize("use_xarray", [False, True], ids=["numpy", "xarray"])
 def test_source_half_pressures_1d_error_parity(axis, kind, stream, budget, use_xarray):
     make, match = INVALID_1D[kind]
@@ -95,10 +100,17 @@ def test_source_half_pressures_1d_error_parity(axis, kind, stream, budget, use_x
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2])
-@pytest.mark.parametrize("kind", ["non_monotonic", "nan_interior", "inf_interior", "zero_thickness", "negative"])
-@pytest.mark.parametrize(("stream", "budget"), [m.values for m in STREAM_MODES], ids=["true", "none_tight"])
+@pytest.mark.parametrize(
+    "kind",
+    ["non_monotonic", "nan_interior", "inf_interior", "zero_thickness", "negative"],
+)
+@pytest.mark.parametrize(
+    ("stream", "budget"), [m.values for m in STREAM_MODES], ids=["true", "none_tight"]
+)
 @pytest.mark.parametrize("use_xarray", [False, True], ids=["numpy", "xarray"])
-def test_source_half_pressures_per_column_error_parity(axis, kind, stream, budget, use_xarray):
+def test_source_half_pressures_per_column_error_parity(
+    axis, kind, stream, budget, use_xarray
+):
     make, _ = INVALID_1D[kind]
     p = _per_col(SRC_GOOD, axis)
     # corrupt a single column at an interior interface that falls inside a later chunk
@@ -120,7 +132,9 @@ def test_source_half_pressures_per_column_error_parity(axis, kind, stream, budge
 
 
 @pytest.mark.parametrize("axis", [0, 1, 2])
-@pytest.mark.parametrize(("stream", "budget"), [m.values for m in STREAM_MODES], ids=["true", "none_tight"])
+@pytest.mark.parametrize(
+    ("stream", "budget"), [m.values for m in STREAM_MODES], ids=["true", "none_tight"]
+)
 @pytest.mark.parametrize("use_xarray", [False, True], ids=["numpy", "xarray"])
 def test_target_hybrid_ordering_reversal_error_parity(axis, stream, budget, use_xarray):
     ak_s, bk_s = np.zeros(NLEV + 1), np.linspace(0.0, 1.0, NLEV + 1)
@@ -156,7 +170,11 @@ def test_valid_pressure_inputs_value_parity(axis, dtype, method, use_xarray):
     # descending (bottom-to-top) per-column source pressures are valid and must match as well
     p_desc = np.flip(p_src, axis=axis).copy()
     for src in (SRC_GOOD, p_src, p_desc):
-        kw = {"source_half_pressures": src, "target_half_pressures": TGT_HALF, "method": method}
+        kw = {
+            "source_half_pressures": src,
+            "target_half_pressures": TGT_HALF,
+            "method": method,
+        }
         v = vals
         if use_xarray:
             v = _wrap(vals, axis)

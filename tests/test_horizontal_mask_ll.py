@@ -52,7 +52,9 @@ def _build_packed_o_grid_coords(n: int) -> tuple[np.ndarray, np.ndarray, np.ndar
 # =============================================================================
 
 
-@pytest.mark.parametrize("method", ["bilinear", "quadratic12_monotonic", "average", "nearest"])
+@pytest.mark.parametrize(
+    "method", ["bilinear", "quadratic12_monotonic", "average", "nearest"]
+)
 def test_masked_sst_zero_land_bleed_all_four_methods(method: str) -> None:
     """Extreme 1000 K land poison values must NEVER bleed into masked sea SST targets."""
     pl, src_lats, src_lons = _build_packed_o_grid_coords(16)
@@ -91,7 +93,9 @@ def test_masked_sst_zero_land_bleed_all_four_methods(method: str) -> None:
     assert float(valid_out.max()) <= 292.01
 
 
-@pytest.mark.parametrize("method", ["bilinear", "quadratic12_monotonic", "average", "nearest"])
+@pytest.mark.parametrize(
+    "method", ["bilinear", "quadratic12_monotonic", "average", "nearest"]
+)
 def test_masked_surface_interpolate_with_lsm_and_coastal_fallback(method: str) -> None:
     """masked_surface_interpolate runs natively on Pure-Rust across all 4 methods with fallback."""
     pl, src_lats, src_lons = _build_packed_o_grid_coords(16)
@@ -184,7 +188,9 @@ def test_masked_regrid_native_rust_nan_missing_value_and_f32_f64_parity() -> Non
     base = _analytic_field(src_lats, src_lons)
     mask = (src_lons >= 60.0) & (src_lons <= 300.0)
 
-    arr_f64 = np.stack([np.where(mask, base, np.nan), np.where(mask, base + 5.0, -9999.0)])
+    arr_f64 = np.stack(
+        [np.where(mask, base, np.nan), np.where(mask, base + 5.0, -9999.0)]
+    )
     arr_f32 = arr_f64.astype(np.float32)
 
     out_f64 = masked_regrid_values(
@@ -383,13 +389,19 @@ def test_ll_source_ascending_and_minus180_to_180_match_canonical(method: str) ->
         ref = horizontal_interpolate(da_canon, target_grid=target_grid, method=method)
         out_asc = horizontal_interpolate(da_asc, target_grid=target_grid, method=method)
         out_180 = horizontal_interpolate(da_180, target_grid=target_grid, method=method)
-        out_inc = horizontal_interpolate(da_asc_inc, target_grid=target_grid, method=method)
+        out_inc = horizontal_interpolate(
+            da_asc_inc, target_grid=target_grid, method=method
+        )
 
         np.testing.assert_allclose(out_asc.values, ref.values, atol=1.0e-12)
         np.testing.assert_allclose(out_inc.values, out_180.values, atol=1.0e-12)
         # On coincident meridians (e.g. 310 deg on LL2->LL5), 1-ULP floor differences in
         # lon*nlon/(2*pi) can toggle the discontinuous FPINT12 LDMONO ZE=10*eps corner gate.
-        shift_tol = 5.0e-4 if (method == "quadratic12_monotonic" and target_grid == "LL5.0") else 1.0e-12
+        shift_tol = (
+            5.0e-4
+            if (method == "quadratic12_monotonic" and target_grid == "LL5.0")
+            else 1.0e-12
+        )
         np.testing.assert_allclose(out_180.values, ref.values, atol=shift_tol)
         np.testing.assert_allclose(out_inc.values, ref.values, atol=shift_tol)
 
@@ -397,7 +409,9 @@ def test_ll_source_ascending_and_minus180_to_180_match_canonical(method: str) ->
 def test_ll_source_pole_inclusive_and_regrid_roundtrip() -> None:
     """LL1.0 / pole-inclusive LL source -> F* / O* / LL* via regrid() and regrid_values()."""
     ll_poles = regular_latlon_grid(resolution=2.0, include_poles=True)
-    lat2d, lon2d = np.meshgrid(ll_poles.lat_values(), ll_poles.lon_values(), indexing="ij")
+    lat2d, lon2d = np.meshgrid(
+        ll_poles.lat_values(), ll_poles.lon_values(), indexing="ij"
+    )
     da = xr.DataArray(
         _analytic_field(lat2d, lon2d),
         dims=("latitude", "longitude"),
@@ -431,14 +445,18 @@ def test_ll_source_pole_inclusive_and_regrid_roundtrip() -> None:
     ll1 = parse_grid("LL5.0")
     l2d, x2d = np.meshgrid(ll1.lat_values(), ll1.lon_values(), indexing="ij")
     arr = _analytic_field(l2d, x2d).astype(np.float32)
-    on_o16 = regrid_values(arr, source_grid="LL5.0", target_grid="O16", method="quadratic12")
+    on_o16 = regrid_values(
+        arr, source_grid="LL5.0", target_grid="O16", method="quadratic12"
+    )
     assert on_o16.shape == (parse_grid("O16").size,)
     assert on_o16.dtype == np.float32
     _, o_lats, o_lons = _build_packed_o_grid_coords(16)
     assert float(np.max(np.abs(on_o16 - _analytic_field(o_lats, o_lons)))) < 2.0e-2
 
 
-@pytest.mark.parametrize("method", ["bilinear", "quadratic12", "quadratic12_monotonic", "nearest", "average"])
+@pytest.mark.parametrize(
+    "method", ["bilinear", "quadratic12", "quadratic12_monotonic", "nearest", "average"]
+)
 def test_unified_reduced_gg_to_reduced_gg_and_classic_n_native(method: str) -> None:
     """O<N> and classic reduced N<N> work directly on native Rust across all 4 methods
     without spectral pre-regridding, both unmasked and masked."""
@@ -458,8 +476,12 @@ def test_unified_reduced_gg_to_reduced_gg_and_classic_n_native(method: str) -> N
     )
 
     # O16 -> O12 directly on Pure-Rust
-    out_f64 = horizontal_interpolate(da_f64, source_grid="O16", target_grid="O12", method=method)
-    out_f32 = horizontal_interpolate(da_f32, source_grid="O16", target_grid="O12", method=method)
+    out_f64 = horizontal_interpolate(
+        da_f64, source_grid="O16", target_grid="O12", method=method
+    )
+    out_f32 = horizontal_interpolate(
+        da_f32, source_grid="O16", target_grid="O12", method=method
+    )
 
     o12 = parse_grid("O12")
     assert out_f64.dims == ("values",)
@@ -522,7 +544,9 @@ def test_fresh_process_submodule_imports_no_circular_import(import_stmt: str) ->
     pkg_root = str(Path(os.path.abspath(fullpos.__file__)).parent.parent)
     env = os.environ.copy()
     existing_pp = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
+    env["PYTHONPATH"] = (
+        f"{pkg_root}{os.pathsep}{existing_pp}" if existing_pp else pkg_root
+    )
     proc = subprocess.run(
         [sys.executable, "-B", "-c", import_stmt],
         capture_output=True,

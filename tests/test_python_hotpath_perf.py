@@ -65,7 +65,9 @@ def _reference_expand_profile(profile: np.ndarray) -> np.ndarray:
 
 
 @pytest.mark.parametrize("ntrunc", [0, 1, 2, 15, 63])
-def test_expand_profile_to_coefficients_bit_exact_against_nested_loop(ntrunc: int) -> None:
+def test_expand_profile_to_coefficients_bit_exact_against_nested_loop(
+    ntrunc: int,
+) -> None:
     rng = np.random.default_rng(1000 + ntrunc)
     profile = rng.normal(size=ntrunc + 1).astype(np.float64)
     actual = expand_profile_to_coefficients(profile)
@@ -270,9 +272,13 @@ def test_leading_chunk_selections_skips_full_span_dims() -> None:
     da = xr.DataArray(np.zeros((2, 4, 10)), dims=("time", "hybrid", "values"))
     assert list(_leading_chunk_selections(da, hybrid_dim="hybrid", chunks=None)) == [{}]
     assert list(
-        _leading_chunk_selections(da, hybrid_dim="hybrid", chunks={"values": 10, "time": 2})
+        _leading_chunk_selections(
+            da, hybrid_dim="hybrid", chunks={"values": 10, "time": 2}
+        )
     ) == [{}]
-    chunked = list(_leading_chunk_selections(da, hybrid_dim="hybrid", chunks={"values": 4}))
+    chunked = list(
+        _leading_chunk_selections(da, hybrid_dim="hybrid", chunks={"values": 4})
+    )
     assert chunked == [
         {"values": slice(0, 4)},
         {"values": slice(4, 8)},
@@ -355,7 +361,9 @@ def test_fpuv2kp_spectral_fast_path_shapes_and_noncontig_mock(monkeypatch) -> No
     class _MockBackend:
         @staticmethod
         def fpuv2kp_spectral(vort, div, ntrunc):
-            recorded.append((vort.shape, vort.dtype, vort.flags.c_contiguous, int(ntrunc)))
+            recorded.append(
+                (vort.shape, vort.dtype, vort.flags.c_contiguous, int(ntrunc))
+            )
             return vort * 2.0, div * 3.0
 
     monkeypatch.setattr(spec_mod, "_import_helmholtz_backend", lambda: _MockBackend)
@@ -411,8 +419,12 @@ def test_horizontal_target_rad_cache_exact_against_meshgrid(
     target = _resolve_target(target_lats=None, target_lons=None, target_grid="LL30.0")
     assert target["lats"] is None and target["lons"] is None
 
-    flat_lat, flat_lon = _target_rad_arrays(target, lon0=lon0, nextafter_lon=nextafter_lon)
-    flat_lat2, flat_lon2 = _target_rad_arrays(target, lon0=lon0, nextafter_lon=nextafter_lon)
+    flat_lat, flat_lon = _target_rad_arrays(
+        target, lon0=lon0, nextafter_lon=nextafter_lon
+    )
+    flat_lat2, flat_lon2 = _target_rad_arrays(
+        target, lon0=lon0, nextafter_lon=nextafter_lon
+    )
     assert flat_lat2 is flat_lat and flat_lon2 is flat_lon
 
     ll = parse_grid("LL30.0")
@@ -442,7 +454,9 @@ def test_horizontal_monkeypatched_batch_kernel_preserved(monkeypatch) -> None:
     def fake_batch(values, *, target_lats, target_lons, **kwargs):
         arr = np.asarray(values)
         batch_calls.append((arr.shape, np.asarray(target_lats).shape))
-        return np.full((arr.shape[0],) + np.asarray(target_lats).shape, 7.0, dtype=arr.dtype)
+        return np.full(
+            (arr.shape[0],) + np.asarray(target_lats).shape, 7.0, dtype=arr.dtype
+        )
 
     def fake_single(values, *, target_lats, target_lons, **kwargs):
         arr = np.asarray(values)
@@ -452,7 +466,11 @@ def test_horizontal_monkeypatched_batch_kernel_preserved(monkeypatch) -> None:
     monkeypatch.setattr(horiz_mod, "horizontal_regular_kernel_batch", fake_batch)
     monkeypatch.setattr(horiz_mod, "horizontal_regular_kernel", fake_single)
     out = horiz_mod.horizontal_interpolate(
-        da, source_grid="O8", target_grid="LL30.0", method="bilinear", chunks={"time": 2}
+        da,
+        source_grid="O8",
+        target_grid="LL30.0",
+        method="bilinear",
+        chunks={"time": 2},
     )
     assert len(batch_calls) == 1 and batch_calls[0][0] == (2, g_src.size)
     assert len(single_calls) == 1 and single_calls[0][0] == (g_src.size,)
@@ -509,17 +527,27 @@ def test_native_horizontal_dataset_and_chunked_bit_exact() -> None:
     )
 
     for tgt in ("F16", "LL30.0"):
-        ds_out = horizontal_interpolate(ds, source_grid="O8", target_grid=tgt, method="bilinear")
-        t_single = horizontal_interpolate(ds["t"], source_grid="O8", target_grid=tgt, method="bilinear")
+        ds_out = horizontal_interpolate(
+            ds, source_grid="O8", target_grid=tgt, method="bilinear"
+        )
+        t_single = horizontal_interpolate(
+            ds["t"], source_grid="O8", target_grid=tgt, method="bilinear"
+        )
         t_chunked = horizontal_interpolate(
-            ds["t"], source_grid="O8", target_grid=tgt, method="bilinear", chunks={"time": 1}
+            ds["t"],
+            source_grid="O8",
+            target_grid=tgt,
+            method="bilinear",
+            chunks={"time": 1},
         )
         assert np.array_equal(ds_out["t"].values, t_single.values)
         assert np.array_equal(t_chunked.values, t_single.values)
 
 
 @pytest.mark.skipif(not _HAS_NATIVE, reason="requires compiled fullpos._fullpos_rs")
-def test_native_vertical_dataset_shared_target_pressure_cache_hit_and_bit_exact(monkeypatch) -> None:
+def test_native_vertical_dataset_shared_target_pressure_cache_hit_and_bit_exact(
+    monkeypatch,
+) -> None:
     import fullpos._vertical.height as height_mod
     import fullpos._vertical.potential_temperature as theta_mod
     from fullpos._vertical.height import interpolate_to_height_above_orography
@@ -646,7 +674,8 @@ def test_native_cape_cin_gated_outputs_and_chunked_bit_exact() -> None:
         coords={"pressure": p_1d},
     )
     q_da = xr.DataArray(
-        np.linspace(1.0e-5, 0.015, nlev, dtype=np.float64)[:, None] * np.ones((1, ncol)),
+        np.linspace(1.0e-5, 0.015, nlev, dtype=np.float64)[:, None]
+        * np.ones((1, ncol)),
         dims=("pressure", "values"),
         coords={"pressure": p_1d},
     )

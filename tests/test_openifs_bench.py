@@ -88,7 +88,12 @@ def test_thread_scaling_gate_n_outer_one_thresholds() -> None:
     assert res_skip.status == "skipped"
 
     res_sub = bench.evaluate_thread_scaling_gate(
-        0.005, 0.006, num_threads=8, min_thread_speedup=1.5, n_outer=1, min_1t_seconds=0.02
+        0.005,
+        0.006,
+        num_threads=8,
+        min_thread_speedup=1.5,
+        n_outer=1,
+        min_1t_seconds=0.02,
     )
     assert res_sub.passed is True
     assert "sub-20ms" in res_sub.status
@@ -115,7 +120,11 @@ def test_auto_slab_gate_overhead_and_rss_tracking() -> None:
     assert res_pass.rss_delta_auto_bytes == 2 * 1024 * 1024
 
     res_fail = bench.evaluate_auto_slab_gate(
-        1.50, 1.00, max_auto_overhead=1.35, rss_delta_auto_bytes=1024, rss_delta_none_bytes=1024
+        1.50,
+        1.00,
+        max_auto_overhead=1.35,
+        rss_delta_auto_bytes=1024,
+        rss_delta_none_bytes=1024,
     )
     assert res_fail.passed is False
     assert res_fail.status == "fail"
@@ -128,7 +137,9 @@ def test_auto_slab_gate_overhead_and_rss_tracking() -> None:
 
     synth = bench.build_synthetic_inputs(6, 8, 16, "float32")
     non_contig = [
-        k for k, v in synth.items() if isinstance(v, np.ndarray) and not v.flags.c_contiguous
+        k
+        for k, v in synth.items()
+        if isinstance(v, np.ndarray) and not v.flags.c_contiguous
     ]
     assert non_contig == []
 
@@ -162,7 +173,13 @@ def test_cli_parser_and_kernel_dispatch_sanity() -> None:
     assert set(bench._parse_groups(["ocean,spectral"])) == {"ocean", "spectral"}
 
     registered_groups = {spec.group for spec in bench.KERNEL_REGISTRY}
-    assert registered_groups == {"vertical", "horizontal", "spectral", "ocean", "physics"}
+    assert registered_groups == {
+        "vertical",
+        "horizontal",
+        "spectral",
+        "ocean",
+        "physics",
+    }
 
     registered_physics_submodules = {
         spec.physics_submodule

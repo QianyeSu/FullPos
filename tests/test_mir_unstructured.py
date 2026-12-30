@@ -93,7 +93,9 @@ def test_unstructured_and_curvilinear_grid_classes_and_validation():
     assert ug.has_connectivity
     assert ug.canonical_name == "pts4"
     assert ug.triangles is not None and ug.triangles.dtype == np.uint32
-    assert ug == unstructured_grid(lats, lons, cell_areas=areas, triangles=tris, name="pts4")
+    assert ug == unstructured_grid(
+        lats, lons, cell_areas=areas, triangles=tris, name="pts4"
+    )
     assert "UnstructuredGrid(npoints=4" in repr(ug)
 
     lats_rad, lons_rad = ug.latlon_rad()
@@ -142,7 +144,9 @@ def test_knn_all_picks_weightings_lsm_missing_and_xarray(dtype):
     h8 = healpix_grid(8, order="ring")
     lats_deg = h8.lat_values()
     lons_deg = h8.lon_values()
-    smooth = (2.0 + np.cos(np.deg2rad(lats_deg)) * np.cos(np.deg2rad(lons_deg))).astype(dtype)
+    smooth = (2.0 + np.cos(np.deg2rad(lats_deg)) * np.cos(np.deg2rad(lons_deg))).astype(
+        dtype
+    )
     const = np.full(h8.npoints, 5.25, dtype=dtype)
     batch = np.stack([const, smooth], axis=0)
 
@@ -172,7 +176,12 @@ def test_knn_all_picks_weightings_lsm_missing_and_xarray(dtype):
         dict(weighting="reciprocal", k=4),
         dict(weighting="gaussian", sigma_m=800_000.0, k=6),
         dict(weighting="cressman", weight_radius_m=3_000_000.0, power=1.0, k=6),
-        dict(weighting="climate_filter", weight_radius_m=4_000_000.0, delta_m=300_000.0, k=6),
+        dict(
+            weighting="climate_filter",
+            weight_radius_m=4_000_000.0,
+            delta_m=300_000.0,
+            k=6,
+        ),
         dict(weighting="no_weighting", k=4),
         dict(weighting="pseudo_laplace", k=8),
     ]
@@ -185,7 +194,9 @@ def test_knn_all_picks_weightings_lsm_missing_and_xarray(dtype):
     # Coastal LSM weighting (`nearest_lsm`, `nearest_lsm_lowest_index`, and weighted LSM)
     src_lats = np.array([0.0, 0.0, 0.0, 2.0], dtype=np.float64)
     src_lons = np.array([0.0, 1.0, 2.0, 0.0], dtype=np.float64)
-    src_lsm = np.array([True, False, False, False], dtype=bool)  # point 0 is land, 1..3 sea
+    src_lsm = np.array(
+        [True, False, False, False], dtype=bool
+    )  # point 0 is land, 1..3 sea
     tgt_lats = np.array([0.05], dtype=np.float64)
     tgt_lons = np.array([0.05], dtype=np.float64)
     tgt_lsm_sea = np.array([False], dtype=bool)
@@ -280,13 +291,17 @@ def test_knn_all_picks_weightings_lsm_missing_and_xarray(dtype):
         coords={"field": ["const", "smooth"]},
         attrs=h8.to_grib_attrs(),
     )
-    da_out = knn_interpolate(da, target_grid="LL30.0", k=4, weighting="inverse_distance")
+    da_out = knn_interpolate(
+        da, target_grid="LL30.0", k=4, weighting="inverse_distance"
+    )
     assert isinstance(da_out, xr.DataArray)
     assert da_out.dtype == dtype
     assert da_out.dims == ("field", "latitude", "longitude")
     assert da_out.shape == (2, 6, 12)
     assert da_out.attrs["fullpos_regrid_method"] == "knn"
-    np.testing.assert_allclose(da_out.sel(field="const").values, 5.25, rtol=tol, atol=tol)
+    np.testing.assert_allclose(
+        da_out.sel(field="const").values, 5.25, rtol=tol, atol=tol
+    )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -358,7 +373,9 @@ def test_voronoi_method_and_all_13_stats_and_coastal_lsm(dtype):
     src_lats = np.array([0.1, -0.1, 0.2, -0.2, 0.1, -0.1], dtype=np.float64)
     src_lons = np.array([0.1, -0.1, -0.2, 0.2, 19.9, 20.1], dtype=np.float64)
     src_areas = np.array([1.0, 3.0, 1.0, 1.0, 2.0, 6.0], dtype=np.float64)
-    src_grid = unstructured_grid(src_lats, src_lons, cell_areas=src_areas, name="v_src6")
+    src_grid = unstructured_grid(
+        src_lats, src_lons, cell_areas=src_areas, name="v_src6"
+    )
 
     # Cell 0 values: [1, 2, 2, 5]; weights: [1, 3, 1, 1] -> weighted_mean = (1 + 6 + 2 + 5)/6 = 14/6
     # Cell 1 values: [0.0, 1.0]; weights: [2, 6] -> weighted_mean = 6/8 = 0.75
@@ -394,7 +411,10 @@ def test_voronoi_method_and_all_13_stats_and_coastal_lsm(dtype):
         "median_integral": [2.0, 1.0],  # disambiguate_max=True breaks 0/1 tie -> 1
         "mode": [2.0, 1.0],
         "mode_integral": [2.0, 1.0],
-        "mode_boolean": [1.0, 1.0],  # >= 0.5 => 1; cell 1 has one 0 and one 1 -> tie broken to 1
+        "mode_boolean": [
+            1.0,
+            1.0,
+        ],  # >= 0.5 => 1; cell 1 has one 0 and one 1 -> tie broken to 1
     }
     for stat_name, expected in expected_stats.items():
         out_s = voronoi_interpolate(
@@ -475,6 +495,7 @@ def test_fe_triangles_quads_mixed_orca_curvilinear_lsm_and_missing(dtype):
     assert np.isfinite(diag_m) and diag_m > 100_000.0
 
     src_la_r, src_lo_r = tri_mesh.latlon_rad()
+
     # Linear function in 3D Cartesian unit-sphere coordinates: f(x, y, z) = 1 + 2x - 3y + 4z
     def lin_xyz(la_r, lo_r):
         x = np.cos(la_r) * np.cos(lo_r)
@@ -552,10 +573,14 @@ def test_fe_triangles_quads_mixed_orca_curvilinear_lsm_and_missing(dtype):
     la_2d = orca.lat_values()
     lo_2d = orca.lon_values()
     # Ocean = True, Land continent inside lat [-20, 40], lon [60, 140] = False
-    src_ocean = ~((la_2d >= -20.0) & (la_2d <= 40.0) & (lo_2d >= 60.0) & (lo_2d <= 140.0))
+    src_ocean = ~(
+        (la_2d >= -20.0) & (la_2d <= 40.0) & (lo_2d >= 60.0) & (lo_2d <= 140.0)
+    )
     sst_levels = np.stack(
         [
-            np.where(src_ocean, 285.0 + 5.0 * lev + 10.0 * np.cos(np.deg2rad(la_2d)), 1000.0)
+            np.where(
+                src_ocean, 285.0 + 5.0 * lev + 10.0 * np.cos(np.deg2rad(la_2d)), 1000.0
+            )
             for lev in range(3)
         ],
         axis=0,
@@ -677,9 +702,13 @@ def test_unified_horizontal_interpolate_regrid_and_clear_caches():
     # horizontal_interpolate, regrid, regrid_values with unstructured/curvilinear methods
     for method in ("knn", "voronoi", "restructure"):
         kwargs = {"max_distance_m": 5_000_000.0} if method == "restructure" else {}
-        out_hi = horizontal_interpolate(da, target_grid="LL30.0", method=method, **kwargs)
+        out_hi = horizontal_interpolate(
+            da, target_grid="LL30.0", method=method, **kwargs
+        )
         out_rg = regrid(da, target_grid="LL30.0", method=method, **kwargs)
-        out_rv = regrid_values(vals, source_grid="H8", target_grid="LL30.0", method=method, **kwargs)
+        out_rv = regrid_values(
+            vals, source_grid="H8", target_grid="LL30.0", method=method, **kwargs
+        )
         assert out_hi.shape == (6, 12)
         assert out_rg.shape == (6, 12)
         assert out_rv.shape == (6, 12)
@@ -711,7 +740,11 @@ def test_unified_horizontal_interpolate_regrid_and_clear_caches():
     orca_const = np.full(orca.shape, 9.25, dtype=np.float64)
     da_orca = xr.DataArray(orca_const, dims=("y", "x"))
     out_fe1 = horizontal_interpolate(
-        da_orca, source_grid=orca, target_grid="LL30.0", method="fe", projection_fail="nearest_valid"
+        da_orca,
+        source_grid=orca,
+        target_grid="LL30.0",
+        method="fe",
+        projection_fail="nearest_valid",
     )
     out_fe2 = regrid(
         da_orca,
@@ -732,9 +765,15 @@ def test_unified_horizontal_interpolate_regrid_and_clear_caches():
     np.testing.assert_allclose(out_fe3, 9.25, atol=1.0e-12)
 
     # method="nearest" on CurvilinearGrid via regrid & regrid_values matches horizontal_interpolate
-    out_nr_hi = horizontal_interpolate(da_orca, source_grid=orca, target_grid="LL30.0", method="nearest")
-    out_nr_rg = regrid(da_orca, source_grid=orca, target_grid="LL30.0", method="nearest")
-    out_nr_rv = regrid_values(orca_const, source_grid=orca, target_grid="LL30.0", method="nearest")
+    out_nr_hi = horizontal_interpolate(
+        da_orca, source_grid=orca, target_grid="LL30.0", method="nearest"
+    )
+    out_nr_rg = regrid(
+        da_orca, source_grid=orca, target_grid="LL30.0", method="nearest"
+    )
+    out_nr_rv = regrid_values(
+        orca_const, source_grid=orca, target_grid="LL30.0", method="nearest"
+    )
     np.testing.assert_array_equal(out_nr_hi.values, out_nr_rg.values)
     np.testing.assert_array_equal(out_nr_hi.values, out_nr_rv)
     np.testing.assert_allclose(out_nr_rv, 9.25)
@@ -778,16 +817,26 @@ def test_unified_horizontal_interpolate_regrid_and_clear_caches():
     # clear_caches() resets all 4 unstructured/curvilinear caches cleanly and reproduces exact bit-identical results
     a_knn = knn_interpolate(vals, source_grid="H8", target_grid="LL30.0", k=4)
     a_res = restructure_interpolate(vals, source_grid="H8", target_grid="LL30.0")
-    a_vor = voronoi_interpolate(vals, source_grid="H8", target_grid="LL30.0", stat="mean")
+    a_vor = voronoi_interpolate(
+        vals, source_grid="H8", target_grid="LL30.0", stat="mean"
+    )
     a_fe = fe_interpolate(
-        orca_const, source_grid=orca, target_grid="LL30.0", projection_fail="nearest_valid"
+        orca_const,
+        source_grid=orca,
+        target_grid="LL30.0",
+        projection_fail="nearest_valid",
     )
     clear_caches()
     b_knn = knn_interpolate(vals, source_grid="H8", target_grid="LL30.0", k=4)
     b_res = restructure_interpolate(vals, source_grid="H8", target_grid="LL30.0")
-    b_vor = voronoi_interpolate(vals, source_grid="H8", target_grid="LL30.0", stat="mean")
+    b_vor = voronoi_interpolate(
+        vals, source_grid="H8", target_grid="LL30.0", stat="mean"
+    )
     b_fe = fe_interpolate(
-        orca_const, source_grid=orca, target_grid="LL30.0", projection_fail="nearest_valid"
+        orca_const,
+        source_grid=orca,
+        target_grid="LL30.0",
+        projection_fail="nearest_valid",
     )
     np.testing.assert_array_equal(a_knn, b_knn)
     np.testing.assert_array_equal(a_res, b_res)
@@ -821,12 +870,16 @@ def _run_clean_subprocess(code: str) -> subprocess.CompletedProcess[str]:
     fullpos_file = getattr(fullpos, "__file__", None)
     if fullpos_file is not None and repo_src.is_dir():
         try:
-            in_repo_src = Path(fullpos_file).resolve().is_relative_to(repo_src.resolve())
+            in_repo_src = (
+                Path(fullpos_file).resolve().is_relative_to(repo_src.resolve())
+            )
         except ValueError:
             in_repo_src = False
         if in_repo_src:
             existing = env.get("PYTHONPATH", "")
-            env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+            env["PYTHONPATH"] = (
+                f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+            )
     proc = subprocess.run(
         [sys.executable, "-B", "-c", code],
         capture_output=True,

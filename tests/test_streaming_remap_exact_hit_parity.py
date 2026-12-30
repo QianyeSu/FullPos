@@ -26,7 +26,10 @@ NLEV = 3
 NCOL = 3
 # Full-level pressures: 10000, 35000, 75000 Pa.
 PRESF = 0.5 * ((AK[:-1] + BK[:-1] * PS) + (AK[1:] + BK[1:] * PS))
-TOLS = {np.float64: {"rtol": 1e-11, "atol": 1e-12}, np.float32: {"rtol": 1e-5, "atol": 1e-6}}
+TOLS = {
+    np.float64: {"rtol": 1e-11, "atol": 1e-12},
+    np.float32: {"rtol": 1e-5, "atol": 1e-6},
+}
 STREAM_MODES = ("off", "on", "auto_tight")
 
 
@@ -103,7 +106,9 @@ def test_eta_exact_hit_nan_above(dtype, variable, hit, mode) -> None:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("mode", STREAM_MODES[1:])
 def test_eta_dataarray_matches_issue_example(dtype, mode) -> None:
-    da = xr.DataArray(np.array([[np.nan], [42.0], [10.0]], dtype=dtype), dims=("level", "ncol"))
+    da = xr.DataArray(
+        np.array([[np.nan], [42.0], [10.0]], dtype=dtype), dims=("level", "ncol")
+    )
     ps = xr.DataArray(np.array([PS], dtype=dtype), dims=("ncol",))
 
     def call(auto_stream):

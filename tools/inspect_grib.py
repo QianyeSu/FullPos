@@ -38,7 +38,9 @@ def inspect(path: Path) -> None:
     print("levels:")
     for key, values in sorted(levels.items()):
         values_sorted = sorted(values)
-        print(f"  {key}: {len(values_sorted)} levels, {values_sorted[:3]} ... {values_sorted[-3:]}")
+        print(
+            f"  {key}: {len(values_sorted)} levels, {values_sorted[:3]} ... {values_sorted[-3:]}"
+        )
     if first_pl is not None:
         print("first message pl:")
         print(f"  rows: {first_pl.size}")
@@ -50,7 +52,9 @@ def inspect(path: Path) -> None:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Inspect GRIB messages and reduced-grid pl layout.")
+    parser = argparse.ArgumentParser(
+        description="Inspect GRIB messages and reduced-grid pl layout."
+    )
     parser.add_argument("path", type=Path, help="Path to the GRIB file to inspect")
     return parser.parse_args()
 

@@ -51,11 +51,19 @@ if TYPE_CHECKING:
 HybridDynamicsConstantsLike = Union["HybridDynamicsConstants", Mapping[str, Any], None]
 
 __all__ = [
-    "HybridDynamicsConstants", "HybridDynamicsConstantsLike",
-    "StreamingColumnTracerAccumulator", "coerce_hybrid_dynamics_constants",
-    "diagnose_geopotential_gradient", "diagnose_gpcty", "diagnose_gpgrgeo",
-    "diagnose_gpgrp", "diagnose_gpgrxyb", "diagnose_gphpre_extended",
-    "diagnose_gppwc", "diagnose_gptco3", "diagnose_pressure_gradient_force",
+    "HybridDynamicsConstants",
+    "HybridDynamicsConstantsLike",
+    "StreamingColumnTracerAccumulator",
+    "coerce_hybrid_dynamics_constants",
+    "diagnose_geopotential_gradient",
+    "diagnose_gpcty",
+    "diagnose_gpgrgeo",
+    "diagnose_gpgrp",
+    "diagnose_gpgrxyb",
+    "diagnose_gphpre_extended",
+    "diagnose_gppwc",
+    "diagnose_gptco3",
+    "diagnose_pressure_gradient_force",
 ]
 
 _HYBRID_DYN_FIELD_ATTRS: dict[str, dict[str, str]] = {
@@ -65,29 +73,59 @@ _HYBRID_DYN_FIELD_ATTRS: dict[str, dict[str, str]] = {
     "rdelp": {"units": "Pa-1", "long_name": "Reciprocal layer pressure thickness"},
     "lnpr": {"units": "1", "long_name": "Log-pressure layer thickness"},
     "alph": {"units": "1", "long_name": "Full-level log-pressure interpolation factor"},
-    "rtgr": {"units": "Pa-1", "long_name": "Vertical pressure-gradient coupling factor"},
+    "rtgr": {
+        "units": "Pa-1",
+        "long_name": "Vertical pressure-gradient coupling factor",
+    },
     "rpre": {"units": "Pa-1", "long_name": "Reciprocal lower half-level pressure"},
     "rpp": {"units": "Pa-2", "long_name": "Reciprocal half-level pressure product"},
     "coefd": {"units": "Pa-1", "long_name": "GPGRXYB delta derivative coefficient"},
-    "lnprl_der": {"units": "m-1", "long_name": "Zonal derivative of layer log-pressure thickness"},
-    "lnprm_der": {"units": "m-1", "long_name": "Meridional derivative of layer log-pressure thickness"},
+    "lnprl_der": {
+        "units": "m-1",
+        "long_name": "Zonal derivative of layer log-pressure thickness",
+    },
+    "lnprm_der": {
+        "units": "m-1",
+        "long_name": "Meridional derivative of layer log-pressure thickness",
+    },
     "coefa": {"units": "Pa-1", "long_name": "GPGRXYB alpha derivative coefficient"},
-    "coefapl": {"units": "Pa-1", "long_name": "GPGRXYB pressure-gradient alpha coefficient"},
+    "coefapl": {
+        "units": "Pa-1",
+        "long_name": "GPGRXYB pressure-gradient alpha coefficient",
+    },
     "alphl_der": {"units": "m-1", "long_name": "Zonal derivative of alpha"},
     "alphm_der": {"units": "m-1", "long_name": "Meridional derivative of alpha"},
     "alphpll_der": {"units": "m-1", "long_name": "Zonal PGF alpha derivative"},
     "alphplm_der": {"units": "m-1", "long_name": "Meridional PGF alpha derivative"},
     "phihl": {"units": "m s-2", "long_name": "Half-level zonal geopotential gradient"},
-    "phihm": {"units": "m s-2", "long_name": "Half-level meridional geopotential gradient"},
+    "phihm": {
+        "units": "m s-2",
+        "long_name": "Half-level meridional geopotential gradient",
+    },
     "phifl": {"units": "m s-2", "long_name": "Full-level zonal geopotential gradient"},
-    "phifm": {"units": "m s-2", "long_name": "Full-level meridional geopotential gradient"},
-    "psgrtl": {"units": "m s-2", "long_name": "Zonal terrain-following pressure gradient force"},
-    "psgrtm": {"units": "m s-2", "long_name": "Meridional terrain-following pressure gradient force"},
+    "phifm": {
+        "units": "m s-2",
+        "long_name": "Full-level meridional geopotential gradient",
+    },
+    "psgrtl": {
+        "units": "m s-2",
+        "long_name": "Zonal terrain-following pressure gradient force",
+    },
+    "psgrtm": {
+        "units": "m s-2",
+        "long_name": "Meridional terrain-following pressure gradient force",
+    },
     "evel": {"units": "Pa s-1", "long_name": "Half-level hybrid vertical mass flux"},
     "vvel": {"units": "s-1", "long_name": "Full-level omega over pressure"},
     "omega": {"units": "Pa s-1", "long_name": "Full-level pressure vertical velocity"},
-    "psdiv": {"units": "Pa s-1", "long_name": "Vertically integrated horizontal mass convergence"},
-    "psdvbc": {"units": "Pa s-1", "long_name": "Boundary-corrected vertical mass convergence"},
+    "psdiv": {
+        "units": "Pa s-1",
+        "long_name": "Vertically integrated horizontal mass convergence",
+    },
+    "psdvbc": {
+        "units": "Pa s-1",
+        "long_name": "Boundary-corrected vertical mass convergence",
+    },
     "divdp": {"units": "Pa s-1", "long_name": "Layer horizontal mass flux divergence"},
     "dps_dt": {"units": "Pa s-1", "long_name": "Surface pressure tendency"},
     "pwch": {"units": "kg m-2", "long_name": "Cumulative top-down column tracer mass"},
@@ -155,8 +193,12 @@ def _resolve_hybrid_ab(
     if (ak is None) != (bk is None):
         raise ValueError("ak and bk must either both be provided or both be None")
     if ak is not None and bk is not None:
-        ak_arr = np.ascontiguousarray(_extract_eager_array(ak), dtype=np.float64).reshape(-1)
-        bk_arr = np.ascontiguousarray(_extract_eager_array(bk), dtype=np.float64).reshape(-1)
+        ak_arr = np.ascontiguousarray(
+            _extract_eager_array(ak), dtype=np.float64
+        ).reshape(-1)
+        bk_arr = np.ascontiguousarray(
+            _extract_eager_array(bk), dtype=np.float64
+        ).reshape(-1)
     else:
         resolved = _resolve_hybrid_coeffs_from_context(
             primary,
@@ -209,7 +251,9 @@ def _normalize_surface_item(
     if is_dask_array(item) or (is_dataarray(item) and is_dask_array(item.data)):
         raw = item.data if is_dataarray(item) else item
         if not shapes_equal(tuple(raw.shape), spatial_shape):
-            raise ValueError(f"{name} shape {tuple(raw.shape)!r} does not match {spatial_shape!r}")
+            raise ValueError(
+                f"{name} shape {tuple(raw.shape)!r} does not match {spatial_shape!r}"
+            )
         return raw
     arr = _extract_eager_array(item)
     if len(arr.shape) != len(spatial_shape) or any(
@@ -288,11 +332,12 @@ def _run_surface_to_column_op(
     num_threads: int | None,
     keep_attrs: bool,
 ) -> dict[str, Any]:
-    ps_norm = normalize_surface_pressure_to_pa(ps_in, allow_lnsp=True, update_attrs=True)
+    ps_norm = normalize_surface_pressure_to_pa(
+        ps_in, allow_lnsp=True, update_attrs=True
+    )
     is_da = is_dataarray(ps_norm)
     spatial_shape = tuple(
-        x if (isinstance(x, float) and math.isnan(x)) else int(x)
-        for x in ps_norm.shape
+        x if (isinstance(x, float) and math.isnan(x)) else int(x) for x in ps_norm.shape
     )
     sp_ndim = len(spatial_shape)
     if sp_ndim < 1:
@@ -308,13 +353,17 @@ def _run_surface_to_column_op(
         *[
             (
                 name,
-                _normalize_surface_item(ps_norm, val, spatial_dims, spatial_shape, name),
+                _normalize_surface_item(
+                    ps_norm, val, spatial_dims, spatial_shape, name
+                ),
                 dkind,
             )
             for name, val, dkind in extra_sfc
         ],
     ]
-    float_items = [val for _, val, dk in aligned_sfc if val is not None and dk == "float"]
+    float_items = [
+        val for _, val, dk in aligned_sfc if val is not None and dk == "float"
+    ]
     work_dtype: Any = _resolve_work_dtype(float_items)
     all_inputs = [val for _, val, _ in aligned_sfc if val is not None]
     has_lazy = any(_has_lazy_storage(item) for item in all_inputs)
@@ -326,7 +375,11 @@ def _run_surface_to_column_op(
         for (name, _, dk), arr in zip(aligned_sfc, blk_vals, strict=False):
             if arr is None:
                 continue
-            dt = np.dtype(np.float64) if dk == "f64" else _dtype_from_kind(dk, work_dtype)
+            dt = (
+                np.dtype(np.float64)
+                if dk == "f64"
+                else _dtype_from_kind(dk, work_dtype)
+            )
             sfc_1d[name] = _extract_sfc_flat(arr, dt, blk_shape)
         b_ctx = resource_budget(budget) if budget is not None else nullcontext()
         with b_ctx, scoped_threads(num_threads):
@@ -347,7 +400,9 @@ def _run_surface_to_column_op(
             rc = _raw_chunk_sizes(item)
             if rc is not None and len(rc) == sp_ndim:
                 sp_chunks = rc
-                if any(isinstance(sz, float) and math.isnan(sz) for dc in rc for sz in dc):
+                if any(
+                    isinstance(sz, float) and math.isnan(sz) for dc in rc for sz in dc
+                ):
                     break
         assert sp_chunks is not None
         lazy_args: list[Any] = []
@@ -361,7 +416,9 @@ def _run_surface_to_column_op(
                 captured[idx] = _extract_eager_array(item) if item is not None else None
                 dask_pos.append(-1)
 
-        def _pack_spatial(*blocks: np.ndarray, block_info: dict[Any, Any] | None = None) -> np.ndarray:
+        def _pack_spatial(
+            *blocks: np.ndarray, block_info: dict[Any, Any] | None = None
+        ) -> np.ndarray:
             bi = block_info or {}
             blk_sp = tuple(int(s) for s in blocks[0].shape)
             resolved_blks: list[Any] = []
@@ -370,7 +427,9 @@ def _run_surface_to_column_op(
                     resolved_blks.append(blocks[pos])
                 else:
                     resolved_blks.append(
-                        _slice_spatial_block_arg(captured[idx], bi, 0, sp_ndim, blk_sp, sp_chunks)
+                        _slice_spatial_block_arg(
+                            captured[idx], bi, 0, sp_ndim, blk_sp, sp_chunks
+                        )
                     )
             packed = np.empty((1,) * sp_ndim, dtype=object)
             packed[(0,) * sp_ndim] = _eval_block(resolved_blks)
@@ -433,7 +492,11 @@ def _run_surface_to_column_op(
                 stitched = {}
                 for key, kind in output_specs:
                     lev_len = nlev + 1 if kind == "half" else nlev
-                    full_s = (*spatial_shape[:out_v_axis], lev_len, *spatial_shape[out_v_axis:])
+                    full_s = (
+                        *spatial_shape[:out_v_axis],
+                        lev_len,
+                        *spatial_shape[out_v_axis:],
+                    )
                     stitched[key] = np.empty(full_s, dtype=out_blk[key].dtype)
             out_dims_sel = (
                 *eff_spatial_dims[:out_v_axis],
@@ -519,16 +582,34 @@ def diagnose_gphpre_extended(
         )
 
     return _run_surface_to_column_op(
-        surface_pressure, extra_sfc=(), nlev=nlev, axis=axis, vertical_dim=vertical_dim,
-        half_level_dim=half_level_dim, chunks=chunks,
+        surface_pressure,
+        extra_sfc=(),
+        nlev=nlev,
+        axis=axis,
+        vertical_dim=vertical_dim,
+        half_level_dim=half_level_dim,
+        chunks=chunks,
         output_specs=(
-            ("presh", "half"), ("presf", "full"), ("delp", "full"), ("rdelp", "full"),
-            ("lnpr", "full"), ("alph", "full"), ("rtgr", "full"), ("rpre", "full"), ("rpp", "full"),
+            ("presh", "half"),
+            ("presf", "full"),
+            ("delp", "full"),
+            ("rdelp", "full"),
+            ("lnpr", "full"),
+            ("alph", "full"),
+            ("rtgr", "full"),
+            ("rpre", "full"),
+            ("rpp", "full"),
         ),
-        kernel=_kernel, operator="diagnose_gphpre_extended",
-        history_op="fullpos diagnose_gphpre_extended", resolved_constants=resolved_tc,
-        resolved_hd=resolved_hd, force_f64_out=True, max_mem=max_mem, clamp_low_ram=clamp_low_ram,
-        num_threads=num_threads, keep_attrs=keep_attrs,
+        kernel=_kernel,
+        operator="diagnose_gphpre_extended",
+        history_op="fullpos diagnose_gphpre_extended",
+        resolved_constants=resolved_tc,
+        resolved_hd=resolved_hd,
+        force_f64_out=True,
+        max_mem=max_mem,
+        clamp_low_ram=clamp_low_ram,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
     )
 
 
@@ -568,16 +649,33 @@ def diagnose_gpgrxyb(
         )
 
     return _run_surface_to_column_op(
-        surface_pressure, extra_sfc=(("prel", prel, "float"), ("prem", prem, "float")),
-        nlev=nlev, axis=axis, vertical_dim=vertical_dim, half_level_dim=None, chunks=chunks,
+        surface_pressure,
+        extra_sfc=(("prel", prel, "float"), ("prem", prem, "float")),
+        nlev=nlev,
+        axis=axis,
+        vertical_dim=vertical_dim,
+        half_level_dim=None,
+        chunks=chunks,
         output_specs=(
-            ("coefd", "full"), ("lnprl_der", "full"), ("lnprm_der", "full"),
-            ("coefa", "full"), ("coefapl", "full"), ("alphl_der", "full"),
-            ("alphm_der", "full"), ("alphpll_der", "full"), ("alphplm_der", "full"),
+            ("coefd", "full"),
+            ("lnprl_der", "full"),
+            ("lnprm_der", "full"),
+            ("coefa", "full"),
+            ("coefapl", "full"),
+            ("alphl_der", "full"),
+            ("alphm_der", "full"),
+            ("alphpll_der", "full"),
+            ("alphplm_der", "full"),
         ),
-        kernel=_kernel, operator="diagnose_gpgrxyb", history_op="fullpos diagnose_gpgrxyb",
-        resolved_constants=None, resolved_hd=resolved_hd, max_mem=max_mem,
-        clamp_low_ram=clamp_low_ram, num_threads=num_threads, keep_attrs=keep_attrs,
+        kernel=_kernel,
+        operator="diagnose_gpgrxyb",
+        history_op="fullpos diagnose_gpgrxyb",
+        resolved_constants=None,
+        resolved_hd=resolved_hd,
+        max_mem=max_mem,
+        clamp_low_ram=clamp_low_ram,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
     )
 
 
@@ -608,10 +706,15 @@ def diagnose_gpgrgeo(
     return run_multi_field_column_op(
         rt,
         full_items=(
-            ("rt", rt, "float"), ("rtl", rtl, "float"), ("rtm", rtm, "float"),
-            ("lnpr", lnpr, "float"), ("alph", alph, "float"),
-            ("lnprl_der", lnprl_der, "float"), ("lnprm_der", lnprm_der, "float"),
-            ("alphl_der", alphl_der, "float"), ("alphm_der", alphm_der, "float"),
+            ("rt", rt, "float"),
+            ("rtl", rtl, "float"),
+            ("rtm", rtm, "float"),
+            ("lnpr", lnpr, "float"),
+            ("alph", alph, "float"),
+            ("lnprl_der", lnprl_der, "float"),
+            ("lnprm_der", lnprm_der, "float"),
+            ("alphl_der", alphl_der, "float"),
+            ("alphm_der", alphm_der, "float"),
         ),
         half_items=(),
         sfc_items=(("orogl", orogl, "float"), ("orogm", orogm, "float")),
@@ -629,14 +732,25 @@ def diagnose_gpgrgeo(
             sfc["orogm"],
         ),
         output_specs=(
-            ("phihl", "half", "float"), ("phihm", "half", "float"),
-            ("phifl", "full", "float"), ("phifm", "full", "float"),
+            ("phihl", "half", "float"),
+            ("phihm", "half", "float"),
+            ("phifl", "full", "float"),
+            ("phifm", "full", "float"),
         ),
-        field_attrs=_HYBRID_DYN_FIELD_ATTRS, vertical_dim=vertical_dim,
-        half_level_dim=half_level_dim, axis=axis, chunks=chunks, n_fields=13,
-        operator="diagnose_gpgrgeo", history_op="fullpos diagnose_gpgrgeo",
-        resolved_constants=None, num_threads=num_threads, keep_attrs=keep_attrs,
-        budget=_active_budget(max_mem, clamp_low_ram), min_nlev=1, layout="col_lev",
+        field_attrs=_HYBRID_DYN_FIELD_ATTRS,
+        vertical_dim=vertical_dim,
+        half_level_dim=half_level_dim,
+        axis=axis,
+        chunks=chunks,
+        n_fields=13,
+        operator="diagnose_gpgrgeo",
+        history_op="fullpos diagnose_gpgrgeo",
+        resolved_constants=None,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=_active_budget(max_mem, clamp_low_ram),
+        min_nlev=1,
+        layout="col_lev",
     )
 
 
@@ -664,8 +778,11 @@ def diagnose_gpgrp(
     return run_multi_field_column_op(
         rt,
         full_items=(
-            ("rt", rt, "float"), ("rtl", rtl, "float"), ("rtm", rtm, "float"),
-            ("alph", alph, "float"), ("alphpll_der", alphpll_der, "float"),
+            ("rt", rt, "float"),
+            ("rtl", rtl, "float"),
+            ("rtm", rtm, "float"),
+            ("alph", alph, "float"),
+            ("alphpll_der", alphpll_der, "float"),
             ("alphplm_der", alphplm_der, "float"),
         ),
         half_items=(("phihl", phihl, "float"), ("phihm", phihm, "float")),
@@ -681,11 +798,20 @@ def diagnose_gpgrp(
             half["phihm"],
         ),
         output_specs=(("psgrtl", "full", "float"), ("psgrtm", "full", "float")),
-        field_attrs=_HYBRID_DYN_FIELD_ATTRS, vertical_dim=vertical_dim,
-        half_level_dim=half_level_dim, axis=axis, chunks=chunks, n_fields=10,
-        operator="diagnose_gpgrp", history_op="fullpos diagnose_gpgrp",
-        resolved_constants=None, num_threads=num_threads, keep_attrs=keep_attrs,
-        budget=_active_budget(max_mem, clamp_low_ram), min_nlev=1, layout="col_lev",
+        field_attrs=_HYBRID_DYN_FIELD_ATTRS,
+        vertical_dim=vertical_dim,
+        half_level_dim=half_level_dim,
+        axis=axis,
+        chunks=chunks,
+        n_fields=10,
+        operator="diagnose_gpgrp",
+        history_op="fullpos diagnose_gpgrp",
+        resolved_constants=None,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        budget=_active_budget(max_mem, clamp_low_ram),
+        min_nlev=1,
+        layout="col_lev",
     )
 
 
@@ -724,20 +850,28 @@ def _run_fused_geo_pgf(
     ak_arr, bk_arr = _resolve_hybrid_ab(
         t, ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients
     )
-    fn_name = "diagnose_pressure_gradient_force" if compute_pgf else "diagnose_geopotential_gradient"
+    fn_name = (
+        "diagnose_pressure_gradient_force"
+        if compute_pgf
+        else "diagnose_geopotential_gradient"
+    )
     native_fn = load_native_fn(fn_name)
     specs: tuple[tuple[str, str, str], ...] = (
-        ("psgrtl", "full", "float"),
-        ("psgrtm", "full", "float"),
-        ("phifl", "full", "float"),
-        ("phifm", "full", "float"),
-        ("phihl", "half", "float"),
-        ("phihm", "half", "float"),
-    ) if compute_pgf else (
-        ("phihl", "half", "float"),
-        ("phihm", "half", "float"),
-        ("phifl", "full", "float"),
-        ("phifm", "full", "float"),
+        (
+            ("psgrtl", "full", "float"),
+            ("psgrtm", "full", "float"),
+            ("phifl", "full", "float"),
+            ("phifm", "full", "float"),
+            ("phihl", "half", "float"),
+            ("phihm", "half", "float"),
+        )
+        if compute_pgf
+        else (
+            ("phihl", "half", "float"),
+            ("phihm", "half", "float"),
+            ("phifl", "full", "float"),
+            ("phifm", "full", "float"),
+        )
     )
 
     def _kernel(
@@ -830,13 +964,32 @@ def diagnose_geopotential_gradient(
 ) -> dict[str, Any]:
     """Fused single-pass ``GPHPRE + GPGRXYB + GPRCP + GPGRGEO`` geopotential gradient diagnostic."""
     return _run_fused_geo_pgf(
-        t, tl, tm, prel, prem, orogl, orogm,
-        ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients,
-        surface_pressure=surface_pressure, ps=ps, q=q, ql=ql, qm=qm,
-        vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis,
-        chunks=chunks, constants=constants, hd_constants=hd_constants,
-        max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
-        keep_attrs=keep_attrs, compute_pgf=False,
+        t,
+        tl,
+        tm,
+        prel,
+        prem,
+        orogl,
+        orogm,
+        ak=ak,
+        bk=bk,
+        hybrid_coefficients=hybrid_coefficients,
+        surface_pressure=surface_pressure,
+        ps=ps,
+        q=q,
+        ql=ql,
+        qm=qm,
+        vertical_dim=vertical_dim,
+        half_level_dim=half_level_dim,
+        axis=axis,
+        chunks=chunks,
+        constants=constants,
+        hd_constants=hd_constants,
+        max_mem=max_mem,
+        clamp_low_ram=clamp_low_ram,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        compute_pgf=False,
     )
 
 
@@ -870,13 +1023,32 @@ def diagnose_pressure_gradient_force(
 ) -> dict[str, Any]:
     """Fused single-pass ``GPHPRE + GPGRXYB + GPRCP + GPGRGEO + GPGRP`` PGF diagnostic."""
     return _run_fused_geo_pgf(
-        t, tl, tm, prel, prem, orogl, orogm,
-        ak=ak, bk=bk, hybrid_coefficients=hybrid_coefficients,
-        surface_pressure=surface_pressure, ps=ps, q=q, ql=ql, qm=qm,
-        vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis,
-        chunks=chunks, constants=constants, hd_constants=hd_constants,
-        max_mem=max_mem, clamp_low_ram=clamp_low_ram, num_threads=num_threads,
-        keep_attrs=keep_attrs, compute_pgf=True,
+        t,
+        tl,
+        tm,
+        prel,
+        prem,
+        orogl,
+        orogm,
+        ak=ak,
+        bk=bk,
+        hybrid_coefficients=hybrid_coefficients,
+        surface_pressure=surface_pressure,
+        ps=ps,
+        q=q,
+        ql=ql,
+        qm=qm,
+        vertical_dim=vertical_dim,
+        half_level_dim=half_level_dim,
+        axis=axis,
+        chunks=chunks,
+        constants=constants,
+        hd_constants=hd_constants,
+        max_mem=max_mem,
+        clamp_low_ram=clamp_low_ram,
+        num_threads=num_threads,
+        keep_attrs=keep_attrs,
+        compute_pgf=True,
     )
 
 
@@ -1007,7 +1179,9 @@ def diagnose_gppwc(
         or ps is not None
     )
     if ph_arg is not None and has_hybrid:
-        raise ValueError("diagnose_gppwc accepts either presh/half_pressures or hybrid inputs, not both")
+        raise ValueError(
+            "diagnose_gppwc accepts either presh/half_pressures or hybrid inputs, not both"
+        )
 
     if ph_arg is not None:
         out = run_multi_field_column_op(
@@ -1102,7 +1276,9 @@ def diagnose_gptco3(
         or ps is not None
     )
     if delp is not None and has_hybrid:
-        raise ValueError("diagnose_gptco3 accepts either delp or hybrid inputs, not both")
+        raise ValueError(
+            "diagnose_gptco3 accepts either delp or hybrid inputs, not both"
+        )
 
     if delp is not None:
         out = run_multi_field_column_op(
@@ -1168,7 +1344,14 @@ def diagnose_gptco3(
     return out["tco3"]
 
 
-def _flatten_sfc_meta(ps: Any) -> tuple[np.ndarray | None, tuple[str, ...] | None, dict[str, Any] | None, tuple[int, ...] | None]:
+def _flatten_sfc_meta(
+    ps: Any,
+) -> tuple[
+    np.ndarray | None,
+    tuple[str, ...] | None,
+    dict[str, Any] | None,
+    tuple[int, ...] | None,
+]:
     if ps is None:
         return None, None, None, None
     if is_dataarray(ps):
@@ -1257,11 +1440,17 @@ class StreamingColumnTracerAccumulator:
         input_itemsize: int = 8,
         vertical_axis: int | None = None,
     ) -> StreamingColumnTracerAccumulator:
-        ps_norm = normalize_surface_pressure_to_pa(ps, allow_lnsp=True, update_attrs=True)
+        ps_norm = normalize_surface_pressure_to_pa(
+            ps, allow_lnsp=True, update_attrs=True
+        )
         ps_flat, dims, coords, shape = _flatten_sfc_meta(ps_norm)
         assert ps_flat is not None
-        ak_arr = np.ascontiguousarray(_extract_eager_array(ak), dtype=np.float64).reshape(-1)
-        bk_arr = np.ascontiguousarray(_extract_eager_array(bk), dtype=np.float64).reshape(-1)
+        ak_arr = np.ascontiguousarray(
+            _extract_eager_array(ak), dtype=np.float64
+        ).reshape(-1)
+        bk_arr = np.ascontiguousarray(
+            _extract_eager_array(bk), dtype=np.float64
+        ).reshape(-1)
         tc = coerce_constants(constants)
         rs_cls = load_native_fn("StreamingColumnTracerAccumulator")
         rs_obj = rs_cls.hybrid(

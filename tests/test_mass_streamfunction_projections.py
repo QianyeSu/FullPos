@@ -180,17 +180,29 @@ def test_rotated_latlon_rotation_invariant_area_and_streamfunction(
     [
         lambda: albers_grid(nx=10, ny=8, dx=80_000.0, lat1=25.0, lat2=45.0, lon0=100.0),
         lambda: laea_grid(nx=10, ny=8, dx=80_000.0, lat0=40.0, lon0=15.0),
-        lambda: transverse_mercator_grid(nx=10, ny=8, dx=80_000.0, lat0=35.0, lon0=10.0),
+        lambda: transverse_mercator_grid(
+            nx=10, ny=8, dx=80_000.0, lat0=35.0, lon0=10.0
+        ),
         lambda: lambert_conformal_grid(
             nx=10, ny=8, dx=80_000.0, dy=80_000.0, lat1=30.0, lat2=50.0, lon0=-95.0
         ),
-        lambda: mercator_grid(nx=10, ny=8, dx=80_000.0, dy=80_000.0, lat_ts=0.0, lon0=0.0),
+        lambda: mercator_grid(
+            nx=10, ny=8, dx=80_000.0, dy=80_000.0, lat_ts=0.0, lon0=0.0
+        ),
         lambda: polar_stereographic_grid(
-            nx=10, ny=8, dx=80_000.0, dy=80_000.0, north_pole=True, lat_ts=60.0, lon0=0.0
+            nx=10,
+            ny=8,
+            dx=80_000.0,
+            dy=80_000.0,
+            north_pole=True,
+            lat_ts=60.0,
+            lon0=0.0,
         ),
     ],
 )
-def test_projected_grid_custom_radius_linear_scaling_and_steradians(grid_factory) -> None:
+def test_projected_grid_custom_radius_linear_scaling_and_steradians(
+    grid_factory,
+) -> None:
     if not _HAS_NATIVE:
         pytest.skip("native extension unavailable")
 
@@ -256,7 +268,9 @@ def test_projected_grid_custom_radius_linear_scaling_and_steradians(grid_factory
         radius=custom_radius,
         below_surface="clamp",
     )
-    np.testing.assert_allclose(psi_custom, psi_curv, rtol=1e-12, atol=1e-8, equal_nan=True)
+    np.testing.assert_allclose(
+        psi_custom, psi_curv, rtol=1e-12, atol=1e-8, equal_nan=True
+    )
 
 
 def test_projected_ellipsoid_authalic_radius_uses_semi_axes() -> None:
@@ -311,7 +325,9 @@ def test_irregular_latlon_global_and_regional_periodicity() -> None:
             target_pressures=targets,
             below_surface="clamp",
         )
-        expected_g = 2.0 * math.pi * EARTH_RADIUS_ECMWF * np.cos(np.deg2rad(ax_g)) * 100_000.0
+        expected_g = (
+            2.0 * math.pi * EARTH_RADIUS_ECMWF * np.cos(np.deg2rad(ax_g)) * 100_000.0
+        )
         np.testing.assert_allclose(psi_g[0], expected_g, rtol=1e-12, atol=1e-6)
 
     # Regional longitude grids must integrate over their true span, never wrapping to 360.0 deg

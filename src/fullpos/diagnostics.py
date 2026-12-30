@@ -96,18 +96,28 @@ def doctor() -> dict:
 
     info = backend_info()
     standalone = bool(info.get("standalone")) and bool(info.get("native_available"))
-    standalone_note = "standalone Pure-Rust extension (no external native libraries required)"
+    standalone_note = (
+        "standalone Pure-Rust extension (no external native libraries required)"
+    )
     checks = [
         _check(
             "native prefix exists",
             standalone or bool(info["native_prefix_exists"]),
-            info["native_prefix"] if info["native_prefix_exists"] else (standalone_note if standalone else info["native_prefix"]),
+            info["native_prefix"]
+            if info["native_prefix_exists"]
+            else (standalone_note if standalone else info["native_prefix"]),
         ),
-        _check("native module importable", bool(info["native_available"]), info.get("import_error")),
+        _check(
+            "native module importable",
+            bool(info["native_available"]),
+            info.get("import_error"),
+        ),
         _check(
             "native runtime directory exists",
             standalone or bool(info["native_runtime_dir_exists"]),
-            info["native_runtime_dir"] if info["native_runtime_dir_exists"] else (standalone_note if standalone else info["native_runtime_dir"]),
+            info["native_runtime_dir"]
+            if info["native_runtime_dir_exists"]
+            else (standalone_note if standalone else info["native_runtime_dir"]),
         ),
         _check(
             "required native libraries present",

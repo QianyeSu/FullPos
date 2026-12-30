@@ -74,7 +74,9 @@ def _rewrite_fpw_metadata_with_valid_checksums(
 
     meta = json.loads(raw[meta_offset : meta_offset + meta_len].decode("utf-8"))
     mutator(meta)
-    new_meta_bytes = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    new_meta_bytes = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode(
+        "utf-8"
+    )
 
     arrays_blob = raw[row_ptr_offset:]
     new_meta_len = len(new_meta_bytes)
@@ -190,7 +192,9 @@ def test_cumulative_budget_blocks_many_small_arrays(tmp_path: Path) -> None:
 
     chunk = np.zeros(1024 * 1024, dtype=np.uint8)  # 1 MiB each
     method_kwargs = {f"m{i}": chunk for i in range(10)}  # 10 MiB
-    weight_metadata = {f"w{i}": chunk for i in range(10)}  # +10 MiB = 20 MiB > 16 MiB default
+    weight_metadata = {
+        f"w{i}": chunk for i in range(10)
+    }  # +10 MiB = 20 MiB > 16 MiB default
 
     write_fpw(
         fpw_path,
@@ -210,7 +214,9 @@ def test_cumulative_budget_blocks_many_small_arrays(tmp_path: Path) -> None:
         fullpos_version="0.8.0",
     )
 
-    with pytest.raises(ValueError, match="remaining decompression budget.*max_metadata_bytes="):
+    with pytest.raises(
+        ValueError, match="remaining decompression budget.*max_metadata_bytes="
+    ):
         fullpos.load_weights(fpw_path, mmap=True, verify_checksum=True)
 
     rg = fullpos.load_weights(
@@ -251,7 +257,9 @@ def test_zlib_stream_exceeding_declared_shape_rejected(tmp_path: Path) -> None:
         fullpos_version="0.8.0",
     )
 
-    bomb_b64 = base64.b64encode(zlib.compress(b"\x00" * (4 * 1024 * 1024), level=9)).decode("ascii")
+    bomb_b64 = base64.b64encode(
+        zlib.compress(b"\x00" * (4 * 1024 * 1024), level=9)
+    ).decode("ascii")
 
     # Declare shape=[10000] so the compact 5.4 KiB base64 stream passes the encoded-length cap
     # and directly exercises bounded zlib decompression against a 4 MiB expansion.
@@ -266,7 +274,9 @@ def test_zlib_stream_exceeding_declared_shape_rejected(tmp_path: Path) -> None:
 
     tracemalloc.start()
     try:
-        with pytest.raises(ValueError, match="exceeded declared size|malformed|mismatch"):
+        with pytest.raises(
+            ValueError, match="exceeded declared size|malformed|mismatch"
+        ):
             fullpos.load_weights(bomb_path, mmap=True, verify_checksum=True)
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
@@ -275,7 +285,9 @@ def test_zlib_stream_exceeding_declared_shape_rejected(tmp_path: Path) -> None:
     assert peak_bytes < 2 * 1024 * 1024
 
 
-def test_empty_arrays_roundtrip_and_empty_shape_zip_bomb_rejected(tmp_path: Path) -> None:
+def test_empty_arrays_roundtrip_and_empty_shape_zip_bomb_rejected(
+    tmp_path: Path,
+) -> None:
     src_grid = _minimal_ll_grid()
     tgt_grid = _minimal_ll_grid()
     row_ptr, col_idx, weights = _minimal_csr()
@@ -311,7 +323,9 @@ def test_empty_arrays_roundtrip_and_empty_shape_zip_bomb_rejected(tmp_path: Path
 
     # Shape [0] with a compact non-empty zlib stream (60 base64 chars <= encoded cap)
     # must pass the base64 cap and never pass max_length=0 (unbounded) to zlib.
-    bomb_b64 = base64.b64encode(zlib.compress(b"\x00" * (32 * 1024), level=9)).decode("ascii")
+    bomb_b64 = base64.b64encode(zlib.compress(b"\x00" * (32 * 1024), level=9)).decode(
+        "ascii"
+    )
 
     def _inject_empty_bomb(meta: dict[str, Any]) -> None:
         meta["weight_metadata"]["empty_2d"] = {
@@ -320,11 +334,15 @@ def test_empty_arrays_roundtrip_and_empty_shape_zip_bomb_rejected(tmp_path: Path
             "shape": [0],
         }
 
-    _rewrite_fpw_metadata_with_valid_checksums(empty_path, bomb_path, _inject_empty_bomb)
+    _rewrite_fpw_metadata_with_valid_checksums(
+        empty_path, bomb_path, _inject_empty_bomb
+    )
 
     tracemalloc.start()
     try:
-        with pytest.raises(ValueError, match="exceeded declared size|malformed|mismatch"):
+        with pytest.raises(
+            ValueError, match="exceeded declared size|malformed|mismatch"
+        ):
             fullpos.load_weights(bomb_path, mmap=True, verify_checksum=True)
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
@@ -336,19 +354,73 @@ def test_empty_arrays_roundtrip_and_empty_shape_zip_bomb_rejected(tmp_path: Path
 @pytest.mark.parametrize(
     "bad_spec",
     [
-        {"__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))["__ndarray_zlib__"], "dtype": "object", "shape": [1]},
-        {"__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))["__ndarray_zlib__"], "dtype": "O", "shape": [1]},
-        {"__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))["__ndarray_zlib__"], "dtype": "U1", "shape": [1]},
-        {"__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))["__ndarray_zlib__"], "dtype": "V4", "shape": [1]},
-        {"__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))["__ndarray_zlib__"], "dtype": 123, "shape": [4]},
-        {"__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))["__ndarray_zlib__"], "dtype": "uint8", "shape": [-1]},
-        {"__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))["__ndarray_zlib__"], "dtype": "uint8", "shape": [True]},
-        {"__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))["__ndarray_zlib__"], "dtype": "uint8", "shape": [2.5]},
+        {
+            "__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))[
+                "__ndarray_zlib__"
+            ],
+            "dtype": "object",
+            "shape": [1],
+        },
+        {
+            "__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))[
+                "__ndarray_zlib__"
+            ],
+            "dtype": "O",
+            "shape": [1],
+        },
+        {
+            "__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))[
+                "__ndarray_zlib__"
+            ],
+            "dtype": "U1",
+            "shape": [1],
+        },
+        {
+            "__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))[
+                "__ndarray_zlib__"
+            ],
+            "dtype": "V4",
+            "shape": [1],
+        },
+        {
+            "__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))[
+                "__ndarray_zlib__"
+            ],
+            "dtype": 123,
+            "shape": [4],
+        },
+        {
+            "__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))[
+                "__ndarray_zlib__"
+            ],
+            "dtype": "uint8",
+            "shape": [-1],
+        },
+        {
+            "__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))[
+                "__ndarray_zlib__"
+            ],
+            "dtype": "uint8",
+            "shape": [True],
+        },
+        {
+            "__ndarray_zlib__": _encode_ndarray(np.zeros(4, dtype=np.uint8))[
+                "__ndarray_zlib__"
+            ],
+            "dtype": "uint8",
+            "shape": [2.5],
+        },
         {"__ndarray_zlib__": "!!!not-base64!!!", "dtype": "uint8", "shape": [4]},
-        {"__ndarray_zlib__": base64.b64encode(b"not-zlib").decode("ascii"), "dtype": "uint8", "shape": [4]},
+        {
+            "__ndarray_zlib__": base64.b64encode(b"not-zlib").decode("ascii"),
+            "dtype": "uint8",
+            "shape": [4],
+        },
     ],
 )
-def test_decode_ndarray_rejects_invalid_dtype_shape_and_streams(bad_spec: dict[str, Any]) -> None:
+def test_decode_ndarray_rejects_invalid_dtype_shape_and_streams(
+    bad_spec: dict[str, Any],
+) -> None:
     with pytest.raises(ValueError):
         _decode_ndarray(bad_spec)
 
@@ -514,7 +586,9 @@ def test_oversized_raw_json_metadata_rejected_before_read(tmp_path: Path) -> Non
 
     tracemalloc.start()
     try:
-        with pytest.raises(ValueError, match="raw JSON metadata size.*max_metadata_bytes="):
+        with pytest.raises(
+            ValueError, match="raw JSON metadata size.*max_metadata_bytes="
+        ):
             fullpos.load_weights(
                 bloated_path,
                 mmap=True,
@@ -543,11 +617,12 @@ def test_truncated_zlib_stream_rejected_without_unbounded_flush() -> None:
 
     tracemalloc.start()
     try:
-        with pytest.raises(ValueError, match="exceeded declared size|malformed|mismatch"):
+        with pytest.raises(
+            ValueError, match="exceeded declared size|malformed|mismatch"
+        ):
             _decode_ndarray(spec)
         _, peak_bytes = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
     assert peak_bytes < 512 * 1024
-

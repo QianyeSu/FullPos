@@ -42,20 +42,28 @@ def _load_vert_cases() -> dict[str, Any]:
     return load_golden_fixture(VERT_FIXTURE_PATH)["cases"]
 
 
-def _col_grid(arr_2d: list[list[float]], nlev: int, ny: int, nx: int, dt: np.dtype) -> np.ndarray:
+def _col_grid(
+    arr_2d: list[list[float]], nlev: int, ny: int, nx: int, dt: np.dtype
+) -> np.ndarray:
     a = np.asarray(arr_2d, dtype=np.float64)
     return np.ascontiguousarray(np.moveaxis(a, 0, -1).reshape(nlev, ny, nx), dtype=dt)
 
 
 def _surf_grid(arr_1d: list[float], ny: int, nx: int, dt: np.dtype) -> np.ndarray:
-    return np.ascontiguousarray(np.asarray(arr_1d, dtype=np.float64).reshape(ny, nx), dtype=dt)
+    return np.ascontiguousarray(
+        np.asarray(arr_1d, dtype=np.float64).reshape(ny, nx), dtype=dt
+    )
 
 
-def _from_golden_3d(arr_2d: list[list[float]], nout: int, ny: int = 2, nx: int = 3) -> np.ndarray:
+def _from_golden_3d(
+    arr_2d: list[list[float]], nout: int, ny: int = 2, nx: int = 3
+) -> np.ndarray:
     return np.asarray(arr_2d, dtype=np.float64).T.reshape(nout, ny, nx)
 
 
-def _build_vertical_dataset(xr: Any, case: dict[str, Any], dt: np.dtype) -> tuple[Any, Any, np.ndarray, np.ndarray]:
+def _build_vertical_dataset(
+    xr: Any, case: dict[str, Any], dt: np.dtype
+) -> tuple[Any, Any, np.ndarray, np.ndarray]:
     ak = np.asarray(case["ak"], dtype=np.float64)
     bk = np.asarray(case["bk"], dtype=np.float64)
     ncol = int(case["ncol"])
@@ -72,14 +80,46 @@ def _build_vertical_dataset(xr: Any, case: dict[str, Any], dt: np.dtype) -> tupl
     }
     ds = xr.Dataset(
         {
-            "t": (("hybrid", "latitude", "longitude"), _col_grid(case["t"], nlev, ny, nx, dt), {"units": "K", **grib_attrs}),
-            "q": (("hybrid", "latitude", "longitude"), _col_grid(case["q"], nlev, ny, nx, dt), {"units": "kg kg-1", **grib_attrs}),
-            "ql": (("hybrid", "latitude", "longitude"), _col_grid(case["ql"], nlev, ny, nx, dt), {"units": "kg kg-1", **grib_attrs}),
-            "qi": (("hybrid", "latitude", "longitude"), _col_grid(case["qi"], nlev, ny, nx, dt), {"units": "kg kg-1", **grib_attrs}),
-            "u": (("hybrid", "latitude", "longitude"), _col_grid(case["u"], nlev, ny, nx, dt), {"units": "m s-1", **grib_attrs}),
-            "v": (("hybrid", "latitude", "longitude"), _col_grid(case["v"], nlev, ny, nx, dt), {"units": "m s-1", **grib_attrs}),
-            "sp": (("latitude", "longitude"), _surf_grid(case["ps"], ny, nx, dt), {"units": "Pa"}),
-            "z": (("latitude", "longitude"), _surf_grid(case["orog_geopotential"], ny, nx, dt), {"units": "m2 s-2"}),
+            "t": (
+                ("hybrid", "latitude", "longitude"),
+                _col_grid(case["t"], nlev, ny, nx, dt),
+                {"units": "K", **grib_attrs},
+            ),
+            "q": (
+                ("hybrid", "latitude", "longitude"),
+                _col_grid(case["q"], nlev, ny, nx, dt),
+                {"units": "kg kg-1", **grib_attrs},
+            ),
+            "ql": (
+                ("hybrid", "latitude", "longitude"),
+                _col_grid(case["ql"], nlev, ny, nx, dt),
+                {"units": "kg kg-1", **grib_attrs},
+            ),
+            "qi": (
+                ("hybrid", "latitude", "longitude"),
+                _col_grid(case["qi"], nlev, ny, nx, dt),
+                {"units": "kg kg-1", **grib_attrs},
+            ),
+            "u": (
+                ("hybrid", "latitude", "longitude"),
+                _col_grid(case["u"], nlev, ny, nx, dt),
+                {"units": "m s-1", **grib_attrs},
+            ),
+            "v": (
+                ("hybrid", "latitude", "longitude"),
+                _col_grid(case["v"], nlev, ny, nx, dt),
+                {"units": "m s-1", **grib_attrs},
+            ),
+            "sp": (
+                ("latitude", "longitude"),
+                _surf_grid(case["ps"], ny, nx, dt),
+                {"units": "Pa"},
+            ),
+            "z": (
+                ("latitude", "longitude"),
+                _surf_grid(case["orog_geopotential"], ny, nx, dt),
+                {"units": "m2 s-2"},
+            ),
         },
         coords=coords,
         attrs=grib_attrs,
@@ -115,16 +155,28 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
 
     # 1. Pressure-level PP chain (PPQ, PPT, PPUV, PPGEOP)
     p_mono = fp.vertical_interpolate(
-        ds, target="pressure", levels=plevs, variables=["t", "q", "u", "v"],
-        source_orography=ds["z"], auto_stream=False,
+        ds,
+        target="pressure",
+        levels=plevs,
+        variables=["t", "q", "u", "v"],
+        source_orography=ds["z"],
+        auto_stream=False,
     )
     p_str = fp.vertical_interpolate(
-        ds_lazy, target="pressure", levels=plevs, variables=["t", "q", "u", "v"],
-        source_orography=ds_lazy["z"], chunks={"latitude": 1}, auto_stream=True,
+        ds_lazy,
+        target="pressure",
+        levels=plevs,
+        variables=["t", "q", "u", "v"],
+        source_orography=ds_lazy["z"],
+        chunks={"latitude": 1},
+        auto_stream=True,
     )
     with fp.resource_budget(max_mem=2048):
         p_bud = fp.vertical_interpolate(
-            ds_lazy, target="pressure", levels=plevs, variables=["t", "q", "u", "v"],
+            ds_lazy,
+            target="pressure",
+            levels=plevs,
+            variables=["t", "q", "u", "v"],
             source_orography=ds_lazy["z"],
         )
 
@@ -136,23 +188,38 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     ):
         exp = _from_golden_3d(golden[gkey], nplev)
         np.testing.assert_allclose(p_mono[var].values, exp, rtol=rtol, atol=atol_v)
-        np.testing.assert_allclose(p_str[var].values, p_mono[var].values, rtol=rtol, atol=atol_v)
-        np.testing.assert_allclose(p_bud[var].values, p_mono[var].values, rtol=rtol, atol=atol_v)
+        np.testing.assert_allclose(
+            p_str[var].values, p_mono[var].values, rtol=rtol, atol=atol_v
+        )
+        np.testing.assert_allclose(
+            p_bud[var].values, p_mono[var].values, rtol=rtol, atol=atol_v
+        )
 
     z_mono = fp.diagnose_geopotential(
-        ds["t"], levels=plevs, surface_pressure=ds["sp"],
-        orography_geopotential=ds["z"], specific_humidity=ds["q"],
-        hybrid_coefficients=(ak, bk), auto_stream=False,
+        ds["t"],
+        levels=plevs,
+        surface_pressure=ds["sp"],
+        orography_geopotential=ds["z"],
+        specific_humidity=ds["q"],
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
     )
     z_str = fp.diagnose_geopotential(
-        ds_lazy["t"], levels=plevs, surface_pressure=ds_lazy["sp"],
-        orography_geopotential=ds_lazy["z"], specific_humidity=ds_lazy["q"],
-        hybrid_coefficients=(ak, bk), chunks={"latitude": 1}, auto_stream=True,
+        ds_lazy["t"],
+        levels=plevs,
+        surface_pressure=ds_lazy["sp"],
+        orography_geopotential=ds_lazy["z"],
+        specific_humidity=ds_lazy["q"],
+        hybrid_coefficients=(ak, bk),
+        chunks={"latitude": 1},
+        auto_stream=True,
     )
     atol_z = 2.0 if is_f32 else 1e-6
     np.testing.assert_allclose(
-        z_mono.values, _from_golden_3d(golden["ppgeop"], nplev),
-        rtol=rtol, atol=atol_z,
+        z_mono.values,
+        _from_golden_3d(golden["ppgeop"], nplev),
+        rtol=rtol,
+        atol=atol_z,
     )
     np.testing.assert_allclose(z_str.values, z_mono.values, rtol=rtol, atol=atol_z)
 
@@ -160,62 +227,110 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     for qnh_flag, gkey in ((False, "pppmer_msl"), (True, "pppmer_qnh")):
         exp_msl = np.asarray(golden[gkey], dtype=np.float64).reshape(ny, nx)
         msl_mono = fp.diagnose_msl(
-            ds["sp"], orography_geopotential=ds["z"], temperature=ds["t"],
-            hybrid_coefficients=(ak, bk), qnh=qnh_flag,
+            ds["sp"],
+            orography_geopotential=ds["z"],
+            temperature=ds["t"],
+            hybrid_coefficients=(ak, bk),
+            qnh=qnh_flag,
         )
         msl_str = fp.diagnose_msl(
-            ds_lazy["sp"], orography_geopotential=ds_lazy["z"], temperature=ds_lazy["t"],
-            hybrid_coefficients=(ak, bk), qnh=qnh_flag, chunks={"latitude": 1},
+            ds_lazy["sp"],
+            orography_geopotential=ds_lazy["z"],
+            temperature=ds_lazy["t"],
+            hybrid_coefficients=(ak, bk),
+            qnh=qnh_flag,
+            chunks={"latitude": 1},
         )
         atol_p = 5.0 if is_f32 else 1e-4
         np.testing.assert_allclose(msl_mono.values, exp_msl, rtol=rtol, atol=atol_p)
-        np.testing.assert_allclose(msl_str.values, msl_mono.values, rtol=rtol, atol=atol_p)
+        np.testing.assert_allclose(
+            msl_str.values, msl_mono.values, rtol=rtol, atol=atol_p
+        )
 
     # 3. Tropopause (TROPLEV thermal + humidity)
     ps_grid = ds["sp"].values.astype(np.float64)
     p_half_grid = ak[:, None, None] + bk[:, None, None] * ps_grid[None, :, :]
     p_full_grid = 0.5 * (p_half_grid[:-1] + p_half_grid[1:])
     t_grid = ds["t"].values.astype(np.float64)
-    for method_name, gkey in (("troplev", "troplev_thermal_1idx"), ("humidity", "troplev_humidity_1idx")):
+    for method_name, gkey in (
+        ("troplev", "troplev_thermal_1idx"),
+        ("humidity", "troplev_humidity_1idx"),
+    ):
         exp_idx = np.asarray(golden[gkey], dtype=np.int32).reshape(ny, nx)
         tr_mono = fp.diagnose_tropopause(
-            ds["t"], surface_pressure=ds["sp"], specific_humidity=ds["q"],
+            ds["t"],
+            surface_pressure=ds["sp"],
+            specific_humidity=ds["q"],
             orography_geopotential=ds["z"],
-            hybrid_coefficients=(ak, bk), method=method_name, auto_stream=False,
+            hybrid_coefficients=(ak, bk),
+            method=method_name,
+            auto_stream=False,
         )
         tr_str = fp.diagnose_tropopause(
-            ds_lazy["t"], surface_pressure=ds_lazy["sp"], specific_humidity=ds_lazy["q"],
+            ds_lazy["t"],
+            surface_pressure=ds_lazy["sp"],
+            specific_humidity=ds_lazy["q"],
             orography_geopotential=ds_lazy["z"],
-            hybrid_coefficients=(ak, bk), method=method_name, chunks={"latitude": 1}, auto_stream=True,
+            hybrid_coefficients=(ak, bk),
+            method=method_name,
+            chunks={"latitude": 1},
+            auto_stream=True,
         )
         np.testing.assert_array_equal(tr_mono["level_index"].values, exp_idx)
         np.testing.assert_array_equal(tr_str["level_index"].values, exp_idx)
         exp_p = np.take_along_axis(p_full_grid, (exp_idx - 1)[None, :, :], axis=0)[0]
         exp_t = np.take_along_axis(t_grid, (exp_idx - 1)[None, :, :], axis=0)[0]
-        np.testing.assert_allclose(tr_mono["pressure"].values, exp_p, rtol=rtol, atol=1e-6)
-        np.testing.assert_allclose(tr_mono["temperature"].values, exp_t, rtol=rtol, atol=1e-8)
+        np.testing.assert_allclose(
+            tr_mono["pressure"].values, exp_p, rtol=rtol, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            tr_mono["temperature"].values, exp_t, rtol=rtol, atol=1e-8
+        )
         for k in ("pressure", "temperature", "geopotential", "height"):
-            np.testing.assert_allclose(tr_str[k].values, tr_mono[k].values, rtol=rtol, atol=1e-6)
+            np.testing.assert_allclose(
+                tr_str[k].values, tr_mono[k].values, rtol=rtol, atol=1e-6
+            )
 
     # 4. CAPE / CIN (FPCINCAPE surface parcel, zero entrainment)
     cc_mono = fp.diagnose_cape_cin(
-        ds["t"], ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk),
-        parcel="surface", entrainment=0.0, auto_stream=False,
+        ds["t"],
+        ds["q"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        parcel="surface",
+        entrainment=0.0,
+        auto_stream=False,
     )
     cc_str = fp.diagnose_cape_cin(
-        ds_lazy["t"], ds_lazy["q"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk),
-        parcel="surface", entrainment=0.0, chunks={"latitude": 1}, auto_stream=True,
+        ds_lazy["t"],
+        ds_lazy["q"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        parcel="surface",
+        entrainment=0.0,
+        chunks={"latitude": 1},
+        auto_stream=True,
     )
     exp_cape = np.asarray(golden["fpcincape"]["cape"], dtype=np.float64).reshape(ny, nx)
     exp_cin = np.asarray(golden["fpcincape"]["cin"], dtype=np.float64).reshape(ny, nx)
-    exp_lcl = np.asarray(golden["fpcincape"]["klcl_1idx"], dtype=np.int32).reshape(ny, nx)
-    exp_lfc = np.asarray(golden["fpcincape"]["kfcl_1idx"], dtype=np.int32).reshape(ny, nx)
-    exp_el = np.asarray(golden["fpcincape"]["klnb_1idx"], dtype=np.int32).reshape(ny, nx)
+    exp_lcl = np.asarray(golden["fpcincape"]["klcl_1idx"], dtype=np.int32).reshape(
+        ny, nx
+    )
+    exp_lfc = np.asarray(golden["fpcincape"]["kfcl_1idx"], dtype=np.int32).reshape(
+        ny, nx
+    )
+    exp_el = np.asarray(golden["fpcincape"]["klnb_1idx"], dtype=np.int32).reshape(
+        ny, nx
+    )
     atol_e = 5.0 if is_f32 else 1e-6
     np.testing.assert_allclose(cc_mono["cape"].values, exp_cape, rtol=rtol, atol=atol_e)
-    np.testing.assert_allclose(cc_str["cape"].values, cc_mono["cape"].values, rtol=rtol, atol=atol_e)
+    np.testing.assert_allclose(
+        cc_str["cape"].values, cc_mono["cape"].values, rtol=rtol, atol=atol_e
+    )
     np.testing.assert_allclose(cc_mono["cin"].values, exp_cin, rtol=rtol, atol=atol_e)
-    np.testing.assert_allclose(cc_str["cin"].values, cc_mono["cin"].values, rtol=rtol, atol=atol_e)
+    np.testing.assert_allclose(
+        cc_str["cin"].values, cc_mono["cin"].values, rtol=rtol, atol=atol_e
+    )
     np.testing.assert_array_equal(cc_mono["lcl_level"].values, exp_lcl)
     np.testing.assert_array_equal(cc_str["lcl_level"].values, exp_lcl)
     np.testing.assert_array_equal(cc_mono["lfc_level"].values, exp_lfc)
@@ -223,21 +338,38 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     np.testing.assert_array_equal(cc_mono["el_level"].values, exp_el)
     np.testing.assert_array_equal(cc_str["el_level"].values, exp_el)
     for k in ("lcl_pressure", "lfc_pressure", "el_pressure"):
-        np.testing.assert_allclose(cc_str[k].values, cc_mono[k].values, rtol=rtol, atol=1e-2 if is_f32 else 1e-6, equal_nan=True)
+        np.testing.assert_allclose(
+            cc_str[k].values,
+            cc_mono[k].values,
+            rtol=rtol,
+            atol=1e-2 if is_f32 else 1e-6,
+            equal_nan=True,
+        )
 
     # 5. Wet-bulb potential temperature (PPTHPW)
     thpw_mono = fp.diagnose_wet_bulb_potential_temperature(
-        ds["t"], ds["q"], surface_pressure=ds["sp"], hybrid_coefficients=(ak, bk),
-        ql=ds["ql"], qi=ds["qi"],
+        ds["t"],
+        ds["q"],
+        surface_pressure=ds["sp"],
+        hybrid_coefficients=(ak, bk),
+        ql=ds["ql"],
+        qi=ds["qi"],
     )
     thpw_str = fp.diagnose_wet_bulb_potential_temperature(
-        ds_lazy["t"], ds_lazy["q"], surface_pressure=ds_lazy["sp"], hybrid_coefficients=(ak, bk),
-        ql=ds_lazy["ql"], qi=ds_lazy["qi"], chunks={"latitude": 1},
+        ds_lazy["t"],
+        ds_lazy["q"],
+        surface_pressure=ds_lazy["sp"],
+        hybrid_coefficients=(ak, bk),
+        ql=ds_lazy["ql"],
+        qi=ds_lazy["qi"],
+        chunks={"latitude": 1},
     )
     exp_thpw = _from_golden_3d(golden["ppthpw"], nlev)
     atol_tw = 2e-2 if is_f32 else 1e-8
     np.testing.assert_allclose(thpw_mono.values, exp_thpw, rtol=rtol, atol=atol_tw)
-    np.testing.assert_allclose(thpw_str.values, thpw_mono.values, rtol=rtol, atol=atol_tw)
+    np.testing.assert_allclose(
+        thpw_str.values, thpw_mono.values, rtol=rtol, atol=atol_tw
+    )
 
     # 6. PPLTW + FPPS isothermal target pressure & PPLTETA / PPLETA / PPLTP (float64 native contracts)
     t_col = np.asarray(case["t"], dtype=np.float64)
@@ -249,42 +381,78 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
     oro2_1d = np.asarray(case["target_orog_geopotential"], dtype=np.float64)
 
     t_pp_nat = vn.pressure_ppt(
-        np.ascontiguousarray(t_col, dtype=dt), ak, bk, ps_1d, np.asarray(plevs, dtype=np.float64)
+        np.ascontiguousarray(t_col, dtype=dt),
+        ak,
+        bk,
+        ps_1d,
+        np.asarray(plevs, dtype=np.float64),
     )
     np.testing.assert_allclose(
-        t_pp_nat, np.asarray(golden["ppt"], dtype=np.float64), rtol=rtol, atol=2e-2 if is_f32 else 1e-8
+        t_pp_nat,
+        np.asarray(golden["ppt"], dtype=np.float64),
+        rtol=rtol,
+        atol=2e-2 if is_f32 else 1e-8,
     )
 
     tw_pres = vn.temperature_pressures(t_col, ak, bk, ps_1d, [case["isotherm_temp_k"]])
     np.testing.assert_allclose(
-        tw_pres[:, 0], np.asarray(golden["ppltw_pres"], dtype=np.float64), rtol=1e-10, atol=1e-6
+        tw_pres[:, 0],
+        np.asarray(golden["ppltw_pres"], dtype=np.float64),
+        rtol=1e-10,
+        atol=1e-6,
     )
 
     eta_pres = vn.eta_pressures(ak, bk, ps_1d, case["eta_levels"])
     np.testing.assert_allclose(
-        eta_pres, np.asarray(golden["ppleta_presf"], dtype=np.float64), rtol=1e-12, atol=1e-9
+        eta_pres,
+        np.asarray(golden["ppleta_presf"], dtype=np.float64),
+        rtol=1e-12,
+        atol=1e-9,
     )
 
-    th_pres = vn.theta_pressures(t_col, ak, bk, ps_1d, [case["theta_target_k"]], specific_humidity=q_col)
+    th_pres = vn.theta_pressures(
+        t_col, ak, bk, ps_1d, [case["theta_target_k"]], specific_humidity=q_col
+    )
     np.testing.assert_allclose(
-        th_pres[:, 0], np.asarray(golden["pplteta_pres"], dtype=np.float64), rtol=1e-10, atol=1e-6
+        th_pres[:, 0],
+        np.asarray(golden["pplteta_pres"], dtype=np.float64),
+        rtol=1e-10,
+        atol=1e-6,
     )
 
     pv_pres = vn.potential_vorticity_pressures(
-        np.asarray(case["pv_monotone"], dtype=np.float64), ak, bk, ps_1d,
-        np.asarray(case["coriolis"], dtype=np.float64), [case["pv_target_pvu"]],
+        np.asarray(case["pv_monotone"], dtype=np.float64),
+        ak,
+        bk,
+        ps_1d,
+        np.asarray(case["coriolis"], dtype=np.float64),
+        [case["pv_target_pvu"]],
     )
     np.testing.assert_allclose(
-        pv_pres[:, 0], np.asarray(golden["ppltp_pres"], dtype=np.float64), rtol=1e-10, atol=1e-6
+        pv_pres[:, 0],
+        np.asarray(golden["ppltp_pres"], dtype=np.float64),
+        rtol=1e-10,
+        atol=1e-6,
     )
 
     # Also check high-level vertical_interpolate on eta & theta targets
-    eta_vi = fp.vertical_interpolate(ds, target="eta", levels=case["eta_levels"], variables=["t"], auto_stream=False)
-    eta_vi_str = fp.vertical_interpolate(
-        ds_lazy, target="eta", levels=case["eta_levels"], variables=["t"],
-        chunks={"latitude": 1}, auto_stream=True,
+    eta_vi = fp.vertical_interpolate(
+        ds, target="eta", levels=case["eta_levels"], variables=["t"], auto_stream=False
     )
-    np.testing.assert_allclose(eta_vi_str["t"].values, eta_vi["t"].values, rtol=rtol, atol=2e-2 if is_f32 else 1e-8)
+    eta_vi_str = fp.vertical_interpolate(
+        ds_lazy,
+        target="eta",
+        levels=case["eta_levels"],
+        variables=["t"],
+        chunks={"latitude": 1},
+        auto_stream=True,
+    )
+    np.testing.assert_allclose(
+        eta_vi_str["t"].values,
+        eta_vi["t"].values,
+        rtol=rtol,
+        atol=2e-2 if is_f32 else 1e-8,
+    )
 
     # 7. FPPS terrain surface pressure + coupled APACHE (PORO1 != PORO2, LESCALE=False & True)
     ps2_nat = vn.fpps_terrain_ps(t_col, ak, bk, ps_1d, oro1_1d, oro2_1d, q_col)
@@ -298,14 +466,35 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
         v_in = np.ascontiguousarray(v_col, dtype=dt)
         q_in = np.ascontiguousarray(q_col, dtype=dt)
         t_out, u_out, v_out, q_out = fp.apache_pressure_interpolate(
-            t_in, u_in, v_in, q_in, ak, bk, ps_1d, plevs, target_ps=exp_ps2,
-            source_orography=oro1_1d, target_orography=oro2_1d,
-            lescale=lescale_flag, pdpblc=17_500.0,
+            t_in,
+            u_in,
+            v_in,
+            q_in,
+            ak,
+            bk,
+            ps_1d,
+            plevs,
+            target_ps=exp_ps2,
+            source_orography=oro1_1d,
+            target_orography=oro2_1d,
+            lescale=lescale_flag,
+            pdpblc=17_500.0,
         )
         t_chk, u_chk, v_chk, q_chk = fp.apache_pressure_interpolate(
-            t_in, u_in, v_in, q_in, ak, bk, ps_1d, plevs, target_ps=exp_ps2,
-            source_orography=oro1_1d, target_orography=oro2_1d,
-            lescale=lescale_flag, pdpblc=17_500.0, chunk_size=2,
+            t_in,
+            u_in,
+            v_in,
+            q_in,
+            ak,
+            bk,
+            ps_1d,
+            plevs,
+            target_ps=exp_ps2,
+            source_orography=oro1_1d,
+            target_orography=oro2_1d,
+            lescale=lescale_flag,
+            pdpblc=17_500.0,
+            chunk_size=2,
         )
         for arr_m, arr_c, key, atol_v in (
             (t_out, t_chk, "t", 2e-2 if is_f32 else 1e-8),
@@ -318,43 +507,94 @@ def test_openifs_cy49r1_vertical_parity(dtype) -> None:
             np.testing.assert_allclose(arr_c, arr_m, rtol=rtol, atol=atol_v)
 
     # 8. Potential vorticity & potential temperature (GPPVO)
-    cori_da = xr.DataArray(_surf_grid(case["coriolis"], ny, nx, dt), dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons})
-    vor_da = xr.DataArray(_col_grid(case["vor"], nlev, ny, nx, dt), dims=("hybrid", "latitude", "longitude"), coords=coords, attrs=grib_attrs)
-    ptm_da = xr.DataArray(_col_grid(case["ptm"], nlev, ny, nx, dt), dims=("hybrid", "latitude", "longitude"), coords=coords, attrs=grib_attrs)
-    ptl_da = xr.DataArray(_col_grid(case["ptl"], nlev, ny, nx, dt), dims=("hybrid", "latitude", "longitude"), coords=coords, attrs=grib_attrs)
-    pspm_da = xr.DataArray(_surf_grid(case["pspm"], ny, nx, dt), dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons})
-    pspl_da = xr.DataArray(_surf_grid(case["pspl"], ny, nx, dt), dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons})
+    cori_da = xr.DataArray(
+        _surf_grid(case["coriolis"], ny, nx, dt),
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": lons},
+    )
+    vor_da = xr.DataArray(
+        _col_grid(case["vor"], nlev, ny, nx, dt),
+        dims=("hybrid", "latitude", "longitude"),
+        coords=coords,
+        attrs=grib_attrs,
+    )
+    ptm_da = xr.DataArray(
+        _col_grid(case["ptm"], nlev, ny, nx, dt),
+        dims=("hybrid", "latitude", "longitude"),
+        coords=coords,
+        attrs=grib_attrs,
+    )
+    ptl_da = xr.DataArray(
+        _col_grid(case["ptl"], nlev, ny, nx, dt),
+        dims=("hybrid", "latitude", "longitude"),
+        coords=coords,
+        attrs=grib_attrs,
+    )
+    pspm_da = xr.DataArray(
+        _surf_grid(case["pspm"], ny, nx, dt),
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": lons},
+    )
+    pspl_da = xr.DataArray(
+        _surf_grid(case["pspl"], ny, nx, dt),
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": lons},
+    )
 
     pv_mono_diag = fp.diagnose_potential_vorticity(
-        u=ds["u"], v=ds["v"], temperature=ds["t"], surface_pressure=ds["sp"],
-        coriolis=cori_da, relative_vorticity=vor_da,
-        temperature_meridional_gradient=ptm_da, temperature_zonal_gradient=ptl_da,
-        surface_pressure_meridional_gradient=pspm_da, surface_pressure_zonal_gradient=pspl_da,
-        specific_humidity=ds["q"], hybrid_coefficients=(ak, bk), auto_stream=False,
+        u=ds["u"],
+        v=ds["v"],
+        temperature=ds["t"],
+        surface_pressure=ds["sp"],
+        coriolis=cori_da,
+        relative_vorticity=vor_da,
+        temperature_meridional_gradient=ptm_da,
+        temperature_zonal_gradient=ptl_da,
+        surface_pressure_meridional_gradient=pspm_da,
+        surface_pressure_zonal_gradient=pspl_da,
+        specific_humidity=ds["q"],
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
     )
     pv_str_diag = fp.diagnose_potential_vorticity(
-        u=ds_lazy["u"], v=ds_lazy["v"], temperature=ds_lazy["t"], surface_pressure=ds_lazy["sp"],
-        coriolis=cori_da.chunk({"latitude": 1}), relative_vorticity=vor_da.chunk({"latitude": 1}),
-        temperature_meridional_gradient=ptm_da.chunk({"latitude": 1}), temperature_zonal_gradient=ptl_da.chunk({"latitude": 1}),
-        surface_pressure_meridional_gradient=pspm_da.chunk({"latitude": 1}), surface_pressure_zonal_gradient=pspl_da.chunk({"latitude": 1}),
-        specific_humidity=ds_lazy["q"], hybrid_coefficients=(ak, bk),
-        chunks={"latitude": 1}, auto_stream=True,
+        u=ds_lazy["u"],
+        v=ds_lazy["v"],
+        temperature=ds_lazy["t"],
+        surface_pressure=ds_lazy["sp"],
+        coriolis=cori_da.chunk({"latitude": 1}),
+        relative_vorticity=vor_da.chunk({"latitude": 1}),
+        temperature_meridional_gradient=ptm_da.chunk({"latitude": 1}),
+        temperature_zonal_gradient=ptl_da.chunk({"latitude": 1}),
+        surface_pressure_meridional_gradient=pspm_da.chunk({"latitude": 1}),
+        surface_pressure_zonal_gradient=pspl_da.chunk({"latitude": 1}),
+        specific_humidity=ds_lazy["q"],
+        hybrid_coefficients=(ak, bk),
+        chunks={"latitude": 1},
+        auto_stream=True,
     )
     np.testing.assert_allclose(
-        pv_mono_diag.potential_vorticity.values, _from_golden_3d(golden["gppvo_pv"], nlev),
-        rtol=rtol, atol=1e-11 if is_f32 else 1e-14,
+        pv_mono_diag.potential_vorticity.values,
+        _from_golden_3d(golden["gppvo_pv"], nlev),
+        rtol=rtol,
+        atol=1e-11 if is_f32 else 1e-14,
     )
     np.testing.assert_allclose(
-        pv_mono_diag.potential_temperature.values, _from_golden_3d(golden["gppvo_theta"], nlev),
-        rtol=rtol, atol=2e-2 if is_f32 else 1e-8,
+        pv_mono_diag.potential_temperature.values,
+        _from_golden_3d(golden["gppvo_theta"], nlev),
+        rtol=rtol,
+        atol=2e-2 if is_f32 else 1e-8,
     )
     np.testing.assert_allclose(
-        pv_str_diag.potential_vorticity.values, pv_mono_diag.potential_vorticity.values,
-        rtol=rtol, atol=1e-11 if is_f32 else 1e-14,
+        pv_str_diag.potential_vorticity.values,
+        pv_mono_diag.potential_vorticity.values,
+        rtol=rtol,
+        atol=1e-11 if is_f32 else 1e-14,
     )
     np.testing.assert_allclose(
-        pv_str_diag.potential_temperature.values, pv_mono_diag.potential_temperature.values,
-        rtol=rtol, atol=2e-2 if is_f32 else 1e-8,
+        pv_str_diag.potential_temperature.values,
+        pv_mono_diag.potential_temperature.values,
+        rtol=rtol,
+        atol=2e-2 if is_f32 else 1e-8,
     )
 
 
@@ -378,19 +618,29 @@ def test_openifs_cy49r1_wind_gust_parity(dtype) -> None:
     exp = np.asarray(case["golden_gust"], dtype=np.float64)
 
     wg_mono = fp.diagnose_wind_gust(
-        u10, v10, u_star=u_star, obukhov_length=obukhov,
-        c_ugn=float(case["c_ugn"]), pbl_height=float(case["pbl_height"]),
-        von_karman=float(case["rkap"]), auto_stream=False,
+        u10,
+        v10,
+        u_star=u_star,
+        obukhov_length=obukhov,
+        c_ugn=float(case["c_ugn"]),
+        pbl_height=float(case["pbl_height"]),
+        von_karman=float(case["rkap"]),
+        auto_stream=False,
     )
     wg_da = xr.DataArray(u10, dims=("point",))
     wg_v_da = xr.DataArray(v10, dims=("point",))
     wg_us_da = xr.DataArray(u_star, dims=("point",))
     wg_l_da = xr.DataArray(obukhov, dims=("point",))
     wg_str = fp.diagnose_wind_gust(
-        wg_da.chunk({"point": 3}), wg_v_da.chunk({"point": 3}),
-        u_star=wg_us_da.chunk({"point": 3}), obukhov_length=wg_l_da.chunk({"point": 3}),
-        c_ugn=float(case["c_ugn"]), pbl_height=float(case["pbl_height"]),
-        von_karman=float(case["rkap"]), chunks={"point": 3}, auto_stream=True,
+        wg_da.chunk({"point": 3}),
+        wg_v_da.chunk({"point": 3}),
+        u_star=wg_us_da.chunk({"point": 3}),
+        obukhov_length=wg_l_da.chunk({"point": 3}),
+        c_ugn=float(case["c_ugn"]),
+        pbl_height=float(case["pbl_height"]),
+        von_karman=float(case["rkap"]),
+        chunks={"point": 3},
+        auto_stream=True,
     )
 
     np.testing.assert_allclose(wg_mono, exp, rtol=rtol, atol=atol)
@@ -409,7 +659,12 @@ def test_openifs_cy49r1_horizontal_parity(dtype) -> None:
     atol = 1e-3 if dt == np.float32 else 1e-10
 
     src_lats = fp.grid_latitudes(case["source_grid"])
-    np.testing.assert_allclose(src_lats, np.asarray(case["src_lats_deg"], dtype=np.float64), rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(
+        src_lats,
+        np.asarray(case["src_lats_deg"], dtype=np.float64),
+        rtol=1e-11,
+        atol=1e-11,
+    )
 
     src = np.asarray(case["src_field"], dtype=dt)
     for method_name, gold_key in (
@@ -419,12 +674,18 @@ def test_openifs_cy49r1_horizontal_parity(dtype) -> None:
     ):
         exp = np.asarray(case[gold_key], dtype=np.float64)
         reg_mono = fp.Regridder(
-            case["source_grid"], case["target_grid"],
-            method=method_name, polar_mode="slextpol", chunk_size=None,
+            case["source_grid"],
+            case["target_grid"],
+            method=method_name,
+            polar_mode="slextpol",
+            chunk_size=None,
         )
         reg_str = fp.Regridder(
-            case["source_grid"], case["target_grid"],
-            method=method_name, polar_mode="slextpol", chunk_size=1,
+            case["source_grid"],
+            case["target_grid"],
+            method=method_name,
+            polar_mode="slextpol",
+            chunk_size=1,
         )
         out_mono = reg_mono(src)
         out_str = reg_str(src)

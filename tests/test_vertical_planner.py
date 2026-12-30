@@ -99,7 +99,10 @@ def test_plan_vertical_chunk_levels_honors_budget_and_explicit_arg(
     with resource_budget(vertical_chunk_levels=6):
         p1 = stream_mod.plan_vertical_chunk_levels(fake_acc)
     assert p1.vertical_chunk_levels == 6
-    assert p1.estimated_total_rss_bytes == p0.estimated_total_rss_bytes + 2 * (6 - 2) * 4096
+    assert (
+        p1.estimated_total_rss_bytes
+        == p0.estimated_total_rss_bytes + 2 * (6 - 2) * 4096
+    )
 
     # Explicit budget arg and explicit vertical_chunk_levels arg (clamped to nlev)
     p2 = stream_mod.plan_vertical_chunk_levels(
@@ -127,7 +130,9 @@ def test_adaptive_chunker_and_iter_ranges_apply_and_restore_scoped_threads(
         events.append(("rust", n))
         return prev
 
-    monkeypatch.setattr("fullpos._resource_budget._set_rust_scoped_threads", _fake_set_rust)
+    monkeypatch.setattr(
+        "fullpos._resource_budget._set_rust_scoped_threads", _fake_set_rust
+    )
 
     # 1. Direct AdaptiveVerticalChunker with rayon_threads_per_worker=3
     chunker = stream_mod.AdaptiveVerticalChunker(
@@ -139,7 +144,11 @@ def test_adaptive_chunker_and_iter_ranges_apply_and_restore_scoped_threads(
         probe_fn=lambda: {"process_rss_bytes": 1000, "available_bytes": 10**9},
     )
     # Prevent adapt() from hitting native rust during pure-Python test
-    monkeypatch.setattr(chunker, "adapt", lambda mem_info=None: {"next_chunk_levels": 3, "action": "hold"})
+    monkeypatch.setattr(
+        chunker,
+        "adapt",
+        lambda mem_info=None: {"next_chunk_levels": 3, "action": "hold"},
+    )
 
     assert active_num_threads() is None
     assert rust_threads[0] is None
@@ -168,16 +177,23 @@ def test_adaptive_chunker_and_iter_ranges_apply_and_restore_scoped_threads(
         num_workers=1,
         rayon_threads_per_worker=5,
     )
-    monkeypatch.setattr(stream_mod, "plan_vertical_chunk_levels", lambda *a, **kw: fake_plan)
+    monkeypatch.setattr(
+        stream_mod, "plan_vertical_chunk_levels", lambda *a, **kw: fake_plan
+    )
     monkeypatch.setattr(
         stream_mod,
         "_native_sym",
-        lambda name: (lambda: {"process_rss_bytes": 1000, "available_bytes": 10**9}),
+        lambda name: lambda: {"process_rss_bytes": 1000, "available_bytes": 10**9},
     )
     monkeypatch.setattr(
         stream_mod,
         "adjust_vertical_chunk_levels",
-        lambda cur, *a, **kw: {"next_chunk_levels": cur, "action": "hold", "rss_delta_bytes": 0, "effective_budget_bytes": 10**9},
+        lambda cur, *a, **kw: {
+            "next_chunk_levels": cur,
+            "action": "hold",
+            "rss_delta_bytes": 0,
+            "effective_budget_bytes": 10**9,
+        },
     )
 
     # When no outer thread scope is active, plan.rayon_threads_per_worker is applied and restored
@@ -214,26 +230,47 @@ def test_auto_chunks_for_pressure_consults_budget_and_preserves_defaults() -> No
         dims=("level", "lat", "lon"),
     )
     # Default: no tight budget -> None
-    assert pressure_mod._auto_chunks_for_pressure(small, hybrid_dim="level", chunks=None, bk0=0.0) is None
-    assert pressure_mod._auto_chunks_for_pressure(small, hybrid_dim="level", chunks=None, bk0=0.1) is None
+    assert (
+        pressure_mod._auto_chunks_for_pressure(
+            small, hybrid_dim="level", chunks=None, bk0=0.0
+        )
+        is None
+    )
+    assert (
+        pressure_mod._auto_chunks_for_pressure(
+            small, hybrid_dim="level", chunks=None, bk0=0.1
+        )
+        is None
+    )
 
     # Explicit chunks always win
     explicit = {"lat": 16}
-    assert pressure_mod._auto_chunks_for_pressure(small, hybrid_dim="level", chunks=explicit, bk0=0.0) == explicit
+    assert (
+        pressure_mod._auto_chunks_for_pressure(
+            small, hybrid_dim="level", chunks=explicit, bk0=0.0
+        )
+        == explicit
+    )
 
     # Tight ResourceBudget.max_mem forces chunking even on small arrays and bk0 != 0.0
     with resource_budget(max_mem="512KiB"):
-        c_tight = pressure_mod._auto_chunks_for_pressure(small, hybrid_dim="level", chunks=None, bk0=0.25)
+        c_tight = pressure_mod._auto_chunks_for_pressure(
+            small, hybrid_dim="level", chunks=None, bk0=0.25
+        )
     assert c_tight is not None and "lat" in c_tight and 1 <= c_tight["lat"] < 64
 
     # Budget.vertical_chunk_levels < nlev tightens columns proportionally
     with resource_budget(vertical_chunk_levels=4):
-        c_vcl = pressure_mod._auto_chunks_for_pressure(small, hybrid_dim="level", chunks=None, bk0=0.1)
+        c_vcl = pressure_mod._auto_chunks_for_pressure(
+            small, hybrid_dim="level", chunks=None, bk0=0.1
+        )
     assert c_vcl is not None and "lat" in c_vcl and 1 <= c_vcl["lat"] < 64
 
     # Tight PlannerPolicy.low_ram_ceiling_bytes triggers chunking
     with resource_budget(policy=PlannerPolicy(low_ram_ceiling_bytes=256 * 1024)):
-        c_pol = pressure_mod._auto_chunks_for_pressure(small, hybrid_dim="level", chunks=None, bk0=0.1)
+        c_pol = pressure_mod._auto_chunks_for_pressure(
+            small, hybrid_dim="level", chunks=None, bk0=0.1
+        )
     assert c_pol is not None and "lat" in c_pol and 1 <= c_pol["lat"] < 64
 
     # Large virtual shape (> 4M elements) preserves exact legacy default target cols (65_536) for bk0 == 0.0
@@ -244,35 +281,62 @@ def test_auto_chunks_for_pressure_consults_budget_and_preserves_defaults() -> No
         sizes={"level": 10, "lat": 500, "lon": 1000},
         dtype=np.dtype(np.float64),
     )
-    c_big_default = pressure_mod._auto_chunks_for_pressure(big_stub, hybrid_dim="level", chunks=None, bk0=0.0)
+    c_big_default = pressure_mod._auto_chunks_for_pressure(
+        big_stub, hybrid_dim="level", chunks=None, bk0=0.0
+    )
     assert c_big_default == {"lat": 65}
-    assert pressure_mod._auto_chunks_for_pressure(big_stub, hybrid_dim="level", chunks=None, bk0=0.1) is None
+    assert (
+        pressure_mod._auto_chunks_for_pressure(
+            big_stub, hybrid_dim="level", chunks=None, bk0=0.1
+        )
+        is None
+    )
 
 
-def test_auto_stream_none_resolves_for_eager_inputs_only_when_exceeding_budget() -> None:
+def test_auto_stream_none_resolves_for_eager_inputs_only_when_exceeding_budget() -> (
+    None
+):
     xr = pytest.importorskip("xarray")
 
-    da = xr.DataArray(np.zeros((16, 32, 32), dtype=np.float64), dims=("level", "lat", "lon"))
+    da = xr.DataArray(
+        np.zeros((16, 32, 32), dtype=np.float64), dims=("level", "lat", "lon")
+    )
     # Unset budget -> monolithic fast path (should_stream=False)
-    s0, _, _, _ = col_mod._resolve_vertical_streaming_plan(da, vdim="level", chunks=None, auto_stream=None)
+    s0, _, _, _ = col_mod._resolve_vertical_streaming_plan(
+        da, vdim="level", chunks=None, auto_stream=None
+    )
     assert s0 is False
-    assert col_mod._resolve_eager_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (False, None)
+    assert col_mod._resolve_eager_streaming_plan(
+        da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None
+    ) == (False, None)
 
     # Large budget -> monolithic fast path
     with resource_budget(max_mem="64MiB"):
-        s_big, _, _, _ = col_mod._resolve_vertical_streaming_plan(da, vdim="level", chunks=None, auto_stream=None)
+        s_big, _, _, _ = col_mod._resolve_vertical_streaming_plan(
+            da, vdim="level", chunks=None, auto_stream=None
+        )
         assert s_big is False
-        assert col_mod._resolve_eager_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (False, None)
+        assert col_mod._resolve_eager_streaming_plan(
+            da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None
+        ) == (False, None)
 
     # Tight budget (16 * 32 * 32 * 8 = 128 KiB > 80 KiB) -> engages streaming!
     with resource_budget(max_mem="96KiB"):
-        s_tight, _, _, _ = col_mod._resolve_vertical_streaming_plan(da, vdim="level", chunks=None, auto_stream=None)
+        s_tight, _, _, _ = col_mod._resolve_vertical_streaming_plan(
+            da, vdim="level", chunks=None, auto_stream=None
+        )
         assert s_tight is True
-        assert col_mod._resolve_eager_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None) == (True, None)
+        assert col_mod._resolve_eager_streaming_plan(
+            da.shape, axis=0, itemsize=8, chunks=None, auto_stream=None
+        ) == (True, None)
         # Explicit auto_stream=False still disables streaming
-        s_off, _, _, _ = col_mod._resolve_vertical_streaming_plan(da, vdim="level", chunks=None, auto_stream=False)
+        s_off, _, _, _ = col_mod._resolve_vertical_streaming_plan(
+            da, vdim="level", chunks=None, auto_stream=False
+        )
         assert s_off is False
-        assert col_mod._resolve_eager_streaming_plan(da.shape, axis=0, itemsize=8, chunks=None, auto_stream=False) == (False, None)
+        assert col_mod._resolve_eager_streaming_plan(
+            da.shape, axis=0, itemsize=8, chunks=None, auto_stream=False
+        ) == (False, None)
 
 
 def test_streaming_accumulators_reject_nd_pressure_cleanly() -> None:
@@ -283,7 +347,10 @@ def test_streaming_accumulators_reject_nd_pressure_cleanly() -> None:
         vvel_mod.StreamingVerticalVelocityAccumulator((4, 8), axis=0, pressure=p_nd)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_native_plan_vertical_chunk_levels_and_scoped_threads_parity() -> None:
     from fullpos import _fullpos_rs as rs
 
@@ -318,7 +385,10 @@ def test_native_plan_vertical_chunk_levels_and_scoped_threads_parity() -> None:
         assert rs.active_rayon_threads() == 2
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 def test_eager_auto_stream_parity_across_vertical_ops(
     monkeypatch: pytest.MonkeyPatch,
@@ -348,15 +418,39 @@ def test_eager_auto_stream_parity_across_vertical_ops(
     tol = 1e-12 if dtype == np.float64 else 1e-5
 
     # Baselines with auto_stream=False
-    ci_ref = fp.column_integral(q_np, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0, auto_stream=False)
-    cc_ref = fp.column_cumsum(q_np, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0, auto_stream=False)
+    ci_ref = fp.column_integral(
+        q_np,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=0,
+        auto_stream=False,
+    )
+    cc_ref = fp.column_cumsum(
+        q_np,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=0,
+        auto_stream=False,
+    )
     cc_nd_ref = fp.column_cumsum(q_np, pressure=p_full_nd, axis=0, auto_stream=False)
     vv_ref = fp.vertical_velocity(
-        div_np, hybrid_coefficients=(ak, bk), surface_pressure=ps, level_location="half", axis=0, auto_stream=False
+        div_np,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        level_location="half",
+        axis=0,
+        auto_stream=False,
     )
-    vv_nd_ref = fp.vertical_velocity(div_np, pressure=p_full_nd, axis=0, auto_stream=False)
+    vv_nd_ref = fp.vertical_velocity(
+        div_np, pressure=p_full_nd, axis=0, auto_stream=False
+    )
     msf_ref, ax_ref = fp.mass_streamfunction(
-        v_np, grid=grid, pressure=p_full_1d, target_pressures=p_full_1d, vertical_axis=0, auto_stream=False
+        v_np,
+        grid=grid,
+        pressure=p_full_1d,
+        target_pressures=p_full_1d,
+        vertical_axis=0,
+        auto_stream=False,
     )
 
     # Track streaming engagement under tight max_mem
@@ -384,29 +478,52 @@ def test_eager_auto_stream_parity_across_vertical_ops(
     monkeypatch.setattr(
         vvel_mod.np,
         "concatenate",
-        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected concatenate in vertical_velocity")),
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("unexpected concatenate in vertical_velocity")
+        ),
     )
 
     # Tight budget smaller than 3D arrays (~18-36 KiB)
     with resource_budget(max_mem="8KiB", vertical_chunk_levels=4):
-        ci_np_got = fp.column_integral(q_np, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0)
-        ci_da_got = fp.column_integral(q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps)
-        cc_np_got = fp.column_cumsum(q_np, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0)
-        cc_da_got = fp.column_cumsum(q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps)
+        ci_np_got = fp.column_integral(
+            q_np, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0
+        )
+        ci_da_got = fp.column_integral(
+            q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps
+        )
+        cc_np_got = fp.column_cumsum(
+            q_np, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0
+        )
+        cc_da_got = fp.column_cumsum(
+            q_da, hybrid_coefficients=(ak, bk), surface_pressure=ps
+        )
         cc_nd_got = fp.column_cumsum(q_np, pressure=p_full_nd, axis=0)
         vv_np_got = fp.vertical_velocity(
-            div_np, hybrid_coefficients=(ak, bk), surface_pressure=ps, level_location="half", axis=0
+            div_np,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=ps,
+            level_location="half",
+            axis=0,
         )
         vv_da_got = fp.vertical_velocity(
-            div_da, hybrid_coefficients=(ak, bk), surface_pressure=ps, level_location="half"
+            div_da,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=ps,
+            level_location="half",
         )
         vv_nd_got = fp.vertical_velocity(div_np, pressure=p_full_nd, axis=0)
         vv_nd_da_got = fp.vertical_velocity(
             div_da,
-            half_pressures=xr.DataArray(p_half, dims=("level_h", "latitude", "longitude")),
+            half_pressures=xr.DataArray(
+                p_half, dims=("level_h", "latitude", "longitude")
+            ),
         )
         msf_np_got, ax_got = fp.mass_streamfunction(
-            v_np, grid=grid, pressure=p_full_1d, target_pressures=p_full_1d, vertical_axis=0
+            v_np,
+            grid=grid,
+            pressure=p_full_1d,
+            target_pressures=p_full_1d,
+            vertical_axis=0,
         )
 
     assert stream_calls["ci"] >= 2
@@ -422,7 +539,9 @@ def test_eager_auto_stream_parity_across_vertical_ops(
     np.testing.assert_allclose(vv_np_got, vv_ref, rtol=tol, atol=tol)
     np.testing.assert_allclose(vv_da_got.values, vv_ref, rtol=tol, atol=tol)
     np.testing.assert_allclose(vv_nd_got, vv_nd_ref, rtol=tol, atol=tol)
-    vv_half_nd_ref = fp.vertical_velocity(div_np, half_pressures=p_half, axis=0, auto_stream=False)
+    vv_half_nd_ref = fp.vertical_velocity(
+        div_np, half_pressures=p_half, axis=0, auto_stream=False
+    )
     np.testing.assert_allclose(vv_nd_da_got.values, vv_half_nd_ref, rtol=tol, atol=tol)
     np.testing.assert_allclose(msf_np_got, msf_ref, rtol=tol, atol=tol)
     np.testing.assert_allclose(ax_got, ax_ref, rtol=1e-12, atol=1e-12)
@@ -449,7 +568,12 @@ def test_mass_streamfunction_lazy_lnsp_and_lead_chunks(
     v_da = xr.DataArray(
         da_mod.from_array(v_data, chunks=(1, 4, nlat, nlon)),
         dims=("time", "level", "latitude", "longitude"),
-        coords={"time": np.arange(nt), "level": np.arange(nlev), "latitude": lats, "longitude": lons},
+        coords={
+            "time": np.arange(nt),
+            "level": np.arange(nlev),
+            "latitude": lats,
+            "longitude": lons,
+        },
     )
     lnsp_da = xr.DataArray(
         da_mod.from_array(lnsp_data, chunks=(1, nlat, nlon)),
@@ -475,7 +599,9 @@ def test_mass_streamfunction_lazy_lnsp_and_lead_chunks(
             xr.DataArray(v_data, dims=v_da.dims, coords=v_da.coords),
             grid=grid,
             hybrid_coefficients=(ak, bk),
-            surface_pressure=xr.DataArray(sp_data, dims=lnsp_da.dims, coords=lnsp_da.coords),
+            surface_pressure=xr.DataArray(
+                sp_data, dims=lnsp_da.dims, coords=lnsp_da.coords
+            ),
             target_pressures=targets,
             auto_stream=False,
         )
@@ -484,8 +610,14 @@ def test_mass_streamfunction_lazy_lnsp_and_lead_chunks(
     seen_ps_shapes: list[tuple[int, ...]] = []
     orig_flatten_msf = msf_mod._flatten_surface_for_msf
 
-    def _spy_flatten(val: Any, lead_shape: tuple[int, ...], horiz_shape: tuple[int, ...], name: str):
-        if name == "surface_pressure" and val is not None and getattr(val, "ndim", 0) > 1:
+    def _spy_flatten(
+        val: Any, lead_shape: tuple[int, ...], horiz_shape: tuple[int, ...], name: str
+    ):
+        if (
+            name == "surface_pressure"
+            and val is not None
+            and getattr(val, "ndim", 0) > 1
+        ):
             # Must still be lazy DataArray with sliced time=1, never full nt=3 array
             assert getattr(val, "chunks", None) is not None
             seen_ps_shapes.append(tuple(val.shape))
@@ -538,4 +670,6 @@ def test_resolve_leading_slab_chunks_accepts_planner_policy() -> None:
         vdim="level",
         policy=PlannerPolicy(slab_min_chunk_bytes=64, slab_target_bytes=256),
     )
-    assert chunks == {"time": 1, "grid": 1} or (isinstance(chunks, dict) and set(chunks).issubset({"time", "grid"}))
+    assert chunks == {"time": 1, "grid": 1} or (
+        isinstance(chunks, dict) and set(chunks).issubset({"time", "grid"})
+    )

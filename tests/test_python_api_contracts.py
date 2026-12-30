@@ -147,7 +147,9 @@ def test_p0_spectral_regrid_forwards_nonlinear(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(api_mod, "regrid", _fake_regrid)
     da = _sample_gaussian_da("F16", n_lead=1)
-    out = spectral_regrid(da, target_grid="F16", nonlinear="missing_if_all_missing", num_threads=2)
+    out = spectral_regrid(
+        da, target_grid="F16", nonlinear="missing_if_all_missing", num_threads=2
+    )
     assert out is da
     assert captured["nonlinear"] == "missing_if_all_missing"
     assert captured["num_threads"] == 2
@@ -182,7 +184,9 @@ def test_p0_regridder_and_api_num_threads_signatures_and_dask_forwarding(
     u_out, v_out = rg.apply_vector(arr, arr, num_threads=1)
     assert u_out.shape == v_out.shape
     _ = rg.apply_chunked(arr, num_threads=1)
-    _ = regrid_values(arr, source_grid=src, target_grid=tgt, method="linear", num_threads=1)
+    _ = regrid_values(
+        arr, source_grid=src, target_grid=tgt, method="linear", num_threads=1
+    )
     _ = spectral_regrid_values(arr, source_grid=src, target_grid="F16", num_threads=1)
 
     src_da = _sample_gaussian_da("F16", n_lead=2)
@@ -231,14 +235,22 @@ def test_p0_plan_stream_regrid_clamp_low_ram_num_threads_and_session_close(
         clamp_low_ram=False,
     )
     assert plan.clamp_low_ram is False
-    plan_da = da_obj.fp.plan_stream_regrid(target_grid=tgt, num_threads=1, clamp_low_ram=False)
+    plan_da = da_obj.fp.plan_stream_regrid(
+        target_grid=tgt, num_threads=1, clamp_low_ram=False
+    )
     assert plan_da.clamp_low_ram is False
-    plan_ds = ds_obj.fp.plan_stream_regrid(target_grid=tgt, num_threads=1, clamp_low_ram=False)
+    plan_ds = ds_obj.fp.plan_stream_regrid(
+        target_grid=tgt, num_threads=1, clamp_low_ram=False
+    )
     assert plan_ds.clamp_low_ram is False
 
-    res_da = da_obj.fp.stream_regrid(target_grid=tgt, num_threads=1, clamp_low_ram=False)
+    res_da = da_obj.fp.stream_regrid(
+        target_grid=tgt, num_threads=1, clamp_low_ram=False
+    )
     assert res_da.shape == (2, tgt.nlat, tgt.nlon)
-    res_ds = ds_obj.fp.stream_regrid(target_grid=tgt, num_threads=1, clamp_low_ram=False)
+    res_ds = ds_obj.fp.stream_regrid(
+        target_grid=tgt, num_threads=1, clamp_low_ram=False
+    )
     assert "t" in res_ds
     assert plan.execute().sizes["latitude"] == tgt.nlat
 
@@ -258,7 +270,9 @@ def test_p0_plan_stream_regrid_clamp_low_ram_num_threads_and_session_close(
         return ds_obj, False, _DummySession()
 
     monkeypatch.setattr(zarr_io, "_resolve_input_source", _fake_resolve_ok)
-    _ = plan_stream_regrid("fake_store", target_grid=tgt, num_threads=1, clamp_low_ram=False)
+    _ = plan_stream_regrid(
+        "fake_store", target_grid=tgt, num_threads=1, clamp_low_ram=False
+    )
     assert len(closed_flags) == 1
     _ = stream_regrid("fake_store", target_grid=tgt, num_threads=1, clamp_low_ram=False)
     assert len(closed_flags) == 2
@@ -280,7 +294,9 @@ def test_p0_plan_stream_regrid_clamp_low_ram_num_threads_and_session_close(
 # ---------------------------------------------------------------------------
 
 
-def test_num_threads_and_dask_laziness_ocean_and_cgrid(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_num_threads_and_dask_laziness_ocean_and_cgrid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     xr = pytest.importorskip("xarray")
     dask_da = pytest.importorskip("dask.array")
 
@@ -316,12 +332,16 @@ def test_num_threads_and_dask_laziness_ocean_and_cgrid(monkeypatch: pytest.Monke
     )
     dens_lazy = ocean_potential_density(temp_da, sal_da, num_threads=1)
     assert is_dask_array(dens_lazy.data)
-    np.testing.assert_allclose(dens_lazy.compute().values, ocean_potential_density(temp_np, sal_np))
+    np.testing.assert_allclose(
+        dens_lazy.compute().values, ocean_potential_density(temp_np, sal_np)
+    )
     assert 1 in seen
 
     seen.clear()
     s_lev = np.linspace(-0.9, -0.1, 4)
-    bathy_da = xr.DataArray(dask_da.from_array(np.full((4, 5), 100.0), chunks=(2, 5)), dims=("y", "x"))
+    bathy_da = xr.DataArray(
+        dask_da.from_array(np.full((4, 5), 100.0), chunks=(2, 5)), dims=("y", "x")
+    )
     z_lazy = ocean_sigma_to_depth(s_lev, bathy_da, num_threads=1)
     assert is_dask_array(z_lazy.data)
     _ = z_lazy.compute()
@@ -341,13 +361,19 @@ def test_num_threads_and_dask_laziness_ocean_and_cgrid(monkeypatch: pytest.Monke
     cg = _sample_cgrid(6, 8)
     u_np = np.ones((2, 6, 8), dtype=np.float64) * 1.5
     v_np = np.ones((2, 6, 8), dtype=np.float64) * -0.5
-    u_d = xr.DataArray(dask_da.from_array(u_np, chunks=(1, 6, 8)), dims=("time", "y", "x"))
-    v_d = xr.DataArray(dask_da.from_array(v_np, chunks=(1, 6, 8)), dims=("time", "y", "x"))
+    u_d = xr.DataArray(
+        dask_da.from_array(u_np, chunks=(1, 6, 8)), dims=("time", "y", "x")
+    )
+    v_d = xr.DataArray(
+        dask_da.from_array(v_np, chunks=(1, 6, 8)), dims=("time", "y", "x")
+    )
 
     seen.clear()
     div_lazy = cgrid_divergence(u_d, v_d, cg, num_threads=1)
     assert is_dask_array(div_lazy.data)
-    np.testing.assert_allclose(div_lazy.compute().values, cgrid_divergence(u_np, v_np, cg))
+    np.testing.assert_allclose(
+        div_lazy.compute().values, cgrid_divergence(u_np, v_np, cg)
+    )
     assert 1 in seen
 
     vort_lazy = cgrid_vorticity(u_d, v_d, cg, num_threads=1)
@@ -386,13 +412,20 @@ def test_num_threads_and_dask_laziness_ocean_and_cgrid(monkeypatch: pytest.Monke
     assert uo_1d.shape == (48, 2)
     assert vo_1d.shape == (48, 2)
     u_ref_1d, v_ref_1d = regrid_staggered_vector(
-        u_nt_np, v_nt_np, source_grid=cg, target_grid="H2", axis=(0, 2), method="nearest"
+        u_nt_np,
+        v_nt_np,
+        source_grid=cg,
+        target_grid="H2",
+        axis=(0, 2),
+        method="nearest",
     )
     np.testing.assert_allclose(uo_1d.compute(), u_ref_1d, equal_nan=True)
     np.testing.assert_allclose(vo_1d.compute(), v_ref_1d, equal_nan=True)
 
 
-def test_num_threads_and_dask_laziness_filters_and_spectral(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_num_threads_and_dask_laziness_filters_and_spectral(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     xr = pytest.importorskip("xarray")
     dask_da = pytest.importorskip("dask.array")
 
@@ -416,17 +449,23 @@ def test_num_threads_and_dask_laziness_filters_and_spectral(monkeypatch: pytest.
 
     sf_lazy = spectral_filter(dask_src, grid=g, ntrunc=8, num_threads=1)
     assert is_dask_array(sf_lazy.data)
-    np.testing.assert_allclose(sf_lazy.compute().values, spectral_filter(da, grid=g, ntrunc=8).values)
+    np.testing.assert_allclose(
+        sf_lazy.compute().values, spectral_filter(da, grid=g, ntrunc=8).values
+    )
     assert 1 in seen
 
     seen.clear()
-    sff_lazy: Any = spectral_filter_fused(dask_src.data, grid=g, ntrunc=8, num_threads=1)
+    sff_lazy: Any = spectral_filter_fused(
+        dask_src.data, grid=g, ntrunc=8, num_threads=1
+    )
     assert is_dask_array(sff_lazy)
     _ = sff_lazy.compute()
     assert 1 in seen
 
     _ = generic_spectral_filter(da.values, grid=g, ntrunc=8, num_threads=1)
-    ls_lazy = level_specific_spectral_filter(dask_src, grid=g, cutoffs=[4, 8], level_axis="level", num_threads=1)
+    ls_lazy = level_specific_spectral_filter(
+        dask_src, grid=g, cutoffs=[4, 8], level_axis="level", num_threads=1
+    )
     assert is_dask_array(ls_lazy.data)
     _ = ls_lazy.compute()
 
@@ -434,13 +473,17 @@ def test_num_threads_and_dask_laziness_filters_and_spectral(monkeypatch: pytest.
     assert is_dask_array(cs_lazy.data)
     _ = cs_lazy.compute()
 
-    bp_lazy = bandpass_spectral_filter(dask_src, grid=g, ntrunc=8, min_n=1, max_n=4, num_threads=1)
+    bp_lazy = bandpass_spectral_filter(
+        dask_src, grid=g, ntrunc=8, min_n=1, max_n=4, num_threads=1
+    )
     assert is_dask_array(bp_lazy.data)
     _ = bp_lazy.compute()
 
     filt_mat = build_stretched_filter_matrix(8, rstret=1.2)
     assert isinstance(filt_mat, StretchedSpectralFilter)
-    st_lazy: Any = apply_stretched_filter(dask_src.data, filt_mat, grid=g, num_threads=1)
+    st_lazy: Any = apply_stretched_filter(
+        dask_src.data, filt_mat, grid=g, num_threads=1
+    )
     assert is_dask_array(st_lazy)
     _ = st_lazy.compute()
     _ = filt_mat.apply(da.values, grid=g, num_threads=1)
@@ -449,19 +492,25 @@ def test_num_threads_and_dask_laziness_filters_and_spectral(monkeypatch: pytest.
     seen.clear()
     u = da.values
     v = da.values * 0.5
-    _ = spectral_streamfunction_velocity_potential(u, v, grid=g, ntrunc=8, num_threads=1)
+    _ = spectral_streamfunction_velocity_potential(
+        u, v, grid=g, ntrunc=8, num_threads=1
+    )
     _ = helmholtz_decomposition(u, v, grid=g, ntrunc=8, num_threads=1)
     _ = fpuv2kp(u, v, grid=g, ntrunc=8, num_threads=1)
     _ = kinetic_energy_spectrum(u, v, grid=g, ntrunc=8, num_threads=1)
     spec = fullpos.spectral_fit(u, grid=g, ntrunc=8, num_threads=1)
     _ = spectral_norms(spec, ntrunc=8, num_threads=1)
-    _ = filt_mat.apply_coefficients(fullpos.spectral_fit(u, grid=g, ntrunc=8), num_threads=1)
+    _ = filt_mat.apply_coefficients(
+        fullpos.spectral_fit(u, grid=g, ntrunc=8), num_threads=1
+    )
     assert seen.count(1) >= 5
 
     # LAM + LamSpectralTransform CI Dask laziness
     lam = LamSpectralTransform(16, 12, 1000.0, 1000.0)
     field_lam = np.sin(np.linspace(0.0, 2 * np.pi, 2 * 10 * 14)).reshape(2, 10, 14)
-    lam_da = xr.DataArray(dask_da.from_array(field_lam, chunks=(1, 10, 14)), dims=("level", "y", "x"))
+    lam_da = xr.DataArray(
+        dask_da.from_array(field_lam, chunks=(1, 10, 14)), dims=("level", "y", "x")
+    )
     ci_f = lam.filter_ci(lam_da, num_threads=1)
     assert is_dask_array(ci_f.data)
     _ = ci_f.compute()
@@ -476,14 +525,46 @@ def test_num_threads_and_dask_laziness_filters_and_spectral(monkeypatch: pytest.
 
     ext_arr = np.zeros((2, 12, 16), dtype=np.float64)
     c_lam = lam_fit(ext_arr, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1)
-    _ = lam_synthesis(c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1)
+    _ = lam_synthesis(
+        c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1
+    )
     _ = lam_derivatives(ext_arr, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1)
-    _ = lam_derivatives_spectral(c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1)
-    vor_l, div_l, mu, mv = lam_uv_to_vordiv(c_lam, c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1)
-    _ = lam_vordiv_to_uv(vor_l, div_l, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, mean_u=mu, mean_v=mv, num_threads=1)
-    _ = lam_spectral_filter(ext_arr, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1)
-    _ = lam_spectral_filter_coeffs(c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1)
-    _ = lam_spectral_norms(c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1)
+    _ = lam_derivatives_spectral(
+        c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1
+    )
+    vor_l, div_l, mu, mv = lam_uv_to_vordiv(
+        c_lam,
+        c_lam,
+        nx=16,
+        ny=12,
+        dx=1000.0,
+        dy=1000.0,
+        nmsmax=8,
+        nsmax=6,
+        num_threads=1,
+    )
+    _ = lam_vordiv_to_uv(
+        vor_l,
+        div_l,
+        nx=16,
+        ny=12,
+        dx=1000.0,
+        dy=1000.0,
+        nmsmax=8,
+        nsmax=6,
+        mean_u=mu,
+        mean_v=mv,
+        num_threads=1,
+    )
+    _ = lam_spectral_filter(
+        ext_arr, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1
+    )
+    _ = lam_spectral_filter_coeffs(
+        c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1
+    )
+    _ = lam_spectral_norms(
+        c_lam, nx=16, ny=12, dx=1000.0, dy=1000.0, nmsmax=8, nsmax=6, num_threads=1
+    )
 
     hp_vals = np.zeros((1, 12 * 4 * 4), dtype=np.float64)
     hp_c = healpix_fit(hp_vals, "H4", ntrunc=4, num_threads=1)
@@ -613,7 +694,9 @@ def test_remap_model_levels_3d_dataset_single_scoped_threads(
     monkeypatch.setattr(remap_mod, "_surface_array_for_columns", _wrap_surf)
     monkeypatch.setattr(remap_mod, "_regrid_to_target", _wrap_regrid)
     monkeypatch.setattr(remap_mod, "_compute_target_sp", _wrap_sp)
-    monkeypatch.setattr(remap_mod, "_get_vertical_native", lambda: _NativeProxy(orig_get_native()))
+    monkeypatch.setattr(
+        remap_mod, "_get_vertical_native", lambda: _NativeProxy(orig_get_native())
+    )
 
     src = _gaussian_grid("F16")
     nlev = 4
@@ -623,11 +706,26 @@ def test_remap_model_levels_3d_dataset_single_scoped_threads(
     lons = np.linspace(0.0, 360.0, src.work_nlon, endpoint=False)
     ds = xr.Dataset(
         {
-            "t": (("hybrid", "latitude", "longitude"), np.full((nlev, src.nlat, src.work_nlon), 280.0)),
-            "u": (("hybrid", "latitude", "longitude"), np.full((nlev, src.nlat, src.work_nlon), 2.0)),
-            "v": (("hybrid", "latitude", "longitude"), np.full((nlev, src.nlat, src.work_nlon), -1.0)),
-            "q": (("hybrid", "latitude", "longitude"), np.full((nlev, src.nlat, src.work_nlon), 0.01)),
-            "sp": (("latitude", "longitude"), np.full((src.nlat, src.work_nlon), 101325.0)),
+            "t": (
+                ("hybrid", "latitude", "longitude"),
+                np.full((nlev, src.nlat, src.work_nlon), 280.0),
+            ),
+            "u": (
+                ("hybrid", "latitude", "longitude"),
+                np.full((nlev, src.nlat, src.work_nlon), 2.0),
+            ),
+            "v": (
+                ("hybrid", "latitude", "longitude"),
+                np.full((nlev, src.nlat, src.work_nlon), -1.0),
+            ),
+            "q": (
+                ("hybrid", "latitude", "longitude"),
+                np.full((nlev, src.nlat, src.work_nlon), 0.01),
+            ),
+            "sp": (
+                ("latitude", "longitude"),
+                np.full((src.nlat, src.work_nlon), 101325.0),
+            ),
         },
         coords={"hybrid": np.arange(1, nlev + 1), "latitude": lats, "longitude": lons},
     )
@@ -642,8 +740,16 @@ def test_remap_model_levels_3d_dataset_single_scoped_threads(
     )
     assert "t" in out.data_vars
     assert events == [("enter", 2), ("exit", 2)]
-    for stage in ("from_dataset", "surface_array", "regrid_to_target", "compute_target_sp", "apache_remap_927"):
-        assert observed_stages.get(stage) == [2], f"{stage} ran outside scoped_threads(2): {observed_stages}"
+    for stage in (
+        "from_dataset",
+        "surface_array",
+        "regrid_to_target",
+        "compute_target_sp",
+        "apache_remap_927",
+    ):
+        assert observed_stages.get(stage) == [2], (
+            f"{stage} ran outside scoped_threads(2): {observed_stages}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -675,11 +781,15 @@ def test_keep_attrs_false_across_modules() -> None:
     assert sf_ds["t"].attrs == {}
     assert sf_ds["scalar_aux"].attrs == {}
 
-    ls_da = level_specific_spectral_filter(da, grid="F16", cutoffs=[4, 8], level_axis="level", keep_attrs=False)
+    ls_da = level_specific_spectral_filter(
+        da, grid="F16", cutoffs=[4, 8], level_axis="level", keep_attrs=False
+    )
     assert ls_da.attrs == {}
     cs_da = cesaro_summation_filter(da, grid="F16", ntrunc=8, keep_attrs=False)
     assert cs_da.attrs == {}
-    bp_da = bandpass_spectral_filter(da, grid="F16", ntrunc=8, min_n=1, max_n=4, keep_attrs=False)
+    bp_da = bandpass_spectral_filter(
+        da, grid="F16", ntrunc=8, min_n=1, max_n=4, keep_attrs=False
+    )
     assert bp_da.attrs == {}
 
     # Ocean dataset keep_attrs=False strips non-vertical attrs while keeping history & crs coord
@@ -722,16 +832,34 @@ def test_keep_attrs_false_across_modules() -> None:
     )
     ak = np.array([0.0, 20000.0, 50000.0, 0.0])
     bk = np.array([0.0, 0.0, 0.4, 1.0])
-    ps_da = xr.DataArray(np.array([100000.0, 100000.0]), dims=("col",), coords={"col": [0, 1]})
+    ps_da = xr.DataArray(
+        np.array([100000.0, 100000.0]), dims=("col",), coords={"col": [0, 1]}
+    )
 
     for fn_call_true, fn_call_false in (
         (
-            lambda: cap_saturation_humidity(t_hyb, q_hyb, pressure=p_hyb, keep_attrs=True),
-            lambda: cap_saturation_humidity(t_hyb, q_hyb, pressure=p_hyb, keep_attrs=False),
+            lambda: cap_saturation_humidity(
+                t_hyb, q_hyb, pressure=p_hyb, keep_attrs=True
+            ),
+            lambda: cap_saturation_humidity(
+                t_hyb, q_hyb, pressure=p_hyb, keep_attrs=False
+            ),
         ),
         (
-            lambda: pressure_pp2dint(t_hyb, levels=[50000.0, 80000.0], hybrid_coefficients=(ak, bk), surface_pressure=ps_da, keep_attrs=True),
-            lambda: pressure_pp2dint(t_hyb, levels=[50000.0, 80000.0], hybrid_coefficients=(ak, bk), surface_pressure=ps_da, keep_attrs=False),
+            lambda: pressure_pp2dint(
+                t_hyb,
+                levels=[50000.0, 80000.0],
+                hybrid_coefficients=(ak, bk),
+                surface_pressure=ps_da,
+                keep_attrs=True,
+            ),
+            lambda: pressure_pp2dint(
+                t_hyb,
+                levels=[50000.0, 80000.0],
+                hybrid_coefficients=(ak, bk),
+                surface_pressure=ps_da,
+                keep_attrs=False,
+            ),
         ),
         (
             lambda: gpept(t_hyb, pressure=p_hyb, keep_attrs=True),
@@ -770,7 +898,9 @@ def test_accessor_streaming_contracts_constants_grib_lnsp_and_dask(
     bk = np.linspace(0.0, 1.0, nlev + 1)
     pv = np.concatenate([ak, bk])
     sp_vals = np.full(ncol, 100000.0)
-    lnsp_da = xr.DataArray(np.log(sp_vals), dims=("col",), coords={"col": np.arange(ncol)}, name="lnsp")
+    lnsp_da = xr.DataArray(
+        np.log(sp_vals), dims=("col",), coords={"col": np.arange(ncol)}, name="lnsp"
+    )
 
     q_np = np.full((nlev, ncol), 0.01, dtype=np.float64)
     t_np = np.full((nlev, ncol), 280.0, dtype=np.float64)
@@ -806,10 +936,26 @@ def test_accessor_streaming_contracts_constants_grib_lnsp_and_dask(
 
     ds = xr.Dataset(
         {
-            "u": (("hybrid", "col"), dask_da.from_array(u_np, chunks=(2, 2)), {"GRIB_pv": pv, "custom": "u"}),
-            "v": (("hybrid", "col"), dask_da.from_array(v_np, chunks=(2, 2)), {"GRIB_pv": pv}),
-            "q": (("hybrid", "col"), dask_da.from_array(q_np, chunks=(2, 2)), {"GRIB_pv": pv}),
-            "t": (("hybrid", "col"), dask_da.from_array(t_np, chunks=(2, 2)), {"GRIB_pv": pv}),
+            "u": (
+                ("hybrid", "col"),
+                dask_da.from_array(u_np, chunks=(2, 2)),
+                {"GRIB_pv": pv, "custom": "u"},
+            ),
+            "v": (
+                ("hybrid", "col"),
+                dask_da.from_array(v_np, chunks=(2, 2)),
+                {"GRIB_pv": pv},
+            ),
+            "q": (
+                ("hybrid", "col"),
+                dask_da.from_array(q_np, chunks=(2, 2)),
+                {"GRIB_pv": pv},
+            ),
+            "t": (
+                ("hybrid", "col"),
+                dask_da.from_array(t_np, chunks=(2, 2)),
+                {"GRIB_pv": pv},
+            ),
             "lnsp": lnsp_da,
         },
         coords={"hybrid": np.arange(1, nlev + 1), "col": np.arange(ncol)},
@@ -844,7 +990,9 @@ def test_accessor_streaming_contracts_constants_grib_lnsp_and_dask(
 
     with pytest.raises(ValueError, match="at most one"):
         q_da.fp.streaming_column_integral(
-            surface_pressure=lnsp_da, constants=tc_custom, thermodynamic_constants=ThermodynamicConstants()
+            surface_pressure=lnsp_da,
+            constants=tc_custom,
+            thermodynamic_constants=ThermodynamicConstants(),
         )
     with pytest.raises(ValueError, match="at most one"):
         ds.fp.streaming_budget(

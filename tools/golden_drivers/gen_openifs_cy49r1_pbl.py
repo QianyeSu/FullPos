@@ -178,7 +178,15 @@ def _compile_cy49r1_pbl_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy49r1_pbl_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -195,31 +203,87 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
 
     lib.cy49r1_pbl_init_constants_c.argtypes = []
     lib.cy49r1_vdfdpbl_c.argtypes = [
-        c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_vdfeis_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_vdftofdc_c.argtypes = [
-        c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_ductdia_c.argtypes = [
-        c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_diag_turb_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i, c_i,
-        c_ip, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_vdfhghtn_ri_khvfl_c.argtypes = [
-        c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
 
     lib.cy49r1_pbl_init_constants_c()
@@ -250,7 +314,22 @@ def _build_vdfdpbl_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     # 3: shallow marine BLH (~450 m)
     # 4: well-mixed fallback ZPARZI = 1000 m (zrilev <= 0.25 everywhere)
     # 5: calm wind triggering REPDU2 = 0.01 floor
-    z_m = _f64([3500.0, 2600.0, 1900.0, 1400.0, 1000.0, 750.0, 550.0, 400.0, 280.0, 160.0, 60.0, 10.0])
+    z_m = _f64(
+        [
+            3500.0,
+            2600.0,
+            1900.0,
+            1400.0,
+            1000.0,
+            750.0,
+            550.0,
+            400.0,
+            280.0,
+            160.0,
+            60.0,
+            10.0,
+        ]
+    )
     nlev = int(z_m.size)
     ncol = 6
     geom = _f64(np.repeat(z_m[:, None] * RG, ncol, axis=1))
@@ -261,7 +340,22 @@ def _build_vdfdpbl_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     q = np.zeros((nlev, ncol), dtype=np.float64)
 
     # Col 0: stable nocturnal
-    t[:, 0] = np.array([258.0, 264.0, 269.0, 272.5, 275.0, 276.8, 278.0, 278.8, 279.2, 277.5, 274.5, 272.0])
+    t[:, 0] = np.array(
+        [
+            258.0,
+            264.0,
+            269.0,
+            272.5,
+            275.0,
+            276.8,
+            278.0,
+            278.8,
+            279.2,
+            277.5,
+            274.5,
+            272.0,
+        ]
+    )
     q[:, 0] = np.full(nlev, 0.003)
     u[:, 0] = np.linspace(12.0, 3.5, nlev)
     v[:, 0] = np.linspace(4.0, 1.0, nlev)
@@ -313,9 +407,17 @@ def _build_vdfdpbl_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pdhpbl = _f64(np.zeros(ncol))
 
     lib.cy49r1_vdfdpbl_c(
-        ncol, nlev,
-        _ptr_f64(u), _ptr_f64(v), _ptr_f64(t), _ptr_f64(q), _ptr_f64(geom),
-        _ptr_f64(kmfl), _ptr_f64(khfl), _ptr_f64(kqfl), _ptr_f64(pdhpbl),
+        ncol,
+        nlev,
+        _ptr_f64(u),
+        _ptr_f64(v),
+        _ptr_f64(t),
+        _ptr_f64(q),
+        _ptr_f64(geom),
+        _ptr_f64(kmfl),
+        _ptr_f64(khfl),
+        _ptr_f64(kqfl),
+        _ptr_f64(pdhpbl),
     )
 
     return {
@@ -336,8 +438,12 @@ def _build_vdfdpbl_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 def _build_vdfeis_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     # 6 columns x 6 levels (0-based k_upper=2 -> 700 hPa, k_mid=3 -> 850 hPa, k_sfc=5 -> 1000 hPa)
     # 1-based Fortran indices: NJKT6 = 3, NJKT4 = 4, KLEV = 6
-    p_levels = np.array([25_000.0, 50_000.0, 70_000.0, 85_000.0, 92_500.0, 100_000.0], dtype=np.float64)
-    z_levels = np.array([10_500.0, 5_600.0, 3_050.0, 1_500.0, 760.0, 100.0], dtype=np.float64)
+    p_levels = np.array(
+        [25_000.0, 50_000.0, 70_000.0, 85_000.0, 92_500.0, 100_000.0], dtype=np.float64
+    )
+    z_levels = np.array(
+        [10_500.0, 5_600.0, 3_050.0, 1_500.0, 760.0, 100.0], dtype=np.float64
+    )
     nlev = int(p_levels.size)
     ncol = 6
 
@@ -362,7 +468,14 @@ def _build_vdfeis_cases(lib: ctypes.CDLL) -> dict[str, Any]:
             [0.0020, 0.0008, 0.0040, 0.0060, 0.0005, 0.0030],
             [0.0040, 0.0015, 0.0090, 0.0120, 0.0008, 0.0070],
             [0.0080, 0.0020, 0.0130, 0.0160, 0.0002, 0.0100],
-            [0.0100, 0.0022, 0.0160, 0.0200, 0.00005, 0.0120],  # col 4 exercises eis_q_min=1e-4
+            [
+                0.0100,
+                0.0022,
+                0.0160,
+                0.0200,
+                0.00005,
+                0.0120,
+            ],  # col 4 exercises eis_q_min=1e-4
         ]
     )
     lcl_given = _f64([420.0, 310.0, 680.0, 550.0, 2400.0, 790.0])
@@ -373,9 +486,17 @@ def _build_vdfeis_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     for ldclcomp, label in ((1, "ldclcomp_true"), (0, "ldclcomp_false")):
         peis = _f64(np.zeros(ncol))
         lib.cy49r1_vdfeis_c(
-            ncol, nlev, njkt4, njkt6, ldclcomp,
-            _ptr_f64(t), _ptr_f64(q), _ptr_f64(p), _ptr_f64(geom),
-            _ptr_f64(lcl_given), _ptr_f64(peis),
+            ncol,
+            nlev,
+            njkt4,
+            njkt6,
+            ldclcomp,
+            _ptr_f64(t),
+            _ptr_f64(q),
+            _ptr_f64(p),
+            _ptr_f64(geom),
+            _ptr_f64(lcl_given),
+            _ptr_f64(peis),
         )
         golden[label] = peis.tolist()
 
@@ -396,7 +517,9 @@ def _build_vdfeis_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 def _build_vdftofdc_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     # 5 columns x 10 levels spanning z > 5000 m, z == 4999/5001 boundary,
     # calm wind (REPDU2), sigflt=0, and strong orography.
-    z_m = _f64([8000.0, 6200.0, 5001.0, 4999.0, 3500.0, 2200.0, 1200.0, 600.0, 200.0, 30.0])
+    z_m = _f64(
+        [8000.0, 6200.0, 5001.0, 4999.0, 3500.0, 2200.0, 1200.0, 600.0, 200.0, 30.0]
+    )
     nlev = int(z_m.size)
     ncol = 5
     geom = _f64(np.repeat(z_m[:, None] * RG, ncol, axis=1))
@@ -425,8 +548,12 @@ def _build_vdftofdc_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     ptofdc = _f64(np.zeros((nlev, ncol)))
 
     lib.cy49r1_vdftofdc_c(
-        ncol, nlev,
-        _ptr_f64(u), _ptr_f64(v), _ptr_f64(geom), _ptr_f64(sigflt),
+        ncol,
+        nlev,
+        _ptr_f64(u),
+        _ptr_f64(v),
+        _ptr_f64(geom),
+        _ptr_f64(sigflt),
         _ptr_f64(ptofdc),
     )
 
@@ -449,7 +576,22 @@ def _build_ductdia_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     # 3: no duct -> -1.0 sentinels
     # 4: strong trapping gradient strictly above 2500 m -> ignored (-1.0 sentinels)
     z_m = _f64(
-        [3400.0, 2900.0, 2700.0, 2300.0, 1800.0, 1400.0, 1100.0, 850.0, 650.0, 450.0, 280.0, 160.0, 80.0, 20.0]
+        [
+            3400.0,
+            2900.0,
+            2700.0,
+            2300.0,
+            1800.0,
+            1400.0,
+            1100.0,
+            850.0,
+            650.0,
+            450.0,
+            280.0,
+            160.0,
+            80.0,
+            20.0,
+        ]
     )
     nlev = int(z_m.size)
     ncol = 5
@@ -462,28 +604,88 @@ def _build_ductdia_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
     # Col 0: surface duct (sharp q drop right above lowest level 20 m -> 80 m -> 160 m)
     q[:, 0] = np.array(
-        [0.003, 0.0035, 0.004, 0.0045, 0.005, 0.0055, 0.006, 0.0065, 0.007, 0.0073, 0.0075, 0.0076, 0.0100, 0.0185]
+        [
+            0.003,
+            0.0035,
+            0.004,
+            0.0045,
+            0.005,
+            0.0055,
+            0.006,
+            0.0065,
+            0.007,
+            0.0073,
+            0.0075,
+            0.0076,
+            0.0100,
+            0.0185,
+        ]
     )
 
     # Col 1: elevated duct (650 m..850 m) with ZM_SURF < ZM_MIN
     # Moderate q below 650 m so M increases smoothly with height, then steep drop 650->850 m
     # that leaves ZM_MIN > ZM_SURF.
     q[:, 1] = np.array(
-        [0.003, 0.0033, 0.0036, 0.004, 0.0043, 0.0046, 0.0048, 0.0050, 0.0135, 0.0138, 0.0140, 0.0142, 0.0144, 0.0145]
+        [
+            0.003,
+            0.0033,
+            0.0036,
+            0.004,
+            0.0043,
+            0.0046,
+            0.0048,
+            0.0050,
+            0.0135,
+            0.0138,
+            0.0140,
+            0.0142,
+            0.0144,
+            0.0145,
+        ]
     )
 
     # Col 2: elevated duct (450 m..650 m) with ZM_SURF >= ZM_MIN -> PZDCBOT = 0.0, PZTLBOT > 0
     # High q near surface (0.019 -> 0.018 at 450 m) keeps dN/dz > -0.157 below 450 m while
     # ensuring a sharp drop at 450->650 m (0.018 -> 0.001) pulls ZM_MIN below ZM_SURF.
     q[:, 2] = np.array(
-        [0.0005, 0.0006, 0.0007, 0.0008, 0.0009, 0.0010, 0.0010, 0.0010, 0.0010, 0.0180, 0.0183, 0.0186, 0.0188, 0.0190]
+        [
+            0.0005,
+            0.0006,
+            0.0007,
+            0.0008,
+            0.0009,
+            0.0010,
+            0.0010,
+            0.0010,
+            0.0010,
+            0.0180,
+            0.0183,
+            0.0186,
+            0.0188,
+            0.0190,
+        ]
     )
 
     # Col 3: no duct (smooth profile already set)
 
     # Col 4: trapping gradient strictly above 2500 m (2700 -> 2900 m)
     q[:, 4] = np.array(
-        [0.0010, 0.0012, 0.0140, 0.0135, 0.0125, 0.0118, 0.0110, 0.0105, 0.0100, 0.0096, 0.0092, 0.0089, 0.0087, 0.0085]
+        [
+            0.0010,
+            0.0012,
+            0.0140,
+            0.0135,
+            0.0125,
+            0.0118,
+            0.0110,
+            0.0105,
+            0.0100,
+            0.0096,
+            0.0092,
+            0.0089,
+            0.0087,
+            0.0085,
+        ]
     )
 
     t = _f64(t)
@@ -496,10 +698,18 @@ def _build_ductdia_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pztltop = _f64(np.zeros(ncol))
 
     lib.cy49r1_ductdia_c(
-        ncol, nlev,
-        _ptr_f64(t), _ptr_f64(q), _ptr_f64(p), _ptr_f64(geom),
-        _ptr_f64(prefrac), _ptr_f64(pdndz_min), _ptr_f64(pdndz_avg),
-        _ptr_f64(pzdcbot), _ptr_f64(pztlbot), _ptr_f64(pztltop),
+        ncol,
+        nlev,
+        _ptr_f64(t),
+        _ptr_f64(q),
+        _ptr_f64(p),
+        _ptr_f64(geom),
+        _ptr_f64(prefrac),
+        _ptr_f64(pdndz_min),
+        _ptr_f64(pdndz_avg),
+        _ptr_f64(pzdcbot),
+        _ptr_f64(pztlbot),
+        _ptr_f64(pztltop),
     )
 
     return {
@@ -588,13 +798,25 @@ def _build_diag_turb_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         pedrp1 = _f64(np.zeros((nlev, ncol)))
         pedrp2 = _f64(np.zeros((nlev, ncol)))
         lib.cy49r1_diag_turb_c(
-            ncol, nlev, legwwms, klaunch, njkt1, njkt5, njkt8,
-            _ptr_i32(ktype), _ptr_f64(paph),
-            _ptr_f64(u), _ptr_f64(v),
-            _ptr_f64(tend_udif), _ptr_f64(tend_vdif),
-            _ptr_f64(tend_t), _ptr_f64(pdisscu),
-            _ptr_f64(tenogw_u), _ptr_f64(tenogw_v),
-            _ptr_f64(pedrp1), _ptr_f64(pedrp2),
+            ncol,
+            nlev,
+            legwwms,
+            klaunch,
+            njkt1,
+            njkt5,
+            njkt8,
+            _ptr_i32(ktype),
+            _ptr_f64(paph),
+            _ptr_f64(u),
+            _ptr_f64(v),
+            _ptr_f64(tend_udif),
+            _ptr_f64(tend_vdif),
+            _ptr_f64(tend_t),
+            _ptr_f64(pdisscu),
+            _ptr_f64(tenogw_u),
+            _ptr_f64(tenogw_v),
+            _ptr_f64(pedrp1),
+            _ptr_f64(pedrp2),
         )
         golden[label] = {
             "pedrp1": pedrp1.tolist(),
@@ -674,10 +896,17 @@ def _build_vdfhghtn_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pri = _f64(np.zeros((nlev, ncol)))
     pkhvfl = _f64(np.zeros(ncol))
     lib.cy49r1_vdfhghtn_ri_khvfl_c(
-        ncol, nlev,
-        _ptr_f64(u), _ptr_f64(v), _ptr_f64(t), _ptr_f64(q), _ptr_f64(geom),
-        _ptr_f64(khfl), _ptr_f64(kqfl),
-        _ptr_f64(pri), _ptr_f64(pkhvfl),
+        ncol,
+        nlev,
+        _ptr_f64(u),
+        _ptr_f64(v),
+        _ptr_f64(t),
+        _ptr_f64(q),
+        _ptr_f64(geom),
+        _ptr_f64(khfl),
+        _ptr_f64(kqfl),
+        _ptr_f64(pri),
+        _ptr_f64(pkhvfl),
     )
 
     return {
@@ -739,7 +968,9 @@ def main() -> None:
             openifs_root = tmp_path / "openifs_src"
             fetch_upstream_tree(openifs_root)
 
-        so_path = _compile_cy49r1_pbl_shared(openifs_root, tmp_path / "build", fc=args.fc)
+        so_path = _compile_cy49r1_pbl_shared(
+            openifs_root, tmp_path / "build", fc=args.fc
+        )
         lib = _bind_library(so_path)
 
         payload: dict[str, Any] = {

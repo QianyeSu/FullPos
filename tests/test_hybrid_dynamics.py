@@ -79,8 +79,14 @@ def _sample_hybrid_columns(
     ).astype(dtype)
     ql = rng.normal(0.0, 1.0e-8, size=(ncol, nlev)).astype(dtype)
     qm = rng.normal(0.0, 1.0e-8, size=(ncol, nlev)).astype(dtype)
-    u = (10.0 + 5.0 * np.sin(2.0 * np.pi * k_frac) + rng.normal(0.0, 1.0, size=(ncol, nlev))).astype(dtype)
-    v = (3.0 * np.cos(2.0 * np.pi * k_frac) + rng.normal(0.0, 1.0, size=(ncol, nlev))).astype(dtype)
+    u = (
+        10.0
+        + 5.0 * np.sin(2.0 * np.pi * k_frac)
+        + rng.normal(0.0, 1.0, size=(ncol, nlev))
+    ).astype(dtype)
+    v = (
+        3.0 * np.cos(2.0 * np.pi * k_frac) + rng.normal(0.0, 1.0, size=(ncol, nlev))
+    ).astype(dtype)
     div = rng.normal(0.0, 1.0e-5, size=(ncol, nlev)).astype(dtype)
     return {
         "ak": ak,
@@ -108,7 +114,10 @@ def _grid_latlon_rad(grid_name: str) -> tuple[Any, np.ndarray, np.ndarray]:
     if g.is_reduced:
         lat_1d = gaussian_latitudes(g.nlat)
         lats = np.concatenate(
-            [np.full(int(nlon), lat_1d[i], dtype=np.float64) for i, nlon in enumerate(g.pl)]
+            [
+                np.full(int(nlon), lat_1d[i], dtype=np.float64)
+                for i, nlon in enumerate(g.pl)
+            ]
         )
         lons = np.concatenate([regular_longitudes(int(nlon)) for nlon in g.pl])
     else:
@@ -196,8 +205,12 @@ def test_hybrid_dynamics_chain_isothermal_zero_pgf_and_dtype(dtype: Any) -> None
     )
     assert pgf["psgrtl"].dtype == dtype
 
-    orogl_hyd = (-(rd * 255.0 / d["ps_f64"]) * d["prel"].astype(np.float64)).astype(dtype)
-    orogm_hyd = (-(rd * 255.0 / d["ps_f64"]) * d["prem"].astype(np.float64)).astype(dtype)
+    orogl_hyd = (-(rd * 255.0 / d["ps_f64"]) * d["prel"].astype(np.float64)).astype(
+        dtype
+    )
+    orogm_hyd = (-(rd * 255.0 / d["ps_f64"]) * d["prem"].astype(np.float64)).astype(
+        dtype
+    )
     fused_pgf = fp.diagnose_pressure_gradient_force(
         t_iso,
         zeros_3d,
@@ -269,7 +282,9 @@ def test_gpcty_gppwc_gptco3_and_custom_constants() -> None:
     assert cty["dps_dt"].shape == (4,)
     np.testing.assert_allclose(cty["evel"][:, 0], 0.0, atol=1e-14)
     np.testing.assert_allclose(cty["evel"][:, -1], 0.0, atol=1e-14)
-    np.testing.assert_allclose(cty["dps_dt"] + np.sum(cty["divdp"], axis=-1), 0.0, atol=1e-12)
+    np.testing.assert_allclose(
+        cty["dps_dt"] + np.sum(cty["divdp"], axis=-1), 0.0, atol=1e-12
+    )
 
     pevt = np.array([0.05, -0.02, 0.01, -0.03], dtype=np.float64)
     dphy = np.full_like(d["u"], 1.0e-6)
@@ -291,11 +306,15 @@ def test_gpcty_gppwc_gptco3_and_custom_constants() -> None:
 
     custom_tc = fp.ThermodynamicConstants(g=10.0, rd=290.0)
     gph = fp.diagnose_gphpre_extended(d["ps"], ak=ak, bk=bk, constants=custom_tc)
-    pwch_hyb = fp.diagnose_gppwc(d["q"], ak=ak, bk=bk, surface_pressure=d["ps"], constants=custom_tc)
+    pwch_hyb = fp.diagnose_gppwc(
+        d["q"], ak=ak, bk=bk, surface_pressure=d["ps"], constants=custom_tc
+    )
     pwch_exp = fp.diagnose_gppwc(d["q"], presh=gph["presh"], constants=custom_tc)
     np.testing.assert_allclose(pwch_hyb, pwch_exp, rtol=1e-13, atol=1e-13)
 
-    tco3_hyb = fp.diagnose_gptco3(d["q"], ak=ak, bk=bk, surface_pressure=d["ps"], constants=custom_tc)
+    tco3_hyb = fp.diagnose_gptco3(
+        d["q"], ak=ak, bk=bk, surface_pressure=d["ps"], constants=custom_tc
+    )
     tco3_delp = fp.diagnose_gptco3(d["q"], delp=gph["delp"], constants=custom_tc)
     np.testing.assert_allclose(tco3_hyb, tco3_delp, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(pwch_hyb[:, -1], tco3_hyb, rtol=1e-13, atol=1e-13)
@@ -322,7 +341,14 @@ def test_f32_3d_with_f64_surface_pressure_keeps_f32_outputs() -> None:
     assert pgf["phifl"].dtype == np.float32
 
     cty = fp.diagnose_gpcty(
-        d["u"], d["v"], d["div"], d["prel"], d["prem"], ak=ak, bk=bk, surface_pressure=ps_f64
+        d["u"],
+        d["v"],
+        d["div"],
+        d["prel"],
+        d["prem"],
+        ak=ak,
+        bk=bk,
+        surface_pressure=ps_f64,
     )
     cty_f64 = fp.diagnose_gpcty(
         d["u"].astype(np.float64),
@@ -339,7 +365,9 @@ def test_f32_3d_with_f64_surface_pressure_keeps_f32_outputs() -> None:
     assert cty["dps_dt"].dtype == np.float32
     np.testing.assert_allclose(cty["omega"], cty_f64["omega"], rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(cty["dps_dt"], cty_f64["dps_dt"], rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(cty["dps_dt"], -cty["psdvbc"][:, -1], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        cty["dps_dt"], -cty["psdvbc"][:, -1], rtol=1e-6, atol=1e-6
+    )
 
     pwch = fp.diagnose_gppwc(d["q"], ak=ak, bk=bk, surface_pressure=ps_f64)
     tco3 = fp.diagnose_gptco3(d["q"], ak=ak, bk=bk, surface_pressure=ps_f64)
@@ -363,7 +391,9 @@ def test_streaming_column_tracer_accumulator_chunk_invariance() -> None:
         assert slab is not None
         pw_slabs.append(slab)
     assert acc.is_complete
-    np.testing.assert_allclose(np.concatenate(pw_slabs, axis=-1), ref_pwch, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        np.concatenate(pw_slabs, axis=-1), ref_pwch, rtol=1e-13, atol=1e-13
+    )
     np.testing.assert_allclose(acc.finalize(), ref_tco3, rtol=1e-13, atol=1e-13)
 
     acc.reset()
@@ -374,7 +404,9 @@ def test_streaming_column_tracer_accumulator_chunk_invariance() -> None:
     acc_dp = fp.StreamingColumnTracerAccumulator.delp(7, 10, input_itemsize=4)
     acc_dp.update(0, 5, q32[:, :5], delp=delp[:, :5])
     acc_dp.update(5, 10, q32[:, 5:], delp=delp[:, 5:])
-    np.testing.assert_allclose(acc_dp.finalize(consume=True), ref_tco3, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        acc_dp.finalize(consume=True), ref_tco3, rtol=1e-6, atol=1e-6
+    )
 
 
 def test_hybrid_dynamics_dask_unknown_chunks_single_exec_and_accessors(
@@ -396,7 +428,11 @@ def test_hybrid_dynamics_dask_unknown_chunks_single_exec_and_accessors(
     ps_unk = da.from_array(ps_np, chunks=(1, 3))
     ps_unk = da.map_blocks(lambda x: x, ps_unk, chunks=(np.nan, 3), dtype=np.float32)
 
-    rs_mod = fp.native._import_native_module() if hasattr(fp.native, "_import_native_module") else None
+    rs_mod = (
+        fp.native._import_native_module()
+        if hasattr(fp.native, "_import_native_module")
+        else None
+    )
     if rs_mod is None:
         import fullpos._fullpos_rs as rs_mod
 
@@ -430,14 +466,25 @@ def test_hybrid_dynamics_dask_unknown_chunks_single_exec_and_accessors(
     assert computed.dtype == np.float32
 
     ref = fp.diagnose_pressure_gradient_force(
-        t_np, tl_np, tm_np, prel_np, prem_np, orogl_np, orogm_np, ak=ak, bk=bk, surface_pressure=ps_np
+        t_np,
+        tl_np,
+        tm_np,
+        prel_np,
+        prem_np,
+        orogl_np,
+        orogm_np,
+        ak=ak,
+        bk=bk,
+        surface_pressure=ps_np,
     )
     np.testing.assert_allclose(computed, ref["psgrtl"], rtol=1e-6, atol=1e-6)
 
     xyb_lazy = fp.diagnose_gpgrxyb(ps_unk, prel_np, prem_np, ak=ak, bk=bk, axis=-1)
     assert da.core.is_dask_collection(xyb_lazy["coefd"])
     xyb_ref = fp.diagnose_gpgrxyb(ps_np, prel_np, prem_np, ak=ak, bk=bk, axis=-1)
-    np.testing.assert_allclose(xyb_lazy["coefd"].compute(), xyb_ref["coefd"], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        xyb_lazy["coefd"].compute(), xyb_ref["coefd"], rtol=1e-6, atol=1e-6
+    )
 
     fp.register_xarray_accessor()
     ds = xr.Dataset(
@@ -462,25 +509,39 @@ def test_hybrid_dynamics_dask_unknown_chunks_single_exec_and_accessors(
 
     pgf_ds = ds.fp.diagnose_pressure_gradient_force(ak=ak, bk=bk)
     pgf_da = ds["t"].fp.diagnose_pressure_gradient_force(
-        ds["tl"], ds["tm"], ds["prel"], ds["prem"], ds["orogl"], ds["orogm"],
-        ak=ak, bk=bk, surface_pressure=ds["sp"],
+        ds["tl"],
+        ds["tm"],
+        ds["prel"],
+        ds["prem"],
+        ds["orogl"],
+        ds["orogm"],
+        ak=ak,
+        bk=bk,
+        surface_pressure=ds["sp"],
     )
-    np.testing.assert_allclose(pgf_ds["psgrtl"].values, ref["psgrtl"], rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(pgf_da["psgrtl"].values, ref["psgrtl"], rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        pgf_ds["psgrtl"].values, ref["psgrtl"], rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        pgf_da["psgrtl"].values, ref["psgrtl"], rtol=1e-6, atol=1e-6
+    )
     pw_ds = ds.fp.diagnose_gppwc(ak=ak, bk=bk)
     co3_ds = ds.fp.diagnose_gptco3(o3="q", ak=ak, bk=bk)
-    np.testing.assert_allclose(pw_ds.isel(level_half=-1).values, co3_ds.values, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(
+        pw_ds.isel(level_half=-1).values, co3_ds.values, rtol=1e-6, atol=1e-6
+    )
 
 
 @pytest.mark.parametrize("grid_name", ["F16", "O16"])
 def test_spherical_poisson_and_flux_div_analytical_harmonics(grid_name: str) -> None:
     g, lat_r, lon_r = _grid_latlon_rad(grid_name)
     a = 6_371_229.0
-    chi_true = (3.0 * np.sin(lat_r) ** 2 - 1.0) + np.cos(2.0 * lon_r) * (np.cos(lat_r) ** 2) * np.sin(lat_r)
-    rhs = (
-        (-6.0 / (a * a)) * (3.0 * np.sin(lat_r) ** 2 - 1.0)
-        + (-12.0 / (a * a)) * np.cos(2.0 * lon_r) * (np.cos(lat_r) ** 2) * np.sin(lat_r)
-    )
+    chi_true = (3.0 * np.sin(lat_r) ** 2 - 1.0) + np.cos(2.0 * lon_r) * (
+        np.cos(lat_r) ** 2
+    ) * np.sin(lat_r)
+    rhs = (-6.0 / (a * a)) * (3.0 * np.sin(lat_r) ** 2 - 1.0) + (
+        -12.0 / (a * a)
+    ) * np.cos(2.0 * lon_r) * (np.cos(lat_r) ** 2) * np.sin(lat_r)
     res = fp.solve_spherical_poisson(rhs, grid=g)
     np.testing.assert_allclose(res["chi"], chi_true, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(res["global_mean_rhs"], 0.0, atol=1e-18)
@@ -501,20 +562,30 @@ def test_gpmasscor_grids_dask_f32_and_accessors(grid_spec: str) -> None:
     orog = 4000.0 * (np.cos(lat_r) ** 2) * np.cos(2.0 * lon_r)
 
     ps_in = np.exp(lnsp)
-    rms_ps_in = float(np.sqrt(np.mean(ps_in ** 2)))
+    rms_ps_in = float(np.sqrt(np.mean(ps_in**2)))
 
-    mc_prop = fp.diagnose_gpmasscor(lnsp, grid=g, mass_target=101_000.0, mode="proportional")
-    mc_wght = fp.diagnose_gpmasscor(lnsp, grid=g, orog=orog, mass_target=101_000.0, mode="weighted")
+    mc_prop = fp.diagnose_gpmasscor(
+        lnsp, grid=g, mass_target=101_000.0, mode="proportional"
+    )
+    mc_wght = fp.diagnose_gpmasscor(
+        lnsp, grid=g, orog=orog, mass_target=101_000.0, mode="weighted"
+    )
     assert "weights" not in mc_prop
     assert "weights" in mc_wght
     assert np.all(mc_wght["ps_corrected"] > 0.0)
     assert np.all(mc_wght["weights"] >= 0.0)
     assert np.any(mc_wght["weights"] > 0.0)
     for res in (mc_prop, mc_wght):
-        np.testing.assert_allclose(np.exp(res["lnsp_corrected"]), res["ps_corrected"], rtol=1e-12)
-        np.testing.assert_allclose(res["ps_corrected"], ps_in + res["delta_ps"], rtol=1e-12, atol=1e-9)
+        np.testing.assert_allclose(
+            np.exp(res["lnsp_corrected"]), res["ps_corrected"], rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            res["ps_corrected"], ps_in + res["delta_ps"], rtol=1e-12, atol=1e-9
+        )
         np.testing.assert_allclose(res["mass_target"], 101_000.0, rtol=1e-14)
-        np.testing.assert_allclose(res["dm"], res["mass_current"] - res["mass_target"], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            res["dm"], res["mass_current"] - res["mass_target"], rtol=1e-12, atol=1e-12
+        )
         np.testing.assert_allclose(
             res["dm_ratio_pct"],
             100.0 * res["dm"] / res["mass_target"],
@@ -525,7 +596,9 @@ def test_gpmasscor_grids_dask_f32_and_accessors(grid_spec: str) -> None:
 
     if grid_spec in ("F16", "O16"):
         # Direct Gaussian grid: verify exact proportional/weighted delta_ps, weights, and diff %
-        np.testing.assert_allclose(mc_prop["mass_current"], mc_wght["mass_current"], rtol=1e-14)
+        np.testing.assert_allclose(
+            mc_prop["mass_current"], mc_wght["mass_current"], rtol=1e-14
+        )
         np.testing.assert_allclose(
             mc_prop["delta_ps"],
             ps_in * (mc_prop["mass_target"] / mc_prop["mass_current"] - 1.0),
@@ -537,7 +610,9 @@ def test_gpmasscor_grids_dask_f32_and_accessors(grid_spec: str) -> None:
             / np.sum(mc_wght["weights"] ** 2)
         )
         assert lam > 0.0
-        np.testing.assert_allclose(mc_wght["delta_ps"], -lam * mc_wght["weights"], rtol=1e-12, atol=1e-9)
+        np.testing.assert_allclose(
+            mc_wght["delta_ps"], -lam * mc_wght["weights"], rtol=1e-12, atol=1e-9
+        )
         for res in (mc_prop, mc_wght):
             np.testing.assert_allclose(
                 res["max_diff_pct"],
@@ -557,7 +632,12 @@ def test_gpmasscor_grids_dask_f32_and_accessors(grid_spec: str) -> None:
     lnsp_2 = np.stack([lnsp, lnsp + 1.0e-3], axis=0).astype(np.float32)
     targets = np.array([101_000.0, 101_050.0], dtype=np.float64)
     mc_batched = fp.diagnose_gpmasscor(
-        lnsp_2, grid=g, orog=orog.astype(np.float32), mass_target=targets, mode="weighted", chunk_size=1
+        lnsp_2,
+        grid=g,
+        orog=orog.astype(np.float32),
+        mass_target=targets,
+        mode="weighted",
+        chunk_size=1,
     )
     assert mc_batched["ps_corrected"].dtype == np.float32
     assert mc_batched["delta_ps"].dtype == np.float32
@@ -579,9 +659,15 @@ def test_gpmasscor_grids_dask_f32_and_accessors(grid_spec: str) -> None:
 
     fp.register_xarray_accessor()
     hdims = ("y", "x") if lnsp.ndim == 2 else ("cell",)
-    lnsp_da = xr.DataArray(da.from_array(lnsp_2, chunks=(1, *lnsp.shape)), dims=("time", *hdims), name="lnsp")
+    lnsp_da = xr.DataArray(
+        da.from_array(lnsp_2, chunks=(1, *lnsp.shape)),
+        dims=("time", *hdims),
+        name="lnsp",
+    )
     orog_da = xr.DataArray(orog.astype(np.float32), dims=hdims, name="orog")
-    mc_da = lnsp_da.fp.diagnose_gpmasscor(grid=g, orog=orog_da, mass_target=targets, mode="weighted")
+    mc_da = lnsp_da.fp.diagnose_gpmasscor(
+        grid=g, orog=orog_da, mass_target=targets, mode="weighted"
+    )
     for k in (
         "lnsp_corrected",
         "ps_corrected",
@@ -595,4 +681,6 @@ def test_gpmasscor_grids_dask_f32_and_accessors(grid_spec: str) -> None:
         "rms_diff_pct",
     ):
         assert da.core.is_dask_collection(mc_da[k].data)
-        np.testing.assert_allclose(mc_da[k].compute().values, mc_batched[k], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(
+            mc_da[k].compute().values, mc_batched[k], rtol=1e-6, atol=1e-6
+        )

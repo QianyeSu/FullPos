@@ -23,21 +23,31 @@ def _has_native_backend() -> bool:
 
 def _has_any_netcdf_engine() -> bool:
     return any(
-        importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy")
+        importlib.util.find_spec(m) is not None
+        for m in ("netCDF4", "h5netcdf", "scipy")
     )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("clip_humidity", [True, False])
-def test_correct_surface_orography_nan_propagation(dtype: type[np.floating], clip_humidity: bool) -> None:
+def test_correct_surface_orography_nan_propagation(
+    dtype: type[np.floating], clip_humidity: bool
+) -> None:
     import fullpos as fp
 
     dt = np.dtype(dtype)
     n = 7
     phi_src = np.array([np.nan, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=dt)
-    phi_tgt = np.array([1000.0, np.nan, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0], dtype=dt)
-    sp = np.array([101325.0, 101325.0, np.nan, 101325.0, 101325.0, 101325.0, 101325.0], dtype=dt)
+    phi_tgt = np.array(
+        [1000.0, np.nan, 1000.0, 1000.0, 1000.0, 1000.0, 1000.0], dtype=dt
+    )
+    sp = np.array(
+        [101325.0, 101325.0, np.nan, 101325.0, 101325.0, 101325.0, 101325.0], dtype=dt
+    )
     t2m = np.array([288.15, 288.15, 288.15, np.nan, 288.15, 288.15, 288.15], dtype=dt)
     ts = np.array([290.0, 290.0, 290.0, 290.0, np.nan, 290.0, 290.0], dtype=dt)
     q2m = np.array([0.008, 0.008, 0.008, 0.008, 0.008, np.nan, 0.008], dtype=dt)
@@ -99,9 +109,14 @@ def test_correct_surface_orography_nan_propagation(dtype: type[np.floating], cli
     assert np.isnan(res_ts_rh["rh2m"][2]) and np.isnan(res_ts_rh["q2m"][2])
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_diagnose_surface_achmt_nan_propagation_all_inputs(dtype: type[np.floating]) -> None:
+def test_diagnose_surface_achmt_nan_propagation_all_inputs(
+    dtype: type[np.floating],
+) -> None:
     import fullpos as fp
 
     dt = np.dtype(dtype)
@@ -136,7 +151,10 @@ def test_diagnose_surface_achmt_nan_propagation_all_inputs(dtype: type[np.floati
         assert np.isfinite(out[key][10])
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_correct_surface_orography_and_achmt_parallel_nan_parity() -> None:
     import fullpos as fp
 
@@ -189,7 +207,10 @@ def test_correct_surface_orography_and_achmt_parallel_nan_parity() -> None:
     )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 @pytest.mark.parametrize("direction", ["cs_to_f8", "f8_to_cs"])
 @pytest.mark.parametrize("method", ["conservative", "bilinear", "knn"])
 @pytest.mark.parametrize("include_coords", [True, False])
@@ -213,7 +234,9 @@ def test_cubed_sphere_weights_esmf_and_scrip_roundtrip(
     rg = Regridder(src_grid, tgt_grid, method=method)
 
     expected_cs_areas = cs.cell_areas_sr().ravel()
-    np.testing.assert_allclose(expected_cs_areas, grid_cell_areas(cs).ravel(), rtol=1e-14, atol=1e-15)
+    np.testing.assert_allclose(
+        expected_cs_areas, grid_cell_areas(cs).ravel(), rtol=1e-14, atol=1e-15
+    )
     assert abs(float(expected_cs_areas.sum()) - 4.0 * np.pi) < 1e-14
 
     ds_esmf = export_esmf_weights(rg, include_coords=include_coords)
@@ -229,13 +252,19 @@ def test_cubed_sphere_weights_esmf_and_scrip_roundtrip(
         assert int(np.prod(dims)) == cs.size == 96
         np.testing.assert_array_equal(dims, np.array([96], dtype=np.int32))
 
-    np.testing.assert_allclose(ds_esmf[cs_esmf_area_key].values, expected_cs_areas, rtol=1e-14, atol=1e-15)
-    np.testing.assert_allclose(ds_scrip[cs_scrip_area_key].values, expected_cs_areas, rtol=1e-14, atol=1e-15)
+    np.testing.assert_allclose(
+        ds_esmf[cs_esmf_area_key].values, expected_cs_areas, rtol=1e-14, atol=1e-15
+    )
+    np.testing.assert_allclose(
+        ds_scrip[cs_scrip_area_key].values, expected_cs_areas, rtol=1e-14, atol=1e-15
+    )
 
     # Deterministic smooth test field on source grid
     if direction == "cs_to_f8":
         lats_r, lons_r = cs.latlon_rad()
-        field = (2.0 + np.cos(lats_r) * np.sin(lons_r) + 0.3 * np.sin(2.0 * lats_r)).astype(np.float64)
+        field = (
+            2.0 + np.cos(lats_r) * np.sin(lons_r) + 0.3 * np.sin(2.0 * lats_r)
+        ).astype(np.float64)
         field_flat = field.ravel()
     else:
         from fullpos.grids import parse_grid
@@ -245,7 +274,9 @@ def test_cubed_sphere_weights_esmf_and_scrip_roundtrip(
         lats_1d, lons_1d = _grid_latlon_rad_1d(g_f8)
         lats_r = lats_1d.reshape((g_f8.nlat, g_f8.work_nlon))
         lons_r = lons_1d.reshape((g_f8.nlat, g_f8.work_nlon))
-        field = (2.0 + np.cos(lats_r) * np.sin(lons_r) + 0.3 * np.sin(2.0 * lats_r)).astype(np.float64)
+        field = (
+            2.0 + np.cos(lats_r) * np.sin(lons_r) + 0.3 * np.sin(2.0 * lats_r)
+        ).astype(np.float64)
         field_flat = field.ravel()
 
     ref_out = rg(field)
@@ -254,13 +285,19 @@ def test_cubed_sphere_weights_esmf_and_scrip_roundtrip(
     for ds, loader in ((ds_esmf, load_esmf_weights), (ds_scrip, load_scrip_weights)):
         rg_explicit = loader(ds, source_grid=src_grid, target_grid=tgt_grid)
         out_explicit = rg_explicit(field)
-        np.testing.assert_allclose(out_explicit, ref_out, rtol=1e-12, atol=1e-13, equal_nan=True)
+        np.testing.assert_allclose(
+            out_explicit, ref_out, rtol=1e-12, atol=1e-13, equal_nan=True
+        )
 
         rg_inferred = loader(ds)
         field_inferred = field_flat if direction == "cs_to_f8" else field
         out_inferred = rg_inferred(field_inferred)
         np.testing.assert_allclose(
-            out_inferred.ravel(), ref_out.ravel(), rtol=1e-12, atol=1e-13, equal_nan=True
+            out_inferred.ravel(),
+            ref_out.ravel(),
+            rtol=1e-12,
+            atol=1e-13,
+            equal_nan=True,
         )
 
         if method == "conservative":
@@ -279,6 +316,10 @@ def test_cubed_sphere_weights_esmf_and_scrip_roundtrip(
         rg.to_esmf_weights(esmf_nc)
         rg.to_scrip_weights(scrip_nc)
         rg_nc = load_esmf_weights(esmf_nc, source_grid=src_grid, target_grid=tgt_grid)
-        np.testing.assert_allclose(rg_nc(field), ref_out, rtol=1e-12, atol=1e-13, equal_nan=True)
+        np.testing.assert_allclose(
+            rg_nc(field), ref_out, rtol=1e-12, atol=1e-13, equal_nan=True
+        )
         rg_sc = load_scrip_weights(scrip_nc, source_grid=src_grid, target_grid=tgt_grid)
-        np.testing.assert_allclose(rg_sc(field), ref_out, rtol=1e-12, atol=1e-13, equal_nan=True)
+        np.testing.assert_allclose(
+            rg_sc(field), ref_out, rtol=1e-12, atol=1e-13, equal_nan=True
+        )

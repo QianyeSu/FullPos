@@ -166,14 +166,16 @@ def _as_contiguous_work_array(arr: Any, work_dtype: np.dtype[Any]) -> np.ndarray
     return np.ascontiguousarray(np_arr, dtype=work_dtype)
 
 
-_RUST_PACK_DTYPES = frozenset((
-    np.dtype(np.float32),
-    np.dtype(np.float64),
-    np.dtype(np.int32),
-    np.dtype(np.bool_),
-    np.dtype(np.uint8),
-    np.dtype(np.uint32),
-))
+_RUST_PACK_DTYPES = frozenset(
+    (
+        np.dtype(np.float32),
+        np.dtype(np.float64),
+        np.dtype(np.int32),
+        np.dtype(np.bool_),
+        np.dtype(np.uint8),
+        np.dtype(np.uint32),
+    )
+)
 _RUST_FLOAT_DTYPES = frozenset((np.dtype(np.float32), np.dtype(np.float64)))
 
 
@@ -199,7 +201,9 @@ def _pack_vertical_2d(
     _validate_integer_cast(src_arr, dt)
     if dt in _RUST_PACK_DTYPES:
         src = src_arr
-        if src.dtype != dt and not (src.dtype in _RUST_FLOAT_DTYPES and dt in _RUST_FLOAT_DTYPES):
+        if src.dtype != dt and not (
+            src.dtype in _RUST_FLOAT_DTYPES and dt in _RUST_FLOAT_DTYPES
+        ):
             src = np.asarray(src, dtype=dt)
         return _get_pack_vertical_2d()(src, ax, dt, layout)
     target_ax = -1 if layout == "col_lev" else 0
@@ -275,7 +279,9 @@ def _dim_size(val: Any) -> Any:
 
 def _dims_mismatch(actual: Any, expected: Any) -> bool:
     """``True`` only when both sizes are known and differ (``NaN`` is a wildcard)."""
-    return not (_is_nan_val(actual) or _is_nan_val(expected)) and int(actual) != int(expected)
+    return not (_is_nan_val(actual) or _is_nan_val(expected)) and int(actual) != int(
+        expected
+    )
 
 
 def _dim_gt1(val: Any) -> bool:
@@ -389,7 +395,9 @@ def _validate_shared_dataarray_coords(
             _, t_arr = _coord_var_fast_array(tc)
             _, a_arr = _coord_var_fast_array(ac)
             tv = t_arr if isinstance(t_arr, np.ndarray) else np.asarray(t_arr)
-            av = (a_arr if isinstance(a_arr, np.ndarray) else np.asarray(a_arr)).transpose(perm)
+            av = (
+                a_arr if isinstance(a_arr, np.ndarray) else np.asarray(a_arr)
+            ).transpose(perm)
         if tv.dtype.kind in ("f", "c") and av.dtype.kind in ("f", "c"):
             eq = bool((tv == av).all()) or np.array_equal(tv, av, equal_nan=True)
         else:
@@ -583,7 +591,9 @@ def _resolve_column_primary(
     primary_is_half: bool = False,
     half_level_dim: str | None = None,
     eager_only: bool = False,
-) -> tuple[Any, bool, tuple[Any, ...], str | None, int, tuple[str, ...], tuple[Any, ...], int]:
+) -> tuple[
+    Any, bool, tuple[Any, ...], str | None, int, tuple[str, ...], tuple[Any, ...], int
+]:
     """Validate primary array and resolve vertical/spatial layout for column operators."""
     if is_dataset(primary):
         raise FullposTypeError(
@@ -607,7 +617,9 @@ def _resolve_column_primary(
             hint="Pass a 1D or higher-dimensional array with a vertical axis.",
         )
 
-    layout_vdim = half_level_dim if (primary_is_half and vertical_dim is None) else vertical_dim
+    layout_vdim = (
+        half_level_dim if (primary_is_half and vertical_dim is None) else vertical_dim
+    )
     if is_da and primary_is_half and layout_vdim is None:
         for cand in _HALF_DIM_CANDIDATES:
             if cand in primary.dims:
@@ -628,10 +640,21 @@ def _resolve_column_primary(
             f"{operator} requires nlev >= {min_nlev}, got {nlev}",
             hint=f"Check that vertical_dim/axis selects the level dimension with at least {min_nlev} level(s).",
         )
-    return primary, is_da, primary_shape, vdim, v_axis, spatial_dims, spatial_shape, nlev
+    return (
+        primary,
+        is_da,
+        primary_shape,
+        vdim,
+        v_axis,
+        spatial_dims,
+        spatial_shape,
+        nlev,
+    )
 
 
-def _align_3d_input(primary: Any, item: Any, primary_shape: tuple[Any, ...], name: str) -> Any:
+def _align_3d_input(
+    primary: Any, item: Any, primary_shape: tuple[Any, ...], name: str
+) -> Any:
     if is_dataarray(primary) and is_dataarray(item):
         return _align_extra_dataarray(primary, item)
     if is_dask_array(item) or (
@@ -696,7 +719,9 @@ def _align_surface_input(
         if set(item.dims) == set(spatial_dims):
             return item.transpose(*spatial_dims)
         xr_mod = import_xarray()
-        spatial_tmpl = primary.isel({vdim: 0}, drop=True) if vdim is not None else primary
+        spatial_tmpl = (
+            primary.isel({vdim: 0}, drop=True) if vdim is not None else primary
+        )
         _, bcast = xr_mod.broadcast(spatial_tmpl, item)
         return bcast
 
@@ -709,7 +734,9 @@ def _align_surface_input(
         if _shapes_compatible(raw_shape, spatial_shape):
             return raw_dask
         if raw_dask.ndim == 0 or (
-            all_sp_finite and math.prod(int(s) for s in spatial_shape) == 1 and raw_dask.size == 1
+            all_sp_finite
+            and math.prod(int(s) for s in spatial_shape) == 1
+            and raw_dask.size == 1
         ):
             if all_sp_finite:
                 import dask.array as lazy_da
@@ -727,10 +754,14 @@ def _align_surface_input(
     if _shapes_compatible(arr.shape, spatial_shape):
         return arr
     if arr.ndim == 0 or (
-        all_sp_finite and math.prod(int(s) for s in spatial_shape) == 1 and arr.size == 1
+        all_sp_finite
+        and math.prod(int(s) for s in spatial_shape) == 1
+        and arr.size == 1
     ):
         if all_sp_finite:
-            return np.broadcast_to(arr.reshape(()), tuple(int(s) for s in spatial_shape))
+            return np.broadcast_to(
+                arr.reshape(()), tuple(int(s) for s in spatial_shape)
+            )
         return arr
     raise FullposDimensionError(
         f"{name} shape {arr.shape!r} does not match spatial shape {spatial_shape!r}",
@@ -825,7 +856,9 @@ def _align_half_level_input(
         target_dims[v_axis] = h_vdim
         if set(p_half.dims) == set(target_dims):
             aligned = (
-                p_half if tuple(p_half.dims) == tuple(target_dims) else p_half.transpose(*target_dims)
+                p_half
+                if tuple(p_half.dims) == tuple(target_dims)
+                else p_half.transpose(*target_dims)
             )
         else:
             xr_mod = import_xarray()
@@ -873,9 +906,15 @@ def _slice_3d_block(
     raw = _extract_eager_array(item)
     if selection:
         if dims:
-            np_vdim = vdim if vdim is not None else (str(dims[v_axis]) if v_axis < len(dims) else None)
+            np_vdim = (
+                vdim
+                if vdim is not None
+                else (str(dims[v_axis]) if v_axis < len(dims) else None)
+            )
             idx = tuple(
-                k_slice if (k_slice is not None and str(d) == np_vdim) else selection.get(str(d), slice(None))
+                k_slice
+                if (k_slice is not None and str(d) == np_vdim)
+                else selection.get(str(d), slice(None))
                 for d in dims
             )
         else:
@@ -907,7 +946,9 @@ def _extract_eager_column_item(
     if item is None:
         return None
     if is_da or sel:
-        return _slice_3d_block(item, sel, dims=dims, vdim=vdim, v_axis=v_axis, k_slice=None)
+        return _slice_3d_block(
+            item, sel, dims=dims, vdim=vdim, v_axis=v_axis, k_slice=None
+        )
     return _extract_eager_array(item)
 
 
@@ -934,7 +975,9 @@ def _extract_sfc_flat(
 ) -> np.ndarray:
     arr = np.asarray(raw)
     _validate_integer_cast(arr, dtype)
-    if blk_spatial and (arr.ndim == 0 or (arr.size == 1 and math.prod(blk_spatial) > 1)):
+    if blk_spatial and (
+        arr.ndim == 0 or (arr.size == 1 and math.prod(blk_spatial) > 1)
+    ):
         arr = np.broadcast_to(arr.reshape(()), blk_spatial)
     if arr.dtype != dtype or not arr.flags.c_contiguous:
         arr = np.ascontiguousarray(arr, dtype=dtype)
@@ -1036,7 +1079,12 @@ def _run_eager_column_slabs(
 
             blk_full_in = [
                 eff_extract_item(
-                    val, sel, is_da=False, dims=eff_prim_dims, vdim=plan_vdim, v_axis=v_axis
+                    val,
+                    sel,
+                    is_da=False,
+                    dims=eff_prim_dims,
+                    vdim=plan_vdim,
+                    v_axis=v_axis,
                 )
                 for val in eager_full
             ]
@@ -1052,9 +1100,7 @@ def _run_eager_column_slabs(
                 for val in eager_half
             ]
             blk_sfc_in = [
-                eff_extract_sfc(
-                    val, sel, is_da=False, spatial_dims=eff_spatial_dims
-                )
+                eff_extract_sfc(val, sel, is_da=False, spatial_dims=eff_spatial_dims)
                 for val in eager_sfc
             ]
 
@@ -1109,6 +1155,7 @@ def _run_eager_column_slabs(
                         target = tuple(sel.get(d, slice(None)) for d in dims_k)
                     _stitch_target_into(stitched[key], out_blk[key], target)
             else:
+
                 def _stitch_val(
                     buf: np.ndarray | None,
                     part: np.ndarray,
@@ -1153,7 +1200,10 @@ def _is_valid_chunk_tuple(target_chunks: Any, shape: tuple[int, ...]) -> bool:
         return False
     for dim_c, dim_len in zip(target_chunks, shape, strict=False):
         if isinstance(dim_c, tuple):
-            if any(_is_nan_val(sz) for sz in dim_c) or sum(int(sz) for sz in dim_c) != dim_len:
+            if (
+                any(_is_nan_val(sz) for sz in dim_c)
+                or sum(int(sz) for sz in dim_c) != dim_len
+            ):
                 return False
         elif isinstance(dim_c, int):
             if dim_c != -1 and dim_c <= 0:
@@ -1231,12 +1281,7 @@ def _collapse_leading_singletons(
     shape: tuple[int, ...],
     slab_chunk_arg: int | Literal["auto"],
 ) -> tuple[tuple[int, ...], bool]:
-    if (
-        slab_chunk_arg == "auto"
-        and len(shape) > 1
-        and shape[0] == 1
-        and 0 not in shape
-    ):
+    if slab_chunk_arg == "auto" and len(shape) > 1 and shape[0] == 1 and 0 not in shape:
         first_non_one = next((idx for idx, sz in enumerate(shape) if sz > 1), None)
         if first_non_one is not None and first_non_one > 0:
             return shape[first_non_one:], True
@@ -1305,10 +1350,14 @@ def _execute_slabbed_arrays(
             raw_out = kernel(*call_args)
         if isinstance(raw_out, tuple):
             return tuple(
-                _coerce_output_array(part, work_dtype, _slot_dtype(i)).reshape(orig_shape)
+                _coerce_output_array(part, work_dtype, _slot_dtype(i)).reshape(
+                    orig_shape
+                )
                 for i, part in enumerate(raw_out)
             )
-        return _coerce_output_array(raw_out, work_dtype, _slot_dtype(0)).reshape(orig_shape)
+        return _coerce_output_array(raw_out, work_dtype, _slot_dtype(0)).reshape(
+            orig_shape
+        )
 
     n_units = int(work_shape[0])
     cols_per_unit = max(1, math.prod(work_shape) // n_units)
@@ -1356,7 +1405,9 @@ def _execute_slabbed_arrays(
         for start in range(0, n_units, eff_k):
             stop = min(n_units, start + eff_k)
             slab_args = [
-                None if item is None else _as_contiguous_work_array(item[start:stop], _in_dtype(i))
+                None
+                if item is None
+                else _as_contiguous_work_array(item[start:stop], _in_dtype(i))
                 for i, item in enumerate(worked_inputs)
             ]
             piece = kernel(*slab_args)
@@ -1365,7 +1416,9 @@ def _execute_slabbed_arrays(
                     out_multi = tuple(
                         np.empty(
                             work_shape,
-                            dtype=_resolve_output_dtype(np.asarray(p), work_dtype, _slot_dtype(i)),
+                            dtype=_resolve_output_dtype(
+                                np.asarray(p), work_dtype, _slot_dtype(i)
+                            ),
                         )
                         for i, p in enumerate(piece)
                     )
@@ -1378,7 +1431,11 @@ def _execute_slabbed_arrays(
                 out_single[start:stop] = piece
 
     if out_multi is not None:
-        return tuple(buf.reshape(orig_shape) for buf in out_multi) if collapsed else out_multi
+        return (
+            tuple(buf.reshape(orig_shape) for buf in out_multi)
+            if collapsed
+            else out_multi
+        )
     assert out_single is not None
     return out_single.reshape(orig_shape) if collapsed else out_single
 
@@ -1450,11 +1507,15 @@ def run_pointwise_slabbed(
 ) -> Any:
     """Execute a pointwise physics kernel across budget-bounded slabs or lazy Dask blocks."""
     if is_dataset(primary):
-        raise TypeError("run_pointwise_slabbed expects an array or xarray.DataArray, not Dataset")
+        raise TypeError(
+            "run_pointwise_slabbed expects an array or xarray.DataArray, not Dataset"
+        )
 
     eff_policy = coerce_planner_policy(policy)
-    expected_outputs = n_outputs if n_outputs is not None else (
-        len(output_names) if output_names is not None else 1
+    expected_outputs = (
+        n_outputs
+        if n_outputs is not None
+        else (len(output_names) if output_names is not None else 1)
     )
     if output_dtypes is not None and len(output_dtypes) != expected_outputs:
         raise ValueError(
@@ -1514,7 +1575,11 @@ def run_pointwise_slabbed(
         work_dtype = _resolve_work_dtype(all_inputs)
     else:
         work_dtype = _resolve_work_dtype(
-            [item for item, dt in zip(all_inputs, input_dtypes, strict=False) if dt is None]
+            [
+                item
+                for item, dt in zip(all_inputs, input_dtypes, strict=False)
+                if dt is None
+            ]
         )
 
     has_unknown_shape = any(
@@ -1526,7 +1591,9 @@ def run_pointwise_slabbed(
     bcast_shape: tuple[int, ...] | None = None
     if not has_unknown_shape:
         item_shapes = [
-            tuple(int(s) for s in item.shape) if hasattr(item, "shape") else np.asarray(item).shape
+            tuple(int(s) for s in item.shape)
+            if hasattr(item, "shape")
+            else np.asarray(item).shape
             for item in all_inputs
             if item is not None
         ]
@@ -1534,11 +1601,16 @@ def run_pointwise_slabbed(
             bcast_shape = np.broadcast_shapes(*item_shapes)
         except ValueError as exc:
             prim_shape = item_shapes[0]
-            bad_shape = next((s for s in item_shapes[1:] if s != prim_shape), prim_shape)
+            bad_shape = next(
+                (s for s in item_shapes[1:] if s != prim_shape), prim_shape
+            )
             raise ValueError(
                 f"extra input shape {bad_shape!r} does not match primary shape {prim_shape!r}"
             ) from exc
-        if template is not None and tuple(int(s) for s in template.shape) != bcast_shape:
+        if (
+            template is not None
+            and tuple(int(s) for s in template.shape) != bcast_shape
+        ):
             template = None
     elif template is not None:
         max_ndim = max(
@@ -1556,7 +1628,9 @@ def run_pointwise_slabbed(
         import dask.array as lazy_da
 
         target_chunks = _resolve_lazy_target_chunks(primary, all_inputs, bcast_shape)
-        non_none_indices = [idx for idx, item in enumerate(all_inputs) if item is not None]
+        non_none_indices = [
+            idx for idx, item in enumerate(all_inputs) if item is not None
+        ]
         lazy_arrays = [
             _to_lazy_block_array(all_inputs[idx], lazy_da, target_chunks)
             for idx in non_none_indices
@@ -1572,12 +1646,17 @@ def run_pointwise_slabbed(
         out_shape = tuple(bcast[0].shape)
         wrap_template = (
             template
-            if (template is not None and _shapes_compatible(tuple(template.shape), out_shape))
+            if (
+                template is not None
+                and _shapes_compatible(tuple(template.shape), out_shape)
+            )
             else None
         )
         total_inputs = len(all_inputs)
 
-        def _reconstruct_block(blocks: tuple[np.ndarray, ...]) -> list[np.ndarray | None]:
+        def _reconstruct_block(
+            blocks: tuple[np.ndarray, ...],
+        ) -> list[np.ndarray | None]:
             rebuilt: list[np.ndarray | None] = [None] * total_inputs
             for pos, orig_idx in enumerate(non_none_indices):
                 rebuilt[orig_idx] = np.asarray(blocks[pos])
@@ -1606,7 +1685,9 @@ def run_pointwise_slabbed(
                     input_dtypes=input_dtypes,
                 )
 
-        single_dt = work_dtype if _target_dtype(0) is None else np.dtype(_target_dtype(0))
+        single_dt = (
+            work_dtype if _target_dtype(0) is None else np.dtype(_target_dtype(0))
+        )
 
         def _block_single(*blocks: np.ndarray) -> np.ndarray:
             return _coerce_output_array(_run_slab_block(blocks), work_dtype, single_dt)
@@ -1639,7 +1720,9 @@ def run_pointwise_slabbed(
             lazy_results = []
             for out_idx, meta_dt in enumerate(slot_dtypes):
 
-                def _unpack_slot(pack_blk: np.ndarray, _idx: int = out_idx) -> np.ndarray:
+                def _unpack_slot(
+                    pack_blk: np.ndarray, _idx: int = out_idx
+                ) -> np.ndarray:
                     return _unpack_boxed_slot(pack_blk, _idx)
 
                 lazy_results.append(
@@ -1688,7 +1771,9 @@ def run_pointwise_slabbed(
             eager_arrays.append(None)
             continue
         arr = _extract_eager_array(item)
-        eager_arrays.append(arr if arr.shape == bcast_shape else np.broadcast_to(arr, bcast_shape))
+        eager_arrays.append(
+            arr if arr.shape == bcast_shape else np.broadcast_to(arr, bcast_shape)
+        )
 
     budget_ctx = (
         resource_budget(budget, policy=eff_policy)
@@ -1702,10 +1787,11 @@ def run_pointwise_slabbed(
                 out_single: np.ndarray | None = None
                 out_multi: tuple[np.ndarray, ...] | None = None
                 for selection in selections:
-                    target = tuple(selection.get(str(d), slice(None)) for d in template.dims)
+                    target = tuple(
+                        selection.get(str(d), slice(None)) for d in template.dims
+                    )
                     sel_arrays = [
-                        None if arr is None else arr[target]
-                        for arr in eager_arrays
+                        None if arr is None else arr[target] for arr in eager_arrays
                     ]
                     block_res = _execute_slabbed_arrays(
                         sel_arrays,
@@ -1720,7 +1806,9 @@ def run_pointwise_slabbed(
                         output_dtypes=output_dtypes,
                         input_dtypes=input_dtypes,
                     )
-                    target = tuple(selection.get(str(d), slice(None)) for d in template.dims)
+                    target = tuple(
+                        selection.get(str(d), slice(None)) for d in template.dims
+                    )
                     if isinstance(block_res, tuple):
                         if out_multi is None:
                             out_multi = tuple(
@@ -1808,7 +1896,9 @@ def _invoke_with_optional_args(fn: Callable[..., Any], *args: Any) -> Any:
 def _normalize_direction(direction: str) -> str:
     norm = str(direction).strip().lower().replace("-", "_")
     if norm not in {"top_down", "bottom_up"}:
-        raise ValueError(f"direction must be 'top_down' or 'bottom_up', got {direction!r}")
+        raise ValueError(
+            f"direction must be 'top_down' or 'bottom_up', got {direction!r}"
+        )
     return norm
 
 
@@ -1866,7 +1956,9 @@ def _resolve_column_ranges(
                 )
             except (ImportError, AttributeError, OSError):
                 _ = acc.estimate_memory_bytes(step_hint)
-                return list(_iter_fixed_vertical_ranges(nlev, step_hint, direction=direction))
+                return list(
+                    _iter_fixed_vertical_ranges(nlev, step_hint, direction=direction)
+                )
         _ = acc.estimate_memory_bytes(nlev)
     return list(_iter_fixed_vertical_ranges(nlev, step_hint, direction=direction))
 
@@ -1876,7 +1968,9 @@ def _get_stitch_slab_into() -> Any:
     return load_native_fn("stitch_slab_into")
 
 
-def _stitch_target_into(dst: np.ndarray, src: np.ndarray, target: tuple[slice, ...]) -> None:
+def _stitch_target_into(
+    dst: np.ndarray, src: np.ndarray, target: tuple[slice, ...]
+) -> None:
     if (
         dst.ndim > 0
         and dst.flags.c_contiguous
@@ -2004,7 +2098,9 @@ def run_column_streamed(
 ) -> Any:
     """Execute a 3D column streaming accumulator via ``VerticalStreamPlan`` and ``scoped_threads``."""
     if is_dataset(primary):
-        raise TypeError("run_column_streamed expects an array or xarray.DataArray, not Dataset")
+        raise TypeError(
+            "run_column_streamed expects an array or xarray.DataArray, not Dataset"
+        )
 
     pint_ctx = pint_context
     if primary_unit is not None:
@@ -2016,8 +2112,14 @@ def run_column_streamed(
                 f"extra_units length ({len(extra_units)}) must match extra_arrays length ({len(extra_arrays)})"
             )
         conv_extras: list[Any] = []
-        for idx, (arr, u_spec) in enumerate(zip(extra_arrays, extra_units, strict=False)):
-            e_name = extra_names[idx] if (extra_names and idx < len(extra_names)) else f"extra_{idx}"
+        for idx, (arr, u_spec) in enumerate(
+            zip(extra_arrays, extra_units, strict=False)
+        ):
+            e_name = (
+                extra_names[idx]
+                if (extra_names and idx < len(extra_names))
+                else f"extra_{idx}"
+            )
             c_arr, e_pint = convert_to_si(arr, u_spec, name=e_name)
             pint_ctx = merge_pint_context(pint_ctx, e_pint)
             conv_extras.append(c_arr)
@@ -2059,7 +2161,9 @@ def run_column_streamed(
                 allow_vertical_stream=allow_vertical_stream,
             )
             selections = list(
-                leading_chunk_selections(template, vertical_dim=vdim, chunks=plan.lead_chunks)
+                leading_chunk_selections(
+                    template, vertical_dim=vdim, chunks=plan.lead_chunks
+                )
             )
             raw_arr: np.ndarray | None = None
             np_dims: tuple[str, ...] = ()
@@ -2071,14 +2175,18 @@ def run_column_streamed(
                 raise ValueError("column streaming requires at least 1D input")
             v_axis = int(axis) + raw_arr.ndim if int(axis) < 0 else int(axis)
             if v_axis < 0 or v_axis >= raw_arr.ndim:
-                raise ValueError(f"axis {axis} is out of bounds for {raw_arr.ndim}D input")
+                raise ValueError(
+                    f"axis {axis} is out of bounds for {raw_arr.ndim}D input"
+                )
             vdim = vertical_dim if vertical_dim is not None else f"axis_{v_axis}"
             nlev = int(raw_arr.shape[v_axis])
             if nlev <= 0:
                 raise ValueError("vertical axis must be non-empty")
             v_chunk_explicit, lead_chunks = parse_chunks_arg(chunks, vdim)
             if lead_chunks is not None:
-                raise TypeError("mapping chunks with non-vertical dims require an xarray.DataArray")
+                raise TypeError(
+                    "mapping chunks with non-vertical dims require an xarray.DataArray"
+                )
             ncol = max(1, raw_arr.size // nlev)
             eff_itemsize = max(1, raw_arr.dtype.itemsize)
             planned_k = resolve_slab_chunk_size(
@@ -2113,7 +2221,9 @@ def run_column_streamed(
                     sp_idx += 1
             np_dims = tuple(dims_list)
             np_spatial_dims = tuple(d for d in np_dims if d != vdim)
-            np_out_dims = tuple(d for d in np_dims if not (drop_vertical_dim and d == vdim))
+            np_out_dims = tuple(
+                d for d in np_dims if not (drop_vertical_dim and d == vdim)
+            )
             np_out_shape = tuple(
                 int(raw_arr.shape[i])
                 for i in range(raw_arr.ndim)
@@ -2136,7 +2246,9 @@ def run_column_streamed(
                         "dtype": raw_arr.dtype,
                     },
                 )()
-                if auto_stream is not False and (not should_stream or v_chunk_explicit is None):
+                if auto_stream is not False and (
+                    not should_stream or v_chunk_explicit is None
+                ):
                     np_lead_chunks = resolve_leading_slab_chunks(
                         np_plan_obj,
                         exclude_dims=(vdim,),
@@ -2148,7 +2260,9 @@ def run_column_streamed(
                         explicit_chunks=explicit_np_lead,
                     )
                 selections = list(
-                    leading_chunk_selections(np_plan_obj, vertical_dim=vdim, chunks=np_lead_chunks)
+                    leading_chunk_selections(
+                        np_plan_obj, vertical_dim=vdim, chunks=np_lead_chunks
+                    )
                 )
             else:
                 selections = [{}]
@@ -2160,9 +2274,14 @@ def run_column_streamed(
                 planned_chunk_levels=planned_k,
             )
 
-        if auto_stream is False and (plan.should_stream or plan.v_chunk_levels is not None):
+        if auto_stream is False and (
+            plan.should_stream or plan.v_chunk_levels is not None
+        ):
             plan = dataclasses.replace(
-                plan, should_stream=False, v_chunk_levels=None, planned_chunk_levels=nlev
+                plan,
+                should_stream=False,
+                v_chunk_levels=None,
+                planned_chunk_levels=nlev,
             )
 
         block_results: list[tuple[dict[str, slice], Any]] = []

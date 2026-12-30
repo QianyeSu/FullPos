@@ -50,8 +50,12 @@ def test_coerce_bool_mask_zero_copy_fast_path_and_non_contiguous() -> None:
     np.testing.assert_array_equal(out_strided, strided)
 
 
-@pytest.mark.parametrize("dtype", [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint32])
-def test_coerce_bool_mask_accepts_binary_integers_and_empty(dtype: type[np.integer]) -> None:
+@pytest.mark.parametrize(
+    "dtype", [np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint32]
+)
+def test_coerce_bool_mask_accepts_binary_integers_and_empty(
+    dtype: type[np.integer],
+) -> None:
     arr = np.array([0, 1, 1, 0], dtype=dtype)
     out = coerce_bool_mask(arr, name="src_mask")
     assert out.dtype == np.bool_
@@ -88,8 +92,12 @@ def test_coerce_bool_mask_accepts_python_lists_and_empty_bool() -> None:
         np.array([True, None], dtype=object),
     ],
 )
-def test_coerce_bool_mask_rejects_non_bool_non_integer_dtypes(bad_mask: np.ndarray) -> None:
-    with pytest.raises(TypeError, match=r"source_mask.*boolean or binary.*np\.isfinite"):
+def test_coerce_bool_mask_rejects_non_bool_non_integer_dtypes(
+    bad_mask: np.ndarray,
+) -> None:
+    with pytest.raises(
+        TypeError, match=r"source_mask.*boolean or binary.*np\.isfinite"
+    ):
         coerce_bool_mask(bad_mask, name="source_mask")
 
 
@@ -145,7 +153,15 @@ def test_ffi_sl3d_nloen_signed_int32_validation() -> None:
     ):
         with pytest.raises(TypeError, match=r"nloen.*int32|expected integer values"):
             rs.sl3d_interpolate_pressure(
-                data, bad_nloen, src_lats, 0.0, False, levels, tgt_lats, tgt_lons, tgt_levs
+                data,
+                bad_nloen,
+                src_lats,
+                0.0,
+                False,
+                levels,
+                tgt_lats,
+                tgt_lons,
+                tgt_levs,
             )
 
     # Out-of-range int64 raises ValueError with int32 bounds
@@ -155,7 +171,15 @@ def test_ffi_sl3d_nloen_signed_int32_validation() -> None:
     ):
         with pytest.raises(ValueError, match=r"int32 values must be in"):
             rs.sl3d_interpolate_pressure(
-                data, oob_nloen, src_lats, 0.0, False, levels, tgt_lats, tgt_lons, tgt_levs
+                data,
+                oob_nloen,
+                src_lats,
+                0.0,
+                False,
+                levels,
+                tgt_lats,
+                tgt_lons,
+                tgt_levs,
             )
 
 
@@ -171,7 +195,13 @@ def test_ffi_physics_pbl_k_type_signed_int32_validation() -> None:
     ):
         with pytest.raises(TypeError, match=r"k_type.*int32|expected integer values"):
             rs.physics_diagnose_turbulence_edr(
-                f2d, f2d, f2d, f2d, f2d, f2d, f2d,
+                f2d,
+                f2d,
+                f2d,
+                f2d,
+                f2d,
+                f2d,
+                f2d,
                 k_type=bad_ktype,
                 k_launch=1,
                 k_heat_top=1,
@@ -182,7 +212,13 @@ def test_ffi_physics_pbl_k_type_signed_int32_validation() -> None:
 
     with pytest.raises(ValueError, match=r"int32 values must be in"):
         rs.physics_diagnose_turbulence_edr(
-            f2d, f2d, f2d, f2d, f2d, f2d, f2d,
+            f2d,
+            f2d,
+            f2d,
+            f2d,
+            f2d,
+            f2d,
+            f2d,
             k_type=np.array([1, 2**32], dtype=np.int64),
             k_launch=1,
             k_heat_top=1,
@@ -203,7 +239,9 @@ def test_ffi_physics_aerosol_deposition_signed_int32_validation() -> None:
         np.ones(n, dtype=bool),
         np.full(n, 1 + 0j, dtype=np.complex128),
     ):
-        with pytest.raises(TypeError, match=r"season_we.*int32|expected integer values"):
+        with pytest.raises(
+            TypeError, match=r"season_we.*int32|expected integer values"
+        ):
             rs.physics_diagnose_aerosol_dry_deposition_velocity(
                 bad, veg_ok, f, f, f, f, f, np.full(n, 290.0), f
             )
@@ -220,7 +258,13 @@ def test_ffi_physics_aerosol_deposition_signed_int32_validation() -> None:
         rs.physics_diagnose_aerosol_dry_deposition_velocity(
             np.array([1, 2**32, 1], dtype=np.int64),
             veg_ok,
-            f, f, f, f, f, np.full(n, 290.0), f,
+            f,
+            f,
+            f,
+            f,
+            f,
+            np.full(n, 290.0),
+            f,
         )
 
 
@@ -238,7 +282,9 @@ def test_ffi_horizontal_index_signed_int64_validation() -> None:
         np.array([[0 + 0j, 1 + 0j, 2 + 0j]], dtype=np.complex128),
         np.array([["0", "1", "2"]]),
     ):
-        with pytest.raises(TypeError, match=r"triangles.*int64|expected integer values"):
+        with pytest.raises(
+            TypeError, match=r"triangles.*int64|expected integer values"
+        ):
             rs.fe_interpolate_batch(
                 vals, src_lats, src_lons, tgt_lats, tgt_lons, triangles=bad_tri
             )
@@ -354,7 +400,11 @@ def test_ffi_bool_mask_1d_and_batch_reject_nan_float_and_non_binary() -> None:
     nan_mask_1d[0] = np.nan
     frac_mask_1d = np.full(nlat * nlon, 0.5, dtype=np.float32)
 
-    for bad_mask in (nan_mask_1d, frac_mask_1d, np.ones(nlat * nlon, dtype=np.complex128)):
+    for bad_mask in (
+        nan_mask_1d,
+        frac_mask_1d,
+        np.ones(nlat * nlon, dtype=np.complex128),
+    ):
         with pytest.raises(TypeError, match=r"source_mask.*boolean or binary"):
             rs.horizontal_masked_regular_kernel(
                 vals_1d, nloen, src_lats, tgt_lats, tgt_lons, source_mask=bad_mask
@@ -423,12 +473,22 @@ def test_python_mask_sites_reject_nan_and_non_binary_masks() -> None:
 
     # 1. surface.py (masked_regrid_values, masked_regrid_chunks, masked_regrid_data_array)
     with pytest.raises(TypeError, match=r"source_mask.*boolean or binary"):
-        masked_regrid_values(field, source_grid=src_grid, target_grid=tgt_grid, source_mask=nan_src_mask)
+        masked_regrid_values(
+            field, source_grid=src_grid, target_grid=tgt_grid, source_mask=nan_src_mask
+        )
     with pytest.raises(ValueError, match=r"source_mask.*binary \(0 or 1\)"):
-        masked_regrid_values(field, source_grid=src_grid, target_grid=tgt_grid, source_mask=non_bin_src_mask)
+        masked_regrid_values(
+            field,
+            source_grid=src_grid,
+            target_grid=tgt_grid,
+            source_mask=non_bin_src_mask,
+        )
     with pytest.raises(TypeError, match=r"target_mask.*boolean or binary"):
         masked_regrid_chunks(
-            field.reshape(1, -1), source_grid=src_grid, target_grid=tgt_grid, target_mask=nan_tgt_mask
+            field.reshape(1, -1),
+            source_grid=src_grid,
+            target_grid=tgt_grid,
+            target_mask=nan_tgt_mask,
         )
 
     da = xr.DataArray(
@@ -448,7 +508,9 @@ def test_python_mask_sites_reject_nan_and_non_binary_masks() -> None:
         },
     )
     with pytest.raises(TypeError, match=r"source_mask.*boolean or binary"):
-        masked_regrid_data_array(da, source_grid=src_grid, target_grid=tgt_grid, source_mask=da_nan_mask)
+        masked_regrid_data_array(
+            da, source_grid=src_grid, target_grid=tgt_grid, source_mask=da_nan_mask
+        )
 
     # 2. interpolation/horizontal.py
     with pytest.raises(TypeError, match=r"source_mask.*boolean or binary"):
@@ -498,12 +560,16 @@ def test_python_mask_sites_reject_nan_and_non_binary_masks() -> None:
     rg_bad = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=nan_src_mask)
     with pytest.raises(TypeError, match=r"(src_mask|source_mask).*boolean or binary"):
         rg_bad.apply(field)
-    rg_nonbin = Regridder(src_grid, tgt_grid, method="bilinear", source_mask=non_bin_src_mask)
+    rg_nonbin = Regridder(
+        src_grid, tgt_grid, method="bilinear", source_mask=non_bin_src_mask
+    )
     with pytest.raises(ValueError, match=r"(src_mask|source_mask).*binary \(0 or 1\)"):
         rg_nonbin.apply(field)
 
     # 6. ocean_cgrid.py
-    lats_2d, lons_2d = np.meshgrid(np.linspace(-10.0, 10.0, 4), np.linspace(0.0, 30.0, 5), indexing="ij")
+    lats_2d, lons_2d = np.meshgrid(
+        np.linspace(-10.0, 10.0, 4), np.linspace(0.0, 30.0, 5), indexing="ij"
+    )
     nan_tmask = np.ones((4, 5), dtype=np.float64)
     nan_tmask[0, 0] = np.nan
     with pytest.raises(TypeError, match=r"tmask.*boolean or binary"):
@@ -612,14 +678,22 @@ def test_ffi_fpint4x_kernel_kpsl_strict_int32_validation() -> None:
     out = rs.fpint4x_kernel(pbuf, kl0, pwxx, valid_kpsl, ldmask, 1.0e20)
     assert out.shape == (2, 1)
 
-    with pytest.raises(TypeError, match=r"kpsl.*expected integer values|expected integer values.*kpsl"):
-        rs.fpint4x_kernel(pbuf, kl0, pwxx, np.zeros((4, 4), dtype=np.float64), ldmask, 1.0e20)
+    with pytest.raises(
+        TypeError, match=r"kpsl.*expected integer values|expected integer values.*kpsl"
+    ):
+        rs.fpint4x_kernel(
+            pbuf, kl0, pwxx, np.zeros((4, 4), dtype=np.float64), ldmask, 1.0e20
+        )
 
-    with pytest.raises(TypeError, match=r"kpsl.*expected integer values|expected integer values.*kpsl"):
+    with pytest.raises(
+        TypeError, match=r"kpsl.*expected integer values|expected integer values.*kpsl"
+    ):
         rs.fpint4x_kernel(pbuf, kl0, pwxx, np.ones((4, 4), dtype=bool), ldmask, 1.0e20)
 
     overflow_kpsl = np.full((4, 4), np.iinfo(np.int32).max + 1, dtype=np.int64)
-    with pytest.raises(ValueError, match=r"kpsl.*int32.*must be in|int32 values must be in"):
+    with pytest.raises(
+        ValueError, match=r"kpsl.*int32.*must be in|int32 values must be in"
+    ):
         rs.fpint4x_kernel(pbuf, kl0, pwxx, overflow_kpsl, ldmask, 1.0e20)
 
 
@@ -716,10 +790,14 @@ def test_lazy_dask_bool_and_binary_integer_masks_fast_path_and_parity() -> None:
     bool_dask = dask_da.from_array(np.ones((2, 3), dtype=bool), chunks=(1, 3))
     assert coerce_lazy_bool_mask(bool_dask, name="src_mask") is bool_dask
 
-    bin_dask = dask_da.from_array(np.array([[0, 1, 0], [1, 0, 1]], dtype=np.int32), chunks=(1, 3))
+    bin_dask = dask_da.from_array(
+        np.array([[0, 1, 0], [1, 0, 1]], dtype=np.int32), chunks=(1, 3)
+    )
     coerced = coerce_lazy_bool_mask(bin_dask, name="src_mask")
     assert coerced.dtype == np.bool_
-    np.testing.assert_array_equal(coerced.compute(), np.array([[False, True, False], [True, False, True]]))
+    np.testing.assert_array_equal(
+        coerced.compute(), np.array([[False, True, False], [True, False, True]])
+    )
 
     float_dask = dask_da.from_array(np.ones((2, 3), dtype=np.float64), chunks=(1, 3))
     with pytest.raises(TypeError, match=r"src_mask.*boolean or binary"):
@@ -738,7 +816,11 @@ def test_strict_validation_errors_map_to_fullpos_error_hierarchy() -> None:
     # Rust FFI integer validation: wrong dtype -> FullposTypeError, out-of-range -> FullposArgumentError
     with pytest.raises(FullposTypeError, match=r"expected integer values"):
         rs.horizontal_masked_regular_kernel(
-            vals, np.full(nlat, float(nlon), dtype=np.float64), src_lats, tgt_lats, tgt_lons
+            vals,
+            np.full(nlat, float(nlon), dtype=np.float64),
+            src_lats,
+            tgt_lats,
+            tgt_lons,
         )
     with pytest.raises(FullposArgumentError, match=r"values must be in"):
         rs.horizontal_masked_regular_kernel(
@@ -748,7 +830,11 @@ def test_strict_validation_errors_map_to_fullpos_error_hierarchy() -> None:
     # Rust FFI real float validation: complex/bool -> FullposTypeError
     with pytest.raises(FullposTypeError, match=r"real numeric"):
         rs.horizontal_masked_regular_kernel(
-            np.ones(nlat * nlon, dtype=np.complex128) + 1j, nloen, src_lats, tgt_lats, tgt_lons
+            np.ones(nlat * nlon, dtype=np.complex128) + 1j,
+            nloen,
+            src_lats,
+            tgt_lats,
+            tgt_lons,
         )
 
     # Rust FFI boolean mask validation: float -> FullposTypeError, non-binary int -> FullposArgumentError
@@ -759,7 +845,9 @@ def test_strict_validation_errors_map_to_fullpos_error_hierarchy() -> None:
             src_lats,
             tgt_lats,
             tgt_lons,
-            source_mask=np.array([np.nan] + [1.0] * (nlat * nlon - 1), dtype=np.float64),
+            source_mask=np.array(
+                [np.nan] + [1.0] * (nlat * nlon - 1), dtype=np.float64
+            ),
         )
     with pytest.raises(FullposArgumentError, match=r"binary \(0 or 1\)"):
         rs.horizontal_masked_regular_kernel(
@@ -776,5 +864,3 @@ def test_strict_validation_errors_map_to_fullpos_error_hierarchy() -> None:
         coerce_bool_mask(np.array([1.0, np.nan], dtype=np.float64), name="source_mask")
     with pytest.raises(FullposArgumentError, match=r"binary \(0 or 1\)"):
         coerce_bool_mask(np.array([0, 2], dtype=np.int32), name="source_mask")
-
-

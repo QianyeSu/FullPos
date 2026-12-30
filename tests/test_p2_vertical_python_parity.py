@@ -30,7 +30,9 @@ def _hybrid_4lvl() -> tuple[np.ndarray, np.ndarray]:
 
 
 def _hybrid_6lvl() -> tuple[np.ndarray, np.ndarray]:
-    ak = np.array([0.0, 5000.0, 15000.0, 20000.0, 15000.0, 5000.0, 0.0], dtype=np.float64)
+    ak = np.array(
+        [0.0, 5000.0, 15000.0, 20000.0, 15000.0, 5000.0, 0.0], dtype=np.float64
+    )
     bk = np.array([0.0, 0.0, 0.1, 0.3, 0.55, 0.8, 1.0], dtype=np.float64)
     return ak, bk
 
@@ -59,14 +61,26 @@ def test_msf_lazy_surface_transpose_and_unit_parity() -> None:
     v_eager = xr.DataArray(
         v_vals,
         dims=("time", "hybrid", "lat", "lon"),
-        coords={"time": times, "hybrid": np.arange(1, nlev + 1), "lat": lats, "lon": lons},
+        coords={
+            "time": times,
+            "hybrid": np.arange(1, nlev + 1),
+            "lat": lats,
+            "lon": lons,
+        },
     )
     v_lazy = xr.DataArray(
         da.from_array(v_vals, chunks=(1, 2, 4, 4)),
         dims=("time", "hybrid", "lat", "lon"),
-        coords={"time": times, "hybrid": np.arange(1, nlev + 1), "lat": lats, "lon": lons},
+        coords={
+            "time": times,
+            "hybrid": np.arange(1, nlev + 1),
+            "lat": lats,
+            "lon": lons,
+        },
     )
-    sp_ll = xr.DataArray(sp_2d_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons})
+    sp_ll = xr.DataArray(
+        sp_2d_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
     sp_tr = sp_ll.transpose("lon", "lat")
     sp_tr_lazy = xr.DataArray(
         da.from_array(sp_tr.values, chunks=(4, 4)),
@@ -80,7 +94,9 @@ def test_msf_lazy_surface_transpose_and_unit_parity() -> None:
         name="lnsp",
         attrs={"GRIB_shortName": "lnsp"},
     )
-    bw_ll = xr.DataArray(bw_2d_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons})
+    bw_ll = xr.DataArray(
+        bw_2d_vals, dims=("lat", "lon"), coords={"lat": lats, "lon": lons}
+    )
     bw_tr = bw_ll.transpose("lon", "lat")
 
     ref_eager = fp.mass_streamfunction(
@@ -161,7 +177,9 @@ def test_pressure_coupled_orog_diff_validates_uvq_and_aligns_to_t() -> None:
     hybrid = np.arange(1, nlev + 1)
     rng = np.random.default_rng(2562)
 
-    t_vals = np.linspace(215.0, 290.0, nlev)[:, None, None] + rng.normal(0.0, 1.0, (nlev, nlat, nlon))
+    t_vals = np.linspace(215.0, 290.0, nlev)[:, None, None] + rng.normal(
+        0.0, 1.0, (nlev, nlat, nlon)
+    )
     u_vals = rng.normal(5.0, 2.0, (nlev, nlat, nlon))
     v_vals = rng.normal(-2.0, 2.0, (nlev, nlat, nlon))
     sp_vals = 99000.0 + 1500.0 * rng.random((nlat, nlon))
@@ -276,7 +294,11 @@ def test_pressure_coupled_orog_diff_validates_uvq_and_aligns_to_t() -> None:
     )
     for var in ("t", "u", "v"):
         np.testing.assert_allclose(
-            out_u_first[var].values, out_ref[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            out_u_first[var].values,
+            out_ref[var].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
@@ -297,7 +319,9 @@ def test_remap_mapping_3d_post_regrid_vertical_axis_rank_change() -> None:
 
     rng = np.random.default_rng(2563)
     nlat, nlon = src_grid.nlat, src_grid.work_nlon
-    t_canon = np.linspace(220.0, 290.0, nlev)[:, None, None] + rng.normal(0.0, 1.0, (nlev, nlat, nlon))
+    t_canon = np.linspace(220.0, 290.0, nlev)[:, None, None] + rng.normal(
+        0.0, 1.0, (nlev, nlat, nlon)
+    )
     u_canon = rng.normal(5.0, 2.0, (nlev, nlat, nlon))
     v_canon = rng.normal(-3.0, 2.0, (nlev, nlat, nlon))
     q_canon = np.full((nlev, nlat, nlon), 0.005)
@@ -335,7 +359,9 @@ def test_remap_mapping_3d_post_regrid_vertical_axis_rank_change() -> None:
 
     # Inverse rank change: 1D (npts,) -> 2D (nlat, nlon) with (npts, nlev) layout
     npts = tgt_grid.size
-    t_1d_canon = np.linspace(220.0, 290.0, nlev)[:, None] + rng.normal(0.0, 1.0, (nlev, npts))
+    t_1d_canon = np.linspace(220.0, 290.0, nlev)[:, None] + rng.normal(
+        0.0, 1.0, (nlev, npts)
+    )
     sp_1d = np.full((npts,), 100500.0)
     out_1d_canon = fp.remap_model_levels_3d(
         {"t": t_1d_canon, "sp": sp_1d},
@@ -396,16 +422,27 @@ def test_streaming_column_integral_pressure_factories_axis_and_2d_bounds() -> No
         )
         ref.update_scalar(0, nlev, q_col)
 
-        acc_ax0 = factory("tcwv", ncol, p_arg, p_top=pt_da, p_bottom=pb_da, vertical_axis=0)
+        acc_ax0 = factory(
+            "tcwv", ncol, p_arg, p_top=pt_da, p_bottom=pb_da, vertical_axis=0
+        )
         acc_ax0.update_scalar(0, 2, q_col.T.reshape(nlev, ny, nx)[:2])
         acc_ax0.update_scalar(2, 4, q_col.T.reshape(nlev, ny, nx)[2:])
-        np.testing.assert_allclose(acc_ax0.finalize(), ref.finalize(), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            acc_ax0.finalize(), ref.finalize(), rtol=1e-12, atol=1e-12
+        )
 
         acc_np2d = factory(
-            "tcwv", ncol, p_arg, p_top=p_top_2d * 100.0, p_bottom=p_bot_2d * 100.0, vertical_axis=0
+            "tcwv",
+            ncol,
+            p_arg,
+            p_top=p_top_2d * 100.0,
+            p_bottom=p_bot_2d * 100.0,
+            vertical_axis=0,
         )
         acc_np2d.update_scalar(0, nlev, q_col.T.reshape(nlev, ny, nx))
-        np.testing.assert_allclose(acc_np2d.finalize(), ref.finalize(), rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            acc_np2d.finalize(), ref.finalize(), rtol=1e-12, atol=1e-12
+        )
 
     # Chunked half & full pressure factories with vertical_axis=0
     p_half_3d = np.broadcast_to(p_half[:, None, None], (nlev + 1, ny, nx)).copy()
@@ -458,7 +495,10 @@ def test_streaming_budget_phi_var_du_dv_and_1d_p_full_ps() -> None:
             "u": (("hybrid", "x"), rng.normal(3.0, 1.0, (nlev, nx))),
             "v": (("hybrid", "x"), rng.normal(-2.0, 1.0, (nlev, nx))),
             "q": (("hybrid", "x"), np.full((nlev, nx), 0.006)),
-            "t": (("hybrid", "x"), np.linspace(230.0, 290.0, nlev)[:, None] * np.ones((1, nx))),
+            "t": (
+                ("hybrid", "x"),
+                np.linspace(230.0, 290.0, nlev)[:, None] * np.ones((1, nx)),
+            ),
             "sp": (("x",), np.array([98000.0, 100500.0, 102000.0])),
         },
         coords={"hybrid": np.arange(1, nlev + 1), "x": np.arange(nx)},
@@ -491,7 +531,11 @@ def test_streaming_budget_phi_var_du_dv_and_1d_p_full_ps() -> None:
         out_no_ps = ds.fp.streaming_budget(pressure=p_1d_da)
         for key in out_3d.data_vars:
             np.testing.assert_allclose(
-                out_1d[key].values, out_3d[key].values, rtol=1e-12, atol=1e-12, equal_nan=True
+                out_1d[key].values,
+                out_3d[key].values,
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
             )
         assert not np.allclose(out_1d["m_dry"].values, out_no_ps["m_dry"].values)
 
@@ -501,12 +545,16 @@ def test_streaming_budget_phi_var_du_dv_and_1d_p_full_ps() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_streaming_hybrid_factories_normalize_hpa_and_lnsp_and_expose_vertical_axis() -> None:
+def test_streaming_hybrid_factories_normalize_hpa_and_lnsp_and_expose_vertical_axis() -> (
+    None
+):
     xr = pytest.importorskip("xarray")
 
     ak, bk = _hybrid_6lvl()
     nlev = 6
-    ncol = 6  # Intentionally equal to nlev to verify explicit vertical_axis disambiguation
+    ncol = (
+        6  # Intentionally equal to nlev to verify explicit vertical_axis disambiguation
+    )
     ps_vals = np.array([98000.0, 99500.0, 100500.0, 101200.0, 101500.0, 102000.0])
     ps_pa = xr.DataArray(ps_vals, dims=("col",), attrs={"units": "Pa"})
     ps_hpa = xr.DataArray(ps_vals / 100.0, dims=("col",), attrs={"units": "hPa"})
@@ -540,8 +588,12 @@ def test_streaming_hybrid_factories_normalize_hpa_and_lnsp_and_expose_vertical_a
     c_lnsp = StreamingColumnIntegralAccumulator.hybrid("tcwv", ak, bk, ps_lnsp)
     for acc in (c_pa, c_hpa, c_lnsp):
         acc.update_scalar(0, nlev, q_col)
-    np.testing.assert_allclose(c_hpa.finalize(), c_pa.finalize(), rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(c_lnsp.finalize(), c_pa.finalize(), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        c_hpa.finalize(), c_pa.finalize(), rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        c_lnsp.finalize(), c_pa.finalize(), rtol=1e-12, atol=1e-12
+    )
 
     # 3. StreamingBudgetAccumulator.hybrid
     b_pa = StreamingBudgetAccumulator.hybrid(ak, bk, ps_pa)
@@ -551,27 +603,51 @@ def test_streaming_hybrid_factories_normalize_hpa_and_lnsp_and_expose_vertical_a
         acc.update(0, nlev, u_col, v_col, q_col, t_col)
     m_pa = b_pa.finalize()
     for key in m_pa:
-        np.testing.assert_allclose(b_hpa.finalize()[key], m_pa[key], rtol=1e-12, atol=1e-12)
-        np.testing.assert_allclose(b_lnsp.finalize()[key], m_pa[key], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            b_hpa.finalize()[key], m_pa[key], rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            b_lnsp.finalize()[key], m_pa[key], rtol=1e-12, atol=1e-12
+        )
 
     # 4. StreamingConservativeRemapAccumulator.hybrid_to_pressures
     tgt_ph = np.array([10000.0, 50000.0, 95000.0], dtype=np.float64)
-    r_pa = StreamingConservativeRemapAccumulator.hybrid_to_pressures(ak, bk, ps_pa, tgt_ph)
-    r_hpa = StreamingConservativeRemapAccumulator.hybrid_to_pressures(ak, bk, ps_hpa, tgt_ph)
-    r_lnsp = StreamingConservativeRemapAccumulator.hybrid_to_pressures(ak, bk, ps_lnsp, tgt_ph)
+    r_pa = StreamingConservativeRemapAccumulator.hybrid_to_pressures(
+        ak, bk, ps_pa, tgt_ph
+    )
+    r_hpa = StreamingConservativeRemapAccumulator.hybrid_to_pressures(
+        ak, bk, ps_hpa, tgt_ph
+    )
+    r_lnsp = StreamingConservativeRemapAccumulator.hybrid_to_pressures(
+        ak, bk, ps_lnsp, tgt_ph
+    )
     for acc in (r_pa, r_hpa, r_lnsp):
         acc.update(0, nlev, q_col)
-    np.testing.assert_allclose(r_hpa.finalize(), r_pa.finalize(), rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(r_lnsp.finalize(), r_pa.finalize(), rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        r_hpa.finalize(), r_pa.finalize(), rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        r_lnsp.finalize(), r_pa.finalize(), rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 5. StreamingVerticalInterpAccumulator.hybrid
-    vi_pa = StreamingVerticalInterpAccumulator.hybrid("ppt", ak, bk, ps_pa, [50000.0, 85000.0])
-    vi_hpa = StreamingVerticalInterpAccumulator.hybrid("ppt", ak, bk, ps_hpa, [50000.0, 85000.0])
-    vi_lnsp = StreamingVerticalInterpAccumulator.hybrid("ppt", ak, bk, ps_lnsp, [50000.0, 85000.0])
+    vi_pa = StreamingVerticalInterpAccumulator.hybrid(
+        "ppt", ak, bk, ps_pa, [50000.0, 85000.0]
+    )
+    vi_hpa = StreamingVerticalInterpAccumulator.hybrid(
+        "ppt", ak, bk, ps_hpa, [50000.0, 85000.0]
+    )
+    vi_lnsp = StreamingVerticalInterpAccumulator.hybrid(
+        "ppt", ak, bk, ps_lnsp, [50000.0, 85000.0]
+    )
     for acc in (vi_pa, vi_hpa, vi_lnsp):
         acc.update(0, nlev, t_col)
-    np.testing.assert_allclose(vi_hpa.finalize(), vi_pa.finalize(), rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(vi_lnsp.finalize(), vi_pa.finalize(), rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        vi_hpa.finalize(), vi_pa.finalize(), rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        vi_lnsp.finalize(), vi_pa.finalize(), rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 6. All 7 _EarlyExitHybridAccumulatorMixin subclasses: hPa + lnsp + explicit vertical_axis=0 on (nlev, ncol)
     u10 = np.full((ncol,), 5.0)
@@ -580,13 +656,45 @@ def test_streaming_hybrid_factories_normalize_hpa_and_lnsp_and_expose_vertical_a
     sv = np.full((ncol,), 3.0)
 
     early_cases = [
-        (StreamingFreezingLevelAccumulator, lambda p, **kw: StreamingFreezingLevelAccumulator.hybrid(ak, bk, p, **kw), (t_col, q_col)),
-        (StreamingCloudBaseAccumulator, lambda p, **kw: StreamingCloudBaseAccumulator.hybrid(ak, bk, p, **kw), (cc_col, t_col, q_col)),
-        (StreamingSrhAccumulator, lambda p, **kw: StreamingSrhAccumulator.hybrid(ak, bk, p, su, sv, **kw), (u_col, v_col, t_col, q_col)),
-        (StreamingWindGustAccumulator, lambda p, **kw: StreamingWindGustAccumulator.hybrid(ak, bk, p, u10, v10, **kw), (u_col, v_col)),
-        (StreamingPrecipitationTypeAccumulator, lambda p, **kw: StreamingPrecipitationTypeAccumulator.hybrid(ak, bk, p, **kw), (t_col, None, q_col)),
-        (StreamingCapeCinAccumulator, lambda p, **kw: StreamingCapeCinAccumulator.hybrid(ak, bk, p, **kw), (t_col, q_col)),
-        (StreamingTropopauseAccumulator, lambda p, **kw: StreamingTropopauseAccumulator.hybrid(ak, bk, p, **kw), (t_col, q_col)),
+        (
+            StreamingFreezingLevelAccumulator,
+            lambda p, **kw: StreamingFreezingLevelAccumulator.hybrid(ak, bk, p, **kw),
+            (t_col, q_col),
+        ),
+        (
+            StreamingCloudBaseAccumulator,
+            lambda p, **kw: StreamingCloudBaseAccumulator.hybrid(ak, bk, p, **kw),
+            (cc_col, t_col, q_col),
+        ),
+        (
+            StreamingSrhAccumulator,
+            lambda p, **kw: StreamingSrhAccumulator.hybrid(ak, bk, p, su, sv, **kw),
+            (u_col, v_col, t_col, q_col),
+        ),
+        (
+            StreamingWindGustAccumulator,
+            lambda p, **kw: StreamingWindGustAccumulator.hybrid(
+                ak, bk, p, u10, v10, **kw
+            ),
+            (u_col, v_col),
+        ),
+        (
+            StreamingPrecipitationTypeAccumulator,
+            lambda p, **kw: StreamingPrecipitationTypeAccumulator.hybrid(
+                ak, bk, p, **kw
+            ),
+            (t_col, None, q_col),
+        ),
+        (
+            StreamingCapeCinAccumulator,
+            lambda p, **kw: StreamingCapeCinAccumulator.hybrid(ak, bk, p, **kw),
+            (t_col, q_col),
+        ),
+        (
+            StreamingTropopauseAccumulator,
+            lambda p, **kw: StreamingTropopauseAccumulator.hybrid(ak, bk, p, **kw),
+            (t_col, q_col),
+        ),
     ]
     for _cls, ctor, fields in early_cases:
         a_pa = ctor(ps_pa)
@@ -605,13 +713,25 @@ def test_streaming_hybrid_factories_normalize_hpa_and_lnsp_and_expose_vertical_a
         out_ax0 = a_ax0.finalize()
         if isinstance(out_pa, dict):
             for k in out_pa:
-                np.testing.assert_allclose(out_hpa[k], out_pa[k], rtol=1e-12, atol=1e-12, equal_nan=True)
-                np.testing.assert_allclose(out_lnsp[k], out_pa[k], rtol=1e-12, atol=1e-12, equal_nan=True)
-                np.testing.assert_allclose(out_ax0[k], out_pa[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+                np.testing.assert_allclose(
+                    out_hpa[k], out_pa[k], rtol=1e-12, atol=1e-12, equal_nan=True
+                )
+                np.testing.assert_allclose(
+                    out_lnsp[k], out_pa[k], rtol=1e-12, atol=1e-12, equal_nan=True
+                )
+                np.testing.assert_allclose(
+                    out_ax0[k], out_pa[k], rtol=1e-12, atol=1e-12, equal_nan=True
+                )
         else:
-            np.testing.assert_allclose(out_hpa, out_pa, rtol=1e-12, atol=1e-12, equal_nan=True)
-            np.testing.assert_allclose(out_lnsp, out_pa, rtol=1e-12, atol=1e-12, equal_nan=True)
-            np.testing.assert_allclose(out_ax0, out_pa, rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                out_hpa, out_pa, rtol=1e-12, atol=1e-12, equal_nan=True
+            )
+            np.testing.assert_allclose(
+                out_lnsp, out_pa, rtol=1e-12, atol=1e-12, equal_nan=True
+            )
+            np.testing.assert_allclose(
+                out_ax0, out_pa, rtol=1e-12, atol=1e-12, equal_nan=True
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -701,7 +821,14 @@ def test_vertical_velocity_non_trailing_horiz_axes_and_f64_promotion() -> None:
     for aux_name, aux_kw in (
         ("u_grad_lnps", {"u_grad_lnps": ug_da_64}),
         ("temperature", {"temperature": t_da_64, "output": "w"}),
-        ("specific_humidity", {"temperature": t_da_64.astype(np.float32), "specific_humidity": q_da_64, "output": "w"}),
+        (
+            "specific_humidity",
+            {
+                "temperature": t_da_64.astype(np.float32),
+                "specific_humidity": q_da_64,
+                "output": "w",
+            },
+        ),
     ):
         for stream_flag in (False, True):
             out_da = vertical_velocity(
@@ -711,9 +838,13 @@ def test_vertical_velocity_non_trailing_horiz_axes_and_f64_promotion() -> None:
                 auto_stream=stream_flag,
                 **aux_kw,
             )
-            assert out_da.dtype == np.float64, f"expected float64 for {aux_name} (stream={stream_flag})"
+            assert out_da.dtype == np.float64, (
+                f"expected float64 for {aux_name} (stream={stream_flag})"
+            )
 
-        np_kw = {k: (v.values if hasattr(v, "values") else v) for k, v in aux_kw.items()}
+        np_kw = {
+            k: (v.values if hasattr(v, "values") else v) for k, v in aux_kw.items()
+        }
         out_np = vertical_velocity(
             div_32,
             hybrid_coefficients=(ak, bk),
@@ -736,7 +867,9 @@ def test_model_level_orography_broadcasts_arbitrary_batch_dims() -> None:
     ak, bk = _hybrid_6lvl()
     nmem, nlev, nlat, nlon = 2, 6, 3, 4
     rng = np.random.default_rng(2843)
-    t_vals = np.linspace(215.0, 290.0, nlev)[None, :, None, None] + rng.normal(0.0, 1.0, (nmem, nlev, nlat, nlon))
+    t_vals = np.linspace(215.0, 290.0, nlev)[None, :, None, None] + rng.normal(
+        0.0, 1.0, (nmem, nlev, nlat, nlon)
+    )
     u_vals = rng.normal(5.0, 2.0, (nmem, nlev, nlat, nlon))
     v_vals = rng.normal(-2.0, 2.0, (nmem, nlev, nlat, nlon))
     q_vals = np.full((nmem, nlev, nlat, nlon), 0.005)
@@ -760,8 +893,16 @@ def test_model_level_orography_broadcasts_arbitrary_batch_dims() -> None:
         },
         coords=coords,
     )
-    oro1_da = xr.DataArray(oro1_2d, dims=("lat", "lon"), coords={"lat": coords["lat"], "lon": coords["lon"]})
-    oro2_da = xr.DataArray(oro2_2d, dims=("lat", "lon"), coords={"lat": coords["lat"], "lon": coords["lon"]})
+    oro1_da = xr.DataArray(
+        oro1_2d,
+        dims=("lat", "lon"),
+        coords={"lat": coords["lat"], "lon": coords["lon"]},
+    )
+    oro2_da = xr.DataArray(
+        oro2_2d,
+        dims=("lat", "lon"),
+        coords={"lat": coords["lat"], "lon": coords["lon"]},
+    )
 
     out_da_oro = fp.vertical_interpolate(
         ds,
@@ -831,5 +972,7 @@ def test_column_cumsum_dataset_half_level_coord_parity() -> None:
 
     assert "level_half" in da_out.coords
     assert "level_half" in ds_out.coords
-    np.testing.assert_allclose(ds_out.coords["level_half"].values, da_out.coords["level_half"].values)
+    np.testing.assert_allclose(
+        ds_out.coords["level_half"].values, da_out.coords["level_half"].values
+    )
     assert ds_out.coords["level_half"].attrs.get("units") == "Pa"

@@ -260,9 +260,9 @@ def test_unaligned_2d_3d_4d_parity() -> None:
     np.testing.assert_array_equal(got2, ref2)
 
     # 3D unaligned transposed
-    v3 = _make_unaligned((35, 42, 48), rng.normal(10.0, 2.0, size=(35, 42, 48))).transpose(
-        1, 2, 0
-    )
+    v3 = _make_unaligned(
+        (35, 42, 48), rng.normal(10.0, 2.0, size=(35, 42, 48))
+    ).transpose(1, 2, 0)
     z3 = np.broadcast_to(
         np.linspace(1.0, 500.0, 35, dtype=np.float64)[None, None, :], v3.shape
     )

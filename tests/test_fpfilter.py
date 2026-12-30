@@ -24,7 +24,9 @@ from fullpos.filters import (
 from fullpos.grids import parse_grid
 
 
-def _synthetic_grid_batch(grid_name: str, nfield: int, *, dtype=np.float64) -> np.ndarray:
+def _synthetic_grid_batch(
+    grid_name: str, nfield: int, *, dtype=np.float64
+) -> np.ndarray:
     grid = parse_grid(grid_name)
     rng = np.random.default_rng(20260301 + grid.n + nfield)
     idx = np.arange(grid.size, dtype=np.float64)
@@ -58,7 +60,12 @@ def _pl_for(grid_name: str) -> np.ndarray:
     [
         {"filter_kind": "truncation", "cutoff": 9},
         {"filter_kind": "gaussian", "cutoff": 10, "gaussian_exponent": 2.0},
-        {"filter_kind": "low_pass", "cutoff": 8, "selectivity": 1.3, "low_pass_exponent": 0.9},
+        {
+            "filter_kind": "low_pass",
+            "cutoff": 8,
+            "selectivity": 1.3,
+            "low_pass_exponent": 0.9,
+        },
     ],
 )
 def test_fused_diagonal_filter_matches_unfused_fit_weight_synthesis(
@@ -78,7 +85,9 @@ def test_fused_diagonal_filter_matches_unfused_fit_weight_synthesis(
         **filter_kwargs,
     )
 
-    coeffs = spectral_fit(values, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=2)
+    coeffs = spectral_fit(
+        values, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=2
+    )
     if filter_kwargs["filter_kind"] == "truncation":
         profile = np.zeros(ntrunc + 1, dtype=np.float64)
         profile[: filter_kwargs["cutoff"] + 1] = 1.0
@@ -96,7 +105,9 @@ def test_fused_diagonal_filter_matches_unfused_fit_weight_synthesis(
 def test_spectral_filter_and_filter_object_use_fused_path_with_exact_parity() -> None:
     values = _synthetic_grid_batch("F16", 3, dtype=np.float64)
     # 1. Pure triangular truncation via spectral_filter vs fit -> synthesis.
-    trunc_out = spectral_filter(values, grid="F16", ntrunc=10, axis=(-2, -1), chunk_size=2)
+    trunc_out = spectral_filter(
+        values, grid="F16", ntrunc=10, axis=(-2, -1), chunk_size=2
+    )
     coeffs = spectral_fit(values, grid="F16", ntrunc=10, axis=(-2, -1), chunk_size=2)
     ref = spectral_synthesis(coeffs, grid="F16", ntrunc=10, chunk_size=2)
     assert float(np.max(np.abs(trunc_out - ref))) < 1.0e-13
@@ -145,11 +156,15 @@ def test_spectral_filter_xarray_preserves_metadata_and_history() -> None:
     assert "spectral_filter" in out_ds.attrs["history"]
 
 
-def test_level_specific_spectral_filter_matches_per_level_reference_and_supports_4d_xarray() -> None:
+def test_level_specific_spectral_filter_matches_per_level_reference_and_supports_4d_xarray() -> (
+    None
+):
     ntrunc = 15
     nlevels = 5
     # 4D array: (time=2, level=5, lat=32, lon=64)
-    raw = _synthetic_grid_batch("F16", 2 * nlevels, dtype=np.float64).reshape((2, nlevels, 32, 64))
+    raw = _synthetic_grid_batch("F16", 2 * nlevels, dtype=np.float64).reshape(
+        (2, nlevels, 32, 64)
+    )
 
     # Stronger damping in upper levels (level 0) down to unfiltered surface (level 4).
     cutoffs = [4, 7, 10, 13, None]
@@ -172,7 +187,9 @@ def test_level_specific_spectral_filter_matches_per_level_reference_and_supports
         [
             np.ones(ntrunc + 1, dtype=np.float64)
             if c is None
-            else fpfilter_profile(ntrunc, kind="gaussian", cutoff=c, gaussian_exponent=2.5)
+            else fpfilter_profile(
+                ntrunc, kind="gaussian", cutoff=c, gaussian_exponent=2.5
+            )
             for c in cutoffs
         ],
         axis=0,
@@ -192,8 +209,12 @@ def test_level_specific_spectral_filter_matches_per_level_reference_and_supports
         for lev in range(nlevels):
             c = spectral_fit(raw[t, lev], grid="F16", ntrunc=ntrunc)
             filt = SpectralFilter.from_profile(prof_2d[lev])
-            ref = spectral_synthesis(filt.apply_coefficients(c), grid="F16", ntrunc=ntrunc)
-            np.testing.assert_allclose(out_cutoffs[t, lev], ref, rtol=1.0e-13, atol=1.0e-13)
+            ref = spectral_synthesis(
+                filt.apply_coefficients(c), grid="F16", ntrunc=ntrunc
+            )
+            np.testing.assert_allclose(
+                out_cutoffs[t, lev], ref, rtol=1.0e-13, atol=1.0e-13
+            )
 
     # Upper level (cutoff=4) must be smoother than unfiltered level (cutoff=None).
     assert float(np.std(out_cutoffs[0, 0])) < float(np.std(out_cutoffs[0, 4]))
@@ -274,7 +295,9 @@ def test_stretched_filter_unit_rstret_matches_diagonal_matrix_and_grid_filter() 
 
 
 @pytest.mark.parametrize("rstret", [1.5, 2.0, 2.5])
-def test_stretched_filter_gt_one_properties_and_fused_vs_spectral_parity(rstret: float) -> None:
+def test_stretched_filter_gt_one_properties_and_fused_vs_spectral_parity(
+    rstret: float,
+) -> None:
     nsmax = 15
     sfilt = build_stretched_filter_matrix(
         nsmax,
@@ -317,7 +340,9 @@ def test_stretched_filter_gt_one_properties_and_fused_vs_spectral_parity(rstret:
 
     # 3. Fused grid -> F^(m) -> grid matches unfused fit -> apply_coefficients -> synthesis (< 1e-13 rel).
     unfused = spectral_synthesis(filtered_coeffs, grid="F16", ntrunc=nsmax)
-    fused_mat = apply_stretched_filter(values, sfilt, grid="F16", axis=(-2, -1), chunk_size=2)
+    fused_mat = apply_stretched_filter(
+        values, sfilt, grid="F16", axis=(-2, -1), chunk_size=2
+    )
     fused_inline = apply_stretched_filter(
         values,
         grid="F16",
@@ -371,7 +396,9 @@ def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:
     )
     assert diag_f32.dtype == np.float32
     assert diag_f64.dtype == np.float64
-    np.testing.assert_allclose(diag_f32.astype(np.float64), diag_f64, rtol=1.0e-4, atol=5.0e-4)
+    np.testing.assert_allclose(
+        diag_f32.astype(np.float64), diag_f64, rtol=1.0e-4, atol=5.0e-4
+    )
 
     # 2. Level-specific f32 vs f64 parity.
     cutoffs = [4, 7, 10, 14]
@@ -382,7 +409,9 @@ def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:
         vals_f32, grid=grid_name, ntrunc=nsmax, cutoffs=cutoffs, filter_kind="low_pass"
     )
     assert lvl_f32.dtype == np.float32
-    np.testing.assert_allclose(lvl_f32.astype(np.float64), lvl_f64, rtol=1.0e-4, atol=5.0e-4)
+    np.testing.assert_allclose(
+        lvl_f32.astype(np.float64), lvl_f64, rtol=1.0e-4, atol=5.0e-4
+    )
 
     # 3. Stretched filter f32 vs f64 parity (spectral & grid).
     sfilt = build_stretched_filter_matrix(
@@ -391,14 +420,18 @@ def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:
     stret_f64 = sfilt.apply(vals_f64, grid=grid_name)
     stret_f32 = sfilt.apply(vals_f32, grid=grid_name)
     assert stret_f32.dtype == np.float32
-    np.testing.assert_allclose(stret_f32.astype(np.float64), stret_f64, rtol=1.0e-4, atol=5.0e-4)
+    np.testing.assert_allclose(
+        stret_f32.astype(np.float64), stret_f64, rtol=1.0e-4, atol=5.0e-4
+    )
 
     c_f64 = spectral_fit(vals_f64, grid=grid_name, ntrunc=nsmax)
     c_f32 = c_f64.astype(np.float32)
     sc_f64 = sfilt.apply_coefficients(c_f64)
     sc_f32 = sfilt.apply_coefficients(c_f32)
     assert sc_f32.dtype == np.float32
-    np.testing.assert_allclose(sc_f32.astype(np.float64), sc_f64, rtol=1.0e-4, atol=5.0e-4)
+    np.testing.assert_allclose(
+        sc_f32.astype(np.float64), sc_f64, rtol=1.0e-4, atol=5.0e-4
+    )
 
     # 4. Direct PyO3 F-contiguous input safety (must NEVER misread Fortran layout as C-order).
     w_2d = np.stack(
@@ -413,28 +446,54 @@ def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:
     out_f = _fullpos_rs.spectral_filter_fused(vals_f_order, pl, nsmax, w_f_order)
     np.testing.assert_array_equal(out_f, out_c)
 
-    sg_c = _fullpos_rs.apply_stretched_filter_grid(vals_f64, pl, nsmax, sfilt.packed_matrix)
-    sg_f = _fullpos_rs.apply_stretched_filter_grid(vals_f_order, pl, nsmax, sfilt.packed_matrix)
+    sg_c = _fullpos_rs.apply_stretched_filter_grid(
+        vals_f64, pl, nsmax, sfilt.packed_matrix
+    )
+    sg_f = _fullpos_rs.apply_stretched_filter_grid(
+        vals_f_order, pl, nsmax, sfilt.packed_matrix
+    )
     np.testing.assert_array_equal(sg_f, sg_c)
 
     sf_c = _fullpos_rs.stretched_filter_fused(
-        vals_f64, pl, nsmax, 1.8, filter_kind="gaussian", cutoff=10, gaussian_exponent=1.5
+        vals_f64,
+        pl,
+        nsmax,
+        1.8,
+        filter_kind="gaussian",
+        cutoff=10,
+        gaussian_exponent=1.5,
     )
     sf_f = _fullpos_rs.stretched_filter_fused(
-        vals_f_order, pl, nsmax, 1.8, filter_kind="gaussian", cutoff=10, gaussian_exponent=1.5
+        vals_f_order,
+        pl,
+        nsmax,
+        1.8,
+        filter_kind="gaussian",
+        cutoff=10,
+        gaussian_exponent=1.5,
     )
     np.testing.assert_array_equal(sf_f, sf_c)
 
     c_f_order = np.asfortranarray(c_f64)
     assert not c_f_order.flags["C_CONTIGUOUS"]
-    sp_c = _fullpos_rs.apply_stretched_filter_spectral(c_f64, nsmax, sfilt.packed_matrix)
-    sp_f = _fullpos_rs.apply_stretched_filter_spectral(c_f_order, nsmax, sfilt.packed_matrix)
+    sp_c = _fullpos_rs.apply_stretched_filter_spectral(
+        c_f64, nsmax, sfilt.packed_matrix
+    )
+    sp_f = _fullpos_rs.apply_stretched_filter_spectral(
+        c_f_order, nsmax, sfilt.packed_matrix
+    )
     np.testing.assert_array_equal(sp_f, sp_c)
 
     # 5. Cache clear must not break subsequent stretched filter calls.
     _fullpos_rs.clear_caches()
     sf_after_clear = _fullpos_rs.stretched_filter_fused(
-        vals_f64, pl, nsmax, 1.8, filter_kind="gaussian", cutoff=10, gaussian_exponent=1.5
+        vals_f64,
+        pl,
+        nsmax,
+        1.8,
+        filter_kind="gaussian",
+        cutoff=10,
+        gaussian_exponent=1.5,
     )
     np.testing.assert_array_equal(sf_after_clear, sf_c)
 
@@ -454,13 +513,22 @@ def test_stretched_filter_packed_slice_matches_owned_f32_f64_and_chunked() -> No
     filter_dict = {"nsmax": sfilt.nsmax, "packed_matrix": sfilt.packed_matrix}
     packed = sfilt.packed_matrix
 
-    for dtype, rtol, atol in ((np.float64, 1.0e-11, 1.0e-12), (np.float32, 1.0e-5, 1.0e-5)):
+    for dtype, rtol, atol in (
+        (np.float64, 1.0e-11, 1.0e-12),
+        (np.float32, 1.0e-5, 1.0e-5),
+    ):
         vals = _synthetic_grid_batch(grid_name, 5, dtype=dtype)
         coeffs = spectral_fit(vals, grid=grid_name, ntrunc=nsmax)
 
         # Owned StretchedFilterMatrix fused grid reference via cached Rust matrix.
         owned_grid = _fullpos_rs.stretched_filter_fused(
-            vals, pl, nsmax, 2.0, filter_kind="gaussian", cutoff=10, gaussian_exponent=1.8
+            vals,
+            pl,
+            nsmax,
+            2.0,
+            filter_kind="gaussian",
+            cutoff=10,
+            gaussian_exponent=1.8,
         )
         # Raw packed_matrix PyO3 grid entry point.
         packed_grid = _fullpos_rs.apply_stretched_filter_grid(vals, pl, nsmax, packed)
@@ -469,7 +537,9 @@ def test_stretched_filter_packed_slice_matches_owned_f32_f64_and_chunked() -> No
 
         # Chunked Python apply_stretched_filter via StretchedSpectralFilter and plain dict.
         for chunk_size in (1, 2, None):
-            out_obj = apply_stretched_filter(vals, sfilt, grid=grid_name, chunk_size=chunk_size)
+            out_obj = apply_stretched_filter(
+                vals, sfilt, grid=grid_name, chunk_size=chunk_size
+            )
             out_dict = apply_stretched_filter(
                 vals, filter_dict, grid=grid_name, chunk_size=chunk_size
             )
@@ -490,7 +560,9 @@ def test_stretched_filter_packed_slice_matches_owned_f32_f64_and_chunked() -> No
         )
         for chunk_size in (1, 2, None):
             spec_obj = apply_stretched_filter(coeffs, sfilt, chunk_size=chunk_size)
-            spec_dict = apply_stretched_filter(coeffs, filter_dict, chunk_size=chunk_size)
+            spec_dict = apply_stretched_filter(
+                coeffs, filter_dict, chunk_size=chunk_size
+            )
             assert spec_obj.dtype == dtype
             assert spec_dict.dtype == dtype
             np.testing.assert_allclose(spec_obj, raw_spec, rtol=rtol, atol=atol)
@@ -504,4 +576,3 @@ def test_stretched_filter_packed_slice_matches_owned_f32_f64_and_chunked() -> No
         _fullpos_rs.apply_stretched_filter_spectral(coeffs_1, nsmax, bad_packed)
     with pytest.raises(ValueError, match="packed filter elements"):
         _fullpos_rs.apply_stretched_filter_grid(vals_1, pl, nsmax, bad_packed)
-

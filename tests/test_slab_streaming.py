@@ -43,7 +43,9 @@ def _build_hybrid_levels(nlev: int = 10) -> tuple[np.ndarray, np.ndarray]:
     return ak, bk
 
 
-def _make_spectral_scalar(grid: str, nlev: int, *, ntrunc: int | None = None, dtype: Any = np.float64) -> np.ndarray:
+def _make_spectral_scalar(
+    grid: str, nlev: int, *, ntrunc: int | None = None, dtype: Any = np.float64
+) -> np.ndarray:
     g = parse_grid(grid)
     rng = np.random.default_rng(42)
     shape = (nlev, *_grid_shape(g))
@@ -79,7 +81,9 @@ def test_slab_streaming_exports_and_lazy_import() -> None:
         "assert 'iter_spectral_synthesis_slabs' in spectral.__all__\n"
         "assert 'iter_spectral_wind_synthesis_slabs' in spectral.__all__\n"
     )
-    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True
+    )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert REGRIDDER_DEFAULT_CHUNK_SIZE == 64
     assert DEFAULT_CHUNK_SIZE == 64
@@ -149,7 +153,9 @@ def test_spectral_synthesis_and_wind_chunk_modes_parity(chunk_spec: Any) -> None
     for grid in ("F8", "O8"):
         coeffs = _make_spectral_scalar(grid, 7, dtype=np.float64)
         ref = spectral_synthesis(coeffs, grid=grid, chunk_size=None)
-        got = spectral_synthesis(coeffs, grid=grid, chunk_size=chunk_spec, num_threads=1)
+        got = spectral_synthesis(
+            coeffs, grid=grid, chunk_size=chunk_spec, num_threads=1
+        )
         np.testing.assert_allclose(got, ref, rtol=1e-13, atol=1e-13)
 
         for dtype in (np.float64, np.float32):
@@ -176,7 +182,9 @@ def test_spectral_slab_iterators_axis_and_single_level_edge_cases() -> None:
 
     coeffs_t = np.swapaxes(coeffs, 0, 1)  # (nspec2, nlev)
     slabs_t = list(
-        iter_spectral_synthesis_slabs(coeffs_t, grid="F8", axis=0, chunk_size=2, bottom_up=False)
+        iter_spectral_synthesis_slabs(
+            coeffs_t, grid="F8", axis=0, chunk_size=2, bottom_up=False
+        )
     )
     assert [(s, e) for s, e, _ in slabs_t] == [(0, 2), (2, 4), (4, 5)]
     recon_t = np.concatenate([slab for _, _, slab in slabs_t], axis=0)
@@ -186,7 +194,9 @@ def test_spectral_slab_iterators_axis_and_single_level_edge_cases() -> None:
     coeffs_3d = np.stack([coeffs, coeffs * 0.5], axis=0)  # (2, 5, nspec2)
     coeffs_3d_mid = np.swapaxes(coeffs_3d, 1, 2)  # (2, nspec2, 5)
     ref_3d = spectral_synthesis(coeffs_3d_mid, grid="F8", axis=1, chunk_size=None)
-    slabs_3d = list(iter_spectral_synthesis_slabs(coeffs_3d_mid, grid="F8", axis=1, chunk_size=1))
+    slabs_3d = list(
+        iter_spectral_synthesis_slabs(coeffs_3d_mid, grid="F8", axis=1, chunk_size=1)
+    )
     assert [(s, e) for s, e, _ in slabs_3d] == [(0, 1), (1, 2)]
     recon_3d = np.concatenate([slab for _, _, slab in slabs_3d], axis=0)
     # Note: axis=1 was moved to trailing -> leading is (time=2, nlev=5); match reordered ref
@@ -194,13 +204,17 @@ def test_spectral_slab_iterators_axis_and_single_level_edge_cases() -> None:
 
     # nlev == 1 and 1D single-vector
     single_2d = coeffs[:1]
-    single_slabs = list(iter_spectral_synthesis_slabs(single_2d, grid="F8", chunk_size="auto"))
+    single_slabs = list(
+        iter_spectral_synthesis_slabs(single_2d, grid="F8", chunk_size="auto")
+    )
     assert len(single_slabs) == 1
     assert single_slabs[0][:2] == (0, 1)
     assert single_slabs[0][2].shape == (1, *_grid_shape(parse_grid("F8")))
 
     single_1d = coeffs[0]
-    slabs_1d = list(iter_spectral_synthesis_slabs(single_1d, grid="F8", chunk_size="auto"))
+    slabs_1d = list(
+        iter_spectral_synthesis_slabs(single_1d, grid="F8", chunk_size="auto")
+    )
     assert len(slabs_1d) == 1
     assert slabs_1d[0][:2] == (0, 1)
     assert slabs_1d[0][2].shape == _grid_shape(parse_grid("F8"))
@@ -244,7 +258,10 @@ def test_wind_slabs_plus_regridder_slabs_into_ivt_accumulator_parity(
 
     vor, div = _make_spectral_vordiv(src_grid, nlev, dtype=dtype)
     q_coeffs = _make_spectral_scalar(src_grid, nlev, dtype=dtype)
-    q_src = np.abs(spectral_synthesis(q_coeffs, grid=g_src, chunk_size=None)).astype(dtype) * 1e-4
+    q_src = (
+        np.abs(spectral_synthesis(q_coeffs, grid=g_src, chunk_size=None)).astype(dtype)
+        * 1e-4
+    )
 
     rng = np.random.default_rng(99)
     ps = (99_000.0 + 2_000.0 * rng.normal(size=_grid_shape(g_tgt))).astype(np.float64)
@@ -253,7 +270,9 @@ def test_wind_slabs_plus_regridder_slabs_into_ivt_accumulator_parity(
     assert rg.chunk_size == "auto"
 
     # Monolithic baseline
-    u_src_full, v_src_full = spectral_wind_synthesis(vor, div, grid=g_src, chunk_size=None)
+    u_src_full, v_src_full = spectral_wind_synthesis(
+        vor, div, grid=g_src, chunk_size=None
+    )
     u_tgt_full = rg.regrid_values(u_src_full, chunk_size=None)
     v_tgt_full = rg.regrid_values(v_src_full, chunk_size=None)
     q_tgt_full = rg.regrid_values(q_src, chunk_size=None)
@@ -277,7 +296,9 @@ def test_wind_slabs_plus_regridder_slabs_into_ivt_accumulator_parity(
     )
     wind_iter = iter_spectral_wind_synthesis_slabs(vor, div, grid=g_src, chunk_size=4)
     q_iter = rg.iter_regrid_slabs(q_src, chunk_size=4)
-    for (k0, k1, u_slab, v_slab), (qk0, qk1, q_slab) in zip(wind_iter, q_iter, strict=True):
+    for (k0, k1, u_slab, v_slab), (qk0, qk1, q_slab) in zip(
+        wind_iter, q_iter, strict=True
+    ):
         assert (k0, k1) == (qk0, qk1)
         assert u_slab.dtype == np.dtype(dtype)
         assert v_slab.dtype == np.dtype(dtype)
@@ -320,7 +341,9 @@ def test_regridder_iter_regrid_slabs_axis_and_xarray() -> None:
 
     # Leading dim at last axis: (nlat, nlon, nlev) with axis=(0, 1)
     arr_lat_lon_lev = np.moveaxis(arr_3d, 0, -1)
-    slabs = list(rg.iter_regrid_slabs(arr_lat_lon_lev, axis=(0, 1), chunk_size=2, num_threads=1))
+    slabs = list(
+        rg.iter_regrid_slabs(arr_lat_lon_lev, axis=(0, 1), chunk_size=2, num_threads=1)
+    )
     assert [(s, e) for s, e, _ in slabs] == [(0, 2), (2, 4), (4, 5)]
     recon = np.concatenate([slab for _, _, slab in slabs], axis=0)
     assert recon.dtype == np.float32
@@ -350,7 +373,9 @@ def test_regridder_iter_regrid_slabs_axis_and_xarray() -> None:
     )
 
 
-def test_stream_regrid_chunk_size_auto_and_accumulator_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_stream_regrid_chunk_size_auto_and_accumulator_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     xr = pytest.importorskip("xarray")
     monkeypatch.delenv("FULLPOS_SLAB_LEVELS", raising=False)
     monkeypatch.delenv("FULLPOS_SLAB_TARGET_BYTES", raising=False)
@@ -361,7 +386,9 @@ def test_stream_regrid_chunk_size_auto_and_accumulator_budget(monkeypatch: pytes
     g_tgt = parse_grid("F12")
     ak, bk = _build_hybrid_levels(nlev)
     rng = np.random.default_rng(31)
-    q = np.abs(rng.normal(0.005, 0.001, size=(nlev, *_grid_shape(g_src)))).astype(np.float64)
+    q = np.abs(rng.normal(0.005, 0.001, size=(nlev, *_grid_shape(g_src)))).astype(
+        np.float64
+    )
     ps = np.full(_grid_shape(g_tgt), 100_000.0, dtype=np.float64)
 
     da = xr.DataArray(
@@ -425,7 +452,9 @@ def test_stream_regrid_chunk_size_auto_and_accumulator_budget(monkeypatch: pytes
     assert all(1 <= b <= 4 for b in seen_batches)
     assert sum(seen_batches) == nlev
 
-    out_mono = fp.stream_regrid(da, target_grid=g_tgt, method="bilinear", chunk_size=None)
+    out_mono = fp.stream_regrid(
+        da, target_grid=g_tgt, method="bilinear", chunk_size=None
+    )
     out_int = fp.stream_regrid(da, target_grid=g_tgt, method="bilinear", chunk_size=3)
     np.testing.assert_allclose(out_auto.values, out_mono.values, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(out_int.values, out_mono.values, rtol=1e-13, atol=1e-13)
@@ -436,4 +465,6 @@ def test_stream_regrid_chunk_size_auto_and_accumulator_budget(monkeypatch: pytes
         surface_pressure=ps,
         axis=0,
     )
-    np.testing.assert_allclose(acc_run.finalize(consume=True).reshape(_grid_shape(g_tgt)), ref_tcwv, rtol=1e-12)
+    np.testing.assert_allclose(
+        acc_run.finalize(consume=True).reshape(_grid_shape(g_tgt)), ref_tcwv, rtol=1e-12
+    )

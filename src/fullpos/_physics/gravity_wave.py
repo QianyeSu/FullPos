@@ -60,7 +60,10 @@ __all__ = [
 ]
 
 _GWD_FIELD_ATTRS: dict[str, dict[str, str]] = {
-    "kkcrith": {"units": "1", "long_name": "0-based maximum level index for wave breaking"},
+    "kkcrith": {
+        "units": "1",
+        "long_name": "0-based maximum level index for wave breaking",
+    },
     "kcrit": {"units": "1", "long_name": "0-based critical level index"},
     "kkenvh": {"units": "1", "long_name": "0-based envelope blocking level index"},
     "kknu": {
@@ -75,8 +78,14 @@ _GWD_FIELD_ATTRS: dict[str, dict[str, str]] = {
     "ri": {"units": "1", "long_name": "Half-level gradient Richardson number"},
     "stab": {"units": "s-2", "long_name": "Half-level squared Brunt-Vaisala frequency"},
     "tau": {"units": "Pa", "long_name": "Subgrid orographic gravity-wave stress"},
-    "vph": {"units": "m s-1", "long_name": "Half-level wind projection along surface stress"},
-    "psi": {"units": "rad", "long_name": "Angle between wind and principal orographic axis"},
+    "vph": {
+        "units": "m s-1",
+        "long_name": "Half-level wind projection along surface stress",
+    },
+    "psi": {
+        "units": "rad",
+        "long_name": "Angle between wind and principal orographic axis",
+    },
     "zdep": {"units": "1", "long_name": "Blocked-layer vertical leakiness factor"},
     "ulow": {"units": "m s-1", "long_name": "Low-level blocked-layer zonal wind"},
     "vlow": {"units": "m s-1", "long_name": "Low-level blocked-layer meridional wind"},
@@ -85,7 +94,10 @@ _GWD_FIELD_ATTRS: dict[str, dict[str, str]] = {
     "d2": {"units": "1", "long_name": "Surface stress cross-projection factor"},
     "dmod": {"units": "1", "long_name": "Modulus of surface stress directional factor"},
     "gamma_eff": {"units": "1", "long_name": "Clamped subgrid orography anisotropy"},
-    "soteu": {"units": "m s-2", "long_name": "Subgrid orographic gravity-wave zonal wind tendency"},
+    "soteu": {
+        "units": "m s-2",
+        "long_name": "Subgrid orographic gravity-wave zonal wind tendency",
+    },
     "sotev": {
         "units": "m s-2",
         "long_name": "Subgrid orographic gravity-wave meridional wind tendency",
@@ -123,7 +135,9 @@ def __getattr__(name: str) -> Any:
 
 
 def _validate_spectral_gwd_config(gwd_constants: GravityWaveConstantsLike) -> None:
-    if gwd_constants is not None and isinstance(gwd_constants, load_native_fn("GravityWaveConfig")):
+    if gwd_constants is not None and isinstance(
+        gwd_constants, load_native_fn("GravityWaveConfig")
+    ):
         if not getattr(gwd_constants, "include_non_orographic", True):
             raise ValueError(
                 "GravityWaveConfig(include_non_orographic=False) is invalid for spectral GWD operators"
@@ -140,7 +154,9 @@ def coerce_gravity_wave_constants(
     if isinstance(gwd_constants, cfg_cls):
         converted = gwd_constants.to_gwd_constants()
         return None if converted.is_default else converted
-    return _coerce_domain_constants(gwd_constants, "GravityWaveConstants", "gwd_constants")
+    return _coerce_domain_constants(
+        gwd_constants, "GravityWaveConstants", "gwd_constants"
+    )
 
 
 def coerce_gwd_levels(levels: GwdLevelsLike) -> GwdLevels | None:
@@ -152,7 +168,9 @@ def coerce_gwd_levels(levels: GwdLevelsLike) -> GwdLevels | None:
         return levels
     if isinstance(levels, Mapping):
         return cls.from_mapping(levels)
-    raise TypeError(f"levels must be GwdLevels, mapping, or None, got {type(levels).__name__!r}")
+    raise TypeError(
+        f"levels must be GwdLevels, mapping, or None, got {type(levels).__name__!r}"
+    )
 
 
 def _format_gwd_history(base_op: str, gwd_consts: Any = None) -> str:
@@ -167,7 +185,12 @@ def _run_gwd_column_op(
     sfc_items: Sequence[tuple[str, Any, str]],
     ref_profiles: Sequence[tuple[str, Any, int]] = (),
     kernel: Callable[
-        [dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]],
+        [
+            dict[str, np.ndarray],
+            dict[str, np.ndarray],
+            dict[str, np.ndarray],
+            dict[str, np.ndarray],
+        ],
         dict[str, np.ndarray],
     ],
     output_specs: Sequence[tuple[str, str, str]],
@@ -217,7 +240,9 @@ def _normalize_pos_opt_float(value: float | None, name: str) -> float | None:
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float, np.number)):
-        raise TypeError(f"{name} must be a real float or None, got {type(value).__name__!r}")
+        raise TypeError(
+            f"{name} must be a real float or None, got {type(value).__name__!r}"
+        )
     f = float(value)
     if not math.isfinite(f) or f <= 0.0:
         raise ValueError(f"{name} must be finite and positive, got {f}")
@@ -526,7 +551,9 @@ def _broadcast_1d_half_to_full(
     p_h_clean = p_h.drop_vars(drop_coords) if drop_coords else p_h
     spatial_tmpl = p_da.isel({full_vdim: 0}, drop=True)
     _, bcast = xr_mod.broadcast(spatial_tmpl, p_h_clean)
-    target_h_dims = tuple(h_vdim if i == v_axis else str(d) for i, d in enumerate(p_da.dims))
+    target_h_dims = tuple(
+        h_vdim if i == v_axis else str(d) for i, d in enumerate(p_da.dims)
+    )
     return bcast.transpose(*target_h_dims)
 
 
@@ -539,7 +566,9 @@ def _resolve_full_primary_from_half(
     axis: int,
 ) -> tuple[Any, str | None, Any, str | None, int]:
     if is_dataset(p_h) or is_dataset(p):
-        raise TypeError("diagnose_sso_drag expects an array or xarray.DataArray, not Dataset")
+        raise TypeError(
+            "diagnose_sso_drag expects an array or xarray.DataArray, not Dataset"
+        )
     if not is_dataarray(p_h):
         return p, vertical_dim, p_h, half_level_dim, axis
     if is_dataarray(p):
@@ -581,7 +610,9 @@ def _resolve_full_primary_from_half(
     axis_i = int(axis)
     v_axis = axis_i + len(p_shape) if axis_i < 0 else axis_i
     if not (0 <= v_axis < len(p_shape)):
-        raise ValueError(f"axis {axis_i} is out of bounds for array of dimension {len(p_shape)}")
+        raise ValueError(
+            f"axis {axis_i} is out of bounds for array of dimension {len(p_shape)}"
+        )
 
     h_vdim = _resolve_half_vdim(p_h, half_level_dim, p_shape=p_shape, v_axis=v_axis)
 
@@ -628,9 +659,16 @@ def _resolve_full_primary_from_half(
         coords = {
             str(k): v
             for k, v in p_h.coords.items()
-            if h_vdim not in v.dims and not (str(k) in full_dim_set and str(k) not in v.dims)
+            if h_vdim not in v.dims
+            and not (str(k) in full_dim_set and str(k) not in v.dims)
         }
-        return xr_mod.DataArray(p_obj, dims=full_dims, coords=coords), full_vdim, p_h, h_vdim, axis
+        return (
+            xr_mod.DataArray(p_obj, dims=full_dims, coords=coords),
+            full_vdim,
+            p_h,
+            h_vdim,
+            axis,
+        )
 
     if p_h.ndim == 1 and len(p_shape) > 1:
         _validate_half_level_len(p_h, h_vdim, p_shape[v_axis])
@@ -661,7 +699,8 @@ def _resolve_full_primary_from_half(
         coords = {
             str(k): v
             for k, v in p_h.coords.items()
-            if h_vdim not in v.dims and not (str(k) in full_dim_set and str(k) not in v.dims)
+            if h_vdim not in v.dims
+            and not (str(k) in full_dim_set and str(k) not in v.dims)
         }
         p_da = xr_mod.DataArray(p_obj, dims=full_dims, coords=coords)
         eff_p_h = _broadcast_1d_half_to_full(
@@ -698,8 +737,10 @@ def diagnose_sso_drag(
     budget: ResourceBudget | None = None,
 ) -> dict[str, Any]:
     """Diagnose CY49R1 ``GWDRAG`` subgrid-scale orographic gravity-wave drag and blocking."""
-    primary_full, eff_vdim, eff_p_h, eff_h_vdim, eff_axis = _resolve_full_primary_from_half(
-        p_h, p, vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis
+    primary_full, eff_vdim, eff_p_h, eff_h_vdim, eff_axis = (
+        _resolve_full_primary_from_half(
+            p_h, p, vertical_dim=vertical_dim, half_level_dim=half_level_dim, axis=axis
+        )
     )
     resolved_constants = coerce_constants(constants)
     resolved_gwd = coerce_gravity_wave_constants(gwd_constants)
@@ -955,7 +996,9 @@ def diagnose_spectral_gwd_simplified(
         chunks=chunks,
         n_fields=10,
         operator="diagnose_spectral_gwd_simplified",
-        history_op=_format_gwd_history("fullpos diagnose_spectral_gwd_simplified", resolved_gwd),
+        history_op=_format_gwd_history(
+            "fullpos diagnose_spectral_gwd_simplified", resolved_gwd
+        ),
         resolved_constants=resolved_constants,
         num_threads=num_threads,
         keep_attrs=keep_attrs,
@@ -1281,17 +1324,19 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWSETUP`` SSO parameters from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (phstd, ("phstd", "hstd", "sdor"), "phstd"),
-            (pgamma, ("pgamma", "gamma", "anisor"), "pgamma"),
-            (ptheta, ("ptheta", "theta", "slor"), "ptheta"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (phstd, ("phstd", "hstd", "sdor"), "phstd"),
+                (pgamma, ("pgamma", "gamma", "anisor"), "pgamma"),
+                (ptheta, ("ptheta", "theta", "slor"), "ptheta"),
+            )
+        )
         return self._call_physics(
             "diagnose_sso_setup",
             *req,
@@ -1339,22 +1384,24 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWPROFIL`` SSO stress profile from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (rho, ("rho",), "rho"),
-            (stab, ("stab",), "stab"),
-            (vph, ("vph",), "vph"),
-            (ri, ("ri",), "ri"),
-            (tau_init, ("tau_init", "tau"), "tau_init"),
-            (dmod, ("dmod",), "dmod"),
-            (psig, ("psig", "sig", "isor"), "psig"),
-            (phstd, ("phstd", "hstd", "sdor"), "phstd"),
-            (kkcrith, ("kkcrith",), "kkcrith"),
-            (kcrit, ("kcrit",), "kcrit"),
-            (kkenvh, ("kkenvh",), "kkenvh"),
-            (kknu, ("kknu",), "kknu"),
-            (kknu2, ("kknu2",), "kknu2"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (rho, ("rho",), "rho"),
+                (stab, ("stab",), "stab"),
+                (vph, ("vph",), "vph"),
+                (ri, ("ri",), "ri"),
+                (tau_init, ("tau_init", "tau"), "tau_init"),
+                (dmod, ("dmod",), "dmod"),
+                (psig, ("psig", "sig", "isor"), "psig"),
+                (phstd, ("phstd", "hstd", "sdor"), "phstd"),
+                (kkcrith, ("kkcrith",), "kkcrith"),
+                (kcrit, ("kcrit",), "kcrit"),
+                (kkenvh, ("kkenvh",), "kkenvh"),
+                (kknu, ("kknu",), "kknu"),
+                (kknu2, ("kknu2",), "kknu2"),
+            )
+        )
         return self._call_physics(
             "diagnose_sso_profile",
             *req,
@@ -1396,18 +1443,20 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWDRAG`` SSO drag tendencies from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (t, ("t", "temperature", "temp"), "t"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (phstd, ("phstd", "hstd", "sdor"), "phstd"),
-            (pgamma, ("pgamma", "gamma", "anisor"), "pgamma"),
-            (ptheta, ("ptheta", "theta", "slor"), "ptheta"),
-            (psig, ("psig", "sig", "isor"), "psig"),
-        ))
+        req = self._resolve_ds(
+            (
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (t, ("t", "temperature", "temp"), "t"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (phstd, ("phstd", "hstd", "sdor"), "phstd"),
+                (pgamma, ("pgamma", "gamma", "anisor"), "pgamma"),
+                (ptheta, ("ptheta", "theta", "slor"), "ptheta"),
+                (psig, ("psig", "sig", "isor"), "psig"),
+            )
+        )
         return self._call_physics(
             "diagnose_sso_drag",
             *req,
@@ -1454,16 +1503,18 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWDRAG_WMS`` spectral GWD from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (lat, ("lat", "lat_rad", "latitude"), "lat"),
-            (gaw, ("gaw", "pgaw", "gaussian_weights"), "gaw"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (lat, ("lat", "lat_rad", "latitude"), "lat"),
+                (gaw, ("gaw", "pgaw", "gaussian_weights"), "gaw"),
+            )
+        )
         return self._call_physics(
             "diagnose_spectral_gwd",
             *req,
@@ -1511,16 +1562,18 @@ class _GravityWaveDatasetMixin:
         keep_attrs: bool = True,
     ) -> dict[str, Any]:
         """Diagnose CY49R1 ``GWDRAG_WMSS`` simplified spectral GWD from variables in this ``Dataset``."""
-        req = self._resolve_ds((
-            (t, ("t", "temperature", "temp"), "t"),
-            (u, ("u",), "u"),
-            (v, ("v",), "v"),
-            (p, ("p", "pressure", "pres"), "p"),
-            (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
-            (geom, ("geom", "geof", "geopotential"), "geom"),
-            (lat, ("lat", "lat_rad", "latitude"), "lat"),
-            (gaw, ("gaw", "pgaw", "gaussian_weights"), "gaw"),
-        ))
+        req = self._resolve_ds(
+            (
+                (t, ("t", "temperature", "temp"), "t"),
+                (u, ("u",), "u"),
+                (v, ("v",), "v"),
+                (p, ("p", "pressure", "pres"), "p"),
+                (p_h, ("p_h", "p_half", "paph", "half_pressure"), "p_h"),
+                (geom, ("geom", "geof", "geopotential"), "geom"),
+                (lat, ("lat", "lat_rad", "latitude"), "lat"),
+                (gaw, ("gaw", "pgaw", "gaussian_weights"), "gaw"),
+            )
+        )
         return self._call_physics(
             "diagnose_spectral_gwd_simplified",
             *req,

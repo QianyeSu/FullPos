@@ -134,10 +134,14 @@ def interpolate_to_model_levels(
             reference = values[source_selected[0]]
         else:
             reference = next(
-                obj for obj in values.data_vars.values() if _find_hybrid_dim(obj) is not None
+                obj
+                for obj in values.data_vars.values()
+                if _find_hybrid_dim(obj) is not None
             )
 
-        t_name, u_name, v_name, q_name = _resolve_core_tuvq_names(values, hybrid_dim=request.hybrid_dim)
+        t_name, u_name, v_name, q_name = _resolve_core_tuvq_names(
+            values, hybrid_dim=request.hybrid_dim
+        )
         has_orography = source_orography is not None or target_orography is not None
         use_apache_927 = bool(lescale) or has_orography or float(pdpblc) != 0.0
         has_all_tuvq = all(x is not None for x in (t_name, u_name, v_name, q_name))
@@ -150,7 +154,9 @@ def interpolate_to_model_levels(
                 "source_orography/target_orography and lescale require temperature ('t') in Dataset for APACHE"
             )
 
-        oro_ref = values[t_name] if (use_apache_927 and t_name is not None) else reference
+        oro_ref = (
+            values[t_name] if (use_apache_927 and t_name is not None) else reference
+        )
         oro1_da = _resolve_optional_orography(
             oro_ref,
             source_orography,
@@ -166,12 +172,18 @@ def interpolate_to_model_levels(
             g_val=g_val,
         )
         if oro2_da is not None and oro1_da is None:
-            raise ValueError("source_orography is required when target_orography is provided")
+            raise ValueError(
+                "source_orography is required when target_orography is provided"
+            )
         if oro1_da is not None and oro2_da is None:
             oro2_da = oro1_da
 
         effective_request = request
-        if request.target_surface_pressure is None and oro1_da is not None and oro2_da is not None:
+        if (
+            request.target_surface_pressure is None
+            and oro1_da is not None
+            and oro2_da is not None
+        ):
             assert t_name is not None
             computed_tps = _compute_fpps_target_ps_da(
                 t_da=values[t_name],
@@ -254,7 +266,10 @@ def interpolate_to_model_levels(
                 if effective_request.target_surface_pressure is not None
                 else effective_request.surface_pressure
             )
-            def _geop_tp(sel: dict[str, slice], _t: Any, _ps: Any, _q: Any, _o: Any) -> np.ndarray:
+
+            def _geop_tp(
+                sel: dict[str, slice], _t: Any, _ps: Any, _q: Any, _o: Any
+            ) -> np.ndarray:
                 return cache.get_or_compute(
                     sel,
                     lambda: _target_full_level_pressures(
@@ -351,7 +366,9 @@ def interpolate_to_model_levels(
                 constants=tc,
                 auto_stream=auto_stream,
             ),
-            rh_native_path=lambda da: f"GPRH + {da.attrs.get('vertical_native_path', 'PPINIT/PPFLEV/PPQ')}",
+            rh_native_path=lambda da: (
+                f"GPRH + {da.attrs.get('vertical_native_path', 'PPINIT/PPFLEV/PPQ')}"
+            ),
             chunks=chunks,
             auto_stream=auto_stream,
         )
@@ -372,7 +389,9 @@ def interpolate_to_model_levels(
 
 def _detect_apache_work_dtype(obj: xr.Dataset, names: list[str]) -> np.dtype[Any]:
     return np.dtype(
-        np.float32 if all(obj[n].dtype == np.float32 for n in names if n in obj.data_vars) else np.float64
+        np.float32
+        if all(obj[n].dtype == np.float32 for n in names if n in obj.data_vars)
+        else np.float64
     )
 
 
@@ -407,7 +426,11 @@ def _resolve_optional_orography(
                     )
     else:
         xr_mod = import_xarray()
-        arr: Any = orography if is_dask_array(orography) else np.asarray(orography, dtype=np.float64)
+        arr: Any = (
+            orography
+            if is_dask_array(orography)
+            else np.asarray(orography, dtype=np.float64)
+        )
         target_shape = tuple(reference.sizes[d] for d in target_dims)
         if shapes_equal(tuple(arr.shape), target_shape):
             da = xr_mod.DataArray(arr, dims=target_dims)
@@ -416,14 +439,11 @@ def _resolve_optional_orography(
             spatial_shape = tuple(reference.sizes[d] for d in spatial_dims)
             if shapes_equal(tuple(arr.shape), spatial_shape):
                 da = xr_mod.DataArray(arr, dims=spatial_dims)
-            elif (
-                1 <= arr.ndim < len(target_dims)
-                and shapes_equal(
-                    tuple(arr.shape),
-                    tuple(reference.sizes[d] for d in target_dims[-arr.ndim:]),
-                )
+            elif 1 <= arr.ndim < len(target_dims) and shapes_equal(
+                tuple(arr.shape),
+                tuple(reference.sizes[d] for d in target_dims[-arr.ndim :]),
             ):
-                da = xr_mod.DataArray(arr, dims=target_dims[-arr.ndim:])
+                da = xr_mod.DataArray(arr, dims=target_dims[-arr.ndim :])
             else:
                 raise ValueError(
                     f"{name} shape {arr.shape} must match {target_dims} or {spatial_dims}"
@@ -486,7 +506,9 @@ def _compute_fpps_target_ps_da(
     oro2, _ = convert_to_si(oro2, "geopotential", name="target_orography")
     t_sfc_dims = tuple(str(d) for d in t_da.dims if d != hybrid_dim)
     q_aligned = (
-        _align_matching_da(q_da, t_da, hybrid_dim, str(getattr(q_da, "name", None) or "q"), xr_mod)
+        _align_matching_da(
+            q_da, t_da, hybrid_dim, str(getattr(q_da, "name", None) or "q"), xr_mod
+        )
         if q_da is not None
         else None
     )
@@ -506,17 +528,25 @@ def _compute_fpps_target_ps_da(
             constants=constants,
         )
     else:
-        ps_out = get_native_module().fpps_terrain_ps(
-            flatten_hybrid_columns(t_da, hybrid_dim),
-            request_ak,
-            request_bk,
-            flatten_surface_columns(ps_aligned),
-            flatten_surface_columns(oro1_aligned),
-            flatten_surface_columns(oro2_aligned),
-            q=None if q_aligned is None else flatten_hybrid_columns(q_aligned, hybrid_dim),
-            constants=constants,
-        ).reshape(ps_aligned.shape)
-    return xr_mod.DataArray(ps_out, dims=ps_aligned.dims, coords=ps_aligned.coords, name="sp")
+        ps_out = (
+            get_native_module()
+            .fpps_terrain_ps(
+                flatten_hybrid_columns(t_da, hybrid_dim),
+                request_ak,
+                request_bk,
+                flatten_surface_columns(ps_aligned),
+                flatten_surface_columns(oro1_aligned),
+                flatten_surface_columns(oro2_aligned),
+                q=None
+                if q_aligned is None
+                else flatten_hybrid_columns(q_aligned, hybrid_dim),
+                constants=constants,
+            )
+            .reshape(ps_aligned.shape)
+        )
+    return xr_mod.DataArray(
+        ps_out, dims=ps_aligned.dims, coords=ps_aligned.coords, name="sp"
+    )
 
 
 def _interpolate_model_levels_apache(
@@ -540,12 +570,30 @@ def _interpolate_model_levels_apache(
     t_n, u_n, v_n, q_n = _resolve_core_tuvq_names(obj, hybrid_dim=hybrid_dim)
     assert t_n is not None
     t, _ = convert_to_si(obj[t_n], "temperature", name=t_n)
-    has_uv = u_n is not None and v_n is not None and (u_n in selected or v_n in selected)
+    has_uv = (
+        u_n is not None and v_n is not None and (u_n in selected or v_n in selected)
+    )
     has_q = q_n is not None and q_n in selected
-    core = {t_n} | ({u_n, v_n} if has_uv and u_n is not None and v_n is not None else set()) | ({q_n} if has_q and q_n is not None else set())
-    u_da = _align_matching_da(obj[u_n], t, hybrid_dim, u_n, xr_mod) if has_uv and u_n is not None else None
-    v_da = _align_matching_da(obj[v_n], t, hybrid_dim, v_n, xr_mod) if has_uv and v_n is not None else None
-    q_da = _align_matching_da(obj[q_n], t, hybrid_dim, q_n, xr_mod) if has_q and q_n is not None else None
+    core = (
+        {t_n}
+        | ({u_n, v_n} if has_uv and u_n is not None and v_n is not None else set())
+        | ({q_n} if has_q and q_n is not None else set())
+    )
+    u_da = (
+        _align_matching_da(obj[u_n], t, hybrid_dim, u_n, xr_mod)
+        if has_uv and u_n is not None
+        else None
+    )
+    v_da = (
+        _align_matching_da(obj[v_n], t, hybrid_dim, v_n, xr_mod)
+        if has_uv and v_n is not None
+        else None
+    )
+    q_da = (
+        _align_matching_da(obj[q_n], t, hybrid_dim, q_n, xr_mod)
+        if has_q and q_n is not None
+        else None
+    )
     if q_da is not None and q_n is not None:
         q_da, _ = convert_to_si(q_da, "specific_humidity", name=q_n)
     if source_orography is not None:
@@ -557,16 +605,20 @@ def _interpolate_model_levels_apache(
             target_orography, "geopotential", name="target_orography"
         )
     tracer_names = [
-        name
-        for name in selected
-        if name not in core and name in obj.data_vars
+        name for name in selected if name not in core and name in obj.data_vars
     ]
     tracer_das = {
         name: _align_matching_da(obj[name], t, hybrid_dim, name, xr_mod)
         for name in tracer_names
     }
     aligned_templates: dict[str, xr.DataArray] = {t_n: t}
-    if has_uv and u_n is not None and v_n is not None and u_da is not None and v_da is not None:
+    if (
+        has_uv
+        and u_n is not None
+        and v_n is not None
+        and u_da is not None
+        and v_da is not None
+    ):
         aligned_templates[u_n] = u_da
         aligned_templates[v_n] = v_da
     if has_q and q_n is not None and q_da is not None:
@@ -576,14 +628,25 @@ def _interpolate_model_levels_apache(
     nout = request.target_ak.size - 1
     out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in t.dims)
     out_shape = tuple(nout if dim == hybrid_dim else t.sizes[dim] for dim in t.dims)
-    out_names = [t_n] + ([u_n, v_n] if has_uv and u_n is not None and v_n is not None else []) + ([q_n] if has_q and q_n is not None else []) + tracer_names
+    out_names = (
+        [t_n]
+        + ([u_n, v_n] if has_uv and u_n is not None and v_n is not None else [])
+        + ([q_n] if has_q and q_n is not None else [])
+        + tracer_names
+    )
     work_dtype = np.dtype(
         np.float32
-        if all(aligned_templates[n].dtype == np.float32 for n in out_names if n in aligned_templates)
+        if all(
+            aligned_templates[n].dtype == np.float32
+            for n in out_names
+            if n in aligned_templates
+        )
         else np.float64
     )
     t_sfc_dims = tuple(str(d) for d in t.dims if d != hybrid_dim)
-    ps_da = _align_surface_to_target(request.surface_pressure, t_sfc_dims, "surface_pressure")
+    ps_da = _align_surface_to_target(
+        request.surface_pressure, t_sfc_dims, "surface_pressure"
+    )
     tps_da = _align_surface_to_target(
         request.target_surface_pressure
         if request.target_surface_pressure is not None
@@ -641,7 +704,9 @@ def _interpolate_model_levels_apache(
         selections: list[dict[str, slice]] = []
         single_chunk = True
     else:
-        lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
+        lead_chunks = resolve_leading_chunks_arg(
+            chunks, t.dims, vdim=hybrid_dim, label="temperature"
+        )
         # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
         eff_chunks = (
             lead_chunks
@@ -658,24 +723,58 @@ def _interpolate_model_levels_apache(
                 force_stream=(auto_stream is True),
             )
         )
-        selections = list(leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=eff_chunks))
+        selections = list(
+            leading_chunk_selections(t, hybrid_dim=hybrid_dim, chunks=eff_chunks)
+        )
         single_chunk = len(selections) == 1
-        output_values = {} if single_chunk else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
+        output_values = (
+            {}
+            if single_chunk
+            else {name: np.empty(out_shape, dtype=work_dtype) for name in out_names}
+        )
     for selection in selections:
         t_block = slice_aligned(t, selection)
         ps_flat = flatten_surface_columns(slice_aligned(ps_da, selection))
         tps_flat = flatten_surface_columns(slice_aligned(tps_da, selection))
-        oro1_flat = None if oro1_da is None else flatten_surface_columns(slice_aligned(oro1_da, selection))
-        oro2_flat = None if oro2_da is None else flatten_surface_columns(slice_aligned(oro2_da, selection))
+        oro1_flat = (
+            None
+            if oro1_da is None
+            else flatten_surface_columns(slice_aligned(oro1_da, selection))
+        )
+        oro2_flat = (
+            None
+            if oro2_da is None
+            else flatten_surface_columns(slice_aligned(oro2_da, selection))
+        )
         nt, nu, nv, nq, ntrs = native.apache_remap_927(
             flatten_hybrid_columns(t_block, hybrid_dim, dtype=work_dtype),
             request.source_ak,
             request.source_bk,
             ps_flat,
-            u=flatten_hybrid_columns(slice_aligned(u_da, selection), hybrid_dim, dtype=work_dtype) if u_da is not None else None,
-            v=flatten_hybrid_columns(slice_aligned(v_da, selection), hybrid_dim, dtype=work_dtype) if v_da is not None else None,
-            q=flatten_hybrid_columns(slice_aligned(q_da, selection), hybrid_dim, dtype=work_dtype) if q_da is not None else None,
-            tracers=[flatten_hybrid_columns(slice_aligned(tracer_das[n], selection), hybrid_dim, dtype=work_dtype) for n in tracer_names] or None,
+            u=flatten_hybrid_columns(
+                slice_aligned(u_da, selection), hybrid_dim, dtype=work_dtype
+            )
+            if u_da is not None
+            else None,
+            v=flatten_hybrid_columns(
+                slice_aligned(v_da, selection), hybrid_dim, dtype=work_dtype
+            )
+            if v_da is not None
+            else None,
+            q=flatten_hybrid_columns(
+                slice_aligned(q_da, selection), hybrid_dim, dtype=work_dtype
+            )
+            if q_da is not None
+            else None,
+            tracers=[
+                flatten_hybrid_columns(
+                    slice_aligned(tracer_das[n], selection),
+                    hybrid_dim,
+                    dtype=work_dtype,
+                )
+                for n in tracer_names
+            ]
+            or None,
             target_ak=request.target_ak,
             target_bk=request.target_bk,
             target_ps=tps_flat,
@@ -687,18 +786,28 @@ def _interpolate_model_levels_apache(
             constants=constants,
         )
         pairs: list[tuple[str, np.ndarray]] = [(t_n, nt)]
-        if has_uv and nu is not None and nv is not None and u_n is not None and v_n is not None:
+        if (
+            has_uv
+            and nu is not None
+            and nv is not None
+            and u_n is not None
+            and v_n is not None
+        ):
             pairs.extend([(u_n, nu), (v_n, nv)])
         if has_q and nq is not None and q_n is not None:
             pairs.append((q_n, nq))
         pairs.extend(zip(tracer_names, ntrs, strict=False))
         if single_chunk:
             for name, native_arr in pairs:
-                output_values[name] = unflatten_output_columns(native_arr, t_block, hybrid_dim, nout)
+                output_values[name] = unflatten_output_columns(
+                    native_arr, t_block, hybrid_dim, nout
+                )
         else:
             target = output_selection(selection, t, hybrid_dim=hybrid_dim, nlevels=nout)
             for name, native_arr in pairs:
-                output_values[name][target] = unflatten_output_columns(native_arr, t_block, hybrid_dim, nout)
+                output_values[name][target] = unflatten_output_columns(
+                    native_arr, t_block, hybrid_dim, nout
+                )
 
     return {
         name: _wrap_model_level_output(
@@ -748,13 +857,19 @@ def prepare_model_level_request(
     else:
         target_ak, target_bk = _coefficients_from_source(target_hybrid_coefficients)
     if target_ak.size != target_bk.size:
-        raise ValueError("target hybrid A/B coefficient arrays must have matching lengths")
+        raise ValueError(
+            "target hybrid A/B coefficient arrays must have matching lengths"
+        )
     if target_ak.size < 2:
-        raise ValueError("target hybrid coefficients must contain at least two half levels")
+        raise ValueError(
+            "target hybrid coefficients must contain at least two half levels"
+        )
     target_ps = (
         None
         if target_surface_pressure is None
-        else resolve_surface_pressure(reference, surface_pressure=target_surface_pressure)
+        else resolve_surface_pressure(
+            reference, surface_pressure=target_surface_pressure
+        )
     )
     return ModelLevelRequest(
         hybrid_dim=hybrid_dim,
@@ -797,7 +912,9 @@ def _validate_identity_model_level_pressures(request: ModelLevelRequest) -> None
     half = request.source_ak[None, :] + surface[:, None] * request.source_bk[None, :]
     full = 0.5 * (half[:, :-1] + half[:, 1:])
     if not np.isfinite(full).all() or np.any(full <= 0.0):
-        raise ValueError("source hybrid coefficients produce non-positive or non-finite full-level pressures")
+        raise ValueError(
+            "source hybrid coefficients produce non-positive or non-finite full-level pressures"
+        )
 
 
 def _interpolate_data_array(
@@ -815,8 +932,14 @@ def _interpolate_data_array(
     """Dispatch a scalar field to the native model-level PP kernel or CDCONF='M' identity copy."""
     hybrid_dim = request.hybrid_dim
     nout = request.target_ak.size - 1
-    out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in obj.dims)
-    is_identity = _is_identity_model_level_request(request) if pre_identity is None else pre_identity
+    out_dims = tuple(
+        "model_level" if dim == hybrid_dim else str(dim) for dim in obj.dims
+    )
+    is_identity = (
+        _is_identity_model_level_request(request)
+        if pre_identity is None
+        else pre_identity
+    )
     if is_identity:
         if has_lazy_input(obj, request.surface_pressure):
             copied: Any = map_lazy_model_level_identity(
@@ -872,10 +995,16 @@ def _interpolate_wind_pair(
     hybrid_dim = request.hybrid_dim
     out_dims = tuple("model_level" if dim == hybrid_dim else str(dim) for dim in u.dims)
     nout = request.target_ak.size - 1
-    is_identity = _is_identity_model_level_request(request) if pre_identity is None else pre_identity
+    is_identity = (
+        _is_identity_model_level_request(request)
+        if pre_identity is None
+        else pre_identity
+    )
     if is_identity:
         if u.dims != v.dims or not shapes_equal(u.shape, v.shape):
-            raise ValueError("u and v variables must have matching dimensions and shapes for FULLPOS PPUV")
+            raise ValueError(
+                "u and v variables must have matching dimensions and shapes for FULLPOS PPUV"
+            )
         if has_lazy_input(u, v, request.surface_pressure):
             u_copied: Any = map_lazy_model_level_identity(
                 u,
@@ -963,12 +1092,16 @@ def _interpolate_wind_pair(
         history_line=_ML_HISTORY_LINE,
         monolithic_fn=mono_fn,
         lazy_spec=TargetPressureSpec(
-            kind="model_level_hybrid" if request.target_surface_pressure is None else "model_level_column",
+            kind="model_level_hybrid"
+            if request.target_surface_pressure is None
+            else "model_level_column",
             target_ak=request.target_ak,
             target_bk=request.target_bk,
         ),
         lazy_aux=() if request.target_surface_pressure is None else ((tps_da, False),),
-        lazy_kernel_name="hybrid_pressure_ppuv" if request.target_surface_pressure is None else "column_pressure_ppuv",
+        lazy_kernel_name="hybrid_pressure_ppuv"
+        if request.target_surface_pressure is None
+        else "column_pressure_ppuv",
     )
 
 
@@ -990,7 +1123,9 @@ def _dispatch_model_level_scalar(
     hybrid_dim = request.hybrid_dim
     nout = request.target_ak.size - 1
     ml_levels = np.arange(1, nout + 1, dtype=np.int32)
-    eff_temp = is_temperature_name(variable_name, obj) if is_temp is None else bool(is_temp)
+    eff_temp = (
+        is_temperature_name(variable_name, obj) if is_temp is None else bool(is_temp)
+    )
     tps_da = (
         request.target_surface_pressure
         if (use_column_pressures and request.target_surface_pressure is not None)
@@ -1002,7 +1137,9 @@ def _dispatch_model_level_scalar(
         resolved_kernel = (
             kernel
             if kernel is not None
-            else (native.hybrid_pressure_ppt if eff_temp else native.hybrid_pressure_ppq)
+            else (
+                native.hybrid_pressure_ppt if eff_temp else native.hybrid_pressure_ppq
+            )
         )
 
         def _hybrid_scalar_mono(block, _ps_b, _sel, ps_flat, dt):
@@ -1045,7 +1182,9 @@ def _dispatch_model_level_scalar(
         keep_attrs=keep_attrs,
         tp_cache=tp_cache,
         constants=constants,
-        history_constants=history_constants if history_constants is not None else constants,
+        history_constants=history_constants
+        if history_constants is not None
+        else constants,
         auto_stream=auto_stream,
         is_temp=eff_temp,
         operator_prefix="model_level",
@@ -1076,7 +1215,9 @@ def _target_full_level_pressures(
     half = request.target_ak[None, :] + surface[:, None] * request.target_bk[None, :]
     full = 0.5 * (half[:, :-1] + half[:, 1:])
     if not np.isfinite(full).all() or np.any(full <= 0.0):
-        raise ValueError("target hybrid coefficients produce non-positive or non-finite full-level pressures")
+        raise ValueError(
+            "target hybrid coefficients produce non-positive or non-finite full-level pressures"
+        )
     return np.ascontiguousarray(full, dtype=np.float64)
 
 

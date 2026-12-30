@@ -51,7 +51,11 @@ def _synthetic_atmosphere(ncol: int = 8, nlev: int = 20) -> dict[str, np.ndarray
         218.0 + 18.0 * (0.22 - sig),
     )
     q = 0.015 * (sig**3) * (1.0 + 0.1 * np.cos(0.5 * j[:, None]))
-    u = 5.0 + 25.0 * (1.0 - sig) + 3.0 * np.sin(0.2 * np.arange(nlev)[None, :] + j[:, None])
+    u = (
+        5.0
+        + 25.0 * (1.0 - sig)
+        + 3.0 * np.sin(0.2 * np.arange(nlev)[None, :] + j[:, None])
+    )
     v = -3.0 + 12.0 * (1.0 - sig) * np.cos(0.4 * j[:, None])
     return {
         "ak": ak,
@@ -96,7 +100,9 @@ def test_lazy_imports_and_public_exports() -> None:
         "    assert hasattr(fullpos, sym), sym\n"
         "    assert hasattr(fullpos.vertical, sym), sym\n"
     )
-    proc = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code], capture_output=True, text=True
+    )
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
@@ -106,15 +112,27 @@ def test_column_integral_and_budget_streaming_parity(chunk_levels: int) -> None:
     ak, bk, ps, orog = d["ak"], d["bk"], d["ps"], d["orog"]
     t, q, u, v = d["t"], d["q"], d["u"], d["v"]
     nlev = ak.size - 1
-    custom_tc = fp.ThermodynamicConstants(rd=287.058, rv=461.5, g=9.81, cp_dry=1004.7, lv=2.501e6)
+    custom_tc = fp.ThermodynamicConstants(
+        rd=287.058, rv=461.5, g=9.81, cp_dry=1004.7, lv=2.501e6
+    )
     tc_dict = custom_tc.to_dict()
 
     # Baselines via fullpos.vertical full-column APIs
     ref_tcwv = fp.diagnose_tcwv(
-        q, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, constants=custom_tc
+        q,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=1,
+        constants=custom_tc,
     )
     ref_uq, ref_vq, ref_ivt = fp.diagnose_ivt(
-        q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, constants=custom_tc
+        q,
+        u,
+        v,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=1,
+        constants=custom_tc,
     )
     ref_ce = fp.diagnose_column_energy(
         t,
@@ -157,7 +175,9 @@ def test_column_integral_and_budget_streaming_parity(chunk_levels: int) -> None:
     for ks, ke in _bottom_up_ranges(nlev, chunk_levels):
         acc_tcwv.update_scalar(ks, ke, q[:, ks:ke])
         acc_ivt.update_ivt(ks, ke, q[:, ks:ke], u[:, ks:ke], v[:, ks:ke])
-        acc_ce.update_energy(ks, ke, t[:, ks:ke], q=q[:, ks:ke], u=u[:, ks:ke], v=v[:, ks:ke])
+        acc_ce.update_energy(
+            ks, ke, t[:, ks:ke], q=q[:, ks:ke], u=u[:, ks:ke], v=v[:, ks:ke]
+        )
 
     np.testing.assert_allclose(acc_tcwv.finalize(), ref_tcwv, rtol=1e-12, atol=1e-12)
     got_uq, got_vq, got_ivt = acc_ivt.finalize()
@@ -178,7 +198,9 @@ def test_column_integral_and_budget_streaming_parity(chunk_levels: int) -> None:
     q32 = q.astype(np.float32)
     t32 = t.astype(np.float32)
 
-    ref_b = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=orog, constants=custom_tc)
+    ref_b = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, phis=orog, constants=custom_tc
+    )
     ref_b.update(
         0,
         nlev,
@@ -226,14 +248,28 @@ def test_column_integral_and_budget_streaming_parity(chunk_levels: int) -> None:
         "f_total_v",
         "m_total_storage",
     ):
-        np.testing.assert_allclose(got_fin[k], ref_fin[k], rtol=1e-12, atol=1e-2, err_msg=k)
-        np.testing.assert_allclose(got_fin_fn[k], ref_fin[k], rtol=1e-12, atol=1e-2, err_msg=k)
+        np.testing.assert_allclose(
+            got_fin[k], ref_fin[k], rtol=1e-12, atol=1e-2, err_msg=k
+        )
+        np.testing.assert_allclose(
+            got_fin_fn[k], ref_fin[k], rtol=1e-12, atol=1e-2, err_msg=k
+        )
 
     # Pure-pressure mode with explicit p_half chunks
-    bp = fp.StreamingBudgetAccumulator.pressure(8, nlev, reversed=False, phis=orog, constants=tc_dict)
+    bp = fp.StreamingBudgetAccumulator.pressure(
+        8, nlev, reversed=False, phis=orog, constants=tc_dict
+    )
     p_half = d["p_half"]
     for ks, ke in _bottom_up_ranges(nlev, chunk_levels):
-        bp.update(ks, ke, u32[:, ks:ke], v32[:, ks:ke], q32[:, ks:ke], t32[:, ks:ke], p_half=p_half[:, ks : ke + 1])
+        bp.update(
+            ks,
+            ke,
+            u32[:, ks:ke],
+            v32[:, ks:ke],
+            q32[:, ks:ke],
+            t32[:, ks:ke],
+            p_half=p_half[:, ks : ke + 1],
+        )
     got_bp = bp.finalize_budget(du, dv)
     np.testing.assert_allclose(got_bp["f_h_u"], got_fin["f_h_u"], rtol=1e-12, atol=1e-2)
     bp.reset()
@@ -349,7 +385,9 @@ def test_ocean_and_weather_early_exit_streaming() -> None:
             break
     assert fed < 20  # early exit skipped upper atmospheric levels
     got_cb = cb_acc.finalize()
-    np.testing.assert_allclose(got_cb["cloud_base"], ref_cb["cloud_base"], rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(
+        got_cb["cloud_base"], ref_cb["cloud_base"], rtol=1e-12, atol=1e-6
+    )
 
     # Weather chunk invariance on freezing_level, srh, wind_gust, ptype, cape_cin, tropopause
     t_fz = t + np.array([12.0, 12.0, 0.0, 0.0])[:, None]
@@ -368,13 +406,17 @@ def test_ocean_and_weather_early_exit_streaming() -> None:
     for ks, ke in _bottom_up_ranges(20, 4):
         if fz_acc.update(ks, ke, t_fz[:, ks:ke], q[:, ks:ke]):
             break
-    np.testing.assert_allclose(fz_acc.finalize()["height"], fz_ref["height"], rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(
+        fz_acc.finalize()["height"], fz_ref["height"], rtol=1e-12, atol=1e-6
+    )
 
     for AccCls, extra_args, fn_call in [
         (
             fp.StreamingSrhAccumulator,
             (ak, bk, ps, np.full(4, 2.0), np.full(4, 1.0)),
-            lambda a, ks, ke: a.update(ks, ke, u[:, ks:ke], v[:, ks:ke], t[:, ks:ke], q[:, ks:ke]),
+            lambda a, ks, ke: a.update(
+                ks, ke, u[:, ks:ke], v[:, ks:ke], t[:, ks:ke], q[:, ks:ke]
+            ),
         ),
         (
             fp.StreamingWindGustAccumulator,
@@ -408,7 +450,9 @@ def test_ocean_and_weather_early_exit_streaming() -> None:
         f1, f4 = a1.finalize(), a4.finalize()
         if isinstance(f1, dict):
             for k in f1:
-                np.testing.assert_allclose(f1[k], f4[k], rtol=1e-12, atol=1e-12, err_msg=k)
+                np.testing.assert_allclose(
+                    f1[k], f4[k], rtol=1e-12, atol=1e-12, err_msg=k
+                )
         else:
             np.testing.assert_allclose(f1, f4, rtol=1e-12, atol=1e-12)
 
@@ -435,7 +479,9 @@ def test_planner_personal_pc_cosizing_and_fullpos_num_workers(
             "logical_cpus": 12,
             "probe_source": "macos_mach_vm",
         }
-        plan = fp.plan_vertical_chunk_levels(acc, task_count=16, mem_info_override=laptop)
+        plan = fp.plan_vertical_chunk_levels(
+            acc, task_count=16, mem_info_override=laptop
+        )
         assert plan.num_workers == 1
         assert plan.low_ram_clamped is True
         assert plan.vertical_chunk_levels is not None
@@ -518,8 +564,12 @@ def test_xarray_accessor_streaming_and_flat_rss() -> None:
         },
         coords={"col": np.arange(64), "hybrid": np.arange(40)},
     )
-    ci_da = ds["q"].fp.streaming_column_integral(ak=ak, bk=bk, surface_pressure=ps, chunk_levels=4)
-    ref_ci = ds["q"].fp.column_integral(hybrid_coefficients=(ak, bk), surface_pressure=ps)
+    ci_da = ds["q"].fp.streaming_column_integral(
+        ak=ak, bk=bk, surface_pressure=ps, chunk_levels=4
+    )
+    ref_ci = ds["q"].fp.column_integral(
+        hybrid_coefficients=(ak, bk), surface_pressure=ps
+    )
     np.testing.assert_allclose(ci_da.values, ref_ci.values, rtol=1e-6, atol=1e-6)
 
     du = xr.DataArray(np.full(64, 0.25), dims=("col",), coords={"col": np.arange(64)})
@@ -531,7 +581,11 @@ def test_xarray_accessor_streaming_and_flat_rss() -> None:
     assert set(("f_h_u", "f_h_v", "m_k", "f_total_u")).issubset(bud.data_vars)
 
     # Verify flat RSS envelope during chunked streaming iteration
-    rss_before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss if resource is not None else None
+    rss_before = (
+        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if resource is not None
+        else None
+    )
     acc = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps)
     for ks, ke in _bottom_up_ranges(40, 2):
         acc.update(
@@ -547,7 +601,9 @@ def test_xarray_accessor_streaming_and_flat_rss() -> None:
         rss_after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         assert rss_after >= rss_before
         # Zero scratch explosion across small chunks
-        assert (rss_after - rss_before) < 64 * 1024  # KiB on Linux / bytes on macOS (<64 MiB)
+        assert (
+            rss_after - rss_before
+        ) < 64 * 1024  # KiB on Linux / bytes on macOS (<64 MiB)
 
 
 def test_adaptive_vertical_chunker_contracts_and_honors_storage_alignment() -> None:
@@ -568,7 +624,9 @@ def test_adaptive_vertical_chunker_contracts_and_honors_storage_alignment() -> N
         storage_chunk_levels=16,
         prefetch_buffers=2,
         baseline_rss_bytes=256 * mib,
-        probe_fn=lambda: next(samples, {"process_rss_bytes": 8 * gib, "available_bytes": 512 * mib}),
+        probe_fn=lambda: next(
+            samples, {"process_rss_bytes": 8 * gib, "available_bytes": 512 * mib}
+        ),
     )
     ranges = list(chunker)
     assert ranges[0] == (0, 16)
@@ -589,14 +647,18 @@ def test_lazy_chunked_dataarray_vertical_streaming_bridge() -> None:
         "latitude": np.linspace(70.0, -70.0, 8),
         "longitude": np.linspace(0.0, 315.0, 8),
     }
-    grid = fp.regular_latlon_grid(latitudes=coords["latitude"], longitudes=coords["longitude"])
+    grid = fp.regular_latlon_grid(
+        latitudes=coords["latitude"], longitudes=coords["longitude"]
+    )
     ps = ps_2d.reshape(8, 8)
     q = d["q"].T.reshape(24, 8, 8).astype(np.float64)
     v = d["v"].T.reshape(24, 8, 8).astype(np.float64)
     div = (d["u"].T.reshape(24, 8, 8) * 1e-6).astype(np.float64)
     q_eager = xr.DataArray(q, dims=("level", "latitude", "longitude"), coords=coords)
     v_eager = xr.DataArray(v, dims=("level", "latitude", "longitude"), coords=coords)
-    div_eager = xr.DataArray(div, dims=("level", "latitude", "longitude"), coords=coords)
+    div_eager = xr.DataArray(
+        div, dims=("level", "latitude", "longitude"), coords=coords
+    )
     p_full = np.linspace(5_000.0, 95_000.0, 24)
     p_tgt = np.linspace(10_000.0, 90_000.0, 6)
 
@@ -613,14 +675,20 @@ def test_lazy_chunked_dataarray_vertical_streaming_bridge() -> None:
         div_src = div_eager
 
     # 1. column_integral parity
-    ref_ci = fp.column_integral(q_eager, hybrid_coefficients=(ak, bk), surface_pressure=ps)
+    ref_ci = fp.column_integral(
+        q_eager, hybrid_coefficients=(ak, bk), surface_pressure=ps
+    )
     str_ci = fp.column_integral(
         q_src, hybrid_coefficients=(ak, bk), surface_pressure=ps, chunks={"level": 6}
     )
     np.testing.assert_allclose(str_ci.values, ref_ci.values, rtol=1e-12, atol=1e-12)
     # Integer chunks=5 shorthand + auto_stream=True
     str_ci2 = fp.column_integral(
-        q_eager, hybrid_coefficients=(ak, bk), surface_pressure=ps, chunks=5, auto_stream=True
+        q_eager,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        chunks=5,
+        auto_stream=True,
     )
     np.testing.assert_allclose(str_ci2.values, ref_ci.values, rtol=1e-12, atol=1e-12)
 
@@ -643,7 +711,9 @@ def test_lazy_chunked_dataarray_vertical_streaming_bridge() -> None:
                 chunks={"level": 6},
                 auto_stream=True,
             )
-            np.testing.assert_allclose(str_cs.values, ref_cs.values, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(
+                str_cs.values, ref_cs.values, rtol=1e-12, atol=1e-12
+            )
 
     # 3. mass_streamfunction parity (both pressure and hybrid)
     ref_msf = fp.mass_streamfunction(
@@ -750,7 +820,11 @@ def test_column_integral_3d_pressure_streaming_lazy_and_chunked_accumulators(
     )
     assert full_3d_calls == []
     got_pf_ps = fp.column_integral(
-        q_da, pressure=p_3d, surface_pressure=ps_pf_da, chunks={"level": 4}, auto_stream=True
+        q_da,
+        pressure=p_3d,
+        surface_pressure=ps_pf_da,
+        chunks={"level": 4},
+        auto_stream=True,
     )
     assert full_3d_calls == []
     got_ph_nops = fp.column_integral(
@@ -758,21 +832,38 @@ def test_column_integral_3d_pressure_streaming_lazy_and_chunked_accumulators(
     )
     assert full_3d_calls == []
     got_ph_ps = fp.column_integral(
-        q_da, half_pressures=ph_3d, surface_pressure=ps_ph_da, chunks={"level": 4}, auto_stream=True
+        q_da,
+        half_pressures=ph_3d,
+        surface_pressure=ps_ph_da,
+        chunks={"level": 4},
+        auto_stream=True,
     )
     assert full_3d_calls == []
 
     monkeypatch.undo()
 
-    np.testing.assert_allclose(got_pf_nops.values, ref_pf_nops.values, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(got_pf_ps.values, ref_pf_ps.values, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(got_ph_nops.values, ref_ph_nops.values, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(got_ph_ps.values, ref_ph_ps.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        got_pf_nops.values, ref_pf_nops.values, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        got_pf_ps.values, ref_pf_ps.values, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        got_ph_nops.values, ref_ph_nops.values, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        got_ph_ps.values, ref_ph_ps.values, rtol=1e-12, atol=1e-12
+    )
 
     q_col_lev = d["q"]
     for ps_pf_arg, ps_ph_arg, ref_pf, ref_ph in (
         (None, None, ref_pf_nops.values.reshape(16), ref_ph_nops.values.reshape(16)),
-        (ps_pf_flat, ps_ph_flat, ref_pf_ps.values.reshape(16), ref_ph_ps.values.reshape(16)),
+        (
+            ps_pf_flat,
+            ps_ph_flat,
+            ref_pf_ps.values.reshape(16),
+            ref_ph_ps.values.reshape(16),
+        ),
     ):
         acc_pf = fp.StreamingColumnIntegralAccumulator.full_pressure_chunked(
             "generic",
@@ -789,8 +880,12 @@ def test_column_integral_3d_pressure_streaming_lazy_and_chunked_accumulators(
             ps=ps_ph_arg,
         )
         for ks, ke in ((0, 4), (4, 8), (8, 12)):
-            acc_pf.update_scalar(ks, ke, q_col_lev[:, ks:ke], p_chunk=pf_col_lev[:, ks:ke])
-            acc_ph.update_scalar(ks, ke, q_col_lev[:, ks:ke], p_chunk=ph_col_lev[:, ks : ke + 1])
+            acc_pf.update_scalar(
+                ks, ke, q_col_lev[:, ks:ke], p_chunk=pf_col_lev[:, ks:ke]
+            )
+            acc_ph.update_scalar(
+                ks, ke, q_col_lev[:, ks:ke], p_chunk=ph_col_lev[:, ks : ke + 1]
+            )
         np.testing.assert_allclose(acc_pf.finalize(), ref_pf, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(acc_ph.finalize(), ref_ph, rtol=1e-12, atol=1e-12)
 
@@ -825,7 +920,11 @@ def _analytical_budget_reference(
         phi64 = np.asarray(phi, dtype=np.float64)
     else:
         phi64 = np.empty_like(t64)
-        phi_b = np.zeros(ncol, dtype=np.float64) if phis is None else np.asarray(phis, dtype=np.float64).copy()
+        phi_b = (
+            np.zeros(ncol, dtype=np.float64)
+            if phis is None
+            else np.asarray(phis, dtype=np.float64).copy()
+        )
         for k in range(nlev - 1, -1, -1):
             pt = ph64[:, k]
             pb = ph64[:, k + 1]
@@ -855,7 +954,11 @@ def _analytical_budget_reference(
         raise ValueError(f"Unknown formulation {formulation!r}")
 
     retv_explicit = tc.retv != (tc.rv / tc.rd - 1.0)
-    r_storage = tc.rd * (1.0 + tc.retv * q64) if retv_explicit else tc.rd + (tc.rv - tc.rd) * q64
+    r_storage = (
+        tc.rd * (1.0 + tc.retv * q64)
+        if retv_explicit
+        else tc.rd + (tc.rv - tc.rd) * q64
+    )
     lq = lv_t * q64
     h = cp_eff * dt_h + phi64
     h_storage = h - r_storage * t64
@@ -1010,7 +1113,9 @@ def test_budget_formulation_analytical_parity_and_deltas(
             t[:, ks:ke],
             p_half=p_half[:, ks : ke + 1],
         )
-        acc_strided.update(ks, ke, u3[:, ks:ke, :], v3[:, ks:ke, :], q3[:, ks:ke, :], t3[:, ks:ke, :])
+        acc_strided.update(
+            ks, ke, u3[:, ks:ke, :], v3[:, ks:ke, :], q3[:, ks:ke, :], t3[:, ks:ke, :]
+        )
 
     got_hyb_m = acc_hyb.finalize()
     got_hyb_b = acc_hyb.finalize_budget(du, dv)
@@ -1019,12 +1124,30 @@ def test_budget_formulation_analytical_parity_and_deltas(
     got_strided_b = acc_strided.finalize_budget(du, dv)
 
     for k, expected in ref_mom.items():
-        np.testing.assert_allclose(got_hyb_m[k], expected, rtol=1e-12, atol=1e-6, err_msg=f"hybrid {k}")
-        np.testing.assert_allclose(got_pres_m[k], expected, rtol=1e-12, atol=1e-6, err_msg=f"pressure {k}")
+        np.testing.assert_allclose(
+            got_hyb_m[k], expected, rtol=1e-12, atol=1e-6, err_msg=f"hybrid {k}"
+        )
+        np.testing.assert_allclose(
+            got_pres_m[k], expected, rtol=1e-12, atol=1e-6, err_msg=f"pressure {k}"
+        )
     for k, expected in ref_fin.items():
-        np.testing.assert_allclose(got_hyb_b[k], expected, rtol=1e-12, atol=1e-5, err_msg=f"hybrid budget {k}")
-        np.testing.assert_allclose(got_pres_b[k], expected, rtol=1e-12, atol=1e-5, err_msg=f"pressure budget {k}")
-        np.testing.assert_allclose(got_strided_b[k], expected, rtol=1e-12, atol=1e-5, err_msg=f"strided budget {k}")
+        np.testing.assert_allclose(
+            got_hyb_b[k], expected, rtol=1e-12, atol=1e-5, err_msg=f"hybrid budget {k}"
+        )
+        np.testing.assert_allclose(
+            got_pres_b[k],
+            expected,
+            rtol=1e-12,
+            atol=1e-5,
+            err_msg=f"pressure budget {k}",
+        )
+        np.testing.assert_allclose(
+            got_strided_b[k],
+            expected,
+            rtol=1e-12,
+            atol=1e-5,
+            err_msg=f"strided budget {k}",
+        )
 
 
 def test_budget_formulation_physical_differences_and_contracts() -> None:
@@ -1042,7 +1165,13 @@ def test_budget_formulation_physical_differences_and_contracts() -> None:
     res_b: dict[str, dict[str, np.ndarray]] = {}
     for form in ("coupled", "atmospheric", "classic"):
         acc = fp.StreamingBudgetAccumulator.hybrid(
-            ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=t_ref_0, formulation=form
+            ak,
+            bk,
+            ps,
+            phis=orog,
+            constants=tc,
+            enthalpy_reference_temp=t_ref_0,
+            formulation=form,
         )
         acc.update(0, nlev, u, v, q, t)
         res_m[form] = acc.finalize()
@@ -1050,8 +1179,12 @@ def test_budget_formulation_physical_differences_and_contracts() -> None:
 
     # Exact delta between "coupled" and "atmospheric" equals integral of q * c_liquid * (T - T_0)
     expected_dm_h = np.sum(q * tc.c_liquid * (t - t_ref_0) * dp, axis=1) / tc.g
-    expected_df_hu = np.sum(q * tc.c_liquid * (t - t_ref_0) * (u + du[:, None]) * dp, axis=1) / tc.g
-    expected_df_hv = np.sum(q * tc.c_liquid * (t - t_ref_0) * (v + dv[:, None]) * dp, axis=1) / tc.g
+    expected_df_hu = (
+        np.sum(q * tc.c_liquid * (t - t_ref_0) * (u + du[:, None]) * dp, axis=1) / tc.g
+    )
+    expected_df_hv = (
+        np.sum(q * tc.c_liquid * (t - t_ref_0) * (v + dv[:, None]) * dp, axis=1) / tc.g
+    )
 
     np.testing.assert_allclose(
         res_m["coupled"]["m_h"] - res_m["atmospheric"]["m_h"],
@@ -1073,15 +1206,25 @@ def test_budget_formulation_physical_differences_and_contracts() -> None:
     )
 
     # f_lq and m_lq are identical between "coupled" and "atmospheric"
-    np.testing.assert_array_equal(res_m["coupled"]["m_lq"], res_m["atmospheric"]["m_lq"])
-    np.testing.assert_array_equal(res_b["coupled"]["f_lq_u"], res_b["atmospheric"]["f_lq_u"])
-    np.testing.assert_array_equal(res_b["coupled"]["f_lq_v"], res_b["atmospheric"]["f_lq_v"])
+    np.testing.assert_array_equal(
+        res_m["coupled"]["m_lq"], res_m["atmospheric"]["m_lq"]
+    )
+    np.testing.assert_array_equal(
+        res_b["coupled"]["f_lq_u"], res_b["atmospheric"]["f_lq_u"]
+    )
+    np.testing.assert_array_equal(
+        res_b["coupled"]["f_lq_v"], res_b["atmospheric"]["f_lq_v"]
+    )
 
     # "classic" uses constant lv at t_ref
     expected_classic_mlq = np.sum(tc.lv * q * dp, axis=1) / tc.g
     expected_classic_flqu = np.sum(tc.lv * q * (u + du[:, None]) * dp, axis=1) / tc.g
-    np.testing.assert_allclose(res_m["classic"]["m_lq"], expected_classic_mlq, rtol=1e-12, atol=1e-10)
-    np.testing.assert_allclose(res_b["classic"]["f_lq_u"], expected_classic_flqu, rtol=1e-12, atol=1e-10)
+    np.testing.assert_allclose(
+        res_m["classic"]["m_lq"], expected_classic_mlq, rtol=1e-12, atol=1e-10
+    )
+    np.testing.assert_allclose(
+        res_b["classic"]["f_lq_u"], expected_classic_flqu, rtol=1e-12, atol=1e-10
+    )
     assert not np.allclose(res_m["classic"]["m_lq"], res_m["coupled"]["m_lq"])
 
     # Case-insensitive parsing, reset() preservation, invalid ValueError, and merge() guard
@@ -1092,7 +1235,9 @@ def test_budget_formulation_physical_differences_and_contracts() -> None:
     assert acc_ci.levels_accumulated == 0
     assert acc_ci.formulation == "atmospheric"
 
-    acc_pres_ci = fp.StreamingBudgetAccumulator.pressure(6, nlev, formulation="  CLASSIC ")
+    acc_pres_ci = fp.StreamingBudgetAccumulator.pressure(
+        6, nlev, formulation="  CLASSIC "
+    )
     assert acc_pres_ci.formulation == "classic"
     acc_pres_ci.reset()
     assert acc_pres_ci.formulation == "classic"
@@ -1108,7 +1253,9 @@ def test_budget_formulation_physical_differences_and_contracts() -> None:
     m_c2 = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, formulation="coupled")
     m_a = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, formulation="atmospheric")
     m_c1.update(0, 6, u[:, :6], v[:, :6], q[:, :6], t[:, :6], phi=phi_explicit[:, :6])
-    m_c2.update(6, nlev, u[:, 6:], v[:, 6:], q[:, 6:], t[:, 6:], phi=phi_explicit[:, 6:])
+    m_c2.update(
+        6, nlev, u[:, 6:], v[:, 6:], q[:, 6:], t[:, 6:], phi=phi_explicit[:, 6:]
+    )
     m_a.update(6, nlev, u[:, 6:], v[:, 6:], q[:, 6:], t[:, 6:], phi=phi_explicit[:, 6:])
 
     with pytest.raises(ValueError, match="mismatched"):
@@ -1158,7 +1305,9 @@ def test_xarray_accessor_streaming_budget_formulation() -> None:
     )
     assert ref_fin is not None
     for k, expected in ref_fin.items():
-        np.testing.assert_allclose(got_ds[k].values, expected, rtol=1e-12, atol=1e-6, err_msg=k)
+        np.testing.assert_allclose(
+            got_ds[k].values, expected, rtol=1e-12, atol=1e-6, err_msg=k
+        )
 
     # Also verify pressure-coordinate accessor path with formulation="classic"
     ph_da = xr.DataArray(
@@ -1182,13 +1331,19 @@ def test_xarray_accessor_streaming_budget_formulation() -> None:
         enthalpy_reference_temp=t_ref_0,
     )
     for k, expected in ref_mom_classic.items():
-        np.testing.assert_allclose(got_pres_ds[k].values, expected, rtol=1e-12, atol=1e-6, err_msg=k)
+        np.testing.assert_allclose(
+            got_pres_ds[k].values, expected, rtol=1e-12, atol=1e-6, err_msg=k
+        )
 
     with pytest.raises(ValueError, match="formulation"):
-        ds.fp.streaming_budget(ak=ak, bk=bk, surface_pressure=ps, formulation="bad_mode")
+        ds.fp.streaming_budget(
+            ak=ak, bk=bk, surface_pressure=ps, formulation="bad_mode"
+        )
 
 
-def _build_strided_3d_atmos(ny: int = 64, nx: int = 64, nlev: int = 20) -> dict[str, Any]:
+def _build_strided_3d_atmos(
+    ny: int = 64, nx: int = 64, nlev: int = 20
+) -> dict[str, Any]:
     ncol = ny * nx
     d = _synthetic_atmosphere(ncol=ncol, nlev=nlev)
     return {
@@ -1216,8 +1371,12 @@ def test_multitile_strided_chunk_levels_ny_nx_parity() -> None:
     cl = 7
 
     # 1. Column integral (generic, tcwv, ivt, column_energy) on (chunk_levels, ny, nx)
-    ref_gen = fp.column_integral(q, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0)
-    ref_tcwv = fp.diagnose_tcwv(q, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0)
+    ref_gen = fp.column_integral(
+        q, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0
+    )
+    ref_tcwv = fp.diagnose_tcwv(
+        q, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0
+    )
     ref_uq, ref_vq, ref_ivt = fp.diagnose_ivt(
         q, u, v, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0
     )
@@ -1232,9 +1391,15 @@ def test_multitile_strided_chunk_levels_ny_nx_parity() -> None:
         axis=0,
     )
 
-    acc_gen = fp.StreamingColumnIntegralAccumulator.hybrid("generic", ak, bk, ps, vertical_axis=0)
-    acc_tcwv = fp.StreamingColumnIntegralAccumulator.hybrid("tcwv", ak, bk, ps, vertical_axis=0)
-    acc_ivt = fp.StreamingColumnIntegralAccumulator.hybrid("ivt", ak, bk, ps, vertical_axis=0)
+    acc_gen = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "generic", ak, bk, ps, vertical_axis=0
+    )
+    acc_tcwv = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "tcwv", ak, bk, ps, vertical_axis=0
+    )
+    acc_ivt = fp.StreamingColumnIntegralAccumulator.hybrid(
+        "ivt", ak, bk, ps, vertical_axis=0
+    )
     acc_ce = fp.StreamingColumnIntegralAccumulator.hybrid(
         "column_energy", ak, bk, ps, phis=orog, has_q=True, has_ke=True, vertical_axis=0
     )
@@ -1318,10 +1483,9 @@ def test_multitile_strided_chunk_levels_ny_nx_parity() -> None:
     z_half = np.linspace(0.0, 1200.0, nz + 1)
     z_mid = 0.5 * (z_half[:-1] + z_half[1:])
     dst_mid = np.array([125.0, 425.0, 900.0])
-    oz_vals = (
-        np.linspace(20.0, 4.0, nz)[:, None, None]
-        + 0.01 * (np.arange(ncol) % 37).reshape(1, ny, nx)
-    )
+    oz_vals = np.linspace(20.0, 4.0, nz)[:, None, None] + 0.01 * (
+        np.arange(ncol) % 37
+    ).reshape(1, ny, nx)
     bdepth = np.full((ny, nx), 1150.0)
     ref_pchip = (
         fp.ocean_vertical_interpolate(
@@ -1400,7 +1564,9 @@ def test_multitile_strided_chunk_levels_ny_nx_parity() -> None:
         f_mono, f_7 = a_mono.finalize(), a_7.finalize()
         if isinstance(f_mono, dict):
             for k in f_mono:
-                np.testing.assert_allclose(f_7[k], f_mono[k], rtol=1e-12, atol=1e-12, err_msg=k)
+                np.testing.assert_allclose(
+                    f_7[k], f_mono[k], rtol=1e-12, atol=1e-12, err_msg=k
+                )
         else:
             np.testing.assert_allclose(f_7, f_mono, rtol=1e-12, atol=1e-12)
 
@@ -1442,7 +1608,9 @@ def test_multitile_strided_chunk_levels_ny_nx_parity() -> None:
                 k_stop=ke,
             )
         )
-    np.testing.assert_allclose(np.concatenate(vv_pieces, axis=0), ref_vv, rtol=1e-12, atol=1e-10)
+    np.testing.assert_allclose(
+        np.concatenate(vv_pieces, axis=0), ref_vv, rtol=1e-12, atol=1e-10
+    )
 
 
 def test_vertical_interp_hybrid_float32_input_itemsize4() -> None:
@@ -1456,7 +1624,9 @@ def test_vertical_interp_hybrid_float32_input_itemsize4() -> None:
     u32 = u64.astype(np.float32)
     v32 = v64.astype(np.float32)
 
-    tgt_p = np.array([85_000.0, 200.0, 50_000.0, 105_000.0, 50_000.0, 10.0], dtype=np.float64)
+    tgt_p = np.array(
+        [85_000.0, 200.0, 50_000.0, 105_000.0, 50_000.0, 10.0], dtype=np.float64
+    )
     cl = 7
 
     for mode, f0_64, f1_64, f0_32, f1_32, atol in [
@@ -1489,8 +1659,12 @@ def test_vertical_interp_hybrid_float32_input_itemsize4() -> None:
         assert est32.per_level_input_bytes < est64.per_level_input_bytes
 
         for ks, ke in _bottom_up_ranges(nlev, cl):
-            acc64.update(ks, ke, f0_64[ks:ke], f1_64[ks:ke] if f1_64 is not None else None)
-            acc32.update(ks, ke, f0_32[ks:ke], f1_32[ks:ke] if f1_32 is not None else None)
+            acc64.update(
+                ks, ke, f0_64[ks:ke], f1_64[ks:ke] if f1_64 is not None else None
+            )
+            acc32.update(
+                ks, ke, f0_32[ks:ke], f1_32[ks:ke] if f1_32 is not None else None
+            )
 
         out64 = acc64.finalize(consume=True)
         out32 = acc32.finalize(consume=True)
@@ -1526,25 +1700,42 @@ def test_tropopause_streaming_parity_all_modes_and_inversion() -> None:
 
     ps = np.array([[101_000.0, 99_000.0], [100_000.0, 96_000.0]], dtype=np.float64)
     orog = np.array([[0.0, 2000.0], [1000.0, 4500.0]], dtype=np.float64)
-    pf = 0.5 * (ak[:-1, None, None] + bk[:-1, None, None] * ps[None, :, :] + ak[1:, None, None] + bk[1:, None, None] * ps[None, :, :])
+    pf = 0.5 * (
+        ak[:-1, None, None]
+        + bk[:-1, None, None] * ps[None, :, :]
+        + ak[1:, None, None]
+        + bk[1:, None, None] * ps[None, :, :]
+    )
     p_hpa = pf / 100.0
 
     t = np.empty_like(pf)
     q = np.empty_like(pf)
     # Col (0,0): tropical high trop (~95 hPa)
-    t[:, 0, 0] = np.where(p_hpa[:, 0, 0] >= 95.0, 200.0 + (p_hpa[:, 0, 0] - 95.0) * 0.10, 200.0 + (95.0 - p_hpa[:, 0, 0]) * 0.25)
+    t[:, 0, 0] = np.where(
+        p_hpa[:, 0, 0] >= 95.0,
+        200.0 + (p_hpa[:, 0, 0] - 95.0) * 0.10,
+        200.0 + (95.0 - p_hpa[:, 0, 0]) * 0.25,
+    )
     # Col (0,1): shallow tropospheric inversion 430-370 hPa (fails 2km check), true trop at ~220 hPa
     p01 = p_hpa[:, 0, 1]
     t[:, 0, 1] = np.where(
         p01 > 430.0,
         245.0 + (p01 - 430.0) * 0.07,
-        np.where(p01 > 370.0, 245.0 + (430.0 - p01) * 0.01, np.where(p01 > 220.0, 245.6 - (370.0 - p01) * 0.14, 224.6 + (220.0 - p01) * 0.08)),
+        np.where(
+            p01 > 370.0,
+            245.0 + (430.0 - p01) * 0.01,
+            np.where(
+                p01 > 220.0, 245.6 - (370.0 - p01) * 0.14, 224.6 + (220.0 - p01) * 0.08
+            ),
+        ),
     )
     # Col (1,0): steep profile (no WMO crossing -> TROPLEV fallback)
     t[:, 1, 0] = 190.0 + 110.0 * (p_hpa[:, 1, 0] / 1000.0) ** 0.286
     # Col (1,1): mid-latitude (~260 hPa)
     p11 = p_hpa[:, 1, 1]
-    t[:, 1, 1] = np.where(p11 > 260.0, 218.0 + (p11 - 260.0) * 0.08, 218.0 + (260.0 - p11) * 0.04)
+    t[:, 1, 1] = np.where(
+        p11 > 260.0, 218.0 + (p11 - 260.0) * 0.08, 218.0 + (260.0 - p11) * 0.04
+    )
     q[:] = np.where(p_hpa > 250.0, 1.5e-3, 1.5e-6)
 
     t_da = xr.DataArray(t, dims=("hybrid", "y", "x"))
@@ -1575,12 +1766,22 @@ def test_tropopause_streaming_parity_all_modes_and_inversion() -> None:
             chunks={"hybrid": 4},
             auto_stream=True,
         )
-        np.testing.assert_array_equal(got["level_index"].values, ref["level_index"].values, err_msg=method)
+        np.testing.assert_array_equal(
+            got["level_index"].values, ref["level_index"].values, err_msg=method
+        )
         for v in ("pressure", "temperature", "geopotential"):
-            np.testing.assert_allclose(got[v].values, ref[v].values, rtol=1e-10, atol=1e-7, err_msg=f"{method}:{v}")
+            np.testing.assert_allclose(
+                got[v].values,
+                ref[v].values,
+                rtol=1e-10,
+                atol=1e-7,
+                err_msg=f"{method}:{v}",
+            )
 
     # Direct accumulator with mode + orog + config + q
-    acc = fp.StreamingTropopauseAccumulator.hybrid(ak, bk, ps, mode="humidity", orog=orog)
+    acc = fp.StreamingTropopauseAccumulator.hybrid(
+        ak, bk, ps, mode="humidity", orog=orog
+    )
     assert acc.ncol == ncol
     for ks, ke in _bottom_up_ranges(nlev, 5):
         if acc.update(ks, ke, t[ks:ke], q[ks:ke]):
@@ -1637,7 +1838,9 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
             phi_full[:, k] = phi_half + alpha_k * rt_k
             phi_half = phi_half + ln_r * rt_k
 
-        expected_h_storage = np.sum(w * (cp_eff * (t - t_ref_h) + phi_full - r_moist * t), axis=1)
+        expected_h_storage = np.sum(
+            w * (cp_eff * (t - t_ref_h) + phi_full - r_moist * t), axis=1
+        )
         expected_rm_t = np.sum(w * r_moist * t, axis=1)
         # Hydrostatic telescoping with zero-top (ak[0] == 0):
         # integral(Phi - R_m * T) dp/g == Phi_s * M_tot + (ln(2) - 1) * p_{1/2} * R_m,0 * T_0 / g
@@ -1678,23 +1881,71 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
 
         mom_h = acc_h.finalize(consume=False)
         mom_p = acc_p.finalize(consume=False)
-        np.testing.assert_allclose(mom_h["m_h_storage"], expected_h_storage, rtol=1e-12, atol=1e-9, err_msg=form)
-        np.testing.assert_allclose(mom_p["m_h_storage"], expected_h_storage, rtol=1e-12, atol=1e-9, err_msg=form)
-        np.testing.assert_allclose(mom_h["m_h_storage"], expected_telescoped, rtol=1e-12, atol=1e-9, err_msg=form)
-        np.testing.assert_allclose(mom_h["m_h"] - mom_h["m_h_storage"], expected_rm_t, rtol=1e-12, atol=1e-9, err_msg=form)
-        np.testing.assert_allclose(mom_p["m_h"] - mom_p["m_h_storage"], expected_rm_t, rtol=1e-12, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(
+            mom_h["m_h_storage"],
+            expected_h_storage,
+            rtol=1e-12,
+            atol=1e-9,
+            err_msg=form,
+        )
+        np.testing.assert_allclose(
+            mom_p["m_h_storage"],
+            expected_h_storage,
+            rtol=1e-12,
+            atol=1e-9,
+            err_msg=form,
+        )
+        np.testing.assert_allclose(
+            mom_h["m_h_storage"],
+            expected_telescoped,
+            rtol=1e-12,
+            atol=1e-9,
+            err_msg=form,
+        )
+        np.testing.assert_allclose(
+            mom_h["m_h"] - mom_h["m_h_storage"],
+            expected_rm_t,
+            rtol=1e-12,
+            atol=1e-9,
+            err_msg=form,
+        )
+        np.testing.assert_allclose(
+            mom_p["m_h"] - mom_p["m_h_storage"],
+            expected_rm_t,
+            rtol=1e-12,
+            atol=1e-9,
+            err_msg=form,
+        )
         assert np.all(mom_h["m_h_storage"] < mom_h["m_h"])
 
         fin_h = acc_h.finalize_budget(du, dv, consume=True)
         fin_fn = fp.finalize_budget(mom_h, du, dv)
         expected_total = expected_h_storage + mom_h["m_lq"] + fin_h["m_k"]
-        np.testing.assert_allclose(fin_h["m_total_storage"], expected_total, rtol=1e-14, atol=1e-9, err_msg=form)
-        np.testing.assert_allclose(fin_fn["m_total_storage"], expected_total, rtol=1e-14, atol=1e-9, err_msg=form)
+        np.testing.assert_allclose(
+            fin_h["m_total_storage"],
+            expected_total,
+            rtol=1e-14,
+            atol=1e-9,
+            err_msg=form,
+        )
+        np.testing.assert_allclose(
+            fin_fn["m_total_storage"],
+            expected_total,
+            rtol=1e-14,
+            atol=1e-9,
+            err_msg=form,
+        )
 
         # Two-T_ref invariance: shifting T_0 shifts m_h_storage and m_h identically;
         # for Atmospheric this equals -cp_dry * T_0 * m_dry (cancelling under dry-mass continuity).
         acc_t0 = fp.StreamingBudgetAccumulator.hybrid(
-            ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=0.0, formulation=form
+            ak,
+            bk,
+            ps,
+            phis=orog,
+            constants=tc,
+            enthalpy_reference_temp=0.0,
+            formulation=form,
         )
         for ks, ke in _bottom_up_ranges(nlev, 5):
             acc_t0.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
@@ -1716,7 +1967,13 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
 
         # Shifting phis shifts m_h_storage by delta_phis * (m_dry + m_q)
         acc_zero = fp.StreamingBudgetAccumulator.hybrid(
-            ak, bk, ps, phis=None, constants=tc, enthalpy_reference_temp=t_ref_h, formulation=form
+            ak,
+            bk,
+            ps,
+            phis=None,
+            constants=tc,
+            enthalpy_reference_temp=t_ref_h,
+            formulation=form,
         )
         for ks, ke in _bottom_up_ranges(nlev, 5):
             acc_zero.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
@@ -1759,10 +2016,16 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
     r_moist_retv = tc_retv.rd * (1.0 + tc_retv.retv * q)
     phi_top = orog.copy()
     for k in range(nlev - 1, -1, -1):
-        phi_top = phi_top + r_moist_retv[:, k] * t[:, k] * np.log(p_half_trunc[:, k + 1] / p_half_trunc[:, k])
+        phi_top = phi_top + r_moist_retv[:, k] * t[:, k] * np.log(
+            p_half_trunc[:, k + 1] / p_half_trunc[:, k]
+        )
     expected_trunc_rm_t = np.sum((dp_trunc / tc_retv.g) * r_moist_retv * t, axis=1)
     expected_trunc_storage = (
-        np.sum((dp_trunc / tc_retv.g) * ((1.0 - q) * tc_retv.cp_dry * (t - t_ref_h) + orog[:, None]), axis=1)
+        np.sum(
+            (dp_trunc / tc_retv.g)
+            * ((1.0 - q) * tc_retv.cp_dry * (t - t_ref_h) + orog[:, None]),
+            axis=1,
+        )
         - p_half_trunc[:, 0] * (phi_top - orog) / tc_retv.g
     )
     np.testing.assert_allclose(
@@ -1791,19 +2054,36 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
         t_ref=tc.t_ref,
     )
     acc_g1 = fp.StreamingBudgetAccumulator.hybrid(
-        ak, bk, ps, phis=orog, constants=tc_g1, enthalpy_reference_temp=t_ref_h,
+        ak,
+        bk,
+        ps,
+        phis=orog,
+        constants=tc_g1,
+        enthalpy_reference_temp=t_ref_h,
         formulation="classic",
     )
     for ks, ke in _bottom_up_ranges(nlev, 5):
         acc_g1.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t[:, ks:ke])
     mom_g1 = acc_g1.finalize(consume=False)
     fin_g1 = acc_g1.finalize_budget(du, dv, consume=True)
-    np.testing.assert_allclose(mom_g1["m_h_storage"], mom_h["m_h_storage"] * tc.g, rtol=1e-12, atol=1e-6)
-    np.testing.assert_allclose(fin_g1["m_total_storage"], fin_h["m_total_storage"] * tc.g, rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(
+        mom_g1["m_h_storage"], mom_h["m_h_storage"] * tc.g, rtol=1e-12, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        fin_g1["m_total_storage"],
+        fin_h["m_total_storage"] * tc.g,
+        rtol=1e-12,
+        atol=1e-6,
+    )
 
     # reversed=True matches reversed=False on m_h_storage and m_total_storage
     acc_rev = fp.StreamingBudgetAccumulator.pressure(
-        8, nlev, reversed=True, phis=orog, constants=tc, enthalpy_reference_temp=t_ref_h,
+        8,
+        nlev,
+        reversed=True,
+        phis=orog,
+        constants=tc,
+        enthalpy_reference_temp=t_ref_h,
         formulation="classic",
     )
     u_rev = np.ascontiguousarray(u[:, ::-1])
@@ -1813,23 +2093,47 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
     ph_rev = np.ascontiguousarray(p_half[:, ::-1])
     for ks in range(0, nlev, 5):
         ke = min(nlev, ks + 5)
-        acc_rev.update(ks, ke, u_rev[:, ks:ke], v_rev[:, ks:ke], q_rev[:, ks:ke], t_rev[:, ks:ke], p_half=ph_rev[:, ks : ke + 1])
+        acc_rev.update(
+            ks,
+            ke,
+            u_rev[:, ks:ke],
+            v_rev[:, ks:ke],
+            q_rev[:, ks:ke],
+            t_rev[:, ks:ke],
+            p_half=ph_rev[:, ks : ke + 1],
+        )
     mom_rev = acc_rev.finalize(consume=False)
     fin_rev = acc_rev.finalize_budget(du, dv, consume=True)
-    np.testing.assert_allclose(mom_rev["m_h_storage"], mom_p["m_h_storage"], rtol=1e-12, atol=1e-6)
-    np.testing.assert_allclose(fin_rev["m_total_storage"], fin_h["m_total_storage"], rtol=1e-12, atol=1e-6)
+    np.testing.assert_allclose(
+        mom_rev["m_h_storage"], mom_p["m_h_storage"], rtol=1e-12, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        fin_rev["m_total_storage"], fin_h["m_total_storage"], rtol=1e-12, atol=1e-6
+    )
 
     # skipna=False propagates NaN into m_h_storage and m_total_storage for affected column only;
     # skipna=True skips the single NaN layer and yields finite outputs.
     t_nan = t.copy()
     t_nan[2, 3] = np.nan
     acc_nan = fp.StreamingBudgetAccumulator.hybrid(
-        ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=t_ref_h,
-        formulation="classic", skipna=False,
+        ak,
+        bk,
+        ps,
+        phis=orog,
+        constants=tc,
+        enthalpy_reference_temp=t_ref_h,
+        formulation="classic",
+        skipna=False,
     )
     acc_skip = fp.StreamingBudgetAccumulator.hybrid(
-        ak, bk, ps, phis=orog, constants=tc, enthalpy_reference_temp=t_ref_h,
-        formulation="classic", skipna=True,
+        ak,
+        bk,
+        ps,
+        phis=orog,
+        constants=tc,
+        enthalpy_reference_temp=t_ref_h,
+        formulation="classic",
+        skipna=True,
     )
     for ks, ke in _bottom_up_ranges(nlev, 5):
         acc_nan.update(ks, ke, u[:, ks:ke], v[:, ks:ke], q[:, ks:ke], t_nan[:, ks:ke])
@@ -1850,8 +2154,19 @@ def test_budget_column_storage_moments_and_legacy_dict_compat() -> None:
     legacy_fin = fp.finalize_budget(legacy_moments, du, dv)
     assert "m_total_storage" not in legacy_fin
     assert set(legacy_fin) == {
-        "f_dry_u", "f_dry_v", "f_q_u", "f_q_v", "f_lq_u", "f_lq_v",
-        "f_h_u", "f_h_v", "m_k", "f_ku", "f_kv", "f_total_u", "f_total_v",
+        "f_dry_u",
+        "f_dry_v",
+        "f_q_u",
+        "f_q_v",
+        "f_lq_u",
+        "f_lq_v",
+        "f_h_u",
+        "f_h_v",
+        "m_k",
+        "f_ku",
+        "f_kv",
+        "f_total_u",
+        "f_total_v",
     }
 
     # Empty grid retains m_h_storage and m_total_storage keys with shape (0,)
@@ -1866,9 +2181,14 @@ def test_streaming_budget_skipna_hydrostatic_nan_gaps_parity() -> None:
     """skipna=True hydrostatic NaN gaps match StreamingColumnIntegralAccumulator & monolithic."""
     nlev, n_outer, n_inner = 6, 2, 3
     ncol = n_outer * n_inner
-    ak = np.array([0.0, 12_000.0, 28_000.0, 48_000.0, 68_000.0, 86_000.0, 0.0], dtype=np.float64)
+    ak = np.array(
+        [0.0, 12_000.0, 28_000.0, 48_000.0, 68_000.0, 86_000.0, 0.0], dtype=np.float64
+    )
     bk = np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-    ps = np.array([100_000.0, 99_500.0, 101_000.0, 98_500.0, 100_500.0, 100_000.0], dtype=np.float64)
+    ps = np.array(
+        [100_000.0, 99_500.0, 101_000.0, 98_500.0, 100_500.0, 100_000.0],
+        dtype=np.float64,
+    )
     phis = np.array([0.0, 1_200.0, 500.0, 2_400.0, 800.0, 300.0], dtype=np.float64)
 
     # Shape (nlev, ncol) top-to-bottom covering bottom single/multi, interior cross-chunk,
@@ -1884,8 +2204,16 @@ def test_streaming_budget_skipna_hydrostatic_nan_gaps_parity() -> None:
     t[:, 5] = np.nan
 
     q = np.zeros_like(t)
-    u = 4.0 + np.arange(nlev, dtype=np.float64)[:, None] * 0.7 - np.arange(ncol)[None, :] * 0.5
-    v = -2.0 + np.arange(nlev, dtype=np.float64)[:, None] * 0.3 + np.arange(ncol)[None, :] * 0.2
+    u = (
+        4.0
+        + np.arange(nlev, dtype=np.float64)[:, None] * 0.7
+        - np.arange(ncol)[None, :] * 0.5
+    )
+    v = (
+        -2.0
+        + np.arange(nlev, dtype=np.float64)[:, None] * 0.3
+        + np.arange(ncol)[None, :] * 0.2
+    )
 
     # Reference 1: monolithic diagnose_column_energy (skipna=True)
     dse_raw, _mse_raw = fp.diagnose_column_energy(
@@ -1906,18 +2234,31 @@ def test_streaming_budget_skipna_hydrostatic_nan_gaps_parity() -> None:
     )
     c_acc.update_energy(0, nlev, t, q=q)
     dse_stream = np.asarray(c_acc.finalize()["dse"], dtype=np.float64)
-    np.testing.assert_allclose(dse_stream, dse_mono, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        dse_stream, dse_mono, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
     assert np.isnan(dse_mono[5])
     assert np.all(np.isfinite(dse_mono[:5]))
 
     # Single-chunk StreamingBudgetAccumulator (hybrid)
     b_single = fp.StreamingBudgetAccumulator.hybrid(
-        ak, bk, ps, phis=phis, skipna=True, enthalpy_reference_temp=0.0, formulation="classic", vertical_axis=0
+        ak,
+        bk,
+        ps,
+        phis=phis,
+        skipna=True,
+        enthalpy_reference_temp=0.0,
+        formulation="classic",
+        vertical_axis=0,
     )
     b_single.update(0, nlev, u, v, q, t)
     ref_mom = b_single.finalize()
-    np.testing.assert_allclose(ref_mom["m_h"], dse_mono, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(ref_mom["m_h"], dse_stream, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        ref_mom["m_h"], dse_mono, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        ref_mom["m_h"], dse_stream, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # Chunked hybrid (chunk_levels=1 and 3) in both 1D (nlev, ncol) and strided (n_outer, nlev, n_inner)
     u3 = np.ascontiguousarray(u.T.reshape(n_outer, n_inner, nlev).transpose(0, 2, 1))
@@ -1929,19 +2270,48 @@ def test_streaming_budget_skipna_hydrostatic_nan_gaps_parity() -> None:
 
     for cl in (1, 3):
         b_1d = fp.StreamingBudgetAccumulator.hybrid(
-            ak, bk, ps, phis=phis, skipna=True, enthalpy_reference_temp=None, formulation="classic", vertical_axis=0
+            ak,
+            bk,
+            ps,
+            phis=phis,
+            skipna=True,
+            enthalpy_reference_temp=None,
+            formulation="classic",
+            vertical_axis=0,
         )
         b_3d = fp.StreamingBudgetAccumulator.hybrid(
-            ak, bk, ps2, phis=phis2, skipna=True, enthalpy_reference_temp=None, formulation="classic", vertical_axis=1
+            ak,
+            bk,
+            ps2,
+            phis=phis2,
+            skipna=True,
+            enthalpy_reference_temp=None,
+            formulation="classic",
+            vertical_axis=1,
         )
         for ks, ke in _bottom_up_ranges(nlev, cl):
             b_1d.update(ks, ke, u[ks:ke], v[ks:ke], q[ks:ke], t[ks:ke])
-            b_3d.update(ks, ke, u3[:, ks:ke, :], v3[:, ks:ke, :], q3[:, ks:ke, :], t3[:, ks:ke, :])
+            b_3d.update(
+                ks,
+                ke,
+                u3[:, ks:ke, :],
+                v3[:, ks:ke, :],
+                q3[:, ks:ke, :],
+                t3[:, ks:ke, :],
+            )
         m_1d = b_1d.finalize()
         m_3d = b_3d.finalize()
         for key in ("m_h", "m_h_storage", "f_h_u", "f_h_v"):
-            np.testing.assert_allclose(m_1d[key], ref_mom[key], rtol=1e-12, atol=1e-12, equal_nan=True)
-            np.testing.assert_allclose(m_3d[key].reshape(-1), ref_mom[key], rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                m_1d[key], ref_mom[key], rtol=1e-12, atol=1e-12, equal_nan=True
+            )
+            np.testing.assert_allclose(
+                m_3d[key].reshape(-1),
+                ref_mom[key],
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
+            )
 
     # Pressure mode (reversed=False and reversed=True) with chunk_levels=1 and 3
     p_half = ak[:, None] + bk[:, None] * ps[None, :]
@@ -1952,12 +2322,20 @@ def test_streaming_budget_skipna_hydrostatic_nan_gaps_parity() -> None:
     t_rev = np.ascontiguousarray(t[::-1, :])
     for reversed_flag in (False, True):
         us, vs, qs, ts, phs = (
-            (u_rev, v_rev, q_rev, t_rev, p_half_rev) if reversed_flag else (u, v, q, t, p_half)
+            (u_rev, v_rev, q_rev, t_rev, p_half_rev)
+            if reversed_flag
+            else (u, v, q, t, p_half)
         )
         for cl in (1, 3):
             bp = fp.StreamingBudgetAccumulator.pressure(
-                ncol, nlev, reversed=reversed_flag, phis=phis, skipna=True,
-                enthalpy_reference_temp=None, formulation="classic", vertical_axis=0,
+                ncol,
+                nlev,
+                reversed=reversed_flag,
+                phis=phis,
+                skipna=True,
+                enthalpy_reference_temp=None,
+                formulation="classic",
+                vertical_axis=0,
             )
             ranges = (
                 [(ks, min(nlev, ks + cl)) for ks in range(0, nlev, cl)]
@@ -1965,11 +2343,29 @@ def test_streaming_budget_skipna_hydrostatic_nan_gaps_parity() -> None:
                 else _bottom_up_ranges(nlev, cl)
             )
             for ks, ke in ranges:
-                bp.update(ks, ke, us[ks:ke], vs[ks:ke], qs[ks:ke], ts[ks:ke], p_half=phs[ks : ke + 1])
+                bp.update(
+                    ks,
+                    ke,
+                    us[ks:ke],
+                    vs[ks:ke],
+                    qs[ks:ke],
+                    ts[ks:ke],
+                    p_half=phs[ks : ke + 1],
+                )
             mp = bp.finalize()
-            np.testing.assert_allclose(mp["m_h"], dse_mono, rtol=1e-11, atol=1e-12, equal_nan=True)
-            np.testing.assert_allclose(mp["m_h_storage"], ref_mom["m_h_storage"], rtol=1e-12, atol=1e-12, equal_nan=True)
-            np.testing.assert_allclose(mp["f_h_u"], ref_mom["f_h_u"], rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                mp["m_h"], dse_mono, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
+            np.testing.assert_allclose(
+                mp["m_h_storage"],
+                ref_mom["m_h_storage"],
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
+            )
+            np.testing.assert_allclose(
+                mp["f_h_u"], ref_mom["f_h_u"], rtol=1e-12, atol=1e-12, equal_nan=True
+            )
 
 
 def test_streaming_budget_ref_temp_none_merge_memory_and_empty_finalize() -> None:
@@ -1982,17 +2378,28 @@ def test_streaming_budget_ref_temp_none_merge_memory_and_empty_finalize() -> Non
     bk = np.array([0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
     ps = np.array([100_000.0, 98_000.0, 96_000.0], dtype=np.float64)
     phis = np.array([0.0, 400.0, 1_000.0], dtype=np.float64)
-    p_half_1d = np.array([0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0], dtype=np.float64)
+    p_half_1d = np.array(
+        [0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0], dtype=np.float64
+    )
 
     u = np.full((nlev, ncol), 6.0, dtype=np.float64)
     v = np.full((nlev, ncol), -3.0, dtype=np.float64)
     q = np.full((nlev, ncol), 0.005, dtype=np.float64)
-    t = np.array([[220.0], [250.0], [275.0], [290.0]], dtype=np.float64) + np.arange(ncol)[None, :]
-    phi = np.array([[120_000.0], [60_000.0], [25_000.0], [5_000.0]], dtype=np.float64) + np.zeros((1, ncol))
+    t = (
+        np.array([[220.0], [250.0], [275.0], [290.0]], dtype=np.float64)
+        + np.arange(ncol)[None, :]
+    )
+    phi = np.array(
+        [[120_000.0], [60_000.0], [25_000.0], [5_000.0]], dtype=np.float64
+    ) + np.zeros((1, ncol))
 
     # 1. enthalpy_reference_temp=None accepted across Python wrapper, native class, and xarray accessor
-    b_none = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis, enthalpy_reference_temp=None, vertical_axis=0)
-    b_zero = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis, enthalpy_reference_temp=0.0, vertical_axis=0)
+    b_none = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, phis=phis, enthalpy_reference_temp=None, vertical_axis=0
+    )
+    b_zero = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, phis=phis, enthalpy_reference_temp=0.0, vertical_axis=0
+    )
     b_none.update(0, nlev, u, v, q, t)
     b_zero.update(0, nlev, u, v, q, t)
     m_none = b_none.finalize()
@@ -2001,14 +2408,22 @@ def test_streaming_budget_ref_temp_none_merge_memory_and_empty_finalize() -> Non
         np.testing.assert_allclose(m_none[key], m_zero[key], rtol=1e-15, atol=0.0)
 
     # Native Rust bindings accept None and reject NaN/inf/bool
-    rs_h_none = rs.StreamingBudgetAccumulator.hybrid(ak, bk, ps, enthalpy_reference_temp=None)
-    rs_p_none = rs.StreamingBudgetAccumulator.pressure(ncol, nlev, enthalpy_reference_temp=None)
+    rs_h_none = rs.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, enthalpy_reference_temp=None
+    )
+    rs_p_none = rs.StreamingBudgetAccumulator.pressure(
+        ncol, nlev, enthalpy_reference_temp=None
+    )
     assert rs_h_none.levels_accumulated == 0 and rs_p_none.levels_accumulated == 0
     for bad_val in (float("nan"), float("inf"), float("-inf")):
         with pytest.raises(ValueError):
-            fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, enthalpy_reference_temp=bad_val)
+            fp.StreamingBudgetAccumulator.hybrid(
+                ak, bk, ps, enthalpy_reference_temp=bad_val
+            )
         with pytest.raises(ValueError):
-            fp.StreamingBudgetAccumulator.pressure(ncol, nlev, enthalpy_reference_temp=bad_val)
+            fp.StreamingBudgetAccumulator.pressure(
+                ncol, nlev, enthalpy_reference_temp=bad_val
+            )
     with pytest.raises(TypeError):
         fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, enthalpy_reference_temp=True)
 
@@ -2023,12 +2438,16 @@ def test_streaming_budget_ref_temp_none_merge_memory_and_empty_finalize() -> Non
         }
     )
     out_none = ds.fp.streaming_budget(
-        hybrid_coefficients=(ak, bk), surface_pressure="sp", enthalpy_reference_temp=None
+        hybrid_coefficients=(ak, bk),
+        surface_pressure="sp",
+        enthalpy_reference_temp=None,
     )
     out_zero = ds.fp.streaming_budget(
         hybrid_coefficients=(ak, bk), surface_pressure="sp", enthalpy_reference_temp=0.0
     )
-    np.testing.assert_allclose(out_none["m_h"].values, out_zero["m_h"].values, rtol=1e-15, atol=0.0)
+    np.testing.assert_allclose(
+        out_none["m_h"].values, out_zero["m_h"].values, rtol=1e-15, atol=0.0
+    )
 
     # 2. merge() with enthalpy_reference_temp=None vs 0.0 matches unsplit accumulation
     p_unsplit = fp.StreamingBudgetAccumulator.pressure(
@@ -2057,25 +2476,41 @@ def test_streaming_budget_ref_temp_none_merge_memory_and_empty_finalize() -> Non
         p_a.merge(p_diff)
 
     # 3. Pressure-mode estimate_memory_bytes accounts for p_half (+1 input per level vs hybrid)
-    est_hyb = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis).estimate_memory_bytes(2)
-    est_pres = fp.StreamingBudgetAccumulator.pressure(ncol, nlev, phis=phis).estimate_memory_bytes(2)
+    est_hyb = fp.StreamingBudgetAccumulator.hybrid(
+        ak, bk, ps, phis=phis
+    ).estimate_memory_bytes(2)
+    est_pres = fp.StreamingBudgetAccumulator.pressure(
+        ncol, nlev, phis=phis
+    ).estimate_memory_bytes(2)
     assert est_pres.per_level_input_bytes == 5 * ncol * 4
     assert est_hyb.per_level_input_bytes == 4 * ncol * 4
     assert est_pres.per_level_input_bytes > est_hyb.per_level_input_bytes
 
     # 4. Empty finalize() (levels_accumulated == 0) consistently emits 0.0 for skipna=False and skipna=True
     for skipna in (False, True):
-        h_empty = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis, skipna=skipna)
-        p_empty = fp.StreamingBudgetAccumulator.pressure(ncol, nlev, phis=phis, skipna=skipna)
+        h_empty = fp.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps, phis=phis, skipna=skipna
+        )
+        p_empty = fp.StreamingBudgetAccumulator.pressure(
+            ncol, nlev, phis=phis, skipna=skipna
+        )
         for mom in (h_empty.finalize(), p_empty.finalize()):
-            np.testing.assert_array_equal(mom["m_dry"], np.zeros(ncol, dtype=np.float64))
+            np.testing.assert_array_equal(
+                mom["m_dry"], np.zeros(ncol, dtype=np.float64)
+            )
             np.testing.assert_array_equal(mom["m_h"], np.zeros(ncol, dtype=np.float64))
-            np.testing.assert_array_equal(mom["m_h_storage"], np.zeros(ncol, dtype=np.float64))
+            np.testing.assert_array_equal(
+                mom["m_h_storage"], np.zeros(ncol, dtype=np.float64)
+            )
         fin_empty = p_empty.finalize_budget(np.ones(ncol), -np.ones(ncol))
-        np.testing.assert_array_equal(fin_empty["m_total_storage"], np.zeros(ncol, dtype=np.float64))
+        np.testing.assert_array_equal(
+            fin_empty["m_total_storage"], np.zeros(ncol, dtype=np.float64)
+        )
 
         # After ingesting all-NaN layers, both skipna=False and skipna=True still emit NaN
-        all_nan = fp.StreamingBudgetAccumulator.hybrid(ak, bk, ps, phis=phis, skipna=skipna, vertical_axis=0)
+        all_nan = fp.StreamingBudgetAccumulator.hybrid(
+            ak, bk, ps, phis=phis, skipna=skipna, vertical_axis=0
+        )
         all_nan.update(0, nlev, u, v, q, np.full_like(t, np.nan))
         nan_mom = all_nan.finalize()
         assert np.all(np.isnan(nan_mom["m_h"]))
@@ -2107,10 +2542,22 @@ def test_streaming_vertical_interp_promotes_f32_accumulator_on_f64_chunks() -> N
         ("ppgeop", t64, None),
     ]:
         acc64 = fp.StreamingVerticalInterpAccumulator.hybrid(
-            mode, ak, bk, ps, tgt_p, orog=orog if mode == "ppgeop" else None, input_itemsize=8
+            mode,
+            ak,
+            bk,
+            ps,
+            tgt_p,
+            orog=orog if mode == "ppgeop" else None,
+            input_itemsize=8,
         )
         acc_prom = fp.StreamingVerticalInterpAccumulator.hybrid(
-            mode, ak, bk, ps, tgt_p, orog=orog if mode == "ppgeop" else None, input_itemsize=4
+            mode,
+            ak,
+            bk,
+            ps,
+            tgt_p,
+            orog=orog if mode == "ppgeop" else None,
+            input_itemsize=4,
         )
         for ks, ke in _bottom_up_ranges(nlev, 6):
             c1 = f1_64[ks:ke] if f1_64 is not None else None
@@ -2137,7 +2584,9 @@ def test_streaming_vertical_interp_promotes_f32_accumulator_on_f64_chunks() -> N
         got_reused = acc_prom.finalize(consume=True)
         if mode == "ppuv":
             assert isinstance(got_reused, tuple) and isinstance(ref, tuple)
-            assert got_reused[0].dtype == np.float64 and got_reused[1].dtype == np.float64
+            assert (
+                got_reused[0].dtype == np.float64 and got_reused[1].dtype == np.float64
+            )
             np.testing.assert_allclose(got_reused[0], ref[0], rtol=1e-14, atol=1e-14)
             np.testing.assert_allclose(got_reused[1], ref[1], rtol=1e-14, atol=1e-14)
         else:
@@ -2173,15 +2622,25 @@ def test_streaming_column_integral_empty_finalize_and_post_consume_guards() -> N
     ak = np.array([0.0, 20_000.0, 50_000.0, 80_000.0, 0.0], dtype=np.float64)
     bk = np.array([0.0, 0.0, 0.0, 0.0, 1.0], dtype=np.float64)
     ps = np.array([100_000.0, 98_000.0], dtype=np.float64)
-    p_half_1d = np.array([0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0], dtype=np.float64)
+    p_half_1d = np.array(
+        [0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0], dtype=np.float64
+    )
     p_full_1d = np.array([10_000.0, 35_000.0, 65_000.0, 90_000.0], dtype=np.float64)
 
     empty_accs = [
         fp.StreamingColumnIntegralAccumulator.hybrid("generic", ak, bk, ps),
-        fp.StreamingColumnIntegralAccumulator.half_pressure_1d("generic", ncol, p_half_1d),
-        fp.StreamingColumnIntegralAccumulator.full_pressure_1d("generic", ncol, p_full_1d),
-        fp.StreamingColumnIntegralAccumulator.half_pressure_chunked("generic", ncol, nlev),
-        fp.StreamingColumnIntegralAccumulator.full_pressure_chunked("generic", ncol, nlev),
+        fp.StreamingColumnIntegralAccumulator.half_pressure_1d(
+            "generic", ncol, p_half_1d
+        ),
+        fp.StreamingColumnIntegralAccumulator.full_pressure_1d(
+            "generic", ncol, p_full_1d
+        ),
+        fp.StreamingColumnIntegralAccumulator.half_pressure_chunked(
+            "generic", ncol, nlev
+        ),
+        fp.StreamingColumnIntegralAccumulator.full_pressure_chunked(
+            "generic", ncol, nlev
+        ),
     ]
     for acc in empty_accs:
         with pytest.raises(ValueError, match="no|any vertical levels|ingested"):
@@ -2208,7 +2667,11 @@ def test_streaming_column_integral_empty_finalize_and_post_consume_guards() -> N
         surface_pressure=ps,
         axis=0,
     )
-    vvel.update(div_chunk=np.full((nlev, ncol), 1.0e-5, dtype=np.float64), k_start=0, k_stop=nlev)
+    vvel.update(
+        div_chunk=np.full((nlev, ncol), 1.0e-5, dtype=np.float64),
+        k_start=0,
+        k_stop=nlev,
+    )
     _ = vvel.finalize(consume=True)
     with pytest.raises(RuntimeError, match="consumed"):
         vvel.finalize()

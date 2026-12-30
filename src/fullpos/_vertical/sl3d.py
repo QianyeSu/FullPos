@@ -53,7 +53,9 @@ if TYPE_CHECKING:
 
 _NATIVE_SL3D_CACHE: dict[str, Any] = {}
 
-_PRESSURE_DIM_NAMES = frozenset({"isobaricInPa", "isobaricInhPa", "plev", "pressure", "level", "z"})
+_PRESSURE_DIM_NAMES = frozenset(
+    {"isobaricInPa", "isobaricInhPa", "plev", "pressure", "level", "z"}
+)
 _VERTICAL_DIM_CANDIDATES = (
     *_HYBRID_DIM_CANDIDATES,
     "isobaricInPa",
@@ -109,7 +111,9 @@ _VALID_BOUNDS: dict[str, str] = {
     "nan": "nan",
     "mask": "nan",
 }
-_QM_METHODS = frozenset({"cubic_qm", "laitriqm3d", "vspcqm", "laitvspcqm", "weno", "laitri_weno"})
+_QM_METHODS = frozenset(
+    {"cubic_qm", "laitriqm3d", "vspcqm", "laitvspcqm", "weno", "laitri_weno"}
+)
 
 
 def _native_sl3d(name: str):
@@ -128,7 +132,9 @@ def _native_sl3d(name: str):
     return fn
 
 
-def _normalize_method(method: str, stencil: str | None = None) -> tuple[str, str | None]:
+def _normalize_method(
+    method: str, stencil: str | None = None
+) -> tuple[str, str | None]:
     key = str(method).strip().lower().replace("-", "_")
     resolved = _VALID_METHODS.get(key)
     if resolved is None:
@@ -139,7 +145,17 @@ def _normalize_method(method: str, stencil: str | None = None) -> tuple[str, str
     if stencil is None:
         return resolved
     st_key = str(stencil).strip().lower().replace("-", "_")
-    if st_key not in {"full", "full64", "64", "tensor", "compact", "compact32", "32", "56", "openifs"}:
+    if st_key not in {
+        "full",
+        "full64",
+        "64",
+        "tensor",
+        "compact",
+        "compact32",
+        "32",
+        "56",
+        "openifs",
+    }:
         raise ValueError(f"stencil must be 'full' or 'compact', got {stencil!r}")
     return resolved[0], st_key
 
@@ -148,7 +164,9 @@ def _normalize_bounds(bounds: str) -> str:
     key = str(bounds).strip().lower().replace("-", "_")
     resolved = _VALID_BOUNDS.get(key)
     if resolved is None:
-        raise ValueError(f"bounds must be 'clamp', 'extrapolate', or 'nan'; got {bounds!r}")
+        raise ValueError(
+            f"bounds must be 'clamp', 'extrapolate', or 'nan'; got {bounds!r}"
+        )
     return resolved
 
 
@@ -195,14 +213,18 @@ def _prepare_regular_axis_meta(
         lons = lons[::-1]
 
     drop_seam = False
-    if lons.size >= 3 and np.isclose(abs(lons[-1] - lons[0]), 360.0, rtol=0.0, atol=1.0e-5):
+    if lons.size >= 3 and np.isclose(
+        abs(lons[-1] - lons[0]), 360.0, rtol=0.0, atol=1.0e-5
+    ):
         drop_seam = True
         lons = lons[:-1]
 
     if lons.size >= 2:
         expected_step = 360.0 / float(lons.size)
         if not np.allclose(np.diff(lons), expected_step, rtol=1.0e-4, atol=1.0e-4):
-            raise ValueError("regular source longitudes must be uniformly spaced over 360 degrees")
+            raise ValueError(
+                "regular source longitudes must be uniformly spaced over 360 degrees"
+            )
 
     lon0_deg = float(lons[0])
     if abs(lon0_deg) <= 1.0e-12:
@@ -210,7 +232,16 @@ def _prepare_regular_axis_meta(
     lon0_rad = math.radians(lon0_deg)
     src_lats_rad = np.ascontiguousarray(np.deg2rad(lats), dtype=np.float64)
     nloen_i32 = np.full(lats.size, lons.size, dtype=np.int32)
-    return lat_reversed, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32, int(lats.size), int(lons.size)
+    return (
+        lat_reversed,
+        flip_lon,
+        drop_seam,
+        src_lats_rad,
+        lon0_rad,
+        nloen_i32,
+        int(lats.size),
+        int(lons.size),
+    )
 
 
 def _prepare_grid_meta(
@@ -225,7 +256,9 @@ def _prepare_grid_meta(
     """Return `(is_packed, lat_reversed, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32)`."""
     if source_lats is not None or source_lons is not None:
         if source_lats is None or source_lons is None:
-            raise ValueError("pass both source_lats and source_lons for custom regular grids")
+            raise ValueError(
+                "pass both source_lats and source_lons for custom regular grids"
+            )
         lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32, _, _ = (
             _prepare_regular_axis_meta(
                 np.asarray(source_lats, dtype=np.float64),
@@ -256,12 +289,31 @@ def _prepare_grid_meta(
         elif horiz_dims is not None and len(horiz_dims) == 2:
             lat_dim, lon_dim = horiz_dims
             if lat_dim in reference_da.coords and lon_dim in reference_da.coords:
-                lat_vals = np.asarray(reference_da.coords[lat_dim].values, dtype=np.float64)
-                lon_vals = np.asarray(reference_da.coords[lon_dim].values, dtype=np.float64)
-                lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32, _, _ = (
-                    _prepare_regular_axis_meta(lat_vals, lon_vals)
+                lat_vals = np.asarray(
+                    reference_da.coords[lat_dim].values, dtype=np.float64
                 )
-                return False, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32
+                lon_vals = np.asarray(
+                    reference_da.coords[lon_dim].values, dtype=np.float64
+                )
+                (
+                    lat_rev,
+                    flip_lon,
+                    drop_seam,
+                    src_lats_rad,
+                    lon0_rad,
+                    nloen_i32,
+                    _,
+                    _,
+                ) = _prepare_regular_axis_meta(lat_vals, lon_vals)
+                return (
+                    False,
+                    lat_rev,
+                    flip_lon,
+                    drop_seam,
+                    src_lats_rad,
+                    lon0_rad,
+                    nloen_i32,
+                )
 
     if parsed is None:
         raise ValueError(
@@ -277,11 +329,15 @@ def _prepare_grid_meta(
         if reference_da is not None and horiz_dims is not None and len(horiz_dims) == 2:
             lat_dim, lon_dim = horiz_dims
             if lat_dim in reference_da.coords:
-                coord_lats = np.asarray(reference_da.coords[lat_dim].values, dtype=np.float64)
+                coord_lats = np.asarray(
+                    reference_da.coords[lat_dim].values, dtype=np.float64
+                )
                 if coord_lats.size == parsed.nlat:
                     lats_deg = coord_lats
             if lon_dim in reference_da.coords:
-                coord_lons = np.asarray(reference_da.coords[lon_dim].values, dtype=np.float64)
+                coord_lons = np.asarray(
+                    reference_da.coords[lon_dim].values, dtype=np.float64
+                )
                 if coord_lons.size in (parsed.nlon, parsed.nlon + 1):
                     lons_deg = coord_lons
         lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32, _, _ = (
@@ -295,21 +351,37 @@ def _prepare_grid_meta(
         flip_lon = False
         drop_seam = False
         lon0_rad = 0.0
-        if not parsed.is_reduced and reference_da is not None and horiz_dims is not None and len(horiz_dims) == 2:
+        if (
+            not parsed.is_reduced
+            and reference_da is not None
+            and horiz_dims is not None
+            and len(horiz_dims) == 2
+        ):
             lat_dim, lon_dim = horiz_dims
             if lat_dim in reference_da.coords:
-                coord_lats = np.asarray(reference_da.coords[lat_dim].values, dtype=np.float64)
-                if coord_lats.size == parsed.nlat and coord_lats.size >= 2 and coord_lats[1] > coord_lats[0]:
+                coord_lats = np.asarray(
+                    reference_da.coords[lat_dim].values, dtype=np.float64
+                )
+                if (
+                    coord_lats.size == parsed.nlat
+                    and coord_lats.size >= 2
+                    and coord_lats[1] > coord_lats[0]
+                ):
                     lat_rev = True
                     lats_deg = coord_lats
             if lon_dim in reference_da.coords:
-                coord_lons = np.asarray(reference_da.coords[lon_dim].values, dtype=np.float64)
+                coord_lons = np.asarray(
+                    reference_da.coords[lon_dim].values, dtype=np.float64
+                )
                 if coord_lons.size >= 2:
                     if coord_lons[1] < coord_lons[0]:
                         flip_lon = True
                         coord_lons = coord_lons[::-1]
                     if coord_lons.size >= 3 and np.isclose(
-                        abs(coord_lons[-1] - coord_lons[0]), 360.0, rtol=0.0, atol=1.0e-5
+                        abs(coord_lons[-1] - coord_lons[0]),
+                        360.0,
+                        rtol=0.0,
+                        atol=1.0e-5,
                     ):
                         drop_seam = True
                         coord_lons = coord_lons[:-1]
@@ -318,14 +390,24 @@ def _prepare_grid_meta(
                         lon0_rad = math.radians(lon0_deg)
         src_lats_rad = np.ascontiguousarray(np.deg2rad(lats_deg), dtype=np.float64)
         nloen_i32 = _native_pl_i32(parsed)
-        return parsed.is_reduced, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32
+        return (
+            parsed.is_reduced,
+            lat_rev,
+            flip_lon,
+            drop_seam,
+            src_lats_rad,
+            lon0_rad,
+            nloen_i32,
+        )
 
     raise ValueError(
         f"3D Semi-Lagrangian interpolation supports Gaussian (F*/N*/O*) and regular lat-lon (LL*) grids, got {type(parsed).__name__}"
     )
 
 
-def _apply_lon_slice_if_needed(arr: np.ndarray, flip_lon: bool, drop_seam: bool) -> np.ndarray:
+def _apply_lon_slice_if_needed(
+    arr: np.ndarray, flip_lon: bool, drop_seam: bool
+) -> np.ndarray:
     if flip_lon:
         arr = arr[..., ::-1]
     if drop_seam:
@@ -376,7 +458,9 @@ def _find_labeled_dims(
             if d not in horiz_dims and str(d).lower() not in _NON_VERTICAL_BATCH_DIMS
         ]
         if not remaining:
-            raise ValueError(f"cannot infer vertical dimension from DataArray dims {dims}")
+            raise ValueError(
+                f"cannot infer vertical dimension from DataArray dims {dims}"
+            )
         vert_dim = remaining[-1]
 
     batch_dims = tuple(d for d in dims if d != vert_dim and d not in horiz_dims)
@@ -390,7 +474,9 @@ def _resolve_da_labeled_dims(
     two_dimensional: bool,
 ) -> tuple[xr.DataArray, tuple[str, ...], str, tuple[str, ...], bool]:
     try:
-        batch_dims, vert_dim, horiz_dims = _find_labeled_dims(da, is_packed_hint=is_packed_hint)
+        batch_dims, vert_dim, horiz_dims = _find_labeled_dims(
+            da, is_packed_hint=is_packed_hint
+        )
         return da, batch_dims, vert_dim, horiz_dims, False
     except ValueError:
         if not two_dimensional:
@@ -472,7 +558,9 @@ def _resolve_vertical_spec(
     has_ab = ak is not None or bk is not None or hybrid_coefficients is not None
     has_sp = sp is not None or surface_pressure is not None
     if levels is not None and has_ab:
-        raise ValueError("specify either pressure `levels` or hybrid `(ak, bk)`, not both")
+        raise ValueError(
+            "specify either pressure `levels` or hybrid `(ak, bk)`, not both"
+        )
 
     if vc == "auto":
         if has_ab or has_sp:
@@ -480,16 +568,24 @@ def _resolve_vertical_spec(
         elif levels is not None:
             vc = "pressure"
         elif reference_da is not None and vert_dim is not None:
-            coord_obj = reference_da.coords.get(vert_dim) if vert_dim in reference_da.coords else None
-            is_explicit_hybrid_dim = vert_dim in {"hybrid", "model_level", "ml", "eta"} or (
-                coord_obj is not None and _is_cf_hybrid_coord(coord_obj)
+            coord_obj = (
+                reference_da.coords.get(vert_dim)
+                if vert_dim in reference_da.coords
+                else None
             )
+            is_explicit_hybrid_dim = vert_dim in {
+                "hybrid",
+                "model_level",
+                "ml",
+                "eta",
+            } or (coord_obj is not None and _is_cf_hybrid_coord(coord_obj))
             has_hybrid_ctx = "GRIB_pv" in reference_da.attrs or (
                 dataset is not None
                 and _find_hybrid_dim(reference_da) == vert_dim
                 and (
                     _dataset_has_hybrid_coeffs(dataset)
-                    or _find_surface_pressure_in_dataset(dataset, vertical_dim=vert_dim) is not None
+                    or _find_surface_pressure_in_dataset(dataset, vertical_dim=vert_dim)
+                    is not None
                 )
             )
             if is_explicit_hybrid_dim or has_hybrid_ctx:
@@ -508,19 +604,30 @@ def _resolve_vertical_spec(
     if vc == "pressure":
         if levels is not None:
             lev_arr = pressure_array_in_pa(levels, ravel=True)
-        elif reference_da is not None and vert_dim is not None and vert_dim in reference_da.coords:
+        elif (
+            reference_da is not None
+            and vert_dim is not None
+            and vert_dim in reference_da.coords
+        ):
             lev_arr = pressure_coord_in_pa(reference_da.coords[vert_dim], vert_dim)
         else:
             raise ValueError("pressure vertical coordinate requires `levels`")
         return "pressure", lev_arr, None, None, None
 
     # Hybrid mode
-    expected_half = None if reference_da is None or vert_dim is None else reference_da.sizes[vert_dim] + 1
+    expected_half = (
+        None
+        if reference_da is None or vert_dim is None
+        else reference_da.sizes[vert_dim] + 1
+    )
     if hybrid_coefficients is not None:
         if ak is not None or bk is not None:
             raise ValueError("pass either (ak, bk) or hybrid_coefficients, not both")
         ak_arr, bk_arr = _parse_hybrid_coeffs(
-            hybrid_coefficients, min_len=1, allow_path=False, expected_half_levels=expected_half
+            hybrid_coefficients,
+            min_len=1,
+            allow_path=False,
+            expected_half_levels=expected_half,
         )
     elif ak is not None or bk is not None:
         if ak is None or bk is None:
@@ -534,7 +641,9 @@ def _resolve_vertical_spec(
             expected_half_levels=expected_half,
         )
         if resolved is None:
-            raise ValueError("hybrid vertical coordinate requires ak and bk (or hybrid_coefficients / GRIB_pv / CF formula_terms)")
+            raise ValueError(
+                "hybrid vertical coordinate requires ak and bk (or hybrid_coefficients / GRIB_pv / CF formula_terms)"
+            )
         ak_arr, bk_arr = resolved
 
     sp_obj = sp if sp is not None else surface_pressure
@@ -576,14 +685,22 @@ def _align_sp_array(
             arr = sub_obj.transpose(*horiz_dims).values
         elif set(sp_dims) == set(expected_sp_order):
             arr = sub_obj.transpose(*expected_sp_order).values
-        elif set(horiz_dims).issubset(sp_dims) and set(sp_dims).issubset(expected_sp_order):
+        elif set(horiz_dims).issubset(sp_dims) and set(sp_dims).issubset(
+            expected_sp_order
+        ):
             ordered = tuple(d for d in expected_sp_order if d in sp_dims)
             arr_ordered = sub_obj.transpose(*ordered).values
             horiz_shape = tuple(sub_obj.sizes[d] for d in horiz_dims)
-            expand_shape = tuple(
-                batch_shape[i] if batch_dims[i] in sp_dims else 1 for i in range(len(batch_dims))
-            ) + horiz_shape
-            arr = np.broadcast_to(arr_ordered.reshape(expand_shape), batch_shape + horiz_shape)
+            expand_shape = (
+                tuple(
+                    batch_shape[i] if batch_dims[i] in sp_dims else 1
+                    for i in range(len(batch_dims))
+                )
+                + horiz_shape
+            )
+            arr = np.broadcast_to(
+                arr_ordered.reshape(expand_shape), batch_shape + horiz_shape
+            )
         else:
             arr = sub_obj.values
         sp_vals = np.exp(arr) if is_lnsp else np.asarray(arr)
@@ -593,7 +710,9 @@ def _align_sp_array(
                 scale_dt = np.float32 if sp_vals.dtype == np.float32 else np.float64
                 sp_vals = sp_vals * np.asarray(scale, dtype=scale_dt)
         if len(batch_dims) > 1 and sp_vals.ndim > len(horiz_dims):
-            sp_vals = sp_vals.reshape((_prod(batch_shape),) + sp_vals.shape[len(batch_dims) :])
+            sp_vals = sp_vals.reshape(
+                (_prod(batch_shape),) + sp_vals.shape[len(batch_dims) :]
+            )
     assert sp_vals is not None
     return _apply_lon_slice_if_needed(sp_vals, flip_lon, drop_seam)
 
@@ -642,7 +761,11 @@ def _align_broadcast_query_coords(
         for cname, cval in b_da.coords.items():
             cname_s = str(cname)
             if cname_s not in da_coords and all(d in da_dims for d in cval.dims):
-                da_coords[cname_s] = (tuple(str(d) for d in cval.dims), cval.values, dict(cval.attrs))
+                da_coords[cname_s] = (
+                    tuple(str(d) for d in cval.dims),
+                    cval.values,
+                    dict(cval.attrs),
+                )
 
     aligned_arrs: list[np.ndarray | None] = [None, None, None]
     for (idx, _), b_da in zip(da_items, bcast_das, strict=False):
@@ -650,9 +773,15 @@ def _align_broadcast_query_coords(
     for idx, arr in np_items:
         aligned_arrs[idx] = arr
 
-    assert aligned_arrs[0] is not None and aligned_arrs[1] is not None and aligned_arrs[2] is not None
+    assert (
+        aligned_arrs[0] is not None
+        and aligned_arrs[1] is not None
+        and aligned_arrs[2] is not None
+    )
     if np_items:
-        lat_b, lon_b, lev_b = np.broadcast_arrays(aligned_arrs[0], aligned_arrs[1], aligned_arrs[2])
+        lat_b, lon_b, lev_b = np.broadcast_arrays(
+            aligned_arrs[0], aligned_arrs[1], aligned_arrs[2]
+        )
         q_shape = lat_b.shape
         if q_shape != da_shape:
             da_dims_out: tuple[str, ...] | None = None
@@ -667,7 +796,9 @@ def _align_broadcast_query_coords(
     return q_shape, lat_b, lon_b, lev_b, da_dims_out, da_coords
 
 
-def _broadcast_query_coords(lat, lon, level) -> tuple[tuple[int, ...], np.ndarray, np.ndarray, np.ndarray]:
+def _broadcast_query_coords(
+    lat, lon, level
+) -> tuple[tuple[int, ...], np.ndarray, np.ndarray, np.ndarray]:
     q_shape, lat_b, lon_b, lev_b, _, _ = _align_broadcast_query_coords(lat, lon, level)
     lat_rad = np.ascontiguousarray(np.deg2rad(lat_b.reshape(-1)), dtype=np.float64)
     lon_rad = np.ascontiguousarray(np.deg2rad(lon_b.reshape(-1)), dtype=np.float64)
@@ -714,8 +845,8 @@ def _build_query_coords(
     default_dims: tuple[str, ...],
     include_point_coords: bool = True,
 ) -> tuple[tuple[str, ...], dict[str, Any]]:
-    aligned_shape, lat_b, lon_b, lev_b, da_dims, da_coords = _align_broadcast_query_coords(
-        lat, lon, level
+    aligned_shape, lat_b, lon_b, lev_b, da_dims, da_coords = (
+        _align_broadcast_query_coords(lat, lon, level)
     )
     if da_dims is not None and aligned_shape == q_shape:
         q_dims = da_dims
@@ -780,9 +911,15 @@ def _resolve_sl3d_batches(
             exclude_dims=exclude_dims,
         )
         if lead_chunks:
-            selections = list(_leading_chunk_selections(ref_da, vertical_dim=vert_dim, chunks=lead_chunks))
+            selections = list(
+                _leading_chunk_selections(
+                    ref_da, vertical_dim=vert_dim, chunks=lead_chunks
+                )
+            )
 
-    q_explicit = int(chunk_size) if chunk_size is not None and int(chunk_size) > 0 else None
+    q_explicit = (
+        int(chunk_size) if chunk_size is not None and int(chunk_size) > 0 else None
+    )
     itemsize = np.dtype(ref_da.dtype).itemsize if hasattr(ref_da, "dtype") else 8
     nlev = int(ref_da.sizes[vert_dim])
     q_batch = _resolve_col_batch_size(
@@ -803,7 +940,9 @@ def _normalize_vetah(vetah) -> np.ndarray | None:
     raw = vetah.values if is_dataarray(vetah) else vetah
     arr = np.asarray(raw, dtype=np.float64)
     if arr.ndim != 1:
-        raise ValueError(f"vetah must be a 1D array of half-level coordinates, got shape {arr.shape}")
+        raise ValueError(
+            f"vetah must be a 1D array of half-level coordinates, got shape {arr.shape}"
+        )
     return np.ascontiguousarray(arr, dtype=np.float64)
 
 
@@ -851,7 +990,11 @@ class _Sl3dTargetArgs:
     has_query_level: bool = True
 
     def native_tail(
-        self, batched: bool, su: np.ndarray | None, sv: np.ndarray | None, sw: np.ndarray | None
+        self,
+        batched: bool,
+        su: np.ndarray | None,
+        sv: np.ndarray | None,
+        sw: np.ndarray | None,
     ) -> tuple[Any, ...]:
         return (
             self.method,
@@ -889,7 +1032,9 @@ def _sl3d_budget_ctx(
     return resource_budget(budget, max_mem=max_mem, policy=policy)
 
 
-def _prepare_comad_input(val: Any, q_shape: tuple[int, ...], name: str) -> np.ndarray | None:
+def _prepare_comad_input(
+    val: Any, q_shape: tuple[int, ...], name: str
+) -> np.ndarray | None:
     if val is None:
         return None
     if not is_dataarray(val) and np.ndim(val) == 0:
@@ -984,7 +1129,9 @@ def _reduce_query_two_dimensional(
     if not (two_dimensional and has_query_level):
         return lat, lon, level, stddis_u, stddis_v, stddis_w, raw_q_shape, t_ax
     rem_axes = [ax for ax in range(len(raw_q_shape)) if ax != t_ax]
-    v_2d_ax = _resolve_vertical_query_axis(lat, lon, level, raw_q_shape, exclude_axis=t_ax)
+    v_2d_ax = _resolve_vertical_query_axis(
+        lat, lon, level, raw_q_shape, exclude_axis=t_ax
+    )
     if v_2d_ax is None and rem_axes:
         lev_raw = level.values if is_dataarray(level) else np.asarray(level)
         lev_pad = (1,) * (len(raw_q_shape) - np.ndim(lev_raw)) + np.shape(lev_raw)
@@ -1046,11 +1193,17 @@ def _validate_out_array_buffer(
     expected_dtype: np.dtype[Any],
 ) -> np.ndarray:
     if not isinstance(out, np.ndarray):
-        raise TypeError(f"out must be a contiguous ndarray buffer, got {type(out).__name__!r}")
+        raise TypeError(
+            f"out must be a contiguous ndarray buffer, got {type(out).__name__!r}"
+        )
     if out.shape != expected_shape:
-        raise ValueError(f"out shape {out.shape} does not match expected shape {expected_shape}")
+        raise ValueError(
+            f"out shape {out.shape} does not match expected shape {expected_shape}"
+        )
     if out.dtype != expected_dtype:
-        raise ValueError(f"out dtype {out.dtype} does not match expected dtype {expected_dtype}")
+        raise ValueError(
+            f"out dtype {out.dtype} does not match expected dtype {expected_dtype}"
+        )
     if not out.flags.c_contiguous:
         raise ValueError("out buffer must be C-contiguous")
     if not out.flags.writeable:
@@ -1095,7 +1248,9 @@ def _resolve_conserving_target(
 
     nlev_out = int(q_shape[v_axis])
     if nlev_out < 1:
-        raise ValueError(f"conserve_vertical=True requires nlev_out >= 1, got {nlev_out}")
+        raise ValueError(
+            f"conserve_vertical=True requires nlev_out >= 1, got {nlev_out}"
+        )
     if vetah_arr is not None and vetah_arr.size != nlev_out + 1:
         raise ValueError(
             f"vetah length {vetah_arr.size} does not match nlev_out + 1 ({nlev_out + 1})"
@@ -1113,9 +1268,15 @@ def _reorder_query_for_vertical(
     if v_axis is None or v_axis == 0:
         return qlat_rad, qlon_rad, qlev_flat, q_shape
     moved_shape = (q_shape[v_axis],) + q_shape[:v_axis] + q_shape[v_axis + 1 :]
-    la = np.ascontiguousarray(np.moveaxis(qlat_rad.reshape(q_shape), v_axis, 0)).reshape(-1)
-    lo = np.ascontiguousarray(np.moveaxis(qlon_rad.reshape(q_shape), v_axis, 0)).reshape(-1)
-    lv = np.ascontiguousarray(np.moveaxis(qlev_flat.reshape(q_shape), v_axis, 0)).reshape(-1)
+    la = np.ascontiguousarray(
+        np.moveaxis(qlat_rad.reshape(q_shape), v_axis, 0)
+    ).reshape(-1)
+    lo = np.ascontiguousarray(
+        np.moveaxis(qlon_rad.reshape(q_shape), v_axis, 0)
+    ).reshape(-1)
+    lv = np.ascontiguousarray(
+        np.moveaxis(qlev_flat.reshape(q_shape), v_axis, 0)
+    ).reshape(-1)
     return la, lo, lv, moved_shape
 
 
@@ -1178,15 +1339,21 @@ def apply_qm_limiter(
         orig_shape = field.shape
         if dim is not None:
             if dim not in orig_dims:
-                raise ValueError(f"vertical dim {dim!r} not found in DataArray dims {orig_dims}")
+                raise ValueError(
+                    f"vertical dim {dim!r} not found in DataArray dims {orig_dims}"
+                )
             v_dim = dim
         else:
-            inferred = _find_first_dim(tuple(str(d) for d in orig_dims), _VERTICAL_DIM_CANDIDATES)
+            inferred = _find_first_dim(
+                tuple(str(d) for d in orig_dims), _VERTICAL_DIM_CANDIDATES
+            )
             if inferred is not None:
                 v_dim = inferred
             else:
                 if axis < -field.ndim or axis >= field.ndim:
-                    raise ValueError(f"axis {axis} out of bounds for {field.ndim}D DataArray")
+                    raise ValueError(
+                        f"axis {axis} out of bounds for {field.ndim}D DataArray"
+                    )
                 v_dim = str(orig_dims[axis])
         v_axis = orig_dims.index(v_dim)
         f_arr = np.asarray(field.values)
@@ -1199,7 +1366,9 @@ def apply_qm_limiter(
             else:
                 arr = np.asarray(b)
             if arr.shape != orig_shape:
-                raise ValueError(f"{name} shape {arr.shape} does not match field shape {orig_shape}")
+                raise ValueError(
+                    f"{name} shape {arr.shape} does not match field shape {orig_shape}"
+                )
             return arr
 
         min_arr = _extract_bound(field_min, "field_min")
@@ -1216,13 +1385,21 @@ def apply_qm_limiter(
             raise ValueError(f"axis {axis} out of bounds for {f_arr.ndim}D array")
         v_axis = axis % f_arr.ndim
         if min_arr.shape != f_arr.shape:
-            raise ValueError(f"field_min shape {min_arr.shape} does not match field shape {f_arr.shape}")
+            raise ValueError(
+                f"field_min shape {min_arr.shape} does not match field shape {f_arr.shape}"
+            )
         if max_arr.shape != f_arr.shape:
-            raise ValueError(f"field_max shape {max_arr.shape} does not match field shape {f_arr.shape}")
+            raise ValueError(
+                f"field_max shape {max_arr.shape} does not match field shape {f_arr.shape}"
+            )
 
     target_dtype = (
         np.float32
-        if (f_arr.dtype == np.float32 and min_arr.dtype == np.float32 and max_arr.dtype == np.float32)
+        if (
+            f_arr.dtype == np.float32
+            and min_arr.dtype == np.float32
+            and max_arr.dtype == np.float32
+        )
         else np.float64
     )
 
@@ -1234,7 +1411,9 @@ def apply_qm_limiter(
     nlev = int(moved_shape[0])
     ncol = _prod(moved_shape[1:]) if len(moved_shape) > 1 else 1
     if nlev < 1 or ncol < 1:
-        raise ValueError(f"field vertical and horizontal dimensions must be non-empty, got shape {f_arr.shape}")
+        raise ValueError(
+            f"field vertical and horizontal dimensions must be non-empty, got shape {f_arr.shape}"
+        )
 
     f_2d = np.ascontiguousarray(f_moved, dtype=target_dtype).reshape(nlev, ncol)
     min_2d = np.ascontiguousarray(min_moved, dtype=target_dtype).reshape(nlev, ncol)
@@ -1242,7 +1421,9 @@ def apply_qm_limiter(
 
     with scoped_threads(num_threads):
         fn = _native_sl3d("sl3d_apply_qm_limiter")
-        limited_2d = np.asarray(fn(f_2d, min_2d, max_2d, vetah_arr, bool(conserve_vertical)))
+        limited_2d = np.asarray(
+            fn(f_2d, min_2d, max_2d, vetah_arr, bool(conserve_vertical))
+        )
 
     limited_moved = limited_2d.reshape(moved_shape)
     out_arr = (
@@ -1257,8 +1438,13 @@ def apply_qm_limiter(
     xr = import_xarray()
     attrs = dict(field.attrs) if keep_attrs else {}
     if keep_attrs:
-        attrs = append_history(attrs, f"fullpos apply_qm_limiter conserve_vertical={bool(conserve_vertical)}")
-    return xr.DataArray(out_arr, dims=field.dims, coords=field.coords, name=field.name, attrs=attrs)
+        attrs = append_history(
+            attrs,
+            f"fullpos apply_qm_limiter conserve_vertical={bool(conserve_vertical)}",
+        )
+    return xr.DataArray(
+        out_arr, dims=field.dims, coords=field.coords, name=field.name, attrs=attrs
+    )
 
 
 def _eval_query_chunks_single(
@@ -1275,12 +1461,16 @@ def _eval_query_chunks_single(
     stddis_w: np.ndarray | None = None,
 ) -> np.ndarray:
     if q_batch >= q_size or q_size == 0:
-        return np.asarray(run_fn(qlat_rad, qlon_rad, qlev_flat, stddis_u, stddis_v, stddis_w))
+        return np.asarray(
+            run_fn(qlat_rad, qlon_rad, qlev_flat, stddis_u, stddis_v, stddis_w)
+        )
     if nlev_out is not None:
         ncol_out = q_size // nlev_out
         col_batch = max(1, q_batch // nlev_out)
         if col_batch >= ncol_out or ncol_out <= 1:
-            return np.asarray(run_fn(qlat_rad, qlon_rad, qlev_flat, stddis_u, stddis_v, stddis_w))
+            return np.asarray(
+                run_fn(qlat_rad, qlon_rad, qlev_flat, stddis_u, stddis_v, stddis_w)
+            )
         la_2d = qlat_rad.reshape(nlev_out, ncol_out)
         lo_2d = qlon_rad.reshape(nlev_out, ncol_out)
         lv_2d = qlev_flat.reshape(nlev_out, ncol_out)
@@ -1292,9 +1482,15 @@ def _eval_query_chunks_single(
                     np.ascontiguousarray(la_2d[:, c0:c1]).reshape(-1),
                     np.ascontiguousarray(lo_2d[:, c0:c1]).reshape(-1),
                     np.ascontiguousarray(lv_2d[:, c0:c1]).reshape(-1),
-                    _slice_comad_flat(stddis_u, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1),
-                    _slice_comad_flat(stddis_v, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1),
-                    _slice_comad_flat(stddis_w, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1),
+                    _slice_comad_flat(
+                        stddis_u, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1
+                    ),
+                    _slice_comad_flat(
+                        stddis_v, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1
+                    ),
+                    _slice_comad_flat(
+                        stddis_w, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1
+                    ),
                 )
             )
             parts.append(res.reshape(res.shape[:-1] + (nlev_out, c1 - c0)))
@@ -1332,12 +1528,20 @@ def _eval_query_chunks_many(
     stddis_w: np.ndarray | None = None,
 ) -> list[np.ndarray]:
     if q_batch >= q_size or q_size == 0:
-        return [np.asarray(r) for r in run_fn(qlat_rad, qlon_rad, qlev_flat, stddis_u, stddis_v, stddis_w)]
+        return [
+            np.asarray(r)
+            for r in run_fn(qlat_rad, qlon_rad, qlev_flat, stddis_u, stddis_v, stddis_w)
+        ]
     if nlev_out is not None:
         ncol_out = q_size // nlev_out
         col_batch = max(1, q_batch // nlev_out)
         if col_batch >= ncol_out or ncol_out <= 1:
-            return [np.asarray(r) for r in run_fn(qlat_rad, qlon_rad, qlev_flat, stddis_u, stddis_v, stddis_w)]
+            return [
+                np.asarray(r)
+                for r in run_fn(
+                    qlat_rad, qlon_rad, qlev_flat, stddis_u, stddis_v, stddis_w
+                )
+            ]
         la_2d = qlat_rad.reshape(nlev_out, ncol_out)
         lo_2d = qlon_rad.reshape(nlev_out, ncol_out)
         lv_2d = qlev_flat.reshape(nlev_out, ncol_out)
@@ -1348,9 +1552,15 @@ def _eval_query_chunks_many(
                 np.ascontiguousarray(la_2d[:, c0:c1]).reshape(-1),
                 np.ascontiguousarray(lo_2d[:, c0:c1]).reshape(-1),
                 np.ascontiguousarray(lv_2d[:, c0:c1]).reshape(-1),
-                _slice_comad_flat(stddis_u, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1),
-                _slice_comad_flat(stddis_v, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1),
-                _slice_comad_flat(stddis_w, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1),
+                _slice_comad_flat(
+                    stddis_u, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1
+                ),
+                _slice_comad_flat(
+                    stddis_v, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1
+                ),
+                _slice_comad_flat(
+                    stddis_w, nlev_out=nlev_out, ncol_out=ncol_out, c0=c0, c1=c1
+                ),
             )
             for vi, arr_chunk in enumerate(res_list):
                 arr = np.asarray(arr_chunk)
@@ -1366,7 +1576,9 @@ def _eval_query_chunks_many(
         su_c = _slice_comad_flat(stddis_u, q0=q0, q1=q1)
         sv_c = _slice_comad_flat(stddis_v, q0=q0, q1=q1)
         sw_c = _slice_comad_flat(stddis_w, q0=q0, q1=q1)
-        for vi, arr_chunk in enumerate(run_fn(qlat_rad[q0:q1], qlon_rad[q0:q1], qlev_flat[q0:q1], su_c, sv_c, sw_c)):
+        for vi, arr_chunk in enumerate(
+            run_fn(qlat_rad[q0:q1], qlon_rad[q0:q1], qlev_flat[q0:q1], su_c, sv_c, sw_c)
+        ):
             per_var[vi].append(np.asarray(arr_chunk))
     return [np.concatenate(parts, axis=-1) for parts in per_var]
 
@@ -1458,9 +1670,13 @@ def interpolate_3d_points(
         if two_dimensional:
             level = 0.0
         else:
-            raise ValueError("level is required unless two_dimensional=True on a 2D surface field")
+            raise ValueError(
+                "level is required unless two_dimensional=True on a 2D surface field"
+            )
     if bool(conserve_vertical) and bool(two_dimensional):
-        raise ValueError("two_dimensional=True cannot be combined with conserve_vertical=True")
+        raise ValueError(
+            "two_dimensional=True cannot be combined with conserve_vertical=True"
+        )
     if bool(add) and out is None:
         raise ValueError("add=True requires an output accumulator `out`")
     if bool(comad) and norm_method != "linear":
@@ -1468,16 +1684,18 @@ def interpolate_3d_points(
             "comad=True is only supported with linear ('linear', 'laitli', or 'laitlif') interpolation"
         )
 
-    eff_lat, eff_lon, eff_level, eff_su, eff_sv, eff_sw, _, _ = _reduce_query_two_dimensional(
-        lat,
-        lon,
-        level,
-        stddis_u,
-        stddis_v,
-        stddis_w,
-        two_dimensional=bool(two_dimensional),
-        has_query_level=has_query_level,
-        t_ax=None,
+    eff_lat, eff_lon, eff_level, eff_su, eff_sv, eff_sw, _, _ = (
+        _reduce_query_two_dimensional(
+            lat,
+            lon,
+            level,
+            stddis_u,
+            stddis_v,
+            stddis_w,
+            two_dimensional=bool(two_dimensional),
+            has_query_level=has_query_level,
+            t_ax=None,
+        )
     )
     return _interpolate_3d_points_impl(
         data,
@@ -1566,7 +1784,9 @@ def _interpolate_3d_points_impl(
     policy: Any,
     has_query_level: bool = True,
 ):
-    q_shape, qlat_rad, qlon_rad, qlev_flat = _broadcast_query_coords(eff_lat, eff_lon, eff_level)
+    q_shape, qlat_rad, qlon_rad, qlev_flat = _broadcast_query_coords(
+        eff_lat, eff_lon, eff_level
+    )
     su_nd = _prepare_comad_input(stddis_u, q_shape, "stddis_u")
     sv_nd = _prepare_comad_input(stddis_v, q_shape, "stddis_v")
     sw_nd = _prepare_comad_input(stddis_w, q_shape, "stddis_w")
@@ -1587,7 +1807,10 @@ def _interpolate_3d_points_impl(
     sv_flat = _reorder_comad_for_vertical(sv_nd, v_axis)
     sw_flat = _reorder_comad_for_vertical(sw_nd, v_axis)
 
-    with _sl3d_budget_ctx(max_mem, budget=budget, policy=policy), scoped_threads(num_threads):
+    with (
+        _sl3d_budget_ctx(max_mem, budget=budget, policy=policy),
+        scoped_threads(num_threads),
+    ):
         if is_dataset(data) or is_dataarray(data):
             targs = _Sl3dTargetArgs(
                 lat=eff_lat,
@@ -1638,13 +1861,15 @@ def _interpolate_3d_points_impl(
 
         # Pure NumPy fast path (never imports xarray/pandas).
         arr = np.asarray(data)
-        is_packed, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32 = _prepare_grid_meta(
-            source_grid=source_grid,
-            source_lats=source_lats,
-            source_lons=source_lons,
-            source_pl=source_pl,
-            reference_da=None,
-            horiz_dims=None,
+        is_packed, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32 = (
+            _prepare_grid_meta(
+                source_grid=source_grid,
+                source_lats=source_lats,
+                source_lons=source_lons,
+                source_pl=source_pl,
+                reference_da=None,
+                horiz_dims=None,
+            )
         )
 
         promoted_2d = False
@@ -1694,10 +1919,18 @@ def _interpolate_3d_points_impl(
 
         arr = _apply_lon_slice_if_needed(arr, flip_lon, drop_seam)
         if not has_query_level and not promoted_2d:
-            raise ValueError("level is required unless two_dimensional=True on a 2D surface field")
+            raise ValueError(
+                "level is required unless two_dimensional=True on a 2D surface field"
+            )
         eff_levels = (
             np.array([0.0], dtype=np.float64)
-            if (promoted_2d and levels is None and ak is None and bk is None and hybrid_coefficients is None)
+            if (
+                promoted_2d
+                and levels is None
+                and ak is None
+                and bk is None
+                and hybrid_coefficients is None
+            )
             else levels
         )
         vc_mode, lev_arr, ak_arr, bk_arr, sp_info = _resolve_vertical_spec(
@@ -1715,7 +1948,9 @@ def _interpolate_3d_points_impl(
 
         q_size = _prod(q_shape)
         nlev_np = int(arr.shape[1 if batched else 0])
-        q_explicit = int(chunk_size) if chunk_size is not None and int(chunk_size) > 0 else None
+        q_explicit = (
+            int(chunk_size) if chunk_size is not None and int(chunk_size) > 0 else None
+        )
         q_batch = _resolve_col_batch_size(
             q_size,
             max(1, nlev_np),
@@ -1728,7 +1963,9 @@ def _interpolate_3d_points_impl(
 
         batch_shape = (arr.shape[0],) if batched else ()
         expected_shape = batch_shape + q_shape
-        expected_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        expected_dtype = (
+            np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        )
         out_arr_np: np.ndarray | None = (
             _validate_out_array_buffer(out, expected_shape, expected_dtype)
             if out is not None
@@ -1736,7 +1973,11 @@ def _interpolate_3d_points_impl(
         )
         direct_out = (
             out_arr_np
-            if (out_arr_np is not None and q_batch >= q_size and (v_axis is None or v_axis == 0))
+            if (
+                out_arr_np is not None
+                and q_batch >= q_size
+                and (v_axis is None or v_axis == 0)
+            )
             else None
         )
 
@@ -1790,7 +2031,9 @@ def _interpolate_3d_points_impl(
                     allow_lnsp=bool(sp_info[3]),
                     update_attrs=False,
                 )
-                sp_raw_v = np.asarray(sp_norm.values if is_dataarray(sp_norm) else sp_norm)
+                sp_raw_v = np.asarray(
+                    sp_norm.values if is_dataarray(sp_norm) else sp_norm
+                )
             sp_vals = _apply_lon_slice_if_needed(sp_raw_v, flip_lon, drop_seam)
             fn = _native_sl3d("sl3d_interpolate_hybrid")
             raw = _eval_query_chunks_single(
@@ -1877,7 +2120,9 @@ def _infer_is_packed_hint(source_grid, source_pl=None) -> bool | None:
     if source_pl is not None:
         return True
     if source_grid is not None and isinstance(source_grid, (GaussianGrid, str)):
-        parsed_tmp = parse_grid(source_grid) if isinstance(source_grid, str) else source_grid
+        parsed_tmp = (
+            parse_grid(source_grid) if isinstance(source_grid, str) else source_grid
+        )
         if isinstance(parsed_tmp, GaussianGrid):
             return parsed_tmp.is_reduced
     return None
@@ -1895,16 +2140,24 @@ def _apply_out_dataarray(
     xr_mod: Any,
 ):
     if out is None:
-        return xr_mod.DataArray(computed, dims=dims, coords=coords, name=name, attrs=attrs)
+        return xr_mod.DataArray(
+            computed, dims=dims, coords=coords, name=name, attrs=attrs
+        )
     if is_dataarray(out):
         if tuple(out.dims) != tuple(dims):
             raise ValueError(
                 f"out DataArray dims {tuple(out.dims)!r} do not match expected {tuple(dims)!r}"
             )
         if is_dask_array(out.data):
-            raise ValueError("out DataArray cannot be backed by a Dask array for in-place output")
+            raise ValueError(
+                "out DataArray cannot be backed by a Dask array for in-place output"
+            )
         buf = out.values
-        if buf.shape != computed.shape or buf.dtype != computed.dtype or not buf.flags.writeable:
+        if (
+            buf.shape != computed.shape
+            or buf.dtype != computed.dtype
+            or not buf.flags.writeable
+        ):
             raise ValueError(
                 f"out DataArray shape/dtype ({buf.shape}, {buf.dtype}) does not match "
                 f"expected ({computed.shape}, {computed.dtype}) or is read-only"
@@ -2005,7 +2258,9 @@ def _interpolate_3d_dataarray(
         two_dimensional=targs.two_dimensional,
     )
     if not targs.has_query_level and not promoted_2d:
-        raise ValueError("level is required unless two_dimensional=True on a 2D surface field")
+        raise ValueError(
+            "level is required unless two_dimensional=True on a 2D surface field"
+        )
     if (
         promoted_2d
         and eff_levels is None
@@ -2015,17 +2270,23 @@ def _interpolate_3d_dataarray(
     ):
         eff_levels = np.array([0.0], dtype=np.float64)
     if batch_fields is False and len(batch_dims) > 0:
-        raise ValueError(f"batch_fields=False conflicts with leading batch dims {batch_dims}")
+        raise ValueError(
+            f"batch_fields=False conflicts with leading batch dims {batch_dims}"
+        )
     if batch_fields is True and len(batch_dims) == 0:
-        raise ValueError("batch_fields=True requires at least one leading batch dimension")
+        raise ValueError(
+            "batch_fields=True requires at least one leading batch dimension"
+        )
 
-    _, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32 = _prepare_grid_meta(
-        source_grid=targs.source_grid,
-        source_lats=targs.source_lats,
-        source_lons=targs.source_lons,
-        source_pl=targs.source_pl,
-        reference_da=da,
-        horiz_dims=horiz_dims,
+    _, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32 = (
+        _prepare_grid_meta(
+            source_grid=targs.source_grid,
+            source_lats=targs.source_lats,
+            source_lons=targs.source_lons,
+            source_pl=targs.source_pl,
+            reference_da=da,
+            horiz_dims=horiz_dims,
+        )
     )
     vc_mode, lev_arr, ak_arr, bk_arr, sp_info = _resolve_vertical_spec(
         vertical_coord=targs.vertical_coord,
@@ -2113,19 +2374,21 @@ def _interpolate_3d_dataarray(
                 targs.qlat_rad,
                 targs.qlon_rad,
                 targs.qlev_flat,
-                lambda la, lo, lv, su, sv, sw, _vals=vals, _sp=sp_vals, _bat=batched, _fn=fn: _fn(
-                    _vals,
-                    nloen_i32,
-                    src_lats_rad,
-                    lon0_rad,
-                    lat_rev,
-                    ak_arr,
-                    bk_arr,
-                    _sp,
-                    la,
-                    lo,
-                    lv,
-                    *targs.native_tail(_bat, su, sv, sw),
+                lambda la, lo, lv, su, sv, sw, _vals=vals, _sp=sp_vals, _bat=batched, _fn=fn: (
+                    _fn(
+                        _vals,
+                        nloen_i32,
+                        src_lats_rad,
+                        lon0_rad,
+                        lat_rev,
+                        ak_arr,
+                        bk_arr,
+                        _sp,
+                        la,
+                        lo,
+                        lv,
+                        *targs.native_tail(_bat, su, sv, sw),
+                    )
                 ),
                 nlev_out=targs.nlev_out,
                 stddis_u=targs.stddis_u,
@@ -2142,10 +2405,9 @@ def _interpolate_3d_dataarray(
             out_arr = blk_out
         else:
             assert out_arr is not None
-            idx = (
-                tuple(selection.get(d, slice(None)) for d in batch_dims)
-                + (slice(None),) * len(targs.q_shape)
-            )
+            idx = tuple(selection.get(d, slice(None)) for d in batch_dims) + (
+                slice(None),
+            ) * len(targs.q_shape)
             out_arr[idx] = blk_out
     assert out_arr is not None
     default_q_dims = (
@@ -2203,7 +2465,10 @@ def _interpolate_3d_dataset(
     xr_mod = import_xarray()
     is_packed_hint = _infer_is_packed_hint(targs.source_grid, targs.source_pl)
     selected = _select_dataset_3d_vars(
-        ds, variables, is_packed_hint=is_packed_hint, two_dimensional=targs.two_dimensional
+        ds,
+        variables,
+        is_packed_hint=is_packed_hint,
+        two_dimensional=targs.two_dimensional,
     )
 
     ref_da, batch_dims, vert_dim, horiz_dims, promoted_2d = _resolve_da_labeled_dims(
@@ -2225,13 +2490,19 @@ def _interpolate_3d_dataset(
             if ds_work is ds:
                 ds_work = ds.copy(deep=False)
             ds_work[name] = v_da
-        if v_batch_dims != batch_dims or v_vert_dim != vert_dim or v_horiz_dims != horiz_dims:
+        if (
+            v_batch_dims != batch_dims
+            or v_vert_dim != vert_dim
+            or v_horiz_dims != horiz_dims
+        ):
             raise ValueError(
                 f"Dataset variable {name!r} dims {ds[name].dims} are incompatible with {ds[selected[0]].dims}"
             )
     ds = ds_work
     if not targs.has_query_level and not promoted_2d:
-        raise ValueError("level is required unless two_dimensional=True on a 2D surface field")
+        raise ValueError(
+            "level is required unless two_dimensional=True on a 2D surface field"
+        )
     eff_levels = targs.levels
     if (
         promoted_2d
@@ -2241,13 +2512,15 @@ def _interpolate_3d_dataset(
         and targs.hybrid_coefficients is None
     ):
         eff_levels = np.array([0.0], dtype=np.float64)
-    _, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32 = _prepare_grid_meta(
-        source_grid=targs.source_grid,
-        source_lats=targs.source_lats,
-        source_lons=targs.source_lons,
-        source_pl=targs.source_pl,
-        reference_da=ref_da,
-        horiz_dims=horiz_dims,
+    _, lat_rev, flip_lon, drop_seam, src_lats_rad, lon0_rad, nloen_i32 = (
+        _prepare_grid_meta(
+            source_grid=targs.source_grid,
+            source_lats=targs.source_lats,
+            source_lons=targs.source_lons,
+            source_pl=targs.source_pl,
+            reference_da=ref_da,
+            horiz_dims=horiz_dims,
+        )
     )
     vc_mode, lev_arr, ak_arr, bk_arr, sp_info = _resolve_vertical_spec(
         vertical_coord=targs.vertical_coord,
@@ -2334,17 +2607,19 @@ def _interpolate_3d_dataset(
                         targs.qlat_rad,
                         targs.qlon_rad,
                         targs.qlev_flat,
-                        lambda la, lo, lv, su, sv, sw, _gv=group_vals, _pm=press_many: _pm(
-                            _gv,
-                            nloen_i32,
-                            src_lats_rad,
-                            lon0_rad,
-                            lat_rev,
-                            lev_arr,
-                            la,
-                            lo,
-                            lv,
-                            *targs.native_tail(batched_flag, su, sv, sw),
+                        lambda la, lo, lv, su, sv, sw, _gv=group_vals, _pm=press_many: (
+                            _pm(
+                                _gv,
+                                nloen_i32,
+                                src_lats_rad,
+                                lon0_rad,
+                                lat_rev,
+                                lev_arr,
+                                la,
+                                lo,
+                                lv,
+                                *targs.native_tail(batched_flag, su, sv, sw),
+                            )
                         ),
                         nlev_out=targs.nlev_out,
                         stddis_u=targs.stddis_u,
@@ -2362,19 +2637,21 @@ def _interpolate_3d_dataset(
                             targs.qlat_rad,
                             targs.qlon_rad,
                             targs.qlev_flat,
-                            lambda la, lo, lv, su, sv, sw, _gv=group_vals, _sp=sp_vals, _hm=hybrid_many: _hm(
-                                _gv,
-                                nloen_i32,
-                                src_lats_rad,
-                                lon0_rad,
-                                lat_rev,
-                                ak_arr,
-                                bk_arr,
-                                _sp,
-                                la,
-                                lo,
-                                lv,
-                                *targs.native_tail(batched_flag, su, sv, sw),
+                            lambda la, lo, lv, su, sv, sw, _gv=group_vals, _sp=sp_vals, _hm=hybrid_many: (
+                                _hm(
+                                    _gv,
+                                    nloen_i32,
+                                    src_lats_rad,
+                                    lon0_rad,
+                                    lat_rev,
+                                    ak_arr,
+                                    bk_arr,
+                                    _sp,
+                                    la,
+                                    lo,
+                                    lv,
+                                    *targs.native_tail(batched_flag, su, sv, sw),
+                                )
                             ),
                             nlev_out=targs.nlev_out,
                             stddis_u=targs.stddis_u,
@@ -2384,8 +2661,11 @@ def _interpolate_3d_dataset(
                     else:
                         sp_flat = (
                             sp_vals
-                            if sp_vals.ndim == 1 + len(horiz_dims) and sp_vals.shape[0] == blk_nbatch
-                            else sp_vals.reshape((blk_nbatch,) + sp_vals.shape[-len(horiz_dims) :])
+                            if sp_vals.ndim == 1 + len(horiz_dims)
+                            and sp_vals.shape[0] == blk_nbatch
+                            else sp_vals.reshape(
+                                (blk_nbatch,) + sp_vals.shape[-len(horiz_dims) :]
+                            )
                         )
                         per_var_slices: list[list[np.ndarray]] = [[] for _ in idx_group]
                         for b in range(blk_nbatch):
@@ -2397,19 +2677,21 @@ def _interpolate_3d_dataset(
                                 targs.qlat_rad,
                                 targs.qlon_rad,
                                 targs.qlev_flat,
-                                lambda la, lo, lv, su, sv, sw, _gvb=gv_b, _spb=sp_flat[b], _hm=hybrid_many: _hm(
-                                    _gvb,
-                                    nloen_i32,
-                                    src_lats_rad,
-                                    lon0_rad,
-                                    lat_rev,
-                                    ak_arr,
-                                    bk_arr,
-                                    _spb,
-                                    la,
-                                    lo,
-                                    lv,
-                                    *targs.native_tail(False, su, sv, sw),
+                                lambda la, lo, lv, su, sv, sw, _gvb=gv_b, _spb=sp_flat[b], _hm=hybrid_many: (
+                                    _hm(
+                                        _gvb,
+                                        nloen_i32,
+                                        src_lats_rad,
+                                        lon0_rad,
+                                        lat_rev,
+                                        ak_arr,
+                                        bk_arr,
+                                        _spb,
+                                        la,
+                                        lo,
+                                        lv,
+                                        *targs.native_tail(False, su, sv, sw),
+                                    )
                                 ),
                                 nlev_out=targs.nlev_out,
                                 stddis_u=targs.stddis_u,
@@ -2418,12 +2700,13 @@ def _interpolate_3d_dataset(
                             )
                             for vi, arr_b in enumerate(res_b):
                                 per_var_slices[vi].append(np.asarray(arr_b))
-                        res_list = [np.stack(slices_v, axis=0) for slices_v in per_var_slices]
+                        res_list = [
+                            np.stack(slices_v, axis=0) for slices_v in per_var_slices
+                        ]
 
-                idx_sel = (
-                    tuple(selection.get(d, slice(None)) for d in batch_dims)
-                    + (slice(None),) * len(targs.q_shape)
-                )
+                idx_sel = tuple(selection.get(d, slice(None)) for d in batch_dims) + (
+                    slice(None),
+                ) * len(targs.q_shape)
                 for idx_orig, res_arr in zip(idx_group, res_list, strict=False):
                     blk_arr = _restore_vertical_axis(
                         np.asarray(res_arr),
@@ -2503,7 +2786,9 @@ def _resolve_trajectory_time_axis(
     if isinstance(time_axis, int):
         ax = time_axis + len(q_shape) if time_axis < 0 else time_axis
         if ax < 0 or ax >= len(q_shape):
-            raise ValueError(f"time_axis {time_axis} out of bounds for trajectory shape {q_shape}")
+            raise ValueError(
+                f"time_axis {time_axis} out of bounds for trajectory shape {q_shape}"
+            )
         return ax
     if isinstance(time_axis, str) and time_axis != "auto":
         if is_dataarray(lats) and time_axis in lats.dims:
@@ -2515,7 +2800,10 @@ def _resolve_trajectory_time_axis(
     if is_dataarray(data) or is_dataset(data):
         if is_dataset(data):
             selected = _select_dataset_3d_vars(
-                data, variables, is_packed_hint=is_packed_hint, two_dimensional=two_dimensional
+                data,
+                variables,
+                is_packed_hint=is_packed_hint,
+                two_dimensional=two_dimensional,
             )
             ref = data[selected[0]]
         else:
@@ -2637,11 +2925,15 @@ def sample_trajectories(
         if two_dimensional:
             eff_levels_coord = 0.0
         else:
-            raise ValueError("levels is required unless two_dimensional=True on a 2D surface field")
+            raise ValueError(
+                "levels is required unless two_dimensional=True on a 2D surface field"
+            )
     else:
         eff_levels_coord = levels
     if bool(conserve_vertical) and bool(two_dimensional):
-        raise ValueError("two_dimensional=True cannot be combined with conserve_vertical=True")
+        raise ValueError(
+            "two_dimensional=True cannot be combined with conserve_vertical=True"
+        )
     if bool(add) and out is None:
         raise ValueError("add=True requires an output accumulator `out`")
     if bool(comad) and norm_method != "linear":
@@ -2683,7 +2975,10 @@ def sample_trajectories(
                 f"(at least 2D `(nlev_out, ...)`), got per-time shape {slice_shape}"
             )
 
-    with _sl3d_budget_ctx(max_mem, budget=budget, policy=policy), scoped_threads(num_threads):
+    with (
+        _sl3d_budget_ctx(max_mem, budget=budget, policy=policy),
+        scoped_threads(num_threads),
+    ):
         # Static 3D (or broadcast batch) case: delegate directly to interpolate_3d_points.
         if t_ax is None:
             res_out = interpolate_3d_points(
@@ -2731,7 +3026,9 @@ def sample_trajectories(
                     for d in res_out.dims
                     if d == "points" or str(d).startswith("point_dim_")
                 )
-                eff_shape = res_out.shape[-q_trailing_ndim:] if q_trailing_ndim > 0 else ()
+                eff_shape = (
+                    res_out.shape[-q_trailing_ndim:] if q_trailing_ndim > 0 else ()
+                )
                 if dims is not None:
                     default_dims = tuple(dims)
                 elif len(eff_shape) == 1:
@@ -2776,11 +3073,15 @@ def sample_trajectories(
         assert eff_t_ax is not None
         n_time = eff_q_shape[eff_t_ax]
         lat_raw = np.broadcast_to(
-            eff_lats.values if is_dataarray(eff_lats) else np.asarray(eff_lats, dtype=np.float64),
+            eff_lats.values
+            if is_dataarray(eff_lats)
+            else np.asarray(eff_lats, dtype=np.float64),
             eff_q_shape,
         )
         lon_raw = np.broadcast_to(
-            eff_lons.values if is_dataarray(eff_lons) else np.asarray(eff_lons, dtype=np.float64),
+            eff_lons.values
+            if is_dataarray(eff_lons)
+            else np.asarray(eff_lons, dtype=np.float64),
             eff_q_shape,
         )
         lev_raw = np.broadcast_to(
@@ -2817,9 +3118,21 @@ def sample_trajectories(
                     return buf
                 return empty_res
             sp_obj = sp if sp is not None else surface_pressure
-            sp_norm = None if sp_obj is None else normalize_surface_pressure_to_pa(sp_obj, update_attrs=False)
-            sp_arr = None if sp_norm is None else np.asarray(sp_norm.values if is_dataarray(sp_norm) else sp_norm)
-            sp_time_varying = sp_arr is not None and sp_arr.ndim == arr.ndim - 1 and sp_arr.shape[0] == n_time
+            sp_norm = (
+                None
+                if sp_obj is None
+                else normalize_surface_pressure_to_pa(sp_obj, update_attrs=False)
+            )
+            sp_arr = (
+                None
+                if sp_norm is None
+                else np.asarray(sp_norm.values if is_dataarray(sp_norm) else sp_norm)
+            )
+            sp_time_varying = (
+                sp_arr is not None
+                and sp_arr.ndim == arr.ndim - 1
+                and sp_arr.shape[0] == n_time
+            )
             slices = []
             for t in range(n_time):
                 sl = (
@@ -2836,7 +3149,9 @@ def sample_trajectories(
                     levels=source_levels,
                     ak=ak,
                     bk=bk,
-                    sp=sp_arr[t] if (sp_time_varying and sp_arr is not None) else sp_arr,
+                    sp=sp_arr[t]
+                    if (sp_time_varying and sp_arr is not None)
+                    else sp_arr,
                     norm_method=norm_method,
                     norm_stencil=norm_stencil,
                     vertical_coord=vertical_coord,
@@ -2885,7 +3200,10 @@ def sample_trajectories(
         sp_obj = sp if sp is not None else surface_pressure
         if is_dataset(data):
             selected = _select_dataset_3d_vars(
-                data, variables, is_packed_hint=is_packed_hint, two_dimensional=two_dimensional
+                data,
+                variables,
+                is_packed_hint=is_packed_hint,
+                two_dimensional=two_dimensional,
             )
             ref = data[selected[0]]
         else:
@@ -2996,7 +3314,11 @@ def sample_trajectories(
             )
             if time_dim in ref.coords and out_dims[eff_t_ax] not in coords:
                 c = ref.coords[time_dim]
-                coords[out_dims[eff_t_ax]] = (out_dims[eff_t_ax], c.values, dict(c.attrs))
+                coords[out_dims[eff_t_ax]] = (
+                    out_dims[eff_t_ax],
+                    c.values,
+                    dict(c.attrs),
+                )
             raw_ds_results: list[np.ndarray | None] = []
             for name in selected:
                 if n_time == 0:

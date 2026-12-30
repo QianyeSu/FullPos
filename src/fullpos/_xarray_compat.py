@@ -145,7 +145,9 @@ def _install_accessor_hook() -> None:
                 except ValueError:
                     pass
             ready = True
-        elif _ACTIVE_ACCESSOR_HOOK is None or _ACTIVE_ACCESSOR_HOOK not in sys.meta_path:
+        elif (
+            _ACTIVE_ACCESSOR_HOOK is None or _ACTIVE_ACCESSOR_HOOK not in sys.meta_path
+        ):
             hook = _AccessorImportHook()
             _ACTIVE_ACCESSOR_HOOK = hook
             sys.meta_path.insert(0, hook)
@@ -170,7 +172,11 @@ def is_dask_array(obj: Any) -> bool:
         qty_cls = getattr(pint_mod, "Quantity", None)
         if qty_cls is not None and isinstance(obj, qty_cls):
             return False
-    if hasattr(obj, "_REGISTRY") and hasattr(obj, "magnitude") and hasattr(obj, "units"):
+    if (
+        hasattr(obj, "_REGISTRY")
+        and hasattr(obj, "magnitude")
+        and hasattr(obj, "units")
+    ):
         return False
     return (
         hasattr(obj, "dask")
@@ -207,7 +213,10 @@ def is_dask_xarray(obj: Any) -> bool:
         data = getattr(obj, "data", None)
         if is_dask_array(data):
             return True
-        if type(data).__module__ in _FAST_NON_XARRAY_MODULES or "dask" not in sys.modules:
+        if (
+            type(data).__module__ in _FAST_NON_XARRAY_MODULES
+            or "dask" not in sys.modules
+        ):
             return False
         return getattr(obj, "chunks", None) is not None
     if is_dataset(obj):
@@ -285,7 +294,9 @@ def register_xarray_accessor(name: str = "fp", *, force: bool = False) -> None:
         unrelated attribute raises ``ValueError``.
     """
     if not isinstance(name, str) or not name or not name.isidentifier():
-        raise ValueError(f"accessor name must be a valid Python identifier, got {name!r}")
+        raise ValueError(
+            f"accessor name must be a valid Python identifier, got {name!r}"
+        )
 
     _remove_accessor_hook()
 

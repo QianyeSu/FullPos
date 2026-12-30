@@ -80,7 +80,10 @@ def external_runtime_library_status() -> dict[str, str | None]:
     if sys.platform != "win32":
         return {}
     status: dict[str, str | None] = {}
-    for canonical_name, candidates in _WINDOWS_EXTERNAL_RUNTIME_LIBRARY_CANDIDATES.items():
+    for (
+        canonical_name,
+        candidates,
+    ) in _WINDOWS_EXTERNAL_RUNTIME_LIBRARY_CANDIDATES.items():
         path = None
         for candidate in candidates:
             path = _find_runtime_library(candidate)
@@ -187,7 +190,9 @@ def _find_runtime_library(name: str) -> str | None:
 
 
 def _path_entries() -> list[Path]:
-    entries = [Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]
+    entries = [
+        Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry
+    ]
     if sys.platform == "win32":
         entries.append(Path(sys.prefix) / "Library" / "bin")
     return entries

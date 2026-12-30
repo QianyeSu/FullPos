@@ -155,7 +155,13 @@ def _grid_global_mean_ke(u: np.ndarray, v: np.ndarray, grid_name: str) -> np.nda
 
 
 def test_cesaro_filter_profile_exact_mir_recurrence_and_validation() -> None:
-    for ntrunc, k, tmin in [(4, 2.0, 1), (15, 2.0, 1), (15, 0.0, 1), (15, 1.5, 5), (8, 3.0, 8)]:
+    for ntrunc, k, tmin in [
+        (4, 2.0, 1),
+        (15, 2.0, 1),
+        (15, 0.0, 1),
+        (15, 1.5, 5),
+        (8, 3.0, 8),
+    ]:
         got = cesaro_filter_profile(ntrunc, k=k, tmin=tmin)
         ref = _mir_cesaro_profile_ref(ntrunc, k=k, tmin=tmin)
         assert got.dtype == np.float64
@@ -217,7 +223,9 @@ def test_cesaro_summation_filter_spectral_paths_and_dtypes() -> None:
     )
 
     # Spectral xarray.DataArray (grid=None, no GRIB attrs).
-    da_spec = xr.DataArray(c3, dims=("time", "level", "coeff"), attrs={"source": "test"})
+    da_spec = xr.DataArray(
+        c3, dims=("time", "level", "coeff"), attrs={"source": "test"}
+    )
     da_out = cesaro_summation_filter(da_spec, k=2.0, tmin=3)
     assert isinstance(da_out, xr.DataArray)
     assert da_out.dims == da_spec.dims
@@ -226,7 +234,9 @@ def test_cesaro_summation_filter_spectral_paths_and_dtypes() -> None:
 
 
 @pytest.mark.parametrize("grid_name,ntrunc", [("F16", 15), ("O16", 15)])
-def test_cesaro_summation_filter_gridpoint_and_xarray(grid_name: str, ntrunc: int) -> None:
+def test_cesaro_summation_filter_gridpoint_and_xarray(
+    grid_name: str, ntrunc: int
+) -> None:
     coeffs = _synthetic_scalar_coeffs(ntrunc, 4, dtype=np.float64)
     gp = spectral_synthesis(coeffs, grid=grid_name, ntrunc=ntrunc)
     axis = -1 if grid_name.startswith("O") else (-2, -1)
@@ -245,7 +255,13 @@ def test_cesaro_summation_filter_gridpoint_and_xarray(grid_name: str, ntrunc: in
 
     # Native float32 gridpoint path.
     fused_f32 = cesaro_summation_filter(
-        gp.astype(np.float32), grid=grid_name, ntrunc=ntrunc, k=2.0, tmin=2, axis=axis, chunk_size=2
+        gp.astype(np.float32),
+        grid=grid_name,
+        ntrunc=ntrunc,
+        k=2.0,
+        tmin=2,
+        axis=axis,
+        chunk_size=2,
     )
     assert fused_f32.dtype == np.float32
     assert float(np.max(np.abs(fused_f32.astype(np.float64) - fused))) / scale < 1.0e-5
@@ -309,8 +325,12 @@ def test_bandpass_spectral_filter_spectral_paths_and_edge_cases() -> None:
     )
     c3 = coeffs.reshape((2, 3, -1))
     c3_perm = np.moveaxis(c3, -1, 0)
-    got_perm = bandpass_spectral_filter(c3_perm, min_m=2, max_m=7, min_n=4, max_n=11, axis=0)
-    np.testing.assert_array_equal(np.moveaxis(got_perm, 0, -1), ref_band.reshape((2, 3, -1)))
+    got_perm = bandpass_spectral_filter(
+        c3_perm, min_m=2, max_m=7, min_n=4, max_n=11, axis=0
+    )
+    np.testing.assert_array_equal(
+        np.moveaxis(got_perm, 0, -1), ref_band.reshape((2, 3, -1))
+    )
 
     c_f32 = coeffs.astype(np.float32)
     got_f32 = bandpass_spectral_filter(c_f32, min_m=2, max_m=7, min_n=4, max_n=11)
@@ -386,7 +406,14 @@ def test_bandpass_spectral_filter_fused_gridpoint_and_xarray(
 
     # Native float32 parity.
     fused_f64 = bandpass_spectral_filter(
-        gp, min_m=2, max_m=7, min_n=4, max_n=11, grid=grid_name, ntrunc=ntrunc, axis=axis
+        gp,
+        min_m=2,
+        max_m=7,
+        min_n=4,
+        max_n=11,
+        grid=grid_name,
+        ntrunc=ntrunc,
+        axis=axis,
     )
     fused_f32 = bandpass_spectral_filter(
         gp.astype(np.float32),
@@ -399,7 +426,9 @@ def test_bandpass_spectral_filter_fused_gridpoint_and_xarray(
         axis=axis,
     )
     assert fused_f32.dtype == np.float32
-    assert float(np.max(np.abs(fused_f32.astype(np.float64) - fused_f64))) / scale < 1.0e-5
+    assert (
+        float(np.max(np.abs(fused_f32.astype(np.float64) - fused_f64))) / scale < 1.0e-5
+    )
 
     # DataArray gridpoint path.
     if grid_name == "F16":
@@ -443,12 +472,18 @@ def test_kinetic_energy_spectrum_exact_parseval_and_decomposition(
     mean_ke = _grid_global_mean_ke(u, v, grid_name)
 
     ke_spec = kinetic_energy_spectrum(vor_s, div_s, ntrunc=ntrunc, spectral_input=True)
-    ke_grid = kinetic_energy_spectrum(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=2)
+    ke_grid = kinetic_energy_spectrum(
+        u, v, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=2
+    )
 
     assert set(ke_spec) == {"wavenumber", "total", "rotational", "divergent"}
     assert set(ke_grid) == {"wavenumber", "total", "rotational", "divergent"}
-    np.testing.assert_array_equal(ke_spec["wavenumber"], np.arange(ntrunc + 1, dtype=np.int64))
-    np.testing.assert_array_equal(ke_grid["wavenumber"], np.arange(ntrunc + 1, dtype=np.int64))
+    np.testing.assert_array_equal(
+        ke_spec["wavenumber"], np.arange(ntrunc + 1, dtype=np.int64)
+    )
+    np.testing.assert_array_equal(
+        ke_grid["wavenumber"], np.arange(ntrunc + 1, dtype=np.int64)
+    )
 
     for res in (ke_spec, ke_grid):
         assert res["total"].shape == (4, ntrunc + 1)
@@ -459,7 +494,9 @@ def test_kinetic_energy_spectrum_exact_parseval_and_decomposition(
         np.testing.assert_array_equal(res["rotational"][:, 0], 0.0)
         np.testing.assert_array_equal(res["divergent"][:, 0], 0.0)
         # Bit-exact E_tot == E_rot + E_div.
-        np.testing.assert_array_equal(res["total"], res["rotational"] + res["divergent"])
+        np.testing.assert_array_equal(
+            res["total"], res["rotational"] + res["divergent"]
+        )
         # Exact Parseval conservation (< 1e-13 relative).
         rel_err = np.abs(np.sum(res["total"], axis=-1) - mean_ke) / mean_ke
         assert float(np.max(rel_err)) < 1.0e-13
@@ -470,14 +507,18 @@ def test_kinetic_energy_spectrum_exact_parseval_and_decomposition(
     vor_rt_c2, div_rt_c2 = spectral_vordiv(
         u, v, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=2
     )
-    ke_rt_c2 = kinetic_energy_spectrum(vor_rt_c2, div_rt_c2, ntrunc=ntrunc, spectral_input=True)
+    ke_rt_c2 = kinetic_energy_spectrum(
+        vor_rt_c2, div_rt_c2, ntrunc=ntrunc, spectral_input=True
+    )
     np.testing.assert_array_equal(ke_grid["total"], ke_rt_c2["total"])
     np.testing.assert_array_equal(ke_grid["rotational"], ke_rt_c2["rotational"])
     np.testing.assert_array_equal(ke_grid["divergent"], ke_rt_c2["divergent"])
 
     vor_rt, div_rt = spectral_vordiv(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis)
     ke_rt = kinetic_energy_spectrum(vor_rt, div_rt, ntrunc=ntrunc, spectral_input=True)
-    np.testing.assert_allclose(ke_grid["total"], ke_rt["total"], rtol=1.0e-13, atol=1.0e-13)
+    np.testing.assert_allclose(
+        ke_grid["total"], ke_rt["total"], rtol=1.0e-13, atol=1.0e-13
+    )
     np.testing.assert_allclose(
         ke_grid["rotational"], ke_rt["rotational"], rtol=1.0e-13, atol=1.0e-13
     )
@@ -489,14 +530,20 @@ def test_kinetic_energy_spectrum_exact_parseval_and_decomposition(
     u_rot, v_rot = spectral_wind_synthesis(vor_s, zero_s, grid=grid_name, ntrunc=ntrunc)
     ke_rot_gp = _grid_global_mean_ke(u_rot, v_rot, grid_name)
     pr = kinetic_energy_spectrum(u_rot, v_rot, grid=grid_name, ntrunc=ntrunc, axis=axis)
-    assert float(np.max(np.abs(np.sum(pr["total"], axis=-1) - ke_rot_gp) / ke_rot_gp)) < 1.0e-13
+    assert (
+        float(np.max(np.abs(np.sum(pr["total"], axis=-1) - ke_rot_gp) / ke_rot_gp))
+        < 1.0e-13
+    )
     assert float(np.max(np.sum(pr["divergent"], axis=-1) / ke_rot_gp)) < 1.0e-24
 
     # 3. Pure divergent wind: E_rot == 0 (< 1e-24 rel), Parseval < 1e-13.
     u_div, v_div = spectral_wind_synthesis(zero_s, div_s, grid=grid_name, ntrunc=ntrunc)
     ke_div_gp = _grid_global_mean_ke(u_div, v_div, grid_name)
     pd = kinetic_energy_spectrum(u_div, v_div, grid=grid_name, ntrunc=ntrunc, axis=axis)
-    assert float(np.max(np.abs(np.sum(pd["total"], axis=-1) - ke_div_gp) / ke_div_gp)) < 1.0e-13
+    assert (
+        float(np.max(np.abs(np.sum(pd["total"], axis=-1) - ke_div_gp) / ke_div_gp))
+        < 1.0e-13
+    )
     assert float(np.max(np.sum(pd["rotational"], axis=-1) / ke_div_gp)) < 1.0e-24
 
 
@@ -505,7 +552,9 @@ def test_kinetic_energy_spectrum_analytic_nd_f32_stretched_and_fortran() -> None
     grid = parse_grid("F16")
     lats_rad = np.deg2rad(gaussian_latitudes(grid.nlat))
     u0 = 24.0
-    u_sb = np.broadcast_to((u0 * np.cos(lats_rad))[:, None], (grid.nlat, grid.work_nlon)).copy()
+    u_sb = np.broadcast_to(
+        (u0 * np.cos(lats_rad))[:, None], (grid.nlat, grid.work_nlon)
+    ).copy()
     v_sb = np.zeros_like(u_sb)
     ke_sb = kinetic_energy_spectrum(u_sb, v_sb, grid="F16", ntrunc=15)
     assert ke_sb["total"].shape == (16,)
@@ -544,7 +593,9 @@ def test_kinetic_energy_spectrum_analytic_nd_f32_stretched_and_fortran() -> None
     gm_2d = stretched_map_factor("F16", rstret)
     u_phys = u3 * gm_2d[None, :, :]
     v_phys = v3 * gm_2d[None, :, :]
-    ke_r = kinetic_energy_spectrum(u_phys, v_phys, grid="F16", ntrunc=ntrunc, rstret=rstret)
+    ke_r = kinetic_energy_spectrum(
+        u_phys, v_phys, grid="F16", ntrunc=ntrunc, rstret=rstret
+    )
     ke_gm = kinetic_energy_spectrum(u_phys, v_phys, grid="F16", ntrunc=ntrunc, gm=gm_2d)
     for key in ("total", "rotational", "divergent"):
         np.testing.assert_allclose(ke_r[key], ke_gm[key], rtol=1.0e-13, atol=1.0e-20)
@@ -557,7 +608,9 @@ def test_kinetic_energy_spectrum_analytic_nd_f32_stretched_and_fortran() -> None
     v_flat_f = np.asfortranarray(v3.reshape((6, -1)))
     s_c = _fullpos_rs.kinetic_energy_spectrum_spectral(vor_s, div_s, ntrunc)
     s_f = _fullpos_rs.kinetic_energy_spectrum_spectral(vor_f, div_f, ntrunc)
-    g_c = _fullpos_rs.kinetic_energy_spectrum_grid(u3.reshape((6, -1)), v3.reshape((6, -1)), pl, ntrunc)
+    g_c = _fullpos_rs.kinetic_energy_spectrum_grid(
+        u3.reshape((6, -1)), v3.reshape((6, -1)), pl, ntrunc
+    )
     g_f = _fullpos_rs.kinetic_energy_spectrum_grid(u_flat_f, v_flat_f, pl, ntrunc)
     for key in ("wavenumber", "total", "rotational", "divergent"):
         np.testing.assert_array_equal(s_f[key], s_c[key])
@@ -612,4 +665,6 @@ def test_pep562_lazy_import_and_exports() -> None:
         env=env,
         check=False,
     )
-    assert res.returncode == 0, f"subprocess failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+    assert res.returncode == 0, (
+        f"subprocess failed:\nstdout={res.stdout}\nstderr={res.stderr}"
+    )

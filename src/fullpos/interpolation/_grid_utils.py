@@ -130,7 +130,9 @@ def _grid_latlon_rad_1d(
             )
         lats = np.deg2rad(_gaussian_latitudes_ecmwf_ro(grid.nlat))
         lons_deg = _apply_lon_shift_and_nextafter_deg(
-            _regular_longitudes_ro(grid.work_nlon), lon0=lon0, nextafter_lon=nextafter_lon
+            _regular_longitudes_ro(grid.work_nlon),
+            lon0=lon0,
+            nextafter_lon=nextafter_lon,
         )
         lons = np.deg2rad(lons_deg)
         return np.repeat(lats, lons.size), np.tile(lons, lats.size)
@@ -191,15 +193,31 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
                 ("values",),
                 {
                     "values": np.arange(target_grid.size),
-                    "latitude": ("values", _packed_latitudes_ro(target_grid).copy(), dict(_CF_LAT_ATTRS)),
-                    "longitude": ("values", _packed_longitudes_ro(target_grid).copy(), dict(_CF_LON_ATTRS)),
+                    "latitude": (
+                        "values",
+                        _packed_latitudes_ro(target_grid).copy(),
+                        dict(_CF_LAT_ATTRS),
+                    ),
+                    "longitude": (
+                        "values",
+                        _packed_longitudes_ro(target_grid).copy(),
+                        dict(_CF_LON_ATTRS),
+                    ),
                 },
             )
         return (
             ("latitude", "longitude"),
             {
-                "latitude": ("latitude", gaussian_latitudes(target_grid.nlat), dict(_CF_LAT_ATTRS)),
-                "longitude": ("longitude", regular_longitudes(target_grid.work_nlon), dict(_CF_LON_ATTRS)),
+                "latitude": (
+                    "latitude",
+                    gaussian_latitudes(target_grid.nlat),
+                    dict(_CF_LAT_ATTRS),
+                ),
+                "longitude": (
+                    "longitude",
+                    regular_longitudes(target_grid.work_nlon),
+                    dict(_CF_LON_ATTRS),
+                ),
             },
         )
     if isinstance(target_grid, RegularLatLonGrid):
@@ -207,7 +225,11 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
             ("latitude", "longitude"),
             {
                 "latitude": ("latitude", target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
-                "longitude": ("longitude", target_grid.lon_values(), dict(_CF_LON_ATTRS)),
+                "longitude": (
+                    "longitude",
+                    target_grid.lon_values(),
+                    dict(_CF_LON_ATTRS),
+                ),
             },
         )
     if isinstance(target_grid, (HealpixGrid, UnstructuredGrid)):
@@ -226,7 +248,11 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
                 "y": target_grid.y_values(),
                 "x": target_grid.x_values(),
                 "latitude": (("y", "x"), target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
-                "longitude": (("y", "x"), target_grid.lon_values(), dict(_CF_LON_ATTRS)),
+                "longitude": (
+                    ("y", "x"),
+                    target_grid.lon_values(),
+                    dict(_CF_LON_ATTRS),
+                ),
             },
         )
     if isinstance(target_grid, CurvilinearGrid):
@@ -236,7 +262,11 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
                 "y": np.arange(target_grid.ny),
                 "x": np.arange(target_grid.nx),
                 "latitude": (("y", "x"), target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
-                "longitude": (("y", "x"), target_grid.lon_values(), dict(_CF_LON_ATTRS)),
+                "longitude": (
+                    ("y", "x"),
+                    target_grid.lon_values(),
+                    dict(_CF_LON_ATTRS),
+                ),
             },
         )
     if isinstance(target_grid, CubedSphereGrid):
@@ -246,8 +276,16 @@ def _target_horiz_coords(target_grid) -> tuple[tuple[str, ...], dict[str, Any]]:
                 "panel": np.arange(6),
                 "y": np.arange(target_grid.n),
                 "x": np.arange(target_grid.n),
-                "latitude": (("panel", "y", "x"), target_grid.lat_values(), dict(_CF_LAT_ATTRS)),
-                "longitude": (("panel", "y", "x"), target_grid.lon_values(), dict(_CF_LON_ATTRS)),
+                "latitude": (
+                    ("panel", "y", "x"),
+                    target_grid.lat_values(),
+                    dict(_CF_LAT_ATTRS),
+                ),
+                "longitude": (
+                    ("panel", "y", "x"),
+                    target_grid.lon_values(),
+                    dict(_CF_LON_ATTRS),
+                ),
             },
         )
     raise TypeError(f"target_coords is not defined for {type(target_grid).__name__}")
@@ -297,7 +335,9 @@ def _extract_da_horiz_dims(
             if dim in da.dims and da.sizes[dim] == size:
                 dim_s = str(dim)
                 return (dim_s,), [str(d) for d in da.dims if d != dim]
-        raise ValueError(f"could not find 1D horizontal dimension of size {size} in {da.dims}")
+        raise ValueError(
+            f"could not find 1D horizontal dimension of size {size} in {da.dims}"
+        )
 
     if len(shape) == 2:
         if isinstance(grid, (ProjectedGrid, CurvilinearGrid)):
@@ -318,18 +358,26 @@ def _extract_da_horiz_dims(
                 ("target_y", "target_x"),
             )
         for d0, d1 in pairs:
-            if d0 in da.dims and d1 in da.dims and (da.sizes[d0], da.sizes[d1]) == shape:
+            if (
+                d0 in da.dims
+                and d1 in da.dims
+                and (da.sizes[d0], da.sizes[d1]) == shape
+            ):
                 return (d0, d1), [str(d) for d in da.dims if d not in (d0, d1)]
         if da.ndim >= 2 and da.shape[-2:] == shape:
             hdims = (str(da.dims[-2]), str(da.dims[-1]))
             return hdims, [str(d) for d in da.dims if str(d) not in hdims]
-        raise ValueError(f"could not identify 2D horizontal dims of shape {shape} in {da.dims}")
+        raise ValueError(
+            f"could not identify 2D horizontal dims of shape {shape} in {da.dims}"
+        )
 
     hndim = len(shape)
     if da.ndim >= hndim and da.shape[-hndim:] == shape:
         hdims_n = tuple(str(d) for d in da.dims[-hndim:])
         return hdims_n, [str(d) for d in da.dims if d not in hdims_n]
-    raise ValueError(f"could not identify {hndim}D horizontal dims of shape {shape} in {da.dims}")
+    raise ValueError(
+        f"could not identify {hndim}D horizontal dims of shape {shape} in {da.dims}"
+    )
 
 
 def _prepare_horiz_aux_or_mask(
@@ -348,17 +396,23 @@ def _prepare_horiz_aux_or_mask(
         return None
     if is_dataarray(raw):
         if hdims is not None and raw.ndim == len(hdims) and set(raw.dims) == set(hdims):
-            raw_vals = (raw if tuple(raw.dims) == hdims else raw.transpose(*hdims)).values
+            raw_vals = (
+                raw if tuple(raw.dims) == hdims else raw.transpose(*hdims)
+            ).values
         elif raw.ndim == len(expected_shape) and raw.ndim >= 2:
             if isinstance(grid, CubedSphereGrid) or (
-                grid is None and len(expected_shape) == 3 and set(raw.dims) == {"panel", "y", "x"}
+                grid is None
+                and len(expected_shape) == 3
+                and set(raw.dims) == {"panel", "y", "x"}
             ):
                 canon = ("panel", "y", "x")
                 if (
                     set(raw.dims) == set(canon)
                     and tuple(int(raw.sizes[d]) for d in canon) == expected_shape
                 ):
-                    raw_vals = (raw if tuple(raw.dims) == canon else raw.transpose(*canon)).values
+                    raw_vals = (
+                        raw if tuple(raw.dims) == canon else raw.transpose(*canon)
+                    ).values
                 else:
                     raw_vals = raw.values
             else:
@@ -436,15 +490,27 @@ def _align_labeled_mask(
         m_dims = set(mask_da.dims)
         if m_dims == set(target_order):
             aligned = (
-                mask_da if tuple(mask_da.dims) == target_order else mask_da.transpose(*target_order)
+                mask_da
+                if tuple(mask_da.dims) == target_order
+                else mask_da.transpose(*target_order)
             )
             return _extract(aligned), bool(leading_dims)
         if m_dims == set(hdims):
-            aligned = mask_da if tuple(mask_da.dims) == hdims else mask_da.transpose(*hdims)
+            aligned = (
+                mask_da if tuple(mask_da.dims) == hdims else mask_da.transpose(*hdims)
+            )
             return _extract(aligned), False
-        if leading_dims and set(hdims).issubset(m_dims) and m_dims.issubset(set(target_order)):
+        if (
+            leading_dims
+            and set(hdims).issubset(m_dims)
+            and m_dims.issubset(set(target_order))
+        ):
             sub_order = tuple(d for d in target_order if d in m_dims)
-            aligned = mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
+            aligned = (
+                mask_da
+                if tuple(mask_da.dims) == sub_order
+                else mask_da.transpose(*sub_order)
+            )
             return _broadcast_subset(aligned, sub_order, target_order), True
 
     n_src = int(np.prod(expected_shape))
@@ -461,22 +527,33 @@ def _align_labeled_mask(
     if raw_hdims is not None and raw_lead is not None:
         if not raw_lead:
             aligned = (
-                mask_da if tuple(mask_da.dims) == raw_hdims else mask_da.transpose(*raw_hdims)
+                mask_da
+                if tuple(mask_da.dims) == raw_hdims
+                else mask_da.transpose(*raw_hdims)
             )
             return _extract(aligned), False
         if leading_dims is not None and set(raw_lead).issubset(set(leading_dims)):
             eff_lead = [d for d in leading_dims if d in raw_lead]
             sub_order = (*eff_lead, *raw_hdims)
             aligned = (
-                mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
+                mask_da
+                if tuple(mask_da.dims) == sub_order
+                else mask_da.transpose(*sub_order)
             )
             if len(eff_lead) == len(leading_dims):
                 return _extract(aligned), True
-            return _broadcast_subset(aligned, sub_order, (*leading_dims, *raw_hdims)), True
-        if leading_dims is None and tuple(int(mask_da.sizes[d]) for d in raw_lead) == leading_shape:
+            return _broadcast_subset(
+                aligned, sub_order, (*leading_dims, *raw_hdims)
+            ), True
+        if (
+            leading_dims is None
+            and tuple(int(mask_da.sizes[d]) for d in raw_lead) == leading_shape
+        ):
             sub_order = (*raw_lead, *raw_hdims)
             aligned = (
-                mask_da if tuple(mask_da.dims) == sub_order else mask_da.transpose(*sub_order)
+                mask_da
+                if tuple(mask_da.dims) == sub_order
+                else mask_da.transpose(*sub_order)
             )
             return _extract(aligned), True
 
@@ -522,7 +599,9 @@ def _prepare_horiz_batch_mask(
         ):
             target_order = (*leading_dims, *hdims)
             if da_dims != target_order:
-                size_map = dict(zip(target_order, leading_shape + src_shape, strict=False))
+                size_map = dict(
+                    zip(target_order, leading_shape + src_shape, strict=False)
+                )
                 if m.shape == tuple(size_map[d] for d in da_dims):
                     perm = tuple(da_dims.index(d) for d in target_order)
                     m = np.transpose(m, perm)
@@ -683,7 +762,11 @@ def _copy_skipped_non_horiz_vars(
     keep_attrs: bool,
     referenced_names: set[str] | None = None,
 ) -> None:
-    ds_refs = _referenced_grid_mapping_names(source) if referenced_names is None else referenced_names
+    ds_refs = (
+        _referenced_grid_mapping_names(source)
+        if referenced_names is None
+        else referenced_names
+    )
     for name, da in source.data_vars.items():
         if name in target.data_vars:
             continue

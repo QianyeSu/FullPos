@@ -51,7 +51,9 @@ def test_vertical_plan_registry_matches_supported_targets() -> None:
     assert get_vertical_target_plan("pressure").surface_handler is None
 
 
-def test_vertical_dispatch_uses_registered_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_vertical_dispatch_uses_registered_handler(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     plan = get_vertical_target_plan("pressure")
     seen: dict[str, tuple[tuple[object, ...], dict[str, object]]] = {}
 
@@ -113,12 +115,16 @@ def test_pressure_vertical_interpolate_validates_levels() -> None:
         vertical_interpolate(data, target="pressure", levels=[1000.0, -500.0])
 
 
-def test_prepare_pressure_request_extracts_grib_pv_and_aligns_surface_pressure() -> None:
+def test_prepare_pressure_request_extracts_grib_pv_and_aligns_surface_pressure() -> (
+    None
+):
     data = xr.DataArray(
         np.ones((2, 3, 4)),
         dims=("time", "hybrid", "values"),
         coords={
-            "time": np.array(["2000-01-01T00:00:00", "2000-01-01T06:00:00"], dtype="datetime64[ns]"),
+            "time": np.array(
+                ["2000-01-01T00:00:00", "2000-01-01T06:00:00"], dtype="datetime64[ns]"
+            ),
         },
         attrs={"GRIB_pv": np.array([0.0, 1.0, 2.0, 3.0, 0.0, 0.3, 0.6, 1.0])},
         name="t",
@@ -157,12 +163,16 @@ def test_prepare_pressure_request_extracts_grib_pv_and_aligns_surface_pressure()
     )
 
 
-def test_prepare_pressure_request_accepts_external_hybrid_coefficients_and_lnsp() -> None:
+def test_prepare_pressure_request_accepts_external_hybrid_coefficients_and_lnsp() -> (
+    None
+):
     data = xr.DataArray(
         np.ones((2, 3, 4)),
         dims=("time", "hybrid", "values"),
         coords={
-            "time": np.array(["2000-01-01T00:00:00", "2000-01-01T06:00:00"], dtype="datetime64[ns]"),
+            "time": np.array(
+                ["2000-01-01T00:00:00", "2000-01-01T06:00:00"], dtype="datetime64[ns]"
+            ),
         },
         name="q",
     )
@@ -197,7 +207,9 @@ def test_pressure_vertical_interpolate_accepts_lnsp_end_to_end() -> None:
         np.array([[[250.0, 251.0], [260.0, 261.0], [270.0, 271.0]]], dtype=np.float64),
         dims=("time", "hybrid", "values"),
         coords={"time": [0], "hybrid": [1, 2, 3], "values": [0, 1]},
-        attrs={"GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])},
+        attrs={
+            "GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])
+        },
         name="t",
     )
     lnsp = xr.DataArray(
@@ -252,7 +264,9 @@ def test_hybrid_coefficients_are_sliced_for_contiguous_level_subset() -> None:
 def test_infer_reference_pressure_detects_pressure_unit_hybrid_a() -> None:
     assert _infer_reference_pressure_from_ak(np.array([0.0, 200.0, 5000.0])) == 1.0
     assert _infer_reference_pressure_from_ak(np.array([0.0, 0.1, 0.5])) == 100000.0
-    assert _infer_reference_pressure_from_ak(np.array([0.0, 0.1, 0.5]), units="Pa") == 1.0
+    assert (
+        _infer_reference_pressure_from_ak(np.array([0.0, 0.1, 0.5]), units="Pa") == 1.0
+    )
 
 
 def test_vertical_validation_metrics_ignore_pairwise_nonfinite_values() -> None:
@@ -321,16 +335,28 @@ def test_pressure_vertical_interpolate_returns_native_fullpos_output() -> None:
     data = xr.DataArray(
         np.array(
             [
-                [[210.0, 220.0, 230.0, 240.0], [260.0, 270.0, 280.0, 290.0], [300.0, 310.0, 320.0, 330.0]],
-                [[211.0, 221.0, 231.0, 241.0], [261.0, 271.0, 281.0, 291.0], [301.0, 311.0, 321.0, 331.0]],
+                [
+                    [210.0, 220.0, 230.0, 240.0],
+                    [260.0, 270.0, 280.0, 290.0],
+                    [300.0, 310.0, 320.0, 330.0],
+                ],
+                [
+                    [211.0, 221.0, 231.0, 241.0],
+                    [261.0, 271.0, 281.0, 291.0],
+                    [301.0, 311.0, 321.0, 331.0],
+                ],
             ]
         ),
         dims=("time", "hybrid", "values"),
         coords={"time": [0, 1]},
-        attrs={"GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])},
+        attrs={
+            "GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])
+        },
         name="q",
     )
-    sp = xr.DataArray(np.full((2, 4), 90000.0), dims=("time", "values"), coords={"time": [0, 1]})
+    sp = xr.DataArray(
+        np.full((2, 4), 90000.0), dims=("time", "values"), coords={"time": [0, 1]}
+    )
 
     out = vertical_interpolate(
         data,
@@ -352,12 +378,31 @@ def test_pressure_vertical_interpolate_dataset_uses_fullpos_wind_pair() -> None:
     attrs = {"GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])}
     ds = xr.Dataset(
         {
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 3, 2), 2.0), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.full((1, 3, 2), 0.001), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "v": xr.DataArray(
+                np.full((1, 3, 2), 2.0),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.full((1, 3, 2), 0.001),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -381,17 +426,38 @@ def test_pressure_vertical_interpolate_dataset_uses_fullpos_apache_for_tuvq() ->
     ds = xr.Dataset(
         {
             "t": xr.DataArray(
-                np.array([[[250.0, 251.0], [260.0, 261.0], [270.0, 271.0]]], dtype=np.float64),
+                np.array(
+                    [[[250.0, 251.0], [260.0, 261.0], [270.0, 271.0]]], dtype=np.float64
+                ),
                 dims=("time", "hybrid", "values"),
                 coords=coords,
                 attrs=attrs,
             ),
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 3, 2), 2.0), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.zeros((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "v": xr.DataArray(
+                np.full((1, 3, 2), 2.0),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.zeros((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -420,18 +486,43 @@ def test_pressure_vertical_interpolate_dataset_exposes_apache_lescale() -> None:
     ds = xr.Dataset(
         {
             "t": xr.DataArray(
-                np.array([[[250.0, 251.0], [260.0, 261.0], [270.0, 271.0]]], dtype=np.float64),
+                np.array(
+                    [[[250.0, 251.0], [260.0, 261.0], [270.0, 271.0]]], dtype=np.float64
+                ),
                 dims=("time", "hybrid", "values"),
                 coords=coords,
                 attrs=attrs,
             ),
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 3, 2), 2.0), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.full((1, 3, 2), 0.001), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "v": xr.DataArray(
+                np.full((1, 3, 2), 2.0),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.full((1, 3, 2), 0.001),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
-    target_sp = xr.DataArray(np.full((1, 2), 82000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
+    target_sp = xr.DataArray(
+        np.full((1, 2), 82000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -454,14 +545,36 @@ def test_pressure_vertical_interpolate_lescale_requires_tuvq_dataset() -> None:
     attrs = {"GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])}
     ds = xr.Dataset(
         {
-            "t": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
+            "t": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "v": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
-    with pytest.raises(ValueError, match="lescale=True requires Dataset input containing t, u, v, and q"):
+    with pytest.raises(
+        ValueError,
+        match="lescale=True requires Dataset input containing t, u, v, and q",
+    ):
         vertical_interpolate(
             ds,
             target="pressure",
@@ -477,15 +590,41 @@ def test_pressure_vertical_interpolate_validates_target_surface_pressure_type() 
     attrs = {"GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])}
     ds = xr.Dataset(
         {
-            "t": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.zeros((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
+            "t": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "v": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.zeros((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
-    with pytest.raises(TypeError, match="target_surface_pressure must be an xarray.DataArray"):
+    with pytest.raises(
+        TypeError, match="target_surface_pressure must be an xarray.DataArray"
+    ):
         vertical_interpolate(
             ds,
             target="pressure",
@@ -529,7 +668,9 @@ def test_native_hybrid_pressure_matches_column_pressure_targets() -> None:
     )
 
     by_column = _vertical_native.column_pressure_ppq(values, ak, bk, ps, targets)
-    by_hybrid = _vertical_native.hybrid_pressure_ppq(values, ak, bk, ps, target_ak, target_bk)
+    by_hybrid = _vertical_native.hybrid_pressure_ppq(
+        values, ak, bk, ps, target_ak, target_bk
+    )
 
     np.testing.assert_allclose(by_hybrid, by_column)
 
@@ -542,16 +683,24 @@ def test_native_apache_column_pressure_returns_dry_tuvq() -> None:
     ps = np.array([90000.0, 95000.0], dtype=np.float64)
     levels = np.array([30000.0, 80000.0], dtype=np.float64)
     targets = np.asfortranarray(np.tile(levels, (2, 1)))
-    t = np.asfortranarray(np.array([[250.0, 260.0, 270.0], [251.0, 261.0, 271.0]], dtype=np.float64))
-    u = np.asfortranarray(np.array([[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]], dtype=np.float64))
-    v = np.asfortranarray(np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64))
+    t = np.asfortranarray(
+        np.array([[250.0, 260.0, 270.0], [251.0, 261.0, 271.0]], dtype=np.float64)
+    )
+    u = np.asfortranarray(
+        np.array([[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]], dtype=np.float64)
+    )
+    v = np.asfortranarray(
+        np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64)
+    )
     q = np.zeros((2, 3), dtype=np.float64, order="F")
 
-    apache_t, apache_u, apache_v, apache_q = _vertical_native.apache_pressure_interpolate(
-        t, u, v, q, ak, bk, ps, targets
+    apache_t, apache_u, apache_v, apache_q = (
+        _vertical_native.apache_pressure_interpolate(t, u, v, q, ak, bk, ps, targets)
     )
 
-    np.testing.assert_allclose(apache_t, _vertical_native.column_pressure_ppt(t, ak, bk, ps, targets))
+    np.testing.assert_allclose(
+        apache_t, _vertical_native.column_pressure_ppt(t, ak, bk, ps, targets)
+    )
     np.testing.assert_allclose(apache_q, 0.0)
     for arr in (apache_t, apache_u, apache_v, apache_q):
         assert arr.shape == (2, 2)
@@ -565,12 +714,22 @@ def test_native_apache_column_pressure_accepts_lescale_option() -> None:
     bk = np.zeros(4, dtype=np.float64)
     ps = np.array([90000.0, 95000.0], dtype=np.float64)
     targets = np.asfortranarray(np.tile([30000.0, 85000.0], (2, 1)))
-    t = np.asfortranarray(np.array([[250.0, 260.0, 270.0], [251.0, 261.0, 271.0]], dtype=np.float64))
-    u = np.asfortranarray(np.array([[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]], dtype=np.float64))
-    v = np.asfortranarray(np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64))
-    q = np.asfortranarray(np.array([[0.001, 0.002, 0.003], [0.004, 0.005, 0.006]], dtype=np.float64))
+    t = np.asfortranarray(
+        np.array([[250.0, 260.0, 270.0], [251.0, 261.0, 271.0]], dtype=np.float64)
+    )
+    u = np.asfortranarray(
+        np.array([[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]], dtype=np.float64)
+    )
+    v = np.asfortranarray(
+        np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64)
+    )
+    q = np.asfortranarray(
+        np.array([[0.001, 0.002, 0.003], [0.004, 0.005, 0.006]], dtype=np.float64)
+    )
 
-    out = _vertical_native.apache_pressure_interpolate(t, u, v, q, ak, bk, ps, targets, True)
+    out = _vertical_native.apache_pressure_interpolate(
+        t, u, v, q, ak, bk, ps, targets, True
+    )
 
     assert len(out) == 4
     for arr in out:
@@ -586,13 +745,25 @@ def test_native_apache_lescale_uses_target_surface_pressure() -> None:
     ps = np.array([90000.0, 95000.0], dtype=np.float64)
     target_ps = np.array([82000.0, 87000.0], dtype=np.float64)
     targets = np.asfortranarray(np.tile([30000.0, 85000.0], (2, 1)))
-    t = np.asfortranarray(np.array([[250.0, 260.0, 270.0], [251.0, 261.0, 271.0]], dtype=np.float64))
-    u = np.asfortranarray(np.array([[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]], dtype=np.float64))
-    v = np.asfortranarray(np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64))
-    q = np.asfortranarray(np.array([[0.001, 0.002, 0.003], [0.004, 0.005, 0.006]], dtype=np.float64))
+    t = np.asfortranarray(
+        np.array([[250.0, 260.0, 270.0], [251.0, 261.0, 271.0]], dtype=np.float64)
+    )
+    u = np.asfortranarray(
+        np.array([[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]], dtype=np.float64)
+    )
+    v = np.asfortranarray(
+        np.array([[4.0, 5.0, 6.0], [40.0, 50.0, 60.0]], dtype=np.float64)
+    )
+    q = np.asfortranarray(
+        np.array([[0.001, 0.002, 0.003], [0.004, 0.005, 0.006]], dtype=np.float64)
+    )
 
-    baseline = _vertical_native.apache_pressure_interpolate(t, u, v, q, ak, bk, ps, targets, None, False)
-    lescale = _vertical_native.apache_pressure_interpolate(t, u, v, q, ak, bk, ps, targets, target_ps, True)
+    baseline = _vertical_native.apache_pressure_interpolate(
+        t, u, v, q, ak, bk, ps, targets, None, False
+    )
+    lescale = _vertical_native.apache_pressure_interpolate(
+        t, u, v, q, ak, bk, ps, targets, target_ps, True
+    )
 
     max_diffs = []
     for base, scaled in zip(baseline, lescale, strict=False):
@@ -612,7 +783,9 @@ def test_native_eta_pressures_match_fullpos_model_level_indexes() -> None:
 
     out = _vertical_native.eta_pressures(ak, bk, ps, levels)
 
-    expected = np.array([[10000.0, 40000.0, 75000.0], [10000.0, 40000.0, 77500.0]], dtype=np.float64)
+    expected = np.array(
+        [[10000.0, 40000.0, 75000.0], [10000.0, 40000.0, 77500.0]], dtype=np.float64
+    )
     np.testing.assert_allclose(out, expected)
 
 
@@ -627,7 +800,9 @@ def test_eta_vertical_interpolate_uses_native_fullpos_ppleta() -> None:
         attrs=attrs,
         name="q",
     )
-    sp = xr.DataArray(np.full((2, 4), 90000.0), dims=("time", "values"), coords={"time": [0, 1]})
+    sp = xr.DataArray(
+        np.full((2, 4), 90000.0), dims=("time", "values"), coords={"time": [0, 1]}
+    )
 
     out = vertical_interpolate(
         data,
@@ -651,12 +826,31 @@ def test_eta_vertical_interpolate_dataset_uses_fullpos_wind_pair() -> None:
     attrs = {"GRIB_pv": np.array([0.0, 20000.0, 60000.0, 0.0, 0.0, 0.0, 0.0, 1.0])}
     ds = xr.Dataset(
         {
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 3, 2), 2.0), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.full((1, 3, 2), 0.001), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "v": xr.DataArray(
+                np.full((1, 3, 2), 2.0),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.full((1, 3, 2), 0.001),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -684,7 +878,9 @@ def test_native_theta_pressures_matches_gptet_formula_for_linear_profile() -> No
     # Authentic OpenIFS CY49R1 YOMCST::RKAPPA = RD / (3.5 * RD) = 2/7
     kappa = 2.0 / 7.0
     theta = np.array([[340.0, 300.0, 260.0], [350.0, 310.0, 270.0]], dtype=np.float64)
-    temperature = np.asfortranarray(theta * (pressure_full[None, :] / 100000.0) ** kappa)
+    temperature = np.asfortranarray(
+        theta * (pressure_full[None, :] / 100000.0) ** kappa
+    )
     levels = np.array([320.0, 330.0], dtype=np.float64)
 
     out = _vertical_native.theta_pressures(temperature, ak, bk, ps, levels)
@@ -693,14 +889,22 @@ def test_native_theta_pressures_matches_gptet_formula_for_linear_profile() -> No
     np.testing.assert_allclose(out[1], [32500.0125, 25000.025], rtol=1e-12, atol=1e-9)
 
 
-def test_potential_temperature_vertical_interpolate_uses_native_fullpos_output() -> None:
+def test_potential_temperature_vertical_interpolate_uses_native_fullpos_output() -> (
+    None
+):
     ak = np.array([0.0, 20000.0, 60000.0, 100000.0], dtype=np.float64)
     bk = np.zeros(4, dtype=np.float64)
-    ps = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    ps = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
     pressure_full = np.array([10000.05, 40000.0, 80000.0], dtype=np.float64)
     # Authentic OpenIFS CY49R1 YOMCST::RKAPPA = RD / (3.5 * RD) = 2/7
     kappa = 2.0 / 7.0
-    theta = np.array([[[260.0, 270.0], [300.0, 310.0], [340.0, 350.0]]], dtype=np.float64)
+    theta = np.array(
+        [[[260.0, 270.0], [300.0, 310.0], [340.0, 350.0]]], dtype=np.float64
+    )
     temperature_values = theta * (pressure_full[None, :, None] / 100000.0) ** kappa
     attrs = {"GRIB_pv": np.concatenate([ak, bk])}
     temp = xr.DataArray(
@@ -734,7 +938,9 @@ def test_potential_temperature_vertical_interpolate_uses_native_fullpos_output()
     np.testing.assert_allclose(out.values, 1.0)
 
 
-def test_potential_temperature_dataset_uses_temperature_variable_and_wind_pair() -> None:
+def test_potential_temperature_dataset_uses_temperature_variable_and_wind_pair() -> (
+    None
+):
     ak = np.array([0.0, 20000.0, 60000.0, 100000.0], dtype=np.float64)
     bk = np.zeros(4, dtype=np.float64)
     attrs = {"GRIB_pv": np.concatenate([ak, bk])}
@@ -749,11 +955,22 @@ def test_potential_temperature_dataset_uses_temperature_variable_and_wind_pair()
     ds = xr.Dataset(
         {
             "t": temperature,
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=temperature.dims, coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 3, 2), 2.0), dims=temperature.dims, coords=coords, attrs=attrs),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)), dims=temperature.dims, coords=coords, attrs=attrs
+            ),
+            "v": xr.DataArray(
+                np.full((1, 3, 2), 2.0),
+                dims=temperature.dims,
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -798,7 +1015,9 @@ def test_native_temperature_pressures_returns_finite_targets() -> None:
     assert np.all(out > 0.0)
 
 
-def test_temperature_vertical_interpolate_dataset_uses_temperature_variable_and_wind_pair() -> None:
+def test_temperature_vertical_interpolate_dataset_uses_temperature_variable_and_wind_pair() -> (
+    None
+):
     ak = np.array([0.0, 5000.0, 20000.0, 50000.0, 100000.0], dtype=np.float64)
     bk = np.zeros(5, dtype=np.float64)
     attrs = {"GRIB_pv": np.concatenate([ak, bk])}
@@ -813,12 +1032,28 @@ def test_temperature_vertical_interpolate_dataset_uses_temperature_variable_and_
     ds = xr.Dataset(
         {
             "t": temperature,
-            "u": xr.DataArray(np.ones((1, 4, 2)), dims=temperature.dims, coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 4, 2), 2.0), dims=temperature.dims, coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.full((1, 4, 2), 0.001), dims=temperature.dims, coords=coords, attrs=attrs),
+            "u": xr.DataArray(
+                np.ones((1, 4, 2)), dims=temperature.dims, coords=coords, attrs=attrs
+            ),
+            "v": xr.DataArray(
+                np.full((1, 4, 2), 2.0),
+                dims=temperature.dims,
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.full((1, 4, 2), 0.001),
+                dims=temperature.dims,
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -870,7 +1105,9 @@ def test_native_height_above_orography_pressures_returns_finite_targets() -> Non
     assert np.all(out[:, 2] < out[:, 1])
 
 
-def test_height_above_orography_vertical_interpolate_dataset_uses_fullpos_gpgeo_fpps() -> None:
+def test_height_above_orography_vertical_interpolate_dataset_uses_fullpos_gpgeo_fpps() -> (
+    None
+):
     ak = np.array([10000.0, 30000.0, 70000.0, 100000.0], dtype=np.float64)
     bk = np.zeros(4, dtype=np.float64)
     attrs = {"GRIB_pv": np.concatenate([ak, bk])}
@@ -885,13 +1122,33 @@ def test_height_above_orography_vertical_interpolate_dataset_uses_fullpos_gpgeo_
     ds = xr.Dataset(
         {
             "t": temperature,
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=temperature.dims, coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 3, 2), 2.0), dims=temperature.dims, coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.full((1, 3, 2), 0.001), dims=temperature.dims, coords=coords, attrs=attrs),
-            "z": xr.DataArray(np.array([0.0, 1500.0], dtype=np.float64), dims=("values",), coords={"values": [0, 1]}),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)), dims=temperature.dims, coords=coords, attrs=attrs
+            ),
+            "v": xr.DataArray(
+                np.full((1, 3, 2), 2.0),
+                dims=temperature.dims,
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.full((1, 3, 2), 0.001),
+                dims=temperature.dims,
+                coords=coords,
+                attrs=attrs,
+            ),
+            "z": xr.DataArray(
+                np.array([0.0, 1500.0], dtype=np.float64),
+                dims=("values",),
+                coords={"values": [0, 1]},
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 100000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 100000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -948,7 +1205,9 @@ def test_native_height_above_sea_pressures_returns_finite_targets() -> None:
     assert np.all(out[:, 2] < out[:, 1])
 
 
-def test_height_above_sea_vertical_interpolate_dataset_uses_fullpos_gpgeo_fpps() -> None:
+def test_height_above_sea_vertical_interpolate_dataset_uses_fullpos_gpgeo_fpps() -> (
+    None
+):
     ak = np.array([10000.0, 30000.0, 70000.0, 100000.0], dtype=np.float64)
     bk = np.zeros(4, dtype=np.float64)
     attrs = {"GRIB_pv": np.concatenate([ak, bk])}
@@ -963,13 +1222,33 @@ def test_height_above_sea_vertical_interpolate_dataset_uses_fullpos_gpgeo_fpps()
     ds = xr.Dataset(
         {
             "t": temperature,
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=temperature.dims, coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 3, 2), 2.0), dims=temperature.dims, coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.full((1, 3, 2), 0.001), dims=temperature.dims, coords=coords, attrs=attrs),
-            "z": xr.DataArray(np.array([0.0, 1500.0], dtype=np.float64), dims=("values",), coords={"values": [0, 1]}),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)), dims=temperature.dims, coords=coords, attrs=attrs
+            ),
+            "v": xr.DataArray(
+                np.full((1, 3, 2), 2.0),
+                dims=temperature.dims,
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.full((1, 3, 2), 0.001),
+                dims=temperature.dims,
+                coords=coords,
+                attrs=attrs,
+            ),
+            "z": xr.DataArray(
+                np.array([0.0, 1500.0], dtype=np.float64),
+                dims=("values",),
+                coords={"values": [0, 1]},
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 100000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 100000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -1006,11 +1285,21 @@ def test_flight_level_matches_equivalent_height_above_sea_pressures() -> None:
     ds = xr.Dataset(
         {
             "t": temperature,
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=temperature.dims, coords=coords, attrs=attrs),
-            "z": xr.DataArray(np.array([0.0, 1500.0], dtype=np.float64), dims=("values",), coords={"values": [0, 1]}),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)), dims=temperature.dims, coords=coords, attrs=attrs
+            ),
+            "z": xr.DataArray(
+                np.array([0.0, 1500.0], dtype=np.float64),
+                dims=("values",),
+                coords={"values": [0, 1]},
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 100000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 100000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     flight = vertical_interpolate(
         ds,
@@ -1075,15 +1364,23 @@ def test_native_gppvo_diagnoses_pv_and_theta() -> None:
     bk = np.zeros(4, dtype=np.float64)
     ps = np.array([90000.0, 95000.0], dtype=np.float64)
     coriolis = np.array([1.0e-4, 1.2e-4], dtype=np.float64)
-    u = np.asfortranarray(np.array([[10.0, 15.0, 20.0], [12.0, 17.0, 22.0]], dtype=np.float64))
-    v = np.asfortranarray(np.array([[5.0, 7.0, 9.0], [6.0, 8.0, 10.0]], dtype=np.float64))
-    t = np.asfortranarray(np.array([[260.0, 270.0, 280.0], [262.0, 272.0, 282.0]], dtype=np.float64))
+    u = np.asfortranarray(
+        np.array([[10.0, 15.0, 20.0], [12.0, 17.0, 22.0]], dtype=np.float64)
+    )
+    v = np.asfortranarray(
+        np.array([[5.0, 7.0, 9.0], [6.0, 8.0, 10.0]], dtype=np.float64)
+    )
+    t = np.asfortranarray(
+        np.array([[260.0, 270.0, 280.0], [262.0, 272.0, 282.0]], dtype=np.float64)
+    )
     vort = np.asfortranarray(np.full((2, 3), 1.0e-5, dtype=np.float64))
     tm = np.asfortranarray(np.full((2, 3), 1.0e-6, dtype=np.float64))
     tl = np.asfortranarray(np.full((2, 3), -1.0e-6, dtype=np.float64))
     spm = np.array([0.01, 0.02], dtype=np.float64)
     spl = np.array([-0.01, -0.02], dtype=np.float64)
-    kappa = np.asfortranarray(np.full((2, 3), 287.0596736665907 / 1004.7095955714683, dtype=np.float64))
+    kappa = np.asfortranarray(
+        np.full((2, 3), 287.0596736665907 / 1004.7095955714683, dtype=np.float64)
+    )
 
     pv, theta = _vertical_native.diagnose_potential_vorticity(
         u,
@@ -1118,7 +1415,9 @@ def test_native_ectrans_vector_scalar_diagnostics_returns_finite_derivatives() -
     points = int(pl.sum())
     u = np.ascontiguousarray(np.ones((2, points), dtype=np.float64))
     v = np.ascontiguousarray(np.zeros((2, points), dtype=np.float64))
-    scalars = np.ascontiguousarray(np.vstack([np.ones(points), np.ones(points)]), dtype=np.float64)
+    scalars = np.ascontiguousarray(
+        np.vstack([np.ones(points), np.ones(points)]), dtype=np.float64
+    )
 
     vort, div, ns, ew = _ectrans.vector_scalar_diagnostics(u, v, scalars, pl, 3)
 
@@ -1162,14 +1461,36 @@ def test_diagnose_potential_vorticity_auto_prepares_native_inputs() -> None:
     }
     shape = (1, 3, 2 * n, 4 * n)
     lat = np.deg2rad(coords["latitude"])[None, None, :, None]
-    u = xr.DataArray(10.0 + np.zeros(shape), dims=("time", "hybrid", "latitude", "longitude"), coords=coords, attrs=attrs, name="u")
-    v = xr.DataArray(2.0 * np.cos(lat) + np.zeros(shape), dims=u.dims, coords=coords, attrs=attrs, name="v")
-    t = xr.DataArray(260.0 + 5.0 * np.sin(lat) + np.zeros(shape), dims=u.dims, coords=coords, attrs=attrs, name="t")
+    u = xr.DataArray(
+        10.0 + np.zeros(shape),
+        dims=("time", "hybrid", "latitude", "longitude"),
+        coords=coords,
+        attrs=attrs,
+        name="u",
+    )
+    v = xr.DataArray(
+        2.0 * np.cos(lat) + np.zeros(shape),
+        dims=u.dims,
+        coords=coords,
+        attrs=attrs,
+        name="v",
+    )
+    t = xr.DataArray(
+        260.0 + 5.0 * np.sin(lat) + np.zeros(shape),
+        dims=u.dims,
+        coords=coords,
+        attrs=attrs,
+        name="t",
+    )
     q = xr.zeros_like(t)
     sp = xr.DataArray(
         np.full((1, 2 * n, 4 * n), 90000.0),
         dims=("time", "latitude", "longitude"),
-        coords={"time": [0], "latitude": coords["latitude"], "longitude": coords["longitude"]},
+        coords={
+            "time": [0],
+            "latitude": coords["latitude"],
+            "longitude": coords["longitude"],
+        },
     )
 
     out = diagnose_potential_vorticity(
@@ -1196,17 +1517,49 @@ def test_diagnose_potential_vorticity_xarray_wrapper_uses_fullpos_gppvo() -> Non
     attrs = {"GRIB_pv": np.concatenate([ak, bk])}
     coords = {"time": [0], "hybrid": [1, 2, 3], "values": [0, 1]}
     dims = ("time", "hybrid", "values")
-    u = xr.DataArray(np.array([[[10.0, 12.0], [15.0, 17.0], [20.0, 22.0]]]), dims=dims, coords=coords, attrs=attrs)
-    v = xr.DataArray(np.array([[[5.0, 6.0], [7.0, 8.0], [9.0, 10.0]]]), dims=dims, coords=coords, attrs=attrs)
-    t = xr.DataArray(np.array([[[260.0, 262.0], [270.0, 272.0], [280.0, 282.0]]]), dims=dims, coords=coords, attrs=attrs, name="t")
+    u = xr.DataArray(
+        np.array([[[10.0, 12.0], [15.0, 17.0], [20.0, 22.0]]]),
+        dims=dims,
+        coords=coords,
+        attrs=attrs,
+    )
+    v = xr.DataArray(
+        np.array([[[5.0, 6.0], [7.0, 8.0], [9.0, 10.0]]]),
+        dims=dims,
+        coords=coords,
+        attrs=attrs,
+    )
+    t = xr.DataArray(
+        np.array([[[260.0, 262.0], [270.0, 272.0], [280.0, 282.0]]]),
+        dims=dims,
+        coords=coords,
+        attrs=attrs,
+        name="t",
+    )
     vort = xr.full_like(t, 1.0e-5)
     tm = xr.full_like(t, 1.0e-6)
     tl = xr.full_like(t, -1.0e-6)
     kappa = xr.full_like(t, 287.0596736665907 / 1004.7095955714683)
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
-    coriolis = xr.DataArray(np.array([[1.0e-4, 1.2e-4]]), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
-    spm = xr.DataArray(np.array([[0.01, 0.02]]), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
-    spl = xr.DataArray(np.array([[-0.01, -0.02]]), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
+    coriolis = xr.DataArray(
+        np.array([[1.0e-4, 1.2e-4]]),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
+    spm = xr.DataArray(
+        np.array([[0.01, 0.02]]),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
+    spl = xr.DataArray(
+        np.array([[-0.01, -0.02]]),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = diagnose_potential_vorticity(
         u=u,
@@ -1234,7 +1587,11 @@ def test_potential_vorticity_vertical_interpolate_uses_native_fullpos_output() -
     ak = np.array([0.0, 20000.0, 60000.0, 100000.0], dtype=np.float64)
     bk = np.zeros(4, dtype=np.float64)
     coords = {"time": [0], "hybrid": [1, 2, 3], "values": [0, 1]}
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
     pv = xr.DataArray(
         np.array([[[1.0, 1.5], [4.0, 4.5], [8.0, 8.5]]], dtype=np.float64),
         dims=("time", "hybrid", "values"),
@@ -1249,7 +1606,11 @@ def test_potential_vorticity_vertical_interpolate_uses_native_fullpos_output() -
         name="q",
     )
     ds = xr.Dataset({"q": q, "pv": pv})
-    coriolis = xr.DataArray(np.array([[1.0e-4, 1.1e-4]], dtype=np.float64), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    coriolis = xr.DataArray(
+        np.array([[1.0e-4, 1.1e-4]], dtype=np.float64),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,
@@ -1288,15 +1649,37 @@ def test_potential_vorticity_vertical_interpolate_auto_diagnoses_native_pv() -> 
     }
     shape = (1, 3, 2 * n, 4 * n)
     lat = np.deg2rad(coords["latitude"])[None, None, :, None]
-    u = xr.DataArray(10.0 + np.zeros(shape), dims=("time", "hybrid", "latitude", "longitude"), coords=coords, attrs=attrs, name="u")
-    v = xr.DataArray(2.0 * np.cos(lat) + np.zeros(shape), dims=u.dims, coords=coords, attrs=attrs, name="v")
-    t = xr.DataArray(260.0 + 5.0 * np.sin(lat) + np.zeros(shape), dims=u.dims, coords=coords, attrs=attrs, name="t")
+    u = xr.DataArray(
+        10.0 + np.zeros(shape),
+        dims=("time", "hybrid", "latitude", "longitude"),
+        coords=coords,
+        attrs=attrs,
+        name="u",
+    )
+    v = xr.DataArray(
+        2.0 * np.cos(lat) + np.zeros(shape),
+        dims=u.dims,
+        coords=coords,
+        attrs=attrs,
+        name="v",
+    )
+    t = xr.DataArray(
+        260.0 + 5.0 * np.sin(lat) + np.zeros(shape),
+        dims=u.dims,
+        coords=coords,
+        attrs=attrs,
+        name="t",
+    )
     q = xr.zeros_like(t).rename("q")
     q.attrs = dict(attrs)
     sp = xr.DataArray(
         np.full((1, 2 * n, 4 * n), 90000.0),
         dims=("time", "latitude", "longitude"),
-        coords={"time": [0], "latitude": coords["latitude"], "longitude": coords["longitude"]},
+        coords={
+            "time": [0],
+            "latitude": coords["latitude"],
+            "longitude": coords["longitude"],
+        },
     )
     coriolis = xr.full_like(sp, 1.0e-4)
     ds = xr.Dataset({"u": u, "v": v, "t": t, "q": q})
@@ -1325,16 +1708,28 @@ def test_model_level_vertical_interpolate_uses_native_fullpos_output() -> None:
     data = xr.DataArray(
         np.array(
             [
-                [[210.0, 220.0, 230.0, 240.0], [260.0, 270.0, 280.0, 290.0], [300.0, 310.0, 320.0, 330.0]],
-                [[211.0, 221.0, 231.0, 241.0], [261.0, 271.0, 281.0, 291.0], [301.0, 311.0, 321.0, 331.0]],
+                [
+                    [210.0, 220.0, 230.0, 240.0],
+                    [260.0, 270.0, 280.0, 290.0],
+                    [300.0, 310.0, 320.0, 330.0],
+                ],
+                [
+                    [211.0, 221.0, 231.0, 241.0],
+                    [261.0, 271.0, 281.0, 291.0],
+                    [301.0, 311.0, 321.0, 331.0],
+                ],
             ]
         ),
         dims=("time", "hybrid", "values"),
         coords={"time": [0, 1]},
-        attrs={"GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])},
+        attrs={
+            "GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])
+        },
         name="q",
     )
-    sp = xr.DataArray(np.full((2, 4), 90000.0), dims=("time", "values"), coords={"time": [0, 1]})
+    sp = xr.DataArray(
+        np.full((2, 4), 90000.0), dims=("time", "values"), coords={"time": [0, 1]}
+    )
 
     out = vertical_interpolate(
         data,
@@ -1356,12 +1751,31 @@ def test_model_level_vertical_interpolate_dataset_uses_fullpos_wind_pair() -> No
     attrs = {"GRIB_pv": np.array([0.0, 20000.0, 60000.0, 100000.0, 0.0, 0.0, 0.0, 0.0])}
     ds = xr.Dataset(
         {
-            "u": xr.DataArray(np.ones((1, 3, 2)), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "v": xr.DataArray(np.full((1, 3, 2), 2.0), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
-            "q": xr.DataArray(np.full((1, 3, 2), 0.001), dims=("time", "hybrid", "values"), coords=coords, attrs=attrs),
+            "u": xr.DataArray(
+                np.ones((1, 3, 2)),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "v": xr.DataArray(
+                np.full((1, 3, 2), 2.0),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
+            "q": xr.DataArray(
+                np.full((1, 3, 2), 0.001),
+                dims=("time", "hybrid", "values"),
+                coords=coords,
+                attrs=attrs,
+            ),
         }
     )
-    sp = xr.DataArray(np.full((1, 2), 90000.0), dims=("time", "values"), coords={"time": [0], "values": [0, 1]})
+    sp = xr.DataArray(
+        np.full((1, 2), 90000.0),
+        dims=("time", "values"),
+        coords={"time": [0], "values": [0, 1]},
+    )
 
     out = vertical_interpolate(
         ds,

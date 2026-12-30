@@ -26,7 +26,9 @@ def _unknown_chunk(arr: np.ndarray, axis: int):
     """Return a Dask array whose size along ``axis`` is ``NaN`` (unknown chunks)."""
     da = pytest.importorskip("dask.array")
     lazy = da.from_array(arr, chunks=tuple(max(1, s // 2) for s in arr.shape))
-    mask = da.from_array(np.ones(arr.shape[axis], dtype=bool), chunks=max(1, arr.shape[axis] // 2))
+    mask = da.from_array(
+        np.ones(arr.shape[axis], dtype=bool), chunks=max(1, arr.shape[axis] // 2)
+    )
     idx = tuple(mask if i == axis else slice(None) for i in range(arr.ndim))
     out = lazy[idx]
     assert any(np.isnan(s) for s in out.shape)
@@ -57,7 +59,9 @@ def test_tofd_unknown_chunk_dask_matches_eager(sigflt_ndim: int) -> None:
         _unknown_chunk(sig_in, sig_in.ndim - 1),
         axis=0,
     )
-    np.testing.assert_allclose(_compute(lazy), eager, rtol=RTOL, atol=ATOL, equal_nan=True)
+    np.testing.assert_allclose(
+        _compute(lazy), eager, rtol=RTOL, atol=ATOL, equal_nan=True
+    )
 
 
 def test_layer_richardson_unknown_chunk_dask_matches_eager() -> None:
@@ -66,7 +70,9 @@ def test_layer_richardson_unknown_chunk_dask_matches_eager() -> None:
     lazy = fp.physics.diagnose_layer_richardson(
         *(_unknown_chunk(a, 1) for a in (u, v, t, q, geom)), axis=0
     )
-    np.testing.assert_allclose(_compute(lazy), eager, rtol=RTOL, atol=ATOL, equal_nan=True)
+    np.testing.assert_allclose(
+        _compute(lazy), eager, rtol=RTOL, atol=ATOL, equal_nan=True
+    )
 
 
 def test_cloud_diag_inactive_columns_stay_unset_and_chain() -> None:
@@ -122,13 +128,17 @@ def _ice_args(p: float, t: float, cc: float, qi: float):
     ],
 )
 def test_ice_effective_radius_domain_guards_return_nan(scheme, p, t, cc, qi) -> None:
-    out = fp.physics.diagnose_ice_effective_radius(*_ice_args(p, t, cc, qi), scheme=scheme)
+    out = fp.physics.diagnose_ice_effective_radius(
+        *_ice_args(p, t, cc, qi), scheme=scheme
+    )
     assert np.all(np.isnan(out))
 
 
 @pytest.mark.parametrize("scheme", ["sun_rikus", "liou_ou"])
 def test_ice_effective_radius_valid_domain_stays_finite(scheme) -> None:
-    out = fp.physics.diagnose_ice_effective_radius(*_ice_args(50000.0, 240.0, 0.5, 1e-4), scheme=scheme)
+    out = fp.physics.diagnose_ice_effective_radius(
+        *_ice_args(50000.0, 240.0, 0.5, 1e-4), scheme=scheme
+    )
     assert np.all(np.isfinite(out))
 
 
@@ -139,8 +149,19 @@ def test_monin_obukhov_nonfinite_pressure_or_temperature_is_all_nan() -> None:
     def run(t: float, ps: float):
         a = lambda x: np.array([x])  # noqa: E731
         return fp.physics.diagnose_monin_obukhov_from_profile(
-            a(5.0), a(2.0), a(t), a(0.006), a(ps), a(geom), a(cp * 279.0 + geom),
-            a(cp * 282.0), a(0.008), a(0.05), a(0.005), a(0.005), a(0.02),
+            a(5.0),
+            a(2.0),
+            a(t),
+            a(0.006),
+            a(ps),
+            a(geom),
+            a(cp * 279.0 + geom),
+            a(cp * 282.0),
+            a(0.008),
+            a(0.05),
+            a(0.005),
+            a(0.005),
+            a(0.02),
         )
 
     for res in (run(279.0, np.nan), run(np.nan, 101325.0)):

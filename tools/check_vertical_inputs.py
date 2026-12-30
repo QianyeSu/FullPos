@@ -12,8 +12,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Validate ERA5/OpenIFS pressure-level vertical interpolation inputs."
     )
-    parser.add_argument("model", type=Path, help="Path to model-level GRIB/NetCDF input")
-    parser.add_argument("surface", type=Path, help="Path to surface-pressure GRIB/NetCDF input")
+    parser.add_argument(
+        "model", type=Path, help="Path to model-level GRIB/NetCDF input"
+    )
+    parser.add_argument(
+        "surface", type=Path, help="Path to surface-pressure GRIB/NetCDF input"
+    )
     parser.add_argument(
         "--coeffs",
         type=Path,

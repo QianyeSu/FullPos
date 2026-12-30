@@ -32,17 +32,32 @@ POLICIES = (
 
 
 def test_normalize_nonlinear_policy_aliases_and_conflicts() -> None:
-    assert normalize_nonlinear_policy(nonlinear="renormalize") == "missing_if_all_missing"
-    assert normalize_nonlinear_policy(nonlinear="missing-if-all") == "missing_if_all_missing"
-    assert normalize_nonlinear_policy(missing_policy="missing-if-any-missing") == "missing_if_any_missing"
-    assert normalize_nonlinear_policy(nonlinear="missing_if_heaviest") == "missing_if_heaviest_missing"
+    assert (
+        normalize_nonlinear_policy(nonlinear="renormalize") == "missing_if_all_missing"
+    )
+    assert (
+        normalize_nonlinear_policy(nonlinear="missing-if-all")
+        == "missing_if_all_missing"
+    )
+    assert (
+        normalize_nonlinear_policy(missing_policy="missing-if-any-missing")
+        == "missing_if_any_missing"
+    )
+    assert (
+        normalize_nonlinear_policy(nonlinear="missing_if_heaviest")
+        == "missing_if_heaviest_missing"
+    )
     assert normalize_nonlinear_policy(missing_policy="Heaviest") == "heaviest"
     assert (
-        normalize_nonlinear_policy(nonlinear="renormalize", missing_policy="missing-if-all-missing")
+        normalize_nonlinear_policy(
+            nonlinear="renormalize", missing_policy="missing-if-all-missing"
+        )
         == "missing_if_all_missing"
     )
     with pytest.raises(ValueError, match="conflicting"):
-        normalize_nonlinear_policy(nonlinear="heaviest", missing_policy="missing_if_any")
+        normalize_nonlinear_policy(
+            nonlinear="heaviest", missing_policy="missing_if_any"
+        )
     with pytest.raises(ValueError, match="unknown"):
         normalize_nonlinear_policy(nonlinear="unknown_policy")
 
@@ -54,11 +69,25 @@ def test_spectral_preserves_missing_policy_and_rejects_nonlinear() -> None:
         coords={"latitude": gaussian_latitudes(8), "longitude": regular_longitudes(16)},
     )
     with pytest.raises(ValueError, match="spectral regridding requires finite input"):
-        regrid(da, source_grid="N4", target_grid="N4", method="spectral", missing_policy="error")
-    out_ign = spectral_regrid(da, source_grid="N4", target_grid="N4", missing_policy="ignore")
+        regrid(
+            da,
+            source_grid="N4",
+            target_grid="N4",
+            method="spectral",
+            missing_policy="error",
+        )
+    out_ign = spectral_regrid(
+        da, source_grid="N4", target_grid="N4", missing_policy="ignore"
+    )
     assert np.all(np.isnan(out_ign.values))
     with pytest.raises(ValueError, match="only supported for weighted"):
-        regrid(da, source_grid="N4", target_grid="N4", method="spectral", nonlinear="heaviest")
+        regrid(
+            da,
+            source_grid="N4",
+            target_grid="N4",
+            method="spectral",
+            nonlinear="heaviest",
+        )
     with pytest.raises(ValueError, match="spectral missing_policy"):
         Regridder("N4", "N4", method="spectral", missing_policy="missing_if_any")
 
@@ -74,7 +103,9 @@ def test_conservative_all_three_kernels_all_mir_policies(dtype) -> None:
     base[0, 2], base[0, 3], base[1, 2], base[1, 3] = 20.0, 30.0, 40.0, 50.0
 
     # Finite input: Heaviest snaps to row 1 col 0 (300.0) & row 1 col 2 (40.0)
-    out_fin_h = conservative_interpolate(base, source_grid=src_ll, target_grid=tgt_ll, nonlinear="heaviest")
+    out_fin_h = conservative_interpolate(
+        base, source_grid=src_ll, target_grid=tgt_ll, nonlinear="heaviest"
+    )
     assert out_fin_h.dtype == dtype
     assert np.isclose(out_fin_h[0, 0], 300.0) and np.isclose(out_fin_h[0, 1], 40.0)
 
@@ -86,7 +117,9 @@ def test_conservative_all_three_kernels_all_mir_policies(dtype) -> None:
     batch = np.stack([f0, f1], axis=0)
 
     res = {
-        pol: conservative_interpolate(batch, source_grid=src_ll, target_grid=tgt_ll, missing_policy=pol)
+        pol: conservative_interpolate(
+            batch, source_grid=src_ll, target_grid=tgt_ll, missing_policy=pol
+        )
         for pol in POLICIES
     }
     for pol in POLICIES:
@@ -98,7 +131,9 @@ def test_conservative_all_three_kernels_all_mir_policies(dtype) -> None:
     assert np.isnan(res["missing_if_heaviest_missing"][0, 0, 0])
     assert np.isfinite(res["missing_if_heaviest_missing"][1, 0, 1])
     assert np.isfinite(res["missing_if_all_missing"][0, 0, 0])
-    assert np.isnan(res["heaviest"][0, 0, 0]) and np.isclose(res["heaviest"][1, 0, 1], 40.0)
+    assert np.isnan(res["heaviest"][0, 0, 0]) and np.isclose(
+        res["heaviest"][1, 0, 1], 40.0
+    )
 
     # Explicit 2D per-field src_mask (no NaNs in values)
     mask2d = np.ones((2, 4, 8), dtype=bool)
@@ -119,10 +154,34 @@ def test_conservative_all_three_kernels_all_mir_policies(dtype) -> None:
     hp_vals[0] = np.nan
     hp_vals[1:4] = [10.0, 20.0, 30.0]
     hp_vals[4:8] = [100.0, 200.0, 300.0, np.nan]
-    hp_any = regrid_values(hp_vals, source_grid="HN4", target_grid="HN2", method="conservative", nonlinear="missing_if_any")
-    hp_mh = regrid_values(hp_vals, source_grid="HN4", target_grid="HN2", method="conservative", nonlinear="missing_if_heaviest")
-    hp_all = regrid_values(hp_vals, source_grid="HN4", target_grid="HN2", method="conservative", nonlinear="missing_if_all")
-    hp_h = regrid_values(hp_vals, source_grid="HN4", target_grid="HN2", method="conservative", nonlinear="heaviest")
+    hp_any = regrid_values(
+        hp_vals,
+        source_grid="HN4",
+        target_grid="HN2",
+        method="conservative",
+        nonlinear="missing_if_any",
+    )
+    hp_mh = regrid_values(
+        hp_vals,
+        source_grid="HN4",
+        target_grid="HN2",
+        method="conservative",
+        nonlinear="missing_if_heaviest",
+    )
+    hp_all = regrid_values(
+        hp_vals,
+        source_grid="HN4",
+        target_grid="HN2",
+        method="conservative",
+        nonlinear="missing_if_all",
+    )
+    hp_h = regrid_values(
+        hp_vals,
+        source_grid="HN4",
+        target_grid="HN2",
+        method="conservative",
+        nonlinear="heaviest",
+    )
     assert np.isnan(hp_any[0]) and np.isnan(hp_any[1])
     assert np.isnan(hp_mh[0]) and np.isclose(hp_mh[1], 200.0)
     assert np.isclose(hp_all[0], 20.0) and np.isclose(hp_all[1], 200.0)
@@ -131,9 +190,15 @@ def test_conservative_all_three_kernels_all_mir_policies(dtype) -> None:
     # 3. SparseCsr: H4 Ring -> LL90.0
     h4_ring = np.arange(1, 12 * 16 + 1, dtype=dtype)
     h4_ring[0] = np.nan
-    csr_any = conservative_interpolate(h4_ring, source_grid="H4", target_grid="LL90.0", nonlinear="missing_if_any")
-    csr_all = conservative_interpolate(h4_ring, source_grid="H4", target_grid="LL90.0", nonlinear="missing_if_all")
-    csr_h = conservative_interpolate(h4_ring, source_grid="H4", target_grid="LL90.0", nonlinear="heaviest")
+    csr_any = conservative_interpolate(
+        h4_ring, source_grid="H4", target_grid="LL90.0", nonlinear="missing_if_any"
+    )
+    csr_all = conservative_interpolate(
+        h4_ring, source_grid="H4", target_grid="LL90.0", nonlinear="missing_if_all"
+    )
+    csr_h = conservative_interpolate(
+        h4_ring, source_grid="H4", target_grid="LL90.0", nonlinear="heaviest"
+    )
     assert csr_any.dtype == dtype and np.isnan(csr_any).any()
     assert np.all(np.isfinite(csr_all))
     assert np.all(np.isfinite(csr_h) | np.isnan(csr_h))
@@ -227,7 +292,9 @@ def test_voronoi_knn_fe_all_mir_policies(dtype) -> None:
     src_lons = np.array([0.0, 10.0, 10.0, 0.0], dtype=np.float64)
     tgt_lats = np.array([2.0], dtype=np.float64)
     tgt_lons = np.array([2.0], dtype=np.float64)
-    u_grid = unstructured_grid(src_lats, src_lons, quads=np.array([[0, 1, 2, 3]], dtype=np.uint32))
+    u_grid = unstructured_grid(
+        src_lats, src_lons, quads=np.array([[0, 1, 2, 3]], dtype=np.uint32)
+    )
 
     # Vertex 0 is closest/heaviest; vertex 2 is farthest/lightest
     v_all_fin = np.array([10.0, 20.0, 30.0, 40.0], dtype=dtype)
@@ -246,7 +313,11 @@ def test_voronoi_knn_fe_all_mir_policies(dtype) -> None:
         nonlinear="heaviest",
     )
     assert knn_h.dtype == dtype
-    assert np.isclose(knn_h[0, 0], 10.0) and np.isnan(knn_h[1, 0]) and np.isclose(knn_h[2, 0], 10.0)
+    assert (
+        np.isclose(knn_h[0, 0], 10.0)
+        and np.isnan(knn_h[1, 0])
+        and np.isclose(knn_h[2, 0], 10.0)
+    )
 
     with pytest.raises(ValueError, match="conflicting"):
         knn_interpolate(
@@ -267,7 +338,11 @@ def test_voronoi_knn_fe_all_mir_policies(dtype) -> None:
         missing_policy="heaviest",
     )
     assert fe_h.dtype == dtype
-    assert np.isclose(fe_h[0, 0], 10.0) and np.isnan(fe_h[1, 0]) and np.isclose(fe_h[2, 0], 10.0)
+    assert (
+        np.isclose(fe_h[0, 0], 10.0)
+        and np.isnan(fe_h[1, 0])
+        and np.isclose(fe_h[2, 0], 10.0)
+    )
 
     fe_any = regrid_values(
         v_light_nan,
@@ -307,6 +382,12 @@ def test_voronoi_knn_fe_all_mir_policies(dtype) -> None:
         {"t": (("values",), v_light_nan), "q": (("values",), v_all_fin)},
         coords={"latitude": ("values", src_lats), "longitude": ("values", src_lons)},
     )
-    out_ds = regrid(ds, source_grid=u_grid, target_grid="LL90.0", method="voronoi", nonlinear="missing_if_any")
+    out_ds = regrid(
+        ds,
+        source_grid=u_grid,
+        target_grid="LL90.0",
+        method="voronoi",
+        nonlinear="missing_if_any",
+    )
     assert isinstance(out_ds, xr.Dataset)
     assert out_ds["t"].dtype == dtype

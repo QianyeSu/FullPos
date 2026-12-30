@@ -132,7 +132,9 @@ def test_tight_budget_env_dask_policy_and_low_ram_slab_contract(
         optimal_max_batch=137,
         batch_axis_kind="level",
     )
-    data = DataFootprint(n_units=137, cols_per_unit=F320_COLS, itemsize=4, n_active_fields=2)
+    data = DataFootprint(
+        n_units=137, cols_per_unit=F320_COLS, itemsize=4, n_active_fields=2
+    )
 
     # Low-RAM host must still slab (including large fixed_table_bytes).
     assert plan_dynamic_batch_size(data, operator=op, hardware=hw_low) < 137
@@ -157,7 +159,12 @@ def test_tight_budget_env_dask_policy_and_low_ram_slab_contract(
 
     # Custom PlannerPolicy must still be honored.
     custom_policy = PlannerPolicy(slab_target_bytes=64 * MIB, slab_max_levels=16)
-    assert plan_dynamic_batch_size(data, operator=op, policy=custom_policy, hardware=hw_high) <= 16
+    assert (
+        plan_dynamic_batch_size(
+            data, operator=op, policy=custom_policy, hardware=hw_high
+        )
+        <= 16
+    )
 
     # Explicit storage_chunk_levels (Dask/Zarr) must still slab.
     assert (
@@ -202,8 +209,13 @@ def test_tight_budget_env_dask_policy_and_low_ram_slab_contract(
         optimal_max_batch=F320_COLS,
         batch_axis_kind="point",
     )
-    point_data = DataFootprint(n_units=F320_COLS, cols_per_unit=137, itemsize=4, n_active_fields=2)
-    assert plan_dynamic_batch_size(point_data, operator=point_op, hardware=hw_high) == F320_COLS
+    point_data = DataFootprint(
+        n_units=F320_COLS, cols_per_unit=137, itemsize=4, n_active_fields=2
+    )
+    assert (
+        plan_dynamic_batch_size(point_data, operator=point_op, hardware=hw_high)
+        == F320_COLS
+    )
     monkeypatch.delenv("FULLPOS_SLAB_LEVELS")
 
     monkeypatch.setenv("FULLPOS_MAX_MEM_BYTES", "auto")
@@ -279,23 +291,46 @@ def test_autoslab_vs_monolithic_and_force_stream_parity_f32() -> None:
     src_z = np.linspace(5.0, 4000.0, nlev, dtype=np.float64)
     tgt_z = np.linspace(10.0, 3500.0, 6, dtype=np.float64)
     o_none = fp.ocean_vertical_interpolate(
-        np.moveaxis(temp, 0, -1), target="depth", source_depth=src_z, levels=tgt_z, chunk_size=None
+        np.moveaxis(temp, 0, -1),
+        target="depth",
+        source_depth=src_z,
+        levels=tgt_z,
+        chunk_size=None,
     )
     o_auto = fp.ocean_vertical_interpolate(
-        np.moveaxis(temp, 0, -1), target="depth", source_depth=src_z, levels=tgt_z, chunk_size="auto"
+        np.moveaxis(temp, 0, -1),
+        target="depth",
+        source_depth=src_z,
+        levels=tgt_z,
+        chunk_size="auto",
     )
     np.testing.assert_allclose(o_auto, o_none, rtol=1e-6, atol=1e-6, equal_nan=True)
 
     # 2. vertical_conservative_remap (auto_stream=None monolithic vs False vs True force-stream)
     tgt_p = np.linspace(100.0, 101_325.0, 9, dtype=np.float64)
     c_false = fp.vertical_conservative_remap(
-        q, hybrid_coefficients=(ak, bk), surface_pressure=sp, target_half_pressures=tgt_p, axis=0, auto_stream=False
+        q,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp,
+        target_half_pressures=tgt_p,
+        axis=0,
+        auto_stream=False,
     )
     c_none = fp.vertical_conservative_remap(
-        q, hybrid_coefficients=(ak, bk), surface_pressure=sp, target_half_pressures=tgt_p, axis=0, auto_stream=None
+        q,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp,
+        target_half_pressures=tgt_p,
+        axis=0,
+        auto_stream=None,
     )
     c_true = fp.vertical_conservative_remap(
-        q, hybrid_coefficients=(ak, bk), surface_pressure=sp, target_half_pressures=tgt_p, axis=0, auto_stream=True
+        q,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp,
+        target_half_pressures=tgt_p,
+        axis=0,
+        auto_stream=True,
     )
     np.testing.assert_allclose(c_none, c_false, rtol=1e-6, atol=1e-6, equal_nan=True)
     np.testing.assert_allclose(c_true, c_false, rtol=1e-6, atol=1e-6, equal_nan=True)
@@ -324,9 +359,23 @@ def test_autoslab_vs_monolithic_and_force_stream_parity_f32() -> None:
     t_da = xr.DataArray(temp, dims=("lev", "lat", "lon"), name="t")
     sp_da = xr.DataArray(sp, dims=("lat", "lon"), name="sp")
     p_1 = fp.vertical_interpolate(
-        t_da, target="pressure", levels=lv, hybrid_coefficients=(ak, bk), surface_pressure=sp_da, auto_stream=False, num_threads=1
+        t_da,
+        target="pressure",
+        levels=lv,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp_da,
+        auto_stream=False,
+        num_threads=1,
     )
     p_4 = fp.vertical_interpolate(
-        t_da, target="pressure", levels=lv, hybrid_coefficients=(ak, bk), surface_pressure=sp_da, auto_stream=False, num_threads=4
+        t_da,
+        target="pressure",
+        levels=lv,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=sp_da,
+        auto_stream=False,
+        num_threads=4,
     )
-    np.testing.assert_allclose(p_4.values, p_1.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        p_4.values, p_1.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )

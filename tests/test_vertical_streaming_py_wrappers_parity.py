@@ -59,16 +59,22 @@ def test_reshape_chunk_honors_explicit_vertical_axis_on_square_and_3d() -> None:
     assert out2.shape == (1, 4, 4)
     np.testing.assert_array_equal(out2[0], x2)
 
-    out2_last = _reshape_chunk_Preserve_dtype(x2, ncol=4, expected_levels=4, vertical_axis=-1)
+    out2_last = _reshape_chunk_Preserve_dtype(
+        x2, ncol=4, expected_levels=4, vertical_axis=-1
+    )
     assert out2_last.shape == (4, 4)
     np.testing.assert_array_equal(out2_last, x2)
 
     x3 = np.arange(32.0, dtype=np.float64).reshape(2, 4, 4)
-    out3_ax2 = _reshape_chunk_Preserve_dtype(x3, ncol=8, expected_levels=4, vertical_axis=2)
+    out3_ax2 = _reshape_chunk_Preserve_dtype(
+        x3, ncol=8, expected_levels=4, vertical_axis=2
+    )
     assert out3_ax2.shape == (8, 4)
     np.testing.assert_array_equal(out3_ax2, x3.reshape(8, 4))
 
-    out3_axm1 = _reshape_chunk_Preserve_dtype(x3, ncol=8, expected_levels=4, vertical_axis=-1)
+    out3_axm1 = _reshape_chunk_Preserve_dtype(
+        x3, ncol=8, expected_levels=4, vertical_axis=-1
+    )
     assert out3_axm1.shape == (8, 4)
     np.testing.assert_array_equal(out3_axm1, x3.reshape(8, 4))
 
@@ -78,7 +84,10 @@ def test_column_integral_level_first_and_level_last_p_chunk_parity() -> None:
     nlev, ny, nx = 6, 2, 3
     ncol = ny * nx
     rng = np.random.default_rng(194)
-    p_half_base = np.array([5000.0, 20000.0, 40000.0, 60000.0, 80000.0, 92000.0, 100000.0], dtype=np.float64)
+    p_half_base = np.array(
+        [5000.0, 20000.0, 40000.0, 60000.0, 80000.0, 92000.0, 100000.0],
+        dtype=np.float64,
+    )
     p_half_col = np.broadcast_to(p_half_base[None, :], (ncol, nlev + 1)).copy()
     p_half_col += np.arange(ncol, dtype=np.float64)[:, None] * 120.0
     p_full_col = 0.5 * (p_half_col[:, :-1] + p_half_col[:, 1:])
@@ -98,11 +107,15 @@ def test_column_integral_level_first_and_level_last_p_chunk_parity() -> None:
         elif mode == "ivt":
             acc.update_ivt(0, nlev, q_col, u_col, v_col, p_chunk=p_half_col)
         else:
-            acc.update_energy(0, nlev, t_col, q=q_col, u=u_col, v=v_col, p_chunk=p_half_col)
+            acc.update_energy(
+                0, nlev, t_col, q=q_col, u=u_col, v=v_col, p_chunk=p_half_col
+            )
         return acc.finalize()
 
     def _run_full_ref() -> np.ndarray:
-        acc = StreamingColumnIntegralAccumulator.full_pressure_chunked("generic", ncol, nlev, direction="bottom_up")
+        acc = StreamingColumnIntegralAccumulator.full_pressure_chunked(
+            "generic", ncol, nlev, direction="bottom_up"
+        )
         acc.update_scalar(0, nlev, q_col, p_chunk=p_full_col)
         return acc.finalize()
 
@@ -114,10 +127,19 @@ def test_column_integral_level_first_and_level_last_p_chunk_parity() -> None:
     # Level-first 2D (cl, ncol) and 3D (cl, ny, nx) with vertical_axis=None and explicit vertical_axis=0
     for v_ax in (None, 0):
         # 2D (cl, ncol)
-        acc_h2 = StreamingColumnIntegralAccumulator.half_pressure_chunked("generic", ncol, nlev, vertical_axis=v_ax)
+        acc_h2 = StreamingColumnIntegralAccumulator.half_pressure_chunked(
+            "generic", ncol, nlev, vertical_axis=v_ax
+        )
         for ks, ke in ((3, 6), (0, 3)):
-            acc_h2.update_scalar(ks, ke, q_col[:, ks:ke].T.copy(), p_chunk=p_half_col[:, ks : ke + 1].T.copy())
-        np.testing.assert_allclose(acc_h2.finalize(), ref_gen, rtol=1e-12, atol=1e-12, equal_nan=True)
+            acc_h2.update_scalar(
+                ks,
+                ke,
+                q_col[:, ks:ke].T.copy(),
+                p_chunk=p_half_col[:, ks : ke + 1].T.copy(),
+            )
+        np.testing.assert_allclose(
+            acc_h2.finalize(), ref_gen, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
         # 3D (cl, ny, nx)
         q_3d = q_col.T.reshape(nlev, ny, nx)
@@ -127,9 +149,18 @@ def test_column_integral_level_first_and_level_last_p_chunk_parity() -> None:
         ph_3d = p_half_col.T.reshape(nlev + 1, ny, nx)
         pf_3d = p_full_col.T.reshape(nlev, ny, nx)
 
-        acc_ivt = StreamingColumnIntegralAccumulator.half_pressure_chunked("ivt", ncol, nlev, vertical_axis=v_ax)
+        acc_ivt = StreamingColumnIntegralAccumulator.half_pressure_chunked(
+            "ivt", ncol, nlev, vertical_axis=v_ax
+        )
         for ks, ke in ((3, 6), (0, 3)):
-            acc_ivt.update_ivt(ks, ke, q_3d[ks:ke], u_3d[ks:ke], v_3d[ks:ke], p_chunk=ph_3d[ks : ke + 1])
+            acc_ivt.update_ivt(
+                ks,
+                ke,
+                q_3d[ks:ke],
+                u_3d[ks:ke],
+                v_3d[ks:ke],
+                p_chunk=ph_3d[ks : ke + 1],
+            )
         for got, exp in zip(acc_ivt.finalize(), ref_ivt, strict=False):
             np.testing.assert_allclose(got, exp, rtol=1e-12, atol=1e-12, equal_nan=True)
 
@@ -138,29 +169,45 @@ def test_column_integral_level_first_and_level_last_p_chunk_parity() -> None:
         )
         for ks, ke in ((3, 6), (0, 3)):
             acc_ene.update_energy(
-                ks, ke, t_3d[ks:ke], q=q_3d[ks:ke], u=u_3d[ks:ke], v=v_3d[ks:ke], p_chunk=ph_3d[ks : ke + 1]
+                ks,
+                ke,
+                t_3d[ks:ke],
+                q=q_3d[ks:ke],
+                u=u_3d[ks:ke],
+                v=v_3d[ks:ke],
+                p_chunk=ph_3d[ks : ke + 1],
             )
         got_ene = acc_ene.finalize()
         for k in ref_ene:
             if ref_ene[k] is None:
                 assert got_ene[k] is None
             else:
-                np.testing.assert_allclose(got_ene[k], ref_ene[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+                np.testing.assert_allclose(
+                    got_ene[k], ref_ene[k], rtol=1e-12, atol=1e-12, equal_nan=True
+                )
 
         acc_full = StreamingColumnIntegralAccumulator.full_pressure_chunked(
             "generic", ncol, nlev, direction="bottom_up", vertical_axis=v_ax
         )
         for ks, ke in ((3, 6), (0, 3)):
             acc_full.update_scalar(ks, ke, q_3d[ks:ke], p_chunk=pf_3d[ks:ke])
-        np.testing.assert_allclose(acc_full.finalize(), ref_full, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            acc_full.finalize(), ref_full, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # Level-last 3D (ny, nx, cl)
     q_last = q_col.reshape(ny, nx, nlev)
     ph_last = p_half_col.reshape(ny, nx, nlev + 1)
-    acc_last = StreamingColumnIntegralAccumulator.half_pressure_chunked("generic", ncol, nlev, vertical_axis=2)
+    acc_last = StreamingColumnIntegralAccumulator.half_pressure_chunked(
+        "generic", ncol, nlev, vertical_axis=2
+    )
     for ks, ke in ((3, 6), (0, 3)):
-        acc_last.update_scalar(ks, ke, q_last[:, :, ks:ke], p_chunk=ph_last[:, :, ks : ke + 1])
-    np.testing.assert_allclose(acc_last.finalize(), ref_gen, rtol=1e-12, atol=1e-12, equal_nan=True)
+        acc_last.update_scalar(
+            ks, ke, q_last[:, :, ks:ke], p_chunk=ph_last[:, :, ks : ke + 1]
+        )
+    np.testing.assert_allclose(
+        acc_last.finalize(), ref_gen, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_all_streaming_accumulators_square_and_transposed_layout_parity() -> None:
@@ -169,7 +216,9 @@ def test_all_streaming_accumulators_square_and_transposed_layout_parity() -> Non
     # 1) Square ncol == cl == 4 (both single-chunk cl=4 and 2-chunk cl=2 with 3D (2, 4, 4))
     nlev_sq = 4
     ncol_sq = 4
-    p_half_base = np.array([5000.0, 30000.0, 55000.0, 80000.0, 100000.0], dtype=np.float64)
+    p_half_base = np.array(
+        [5000.0, 30000.0, 55000.0, 80000.0, 100000.0], dtype=np.float64
+    )
     p_half_sq = np.broadcast_to(p_half_base[None, :], (ncol_sq, nlev_sq + 1)).copy()
     p_half_sq += np.arange(ncol_sq, dtype=np.float64)[:, None] * 150.0
     u_sq = rng.uniform(-10.0, 10.0, size=(ncol_sq, nlev_sq))
@@ -185,22 +234,38 @@ def test_all_streaming_accumulators_square_and_transposed_layout_parity() -> Non
 
     # Square level-first (cl, ncol) with vertical_axis=None (disambiguated by p_half) and vertical_axis=0
     for v_ax in (None, 0):
-        acc_b_lf = StreamingBudgetAccumulator.pressure(ncol_sq, nlev_sq, vertical_axis=v_ax)
+        acc_b_lf = StreamingBudgetAccumulator.pressure(
+            ncol_sq, nlev_sq, vertical_axis=v_ax
+        )
         acc_b_lf.update(
-            0, nlev_sq, u_sq.T.copy(), v_sq.T.copy(), q_sq.T.copy(), t_sq.T.copy(), p_half=p_half_sq.T.copy()
+            0,
+            nlev_sq,
+            u_sq.T.copy(),
+            v_sq.T.copy(),
+            q_sq.T.copy(),
+            t_sq.T.copy(),
+            p_half=p_half_sq.T.copy(),
         )
         got_b = acc_b_lf.finalize()
         for k in ref_b:
-            np.testing.assert_allclose(got_b[k], ref_b[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                got_b[k], ref_b[k], rtol=1e-12, atol=1e-12, equal_nan=True
+            )
 
     # Remap reference
-    acc_r_ref = StreamingConservativeRemapAccumulator.pressures(ncol_sq, nlev_sq, tgt_ph)
+    acc_r_ref = StreamingConservativeRemapAccumulator.pressures(
+        ncol_sq, nlev_sq, tgt_ph
+    )
     acc_r_ref.update(0, nlev_sq, t_sq, src_p_half=p_half_sq)
     ref_r = acc_r_ref.finalize()
     for v_ax in (None, 0):
-        acc_r_lf = StreamingConservativeRemapAccumulator.pressures(ncol_sq, nlev_sq, tgt_ph, vertical_axis=v_ax)
+        acc_r_lf = StreamingConservativeRemapAccumulator.pressures(
+            ncol_sq, nlev_sq, tgt_ph, vertical_axis=v_ax
+        )
         acc_r_lf.update(0, nlev_sq, t_sq.T.copy(), src_p_half=p_half_sq.T.copy())
-        np.testing.assert_allclose(acc_r_lf.finalize(), ref_r, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            acc_r_lf.finalize(), ref_r, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # 2) 3D (n_outer=2, n_inner=4, cl=4) with vertical_axis=2 (and cl=4, ncol=8)
     n_outer, n_inner, nlev3 = 2, 4, 4
@@ -228,41 +293,66 @@ def test_all_streaming_accumulators_square_and_transposed_layout_parity() -> Non
     )
     got_b3 = acc_b3_ax2.finalize()
     for k in ref_b3:
-        np.testing.assert_allclose(got_b3[k], ref_b3[k], rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_b3[k], ref_b3[k], rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # 3) StreamingOceanVerticalAccumulator: level-first (cl, ncol), (cl+1, ncol), and (2, 4, 4) vertical_axis=2
-    z_col = np.broadcast_to(np.array([10.0, 30.0, 60.0, 100.0])[None, :], (ncol3, nlev3)).copy()
+    z_col = np.broadcast_to(
+        np.array([10.0, 30.0, 60.0, 100.0])[None, :], (ncol3, nlev3)
+    ).copy()
     z_col += np.arange(ncol3, dtype=np.float64)[:, None] * 1.5
-    z_edges = np.broadcast_to(np.array([0.0, 20.0, 45.0, 80.0, 120.0])[None, :], (ncol3, nlev3 + 1)).copy()
+    z_edges = np.broadcast_to(
+        np.array([0.0, 20.0, 45.0, 80.0, 120.0])[None, :], (ncol3, nlev3 + 1)
+    ).copy()
     z_edges += np.arange(ncol3, dtype=np.float64)[:, None] * 1.5
     dst_z = np.array([15.0, 50.0, 90.0], dtype=np.float64)
     dst_edges = np.array([0.0, 50.0, 100.0], dtype=np.float64)
 
-    acc_oc_ref = StreamingOceanVerticalAccumulator.create("depth", ncol3, nlev3, dst_z, method="linear")
+    acc_oc_ref = StreamingOceanVerticalAccumulator.create(
+        "depth", ncol3, nlev3, dst_z, method="linear"
+    )
     acc_oc_ref.update(0, nlev3, t_3, z_col)
     ref_oc = acc_oc_ref.finalize()
 
-    acc_oc_lf = StreamingOceanVerticalAccumulator.create("depth", ncol3, nlev3, dst_z, method="linear")
+    acc_oc_lf = StreamingOceanVerticalAccumulator.create(
+        "depth", ncol3, nlev3, dst_z, method="linear"
+    )
     for ks, ke in ((0, 2), (2, 4)):
         acc_oc_lf.update(ks, ke, t_3[:, ks:ke].T.copy(), z_col[:, ks:ke].T.copy())
-    np.testing.assert_allclose(acc_oc_lf.finalize(), ref_oc, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        acc_oc_lf.finalize(), ref_oc, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     acc_oc_ax2 = StreamingOceanVerticalAccumulator.create(
         "depth", ncol3, nlev3, dst_z, method="linear", vertical_axis=2
     )
     acc_oc_ax2.update(
-        0, nlev3, t_3.reshape(n_outer, n_inner, nlev3), z_col.reshape(n_outer, n_inner, nlev3)
+        0,
+        nlev3,
+        t_3.reshape(n_outer, n_inner, nlev3),
+        z_col.reshape(n_outer, n_inner, nlev3),
     )
-    np.testing.assert_allclose(acc_oc_ax2.finalize(), ref_oc, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        acc_oc_ax2.finalize(), ref_oc, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
-    acc_occ_ref = StreamingOceanVerticalAccumulator.create("conservative", ncol3, nlev3, dst_edges)
+    acc_occ_ref = StreamingOceanVerticalAccumulator.create(
+        "conservative", ncol3, nlev3, dst_edges
+    )
     acc_occ_ref.update(0, nlev3, t_3, z_edges)
     ref_occ = acc_occ_ref.finalize()
 
-    acc_occ_lf = StreamingOceanVerticalAccumulator.create("conservative", ncol3, nlev3, dst_edges)
+    acc_occ_lf = StreamingOceanVerticalAccumulator.create(
+        "conservative", ncol3, nlev3, dst_edges
+    )
     for ks, ke in ((0, 2), (2, 4)):
-        acc_occ_lf.update(ks, ke, t_3[:, ks:ke].T.copy(), z_edges[:, ks : ke + 1].T.copy())
-    np.testing.assert_allclose(acc_occ_lf.finalize(), ref_occ, rtol=1e-12, atol=1e-12, equal_nan=True)
+        acc_occ_lf.update(
+            ks, ke, t_3[:, ks:ke].T.copy(), z_edges[:, ks : ke + 1].T.copy()
+        )
+    np.testing.assert_allclose(
+        acc_occ_lf.finalize(), ref_occ, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -300,13 +390,19 @@ def test_xarray_streaming_budget_3d_p_full_and_descending_parity() -> None:
         coords=coords,
     )
     p_da = xr.DataArray(p_3d, dims=("level", "lat", "lon"), coords=coords)
-    sp_da = xr.DataArray(sp_2d, dims=("lat", "lon"), coords={"lat": coords["lat"], "lon": coords["lon"]})
+    sp_da = xr.DataArray(
+        sp_2d, dims=("lat", "lon"), coords={"lat": coords["lat"], "lon": coords["lon"]}
+    )
 
     # Reference with level LAST (n_inner == 1)
     ds_last = ds.transpose("lat", "lon", "level")
     p_last = p_da.transpose("lat", "lon", "level")
     ref = ds_last.fp.streaming_budget(
-        pressure=p_last, surface_pressure=sp_da, vertical_dim="level", du=du_2d, dv=dv_2d
+        pressure=p_last,
+        surface_pressure=sp_da,
+        vertical_dim="level",
+        du=du_2d,
+        dv=dv_2d,
     )
     got = ds.fp.streaming_budget(
         pressure=p_da, surface_pressure=sp_da, vertical_dim="level", du=du_2d, dv=dv_2d
@@ -320,8 +416,12 @@ def test_xarray_streaming_budget_3d_p_full_and_descending_parity() -> None:
         dv=dv_2d,
     )
     for k in ref.data_vars:
-        np.testing.assert_allclose(got[k].values, ref[k].values, rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(got_chunked[k].values, ref[k].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got[k].values, ref[k].values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            got_chunked[k].values, ref[k].values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # 4D (time, level, lat, lon)
     nt = 2
@@ -346,15 +446,31 @@ def test_xarray_streaming_budget_3d_p_full_and_descending_parity() -> None:
         dv=dv_4d,
     )
     for k in ref_4d.data_vars:
-        np.testing.assert_allclose(got_4d[k].values, ref_4d[k].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_4d[k].values, ref_4d[k].values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # Descending (surface-to-TOA) 1D pressure & half_pressures
     ds_asc = ds.assign_coords(plev=("level", p_1d)).swap_dims({"level": "plev"})
-    ds_desc = ds.isel(level=slice(None, None, -1)).assign_coords(plev=("level", p_1d[::-1])).swap_dims({"level": "plev"})
-    out_asc_1d = ds_asc.fp.streaming_budget(vertical_dim="plev", chunks={"plev": 2}, du=du_2d, dv=dv_2d)
-    out_desc_1d = ds_desc.fp.streaming_budget(vertical_dim="plev", chunks={"plev": 2}, du=du_2d, dv=dv_2d)
+    ds_desc = (
+        ds.isel(level=slice(None, None, -1))
+        .assign_coords(plev=("level", p_1d[::-1]))
+        .swap_dims({"level": "plev"})
+    )
+    out_asc_1d = ds_asc.fp.streaming_budget(
+        vertical_dim="plev", chunks={"plev": 2}, du=du_2d, dv=dv_2d
+    )
+    out_desc_1d = ds_desc.fp.streaming_budget(
+        vertical_dim="plev", chunks={"plev": 2}, du=du_2d, dv=dv_2d
+    )
     for k in out_asc_1d.data_vars:
-        np.testing.assert_allclose(out_desc_1d[k].values, out_asc_1d[k].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            out_desc_1d[k].values,
+            out_asc_1d[k].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
     # Descending 3D pressure & 3D half_pressures with surface_pressure
     p_desc_3d = p_da.isel(level=slice(None, None, -1))
@@ -367,17 +483,31 @@ def test_xarray_streaming_budget_3d_p_full_and_descending_parity() -> None:
         dv=dv_2d,
     )
     for k in got.data_vars:
-        np.testing.assert_allclose(out_desc_3d[k].values, got[k].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            out_desc_3d[k].values, got[k].values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     ph_3d = np.broadcast_to(ph_1d[:, None, None], (nlev + 1, nlat, nlon)).copy()
-    ph_asc = xr.DataArray(ph_3d, dims=("half_level", "lat", "lon"), coords={"lat": coords["lat"], "lon": coords["lon"]})
+    ph_asc = xr.DataArray(
+        ph_3d,
+        dims=("half_level", "lat", "lon"),
+        coords={"lat": coords["lat"], "lon": coords["lon"]},
+    )
     ph_desc = ph_asc.isel(half_level=slice(None, None, -1))
-    out_ph_asc = ds.fp.streaming_budget(half_pressures=ph_asc, vertical_dim="level", chunks={"level": 2})
+    out_ph_asc = ds.fp.streaming_budget(
+        half_pressures=ph_asc, vertical_dim="level", chunks={"level": 2}
+    )
     out_ph_desc = ds.isel(level=slice(None, None, -1)).fp.streaming_budget(
         half_pressures=ph_desc, vertical_dim="level", chunks={"level": 2}
     )
     for k in out_ph_asc.data_vars:
-        np.testing.assert_allclose(out_ph_desc[k].values, out_ph_asc[k].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            out_ph_desc[k].values,
+            out_ph_asc[k].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -394,21 +524,47 @@ def test_hybrid_dynamics_hpa_and_lnsp_surface_pressure_parity() -> None:
 
     sp_pa_vals = rng.uniform(97000.0, 102000.0, size=(nlat, nlon))
     sp_pa = xr.DataArray(sp_pa_vals, dims=("lat", "lon"), attrs={"units": "Pa"})
-    sp_hpa = xr.DataArray(sp_pa_vals / 100.0, dims=("lat", "lon"), attrs={"units": "hPa"})
+    sp_hpa = xr.DataArray(
+        sp_pa_vals / 100.0, dims=("lat", "lon"), attrs={"units": "hPa"}
+    )
     sp_mb = xr.DataArray(sp_pa_vals / 100.0, dims=("lat", "lon"), attrs={"units": "mb"})
     lnsp_da = xr.DataArray(np.log(sp_pa_vals), dims=("lat", "lon"), name="lnsp")
 
-    t_da = xr.DataArray(rng.uniform(220.0, 290.0, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon"))
-    q_da = xr.DataArray(rng.uniform(0.001, 0.015, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon"))
-    u_da = xr.DataArray(rng.uniform(-10.0, 10.0, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon"))
-    v_da = xr.DataArray(rng.uniform(-10.0, 10.0, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon"))
-    div_da = xr.DataArray(rng.uniform(-1e-5, 1e-5, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon"))
-    prel = xr.DataArray(rng.uniform(-1e-2, 1e-2, size=(nlat, nlon)), dims=("lat", "lon"))
-    prem = xr.DataArray(rng.uniform(-1e-2, 1e-2, size=(nlat, nlon)), dims=("lat", "lon"))
-    tl = xr.DataArray(rng.uniform(-1e-5, 1e-5, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon"))
-    tm = xr.DataArray(rng.uniform(-1e-5, 1e-5, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon"))
-    orogl = xr.DataArray(rng.uniform(-1e-3, 1e-3, size=(nlat, nlon)), dims=("lat", "lon"))
-    orogm = xr.DataArray(rng.uniform(-1e-3, 1e-3, size=(nlat, nlon)), dims=("lat", "lon"))
+    t_da = xr.DataArray(
+        rng.uniform(220.0, 290.0, size=(nlev, nlat, nlon)),
+        dims=("hybrid", "lat", "lon"),
+    )
+    q_da = xr.DataArray(
+        rng.uniform(0.001, 0.015, size=(nlev, nlat, nlon)),
+        dims=("hybrid", "lat", "lon"),
+    )
+    u_da = xr.DataArray(
+        rng.uniform(-10.0, 10.0, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon")
+    )
+    v_da = xr.DataArray(
+        rng.uniform(-10.0, 10.0, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon")
+    )
+    div_da = xr.DataArray(
+        rng.uniform(-1e-5, 1e-5, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon")
+    )
+    prel = xr.DataArray(
+        rng.uniform(-1e-2, 1e-2, size=(nlat, nlon)), dims=("lat", "lon")
+    )
+    prem = xr.DataArray(
+        rng.uniform(-1e-2, 1e-2, size=(nlat, nlon)), dims=("lat", "lon")
+    )
+    tl = xr.DataArray(
+        rng.uniform(-1e-5, 1e-5, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon")
+    )
+    tm = xr.DataArray(
+        rng.uniform(-1e-5, 1e-5, size=(nlev, nlat, nlon)), dims=("hybrid", "lat", "lon")
+    )
+    orogl = xr.DataArray(
+        rng.uniform(-1e-3, 1e-3, size=(nlat, nlon)), dims=("lat", "lon")
+    )
+    orogm = xr.DataArray(
+        rng.uniform(-1e-3, 1e-3, size=(nlat, nlon)), dims=("lat", "lon")
+    )
 
     with xr.set_options(keep_attrs=True):
         # gphpre_extended
@@ -416,46 +572,102 @@ def test_hybrid_dynamics_hpa_and_lnsp_surface_pressure_parity() -> None:
         for sp_alt in (sp_hpa, sp_mb, lnsp_da):
             gph_alt = diagnose_gphpre_extended(sp_alt, ak=ak, bk=bk)
             for k in gph_pa:
-                np.testing.assert_allclose(gph_alt[k].values, gph_pa[k].values, rtol=1e-11, atol=1e-12, equal_nan=True)
+                np.testing.assert_allclose(
+                    gph_alt[k].values,
+                    gph_pa[k].values,
+                    rtol=1e-11,
+                    atol=1e-12,
+                    equal_nan=True,
+                )
 
         # gpgrxyb
         xyb_pa = diagnose_gpgrxyb(sp_pa, prel, prem, ak=ak, bk=bk)
         xyb_hpa = diagnose_gpgrxyb(sp_hpa, prel, prem, ak=ak, bk=bk)
         for k in xyb_pa:
-            np.testing.assert_allclose(xyb_hpa[k].values, xyb_pa[k].values, rtol=1e-11, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                xyb_hpa[k].values,
+                xyb_pa[k].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
 
         # geopotential_gradient & pressure_gradient_force
         geo_pa = diagnose_geopotential_gradient(
             t_da, tl, tm, prel, prem, orogl, orogm, ak=ak, bk=bk, surface_pressure=sp_pa
         )
         geo_hpa = diagnose_geopotential_gradient(
-            t_da, tl, tm, prel, prem, orogl, orogm, ak=ak, bk=bk, surface_pressure=sp_hpa
+            t_da,
+            tl,
+            tm,
+            prel,
+            prem,
+            orogl,
+            orogm,
+            ak=ak,
+            bk=bk,
+            surface_pressure=sp_hpa,
         )
         for k in geo_pa:
-            np.testing.assert_allclose(geo_hpa[k].values, geo_pa[k].values, rtol=1e-11, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                geo_hpa[k].values,
+                geo_pa[k].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
 
         pgf_pa = diagnose_pressure_gradient_force(
             t_da, tl, tm, prel, prem, orogl, orogm, ak=ak, bk=bk, surface_pressure=sp_pa
         )
         pgf_hpa = diagnose_pressure_gradient_force(
-            t_da, tl, tm, prel, prem, orogl, orogm, ak=ak, bk=bk, surface_pressure=sp_hpa
+            t_da,
+            tl,
+            tm,
+            prel,
+            prem,
+            orogl,
+            orogm,
+            ak=ak,
+            bk=bk,
+            surface_pressure=sp_hpa,
         )
         for k in pgf_pa:
-            np.testing.assert_allclose(pgf_hpa[k].values, pgf_pa[k].values, rtol=1e-11, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                pgf_hpa[k].values,
+                pgf_pa[k].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
 
         # gpcty, gppwc, gptco3
-        cty_pa = diagnose_gpcty(u_da, v_da, div_da, prel, prem, surface_pressure=sp_pa, ak=ak, bk=bk)
-        cty_hpa = diagnose_gpcty(u_da, v_da, div_da, prel, prem, surface_pressure=sp_hpa, ak=ak, bk=bk)
+        cty_pa = diagnose_gpcty(
+            u_da, v_da, div_da, prel, prem, surface_pressure=sp_pa, ak=ak, bk=bk
+        )
+        cty_hpa = diagnose_gpcty(
+            u_da, v_da, div_da, prel, prem, surface_pressure=sp_hpa, ak=ak, bk=bk
+        )
         for k in cty_pa:
-            np.testing.assert_allclose(cty_hpa[k].values, cty_pa[k].values, rtol=1e-11, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                cty_hpa[k].values,
+                cty_pa[k].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
 
         pwc_pa = diagnose_gppwc(q_da, surface_pressure=sp_pa, ak=ak, bk=bk)
         pwc_hpa = diagnose_gppwc(q_da, surface_pressure=sp_hpa, ak=ak, bk=bk)
-        np.testing.assert_allclose(pwc_hpa.values, pwc_pa.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            pwc_hpa.values, pwc_pa.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
         tco3_pa = diagnose_gptco3(q_da, surface_pressure=sp_pa, ak=ak, bk=bk)
         tco3_hpa = diagnose_gptco3(q_da, surface_pressure=sp_hpa, ak=ak, bk=bk)
-        np.testing.assert_allclose(tco3_hpa.values, tco3_pa.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            tco3_hpa.values, tco3_pa.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
         # StreamingColumnTracerAccumulator.hybrid with hPa & lnsp
         acc_pa = StreamingColumnTracerAccumulator.hybrid(ak, bk, sp_pa)
@@ -465,8 +677,20 @@ def test_hybrid_dynamics_hpa_and_lnsp_surface_pressure_parity() -> None:
         acc_pa.update(0, nlev, q_col)
         acc_hpa.update(0, nlev, q_col)
         acc_lnsp.update(0, nlev, q_col)
-        np.testing.assert_allclose(acc_hpa.finalize(), acc_pa.finalize(), rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(acc_lnsp.finalize(), acc_pa.finalize(), rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            acc_hpa.finalize(),
+            acc_pa.finalize(),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        np.testing.assert_allclose(
+            acc_lnsp.finalize(),
+            acc_pa.finalize(),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
 
 def test_streaming_column_tracer_square_axis0_and_nonfloat64_dtype() -> None:
@@ -474,7 +698,9 @@ def test_streaming_column_tracer_square_axis0_and_nonfloat64_dtype() -> None:
     ak, bk = _hybrid_4lvl()
     nlev = ak.size - 1
     ps = np.full(4, 100000.0, dtype=np.float64)  # ncol == nlev == 4
-    tr_lev_first = np.broadcast_to(np.array([1e-3, 2e-3, 3e-3, 4e-3])[None, :], (4, 4)).copy()
+    tr_lev_first = np.broadcast_to(
+        np.array([1e-3, 2e-3, 3e-3, 4e-3])[None, :], (4, 4)
+    ).copy()
 
     acc_axis0 = StreamingColumnTracerAccumulator.hybrid(ak, bk, ps, vertical_axis=0)
     acc_axis0.update(0, nlev, tr_lev_first)
@@ -509,7 +735,9 @@ def test_conservative_remap_hpa_and_keep_attrs_idempotency() -> None:
     xr = pytest.importorskip("xarray")
     ak, bk = _hybrid_4lvl()
     nlev, nlat, nlon = ak.size - 1, 2, 3
-    sp = xr.DataArray(np.full((nlat, nlon), 100000.0), dims=("lat", "lon"), attrs={"units": "Pa"})
+    sp = xr.DataArray(
+        np.full((nlat, nlon), 100000.0), dims=("lat", "lon"), attrs={"units": "Pa"}
+    )
     ds = xr.Dataset(
         {
             "var_a": (("hybrid", "lat", "lon"), np.ones((nlev, nlat, nlon))),
@@ -517,15 +745,23 @@ def test_conservative_remap_hpa_and_keep_attrs_idempotency() -> None:
         }
     )
 
-    tgt_1d_hpa = xr.DataArray(np.array([0.0, 500.0, 1000.0]), dims=("plev_half",), attrs={"units": "hPa"})
-    tgt_1d_pa = xr.DataArray(np.array([0.0, 50000.0, 100000.0]), dims=("plev_half",), attrs={"units": "Pa"})
+    tgt_1d_hpa = xr.DataArray(
+        np.array([0.0, 500.0, 1000.0]), dims=("plev_half",), attrs={"units": "hPa"}
+    )
+    tgt_1d_pa = xr.DataArray(
+        np.array([0.0, 50000.0, 100000.0]), dims=("plev_half",), attrs={"units": "Pa"}
+    )
 
     tgt_3d_hpa = xr.DataArray(
-        np.broadcast_to(np.array([0.0, 500.0, 1000.0])[:, None, None], (3, nlat, nlon)).copy(),
+        np.broadcast_to(
+            np.array([0.0, 500.0, 1000.0])[:, None, None], (3, nlat, nlon)
+        ).copy(),
         dims=("isobaricInhPa", "lat", "lon"),
     )
     tgt_3d_pa = xr.DataArray(
-        np.broadcast_to(np.array([0.0, 50000.0, 100000.0])[:, None, None], (3, nlat, nlon)).copy(),
+        np.broadcast_to(
+            np.array([0.0, 50000.0, 100000.0])[:, None, None], (3, nlat, nlon)
+        ).copy(),
         dims=("plev_half", "lat", "lon"),
         attrs={"units": "Pa"},
     )
@@ -547,7 +783,11 @@ def test_conservative_remap_hpa_and_keep_attrs_idempotency() -> None:
         )
         for v in ("var_a", "var_b"):
             np.testing.assert_allclose(
-                out_1d_hpa[v].values, out_1d_pa[v].values, rtol=1e-12, atol=1e-12, equal_nan=True
+                out_1d_hpa[v].values,
+                out_1d_pa[v].values,
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
             )
 
         out_3d_hpa = fp.vertical_conservative_remap(
@@ -566,34 +806,62 @@ def test_conservative_remap_hpa_and_keep_attrs_idempotency() -> None:
         )
         for v in ("var_a", "var_b"):
             np.testing.assert_allclose(
-                out_3d_hpa[v].values, out_3d_pa[v].values, rtol=1e-12, atol=1e-12, equal_nan=True
+                out_3d_hpa[v].values,
+                out_3d_pa[v].values,
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
             )
 
         # target_levels DataArray in hPa
         tl_hpa = xr.DataArray(np.array([200.0, 500.0, 850.0]), dims=("isobaricInhPa",))
-        tl_pa = xr.DataArray(np.array([20000.0, 50000.0, 85000.0]), dims=("plev",), attrs={"units": "Pa"})
+        tl_pa = xr.DataArray(
+            np.array([20000.0, 50000.0, 85000.0]), dims=("plev",), attrs={"units": "Pa"}
+        )
         out_tl_hpa = fp.vertical_conservative_remap(
-            ds["var_a"], hybrid_coefficients=(ak, bk), surface_pressure=sp, target_levels=tl_hpa
+            ds["var_a"],
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=sp,
+            target_levels=tl_hpa,
         )
         out_tl_pa = fp.vertical_conservative_remap(
-            ds["var_a"], hybrid_coefficients=(ak, bk), surface_pressure=sp, target_levels=tl_pa
+            ds["var_a"],
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=sp,
+            target_levels=tl_pa,
         )
-        np.testing.assert_allclose(out_tl_hpa.values, out_tl_pa.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            out_tl_hpa.values, out_tl_pa.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
 
 def test_column_integral_p_bounds_hpa_and_keep_attrs_no_double_scaling() -> None:
     """#282 Case 2: p_top/p_bottom DataArrays in hPa and N-D pressure idempotency under keep_attrs=True."""
     xr = pytest.importorskip("xarray")
-    p_vals_hpa = np.broadcast_to(np.array([200.0, 500.0, 850.0])[:, None, None], (3, 2, 2)).copy()
-    p_3d_hpa = xr.DataArray(p_vals_hpa, dims=("level", "lat", "lon"), attrs={"units": "hPa"})
-    p_3d_pa = xr.DataArray(p_vals_hpa * 100.0, dims=("level", "lat", "lon"), attrs={"units": "Pa"})
+    p_vals_hpa = np.broadcast_to(
+        np.array([200.0, 500.0, 850.0])[:, None, None], (3, 2, 2)
+    ).copy()
+    p_3d_hpa = xr.DataArray(
+        p_vals_hpa, dims=("level", "lat", "lon"), attrs={"units": "hPa"}
+    )
+    p_3d_pa = xr.DataArray(
+        p_vals_hpa * 100.0, dims=("level", "lat", "lon"), attrs={"units": "Pa"}
+    )
     p_3d_grib = xr.DataArray(p_vals_hpa, dims=("isobaricInhPa", "lat", "lon"))
 
     p_top_0d_hpa = xr.DataArray(300.0, attrs={"units": "hPa"})
-    p_top_2d_hpa = xr.DataArray(np.full((2, 2), 300.0), dims=("lat", "lon"), attrs={"units": "hPa"})
-    p_top_2d_pa = xr.DataArray(np.full((2, 2), 30000.0), dims=("lat", "lon"), attrs={"units": "Pa"})
-    p_bot_2d_hpa = xr.DataArray(np.full((2, 2), 800.0), dims=("lat", "lon"), attrs={"units": "hPa"})
-    p_bot_2d_pa = xr.DataArray(np.full((2, 2), 80000.0), dims=("lat", "lon"), attrs={"units": "Pa"})
+    p_top_2d_hpa = xr.DataArray(
+        np.full((2, 2), 300.0), dims=("lat", "lon"), attrs={"units": "hPa"}
+    )
+    p_top_2d_pa = xr.DataArray(
+        np.full((2, 2), 30000.0), dims=("lat", "lon"), attrs={"units": "Pa"}
+    )
+    p_bot_2d_hpa = xr.DataArray(
+        np.full((2, 2), 800.0), dims=("lat", "lon"), attrs={"units": "hPa"}
+    )
+    p_bot_2d_pa = xr.DataArray(
+        np.full((2, 2), 80000.0), dims=("lat", "lon"), attrs={"units": "Pa"}
+    )
 
     ds_ci = xr.Dataset(
         {
@@ -603,24 +871,58 @@ def test_column_integral_p_bounds_hpa_and_keep_attrs_no_double_scaling() -> None
     )
 
     with xr.set_options(keep_attrs=True):
-        c_0d_hpa = fp.column_integral(ds_ci["var_a"], pressure=p_3d_hpa, p_top=p_top_0d_hpa, p_bottom=p_bot_2d_hpa)
-        c_2d_hpa = fp.column_integral(ds_ci["var_a"], pressure=p_3d_hpa, p_top=p_top_2d_hpa, p_bottom=p_bot_2d_hpa)
-        c_2d_pa = fp.column_integral(ds_ci["var_a"], pressure=p_3d_pa, p_top=p_top_2d_pa, p_bottom=p_bot_2d_pa)
-        np.testing.assert_allclose(c_0d_hpa.values, c_2d_pa.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(c_2d_hpa.values, c_2d_pa.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        c_0d_hpa = fp.column_integral(
+            ds_ci["var_a"], pressure=p_3d_hpa, p_top=p_top_0d_hpa, p_bottom=p_bot_2d_hpa
+        )
+        c_2d_hpa = fp.column_integral(
+            ds_ci["var_a"], pressure=p_3d_hpa, p_top=p_top_2d_hpa, p_bottom=p_bot_2d_hpa
+        )
+        c_2d_pa = fp.column_integral(
+            ds_ci["var_a"], pressure=p_3d_pa, p_top=p_top_2d_pa, p_bottom=p_bot_2d_pa
+        )
+        np.testing.assert_allclose(
+            c_0d_hpa.values, c_2d_pa.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            c_2d_hpa.values, c_2d_pa.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
         # Dataset with transposed var ("var_b") must NOT double-scale N-D hPa or isobaricInhPa by 10,000x
-        res_hpa = fp.column_integral(ds_ci, pressure=p_3d_hpa, p_top=p_top_2d_hpa, vertical_dim="level")
-        res_grib = fp.column_integral(ds_ci, pressure=p_3d_grib, p_top=p_top_2d_hpa, vertical_dim="level")
-        res_pa = fp.column_integral(ds_ci, pressure=p_3d_pa, p_top=p_top_2d_pa, vertical_dim="level")
+        res_hpa = fp.column_integral(
+            ds_ci, pressure=p_3d_hpa, p_top=p_top_2d_hpa, vertical_dim="level"
+        )
+        res_grib = fp.column_integral(
+            ds_ci, pressure=p_3d_grib, p_top=p_top_2d_hpa, vertical_dim="level"
+        )
+        res_pa = fp.column_integral(
+            ds_ci, pressure=p_3d_pa, p_top=p_top_2d_pa, vertical_dim="level"
+        )
         for v in ("var_a", "var_b"):
-            np.testing.assert_allclose(res_hpa[v].values, res_pa[v].values, rtol=1e-12, atol=1e-12, equal_nan=True)
-            np.testing.assert_allclose(res_grib[v].values, res_pa[v].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                res_hpa[v].values,
+                res_pa[v].values,
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
+            )
+            np.testing.assert_allclose(
+                res_grib[v].values,
+                res_pa[v].values,
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
+            )
 
         # column_cumsum with p_top/p_bottom in hPa
-        cs_hpa = column_cumsum(ds_ci["var_a"], pressure=p_3d_hpa, p_top=p_top_2d_hpa, p_bottom=p_bot_2d_hpa)
-        cs_pa = column_cumsum(ds_ci["var_a"], pressure=p_3d_pa, p_top=p_top_2d_pa, p_bottom=p_bot_2d_pa)
-        np.testing.assert_allclose(cs_hpa.values, cs_pa.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        cs_hpa = column_cumsum(
+            ds_ci["var_a"], pressure=p_3d_hpa, p_top=p_top_2d_hpa, p_bottom=p_bot_2d_hpa
+        )
+        cs_pa = column_cumsum(
+            ds_ci["var_a"], pressure=p_3d_pa, p_top=p_top_2d_pa, p_bottom=p_bot_2d_pa
+        )
+        np.testing.assert_allclose(
+            cs_hpa.values, cs_pa.values, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
 
 def test_streaming_vertical_velocity_div_plus_uv_and_accumulator_units() -> None:
@@ -632,9 +934,15 @@ def test_streaming_vertical_velocity_div_plus_uv_and_accumulator_units() -> None
     nlat, nlon = grid.nlat, grid.nlon
 
     div_arr = np.zeros((nlev, nlat, nlon), dtype=np.float64)
-    u_arr = np.broadcast_to(np.linspace(5.0, 25.0, nlev)[:, None, None], (nlev, nlat, nlon)).copy()
-    v_arr = np.broadcast_to(np.linspace(-4.0, 8.0, nlev)[:, None, None], (nlev, nlat, nlon)).copy()
-    sp_grad = 101325.0 - 5000.0 * np.sin(np.linspace(-1.2, 1.2, nlat))[:, None] * np.ones((1, nlon))
+    u_arr = np.broadcast_to(
+        np.linspace(5.0, 25.0, nlev)[:, None, None], (nlev, nlat, nlon)
+    ).copy()
+    v_arr = np.broadcast_to(
+        np.linspace(-4.0, 8.0, nlev)[:, None, None], (nlev, nlat, nlon)
+    ).copy()
+    sp_grad = 101325.0 - 5000.0 * np.sin(np.linspace(-1.2, 1.2, nlat))[
+        :, None
+    ] * np.ones((1, nlon))
 
     ds_vv = xr.Dataset(
         {
@@ -645,7 +953,10 @@ def test_streaming_vertical_velocity_div_plus_uv_and_accumulator_units() -> None
         }
     )
 
-    for out_kind, extra_kw in (("omega", {}), ("sigma_dot", {"dlnps_dt": np.zeros((nlat, nlon))})):
+    for out_kind, extra_kw in (
+        ("omega", {}),
+        ("sigma_dot", {"dlnps_dt": np.zeros((nlat, nlon))}),
+    ):
         w_eager = vertical_velocity(
             ds_vv,
             grid=grid,
@@ -664,9 +975,13 @@ def test_streaming_vertical_velocity_div_plus_uv_and_accumulator_units() -> None
             **extra_kw,
         )
         assert np.max(np.abs(w_eager.values)) > 0.0
-        np.testing.assert_allclose(w_stream.values, w_eager.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            w_stream.values, w_eager.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
-    w_eager = vertical_velocity(ds_vv, grid=grid, hybrid_coefficients=(ak, bk), auto_stream=False)
+    w_eager = vertical_velocity(
+        ds_vv, grid=grid, hybrid_coefficients=(ak, bk), auto_stream=False
+    )
 
     # NumPy eager vs streaming with div + (u, v)
     w_np_eager = vertical_velocity(
@@ -690,8 +1005,12 @@ def test_streaming_vertical_velocity_div_plus_uv_and_accumulator_units() -> None
         auto_stream=True,
         chunks=2,
     )
-    np.testing.assert_allclose(w_np_stream, w_np_eager, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(w_np_stream, w_eager.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        w_np_stream, w_np_eager, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        w_np_stream, w_eager.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # StreamingVerticalVelocityAccumulator & StreamingColumnCumsumAccumulator DataArray normalization
     sp_pa = xr.DataArray(sp_grad, dims=("lat", "lon"), attrs={"units": "Pa"})
@@ -700,31 +1019,71 @@ def test_streaming_vertical_velocity_div_plus_uv_and_accumulator_units() -> None
 
     for sp_alt in (sp_hpa, lnsp_da):
         acc_v = StreamingVerticalVelocityAccumulator(
-            div_arr.shape, axis=0, grid=grid, hybrid_coefficients=(ak, bk), surface_pressure=sp_alt
+            div_arr.shape,
+            axis=0,
+            grid=grid,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=sp_alt,
         )
         pieces = [
-            acc_v.update(div_arr[ks:ke], u_chunk=u_arr[ks:ke], v_chunk=v_arr[ks:ke], k_start=ks, k_stop=ke)
+            acc_v.update(
+                div_arr[ks:ke],
+                u_chunk=u_arr[ks:ke],
+                v_chunk=v_arr[ks:ke],
+                k_start=ks,
+                k_stop=ke,
+            )
             for ks, ke in ((0, 2), (2, 4))
         ]
         np.testing.assert_allclose(
-            np.concatenate(pieces, axis=0), w_eager.values, rtol=1e-11, atol=1e-12, equal_nan=True
+            np.concatenate(pieces, axis=0),
+            w_eager.values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
-    p_1d_pa = xr.DataArray(np.array([20000.0, 50000.0, 75000.0, 95000.0]), dims=("plev",), attrs={"units": "Pa"})
-    p_1d_hpa = xr.DataArray(np.array([200.0, 500.0, 750.0, 950.0]), dims=("isobaricInhPa",))
+    p_1d_pa = xr.DataArray(
+        np.array([20000.0, 50000.0, 75000.0, 95000.0]),
+        dims=("plev",),
+        attrs={"units": "Pa"},
+    )
+    p_1d_hpa = xr.DataArray(
+        np.array([200.0, 500.0, 750.0, 950.0]), dims=("isobaricInhPa",)
+    )
     pt_hpa = xr.DataArray(300.0, attrs={"units": "hPa"})
     pt_pa = xr.DataArray(30000.0, attrs={"units": "Pa"})
-    pb_hpa = xr.DataArray(np.full((nlat, nlon), 900.0), dims=("lat", "lon"), attrs={"units": "hPa"})
-    pb_pa = xr.DataArray(np.full((nlat, nlon), 90000.0), dims=("lat", "lon"), attrs={"units": "Pa"})
+    pb_hpa = xr.DataArray(
+        np.full((nlat, nlon), 900.0), dims=("lat", "lon"), attrs={"units": "hPa"}
+    )
+    pb_pa = xr.DataArray(
+        np.full((nlat, nlon), 90000.0), dims=("lat", "lon"), attrs={"units": "Pa"}
+    )
 
     acc_c_pa = StreamingColumnCumsumAccumulator(
-        div_arr.shape, axis=0, pressure=p_1d_pa, surface_pressure=sp_pa, p_top=pt_pa, p_bottom=pb_pa
+        div_arr.shape,
+        axis=0,
+        pressure=p_1d_pa,
+        surface_pressure=sp_pa,
+        p_top=pt_pa,
+        p_bottom=pb_pa,
     )
     acc_c_hpa = StreamingColumnCumsumAccumulator(
-        div_arr.shape, axis=0, pressure=p_1d_hpa, surface_pressure=sp_hpa, p_top=pt_hpa, p_bottom=pb_hpa
+        div_arr.shape,
+        axis=0,
+        pressure=p_1d_hpa,
+        surface_pressure=sp_hpa,
+        p_top=pt_hpa,
+        p_bottom=pb_hpa,
     )
-    cs_pa_pieces = [acc_c_pa.update(u_arr[ks:ke], k_start=ks, k_stop=ke) for ks, ke in ((0, 2), (2, 4))]
-    cs_hpa_pieces = [acc_c_hpa.update(u_arr[ks:ke], k_start=ks, k_stop=ke) for ks, ke in ((0, 2), (2, 4))]
+    cs_pa_pieces = [
+        acc_c_pa.update(u_arr[ks:ke], k_start=ks, k_stop=ke)
+        for ks, ke in ((0, 2), (2, 4))
+    ]
+    cs_hpa_pieces = [
+        acc_c_hpa.update(u_arr[ks:ke], k_start=ks, k_stop=ke)
+        for ks, ke in ((0, 2), (2, 4))
+    ]
     np.testing.assert_allclose(
         np.concatenate(cs_hpa_pieces, axis=0),
         np.concatenate(cs_pa_pieces, axis=0),
@@ -741,7 +1100,9 @@ def test_model_level_apache_transposed_tuvq_and_tracers_parity() -> None:
     nlev, nlat, nlon = ak.size - 1, 2, 2
     rng = np.random.default_rng(282)
 
-    t_vals = np.broadcast_to(np.array([220.0, 240.0, 265.0, 288.0])[:, None, None], (nlev, nlat, nlon)).copy()
+    t_vals = np.broadcast_to(
+        np.array([220.0, 240.0, 265.0, 288.0])[:, None, None], (nlev, nlat, nlon)
+    ).copy()
     u_vals = rng.uniform(-15.0, 15.0, size=(nlev, nlat, nlon))
     v_vals = rng.uniform(-15.0, 15.0, size=(nlev, nlat, nlon))
     q_vals = rng.uniform(0.001, 0.015, size=(nlev, nlat, nlon))
@@ -750,7 +1111,11 @@ def test_model_level_apache_transposed_tuvq_and_tracers_parity() -> None:
     oro1_vals = np.zeros((nlat, nlon), dtype=np.float64)
     oro2_vals = np.array([[500.0, 1200.0], [200.0, 800.0]], dtype=np.float64)
 
-    coords = {"hybrid": np.arange(1, nlev + 1), "lat": np.array([0.0, 10.0]), "lon": np.array([20.0, 30.0])}
+    coords = {
+        "hybrid": np.arange(1, nlev + 1),
+        "lat": np.array([0.0, 10.0]),
+        "lon": np.array([20.0, 30.0]),
+    }
     sfc_coords = {"lat": coords["lat"], "lon": coords["lon"]}
 
     ds_canon = xr.Dataset(
@@ -802,7 +1167,11 @@ def test_model_level_apache_transposed_tuvq_and_tracers_parity() -> None:
         assert var in out_trans.data_vars
         assert out_trans[var].dims == ("model_level", "lat", "lon")
         np.testing.assert_allclose(
-            out_trans[var].values, out_canon[var].values, rtol=1e-11, atol=1e-12, equal_nan=True
+            out_trans[var].values,
+            out_canon[var].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
     # Mismatched dims/shape on a transposed tracer must raise ValueError

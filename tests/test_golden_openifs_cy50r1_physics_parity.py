@@ -66,7 +66,9 @@ def _arr(values: Any, dt: np.dtype[Any]) -> np.ndarray:
 
 
 def test_openifs_cy50r1_physics_golden_fixture_valid() -> None:
-    assert PHYSICS_FIXTURE_PATH.is_file(), f"Missing Golden fixture: {PHYSICS_FIXTURE_PATH}"
+    assert PHYSICS_FIXTURE_PATH.is_file(), (
+        f"Missing Golden fixture: {PHYSICS_FIXTURE_PATH}"
+    )
     assert PHYSICS_FIXTURE_PATH.stat().st_size <= MAX_GOLDEN_FIXTURE_BYTES
     payload = load_golden_fixture(PHYSICS_FIXTURE_PATH)
     prov = payload["provenance"]
@@ -82,7 +84,9 @@ def test_openifs_cy50r1_physics_golden_fixture_valid() -> None:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
 def test_cos_sza_cy50r1_golden_parity(dtype: Any) -> None:
     if not _has_rad_micro_native():
-        pytest.skip("native extension does not expose CY50R1 radiation_microphysics symbols")
+        pytest.skip(
+            "native extension does not expose CY50R1 radiation_microphysics symbols"
+        )
     from fullpos.physics import diagnose_cos_sza
 
     case = _load_cases()["cos_sza"]
@@ -120,7 +124,9 @@ def test_cos_sza_cy50r1_golden_parity(dtype: Any) -> None:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
 def test_effective_radius_cy50r1_golden_parity(dtype: Any) -> None:
     if not _has_rad_micro_native():
-        pytest.skip("native extension does not expose CY50R1 radiation_microphysics symbols")
+        pytest.skip(
+            "native extension does not expose CY50R1 radiation_microphysics symbols"
+        )
     from fullpos.physics import (
         diagnose_ice_effective_radius,
         diagnose_liquid_effective_radius,
@@ -201,7 +207,9 @@ def test_effective_radius_cy50r1_golden_parity(dtype: Any) -> None:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
 def test_cdnc_activation_cy50r1_golden_parity(dtype: Any) -> None:
     if not _has_rad_micro_native():
-        pytest.skip("native extension does not expose CY50R1 radiation_microphysics symbols")
+        pytest.skip(
+            "native extension does not expose CY50R1 radiation_microphysics symbols"
+        )
     from fullpos.physics import (
         CdncActivationConstants,
         diagnose_cdnc_activation,
@@ -302,12 +310,28 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
     ldcum = np.asarray(c["ldcum"], dtype=bool)
 
     lfs = diagnose_convective_lfs(
-        ptenh, pqenh, pten, pqsen, pgeo, pgeoh, paph, ptu, pqu, pmfub, prfl_in,
-        kcbot, kctop, ktype, ldcum, axis=0,
+        ptenh,
+        pqenh,
+        pten,
+        pqsen,
+        pgeo,
+        pgeoh,
+        paph,
+        ptu,
+        pqu,
+        pmfub,
+        prfl_in,
+        kcbot,
+        kctop,
+        ktype,
+        ldcum,
+        axis=0,
     )
     assert np.any(lfs["lddraf"]) and np.any(~lfs["lddraf"])
     lfs_gold = c["lfs_golden"]
-    np.testing.assert_array_equal(lfs["lddraf"], np.asarray(lfs_gold["lddraf"], dtype=bool))
+    np.testing.assert_array_equal(
+        lfs["lddraf"], np.asarray(lfs_gold["lddraf"], dtype=bool)
+    )
     expected_kdtop = np.array(
         [np.iinfo(np.uint32).max if v < 0 else v - 1 for v in lfs_gold["kdtop_1idx"]],
         dtype=np.uint32,
@@ -324,20 +348,39 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
     ):
         assert lfs[py_k].dtype == dt
         np.testing.assert_allclose(
-            lfs[py_k], _arr(lfs_gold[f_k], dt), rtol=rtol, atol=atol, err_msg=f"lfs.{py_k}"
+            lfs[py_k],
+            _arr(lfs_gold[f_k], dt),
+            rtol=rtol,
+            atol=atol,
+            err_msg=f"lfs.{py_k}",
         )
 
     dd_gold = c["downdraft_golden"]
-    np.testing.assert_array_equal(lfs["lddraf"], np.asarray(dd_gold["lddraf"], dtype=bool))
+    np.testing.assert_array_equal(
+        lfs["lddraf"], np.asarray(dd_gold["lddraf"], dtype=bool)
+    )
     active = lfs["lddraf"]
     np.testing.assert_array_equal(
-        lfs["kdtop"][active] + 1, np.asarray(dd_gold["kdtop_1idx"], dtype=np.uint32)[active]
+        lfs["kdtop"][active] + 1,
+        np.asarray(dd_gold["kdtop_1idx"], dtype=np.uint32)[active],
     )
 
     dd = diagnose_convective_downdraft(
-        ptenh, pqenh, pgeo, pgeoh, paph,
-        lfs["t_d"], lfs["q_d"], pmfu, lfs["mfd"], lfs["mfd_s"], lfs["mfd_q"],
-        lfs["prfl"], lfs["lddraf"], dmf_dp_in=lfs["dmf_dp"], axis=0,
+        ptenh,
+        pqenh,
+        pgeo,
+        pgeoh,
+        paph,
+        lfs["t_d"],
+        lfs["q_d"],
+        pmfu,
+        lfs["mfd"],
+        lfs["mfd_s"],
+        lfs["mfd_q"],
+        lfs["prfl"],
+        lfs["lddraf"],
+        dmf_dp_in=lfs["dmf_dp"],
+        axis=0,
     )
     assert np.any(np.abs(dd["mfd"]) > 0) and np.any(dd["kine_d"] > 0)
     for py_k, f_k in (
@@ -389,11 +432,29 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
     k_init = np.full(ncol, nlev - 1, dtype=np.uint32)
 
     up = diagnose_simplified_updraft(
-        pqenh, pgeo, pgeoh, paph, pqsen, psenh,
-        ptu_c, pqu_c, plu_c, pwu2h_c, psuh_c, pbuoh_c, klab_c, llgo_on,
-        kcbot_in=k_init.copy(), kbotsc_in=k_init.copy(),
-        kctop_in=k_init.copy(), kstup_in=k_init.copy(),
-        kindex=nlev - 2, k_jkstart=nlev - 2, ldrain1d=False, ldmixs=True, axis=0,
+        pqenh,
+        pgeo,
+        pgeoh,
+        paph,
+        pqsen,
+        psenh,
+        ptu_c,
+        pqu_c,
+        plu_c,
+        pwu2h_c,
+        psuh_c,
+        pbuoh_c,
+        klab_c,
+        llgo_on,
+        kcbot_in=k_init.copy(),
+        kbotsc_in=k_init.copy(),
+        kctop_in=k_init.copy(),
+        kstup_in=k_init.copy(),
+        kindex=nlev - 2,
+        k_jkstart=nlev - 2,
+        ldrain1d=False,
+        ldmixs=True,
+        axis=0,
     )
     cup_gold = c["cupdra_golden"]
     for py_k, f_k in (
@@ -409,12 +470,22 @@ def test_downdraft_and_cupdra_cy50r1_golden_parity(dtype: Any) -> None:
     ):
         assert up[py_k].dtype == dt
         np.testing.assert_allclose(
-            up[py_k], _arr(cup_gold[f_k], dt), rtol=rtol, atol=atol, err_msg=f"cupdra.{py_k}"
+            up[py_k],
+            _arr(cup_gold[f_k], dt),
+            rtol=rtol,
+            atol=atol,
+            err_msg=f"cupdra.{py_k}",
         )
-    np.testing.assert_array_equal(up["klab"], np.asarray(cup_gold["klab"], dtype=np.uint8))
+    np.testing.assert_array_equal(
+        up["klab"], np.asarray(cup_gold["klab"], dtype=np.uint8)
+    )
     assert np.any(up["l_glac"] > 0) and np.any(up["q_prcv"] > 0)
-    np.testing.assert_array_equal(up["llgo_on"], np.asarray(cup_gold["llgo_on"], dtype=bool))
-    np.testing.assert_array_equal(up["ldcum"], np.asarray(cup_gold["ldcum"], dtype=bool))
+    np.testing.assert_array_equal(
+        up["llgo_on"], np.asarray(cup_gold["llgo_on"], dtype=bool)
+    )
+    np.testing.assert_array_equal(
+        up["ldcum"], np.asarray(cup_gold["ldcum"], dtype=bool)
+    )
     np.testing.assert_array_equal(up["ldsc"], np.asarray(cup_gold["ldsc"], dtype=bool))
     for py_k, f_k in (
         ("kcbot", "kcbot_1idx"),

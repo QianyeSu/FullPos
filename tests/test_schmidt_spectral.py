@@ -26,7 +26,9 @@ from fullpos import (
 from fullpos.grids import parse_grid
 
 
-def _synthetic_low_degree_spec(ntrunc: int, max_deg: int, nfield: int = 1) -> np.ndarray:
+def _synthetic_low_degree_spec(
+    ntrunc: int, max_deg: int, nfield: int = 1
+) -> np.ndarray:
     nspec2 = (ntrunc + 1) * (ntrunc + 2)
     out = np.zeros((nfield, nspec2), dtype=np.float64)
     for f in range(nfield):
@@ -34,9 +36,13 @@ def _synthetic_low_degree_spec(ntrunc: int, max_deg: int, nfield: int = 1) -> np
         for m in range(ntrunc + 1):
             for n in range(m, ntrunc + 1):
                 if n <= max_deg:
-                    out[f, pos] = (0.4 / (n + 1.0)) * np.cos(0.37 * (f + 1) + 0.5 * m + 0.2 * n)
+                    out[f, pos] = (0.4 / (n + 1.0)) * np.cos(
+                        0.37 * (f + 1) + 0.5 * m + 0.2 * n
+                    )
                     if m > 0:
-                        out[f, pos + 1] = (0.3 / (n + 1.0)) * np.sin(0.51 * (f + 1) + 0.3 * m - 0.1 * n)
+                        out[f, pos + 1] = (0.3 / (n + 1.0)) * np.sin(
+                            0.51 * (f + 1) + 0.3 * m - 0.1 * n
+                        )
                 pos += 2
     return out[0] if nfield == 1 else out
 
@@ -173,12 +179,16 @@ def test_coordinate_invertibility_and_standard_identity(grid_name: str) -> None:
     dlat = back["lat"] - tilted["lat_comp"]
     assert float(np.max(np.abs(dlon))) < 1e-11
     assert float(np.max(np.abs(dlat))) < 1e-12
-    np.testing.assert_allclose(back["map_factor"], tilted["map_factor"], rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        back["map_factor"], tilted["map_factor"], rtol=1e-13, atol=1e-13
+    )
     np.testing.assert_allclose(back["cos_alpha"], tilted["cos_alpha"], atol=1e-12)
     np.testing.assert_allclose(back["sin_alpha"], tilted["sin_alpha"], atol=1e-12)
 
     # Check Dataset output
-    ds = schmidt_coordinates(grid_name, rstret=2.4, lon_p=2.0, lat_p=46.0, as_dataset=True)
+    ds = schmidt_coordinates(
+        grid_name, rstret=2.4, lon_p=2.0, lat_p=46.0, as_dataset=True
+    )
     assert set(ds.data_vars) == {
         "lon_geo",
         "lat_geo",
@@ -202,7 +212,9 @@ def test_map_factor_area_integral_and_axisymmetric_match(grid_name: str) -> None
     _, weights_std = np.polynomial.legendre.leggauss(g.nlat)
     weights = (0.5 * weights_std)[::-1]
     gm_tilt = schmidt_map_factor(grid_name, rstret=2.4, lon_p=2.0, lat_p=46.0)
-    gm_per_lat = schmidt_map_factor(grid_name, rstret=2.4, lon_p=2.0, lat_p=46.0, per_lat=True)
+    gm_per_lat = schmidt_map_factor(
+        grid_name, rstret=2.4, lon_p=2.0, lat_p=46.0, per_lat=True
+    )
     area_integral = float(np.sum(weights / (gm_per_lat**2)))
     assert abs(area_integral - 1.0) < 1e-13
 
@@ -227,9 +239,13 @@ def test_map_factor_area_integral_and_axisymmetric_match(grid_name: str) -> None
 @pytest.mark.parametrize("grid_name", ["F32", "O32"])
 def test_wind_rotation_unitarity_and_xarray(grid_name: str, dtype) -> None:
     coords = schmidt_coordinates(grid_name, rstret=2.4, lon_p=2.0, lat_p=46.0)
-    np.testing.assert_allclose(coords["cos_alpha"] ** 2 + coords["sin_alpha"] ** 2, 1.0, atol=1e-14)
+    np.testing.assert_allclose(
+        coords["cos_alpha"] ** 2 + coords["sin_alpha"] ** 2, 1.0, atol=1e-14
+    )
 
-    u_geo, v_geo, _, _ = _analytic_geographic_winds_and_vordiv(coords["lon_geo"], coords["lat_geo"])
+    u_geo, v_geo, _, _ = _analytic_geographic_winds_and_vordiv(
+        coords["lon_geo"], coords["lat_geo"]
+    )
     u_batch = np.stack([u_geo, 0.7 * u_geo - 0.2 * v_geo], axis=0).astype(dtype)
     v_batch = np.stack([v_geo, 0.5 * v_geo + 0.3 * u_geo], axis=0).astype(dtype)
 
@@ -239,7 +255,9 @@ def test_wind_rotation_unitarity_and_xarray(grid_name: str, dtype) -> None:
     assert u_c.dtype == dtype and v_c.dtype == dtype
     tol = 1e-13 if dtype == np.float64 else 1e-6
     atol = 1e-13 if dtype == np.float64 else 5e-6
-    np.testing.assert_allclose(u_c**2 + v_c**2, u_batch**2 + v_batch**2, rtol=tol, atol=atol)
+    np.testing.assert_allclose(
+        u_c**2 + v_c**2, u_batch**2 + v_batch**2, rtol=tol, atol=atol
+    )
 
     u_back, v_back = schmidt_rotate_winds(
         u_c, v_c, grid=grid_name, rstret=2.4, lon_p=2.0, lat_p=46.0, inverse=True
@@ -249,7 +267,13 @@ def test_wind_rotation_unitarity_and_xarray(grid_name: str, dtype) -> None:
 
     # Reduced wind scaling roundtrip (u'/M, v'/M)
     u_red, v_red = schmidt_rotate_winds(
-        u_batch, v_batch, grid=grid_name, rstret=2.4, lon_p=2.0, lat_p=46.0, scale_by_map_factor=True
+        u_batch,
+        v_batch,
+        grid=grid_name,
+        rstret=2.4,
+        lon_p=2.0,
+        lat_p=46.0,
+        scale_by_map_factor=True,
     )
     u_phys, v_phys = schmidt_rotate_winds(
         u_red,
@@ -283,7 +307,9 @@ def test_wind_rotation_unitarity_and_xarray(grid_name: str, dtype) -> None:
 
 
 @pytest.mark.parametrize("grid_name,ntrunc", [("F32", 31), ("O32", 31)])
-def test_fit_synthesis_standard_parity_and_xarray_coords(grid_name: str, ntrunc: int) -> None:
+def test_fit_synthesis_standard_parity_and_xarray_coords(
+    grid_name: str, ntrunc: int
+) -> None:
     import xarray as xr
 
     spec = _synthetic_low_degree_spec(ntrunc, max_deg=10, nfield=2)
@@ -299,18 +325,42 @@ def test_fit_synthesis_standard_parity_and_xarray_coords(grid_name: str, ntrunc:
     spec_smooth = _synthetic_low_degree_spec(ntrunc, max_deg=4, nfield=2)
     gp_smooth = schmidt_spectral_synthesis(spec_smooth, grid=grid_name, ntrunc=ntrunc)
     sp_0 = schmidt_spectral_fit(
-        gp_smooth, grid=grid_name, ntrunc=ntrunc, rstret=2.4, lon_p=2.0, lat_p=46.0, map_factor_power=0
+        gp_smooth,
+        grid=grid_name,
+        ntrunc=ntrunc,
+        rstret=2.4,
+        lon_p=2.0,
+        lat_p=46.0,
+        map_factor_power=0,
     )
     gp_0 = schmidt_spectral_synthesis(
-        sp_0, grid=grid_name, ntrunc=ntrunc, rstret=2.4, lon_p=2.0, lat_p=46.0, map_factor_power=0
+        sp_0,
+        grid=grid_name,
+        ntrunc=ntrunc,
+        rstret=2.4,
+        lon_p=2.0,
+        lat_p=46.0,
+        map_factor_power=0,
     )
     np.testing.assert_allclose(gp_0, gp_smooth, rtol=1e-13, atol=1e-13)
 
     sp_w = schmidt_spectral_fit(
-        gp_smooth, grid=grid_name, ntrunc=ntrunc, rstret=1.5, lon_p=2.0, lat_p=46.0, map_factor_power=2
+        gp_smooth,
+        grid=grid_name,
+        ntrunc=ntrunc,
+        rstret=1.5,
+        lon_p=2.0,
+        lat_p=46.0,
+        map_factor_power=2,
     )
     gp_w = schmidt_spectral_synthesis(
-        sp_w, grid=grid_name, ntrunc=ntrunc, rstret=1.5, lon_p=2.0, lat_p=46.0, map_factor_power=2
+        sp_w,
+        grid=grid_name,
+        ntrunc=ntrunc,
+        rstret=1.5,
+        lon_p=2.0,
+        lat_p=46.0,
+        map_factor_power=2,
     )
     np.testing.assert_allclose(gp_w, gp_smooth, rtol=1e-12, atol=1e-12)
 
@@ -332,8 +382,12 @@ def test_fit_synthesis_standard_parity_and_xarray_coords(grid_name: str, ntrunc:
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-@pytest.mark.parametrize("src_grid,tgt_grid", [("F32", "F64"), ("F32", "O64"), ("O32", "F64")])
-def test_scalar_regrid_geographic_accuracy_and_roundtrip(src_grid: str, tgt_grid: str, dtype) -> None:
+@pytest.mark.parametrize(
+    "src_grid,tgt_grid", [("F32", "F64"), ("F32", "O64"), ("O32", "F64")]
+)
+def test_scalar_regrid_geographic_accuracy_and_roundtrip(
+    src_grid: str, tgt_grid: str, dtype
+) -> None:
     c1 = schmidt_coordinates(src_grid)
     c2 = schmidt_coordinates(tgt_grid, rstret=2.4, lon_p=2.0, lat_p=46.0)
 
@@ -379,7 +433,9 @@ def test_scalar_regrid_same_config_and_same_pole_and_xarray() -> None:
     np.testing.assert_allclose(sch, ref, atol=1e-13)
 
     # Same pole (lat_p=90) stretching roundtrip
-    f_str = schmidt_spectral_regrid(f32, source_grid="F32", target_grid="F64", tgt_rstret=2.2)
+    f_str = schmidt_spectral_regrid(
+        f32, source_grid="F32", target_grid="F64", tgt_rstret=2.2
+    )
     f_back = schmidt_spectral_regrid(
         f_str, source_grid="F64", target_grid="F32", src_rstret=2.2
     )
@@ -391,7 +447,11 @@ def test_scalar_regrid_same_config_and_same_pole_and_xarray() -> None:
     da = xr.DataArray(
         np.stack([field, field * 1.1], axis=0),
         dims=("time", "latitude", "longitude"),
-        coords={"time": [0, 1], "latitude": c1["lat_geo"][:, 0], "longitude": c1["lon_geo"][0, :]},
+        coords={
+            "time": [0, 1],
+            "latitude": c1["lat_geo"][:, 0],
+            "longitude": c1["lon_geo"][0, :],
+        },
         name="t",
     )
     da_tilt = schmidt_spectral_regrid(
@@ -422,12 +482,16 @@ def test_scalar_regrid_same_config_and_same_pole_and_xarray() -> None:
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("src_grid,tgt_grid", [("F32", "F64"), ("O32", "O64")])
-def test_vector_regrid_preserves_winds_and_vordiv(src_grid: str, tgt_grid: str, dtype) -> None:
+def test_vector_regrid_preserves_winds_and_vordiv(
+    src_grid: str, tgt_grid: str, dtype
+) -> None:
     c1 = schmidt_coordinates(src_grid)
     c2 = schmidt_coordinates(tgt_grid, rstret=2.4, lon_p=2.0, lat_p=46.0)
 
     u1, v1, _, _ = _analytic_geographic_winds_and_vordiv(c1["lon_geo"], c1["lat_geo"])
-    u2_ex, v2_ex, vor2_ex, div2_ex = _analytic_geographic_winds_and_vordiv(c2["lon_geo"], c2["lat_geo"])
+    u2_ex, v2_ex, vor2_ex, div2_ex = _analytic_geographic_winds_and_vordiv(
+        c2["lon_geo"], c2["lat_geo"]
+    )
     u1_b = np.stack([u1, 1.3 * u1], axis=0).astype(dtype)
     v1_b = np.stack([v1, 1.3 * v1], axis=0).astype(dtype)
     u2_ex_b = np.stack([u2_ex, 1.3 * u2_ex], axis=0).astype(dtype)
@@ -517,10 +581,19 @@ def test_vector_regrid_xarray_preserves_metadata() -> None:
 
 @pytest.mark.parametrize("rstret", [1.0, 2.4])
 @pytest.mark.parametrize("lon_p", [0.0, 37.5, 180.0])
-def test_south_pole_minus_90_parity_and_invertibility(rstret: float, lon_p: float) -> None:
-    lon_grid, lat_grid = np.meshgrid(np.linspace(0.0, 330.0, 12), np.linspace(-75.0, 75.0, 7))
+def test_south_pole_minus_90_parity_and_invertibility(
+    rstret: float, lon_p: float
+) -> None:
+    lon_grid, lat_grid = np.meshgrid(
+        np.linspace(0.0, 330.0, 12), np.linspace(-75.0, 75.0, 7)
+    )
     pts_geo = schmidt_coordinates(
-        lon=lon_grid, lat=lat_grid, rstret=rstret, lon_p=lon_p, lat_p=-90.0, direction="comp_to_geo"
+        lon=lon_grid,
+        lat=lat_grid,
+        rstret=rstret,
+        lon_p=lon_p,
+        lat_p=-90.0,
+        direction="comp_to_geo",
     )
     pts_back = schmidt_coordinates(
         lon=pts_geo["lon"],
@@ -539,7 +612,12 @@ def test_south_pole_minus_90_parity_and_invertibility(rstret: float, lon_p: floa
     u1, v1, _, _ = _analytic_geographic_winds_and_vordiv(c1["lon_geo"], c1["lat_geo"])
 
     s_sp = schmidt_spectral_regrid(
-        s1, source_grid="F32", target_grid="F64", tgt_rstret=rstret, tgt_lon_p=lon_p, tgt_lat_p=-90.0
+        s1,
+        source_grid="F32",
+        target_grid="F64",
+        tgt_rstret=rstret,
+        tgt_lon_p=lon_p,
+        tgt_lat_p=-90.0,
     )
     s_lim = schmidt_spectral_regrid(
         s1,
@@ -551,7 +629,12 @@ def test_south_pole_minus_90_parity_and_invertibility(rstret: float, lon_p: floa
     )
     np.testing.assert_allclose(s_sp, s_lim, rtol=1e-5, atol=1e-5)
     s_back = schmidt_spectral_regrid(
-        s_sp, source_grid="F64", target_grid="F32", src_rstret=rstret, src_lon_p=lon_p, src_lat_p=-90.0
+        s_sp,
+        source_grid="F64",
+        target_grid="F32",
+        src_rstret=rstret,
+        src_lon_p=lon_p,
+        src_lat_p=-90.0,
     )
     np.testing.assert_allclose(s_back, s1, rtol=1e-11, atol=1e-11)
 
@@ -622,7 +705,9 @@ def test_vector_regrid_trunc_zero_pole_hit_no_panic() -> None:
 def test_vector_regrid_computational_src_frame_south_hemisphere_pole(
     src_rstret: float, src_lon_p: float, src_lat_p: float, dtype
 ) -> None:
-    c_src = schmidt_coordinates("F64", rstret=src_rstret, lon_p=src_lon_p, lat_p=src_lat_p)
+    c_src = schmidt_coordinates(
+        "F64", rstret=src_rstret, lon_p=src_lon_p, lat_p=src_lat_p
+    )
     c_tgt = schmidt_coordinates("F32")
 
     u_geo_src, v_geo_src, _, _ = _analytic_geographic_winds_and_vordiv(
@@ -687,7 +772,9 @@ def test_tier3_point_eval_mixed_latitude_tile_invariance() -> None:
     # Focus pole on equator (lat_p=0) places near-polar (~84.5 deg) and equatorial (~0 deg)
     # computational latitudes inside the same 16-point Tier-3 evaluation strip on F8.
     src_rstret, src_lon_p, src_lat_p = 1.6, 0.0, 0.0
-    c_src = schmidt_coordinates("F128", rstret=src_rstret, lon_p=src_lon_p, lat_p=src_lat_p)
+    c_src = schmidt_coordinates(
+        "F128", rstret=src_rstret, lon_p=src_lon_p, lat_p=src_lat_p
+    )
     c_tgt = schmidt_coordinates("F8")
 
     # Band-limited high-m geographic field + analytic winds resolved cleanly by F128 (T=255).

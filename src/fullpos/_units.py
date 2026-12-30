@@ -901,7 +901,9 @@ def convert_to_si(
         if scale == 1.0 and offset == 0.0:
             return value, None
 
-        arith_dtype = np.float32 if getattr(value, "dtype", None) == np.float32 else np.float64
+        arith_dtype = (
+            np.float32 if getattr(value, "dtype", None) == np.float32 else np.float64
+        )
         out = value
         if scale != 1.0:
             out = out * np.asarray(scale, dtype=arith_dtype)
