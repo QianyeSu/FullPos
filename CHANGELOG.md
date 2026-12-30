@@ -6,6 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-31
+
+### Added
+- **First-Law Energy Storage, Lazy `.fp` Accessor & Ecosystem Ergonomics (`#497`, `#505`, `#512`, `#515`, `#517`, `#520`, `#526`, `#544`, `#546`, `#583`)**:
+  - Added First-Law column energy storage moment tracking to `StreamingBudgetAccumulator` (`#497`).
+  - Enabled lazy auto-registration of the `.fp` `xarray` accessor without eager `numpy`/`xarray` imports (`#505`), backed by a declarative `fullpos.physics` accessor registry enforcing 90/90 `.fp` method parity (`#515`).
+  - Added native CF-1.8 coordinate-based `xarray` grid parsing (`#512`), lazy `dask.array.map_blocks` execution across vertical dispatchers (`#517`), native reversed-hybrid coordinate support (`#583`), zero-dependency CF unit conversion engine with optional lazy Pint support (`#526`), exported `FullposError` boundary hierarchy (`#520`, `#546`), and CLI `fullpos doctor` / `backend_info()` versioned diagnostics with optional extras (`#544`).
+
+### Performance
+- **Type-Erased Parallel Dispatch, Binary Diet & Hot-Loop Optimization (`#509`–`#511`, `#516`, `#612`–`#616`, `#618`, `#622`, `#624`, `#633`)**:
+  - Replaced scattered Rayon generic monomorphizations with `fullpos_core::streaming` type-erased parallel range dispatchers (`#624`), collapsing Rayon ELF symbols from `23,736` down to `322` (`−23.01%` `.text`, `−1.60 MiB` wheel size).
+  - Collapsed 10 `*ConstSource` kernel trait families onto concrete `&Custom*` structs (`#622`), cutting another `~243 KiB` off release wheels (`win_amd64.whl` down to **`7.14 MiB`**).
+  - Replaced quadratic ACRANEB `lrnumx` overlap scans with a Fenwick sweep (`#511`), applied stretched spectral filters directly from packed views (`#509`), hoisted Schmidt trig & balanced Wigner degrees in single-pass multi-field rotation (`#510`), parallelized Sinkhorn normalization & 2nd-order CSR passes (`#516`), accelerated `nabla` flat-slab CSR assembly `4×` (`#616`), parallelized 4D `ColLev`/`LevCol` layout pack/unpack `10×–40×` (`#614`, `#633`), bypassed Python slabbing in Apache 927 remap (`#612`), replaced hard low-RAM vertical chunk clamps with budget-driven sizing (`#613`), added Dask worker thread auto-scoping with cached Rayon pools (`#618`), and added a bounded 3-stage Zarr I/O pipeline with single-process Rayon thread restoration (`1.38×` speedup, `#615`).
+
+### Fixed & Hardened
+- **Numerical Edge Cases, Validation & Security/FFI Hardening (`#503`, `#507`, `#514`, `#525`, `#610`, `#611`, `#626`, `#630`, `#635`, `#645`, `#652`, `#655`)**:
+  - Hardened FPW weight loading (`#503`, `#514`), UID-scoped cooperative host ledger (`#507`), and strict FFI array/boolean mask validation (`#525`, `#652`).
+  - Materialized contiguous LFRic coordinate slices before `arctan2` for AVX512F parity (`#626`), enforced hybrid coefficient validation & masked `NaN` column propagation in APACHE and `fpps_terrain_ps` (`#610`, `#611`, `#655`), fixed empty Dask chunk hybrid validation (`#630`), fixed `StreamingVerticalInterpAccumulator` `Ppuv` finalize checks (`#635`), fixed explicit `prefetch_buffers=1` / `extra_private_bytes=0` override precedence (`#652`), and completed `.pyi` dunder stubs (`#645`).
+- **Golden Parity, Tooling & CI Infrastructure (`#522`, `#523`, `#595`–`#600`, `#606`, `#627`)**:
+  - Added compiled OpenIFS CY49R1 Golden fixtures for stretched spectral filters and tilted Schmidt transforms (`#627`), unified `dist` wheel verification parity (`#596`, `#598`), added ARM64 PR tests (`#595`), pinned Python 3.10 NumPy 1.x testing (`#600`), added `mypy.stubtest` CI checks (`#606`), and enforced Ruff `0.17.6` formatting/linting + pre-commit hooks (`#522`, `#523`).
+
+### Testing
+- **Cross-platform verification (`v0.8.1`)**: **`787`** Pure-Rust workspace tests (`0 failed`), **`194`** compiled Golden Reference parity tests across **`16`** suites (**`23`** version-pinned JSON fixtures), **`4,703 passed, 41 skipped`** Python tests on Linux `x86_64` (`cp312` `7.20 MiB` wheel / `cp310`), and **`4,702 passed, 42 skipped`** on Windows `x86_64` (`cp312` `7.14 MiB` wheel).
+
 ## [0.8.0] - 2026-12-27
 
 ### Added
@@ -204,7 +228,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 - **Initial standalone pure-Rust OpenIFS CY49R1 `FULLPOS` & `ecTrans` release**: shipped zero-dependency binary wheels (`fullpos-core`, `fullpos-horizontal`, `fullpos-spectral`, `fullpos-vertical`, `fullpos-py`) eliminating `gfortran`, `libopenblas`, `libfftw`, `FIAT`, `ecTrans`, and MPI runtime linkage while delivering 10×–62× speedups and up to 94.8% peak `VmHWM` reduction against legacy Fortran baselines.
 
-[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/QianyeSu/FullPos/compare/v0.8.1...HEAD
+[0.8.1]: https://github.com/QianyeSu/FullPos/compare/v0.8.0...v0.8.1
 [0.8.0]: https://github.com/QianyeSu/FullPos/compare/v0.7.2...v0.8.0
 [0.7.2]: https://github.com/QianyeSu/FullPos/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/QianyeSu/FullPos/compare/v0.7.0...v0.7.1

@@ -107,6 +107,6 @@ Or from Python:
    assert report["ok"], report
 
 Expected fields in ``backend_info()`` include ``fullpos`` (package version,
-``0.8.0``), ``packages`` (installed versions of optional ecosystem libraries),
+``0.8.1``), ``packages`` (installed versions of optional ecosystem libraries),
 ``backend == "rust"``, ``standalone == True``, ``openifs_cycle == "CY49R1"``,
 and ``phase == "pure-rust-cy49r1"``.
