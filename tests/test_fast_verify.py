@@ -477,7 +477,7 @@ def test_build_local_commands_l1_python_targets_and_cpd() -> None:
     assert guardrail_cmds[1][1:] == [
         "-B",
         "tools/check_ci_guardrails.py",
-        "--cpd",
+        "--cpd-only",
         "--cpd-threshold",
         "0.3",
     ]
@@ -662,14 +662,36 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         assert fmt_cmd[4:] == ci_ruff_check_cmds[0][3:]
 
     # 2. mypy Python versions and target scopes match CI
+    mypy_matrix_match = re.search(
+        r"type-check:.*?matrix:\s*\n\s+python-version:\s*\[([^\]]+)\]",
+        ci_text,
+        re.DOTALL,
+    )
+    assert mypy_matrix_match is not None
+    ci_mypy_versions = [
+        v.strip().strip("\"'") for v in mypy_matrix_match.group(1).split(",")
+    ]
+    assert ci_mypy_versions == ["3.10", "3.12"]
+
     ci_mypy_lines = re.findall(r"python -B -m mypy\s+(.+)", ci_text)
-    assert len(ci_mypy_lines) == 2
+    assert len(ci_mypy_lines) == 1
+    ci_mypy_tokens = shlex.split(ci_mypy_lines[0])
+    assert "--no-incremental" not in ci_mypy_tokens
+    assert "--cache-dir" in ci_mypy_tokens
+    ci_mypy_config_idx = ci_mypy_tokens.index("--config-file")
+    ci_mypy_config = ci_mypy_tokens[ci_mypy_config_idx + 1]
+    ci_mypy_targets = ci_mypy_tokens[-2:]
+
     local_mypy_args = [cmd[4:] for cmd in commands if len(cmd) > 4 and cmd[3] == "mypy"]
-    assert local_mypy_args == [shlex.split(line) for line in ci_mypy_lines]
+    assert len(local_mypy_args) == len(ci_mypy_versions)
+    for expected_ver, local_args in zip(ci_mypy_versions, local_mypy_args, strict=True):
+        assert local_args[local_args.index("--config-file") + 1] == ci_mypy_config
+        assert local_args[local_args.index("--python-version") + 1] == expected_ver
+        assert local_args[-2:] == ci_mypy_targets
 
     # 3. CPD threshold matches CI
     cpd_match = re.search(
-        r"tools/check_ci_guardrails\.py\s+(--cpd\s+--cpd-threshold\s+\S+)",
+        r"tools/check_ci_guardrails\.py\s+(--cpd-only\s+--cpd-threshold\s+\S+)",
         ci_text,
     )
     assert cpd_match is not None
@@ -714,3 +736,18 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         if len(cmd) >= 2 and cmd[:2] == ["cargo", "clippy"]
     ]
     assert local_clippy_normalized == ci_clippy_normalized
+
+    # 6. Hybrid PR wheel profile preserves dist size cap on Windows, Linux Py3.12, and full_ci
+    profile_match = re.search(r"WHEEL_PROFILE:\s*(.+)", ci_text)
+    assert profile_match is not None
+    profile_expr = profile_match.group(1)
+    assert "needs.changes.outputs.full_ci == 'true'" in profile_expr
+    assert "matrix.os == 'windows-latest'" in profile_expr
+    assert (
+        "matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'" in profile_expr
+    )
+    assert (
+        'shared-key: "python-wheel-${{ matrix.os }}-py${{ matrix.python-version }}-${{ env.WHEEL_PROFILE }}"'
+        in ci_text
+    )
+    assert 'python -B tools/verify_wheels.py "$WHL"' in ci_text

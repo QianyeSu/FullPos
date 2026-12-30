@@ -7,6 +7,8 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -497,6 +499,57 @@ jobs:
         )
         == []
     )
+
+
+def test_main_cpd_only_skips_run_all_and_runs_cpd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def fake_run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
+        del root, base_ref
+        calls.append("run_all")
+        return []
+
+    def fake_run_cpd(
+        root: pathlib.Path,
+        *,
+        min_lines: int,
+        min_tokens: int,
+        threshold: float,
+        workers: int | None,
+        summary_path: str | None,
+    ) -> tuple[dict[str, object], list[str]]:
+        del root, min_lines, min_tokens, workers, summary_path
+        calls.append(f"run_cpd:{threshold}")
+        return {}, []
+
+    monkeypatch.setattr(guardrails, "run_all", fake_run_all)
+    monkeypatch.setattr(guardrails, "run_cpd", fake_run_cpd)
+
+    rc = guardrails.main(["--cpd-only", "--cpd-threshold", "0.3"])
+    assert rc == 0
+    assert calls == ["run_cpd:0.3"]
+
+    calls.clear()
+    rc_both = guardrails.main(["--cpd", "--cpd-threshold", "0.3"])
+    assert rc_both == 0
+    assert calls == ["run_all", "run_cpd:0.3"]
+
+    def fake_run_cpd_fail(
+        root: pathlib.Path,
+        *,
+        min_lines: int,
+        min_tokens: int,
+        threshold: float,
+        workers: int | None,
+        summary_path: str | None,
+    ) -> tuple[dict[str, object], list[str]]:
+        del root, min_lines, min_tokens, threshold, workers, summary_path
+        return {}, ["duplication 0.50% exceeds 0.30%"]
+
+    monkeypatch.setattr(guardrails, "run_cpd", fake_run_cpd_fail)
+    assert guardrails.main(["--cpd-only", "--cpd-threshold", "0.3"]) == 1
 
 
 def _git(repo: pathlib.Path, *args: str) -> None:

@@ -484,7 +484,7 @@ def build_local_commands(
                 py_exe,
                 "-B",
                 "tools/check_ci_guardrails.py",
-                "--cpd",
+                "--cpd-only",
                 "--cpd-threshold",
                 "0.3",
             ]
