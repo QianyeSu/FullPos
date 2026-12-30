@@ -189,11 +189,15 @@ jobs:
           cargo nextest run --release --no-fail-fast "${crate_args[@]}"
 
   type-check:
-    name: Static typing check (mypy)
+    name: Static typing check (mypy Python ${{ matrix.python-version }})
     needs: changes
     if: needs.changes.outputs.type_check == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -204,12 +208,19 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - name: Run mypy static type check (Python 3.10 & 3.12)
+      - name: Cache mypy incremental state (Python ${{ matrix.python-version }})
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/mypy-cache-${{ matrix.python-version }}
+          key: mypy-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}-${{ github.sha }}
+          restore-keys: |
+            mypy-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}-
+
+      - name: Run mypy static type check (Python ${{ matrix.python-version }})
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip mypy numpy xarray
-          python -B -m mypy --config-file pyproject.toml --python-version 3.10 --no-incremental --cache-dir /dev/null src/fullpos tools
-          python -B -m mypy --config-file pyproject.toml --python-version 3.12 --no-incremental --cache-dir /dev/null src/fullpos tools
+          python -B -m mypy --config-file pyproject.toml --python-version "${{ matrix.python-version }}" --cache-dir "$RUNNER_TEMP/mypy-cache-${{ matrix.python-version }}" src/fullpos tools
 
   python-test:
     name: Python ${{ matrix.python-version }} (${{ matrix.numpy-spec }}) wheel & pytest (${{ matrix.os }})
@@ -221,6 +232,8 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.python_matrix) }}
     runs-on: ${{ matrix.os }}
+    env:
+      WHEEL_PROFILE: ${{ (needs.changes.outputs.full_ci == 'true' || matrix.os == 'windows-latest' || (matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12')) && 'dist' || 'fast-test' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -231,7 +244,7 @@ jobs:
       - if: github.event_name != 'schedule'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: "python-wheel-${{ matrix.os }}"
+          shared-key: "python-wheel-${{ matrix.os }}-py${{ matrix.python-version }}-${{ env.WHEEL_PROFILE }}"
           cache-workspace-crates: true
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -239,7 +252,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Build dist wheel, verify packaging (<= 9.50 MiB) & zero external Fortran/BLAS linkage
+      - name: Build wheel (${{ env.WHEEL_PROFILE }}), verify packaging (dist <= 9.50 MiB) & zero external Fortran/BLAS linkage
         shell: bash
         env:
           NUMPY_SPEC: ${{ matrix.numpy-spec }}
@@ -248,10 +261,14 @@ jobs:
           python -m pip install --upgrade pip "maturin>=1.0,<2.0" "$NUMPY_SPEC" xarray pytest "dask[array]" zarr scipy pyproj
           python -B -c 'import os, numpy as np; spec = os.environ["NUMPY_SPEC"]; actual = int(np.__version__.split(".", 1)[0]); expected = 1 if "<2" in spec else 2; assert actual == expected, f"Expected NumPy {expected}.x for {spec!r}, got {np.__version__}"; print(f"Verified NumPy {np.__version__} for {spec!r}")'
           PY_EXE="$(python -B -c 'import sys; print(sys.executable)')"
-          maturin build --profile dist --strip --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
+          maturin build --profile "${WHEEL_PROFILE}" --strip --out "$RUNNER_TEMP/wheels" -i "$PY_EXE"
           WHL="$(python -B -c 'import os, pathlib; print(next(pathlib.Path(os.environ["RUNNER_TEMP"], "wheels").glob("fullpos-*.whl")))')"
           test -n "$WHL"
-          python -B tools/verify_wheels.py "$WHL"
+          if [ "${WHEEL_PROFILE}" = "dist" ]; then
+            python -B tools/verify_wheels.py "$WHL"
+          else
+            python -B tools/verify_wheels.py --max-bytes 1073741824 "$WHL"
+          fi
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           SO=$(python -B -c 'import fullpos._fullpos_rs as m; info = m.backend_info(); assert info["backend"] == "rust" and info["standalone"] is True, info; print(m.__file__)')
           if [ "${{ runner.os }}" = "Linux" ]; then
@@ -338,7 +355,7 @@ jobs:
       - name: Copy-paste duplication guard (multiprocess CPD <= 0.3%)
         run: |
           set -euo pipefail
-          python3 -B tools/check_ci_guardrails.py --cpd --cpd-threshold 0.3 --cpd-summary "$GITHUB_STEP_SUMMARY"
+          python3 -B tools/check_ci_guardrails.py --cpd-only --cpd-threshold 0.3 --cpd-summary "$GITHUB_STEP_SUMMARY"
 
   ci-gate:
     name: CI Gate
