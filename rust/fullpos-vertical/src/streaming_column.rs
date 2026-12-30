@@ -2623,7 +2623,7 @@ fn validate_chunked_half_pressures(
     }
 }
 
-fn validate_half_pressures_typed<P: FullposFloat>(
+pub(crate) fn validate_half_pressures_typed<P: FullposFloat>(
     p_s: &[P],
     p_is_1d: bool,
     n_half: usize,
