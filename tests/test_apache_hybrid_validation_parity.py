@@ -479,3 +479,163 @@ def test_coupled_poro_diff_fpps_and_model_levels_validation_and_masked_ps(
             rs.apache_remap_927(t_2d, ak_bad, bk_bad, ps_1d, target_levels=levels)
         with pytest.raises(ValueError):
             rs.apache_remap_927(t_2d, ak, bk, ps_1d, target_ak=ak_bad, target_bk=bk_bad)
+
+
+@pytest.mark.parametrize("reversed_levels", [False, True])
+def test_fpps_terrain_ps_and_remap_927_propagate_nan_columns_across_paths(
+    reversed_levels: bool,
+) -> None:
+    """Masked NaN T/q columns propagate NaN in fpps_terrain_ps and remap_model_levels_3d across monolithic, tight-budget, and Dask paths."""
+    dask = pytest.importorskip("dask.array")
+    nlev = 6
+    ak, bk = _hybrid_grid(nlev, ak_top=0.0, reversed_levels=reversed_levels)
+    ak_tgt, bk_tgt = _hybrid_grid(5, ak_top=0.0, reversed_levels=reversed_levels)
+    bot_idx = 0 if reversed_levels else nlev - 1
+
+    # 1. Direct native fpps_terrain_ps across 2D (n_inner=1) and strided (2, nlev, 3) layouts
+    shape_horiz = (2, 3)
+    ds, horiz_dims = _build_coupled_dataset(
+        nlev=nlev, shape_horiz=shape_horiz, reversed_levels=reversed_levels
+    )
+    t_3d = ds["t"].values.copy()
+    q_3d = ds["q"].values.copy()
+    # (0, 0): valid; (0, 1): all-NaN t; (0, 2): bottom-level NaN t;
+    # (1, 0): bottom-level NaN q; (1, 1): valid; (1, 2): valid with oro1 == oro2.
+    t_3d[:, 0, 1] = np.nan
+    t_3d[bot_idx, 0, 2] = np.nan
+    q_3d[bot_idx, 1, 0] = np.nan
+    t_2d = t_3d.reshape(nlev, -1).T.copy()
+    q_2d = q_3d.reshape(nlev, -1).T.copy()
+
+    ps_1d = np.full(6, 100_000.0, dtype=np.float64)
+    oro1_up = np.array(
+        [1000.0, 1000.0, 1000.0, 1000.0, 2000.0, 1500.0], dtype=np.float64
+    )
+    oro2_up = np.array(
+        [2000.0, 2000.0, 2000.0, 2000.0, 1000.0, 1500.0], dtype=np.float64
+    )
+    # Include tiny sub-millimeter downward orography step (oro1=1000.0005 -> oro2=1000.0)
+    oro1_dn = np.array(
+        [2000.0, 1000.0005, 2000.0, 2000.0, 1000.0, 1500.0], dtype=np.float64
+    )
+    oro2_dn = np.array(
+        [1000.0, 1000.0, 1000.0, 1000.0, 2000.0, 1500.0], dtype=np.float64
+    )
+
+    t_3d_strided = np.ascontiguousarray(t_3d.transpose(1, 0, 2))
+    q_3d_strided = np.ascontiguousarray(q_3d.transpose(1, 0, 2))
+
+    for is_upward, o1, o2 in ((True, oro1_up, oro2_up), (False, oro1_dn, oro2_dn)):
+        out_2d = rs.fpps_terrain_ps(t_2d, ak, bk, ps_1d, o1, o2, q=q_2d)
+        out_3d = rs.fpps_terrain_ps(
+            t_3d_strided,
+            ak,
+            bk,
+            ps_1d.reshape(shape_horiz),
+            o1.reshape(shape_horiz),
+            o2.reshape(shape_horiz),
+            q=q_3d_strided,
+        )
+        np.testing.assert_allclose(
+            out_3d.reshape(-1), out_2d, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        assert np.isfinite(out_2d[0]) and out_2d[0] > 0.0
+        assert np.isnan(out_2d[1])
+        assert np.isnan(out_2d[2])
+        if is_upward:
+            assert np.isnan(out_2d[3])
+        else:
+            assert np.isfinite(out_2d[3]) and out_2d[3] > 0.0
+        assert np.isfinite(out_2d[4]) and out_2d[4] > 0.0
+        assert out_2d[5] == ps_1d[5]
+
+    # Invalid finite temperature (0.0 K column) must still raise FullposNumericalError (ValueError).
+    t_zero = np.zeros_like(t_2d[:1])
+    with pytest.raises(fp.FullposNumericalError):
+        rs.fpps_terrain_ps(
+            t_zero, ak, bk, ps_1d[:1], oro1_up[:1], oro2_up[:1], q=q_2d[:1]
+        )
+
+    # 2. Full remap_model_levels_3d parity: monolithic vs tight max_mem vs Dask lazy vs corphy mask
+    ds_masked = ds.assign(
+        t=xr.DataArray(t_3d, dims=ds["t"].dims),
+        q=xr.DataArray(q_3d, dims=ds["q"].dims),
+    )
+    ps_da = xr.DataArray(ps_1d.reshape(shape_horiz), dims=horiz_dims, name="sp")
+    oro1_da = xr.DataArray(oro1_up.reshape(shape_horiz), dims=horiz_dims)
+    oro2_da = xr.DataArray(oro2_up.reshape(shape_horiz), dims=horiz_dims)
+    chunk_spec = {"lat": 1, "lon": 2}
+
+    mono = fp.remap_model_levels_3d(
+        ds_masked,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak_tgt, bk_tgt),
+        surface_pressure=ps_da,
+        source_orography=oro1_da,
+        target_orography=oro2_da,
+        sp_correction_method="fpps",
+        lescale=True,
+        pdpblc=10_000.0,
+    )
+    slabbed = fp.remap_model_levels_3d(
+        ds_masked,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak_tgt, bk_tgt),
+        surface_pressure=ps_da,
+        source_orography=oro1_da,
+        target_orography=oro2_da,
+        sp_correction_method="fpps",
+        lescale=True,
+        pdpblc=10_000.0,
+        max_mem="4KiB",
+    )
+    lazy_ds = interpolate_to_model_levels(
+        ds_masked.chunk(chunk_spec),
+        target_hybrid_coefficients=(ak_tgt, bk_tgt),
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_da.chunk(chunk_spec),
+        source_orography=oro1_da.chunk(chunk_spec),
+        target_orography=oro2_da.chunk(chunk_spec),
+        lescale=True,
+        pdpblc=10_000.0,
+    )
+    assert isinstance(lazy_ds["t"].data, dask.Array)
+    lazy_val = lazy_ds.compute()
+
+    corphy = fp.remap_model_levels_3d(
+        ds_masked,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(ak_tgt, bk_tgt),
+        surface_pressure=ps_da,
+        source_orography=oro1_da,
+        target_orography=oro2_da,
+        sp_correction_method="corphy",
+        lescale=True,
+        pdpblc=10_000.0,
+    )
+
+    for var in ("t", "q", "u", "v", "o3"):
+        np.testing.assert_allclose(
+            slabbed[var].values,
+            mono[var].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        np.testing.assert_allclose(
+            lazy_val[var].values,
+            mono[var].values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        # Masked all-NaN t (0, 1) and bottom-level NaN t (0, 2) propagate NaN across fpps paths
+        assert np.all(np.isnan(mono[var].values[:, 0, 1]))
+        assert np.all(np.isnan(mono[var].values[:, 0, 2]))
+        assert np.all(np.isnan(corphy[var].values[:, 0, 1]))
+        if not reversed_levels:
+            assert np.all(np.isnan(corphy[var].values[:, 0, 2]))
+        # Clean valid columns remain finite across both oro1 != oro2 and oro1 == oro2
+        assert np.all(np.isfinite(mono[var].values[:, 0, 0]))
+        assert np.all(np.isfinite(mono[var].values[:, 1, 1]))
+        assert np.all(np.isfinite(mono[var].values[:, 1, 2]))
