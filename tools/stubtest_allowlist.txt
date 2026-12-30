@@ -1,0 +1,14 @@
+# Verified PyO3 runtime signature limitations for `mypy.stubtest` on `fullpos._fullpos_rs`.
+#
+# Policy:
+# - Never silence genuine stub drift here; fix mismatched signatures in
+#   `src/fullpos/_fullpos_rs.pyi` first.
+# - Only add entries for verified PyO3 runtime introspection limitations that
+#   cannot be expressed accurately in the `.pyi` stub.
+# - CI runs `mypy.stubtest` without `--ignore-unused-allowlist`, so unused
+#   entries fail CI automatically.
+
+# PyO3 synthesizes `__all__` dynamically on `#[pymodule]` extensions; public
+# symbol parity is enforced directly by `mypy.stubtest` and
+# `tests/test_typing_stubs.py::test_native_extension_stub_parity`.
+fullpos\._fullpos_rs\.__all__

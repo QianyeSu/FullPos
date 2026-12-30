@@ -216,11 +216,13 @@ jobs:
           restore-keys: |
             mypy-${{ runner.os }}-py${{ matrix.python-version }}-${{ hashFiles('pyproject.toml') }}-
 
-      - name: Run mypy static type check (Python ${{ matrix.python-version }})
+      - name: Run mypy static type check & consumer typing (Python ${{ matrix.python-version }})
         run: |
           set -euo pipefail
-          python -B -m pip install --upgrade pip mypy numpy xarray
-          python -B -m mypy --config-file pyproject.toml --python-version "${{ matrix.python-version }}" --cache-dir "$RUNNER_TEMP/mypy-cache-${{ matrix.python-version }}" src/fullpos tools
+          python -B -m pip install --upgrade pip mypy numpy xarray pytest
+          MYPY_CACHE="$RUNNER_TEMP/mypy-cache-${{ matrix.python-version }}"
+          python -B -m mypy --config-file pyproject.toml --python-version "${{ matrix.python-version }}" --cache-dir "${MYPY_CACHE}" src/fullpos tools
+          FULLPOS_MYPY_PYTHON_VERSION="${{ matrix.python-version }}" FULLPOS_MYPY_CACHE_DIR="${MYPY_CACHE}" FULLPOS_REQUIRE_MYPY=1 python -B -m pytest --noconftest -p no:cacheprovider -q tests/test_typing_stubs.py -k test_mypy_passes_when_installed
 
   python-test:
     name: Python ${{ matrix.python-version }} (${{ matrix.numpy-spec }}) wheel & pytest (${{ matrix.os }})
@@ -286,6 +288,14 @@ jobs:
       - name: Run pytest suite
         shell: bash
         run: python -B -m pytest --noconftest -p no:cacheprovider -q tests/
+
+      - name: Validate native extension stub signatures (mypy.stubtest)
+        if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pip install --upgrade mypy
+          python -B -m mypy.stubtest --mypy-config-file pyproject.toml --ignore-disjoint-bases --allowlist tools/stubtest_allowlist.txt fullpos._fullpos_rs
 
   hygiene-check:
     name: Workflow actionlint & privacy path scan
