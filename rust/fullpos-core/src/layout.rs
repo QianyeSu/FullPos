@@ -15,6 +15,7 @@ use std::mem::MaybeUninit;
 use crate::precision::{FullposFloat, PAR_WORK_THRESHOLD};
 use crate::streaming::{
     for_each_col_tile_work, par_all_range, par_chunks_mut, par_for_each_range, should_parallelize,
+    STREAM_TILE_COLS,
 };
 
 const MASK_PAR_THRESHOLD: usize = 16_384;
@@ -264,7 +265,88 @@ unsafe fn assume_init_vec<T>(v: Vec<MaybeUninit<T>>) -> Vec<T> {
     unsafe { Vec::from_raw_parts(md.as_mut_ptr().cast::<T>(), md.len(), md.capacity()) }
 }
 
-/// Sequential L1/L2-tiled transpose `(rows, cols) -> (cols, rows)` into `MaybeUninit`.
+#[inline(always)]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "r1 <= rows, c1 <= cols, and rows * cols bounded by valid src/dst slices"
+)]
+unsafe fn transpose_2d_block<S: Copy, D: Copy>(
+    src_p: SyncConstBytePtr,
+    dst_p: SyncUninitPtr<D>,
+    rows: usize,
+    cols: usize,
+    r0: usize,
+    r1: usize,
+    c0: usize,
+    c1: usize,
+    cast: fn(S) -> D,
+) {
+    for c in c0..c1 {
+        let d_base = c * rows;
+        for r in r0..r1 {
+            // SAFETY: `r < rows` and `c < cols` map to an in-bounds `src` element and a unique `dst` slot.
+            unsafe {
+                let v = *src_p.cast::<S>().add(r * cols + c);
+                dst_p.write_at(d_base + r, cast(v));
+            }
+        }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "r_end <= rows and c < cols bounded by valid src/dst slices"
+)]
+unsafe fn transpose_2d_row_range<S: Copy, D: Copy>(
+    src_p: SyncConstBytePtr,
+    dst_p: SyncUninitPtr<D>,
+    rows: usize,
+    cols: usize,
+    r_start: usize,
+    r_end: usize,
+    cast: fn(S) -> D,
+) {
+    for r0 in (r_start..r_end).step_by(PACK_TILE_C) {
+        let r1 = (r0 + PACK_TILE_C).min(r_end);
+        for c0 in (0..cols).step_by(PACK_TILE_K) {
+            let c1 = (c0 + PACK_TILE_K).min(cols);
+            // SAFETY: `r0..r1` and `c0..c1` are within `0..rows` x `0..cols` and disjoint across workers.
+            unsafe {
+                transpose_2d_block(src_p, dst_p, rows, cols, r0, r1, c0, c1, cast);
+            }
+        }
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "c_end <= cols and r < rows bounded by valid src/dst slices"
+)]
+unsafe fn transpose_2d_col_range<S: Copy, D: Copy>(
+    src_p: SyncConstBytePtr,
+    dst_p: SyncUninitPtr<D>,
+    rows: usize,
+    cols: usize,
+    c_start: usize,
+    c_end: usize,
+    cast: fn(S) -> D,
+) {
+    for c0 in (c_start..c_end).step_by(PACK_TILE_C) {
+        let c1 = (c0 + PACK_TILE_C).min(c_end);
+        for r0 in (0..rows).step_by(PACK_TILE_K) {
+            let r1 = (r0 + PACK_TILE_K).min(rows);
+            // SAFETY: `r0..r1` and `c0..c1` are within `0..rows` x `0..cols` and disjoint across workers.
+            unsafe {
+                transpose_2d_block(src_p, dst_p, rows, cols, r0, r1, c0, c1, cast);
+            }
+        }
+    }
+}
+
+/// Sequential L1/L2-tiled transpose `(rows, cols) -> (cols, rows)` into `MaybeUninit`,
+/// choosing contiguous-write loop ordering when `rows < cols`.
 #[inline]
 #[expect(
     clippy::arithmetic_side_effects,
@@ -277,82 +359,197 @@ fn transpose_2d_seq<S: Copy, D: Copy>(
     cols: usize,
     cast: fn(S) -> D,
 ) {
-    for r0 in (0..rows).step_by(PACK_TILE_C) {
-        let r1 = (r0 + PACK_TILE_C).min(rows);
-        for c0 in (0..cols).step_by(PACK_TILE_K) {
-            let c1 = (c0 + PACK_TILE_K).min(cols);
-            for r in r0..r1 {
-                let s_row = &src[r * cols..r * cols + cols];
-                for c in c0..c1 {
-                    dst[c * rows + r].write(cast(s_row[c]));
-                }
-            }
-        }
-    }
-}
-
-/// Rayon-parallel L1/L2-tiled transpose `(rows, cols) -> (cols, rows)` into `MaybeUninit`.
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "r < rows and c < cols with rows * cols bounded by src/dst slice length"
-)]
-fn transpose_2d_tiled<S: Copy + Sync, D: Copy + Send>(
-    src: &[S],
-    dst: &mut [MaybeUninit<D>],
-    rows: usize,
-    cols: usize,
-    cast: fn(S) -> D,
-) {
     let total = rows * cols;
     if total == 0 {
         return;
     }
-    if total < PAR_WORK_THRESHOLD || !should_parallelize(total) {
-        transpose_2d_seq(src, dst, rows, cols, cast);
-        return;
-    }
+    assert!(
+        src.len() >= total && dst.len() >= total,
+        "transpose_2d_seq slice too small for {rows}x{cols}"
+    );
     let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
     let dst_p = SyncUninitPtr(dst.as_mut_ptr());
-
-    if rows >= cols {
-        for_each_col_tile_work(rows, total, |r_start, r_end| {
-            for r0 in (r_start..r_end).step_by(PACK_TILE_C) {
-                let r1 = (r0 + PACK_TILE_C).min(r_end);
-                for c0 in (0..cols).step_by(PACK_TILE_K) {
-                    let c1 = (c0 + PACK_TILE_K).min(cols);
-                    for r in r0..r1 {
-                        // SAFETY: `r < rows` and `rows * cols <= src.len()`, so `r * cols` is in-bounds.
-                        let s_row = unsafe { src_p.cast::<S>().add(r * cols) };
-                        for c in c0..c1 {
-                            // SAFETY: `c < cols` and `r < rows` map to an in-bounds `src` element and a unique `dst` slot.
-                            unsafe {
-                                dst_p.write_at(c * rows + r, cast(*s_row.add(c)));
-                            }
-                        }
-                    }
-                }
-            }
-        });
-    } else {
-        for_each_col_tile_work(cols, total, |c_start, c_end| {
-            for c0 in (c_start..c_end).step_by(PACK_TILE_C) {
-                let c1 = (c0 + PACK_TILE_C).min(c_end);
-                for r0 in (0..rows).step_by(PACK_TILE_K) {
-                    let r1 = (r0 + PACK_TILE_K).min(rows);
-                    for c in c0..c1 {
-                        let d_base = c * rows;
-                        for r in r0..r1 {
-                            // SAFETY: `r < rows` and `c < cols` map to an in-bounds `src` element and a unique `dst` slot.
-                            unsafe {
-                                let v = *src_p.cast::<S>().add(r * cols + c);
-                                dst_p.write_at(d_base + r, cast(v));
-                            }
-                        }
-                    }
-                }
-            }
-        });
+    // SAFETY: `src` and `dst` cover `0..rows` x `0..cols` with length at least `total`.
+    unsafe {
+        if rows >= cols {
+            transpose_2d_row_range(src_p, dst_p, rows, cols, 0, rows, cast);
+        } else {
+            transpose_2d_col_range(src_p, dst_p, rows, cols, 0, cols, cast);
+        }
     }
+}
+
+#[inline]
+fn batched_tile_step(total_tasks: usize, elems_per_task: usize, n_threads: usize) -> usize {
+    let target_tasks = n_threads.saturating_mul(4).max(1);
+    let by_elems = 4_096_usize.checked_div(elems_per_task.max(1)).unwrap_or(1);
+    let by_threads = total_tasks.checked_div(target_tasks).unwrap_or(1);
+    by_elems.min(by_threads).max(1)
+}
+
+/// Parallel L1/L2-tiled batched transpose `(n_outer, rows, cols) -> (n_outer, cols, rows)`
+/// into `MaybeUninit`, parallelizing across `(outer_slab, major_tile)` so small `n_outer`
+/// arrays utilize all active Rayon workers.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "total == n_outer * rows * cols is bounded by validated src/dst slice lengths"
+)]
+fn transpose_2d_batched<S: Copy + Sync, D: Copy + Send>(
+    src: &[S],
+    dst: &mut [MaybeUninit<D>],
+    n_outer: usize,
+    rows: usize,
+    cols: usize,
+    cast: fn(S) -> D,
+) {
+    let chunk = rows * cols;
+    let total = n_outer * chunk;
+    if total == 0 {
+        return;
+    }
+    assert!(
+        src.len() >= total && dst.len() >= total,
+        "transpose_2d_batched slice too small for {n_outer}x{rows}x{cols}"
+    );
+    if total < PAR_WORK_THRESHOLD || !should_parallelize(total) {
+        for o in 0..n_outer {
+            let off = o * chunk;
+            transpose_2d_seq(
+                &src[off..off + chunk],
+                &mut dst[off..off + chunk],
+                rows,
+                cols,
+                cast,
+            );
+        }
+        return;
+    }
+    let src_base = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+    let dst_base = SyncUninitPtr(dst.as_mut_ptr());
+    let row_major_split = rows >= cols;
+    let (major_dim, minor_dim) = if row_major_split {
+        (rows, cols)
+    } else {
+        (cols, rows)
+    };
+    let n_threads = crate::thread_pool::active_rayon_threads().max(1);
+    let total_major = n_outer * major_dim;
+    let tile_len = if total_major >= STREAM_TILE_COLS.saturating_mul(n_threads.saturating_mul(2)) {
+        STREAM_TILE_COLS
+    } else {
+        total_major
+            .checked_div(n_threads.saturating_mul(4))
+            .unwrap_or(STREAM_TILE_COLS)
+            .clamp(32, STREAM_TILE_COLS)
+    };
+    let tiles_per_slab = major_dim.div_ceil(tile_len);
+    let total_tiles = n_outer * tiles_per_slab;
+    let elems_per_tile = tile_len.min(major_dim).saturating_mul(minor_dim).max(1);
+    let tile_step = batched_tile_step(total_tiles, elems_per_tile, n_threads);
+
+    par_for_each_range(total_tiles, tile_step, true, |t_start, t_end| {
+        for t in t_start..t_end {
+            let o = t / tiles_per_slab;
+            let m_idx = t % tiles_per_slab;
+            let m_start = m_idx * tile_len;
+            let m_end = (m_start + tile_len).min(major_dim);
+            let slab_off = o * chunk;
+            // SAFETY: `o < n_outer`, `[m_start, m_end)` is disjoint across tiles `t`, and `slab_off + chunk <= total`.
+            unsafe {
+                let s_p = SyncConstBytePtr(src_base.cast::<S>().add(slab_off).cast::<u8>());
+                let d_p = SyncUninitPtr(dst_base.add(slab_off));
+                if row_major_split {
+                    transpose_2d_row_range(s_p, d_p, rows, cols, m_start, m_end, cast);
+                } else {
+                    transpose_2d_col_range(s_p, d_p, rows, cols, m_start, m_end, cast);
+                }
+            }
+        }
+    });
+}
+
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "total == n_outer * nlev * n_inner is bounded by validated src/dst slices"
+)]
+fn for_each_levcol_slab_chunk<F: Fn(usize, usize, usize) + Sync>(
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    total: usize,
+    f: F,
+) {
+    let pairs = n_outer * nlev;
+    let n_threads = crate::thread_pool::active_rayon_threads().max(1);
+    let target_tasks = n_threads.saturating_mul(4);
+    let chunks_per_row = if pairs >= target_tasks || n_inner < 1_024 {
+        1
+    } else {
+        target_tasks
+            .div_ceil(pairs)
+            .min((n_inner / 512).max(1))
+            .max(1)
+    };
+    let inner_step = n_inner.div_ceil(chunks_per_row);
+    let total_tasks = pairs * chunks_per_row;
+    let elems_per_task = inner_step.min(n_inner).max(1);
+    let task_step = batched_tile_step(total_tasks, elems_per_task, n_threads);
+    let parallel = total >= PAR_WORK_THRESHOLD && should_parallelize(total);
+
+    par_for_each_range(total_tasks, task_step, parallel, |t_start, t_end| {
+        for t in t_start..t_end {
+            let idx = t / chunks_per_row;
+            let ic = t % chunks_per_row;
+            let o = idx / nlev;
+            let k = idx % nlev;
+            let i0 = ic * inner_step;
+            let len = n_inner.saturating_sub(i0).min(inner_step);
+            if len == 0 {
+                continue;
+            }
+            let lev_outer_off = (o * nlev + k) * n_inner + i0;
+            let lev_first_off = (k * n_outer + o) * n_inner + i0;
+            f(lev_outer_off, lev_first_off, len);
+        }
+    });
+}
+
+fn copy_cast_parallel<S: Copy + Sync, D: Copy + Send>(
+    src: &[S],
+    dst: &mut [MaybeUninit<D>],
+    cast: fn(S) -> D,
+) {
+    let total = src.len();
+    let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
+    for_each_col_tile_work(total, total, |s, e| {
+        for i in s..e {
+            // SAFETY: `i < total == src.len() == dst.len()` and each `i` is written by one tile worker.
+            unsafe {
+                dst_p.write_at(i, cast(*src_p.cast::<S>().add(i)));
+            }
+        }
+    });
+}
+
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "s <= e <= total == src.len() == dst.len()"
+)]
+fn copy_bytes_parallel<T: Copy + Send + Sync>(src: &[T], dst: &mut [MaybeUninit<T>]) {
+    let total = src.len();
+    let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
+    let dst_p = SyncUninitPtr(dst.as_mut_ptr());
+    for_each_col_tile_work(total, total, |s, e| {
+        // SAFETY: `[s, e)` is disjoint and within `0..total` for both `src` and `dst`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src_p.cast::<T>().add(s),
+                dst_p.add(s).cast::<T>(),
+                e - s,
+            );
+        }
+    });
 }
 
 /// Pack C-contiguous `(n_outer, nlev, n_inner)` -> `LevCol` `(nlev, ncol)` or `ColLev` `(ncol, nlev)`.
@@ -396,64 +593,27 @@ pub fn pack_c_contiguous<S: Copy + Sync, D: Copy + Send>(
     match layout {
         ColumnLayout::LevCol => {
             if n_inner == 1 {
-                transpose_2d_tiled(src, &mut dst, ncol, nlev, cast);
-            } else if n_outer == 1 {
-                let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
-                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
-                for_each_col_tile_work(total, total, |s, e| {
-                    for i in s..e {
-                        // SAFETY: `i < total == src.len() == dst.len()` and each `i` is written by one tile worker.
-                        unsafe {
-                            dst_p.write_at(i, cast(*src_p.cast::<S>().add(i)));
-                        }
-                    }
-                });
+                transpose_2d_batched(src, &mut dst, 1, ncol, nlev, cast);
+            } else if n_outer == 1 || nlev == 1 {
+                copy_cast_parallel(src, &mut dst, cast);
             } else {
                 let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
                 let dst_p = SyncUninitPtr(dst.as_mut_ptr());
-                let pairs = n_outer * nlev;
-                for_each_col_tile_work(pairs, total, |p_start, p_end| {
-                    for idx in p_start..p_end {
-                        let o = idx / nlev;
-                        let k = idx % nlev;
-                        let s_off = (o * nlev + k) * n_inner;
-                        let d_off = (k * n_outer + o) * n_inner;
-                        for i in 0..n_inner {
-                            // SAFETY: `o < n_outer`, `k < nlev`, `i < n_inner`, so `s_off + i < total` and `d_off + i` is unique and `< total`.
-                            unsafe {
-                                dst_p.write_at(d_off + i, cast(*src_p.cast::<S>().add(s_off + i)));
-                            }
+                for_each_levcol_slab_chunk(n_outer, nlev, n_inner, total, |s_off, d_off, len| {
+                    for i in 0..len {
+                        // SAFETY: `s_off + i < total` and `d_off + i < total` is unique across disjoint slab chunks.
+                        unsafe {
+                            dst_p.write_at(d_off + i, cast(*src_p.cast::<S>().add(s_off + i)));
                         }
                     }
                 });
             }
         }
         ColumnLayout::ColLev => {
-            if n_inner == 1 {
-                let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
-                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
-                for_each_col_tile_work(total, total, |s, e| {
-                    for i in s..e {
-                        // SAFETY: `i < total == src.len() == dst.len()` and each `i` is written by one tile worker.
-                        unsafe {
-                            dst_p.write_at(i, cast(*src_p.cast::<S>().add(i)));
-                        }
-                    }
-                });
-            } else if n_outer == 1 {
-                transpose_2d_tiled(src, &mut dst, nlev, n_inner, cast);
+            if n_inner == 1 || nlev == 1 {
+                copy_cast_parallel(src, &mut dst, cast);
             } else {
-                let chunk = nlev * n_inner;
-                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
-                for_each_col_tile_work(n_outer, total, |o_start, o_end| {
-                    for o in o_start..o_end {
-                        let s_o = &src[o * chunk..o * chunk + chunk];
-                        // SAFETY: `o < n_outer` guarantees disjoint mutable destination slabs of length `chunk` within `dst`.
-                        let d_o =
-                            unsafe { std::slice::from_raw_parts_mut(dst_p.add(o * chunk), chunk) };
-                        transpose_2d_seq(s_o, d_o, nlev, n_inner, cast);
-                    }
-                });
+                transpose_2d_batched(src, &mut dst, n_outer, nlev, n_inner, cast);
             }
         }
     }
@@ -595,10 +755,6 @@ pub unsafe fn pack_strided<S: Copy + Sync, D: Copy + Send>(
 }
 
 /// Unpack C-contiguous 2D array into `(*spatial_before, nlev, *spatial_after)`.
-#[expect(
-    clippy::arithmetic_side_effects,
-    reason = "total == n_outer * nlev * n_inner > 0 guarantees nlev > 0 and all indices stay within total"
-)]
 pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
     src: &[T],
     n_outer: usize,
@@ -636,44 +792,29 @@ pub fn unpack_c_contiguous<T: Copy + Send + Sync>(
     match layout {
         ColumnLayout::LevCol => {
             if n_inner == 1 {
-                transpose_2d_tiled(src, &mut dst, nlev, ncol, id);
+                transpose_2d_batched(src, &mut dst, 1, nlev, ncol, id);
+            } else if n_outer == 1 || nlev == 1 {
+                copy_bytes_parallel(src, &mut dst);
             } else {
                 let dst_p = SyncUninitPtr(dst.as_mut_ptr());
                 let src_p = SyncConstBytePtr(src.as_ptr().cast::<u8>());
-                let pairs = n_outer * nlev;
-                for_each_col_tile_work(pairs, total, |p_start, p_end| {
-                    for idx in p_start..p_end {
-                        let o = idx / nlev;
-                        let k = idx % nlev;
-                        let s_off = (k * n_outer + o) * n_inner;
-                        let d_off = (o * nlev + k) * n_inner;
-                        // SAFETY: `o < n_outer` and `k < nlev` give non-overlapping in-bounds ranges of length `n_inner` in `src` and `dst`.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                src_p.cast::<T>().add(s_off),
-                                dst_p.add(d_off).cast::<T>(),
-                                n_inner,
-                            );
-                        }
+                for_each_levcol_slab_chunk(n_outer, nlev, n_inner, total, |d_off, s_off, len| {
+                    // SAFETY: `s_off..s_off + len` and `d_off..d_off + len` are disjoint in-bounds ranges.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            src_p.cast::<T>().add(s_off),
+                            dst_p.add(d_off).cast::<T>(),
+                            len,
+                        );
                     }
                 });
             }
         }
         ColumnLayout::ColLev => {
-            if n_outer == 1 {
-                transpose_2d_tiled(src, &mut dst, n_inner, nlev, id);
+            if n_inner == 1 || nlev == 1 {
+                copy_bytes_parallel(src, &mut dst);
             } else {
-                let chunk = nlev * n_inner;
-                let dst_p = SyncUninitPtr(dst.as_mut_ptr());
-                for_each_col_tile_work(n_outer, total, |o_start, o_end| {
-                    for o in o_start..o_end {
-                        let s_o = &src[o * chunk..o * chunk + chunk];
-                        // SAFETY: `o < n_outer` guarantees disjoint mutable destination slabs of length `chunk` within `dst`.
-                        let d_o =
-                            unsafe { std::slice::from_raw_parts_mut(dst_p.add(o * chunk), chunk) };
-                        transpose_2d_seq(s_o, d_o, n_inner, nlev, id);
-                    }
-                });
+                transpose_2d_batched(src, &mut dst, n_outer, n_inner, nlev, id);
             }
         }
     }
@@ -886,12 +1027,42 @@ mod tests {
     fn pack_and_unpack_c_contiguous_roundtrip_and_zero_dims() {
         assert!(pack_c_contiguous(&[] as &[f64], 0, 3, 2, ColumnLayout::LevCol, |x| x).is_empty());
         assert!(unpack_c_contiguous(&[] as &[f64], 2, 0, 3, ColumnLayout::ColLev).is_empty());
-        let (n_outer, nlev, n_inner) = (2, 3, 4);
-        let src: Vec<u32> = (0..(n_outer * nlev * n_inner) as u32).collect();
-        for layout in [ColumnLayout::LevCol, ColumnLayout::ColLev] {
-            let packed = pack_c_contiguous(&src, n_outer, nlev, n_inner, layout, |x| x);
-            let unpacked = unpack_c_contiguous(&packed, n_outer, nlev, n_inner, layout);
-            assert_eq!(unpacked, src);
+        for &(n_outer, nlev, n_inner) in &[
+            (1, 3, 4),
+            (2, 3, 4),
+            (2, 1, 5),
+            (2, 5, 1),
+            (2, 37, 520), // >= PAR_WORK_THRESHOLD with rows < cols on pack, rows > cols on unpack
+            (4, 16, 1024), // LevCol inner chunk splitting across pairs < 4 * threads
+            (32, 23, 29), // many outer slabs >= PAR_WORK_THRESHOLD
+        ] {
+            let src: Vec<u32> = (0..(n_outer * nlev * n_inner) as u32).collect();
+            for layout in [ColumnLayout::LevCol, ColumnLayout::ColLev] {
+                let packed = pack_c_contiguous(&src, n_outer, nlev, n_inner, layout, |x| x);
+                for o in 0..n_outer {
+                    for k in 0..nlev {
+                        for i in 0..n_inner {
+                            let expected = src[(o * nlev + k) * n_inner + i];
+                            let got = match layout {
+                                ColumnLayout::LevCol => packed[(k * n_outer + o) * n_inner + i],
+                                ColumnLayout::ColLev => packed[(o * n_inner + i) * nlev + k],
+                            };
+                            assert_eq!(got, expected);
+                        }
+                    }
+                }
+                let unpacked = unpack_c_contiguous(&packed, n_outer, nlev, n_inner, layout);
+                assert_eq!(unpacked, src);
+            }
+            // Mixed-precision f32 -> f64 cast verification
+            let src_f32: Vec<f32> = src.iter().map(|&v| v as f32 * 0.25).collect();
+            for layout in [ColumnLayout::LevCol, ColumnLayout::ColLev] {
+                let packed_f64 =
+                    pack_c_contiguous(&src_f32, n_outer, nlev, n_inner, layout, |x| f64::from(x));
+                let unpacked_f64 = unpack_c_contiguous(&packed_f64, n_outer, nlev, n_inner, layout);
+                let expected_f64: Vec<f64> = src_f32.iter().map(|&x| f64::from(x)).collect();
+                assert_eq!(unpacked_f64, expected_f64);
+            }
         }
     }
 
