@@ -2271,11 +2271,12 @@ impl StreamingVerticalInterpAccumulator {
                 "finalize called before all vertical levels were ingested".to_string(),
             ));
         }
+        let is_ppuv = matches!(self.mode, VerticalStreamInterpMode::Ppuv);
         if !consume {
-            let opt1 = if self.out1.is_empty() {
-                None
-            } else {
+            let opt1 = if is_ppuv {
                 Some(self.out1.clone())
+            } else {
+                None
             };
             return Ok((self.out0.clone(), opt1));
         }
@@ -2283,7 +2284,7 @@ impl StreamingVerticalInterpAccumulator {
         let empty1 = self.out1.empty_like();
         let out0 = std::mem::replace(&mut self.out0, empty0);
         let out1 = std::mem::replace(&mut self.out1, empty1);
-        let opt1 = if out1.is_empty() { None } else { Some(out1) };
+        let opt1 = if is_ppuv { Some(out1) } else { None };
         drop(std::mem::take(&mut self.cursor));
         drop(std::mem::take(&mut self.assigned));
         if let Some(ref mut h) = self.hydro {
@@ -2358,10 +2359,10 @@ impl StreamingAccumulator for StreamingVerticalInterpAccumulator {
                 "finalize called before all vertical levels were ingested".to_string(),
             ));
         }
-        let opt1 = if self.out1.is_empty() {
-            None
-        } else {
+        let opt1 = if matches!(self.mode, VerticalStreamInterpMode::Ppuv) {
             Some(self.out1.to_f64_vec())
+        } else {
+            None
         };
         Ok((self.out0.to_f64_vec(), opt1))
     }
@@ -6792,5 +6793,133 @@ mod streaming_remap_parity_tests {
             8,
         )
         .is_err());
+    }
+
+    #[test]
+    fn vertical_interp_ppuv_zero_size_finalize_returns_second_buffer() {
+        let ak = [0.0, 20_000.0, 0.0];
+        let bk = [0.0, 0.5, 1.0];
+        let nlev = 2;
+        let tc = ThermodynamicConstants::default();
+
+        for (ncol, nout) in [(0_usize, 1_usize), (2, 0), (0, 0)] {
+            let ps = vec![100_000.0_f64; ncol];
+            let targets = vec![50_000.0_f64; nout];
+
+            for itemsize in [4_usize, 8_usize] {
+                let mut acc = StreamingVerticalInterpAccumulator::new_hybrid(
+                    VerticalStreamInterpMode::Ppuv,
+                    &ak,
+                    &bk,
+                    &ps,
+                    None,
+                    &targets,
+                    true,
+                    nout,
+                    tc,
+                    itemsize,
+                )
+                .unwrap();
+
+                let ingest = |acc: &mut StreamingVerticalInterpAccumulator| {
+                    if itemsize == 4 {
+                        let c0 = vec![0.0_f32; ncol * nlev];
+                        let c1 = vec![0.0_f32; ncol * nlev];
+                        acc.update_chunk::<f32>(0, nlev, &c0, Some(&c1), ncol, 1)
+                            .unwrap();
+                    } else {
+                        let c0 = vec![0.0_f64; ncol * nlev];
+                        let c1 = vec![0.0_f64; ncol * nlev];
+                        acc.update_chunk::<f64>(0, nlev, &c0, Some(&c1), ncol, 1)
+                            .unwrap();
+                    }
+                };
+
+                ingest(&mut acc);
+
+                // finalize() and finalize_with_consume(false)
+                let (u, v) = acc.finalize().unwrap();
+                assert!(u.is_empty());
+                assert_eq!(v, Some(Vec::new()));
+
+                let (u_nc, v_nc) = acc.finalize_with_consume(false).unwrap();
+                assert!(u_nc.is_empty());
+                assert_eq!(v_nc, Some(Vec::new()));
+
+                // finalize_typed_with_consume(false) preserves F32/F64 variant
+                let (t0, t1) = acc.finalize_typed_with_consume(false).unwrap();
+                let t1 = t1.expect("Ppuv mode must return Some(out1) even when empty");
+                match (itemsize, &t0, &t1) {
+                    (4, InterpOutBuf::F32(v0), InterpOutBuf::F32(v1)) => {
+                        assert!(v0.is_empty() && v1.is_empty());
+                    }
+                    (8, InterpOutBuf::F64(v0), InterpOutBuf::F64(v1)) => {
+                        assert!(v0.is_empty() && v1.is_empty());
+                    }
+                    _ => panic!(
+                        "unexpected InterpOutBuf variants for itemsize={itemsize}: {t0:?}, {t1:?}"
+                    ),
+                }
+
+                // finalize_typed_with_consume(true) returns Some(out1) and marks consumed
+                let (tc0, tc1) = acc.finalize_typed_with_consume(true).unwrap();
+                let tc1 = tc1.expect("Ppuv consume=true must return Some(out1) when empty");
+                match (itemsize, &tc0, &tc1) {
+                    (4, InterpOutBuf::F32(v0), InterpOutBuf::F32(v1)) => {
+                        assert!(v0.is_empty() && v1.is_empty());
+                    }
+                    (8, InterpOutBuf::F64(v0), InterpOutBuf::F64(v1)) => {
+                        assert!(v0.is_empty() && v1.is_empty());
+                    }
+                    _ => panic!(
+                        "unexpected consumed InterpOutBuf variants for itemsize={itemsize}: {tc0:?}, {tc1:?}"
+                    ),
+                }
+                assert!(acc.finalize().is_err());
+
+                // reset() followed by re-ingest and finalize_with_consume(true)
+                acc.reset();
+                ingest(&mut acc);
+                let (u_c, v_c) = acc.finalize_with_consume(true).unwrap();
+                assert!(u_c.is_empty());
+                assert_eq!(v_c, Some(Vec::new()));
+                assert!(acc.finalize_with_consume(true).is_err());
+            }
+
+            // Non-Ppuv modes must still return None for out1
+            let orog = vec![0.0_f64; ncol];
+            let single_modes: [(VerticalStreamInterpMode, bool); 3] = [
+                (VerticalStreamInterpMode::Ppq, false),
+                (VerticalStreamInterpMode::Ppt { extrapolate: true }, false),
+                (VerticalStreamInterpMode::Ppgeop { extrapolate: true }, true),
+            ];
+            for (mode, needs_orog) in single_modes {
+                let mut acc = StreamingVerticalInterpAccumulator::new_hybrid(
+                    mode,
+                    &ak,
+                    &bk,
+                    &ps,
+                    needs_orog.then_some(orog.as_slice()),
+                    &targets,
+                    true,
+                    nout,
+                    tc,
+                    8,
+                )
+                .unwrap();
+                let c0 = vec![0.0_f64; ncol * nlev];
+                acc.update_chunk::<f64>(0, nlev, &c0, None, ncol, 1)
+                    .unwrap();
+                let (u, v) = acc.finalize().unwrap();
+                assert!(u.is_empty());
+                assert!(v.is_none());
+                let (t0, t1) = acc.finalize_typed_with_consume(false).unwrap();
+                assert!(t0.is_empty());
+                assert!(t1.is_none());
+                let (u_c, v_c) = acc.finalize_with_consume(true).unwrap();
+                assert!(u_c.is_empty());
+                assert!(v_c.is_none());
+            }
+        }
     }
 }
