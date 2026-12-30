@@ -390,17 +390,53 @@ def test_vertical_interp_ppuv_nlev2_missing_f1_and_validation_parity() -> None:
     with pytest.raises(ValueError, match="Ppuv"):
         acc_no_v.update(0, 2, u2)
 
-    # 3. Invalid ps, non-monotonic (ak, bk), and reversed (ak, bk) rejected up front for all modes
+    # 3. Invalid ps masks per-column to NaN; non-monotonic and reversed (ak, bk) remain rejected
     ak_rev = np.array([0.0, 50_000.0, 20_000.0, 0.0], dtype=np.float64)
     bk_rev = np.array([1.0, 0.2, 0.0, 0.0], dtype=np.float64)
     ak_bad = np.array([0.0, 60_000.0, 10_000.0, 0.0], dtype=np.float64)
     bk_bad = np.array([0.0, 0.0, 0.2, 1.0], dtype=np.float64)
 
+    for ps_invalid in (
+        np.array([-100.0, 100_000.0], dtype=np.float64),
+        np.array([0.0, 100_000.0], dtype=np.float64),
+        np.array([np.nan, 100_000.0], dtype=np.float64),
+    ):
+        q_m_inv = rs.pressure_ppq(q2, ak2, bk2, ps_invalid, targets)
+        acc_q_inv = StreamingVerticalInterpAccumulator.hybrid("ppq", ak2, bk2, ps_invalid, targets)
+        acc_q_inv.update(1, 2, q2[:, 1:2])
+        acc_q_inv.update(0, 1, q2[:, 0:1])
+        q_s_inv = acc_q_inv.finalize()
+        assert np.all(np.isnan(q_s_inv[0]))
+        np.testing.assert_allclose(q_s_inv, q_m_inv, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+        t_m_inv = rs.pressure_ppt(t2, ak2, bk2, ps_invalid, targets)
+        acc_t_inv = StreamingVerticalInterpAccumulator.hybrid("ppt", ak2, bk2, ps_invalid, targets)
+        acc_t_inv.update(1, 2, t2[:, 1:2])
+        acc_t_inv.update(0, 1, t2[:, 0:1])
+        t_s_inv = acc_t_inv.finalize()
+        assert np.all(np.isnan(t_s_inv[0]))
+        np.testing.assert_allclose(t_s_inv, t_m_inv, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+        u_m_inv, v_m_inv = rs.pressure_ppuv(u2, v2, ak2, bk2, ps_invalid, targets)
+        acc_uv_inv = StreamingVerticalInterpAccumulator.hybrid("ppuv", ak2, bk2, ps_invalid, targets)
+        acc_uv_inv.update(1, 2, u2[:, 1:2], v2[:, 1:2])
+        acc_uv_inv.update(0, 1, u2[:, 0:1], v2[:, 0:1])
+        u_s_inv, v_s_inv = acc_uv_inv.finalize()
+        assert np.all(np.isnan(u_s_inv[0])) and np.all(np.isnan(v_s_inv[0]))
+        np.testing.assert_allclose(u_s_inv, u_m_inv, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(v_s_inv, v_m_inv, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+        z_m_inv = rs.pressure_ppgeop(t2, ak2, bk2, ps_invalid, orog, targets, specific_humidity=q2)
+        acc_z_inv = StreamingVerticalInterpAccumulator.hybrid(
+            "ppgeop", ak2, bk2, ps_invalid, targets, orog=orog
+        )
+        acc_z_inv.update(1, 2, t2[:, 1:2], q2[:, 1:2])
+        acc_z_inv.update(0, 1, t2[:, 0:1], q2[:, 0:1])
+        z_s_inv = acc_z_inv.finalize()
+        assert np.all(np.isnan(z_s_inv[0]))
+        np.testing.assert_allclose(z_s_inv, z_m_inv, rtol=1e-11, atol=1e-12, equal_nan=True)
+
     for mode in ("ppq", "ppt", "ppuv", "ppgeop"):
-        with pytest.raises(ValueError):
-            StreamingVerticalInterpAccumulator.hybrid(mode, ak2, bk2, np.array([-100.0, 100_000.0]), targets)
-        with pytest.raises(ValueError):
-            StreamingVerticalInterpAccumulator.hybrid(mode, ak2, bk2, np.array([np.nan, 100_000.0]), targets)
         with pytest.raises(ValueError):
             StreamingVerticalInterpAccumulator.hybrid(mode, ak_bad, bk_bad, ps, targets)
         with pytest.raises(ValueError):
