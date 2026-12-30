@@ -35,7 +35,9 @@ use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, validate_hybrid_ab,
     HybridTopPrefix, LN_TOP_FLOOR,
 };
-use crate::stream_state::{canonicalize_hybrid_ab, copy_ordered_f64, prepare_hybrid_geom_tolerant};
+use crate::stream_state::{
+    canonicalize_hybrid_ab, copy_ordered_f64, prepare_hybrid_geom_tolerant_checked,
+};
 use crate::targets::is_identity_hybrid_grid;
 
 /// Tunable OpenIFS CY49R1 vertical post-processing extrapolation parameters shared across
@@ -3181,7 +3183,7 @@ fn run_pp_tiled_scalar(
     target: PpTargetKind<'_>,
     op: PpScalarOpKind,
 ) -> Result<FloatOutBuf> {
-    let (core, _) = prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?;
+    let (core, _) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     let reversed = core.reversed;
     let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
         (
@@ -3335,7 +3337,7 @@ fn run_pp_tiled_uv(
     ps: &[f64],
     target: PpTargetKind<'_>,
 ) -> Result<(FloatOutBuf, FloatOutBuf)> {
-    let (core, _) = prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?;
+    let (core, _) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     let reversed = core.reversed;
     let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
         (
@@ -4673,7 +4675,7 @@ fn ppgeop_tiled_impl(
             )));
         }
     }
-    let (core, _has_invalid_ps) = prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?;
+    let (core, _has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     // Constant levels must be finite and positive; per-column targets may carry `NaN`
     // (propagated to `NaN` outputs) but still reject `+/-inf` and non-positive values.
     for &p in targets {

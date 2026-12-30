@@ -30,9 +30,10 @@ use crate::pp_chain::{
     ppuv_linear_point, should_parallelize, PpExtrapConfig,
 };
 use crate::stream_state::{
-    ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom, prepare_hybrid_geom_tolerant,
-    reset_vec_with, validate_hybrid_coeffs, ChunkSeamState, FloatSlice, HydrostaticStreamState,
-    RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom,
+    prepare_hybrid_geom_tolerant_checked, reset_vec_with, validate_hybrid_coeffs, ChunkSeamState,
+    FloatSlice, HydrostaticStreamState, RowBuf, StreamDirection, StreamingAccumulator,
+    StreamingMemoryEstimate,
 };
 
 #[inline]
@@ -1899,7 +1900,8 @@ impl StreamingVerticalInterpAccumulator {
         if ncol == 0 {
             validate_hybrid_coeffs(ak, bk, nlev)?;
         } else {
-            let (core, _has_invalid_ps) = prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?;
+            let (core, _has_invalid_ps) =
+                prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
             if core.reversed {
                 return Err(FullposError::InvalidArgument(
                     "StreamingVerticalInterpAccumulator requires top-to-bottom (increasing pressure) hybrid coefficients (ak, bk)".to_string(),
