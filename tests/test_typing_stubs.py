@@ -21,23 +21,36 @@ def _package_dir() -> Path:
     return Path(fullpos.__file__).resolve().parent
 
 
-def _parse_stub_exports(stub_path: Path) -> tuple[set[str], dict[str, set[str]]]:
+_TRACKED_CUSTOM_DUNDERS: frozenset[str] = frozenset(
+    {"__repr__", "__eq__", "__reduce__"}
+)
+
+
+def _parse_stub_exports(
+    stub_path: Path,
+) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]]]:
     tree = ast.parse(stub_path.read_text(encoding="utf-8"), filename=str(stub_path))
     top_level: set[str] = set()
     classes: dict[str, set[str]] = {}
+    class_dunders: dict[str, set[str]] = {}
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
             top_level.add(node.name)
         elif isinstance(node, ast.ClassDef):
             top_level.add(node.name)
             members: set[str] = set()
+            dunders: set[str] = set()
             for item in node.body:
-                if isinstance(item, ast.FunctionDef) and not item.name.startswith("_"):
-                    members.add(item.name)
+                if isinstance(item, ast.FunctionDef):
+                    if not item.name.startswith("_"):
+                        members.add(item.name)
+                    elif item.name in _TRACKED_CUSTOM_DUNDERS:
+                        dunders.add(item.name)
             classes[node.name] = members
+            class_dunders[node.name] = dunders
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
             top_level.add(node.target.id)
-    return top_level, classes
+    return top_level, classes, class_dunders
 
 
 def test_py_typed_marker_and_stub_present() -> None:
@@ -54,7 +67,7 @@ def test_native_extension_stub_parity() -> None:
 
     pkg_dir = _package_dir()
     stub_path = pkg_dir / "_fullpos_rs.pyi"
-    stub_top, stub_classes = _parse_stub_exports(stub_path)
+    stub_top, stub_classes, stub_class_dunders = _parse_stub_exports(stub_path)
 
     runtime_top = {name for name in dir(rs) if not name.startswith("_")}
     missing_from_stub = sorted(runtime_top - stub_top)
@@ -74,6 +87,19 @@ def test_native_extension_stub_parity() -> None:
         )
         assert not phantom_members, (
             f"Class {cls_name} stale stub members: {phantom_members}"
+        )
+
+        runtime_dunders = {
+            name for name in cls_obj.__dict__ if name in _TRACKED_CUSTOM_DUNDERS
+        }
+        stub_dunders = stub_class_dunders[cls_name]
+        missing_dunders = sorted(runtime_dunders - stub_dunders)
+        phantom_dunders = sorted(stub_dunders - runtime_dunders)
+        assert not missing_dunders, (
+            f"Class {cls_name} custom dunders missing from stub: {missing_dunders}"
+        )
+        assert not phantom_dunders, (
+            f"Class {cls_name} stale custom dunder stubs: {phantom_dunders}"
         )
 
 
