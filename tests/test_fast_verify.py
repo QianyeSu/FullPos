@@ -481,6 +481,37 @@ def test_build_local_commands_l1_python_targets_and_cpd() -> None:
         "--cpd-threshold",
         "0.3",
     ]
+    assert any(
+        cmd[1:]
+        == [
+            "-B",
+            "-m",
+            "pytest",
+            "--noconftest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            "tests/test_typing_stubs.py",
+            "-k",
+            "test_mypy_passes_when_installed",
+        ]
+        for cmd in commands
+    )
+    assert any(
+        cmd[1:]
+        == [
+            "-B",
+            "-m",
+            "mypy.stubtest",
+            "--mypy-config-file",
+            "pyproject.toml",
+            "--ignore-disjoint-bases",
+            "--allowlist",
+            "tools/stubtest_allowlist.txt",
+            "fullpos._fullpos_rs",
+        ]
+        for cmd in commands
+    )
     assert any("pytest" in cmd for cmd in commands)
 
 
@@ -619,6 +650,7 @@ def test_main_local_mode_sets_rustdocflags_in_subprocess_env(
     assert rc == 0
     assert captured_envs
     assert all(env.get("RUSTDOCFLAGS") == "-D warnings" for env in captured_envs)
+    assert all(env.get("FULLPOS_REQUIRE_MYPY") == "1" for env in captured_envs)
 
 
 def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
@@ -688,6 +720,25 @@ def test_build_local_commands_matches_ci_workflow_targets_and_flags() -> None:
         assert local_args[local_args.index("--config-file") + 1] == ci_mypy_config
         assert local_args[local_args.index("--python-version") + 1] == expected_ver
         assert local_args[-2:] == ci_mypy_targets
+
+    ci_consumer_match = re.search(
+        r"FULLPOS_REQUIRE_MYPY=1 python -B -m pytest\s+(.+)",
+        ci_text,
+    )
+    assert ci_consumer_match is not None
+    expected_consumer_args = shlex.split(ci_consumer_match.group(1))
+    assert any(
+        len(cmd) > 4 and cmd[3] == "pytest" and cmd[4:] == expected_consumer_args
+        for cmd in commands
+    )
+
+    ci_stubtest_match = re.search(r"python -B -m mypy\.stubtest\s+(.+)", ci_text)
+    assert ci_stubtest_match is not None
+    expected_stubtest_args = shlex.split(ci_stubtest_match.group(1))
+    assert any(
+        len(cmd) > 4 and cmd[3] == "mypy.stubtest" and cmd[4:] == expected_stubtest_args
+        for cmd in commands
+    )
 
     # 3. CPD threshold matches CI
     cpd_match = re.search(
