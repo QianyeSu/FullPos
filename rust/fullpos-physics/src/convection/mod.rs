@@ -21,10 +21,13 @@ mod tests;
 
 use fullpos_core::constants::RG;
 use fullpos_core::thermo_constants::ThermodynamicConstants;
-use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
+use fullpos_core::{
+    split_float_col_tiles, FloatColTileMut, FloatSliceMut, FloatSliceRef, FullposError,
+    FullposFloat, Result,
+};
 use rayon::prelude::*;
 
-use crate::execution::{validate_top_down_fields, VerticalOrder};
+use crate::execution::{validate_top_down_field_ref, VerticalOrder};
 use crate::moist_thermo::{
     cuadjtq_conv_point, cuadjtqs_env_init, CuadjtqMode, MoistThermoSource, RLPTRC,
 };
@@ -822,25 +825,25 @@ pub fn compute_njkt_from_pressure(p_ref: &[f64]) -> NjktLevels {
 }
 
 #[inline]
-pub(crate) fn njkt_from_half_pressure<T: FullposFloat>(
-    p_h: &[T],
+pub(crate) fn njkt_from_half_pressure_ref(
+    p_h: fullpos_core::FloatSliceRef<'_>,
     nlev: usize,
     ncol: usize,
     j: usize,
 ) -> NjktLevels {
     njkt_from_pressure_fn(nlev, |k| {
-        0.5 * (p_h[k * ncol + j].to_f64() + p_h[(k + 1) * ncol + j].to_f64())
+        0.5 * (p_h.get_f64(k * ncol + j) + p_h.get_f64((k + 1) * ncol + j))
     })
 }
 
 #[inline]
-pub(crate) fn njkt_from_strided<T: FullposFloat>(
-    p: &[T],
+pub(crate) fn njkt_from_strided_ref(
+    p: fullpos_core::FloatSliceRef<'_>,
     nlev: usize,
     ncol: usize,
     j: usize,
 ) -> NjktLevels {
-    njkt_from_pressure_fn(nlev, |k| p[k * ncol + j].to_f64())
+    njkt_from_pressure_fn(nlev, |k| p.get_f64(k * ncol + j))
 }
 
 // ---------------------------------------------------------------------------
@@ -864,6 +867,32 @@ pub(crate) fn verify_len<T>(name: &str, slice: &[T], expected: usize) -> Result<
 pub(crate) fn verify_all_lens<T>(pairs: &[(&str, &[T])], expected: usize) -> Result<()> {
     for &(name, s) in pairs {
         verify_len(name, s, expected)?;
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn verify_ref_len(
+    name: &str,
+    slice: fullpos_core::FloatSliceRef<'_>,
+    expected: usize,
+) -> Result<()> {
+    if slice.len() != expected {
+        return Err(FullposError::dim_mismatch(
+            format!("{name} length {expected}"),
+            format!("{name} length {}", slice.len()),
+        ));
+    }
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn verify_all_ref_lens(
+    pairs: &[(&str, fullpos_core::FloatSliceRef<'_>)],
+    expected: usize,
+) -> Result<()> {
+    for &(name, s) in pairs {
+        verify_ref_len(name, s, expected)?;
     }
     Ok(())
 }
@@ -918,12 +947,12 @@ pub(crate) trait LevelReader: Copy {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct StridedLevels<'a, T>(pub &'a [T]);
+pub(crate) struct StridedRefLevels<'a>(pub fullpos_core::FloatSliceRef<'a>);
 
-impl<T: FullposFloat> LevelReader for StridedLevels<'_, T> {
+impl LevelReader for StridedRefLevels<'_> {
     #[inline(always)]
     fn at(self, k: usize, ncol: usize, j: usize) -> f64 {
-        self.0[k * ncol + j].to_f64()
+        self.0.get_f64(k * ncol + j)
     }
 }
 
@@ -937,20 +966,15 @@ impl LevelReader for ColLevels<'_> {
     }
 }
 
-/// Column-level `CUININ` kernel writing into caller-provided `nlev`-length scratch buffers.
+/// Precision-erased column-level `CUININ` kernel accepting [`fullpos_core::FloatSliceRef`].
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn cuinin_col<
-    C: MoistThermoSource,
-    K: ConvectionConstSource,
-    T: FullposFloat,
-    Q: LevelReader,
->(
-    t_en: &[T],
-    q_en: &[T],
+pub(crate) fn cuinin_col_ref<C: MoistThermoSource, K: ConvectionConstSource, Q: LevelReader>(
+    t_en: fullpos_core::FloatSliceRef<'_>,
+    q_en: fullpos_core::FloatSliceRef<'_>,
     q_sen: Q,
-    geom: &[T],
-    geom_h: &[T],
-    p_h: &[T],
+    geom: fullpos_core::FloatSliceRef<'_>,
+    geom_h: fullpos_core::FloatSliceRef<'_>,
+    p_h: fullpos_core::FloatSliceRef<'_>,
     nlev: usize,
     ncol: usize,
     j: usize,
@@ -969,24 +993,24 @@ pub(crate) fn cuinin_col<
     let njkt2_c = njkt2.min(nlev.saturating_sub(1));
     let adj_stop = nlev.saturating_sub(2);
 
-    t_enh_col[0] = t_en[j].to_f64();
-    q_enh_col[0] = q_en[j].to_f64();
+    t_enh_col[0] = t_en.get_f64(j);
+    q_enh_col[0] = q_en.get_f64(j);
     q_senh_col[0] = 0.0;
 
     for k in 1..nlev {
         let idx = k * ncol + j;
         let idx_p = (k - 1) * ncol + j;
-        let q_prev = q_en[idx_p].to_f64();
+        let q_prev = q_en.get_f64(idx_p);
         let qs_prev = q_sen.at(k - 1, ncol, j);
-        let mut th = ((cpd * t_en[idx_p].to_f64() + geom[idx_p].to_f64())
-            .max(cpd * t_en[idx].to_f64() + geom[idx].to_f64())
-            - geom_h[idx].to_f64())
+        let mut th = ((cpd * t_en.get_f64(idx_p) + geom.get_f64(idx_p))
+            .max(cpd * t_en.get_f64(idx) + geom.get_f64(idx))
+            - geom_h.get_f64(idx))
             * inv_cpd;
         let mut qsh = qs_prev;
         let qh = if k >= adj_stop || k < njkt2_c {
             q_prev
         } else {
-            let ph = p_h[idx].to_f64();
+            let ph = p_h.get_f64(idx);
             let (t_adj, qs_adj) = if ldphylin {
                 cuadjtqs_env_init(ph, th, qsh, tc)
             } else {
@@ -1014,34 +1038,45 @@ pub(crate) fn cuinin_col<
     if nlev >= 1 {
         let bot = (nlev - 1) * ncol + j;
         t_enh_col[nlev - 1] =
-            (cpd * t_en[bot].to_f64() + geom[bot].to_f64() - geom_h[bot].to_f64()) * inv_cpd;
-        q_enh_col[nlev - 1] = q_en[bot].to_f64();
+            (cpd * t_en.get_f64(bot) + geom.get_f64(bot) - geom_h.get_f64(bot)) * inv_cpd;
+        q_enh_col[nlev - 1] = q_en.get_f64(bot);
     }
 }
 
-/// Diagnose half-level convective environmental profiles and updraft/downdraft initializations
-/// following OpenIFS CY49R1 `CUININ`.
+/// Precision-erased core for [`diagnose_convective_env_init_batch_with_constants`].
 #[allow(clippy::too_many_arguments)]
-pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
-    t_en: &[T],
-    q_en: &[T],
-    q_sen: &[T],
-    u_en: Option<&[T]>,
-    v_en: Option<&[T]>,
-    geom: &[T],
-    geom_h: &[T],
-    p_h: &[T],
+#[inline(never)]
+fn diagnose_convective_env_init_batch_into_ref(
+    t_en: FloatSliceRef<'_>,
+    q_en: FloatSliceRef<'_>,
+    q_sen: FloatSliceRef<'_>,
+    u_en: Option<FloatSliceRef<'_>>,
+    v_en: Option<FloatSliceRef<'_>>,
+    geom: FloatSliceRef<'_>,
+    geom_h: FloatSliceRef<'_>,
+    p_h: FloatSliceRef<'_>,
     nlev: usize,
     ncol: usize,
     njkt2: Option<usize>,
     ldphylin: bool,
     constants: Option<&ThermodynamicConstants>,
     conv_constants: Option<&ConvectionConstants>,
-) -> Result<ConvectiveEnvInitBatch<T>> {
+    out_t_enh: FloatSliceMut<'_>,
+    out_q_enh: FloatSliceMut<'_>,
+    out_q_senh: FloatSliceMut<'_>,
+    out_t_u: FloatSliceMut<'_>,
+    out_q_u: FloatSliceMut<'_>,
+    out_t_d: FloatSliceMut<'_>,
+    out_q_d: FloatSliceMut<'_>,
+    out_u_u: FloatSliceMut<'_>,
+    out_v_u: FloatSliceMut<'_>,
+    out_u_d: FloatSliceMut<'_>,
+    out_v_d: FloatSliceMut<'_>,
+) -> Result<()> {
     verify_nlev_min("diagnose_convective_env_init_batch_with_constants", nlev, 2)?;
     let n_full = nlev * ncol;
     let n_half = (nlev + 1) * ncol;
-    verify_all_lens(
+    verify_all_ref_lens(
         &[
             ("t_en", t_en),
             ("q_en", q_en),
@@ -1050,68 +1085,57 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
         ],
         n_full,
     )?;
-    verify_all_lens(&[("geom_h", geom_h), ("p_h", p_h)], n_half)?;
+    verify_all_ref_lens(&[("geom_h", geom_h), ("p_h", p_h)], n_half)?;
     if let Some(u) = u_en {
-        verify_len("u_en", u, n_full)?;
+        verify_ref_len("u_en", u, n_full)?;
     }
     if let Some(v) = v_en {
-        verify_len("v_en", v, n_full)?;
+        verify_ref_len("v_en", v, n_full)?;
     }
-    validate_top_down_fields(
-        "diagnose_convective_env_init_batch_with_constants",
-        ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
-    )?;
-
-    let mut out = ConvectiveEnvInitBatch {
-        t_enh: vec![T::ZERO; n_full],
-        q_enh: vec![T::ZERO; n_full],
-        q_senh: vec![T::ZERO; n_full],
-        t_u: vec![T::ZERO; n_full],
-        q_u: vec![T::ZERO; n_full],
-        t_d: vec![T::ZERO; n_full],
-        q_d: vec![T::ZERO; n_full],
-        u_u: vec![T::ZERO; n_full],
-        v_u: vec![T::ZERO; n_full],
-        u_d: vec![T::ZERO; n_full],
-        v_d: vec![T::ZERO; n_full],
-        l_u: vec![T::ZERO; n_full],
-        klab: vec![0_u8; n_full],
-    };
+    for (name, field, field_nlev, order) in [
+        ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
+        ("geom", geom, nlev, VerticalOrder::Geopotential),
+        ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
+    ] {
+        validate_top_down_field_ref(
+            "diagnose_convective_env_init_batch_with_constants",
+            name,
+            field,
+            field_nlev,
+            ncol,
+            order,
+        )?;
+    }
     if ncol == 0 {
-        return Ok(out);
+        return Ok(());
     }
 
-    struct EnvInitTile<'a, T> {
-        t_enh: ColTileMut<'a, T>,
-        q_enh: ColTileMut<'a, T>,
-        q_senh: ColTileMut<'a, T>,
-        t_u: ColTileMut<'a, T>,
-        q_u: ColTileMut<'a, T>,
-        t_d: ColTileMut<'a, T>,
-        q_d: ColTileMut<'a, T>,
-        u_u: ColTileMut<'a, T>,
-        v_u: ColTileMut<'a, T>,
-        u_d: ColTileMut<'a, T>,
-        v_d: ColTileMut<'a, T>,
+    struct EnvInitTile<'a> {
+        t_enh: FloatColTileMut<'a>,
+        q_enh: FloatColTileMut<'a>,
+        q_senh: FloatColTileMut<'a>,
+        t_u: FloatColTileMut<'a>,
+        q_u: FloatColTileMut<'a>,
+        t_d: FloatColTileMut<'a>,
+        q_d: FloatColTileMut<'a>,
+        u_u: FloatColTileMut<'a>,
+        v_u: FloatColTileMut<'a>,
+        u_d: FloatColTileMut<'a>,
+        v_d: FloatColTileMut<'a>,
     }
 
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
-    let mut it_t_enh = split_col_tiles(&mut out.t_enh, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_q_enh = split_col_tiles(&mut out.q_enh, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_q_senh = split_col_tiles(&mut out.q_senh, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_t_u = split_col_tiles(&mut out.t_u, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_q_u = split_col_tiles(&mut out.q_u, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_t_d = split_col_tiles(&mut out.t_d, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_q_d = split_col_tiles(&mut out.q_d, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_u_u = split_col_tiles(&mut out.u_u, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_v_u = split_col_tiles(&mut out.v_u, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_u_d = split_col_tiles(&mut out.u_d, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_v_d = split_col_tiles(&mut out.v_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_t_enh = split_float_col_tiles(out_t_enh, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_q_enh = split_float_col_tiles(out_q_enh, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_q_senh = split_float_col_tiles(out_q_senh, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_t_u = split_float_col_tiles(out_t_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_q_u = split_float_col_tiles(out_q_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_t_d = split_float_col_tiles(out_t_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_q_d = split_float_col_tiles(out_q_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_u_u = split_float_col_tiles(out_u_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_v_u = split_float_col_tiles(out_v_u, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_u_d = split_float_col_tiles(out_u_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_v_d = split_float_col_tiles(out_v_d, nlev, ncol, tile_cols)?.into_iter();
 
     let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
     while let (
@@ -1155,7 +1179,7 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
     }
 
     dispatch_conv!(constants, conv_constants, |tc, cc| {
-        let run_tile = |mut tile: EnvInitTile<'_, T>| {
+        let run_tile = |mut tile: EnvInitTile<'_>| {
             let j0 = tile.t_enh.col_start();
             let width = tile.t_enh.width();
             let mut t_enh_col = vec![0.0_f64; nlev];
@@ -1164,13 +1188,13 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
             for lj in 0..width {
                 let j = j0 + lj;
                 let njkt2_col = njkt2.map_or_else(
-                    || njkt_from_half_pressure(p_h, nlev, ncol, j).njkt2,
+                    || njkt_from_half_pressure_ref(p_h, nlev, ncol, j).njkt2,
                     |v| v.min(nlev - 1),
                 );
-                cuinin_col(
+                cuinin_col_ref(
                     t_en,
                     q_en,
-                    StridedLevels(q_sen),
+                    StridedRefLevels(q_sen),
                     geom,
                     geom_h,
                     p_h,
@@ -1186,23 +1210,23 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
                     &mut q_senh_col,
                 );
                 for k in 0..nlev {
-                    let th = T::from_f64(t_enh_col[k]);
-                    let qh = T::from_f64(q_enh_col[k]);
-                    let qsh = T::from_f64(q_senh_col[k]);
+                    let th = t_enh_col[k];
+                    let qh = q_enh_col[k];
+                    let qsh = q_senh_col[k];
                     let ik = k.saturating_sub(1) * ncol + j;
-                    let uu = u_en.map_or(T::ZERO, |s| s[ik]);
-                    let vu = v_en.map_or(T::ZERO, |s| s[ik]);
-                    tile.t_enh.set_local(k, lj, th);
-                    tile.q_enh.set_local(k, lj, qh);
-                    tile.q_senh.set_local(k, lj, qsh);
-                    tile.t_u.set_local(k, lj, th);
-                    tile.t_d.set_local(k, lj, th);
-                    tile.q_u.set_local(k, lj, qh);
-                    tile.q_d.set_local(k, lj, qh);
-                    tile.u_u.set_local(k, lj, uu);
-                    tile.u_d.set_local(k, lj, uu);
-                    tile.v_u.set_local(k, lj, vu);
-                    tile.v_d.set_local(k, lj, vu);
+                    let uu = u_en.map_or(0.0, |s| s.get_f64(ik));
+                    let vu = v_en.map_or(0.0, |s| s.get_f64(ik));
+                    tile.t_enh.set_local_f64(k, lj, th);
+                    tile.q_enh.set_local_f64(k, lj, qh);
+                    tile.q_senh.set_local_f64(k, lj, qsh);
+                    tile.t_u.set_local_f64(k, lj, th);
+                    tile.t_d.set_local_f64(k, lj, th);
+                    tile.q_u.set_local_f64(k, lj, qh);
+                    tile.q_d.set_local_f64(k, lj, qh);
+                    tile.u_u.set_local_f64(k, lj, uu);
+                    tile.u_d.set_local_f64(k, lj, uu);
+                    tile.v_u.set_local_f64(k, lj, vu);
+                    tile.v_d.set_local_f64(k, lj, vu);
                 }
             }
         };
@@ -1211,8 +1235,73 @@ pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
         } else {
             tiles.into_iter().for_each(run_tile);
         }
-        Ok(out)
+        Ok(())
     })
+}
+
+/// Diagnose half-level convective environmental profiles and updraft/downdraft initializations
+/// following OpenIFS CY49R1 `CUININ`.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_convective_env_init_batch_with_constants<T: FullposFloat>(
+    t_en: &[T],
+    q_en: &[T],
+    q_sen: &[T],
+    u_en: Option<&[T]>,
+    v_en: Option<&[T]>,
+    geom: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    nlev: usize,
+    ncol: usize,
+    njkt2: Option<usize>,
+    ldphylin: bool,
+    constants: Option<&ThermodynamicConstants>,
+    conv_constants: Option<&ConvectionConstants>,
+) -> Result<ConvectiveEnvInitBatch<T>> {
+    let n_full = nlev.saturating_mul(ncol);
+    let mut out = ConvectiveEnvInitBatch {
+        t_enh: vec![T::ZERO; n_full],
+        q_enh: vec![T::ZERO; n_full],
+        q_senh: vec![T::ZERO; n_full],
+        t_u: vec![T::ZERO; n_full],
+        q_u: vec![T::ZERO; n_full],
+        t_d: vec![T::ZERO; n_full],
+        q_d: vec![T::ZERO; n_full],
+        u_u: vec![T::ZERO; n_full],
+        v_u: vec![T::ZERO; n_full],
+        u_d: vec![T::ZERO; n_full],
+        v_d: vec![T::ZERO; n_full],
+        l_u: vec![T::ZERO; n_full],
+        klab: vec![0_u8; n_full],
+    };
+    diagnose_convective_env_init_batch_into_ref(
+        T::as_float_slice(t_en),
+        T::as_float_slice(q_en),
+        T::as_float_slice(q_sen),
+        u_en.map(T::as_float_slice),
+        v_en.map(T::as_float_slice),
+        T::as_float_slice(geom),
+        T::as_float_slice(geom_h),
+        T::as_float_slice(p_h),
+        nlev,
+        ncol,
+        njkt2,
+        ldphylin,
+        constants,
+        conv_constants,
+        T::as_float_slice_mut(&mut out.t_enh),
+        T::as_float_slice_mut(&mut out.q_enh),
+        T::as_float_slice_mut(&mut out.q_senh),
+        T::as_float_slice_mut(&mut out.t_u),
+        T::as_float_slice_mut(&mut out.q_u),
+        T::as_float_slice_mut(&mut out.t_d),
+        T::as_float_slice_mut(&mut out.q_d),
+        T::as_float_slice_mut(&mut out.u_u),
+        T::as_float_slice_mut(&mut out.v_u),
+        T::as_float_slice_mut(&mut out.u_d),
+        T::as_float_slice_mut(&mut out.v_d),
+    )?;
+    Ok(out)
 }
 
 /// Diagnose half-level convective environmental profiles (`CUININ`) with default constants.

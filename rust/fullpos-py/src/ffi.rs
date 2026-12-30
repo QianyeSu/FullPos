@@ -4,11 +4,10 @@
 //! construction live in non-generic `#[inline(never)]` helpers so monomorphized element wrappers
 //! remain small and `.text` size stays minimal.
 
-use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
 use fullpos_core::streaming::StreamingMemoryEstimate;
-use fullpos_core::{FullposError, FullposFloat, GaussianGridSpec};
+use fullpos_core::{FullposFloat, GaussianGridSpec};
 use numpy::ndarray::{
     Array2, Array3, ArrayD, ArrayView1, ArrayView2, ArrayView3, ArrayViewD, IxDyn, ShapeBuilder,
 };
@@ -375,46 +374,7 @@ impl BufBoolMask<'_> {
 // Type-Erased Float Buffers & Slices (For De-Monomorphized PyO3 Wrappers)
 // ============================================================================
 
-#[derive(Copy, Clone)]
-pub(crate) enum FloatSlice<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-}
-
-impl<'a> FloatSlice<'a> {
-    #[inline]
-    pub(crate) fn is_f32(self) -> bool {
-        matches!(self, Self::F32(_))
-    }
-
-    #[inline]
-    pub(crate) fn as_f32(self) -> fullpos_core::Result<&'a [f32]> {
-        match self {
-            Self::F32(s) => Ok(s),
-            Self::F64(_) => Err(FullposError::InvalidArgument(
-                "expected float32 buffer".to_owned(),
-            )),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_f64(self) -> fullpos_core::Result<&'a [f64]> {
-        match self {
-            Self::F64(s) => Ok(s),
-            Self::F32(_) => Err(FullposError::InvalidArgument(
-                "expected float64 buffer".to_owned(),
-            )),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn as_f64_cow(self) -> Cow<'a, [f64]> {
-        match self {
-            Self::F64(s) => Cow::Borrowed(s),
-            Self::F32(s) => Cow::Owned(s.iter().map(|&x| f64::from(x)).collect()),
-        }
-    }
-}
+pub(crate) type FloatSlice<'a> = fullpos_core::FloatSliceRef<'a>;
 
 pub(crate) enum OwnedFloatVec {
     F32(Vec<f32>),
@@ -1557,11 +1517,22 @@ unsafe fn copy_elems<T: Copy>(src: *const T, dst: *mut T, len: usize, aligned: b
     }
 }
 
+#[inline(always)]
 fn init_vec_chunks<T: Copy + Send + Sync>(
     total: usize,
     chunk_len: usize,
     use_par: bool,
     fill_chunk: impl Fn(usize, &mut [MaybeUninit<T>]) + Sync,
+) -> Vec<T> {
+    init_vec_chunks_dyn(total, chunk_len, use_par, &fill_chunk)
+}
+
+#[inline(never)]
+fn init_vec_chunks_dyn<T: Copy + Send + Sync>(
+    total: usize,
+    chunk_len: usize,
+    use_par: bool,
+    fill_chunk: &(dyn Fn(usize, &mut [MaybeUninit<T>]) + Sync),
 ) -> Vec<T> {
     if total == 0 {
         return Vec::new();
@@ -1584,11 +1555,22 @@ fn init_vec_chunks<T: Copy + Send + Sync>(
     dst
 }
 
+#[inline(always)]
 fn init_vec_strips<T: Copy + Send + Sync>(
     total: usize,
     n_strips: usize,
     use_par: bool,
     fill_strip: impl Fn(usize, SendMutUninitPtr<T>) + Sync,
+) -> Vec<T> {
+    init_vec_strips_dyn(total, n_strips, use_par, &fill_strip)
+}
+
+#[inline(never)]
+fn init_vec_strips_dyn<T: Copy + Send + Sync>(
+    total: usize,
+    n_strips: usize,
+    use_par: bool,
+    fill_strip: &(dyn Fn(usize, SendMutUninitPtr<T>) + Sync),
 ) -> Vec<T> {
     if total == 0 {
         return Vec::new();
@@ -3473,6 +3455,7 @@ fn alloc_c_1d_or_2d<'py, T: Element>(
     Ok(out)
 }
 
+#[inline(always)]
 pub(crate) fn run_into_c_1d_or_2d<'py, T, F>(
     py: Python<'py>,
     ndim: usize,
@@ -3484,6 +3467,25 @@ where
     T: Element + FullposFloat,
     F: FnOnce(&mut [T]) -> fullpos_core::Result<()> + Send,
 {
+    let mut op_opt = Some(op);
+    let mut cb = |slice: &mut [T]| -> fullpos_core::Result<()> {
+        if let Some(f) = op_opt.take() {
+            f(slice)
+        } else {
+            Ok(())
+        }
+    };
+    run_into_c_1d_or_2d_dyn(py, ndim, nfld, out_cols, &mut cb)
+}
+
+#[inline(never)]
+fn run_into_c_1d_or_2d_dyn<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    ndim: usize,
+    nfld: usize,
+    out_cols: usize,
+    op: &mut (dyn FnMut(&mut [T]) -> fullpos_core::Result<()> + Send),
+) -> PyResult<Bound<'py, PyAny>> {
     let out = alloc_c_1d_or_2d::<T>(py, ndim, nfld, out_cols)?;
     {
         let mut rw = out.readwrite();
@@ -3495,6 +3497,7 @@ where
     Ok(out.into_any())
 }
 
+#[inline(always)]
 pub(crate) fn run_into_c_pair_1d_or_2d<'py, T, F>(
     py: Python<'py>,
     ndim: usize,
@@ -3506,6 +3509,25 @@ where
     T: Element + FullposFloat,
     F: FnOnce(&mut [T], &mut [T]) -> fullpos_core::Result<()> + Send,
 {
+    let mut op_opt = Some(op);
+    let mut cb = |a: &mut [T], b: &mut [T]| -> fullpos_core::Result<()> {
+        if let Some(f) = op_opt.take() {
+            f(a, b)
+        } else {
+            Ok(())
+        }
+    };
+    run_into_c_pair_1d_or_2d_dyn(py, ndim, nfld, out_cols, &mut cb)
+}
+
+#[inline(never)]
+fn run_into_c_pair_1d_or_2d_dyn<'py, T: Element + FullposFloat>(
+    py: Python<'py>,
+    ndim: usize,
+    nfld: usize,
+    out_cols: usize,
+    op: &mut (dyn FnMut(&mut [T], &mut [T]) -> fullpos_core::Result<()> + Send),
+) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let out_a = alloc_c_1d_or_2d::<T>(py, ndim, nfld, out_cols)?;
     let out_b = alloc_c_1d_or_2d::<T>(py, ndim, nfld, out_cols)?;
     {

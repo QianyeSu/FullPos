@@ -419,6 +419,7 @@ impl StreamingFreezingLevelAccumulator {
 
     /// Ingest bottom-up chunk `[k_start, k_stop)`. Returns `Ok(true)` when all columns
     /// have completed (early exit possible in `Lowest` / `SurfaceZero` mode).
+    #[inline(always)]
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -428,7 +429,7 @@ impl StreamingFreezingLevelAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_erased(
+        self.update_chunk_ref(
             k_start,
             k_stop,
             FloatSlice::from_slice(t_chunk),
@@ -438,7 +439,8 @@ impl StreamingFreezingLevelAccumulator {
         )
     }
 
-    fn update_chunk_erased(
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk`].
+    pub fn update_chunk_ref(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -959,6 +961,7 @@ impl StreamingCloudBaseAccumulator {
 
     /// Ingest bottom-up chunk `[k_start, k_stop)`. Returns `Ok(true)` when all columns
     /// have found both cloud base and ceiling (early exit).
+    #[inline(always)]
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -969,7 +972,7 @@ impl StreamingCloudBaseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_erased(
+        self.update_chunk_ref(
             k_start,
             k_stop,
             FloatSlice::from_slice(cc_chunk),
@@ -980,8 +983,9 @@ impl StreamingCloudBaseAccumulator {
         )
     }
 
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk`].
     #[allow(clippy::too_many_arguments)]
-    fn update_chunk_erased(
+    pub fn update_chunk_ref(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -1395,6 +1399,7 @@ impl StreamingSrhAccumulator {
 
     /// Ingest bottom-up chunk `[k_start, k_stop)`. Returns `Ok(true)` when all columns
     /// exceed `top_height_m` AGL (early exit).
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
@@ -1407,7 +1412,7 @@ impl StreamingSrhAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_erased(
+        self.update_chunk_ref(
             k_start,
             k_stop,
             FloatSlice::from_slice(u_chunk),
@@ -1419,8 +1424,9 @@ impl StreamingSrhAccumulator {
         )
     }
 
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk`].
     #[allow(clippy::too_many_arguments)]
-    fn update_chunk_erased(
+    pub fn update_chunk_ref(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -2026,6 +2032,7 @@ impl StreamingWindGustAccumulator {
 
     /// Ingest bottom-up `(u, v)` chunks `[k_start, k_stop)`. Returns `Ok(true)` once all
     /// columns pass `850 hPa` (early exit).
+    #[inline(always)]
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -2035,7 +2042,7 @@ impl StreamingWindGustAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_erased(
+        self.update_chunk_ref(
             k_start,
             k_stop,
             FloatSlice::from_slice(u_chunk),
@@ -2045,7 +2052,8 @@ impl StreamingWindGustAccumulator {
         )
     }
 
-    fn update_chunk_erased(
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk`].
+    pub fn update_chunk_ref(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -2534,6 +2542,7 @@ impl StreamingPrecipitationTypeAccumulator {
     ///
     /// Dry columns (`precip_rate <= precip_threshold`) and columns completing early are marked done;
     /// returns `Ok(true)` once every column has finished so callers can skip upper chunks.
+    #[inline(always)]
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -2543,10 +2552,10 @@ impl StreamingPrecipitationTypeAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_with_humidity::<T>(
+        self.update_chunk_with_humidity_ref(
             k_start,
             k_stop,
-            t_chunk,
+            FloatSlice::from_slice(t_chunk),
             None,
             precip_rate,
             n_outer,
@@ -2555,6 +2564,7 @@ impl StreamingPrecipitationTypeAccumulator {
     }
 
     /// Ingest bottom-up temperature and optional specific humidity chunks `[k_start, k_stop)`.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_chunk_with_humidity<T: FullposFloat>(
         &mut self,
@@ -2566,7 +2576,7 @@ impl StreamingPrecipitationTypeAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_erased(
+        self.update_chunk_with_humidity_ref(
             k_start,
             k_stop,
             FloatSlice::from_slice(t_chunk),
@@ -2577,8 +2587,9 @@ impl StreamingPrecipitationTypeAccumulator {
         )
     }
 
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk_with_humidity`].
     #[allow(clippy::too_many_arguments)]
-    fn update_chunk_erased(
+    pub fn update_chunk_with_humidity_ref(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -3175,6 +3186,7 @@ impl StreamingCapeCinAccumulator {
     /// Ingest bottom-up `(t_chunk, q_chunk)` for `[k_start, k_stop)` in `(n_outer, chunk_levels, n_inner)` order.
     ///
     /// Returns `Ok(true)` once all columns ascend above `top_pressure_pa` (or reach `ntcvim`).
+    #[inline(always)]
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -3184,7 +3196,7 @@ impl StreamingCapeCinAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_erased(
+        self.update_chunk_ref(
             k_start,
             k_stop,
             FloatSlice::from_slice(t_chunk),
@@ -3194,7 +3206,8 @@ impl StreamingCapeCinAccumulator {
         )
     }
 
-    fn update_chunk_erased(
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk`].
+    pub fn update_chunk_ref(
         &mut self,
         k_start: usize,
         k_stop: usize,
@@ -4347,6 +4360,7 @@ impl StreamingTropopauseAccumulator {
     }
 
     /// Ingest bottom-up temperature chunk `[k_start, k_stop)` of layout `(n_outer, chunk_levels, n_inner)`.
+    #[inline(always)]
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -4355,10 +4369,18 @@ impl StreamingTropopauseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_with_humidity(k_start, k_stop, t_chunk, None, n_outer, n_inner)
+        self.update_chunk_with_humidity_ref(
+            k_start,
+            k_stop,
+            FloatSlice::from_slice(t_chunk),
+            None,
+            n_outer,
+            n_inner,
+        )
     }
 
     /// Ingest bottom-up temperature and optional specific humidity chunk `[k_start, k_stop)`.
+    #[inline(always)]
     pub fn update_chunk_with_humidity<T: FullposFloat>(
         &mut self,
         k_start: usize,
@@ -4368,7 +4390,7 @@ impl StreamingTropopauseAccumulator {
         n_outer: usize,
         n_inner: usize,
     ) -> Result<bool> {
-        self.update_chunk_erased(
+        self.update_chunk_with_humidity_ref(
             k_start,
             k_stop,
             FloatSlice::from_slice(t_chunk),
@@ -4378,7 +4400,8 @@ impl StreamingTropopauseAccumulator {
         )
     }
 
-    fn update_chunk_erased(
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk_with_humidity`].
+    pub fn update_chunk_with_humidity_ref(
         &mut self,
         k_start: usize,
         k_stop: usize,

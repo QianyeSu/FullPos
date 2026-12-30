@@ -617,6 +617,7 @@ impl StreamingColumnIntegralAccumulator {
     }
 
     /// Update a scalar (`Generic` or `Tcwv`) accumulator with a chunk `[k_start, k_stop)`.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_scalar_chunk<T: FullposFloat, P: FullposFloat>(
         &mut self,
@@ -624,6 +625,29 @@ impl StreamingColumnIntegralAccumulator {
         k_stop: usize,
         values_chunk: &[T],
         p_chunk: Option<&[P]>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        self.update_scalar_chunk_ref(
+            k_start,
+            k_stop,
+            T::as_float_slice(values_chunk),
+            p_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_scalar_chunk`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_scalar_chunk_ref(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        values_chunk: fullpos_core::FloatSliceRef<'_>,
+        p_chunk: Option<fullpos_core::FloatSliceRef<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
@@ -650,8 +674,8 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            FloatSlice::from_slice(values_chunk),
-            p_chunk.map(FloatSlice::from_slice),
+            values_chunk,
+            p_chunk,
             p_is_1d,
             n_outer,
             n_inner,
@@ -659,6 +683,7 @@ impl StreamingColumnIntegralAccumulator {
     }
 
     /// Update an `Ivt` accumulator with `(q, u, v)` chunk `[k_start, k_stop)`.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_ivt_chunk<T: FullposFloat, P: FullposFloat>(
         &mut self,
@@ -668,6 +693,33 @@ impl StreamingColumnIntegralAccumulator {
         u_chunk: &[T],
         v_chunk: &[T],
         p_chunk: Option<&[P]>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        self.update_ivt_chunk_ref(
+            k_start,
+            k_stop,
+            T::as_float_slice(q_chunk),
+            T::as_float_slice(u_chunk),
+            T::as_float_slice(v_chunk),
+            p_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_ivt_chunk`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_ivt_chunk_ref(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        q_chunk: fullpos_core::FloatSliceRef<'_>,
+        u_chunk: fullpos_core::FloatSliceRef<'_>,
+        v_chunk: fullpos_core::FloatSliceRef<'_>,
+        p_chunk: Option<fullpos_core::FloatSliceRef<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
@@ -695,10 +747,10 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            FloatSlice::from_slice(q_chunk),
-            FloatSlice::from_slice(u_chunk),
-            FloatSlice::from_slice(v_chunk),
-            p_chunk.map(FloatSlice::from_slice),
+            q_chunk,
+            u_chunk,
+            v_chunk,
+            p_chunk,
             p_is_1d,
             n_outer,
             n_inner,
@@ -706,6 +758,7 @@ impl StreamingColumnIntegralAccumulator {
     }
 
     /// Update a `ColumnEnergy` accumulator with `(t, q, phi, u, v)` chunk `[k_start, k_stop)`.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_energy_chunk<T: FullposFloat, Q: FullposFloat, P: FullposFloat>(
         &mut self,
@@ -717,6 +770,37 @@ impl StreamingColumnIntegralAccumulator {
         u_chunk: Option<&[T]>,
         v_chunk: Option<&[T]>,
         p_chunk: Option<&[P]>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        self.update_energy_chunk_ref(
+            k_start,
+            k_stop,
+            T::as_float_slice(t_chunk),
+            q_chunk.map(T::as_float_slice),
+            phi_chunk.map(Q::as_float_slice),
+            u_chunk.map(T::as_float_slice),
+            v_chunk.map(T::as_float_slice),
+            p_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_energy_chunk`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_energy_chunk_ref(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        t_chunk: fullpos_core::FloatSliceRef<'_>,
+        q_chunk: Option<fullpos_core::FloatSliceRef<'_>>,
+        phi_chunk: Option<fullpos_core::FloatSliceRef<'_>>,
+        u_chunk: Option<fullpos_core::FloatSliceRef<'_>>,
+        v_chunk: Option<fullpos_core::FloatSliceRef<'_>>,
+        p_chunk: Option<fullpos_core::FloatSliceRef<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
@@ -775,12 +859,12 @@ impl StreamingColumnIntegralAccumulator {
             k_start,
             k_stop,
             chunk_levels,
-            FloatSlice::from_slice(t_chunk),
-            q_chunk.map(FloatSlice::from_slice),
-            phi_chunk.map(FloatSlice::from_slice),
-            u_chunk.map(FloatSlice::from_slice),
-            v_chunk.map(FloatSlice::from_slice),
-            p_chunk.map(FloatSlice::from_slice),
+            t_chunk,
+            q_chunk,
+            phi_chunk,
+            u_chunk,
+            v_chunk,
+            p_chunk,
             p_is_1d,
             n_outer,
             n_inner,
@@ -2615,7 +2699,7 @@ impl<'a> ChunkedHalfSource<'a> {
 
 const VALIDATE_HALF_P_TILE_COLS: usize = 64;
 
-fn validate_chunked_half_pressures(
+pub(crate) fn validate_chunked_half_pressures(
     p_s: FloatSlice<'_>,
     p_is_1d: bool,
     n_half: usize,

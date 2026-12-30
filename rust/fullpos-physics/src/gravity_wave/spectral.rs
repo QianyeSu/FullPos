@@ -12,17 +12,20 @@ use fullpos_core::constants::{
 };
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
-use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
+use fullpos_core::{
+    split_float_col_tiles, FloatColTileMut, FloatSliceMut, FloatSliceRef, FullposError,
+    FullposFloat, Result,
+};
 use rayon::prelude::*;
 
 use crate::convection::adaptive_tile_plan;
-use crate::execution::{validate_top_down_field, validate_top_down_fields, VerticalOrder};
+use crate::execution::{validate_top_down_field_ref, VerticalOrder};
 
 use super::{
-    column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
-    dry_brunt_vaisala_sq_from_dgeom, fill_half_level_rho_and_n_from_geom, gwd_levels_from_strided,
-    half_level_rho, interpolate_half_level_wind_temp, verify_all_lens, verify_len, verify_nlev_min,
-    GravityWaveConstSource, GravityWaveConstants, GwdLevels,
+    column_has_finite_scalars_ref, column_slices_are_finite, dispatch_gwd,
+    dry_brunt_vaisala_sq_from_dgeom, fill_half_level_rho_and_n_from_geom, gwd_levels_from_col,
+    half_level_rho, interpolate_half_level_wind_temp, verify_all_ref_lens, verify_nlev_min,
+    verify_ref_len, GravityWaveConstSource, GravityWaveConstants, GwdLevels,
 };
 
 /// Number of horizontal azimuth directions (`IAZIDIM = 4`: East, North, West, South).
@@ -96,6 +99,12 @@ pub struct SpectralGwdBatch<T> {
 }
 
 struct SpectralTileScratch {
+    t_col: Vec<f64>,
+    u_col: Vec<f64>,
+    v_col: Vec<f64>,
+    p_col: Vec<f64>,
+    ph_col: Vec<f64>,
+    geom_col: Vec<f64>,
     u_h: Vec<f64>,
     v_h: Vec<f64>,
     t_h: Vec<f64>,
@@ -113,6 +122,12 @@ struct SpectralTileScratch {
 impl SpectralTileScratch {
     fn new(nlev: usize) -> Self {
         Self {
+            t_col: vec![0.0; nlev],
+            u_col: vec![0.0; nlev],
+            v_col: vec![0.0; nlev],
+            p_col: vec![0.0; nlev],
+            ph_col: vec![0.0; nlev + 1],
+            geom_col: vec![0.0; nlev],
             u_h: vec![0.0; nlev],
             v_h: vec![0.0; nlev],
             t_h: vec![0.0; nlev],
@@ -323,19 +338,12 @@ fn run_wms_launch_level<
     const IS_SIMPLIFIED: bool,
     C: ThermoConstSource,
     G: GravityWaveConstSource,
-    T: FullposFloat,
 >(
-    u: &[T],
-    v: &[T],
-    p: &[T],
-    p_h: &[T],
     lat_j: f64,
     gaw_j: f64,
     precip_j: f64,
-    std_atm: Option<(&[T], &[T], &[T])>,
+    std_atm: Option<(FloatSliceRef<'_>, FloatSliceRef<'_>, FloatSliceRef<'_>)>,
     nlev: usize,
-    ncol: usize,
-    j: usize,
     k_launch: usize,
     zfluxglob: f64,
     zgaussb: f64,
@@ -364,16 +372,16 @@ fn run_wms_launch_level<
         let k_prev = k_launch - 1;
         let (sttem_prev, stphi_prev, sttem_cur, stphi_cur, stpreh_iface) = match std_atm {
             Some((stpreh, stphi, sttem)) => (
-                sttem[k_prev].to_f64(),
-                stphi[k_prev].to_f64(),
-                sttem[k_launch].to_f64(),
-                stphi[k_launch].to_f64(),
-                stpreh[k_launch].to_f64(),
+                sttem.get_f64(k_prev),
+                stphi.get_f64(k_prev),
+                sttem.get_f64(k_launch),
+                stphi.get_f64(k_launch),
+                stpreh.get_f64(k_launch),
             ),
             None => {
-                let (tp, pp) = tables.icao.standard_t_phi(p[k_prev * ncol + j].to_f64());
-                let (tc_l, pc_l) = tables.icao.standard_t_phi(p[k_launch * ncol + j].to_f64());
-                (tp, pp, tc_l, pc_l, p_h[k_launch * ncol + j].to_f64())
+                let (tp, pp) = tables.icao.standard_t_phi(sc.p_col[k_prev]);
+                let (tc_l, pc_l) = tables.icao.standard_t_phi(sc.p_col[k_launch]);
+                (tp, pp, tc_l, pc_l, sc.ph_col[k_launch])
             }
         };
         let dgeom_std = stphi_cur - stphi_prev;
@@ -511,13 +519,10 @@ fn run_wms_launch_level<
 
         let mut zcngl = 0.0_f64;
         for k in 1..=k_launch {
-            let idx = k * ncol + j;
-            let idx_p = (k - 1) * ncol + j;
-            let zulm = cos_a * u[idx].to_f64() + sin_a * v[idx].to_f64() - zul;
+            let zulm = cos_a * sc.u_col[k] + sin_a * sc.v_col[k] - zul;
             sc.zdfl[k - 1] += zcngl;
             let zdfl_prev = sc.zdfl[k - 1];
-            let bound =
-                2.0 * (p[idx_p].to_f64() - p[idx].to_f64()) * (sc.zcrt[k - 1] - zulm) * zrgpts;
+            let bound = 2.0 * (sc.p_col[k - 1] - sc.p_col[k]) * (sc.zcrt[k - 1] - zulm) * zrgpts;
             let zdft = zdfl_prev.min(bound).max(0.0);
             zcngl = zdfl_prev - zdft;
             sc.zpu[k] -= zcngl;
@@ -540,20 +545,12 @@ fn run_wms_column<
     const IS_SIMPLIFIED: bool,
     C: ThermoConstSource,
     G: GravityWaveConstSource,
-    T: FullposFloat,
 >(
-    t: &[T],
-    u: &[T],
-    v: &[T],
-    p: &[T],
-    p_h: &[T],
-    geom: &[T],
-    lat: &[T],
-    gaw: &[T],
-    precip: Option<&[T]>,
-    std_atm: Option<(&[T], &[T], &[T])>,
+    lat: FloatSliceRef<'_>,
+    gaw: FloatSliceRef<'_>,
+    precip: Option<FloatSliceRef<'_>>,
+    std_atm: Option<(FloatSliceRef<'_>, FloatSliceRef<'_>, FloatSliceRef<'_>)>,
     nlev: usize,
-    ncol: usize,
     j: usize,
     levels: GwdLevels,
     klaunch_opt: Option<usize>,
@@ -563,20 +560,25 @@ fn run_wms_column<
     tables: &SpectralGridTables<INCDIM>,
     sc: &mut SpectralTileScratch,
 ) -> Option<usize> {
-    if !column_has_finite_levels(&[t, u, v, p, geom], nlev, ncol, j)
-        || !(0..=nlev).all(|k| p_h[k * ncol + j].to_f64().is_finite())
-        || !column_has_finite_scalars(&[lat, gaw], j)
+    if !column_slices_are_finite(&[
+        &sc.t_col,
+        &sc.u_col,
+        &sc.v_col,
+        &sc.p_col,
+        &sc.geom_col,
+        &sc.ph_col,
+    ]) || !column_has_finite_scalars_ref(&[lat, gaw], j)
     {
         return None;
     }
-    let lat_j = lat[j].to_f64();
-    let gaw_j = gaw[j].to_f64();
+    let lat_j = lat.get_f64(j);
+    let gaw_j = gaw.get_f64(j);
     if gaw_j < 0.0 {
         return None;
     }
     let precip_j = match precip {
         Some(pr) => {
-            let v_pr = pr[j].to_f64();
+            let v_pr = pr.get_f64(j);
             if !v_pr.is_finite() {
                 return None;
             }
@@ -586,24 +588,18 @@ fn run_wms_column<
     };
 
     interpolate_half_level_wind_temp(
-        u,
-        v,
-        t,
-        nlev,
-        ncol,
-        j,
+        &sc.u_col,
+        &sc.v_col,
+        &sc.t_col,
         &mut sc.u_h,
         &mut sc.v_h,
         &mut sc.t_h,
     );
     fill_half_level_rho_and_n_from_geom(
-        p_h,
-        t,
-        geom,
+        &sc.ph_col,
+        &sc.t_col,
+        &sc.geom_col,
         &sc.t_h,
-        nlev,
-        ncol,
-        j,
         tc,
         gc,
         &mut sc.rho_h,
@@ -617,18 +613,12 @@ fn run_wms_column<
     if IS_SIMPLIFIED {
         let k_launch = levels.nlaunch.min(nlev - 1);
         max_klaunch = k_launch;
-        run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, C, G, T>(
-            u,
-            v,
-            p,
-            p_h,
+        run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, C, G>(
             lat_j,
             gaw_j,
             0.0,
             None,
             nlev,
-            ncol,
-            j,
             k_launch,
             gc.gfluxlaun(),
             gc.ggaussb1(),
@@ -651,18 +641,12 @@ fn run_wms_column<
         for kl_idx in launch_range {
             let k_launch = levels.nlaunchl[kl_idx].min(nlev - 1);
             max_klaunch = max_klaunch.max(k_launch);
-            run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, C, G, T>(
-                u,
-                v,
-                p,
-                p_h,
+            run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, C, G>(
                 lat_j,
                 gaw_j,
                 precip_j,
                 std_atm,
                 nlev,
-                ncol,
-                j,
                 k_launch,
                 gc.gfluxlaun_at(kl_idx),
                 gc.ggaussb_at(kl_idx),
@@ -681,6 +665,195 @@ fn run_wms_column<
     }
 
     Some(max_klaunch)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_spectral_gwd_batch_into_ref<const INCDIM: usize, const IS_SIMPLIFIED: bool>(
+    caller: &str,
+    t: FloatSliceRef<'_>,
+    u: FloatSliceRef<'_>,
+    v: FloatSliceRef<'_>,
+    p: FloatSliceRef<'_>,
+    p_h: FloatSliceRef<'_>,
+    geom: FloatSliceRef<'_>,
+    lat: FloatSliceRef<'_>,
+    gaw: FloatSliceRef<'_>,
+    precip: Option<FloatSliceRef<'_>>,
+    std_atm: Option<(FloatSliceRef<'_>, FloatSliceRef<'_>, FloatSliceRef<'_>)>,
+    nlev: usize,
+    ncol: usize,
+    levels: Option<GwdLevels>,
+    klaunch: Option<usize>,
+    ptstep: Option<f64>,
+    constants: Option<&ThermodynamicConstants>,
+    gwd_constants: Option<&GravityWaveConstants>,
+    tenu: FloatSliceMut<'_>,
+    tenv: FloatSliceMut<'_>,
+    flux_u: FloatSliceMut<'_>,
+    flux_v: FloatSliceMut<'_>,
+) -> Result<()> {
+    verify_nlev_min(caller, nlev, 2)?;
+    let n_full = nlev * ncol;
+    let n_half = (nlev + 1) * ncol;
+    verify_all_ref_lens(
+        &[("t", t), ("u", u), ("v", v), ("p", p), ("geom", geom)],
+        n_full,
+    )?;
+    verify_ref_len("p_h", p_h, n_half)?;
+    verify_all_ref_lens(&[("lat", lat), ("gaw", gaw)], ncol)?;
+    if let Some(pr) = precip {
+        verify_ref_len("precip", pr, ncol)?;
+    }
+    if let Some((stpreh, stphi, sttem)) = std_atm {
+        verify_ref_len("stpreh", stpreh, nlev + 1)?;
+        verify_ref_len("stphi", stphi, nlev)?;
+        verify_ref_len("sttem", sttem, nlev)?;
+        if (0..=nlev).any(|k| !stpreh.get_f64(k).is_finite())
+            || (0..nlev).any(|k| !stphi.get_f64(k).is_finite() || !sttem.get_f64(k).is_finite())
+        {
+            return Err(FullposError::InvalidArgument(format!(
+                "{caller}: std_atm profiles must contain finite values"
+            )));
+        }
+    }
+    if let Some(dt) = ptstep {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "{caller}: ptstep must be finite and positive, got {dt}"
+            )));
+        }
+    }
+    if let Some(kl) = klaunch {
+        if kl >= 3 {
+            return Err(FullposError::InvalidArgument(format!(
+                "{caller}: klaunch must be in 0..3, got {kl}"
+            )));
+        }
+    }
+    validate_top_down_field_ref(caller, "p", p, nlev, ncol, VerticalOrder::Pressure)?;
+    validate_top_down_field_ref(
+        caller,
+        "p_h",
+        p_h,
+        nlev + 1,
+        ncol,
+        VerticalOrder::HalfLevelPressure,
+    )?;
+    validate_top_down_field_ref(
+        caller,
+        "geom",
+        geom,
+        nlev,
+        ncol,
+        VerticalOrder::Geopotential,
+    )?;
+    if let Some((stpreh, stphi, _)) = std_atm {
+        validate_top_down_field_ref(
+            caller,
+            "stpreh",
+            stpreh,
+            nlev + 1,
+            1,
+            VerticalOrder::HalfLevelPressure,
+        )?;
+        validate_top_down_field_ref(caller, "stphi", stphi, nlev, 1, VerticalOrder::Geopotential)?;
+    }
+
+    if ncol == 0 {
+        return Ok(());
+    }
+
+    struct SpectralTile<'a> {
+        tenu: FloatColTileMut<'a>,
+        tenv: FloatColTileMut<'a>,
+        flux_u: FloatColTileMut<'a>,
+        flux_v: FloatColTileMut<'a>,
+    }
+
+    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
+    let mut it_tenu = split_float_col_tiles(tenu, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_tenv = split_float_col_tiles(tenv, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_flux_u = split_float_col_tiles(flux_u, nlev + 1, ncol, tile_cols)?.into_iter();
+    let mut it_flux_v = split_float_col_tiles(flux_v, nlev + 1, ncol, tile_cols)?.into_iter();
+
+    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
+    while let (Some(tenu), Some(tenv), Some(flux_u), Some(flux_v)) = (
+        it_tenu.next(),
+        it_tenv.next(),
+        it_flux_u.next(),
+        it_flux_v.next(),
+    ) {
+        tiles.push(SpectralTile {
+            tenu,
+            tenv,
+            flux_u,
+            flux_v,
+        });
+    }
+
+    dispatch_gwd!(constants, gwd_constants, |tc, gc| {
+        let dt = ptstep.unwrap_or_else(|| gc.gtphygwwms());
+        let tables = build_spectral_tables::<INCDIM, IS_SIMPLIFIED, _, _>(tc, gc);
+        let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
+        let g = tc.g();
+
+        let run_tile = |sc: &mut SpectralTileScratch, mut tile: SpectralTile<'_>| {
+            let j0 = tile.tenu.col_start();
+            let width = tile.tenu.width();
+            for lj in 0..width {
+                let j = j0 + lj;
+                for k in 0..nlev {
+                    let idx = k * ncol + j;
+                    sc.t_col[k] = t.get_f64(idx);
+                    sc.u_col[k] = u.get_f64(idx);
+                    sc.v_col[k] = v.get_f64(idx);
+                    sc.p_col[k] = p.get_f64(idx);
+                    sc.geom_col[k] = geom.get_f64(idx);
+                    sc.ph_col[k] = p_h.get_f64(idx);
+                }
+                sc.ph_col[nlev] = p_h.get_f64(nlev * ncol + j);
+                let lv = levels_opt.unwrap_or_else(|| gwd_levels_from_col(&sc.p_col, gc));
+                let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, _, _>(
+                    lat, gaw, precip, std_atm, nlev, j, lv, klaunch, dt, tc, gc, &tables, sc,
+                ) else {
+                    tile.tenu.fill_col_f64(lj, f64::NAN);
+                    tile.tenv.fill_col_f64(lj, f64::NAN);
+                    tile.flux_u.fill_col_f64(lj, f64::NAN);
+                    tile.flux_v.fill_col_f64(lj, f64::NAN);
+                    continue;
+                };
+                if max_kl == 0 {
+                    continue;
+                }
+                for k in 1..=max_kl {
+                    tile.flux_u.set_local_f64(k, lj, sc.flux_u[k]);
+                    tile.flux_v.set_local_f64(k, lj, sc.flux_v[k]);
+                }
+                for k in 0..=max_kl {
+                    let dp_h = sc.ph_col[k + 1] - sc.ph_col[k];
+                    if dp_h != 0.0 {
+                        let zdelp = g / dp_h;
+                        let tu = (sc.flux_u[k + 1] - sc.flux_u[k]) * zdelp;
+                        let tv = (sc.flux_v[k + 1] - sc.flux_v[k]) * zdelp;
+                        tile.tenu.set_local_f64(k, lj, tu);
+                        tile.tenv.set_local_f64(k, lj, tv);
+                    }
+                }
+            }
+        };
+        if par {
+            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
+            tiles.into_par_iter().for_each_init(
+                || scratch_pool.checkout(|| SpectralTileScratch::new(nlev)),
+                |sc, tile| run_tile(sc, tile),
+            );
+        } else {
+            let mut sc = SpectralTileScratch::new(nlev);
+            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
+        }
+        Ok(())
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -707,158 +880,43 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
     verify_nlev_min(caller, nlev, 2)?;
     let n_full = nlev * ncol;
     let n_half = (nlev + 1) * ncol;
-    verify_all_lens(
-        &[("t", t), ("u", u), ("v", v), ("p", p), ("geom", geom)],
-        n_full,
-    )?;
-    verify_len("p_h", p_h, n_half)?;
-    verify_all_lens(&[("lat", lat), ("gaw", gaw)], ncol)?;
-    if let Some(pr) = precip {
-        verify_len("precip", pr, ncol)?;
-    }
-    if let Some((stpreh, stphi, sttem)) = std_atm {
-        verify_len("stpreh", stpreh, nlev + 1)?;
-        verify_len("stphi", stphi, nlev)?;
-        verify_len("sttem", sttem, nlev)?;
-        if stpreh
-            .iter()
-            .chain(stphi.iter())
-            .chain(sttem.iter())
-            .any(|v| !v.to_f64().is_finite())
-        {
-            return Err(FullposError::InvalidArgument(format!(
-                "{caller}: std_atm profiles must contain finite values"
-            )));
-        }
-    }
-    if let Some(dt) = ptstep {
-        if !dt.is_finite() || dt <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "{caller}: ptstep must be finite and positive, got {dt}"
-            )));
-        }
-    }
-    if let Some(kl) = klaunch {
-        if kl >= 3 {
-            return Err(FullposError::InvalidArgument(format!(
-                "{caller}: klaunch must be in 0..3, got {kl}"
-            )));
-        }
-    }
-    validate_top_down_fields(
-        caller,
-        ncol,
-        &[
-            ("p", p, nlev, VerticalOrder::Pressure),
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-        ],
-    )?;
-    if let Some((stpreh, stphi, _)) = std_atm {
-        validate_top_down_field(
-            caller,
-            "stpreh",
-            stpreh,
-            nlev + 1,
-            1,
-            VerticalOrder::HalfLevelPressure,
-        )?;
-        validate_top_down_field(caller, "stphi", stphi, nlev, 1, VerticalOrder::Geopotential)?;
-    }
-
     let mut out = SpectralGwdBatch {
         tenu: vec![T::ZERO; n_full],
         tenv: vec![T::ZERO; n_full],
         flux_u: vec![T::ZERO; n_half],
         flux_v: vec![T::ZERO; n_half],
     };
-    if ncol == 0 {
-        return Ok(out);
-    }
-
-    struct SpectralTile<'a, T> {
-        tenu: ColTileMut<'a, T>,
-        tenv: ColTileMut<'a, T>,
-        flux_u: ColTileMut<'a, T>,
-        flux_v: ColTileMut<'a, T>,
-    }
-
-    let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
-    let mut it_tenu = split_col_tiles(&mut out.tenu, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_tenv = split_col_tiles(&mut out.tenv, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_flux_u = split_col_tiles(&mut out.flux_u, nlev + 1, ncol, tile_cols)?.into_iter();
-    let mut it_flux_v = split_col_tiles(&mut out.flux_v, nlev + 1, ncol, tile_cols)?.into_iter();
-
-    let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
-    while let (Some(tenu), Some(tenv), Some(flux_u), Some(flux_v)) = (
-        it_tenu.next(),
-        it_tenv.next(),
-        it_flux_u.next(),
-        it_flux_v.next(),
-    ) {
-        tiles.push(SpectralTile {
-            tenu,
-            tenv,
-            flux_u,
-            flux_v,
-        });
-    }
-
-    dispatch_gwd!(constants, gwd_constants, |tc, gc| {
-        let dt = ptstep.unwrap_or_else(|| gc.gtphygwwms());
-        let tables = build_spectral_tables::<INCDIM, IS_SIMPLIFIED, _, _>(tc, gc);
-        let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
-        let g = tc.g();
-
-        let run_tile = |sc: &mut SpectralTileScratch, mut tile: SpectralTile<'_, T>| {
-            let j0 = tile.tenu.col_start();
-            let width = tile.tenu.width();
-            for lj in 0..width {
-                let j = j0 + lj;
-                let lv =
-                    levels_opt.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
-                let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, _, _, T>(
-                    t, u, v, p, p_h, geom, lat, gaw, precip, std_atm, nlev, ncol, j, lv, klaunch,
-                    dt, tc, gc, &tables, sc,
-                ) else {
-                    let nan = T::from_f64(f64::NAN);
-                    tile.tenu.fill_col(lj, nan);
-                    tile.tenv.fill_col(lj, nan);
-                    tile.flux_u.fill_col(lj, nan);
-                    tile.flux_v.fill_col(lj, nan);
-                    continue;
-                };
-                if max_kl == 0 {
-                    continue;
-                }
-                for k in 1..=max_kl {
-                    tile.flux_u.set_local(k, lj, T::from_f64(sc.flux_u[k]));
-                    tile.flux_v.set_local(k, lj, T::from_f64(sc.flux_v[k]));
-                }
-                for k in 0..=max_kl {
-                    let dp_h = p_h[(k + 1) * ncol + j].to_f64() - p_h[k * ncol + j].to_f64();
-                    if dp_h != 0.0 {
-                        let zdelp = g / dp_h;
-                        let tu = (sc.flux_u[k + 1] - sc.flux_u[k]) * zdelp;
-                        let tv = (sc.flux_v[k + 1] - sc.flux_v[k]) * zdelp;
-                        tile.tenu.set_local(k, lj, T::from_f64(tu));
-                        tile.tenv.set_local(k, lj, T::from_f64(tv));
-                    }
-                }
-            }
-        };
-        if par {
-            let scratch_pool = fullpos_core::streaming::ScratchPool::for_active_threads();
-            tiles.into_par_iter().for_each_init(
-                || scratch_pool.checkout(|| SpectralTileScratch::new(nlev)),
-                |sc, tile| run_tile(sc, tile),
-            );
-        } else {
-            let mut sc = SpectralTileScratch::new(nlev);
-            tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
-        }
-        Ok(out)
-    })
+    run_spectral_gwd_batch_into_ref::<INCDIM, IS_SIMPLIFIED>(
+        caller,
+        T::as_float_slice(t),
+        T::as_float_slice(u),
+        T::as_float_slice(v),
+        T::as_float_slice(p),
+        T::as_float_slice(p_h),
+        T::as_float_slice(geom),
+        T::as_float_slice(lat),
+        T::as_float_slice(gaw),
+        precip.map(T::as_float_slice),
+        std_atm.map(|(a, b, c)| {
+            (
+                T::as_float_slice(a),
+                T::as_float_slice(b),
+                T::as_float_slice(c),
+            )
+        }),
+        nlev,
+        ncol,
+        levels,
+        klaunch,
+        ptstep,
+        constants,
+        gwd_constants,
+        T::as_float_slice_mut(&mut out.tenu),
+        T::as_float_slice_mut(&mut out.tenv),
+        T::as_float_slice_mut(&mut out.flux_u),
+        T::as_float_slice_mut(&mut out.flux_v),
+    )?;
+    Ok(out)
 }
 
 /// Diagnose ECMWF OpenIFS CY49R1 operational 32-bin spectral non-orographic

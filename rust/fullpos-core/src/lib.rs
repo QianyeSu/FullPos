@@ -51,7 +51,10 @@ pub use planner::{
     CgroupLevelSample, MultiStageRechunkPlan, PlannerPolicy, RechunkStage, StreamingRechunkPlan,
     SystemMemoryInfo, WorkerPoolPlan,
 };
-pub use precision::{FloatSliceRef, FullposFloat, PAR_WORK_THRESHOLD};
+pub use precision::{
+    gather_level_major_tile_ref_f64, split_float_col_tiles, FloatColTileMut, FloatSliceMut,
+    FloatSliceRef, FullposFloat, PAR_WORK_THRESHOLD,
+};
 pub use runtime_config::{
     reset_runtime_config, set_runtime_config, snapshot as runtime_config_snapshot, RuntimeConfig,
     RuntimeConfigUpdate,

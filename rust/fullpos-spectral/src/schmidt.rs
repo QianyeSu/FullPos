@@ -23,9 +23,10 @@ use std::sync::{Arc, OnceLock};
 use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use fullpos_core::constants::RA;
+use fullpos_core::streaming::{StackScratchBuf, STREAM_TILE_COLS};
 use fullpos_core::{
-    clamp_min_nan, clamp_nan, nspec2_for_truncation, FullposError, FullposFloat, GaussianGridSpec,
-    Result,
+    clamp_min_nan, clamp_nan, nspec2_for_truncation, FloatSliceMut, FloatSliceRef, FullposError,
+    FullposFloat, GaussianGridSpec, Result,
 };
 use num_complex::Complex64;
 use rayon::prelude::*;
@@ -968,6 +969,7 @@ pub fn schmidt_map_factor_per_lat(
 /// - `inverse = true`: `u = cos*u' - sin*v'`, `v = sin*u' + cos*v'` (multiplied by
 ///   `map_factor` before rotation when `scale_by_map_factor = true`).
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
     u: &[T],
     v: &[T],
@@ -979,6 +981,98 @@ pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
     scale_by_map_factor: bool,
     out_u: &mut [U],
     out_v: &mut [U],
+) -> Result<()> {
+    schmidt_rotate_winds_into_ref(
+        T::as_float_slice(u),
+        T::as_float_slice(v),
+        nfld,
+        cos_alpha,
+        sin_alpha,
+        map_factor,
+        inverse,
+        scale_by_map_factor,
+        U::as_float_slice_mut(out_u),
+        U::as_float_slice_mut(out_v),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rotate_wind_span(
+    u_in: FloatSliceRef<'_>,
+    v_in: FloatSliceRef<'_>,
+    ca: &[f64],
+    sa: &[f64],
+    mf_opt: Option<&[f64]>,
+    inverse: bool,
+    sgn: f64,
+    u_dst: &mut FloatSliceMut<'_>,
+    v_dst: &mut FloatSliceMut<'_>,
+) {
+    let n = ca.len();
+    let mut u_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+    let mut v_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+    let mut uo_buf = [0.0_f64; STREAM_TILE_COLS];
+    let mut vo_buf = [0.0_f64; STREAM_TILE_COLS];
+    let mut off = 0_usize;
+    while off < n {
+        let tlen = (n - off).min(STREAM_TILE_COLS);
+        let us = u_in.read_slice_f64(off, tlen, &mut u_buf);
+        let vs = v_in.read_slice_f64(off, tlen, &mut v_buf);
+        let ca_t = &ca[off..off + tlen];
+        let sa_t = &sa[off..off + tlen];
+        if let Some(mf) = mf_opt {
+            let m_t = &mf[off..off + tlen];
+            if inverse {
+                for i in 0..tlen {
+                    let g = m_t[i];
+                    let ui = us[i] * g;
+                    let vi = vs[i] * g;
+                    let c = ca_t[i];
+                    let s = sgn * sa_t[i];
+                    uo_buf[i] = ui * c + vi * s;
+                    vo_buf[i] = -ui * s + vi * c;
+                }
+            } else {
+                for i in 0..tlen {
+                    let inv_g = 1.0_f64 / m_t[i];
+                    let ui = us[i];
+                    let vi = vs[i];
+                    let c = ca_t[i];
+                    let s = sgn * sa_t[i];
+                    uo_buf[i] = (ui * c + vi * s) * inv_g;
+                    vo_buf[i] = (-ui * s + vi * c) * inv_g;
+                }
+            }
+        } else {
+            for i in 0..tlen {
+                let ui = us[i];
+                let vi = vs[i];
+                let c = ca_t[i];
+                let s = sgn * sa_t[i];
+                uo_buf[i] = ui * c + vi * s;
+                vo_buf[i] = -ui * s + vi * c;
+            }
+        }
+        u_dst.write_from_f64(off, &uo_buf[..tlen]);
+        v_dst.write_from_f64(off, &vo_buf[..tlen]);
+        off += tlen;
+    }
+}
+
+/// Non-generic core implementation of [`schmidt_rotate_winds_into`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn schmidt_rotate_winds_into_ref(
+    u: FloatSliceRef<'_>,
+    v: FloatSliceRef<'_>,
+    nfld: usize,
+    cos_alpha: &[f64],
+    sin_alpha: &[f64],
+    map_factor: Option<&[f64]>,
+    inverse: bool,
+    scale_by_map_factor: bool,
+    out_u: FloatSliceMut<'_>,
+    out_v: FloatSliceMut<'_>,
 ) -> Result<()> {
     let npts = cos_alpha.len();
     if sin_alpha.len() != npts {
@@ -1034,112 +1128,77 @@ pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
     }
 
     let sgn = if inverse { -1.0_f64 } else { 1.0_f64 };
-    type WindZipItem<'a, T, U> = ((&'a [T], &'a [T]), (&'a mut [U], &'a mut [U]));
-    let rotate_field = |((u_in, v_in), (u_dst, v_dst)): WindZipItem<'_, T, U>| {
-        if let (true, Some(mf)) = (scale_by_map_factor, map_factor) {
-            if inverse {
-                for i in 0..npts {
-                    let g = mf[i];
-                    let ui = u_in[i].to_f64() * g;
-                    let vi = v_in[i].to_f64() * g;
-                    let c = cos_alpha[i];
-                    let s = sgn * sin_alpha[i];
-                    u_dst[i] = U::from_f64(ui * c + vi * s);
-                    v_dst[i] = U::from_f64(-ui * s + vi * c);
-                }
-            } else {
-                for i in 0..npts {
-                    let inv_g = 1.0_f64 / mf[i];
-                    let ui = u_in[i].to_f64();
-                    let vi = v_in[i].to_f64();
-                    let c = cos_alpha[i];
-                    let s = sgn * sin_alpha[i];
-                    u_dst[i] = U::from_f64((ui * c + vi * s) * inv_g);
-                    v_dst[i] = U::from_f64((-ui * s + vi * c) * inv_g);
-                }
-            }
-        } else {
-            for i in 0..npts {
-                let ui = u_in[i].to_f64();
-                let vi = v_in[i].to_f64();
-                let c = cos_alpha[i];
-                let s = sgn * sin_alpha[i];
-                u_dst[i] = U::from_f64(ui * c + vi * s);
-                v_dst[i] = U::from_f64(-ui * s + vi * c);
-            }
-        }
+    let mf_opt = if scale_by_map_factor {
+        map_factor
+    } else {
+        None
     };
 
     if should_parallelize(total) && nfld > 1 {
-        u.par_chunks_exact(npts)
-            .zip(v.par_chunks_exact(npts))
-            .zip(
-                out_u
-                    .par_chunks_exact_mut(npts)
-                    .zip(out_v.par_chunks_exact_mut(npts)),
-            )
-            .for_each(rotate_field);
+        let mut out_u_chunks = out_u.split_chunks_mut(npts);
+        let mut out_v_chunks = out_v.split_chunks_mut(npts);
+        out_u_chunks
+            .par_iter_mut()
+            .zip(out_v_chunks.par_iter_mut())
+            .enumerate()
+            .for_each(|(f, (u_dst, v_dst))| {
+                let base = f * npts;
+                rotate_wind_span(
+                    u.subslice(base..base + npts),
+                    v.subslice(base..base + npts),
+                    cos_alpha,
+                    sin_alpha,
+                    mf_opt,
+                    inverse,
+                    sgn,
+                    u_dst,
+                    v_dst,
+                );
+            });
     } else if should_parallelize(total) && nfld == 1 {
         const CHUNK: usize = 4_096;
-        let mf_opt = if scale_by_map_factor {
-            map_factor
-        } else {
-            None
-        };
-        out_u
-            .par_chunks_mut(CHUNK)
-            .zip(out_v.par_chunks_mut(CHUNK))
+        let mut out_u_chunks = out_u.split_chunks_mut(CHUNK);
+        let mut out_v_chunks = out_v.split_chunks_mut(CHUNK);
+        out_u_chunks
+            .par_iter_mut()
+            .zip(out_v_chunks.par_iter_mut())
             .enumerate()
             .for_each(|(ch, (u_dst, v_dst))| {
                 let off = ch * CHUNK;
                 let end = off + u_dst.len();
-                let u_in = &u[off..end];
-                let v_in = &v[off..end];
-                let ca = &cos_alpha[off..end];
-                let sa = &sin_alpha[off..end];
-                if let Some(mf) = mf_opt {
-                    let m = &mf[off..end];
-                    if inverse {
-                        for i in 0..u_dst.len() {
-                            let g = m[i];
-                            let ui = u_in[i].to_f64() * g;
-                            let vi = v_in[i].to_f64() * g;
-                            let c = ca[i];
-                            let s = sgn * sa[i];
-                            u_dst[i] = U::from_f64(ui * c + vi * s);
-                            v_dst[i] = U::from_f64(-ui * s + vi * c);
-                        }
-                    } else {
-                        for i in 0..u_dst.len() {
-                            let inv_g = 1.0_f64 / m[i];
-                            let ui = u_in[i].to_f64();
-                            let vi = v_in[i].to_f64();
-                            let c = ca[i];
-                            let s = sgn * sa[i];
-                            u_dst[i] = U::from_f64((ui * c + vi * s) * inv_g);
-                            v_dst[i] = U::from_f64((-ui * s + vi * c) * inv_g);
-                        }
-                    }
-                } else {
-                    for i in 0..u_dst.len() {
-                        let ui = u_in[i].to_f64();
-                        let vi = v_in[i].to_f64();
-                        let c = ca[i];
-                        let s = sgn * sa[i];
-                        u_dst[i] = U::from_f64(ui * c + vi * s);
-                        v_dst[i] = U::from_f64(-ui * s + vi * c);
-                    }
-                }
+                rotate_wind_span(
+                    u.subslice(off..end),
+                    v.subslice(off..end),
+                    &cos_alpha[off..end],
+                    &sin_alpha[off..end],
+                    mf_opt.map(|m| &m[off..end]),
+                    inverse,
+                    sgn,
+                    u_dst,
+                    v_dst,
+                );
             });
     } else {
-        u.chunks_exact(npts)
-            .zip(v.chunks_exact(npts))
-            .zip(
-                out_u
-                    .chunks_exact_mut(npts)
-                    .zip(out_v.chunks_exact_mut(npts)),
-            )
-            .for_each(rotate_field);
+        let mut out_u_chunks = out_u.split_chunks_mut(npts);
+        let mut out_v_chunks = out_v.split_chunks_mut(npts);
+        for (f, (u_dst, v_dst)) in out_u_chunks
+            .iter_mut()
+            .zip(out_v_chunks.iter_mut())
+            .enumerate()
+        {
+            let base = f * npts;
+            rotate_wind_span(
+                u.subslice(base..base + npts),
+                v.subslice(base..base + npts),
+                cos_alpha,
+                sin_alpha,
+                mf_opt,
+                inverse,
+                sgn,
+                u_dst,
+                v_dst,
+            );
+        }
     }
 
     Ok(())
@@ -3183,7 +3242,7 @@ fn eval_scalar_at_points_into<T: FullposFloat>(
 /// (using exact `m = 1` L'Hopital polar limit when `cos(phi_1) < 1e-11`), and project the 3D wind
 /// vector cleanly into target frame (`tgt_frame` on `tgt_params`).
 #[allow(clippy::too_many_arguments)]
-fn eval_vordiv_at_points_into<T: FullposFloat>(
+fn eval_vordiv_at_points_into(
     vor_coeffs: &[f64],
     div_coeffs: &[f64],
     nfld: usize,
@@ -3195,8 +3254,8 @@ fn eval_vordiv_at_points_into<T: FullposFloat>(
     lat_geo_rad: &[f64],
     tgt_params: &SchmidtParams,
     tgt_frame: WindFrame,
-    out_u: &mut [T],
-    out_v: &mut [T],
+    mut out_u: FloatSliceMut<'_>,
+    mut out_v: FloatSliceMut<'_>,
 ) -> Result<()> {
     let npts = lon1_rad.len();
     let nspec2 = nspec2_for_truncation(trunc)?;
@@ -3474,14 +3533,9 @@ fn eval_vordiv_at_points_into<T: FullposFloat>(
                 let b_len = (p_start + strip_cap).min(t_end) - p_start;
                 let (tu, tv) = &task_chunk[sub_idx];
                 for f_loc in 0..cnt {
-                    let du = &mut out_u
-                        [(f0 + f_loc) * npts + p_start..(f0 + f_loc) * npts + p_start + b_len];
-                    let dv = &mut out_v
-                        [(f0 + f_loc) * npts + p_start..(f0 + f_loc) * npts + p_start + b_len];
-                    for i in 0..b_len {
-                        du[i] = T::from_f64(tu[f_loc * POINT_TILE + i]);
-                        dv[i] = T::from_f64(tv[f_loc * POINT_TILE + i]);
-                    }
+                    let base = (f0 + f_loc) * npts + p_start;
+                    out_u.write_from_f64(base, &tu[f_loc * POINT_TILE..f_loc * POINT_TILE + b_len]);
+                    out_v.write_from_f64(base, &tv[f_loc * POINT_TILE..f_loc * POINT_TILE + b_len]);
                 }
                 p_start += b_len;
                 sub_idx += 1;
@@ -3534,10 +3588,10 @@ fn fit_source_chunk_f64<T: FullposFloat>(
 /// Fit `cnt` source wind pairs `(u_chunk, v_chunk)` into `(vor1, div1)` (`cnt * nspec2`)
 /// in `f64`, applying source rotation/sign flip and map-factor scaling in bounded scratch.
 #[allow(clippy::too_many_arguments)]
-fn fit_vordiv_chunk<T: FullposFloat>(
+fn fit_vordiv_chunk(
     src_plan: &crate::SpectralPlan,
-    u_chunk: &[T],
-    v_chunk: &[T],
+    u_chunk: FloatSliceRef<'_>,
+    v_chunk: FloatSliceRef<'_>,
     cnt: usize,
     npts_src: usize,
     gm1_mf: MapFactor<'_>,
@@ -3552,7 +3606,7 @@ fn fit_vordiv_chunk<T: FullposFloat>(
     let need_negate =
         src_rot.is_none() && src_frame == WindFrame::Geographic && lat_p_deg < 0.0_f64;
     if src_rot.is_none() && !need_negate {
-        if let (Some(u_f64), Some(v_f64)) = (slice_as_f64(u_chunk), slice_as_f64(v_chunk)) {
+        if let (FloatSliceRef::F64(u_f64), FloatSliceRef::F64(v_f64)) = (u_chunk, v_chunk) {
             return src_plan.uv_to_vordiv_spectral_into(u_f64, v_f64, cnt, gm1_mf, vor1, div1);
         }
     }
@@ -3564,7 +3618,7 @@ fn fit_vordiv_chunk<T: FullposFloat>(
         v1_buf.resize(len, 0.0_f64);
     }
     if let Some(rot) = src_rot {
-        schmidt_rotate_winds_into(
+        schmidt_rotate_winds_into_ref(
             u_chunk,
             v_chunk,
             cnt,
@@ -3573,26 +3627,20 @@ fn fit_vordiv_chunk<T: FullposFloat>(
             None,
             false,
             false,
-            &mut u1_buf[..len],
-            &mut v1_buf[..len],
+            FloatSliceMut::F64(&mut u1_buf[..len]),
+            FloatSliceMut::F64(&mut v1_buf[..len]),
         )?;
     } else if !need_negate {
-        for ((du, dv), (&su, &sv)) in u1_buf[..len]
-            .iter_mut()
-            .zip(v1_buf[..len].iter_mut())
-            .zip(u_chunk.iter().zip(v_chunk.iter()))
-        {
-            *du = su.to_f64();
-            *dv = sv.to_f64();
-        }
+        u_chunk.copy_range_to_f64(0, &mut u1_buf[..len]);
+        v_chunk.copy_range_to_f64(0, &mut v1_buf[..len]);
     } else {
-        for ((du, dv), (&su, &sv)) in u1_buf[..len]
-            .iter_mut()
-            .zip(v1_buf[..len].iter_mut())
-            .zip(u_chunk.iter().zip(v_chunk.iter()))
-        {
-            *du = -su.to_f64();
-            *dv = -sv.to_f64();
+        u_chunk.copy_range_to_f64(0, &mut u1_buf[..len]);
+        v_chunk.copy_range_to_f64(0, &mut v1_buf[..len]);
+        for x in &mut u1_buf[..len] {
+            *x = -*x;
+        }
+        for x in &mut v1_buf[..len] {
+            *x = -*x;
         }
     }
     src_plan.uv_to_vordiv_spectral_into(&u1_buf[..len], &v1_buf[..len], cnt, gm1_mf, vor1, div1)
@@ -3897,6 +3945,7 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
 /// [`schmidt_spectral_regrid_into`], and reconstructs `tgt_frame` winds via `VDTUV` and
 /// conformal compass rotation.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
     u: &[T],
     v: &[T],
@@ -3910,6 +3959,39 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
     tgt_frame: WindFrame,
     out_u: &mut [T],
     out_v: &mut [T],
+) -> Result<()> {
+    schmidt_spectral_regrid_vector_into_ref(
+        T::as_float_slice(u),
+        T::as_float_slice(v),
+        nfld,
+        src_grid,
+        src_params,
+        tgt_grid,
+        tgt_params,
+        trunc,
+        src_frame,
+        tgt_frame,
+        T::as_float_slice_mut(out_u),
+        T::as_float_slice_mut(out_v),
+    )
+}
+
+/// Non-generic core implementation of [`schmidt_spectral_regrid_vector_into`].
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub fn schmidt_spectral_regrid_vector_into_ref(
+    u: FloatSliceRef<'_>,
+    v: FloatSliceRef<'_>,
+    nfld: usize,
+    src_grid: &GaussianGridSpec,
+    src_params: &SchmidtParams,
+    tgt_grid: &GaussianGridSpec,
+    tgt_params: &SchmidtParams,
+    trunc: usize,
+    src_frame: WindFrame,
+    tgt_frame: WindFrame,
+    mut out_u: FloatSliceMut<'_>,
+    mut out_v: FloatSliceMut<'_>,
 ) -> Result<()> {
     let npts_src = src_grid.npoints;
     let npts_tgt = tgt_grid.npoints;
@@ -3995,8 +4077,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
             let gp_len = cnt * npts_tgt;
             fit_vordiv_chunk(
                 &src_plan,
-                &u[f0 * npts_src..f1 * npts_src],
-                &v[f0 * npts_src..f1 * npts_src],
+                u.subslice(f0 * npts_src..f1 * npts_src),
+                v.subslice(f0 * npts_src..f1 * npts_src),
                 cnt,
                 npts_src,
                 gm1_mf,
@@ -4026,8 +4108,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 tgt_params,
                 tgt_frame,
                 tgt_rot.as_ref(),
-                &mut out_u[f0 * npts_tgt..f1 * npts_tgt],
-                &mut out_v[f0 * npts_tgt..f1 * npts_tgt],
+                out_u.subslice_mut(f0 * npts_tgt..f1 * npts_tgt),
+                out_v.subslice_mut(f0 * npts_tgt..f1 * npts_tgt),
             )?;
             f0 = f1;
         }
@@ -4070,8 +4152,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 let sp_len = cnt * nspec2;
                 fit_vordiv_chunk(
                     &src_plan,
-                    &u[f0 * npts_src..f1 * npts_src],
-                    &v[f0 * npts_src..f1 * npts_src],
+                    u.subslice(f0 * npts_src..f1 * npts_src),
+                    v.subslice(f0 * npts_src..f1 * npts_src),
                     cnt,
                     npts_src,
                     gm1_mf,
@@ -4095,8 +4177,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                     tgt_params,
                     tgt_frame,
                     tgt_rot.as_ref(),
-                    &mut out_u[f0 * npts_tgt..f1 * npts_tgt],
-                    &mut out_v[f0 * npts_tgt..f1 * npts_tgt],
+                    out_u.subslice_mut(f0 * npts_tgt..f1 * npts_tgt),
+                    out_v.subslice_mut(f0 * npts_tgt..f1 * npts_tgt),
                 )?;
                 f0 = f1;
             }
@@ -4144,8 +4226,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 let cnt = f1 - f0;
                 fit_vordiv_chunk(
                     &src_plan,
-                    &u[(b0 + f0) * npts_src..(b0 + f1) * npts_src],
-                    &v[(b0 + f0) * npts_src..(b0 + f1) * npts_src],
+                    u.subslice((b0 + f0) * npts_src..(b0 + f1) * npts_src),
+                    v.subslice((b0 + f0) * npts_src..(b0 + f1) * npts_src),
                     cnt,
                     npts_src,
                     gm1_mf,
@@ -4179,8 +4261,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 tgt_params,
                 tgt_frame,
                 tgt_rot.as_ref(),
-                &mut out_u[b0 * npts_tgt..b1 * npts_tgt],
-                &mut out_v[b0 * npts_tgt..b1 * npts_tgt],
+                out_u.subslice_mut(b0 * npts_tgt..b1 * npts_tgt),
+                out_v.subslice_mut(b0 * npts_tgt..b1 * npts_tgt),
             )?;
             b0 = b1;
         }
@@ -4222,8 +4304,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 let sp_len = cnt * nspec2;
                 fit_vordiv_chunk(
                     &src_plan,
-                    &u[(b0 + f0) * npts_src..(b0 + f1) * npts_src],
-                    &v[(b0 + f0) * npts_src..(b0 + f1) * npts_src],
+                    u.subslice((b0 + f0) * npts_src..(b0 + f1) * npts_src),
+                    v.subslice((b0 + f0) * npts_src..(b0 + f1) * npts_src),
                     cnt,
                     npts_src,
                     gm1_mf,
@@ -4265,8 +4347,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
                 tgt_params,
                 tgt_frame,
                 tgt_rot.as_ref(),
-                &mut out_u[b0 * npts_tgt..b1 * npts_tgt],
-                &mut out_v[b0 * npts_tgt..b1 * npts_tgt],
+                out_u.subslice_mut(b0 * npts_tgt..b1 * npts_tgt),
+                out_v.subslice_mut(b0 * npts_tgt..b1 * npts_tgt),
             )?;
             b0 = b1;
         }
@@ -4323,8 +4405,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
         let sp_len = cnt * nspec2;
         fit_vordiv_chunk(
             &src_plan,
-            &u[f0 * npts_src..f1 * npts_src],
-            &v[f0 * npts_src..f1 * npts_src],
+            u.subslice(f0 * npts_src..f1 * npts_src),
+            v.subslice(f0 * npts_src..f1 * npts_src),
             cnt,
             npts_src,
             gm1_mf,
@@ -4348,8 +4430,8 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
             &lat_geo_rad,
             tgt_params,
             tgt_frame,
-            &mut out_u[f0 * npts_tgt..f1 * npts_tgt],
-            &mut out_v[f0 * npts_tgt..f1 * npts_tgt],
+            out_u.subslice_mut(f0 * npts_tgt..f1 * npts_tgt),
+            out_v.subslice_mut(f0 * npts_tgt..f1 * npts_tgt),
         )?;
         f0 = f1;
     }
@@ -4371,7 +4453,7 @@ fn build_tgt_rot_opt(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn synth_vordiv_at_rings_and_rotate<T: FullposFloat>(
+fn synth_vordiv_at_rings_and_rotate(
     vor: &[f64],
     div: &[f64],
     nfld: usize,
@@ -4383,8 +4465,8 @@ fn synth_vordiv_at_rings_and_rotate<T: FullposFloat>(
     tgt_params: &SchmidtParams,
     tgt_frame: WindFrame,
     tgt_rot: Option<&(Vec<f64>, Vec<f64>)>,
-    out_u: &mut [T],
-    out_v: &mut [T],
+    mut out_u: FloatSliceMut<'_>,
+    mut out_v: FloatSliceMut<'_>,
 ) -> Result<()> {
     let nspec2 = nspec2_for_truncation(trunc)?;
     let npts_tgt = tgt_grid.npoints;
@@ -4431,8 +4513,8 @@ fn synth_vordiv_at_rings_and_rotate<T: FullposFloat>(
             tgt_params,
             tgt_frame,
             tgt_rot,
-            &mut out_u[f0 * npts_tgt..f1 * npts_tgt],
-            &mut out_v[f0 * npts_tgt..f1 * npts_tgt],
+            out_u.subslice_mut(f0 * npts_tgt..f1 * npts_tgt),
+            out_v.subslice_mut(f0 * npts_tgt..f1 * npts_tgt),
         )?;
         f0 = f1;
     }
@@ -4440,20 +4522,29 @@ fn synth_vordiv_at_rings_and_rotate<T: FullposFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn rotate_comp_to_tgt_frame<T: FullposFloat>(
+fn rotate_comp_to_tgt_frame(
     u_comp: &[f64],
     v_comp: &[f64],
     nfld: usize,
     tgt_params: &SchmidtParams,
     tgt_frame: WindFrame,
     tgt_rot: Option<&(Vec<f64>, Vec<f64>)>,
-    out_u: &mut [T],
-    out_v: &mut [T],
+    out_u: FloatSliceMut<'_>,
+    out_v: FloatSliceMut<'_>,
 ) -> Result<()> {
     let total = out_u.len();
     if let Some((ca, sa)) = tgt_rot {
-        return schmidt_rotate_winds_into(
-            u_comp, v_comp, nfld, ca, sa, None, true, false, out_u, out_v,
+        return schmidt_rotate_winds_into_ref(
+            FloatSliceRef::F64(u_comp),
+            FloatSliceRef::F64(v_comp),
+            nfld,
+            ca,
+            sa,
+            None,
+            true,
+            false,
+            out_u,
+            out_v,
         );
     }
     let sign = if tgt_frame == WindFrame::Geographic && tgt_params.lat_p_deg < 0.0_f64 {
@@ -4461,21 +4552,32 @@ fn rotate_comp_to_tgt_frame<T: FullposFloat>(
     } else {
         1.0_f64
     };
-    if should_parallelize(total) {
-        u_comp
-            .par_iter()
-            .zip(v_comp.par_iter())
-            .zip(out_u.par_iter_mut().zip(out_v.par_iter_mut()))
-            .for_each(|((&uc, &vc), (du, dv))| {
-                *du = T::from_f64(sign * uc);
-                *dv = T::from_f64(sign * vc);
-            });
-    } else {
-        for i in 0..total {
-            out_u[i] = T::from_f64(sign * u_comp[i]);
-            out_v[i] = T::from_f64(sign * v_comp[i]);
+    let write_scaled = |src: &[f64], dst: FloatSliceMut<'_>| match dst {
+        FloatSliceMut::F64(d) => {
+            if should_parallelize(total) {
+                src.par_iter().zip(d.par_iter_mut()).for_each(|(&s, o)| {
+                    *o = sign * s;
+                });
+            } else {
+                for (o, &s) in d.iter_mut().zip(src.iter()) {
+                    *o = sign * s;
+                }
+            }
         }
-    }
+        FloatSliceMut::F32(d) => {
+            if should_parallelize(total) {
+                src.par_iter().zip(d.par_iter_mut()).for_each(|(&s, o)| {
+                    *o = (sign * s) as f32;
+                });
+            } else {
+                for (o, &s) in d.iter_mut().zip(src.iter()) {
+                    *o = (sign * s) as f32;
+                }
+            }
+        }
+    };
+    write_scaled(u_comp, out_u);
+    write_scaled(v_comp, out_v);
     Ok(())
 }
 

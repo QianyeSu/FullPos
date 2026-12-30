@@ -91,7 +91,10 @@ fn extract_opt_xcw(
     };
     let buf = borrow_float_2d_c(py, obj, "xcw", is_f32_ndarray(py, obj))?;
     let (nmci1, nmci2) = buf.shape();
-    let data = buf.as_slice().as_f64_cow().into_owned();
+    let data: Vec<f64> = match buf.as_slice() {
+        crate::ffi::FloatSlice::F64(s) => s.to_vec(),
+        crate::ffi::FloatSlice::F32(s) => s.iter().map(|&x| f64::from(x)).collect(),
+    };
     McicaXcwTable::new(nmci1, nmci2, data)
         .map(Some)
         .map_err(error_to_py)

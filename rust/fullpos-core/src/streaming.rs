@@ -104,8 +104,13 @@ impl<S> Drop for ScratchGuard<'_, S> {
 /// Execute `f(col_start, col_end)` across `0..ncol` in cache-resident tiles,
 /// dispatching via Rayon when [`should_parallelize`] is `true` for `work_items`
 /// and sequentially otherwise.
-#[inline]
+#[inline(always)]
 pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_items: usize, f: F) {
+    for_each_col_tile_work_dyn(ncol, work_items, &f);
+}
+
+#[inline(never)]
+fn for_each_col_tile_work_dyn(ncol: usize, work_items: usize, f: &(dyn Fn(usize, usize) + Sync)) {
     if ncol == 0 {
         return;
     }
@@ -142,6 +147,94 @@ pub fn for_each_col_tile_work<F: Fn(usize, usize) + Sync>(ncol: usize, work_item
 #[inline]
 pub fn for_each_col_tile<F: Fn(usize, usize) + Sync>(ncol: usize, f: F) {
     for_each_col_tile_work(ncol, ncol, f);
+}
+
+/// Execute `f(idx)` across `0..n`, dispatching via Rayon when `parallel && n > 1`.
+///
+/// Non-generic `dyn Fn` entry point so callers do not monomorphize Rayon's parallel
+/// plumbing for every closure or floating-point type.
+#[inline(never)]
+pub fn par_for_each_index(n: usize, parallel: bool, f: &(dyn Fn(usize) + Sync)) {
+    if n == 0 {
+        return;
+    }
+    if parallel && n > 1 {
+        (0..n).into_par_iter().for_each(f);
+    } else {
+        for idx in 0..n {
+            f(idx);
+        }
+    }
+}
+
+/// Fallible counterpart to [`par_for_each_index`].
+#[inline(never)]
+pub fn par_try_for_each_index(
+    n: usize,
+    parallel: bool,
+    f: &(dyn Fn(usize) -> Result<()> + Sync),
+) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    if parallel && n > 1 {
+        (0..n).into_par_iter().try_for_each(f)
+    } else {
+        for idx in 0..n {
+            f(idx)?;
+        }
+        Ok(())
+    }
+}
+
+/// Execute `f(chunk_idx, chunk_mut)` over `chunk_len`-sized chunks of a [`crate::FloatSliceMut`],
+/// dispatching via Rayon when `parallel` is `true` and there is more than one chunk.
+#[inline(never)]
+pub fn par_for_each_float_chunks_mut(
+    out: crate::FloatSliceMut<'_>,
+    chunk_len: usize,
+    parallel: bool,
+    f: &(dyn Fn(usize, crate::FloatSliceMut<'_>) + Sync),
+) {
+    if out.is_empty() || chunk_len == 0 {
+        return;
+    }
+    let chunks = out.split_chunks_mut(chunk_len);
+    if parallel && chunks.len() > 1 {
+        chunks
+            .into_par_iter()
+            .enumerate()
+            .for_each(|(idx, chunk)| f(idx, chunk));
+    } else {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            f(idx, chunk);
+        }
+    }
+}
+
+/// Fallible counterpart to [`par_for_each_float_chunks_mut`].
+#[inline(never)]
+pub fn par_try_for_each_float_chunks_mut(
+    out: crate::FloatSliceMut<'_>,
+    chunk_len: usize,
+    parallel: bool,
+    f: &(dyn Fn(usize, crate::FloatSliceMut<'_>) -> Result<()> + Sync),
+) -> Result<()> {
+    if out.is_empty() || chunk_len == 0 {
+        return Ok(());
+    }
+    let chunks = out.split_chunks_mut(chunk_len);
+    if parallel && chunks.len() > 1 {
+        chunks
+            .into_par_iter()
+            .enumerate()
+            .try_for_each(|(idx, chunk)| f(idx, chunk))
+    } else {
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            f(idx, chunk)?;
+        }
+        Ok(())
+    }
 }
 
 /// Direction of vertical chunk ingestion across `[k_start, k_stop)`.

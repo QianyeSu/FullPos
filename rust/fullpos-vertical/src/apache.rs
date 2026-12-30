@@ -14,7 +14,7 @@
 //! zero full-grid intermediate pressure buffers, and zero `unsafe`.
 
 use fullpos_core::constants::{RATM, RDTDZ1};
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{FloatSliceMut, FloatSliceRef, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 use crate::column_integral::ZeroAllocFloat;
@@ -198,8 +198,8 @@ fn reverse_tile_cols(tile: &mut [f64], tile_cols: usize, nlev: usize) {
 }
 
 #[inline(never)]
-fn gather_strided_tile<T: FullposFloat>(
-    src: &[T],
+fn gather_strided_tile(
+    src: FloatSliceRef<'_>,
     dst: &mut [f64],
     in_base: usize,
     nlev: usize,
@@ -207,10 +207,22 @@ fn gather_strided_tile<T: FullposFloat>(
     tile_cols: usize,
     src_reversed: bool,
 ) {
-    for k in 0..nlev {
-        let row = &src[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
-        for lj in 0..tile_cols {
-            dst[lj * nlev + k] = row[lj].to_f64();
+    match src {
+        FloatSliceRef::F32(s) => {
+            for k in 0..nlev {
+                let row = &s[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
+                for lj in 0..tile_cols {
+                    dst[lj * nlev + k] = f64::from(row[lj]);
+                }
+            }
+        }
+        FloatSliceRef::F64(s) => {
+            for k in 0..nlev {
+                let row = &s[in_base + k * n_inner..in_base + k * n_inner + tile_cols];
+                for lj in 0..tile_cols {
+                    dst[lj * nlev + k] = row[lj];
+                }
+            }
         }
     }
     if src_reversed {
@@ -219,15 +231,24 @@ fn gather_strided_tile<T: FullposFloat>(
 }
 
 #[inline(never)]
-fn scatter_strided_tile<T: FullposFloat>(
+fn scatter_strided_tile(
     src: &[f64],
-    rows: &mut [&mut [T]],
+    rows: &mut [FloatSliceMut<'_>],
     tile_cols: usize,
     nout: usize,
 ) {
     for (lev, dst_row) in rows.iter_mut().enumerate() {
-        for lj in 0..tile_cols {
-            dst_row[lj] = T::from_f64(src[lj * nout + lev]);
+        match dst_row {
+            FloatSliceMut::F32(r) => {
+                for lj in 0..tile_cols {
+                    r[lj] = src[lj * nout + lev] as f32;
+                }
+            }
+            FloatSliceMut::F64(r) => {
+                for lj in 0..tile_cols {
+                    r[lj] = src[lj * nout + lev];
+                }
+            }
         }
     }
 }
@@ -553,7 +574,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
                 return Ok(());
             }
             gather_strided_tile(
-                t,
+                T::as_float_slice(t),
                 &mut s.tile_t,
                 base,
                 nlev,
@@ -563,7 +584,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             );
             if let Some(q_s) = q {
                 gather_strided_tile(
-                    q_s,
+                    T::as_float_slice(q_s),
                     &mut s.tile_q,
                     base,
                     nlev,
@@ -1128,27 +1149,46 @@ fn interpolate_tracer_col(
     }
 }
 
-fn split_strided_output_tiles<T>(
-    out: &mut [T],
+fn split_strided_output_tiles(
+    out: FloatSliceMut<'_>,
     n_outer: usize,
     nout: usize,
     n_inner: usize,
     strided_tile: usize,
-) -> Vec<(usize, usize, Vec<&mut [T]>)> {
+) -> Vec<(usize, usize, Vec<FloatSliceMut<'_>>)> {
     let tiles_per_outer = n_inner.div_ceil(strided_tile);
-    let mut all_tiles: Vec<(usize, usize, Vec<&mut [T]>)> =
+    let mut all_tiles: Vec<(usize, usize, Vec<FloatSliceMut<'_>>)> =
         Vec::with_capacity(n_outer * tiles_per_outer);
-    for (o, out_outer) in out.chunks_exact_mut(nout * n_inner).enumerate() {
-        let mut tiles_for_o: Vec<Vec<&mut [T]>> = (0..tiles_per_outer)
-            .map(|_| Vec::with_capacity(nout))
-            .collect();
-        for row in out_outer.chunks_exact_mut(n_inner) {
-            for (t_idx, seg) in row.chunks_mut(strided_tile).enumerate() {
-                tiles_for_o[t_idx].push(seg);
+    match out {
+        FloatSliceMut::F32(s) => {
+            for (o, out_outer) in s.chunks_exact_mut(nout * n_inner).enumerate() {
+                let mut tiles_for_o: Vec<Vec<FloatSliceMut<'_>>> = (0..tiles_per_outer)
+                    .map(|_| Vec::with_capacity(nout))
+                    .collect();
+                for row in out_outer.chunks_exact_mut(n_inner) {
+                    for (t_idx, seg) in row.chunks_mut(strided_tile).enumerate() {
+                        tiles_for_o[t_idx].push(FloatSliceMut::F32(seg));
+                    }
+                }
+                for (t_idx, rows) in tiles_for_o.into_iter().enumerate() {
+                    all_tiles.push((o, t_idx * strided_tile, rows));
+                }
             }
         }
-        for (t_idx, rows) in tiles_for_o.into_iter().enumerate() {
-            all_tiles.push((o, t_idx * strided_tile, rows));
+        FloatSliceMut::F64(s) => {
+            for (o, out_outer) in s.chunks_exact_mut(nout * n_inner).enumerate() {
+                let mut tiles_for_o: Vec<Vec<FloatSliceMut<'_>>> = (0..tiles_per_outer)
+                    .map(|_| Vec::with_capacity(nout))
+                    .collect();
+                for row in out_outer.chunks_exact_mut(n_inner) {
+                    for (t_idx, seg) in row.chunks_mut(strided_tile).enumerate() {
+                        tiles_for_o[t_idx].push(FloatSliceMut::F64(seg));
+                    }
+                }
+                for (t_idx, rows) in tiles_for_o.into_iter().enumerate() {
+                    all_tiles.push((o, t_idx * strided_tile, rows));
+                }
+            }
         }
     }
     all_tiles
@@ -1213,6 +1253,7 @@ pub fn apache_remap_927_strided<T: ZeroAllocFloat>(
 /// General OpenIFS CY49R1 `APACHE` `927`/`ENDPOS` remapping with custom
 /// [`ThermodynamicConstants`].
 #[allow(clippy::too_many_arguments, clippy::type_complexity, private_bounds)]
+#[inline(always)]
 pub fn apache_remap_927_strided_with_constants<T: ZeroAllocFloat>(
     n_outer: usize,
     nlev: usize,
@@ -1235,78 +1276,169 @@ pub fn apache_remap_927_strided_with_constants<T: ZeroAllocFloat>(
     config: ApacheConfig,
     constants: &ThermodynamicConstants,
 ) -> Result<Apache927Result<T>> {
-    if use_default_thermo(Some(constants)) {
-        apache_remap_927_strided_impl(
-            n_outer,
-            nlev,
-            n_inner,
-            nout,
-            t,
-            u,
-            v,
-            q,
-            tracers,
-            ak,
-            bk,
-            ps,
-            target,
-            target_ps,
-            source_orography,
-            target_orography,
-            pts1,
-            pts2,
-            config,
-            DefaultThermo,
-        )
-    } else {
-        apache_remap_927_strided_impl(
-            n_outer,
-            nlev,
-            n_inner,
-            nout,
-            t,
-            u,
-            v,
-            q,
-            tracers,
-            ak,
-            bk,
-            ps,
-            target,
-            target_ps,
-            source_orography,
-            target_orography,
-            pts1,
-            pts2,
-            config,
-            constants.into_effective_custom()?,
-        )
+    let t_ref = T::as_float_slice(t);
+    let u_ref = u.map(T::as_float_slice);
+    let v_ref = v.map(T::as_float_slice);
+    let q_ref = q.map(T::as_float_slice);
+    let tr_refs: Vec<FloatSliceRef<'_>> = tracers.iter().map(|s| T::as_float_slice(s)).collect();
+
+    let (eff_target_ps, is_identity_hybrid) = validate_apache_927_inputs(
+        n_outer,
+        nlev,
+        n_inner,
+        nout,
+        t_ref,
+        u_ref,
+        v_ref,
+        q_ref,
+        &tr_refs,
+        ak,
+        bk,
+        ps,
+        target,
+        target_ps,
+        source_orography,
+        target_orography,
+        pts1,
+        pts2,
+        config,
+    )?;
+
+    let ncol = n_outer * n_inner;
+    if ncol == 0 {
+        return Ok(Apache927Result {
+            temperature: Vec::new(),
+            u: u.map(|_| Vec::new()),
+            v: v.map(|_| Vec::new()),
+            q: q.map(|_| Vec::new()),
+            tracers: vec![Vec::new(); tracers.len()],
+        });
     }
+
+    let total_out = ncol * nout;
+    let has_uv = u.is_some();
+    let has_q = q.is_some();
+    let mut t_out = T::alloc_zeroed(total_out);
+    let mut u_out = if has_uv {
+        T::alloc_zeroed(total_out)
+    } else {
+        Vec::new()
+    };
+    let mut v_out = if has_uv {
+        T::alloc_zeroed(total_out)
+    } else {
+        Vec::new()
+    };
+    let mut q_out = if has_q {
+        T::alloc_zeroed(total_out)
+    } else {
+        Vec::new()
+    };
+    let mut tracers_out: Vec<Vec<T>> = (0..tracers.len())
+        .map(|_| T::alloc_zeroed(total_out))
+        .collect();
+
+    {
+        let mut tr_out_refs: Vec<FloatSliceMut<'_>> = tracers_out
+            .iter_mut()
+            .map(|v| T::as_float_slice_mut(v))
+            .collect();
+        let u_out_ref = has_uv.then(|| T::as_float_slice_mut(&mut u_out));
+        let v_out_ref = has_uv.then(|| T::as_float_slice_mut(&mut v_out));
+        let q_out_ref = has_q.then(|| T::as_float_slice_mut(&mut q_out));
+
+        if use_default_thermo(Some(constants)) {
+            apache_remap_927_strided_impl(
+                n_outer,
+                nlev,
+                n_inner,
+                nout,
+                t_ref,
+                u_ref,
+                v_ref,
+                q_ref,
+                &tr_refs,
+                ak,
+                bk,
+                ps,
+                eff_target_ps,
+                target,
+                is_identity_hybrid,
+                source_orography,
+                target_orography,
+                pts1,
+                pts2,
+                config,
+                DefaultThermo,
+                T::as_float_slice_mut(&mut t_out),
+                u_out_ref,
+                v_out_ref,
+                q_out_ref,
+                &mut tr_out_refs,
+            )?;
+        } else {
+            apache_remap_927_strided_impl(
+                n_outer,
+                nlev,
+                n_inner,
+                nout,
+                t_ref,
+                u_ref,
+                v_ref,
+                q_ref,
+                &tr_refs,
+                ak,
+                bk,
+                ps,
+                eff_target_ps,
+                target,
+                is_identity_hybrid,
+                source_orography,
+                target_orography,
+                pts1,
+                pts2,
+                config,
+                constants.into_effective_custom()?,
+                T::as_float_slice_mut(&mut t_out),
+                u_out_ref,
+                v_out_ref,
+                q_out_ref,
+                &mut tr_out_refs,
+            )?;
+        }
+    }
+
+    Ok(Apache927Result {
+        temperature: t_out,
+        u: if has_uv { Some(u_out) } else { None },
+        v: if has_uv { Some(v_out) } else { None },
+        q: if has_q { Some(q_out) } else { None },
+        tracers: tracers_out,
+    })
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
+#[allow(clippy::too_many_arguments)]
+fn validate_apache_927_inputs<'a>(
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
     nout: usize,
-    t: &[T],
-    u: Option<&[T]>,
-    v: Option<&[T]>,
-    q: Option<&[T]>,
-    tracers: &[&[T]],
+    t: FloatSliceRef<'_>,
+    u: Option<FloatSliceRef<'_>>,
+    v: Option<FloatSliceRef<'_>>,
+    q: Option<FloatSliceRef<'_>>,
+    tracers: &[FloatSliceRef<'_>],
     ak: &[f64],
     bk: &[f64],
-    ps: &[f64],
+    ps: &'a [f64],
     target: ApacheTarget<'_>,
-    target_ps: Option<&[f64]>,
+    target_ps: Option<&'a [f64]>,
     source_orography: Option<&[f64]>,
     target_orography: Option<&[f64]>,
     pts1: Option<&[f64]>,
     pts2: Option<&[f64]>,
     config: ApacheConfig,
-    thermo: C,
-) -> Result<Apache927Result<T>> {
+) -> Result<(&'a [f64], bool)> {
     if nlev <= 1 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(
             "apache requires nlev >= 2 and nout >= 1; got nlev={nlev}, nout={nout}"
@@ -1503,15 +1635,40 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         }
     }
 
-    if ncol == 0 {
-        return Ok(Apache927Result {
-            temperature: Vec::new(),
-            u: u.map(|_| Vec::new()),
-            v: v.map(|_| Vec::new()),
-            q: q.map(|_| Vec::new()),
-            tracers: vec![Vec::new(); tracers.len()],
-        });
-    }
+    Ok((eff_target_ps, is_identity_hybrid))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn apache_remap_927_strided_impl<C: ThermoConstSource>(
+    n_outer: usize,
+    nlev: usize,
+    n_inner: usize,
+    nout: usize,
+    t: FloatSliceRef<'_>,
+    u: Option<FloatSliceRef<'_>>,
+    v: Option<FloatSliceRef<'_>>,
+    q: Option<FloatSliceRef<'_>>,
+    tracers: &[FloatSliceRef<'_>],
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    eff_target_ps: &[f64],
+    target: ApacheTarget<'_>,
+    is_identity_hybrid: bool,
+    source_orography: Option<&[f64]>,
+    target_orography: Option<&[f64]>,
+    pts1: Option<&[f64]>,
+    pts2: Option<&[f64]>,
+    config: ApacheConfig,
+    thermo: C,
+    t_out: FloatSliceMut<'_>,
+    u_out: Option<FloatSliceMut<'_>>,
+    v_out: Option<FloatSliceMut<'_>>,
+    q_out: Option<FloatSliceMut<'_>>,
+    tracers_out: &mut [FloatSliceMut<'_>],
+) -> Result<()> {
+    let ncol = n_outer * n_inner;
 
     let const_lnp: Vec<f64> = match target {
         ApacheTarget::Constant(levels) => levels.iter().map(|&p| p.ln()).collect(),
@@ -1597,26 +1754,6 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         icao_zp,
     };
 
-    let mut t_out = T::alloc_zeroed(total_out);
-    let mut u_out = if has_uv {
-        T::alloc_zeroed(total_out)
-    } else {
-        Vec::new()
-    };
-    let mut v_out = if has_uv {
-        T::alloc_zeroed(total_out)
-    } else {
-        Vec::new()
-    };
-    let mut q_out = if has_q {
-        T::alloc_zeroed(total_out)
-    } else {
-        Vec::new()
-    };
-    let mut tracers_out: Vec<Vec<T>> = (0..tracers.len())
-        .map(|_| T::alloc_zeroed(total_out))
-        .collect();
-
     let per_col_targets = matches!(target, ApacheTarget::PerColumn(_));
     let work_items = ncol * nlev.max(nout);
 
@@ -1641,54 +1778,68 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
 
         let vertical_tile = fullpos_core::runtime_config::vertical_tile_cols();
         let chunk_elems = vertical_tile * nout;
-        let t_chunks: Vec<&mut [T]> = t_out.chunks_mut(chunk_elems).collect();
+        let t_chunks = t_out.split_chunks_mut(chunk_elems);
         let ntiles = t_chunks.len();
 
-        let mut u_chunks: Vec<&mut [T]> = if has_uv {
-            u_out.chunks_mut(chunk_elems).collect()
-        } else {
-            Vec::new()
+        let mut u_chunks: Vec<Option<FloatSliceMut<'_>>> = match u_out {
+            Some(uo) => uo
+                .split_chunks_mut(chunk_elems)
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => Vec::new(),
         };
-        let mut v_chunks: Vec<&mut [T]> = if has_uv {
-            v_out.chunks_mut(chunk_elems).collect()
-        } else {
-            Vec::new()
+        let mut v_chunks: Vec<Option<FloatSliceMut<'_>>> = match v_out {
+            Some(vo) => vo
+                .split_chunks_mut(chunk_elems)
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => Vec::new(),
         };
-        let mut q_chunks: Vec<&mut [T]> = if has_q {
-            q_out.chunks_mut(chunk_elems).collect()
-        } else {
-            Vec::new()
+        let mut q_chunks: Vec<Option<FloatSliceMut<'_>>> = match q_out {
+            Some(qo) => qo
+                .split_chunks_mut(chunk_elems)
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None => Vec::new(),
         };
-        let mut tr_tile_chunks: Vec<Vec<&mut [T]>> = (0..ntiles)
+        let mut tr_tile_chunks: Vec<Vec<FloatSliceMut<'_>>> = (0..ntiles)
             .map(|_| Vec::with_capacity(tracers.len()))
             .collect();
-        for tr_vec in &mut tracers_out {
-            for (tile_idx, seg) in tr_vec.chunks_mut(chunk_elems).enumerate() {
+        for tr_vec in tracers_out.iter_mut() {
+            for (tile_idx, seg) in tr_vec
+                .reborrow()
+                .split_chunks_mut(chunk_elems)
+                .into_iter()
+                .enumerate()
+            {
                 tr_tile_chunks[tile_idx].push(seg);
             }
         }
 
         let mut tile_jobs: Vec<(
             usize,
-            &mut [T],
-            Option<&mut [T]>,
-            Option<&mut [T]>,
-            Option<&mut [T]>,
-            Vec<&mut [T]>,
+            FloatSliceMut<'_>,
+            Option<FloatSliceMut<'_>>,
+            Option<FloatSliceMut<'_>>,
+            Option<FloatSliceMut<'_>>,
+            Vec<FloatSliceMut<'_>>,
         )> = Vec::with_capacity(ntiles);
         for (tile_idx, tc) in t_chunks.into_iter().enumerate() {
             let uc = if has_uv {
-                Some(std::mem::take(&mut u_chunks[tile_idx]))
+                u_chunks[tile_idx].take()
             } else {
                 None
             };
             let vc = if has_uv {
-                Some(std::mem::take(&mut v_chunks[tile_idx]))
+                v_chunks[tile_idx].take()
             } else {
                 None
             };
             let qc = if has_q {
-                Some(std::mem::take(&mut q_chunks[tile_idx]))
+                q_chunks[tile_idx].take()
             } else {
                 None
             };
@@ -1697,39 +1848,33 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         }
 
         let run_2d_tile = |s: &mut ApacheScratch,
-                           (col_start, tc, mut uc, mut vc, mut qc, mut trc): (
+                           (col_start, mut tc, mut uc, mut vc, mut qc, mut trc): (
             usize,
-            &mut [T],
-            Option<&mut [T]>,
-            Option<&mut [T]>,
-            Option<&mut [T]>,
-            Vec<&mut [T]>,
+            FloatSliceMut<'_>,
+            Option<FloatSliceMut<'_>>,
+            Option<FloatSliceMut<'_>>,
+            Option<FloatSliceMut<'_>>,
+            Vec<FloatSliceMut<'_>>,
         )|
          -> Result<()> {
             let tile_cols = tc.len() / nout;
             for lj in 0..tile_cols {
                 let j = col_start + lj;
-                let in_r = j * nlev..(j + 1) * nlev;
-                for k in 0..nlev {
-                    s.t1_col[k] = t[in_r.start + k].to_f64();
-                }
+                let in_start = j * nlev;
+                t.copy_range_to_f64(in_start, &mut s.t1_col);
                 if ctx.src_reversed {
                     s.t1_col.reverse();
                 }
                 if let (Some(us), Some(vs)) = (u, v) {
-                    for k in 0..nlev {
-                        s.u1_col[k] = us[in_r.start + k].to_f64();
-                        s.v1_col[k] = vs[in_r.start + k].to_f64();
-                    }
+                    us.copy_range_to_f64(in_start, &mut s.u1_col);
+                    vs.copy_range_to_f64(in_start, &mut s.v1_col);
                     if ctx.src_reversed {
                         s.u1_col.reverse();
                         s.v1_col.reverse();
                     }
                 }
                 if let Some(qs) = q {
-                    for k in 0..nlev {
-                        s.q1_col[k] = qs[in_r.start + k].to_f64();
-                    }
+                    qs.copy_range_to_f64(in_start, &mut s.q1_col);
                     if ctx.src_reversed {
                         s.q1_col.reverse();
                     }
@@ -1742,35 +1887,24 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
                 let (run_escale, is_id, k_src_start) =
                     prepare_and_run_core_col(&ctx, s, j, thermo)?;
 
-                let out_r = lj * nout..(lj + 1) * nout;
-                for lev in 0..nout {
-                    tc[out_r.start + lev] = T::from_f64(s.t2_col[lev]);
+                let out_start = lj * nout;
+                tc.write_from_f64(out_start, &s.t2_col);
+                if let (Some(u_dst), Some(v_dst)) = (uc.as_mut(), vc.as_mut()) {
+                    u_dst.write_from_f64(out_start, &s.u2_col);
+                    v_dst.write_from_f64(out_start, &s.v2_col);
                 }
-                if let (Some(u_dst), Some(v_dst)) = (uc.as_deref_mut(), vc.as_deref_mut()) {
-                    for lev in 0..nout {
-                        u_dst[out_r.start + lev] = T::from_f64(s.u2_col[lev]);
-                        v_dst[out_r.start + lev] = T::from_f64(s.v2_col[lev]);
-                    }
-                }
-                if let Some(q_dst) = qc.as_deref_mut() {
-                    for lev in 0..nout {
-                        q_dst[out_r.start + lev] = T::from_f64(s.q2_col[lev]);
-                    }
+                if let Some(q_dst) = qc.as_mut() {
+                    q_dst.write_from_f64(out_start, &s.q2_col);
                 }
 
                 if has_tracers {
-                    for (tr_idx, tr_in) in tracers.iter().enumerate() {
-                        for k in 0..nlev {
-                            s.tr1_col[k] = tr_in[in_r.start + k].to_f64();
-                        }
+                    for (tr_idx, &tr_in) in tracers.iter().enumerate() {
+                        tr_in.copy_range_to_f64(in_start, &mut s.tr1_col);
                         if ctx.src_reversed {
                             s.tr1_col.reverse();
                         }
                         interpolate_tracer_col(&ctx, s, run_escale, is_id, k_src_start);
-                        let dst = &mut trc[tr_idx][out_r.clone()];
-                        for lev in 0..nout {
-                            dst[lev] = T::from_f64(s.tr2_col[lev]);
-                        }
+                        trc[tr_idx].write_from_f64(out_start, &s.tr2_col);
                     }
                 }
             }
@@ -1788,13 +1922,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
             }
         }
 
-        return Ok(Apache927Result {
-            temperature: t_out,
-            u: if has_uv { Some(u_out) } else { None },
-            v: if has_uv { Some(v_out) } else { None },
-            q: if has_q { Some(q_out) } else { None },
-            tracers: tracers_out,
-        });
+        return Ok(());
     }
 
     // -----------------------------------------------------------------------
@@ -1816,29 +1944,26 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         )
     };
 
-    let t_tiles = split_strided_output_tiles(&mut t_out, n_outer, nout, n_inner, strided_tile);
+    let t_tiles = split_strided_output_tiles(t_out, n_outer, nout, n_inner, strided_tile);
     let ntiles = t_tiles.len();
-    let mut u_tiles = if has_uv {
-        split_strided_output_tiles(&mut u_out, n_outer, nout, n_inner, strided_tile)
-    } else {
-        Vec::new()
+    let mut u_tiles = match u_out {
+        Some(uo) => split_strided_output_tiles(uo, n_outer, nout, n_inner, strided_tile),
+        None => Vec::new(),
     };
-    let mut v_tiles = if has_uv {
-        split_strided_output_tiles(&mut v_out, n_outer, nout, n_inner, strided_tile)
-    } else {
-        Vec::new()
+    let mut v_tiles = match v_out {
+        Some(vo) => split_strided_output_tiles(vo, n_outer, nout, n_inner, strided_tile),
+        None => Vec::new(),
     };
-    let mut q_tiles = if has_q {
-        split_strided_output_tiles(&mut q_out, n_outer, nout, n_inner, strided_tile)
-    } else {
-        Vec::new()
+    let mut q_tiles = match q_out {
+        Some(qo) => split_strided_output_tiles(qo, n_outer, nout, n_inner, strided_tile),
+        None => Vec::new(),
     };
-    let mut tr_tiles_by_tile: Vec<Vec<Vec<&mut [T]>>> = (0..ntiles)
+    let mut tr_tiles_by_tile: Vec<Vec<Vec<FloatSliceMut<'_>>>> = (0..ntiles)
         .map(|_| Vec::with_capacity(tracers.len()))
         .collect();
-    for tr_vec in &mut tracers_out {
+    for tr_vec in tracers_out.iter_mut() {
         for (tile_idx, (_, _, rows)) in
-            split_strided_output_tiles(tr_vec, n_outer, nout, n_inner, strided_tile)
+            split_strided_output_tiles(tr_vec.reborrow(), n_outer, nout, n_inner, strided_tile)
                 .into_iter()
                 .enumerate()
         {
@@ -1846,17 +1971,17 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         }
     }
 
-    type StridedTileJob<'a, U> = (
+    type StridedTileJob<'a> = (
         usize,
         usize,
-        Vec<&'a mut [U]>,
-        Option<Vec<&'a mut [U]>>,
-        Option<Vec<&'a mut [U]>>,
-        Option<Vec<&'a mut [U]>>,
-        Vec<Vec<&'a mut [U]>>,
+        Vec<FloatSliceMut<'a>>,
+        Option<Vec<FloatSliceMut<'a>>>,
+        Option<Vec<FloatSliceMut<'a>>>,
+        Option<Vec<FloatSliceMut<'a>>>,
+        Vec<Vec<FloatSliceMut<'a>>>,
     );
 
-    let mut tile_jobs: Vec<StridedTileJob<'_, T>> = Vec::with_capacity(ntiles);
+    let mut tile_jobs: Vec<StridedTileJob<'_>> = Vec::with_capacity(ntiles);
     for (tile_idx, (o, col_start, t_rows)) in t_tiles.into_iter().enumerate() {
         let u_rows = if has_uv {
             Some(std::mem::take(&mut u_tiles[tile_idx].2))
@@ -1877,7 +2002,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         tile_jobs.push((o, col_start, t_rows, u_rows, v_rows, q_rows, tr_rows));
     }
 
-    let run_strided_tile = |s: &mut ApacheScratch, job: StridedTileJob<'_, T>| -> Result<()> {
+    let run_strided_tile = |s: &mut ApacheScratch, job: StridedTileJob<'_>| -> Result<()> {
         let (o, col_start, mut t_rows, mut u_rows, mut v_rows, mut q_rows, mut tr_rows) = job;
         let tile_cols = t_rows[0].len();
         let in_base = o * nlev * n_inner + col_start;
@@ -1934,7 +2059,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         }
 
         if has_tracers {
-            for (tr_idx, tr_in) in tracers.iter().enumerate() {
+            for (tr_idx, &tr_in) in tracers.iter().enumerate() {
                 let tr_tile_base = tr_idx * strided_tile * nlev;
                 gather_strided_tile(
                     tr_in,
@@ -1999,13 +2124,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
         }
     }
 
-    Ok(Apache927Result {
-        temperature: t_out,
-        u: if has_uv { Some(u_out) } else { None },
-        v: if has_uv { Some(v_out) } else { None },
-        q: if has_q { Some(q_out) } else { None },
-        tracers: tracers_out,
-    })
+    Ok(())
 }
 
 /// Convenience 2D `(ncol, nlev)` wrapper around [`apache_remap_927_strided`] (`n_outer = 1`, `n_inner = ncol`).

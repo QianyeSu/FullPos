@@ -12,28 +12,29 @@ use fullpos_core::thermo_constants::{
     resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, split_col_tiles, ColTileMut, FullposError,
-    FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, split_col_tiles, split_float_col_tiles,
+    ColTileMut, FloatColTileMut, FloatSliceMut, FloatSliceRef, FullposError, FullposFloat, Result,
 };
 use rayon::prelude::*;
 
 use super::{
-    adaptive_tile_plan, njkt_from_half_pressure, verify_all_lens, verify_len, verify_nlev_min,
-    ConvectionConstants, ResolvedConvectionConstants, NO_LEVEL_U32,
+    adaptive_tile_plan, njkt_from_half_pressure_ref, verify_all_lens, verify_all_ref_lens,
+    verify_len, verify_nlev_min, verify_ref_len, ConvectionConstants, ResolvedConvectionConstants,
+    NO_LEVEL_U32,
 };
-use crate::execution::{validate_top_down_fields, VerticalOrder};
+use crate::execution::{validate_top_down_field_ref, VerticalOrder};
 use crate::moist_thermo::{
     cuadjtq_conv_point, foealfcu_with_span, foeewm_with_tc, CuadjtqMode, MoistThermoSource, ZQMAX,
 };
 
 // ---------------------------------------------------------------------------
-// Boundary copy helpers (single-level T <-> f64 scratch conversion)
+// Boundary copy helpers (single-level FloatSliceRef -> f64 scratch conversion)
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn copy_col_to_f64<T: FullposFloat>(src: &[T], n: usize, ncol: usize, j: usize, dst: &mut [f64]) {
+fn copy_col_ref_to_f64(src: FloatSliceRef<'_>, n: usize, ncol: usize, j: usize, dst: &mut [f64]) {
     for k in 0..n {
-        dst[k] = src[k * ncol + j].to_f64();
+        dst[k] = src.get_f64(k * ncol + j);
     }
 }
 
@@ -277,18 +278,20 @@ fn cudlfsn_col(
 /// Diagnose OpenIFS CY50R1 `CUDLFSN` convective level of free sinking (LFS) and initial
 /// downdraft properties across `(nlev, ncol)` top-down columns.
 #[allow(clippy::too_many_arguments)]
-pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
-    t_enh: &[T],
-    q_enh: &[T],
-    t_en: &[T],
-    q_sen: &[T],
-    geom: &[T],
-    geom_h: &[T],
-    p_h: &[T],
-    t_u: &[T],
-    q_u: &[T],
-    mfub: &[T],
-    prfl: &[T],
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn diagnose_convective_lfs_batch_into_ref(
+    t_enh: FloatSliceRef<'_>,
+    q_enh: FloatSliceRef<'_>,
+    t_en: FloatSliceRef<'_>,
+    q_sen: FloatSliceRef<'_>,
+    geom: FloatSliceRef<'_>,
+    geom_h: FloatSliceRef<'_>,
+    p_h: FloatSliceRef<'_>,
+    t_u: FloatSliceRef<'_>,
+    q_u: FloatSliceRef<'_>,
+    mfub: FloatSliceRef<'_>,
+    prfl_in: FloatSliceRef<'_>,
     kcbot: &[u32],
     kctop: &[u32],
     ktype: &[u8],
@@ -298,11 +301,20 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
     ncol: usize,
     constants: Option<&ThermodynamicConstants>,
     conv_constants: Option<&ConvectionConstants>,
-) -> Result<ConvectiveLfsBatch<T>> {
+    prfl_out: FloatSliceMut<'_>,
+    t_d_out: FloatSliceMut<'_>,
+    q_d_out: FloatSliceMut<'_>,
+    mfd_out: FloatSliceMut<'_>,
+    mfd_s_out: FloatSliceMut<'_>,
+    mfd_q_out: FloatSliceMut<'_>,
+    dmf_dp_out: FloatSliceMut<'_>,
+    kdtop_out: &mut [u32],
+    lddraf_out: &mut [bool],
+) -> Result<()> {
     verify_nlev_min("diagnose_convective_lfs_batch_with_constants", nlev, 4)?;
     let n_full = nlev * ncol;
     let n_half = (nlev + 1) * ncol;
-    verify_all_lens(
+    verify_all_ref_lens(
         &[
             ("t_enh", t_enh),
             ("q_enh", q_enh),
@@ -314,8 +326,8 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         ],
         n_full,
     )?;
-    verify_all_lens(&[("geom_h", geom_h), ("p_h", p_h)], n_half)?;
-    verify_all_lens(&[("mfub", mfub), ("prfl", prfl)], ncol)?;
+    verify_all_ref_lens(&[("geom_h", geom_h), ("p_h", p_h)], n_half)?;
+    verify_all_ref_lens(&[("mfub", mfub), ("prfl", prfl_in)], ncol)?;
     verify_all_lens(&[("kcbot", kcbot), ("kctop", kctop)], ncol)?;
     verify_len("ktype", ktype, ncol)?;
     verify_len("ldcum", ldcum, ncol)?;
@@ -331,57 +343,61 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         kctop,
         nlev,
     )?;
-    validate_top_down_fields(
+    validate_top_down_field_ref(
         "diagnose_convective_lfs_batch_with_constants",
+        "p_h",
+        p_h,
+        nlev + 1,
         ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
+        VerticalOrder::HalfLevelPressure,
+    )?;
+    validate_top_down_field_ref(
+        "diagnose_convective_lfs_batch_with_constants",
+        "geom",
+        geom,
+        nlev,
+        ncol,
+        VerticalOrder::Geopotential,
+    )?;
+    validate_top_down_field_ref(
+        "diagnose_convective_lfs_batch_with_constants",
+        "geom_h",
+        geom_h,
+        nlev + 1,
+        ncol,
+        VerticalOrder::Geopotential,
     )?;
 
     let tc = resolve_custom_thermo(constants)?;
     let cc = conv_constants.copied().unwrap_or_default();
     let rcc = ResolvedConvectionConstants::new(cc)?;
 
-    let mut out = ConvectiveLfsBatch {
-        prfl: vec![T::ZERO; ncol],
-        t_d: vec![T::ZERO; n_full],
-        q_d: vec![T::ZERO; n_full],
-        mfd: vec![T::ZERO; n_full],
-        mfd_s: vec![T::ZERO; n_full],
-        mfd_q: vec![T::ZERO; n_full],
-        dmf_dp: vec![T::ZERO; n_full],
-        kdtop: vec![NO_LEVEL_U32; ncol],
-        lddraf: vec![false; ncol],
-    };
     if ncol == 0 {
-        return Ok(out);
+        return Ok(());
     }
 
-    struct LfsTile<'a, T> {
-        prfl: &'a mut [T],
-        t_d: ColTileMut<'a, T>,
-        q_d: ColTileMut<'a, T>,
-        mfd: ColTileMut<'a, T>,
-        mfd_s: ColTileMut<'a, T>,
-        mfd_q: ColTileMut<'a, T>,
-        dmf_dp: ColTileMut<'a, T>,
+    struct LfsTile<'a> {
+        prfl: FloatSliceMut<'a>,
+        t_d: FloatColTileMut<'a>,
+        q_d: FloatColTileMut<'a>,
+        mfd: FloatColTileMut<'a>,
+        mfd_s: FloatColTileMut<'a>,
+        mfd_q: FloatColTileMut<'a>,
+        dmf_dp: FloatColTileMut<'a>,
         kdtop: &'a mut [u32],
         lddraf: &'a mut [bool],
     }
 
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
-    let mut it_prfl = out.prfl.chunks_mut(tile_cols);
-    let mut it_td = split_col_tiles(&mut out.t_d, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_qd = split_col_tiles(&mut out.q_d, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_mfd = split_col_tiles(&mut out.mfd, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_mfds = split_col_tiles(&mut out.mfd_s, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_mfdq = split_col_tiles(&mut out.mfd_q, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_dmfdp = split_col_tiles(&mut out.dmf_dp, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_kdtop = out.kdtop.chunks_mut(tile_cols);
-    let mut it_lddraf = out.lddraf.chunks_mut(tile_cols);
+    let mut it_prfl = prfl_out.split_chunks_mut(tile_cols).into_iter();
+    let mut it_td = split_float_col_tiles(t_d_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qd = split_float_col_tiles(q_d_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfd = split_float_col_tiles(mfd_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfds = split_float_col_tiles(mfd_s_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfdq = split_float_col_tiles(mfd_q_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_dmfdp = split_float_col_tiles(dmf_dp_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_kdtop = kdtop_out.chunks_mut(tile_cols);
+    let mut it_lddraf = lddraf_out.chunks_mut(tile_cols);
 
     let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
     while let (
@@ -418,28 +434,28 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |sc: &mut LfsScratch, mut tile: LfsTile<'_, T>| {
+    let run_tile = |sc: &mut LfsScratch, mut tile: LfsTile<'_>| {
         let j0 = tile.t_d.col_start();
         let width = tile.t_d.width();
         for lj in 0..width {
             let j = j0 + lj;
-            copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
-            copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
-            copy_col_to_f64(t_en, nlev, ncol, j, &mut sc.t_en);
-            copy_col_to_f64(q_sen, nlev, ncol, j, &mut sc.q_sen);
-            copy_col_to_f64(geom, nlev, ncol, j, &mut sc.geom);
-            copy_col_to_f64(geom_h, nlev + 1, ncol, j, &mut sc.geom_h);
-            copy_col_to_f64(p_h, nlev + 1, ncol, j, &mut sc.p_h);
-            copy_col_to_f64(t_u, nlev, ncol, j, &mut sc.t_u);
-            copy_col_to_f64(q_u, nlev, ncol, j, &mut sc.q_u);
+            copy_col_ref_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
+            copy_col_ref_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
+            copy_col_ref_to_f64(t_en, nlev, ncol, j, &mut sc.t_en);
+            copy_col_ref_to_f64(q_sen, nlev, ncol, j, &mut sc.q_sen);
+            copy_col_ref_to_f64(geom, nlev, ncol, j, &mut sc.geom);
+            copy_col_ref_to_f64(geom_h, nlev + 1, ncol, j, &mut sc.geom_h);
+            copy_col_ref_to_f64(p_h, nlev + 1, ncol, j, &mut sc.p_h);
+            copy_col_ref_to_f64(t_u, nlev, ncol, j, &mut sc.t_u);
+            copy_col_ref_to_f64(q_u, nlev, ncol, j, &mut sc.q_u);
 
-            let (prfl_out, kdtop_out, lddraf_out) = cudlfsn_col(
+            let (prfl_v, kdtop_v, lddraf_v) = cudlfsn_col(
                 sc,
                 tc,
                 &rcc,
                 ldphylin,
-                mfub[j].to_f64(),
-                prfl[j].to_f64(),
+                mfub.get_f64(j),
+                prfl_in.get_f64(j),
                 kcbot[j],
                 kctop[j],
                 ktype[j],
@@ -453,9 +469,9 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
             tile.mfd_s.write_col_f64(lj, &sc.mfd_s);
             tile.mfd_q.write_col_f64(lj, &sc.mfd_q);
             tile.dmf_dp.write_col_f64(lj, &sc.dmf_dp);
-            tile.prfl[lj] = T::from_f64(prfl_out);
-            tile.kdtop[lj] = kdtop_out;
-            tile.lddraf[lj] = lddraf_out;
+            tile.prfl.set_f64(lj, prfl_v);
+            tile.kdtop[lj] = kdtop_v;
+            tile.lddraf[lj] = lddraf_v;
         }
     };
     if par {
@@ -469,6 +485,77 @@ pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
         tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
+    Ok(())
+}
+
+/// Diagnose OpenIFS CY50R1 `CUDLFSN` convective level of free sinking (LFS) across `(nlev, ncol)` columns.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_convective_lfs_batch_with_constants<T: FullposFloat>(
+    t_enh: &[T],
+    q_enh: &[T],
+    t_en: &[T],
+    q_sen: &[T],
+    geom: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    t_u: &[T],
+    q_u: &[T],
+    mfub: &[T],
+    prfl: &[T],
+    kcbot: &[u32],
+    kctop: &[u32],
+    ktype: &[u8],
+    ldcum: &[bool],
+    ldphylin: bool,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+    conv_constants: Option<&ConvectionConstants>,
+) -> Result<ConvectiveLfsBatch<T>> {
+    verify_nlev_min("diagnose_convective_lfs_batch_with_constants", nlev, 4)?;
+    let n_full = nlev * ncol;
+    let mut out = ConvectiveLfsBatch {
+        prfl: vec![T::ZERO; ncol],
+        t_d: vec![T::ZERO; n_full],
+        q_d: vec![T::ZERO; n_full],
+        mfd: vec![T::ZERO; n_full],
+        mfd_s: vec![T::ZERO; n_full],
+        mfd_q: vec![T::ZERO; n_full],
+        dmf_dp: vec![T::ZERO; n_full],
+        kdtop: vec![NO_LEVEL_U32; ncol],
+        lddraf: vec![false; ncol],
+    };
+    diagnose_convective_lfs_batch_into_ref(
+        T::as_float_slice(t_enh),
+        T::as_float_slice(q_enh),
+        T::as_float_slice(t_en),
+        T::as_float_slice(q_sen),
+        T::as_float_slice(geom),
+        T::as_float_slice(geom_h),
+        T::as_float_slice(p_h),
+        T::as_float_slice(t_u),
+        T::as_float_slice(q_u),
+        T::as_float_slice(mfub),
+        T::as_float_slice(prfl),
+        kcbot,
+        kctop,
+        ktype,
+        ldcum,
+        ldphylin,
+        nlev,
+        ncol,
+        constants,
+        conv_constants,
+        T::as_float_slice_mut(&mut out.prfl),
+        T::as_float_slice_mut(&mut out.t_d),
+        T::as_float_slice_mut(&mut out.q_d),
+        T::as_float_slice_mut(&mut out.mfd),
+        T::as_float_slice_mut(&mut out.mfd_s),
+        T::as_float_slice_mut(&mut out.mfd_q),
+        T::as_float_slice_mut(&mut out.dmf_dp),
+        &mut out.kdtop,
+        &mut out.lddraf,
+    )?;
     Ok(out)
 }
 
@@ -707,29 +794,40 @@ fn cuddrafn_col(
 
 /// Diagnose OpenIFS CY50R1 `CUDDRAFN` convective downdraft moist descent across
 /// `(nlev, ncol)` top-down columns.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
-    t_enh: &[T],
-    q_enh: &[T],
-    geom: &[T],
-    geom_h: &[T],
-    p_h: &[T],
-    t_d: &[T],
-    q_d: &[T],
-    mfu: &[T],
-    mfd: &[T],
-    mfd_s: &[T],
-    mfd_q: &[T],
-    prfl: &[T],
+fn diagnose_convective_downdraft_batch_into_ref(
+    t_enh: FloatSliceRef<'_>,
+    q_enh: FloatSliceRef<'_>,
+    geom: FloatSliceRef<'_>,
+    geom_h: FloatSliceRef<'_>,
+    p_h: FloatSliceRef<'_>,
+    t_d_in: FloatSliceRef<'_>,
+    q_d_in: FloatSliceRef<'_>,
+    mfu: FloatSliceRef<'_>,
+    mfd_in: FloatSliceRef<'_>,
+    mfd_s_in: FloatSliceRef<'_>,
+    mfd_q_in: FloatSliceRef<'_>,
+    prfl_in: FloatSliceRef<'_>,
     lddraf: &[bool],
-    dmf_dp_in: Option<&[T]>,
+    dmf_dp_in: Option<FloatSliceRef<'_>>,
     njkt3: Option<usize>,
     ldphylin: bool,
     nlev: usize,
     ncol: usize,
     constants: Option<&ThermodynamicConstants>,
     conv_constants: Option<&ConvectionConstants>,
-) -> Result<ConvectiveDowndraftBatch<T>> {
+    prfl_out: FloatSliceMut<'_>,
+    t_d_out: FloatSliceMut<'_>,
+    q_d_out: FloatSliceMut<'_>,
+    mfd_out: FloatSliceMut<'_>,
+    mfd_s_out: FloatSliceMut<'_>,
+    mfd_q_out: FloatSliceMut<'_>,
+    dmf_dp_out: FloatSliceMut<'_>,
+    dmf_de_out: FloatSliceMut<'_>,
+    mfd_de_rate_out: FloatSliceMut<'_>,
+    kine_d_out: FloatSliceMut<'_>,
+) -> Result<()> {
     verify_nlev_min(
         "diagnose_convective_downdraft_batch_with_constants",
         nlev,
@@ -737,25 +835,25 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
     )?;
     let n_full = nlev * ncol;
     let n_half = (nlev + 1) * ncol;
-    verify_all_lens(
+    verify_all_ref_lens(
         &[
             ("t_enh", t_enh),
             ("q_enh", q_enh),
             ("geom", geom),
-            ("t_d", t_d),
-            ("q_d", q_d),
+            ("t_d", t_d_in),
+            ("q_d", q_d_in),
             ("mfu", mfu),
-            ("mfd", mfd),
-            ("mfd_s", mfd_s),
-            ("mfd_q", mfd_q),
+            ("mfd", mfd_in),
+            ("mfd_s", mfd_s_in),
+            ("mfd_q", mfd_q_in),
         ],
         n_full,
     )?;
     if let Some(dp) = dmf_dp_in {
-        verify_len("dmf_dp_in", dp, n_full)?;
+        verify_ref_len("dmf_dp_in", dp, n_full)?;
     }
-    verify_all_lens(&[("geom_h", geom_h), ("p_h", p_h)], n_half)?;
-    verify_len("prfl", prfl, ncol)?;
+    verify_all_ref_lens(&[("geom_h", geom_h), ("p_h", p_h)], n_half)?;
+    verify_ref_len("prfl", prfl_in, ncol)?;
     verify_len("lddraf", lddraf, ncol)?;
     if let Some(j3) = njkt3 {
         if j3 >= nlev {
@@ -764,60 +862,63 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             )));
         }
     }
-    validate_top_down_fields(
+    validate_top_down_field_ref(
         "diagnose_convective_downdraft_batch_with_constants",
+        "p_h",
+        p_h,
+        nlev + 1,
         ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
+        VerticalOrder::HalfLevelPressure,
+    )?;
+    validate_top_down_field_ref(
+        "diagnose_convective_downdraft_batch_with_constants",
+        "geom",
+        geom,
+        nlev,
+        ncol,
+        VerticalOrder::Geopotential,
+    )?;
+    validate_top_down_field_ref(
+        "diagnose_convective_downdraft_batch_with_constants",
+        "geom_h",
+        geom_h,
+        nlev + 1,
+        ncol,
+        VerticalOrder::Geopotential,
     )?;
 
     let tc = resolve_custom_thermo(constants)?;
     let cc = conv_constants.copied().unwrap_or_default();
     let rcc = ResolvedConvectionConstants::new(cc)?;
 
-    let mut out = ConvectiveDowndraftBatch {
-        prfl: vec![T::ZERO; ncol],
-        t_d: vec![T::ZERO; n_full],
-        q_d: vec![T::ZERO; n_full],
-        mfd: vec![T::ZERO; n_full],
-        mfd_s: vec![T::ZERO; n_full],
-        mfd_q: vec![T::ZERO; n_full],
-        dmf_dp: vec![T::ZERO; n_full],
-        dmf_de: vec![T::ZERO; n_full],
-        mfd_de_rate: vec![T::ZERO; n_full],
-        kine_d: vec![T::ZERO; n_full],
-    };
     if ncol == 0 {
-        return Ok(out);
+        return Ok(());
     }
 
-    struct DowndraftTile<'a, T> {
-        prfl: &'a mut [T],
-        t_d: ColTileMut<'a, T>,
-        q_d: ColTileMut<'a, T>,
-        mfd: ColTileMut<'a, T>,
-        mfd_s: ColTileMut<'a, T>,
-        mfd_q: ColTileMut<'a, T>,
-        dmf_dp: ColTileMut<'a, T>,
-        dmf_de: ColTileMut<'a, T>,
-        mfd_de_rate: ColTileMut<'a, T>,
-        kine_d: ColTileMut<'a, T>,
+    struct DowndraftTile<'a> {
+        prfl: FloatSliceMut<'a>,
+        t_d: FloatColTileMut<'a>,
+        q_d: FloatColTileMut<'a>,
+        mfd: FloatColTileMut<'a>,
+        mfd_s: FloatColTileMut<'a>,
+        mfd_q: FloatColTileMut<'a>,
+        dmf_dp: FloatColTileMut<'a>,
+        dmf_de: FloatColTileMut<'a>,
+        mfd_de_rate: FloatColTileMut<'a>,
+        kine_d: FloatColTileMut<'a>,
     }
 
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
-    let mut it_prfl = out.prfl.chunks_mut(tile_cols);
-    let mut it_td = split_col_tiles(&mut out.t_d, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_qd = split_col_tiles(&mut out.q_d, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_mfd = split_col_tiles(&mut out.mfd, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_mfds = split_col_tiles(&mut out.mfd_s, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_mfdq = split_col_tiles(&mut out.mfd_q, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_dmfdp = split_col_tiles(&mut out.dmf_dp, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_dmfde = split_col_tiles(&mut out.dmf_de, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_mfdd_r = split_col_tiles(&mut out.mfd_de_rate, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_kined = split_col_tiles(&mut out.kine_d, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_prfl = prfl_out.split_chunks_mut(tile_cols).into_iter();
+    let mut it_td = split_float_col_tiles(t_d_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qd = split_float_col_tiles(q_d_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfd = split_float_col_tiles(mfd_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfds = split_float_col_tiles(mfd_s_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfdq = split_float_col_tiles(mfd_q_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_dmfdp = split_float_col_tiles(dmf_dp_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_dmfde = split_float_col_tiles(dmf_de_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_mfdd_r = split_float_col_tiles(mfd_de_rate_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_kined = split_float_col_tiles(kine_d_out, nlev, ncol, tile_cols)?.into_iter();
 
     let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
     while let (
@@ -857,39 +958,39 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |sc: &mut DowndraftScratch, mut tile: DowndraftTile<'_, T>| {
+    let run_tile = |sc: &mut DowndraftScratch, mut tile: DowndraftTile<'_>| {
         let j0 = tile.t_d.col_start();
         let width = tile.t_d.width();
         for lj in 0..width {
             let j = j0 + lj;
-            copy_col_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
-            copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
-            copy_col_to_f64(geom, nlev, ncol, j, &mut sc.geom);
-            copy_col_to_f64(geom_h, nlev + 1, ncol, j, &mut sc.geom_h);
-            copy_col_to_f64(p_h, nlev + 1, ncol, j, &mut sc.p_h);
-            copy_col_to_f64(t_d, nlev, ncol, j, &mut sc.t_d);
-            copy_col_to_f64(q_d, nlev, ncol, j, &mut sc.q_d);
-            copy_col_to_f64(mfu, nlev, ncol, j, &mut sc.mfu);
-            copy_col_to_f64(mfd, nlev, ncol, j, &mut sc.mfd);
-            copy_col_to_f64(mfd_s, nlev, ncol, j, &mut sc.mfd_s);
-            copy_col_to_f64(mfd_q, nlev, ncol, j, &mut sc.mfd_q);
+            copy_col_ref_to_f64(t_enh, nlev, ncol, j, &mut sc.t_enh);
+            copy_col_ref_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
+            copy_col_ref_to_f64(geom, nlev, ncol, j, &mut sc.geom);
+            copy_col_ref_to_f64(geom_h, nlev + 1, ncol, j, &mut sc.geom_h);
+            copy_col_ref_to_f64(p_h, nlev + 1, ncol, j, &mut sc.p_h);
+            copy_col_ref_to_f64(t_d_in, nlev, ncol, j, &mut sc.t_d);
+            copy_col_ref_to_f64(q_d_in, nlev, ncol, j, &mut sc.q_d);
+            copy_col_ref_to_f64(mfu, nlev, ncol, j, &mut sc.mfu);
+            copy_col_ref_to_f64(mfd_in, nlev, ncol, j, &mut sc.mfd);
+            copy_col_ref_to_f64(mfd_s_in, nlev, ncol, j, &mut sc.mfd_s);
+            copy_col_ref_to_f64(mfd_q_in, nlev, ncol, j, &mut sc.mfd_q);
             if let Some(dp_in) = dmf_dp_in {
-                copy_col_to_f64(dp_in, nlev, ncol, j, &mut sc.dmf_dp);
+                copy_col_ref_to_f64(dp_in, nlev, ncol, j, &mut sc.dmf_dp);
             } else {
                 sc.dmf_dp.fill(0.0);
             }
 
             let itopde = njkt3
-                .unwrap_or_else(|| njkt_from_half_pressure(p_h, nlev, ncol, j).njkt3)
+                .unwrap_or_else(|| njkt_from_half_pressure_ref(p_h, nlev, ncol, j).njkt3)
                 .min(nlev - 1);
 
-            let prfl_out = cuddrafn_col(
+            let prfl_v = cuddrafn_col(
                 sc,
                 tc,
                 &rcc,
                 ldphylin,
                 lddraf[j],
-                prfl[j].to_f64(),
+                prfl_in.get_f64(j),
                 itopde,
                 nlev,
             );
@@ -903,7 +1004,7 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
             tile.dmf_de.write_col_f64(lj, &sc.dmf_de);
             tile.mfd_de_rate.write_col_f64(lj, &sc.mfd_de_rate);
             tile.kine_d.write_col_f64(lj, &sc.kine_d);
-            tile.prfl[lj] = T::from_f64(prfl_out);
+            tile.prfl.set_f64(lj, prfl_v);
         }
     };
     if par {
@@ -917,6 +1018,82 @@ pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
         tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_convective_downdraft_batch_with_constants<T: FullposFloat>(
+    t_enh: &[T],
+    q_enh: &[T],
+    geom: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    t_d: &[T],
+    q_d: &[T],
+    mfu: &[T],
+    mfd: &[T],
+    mfd_s: &[T],
+    mfd_q: &[T],
+    prfl: &[T],
+    lddraf: &[bool],
+    dmf_dp_in: Option<&[T]>,
+    njkt3: Option<usize>,
+    ldphylin: bool,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+    conv_constants: Option<&ConvectionConstants>,
+) -> Result<ConvectiveDowndraftBatch<T>> {
+    verify_nlev_min(
+        "diagnose_convective_downdraft_batch_with_constants",
+        nlev,
+        3,
+    )?;
+    let n_full = nlev * ncol;
+    let mut out = ConvectiveDowndraftBatch {
+        prfl: vec![T::ZERO; ncol],
+        t_d: vec![T::ZERO; n_full],
+        q_d: vec![T::ZERO; n_full],
+        mfd: vec![T::ZERO; n_full],
+        mfd_s: vec![T::ZERO; n_full],
+        mfd_q: vec![T::ZERO; n_full],
+        dmf_dp: vec![T::ZERO; n_full],
+        dmf_de: vec![T::ZERO; n_full],
+        mfd_de_rate: vec![T::ZERO; n_full],
+        kine_d: vec![T::ZERO; n_full],
+    };
+    diagnose_convective_downdraft_batch_into_ref(
+        T::as_float_slice(t_enh),
+        T::as_float_slice(q_enh),
+        T::as_float_slice(geom),
+        T::as_float_slice(geom_h),
+        T::as_float_slice(p_h),
+        T::as_float_slice(t_d),
+        T::as_float_slice(q_d),
+        T::as_float_slice(mfu),
+        T::as_float_slice(mfd),
+        T::as_float_slice(mfd_s),
+        T::as_float_slice(mfd_q),
+        T::as_float_slice(prfl),
+        lddraf,
+        dmf_dp_in.map(T::as_float_slice),
+        njkt3,
+        ldphylin,
+        nlev,
+        ncol,
+        constants,
+        conv_constants,
+        T::as_float_slice_mut(&mut out.prfl),
+        T::as_float_slice_mut(&mut out.t_d),
+        T::as_float_slice_mut(&mut out.q_d),
+        T::as_float_slice_mut(&mut out.mfd),
+        T::as_float_slice_mut(&mut out.mfd_s),
+        T::as_float_slice_mut(&mut out.mfd_q),
+        T::as_float_slice_mut(&mut out.dmf_dp),
+        T::as_float_slice_mut(&mut out.dmf_de),
+        T::as_float_slice_mut(&mut out.mfd_de_rate),
+        T::as_float_slice_mut(&mut out.kine_d),
+    )?;
     Ok(out)
 }
 
@@ -1247,58 +1424,91 @@ pub struct SimplifiedUpdraftOptions<'a, T> {
     pub ldphylin: bool,
 }
 
-/// Diagnose OpenIFS CY50R1 `CUPDRA` simplified convective updraft plume, cloud base, and
-/// cloud top across `(nlev, ncol)` top-down columns.
+struct SimplifiedUpdraftRefOptions<'a> {
+    l_glac_in: Option<FloatSliceRef<'a>>,
+    q_prcv_in: Option<FloatSliceRef<'a>>,
+    ldcum_in: Option<&'a [bool]>,
+    ldsc_in: Option<&'a [bool]>,
+    kcbot_in: Option<&'a [u32]>,
+    kbotsc_in: Option<&'a [u32]>,
+    kctop_in: Option<&'a [u32]>,
+    kstup_in: Option<&'a [u32]>,
+    k_jkstart: Option<usize>,
+    kindex: Option<usize>,
+    njkt2: Option<usize>,
+    ldrain1d: bool,
+    ldmixs: bool,
+    ldphylin: bool,
+}
+
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
-    q_enh: &[T],
-    geom: &[T],
-    geom_h: &[T],
-    p_h: &[T],
-    q_sen: &[T],
-    s_enh: &[T],
-    t_u: &[T],
-    q_u: &[T],
-    l_u: &[T],
-    wu2_h: &[T],
-    s_uh: &[T],
-    buo_h: &[T],
-    klab: &[u8],
-    llgo_on: &[bool],
-    opts: SimplifiedUpdraftOptions<'_, T>,
+fn diagnose_simplified_updraft_batch_into_ref(
+    q_enh: FloatSliceRef<'_>,
+    geom: FloatSliceRef<'_>,
+    geom_h: FloatSliceRef<'_>,
+    p_h: FloatSliceRef<'_>,
+    q_sen: FloatSliceRef<'_>,
+    s_enh: FloatSliceRef<'_>,
+    t_u_in: FloatSliceRef<'_>,
+    q_u_in: FloatSliceRef<'_>,
+    l_u_in: FloatSliceRef<'_>,
+    wu2_h_in: FloatSliceRef<'_>,
+    s_uh_in: FloatSliceRef<'_>,
+    buo_h_in: FloatSliceRef<'_>,
+    klab_in: &[u8],
+    llgo_on_in: &[bool],
+    opts: SimplifiedUpdraftRefOptions<'_>,
     nlev: usize,
     ncol: usize,
     constants: Option<&ThermodynamicConstants>,
     conv_constants: Option<&ConvectionConstants>,
-) -> Result<SimplifiedUpdraftBatch<T>> {
+    t_u_out: FloatSliceMut<'_>,
+    q_u_out: FloatSliceMut<'_>,
+    l_u_out: FloatSliceMut<'_>,
+    wu2_h_out: FloatSliceMut<'_>,
+    s_uh_out: FloatSliceMut<'_>,
+    buo_h_out: FloatSliceMut<'_>,
+    l_glac_out: FloatSliceMut<'_>,
+    q_prcv_out: FloatSliceMut<'_>,
+    cape_out: FloatSliceMut<'_>,
+    klab_out: &mut [u8],
+    llgo_on_out: &mut [bool],
+    ldcum_out: &mut [bool],
+    ldsc_out: &mut [bool],
+    kcbot_out: &mut [u32],
+    kbotsc_out: &mut [u32],
+    kctop_out: &mut [u32],
+    kstup_out: &mut [u32],
+) -> Result<()> {
     verify_nlev_min("diagnose_simplified_updraft_batch_with_constants", nlev, 3)?;
     let n_full = nlev * ncol;
     let n_half = (nlev + 1) * ncol;
-    verify_all_lens(
+    verify_all_ref_lens(
         &[
             ("q_enh", q_enh),
             ("geom", geom),
             ("q_sen", q_sen),
-            ("t_u", t_u),
-            ("q_u", q_u),
-            ("l_u", l_u),
-            ("wu2_h", wu2_h),
-            ("s_uh", s_uh),
-            ("buo_h", buo_h),
+            ("t_u", t_u_in),
+            ("q_u", q_u_in),
+            ("l_u", l_u_in),
+            ("wu2_h", wu2_h_in),
+            ("s_uh", s_uh_in),
+            ("buo_h", buo_h_in),
         ],
         n_full,
     )?;
-    verify_all_lens(
+    verify_all_ref_lens(
         &[("geom_h", geom_h), ("p_h", p_h), ("s_enh", s_enh)],
         n_half,
     )?;
-    verify_len("klab", klab, n_full)?;
-    verify_len("llgo_on", llgo_on, ncol)?;
+    verify_len("klab", klab_in, n_full)?;
+    verify_len("llgo_on", llgo_on_in, ncol)?;
     if let Some(lg) = opts.l_glac_in {
-        verify_len("l_glac_in", lg, n_full)?;
+        verify_ref_len("l_glac_in", lg, n_full)?;
     }
     if let Some(qp) = opts.q_prcv_in {
-        verify_len("q_prcv_in", qp, n_full)?;
+        verify_ref_len("q_prcv_in", qp, n_full)?;
     }
     for (name, opt) in [("ldcum_in", opts.ldcum_in), ("ldsc_in", opts.ldsc_in)] {
         if let Some(b) = opt {
@@ -1321,14 +1531,29 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             )?;
         }
     }
-    validate_top_down_fields(
+    validate_top_down_field_ref(
         "diagnose_simplified_updraft_batch_with_constants",
+        "p_h",
+        p_h,
+        nlev + 1,
         ncol,
-        &[
-            ("p_h", p_h, nlev + 1, VerticalOrder::HalfLevelPressure),
-            ("geom", geom, nlev, VerticalOrder::Geopotential),
-            ("geom_h", geom_h, nlev + 1, VerticalOrder::Geopotential),
-        ],
+        VerticalOrder::HalfLevelPressure,
+    )?;
+    validate_top_down_field_ref(
+        "diagnose_simplified_updraft_batch_with_constants",
+        "geom",
+        geom,
+        nlev,
+        ncol,
+        VerticalOrder::Geopotential,
+    )?;
+    validate_top_down_field_ref(
+        "diagnose_simplified_updraft_batch_with_constants",
+        "geom_h",
+        geom_h,
+        nlev + 1,
+        ncol,
+        VerticalOrder::Geopotential,
     )?;
 
     let eff_jkstart = opts.k_jkstart.unwrap_or(nlev - 2);
@@ -1357,39 +1582,20 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
     let cc = conv_constants.copied().unwrap_or_default();
     let rcc = ResolvedConvectionConstants::new(cc)?;
 
-    let mut out = SimplifiedUpdraftBatch {
-        t_u: vec![T::ZERO; n_full],
-        q_u: vec![T::ZERO; n_full],
-        l_u: vec![T::ZERO; n_full],
-        wu2_h: vec![T::ZERO; n_full],
-        s_uh: vec![T::ZERO; n_full],
-        buo_h: vec![T::ZERO; n_full],
-        l_glac: vec![T::ZERO; n_full],
-        q_prcv: vec![T::ZERO; n_full],
-        cape: vec![T::ZERO; ncol],
-        klab: vec![0_u8; n_full],
-        llgo_on: vec![false; ncol],
-        ldcum: vec![false; ncol],
-        ldsc: vec![false; ncol],
-        kcbot: vec![NO_LEVEL_U32; ncol],
-        kbotsc: vec![NO_LEVEL_U32; ncol],
-        kctop: vec![NO_LEVEL_U32; ncol],
-        kstup: vec![NO_LEVEL_U32; ncol],
-    };
     if ncol == 0 {
-        return Ok(out);
+        return Ok(());
     }
 
-    struct CupdraTile<'a, T> {
-        t_u: ColTileMut<'a, T>,
-        q_u: ColTileMut<'a, T>,
-        l_u: ColTileMut<'a, T>,
-        wu2_h: ColTileMut<'a, T>,
-        s_uh: ColTileMut<'a, T>,
-        buo_h: ColTileMut<'a, T>,
-        l_glac: ColTileMut<'a, T>,
-        q_prcv: ColTileMut<'a, T>,
-        cape: &'a mut [T],
+    struct CupdraTile<'a> {
+        t_u: FloatColTileMut<'a>,
+        q_u: FloatColTileMut<'a>,
+        l_u: FloatColTileMut<'a>,
+        wu2_h: FloatColTileMut<'a>,
+        s_uh: FloatColTileMut<'a>,
+        buo_h: FloatColTileMut<'a>,
+        l_glac: FloatColTileMut<'a>,
+        q_prcv: FloatColTileMut<'a>,
+        cape: FloatSliceMut<'a>,
         klab: ColTileMut<'a, u8>,
         llgo_on: &'a mut [bool],
         ldcum: &'a mut [bool],
@@ -1401,23 +1607,23 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
     }
 
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(nlev));
-    let mut it_tu = split_col_tiles(&mut out.t_u, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_qu = split_col_tiles(&mut out.q_u, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_lu = split_col_tiles(&mut out.l_u, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_wu2h = split_col_tiles(&mut out.wu2_h, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_suh = split_col_tiles(&mut out.s_uh, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_buoh = split_col_tiles(&mut out.buo_h, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_lglac = split_col_tiles(&mut out.l_glac, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_qprcv = split_col_tiles(&mut out.q_prcv, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_cape = out.cape.chunks_mut(tile_cols);
-    let mut it_klab = split_col_tiles(&mut out.klab, nlev, ncol, tile_cols)?.into_iter();
-    let mut it_llgo = out.llgo_on.chunks_mut(tile_cols);
-    let mut it_ldcum = out.ldcum.chunks_mut(tile_cols);
-    let mut it_ldsc = out.ldsc.chunks_mut(tile_cols);
-    let mut it_kcbot = out.kcbot.chunks_mut(tile_cols);
-    let mut it_kbotsc = out.kbotsc.chunks_mut(tile_cols);
-    let mut it_kctop = out.kctop.chunks_mut(tile_cols);
-    let mut it_kstup = out.kstup.chunks_mut(tile_cols);
+    let mut it_tu = split_float_col_tiles(t_u_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qu = split_float_col_tiles(q_u_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_lu = split_float_col_tiles(l_u_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_wu2h = split_float_col_tiles(wu2_h_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_suh = split_float_col_tiles(s_uh_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_buoh = split_float_col_tiles(buo_h_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_lglac = split_float_col_tiles(l_glac_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_qprcv = split_float_col_tiles(q_prcv_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_cape = cape_out.split_chunks_mut(tile_cols).into_iter();
+    let mut it_klab = split_col_tiles(klab_out, nlev, ncol, tile_cols)?.into_iter();
+    let mut it_llgo = llgo_on_out.chunks_mut(tile_cols);
+    let mut it_ldcum = ldcum_out.chunks_mut(tile_cols);
+    let mut it_ldsc = ldsc_out.chunks_mut(tile_cols);
+    let mut it_kcbot = kcbot_out.chunks_mut(tile_cols);
+    let mut it_kbotsc = kbotsc_out.chunks_mut(tile_cols);
+    let mut it_kctop = kctop_out.chunks_mut(tile_cols);
+    let mut it_kstup = kstup_out.chunks_mut(tile_cols);
 
     let mut tiles = Vec::with_capacity(ncol.div_ceil(tile_cols));
     while let (
@@ -1478,44 +1684,44 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         });
     }
 
-    let run_tile = |sc: &mut CupdraScratch, mut tile: CupdraTile<'_, T>| {
+    let run_tile = |sc: &mut CupdraScratch, mut tile: CupdraTile<'_>| {
         let j0 = tile.t_u.col_start();
         let width = tile.t_u.width();
         for lj in 0..width {
             let j = j0 + lj;
-            copy_col_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
-            copy_col_to_f64(geom, nlev, ncol, j, &mut sc.geom);
-            copy_col_to_f64(geom_h, nlev + 1, ncol, j, &mut sc.geom_h);
-            copy_col_to_f64(p_h, nlev + 1, ncol, j, &mut sc.p_h);
-            copy_col_to_f64(q_sen, nlev, ncol, j, &mut sc.q_sen);
-            copy_col_to_f64(s_enh, nlev + 1, ncol, j, &mut sc.s_enh);
-            copy_col_to_f64(t_u, nlev, ncol, j, &mut sc.t_u);
-            copy_col_to_f64(q_u, nlev, ncol, j, &mut sc.q_u);
-            copy_col_to_f64(l_u, nlev, ncol, j, &mut sc.l_u);
-            copy_col_to_f64(wu2_h, nlev, ncol, j, &mut sc.wu2_h);
-            copy_col_to_f64(s_uh, nlev, ncol, j, &mut sc.s_uh);
-            copy_col_to_f64(buo_h, nlev, ncol, j, &mut sc.buo_h);
+            copy_col_ref_to_f64(q_enh, nlev, ncol, j, &mut sc.q_enh);
+            copy_col_ref_to_f64(geom, nlev, ncol, j, &mut sc.geom);
+            copy_col_ref_to_f64(geom_h, nlev + 1, ncol, j, &mut sc.geom_h);
+            copy_col_ref_to_f64(p_h, nlev + 1, ncol, j, &mut sc.p_h);
+            copy_col_ref_to_f64(q_sen, nlev, ncol, j, &mut sc.q_sen);
+            copy_col_ref_to_f64(s_enh, nlev + 1, ncol, j, &mut sc.s_enh);
+            copy_col_ref_to_f64(t_u_in, nlev, ncol, j, &mut sc.t_u);
+            copy_col_ref_to_f64(q_u_in, nlev, ncol, j, &mut sc.q_u);
+            copy_col_ref_to_f64(l_u_in, nlev, ncol, j, &mut sc.l_u);
+            copy_col_ref_to_f64(wu2_h_in, nlev, ncol, j, &mut sc.wu2_h);
+            copy_col_ref_to_f64(s_uh_in, nlev, ncol, j, &mut sc.s_uh);
+            copy_col_ref_to_f64(buo_h_in, nlev, ncol, j, &mut sc.buo_h);
             if let Some(lg) = opts.l_glac_in {
-                copy_col_to_f64(lg, nlev, ncol, j, &mut sc.l_glac);
+                copy_col_ref_to_f64(lg, nlev, ncol, j, &mut sc.l_glac);
             } else {
                 sc.l_glac.fill(0.0);
             }
             if let Some(qp) = opts.q_prcv_in {
-                copy_col_to_f64(qp, nlev, ncol, j, &mut sc.q_prcv);
+                copy_col_ref_to_f64(qp, nlev, ncol, j, &mut sc.q_prcv);
             } else {
                 sc.q_prcv.fill(0.0);
             }
             for k in 0..nlev {
-                sc.klab[k] = klab[k * ncol + j];
+                sc.klab[k] = klab_in[k * ncol + j];
             }
 
             let jkt2 = opts
                 .njkt2
-                .unwrap_or_else(|| njkt_from_half_pressure(p_h, nlev, ncol, j).njkt2)
+                .unwrap_or_else(|| njkt_from_half_pressure_ref(p_h, nlev, ncol, j).njkt2)
                 .clamp(1, nlev - 1);
 
             let init_state = CupdraColState {
-                llgo_on: llgo_on[j],
+                llgo_on: llgo_on_in[j],
                 ldcum: opts.ldcum_in.is_some_and(|s| s[j]),
                 ldsc: opts.ldsc_in.is_some_and(|s| s[j]),
                 kcbot: opts.kcbot_in.map_or(NO_LEVEL_U32, |s| s[j]),
@@ -1524,7 +1730,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
                 kstup: opts.kstup_in.map_or(NO_LEVEL_U32, |s| s[j]),
             };
 
-            let (cape_out, st_out) = cupdra_col(
+            let (cape_v, st_out) = cupdra_col(
                 sc,
                 tc,
                 &rcc,
@@ -1547,7 +1753,7 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
             tile.l_glac.write_col_f64(lj, &sc.l_glac);
             tile.q_prcv.write_col_f64(lj, &sc.q_prcv);
             tile.klab.write_col(lj, &sc.klab);
-            tile.cape[lj] = T::from_f64(cape_out);
+            tile.cape.set_f64(lj, cape_v);
             tile.llgo_on[lj] = st_out.llgo_on;
             tile.ldcum[lj] = st_out.ldcum;
             tile.ldsc[lj] = st_out.ldsc;
@@ -1568,6 +1774,107 @@ pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
         tiles.into_iter().for_each(|tile| run_tile(&mut sc, tile));
     }
 
+    Ok(())
+}
+
+/// Diagnose OpenIFS CY50R1 `CUPDRA` simplified convective updraft plume, cloud base, and
+/// cloud top across `(nlev, ncol)` top-down columns.
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_simplified_updraft_batch_with_constants<T: FullposFloat>(
+    q_enh: &[T],
+    geom: &[T],
+    geom_h: &[T],
+    p_h: &[T],
+    q_sen: &[T],
+    s_enh: &[T],
+    t_u: &[T],
+    q_u: &[T],
+    l_u: &[T],
+    wu2_h: &[T],
+    s_uh: &[T],
+    buo_h: &[T],
+    klab: &[u8],
+    llgo_on: &[bool],
+    opts: SimplifiedUpdraftOptions<'_, T>,
+    nlev: usize,
+    ncol: usize,
+    constants: Option<&ThermodynamicConstants>,
+    conv_constants: Option<&ConvectionConstants>,
+) -> Result<SimplifiedUpdraftBatch<T>> {
+    verify_nlev_min("diagnose_simplified_updraft_batch_with_constants", nlev, 3)?;
+    let n_full = nlev * ncol;
+    let mut out = SimplifiedUpdraftBatch {
+        t_u: vec![T::ZERO; n_full],
+        q_u: vec![T::ZERO; n_full],
+        l_u: vec![T::ZERO; n_full],
+        wu2_h: vec![T::ZERO; n_full],
+        s_uh: vec![T::ZERO; n_full],
+        buo_h: vec![T::ZERO; n_full],
+        l_glac: vec![T::ZERO; n_full],
+        q_prcv: vec![T::ZERO; n_full],
+        cape: vec![T::ZERO; ncol],
+        klab: vec![0_u8; n_full],
+        llgo_on: vec![false; ncol],
+        ldcum: vec![false; ncol],
+        ldsc: vec![false; ncol],
+        kcbot: vec![NO_LEVEL_U32; ncol],
+        kbotsc: vec![NO_LEVEL_U32; ncol],
+        kctop: vec![NO_LEVEL_U32; ncol],
+        kstup: vec![NO_LEVEL_U32; ncol],
+    };
+    diagnose_simplified_updraft_batch_into_ref(
+        T::as_float_slice(q_enh),
+        T::as_float_slice(geom),
+        T::as_float_slice(geom_h),
+        T::as_float_slice(p_h),
+        T::as_float_slice(q_sen),
+        T::as_float_slice(s_enh),
+        T::as_float_slice(t_u),
+        T::as_float_slice(q_u),
+        T::as_float_slice(l_u),
+        T::as_float_slice(wu2_h),
+        T::as_float_slice(s_uh),
+        T::as_float_slice(buo_h),
+        klab,
+        llgo_on,
+        SimplifiedUpdraftRefOptions {
+            l_glac_in: opts.l_glac_in.map(T::as_float_slice),
+            q_prcv_in: opts.q_prcv_in.map(T::as_float_slice),
+            ldcum_in: opts.ldcum_in,
+            ldsc_in: opts.ldsc_in,
+            kcbot_in: opts.kcbot_in,
+            kbotsc_in: opts.kbotsc_in,
+            kctop_in: opts.kctop_in,
+            kstup_in: opts.kstup_in,
+            k_jkstart: opts.k_jkstart,
+            kindex: opts.kindex,
+            njkt2: opts.njkt2,
+            ldrain1d: opts.ldrain1d,
+            ldmixs: opts.ldmixs,
+            ldphylin: opts.ldphylin,
+        },
+        nlev,
+        ncol,
+        constants,
+        conv_constants,
+        T::as_float_slice_mut(&mut out.t_u),
+        T::as_float_slice_mut(&mut out.q_u),
+        T::as_float_slice_mut(&mut out.l_u),
+        T::as_float_slice_mut(&mut out.wu2_h),
+        T::as_float_slice_mut(&mut out.s_uh),
+        T::as_float_slice_mut(&mut out.buo_h),
+        T::as_float_slice_mut(&mut out.l_glac),
+        T::as_float_slice_mut(&mut out.q_prcv),
+        T::as_float_slice_mut(&mut out.cape),
+        &mut out.klab,
+        &mut out.llgo_on,
+        &mut out.ldcum,
+        &mut out.ldsc,
+        &mut out.kcbot,
+        &mut out.kbotsc,
+        &mut out.kctop,
+        &mut out.kstup,
+    )?;
     Ok(out)
 }
 

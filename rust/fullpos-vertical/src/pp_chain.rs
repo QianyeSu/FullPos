@@ -120,76 +120,21 @@ impl PpExtrapConfig {
 
 /// Type-erased read-only float slice (`f32` or `f64`) at kernel boundaries so Rayon tile kernels
 /// compile once for `f64` instead of monomorphizing across `T = f32 / f64`.
-#[derive(Clone, Copy)]
-pub(crate) enum FloatSlice<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-}
-
-impl<'a> FloatSlice<'a> {
-    #[inline]
-    pub(crate) fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
-        match T::as_float_slice(slice) {
-            fullpos_core::FloatSliceRef::F32(s) => Self::F32(s),
-            fullpos_core::FloatSliceRef::F64(s) => Self::F64(s),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn len(self) -> usize {
-        match self {
-            Self::F32(s) => s.len(),
-            Self::F64(s) => s.len(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_f32(self) -> bool {
-        matches!(self, Self::F32(_))
-    }
-
-    #[inline]
-    pub(crate) fn get_f64(self, idx: usize) -> f64 {
-        match self {
-            Self::F32(s) => f64::from(s[idx]),
-            Self::F64(s) => s[idx],
-        }
-    }
-
-    /// Borrow `&[f64]` zero-copy when `F64`, or widen `range` into `scratch[..len]` when `F32`.
-    #[inline]
-    pub(crate) fn read_f64<'s>(
-        self,
-        range: std::ops::Range<usize>,
-        scratch: &'s mut [f64],
-    ) -> &'s [f64]
-    where
-        'a: 's,
-    {
-        match self {
-            Self::F64(s) => &s[range],
-            Self::F32(s) => {
-                let src = &s[range];
-                let dst = &mut scratch[..src.len()];
-                for (d, &v) in dst.iter_mut().zip(src.iter()) {
-                    *d = f64::from(v);
-                }
-                dst
-            }
-        }
-    }
-
-    pub(crate) fn to_out_buf(self) -> FloatOutBuf {
-        match self {
-            Self::F32(s) => FloatOutBuf::F32(s.to_vec()),
-            Self::F64(s) => FloatOutBuf::F64(s.to_vec()),
-        }
-    }
-}
+pub(crate) type FloatSlice<'a> = fullpos_core::FloatSliceRef<'a>;
 
 pub(crate) enum FloatOutBuf {
     F32(Vec<f32>),
     F64(Vec<f64>),
+}
+
+impl FloatOutBuf {
+    #[inline]
+    pub(crate) fn from_slice_ref(s: FloatSlice<'_>) -> Self {
+        match s {
+            FloatSlice::F32(v) => Self::F32(v.to_vec()),
+            FloatSlice::F64(v) => Self::F64(v.to_vec()),
+        }
+    }
 }
 
 pub(crate) enum FloatOutSlice<'a> {
@@ -233,34 +178,37 @@ impl FloatOutBuf {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn for_each_chunk_mut(
         &mut self,
         chunk_elems: usize,
         par: bool,
         f: impl Fn(usize, FloatOutSlice<'_>) -> Result<()> + Sync,
     ) -> Result<()> {
-        match self {
-            Self::F32(v) => {
-                if par {
-                    v.par_chunks_mut(chunk_elems)
-                        .enumerate()
-                        .try_for_each(|(idx, c)| f(idx, FloatOutSlice::F32(c)))
-                } else {
-                    f(0, FloatOutSlice::F32(v))
-                }
-            }
-            Self::F64(v) => {
-                if par {
-                    v.par_chunks_mut(chunk_elems)
-                        .enumerate()
-                        .try_for_each(|(idx, c)| f(idx, FloatOutSlice::F64(c)))
-                } else {
-                    f(0, FloatOutSlice::F64(v))
-                }
-            }
-        }
+        self.for_each_chunk_mut_dyn(chunk_elems, par, &f)
     }
 
+    #[inline(never)]
+    fn for_each_chunk_mut_dyn(
+        &mut self,
+        chunk_elems: usize,
+        par: bool,
+        f: &(dyn Fn(usize, FloatOutSlice<'_>) -> Result<()> + Sync),
+    ) -> Result<()> {
+        if !par {
+            return f(0, self.as_mut_slice());
+        }
+        let chunks: Vec<FloatOutSlice<'_>> = match self {
+            Self::F32(v) => v.chunks_mut(chunk_elems).map(FloatOutSlice::F32).collect(),
+            Self::F64(v) => v.chunks_mut(chunk_elems).map(FloatOutSlice::F64).collect(),
+        };
+        chunks
+            .into_par_iter()
+            .enumerate()
+            .try_for_each(|(idx, c)| f(idx, c))
+    }
+
+    #[inline(always)]
     pub(crate) fn for_each_pair_chunk_mut(
         u: &mut Self,
         v: &mut Self,
@@ -268,33 +216,33 @@ impl FloatOutBuf {
         par: bool,
         f: impl Fn(usize, FloatOutSlice<'_>, FloatOutSlice<'_>) -> Result<()> + Sync,
     ) -> Result<()> {
-        match (u, v) {
-            (Self::F32(uo), Self::F32(vo)) => {
-                if par {
-                    uo.par_chunks_mut(chunk_elems)
-                        .zip(vo.par_chunks_mut(chunk_elems))
-                        .enumerate()
-                        .try_for_each(|(idx, (uc, vc))| {
-                            f(idx, FloatOutSlice::F32(uc), FloatOutSlice::F32(vc))
-                        })
-                } else {
-                    f(0, FloatOutSlice::F32(uo), FloatOutSlice::F32(vo))
-                }
-            }
-            (Self::F64(uo), Self::F64(vo)) => {
-                if par {
-                    uo.par_chunks_mut(chunk_elems)
-                        .zip(vo.par_chunks_mut(chunk_elems))
-                        .enumerate()
-                        .try_for_each(|(idx, (uc, vc))| {
-                            f(idx, FloatOutSlice::F64(uc), FloatOutSlice::F64(vc))
-                        })
-                } else {
-                    f(0, FloatOutSlice::F64(uo), FloatOutSlice::F64(vo))
-                }
-            }
-            _ => unreachable!("mismatched FloatOutBuf variants"),
+        Self::for_each_pair_chunk_mut_dyn(u, v, chunk_elems, par, &f)
+    }
+
+    #[inline(never)]
+    fn for_each_pair_chunk_mut_dyn(
+        u: &mut Self,
+        v: &mut Self,
+        chunk_elems: usize,
+        par: bool,
+        f: &(dyn Fn(usize, FloatOutSlice<'_>, FloatOutSlice<'_>) -> Result<()> + Sync),
+    ) -> Result<()> {
+        if !par {
+            return f(0, u.as_mut_slice(), v.as_mut_slice());
         }
+        let u_chunks: Vec<FloatOutSlice<'_>> = match u {
+            Self::F32(uo) => uo.chunks_mut(chunk_elems).map(FloatOutSlice::F32).collect(),
+            Self::F64(uo) => uo.chunks_mut(chunk_elems).map(FloatOutSlice::F64).collect(),
+        };
+        let v_chunks: Vec<FloatOutSlice<'_>> = match v {
+            Self::F32(vo) => vo.chunks_mut(chunk_elems).map(FloatOutSlice::F32).collect(),
+            Self::F64(vo) => vo.chunks_mut(chunk_elems).map(FloatOutSlice::F64).collect(),
+        };
+        u_chunks
+            .into_par_iter()
+            .zip(v_chunks.into_par_iter())
+            .enumerate()
+            .try_for_each(|(idx, (uc, vc))| f(idx, uc, vc))
     }
 }
 
@@ -3946,7 +3894,7 @@ fn hybrid_pressure_ppq_erased(
     }
     if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
         let (_core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
-        let mut out = values.to_out_buf();
+        let mut out = FloatOutBuf::from_slice_ref(values);
         if has_invalid_ps {
             mask_invalid_ps_identity_buf(&mut out, ps, nlev);
         }
@@ -4111,7 +4059,7 @@ fn hybrid_pressure_ppt_erased(
     }
     if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
         let (_core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
-        let mut out = values.to_out_buf();
+        let mut out = FloatOutBuf::from_slice_ref(values);
         if has_invalid_ps {
             mask_invalid_ps_identity_buf(&mut out, ps, nlev);
         }
@@ -4156,8 +4104,8 @@ fn hybrid_pressure_ppuv_erased(
     }
     if is_identity_hybrid_grid(ak, bk, target_ak, target_bk) {
         let (_core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
-        let mut u_out = u.to_out_buf();
-        let mut v_out = v.to_out_buf();
+        let mut u_out = FloatOutBuf::from_slice_ref(u);
+        let mut v_out = FloatOutBuf::from_slice_ref(v);
         if has_invalid_ps {
             mask_invalid_ps_identity_buf(&mut u_out, ps, nlev);
             mask_invalid_ps_identity_buf(&mut v_out, ps, nlev);

@@ -14,11 +14,13 @@
 
 use fullpos_core::constants::{RA, RDAYI, RNAVO, RPI};
 use fullpos_core::streaming::{
-    ensure_not_consumed, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
-    STREAM_TILE_COLS,
+    ensure_not_consumed, StackScratchBuf, StreamDirection, StreamingAccumulator,
+    StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
-use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
+use fullpos_core::{
+    split_col_tiles, ColTileMut, FloatSliceRef, FullposError, FullposFloat, Result,
+};
 use rayon::prelude::*;
 
 use crate::execution::{
@@ -335,10 +337,8 @@ impl LightningColState {
     }
 }
 
-/// Bottom-up `O(ncol)` streaming accumulator for ECMWF OpenIFS CY49R1 `CULIGHT`
-/// lightning flash density (`NLIMODE = 1..=8`).
 #[derive(Debug, Clone)]
-pub struct StreamingLightningAccumulator<T: FullposFloat> {
+struct LightningStreamCore {
     nlev: usize,
     ncol: usize,
     mode: LightningMode,
@@ -355,20 +355,18 @@ pub struct StreamingLightningAccumulator<T: FullposFloat> {
     last_geoh: Vec<f64>,
     last_geof: Vec<f64>,
     cols: Vec<LightningColState>,
-    _marker: core::marker::PhantomData<T>,
 }
 
-impl<T: FullposFloat> StreamingLightningAccumulator<T> {
-    /// Construct a new [`StreamDirection::BottomUp`] lightning flash accumulator.
+impl LightningStreamCore {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    fn new_ref(
         nlev: usize,
         ncol: usize,
         mode: LightningMode,
-        p_sfc: &[T],
-        geoh_sfc: &[T],
-        pgaw: &[T],
-        cape: &[T],
+        p_sfc: FloatSliceRef<'_>,
+        geoh_sfc: FloatSliceRef<'_>,
+        pgaw: FloatSliceRef<'_>,
+        cape: FloatSliceRef<'_>,
         ldcum: &[bool],
         ldland: &[bool],
         kcbot: &[u32],
@@ -377,15 +375,19 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
         conv_constants: Option<&ConvectionConstants>,
     ) -> Result<Self> {
         verify_nlev_min("StreamingLightningAccumulator::new", nlev, 1)?;
-        verify_all_lens(
-            &[
-                ("p_sfc", p_sfc),
-                ("geoh_sfc", geoh_sfc),
-                ("pgaw", pgaw),
-                ("cape", cape),
-            ],
-            ncol,
-        )?;
+        for &(name, s) in &[
+            ("p_sfc", p_sfc),
+            ("geoh_sfc", geoh_sfc),
+            ("pgaw", pgaw),
+            ("cape", cape),
+        ] {
+            if s.len() != ncol {
+                return Err(FullposError::InvalidArgument(format!(
+                    "expected {name} length {ncol}, got {}",
+                    s.len()
+                )));
+            }
+        }
         verify_all_lens(&[("ldcum", ldcum), ("ldland", ldland)], ncol)?;
         verify_all_lens(&[("kcbot", kcbot), ("kctop", kctop)], ncol)?;
         validate_level_bounds(
@@ -405,10 +407,10 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
         let cols: Vec<LightningColState> = (0..ncol)
             .map(|j| {
                 LightningColState::init(
-                    pgaw[j].to_f64(),
-                    cape[j].to_f64(),
-                    p_sfc[j].to_f64(),
-                    geoh_sfc[j].to_f64(),
+                    pgaw.get_f64(j),
+                    cape.get_f64(j),
+                    p_sfc.get_f64(j),
+                    geoh_sfc.get_f64(j),
                     ldcum[j],
                     ldland[j],
                     kcbot[j],
@@ -417,10 +419,9 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             })
             .collect();
         let done_count = cols.iter().filter(|c| c.done != 0).count();
-        let p_sfc_init: Vec<f64> = p_sfc
-            .iter()
-            .map(|v| {
-                let p = v.to_f64();
+        let p_sfc_init: Vec<f64> = (0..ncol)
+            .map(|j| {
+                let p = p_sfc.get_f64(j);
                 if p.is_finite() && p > 0.0 {
                     p
                 } else {
@@ -428,7 +429,7 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
                 }
             })
             .collect();
-        let geoh_sfc_init: Vec<f64> = geoh_sfc.iter().map(|v| v.to_f64()).collect();
+        let geoh_sfc_init: Vec<f64> = (0..ncol).map(|j| geoh_sfc.get_f64(j)).collect();
 
         Ok(Self {
             nlev,
@@ -447,58 +448,28 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             p_sfc_init,
             geoh_sfc_init,
             cols,
-            _marker: core::marker::PhantomData,
         })
     }
 
-    /// Return the vertical ingestion direction (`StreamDirection::BottomUp`).
     #[inline]
-    pub const fn direction(&self) -> StreamDirection {
-        StreamDirection::BottomUp
-    }
-
-    /// Return total vertical level count `nlev`.
-    #[inline]
-    pub const fn nlev(&self) -> usize {
-        self.nlev
-    }
-
-    /// Return horizontal column count `ncol`.
-    #[inline]
-    pub const fn ncol(&self) -> usize {
-        self.ncol
-    }
-
-    /// Return the configured [`LightningMode`] (`NLIMODE = 1..=8`).
-    #[inline]
-    pub const fn mode(&self) -> LightningMode {
-        self.mode
-    }
-
-    /// Return `true` when all columns have finished or `ncol == 0`.
-    #[inline]
-    pub fn all_done(&self) -> bool {
+    fn all_done(&self) -> bool {
         self.ncol == 0 || self.done_count >= self.ncol
     }
 
-    /// Ingest a contiguous vertical chunk `[k_start, k_stop)` in bottom-up order
-    /// (`k_stop == nlev` on the first chunk down to `k_start == 0`).
-    ///
-    /// Returns `Ok(true)` once all columns have finished (permitting early exit on
-    /// remaining upper chunks when `mode >= 6` or no active convection remains).
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub fn feed_chunk(
+    fn feed_chunk_ref(
         &mut self,
-        p: &[T],
-        t: &[T],
-        plu: &[T],
-        pmfu: &[T],
-        p_half_top: &[T],
-        geoh_top: &[T],
-        geof: &[T],
-        pfplcl_bot: &[T],
-        pfplcn_bot: &[T],
-        pqpfroz: Option<&[T]>,
+        p: FloatSliceRef<'_>,
+        t: FloatSliceRef<'_>,
+        plu: FloatSliceRef<'_>,
+        pmfu: FloatSliceRef<'_>,
+        p_half_top: FloatSliceRef<'_>,
+        geoh_top: FloatSliceRef<'_>,
+        geof: FloatSliceRef<'_>,
+        pfplcl_bot: FloatSliceRef<'_>,
+        pfplcn_bot: FloatSliceRef<'_>,
+        pqpfroz: Option<FloatSliceRef<'_>>,
         k_start: usize,
         k_stop: usize,
     ) -> Result<bool> {
@@ -521,22 +492,31 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
                 "StreamingLightningAccumulator::feed_chunk: chunk size overflow".to_string(),
             )
         })?;
-        verify_all_lens(
-            &[
-                ("p", p),
-                ("t", t),
-                ("plu", plu),
-                ("pmfu", pmfu),
-                ("p_half_top", p_half_top),
-                ("geoh_top", geoh_top),
-                ("geof", geof),
-                ("pfplcl_bot", pfplcl_bot),
-                ("pfplcn_bot", pfplcn_bot),
-            ],
-            expected_len,
-        )?;
+        for &(name, s) in &[
+            ("p", p),
+            ("t", t),
+            ("plu", plu),
+            ("pmfu", pmfu),
+            ("p_half_top", p_half_top),
+            ("geoh_top", geoh_top),
+            ("geof", geof),
+            ("pfplcl_bot", pfplcl_bot),
+            ("pfplcn_bot", pfplcn_bot),
+        ] {
+            if s.len() != expected_len {
+                return Err(FullposError::InvalidArgument(format!(
+                    "expected {name} length {expected_len}, got {}",
+                    s.len()
+                )));
+            }
+        }
         if let Some(qpf) = pqpfroz {
-            verify_len("pqpfroz", qpf, expected_len)?;
+            if qpf.len() != expected_len {
+                return Err(FullposError::InvalidArgument(format!(
+                    "expected pqpfroz length {expected_len}, got {}",
+                    qpf.len()
+                )));
+            }
         }
 
         if self.mode == LightningMode::Lopez2016 && !self.lmfpen && pqpfroz.is_none() {
@@ -601,7 +581,7 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
             |tc, cc| {
                 macro_rules! run_mode {
                     ($m:expr) => {
-                        feed_lightning_mode::<$m, true, _, _, T>(
+                        feed_lightning_mode::<$m, true, _, _>(
                             &mut self.cols,
                             self.nlev,
                             self.ncol,
@@ -620,7 +600,7 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
                     LightningMode::Meijer2001 => run_mode!(4),
                     LightningMode::PriceRind1993 => run_mode!(5),
                     LightningMode::Lopez2016 if cc.lmfpen() => run_mode!(6),
-                    LightningMode::Lopez2016 => feed_lightning_mode::<6, false, _, _, T>(
+                    LightningMode::Lopez2016 => feed_lightning_mode::<6, false, _, _>(
                         &mut self.cols,
                         self.nlev,
                         self.ncol,
@@ -638,19 +618,243 @@ impl<T: FullposFloat> StreamingLightningAccumulator<T> {
         self.done_count += newly_done;
         Ok(self.all_done())
     }
+
+    fn reset(&mut self) {
+        self.expected_k_stop = self.nlev;
+        self.consumed = false;
+        self.done_count = 0;
+        self.last_p.fill(f64::NAN);
+        self.last_p_half.copy_from_slice(&self.p_sfc_init);
+        self.last_geoh.copy_from_slice(&self.geoh_sfc_init);
+        self.last_geof.fill(f64::NAN);
+        for c in &mut self.cols {
+            c.reset_col();
+            self.done_count += c.done as usize;
+        }
+    }
 }
 
-struct ChunkSlices<'a, T> {
-    p: &'a [T],
-    t: &'a [T],
-    plu: &'a [T],
-    pmfu: &'a [T],
-    p_half_top: &'a [T],
-    geoh_top: &'a [T],
-    geof: &'a [T],
-    pfplcl_bot: &'a [T],
-    pfplcn_bot: &'a [T],
-    pqpfroz: Option<&'a [T]>,
+/// Bottom-up `O(ncol)` streaming accumulator for ECMWF OpenIFS CY49R1 `CULIGHT`
+/// lightning flash density (`NLIMODE = 1..=8`).
+#[derive(Debug, Clone)]
+pub struct StreamingLightningAccumulator<T: FullposFloat> {
+    core: LightningStreamCore,
+    _marker: core::marker::PhantomData<T>,
+}
+
+impl<T: FullposFloat> StreamingLightningAccumulator<T> {
+    /// Construct a new [`StreamDirection::BottomUp`] lightning flash accumulator.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn new(
+        nlev: usize,
+        ncol: usize,
+        mode: LightningMode,
+        p_sfc: &[T],
+        geoh_sfc: &[T],
+        pgaw: &[T],
+        cape: &[T],
+        ldcum: &[bool],
+        ldland: &[bool],
+        kcbot: &[u32],
+        kctop: &[u32],
+        constants: Option<&ThermodynamicConstants>,
+        conv_constants: Option<&ConvectionConstants>,
+    ) -> Result<Self> {
+        Ok(Self {
+            core: LightningStreamCore::new_ref(
+                nlev,
+                ncol,
+                mode,
+                T::as_float_slice(p_sfc),
+                T::as_float_slice(geoh_sfc),
+                T::as_float_slice(pgaw),
+                T::as_float_slice(cape),
+                ldcum,
+                ldland,
+                kcbot,
+                kctop,
+                constants,
+                conv_constants,
+            )?,
+            _marker: core::marker::PhantomData,
+        })
+    }
+
+    /// Return the vertical ingestion direction (`StreamDirection::BottomUp`).
+    #[inline]
+    pub const fn direction(&self) -> StreamDirection {
+        StreamDirection::BottomUp
+    }
+
+    /// Return total vertical level count `nlev`.
+    #[inline]
+    pub const fn nlev(&self) -> usize {
+        self.core.nlev
+    }
+
+    /// Return horizontal column count `ncol`.
+    #[inline]
+    pub const fn ncol(&self) -> usize {
+        self.core.ncol
+    }
+
+    /// Return the configured [`LightningMode`] (`NLIMODE = 1..=8`).
+    #[inline]
+    pub const fn mode(&self) -> LightningMode {
+        self.core.mode
+    }
+
+    /// Return `true` when all columns have finished or `ncol == 0`.
+    #[inline]
+    pub fn all_done(&self) -> bool {
+        self.core.all_done()
+    }
+
+    /// Ingest a contiguous vertical chunk `[k_start, k_stop)` in bottom-up order
+    /// (`k_stop == nlev` on the first chunk down to `k_start == 0`).
+    ///
+    /// Returns `Ok(true)` once all columns have finished (permitting early exit on
+    /// remaining upper chunks when `mode >= 6` or no active convection remains).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn feed_chunk(
+        &mut self,
+        p: &[T],
+        t: &[T],
+        plu: &[T],
+        pmfu: &[T],
+        p_half_top: &[T],
+        geoh_top: &[T],
+        geof: &[T],
+        pfplcl_bot: &[T],
+        pfplcn_bot: &[T],
+        pqpfroz: Option<&[T]>,
+        k_start: usize,
+        k_stop: usize,
+    ) -> Result<bool> {
+        self.core.feed_chunk_ref(
+            T::as_float_slice(p),
+            T::as_float_slice(t),
+            T::as_float_slice(plu),
+            T::as_float_slice(pmfu),
+            T::as_float_slice(p_half_top),
+            T::as_float_slice(geoh_top),
+            T::as_float_slice(geof),
+            T::as_float_slice(pfplcl_bot),
+            T::as_float_slice(pfplcn_bot),
+            pqpfroz.map(T::as_float_slice),
+            k_start,
+            k_stop,
+        )
+    }
+
+    /// Precision-erased variant of [`Self::feed_chunk`] accepting [`FloatSliceRef`] views.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub fn feed_chunk_ref(
+        &mut self,
+        p: FloatSliceRef<'_>,
+        t: FloatSliceRef<'_>,
+        plu: FloatSliceRef<'_>,
+        pmfu: FloatSliceRef<'_>,
+        p_half_top: FloatSliceRef<'_>,
+        geoh_top: FloatSliceRef<'_>,
+        geof: FloatSliceRef<'_>,
+        pfplcl_bot: FloatSliceRef<'_>,
+        pfplcn_bot: FloatSliceRef<'_>,
+        pqpfroz: Option<FloatSliceRef<'_>>,
+        k_start: usize,
+        k_stop: usize,
+    ) -> Result<bool> {
+        self.core.feed_chunk_ref(
+            p, t, plu, pmfu, p_half_top, geoh_top, geof, pfplcl_bot, pfplcn_bot, pqpfroz, k_start,
+            k_stop,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChunkSlices<'a> {
+    p: FloatSliceRef<'a>,
+    t: FloatSliceRef<'a>,
+    plu: FloatSliceRef<'a>,
+    pmfu: FloatSliceRef<'a>,
+    p_half_top: FloatSliceRef<'a>,
+    geoh_top: FloatSliceRef<'a>,
+    geof: FloatSliceRef<'a>,
+    pfplcl_bot: FloatSliceRef<'a>,
+    pfplcn_bot: FloatSliceRef<'a>,
+    pqpfroz: Option<FloatSliceRef<'a>>,
+}
+
+struct LightningRowBufs {
+    p: StackScratchBuf<STREAM_TILE_COLS>,
+    t: StackScratchBuf<STREAM_TILE_COLS>,
+    plu: StackScratchBuf<STREAM_TILE_COLS>,
+    pmfu: StackScratchBuf<STREAM_TILE_COLS>,
+    ph: StackScratchBuf<STREAM_TILE_COLS>,
+    gh: StackScratchBuf<STREAM_TILE_COLS>,
+    gf: StackScratchBuf<STREAM_TILE_COLS>,
+    pr: StackScratchBuf<STREAM_TILE_COLS>,
+    ps: StackScratchBuf<STREAM_TILE_COLS>,
+    qpf: StackScratchBuf<STREAM_TILE_COLS>,
+}
+
+impl LightningRowBufs {
+    fn new() -> Self {
+        Self {
+            p: StackScratchBuf::new(),
+            t: StackScratchBuf::new(),
+            plu: StackScratchBuf::new(),
+            pmfu: StackScratchBuf::new(),
+            ph: StackScratchBuf::new(),
+            gh: StackScratchBuf::new(),
+            gf: StackScratchBuf::new(),
+            pr: StackScratchBuf::new(),
+            ps: StackScratchBuf::new(),
+            qpf: StackScratchBuf::new(),
+        }
+    }
+}
+
+struct LightningRowRefs<'a> {
+    p: &'a [f64],
+    t: &'a [f64],
+    plu: &'a [f64],
+    pmfu: &'a [f64],
+    ph: &'a [f64],
+    gh: &'a [f64],
+    gf: &'a [f64],
+    pr: &'a [f64],
+    ps: &'a [f64],
+    qpf: Option<&'a [f64]>,
+}
+
+#[inline(never)]
+fn read_lightning_row<'a>(
+    s: ChunkSlices<'a>,
+    base: usize,
+    w: usize,
+    need_qpf: bool,
+    bufs: &'a mut LightningRowBufs,
+) -> LightningRowRefs<'a> {
+    LightningRowRefs {
+        p: s.p.read_slice_f64(base, w, &mut bufs.p),
+        t: s.t.read_slice_f64(base, w, &mut bufs.t),
+        plu: s.plu.read_slice_f64(base, w, &mut bufs.plu),
+        pmfu: s.pmfu.read_slice_f64(base, w, &mut bufs.pmfu),
+        ph: s.p_half_top.read_slice_f64(base, w, &mut bufs.ph),
+        gh: s.geoh_top.read_slice_f64(base, w, &mut bufs.gh),
+        gf: s.geof.read_slice_f64(base, w, &mut bufs.gf),
+        pr: s.pfplcl_bot.read_slice_f64(base, w, &mut bufs.pr),
+        ps: s.pfplcn_bot.read_slice_f64(base, w, &mut bufs.ps),
+        qpf: if need_qpf {
+            s.pqpfroz.map(|q| q.read_slice_f64(base, w, &mut bufs.qpf))
+        } else {
+            None
+        },
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -659,12 +863,11 @@ fn feed_lightning_mode<
     const LMFPEN: bool,
     C: ThermoConstSource,
     K: ConvectionConstSource,
-    T: FullposFloat,
 >(
     cols: &mut [LightningColState],
     nlev: usize,
     ncol: usize,
-    s: ChunkSlices<'_, T>,
+    s: ChunkSlices<'_>,
     k_start: usize,
     chunk_levels: usize,
     tc: C,
@@ -681,33 +884,40 @@ fn feed_lightning_mode<
     let (par, tile_cols) = adaptive_tile_plan(ncol, ncol.saturating_mul(chunk_levels));
     let run_tile = |(tile_idx, cols_tile): (usize, &mut [LightningColState])| -> usize {
         let start = tile_idx * tile_cols;
+        let w = cols_tile.len();
+        let mut active_in_tile = cols_tile.iter().filter(|c| c.done == 0).count();
+        if active_in_tile == 0 {
+            return 0;
+        }
         let mut tile_done = 0usize;
+        let mut bufs = LightningRowBufs::new();
+
         for lk in (0..chunk_levels).rev() {
+            if active_in_tile == 0 {
+                break;
+            }
             let k_glob = k_start + lk;
-            let row_off = lk * ncol;
+            let base = lk * ncol + start;
+            let row = read_lightning_row(s, base, w, MODE == 6 && !LMFPEN, &mut bufs);
+            let p_row = row.p;
+            let t_row = row.t;
+            let plu_row = row.plu;
+            let pmfu_row = row.pmfu;
+            let ph_row = row.ph;
+            let gh_row = row.gh;
+            let gf_row = row.gf;
+            let pr_row = row.pr;
+            let ps_row = row.ps;
+            let qpf_row = row.qpf;
+
             for (lj, c) in cols_tile.iter_mut().enumerate() {
-                let j = start + lj;
                 if c.done != 0 {
                     continue;
                 }
-                let idx = row_off + j;
-                let (pk, tk, pluk, pmfuk) = (
-                    s.p[idx].to_f64(),
-                    s.t[idx].to_f64(),
-                    s.plu[idx].to_f64(),
-                    s.pmfu[idx].to_f64(),
-                );
-                let (ph_top, gh_top, gf) = (
-                    s.p_half_top[idx].to_f64(),
-                    s.geoh_top[idx].to_f64(),
-                    s.geof[idx].to_f64(),
-                );
-                let (pr_bot, ps_bot) = (s.pfplcl_bot[idx].to_f64(), s.pfplcn_bot[idx].to_f64());
-                let qpf_k = if MODE == 6 && !LMFPEN {
-                    s.pqpfroz.map_or(0.0, |q| q[idx].to_f64())
-                } else {
-                    0.0
-                };
+                let (pk, tk, pluk, pmfuk) = (p_row[lj], t_row[lj], plu_row[lj], pmfu_row[lj]);
+                let (ph_top, gh_top, gf) = (ph_row[lj], gh_row[lj], gf_row[lj]);
+                let (pr_bot, ps_bot) = (pr_row[lj], ps_row[lj]);
+                let qpf_k = qpf_row.map_or(0.0, |q| q[lj]);
                 if !pk.is_finite()
                     || !tk.is_finite()
                     || !pluk.is_finite()
@@ -724,6 +934,7 @@ fn feed_lightning_mode<
                     c.flags |= FLAG_POISONED;
                     c.done = 1;
                     tile_done += 1;
+                    active_in_tile -= 1;
                     continue;
                 }
 
@@ -814,6 +1025,7 @@ fn feed_lightning_mode<
                     if trig_fail || mode_done {
                         c.done = 1;
                         tile_done += 1;
+                        active_in_tile -= 1;
                     }
                 }
             }
@@ -1000,20 +1212,20 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingLightningAccumulator<T> 
     type Output = LightningBatch<T>;
 
     fn estimate_memory_bytes(&self, chunk_levels: usize) -> Result<StreamingMemoryEstimate> {
-        let state_bytes = (self.cols.len() * core::mem::size_of::<LightningColState>()) as u64;
-        let n_inputs: u64 = if self.mode == LightningMode::Lopez2016 && !self.lmfpen {
+        let state_bytes = (self.core.cols.len() * core::mem::size_of::<LightningColState>()) as u64;
+        let n_inputs: u64 = if self.core.mode == LightningMode::Lopez2016 && !self.core.lmfpen {
             10
         } else {
             9
         };
-        let per_level_input_bytes = (self.ncol as u64)
+        let per_level_input_bytes = (self.core.ncol as u64)
             .saturating_mul(n_inputs)
             .saturating_mul(core::mem::size_of::<T>() as u64);
         let tile_scratch_bytes =
             (fullpos_core::active_rayon_threads().max(1) as u64) * (STREAM_TILE_COLS as u64) * 32;
         StreamingMemoryEstimate::new(
-            self.ncol,
-            self.nlev,
+            self.core.ncol,
+            self.core.nlev,
             chunk_levels,
             state_bytes,
             per_level_input_bytes,
@@ -1022,22 +1234,12 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingLightningAccumulator<T> 
     }
 
     fn reset(&mut self) {
-        self.expected_k_stop = self.nlev;
-        self.consumed = false;
-        self.done_count = 0;
-        self.last_p.fill(f64::NAN);
-        self.last_p_half.copy_from_slice(&self.p_sfc_init);
-        self.last_geoh.copy_from_slice(&self.geoh_sfc_init);
-        self.last_geof.fill(f64::NAN);
-        for c in &mut self.cols {
-            c.reset_col();
-            self.done_count += c.done as usize;
-        }
+        self.core.reset();
     }
 
     fn finalize(&self) -> Result<Self::Output> {
-        ensure_not_consumed(self.consumed)?;
-        let n = self.ncol;
+        ensure_not_consumed(self.core.consumed)?;
+        let n = self.core.ncol;
         let mut out = LightningBatch {
             ldlinox: Vec::with_capacity(n),
             flash_total: Vec::with_capacity(n),
@@ -1050,11 +1252,11 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingLightningAccumulator<T> 
             charge_rate: Vec::with_capacity(n),
         };
         dispatch_conv!(
-            self.constants.as_ref(),
-            self.conv_constants.as_ref(),
+            self.core.constants.as_ref(),
+            self.core.conv_constants.as_ref(),
             |tc, cc| {
-                for c in &self.cols {
-                    let r = finalize_column(c, self.mode, tc, cc);
+                for c in &self.core.cols {
+                    let r = finalize_column(c, self.core.mode, tc, cc);
                     out.ldlinox.push(r.0);
                     out.flash_total.push(T::from_f64(r.1));
                     out.flash_ctg.push(T::from_f64(r.2));
@@ -1073,7 +1275,7 @@ impl<T: FullposFloat> StreamingAccumulator for StreamingLightningAccumulator<T> 
     fn finalize_with_consume(&mut self, consume: bool) -> Result<Self::Output> {
         let out = self.finalize()?;
         if consume {
-            self.consumed = true;
+            self.core.consumed = true;
         }
         Ok(out)
     }

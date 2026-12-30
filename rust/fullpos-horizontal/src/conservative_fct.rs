@@ -2163,11 +2163,7 @@ fn cached_target_areas(tgt: &ConservativeGrid) -> Result<Arc<Vec<f64>>> {
     }))
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum FloatSliceIn<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-}
+pub(crate) type FloatSliceIn<'a> = fullpos_core::FloatSliceRef<'a>;
 
 pub(crate) enum FloatSliceOut<'a> {
     F32(&'a mut [f32]),
@@ -2179,47 +2175,12 @@ pub(crate) enum OwnedFloatVec {
     F64(Vec<f64>),
 }
 
-impl<'a> FloatSliceIn<'a> {
-    #[inline]
-    pub(crate) fn from_slice<T: ZeroAllocFloat>(slice: &'a [T]) -> Self {
-        if let Some(s) = T::as_f32_slice(slice) {
-            Self::F32(s)
-        } else if let Some(s) = T::as_f64_slice(slice) {
-            Self::F64(s)
-        } else {
-            unreachable!("ZeroAllocFloat must be f32 or f64")
-        }
-    }
+trait FloatSliceFctExt<'a> {
+    fn copy_to_f64(self, dst: &mut [f64], par: bool);
+    fn borrow_f64(self, buf: &'a mut Vec<f64>, par: bool) -> &'a [f64];
+}
 
-    #[inline]
-    pub(crate) fn is_f64(self) -> bool {
-        matches!(self, Self::F64(_))
-    }
-
-    #[inline]
-    pub(crate) fn len(self) -> usize {
-        match self {
-            Self::F32(s) => s.len(),
-            Self::F64(s) => s.len(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn slice(self, start: usize, end: usize) -> Self {
-        match self {
-            Self::F32(s) => Self::F32(&s[start..end]),
-            Self::F64(s) => Self::F64(&s[start..end]),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn get_f64(self, idx: usize) -> f64 {
-        match self {
-            Self::F32(s) => s[idx] as f64,
-            Self::F64(s) => s[idx],
-        }
-    }
-
+impl<'a> FloatSliceFctExt<'a> for FloatSliceIn<'a> {
     fn copy_to_f64(self, dst: &mut [f64], par: bool) {
         let do_par = par && should_parallelize(self.len());
         match self {

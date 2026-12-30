@@ -2,8 +2,8 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
-use fullpos_core::{active_rayon_threads, FullposError, FullposFloat, Result};
+use fullpos_core::streaming::{should_parallelize, StackScratchBuf, STREAM_TILE_COLS};
+use fullpos_core::{active_rayon_threads, FloatSliceRef, FullposError, FullposFloat, Result};
 use rayon::prelude::*;
 
 /// Capability metadata exposed for runtime diagnostics and Python bindings.
@@ -55,14 +55,6 @@ pub fn capabilities() -> PhysicsCapabilities {
     }
 }
 
-#[inline]
-fn eval_tile<T: FullposFloat, F: Fn(usize) -> f64>(tile_idx: usize, tile: &mut [T], f: &F) {
-    let base = tile_idx * STREAM_TILE_COLS;
-    for (offset, dst) in tile.iter_mut().enumerate() {
-        *dst = T::from_f64(f(base + offset));
-    }
-}
-
 /// Adaptive column-tile plan returning `(use_parallel, tile_cols)` for `ncol` columns
 /// and `work_items` scalar operations, capping `tile_cols` in `[32, STREAM_TILE_COLS]`
 /// and falling back to single-thread execution when only one tile covers `ncol`.
@@ -86,11 +78,20 @@ pub(crate) fn adaptive_tile_plan(ncol: usize, work_items: usize) -> (bool, usize
 
 /// Apply `f(start_col, tile_slice)` across `STREAM_TILE_COLS`-sized chunks of `out`,
 /// parallelized via Rayon when `should_parallelize(work_items)` holds.
-#[inline]
+#[inline(always)]
 pub(crate) fn eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) + Sync>(
     out: &mut [T],
     work_items: usize,
     f: F,
+) {
+    eval_chunks_1d_dyn(out, work_items, &f);
+}
+
+#[inline(never)]
+fn eval_chunks_1d_dyn<T: Send>(
+    out: &mut [T],
+    work_items: usize,
+    f: &(dyn Fn(usize, &mut [T]) + Sync),
 ) {
     if should_parallelize(work_items) {
         out.par_chunks_mut(STREAM_TILE_COLS)
@@ -104,11 +105,20 @@ pub(crate) fn eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) + Sync>(
 }
 
 /// Fallible variant of [`eval_chunks_1d`]: the first `Err` returned by `f` aborts the sweep.
-#[inline]
+#[inline(always)]
 pub(crate) fn try_eval_chunks_1d<T: Send, F: Fn(usize, &mut [T]) -> Result<()> + Sync>(
     out: &mut [T],
     work_items: usize,
     f: F,
+) -> Result<()> {
+    try_eval_chunks_1d_dyn(out, work_items, &f)
+}
+
+#[inline(never)]
+fn try_eval_chunks_1d_dyn<T: Send>(
+    out: &mut [T],
+    work_items: usize,
+    f: &(dyn Fn(usize, &mut [T]) -> Result<()> + Sync),
 ) -> Result<()> {
     if should_parallelize(work_items) {
         out.par_chunks_mut(STREAM_TILE_COLS)
@@ -132,15 +142,11 @@ pub fn eval_pointwise_tiled<T: FullposFloat, F: Fn(usize) -> f64 + Sync>(
         return Ok(Vec::new());
     }
     let mut out = vec![T::ZERO; n];
-    if should_parallelize(n) {
-        out.par_chunks_mut(STREAM_TILE_COLS)
-            .enumerate()
-            .for_each(|(tile_idx, tile)| eval_tile(tile_idx, tile, &f));
-    } else {
-        for (tile_idx, tile) in out.chunks_mut(STREAM_TILE_COLS).enumerate() {
-            eval_tile(tile_idx, tile, &f);
+    eval_chunks_1d(&mut out, n, |base, tile| {
+        for (offset, dst) in tile.iter_mut().enumerate() {
+            *dst = T::from_f64(f(base + offset));
         }
-    }
+    });
     Ok(out)
 }
 
@@ -171,11 +177,22 @@ fn top_down_order_err(
     ))
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn validate_top_down_field<T: FullposFloat>(
     caller: &str,
     field: &str,
     slice: &[T],
+    nlev: usize,
+    ncol: usize,
+    order: VerticalOrder,
+) -> Result<()> {
+    validate_top_down_field_ref(caller, field, T::as_float_slice(slice), nlev, ncol, order)
+}
+
+pub(crate) fn validate_top_down_field_ref(
+    caller: &str,
+    field: &str,
+    slice: FloatSliceRef<'_>,
     nlev: usize,
     ncol: usize,
     order: VerticalOrder,
@@ -188,13 +205,13 @@ pub(crate) fn validate_top_down_field<T: FullposFloat>(
     let check_tile = |tile_idx: usize| -> Result<()> {
         let start = tile_idx * tile_cols;
         let w = (ncol - start).min(tile_cols);
+        let mut row_scratch = StackScratchBuf::<STREAM_TILE_COLS>::new();
         match order {
             VerticalOrder::HalfLevelPressure => {
                 let mut prev = [0.0_f64; STREAM_TILE_COLS];
                 for k in 0..nlev {
-                    let row = &slice[k * ncol + start..k * ncol + start + w];
-                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
-                        let cur = v.to_f64();
+                    let row = slice.read_slice_f64(k * ncol + start, w, &mut row_scratch);
+                    for (lj, (&cur, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
                         if cur >= *slot && cur < f64::INFINITY {
                             *slot = cur;
                         } else if cur >= 0.0 && cur < f64::INFINITY {
@@ -215,9 +232,8 @@ pub(crate) fn validate_top_down_field<T: FullposFloat>(
                 let min_pos = f64::from_bits(1);
                 let mut prev = [min_pos; STREAM_TILE_COLS];
                 for k in 0..nlev {
-                    let row = &slice[k * ncol + start..k * ncol + start + w];
-                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
-                        let cur = v.to_f64();
+                    let row = slice.read_slice_f64(k * ncol + start, w, &mut row_scratch);
+                    for (lj, (&cur, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
                         if cur >= *slot && cur < f64::INFINITY {
                             *slot = cur;
                         } else if cur > 0.0 && cur < f64::INFINITY {
@@ -237,9 +253,8 @@ pub(crate) fn validate_top_down_field<T: FullposFloat>(
             VerticalOrder::Geopotential => {
                 let mut prev = [f64::MAX; STREAM_TILE_COLS];
                 for k in 0..nlev {
-                    let row = &slice[k * ncol + start..k * ncol + start + w];
-                    for (lj, (v, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
-                        let cur = v.to_f64();
+                    let row = slice.read_slice_f64(k * ncol + start, w, &mut row_scratch);
+                    for (lj, (&cur, slot)) in row.iter().zip(prev[..w].iter_mut()).enumerate() {
                         if cur <= *slot && cur > f64::NEG_INFINITY {
                             *slot = cur;
                         } else if cur.is_finite() {
@@ -266,32 +281,32 @@ pub(crate) fn validate_top_down_field<T: FullposFloat>(
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn validate_top_down_fields<T: FullposFloat>(
     caller: &str,
     ncol: usize,
     fields: &[(&str, &[T], usize, VerticalOrder)],
 ) -> Result<()> {
     for &(field, slice, nlev, order) in fields {
-        validate_top_down_field(caller, field, slice, nlev, ncol, order)?;
+        validate_top_down_field_ref(caller, field, T::as_float_slice(slice), nlev, ncol, order)?;
     }
     Ok(())
 }
 
 /// Per-field slice and bottom-up exit-row state for fused chunk ordering checks.
-pub(crate) struct BottomUpOrderField<'a, T> {
+pub(crate) struct BottomUpOrderField<'a> {
     pub(crate) name: &'static str,
-    pub(crate) slice: &'a [T],
+    pub(crate) slice: FloatSliceRef<'a>,
     pub(crate) last_finite: &'a mut [f64],
     pub(crate) order: VerticalOrder,
 }
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn check_bottom_up_tile<T: FullposFloat>(
+fn check_bottom_up_tile(
     caller: &str,
     field: &str,
-    slice: &[T],
+    slice: FloatSliceRef<'_>,
     k_start: usize,
     chunk_levels: usize,
     ncol: usize,
@@ -304,6 +319,7 @@ fn check_bottom_up_tile<T: FullposFloat>(
 ) -> Result<()> {
     let w = prev.len();
     let mut tile_invalid = false;
+    let mut row_scratch = StackScratchBuf::<STREAM_TILE_COLS>::new();
     match order {
         VerticalOrder::Geopotential => {
             for slot in prev.iter_mut() {
@@ -312,9 +328,8 @@ fn check_bottom_up_tile<T: FullposFloat>(
                 }
             }
             for lk in (0..chunk_levels).rev() {
-                let row = &slice[lk * ncol + start..lk * ncol + start + w];
-                for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
-                    let cur = v.to_f64();
+                let row = slice.read_slice_f64(lk * ncol + start, w, &mut row_scratch);
+                for (lj, (&cur, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
                     if cur >= *slot && cur < f64::INFINITY {
                         *slot = cur;
                     } else if cur.is_finite() {
@@ -343,9 +358,8 @@ fn check_bottom_up_tile<T: FullposFloat>(
                 }
             }
             for lk in (0..chunk_levels).rev() {
-                let row = &slice[lk * ncol + start..lk * ncol + start + w];
-                for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
-                    let cur = v.to_f64();
+                let row = slice.read_slice_f64(lk * ncol + start, w, &mut row_scratch);
+                for (lj, (&cur, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
                     if cur > 0.0 && cur <= *slot {
                         *slot = cur;
                     } else if cur > 0.0 && cur < f64::INFINITY {
@@ -374,9 +388,8 @@ fn check_bottom_up_tile<T: FullposFloat>(
                 }
             }
             for lk in (0..chunk_levels).rev() {
-                let row = &slice[lk * ncol + start..lk * ncol + start + w];
-                for (lj, (v, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
-                    let cur = v.to_f64();
+                let row = slice.read_slice_f64(lk * ncol + start, w, &mut row_scratch);
+                for (lj, (&cur, slot)) in row.iter().zip(prev.iter_mut()).enumerate() {
                     if cur >= 0.0 && cur <= *slot {
                         *slot = cur;
                     } else if cur >= 0.0 && cur < f64::INFINITY {
@@ -403,31 +416,30 @@ fn check_bottom_up_tile<T: FullposFloat>(
 }
 
 #[inline(always)]
-fn commit_bottom_up_tile<T: FullposFloat>(
+fn commit_bottom_up_tile(
     chunk_levels: usize,
     ncol: usize,
     start: usize,
-    slice: &[T],
+    slice: FloatSliceRef<'_>,
     dst: &mut [f64],
     order: VerticalOrder,
     has_invalid: bool,
 ) {
-    let exit_row = &slice[start..start + dst.len()];
+    let w = dst.len();
     if !has_invalid {
-        for (slot, v) in dst.iter_mut().zip(exit_row) {
-            *slot = v.to_f64();
-        }
+        slice.copy_range_to_f64(start, dst);
         return;
     }
+    let mut row_scratch = StackScratchBuf::<STREAM_TILE_COLS>::new();
+    let exit_row = slice.read_slice_f64(start, w, &mut row_scratch);
     match order {
         VerticalOrder::Geopotential => {
-            for (lj, (slot, v)) in dst.iter_mut().zip(exit_row).enumerate() {
-                let f = v.to_f64();
+            for (lj, (slot, &f)) in dst.iter_mut().zip(exit_row).enumerate() {
                 if f.is_finite() {
                     *slot = f;
                 } else {
                     for lk in 1..chunk_levels {
-                        let cur = slice[lk * ncol + start + lj].to_f64();
+                        let cur = slice.get_f64(lk * ncol + start + lj);
                         if cur.is_finite() {
                             *slot = cur;
                             break;
@@ -437,13 +449,12 @@ fn commit_bottom_up_tile<T: FullposFloat>(
             }
         }
         VerticalOrder::Pressure => {
-            for (lj, (slot, v)) in dst.iter_mut().zip(exit_row).enumerate() {
-                let f = v.to_f64();
+            for (lj, (slot, &f)) in dst.iter_mut().zip(exit_row).enumerate() {
                 if f > 0.0 && f.is_finite() {
                     *slot = f;
                 } else {
                     for lk in 1..chunk_levels {
-                        let cur = slice[lk * ncol + start + lj].to_f64();
+                        let cur = slice.get_f64(lk * ncol + start + lj);
                         if cur > 0.0 && cur.is_finite() {
                             *slot = cur;
                             break;
@@ -453,13 +464,12 @@ fn commit_bottom_up_tile<T: FullposFloat>(
             }
         }
         VerticalOrder::HalfLevelPressure => {
-            for (lj, (slot, v)) in dst.iter_mut().zip(exit_row).enumerate() {
-                let f = v.to_f64();
+            for (lj, (slot, &f)) in dst.iter_mut().zip(exit_row).enumerate() {
                 if f >= 0.0 && f.is_finite() {
                     *slot = f;
                 } else {
                     for lk in 1..chunk_levels {
-                        let cur = slice[lk * ncol + start + lj].to_f64();
+                        let cur = slice.get_f64(lk * ncol + start + lj);
                         if cur >= 0.0 && cur.is_finite() {
                             *slot = cur;
                             break;
@@ -480,12 +490,12 @@ fn commit_bottom_up_tile<T: FullposFloat>(
 /// Returns `Ok(has_invalid_pressure)` where `has_invalid_pressure` is `true` iff any
 /// [`VerticalOrder::Pressure`] field in `fields` contained a non-finite or non-positive value,
 /// or any [`VerticalOrder::HalfLevelPressure`] field contained a non-finite or negative value.
-pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
+pub(crate) fn validate_and_update_bottom_up_chunks(
     caller: &str,
     k_start: usize,
     chunk_levels: usize,
     ncol: usize,
-    fields: &mut [BottomUpOrderField<'_, T>],
+    fields: &mut [BottomUpOrderField<'_>],
 ) -> Result<bool> {
     if chunk_levels == 0 || ncol == 0 || fields.is_empty() {
         return Ok(false);
@@ -497,7 +507,7 @@ pub(crate) fn validate_and_update_bottom_up_chunks<T: FullposFloat>(
     let has_invalid_half_p = AtomicBool::new(false);
 
     {
-        let ro_fields: &[BottomUpOrderField<'_, T>] = fields;
+        let ro_fields: &[BottomUpOrderField<'_>] = fields;
         let check_tile = |tile_idx: usize| -> Result<()> {
             let start = tile_idx * tile_cols;
             let w = (ncol - start).min(tile_cols);
@@ -625,13 +635,13 @@ mod tests {
             &mut [
                 BottomUpOrderField {
                     name: "geom",
-                    slice: &geom,
+                    slice: FloatSliceRef::F64(&geom),
                     last_finite: &mut clean_g,
                     order: VerticalOrder::Geopotential,
                 },
                 BottomUpOrderField {
                     name: "p",
-                    slice: &p,
+                    slice: FloatSliceRef::F64(&p),
                     last_finite: &mut clean_p,
                     order: VerticalOrder::Pressure,
                 },
@@ -664,13 +674,13 @@ mod tests {
             &mut [
                 BottomUpOrderField {
                     name: "geom",
-                    slice: &geom,
+                    slice: FloatSliceRef::F64(&geom),
                     last_finite: &mut last_g,
                     order: VerticalOrder::Geopotential,
                 },
                 BottomUpOrderField {
                     name: "p",
-                    slice: &p,
+                    slice: FloatSliceRef::F64(&p),
                     last_finite: &mut last_p,
                     order: VerticalOrder::Pressure,
                 },
@@ -701,13 +711,13 @@ mod tests {
             &mut [
                 BottomUpOrderField {
                     name: "geom",
-                    slice: &geom,
+                    slice: FloatSliceRef::F64(&geom),
                     last_finite: &mut last_g,
                     order: VerticalOrder::Geopotential,
                 },
                 BottomUpOrderField {
                     name: "p",
-                    slice: &p_bad,
+                    slice: FloatSliceRef::F64(&p_bad),
                     last_finite: &mut last_p,
                     order: VerticalOrder::Pressure,
                 },
@@ -756,7 +766,7 @@ mod tests {
             1,
             &mut [BottomUpOrderField {
                 name: "p_half_top",
-                slice: &[50_000.0_f64],
+                slice: FloatSliceRef::F64(&[50_000.0_f64]),
                 last_finite: &mut last_ph,
                 order: VerticalOrder::HalfLevelPressure,
             }],
@@ -772,7 +782,7 @@ mod tests {
             1,
             &mut [BottomUpOrderField {
                 name: "p_half_top",
-                slice: &[0.0_f64],
+                slice: FloatSliceRef::F64(&[0.0_f64]),
                 last_finite: &mut last_ph,
                 order: VerticalOrder::HalfLevelPressure,
             }],
@@ -788,7 +798,7 @@ mod tests {
             1,
             &mut [BottomUpOrderField {
                 name: "p_half_top",
-                slice: &[10_000.0_f64],
+                slice: FloatSliceRef::F64(&[10_000.0_f64]),
                 last_finite: &mut last_ph,
                 order: VerticalOrder::HalfLevelPressure,
             }],
@@ -805,7 +815,7 @@ mod tests {
             1,
             &mut [BottomUpOrderField {
                 name: "p_half_top",
-                slice: &[0.0_f64, 10_000.0, 50_000.0],
+                slice: FloatSliceRef::F64(&[0.0_f64, 10_000.0, 50_000.0]),
                 last_finite: &mut last_valid,
                 order: VerticalOrder::HalfLevelPressure,
             }],
@@ -823,7 +833,7 @@ mod tests {
             1,
             &mut [BottomUpOrderField {
                 name: "p_half_top",
-                slice: &[-500.0_f64, 50_000.0],
+                slice: FloatSliceRef::F64(&[-500.0_f64, 50_000.0]),
                 last_finite: &mut last_neg,
                 order: VerticalOrder::HalfLevelPressure,
             }],

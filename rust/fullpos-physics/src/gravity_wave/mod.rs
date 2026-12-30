@@ -18,7 +18,7 @@ mod tests;
 
 use fullpos_core::constants::RHOUR;
 use fullpos_core::thermo_constants::ThermoConstSource;
-use fullpos_core::{FullposError, FullposFloat, Result};
+use fullpos_core::{FullposError, Result};
 
 use crate::execution::{validate_top_down_field, VerticalOrder};
 
@@ -658,22 +658,6 @@ pub fn compute_gwd_levels_from_pressure(
 }
 
 #[inline]
-pub(crate) fn gwd_levels_from_strided<T: FullposFloat, G: GravityWaveConstSource>(
-    p: &[T],
-    nlev: usize,
-    ncol: usize,
-    j: usize,
-    gc: G,
-) -> GwdLevels {
-    gwd_levels_from_fns(
-        nlev,
-        gc,
-        |k| p[k * ncol + j].to_f64(),
-        |k| p[k * ncol + j].to_f64(),
-    )
-}
-
-#[inline]
 pub(crate) fn gwd_levels_from_col<G: GravityWaveConstSource>(p: &[f64], gc: G) -> GwdLevels {
     gwd_levels_from_fns(p.len(), gc, |k| p[k], |k| p[k])
 }
@@ -682,24 +666,9 @@ pub(crate) fn gwd_levels_from_col<G: GravityWaveConstSource>(p: &[f64], gc: G) -
 // Internal validation & shared half-level physics helpers
 // ---------------------------------------------------------------------------
 
-pub(crate) use crate::convection::{verify_all_lens, verify_len, verify_nlev_min};
-
-#[inline]
-pub(crate) fn column_has_finite_levels<T: FullposFloat>(
-    slices: &[&[T]],
-    nlev: usize,
-    ncol: usize,
-    j: usize,
-) -> bool {
-    for &s in slices {
-        for k in 0..nlev {
-            if !s[k * ncol + j].to_f64().is_finite() {
-                return false;
-            }
-        }
-    }
-    true
-}
+pub(crate) use crate::convection::{
+    verify_all_lens, verify_all_ref_lens, verify_len, verify_nlev_min, verify_ref_len,
+};
 
 #[inline]
 pub(crate) fn column_slices_are_finite(slices: &[&[f64]]) -> bool {
@@ -707,34 +676,33 @@ pub(crate) fn column_slices_are_finite(slices: &[&[f64]]) -> bool {
 }
 
 #[inline]
-pub(crate) fn column_has_finite_scalars<T: FullposFloat>(slices: &[&[T]], j: usize) -> bool {
-    slices.iter().all(|s| s[j].to_f64().is_finite())
+pub(crate) fn column_has_finite_scalars_ref(
+    slices: &[fullpos_core::FloatSliceRef<'_>],
+    j: usize,
+) -> bool {
+    slices.iter().all(|s| s.get_f64(j).is_finite())
 }
 
-/// Interpolate full-level `(u, v, t)` to half-level interfaces `0..nlev`
+/// Interpolate full-level `(u, v, t)` contiguous `f64` columns to half-level interfaces `0..nlev`
 /// following `GWDRAG_WMS` / `GWDRAG_WMSS`: index `0` equals level `0`,
 /// and index `k in 1..nlev` is the midpoint of levels `k - 1` and `k`.
 #[inline]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn interpolate_half_level_wind_temp<T: FullposFloat>(
-    u: &[T],
-    v: &[T],
-    t: &[T],
-    nlev: usize,
-    ncol: usize,
-    j: usize,
+pub(crate) fn interpolate_half_level_wind_temp(
+    u: &[f64],
+    v: &[f64],
+    t: &[f64],
     u_h: &mut [f64],
     v_h: &mut [f64],
     t_h: &mut [f64],
 ) {
-    u_h[0] = u[j].to_f64();
-    v_h[0] = v[j].to_f64();
-    t_h[0] = t[j].to_f64();
+    let nlev = u.len();
+    u_h[0] = u[0];
+    v_h[0] = v[0];
+    t_h[0] = t[0];
     for k in 1..nlev {
-        let (cur, prev) = (k * ncol + j, (k - 1) * ncol + j);
-        u_h[k] = 0.5 * (u[prev].to_f64() + u[cur].to_f64());
-        v_h[k] = 0.5 * (v[prev].to_f64() + v[cur].to_f64());
-        t_h[k] = 0.5 * (t[prev].to_f64() + t[cur].to_f64());
+        u_h[k] = 0.5 * (u[k - 1] + u[k]);
+        v_h[k] = 0.5 * (v[k - 1] + v[k]);
+        t_h[k] = 0.5 * (t[k - 1] + t[k]);
     }
 }
 
@@ -776,44 +744,33 @@ pub(crate) fn dry_brunt_vaisala_sq_from_dgeom(
 }
 
 /// Populate half-level density `rho_h[1..nlev]` [kg m-3] and Brunt-Vaisala frequency
-/// `bvf_h[1..nlev]` [s-1] from full-level geopotential and temperature (`GWDRAG_WMS` / `GWDRAG_WMSS`).
+/// `bvf_h[1..nlev]` [s-1] from contiguous full-level geopotential and temperature columns.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_half_level_rho_and_n_from_geom<
     C: ThermoConstSource,
     G: GravityWaveConstSource,
-    T: FullposFloat,
 >(
-    p_h: &[T],
-    t: &[T],
-    geom: &[T],
+    p_h: &[f64],
+    t: &[f64],
+    geom: &[f64],
     t_h: &[f64],
-    nlev: usize,
-    ncol: usize,
-    j: usize,
     tc: C,
     gc: G,
     rho_h: &mut [f64],
     bvf_h: &mut [f64],
 ) {
+    let nlev = t.len();
     let inv_rd = 1.0 / tc.rd();
     let cpd = tc.cp_dry();
     let g2_over_cpd = (tc.g() * tc.g()) / cpd;
     let gssec = gc.gssec();
     for k in (1..nlev).rev() {
-        let (cur, prev) = (k * ncol + j, (k - 1) * ncol + j);
-        let dgeom = geom[cur].to_f64() - geom[prev].to_f64();
+        let dgeom = geom[k] - geom[k - 1];
         let t_half = t_h[k];
-        rho_h[k] = half_level_rho(p_h[cur].to_f64(), t_half, inv_rd);
-        bvf_h[k] = dry_brunt_vaisala_sq_from_dgeom(
-            t[prev].to_f64(),
-            t[cur].to_f64(),
-            t_half,
-            dgeom,
-            cpd,
-            g2_over_cpd,
-            gssec,
-        )
-        .sqrt();
+        rho_h[k] = half_level_rho(p_h[k], t_half, inv_rd);
+        bvf_h[k] =
+            dry_brunt_vaisala_sq_from_dgeom(t[k - 1], t[k], t_half, dgeom, cpd, g2_over_cpd, gssec)
+                .sqrt();
     }
 }

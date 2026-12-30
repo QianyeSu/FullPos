@@ -528,6 +528,7 @@ impl StreamingConservativeRemapAccumulator {
     }
 
     /// Ingest contiguous top-down source chunk `[k_start, k_stop)`.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_chunk<T: FullposFloat, P: FullposFloat>(
         &mut self,
@@ -535,6 +536,29 @@ impl StreamingConservativeRemapAccumulator {
         k_stop: usize,
         q_chunk: &[T],
         src_p_half_chunk: Option<&[P]>,
+        p_is_1d: bool,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        self.update_chunk_ref(
+            k_start,
+            k_stop,
+            T::as_float_slice(q_chunk),
+            src_p_half_chunk.map(P::as_float_slice),
+            p_is_1d,
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_ref(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        q_chunk: FloatSlice<'_>,
+        src_p_half_chunk: Option<FloatSlice<'_>>,
         p_is_1d: bool,
         n_outer: usize,
         n_inner: usize,
@@ -584,8 +608,8 @@ impl StreamingConservativeRemapAccumulator {
         self.update_chunk_inner(
             k_start,
             k_stop,
-            FloatSlice::from_slice(q_chunk),
-            src_p_half_chunk.map(FloatSlice::from_slice),
+            q_chunk,
+            src_p_half_chunk,
             p_is_1d,
             n_outer,
             n_inner,
@@ -2055,12 +2079,33 @@ impl StreamingVerticalInterpAccumulator {
 
     /// Ingest bottom-up chunk `[k_start, k_stop)` for `PPQ`, `PPT`, `PPUV`, or `PPGEOP`.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     pub fn update_chunk<T: FullposFloat>(
         &mut self,
         k_start: usize,
         k_stop: usize,
         f0_chunk: &[T],
         f1_chunk: Option<&[T]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        self.update_chunk_ref(
+            k_start,
+            k_stop,
+            T::as_float_slice(f0_chunk),
+            f1_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk`].
+    pub fn update_chunk_ref(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        f0_chunk: FloatSlice<'_>,
+        f1_chunk: Option<FloatSlice<'_>>,
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
@@ -2093,19 +2138,13 @@ impl StreamingVerticalInterpAccumulator {
             }
         }
         let thermo = self.constants.into_effective_custom()?;
-        if std::mem::size_of::<T>() > 4 {
+        if !f0_chunk.is_f32() || f1_chunk.is_some_and(|s| !s.is_f32()) {
             self.out0.promote_to_f64();
             self.out1.promote_to_f64();
-            self.input_itemsize = self.input_itemsize.max(std::mem::size_of::<T>());
+            self.input_itemsize = self.input_itemsize.max(8);
         }
         self.update_chunk_impl(
-            k_start,
-            k_stop,
-            FloatSlice::from_slice(f0_chunk),
-            f1_chunk.map(FloatSlice::from_slice),
-            n_outer,
-            n_inner,
-            thermo,
+            k_start, k_stop, f0_chunk, f1_chunk, n_outer, n_inner, thermo,
         )
     }
 
@@ -3717,6 +3756,7 @@ impl StreamingOceanVerticalAccumulator {
     /// For `ConservativeDepth`, `coord_chunk` has `chunk_levels + 1` edges; for `Depth` / `Isopycnal`,
     /// `coord_chunk` has `chunk_levels` depths (or pressures/depths) and for `Isopycnal`, `sal_chunk` +
     /// `temp_chunk` compute `sigma_k` on the fly with `tracer_chunk` = `values`.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub fn update_chunk<T: FullposFloat, P: FullposFloat>(
         &mut self,
@@ -3727,6 +3767,33 @@ impl StreamingOceanVerticalAccumulator {
         coord_is_1d: bool,
         temp_chunk: Option<&[T]>,
         sal_chunk: Option<&[T]>,
+        n_outer: usize,
+        n_inner: usize,
+    ) -> Result<()> {
+        self.update_chunk_ref(
+            k_start,
+            k_stop,
+            T::as_float_slice(values_chunk),
+            P::as_float_slice(coord_chunk),
+            coord_is_1d,
+            temp_chunk.map(T::as_float_slice),
+            sal_chunk.map(T::as_float_slice),
+            n_outer,
+            n_inner,
+        )
+    }
+
+    /// Type-erased [`fullpos_core::FloatSliceRef`] entry point for [`Self::update_chunk`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_chunk_ref(
+        &mut self,
+        k_start: usize,
+        k_stop: usize,
+        values_chunk: FloatSlice<'_>,
+        coord_chunk: FloatSlice<'_>,
+        coord_is_1d: bool,
+        temp_chunk: Option<FloatSlice<'_>>,
+        sal_chunk: Option<FloatSlice<'_>>,
         n_outer: usize,
         n_inner: usize,
     ) -> Result<()> {
@@ -3783,11 +3850,11 @@ impl StreamingOceanVerticalAccumulator {
         self.update_chunk_inner(
             k_start,
             k_stop,
-            FloatSlice::from_slice(values_chunk),
-            FloatSlice::from_slice(coord_chunk),
+            values_chunk,
+            coord_chunk,
             coord_is_1d,
-            temp_chunk.map(FloatSlice::from_slice),
-            sal_chunk.map(FloatSlice::from_slice),
+            temp_chunk,
+            sal_chunk,
             n_outer,
             n_inner,
         )

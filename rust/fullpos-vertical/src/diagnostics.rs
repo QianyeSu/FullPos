@@ -135,29 +135,15 @@ fn is_f32_type<T: FullposFloat>() -> bool {
 
 /// Type-erased read-only input slice (`f32` or `f64`) so tiled/Rayon kernels compile once
 /// instead of duplicating LLVM codegen across `T = f32 / f64`.
-#[derive(Clone, Copy)]
-enum FloatSliceIn<'a> {
-    F32(&'a [f32]),
-    F64(&'a [f64]),
+type FloatSliceIn<'a> = fullpos_core::FloatSliceRef<'a>;
+
+trait FloatSliceColExt<'a> {
+    fn read_col_into<'b>(self, start: usize, len: usize, scratch: &'b mut ColBuf) -> &'b [f64]
+    where
+        'a: 'b;
 }
 
-impl<'a> FloatSliceIn<'a> {
-    #[inline]
-    fn from_slice<T: FullposFloat>(slice: &'a [T]) -> Self {
-        match T::as_float_slice(slice) {
-            fullpos_core::FloatSliceRef::F32(s) => Self::F32(s),
-            fullpos_core::FloatSliceRef::F64(s) => Self::F64(s),
-        }
-    }
-
-    #[inline(always)]
-    fn len(self) -> usize {
-        match self {
-            Self::F32(s) => s.len(),
-            Self::F64(s) => s.len(),
-        }
-    }
-
+impl<'a> FloatSliceColExt<'a> for FloatSliceIn<'a> {
     /// Borrow `self[start..start + len]` as `&[f64]` without copying when `F64`,
     /// or widen `F32` into worker-reused `scratch` and return `&scratch[..len]`.
     #[inline(always)]
@@ -1413,77 +1399,61 @@ fn dispatch_tropopause_tiles(
         + Sync
         + Send,
 ) -> Result<()> {
+    dispatch_tropopause_tiles_dyn(
+        total_work,
+        level_index,
+        pressure_out,
+        temp_out,
+        geop_out,
+        &run_tile,
+    )
+}
+
+#[inline(never)]
+fn dispatch_tropopause_tiles_dyn(
+    total_work: usize,
+    level_index: &mut [i32],
+    pressure_out: &mut FloatVecOut,
+    temp_out: &mut FloatVecOut,
+    geop_out: &mut Option<FloatVecOut>,
+    run_tile: &(dyn Fn(
+        usize,
+        &mut [i32],
+        FloatSliceOut<'_>,
+        FloatSliceOut<'_>,
+        Option<FloatSliceOut<'_>>,
+    ) -> Result<()>
+          + Sync),
+) -> Result<()> {
     if should_parallelize(total_work) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        match (pressure_out, temp_out, geop_out) {
-            (FloatVecOut::F32(p), FloatVecOut::F32(t), Some(FloatVecOut::F32(z))) => {
-                level_index
-                    .par_chunks_mut(tile_cols)
-                    .zip(p.par_chunks_mut(tile_cols))
-                    .zip(t.par_chunks_mut(tile_cols))
-                    .zip(z.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, (((lc, pc), tc), zc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            lc,
-                            FloatSliceOut::F32(pc),
-                            FloatSliceOut::F32(tc),
-                            Some(FloatSliceOut::F32(zc)),
-                        )
-                    })?;
-            }
-            (FloatVecOut::F32(p), FloatVecOut::F32(t), None) => {
-                level_index
-                    .par_chunks_mut(tile_cols)
-                    .zip(p.par_chunks_mut(tile_cols))
-                    .zip(t.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, ((lc, pc), tc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            lc,
-                            FloatSliceOut::F32(pc),
-                            FloatSliceOut::F32(tc),
-                            None,
-                        )
-                    })?;
-            }
-            (FloatVecOut::F64(p), FloatVecOut::F64(t), Some(FloatVecOut::F64(z))) => {
-                level_index
-                    .par_chunks_mut(tile_cols)
-                    .zip(p.par_chunks_mut(tile_cols))
-                    .zip(t.par_chunks_mut(tile_cols))
-                    .zip(z.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, (((lc, pc), tc), zc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            lc,
-                            FloatSliceOut::F64(pc),
-                            FloatSliceOut::F64(tc),
-                            Some(FloatSliceOut::F64(zc)),
-                        )
-                    })?;
-            }
-            (FloatVecOut::F64(p), FloatVecOut::F64(t), None) => {
-                level_index
-                    .par_chunks_mut(tile_cols)
-                    .zip(p.par_chunks_mut(tile_cols))
-                    .zip(t.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, ((lc, pc), tc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            lc,
-                            FloatSliceOut::F64(pc),
-                            FloatSliceOut::F64(tc),
-                            None,
-                        )
-                    })?;
-            }
-            _ => unreachable!("mismatched TropopauseResult output precisions"),
-        }
+        let l_chunks: Vec<&mut [i32]> = level_index.chunks_mut(tile_cols).collect();
+        let p_chunks: Vec<FloatSliceOut<'_>> = match pressure_out {
+            FloatVecOut::F32(p) => p.chunks_mut(tile_cols).map(FloatSliceOut::F32).collect(),
+            FloatVecOut::F64(p) => p.chunks_mut(tile_cols).map(FloatSliceOut::F64).collect(),
+        };
+        let t_chunks: Vec<FloatSliceOut<'_>> = match temp_out {
+            FloatVecOut::F32(t) => t.chunks_mut(tile_cols).map(FloatSliceOut::F32).collect(),
+            FloatVecOut::F64(t) => t.chunks_mut(tile_cols).map(FloatSliceOut::F64).collect(),
+        };
+        let z_chunks: Vec<Option<FloatSliceOut<'_>>> = match geop_out {
+            Some(FloatVecOut::F32(z)) => z
+                .chunks_mut(tile_cols)
+                .map(|c| Some(FloatSliceOut::F32(c)))
+                .collect(),
+            Some(FloatVecOut::F64(z)) => z
+                .chunks_mut(tile_cols)
+                .map(|c| Some(FloatSliceOut::F64(c)))
+                .collect(),
+            None => (0..l_chunks.len()).map(|_| None).collect(),
+        };
+        l_chunks
+            .into_par_iter()
+            .zip(p_chunks.into_par_iter())
+            .zip(t_chunks.into_par_iter())
+            .zip(z_chunks.into_par_iter())
+            .enumerate()
+            .try_for_each(|(ti, (((lc, pc), tc), zc))| run_tile(ti * tile_cols, lc, pc, tc, zc))?;
     } else {
         run_tile(
             0,
@@ -6531,39 +6501,38 @@ fn dispatch_3_out_tiles(
         + Sync
         + Send,
 ) -> Result<()> {
+    dispatch_3_out_tiles_dyn(total_work, a, b, c, &run_tile)
+}
+
+#[inline(never)]
+fn dispatch_3_out_tiles_dyn(
+    total_work: usize,
+    a: &mut FloatVecOut,
+    b: &mut FloatVecOut,
+    c: &mut FloatVecOut,
+    run_tile: &(dyn Fn(usize, FloatSliceOut<'_>, FloatSliceOut<'_>, FloatSliceOut<'_>) -> Result<()>
+          + Sync),
+) -> Result<()> {
     if should_parallelize(total_work) {
         let tile_cols = fullpos_core::runtime_config::vertical_tile_cols();
-        match (a, b, c) {
-            (FloatVecOut::F32(va), FloatVecOut::F32(vb), FloatVecOut::F32(vc)) => {
-                va.par_chunks_mut(tile_cols)
-                    .zip(vb.par_chunks_mut(tile_cols))
-                    .zip(vc.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, ((ca, cb), cc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            FloatSliceOut::F32(ca),
-                            FloatSliceOut::F32(cb),
-                            FloatSliceOut::F32(cc),
-                        )
-                    })?;
-            }
-            (FloatVecOut::F64(va), FloatVecOut::F64(vb), FloatVecOut::F64(vc)) => {
-                va.par_chunks_mut(tile_cols)
-                    .zip(vb.par_chunks_mut(tile_cols))
-                    .zip(vc.par_chunks_mut(tile_cols))
-                    .enumerate()
-                    .try_for_each(|(ti, ((ca, cb), cc))| {
-                        run_tile(
-                            ti * tile_cols,
-                            FloatSliceOut::F64(ca),
-                            FloatSliceOut::F64(cb),
-                            FloatSliceOut::F64(cc),
-                        )
-                    })?;
-            }
-            _ => unreachable!("mismatched 3-way output precisions"),
-        }
+        let a_chunks: Vec<FloatSliceOut<'_>> = match a {
+            FloatVecOut::F32(v) => v.chunks_mut(tile_cols).map(FloatSliceOut::F32).collect(),
+            FloatVecOut::F64(v) => v.chunks_mut(tile_cols).map(FloatSliceOut::F64).collect(),
+        };
+        let b_chunks: Vec<FloatSliceOut<'_>> = match b {
+            FloatVecOut::F32(v) => v.chunks_mut(tile_cols).map(FloatSliceOut::F32).collect(),
+            FloatVecOut::F64(v) => v.chunks_mut(tile_cols).map(FloatSliceOut::F64).collect(),
+        };
+        let c_chunks: Vec<FloatSliceOut<'_>> = match c {
+            FloatVecOut::F32(v) => v.chunks_mut(tile_cols).map(FloatSliceOut::F32).collect(),
+            FloatVecOut::F64(v) => v.chunks_mut(tile_cols).map(FloatSliceOut::F64).collect(),
+        };
+        a_chunks
+            .into_par_iter()
+            .zip(b_chunks.into_par_iter())
+            .zip(c_chunks.into_par_iter())
+            .enumerate()
+            .try_for_each(|(ti, ((ca, cb), cc))| run_tile(ti * tile_cols, ca, cb, cc))?;
     } else {
         run_tile(0, a.as_mut_slice(), b.as_mut_slice(), c.as_mut_slice())?;
     }

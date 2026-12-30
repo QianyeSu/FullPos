@@ -19,8 +19,8 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::{
-    ensure_not_consumed, reset_vec_with, should_parallelize, take_or_clone_vec, StreamDirection,
-    StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
+    ensure_not_consumed, reset_vec_with, should_parallelize, take_or_clone_vec, StackScratchBuf,
+    StreamDirection, StreamingAccumulator, StreamingMemoryEstimate, STREAM_TILE_COLS,
 };
 use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::thermo_constants::{
@@ -28,7 +28,8 @@ use fullpos_core::thermo_constants::{
     ThermodynamicConstants,
 };
 use fullpos_core::{
-    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
+    clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FloatSliceMut, FloatSliceRef,
+    FullposError, FullposFloat, Result,
 };
 use rayon::prelude::*;
 
@@ -2535,61 +2536,53 @@ fn eval_radvis_point<C: ThermoConstSource, F: CloudFogConstSource>(
     (vis_all, vis_aer, vis_cld, zhydext, zrayext, regime)
 }
 
-trait ExtSource: Sync {
-    fn ext_at(&self, j: usize) -> f64;
+enum ExtSourceRef<'a> {
+    Zero,
+    Slice(FloatSliceRef<'a>),
+    Model {
+        rh: FloatSliceRef<'a>,
+        mass_conc: FloatSliceRef<'a>,
+        model: &'a dyn AerosolExtinctionModel,
+    },
 }
 
-struct ZeroExt;
-impl ExtSource for ZeroExt {
-    #[inline(always)]
-    fn ext_at(&self, _j: usize) -> f64 {
-        0.0
-    }
-}
-
-struct SliceExt<'a, T>(&'a [T]);
-impl<T: FullposFloat> ExtSource for SliceExt<'_, T> {
-    #[inline(always)]
-    fn ext_at(&self, j: usize) -> f64 {
-        self.0[j].to_f64()
-    }
-}
-
-struct DynModelExt<'a, T> {
-    rh: &'a [T],
-    mass_conc: &'a [T],
-    model: &'a dyn AerosolExtinctionModel,
-}
-impl<T: FullposFloat> ExtSource for DynModelExt<'_, T> {
-    #[inline(always)]
-    fn ext_at(&self, j: usize) -> f64 {
-        self.model
-            .extinction_coeff(self.rh[j].to_f64(), self.mass_conc[j].to_f64())
-    }
-}
-
-struct ConcreteModelExt<'a, T, M> {
-    rh: &'a [T],
-    mass_conc: &'a [T],
-    model: &'a M,
-}
-impl<T: FullposFloat, M: AerosolExtinctionModel> ExtSource for ConcreteModelExt<'_, T, M> {
-    #[inline(always)]
-    fn ext_at(&self, j: usize) -> f64 {
-        self.model
-            .extinction_coeff(self.rh[j].to_f64(), self.mass_conc[j].to_f64())
+impl<'a> ExtSourceRef<'a> {
+    #[inline]
+    fn fill_tile(&self, start: usize, len: usize, dst: &mut [f64; STREAM_TILE_COLS]) {
+        match *self {
+            Self::Zero => {
+                dst[..len].fill(0.0);
+            }
+            Self::Slice(s) => {
+                s.copy_range_to_f64(start, &mut dst[..len]);
+            }
+            Self::Model {
+                rh,
+                mass_conc,
+                model,
+            } => {
+                let mut rh_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+                let mut mc_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+                let rh_s = rh.read_slice_f64(start, len, &mut rh_buf);
+                let mc_s = mass_conc.read_slice_f64(start, len, &mut mc_buf);
+                for lj in 0..len {
+                    dst[lj] = model.extinction_coeff(rh_s[lj], mc_s[lj]);
+                }
+            }
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_visibility_kernel<T: FullposFloat, E: ExtSource>(
+#[inline(always)]
+fn run_visibility_kernel<T: FullposFloat>(
     p: &[T],
     t: &[T],
     ql: &[T],
     qi: &[T],
     qr: &[T],
     qs: &[T],
-    ext: E,
+    ext: ExtSourceRef<'_>,
     algorithm: VisibilityAlgorithm,
     constants: Option<&ThermodynamicConstants>,
     cloud_fog_constants: Option<&CloudFogConstants>,
@@ -2605,21 +2598,72 @@ fn run_visibility_kernel<T: FullposFloat, E: ExtSource>(
     let mut ext_hydrometeor = vec![T::ZERO; ncol];
     let mut ext_rayleigh = vec![T::ZERO; ncol];
     let mut vis_regime = vec![0_u8; ncol];
-    struct VisTile<'a, T> {
+    run_visibility_kernel_ref(
+        T::as_float_slice(p),
+        T::as_float_slice(t),
+        T::as_float_slice(ql),
+        T::as_float_slice(qi),
+        T::as_float_slice(qr),
+        T::as_float_slice(qs),
+        ext,
+        algorithm,
+        constants,
+        cloud_fog_constants,
+        T::as_float_slice_mut(&mut vis_all),
+        T::as_float_slice_mut(&mut vis_aer),
+        T::as_float_slice_mut(&mut vis_cld),
+        T::as_float_slice_mut(&mut ext_hydrometeor),
+        T::as_float_slice_mut(&mut ext_rayleigh),
+        &mut vis_regime,
+    )?;
+    Ok(VisibilityBatch {
+        vis_all,
+        vis_aer,
+        vis_cld,
+        ext_hydrometeor,
+        ext_rayleigh,
+        vis_regime,
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_visibility_kernel_ref(
+    p: FloatSliceRef<'_>,
+    t: FloatSliceRef<'_>,
+    ql: FloatSliceRef<'_>,
+    qi: FloatSliceRef<'_>,
+    qr: FloatSliceRef<'_>,
+    qs: FloatSliceRef<'_>,
+    ext: ExtSourceRef<'_>,
+    algorithm: VisibilityAlgorithm,
+    constants: Option<&ThermodynamicConstants>,
+    cloud_fog_constants: Option<&CloudFogConstants>,
+    vis_all: FloatSliceMut<'_>,
+    vis_aer: FloatSliceMut<'_>,
+    vis_cld: FloatSliceMut<'_>,
+    ext_hydrometeor: FloatSliceMut<'_>,
+    ext_rayleigh: FloatSliceMut<'_>,
+    vis_regime: &mut [u8],
+) -> Result<()> {
+    let ncol = p.len();
+    struct VisTile<'a> {
         start: usize,
-        vis_all: &'a mut [T],
-        vis_aer: &'a mut [T],
-        vis_cld: &'a mut [T],
-        ext_hydrometeor: &'a mut [T],
-        ext_rayleigh: &'a mut [T],
+        vis_all: FloatSliceMut<'a>,
+        vis_aer: FloatSliceMut<'a>,
+        vis_cld: FloatSliceMut<'a>,
+        ext_hydrometeor: FloatSliceMut<'a>,
+        ext_rayleigh: FloatSliceMut<'a>,
         vis_regime: &'a mut [u8],
     }
     let ntiles = ncol.div_ceil(STREAM_TILE_COLS);
-    let mut c_va = vis_all.chunks_mut(STREAM_TILE_COLS);
-    let mut c_ver = vis_aer.chunks_mut(STREAM_TILE_COLS);
-    let mut c_vc = vis_cld.chunks_mut(STREAM_TILE_COLS);
-    let mut c_eh = ext_hydrometeor.chunks_mut(STREAM_TILE_COLS);
-    let mut c_er = ext_rayleigh.chunks_mut(STREAM_TILE_COLS);
+    let mut c_va = vis_all.split_chunks_mut(STREAM_TILE_COLS).into_iter();
+    let mut c_ver = vis_aer.split_chunks_mut(STREAM_TILE_COLS).into_iter();
+    let mut c_vc = vis_cld.split_chunks_mut(STREAM_TILE_COLS).into_iter();
+    let mut c_eh = ext_hydrometeor
+        .split_chunks_mut(STREAM_TILE_COLS)
+        .into_iter();
+    let mut c_er = ext_rayleigh.split_chunks_mut(STREAM_TILE_COLS).into_iter();
     let mut c_reg = vis_regime.chunks_mut(STREAM_TILE_COLS);
     let mut tiles = Vec::with_capacity(ntiles);
     for tile_idx in 0..ntiles {
@@ -2644,28 +2688,45 @@ fn run_visibility_kernel<T: FullposFloat, E: ExtSource>(
         });
     }
     dispatch_cf!(constants, cloud_fog_constants, |tc, cf| {
-        let run_tile = |tile: VisTile<'_, T>| {
-            for lj in 0..tile.vis_all.len() {
-                let j = tile.start + lj;
+        let run_tile = |mut tile: VisTile<'_>| {
+            let len = tile.vis_all.len();
+            let start = tile.start;
+            let mut p_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+            let mut t_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+            let mut ql_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+            let mut qi_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+            let mut qr_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+            let mut qs_buf = StackScratchBuf::<STREAM_TILE_COLS>::new();
+            let p_s = p.read_slice_f64(start, len, &mut p_buf);
+            let t_s = t.read_slice_f64(start, len, &mut t_buf);
+            let ql_s = ql.read_slice_f64(start, len, &mut ql_buf);
+            let qi_s = qi.read_slice_f64(start, len, &mut qi_buf);
+            let qr_s = qr.read_slice_f64(start, len, &mut qr_buf);
+            let qs_s = qs.read_slice_f64(start, len, &mut qs_buf);
+            let mut ext_s = [0.0_f64; STREAM_TILE_COLS];
+            ext.fill_tile(start, len, &mut ext_s);
+            let mut va_o = [0.0_f64; STREAM_TILE_COLS];
+            let mut ver_o = [0.0_f64; STREAM_TILE_COLS];
+            let mut vc_o = [0.0_f64; STREAM_TILE_COLS];
+            let mut eh_o = [0.0_f64; STREAM_TILE_COLS];
+            let mut er_o = [0.0_f64; STREAM_TILE_COLS];
+            for lj in 0..len {
                 let (va, ver, vc, eh, er, reg) = eval_radvis_point(
-                    p[j].to_f64(),
-                    t[j].to_f64(),
-                    ql[j].to_f64(),
-                    qi[j].to_f64(),
-                    qr[j].to_f64(),
-                    qs[j].to_f64(),
-                    ext.ext_at(j),
-                    algorithm,
-                    tc,
-                    cf,
+                    p_s[lj], t_s[lj], ql_s[lj], qi_s[lj], qr_s[lj], qs_s[lj], ext_s[lj], algorithm,
+                    tc, cf,
                 );
-                tile.vis_all[lj] = T::from_f64(va);
-                tile.vis_aer[lj] = T::from_f64(ver);
-                tile.vis_cld[lj] = T::from_f64(vc);
-                tile.ext_hydrometeor[lj] = T::from_f64(eh);
-                tile.ext_rayleigh[lj] = T::from_f64(er);
+                va_o[lj] = va;
+                ver_o[lj] = ver;
+                vc_o[lj] = vc;
+                eh_o[lj] = eh;
+                er_o[lj] = er;
                 tile.vis_regime[lj] = reg;
             }
+            tile.vis_all.write_from_f64(0, &va_o[..len]);
+            tile.vis_aer.write_from_f64(0, &ver_o[..len]);
+            tile.vis_cld.write_from_f64(0, &vc_o[..len]);
+            tile.ext_hydrometeor.write_from_f64(0, &eh_o[..len]);
+            tile.ext_rayleigh.write_from_f64(0, &er_o[..len]);
         };
         if should_parallelize(ncol) {
             tiles.into_par_iter().for_each(run_tile);
@@ -2673,14 +2734,7 @@ fn run_visibility_kernel<T: FullposFloat, E: ExtSource>(
             tiles.into_iter().for_each(run_tile);
         }
     });
-    Ok(VisibilityBatch {
-        vis_all,
-        vis_aer,
-        vis_cld,
-        ext_hydrometeor,
-        ext_rayleigh,
-        vis_regime,
-    })
+    Ok(())
 }
 
 /// Diagnose CY49R1 `RADVIS` visibility over aligned surface/level slices with optional aerosol extinction `aer_ext` [m-1].
@@ -2698,32 +2752,22 @@ pub fn diagnose_visibility_batch_with_constants<T: FullposFloat>(
     cloud_fog_constants: Option<&CloudFogConstants>,
 ) -> Result<VisibilityBatch<T>> {
     verify_opt_len(&[("aer_ext", aer_ext)], p.len())?;
-    match aer_ext {
-        Some(s) => run_visibility_kernel(
-            p,
-            t,
-            ql,
-            qi,
-            qr,
-            qs,
-            SliceExt(s),
-            algorithm,
-            constants,
-            cloud_fog_constants,
-        ),
-        None => run_visibility_kernel(
-            p,
-            t,
-            ql,
-            qi,
-            qr,
-            qs,
-            ZeroExt,
-            algorithm,
-            constants,
-            cloud_fog_constants,
-        ),
-    }
+    let ext = match aer_ext {
+        Some(s) => ExtSourceRef::Slice(T::as_float_slice(s)),
+        None => ExtSourceRef::Zero,
+    };
+    run_visibility_kernel(
+        p,
+        t,
+        ql,
+        qi,
+        qr,
+        qs,
+        ext,
+        algorithm,
+        constants,
+        cloud_fog_constants,
+    )
 }
 
 /// Diagnose CY49R1 `RADVIS` visibility computing surface aerosol extinction inline via [`AerosolExtinctionModel`].
@@ -2750,9 +2794,9 @@ pub fn diagnose_visibility_with_aerosol_model_batch_with_constants<T: FullposFlo
         qi,
         qr,
         qs,
-        DynModelExt {
-            rh,
-            mass_conc: aer_mass_conc,
+        ExtSourceRef::Model {
+            rh: T::as_float_slice(rh),
+            mass_conc: T::as_float_slice(aer_mass_conc),
             model: aerosol_model,
         },
         algorithm,
@@ -2780,20 +2824,17 @@ pub fn diagnose_visibility_with_concrete_aerosol_model_batch_with_constants<
     constants: Option<&ThermodynamicConstants>,
     cloud_fog_constants: Option<&CloudFogConstants>,
 ) -> Result<VisibilityBatch<T>> {
-    verify_all_len(&[("rh", rh), ("aer_mass_conc", aer_mass_conc)], p.len())?;
-    run_visibility_kernel(
+    diagnose_visibility_with_aerosol_model_batch_with_constants(
         p,
         t,
         ql,
         qi,
         qr,
         qs,
-        ConcreteModelExt {
-            rh,
-            mass_conc: aer_mass_conc,
-            model: aerosol_model,
-        },
+        rh,
+        aer_mass_conc,
         algorithm,
+        aerosol_model,
         constants,
         cloud_fog_constants,
     )
