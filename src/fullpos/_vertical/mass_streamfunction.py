@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._grid_utils import _projected_authalic_radius_sq, resolve_grid_radius
 from .._resource_budget import scoped_threads
 from .._xarray_compat import (
     import_xarray,
@@ -126,24 +127,6 @@ def _normalize_areas_sr(areas: np.ndarray, radius: float) -> np.ndarray:
     return arr
 
 
-def _projected_authalic_radius_sq(grid: ProjectedGrid) -> float:
-    """Return squared authalic sphere radius [m^2] matching a ProjectedGrid figure."""
-    eff_a = (
-        float(grid.semi_major_axis)
-        if grid.semi_major_axis is not None
-        else float(grid.earth_radius)
-    )
-    eff_b = float(grid.semi_minor_axis) if grid.semi_minor_axis is not None else eff_a
-    if eff_b >= eff_a * (1.0 - 1.0e-15):
-        return eff_a * eff_a
-    e2 = 1.0 - (eff_b * eff_b) / (eff_a * eff_a)
-    e = math.sqrt(max(e2, 0.0))
-    if e < 1.0e-8:
-        return eff_a * eff_a
-    qp = 1.0 + ((1.0 - e2) / e) * math.atanh(e)
-    return 0.5 * eff_a * eff_a * qp
-
-
 def _align_cell_area_for_grid(
     cell_area: Any,
     parsed: Any,
@@ -177,7 +160,7 @@ def _resolve_msf_grid_spec(
     cell_area: Any = None,
     n_bins: int | None = None,
     bin_edges: Any = None,
-    radius: float = EARTH_RADIUS_ECMWF,
+    radius: float | None = None,
     reference_da: xr.DataArray | None = None,
 ) -> tuple[dict[str, Any], tuple[int, ...], int | None, Any]:
     """Build native Rust ``grid_spec`` dict and resolve expected horizontal shape."""
@@ -206,7 +189,7 @@ def _resolve_msf_grid_spec_with_grid(
     cell_area: Any = None,
     n_bins: int | None = None,
     bin_edges: Any = None,
-    radius: float = EARTH_RADIUS_ECMWF,
+    radius: float | None = None,
     reference_da: xr.DataArray | None = None,
 ) -> tuple[dict[str, Any], tuple[int, ...], int | None, Any, Any]:
     """Build native Rust ``grid_spec`` dict, expected horizontal shape, and parsed grid."""
@@ -254,6 +237,7 @@ def _resolve_msf_grid_spec_with_grid(
         )
 
     parsed = parse_grid(grid)
+    eff_radius = resolve_grid_radius(parsed, radius=radius, default=EARTH_RADIUS_ECMWF)
     eff_n_bins = n_bins
     eff_bin_edges = bin_edges
 
@@ -309,7 +293,8 @@ def _resolve_msf_grid_spec_with_grid(
         lons_deg = parsed.lon_values()
         areas_sr = (
             _normalize_areas_sr(
-                _align_cell_area_for_grid(cell_area, parsed, (parsed.npoints,)), radius
+                _align_cell_area_for_grid(cell_area, parsed, (parsed.npoints,)),
+                eff_radius,
             )
             if cell_area is not None
             else np.asarray(grid_cell_areas(parsed), dtype=np.float64).reshape(-1)
@@ -343,7 +328,7 @@ def _resolve_msf_grid_spec_with_grid(
         areas_sr = (
             _normalize_areas_sr(
                 _align_cell_area_for_grid(cell_area, parsed, (6, parsed.n, parsed.n)),
-                radius,
+                eff_radius,
             )
             if cell_area is not None
             else parsed.cell_areas_sr().reshape(-1)
@@ -372,10 +357,10 @@ def _resolve_msf_grid_spec_with_grid(
         if cell_area is not None:
             areas_sr = _normalize_areas_sr(
                 _align_cell_area_for_grid(cell_area, parsed, (parsed.ny, parsed.nx)),
-                radius,
+                eff_radius,
             )
         elif parsed.cell_areas is not None:
-            areas_sr = _normalize_areas_sr(parsed.cell_areas, radius)
+            areas_sr = _normalize_areas_sr(parsed.cell_areas, eff_radius)
         else:
             lats_r, lons_r = parsed.latlon_rad()
             areas_sr = np.asarray(
@@ -419,7 +404,7 @@ def _resolve_msf_grid_spec_with_grid(
         if cell_area is not None:
             areas_sr = _normalize_areas_sr(
                 _align_cell_area_for_grid(cell_area, parsed, (parsed.ny, parsed.nx)),
-                radius,
+                eff_radius,
             )
         elif parsed.projection == "rotated_latlon":
             dlat_r = math.radians(abs(float(parsed.dlat)))
@@ -475,10 +460,11 @@ def _resolve_msf_grid_spec_with_grid(
         lons_deg = parsed.lons
         if cell_area is not None:
             areas_sr = _normalize_areas_sr(
-                _align_cell_area_for_grid(cell_area, parsed, (parsed.npoints,)), radius
+                _align_cell_area_for_grid(cell_area, parsed, (parsed.npoints,)),
+                eff_radius,
             )
         elif parsed.cell_areas is not None:
-            areas_sr = _normalize_areas_sr(parsed.cell_areas, radius)
+            areas_sr = _normalize_areas_sr(parsed.cell_areas, eff_radius)
         else:
             lats_r, lons_r = parsed.latlon_rad()
             u_spec: dict[str, Any] = {
@@ -775,7 +761,7 @@ def mass_streamfunction(
     lat_max: float = 5.0,
     n_bins: int | None = None,
     bin_edges=None,
-    radius: float = EARTH_RADIUS_ECMWF,
+    radius: float | None = None,
     below_surface: str = "mask",
     skipna: bool = False,
     barotropic_wind=None,
@@ -840,7 +826,7 @@ def _mass_streamfunction_impl(
     lat_max: float = 5.0,
     n_bins: int | None = None,
     bin_edges=None,
-    radius: float = EARTH_RADIUS_ECMWF,
+    radius: float | None = None,
     below_surface: str = "mask",
     skipna: bool = False,
     barotropic_wind=None,
@@ -887,6 +873,9 @@ def _mass_streamfunction_impl(
                 radius=radius,
                 reference_da=da,
             )
+        )
+        eff_radius = resolve_grid_radius(
+            parsed_grid, radius=radius, default=EARTH_RADIUS_ECMWF
         )
         npoints = _prod(horiz_shape)
         try:
@@ -1128,7 +1117,7 @@ def _mass_streamfunction_impl(
                 eff_axis=eff_axis,
                 eff_bs=eff_bs,
                 skipna=skipna,
-                radius=radius,
+                radius=eff_radius,
                 lat=lat,
                 lon=lon,
                 cell_area=cell_area,
@@ -1216,6 +1205,9 @@ def _mass_streamfunction_impl(
             bin_edges=bin_edges,
             radius=radius,
         )
+    )
+    eff_radius = resolve_grid_radius(
+        parsed_grid, radius=radius, default=EARTH_RADIUS_ECMWF
     )
     npoints = _prod(horiz_shape)
     hndim = len(horiz_shape)
@@ -1325,7 +1317,7 @@ def _mass_streamfunction_impl(
             lat_max=lat_max,
             n_bins=eff_n_bins,
             bin_edges=eff_bin_edges,
-            radius=float(radius),
+            radius=eff_radius,
             direction=stream_dir_np,
             below_surface=eff_bs,
             skipna=bool(skipna),
@@ -1420,7 +1412,7 @@ def _mass_streamfunction_impl(
         lat_max=float(lat_max),
         n_bins=eff_n_bins,
         bin_edges=eff_bin_edges,
-        radius=float(radius),
+        radius=eff_radius,
         below_surface=eff_bs,
         skipna=bool(skipna),
         barotropic_wind=bw_flat,
@@ -1454,7 +1446,7 @@ class StreamingMassStreamfunctionAccumulator:
         lat_max: float = 5.0,
         n_bins: int | None = None,
         bin_edges=None,
-        radius: float = EARTH_RADIUS_ECMWF,
+        radius: float | None = None,
         direction: str = "top_down",
         below_surface: str = "mask",
         skipna: bool = False,
@@ -1492,6 +1484,9 @@ class StreamingMassStreamfunctionAccumulator:
                 )
             )
         self._parsed_grid = parsed_grid
+        eff_radius = resolve_grid_radius(
+            parsed_grid, radius=radius, default=EARTH_RADIUS_ECMWF
+        )
         self._horiz_shape = horiz_shape
         self._npoints = _prod(horiz_shape)
         hndim = len(horiz_shape)
@@ -1566,7 +1561,7 @@ class StreamingMassStreamfunctionAccumulator:
             lat_max=float(lat_max),
             n_bins=eff_n_bins,
             bin_edges=eff_bin_edges,
-            radius=float(radius),
+            radius=eff_radius,
             direction=eff_dir,
             below_surface=eff_bs,
             skipna=bool(skipna),

@@ -6,14 +6,17 @@ time to preserve PEP 562 lazy startup and zero-xarray NumPy fast paths.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Hashable, Iterator
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from .grids import (
+    EARTH_RADIUS_ECMWF,
     CubedSphereGrid,
     GaussianGrid,
+    ProjectedGrid,
     _native_pl_i32,
     _packed_latitudes_ro,
     _packed_longitudes_ro,
@@ -431,3 +434,100 @@ def _move_horizontal_from_end(
         leading_count, target_horizontal_ndim, original_axes, source_horizontal_ndim
     )
     return np.transpose(arr, output_order)
+
+
+def _validate_positive_radius(value: object, name: str = "radius") -> float:
+    """Validate that a planet radius is a finite, strictly positive real number (not ``bool``)."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must be a positive finite float, got bool {value!r}")
+    try:
+        r = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"{name} must be a positive finite float, got {value!r}"
+        ) from exc
+    if not math.isfinite(r) or r <= 0.0:
+        raise ValueError(f"{name} must be positive and finite, got {value!r}")
+    return r
+
+
+def _authalic_radius_sq_from_axes(a: float, b: float | None) -> float:
+    """Return squared authalic sphere radius [m^2] from semi-major/minor axes ``(a, b)``."""
+    eff_b = a if b is None else b
+    if eff_b >= a * (1.0 - 1.0e-15):
+        return a * a
+    e2 = 1.0 - (eff_b * eff_b) / (a * a)
+    e = math.sqrt(max(e2, 0.0))
+    if e < 1.0e-8:
+        return a * a
+    qp = 1.0 + ((1.0 - e2) / e) * math.atanh(e)
+    return 0.5 * a * a * qp
+
+
+def _authalic_radius_from_axes(a: float, b: float | None) -> float:
+    """Return authalic sphere radius [m] from semi-major/minor axes ``(a, b)``."""
+    eff_b = a if b is None else b
+    if eff_b >= a * (1.0 - 1.0e-15):
+        return a
+    e2 = 1.0 - (eff_b * eff_b) / (a * a)
+    e = math.sqrt(max(e2, 0.0))
+    if e < 1.0e-8:
+        return a
+    qp = 1.0 + ((1.0 - e2) / e) * math.atanh(e)
+    return math.sqrt(0.5 * a * a * qp)
+
+
+def _projected_authalic_radius_sq(grid: ProjectedGrid) -> float:
+    """Return squared authalic sphere radius [m^2] matching a ProjectedGrid figure."""
+    eff_a = (
+        float(grid.semi_major_axis)
+        if grid.semi_major_axis is not None
+        else float(grid.earth_radius)
+    )
+    eff_b = float(grid.semi_minor_axis) if grid.semi_minor_axis is not None else eff_a
+    return _authalic_radius_sq_from_axes(eff_a, eff_b)
+
+
+def _extract_grid_figure_radius(grid: Any) -> float | None:
+    """Extract planet radius [m] from a grid's figure attributes, or ``None`` if absent."""
+    if grid is None:
+        return None
+    semi_major = getattr(grid, "semi_major_axis", None)
+    semi_minor = getattr(grid, "semi_minor_axis", None)
+    if semi_major is not None:
+        a = _validate_positive_radius(semi_major, "grid.semi_major_axis")
+        b = (
+            _validate_positive_radius(semi_minor, "grid.semi_minor_axis")
+            if semi_minor is not None
+            else None
+        )
+        return _authalic_radius_from_axes(a, b)
+    earth_radius = getattr(grid, "earth_radius", None)
+    if earth_radius is not None:
+        return _validate_positive_radius(earth_radius, "grid.earth_radius")
+    return None
+
+
+def resolve_grid_radius(
+    grid: Any = None,
+    *,
+    radius: float | None = None,
+    default: float = EARTH_RADIUS_ECMWF,
+    fallback_grid: Any = None,
+) -> float:
+    """Resolve planet radius [m] from explicit ``radius``, grid figure, or ``default``.
+
+    Priority:
+    1. Explicit ``radius`` when not ``None`` (validated finite and strictly positive).
+    2. ``grid`` figure (``semi_major_axis`` / ``semi_minor_axis`` authalic radius, or
+       ``earth_radius``).
+    3. ``fallback_grid`` figure when ``grid`` defines no figure.
+    4. ``default`` (defaults to ``EARTH_RADIUS_ECMWF = 6371229.0`` m).
+    """
+    if radius is not None:
+        return _validate_positive_radius(radius, "radius")
+    for candidate in (grid, fallback_grid):
+        r = _extract_grid_figure_radius(candidate)
+        if r is not None:
+            return r
+    return _validate_positive_radius(default, "radius")

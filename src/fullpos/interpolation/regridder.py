@@ -4644,6 +4644,11 @@ def _extract_unstructured_csr(
         eff_s_lsm = (
             s_lsm if (s_lsm is None or src_valid_idx is None) else s_lsm[src_valid_idx]
         )
+        from .._grid_utils import resolve_grid_radius
+
+        eff_planet_radius = resolve_grid_radius(
+            src, radius=kw.get("radius"), fallback_grid=tgt
+        )
         rp, ci, ws, sh = _load_rs_fn("csr_extract_knn")(
             eff_s_lats,
             eff_s_lons,
@@ -4666,6 +4671,7 @@ def _extract_unstructured_csr(
             stable_ties=bool(kw.get("stable_ties", True)),
             distance_tolerance_m=kw.get("distance_tolerance_m"),
             weight_prune_epsilon=kw.get("weight_prune_epsilon"),
+            planet_radius_m=eff_planet_radius,
         )
         if src_valid_idx is not None:
             ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
@@ -4673,6 +4679,11 @@ def _extract_unstructured_csr(
         return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
     if eff_method == "restructure":
+        from .._grid_utils import resolve_grid_radius
+
+        eff_planet_radius = resolve_grid_radius(
+            src, radius=kw.get("radius"), fallback_grid=tgt
+        )
         eff_s_lats = s_lats_rad if src_valid_idx is None else s_lats_rad[src_valid_idx]
         eff_s_lons = s_lons_rad if src_valid_idx is None else s_lons_rad[src_valid_idx]
         rp, ci, ws, sh = _load_rs_fn("csr_extract_restructure")(
@@ -4681,6 +4692,7 @@ def _extract_unstructured_csr(
             t_lats_rad,
             t_lons_rad,
             max_distance_m=kw.get("max_distance_m"),
+            planet_radius_m=eff_planet_radius,
         )
         if src_valid_idx is not None:
             ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)
@@ -4688,6 +4700,11 @@ def _extract_unstructured_csr(
         return _mask_csr_offdisk_rows(rp, ci, ws, sh, tgt_disk_mask)
 
     if eff_method in {"voronoi", "voronoi_statistics", "voronoi_stats"}:
+        from .._grid_utils import resolve_grid_radius
+
+        eff_planet_radius = resolve_grid_radius(
+            src, radius=kw.get("radius"), fallback_grid=tgt
+        )
         stat = kw.get("stat")
         norm_stat = (
             None if stat is None else str(stat).strip().lower().replace("-", "_")
@@ -4754,6 +4771,7 @@ def _extract_unstructured_csr(
             lsm_weight_adjustment=kw.get("lsm_weight_adjustment"),
             disambiguate_max=kw.get("disambiguate_max"),
             mir_default=bool(kw.get("mir_default", False)),
+            planet_radius_m=eff_planet_radius,
         )
         if src_valid_idx is not None:
             ci = np.ascontiguousarray(src_valid_idx[ci], dtype=ci.dtype)

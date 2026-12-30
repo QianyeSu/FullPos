@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any, Literal, overload
 
 import numpy as np
 
-from ._grid_utils import _chunk_slices
+from ._grid_utils import _chunk_slices, resolve_grid_radius
 from ._mask_validation import coerce_bool_mask
 from ._resource_budget import (
     OperatorCostProfile,
@@ -697,7 +697,7 @@ def _run_nabla_operator(
     mask=None,
     src_mask=None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -714,6 +714,11 @@ def _run_nabla_operator(
         template_da if template_da is not None else inputs[0],
         grid=grid,
         source_grid=source_grid,
+    )
+    eff_radius = resolve_grid_radius(
+        None if isinstance(resolved, dict) else resolved,
+        radius=radius,
+        default=EARTH_RADIUS,
     )
     grid_spec = (
         resolved if isinstance(resolved, dict) else _grid_to_nabla_spec(resolved)
@@ -931,7 +936,7 @@ def _run_nabla_operator(
                 merged_mask=blk_mask,
                 disk_mask=disk_mask,
                 poles_missing_values=poles_missing_values,
-                radius=radius,
+                radius=eff_radius,
                 eff_chunk_size=eff_chunk_size,
                 num_threads=eff_threads,
             )
@@ -975,7 +980,7 @@ def _run_nabla_operator(
             merged_mask=merged_mask,
             disk_mask=disk_mask,
             poles_missing_values=poles_missing_values,
-            radius=radius,
+            radius=eff_radius,
             eff_chunk_size=eff_chunk_size,
             num_threads=num_threads,
         )
@@ -992,7 +997,7 @@ def _run_nabla_operator(
                 op_name=op_name,
                 grid_label=grid_lbl,
                 poles_missing_values=poles_missing_values,
-                radius=radius,
+                radius=eff_radius,
                 keep_attrs=keep_attrs,
                 out_name=out_names[idx],
             )
@@ -1012,7 +1017,7 @@ def nabla_gradient(
     mask: Any = None,
     src_mask: Any = None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1029,7 +1034,7 @@ def nabla_gradient(
     mask: Any = None,
     src_mask: Any = None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1045,7 +1050,7 @@ def nabla_gradient(
     mask=None,
     src_mask=None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1094,7 +1099,7 @@ def nabla_divergence(
     mask: Any = None,
     src_mask: Any = None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1112,7 +1117,7 @@ def nabla_divergence(
     mask: Any = None,
     src_mask: Any = None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1129,7 +1134,7 @@ def nabla_divergence(
     mask=None,
     src_mask=None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1170,7 +1175,7 @@ def nabla_curl(
     mask: Any = None,
     src_mask: Any = None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1188,7 +1193,7 @@ def nabla_curl(
     mask: Any = None,
     src_mask: Any = None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1205,7 +1210,7 @@ def nabla_curl(
     mask=None,
     src_mask=None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1245,7 +1250,7 @@ def nabla_laplacian(
     mask: Any = None,
     src_mask: Any = None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1262,7 +1267,7 @@ def nabla_laplacian(
     mask: Any = None,
     src_mask: Any = None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",
@@ -1278,7 +1283,7 @@ def nabla_laplacian(
     mask=None,
     src_mask=None,
     poles_missing_values: bool = False,
-    radius: float = EARTH_RADIUS,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     keep_attrs: bool = True,
     chunk_size: int | Literal["auto"] | None = "auto",

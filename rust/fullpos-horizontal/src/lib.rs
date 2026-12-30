@@ -110,7 +110,8 @@ pub use kernels::{
 };
 pub use knn::{
     apply_knn_batch, apply_knn_batch_with_options, apply_knn_single, apply_knn_single_with_options,
-    apply_restructure_batch, apply_restructure_single, clear_knn_caches, clear_restructure_caches,
+    apply_restructure_batch, apply_restructure_batch_with_radius, apply_restructure_single,
+    apply_restructure_single_with_radius, clear_knn_caches, clear_restructure_caches,
     global_knn_cache, global_restructure_cache, DistanceWeighting, KnnOptions, KnnPick, KnnPlan,
     KnnPlanCache, LsmWeightConfig, MissingValueMode, RestructurePlan, RestructurePlanCache,
     DEFAULT_CLIMATE_FILTER_DELTA_M, DEFAULT_LSM_WEIGHT_ADJUSTMENT,
@@ -159,9 +160,11 @@ pub use projection::{
     validate_unrotated_lambert_south_pole, ProjectedGridGeometry, ProjectionSpec, SpaceViewSweep,
 };
 pub use spatial::{
-    approx_eq_d2, arc_m_to_unit_chord2, arc_rad_to_chord2, chord2_to_arc_rad,
-    chord_m_to_unit_chord2, dist2_xyz, latlon_to_figure_xyz, latlon_to_unit_xyz,
-    order_as_near_chord2, unit_chord2_to_arc_m, unit_chord2_to_chord_m, KdScratch, SphereKdTree,
+    approx_eq_d2, arc_m_to_unit_chord2, arc_m_to_unit_chord2_with_radius, arc_rad_to_chord2,
+    chord2_to_arc_rad, chord_m_to_unit_chord2, chord_m_to_unit_chord2_with_radius, dist2_xyz,
+    latlon_to_figure_xyz, latlon_to_unit_xyz, order_as_near_chord2,
+    order_as_near_chord2_with_radius, unit_chord2_to_arc_m, unit_chord2_to_arc_m_with_radius,
+    unit_chord2_to_chord_m, unit_chord2_to_chord_m_with_radius, KdScratch, SphereKdTree,
     EARTH_RADIUS_M,
 };
 pub use suhow::{

@@ -87,9 +87,16 @@ pub fn latlon_to_figure_xyz(
 /// Group consecutive neighbours (sorted ascending by squared chord) within `tol_m` of each
 /// group's nearest distance and sort each group by ascending `orig_idx`
 /// (matching `eckit::geo::Search` `order_as_near`). Returns the last group's leader distance
-/// in meters.
+/// in meters on sphere `EARTH_RADIUS_M`.
 pub fn order_as_near_chord2(hits: &mut [(u32, f64)], tol_m: f64) -> f64 {
-    order_as_near_chord2_with_d2(hits, tol_m).0
+    order_as_near_chord2_with_d2(hits, tol_m, EARTH_RADIUS_M).0
+}
+
+/// Group consecutive neighbours (sorted ascending by squared chord) within `tol_m` of each
+/// group's nearest distance on a sphere of radius `radius_m` \[m\] and sort each group by
+/// ascending `orig_idx`. Returns the last group's leader distance in meters.
+pub fn order_as_near_chord2_with_radius(hits: &mut [(u32, f64)], tol_m: f64, radius_m: f64) -> f64 {
+    order_as_near_chord2_with_d2(hits, tol_m, radius_m).0
 }
 
 #[inline(always)]
@@ -101,13 +108,9 @@ fn maybe_within_chord_tol(d1: f64, d2: f64, tol_eff_sq: f64) -> bool {
 }
 
 #[inline(never)]
-fn order_as_near_chord2_with_d2(hits: &mut [(u32, f64)], tol_m: f64) -> (f64, f64) {
+fn order_as_near_chord2_with_d2(hits: &mut [(u32, f64)], tol_m: f64, radius_m: f64) -> (f64, f64) {
     let mut leader_d2 = 0.0_f64;
-    let tol_u = if tol_m > 0.0 {
-        tol_m / EARTH_RADIUS_M
-    } else {
-        0.0
-    };
+    let tol_u = if tol_m > 0.0 { tol_m / radius_m } else { 0.0 };
     let tol_eff = tol_u + 1.0e-11 * (1.0 + tol_u);
     let tol_eff_sq = tol_eff * tol_eff;
     let mut first = 0_usize;
@@ -122,8 +125,9 @@ fn order_as_near_chord2_with_d2(hits: &mut [(u32, f64)], tol_m: f64) -> (f64, f6
             } else if !maybe_within_chord_tol(leader_d2, d2, tol_eff_sq) {
                 false
             } else {
-                let nm = *nearest_m.get_or_insert_with(|| unit_chord2_to_chord_m(leader_d2));
-                unit_chord2_to_chord_m(d2) - nm <= tol_m
+                let nm = *nearest_m
+                    .get_or_insert_with(|| unit_chord2_to_chord_m_with_radius(leader_d2, radius_m));
+                unit_chord2_to_chord_m_with_radius(d2, radius_m) - nm <= tol_m
             };
             if !in_group {
                 break;
@@ -133,7 +137,10 @@ fn order_as_near_chord2_with_d2(hits: &mut [(u32, f64)], tol_m: f64) -> (f64, f6
         hits[first..last].sort_unstable_by_key(|&(id, _)| id);
         first = last;
     }
-    (unit_chord2_to_chord_m(leader_d2), leader_d2)
+    (
+        unit_chord2_to_chord_m_with_radius(leader_d2, radius_m),
+        leader_d2,
+    )
 }
 
 #[inline(always)]
@@ -255,40 +262,68 @@ pub fn arc_rad_to_chord2(arc_rad: f64) -> f64 {
     4.0 * s * s
 }
 
+/// Convert 3D Euclidean chord distance in meters on a sphere of radius `radius_m` \[m\]
+/// to squared unit-sphere chord distance.
+#[inline]
+pub fn chord_m_to_unit_chord2_with_radius(dist_m: f64, radius_m: f64) -> f64 {
+    if dist_m <= 0.0 {
+        return 0.0;
+    }
+    let c = dist_m / radius_m;
+    c * c
+}
+
 /// Convert 3D Euclidean chord distance in meters (on sphere `EARTH_RADIUS_M`, matching `MIR`'s
 /// `Point3::distance` / `findInSphere`) to squared unit-sphere chord distance.
 #[inline]
 pub fn chord_m_to_unit_chord2(dist_m: f64) -> f64 {
-    if dist_m <= 0.0 {
+    chord_m_to_unit_chord2_with_radius(dist_m, EARTH_RADIUS_M)
+}
+
+/// Convert squared unit-sphere chord distance to 3D Euclidean chord distance in meters on a sphere
+/// of radius `radius_m` \[m\].
+#[inline]
+pub fn unit_chord2_to_chord_m_with_radius(chord2: f64, radius_m: f64) -> f64 {
+    if chord2 <= 0.0 {
         return 0.0;
     }
-    let c = dist_m / EARTH_RADIUS_M;
-    c * c
+    radius_m * chord2.sqrt()
 }
 
 /// Convert squared unit-sphere chord distance to 3D Euclidean chord distance in meters.
 #[inline]
 pub fn unit_chord2_to_chord_m(chord2: f64) -> f64 {
-    if chord2 <= 0.0 {
+    unit_chord2_to_chord_m_with_radius(chord2, EARTH_RADIUS_M)
+}
+
+/// Convert great-circle arc distance in meters on a sphere of radius `radius_m` \[m\] to squared
+/// unit-sphere chord distance.
+#[inline]
+pub fn arc_m_to_unit_chord2_with_radius(arc_m: f64, radius_m: f64) -> f64 {
+    if arc_m <= 0.0 {
         return 0.0;
     }
-    EARTH_RADIUS_M * chord2.sqrt()
+    arc_rad_to_chord2(arc_m / radius_m)
 }
 
 /// Convert great-circle arc distance in meters (on sphere `EARTH_RADIUS_M`) to squared
 /// unit-sphere chord distance.
 #[inline]
 pub fn arc_m_to_unit_chord2(arc_m: f64) -> f64 {
-    if arc_m <= 0.0 {
-        return 0.0;
-    }
-    arc_rad_to_chord2(arc_m / EARTH_RADIUS_M)
+    arc_m_to_unit_chord2_with_radius(arc_m, EARTH_RADIUS_M)
+}
+
+/// Convert squared unit-sphere chord distance to great-circle arc distance in meters on a sphere
+/// of radius `radius_m` \[m\].
+#[inline]
+pub fn unit_chord2_to_arc_m_with_radius(chord2: f64, radius_m: f64) -> f64 {
+    radius_m * chord2_to_arc_rad(chord2)
 }
 
 /// Convert squared unit-sphere chord distance to great-circle arc distance in meters.
 #[inline]
 pub fn unit_chord2_to_arc_m(chord2: f64) -> f64 {
-    EARTH_RADIUS_M * chord2_to_arc_rad(chord2)
+    unit_chord2_to_arc_m_with_radius(chord2, EARTH_RADIUS_M)
 }
 
 /// Return `true` when two non-negative squared distances are approximately equal within
@@ -588,32 +623,49 @@ impl SphereKdTree {
     /// deterministic lowest-index tie-breaking when two candidates are approximately equidistant
     /// (`approx_eq_d2`, matching `MIR NearestNeighbourWithLowestIndex`).
     pub fn nearest(&self, q: [f64; 3], scratch: &mut KdScratch) -> Option<(u32, f64)> {
-        self.nearest_with_tol(q, 0.0, scratch)
+        self.nearest_with_tol(q, 0.0, EARTH_RADIUS_M, scratch)
     }
 
     /// Find the closest point `(orig_idx, chord2)` to query `q` on the unit sphere, expanding
-    /// the lowest-index tie envelope by `tol_m` \[m\] (`eckit::geo::Search::search_knn_stable`
-    /// with `k = 1`). Delegates to [`SphereKdTree::nearest`] when `tol_m <= 0.0`.
+    /// the lowest-index tie envelope by `tol_m` \[m\] on sphere `EARTH_RADIUS_M`
+    /// (`eckit::geo::Search::search_knn_stable` with `k = 1`). Delegates to
+    /// [`SphereKdTree::nearest`] when `tol_m <= 0.0`.
     pub fn nearest_stable(
         &self,
         q: [f64; 3],
         tol_m: f64,
         scratch: &mut KdScratch,
     ) -> Option<(u32, f64)> {
-        self.nearest_with_tol(q, tol_m.max(0.0), scratch)
+        self.nearest_stable_with_radius(q, tol_m, EARTH_RADIUS_M, scratch)
+    }
+
+    /// Find the closest point `(orig_idx, chord2)` to query `q` on the unit sphere, expanding
+    /// the lowest-index tie envelope by `tol_m` \[m\] on a sphere of radius `planet_radius_m` \[m\].
+    pub fn nearest_stable_with_radius(
+        &self,
+        q: [f64; 3],
+        tol_m: f64,
+        planet_radius_m: f64,
+        scratch: &mut KdScratch,
+    ) -> Option<(u32, f64)> {
+        if !planet_radius_m.is_finite() || planet_radius_m <= 0.0 {
+            return None;
+        }
+        self.nearest_with_tol(q, tol_m.max(0.0), planet_radius_m, scratch)
     }
 
     fn nearest_with_tol(
         &self,
         q: [f64; 3],
         tol_m: f64,
+        planet_radius_m: f64,
         scratch: &mut KdScratch,
     ) -> Option<(u32, f64)> {
         if self.nodes.is_empty() || !q[0].is_finite() || !q[1].is_finite() || !q[2].is_finite() {
             return None;
         }
         let tol_u = if tol_m > 0.0 {
-            tol_m / EARTH_RADIUS_M
+            tol_m / planet_radius_m
         } else {
             0.0
         };
@@ -672,10 +724,13 @@ impl SphereKdTree {
                 .filter(|&(_, d2)| approx_eq_d2(d2, min_d2))
                 .min_by_key(|&(id, _)| id)
         } else {
-            let min_m = unit_chord2_to_chord_m(min_d2);
+            let min_m = unit_chord2_to_chord_m_with_radius(min_d2, planet_radius_m);
             ties.iter()
                 .copied()
-                .filter(|&(_, d2)| d2 == min_d2 || unit_chord2_to_chord_m(d2) - min_m <= tol_m)
+                .filter(|&(_, d2)| {
+                    d2 == min_d2
+                        || unit_chord2_to_chord_m_with_radius(d2, planet_radius_m) - min_m <= tol_m
+                })
                 .min_by_key(|&(id, _)| id)
         }
     }
@@ -874,8 +929,8 @@ impl SphereKdTree {
     }
 
     /// Find `k` closest points with tolerance-grouped lowest-index tie-breaking
-    /// (`eckit::geo::Search::search_knn_stable`). May return more than `k` entries when the
-    /// `k`-th group extends past index `k - 1` within `tol_m`.
+    /// (`eckit::geo::Search::search_knn_stable`) on sphere `EARTH_RADIUS_M`. May return more
+    /// than `k` entries when the `k`-th group extends past index `k - 1` within `tol_m`.
     #[inline(never)]
     pub fn k_nearest_stable(
         &self,
@@ -885,8 +940,25 @@ impl SphereKdTree {
         scratch: &mut KdScratch,
         out: &mut Vec<(u32, f64)>,
     ) {
+        self.k_nearest_stable_with_radius(q, k, tol_m, EARTH_RADIUS_M, scratch, out);
+    }
+
+    /// Find `k` closest points with tolerance-grouped lowest-index tie-breaking on a sphere of
+    /// radius `planet_radius_m` \[m\].
+    #[inline(never)]
+    pub fn k_nearest_stable_with_radius(
+        &self,
+        q: [f64; 3],
+        k: usize,
+        tol_m: f64,
+        planet_radius_m: f64,
+        scratch: &mut KdScratch,
+        out: &mut Vec<(u32, f64)>,
+    ) {
         out.clear();
         if k == 0
+            || !planet_radius_m.is_finite()
+            || planet_radius_m <= 0.0
             || self.nodes.is_empty()
             || !q[0].is_finite()
             || !q[1].is_finite()
@@ -895,7 +967,7 @@ impl SphereKdTree {
             return;
         }
         let tol = tol_m.max(0.0);
-        let tol_u = tol / EARTH_RADIUS_M;
+        let tol_u = tol / planet_radius_m;
         let (outside_d2, prune_limit) = self.k_nearest_core(q, k, tol_u, scratch, out);
         if out.is_empty() {
             return;
@@ -917,7 +989,7 @@ impl SphereKdTree {
         if !any_internal_tie && !possible_outside_tie {
             return;
         }
-        self.finish_k_nearest_stable(q, tol, outside_d2, scratch, out);
+        self.finish_k_nearest_stable(q, tol, planet_radius_m, outside_d2, scratch, out);
     }
 
     #[cold]
@@ -926,37 +998,38 @@ impl SphereKdTree {
         &self,
         q: [f64; 3],
         tol: f64,
+        planet_radius_m: f64,
         outside_d2: f64,
         scratch: &mut KdScratch,
         out: &mut Vec<(u32, f64)>,
     ) {
-        let (nearest_m, leader_d2) = order_as_near_chord2_with_d2(out, tol);
+        let (nearest_m, leader_d2) = order_as_near_chord2_with_d2(out, tol, planet_radius_m);
         let tied_past_k = if !outside_d2.is_finite() {
             false
         } else if tol == 0.0 {
             approx_eq_d2(outside_d2, leader_d2)
         } else {
-            unit_chord2_to_chord_m(outside_d2) - nearest_m <= tol
+            unit_chord2_to_chord_m_with_radius(outside_d2, planet_radius_m) - nearest_m <= tol
         };
         if !tied_past_k {
             return;
         }
-        let search_r2 = chord_m_to_unit_chord2(nearest_m + 2.0 * tol)
+        let search_r2 = chord_m_to_unit_chord2_with_radius(nearest_m + 2.0 * tol, planet_radius_m)
             .max(outside_d2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL);
         self.within_chord2(q, search_r2, scratch, out);
         out.retain(|&(_, d2)| {
             if tol == 0.0 {
                 d2 <= leader_d2 || approx_eq_d2(d2, leader_d2)
             } else {
-                unit_chord2_to_chord_m(d2) - nearest_m <= tol
+                unit_chord2_to_chord_m_with_radius(d2, planet_radius_m) - nearest_m <= tol
             }
         });
-        order_as_near_chord2_with_d2(out, tol);
+        order_as_near_chord2_with_d2(out, tol, planet_radius_m);
     }
 
-    /// Find all points within `radius_m` \[m\] including tolerance-tied points at the radius
-    /// boundary, ordered by tolerance-grouped ascending `orig_idx`
-    /// (`eckit::geo::Search::search_radius_stable`).
+    /// Find all points within `radius_m` \[m\] on sphere `EARTH_RADIUS_M` including
+    /// tolerance-tied points at the radius boundary, ordered by tolerance-grouped ascending
+    /// `orig_idx` (`eckit::geo::Search::search_radius_stable`).
     #[inline(never)]
     pub fn within_radius_stable(
         &self,
@@ -966,9 +1039,27 @@ impl SphereKdTree {
         scratch: &mut KdScratch,
         out: &mut Vec<(u32, f64)>,
     ) {
+        self.within_radius_stable_with_radius(q, radius_m, tol_m, EARTH_RADIUS_M, scratch, out);
+    }
+
+    /// Find all points within `radius_m` \[m\] on a sphere of radius `planet_radius_m` \[m\]
+    /// including tolerance-tied points at the radius boundary, ordered by tolerance-grouped
+    /// ascending `orig_idx`.
+    #[inline(never)]
+    pub fn within_radius_stable_with_radius(
+        &self,
+        q: [f64; 3],
+        radius_m: f64,
+        tol_m: f64,
+        planet_radius_m: f64,
+        scratch: &mut KdScratch,
+        out: &mut Vec<(u32, f64)>,
+    ) {
         out.clear();
         if !radius_m.is_finite()
             || radius_m < 0.0
+            || !planet_radius_m.is_finite()
+            || planet_radius_m <= 0.0
             || self.nodes.is_empty()
             || !q[0].is_finite()
             || !q[1].is_finite()
@@ -977,18 +1068,18 @@ impl SphereKdTree {
             return;
         }
         let tol = tol_m.max(0.0);
-        let base_r2 = chord_m_to_unit_chord2(radius_m);
-        let search_r2 = chord_m_to_unit_chord2(radius_m + 2.0 * tol)
+        let base_r2 = chord_m_to_unit_chord2_with_radius(radius_m, planet_radius_m);
+        let search_r2 = chord_m_to_unit_chord2_with_radius(radius_m + 2.0 * tol, planet_radius_m)
             .max(base_r2 * (1.0 + TIE_PRUNE_REL) + TIE_ABS_TOL);
         self.within_chord2(q, search_r2, scratch, out);
         out.retain(|&(_, d2)| {
             if tol == 0.0 {
                 d2 <= base_r2 || approx_eq_d2(d2, base_r2)
             } else {
-                unit_chord2_to_chord_m(d2) - radius_m <= tol
+                unit_chord2_to_chord_m_with_radius(d2, planet_radius_m) - radius_m <= tol
             }
         });
-        order_as_near_chord2_with_d2(out, tol);
+        order_as_near_chord2_with_d2(out, tol, planet_radius_m);
     }
 }
 
@@ -1669,5 +1760,61 @@ mod tests {
             assert!(maybe_within_chord_tol(d_near, d_tie, tol_eff_sq));
             assert!(!maybe_within_chord_tol(d_near, d_far, tol_eff_sq));
         }
+    }
+
+    #[test]
+    fn custom_planet_radius_chord_arc_and_stable_queries() {
+        const MARS_RADIUS_M: f64 = 3_389_500.0;
+        let d_m = 40_000.0_f64;
+
+        // Chord and arc conversions round-trip on Mars and scale monotonically with 1/R^2.
+        let c2_mars = chord_m_to_unit_chord2_with_radius(d_m, MARS_RADIUS_M);
+        let c2_earth = chord_m_to_unit_chord2(d_m);
+        assert!((unit_chord2_to_chord_m_with_radius(c2_mars, MARS_RADIUS_M) - d_m).abs() < 1.0e-9);
+        let expected_ratio = (EARTH_RADIUS_M / MARS_RADIUS_M).powi(2);
+        assert!(((c2_mars / c2_earth) - expected_ratio).abs() < 1.0e-12);
+
+        let a2_mars = arc_m_to_unit_chord2_with_radius(d_m, MARS_RADIUS_M);
+        assert!((unit_chord2_to_arc_m_with_radius(a2_mars, MARS_RADIUS_M) - d_m).abs() < 1.0e-9);
+
+        // Two points separated by 1.2 m on Earth (~0.64 m on Mars):
+        // With tol_m = 1.0 m, they tie on Mars (pick lower index 0) but do not tie on Earth (pick 1).
+        let base_lon = 1_000.0_f64 / MARS_RADIUS_M;
+        let delta_lon = 0.64_f64 / MARS_RADIUS_M; // ~1.20 m on Earth, ~0.64 m on Mars
+        let lats = [0.0, 0.0];
+        let lons = [base_lon + delta_lon, base_lon];
+        let tree = SphereKdTree::build(&lats, &lons).unwrap();
+        let q = latlon_to_unit_xyz(0.0, 0.0);
+        let mut scratch = KdScratch::new();
+        let mut out = Vec::new();
+
+        let earth_hit = tree.nearest_stable(q, 1.0, &mut scratch).unwrap();
+        let mars_hit = tree
+            .nearest_stable_with_radius(q, 1.0, MARS_RADIUS_M, &mut scratch)
+            .unwrap();
+        assert_eq!(earth_hit.0, 1);
+        assert_eq!(mars_hit.0, 0);
+
+        tree.k_nearest_stable(q, 1, 1.0, &mut scratch, &mut out);
+        assert_eq!(out[0].0, 1);
+        tree.k_nearest_stable_with_radius(q, 1, 1.0, MARS_RADIUS_M, &mut scratch, &mut out);
+        assert_eq!(out[0].0, 0);
+
+        // within_radius_stable_with_radius: 0.5 deg (~29.6 km on Mars, ~55.6 km on Earth)
+        // with 40 km cutoff finds the point on Mars but not on Earth.
+        let half_deg = 0.5_f64.to_radians();
+        let tree_grid = SphereKdTree::build(&[0.0], &[half_deg]).unwrap();
+        tree_grid.within_radius_stable(q, 40_000.0, 0.0, &mut scratch, &mut out);
+        assert!(out.is_empty());
+        tree_grid.within_radius_stable_with_radius(
+            q,
+            40_000.0,
+            0.0,
+            MARS_RADIUS_M,
+            &mut scratch,
+            &mut out,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 0);
     }
 }

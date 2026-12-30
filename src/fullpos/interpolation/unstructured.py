@@ -32,6 +32,7 @@ from .._grid_utils import (
     _referenced_grid_mapping_names,
     _strip_grid_mapping_coords,
     is_grid_mapping_coord,
+    resolve_grid_radius,
 )
 from .._resource_budget import _validate_chunk_size_arg
 from .._xarray_compat import (
@@ -820,6 +821,7 @@ def knn_interpolate(
     stable_ties: bool = True,
     distance_tolerance_m: float | None = None,
     weight_prune_epsilon: float | None = None,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -860,6 +862,7 @@ def knn_interpolate(
     stable_ties: bool = True,
     distance_tolerance_m: float | None = None,
     weight_prune_epsilon: float | None = None,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -900,6 +903,7 @@ def knn_interpolate(
     stable_ties: bool = True,
     distance_tolerance_m: float | None = None,
     weight_prune_epsilon: float | None = None,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -939,6 +943,7 @@ def knn_interpolate(
     stable_ties: bool = True,
     distance_tolerance_m: float | None = None,
     weight_prune_epsilon: float | None = None,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -972,6 +977,7 @@ def knn_interpolate(
     eff_prune_eps = _optional_float_no_bool(
         weight_prune_epsilon, "weight_prune_epsilon"
     )
+    eff_explicit_radius = None if radius is None else resolve_grid_radius(radius=radius)
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = _resolve_unstructured_policy(
         missing_mode=missing_mode,
@@ -1000,6 +1006,11 @@ def knn_interpolate(
     )
 
     def _run_one_knn(obj, src_info, pre_hdims=None):
+        eff_planet_radius = resolve_grid_radius(
+            src_info.get("grid"),
+            radius=eff_explicit_radius,
+            fallback_grid=tgt.get("grid"),
+        )
         s_lsm = _prepare_bool_1d_lsm(
             src_lsm,
             expected_shape=src_info["shape"],
@@ -1037,6 +1048,7 @@ def knn_interpolate(
                 stable_ties=bool(stable_ties),
                 distance_tolerance_m=eff_dist_tol,
                 weight_prune_epsilon=eff_prune_eps,
+                planet_radius_m=eff_planet_radius,
             )
 
         return _execute_array_or_da(
@@ -1080,6 +1092,7 @@ def restructure_interpolate(
     src_mask: Any = None,
     source_mask: Any = None,
     fill_value: float = float("nan"),
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1104,6 +1117,7 @@ def restructure_interpolate(
     src_mask: Any = None,
     source_mask: Any = None,
     fill_value: float = float("nan"),
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1128,6 +1142,7 @@ def restructure_interpolate(
     src_mask: Any = None,
     source_mask: Any = None,
     fill_value: float = float("nan"),
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1151,6 +1166,7 @@ def restructure_interpolate(
     src_mask=None,
     source_mask=None,
     fill_value: float = float("nan"),
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1170,6 +1186,7 @@ def restructure_interpolate(
     _validate_chunk_size_arg(chunk_size, 1)
     eff_max_dist = _optional_float_no_bool(max_distance_m, "max_distance_m")
     eff_fill_value = _float_no_bool(fill_value, "fill_value")
+    eff_explicit_radius = None if radius is None else resolve_grid_radius(radius=radius)
     raw_mask = src_mask if src_mask is not None else source_mask
 
     tgt = _resolve_target_geometry(
@@ -1178,6 +1195,12 @@ def restructure_interpolate(
     fn = _load_native_fn("restructure_batch")
 
     def _run_one_restructure(obj, src_info, pre_hdims=None):
+        eff_planet_radius = resolve_grid_radius(
+            src_info.get("grid"),
+            radius=eff_explicit_radius,
+            fallback_grid=tgt.get("grid"),
+        )
+
         def _restructure_kernel(flat, mask_arg):
             s_lats, s_lons, flat_s, mask_s, _ = _subset_valid_source(
                 src_info, flat, mask_arg
@@ -1191,6 +1214,7 @@ def restructure_interpolate(
                 max_distance_m=eff_max_dist,
                 src_mask=mask_s,
                 fill_value=eff_fill_value,
+                planet_radius_m=eff_planet_radius,
             )
 
         return _execute_array_or_da(
@@ -1245,6 +1269,7 @@ def voronoi_interpolate(
     lsm_weight_adjustment: float | None = None,
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1280,6 +1305,7 @@ def voronoi_interpolate(
     lsm_weight_adjustment: float | None = None,
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1315,6 +1341,7 @@ def voronoi_interpolate(
     lsm_weight_adjustment: float | None = None,
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1349,6 +1376,7 @@ def voronoi_interpolate(
     lsm_weight_adjustment: float | None = None,
     disambiguate_max: bool | None = None,
     mir_default: bool = False,
+    radius: float | None = None,
     axis: int | tuple[int, ...] = -1,
     chunk_size: ChunkSizeSpec = "auto",
     chunks: dict[str, int] | None = None,
@@ -1377,6 +1405,7 @@ def voronoi_interpolate(
     eff_lsm_adj = _optional_float_no_bool(
         lsm_weight_adjustment, "lsm_weight_adjustment"
     )
+    eff_explicit_radius = None if radius is None else resolve_grid_radius(radius=radius)
     raw_mask = src_mask if src_mask is not None else source_mask
     policy = normalize_nonlinear_policy(
         nonlinear=nonlinear,
@@ -1401,6 +1430,11 @@ def voronoi_interpolate(
 
     def _run_one_voronoi(obj, src_info, pre_hdims=None):
         src_grid_obj = src_info["grid"]
+        eff_planet_radius = resolve_grid_radius(
+            src_grid_obj,
+            radius=eff_explicit_radius,
+            fallback_grid=tgt.get("grid"),
+        )
         eff_areas = src_areas
         if (
             src_weights is None
@@ -1462,6 +1496,7 @@ def voronoi_interpolate(
                 lsm_weight_adjustment=eff_lsm_adj,
                 disambiguate_max=disambiguate_max,
                 mir_default=bool(mir_default),
+                planet_radius_m=eff_planet_radius,
             )
             if stat is None:
                 return fn(

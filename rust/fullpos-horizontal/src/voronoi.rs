@@ -36,7 +36,8 @@ use fullpos_core::{runtime_config, FullposError, FullposFloat, Result, PAR_WORK_
 use crate::nonlinear::MissingValueMode;
 use crate::plan::{mix64, should_parallelize, validate_batch_and_mask, BoundedLruCache};
 use crate::spatial::{
-    approx_eq_d2, arc_m_to_unit_chord2, latlon_to_unit_xyz, KdScratch, SphereKdTree, EARTH_RADIUS_M,
+    approx_eq_d2, arc_m_to_unit_chord2_with_radius, latlon_to_unit_xyz, KdScratch, SphereKdTree,
+    EARTH_RADIUS_M,
 };
 use crate::stats_kernels::{eval_stats_range_with_mode, StatKind, StatScratch};
 
@@ -180,6 +181,9 @@ pub struct VoronoiConfig {
     /// Tie-breaking rule for `MedianIntegral`, `Mode`, `ModeIntegral`, and `ModeBoolean`
     /// (`true` = larger value wins, matching `MIR 1.30.2` `mode-disambiguate-max = true`).
     pub disambiguate_max: bool,
+    /// Planet / sphere radius \[m\] used to convert `max_distance_m` and `mir_tie_tolerance_m`
+    /// to unit-sphere chord distances (default [`EARTH_RADIUS_M`]).
+    pub radius_m: f64,
 }
 
 impl Default for VoronoiConfig {
@@ -190,6 +194,7 @@ impl Default for VoronoiConfig {
             mir_tie_tolerance_m: None,
             lsm_weight_adjustment: None,
             disambiguate_max: true,
+            radius_m: EARTH_RADIUS_M,
         }
     }
 }
@@ -205,10 +210,17 @@ impl VoronoiConfig {
             mir_tie_tolerance_m: Some(1.0),
             lsm_weight_adjustment: Some(0.2),
             disambiguate_max: true,
+            radius_m: EARTH_RADIUS_M,
         }
     }
 
     fn validate(&self) -> Result<()> {
+        if !self.radius_m.is_finite() || self.radius_m <= 0.0 {
+            return Err(FullposError::InvalidArgument(format!(
+                "voronoi radius_m must be finite and > 0, got {}",
+                self.radius_m
+            )));
+        }
         if let Some(d) = self.max_distance_m {
             if !d.is_finite() || d < 0.0 {
                 return Err(FullposError::InvalidArgument(format!(
@@ -753,12 +765,12 @@ impl VoronoiPlan {
             }
         }
 
-        let max_chord2 = config
-            .max_distance_m
-            .map_or(f64::INFINITY, arc_m_to_unit_chord2);
+        let max_chord2 = config.max_distance_m.map_or(f64::INFINITY, |d| {
+            arc_m_to_unit_chord2_with_radius(d, config.radius_m)
+        });
         let mir_tol_unit = config
             .mir_tie_tolerance_m
-            .map(|tol_m| tol_m / EARTH_RADIUS_M);
+            .map(|tol_m| tol_m / config.radius_m);
 
         // Strict LSM separation when LSM provided without MIR weight adjustment;
         // unified Voronoi + `MethodWeighted::applyMasks` when `lsm_weight_adjustment.is_some()`.
@@ -1299,6 +1311,7 @@ struct VoronoiKey {
     mir_tie_bits: Option<u64>,
     lsm_adj_bits: Option<u64>,
     disambiguate_max: bool,
+    radius_m_bits: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1364,6 +1377,8 @@ fn compute_voronoi_key(
         }
     }
 
+    let radius_m_bits = cfg.radius_m.to_bits();
+    h2 = h2.rotate_left(13).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ radius_m_bits;
     VoronoiKey {
         digest: [mix64(h0), mix64(h1), mix64(h2), mix64(h3)],
         n_src_lat: src_lats.len(),
@@ -1378,6 +1393,7 @@ fn compute_voronoi_key(
         mir_tie_bits: cfg.mir_tie_tolerance_m.map(f64::to_bits),
         lsm_adj_bits: cfg.lsm_weight_adjustment.map(f64::to_bits),
         disambiguate_max: cfg.disambiguate_max,
+        radius_m_bits,
     }
 }
 
@@ -2737,5 +2753,90 @@ mod tests {
         .unwrap();
         assert_eq!(plan_far_notie.cell_sources(0), &[0]);
         assert!(plan_far_notie.cell_sources(1).is_empty());
+    }
+
+    #[test]
+    fn test_voronoi_custom_planet_radius_cutoff_tie_cache_and_validation() {
+        const MARS_RADIUS_M: f64 = 3_389_500.0;
+        let half_deg = 0.5_f64.to_radians(); // ~29.6 km on Mars, ~55.6 km on Earth
+        let slat = [0.0];
+        let slon = [0.0];
+        let tlat = [0.0];
+        let tlon = [half_deg];
+
+        let cfg_earth = VoronoiConfig {
+            max_distance_m: Some(40_000.0),
+            fill_unassigned_nearest: false,
+            ..VoronoiConfig::default()
+        };
+        let cfg_mars = VoronoiConfig {
+            max_distance_m: Some(40_000.0),
+            fill_unassigned_nearest: false,
+            radius_m: MARS_RADIUS_M,
+            ..VoronoiConfig::default()
+        };
+
+        let cache = VoronoiPlanCache::new();
+        let plan_earth = cache
+            .get_or_build(&slat, &slon, &tlat, &tlon, None, None, None, &cfg_earth)
+            .unwrap();
+        let plan_mars = cache
+            .get_or_build(&slat, &slon, &tlat, &tlon, None, None, None, &cfg_mars)
+            .unwrap();
+        assert_eq!(
+            cache.len(),
+            2,
+            "distinct planet radii must not collide in cache"
+        );
+        assert!(plan_earth.cell_sources(0).is_empty());
+        assert_eq!(plan_mars.cell_sources(0), &[0]);
+
+        // mir_tie_tolerance_m scales with radius_m: delta ~0.64 m on Mars (~1.20 m on Earth)
+        let base_lon = 1_000.0_f64 / MARS_RADIUS_M;
+        let delta_lon = 0.64_f64 / MARS_RADIUS_M;
+        let cfg_tie_earth = VoronoiConfig {
+            mir_tie_tolerance_m: Some(1.0),
+            ..VoronoiConfig::default()
+        };
+        let cfg_tie_mars = VoronoiConfig {
+            mir_tie_tolerance_m: Some(1.0),
+            radius_m: MARS_RADIUS_M,
+            ..VoronoiConfig::default()
+        };
+        let p_te = VoronoiPlan::build(
+            &[0.0],
+            &[0.0],
+            &[0.0, 0.0],
+            &[base_lon, base_lon + delta_lon],
+            None,
+            None,
+            None,
+            &cfg_tie_earth,
+        )
+        .unwrap();
+        let p_tm = VoronoiPlan::build(
+            &[0.0],
+            &[0.0],
+            &[0.0, 0.0],
+            &[base_lon, base_lon + delta_lon],
+            None,
+            None,
+            None,
+            &cfg_tie_mars,
+        )
+        .unwrap();
+        assert!(p_te.cell_sources(1).is_empty());
+        assert_eq!(p_tm.cell_sources(1), &[0]);
+
+        // Invalid radius_m rejected.
+        for bad_r in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let bad_cfg = VoronoiConfig {
+                radius_m: bad_r,
+                ..VoronoiConfig::default()
+            };
+            assert!(
+                VoronoiPlan::build(&slat, &slon, &tlat, &tlon, None, None, None, &bad_cfg).is_err()
+            );
+        }
     }
 }
