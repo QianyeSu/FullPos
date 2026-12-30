@@ -50,4 +50,3 @@ def test_spectral_synthesis_batch_is_reproducible_for_multi_field_inputs() -> No
     out2 = spectral_synthesis_batch(coeffs, grid="N4", ntrunc=3)
 
     np.testing.assert_allclose(out1, out2, rtol=0.0, atol=0.0)
-

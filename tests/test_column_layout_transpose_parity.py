@@ -152,8 +152,12 @@ def test_pbl_height_and_cloud_cover_axis_and_stream_parity() -> None:
     geom = np.linspace(15000.0, 100.0, nlev, dtype=np.float32)[None, None, :] * 9.80665
     geom = np.broadcast_to(geom, (nlat, nlon, nlev)).copy()
 
-    blh_auto = diagnose_pbl_height(u, v, t, q, geom, axis=-1, auto_stream=True, num_threads=2)
-    blh_mono = diagnose_pbl_height(u, v, t, q, geom, axis=-1, auto_stream=False, num_threads=2)
+    blh_auto = diagnose_pbl_height(
+        u, v, t, q, geom, axis=-1, auto_stream=True, num_threads=2
+    )
+    blh_mono = diagnose_pbl_height(
+        u, v, t, q, geom, axis=-1, auto_stream=False, num_threads=2
+    )
     blh_ax0 = diagnose_pbl_height(
         np.ascontiguousarray(np.moveaxis(u, -1, 0)),
         np.ascontiguousarray(np.moveaxis(v, -1, 0)),
@@ -171,7 +175,9 @@ def test_pbl_height_and_cloud_cover_axis_and_stream_parity() -> None:
     p_half = np.broadcast_to(p_half, (nlat, nlon, nlev + 1)).copy()
     cc = rng.uniform(0.0, 1.0, size=(nlat, nlon, nlev)).astype(np.float32)
     cc_auto = diagnose_cloud_cover(p_half, cc, axis=-1, auto_stream=True, num_threads=2)
-    cc_mono = diagnose_cloud_cover(p_half, cc, axis=-1, auto_stream=False, num_threads=2)
+    cc_mono = diagnose_cloud_cover(
+        p_half, cc, axis=-1, auto_stream=False, num_threads=2
+    )
     for k in cc_auto:
         np.testing.assert_allclose(cc_auto[k], cc_mono[k], rtol=1e-6, atol=1e-6)
 
@@ -184,7 +190,9 @@ def test_edge_cases_unaligned_overlap_0d_zerolevel_and_scoped_1t() -> None:
     assert unaligned.flags.c_contiguous
     packed = pack_vertical_to_2d(unaligned, -1, np.dtype(np.float32), "lev_col")
     assert packed.shape == (3, 20)
-    np.testing.assert_array_equal(packed, np.moveaxis(unaligned, -1, 0).reshape((3, 20)))
+    np.testing.assert_array_equal(
+        packed, np.moveaxis(unaligned, -1, 0).reshape((3, 20))
+    )
 
     unpacked = unpack_2d_to_vertical(packed, (4, 5), -1, "lev_col")
     np.testing.assert_array_equal(unpacked, unaligned)
@@ -211,7 +219,9 @@ def test_edge_cases_unaligned_overlap_0d_zerolevel_and_scoped_1t() -> None:
     with pytest.raises(ValueError, match="unsupported dtype"):
         pack_vertical_to_2d(zero_i64, 0, np.dtype(np.float32), "lev_col")
     with pytest.raises(ValueError, match="unsupported dtype"):
-        pack_vertical_to_2d(np.empty((5, 0, 4), dtype=np.int64), 1, np.dtype(np.float32), "lev_col")
+        pack_vertical_to_2d(
+            np.empty((5, 0, 4), dtype=np.int64), 1, np.dtype(np.float32), "lev_col"
+        )
 
     # 6. Negative slice starts in _stitch_target_into fall back cleanly
     dst_neg = np.zeros((6, 4), dtype=np.float32)

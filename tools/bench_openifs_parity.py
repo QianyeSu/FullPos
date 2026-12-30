@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass
 import gc
 import json
 import math
 import os
 import pathlib
+from dataclasses import asdict, dataclass
+
 try:
     import resource
 except ImportError:  # pragma: no cover - Windows
@@ -17,7 +18,8 @@ except ImportError:  # pragma: no cover - Windows
 import sys
 import tempfile
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 
 sys.dont_write_bytecode = True
 
@@ -163,7 +165,11 @@ class BenchmarkSummary:
             nt_str = (
                 f"{nt_val:.4f}"
                 if nt_val is not None and math.isfinite(nt_val)
-                else (f"{r.auto_slab.t_none_s:.4f}" if r.auto_slab.t_none_s is not None else "-")
+                else (
+                    f"{r.auto_slab.t_none_s:.4f}"
+                    if r.auto_slab.t_none_s is not None
+                    else "-"
+                )
             )
             t_str = (
                 f"{r.thread_scaling.status} ({r.thread_scaling.speedup:.2f}x)"
@@ -177,7 +183,8 @@ class BenchmarkSummary:
             )
             f_str = (
                 f"{r.fortran_speed.status} ({r.fortran_speed.ratio:.2f}x, F={r.fortran_speed.t_fortran_s:.4f}s)"
-                if r.fortran_speed.ratio is not None and r.fortran_speed.t_fortran_s is not None
+                if r.fortran_speed.ratio is not None
+                and r.fortran_speed.t_fortran_s is not None
                 else r.fortran_speed.status
             )
             p_str = (
@@ -191,7 +198,9 @@ class BenchmarkSummary:
                 f"| `{r.group}` | `{r.kernel}` | {t1_str} | {nt_str} | {t_str} | {a_str} | {f_str} | {p_str} | {rss_mb:+.2f} MiB | {overall} |"
             )
         lines.append("")
-        lines.append(f"Overall gate status: **{'PASS' if self.all_passed else 'FAIL'}**")
+        lines.append(
+            f"Overall gate status: **{'PASS' if self.all_passed else 'FAIL'}**"
+        )
         return "\n".join(lines)
 
 
@@ -205,7 +214,9 @@ def _flatten_arrays(obj: Any) -> list[Any]:
         out: list[Any] = []
         for k in sorted(obj):
             val = obj[k]
-            if isinstance(val, (np.ndarray, list, tuple, dict)) or hasattr(val, "shape"):
+            if isinstance(val, (np.ndarray, list, tuple, dict)) or hasattr(
+                val, "shape"
+            ):
                 arr = np.asarray(val)
                 if arr.ndim >= 1 and arr.size > 0:
                     out.append(arr)
@@ -263,7 +274,7 @@ def evaluate_parity_gate(
     eff_rtol = float(rtol)
     eff_atol = float(atol)
 
-    for a_raw, r_raw in zip(actual_list, ref_list):
+    for a_raw, r_raw in zip(actual_list, ref_list, strict=False):
         a_arr = np.asarray(a_raw)
         r_arr = np.asarray(r_raw)
         if a_arr.shape != r_arr.shape:
@@ -495,10 +506,11 @@ def _warmup_fullpos(eff_threads: int) -> None:
     """Pre-warm lazy submodule imports and Rayon thread pool once outside kernel timings."""
     import importlib
 
-    import fullpos as fp
-    from fullpos.grids import parse_grid
-    import fullpos.physics as fpp
     import numpy as np
+
+    import fullpos as fp
+    import fullpos.physics as fpp
+    from fullpos.grids import parse_grid
 
     for mod_name in (
         "fullpos.vertical",
@@ -525,7 +537,9 @@ def _format_live_line(
 ) -> str:
     """Format one concise single-line progress summary for stderr streaming."""
     ts = res.thread_scaling
-    base_str = f"{ts.t_1t_s:.4f}s" if math.isfinite(ts.t_1t_s) and ts.t_1t_s > 0.0 else "-"
+    base_str = (
+        f"{ts.t_1t_s:.4f}s" if math.isfinite(ts.t_1t_s) and ts.t_1t_s > 0.0 else "-"
+    )
     nt_s = ts.t_nt_s if ts.t_nt_s is not None else (res.auto_slab.t_none_s or 0.0)
     sp_str = f"{ts.speedup:.2f}x" if ts.speedup is not None else ts.status
     auto_str = (
@@ -535,7 +549,8 @@ def _format_live_line(
     )
     f_str = (
         f"{res.fortran_speed.ratio:.2f}x(F={res.fortran_speed.t_fortran_s:.3f}s)"
-        if res.fortran_speed.ratio is not None and res.fortran_speed.t_fortran_s is not None
+        if res.fortran_speed.ratio is not None
+        and res.fortran_speed.t_fortran_s is not None
         else res.fortran_speed.status
     )
     rss_mb = res.auto_slab.rss_delta_auto_bytes / (1024.0 * 1024.0)
@@ -577,8 +592,16 @@ def run_benchmark(
     else:
         inputs = build_synthetic_inputs(nlev, nlat, nlon, dtype_str)
 
-    eff_rtol = parity_rtol if parity_rtol is not None else (5e-4 if dtype_str == "float32" else 1e-11)
-    eff_atol = parity_atol if parity_atol is not None else (1e-5 if dtype_str == "float32" else 1e-12)
+    eff_rtol = (
+        parity_rtol
+        if parity_rtol is not None
+        else (5e-4 if dtype_str == "float32" else 1e-11)
+    )
+    eff_atol = (
+        parity_atol
+        if parity_atol is not None
+        else (1e-5 if dtype_str == "float32" else 1e-12)
+    )
     eff_threads = 1 if single_thread else threads
 
     _warmup_fullpos(eff_threads)
@@ -592,7 +615,9 @@ def run_benchmark(
     fortran_available = False
     libs: dict[str, CompiledFortranLib] = {}
     total_kernels = len(kernels)
-    with tempfile.TemporaryDirectory(prefix="openifs_bench_", ignore_cleanup_errors=True) as tmp_dir:
+    with tempfile.TemporaryDirectory(
+        prefix="openifs_bench_", ignore_cleanup_errors=True
+    ) as tmp_dir:
         if not no_fortran and openifs_src is not None:
             libs = compile_openifs_bench_libs(openifs_src, pathlib.Path(tmp_dir))
             fortran_available = bool(libs)
@@ -632,7 +657,9 @@ def run_benchmark(
             gc.collect()
 
             t_base = float("nan")
-            t_nt_for_gate: float | None = t_none_nt if (not single_thread and threads > 1) else None
+            t_nt_for_gate: float | None = (
+                t_none_nt if (not single_thread and threads > 1) else None
+            )
             base_parity: ParityGateResult | None = None
             skip_base = (
                 max_1t_seconds is not None
@@ -747,7 +774,11 @@ def run_benchmark(
                 passed=passed,
             )
             results.append(res)
-            print(_format_live_line(idx, total_kernels, eff_threads, res), file=sys.stderr, flush=True)
+            print(
+                _format_live_line(idx, total_kernels, eff_threads, res),
+                file=sys.stderr,
+                flush=True,
+            )
             if jsonl_path is not None:
                 with jsonl_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(asdict(res)) + "\n")
@@ -777,7 +808,9 @@ def _parse_groups(raw: list[str] | None) -> tuple[str, ...]:
             if name == "all":
                 return KERNEL_GROUPS
             if name not in KERNEL_GROUPS:
-                raise ValueError(f"Unsupported group {name!r}; expected one of {KERNEL_GROUPS}")
+                raise ValueError(
+                    f"Unsupported group {name!r}; expected one of {KERNEL_GROUPS}"
+                )
             if name not in selected:
                 selected.append(name)
     return tuple(selected) if selected else KERNEL_GROUPS
@@ -796,10 +829,14 @@ def _parse_kernels(
             if not name:
                 continue
             if name == "all":
-                return tuple(spec.name for spec in KERNEL_REGISTRY if spec.group in group_set)
+                return tuple(
+                    spec.name for spec in KERNEL_REGISTRY if spec.group in group_set
+                )
             resolved = KERNEL_ALIASES.get(name, name)
             if resolved not in KERNEL_BY_NAME:
-                raise ValueError(f"Unsupported kernel {name!r}; expected one of {ALL_KERNELS}")
+                raise ValueError(
+                    f"Unsupported kernel {name!r}; expected one of {ALL_KERNELS}"
+                )
             if resolved not in selected:
                 selected.append(resolved)
     return tuple(selected)
@@ -936,7 +973,9 @@ def main(argv: list[str] | None = None) -> int:
     print(summary.to_markdown())
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8")
+        args.json_out.write_text(
+            json.dumps(summary.to_dict(), indent=2) + "\n", encoding="utf-8"
+        )
 
     if args.check and not summary.all_passed:
         return 1

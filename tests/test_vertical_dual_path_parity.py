@@ -30,9 +30,17 @@ def test_vertical_velocity_full_p_masked_half_and_q_reversal_397() -> None:
         div, pressure=p_1d, temperature=temp, output="w", axis=0, auto_stream=False
     )
     w_1d_strm = fp.vertical_velocity(
-        div, pressure=p_1d, temperature=temp, output="w", axis=0, auto_stream=True, chunks=2
+        div,
+        pressure=p_1d,
+        temperature=temp,
+        output="w",
+        axis=0,
+        auto_stream=True,
+        chunks=2,
     )
-    w_nd = fp.vertical_velocity(div, pressure=p_nd, temperature=temp, output="w", axis=0)
+    w_nd = fp.vertical_velocity(
+        div, pressure=p_nd, temperature=temp, output="w", axis=0
+    )
     om_1d = fp.vertical_velocity(div, pressure=p_1d, output="omega", axis=0)
     analytic_w = -om_1d * _RD * temp / (p_1d[:, None] * _RG)
     for arr in (w_1d_mono, w_1d_strm, w_nd):
@@ -55,7 +63,9 @@ def test_vertical_velocity_full_p_masked_half_and_q_reversal_397() -> None:
         )
         interior = w_half[1:-1, 0]
         assert np.all(np.isfinite(interior))
-        np.testing.assert_allclose(interior, 1.0e-5 * _RD * 250.0 / _RG, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            interior, 1.0e-5 * _RD * 250.0 / _RG, rtol=1e-11, atol=1e-12
+        )
 
     # 3. Half-level w reversal invariance with specific_humidity (monolithic & streaming)
     for streaming_kw in (
@@ -137,7 +147,11 @@ def test_mass_streamfunction_native_vs_streaming_parity_398() -> None:
 
     for skipna in (True, False):
         m_nat = fp.mass_streamfunction(
-            v_nan, pressure=p_full, surface_pressure=ps, skipna=skipna, auto_stream=False
+            v_nan,
+            pressure=p_full,
+            surface_pressure=ps,
+            skipna=skipna,
+            auto_stream=False,
         )
         s_nat = fp.mass_streamfunction(
             v_nan,
@@ -160,7 +174,9 @@ def test_mass_streamfunction_native_vs_streaming_parity_398() -> None:
 
     # Ascending vs descending native-level parity
     v_desc = v_da.isel(level=slice(None, None, -1))
-    m_asc = fp.mass_streamfunction(v_da, pressure=p_full, surface_pressure=ps, auto_stream=False)
+    m_asc = fp.mass_streamfunction(
+        v_da, pressure=p_full, surface_pressure=ps, auto_stream=False
+    )
     m_desc = fp.mass_streamfunction(
         v_desc, pressure=p_full[::-1], surface_pressure=ps, auto_stream=False
     )
@@ -180,11 +196,17 @@ def test_mass_streamfunction_native_vs_streaming_parity_398() -> None:
     for kw in (dict(auto_stream=False), dict(auto_stream=True, chunks={"level": 2})):
         with pytest.raises(ValueError, match="surface_pressure"):
             fp.mass_streamfunction(
-                v_da, pressure=p_full, surface_pressure=ps_nan, below_surface="clamp", **kw
+                v_da,
+                pressure=p_full,
+                surface_pressure=ps_nan,
+                below_surface="clamp",
+                **kw,
             )
 
 
-def _assert_weather_dual_path(fn, *args, keys: tuple[str, ...], chunks: int = 2, **kwargs) -> None:
+def _assert_weather_dual_path(
+    fn, *args, keys: tuple[str, ...], chunks: int = 2, **kwargs
+) -> None:
     mono = fn(*args, axis=0, auto_stream=False, **kwargs)
     strm = fn(*args, axis=0, auto_stream=True, chunks=chunks, **kwargs)
     with fp.resource_budget(max_mem=64):
@@ -276,9 +298,13 @@ def _assert_ocean_dual_path(arr: np.ndarray, **kw) -> None:
 def test_ocean_isopycnal_deepest_tie_nan_eos_and_seafloor_tol_405() -> None:
     """Issue #405: ocean streaming matches monolithic on equal-density tie, NaN EOS, 4-ULP guard."""
     # 1. Equal-density bottom tie under deepest_crossing
-    t = np.array([22.0, 18.0, 15.0, 15.0], dtype=np.float64)[:, None, None] * np.ones((1, 2, 2))
+    t = np.array([22.0, 18.0, 15.0, 15.0], dtype=np.float64)[:, None, None] * np.ones(
+        (1, 2, 2)
+    )
     s = np.full_like(t, 35.0)
-    v = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)[:, None, None] * np.ones((1, 2, 2))
+    v = np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float64)[:, None, None] * np.ones(
+        (1, 2, 2)
+    )
     sig_bot = float(fp.ocean_potential_density(np.array([15.0]), np.array([35.0]))[0])
     _assert_ocean_dual_path(
         v,
@@ -307,7 +333,9 @@ def test_ocean_isopycnal_deepest_tie_nan_eos_and_seafloor_tol_405() -> None:
     # 3. Seafloor clamp 4-ULP tolerance (positive down & positive up)
     z_src = np.array([10.0, 50.0, 100.0, 200.0], dtype=np.float64)
     bathy = np.full((2, 2), 200.0, dtype=np.float64)
-    dst_eps = np.array([200.0 * (1.0 + 2.0 * np.finfo(np.float64).eps)], dtype=np.float64)
+    dst_eps = np.array(
+        [200.0 * (1.0 + 2.0 * np.finfo(np.float64).eps)], dtype=np.float64
+    )
     _assert_ocean_dual_path(
         v,
         target="depth",
@@ -335,11 +363,20 @@ def test_weather_and_column_integral_dtype_parity_406() -> None:
     bk = np.array([0.0, 0.2, 0.7, 1.0], dtype=np.float64)
 
     # 1. Mixed f32 + f64 freezing level (DataArray & ndarray)
-    t32 = xr.DataArray(np.full((3, 2, 2), 260.0, dtype=np.float32), dims=("hybrid", "y", "x"))
-    q64 = xr.DataArray(np.full((3, 2, 2), 5e-3, dtype=np.float64), dims=("hybrid", "y", "x"))
+    t32 = xr.DataArray(
+        np.full((3, 2, 2), 260.0, dtype=np.float32), dims=("hybrid", "y", "x")
+    )
+    q64 = xr.DataArray(
+        np.full((3, 2, 2), 5e-3, dtype=np.float64), dims=("hybrid", "y", "x")
+    )
     sp32 = xr.DataArray(np.full((2, 2), 101325.0, dtype=np.float32), dims=("y", "x"))
     m_fz = fp.diagnose_freezing_level(
-        t32, ak=ak, bk=bk, surface_pressure=sp32, specific_humidity=q64, auto_stream=False
+        t32,
+        ak=ak,
+        bk=bk,
+        surface_pressure=sp32,
+        specific_humidity=q64,
+        auto_stream=False,
     )
     s_fz = fp.diagnose_freezing_level(
         t32,
@@ -363,9 +400,16 @@ def test_weather_and_column_integral_dtype_parity_406() -> None:
     np.testing.assert_allclose(g1.values, g2.values, **_TOL)
 
     # 3. Mixed f32 + f64 precipitation type and cloud base
-    cc32 = xr.DataArray(np.full((3, 2, 2), 0.6, dtype=np.float32), dims=("hybrid", "y", "x"))
+    cc32 = xr.DataArray(
+        np.full((3, 2, 2), 0.6, dtype=np.float32), dims=("hybrid", "y", "x")
+    )
     m_pt = fp.diagnose_precipitation_type(
-        t32, ak=ak, bk=bk, surface_pressure=sp32, specific_humidity=q64, auto_stream=False
+        t32,
+        ak=ak,
+        bk=bk,
+        surface_pressure=sp32,
+        specific_humidity=q64,
+        auto_stream=False,
     )
     s_pt = fp.diagnose_precipitation_type(
         t32,
@@ -398,12 +442,18 @@ def test_weather_and_column_integral_dtype_parity_406() -> None:
         chunks={"hybrid": 2, "y": 1},
     )
     assert m_cb["cloud_base"].dtype == s_cb["cloud_base"].dtype == np.float64
-    np.testing.assert_allclose(m_cb["cloud_base"].values, s_cb["cloud_base"].values, **_TOL)
+    np.testing.assert_allclose(
+        m_cb["cloud_base"].values, s_cb["cloud_base"].values, **_TOL
+    )
 
     # 4. Pure f32 diagnose_tcwv / column_integral dtype parity across auto_stream & chunks
-    q32 = xr.DataArray(np.full((3, 4, 4), 1e-3, dtype=np.float32), dims=("hybrid", "y", "x"))
+    q32 = xr.DataArray(
+        np.full((3, 4, 4), 1e-3, dtype=np.float32), dims=("hybrid", "y", "x")
+    )
     ps = np.full((4, 4), 101325.0, dtype=np.float64)
-    e = fp.diagnose_tcwv(q32, hybrid_coefficients=(ak, bk), surface_pressure=ps, auto_stream=False)
+    e = fp.diagnose_tcwv(
+        q32, hybrid_coefficients=(ak, bk), surface_pressure=ps, auto_stream=False
+    )
     s1 = fp.diagnose_tcwv(
         q32,
         hybrid_coefficients=(ak, bk),
@@ -419,11 +469,19 @@ def test_weather_and_column_integral_dtype_parity_406() -> None:
         chunks={"hybrid": 2, "y": 2},
     )
     assert e.dtype == s1.dtype == s2.dtype == np.float32
-    np.testing.assert_allclose(e.values, s1.values, rtol=1e-6, atol=1e-6, equal_nan=True)
-    np.testing.assert_allclose(e.values, s2.values, rtol=1e-6, atol=1e-6, equal_nan=True)
+    np.testing.assert_allclose(
+        e.values, s1.values, rtol=1e-6, atol=1e-6, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        e.values, s2.values, rtol=1e-6, atol=1e-6, equal_nan=True
+    )
 
     e_np = fp.column_integral(
-        q32.values, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0, auto_stream=False
+        q32.values,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=0,
+        auto_stream=False,
     )
     s_np = fp.column_integral(
         q32.values,

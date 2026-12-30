@@ -54,7 +54,9 @@ def _process_variable(args: argparse.Namespace, variable: str) -> dict:
         },
     )
     if variable not in ds:
-        raise KeyError(f"{variable!r} not found after gribx open; data_vars={list(ds.data_vars)}")
+        raise KeyError(
+            f"{variable!r} not found after gribx open; data_vars={list(ds.data_vars)}"
+        )
     obj = ds[variable]
     if args.time_index is not None and "time" in obj.dims:
         obj = obj.isel(time=args.time_index)
@@ -117,14 +119,20 @@ def _nan_stat(values, func) -> float | None:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Regrid selected variables from a GRIB file.")
+    parser = argparse.ArgumentParser(
+        description="Regrid selected variables from a GRIB file."
+    )
     parser.add_argument("path", type=Path)
     parser.add_argument("--variables", nargs="+", required=True)
     parser.add_argument("--type-of-level", required=True)
     parser.add_argument("--target-grid", default="O160")
-    parser.add_argument("--method", choices=["linear", "spectral", "masked"], default="linear")
+    parser.add_argument(
+        "--method", choices=["linear", "spectral", "masked"], default="linear"
+    )
     parser.add_argument("--chunk-size", type=_parse_chunk_size, default=64)
-    parser.add_argument("--missing-policy", choices=["error", "ignore"], default="error")
+    parser.add_argument(
+        "--missing-policy", choices=["error", "ignore"], default="error"
+    )
     parser.add_argument("--time-index", type=int, default=0)
     parser.add_argument("--max-levels", type=int, default=None)
     parser.add_argument("--level-dim", default="hybrid")

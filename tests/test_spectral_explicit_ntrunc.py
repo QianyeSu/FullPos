@@ -6,15 +6,6 @@ import sys
 import numpy as np
 import pytest
 import xarray as xr
-from fullpos._vertical.diagnostics import _normalize_ntrunc
-from fullpos.grids import classic_reduced_grid_from_pl, parse_grid
-from fullpos.spectral import (
-    spectral_fit_batch,
-    spectral_fit_chunks,
-    spectral_regrid_batch,
-    spectral_synthesis_batch,
-    spectral_synthesis_chunks,
-)
 
 from fullpos import (
     bandpass_spectral_filter,
@@ -33,9 +24,20 @@ from fullpos import (
     spectral_vordiv,
     spectral_wind_synthesis,
 )
+from fullpos._vertical.diagnostics import _normalize_ntrunc
+from fullpos.grids import classic_reduced_grid_from_pl, parse_grid
+from fullpos.spectral import (
+    spectral_fit_batch,
+    spectral_fit_chunks,
+    spectral_regrid_batch,
+    spectral_synthesis_batch,
+    spectral_synthesis_chunks,
+)
 
 
-def _synthetic_scalar_coeffs(ntrunc: int, nfield: int = 1, *, dtype=np.float64) -> np.ndarray:
+def _synthetic_scalar_coeffs(
+    ntrunc: int, nfield: int = 1, *, dtype=np.float64
+) -> np.ndarray:
     nspec2 = (ntrunc + 1) * (ntrunc + 2)
     coeffs = np.zeros((nfield, nspec2), dtype=np.float64)
     for f in range(nfield):
@@ -72,7 +74,9 @@ def _synthetic_vordiv_coeffs(
     return vor.astype(dtype, copy=False), div.astype(dtype, copy=False)
 
 
-def _sparse_high_wavenumber_coeffs(ntrunc: int, active_ns: tuple[int, ...]) -> np.ndarray:
+def _sparse_high_wavenumber_coeffs(
+    ntrunc: int, active_ns: tuple[int, ...]
+) -> np.ndarray:
     nspec2 = (ntrunc + 1) * (ntrunc + 2)
     coeffs = np.zeros(nspec2, dtype=np.float64)
     active = set(active_ns)
@@ -149,8 +153,14 @@ def test_ntrunc_none_remains_backward_compatible_default(grid_name: str) -> None
     assert _normalize_ntrunc(grid, None) == default_ntrunc
     assert spectral_fit_values(field, grid=grid_name).shape == (expected_nspec2,)
     assert spectral_fit(field, grid=grid_name).shape == (expected_nspec2,)
-    assert spectral_fit_batch(field.reshape(1, -1), grid=grid_name).shape == (1, expected_nspec2)
-    assert spectral_fit_chunks(field.reshape(1, -1), grid=grid_name).shape == (1, expected_nspec2)
+    assert spectral_fit_batch(field.reshape(1, -1), grid=grid_name).shape == (
+        1,
+        expected_nspec2,
+    )
+    assert spectral_fit_chunks(field.reshape(1, -1), grid=grid_name).shape == (
+        1,
+        expected_nspec2,
+    )
 
     vor_s, div_s = spectral_vordiv(u, v, grid=grid_name)
     assert vor_s.shape == (expected_nspec2,)
@@ -166,7 +176,9 @@ def test_ntrunc_none_remains_backward_compatible_default(grid_name: str) -> None
     assert spectral_synthesis_values(c_linear[0], grid=grid_name).shape == shape
 
 
-@pytest.mark.parametrize("grid_name,ntrunc", [("F32", 42), ("F32", 63), ("O32", 42), ("O32", 63)])
+@pytest.mark.parametrize(
+    "grid_name,ntrunc", [("F32", 42), ("F32", 63), ("O32", 42), ("O32", 63)]
+)
 def test_explicit_cubic_and_linear_ntrunc_roundtrips_f32_and_f64(
     grid_name: str, ntrunc: int
 ) -> None:
@@ -186,12 +198,16 @@ def test_explicit_cubic_and_linear_ntrunc_roundtrips_f32_and_f64(
     # 1. Scalar fit <-> synthesis across all public wrappers in f64 and f32.
     coeffs = _synthetic_scalar_coeffs(ntrunc, 2, dtype=np.float64)
     gp_batch = spectral_synthesis_batch(coeffs, grid=grid_name, ntrunc=ntrunc)
-    rt_batch = spectral_fit_batch(gp_batch.reshape((2, -1)), grid=grid_name, ntrunc=ntrunc)
+    rt_batch = spectral_fit_batch(
+        gp_batch.reshape((2, -1)), grid=grid_name, ntrunc=ntrunc
+    )
     assert rt_batch.shape == (2, nspec2)
     scale_c = float(np.max(np.abs(coeffs)))
     assert float(np.max(np.abs(rt_batch - coeffs))) / scale_c < tol_scalar
 
-    gp_chunks = spectral_synthesis_chunks(coeffs, grid=grid_name, ntrunc=ntrunc, chunk_size=1)
+    gp_chunks = spectral_synthesis_chunks(
+        coeffs, grid=grid_name, ntrunc=ntrunc, chunk_size=1
+    )
     rt_chunks = spectral_fit_chunks(
         gp_chunks.reshape((2, -1)), grid=grid_name, ntrunc=ntrunc, chunk_size=1
     )
@@ -201,7 +217,9 @@ def test_explicit_cubic_and_linear_ntrunc_roundtrips_f32_and_f64(
     rt_1 = spectral_fit_values(gp_1, grid=grid_name, ntrunc=ntrunc)
     assert float(np.max(np.abs(rt_1 - coeffs[0]))) / scale_c < tol_scalar
 
-    coeffs_nd = spectral_fit(gp_batch, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=1)
+    coeffs_nd = spectral_fit(
+        gp_batch, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=1
+    )
     gp_nd = spectral_synthesis(coeffs_nd, grid=grid_name, ntrunc=ntrunc, chunk_size=1)
     scale_gp = float(np.max(np.abs(gp_batch)))
     assert float(np.max(np.abs(gp_nd - gp_batch))) / scale_gp < tol_scalar
@@ -209,17 +227,34 @@ def test_explicit_cubic_and_linear_ntrunc_roundtrips_f32_and_f64(
     coeffs_f32 = coeffs.astype(np.float32)
     gp_f32 = spectral_synthesis(coeffs_f32, grid=grid_name, ntrunc=ntrunc, chunk_size=1)
     assert gp_f32.dtype == np.float32
-    rt_f32 = spectral_fit(gp_f32, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=1)
+    rt_f32 = spectral_fit(
+        gp_f32, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=1
+    )
     assert rt_f32.dtype == np.float32
-    rt_f64_from_f32 = spectral_fit(gp_f32.astype(np.float64), grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=1)
-    assert float(np.max(np.abs(rt_f32.astype(np.float64) - rt_f64_from_f32))) / scale_c < 1.0e-5
+    rt_f64_from_f32 = spectral_fit(
+        gp_f32.astype(np.float64),
+        grid=grid_name,
+        ntrunc=ntrunc,
+        axis=axis,
+        chunk_size=1,
+    )
+    assert (
+        float(np.max(np.abs(rt_f32.astype(np.float64) - rt_f64_from_f32))) / scale_c
+        < 1.0e-5
+    )
 
     # 2. spectral_vordiv <-> spectral_wind_synthesis + helmholtz_decomposition + FPUV2KP + KE.
     vor_s, div_s = _synthetic_vordiv_coeffs(ntrunc, 2, dtype=np.float64)
     u, v = spectral_wind_synthesis(vor_s, div_s, grid=grid_name, ntrunc=ntrunc)
-    vor_rt, div_rt = spectral_vordiv(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=1)
-    assert float(np.max(np.abs(vor_rt - vor_s))) / float(np.max(np.abs(vor_s))) < tol_wind
-    assert float(np.max(np.abs(div_rt - div_s))) / float(np.max(np.abs(div_s))) < tol_wind
+    vor_rt, div_rt = spectral_vordiv(
+        u, v, grid=grid_name, ntrunc=ntrunc, axis=axis, chunk_size=1
+    )
+    assert (
+        float(np.max(np.abs(vor_rt - vor_s))) / float(np.max(np.abs(vor_s))) < tol_wind
+    )
+    assert (
+        float(np.max(np.abs(div_rt - div_s))) / float(np.max(np.abs(div_s))) < tol_wind
+    )
 
     u_rt, v_rt = spectral_wind_synthesis(vor_rt, div_rt, grid=grid_name)
     max_u = float(np.max(np.abs(u)))
@@ -244,29 +279,56 @@ def test_explicit_cubic_and_linear_ntrunc_roundtrips_f32_and_f64(
     psi_gp, chi_gp = spectral_streamfunction_velocity_potential(
         u, v, grid=grid_name, ntrunc=ntrunc, axis=axis
     )
-    assert float(np.max(np.abs(psi_gp - dec["psi"]))) / float(np.max(np.abs(dec["psi"]))) < 1.0e-12
-    assert float(np.max(np.abs(chi_gp - dec["chi"]))) / float(np.max(np.abs(dec["chi"]))) < 1.0e-12
+    assert (
+        float(np.max(np.abs(psi_gp - dec["psi"]))) / float(np.max(np.abs(dec["psi"])))
+        < 1.0e-12
+    )
+    assert (
+        float(np.max(np.abs(chi_gp - dec["chi"]))) / float(np.max(np.abs(dec["chi"])))
+        < 1.0e-12
+    )
 
     kp = fpuv2kp(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis)
-    assert float(np.max(np.abs(kp["psi"] - dec["psi"]))) / float(np.max(np.abs(dec["psi"]))) < 1.0e-12
-    assert float(np.max(np.abs(kp["chi"] - dec["chi"]))) / float(np.max(np.abs(dec["chi"]))) < 1.0e-12
+    assert (
+        float(np.max(np.abs(kp["psi"] - dec["psi"])))
+        / float(np.max(np.abs(dec["psi"])))
+        < 1.0e-12
+    )
+    assert (
+        float(np.max(np.abs(kp["chi"] - dec["chi"])))
+        / float(np.max(np.abs(dec["chi"])))
+        < 1.0e-12
+    )
 
     ke_grid = kinetic_energy_spectrum(u, v, grid=grid_name, ntrunc=ntrunc, axis=axis)
-    ke_spec = kinetic_energy_spectrum(vor_rt, div_rt, ntrunc=ntrunc, spectral_input=True)
-    np.testing.assert_allclose(ke_grid["total"], ke_spec["total"], rtol=1.0e-12, atol=1.0e-20)
+    ke_spec = kinetic_energy_spectrum(
+        vor_rt, div_rt, ntrunc=ntrunc, spectral_input=True
+    )
+    np.testing.assert_allclose(
+        ke_grid["total"], ke_spec["total"], rtol=1.0e-12, atol=1.0e-20
+    )
     mean_ke = _grid_global_mean_ke(u, v, grid_name)
-    assert float(np.max(np.abs(np.sum(ke_grid["total"], axis=-1) - mean_ke) / mean_ke)) < tol_wind
+    assert (
+        float(np.max(np.abs(np.sum(ke_grid["total"], axis=-1) - mean_ke) / mean_ke))
+        < tol_wind
+    )
 
     # f32 Helmholtz & vordiv parity.
     u_f32 = u.astype(np.float32)
     v_f32 = v.astype(np.float32)
-    vor_f32, div_f32 = spectral_vordiv(u_f32, v_f32, grid=grid_name, ntrunc=ntrunc, axis=axis)
+    vor_f32, div_f32 = spectral_vordiv(
+        u_f32, v_f32, grid=grid_name, ntrunc=ntrunc, axis=axis
+    )
     assert vor_f32.dtype == np.float32 and div_f32.dtype == np.float32
     dec_f32 = helmholtz_decomposition(
         u_f32, v_f32, grid=grid_name, ntrunc=ntrunc, axis=axis, include_vordiv=True
     )
     assert dec_f32["u_rot"].dtype == np.float32
-    assert float(np.max(np.abs(dec_f32["u_rot"].astype(np.float64) - dec["u_rot"]))) / max_u < 1.0e-5
+    assert (
+        float(np.max(np.abs(dec_f32["u_rot"].astype(np.float64) - dec["u_rot"])))
+        / max_u
+        < 1.0e-5
+    )
 
 
 def test_explicit_ntrunc_filters_regrid_and_xarray_accessors() -> None:
@@ -279,7 +341,11 @@ def test_explicit_ntrunc_filters_regrid_and_xarray_accessors() -> None:
     regrid_out = spectral_regrid_batch(
         gp.reshape((2, -1)), source_grid="F32", target_grid="F32", ntrunc=ntrunc
     )
-    assert float(np.max(np.abs(regrid_out - gp.astype(np.float32)))) / float(np.max(np.abs(gp))) < 1.0e-5
+    assert (
+        float(np.max(np.abs(regrid_out - gp.astype(np.float32))))
+        / float(np.max(np.abs(gp)))
+        < 1.0e-5
+    )
 
     da = xr.DataArray(
         gp,
@@ -345,12 +411,17 @@ def test_explicit_ntrunc_validation_bounds_unified() -> None:
         with pytest.raises(ValueError, match="ntrunc must be between 0 and 63"):
             helmholtz_decomposition(u, v, grid="F32", ntrunc=bad_ntrunc)
         with pytest.raises(ValueError, match="ntrunc must be between 0 and 63"):
-            spectral_streamfunction_velocity_potential(u, v, grid="F32", ntrunc=bad_ntrunc)
+            spectral_streamfunction_velocity_potential(
+                u, v, grid="F32", ntrunc=bad_ntrunc
+            )
         with pytest.raises(ValueError, match="ntrunc must be between 0 and 63"):
             kinetic_energy_spectrum(u, v, grid="F32", ntrunc=bad_ntrunc)
         with pytest.raises(ValueError, match="ntrunc must be between 0 and 63"):
             spectral_regrid_batch(
-                field.reshape(1, -1), source_grid="F32", target_grid="F32", ntrunc=bad_ntrunc
+                field.reshape(1, -1),
+                source_grid="F32",
+                target_grid="F32",
+                ntrunc=bad_ntrunc,
             )
         with pytest.raises(ValueError, match="ntrunc must be between 0 and 63"):
             spectral_filter(field, grid="F32", ntrunc=bad_ntrunc)
@@ -362,13 +433,17 @@ def test_explicit_ntrunc_validation_bounds_unified() -> None:
 
     # Reduced grid with smaller equatorial nloen is bounded by min(nlat - 1, max_nlon // 2 - 1).
     pl_narrow = np.array([12, 16, 20, 24, 24, 20, 16, 12], dtype=np.int64)
-    narrow_grid = classic_reduced_grid_from_pl(4, pl_narrow)  # nlat=8 -> 7, max_nlon=24 -> 11; min=7
+    narrow_grid = classic_reduced_grid_from_pl(
+        4, pl_narrow
+    )  # nlat=8 -> 7, max_nlon=24 -> 11; min=7
     assert _normalize_ntrunc(narrow_grid, 7) == 7
     with pytest.raises(ValueError, match="ntrunc must be between 0 and 7"):
         _normalize_ntrunc(narrow_grid, 8)
 
     # Symmetric 16-lat grid with max_nlon = 24 -> nlat - 1 = 15, max_nlon // 2 - 1 = 11 -> limit 11.
-    sym_pl = np.array([12, 16, 20, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 20, 16, 12], dtype=np.int64)
+    sym_pl = np.array(
+        [12, 16, 20, 24, 24, 24, 24, 24, 24, 24, 24, 24, 24, 20, 16, 12], dtype=np.int64
+    )
     short_grid = classic_reduced_grid_from_pl(8, sym_pl)
     assert _normalize_ntrunc(short_grid, 11) == 11
     with pytest.raises(ValueError, match="ntrunc must be between 0 and 11"):
@@ -409,12 +484,20 @@ def test_f480_t639_roundtrip_helmholtz_and_default_invariance() -> None:
 
     # 3. Vector spectral_vordiv <-> spectral_wind_synthesis & helmholtz_decomposition at F480 T639.
     vor_s, div_s = _sparse_high_wavenumber_vordiv(ntrunc, active_ns=(2, 200, 500, 639))
-    u, v = spectral_wind_synthesis(vor_s[None, :], div_s[None, :], grid=grid_name, ntrunc=ntrunc)
+    u, v = spectral_wind_synthesis(
+        vor_s[None, :], div_s[None, :], grid=grid_name, ntrunc=ntrunc
+    )
     assert u.shape == (1, 960, 1920)
     vor_rt, div_rt = spectral_vordiv(u, v, grid=grid_name, ntrunc=ntrunc)
     assert vor_rt.shape == (1, nspec2_t639)
-    assert float(np.max(np.abs(vor_rt[0] - vor_s))) / float(np.max(np.abs(vor_s))) < 1.0e-11
-    assert float(np.max(np.abs(div_rt[0] - div_s))) / float(np.max(np.abs(div_s))) < 1.0e-11
+    assert (
+        float(np.max(np.abs(vor_rt[0] - vor_s))) / float(np.max(np.abs(vor_s)))
+        < 1.0e-11
+    )
+    assert (
+        float(np.max(np.abs(div_rt[0] - div_s))) / float(np.max(np.abs(div_s)))
+        < 1.0e-11
+    )
 
     dec = helmholtz_decomposition(
         u,
@@ -430,15 +513,29 @@ def test_f480_t639_roundtrip_helmholtz_and_default_invariance() -> None:
     assert float(np.max(np.abs(dec["u_rot"] + dec["u_div"] - u))) / max_u < 1.0e-11
     assert float(np.max(np.abs(dec["v_rot"] + dec["v_div"] - v))) / max_v < 1.0e-11
 
-    psi_gp, chi_gp = spectral_streamfunction_velocity_potential(u, v, grid=grid_name, ntrunc=ntrunc)
-    assert float(np.max(np.abs(psi_gp - dec["psi"]))) / float(np.max(np.abs(dec["psi"]))) < 1.0e-12
-    assert float(np.max(np.abs(chi_gp - dec["chi"]))) / float(np.max(np.abs(dec["chi"]))) < 1.0e-12
+    psi_gp, chi_gp = spectral_streamfunction_velocity_potential(
+        u, v, grid=grid_name, ntrunc=ntrunc
+    )
+    assert (
+        float(np.max(np.abs(psi_gp - dec["psi"]))) / float(np.max(np.abs(dec["psi"])))
+        < 1.0e-12
+    )
+    assert (
+        float(np.max(np.abs(chi_gp - dec["chi"]))) / float(np.max(np.abs(dec["chi"])))
+        < 1.0e-12
+    )
 
     ke_grid = kinetic_energy_spectrum(u, v, grid=grid_name, ntrunc=ntrunc)
     ke_spec = kinetic_energy_spectrum(vor_s, div_s, ntrunc=ntrunc, spectral_input=True)
-    ke_rt = kinetic_energy_spectrum(vor_rt[0], div_rt[0], ntrunc=ntrunc, spectral_input=True)
-    np.testing.assert_allclose(ke_grid["total"][0], ke_spec["total"], rtol=1.0e-11, atol=1.0e-22)
-    np.testing.assert_allclose(ke_grid["total"][0], ke_rt["total"], rtol=1.0e-13, atol=1.0e-22)
+    ke_rt = kinetic_energy_spectrum(
+        vor_rt[0], div_rt[0], ntrunc=ntrunc, spectral_input=True
+    )
+    np.testing.assert_allclose(
+        ke_grid["total"][0], ke_spec["total"], rtol=1.0e-11, atol=1.0e-22
+    )
+    np.testing.assert_allclose(
+        ke_grid["total"][0], ke_rt["total"], rtol=1.0e-13, atol=1.0e-22
+    )
     assert float(ke_grid["total"][0, 639]) > 0.0
 
     # Native float32 vector check at F480 T639.
@@ -447,13 +544,16 @@ def test_f480_t639_roundtrip_helmholtz_and_default_invariance() -> None:
     vor_f32, div_f32 = spectral_vordiv(u_f32, v_f32, grid=grid_name, ntrunc=ntrunc)
     assert vor_f32.dtype == np.float32 and div_f32.dtype == np.float32
     assert (
-        float(np.max(np.abs(vor_f32[0].astype(np.float64) - vor_s))) / float(np.max(np.abs(vor_s)))
+        float(np.max(np.abs(vor_f32[0].astype(np.float64) - vor_s)))
+        / float(np.max(np.abs(vor_s)))
         < 1.0e-5
     )
     dec_f32 = helmholtz_decomposition(u_f32, v_f32, grid=grid_name, ntrunc=ntrunc)
     assert dec_f32["u_rot"].dtype == np.float32
     assert (
-        float(np.max(np.abs(dec_f32["u_rot"].astype(np.float64) - dec["u_rot"]))) / max_u < 1.0e-5
+        float(np.max(np.abs(dec_f32["u_rot"].astype(np.float64) - dec["u_rot"])))
+        / max_u
+        < 1.0e-5
     )
 
     # Validation cap on F480 is 959 (T959).

@@ -15,7 +15,6 @@ import numpy as np
 import pytest
 
 from fullpos import (
-    diagnose_precipitation_type,
     diagnose_tropopause,
     diagnose_wind_gust,
     mass_streamfunction,
@@ -140,14 +139,20 @@ def test_wind_gust_reversed_hybrid_streaming_parity(kind: str) -> None:
         np.testing.assert_allclose(got.values, ref.values, equal_nan=True, **TOL_F64)
 
 
-@pytest.mark.parametrize("method", ["troplev", "humidity", "wmo", "tropopause_layer", "troplev_wmo"])
+@pytest.mark.parametrize(
+    "method", ["troplev", "humidity", "wmo", "tropopause_layer", "troplev_wmo"]
+)
 def test_tropopause_reversed_hybrid_streaming_parity(method: str) -> None:
     xr = pytest.importorskip("xarray")
     ak_f, bk_f = _hybrid_profile()
     ak_r, bk_r = ak_f[::-1].copy(), bk_f[::-1].copy()
     nlev, ny, nx = 8, 2, 3
-    t_col = np.array([218.0, 214.0, 211.0, 224.0, 245.0, 265.0, 278.0, 288.0], dtype=np.float64)
-    q_col = np.array([1e-5, 2e-5, 5e-5, 2e-4, 1e-3, 4e-3, 8e-3, 1.2e-2], dtype=np.float64)
+    t_col = np.array(
+        [218.0, 214.0, 211.0, 224.0, 245.0, 265.0, 278.0, 288.0], dtype=np.float64
+    )
+    q_col = np.array(
+        [1e-5, 2e-5, 5e-5, 2e-4, 1e-3, 4e-3, 8e-3, 1.2e-2], dtype=np.float64
+    )
     t_f = np.broadcast_to(t_col[:, None, None], (nlev, ny, nx)).copy()
     q_f = np.broadcast_to(q_col[:, None, None], (nlev, ny, nx)).copy()
     t_r, q_r = t_f[::-1].copy(), q_f[::-1].copy()
@@ -190,7 +195,9 @@ def test_tropopause_reversed_hybrid_streaming_parity(method: str) -> None:
         )
         for k in ("pressure", "temperature", "geopotential"):
             if k in ref:
-                np.testing.assert_allclose(got[k].values, ref[k].values, equal_nan=True, **TOL_F64)
+                np.testing.assert_allclose(
+                    got[k].values, ref[k].values, equal_nan=True, **TOL_F64
+                )
         np.testing.assert_array_equal(got["level_index"].values, exp_lvl)
 
 
@@ -206,8 +213,12 @@ def test_vertical_velocity_reversed_hybrid_streaming_parity(
     rng = np.random.default_rng(17)
     div_f = (rng.standard_normal((nlev, ny, nx)) * 1e-5).astype(np.float64)
     ug_f = (rng.standard_normal((nlev, ny, nx)) * 2e-6).astype(np.float64)
-    t_f = np.broadcast_to(np.linspace(215.0, 290.0, nlev)[:, None, None], (nlev, ny, nx)).copy()
-    q_f = np.broadcast_to(np.linspace(1e-4, 1.2e-2, nlev)[:, None, None], (nlev, ny, nx)).copy()
+    t_f = np.broadcast_to(
+        np.linspace(215.0, 290.0, nlev)[:, None, None], (nlev, ny, nx)
+    ).copy()
+    q_f = np.broadcast_to(
+        np.linspace(1e-4, 1.2e-2, nlev)[:, None, None], (nlev, ny, nx)
+    ).copy()
     ps = 96_000.0 + 4_000.0 * rng.random((ny, nx))
     dlnps_dt = (rng.standard_normal((ny, nx)) * 1e-6).astype(np.float64)
 
@@ -228,7 +239,12 @@ def test_vertical_velocity_reversed_hybrid_streaming_parity(
             auto_stream=False,
             **extra,
         )
-        for auto_stream, kw in ((False, {}), (None, {}), (True, {"chunks": 1}), (True, {"chunks": 3})):
+        for auto_stream, kw in (
+            (False, {}),
+            (None, {}),
+            (True, {"chunks": 1}),
+            (True, {"chunks": 3}),
+        ):
             got = vertical_velocity(
                 div_r,
                 u_grad_lnps=ug_r,
@@ -248,7 +264,11 @@ def test_vertical_velocity_reversed_hybrid_streaming_parity(
         xr = pytest.importorskip("xarray")
         dims3 = ("hybrid", "y", "x")
         dims2 = ("y", "x")
-        extra_da = {"dlnps_dt": xr.DataArray(dlnps_dt, dims=dims2)} if output == "sigma_dot" else {}
+        extra_da = (
+            {"dlnps_dt": xr.DataArray(dlnps_dt, dims=dims2)}
+            if output == "sigma_dot"
+            else {}
+        )
         ref_da = vertical_velocity(
             xr.DataArray(div_f, dims=dims3),
             u_grad_lnps=xr.DataArray(ug_f, dims=dims3),
@@ -300,7 +320,9 @@ def test_mass_streamfunction_reversed_hybrid_streaming_parity(
     wind_f = rng.standard_normal((nlev, nlat, nlon)).astype(np.float64) * 5.0
     wind_r = wind_f[::-1].copy()
     ps = 88_000.0 + 14_000.0 * rng.random((nlat, nlon))
-    targets = np.array([10_000.0, 30_000.0, 60_000.0, 85_000.0, 99_000.0], dtype=np.float64)
+    targets = np.array(
+        [10_000.0, 30_000.0, 60_000.0, 85_000.0, 99_000.0], dtype=np.float64
+    )
 
     if kind == "numpy":
         grid = regular_latlon_grid(latitudes=lats, longitudes=lons)
@@ -315,7 +337,12 @@ def test_mass_streamfunction_reversed_hybrid_streaming_parity(
             vertical_axis=0,
             auto_stream=False,
         )
-        for auto_stream, kw in ((False, {}), (None, {}), (True, {"chunks": 1}), (True, {"chunks": 3})):
+        for auto_stream, kw in (
+            (False, {}),
+            (None, {}),
+            (True, {"chunks": 1}),
+            (True, {"chunks": 3}),
+        ):
             got_psi, got_coord = mass_streamfunction(
                 wind_r,
                 grid=grid,
@@ -328,7 +355,9 @@ def test_mass_streamfunction_reversed_hybrid_streaming_parity(
                 auto_stream=auto_stream,
                 **kw,
             )
-            np.testing.assert_allclose(got_psi, ref_psi, equal_nan=True, rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(
+                got_psi, ref_psi, equal_nan=True, rtol=1e-9, atol=1e-9
+            )
             np.testing.assert_allclose(got_coord, ref_coord, equal_nan=True, **TOL_F64)
     else:
         xr = pytest.importorskip("xarray")
@@ -359,4 +388,6 @@ def test_mass_streamfunction_reversed_hybrid_streaming_parity(
                 auto_stream=auto_stream,
                 **kw,
             )
-            np.testing.assert_allclose(got.values, ref.values, equal_nan=True, rtol=1e-9, atol=1e-9)
+            np.testing.assert_allclose(
+                got.values, ref.values, equal_nan=True, rtol=1e-9, atol=1e-9
+            )

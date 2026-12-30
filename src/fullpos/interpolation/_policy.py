@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 CANONICAL_NONLINEAR_POLICIES: tuple[str, ...] = (
     "missing_if_all_missing",
     "missing_if_any_missing",

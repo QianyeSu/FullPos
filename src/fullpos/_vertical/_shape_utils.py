@@ -6,8 +6,8 @@ Pure Python standard library only so importing this module never triggers heavy
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 import math
+from collections.abc import Sequence
 from typing import Any
 
 
@@ -30,14 +30,14 @@ def dim_sizes_equal(a: Any, b: Any) -> bool:
 def shapes_equal(shape_a: Sequence[Any], shape_b: Sequence[Any]) -> bool:
     """Compare two array shapes safely when unknown (``nan``) Dask dimensions exist."""
     return len(shape_a) == len(shape_b) and all(
-        dim_sizes_equal(a, b) for a, b in zip(shape_a, shape_b)
+        dim_sizes_equal(a, b) for a, b in zip(shape_a, shape_b, strict=False)
     )
 
 
 def chunk_axis_equal(ax_a: Sequence[Any], ax_b: Sequence[Any]) -> bool:
     """Compare two single-axis Dask chunk tuples safely when ``nan`` chunks exist."""
     return len(ax_a) == len(ax_b) and all(
-        dim_sizes_equal(a, b) for a, b in zip(ax_a, ax_b)
+        dim_sizes_equal(a, b) for a, b in zip(ax_a, ax_b, strict=False)
     )
 
 

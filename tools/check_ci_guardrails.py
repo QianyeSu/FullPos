@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import ast
 import concurrent.futures
-from dataclasses import dataclass
 import json
 import os
 import pathlib
@@ -16,6 +15,7 @@ import subprocess
 import sys
 import time
 import zlib
+from dataclasses import dataclass
 
 sys.dont_write_bytecode = True
 
@@ -95,7 +95,18 @@ WORKFLOW_GH_RELEASE_DOWNLOAD_RE = re.compile(r"\bgh\s+release\s+download\b")
 WORKFLOW_SHA256SUM_RE = re.compile(r"\bsha256sum\b")
 WORKFLOW_RUN_KEY_RE = re.compile(r"^(\s*(?:-\s+)?)run:\s*(.*)$")
 WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS = frozenset(
-    {"-R", "--repo", "-p", "--pattern", "-D", "--dir", "-O", "--output", "-A", "--archive"}
+    {
+        "-R",
+        "--repo",
+        "-p",
+        "--pattern",
+        "-D",
+        "--dir",
+        "-O",
+        "--output",
+        "-A",
+        "--archive",
+    }
 )
 WORKFLOW_SHELL_SEPARATORS = frozenset({";", "&&", "||", "|", "&", ">", ">>"})
 DOCKER_FROM_RE = re.compile(
@@ -125,7 +136,9 @@ ROLLING_BASE = 1_000_000_007
 ROLLING_MASK = (1 << 64) - 1
 
 
-def _iter_tracked_files(root: pathlib.Path, roots: tuple[str, ...]) -> list[pathlib.Path]:
+def _iter_tracked_files(
+    root: pathlib.Path, roots: tuple[str, ...]
+) -> list[pathlib.Path]:
     """Return tracked files under roots via git ls-files, falling back to rglob."""
     try:
         out = subprocess.check_output(
@@ -133,7 +146,11 @@ def _iter_tracked_files(root: pathlib.Path, roots: tuple[str, ...]) -> list[path
             cwd=root,
             stderr=subprocess.DEVNULL,
         )
-        paths = [root / item.decode("utf-8", errors="ignore") for item in out.split(b"\x00") if item]
+        paths = [
+            root / item.decode("utf-8", errors="ignore")
+            for item in out.split(b"\x00")
+            if item
+        ]
         return sorted(p for p in paths if p.is_file())
     except (OSError, subprocess.CalledProcessError):
         found: list[pathlib.Path] = []
@@ -146,7 +163,9 @@ def _iter_tracked_files(root: pathlib.Path, roots: tuple[str, ...]) -> list[path
 
 def _iter_tracked_root_text_files(root: pathlib.Path) -> list[pathlib.Path]:
     """Return tracked top-level text/config/docs files via git ls-files, falling back to iterdir."""
-    skip_suffixes = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".whl", ".so"})
+    skip_suffixes = frozenset(
+        {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".whl", ".so"}
+    )
     try:
         out = subprocess.check_output(
             ["git", "ls-files", "-z", "--"],
@@ -249,13 +268,11 @@ def check_diff_added_line(path_str: str, lineno: str, line: str) -> str | None:
     """Validate one newly added PR-diff line against dead_code & milestone-test rules."""
     if path_str.startswith("rust/") and path_str.endswith(".rs"):
         if DEAD_CODE_RE.search(line):
-            return (
-                f"new #[allow(dead_code)] in PR diff: {path_str}:{lineno}: {line.strip()}"
-            )
+            return f"new #[allow(dead_code)] in PR diff: {path_str}:{lineno}: {line.strip()}"
         if ALLOW_SAFETY_CLIPPY_RE.search(line):
             return (
                 f"new bare #[allow(clippy::...)] safety suppression in PR diff "
-                f"(fix the site or use #[expect(clippy::..., reason = \"...\")]): "
+                f'(fix the site or use #[expect(clippy::..., reason = "...")]): '
                 f"{path_str}:{lineno}: {line.strip()}"
             )
         if RUST_MILESTONE_TEST_RE.search(line):
@@ -360,7 +377,9 @@ def _collect_cpd_targets(root: pathlib.Path) -> list[tuple[pathlib.Path, str, st
             continue
         if rel.parts[0] == "src" and path.suffix == ".py":
             targets.append((path, rel.as_posix(), "python"))
-        elif rel.parts[0] == "rust" and path.suffix == ".rs" and path.name != "tests.rs":
+        elif (
+            rel.parts[0] == "rust" and path.suffix == ".rs" and path.name != "tests.rs"
+        ):
             targets.append((path, rel.as_posix(), "rust"))
     return targets
 
@@ -385,7 +404,9 @@ def _tokenize_and_hash_worker(
         toks.append(lexeme)
         tok_lines.append(bisect_right(newlines, match.start()) + 1)
         raw = lexeme.encode("utf-8")
-        digests.append(((zlib.crc32(raw) & 0xFFFFFFFF) << 32) | (zlib.adler32(raw) & 0xFFFFFFFF))
+        digests.append(
+            ((zlib.crc32(raw) & 0xFFFFFFFF) << 32) | (zlib.adler32(raw) & 0xFFFFFFFF)
+        )
 
     window_hashes: list[int] = []
     if len(digests) >= min_tokens:
@@ -395,7 +416,10 @@ def _tokenize_and_hash_worker(
             rolling = (rolling * ROLLING_BASE + d) & ROLLING_MASK
         window_hashes.append(rolling)
         for idx in range(min_tokens, len(digests)):
-            rolling = ((rolling - digests[idx - min_tokens] * pow_base) * ROLLING_BASE + digests[idx]) & ROLLING_MASK
+            rolling = (
+                (rolling - digests[idx - min_tokens] * pow_base) * ROLLING_BASE
+                + digests[idx]
+            ) & ROLLING_MASK
             window_hashes.append(rolling)
 
     return TokenizedFile(
@@ -456,7 +480,6 @@ def _find_language_clones(
         if len(postings) < 2 or len(postings) > 64:
             continue
         for i, (fa_idx, pa) in enumerate(postings):
-            ta = files[fa_idx]
             for fb_idx, pb in postings[i + 1 :]:
                 if fa_idx == fb_idx and abs(pb - pa) < min_tokens:
                     continue
@@ -466,15 +489,25 @@ def _find_language_clones(
                     fa_i, pa_i, fb_i, pb_i = fa_idx, pa, fb_idx, pb
                 t_a = files[fa_i]
                 t_b = files[fb_i]
-                if pa_i > 0 and pb_i > 0 and t_a.tokens[pa_i - 1] == t_b.tokens[pb_i - 1]:
+                if (
+                    pa_i > 0
+                    and pb_i > 0
+                    and t_a.tokens[pa_i - 1] == t_b.tokens[pb_i - 1]
+                ):
                     continue
-                if t_a.tokens[pa_i : pa_i + min_tokens] != t_b.tokens[pb_i : pb_i + min_tokens]:
+                if (
+                    t_a.tokens[pa_i : pa_i + min_tokens]
+                    != t_b.tokens[pb_i : pb_i + min_tokens]
+                ):
                     continue
                 length = min_tokens
                 max_len = min(len(t_a.tokens) - pa_i, len(t_b.tokens) - pb_i)
                 if fa_i == fb_i:
                     max_len = min(max_len, pb_i - pa_i)
-                while length < max_len and t_a.tokens[pa_i + length] == t_b.tokens[pb_i + length]:
+                while (
+                    length < max_len
+                    and t_a.tokens[pa_i + length] == t_b.tokens[pb_i + length]
+                ):
                     length += 1
                 span_key = (fa_i, pa_i, fb_i, pb_i, length)
                 if span_key in seen_spans:
@@ -540,7 +573,9 @@ def _format_cpd_console_table(
         )
         for r in (*rows, total)
     ]
-    widths = [max(len(headers[c]), *(len(row[c]) for row in table_rows)) for c in range(7)]
+    widths = [
+        max(len(headers[c]), *(len(row[c]) for row in table_rows)) for c in range(7)
+    ]
 
     def _rule(left: str, mid: str, right: str) -> str:
         return left + mid.join("─" * (w + 2) for w in widths) + right
@@ -638,7 +673,9 @@ def run_cpd(
     rows: list[LangCpdSummary] = []
     for lang in ("python", "rust"):
         group = by_lang.get(lang, [])
-        matches = _find_language_clones(group, min_lines=min_lines, min_tokens=min_tokens)
+        matches = _find_language_clones(
+            group, min_lines=min_lines, min_tokens=min_tokens
+        )
         cov_lines, cov_tokens = _count_duplication_coverage(matches)
         rows.append(
             LangCpdSummary(
@@ -663,11 +700,16 @@ def run_cpd(
         dup_tokens=sum(r.dup_tokens for r in rows),
     )
     elapsed = time.perf_counter() - t0
-    sorted_matches = sorted(all_matches, key=lambda m: (-m.token_count, m.file_a, m.start_a))
+    sorted_matches = sorted(
+        all_matches, key=lambda m: (-m.token_count, m.file_a, m.start_a)
+    )
     console_clones = sorted_matches[:20]
     summary_clones = sorted_matches[:25]
 
-    print(f"[cpd] Stage 3/3: clone report (showing top {len(console_clones)} of {total.clones}):", flush=True)
+    print(
+        f"[cpd] Stage 3/3: clone report (showing top {len(console_clones)} of {total.clones}):",
+        flush=True,
+    )
     for m in console_clones:
         span_lines = max(m.end_a - m.start_a + 1, m.end_b - m.start_b + 1)
         print(f"Clone found ({m.lang}):", flush=True)
@@ -677,7 +719,10 @@ def run_cpd(
         )
         print(f"   {m.file_b} [{m.start_b} - {m.end_b}]", flush=True)
     if total.clones > len(console_clones):
-        print(f"... ({total.clones - len(console_clones)} additional smaller clones omitted)", flush=True)
+        print(
+            f"... ({total.clones - len(console_clones)} additional smaller clones omitted)",
+            flush=True,
+        )
 
     for table_line in _format_cpd_console_table(rows, total):
         print(table_line, flush=True)
@@ -773,12 +818,17 @@ def collect_oversized_file_advisories(
         rel = raw.strip()
         if not rel:
             continue
-        if not ((rel.startswith("src/") and rel.endswith(".py")) or (rel.startswith("rust/") and rel.endswith(".rs"))):
+        if not (
+            (rel.startswith("src/") and rel.endswith(".py"))
+            or (rel.startswith("rust/") and rel.endswith(".rs"))
+        ):
             continue
         cur_path = root / rel
         if not cur_path.is_file():
             continue
-        current_lines = len(cur_path.read_text(encoding="utf-8", errors="ignore").splitlines())
+        current_lines = len(
+            cur_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        )
         base_proc = subprocess.run(
             ["git", "show", f"{base_ref}:{rel}"],
             cwd=root,
@@ -786,7 +836,9 @@ def collect_oversized_file_advisories(
             capture_output=True,
             check=False,
         )
-        base_lines = len(base_proc.stdout.splitlines()) if base_proc.returncode == 0 else 0
+        base_lines = (
+            len(base_proc.stdout.splitlines()) if base_proc.returncode == 0 else 0
+        )
         adv = check_oversized_file_growth(
             rel, base_lines, current_lines, threshold=threshold
         )
@@ -882,7 +934,9 @@ def extract_rst_python_code_blocks(rst_text: str) -> list[tuple[int, str]]:
     return blocks
 
 
-def _resolve_module_exports_ast(root: pathlib.Path, module_name: str) -> set[str] | None:
+def _resolve_module_exports_ast(
+    root: pathlib.Path, module_name: str
+) -> set[str] | None:
     """Return the set of statically resolvable attribute names for ``fullpos.*``."""
     parts = module_name.split(".")
     if not parts or parts[0] != "fullpos":
@@ -1054,7 +1108,9 @@ def scan_new_undocumented_exports(root: pathlib.Path, base_ref: str) -> list[str
         if base_proc.returncode == 0
         else set()
     )
-    current_exports = extract_object_exports_source(init_path.read_text(encoding="utf-8"))
+    current_exports = extract_object_exports_source(
+        init_path.read_text(encoding="utf-8")
+    )
     api_rst_text = api_rst_path.read_text(encoding="utf-8")
     return check_new_exports_documented(base_exports, current_exports, api_rst_text)
 
@@ -1099,7 +1155,10 @@ def _iter_test_functions(
 
 def _has_value_assertion(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     for sub in ast.walk(node):
-        if isinstance(sub, ast.Call) and _ast_call_name(sub) in STREAMING_VALUE_ASSERT_CALLS:
+        if (
+            isinstance(sub, ast.Call)
+            and _ast_call_name(sub) in STREAMING_VALUE_ASSERT_CALLS
+        ):
             return True
         if isinstance(sub, ast.Assert):
             for inner in ast.walk(sub):
@@ -1229,7 +1288,9 @@ def _extract_gh_release_download_tag(command: str) -> str | None:
             if tok in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS:
                 pos += 2
                 continue
-            if any(tok.startswith(f"{flag}=") for flag in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS):
+            if any(
+                tok.startswith(f"{flag}=") for flag in WORKFLOW_GH_DOWNLOAD_VALUE_FLAGS
+            ):
                 pos += 1
                 continue
             if tok.startswith("-"):
@@ -1390,7 +1451,9 @@ def check_dockerfile_supply_chain_source(source: str, label: str) -> list[str]:
         if from_match:
             image = from_match.group(1)
             alias = from_match.group(2)
-            if image.lower() not in stages and not WORKFLOW_DOCKER_DIGEST_RE.search(image):
+            if image.lower() not in stages and not WORKFLOW_DOCKER_DIGEST_RE.search(
+                image
+            ):
                 errors.append(
                     f"unpinned Dockerfile base image: {label}:{lineno}: {image} "
                     "(pin to an immutable @sha256:<digest>)"
@@ -1426,7 +1489,8 @@ def scan_dockerfile_supply_chain(root: pathlib.Path) -> list[str]:
     dockerfiles = sorted(
         p
         for p in docker_dir.iterdir()
-        if p.is_file() and (p.name.startswith("Dockerfile") or p.name.endswith(".Dockerfile"))
+        if p.is_file()
+        and (p.name.startswith("Dockerfile") or p.name.endswith(".Dockerfile"))
     )
     for path in dockerfiles:
         rel = path.relative_to(root).as_posix()
@@ -1467,11 +1531,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run multiprocess rolling-hash copy-paste duplication check on src/ and rust/.",
     )
-    parser.add_argument("--cpd-threshold", type=float, default=0.3, help="Max allowed duplication %%.")
-    parser.add_argument("--cpd-min-lines", type=int, default=30, help="Minimum lines per clone.")
-    parser.add_argument("--cpd-min-tokens", type=int, default=120, help="Minimum tokens per clone.")
-    parser.add_argument("--cpd-workers", type=int, default=0, help="Worker processes (0 = auto).")
-    parser.add_argument("--cpd-summary", default=None, help="Optional Markdown summary output file.")
+    parser.add_argument(
+        "--cpd-threshold", type=float, default=0.3, help="Max allowed duplication %%."
+    )
+    parser.add_argument(
+        "--cpd-min-lines", type=int, default=30, help="Minimum lines per clone."
+    )
+    parser.add_argument(
+        "--cpd-min-tokens", type=int, default=120, help="Minimum tokens per clone."
+    )
+    parser.add_argument(
+        "--cpd-workers", type=int, default=0, help="Worker processes (0 = auto)."
+    )
+    parser.add_argument(
+        "--cpd-summary", default=None, help="Optional Markdown summary output file."
+    )
     args = parser.parse_args(argv)
     root = pathlib.Path(__file__).resolve().parent.parent
     errors = run_all(root, base_ref=args.base_ref)

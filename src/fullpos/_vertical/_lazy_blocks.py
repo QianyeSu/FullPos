@@ -12,7 +12,11 @@ from typing import Any
 
 import numpy as np
 
-from .._resource_budget import active_num_threads, map_blocks_with_context, scoped_threads
+from .._resource_budget import (
+    active_num_threads,
+    map_blocks_with_context,
+    scoped_threads,
+)
 from .._units import is_pint_quantity
 from .._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray
 from ..errors import FullposDimensionError
@@ -71,7 +75,9 @@ def _extract_raw_data(obj: Any) -> Any:
     return raw
 
 
-def _flatten_block_vertical(arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]) -> np.ndarray:
+def _flatten_block_vertical(
+    arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]
+) -> np.ndarray:
     """Pack an N-D block with vertical axis ``v_axis`` into 2-D C-contiguous ``(ncol, nlev)``."""
     moved = arr if v_axis == arr.ndim - 1 else np.moveaxis(arr, v_axis, -1)
     nlev = arr.shape[v_axis]
@@ -129,7 +135,9 @@ def _align_labeled_aux(
             return item
         if set(item.dims).issubset(set(target_dims)):
             missing = [d for d in non_v_dims if d not in item.dims]
-            if missing and all(not is_unknown_size(primary_obj.sizes[d]) for d in missing):
+            if missing and all(
+                not is_unknown_size(primary_obj.sizes[d]) for d in missing
+            ):
                 expand_dict = {d: int(primary_obj.sizes[d]) for d in missing}
                 item = item.expand_dims(expand_dict)
             if item.dims != target_dims and set(item.dims) == set(target_dims):
@@ -158,11 +166,7 @@ def _inherit_non_v_chunks_for_eager_primary(
     for raw, has_v in aux_raws:
         if not is_dask_array(raw):
             continue
-        cand = (
-            raw.chunks[:v_axis] + raw.chunks[v_axis + 1 :]
-            if has_v
-            else raw.chunks
-        )
+        cand = raw.chunks[:v_axis] + raw.chunks[v_axis + 1 :] if has_v else raw.chunks
         if len(cand) != len(expected_non_v_shape):
             continue
         if any(is_unknown_size(c) for ax in cand for c in ax):
@@ -184,7 +188,7 @@ def _rechunk_lazy_axiswise(
             f"cannot align lazy auxiliary with {len(arr.chunks)} dims to target with {len(target_chunks)} dims"
         )
     rechunk_map: dict[int, Any] = {}
-    for ax, (cur_ax, tgt_ax) in enumerate(zip(arr.chunks, target_chunks)):
+    for ax, (cur_ax, tgt_ax) in enumerate(zip(arr.chunks, target_chunks, strict=False)):
         if v_axis_to_merge is not None and ax == v_axis_to_merge:
             if len(cur_ax) > 1:
                 if axis_has_unknown_chunks(cur_ax):
@@ -251,7 +255,9 @@ def _align_lazy_inputs(
 
     non_v_chunks = primary.chunks[:v_axis] + primary.chunks[v_axis + 1 :]
     has_unknown_non_v = any(axis_has_unknown_chunks(ax) for ax in non_v_chunks)
-    full_target_chunks = non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
+    full_target_chunks = (
+        non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
+    )
     aligned_aux: list[Any] = []
     for raw, has_v in aligned_raws:
         if has_v:
@@ -291,7 +297,9 @@ def _align_lazy_inputs(
                         surf_ref = primary[(slice(None),) * v_axis + (slice(0, 1),)]
                         arr = da.full_like(surf_ref, np_arr.item(), dtype=np_arr.dtype)
                     else:
-                        target_shape = tuple(sum(int(c) for c in ax) for ax in non_v_chunks)
+                        target_shape = tuple(
+                            sum(int(c) for c in ax) for ax in non_v_chunks
+                        )
                         arr = da.from_array(
                             np.broadcast_to(np_arr, target_shape),
                             chunks=non_v_chunks,
@@ -341,7 +349,11 @@ def _compute_block_target_pressures(
             )
         return np.ascontiguousarray(full, dtype=np.float64)
 
-    tc = coerce_constants(spec.constants_dict) if spec.constants_dict is not None else None
+    tc = (
+        coerce_constants(spec.constants_dict)
+        if spec.constants_dict is not None
+        else None
+    )
     if kind == "height":
         assert spec.levels is not None
         temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
@@ -370,17 +382,23 @@ def _compute_block_target_pressures(
     if kind == "temperature":
         assert spec.levels is not None
         temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
-        return native.temperature_pressures(temp_flat, ak, bk, ps_flat, spec.levels, constants=tc)
+        return native.temperature_pressures(
+            temp_flat, ak, bk, ps_flat, spec.levels, constants=tc
+        )
 
     if kind == "potential_temperature":
         assert spec.levels is not None
         temp_flat = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
         if spec.has_aux_q:
-            q_flat = _flatten_block_vertical(aux_blocks[1], v_axis, np.dtype(np.float64))
+            q_flat = _flatten_block_vertical(
+                aux_blocks[1], v_axis, np.dtype(np.float64)
+            )
             return native.theta_pressures(
                 temp_flat, ak, bk, ps_flat, spec.levels, q_flat, constants=tc
             )
-        return native.theta_pressures(temp_flat, ak, bk, ps_flat, spec.levels, constants=tc)
+        return native.theta_pressures(
+            temp_flat, ak, bk, ps_flat, spec.levels, constants=tc
+        )
 
     if kind == "potential_vorticity":
         assert spec.levels is not None
@@ -423,9 +441,13 @@ def _lazy_scalar_block(
                     flat, ak, bk, ps_flat, spec.target_ak, spec.target_bk, constants=tc
                 )
             else:
-                native_out = kernel(flat, ak, bk, ps_flat, spec.target_ak, spec.target_bk)
+                native_out = kernel(
+                    flat, ak, bk, ps_flat, spec.target_ak, spec.target_bk
+                )
         else:
-            tp = _compute_block_target_pressures(spec, ak, bk, ps_flat, aux_blocks, v_axis)
+            tp = _compute_block_target_pressures(
+                spec, ak, bk, ps_flat, aux_blocks, v_axis
+            )
             if tc is not None:
                 native_out = kernel(flat, ak, bk, ps_flat, tp, constants=tc)
             else:
@@ -462,7 +484,9 @@ def _lazy_wind_pair_block(
                 u_flat, v_flat, ak, bk, ps_flat, spec.target_ak, spec.target_bk
             )
         else:
-            tp = _compute_block_target_pressures(spec, ak, bk, ps_flat, aux_blocks, v_axis)
+            tp = _compute_block_target_pressures(
+                spec, ak, bk, ps_flat, aux_blocks, v_axis
+            )
             u_nat, v_nat = kernel(u_flat, v_flat, ak, bk, ps_flat, tp)
     u_out = _unflatten_block_vertical(u_nat, u_block.shape, v_axis, nout)
     v_out = _unflatten_block_vertical(v_nat, v_block.shape, v_axis, nout)
@@ -505,7 +529,9 @@ def _lazy_geopotential_block(
         tp = _compute_block_target_pressures(spec, ak, bk, ps_flat, aux_blocks, v_axis)
         kernel = load_native_fn(kernel_name)
         tc = coerce_constants(constants_dict) if constants_dict is not None else None
-        extrap_kw = {"extrap_config": extrap_config} if extrap_config is not None else {}
+        extrap_kw = (
+            {"extrap_config": extrap_config} if extrap_config is not None else {}
+        )
         native_out = kernel(
             t_flat,
             ak,
@@ -577,9 +603,21 @@ def _lazy_apache_block(
         tps_flat = ps_flat if tps_blk is None else _flatten_block_surface(tps_blk)
         oro1_flat = None if oro1_blk is None else _flatten_block_surface(oro1_blk)
         oro2_flat = None if oro2_blk is None else _flatten_block_surface(oro2_blk)
-        u_flat = None if u_blk is None else _flatten_block_vertical(u_blk, v_axis, work_dtype)
-        v_flat = None if v_blk is None else _flatten_block_vertical(v_blk, v_axis, work_dtype)
-        q_flat = None if q_blk is None else _flatten_block_vertical(q_blk, v_axis, work_dtype)
+        u_flat = (
+            None
+            if u_blk is None
+            else _flatten_block_vertical(u_blk, v_axis, work_dtype)
+        )
+        v_flat = (
+            None
+            if v_blk is None
+            else _flatten_block_vertical(v_blk, v_axis, work_dtype)
+        )
+        q_flat = (
+            None
+            if q_blk is None
+            else _flatten_block_vertical(q_blk, v_axis, work_dtype)
+        )
         tr_flats = (
             [_flatten_block_vertical(tb, v_axis, work_dtype) for tb in tracer_blks]
             if n_tracers > 0
@@ -605,7 +643,9 @@ def _lazy_apache_block(
         else:
             kwargs["target_ak"] = target_ak
             kwargs["target_bk"] = target_bk
-        nt, nu, nv, nq, ntrs = native.apache_remap_927(t_flat, ak, bk, ps_flat, **kwargs)
+        nt, nu, nv, nq, ntrs = native.apache_remap_927(
+            t_flat, ak, bk, ps_flat, **kwargs
+        )
 
     out_arrays = [_unflatten_block_vertical(nt, t_block.shape, v_axis, nout)]
     if has_uv:
@@ -616,7 +656,9 @@ def _lazy_apache_block(
         assert nq is not None
         out_arrays.append(_unflatten_block_vertical(nq, t_block.shape, v_axis, nout))
     for tr_arr in ntrs:
-        out_arrays.append(_unflatten_block_vertical(tr_arr, t_block.shape, v_axis, nout))
+        out_arrays.append(
+            _unflatten_block_vertical(tr_arr, t_block.shape, v_axis, nout)
+        )
     return np.stack(out_arrays, axis=0)
 
 
@@ -711,27 +753,51 @@ def _lazy_conservative_block(
     p_tgt_1d_blk = aux_blocks[idx] if has_p_tgt_1d_lazy else None
 
     with scoped_threads(num_threads):
-        vals_3d, outer_shape, inner_shape = _view_block_strided_3d(val_block, v_axis, out_dtype)
+        vals_3d, outer_shape, inner_shape = _view_block_strided_3d(
+            val_block, v_axis, out_dtype
+        )
         if src_mode == "hybrid":
             assert ps_src_blk is not None
-            src_args: tuple[Any, ...] = (ak_src, bk_src, _flatten_block_surface(ps_src_blk))
+            src_args: tuple[Any, ...] = (
+                ak_src,
+                bk_src,
+                _flatten_block_surface(ps_src_blk),
+            )
         elif p_src_nd_blk is not None:
-            p_dt = np.dtype(np.float32) if p_src_nd_blk.dtype == np.float32 else np.dtype(np.float64)
+            p_dt = (
+                np.dtype(np.float32)
+                if p_src_nd_blk.dtype == np.float32
+                else np.dtype(np.float64)
+            )
             src_args = (_view_block_strided_3d(p_src_nd_blk, v_axis, p_dt)[0],)
         elif p_src_1d_blk is not None:
-            p_dt = np.dtype(np.float32) if p_src_1d_blk.dtype == np.float32 else np.dtype(np.float64)
+            p_dt = (
+                np.dtype(np.float32)
+                if p_src_1d_blk.dtype == np.float32
+                else np.dtype(np.float64)
+            )
             src_args = (np.ascontiguousarray(p_src_1d_blk.reshape(-1), dtype=p_dt),)
         else:
             src_args = (p_src_1d,)
 
         if tgt_mode == "hybrid":
-            ps_t_flat = None if ps_tgt_blk is None else _flatten_block_surface(ps_tgt_blk)
+            ps_t_flat = (
+                None if ps_tgt_blk is None else _flatten_block_surface(ps_tgt_blk)
+            )
             tgt_args: tuple[Any, ...] = (ak_tgt, bk_tgt, ps_t_flat)
         elif p_tgt_nd_blk is not None:
-            p_dt = np.dtype(np.float32) if p_tgt_nd_blk.dtype == np.float32 else np.dtype(np.float64)
+            p_dt = (
+                np.dtype(np.float32)
+                if p_tgt_nd_blk.dtype == np.float32
+                else np.dtype(np.float64)
+            )
             tgt_args = (_view_block_strided_3d(p_tgt_nd_blk, v_axis, p_dt)[0],)
         elif p_tgt_1d_blk is not None:
-            p_dt = np.dtype(np.float32) if p_tgt_1d_blk.dtype == np.float32 else np.dtype(np.float64)
+            p_dt = (
+                np.dtype(np.float32)
+                if p_tgt_1d_blk.dtype == np.float32
+                else np.dtype(np.float64)
+            )
             tgt_args = (np.ascontiguousarray(p_tgt_1d_blk.reshape(-1), dtype=p_dt),)
         else:
             tgt_args = (p_tgt_1d,)
@@ -970,9 +1036,7 @@ def map_lazy_model_level_identity(
         obj, v_axis, ((surface_pressure, False),)
     )
     out_chunks = (
-        non_v_chunks[:v_axis]
-        + (primary.chunks[v_axis],)
-        + non_v_chunks[v_axis:]
+        non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
     )
     return map_blocks_with_context(
         _lazy_identity_block,
@@ -1018,7 +1082,10 @@ def map_lazy_conservative_remap(
     if has_p_src_nd:
         items.append((p_src_obj, True))
     has_p_src_1d_lazy = (
-        src_mode == "pressures" and p_src_1d and p_src_obj is not None and has_lazy_input(p_src_obj)
+        src_mode == "pressures"
+        and p_src_1d
+        and p_src_obj is not None
+        and has_lazy_input(p_src_obj)
     )
     has_ps_tgt = tgt_mode == "hybrid" and ps_tgt is not None
     if has_ps_tgt:
@@ -1027,7 +1094,10 @@ def map_lazy_conservative_remap(
     if has_p_tgt_nd:
         items.append((p_tgt_obj, True))
     has_p_tgt_1d_lazy = (
-        tgt_mode == "pressures" and p_tgt_1d and p_tgt_obj is not None and has_lazy_input(p_tgt_obj)
+        tgt_mode == "pressures"
+        and p_tgt_1d
+        and p_tgt_obj is not None
+        and has_lazy_input(p_tgt_obj)
     )
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(values, v_axis, items)
@@ -1038,7 +1108,9 @@ def map_lazy_conservative_remap(
             raw = raw.rechunk({0: -1})
         if primary.ndim == 1:
             return raw
-        return raw[tuple(slice(None) if i == v_axis else None for i in range(primary.ndim))]
+        return raw[
+            tuple(slice(None) if i == v_axis else None for i in range(primary.ndim))
+        ]
 
     ordered_aux: list[Any] = []
     idx = 0
@@ -1071,14 +1143,22 @@ def map_lazy_conservative_remap(
         src_mode=src_mode,
         ak_src=ak_src,
         bk_src=bk_src,
-        p_src_1d=(p_src_obj if (src_mode == "pressures" and p_src_1d and not has_p_src_1d_lazy) else None),
+        p_src_1d=(
+            p_src_obj
+            if (src_mode == "pressures" and p_src_1d and not has_p_src_1d_lazy)
+            else None
+        ),
         has_ps_src=has_ps_src,
         has_p_src_nd=has_p_src_nd,
         has_p_src_1d_lazy=has_p_src_1d_lazy,
         tgt_mode=tgt_mode,
         ak_tgt=ak_tgt,
         bk_tgt=bk_tgt,
-        p_tgt_1d=(p_tgt_obj if (tgt_mode == "pressures" and p_tgt_1d and not has_p_tgt_1d_lazy) else None),
+        p_tgt_1d=(
+            p_tgt_obj
+            if (tgt_mode == "pressures" and p_tgt_1d and not has_p_tgt_1d_lazy)
+            else None
+        ),
         has_ps_tgt=has_ps_tgt,
         has_p_tgt_nd=has_p_tgt_nd,
         has_p_tgt_1d_lazy=has_p_tgt_1d_lazy,
@@ -1120,7 +1200,9 @@ def _lazy_rh_block(
         tc = coerce_constants(constants_dict) if constants_dict is not None else None
         rh_fn = load_native_fn("diagnose_relative_humidity")
         if has_p_nd:
-            p_arg: Any = _flatten_block_vertical(aux_blocks[0], v_axis, np.dtype(np.float64))
+            p_arg: Any = _flatten_block_vertical(
+                aux_blocks[0], v_axis, np.dtype(np.float64)
+            )
             ak_arg = None
             bk_arg = None
             ps_arg = None
@@ -1178,9 +1260,7 @@ def map_lazy_relative_humidity(
 
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(temperature, v_axis, items)
     out_chunks = (
-        non_v_chunks[:v_axis]
-        + (primary.chunks[v_axis],)
-        + non_v_chunks[v_axis:]
+        non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
     )
     return map_blocks_with_context(
         _lazy_rh_block,
@@ -1342,7 +1422,9 @@ def map_lazy_ppvvel(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         vertical_velocity, v_axis, [(surface_pressure, False)]
     )
-    out_chunks = non_v_chunks[:v_axis] + ((int(norm_levels.size),),) + non_v_chunks[v_axis:]
+    out_chunks = (
+        non_v_chunks[:v_axis] + ((int(norm_levels.size),),) + non_v_chunks[v_axis:]
+    )
     return _map_vertical_blocks(
         _lazy_ppvvel_block,
         primary,
@@ -1419,7 +1501,15 @@ def _lazy_convert_vertical_velocity_block(
                 )
             )
             native = conv_fn(
-                v_flat, t_flat, q_flat, p_arg, None, None, None, bool(to_w), constants=tc
+                v_flat,
+                t_flat,
+                q_flat,
+                p_arg,
+                None,
+                None,
+                None,
+                bool(to_w),
+                constants=tc,
             )
     return _unflatten_block_vertical(
         np.asarray(native, dtype=out_dtype),
@@ -1464,7 +1554,9 @@ def map_lazy_convert_vertical_velocity(
     primary, aligned_aux, non_v_chunks = _align_lazy_inputs(
         vertical_velocity, v_axis, items
     )
-    out_chunks = non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
+    out_chunks = (
+        non_v_chunks[:v_axis] + (primary.chunks[v_axis],) + non_v_chunks[v_axis:]
+    )
     return _map_vertical_blocks(
         _lazy_convert_vertical_velocity_block,
         primary,
@@ -1565,7 +1657,9 @@ def _lazy_column_pp2dint_block(
     with scoped_threads(num_threads):
         v_flat = _flatten_block_vertical(v_block, v_block.ndim - 1, out_dtype)
         ps_flat = _flatten_block_surface(ps_block)
-        t_flat = _flatten_block_vertical(tgt_block, tgt_block.ndim - 1, np.dtype(np.float64))
+        t_flat = _flatten_block_vertical(
+            tgt_block, tgt_block.ndim - 1, np.dtype(np.float64)
+        )
         native = get_native_module().column_pressure_pp2dint(
             v_flat, ak, bk, ps_flat, t_flat, bool(log_pressure)
         )
@@ -1592,7 +1686,9 @@ def map_lazy_column_pp2dint(
     if is_dataarray(values):
         v_dim = values.dims[v_axis]
         lead_dims = tuple(d for d in values.dims if d != v_dim)
-        values_last = values if v_axis == values.ndim - 1 else values.transpose(*lead_dims, v_dim)
+        values_last = (
+            values if v_axis == values.ndim - 1 else values.transpose(*lead_dims, v_dim)
+        )
     else:
         raw_values = _extract_raw_data(values)
         if v_axis == raw_values.ndim - 1:
@@ -1695,7 +1791,9 @@ def _lazy_srh_block(
                 v_flat,
                 orog_flat,
                 _flatten_block_vertical(t_block, v_axis, out_dtype),
-                None if q_block is None else _flatten_block_vertical(q_block, v_axis, out_dtype),
+                None
+                if q_block is None
+                else _flatten_block_vertical(q_block, v_axis, out_dtype),
                 ak,
                 bk,
                 _flatten_block_surface(ps_block),
@@ -1723,8 +1821,12 @@ def _lazy_srh_block(
                 None,
                 None,
                 _flatten_block_vertical(g_block, v_axis, np.dtype(np.float64)),
-                None if p_block is None else _flatten_block_vertical(p_block, v_axis, np.dtype(np.float64)),
-                None if dp_block is None else _flatten_block_vertical(dp_block, v_axis, np.dtype(np.float64)),
+                None
+                if p_block is None
+                else _flatten_block_vertical(p_block, v_axis, np.dtype(np.float64)),
+                None
+                if dp_block is None
+                else _flatten_block_vertical(dp_block, v_axis, np.dtype(np.float64)),
                 float(top_height),
                 resolved_motion,
                 float(storm_motion_height),

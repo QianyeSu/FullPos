@@ -46,7 +46,10 @@ def test_fpfilter_profile_accepts_fullpos_aliases() -> None:
 def test_expand_profile_to_coefficients_uses_total_wave_number() -> None:
     weights = expand_profile_to_coefficients(np.array([10.0, 20.0, 30.0]))
 
-    np.testing.assert_allclose(weights, [10.0, 10.0, 20.0, 20.0, 30.0, 30.0, 20.0, 20.0, 30.0, 30.0, 30.0, 30.0])
+    np.testing.assert_allclose(
+        weights,
+        [10.0, 10.0, 20.0, 20.0, 30.0, 30.0, 20.0, 20.0, 30.0, 30.0, 30.0, 30.0],
+    )
 
 
 def test_generic_spectral_filter_low_pass_reduces_high_frequency_variance() -> None:
@@ -75,7 +78,9 @@ def test_spectral_filter_object_applies_to_coefficients() -> None:
 
     assert out.shape == coeffs.shape
     np.testing.assert_allclose(out[0], filt.coefficient_weights)
-    assert filt.to_metadata()["layout"] == "ectrans_global_real_imag_by_total_wave_number"
+    assert (
+        filt.to_metadata()["layout"] == "ectrans_global_real_imag_by_total_wave_number"
+    )
 
 
 def test_spectral_filter_object_applies_to_grid_values() -> None:
@@ -93,7 +98,9 @@ def test_generic_spectral_filter_accepts_filter_object() -> None:
     values = np.ones((8, 16), dtype=np.float32)
     filt = SpectralFilter.gaussian(3)
 
-    out = generic_spectral_filter(values, grid="N4", filter_kind=filt, axis=(-2, -1), chunk_size=1)
+    out = generic_spectral_filter(
+        values, grid="N4", filter_kind=filt, axis=(-2, -1), chunk_size=1
+    )
 
     assert out.shape == values.shape
     np.testing.assert_allclose(out, values, atol=1.0e-5)

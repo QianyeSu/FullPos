@@ -84,7 +84,9 @@ def test_205_non_monotonic_symmetric_reduced_pl_raises_clean_value_error() -> No
 
     # Valid monotonic symmetric reduced grid still succeeds cleanly.
     ok_grid = classic_reduced_grid_from_pl(2, [12, 20, 20, 12])
-    coeffs = spectral_fit(np.ones(ok_grid.size, dtype=np.float64), grid=ok_grid, ntrunc=3)
+    coeffs = spectral_fit(
+        np.ones(ok_grid.size, dtype=np.float64), grid=ok_grid, ntrunc=3
+    )
     assert np.isfinite(coeffs).all()
 
 
@@ -125,7 +127,9 @@ def test_207_spectral_and_lam_norms_propagate_nan() -> None:
     lam_c[0, 0] = 3.0
     lam_c[1, 0] = 1.5
     lam_c[1, 4] = np.nan
-    lam_n = lam_spectral_norms(lam_c, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
+    lam_n = lam_spectral_norms(
+        lam_c, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax
+    )
     assert np.isclose(lam_n["rms"][0], 3.0, rtol=1e-13, atol=1e-13)
     assert np.isnan(lam_n["total_energy"][1])
     assert np.isnan(lam_n["rms"][1])
@@ -140,7 +144,9 @@ def test_207_spectral_and_lam_norms_propagate_nan() -> None:
 
 @pytest.mark.parametrize("grid_name", ["F16", "O16"])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_232_fused_2d_weights_dask_parity_and_validation(grid_name: str, dtype: Any) -> None:
+def test_232_fused_2d_weights_dask_parity_and_validation(
+    grid_name: str, dtype: Any
+) -> None:
     grid = parse_grid(grid_name)
     ntrunc = 15
     rng = np.random.default_rng(17)
@@ -169,12 +175,18 @@ def test_232_fused_2d_weights_dask_parity_and_validation(grid_name: str, dtype: 
         ntrunc=ntrunc,
         weights=w_single,
     ).compute()
-    np.testing.assert_allclose(got_single, ref_single, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_single, ref_single, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 2D leading dims (2, 3) with chunking along BOTH leading axes (non-contiguous C-slices)
     x_2d = x_np.reshape((2, 3) + x_shape[1:])
     ref_2d = spectral_filter_fused(x_2d, grid=grid, ntrunc=ntrunc, weights=w_rows)
-    chunks_2d = ((2,), (2, 1), -1) if grid.is_reduced else ((2,), (2, 1), grid.nlat, grid.work_nlon)
+    chunks_2d = (
+        ((2,), (2, 1), -1)
+        if grid.is_reduced
+        else ((2,), (2, 1), grid.nlat, grid.work_nlon)
+    )
     got_2d = spectral_filter_fused(
         da.from_array(x_2d, chunks=chunks_2d),
         grid=grid,
@@ -186,12 +198,18 @@ def test_232_fused_2d_weights_dask_parity_and_validation(grid_name: str, dtype: 
     # Non-trailing horizontal axes on Dask
     if not grid.is_reduced:
         x_perm = np.moveaxis(x_2d, (2, 3), (0, 2))  # (nlat, 2, nlon, 3)
-        ref_perm = spectral_filter_fused(x_perm, grid=grid, ntrunc=ntrunc, weights=w_rows, axis=(0, 2))
-        d_perm = da.from_array(x_perm, chunks=(grid.nlat, (1, 1), grid.work_nlon, (2, 1)))
+        ref_perm = spectral_filter_fused(
+            x_perm, grid=grid, ntrunc=ntrunc, weights=w_rows, axis=(0, 2)
+        )
+        d_perm = da.from_array(
+            x_perm, chunks=(grid.nlat, (1, 1), grid.work_nlon, (2, 1))
+        )
         got_perm = spectral_filter_fused(
             d_perm, grid=grid, ntrunc=ntrunc, weights=w_rows, axis=(0, 2)
         ).compute()
-        np.testing.assert_allclose(got_perm, ref_perm, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_perm, ref_perm, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
     # Mismatched 2D weights row counts must raise ValueError eagerly on both NumPy and Dask
     for bad_rows in (2, 10, 0):
@@ -200,7 +218,10 @@ def test_232_fused_2d_weights_dask_parity_and_validation(grid_name: str, dtype: 
             spectral_filter_fused(x_np, grid=grid, ntrunc=ntrunc, weights=bad_w)
         with pytest.raises(ValueError, match="weights has"):
             spectral_filter_fused(
-                da.from_array(x_np, chunks=chunks_1d), grid=grid, ntrunc=ntrunc, weights=bad_w
+                da.from_array(x_np, chunks=chunks_1d),
+                grid=grid,
+                ntrunc=ntrunc,
+                weights=bad_w,
             )
 
 
@@ -230,16 +251,30 @@ def test_233_spectral_regrid_preserves_float64_and_dask_meta(grid_name: str) -> 
     f32 = f64.astype(np.float32)
 
     # Eager spectral_regrid_values / batch / chunks / Regridder preserve f64 and f32
-    out_val_64 = spectral_regrid_values(f64, source_grid=grid, target_grid=grid, ntrunc=ntrunc)
+    out_val_64 = spectral_regrid_values(
+        f64, source_grid=grid, target_grid=grid, ntrunc=ntrunc
+    )
     assert out_val_64.dtype == np.float64
     np.testing.assert_allclose(out_val_64, f64, rtol=1e-12, atol=1e-12)
 
-    out_val_32 = spectral_regrid_values(f32, source_grid=grid, target_grid=grid, ntrunc=ntrunc)
+    out_val_32 = spectral_regrid_values(
+        f32, source_grid=grid, target_grid=grid, ntrunc=ntrunc
+    )
     assert out_val_32.dtype == np.float32
 
     flat_64 = f64.reshape((1, -1))
-    assert spectral_regrid_batch(flat_64, source_grid=grid, target_grid=grid, ntrunc=ntrunc).dtype == np.float64
-    assert spectral_regrid_chunks(flat_64, source_grid=grid, target_grid=grid, ntrunc=ntrunc).dtype == np.float64
+    assert (
+        spectral_regrid_batch(
+            flat_64, source_grid=grid, target_grid=grid, ntrunc=ntrunc
+        ).dtype
+        == np.float64
+    )
+    assert (
+        spectral_regrid_chunks(
+            flat_64, source_grid=grid, target_grid=grid, ntrunc=ntrunc
+        ).dtype
+        == np.float64
+    )
 
     for method in ("spectral", "linear"):
         reg = Regridder(grid, grid, ntrunc=ntrunc, method=method)
@@ -337,13 +372,29 @@ def test_271_lam_vordiv_to_uv_mean_wind_validation_and_chunk_invariance() -> Non
     for cs in (None, 1, 2, "auto"):
         with pytest.raises(ValueError, match="shape"):
             lam_vordiv_to_uv(
-                vor_2d, div_2d, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
-                mean_u=wrong_len, chunk_size=cs,
+                vor_2d,
+                div_2d,
+                nx=nx,
+                ny=ny,
+                dx=dx,
+                dy=dy,
+                nmsmax=nmsmax,
+                nsmax=nsmax,
+                mean_u=wrong_len,
+                chunk_size=cs,
             )
         with pytest.raises(ValueError, match="shape"):
             lam_vordiv_to_uv(
-                vor_2d, div_2d, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
-                mean_v=np.array([3.0], dtype=np.float64), chunk_size=cs,
+                vor_2d,
+                div_2d,
+                nx=nx,
+                ny=ny,
+                dx=dx,
+                dy=dy,
+                nmsmax=nmsmax,
+                nsmax=nsmax,
+                mean_v=np.array([3.0], dtype=np.float64),
+                chunk_size=cs,
             )
 
     # Wrong multi-dim shape ((3, 2) or flat (6,) for (2, 3)) must raise across all chunk_size modes.
@@ -353,20 +404,42 @@ def test_271_lam_vordiv_to_uv_mean_wind_validation_and_chunk_invariance() -> Non
         for cs in (None, 1, 2, "auto"):
             with pytest.raises(ValueError, match="shape"):
                 lam_vordiv_to_uv(
-                    vor_3d, div_3d, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
-                    mean_u=bad_mean, chunk_size=cs,
+                    vor_3d,
+                    div_3d,
+                    nx=nx,
+                    ny=ny,
+                    dx=dx,
+                    dy=dy,
+                    nmsmax=nmsmax,
+                    nsmax=nsmax,
+                    mean_u=bad_mean,
+                    chunk_size=cs,
                 )
 
     # 1D input rejects non-scalar arrays; bools rejected for all shapes.
     with pytest.raises(ValueError, match="scalar"):
         lam_vordiv_to_uv(
-            vor_2d[0], div_2d[0], nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
+            vor_2d[0],
+            div_2d[0],
+            nx=nx,
+            ny=ny,
+            dx=dx,
+            dy=dy,
+            nmsmax=nmsmax,
+            nsmax=nsmax,
             mean_u=np.array([1.0]),
         )
     for bad_bool in (True, np.bool_(False), np.array(True), np.ones(6, dtype=bool)):
         with pytest.raises(ValueError, match="bool"):
             lam_vordiv_to_uv(
-                vor_2d, div_2d, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
+                vor_2d,
+                div_2d,
+                nx=nx,
+                ny=ny,
+                dx=dx,
+                dy=dy,
+                nmsmax=nmsmax,
+                nsmax=nsmax,
                 mean_u=bad_bool,
             )
 
@@ -375,31 +448,78 @@ def test_271_lam_vordiv_to_uv_mean_wind_validation_and_chunk_invariance() -> Non
     mean_u_3d = np.array([[1.5, -2.0, 3.25], [0.5, 4.0, -1.25]], dtype=np.float64)
     mean_v_3d = np.array([[-0.5, 2.5, -1.0], [3.0, -2.5, 0.75]], dtype=np.float64)
     u_ref, v_ref = lam_vordiv_to_uv(
-        vor_3d, div_3d, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
-        mean_u=mean_u_3d, mean_v=mean_v_3d, chunk_size=None,
+        vor_3d,
+        div_3d,
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        mean_u=mean_u_3d,
+        mean_v=mean_v_3d,
+        chunk_size=None,
     )
     for cs in (1, 2, 3, "auto"):
         u_c, v_c = lam_vordiv_to_uv(
-            vor_3d, div_3d, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
-            mean_u=mean_u_3d, mean_v=mean_v_3d, chunk_size=cs,
+            vor_3d,
+            div_3d,
+            nx=nx,
+            ny=ny,
+            dx=dx,
+            dy=dy,
+            nmsmax=nmsmax,
+            nsmax=nsmax,
+            mean_u=mean_u_3d,
+            mean_v=mean_v_3d,
+            chunk_size=cs,
         )
         np.testing.assert_allclose(u_c, u_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
         np.testing.assert_allclose(v_c, v_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
 
     _, _, mu_rt, mv_rt = lam_uv_to_vordiv(
-        u_ref, v_ref, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
+        u_ref,
+        v_ref,
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
     )
     np.testing.assert_allclose(mu_rt, mean_u_3d, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(mv_rt, mean_v_3d, rtol=1e-12, atol=1e-12)
 
     # Scalar mean wind broadcast on 3D batch
     u_sc_ref, v_sc_ref = lam_vordiv_to_uv(
-        vor_3d, div_3d, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
-        mean_u=2.5, mean_v=-1.25, chunk_size=None,
+        vor_3d,
+        div_3d,
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        mean_u=2.5,
+        mean_v=-1.25,
+        chunk_size=None,
     )
     u_sc_chk, v_sc_chk = lam_vordiv_to_uv(
-        vor_3d, div_3d, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax,
-        mean_u=np.float64(2.5), mean_v=np.array(-1.25), chunk_size=2,
+        vor_3d,
+        div_3d,
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        mean_u=np.float64(2.5),
+        mean_v=np.array(-1.25),
+        chunk_size=2,
     )
-    np.testing.assert_allclose(u_sc_chk, u_sc_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(v_sc_chk, v_sc_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        u_sc_chk, u_sc_ref, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        v_sc_chk, v_sc_ref, rtol=1e-12, atol=1e-12, equal_nan=True
+    )

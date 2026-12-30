@@ -15,7 +15,9 @@ import fullpos.physics as fp_physics
 sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-CY50R1_FIXTURE_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "openifs_cy50r1_upgrades_v1.json"
+CY50R1_FIXTURE_PATH = (
+    REPO_ROOT / "tests" / "fixtures" / "golden" / "openifs_cy50r1_upgrades_v1.json"
+)
 
 
 def _has_eddy_native() -> bool:
@@ -108,7 +110,9 @@ def _synthetic_stable_and_unstable_columns(nlev: int = 24) -> dict[str, Any]:
     rg = 9.80665
     cpd = 1004.709
     cpv = 1846.1
-    p_half_1d = 200.0 * (101_000.0 / 200.0) ** (np.arange(nlev + 1, dtype=np.float64) / nlev)
+    p_half_1d = 200.0 * (101_000.0 / 200.0) ** (
+        np.arange(nlev + 1, dtype=np.float64) / nlev
+    )
     geom_half_1d = -7000.0 * rg * np.log(p_half_1d / 101_000.0)
     p_full_1d = 0.5 * (p_half_1d[:-1] + p_half_1d[1:])
     geom_full_1d = 0.5 * (geom_half_1d[:-1] + geom_half_1d[1:])
@@ -210,7 +214,12 @@ def test_eddy_diffusivity_accepts_no_level_sentinel_and_matches_no_inversion_bra
             got_mixed["k_trop"][active_cols],
             np.asarray(gold["iklevtrop_1idx"], dtype=np.int32)[active_cols],
         )
-        for py_key, fort_key in (("km", "pkm"), ("kh", "pkh"), ("cfm", "pcfm"), ("cfh", "pcfh")):
+        for py_key, fort_key in (
+            ("km", "pkm"),
+            ("kh", "pkh"),
+            ("cfm", "pcfm"),
+            ("cfh", "pcfh"),
+        ):
             np.testing.assert_allclose(
                 got_mixed[py_key][:, active_cols],
                 np.asarray(gold[fort_key], dtype=np.float64)[:, active_cols],
@@ -248,10 +257,12 @@ def test_eddy_diffusivity_chained_from_edmf_pbl_absent_inversion_and_dask() -> N
     assert edmf["kcldtop"][0] == fp_physics.NO_LEVEL_U32
 
     # Absent-inversion column mapped to NO_LEVEL_U32 matches the k_inv = nlev branch.
-    k_inv_sentinel = np.where(edmf["kpbltype"] == 0, fp_physics.NO_LEVEL_U32, edmf["kinv"]).astype(
+    k_inv_sentinel = np.where(
+        edmf["kpbltype"] == 0, fp_physics.NO_LEVEL_U32, edmf["kinv"]
+    ).astype(np.uint32)
+    k_inv_nlev = np.where(edmf["kpbltype"] == 0, col["nlev"], edmf["kinv"]).astype(
         np.uint32
     )
-    k_inv_nlev = np.where(edmf["kpbltype"] == 0, col["nlev"], edmf["kinv"]).astype(np.uint32)
     assert k_inv_sentinel[0] == fp_physics.NO_LEVEL_U32
 
     common = (

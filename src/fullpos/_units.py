@@ -8,10 +8,10 @@ while keeping pure-NumPy and already-SI paths zero-copy and free of eager
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 import re
 import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -901,7 +901,9 @@ def convert_to_si(
         if scale == 1.0 and offset == 0.0:
             return value, None
 
-        arith_dtype = np.float32 if getattr(value, "dtype", None) == np.float32 else np.float64
+        arith_dtype = (
+            np.float32 if getattr(value, "dtype", None) == np.float32 else np.float64
+        )
         out = value
         if scale != 1.0:
             out = out * np.asarray(scale, dtype=arith_dtype)
@@ -1012,7 +1014,7 @@ def wrap_pint_output(
             return result
         return tuple(
             _wrap_single_pint(v, pint_ctx, u)
-            for v, u in zip(result, units_seq)
+            for v, u in zip(result, units_seq, strict=False)
         )
     if isinstance(output_units, str):
         return _wrap_single_pint(result, pint_ctx, output_units)

@@ -20,7 +20,9 @@ def test_pep562_lazy_import_and_exports() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -55,7 +57,9 @@ def test_potential_density_teos10_eos80_and_jm95_check_values() -> None:
     ct = np.array([27.996436412058213, 27.993857176639086], dtype=np.float64)
     p = np.array([0.0, 10.0], dtype=np.float64)
 
-    rho_insitu = ocean_potential_density(ct, sa, pressure=p, eos="teos10", anomaly=False)
+    rho_insitu = ocean_potential_density(
+        ct, sa, pressure=p, eos="teos10", anomaly=False
+    )
     np.testing.assert_allclose(
         rho_insitu, [1021.8863044505447, 1021.9512476508967], atol=1.0e-11, rtol=0.0
     )
@@ -70,7 +74,9 @@ def test_potential_density_teos10_eos80_and_jm95_check_values() -> None:
     # Official UNESCO 1983 Tech Paper No. 44 p.22 EOS-80 check values
     s_u = np.array([0.0, 0.0, 0.0, 35.0, 35.0, 35.0, 35.0, 35.0], dtype=np.float64)
     t_u = np.array([0.0, 0.0, 30.0, 0.0, 5.0, 5.0, 25.0, 25.0], dtype=np.float64)
-    p_u = np.array([0.0, 10000.0, 0.0, 0.0, 0.0, 10000.0, 0.0, 10000.0], dtype=np.float64)
+    p_u = np.array(
+        [0.0, 10000.0, 0.0, 0.0, 0.0, 10000.0, 0.0, 10000.0], dtype=np.float64
+    )
     expected_u = np.array(
         [
             999.842594,
@@ -109,7 +115,9 @@ def test_potential_density_teos10_eos80_and_jm95_check_values() -> None:
 def test_depth_linear_pchip_monotonicity_and_bathymetry_masking() -> None:
     """Verify linear exactness, PCHIP monotonicity (zero overshoot), and strict seafloor NaN masking."""
     src_z = np.array([0.0, 10.0, 30.0, 60.0, 100.0, 200.0, 500.0], dtype=np.float64)
-    dst_z = np.array([0.0, 5.0, 20.0, 45.0, 80.0, 100.0, 150.0, 350.0], dtype=np.float64)
+    dst_z = np.array(
+        [0.0, 5.0, 20.0, 45.0, 80.0, 100.0, 150.0, 350.0], dtype=np.float64
+    )
 
     # Column 0: linear profile down to 500 m
     # Column 1: sharp thermocline step with seafloor NaN below 100 m
@@ -174,7 +182,9 @@ def test_depth_linear_pchip_monotonicity_and_bathymetry_masking() -> None:
         axis=-1,
     )
     assert out_clamp[0, 0] == pytest.approx(20.0)
-    assert out_clamp[0, 2] == pytest.approx(8.0)  # clamped between last wet (100 m) and seafloor (140 m)
+    assert out_clamp[0, 2] == pytest.approx(
+        8.0
+    )  # clamped between last wet (100 m) and seafloor (140 m)
     assert np.isnan(out_clamp[0, 3])  # 200 m > bathymetry (140 m) -> strictly NaN!
 
     # Positive-upward elevation coordinates (-500..0 m)
@@ -182,7 +192,12 @@ def test_depth_linear_pchip_monotonicity_and_bathymetry_masking() -> None:
     dst_up = -dst_z[::-1]
     vals_up = vals[:, ::-1]
     out_up = ocean_vertical_interpolate(
-        vals_up, target="depth", source_depth=src_up, levels=dst_up, method="pchip", axis=-1
+        vals_up,
+        target="depth",
+        source_depth=src_up,
+        levels=dst_up,
+        method="pchip",
+        axis=-1,
     )
     np.testing.assert_allclose(out_up[:, ::-1], out_pchip, atol=1.0e-13, equal_nan=True)
 
@@ -307,7 +322,14 @@ def test_terrain_following_sigma_vtransform_and_roundtrip() -> None:
 
     # Vtransform=1 check on linear sigma
     z_vt1 = ocean_sigma_to_depth(
-        s_levels, bathy[:3], ssh=ssh[:3], cs=cs, hc=hc, vtransform=1, positive="down", axis=-1
+        s_levels,
+        bathy[:3],
+        ssh=ssh[:3],
+        cs=cs,
+        hc=hc,
+        vtransform=1,
+        positive="down",
+        axis=-1,
     )
     assert z_vt1.shape == (3, len(s_levels))
     np.testing.assert_allclose(z_vt1[:, 0], -ssh[:3], atol=1.0e-12)
@@ -316,7 +338,9 @@ def test_terrain_following_sigma_vtransform_and_roundtrip() -> None:
     # Conservative z -> sigma remapping conserves column integral over [0, H]
     src_edges = np.linspace(0.0, 400.0, 41, dtype=np.float64)
     s_edges = np.linspace(0.0, 1.0, 9, dtype=np.float64)
-    vals_cell = np.array([20.0 - 0.03 * 0.5 * (src_edges[:-1] + src_edges[1:])], dtype=np.float64)
+    vals_cell = np.array(
+        [20.0 - 0.03 * 0.5 * (src_edges[:-1] + src_edges[1:])], dtype=np.float64
+    )
     out_cons_sig = ocean_vertical_interpolate(
         vals_cell,
         target="sigma",
@@ -350,10 +374,20 @@ def test_isopycnal_inversions_outcrops_incrops_and_depth_remap() -> None:
     targets = np.array([24.0, 25.1, 25.2, 25.5, 26.8], dtype=np.float64)
 
     z_first = ocean_vertical_interpolate(
-        z, target="isopycnal", density=rho, levels=targets, inversion_mode="first_crossing", axis=-1
+        z,
+        target="isopycnal",
+        density=rho,
+        levels=targets,
+        inversion_mode="first_crossing",
+        axis=-1,
     )
     z_deep = ocean_vertical_interpolate(
-        z, target="isopycnal", density=rho, levels=targets, inversion_mode="deepest_crossing", axis=-1
+        z,
+        target="isopycnal",
+        density=rho,
+        levels=targets,
+        inversion_mode="deepest_crossing",
+        axis=-1,
     )
     z_env = ocean_vertical_interpolate(
         z,
@@ -482,7 +516,11 @@ def test_strided_axes_and_native_float32_precision() -> None:
     nt, nz, ny, nx = 2, 12, 8, 9
     src_z = np.geomspace(1.0, 1000.0, nz).astype(np.float64)
     dst_z = np.array([5.0, 25.0, 100.0, 400.0, 800.0], dtype=np.float64)
-    field64 = 20.0 - 0.015 * src_z[None, :, None, None] + rng.normal(0.0, 0.2, (nt, nz, ny, nx))
+    field64 = (
+        20.0
+        - 0.015 * src_z[None, :, None, None]
+        + rng.normal(0.0, 0.2, (nt, nz, ny, nx))
+    )
     # Mask variable bathymetry per (y, x)
     for j in range(ny):
         for i in range(nx):
@@ -491,7 +529,12 @@ def test_strided_axes_and_native_float32_precision() -> None:
 
     # Compare axis=1 `(time, z, y, x)` vs transposed axis=-1 `(time, y, x, z)`
     out_ax1 = ocean_vertical_interpolate(
-        field64, target="depth", source_depth=src_z, levels=dst_z, method="pchip", axis=1
+        field64,
+        target="depth",
+        source_depth=src_z,
+        levels=dst_z,
+        method="pchip",
+        axis=1,
     )
     out_ax_last = ocean_vertical_interpolate(
         np.moveaxis(field64, 1, -1),
@@ -501,17 +544,26 @@ def test_strided_axes_and_native_float32_precision() -> None:
         method="pchip",
         axis=-1,
     )
-    np.testing.assert_allclose(out_ax1, np.moveaxis(out_ax_last, -1, 1), atol=1.0e-14, equal_nan=True)
+    np.testing.assert_allclose(
+        out_ax1, np.moveaxis(out_ax_last, -1, 1), atol=1.0e-14, equal_nan=True
+    )
 
     # Native float32 preserved across depth, conservative, sigma, and isopycnal
     field32 = field64.astype(np.float32)
     out32 = ocean_vertical_interpolate(
-        field32, target="depth", source_depth=src_z.astype(np.float32), levels=dst_z, method="pchip", axis=1
+        field32,
+        target="depth",
+        source_depth=src_z.astype(np.float32),
+        levels=dst_z,
+        method="pchip",
+        axis=1,
     )
     assert out32.dtype == np.float32
     np.testing.assert_allclose(out32, out_ax1, rtol=1.0e-5, atol=1.0e-4, equal_nan=True)
 
-    rho32 = (24.0 + 0.003 * src_z[None, :, None, None] + np.zeros_like(field64)).astype(np.float32)
+    rho32 = (24.0 + 0.003 * src_z[None, :, None, None] + np.zeros_like(field64)).astype(
+        np.float32
+    )
     rho32 = np.where(np.isnan(field32), np.nan, rho32).astype(np.float32)
     iso32 = ocean_vertical_interpolate(
         field32, target="isopycnal", density=rho32, levels=[24.2, 25.0, 26.0], axis=1
@@ -527,28 +579,55 @@ def test_xarray_orca_curvilinear_dataarray_and_dataset_preservation() -> None:
     nt, nz, ny, nx = 2, 10, 6, 8
     deptht = np.array([0.5, 5.0, 15.0, 35.0, 75.0, 150.0, 300.0, 600.0, 1000.0, 1500.0])
     e3t_1d = np.array([1.0, 8.0, 12.0, 28.0, 52.0, 98.0, 202.0, 398.0, 402.0, 598.0])
-    yy, xx = np.meshgrid(np.linspace(-30.0, 30.0, ny), np.linspace(120.0, 180.0, nx), indexing="ij")
+    yy, xx = np.meshgrid(
+        np.linspace(-30.0, 30.0, ny), np.linspace(120.0, 180.0, nx), indexing="ij"
+    )
     lat2d = yy + 0.2 * np.sin(np.deg2rad(xx))
     lon2d = xx + 0.1 * np.cos(np.deg2rad(yy))
 
-    t_data = np.broadcast_to(24.0 * np.exp(-deptht / 400.0)[None, :, None, None], (nt, nz, ny, nx)).copy()
-    s_data = np.broadcast_to((34.5 + 0.5 * (1.0 - np.exp(-deptht / 300.0)))[None, :, None, None], (nt, nz, ny, nx)).copy()
+    t_data = np.broadcast_to(
+        24.0 * np.exp(-deptht / 400.0)[None, :, None, None], (nt, nz, ny, nx)
+    ).copy()
+    s_data = np.broadcast_to(
+        (34.5 + 0.5 * (1.0 - np.exp(-deptht / 300.0)))[None, :, None, None],
+        (nt, nz, ny, nx),
+    ).copy()
     # Mask bottom levels on shelf points (y < 2)
     t_data[:, 6:, :2, :] = np.nan
     s_data[:, 6:, :2, :] = np.nan
 
-    crs_var = ((), np.int32(0), {"grid_mapping_name": "latitude_longitude", "crs_wkt": 'GEOGCRS["WGS84"]'})
+    crs_var = (
+        (),
+        np.int32(0),
+        {"grid_mapping_name": "latitude_longitude", "crs_wkt": 'GEOGCRS["WGS84"]'},
+    )
     coords = {
         "time": np.array(["2025-01-01", "2025-01-02"], dtype="datetime64[D]"),
         "deptht": ("deptht", deptht, {"units": "m", "positive": "down", "axis": "Z"}),
-        "latitude": (("y", "x"), lat2d, {"standard_name": "latitude", "units": "degrees_north"}),
-        "longitude": (("y", "x"), lon2d, {"standard_name": "longitude", "units": "degrees_east"}),
+        "latitude": (
+            ("y", "x"),
+            lat2d,
+            {"standard_name": "latitude", "units": "degrees_north"},
+        ),
+        "longitude": (
+            ("y", "x"),
+            lon2d,
+            {"standard_name": "longitude", "units": "degrees_east"},
+        ),
         "crs": crs_var,
     }
     ds = xr.Dataset(
         {
-            "thetao": (("time", "deptht", "y", "x"), t_data, {"units": "degC", "grid_mapping": "crs"}),
-            "so": (("time", "deptht", "y", "x"), s_data, {"units": "g kg-1", "grid_mapping": "crs"}),
+            "thetao": (
+                ("time", "deptht", "y", "x"),
+                t_data,
+                {"units": "degC", "grid_mapping": "crs"},
+            ),
+            "so": (
+                ("time", "deptht", "y", "x"),
+                s_data,
+                {"units": "g kg-1", "grid_mapping": "crs"},
+            ),
         },
         coords=coords,
         attrs={"Conventions": "CF-1.8", "title": "ORCA synthetic test"},
@@ -573,7 +652,10 @@ def test_xarray_orca_curvilinear_dataarray_and_dataset_preservation() -> None:
     assert isinstance(t_depth, xr.DataArray)
     assert t_depth.dims == ("time", "depth", "y", "x")
     assert t_depth.coords["depth"].attrs["positive"] == "down"
-    assert "latitude" in t_depth.coords and t_depth.coords["latitude"].dims == ("y", "x")
+    assert "latitude" in t_depth.coords and t_depth.coords["latitude"].dims == (
+        "y",
+        "x",
+    )
     assert "crs" in t_depth.coords and t_depth.attrs["grid_mapping"] == "crs"
     assert "history" in t_depth.attrs
     assert np.all(np.isnan(t_depth.values[:, 3, :2, :]))  # 800 m below shelf seafloor
@@ -592,7 +674,10 @@ def test_xarray_orca_curvilinear_dataarray_and_dataset_preservation() -> None:
     assert iso_ds["thetao"].dims == ("time", "isopycnal", "y", "x")
     assert iso_ds["depth"].dims == ("time", "isopycnal", "y", "x")
     assert "latitude" in iso_ds.coords and iso_ds.coords["latitude"].dims == ("y", "x")
-    assert "longitude" in iso_ds.coords and iso_ds.coords["longitude"].dims == ("y", "x")
+    assert "longitude" in iso_ds.coords and iso_ds.coords["longitude"].dims == (
+        "y",
+        "x",
+    )
     assert "crs" in iso_ds.coords
     assert iso_ds["thetao"].attrs["grid_mapping"] == "crs"
     assert iso_ds["depth"].attrs["grid_mapping"] == "crs"
@@ -641,7 +726,9 @@ def test_validation_errors() -> None:
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: np.dtype) -> None:
+def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(
+    dtype: np.dtype,
+) -> None:
     """Verify ocean_potential_density broadcasts mixed-rank & transposed DataArrays (NumPy & Dask)."""
     xr = pytest.importorskip("xarray")
     dask_da = pytest.importorskip("dask.array")
@@ -658,7 +745,11 @@ def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: n
     s3d_np = rng.uniform(33.5, 36.5, size=(nz, ny, nx)).astype(dtype)
     p1d_np = np.array([0.0, 50.0, 200.0], dtype=dtype)
 
-    t3d = xr.DataArray(t3d_np, dims=("depth", "lat", "lon"), coords={"depth": depth, "lat": lat, "lon": lon})
+    t3d = xr.DataArray(
+        t3d_np,
+        dims=("depth", "lat", "lon"),
+        coords={"depth": depth, "lat": lat, "lon": lon},
+    )
     s2d = xr.DataArray(s2d_np, dims=("lat", "lon"), coords={"lat": lat, "lon": lon})
     s2d_t = s2d.transpose("lon", "lat")
 
@@ -667,7 +758,9 @@ def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: n
     got_3d2d = ocean_potential_density(t3d, s2d_t)
     assert got_3d2d.dims == ("depth", "lat", "lon")
     assert got_3d2d.dtype == dtype
-    np.testing.assert_allclose(got_3d2d.values, ref_3d2d.values, rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(
+        got_3d2d.values, ref_3d2d.values, rtol=1.0e-12, atol=1.0e-12
+    )
 
     # 2. 2D T("lat", "lon") + 3D S("depth", "lat", "lon")
     t2d = xr.DataArray(
@@ -676,7 +769,11 @@ def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: n
         coords={"lat": lat, "lon": lon},
         attrs={"grid_mapping": "crs"},
     )
-    s3d = xr.DataArray(s3d_np, dims=("depth", "lat", "lon"), coords={"depth": depth, "lat": lat, "lon": lon})
+    s3d = xr.DataArray(
+        s3d_np,
+        dims=("depth", "lat", "lon"),
+        coords={"depth": depth, "lat": lat, "lon": lon},
+    )
     t3d_bcast = xr.DataArray(
         np.broadcast_to(t2d_np[None, :, :], (nz, ny, nx)).copy(),
         dims=("depth", "lat", "lon"),
@@ -688,7 +785,9 @@ def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: n
     assert got_2d3d.dtype == dtype
     assert "depth" in got_2d3d.coords
     assert got_2d3d.attrs.get("grid_mapping") == "crs"
-    np.testing.assert_allclose(got_2d3d.values, ref_2d3d.values, rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(
+        got_2d3d.values, ref_2d3d.values, rtol=1.0e-12, atol=1.0e-12
+    )
 
     # 3. Non-scalar pressure DataArray broadcasting with mixed ranks
     p1d = xr.DataArray(p1d_np, dims=("depth",), coords={"depth": depth})
@@ -713,7 +812,9 @@ def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: n
     assert isinstance(got_3d2d_d.data, dask_da.Array)
     assert got_3d2d_d.dims == ("depth", "lat", "lon")
     assert got_3d2d_d.dtype == dtype
-    np.testing.assert_allclose(got_3d2d_d.compute().values, ref_3d2d.values, rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(
+        got_3d2d_d.compute().values, ref_3d2d.values, rtol=1.0e-12, atol=1.0e-12
+    )
 
     t2d_d = xr.DataArray(
         dask_da.from_array(t2d_np, chunks=(2, 2)),
@@ -729,4 +830,6 @@ def test_ocean_potential_density_mixed_rank_and_transposed_da_alignment(dtype: n
     assert isinstance(got_2d3d_d.data, dask_da.Array)
     assert got_2d3d_d.dims == ("depth", "lat", "lon")
     assert got_2d3d_d.dtype == dtype
-    np.testing.assert_allclose(got_2d3d_d.compute().values, ref_2d3d.values, rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(
+        got_2d3d_d.compute().values, ref_2d3d.values, rtol=1.0e-12, atol=1.0e-12
+    )

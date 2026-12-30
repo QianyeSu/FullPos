@@ -30,13 +30,17 @@ def _assert_cf_roundtrip(
     cf = grid.to_cf_grid_mapping()
     crs = pyproj.CRS.from_cf(cf)
     tf = pyproj.Transformer.from_crs(crs, crs.source_crs, always_xy=True)
-    xs, ys = np.broadcast_arrays(grid.x_values()[None, :] * x_scale, grid.y_values()[:, None] * x_scale)
+    xs, ys = np.broadcast_arrays(
+        grid.x_values()[None, :] * x_scale, grid.y_values()[:, None] * x_scale
+    )
     lons_p, lats_p = tf.transform(xs, ys)
     mask = grid.earth_disk_mask()
     assert bool(mask.any())
     dlat = np.abs(lats_p[mask] - grid.lat_values()[mask])
     dlon = np.abs(_wrap_dlon(lons_p[mask], grid.lon_values()[mask]))
-    np.testing.assert_allclose(lats_p[mask], grid.lat_values()[mask], rtol=0.0, atol=atol)
+    np.testing.assert_allclose(
+        lats_p[mask], grid.lat_values()[mask], rtol=0.0, atol=atol
+    )
     np.testing.assert_allclose(dlon, 0.0, rtol=0.0, atol=atol)
     return float(dlat.max()), float(dlon.max())
 
@@ -45,7 +49,11 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
     pyproj = pytest.importorskip("pyproj")
     # PROJ < 9.6 pj_authlat uses a 3-term authalic series (~3e-9 deg error on WGS84),
     # whereas PROJ >= 9.6 and FullPos match exact authalic inversion to < 1e-11 deg.
-    authalic_atol = 1.0e-11 if tuple(getattr(pyproj, "proj_version_info", (0, 0, 0))) >= (9, 6) else 1.0e-8
+    authalic_atol = (
+        1.0e-11
+        if tuple(getattr(pyproj, "proj_version_info", (0, 0, 0))) >= (9, 6)
+        else 1.0e-8
+    )
     wgs_a = 6_378_137.0
     wgs_b = 6_356_752.314_245_179
     strict_errs: list[float] = []
@@ -64,12 +72,18 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
             rlat_start=-4.0,
             rlon_start=-4.0,
         )
-        assert rot.to_cf_grid_mapping()["north_pole_grid_longitude"] == pytest.approx(angle)
+        assert rot.to_cf_grid_mapping()["north_pole_grid_longitude"] == pytest.approx(
+            angle
+        )
         strict_errs.extend(_assert_cf_roundtrip(rot))
 
     # 2. Lambert Conformal & Lambert LAM (both secant and tangent with lat0 != lat1)
     for fn in (lambert_conformal_grid, lambert_lam_grid):
-        for lat1, lat2, lat0 in ((30.0, 60.0, 45.0), (45.0, 45.0, 40.0), (-50.0, -50.0, -40.0)):
+        for lat1, lat2, lat0 in (
+            (30.0, 60.0, 45.0),
+            (45.0, 45.0, 40.0),
+            (-50.0, -50.0, -40.0),
+        ):
             lcc = fn(
                 nx=4,
                 ny=4,
@@ -125,7 +139,14 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
         strict_errs.extend(_assert_cf_roundtrip(merc))
 
     # 5. Polar Stereographic across all hemisphere / lat_ts sign combinations
-    for npole, lat_ts in ((True, 60.0), (True, 0.0), (True, -60.0), (False, -60.0), (False, 0.0), (False, 60.0)):
+    for npole, lat_ts in (
+        (True, 60.0),
+        (True, 0.0),
+        (True, -60.0),
+        (False, -60.0),
+        (False, 0.0),
+        (False, 60.0),
+    ):
         ps = polar_stereographic_grid(
             nx=4,
             ny=4,
@@ -151,7 +172,9 @@ def test_cf_grid_mapping_pyproj_parity_all_projections() -> None:
     # 6. LAEA & Transverse Mercator (spherical & ellipsoidal)
     for g in (
         laea_grid(nx=5, ny=5, dx=25_000.0, lat0=52.0, lon0=10.0),
-        transverse_mercator_grid(nx=5, ny=5, dx=25_000.0, lat0=10.0, lon0=9.0, k0=0.9996),
+        transverse_mercator_grid(
+            nx=5, ny=5, dx=25_000.0, lat0=10.0, lon0=9.0, k0=0.9996
+        ),
         transverse_mercator_grid(
             nx=5,
             ny=5,

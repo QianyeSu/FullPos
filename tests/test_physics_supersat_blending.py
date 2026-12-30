@@ -128,7 +128,9 @@ def test_blending_and_height_wind_xarray_custom_constants_and_nan() -> None:
     np.testing.assert_allclose(ds_h["u_z"].values, ds_ref["u_z"].values, equal_nan=True)
     np.testing.assert_allclose(ds_h["v_z"].values, ds_ref["v_z"].values, equal_nan=True)
 
-    da_fb = diagnose_blending_wind(da_u, da_v, da_g, blending_height=5.0, vertical_dim="level")
+    da_fb = diagnose_blending_wind(
+        da_u, da_v, da_g, blending_height=5.0, vertical_dim="level"
+    )
     assert isinstance(da_fb, xr.DataArray)
     assert np.isnan(da_fb.values[1, 1])
     np.testing.assert_allclose(da_fb.values[0, 0], np.hypot(2.0, 4.0), rtol=1e-13)
@@ -195,7 +197,9 @@ def test_supersat_and_satadj_xarray_dask_pludeli_and_custom_constants() -> None:
     )
     assert isinstance(sup_lazy["ptent"].data, dask_da.Array)
     for k in ("ptent", "ptenq", "ptena", "ptenql", "ptenqi"):
-        np.testing.assert_allclose(sup_lazy[k].values, sup_eager[k].values, rtol=1e-13, atol=1e-15)
+        np.testing.assert_allclose(
+            sup_lazy[k].values, sup_eager[k].values, rtol=1e-13, atol=1e-15
+        )
 
     # CLOUD_SATADJ with 4-component pludeli & Dask parity
     pludeli = np.zeros((nlev, ny, nx, 4), dtype=np.float64)
@@ -242,7 +246,13 @@ def test_supersat_and_satadj_xarray_dask_pludeli_and_custom_constants() -> None:
         vertical_dim="level",
         cloud_constants={"ramid": 0.75},
     )
-    for k in ("ptend_loc_t", "ptend_loc_q", "ptend_loc_a", "ptend_loc_l", "ptend_loc_i"):
+    for k in (
+        "ptend_loc_t",
+        "ptend_loc_q",
+        "ptend_loc_a",
+        "ptend_loc_l",
+        "ptend_loc_i",
+    ):
         np.testing.assert_allclose(
             sat_lazy[k].values, sat_custom_eager[k].values, rtol=1e-13, atol=1e-15
         )
@@ -270,8 +280,12 @@ def test_every_active_blending_and_cloud_constant_measurably_affects_output() ->
         diagnose_satur,
     )
 
-    def _assert_changed(a: np.ndarray, b: np.ndarray, label: str, atol: float = 1e-12) -> None:
-        assert np.all(np.isfinite(a)) and np.all(np.isfinite(b)), f"non-finite output for {label}"
+    def _assert_changed(
+        a: np.ndarray, b: np.ndarray, label: str, atol: float = 1e-12
+    ) -> None:
+        assert np.all(np.isfinite(a)) and np.all(np.isfinite(b)), (
+            f"non-finite output for {label}"
+        )
         assert not np.allclose(a, b, rtol=0.0, atol=atol, equal_nan=True), (
             f"override {label!r} produced no measurable difference"
         )
@@ -301,7 +315,9 @@ def test_every_active_blending_and_cloud_constant_measurably_affects_output() ->
         np.array([30_000.0], dtype=np.float64),
         np.array([101_325.0], dtype=np.float64),
     )
-    sc_cold_def = diagnose_cloud_supersatcheck(*cold_args, phase_partition="homo_freeze")
+    sc_cold_def = diagnose_cloud_supersatcheck(
+        *cold_args, phase_partition="homo_freeze"
+    )
     for field, val, key in (
         ("rkooptau", 1800.0, "a_adj"),
         ("rkoop1", 2.1, "q_adj"),
@@ -332,7 +348,9 @@ def test_every_active_blending_and_cloud_constant_measurably_affects_output() ->
     )
     _assert_changed(sc_homo_mod["ql_adj"], sc_homo_def["ql_adj"], "rthomo")
 
-    sc_tanh_def = diagnose_cloud_supersatcheck(*mix_args, phase_partition="tanh_mixed_phase")
+    sc_tanh_def = diagnose_cloud_supersatcheck(
+        *mix_args, phase_partition="tanh_mixed_phase"
+    )
     for field, val in (("tanh_offset_k", 10.0), ("tanh_scale_k", 3.0)):
         sc_mod = diagnose_cloud_supersatcheck(
             *mix_args,
@@ -427,7 +445,15 @@ def test_every_active_blending_and_cloud_constant_measurably_affects_output() ->
 
     vervel_down = np.array([[2.0]], dtype=np.float64)
     sat_evap_def = diagnose_cloud_satadj(
-        p_850, ph_850, t_285, q_mid_clear, a_cld, ql_cld, zero, vervel=vervel_down, axis=0
+        p_850,
+        ph_850,
+        t_285,
+        q_mid_clear,
+        a_cld,
+        ql_cld,
+        zero,
+        vervel=vervel_down,
+        axis=0,
     )
     sat_rlmin_mod = diagnose_cloud_satadj(
         p_850,
@@ -488,7 +514,11 @@ def test_cloud_satadj_negative_condensate_tidy_up_scales_by_inverse_dt() -> None
         qi_upd = float(dt_val * (-2.0e-7 + out["ptend_loc_i"][0, 0]))
         np.testing.assert_allclose(ql_upd, 0.0, rtol=1e-11, atol=1e-15)
         np.testing.assert_allclose(qi_upd, 0.0, rtol=1e-11, atol=1e-15)
-        water_tend = float(out["ptend_loc_q"][0, 0] + out["ptend_loc_l"][0, 0] + out["ptend_loc_i"][0, 0])
+        water_tend = float(
+            out["ptend_loc_q"][0, 0]
+            + out["ptend_loc_l"][0, 0]
+            + out["ptend_loc_i"][0, 0]
+        )
         np.testing.assert_allclose(water_tend, 0.0, rtol=1e-11, atol=1e-15)
         tends.append(float(out["ptend_loc_t"][0, 0]))
     assert tends[0] > 0.0

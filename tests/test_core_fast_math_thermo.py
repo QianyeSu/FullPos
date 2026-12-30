@@ -120,7 +120,9 @@ def test_diagnose_relative_humidity_high_level_xarray_nan() -> None:
     assert np.isnan(rh_da.values[0, 0])
     assert np.isnan(rh_da.values[2, 1])
 
-    expected = _openifs_rh(t_da.values, q_da.values, p[:, None], water_only=False, clip=True)
+    expected = _openifs_rh(
+        t_da.values, q_da.values, p[:, None], water_only=False, clip=True
+    )
     np.testing.assert_allclose(
         rh_da.values, expected, rtol=1e-11, atol=1e-12, equal_nan=True
     )
@@ -139,11 +141,15 @@ def test_fpcincape_cold_and_nan_lanes_no_bit_overflow() -> None:
     z_approx = 8000.0 * np.log(101_325.0 / pf)
 
     # Column 0: standard unstable convective sounding
-    t_conv = np.where(pf[0] >= 20_000.0, np.maximum(302.0 - 0.0075 * z_approx[0], 210.0), 210.0)
+    t_conv = np.where(
+        pf[0] >= 20_000.0, np.maximum(302.0 - 0.0075 * z_approx[0], 210.0), 210.0
+    )
     q_conv = np.where(
         pf[0] >= 85_000.0,
         0.0185,
-        np.where(pf[0] >= 50_000.0, 0.002 + 0.012 * (pf[0] - 50_000.0) / 35_000.0, 2.0e-4),
+        np.where(
+            pf[0] >= 50_000.0, 0.002 + 0.012 * (pf[0] - 50_000.0) / 35_000.0, 2.0e-4
+        ),
     )
 
     # Column 1: extreme sub-10 K cold temperatures (triggers fast_exp_f64x4(|arg| > 700) path)

@@ -43,7 +43,11 @@ def _synthetic_atmosphere(ncol: int = 8, nlev: int = 16) -> dict[str, np.ndarray
         218.0 + 18.0 * (0.22 - sig),
     )
     q = 0.015 * (sig**3) * (1.0 + 0.1 * np.cos(0.5 * j[:, None]))
-    u = 5.0 + 25.0 * (1.0 - sig) + 3.0 * np.sin(0.2 * np.arange(nlev)[None, :] + j[:, None])
+    u = (
+        5.0
+        + 25.0 * (1.0 - sig)
+        + 3.0 * np.sin(0.2 * np.arange(nlev)[None, :] + j[:, None])
+    )
     v = -3.0 + 12.0 * (1.0 - sig) * np.cos(0.4 * j[:, None])
     cc = np.full_like(t, 0.05)
     cc[:, max(0, nlev - 3)] = 0.9
@@ -85,7 +89,7 @@ def _assert_bit_exact(a, b) -> None:
     elif isinstance(a, tuple):
         assert isinstance(b, tuple)
         assert len(a) == len(b)
-        for xa, xb in zip(a, b):
+        for xa, xb in zip(a, b, strict=False):
             _assert_bit_exact(xa, xb)
     elif a is None:
         assert b is None
@@ -197,7 +201,10 @@ def test_ultra_low_ram_planner_chunk_levels_1_and_realistic_rss() -> None:
         mem_info_override=low_1_5g,
     )
     assert unclamped.low_ram_clamped is False
-    assert unclamped.vertical_chunk_levels is not None and unclamped.vertical_chunk_levels > 1
+    assert (
+        unclamped.vertical_chunk_levels is not None
+        and unclamped.vertical_chunk_levels > 1
+    )
 
     # 5. >= 64 GiB workstation/HPC defaults remain completely unchanged
     hpc = {
@@ -266,7 +273,9 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
     for mode, feed in [
         (
             "generic",
-            lambda a: [a.update(ks, ke, q[:, ks:ke]) for ks, ke in _top_down_ranges(nlev)],
+            lambda a: [
+                a.update(ks, ke, q[:, ks:ke]) for ks, ke in _top_down_ranges(nlev)
+            ],
         ),
         (
             "ivt",
@@ -278,7 +287,9 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
         (
             "column_energy",
             lambda a: [
-                a.update(ks, ke, t[:, ks:ke], q=q[:, ks:ke], u=u[:, ks:ke], v=v[:, ks:ke])
+                a.update(
+                    ks, ke, t[:, ks:ke], q=q[:, ks:ke], u=u[:, ks:ke], v=v[:, ks:ke]
+                )
                 for ks, ke in _bottom_up_ranges(nlev)
             ],
         ),
@@ -322,7 +333,13 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
     tgt_edges = np.array([100_000.0, 70_000.0, 40_000.0, 10_000.0])
     verify_lifecycle(
         lambda: fp.StreamingConservativeRemapAccumulator.hybrid_to_pressures(
-            ak, bk, ps, tgt_edges, method="ppm", out_of_bounds="clamp", positive_definite=True
+            ak,
+            bk,
+            ps,
+            tgt_edges,
+            method="ppm",
+            out_of_bounds="clamp",
+            positive_definite=True,
         ),
         lambda a: [a.update(ks, ke, q[:, ks:ke]) for ks, ke in _top_down_ranges(nlev)],
     )
@@ -336,7 +353,8 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
     verify_lifecycle(
         lambda: fp.StreamingVerticalInterpAccumulator.hybrid("ppuv", ak, bk, ps, tgt_p),
         lambda a: [
-            a.update(ks, ke, u[:, ks:ke], v[:, ks:ke]) for ks, ke in _bottom_up_ranges(nlev)
+            a.update(ks, ke, u[:, ks:ke], v[:, ks:ke])
+            for ks, ke in _bottom_up_ranges(nlev)
         ],
     )
 
@@ -348,16 +366,30 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
     dst_mid = np.array([150.0, 450.0, 900.0])
     oc_vals = np.linspace(20.0, 4.0, nz)[None, :] + np.arange(8)[:, None]
     verify_lifecycle(
-        lambda: fp.StreamingOceanVerticalAccumulator.create("conservative_depth", 8, nz, dst_edges),
+        lambda: fp.StreamingOceanVerticalAccumulator.create(
+            "conservative_depth", 8, nz, dst_edges
+        ),
         lambda a: [
-            a.update(ks, min(nz, ks + 4), oc_vals[:, ks : min(nz, ks + 4)], z_half[ks : min(nz, ks + 4) + 1])
+            a.update(
+                ks,
+                min(nz, ks + 4),
+                oc_vals[:, ks : min(nz, ks + 4)],
+                z_half[ks : min(nz, ks + 4) + 1],
+            )
             for ks in range(0, nz, 4)
         ],
     )
     verify_lifecycle(
-        lambda: fp.StreamingOceanVerticalAccumulator.create("depth", 8, nz, dst_mid, method="pchip"),
+        lambda: fp.StreamingOceanVerticalAccumulator.create(
+            "depth", 8, nz, dst_mid, method="pchip"
+        ),
         lambda a: [
-            a.update(ks, min(nz, ks + 4), oc_vals[:, ks : min(nz, ks + 4)], z_mid[ks : min(nz, ks + 4)])
+            a.update(
+                ks,
+                min(nz, ks + 4),
+                oc_vals[:, ks : min(nz, ks + 4)],
+                z_mid[ks : min(nz, ks + 4)],
+            )
             for ks in range(0, nz, 4)
         ],
     )
@@ -369,12 +401,17 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
         lambda: fp.StreamingFreezingLevelAccumulator.hybrid(
             ak, bk, ps, z_sfc=zs, crossing_mode="lowest", subfreezing_mode="surface"
         ),
-        lambda a: [a.update(ks, ke, t_fz[:, ks:ke], q[:, ks:ke]) for ks, ke in _bottom_up_ranges(nlev)],
+        lambda a: [
+            a.update(ks, ke, t_fz[:, ks:ke], q[:, ks:ke])
+            for ks, ke in _bottom_up_ranges(nlev)
+        ],
     )
 
     # 7. StreamingCloudBaseAccumulator
     verify_lifecycle(
-        lambda: fp.StreamingCloudBaseAccumulator.hybrid(ak, bk, ps, z_sfc=zs, base_threshold=0.5),
+        lambda: fp.StreamingCloudBaseAccumulator.hybrid(
+            ak, bk, ps, z_sfc=zs, base_threshold=0.5
+        ),
         lambda a: [
             a.update(ks, ke, cc[:, ks:ke], t[:, ks:ke], q[:, ks:ke])
             for ks, ke in _bottom_up_ranges(nlev)
@@ -383,7 +420,9 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
 
     # 8. StreamingSrhAccumulator
     verify_lifecycle(
-        lambda: fp.StreamingSrhAccumulator.hybrid(ak, bk, ps, np.full(8, 2.0), np.full(8, 1.0)),
+        lambda: fp.StreamingSrhAccumulator.hybrid(
+            ak, bk, ps, np.full(8, 2.0), np.full(8, 1.0)
+        ),
         lambda a: [
             a.update(ks, ke, u[:, ks:ke], v[:, ks:ke], t[:, ks:ke], q[:, ks:ke])
             for ks, ke in _bottom_up_ranges(nlev)
@@ -392,8 +431,13 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
 
     # 9. StreamingWindGustAccumulator
     verify_lifecycle(
-        lambda: fp.StreamingWindGustAccumulator.hybrid(ak, bk, ps, np.full(8, 6.0), np.full(8, 2.0)),
-        lambda a: [a.update(ks, ke, u[:, ks:ke], v[:, ks:ke]) for ks, ke in _bottom_up_ranges(nlev)],
+        lambda: fp.StreamingWindGustAccumulator.hybrid(
+            ak, bk, ps, np.full(8, 6.0), np.full(8, 2.0)
+        ),
+        lambda a: [
+            a.update(ks, ke, u[:, ks:ke], v[:, ks:ke])
+            for ks, ke in _bottom_up_ranges(nlev)
+        ],
     )
 
     # 10. StreamingPrecipitationTypeAccumulator
@@ -405,7 +449,10 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
     # 11. StreamingCapeCinAccumulator
     verify_lifecycle(
         lambda: fp.StreamingCapeCinAccumulator.hybrid(ak, bk, ps, orog=orog),
-        lambda a: [a.update(ks, ke, t[:, ks:ke], q[:, ks:ke]) for ks, ke in _bottom_up_ranges(nlev)],
+        lambda a: [
+            a.update(ks, ke, t[:, ks:ke], q[:, ks:ke])
+            for ks, ke in _bottom_up_ranges(nlev)
+        ],
     )
 
     # 12. StreamingTropopauseAccumulator
@@ -419,10 +466,19 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
         vals_cs = q.T.reshape(1, nlev, 8).astype(dt)
         ps_cs = ps.reshape(1, 8)
         verify_lifecycle(
-            lambda dtp=dt, sh=vals_cs.shape, psc=ps_cs: fp.StreamingColumnCumsumAccumulator(
-                sh, axis=1, hybrid_coefficients=(ak, bk), surface_pressure=psc, dtype=dtp
+            lambda dtp=dt, sh=vals_cs.shape, psc=ps_cs: (
+                fp.StreamingColumnCumsumAccumulator(
+                    sh,
+                    axis=1,
+                    hybrid_coefficients=(ak, bk),
+                    surface_pressure=psc,
+                    dtype=dtp,
+                )
             ),
-            lambda a, v=vals_cs: [a.update(v[:, ks:ke, :], k_start=ks, k_stop=ke) for ks, ke in _top_down_ranges(nlev)],
+            lambda a, v=vals_cs: [
+                a.update(v[:, ks:ke, :], k_start=ks, k_stop=ke)
+                for ks, ke in _top_down_ranges(nlev)
+            ],
         )
 
     # 14. StreamingMassStreamfunctionAccumulator (with barotropic_wind)
@@ -475,5 +531,8 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
         lambda: fp.StreamingVerticalVelocityAccumulator(
             div_vv.shape, axis=1, hybrid_coefficients=(ak, bk), surface_pressure=ps_vv
         ),
-        lambda a: [a.update(div_vv[:, ks:ke, :], k_start=ks, k_stop=ke) for ks, ke in _top_down_ranges(nlev)],
+        lambda a: [
+            a.update(div_vv[:, ks:ke, :], k_start=ks, k_stop=ke)
+            for ks, ke in _top_down_ranges(nlev)
+        ],
     )

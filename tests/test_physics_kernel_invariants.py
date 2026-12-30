@@ -17,7 +17,11 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CONVECTION_FIXTURE_PATH = (
-    REPO_ROOT / "tests" / "fixtures" / "golden" / "openifs_cy49r1_physics_convection_v1.json"
+    REPO_ROOT
+    / "tests"
+    / "fixtures"
+    / "golden"
+    / "openifs_cy49r1_physics_convection_v1.json"
 )
 _RG = 9.80665
 _RD = 1_000.0 * 6.022_136_7e23 * 1.380_658e-23 / 28.9644
@@ -42,7 +46,9 @@ def _has_native(*names: str) -> bool:
 )
 def test_cuancape2_column_independence_with_low_p_and_high_njkt1() -> None:
     """#399: solo and batched CUANCAPE2 columns must match bit-for-bit across scratch reuse."""
-    case = json.loads(CONVECTION_FIXTURE_PATH.read_text(encoding="utf-8"))["cases"]["cuancape2"]
+    case = json.loads(CONVECTION_FIXTURE_PATH.read_text(encoding="utf-8"))["cases"][
+        "cuancape2"
+    ]
     pap_gold = np.asarray(case["pap"], dtype=np.float64)
     paph_gold = np.asarray(case["paph"], dtype=np.float64)
     pt_gold = np.asarray(case["pt"], dtype=np.float64)
@@ -58,7 +64,15 @@ def test_cuancape2_column_independence_with_low_p_and_high_njkt1() -> None:
         pap_gold, paph_gold, pt_gold, pq_gold, njkt=njkt_gold, ldphylin=False, axis=0
     )
     exp = case["golden"]["nonlinear"]
-    for key in ("cape_thetae", "mucape", "mlcape_50", "mlcape_100", "mucin", "mlcin_50", "mlcin_100"):
+    for key in (
+        "cape_thetae",
+        "mucape",
+        "mlcape_50",
+        "mlcape_100",
+        "mucin",
+        "mlcin_50",
+        "mlcin_100",
+    ):
         np.testing.assert_allclose(
             res_gold[key], np.asarray(exp[key], dtype=np.float64), rtol=1e-11, atol=1e-9
         )
@@ -74,13 +88,17 @@ def test_cuancape2_column_independence_with_low_p_and_high_njkt1() -> None:
 
     # Col 1: upper level has p <= cuancape_p_low_pa (1000 Pa), and njkt1 = 1 reads zexn[0].
     p_top_low = np.array([500.0, 45000.0, 96000.0, 100500.0], dtype=np.float64)
-    ph_top_low = np.array([200.0, 20000.0, 95000.0, 99000.0, 101000.0], dtype=np.float64)
+    ph_top_low = np.array(
+        [200.0, 20000.0, 95000.0, 99000.0, 101000.0], dtype=np.float64
+    )
     t_top_low = np.array([205.0, 255.0, 288.0, 296.0], dtype=np.float64)
     q_top_low = np.array([1.0e-5, 2.0e-3, 1.1e-2, 1.5e-2], dtype=np.float64)
 
     # Col 2: all levels k <= nlev - 2 have p <= 350 hPa so njkt_from_strided gives njkt1 == nlev - 1.
     p_high_alt = np.array([5000.0, 15000.0, 30000.0, 50000.0], dtype=np.float64)
-    ph_high_alt = np.array([2000.0, 10000.0, 22500.0, 40000.0, 60000.0], dtype=np.float64)
+    ph_high_alt = np.array(
+        [2000.0, 10000.0, 22500.0, 40000.0, 60000.0], dtype=np.float64
+    )
     t_high_alt = np.array([210.0, 220.0, 240.0, 260.0], dtype=np.float64)
     q_high_alt = np.array([2.0e-5, 5.0e-5, 4.0e-4, 2.0e-3], dtype=np.float64)
 
@@ -160,10 +178,25 @@ def test_sea_fog_lwp_trapezoidal_no_dp_and_surface_nan_propagation() -> None:
         t, q, p, geom, ql, zeros, zeros, zeros, cc, auto_stream=False, axis=0
     )
     streamed = fp_physics.diagnose_sea_fog(
-        t, q, p, geom, ql, zeros, zeros, zeros, cc, chunks={"axis_0": 2}, auto_stream=True, axis=0
+        t,
+        q,
+        p,
+        geom,
+        ql,
+        zeros,
+        zeros,
+        zeros,
+        cc,
+        chunks={"axis_0": 2},
+        auto_stream=True,
+        axis=0,
     )
-    np.testing.assert_allclose(mono["fog_lwp_kg_m2"][0], expected_lwp, rtol=1e-12, atol=1e-14)
-    np.testing.assert_allclose(streamed["fog_lwp_kg_m2"][0], expected_lwp, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(
+        mono["fog_lwp_kg_m2"][0], expected_lwp, rtol=1e-12, atol=1e-14
+    )
+    np.testing.assert_allclose(
+        streamed["fog_lwp_kg_m2"][0], expected_lwp, rtol=1e-12, atol=1e-14
+    )
 
     # Surface level (k = nlev - 1) inside max_z with non-finite ql / p / t while k = nlev - 2 > max_z.
     z_2lev = np.array([2500.0, 50.0], dtype=np.float64)
@@ -255,7 +288,11 @@ def test_diagnose_lightning_attrs_have_no_nested_dicts() -> None:
     """#411: diagnose_lightning output DataArrays must have flat metadata attrs without _CONV_FIELD_ATTRS."""
     nlev, ny, nx = 4, 2, 2
     coords_full = {"level": np.arange(nlev), "y": np.arange(ny), "x": np.arange(nx)}
-    coords_half = {"half_level": np.arange(nlev + 1), "y": np.arange(ny), "x": np.arange(nx)}
+    coords_half = {
+        "half_level": np.arange(nlev + 1),
+        "y": np.arange(ny),
+        "x": np.arange(nx),
+    }
     coords_sfc = {"y": np.arange(ny), "x": np.arange(nx)}
 
     def da_f(name: str, val: float) -> xr.DataArray:
@@ -283,8 +320,14 @@ def test_diagnose_lightning_attrs_have_no_nested_dicts() -> None:
         )
 
     p_vals = np.array([20_000.0, 50_000.0, 80_000.0, 100_000.0])[:, None, None]
-    p = xr.DataArray(np.broadcast_to(p_vals, (nlev, ny, nx)).copy(), dims=("level", "y", "x"), coords=coords_full)
-    ph_vals = np.array([10_000.0, 35_000.0, 65_000.0, 90_000.0, 101_325.0])[:, None, None]
+    p = xr.DataArray(
+        np.broadcast_to(p_vals, (nlev, ny, nx)).copy(),
+        dims=("level", "y", "x"),
+        coords=coords_full,
+    )
+    ph_vals = np.array([10_000.0, 35_000.0, 65_000.0, 90_000.0, 101_325.0])[
+        :, None, None
+    ]
     p_half = xr.DataArray(
         np.broadcast_to(ph_vals, (nlev + 1, ny, nx)).copy(),
         dims=("half_level", "y", "x"),
@@ -315,7 +358,21 @@ def test_diagnose_lightning_attrs_have_no_nested_dicts() -> None:
     kctop = da_s("kctop", 1, np.uint32)
 
     res = fp_physics.diagnose_lightning(
-        p, p_half, geoh, geof, t, plu, pmfu, pfplcl, pfplcn, pgaw, cape, ldcum, ldland, kcbot, kctop,
+        p,
+        p_half,
+        geoh,
+        geof,
+        t,
+        plu,
+        pmfu,
+        pfplcl,
+        pfplcn,
+        pgaw,
+        cape,
+        ldcum,
+        ldland,
+        kcbot,
+        kctop,
         keep_attrs=True,
     )
     for name, da in res.items():
@@ -361,7 +418,9 @@ def test_upper_level_edr_history_has_single_constants_clause() -> None:
         keep_attrs=True,
     )
     hist = out["edr_cat"].attrs["history"]
-    assert hist.count("constants(") == 1, f"Duplicate constants clause in history: {hist!r}"
+    assert hist.count("constants(") == 1, (
+        f"Duplicate constants clause in history: {hist!r}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -386,23 +445,47 @@ def test_physics_updraft_sso_seafog_radiation_and_ordering_invariants() -> None:
 
     # 1. Sea fog with inverted p_half raises ValueError (monolithic & forced tight-budget streaming)
     nlev, ncol = 4, 2
-    t_sf = np.array([[260.0] * 2, [270.0] * 2, [280.0] * 2, [285.0] * 2], dtype=np.float64)
+    t_sf = np.array(
+        [[260.0] * 2, [270.0] * 2, [280.0] * 2, [285.0] * 2], dtype=np.float64
+    )
     q_sf = np.full((nlev, ncol), 0.008, dtype=np.float64)
-    p_sf = np.array([[50_000.0] * 2, [70_000.0] * 2, [90_000.0] * 2, [100_000.0] * 2], dtype=np.float64)
-    geom_sf = np.array([[50_000.0] * 2, [30_000.0] * 2, [10_000.0] * 2, [1_000.0] * 2], dtype=np.float64)
+    p_sf = np.array(
+        [[50_000.0] * 2, [70_000.0] * 2, [90_000.0] * 2, [100_000.0] * 2],
+        dtype=np.float64,
+    )
+    geom_sf = np.array(
+        [[50_000.0] * 2, [30_000.0] * 2, [10_000.0] * 2, [1_000.0] * 2],
+        dtype=np.float64,
+    )
     ql_sf = np.full((nlev, ncol), 5e-4, dtype=np.float64)
     zeros_sf = np.zeros((nlev, ncol), dtype=np.float64)
     cc_sf = np.full((nlev, ncol), 0.8, dtype=np.float64)
     ph_ok = np.array(
-        [[40_000.0] * 2, [60_000.0] * 2, [80_000.0] * 2, [95_000.0] * 2, [101_000.0] * 2],
+        [
+            [40_000.0] * 2,
+            [60_000.0] * 2,
+            [80_000.0] * 2,
+            [95_000.0] * 2,
+            [101_000.0] * 2,
+        ],
         dtype=np.float64,
     )
     ph_inv = ph_ok[::-1].copy()
     for stream_kw in ({"auto_stream": False}, {"chunks": 1, "auto_stream": True}):
         with pytest.raises(ValueError, match="top-down"):
             fp_physics.diagnose_sea_fog(
-                t_sf, q_sf, p_sf, geom_sf, ql_sf, zeros_sf, zeros_sf, zeros_sf, cc_sf,
-                p_half=ph_inv, axis=0, **stream_kw,
+                t_sf,
+                q_sf,
+                p_sf,
+                geom_sf,
+                ql_sf,
+                zeros_sf,
+                zeros_sf,
+                zeros_sf,
+                cc_sf,
+                p_half=ph_inv,
+                axis=0,
+                **stream_kw,
             )
 
     # Cross-NaN gap inversion in p_half
@@ -411,8 +494,19 @@ def test_physics_updraft_sso_seafog_radiation_and_ordering_invariants() -> None:
     ph_gap_inv[3, 0] = 50_000.0
     with pytest.raises(ValueError, match="top-down"):
         fp_physics.diagnose_sea_fog(
-            t_sf, q_sf, p_sf, geom_sf, ql_sf, zeros_sf, zeros_sf, zeros_sf, cc_sf,
-            p_half=ph_gap_inv, axis=0, chunks=1, auto_stream=True,
+            t_sf,
+            q_sf,
+            p_sf,
+            geom_sf,
+            ql_sf,
+            zeros_sf,
+            zeros_sf,
+            zeros_sf,
+            cc_sf,
+            p_half=ph_gap_inv,
+            axis=0,
+            chunks=1,
+            auto_stream=True,
         )
 
     # ±Inf in p_half yields NaN LWP instead of dp = 0.0 (monolithic & tight-budget streaming parity)
@@ -420,13 +514,33 @@ def test_physics_updraft_sso_seafog_radiation_and_ordering_invariants() -> None:
     ph_inf[4, 0] = -np.inf
     ph_inf[3, 1] = np.inf
     sf_mono = fp_physics.diagnose_sea_fog(
-        t_sf, q_sf, p_sf, geom_sf, ql_sf, zeros_sf, zeros_sf, zeros_sf, cc_sf,
-        p_half=ph_inf, axis=0, auto_stream=False,
+        t_sf,
+        q_sf,
+        p_sf,
+        geom_sf,
+        ql_sf,
+        zeros_sf,
+        zeros_sf,
+        zeros_sf,
+        cc_sf,
+        p_half=ph_inf,
+        axis=0,
+        auto_stream=False,
     )
     with resource_budget(max_mem=256):
         sf_budget = fp_physics.diagnose_sea_fog(
-            t_sf, q_sf, p_sf, geom_sf, ql_sf, zeros_sf, zeros_sf, zeros_sf, cc_sf,
-            p_half=ph_inf, axis=0, chunks=1,
+            t_sf,
+            q_sf,
+            p_sf,
+            geom_sf,
+            ql_sf,
+            zeros_sf,
+            zeros_sf,
+            zeros_sf,
+            cc_sf,
+            p_half=ph_inf,
+            axis=0,
+            chunks=1,
         )
     assert np.all(np.isnan(sf_mono["fog_lwp_kg_m2"]))
     np.testing.assert_allclose(
@@ -435,7 +549,21 @@ def test_physics_updraft_sso_seafog_radiation_and_ordering_invariants() -> None:
 
     # 2. SSO drag 0/0 layer yields 0.0 instead of -gtenlim
     p_h_sso = np.array(
-        [1000.0, 2000.0, 2000.0, 5000.0, 10_000.0, 20_000.0, 35_000.0, 50_000.0, 65_000.0, 80_000.0, 90_000.0, 96_000.0, 100_000.0],
+        [
+            1000.0,
+            2000.0,
+            2000.0,
+            5000.0,
+            10_000.0,
+            20_000.0,
+            35_000.0,
+            50_000.0,
+            65_000.0,
+            80_000.0,
+            90_000.0,
+            96_000.0,
+            100_000.0,
+        ],
         dtype=np.float64,
     )[:, None]
     p_sso = 0.5 * (p_h_sso[:-1] + p_h_sso[1:])
@@ -443,21 +571,46 @@ def test_physics_updraft_sso_seafog_radiation_and_ordering_invariants() -> None:
     t_sso = np.linspace(220.0, 295.0, 12, dtype=np.float64)[:, None]
     u_sso = np.array([-15.0] * 5 + [15.0] * 7, dtype=np.float64)[:, None]
     v_sso = np.zeros((12, 1), dtype=np.float64)
-    lvl_sso = fp_physics.GwdLevels(nktopg=9, ngwdlim=3, ngwdtop=0, nlaunch=8, nlaunchl=(8, 8, 8))
+    lvl_sso = fp_physics.GwdLevels(
+        nktopg=9, ngwdlim=3, ngwdtop=0, nlaunch=8, nlaunchl=(8, 8, 8)
+    )
     drag = fp_physics.diagnose_sso_drag(
-        p_h_sso, p_sso, g_sso, t_sso, u_sso, v_sso,
-        np.array([250.0]), np.array([0.5]), np.array([0.3]), np.array([0.02]),
-        levels=lvl_sso, axis=0,
+        p_h_sso,
+        p_sso,
+        g_sso,
+        t_sso,
+        u_sso,
+        v_sso,
+        np.array([250.0]),
+        np.array([0.5]),
+        np.array([0.3]),
+        np.array([0.02]),
+        levels=lvl_sso,
+        axis=0,
     )
     assert drag["soteu"][1, 0] == 0.0
     assert drag["sotev"][1, 0] == 0.0
 
     # 3. Convective ascent kcbot OOB/NO_LEVEL_U32 rejection & geom_h[k]==geom_h[k+1] zero-thickness
     nlev_c = 5
-    ph_c = np.array([10_000.0, 30_000.0, 55_000.0, 80_000.0, 95_000.0, 100_000.0], dtype=np.float64)[:, None]
-    p_c = np.array([20_000.0, 42_500.0, 67_500.0, 87_500.0, 97_500.0], dtype=np.float64)[:, None]
-    gh_c = np.array([15_000.0, 9_000.0, 5_000.0, 2_000.0, 500.0, 0.0], dtype=np.float64)[:, None] * _RG
-    g_c = np.array([12_000.0, 7_000.0, 3_500.0, 1_250.0, 250.0], dtype=np.float64)[:, None] * _RG
+    ph_c = np.array(
+        [10_000.0, 30_000.0, 55_000.0, 80_000.0, 95_000.0, 100_000.0], dtype=np.float64
+    )[:, None]
+    p_c = np.array(
+        [20_000.0, 42_500.0, 67_500.0, 87_500.0, 97_500.0], dtype=np.float64
+    )[:, None]
+    gh_c = (
+        np.array([15_000.0, 9_000.0, 5_000.0, 2_000.0, 500.0, 0.0], dtype=np.float64)[
+            :, None
+        ]
+        * _RG
+    )
+    g_c = (
+        np.array([12_000.0, 7_000.0, 3_500.0, 1_250.0, 250.0], dtype=np.float64)[
+            :, None
+        ]
+        * _RG
+    )
     t_en = np.array([225.0, 250.0, 270.0, 285.0, 295.0], dtype=np.float64)[:, None]
     q_en = np.array([2e-4, 1.5e-3, 6e-3, 1.2e-2, 1.8e-2], dtype=np.float64)[:, None]
     q_sen = np.array([4e-4, 3e-3, 9e-3, 1.5e-2, 2e-2], dtype=np.float64)[:, None]
@@ -470,19 +623,53 @@ def test_physics_updraft_sso_seafog_radiation_and_ordering_invariants() -> None:
     for bad_kcbot in (nlev_c, fp_physics.NO_LEVEL_U32):
         with pytest.raises(ValueError, match="kcbot"):
             fp_physics.diagnose_convective_ascent(
-                t_en, q_en, t_en, q_en, q_sen, z_c, g_c, gh_c, p_c, ph_c, vv_c,
-                t_u, q_u, l_u, klab, np.array([2.0]), np.array([0.1]),
-                np.array([True]), np.array([1], dtype=np.uint8),
-                np.array([bad_kcbot], dtype=np.uint32), np.array([4], dtype=np.uint32),
+                t_en,
+                q_en,
+                t_en,
+                q_en,
+                q_sen,
+                z_c,
+                g_c,
+                gh_c,
+                p_c,
+                ph_c,
+                vv_c,
+                t_u,
+                q_u,
+                l_u,
+                klab,
+                np.array([2.0]),
+                np.array([0.1]),
+                np.array([True]),
+                np.array([1], dtype=np.uint8),
+                np.array([bad_kcbot], dtype=np.uint32),
+                np.array([4], dtype=np.uint32),
                 axis=0,
             )
     gh_eq = gh_c.copy()
     gh_eq[2, 0] = gh_eq[3, 0]
     asc_eq = fp_physics.diagnose_convective_ascent(
-        t_en, q_en, t_en, q_en, q_sen, z_c, g_c, gh_eq, p_c, ph_c, vv_c,
-        t_u, q_u, l_u, klab, np.array([2.0]), np.array([0.1]),
-        np.array([True]), np.array([1], dtype=np.uint8),
-        np.array([3], dtype=np.uint32), np.array([4], dtype=np.uint32),
+        t_en,
+        q_en,
+        t_en,
+        q_en,
+        q_sen,
+        z_c,
+        g_c,
+        gh_eq,
+        p_c,
+        ph_c,
+        vv_c,
+        t_u,
+        q_u,
+        l_u,
+        klab,
+        np.array([2.0]),
+        np.array([0.1]),
+        np.array([True]),
+        np.array([1], dtype=np.uint8),
+        np.array([3], dtype=np.uint32),
+        np.array([4], dtype=np.uint32),
         axis=0,
     )
     assert np.all(np.isfinite(asc_eq["l_u"]))
@@ -512,7 +699,13 @@ def test_physics_updraft_sso_seafog_radiation_and_ordering_invariants() -> None:
     qi_clim = np.zeros((1, 2), dtype=np.float64)
     cc_clim = np.full((1, 2), 0.5, dtype=np.float64)
     clim_out = fp_physics.diagnose_cdnc_activation_climatology(
-        ph_clim, p_clim, t_clim, q_clim, ql_clim, qi_clim, cc_clim,
+        ph_clim,
+        p_clim,
+        t_clim,
+        q_clim,
+        ql_clim,
+        qi_clim,
+        cc_clim,
         qaer_su=np.full((1, 2), 0.01),
         qaer_ss=np.full((1, 2), 0.005),
         qaer_dd=np.full((1, 2), 0.002),
@@ -551,21 +744,45 @@ def test_physics_updraft_sso_seafog_radiation_and_ordering_invariants() -> None:
         )
     with pytest.raises(ValueError, match="top-down"):
         fp_physics.diagnose_cloud_satadj(
-            p_c[:3][::-1], ph_c[:4][::-1], t_en[:3], q_en[:3], cc_sf[:3, :1],
-            l_u[:3], z_c[:3], axis=0,
+            p_c[:3][::-1],
+            ph_c[:4][::-1],
+            t_en[:3],
+            q_en[:3],
+            cc_sf[:3, :1],
+            l_u[:3],
+            z_c[:3],
+            axis=0,
         )
     with pytest.raises(ValueError, match="top-down"):
         fp_physics.diagnose_mcica_clouds(
-            cc_sf[:3, :1], l_u[:3], z_c[:3], z_c[:3],
-            np.full((3, 1), 0.1), np.full((3, 1), 0.1),
-            np.array([0.0]), np.array([0.0]), np.full((3, 1), 0.5),
-            t_en[:3], p_c[:3][::-1], nx_loc=2, axis=0,
+            cc_sf[:3, :1],
+            l_u[:3],
+            z_c[:3],
+            z_c[:3],
+            np.full((3, 1), 0.1),
+            np.full((3, 1), 0.1),
+            np.array([0.0]),
+            np.array([0.0]),
+            np.full((3, 1), 0.5),
+            t_en[:3],
+            p_c[:3][::-1],
+            nx_loc=2,
+            axis=0,
         )
     with pytest.raises(ValueError, match="top-down"):
         fp_physics.diagnose_sso_drag(
-            p_h_sso[::-1], p_sso[::-1], g_sso[::-1], t_sso, u_sso, v_sso,
-            np.array([250.0]), np.array([0.5]), np.array([0.3]), np.array([0.02]),
-            levels=lvl_sso, axis=0,
+            p_h_sso[::-1],
+            p_sso[::-1],
+            g_sso[::-1],
+            t_sso,
+            u_sso,
+            v_sso,
+            np.array([250.0]),
+            np.array([0.5]),
+            np.array([0.3]),
+            np.array([0.02]),
+            levels=lvl_sso,
+            axis=0,
         )
     with pytest.raises(ValueError, match="top-down"):
         fp_physics.diagnose_cape_cin(p_c[::-1], ph_c[::-1], t_en, q_en, axis=0)

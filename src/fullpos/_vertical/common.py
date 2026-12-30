@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-
 SUPPORTED_VERTICAL_TARGETS = (
     "model_level",
     "pressure",
@@ -48,13 +47,13 @@ def build_vertical_coords(
     coordinates including CF-1.8 ``grid_mapping``/CRS coordinates.
     """
     coords: dict = {}
-    dim_map = dict(zip(template.dims, dims))
+    dim_map = dict(zip(template.dims, dims, strict=False))
     replaced_dims = {
         old_dim
-        for old_dim, new_dim in zip(template.dims, dims)
+        for old_dim, new_dim in zip(template.dims, dims, strict=False)
         if new_dim == target_dim
     }
-    for old_dim, new_dim in zip(template.dims, dims):
+    for old_dim, new_dim in zip(template.dims, dims, strict=False):
         if new_dim == target_dim:
             coords[new_dim] = target_levels
         elif old_dim in template.coords and template.coords[old_dim].ndim == 1:

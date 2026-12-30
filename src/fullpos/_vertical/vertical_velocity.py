@@ -16,7 +16,13 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._resource_budget import scoped_threads
-from .._xarray_compat import import_xarray, is_dask_array, is_dataarray, is_dataset, is_xarray
+from .._xarray_compat import (
+    import_xarray,
+    is_dask_array,
+    is_dataarray,
+    is_dataset,
+    is_xarray,
+)
 from ..grids import GaussianGrid, parse_grid
 from ..metadata import append_history, infer_source_grid
 from ..operators import _grid_horiz_shape, nabla_divergence, nabla_gradient
@@ -35,12 +41,9 @@ from ._stream_dispatch import is_streaming_dataarray, resolve_leading_chunks_arg
 from .column_cumsum import _build_cumsum_da_coords, _iter_nd_non_vertical_slices
 from .column_integral import (
     _align_matching_da,
-    _align_da_pressure,
     _auto_lead_chunks_for_budget,
     _build_coord_kwargs_for_selection,
-    _build_shared_ds_coords,
     _clean_surface_attrs,
-    _coefficients_from_grib_pv,
     _detect_vertical_dim,
     _flatten_surface,
     _iter_adaptive_vertical_ranges,
@@ -51,10 +54,9 @@ from .column_integral import (
     _prepare_surface_field,
     _prod,
     _resolve_coord_kwargs,
+    _resolve_da_coord_mode,
     _resolve_eager_streaming_plan,
     _resolve_vertical_streaming_plan,
-    _resolve_da_coord_mode,
-    _select_hybrid_subset,
     _slice_aligned,
     _view_da_strided_3d,
     _view_nd_strided_3d,
@@ -80,9 +82,7 @@ def _normalize_vvel_output(output: str) -> str:
     if norm in {"sigmadot", "etadot", "eta_dot"}:
         norm = "sigma_dot"
     if norm not in _OUTPUT_META:
-        raise ValueError(
-            f"output must be 'omega', 'w', or 'sigma_dot', got {output!r}"
-        )
+        raise ValueError(f"output must be 'omega', 'w', or 'sigma_dot', got {output!r}")
     return norm
 
 
@@ -105,7 +105,9 @@ def _resolve_grid_for_vvel(grid: Any, reference_da: Any = None):
             raise ValueError(
                 "could not infer grid from DataArray; pass grid=..."
             ) from exc
-    raise ValueError("grid is required when computing divergence or gradients from (u, v)")
+    raise ValueError(
+        "grid is required when computing divergence or gradients from (u, v)"
+    )
 
 
 def _resolve_vvel_work_dtype(*arrays: Any) -> np.dtype[Any]:
@@ -213,7 +215,9 @@ def _compute_divergence_from_uv(
             div_vals = np.transpose(div_vals, out_order)
         return div_vals
     if ntrunc is not None:
-        raise ValueError(f"ntrunc is only valid for GaussianGrid, got {type(grid_obj).__name__}")
+        raise ValueError(
+            f"ntrunc is only valid for GaussianGrid, got {type(grid_obj).__name__}"
+        )
     axis_arg = h_axes[0] if len(h_axes) == 1 else h_axes
     return nabla_divergence(u_arr, v_arr, grid=grid_obj, axis=axis_arg)
 
@@ -233,8 +237,16 @@ def _compute_divergence_from_uv_da(
     if isinstance(grid_obj, GaussianGrid):
         lead_dims = tuple(str(d) for d in u_da.dims if str(d) not in hdims)
         ordered_dims = (*lead_dims, *hdims)
-        u_ord = u_da if tuple(str(d) for d in u_da.dims) == ordered_dims else u_da.transpose(*ordered_dims)
-        v_ord = v_da if tuple(str(d) for d in v_da.dims) == ordered_dims else v_da.transpose(*ordered_dims)
+        u_ord = (
+            u_da
+            if tuple(str(d) for d in u_da.dims) == ordered_dims
+            else u_da.transpose(*ordered_dims)
+        )
+        v_ord = (
+            v_da
+            if tuple(str(d) for d in v_da.dims) == ordered_dims
+            else v_da.transpose(*ordered_dims)
+        )
         h_axes = tuple(range(len(lead_dims), len(ordered_dims)))
         axis_arg: int | tuple[int, ...] = h_axes[0] if len(h_axes) == 1 else h_axes
         _vor, div_spec = spectral_vordiv(
@@ -264,10 +276,14 @@ def _compute_divergence_from_uv_da(
             out_da = out_da.transpose(*(str(d) for d in u_da.dims))
         return out_da
     if ntrunc is not None:
-        raise ValueError(f"ntrunc is only valid for GaussianGrid, got {type(grid_obj).__name__}")
+        raise ValueError(
+            f"ntrunc is only valid for GaussianGrid, got {type(grid_obj).__name__}"
+        )
     h_axes = tuple(u_da.dims.index(d) for d in hdims)
     axis_arg = h_axes[0] if len(h_axes) == 1 else h_axes
-    return nabla_divergence(u_da, v_da, grid=grid_obj, axis=axis_arg, keep_attrs=keep_attrs)
+    return nabla_divergence(
+        u_da, v_da, grid=grid_obj, axis=axis_arg, keep_attrs=keep_attrs
+    )
 
 
 def _resolve_lnps_gradient(
@@ -290,7 +306,9 @@ def _resolve_lnps_gradient(
     horiz_shape = _grid_horiz_shape(grid_obj)
     ps_arr = np.asarray(ps_field, dtype=np.float64)
     if ps_arr.ndim == 0 or float(np.nanmax(ps_arr) - np.nanmin(ps_arr)) == 0.0:
-        zeros = np.zeros(ps_arr.shape if ps_arr.ndim > 0 else horiz_shape, dtype=work_dtype)
+        zeros = np.zeros(
+            ps_arr.shape if ps_arr.ndim > 0 else horiz_shape, dtype=work_dtype
+        )
         return zeros, zeros
     if ps_arr.shape == other_shape:
         ps_h_axes = tuple(ax if ax < v_axis else ax - 1 for ax in h_axes)
@@ -444,7 +462,9 @@ def _flip_vvel_3d_inputs(
     fused_kw: dict[str, Any],
     t_3d: np.ndarray | None,
     q_3d: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray | None, dict[str, Any], np.ndarray | None, np.ndarray | None]:
+) -> tuple[
+    np.ndarray, np.ndarray | None, dict[str, Any], np.ndarray | None, np.ndarray | None
+]:
     """Reverse vertical axis (axis=1) of 3-D ``(n_outer, nlev, n_inner)`` continuity inputs."""
     div_rev = np.ascontiguousarray(div_3d[:, ::-1, :])
     ug_rev = None if ug_3d is None else np.ascontiguousarray(ug_3d[:, ::-1, :])
@@ -580,15 +600,33 @@ def _vertical_velocity_impl(
             if cand in ds_ctx.data_vars:
                 div = ds_ctx[cand]
                 if u is None and v is None and u_grad_lnps is None and grid is not None:
-                    u_ds = next((ds_ctx[c] for c in ("u", "U", "ua") if c in ds_ctx.data_vars), None)
-                    v_ds = next((ds_ctx[c] for c in ("v", "V", "va") if c in ds_ctx.data_vars), None)
+                    u_ds = next(
+                        (ds_ctx[c] for c in ("u", "U", "ua") if c in ds_ctx.data_vars),
+                        None,
+                    )
+                    v_ds = next(
+                        (ds_ctx[c] for c in ("v", "V", "va") if c in ds_ctx.data_vars),
+                        None,
+                    )
                     if u_ds is not None and v_ds is not None:
                         u = u_ds
                         v = v_ds
                 break
         else:
-            u_ds = None if u is not None else next((ds_ctx[c] for c in ("u", "U", "ua") if c in ds_ctx.data_vars), None)
-            v_ds = None if v is not None else next((ds_ctx[c] for c in ("v", "V", "va") if c in ds_ctx.data_vars), None)
+            u_ds = (
+                None
+                if u is not None
+                else next(
+                    (ds_ctx[c] for c in ("u", "U", "ua") if c in ds_ctx.data_vars), None
+                )
+            )
+            v_ds = (
+                None
+                if v is not None
+                else next(
+                    (ds_ctx[c] for c in ("v", "V", "va") if c in ds_ctx.data_vars), None
+                )
+            )
             if u is None and v is None and u_ds is not None and v_ds is not None:
                 u = u_ds
                 v = v_ds
@@ -619,7 +657,9 @@ def _vertical_velocity_impl(
         xr_mod = import_xarray()
         if div is None:
             if not is_dataarray(u) or not is_dataarray(v):
-                raise TypeError("u and v must both be xarray.DataArray when using xarray inputs")
+                raise TypeError(
+                    "u and v must both be xarray.DataArray when using xarray inputs"
+                )
             vdim = _detect_vertical_dim(u, vertical_dim)
             grid_obj = _resolve_grid_for_vvel(grid, u)
             ref_da = u
@@ -640,7 +680,13 @@ def _vertical_velocity_impl(
             ds_context=ds_ctx,
             xr_mod=xr_mod,
         )
-        if div is not None and coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None:
+        if (
+            div is not None
+            and coord_mode == "hybrid"
+            and u_grad_lnps is None
+            and u is not None
+            and v is not None
+        ):
             grid_obj = _resolve_grid_for_vvel(grid, ref_da)
 
         if div is None:
@@ -679,7 +725,9 @@ def _vertical_velocity_impl(
                     or is_dask_array(ps_data)
                     or is_dask_array(ps_mag)
                 )
-                ps_probe = None if ps_is_lazy else np.asarray(ps.values, dtype=np.float64)
+                ps_probe = (
+                    None if ps_is_lazy else np.asarray(ps.values, dtype=np.float64)
+                )
             elif is_dask_array(ps) or is_dask_array(getattr(ps, "magnitude", None)):
                 ps_probe = None
             else:
@@ -701,13 +749,29 @@ def _vertical_velocity_impl(
             ak = ak[::-1].copy()
             bk = bk[::-1].copy()
         need_stream_grid = (div is None) or (
-            coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None
+            coord_mode == "hybrid"
+            and u_grad_lnps is None
+            and u is not None
+            and v is not None
         )
-        if can_stream and need_stream_grid and grid_obj is not None and lead_chunks is not None:
-            hdims = set(_find_horiz_dims_da(ref_da, vdim, _grid_horiz_shape(grid_obj), grid=grid_obj))
-            lead_chunks = {k: v for k, v in lead_chunks.items() if k not in hdims} or None
+        if (
+            can_stream
+            and need_stream_grid
+            and grid_obj is not None
+            and lead_chunks is not None
+        ):
+            hdims = set(
+                _find_horiz_dims_da(
+                    ref_da, vdim, _grid_horiz_shape(grid_obj), grid=grid_obj
+                )
+            )
+            lead_chunks = {
+                k: v for k, v in lead_chunks.items() if k not in hdims
+            } or None
         if not can_stream and lead_chunks is None and chunks is not None:
-            lead_chunks = resolve_leading_chunks_arg(chunks, ref_da.dims, vdim=vdim, label="input")
+            lead_chunks = resolve_leading_chunks_arg(
+                chunks, ref_da.dims, vdim=vdim, label="input"
+            )
         if should_stream and not can_stream and lead_chunks is None:
             lead_chunks = _auto_lead_chunks_for_budget(
                 ref_da,
@@ -719,18 +783,38 @@ def _vertical_velocity_impl(
         if div is None and not can_stream:
             assert u is not None and v is not None and grid_obj is not None
             div_da = _compute_divergence_from_uv_da(
-                u, v, grid_obj=grid_obj, vdim=vdim, ntrunc=ntrunc, keep_attrs=keep_attrs, xr_mod=xr_mod
+                u,
+                v,
+                grid_obj=grid_obj,
+                vdim=vdim,
+                ntrunc=ntrunc,
+                keep_attrs=keep_attrs,
+                xr_mod=xr_mod,
             )
         else:
             div_da = ref_da
 
         fused_da: tuple[Any, Any, Any, Any] | None = None
         # Auto-compute u.grad(ln ps) in eager hybrid mode if (u, v) were supplied and u_grad_lnps is None
-        if not can_stream and coord_mode == "hybrid" and u_grad_lnps is None and u is not None and v is not None:
+        if (
+            not can_stream
+            and coord_mode == "hybrid"
+            and u_grad_lnps is None
+            and u is not None
+            and v is not None
+        ):
             assert ps is not None
             if grid_obj is None:
-                grid_obj = _resolve_grid_for_vvel(grid, u if is_dataarray(u) else div_da)
-            ps_da = ps if is_dataarray(ps) else _normalize_da_surface_field(ps, div_da, vdim, "surface_pressure", xr_mod)
+                grid_obj = _resolve_grid_for_vvel(
+                    grid, u if is_dataarray(u) else div_da
+                )
+            ps_da = (
+                ps
+                if is_dataarray(ps)
+                else _normalize_da_surface_field(
+                    ps, div_da, vdim, "surface_pressure", xr_mod
+                )
+            )
             lnps_da = xr_mod.DataArray(
                 np.log(np.asarray(ps_da.values, dtype=np.float64)),
                 dims=ps_da.dims,
@@ -739,8 +823,12 @@ def _vertical_velocity_impl(
             horiz_shape = _grid_horiz_shape(grid_obj)
             ps_hdims = _find_horiz_dims_da(lnps_da, vdim, horiz_shape, grid=grid_obj)
             ps_haxes = tuple(lnps_da.dims.index(d) for d in ps_hdims)
-            axis_arg: int | tuple[int, ...] = ps_haxes[0] if len(ps_haxes) == 1 else ps_haxes
-            gx_da, gy_da = nabla_gradient(lnps_da, grid=grid_obj, axis=axis_arg, keep_attrs=False)
+            axis_arg: int | tuple[int, ...] = (
+                ps_haxes[0] if len(ps_haxes) == 1 else ps_haxes
+            )
+            gx_da, gy_da = nabla_gradient(
+                lnps_da, grid=grid_obj, axis=axis_arg, keep_attrs=False
+            )
             ug_dtype = _resolve_vvel_work_dtype(div_da, u, v)
             if ug_dtype == np.float32:
                 gx_da = gx_da.astype(np.float32, copy=False)
@@ -750,10 +838,28 @@ def _vertical_velocity_impl(
             else:
                 u_grad_lnps = u * gx_da + v * gy_da
 
-        ug_da = _align_matching_da(u_grad_lnps, div_da, vdim, "u_grad_lnps", xr_mod) if u_grad_lnps is not None else None
-        dt_da = _normalize_da_surface_field(dlnps_dt, div_da, vdim, "dlnps_dt", xr_mod) if dlnps_dt is not None else None
-        t_da = _align_matching_da(temperature, div_da, vdim, "temperature", xr_mod) if temperature is not None else None
-        q_da = _align_matching_da(specific_humidity, div_da, vdim, "specific_humidity", xr_mod) if specific_humidity is not None else None
+        ug_da = (
+            _align_matching_da(u_grad_lnps, div_da, vdim, "u_grad_lnps", xr_mod)
+            if u_grad_lnps is not None
+            else None
+        )
+        dt_da = (
+            _normalize_da_surface_field(dlnps_dt, div_da, vdim, "dlnps_dt", xr_mod)
+            if dlnps_dt is not None
+            else None
+        )
+        t_da = (
+            _align_matching_da(temperature, div_da, vdim, "temperature", xr_mod)
+            if temperature is not None
+            else None
+        )
+        q_da = (
+            _align_matching_da(
+                specific_humidity, div_da, vdim, "specific_humidity", xr_mod
+            )
+            if specific_humidity is not None
+            else None
+        )
 
         out_dtype = _resolve_vvel_work_dtype(
             div_da,
@@ -768,14 +874,17 @@ def _vertical_velocity_impl(
             div_da, vdim, out_vdim, out_nlev, p_1d, p_obj, coord_mode
         )
         out_shape = tuple(
-            out_nlev if d == out_vdim else div_da.sizes[d]
-            for d in out_dims
+            out_nlev if d == out_vdim else div_da.sizes[d] for d in out_dims
         )
         v_pos = div_da.dims.index(vdim)
-        selections = list(_leading_chunk_selections(div_da, vertical_dim=vdim, chunks=lead_chunks))
+        selections = list(
+            _leading_chunk_selections(div_da, vertical_dim=vdim, chunks=lead_chunks)
+        )
         single_chunk = len(selections) == 1
         out_arr: np.ndarray | None = (
-            np.empty(out_shape, dtype=out_dtype) if (can_stream or not single_chunk) else None
+            np.empty(out_shape, dtype=out_dtype)
+            if (can_stream or not single_chunk)
+            else None
         )
         fn = _native_col_fn("vertical_velocity_continuity")
 
@@ -800,7 +909,9 @@ def _vertical_velocity_impl(
                 if coord_mode == "hybrid":
                     acc_coord_kw = {"hybrid_coefficients": (ak, bk)}
                 elif coord_mode == "p_half":
-                    acc_coord_kw = {"half_pressures": np.asarray(p_obj, dtype=np.float64)}
+                    acc_coord_kw = {
+                        "half_pressures": np.asarray(p_obj, dtype=np.float64)
+                    }
                 else:
                     acc_coord_kw = {"pressure": np.asarray(p_obj, dtype=np.float64)}
                 acc = StreamingVerticalVelocityAccumulator(
@@ -817,13 +928,19 @@ def _vertical_velocity_impl(
                     dtype=out_dtype,
                     constants=tc,
                 )
-                need_sub_uv = (div is None or need_stream_uv_grad) and u is not None and v is not None
+                need_sub_uv = (
+                    (div is None or need_stream_uv_grad)
+                    and u is not None
+                    and v is not None
+                )
                 sub_u = (u.isel(sel) if sel else u) if need_sub_uv else None
                 sub_v = (v.isel(sel) if sel else v) if need_sub_uv else None
                 out_view = (
                     out_arr
                     if single_chunk
-                    else out_arr[tuple(sel.get(str(d), slice(None)) for d in div_da.dims)]
+                    else out_arr[
+                        tuple(sel.get(str(d), slice(None)) for d in div_da.dims)
+                    ]
                 )
                 stream_dir = "bottom_up" if is_rev_hybrid else "top_down"
                 v_cursor = out_nlev if is_rev_hybrid else 0
@@ -852,8 +969,12 @@ def _vertical_velocity_impl(
                     else:
                         piece = acc.update(
                             sub_div.isel(vslice),
-                            u_chunk=sub_u.isel(vslice) if (need_stream_uv_grad and sub_u is not None) else None,
-                            v_chunk=sub_v.isel(vslice) if (need_stream_uv_grad and sub_v is not None) else None,
+                            u_chunk=sub_u.isel(vslice)
+                            if (need_stream_uv_grad and sub_u is not None)
+                            else None,
+                            v_chunk=sub_v.isel(vslice)
+                            if (need_stream_uv_grad and sub_v is not None)
+                            else None,
                             u_grad_lnps_chunk=ug_c,
                             temperature_chunk=t_c,
                             specific_humidity_chunk=q_c,
@@ -876,7 +997,11 @@ def _vertical_velocity_impl(
 
             div_3d, outer_s, inner_s = _view_da_strided_3d(sub_div, vdim, out_dtype)
             ncol = _prod(outer_s) * _prod(inner_s)
-            ug_3d = _view_da_strided_3d(_slice_aligned(ug_da, sel), vdim, out_dtype)[0] if ug_da is not None else None
+            ug_3d = (
+                _view_da_strided_3d(_slice_aligned(ug_da, sel), vdim, out_dtype)[0]
+                if ug_da is not None
+                else None
+            )
             fused_kw: dict[str, Any] = {}
             if fused_da is not None:
                 f_u, f_v, f_gx, f_gy = fused_da
@@ -889,13 +1014,25 @@ def _vertical_velocity_impl(
                 gy_cols = _da_columns(gy_sub, sub_div, vdim)
                 assert gx_cols is not None and gy_cols is not None
                 fused_kw = {
-                    "u": _view_da_strided_3d(_slice_aligned(f_u, sel), vdim, out_dtype)[0],
-                    "v": _view_da_strided_3d(_slice_aligned(f_v, sel), vdim, out_dtype)[0],
+                    "u": _view_da_strided_3d(_slice_aligned(f_u, sel), vdim, out_dtype)[
+                        0
+                    ],
+                    "v": _view_da_strided_3d(_slice_aligned(f_v, sel), vdim, out_dtype)[
+                        0
+                    ],
                     "grad_lnps_x": gx_cols,
                     "grad_lnps_y": gy_cols,
                 }
-            t_3d = _view_da_strided_3d(_slice_aligned(t_da, sel), vdim, out_dtype)[0] if t_da is not None else None
-            q_3d = _view_da_strided_3d(_slice_aligned(q_da, sel), vdim, out_dtype)[0] if q_da is not None else None
+            t_3d = (
+                _view_da_strided_3d(_slice_aligned(t_da, sel), vdim, out_dtype)[0]
+                if t_da is not None
+                else None
+            )
+            q_3d = (
+                _view_da_strided_3d(_slice_aligned(q_da, sel), vdim, out_dtype)[0]
+                if q_da is not None
+                else None
+            )
             dt_sel = _slice_aligned(dt_da, sel)
             dt_flat = _flatten_surface(dt_sel)
             if isinstance(dt_flat, float):
@@ -928,15 +1065,23 @@ def _vertical_velocity_impl(
                 skipna=bool(skipna),
                 constants=tc,
             )
-            res_nd: np.ndarray = np.asarray(res, dtype=out_dtype).reshape(outer_s + (out_nlev,) + inner_s)
+            res_nd: np.ndarray = np.asarray(res, dtype=out_dtype).reshape(
+                outer_s + (out_nlev,) + inner_s
+            )
             if is_rev_hybrid:
                 res_nd = np.ascontiguousarray(np.flip(res_nd, axis=len(outer_s)))
-            moved = res_nd if len(outer_s) == v_pos else np.moveaxis(res_nd, len(outer_s), v_pos)
+            moved = (
+                res_nd
+                if len(outer_s) == v_pos
+                else np.moveaxis(res_nd, len(outer_s), v_pos)
+            )
             if single_chunk:
                 out_arr = moved
             else:
                 assert out_arr is not None
-                out_view = out_arr[tuple(sel.get(str(d), slice(None)) for d in div_da.dims)]
+                out_view = out_arr[
+                    tuple(sel.get(str(d), slice(None)) for d in div_da.dims)
+                ]
                 np.copyto(out_view, moved)
 
         assert out_arr is not None
@@ -993,7 +1138,9 @@ def _vertical_velocity_impl(
         raise ValueError("input array must be at least 1D")
     norm_axis = axis + base_arr.ndim if axis < 0 else axis
     if norm_axis < 0 or norm_axis >= base_arr.ndim:
-        raise ValueError(f"axis {axis} is out of bounds for array of dimension {base_arr.ndim}")
+        raise ValueError(
+            f"axis {axis} is out of bounds for array of dimension {base_arr.ndim}"
+        )
 
     n_3d_fields_np = (
         (2 if div is None else 1)
@@ -1043,10 +1190,21 @@ def _vertical_velocity_impl(
         div_arr = _compute_divergence_from_uv(
             u_arr, v_arr, grid_obj=grid_obj, h_axes=h_axes, ntrunc=ntrunc
         )
-        if u_grad_lnps is None and hybrid_coefficients is not None and surface_pressure is not None:
+        if (
+            u_grad_lnps is None
+            and hybrid_coefficients is not None
+            and surface_pressure is not None
+        ):
             fused_src = (u_arr, v_arr, norm_axis, h_axes)
     else:
-        if u_grad_lnps is None and u is not None and v is not None and grid_obj is not None and hybrid_coefficients is not None and surface_pressure is not None:
+        if (
+            u_grad_lnps is None
+            and u is not None
+            and v is not None
+            and grid_obj is not None
+            and hybrid_coefficients is not None
+            and surface_pressure is not None
+        ):
             u_arr = np.asarray(u)
             v_arr = np.asarray(v)
             norm_v = axis + u_arr.ndim if axis < 0 else axis
@@ -1060,7 +1218,9 @@ def _vertical_velocity_impl(
         temperature,
         specific_humidity,
     )
-    div_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(div_arr, axis, work_dtype)
+    div_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(
+        div_arr, axis, work_dtype
+    )
     nlev = div_3d.shape[1]
     other_shape = outer_shape + inner_shape
     ncol = _prod(outer_shape) * _prod(inner_shape)
@@ -1070,7 +1230,9 @@ def _vertical_velocity_impl(
             return None
         a = np.asarray(arr_like)
         if a.shape != div_arr.shape:
-            raise ValueError(f"{label} shape {a.shape} must match div shape {div_arr.shape}")
+            raise ValueError(
+                f"{label} shape {a.shape} must match div shape {div_arr.shape}"
+            )
         return _view_nd_strided_3d(a, norm_axis, work_dtype)[0]
 
     ug_3d = _align_matching(u_grad_lnps, "u_grad_lnps")
@@ -1078,7 +1240,9 @@ def _vertical_velocity_impl(
     if fused_src is not None:
         f_u, f_v, f_axis, f_haxes = fused_src
         if f_u.shape != div_arr.shape or f_v.shape != div_arr.shape:
-            raise ValueError(f"u/v shape {f_u.shape} must match div shape {div_arr.shape}")
+            raise ValueError(
+                f"u/v shape {f_u.shape} must match div shape {div_arr.shape}"
+            )
         gx_cols, gy_cols = _grad_lnps_columns(
             surface_pressure,
             grid_obj=grid_obj,
@@ -1134,7 +1298,9 @@ def _vertical_velocity_impl(
         constants=tc,
     )
     out_nlev = nlev + 1 if eff_loc == "half" else nlev
-    out_arr_np: np.ndarray = np.asarray(out).reshape(outer_shape + (out_nlev,) + inner_shape)
+    out_arr_np: np.ndarray = np.asarray(out).reshape(
+        outer_shape + (out_nlev,) + inner_shape
+    )
     if is_rev_hybrid_np:
         out_arr_np = np.ascontiguousarray(np.flip(out_arr_np, axis=len(outer_shape)))
     return out_arr_np
@@ -1173,7 +1339,9 @@ def _stream_vertical_velocity(
     out_nlev = nlev + 1 if level_location == "half" else nlev
     out_shape = outer_shape + (out_nlev,) + inner_shape
 
-    mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
+    mode_count = sum(
+        x is not None for x in (pressure, half_pressures, hybrid_coefficients)
+    )
     if mode_count != 1:
         raise ValueError(
             "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
@@ -1189,7 +1357,9 @@ def _stream_vertical_velocity(
     p_is_nd = False
     p_raw: Any = None
     if hybrid_coefficients is None:
-        p_norm = normalize_pressure_input(half_pressures if half_pressures is not None else pressure)
+        p_norm = normalize_pressure_input(
+            half_pressures if half_pressures is not None else pressure
+        )
         p_raw = p_norm if is_dataarray(p_norm) else np.asarray(p_norm)
         p_is_nd = p_raw.ndim > 1
 
@@ -1205,7 +1375,9 @@ def _stream_vertical_velocity(
         )
         a = np.asarray(aligned.values if is_dataarray(aligned) else aligned)
         if a.shape != base_shape:
-            raise ValueError(f"{label} shape {a.shape} must match div shape {base_shape}")
+            raise ValueError(
+                f"{label} shape {a.shape} must match div shape {base_shape}"
+            )
         return a
 
     ug_arr = _validate_opt_nd(u_grad_lnps, "u_grad_lnps")
@@ -1228,7 +1400,9 @@ def _stream_vertical_velocity(
                     or is_dask_array(ps_s_mag)
                 )
                 ps_probe_s = (
-                    None if ps_s_lazy else np.asarray(surface_pressure.values, dtype=np.float64)
+                    None
+                    if ps_s_lazy
+                    else np.asarray(surface_pressure.values, dtype=np.float64)
                 )
             elif is_dask_array(surface_pressure) or is_dask_array(
                 getattr(surface_pressure, "magnitude", None)
@@ -1253,15 +1427,27 @@ def _stream_vertical_velocity(
             and v is not None
             and grid_obj is not None
         )
-        u_np = np.asarray(u) if div is None else (_validate_opt_nd(u, "u") if need_uv_grad else None)
-        v_np = np.asarray(v) if div is None else (_validate_opt_nd(v, "v") if need_uv_grad else None)
+        u_np = (
+            np.asarray(u)
+            if div is None
+            else (_validate_opt_nd(u, "u") if need_uv_grad else None)
+        )
+        v_np = (
+            np.asarray(v)
+            if div is None
+            else (_validate_opt_nd(v, "v") if need_uv_grad else None)
+        )
         acc = StreamingVerticalVelocityAccumulator(
             base_shape,
             axis=norm_axis,
             grid=grid_obj if (div is None or need_uv_grad) else None,
             ntrunc=ntrunc,
-            pressure=p_raw if (hybrid_coefficients is None and half_pressures is None) else pressure,
-            half_pressures=p_raw if (hybrid_coefficients is None and half_pressures is not None) else half_pressures,
+            pressure=p_raw
+            if (hybrid_coefficients is None and half_pressures is None)
+            else pressure,
+            half_pressures=p_raw
+            if (hybrid_coefficients is None and half_pressures is not None)
+            else half_pressures,
             hybrid_coefficients=hybrid_coefficients,
             surface_pressure=surface_pressure,
             dlnps_dt=dlnps_dt,
@@ -1313,7 +1499,9 @@ def _stream_vertical_velocity(
             else:
                 v_slice = slice(v_cursor - p_len, v_cursor)
                 v_cursor -= p_len
-            out_sl = tuple(v_slice if i == norm_axis else slice(None) for i in range(out_arr.ndim))
+            out_sl = tuple(
+                v_slice if i == norm_axis else slice(None) for i in range(out_arr.ndim)
+            )
             np.copyto(out_arr[out_sl], piece)
         return out_arr
 
@@ -1331,12 +1519,18 @@ def _stream_vertical_velocity(
         grid=grid_obj,
     )
     if p_arr.ndim != base_arr.ndim:
-        raise ValueError(f"{p_name} must be 1D or have the same ndim ({base_arr.ndim}) as values, got {p_arr.ndim}D")
+        raise ValueError(
+            f"{p_name} must be 1D or have the same ndim ({base_arr.ndim}) as values, got {p_arr.ndim}D"
+        )
     p_other = tuple(s for i, s in enumerate(p_arr.shape) if i != norm_axis)
     if p_other != other_shape:
-        raise ValueError(f"{p_name} non-vertical shape {p_other} must match values non-vertical shape {other_shape}")
+        raise ValueError(
+            f"{p_name} non-vertical shape {p_other} must match values non-vertical shape {other_shape}"
+        )
     if p_arr.shape[norm_axis] != expected_p:
-        raise ValueError(f"{p_name} axis {norm_axis} size {p_arr.shape[norm_axis]} must equal {expected_p}")
+        raise ValueError(
+            f"{p_name} axis {norm_axis} size {p_arr.shape[norm_axis]} must equal {expected_p}"
+        )
 
     def _slice_surf(val: Any, sl_nd: tuple[slice, ...], label: str) -> Any:
         if val is None or np.ndim(val) == 0:
@@ -1344,11 +1538,15 @@ def _stream_vertical_velocity(
         aligned = align_surface_da_canonical(val, other_shape, grid=grid_obj)
         s_arr = np.asarray(aligned.values if is_dataarray(aligned) else aligned)
         if s_arr.shape != other_shape:
-            raise ValueError(f"{label} shape {s_arr.shape} must match non-vertical shape {other_shape}")
+            raise ValueError(
+                f"{label} shape {s_arr.shape} must match non-vertical shape {other_shape}"
+            )
         sl_other = sl_nd[:norm_axis] + sl_nd[norm_axis + 1 :]
         return s_arr[sl_other]
 
-    n_fields = 2 + int(ug_arr is not None) + int(t_arr is not None) + int(q_arr is not None)
+    n_fields = (
+        2 + int(ug_arr is not None) + int(t_arr is not None) + int(q_arr is not None)
+    )
     bytes_per_col = max(1, nlev * work_dtype.itemsize * n_fields)
     slices = _iter_nd_non_vertical_slices(base_shape, norm_axis, bytes_per_col)
     if len(slices) == 1:
@@ -1357,14 +1555,30 @@ def _stream_vertical_velocity(
     out_arr = np.empty(out_shape, dtype=work_dtype)
     fn = _native_col_fn("vertical_velocity_continuity")
     for sl_nd in slices:
-        sub_3d, s_outer, s_inner, _ = _view_nd_strided_3d(div[sl_nd], norm_axis, work_dtype)
+        sub_3d, s_outer, s_inner, _ = _view_nd_strided_3d(
+            div[sl_nd], norm_axis, work_dtype
+        )
         s_other = s_outer + s_inner
         s_ncol = _prod(s_other)
         p_sub = np.asarray(p_arr[sl_nd])
-        ug_3d = None if ug_arr is None else _view_nd_strided_3d(ug_arr[sl_nd], norm_axis, work_dtype)[0]
-        t_3d = None if t_arr is None else _view_nd_strided_3d(t_arr[sl_nd], norm_axis, work_dtype)[0]
-        q_3d = None if q_arr is None else _view_nd_strided_3d(q_arr[sl_nd], norm_axis, work_dtype)[0]
-        dt_flat = _flatten_surface_dlnps_dt(_slice_surf(dlnps_dt, sl_nd, "dlnps_dt"), s_other, s_ncol)
+        ug_3d = (
+            None
+            if ug_arr is None
+            else _view_nd_strided_3d(ug_arr[sl_nd], norm_axis, work_dtype)[0]
+        )
+        t_3d = (
+            None
+            if t_arr is None
+            else _view_nd_strided_3d(t_arr[sl_nd], norm_axis, work_dtype)[0]
+        )
+        q_3d = (
+            None
+            if q_arr is None
+            else _view_nd_strided_3d(q_arr[sl_nd], norm_axis, work_dtype)[0]
+        )
+        dt_flat = _flatten_surface_dlnps_dt(
+            _slice_surf(dlnps_dt, sl_nd, "dlnps_dt"), s_other, s_ncol
+        )
         coord_kw, _, _ = _resolve_coord_kwargs(
             pressure=None if is_half else p_sub,
             half_pressures=p_sub if is_half else None,
@@ -1389,7 +1603,9 @@ def _stream_vertical_velocity(
             skipna=bool(skipna),
             constants=constants,
         )
-        out_arr[sl_nd] = np.asarray(res, dtype=work_dtype).reshape(s_outer + (out_nlev,) + s_inner)
+        out_arr[sl_nd] = np.asarray(res, dtype=work_dtype).reshape(
+            s_outer + (out_nlev,) + s_inner
+        )
     return out_arr
 
 
@@ -1564,7 +1780,10 @@ class StreamingVerticalVelocityAccumulator:
             raise ValueError(
                 f"{label} vertical chunk size {chunk_levels} does not match {expected_levels}"
             )
-        if arr.shape[: self._axis] != self._outer_shape or arr.shape[self._axis + 1 :] != self._inner_shape:
+        if (
+            arr.shape[: self._axis] != self._outer_shape
+            or arr.shape[self._axis + 1 :] != self._inner_shape
+        ):
             raise ValueError(
                 f"{label} non-vertical dims {arr.shape} do not match {self._shape}"
             )
@@ -1595,8 +1814,14 @@ class StreamingVerticalVelocityAccumulator:
             ):
                 if maybe_chunk is None:
                     continue
-                raw_chunk = maybe_chunk.values if is_dataarray(maybe_chunk) else np.asarray(maybe_chunk)
-                if np.result_type(target_dtype, raw_chunk.dtype) == np.dtype(np.float64):
+                raw_chunk = (
+                    maybe_chunk.values
+                    if is_dataarray(maybe_chunk)
+                    else np.asarray(maybe_chunk)
+                )
+                if np.result_type(target_dtype, raw_chunk.dtype) == np.dtype(
+                    np.float64
+                ):
                     target_dtype = np.dtype(np.float64)
                     break
 
@@ -1606,15 +1831,25 @@ class StreamingVerticalVelocityAccumulator:
             if u_chunk is None or v_chunk is None:
                 raise ValueError("provide div_chunk or both u_chunk and v_chunk")
             if self._grid is None or self._h_axes is None:
-                raise ValueError("grid must be passed to StreamingVerticalVelocityAccumulator when passing (u_chunk, v_chunk)")
+                raise ValueError(
+                    "grid must be passed to StreamingVerticalVelocityAccumulator when passing (u_chunk, v_chunk)"
+                )
             u_raw = np.asarray(u_chunk.values if is_dataarray(u_chunk) else u_chunk)
             v_raw = np.asarray(v_chunk.values if is_dataarray(v_chunk) else v_chunk)
             div_nd = _compute_divergence_from_uv(
-                u_raw, v_raw, grid_obj=self._grid, h_axes=self._h_axes, ntrunc=self._ntrunc
+                u_raw,
+                v_raw,
+                grid_obj=self._grid,
+                h_axes=self._h_axes,
+                ntrunc=self._ntrunc,
             )
-            div_3d, chunk_levels = self._to_chunk_3d(div_nd, "div_chunk", dtype=target_dtype)
+            div_3d, chunk_levels = self._to_chunk_3d(
+                div_nd, "div_chunk", dtype=target_dtype
+            )
         else:
-            div_3d, chunk_levels = self._to_chunk_3d(div_chunk, "div_chunk", dtype=target_dtype)
+            div_3d, chunk_levels = self._to_chunk_3d(
+                div_chunk, "div_chunk", dtype=target_dtype
+            )
             if (
                 u_grad_lnps_chunk is None
                 and u_chunk is not None
@@ -1651,8 +1886,12 @@ class StreamingVerticalVelocityAccumulator:
                     work_dtype=target_dtype,
                 )
             gx_cols, gy_cols = grad_pair
-            u_3d, _ = self._to_chunk_3d(u_raw, "u_chunk", chunk_levels, dtype=target_dtype)
-            v_3d, _ = self._to_chunk_3d(v_raw, "v_chunk", chunk_levels, dtype=target_dtype)
+            u_3d, _ = self._to_chunk_3d(
+                u_raw, "u_chunk", chunk_levels, dtype=target_dtype
+            )
+            v_3d, _ = self._to_chunk_3d(
+                v_raw, "v_chunk", chunk_levels, dtype=target_dtype
+            )
             fused_kw = {
                 "u_chunk": u_3d,
                 "v_chunk": v_3d,

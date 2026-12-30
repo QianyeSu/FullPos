@@ -95,8 +95,14 @@ def test_registry_covers_all_22_diagnostics_with_exact_signatures() -> None:
             )
 
         for p in spec.params:
-            assert da_sig.parameters[p.name].default == target_sig.parameters[p.name].default
-            assert ds_sig.parameters[p.name].default == target_sig.parameters[p.name].default
+            assert (
+                da_sig.parameters[p.name].default
+                == target_sig.parameters[p.name].default
+            )
+            assert (
+                ds_sig.parameters[p.name].default
+                == target_sig.parameters[p.name].default
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +418,9 @@ def test_cloud_satadj_mutually_exclusive_optional_auto_detection(
 
     da = xr.DataArray(np.ones((2, 3), dtype=np.float64), dims=("x", "level"))
     da_h = xr.DataArray(np.ones((2, 4), dtype=np.float64), dims=("x", "half_level"))
-    da_pludeli = xr.DataArray(np.ones((2, 3, 4), dtype=np.float64), dims=("x", "level", "c"))
+    da_pludeli = xr.DataArray(
+        np.ones((2, 3, 4), dtype=np.float64), dims=("x", "level", "c")
+    )
 
     ds = xr.Dataset(
         {
@@ -449,7 +457,9 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     assert len(PHYSICS_ACCESSOR_REGISTRY_MAP) == 22
 
     # Helper constructors
-    def da1(val: Any, dims: tuple[str, ...] = ("x",), dtype: Any = np.float64, **coords: Any) -> xr.DataArray:
+    def da1(
+        val: Any, dims: tuple[str, ...] = ("x",), dtype: Any = np.float64, **coords: Any
+    ) -> xr.DataArray:
         arr = np.asarray(val, dtype=dtype)
         return xr.DataArray(arr, dims=dims, coords=coords or None)
 
@@ -504,9 +514,13 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     )
     _verify(
         "diagnose_eqsam4clim_ifs",
-        p3.fp.diagnose_eqsam4clim_ifs(t3, rho3, dz3, dp3, rh3, tr3, tr3, tr3, tr3, tr3, tr3),
+        p3.fp.diagnose_eqsam4clim_ifs(
+            t3, rho3, dz3, dp3, rh3, tr3, tr3, tr3, tr3, tr3, tr3
+        ),
         ds.fp.diagnose_eqsam4clim_ifs(),
-        fp_physics.diagnose_eqsam4clim_ifs(p3, t3, rho3, dz3, dp3, rh3, tr3, tr3, tr3, tr3, tr3, tr3),
+        fp_physics.diagnose_eqsam4clim_ifs(
+            p3, t3, rho3, dz3, dp3, rh3, tr3, tr3, tr3, tr3, tr3, tr3
+        ),
     )
 
     # --- 3. diagnose_aerosol_gravitational_settling ---
@@ -515,12 +529,16 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     dvisc = da1([1.8e-5, 1.8e-5])
     mfpa = da1([6.6e-8, 6.6e-8])
     rho_p = da1([2000.0, 2500.0])
-    ds = xr.Dataset({"diameter": diam, "sigma": sigma, "dvisc": dvisc, "mfpa": mfpa, "rho_p": rho_p})
+    ds = xr.Dataset(
+        {"diameter": diam, "sigma": sigma, "dvisc": dvisc, "mfpa": mfpa, "rho_p": rho_p}
+    )
     _verify(
         "diagnose_aerosol_gravitational_settling",
         diam.fp.diagnose_aerosol_gravitational_settling(sigma, dvisc, mfpa, rho_p),
         ds.fp.diagnose_aerosol_gravitational_settling(),
-        fp_physics.diagnose_aerosol_gravitational_settling(diam, sigma, dvisc, mfpa, rho_p),
+        fp_physics.diagnose_aerosol_gravitational_settling(
+            diam, sigma, dvisc, mfpa, rho_p
+        ),
     )
 
     # --- 4. diagnose_aerosol_dry_deposition_velocity ---
@@ -593,13 +611,23 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     )
     _verify(
         "diagnose_drydep_surface_resistance",
-        ts.fp.diagnose_drydep_surface_resistance(srad, rsto, tile_i, tile_nowet, veg_type),
+        ts.fp.diagnose_drydep_surface_resistance(
+            srad, rsto, tile_i, tile_nowet, veg_type
+        ),
         ds.fp.diagnose_drydep_surface_resistance(),
-        fp_physics.diagnose_drydep_surface_resistance(ts, srad, rsto, tile_i, tile_nowet, veg_type),
+        fp_physics.diagnose_drydep_surface_resistance(
+            ts, srad, rsto, tile_i, tile_nowet, veg_type
+        ),
     )
 
     # --- 8. diagnose_gas_dry_deposition_velocity ---
-    tfracs = da1([[0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 0.0], [0.2, 0.0, 0.0, 0.4, 0.0, 0.4, 0.0, 0.0, 0.0]], dims=("x", "tile"))
+    tfracs = da1(
+        [
+            [0.0, 0.0, 0.0, 0.5, 0.0, 0.5, 0.0, 0.0, 0.0],
+            [0.2, 0.0, 0.0, 0.4, 0.0, 0.4, 0.0, 0.0, 0.0],
+        ],
+        dims=("x", "tile"),
+    )
     pcvl = da1([0.5, 0.4])
     pcvh = da1([0.5, 0.4])
     plail = da1([2.0, 1.5])
@@ -632,11 +660,38 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     _verify(
         "diagnose_gas_dry_deposition_velocity",
         tfracs.fp.diagnose_gas_dry_deposition_velocity(
-            lat, pcvl, pcvh, plail, plaih, ktvl, ktvh, pcrl, pcrh, pcrhs, ts, srad, kclev, ustar
+            lat,
+            pcvl,
+            pcvh,
+            plail,
+            plaih,
+            ktvl,
+            ktvh,
+            pcrl,
+            pcrh,
+            pcrhs,
+            ts,
+            srad,
+            kclev,
+            ustar,
         ),
         ds.fp.diagnose_gas_dry_deposition_velocity(),
         fp_physics.diagnose_gas_dry_deposition_velocity(
-            tfracs, lat, pcvl, pcvh, plail, plaih, ktvl, ktvh, pcrl, pcrh, pcrhs, ts, srad, kclev, ustar
+            tfracs,
+            lat,
+            pcvl,
+            pcvh,
+            plail,
+            plaih,
+            ktvl,
+            ktvh,
+            pcrl,
+            pcrh,
+            pcrhs,
+            ts,
+            srad,
+            kclev,
+            ustar,
         ),
     )
 
@@ -707,16 +762,30 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     _verify(
         "diagnose_skin_conductivity",
         tskm1m.fp.diagnose_skin_conductivity(
-            tsrf, snm_top, rsn_top, ldsice, ktvl_u8, ktvh_u8, wsa_top=wsa_top, ksoty=ksoty_skin
+            tsrf,
+            snm_top,
+            rsn_top,
+            ldsice,
+            ktvl_u8,
+            ktvh_u8,
+            wsa_top=wsa_top,
+            ksoty=ksoty_skin,
         ),
         ds.fp.diagnose_skin_conductivity(),
         fp_physics.diagnose_skin_conductivity(
-            tskm1m, tsrf, snm_top, rsn_top, ldsice, ktvl_u8, ktvh_u8, wsa_top=wsa_top, ksoty=ksoty_skin
+            tskm1m,
+            tsrf,
+            snm_top,
+            rsn_top,
+            ldsice,
+            ktvl_u8,
+            ktvh_u8,
+            wsa_top=wsa_top,
+            ksoty=ksoty_skin,
         ),
     )
 
     # --- 11. diagnose_surface_energy_balance ---
-    ones_t = da1(np.ones((2, 9)), dims=("x", "tile"))
     sskm1m = da1(np.full((2, 9), 288000.0), dims=("x", "tile"))
     qskm1m = da1(np.full((2, 9), 0.008), dims=("x", "tile"))
     dqsdt = da1(np.full((2, 9), 0.0005), dims=("x", "tile"))
@@ -759,13 +828,46 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     _verify(
         "diagnose_surface_energy_balance",
         sskm1m.fp.diagnose_surface_energy_balance(
-            tskm1m, qskm1m, dqsdt, rhochu, rhocqu, alphal, alphas, ssrfl, tfracs, tsrf, lamsk,
-            slrfl, tskrad, emis, asl, bsl, aql, bql,
+            tskm1m,
+            qskm1m,
+            dqsdt,
+            rhochu,
+            rhocqu,
+            alphal,
+            alphas,
+            ssrfl,
+            tfracs,
+            tsrf,
+            lamsk,
+            slrfl,
+            tskrad,
+            emis,
+            asl,
+            bsl,
+            aql,
+            bql,
         ),
         ds.fp.diagnose_surface_energy_balance(),
         fp_physics.diagnose_surface_energy_balance(
-            sskm1m, tskm1m, qskm1m, dqsdt, rhochu, rhocqu, alphal, alphas, ssrfl, tfracs, tsrf, lamsk,
-            slrfl, tskrad, emis, asl, bsl, aql, bql,
+            sskm1m,
+            tskm1m,
+            qskm1m,
+            dqsdt,
+            rhochu,
+            rhocqu,
+            alphal,
+            alphas,
+            ssrfl,
+            tfracs,
+            tsrf,
+            lamsk,
+            slrfl,
+            tskrad,
+            emis,
+            asl,
+            bsl,
+            aql,
+            bql,
         ),
     )
 
@@ -800,11 +902,40 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     _verify(
         "diagnose_surface_canopy_resistance",
         wsa_m1m.fp.diagnose_surface_canopy_resistance(
-            tsa_m1m, t, q2, ps2, ts, srad, raq, plail, plaih, frti_7, frti_8, frti_9, ktvl_u8, ktvh_u8, ksoty_u8
+            tsa_m1m,
+            t,
+            q2,
+            ps2,
+            ts,
+            srad,
+            raq,
+            plail,
+            plaih,
+            frti_7,
+            frti_8,
+            frti_9,
+            ktvl_u8,
+            ktvh_u8,
+            ksoty_u8,
         ),
         ds.fp.diagnose_surface_canopy_resistance(),
         fp_physics.diagnose_surface_canopy_resistance(
-            wsa_m1m, tsa_m1m, t, q2, ps2, ts, srad, raq, plail, plaih, frti_7, frti_8, frti_9, ktvl_u8, ktvh_u8, ksoty_u8
+            wsa_m1m,
+            tsa_m1m,
+            t,
+            q2,
+            ps2,
+            ts,
+            srad,
+            raq,
+            plail,
+            plaih,
+            frti_7,
+            frti_8,
+            frti_9,
+            ktvl_u8,
+            ktvh_u8,
+            ksoty_u8,
         ),
     )
 
@@ -854,7 +985,9 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     buom = da1([0.01, -0.02])
     u10m = da1([6.0, 8.0])
     v10m = da1([2.0, -3.0])
-    ds = xr.Dataset({"z0m": z0m, "buom": buom, "ustar": ustar, "u10m": u10m, "v10m": v10m})
+    ds = xr.Dataset(
+        {"z0m": z0m, "buom": buom, "ustar": ustar, "u10m": u10m, "v10m": v10m}
+    )
     _verify(
         "diagnose_surface_gust",
         z0m.fp.diagnose_surface_gust(buom, ustar, u10m, v10m),
@@ -877,7 +1010,9 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
 
     # --- 17. diagnose_blending_wind ---
     zblend = da1([40.0])
-    ds = xr.Dataset({"u": u_col, "v": v_col, "geopotential": geom_col, "blending_height": zblend})
+    ds = xr.Dataset(
+        {"u": u_col, "v": v_col, "geopotential": geom_col, "blending_height": zblend}
+    )
     _verify(
         "diagnose_blending_wind",
         u_col.fp.diagnose_blending_wind(v_col, geom_col, zblend),
@@ -887,7 +1022,15 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
 
     # --- 18. diagnose_cloud_supersatcheck ---
     cc2 = da1([0.3, 0.5])
-    ds = xr.Dataset({"temperature": t, "specific_humidity": q2, "cloud_frac": cc2, "pressure": p, "surface_pressure": ps2})
+    ds = xr.Dataset(
+        {
+            "temperature": t,
+            "specific_humidity": q2,
+            "cloud_frac": cc2,
+            "pressure": p,
+            "surface_pressure": ps2,
+        }
+    )
     _verify(
         "diagnose_cloud_supersatcheck",
         t.fp.diagnose_cloud_supersatcheck(q2, cc2, p, ps2),
@@ -946,7 +1089,9 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
         "diagnose_low_level_edr",
         ws_edr.fp.diagnose_low_level_edr(edr=edr_in, tke=tke_in),
         ds.fp.diagnose_low_level_edr(),
-        fp_physics.diagnose_low_level_edr(h_lev, wind_speed=ws_edr, edr=edr_in, tke=tke_in),
+        fp_physics.diagnose_low_level_edr(
+            h_lev, wind_speed=ws_edr, edr=edr_in, tke=tke_in
+        ),
     )
     ws_only_cfg = fp_physics.LowLevelEdrConfig(combine_edr=False, combine_tke=False)
     xr.testing.assert_allclose(
@@ -983,13 +1128,36 @@ def test_native_numerical_parity_all_22_diagnostics() -> None:
     _verify(
         "diagnose_eddy_diffusivity",
         u_col.fp.diagnose_eddy_diffusivity(
-            v_col, t3, q_col, p3, geom_col, cptgz_col, ph_col, geom_half,
-            z0m1, kmfl1, khfl1, kqfl1, khvfl1,
+            v_col,
+            t3,
+            q_col,
+            p3,
+            geom_col,
+            cptgz_col,
+            ph_col,
+            geom_half,
+            z0m1,
+            kmfl1,
+            khfl1,
+            kqfl1,
+            khvfl1,
         ),
         ds.fp.diagnose_eddy_diffusivity(),
         fp_physics.diagnose_eddy_diffusivity(
-            u_col, v_col, t3, q_col, p3, geom_col, cptgz_col, ph_col, geom_half,
-            z0m1, kmfl1, khfl1, kqfl1, khvfl1,
+            u_col,
+            v_col,
+            t3,
+            q_col,
+            p3,
+            geom_col,
+            cptgz_col,
+            ph_col,
+            geom_half,
+            z0m1,
+            kmfl1,
+            khfl1,
+            kqfl1,
+            khvfl1,
         ),
     )
 

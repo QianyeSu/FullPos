@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import fullpos.schmidt as schmidt_mod
 from fullpos import (
     LamSpectralTransform,
     resource_budget,
@@ -21,7 +22,6 @@ from fullpos import (
     schmidt_spectral_regrid_vector,
     schmidt_spectral_synthesis,
 )
-import fullpos.schmidt as schmidt_mod
 
 
 def _make_scalar_cube(
@@ -105,7 +105,9 @@ def test_schmidt_invalid_chunk_size_rejected_even_on_single_field() -> None:
     with pytest.raises(ValueError, match="chunk_size"):
         schmidt_spectral_fit(arr, grid="F16", chunk_size=0)
     with pytest.raises(ValueError, match="chunk_size"):
-        schmidt_spectral_regrid(arr, source_grid="F16", target_grid="F16", chunk_size=-2)
+        schmidt_spectral_regrid(
+            arr, source_grid="F16", target_grid="F16", chunk_size=-2
+        )
     with pytest.raises(ValueError, match="chunk_size"):
         schmidt_rotate_winds(arr, arr, grid="F16", chunk_size="bad")  # type: ignore[arg-type]
 
@@ -113,7 +115,10 @@ def test_schmidt_invalid_chunk_size_rejected_even_on_single_field() -> None:
 def test_schmidt_single_field_stays_monolithic_and_honors_scoped_threads() -> None:
     arr2d = _make_scalar_cube((32, 64))
     arr3d_one = arr2d[None, :, :]
-    with _spy_scoped_threads() as threads_seen, _spy_native_calls("schmidt_spectral_regrid") as calls:
+    with (
+        _spy_scoped_threads() as threads_seen,
+        _spy_native_calls("schmidt_spectral_regrid") as calls,
+    ):
         out2d = schmidt_spectral_regrid(
             arr2d,
             source_grid="F16",
@@ -142,7 +147,9 @@ def test_schmidt_single_field_stays_monolithic_and_honors_scoped_threads() -> No
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
 @pytest.mark.parametrize("grid_name", ["F16", "O16"])
-def test_schmidt_slabbed_parity_fit_synthesis_and_rotate(grid_name: str, dtype: Any) -> None:
+def test_schmidt_slabbed_parity_fit_synthesis_and_rotate(
+    grid_name: str, dtype: Any
+) -> None:
     g_coords = schmidt_coordinates(grid_name, rstret=2.0, lon_p=10.0, lat_p=50.0)
     hshape = g_coords["lon_geo"].shape
     shape = (7, *hshape)
@@ -172,8 +179,12 @@ def test_schmidt_slabbed_parity_fit_synthesis_and_rotate(grid_name: str, dtype: 
             num_threads=2,
         )
     assert rot_calls == [7, 2, 2, 2, 1]
-    np.testing.assert_allclose(u_chk, u_ref, rtol=1e-13 if dtype == np.float64 else 1e-6)
-    np.testing.assert_allclose(v_chk, v_ref, rtol=1e-13 if dtype == np.float64 else 1e-6)
+    np.testing.assert_allclose(
+        u_chk, u_ref, rtol=1e-13 if dtype == np.float64 else 1e-6
+    )
+    np.testing.assert_allclose(
+        v_chk, v_ref, rtol=1e-13 if dtype == np.float64 else 1e-6
+    )
 
     # Coordinate mode slabbing
     u_pt_ref, v_pt_ref = schmidt_rotate_winds(
@@ -196,8 +207,12 @@ def test_schmidt_slabbed_parity_fit_synthesis_and_rotate(grid_name: str, dtype: 
         lat_p=50.0,
         chunk_size=3,
     )
-    np.testing.assert_allclose(u_pt_chk, u_pt_ref, rtol=1e-13 if dtype == np.float64 else 1e-6)
-    np.testing.assert_allclose(v_pt_chk, v_pt_ref, rtol=1e-13 if dtype == np.float64 else 1e-6)
+    np.testing.assert_allclose(
+        u_pt_chk, u_pt_ref, rtol=1e-13 if dtype == np.float64 else 1e-6
+    )
+    np.testing.assert_allclose(
+        v_pt_chk, v_pt_ref, rtol=1e-13 if dtype == np.float64 else 1e-6
+    )
 
     # Fit + synthesis with map_factor_power=1 and non-trailing axis
     field_nt = np.moveaxis(field, 0, -1)
@@ -424,8 +439,12 @@ def test_schmidt_dask_arrays_and_xarray_stay_lazy_across_all_operators() -> None
     u_rot_eager, v_rot_eager = schmidt_rotate_winds(
         u_nt, v_nt, grid="F16", rstret=1.8, lon_p=15.0, lat_p=55.0, axis=(0, 1)
     )
-    np.testing.assert_allclose(u_rot_lazy.compute().values, u_rot_eager, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(v_rot_lazy.compute().values, v_rot_eager, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        u_rot_lazy.compute().values, u_rot_eager, rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        v_rot_lazy.compute().values, v_rot_eager, rtol=1e-13, atol=1e-13
+    )
 
     # Coordinate mode Dask rotation
     coords_f16 = schmidt_coordinates("F16", rstret=1.8, lon_p=15.0, lat_p=55.0)
@@ -455,7 +474,9 @@ def test_schmidt_dask_arrays_and_xarray_stay_lazy_across_all_operators() -> None
 
     # Fit -> synthesis roundtrip on lazy DataArray
     with _spy_native_calls("schmidt_spectral_fit") as fit_calls:
-        spec_lazy = schmidt_spectral_fit(da_s, grid="F16", rstret=1.8, lon_p=15.0, lat_p=55.0)
+        spec_lazy = schmidt_spectral_fit(
+            da_s, grid="F16", rstret=1.8, lon_p=15.0, lat_p=55.0
+        )
         assert spec_lazy.chunks is not None
         assert spec_lazy.dims == ("spectral", "lev")
         assert fit_calls == []
@@ -464,11 +485,15 @@ def test_schmidt_dask_arrays_and_xarray_stay_lazy_across_all_operators() -> None
         assert gp_lazy.chunks is not None
         assert gp_lazy.dims == ("y", "x", "lev")
         assert syn_calls == []
-    spec_ref = schmidt_spectral_fit(arr_nt, grid="F16", rstret=1.8, lon_p=15.0, lat_p=55.0, axis=(0, 1))
+    spec_ref = schmidt_spectral_fit(
+        arr_nt, grid="F16", rstret=1.8, lon_p=15.0, lat_p=55.0, axis=(0, 1)
+    )
     gp_ref = schmidt_spectral_synthesis(
         spec_ref, grid="F16", rstret=1.8, lon_p=15.0, lat_p=55.0, axis=0
     )
-    np.testing.assert_allclose(spec_lazy.compute().values, spec_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        spec_lazy.compute().values, spec_ref, rtol=1e-13, atol=1e-13
+    )
     np.testing.assert_allclose(gp_lazy.compute().values, gp_ref, rtol=1e-13, atol=1e-13)
 
     # Regrid 2D -> 1D reduced (F16 -> O16) and 1D -> 2D (O16 -> F16) lazily
@@ -504,7 +529,9 @@ def test_schmidt_dask_arrays_and_xarray_stay_lazy_across_all_operators() -> None
         tgt_lat_p=60.0,
         axis=(0, 1),
     )
-    np.testing.assert_allclose(red_lazy.compute().values, red_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        red_lazy.compute().values, red_ref, rtol=1e-13, atol=1e-13
+    )
 
     # Vector regrid 2D -> 1D lazily
     with _spy_native_calls("schmidt_spectral_regrid_vector") as vec_calls:
@@ -530,8 +557,12 @@ def test_schmidt_dask_arrays_and_xarray_stay_lazy_across_all_operators() -> None
         tgt_lat_p=60.0,
         axis=(0, 1),
     )
-    np.testing.assert_allclose(u_o16_lazy.compute().values, u_o16_ref, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(v_o16_lazy.compute().values, v_o16_ref, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(
+        u_o16_lazy.compute().values, u_o16_ref, rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        v_o16_lazy.compute().values, v_o16_ref, rtol=1e-13, atol=1e-13
+    )
 
 
 def test_lam_runtime_config_field_chunking_parity() -> None:
@@ -539,14 +570,18 @@ def test_lam_runtime_config_field_chunking_parity() -> None:
     f = _make_scalar_cube((7, 20, 24), dtype=np.float64, seed=71)
     u, v = _make_wind_cubes((7, 20, 24), dtype=np.float64, seed=73)
 
-    with runtime_config(max_fields_per_chunk=32, fourier_scratch_bytes=64 * 1024 * 1024):
+    with runtime_config(
+        max_fields_per_chunk=32, fourier_scratch_bytes=64 * 1024 * 1024
+    ):
         sp_ref = lam.fit(f, chunk_size=None)
         gp_ref = lam.synthesis(sp_ref, chunk_size=None)
         dx_ref, dy_ref = lam.derivatives(f, chunk_size=None)
         u_sp_ref = lam.fit(u, chunk_size=None)
         v_sp_ref = lam.fit(v, chunk_size=None)
         vor_ref, div_ref, mu_ref, mv_ref = lam.uv_to_vordiv(u_sp_ref, v_sp_ref)
-        u_rec_ref, v_rec_ref = lam.vordiv_to_uv(vor_ref, div_ref, mean_u=mu_ref, mean_v=mv_ref)
+        u_rec_ref, v_rec_ref = lam.vordiv_to_uv(
+            vor_ref, div_ref, mean_u=mu_ref, mean_v=mv_ref
+        )
         flt_ref = lam.filter(f, kind="gaussian", strength=0.3, chunk_size=None)
         nrm_ref = lam.norms(sp_ref)
 
@@ -557,7 +592,9 @@ def test_lam_runtime_config_field_chunking_parity() -> None:
         u_sp_chk = lam.fit(u, chunk_size=None)
         v_sp_chk = lam.fit(v, chunk_size=None)
         vor_chk, div_chk, mu_chk, mv_chk = lam.uv_to_vordiv(u_sp_chk, v_sp_chk)
-        u_rec_chk, v_rec_chk = lam.vordiv_to_uv(vor_chk, div_chk, mean_u=mu_chk, mean_v=mv_chk)
+        u_rec_chk, v_rec_chk = lam.vordiv_to_uv(
+            vor_chk, div_chk, mean_u=mu_chk, mean_v=mv_chk
+        )
         flt_chk = lam.filter(f, kind="gaussian", strength=0.3, chunk_size=None)
         nrm_chk = lam.norms(sp_chk)
 

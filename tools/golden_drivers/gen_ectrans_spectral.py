@@ -38,7 +38,9 @@ ECMWF_RADIUS_M = 6_371_229.0
 ECTRANS_UPSTREAM_REPO = "https://github.com/ecmwf-ifs/ectrans"
 UPSTREAM_COMMIT_SHA = "60b955f06c73975bb7e60e8b82ead5be81c08d31"
 DEFAULT_CONTRIB_ROOT = REPO_ROOT / "extern" / "fullpos" / "upstream" / "contrib"
-DEFAULT_OUT_PATH = REPO_ROOT / "tests" / "fixtures" / "golden" / "ectrans_spectral_v1.json"
+DEFAULT_OUT_PATH = (
+    REPO_ROOT / "tests" / "fixtures" / "golden" / "ectrans_spectral_v1.json"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +169,9 @@ def _compiler_summary(fc: str) -> str:
     return f"{pathlib.Path(fc).name} {ver} -O2 -fPIC -cpp; FFT992; python-{sys.version_info.major}.{sys.version_info.minor}; numpy-{np.__version__}; scipy-{sys.modules['scipy'].__version__}"
 
 
-def _subst_version_template(src: pathlib.Path, dst: pathlib.Path, version: str, prefix: str) -> None:
+def _subst_version_template(
+    src: pathlib.Path, dst: pathlib.Path, version: str, prefix: str
+) -> None:
     major, minor, patch = (version.strip().split(".") + ["0", "0", "0"])[:3]
     text = src.read_text(encoding="utf-8")
     for key, val in (
@@ -214,8 +218,12 @@ def _compile_ectrans_shared(
 
     fiat_ver_c = build_dir / "fiat_version.c"
     ectrans_ver_c = build_dir / "ectrans_version.c"
-    _subst_version_template(fiat_src / "fiat" / "library" / "version.c.in", fiat_ver_c, fiat_ver, "fiat")
-    _subst_version_template(ectrans_src / "transi" / "version.c.in", ectrans_ver_c, ectrans_ver, "ectrans")
+    _subst_version_template(
+        fiat_src / "fiat" / "library" / "version.c.in", fiat_ver_c, fiat_ver, "fiat"
+    )
+    _subst_version_template(
+        ectrans_src / "transi" / "version.c.in", ectrans_ver_c, ectrans_ver, "ectrans"
+    )
 
     c_incs = [
         str(inc_dir),
@@ -255,7 +263,18 @@ def _compile_ectrans_shared(
     objs: list[str] = []
     for idx, csrc in enumerate(c_sources):
         obj = obj_dir / f"c_{idx:03d}_{csrc.stem}.o"
-        cmd = [cc, "-O2", "-fPIC", "-DLINUX", "-DECTRANS_HAVE_MPI=0", *(f"-I{i}" for i in c_incs), "-c", str(csrc), "-o", str(obj)]
+        cmd = [
+            cc,
+            "-O2",
+            "-fPIC",
+            "-DLINUX",
+            "-DECTRANS_HAVE_MPI=0",
+            *(f"-I{i}" for i in c_incs),
+            "-c",
+            str(csrc),
+            "-o",
+            str(obj),
+        ]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"C compile failed for {csrc.name}:\n{proc.stderr}")
@@ -302,7 +321,18 @@ def _compile_ectrans_shared(
         pending = [(idx, p) for idx, p, _ in still]
 
     so_path = build_dir / "libectrans_oracle.so"
-    link_cmd = [fc, "-shared", "-o", str(so_path), *objs, *lapack_libs, "-lstdc++", "-ldl", "-lrt", "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-o",
+        str(so_path),
+        *objs,
+        *lapack_libs,
+        "-lstdc++",
+        "-ldl",
+        "-lrt",
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Link failed:\n{proc.stderr}")
@@ -316,7 +346,11 @@ def _bind_ectrans(so_path: pathlib.Path) -> ctypes.CDLL:
     lib.trans_init.argtypes = []
     lib.trans_finalize.argtypes = []
     lib.trans_new.argtypes = [ctypes.POINTER(TransStruct)]
-    lib.trans_set_resol.argtypes = [ctypes.POINTER(TransStruct), c_int, ctypes.POINTER(c_int)]
+    lib.trans_set_resol.argtypes = [
+        ctypes.POINTER(TransStruct),
+        c_int,
+        ctypes.POINTER(c_int),
+    ]
     lib.trans_set_trunc.argtypes = [ctypes.POINTER(TransStruct), c_int]
     lib.trans_setup.argtypes = [ctypes.POINTER(TransStruct)]
     lib.trans_delete.argtypes = [ctypes.POINTER(TransStruct)]
@@ -347,7 +381,14 @@ class EctransContext:
         if lib.trans_new(ctypes.byref(self.tr)) != 0:
             raise RuntimeError("trans_new failed")
         nloen_arr = np.ascontiguousarray(nloen, dtype=np.int32)
-        if lib.trans_set_resol(ctypes.byref(self.tr), int(nloen_arr.size), nloen_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int))) != 0:
+        if (
+            lib.trans_set_resol(
+                ctypes.byref(self.tr),
+                int(nloen_arr.size),
+                nloen_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+            )
+            != 0
+        ):
             raise RuntimeError("trans_set_resol failed")
         if lib.trans_set_trunc(ctypes.byref(self.tr), int(ntrunc)) != 0:
             raise RuntimeError("trans_set_trunc failed")
@@ -366,7 +407,11 @@ class EctransContext:
         return np.array(arr[1 : self.ntrunc + 2], dtype=np.float64, copy=True)
 
     def nvalue(self) -> np.ndarray:
-        return np.array(np.ctypeslib.as_array(self.tr.nvalue, shape=(self.nspec2,)), dtype=np.int32, copy=True)
+        return np.array(
+            np.ctypeslib.as_array(self.tr.nvalue, shape=(self.nspec2,)),
+            dtype=np.int32,
+            copy=True,
+        )
 
     def dir_scalar(self, gp: np.ndarray) -> np.ndarray:
         nfld = gp.shape[0]
@@ -395,7 +440,9 @@ class EctransContext:
     def dir_vordiv(self, u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         nfld = u.shape[0]
         rgp = np.ascontiguousarray(
-            np.concatenate([u.reshape(nfld, self.ngptot), v.reshape(nfld, self.ngptot)], axis=0),
+            np.concatenate(
+                [u.reshape(nfld, self.ngptot), v.reshape(nfld, self.ngptot)], axis=0
+            ),
             dtype=np.float64,
         )
         vor = np.zeros((self.nspec2, nfld), dtype=np.float64)
@@ -409,7 +456,9 @@ class EctransContext:
             raise RuntimeError("trans_dirtrans vordiv failed")
         return vor.T.copy(), div.T.copy()
 
-    def inv_vordiv(self, vor: np.ndarray, div: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def inv_vordiv(
+        self, vor: np.ndarray, div: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         nfld = vor.shape[0]
         v_in = np.ascontiguousarray(vor.T, dtype=np.float64)
         d_in = np.ascontiguousarray(div.T, dtype=np.float64)
@@ -423,7 +472,9 @@ class EctransContext:
             raise RuntimeError("trans_invtrans vordiv failed")
         return rgp[:nfld].copy(), rgp[nfld:].copy()
 
-    def specnorm(self, spec: np.ndarray, metric: np.ndarray | None = None) -> np.ndarray:
+    def specnorm(
+        self, spec: np.ndarray, metric: np.ndarray | None = None
+    ) -> np.ndarray:
         nfld = spec.shape[0]
         rsp = np.ascontiguousarray(spec.T, dtype=np.float64)
         rnorm = np.zeros(nfld, dtype=np.float64)
@@ -452,7 +503,9 @@ def _octahedral_pl(n: int) -> np.ndarray:
     return np.concatenate([north, north[::-1]])
 
 
-def _ke_spectrum_from_ectrans(vor_spec: np.ndarray, div_spec: np.ndarray, ntrunc: int) -> dict[str, np.ndarray]:
+def _ke_spectrum_from_ectrans(
+    vor_spec: np.ndarray, div_spec: np.ndarray, ntrunc: int
+) -> dict[str, np.ndarray]:
     """Compute 2D KE spectrum from ecTrans vorticity/divergence coefficients."""
     nfld = vor_spec.shape[0]
     e_rot = np.zeros((nfld, ntrunc + 1), dtype=np.float64)
@@ -476,7 +529,9 @@ def _ke_spectrum_from_ectrans(vor_spec: np.ndarray, div_spec: np.ndarray, ntrunc
     }
 
 
-def _fpuv2kp_from_ectrans(ctx: EctransContext, u: np.ndarray, v: np.ndarray) -> dict[str, np.ndarray]:
+def _fpuv2kp_from_ectrans(
+    ctx: EctransContext, u: np.ndarray, v: np.ndarray
+) -> dict[str, np.ndarray]:
     """Run FPUV2KP + Helmholtz decomposition via ecTrans dir_trans, RLAPIN, and inv_trans."""
     vor_s, div_s = ctx.dir_vordiv(u, v)
     rlapin = ctx.rlapin_by_n()
@@ -510,7 +565,9 @@ def _fpuv2kp_from_ectrans(ctx: EctransContext, u: np.ndarray, v: np.ndarray) -> 
     }
 
 
-def _synth_global_inputs(nfield: int, ngptot: int, seed: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _synth_global_inputs(
+    nfield: int, ngptot: int, seed: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed)
     scalar = rng.normal(280.0, 12.0, size=(nfield, ngptot))
     u = rng.normal(4.0, 9.0, size=(nfield, ngptot))
@@ -597,14 +654,20 @@ def _build_windspharm_case(lib: ctypes.CDLL) -> tuple[dict[str, Any], str]:
                     vor_s[0, pos] = 1.0e-5 / (n + 1.0) * math.cos(0.31 * m + 0.23 * n)
                     div_s[0, pos] = 0.6e-5 / (n + 1.0) * math.sin(0.47 * m + 0.17 * n)
                     if m > 0:
-                        vor_s[0, pos + 1] = 1.0e-5 / (n + 1.0) * math.sin(0.39 * m + 0.29 * n)
-                        div_s[0, pos + 1] = 0.6e-5 / (n + 1.0) * math.cos(0.19 * m + 0.43 * n)
+                        vor_s[0, pos + 1] = (
+                            1.0e-5 / (n + 1.0) * math.sin(0.39 * m + 0.29 * n)
+                        )
+                        div_s[0, pos + 1] = (
+                            0.6e-5 / (n + 1.0) * math.cos(0.19 * m + 0.43 * n)
+                        )
                 pos += 2
         u_flat, v_flat = ctx.inv_vordiv(vor_s, div_s)
         u_2d = u_flat.reshape(nlat, nlon)
         v_2d = v_flat.reshape(nlat, nlon)
 
-        vw = ws.standard.VectorWind(u_2d, v_2d, gridtype="gaussian", rsphere=ECMWF_RADIUS_M)
+        vw = ws.standard.VectorWind(
+            u_2d, v_2d, gridtype="gaussian", rsphere=ECMWF_RADIUS_M
+        )
         ws_vo, ws_dv = vw.vrtdiv()
         ws_psi, ws_chi = vw.sfvp()
         ws_udiv, ws_vdiv, ws_urot, ws_vrot = vw.helmholtz()
@@ -623,7 +686,9 @@ def _build_windspharm_case(lib: ctypes.CDLL) -> tuple[dict[str, Any], str]:
         ):
             rel = float(np.max(np.abs(ws_arr - ec_arr))) / float(np.max(np.abs(ec_arr)))
             if rel > 1.0e-12:
-                raise RuntimeError(f"windspharm vs ecTrans mismatch on {label}: rel={rel}")
+                raise RuntimeError(
+                    f"windspharm vs ecTrans mismatch on {label}: rel={rel}"
+                )
 
         return (
             {
@@ -674,7 +739,9 @@ def _build_spectral_filters_case(lib: ctypes.CDLL) -> dict[str, Any]:
         gauss_cutoff = 2
         gauss_prof = np.exp(-0.5 * (n_arr**2) / float(gauss_cutoff * gauss_cutoff))
         lowpass_cutoff = 2
-        lowpass_prof = 0.5 * (1.0 - np.tanh(math.exp(-1.0) * (n_arr - float(lowpass_cutoff))))
+        lowpass_prof = 0.5 * (
+            1.0 - np.tanh(math.exp(-1.0) * (n_arr - float(lowpass_cutoff)))
+        )
 
         def _scale_by_n(prof: np.ndarray) -> np.ndarray:
             out = coeffs.copy()
@@ -698,7 +765,9 @@ def _build_spectral_filters_case(lib: ctypes.CDLL) -> dict[str, Any]:
         gp_cesaro = ctx.inv_scalar(_scale_by_n(cesaro_prof)).reshape(nfield, nlat, nlon)
         gp_bandpass = ctx.inv_scalar(bp_spec).reshape(nfield, nlat, nlon)
         gp_gauss = ctx.inv_scalar(_scale_by_n(gauss_prof)).reshape(nfield, nlat, nlon)
-        gp_lowpass = ctx.inv_scalar(_scale_by_n(lowpass_prof)).reshape(nfield, nlat, nlon)
+        gp_lowpass = ctx.inv_scalar(_scale_by_n(lowpass_prof)).reshape(
+            nfield, nlat, nlon
+        )
 
         return {
             "grid": "F4",
@@ -756,7 +825,9 @@ def _ezone_extend_1d(arr: np.ndarray, e_width: int, method: str) -> np.ndarray:
     return out
 
 
-def _lam_ellipse_modes(nx: int, ny: int, dx: float, dy: float, nmsmax: int, nsmax: int) -> list[tuple[int, int, int, float, float, bool]]:
+def _lam_ellipse_modes(
+    nx: int, ny: int, dx: float, dy: float, nmsmax: int, nsmax: int
+) -> list[tuple[int, int, int, float, float, bool]]:
     exwn = 2.0 * math.pi / (nx * dx)
     eywn = 2.0 * math.pi / (ny * dy)
     nx_even = nx % 2 == 0
@@ -808,7 +879,9 @@ def _build_lam_case() -> dict[str, Any]:
     ezone_outputs: dict[str, Any] = {}
     for method in ("boyd", "boyd_tanh", "spline", "cosine"):
         x_ext = _ezone_extend_1d(ci_input, ex, method)
-        xy_ext = np.swapaxes(_ezone_extend_1d(np.swapaxes(x_ext, -2, -1), ey, method), -2, -1)
+        xy_ext = np.swapaxes(
+            _ezone_extend_1d(np.swapaxes(x_ext, -2, -1), ey, method), -2, -1
+        )
         ezone_outputs[method] = xy_ext.tolist()
 
     ny, nx = ny_ci + ey, nx_ci + ex
@@ -819,7 +892,13 @@ def _build_lam_case() -> dict[str, Any]:
 
     u_gp = np.asarray(ezone_outputs["boyd"], dtype=np.float64)
     v_ci = rng.normal(-3.0, 4.0, size=(1, ny_ci, nx_ci))
-    v_gp = np.swapaxes(_ezone_extend_1d(np.swapaxes(_ezone_extend_1d(v_ci, ex, "boyd"), -2, -1), ey, "boyd"), -2, -1)
+    v_gp = np.swapaxes(
+        _ezone_extend_1d(
+            np.swapaxes(_ezone_extend_1d(v_ci, ex, "boyd"), -2, -1), ey, "boyd"
+        ),
+        -2,
+        -1,
+    )
 
     def _fit_scipy(gp: np.ndarray) -> np.ndarray:
         fhat = sfft.fft2(gp, axes=(-2, -1)) / (nx * ny)
@@ -860,8 +939,14 @@ def _build_lam_case() -> dict[str, Any]:
         if k2 > 0.0:
             cu_rec = (-1j * kx * cdiv + 1j * ky * cvor) / k2
             cv_rec = (-1j * ky * cdiv - 1j * kx * cvor) / k2
-            u_rec_spec[:, 2 * idx], u_rec_spec[:, 2 * idx + 1] = cu_rec.real, cu_rec.imag
-            v_rec_spec[:, 2 * idx], v_rec_spec[:, 2 * idx + 1] = cv_rec.real, cv_rec.imag
+            u_rec_spec[:, 2 * idx], u_rec_spec[:, 2 * idx + 1] = (
+                cu_rec.real,
+                cu_rec.imag,
+            )
+            v_rec_spec[:, 2 * idx], v_rec_spec[:, 2 * idx + 1] = (
+                cv_rec.real,
+                cv_rec.imag,
+            )
 
         r = math.hypot(m / float(nmsmax), abs(ns) / float(nsmax))
         w_g = math.exp(-((r / cutoff) ** 2))
@@ -923,7 +1008,10 @@ def _build_schmidt_case(lib: ctypes.CDLL) -> dict[str, Any]:
     try:
         mu_s2n, _ = np.polynomial.legendre.leggauss(nlat)
         mu_p = np.broadcast_to(mu_s2n[::-1][:, None], (nlat, nlon))
-        lam_p = np.broadcast_to((np.arange(nlon, dtype=np.float64) * (2.0 * math.pi / nlon))[None, :], (nlat, nlon))
+        lam_p = np.broadcast_to(
+            (np.arange(nlon, dtype=np.float64) * (2.0 * math.pi / nlon))[None, :],
+            (nlat, nlon),
+        )
         c = rstret
         c2 = c * c
         one_p, one_m = 1.0 + mu_p, 1.0 - mu_p
@@ -949,11 +1037,19 @@ def _build_schmidt_case(lib: ctypes.CDLL) -> dict[str, Any]:
         lat_geo = np.degrees(np.arctan2(vg[2], np.hypot(vg[0], vg[1])))
         lon_geo = np.degrees(np.arctan2(vg[1], vg[0])) % 360.0
 
-        e_lon_t = np.einsum("ji,jkl->ikl", rot, np.stack([-sl, cl, np.zeros_like(cl)], axis=0))
+        e_lon_t = np.einsum(
+            "ji,jkl->ikl", rot, np.stack([-sl, cl, np.zeros_like(cl)], axis=0)
+        )
         lon_g_r, lat_g_r = np.radians(lon_geo), np.radians(lat_geo)
-        e_lon_g = np.stack([-np.sin(lon_g_r), np.cos(lon_g_r), np.zeros_like(lon_g_r)], axis=0)
+        e_lon_g = np.stack(
+            [-np.sin(lon_g_r), np.cos(lon_g_r), np.zeros_like(lon_g_r)], axis=0
+        )
         e_lat_g = np.stack(
-            [-np.sin(lat_g_r) * np.cos(lon_g_r), -np.sin(lat_g_r) * np.sin(lon_g_r), np.cos(lat_g_r)],
+            [
+                -np.sin(lat_g_r) * np.cos(lon_g_r),
+                -np.sin(lat_g_r) * np.sin(lon_g_r),
+                np.cos(lat_g_r),
+            ],
             axis=0,
         )
         cos_alpha = np.sum(e_lon_t * e_lon_g, axis=0)
@@ -964,7 +1060,9 @@ def _build_schmidt_case(lib: ctypes.CDLL) -> dict[str, Any]:
         gp_input = rng.normal(280.0, 5.0, size=(1, nlat, nlon))
         ec_fit_p0 = ctx.dir_scalar(gp_input.reshape(1, -1))
         ec_fit_p1 = ctx.dir_scalar((gp_input / map_factor[None, :, :]).reshape(1, -1))
-        ec_syn_p1 = ctx.inv_scalar(ec_fit_p1).reshape(1, nlat, nlon) * map_factor[None, :, :]
+        ec_syn_p1 = (
+            ctx.inv_scalar(ec_fit_p1).reshape(1, nlat, nlon) * map_factor[None, :, :]
+        )
 
         # Smooth deg <= 3 geographic spherical harmonic test for schmidt_spectral_regrid
         def _analytic_sh(lon_d: np.ndarray, lat_d: np.ndarray) -> np.ndarray:
@@ -979,8 +1077,12 @@ def _build_schmidt_case(lib: ctypes.CDLL) -> dict[str, Any]:
                 + 1.5 * (cla**2 * mu) * np.cos(2.0 * lo - 0.3)
             )
 
-        lon_std = np.broadcast_to((np.arange(nlon, dtype=np.float64) * (360.0 / nlon))[None, :], (nlat, nlon))
-        lat_std = np.broadcast_to(np.degrees(np.arcsin(mu_s2n[::-1]))[:, None], (nlat, nlon))
+        lon_std = np.broadcast_to(
+            (np.arange(nlon, dtype=np.float64) * (360.0 / nlon))[None, :], (nlat, nlon)
+        )
+        lat_std = np.broadcast_to(
+            np.degrees(np.arcsin(mu_s2n[::-1]))[:, None], (nlat, nlon)
+        )
         f_std = _analytic_sh(lon_std, lat_std)
         f_tilt = _analytic_sh(lon_geo, lat_geo)
 
@@ -1099,7 +1201,9 @@ def _build_healpix_case() -> dict[str, Any]:
         fm_r = np.zeros((nfield, npix), dtype=np.float64)
         fm_i = np.zeros((nfield, npix), dtype=np.float64)
         for n in range(m, ntrunc + 1):
-            norm = math.sqrt((2 * n + 1) * math.factorial(n - m) / math.factorial(n + m))
+            norm = math.sqrt(
+                (2 * n + 1) * math.factorial(n - m) / math.factorial(n + m)
+            )
             pnm = ((-1) ** m) * norm * sspec.lpmv(m, n, mu)
             fm_r += coeffs[:, pos : pos + 1] * pnm[None, :]
             fm_i += coeffs[:, pos + 1 : pos + 2] * pnm[None, :]
@@ -1107,9 +1211,13 @@ def _build_healpix_case() -> dict[str, Any]:
         if m == 0:
             ring_gp += fm_r
         else:
-            ring_gp += 2.0 * (fm_r * np.cos(m * lon_r)[None, :] - fm_i * np.sin(m * lon_r)[None, :])
+            ring_gp += 2.0 * (
+                fm_r * np.cos(m * lon_r)[None, :] - fm_i * np.sin(m * lon_r)[None, :]
+            )
 
-    ring_idx = np.array([_gorski_nest2ring(nside, i) for i in range(npix)], dtype=np.int64)
+    ring_idx = np.array(
+        [_gorski_nest2ring(nside, i) for i in range(npix)], dtype=np.int64
+    )
     nest_gp = ring_gp[:, ring_idx]
 
     return {
@@ -1129,7 +1237,9 @@ def _build_healpix_case() -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--contrib-root", type=pathlib.Path, default=DEFAULT_CONTRIB_ROOT)
+    parser.add_argument(
+        "--contrib-root", type=pathlib.Path, default=DEFAULT_CONTRIB_ROOT
+    )
     parser.add_argument("--out", type=pathlib.Path, default=DEFAULT_OUT_PATH)
     parser.add_argument("--fc", default="gfortran")
     parser.add_argument("--cc", default="gcc")

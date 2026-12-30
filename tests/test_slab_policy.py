@@ -133,11 +133,15 @@ def test_resolve_slab_chunk_size_tight_max_mem_budget_clamping() -> None:
         assert resolve_slab_chunk_size(137, f480_cols, 4) == 8
 
     # Direct ResourceBudget argument overrides no active context.
-    tight_budget = ResourceBudget(max_mem="128MiB", slab_min_levels=2, slab_max_levels=32)
+    tight_budget = ResourceBudget(
+        max_mem="128MiB", slab_min_levels=2, slab_max_levels=32
+    )
     assert resolve_slab_chunk_size(137, f480_cols, 8, budget=tight_budget) == 2
 
 
-def test_resolve_slab_chunk_size_env_vars_and_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_slab_chunk_size_env_vars_and_precedence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cmip6_cols = 180 * 360
     f480_cols = 1_843_200
 
@@ -158,7 +162,9 @@ def test_resolve_slab_chunk_size_env_vars_and_precedence(monkeypatch: pytest.Mon
     monkeypatch.setenv("FULLPOS_MIN_CHUNK_BYTES", "1MiB")
     monkeypatch.setenv("FULLPOS_SLAB_TARGET_BYTES", "32MiB")
     monkeypatch.setenv("FULLPOS_SLAB_LEVELS", "12")
-    with resource_budget(slab_target_bytes="128MiB", slab_min_levels=4, slab_max_levels=64):
+    with resource_budget(
+        slab_target_bytes="128MiB", slab_min_levels=4, slab_max_levels=64
+    ):
         assert resolve_slab_chunk_size(137, f480_cols, 8) == 8
         # Active nested budget preserves outer settings unless overridden.
         with resource_budget(slab_target_bytes="256MiB"):
@@ -173,11 +179,15 @@ def test_resolve_slab_chunk_size_env_vars_and_precedence(monkeypatch: pytest.Mon
         slab_min_levels=2,
         slab_max_levels=16,
     )
-    with resource_budget(slab_target_bytes="256MiB", slab_min_levels=4, slab_max_levels=64):
+    with resource_budget(
+        slab_target_bytes="256MiB", slab_min_levels=4, slab_max_levels=64
+    ):
         assert resolve_slab_chunk_size(137, f480_cols, 8, policy=custom_policy) == 4
 
 
-def test_resolve_slab_chunk_size_invalid_inputs(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_slab_chunk_size_invalid_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     for bad in (0, -4, True, "invalid", 3.5):
         with pytest.raises(ValueError):
             resolve_slab_chunk_size(137, 1000, 8, chunk_size=bad)  # type: ignore[arg-type]

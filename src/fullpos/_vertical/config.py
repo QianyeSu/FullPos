@@ -6,7 +6,7 @@ import math
 import numbers
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace as dc_replace
-from typing import Any, TypeVar, Union
+from typing import Any, TypeVar
 
 _T = TypeVar(
     "_T",
@@ -108,9 +108,9 @@ def resolve_config_fields(
     resolved: dict[str, Any] = {}
     for out_key, legacy_val, legacy_default, cfg_attr in specs:
         cfg_val = getattr(cfg, cfg_attr)
-        if not _config_values_equal(legacy_val, legacy_default) and not _config_values_equal(
-            legacy_val, cfg_val
-        ):
+        if not _config_values_equal(
+            legacy_val, legacy_default
+        ) and not _config_values_equal(legacy_val, cfg_val):
             raise ValueError(
                 f"conflicting values passed for {config_name}.{cfg_attr} ({cfg_val!r}) "
                 f"and {out_key} ({legacy_val!r})"
@@ -232,7 +232,9 @@ class CapeBounds(_ConfigMixin):
             )
         _check_finite_real(self.q_min, "CapeBounds.q_min")
         if self.q_min <= 0.0 or self.q_min >= 0.5:
-            raise ValueError(f"CapeBounds.q_min must be in (0.0, 0.5), got {self.q_min}")
+            raise ValueError(
+                f"CapeBounds.q_min must be in (0.0, 0.5), got {self.q_min}"
+            )
         _check_finite_real(self.q_max, "CapeBounds.q_max")
         if self.q_max <= self.q_min or self.q_max > 1.0:
             raise ValueError(
@@ -269,7 +271,9 @@ class CapeConfig(_ConfigMixin):
         _check_int(self.ntcvim, "CapeConfig.ntcvim", min_val=1)
         gcapepsd = _check_nonneg(self.gcapepsd, "CapeConfig.gcapepsd")
         if gcapepsd > 1.0:
-            raise ValueError(f"CapeConfig.gcapepsd must be in [0.0, 1.0], got {self.gcapepsd}")
+            raise ValueError(
+                f"CapeConfig.gcapepsd must be in [0.0, 1.0], got {self.gcapepsd}"
+            )
         if self.ncapepsd is not None:
             _check_int(self.ncapepsd, "CapeConfig.ncapepsd", min_val=1)
         _check_bool(self.ladae, "CapeConfig.ladae")
@@ -379,7 +383,9 @@ class PpThpwConfig(_ConfigMixin):
         _check_pos(self.zepsp, "PpThpwConfig.zepsp")
         zepsrh = _check_nonneg(self.zepsrh, "PpThpwConfig.zepsrh")
         if zepsrh > 1.0:
-            raise ValueError(f"PpThpwConfig.zepsrh must be finite and in [0, 1], got {self.zepsrh}")
+            raise ValueError(
+                f"PpThpwConfig.zepsrh must be finite and in [0, 1], got {self.zepsrh}"
+            )
         _check_pos(self.ztmin, "PpThpwConfig.ztmin")
         _check_pos(self.ztmax, "PpThpwConfig.ztmax")
         if self.ztmax <= self.ztmin:
@@ -403,7 +409,12 @@ class BunkersConfig(_ConfigMixin):
     storm_deviation: float = 7.5
 
     def __post_init__(self) -> None:
-        for attr in ("mean_bottom_m", "low_bottom_m", "high_bottom_m", "storm_deviation"):
+        for attr in (
+            "mean_bottom_m",
+            "low_bottom_m",
+            "high_bottom_m",
+            "storm_deviation",
+        ):
             _check_nonneg(getattr(self, attr), f"BunkersConfig.{attr}")
         for attr in ("mean_top_m", "low_top_m", "high_top_m"):
             _check_finite_real(getattr(self, attr), f"BunkersConfig.{attr}")
@@ -451,12 +462,12 @@ class PpExtrapConfig(_ConfigMixin):
         _check_nonneg(self.hextrap_m, "PpExtrapConfig.hextrap_m")
 
 
-CapeConfigLike = Union[CapeConfig, Mapping[str, Any], str, None]
-ApacheConfigLike = Union[ApacheConfig, Mapping[str, Any], str, None]
-WindGustConfigLike = Union[WindGustConfig, Mapping[str, Any], str, None]
-PpThpwConfigLike = Union[PpThpwConfig, Mapping[str, Any], str, None]
-BunkersConfigLike = Union[BunkersConfig, Mapping[str, Any], str, None]
-PpExtrapConfigLike = Union[PpExtrapConfig, Mapping[str, Any], str, None]
+CapeConfigLike = CapeConfig | Mapping[str, Any] | str | None
+ApacheConfigLike = ApacheConfig | Mapping[str, Any] | str | None
+WindGustConfigLike = WindGustConfig | Mapping[str, Any] | str | None
+PpThpwConfigLike = PpThpwConfig | Mapping[str, Any] | str | None
+BunkersConfigLike = BunkersConfig | Mapping[str, Any] | str | None
+PpExtrapConfigLike = PpExtrapConfig | Mapping[str, Any] | str | None
 
 _DEFAULT_TROPOPAUSE_CONFIG = TropopauseConfig()
 _DEFAULT_PTYPE_THRESHOLDS = PtypeThresholds()
@@ -469,7 +480,9 @@ _DEFAULT_BUNKERS_CONFIG = BunkersConfig()
 _DEFAULT_PP_EXTRAP_CONFIG = PpExtrapConfig()
 
 
-def _coerce_config_obj(value: Any, cls: type[_T], default_obj: _T, *, name: str) -> _T | None:
+def _coerce_config_obj(
+    value: Any, cls: type[_T], default_obj: _T, *, name: str
+) -> _T | None:
     if value is None:
         return None
     if isinstance(value, cls):
@@ -544,17 +557,23 @@ def coerce_cape_config(config: CapeConfigLike) -> CapeConfig | None:
 
 def coerce_apache_config(config: ApacheConfigLike) -> ApacheConfig | None:
     """Normalize ``config`` into :class:`ApacheConfig` or ``None``."""
-    return _coerce_config_obj(config, ApacheConfig, _DEFAULT_APACHE_CONFIG, name="config")
+    return _coerce_config_obj(
+        config, ApacheConfig, _DEFAULT_APACHE_CONFIG, name="config"
+    )
 
 
 def coerce_wind_gust_config(config: WindGustConfigLike) -> WindGustConfig | None:
     """Normalize ``config`` into :class:`WindGustConfig` or ``None``."""
-    return _coerce_config_obj(config, WindGustConfig, _DEFAULT_WIND_GUST_CONFIG, name="config")
+    return _coerce_config_obj(
+        config, WindGustConfig, _DEFAULT_WIND_GUST_CONFIG, name="config"
+    )
 
 
 def coerce_ppthpw_config(config: PpThpwConfigLike) -> PpThpwConfig | None:
     """Normalize ``config`` into :class:`PpThpwConfig` or ``None``."""
-    return _coerce_config_obj(config, PpThpwConfig, _DEFAULT_PP_THPW_CONFIG, name="config")
+    return _coerce_config_obj(
+        config, PpThpwConfig, _DEFAULT_PP_THPW_CONFIG, name="config"
+    )
 
 
 def coerce_bunkers_config(config: BunkersConfigLike) -> BunkersConfig | None:

@@ -160,11 +160,11 @@ def test_spectral_slab_iterator_bounds_per_slab_and_tracemalloc_peak() -> None:
             total_sq += float(np.sum(slab * slab))
         return total_sq, max_bytes, depths
 
-    (sum_small, bytes_small, depths_small), peak_small = _measure_tracemalloc_peak_bytes(
-        lambda: _run_slabs(4)
+    (sum_small, bytes_small, depths_small), peak_small = (
+        _measure_tracemalloc_peak_bytes(lambda: _run_slabs(4))
     )
-    (sum_large, bytes_large, depths_large), peak_large = _measure_tracemalloc_peak_bytes(
-        lambda: _run_slabs(24)
+    (sum_large, bytes_large, depths_large), peak_large = (
+        _measure_tracemalloc_peak_bytes(lambda: _run_slabs(24))
     )
 
     assert math.isclose(sum_small, sum_large, rel_tol=1e-12, abs_tol=1e-12)
@@ -222,7 +222,9 @@ def test_streaming_column_integral_chunked_bounds_peak_and_matches_monolithic() 
     assert stream_peak < mono_peak
 
 
-def test_ptype_auto_streams_under_tight_resource_budget_via_planner(monkeypatch) -> None:
+def test_ptype_auto_streams_under_tight_resource_budget_via_planner(
+    monkeypatch,
+) -> None:
     import importlib
 
     import pytest
@@ -242,10 +244,21 @@ def test_ptype_auto_streams_under_tight_resource_budget_via_planner(monkeypatch)
     sp_da = xr.DataArray(sp_2d, dims=("y", "x"))
 
     assert not vw._resolve_eager_streaming_plan(
-        t_3d.shape, axis=0, itemsize=8, chunks=None, auto_stream=None, n_3d_fields=1, name="diagnose_precipitation_type"
+        t_3d.shape,
+        axis=0,
+        itemsize=8,
+        chunks=None,
+        auto_stream=None,
+        n_3d_fields=1,
+        name="diagnose_precipitation_type",
     )[0]
     assert not vw._resolve_vertical_streaming_plan(
-        t_da, vdim="hybrid", chunks=None, auto_stream=None, n_3d_fields=1, name="diagnose_precipitation_type"
+        t_da,
+        vdim="hybrid",
+        chunks=None,
+        auto_stream=None,
+        n_3d_fields=1,
+        name="diagnose_precipitation_type",
     )[0]
 
     calls: list[str] = []
@@ -270,12 +283,29 @@ def test_ptype_auto_streams_under_tight_resource_budget_via_planner(monkeypatch)
 
     tight = ResourceBudget(
         max_mem=4096,
-        policy=PlannerPolicy(slab_min_chunk_bytes=1, slab_budget_fraction=0.25, high_watermark_ratio=0.25),
+        policy=PlannerPolicy(
+            slab_min_chunk_bytes=1, slab_budget_fraction=0.25, high_watermark_ratio=0.25
+        ),
     )
     with resource_budget(tight):
-        out_np = vw.diagnose_precipitation_type(t_3d, ak=ak, bk=bk, surface_pressure=sp_2d, axis=0, use_wet_bulb=False)
-        out_xr = vw.diagnose_precipitation_type(t_da, hybrid_coefficients=(ak, bk), surface_pressure=sp_da, use_wet_bulb=False)
-        out_off = vw.diagnose_precipitation_type(t_3d, ak=ak, bk=bk, surface_pressure=sp_2d, axis=0, auto_stream=False, use_wet_bulb=False)
+        out_np = vw.diagnose_precipitation_type(
+            t_3d, ak=ak, bk=bk, surface_pressure=sp_2d, axis=0, use_wet_bulb=False
+        )
+        out_xr = vw.diagnose_precipitation_type(
+            t_da,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=sp_da,
+            use_wet_bulb=False,
+        )
+        out_off = vw.diagnose_precipitation_type(
+            t_3d,
+            ak=ak,
+            bk=bk,
+            surface_pressure=sp_2d,
+            axis=0,
+            auto_stream=False,
+            use_wet_bulb=False,
+        )
 
     assert calls == ["stream", "stream"]
     assert np.all(out_np == 1) and np.all(out_xr.values == 1) and np.all(out_off == 0)
@@ -291,17 +321,28 @@ def test_wind_gust_3d_broadcasts_scalar_surface_options(monkeypatch) -> None:
     vs = importlib.import_module("fullpos._vertical.streaming")
     vw = importlib.import_module("fullpos._vertical.weather")
 
-    captured: list[tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]] = []
+    captured: list[
+        tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
+    ] = []
 
     class _FakeGustAcc:
         @classmethod
         def hybrid(cls, ak, bk, ps, u10, v10, **kwargs):
-            captured.append((ps, u10, kwargs.get("roughness_length"), kwargs.get("convective_precip")))
+            captured.append(
+                (
+                    ps,
+                    u10,
+                    kwargs.get("roughness_length"),
+                    kwargs.get("convective_precip"),
+                )
+            )
             return cls()
 
     monkeypatch.setattr(vw, "_native_fn", lambda name: lambda *a, **kw: None)
     monkeypatch.setattr(vs, "StreamingWindGustAccumulator", _FakeGustAcc)
-    monkeypatch.setattr(vw, "_run_early_exit_hybrid_stream", lambda acc, **kw: np.full(12, 9.0))
+    monkeypatch.setattr(
+        vw, "_run_early_exit_hybrid_stream", lambda acc, **kw: np.full(12, 9.0)
+    )
 
     nlev, ny, nx = 4, 3, 4
     ak = np.zeros(nlev + 1, dtype=np.float64)
@@ -312,7 +353,16 @@ def test_wind_gust_3d_broadcasts_scalar_surface_options(monkeypatch) -> None:
     u10 = np.full((ny, nx), 6.0, dtype=np.float64)
 
     out_np = vw.diagnose_wind_gust(
-        u10, u=u, v=v, ak=ak, bk=bk, surface_pressure=sp, axis=0, roughness_length=0.05, convective_precip=5e-4, auto_stream=True
+        u10,
+        u=u,
+        v=v,
+        ak=ak,
+        bk=bk,
+        surface_pressure=sp,
+        axis=0,
+        roughness_length=0.05,
+        convective_precip=5e-4,
+        auto_stream=True,
     )
     ds = xr.Dataset(
         {
@@ -324,7 +374,9 @@ def test_wind_gust_3d_broadcasts_scalar_surface_options(monkeypatch) -> None:
             "hybi": xr.DataArray(bk, dims=("nhalf",)),
         }
     )
-    out_xr = vw.diagnose_wind_gust(ds, roughness_length=0.05, convective_precip=5e-4, auto_stream=True)
+    out_xr = vw.diagnose_wind_gust(
+        ds, roughness_length=0.05, convective_precip=5e-4, auto_stream=True
+    )
 
     assert out_np.shape == (ny, nx) and out_xr.shape == (ny, nx)
     assert len(captured) == 2
@@ -334,7 +386,9 @@ def test_wind_gust_3d_broadcasts_scalar_surface_options(monkeypatch) -> None:
         assert cp_f is not None and cp_f.shape == (ny * nx,) and np.allclose(cp_f, 5e-4)
 
 
-def test_tropopause_auto_streams_under_tight_resource_budget_via_planner(monkeypatch) -> None:
+def test_tropopause_auto_streams_under_tight_resource_budget_via_planner(
+    monkeypatch,
+) -> None:
     import importlib
 
     import pytest
@@ -349,13 +403,24 @@ def test_tropopause_auto_streams_under_tight_resource_budget_via_planner(monkeyp
     ncol = ny * nx
     ak = np.zeros(nlev + 1, dtype=np.float64)
     bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
-    t_da = xr.DataArray(np.full((nlev, ny, nx), 240.0, dtype=np.float64), dims=("hybrid", "y", "x"))
-    q_da = xr.DataArray(np.full((nlev, ny, nx), 1e-4, dtype=np.float64), dims=("hybrid", "y", "x"))
-    sp_da = xr.DataArray(np.full((ny, nx), 100_000.0, dtype=np.float64), dims=("y", "x"))
+    t_da = xr.DataArray(
+        np.full((nlev, ny, nx), 240.0, dtype=np.float64), dims=("hybrid", "y", "x")
+    )
+    q_da = xr.DataArray(
+        np.full((nlev, ny, nx), 1e-4, dtype=np.float64), dims=("hybrid", "y", "x")
+    )
+    sp_da = xr.DataArray(
+        np.full((ny, nx), 100_000.0, dtype=np.float64), dims=("y", "x")
+    )
     orog_da = xr.DataArray(np.full((ny, nx), 500.0, dtype=np.float64), dims=("y", "x"))
 
     assert not vt._resolve_vertical_streaming_plan(
-        t_da, vdim="hybrid", chunks=None, auto_stream=None, n_3d_fields=1, name="diagnose_tropopause"
+        t_da,
+        vdim="hybrid",
+        chunks=None,
+        auto_stream=None,
+        n_3d_fields=1,
+        name="diagnose_tropopause",
     )[0]
 
     seen: list[tuple[int, bool, bool]] = []
@@ -363,7 +428,13 @@ def test_tropopause_auto_streams_under_tight_resource_budget_via_planner(monkeyp
     class _FakeTropoAcc:
         @classmethod
         def hybrid(cls, ak_a, bk_a, ps_a, **kwargs):
-            seen.append((int(kwargs["mode"]), kwargs.get("orog") is not None, kwargs.get("config") is not None))
+            seen.append(
+                (
+                    int(kwargs["mode"]),
+                    kwargs.get("orog") is not None,
+                    kwargs.get("config") is not None,
+                )
+            )
             return cls()
 
     def _fake_mono(t_flat, *a, **kw):
@@ -389,7 +460,9 @@ def test_tropopause_auto_streams_under_tight_resource_budget_via_planner(monkeyp
 
     tight = ResourceBudget(
         max_mem=4096,
-        policy=PlannerPolicy(slab_min_chunk_bytes=1, slab_budget_fraction=0.25, high_watermark_ratio=0.25),
+        policy=PlannerPolicy(
+            slab_min_chunk_bytes=1, slab_budget_fraction=0.25, high_watermark_ratio=0.25
+        ),
     )
     with resource_budget(tight):
         ds_wmo = vt.diagnose_tropopause(

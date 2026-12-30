@@ -53,7 +53,9 @@ def test_pep562_lazy_exports_stay_lightweight() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -109,7 +111,9 @@ assert not blocked, f"unexpected eager imports on import fullpos: {blocked}"
         check=False,
         env=env,
     )
-    assert proc_top.returncode == 0, f"STDOUT:\n{proc_top.stdout}\nSTDERR:\n{proc_top.stderr}"
+    assert proc_top.returncode == 0, (
+        f"STDOUT:\n{proc_top.stdout}\nSTDERR:\n{proc_top.stderr}"
+    )
 
 
 def test_regular_ll_crop_prime_and_antimeridian_and_polar_caps() -> None:
@@ -120,16 +124,18 @@ def test_regular_ll_crop_prime_and_antimeridian_and_polar_caps() -> None:
     for t in range(2):
         for k in range(3):
             vals[t, k] = (
-                100.0 * t
-                + 10.0 * k
-                + lats[:, None]
-                + 0.01 * lons[None, :]
+                100.0 * t + 10.0 * k + lats[:, None] + 0.01 * lons[None, :]
             ).astype(np.float32)
 
     da = xr.DataArray(
         vals,
         dims=("time", "level", "latitude", "longitude"),
-        coords={"time": [0, 1], "level": [100, 500, 850], "latitude": lats, "longitude": lons},
+        coords={
+            "time": [0, 1],
+            "level": [100, 500, 850],
+            "latitude": lats,
+            "longitude": lons,
+        },
         name="t",
         attrs={"units": "K", **grid.to_grib_attrs()},
     )
@@ -280,7 +286,9 @@ def test_reduced_gaussian_octahedral_and_classic_crop_and_shift() -> None:
     assert np.all(cropped["longitude"].values <= 210.0 + 1e-9)
 
     # Verify exact point-by-point match against naive global mask
-    mask = (o8_lats <= 50.0) & (o8_lats >= -50.0) & (o8_lons >= 150.0) & (o8_lons <= 210.0)
+    mask = (
+        (o8_lats <= 50.0) & (o8_lats >= -50.0) & (o8_lons >= 150.0) & (o8_lons <= 210.0)
+    )
     assert cropped.sizes["values"] == int(mask.sum())
     np.testing.assert_allclose(
         np.sort(cropped.values[0]), np.sort(vals[0, mask]), rtol=1e-6
@@ -308,7 +316,11 @@ def test_reduced_gaussian_octahedral_and_classic_crop_and_shift() -> None:
     c_da = xr.DataArray(
         c_vals,
         dims=("values",),
-        coords={"values": np.arange(classic.size), "latitude": ("values", c_lats), "longitude": ("values", c_lons)},
+        coords={
+            "values": np.arange(classic.size),
+            "latitude": ("values", c_lats),
+            "longitude": ("values", c_lons),
+        },
         attrs=classic.to_grib_attrs(),
     )
     c_pm = shift_longitude(c_da, convention="[-180, 180)")
@@ -334,17 +346,26 @@ def test_healpix_and_unstructured_crop_and_shift() -> None:
         # Prime-meridian wrap [-20 .. 20]
         sub = crop_area(da, area=(45.0, -20.0, -10.0, 20.0), grid=grid_name)
         assert sub.dtype == np.float32
-        assert "GRIB_gridType" not in sub.attrs or sub.attrs["GRIB_gridType"] != "healpix"
+        assert (
+            "GRIB_gridType" not in sub.attrs or sub.attrs["GRIB_gridType"] != "healpix"
+        )
         assert sub.attrs["GRIB_numberOfPoints"] == sub.sizes["values"]
-        expected_mask = (lats <= 45.0) & (lats >= -10.0) & ((lons >= 340.0) | (lons <= 20.0))
+        expected_mask = (
+            (lats <= 45.0) & (lats >= -10.0) & ((lons >= 340.0) | (lons <= 20.0))
+        )
         assert sub.sizes["values"] == int(expected_mask.sum())
         np.testing.assert_allclose(sub.values, vals[:, expected_mask], rtol=1e-6)
-        assert np.all((sub["longitude"].values >= -20.0 - 1e-9) & (sub["longitude"].values <= 20.0 + 1e-9))
+        assert np.all(
+            (sub["longitude"].values >= -20.0 - 1e-9)
+            & (sub["longitude"].values <= 20.0 + 1e-9)
+        )
 
         # Shift HEALPix longitudes
         sh = shift_longitude(da, convention="[-180, 180)")
         assert sh.attrs["GRIB_gridType"] == "healpix"
-        assert np.all((sh["longitude"].values >= -180.0) & (sh["longitude"].values < 180.0))
+        assert np.all(
+            (sh["longitude"].values >= -180.0) & (sh["longitude"].values < 180.0)
+        )
         np.testing.assert_array_equal(sh.values, vals)
 
     # UnstructuredGrid with cell_areas
@@ -357,7 +378,9 @@ def test_healpix_and_unstructured_crop_and_shift() -> None:
     cropped_u, out_ug = crop_area(
         u_vals, area=(30.0, 170.0, -30.0, -170.0), grid=ug, return_grid=True
     )
-    mask_u = (u_lats <= 30.0) & (u_lats >= -30.0) & (u_lons >= 170.0) & (u_lons <= 190.0)
+    mask_u = (
+        (u_lats <= 30.0) & (u_lats >= -30.0) & (u_lons >= 170.0) & (u_lons <= 190.0)
+    )
     np.testing.assert_array_equal(cropped_u, u_vals[mask_u])
     assert out_ug.cell_areas is not None
     np.testing.assert_array_equal(out_ug.cell_areas, u_areas[mask_u])
@@ -379,12 +402,16 @@ def test_projected_and_curvilinear_orca_bbox_and_packed_modes() -> None:
             "x": proj.x_values(),
             "latitude": (("y", "x"), lats_p),
             "longitude": (("y", "x"), lons_p),
-            "lambert_crs": xr.Variable((), np.int32(0), {"grid_mapping_name": "lambert_conformal_conic"}),
+            "lambert_crs": xr.Variable(
+                (), np.int32(0), {"grid_mapping_name": "lambert_conformal_conic"}
+            ),
         },
         name="t2m",
         attrs={"grid_mapping": "lambert_crs", **proj.to_grib_attrs()},
     )
-    bbox_p = crop_area(da_proj, area=(50.0, 5.0, 40.0, 15.0), grid=proj, mode="bbox", mask_outside=True)
+    bbox_p = crop_area(
+        da_proj, area=(50.0, 5.0, 40.0, 15.0), grid=proj, mode="bbox", mask_outside=True
+    )
     assert bbox_p.dims == ("time", "y", "x")
     assert "lambert_crs" in bbox_p.coords
     assert bbox_p.attrs["grid_mapping"] == "lambert_crs"
@@ -399,7 +426,9 @@ def test_projected_and_curvilinear_orca_bbox_and_packed_modes() -> None:
     assert np.all(np.isnan(bbox_p.values[0, ~inside_sub]))
     assert np.all(np.isfinite(bbox_p.values[0, inside_sub]))
 
-    packed_p = crop_area(da_proj, area=(50.0, 5.0, 40.0, 15.0), grid=proj, mode="packed")
+    packed_p = crop_area(
+        da_proj, area=(50.0, 5.0, 40.0, 15.0), grid=proj, mode="packed"
+    )
     assert packed_p.dims == ("time", "values")
     assert "lambert_crs" not in packed_p.coords
     assert "grid_mapping" not in packed_p.attrs
@@ -412,7 +441,9 @@ def test_projected_and_curvilinear_orca_bbox_and_packed_modes() -> None:
     # Slight curvilinear wiggle + periodic x seam at 0/360
     lats_c = -55.0 + j_idx * 10.0 + 1.5 * np.sin(2.0 * np.pi * i_idx / nx)
     lons_c = (i_idx * 10.0 + 2.0 * np.sin(np.pi * j_idx / (ny - 1))) % 360.0
-    orca = curvilinear_grid(lats_c, lons_c, periodic_x=True, tripolar_north=True, name="ORCA_toy")
+    orca = curvilinear_grid(
+        lats_c, lons_c, periodic_x=True, tripolar_north=True, name="ORCA_toy"
+    )
     vals_c = (lats_c * 10.0 + lons_c).astype(np.float32)
 
     # Box wrapping across seam 345 -> 15
@@ -439,8 +470,14 @@ def test_dataset_crop_and_shift_preserves_non_horizontal_vars() -> None:
     lons = grid.lon_values()
     ds = xr.Dataset(
         data_vars={
-            "t": (("time", "latitude", "longitude"), np.ones((2, grid.nlat, grid.nlon), dtype=np.float64)),
-            "u": (("time", "latitude", "longitude"), np.full((2, grid.nlat, grid.nlon), 3.0, dtype=np.float32)),
+            "t": (
+                ("time", "latitude", "longitude"),
+                np.ones((2, grid.nlat, grid.nlon), dtype=np.float64),
+            ),
+            "u": (
+                ("time", "latitude", "longitude"),
+                np.full((2, grid.nlat, grid.nlon), 3.0, dtype=np.float32),
+            ),
             "global_mean": (("time",), np.array([288.1, 288.4], dtype=np.float64)),
         },
         coords={"time": [0, 1], "latitude": lats, "longitude": lons},
@@ -449,7 +486,9 @@ def test_dataset_crop_and_shift_preserves_non_horizontal_vars() -> None:
 
     sub_ds = crop_area(ds, area=(60.0, -30.0, 0.0, 30.0))
     assert "global_mean" in sub_ds
-    np.testing.assert_array_equal(sub_ds["global_mean"].values, ds["global_mean"].values)
+    np.testing.assert_array_equal(
+        sub_ds["global_mean"].values, ds["global_mean"].values
+    )
     assert sub_ds["t"].shape == (2, 4, 5)
     assert sub_ds["u"].dtype == np.float32
     assert sub_ds.attrs["GRIB_Ni"] == 5
@@ -475,7 +514,11 @@ def test_gribx_roundtrip_after_crop_and_shift(tmp_path: Path) -> None:
         dims=("latitude", "longitude"),
         coords={"latitude": lats, "longitude": lons},
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **ll.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **ll.to_grib_attrs(),
+        },
     )
     sub_ll = crop_area(da_ll, area=(55.0, -20.0, 25.0, 20.0))
     ll_path = tmp_path / "crop_ll.grib2"
@@ -488,7 +531,9 @@ def test_gribx_roundtrip_after_crop_and_shift(tmp_path: Path) -> None:
     assert spec_ll["lat_last"] == pytest.approx(25.0, abs=1e-4)
     assert spec_ll["lon_first"] == pytest.approx(340.0, abs=1e-4)
     assert spec_ll["lon_last"] == pytest.approx(20.0, abs=1e-4)
-    rt_ll = xr.open_dataset(ll_path, engine="gribx", backend_kwargs={"values_dtype": np.float64})
+    rt_ll = xr.open_dataset(
+        ll_path, engine="gribx", backend_kwargs={"values_dtype": np.float64}
+    )
     np.testing.assert_allclose(rt_ll["t"].values, sub_ll.values, atol=1e-4)
 
     # Shifted global regular_ll
@@ -507,9 +552,17 @@ def test_gribx_roundtrip_after_crop_and_shift(tmp_path: Path) -> None:
     da_o8 = xr.DataArray(
         (285.0 + 0.05 * o8_lats + 0.01 * o8_lons).astype(np.float32),
         dims=("values",),
-        coords={"values": np.arange(o8.size), "latitude": ("values", o8_lats), "longitude": ("values", o8_lons)},
+        coords={
+            "values": np.arange(o8.size),
+            "latitude": ("values", o8_lats),
+            "longitude": ("values", o8_lons),
+        },
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **o8.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **o8.to_grib_attrs(),
+        },
     )
     sub_o8 = crop_area(da_o8, area=(50.0, -15.0, -50.0, 15.0))
     o8_path = tmp_path / "crop_o8.grib2"
@@ -522,7 +575,9 @@ def test_gribx_roundtrip_after_crop_and_shift(tmp_path: Path) -> None:
     assert spec_o8["number_of_points"] == sub_o8.sizes["values"]
 
     # 3. Rotated LatLon ProjectedGrid bbox crop GRIB2 round-trip
-    rot = rotated_latlon_grid(nx=10, ny=8, dlat=2.0, dlon=2.0, south_pole_lat=-35.0, south_pole_lon=15.0)
+    rot = rotated_latlon_grid(
+        nx=10, ny=8, dlat=2.0, dlon=2.0, south_pole_lat=-35.0, south_pole_lon=15.0
+    )
     da_rot = xr.DataArray(
         np.ones((rot.ny, rot.nx), dtype=np.float32),
         dims=("y", "x"),
@@ -533,12 +588,18 @@ def test_gribx_roundtrip_after_crop_and_shift(tmp_path: Path) -> None:
             "longitude": (("y", "x"), rot.lon_values()),
         },
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **rot.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **rot.to_grib_attrs(),
+        },
     )
     sub_rot = crop_area(da_rot, area=(60.0, 10.0, 50.0, 20.0), grid=rot, mode="bbox")
     rot_path = tmp_path / "crop_rot.grib2"
     gribx.to_grib(sub_rot, rot_path, packing="ieee", precision=2, no_warn=True)
-    rt_rot = xr.open_dataset(rot_path, engine="gribx", backend_kwargs={"values_dtype": np.float64})
+    rt_rot = xr.open_dataset(
+        rot_path, engine="gribx", backend_kwargs={"values_dtype": np.float64}
+    )
     assert rt_rot["t"].attrs["GRIB_gridType"] == "rotated_ll"
     np.testing.assert_allclose(rt_rot["t"].values, sub_rot.values, atol=1e-4)
 
@@ -565,7 +626,11 @@ def test_reduced_gaussian_pole_to_pole_strip_and_disjoint_subgrid() -> None:
     da = xr.DataArray(
         vals,
         dims=("values",),
-        coords={"values": np.arange(o32.size), "latitude": ("values", glats), "longitude": ("values", glons)},
+        coords={
+            "values": np.arange(o32.size),
+            "latitude": ("values", glats),
+            "longitude": ("values", glons),
+        },
         attrs=o32.to_grib_attrs(),
     )
 
@@ -579,7 +644,9 @@ def test_reduced_gaussian_pole_to_pole_strip_and_disjoint_subgrid() -> None:
     sub_direct = crop_area(da, area=(50.0, -10.0, 0.0, 20.0))
     assert sub_from_strip.sizes["values"] == sub_direct.sizes["values"]
     np.testing.assert_allclose(sub_from_strip.values, sub_direct.values, atol=1e-13)
-    np.testing.assert_allclose(sub_from_strip["longitude"].values, sub_direct["longitude"].values, atol=1e-11)
+    np.testing.assert_allclose(
+        sub_from_strip["longitude"].values, sub_direct["longitude"].values, atol=1e-11
+    )
 
     # Shift on pole-to-pole strip must preserve values and wrap longitudes cleanly
     strip_360 = shift_longitude(strip, convention="[0, 360)")
@@ -594,7 +661,11 @@ def test_reduced_gaussian_pole_to_pole_strip_and_disjoint_subgrid() -> None:
     da_disj = crop_area(da_reg, area=(60.0, 20.0, -60.0, -20.0))
     reg_lats = da_reg["latitude"].values
     reg_lons = da_reg["longitude"].values
-    disj_mask = (reg_lats <= 60.0) & (reg_lats >= -60.0) & ((reg_lons >= 20.0) | (reg_lons <= -20.0))
+    disj_mask = (
+        (reg_lats <= 60.0)
+        & (reg_lats >= -60.0)
+        & ((reg_lons >= 20.0) | (reg_lons <= -20.0))
+    )
     assert da_disj.sizes["values"] == int(disj_mask.sum())
     assert "GRIB_pl" not in da_disj.attrs
     assert da_disj.attrs.get("GRIB_gridType") != "reduced_gg"
@@ -625,10 +696,14 @@ def test_zero_batch_n_outer_and_grid_object_helpers() -> None:
     c_h = crop_area(empty_h, area=(50.0, -20.0, 20.0, 20.0), grid=h4)
     assert c_h.shape[0] == 0 and c_h.shape[1] > 0
 
-    proj = lambert_conformal_grid(nx=10, ny=8, dx=50_000.0, dy=50_000.0, lat1=35.0, lat2=55.0, lon0=10.0)
+    proj = lambert_conformal_grid(
+        nx=10, ny=8, dx=50_000.0, dy=50_000.0, lat1=35.0, lat2=55.0, lon0=10.0
+    )
     empty_p = np.empty((0, proj.ny, proj.nx), dtype=np.float64)
     c_p_bbox = crop_area(empty_p, area=(50.0, 5.0, 40.0, 15.0), grid=proj, mode="bbox")
-    c_p_pack = crop_area(empty_p, area=(50.0, 5.0, 40.0, 15.0), grid=proj, mode="packed")
+    c_p_pack = crop_area(
+        empty_p, area=(50.0, 5.0, 40.0, 15.0), grid=proj, mode="packed"
+    )
     assert c_p_bbox.shape[0] == 0 and c_p_bbox.ndim == 3
     assert c_p_pack.shape[0] == 0 and c_p_pack.ndim == 2
 
@@ -653,9 +728,15 @@ def test_shift_return_grid_explicit_coords_offset_seam_and_lon_coord_name() -> N
 
     # 2. Offset duplicate cyclic seam (0.5 .. 360.5 -> -179.5 .. 180.5)
     off_lons = np.concatenate([np.arange(0.5, 360.0, 10.0), [360.5]])
-    off_vals = np.broadcast_to(np.cos(np.deg2rad(off_lons))[None, :], (4, off_lons.size)).copy()
+    off_vals = np.broadcast_to(
+        np.cos(np.deg2rad(off_lons))[None, :], (4, off_lons.size)
+    ).copy()
     off_sh, off_sh_lons = shift_longitude(
-        off_vals, lats=np.array([60.0, 20.0, -20.0, -60.0]), lons=off_lons, convention="[-180, 180)", return_coords=True
+        off_vals,
+        lats=np.array([60.0, 20.0, -20.0, -60.0]),
+        lons=off_lons,
+        convention="[-180, 180)",
+        return_coords=True,
     )
     assert off_sh_lons[0] == pytest.approx(-179.5)
     assert off_sh_lons[-1] == pytest.approx(180.5)
@@ -701,7 +782,11 @@ def test_dataset_fast_variable_path_parity_and_coords() -> None:
     ds = xr.Dataset(
         {
             "t": (("level", "values"), t_vals, {"units": "K"}),
-            "u": (("values", "time"), u_vals, {"units": "m s-1", **o16.to_grib_attrs()}),
+            "u": (
+                ("values", "time"),
+                u_vals,
+                {"units": "m s-1", **o16.to_grib_attrs()},
+            ),
             "global_mean": (("time",), np.array([1.0, 2.0]), {"units": "1"}),
         },
         coords={
@@ -715,7 +800,10 @@ def test_dataset_fast_variable_path_parity_and_coords() -> None:
     )
 
     sub_ds = crop_area(ds, area=(60.0, 300.0, -60.0, 60.0))
-    ref_t = crop_area(ds["t"].assign_attrs({**ds.attrs, **ds["t"].attrs}), area=(60.0, 300.0, -60.0, 60.0))
+    ref_t = crop_area(
+        ds["t"].assign_attrs({**ds.attrs, **ds["t"].attrs}),
+        area=(60.0, 300.0, -60.0, 60.0),
+    )
     ref_u = crop_area(ds["u"], area=(60.0, 300.0, -60.0, 60.0))
 
     assert sub_ds["t"].dims == ("level", "values")
@@ -723,9 +811,15 @@ def test_dataset_fast_variable_path_parity_and_coords() -> None:
     assert sub_ds["u"].dtype == np.float32
     np.testing.assert_allclose(sub_ds["t"].values, ref_t.values, atol=0.0)
     np.testing.assert_allclose(sub_ds["u"].values, ref_u.values, atol=0.0)
-    np.testing.assert_allclose(sub_ds["latitude"].values, ref_t["latitude"].values, atol=0.0)
-    np.testing.assert_allclose(sub_ds["longitude"].values, ref_t["longitude"].values, atol=0.0)
-    np.testing.assert_array_equal(sub_ds["global_mean"].values, ds["global_mean"].values)
+    np.testing.assert_allclose(
+        sub_ds["latitude"].values, ref_t["latitude"].values, atol=0.0
+    )
+    np.testing.assert_allclose(
+        sub_ds["longitude"].values, ref_t["longitude"].values, atol=0.0
+    )
+    np.testing.assert_array_equal(
+        sub_ds["global_mean"].values, ds["global_mean"].values
+    )
     assert sub_ds.sel(time=1)["u"].shape == (ref_u.sizes["values"],)
     assert sub_ds.sel(level=850)["t"].shape == (ref_t.sizes["values"],)
     assert sub_ds["u"].attrs["GRIB_numberOfPoints"] == sub_ds.sizes["values"]
@@ -736,18 +830,26 @@ def test_dataset_fast_variable_path_parity_and_coords() -> None:
     assert "time" in sub_subset.coords
 
     sh_ds = shift_longitude(ds, convention="[-180, 180)")
-    ref_sh_t = shift_longitude(ds["t"].assign_attrs({**ds.attrs, **ds["t"].attrs}), convention="[-180, 180)")
+    ref_sh_t = shift_longitude(
+        ds["t"].assign_attrs({**ds.attrs, **ds["t"].attrs}), convention="[-180, 180)"
+    )
     ref_sh_u = shift_longitude(ds["u"], convention="[-180, 180)")
     np.testing.assert_allclose(sh_ds["t"].values, ref_sh_t.values, atol=0.0)
     np.testing.assert_allclose(sh_ds["u"].values, ref_sh_u.values, atol=0.0)
-    np.testing.assert_allclose(sh_ds["longitude"].values, ref_sh_t["longitude"].values, atol=0.0)
+    np.testing.assert_allclose(
+        sh_ds["longitude"].values, ref_sh_t["longitude"].values, atol=0.0
+    )
     assert sh_ds.sel(time=1)["global_mean"].item() == pytest.approx(2.0)
 
     # HEALPix Dataset crop strips grid_mapping coord cleanly
     hp = healpix_grid(4, order="ring")
     ds_hp = xr.Dataset(
         {
-            "t": (("values",), np.arange(hp.npoints, dtype=np.float64), {"grid_mapping": "crs"}),
+            "t": (
+                ("values",),
+                np.arange(hp.npoints, dtype=np.float64),
+                {"grid_mapping": "crs"},
+            ),
         },
         coords={
             "values": np.arange(hp.npoints, dtype=np.int64),

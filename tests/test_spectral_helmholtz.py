@@ -26,7 +26,9 @@ def _pl_for(grid_name: str) -> np.ndarray:
     return np.asarray(grid.pl, dtype=np.int32)
 
 
-def _synthetic_vordiv(ntrunc: int, nfield: int, *, dtype=np.float64) -> tuple[np.ndarray, np.ndarray]:
+def _synthetic_vordiv(
+    ntrunc: int, nfield: int, *, dtype=np.float64
+) -> tuple[np.ndarray, np.ndarray]:
     nspec2 = (ntrunc + 1) * (ntrunc + 2)
     vor = np.zeros((nfield, nspec2), dtype=np.float64)
     div = np.zeros((nfield, nspec2), dtype=np.float64)
@@ -85,7 +87,17 @@ def test_helmholtz_identity_and_pure_rotational_divergent_modes(
         axis=axis,
         chunk_size=2,
     )
-    assert set(res) == {"u_rot", "v_rot", "u_div", "v_div", "psi", "chi", "vo", "div", "ke"}
+    assert set(res) == {
+        "u_rot",
+        "v_rot",
+        "u_div",
+        "v_div",
+        "psi",
+        "chi",
+        "vo",
+        "div",
+        "ke",
+    }
     for arr in res.values():
         assert arr.shape == u.shape
         assert arr.dtype == np.float64
@@ -97,7 +109,9 @@ def test_helmholtz_identity_and_pure_rotational_divergent_modes(
     assert float(np.max(np.abs(res["v_rot"] + res["v_div"] - v))) / max_v < 1.0e-12
 
     # 2. Kinetic energy exact identity.
-    np.testing.assert_allclose(res["ke"], 0.5 * (u * u + v * v), rtol=1.0e-14, atol=1.0e-14)
+    np.testing.assert_allclose(
+        res["ke"], 0.5 * (u * u + v * v), rtol=1.0e-14, atol=1.0e-14
+    )
 
     # 3. Direct streamfunction/velocity potential matches spectral fpuv2kp -> synthesis.
     psi_gp, chi_gp = spectral_streamfunction_velocity_potential(
@@ -113,12 +127,20 @@ def test_helmholtz_identity_and_pure_rotational_divergent_modes(
     )
     psi_ref = spectral_synthesis(psi_s, grid=grid_name, ntrunc=ntrunc)
     chi_ref = spectral_synthesis(chi_s, grid=grid_name, ntrunc=ntrunc)
-    assert float(np.max(np.abs(psi_gp - psi_ref))) / float(np.max(np.abs(psi_ref))) < 1.0e-12
-    assert float(np.max(np.abs(chi_gp - chi_ref))) / float(np.max(np.abs(chi_ref))) < 1.0e-12
+    assert (
+        float(np.max(np.abs(psi_gp - psi_ref))) / float(np.max(np.abs(psi_ref)))
+        < 1.0e-12
+    )
+    assert (
+        float(np.max(np.abs(chi_gp - chi_ref))) / float(np.max(np.abs(chi_ref)))
+        < 1.0e-12
+    )
 
     # 4. Pure rotational wind: chi == 0, div == 0, u_div == 0, v_div == 0 (< 1e-13 rel).
     zero_spec = np.zeros_like(vor_spec)
-    u_rot_in, v_rot_in = spectral_wind_synthesis(vor_spec, zero_spec, grid=grid_name, ntrunc=ntrunc)
+    u_rot_in, v_rot_in = spectral_wind_synthesis(
+        vor_spec, zero_spec, grid=grid_name, ntrunc=ntrunc
+    )
     rot_dec = helmholtz_decomposition(
         u_rot_in,
         v_rot_in,
@@ -130,13 +152,17 @@ def test_helmholtz_identity_and_pure_rotational_divergent_modes(
     )
     assert float(np.max(np.abs(rot_dec["u_div"]))) / max_u < 1.0e-12
     assert float(np.max(np.abs(rot_dec["v_div"]))) / max_v < 1.0e-12
-    assert float(np.max(np.abs(rot_dec["chi"]))) / float(np.max(np.abs(psi_ref))) < 1.0e-12
+    assert (
+        float(np.max(np.abs(rot_dec["chi"]))) / float(np.max(np.abs(psi_ref))) < 1.0e-12
+    )
     assert float(np.max(np.abs(rot_dec["div"]))) < 1.0e-15
     assert float(np.max(np.abs(rot_dec["u_rot"] - u_rot_in))) / max_u < 1.0e-12
     assert float(np.max(np.abs(rot_dec["v_rot"] - v_rot_in))) / max_v < 1.0e-12
 
     # 5. Pure divergent wind: psi == 0, vo == 0, u_rot == 0, v_rot == 0 (< 1e-13 rel).
-    u_div_in, v_div_in = spectral_wind_synthesis(zero_spec, div_spec, grid=grid_name, ntrunc=ntrunc)
+    u_div_in, v_div_in = spectral_wind_synthesis(
+        zero_spec, div_spec, grid=grid_name, ntrunc=ntrunc
+    )
     div_dec = helmholtz_decomposition(
         u_div_in,
         v_div_in,
@@ -148,7 +174,9 @@ def test_helmholtz_identity_and_pure_rotational_divergent_modes(
     )
     assert float(np.max(np.abs(div_dec["u_rot"]))) / max_u < 1.0e-12
     assert float(np.max(np.abs(div_dec["v_rot"]))) / max_v < 1.0e-12
-    assert float(np.max(np.abs(div_dec["psi"]))) / float(np.max(np.abs(chi_ref))) < 1.0e-12
+    assert (
+        float(np.max(np.abs(div_dec["psi"]))) / float(np.max(np.abs(chi_ref))) < 1.0e-12
+    )
     assert float(np.max(np.abs(div_dec["vo"]))) < 1.0e-15
     assert float(np.max(np.abs(div_dec["u_div"] - u_div_in))) / max_u < 1.0e-12
     assert float(np.max(np.abs(div_dec["v_div"] - v_div_in))) / max_v < 1.0e-12
@@ -180,9 +208,13 @@ def test_analytic_solid_body_rotation_and_dipole_streamfunction_exact() -> None:
     u_rot_exact = u0 * cos_lat - (a_psi / RA) * (cos_lat**2 - sin_lat**2) * cos_lon
     v_rot_exact = -(a_psi / RA) * sin_lat * sin_lon
     u_div_exact = np.zeros_like(u_rot_exact)
-    v_div_exact = np.broadcast_to((chi0 / RA) * cos_lat, (grid.nlat, grid.work_nlon)).copy()
+    v_div_exact = np.broadcast_to(
+        (chi0 / RA) * cos_lat, (grid.nlat, grid.work_nlon)
+    ).copy()
     # Eigenvalues: n=1 => -2/RA^2, n=2 => -6/RA^2
-    expected_vo = (2.0 * u0 / RA) * sin_lat - (6.0 * a_psi / (RA * RA)) * cos_lat * sin_lat * cos_lon
+    expected_vo = (2.0 * u0 / RA) * sin_lat - (
+        6.0 * a_psi / (RA * RA)
+    ) * cos_lat * sin_lat * cos_lon
     expected_div = np.broadcast_to(
         (-2.0 * chi0 / (RA * RA)) * sin_lat, (grid.nlat, grid.work_nlon)
     ).copy()
@@ -191,7 +223,13 @@ def test_analytic_solid_body_rotation_and_dipole_streamfunction_exact() -> None:
     v = v_rot_exact + v_div_exact
 
     dec = helmholtz_decomposition(
-        u, v, grid=grid_name, ntrunc=15, include_potentials=True, include_vordiv=True, include_ke=True
+        u,
+        v,
+        grid=grid_name,
+        ntrunc=15,
+        include_potentials=True,
+        include_vordiv=True,
+        include_ke=True,
     )
     np.testing.assert_allclose(dec["psi"], expected_psi, rtol=1.0e-13, atol=1.0e-6)
     np.testing.assert_allclose(dec["chi"], expected_chi, rtol=1.0e-13, atol=1.0e-6)
@@ -218,7 +256,9 @@ def test_fpuv2kp_spectral_and_multilevel_axis_handling() -> None:
     v4 = v3.reshape((2, 3, 32, 64))
 
     # Spectral fpuv2kp matches explicit RLAPIN[n] = -RA^2 / (n*(n+1)).
-    kp_spec = fpuv2kp(vor_s.reshape((2, 3, -1)), div_s.reshape((2, 3, -1)), ntrunc=ntrunc)
+    kp_spec = fpuv2kp(
+        vor_s.reshape((2, 3, -1)), div_s.reshape((2, 3, -1)), ntrunc=ntrunc
+    )
     assert kp_spec["psi"].shape == (2, 3, (ntrunc + 1) * (ntrunc + 2))
     pos = 0
     for m in range(ntrunc + 1):
@@ -236,8 +276,12 @@ def test_fpuv2kp_spectral_and_multilevel_axis_handling() -> None:
 
     # Gridpoint spectral_vordiv round-trip on 4D batch.
     vor_rt, div_rt = spectral_vordiv(u4, v4, grid="F16", ntrunc=ntrunc, chunk_size=2)
-    np.testing.assert_allclose(vor_rt, vor_s.reshape((2, 3, -1)), rtol=1.0e-12, atol=1.0e-17)
-    np.testing.assert_allclose(div_rt, div_s.reshape((2, 3, -1)), rtol=1.0e-12, atol=1.0e-17)
+    np.testing.assert_allclose(
+        vor_rt, vor_s.reshape((2, 3, -1)), rtol=1.0e-12, atol=1.0e-17
+    )
+    np.testing.assert_allclose(
+        div_rt, div_s.reshape((2, 3, -1)), rtol=1.0e-12, atol=1.0e-17
+    )
 
     # Non-trailing axis ordering: (lat, time, level, lon) with axis=(0, 3).
     u_perm = np.transpose(u4, (2, 0, 1, 3))
@@ -249,7 +293,10 @@ def test_fpuv2kp_spectral_and_multilevel_axis_handling() -> None:
     for key in ("u_rot", "v_rot", "u_div", "v_div", "psi", "chi"):
         assert dec_perm[key].shape == u_perm.shape
         np.testing.assert_allclose(
-            np.transpose(dec_perm[key], (1, 2, 0, 3)), dec_std[key], rtol=1.0e-14, atol=1.0e-14
+            np.transpose(dec_perm[key], (1, 2, 0, 3)),
+            dec_std[key],
+            rtol=1.0e-14,
+            atol=1.0e-14,
         )
 
 
@@ -266,7 +313,9 @@ def test_stretched_map_factor_gm_and_rstret_scaling() -> None:
     assert float(gm_2d[-1, 0]) < 0.6  # near South Pole -> ~1/rstret
 
     vor_red, div_red = _synthetic_vordiv(ntrunc, 2, dtype=np.float64)
-    u_red, v_red = spectral_wind_synthesis(vor_red, div_red, grid=grid_name, ntrunc=ntrunc)
+    u_red, v_red = spectral_wind_synthesis(
+        vor_red, div_red, grid=grid_name, ntrunc=ntrunc
+    )
     u_phys = u_red * gm_2d[None, :, :]
     v_phys = v_red * gm_2d[None, :, :]
 
@@ -303,12 +352,17 @@ def test_stretched_map_factor_gm_and_rstret_scaling() -> None:
     # Physical vorticity == gm^2 * reduced vorticity.
     vo_red_gp = spectral_synthesis(vor_red, grid=grid_name, ntrunc=ntrunc)
     np.testing.assert_allclose(
-        dec_rstret["vo"], vo_red_gp * (gm_2d[None, :, :] ** 2), rtol=1.0e-12, atol=1.0e-17
+        dec_rstret["vo"],
+        vo_red_gp * (gm_2d[None, :, :] ** 2),
+        rtol=1.0e-12,
+        atol=1.0e-17,
     )
 
     # Passing both gm and rstret must raise ValueError.
     with pytest.raises(ValueError, match="not both"):
-        helmholtz_decomposition(u_phys, v_phys, grid=grid_name, ntrunc=ntrunc, gm=gm_2d, rstret=1.8)
+        helmholtz_decomposition(
+            u_phys, v_phys, grid=grid_name, ntrunc=ntrunc, gm=gm_2d, rstret=1.8
+        )
 
 
 def test_spectral_norms_parseval_and_metric_and_nd_shapes() -> None:
@@ -351,7 +405,10 @@ def test_spectral_norms_parseval_and_metric_and_nd_shapes() -> None:
     assert norms_1d["energy_by_m"].shape == (ntrunc + 1,)
     np.testing.assert_allclose(norms_1d["rms"], gp_rms[0, 0], rtol=1.0e-13)
     np.testing.assert_allclose(
-        norms_1d["rms_by_n"], np.sqrt(norms_1d["energy_by_n"]), rtol=1.0e-14, atol=1.0e-14
+        norms_1d["rms_by_n"],
+        np.sqrt(norms_1d["energy_by_n"]),
+        rtol=1.0e-14,
+        atol=1.0e-14,
     )
     np.testing.assert_allclose(
         np.sum(norms_1d["energy_by_n"]), norms_1d["total_energy"], rtol=1.0e-14
@@ -359,14 +416,18 @@ def test_spectral_norms_parseval_and_metric_and_nd_shapes() -> None:
     np.testing.assert_allclose(
         np.sum(norms_1d["energy_by_m"]), norms_1d["total_energy"], rtol=1.0e-14
     )
-    np.testing.assert_allclose(norms_1d["rms"] ** 2, norms_1d["total_energy"], rtol=1.0e-14)
+    np.testing.assert_allclose(
+        norms_1d["rms"] ** 2, norms_1d["total_energy"], rtol=1.0e-14
+    )
 
     # 3. Kinetic energy metric `-rlapin[n]` matches global area-mean (u^2 + v^2).
     vor_s, div_s = _synthetic_vordiv(ntrunc, 2, dtype=np.float64)
     u, v = spectral_wind_synthesis(vor_s, div_s, grid=grid_name, ntrunc=ntrunc)
     u_rms = _grid_area_rms(u, grid_name)
     v_rms = _grid_area_rms(v, grid_name)
-    ke_metric = np.array([0.0] + [(RA * RA) / (n * (n + 1)) for n in range(1, ntrunc + 1)])
+    ke_metric = np.array(
+        [0.0] + [(RA * RA) / (n * (n + 1)) for n in range(1, ntrunc + 1)]
+    )
     ke_spec = (
         spectral_norms(vor_s, ntrunc=ntrunc, metric=ke_metric)["total_energy"]
         + spectral_norms(div_s, ntrunc=ntrunc, metric=ke_metric)["total_energy"]
@@ -394,15 +455,30 @@ def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:
     v_f32 = v_f64.astype(np.float32)
 
     dec_f64 = helmholtz_decomposition(
-        u_f64, v_f64, grid=grid_name, ntrunc=ntrunc, include_potentials=True, include_vordiv=True, include_ke=True
+        u_f64,
+        v_f64,
+        grid=grid_name,
+        ntrunc=ntrunc,
+        include_potentials=True,
+        include_vordiv=True,
+        include_ke=True,
     )
     dec_f32 = helmholtz_decomposition(
-        u_f32, v_f32, grid=grid_name, ntrunc=ntrunc, include_potentials=True, include_vordiv=True, include_ke=True
+        u_f32,
+        v_f32,
+        grid=grid_name,
+        ntrunc=ntrunc,
+        include_potentials=True,
+        include_vordiv=True,
+        include_ke=True,
     )
     for key in dec_f64:
         assert dec_f32[key].dtype == np.float32
         scale = max(float(np.max(np.abs(dec_f64[key]))), 1.0e-12)
-        rel = float(np.max(np.abs(dec_f32[key].astype(np.float64) - dec_f64[key]))) / scale
+        rel = (
+            float(np.max(np.abs(dec_f32[key].astype(np.float64) - dec_f64[key])))
+            / scale
+        )
         assert rel < 1.0e-5, f"{key}: f32 rel diff = {rel:.3e}"
 
     # Direct PyO3 F-contiguous safety check (zero transpose hazard).
@@ -424,15 +500,29 @@ def test_f32_f64_parity_and_fortran_contiguous_safety() -> None:
     np.testing.assert_array_equal(cs_f, cs_c)
 
     pg_c, cg_c = _fullpos_rs.streamfunction_velocity_potential(u_f64, v_f64, pl, ntrunc)
-    pg_f, cg_f = _fullpos_rs.streamfunction_velocity_potential(u_f_order, v_f_order, pl, ntrunc)
+    pg_f, cg_f = _fullpos_rs.streamfunction_velocity_potential(
+        u_f_order, v_f_order, pl, ntrunc
+    )
     np.testing.assert_array_equal(pg_f, pg_c)
     np.testing.assert_array_equal(cg_f, cg_c)
 
     hd_c = _fullpos_rs.helmholtz_decomposition(
-        u_f64, v_f64, pl, ntrunc, include_potentials=True, include_vordiv=True, include_ke=True
+        u_f64,
+        v_f64,
+        pl,
+        ntrunc,
+        include_potentials=True,
+        include_vordiv=True,
+        include_ke=True,
     )
     hd_f = _fullpos_rs.helmholtz_decomposition(
-        u_f_order, v_f_order, pl, ntrunc, include_potentials=True, include_vordiv=True, include_ke=True
+        u_f_order,
+        v_f_order,
+        pl,
+        ntrunc,
+        include_potentials=True,
+        include_vordiv=True,
+        include_ke=True,
     )
     for key in hd_c:
         np.testing.assert_array_equal(hd_f[key], hd_c[key])

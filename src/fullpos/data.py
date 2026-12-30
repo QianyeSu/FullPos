@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from .grids import GaussianGrid, RegularLatLonGrid, grid_latitudes, grid_longitudes, parse_grid
+from .grids import (
+    GaussianGrid,
+    RegularLatLonGrid,
+    grid_latitudes,
+    grid_longitudes,
+    parse_grid,
+)
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -122,33 +128,49 @@ def example_dataset(
         "latitude": (
             ("latitude",),
             lats,
-            {"standard_name": "latitude", "long_name": "Latitude", "units": "degrees_north"},
+            {
+                "standard_name": "latitude",
+                "long_name": "Latitude",
+                "units": "degrees_north",
+            },
         ),
         "longitude": (
             ("longitude",),
             lons,
-            {"standard_name": "longitude", "long_name": "Longitude", "units": "degrees_east"},
+            {
+                "standard_name": "longitude",
+                "long_name": "Longitude",
+                "units": "degrees_east",
+            },
         ),
     }
 
     if levels is not None:
         lev_arr = np.asarray(list(levels), dtype=np.float64)
         if lev_arr.ndim != 1 or lev_arr.size == 0:
-            raise ValueError("levels must be a non-empty 1D sequence of pressure levels in Pa")
+            raise ValueError(
+                "levels must be a non-empty 1D sequence of pressure levels in Pa"
+            )
         # Smooth vertical profile scaling with pressure relative to 1000 hPa
         p_norm = np.clip(lev_arr / 100_000.0, 0.01, 1.2)
-        t_vals = (t_2d[None, :, :] - 55.0 * (1.0 - p_norm[:, None, None] ** 0.286)).astype(dtype)
+        t_vals = (
+            t_2d[None, :, :] - 55.0 * (1.0 - p_norm[:, None, None] ** 0.286)
+        ).astype(dtype)
         u_vals = (u_2d[None, :, :] * (1.2 - 0.5 * p_norm[:, None, None])).astype(dtype)
         v_vals = (v_2d[None, :, :] * (1.1 - 0.3 * p_norm[:, None, None])).astype(dtype)
-        wave_vals = np.broadcast_to(wave_2d[None, :, :], (lev_arr.size, *wave_2d.shape)).astype(
-            dtype
-        )
+        wave_vals = np.broadcast_to(
+            wave_2d[None, :, :], (lev_arr.size, *wave_2d.shape)
+        ).astype(dtype)
         dims: tuple[str, ...] = ("level", "latitude", "longitude")
         coords = {
             "level": (
                 ("level",),
                 lev_arr,
-                {"standard_name": "air_pressure", "long_name": "Pressure level", "units": "Pa"},
+                {
+                    "standard_name": "air_pressure",
+                    "long_name": "Pressure level",
+                    "units": "Pa",
+                },
             ),
             **coords,
         }

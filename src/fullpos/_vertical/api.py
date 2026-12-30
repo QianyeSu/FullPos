@@ -27,19 +27,37 @@ _POINTWISE_METHODS = frozenset({"pointwise", "apache", "pp_chain"})
 
 @overload
 def vertical_interpolate(
-    values: xr.DataArray, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
+    values: xr.DataArray,
+    /,
+    *args: Any,
+    target: str,
+    method: str | None = None,
+    num_threads: int | None = None,
+    **kwargs: Any,
 ) -> xr.DataArray: ...
 
 
 @overload
 def vertical_interpolate(
-    values: xr.Dataset, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
+    values: xr.Dataset,
+    /,
+    *args: Any,
+    target: str,
+    method: str | None = None,
+    num_threads: int | None = None,
+    **kwargs: Any,
 ) -> xr.Dataset: ...
 
 
 @overload
 def vertical_interpolate(
-    values: np.ndarray, /, *args: Any, target: str, method: str | None = None, num_threads: int | None = None, **kwargs: Any
+    values: np.ndarray,
+    /,
+    *args: Any,
+    target: str,
+    method: str | None = None,
+    num_threads: int | None = None,
+    **kwargs: Any,
 ) -> np.ndarray: ...
 
 

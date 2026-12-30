@@ -65,7 +65,9 @@ def _make_sample_dataset(
     t_idx = times[:, None, None]
     lat_idx = np.arange(nlat)[None, :, None]
     lon_idx = np.arange(nlon)[None, None, :]
-    ps_vals = (92_000.0 + 9_000.0 * np.cos(0.4 * lat_idx + 0.3 * lon_idx) + 400.0 * t_idx).astype(dtype)
+    ps_vals = (
+        92_000.0 + 9_000.0 * np.cos(0.4 * lat_idx + 0.3 * lon_idx) + 400.0 * t_idx
+    ).astype(dtype)
     orog_vals = (np.maximum(0.0, 101_325.0 - ps_vals[0]) * 0.8).astype(dtype)
 
     sp = xr.DataArray(
@@ -87,22 +89,63 @@ def _make_sample_dataset(
     t4 = np.zeros((nt, 1, 1, 1), dtype=np.float64) + 0.1 * times[:, None, None, None]
     lat4 = np.arange(nlat, dtype=np.float64)[None, None, :, None]
     lon4 = np.arange(nlon, dtype=np.float64)[None, None, None, :]
-    t_vals = (210.0 + 78.0 * frac + 2.0 * np.sin(0.5 * lat4 + 0.3 * lon4) + t4).astype(dtype)
-    q_vals = (0.011 * (frac**3) * (1.0 + 0.1 * np.cos(0.4 * lon4) + 0.01 * lat4 + 0.01 * t4)).astype(dtype)
-    u_vals = (35.0 * (1.0 - frac) + 3.0 * np.cos(0.3 * lat4) + 0.5 * np.sin(0.2 * lon4) + 0.2 * t4).astype(dtype)
-    v_vals = (-8.0 * frac + 2.0 * np.sin(0.4 * lon4) + 0.3 * np.cos(0.3 * lat4) + 0.1 * t4).astype(dtype)
+    t_vals = (210.0 + 78.0 * frac + 2.0 * np.sin(0.5 * lat4 + 0.3 * lon4) + t4).astype(
+        dtype
+    )
+    q_vals = (
+        0.011 * (frac**3) * (1.0 + 0.1 * np.cos(0.4 * lon4) + 0.01 * lat4 + 0.01 * t4)
+    ).astype(dtype)
+    u_vals = (
+        35.0 * (1.0 - frac)
+        + 3.0 * np.cos(0.3 * lat4)
+        + 0.5 * np.sin(0.2 * lon4)
+        + 0.2 * t4
+    ).astype(dtype)
+    v_vals = (
+        -8.0 * frac + 2.0 * np.sin(0.4 * lon4) + 0.3 * np.cos(0.3 * lat4) + 0.1 * t4
+    ).astype(dtype)
     # Monotonic positive NH PV profile (top high -> bottom low)
-    pv_vals = (8.0e-6 * (1.0 - 0.9 * frac) + 0.2e-6 * np.sin(0.2 * lon4) + 0.05e-6 * lat4 + 0.0 * t4).astype(dtype)
+    pv_vals = (
+        8.0e-6 * (1.0 - 0.9 * frac)
+        + 0.2e-6 * np.sin(0.2 * lon4)
+        + 0.05e-6 * lat4
+        + 0.0 * t4
+    ).astype(dtype)
 
     coords_4d = {"time": times, "hybrid": hyb, "latitude": lats, "longitude": lons}
     common_attrs = {"GRIB_pv": pv_list}
 
     data_vars: dict[str, xr.DataArray] = {
-        "t": xr.DataArray(t_vals, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_4d, attrs={**common_attrs, "units": "K"}),
-        "q": xr.DataArray(q_vals, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_4d, attrs={**common_attrs, "units": "kg kg**-1"}),
-        "u": xr.DataArray(u_vals, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_4d, attrs={**common_attrs, "units": "m s**-1"}),
-        "v": xr.DataArray(v_vals, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_4d, attrs={**common_attrs, "units": "m s**-1"}),
-        "pv": xr.DataArray(pv_vals, dims=("time", "hybrid", "latitude", "longitude"), coords=coords_4d, attrs={**common_attrs, "units": "K m**2 kg**-1 s**-1"}),
+        "t": xr.DataArray(
+            t_vals,
+            dims=("time", "hybrid", "latitude", "longitude"),
+            coords=coords_4d,
+            attrs={**common_attrs, "units": "K"},
+        ),
+        "q": xr.DataArray(
+            q_vals,
+            dims=("time", "hybrid", "latitude", "longitude"),
+            coords=coords_4d,
+            attrs={**common_attrs, "units": "kg kg**-1"},
+        ),
+        "u": xr.DataArray(
+            u_vals,
+            dims=("time", "hybrid", "latitude", "longitude"),
+            coords=coords_4d,
+            attrs={**common_attrs, "units": "m s**-1"},
+        ),
+        "v": xr.DataArray(
+            v_vals,
+            dims=("time", "hybrid", "latitude", "longitude"),
+            coords=coords_4d,
+            attrs={**common_attrs, "units": "m s**-1"},
+        ),
+        "pv": xr.DataArray(
+            pv_vals,
+            dims=("time", "hybrid", "latitude", "longitude"),
+            coords=coords_4d,
+            attrs={**common_attrs, "units": "K m**2 kg**-1 s**-1"},
+        ),
     }
     if include_surface_z:
         data_vars["z"] = orog
@@ -137,7 +180,9 @@ def test_native_ppgeop_and_column_ppgeop_layouts_and_dtypes():
     levels = np.array([25000.0, 50000.0, 85000.0, 105000.0], dtype=np.float64)
 
     z_c = pressure_ppgeop(temp, ak, bk, ps, orog, levels, q, False)
-    z_f = pressure_ppgeop(np.asfortranarray(temp), ak, bk, ps, orog, levels, np.asfortranarray(q), False)
+    z_f = pressure_ppgeop(
+        np.asfortranarray(temp), ak, bk, ps, orog, levels, np.asfortranarray(q), False
+    )
     np.testing.assert_allclose(z_f, z_c, rtol=0.0, atol=1e-12)
 
     gh_c = pressure_ppgeop(temp, ak, bk, ps, orog, levels, q, True)
@@ -146,13 +191,22 @@ def test_native_ppgeop_and_column_ppgeop_layouts_and_dtypes():
     targets = np.broadcast_to(levels, (3, levels.size)).copy()
     z_col_c = column_pressure_ppgeop(temp, ak, bk, ps, orog, targets, q, False)
     z_col_f = column_pressure_ppgeop(
-        np.asfortranarray(temp), ak, bk, ps, orog, np.asfortranarray(targets), np.asfortranarray(q), False
+        np.asfortranarray(temp),
+        ak,
+        bk,
+        ps,
+        orog,
+        np.asfortranarray(targets),
+        np.asfortranarray(q),
+        False,
     )
     np.testing.assert_array_equal(z_col_c, z_c)
     np.testing.assert_array_equal(z_col_f, z_c)
 
     # f32 dispatch preserves float32 dtype and matches f64 closely
-    z_32 = pressure_ppgeop(temp.astype(np.float32), ak, bk, ps, orog, levels, q.astype(np.float32), False)
+    z_32 = pressure_ppgeop(
+        temp.astype(np.float32), ak, bk, ps, orog, levels, q.astype(np.float32), False
+    )
     assert z_32.dtype == np.float32
     np.testing.assert_allclose(z_32, z_c, rtol=1e-5, atol=1e-1)
 
@@ -169,7 +223,9 @@ def test_native_msl_and_gprh_bindings():
     assert msl[0] == ps[0]
     assert np.all(msl[1:] > ps[1:])
 
-    msl32 = diagnose_msl_pressure(ps.astype(np.float32), orog.astype(np.float32), ts.astype(np.float32))
+    msl32 = diagnose_msl_pressure(
+        ps.astype(np.float32), orog.astype(np.float32), ts.astype(np.float32)
+    )
     assert msl32.dtype == np.float32
     np.testing.assert_allclose(msl32, msl, rtol=0.0, atol=5e-2)
 
@@ -200,7 +256,16 @@ def test_native_msl_and_gprh_bindings():
     assert np.all((rh_hyb >= 0.0) & (rh_hyb <= 1.0))
 
     rh_hyb32 = diagnose_rh(
-        t_arr.astype(np.float32), q_arr.astype(np.float32), None, ak, bk, ps, False, True, 0.0, 1.0
+        t_arr.astype(np.float32),
+        q_arr.astype(np.float32),
+        None,
+        ak,
+        bk,
+        ps,
+        False,
+        True,
+        0.0,
+        1.0,
     )
     assert rh_hyb32.dtype == np.float32
     np.testing.assert_allclose(rh_hyb32, rh_hyb, rtol=0.0, atol=1e-6)
@@ -264,7 +329,9 @@ def test_diagnose_geopotential_hydrostatic_moist_lnsp_chunks_and_f32():
     dz_m = z_moist.isel(pressure=2).values - z_moist.isel(pressure=1).values
     dlnp_m = np.log(levels[2] / levels[1])
     np.testing.assert_allclose(dz_m / dlnp_m, -r_moist * 260.0, rtol=2e-3, atol=0.0)
-    assert np.all(z_moist.sel(pressure=40000.0).values > z_dry.sel(pressure=40000.0).values)
+    assert np.all(
+        z_moist.sel(pressure=40000.0).values > z_dry.sel(pressure=40000.0).values
+    )
 
     # lnsp equivalence and leading chunking equivalence
     lnsp = xr.apply_ufunc(np.log, sp).rename("lnsp")
@@ -277,7 +344,9 @@ def test_diagnose_geopotential_hydrostatic_moist_lnsp_chunks_and_f32():
         hybrid_coefficients=coeffs,
         chunks={"time": 1},
     )
-    np.testing.assert_allclose(z_lnsp_chunked.values, z_moist.values, rtol=0.0, atol=1e-9)
+    np.testing.assert_allclose(
+        z_lnsp_chunked.values, z_moist.values, rtol=0.0, atol=1e-9
+    )
 
     # f32 preservation
     z_32 = diagnose_geopotential(
@@ -387,10 +456,17 @@ def test_diagnose_relative_humidity_hybrid_pressure_ice_clip_and_percent():
     p_pa = np.array([30000.0, 50000.0, 85000.0, 100000.0])
     t_vals = np.array([235.0, 258.0, 278.0, 293.0])
     q_sat_m = np.array(
-        [_es_ecmwf(t, False) / (p * (RETV + 1.0) - RETV * _es_ecmwf(t, False)) for t, p in zip(t_vals, p_pa)]
+        [
+            _es_ecmwf(t, False) / (p * (RETV + 1.0) - RETV * _es_ecmwf(t, False))
+            for t, p in zip(t_vals, p_pa, strict=False)
+        ]
     )
-    t_pl = xr.DataArray(t_vals[:, None], dims=("pressure", "point"), coords={"pressure": p_pa})
-    q_pl = xr.DataArray(q_sat_m[:, None], dims=("pressure", "point"), coords={"pressure": p_pa})
+    t_pl = xr.DataArray(
+        t_vals[:, None], dims=("pressure", "point"), coords={"pressure": p_pa}
+    )
+    q_pl = xr.DataArray(
+        q_sat_m[:, None], dims=("pressure", "point"), coords={"pressure": p_pa}
+    )
 
     rh_sat = diagnose_relative_humidity(t_pl, q_pl, clip=False)
     np.testing.assert_allclose(rh_sat.values[:, 0], 1.0, rtol=0.0, atol=1e-13)
@@ -398,18 +474,30 @@ def test_diagnose_relative_humidity_hybrid_pressure_ice_clip_and_percent():
     # Mixed-phase vs water_only at cold -38 C (235 K): es_ice < es_water => rh_mixed > rh_water
     rh_water = diagnose_relative_humidity(t_pl, q_pl, water_only=True, clip=False)
     assert rh_sat.values[0, 0] > rh_water.values[0, 0] + 0.15
-    np.testing.assert_allclose(rh_sat.values[3, 0], rh_water.values[3, 0], rtol=0.0, atol=1e-14)
+    np.testing.assert_allclose(
+        rh_sat.values[3, 0], rh_water.values[3, 0], rtol=0.0, atol=1e-14
+    )
 
     # isobaricInhPa auto-conversion from hPa -> Pa
-    t_hpa = xr.DataArray(t_vals[:, None], dims=("isobaricInhPa", "point"), coords={"isobaricInhPa": p_pa / 100.0})
-    q_hpa = xr.DataArray(q_sat_m[:, None], dims=("isobaricInhPa", "point"), coords={"isobaricInhPa": p_pa / 100.0})
+    t_hpa = xr.DataArray(
+        t_vals[:, None],
+        dims=("isobaricInhPa", "point"),
+        coords={"isobaricInhPa": p_pa / 100.0},
+    )
+    q_hpa = xr.DataArray(
+        q_sat_m[:, None],
+        dims=("isobaricInhPa", "point"),
+        coords={"isobaricInhPa": p_pa / 100.0},
+    )
     rh_hpa = diagnose_relative_humidity(t_hpa, q_hpa, clip=False)
     np.testing.assert_allclose(rh_hpa.values, rh_sat.values, rtol=0.0, atol=1e-13)
 
     # Supersaturation unclipped vs clipped & percent=True
     rh_super = diagnose_relative_humidity(t_pl, 1.3 * q_pl, clip=False)
     assert np.all(rh_super.values > 1.25)
-    rh_clipped_pct = diagnose_relative_humidity(t_pl, 1.3 * q_pl, clip=True, percent=True)
+    rh_clipped_pct = diagnose_relative_humidity(
+        t_pl, 1.3 * q_pl, clip=True, percent=True
+    )
     assert rh_clipped_pct.attrs["units"] == "%"
     np.testing.assert_allclose(rh_clipped_pct.values, 100.0, rtol=0.0, atol=1e-12)
 
@@ -429,7 +517,9 @@ def test_diagnose_relative_humidity_hybrid_pressure_ice_clip_and_percent():
 
 
 def test_vertical_interpolate_pressure_derived_z_gh_r_rh_and_no_shadowing():
-    ds, sp, orog, coeffs = _make_sample_dataset(nlev=12, nt=2, nlat=3, nlon=4, include_surface_z=True)
+    ds, sp, orog, coeffs = _make_sample_dataset(
+        nlev=12, nt=2, nlat=3, nlon=4, include_surface_z=True
+    )
     p_levels = [30000.0, 50000.0, 85000.0]
 
     # Mixed source + derived (explicit orography_geopotential overrides 2D 'z' to diagnose 3D 'z'!)
@@ -446,7 +536,9 @@ def test_vertical_interpolate_pressure_derived_z_gh_r_rh_and_no_shadowing():
     assert out["t"].attrs["vertical_native_path"] == "APACHE"
     assert out["z"].attrs["vertical_native_path"] == "GPHPRE/GPGEO/PPGEOP"
     assert out["r"].attrs["vertical_native_path"] == "GPRH + PPINIT/PPFLEV/PPQ"
-    np.testing.assert_allclose(out["gh"].values, out["z"].values / RG, rtol=0.0, atol=1e-11)
+    np.testing.assert_allclose(
+        out["gh"].values, out["z"].values / RG, rtol=0.0, atol=1e-11
+    )
     np.testing.assert_array_equal(out["r"].values, out["rh"].values)
     assert np.all(np.isfinite(out["z"].values))
     assert np.all((out["r"].values >= 0.0) & (out["r"].values <= 1.0))
@@ -530,8 +622,13 @@ def test_vertical_interpolate_derived_across_all_other_targets():
     )
     assert set(out_th.data_vars) == {"t", "z", "gh", "r"}
     assert "potential_temperature" in out_th["z"].dims
-    np.testing.assert_allclose(out_th["gh"].values, out_th["z"].values / RG, rtol=0.0, atol=1e-11)
-    assert np.all(out_th["z"].isel(potential_temperature=1).values > out_th["z"].isel(potential_temperature=0).values)
+    np.testing.assert_allclose(
+        out_th["gh"].values, out_th["z"].values / RG, rtol=0.0, atol=1e-11
+    )
+    assert np.all(
+        out_th["z"].isel(potential_temperature=1).values
+        > out_th["z"].isel(potential_temperature=0).values
+    )
     assert np.all((out_th["r"].values >= 0.0) & (out_th["r"].values <= 1.0))
 
     # 2. temperature
@@ -546,8 +643,13 @@ def test_vertical_interpolate_derived_across_all_other_targets():
     )
     assert set(out_temp.data_vars) == {"q", "z", "gh", "rh"}
     assert "temperature" in out_temp["z"].dims
-    np.testing.assert_allclose(out_temp["gh"].values, out_temp["z"].values / RG, rtol=0.0, atol=1e-11)
-    assert np.all(out_temp["z"].isel(temperature=0).values > out_temp["z"].isel(temperature=1).values)
+    np.testing.assert_allclose(
+        out_temp["gh"].values, out_temp["z"].values / RG, rtol=0.0, atol=1e-11
+    )
+    assert np.all(
+        out_temp["z"].isel(temperature=0).values
+        > out_temp["z"].isel(temperature=1).values
+    )
 
     # 3. height_above_sea -> hydrostatic round-trip consistency: gh(height_above_sea=h) ≈ h!
     h_sea = [2000.0, 5000.0]
@@ -561,8 +663,12 @@ def test_vertical_interpolate_derived_across_all_other_targets():
         hybrid_coefficients=coeffs,
     )
     assert set(out_has.data_vars) == {"t", "z", "gh", "r"}
-    np.testing.assert_allclose(out_has["gh"].sel(height_above_sea=2000.0).values, 2000.0, rtol=0.0, atol=5.0)
-    np.testing.assert_allclose(out_has["gh"].sel(height_above_sea=5000.0).values, 5000.0, rtol=0.0, atol=5.0)
+    np.testing.assert_allclose(
+        out_has["gh"].sel(height_above_sea=2000.0).values, 2000.0, rtol=0.0, atol=5.0
+    )
+    np.testing.assert_allclose(
+        out_has["gh"].sel(height_above_sea=5000.0).values, 5000.0, rtol=0.0, atol=5.0
+    )
 
     # 4. height_above_orography & flight_level
     out_hao = vertical_interpolate(
@@ -590,7 +696,9 @@ def test_vertical_interpolate_derived_across_all_other_targets():
         orography_geopotential=orog,
         hybrid_coefficients=coeffs,
     )
-    np.testing.assert_allclose(out_fl["gh"].sel(flight_level=150).values, 150 * 30.48, rtol=0.0, atol=5.0)
+    np.testing.assert_allclose(
+        out_fl["gh"].sel(flight_level=150).values, 150 * 30.48, rtol=0.0, atol=5.0
+    )
 
     # 5. potential_vorticity
     out_pv = vertical_interpolate(
@@ -604,7 +712,9 @@ def test_vertical_interpolate_derived_across_all_other_targets():
     )
     assert set(out_pv.data_vars) == {"t", "z", "gh", "r"}
     assert "potential_vorticity" in out_pv["z"].dims
-    np.testing.assert_allclose(out_pv["gh"].values, out_pv["z"].values / RG, rtol=0.0, atol=1e-11)
+    np.testing.assert_allclose(
+        out_pv["gh"].values, out_pv["z"].values / RG, rtol=0.0, atol=1e-11
+    )
 
     # 6. model_level (CDCONF='M' identity copy for derived 'r' + PPGEOP 'z'/'gh')
     out_ml = vertical_interpolate(

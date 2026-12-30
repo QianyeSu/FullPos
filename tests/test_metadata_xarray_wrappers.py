@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 import xarray as xr
 
-import fullpos as fp
 from fullpos._physics._dispatch import preserve_coords
 from fullpos._vertical.streaming import (
     StreamingBudgetAccumulator,
@@ -193,7 +192,7 @@ def test_vector_cartesian_transforms_preserve_and_drop_attrs() -> None:
         assert "GRIB_paramId" not in comp.attrs
         assert "GRIB_shortName" not in comp.attrs
         assert "standard_name" not in comp.attrs
-        assert f"uv_to_cartesian_3d" in comp.attrs["history"]
+        assert "uv_to_cartesian_3d" in comp.attrs["history"]
         assert f"component={comp_name}" in comp.attrs["history"]
         assert "prior-step" in comp.attrs["history"]
 
@@ -217,7 +216,9 @@ def test_vector_cartesian_transforms_preserve_and_drop_attrs() -> None:
     assert v_no.attrs == {}
 
     # NumPy inputs keep NumPy return type and accept keep_attrs
-    vx_np, vy_np, vz_np = uv_to_cartesian_3d(u.values, v.values, grid=grid, keep_attrs=False)
+    vx_np, vy_np, vz_np = uv_to_cartesian_3d(
+        u.values, v.values, grid=grid, keep_attrs=False
+    )
     assert isinstance(vx_np, np.ndarray)
     u_np, v_np = cartesian_3d_to_uv(vx_np, vy_np, vz_np, grid=grid, keep_attrs=False)
     assert isinstance(u_np, np.ndarray)
@@ -396,7 +397,9 @@ def test_streaming_accumulators_and_finalize_budget_attrs() -> None:
     assert "StreamingBudgetAccumulator.finalize" in standalone_ds.attrs["history"]
     assert all(infer_source_grid(v) == grid for v in standalone_ds.data_vars.values())
 
-    standalone_no = finalize_budget(moments_ds, du, dv, as_xarray=True, keep_attrs=False)
+    standalone_no = finalize_budget(
+        moments_ds, du, dv, as_xarray=True, keep_attrs=False
+    )
     assert standalone_no.attrs == {}
     assert all(v.attrs == {} for v in standalone_no.data_vars.values())
 

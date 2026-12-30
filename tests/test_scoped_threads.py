@@ -78,7 +78,9 @@ def test_rust_scoped_thread_switching_and_validation() -> None:
             rs.set_scoped_threads(bad)
 
 
-def test_four_level_thread_precedence_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_four_level_thread_precedence_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import fullpos._fullpos_rs as rs
 
     monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
@@ -143,7 +145,9 @@ def test_four_level_thread_precedence_and_validation(monkeypatch: pytest.MonkeyP
             scoped_threads(bad)
 
 
-def test_nested_resource_budget_restores_on_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_nested_resource_budget_restores_on_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import fullpos._fullpos_rs as rs
 
     monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
@@ -201,7 +205,9 @@ def test_compute_entrypoints_with_num_threads_and_resource_budget(
     assert isinstance(f8, GaussianGrid)
     arr_g = rng.normal(size=(2, f16.nlat, f16.work_nlon))
     rg_spec = Regridder(f16, f8)
-    np.testing.assert_allclose(rg_spec(arr_g, num_threads=2), rg_spec(arr_g), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        rg_spec(arr_g, num_threads=2), rg_spec(arr_g), rtol=1e-12, atol=1e-12
+    )
 
     # 2. Spectral fit / synthesis / vordiv
     coeffs_ref = spectral_fit(arr_g, grid=f16)
@@ -231,13 +237,17 @@ def test_compute_entrypoints_with_num_threads_and_resource_budget(
         assert active_rayon_threads() == 2
         da_ci = column_integral(da_q, pressure=plev)
     np.testing.assert_allclose(da_ci.values, ci_ref, rtol=1e-12, atol=1e-12)
-    da_ci_stream = column_integral(da_q, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2)
+    da_ci_stream = column_integral(
+        da_q, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2
+    )
     np.testing.assert_allclose(da_ci_stream.values, ci_ref, rtol=1e-12, atol=1e-12)
 
     # 3b. column_cumsum, mass_streamfunction, vertical_velocity, StreamingBudgetAccumulator
     cs_ref = column_cumsum(da_q, pressure=plev)
     cs_2 = column_cumsum(da_q, pressure=plev, num_threads=2)
-    cs_stream = column_cumsum(da_q, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2)
+    cs_stream = column_cumsum(
+        da_q, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2
+    )
     np.testing.assert_allclose(cs_2.values, cs_ref.values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(cs_stream.values, cs_ref.values, rtol=1e-12, atol=1e-12)
 
@@ -247,13 +257,25 @@ def test_compute_entrypoints_with_num_threads_and_resource_budget(
         dims=("level", "latitude", "longitude"),
         coords={"level": plev},
     )
-    msf_ref = mass_streamfunction(da_v, grid=msf_grid, pressure=plev, target_pressures=plev)
-    msf_2 = mass_streamfunction(da_v, grid=msf_grid, pressure=plev, target_pressures=plev, num_threads=2)
+    msf_ref = mass_streamfunction(
+        da_v, grid=msf_grid, pressure=plev, target_pressures=plev
+    )
+    msf_2 = mass_streamfunction(
+        da_v, grid=msf_grid, pressure=plev, target_pressures=plev, num_threads=2
+    )
     msf_stream = mass_streamfunction(
-        da_v, grid=msf_grid, pressure=plev, target_pressures=plev, chunks={"level": 2}, auto_stream=True, num_threads=2
+        da_v,
+        grid=msf_grid,
+        pressure=plev,
+        target_pressures=plev,
+        chunks={"level": 2},
+        auto_stream=True,
+        num_threads=2,
     )
     np.testing.assert_allclose(msf_2.values, msf_ref.values, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(msf_stream.values, msf_ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        msf_stream.values, msf_ref.values, rtol=1e-12, atol=1e-12
+    )
 
     div_da = xr.DataArray(
         rng.normal(size=(2, plev.size, 8)),
@@ -262,7 +284,9 @@ def test_compute_entrypoints_with_num_threads_and_resource_budget(
     )
     vv_ref = vertical_velocity(div_da, pressure=plev)
     vv_2 = vertical_velocity(div_da, pressure=plev, num_threads=2)
-    vv_stream = vertical_velocity(div_da, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2)
+    vv_stream = vertical_velocity(
+        div_da, pressure=plev, chunks={"level": 2}, auto_stream=True, num_threads=2
+    )
     np.testing.assert_allclose(vv_2.values, vv_ref.values, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(vv_stream.values, vv_ref.values, rtol=1e-12, atol=1e-12)
 
@@ -288,7 +312,9 @@ def test_compute_entrypoints_with_num_threads_and_resource_budget(
         acc_scoped.update(0, 2, u_b[:, :2], v_b[:, :2], q_b[:, :2], t_b[:, :2])
         bud_scoped = acc_scoped.finalize_budget(du_b, dv_b, consume=True)
     for key in bud_ref:
-        np.testing.assert_allclose(bud_scoped[key], bud_ref[key], rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(
+            bud_scoped[key], bud_ref[key], rtol=1e-12, atol=1e-12
+        )
 
     # 3c. Regridder vector and cubed-sphere conservative under scoped threads / num_threads=2
     u_ll = rng.normal(size=(2, src_ll.nlat, src_ll.nlon))
@@ -303,7 +329,9 @@ def test_compute_entrypoints_with_num_threads_and_resource_budget(
     cs_src = cubed_sphere_grid(4)
     rg_cs = Regridder(cs_src, tgt_ll, method="conservative")
     cs_vals = rng.normal(size=(2, 6, 4, 4))
-    np.testing.assert_allclose(rg_cs(cs_vals, num_threads=2), rg_cs(cs_vals), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        rg_cs(cs_vals, num_threads=2), rg_cs(cs_vals), rtol=1e-12, atol=1e-12
+    )
 
     # 4. stream_regrid & regrid_zarr
     f4 = parse_grid("F4")
@@ -317,19 +345,29 @@ def test_compute_entrypoints_with_num_threads_and_resource_budget(
         name="t",
     )
     streamed_ref = stream_regrid(da_stream, target_grid=tgt_ll, method="bilinear")
-    streamed_2 = stream_regrid(da_stream, target_grid=tgt_ll, method="bilinear", num_threads=2)
-    np.testing.assert_allclose(streamed_2.values, streamed_ref.values, rtol=1e-12, atol=1e-12)
+    streamed_2 = stream_regrid(
+        da_stream, target_grid=tgt_ll, method="bilinear", num_threads=2
+    )
+    np.testing.assert_allclose(
+        streamed_2.values, streamed_ref.values, rtol=1e-12, atol=1e-12
+    )
 
     zarr = pytest.importorskip("zarr")
     assert zarr is not None
     src_store = tmp_path / "src.zarr"
     dst_store = tmp_path / "dst.zarr"
     da_stream.to_dataset().to_zarr(src_store, mode="w")
-    out_ds = regrid_zarr(src_store, dst_store, target_grid=tgt_ll, method="bilinear", num_threads=2)
-    np.testing.assert_allclose(out_ds["t"].values, streamed_ref.values, rtol=1e-12, atol=1e-12)
+    out_ds = regrid_zarr(
+        src_store, dst_store, target_grid=tgt_ll, method="bilinear", num_threads=2
+    )
+    np.testing.assert_allclose(
+        out_ds["t"].values, streamed_ref.values, rtol=1e-12, atol=1e-12
+    )
 
 
-def test_asyncio_and_worker_thread_contextvar_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_asyncio_and_worker_thread_contextvar_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import fullpos._fullpos_rs as rs
 
     monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
@@ -412,7 +450,9 @@ def test_newly_converted_rust_modules_respect_scoped_threads(
     # 4. ocean
     ocean_t = rng.uniform(5.0, 20.0, size=(3, 4))
     ocean_z_src = np.array([5.0, 50.0, 200.0], dtype=np.float64)
-    ocean_da = xr.DataArray(ocean_t, dims=("depth", "col"), coords={"depth": ocean_z_src})
+    ocean_da = xr.DataArray(
+        ocean_t, dims=("depth", "col"), coords={"depth": ocean_z_src}
+    )
     # 5. ocean_cgrid
     ny_c, nx_c = 6, 8
     lat_1d = np.linspace(-20.0, 20.0, ny_c)
@@ -428,7 +468,10 @@ def test_newly_converted_rust_modules_respect_scoped_threads(
     da_nabla = xr.DataArray(
         rng.normal(size=(f4.nlat, f4.work_nlon)),
         dims=("latitude", "longitude"),
-        coords={"latitude": gaussian_latitudes(f4.nlat), "longitude": regular_longitudes(f4.work_nlon)},
+        coords={
+            "latitude": gaussian_latitudes(f4.nlat),
+            "longitude": regular_longitudes(f4.work_nlon),
+        },
     )
     # 8. remap_927
     ak = np.array([0.0, 20000.0, 25000.0, 0.0], dtype=np.float64)
@@ -467,7 +510,9 @@ def test_newly_converted_rust_modules_respect_scoped_threads(
     ref_927 = rs.fpps_terrain_ps(t_927, ak, bk, ps_927, oro1, oro2)
     ref_vr = vertical_conservative_remap(q_vr, ph_src, ph_tgt, axis=-1)
     ref_fct = rs.caas_filter_batch(caas_in)
-    ref_gb = gridbox_statistics(da_gb, source_grid=f4, target_grid="LL45.0", stat="mean")
+    ref_gb = gridbox_statistics(
+        da_gb, source_grid=f4, target_grid="LL45.0", stat="mean"
+    )
     ref_lam = lam_extend_ezone(lam_in, e_width=(4, 4))
     ref_frame = rs.frame_mask_2d(frame_in, 1)
     ref_csr = rs.coo_1based_to_csr(row_1, col_1, w_1, 2, 2)
@@ -477,10 +522,20 @@ def test_newly_converted_rust_modules_respect_scoped_threads(
         assert rs.active_rayon_threads() == 2
 
         np.testing.assert_allclose(rs.wrap_longitudes(lons_in, 0.0), ref_area)
-        np.testing.assert_allclose(schmidt_spectral_fit(sch_in, grid=f4, ntrunc=4), ref_schmidt)
+        np.testing.assert_allclose(
+            schmidt_spectral_fit(sch_in, grid=f4, ntrunc=4), ref_schmidt
+        )
         np.testing.assert_allclose(
             rs.sl3d_interpolate_pressure(
-                sl_data, nloen, src_lats_rad, 0.0, False, sl_lev, sl_qlat, sl_qlon, sl_qlev
+                sl_data,
+                nloen,
+                src_lats_rad,
+                0.0,
+                False,
+                sl_lev,
+                sl_qlat,
+                sl_qlon,
+                sl_qlev,
             ),
             ref_sl3d,
         )
@@ -488,7 +543,9 @@ def test_newly_converted_rust_modules_respect_scoped_threads(
             ocean_vertical_interpolate(ocean_da, levels=[25.0, 100.0], axis=0).values,
             ref_ocean.values,
         )
-        np.testing.assert_allclose(cgrid_divergence(u_c, v_c, cg, num_threads=2), ref_cgrid)
+        np.testing.assert_allclose(
+            cgrid_divergence(u_c, v_c, cg, num_threads=2), ref_cgrid
+        )
         np.testing.assert_allclose(diagnose_wind_gust(u10, v10), ref_weather)
         gx_2, gy_2 = nabla_gradient(da_nabla, source_grid=f4)
         np.testing.assert_allclose(gx_2.values, ref_nabla_x.values)
@@ -497,11 +554,14 @@ def test_newly_converted_rust_modules_respect_scoped_threads(
             rs.fpps_terrain_ps(t_927, ak, bk, ps_927, oro1, oro2), ref_927
         )
         np.testing.assert_allclose(
-            vertical_conservative_remap(q_vr, ph_src, ph_tgt, axis=-1, num_threads=2), ref_vr
+            vertical_conservative_remap(q_vr, ph_src, ph_tgt, axis=-1, num_threads=2),
+            ref_vr,
         )
         np.testing.assert_allclose(rs.caas_filter_batch(caas_in), ref_fct)
         np.testing.assert_allclose(
-            gridbox_statistics(da_gb, source_grid=f4, target_grid="LL45.0", stat="mean").values,
+            gridbox_statistics(
+                da_gb, source_grid=f4, target_grid="LL45.0", stat="mean"
+            ).values,
             ref_gb.values,
         )
         np.testing.assert_allclose(lam_extend_ezone(lam_in, e_width=(4, 4)), ref_lam)

@@ -8,9 +8,17 @@ from typing import Any, Literal
 import numpy as np
 
 from .._grid_utils import _chunk_slices
-from .._resource_budget import OperatorCostProfile, resolve_slab_chunk_size, scoped_threads
+from .._resource_budget import (
+    OperatorCostProfile,
+    resolve_slab_chunk_size,
+    scoped_threads,
+)
 from .._xarray_compat import is_dask_array
-from .profiles import expand_profile_to_coefficients, fpfilter_profile, infer_ntrunc_from_nspec2
+from .profiles import (
+    expand_profile_to_coefficients,
+    fpfilter_profile,
+    infer_ntrunc_from_nspec2,
+)
 
 
 @dataclass(frozen=True)
@@ -144,7 +152,9 @@ class SpectralFilter:
             raise ValueError("axis is out of bounds")
         if arr.shape[coeff_axis] != self.nspec2:
             actual = infer_ntrunc_from_nspec2(arr.shape[coeff_axis])
-            raise ValueError(f"filter is T{self.ntrunc}, but coefficients are T{actual}")
+            raise ValueError(
+                f"filter is T{self.ntrunc}, but coefficients are T{actual}"
+            )
 
         lead_dims = tuple(s for i, s in enumerate(arr.shape) if i != coeff_axis)
         nfields = 1 if not lead_dims else int(np.prod(lead_dims))
@@ -182,7 +192,9 @@ class SpectralFilter:
                 for start, stop in _chunk_slices(arr.shape[0], eff_chunk_size):
                     np.multiply(arr[start:stop], weights_bc, out=out[start:stop])
                 return out
-            moved = arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
+            moved = (
+                arr if coeff_axis == arr.ndim - 1 else np.moveaxis(arr, coeff_axis, -1)
+            )
             moved_lead = moved.shape[:-1]
             out_moved = np.empty(moved.shape, dtype=out_dtype)
             out_flat = out_moved.reshape((nfields, self.nspec2))
@@ -198,7 +210,11 @@ class SpectralFilter:
                             weights_ro,
                             out=out_flat[start + idx_i],
                         )
-            return out_moved if coeff_axis == arr.ndim - 1 else np.moveaxis(out_moved, -1, coeff_axis)
+            return (
+                out_moved
+                if coeff_axis == arr.ndim - 1
+                else np.moveaxis(out_moved, -1, coeff_axis)
+            )
 
     def apply(
         self,

@@ -213,10 +213,14 @@ def _interpolate_to_height(
         selected = request.variables or tuple(str(k) for k in values.data_vars)
 
         def _derive_geopotential(name: str, cache: TargetPressureCache) -> xr.DataArray:
-            def _geop_tp(sel: dict[str, slice], _t: Any, _ps: Any, _q: Any, _o: Any) -> np.ndarray:
+            def _geop_tp(
+                sel: dict[str, slice], _t: Any, _ps: Any, _q: Any, _o: Any
+            ) -> np.ndarray:
                 return cache.get_or_compute(
                     sel,
-                    lambda: _height_target_pressures(request=request, selection=sel, constants=tc),
+                    lambda: _height_target_pressures(
+                        request=request, selection=sel, constants=tc
+                    ),
                 )
 
             lazy_spec, lazy_aux = _lazy_target_args(request, tc)
@@ -392,11 +396,17 @@ def _prepare_height_request(
     specific_humidity=None,
 ) -> HeightTargetRequest:
     """Normalize height-target inputs into the Python request for native FULLPOS."""
-    if target_name not in {"height_above_orography", "height_above_sea", "flight_level"}:
+    if target_name not in {
+        "height_above_orography",
+        "height_above_sea",
+        "flight_level",
+    }:
         raise ValueError(f"unsupported height target {target_name!r}")
     if target_name == "flight_level":
         normalized_levels = _normalize_flight_levels(levels)
-        normalized_target_levels_m = np.asarray(target_levels_m, dtype=np.float64).reshape(-1)
+        normalized_target_levels_m = np.asarray(
+            target_levels_m, dtype=np.float64
+        ).reshape(-1)
     else:
         normalized_levels = _normalize_height_levels(levels)
         normalized_target_levels_m = (
@@ -424,7 +434,9 @@ def _prepare_height_request(
         hybrid_coefficients=hybrid_coefficients,
         surface_pressure=surface_pressure,
     )
-    temp = _resolve_temperature(values, reference, temperature=temperature, chunks=chunks)
+    temp = _resolve_temperature(
+        values, reference, temperature=temperature, chunks=chunks
+    )
     orog = _resolve_orography_geopotential(
         values,
         reference,
@@ -474,7 +486,9 @@ def _normalize_height_levels(levels) -> np.ndarray:
 
 def _normalize_flight_levels(levels) -> np.ndarray:
     """Normalize flight-level numbers before conversion to metres."""
-    return _normalize_nonnegative_levels(levels, label="flight-level", noun="target level")
+    return _normalize_nonnegative_levels(
+        levels, label="flight-level", noun="target level"
+    )
 
 
 def _resolve_orography_geopotential(
@@ -487,7 +501,16 @@ def _resolve_orography_geopotential(
     """Resolve the surface geopotential needed by native height targets."""
     if orography_geopotential is None:
         if is_dataset(values):
-            for name in ("orography_geopotential", "surface_geopotential", "z", "fis", "phis", "PHIS", "geopotential", "orog"):
+            for name in (
+                "orography_geopotential",
+                "surface_geopotential",
+                "z",
+                "fis",
+                "phis",
+                "PHIS",
+                "geopotential",
+                "orog",
+            ):
                 if name in values and _find_hybrid_dim(values[name]) is None:
                     orography_geopotential = values[name]
                     break
@@ -523,17 +546,25 @@ def _resolve_specific_humidity(
         q_name = _find_prognostic_var(values, ("q", "Q", "hus", "specific_humidity"))
         if q_name is not None:
             specific_humidity = values[q_name]
-        elif is_dataarray(values) and str(values.name or "").lower() in {"q", "specific_humidity", "hus"}:
+        elif is_dataarray(values) and str(values.name or "").lower() in {
+            "q",
+            "specific_humidity",
+            "hus",
+        }:
             specific_humidity = values
         else:
             return None
     if not is_dataarray(specific_humidity):
         raise TypeError("specific_humidity must be an xarray.DataArray")
-    validate_hybrid_data_array(specific_humidity, chunks=chunks, variable_name="specific_humidity")
+    validate_hybrid_data_array(
+        specific_humidity, chunks=chunks, variable_name="specific_humidity"
+    )
     if specific_humidity.dims != reference.dims or not shapes_equal(
         specific_humidity.shape, reference.shape
     ):
-        raise ValueError("specific_humidity must have the same dimensions and shape as the interpolated fields")
+        raise ValueError(
+            "specific_humidity must have the same dimensions and shape as the interpolated fields"
+        )
     validate_same_coords(reference, specific_humidity)
     specific_humidity, _ = convert_to_si(
         specific_humidity,
@@ -559,7 +590,12 @@ def _align_surface_like(
         )
     aligned = field
     for dim in field.dims:
-        if dim in template.coords and dim in aligned.coords and template.coords[dim].ndim == 1 and aligned.coords[dim].ndim == 1:
+        if (
+            dim in template.coords
+            and dim in aligned.coords
+            and template.coords[dim].ndim == 1
+            and aligned.coords[dim].ndim == 1
+        ):
             tv = template.coords[dim].values
             av = aligned.coords[dim].values
             same_coord = (
@@ -574,7 +610,9 @@ def _align_surface_like(
                 try:
                     aligned = aligned.sel({dim: template.coords[dim]})
                 except Exception as exc:
-                    raise ValueError(f"{field_name} coordinate {dim!r} does not cover the input field") from exc
+                    raise ValueError(
+                        f"{field_name} coordinate {dim!r} does not cover the input field"
+                    ) from exc
         elif not dim_sizes_equal(aligned.sizes[dim], template.sizes[dim]):
             raise ValueError(
                 f"{field_name} dimension {dim!r} has size {aligned.sizes[dim]}, expected {template.sizes[dim]}"

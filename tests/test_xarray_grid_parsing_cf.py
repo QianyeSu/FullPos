@@ -27,7 +27,6 @@ from fullpos.grids import (
 from fullpos.interpolation._grid_utils import _target_horiz_vars
 from fullpos.metadata import infer_source_grid, resolve_source_grid, resolve_target_grid
 
-
 # ---------------------------------------------------------------------------
 # 1. Classification of 180x360, 360x720, 720x1440, odd-lat, regional, Gaussian
 # ---------------------------------------------------------------------------
@@ -128,10 +127,26 @@ def test_curvilinear_2d_and_unstructured_1d_inference() -> None:
     ds_curv = xr.Dataset(
         {"sst": (("y", "x"), np.ones((8, 10), dtype=np.float64))},
         coords={
-            "y": ("y", y * 1000.0, {"axis": "Y", "units": "m", "standard_name": "projection_y_coordinate"}),
-            "x": ("x", x * 1000.0, {"axis": "X", "units": "m", "standard_name": "projection_x_coordinate"}),
-            "nav_lat": (("y", "x"), lat2d, {"standard_name": "latitude", "units": "degrees_north"}),
-            "nav_lon": (("y", "x"), lon2d, {"standard_name": "longitude", "units": "degrees_east"}),
+            "y": (
+                "y",
+                y * 1000.0,
+                {"axis": "Y", "units": "m", "standard_name": "projection_y_coordinate"},
+            ),
+            "x": (
+                "x",
+                x * 1000.0,
+                {"axis": "X", "units": "m", "standard_name": "projection_x_coordinate"},
+            ),
+            "nav_lat": (
+                ("y", "x"),
+                lat2d,
+                {"standard_name": "latitude", "units": "degrees_north"},
+            ),
+            "nav_lon": (
+                ("y", "x"),
+                lon2d,
+                {"standard_name": "longitude", "units": "degrees_east"},
+            ),
         },
     )
     g_curv = parse_grid(ds_curv)
@@ -288,8 +303,16 @@ def test_projected_cf_grid_mapping_without_2d_latlon_raises_explicit_error() -> 
             ),
         },
         coords={
-            "y": ("y", y, {"standard_name": "projection_y_coordinate", "units": "m", "axis": "Y"}),
-            "x": ("x", x, {"standard_name": "projection_x_coordinate", "units": "m", "axis": "X"}),
+            "y": (
+                "y",
+                y,
+                {"standard_name": "projection_y_coordinate", "units": "m", "axis": "Y"},
+            ),
+            "x": (
+                "x",
+                x,
+                {"standard_name": "projection_x_coordinate", "units": "m", "axis": "X"},
+            ),
         },
     )
     with pytest.raises(ValueError, match="ProjectedGrid"):
@@ -311,8 +334,16 @@ def test_horizontal_interpolate_non_dimension_1d_cf_coords_on_yx() -> None:
         coords={
             "y": np.arange(lats.size),
             "x": np.arange(lons.size),
-            "lat_geo": ("y", lats, {"standard_name": "latitude", "units": "degrees_north"}),
-            "lon_geo": ("x", lons, {"standard_name": "longitude", "units": "degrees_east"}),
+            "lat_geo": (
+                "y",
+                lats,
+                {"standard_name": "latitude", "units": "degrees_north"},
+            ),
+            "lon_geo": (
+                "x",
+                lons,
+                {"standard_name": "longitude", "units": "degrees_east"},
+            ),
         },
     )
     # Case 2: non-dimension 1D CF coords without y/x index coords
@@ -320,8 +351,16 @@ def test_horizontal_interpolate_non_dimension_1d_cf_coords_on_yx() -> None:
         field,
         dims=("y", "x"),
         coords={
-            "lat_geo": ("y", lats, {"standard_name": "latitude", "units": "degrees_north"}),
-            "lon_geo": ("x", lons, {"standard_name": "longitude", "units": "degrees_east"}),
+            "lat_geo": (
+                "y",
+                lats,
+                {"standard_name": "latitude", "units": "degrees_north"},
+            ),
+            "lon_geo": (
+                "x",
+                lons,
+                {"standard_name": "longitude", "units": "degrees_east"},
+            ),
         },
     )
     # Reference on standard (latitude, longitude) dims
@@ -338,11 +377,17 @@ def test_horizontal_interpolate_non_dimension_1d_cf_coords_on_yx() -> None:
         }
     )
     out_ref = horizontal_interpolate(da_ref, target_grid=tgt, method="bilinear")
-    out_with_idx = horizontal_interpolate(da_with_idx, target_grid=tgt, method="bilinear")
+    out_with_idx = horizontal_interpolate(
+        da_with_idx, target_grid=tgt, method="bilinear"
+    )
     out_no_idx = horizontal_interpolate(da_no_idx, target_grid=tgt, method="bilinear")
 
-    np.testing.assert_allclose(out_with_idx.values, out_ref.values, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(out_no_idx.values, out_ref.values, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        out_with_idx.values, out_ref.values, rtol=1e-12, atol=1e-12
+    )
+    np.testing.assert_allclose(
+        out_no_idx.values, out_ref.values, rtol=1e-12, atol=1e-12
+    )
     _assert_cf_latlon_attrs(out_with_idx)
     _assert_cf_latlon_attrs(out_no_idx)
 
@@ -390,8 +435,12 @@ def test_end_to_end_regridder_and_regrid_regular_and_irregular() -> None:
     np.testing.assert_allclose(out_regrid.values, out_rg.values, rtol=1e-12, atol=1e-12)
     _assert_cf_latlon_attrs(out_regrid)
 
-    rg_from_da = Regridder.from_dataarray(da_in, target_grid=ds_out_reg, method="bilinear")
-    rg_from_ds = Regridder.from_dataset(ds_in, target_grid=ds_out_reg, method="bilinear")
+    rg_from_da = Regridder.from_dataarray(
+        da_in, target_grid=ds_out_reg, method="bilinear"
+    )
+    rg_from_ds = Regridder.from_dataset(
+        ds_in, target_grid=ds_out_reg, method="bilinear"
+    )
     assert rg_from_da.source_grid == rg.source_grid
     assert rg_from_ds.target_grid == rg.target_grid
     out_ds = rg_from_ds(ds_in)
@@ -438,7 +487,9 @@ def test_end_to_end_gaussian_curvilinear_and_unstructured_xarray_targets() -> No
     _assert_cf_latlon_attrs(out_f16)
 
     # Curvilinear 2D target & source
-    curv_lon, curv_lat = np.meshgrid(np.linspace(10.0, 80.0, 8), np.linspace(10.0, 50.0, 6))
+    curv_lon, curv_lat = np.meshgrid(
+        np.linspace(10.0, 80.0, 8), np.linspace(10.0, 50.0, 6)
+    )
     curv_lat = curv_lat + 0.5 * np.sin(np.deg2rad(curv_lon))
     ds_curv = xr.Dataset(
         coords={

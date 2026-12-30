@@ -321,7 +321,15 @@ def _compile_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy50r1_cp_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -347,15 +355,37 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
     lib.cy50r1_dprecips_xfu_c.restype = None
 
     lib.cy50r1_ac_cloud_model_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
         *([c_dp] * 16),
     ]
     lib.cy50r1_ac_cloud_model_c.restype = None
 
     lib.cy50r1_ac_cloud_model2_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_ip, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
         *([c_dp] * 18),
     ]
     lib.cy50r1_ac_cloud_model2_c.restype = None
@@ -504,7 +534,16 @@ def _build_dprecips_xfu_case(lib: ctypes.CDLL) -> dict[str, Any]:
 
 
 def _cloud_profile_inputs() -> tuple[
-    int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+    int,
+    int,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
 ]:
     nlev, ncol = 6, 5
     paprsf = _f64(
@@ -714,7 +753,9 @@ def _build_ac_cloud_model2_case(lib: ctypes.CDLL) -> dict[str, Any]:
 
 
 def _compiler_env(fc: str) -> str:
-    proc = subprocess.run([fc, "--version"], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [fc, "--version"], capture_output=True, text=True, check=False
+    )
     first_line = proc.stdout.splitlines()[0].strip() if proc.stdout else fc
     return f"{first_line} (-O2 -fPIC, JPRB=REAL64)"
 

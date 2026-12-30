@@ -29,9 +29,9 @@ from fullpos import (
     ThermodynamicConstants,
     horizontal_interpolate,
     regular_latlon_grid,
+    spectral as spectral_mod,
     spectral_filter_fused,
 )
-from fullpos import spectral as spectral_mod
 from fullpos.errors import format_error_message
 from fullpos.filters import spectral as filter_spectral_mod
 from fullpos.grids import (
@@ -155,23 +155,33 @@ def test_pyo3_error_mapping_and_builtin_catch() -> None:
     assert isinstance(num_exc.value, (FullposError, RuntimeError))
 
     # NotImplemented -> FullposNotImplementedError (and NotImplementedError)
-    acc = StreamingColumnIntegralAccumulator.full_pressure_chunked("ivt", ncol=2, nlev=3)
-    with pytest.raises(FullposNotImplementedError, match="not yet implemented") as ni_exc:
+    acc = StreamingColumnIntegralAccumulator.full_pressure_chunked(
+        "ivt", ncol=2, nlev=3
+    )
+    with pytest.raises(
+        FullposNotImplementedError, match="not yet implemented"
+    ) as ni_exc:
         acc.update_ivt(
             0,
             2,
             np.ones((2, 2), dtype=np.float64),
             np.ones((2, 2), dtype=np.float64),
             np.ones((2, 2), dtype=np.float64),
-            p_chunk=np.array([[10000.0, 10000.0], [50000.0, 50000.0]], dtype=np.float64),
+            p_chunk=np.array(
+                [[10000.0, 10000.0], [50000.0, 50000.0]], dtype=np.float64
+            ),
         )
     assert isinstance(ni_exc.value, (FullposError, NotImplementedError))
 
     # Migrated FFI helpers: ensure_int_1d_obj (ndim & dtype), borrow_mut_c_array, ndim checks
     with pytest.raises(FullposDimensionError, match="must be a 1D array"):
-        _fullpos_rs.fit(np.zeros(64, dtype=np.float64), np.zeros((2, 2), dtype=np.int64), 3)
+        _fullpos_rs.fit(
+            np.zeros(64, dtype=np.float64), np.zeros((2, 2), dtype=np.int64), 3
+        )
     with pytest.raises(FullposArgumentError, match="must be an integer array"):
-        _fullpos_rs.fit(np.zeros(64, dtype=np.float64), np.array([12.0, 20.0, 20.0, 12.0]), 3)
+        _fullpos_rs.fit(
+            np.zeros(64, dtype=np.float64), np.array([12.0, 20.0, 20.0, 12.0]), 3
+        )
     with pytest.raises(FullposArgumentError, match="C-contiguous"):
         _fullpos_rs.synthesis_into(
             np.zeros(20, dtype=np.float64),
@@ -245,7 +255,11 @@ def test_python_validators_raise_typed_errors_with_hints() -> None:
         Regridder("O4", "O8", method="linear", bogus_kwarg=1)
 
     # _physics/_dispatch.py
-    from fullpos._physics._dispatch import _normalize_axis, _resolve_column_primary, _validate_integer_cast
+    from fullpos._physics._dispatch import (
+        _normalize_axis,
+        _resolve_column_primary,
+        _validate_integer_cast,
+    )
 
     with pytest.raises(FullposTypeError, match="Hint:"):
         _validate_integer_cast(np.array([1.5]), np.dtype(np.uint8))
@@ -254,7 +268,9 @@ def test_python_validators_raise_typed_errors_with_hints() -> None:
     with pytest.raises(FullposArgumentError, match="Hint:"):
         _normalize_axis(5, 2)
     with pytest.raises(FullposTypeError, match="Hint:"):
-        _resolve_column_primary(xr.Dataset(), vertical_dim=None, axis=0, operator="test_op")
+        _resolve_column_primary(
+            xr.Dataset(), vertical_dim=None, axis=0, operator="test_op"
+        )
 
     # xarray_accessor.py
     fullpos.register_xarray_accessor()
@@ -321,7 +337,9 @@ def test_error_imports_preserve_lazy_startup() -> None:
         FullposNotImplementedError("not implemented yet"),
     ],
 )
-def test_call_ectrans_tracked_passes_through_caller_errors(caller_exc: Exception) -> None:
+def test_call_ectrans_tracked_passes_through_caller_errors(
+    caller_exc: Exception,
+) -> None:
     spectral_mod._call_ectrans_tracked(lambda: None, err_msg="init")
 
     def _fail() -> None:
@@ -422,7 +440,9 @@ def test_fused_spectral_filter_propagates_caller_errors_and_wraps_backend_errors
     # 1. Native invalid grid raises FullposGridError directly on spectral_filter_fused
     bad_grid = classic_reduced_grid_from_pl(2, [20, 6, 6, 20])
     with pytest.raises(FullposGridError, match="non-decreasing"):
-        spectral_filter_fused(np.zeros(bad_grid.size, dtype=np.float64), grid=bad_grid, ntrunc=3)
+        spectral_filter_fused(
+            np.zeros(bad_grid.size, dtype=np.float64), grid=bad_grid, ntrunc=3
+        )
 
     # 2. Caller TypeError / NumericalError / direct BackendError pass through unwrapped
     def _raise_type_error(*_args: object, **_kwargs: object) -> object:

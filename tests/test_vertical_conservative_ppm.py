@@ -32,9 +32,43 @@ def _era5_37p_levels() -> np.ndarray:
     """Standard 37 ERA5 pressure levels in Pa (ascending top-to-bottom)."""
     hpa = np.array(
         [
-            1, 2, 3, 5, 7, 10, 20, 30, 50, 70, 100, 125, 150, 175, 200, 225,
-            250, 300, 350, 400, 450, 500, 550, 600, 650, 700, 750, 775, 800,
-            825, 850, 875, 900, 925, 950, 975, 1000,
+            1,
+            2,
+            3,
+            5,
+            7,
+            10,
+            20,
+            30,
+            50,
+            70,
+            100,
+            125,
+            150,
+            175,
+            200,
+            225,
+            250,
+            300,
+            350,
+            400,
+            450,
+            500,
+            550,
+            600,
+            650,
+            700,
+            750,
+            775,
+            800,
+            825,
+            850,
+            875,
+            900,
+            925,
+            950,
+            975,
+            1000,
         ],
         dtype=np.float64,
     )
@@ -115,7 +149,9 @@ def test_hybrid_137_to_37p_pressure_layers_conservation(order: int) -> None:
     # Columns spanning mountains (700 hPa) to deep lows/highs (1012 hPa)
     sp = np.array([101_250.0, 100_000.0, 92_000.0, 74_500.0], dtype=np.float64)
     p137 = ak137[None, :] + sp[:, None] * bk137[None, :]
-    q137 = 0.014 * np.exp(-3.5 * (1.0 - 0.5 * (p137[:, :-1] + p137[:, 1:]) / sp[:, None]))
+    q137 = 0.014 * np.exp(
+        -3.5 * (1.0 - 0.5 * (p137[:, :-1] + p137[:, 1:]) / sp[:, None])
+    )
 
     out = vertical_conservative_remap(
         q137,
@@ -151,7 +187,9 @@ def test_hybrid_137_to_37p_pressure_layers_conservation(order: int) -> None:
 @pytest.mark.skipif(not _HAS_NATIVE, reason="requires compiled fullpos._fullpos_rs")
 @pytest.mark.parametrize("method", ["conservative", "conservative_ppm"])
 def test_explicit_nonuniform_interfaces_1d_2d_and_orderings(method: str) -> None:
-    p_src_asc = np.array([0.0, 2500.0, 12_000.0, 31_000.0, 62_000.0, 88_000.0, 100_000.0])
+    p_src_asc = np.array(
+        [0.0, 2500.0, 12_000.0, 31_000.0, 62_000.0, 88_000.0, 100_000.0]
+    )
     p_tgt_asc = np.array([0.0, 7000.0, 25_000.0, 50_000.0, 79_000.0, 100_000.0])
     q_asc = np.array(
         [
@@ -164,7 +202,9 @@ def test_explicit_nonuniform_interfaces_1d_2d_and_orderings(method: str) -> None
     ref = vertical_conservative_remap(q_asc, p_src_asc, p_tgt_asc, method=method)
     assert ref.shape == (2, 5)
     # Conservation
-    np.testing.assert_allclose(_column_mass(ref, p_tgt_asc), _column_mass(q_asc, p_src_asc), rtol=1e-14)
+    np.testing.assert_allclose(
+        _column_mass(ref, p_tgt_asc), _column_mass(q_asc, p_src_asc), rtol=1e-14
+    )
 
     # All 4 combinations of ascending/descending source & target interfaces must match bit-exact!
     p_src_desc = p_src_asc[::-1].copy()
@@ -172,8 +212,12 @@ def test_explicit_nonuniform_interfaces_1d_2d_and_orderings(method: str) -> None
     q_desc = q_asc[:, ::-1].copy()
 
     out_ds = vertical_conservative_remap(q_desc, p_src_desc, p_tgt_asc, method=method)
-    out_dt = vertical_conservative_remap(q_asc, p_src_asc, p_tgt_desc, method=method)[:, ::-1]
-    out_dd = vertical_conservative_remap(q_desc, p_src_desc, p_tgt_desc, method=method)[:, ::-1]
+    out_dt = vertical_conservative_remap(q_asc, p_src_asc, p_tgt_desc, method=method)[
+        :, ::-1
+    ]
+    out_dd = vertical_conservative_remap(q_desc, p_src_desc, p_tgt_desc, method=method)[
+        :, ::-1
+    ]
     np.testing.assert_array_equal(out_ds, ref)
     np.testing.assert_array_equal(out_dt, ref)
     np.testing.assert_array_equal(out_dd, ref)
@@ -223,7 +267,9 @@ def test_ppm_smooth_profile_convergence_vs_first_order() -> None:
         q_exact = _exact_cell_means(p_tgt, antideriv)
 
         out_c1 = vertical_conservative_remap(q_src, p_src, p_tgt, method="conservative")
-        out_ppm = vertical_conservative_remap(q_src, p_src, p_tgt, method="conservative_ppm")
+        out_ppm = vertical_conservative_remap(
+            q_src, p_src, p_tgt, method="conservative_ppm"
+        )
 
         l2_c1.append(float(np.sqrt(np.mean((out_c1 - q_exact) ** 2))))
         l2_ppm.append(float(np.sqrt(np.mean((out_ppm - q_exact) ** 2))))
@@ -233,7 +279,9 @@ def test_ppm_smooth_profile_convergence_vs_first_order() -> None:
     rate_c1 = float(-np.polyfit(log_n, np.log2(l2_c1), 1)[0])
     rate_ppm = float(-np.polyfit(log_n, np.log2(l2_ppm), 1)[0])
     assert 0.9 <= rate_c1 <= 1.25, f"expected ~1st-order rate, got {rate_c1:.3f}"
-    assert rate_ppm >= 2.3, f"expected >= O(dp^2.3) PPM convergence, got {rate_ppm:.3f} ({l2_ppm})"
+    assert rate_ppm >= 2.3, (
+        f"expected >= O(dp^2.3) PPM convergence, got {rate_ppm:.3f} ({l2_ppm})"
+    )
     assert l2_ppm[-1] < 1.0e-2 * l2_c1[-1]
 
 
@@ -255,11 +303,15 @@ def test_ppm_third_order_convergence_on_monotone_smooth_profile() -> None:
         p_tgt = p_max * (0.7 * s_tgt + 0.3 * s_tgt**2)
         q_src = _exact_cell_means(p_src, antideriv)
         q_exact = _exact_cell_means(p_tgt, antideriv)
-        out_ppm = vertical_conservative_remap(q_src, p_src, p_tgt, method="conservative_ppm")
+        out_ppm = vertical_conservative_remap(
+            q_src, p_src, p_tgt, method="conservative_ppm"
+        )
         l2_ppm.append(float(np.sqrt(np.mean((out_ppm - q_exact) ** 2))))
 
     rate = np.log2(l2_ppm[1] / l2_ppm[3]) / 2.0
-    assert rate >= 2.85, f"expected ~3rd-order PPM convergence on monotone smooth profile, got {rate:.3f}"
+    assert rate >= 2.85, (
+        f"expected ~3rd-order PPM convergence on monotone smooth profile, got {rate:.3f}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +388,9 @@ def test_out_of_bounds_policies(method: str) -> None:
     assert np.isfinite(out_renorm[3]) and np.isclose(out_renorm[3], 280.0, atol=1e-12)
     assert np.isnan(out_renorm[4])
 
-    out_nan = vertical_conservative_remap(q_src, p_src, p_tgt, method=method, out_of_bounds="nan")
+    out_nan = vertical_conservative_remap(
+        q_src, p_src, p_tgt, method=method, out_of_bounds="nan"
+    )
     assert np.isnan(out_nan[0])
     assert np.isnan(out_nan[1])  # straddles p_top
     assert np.isfinite(out_nan[2])
@@ -528,7 +582,9 @@ def test_xarray_dataarray_and_dataset_metadata_and_vertical_interpolate() -> Non
     assert out_da.dims == ("time", "model_level", "latitude", "longitude")
     assert out_da.shape == (2, 15, 4, 5)
     assert out_da.dtype == np.float32
-    np.testing.assert_allclose(out_da.values, out_da_chunked.values, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(
+        out_da.values, out_da_chunked.values, rtol=1e-6, atol=1e-7
+    )
     assert out_da.attrs["standard_name"] == "specific_humidity"
     assert out_da.attrs["units"] == "kg kg-1"
     assert out_da.attrs["grid_mapping"] == "crs"
@@ -616,7 +672,9 @@ def test_pressure_to_hybrid_native_path_and_1d_lazy_parity(method: str) -> None:
     sp = rng.uniform(70_000.0, 102_000.0, size=ncol)
     p37_mid = 0.5 * (p37[:-1] + p37[1:])
     q37 = (
-        0.002 + 0.014 * np.exp(-3.5 * (1.0 - p37_mid / 105_000.0))[None, :]
+        0.002
+        + 0.014
+        * np.exp(-3.5 * (1.0 - p37_mid / 105_000.0))[None, :]
         * (0.8 + 0.4 * (sp / 101_325.0))[:, None]
     )
 
@@ -667,7 +725,9 @@ def test_pressure_to_hybrid_native_path_and_1d_lazy_parity(method: str) -> None:
         attrs={"units": "kg kg-1"},
         name="q",
     )
-    sp_da = xr.DataArray(sp, dims=("values",), coords={"values": np.arange(ncol)}, name="sp")
+    sp_da = xr.DataArray(
+        sp, dims=("values",), coords={"values": np.arange(ncol)}, name="sp"
+    )
     out_da = vertical_conservative_remap(
         da,
         p37,
@@ -720,7 +780,9 @@ def test_pep562_lazy_import_and_zero_xarray_numpy_path() -> None:
         "assert 'vertical_conservative_remap' in fullpos.__all__\n"
         "assert 'vertical_conservative_remap' in fullpos.vertical.__all__\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=False
+    )
     assert proc.returncode == 0, proc.stderr
 
     if _HAS_NATIVE:

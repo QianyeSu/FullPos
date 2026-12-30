@@ -40,6 +40,7 @@ def test_quadratic12_shape_preserving_src_mask_and_fpw_polarity(tmp_path: Path) 
         pytest.skip("native extension unavailable")
 
     import fullpos._fullpos_rs as rs
+
     src = parse_grid("O8")
     assert isinstance(src, GaussianGrid)
     assert src.pl is not None
@@ -120,11 +121,14 @@ def test_quadratic12_shape_preserving_src_mask_and_fpw_polarity(tmp_path: Path) 
         rg_fpw.close()
 
 
-def test_signed_quadratic12_csr_preserves_negative_weights_with_mask_and_nan(tmp_path: Path) -> None:
+def test_signed_quadratic12_csr_preserves_negative_weights_with_mask_and_nan(
+    tmp_path: Path,
+) -> None:
     if not _has_native_backend():
         pytest.skip("native extension unavailable")
 
     import fullpos._fullpos_rs as rs
+
     src = parse_grid("F8")
     tgt = parse_grid("LL18.0")
     rg = Regridder(src, tgt, method="quadratic12", shape_preserving=False)
@@ -184,7 +188,9 @@ def test_signed_quadratic12_csr_preserves_negative_weights_with_mask_and_nan(tmp
         rg_fpw.close()
 
 
-def test_quadratic12_monotonic_nan_propagation_separable_unstructured_and_kernel() -> None:
+def test_quadratic12_monotonic_nan_propagation_separable_unstructured_and_kernel() -> (
+    None
+):
     if not _has_native_backend():
         pytest.skip("native extension unavailable")
 
@@ -226,7 +232,22 @@ def test_quadratic12_monotonic_nan_propagation_separable_unstructured_and_kernel
     # Low-level fpint12_kernel NaN propagation from outer-8 and core slots
     kl0 = np.array([[1, 5, 9, 13]], dtype=np.int32)
     pwxx = np.array(
-        [[0.35, 0.35, 0.25, 0.25, -0.02, -0.02, -0.03, -0.03, -0.03, -0.03, -0.02, -0.02]],
+        [
+            [
+                0.35,
+                0.35,
+                0.25,
+                0.25,
+                -0.02,
+                -0.02,
+                -0.03,
+                -0.03,
+                -0.03,
+                -0.03,
+                -0.02,
+                -0.02,
+            ]
+        ],
         dtype=np.float64,
     )
     for nan_idx in (1, 5):
@@ -243,7 +264,9 @@ def test_quadratic12_monotonic_nan_propagation_separable_unstructured_and_kernel
 
 @pytest.mark.parametrize("method", ["weno", "cubic_qm"])
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
-def test_weno_and_cubic_qm_nan_propagation_without_panic(method: str, dtype: type) -> None:
+def test_weno_and_cubic_qm_nan_propagation_without_panic(
+    method: str, dtype: type
+) -> None:
     if not _has_native_backend():
         pytest.skip("native extension unavailable")
 
@@ -339,7 +362,9 @@ def test_suhox1_halo_and_healpix_nearest_on_regional_and_stretched_grids() -> No
     # Strongly stretched latitude grid -> HealpixGrid(nside=4, "ring") nearest
     # Use -31.0 (off exact nside=4 ring latitude -30.0 deg) and evaluate the bracket in radian space
     # matching grid_to_healpix_batch so cross-platform rad<->deg trig rounding cannot flip rows.
-    stretched_lats = np.array([85.0, 80.0, 72.0, 60.0, 40.0, 10.0, -31.0, -75.0], dtype=np.float64)
+    stretched_lats = np.array(
+        [85.0, 80.0, 72.0, 60.0, 40.0, 10.0, -31.0, -75.0], dtype=np.float64
+    )
     stretched_lons = np.linspace(0.0, 348.75, 32, dtype=np.float64)
     stretched_field = np.repeat(stretched_lats[:, None], stretched_lons.size, axis=1)
     src_reg = regular_latlon_grid(
@@ -363,6 +388,10 @@ def test_suhox1_halo_and_healpix_nearest_on_regional_and_stretched_grids() -> No
             row0 = src_lats_rad.size - 1
         else:
             # Find row0 with src_lats_rad[row0] >= plat > src_lats_rad[row0 + 1]
-            row0 = int(np.flatnonzero((src_lats_rad[:-1] >= plat) & (plat > src_lats_rad[1:]))[0])
+            row0 = int(
+                np.flatnonzero((src_lats_rad[:-1] >= plat) & (plat > src_lats_rad[1:]))[
+                    0
+                ]
+            )
         expected[i] = stretched_lats[row0]
     np.testing.assert_allclose(hp_out, expected, atol=1.0e-12)

@@ -9,8 +9,7 @@ import pytest
 import xarray as xr
 
 import fullpos as fp
-from fullpos._vertical import thermodynamics as thermo_mod
-from fullpos._vertical import weather as weather_mod
+from fullpos._vertical import thermodynamics as thermo_mod, weather as weather_mod
 from fullpos._vertical._level_order import (
     hybrid_levels_reversed,
     hybrid_stream_direction,
@@ -35,9 +34,13 @@ def _hybrid_grid(
 
 def _ps_vector(case: str) -> np.ndarray:
     if case == "clean":
-        return np.array([100000.0, 98500.0, 101200.0, 96000.0, 100500.0, 101000.0], dtype=np.float64)
+        return np.array(
+            [100000.0, 98500.0, 101200.0, 96000.0, 100500.0, 101000.0], dtype=np.float64
+        )
     if case == "mixed_masked":
-        return np.array([100000.0, np.nan, 0.0, -50.0, np.inf, 101000.0], dtype=np.float64)
+        return np.array(
+            [100000.0, np.nan, 0.0, -50.0, np.inf, 101000.0], dtype=np.float64
+        )
     if case == "all_masked":
         return np.array([np.nan, 0.0, -50.0, -1.0, np.inf, -np.inf], dtype=np.float64)
     raise ValueError(f"unknown ps case: {case}")
@@ -47,7 +50,10 @@ def _unwrap_mapping(res: Any) -> dict[str, np.ndarray]:
     if isinstance(res, xr.Dataset):
         return {str(k): np.asarray(res[k].values) for k in res.data_vars}
     if isinstance(res, dict):
-        return {str(k): np.asarray(v.values if isinstance(v, xr.DataArray) else v) for k, v in res.items()}
+        return {
+            str(k): np.asarray(v.values if isinstance(v, xr.DataArray) else v)
+            for k, v in res.items()
+        }
     return {"value": np.asarray(res.values if isinstance(res, xr.DataArray) else res)}
 
 
@@ -87,7 +93,10 @@ def test_hybrid_levels_reversed_pure_pressure_and_valid_conflict_detection() -> 
     with pytest.raises(ValueError, match="across columns"):
         hybrid_levels_reversed(ak_mix, bk_mix, np.array([10000.0, 90000.0]))
     # Nonpositive masked entries must not trigger a false conflict with a valid positive column.
-    assert hybrid_levels_reversed(ak_mix, bk_mix, np.array([0.0, -50.0, np.nan, 90000.0])) is False
+    assert (
+        hybrid_levels_reversed(ak_mix, bk_mix, np.array([0.0, -50.0, np.nan, 90000.0]))
+        is False
+    )
 
     # 1D pressure-level helper still accepts 0 Pa top-of-atmosphere level.
     assert pressure_levels_reversed(np.array([0.0, 50000.0, 100000.0])) is False
@@ -134,7 +143,9 @@ def test_freezing_level_masked_ps_mono_streaming_parity(
         **loc,
     )
     ref = fp.diagnose_freezing_level(t_in, auto_stream=False, **common)
-    got_chunk = fp.diagnose_freezing_level(t_in, auto_stream=True, chunks=chunk_arg, **common)
+    got_chunk = fp.diagnose_freezing_level(
+        t_in, auto_stream=True, chunks=chunk_arg, **common
+    )
     with fp.resource_budget(max_mem=512):
         got_budget = fp.diagnose_freezing_level(t_in, auto_stream=None, **common)
 
@@ -143,7 +154,9 @@ def test_freezing_level_masked_ps_mono_streaming_parity(
         got_m = _unwrap_mapping(got)
         assert set(got_m) == set(ref_m)
         for key in ref_m:
-            np.testing.assert_allclose(got_m[key], ref_m[key], rtol=1e-11, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                got_m[key], ref_m[key], rtol=1e-11, atol=1e-12, equal_nan=True
+            )
 
 
 @pytest.mark.parametrize("ak_top", [0.0, 500.0])
@@ -159,7 +172,10 @@ def test_cloud_base_masked_ps_mono_streaming_parity(
     nlev, ncol = 12, 6
     ak, bk = _hybrid_grid(nlev, ak_top=ak_top, reversed_levels=reversed_levels)
     ps_np = _ps_vector(ps_case)
-    cc_prof = np.array([0.0, 0.0, 0.05, 0.1, 0.2, 0.65, 0.8, 0.4, 0.25, 0.0, 0.0, 0.0], dtype=np.float64)
+    cc_prof = np.array(
+        [0.0, 0.0, 0.05, 0.1, 0.2, 0.65, 0.8, 0.4, 0.25, 0.0, 0.0, 0.0],
+        dtype=np.float64,
+    )
     t_prof = np.linspace(210.0, 290.0, nlev, dtype=np.float64)
     if reversed_levels:
         cc_prof = cc_prof[::-1].copy()
@@ -197,7 +213,9 @@ def test_cloud_base_masked_ps_mono_streaming_parity(
     ref_m, got_m = _unwrap_mapping(ref), _unwrap_mapping(got)
     assert set(got_m) == set(ref_m)
     for key in ref_m:
-        np.testing.assert_allclose(got_m[key], ref_m[key], rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_m[key], ref_m[key], rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
 
 @pytest.mark.parametrize("ak_top", [0.0, 500.0])
@@ -239,7 +257,9 @@ def test_precipitation_type_masked_ps_mono_streaming_parity(
         **loc,
     )
     ref = fp.diagnose_precipitation_type(t_in, auto_stream=False, **common)
-    got = fp.diagnose_precipitation_type(t_in, auto_stream=True, chunks=chunk_arg, **common)
+    got = fp.diagnose_precipitation_type(
+        t_in, auto_stream=True, chunks=chunk_arg, **common
+    )
     ref_arr = np.asarray(ref.values if isinstance(ref, xr.DataArray) else ref)
     got_arr = np.asarray(got.values if isinstance(got, xr.DataArray) else got)
     np.testing.assert_array_equal(got_arr, ref_arr)
@@ -301,17 +321,25 @@ def test_wind_gust_3d_hybrid_masked_ps_streaming_parity(
     chunk_arg: Any = {"level": 2} if use_xarray else 2
     ref_unstreamed = _call(ps_np, auto_stream=False, chunks=None)
     got_chunked = _call(ps_np, auto_stream=True, chunks=chunk_arg)
-    np.testing.assert_allclose(got_chunked, ref_unstreamed, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_chunked, ref_unstreamed, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     clean_ref = _call(ps_clean, auto_stream=True, chunks=chunk_arg)
     valid_mask = np.isfinite(ps_np) & (ps_np > 0.0)
     if np.any(valid_mask):
         np.testing.assert_allclose(
-            got_chunked[valid_mask], clean_ref[valid_mask], rtol=1e-11, atol=1e-12, equal_nan=True
+            got_chunked[valid_mask],
+            clean_ref[valid_mask],
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
 
-def test_weather_streaming_direction_observability(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_weather_streaming_direction_observability(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     recorded: list[str] = []
     orig = weather_mod.hybrid_stream_direction
 
@@ -329,7 +357,9 @@ def test_weather_streaming_direction_observability(monkeypatch: pytest.MonkeyPat
         t_prof = np.linspace(205.0, 292.0, nlev, dtype=np.float64)
         if reversed_levels:
             t_prof = t_prof[::-1].copy()
-        t_da = xr.DataArray(np.broadcast_to(t_prof[:, None], (nlev, ncol)).copy(), dims=("level", "col"))
+        t_da = xr.DataArray(
+            np.broadcast_to(t_prof[:, None], (nlev, ncol)).copy(), dims=("level", "col")
+        )
         recorded.clear()
         fp.diagnose_freezing_level(
             t_da,
@@ -352,14 +382,27 @@ def test_strict_non_weather_vertical_apis_reject_invalid_ps(
     ak, bk = _hybrid_grid(nlev, ak_top=500.0, reversed_levels=False)
     ps = np.array([100000.0, bad_val, 99500.0, 101000.0], dtype=np.float64)
     vals = np.ones((nlev, ncol), dtype=np.float64)
-    stream_kw: dict[str, Any] = {"auto_stream": auto_stream, "chunks": 2 if auto_stream else None}
+    stream_kw: dict[str, Any] = {
+        "auto_stream": auto_stream,
+        "chunks": 2 if auto_stream else None,
+    }
 
     with pytest.raises(ValueError):
-        fp.column_integral(vals, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0, **stream_kw)
+        fp.column_integral(
+            vals, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0, **stream_kw
+        )
     with pytest.raises(ValueError):
-        fp.column_cumsum(vals, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0, **stream_kw)
+        fp.column_cumsum(
+            vals, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0, **stream_kw
+        )
     with pytest.raises(ValueError):
-        fp.vertical_velocity(vals * 1e-5, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=0, **stream_kw)
+        fp.vertical_velocity(
+            vals * 1e-5,
+            hybrid_coefficients=(ak, bk),
+            surface_pressure=ps,
+            axis=0,
+            **stream_kw,
+        )
 
 
 def test_thermo_streaming_direction_on_clean_and_masked_ps(
@@ -378,16 +421,24 @@ def test_thermo_streaming_direction_on_clean_and_masked_ps(
     nlev, ncol = 12, 6
     ak, bk = _hybrid_grid(nlev, ak_top=500.0, reversed_levels=False)
     t_da = xr.DataArray(
-        np.broadcast_to(np.linspace(205.0, 295.0, nlev, dtype=np.float64)[:, None], (nlev, ncol)).copy(),
+        np.broadcast_to(
+            np.linspace(205.0, 295.0, nlev, dtype=np.float64)[:, None], (nlev, ncol)
+        ).copy(),
         dims=("level", "col"),
     )
-    q_da = xr.DataArray(np.full((nlev, ncol), 0.006, dtype=np.float64), dims=("level", "col"))
+    q_da = xr.DataArray(
+        np.full((nlev, ncol), 0.006, dtype=np.float64), dims=("level", "col")
+    )
     u_da = xr.DataArray(
-        np.broadcast_to(np.linspace(20.0, 5.0, nlev, dtype=np.float64)[:, None], (nlev, ncol)).copy(),
+        np.broadcast_to(
+            np.linspace(20.0, 5.0, nlev, dtype=np.float64)[:, None], (nlev, ncol)
+        ).copy(),
         dims=("level", "col"),
     )
     v_da = xr.DataArray(
-        np.broadcast_to(np.linspace(5.0, 12.0, nlev, dtype=np.float64)[:, None], (nlev, ncol)).copy(),
+        np.broadcast_to(
+            np.linspace(5.0, 12.0, nlev, dtype=np.float64)[:, None], (nlev, ncol)
+        ).copy(),
         dims=("level", "col"),
     )
     orog_da = xr.DataArray(np.zeros(ncol, dtype=np.float64), dims=("col",))
@@ -398,7 +449,11 @@ def test_thermo_streaming_direction_on_clean_and_masked_ps(
     for fn, kwargs in (
         (
             fp.diagnose_tropopause,
-            dict(temperature=t_da, hybrid_coefficients=(ak, bk), surface_pressure=ps_clean),
+            dict(
+                temperature=t_da,
+                hybrid_coefficients=(ak, bk),
+                surface_pressure=ps_clean,
+            ),
         ),
         (
             fp.diagnose_cape_cin,
@@ -430,14 +485,20 @@ def test_thermo_streaming_direction_on_clean_and_masked_ps(
         got = _unwrap_mapping(fn(**kwargs, auto_stream=True, chunks={"level": 3}))
         assert set(got) == set(ref)
         for key in ref:
-            np.testing.assert_allclose(got[key], ref[key], rtol=1e-10, atol=1e-10, equal_nan=True)
+            np.testing.assert_allclose(
+                got[key], ref[key], rtol=1e-10, atol=1e-10, equal_nan=True
+            )
 
     assert recorded == ["bottom_up", "bottom_up", "bottom_up"]
     recorded.clear()
 
     # All-masked surface_pressure must not invert stream direction in streaming mode.
     tr_masked = fp.diagnose_tropopause(
-        t_da, hybrid_coefficients=(ak, bk), surface_pressure=ps_masked, auto_stream=True, chunks={"level": 3}
+        t_da,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps_masked,
+        auto_stream=True,
+        chunks={"level": 3},
     )
     assert np.all(np.asarray(tr_masked["level_index"].values) == -1)
     cape_masked = fp.diagnose_cape_cin(

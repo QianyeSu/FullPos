@@ -249,10 +249,14 @@ def test_column_cumsum_xarray_and_accessor() -> None:
         chunks={"time": 1},
     )
     assert set(cs_ds.data_vars) == {"a", "b"}
-    np.testing.assert_allclose(cs_ds["b"].values[:, -1, :, :], 200_000.0 / _RG, rtol=1e-12)
+    np.testing.assert_allclose(
+        cs_ds["b"].values[:, -1, :, :], 200_000.0 / _RG, rtol=1e-12
+    )
 
 
-def test_streaming_column_cumsum_promotes_f32_accumulator_on_f64_and_mixed_chunks() -> None:
+def test_streaming_column_cumsum_promotes_f32_accumulator_on_f64_and_mixed_chunks() -> (
+    None
+):
     if not _HAS_NATIVE:
         pytest.skip("native extension unavailable")
 
@@ -266,10 +270,18 @@ def test_streaming_column_cumsum_promotes_f32_accumulator_on_f64_and_mixed_chunk
     vals32 = vals64.astype(np.float32)
 
     ref64 = column_cumsum(
-        vals64, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, divide_by_g=False
+        vals64,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=1,
+        divide_by_g=False,
     )
     ref32 = column_cumsum(
-        vals32, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, divide_by_g=False
+        vals32,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=1,
+        divide_by_g=False,
     )
 
     # 1. All-float32 chunks keep float32 output dtype on float32 accumulator
@@ -288,7 +300,9 @@ def test_streaming_column_cumsum_promotes_f32_accumulator_on_f64_and_mixed_chunk
     assert all(p.dtype == np.float32 for p in f32_parts)
     tot_f32 = acc_f32.finalize()
     assert tot_f32.dtype == np.float32
-    np.testing.assert_allclose(np.concatenate(f32_parts, axis=1), ref32, rtol=1e-6, atol=1e-5)
+    np.testing.assert_allclose(
+        np.concatenate(f32_parts, axis=1), ref32, rtol=1e-6, atol=1e-5
+    )
 
     # 2. All-float64 chunks on float32 accumulator promote to float64 with full precision
     acc_prom = StreamingColumnCumsumAccumulator(
@@ -306,7 +320,9 @@ def test_streaming_column_cumsum_promotes_f32_accumulator_on_f64_and_mixed_chunk
     assert all(p.dtype == np.float64 for p in prom_parts)
     tot_prom = acc_prom.finalize()
     assert tot_prom.dtype == np.float64
-    np.testing.assert_allclose(np.concatenate(prom_parts, axis=1), ref64, rtol=1e-13, atol=1e-12)
+    np.testing.assert_allclose(
+        np.concatenate(prom_parts, axis=1), ref64, rtol=1e-13, atol=1e-12
+    )
     np.testing.assert_allclose(tot_prom, ref64[:, -1, :], rtol=1e-13, atol=1e-12)
 
     # Verify reset() reuse after promotion
@@ -316,9 +332,15 @@ def test_streaming_column_cumsum_promotes_f32_accumulator_on_f64_and_mixed_chunk
     np.testing.assert_allclose(reused, ref64, rtol=1e-13, atol=1e-12)
 
     # 3. Mixed float32 then float64 chunks promote on the first float64 chunk and finalize as float64
-    mixed_full = np.concatenate([vals32[:, :4, :].astype(np.float64), vals64[:, 4:, :]], axis=1)
+    mixed_full = np.concatenate(
+        [vals32[:, :4, :].astype(np.float64), vals64[:, 4:, :]], axis=1
+    )
     ref_mixed = column_cumsum(
-        mixed_full, hybrid_coefficients=(ak, bk), surface_pressure=ps, axis=1, divide_by_g=False
+        mixed_full,
+        hybrid_coefficients=(ak, bk),
+        surface_pressure=ps,
+        axis=1,
+        divide_by_g=False,
     )
     acc_mixed = StreamingColumnCumsumAccumulator(
         vals64.shape,

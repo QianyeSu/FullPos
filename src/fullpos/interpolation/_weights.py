@@ -82,7 +82,9 @@ def _default_grid_metadata_budget_bytes(n_src: int, n_tgt: int) -> int:
     """Compute default grid coordinate decompression budget scaled to validated header grid sizes."""
     total_points = max(0, int(n_src)) + max(0, int(n_tgt))
     scaled = total_points * _DEFAULT_GRID_METADATA_BYTES_PER_POINT
-    return min(_MAX_SCALED_GRID_METADATA_BYTES, max(DEFAULT_MAX_GRID_METADATA_BYTES, scaled))
+    return min(
+        _MAX_SCALED_GRID_METADATA_BYTES, max(DEFAULT_MAX_GRID_METADATA_BYTES, scaled)
+    )
 
 
 def _max_base64_zlib_length(expected_bytes: int) -> int:
@@ -112,7 +114,9 @@ class _DecompressionBudget:
     __slots__ = ("max_bytes", "used_bytes")
 
     def __init__(self, max_bytes: int) -> None:
-        self.max_bytes = _validate_non_negative_int(max_bytes, name="max_metadata_bytes")
+        self.max_bytes = _validate_non_negative_int(
+            max_bytes, name="max_metadata_bytes"
+        )
         self.used_bytes = 0
 
     @property
@@ -160,7 +164,9 @@ def _resolve_fpw_stream_chunk_bytes(
         budget=eff_budget,
         operator=op,
     )
-    return max(_MIN_FPW_STREAM_CHUNK_BYTES, min(resolved, _DEFAULT_FPW_STREAM_CHUNK_BYTES))
+    return max(
+        _MIN_FPW_STREAM_CHUNK_BYTES, min(resolved, _DEFAULT_FPW_STREAM_CHUNK_BYTES)
+    )
 
 
 def _update_hash_chunked(hasher: Any, mv: memoryview, chunk_bytes: int) -> None:
@@ -229,18 +235,26 @@ def _decode_ndarray(
     budget: _DecompressionBudget | None = None,
 ) -> np.ndarray:
     if not isinstance(spec, dict):
-        raise ValueError(f"corrupt .fpw ndarray metadata: expected dict, got {type(spec).__name__}")
+        raise ValueError(
+            f"corrupt .fpw ndarray metadata: expected dict, got {type(spec).__name__}"
+        )
     b64_payload = spec.get("__ndarray_zlib__")
     if not isinstance(b64_payload, str):
-        raise ValueError("corrupt .fpw ndarray metadata: '__ndarray_zlib__' must be a base64 string")
+        raise ValueError(
+            "corrupt .fpw ndarray metadata: '__ndarray_zlib__' must be a base64 string"
+        )
 
     dtype_spec = spec.get("dtype")
     if not isinstance(dtype_spec, str):
-        raise ValueError(f"corrupt .fpw ndarray metadata: dtype must be a string, got {dtype_spec!r}")
+        raise ValueError(
+            f"corrupt .fpw ndarray metadata: dtype must be a string, got {dtype_spec!r}"
+        )
     try:
         dtype = np.dtype(dtype_spec)
     except (TypeError, ValueError) as exc:
-        raise ValueError(f"unsupported or corrupt .fpw ndarray dtype {dtype_spec!r}: {exc}") from exc
+        raise ValueError(
+            f"unsupported or corrupt .fpw ndarray dtype {dtype_spec!r}: {exc}"
+        ) from exc
     if (
         dtype.kind not in _ALLOWED_NDARRAY_DTYPE_KINDS
         or dtype.hasobject
@@ -252,7 +266,9 @@ def _decode_ndarray(
 
     raw_shape = spec.get("shape")
     if not isinstance(raw_shape, (list, tuple)):
-        raise ValueError(f"corrupt .fpw ndarray metadata: shape must be a list, got {raw_shape!r}")
+        raise ValueError(
+            f"corrupt .fpw ndarray metadata: shape must be a list, got {raw_shape!r}"
+        )
     shape_dims: list[int] = []
     for dim in raw_shape:
         if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
@@ -292,7 +308,9 @@ def _decode_ndarray(
     try:
         compressed = base64.b64decode(b64_payload, validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise ValueError(f"corrupt base64 ndarray payload in .fpw metadata: {exc}") from exc
+        raise ValueError(
+            f"corrupt base64 ndarray payload in .fpw metadata: {exc}"
+        ) from exc
 
     # Use max_out = expected_bytes + 1 so max_length is never 0 (which means
     # unbounded in Python's zlib) and a valid stream of exact length cleanly
@@ -319,7 +337,9 @@ def _decode_ndarray(
             elif not chunk:
                 break
     except zlib.error as exc:
-        raise ValueError(f"corrupt zlib-compressed ndarray in .fpw metadata: {exc}") from exc
+        raise ValueError(
+            f"corrupt zlib-compressed ndarray in .fpw metadata: {exc}"
+        ) from exc
 
     if decompressor.unconsumed_tail or not decompressor.eof or decompressor.unused_data:
         raise ValueError(
@@ -371,7 +391,10 @@ def _restore_json_value(
             for k, v in value.items()
         }
     if isinstance(value, list):
-        return [_restore_json_value(v, max_bytes=max_bytes, budget=eff_budget) for v in value]
+        return [
+            _restore_json_value(v, max_bytes=max_bytes, budget=eff_budget)
+            for v in value
+        ]
     return value
 
 
@@ -398,7 +421,9 @@ def _grid_geometry_hash(grid: Any) -> str:
             "lat_step": grid.lat_step,
             "lon_step": grid.lon_step,
             "latitudes": list(grid.latitudes) if grid.latitudes is not None else None,
-            "longitudes": list(grid.longitudes) if grid.longitudes is not None else None,
+            "longitudes": list(grid.longitudes)
+            if grid.longitudes is not None
+            else None,
             "kind": grid.kind,
         }
         h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
@@ -500,7 +525,9 @@ def serialize_grid_spec(grid: Any) -> dict[str, Any]:
             "lat_step": grid.lat_step,
             "lon_step": grid.lon_step,
             "latitudes": list(grid.latitudes) if grid.latitudes is not None else None,
-            "longitudes": list(grid.longitudes) if grid.longitudes is not None else None,
+            "longitudes": list(grid.longitudes)
+            if grid.longitudes is not None
+            else None,
             "kind": grid.kind,
         }
     if isinstance(grid, HealpixGrid):
@@ -554,14 +581,22 @@ def serialize_grid_spec(grid: Any) -> dict[str, Any]:
             "name": grid.name,
             "lats": _encode_ndarray(grid.lats),
             "lons": _encode_ndarray(grid.lons),
-            "cell_areas": _encode_ndarray(grid.cell_areas) if grid.cell_areas is not None else None,
-            "triangles": _encode_ndarray(grid.triangles) if grid.triangles is not None else None,
+            "cell_areas": _encode_ndarray(grid.cell_areas)
+            if grid.cell_areas is not None
+            else None,
+            "triangles": _encode_ndarray(grid.triangles)
+            if grid.triangles is not None
+            else None,
             "quads": _encode_ndarray(grid.quads) if grid.quads is not None else None,
             "cell_offsets": (
-                _encode_ndarray(grid.cell_offsets) if grid.cell_offsets is not None else None
+                _encode_ndarray(grid.cell_offsets)
+                if grid.cell_offsets is not None
+                else None
             ),
             "cell_vertices": (
-                _encode_ndarray(grid.cell_vertices) if grid.cell_vertices is not None else None
+                _encode_ndarray(grid.cell_vertices)
+                if grid.cell_vertices is not None
+                else None
             ),
         }
     if isinstance(grid, CurvilinearGrid):
@@ -572,9 +607,13 @@ def serialize_grid_spec(grid: Any) -> dict[str, Any]:
             "lons_2d": _encode_ndarray(grid.lons_2d),
             "periodic_x": bool(grid.periodic_x),
             "tripolar_north": bool(grid.tripolar_north),
-            "cell_areas": _encode_ndarray(grid.cell_areas) if grid.cell_areas is not None else None,
+            "cell_areas": _encode_ndarray(grid.cell_areas)
+            if grid.cell_areas is not None
+            else None,
         }
-    raise TypeError(f"unsupported grid type for .fpw serialization: {type(grid).__name__}")
+    raise TypeError(
+        f"unsupported grid type for .fpw serialization: {type(grid).__name__}"
+    )
 
 
 def deserialize_grid_spec(
@@ -596,8 +635,12 @@ def deserialize_grid_spec(
             nlon=int(spec["nlon"]),
             lat_step=spec.get("lat_step"),
             lon_step=spec.get("lon_step"),
-            latitudes=tuple(spec["latitudes"]) if spec.get("latitudes") is not None else None,
-            longitudes=tuple(spec["longitudes"]) if spec.get("longitudes") is not None else None,
+            latitudes=tuple(spec["latitudes"])
+            if spec.get("latitudes") is not None
+            else None,
+            longitudes=tuple(spec["longitudes"])
+            if spec.get("longitudes") is not None
+            else None,
             kind=str(spec.get("kind", "regular_ll")),
         )
     if gtype == "HealpixGrid":
@@ -651,12 +694,16 @@ def deserialize_grid_spec(
             lats=_decode_ndarray(spec["lats"], max_bytes=max_bytes, budget=eff_budget),
             lons=_decode_ndarray(spec["lons"], max_bytes=max_bytes, budget=eff_budget),
             cell_areas=(
-                _decode_ndarray(spec["cell_areas"], max_bytes=max_bytes, budget=eff_budget)
+                _decode_ndarray(
+                    spec["cell_areas"], max_bytes=max_bytes, budget=eff_budget
+                )
                 if spec.get("cell_areas") is not None
                 else None
             ),
             triangles=(
-                _decode_ndarray(spec["triangles"], max_bytes=max_bytes, budget=eff_budget)
+                _decode_ndarray(
+                    spec["triangles"], max_bytes=max_bytes, budget=eff_budget
+                )
                 if spec.get("triangles") is not None
                 else None
             ),
@@ -666,12 +713,16 @@ def deserialize_grid_spec(
                 else None
             ),
             cell_offsets=(
-                _decode_ndarray(spec["cell_offsets"], max_bytes=max_bytes, budget=eff_budget)
+                _decode_ndarray(
+                    spec["cell_offsets"], max_bytes=max_bytes, budget=eff_budget
+                )
                 if spec.get("cell_offsets") is not None
                 else None
             ),
             cell_vertices=(
-                _decode_ndarray(spec["cell_vertices"], max_bytes=max_bytes, budget=eff_budget)
+                _decode_ndarray(
+                    spec["cell_vertices"], max_bytes=max_bytes, budget=eff_budget
+                )
                 if spec.get("cell_vertices") is not None
                 else None
             ),
@@ -686,12 +737,18 @@ def deserialize_grid_spec(
             )
         )
         return CurvilinearGrid(
-            lats_2d=_decode_ndarray(spec["lats_2d"], max_bytes=max_bytes, budget=eff_budget),
-            lons_2d=_decode_ndarray(spec["lons_2d"], max_bytes=max_bytes, budget=eff_budget),
+            lats_2d=_decode_ndarray(
+                spec["lats_2d"], max_bytes=max_bytes, budget=eff_budget
+            ),
+            lons_2d=_decode_ndarray(
+                spec["lons_2d"], max_bytes=max_bytes, budget=eff_budget
+            ),
             periodic_x=bool(spec.get("periodic_x", False)),
             tripolar_north=bool(spec.get("tripolar_north", False)),
             cell_areas=(
-                _decode_ndarray(spec["cell_areas"], max_bytes=max_bytes, budget=eff_budget)
+                _decode_ndarray(
+                    spec["cell_areas"], max_bytes=max_bytes, budget=eff_budget
+                )
                 if spec.get("cell_areas") is not None
                 else None
             ),
@@ -824,7 +881,9 @@ def write_fpw(
     atomically replaces ``path`` via ``os.replace``.
     """
     if sys.byteorder != "little":
-        raise FullposNotImplementedError(".fpw weight persistence requires a little-endian host")
+        raise FullposNotImplementedError(
+            ".fpw weight persistence requires a little-endian host"
+        )
     flags_int = int(flags)
     if flags_int not in (FPW_FLAG_CSR, FPW_FLAG_STENCIL_QUAD12_MONOTONIC):
         raise ValueError(f"unsupported .fpw flags: {flags_int}")
@@ -860,7 +919,9 @@ def write_fpw(
     }
     if weight_metadata:
         meta_skeleton["weight_metadata"] = _json_safe_value(weight_metadata)
-    meta_bytes_pre = json.dumps(meta_skeleton, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    meta_bytes_pre = json.dumps(
+        meta_skeleton, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
     # Compute 64-byte-aligned offsets from pre-sized metadata, then finalize offsets in metadata.
     # Offsets are fixed-width numbers inside JSON? No, embedding offsets in JSON changes meta_len!
     # Therefore keep offsets strictly in the binary header (canonical), or pad meta_bytes to 64 B.
@@ -933,7 +994,9 @@ def write_fpw(
     )
     assert len(header) == FPW_HEADER_SIZE
 
-    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=f".{dest.name}.") as staging_dir:
+    with tempfile.TemporaryDirectory(
+        dir=dest.parent, prefix=f".{dest.name}."
+    ) as staging_dir:
         tmp_path = Path(staging_dir) / dest.name
         with open(tmp_path, "wb") as f:
             f.write(header)
@@ -979,14 +1042,18 @@ def read_fpw(
     grid coordinate budget independently.
     """
     if sys.byteorder != "little":
-        raise FullposNotImplementedError(".fpw weight loading requires a little-endian host")
+        raise FullposNotImplementedError(
+            ".fpw weight loading requires a little-endian host"
+        )
     validated_max_meta = (
         _validate_non_negative_int(max_metadata_bytes, name="max_metadata_bytes")
         if max_metadata_bytes is not None
         else None
     )
     validated_max_grid = (
-        _validate_non_negative_int(max_grid_metadata_bytes, name="max_grid_metadata_bytes")
+        _validate_non_negative_int(
+            max_grid_metadata_bytes, name="max_grid_metadata_bytes"
+        )
         if max_grid_metadata_bytes is not None
         else None
     )
@@ -1027,7 +1094,9 @@ def read_fpw(
         ) = _HEADER_STRUCT.unpack(header_bytes)
 
         if magic != FPW_MAGIC:
-            raise ValueError(f"invalid .fpw magic {magic!r} in {src_path} (expected {FPW_MAGIC!r})")
+            raise ValueError(
+                f"invalid .fpw magic {magic!r} in {src_path} (expected {FPW_MAGIC!r})"
+            )
         if version != FPW_VERSION:
             raise ValueError(
                 f"unsupported .fpw format version {version} in {src_path} (expected {FPW_VERSION})"
@@ -1060,11 +1129,15 @@ def read_fpw(
             or col_idx_offset + col_idx_bytes > weights_offset
             or weights_offset + weights_bytes > total_file_size
         ):
-            raise ValueError(f"invalid or overlapping section bounds in .fpw file {src_path}")
+            raise ValueError(
+                f"invalid or overlapping section bounds in .fpw file {src_path}"
+            )
 
         default_grid_limit = _default_grid_metadata_budget_bytes(n_src, n_tgt)
         default_meta_limit = _default_metadata_budget_bytes(n_src, n_tgt)
-        meta_limit = default_meta_limit if validated_max_meta is None else validated_max_meta
+        meta_limit = (
+            default_meta_limit if validated_max_meta is None else validated_max_meta
+        )
         if validated_max_grid is not None:
             grid_limit = validated_max_grid
         elif validated_max_meta is not None:
@@ -1097,15 +1170,27 @@ def read_fpw(
         try:
             meta = json.loads(meta_bytes.decode("utf-8"))
         except Exception as exc:
-            raise ValueError(f"corrupt .fpw JSON metadata in {src_path}: {exc}") from exc
+            raise ValueError(
+                f"corrupt .fpw JSON metadata in {src_path}: {exc}"
+            ) from exc
 
         if meta.get("schema") != "fullpos.weights.v1":
-            raise ValueError(f"unsupported .fpw metadata schema: {meta.get('schema')!r}")
-        if int(meta.get("n_src", -1)) != n_src or int(meta.get("n_tgt", -1)) != n_tgt or int(meta.get("nnz", -1)) != nnz:
+            raise ValueError(
+                f"unsupported .fpw metadata schema: {meta.get('schema')!r}"
+            )
+        if (
+            int(meta.get("n_src", -1)) != n_src
+            or int(meta.get("n_tgt", -1)) != n_tgt
+            or int(meta.get("nnz", -1)) != nnz
+        ):
             raise ValueError(f".fpw metadata shape mismatch vs header in {src_path}")
 
-        source_grid = deserialize_grid_spec(meta["source_grid"], budget=grid_decomp_budget)
-        target_grid = deserialize_grid_spec(meta["target_grid"], budget=grid_decomp_budget)
+        source_grid = deserialize_grid_spec(
+            meta["source_grid"], budget=grid_decomp_budget
+        )
+        target_grid = deserialize_grid_spec(
+            meta["target_grid"], budget=grid_decomp_budget
+        )
         if _grid_geometry_hash(source_grid) != meta.get("source_geometry_hash"):
             raise ValueError(f"source grid geometry hash mismatch in {src_path}")
         if _grid_geometry_hash(target_grid) != meta.get("target_geometry_hash"):
@@ -1131,10 +1216,18 @@ def read_fpw(
                         end = min(total_file_size, off + eff_chunk_bytes)
                         arr_hasher.update(mv[off:end])
                 if arr_hasher.digest() != arrays_sha:
-                    raise ValueError(f"corrupt .fpw array payload checksum in {src_path}")
-            row_ptr = np.frombuffer(mm, dtype=np.uint64, count=n_tgt + 1, offset=row_ptr_offset)
-            col_idx = np.frombuffer(mm, dtype=np.uint32, count=nnz, offset=col_idx_offset)
-            weights = np.frombuffer(mm, dtype=np.float64, count=nnz, offset=weights_offset)
+                    raise ValueError(
+                        f"corrupt .fpw array payload checksum in {src_path}"
+                    )
+            row_ptr = np.frombuffer(
+                mm, dtype=np.uint64, count=n_tgt + 1, offset=row_ptr_offset
+            )
+            col_idx = np.frombuffer(
+                mm, dtype=np.uint32, count=nnz, offset=col_idx_offset
+            )
+            weights = np.frombuffer(
+                mm, dtype=np.float64, count=nnz, offset=weights_offset
+            )
         else:
             f.seek(row_ptr_offset)
             read_hasher: Any = hashlib.sha256() if verify_checksum else None

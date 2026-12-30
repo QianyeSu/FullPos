@@ -10,12 +10,9 @@ import numpy as np
 
 from .._resource_budget import (
     _DEFAULT_PLANNER_POLICY,
-    DataFootprint,
     OperatorCostProfile,
-    PlannerPolicy,
     _resolve_per_worker_budget_bytes,
     get_active_resource_budget,
-    plan_dynamic_batch_size,
     resolve_planner_policy_dict,
     resolve_slab_chunk_size,
     resource_budget,
@@ -33,8 +30,6 @@ from .._xarray_compat import (
 from ..errors import FullposDimensionError
 from ..metadata import append_history
 from ..native import load_native_fn as _native_col_fn
-from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
-from ._shape_utils import dim_sizes_equal, is_unknown_size, shape_has_unknown, shapes_equal
 from ._common import (
     align_nd_da_canonical,
     align_surface_da_canonical,
@@ -50,10 +45,16 @@ from ._hybrid import (
     _find_hybrid_dim,
     _find_surface_pressure_in_dataset,
     _is_lnsp_dataarray,
-    _normalize_surface_pressure,
     _parse_hybrid_coeffs,
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_subset,
+)
+from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
+from ._shape_utils import (
+    dim_sizes_equal,
+    is_unknown_size,
+    shape_has_unknown,
+    shapes_equal,
 )
 from ._stream_dispatch import (
     _prod,
@@ -78,9 +79,7 @@ from .constants import (
 if TYPE_CHECKING:
     import xarray as xr
 
-_PRESSURE_DIM_NAMES = frozenset(
-    {"pressure", "plev", "isobaricInPa", "isobaricInhPa"}
-)
+_PRESSURE_DIM_NAMES = frozenset({"pressure", "plev", "isobaricInPa", "isobaricInhPa"})
 _STALE_VERTICAL_ATTRS = frozenset(
     {
         "GRIB_pv",
@@ -104,7 +103,9 @@ def _validate_nd_axis(arr: np.ndarray, axis: int) -> int:
         raise ValueError("input array must be at least 1D")
     norm_axis = axis + arr.ndim if axis < 0 else axis
     if norm_axis < 0 or norm_axis >= arr.ndim:
-        raise ValueError(f"axis {axis} is out of bounds for array of dimension {arr.ndim}")
+        raise ValueError(
+            f"axis {axis} is out of bounds for array of dimension {arr.ndim}"
+        )
     return norm_axis
 
 
@@ -155,7 +156,9 @@ def _prepare_surface_field(
             )
         return np.ascontiguousarray(arr.reshape((1,)), dtype=np.float64)
     if arr.shape != other_shape:
-        raise ValueError(f"{name} shape {arr.shape} must match non-vertical shape {other_shape}")
+        raise ValueError(
+            f"{name} shape {arr.shape} must match non-vertical shape {other_shape}"
+        )
     return np.ascontiguousarray(arr, dtype=np.float64).reshape((ncol,))
 
 
@@ -331,7 +334,11 @@ def _normalize_da_surface_field(
             )
         return xr_mod.DataArray(arr, dims=other_dims)
 
-    if allow_lnsp and name not in ("surface_pressure", "p_top", "p_bottom") and _is_lnsp_dataarray(val):
+    if (
+        allow_lnsp
+        and name not in ("surface_pressure", "p_top", "p_bottom")
+        and _is_lnsp_dataarray(val)
+    ):
         val = xr_mod.apply_ufunc(np.exp, val, dask="allowed")
         val.name = "sp"
 
@@ -349,7 +356,9 @@ def _normalize_da_surface_field(
             and dim_sizes_equal(val.sizes["time"], reference.sizes["time"])
             and (
                 val.coords["time"].values is reference.coords["time"].values
-                or np.array_equal(val.coords["time"].values, reference.coords["time"].values)
+                or np.array_equal(
+                    val.coords["time"].values, reference.coords["time"].values
+                )
             )
             and ("time" not in val.indexes or val.indexes["time"].is_unique)
         )
@@ -418,7 +427,9 @@ def _align_da_pressure(
     if not is_dataarray(p_obj):
         p_obj = normalize_pressure_input(p_obj, dim_name=name)
         arr = np.asarray(p_obj)
-        p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        p_dtype = (
+            np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        )
         if arr.ndim == 1:
             if arr.size != expected_n:
                 raise ValueError(f"{name} length {arr.size} must equal {expected_n}")
@@ -449,7 +460,9 @@ def _align_da_pressure(
 
     if p_obj.ndim == 1:
         arr = pressure_to_pa_obj(p_obj, dim_name=str(p_obj.dims[0]))
-        p_dtype = np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        p_dtype = (
+            np.dtype(np.float32) if arr.dtype == np.float32 else np.dtype(np.float64)
+        )
         if arr.size != expected_n:
             raise ValueError(f"{name} length {arr.size} must equal {expected_n}")
         out = (
@@ -521,7 +534,9 @@ def _align_ds_var_aux(
     if da.dims == reference.dims:
         return ps, p_obj, pt_da, pb_da
     da_ps = (
-        _normalize_da_surface_field(ps, da, vdim, "surface_pressure", xr_mod, allow_lnsp=False)
+        _normalize_da_surface_field(
+            ps, da, vdim, "surface_pressure", xr_mod, allow_lnsp=False
+        )
         if ps is not None
         else ps
     )
@@ -586,7 +601,11 @@ def _build_shared_ds_coords(
     target_set = set(target_dims)
     coords: dict[str, Any] = {}
     for d in target_dims:
-        if d in source.coords and source.coords[d].ndim == 1 and source.coords[d].dims == (d,):
+        if (
+            d in source.coords
+            and source.coords[d].ndim == 1
+            and source.coords[d].dims == (d,)
+        ):
             c = source.coords[d]
             coords[d] = xr_mod.IndexVariable(c.dims, c.values, dict(c.attrs))
     for name, coord in source.coords.items():
@@ -594,9 +613,13 @@ def _build_shared_ds_coords(
             continue
         if all(d in target_set for d in coord.dims):
             if coord.ndim == 1 and coord.dims == (name,):
-                coords[name] = xr_mod.IndexVariable(coord.dims, coord.values, dict(coord.attrs))
+                coords[name] = xr_mod.IndexVariable(
+                    coord.dims, coord.values, dict(coord.attrs)
+                )
             else:
-                coords[name] = xr_mod.Variable(coord.dims, coord.values, dict(coord.attrs))
+                coords[name] = xr_mod.Variable(
+                    coord.dims, coord.values, dict(coord.attrs)
+                )
     return coords
 
 
@@ -629,18 +652,26 @@ def _resolve_da_coord_mode(
     has_cf_hybrid = (
         ds_context is not None
         and _dataset_has_hybrid_coeffs(ds_context)
-        and (_find_hybrid_dim(reference) == vertical_dim or surface_pressure is not None)
+        and (
+            _find_hybrid_dim(reference) == vertical_dim or surface_pressure is not None
+        )
     )
     use_hybrid = hybrid_coefficients is not None
     auto_pressure_1d = None
     if has_explicit_mode == 0:
-        if ("GRIB_pv" in reference.attrs and (vertical_dim in _HYBRID_DIM_NAMES or surface_pressure is not None)) or has_cf_hybrid:
+        if (
+            "GRIB_pv" in reference.attrs
+            and (vertical_dim in _HYBRID_DIM_NAMES or surface_pressure is not None)
+        ) or has_cf_hybrid:
             use_hybrid = True
         elif vertical_dim in _PRESSURE_DIM_NAMES and vertical_dim in reference.coords:
             auto_pressure_1d = _pressure_coord_in_pa(
                 reference.coords[vertical_dim], vertical_dim
             )
-        elif "pressure" in reference.coords and vertical_dim in reference.coords["pressure"].dims:
+        elif (
+            "pressure" in reference.coords
+            and vertical_dim in reference.coords["pressure"].dims
+        ):
             pressure = reference.coords["pressure"]
         elif "GRIB_pv" in reference.attrs:
             use_hybrid = True
@@ -674,9 +705,16 @@ def _resolve_da_coord_mode(
                 ds_context, vertical_dim=vertical_dim
             )
         if surface_pressure is None:
-            raise ValueError("surface_pressure is required for hybrid column integration")
+            raise ValueError(
+                "surface_pressure is required for hybrid column integration"
+            )
         ps = _normalize_da_surface_field(
-            surface_pressure, reference, vertical_dim, "surface_pressure", xr_mod, allow_lnsp=True
+            surface_pressure,
+            reference,
+            vertical_dim,
+            "surface_pressure",
+            xr_mod,
+            allow_lnsp=True,
         )
         return ("hybrid", ak, bk, ps, True, None, None)
 
@@ -684,7 +722,12 @@ def _resolve_da_coord_mode(
         None
         if surface_pressure is None
         else _normalize_da_surface_field(
-            surface_pressure, reference, vertical_dim, "surface_pressure", xr_mod, allow_lnsp=True
+            surface_pressure,
+            reference,
+            vertical_dim,
+            "surface_pressure",
+            xr_mod,
+            allow_lnsp=True,
         )
     )
     if half_pressures is not None:
@@ -717,8 +760,12 @@ def _align_matching_da(
             )
         return xr_mod.DataArray(arr, dims=reference.dims, coords=reference.coords)
     if set(field.dims) != set(reference.dims):
-        raise ValueError(f"{name} dims {field.dims} must match reference dims {reference.dims}")
-    aligned = field if field.dims == reference.dims else field.transpose(*reference.dims)
+        raise ValueError(
+            f"{name} dims {field.dims} must match reference dims {reference.dims}"
+        )
+    aligned = (
+        field if field.dims == reference.dims else field.transpose(*reference.dims)
+    )
     if not shapes_equal(aligned.shape, reference.shape):
         raise ValueError(
             f"{name} shape {aligned.shape} must match reference shape {reference.shape}"
@@ -748,7 +795,9 @@ def _build_coord_kwargs_for_selection(
     else:
         assert p_vdim is not None
         p_blk = _slice_aligned(p_obj, selection)
-        p_dtype = np.dtype(np.float32) if p_blk.dtype == np.float32 else np.dtype(np.float64)
+        p_dtype = (
+            np.dtype(np.float32) if p_blk.dtype == np.float32 else np.dtype(np.float64)
+        )
         p_in, _, _ = _view_da_strided_3d(p_blk, p_vdim, p_dtype)
     key = "p_half" if coord_mode == "p_half" else "p_full"
     return {key: p_in, "ps": ps_flat}
@@ -818,7 +867,9 @@ def _build_vertical_cost_profile(
     return OperatorCostProfile(
         name=name,
         fixed_table_bytes=max(0, int(fixed_table_bytes)),
-        scratch_bytes_per_unit=max(0, int(ncol) * max(1, int(n_fields)) * max(1, int(scratch_per_col_level))),
+        scratch_bytes_per_unit=max(
+            0, int(ncol) * max(1, int(n_fields)) * max(1, int(scratch_per_col_level))
+        ),
         output_state_bytes=max(0, int(ncol) * max(0, int(state_bytes_per_col))),
         optimal_min_batch=max(1, int(optimal_min_batch)),
         optimal_max_batch=max(1, int(optimal_max_batch)),
@@ -882,7 +933,9 @@ def _iter_contiguous_col_slices(
                 yield (prefix + (slice(s, e),) + rem, c0, c1)
         else:
             for i in range(dim_sz):
-                yield from _walk(ax + 1, prefix + (slice(i, i + 1),), base_offset + i * sub_cols)
+                yield from _walk(
+                    ax + 1, prefix + (slice(i, i + 1),), base_offset + i * sub_cols
+                )
 
     yield from _walk(0, (), 0)
 
@@ -962,7 +1015,11 @@ def _merge_explicit_lead_chunks(
     label: str = "input",
 ) -> dict[str, int] | None:
     """Promote an integer ``chunks`` argument to a leading-dim chunk map when not vertically streaming."""
-    if lead_chunks is not None or not isinstance(raw_chunks, int) or isinstance(raw_chunks, bool):
+    if (
+        lead_chunks is not None
+        or not isinstance(raw_chunks, int)
+        or isinstance(raw_chunks, bool)
+    ):
         return lead_chunks
     return resolve_leading_chunks_arg(
         raw_chunks,
@@ -1033,7 +1090,9 @@ def _auto_lead_chunks_for_budget(
                     remaining_inner *= sz
                 else:
                     step = max(1, target_cols // remaining_inner)
-                    merged[str(d_str)] = min(merged[str(d_str)], step) if str(d_str) in merged else step
+                    merged[str(d_str)] = (
+                        min(merged[str(d_str)], step) if str(d_str) in merged else step
+                    )
                     remaining_inner *= step
     return merged or None
 
@@ -1208,7 +1267,9 @@ def _create_column_acc(
         "vertical_axis": 1,
     }
     if coord_mode == "hybrid":
-        return StreamingColumnIntegralAccumulator.hybrid(mode, ak, bk, ps_arg, **common_kw)
+        return StreamingColumnIntegralAccumulator.hybrid(
+            mode, ak, bk, ps_arg, **common_kw
+        )
     factory = {
         ("p_half", True): StreamingColumnIntegralAccumulator.half_pressure_1d,
         ("p_full", True): StreamingColumnIntegralAccumulator.full_pressure_1d,
@@ -1260,7 +1321,9 @@ def _resolve_column_stream_dir(
     return ("top_down" if is_rev else "bottom_up", is_rev)
 
 
-def _slice_da_p_chunk(p_blk_base: Any, p_vdim: str | None, coord_mode: str, k_start: int, k_stop: int) -> Any:
+def _slice_da_p_chunk(
+    p_blk_base: Any, p_vdim: str | None, coord_mode: str, k_start: int, k_stop: int
+) -> Any:
     if p_blk_base is None:
         return None
     assert p_vdim is not None
@@ -1328,7 +1391,9 @@ def _run_column_integral_da_values(
             explicit_chunks=lead_chunks,
             raw_chunks=chunks,
         )
-    selections = list(_leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks))
+    selections = list(
+        _leading_chunk_selections(da, vertical_dim=vertical_dim, chunks=lead_chunks)
+    )
     single_chunk = len(selections) == 1
     out_values = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
 
@@ -1368,11 +1433,17 @@ def _run_column_integral_da_values(
             ):
                 sub_block = block.isel({vertical_dim: slice(k_start, k_stop)})
                 vals_3d, _, _ = _view_da_strided_3d(sub_block, vertical_dim, out_dtype)
-                p_chunk = _slice_da_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
+                p_chunk = _slice_da_p_chunk(
+                    p_blk_base, p_vdim, coord_mode, k_start, k_stop
+                )
                 acc.update_scalar(k_start, k_stop, vals_3d, p_chunk=p_chunk)
-            native = np.asarray(acc.finalize(consume=True, as_xarray=False), dtype=out_dtype)
+            native = np.asarray(
+                acc.finalize(consume=True, as_xarray=False), dtype=out_dtype
+            )
         else:
-            vals_3d, outer_shape, inner_shape = _view_da_strided_3d(block, vertical_dim, out_dtype)
+            vals_3d, outer_shape, inner_shape = _view_da_strided_3d(
+                block, vertical_dim, out_dtype
+            )
             coord_kw = _build_coord_kwargs_for_selection(
                 coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
             )
@@ -1553,7 +1624,9 @@ def column_integral(
                 xr_mod=xr_mod,
             )
             pt_da = _normalize_da_surface_field(p_top, reference, vdim, "p_top", xr_mod)
-            pb_da = _normalize_da_surface_field(p_bottom, reference, vdim, "p_bottom", xr_mod)
+            pb_da = _normalize_da_surface_field(
+                p_bottom, reference, vdim, "p_bottom", xr_mod
+            )
             hist = format_history_with_constants(
                 f"fullpos column_integral divide_by_g={bool(divide_by_g)} skipna={bool(skipna)}",
                 tc,
@@ -1588,13 +1661,28 @@ def column_integral(
                     constants=tc,
                 )
 
-            all_out_dims = list(dict.fromkeys(str(d) for name in selected for d in values[name].dims if d != vdim))
-            shared_coords = _build_shared_ds_coords(values, vdim, tuple(all_out_dims), xr_mod)
+            all_out_dims = list(
+                dict.fromkeys(
+                    str(d) for name in selected for d in values[name].dims if d != vdim
+                )
+            )
+            shared_coords = _build_shared_ds_coords(
+                values, vdim, tuple(all_out_dims), xr_mod
+            )
             data_vars: dict[str, Any] = {}
             for name in selected:
                 da = values[name]
                 da_ps, da_p_obj, da_pt, da_pb = _align_ds_var_aux(
-                    da, reference, vdim, coord_mode, ps, p_1d, p_obj, pt_da, pb_da, xr_mod
+                    da,
+                    reference,
+                    vdim,
+                    coord_mode,
+                    ps,
+                    p_1d,
+                    p_obj,
+                    pt_da,
+                    pb_da,
+                    xr_mod,
                 )
                 extra = {}
                 if keep_attrs and divide_by_g:
@@ -1662,7 +1750,9 @@ def column_integral(
                 constants=tc,
             )
 
-        vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
+        vals_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(
+            arr, axis, work_dtype
+        )
         nlev = vals_3d.shape[1]
         coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=pressure,
@@ -1711,14 +1801,18 @@ def _build_stream_acc(
     need_bottom_up: bool = False,
 ) -> tuple[Any, Any, np.dtype[Any], bool, str]:
     """Construct a ``StreamingColumnIntegralAccumulator`` from NumPy coordinate inputs."""
-    mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
+    mode_count = sum(
+        x is not None for x in (pressure, half_pressures, hybrid_coefficients)
+    )
     if mode_count != 1:
         raise ValueError(
             "specify exactly one of pressure, half_pressures, or hybrid_coefficients"
         )
     pt_arg = _prepare_surface_field(p_top, other_shape, ncol, "p_top")
     pb_arg = _prepare_surface_field(p_bottom, other_shape, ncol, "p_bottom")
-    ps_arg = _prepare_surface_field(surface_pressure, other_shape, ncol, "surface_pressure")
+    ps_arg = _prepare_surface_field(
+        surface_pressure, other_shape, ncol, "surface_pressure"
+    )
 
     p_nd_arr: Any = None
     p_dt: np.dtype[Any] = np.dtype(np.float64)
@@ -1811,7 +1905,9 @@ def _build_stream_acc(
             f"{pname} axis {norm_axis} size {p_raw.shape[norm_axis]} must equal {expected_n}"
         )
     p_nd_arr = p_raw
-    p_dt = np.dtype(np.float32) if p_nd_arr.dtype == np.float32 else np.dtype(np.float64)
+    p_dt = (
+        np.dtype(np.float32) if p_nd_arr.dtype == np.float32 else np.dtype(np.float64)
+    )
     stream_dir, reversed_p = _resolve_column_stream_dir(
         coord_mode=coord_mode,
         p_1d=False,
@@ -1936,10 +2032,15 @@ def _stream_column_integral(
         p_dt=p_dt,
         is_half=is_half,
         step_fn=lambda ks, ke, v_sl, p_chunk: acc.update_scalar(
-            ks, ke, _view_nd_strided_3d(arr[v_sl], norm_axis, work_dtype)[0], p_chunk=p_chunk
+            ks,
+            ke,
+            _view_nd_strided_3d(arr[v_sl], norm_axis, work_dtype)[0],
+            p_chunk=p_chunk,
         ),
     )
-    return _reshape_collapsed(np.asarray(native, dtype=work_dtype), outer_shape, inner_shape)
+    return _reshape_collapsed(
+        np.asarray(native, dtype=work_dtype), outer_shape, inner_shape
+    )
 
 
 def _stream_ivt(
@@ -2069,18 +2170,40 @@ def _stream_column_energy(
             ks,
             ke,
             _view_nd_strided_3d(t_arr[v_sl], norm_axis, work_dtype)[0],
-            q=None if q_arr is None else _view_nd_strided_3d(q_arr[v_sl], norm_axis, work_dtype)[0],
-            phi=None if phi_arr is None else _view_nd_strided_3d(phi_arr[v_sl], norm_axis, work_dtype)[0],
-            u=None if u_arr is None else _view_nd_strided_3d(u_arr[v_sl], norm_axis, work_dtype)[0],
-            v=None if v_arr is None else _view_nd_strided_3d(v_arr[v_sl], norm_axis, work_dtype)[0],
+            q=None
+            if q_arr is None
+            else _view_nd_strided_3d(q_arr[v_sl], norm_axis, work_dtype)[0],
+            phi=None
+            if phi_arr is None
+            else _view_nd_strided_3d(phi_arr[v_sl], norm_axis, work_dtype)[0],
+            u=None
+            if u_arr is None
+            else _view_nd_strided_3d(u_arr[v_sl], norm_axis, work_dtype)[0],
+            v=None
+            if v_arr is None
+            else _view_nd_strided_3d(v_arr[v_sl], norm_axis, work_dtype)[0],
             p_chunk=p_chunk,
         ),
     )
-    rd_c = _reshape_collapsed(np.asarray(res["dse"], dtype=work_dtype), outer_shape, inner_shape)
+    rd_c = _reshape_collapsed(
+        np.asarray(res["dse"], dtype=work_dtype), outer_shape, inner_shape
+    )
     rm_raw = res.get("mse")
     rk_raw = res.get("ke")
-    rm_c = None if rm_raw is None else _reshape_collapsed(np.asarray(rm_raw, dtype=work_dtype), outer_shape, inner_shape)
-    rk_c = None if rk_raw is None else _reshape_collapsed(np.asarray(rk_raw, dtype=work_dtype), outer_shape, inner_shape)
+    rm_c = (
+        None
+        if rm_raw is None
+        else _reshape_collapsed(
+            np.asarray(rm_raw, dtype=work_dtype), outer_shape, inner_shape
+        )
+    )
+    rk_c = (
+        None
+        if rk_raw is None
+        else _reshape_collapsed(
+            np.asarray(rk_raw, dtype=work_dtype), outer_shape, inner_shape
+        )
+    )
     return rd_c, rm_c, rk_c
 
 
@@ -2098,7 +2221,9 @@ def _can_v_stream_multi(
         return True
     if pressure is not None:
         ndim = getattr(pressure, "ndim", None)
-        return (ndim == 1) if isinstance(ndim, int) else (np.asarray(pressure).ndim == 1)
+        return (
+            (ndim == 1) if isinstance(ndim, int) else (np.asarray(pressure).ndim == 1)
+        )
     return True
 
 
@@ -2135,7 +2260,9 @@ def diagnose_tcwv(
         if ds_ctx is not None:
             q_name = _find_dataset_var(ds_ctx, ("q", "Q", "specific_humidity", "hus"))
             if q_name is None:
-                raise KeyError("Dataset must contain 'q', 'specific_humidity', or 'hus'")
+                raise KeyError(
+                    "Dataset must contain 'q', 'specific_humidity', or 'hus'"
+                )
             q_da = ds_ctx[q_name]
         else:
             assert is_dataarray(specific_humidity)
@@ -2221,7 +2348,9 @@ def diagnose_tcwv(
                 constants=tc,
             )
 
-        q_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(arr, axis, work_dtype)
+        q_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(
+            arr, axis, work_dtype
+        )
         nlev = q_3d.shape[1]
         coord_kw, pt_arg, pb_arg = _resolve_coord_kwargs(
             pressure=pressure,
@@ -2291,7 +2420,9 @@ def diagnose_ivt(
                 v = ds_ctx[v_name]
             q_name = _find_dataset_var(ds_ctx, ("q", "Q", "specific_humidity", "hus"))
             if q_name is None:
-                raise KeyError("Dataset must contain 'q', 'specific_humidity', or 'hus'")
+                raise KeyError(
+                    "Dataset must contain 'q', 'specific_humidity', or 'hus'"
+                )
             q_da = ds_ctx[q_name]
         else:
             if u is None or v is None:
@@ -2344,7 +2475,9 @@ def diagnose_ivt(
                     explicit_chunks=lead_chunks,
                     raw_chunks=chunks,
                 )
-            selections = list(_leading_chunk_selections(q_da, vertical_dim=vdim, chunks=lead_chunks))
+            selections = list(
+                _leading_chunk_selections(q_da, vertical_dim=vdim, chunks=lead_chunks)
+            )
             single_chunk = len(selections) == 1
             iu_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
             iv_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
@@ -2389,14 +2522,18 @@ def diagnose_ivt(
                         q_s = _view_da_strided_3d(qb.isel(sl_v), vdim, out_dtype)[0]
                         u_s = _view_da_strided_3d(ub.isel(sl_v), vdim, out_dtype)[0]
                         v_s = _view_da_strided_3d(vb.isel(sl_v), vdim, out_dtype)[0]
-                        p_chunk = _slice_da_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
+                        p_chunk = _slice_da_p_chunk(
+                            p_blk_base, p_vdim, coord_mode, k_start, k_stop
+                        )
                         acc.update_ivt(k_start, k_stop, q_s, u_s, v_s, p_chunk=p_chunk)
                     ru, rv, rm = acc.finalize(consume=True, as_xarray=False)
                     ru = np.asarray(ru, dtype=out_dtype)
                     rv = np.asarray(rv, dtype=out_dtype)
                     rm = np.asarray(rm, dtype=out_dtype)
                 else:
-                    q_3d, outer_shape, inner_shape = _view_da_strided_3d(qb, vdim, out_dtype)
+                    q_3d, outer_shape, inner_shape = _view_da_strided_3d(
+                        qb, vdim, out_dtype
+                    )
                     u_3d, _, _ = _view_da_strided_3d(ub, vdim, out_dtype)
                     v_3d, _, _ = _view_da_strided_3d(vb, vdim, out_dtype)
                     coord_kw = _build_coord_kwargs_for_selection(
@@ -2418,7 +2555,9 @@ def diagnose_ivt(
                 if single_chunk:
                     iu_out, iv_out, im_out = ru_c, rv_c, rm_c
                 else:
-                    assert iu_out is not None and iv_out is not None and im_out is not None
+                    assert (
+                        iu_out is not None and iv_out is not None and im_out is not None
+                    )
                     idx = tuple(selection.get(d, slice(None)) for d in out_dims)
                     iu_out[idx] = ru_c
                     iv_out[idx] = rv_c
@@ -2426,7 +2565,9 @@ def diagnose_ivt(
 
         base_attrs = _clean_surface_attrs(q_da.attrs, keep_attrs=keep_attrs)
         base_attrs["vertical_backend"] = "FULLPOS"
-        hist = format_history_with_constants(f"fullpos diagnose_ivt skipna={bool(skipna)}", tc)
+        hist = format_history_with_constants(
+            f"fullpos diagnose_ivt skipna={bool(skipna)}", tc
+        )
 
         def _var_attrs(long_name: str, std_name: str | None = None) -> dict[str, Any]:
             a = dict(base_attrs)
@@ -2521,7 +2662,9 @@ def diagnose_ivt(
                 constants=tc,
             )
 
-        q_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(q_arr, axis, work_dtype)
+        q_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(
+            q_arr, axis, work_dtype
+        )
         u_3d, _, _, _ = _view_nd_strided_3d(u_arr, axis, work_dtype)
         v_3d, _, _, _ = _view_nd_strided_3d(v_arr, axis, work_dtype)
         nlev = q_3d.shape[1]
@@ -2558,7 +2701,9 @@ def _validate_ke_inputs(u: Any, v: Any, include_ke: bool | None) -> tuple[Any, A
     if include_ke is False:
         return None, None
     if (u is None) != (v is None):
-        raise ValueError("u and v must both be provided together to compute kinetic energy")
+        raise ValueError(
+            "u and v must both be provided together to compute kinetic energy"
+        )
     if include_ke is True and (u is None or v is None):
         raise ValueError("include_ke=True requires both u and v")
     return u, v
@@ -2621,7 +2766,9 @@ def diagnose_column_energy(
             t_da = ds_ctx[t_name]
             vdim = _detect_vertical_dim(t_da, vertical_dim)
             if specific_humidity is None:
-                q_name = _find_dataset_var(ds_ctx, ("q", "Q", "specific_humidity", "hus"))
+                q_name = _find_dataset_var(
+                    ds_ctx, ("q", "Q", "specific_humidity", "hus")
+                )
                 if q_name is not None and vdim in ds_ctx[q_name].dims:
                     specific_humidity = ds_ctx[q_name]
             if geopotential is None:
@@ -2629,7 +2776,14 @@ def diagnose_column_energy(
                 if z_name is not None and vdim in ds_ctx[z_name].dims:
                     geopotential = ds_ctx[z_name]
             if orography_geopotential is None and geopotential is None:
-                for oc in ("z", "orog", "orography_geopotential", "phis", "PHIS", "fis"):
+                for oc in (
+                    "z",
+                    "orog",
+                    "orography_geopotential",
+                    "phis",
+                    "PHIS",
+                    "fis",
+                ):
                     if oc in ds_ctx.data_vars and vdim not in ds_ctx[oc].dims:
                         orography_geopotential = ds_ctx[oc]
                         break
@@ -2650,7 +2804,9 @@ def diagnose_column_energy(
         q_da = (
             None
             if specific_humidity is None
-            else _align_matching_da(specific_humidity, t_da, vdim, "specific_humidity", xr_mod)
+            else _align_matching_da(
+                specific_humidity, t_da, vdim, "specific_humidity", xr_mod
+            )
         )
         phi_da = (
             None
@@ -2683,14 +2839,21 @@ def diagnose_column_energy(
             orography_geopotential, t_da, vdim, "orography_geopotential", xr_mod
         )
         if orog_da is not None:
-            orog_da, _ = convert_to_si(orog_da, "geopotential", name="orography_geopotential")
+            orog_da, _ = convert_to_si(
+                orog_da, "geopotential", name="orography_geopotential"
+            )
         pt_da = _normalize_da_surface_field(p_top, t_da, vdim, "p_top", xr_mod)
         pb_da = _normalize_da_surface_field(p_bottom, t_da, vdim, "p_bottom", xr_mod)
 
         out_dtype = _resolve_work_dtype(t_da, q_da, phi_da, u_da, v_da)
         out_dims = tuple(str(d) for d in t_da.dims if d != vdim)
         out_shape = tuple(t_da.sizes[d] for d in out_dims)
-        n_3d = 1 + int(q_da is not None) + int(phi_da is not None) + 2 * int(u_da is not None)
+        n_3d = (
+            1
+            + int(q_da is not None)
+            + int(phi_da is not None)
+            + 2 * int(u_da is not None)
+        )
 
         with _budget_ctx(max_mem), scoped_threads(num_threads):
             should_stream, v_chunk_explicit, lead_chunks, storage_chunk_levels = (
@@ -2713,19 +2876,45 @@ def diagnose_column_energy(
                     explicit_chunks=lead_chunks,
                     raw_chunks=chunks,
                 )
-            selections = list(_leading_chunk_selections(t_da, vertical_dim=vdim, chunks=lead_chunks))
+            selections = list(
+                _leading_chunk_selections(t_da, vertical_dim=vdim, chunks=lead_chunks)
+            )
             single_chunk = len(selections) == 1
             dse_out = None if single_chunk else np.empty(out_shape, dtype=out_dtype)
-            mse_out = None if (single_chunk or q_da is None) else np.empty(out_shape, dtype=out_dtype)
-            ke_out = None if (single_chunk or u_da is None) else np.empty(out_shape, dtype=out_dtype)
+            mse_out = (
+                None
+                if (single_chunk or q_da is None)
+                else np.empty(out_shape, dtype=out_dtype)
+            )
+            ke_out = (
+                None
+                if (single_chunk or u_da is None)
+                else np.empty(out_shape, dtype=out_dtype)
+            )
 
             fn = _native_col_fn("diagnose_column_energy")
             for selection in selections:
                 tb = t_da.isel(selection) if selection else t_da
-                qb = None if q_da is None else (q_da.isel(selection) if selection else q_da)
-                pb = None if phi_da is None else (phi_da.isel(selection) if selection else phi_da)
-                ub = None if u_da is None else (u_da.isel(selection) if selection else u_da)
-                vb = None if v_da is None else (v_da.isel(selection) if selection else v_da)
+                qb = (
+                    None
+                    if q_da is None
+                    else (q_da.isel(selection) if selection else q_da)
+                )
+                pb = (
+                    None
+                    if phi_da is None
+                    else (phi_da.isel(selection) if selection else phi_da)
+                )
+                ub = (
+                    None
+                    if u_da is None
+                    else (u_da.isel(selection) if selection else u_da)
+                )
+                vb = (
+                    None
+                    if v_da is None
+                    else (v_da.isel(selection) if selection else v_da)
+                )
                 orog_arg = _flatten_surface(_slice_aligned(orog_da, selection))
                 pt_arg = _flatten_surface(_slice_aligned(pt_da, selection))
                 pb_arg = _flatten_surface(_slice_aligned(pb_da, selection))
@@ -2741,7 +2930,8 @@ def diagnose_column_energy(
                         p_vdim=p_vdim,
                         need_bottom_up=phi_da is None,
                         hybrid_reversed=(
-                            coord_mode == "hybrid" and hybrid_levels_reversed(ak, bk, ps_arg)
+                            coord_mode == "hybrid"
+                            and hybrid_levels_reversed(ak, bk, ps_arg)
                         ),
                     )
                     acc = _create_column_acc(
@@ -2774,22 +2964,75 @@ def diagnose_column_energy(
                     ):
                         sl_v = {vdim: slice(k_start, k_stop)}
                         t_s = _view_da_strided_3d(tb.isel(sl_v), vdim, out_dtype)[0]
-                        q_s = None if qb is None else _view_da_strided_3d(qb.isel(sl_v), vdim, out_dtype)[0]
-                        phi_s = None if pb is None else _view_da_strided_3d(pb.isel(sl_v), vdim, out_dtype)[0]
-                        u_s = None if ub is None else _view_da_strided_3d(ub.isel(sl_v), vdim, out_dtype)[0]
-                        v_s = None if vb is None else _view_da_strided_3d(vb.isel(sl_v), vdim, out_dtype)[0]
-                        p_chunk = _slice_da_p_chunk(p_blk_base, p_vdim, coord_mode, k_start, k_stop)
-                        acc.update_energy(k_start, k_stop, t_s, q=q_s, phi=phi_s, u=u_s, v=v_s, p_chunk=p_chunk)
+                        q_s = (
+                            None
+                            if qb is None
+                            else _view_da_strided_3d(qb.isel(sl_v), vdim, out_dtype)[0]
+                        )
+                        phi_s = (
+                            None
+                            if pb is None
+                            else _view_da_strided_3d(pb.isel(sl_v), vdim, out_dtype)[0]
+                        )
+                        u_s = (
+                            None
+                            if ub is None
+                            else _view_da_strided_3d(ub.isel(sl_v), vdim, out_dtype)[0]
+                        )
+                        v_s = (
+                            None
+                            if vb is None
+                            else _view_da_strided_3d(vb.isel(sl_v), vdim, out_dtype)[0]
+                        )
+                        p_chunk = _slice_da_p_chunk(
+                            p_blk_base, p_vdim, coord_mode, k_start, k_stop
+                        )
+                        acc.update_energy(
+                            k_start,
+                            k_stop,
+                            t_s,
+                            q=q_s,
+                            phi=phi_s,
+                            u=u_s,
+                            v=v_s,
+                            p_chunk=p_chunk,
+                        )
                     res = acc.finalize(consume=True, as_xarray=False)
                     rd = np.asarray(res["dse"], dtype=out_dtype)
-                    rm = None if res.get("mse") is None else np.asarray(res["mse"], dtype=out_dtype)
-                    rk = None if res.get("ke") is None else np.asarray(res["ke"], dtype=out_dtype)
+                    rm = (
+                        None
+                        if res.get("mse") is None
+                        else np.asarray(res["mse"], dtype=out_dtype)
+                    )
+                    rk = (
+                        None
+                        if res.get("ke") is None
+                        else np.asarray(res["ke"], dtype=out_dtype)
+                    )
                 else:
-                    t_3d, outer_shape, inner_shape = _view_da_strided_3d(tb, vdim, out_dtype)
-                    q_3d = None if qb is None else _view_da_strided_3d(qb, vdim, out_dtype)[0]
-                    phi_3d = None if pb is None else _view_da_strided_3d(pb, vdim, out_dtype)[0]
-                    u_3d = None if ub is None else _view_da_strided_3d(ub, vdim, out_dtype)[0]
-                    v_3d = None if vb is None else _view_da_strided_3d(vb, vdim, out_dtype)[0]
+                    t_3d, outer_shape, inner_shape = _view_da_strided_3d(
+                        tb, vdim, out_dtype
+                    )
+                    q_3d = (
+                        None
+                        if qb is None
+                        else _view_da_strided_3d(qb, vdim, out_dtype)[0]
+                    )
+                    phi_3d = (
+                        None
+                        if pb is None
+                        else _view_da_strided_3d(pb, vdim, out_dtype)[0]
+                    )
+                    u_3d = (
+                        None
+                        if ub is None
+                        else _view_da_strided_3d(ub, vdim, out_dtype)[0]
+                    )
+                    v_3d = (
+                        None
+                        if vb is None
+                        else _view_da_strided_3d(vb, vdim, out_dtype)[0]
+                    )
                     coord_kw = _build_coord_kwargs_for_selection(
                         coord_mode, ak, bk, ps, p_1d, p_obj, p_vdim, selection
                     )
@@ -2807,8 +3050,16 @@ def diagnose_column_energy(
                         constants=tc,
                     )
                 rd_c = _reshape_collapsed(rd, outer_shape, inner_shape)
-                rm_c = None if rm is None else _reshape_collapsed(rm, outer_shape, inner_shape)
-                rk_c = None if rk is None else _reshape_collapsed(rk, outer_shape, inner_shape)
+                rm_c = (
+                    None
+                    if rm is None
+                    else _reshape_collapsed(rm, outer_shape, inner_shape)
+                )
+                rk_c = (
+                    None
+                    if rk is None
+                    else _reshape_collapsed(rk, outer_shape, inner_shape)
+                )
                 if single_chunk:
                     dse_out, mse_out, ke_out = rd_c, rm_c, rk_c
                 else:
@@ -2873,7 +3124,9 @@ def diagnose_column_energy(
             specific_humidity, "specific_humidity", name="specific_humidity"
         )
     if geopotential is not None:
-        geopotential, _ = convert_to_si(geopotential, "geopotential", name="geopotential")
+        geopotential, _ = convert_to_si(
+            geopotential, "geopotential", name="geopotential"
+        )
     if u is not None:
         u, _ = convert_to_si(u, "wind_speed", name="u")
     if v is not None:
@@ -2895,10 +3148,17 @@ def diagnose_column_energy(
         ("v", v_arr),
     ):
         if other is not None and other.shape != t_arr.shape:
-            raise ValueError(f"{name} shape {other.shape} must match temperature shape {t_arr.shape}")
+            raise ValueError(
+                f"{name} shape {other.shape} must match temperature shape {t_arr.shape}"
+            )
     norm_axis = _validate_nd_axis(t_arr, axis)
     work_dtype = _resolve_work_dtype(t_arr, q_arr, phi_arr, u_arr, v_arr)
-    n_3d = 1 + int(q_arr is not None) + int(phi_arr is not None) + 2 * int(u_arr is not None)
+    n_3d = (
+        1
+        + int(q_arr is not None)
+        + int(phi_arr is not None)
+        + 2 * int(u_arr is not None)
+    )
     can_v_stream = _can_v_stream_multi(
         pressure=pressure,
         half_pressures=half_pressures,
@@ -2937,12 +3197,24 @@ def diagnose_column_energy(
             )
             return _pack_energy_result(dse_c, mse_c, ke_c)
 
-        t_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(t_arr, axis, work_dtype)
+        t_3d, outer_shape, inner_shape, norm_axis = _view_nd_strided_3d(
+            t_arr, axis, work_dtype
+        )
         nlev = t_3d.shape[1]
-        q_3d = None if q_arr is None else _view_nd_strided_3d(q_arr, axis, work_dtype)[0]
-        phi_3d = None if phi_arr is None else _view_nd_strided_3d(phi_arr, axis, work_dtype)[0]
-        u_3d = None if u_arr is None else _view_nd_strided_3d(u_arr, axis, work_dtype)[0]
-        v_3d = None if v_arr is None else _view_nd_strided_3d(v_arr, axis, work_dtype)[0]
+        q_3d = (
+            None if q_arr is None else _view_nd_strided_3d(q_arr, axis, work_dtype)[0]
+        )
+        phi_3d = (
+            None
+            if phi_arr is None
+            else _view_nd_strided_3d(phi_arr, axis, work_dtype)[0]
+        )
+        u_3d = (
+            None if u_arr is None else _view_nd_strided_3d(u_arr, axis, work_dtype)[0]
+        )
+        v_3d = (
+            None if v_arr is None else _view_nd_strided_3d(v_arr, axis, work_dtype)[0]
+        )
         other_shape = outer_shape + inner_shape
         ncol = _prod(other_shape)
 

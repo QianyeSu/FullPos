@@ -40,13 +40,14 @@ from fullpos import (
 )
 from fullpos.grids import parse_grid
 
-
 # ---------------------------------------------------------------------------
 # 1. Lambert Azimuthal Equal Area (LAEA, GDT 3.140)
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("lat0,lon0", [(0.0, 0.0), (52.0, 10.0), (-35.0, 145.0), (90.0, 0.0), (-90.0, 30.0)])
+@pytest.mark.parametrize(
+    "lat0,lon0", [(0.0, 0.0), (52.0, 10.0), (-35.0, 145.0), (90.0, 0.0), (-90.0, 30.0)]
+)
 @pytest.mark.parametrize(
     "ellipsoid",
     [
@@ -93,7 +94,9 @@ def test_laea_forward_inverse_roundtrip_spherical_and_ellipsoidal(
     sx, sy = g.forward(sample_lats, sample_lons)
     rlat, rlon = g.inverse(sx, sy)
     np.testing.assert_allclose(rlat, sample_lats, rtol=0.0, atol=1.0e-12)
-    np.testing.assert_allclose(np.mod(rlon - sample_lons + 180.0, 360.0) - 180.0, 0.0, atol=1.0e-12)
+    np.testing.assert_allclose(
+        np.mod(rlon - sample_lons + 180.0, 360.0) - 180.0, 0.0, atol=1.0e-12
+    )
 
     # Equal-area invariant: h * k == 1.0 and rotation cosines orthogonal
     h, k = g.scale_factors()
@@ -142,7 +145,9 @@ def test_laea_wind_rotation_regridding_operators_and_metadata(tmp_path: Path) ->
     fpw_path = tmp_path / "f24_to_laea.fpw"
     save_weights(rg, fpw_path)
     rg_loaded = load_weights(fpw_path)
-    np.testing.assert_allclose(rg_loaded.regrid_values(f_src), out_da.values, atol=1.0e-12)
+    np.testing.assert_allclose(
+        rg_loaded.regrid_values(f_src), out_da.values, atol=1.0e-12
+    )
 
     # Solid-body rotation wind test into/out of LAEA
     u0 = 15.0
@@ -178,9 +183,21 @@ def test_laea_wind_rotation_regridding_operators_and_metadata(tmp_path: Path) ->
     "sat_lon,sat_lat,ellipsoid",
     [
         (0.0, 0.0, {"semi_major_axis": None, "semi_minor_axis": None}),
-        (-75.0, 0.0, {"semi_major_axis": 6_378_137.0, "semi_minor_axis": 6_356_752.314_245}),
-        (140.7, 0.0, {"semi_major_axis": 6_378_137.0, "semi_minor_axis": 6_356_752.314_245}),
-        (0.0, 5.0, {"semi_major_axis": 6_378_137.0, "semi_minor_axis": 6_356_752.314_245}),
+        (
+            -75.0,
+            0.0,
+            {"semi_major_axis": 6_378_137.0, "semi_minor_axis": 6_356_752.314_245},
+        ),
+        (
+            140.7,
+            0.0,
+            {"semi_major_axis": 6_378_137.0, "semi_minor_axis": 6_356_752.314_245},
+        ),
+        (
+            0.0,
+            5.0,
+            {"semi_major_axis": 6_378_137.0, "semi_minor_axis": 6_356_752.314_245},
+        ),
     ],
 )
 def test_space_view_forward_inverse_and_disk_mask(
@@ -213,23 +230,35 @@ def test_space_view_forward_inverse_and_disk_mask(
     assert np.all(np.isnan(lats[~mask])) and np.all(np.isnan(lons[~mask]))
     assert np.all(np.isnan(mf[~mask]))
     assert np.all(np.isfinite(lats[mask])) and np.all(np.isfinite(lons[mask]))
-    assert np.all(np.isfinite(mf[mask])) and np.all(mf[mask] > 0.0) and np.all(mf[mask] <= 1.01)
-    assert mf[n // 2, n // 2] == pytest.approx(1.0, abs=1.0e-2 if ellipsoid["semi_major_axis"] else 1.0e-12)
-    np.testing.assert_allclose(ca[mask] ** 2 + sa[mask] ** 2, 1.0, rtol=0.0, atol=1.0e-13)
-    np.testing.assert_allclose(g.map_factor(), mf, rtol=1.0e-13, atol=1.0e-13, equal_nan=True)
+    assert (
+        np.all(np.isfinite(mf[mask]))
+        and np.all(mf[mask] > 0.0)
+        and np.all(mf[mask] <= 1.01)
+    )
+    assert mf[n // 2, n // 2] == pytest.approx(
+        1.0, abs=1.0e-2 if ellipsoid["semi_major_axis"] else 1.0e-12
+    )
+    np.testing.assert_allclose(
+        ca[mask] ** 2 + sa[mask] ** 2, 1.0, rtol=0.0, atol=1.0e-13
+    )
+    np.testing.assert_allclose(
+        g.map_factor(), mf, rtol=1.0e-13, atol=1.0e-13, equal_nan=True
+    )
     h_sv, k_sv = g.scale_factors()
     assert np.all(np.isnan(h_sv[~mask])) and np.all(np.isnan(k_sv[~mask]))
     assert np.all(np.isfinite(h_sv[mask])) and np.all(h_sv[mask] > 0.0)
     assert np.all(np.isfinite(k_sv[mask])) and np.all(k_sv[mask] > 0.0)
     assert np.all(h_sv[mask] <= k_sv[mask] + 1.0e-12)
-    np.testing.assert_allclose(np.sqrt(h_sv * k_sv), mf, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        np.sqrt(h_sv * k_sv), mf, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+    )
     off_nadir = mask.copy()
     off_nadir[n // 2, n // 2] = False
     assert not np.allclose(h_sv[off_nadir], k_sv[off_nadir])
     nadir_tol = 1.0e-2 if ellipsoid["semi_major_axis"] else 1.0e-7
-    assert h_sv[n // 2, n // 2] == pytest.approx(1.0, abs=nadir_tol) and k_sv[n // 2, n // 2] == pytest.approx(
-        1.0, abs=nadir_tol
-    )
+    assert h_sv[n // 2, n // 2] == pytest.approx(1.0, abs=nadir_tol) and k_sv[
+        n // 2, n // 2
+    ] == pytest.approx(1.0, abs=nadir_tol)
 
     # Sub-satellite center matches sat_lat, sat_lon
     assert lats[n // 2, n // 2] == pytest.approx(sat_lat, abs=1.0e-12)
@@ -239,7 +268,7 @@ def test_space_view_forward_inverse_and_disk_mask(
     # Round-trip on well-interior disk points (< 1e-12)
     x_grid, y_grid = np.meshgrid(g.x_values(), g.y_values(), indexing="xy")
     interior = mask.copy()
-    interior &= (np.hypot(x_grid, y_grid) < 0.13)
+    interior &= np.hypot(x_grid, y_grid) < 0.13
     x_rt, y_rt = g.forward(lats[interior], lons[interior])
     np.testing.assert_allclose(x_rt, x_grid[interior], rtol=0.0, atol=1.0e-12)
     np.testing.assert_allclose(y_rt, y_grid[interior], rtol=0.0, atol=1.0e-12)
@@ -256,7 +285,9 @@ def test_space_view_forward_inverse_and_disk_mask(
 
 def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
     xr = pytest.importorskip("xarray")
-    g = space_view_grid(nx=35, ny=35, dx=0.0095, sat_lon=0.0, sat_lat=0.0, sweep_axis="y")
+    g = space_view_grid(
+        nx=35, ny=35, dx=0.0095, sat_lon=0.0, sat_lat=0.0, sweep_axis="y"
+    )
     disk = g.earth_disk_mask()
     assert bool(disk.any()) and not bool(disk.all())
 
@@ -287,7 +318,9 @@ def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
     rg2 = load_weights(fpw_path)
     out_fpw = rg2.regrid_values(f_src)
     assert np.all(np.isnan(out_fpw[~disk]))
-    np.testing.assert_allclose(out_fpw[disk], rg.regrid_values(f_src)[disk], atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_fpw[disk], rg.regrid_values(f_src)[disk], atol=1.0e-12
+    )
 
     # SpaceView -> LL10.0 source regridding (FE, KNN, Voronoi)
     sv_vals = np.where(disk, np.cos(np.deg2rad(g.lat_values())), np.nan)
@@ -299,16 +332,27 @@ def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
     u_src = 10.0 * np.cos(np.deg2rad(lat2d))
     v_src = 3.0 * np.cos(np.deg2rad(lat2d))
     ug, vg = regrid_vector(
-        u_src, v_src, source_grid="F24", target_grid=g, method="bilinear", rotate_to_grid=True
+        u_src,
+        v_src,
+        source_grid="F24",
+        target_grid=g,
+        method="bilinear",
+        rotate_to_grid=True,
     )
     assert np.all(np.isnan(ug[~disk])) and np.all(np.isnan(vg[~disk]))
     u_geo, v_geo = rotate_winds_to_grid(ug, vg, g, inverse=True)
     tlats = np.deg2rad(g.lat_values())
-    np.testing.assert_allclose(u_geo[disk], 10.0 * np.cos(tlats[disk]), rtol=0.0, atol=0.15)
-    np.testing.assert_allclose(v_geo[disk], 3.0 * np.cos(tlats[disk]), rtol=0.0, atol=0.15)
+    np.testing.assert_allclose(
+        u_geo[disk], 10.0 * np.cos(tlats[disk]), rtol=0.0, atol=0.15
+    )
+    np.testing.assert_allclose(
+        v_geo[disk], 3.0 * np.cos(tlats[disk]), rtol=0.0, atol=0.15
+    )
 
     # Nabla operators mask off-disk cleanly to NaN
-    da_sv = xr.DataArray(sv_vals, dims=("y", "x"), coords={"y": g.y_values(), "x": g.x_values()})
+    da_sv = xr.DataArray(
+        sv_vals, dims=("y", "x"), coords={"y": g.y_values(), "x": g.x_values()}
+    )
     gx, gy = nabla_gradient(da_sv, grid=g)
     assert np.all(np.isnan(gx.values[~disk])) and np.all(np.isnan(gy.values[~disk]))
     assert np.isfinite(gx.values[17, 17])
@@ -326,12 +370,18 @@ def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
         assert np.all(np.isfinite(mf45[disk45])) and np.all(mf45[disk45] > 0.0)
         assert np.all(np.isnan(mf45[~disk45]))
         assert np.all(np.isnan(h45[~disk45])) and np.all(np.isnan(k45[~disk45]))
-        assert np.all(h45[disk45] > 0.0) and np.all(h45[disk45] <= k45[disk45] + 1.0e-12)
-        np.testing.assert_allclose(np.sqrt(h45 * k45), mf45, rtol=1.0e-12, atol=1.0e-12, equal_nan=True)
+        assert np.all(h45[disk45] > 0.0) and np.all(
+            h45[disk45] <= k45[disk45] + 1.0e-12
+        )
+        np.testing.assert_allclose(
+            np.sqrt(h45 * k45), mf45, rtol=1.0e-12, atol=1.0e-12, equal_nan=True
+        )
         off45 = disk45.copy()
         off45[10, 10] = False
         assert not np.allclose(h45[off45], k45[off45])
-        assert h45[10, 10] == pytest.approx(1.0, abs=1.0e-7) and k45[10, 10] == pytest.approx(1.0, abs=1.0e-7)
+        assert h45[10, 10] == pytest.approx(1.0, abs=1.0e-7) and k45[
+            10, 10
+        ] == pytest.approx(1.0, abs=1.0e-7)
         assert mf45[10, 10] == pytest.approx(1.0, abs=1.0e-12)
         x0 = float(sv45.x_values()[15])
         y0 = float(sv45.y_values()[10])
@@ -350,11 +400,16 @@ def test_space_view_regrid_vector_nabla_and_metadata(tmp_path: Path) -> None:
         assert sa45[10, 15] == pytest.approx(ss / norm, abs=1.0e-6)
         assert sa45[10, 15] < -0.1
         deg2m = np.deg2rad(1.0) * sv45.earth_radius
-        jac_det = abs(dlo_dx * dla_dy - dlo_dy * dla_dx) * (deg2m ** 2)
+        jac_det = abs(dlo_dx * dla_dy - dlo_dy * dla_dx) * (deg2m**2)
         fd_mf = sv45.altitude / np.sqrt(jac_det)
         assert mf45[10, 15] == pytest.approx(fd_mf, rel=1.0e-4, abs=1.0e-4)
         ug45, vg45 = regrid_vector(
-            u_unit, v_unit, source_grid="F16", target_grid=sv45, method="bilinear", rotate_to_grid=True
+            u_unit,
+            v_unit,
+            source_grid="F16",
+            target_grid=sv45,
+            method="bilinear",
+            rotate_to_grid=True,
         )
         assert vg45[10, 15] == pytest.approx(-sa45[10, 15], abs=1.0e-4)
         assert vg45[10, 15] > 0.1
@@ -407,7 +462,9 @@ def test_cubed_sphere_geometry_and_exact_areas(n: int, layout: str) -> None:
     assert int(np.sum(counts == 4)) == expected_cells - 8
 
 
-def test_cubed_sphere_interpolation_operators_shapes_and_weights(tmp_path: Path) -> None:
+def test_cubed_sphere_interpolation_operators_shapes_and_weights(
+    tmp_path: Path,
+) -> None:
     xr = pytest.importorskip("xarray")
     cs12 = cubed_sphere_grid(12, layout="equiangular")
     cs8 = cubed_sphere_grid(8, layout="equidistant")
@@ -424,7 +481,9 @@ def test_cubed_sphere_interpolation_operators_shapes_and_weights(tmp_path: Path)
     integral_f16 = float(np.sum(out_f16.ravel() * areas_f16))
     assert abs(integral_f16 - integral_src) / abs(integral_src) < 1.0e-13
 
-    out_cs8 = regrid_values(f_cs12, source_grid=cs12, target_grid=cs8, method="conservative")
+    out_cs8 = regrid_values(
+        f_cs12, source_grid=cs12, target_grid=cs8, method="conservative"
+    )
     assert out_cs8.shape == (6, 8, 8)
     integral_cs8 = float(np.sum(out_cs8 * cs8.cell_areas_sr()))
     assert abs(integral_cs8 - integral_src) / abs(integral_src) < 1.0e-13
@@ -442,7 +501,9 @@ def test_cubed_sphere_interpolation_operators_shapes_and_weights(tmp_path: Path)
     # Constant field preserved exact across all paths
     ones = np.ones((6, 12, 12), dtype=np.float64)
     np.testing.assert_allclose(
-        conservative_interpolate(ones, source_grid=cs12, target_grid="F16"), 1.0, atol=1.0e-13
+        conservative_interpolate(ones, source_grid=cs12, target_grid="F16"),
+        1.0,
+        atol=1.0e-13,
     )
 
     # 2. FE, KNN, Voronoi round-trips + Regridder + .fpw
@@ -466,19 +527,39 @@ def test_cubed_sphere_interpolation_operators_shapes_and_weights(tmp_path: Path)
     batch_3d = np.stack([f_cs12, 2.0 * f_cs12], axis=0)
     batch_flat = batch_3d.reshape((2, cs12.size))
     out_3d = regrid_values(batch_3d, source_grid=cs12, target_grid="F16", method="fe")
-    out_flat = regrid_values(batch_flat, source_grid=cs12, target_grid="F16", method="fe")
+    out_flat = regrid_values(
+        batch_flat, source_grid=cs12, target_grid="F16", method="fe"
+    )
     np.testing.assert_allclose(out_flat, out_3d, atol=1.0e-14)
 
-    out_cons_flat = conservative_interpolate(batch_flat, source_grid=cs12, target_grid="F16")
+    out_cons_flat = conservative_interpolate(
+        batch_flat, source_grid=cs12, target_grid="F16"
+    )
     np.testing.assert_allclose(out_cons_flat[0], out_f16, atol=1.0e-14)
 
     empty_3d = np.empty((0, 6, 12, 12), dtype=np.float64)
     empty_flat = np.empty((0, cs12.size), dtype=np.float64)
-    assert conservative_interpolate(empty_3d, source_grid=cs12, target_grid="F16").shape == (0, 32, 64)
-    assert fe_interpolate(empty_flat, source_grid=cs12, target_grid="F16").shape == (0, 32, 64)
-    assert knn_interpolate(empty_3d, source_grid=cs12, target_grid="F16").shape == (0, 32, 64)
-    assert voronoi_interpolate(empty_3d, source_grid=cs12, target_grid="F16").shape == (0, 32, 64)
-    assert regrid_values(empty_flat, source_grid=cs12, target_grid="F16", method="fe").shape == (0, 32, 64)
+    assert conservative_interpolate(
+        empty_3d, source_grid=cs12, target_grid="F16"
+    ).shape == (0, 32, 64)
+    assert fe_interpolate(empty_flat, source_grid=cs12, target_grid="F16").shape == (
+        0,
+        32,
+        64,
+    )
+    assert knn_interpolate(empty_3d, source_grid=cs12, target_grid="F16").shape == (
+        0,
+        32,
+        64,
+    )
+    assert voronoi_interpolate(empty_3d, source_grid=cs12, target_grid="F16").shape == (
+        0,
+        32,
+        64,
+    )
+    assert regrid_values(
+        empty_flat, source_grid=cs12, target_grid="F16", method="fe"
+    ).shape == (0, 32, 64)
 
     # 4. Differential operators (nabla_*) across watertight 6-panel dual mesh
     p2 = 0.5 * (3.0 * np.sin(lat_rad) ** 2 - 1.0)
@@ -495,11 +576,17 @@ def test_cubed_sphere_interpolation_operators_shapes_and_weights(tmp_path: Path)
     # 5. Vector regridding (solid body rotation across poles) + empty batch
     u_cs = 10.0 * np.cos(lat_rad)
     v_cs = np.zeros_like(u_cs)
-    u_f16, v_f16 = regrid_vector(u_cs, v_cs, source_grid=cs12, target_grid="F16", method="fe")
+    u_f16, v_f16 = regrid_vector(
+        u_cs, v_cs, source_grid=cs12, target_grid="F16", method="fe"
+    )
     f16_lats = np.deg2rad(grid_latitudes("F16"))[:, None]
-    np.testing.assert_allclose(u_f16, np.broadcast_to(10.0 * np.cos(f16_lats), (32, 64)), atol=0.3)
+    np.testing.assert_allclose(
+        u_f16, np.broadcast_to(10.0 * np.cos(f16_lats), (32, 64)), atol=0.3
+    )
     np.testing.assert_allclose(v_f16, 0.0, atol=0.3)
-    eu, ev = regrid_vector(empty_3d, empty_3d, source_grid=cs12, target_grid="F16", method="fe")
+    eu, ev = regrid_vector(
+        empty_3d, empty_3d, source_grid=cs12, target_grid="F16", method="fe"
+    )
     assert eu.shape == (0, 32, 64) and ev.shape == (0, 32, 64)
     vx, vy, vz = uv_to_cartesian_3d(u_cs, v_cs, grid=cs12)
     ru, rv = cartesian_3d_to_uv(vx, vy, vz, grid=cs12)
@@ -519,8 +606,12 @@ def test_cubed_sphere_interpolation_operators_shapes_and_weights(tmp_path: Path)
         coords={"values": np.arange(cs12.size)},
         name="ps",
     )
-    out_xr_3d = regrid(da_3d, source_grid=cs12, target_grid="F16", method="conservative")
-    out_xr_flat = regrid(da_flat, source_grid=cs12, target_grid="F16", method="conservative")
+    out_xr_3d = regrid(
+        da_3d, source_grid=cs12, target_grid="F16", method="conservative"
+    )
+    out_xr_flat = regrid(
+        da_flat, source_grid=cs12, target_grid="F16", method="conservative"
+    )
     np.testing.assert_allclose(out_xr_3d.values, out_f16, atol=1.0e-13)
     np.testing.assert_allclose(out_xr_flat.values, out_f16, atol=1.0e-13)
 
@@ -563,13 +654,20 @@ def test_gribx_metadata_compatibility_for_laea_and_space_view(tmp_path: Path) ->
         p_laea, engine="gribx", backend_kwargs={"cf_grid_mapping": True}
     )
     var_laea = "t2m" if "t2m" in ds_laea else "2t"
-    assert ds_laea[var_laea].coords["crs"].attrs["grid_mapping_name"] == "lambert_azimuthal_equal_area"
+    assert (
+        ds_laea[var_laea].coords["crs"].attrs["grid_mapping_name"]
+        == "lambert_azimuthal_equal_area"
+    )
 
-    g_sv = space_view_grid(nx=21, ny=21, dx=0.015, sat_lon=0.0, sat_lat=0.0, sweep_axis="y")
+    g_sv = space_view_grid(
+        nx=21, ny=21, dx=0.015, sat_lon=0.0, sat_lat=0.0, sweep_axis="y"
+    )
     da_sv = regrid(src_f16, source_grid="F16", target_grid=g_sv, method="bilinear")
     p_sv = tmp_path / "space_view.grib2"
     gribx.to_grib(da_sv, p_sv)
-    ds_sv = xr.open_dataset(p_sv, engine="gribx", backend_kwargs={"cf_grid_mapping": True})
+    ds_sv = xr.open_dataset(
+        p_sv, engine="gribx", backend_kwargs={"cf_grid_mapping": True}
+    )
     var_sv = "t2m" if "t2m" in ds_sv else "2t"
     assert ds_sv[var_sv].coords["crs"].attrs["grid_mapping_name"] in {
         "geostationary",

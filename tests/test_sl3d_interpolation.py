@@ -63,20 +63,32 @@ def _ref_laitri_point(
     i3 = (i1 + 2) % nlon
 
     wx = _lagrange4_weights(d_lon, (-1.0, 0.0, 1.0, 2.0))
-    wy = _lagrange4_weights(qlat_deg, (lats_deg[j - 1], lats_deg[j], lats_deg[j + 1], lats_deg[j + 2]))
-    wz = _lagrange4_weights(qlev, (levels[k - 1], levels[k], levels[k + 1], levels[k + 2]))
+    wy = _lagrange4_weights(
+        qlat_deg, (lats_deg[j - 1], lats_deg[j], lats_deg[j + 1], lats_deg[j + 2])
+    )
+    wz = _lagrange4_weights(
+        qlev, (levels[k - 1], levels[k], levels[k + 1], levels[k + 2])
+    )
     dlat = (qlat_deg - lats_deg[j]) / (lats_deg[j + 1] - lats_deg[j])
 
     def h4(lev_idx: int) -> float:
-        a = field[lev_idx, j, i1] + d_lon * (field[lev_idx, j, i2] - field[lev_idx, j, i1])
-        b = field[lev_idx, j + 1, i1] + d_lon * (field[lev_idx, j + 1, i2] - field[lev_idx, j + 1, i1])
+        a = field[lev_idx, j, i1] + d_lon * (
+            field[lev_idx, j, i2] - field[lev_idx, j, i1]
+        )
+        b = field[lev_idx, j + 1, i1] + d_lon * (
+            field[lev_idx, j + 1, i2] - field[lev_idx, j + 1, i1]
+        )
         return float(a + dlat * (b - a))
 
     def h12(lev_idx: int) -> float:
-        z0 = field[lev_idx, j - 1, i1] + d_lon * (field[lev_idx, j - 1, i2] - field[lev_idx, j - 1, i1])
+        z0 = field[lev_idx, j - 1, i1] + d_lon * (
+            field[lev_idx, j - 1, i2] - field[lev_idx, j - 1, i1]
+        )
         z1 = float(np.dot(wx, field[lev_idx, j, [i0, i1, i2, i3]]))
         z2 = float(np.dot(wx, field[lev_idx, j + 1, [i0, i1, i2, i3]]))
-        z3 = field[lev_idx, j + 2, i1] + d_lon * (field[lev_idx, j + 2, i2] - field[lev_idx, j + 2, i1])
+        z3 = field[lev_idx, j + 2, i1] + d_lon * (
+            field[lev_idx, j + 2, i2] - field[lev_idx, j + 2, i1]
+        )
         return float(np.dot(wy, [z0, z1, z2, z3]))
 
     z0 = h4(k - 1)
@@ -100,7 +112,9 @@ def test_pep562_lazy_imports_and_numpy_no_xarray() -> None:
         "blocked2 = sorted({'xarray', 'pandas', 'fullpos._fullpos_rs'} & set(sys.modules))\n"
         "assert not blocked2, f'unexpected heavy imports after lazy attr lookup: {blocked2}'\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    proc = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
     assert proc.returncode == 0
 
     np_code = (
@@ -116,7 +130,9 @@ def test_pep562_lazy_imports_and_numpy_no_xarray() -> None:
         "blocked = sorted({'xarray', 'pandas'} & set(sys.modules))\n"
         "assert not blocked, f'xarray/pandas imported on NumPy path: {blocked}'\n"
     )
-    proc2 = subprocess.run([sys.executable, "-c", np_code], capture_output=True, text=True, check=True)
+    proc2 = subprocess.run(
+        [sys.executable, "-c", np_code], capture_output=True, text=True, check=True
+    )
     assert proc2.returncode == 0
     assert fp_vertical.interpolate_3d_points is interpolate_3d_points
     assert fp_api.sample_trajectories is sample_trajectories
@@ -127,7 +143,9 @@ def test_openifs_laitli_laitri_laitriqm3d_weno_vspcqm_parity() -> None:
     lats = g.lat_values()
     lons = g.lon_values()
     # Non-uniform levels
-    levels = np.array([100.0, 220.0, 370.0, 540.0, 710.0, 860.0, 980.0, 1020.0], dtype=np.float64)
+    levels = np.array(
+        [100.0, 220.0, 370.0, 540.0, 710.0, 860.0, 980.0, 1020.0], dtype=np.float64
+    )
 
     lat_r = np.deg2rad(lats)[None, :, None]
     lon_r = np.deg2rad(lons)[None, None, :]
@@ -171,17 +189,35 @@ def test_openifs_laitli_laitri_laitriqm3d_weno_vspcqm_parity() -> None:
         field, qlat, qlon, qlev, source_grid=g, levels=levels, method="laitri"
     )
     out_laitri_compact = interpolate_3d_points(
-        field, qlat, qlon, qlev, source_grid=g, levels=levels, method="cubic", stencil="compact"
+        field,
+        qlat,
+        qlon,
+        qlev,
+        source_grid=g,
+        levels=levels,
+        method="cubic",
+        stencil="compact",
     )
     out_laitriqm3d = interpolate_3d_points(
         field, qlat, qlon, qlev, source_grid=g, levels=levels, method="laitriqm3d"
     )
     out_laitriqm3d_compact = interpolate_3d_points(
-        field, qlat, qlon, qlev, source_grid=g, levels=levels, method="cubic_qm", stencil="compact"
+        field,
+        qlat,
+        qlon,
+        qlev,
+        source_grid=g,
+        levels=levels,
+        method="cubic_qm",
+        stencil="compact",
     )
     for i in range(qlat.size):
-        ref_c = _ref_laitri_point(field, lats, lons, levels, qlat[i], qlon[i], qlev[i], qm3d=False)
-        ref_q = _ref_laitri_point(field, lats, lons, levels, qlat[i], qlon[i], qlev[i], qm3d=True)
+        ref_c = _ref_laitri_point(
+            field, lats, lons, levels, qlat[i], qlon[i], qlev[i], qm3d=False
+        )
+        ref_q = _ref_laitri_point(
+            field, lats, lons, levels, qlat[i], qlon[i], qlev[i], qm3d=True
+        )
         truth = float(poly(qlat[i], qlon[i], qlev[i]))
         assert out_cubic[i] == pytest.approx(truth, abs=1.0e-11)
         assert out_qm[i] == pytest.approx(truth, abs=1.0e-11)
@@ -216,7 +252,14 @@ def test_openifs_laitli_laitri_laitriqm3d_weno_vspcqm_parity() -> None:
 
     field_lp = logp_poly(lats[None, :, None], lons[None, None, :], z)
     out_lp = interpolate_3d_points(
-        field_lp, qlat, qlon, qlev, source_grid=g, levels=levels, method="cubic", log_p=True
+        field_lp,
+        qlat,
+        qlon,
+        qlev,
+        source_grid=g,
+        levels=levels,
+        method="cubic",
+        log_p=True,
     )
     np.testing.assert_allclose(out_lp, logp_poly(qlat, qlon, qlev), atol=1.0e-11)
 
@@ -224,7 +267,9 @@ def test_openifs_laitli_laitri_laitriqm3d_weno_vspcqm_parity() -> None:
     field_desc = field[::-1].copy()
     levels_desc = levels[::-1].copy()
     for m in ALL_METHODS:
-        a = interpolate_3d_points(field, qlat, qlon, qlev, source_grid=g, levels=levels, method=m)
+        a = interpolate_3d_points(
+            field, qlat, qlon, qlev, source_grid=g, levels=levels, method=m
+        )
         b = interpolate_3d_points(
             field_desc, qlat, qlon, qlev, source_grid=g, levels=levels_desc, method=m
         )
@@ -242,7 +287,9 @@ def test_3d_monotonicity_and_positivity_no_overshoot() -> None:
     in_z = (levels >= 350.0) & (levels <= 750.0)
     in_y = (lats >= -20.0) & (lats <= 25.0)
     in_x = (lons >= 120.0) & (lons <= 220.0)
-    plume = (in_z[:, None, None] & in_y[None, :, None] & in_x[None, None, :]).astype(np.float64)
+    plume = (in_z[:, None, None] & in_y[None, :, None] & in_x[None, None, :]).astype(
+        np.float64
+    )
 
     rng = np.random.default_rng(42)
     qlat = rng.uniform(-45.0, 45.0, size=2000)
@@ -282,7 +329,11 @@ def test_smooth_3d_analytical_convergence_rates() -> None:
     truth = f_true(qlat, qlon, qlev)
 
     errors: dict[str, list[float]] = {m: [] for m in ALL_METHODS}
-    for nlev, lat_step, lon_step in ((10, 15.0, 15.0), (20, 7.5, 7.5), (40, 3.75, 3.75)):
+    for nlev, lat_step, lon_step in (
+        (10, 15.0, 15.0),
+        (20, 7.5, 7.5),
+        (40, 3.75, 3.75),
+    ):
         g = regular_latlon_grid(lat_step=lat_step, lon_step=lon_step)
         lats = g.lat_values()
         lons = g.lon_values()
@@ -296,7 +347,9 @@ def test_smooth_3d_analytical_convergence_rates() -> None:
             errors[m].append(rmse)
 
     lin_order = np.log2(errors["linear"][1] / errors["linear"][2])
-    assert 1.85 <= lin_order <= 2.25, f"linear convergence order={lin_order}, errs={errors['linear']}"
+    assert 1.85 <= lin_order <= 2.25, (
+        f"linear convergence order={lin_order}, errs={errors['linear']}"
+    )
 
     for m in ("cubic", "cubic_qm", "weno"):
         order = np.log2(errors[m][1] / errors[m][2])
@@ -306,7 +359,9 @@ def test_smooth_3d_analytical_convergence_rates() -> None:
     # clips smooth interior vertical extrema to O(h^2-h^3) while preserving
     # O(h^4) fourth-order convergence away from vertical extrema.
     vspcqm_order = np.log2(errors["vspcqm"][1] / errors["vspcqm"][2])
-    assert vspcqm_order >= 2.7, f"vspcqm convergence order={vspcqm_order}, errs={errors['vspcqm']}"
+    assert vspcqm_order >= 2.7, (
+        f"vspcqm convergence order={vspcqm_order}, errs={errors['vspcqm']}"
+    )
 
     def f_mono_vert(la_deg, lo_deg, p):
         la = np.deg2rad(la_deg)
@@ -321,12 +376,18 @@ def test_smooth_3d_analytical_convergence_rates() -> None:
             g = regular_latlon_grid(lat_step=lat_step, lon_step=lon_step)
             levels = np.linspace(100.0, 1000.0, nlev)
             field = f_mono_vert(
-                g.lat_values()[None, :, None], g.lon_values()[None, None, :], levels[:, None, None]
+                g.lat_values()[None, :, None],
+                g.lon_values()[None, None, :],
+                levels[:, None, None],
             )
-            out = interpolate_3d_points(field, qlat, qlon, qlev, source_grid=g, levels=levels, method=m)
+            out = interpolate_3d_points(
+                field, qlat, qlon, qlev, source_grid=g, levels=levels, method=m
+            )
             errs_mv.append(float(np.sqrt(np.mean((out - truth_mv) ** 2))))
         order_mv = np.log2(errs_mv[0] / errs_mv[1])
-        assert order_mv >= 3.6, f"{m} monotonic-vertical order={order_mv}, errs={errs_mv}"
+        assert order_mv >= 3.6, (
+            f"{m} monotonic-vertical order={order_mv}, errs={errs_mv}"
+        )
 
 
 @pytest.mark.parametrize("grid_spec", ["F16", "O16", "LL5.0"])
@@ -352,12 +413,16 @@ def test_across_pole_and_seam_continuity(grid_spec: str) -> None:
     elif grid_spec == "F16":
         lats_1d = gaussian_latitudes(32)
         lons_1d = regular_longitudes(64)
-        field = f_global(lats_1d[None, :, None], lons_1d[None, None, :], levels[:, None, None])
+        field = f_global(
+            lats_1d[None, :, None], lons_1d[None, None, :], levels[:, None, None]
+        )
     else:
         g = regular_latlon_grid(resolution=5.0)
         lats_1d = g.lat_values()
         lons_1d = g.lon_values()
-        field = f_global(lats_1d[None, :, None], lons_1d[None, None, :], levels[:, None, None])
+        field = f_global(
+            lats_1d[None, :, None], lons_1d[None, None, :], levels[:, None, None]
+        )
 
     # Trajectory crossing North Pole, South Pole, 0/360 seam, and +-180 antimeridian
     qlat = np.array([90.0, -90.0, 89.8, 89.8, 12.0, 12.0, -25.0, -25.0])
@@ -392,7 +457,13 @@ def test_across_pole_and_seam_continuity(grid_spec: str) -> None:
             method="cubic_qm",
         )
         out_std = interpolate_3d_points(
-            field, qlat, qlon, qlev, source_grid=grid_spec, levels=levels, method="cubic_qm"
+            field,
+            qlat,
+            qlon,
+            qlev,
+            source_grid=grid_spec,
+            levels=levels,
+            method="cubic_qm",
         )
         np.testing.assert_allclose(out_m180, out_std, atol=1.0e-11)
 
@@ -408,7 +479,11 @@ def test_hybrid_ak_bk_sp_parity_and_varying_orography() -> None:
     p_mid = 0.5 * (ak[:-1] + ak[1:]) + 0.5 * (bk[:-1] + bk[1:]) * 101325.0
 
     def f_3d(la_deg, lo_deg, p):
-        return 290.0 + 8.0 * np.cos(np.deg2rad(la_deg)) * np.cos(np.deg2rad(lo_deg)) - 0.0004 * p
+        return (
+            290.0
+            + 8.0 * np.cos(np.deg2rad(la_deg)) * np.cos(np.deg2rad(lo_deg))
+            - 0.0004 * p
+        )
 
     field = f_3d(lats[None, :, None], lons[None, None, :], p_mid[:, None, None])
     qlat = np.array([-25.0, 5.0, 42.0])
@@ -435,7 +510,15 @@ def test_hybrid_ak_bk_sp_parity_and_varying_orography() -> None:
     field_affine_p = 300.0 - 0.001 * p_full_var
     for m in ("linear", "cubic", "cubic_qm", "weno"):
         out_var = interpolate_3d_points(
-            field_affine_p, qlat, qlon, qlev, source_grid=g, ak=ak, bk=bk, sp=sp_var, method=m
+            field_affine_p,
+            qlat,
+            qlon,
+            qlev,
+            source_grid=g,
+            ak=ak,
+            bk=bk,
+            sp=sp_var,
+            method=m,
         )
         np.testing.assert_allclose(out_var, 300.0 - 0.001 * qlev, atol=1.0e-10)
 
@@ -447,20 +530,30 @@ def test_dataset_shared_weights_batched_and_sample_trajectories() -> None:
     nlev = 8
     ak = np.linspace(0.0, 15000.0, nlev + 1)
     bk = np.linspace(0.0, 1.0, nlev + 1)
-    sp_2d = 100000.0 + 1000.0 * np.cos(np.deg2rad(lats_1d))[:, None] * np.ones((1, g.nlon))
+    sp_2d = 100000.0 + 1000.0 * np.cos(np.deg2rad(lats_1d))[:, None] * np.ones(
+        (1, g.nlon)
+    )
     p_full = (
         0.5 * (ak[:-1] + ak[1:])[:, None, None]
         + 0.5 * (bk[:-1] + bk[1:])[:, None, None] * sp_2d[None, :, :]
     )
 
     t_vals = 280.0 - 0.0005 * p_full + 5.0 * np.sin(np.deg2rad(lats_1d))[None, :, None]
-    q_vals = 0.01 * np.exp(-((p_full - 80000.0) / 30000.0) ** 2)
+    q_vals = 0.01 * np.exp(-(((p_full - 80000.0) / 30000.0) ** 2))
 
     ds = xr.Dataset(
         data_vars={
-            "t": (("hybrid", "latitude", "longitude"), t_vals, {"units": "K", "long_name": "Temperature"}),
+            "t": (
+                ("hybrid", "latitude", "longitude"),
+                t_vals,
+                {"units": "K", "long_name": "Temperature"},
+            ),
             "q": (("hybrid", "latitude", "longitude"), q_vals, {"units": "kg kg-1"}),
-            "lnsp": (("latitude", "longitude"), np.log(sp_2d), {"GRIB_shortName": "lnsp"}),
+            "lnsp": (
+                ("latitude", "longitude"),
+                np.log(sp_2d),
+                {"GRIB_shortName": "lnsp"},
+            ),
         },
         coords={
             "hybrid": np.arange(1, nlev + 1),
@@ -476,7 +569,9 @@ def test_dataset_shared_weights_batched_and_sample_trajectories() -> None:
 
     for m in ALL_METHODS:
         out_ds = interpolate_3d_points(ds, qlat, qlon, qlev, source_grid=g, method=m)
-        out_ds_sp = interpolate_3d_points(ds, qlat, qlon, qlev, source_grid=g, sp=sp_2d, method=m)
+        out_ds_sp = interpolate_3d_points(
+            ds, qlat, qlon, qlev, source_grid=g, sp=sp_2d, method=m
+        )
         out_t = interpolate_3d_points(
             ds["t"], qlat, qlon, qlev, source_grid=g, ak=ak, bk=bk, sp=sp_2d, method=m
         )
@@ -485,8 +580,12 @@ def test_dataset_shared_weights_batched_and_sample_trajectories() -> None:
         )
         # Auto-detected lnsp uses exp(lnsp), which differs by at most ~1 ULP from sp_2d;
         # passing sp=sp_2d directly guarantees bit-exact parity via shared Sl3dPlan.
-        np.testing.assert_allclose(out_ds["t"].values, out_t.values, rtol=1.0e-14, atol=1.0e-14)
-        np.testing.assert_allclose(out_ds["q"].values, out_q.values, rtol=1.0e-14, atol=1.0e-14)
+        np.testing.assert_allclose(
+            out_ds["t"].values, out_t.values, rtol=1.0e-14, atol=1.0e-14
+        )
+        np.testing.assert_allclose(
+            out_ds["q"].values, out_q.values, rtol=1.0e-14, atol=1.0e-14
+        )
         np.testing.assert_array_equal(out_ds_sp["t"].values, out_t.values)
         np.testing.assert_array_equal(out_ds_sp["q"].values, out_q.values)
         assert out_ds["t"].attrs["units"] == "K"
@@ -496,7 +595,14 @@ def test_dataset_shared_weights_batched_and_sample_trajectories() -> None:
     levels = np.linspace(10000.0, 100000.0, nlev)
     batch = np.stack([t_vals, t_vals * 0.5 + 10.0, q_vals * 1000.0], axis=0)
     out_batch = interpolate_3d_points(
-        batch, qlat, qlon, qlev, source_grid=g, levels=levels, method="cubic_qm", batch_fields=True
+        batch,
+        qlat,
+        qlon,
+        qlev,
+        source_grid=g,
+        levels=levels,
+        method="cubic_qm",
+        batch_fields=True,
     )
     assert out_batch.shape == (3, 4)
     for b in range(3):
@@ -512,7 +618,11 @@ def test_dataset_shared_weights_batched_and_sample_trajectories() -> None:
     ds_4d = xr.Dataset(
         data_vars={
             "t": (("time", "hybrid", "latitude", "longitude"), t_4d, {"units": "K"}),
-            "q": (("time", "hybrid", "latitude", "longitude"), q_4d, {"units": "kg kg-1"}),
+            "q": (
+                ("time", "hybrid", "latitude", "longitude"),
+                q_4d,
+                {"units": "kg kg-1"},
+            ),
         },
         coords={
             "time": ("time", times, {"units": "hours since 2025-01-01"}),
@@ -570,7 +680,9 @@ def test_dataset_shared_weights_batched_and_sample_trajectories() -> None:
         method="cubic_qm",
     )
     assert sampled_T["t"].dims == ("time", "trajectory")
-    np.testing.assert_allclose(sampled_T["t"].values.T, sampled["t"].values, atol=1.0e-12)
+    np.testing.assert_allclose(
+        sampled_T["t"].values.T, sampled["t"].values, atol=1.0e-12
+    )
 
 
 def test_bounds_empty_f32_and_nan_propagation() -> None:
@@ -578,7 +690,9 @@ def test_bounds_empty_f32_and_nan_propagation() -> None:
     lats = g.lat_values()
     lons = g.lon_values()
     levels = np.array([200.0, 400.0, 600.0, 800.0], dtype=np.float64)
-    field = (280.0 - 0.05 * levels[:, None, None]) * np.ones((4, g.nlat, g.nlon), dtype=np.float64)
+    field = (280.0 - 0.05 * levels[:, None, None]) * np.ones(
+        (4, g.nlat, g.nlon), dtype=np.float64
+    )
 
     # Bounds: clamp vs extrapolate vs nan
     qlat = np.array([0.0, 0.0])
@@ -586,9 +700,18 @@ def test_bounds_empty_f32_and_nan_propagation() -> None:
     qlev_oob = np.array([100.0, 950.0])
 
     out_clamp = interpolate_3d_points(
-        field, qlat, qlon, qlev_oob, source_grid=g, levels=levels, method="cubic_qm", bounds="clamp"
+        field,
+        qlat,
+        qlon,
+        qlev_oob,
+        source_grid=g,
+        levels=levels,
+        method="cubic_qm",
+        bounds="clamp",
     )
-    np.testing.assert_allclose(out_clamp, [280.0 - 0.05 * 200.0, 280.0 - 0.05 * 800.0], atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_clamp, [280.0 - 0.05 * 200.0, 280.0 - 0.05 * 800.0], atol=1.0e-12
+    )
 
     out_extrap = interpolate_3d_points(
         field,
@@ -600,10 +723,19 @@ def test_bounds_empty_f32_and_nan_propagation() -> None:
         method="cubic_qm",
         bounds="extrapolate",
     )
-    np.testing.assert_allclose(out_extrap, [280.0 - 0.05 * 100.0, 280.0 - 0.05 * 950.0], atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_extrap, [280.0 - 0.05 * 100.0, 280.0 - 0.05 * 950.0], atol=1.0e-12
+    )
 
     out_nan = interpolate_3d_points(
-        field, qlat, qlon, qlev_oob, source_grid=g, levels=levels, method="cubic_qm", bounds="nan"
+        field,
+        qlat,
+        qlon,
+        qlev_oob,
+        source_grid=g,
+        levels=levels,
+        method="cubic_qm",
+        bounds="nan",
     )
     assert np.isnan(out_nan).all()
 
@@ -611,7 +743,13 @@ def test_bounds_empty_f32_and_nan_propagation() -> None:
     empty = np.empty(0, dtype=np.float64)
     for m in ALL_METHODS:
         out_empty = interpolate_3d_points(
-            field.astype(np.float32), empty, empty, empty, source_grid=g, levels=levels, method=m
+            field.astype(np.float32),
+            empty,
+            empty,
+            empty,
+            source_grid=g,
+            levels=levels,
+            method=m,
         )
         assert out_empty.shape == (0,)
         assert out_empty.dtype == np.float32
@@ -619,7 +757,13 @@ def test_bounds_empty_f32_and_nan_propagation() -> None:
     # f32 native dtype & parity with f64
     for m in ALL_METHODS:
         out_64 = interpolate_3d_points(
-            field, np.array([5.0]), np.array([15.0]), np.array([500.0]), source_grid=g, levels=levels, method=m
+            field,
+            np.array([5.0]),
+            np.array([15.0]),
+            np.array([500.0]),
+            source_grid=g,
+            levels=levels,
+            method=m,
         )
         out_32 = interpolate_3d_points(
             field.astype(np.float32),
@@ -678,7 +822,13 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
     empty_lon = np.empty((3, 0), dtype=np.float64)
     empty_lev = np.empty((3, 0), dtype=np.float64)
     out_np0 = sample_trajectories(
-        arr0, empty_lat, empty_lon, empty_lev, source_grid=g_f8, source_levels=t_levels, method="cubic_qm"
+        arr0,
+        empty_lat,
+        empty_lon,
+        empty_lev,
+        source_grid=g_f8,
+        source_levels=t_levels,
+        method="cubic_qm",
     )
     assert out_np0.shape == (3, 0)
     assert out_np0.dtype == np.float32
@@ -686,10 +836,17 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
     da0 = xr.DataArray(
         arr0,
         dims=("time", "level", "latitude", "longitude"),
-        coords={"time": np.empty(0, dtype=np.int64), "level": t_levels, "latitude": lats_f8, "longitude": lons_f8},
+        coords={
+            "time": np.empty(0, dtype=np.int64),
+            "level": t_levels,
+            "latitude": lats_f8,
+            "longitude": lons_f8,
+        },
         name="t",
     )
-    out_da0 = sample_trajectories(da0, empty_lat, empty_lon, empty_lev, source_grid=g_f8, method="cubic_qm")
+    out_da0 = sample_trajectories(
+        da0, empty_lat, empty_lon, empty_lev, source_grid=g_f8, method="cubic_qm"
+    )
     assert out_da0.dims == ("trajectory", "time")
     assert out_da0.shape == (3, 0)
     assert out_da0.dtype == np.float32
@@ -697,7 +854,11 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
     sp0 = xr.DataArray(
         np.empty((0, g_f8.nlat, g_f8.work_nlon), dtype=np.float64),
         dims=("time", "latitude", "longitude"),
-        coords={"time": np.empty(0, dtype=np.int64), "latitude": lats_f8, "longitude": lons_f8},
+        coords={
+            "time": np.empty(0, dtype=np.int64),
+            "latitude": lats_f8,
+            "longitude": lons_f8,
+        },
     )
     ds0 = xr.Dataset(
         {
@@ -707,24 +868,43 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
             ),
             "sp": sp0,
         },
-        coords={"time": np.empty(0, dtype=np.int64), "hybrid": np.arange(1, nlev + 1), "latitude": lats_f8, "longitude": lons_f8},
+        coords={
+            "time": np.empty(0, dtype=np.int64),
+            "hybrid": np.arange(1, nlev + 1),
+            "latitude": lats_f8,
+            "longitude": lons_f8,
+        },
         attrs={"GRIB_pv": np.concatenate([ak, bk])},
     )
     out_ds0_pts = interpolate_3d_points(
-        ds0, np.array([0.0, 10.0]), np.array([20.0, 40.0]), np.array([50000.0, 70000.0]), source_grid=g_f8
+        ds0,
+        np.array([0.0, 10.0]),
+        np.array([20.0, 40.0]),
+        np.array([50000.0, 70000.0]),
+        source_grid=g_f8,
     )
     assert out_ds0_pts["t"].shape == (0, 2)
-    out_ds0_traj = sample_trajectories(ds0, empty_lat, empty_lon, np.empty((3, 0), dtype=np.float64), source_grid=g_f8)
+    out_ds0_traj = sample_trajectories(
+        ds0, empty_lat, empty_lon, np.empty((3, 0), dtype=np.float64), source_grid=g_f8
+    )
     assert out_ds0_traj["t"].shape == (3, 0)
 
     # 2. sample_trajectories time_axis="auto": 1D NumPy track, packed O8, static 2D var first in Dataset
     nt = 4
-    arr4 = np.broadcast_to(t_levels[None, :, None, None], (nt, nlev, g_f8.nlat, g_f8.work_nlon)).copy()
+    arr4 = np.broadcast_to(
+        t_levels[None, :, None, None], (nt, nlev, g_f8.nlat, g_f8.work_nlon)
+    ).copy()
     for ti in range(nt):
         arr4[ti] += 10.0 * ti
     q1 = np.full(nt, 500.0)
     out_1d_np = sample_trajectories(
-        arr4, np.zeros(nt), np.linspace(0.0, 30.0, nt), q1, source_grid=g_f8, source_levels=t_levels, method="linear"
+        arr4,
+        np.zeros(nt),
+        np.linspace(0.0, 30.0, nt),
+        q1,
+        source_grid=g_f8,
+        source_levels=t_levels,
+        method="linear",
     )
     assert out_1d_np.shape == (nt,)
     np.testing.assert_allclose(out_1d_np, 500.0 + 10.0 * np.arange(nt), atol=1.0e-11)
@@ -735,7 +915,13 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
     for ti in range(nt):
         arr_o8[ti] += 5.0 * ti
     out_o8_1d = sample_trajectories(
-        arr_o8, np.zeros(nt), np.linspace(0.0, 30.0, nt), q1, source_grid=g_o8, source_levels=t_levels, method="linear"
+        arr_o8,
+        np.zeros(nt),
+        np.linspace(0.0, 30.0, nt),
+        q1,
+        source_grid=g_o8,
+        source_levels=t_levels,
+        method="linear",
     )
     assert out_o8_1d.shape == (nt,)
     out_o8_2d = sample_trajectories(
@@ -753,12 +939,22 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
     ds_mixed = xr.Dataset(
         {
             "orog": (("latitude", "longitude"), np.zeros((g_f8.nlat, g_f8.work_nlon))),
-            "t2m": (("time", "latitude", "longitude"), np.full((nt, g_f8.nlat, g_f8.work_nlon), 288.0)),
+            "t2m": (
+                ("time", "latitude", "longitude"),
+                np.full((nt, g_f8.nlat, g_f8.work_nlon), 288.0),
+            ),
             "t": (("time", "level", "latitude", "longitude"), arr4),
         },
-        coords={"time": np.arange(nt), "level": t_levels, "latitude": lats_f8, "longitude": lons_f8},
+        coords={
+            "time": np.arange(nt),
+            "level": t_levels,
+            "latitude": lats_f8,
+            "longitude": lons_f8,
+        },
     )
-    out_mix_pts = interpolate_3d_points(ds_mixed, [0.0, 10.0], [10.0, 20.0], [450.0, 650.0], source_grid=g_f8)
+    out_mix_pts = interpolate_3d_points(
+        ds_mixed, [0.0, 10.0], [10.0, 20.0], [450.0, 650.0], source_grid=g_f8
+    )
     assert set(out_mix_pts.data_vars) == {"t"}
     assert out_mix_pts["t"].shape == (nt, 2)
     out_mix_traj = sample_trajectories(
@@ -773,17 +969,28 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
     assert out_mix_traj["t"].shape == (2, nt)
 
     with pytest.raises(ValueError, match="no 3D variables"):
-        interpolate_3d_points(ds_mixed[["orog", "t2m"]], [0.0], [0.0], [500.0], source_grid=g_f8)
+        interpolate_3d_points(
+            ds_mixed[["orog", "t2m"]], [0.0], [0.0], [500.0], source_grid=g_f8
+        )
 
     # 4. Transposed lnsp DataArray (longitude, latitude) preserves np.exp()
     g_ll = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
     la_ll, lo_ll = g_ll.lat_values(), g_ll.lon_values()
-    sp_ll = 100000.0 + 1500.0 * np.cos(np.deg2rad(la_ll))[:, None] * np.ones((1, g_ll.nlon))
-    p_mid = 0.5 * (ak[:-1] + ak[1:])[:, None, None] + 0.5 * (bk[:-1] + bk[1:])[:, None, None] * sp_ll[None, :, :]
+    sp_ll = 100000.0 + 1500.0 * np.cos(np.deg2rad(la_ll))[:, None] * np.ones(
+        (1, g_ll.nlon)
+    )
+    p_mid = (
+        0.5 * (ak[:-1] + ak[1:])[:, None, None]
+        + 0.5 * (bk[:-1] + bk[1:])[:, None, None] * sp_ll[None, :, :]
+    )
     da_hyb = xr.DataArray(
         290.0 - 0.0004 * p_mid,
         dims=("hybrid", "latitude", "longitude"),
-        coords={"hybrid": np.arange(1, nlev + 1), "latitude": la_ll, "longitude": lo_ll},
+        coords={
+            "hybrid": np.arange(1, nlev + 1),
+            "latitude": la_ll,
+            "longitude": lo_ll,
+        },
         attrs={
             "GRIB_pv": np.concatenate([ak, bk]),
             "GRIB_NV": 2 * (nlev + 1),
@@ -799,22 +1006,48 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
         attrs={"GRIB_shortName": "lnsp"},
     )
     out_tr_da = interpolate_3d_points(
-        da_hyb, [0.0, 20.0], [30.0, 120.0], [50000.0, 75000.0], source_grid=g_ll, ak=ak, bk=bk, sp=lnsp_transposed
+        da_hyb,
+        [0.0, 20.0],
+        [30.0, 120.0],
+        [50000.0, 75000.0],
+        source_grid=g_ll,
+        ak=ak,
+        bk=bk,
+        sp=lnsp_transposed,
     )
     out_ref_da = interpolate_3d_points(
-        da_hyb, [0.0, 20.0], [30.0, 120.0], [50000.0, 75000.0], source_grid=g_ll, ak=ak, bk=bk, sp=sp_ll
+        da_hyb,
+        [0.0, 20.0],
+        [30.0, 120.0],
+        [50000.0, 75000.0],
+        source_grid=g_ll,
+        ak=ak,
+        bk=bk,
+        sp=sp_ll,
     )
-    np.testing.assert_allclose(out_tr_da.values, out_ref_da.values, rtol=1.0e-14, atol=1.0e-12)
-    np.testing.assert_allclose(out_tr_da.values, [290.0 - 0.0004 * 50000.0, 290.0 - 0.0004 * 75000.0], atol=5.0e-3)
+    np.testing.assert_allclose(
+        out_tr_da.values, out_ref_da.values, rtol=1.0e-14, atol=1.0e-12
+    )
+    np.testing.assert_allclose(
+        out_tr_da.values,
+        [290.0 - 0.0004 * 50000.0, 290.0 - 0.0004 * 75000.0],
+        atol=5.0e-3,
+    )
     # 6. Stale hybrid GRIB attrs stripped
     for stale_k in ("GRIB_pv", "GRIB_NV", "GRIB_typeOfLevel"):
         assert stale_k not in out_tr_da.attrs
 
     ds_tr = xr.Dataset(
-        {"t": da_hyb, "q": da_hyb.astype(np.float32) * np.float32(1e-4), "lnsp": lnsp_transposed},
+        {
+            "t": da_hyb,
+            "q": da_hyb.astype(np.float32) * np.float32(1e-4),
+            "lnsp": lnsp_transposed,
+        },
         attrs={"GRIB_pv": np.concatenate([ak, bk]), "GRIB_typeOfLevel": "hybrid"},
     )
-    out_tr_ds = interpolate_3d_points(ds_tr, [0.0, 20.0], [30.0, 120.0], [50000.0, 75000.0], source_grid=g_ll)
+    out_tr_ds = interpolate_3d_points(
+        ds_tr, [0.0, 20.0], [30.0, 120.0], [50000.0, 75000.0], source_grid=g_ll
+    )
     assert out_tr_ds["t"].dtype == np.float64
     assert out_tr_ds["q"].dtype == np.float32
     assert "GRIB_pv" not in out_tr_ds.attrs
@@ -826,7 +1059,9 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
     lons_180 = np.arange(-180.0, 180.0, 5.0)
     lev4 = np.array([200.0, 400.0, 600.0, 800.0])
     f_180 = np.broadcast_to(
-        (np.cos(np.deg2rad(lats_ns))[:, None] * np.cos(np.deg2rad(lons_180))[None, :])[None, :, :],
+        (np.cos(np.deg2rad(lats_ns))[:, None] * np.cos(np.deg2rad(lons_180))[None, :])[
+            None, :, :
+        ],
         (4, lats_ns.size, lons_180.size),
     ).copy()
     da_180 = xr.DataArray(
@@ -835,7 +1070,12 @@ def test_sl3d_empty_time_mixed_ds_lnsp_ll_attrs() -> None:
         coords={"level": lev4, "latitude": lats_ns, "longitude": lons_180},
     )
     out_180 = interpolate_3d_points(
-        da_180, [0.0, 0.0], [0.0, 180.0], [500.0, 500.0], source_grid="LL5.0", method="cubic_qm"
+        da_180,
+        [0.0, 0.0],
+        [0.0, 180.0],
+        [500.0, 500.0],
+        source_grid="LL5.0",
+        method="cubic_qm",
     )
     np.testing.assert_allclose(out_180.values, [1.0, -1.0], atol=1.0e-3)
 
@@ -892,12 +1132,12 @@ def _ref_laitlif_point(
         if comad_vert and nlev > 1:
             wver = 0.5 + (wver - 0.5) * stddis_w
 
-    val_k0 = (1.0 - wlat) * ((1.0 - wlon0) * field[k0, j0, i0] + wlon0 * field[k0, j0, i1]) + wlat * (
-        (1.0 - wlon1) * field[k0, j1, i0] + wlon1 * field[k0, j1, i1]
-    )
-    val_k1 = (1.0 - wlat) * ((1.0 - wlon0) * field[k1, j0, i0] + wlon0 * field[k1, j0, i1]) + wlat * (
-        (1.0 - wlon1) * field[k1, j1, i0] + wlon1 * field[k1, j1, i1]
-    )
+    val_k0 = (1.0 - wlat) * (
+        (1.0 - wlon0) * field[k0, j0, i0] + wlon0 * field[k0, j0, i1]
+    ) + wlat * ((1.0 - wlon1) * field[k0, j1, i0] + wlon1 * field[k0, j1, i1])
+    val_k1 = (1.0 - wlat) * (
+        (1.0 - wlon0) * field[k1, j0, i0] + wlon0 * field[k1, j0, i1]
+    ) + wlat * ((1.0 - wlon1) * field[k1, j1, i0] + wlon1 * field[k1, j1, i1])
     interp = (1.0 - wver) * val_k0 + wver * val_k1
     return float(add_val + interp)
 
@@ -983,7 +1223,9 @@ def test_laitlif_comad_add_and_two_dimensional_parity():
         stddis_w=sw,
     )
     np.testing.assert_allclose(out_laitlif, expected, rtol=1.0e-13, atol=1.0e-12)
-    np.testing.assert_allclose(out_linear_comad, out_laitlif, rtol=1.0e-15, atol=1.0e-15)
+    np.testing.assert_allclose(
+        out_linear_comad, out_laitlif, rtol=1.0e-15, atol=1.0e-15
+    )
 
     # Selective horiz / vert flags & scalar broadcast
     out_horiz_only = interpolate_3d_points(
@@ -1079,7 +1321,12 @@ def test_laitlif_comad_add_and_two_dimensional_parity():
         two_dimensional=True,
         nlev_out=2,
     )
-    np.testing.assert_allclose(out_plan_2d_buf, -3.0 + expected[-1].astype(np.float32), rtol=1.0e-5, atol=1.0e-4)
+    np.testing.assert_allclose(
+        out_plan_2d_buf,
+        -3.0 + expected[-1].astype(np.float32),
+        rtol=1.0e-5,
+        atol=1.0e-4,
+    )
 
     out_direct_rs = sl3d_interpolate_pressure(
         field,
@@ -1152,7 +1399,9 @@ def test_laitlif_comad_add_and_two_dimensional_parity():
         stddis_w=sw.ravel(),
     )
     np.testing.assert_allclose(hyb_out_0, 1.0 + exp_hyb, rtol=1.0e-12, atol=1.0e-11)
-    np.testing.assert_allclose(hyb_out_1, 2.0 + 0.5 * exp_hyb, rtol=1.0e-12, atol=1.0e-11)
+    np.testing.assert_allclose(
+        hyb_out_1, 2.0 + 0.5 * exp_hyb, rtol=1.0e-12, atol=1.0e-11
+    )
 
     # 3. two_dimensional=True on multi-level queries AND 2D horizontal surface fields (level=None)
     out_3d_2d = interpolate_3d_points(
@@ -1269,7 +1518,9 @@ def test_laitlif_comad_add_and_two_dimensional_parity():
         add=True,
         out=traj_acc,
     )
-    np.testing.assert_allclose(traj_acc, traj_seed + traj_base, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        traj_acc, traj_seed + traj_base, rtol=1.0e-13, atol=1.0e-12
+    )
 
     traj_2d = sample_trajectories(
         surf,
@@ -1323,7 +1574,12 @@ def test_laitlif_comad_add_and_two_dimensional_parity():
 def test_laitlif_xarray_accessor_and_dask():
     xr = pytest.importorskip("xarray")
     da_mod = pytest.importorskip("dask.array")
-    from fullpos import PlannerPolicy, ResourceBudget, interpolate_3d_points, sample_trajectories
+    from fullpos import (
+        PlannerPolicy,
+        ResourceBudget,
+        interpolate_3d_points,
+        sample_trajectories,
+    )
 
     grid = regular_latlon_grid(lat_step=15.0, lon_step=15.0)
     lats = grid.lat_values()
@@ -1341,7 +1597,12 @@ def test_laitlif_xarray_accessor_and_dask():
     da4 = xr.DataArray(
         arr4,
         dims=("time", "level", "latitude", "longitude"),
-        coords={"time": np.arange(nt), "level": levels, "latitude": lats, "longitude": lons},
+        coords={
+            "time": np.arange(nt),
+            "level": levels,
+            "latitude": lats,
+            "longitude": lons,
+        },
         name="t",
     )
     qlat = xr.DataArray([[10.0, -15.0], [25.0, -35.0]], dims=("nlev_out", "point"))
@@ -1380,7 +1641,9 @@ def test_laitlif_xarray_accessor_and_dask():
         add=True,
         out=out_seed,
     )
-    np.testing.assert_allclose(out_added.values, 3.5 + out_fp.values, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_added.values, 3.5 + out_fp.values, rtol=1.0e-13, atol=1.0e-12
+    )
 
     # Dataset + Dask lazy DataArray + sample_trajectories with level=None and 2D field
     da_surf = da4.isel(level=-1, drop=True)
@@ -1429,17 +1692,23 @@ def test_laitlif_xarray_accessor_and_dask():
         add=True,
         out=xr.full_like(out_fp, 1.5),
     )
-    np.testing.assert_allclose(out_dask_add.values, 1.5 + out_fp.values, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_dask_add.values, 1.5 + out_fp.values, rtol=1.0e-13, atol=1.0e-12
+    )
 
     # Time-varying 4D DataArray & Dataset sample_trajectories with 3D (time, nlev_out, npts) coords + two_dimensional=True
     npts_3d = 3
     q3_lat = xr.DataArray(
-        np.broadcast_to(np.array([10.0, -15.0, 25.0])[None, None, :], (nt, 2, npts_3d)).copy(),
+        np.broadcast_to(
+            np.array([10.0, -15.0, 25.0])[None, None, :], (nt, 2, npts_3d)
+        ).copy(),
         dims=("time", "nlev_out", "npts"),
         coords={"time": np.arange(nt)},
     )
     q3_lon = xr.DataArray(
-        np.broadcast_to(np.array([30.0, 120.0, 210.0])[None, None, :], (nt, 2, npts_3d)).copy(),
+        np.broadcast_to(
+            np.array([30.0, 120.0, 210.0])[None, None, :], (nt, 2, npts_3d)
+        ).copy(),
         dims=("time", "nlev_out", "npts"),
         coords={"time": np.arange(nt)},
     )
@@ -1477,7 +1746,9 @@ def test_laitlif_xarray_accessor_and_dask():
     )
     assert out_traj4_da.dims == ("time", "npts")
     assert out_traj4_da.shape == (nt, npts_3d)
-    np.testing.assert_allclose(out_traj4_da.values, ref_traj4_da.values, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_traj4_da.values, ref_traj4_da.values, rtol=1.0e-13, atol=1.0e-12
+    )
 
     ds4 = xr.Dataset({"t": da4, "q": da4.astype(np.float32) * np.float32(1.0e-3)})
     ds4_seed = xr.Dataset(
@@ -1501,7 +1772,9 @@ def test_laitlif_xarray_accessor_and_dask():
     )
     assert out_traj4_ds["t"].dims == ("time", "npts")
     assert out_traj4_ds["t"].shape == (nt, npts_3d)
-    np.testing.assert_allclose(out_traj4_ds["t"].values, 2.0 + ref_traj4_da.values, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_traj4_ds["t"].values, 2.0 + ref_traj4_da.values, rtol=1.0e-13, atol=1.0e-12
+    )
     np.testing.assert_allclose(
         out_traj4_ds["q"].values,
         np.float32(0.5) + ref_traj4_da.astype(np.float32).values * np.float32(1.0e-3),
@@ -1511,8 +1784,12 @@ def test_laitlif_xarray_accessor_and_dask():
 
     # Static 3D DataArray (t_ax is None) with NumPy 3D (nlev_out, n_traj, n_time) + two_dimensional=True
     da_static = da4.isel(time=0, drop=True)
-    np3_lat = np.broadcast_to(np.array([[-10.0, 0.0, 10.0], [20.0, 30.0, 40.0]])[None, :, :], (2, 2, 3)).copy()
-    np3_lon = np.broadcast_to(np.array([[30.0, 60.0, 90.0], [150.0, 180.0, 210.0]])[None, :, :], (2, 2, 3)).copy()
+    np3_lat = np.broadcast_to(
+        np.array([[-10.0, 0.0, 10.0], [20.0, 30.0, 40.0]])[None, :, :], (2, 2, 3)
+    ).copy()
+    np3_lon = np.broadcast_to(
+        np.array([[30.0, 60.0, 90.0], [150.0, 180.0, 210.0]])[None, :, :], (2, 2, 3)
+    ).copy()
     np3_lev = np.full((2, 2, 3), 620.0)
     np3_lev[0] = 350.0
     out_static_2d = sample_trajectories(
@@ -1599,8 +1876,12 @@ def test_laitlif_xarray_accessor_and_dask():
     )
     assert out_2d_scalar_lev.shape == (2, 3)
 
-    lat_da_2d = xr.DataArray(lat_2d_np, dims=("y", "x"), coords={"y": [10, 20], "x": [1, 2, 3]})
-    lon_da_2d = xr.DataArray(lon_2d_np, dims=("y", "x"), coords={"y": [10, 20], "x": [1, 2, 3]})
+    lat_da_2d = xr.DataArray(
+        lat_2d_np, dims=("y", "x"), coords={"y": [10, 20], "x": [1, 2, 3]}
+    )
+    lon_da_2d = xr.DataArray(
+        lon_2d_np, dims=("y", "x"), coords={"y": [10, 20], "x": [1, 2, 3]}
+    )
     lev_da_1 = xr.DataArray(
         np.full((1, 2, 3), 500.0),
         dims=("level", "y", "x"),
@@ -1618,7 +1899,9 @@ def test_laitlif_xarray_accessor_and_dask():
     assert out_da_drop1.dims == ("y", "x")
     assert out_da_drop1.shape == (2, 3)
     assert "level" not in out_da_drop1.dims
-    np.testing.assert_allclose(out_da_drop1.values, out_2d_scalar_lev, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_da_drop1.values, out_2d_scalar_lev, rtol=1.0e-13, atol=1.0e-12
+    )
 
     # NumPy 3D surface time series (nt, nlat, nlon) & t_ax=2 with two_dimensional=True
     surf_ts = arr4[:, -1, :, :]  # (nt=2, nlat, nlon)
@@ -1642,7 +1925,9 @@ def test_laitlif_xarray_accessor_and_dask():
             method="laitlif",
             two_dimensional=True,
         )
-        np.testing.assert_allclose(out_surf_ts[:, t_idx], exp_t, rtol=1.0e-13, atol=1.0e-12)
+        np.testing.assert_allclose(
+            out_surf_ts[:, t_idx], exp_t, rtol=1.0e-13, atol=1.0e-12
+        )
 
     # t_ax = 2: (nlev_out=2, npts=3, time=2)
     q3_t2_lat = np.transpose(q3_lat.values, (1, 2, 0))
@@ -1662,7 +1947,9 @@ def test_laitlif_xarray_accessor_and_dask():
         time_axis=2,
     )
     assert out_t2_np.shape == (npts_3d, nt)
-    np.testing.assert_allclose(out_t2_np, ref_traj4_da.values.T, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out_t2_np, ref_traj4_da.values.T, rtol=1.0e-13, atol=1.0e-12
+    )
 
     # Zero-point out buffer with sl3d_interpolate_pressure_many(..., out=[...], add=True)
     from fullpos._fullpos_rs import sl3d_interpolate_pressure_many
@@ -1697,7 +1984,9 @@ def test_laitlif_xarray_accessor_and_dask():
         (da_static, {}),
         (ds4.isel(time=0, drop=True), {}),
     ):
-        with pytest.raises(ValueError, match="level is required unless two_dimensional=True"):
+        with pytest.raises(
+            ValueError, match="level is required unless two_dimensional=True"
+        ):
             interpolate_3d_points(
                 bad_data,
                 qlat_1d,
@@ -1708,7 +1997,9 @@ def test_laitlif_xarray_accessor_and_dask():
                 two_dimensional=True,
                 **kwargs,
             )
-    with pytest.raises(ValueError, match="level is required unless two_dimensional=True"):
+    with pytest.raises(
+        ValueError, match="level is required unless two_dimensional=True"
+    ):
         sample_trajectories(
             arr4_empty,
             q0_lat[:, 0, :],
@@ -1720,7 +2011,9 @@ def test_laitlif_xarray_accessor_and_dask():
             two_dimensional=True,
             time_axis=0,
         )
-    with pytest.raises(ValueError, match="level is required unless two_dimensional=True"):
+    with pytest.raises(
+        ValueError, match="level is required unless two_dimensional=True"
+    ):
         sample_trajectories(
             da4.isel(time=slice(0, 0)),
             q3_lat.isel(time=slice(0, 0), nlev_out=0, drop=True),
@@ -1783,12 +2076,24 @@ def test_laitlif_xarray_accessor_and_dask():
             "u": xr.DataArray(
                 hyb_u,
                 dims=("time", "member", "hybrid", "lat", "lon"),
-                coords={"time": [0, 1], "member": [0, 1], "hybrid": [1, 2, 3], "lat": lats, "lon": lons},
+                coords={
+                    "time": [0, 1],
+                    "member": [0, 1],
+                    "hybrid": [1, 2, 3],
+                    "lat": lats,
+                    "lon": lons,
+                },
             ),
             "v": xr.DataArray(
                 hyb_v,
                 dims=("time", "member", "hybrid", "lat", "lon"),
-                coords={"time": [0, 1], "member": [0, 1], "hybrid": [1, 2, 3], "lat": lats, "lon": lons},
+                coords={
+                    "time": [0, 1],
+                    "member": [0, 1],
+                    "hybrid": [1, 2, 3],
+                    "lat": lats,
+                    "lon": lons,
+                },
             ),
         }
     )
@@ -1816,7 +2121,9 @@ def test_laitlif_xarray_accessor_and_dask():
         sp=sp_da_multi,
         method="laitlif",
     )
-    np.testing.assert_allclose(ds_hyb_out["u"].values, ref_hyb_u.values, rtol=1.0e-13, atol=1.0e-12)
+    np.testing.assert_allclose(
+        ds_hyb_out["u"].values, ref_hyb_u.values, rtol=1.0e-13, atol=1.0e-12
+    )
     ds_hyb_out_np_sp = interpolate_3d_points(
         ds_hyb_multi,
         qlat_1d,
@@ -1831,7 +2138,3 @@ def test_laitlif_xarray_accessor_and_dask():
     np.testing.assert_allclose(
         ds_hyb_out_np_sp["u"].values, ref_hyb_u.values, rtol=1.0e-13, atol=1.0e-12
     )
-
-
-
-

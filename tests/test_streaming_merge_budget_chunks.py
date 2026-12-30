@@ -17,13 +17,20 @@ import fullpos._vertical.diagnostics as diag_mod
 import fullpos._vertical.mass_streamfunction as msf_mod
 import fullpos._vertical.streaming as stream_mod
 import fullpos._vertical.thermodynamics as thermo_mod
-from fullpos._resource_budget import ResourceBudget, active_num_threads, active_rayon_threads
+from fullpos._resource_budget import (
+    ResourceBudget,
+    active_num_threads,
+    active_rayon_threads,
+)
 from fullpos.xarray_accessor import _resolve_stream_common_args
 
 
 def _sample_hybrid(nlev: int = 6) -> tuple[np.ndarray, np.ndarray]:
     if nlev == 6:
-        ak = np.array([100.0, 5_000.0, 12_000.0, 15_000.0, 10_000.0, 4_000.0, 0.0], dtype=np.float64)
+        ak = np.array(
+            [100.0, 5_000.0, 12_000.0, 15_000.0, 10_000.0, 4_000.0, 0.0],
+            dtype=np.float64,
+        )
         bk = np.array([0.0, 0.02, 0.10, 0.28, 0.55, 0.80, 1.0], dtype=np.float64)
         return ak, bk
     ak = np.zeros(nlev + 1, dtype=np.float64)
@@ -40,8 +47,12 @@ def test_accumulator_merge_bitmask_coords_bounds_and_skipna_phi_bot() -> None:
     u = rng.normal(5.0, 4.0, size=(ncol, nlev))
     v = rng.normal(-2.0, 3.0, size=(ncol, nlev))
     q = rng.uniform(1e-4, 1.2e-2, size=(ncol, nlev))
-    t = np.linspace(220.0, 290.0, nlev)[None, :] + rng.normal(0.0, 2.0, size=(ncol, nlev))
-    phi = np.linspace(150_000.0, 5_000.0, nlev)[None, :] + rng.normal(0.0, 50.0, size=(ncol, nlev))
+    t = np.linspace(220.0, 290.0, nlev)[None, :] + rng.normal(
+        0.0, 2.0, size=(ncol, nlev)
+    )
+    phi = np.linspace(150_000.0, 5_000.0, nlev)[None, :] + rng.normal(
+        0.0, 50.0, size=(ncol, nlev)
+    )
 
     # 1. StreamingBudgetAccumulator disjoint merge into empty phi=None accumulator matches monolithic
     mono_b = rs.StreamingBudgetAccumulator.hybrid(ak, bk, ps)
@@ -59,7 +70,9 @@ def test_accumulator_merge_bitmask_coords_bounds_and_skipna_phi_bot() -> None:
     assert merged_b.is_complete
     got_b = merged_b.finalize()
     for k in ref_b:
-        np.testing.assert_allclose(got_b[k], ref_b[k], rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_b[k], ref_b[k], rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
     # Reject overlapping / duplicate chunks ([3,6) + [3,6)), hybrid vs pressure, reversed, mismatched ps
     b_dup = rs.StreamingBudgetAccumulator.hybrid(ak, bk, ps)
@@ -84,41 +97,79 @@ def test_accumulator_merge_bitmask_coords_bounds_and_skipna_phi_bot() -> None:
     # 2. StreamingColumnIntegralAccumulator disjoint merge into empty ColumnEnergy accumulator
     p_half = np.linspace(5_000.0, 102_000.0, nlev + 1, dtype=np.float64)
     mono_c = rs.StreamingColumnIntegralAccumulator.half_pressure_1d(
-        "column_energy", ncol, p_half, p_top=10_000.0, p_bottom=98_000.0, has_q=True, has_ke=True
+        "column_energy",
+        ncol,
+        p_half,
+        p_top=10_000.0,
+        p_bottom=98_000.0,
+        has_q=True,
+        has_ke=True,
     )
     mono_c.update_energy(0, nlev, t, q=q, phi=phi, u=u, v=v)
     ref_c = mono_c.finalize()
 
     c0 = rs.StreamingColumnIntegralAccumulator.half_pressure_1d(
-        "column_energy", ncol, p_half, p_top=10_000.0, p_bottom=98_000.0, has_q=True, has_ke=True
+        "column_energy",
+        ncol,
+        p_half,
+        p_top=10_000.0,
+        p_bottom=98_000.0,
+        has_q=True,
+        has_ke=True,
     )
     c0.update_energy(0, 3, t[:, :3], q=q[:, :3], phi=phi[:, :3], u=u[:, :3], v=v[:, :3])
     c1 = rs.StreamingColumnIntegralAccumulator.half_pressure_1d(
-        "column_energy", ncol, p_half, p_top=10_000.0, p_bottom=98_000.0, has_q=True, has_ke=True
+        "column_energy",
+        ncol,
+        p_half,
+        p_top=10_000.0,
+        p_bottom=98_000.0,
+        has_q=True,
+        has_ke=True,
     )
     c1.update_energy(3, 6, t[:, 3:], q=q[:, 3:], phi=phi[:, 3:], u=u[:, 3:], v=v[:, 3:])
 
     merged_c = rs.StreamingColumnIntegralAccumulator.half_pressure_1d(
-        "column_energy", ncol, p_half, p_top=10_000.0, p_bottom=98_000.0, has_q=True, has_ke=True
+        "column_energy",
+        ncol,
+        p_half,
+        p_top=10_000.0,
+        p_bottom=98_000.0,
+        has_q=True,
+        has_ke=True,
     )
     merged_c.merge(c0)
     merged_c.merge(c1)
     assert merged_c.is_complete
     got_c = merged_c.finalize()
     for k in ("dse", "mse", "ke"):
-        np.testing.assert_allclose(got_c[k], ref_c[k], rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            got_c[k], ref_c[k], rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
     with pytest.raises(ValueError, match="overlapping|duplicate"):
         merged_c.merge(c0)
 
     c_bad_bound = rs.StreamingColumnIntegralAccumulator.half_pressure_1d(
-        "column_energy", ncol, p_half, p_top=15_000.0, p_bottom=98_000.0, has_q=True, has_ke=True
+        "column_energy",
+        ncol,
+        p_half,
+        p_top=15_000.0,
+        p_bottom=98_000.0,
+        has_q=True,
+        has_ke=True,
     )
     with pytest.raises(ValueError, match="mismatched"):
         c0.merge(c_bad_bound)
 
     c_bad_coord = rs.StreamingColumnIntegralAccumulator.full_pressure_1d(
-        "column_energy", ncol, 0.5 * (p_half[:-1] + p_half[1:]), p_top=10_000.0, p_bottom=98_000.0, has_q=True, has_ke=True
+        "column_energy",
+        ncol,
+        0.5 * (p_half[:-1] + p_half[1:]),
+        p_top=10_000.0,
+        p_bottom=98_000.0,
+        has_q=True,
+        has_ke=True,
     )
     with pytest.raises(ValueError, match="mismatched"):
         c0.merge(c_bad_coord)
@@ -163,7 +214,9 @@ def test_xarray_streaming_budget_reversed_hybrid_chunks() -> None:
     u = rng.normal(6.0, 3.0, size=(nlev, ny, nx))
     v = rng.normal(-1.0, 3.0, size=(nlev, ny, nx))
     q = rng.uniform(1e-4, 1e-2, size=(nlev, ny, nx))
-    t = np.linspace(220.0, 290.0, nlev)[:, None, None] + rng.normal(0.0, 1.5, size=(nlev, ny, nx))
+    t = np.linspace(220.0, 290.0, nlev)[:, None, None] + rng.normal(
+        0.0, 1.5, size=(nlev, ny, nx)
+    )
 
     ds_norm = xr.Dataset(
         {
@@ -179,7 +232,9 @@ def test_xarray_streaming_budget_reversed_hybrid_chunks() -> None:
     ak_rev = ak[::-1].copy()
     bk_rev = bk[::-1].copy()
 
-    ref = ds_norm.fp.streaming_budget(hybrid_coefficients=(ak, bk), surface_pressure="sp", chunk_levels=6)
+    ref = ds_norm.fp.streaming_budget(
+        hybrid_coefficients=(ak, bk), surface_pressure="sp", chunk_levels=6
+    )
     for cl in (1, 2, 6):
         got = ds_rev.fp.streaming_budget(
             hybrid_coefficients=(ak_rev, bk_rev),
@@ -199,7 +254,11 @@ def test_xarray_streaming_budget_reversed_hybrid_chunks() -> None:
         )
         for key in ref.data_vars:
             np.testing.assert_allclose(
-                got_tight[key].values, ref[key].values, rtol=1e-11, atol=1e-12, equal_nan=True
+                got_tight[key].values,
+                ref[key].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
             )
 
 
@@ -214,7 +273,11 @@ def test_adaptive_vertical_chunker_respects_outer_scoped_threads(
         rayon_threads_per_worker=4,
         probe_fn=lambda: {"process_rss_bytes": 1000, "available_bytes": 10**9},
     )
-    monkeypatch.setattr(chunker, "adapt", lambda mem_info=None: {"next_chunk_levels": 2, "action": "hold"})
+    monkeypatch.setattr(
+        chunker,
+        "adapt",
+        lambda mem_info=None: {"next_chunk_levels": 2, "action": "hold"},
+    )
 
     p_half = np.linspace(10_000.0, 100_000.0, 7)
     t_arr = np.full((4, 6), 270.0, dtype=np.float64)
@@ -234,7 +297,9 @@ def test_adaptive_vertical_chunker_respects_outer_scoped_threads(
         acc = rs.StreamingColumnIntegralAccumulator.half_pressure_1d(
             "column_energy", 4, p_half
         )
-        for ks, ke in stream_dispatch.iter_vertical_ranges(acc, nlev=6, explicit_chunk_levels=2):
+        for ks, ke in stream_dispatch.iter_vertical_ranges(
+            acc, nlev=6, explicit_chunk_levels=2
+        ):
             assert active_num_threads() == 2
             assert active_rayon_threads() == 2
             acc.update_energy(ks, ke, t_arr[:, ks:ke], q=q_arr[:, ks:ke])
@@ -252,9 +317,11 @@ def test_adaptive_vertical_chunker_respects_outer_scoped_threads(
 def test_diagnose_msl_and_wrappers_chunks_and_budget_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    nlev, ny, nx = 6, 4, 3
+    ny, nx = 4, 3
     rng = np.random.default_rng(123)
-    ps = xr.DataArray(rng.uniform(95_000.0, 101_000.0, size=(ny, nx)), dims=("lat", "lon"))
+    ps = xr.DataArray(
+        rng.uniform(95_000.0, 101_000.0, size=(ny, nx)), dims=("lat", "lon")
+    )
     orog = xr.DataArray(rng.uniform(0.0, 1_500.0, size=(ny, nx)), dims=("lat", "lon"))
     t_sfc = xr.DataArray(rng.uniform(270.0, 295.0, size=(ny, nx)), dims=("lat", "lon"))
 
@@ -284,7 +351,9 @@ def test_diagnose_msl_and_wrappers_chunks_and_budget_validation(
         lambda name: spy_msl if name == "diagnose_msl_pressure" else orig_nv(name),
     )
     chunks_int: Any = 2
-    msl_c2 = diag_mod.diagnose_msl(ps, orography_geopotential=orog, temperature=t_sfc, chunks=chunks_int)
+    msl_c2 = diag_mod.diagnose_msl(
+        ps, orography_geopotential=orog, temperature=t_sfc, chunks=chunks_int
+    )
     assert len(msl_calls) == 2
     np.testing.assert_allclose(msl_c2.values, msl_ref.values, rtol=1e-12, atol=1e-12)
 
@@ -355,7 +424,9 @@ def test_diagnose_msl_and_wrappers_chunks_and_budget_validation(
 
     # repack_contiguous_tiles must reject tile_shape=0
     with pytest.raises(ValueError, match="tile_shape"):
-        rs.repack_contiguous_tiles(np.arange(24, dtype=np.float32).reshape(2, 3, 4), [0, 2, 2])
+        rs.repack_contiguous_tiles(
+            np.arange(24, dtype=np.float32).reshape(2, 3, 4), [0, 2, 2]
+        )
 
 
 def test_chunks_int_enforced_with_spies_across_vertical_wrappers(
@@ -369,11 +440,21 @@ def test_chunks_int_enforced_with_spies_across_vertical_wrappers(
     p_3d = np.broadcast_to(p_3d[None, ...], (nt, nlev, ny, nx)).copy()
     p_da = xr.DataArray(p_3d, dims=("time", "level", "lat", "lon"))
 
-    q = xr.DataArray(rng.uniform(1e-4, 1e-2, size=(nt, nlev, ny, nx)), dims=("time", "level", "lat", "lon"))
-    u = xr.DataArray(rng.normal(5.0, 2.0, size=(nt, nlev, ny, nx)), dims=("time", "level", "lat", "lon"))
-    v = xr.DataArray(rng.normal(-2.0, 2.0, size=(nt, nlev, ny, nx)), dims=("time", "level", "lat", "lon"))
+    q = xr.DataArray(
+        rng.uniform(1e-4, 1e-2, size=(nt, nlev, ny, nx)),
+        dims=("time", "level", "lat", "lon"),
+    )
+    u = xr.DataArray(
+        rng.normal(5.0, 2.0, size=(nt, nlev, ny, nx)),
+        dims=("time", "level", "lat", "lon"),
+    )
+    v = xr.DataArray(
+        rng.normal(-2.0, 2.0, size=(nt, nlev, ny, nx)),
+        dims=("time", "level", "lat", "lon"),
+    )
     t = xr.DataArray(
-        np.linspace(220.0, 290.0, nlev)[None, :, None, None] + rng.normal(0.0, 1.0, size=(nt, nlev, ny, nx)),
+        np.linspace(220.0, 290.0, nlev)[None, :, None, None]
+        + rng.normal(0.0, 1.0, size=(nt, nlev, ny, nx)),
         dims=("time", "level", "lat", "lon"),
     )
 
@@ -401,7 +482,9 @@ def test_chunks_int_enforced_with_spies_across_vertical_wrappers(
     got_ivt = ci_mod.diagnose_ivt(q, u, v, pressure=p_da, chunks=2)
     assert len(ci_sels[0]) == 2
     for vn in ref_ivt.data_vars:
-        np.testing.assert_allclose(got_ivt[vn].values, ref_ivt[vn].values, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            got_ivt[vn].values, ref_ivt[vn].values, rtol=1e-11, atol=1e-12
+        )
 
     # 3. diagnose_column_energy with 3D p & chunks=2
     ref_en = ci_mod.diagnose_column_energy(t, q, pressure=p_da, auto_stream=False)
@@ -409,7 +492,9 @@ def test_chunks_int_enforced_with_spies_across_vertical_wrappers(
     got_en = ci_mod.diagnose_column_energy(t, q, pressure=p_da, chunks=2)
     assert len(ci_sels[0]) == 2
     for vn in ref_en.data_vars:
-        np.testing.assert_allclose(got_en[vn].values, ref_en[vn].values, rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            got_en[vn].values, ref_en[vn].values, rtol=1e-11, atol=1e-12
+        )
 
     # 4. column_cumsum with 3D p & chunks=2 under auto_stream=True
     cc_sels: list[list[dict[str, slice]]] = []
@@ -430,7 +515,9 @@ def test_chunks_int_enforced_with_spies_across_vertical_wrappers(
     # 5. mass_streamfunction with chunks=2 under auto_stream=False
     grid = fullpos.regular_latlon_grid(lat_step=60.0, lon_step=90.0)
     msf_shape = (nt, nlev, grid.nlat, grid.nlon)
-    v_msf = xr.DataArray(rng.normal(size=msf_shape), dims=("time", "level", "latitude", "longitude"))
+    v_msf = xr.DataArray(
+        rng.normal(size=msf_shape), dims=("time", "level", "latitude", "longitude")
+    )
     p_1d = np.linspace(20_000.0, 95_000.0, nlev)
     msf_sels: list[list[dict[str, slice]]] = []
     orig_msf_sel = msf_mod._leading_chunk_selections
@@ -441,11 +528,17 @@ def test_chunks_int_enforced_with_spies_across_vertical_wrappers(
         return out
 
     monkeypatch.setattr(msf_mod, "_leading_chunk_selections", spy_msf_sel)
-    ref_msf = msf_mod.mass_streamfunction(v_msf, grid=grid, pressure=p_1d, auto_stream=False)
+    ref_msf = msf_mod.mass_streamfunction(
+        v_msf, grid=grid, pressure=p_1d, auto_stream=False
+    )
     msf_sels.clear()
-    got_msf = msf_mod.mass_streamfunction(v_msf, grid=grid, pressure=p_1d, chunks=2, auto_stream=False)
+    got_msf = msf_mod.mass_streamfunction(
+        v_msf, grid=grid, pressure=p_1d, chunks=2, auto_stream=False
+    )
     assert len(msf_sels[0]) == 2
-    np.testing.assert_allclose(got_msf.values, ref_msf.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_msf.values, ref_msf.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # 6. diagnose_cape_cin(parcel='mu'/'ml') with chunks=2 & auto_stream=None
     cape_sels: list[list[dict[str, slice]]] = []
@@ -458,21 +551,31 @@ def test_chunks_int_enforced_with_spies_across_vertical_wrappers(
 
     monkeypatch.setattr(thermo_mod, "leading_chunk_selections", spy_cape_sel)
     t_cape = xr.DataArray(
-        np.linspace(220.0, 300.0, nlev)[None, :, None, None] + np.zeros((nt, nlev, ny, nx)),
+        np.linspace(220.0, 300.0, nlev)[None, :, None, None]
+        + np.zeros((nt, nlev, ny, nx)),
         dims=("time", "level", "lat", "lon"),
         coords={"level": p_1d},
     )
     q_cape = xr.DataArray(
-        np.linspace(1e-4, 1.5e-2, nlev)[None, :, None, None] + np.zeros((nt, nlev, ny, nx)),
+        np.linspace(1e-4, 1.5e-2, nlev)[None, :, None, None]
+        + np.zeros((nt, nlev, ny, nx)),
         dims=("time", "level", "lat", "lon"),
         coords={"level": p_1d},
     )
     for parcel in ("mu", "ml"):
-        ref_cape = thermo_mod.diagnose_cape_cin(t_cape, q_cape, pressure=p_1d, parcel=parcel)
+        ref_cape = thermo_mod.diagnose_cape_cin(
+            t_cape, q_cape, pressure=p_1d, parcel=parcel
+        )
         cape_sels.clear()
-        got_cape = thermo_mod.diagnose_cape_cin(t_cape, q_cape, pressure=p_1d, parcel=parcel, chunks=2)
+        got_cape = thermo_mod.diagnose_cape_cin(
+            t_cape, q_cape, pressure=p_1d, parcel=parcel, chunks=2
+        )
         assert len(cape_sels[0]) == 2
         for vn in ref_cape.data_vars:
             np.testing.assert_allclose(
-                got_cape[vn].values, ref_cape[vn].values, rtol=1e-11, atol=1e-12, equal_nan=True
+                got_cape[vn].values,
+                ref_cape[vn].values,
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
             )

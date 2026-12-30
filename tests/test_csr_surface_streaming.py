@@ -58,7 +58,9 @@ def _make_ll_grid_da(n_time: int = 5, n_lat: int = 8, n_lon: int = 16) -> xr.Dat
     lats = np.linspace(-70.0, 70.0, n_lat)
     lons = np.linspace(0.0, 360.0 - 360.0 / n_lon, n_lon)
     times = np.arange(n_time)
-    data = np.arange(n_time * n_lat * n_lon, dtype=np.float64).reshape((n_time, n_lat, n_lon))
+    data = np.arange(n_time * n_lat * n_lon, dtype=np.float64).reshape(
+        (n_time, n_lat, n_lon)
+    )
     return xr.DataArray(
         data,
         dims=("time", "latitude", "longitude"),
@@ -68,8 +70,12 @@ def _make_ll_grid_da(n_time: int = 5, n_lat: int = 8, n_lon: int = 16) -> xr.Dat
 
 
 def test_fpw_streaming_read_write_roundtrip_and_checksum(tmp_path) -> None:
-    src_grid = fullpos.regular_latlon_grid(latitudes=[-30.0, 0.0, 30.0], longitudes=[0.0, 120.0, 240.0])
-    tgt_grid = fullpos.regular_latlon_grid(latitudes=[-15.0, 15.0], longitudes=[60.0, 180.0])
+    src_grid = fullpos.regular_latlon_grid(
+        latitudes=[-30.0, 0.0, 30.0], longitudes=[0.0, 120.0, 240.0]
+    )
+    tgt_grid = fullpos.regular_latlon_grid(
+        latitudes=[-15.0, 15.0], longitudes=[60.0, 180.0]
+    )
     n_src = src_grid.size
     n_tgt = tgt_grid.size
     row_ptr = np.array([0, 2, 4, 6, 8], dtype=np.uint64)
@@ -97,7 +103,9 @@ def test_fpw_streaming_read_write_roundtrip_and_checksum(tmp_path) -> None:
 
     for mmap_mode in (True, False):
         for verify in (True, False):
-            loaded = read_fpw(path, mmap_mode=mmap_mode, verify_checksum=verify, chunk_bytes=4096)
+            loaded = read_fpw(
+                path, mmap_mode=mmap_mode, verify_checksum=verify, chunk_bytes=4096
+            )
             try:
                 np.testing.assert_array_equal(loaded.row_ptr, row_ptr)
                 np.testing.assert_array_equal(loaded.col_idx, col_idx)
@@ -112,7 +120,9 @@ def test_fpw_streaming_read_write_roundtrip_and_checksum(tmp_path) -> None:
     bad_path.write_bytes(bytes(raw))
     for mmap_mode in (True, False):
         with pytest.raises(ValueError, match="checksum"):
-            read_fpw(bad_path, mmap_mode=mmap_mode, verify_checksum=True, chunk_bytes=4096)
+            read_fpw(
+                bad_path, mmap_mode=mmap_mode, verify_checksum=True, chunk_bytes=4096
+            )
 
 
 def test_esmf_and_scrip_streaming_unsorted_and_duplicate_coalescing() -> None:
@@ -153,12 +163,32 @@ def test_esmf_and_scrip_streaming_unsorted_and_duplicate_coalescing() -> None:
             "dst_address": ("num_links", rows_1),
             "src_address": ("num_links", cols_1),
             "remap_matrix": (("num_links", "num_wgts"), s_w.reshape((-1, 1))),
-            "src_grid_center_lat": ("src_grid_size", np.linspace(-50.0, 50.0, n_src), {"units": "degrees"}),
-            "src_grid_center_lon": ("src_grid_size", np.linspace(0.0, 330.0, n_src), {"units": "degrees"}),
-            "dst_grid_center_lat": ("dst_grid_size", np.linspace(-40.0, 40.0, n_tgt), {"units": "degrees"}),
-            "dst_grid_center_lon": ("dst_grid_size", np.linspace(15.0, 315.0, n_tgt), {"units": "degrees"}),
+            "src_grid_center_lat": (
+                "src_grid_size",
+                np.linspace(-50.0, 50.0, n_src),
+                {"units": "degrees"},
+            ),
+            "src_grid_center_lon": (
+                "src_grid_size",
+                np.linspace(0.0, 330.0, n_src),
+                {"units": "degrees"},
+            ),
+            "dst_grid_center_lat": (
+                "dst_grid_size",
+                np.linspace(-40.0, 40.0, n_tgt),
+                {"units": "degrees"},
+            ),
+            "dst_grid_center_lon": (
+                "dst_grid_size",
+                np.linspace(15.0, 315.0, n_tgt),
+                {"units": "degrees"},
+            ),
         },
-        attrs={"src_grid_size": n_src, "dst_grid_size": n_tgt, "map_method": "Conservative remapping"},
+        attrs={
+            "src_grid_size": n_src,
+            "dst_grid_size": n_tgt,
+            "map_method": "Conservative remapping",
+        },
     )
     rg_scrip_full = load_scrip_weights(ds_scrip)
     rg_scrip_stream = load_scrip_weights(
@@ -184,7 +214,12 @@ def test_esmf_and_scrip_streaming_unsorted_and_duplicate_coalescing() -> None:
 
 def test_surface_masks_and_area_budget_slab_parity() -> None:
     da = _make_ll_grid_da(n_time=6, n_lat=8, n_lon=16)
-    budget = ResourceBudget(max_mem="16MiB", threads_per_worker=1, slab_min_chunk_bytes=64, slab_target_bytes=256)
+    budget = ResourceBudget(
+        max_mem="16MiB",
+        threads_per_worker=1,
+        slab_min_chunk_bytes=64,
+        slab_target_bytes=256,
+    )
 
     # crop_area & shift_longitude parity across NumPy, DataArray, Dataset
     box = (50.0, 45.0, -30.0, 225.0)
@@ -198,10 +233,14 @@ def test_surface_masks_and_area_budget_slab_parity() -> None:
     _assert_identical_ignoring_history(ds_crop_ref, ds_crop_slab)
 
     shifted_ref = shift_longitude(da, convention="[-180, 180)")
-    shifted_slab = shift_longitude(da, convention="[-180, 180)", chunk_size=2, budget=budget)
+    shifted_slab = shift_longitude(
+        da, convention="[-180, 180)", chunk_size=2, budget=budget
+    )
     _assert_identical_ignoring_history(shifted_ref, shifted_slab)
 
-    np_shifted_ref = shift_longitude(da.values, lats=da["latitude"].values, lons=da["longitude"].values, west=-180.0)
+    np_shifted_ref = shift_longitude(
+        da.values, lats=da["latitude"].values, lons=da["longitude"].values, west=-180.0
+    )
     np_shifted_slab = shift_longitude(
         da.values,
         lats=da["latitude"].values,
@@ -215,7 +254,9 @@ def test_surface_masks_and_area_budget_slab_parity() -> None:
     # land_sea_mask_to_grid slabbed parity (2D regular and 1D reduced Gaussian)
     lsm_lats = np.linspace(-80.0, 80.0, 16)
     lsm_lons = np.linspace(0.0, 350.0, 36)
-    lsm_vals = (np.sin(np.deg2rad(lsm_lats))[:, None] * np.cos(np.deg2rad(lsm_lons))[None, :]) > 0.0
+    lsm_vals = (
+        np.sin(np.deg2rad(lsm_lats))[:, None] * np.cos(np.deg2rad(lsm_lons))[None, :]
+    ) > 0.0
     lsm_da = xr.DataArray(
         lsm_vals.astype(np.float64),
         dims=("latitude", "longitude"),
@@ -223,26 +264,49 @@ def test_surface_masks_and_area_budget_slab_parity() -> None:
     )
     for tgt in ("LL10.0", "O8"):
         m_ref = land_sea_mask_to_grid(lsm_da, target_grid=tgt, kind="sea")
-        m_slab = land_sea_mask_to_grid(lsm_da, target_grid=tgt, kind="sea", chunk_size=2, budget=budget)
+        m_slab = land_sea_mask_to_grid(
+            lsm_da, target_grid=tgt, kind="sea", chunk_size=2, budget=budget
+        )
         _assert_identical_ignoring_history(m_ref, m_slab)
 
     # surface.py masked_regrid_*, clip_physical_fields, correct_surface_orography, diagnose_surface_achmt, modify_precipitation_field
-    src_g = fullpos.regular_latlon_grid(latitudes=da["latitude"].values, longitudes=da["longitude"].values)
-    tgt_g = fullpos.regular_latlon_grid(latitudes=np.linspace(-60.0, 60.0, 6), longitudes=np.linspace(0.0, 330.0, 12))
-    mr_ref = masked_regrid_data_array(da, source_grid=src_g, target_grid=tgt_g, chunk_size=None)
-    mr_slab = masked_regrid_data_array(da, source_grid=src_g, target_grid=tgt_g, chunk_size=2, budget=budget)
+    src_g = fullpos.regular_latlon_grid(
+        latitudes=da["latitude"].values, longitudes=da["longitude"].values
+    )
+    tgt_g = fullpos.regular_latlon_grid(
+        latitudes=np.linspace(-60.0, 60.0, 6), longitudes=np.linspace(0.0, 330.0, 12)
+    )
+    mr_ref = masked_regrid_data_array(
+        da, source_grid=src_g, target_grid=tgt_g, chunk_size=None
+    )
+    mr_slab = masked_regrid_data_array(
+        da, source_grid=src_g, target_grid=tgt_g, chunk_size=2, budget=budget
+    )
     xr.testing.assert_allclose(mr_ref, mr_slab)
 
     flat = da.values.reshape((6, -1))
-    mc_ref = masked_regrid_chunks(flat, source_grid=src_g, target_grid=tgt_g, chunk_size=None)
-    mc_slab = masked_regrid_chunks(flat, source_grid=src_g, target_grid=tgt_g, chunk_size=2, budget=budget)
+    mc_ref = masked_regrid_chunks(
+        flat, source_grid=src_g, target_grid=tgt_g, chunk_size=None
+    )
+    mc_slab = masked_regrid_chunks(
+        flat, source_grid=src_g, target_grid=tgt_g, chunk_size=2, budget=budget
+    )
     np.testing.assert_allclose(mc_ref, mc_slab)
 
-    mv_ref = masked_regrid_values(da.values, source_grid=src_g, target_grid=tgt_g, chunk_size=None)
-    mv_slab = masked_regrid_values(da.values, source_grid=src_g, target_grid=tgt_g, chunk_size=2, budget=budget)
+    mv_ref = masked_regrid_values(
+        da.values, source_grid=src_g, target_grid=tgt_g, chunk_size=None
+    )
+    mv_slab = masked_regrid_values(
+        da.values, source_grid=src_g, target_grid=tgt_g, chunk_size=2, budget=budget
+    )
     np.testing.assert_allclose(mv_ref, mv_slab)
 
-    clip_in = xr.DataArray(np.linspace(-0.2, 1.3, 6 * 8 * 16).reshape((6, 8, 16)), dims=da.dims, coords=da.coords, name="rh")
+    clip_in = xr.DataArray(
+        np.linspace(-0.2, 1.3, 6 * 8 * 16).reshape((6, 8, 16)),
+        dims=da.dims,
+        coords=da.coords,
+        name="rh",
+    )
     np.testing.assert_allclose(
         clip_physical_fields(clip_in, "rh").values,
         clip_physical_fields(clip_in, "rh", chunk_size=2, budget=budget).values,
@@ -253,13 +317,35 @@ def test_surface_masks_and_area_budget_slab_parity() -> None:
     t2m = np.full((6, 8, 16), 288.0)
     rh2m = np.linspace(-0.1, 1.1, 6 * 8 * 16).reshape((6, 8, 16))
     oro_ref = correct_surface_orography(so, to, t2m=t2m, rh2m=rh2m)
-    oro_slab = correct_surface_orography(so, to, t2m=t2m, rh2m=rh2m, chunk_size=2, budget=budget)
+    oro_slab = correct_surface_orography(
+        so, to, t2m=t2m, rh2m=rh2m, chunk_size=2, budget=budget
+    )
     for k in ("t2m", "rh2m"):
         np.testing.assert_allclose(oro_ref[k], oro_slab[k])
     np.testing.assert_array_equal(oro_ref["rh2m"], np.clip(rh2m, 0.0, 1.0))
 
-    ach_ref = diagnose_surface_achmt(t2m, np.full_like(t2m, 0.01), np.full_like(t2m, 3.0), np.full_like(t2m, 1.0), t2m + 1.0, np.full_like(t2m, 0.011), np.full_like(t2m, 0.01), np.full_like(t2m, 0.005))
-    ach_slab = diagnose_surface_achmt(t2m, np.full_like(t2m, 0.01), np.full_like(t2m, 3.0), np.full_like(t2m, 1.0), t2m + 1.0, np.full_like(t2m, 0.011), np.full_like(t2m, 0.01), np.full_like(t2m, 0.005), chunk_size=2, budget=budget)
+    ach_ref = diagnose_surface_achmt(
+        t2m,
+        np.full_like(t2m, 0.01),
+        np.full_like(t2m, 3.0),
+        np.full_like(t2m, 1.0),
+        t2m + 1.0,
+        np.full_like(t2m, 0.011),
+        np.full_like(t2m, 0.01),
+        np.full_like(t2m, 0.005),
+    )
+    ach_slab = diagnose_surface_achmt(
+        t2m,
+        np.full_like(t2m, 0.01),
+        np.full_like(t2m, 3.0),
+        np.full_like(t2m, 1.0),
+        t2m + 1.0,
+        np.full_like(t2m, 0.011),
+        np.full_like(t2m, 0.01),
+        np.full_like(t2m, 0.005),
+        chunk_size=2,
+        budget=budget,
+    )
     for k in ach_ref:
         np.testing.assert_allclose(ach_ref[k], ach_slab[k])
 
@@ -286,18 +372,30 @@ def test_dask_lazy_preservation_for_area_and_surface() -> None:
 
     shifted_d = shift_longitude(da_dask, convention="[-180, 180)")
     assert isinstance(shifted_d.data, dask_da.Array)
-    xr.testing.assert_allclose(shifted_d.compute(), shift_longitude(da_np, convention="[-180, 180)"))
+    xr.testing.assert_allclose(
+        shifted_d.compute(), shift_longitude(da_np, convention="[-180, 180)")
+    )
 
     # surface operations must remain Dask-backed and match eager results
-    src_g = fullpos.regular_latlon_grid(latitudes=da_np["latitude"].values, longitudes=da_np["longitude"].values)
-    tgt_g = fullpos.regular_latlon_grid(latitudes=np.linspace(-60.0, 60.0, 6), longitudes=np.linspace(0.0, 330.0, 12))
+    src_g = fullpos.regular_latlon_grid(
+        latitudes=da_np["latitude"].values, longitudes=da_np["longitude"].values
+    )
+    tgt_g = fullpos.regular_latlon_grid(
+        latitudes=np.linspace(-60.0, 60.0, 6), longitudes=np.linspace(0.0, 330.0, 12)
+    )
     mr_d = masked_regrid_data_array(da_dask, source_grid=src_g, target_grid=tgt_g)
     assert isinstance(mr_d.data, dask_da.Array)
-    xr.testing.assert_allclose(mr_d.compute(), masked_regrid_data_array(da_np, source_grid=src_g, target_grid=tgt_g))
+    xr.testing.assert_allclose(
+        mr_d.compute(),
+        masked_regrid_data_array(da_np, source_grid=src_g, target_grid=tgt_g),
+    )
 
     mv_d = masked_regrid_values(da_dask.data, source_grid=src_g, target_grid=tgt_g)
     assert isinstance(mv_d, dask_da.Array)
-    np.testing.assert_allclose(mv_d.compute(), masked_regrid_values(da_np.values, source_grid=src_g, target_grid=tgt_g))
+    np.testing.assert_allclose(
+        mv_d.compute(),
+        masked_regrid_values(da_np.values, source_grid=src_g, target_grid=tgt_g),
+    )
 
     prec_np = da_np.copy(data=(da_np.values % 5) - 2.0)
     prec_d = prec_np.chunk({"time": 2, "latitude": 4, "longitude": 8})
@@ -307,10 +405,20 @@ def test_dask_lazy_preservation_for_area_and_surface() -> None:
 
     clip_d = clip_physical_fields(da_dask / 1000.0, "rh")
     assert isinstance(clip_d.data, dask_da.Array)
-    xr.testing.assert_allclose(clip_d.compute(), clip_physical_fields(da_np / 1000.0, "rh"))
+    xr.testing.assert_allclose(
+        clip_d.compute(), clip_physical_fields(da_np / 1000.0, "rh")
+    )
 
-    so_d = xr.DataArray(dask_da.full((4, 8, 16), 2000.0, chunks=(2, 4, 8)), dims=da_np.dims, coords=da_np.coords)
-    to_d = xr.DataArray(dask_da.full((4, 8, 16), 500.0, chunks=(2, 4, 8)), dims=da_np.dims, coords=da_np.coords)
+    so_d = xr.DataArray(
+        dask_da.full((4, 8, 16), 2000.0, chunks=(2, 4, 8)),
+        dims=da_np.dims,
+        coords=da_np.coords,
+    )
+    to_d = xr.DataArray(
+        dask_da.full((4, 8, 16), 500.0, chunks=(2, 4, 8)),
+        dims=da_np.dims,
+        coords=da_np.coords,
+    )
     rh_np = xr.DataArray(
         np.linspace(-0.1, 1.1, 4 * 8 * 16).reshape((4, 8, 16)),
         dims=da_np.dims,
@@ -321,7 +429,9 @@ def test_dask_lazy_preservation_for_area_and_surface() -> None:
     oro_d = correct_surface_orography(so_d, to_d, t2m=da_dask, rh2m=rh_d)
     assert isinstance(oro_d["t2m"].data, dask_da.Array)
     assert isinstance(oro_d["rh2m"].data, dask_da.Array)
-    oro_np = correct_surface_orography(so_d.values, to_d.values, t2m=da_np.values, rh2m=rh_np.values)
+    oro_np = correct_surface_orography(
+        so_d.values, to_d.values, t2m=da_np.values, rh2m=rh_np.values
+    )
     np.testing.assert_allclose(oro_d["t2m"].compute().values, oro_np["t2m"])
     np.testing.assert_allclose(oro_d["rh2m"].compute().values, oro_np["rh2m"])
     np.testing.assert_array_equal(oro_np["rh2m"], np.clip(rh_np.values, 0.0, 1.0))

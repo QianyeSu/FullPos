@@ -15,7 +15,6 @@ from fullpos._vertical.streaming import (
     StreamingVerticalInterpAccumulator,
 )
 
-
 # ---------------------------------------------------------------------------
 # #199: StreamingOceanVerticalAccumulator parity
 # ---------------------------------------------------------------------------
@@ -60,7 +59,9 @@ def test_ocean_streaming_clamp_dry_top_pchip_and_interior_nan_parity() -> None:
             )
             for ks, ke in [(0, 3), (3, 5), (5, 8)]:
                 acc.update(ks, ke, vals[:, ks:ke], z[ks:ke])
-            np.testing.assert_allclose(acc.finalize(), mono, rtol=1e-12, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                acc.finalize(), mono, rtol=1e-12, atol=1e-12, equal_nan=True
+            )
 
     # positive_down=False with descending surface-to-bottom coordinates
     z_up = -z
@@ -88,7 +89,9 @@ def test_ocean_streaming_clamp_dry_top_pchip_and_interior_nan_parity() -> None:
     )
     for ks, ke in [(0, 4), (4, 8)]:
         acc_up.update(ks, ke, vals[:, ks:ke], z_up[ks:ke])
-    np.testing.assert_allclose(acc_up.finalize(), mono_up, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        acc_up.finalize(), mono_up, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_ocean_streaming_isopycnal_clamp_and_nan_gap_parity() -> None:
@@ -131,8 +134,17 @@ def test_ocean_streaming_isopycnal_clamp_and_nan_gap_parity() -> None:
             inversion_mode=inv_mode,
         )
         for ks, ke in [(0, 3), (3, 6)]:
-            acc.update(ks, ke, z_2col[:, ks:ke], z[ks:ke], temp=temp[:, ks:ke], sal=sal[:, ks:ke])
-        np.testing.assert_allclose(acc.finalize(), mono, rtol=1e-12, atol=1e-12, equal_nan=True)
+            acc.update(
+                ks,
+                ke,
+                z_2col[:, ks:ke],
+                z[ks:ke],
+                temp=temp[:, ks:ke],
+                sal=sal[:, ks:ke],
+            )
+        np.testing.assert_allclose(
+            acc.finalize(), mono, rtol=1e-12, atol=1e-12, equal_nan=True
+        )
 
 
 def test_ocean_streaming_default_inversion_mode_matches_first_crossing() -> None:
@@ -192,7 +204,9 @@ def test_ocean_streaming_default_inversion_mode_matches_first_crossing() -> None
     acc_default.update(0, 2, vals[:, :2], z[:2], temp=temp[:, :2], sal=sal[:, :2])
     acc_default.update(2, 4, vals[:, 2:], z[2:], temp=temp[:, 2:], sal=sal[:, 2:])
     got_default = acc_default.finalize()
-    np.testing.assert_allclose(got_default, mono_default, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_default, mono_default, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     acc_env = StreamingOceanVerticalAccumulator.create(
         "isopycnal",
@@ -220,10 +234,14 @@ def test_ocean_streaming_default_inversion_mode_matches_first_crossing() -> None
 
 @pytest.mark.parametrize("oob", ["nan", "renormalize", "clamp"])
 @pytest.mark.parametrize("method", ["conservative", "conservative_ppm"])
-def test_conservative_remap_streaming_single_nan_isolation_parity(oob: str, method: str) -> None:
+def test_conservative_remap_streaming_single_nan_isolation_parity(
+    oob: str, method: str
+) -> None:
     """Verify single/interior/bottom NaNs isolate cleanly across oob policies without column poisoning."""
     p_src = np.linspace(0.0, 100_000.0, 11, dtype=np.float64)
-    p_tgt = np.array([0.0, 12_000.0, 25_000.0, 40_000.0, 55_000.0, 72_000.0, 90_000.0, 110_000.0])
+    p_tgt = np.array(
+        [0.0, 12_000.0, 25_000.0, 40_000.0, 55_000.0, 72_000.0, 90_000.0, 110_000.0]
+    )
     q = np.array(
         [
             [210.0, 220.0, 230.0, 240.0, np.nan, 260.0, 270.0, 280.0, 290.0, 300.0],
@@ -235,10 +253,20 @@ def test_conservative_remap_streaming_single_nan_isolation_parity(oob: str, meth
     )
 
     mono = fp.vertical_conservative_remap(
-        q, source_half_pressures=p_src, target_half_pressures=p_tgt, method=method, out_of_bounds=oob, auto_stream=False
+        q,
+        source_half_pressures=p_src,
+        target_half_pressures=p_tgt,
+        method=method,
+        out_of_bounds=oob,
+        auto_stream=False,
     )
     streamed = fp.vertical_conservative_remap(
-        q, source_half_pressures=p_src, target_half_pressures=p_tgt, method=method, out_of_bounds=oob, auto_stream=True
+        q,
+        source_half_pressures=p_src,
+        target_half_pressures=p_tgt,
+        method=method,
+        out_of_bounds=oob,
+        auto_stream=True,
     )
     np.testing.assert_allclose(streamed, mono, rtol=1e-12, atol=1e-12, equal_nan=True)
 
@@ -253,12 +281,16 @@ def test_conservative_remap_streaming_single_nan_isolation_parity(oob: str, meth
     )
     for ks, ke in [(0, 3), (3, 7), (7, 10)]:
         acc.update(ks, ke, q[:, ks:ke])
-    np.testing.assert_allclose(acc.finalize(), mono, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        acc.finalize(), mono, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
 
 def test_conservative_remap_ppm_ascending_vs_descending_parity() -> None:
     """Verify PPM reproduces affine profiles and matches monolithic for descending source pressures."""
-    src_p_asc = np.array([0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0], dtype=np.float64)
+    src_p_asc = np.array(
+        [0.0, 20_000.0, 50_000.0, 80_000.0, 100_000.0], dtype=np.float64
+    )
     src_p_desc = src_p_asc[::-1].copy()
     q_asc = np.array(
         [
@@ -268,28 +300,49 @@ def test_conservative_remap_ppm_ascending_vs_descending_parity() -> None:
         dtype=np.float64,
     )
     q_desc = q_asc[:, ::-1].copy()
-    tgt_p = np.array([0.0, 15_000.0, 50_000.0, 60_000.0, 80_000.0, 100_000.0], dtype=np.float64)
+    tgt_p = np.array(
+        [0.0, 15_000.0, 50_000.0, 60_000.0, 80_000.0, 100_000.0], dtype=np.float64
+    )
 
     mono_asc = fp.vertical_conservative_remap(
-        q_asc, source_half_pressures=src_p_asc, target_half_pressures=tgt_p, method="ppm", auto_stream=False
+        q_asc,
+        source_half_pressures=src_p_asc,
+        target_half_pressures=tgt_p,
+        method="ppm",
+        auto_stream=False,
     )
     mono_desc = fp.vertical_conservative_remap(
-        q_desc, source_half_pressures=src_p_desc, target_half_pressures=tgt_p, method="ppm", auto_stream=False
+        q_desc,
+        source_half_pressures=src_p_desc,
+        target_half_pressures=tgt_p,
+        method="ppm",
+        auto_stream=False,
     )
     stream_desc = fp.vertical_conservative_remap(
-        q_desc, source_half_pressures=src_p_desc, target_half_pressures=tgt_p, method="ppm", auto_stream=True
+        q_desc,
+        source_half_pressures=src_p_desc,
+        target_half_pressures=tgt_p,
+        method="ppm",
+        auto_stream=True,
     )
-    np.testing.assert_allclose(mono_desc, mono_asc, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(stream_desc, mono_desc, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        mono_desc, mono_asc, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        stream_desc, mono_desc, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # Exact linear reconstruction on split cells [50000, 60000] and [60000, 80000]
-    np.testing.assert_allclose(stream_desc[0, 2:4], [55_000.0, 70_000.0], rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        stream_desc[0, 2:4], [55_000.0, 70_000.0], rtol=1e-12, atol=1e-12
+    )
 
     # Strided 3D chunked pressures + mixed per-column target ordering
     n_outer, n_inner, nlev, nout = 2, 3, 6, 4
     rng = np.random.default_rng(230)
     src_3d_asc = np.broadcast_to(
-        np.linspace(0.0, 100_000.0, nlev + 1)[None, :, None], (n_outer, nlev + 1, n_inner)
+        np.linspace(0.0, 100_000.0, nlev + 1)[None, :, None],
+        (n_outer, nlev + 1, n_inner),
     ).copy()
     src_3d_desc = src_3d_asc[:, ::-1, :].copy()
     q_3d_desc = rng.uniform(200.0, 320.0, size=(n_outer, nlev, n_inner))
@@ -303,7 +356,12 @@ def test_conservative_remap_ppm_ascending_vs_descending_parity() -> None:
     )
     tgt_3d = np.moveaxis(tgt_2d.reshape(n_outer, n_inner, nout + 1), -1, 1).copy()
     mono_3d = fp.vertical_conservative_remap(
-        q_3d_desc, source_half_pressures=src_3d_desc, target_half_pressures=tgt_3d, method="ppm", axis=1, auto_stream=False
+        q_3d_desc,
+        source_half_pressures=src_3d_desc,
+        target_half_pressures=tgt_3d,
+        method="ppm",
+        axis=1,
+        auto_stream=False,
     )
     acc = StreamingConservativeRemapAccumulator.pressures(
         ncol=n_outer * n_inner,
@@ -313,7 +371,9 @@ def test_conservative_remap_ppm_ascending_vs_descending_parity() -> None:
         out_of_bounds="renormalize",
     )
     for ks, ke in [(0, 2), (2, 4), (4, 6)]:
-        acc.update(ks, ke, q_3d_desc[:, ks:ke, :], src_p_half=src_3d_desc[:, ks : ke + 1, :])
+        acc.update(
+            ks, ke, q_3d_desc[:, ks:ke, :], src_p_half=src_3d_desc[:, ks : ke + 1, :]
+        )
     got_3d = np.moveaxis(acc.finalize().reshape(n_outer, n_inner, nout), -1, 1)
     np.testing.assert_allclose(got_3d, mono_3d, rtol=1e-12, atol=1e-12, equal_nan=True)
 
@@ -321,12 +381,24 @@ def test_conservative_remap_ppm_ascending_vs_descending_parity() -> None:
     ak_rev = np.array([0.0, 50_000.0, 30_000.0, 10_000.0, 0.0], dtype=np.float64)
     bk_rev = np.array([1.0, 0.3, 0.1, 0.0, 0.0], dtype=np.float64)
     ps = np.array([100_000.0, 95_000.0], dtype=np.float64)
-    q_h = np.array([[90.0, 70.0, 40.0, 15.0], [85.0, 60.0, 30.0, 10.0]], dtype=np.float64)
+    q_h = np.array(
+        [[90.0, 70.0, 40.0, 15.0], [85.0, 60.0, 30.0, 10.0]], dtype=np.float64
+    )
     mono_h = fp.vertical_conservative_remap(
-        q_h, hybrid_coefficients=(ak_rev, bk_rev), surface_pressure=ps, target_half_pressures=tgt_p, method="ppm", auto_stream=False
+        q_h,
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=ps,
+        target_half_pressures=tgt_p,
+        method="ppm",
+        auto_stream=False,
     )
     stream_h = fp.vertical_conservative_remap(
-        q_h, hybrid_coefficients=(ak_rev, bk_rev), surface_pressure=ps, target_half_pressures=tgt_p, method="ppm", auto_stream=True
+        q_h,
+        hybrid_coefficients=(ak_rev, bk_rev),
+        surface_pressure=ps,
+        target_half_pressures=tgt_p,
+        method="ppm",
+        auto_stream=True,
     )
     np.testing.assert_allclose(stream_h, mono_h, rtol=1e-12, atol=1e-12, equal_nan=True)
 
@@ -346,7 +418,9 @@ def test_vertical_interp_ppuv_nlev2_missing_f1_and_validation_parity() -> None:
     t2 = np.array([[240.0, 285.0], [238.0, 282.0]], dtype=np.float64)
     q2 = np.array([[1.0e-5, 1.0e-2], [2.0e-5, 8.0e-3]], dtype=np.float64)
     orog = np.array([0.0, 500.0], dtype=np.float64)
-    targets = np.array([5_000.0, 30_000.0, 55_000.0, 90_000.0, 102_000.0], dtype=np.float64)
+    targets = np.array(
+        [5_000.0, 30_000.0, 55_000.0, 90_000.0, 102_000.0], dtype=np.float64
+    )
 
     # 1. Ppuv nlev=2 parity (both single-chunk and 2-chunk bottom-up)
     u_mono, v_mono = rs.pressure_ppuv(u2, v2, ak2, bk2, ps, targets)
@@ -360,7 +434,9 @@ def test_vertical_interp_ppuv_nlev2_missing_f1_and_validation_parity() -> None:
     # Also check Ppq, Ppt, Ppgeop for nlev=2 including ak[0]=0.0
     ak2_zero = np.array([0.0, 50_000.0, 0.0], dtype=np.float64)
     u_m0, v_m0 = rs.pressure_ppuv(u2, v2, ak2_zero, bk2, ps, targets)
-    acc_uv0 = StreamingVerticalInterpAccumulator.hybrid("ppuv", ak2_zero, bk2, ps, targets)
+    acc_uv0 = StreamingVerticalInterpAccumulator.hybrid(
+        "ppuv", ak2_zero, bk2, ps, targets
+    )
     acc_uv0.update(1, 2, u2[:, 1:2], v2[:, 1:2])
     acc_uv0.update(0, 1, u2[:, 0:1], v2[:, 0:1])
     u_s0, v_s0 = acc_uv0.finalize()
@@ -371,19 +447,29 @@ def test_vertical_interp_ppuv_nlev2_missing_f1_and_validation_parity() -> None:
     acc_q = StreamingVerticalInterpAccumulator.hybrid("ppq", ak2_zero, bk2, ps, targets)
     acc_q.update(1, 2, q2[:, 1:2])
     acc_q.update(0, 1, q2[:, 0:1])
-    np.testing.assert_allclose(acc_q.finalize(), q_mono, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        acc_q.finalize(), q_mono, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     t_mono = rs.pressure_ppt(t2, ak2_zero, bk2, ps, targets)
     acc_t = StreamingVerticalInterpAccumulator.hybrid("ppt", ak2_zero, bk2, ps, targets)
     acc_t.update(1, 2, t2[:, 1:2])
     acc_t.update(0, 1, t2[:, 0:1])
-    np.testing.assert_allclose(acc_t.finalize(), t_mono, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        acc_t.finalize(), t_mono, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
-    z_mono = rs.pressure_ppgeop(t2, ak2_zero, bk2, ps, orog, targets, specific_humidity=q2)
-    acc_z = StreamingVerticalInterpAccumulator.hybrid("ppgeop", ak2_zero, bk2, ps, targets, orog=orog)
+    z_mono = rs.pressure_ppgeop(
+        t2, ak2_zero, bk2, ps, orog, targets, specific_humidity=q2
+    )
+    acc_z = StreamingVerticalInterpAccumulator.hybrid(
+        "ppgeop", ak2_zero, bk2, ps, targets, orog=orog
+    )
     acc_z.update(1, 2, t2[:, 1:2], q2[:, 1:2])
     acc_z.update(0, 1, t2[:, 0:1], q2[:, 0:1])
-    np.testing.assert_allclose(acc_z.finalize(), z_mono, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        acc_z.finalize(), z_mono, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # 2. Ppuv with f1=None must raise ValueError
     acc_no_v = StreamingVerticalInterpAccumulator.hybrid("ppuv", ak2, bk2, ps, targets)
@@ -398,9 +484,13 @@ def test_vertical_interp_ppuv_nlev2_missing_f1_and_validation_parity() -> None:
 
     for mode in ("ppq", "ppt", "ppuv", "ppgeop"):
         with pytest.raises(ValueError):
-            StreamingVerticalInterpAccumulator.hybrid(mode, ak2, bk2, np.array([-100.0, 100_000.0]), targets)
+            StreamingVerticalInterpAccumulator.hybrid(
+                mode, ak2, bk2, np.array([-100.0, 100_000.0]), targets
+            )
         with pytest.raises(ValueError):
-            StreamingVerticalInterpAccumulator.hybrid(mode, ak2, bk2, np.array([np.nan, 100_000.0]), targets)
+            StreamingVerticalInterpAccumulator.hybrid(
+                mode, ak2, bk2, np.array([np.nan, 100_000.0]), targets
+            )
         with pytest.raises(ValueError):
             StreamingVerticalInterpAccumulator.hybrid(mode, ak_bad, bk_bad, ps, targets)
         with pytest.raises(ValueError):

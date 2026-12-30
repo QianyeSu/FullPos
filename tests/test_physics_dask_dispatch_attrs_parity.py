@@ -17,7 +17,12 @@ import fullpos._physics.clouds_fog as cf_mod
 import fullpos._physics.eddy_diffusivity as eddy_mod
 import fullpos._physics.pbl as pbl_mod
 import fullpos.physics as fp_physics
-from fullpos._xarray_compat import is_dask_array, is_dask_xarray, is_dataarray, is_dataset
+from fullpos._xarray_compat import (
+    is_dask_array,
+    is_dask_xarray,
+    is_dataarray,
+    is_dataset,
+)
 
 sys.dont_write_bytecode = True
 
@@ -32,11 +37,17 @@ def _has_native(*names: str) -> bool:
 
 def _assert_all_attrs_empty(obj: Any, label: str) -> None:
     if is_dataarray(obj):
-        assert obj.attrs == {}, f"{label}: expected empty DataArray attrs, got {obj.attrs!r}"
+        assert obj.attrs == {}, (
+            f"{label}: expected empty DataArray attrs, got {obj.attrs!r}"
+        )
     elif is_dataset(obj):
-        assert obj.attrs == {}, f"{label}: expected empty Dataset attrs, got {obj.attrs!r}"
+        assert obj.attrs == {}, (
+            f"{label}: expected empty Dataset attrs, got {obj.attrs!r}"
+        )
         for k, var in obj.data_vars.items():
-            assert var.attrs == {}, f"{label}[{k!r}]: expected empty attrs, got {var.attrs!r}"
+            assert var.attrs == {}, (
+                f"{label}[{k!r}]: expected empty attrs, got {var.attrs!r}"
+            )
     elif isinstance(obj, dict):
         for k, v in obj.items():
             _assert_all_attrs_empty(v, f"{label}[{k!r}]")
@@ -82,12 +93,16 @@ def test_run_pointwise_slabbed_single_exec_per_chunk_and_parity(
     eager_sat = fp_physics.diagnose_satur(p_da, t_da)
 
     calls = 0
-    lazy_sat = fp_physics.diagnose_satur(p_da.chunk({"y": 2, "x": 2}), t_da.chunk({"y": 2, "x": 2}))
+    lazy_sat = fp_physics.diagnose_satur(
+        p_da.chunk({"y": 2, "x": 2}), t_da.chunk({"y": 2, "x": 2})
+    )
     assert is_dask_xarray(lazy_sat)
     assert calls == 0, "graph construction must not invoke _execute_slabbed_arrays"
     sat_computed = lazy_sat.compute()
     assert calls == 1
-    np.testing.assert_allclose(sat_computed.values, eager_sat.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        sat_computed.values, eager_sat.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # 1b) diagnose_visibility: 6 outputs, 2 chunks -> 2 calls (down from 18), equal_nan=True
     shp = (4, 3)
@@ -96,7 +111,9 @@ def test_run_pointwise_slabbed_single_exec_per_chunk_and_parity(
     ql_vis = xr.DataArray(np.full(shp, 1.5e-4, dtype=np.float64), dims=("y", "x"))
     ql_vis.values[0, 1] = np.nan
     zero_vis = xr.DataArray(np.zeros(shp, dtype=np.float64), dims=("y", "x"))
-    eager_vis = fp_physics.diagnose_visibility(p_vis, t_vis, ql_vis, zero_vis, zero_vis, zero_vis)
+    eager_vis = fp_physics.diagnose_visibility(
+        p_vis, t_vis, ql_vis, zero_vis, zero_vis, zero_vis
+    )
 
     calls = 0
     lazy_vis = fp_physics.diagnose_visibility(
@@ -121,7 +138,9 @@ def test_run_pointwise_slabbed_single_exec_per_chunk_and_parity(
         )
 
     # 1c) diagnose_eqsam4clim: 26 outputs, 1 chunk -> 1 call (down from 52), equal_nan=True
-    p_eq = xr.DataArray(np.array([[95_000.0, 90_000.0]], dtype=np.float64), dims=("y", "x"))
+    p_eq = xr.DataArray(
+        np.array([[95_000.0, 90_000.0]], dtype=np.float64), dims=("y", "x")
+    )
     t_eq = xr.DataArray(np.array([[290.0, 285.0]], dtype=np.float64), dims=("y", "x"))
     rh_eq = xr.DataArray(np.array([[0.8, 0.7]], dtype=np.float64), dims=("y", "x"))
     so4_eq = xr.DataArray(np.array([[1e-8, 2e-8]], dtype=np.float64), dims=("y", "x"))
@@ -200,12 +219,22 @@ def test_layer_richardson_alignment_and_lazy_pbl_3d_ops(
             "lon": np.linspace(100.0, 120.0, nx),
         }
         z = np.array([2500.0, 1400.0, 600.0, 40.0], dtype=np.float64)[:, None, None]
-        u_vals = np.broadcast_to(np.linspace(10.0, 4.0, nlev)[:, None, None], (nlev, ny, nx)).copy()
-        v_vals = np.broadcast_to(np.linspace(2.0, 0.5, nlev)[:, None, None], (nlev, ny, nx)).copy()
-        t_vals = (290.0 - 0.0065 * z) + np.arange(ny * nx, dtype=np.float64).reshape(1, ny, nx) * 0.8
-        q_vals = (0.01 * np.exp(-z / 3000.0)) + np.arange(ny * nx, dtype=np.float64).reshape(1, ny, nx) * 2e-4
+        u_vals = np.broadcast_to(
+            np.linspace(10.0, 4.0, nlev)[:, None, None], (nlev, ny, nx)
+        ).copy()
+        v_vals = np.broadcast_to(
+            np.linspace(2.0, 0.5, nlev)[:, None, None], (nlev, ny, nx)
+        ).copy()
+        t_vals = (290.0 - 0.0065 * z) + np.arange(ny * nx, dtype=np.float64).reshape(
+            1, ny, nx
+        ) * 0.8
+        q_vals = (0.01 * np.exp(-z / 3000.0)) + np.arange(
+            ny * nx, dtype=np.float64
+        ).reshape(1, ny, nx) * 2e-4
         geom_vals = np.broadcast_to(z * 9.80665, (nlev, ny, nx)).copy()
-        u = xr.DataArray(u_vals, dims=("level", "lat", "lon"), coords=coords, attrs={"seed": "u"})
+        u = xr.DataArray(
+            u_vals, dims=("level", "lat", "lon"), coords=coords, attrs={"seed": "u"}
+        )
         v = xr.DataArray(v_vals, dims=("level", "lat", "lon"), coords=coords)
         t = xr.DataArray(t_vals, dims=("level", "lat", "lon"), coords=coords)
         q = xr.DataArray(q_vals, dims=("level", "lat", "lon"), coords=coords)
@@ -243,9 +272,15 @@ def test_layer_richardson_alignment_and_lazy_pbl_3d_ops(
     u, v, t, q, geom = _make_pbl_grid(2, 3)
     sp_coords_ok = {"lat": u.coords["lat"], "lon": u.coords["lon"]}
     sp_coords_bad = {"lat": np.array([99.0, 88.0]), "lon": u.coords["lon"]}
-    khfl_bad = xr.DataArray(np.full((2, 3), -0.1), dims=("lat", "lon"), coords=sp_coords_bad)
-    kqfl_ok = xr.DataArray(np.full((2, 3), -3e-5), dims=("lat", "lon"), coords=sp_coords_ok)
-    blh_ok = xr.DataArray(np.full((2, 3), 800.0), dims=("lat", "lon"), coords=sp_coords_ok)
+    khfl_bad = xr.DataArray(
+        np.full((2, 3), -0.1), dims=("lat", "lon"), coords=sp_coords_bad
+    )
+    kqfl_ok = xr.DataArray(
+        np.full((2, 3), -3e-5), dims=("lat", "lon"), coords=sp_coords_ok
+    )
+    blh_ok = xr.DataArray(
+        np.full((2, 3), 800.0), dims=("lat", "lon"), coords=sp_coords_ok
+    )
     with pytest.raises(ValueError, match="coordinate 'lat' must match"):
         fp_physics.diagnose_layer_richardson(
             u, v, t, q, geom, khfl=khfl_bad, kqfl=kqfl_ok, blh=blh_ok
@@ -258,10 +293,12 @@ def test_layer_richardson_alignment_and_lazy_pbl_3d_ops(
     def _spy_load(name: str) -> Any:
         fn = orig_load(name)
         if name.startswith("physics_"):
+
             def _wrapped(*args: Any, **kwargs: Any) -> Any:
                 nonlocal native_calls
                 native_calls += 1
                 return fn(*args, **kwargs)
+
             return _wrapped
         return fn
 
@@ -269,42 +306,77 @@ def test_layer_richardson_alignment_and_lazy_pbl_3d_ops(
 
     t_nan = t.copy()
     t_nan.values[1, 0, 1] = np.nan
-    khfl_ok = xr.DataArray(np.full((2, 3), -0.15), dims=("lat", "lon"), coords=sp_coords_ok)
+    khfl_ok = xr.DataArray(
+        np.full((2, 3), -0.15), dims=("lat", "lon"), coords=sp_coords_ok
+    )
 
     # Eager references
     eager_ri = fp_physics.diagnose_layer_richardson(
         u, v, t_nan, q, geom, khfl=khfl_ok, kqfl=kqfl_ok, blh=blh_ok
     )
-    sig2d = xr.DataArray(np.full((2, 3), 50.0), dims=("lat", "lon"), coords=sp_coords_ok)
+    sig2d = xr.DataArray(
+        np.full((2, 3), 50.0), dims=("lat", "lon"), coords=sp_coords_ok
+    )
     eager_tofd = fp_physics.diagnose_tofd(u, v, geom, sig2d)
 
     p_3d = xr.DataArray(
-        np.broadcast_to(np.array([75_000.0, 85_000.0, 93_000.0, 100_000.0])[:, None, None], (4, 2, 3)).copy(),
+        np.broadcast_to(
+            np.array([75_000.0, 85_000.0, 93_000.0, 100_000.0])[:, None, None],
+            (4, 2, 3),
+        ).copy(),
         dims=("level", "lat", "lon"),
         coords=u.coords,
     )
     paph_da = xr.DataArray(
-        np.broadcast_to(np.linspace(70_000.0, 101_000.0, 5)[:, None, None], (5, 2, 3)).copy(),
+        np.broadcast_to(
+            np.linspace(70_000.0, 101_000.0, 5)[:, None, None], (5, 2, 3)
+        ).copy(),
         dims=("half_level", "lat", "lon"),
         coords={"half_level": np.arange(5), **sp_coords_ok},
     )
-    k_type = xr.DataArray(np.ones((2, 3), dtype=np.int32), dims=("lat", "lon"), coords=sp_coords_ok)
+    k_type = xr.DataArray(
+        np.ones((2, 3), dtype=np.int32), dims=("lat", "lon"), coords=sp_coords_ok
+    )
     eager_edr = fp_physics.diagnose_turbulence_edr(
-        u, v, u * 1e-4, v * 1e-4, u * 5e-5, v * 5e-5, xr.full_like(u, 1e-4),
-        k_top=1, k_type=k_type, k_launch=2, k_heat_top=1, k_heat_bot=2,
-        tend_t=t * 1e-5, paph=paph_da,
+        u,
+        v,
+        u * 1e-4,
+        v * 1e-4,
+        u * 5e-5,
+        v * 5e-5,
+        xr.full_like(u, 1e-4),
+        k_top=1,
+        k_type=k_type,
+        k_launch=2,
+        k_heat_top=1,
+        k_heat_bot=2,
+        tend_t=t * 1e-5,
+        paph=paph_da,
     )
     eager_ellrod = fp_physics.diagnose_cat_ellrod(
-        u, v, t, p_3d, geom, u * 1e-5, v * 1e-5, u * 1e-5, v * 1e-5,
-        dtdx=t * 1e-5, dtdy=t * 1e-5,
+        u,
+        v,
+        t,
+        p_3d,
+        geom,
+        u * 1e-5,
+        v * 1e-5,
+        u * 1e-5,
+        v * 1e-5,
+        dtdx=t * 1e-5,
+        dtdy=t * 1e-5,
     )
-    eager_duct = fp_physics.diagnose_refractivity_ducting(t, q, p_3d, geom, return_refractivity=True)
+    eager_duct = fp_physics.diagnose_refractivity_ducting(
+        t, q, p_3d, geom, return_refractivity=True
+    )
 
     # Chunked inputs
     chk3 = {"level": 2, "lat": 1, "lon": 2}
     chk2 = {"lat": 1, "lon": 2}
     u_d, v_d, t_d, q_d, g_d, p_d = (x.chunk(chk3) for x in (u, v, t_nan, q, geom, p_3d))
-    kh_d, kq_d, blh_d, sig_d, kt_d = (x.chunk(chk2) for x in (khfl_ok, kqfl_ok, blh_ok, sig2d, k_type))
+    kh_d, kq_d, blh_d, sig_d, kt_d = (
+        x.chunk(chk2) for x in (khfl_ok, kqfl_ok, blh_ok, sig2d, k_type)
+    )
     ph_d = paph_da.chunk({"half_level": 2, **chk2})
 
     native_calls = 0
@@ -320,13 +392,33 @@ def test_layer_richardson_alignment_and_lazy_pbl_3d_ops(
         axis=0,
     )
     lazy_edr = fp_physics.diagnose_turbulence_edr(
-        u_d, v_d, u_d * 1e-4, v_d * 1e-4, u_d * 5e-5, v_d * 5e-5, xr.full_like(u_d, 1e-4),
-        k_top=1, k_type=kt_d, k_launch=2, k_heat_top=1, k_heat_bot=2,
-        tend_t=t.chunk(chk3) * 1e-5, paph=ph_d,
+        u_d,
+        v_d,
+        u_d * 1e-4,
+        v_d * 1e-4,
+        u_d * 5e-5,
+        v_d * 5e-5,
+        xr.full_like(u_d, 1e-4),
+        k_top=1,
+        k_type=kt_d,
+        k_launch=2,
+        k_heat_top=1,
+        k_heat_bot=2,
+        tend_t=t.chunk(chk3) * 1e-5,
+        paph=ph_d,
     )
     lazy_ellrod = fp_physics.diagnose_cat_ellrod(
-        u_d, v_d, t.chunk(chk3), p_d, g_d, u_d * 1e-5, v_d * 1e-5, u_d * 1e-5, v_d * 1e-5,
-        dtdx=t.chunk(chk3) * 1e-5, dtdy=t.chunk(chk3) * 1e-5,
+        u_d,
+        v_d,
+        t.chunk(chk3),
+        p_d,
+        g_d,
+        u_d * 1e-5,
+        v_d * 1e-5,
+        u_d * 1e-5,
+        v_d * 1e-5,
+        dtdx=t.chunk(chk3) * 1e-5,
+        dtdy=t.chunk(chk3) * 1e-5,
     )
     lazy_duct = fp_physics.diagnose_refractivity_ducting(
         t.chunk(chk3), q_d, p_d, g_d, return_refractivity=True
@@ -345,15 +437,43 @@ def test_layer_richardson_alignment_and_lazy_pbl_3d_ops(
     )
     assert native_calls > 0
     for key in eager_ri:
-        np.testing.assert_allclose(ri_c[key].values, eager_ri[key].values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(tofd_c.values, eager_tofd.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(tofd_raw_c, eager_tofd.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            ri_c[key].values,
+            eager_ri[key].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
+    np.testing.assert_allclose(
+        tofd_c.values, eager_tofd.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        tofd_raw_c, eager_tofd.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
     for key in eager_edr:
-        np.testing.assert_allclose(edr_c[key].values, eager_edr[key].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            edr_c[key].values,
+            eager_edr[key].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
     for key in eager_ellrod:
-        np.testing.assert_allclose(ellrod_c[key].values, eager_ellrod[key].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            ellrod_c[key].values,
+            eager_ellrod[key].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
     for key in eager_duct:
-        np.testing.assert_allclose(duct_c[key].values, eager_duct[key].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            duct_c[key].values,
+            eager_duct[key].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -364,20 +484,34 @@ def test_layer_richardson_alignment_and_lazy_pbl_3d_ops(
 def test_pack_vertical_2d_and_convective_ascent_validate_integer_cast() -> None:
     for layout in ("lev_col", "col_lev"):
         with pytest.raises(TypeError, match="expected integer values"):
-            pbl_mod._pack_vertical_2d(np.array([[1.9, 2.1]], dtype=np.float64), 0, np.dtype(np.uint8), layout)
+            pbl_mod._pack_vertical_2d(
+                np.array([[1.9, 2.1]], dtype=np.float64), 0, np.dtype(np.uint8), layout
+            )
         with pytest.raises(TypeError, match="expected integer values"):
-            pbl_mod._pack_vertical_2d(np.array([[True, False]], dtype=bool), 0, np.dtype(np.uint8), layout)
+            pbl_mod._pack_vertical_2d(
+                np.array([[True, False]], dtype=bool), 0, np.dtype(np.uint8), layout
+            )
         with pytest.raises(ValueError, match="uint8 values must be in 0..=255"):
-            pbl_mod._pack_vertical_2d(np.array([[-1, 2]], dtype=np.int64), 0, np.dtype(np.uint8), layout)
+            pbl_mod._pack_vertical_2d(
+                np.array([[-1, 2]], dtype=np.int64), 0, np.dtype(np.uint8), layout
+            )
         with pytest.raises(ValueError, match="uint8 values must be in 0..=255"):
-            pbl_mod._pack_vertical_2d(np.array([[256, 0]], dtype=np.int64), 0, np.dtype(np.uint8), layout)
+            pbl_mod._pack_vertical_2d(
+                np.array([[256, 0]], dtype=np.int64), 0, np.dtype(np.uint8), layout
+            )
         with pytest.raises(ValueError, match="int32 values must be in"):
-            pbl_mod._pack_vertical_2d(np.array([[2**32, 0]], dtype=np.int64), 0, np.dtype(np.int32), layout)
+            pbl_mod._pack_vertical_2d(
+                np.array([[2**32, 0]], dtype=np.int64), 0, np.dtype(np.int32), layout
+            )
         # Non-Rust fallback integer dtype (int16) also validated
         with pytest.raises(TypeError, match="expected integer values"):
-            pbl_mod._pack_vertical_2d(np.array([[1.5, 2.0]], dtype=np.float64), 0, np.dtype(np.int16), layout)
+            pbl_mod._pack_vertical_2d(
+                np.array([[1.5, 2.0]], dtype=np.float64), 0, np.dtype(np.int16), layout
+            )
         with pytest.raises(ValueError, match="int16 values must be in"):
-            pbl_mod._pack_vertical_2d(np.array([[40_000, 0]], dtype=np.int64), 0, np.dtype(np.int16), layout)
+            pbl_mod._pack_vertical_2d(
+                np.array([[40_000, 0]], dtype=np.int64), 0, np.dtype(np.int16), layout
+            )
 
     if _has_native("physics_diagnose_convective_ascent"):
         nlev, ncol = 4, 2
@@ -398,9 +532,28 @@ def test_pack_vertical_2d_and_convective_ascent_validate_integer_cast() -> None:
         ):
             with pytest.raises(exc_t):
                 fp_physics.diagnose_convective_ascent(
-                    f3d * 290.0, f3d * 0.01, f3d * 290.0, f3d * 0.01, f3d * 0.01, f3d * 0.0,
-                    geom, geom_h, p, p_h, f3d * -0.1, f3d * 290.0, f3d * 0.01, f3d * 0.0,
-                    bad_klab, f2d, f2d * 0.05, b2d, u8_2d, u32_2d, u32_2d, axis=0,
+                    f3d * 290.0,
+                    f3d * 0.01,
+                    f3d * 290.0,
+                    f3d * 0.01,
+                    f3d * 0.01,
+                    f3d * 0.0,
+                    geom,
+                    geom_h,
+                    p,
+                    p_h,
+                    f3d * -0.1,
+                    f3d * 290.0,
+                    f3d * 0.01,
+                    f3d * 0.0,
+                    bad_klab,
+                    f2d,
+                    f2d * 0.05,
+                    b2d,
+                    u8_2d,
+                    u32_2d,
+                    u32_2d,
+                    axis=0,
                 )
 
 
@@ -439,7 +592,12 @@ def test_pack_vertical_2d_and_convective_ascent_validate_integer_cast() -> None:
 )
 def test_keep_attrs_false_across_all_23_public_functions() -> None:
     tmpl = xr.DataArray(np.ones((2, 2)), dims=("y", "x"), attrs={"seed": "keep_test"})
-    assert disp_mod.preserve_coords(tmpl, np.ones((2, 2)), keep_attrs=False, attrs={"units": "K"}).attrs == {}
+    assert (
+        disp_mod.preserve_coords(
+            tmpl, np.ones((2, 2)), keep_attrs=False, attrs={"units": "K"}
+        ).attrs
+        == {}
+    )
 
     nlev, ny, nx = 4, 2, 2
     dims3 = ("level", "y", "x")
@@ -459,7 +617,12 @@ def test_keep_attrs_false_across_all_23_public_functions() -> None:
     z = np.array([2500.0, 1400.0, 600.0, 40.0])[:, None, None]
     p3 = _da3(np.array([75_000.0, 85_000.0, 93_000.0, 100_000.0])[:, None, None])
     ph3 = xr.DataArray(
-        np.broadcast_to(np.array([70_000.0, 80_000.0, 89_000.0, 96_500.0, 101_000.0])[:, None, None], (nlev + 1, ny, nx)).copy(),
+        np.broadcast_to(
+            np.array([70_000.0, 80_000.0, 89_000.0, 96_500.0, 101_000.0])[
+                :, None, None
+            ],
+            (nlev + 1, ny, nx),
+        ).copy(),
         dims=("half_level", "y", "x"),
         coords={"half_level": np.arange(nlev + 1), **c_sp},
         attrs=dict(seed),
@@ -486,43 +649,215 @@ def test_keep_attrs_false_across_all_23_public_functions() -> None:
     p2 = _da2(101_000.0)
 
     # Module 1: pbl (9 functions)
-    _assert_all_attrs_empty(pbl_mod.diagnose_pbl_height(u3, v3, t3, q3, geom3, keep_attrs=False), "pbl_height")
-    _assert_all_attrs_empty(pbl_mod.diagnose_eis(t2, q2, p2, _da2(275.0), _da2(70_000.0), _da2(30_000.0), keep_attrs=False), "eis")
-    _assert_all_attrs_empty(pbl_mod.diagnose_inversion_strength(t3, q3, p3, geom3, keep_attrs=False), "inversion")
-    _assert_all_attrs_empty(pbl_mod.diagnose_convective_velocity_scale(khfl, kqfl, t2, q2, blh, keep_attrs=False), "conv_vel")
-    _assert_all_attrs_empty(pbl_mod.diagnose_layer_richardson(u3, v3, t3, q3, geom3, khfl=khfl, kqfl=kqfl, blh=blh, keep_attrs=False), "layer_ri")
-    _assert_all_attrs_empty(pbl_mod.diagnose_turbulence_edr(u3, v3, u3 * 1e-4, v3 * 1e-4, u3 * 5e-5, v3 * 5e-5, _da3(1e-4), keep_attrs=False), "turb_edr")
-    _assert_all_attrs_empty(pbl_mod.diagnose_cat_ellrod(u3, v3, t3, p3, geom3, u3 * 1e-5, v3 * 1e-5, u3 * 1e-5, v3 * 1e-5, keep_attrs=False), "cat_ellrod")
-    _assert_all_attrs_empty(pbl_mod.diagnose_refractivity_ducting(t3, q3, p3, geom3, keep_attrs=False), "ducting")
-    _assert_all_attrs_empty(pbl_mod.diagnose_refractivity_ducting(t3, q3, p3, geom3, return_refractivity=True, keep_attrs=False), "ducting_3d")
-    _assert_all_attrs_empty(pbl_mod.diagnose_tofd(u3, v3, geom3, _da2(50.0), keep_attrs=False), "tofd")
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_pbl_height(u3, v3, t3, q3, geom3, keep_attrs=False),
+        "pbl_height",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_eis(
+            t2, q2, p2, _da2(275.0), _da2(70_000.0), _da2(30_000.0), keep_attrs=False
+        ),
+        "eis",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_inversion_strength(t3, q3, p3, geom3, keep_attrs=False),
+        "inversion",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_convective_velocity_scale(
+            khfl, kqfl, t2, q2, blh, keep_attrs=False
+        ),
+        "conv_vel",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_layer_richardson(
+            u3, v3, t3, q3, geom3, khfl=khfl, kqfl=kqfl, blh=blh, keep_attrs=False
+        ),
+        "layer_ri",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_turbulence_edr(
+            u3,
+            v3,
+            u3 * 1e-4,
+            v3 * 1e-4,
+            u3 * 5e-5,
+            v3 * 5e-5,
+            _da3(1e-4),
+            keep_attrs=False,
+        ),
+        "turb_edr",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_cat_ellrod(
+            u3,
+            v3,
+            t3,
+            p3,
+            geom3,
+            u3 * 1e-5,
+            v3 * 1e-5,
+            u3 * 1e-5,
+            v3 * 1e-5,
+            keep_attrs=False,
+        ),
+        "cat_ellrod",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_refractivity_ducting(t3, q3, p3, geom3, keep_attrs=False),
+        "ducting",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_refractivity_ducting(
+            t3, q3, p3, geom3, return_refractivity=True, keep_attrs=False
+        ),
+        "ducting_3d",
+    )
+    _assert_all_attrs_empty(
+        pbl_mod.diagnose_tofd(u3, v3, geom3, _da2(50.0), keep_attrs=False), "tofd"
+    )
 
     # Module 2: clouds_fog (7 functions)
-    _assert_all_attrs_empty(cf_mod.diagnose_cloud_cover(ph3, cc3, vertical_dim="level", keep_attrs=False), "cloud_cover")
-    _assert_all_attrs_empty(cf_mod.diagnose_cloud_base_and_levels(p3, t3, q3, ql3, qi3, cc3, geom3, keep_attrs=False), "cloud_base")
-    _assert_all_attrs_empty(cf_mod.diagnose_precip_type(_da2(1e-4), _da2(0.0), _da2(1e-4), _da2(0.0), _da2(0.5), _da2(275.0), keep_attrs=False), "precip_type")
-    _assert_all_attrs_empty(cf_mod.diagnose_visibility(p2, t2, _da2(1e-4), _da2(0.0), _da2(0.0), _da2(0.0), keep_attrs=False), "visibility")
-    _assert_all_attrs_empty(cf_mod.diagnose_visibility_with_aerosol_model(p2, t2, _da2(1e-4), _da2(0.0), _da2(0.0), _da2(0.0), _da2(0.8), _da2(1e-8), keep_attrs=False), "vis_aer")
-    _assert_all_attrs_empty(cf_mod.diagnose_sea_fog(t3, q3, p3, geom3, ql3, qi3, qr3, qs3, cc3, p_half=ph3, keep_attrs=False), "sea_fog")
-    _assert_all_attrs_empty(cf_mod.diagnose_icing(t2 - 20.0, _da2(0.8), keep_attrs=False), "icing")
+    _assert_all_attrs_empty(
+        cf_mod.diagnose_cloud_cover(ph3, cc3, vertical_dim="level", keep_attrs=False),
+        "cloud_cover",
+    )
+    _assert_all_attrs_empty(
+        cf_mod.diagnose_cloud_base_and_levels(
+            p3, t3, q3, ql3, qi3, cc3, geom3, keep_attrs=False
+        ),
+        "cloud_base",
+    )
+    _assert_all_attrs_empty(
+        cf_mod.diagnose_precip_type(
+            _da2(1e-4),
+            _da2(0.0),
+            _da2(1e-4),
+            _da2(0.0),
+            _da2(0.5),
+            _da2(275.0),
+            keep_attrs=False,
+        ),
+        "precip_type",
+    )
+    _assert_all_attrs_empty(
+        cf_mod.diagnose_visibility(
+            p2, t2, _da2(1e-4), _da2(0.0), _da2(0.0), _da2(0.0), keep_attrs=False
+        ),
+        "visibility",
+    )
+    _assert_all_attrs_empty(
+        cf_mod.diagnose_visibility_with_aerosol_model(
+            p2,
+            t2,
+            _da2(1e-4),
+            _da2(0.0),
+            _da2(0.0),
+            _da2(0.0),
+            _da2(0.8),
+            _da2(1e-8),
+            keep_attrs=False,
+        ),
+        "vis_aer",
+    )
+    _assert_all_attrs_empty(
+        cf_mod.diagnose_sea_fog(
+            t3, q3, p3, geom3, ql3, qi3, qr3, qs3, cc3, p_half=ph3, keep_attrs=False
+        ),
+        "sea_fog",
+    )
+    _assert_all_attrs_empty(
+        cf_mod.diagnose_icing(t2 - 20.0, _da2(0.8), keep_attrs=False), "icing"
+    )
 
     # Module 3: aerosol (2 column + 2 emission functions)
     sp = {k: _da3(1e-9) for k in aero_mod.AERO_SPECIES_NAMES}
-    _assert_all_attrs_empty(aero_mod.diagnose_aerosol_optics_550nm(p3, dp3, t3, q3, keep_attrs=False, **sp), "aero_550")
-    _assert_all_attrs_empty(aero_mod.diagnose_aerosol_lidar_532nm(p3, dp3, dz3, t3, rh3, keep_attrs=False, **sp), "aero_532")
-    _assert_all_attrs_empty(aero_mod.diagnose_sea_salt_emission(_da2(8.0), _da2(0.0), _da2(0.0), _da2(0.0), _da2(290.0), _da2(0.8), keep_attrs=False), "ss_emis")
-    _assert_all_attrs_empty(aero_mod.diagnose_dust_emission_potential(_da2(0.4), _da2(10.0), _da2(0.8), _da2(0.3), _da2(0.05), _da2(0.0), _da2(0.01), _da2(1.2), keep_attrs=False), "dd_emis")
+    _assert_all_attrs_empty(
+        aero_mod.diagnose_aerosol_optics_550nm(p3, dp3, t3, q3, keep_attrs=False, **sp),
+        "aero_550",
+    )
+    _assert_all_attrs_empty(
+        aero_mod.diagnose_aerosol_lidar_532nm(
+            p3, dp3, dz3, t3, rh3, keep_attrs=False, **sp
+        ),
+        "aero_532",
+    )
+    _assert_all_attrs_empty(
+        aero_mod.diagnose_sea_salt_emission(
+            _da2(8.0),
+            _da2(0.0),
+            _da2(0.0),
+            _da2(0.0),
+            _da2(290.0),
+            _da2(0.8),
+            keep_attrs=False,
+        ),
+        "ss_emis",
+    )
+    _assert_all_attrs_empty(
+        aero_mod.diagnose_dust_emission_potential(
+            _da2(0.4),
+            _da2(10.0),
+            _da2(0.8),
+            _da2(0.3),
+            _da2(0.05),
+            _da2(0.0),
+            _da2(0.01),
+            _da2(1.2),
+            keep_attrs=False,
+        ),
+        "dd_emis",
+    )
 
     # Module 4: aerosol_deposition (3 pointwise extra_attrs functions)
-    _assert_all_attrs_empty(dep_mod.diagnose_aerosol_gravitational_settling(_da2(1e-6), _da2(2.0), _da2(1.8e-5), _da2(6.6e-8), _da2(1500.0), keep_attrs=False), "v_grav")
-    _assert_all_attrs_empty(dep_mod.diagnose_drydep_laminar_resistance(_da2(0.35), _da2(1.2), ts=_da2(290.0), pressure=p2, molar_mass=_da2(0.048), keep_attrs=False), "rb")
-    tf = xr.DataArray(np.zeros((ny, nx, 8), dtype=np.float64), dims=("y", "x", "tile"), coords={**c_sp, "tile": np.arange(8)}, attrs=dict(seed))
+    _assert_all_attrs_empty(
+        dep_mod.diagnose_aerosol_gravitational_settling(
+            _da2(1e-6),
+            _da2(2.0),
+            _da2(1.8e-5),
+            _da2(6.6e-8),
+            _da2(1500.0),
+            keep_attrs=False,
+        ),
+        "v_grav",
+    )
+    _assert_all_attrs_empty(
+        dep_mod.diagnose_drydep_laminar_resistance(
+            _da2(0.35),
+            _da2(1.2),
+            ts=_da2(290.0),
+            pressure=p2,
+            molar_mass=_da2(0.048),
+            keep_attrs=False,
+        ),
+        "rb",
+    )
+    tf = xr.DataArray(
+        np.zeros((ny, nx, 8), dtype=np.float64),
+        dims=("y", "x", "tile"),
+        coords={**c_sp, "tile": np.arange(8)},
+        attrs=dict(seed),
+    )
     _assert_all_attrs_empty(
         dep_mod.diagnose_gas_dry_deposition_velocity(
-            tf, _da2(0.5), _da2(0.7), _da2(0.3), _da2(2.0), _da2(3.0),
-            _da2(1, np.int32), _da2(3, np.int32), _da2(150.0), _da2(200.0), _da2(400.0),
-            _da2(292.0), _da2(450.0), _da2(0.02), _da2(0.35),
-            pressure=p2, cos_sza=_da2(0.7), keep_attrs=False,
+            tf,
+            _da2(0.5),
+            _da2(0.7),
+            _da2(0.3),
+            _da2(2.0),
+            _da2(3.0),
+            _da2(1, np.int32),
+            _da2(3, np.int32),
+            _da2(150.0),
+            _da2(200.0),
+            _da2(400.0),
+            _da2(292.0),
+            _da2(450.0),
+            _da2(0.02),
+            _da2(0.35),
+            pressure=p2,
+            cos_sza=_da2(0.7),
+            keep_attrs=False,
         ),
         "gas_vd",
     )
@@ -530,7 +865,12 @@ def test_keep_attrs_false_across_all_23_public_functions() -> None:
     # Module 5: radiation_microphysics (1 function)
     _assert_all_attrs_empty(
         fp_physics.diagnose_cos_sza(
-            _da2(0.5), _da2(0.1), sin_decl=0.3, cos_decl=0.95, solar_time_rad=0.0, keep_attrs=False
+            _da2(0.5),
+            _da2(0.1),
+            sin_decl=0.3,
+            cos_decl=0.95,
+            solar_time_rad=0.0,
+            keep_attrs=False,
         ),
         "cos_sza",
     )
@@ -568,10 +908,16 @@ def test_ref_profiles_1d_dim_coord_validation_and_eddy_ktrop_i32() -> None:
     nlev, ny, nx = 4, 2, 2
     p1d_vals = np.array([25_000.0, 45_000.0, 70_000.0, 95_000.0], dtype=np.float64)
     c3 = {"level": np.arange(nlev), "y": np.arange(ny), "x": np.arange(nx)}
-    wnd = xr.DataArray(np.full((nlev, ny, nx), 25.0), dims=("level", "y", "x"), coords=c3)
+    wnd = xr.DataArray(
+        np.full((nlev, ny, nx), 25.0), dims=("level", "y", "x"), coords=c3
+    )
     p_ok = xr.DataArray(p1d_vals, dims=("level",), coords={"level": np.arange(nlev)})
-    p_wrong_dim = xr.DataArray(p1d_vals, dims=("wrong_z",), coords={"wrong_z": np.arange(nlev)})
-    p_bad_coord = xr.DataArray(p1d_vals, dims=("level",), coords={"level": np.arange(nlev)[::-1]})
+    p_wrong_dim = xr.DataArray(
+        p1d_vals, dims=("wrong_z",), coords={"wrong_z": np.arange(nlev)}
+    )
+    p_bad_coord = xr.DataArray(
+        p1d_vals, dims=("level",), coords={"level": np.arange(nlev)[::-1]}
+    )
 
     res_edr = fp_physics.diagnose_multilayer_edr(p_ok, wnd=wnd, vertical_dim="level")
     assert "edrdc" in res_edr
@@ -581,62 +927,127 @@ def test_ref_profiles_1d_dim_coord_validation_and_eddy_ktrop_i32() -> None:
         fp_physics.diagnose_multilayer_edr(p_bad_coord, wnd=wnd, vertical_dim="level")
 
     # 5b) diagnose_spectral_gwd: 1D DataArray stpreh / stphi / sttem dim & coords
-    p_h_vals = np.array([100.0, 1000.0, 20_000.0, 60_000.0, 101_325.0], dtype=np.float64)
+    p_h_vals = np.array(
+        [100.0, 1000.0, 20_000.0, 60_000.0, 101_325.0], dtype=np.float64
+    )
     p_f_vals = 0.5 * (p_h_vals[:-1] + p_h_vals[1:])
     c_sp = {"y": np.arange(ny), "x": np.arange(nx)}
-    t3 = xr.DataArray(np.full((nlev, ny, nx), 250.0), dims=("level", "y", "x"), coords=c3)
-    u3 = xr.DataArray(np.full((nlev, ny, nx), 12.0), dims=("level", "y", "x"), coords=c3)
+    t3 = xr.DataArray(
+        np.full((nlev, ny, nx), 250.0), dims=("level", "y", "x"), coords=c3
+    )
+    u3 = xr.DataArray(
+        np.full((nlev, ny, nx), 12.0), dims=("level", "y", "x"), coords=c3
+    )
     v3 = xr.DataArray(np.full((nlev, ny, nx), 3.0), dims=("level", "y", "x"), coords=c3)
-    p3 = xr.DataArray(np.broadcast_to(p_f_vals[:, None, None], (nlev, ny, nx)).copy(), dims=("level", "y", "x"), coords=c3)
+    p3 = xr.DataArray(
+        np.broadcast_to(p_f_vals[:, None, None], (nlev, ny, nx)).copy(),
+        dims=("level", "y", "x"),
+        coords=c3,
+    )
     ph3 = xr.DataArray(
         np.broadcast_to(p_h_vals[:, None, None], (nlev + 1, ny, nx)).copy(),
         dims=("half_level", "y", "x"),
         coords={"half_level": np.arange(nlev + 1), **c_sp},
     )
     geom3 = xr.DataArray(
-        np.broadcast_to(np.array([300_000.0, 160_000.0, 50_000.0, 1_000.0])[:, None, None], (nlev, ny, nx)).copy(),
+        np.broadcast_to(
+            np.array([300_000.0, 160_000.0, 50_000.0, 1_000.0])[:, None, None],
+            (nlev, ny, nx),
+        ).copy(),
         dims=("level", "y", "x"),
         coords=c3,
     )
     lat2 = xr.DataArray(np.full((ny, nx), 0.5), dims=("y", "x"), coords=c_sp)
     gaw2 = xr.DataArray(np.full((ny, nx), 0.01), dims=("y", "x"), coords=c_sp)
 
-    stpreh_ok = xr.DataArray(p_h_vals, dims=("half_level",), coords={"half_level": np.arange(nlev + 1)})
-    stphi_ok = xr.DataArray(geom3.values[:, 0, 0], dims=("level",), coords={"level": np.arange(nlev)})
-    sttem_ok = xr.DataArray(np.full(nlev, 250.0), dims=("level",), coords={"level": np.arange(nlev)})
+    stpreh_ok = xr.DataArray(
+        p_h_vals, dims=("half_level",), coords={"half_level": np.arange(nlev + 1)}
+    )
+    stphi_ok = xr.DataArray(
+        geom3.values[:, 0, 0], dims=("level",), coords={"level": np.arange(nlev)}
+    )
+    sttem_ok = xr.DataArray(
+        np.full(nlev, 250.0), dims=("level",), coords={"level": np.arange(nlev)}
+    )
 
     res_gwd = fp_physics.diagnose_spectral_gwd(
-        t3, u3, v3, p3, ph3, geom3, lat2, gaw2, stpreh=stpreh_ok, stphi=stphi_ok, sttem=sttem_ok
+        t3,
+        u3,
+        v3,
+        p3,
+        ph3,
+        geom3,
+        lat2,
+        gaw2,
+        stpreh=stpreh_ok,
+        stphi=stphi_ok,
+        sttem=sttem_ok,
     )
     assert "tenu" in res_gwd
 
     with pytest.raises(ValueError, match="must match half-level dim"):
         fp_physics.diagnose_spectral_gwd(
-            t3, u3, v3, p3, ph3, geom3, lat2, gaw2,
+            t3,
+            u3,
+            v3,
+            p3,
+            ph3,
+            geom3,
+            lat2,
+            gaw2,
             stpreh=xr.DataArray(p_h_vals, dims=("wrong_h",)),
             stphi=stphi_ok,
             sttem=sttem_ok,
         )
     with pytest.raises(ValueError, match="coordinate 'half_level' must match"):
         fp_physics.diagnose_spectral_gwd(
-            t3, u3, v3, p3, ph3, geom3, lat2, gaw2,
-            stpreh=xr.DataArray(p_h_vals, dims=("half_level",), coords={"half_level": np.arange(nlev + 1)[::-1]}),
+            t3,
+            u3,
+            v3,
+            p3,
+            ph3,
+            geom3,
+            lat2,
+            gaw2,
+            stpreh=xr.DataArray(
+                p_h_vals,
+                dims=("half_level",),
+                coords={"half_level": np.arange(nlev + 1)[::-1]},
+            ),
             stphi=stphi_ok,
             sttem=sttem_ok,
         )
     with pytest.raises(ValueError, match="must match vertical dim"):
         fp_physics.diagnose_spectral_gwd(
-            t3, u3, v3, p3, ph3, geom3, lat2, gaw2,
+            t3,
+            u3,
+            v3,
+            p3,
+            ph3,
+            geom3,
+            lat2,
+            gaw2,
             stpreh=stpreh_ok,
             stphi=xr.DataArray(geom3.values[:, 0, 0], dims=("wrong_v",)),
             sttem=sttem_ok,
         )
     with pytest.raises(ValueError, match="coordinate 'level' must match"):
         fp_physics.diagnose_spectral_gwd(
-            t3, u3, v3, p3, ph3, geom3, lat2, gaw2,
+            t3,
+            u3,
+            v3,
+            p3,
+            ph3,
+            geom3,
+            lat2,
+            gaw2,
             stpreh=stpreh_ok,
             stphi=stphi_ok,
-            sttem=xr.DataArray(np.full(nlev, 250.0), dims=("level",), coords={"level": np.arange(nlev)[::-1]}),
+            sttem=xr.DataArray(
+                np.full(nlev, 250.0),
+                dims=("level",),
+                coords={"level": np.arange(nlev)[::-1]},
+            ),
         )
 
     # 5c) diagnose_eddy_diffusivity: lazy `k_trop` has exact int32 dtype without double-cast
@@ -646,30 +1057,93 @@ def test_ref_profiles_1d_dim_coord_validation_and_eddy_ktrop_i32() -> None:
     pf_e_1d = 0.5 * (ph_e_1d[:-1] + ph_e_1d[1:])
     z_e_1d = 7000.0 * np.log(101_000.0 / pf_e_1d)
     zh_e_1d = 7000.0 * np.log(101_000.0 / ph_e_1d)
-    t_e = xr.DataArray(np.broadcast_to((295.0 - 0.0065 * z_e_1d)[:, None, None], (nlev_e, ny, nx)).copy(), dims=("level", "y", "x"), coords=c_e)
-    q_e = xr.DataArray(np.full((nlev_e, ny, nx), 0.004), dims=("level", "y", "x"), coords=c_e)
-    u_e = xr.DataArray(np.full((nlev_e, ny, nx), 8.0), dims=("level", "y", "x"), coords=c_e)
-    v_e = xr.DataArray(np.full((nlev_e, ny, nx), 2.0), dims=("level", "y", "x"), coords=c_e)
-    pf_e = xr.DataArray(np.broadcast_to(pf_e_1d[:, None, None], (nlev_e, ny, nx)).copy(), dims=("level", "y", "x"), coords=c_e)
-    gf_e = xr.DataArray(np.broadcast_to((z_e_1d * 9.80665)[:, None, None], (nlev_e, ny, nx)).copy(), dims=("level", "y", "x"), coords=c_e)
+    t_e = xr.DataArray(
+        np.broadcast_to(
+            (295.0 - 0.0065 * z_e_1d)[:, None, None], (nlev_e, ny, nx)
+        ).copy(),
+        dims=("level", "y", "x"),
+        coords=c_e,
+    )
+    q_e = xr.DataArray(
+        np.full((nlev_e, ny, nx), 0.004), dims=("level", "y", "x"), coords=c_e
+    )
+    u_e = xr.DataArray(
+        np.full((nlev_e, ny, nx), 8.0), dims=("level", "y", "x"), coords=c_e
+    )
+    v_e = xr.DataArray(
+        np.full((nlev_e, ny, nx), 2.0), dims=("level", "y", "x"), coords=c_e
+    )
+    pf_e = xr.DataArray(
+        np.broadcast_to(pf_e_1d[:, None, None], (nlev_e, ny, nx)).copy(),
+        dims=("level", "y", "x"),
+        coords=c_e,
+    )
+    gf_e = xr.DataArray(
+        np.broadcast_to((z_e_1d * 9.80665)[:, None, None], (nlev_e, ny, nx)).copy(),
+        dims=("level", "y", "x"),
+        coords=c_e,
+    )
     cpt_e = gf_e + 1004.7 * t_e
-    ph_e = xr.DataArray(np.broadcast_to(ph_e_1d[:, None, None], (nlev_e + 1, ny, nx)).copy(), dims=("half_level", "y", "x"), coords={"half_level": np.arange(nlev_e + 1), **c_sp})
-    gh_e = xr.DataArray(np.broadcast_to((zh_e_1d * 9.80665)[:, None, None], (nlev_e + 1, ny, nx)).copy(), dims=("half_level", "y", "x"), coords={"half_level": np.arange(nlev_e + 1), **c_sp})
-    sfc_e = lambda val: xr.DataArray(np.full((ny, nx), val, dtype=np.float64), dims=("y", "x"), coords=c_sp)  # noqa: E731
+    ph_e = xr.DataArray(
+        np.broadcast_to(ph_e_1d[:, None, None], (nlev_e + 1, ny, nx)).copy(),
+        dims=("half_level", "y", "x"),
+        coords={"half_level": np.arange(nlev_e + 1), **c_sp},
+    )
+    gh_e = xr.DataArray(
+        np.broadcast_to(
+            (zh_e_1d * 9.80665)[:, None, None], (nlev_e + 1, ny, nx)
+        ).copy(),
+        dims=("half_level", "y", "x"),
+        coords={"half_level": np.arange(nlev_e + 1), **c_sp},
+    )
+    sfc_e = lambda val: xr.DataArray(
+        np.full((ny, nx), val, dtype=np.float64), dims=("y", "x"), coords=c_sp
+    )  # noqa: E731
 
     eager_eddy = eddy_mod.diagnose_eddy_diffusivity(
-        u_e, v_e, t_e, q_e, pf_e, gf_e, cpt_e, ph_e, gh_e,
-        sfc_e(0.05), sfc_e(0.1), sfc_e(-0.05), sfc_e(-1e-5), sfc_e(-0.05),
+        u_e,
+        v_e,
+        t_e,
+        q_e,
+        pf_e,
+        gf_e,
+        cpt_e,
+        ph_e,
+        gh_e,
+        sfc_e(0.05),
+        sfc_e(0.1),
+        sfc_e(-0.05),
+        sfc_e(-1e-5),
+        sfc_e(-0.05),
     )
     lazy_eddy = eddy_mod.diagnose_eddy_diffusivity(
         u_e.chunk({"level": 3, "y": 1}),
-        v_e, t_e, q_e, pf_e, gf_e, cpt_e, ph_e, gh_e,
-        sfc_e(0.05), sfc_e(0.1), sfc_e(-0.05), sfc_e(-1e-5), sfc_e(-0.05),
+        v_e,
+        t_e,
+        q_e,
+        pf_e,
+        gf_e,
+        cpt_e,
+        ph_e,
+        gh_e,
+        sfc_e(0.05),
+        sfc_e(0.1),
+        sfc_e(-0.05),
+        sfc_e(-1e-5),
+        sfc_e(-0.05),
     )
     assert is_dask_xarray(lazy_eddy["k_trop"])
     assert lazy_eddy["k_trop"].dtype == np.int32
     computed_eddy = dask.compute(lazy_eddy)[0]
     assert computed_eddy["k_trop"].dtype == np.int32
-    np.testing.assert_array_equal(computed_eddy["k_trop"].values, eager_eddy["k_trop"].values)
+    np.testing.assert_array_equal(
+        computed_eddy["k_trop"].values, eager_eddy["k_trop"].values
+    )
     for k in ("km", "kh", "cfm", "cfh"):
-        np.testing.assert_allclose(computed_eddy[k].values, eager_eddy[k].values, rtol=1e-12, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            computed_eddy[k].values,
+            eager_eddy[k].values,
+            rtol=1e-12,
+            atol=1e-12,
+            equal_nan=True,
+        )

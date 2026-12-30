@@ -140,33 +140,99 @@ def test_downdraft_validation_errors(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(ValueError, match="nlev >= 4"):
         conv_mod.diagnose_convective_lfs(
-            arr3, arr3, arr3, arr3, arr3, arr3_h, arr3_h, arr3, arr3,
-            sfc_f, sfc_f, sfc_u32, sfc_u32, sfc_u8, sfc_b, axis=0,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            arr3_h,
+            arr3_h,
+            arr3,
+            arr3,
+            sfc_f,
+            sfc_f,
+            sfc_u32,
+            sfc_u32,
+            sfc_u8,
+            sfc_b,
+            axis=0,
         )
 
     with pytest.raises(ValueError, match="nlev >= 3"):
         conv_mod.diagnose_convective_downdraft(
-            arr2, arr2, arr2, arr2_h, arr2_h, arr2, arr2, arr2, arr2, arr2, arr2,
-            sfc_f, sfc_b, axis=0,
+            arr2,
+            arr2,
+            arr2,
+            arr2_h,
+            arr2_h,
+            arr2,
+            arr2,
+            arr2,
+            arr2,
+            arr2,
+            arr2,
+            sfc_f,
+            sfc_b,
+            axis=0,
         )
 
     with pytest.raises(ValueError, match="njkt3 must be >= 0"):
         conv_mod.diagnose_convective_downdraft(
-            arr3, arr3, arr3, arr3_h, arr3_h, arr3, arr3, arr3, arr3, arr3, arr3,
-            sfc_f, sfc_b, njkt3=-1, axis=0,
+            arr3,
+            arr3,
+            arr3,
+            arr3_h,
+            arr3_h,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            sfc_f,
+            sfc_b,
+            njkt3=-1,
+            axis=0,
         )
 
     with pytest.raises(ValueError, match="k_jkstart must be >= 0"):
         conv_mod.diagnose_simplified_updraft(
-            arr3, arr3, arr3_h, arr3_h, arr3, arr3_h, arr3, arr3, arr3, arr3, arr3, arr3,
-            klab3, sfc_b, k_jkstart=-1, axis=0,
+            arr3,
+            arr3,
+            arr3_h,
+            arr3_h,
+            arr3,
+            arr3_h,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            klab3,
+            sfc_b,
+            k_jkstart=-1,
+            axis=0,
         )
 
     ds = xr.Dataset({"t_enh": (("level", "x"), arr3)})
     with pytest.raises(TypeError, match="not Dataset"):
         conv_mod.diagnose_convective_lfs(
-            ds, arr3, arr3, arr3, arr3, arr3_h, arr3, arr3, arr3,
-            sfc_f, sfc_f, sfc_u32, sfc_u32, sfc_u8, sfc_b,
+            ds,
+            arr3,
+            arr3,
+            arr3,
+            arr3,
+            arr3_h,
+            arr3,
+            arr3,
+            arr3,
+            sfc_f,
+            sfc_f,
+            sfc_u32,
+            sfc_u32,
+            sfc_u8,
+            sfc_b,
         )
 
 
@@ -297,7 +363,9 @@ def test_downdraft_policy_budget_dask_and_accessor_contract(
     sfc_b = np.ones((ny, nx), dtype=bool)
     klab = np.ones((nlev, ny, nx), dtype=np.uint8)
 
-    policy = PlannerPolicy(slab_min_chunk_bytes=64, slab_target_bytes=64, slab_budget_fraction=0.5)
+    policy = PlannerPolicy(
+        slab_min_chunk_bytes=64, slab_target_bytes=64, slab_budget_fraction=0.5
+    )
     budget = ResourceBudget(max_mem="64 MiB", num_workers=1)
 
     da_full = xr.DataArray(full, dims=("level", "y", "x"))
@@ -310,39 +378,87 @@ def test_downdraft_policy_budget_dask_and_accessor_contract(
 
     # DataArray .fp accessor with PlannerPolicy & slab chunking
     lfs_da = da_full.fp.diagnose_convective_lfs(
-        da_full, da_full, da_full, da_full, da_half, da_half, da_full, da_full,
-        da_sfc_f, da_sfc_f, da_sfc_u32, da_sfc_u32, da_sfc_u8, da_sfc_b,
-        vertical_dim="level", half_level_dim="half_level", policy=policy,
+        da_full,
+        da_full,
+        da_full,
+        da_full,
+        da_half,
+        da_half,
+        da_full,
+        da_full,
+        da_sfc_f,
+        da_sfc_f,
+        da_sfc_u32,
+        da_sfc_u32,
+        da_sfc_u8,
+        da_sfc_b,
+        vertical_dim="level",
+        half_level_dim="half_level",
+        policy=policy,
     )
     assert lfs_da["mfd"].dtype == np.float32
     assert lfs_da["kdtop"].attrs["units"] == "1"
     np.testing.assert_allclose(lfs_da["prfl"].values, 1.8, rtol=1e-6)
 
     # Dataset .fp accessor for downdraft & simplified updraft
-    ds = xr.Dataset({
-        "t_enh": da_full, "q_enh": da_full, "geom": da_full,
-        "geom_h": da_half, "p_h": da_half, "s_enh": da_half,
-        "q_sen": da_full, "t_d": da_full, "q_d": da_full,
-        "mfu": da_full, "mfd": da_full * (-0.1), "mfd_s": da_full, "mfd_q": da_full,
-        "prfl": da_sfc_f, "lddraf": da_sfc_b,
-        "t_u": da_full, "q_u": da_full, "l_u": da_full * 0.0,
-        "wu2_h": da_full, "s_uh": da_full, "buo_h": da_full,
-        "klab": da_klab, "llgo_on": da_sfc_b,
-    })
+    ds = xr.Dataset(
+        {
+            "t_enh": da_full,
+            "q_enh": da_full,
+            "geom": da_full,
+            "geom_h": da_half,
+            "p_h": da_half,
+            "s_enh": da_half,
+            "q_sen": da_full,
+            "t_d": da_full,
+            "q_d": da_full,
+            "mfu": da_full,
+            "mfd": da_full * (-0.1),
+            "mfd_s": da_full,
+            "mfd_q": da_full,
+            "prfl": da_sfc_f,
+            "lddraf": da_sfc_b,
+            "t_u": da_full,
+            "q_u": da_full,
+            "l_u": da_full * 0.0,
+            "wu2_h": da_full,
+            "s_uh": da_full,
+            "buo_h": da_full,
+            "klab": da_klab,
+            "llgo_on": da_sfc_b,
+        }
+    )
     dd_ds = ds.fp.diagnose_convective_downdraft(
-        vertical_dim="level", half_level_dim="half_level", policy=policy,
+        vertical_dim="level",
+        half_level_dim="half_level",
+        policy=policy,
     )
     np.testing.assert_allclose(dd_ds["kine_d"].values, 0.5, rtol=1e-6)
 
     up_da = da_full.fp.diagnose_simplified_updraft(
-        da_full, da_half, da_half, da_full, da_half, da_full, da_full, da_full * 0.0,
-        da_full, da_full, da_full, da_klab, da_sfc_b,
-        vertical_dim="level", half_level_dim="half_level", policy=policy,
+        da_full,
+        da_half,
+        da_half,
+        da_full,
+        da_half,
+        da_full,
+        da_full,
+        da_full * 0.0,
+        da_full,
+        da_full,
+        da_full,
+        da_klab,
+        da_sfc_b,
+        vertical_dim="level",
+        half_level_dim="half_level",
+        policy=policy,
     )
     np.testing.assert_allclose(up_da["cape"].values, 120.0, rtol=1e-6)
 
     up_ds = ds.fp.diagnose_simplified_updraft(
-        vertical_dim="level", half_level_dim="half_level", policy=policy,
+        vertical_dim="level",
+        half_level_dim="half_level",
+        policy=policy,
     )
     np.testing.assert_allclose(up_ds["cape"].values, 120.0, rtol=1e-6)
 
@@ -351,14 +467,25 @@ def test_downdraft_policy_budget_dask_and_accessor_contract(
     da_half_lazy = da_half.chunk({"half_level": -1, "y": 1, "x": 1})
     calls.clear()
     lfs_lazy = conv_mod.diagnose_convective_lfs(
-        da_lazy, da_lazy, da_lazy, da_lazy, da_lazy, da_half_lazy, da_half_lazy, da_lazy, da_lazy,
+        da_lazy,
+        da_lazy,
+        da_lazy,
+        da_lazy,
+        da_lazy,
+        da_half_lazy,
+        da_half_lazy,
+        da_lazy,
+        da_lazy,
         dask_array.from_array(sfc_f, chunks=(1, 1)),
         dask_array.from_array(sfc_f, chunks=(1, 1)),
         dask_array.from_array(sfc_u32, chunks=(1, 1)),
         dask_array.from_array(sfc_u32, chunks=(1, 1)),
         dask_array.from_array(sfc_u8, chunks=(1, 1)),
         dask_array.from_array(sfc_b, chunks=(1, 1)),
-        vertical_dim="level", half_level_dim="half_level", budget=budget, policy=policy,
+        vertical_dim="level",
+        half_level_dim="half_level",
+        budget=budget,
+        policy=policy,
     )
     assert calls == []
     assert hasattr(lfs_lazy["mfd"].data, "dask")
@@ -366,7 +493,9 @@ def test_downdraft_policy_budget_dask_and_accessor_contract(
     assert len(calls) == 4
 
 
-@pytest.mark.skipif(not _has_downdraft_native(), reason="native downdraft bindings not compiled")
+@pytest.mark.skipif(
+    not _has_downdraft_native(), reason="native downdraft bindings not compiled"
+)
 def test_native_convection_constants_downdraft_fields() -> None:
     cc_def = fp_physics.ConvectionConstants()
     assert cc_def.rmfdepss == pytest.approx(0.30)
@@ -392,7 +521,9 @@ def test_native_convection_constants_downdraft_fields() -> None:
         fp_physics.ConvectionConstants(dd_t_min_k=350.0, dd_t_max_k=300.0)
 
 
-@pytest.mark.skipif(not _has_downdraft_native(), reason="native downdraft bindings not compiled")
+@pytest.mark.skipif(
+    not _has_downdraft_native(), reason="native downdraft bindings not compiled"
+)
 def test_native_lfs_downdraft_and_simplified_updraft_parity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -412,10 +543,23 @@ def test_native_lfs_downdraft_and_simplified_updraft_parity(
 
     cc = fp_physics.ConvectionConstants(rmfdepss=0.15)
     lfs64 = conv_mod.diagnose_convective_lfs(
-        inp64["t_enh"], inp64["q_enh"], inp64["t_en"], inp64["q_sen"], inp64["geom"],
-        inp64["geom_h"], inp64["p_h"], inp64["t_u"], inp64["q_u"],
-        mfub64, prfl64, kcbot, kctop, ktype, ldcum,
-        axis=0, conv_constants=cc,
+        inp64["t_enh"],
+        inp64["q_enh"],
+        inp64["t_en"],
+        inp64["q_sen"],
+        inp64["geom"],
+        inp64["geom_h"],
+        inp64["p_h"],
+        inp64["t_u"],
+        inp64["q_u"],
+        mfub64,
+        prfl64,
+        kcbot,
+        kctop,
+        ktype,
+        ldcum,
+        axis=0,
+        conv_constants=cc,
     )
     assert list(lfs64["lddraf"]) == [True, True, False]
     assert lfs64["kdtop"][2] == conv_mod.NO_LEVEL_U32
@@ -426,40 +570,68 @@ def test_native_lfs_downdraft_and_simplified_updraft_parity(
 
     # f32 boundary matches f64 closely
     lfs32 = conv_mod.diagnose_convective_lfs(
-        inp32["t_enh"], inp32["q_enh"], inp32["t_en"], inp32["q_sen"], inp32["geom"],
-        inp32["geom_h"], inp32["p_h"], inp32["t_u"], inp32["q_u"],
-        mfub64.astype(np.float32), prfl64.astype(np.float32), kcbot, kctop, ktype, ldcum,
-        axis=0, conv_constants=cc,
+        inp32["t_enh"],
+        inp32["q_enh"],
+        inp32["t_en"],
+        inp32["q_sen"],
+        inp32["geom"],
+        inp32["geom_h"],
+        inp32["p_h"],
+        inp32["t_u"],
+        inp32["q_u"],
+        mfub64.astype(np.float32),
+        prfl64.astype(np.float32),
+        kcbot,
+        kctop,
+        ktype,
+        ldcum,
+        axis=0,
+        conv_constants=cc,
     )
     assert lfs32["t_d"].dtype == np.float32
     np.testing.assert_allclose(lfs32["t_d"], lfs64["t_d"], rtol=1e-5, atol=1e-5)
 
     # Chain CUDLFSN -> CUDDRAFN (NumPy + xarray Dataset .fp + Dask parity)
     dd64 = conv_mod.diagnose_convective_downdraft(
-        inp64["t_enh"], inp64["q_enh"], inp64["geom"], inp64["geom_h"], inp64["p_h"],
-        lfs64["t_d"], lfs64["q_d"], inp64["mfu"], lfs64["mfd"], lfs64["mfd_s"], lfs64["mfd_q"],
-        lfs64["prfl"], lfs64["lddraf"], dmf_dp_in=lfs64["dmf_dp"], axis=0, conv_constants=cc,
+        inp64["t_enh"],
+        inp64["q_enh"],
+        inp64["geom"],
+        inp64["geom_h"],
+        inp64["p_h"],
+        lfs64["t_d"],
+        lfs64["q_d"],
+        inp64["mfu"],
+        lfs64["mfd"],
+        lfs64["mfd_s"],
+        lfs64["mfd_q"],
+        lfs64["prfl"],
+        lfs64["lddraf"],
+        dmf_dp_in=lfs64["dmf_dp"],
+        axis=0,
+        conv_constants=cc,
     )
     assert dd64["prfl"][2] == 0.0
     assert np.all(dd64["mfd"][:, 0] <= 0.0)
     assert np.all(dd64["kine_d"] >= 0.0)
 
-    ds_dd = xr.Dataset({
-        "t_enh": (("level", "col"), inp64["t_enh"]),
-        "q_enh": (("level", "col"), inp64["q_enh"]),
-        "geom": (("level", "col"), inp64["geom"]),
-        "geom_h": (("half_level", "col"), inp64["geom_h"]),
-        "p_h": (("half_level", "col"), inp64["p_h"]),
-        "t_d": (("level", "col"), lfs64["t_d"]),
-        "q_d": (("level", "col"), lfs64["q_d"]),
-        "mfu": (("level", "col"), inp64["mfu"]),
-        "mfd": (("level", "col"), lfs64["mfd"]),
-        "mfd_s": (("level", "col"), lfs64["mfd_s"]),
-        "mfd_q": (("level", "col"), lfs64["mfd_q"]),
-        "prfl": (("col",), lfs64["prfl"]),
-        "lddraf": (("col",), lfs64["lddraf"]),
-        "dmf_dp_in": (("level", "col"), lfs64["dmf_dp"]),
-    })
+    ds_dd = xr.Dataset(
+        {
+            "t_enh": (("level", "col"), inp64["t_enh"]),
+            "q_enh": (("level", "col"), inp64["q_enh"]),
+            "geom": (("level", "col"), inp64["geom"]),
+            "geom_h": (("half_level", "col"), inp64["geom_h"]),
+            "p_h": (("half_level", "col"), inp64["p_h"]),
+            "t_d": (("level", "col"), lfs64["t_d"]),
+            "q_d": (("level", "col"), lfs64["q_d"]),
+            "mfu": (("level", "col"), inp64["mfu"]),
+            "mfd": (("level", "col"), lfs64["mfd"]),
+            "mfd_s": (("level", "col"), lfs64["mfd_s"]),
+            "mfd_q": (("level", "col"), lfs64["mfd_q"]),
+            "prfl": (("col",), lfs64["prfl"]),
+            "lddraf": (("col",), lfs64["lddraf"]),
+            "dmf_dp_in": (("level", "col"), lfs64["dmf_dp"]),
+        }
+    )
     dd_xr = ds_dd.fp.diagnose_convective_downdraft(
         dmf_dp_in=ds_dd["dmf_dp_in"],
         vertical_dim="level",
@@ -468,7 +640,9 @@ def test_native_lfs_downdraft_and_simplified_updraft_parity(
         policy=PlannerPolicy(slab_min_chunk_bytes=128, slab_target_bytes=128),
     )
     np.testing.assert_allclose(dd_xr["mfd"].values, dd64["mfd"], rtol=1e-13, atol=1e-14)
-    np.testing.assert_allclose(dd_xr["kine_d"].values, dd64["kine_d"], rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(
+        dd_xr["kine_d"].values, dd64["kine_d"], rtol=1e-13, atol=1e-14
+    )
 
     # CUPDRA simplified updraft: eager NumPy vs lazy Dask parity
     t_u_in = inp64["t_enh"].copy()
@@ -487,8 +661,20 @@ def test_native_lfs_downdraft_and_simplified_updraft_parity(
     llgo_on = np.array([True, True, False], dtype=bool)
 
     up_eager = conv_mod.diagnose_simplified_updraft(
-        inp64["q_enh"], inp64["geom"], inp64["geom_h"], inp64["p_h"], inp64["q_sen"],
-        inp64["s_enh"], t_u_in, q_u_in, l_u_in, wu2_h_in, s_uh_in, buo_h_in, klab_in, llgo_on,
+        inp64["q_enh"],
+        inp64["geom"],
+        inp64["geom_h"],
+        inp64["p_h"],
+        inp64["q_sen"],
+        inp64["s_enh"],
+        t_u_in,
+        q_u_in,
+        l_u_in,
+        wu2_h_in,
+        s_uh_in,
+        buo_h_in,
+        klab_in,
+        llgo_on,
         axis=0,
     )
     assert up_eager["cape"][0] > 0.0
@@ -511,5 +697,9 @@ def test_native_lfs_downdraft_and_simplified_updraft_parity(
         dask_array.from_array(llgo_on, chunks=(1,)),
         axis=0,
     )
-    np.testing.assert_allclose(up_lazy["cape"].compute(), up_eager["cape"], rtol=1e-13, atol=1e-14)
-    np.testing.assert_allclose(up_lazy["l_u"].compute(), up_eager["l_u"], rtol=1e-13, atol=1e-14)
+    np.testing.assert_allclose(
+        up_lazy["cape"].compute(), up_eager["cape"], rtol=1e-13, atol=1e-14
+    )
+    np.testing.assert_allclose(
+        up_lazy["l_u"].compute(), up_eager["l_u"], rtol=1e-13, atol=1e-14
+    )

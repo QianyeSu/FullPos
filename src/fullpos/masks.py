@@ -13,7 +13,7 @@ from ._resource_budget import (
     resource_budget,
     scoped_threads,
 )
-from ._xarray_compat import import_xarray, is_dask_xarray, is_xarray
+from ._xarray_compat import is_dask_xarray, is_xarray
 from .grids import (
     GaussianGrid,
     RegularLatLonGrid,
@@ -24,7 +24,6 @@ from .grids import (
     regular_longitudes,
 )
 from .metadata import _DERIVED_VAR_ATTRS, wrap_xarray_dataarray
-
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -146,7 +145,11 @@ def masked_surface_interpolate(
         chunk_size=chunk_size,
         budget=budget,
     )
-    eff_fallback = max(2, int(average_radius) + 1) if fallback_radius is None else int(fallback_radius)
+    eff_fallback = (
+        max(2, int(average_radius) + 1)
+        if fallback_radius is None
+        else int(fallback_radius)
+    )
     ctx = (
         resource_budget(
             max_mem=budget.max_mem,
@@ -232,7 +235,9 @@ def land_sea_mask_to_grid(
         else parse_grid(target_grid)
     )
     if not isinstance(grid, (GaussianGrid, RegularLatLonGrid)):
-        raise ValueError(f"land_sea_mask_to_grid requires a Gaussian or RegularLatLon grid, got {grid!r}")
+        raise ValueError(
+            f"land_sea_mask_to_grid requires a Gaussian or RegularLatLon grid, got {grid!r}"
+        )
     (target_lats, target_lons), dims, coords = _target_points(grid)
     mask = _sample_regular_ll_nearest_mask(
         lsm,
@@ -303,7 +308,11 @@ def _sample_regular_ll_nearest_mask(
 ) -> np.ndarray:
     if "latitude" not in lsm.dims or "longitude" not in lsm.dims:
         raise ValueError("lsm must have latitude and longitude dimensions")
-    source = lsm if lsm.dims == ("latitude", "longitude") else lsm.transpose("latitude", "longitude")
+    source = (
+        lsm
+        if lsm.dims == ("latitude", "longitude")
+        else lsm.transpose("latitude", "longitude")
+    )
     if source.ndim != 2:
         raise ValueError("lsm must be a 2D DataArray")
     src_lats = np.asarray(source["latitude"].values, dtype=np.float64)
@@ -339,14 +348,18 @@ def _sample_regular_ll_nearest_mask(
             )
             if not src_is_dask and slab_k >= n_rows:
                 sampled = values_data[np.ix_(lat_idx, lon_idx)]
-                return (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+                return (
+                    (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+                )
             mask = np.empty((n_rows, n_cols), dtype=bool)
             for s, e in _chunk_slices(n_rows, slab_k):
                 sub = values_data[lat_idx[s:e], :]
                 if src_is_dask:
                     sub = np.asarray(sub.compute())
                 sampled = sub[:, lon_idx]
-                mask[s:e] = (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+                mask[s:e] = (
+                    (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+                )
             return mask
 
         t_lats = np.asarray(target_lats, dtype=np.float64)
@@ -383,11 +396,15 @@ def _sample_regular_ll_nearest_mask(
         flat_mask = np.empty(n_pts, dtype=bool)
         for s, e in _chunk_slices(n_pts, slab_pts):
             sampled = values_data[lat_idx[s:e], lon_idx[s:e]]
-            flat_mask[s:e] = (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+            flat_mask[s:e] = (
+                (sampled < sea_threshold) if is_sea else (sampled >= sea_threshold)
+            )
         return flat_mask.reshape(t_lats.shape)
 
 
-def _nearest_lat_indices(source_lats: np.ndarray, target_lats: np.ndarray) -> np.ndarray:
+def _nearest_lat_indices(
+    source_lats: np.ndarray, target_lats: np.ndarray
+) -> np.ndarray:
     src_lats = np.asarray(source_lats, dtype=np.float64)
     if src_lats.ndim != 1 or src_lats.size == 0:
         raise ValueError("source_lats must be a non-empty 1D array")
@@ -402,7 +419,9 @@ def _nearest_lat_indices(source_lats: np.ndarray, target_lats: np.ndarray) -> np
     elif np.all(diffs < 0.0):
         ascending = False
     else:
-        raise ValueError("source_lats must be strictly monotonic (ascending or descending)")
+        raise ValueError(
+            "source_lats must be strictly monotonic (ascending or descending)"
+        )
     work_lats = src_lats if ascending else src_lats[::-1]
     idx = np.searchsorted(work_lats, t_lats, side="left")
     idx = np.clip(idx, 1, work_lats.size - 1)
@@ -415,7 +434,9 @@ def _nearest_lat_indices(source_lats: np.ndarray, target_lats: np.ndarray) -> np
     return out.astype(np.int64)
 
 
-def _nearest_periodic_lon_indices(source_lons: np.ndarray, target_lons: np.ndarray) -> np.ndarray:
+def _nearest_periodic_lon_indices(
+    source_lons: np.ndarray, target_lons: np.ndarray
+) -> np.ndarray:
     src_lons = np.asarray(source_lons, dtype=np.float64)
     if src_lons.ndim != 1 or src_lons.size == 0:
         raise ValueError("source_lons must be a non-empty 1D array")

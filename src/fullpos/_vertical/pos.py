@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from .common import normalize_vertical_target
 from .eta import interpolate_to_eta
 from .height import (
     interpolate_to_flight_level,
@@ -14,7 +15,6 @@ from .potential_temperature import interpolate_to_potential_temperature
 from .potential_vorticity import interpolate_to_potential_vorticity
 from .pressure import interpolate_to_pressure
 from .temperature import interpolate_to_temperature
-from .common import normalize_vertical_target
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,8 +30,12 @@ class VerticalTargetPlan:
 
 
 _VERTICAL_TARGET_PLAN_REGISTRY: dict[str, VerticalTargetPlan] = {
-    "model_level": VerticalTargetPlan("model_level", "PP_CHAIN", "native_pp_chain", interpolate_to_model_levels),
-    "pressure": VerticalTargetPlan("pressure", "APACHE", "native", interpolate_to_pressure),
+    "model_level": VerticalTargetPlan(
+        "model_level", "PP_CHAIN", "native_pp_chain", interpolate_to_model_levels
+    ),
+    "pressure": VerticalTargetPlan(
+        "pressure", "APACHE", "native", interpolate_to_pressure
+    ),
     "height_above_orography": VerticalTargetPlan(
         "height_above_orography",
         "GPHPRE/GPGEO/FPPS",
@@ -62,7 +66,9 @@ _VERTICAL_TARGET_PLAN_REGISTRY: dict[str, VerticalTargetPlan] = {
         "native_ppltp",
         interpolate_to_potential_vorticity,
     ),
-    "temperature": VerticalTargetPlan("temperature", "PP_CHAIN", "native_pp_chain", interpolate_to_temperature),
+    "temperature": VerticalTargetPlan(
+        "temperature", "PP_CHAIN", "native_pp_chain", interpolate_to_temperature
+    ),
     "eta": VerticalTargetPlan("eta", "PPLETA", "native_ppleta", interpolate_to_eta),
 }
 
@@ -92,5 +98,7 @@ def dispatch_vertical_interpolate(*args, target: str, **kwargs):
     """Dispatch a vertical request through the internal POS-style plan."""
     plan = get_vertical_target_plan(target)
     if not args and "values" not in kwargs:
-        raise TypeError(f"vertical interpolation target {plan.target!r} requires values input")
+        raise TypeError(
+            f"vertical interpolation target {plan.target!r} requires values input"
+        )
     return plan.handler(*args, **kwargs)

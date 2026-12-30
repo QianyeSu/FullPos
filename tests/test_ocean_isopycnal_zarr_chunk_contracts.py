@@ -56,7 +56,11 @@ def test_isopycnal_fallback_aligns_transposed_renamed_salinity(
 
     # method="pchip" and auto_stream=False force the density-materializing fallback path.
     kw: dict[str, Any] = dict(
-        target="isopycnal", method="pchip", temperature=temp, levels=[25.5], auto_stream=False
+        target="isopycnal",
+        method="pchip",
+        temperature=temp,
+        levels=[25.5],
+        auto_stream=False,
     )
     ref = ovi(vals, salinity=sal, **kw)
     got = ovi(vals, salinity=sal_t, **kw)
@@ -80,7 +84,9 @@ def test_isopycnal_fallback_aligns_transposed_renamed_salinity(
 
 def test_ocean_potential_density_aligns_renamed_dim_salinity() -> None:
     temp, sal, _ = _ts_fields(5, 4, 6)
-    sal_t = xr.DataArray(np.transpose(sal.values, (1, 0, 2)).copy(), dims=("y", "deptht", "x"))
+    sal_t = xr.DataArray(
+        np.transpose(sal.values, (1, 0, 2)).copy(), dims=("y", "deptht", "x")
+    )
     ref = ocean_potential_density(temp, sal)
     got = ocean_potential_density(temp, sal_t)
     assert got.dims == temp.dims
@@ -90,7 +96,9 @@ def test_ocean_potential_density_aligns_renamed_dim_salinity() -> None:
 def test_isopycnal_1d_values_with_renamed_vdim_density_and_ts() -> None:
     nz, ny, nx = 5, 3, 4
     z1d = xr.DataArray(np.linspace(0.0, 400.0, nz), dims=("depth",))
-    dens_arr = np.linspace(24.0, 27.0, nz)[:, None, None] + 0.05 * np.arange(ny)[None, :, None]
+    dens_arr = (
+        np.linspace(24.0, 27.0, nz)[:, None, None] + 0.05 * np.arange(ny)[None, :, None]
+    )
     dens_arr = dens_arr + np.zeros((nz, ny, nx))
     dens_can = xr.DataArray(dens_arr, dims=("depth", "y", "x"))
     dens_ren = xr.DataArray(dens_arr.copy(), dims=("deptht", "y", "x"))
@@ -109,11 +117,19 @@ def test_isopycnal_1d_values_with_renamed_vdim_density_and_ts() -> None:
     sal_c = sal.rename({"deptht": "depth"})
     for mode in (False, True):
         ref_ts = ovi(
-            z1d, target="isopycnal", temperature=temp_c, salinity=sal_c, levels=[25.5],
+            z1d,
+            target="isopycnal",
+            temperature=temp_c,
+            salinity=sal_c,
+            levels=[25.5],
             auto_stream=mode,
         )
         got_ts = ovi(
-            z1d, target="isopycnal", temperature=temp, salinity=sal, levels=[25.5],
+            z1d,
+            target="isopycnal",
+            temperature=temp,
+            salinity=sal,
+            levels=[25.5],
             auto_stream=mode,
         )
         _assert_close(got_ts, ref_ts)
@@ -123,27 +139,41 @@ def test_isopycnal_dataset_include_depth_renamed_and_transposed_density() -> Non
     nz, ny, nx = 5, 3, 4
     z1d = xr.DataArray(np.linspace(0.0, 400.0, nz), dims=("depth",))
     rng = np.random.default_rng(2026)
-    dens_arr = np.linspace(24.0, 27.0, nz)[:, None, None] + 0.05 * np.arange(ny)[None, :, None]
+    dens_arr = (
+        np.linspace(24.0, 27.0, nz)[:, None, None] + 0.05 * np.arange(ny)[None, :, None]
+    )
     dens_arr = dens_arr + np.zeros((nz, ny, nx))
-    ds = xr.Dataset({"t": xr.DataArray(rng.normal(size=(nz, ny, nx)), dims=("depth", "y", "x"))})
+    ds = xr.Dataset(
+        {"t": xr.DataArray(rng.normal(size=(nz, ny, nx)), dims=("depth", "y", "x"))}
+    )
 
     dens_can = xr.DataArray(dens_arr, dims=("depth", "y", "x"))
     ref = ovi(
-        ds, source_depth=z1d, target="isopycnal", include_depth=True, density=dens_can,
+        ds,
+        source_depth=z1d,
+        target="isopycnal",
+        include_depth=True,
+        density=dens_can,
         levels=[25.5],
     )
     assert ref["depth"].dims == ("isopycnal", "y", "x")
 
     variants = {
         "renamed": xr.DataArray(dens_arr.copy(), dims=("deptht", "y", "x")),
-        "transposed": xr.DataArray(np.transpose(dens_arr, (1, 2, 0)).copy(), dims=("y", "x", "depth")),
+        "transposed": xr.DataArray(
+            np.transpose(dens_arr, (1, 2, 0)).copy(), dims=("y", "x", "depth")
+        ),
         "renamed_transposed": xr.DataArray(
             np.transpose(dens_arr, (1, 2, 0)).copy(), dims=("y", "x", "deptht")
         ),
     }
     for label, dens in variants.items():
         got = ovi(
-            ds, source_depth=z1d, target="isopycnal", include_depth=True, density=dens,
+            ds,
+            source_depth=z1d,
+            target="isopycnal",
+            include_depth=True,
+            density=dens,
             levels=[25.5],
         )
         assert got["depth"].dims == ref["depth"].dims, label
@@ -157,16 +187,32 @@ def test_isopycnal_dataset_include_depth_renamed_and_transposed_density() -> Non
         dims=("depth", "y", "x"),
     )
     sal_c = xr.DataArray(34.5 + np.zeros((nz, ny, nx)), dims=("depth", "y", "x"))
-    temp_r = xr.DataArray(np.transpose(temp_c.values, (1, 2, 0)).copy(), dims=("y", "x", "deptht"))
-    sal_r = xr.DataArray(np.transpose(sal_c.values, (1, 2, 0)).copy(), dims=("y", "x", "deptht"))
+    temp_r = xr.DataArray(
+        np.transpose(temp_c.values, (1, 2, 0)).copy(), dims=("y", "x", "deptht")
+    )
+    sal_r = xr.DataArray(
+        np.transpose(sal_c.values, (1, 2, 0)).copy(), dims=("y", "x", "deptht")
+    )
     for mode in (False, True):
         ref_ts = ovi(
-            ds, source_depth=z1d, target="isopycnal", include_depth=True,
-            temperature=temp_c, salinity=sal_c, levels=[25.5], auto_stream=mode,
+            ds,
+            source_depth=z1d,
+            target="isopycnal",
+            include_depth=True,
+            temperature=temp_c,
+            salinity=sal_c,
+            levels=[25.5],
+            auto_stream=mode,
         )
         got_ts = ovi(
-            ds, source_depth=z1d, target="isopycnal", include_depth=True,
-            temperature=temp_r, salinity=sal_r, levels=[25.5], auto_stream=mode,
+            ds,
+            source_depth=z1d,
+            target="isopycnal",
+            include_depth=True,
+            temperature=temp_r,
+            salinity=sal_r,
+            levels=[25.5],
+            auto_stream=mode,
         )
         assert got_ts["depth"].dims == ref_ts["depth"].dims
         _assert_close(got_ts["depth"], ref_ts["depth"])
@@ -176,9 +222,7 @@ def test_isopycnal_dataset_include_depth_renamed_and_transposed_density() -> Non
 def test_target_coord_positive_attr_follows_inferred_orientation() -> None:
     z_up = np.array([-10.0, -50.0, -100.0, -200.0])
     z_down = -z_up
-    vals = xr.DataArray(
-        np.arange(4.0)[:, None] + np.zeros((4, 3)), dims=("depth", "x")
-    )
+    vals = xr.DataArray(np.arange(4.0)[:, None] + np.zeros((4, 3)), dims=("depth", "x"))
 
     out_up = ovi(vals, target="depth", source_depth=z_up, levels=[-30.0, -120.0])
     assert out_up["depth"].attrs["positive"] == "up"
@@ -210,7 +254,8 @@ def _has_native_backend() -> bool:
 
 
 needs_native = pytest.mark.skipif(
-    not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available"
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
 )
 
 
@@ -267,7 +312,11 @@ def test_stream_regrid_tuple_chunks_in_memory_matches_plan_and_zarr(
     assert seen == [3]
 
     zout = fp.stream_regrid(
-        ds, regridder=rg, chunks=(2, 2), output_store=tmp_path / "o.zarr", zarr_format=zfmt
+        ds,
+        regridder=rg,
+        chunks=(2, 2),
+        output_store=tmp_path / "o.zarr",
+        zarr_format=zfmt,
     )
     _assert_close(zout["t"], ref["t"])
 
@@ -299,7 +348,9 @@ def test_plan_stream_regrid_normalizes_auto_chunks() -> None:
 
 
 @needs_native
-def test_static_scalar_and_vector_src_mask_alignment_memory_vs_zarr(tmp_path: Path) -> None:
+def test_static_scalar_and_vector_src_mask_alignment_memory_vs_zarr(
+    tmp_path: Path,
+) -> None:
     zarr = pytest.importorskip("zarr")
     from fullpos.interpolation import zarr_io
 
@@ -313,7 +364,10 @@ def test_static_scalar_and_vector_src_mask_alignment_memory_vs_zarr(tmp_path: Pa
     }
     ds = xr.Dataset(
         {
-            "t": (("time", "longitude", "latitude"), rng.normal(280.0, 5.0, size=(nt, nx, ny))),
+            "t": (
+                ("time", "longitude", "latitude"),
+                rng.normal(280.0, 5.0, size=(nt, nx, ny)),
+            ),
             "orog": (("latitude", "longitude"), rng.normal(100.0, 20.0, size=(ny, nx))),
             "us": (("latitude", "longitude"), rng.normal(3.0, 1.0, size=(ny, nx))),
             "vs": (("latitude", "longitude"), rng.normal(-2.0, 1.0, size=(ny, nx))),
@@ -338,8 +392,13 @@ def test_static_scalar_and_vector_src_mask_alignment_memory_vs_zarr(tmp_path: Pa
     for kw, ref in cases:
         store = tmp_path / f"m_{len(kw)}.zarr"
         zout = fp.stream_regrid(
-            ds, regridder=rg, src_mask=mask, batch_size=2, output_store=store,
-            zarr_format=zfmt, **kw,
+            ds,
+            regridder=rg,
+            src_mask=mask,
+            batch_size=2,
+            output_store=store,
+            zarr_format=zfmt,
+            **kw,
         )
         for name in ref.data_vars:
             _assert_close(zout[name], ref[name])
@@ -395,7 +454,9 @@ def test_plan_vertical_fn_accumulator_streams_level_dim_4d() -> None:
             )
             assert "level" in clamped.batch_sizes, chunks
             assert clamped.vertical_chunk_levels is not None
-            assert 1 <= clamped.batch_sizes["level"] <= clamped.vertical_chunk_levels <= 2
+            assert (
+                1 <= clamped.batch_sizes["level"] <= clamped.vertical_chunk_levels <= 2
+            )
 
     no_acc = fp.plan_stream_regrid(
         ds, regridder=rg, vertical_fn=lambda x: x, max_mem="1MiB", chunk_size="auto"

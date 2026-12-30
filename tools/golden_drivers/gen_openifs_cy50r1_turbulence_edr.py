@@ -198,7 +198,15 @@ def _compile_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy50r1_turb_edr_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -215,25 +223,100 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
 
     lib.cy50r1_turb_edr_init_c.argtypes = []
     lib.cy50r1_diag_turb_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i, c_i,
-        c_ip, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_diag_turb_variants_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i,
-        c_i, c_i, c_i, c_i, c_i, c_i,
-        c_ip, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_fpedrd_ll_c.argtypes = [
-        c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_suedrd_multilayer_c.argtypes = [
-        c_i, c_i,
-        c_i, c_i, c_i, c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_turb_edr_init_c()
     return lib
@@ -336,12 +419,22 @@ def _build_diag_turb_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     tenogw_u = _f64(0.25 * tend_udif)
     tenogw_v = _f64(0.25 * tend_vdif)
 
-    dtdx = _f64(np.full((nlev, ncol), 1.5e-5) * np.array([1.0, -0.8, 1.6, 0.5])[None, :])
-    dtdy = _f64(np.full((nlev, ncol), -1.2e-5) * np.array([1.0, 1.1, -1.3, 0.7])[None, :])
-    dudx = _f64(np.full((nlev, ncol), 2.5e-5) * np.array([1.0, 0.5, -1.2, 1.4])[None, :])
-    dvdx = _f64(np.full((nlev, ncol), -1.8e-5) * np.array([1.0, -0.7, 0.9, 1.2])[None, :])
+    dtdx = _f64(
+        np.full((nlev, ncol), 1.5e-5) * np.array([1.0, -0.8, 1.6, 0.5])[None, :]
+    )
+    dtdy = _f64(
+        np.full((nlev, ncol), -1.2e-5) * np.array([1.0, 1.1, -1.3, 0.7])[None, :]
+    )
+    dudx = _f64(
+        np.full((nlev, ncol), 2.5e-5) * np.array([1.0, 0.5, -1.2, 1.4])[None, :]
+    )
+    dvdx = _f64(
+        np.full((nlev, ncol), -1.8e-5) * np.array([1.0, -0.7, 0.9, 1.2])[None, :]
+    )
     vor = _f64(np.full((nlev, ncol), 3.0e-5) * np.array([1.0, 0.4, 1.1, -0.9])[None, :])
-    div = _f64(np.full((nlev, ncol), -0.9e-5) * np.array([1.0, 1.2, -0.6, 0.8])[None, :])
+    div = _f64(
+        np.full((nlev, ncol), -0.9e-5) * np.array([1.0, 1.2, -0.6, 0.8])[None, :]
+    )
     ri = _f64(np.repeat(np.array([[0.3, 0.8, 2.0, 0.15]]), nlev, axis=0))
 
     direct_golden: dict[str, dict[str, list[list[float]]]] = {}
@@ -349,10 +442,25 @@ def _build_diag_turb_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         p1 = _f64(np.zeros((nlev, ncol)))
         p2 = _f64(np.zeros((nlev, ncol)))
         lib.cy50r1_diag_turb_c(
-            ncol, nlev, legwwms, klaunch, njkt1, njkt5, njkt8,
-            _ptr_i32(ktype), _ptr_f64(paph), _ptr_f64(u), _ptr_f64(v),
-            _ptr_f64(tend_udif), _ptr_f64(tend_vdif), _ptr_f64(tend_t), _ptr_f64(disscu),
-            _ptr_f64(tenogw_u), _ptr_f64(tenogw_v), _ptr_f64(p1), _ptr_f64(p2),
+            ncol,
+            nlev,
+            legwwms,
+            klaunch,
+            njkt1,
+            njkt5,
+            njkt8,
+            _ptr_i32(ktype),
+            _ptr_f64(paph),
+            _ptr_f64(u),
+            _ptr_f64(v),
+            _ptr_f64(tend_udif),
+            _ptr_f64(tend_vdif),
+            _ptr_f64(tend_t),
+            _ptr_f64(disscu),
+            _ptr_f64(tenogw_u),
+            _ptr_f64(tenogw_v),
+            _ptr_f64(p1),
+            _ptr_f64(p2),
         )
         direct_golden[label] = {"pedrp1": p1.tolist(), "pedrp2": p2.tolist()}
 
@@ -374,16 +482,47 @@ def _build_diag_turb_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         eel = _f64(np.zeros((nlev, ncol)))
         f3a = _f64(np.zeros((nlev, ncol)))
         lib.cy50r1_diag_turb_variants_c(
-            ncol, nlev, clim, res, ellr, f3d, sev, legw,
-            klaunch, njkt1, njkt3, njkt4, njkt5, njkt8,
-            _ptr_i32(ktype), _ptr_f64(porog), _ptr_f64(porogstd),
-            _ptr_f64(pap), _ptr_f64(paph), _ptr_f64(pgeo),
-            _ptr_f64(t), _ptr_f64(u), _ptr_f64(v),
-            _ptr_f64(dtdx), _ptr_f64(dtdy), _ptr_f64(dudx), _ptr_f64(dvdx),
-            _ptr_f64(vor), _ptr_f64(div),
-            _ptr_f64(disscu), _ptr_f64(tend_udif), _ptr_f64(tend_vdif),
-            _ptr_f64(tend_t), _ptr_f64(ri), _ptr_f64(tenogw_u), _ptr_f64(tenogw_v),
-            _ptr_f64(p1), _ptr_f64(p2), _ptr_f64(el1), _ptr_f64(eel), _ptr_f64(f3a),
+            ncol,
+            nlev,
+            clim,
+            res,
+            ellr,
+            f3d,
+            sev,
+            legw,
+            klaunch,
+            njkt1,
+            njkt3,
+            njkt4,
+            njkt5,
+            njkt8,
+            _ptr_i32(ktype),
+            _ptr_f64(porog),
+            _ptr_f64(porogstd),
+            _ptr_f64(pap),
+            _ptr_f64(paph),
+            _ptr_f64(pgeo),
+            _ptr_f64(t),
+            _ptr_f64(u),
+            _ptr_f64(v),
+            _ptr_f64(dtdx),
+            _ptr_f64(dtdy),
+            _ptr_f64(dudx),
+            _ptr_f64(dvdx),
+            _ptr_f64(vor),
+            _ptr_f64(div),
+            _ptr_f64(disscu),
+            _ptr_f64(tend_udif),
+            _ptr_f64(tend_vdif),
+            _ptr_f64(tend_t),
+            _ptr_f64(ri),
+            _ptr_f64(tenogw_u),
+            _ptr_f64(tenogw_v),
+            _ptr_f64(p1),
+            _ptr_f64(p2),
+            _ptr_f64(el1),
+            _ptr_f64(eel),
+            _ptr_f64(f3a),
         )
         entry: dict[str, Any] = {"pedrp1": p1.tolist(), "pedrp2": p2.tolist()}
         if ellr:
@@ -495,16 +634,29 @@ def _build_suedrd_multilayer_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     tke[6, 2] = -1.0
     wnd[11, 2] = -3.0
 
-    def _run(flags: tuple[int, int, int, int, int, int, int], p_arr: np.ndarray) -> dict[str, Any]:
+    def _run(
+        flags: tuple[int, int, int, int, int, int, int], p_arr: np.ndarray
+    ) -> dict[str, Any]:
         edrdc = _f64(np.zeros((nlev, ncol)))
         eh = _f64(np.zeros(ncol))
         em = _f64(np.zeros(ncol))
         el = _f64(np.zeros(ncol))
         lib.cy50r1_suedrd_multilayer_c(
-            ncol, nlev, *flags,
-            _ptr_f64(p_arr), _ptr_f64(dfr), _ptr_f64(edr), _ptr_f64(tke),
-            _ptr_f64(invritw), _ptr_f64(vvsq), _ptr_f64(wnd), _ptr_f64(dut),
-            _ptr_f64(edrdc), _ptr_f64(eh), _ptr_f64(em), _ptr_f64(el),
+            ncol,
+            nlev,
+            *flags,
+            _ptr_f64(p_arr),
+            _ptr_f64(dfr),
+            _ptr_f64(edr),
+            _ptr_f64(tke),
+            _ptr_f64(invritw),
+            _ptr_f64(vvsq),
+            _ptr_f64(wnd),
+            _ptr_f64(dut),
+            _ptr_f64(edrdc),
+            _ptr_f64(eh),
+            _ptr_f64(em),
+            _ptr_f64(el),
         )
         return {
             "edrdc": edrdc.tolist(),
@@ -516,16 +668,28 @@ def _build_suedrd_multilayer_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     golden = {
         "all_7_indices": _run((1, 1, 1, 1, 1, 1, 1), pres_2d),
         "low_subset_edr_tke_wnd": _run((0, 1, 1, 0, 0, 1, 0), pres_2d),
-        "uniform_1d_p_all_7": _run((1, 1, 1, 1, 1, 1, 1), _f64(np.repeat(p_1d[:, None], ncol, axis=1))),
+        "uniform_1d_p_all_7": _run(
+            (1, 1, 1, 1, 1, 1, 1), _f64(np.repeat(p_1d[:, None], ncol, axis=1))
+        ),
     }
 
     # Verify pure LOW layer matches unmodified FPEDRD_LL bit-for-bit!
-    pxlev_ll = _f64(np.full(nlev, 500.0))  # < 3010 m so FPEDRD_LL is active at every level
+    pxlev_ll = _f64(
+        np.full(nlev, 500.0)
+    )  # < 3010 m so FPEDRD_LL is active at every level
     edrdc_ll = _f64(np.zeros((nlev, ncol)))
     lib.cy50r1_fpedrd_ll_c(
-        ncol, nlev, _ptr_f64(pxlev_ll), _ptr_f64(tke), _ptr_f64(wnd), _ptr_f64(edr), _ptr_f64(edrdc_ll)
+        ncol,
+        nlev,
+        _ptr_f64(pxlev_ll),
+        _ptr_f64(tke),
+        _ptr_f64(wnd),
+        _ptr_f64(edr),
+        _ptr_f64(edrdc_ll),
     )
-    low_row = np.asarray(golden["low_subset_edr_tke_wnd"]["edrdc"], dtype=np.float64)[11]
+    low_row = np.asarray(golden["low_subset_edr_tke_wnd"]["edrdc"], dtype=np.float64)[
+        11
+    ]
     np.testing.assert_allclose(low_row, edrdc_ll[11], rtol=0.0, atol=0.0)
 
     return {

@@ -38,7 +38,9 @@ _RUNTIME_CONFIG_LOCK = threading.RLock()
 def parse_memory_size_bytes(raw: Any, *, name: str = "bytes") -> int:
     """Parse an integer byte count or memory size string (e.g. ``'512MB'``, ``'2GiB'``)."""
     if isinstance(raw, bool):
-        raise ValueError(f"{name} must be a positive byte count or memory size string, got {raw!r}")
+        raise ValueError(
+            f"{name} must be a positive byte count or memory size string, got {raw!r}"
+        )
     if isinstance(raw, numbers.Integral):
         out = int(raw)
         if out <= 0:
@@ -60,7 +62,9 @@ def parse_memory_size_bytes(raw: Any, *, name: str = "bytes") -> int:
         if out <= 0:
             raise ValueError(f"{name} must be >= 1, got {raw!r}")
         return out
-    raise ValueError(f"{name} must be an integer or memory size string, got {type(raw).__name__!r}")
+    raise ValueError(
+        f"{name} must be an integer or memory size string, got {type(raw).__name__!r}"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +194,9 @@ def _normalize_runtime_updates(
                 out[key] = int(val)
         else:
             if isinstance(val, bool) or not isinstance(val, numbers.Real):
-                raise ValueError(f"RuntimeConfig.{key} must be a finite real number, got {val!r}")
+                raise ValueError(
+                    f"RuntimeConfig.{key} must be a finite real number, got {val!r}"
+                )
             fval = float(val)
             if not math.isfinite(fval):
                 raise ValueError(f"RuntimeConfig.{key} must be finite, got {val!r}")

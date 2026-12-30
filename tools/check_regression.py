@@ -4,7 +4,6 @@ import argparse
 import json
 from pathlib import Path
 
-
 DEFAULT_REPORT = Path("validation_roundtrip_o320_o480_o320_t_137.json")
 
 
@@ -75,7 +74,9 @@ def _check_report(
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Check saved FullPos validation metrics.")
+    parser = argparse.ArgumentParser(
+        description="Check saved FullPos validation metrics."
+    )
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT)
     parser.add_argument("--max-global-relative-rmse", type=float, default=0.01)
     parser.add_argument("--max-level-relative-rmse", type=float, default=0.03)

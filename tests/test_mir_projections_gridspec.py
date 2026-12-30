@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+
 import numpy as np
 import pytest
 
@@ -156,7 +157,9 @@ def test_albers_equal_area_conic_nh_sh_and_scale_factors() -> None:
         np.testing.assert_allclose(_wrap_dlon(lo2, lons), 0.0, atol=1.0e-8)
         h, k = aea.scale_factors()
         np.testing.assert_allclose(h * k, 1.0, atol=1.0e-12)
-        assert aea.to_cf_grid_mapping()["grid_mapping_name"] == "albers_conical_equal_area"
+        assert (
+            aea.to_cf_grid_mapping()["grid_mapping_name"] == "albers_conical_equal_area"
+        )
 
 
 def test_rotated_latlon_nonzero_angle_identity() -> None:
@@ -173,7 +176,9 @@ def test_rotated_latlon_nonzero_angle_identity() -> None:
     )
     lats, lons, ca, sa, _ = rot.latlon_and_rotation()
     np.testing.assert_allclose(lats[:, 0], np.linspace(-10.0, 10.0, 5), atol=1.0e-12)
-    np.testing.assert_allclose(_wrap_dlon(lons[0, :], np.linspace(-10.0, 10.0, 5)), 0.0, atol=1.0e-12)
+    np.testing.assert_allclose(
+        _wrap_dlon(lons[0, :], np.linspace(-10.0, 10.0, 5)), 0.0, atol=1.0e-12
+    )
     np.testing.assert_allclose(ca, 1.0, atol=1.0e-12)
     np.testing.assert_allclose(sa, 0.0, atol=1.0e-12)
 
@@ -247,7 +252,9 @@ def test_gridspec_roundtrips_and_gribx_format(tmp_path) -> None:
         parse_grid("H16"),
         parse_grid("LL5"),
         irregular_latlon_grid([10.0, 15.0, 22.0], [1.0, 4.0, 9.0]),
-        transverse_mercator_grid(nx=5, ny=5, dx=20_000.0, k0=0.9996, lat0=0.0, lon0=9.0),
+        transverse_mercator_grid(
+            nx=5, ny=5, dx=20_000.0, k0=0.9996, lat0=0.0, lon0=9.0
+        ),
         albers_grid(nx=5, ny=5, dx=20_000.0, lat1=30.0, lat2=60.0, lon0=10.0),
         lambert_lam_grid(nx=5, ny=5, dx=20_000.0, lat1=45.0, lon0=10.0),
         named_grid("LAEA-EFAS-5km"),
@@ -275,10 +282,14 @@ def test_gridspec_roundtrips_and_gribx_format(tmp_path) -> None:
     aea = parse_grid(eckit_json)
     assert aea.shape == (5, 5)
     assert aea.lat_values()[0, 0] == pytest.approx(45.0, abs=1.0e-8)
-    assert _wrap_dlon(aea.lon_values()[0, 0], np.array([10.0]))[0] == pytest.approx(0.0, abs=1.0e-8)
+    assert _wrap_dlon(aea.lon_values()[0, 0], np.array([10.0]))[0] == pytest.approx(
+        0.0, abs=1.0e-8
+    )
 
     # gribx.grid_spec-compatible dictionary ingestion.
-    tm_ref = transverse_mercator_grid(nx=6, ny=5, dx=25_000.0, dy=25_000.0, lat0=12.0, lon0=9.0, k0=0.9996)
+    tm_ref = transverse_mercator_grid(
+        nx=6, ny=5, dx=25_000.0, dy=25_000.0, lat0=12.0, lon0=9.0, k0=0.9996
+    )
     lat00 = float(tm_ref.lat_values()[0, 0])
     lon00 = float(tm_ref.lon_values()[0, 0])
     gribx_tm_spec = {
@@ -298,10 +309,18 @@ def test_gridspec_roundtrips_and_gribx_format(tmp_path) -> None:
     }
     tm_parsed = from_grid_spec(gribx_tm_spec)
     np.testing.assert_allclose(tm_parsed.lat_values(), tm_ref.lat_values(), atol=1.0e-8)
-    np.testing.assert_allclose(_wrap_dlon(tm_parsed.lon_values(), tm_ref.lon_values()), 0.0, atol=1.0e-8)
+    np.testing.assert_allclose(
+        _wrap_dlon(tm_parsed.lon_values(), tm_ref.lon_values()), 0.0, atol=1.0e-8
+    )
 
     gribx_rgg = from_grid_spec(
-        {"family": "reduced_gg", "grid_type": "reduced_gg", "N": 16, "scanning": {}, "earth": {}}
+        {
+            "family": "reduced_gg",
+            "grid_type": "reduced_gg",
+            "N": 16,
+            "scanning": {},
+            "earth": {},
+        }
     )
     assert gribx_rgg == parse_grid("O16")
 
@@ -322,7 +341,11 @@ def test_gridspec_roundtrips_and_gribx_format(tmp_path) -> None:
             "longitude": ("values", o8_lons),
         },
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **o8.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **o8.to_grib_attrs(),
+        },
     )
     o8_path = tmp_path / "o8.grib2"
     gribx_mod.to_grib(da_o8, o8_path, packing="ieee", precision=2, no_warn=True)
@@ -349,7 +372,10 @@ def _central_angle_deg(lon1: float, lat1: float, lon2: float, lat2: float) -> fl
     r2 = np.deg2rad([lat2, lon2])
     dlat = r2[0] - r1[0]
     dlon = r2[1] - r1[1]
-    a = np.sin(0.5 * dlat) ** 2 + np.cos(r1[0]) * np.cos(r2[0]) * np.sin(0.5 * dlon) ** 2
+    a = (
+        np.sin(0.5 * dlat) ** 2
+        + np.cos(r1[0]) * np.cos(r2[0]) * np.sin(0.5 * dlon) ** 2
+    )
     return float(np.rad2deg(2.0 * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))))
 
 
@@ -383,21 +409,42 @@ def test_lfric_golden_coordinates_and_rotations() -> None:
     for name, refs in c48_refs.items():
         g = parse_grid(name)
         for idx, (ref_lon, ref_lat) in refs:
-            assert _central_angle_deg(float(g.lons[idx]), float(g.lats[idx]), ref_lon, ref_lat) < 1.0e-5
+            assert (
+                _central_angle_deg(
+                    float(g.lons[idx]), float(g.lats[idx]), ref_lon, ref_lat
+                )
+                < 1.0e-5
+            )
 
     # CS-LFR-4-V exact rotation & stretching invariants from eckit's unit suite.
     n = 4
     centre_idx = (n // 2) * n + (n // 2)
     pole_idx = 4 * n * n + (n // 2 - 1) * (n - 1) + (n // 2 - 1)
     base = lfric_cubed_sphere_grid(n, arrangement="V")
-    assert _central_angle_deg(float(base.lons[centre_idx]), float(base.lats[centre_idx]), 0.0, 0.0) < 1.0e-12
-    assert _central_angle_deg(float(base.lons[pole_idx]), float(base.lats[pole_idx]), 0.0, 90.0) < 1.0e-12
+    assert (
+        _central_angle_deg(
+            float(base.lons[centre_idx]), float(base.lats[centre_idx]), 0.0, 0.0
+        )
+        < 1.0e-12
+    )
+    assert (
+        _central_angle_deg(
+            float(base.lons[pole_idx]), float(base.lats[pole_idx]), 0.0, 90.0
+        )
+        < 1.0e-12
+    )
 
-    not_rotated = lfric_cubed_sphere_grid(n, arrangement="V", target_north_pole=[0.0, 90.0])
+    not_rotated = lfric_cubed_sphere_grid(
+        n, arrangement="V", target_north_pole=[0.0, 90.0]
+    )
     np.testing.assert_allclose(not_rotated.lats, base.lats, atol=1.0e-12)
-    np.testing.assert_allclose(_wrap_dlon(not_rotated.lons, base.lons), 0.0, atol=1.0e-12)
+    np.testing.assert_allclose(
+        _wrap_dlon(not_rotated.lons, base.lons), 0.0, atol=1.0e-12
+    )
 
-    about_pole = lfric_cubed_sphere_grid(n, arrangement="V", target_north_pole=[30.0, 90.0])
+    about_pole = lfric_cubed_sphere_grid(
+        n, arrangement="V", target_north_pole=[30.0, 90.0]
+    )
     for k in (0, centre_idx, pole_idx, base.npoints - 1):
         assert (
             _central_angle_deg(
@@ -412,19 +459,33 @@ def test_lfric_golden_coordinates_and_rotations() -> None:
     for target_np in ([0.0, 50.0], [-170.0, 70.0]):
         rot = lfric_cubed_sphere_grid(n, arrangement="V", target_north_pole=target_np)
         assert (
-            _central_angle_deg(float(rot.lons[pole_idx]), float(rot.lats[pole_idx]), target_np[0], target_np[1])
+            _central_angle_deg(
+                float(rot.lons[pole_idx]),
+                float(rot.lats[pole_idx]),
+                target_np[0],
+                target_np[1],
+            )
             < 1.0e-12
         )
 
     for null_pt in ([0.0, 30.0], [0.0, -30.0]):
         ni = lfric_cubed_sphere_grid(n, arrangement="V", target_null_island=null_pt)
         assert (
-            _central_angle_deg(float(ni.lons[centre_idx]), float(ni.lats[centre_idx]), null_pt[0], null_pt[1])
+            _central_angle_deg(
+                float(ni.lons[centre_idx]),
+                float(ni.lats[centre_idx]),
+                null_pt[0],
+                null_pt[1],
+            )
             < 1.0e-12
         )
 
-    eq_null = lfric_cubed_sphere_grid(n, arrangement="V", target_null_island=[10.0, 0.0])
-    eq_sp = lfric_cubed_sphere_grid(n, arrangement="V", target_south_pole=[190.0, -90.0])
+    eq_null = lfric_cubed_sphere_grid(
+        n, arrangement="V", target_null_island=[10.0, 0.0]
+    )
+    eq_sp = lfric_cubed_sphere_grid(
+        n, arrangement="V", target_south_pole=[190.0, -90.0]
+    )
     np.testing.assert_allclose(eq_null.lats, eq_sp.lats, atol=1.0e-12)
     np.testing.assert_allclose(_wrap_dlon(eq_null.lons, eq_sp.lons), 0.0, atol=1.0e-12)
 
@@ -605,7 +666,11 @@ def test_gribx_live_all_templates_and_scan_modes(tmp_path) -> None:
         spec = idx.grid_spec(0)
         coords = idx.grid_coordinates(0)
         grid = from_grid_spec(spec)
-        return grid, np.asarray(coords["latitudes"], dtype=np.float64), np.asarray(coords["longitudes"], dtype=np.float64)
+        return (
+            grid,
+            np.asarray(coords["latitudes"], dtype=np.float64),
+            np.asarray(coords["longitudes"], dtype=np.float64),
+        )
 
     # Oblate space_view across all 4 scan modes (asymmetric xp/yp/xo/yo)
     for sc in (0x00, 0x40, 0x80, 0xC0):
@@ -630,7 +695,9 @@ def test_gribx_live_all_templates_and_scan_modes(tmp_path) -> None:
             30,
         )
         np.testing.assert_allclose(grid_sv.lat_values(), gx_lat, atol=1.0e-11)
-        np.testing.assert_allclose(_wrap_dlon(grid_sv.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+        np.testing.assert_allclose(
+            _wrap_dlon(grid_sv.lon_values(), gx_lon), 0.0, atol=1.0e-11
+        )
 
     # Lambert, Mercator, Polar Stereographic across scan modes
     for sc in (0x00, 0x40, 0x80, 0xC0):
@@ -653,7 +720,9 @@ def test_gribx_live_all_templates_and_scan_modes(tmp_path) -> None:
             12,
         )
         np.testing.assert_allclose(g_lam.lat_values(), gx_lat, atol=1.0e-11)
-        np.testing.assert_allclose(_wrap_dlon(g_lam.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+        np.testing.assert_allclose(
+            _wrap_dlon(g_lam.lon_values(), gx_lon), 0.0, atol=1.0e-11
+        )
 
         g_merc, gx_lat, gx_lon = _roundtrip_grib2(
             f"merc_{sc:#x}",
@@ -674,7 +743,9 @@ def test_gribx_live_all_templates_and_scan_modes(tmp_path) -> None:
             12,
         )
         np.testing.assert_allclose(g_merc.lat_values(), gx_lat, atol=1.0e-11)
-        np.testing.assert_allclose(_wrap_dlon(g_merc.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+        np.testing.assert_allclose(
+            _wrap_dlon(g_merc.lon_values(), gx_lon), 0.0, atol=1.0e-11
+        )
 
         g_ps, gx_lat, gx_lon = _roundtrip_grib2(
             f"ps_{sc:#x}",
@@ -694,7 +765,9 @@ def test_gribx_live_all_templates_and_scan_modes(tmp_path) -> None:
             12,
         )
         np.testing.assert_allclose(g_ps.lat_values(), gx_lat, atol=1.0e-11)
-        np.testing.assert_allclose(_wrap_dlon(g_ps.lon_values(), gx_lon), 0.0, atol=1.0e-11)
+        np.testing.assert_allclose(
+            _wrap_dlon(g_ps.lon_values(), gx_lon), 0.0, atol=1.0e-11
+        )
 
     # Transverse Mercator with zero increments
     g_tm, gx_lat, gx_lon = _roundtrip_grib2(
@@ -742,7 +815,9 @@ def test_gribx_live_all_templates_and_scan_modes(tmp_path) -> None:
     assert isinstance(g_gg_sub, RegularLatLonGrid)
     assert (g_gg_sub.nlat, g_gg_sub.nlon) == (4, 6)
     np.testing.assert_allclose(g_gg_sub.lat_values(), gx_lat, atol=1.0e-5)
-    np.testing.assert_allclose(_wrap_dlon(g_gg_sub.lon_values(), gx_lon), 0.0, atol=1.0e-5)
+    np.testing.assert_allclose(
+        _wrap_dlon(g_gg_sub.lon_values(), gx_lon), 0.0, atol=1.0e-5
+    )
 
 
 def test_named_grid_recursion_presets_lfric_and_gridspec_contracts() -> None:
@@ -762,7 +837,9 @@ def test_named_grid_recursion_presets_lfric_and_gridspec_contracts() -> None:
     cropped_rt = from_grid_spec(to_grid_spec(cropped))
     assert cropped_rt == cropped
 
-    custom_efas = laea_grid(nx=4, ny=4, dx=5000.0, lat0=52.0, lon0=10.0, name="LAEA-EFAS-5km")
+    custom_efas = laea_grid(
+        nx=4, ny=4, dx=5000.0, lat0=52.0, lon0=10.0, name="LAEA-EFAS-5km"
+    )
     assert "grid" not in to_grid_spec(custom_efas)
     assert from_grid_spec(to_grid_spec(custom_efas)) == custom_efas
 
@@ -778,12 +855,18 @@ def test_named_grid_recursion_presets_lfric_and_gridspec_contracts() -> None:
     assert "target_south_pole" in sr_spec
     lfric_rt = from_grid_spec(sr_spec)
     np.testing.assert_allclose(lfric_rt.lats, lfric_sr.lats, atol=1.0e-12)
-    np.testing.assert_allclose(_wrap_dlon(lfric_rt.lons, lfric_sr.lons), 0.0, atol=1.0e-12)
+    np.testing.assert_allclose(
+        _wrap_dlon(lfric_rt.lons, lfric_sr.lons), 0.0, atol=1.0e-12
+    )
 
     # Regular_ll shorthand and singular axes
     assert from_grid_spec({"grid": [10.0, 10.0]}) == parse_grid("LL10")
-    assert from_grid_spec({"type": "regular_ll", "grid": [10.0, 5.0]}) == parse_grid("LL5x10")
-    g_sing = from_grid_spec({"type": "regular_ll", "latitude": [20.0, 10.0], "longitude": [0.0, 10.0]})
+    assert from_grid_spec({"type": "regular_ll", "grid": [10.0, 5.0]}) == parse_grid(
+        "LL5x10"
+    )
+    g_sing = from_grid_spec(
+        {"type": "regular_ll", "latitude": [20.0, 10.0], "longitude": [0.0, 10.0]}
+    )
     assert (g_sing.nlat, g_sing.nlon) == (2, 2)
 
     # Gaussian spec validation
@@ -824,19 +907,41 @@ def test_named_grid_recursion_presets_lfric_and_gridspec_contracts() -> None:
 
     # Axis step == 0 and descending 2-tuple mismatch validation
     with pytest.raises(ValueError, match="zero"):
-        from_grid_spec({"type": "laea", "x": [0.0, 10_000.0], "y": [0.0, 10_000.0], "grid": [0.0, 10_000.0]})
+        from_grid_spec(
+            {
+                "type": "laea",
+                "x": [0.0, 10_000.0],
+                "y": [0.0, 10_000.0],
+                "grid": [0.0, 10_000.0],
+            }
+        )
     with pytest.raises(ValueError, match="incompatible"):
-        from_grid_spec({"type": "laea", "x": [0.0, 40_000.0], "y": [40_000.0, 0.0], "grid": [10_000.0, 10_000.0]})
+        from_grid_spec(
+            {
+                "type": "laea",
+                "x": [0.0, 40_000.0],
+                "y": [40_000.0, 0.0],
+                "grid": [10_000.0, 10_000.0],
+            }
+        )
 
     # lambert_conformal preserves south_pole_lat=0.0; lambert_lam_grid rejects non-zero angle_of_rotation
-    lcc_eq = lambert_conformal_grid(nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat1=45.0, south_pole_lat=0.0)
+    lcc_eq = lambert_conformal_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat1=45.0, south_pole_lat=0.0
+    )
     assert from_grid_spec(to_grid_spec(lcc_eq)) == lcc_eq
     with pytest.raises(ValueError, match="Lambert: rotation"):
-        lambert_lam_grid(nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat1=45.0, angle_of_rotation=30.0)
+        lambert_lam_grid(
+            nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat1=45.0, angle_of_rotation=30.0
+        )
 
     # ProjectedGrid preserves semi_minor_axis when semi_major_axis is None
     tm_b_only = transverse_mercator_grid(
-        nx=4, ny=4, dx=10_000.0, earth_radius=6_378_137.0, semi_minor_axis=6_356_752.314_245
+        nx=4,
+        ny=4,
+        dx=10_000.0,
+        earth_radius=6_378_137.0,
+        semi_minor_axis=6_356_752.314_245,
     )
     assert from_grid_spec(to_grid_spec(tm_b_only)) == tm_b_only
 
@@ -862,15 +967,21 @@ def test_irregular_ll_attrs_area_shift_and_domain_masks() -> None:
     )
     assert is_irregular_latlon_grid(ill_inferred)
     with pytest.raises(ValueError, match="irregular_ll"):
-        infer_grid_from_attrs({"GRIB_gridType": "irregular_ll", "GRIB_Ni": 3, "GRIB_Nj": 3})
+        infer_grid_from_attrs(
+            {"GRIB_gridType": "irregular_ll", "GRIB_Ni": 3, "GRIB_Nj": 3}
+        )
 
     # crop_area and shift_longitude preserve kind="irregular_ll"
-    ill = irregular_latlon_grid([-40.0, -10.0, 5.0, 30.0, 60.0], [0.0, 15.0, 60.0, 180.0, 300.0, 350.0])
+    ill = irregular_latlon_grid(
+        [-40.0, -10.0, 5.0, 30.0, 60.0], [0.0, 15.0, 60.0, 180.0, 300.0, 350.0]
+    )
     arr = np.arange(ill.size, dtype=np.float64).reshape((ill.nlat, ill.nlon))
     _, sub_grid = crop_area(arr, (40.0, 10.0, -15.0, 200.0), grid=ill, return_grid=True)
     assert is_irregular_latlon_grid(sub_grid)
 
-    _, shifted_grid = shift_longitude(arr, convention="[-180, 180)", grid=ill, return_grid=True)
+    _, shifted_grid = shift_longitude(
+        arr, convention="[-180, 180)", grid=ill, return_grid=True
+    )
     assert is_irregular_latlon_grid(shifted_grid)
     shifted_obj = shift_longitude(ill, convention="[-180, 180)")
     assert is_irregular_latlon_grid(shifted_obj)
@@ -880,24 +991,43 @@ def test_irregular_ll_attrs_area_shift_and_domain_masks() -> None:
     assert not bool(sv.earth_disk_mask().all())
 
     aea_off = albers_grid(
-        nx=5, ny=5, dx=2_500_000.0, dy=2_500_000.0, x0=-5_000_000.0, y0=-2_000_000.0,
-        lat1=30.0, lat2=60.0, lat0=45.0, lon0=0.0,
+        nx=5,
+        ny=5,
+        dx=2_500_000.0,
+        dy=2_500_000.0,
+        x0=-5_000_000.0,
+        y0=-2_000_000.0,
+        lat1=30.0,
+        lat2=60.0,
+        lat0=45.0,
+        lon0=0.0,
     )
     aea_mask = aea_off.earth_disk_mask()
     assert aea_mask.shape == aea_off.shape
     assert bool(aea_mask.any()) and not bool(aea_mask.all())
-    assert np.array_equal(aea_mask, np.isfinite(aea_off.lat_values()) & np.isfinite(aea_off.lon_values()))
+    assert np.array_equal(
+        aea_mask, np.isfinite(aea_off.lat_values()) & np.isfinite(aea_off.lon_values())
+    )
 
-    laea_off = laea_grid(nx=5, ny=5, dx=5_000_000.0, dy=5_000_000.0, lat0=45.0, lon0=0.0)
+    laea_off = laea_grid(
+        nx=5, ny=5, dx=5_000_000.0, dy=5_000_000.0, lat0=45.0, lon0=0.0
+    )
     laea_mask = laea_off.earth_disk_mask()
     assert laea_mask.shape == laea_off.shape
     assert bool(laea_mask.any()) and not bool(laea_mask.all())
-    assert np.array_equal(laea_mask, np.isfinite(laea_off.lat_values()) & np.isfinite(laea_off.lon_values()))
+    assert np.array_equal(
+        laea_mask,
+        np.isfinite(laea_off.lat_values()) & np.isfinite(laea_off.lon_values()),
+    )
 
     # Spherical-only Mercator/Lambert ignore semi-axes in CF mapping and preserve finite domain mask
-    m_grid = mercator_grid(nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat_ts=20.0, lat0=10.0, lon0=5.0)
+    m_grid = mercator_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, lat_ts=20.0, lat0=10.0, lon0=5.0
+    )
     assert bool(m_grid.earth_disk_mask().all())
-    ps_grid = polar_stereographic_grid(nx=4, ny=4, dx=10_000.0, dy=10_000.0, north_pole=True)
+    ps_grid = polar_stereographic_grid(
+        nx=4, ny=4, dx=10_000.0, dy=10_000.0, north_pole=True
+    )
     assert bool(ps_grid.earth_disk_mask().all())
 
 
@@ -913,9 +1043,22 @@ def test_grid_predicates_and_regrid_accept_json_and_dict_specs() -> None:
 
     assert is_regular_latlon_grid({"grid": [10.0, 10.0]}) is True
     assert is_regular_latlon_grid('{"grid": [10.0, 10.0]}') is True
-    assert is_irregular_latlon_grid(json.dumps({"type": "irregular_ll", "latitudes": [0.0, 1.0], "longitudes": [0.0, 1.0]})) is True
+    assert (
+        is_irregular_latlon_grid(
+            json.dumps(
+                {
+                    "type": "irregular_ll",
+                    "latitudes": [0.0, 1.0],
+                    "longitudes": [0.0, 1.0],
+                }
+            )
+        )
+        is True
+    )
 
     xr = pytest.importorskip("xarray")
     da_hp = xr.DataArray(np.ones((192,), dtype=np.float64), dims=("values",))
-    out = regrid(da_hp, source_grid=hp_json, target_grid={"grid": [10.0, 10.0]}, method="nearest")
+    out = regrid(
+        da_hp, source_grid=hp_json, target_grid={"grid": [10.0, 10.0]}, method="nearest"
+    )
     assert out.shape == (18, 36)

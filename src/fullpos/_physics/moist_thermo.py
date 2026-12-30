@@ -310,7 +310,9 @@ def diagnose_cuadjtq(
     )
     if keep_attrs:
         _set_da_attrs(t_adj, {"units": "K", "long_name": "Adjusted temperature"})
-        _set_da_attrs(q_adj, {"units": "kg kg-1", "long_name": "Adjusted specific humidity"})
+        _set_da_attrs(
+            q_adj, {"units": "kg kg-1", "long_name": "Adjusted specific humidity"}
+        )
     return t_adj, q_adj
 
 
@@ -407,8 +409,12 @@ def diagnose_lcl(
         output_units=("Pa", "K"),
     )
     if keep_attrs:
-        _set_da_attrs(p_lcl, {"units": "Pa", "long_name": "Lifting condensation level pressure"})
-        _set_da_attrs(t_lcl, {"units": "K", "long_name": "Lifting condensation level temperature"})
+        _set_da_attrs(
+            p_lcl, {"units": "Pa", "long_name": "Lifting condensation level pressure"}
+        )
+        _set_da_attrs(
+            t_lcl, {"units": "K", "long_name": "Lifting condensation level temperature"}
+        )
     return p_lcl, t_lcl
 
 

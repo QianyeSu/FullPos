@@ -154,7 +154,9 @@ def test_import_fullpos_stays_lazy_and_io_free() -> None:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    env["PYTHONPATH"] = (
+        f"{repo_src}{os.pathsep}{existing}" if existing else str(repo_src)
+    )
     code = """
 import sys
 import fullpos
@@ -185,7 +187,9 @@ assert not grid_utils_blocked, f"unexpected eager imports in _grid_utils: {grid_
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
-def test_clear_grid_grib_attrs_strips_stale_geometry_and_preserves_field_metadata() -> None:
+def test_clear_grid_grib_attrs_strips_stale_geometry_and_preserves_field_metadata() -> (
+    None
+):
     stale = _stale_source_grib_attrs()
     cleaned = clear_grid_grib_attrs(stale)
 
@@ -246,10 +250,14 @@ def test_is_grid_mapping_coord_detection() -> None:
     assert is_grid_mapping_coord("crs_1", crs_wkt) is True
     assert is_grid_mapping_coord("spatial_ref", crs_sr) is True
     assert is_grid_mapping_coord("my_crs", crs_custom) is False
-    assert is_grid_mapping_coord("my_crs", crs_custom, referenced_names={"my_crs"}) is True
+    assert (
+        is_grid_mapping_coord("my_crs", crs_custom, referenced_names={"my_crs"}) is True
+    )
     assert is_grid_mapping_coord("time", scalar_time, referenced_names={"crs"}) is False
     assert is_grid_mapping_coord("step", scalar_step, referenced_names={"crs"}) is False
-    assert is_grid_mapping_coord("level", scalar_level, referenced_names={"crs"}) is False
+    assert (
+        is_grid_mapping_coord("level", scalar_level, referenced_names={"crs"}) is False
+    )
     assert is_grid_mapping_coord("x", coord_1d, referenced_names={"x"}) is False
 
 
@@ -352,7 +360,9 @@ def test_update_target_grid_attrs_all_grid_families() -> None:
         assert stale_key not in out_o8
 
     # 2. Classic reduced Gaussian N8
-    pl_n8 = np.array([16, 20, 24, 28, 32, 32, 32, 32, 32, 32, 32, 32, 28, 24, 20, 16], dtype=np.int64)
+    pl_n8 = np.array(
+        [16, 20, 24, 28, 32, 32, 32, 32, 32, 32, 32, 32, 28, 24, 20, 16], dtype=np.int64
+    )
     n8 = classic_reduced_grid_from_pl(8, pl_n8)
     out_n8 = update_target_grid_attrs(stale, n8)
     assert out_n8["GRIB_gridType"] == "reduced_gg"
@@ -400,7 +410,9 @@ def test_update_target_grid_attrs_all_grid_families() -> None:
     assert "GRIB_pl" not in out_h4
 
     # 6. Projected grids (Lambert, Mercator, Polar Stereographic, Rotated LL)
-    lcc = lambert_conformal_grid(nx=6, ny=5, dx=25_000.0, dy=25_000.0, lat1=30.0, lat2=60.0, lon0=10.0)
+    lcc = lambert_conformal_grid(
+        nx=6, ny=5, dx=25_000.0, dy=25_000.0, lat1=30.0, lat2=60.0, lon0=10.0
+    )
     out_lcc = update_target_grid_attrs(stale, lcc)
     assert out_lcc["GRIB_gridType"] == "lambert"
     assert out_lcc["GRIB_LaDInDegrees"] == pytest.approx(45.0)
@@ -450,7 +462,12 @@ def test_regrid_attr_helpers_clear_stale_source_bounds() -> None:
     assert "GRIB_Ny" not in spec_attrs
 
     horiz_attrs = _horizontal_output_attrs(
-        stale, source_grid=o16, target_grid=o8, method="bilinear", chunks=None, keep_attrs=True
+        stale,
+        source_grid=o16,
+        target_grid=o8,
+        method="bilinear",
+        chunks=None,
+        keep_attrs=True,
     )
     _assert_preserved_non_grid_attrs(horiz_attrs)
     assert horiz_attrs["GRIB_gridType"] == "reduced_gg"
@@ -481,7 +498,9 @@ def test_regrid_attr_helpers_clear_stale_source_bounds() -> None:
     _assert_preserved_non_grid_attrs(wrapped.attrs)
     assert wrapped.attrs["GRIB_gridType"] == "regular_ll"
     assert wrapped.attrs["GRIB_Ny"] == ll30.nlat
-    assert wrapped.attrs["GRIB_latitudeOfFirstGridPointInDegrees"] == pytest.approx(75.0)
+    assert wrapped.attrs["GRIB_latitudeOfFirstGridPointInDegrees"] == pytest.approx(
+        75.0
+    )
     assert "GRIB_pl" not in wrapped.attrs
     assert "GRIB_N" not in wrapped.attrs
 
@@ -493,17 +512,26 @@ def test_gribx_roundtrip_toy_grids_from_to_grib_attrs(tmp_path: Path) -> None:
     f8 = parse_grid("F8")
     f8_lats = gaussian_latitudes(f8.nlat)
     f8_lons = regular_longitudes(f8.work_nlon)
-    f8_vals = 260.0 + np.arange(f8.size, dtype=np.float64).reshape(f8.nlat, f8.work_nlon) * 0.05
+    f8_vals = (
+        260.0
+        + np.arange(f8.size, dtype=np.float64).reshape(f8.nlat, f8.work_nlon) * 0.05
+    )
     da_f8 = xr.DataArray(
         f8_vals,
         dims=("latitude", "longitude"),
         coords={"latitude": f8_lats, "longitude": f8_lons},
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **f8.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **f8.to_grib_attrs(),
+        },
     )
     f8_path = tmp_path / "f8.grib2"
     gribx.to_grib(da_f8, f8_path, packing="ieee", precision=2, no_warn=True)
-    ds_f8 = xr.open_dataset(f8_path, engine="gribx", backend_kwargs={"values_dtype": np.float64})
+    ds_f8 = xr.open_dataset(
+        f8_path, engine="gribx", backend_kwargs={"values_dtype": np.float64}
+    )
     assert ds_f8["t"].attrs["GRIB_gridType"] == "regular_gg"
     assert ds_f8["t"].attrs["GRIB_N"] == 8
     np.testing.assert_array_equal(ds_f8["t"].values, f8_vals)
@@ -523,7 +551,11 @@ def test_gribx_roundtrip_toy_grids_from_to_grib_attrs(tmp_path: Path) -> None:
             "longitude": ("values", o8_lons),
         },
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **o8.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **o8.to_grib_attrs(),
+        },
     )
     o8_path = tmp_path / "o8.grib2"
     gribx.to_grib(da_o8, o8_path, packing="ieee", precision=2, no_warn=True)
@@ -536,7 +568,9 @@ def test_gribx_roundtrip_toy_grids_from_to_grib_attrs(tmp_path: Path) -> None:
     assert spec_o8["lat_first"] == pytest.approx(float(o8_lats[0]), abs=1e-4)
     assert spec_o8["lat_last"] == pytest.approx(float(o8_lats[-1]), abs=1e-4)
     assert spec_o8["lon_last"] == pytest.approx(360.0 - 360.0 / max(o8.pl), abs=1e-4)
-    ds_o8 = xr.open_dataset(o8_path, engine="gribx", backend_kwargs={"values_dtype": np.float64})
+    ds_o8 = xr.open_dataset(
+        o8_path, engine="gribx", backend_kwargs={"values_dtype": np.float64}
+    )
     np.testing.assert_array_equal(ds_o8["t"].values, o8_vals)
 
     # 2b. Classic reduced Gaussian N8 with stale O16 source attrs stripped before write
@@ -548,7 +582,11 @@ def test_gribx_roundtrip_toy_grids_from_to_grib_attrs(tmp_path: Path) -> None:
     n8_lons = np.concatenate([regular_longitudes(int(n)) for n in pl_n8])
     n8_vals = 265.0 + np.linspace(0.0, 5.0, n8.size, dtype=np.float64)
     n8_attrs = update_target_grid_attrs(
-        {**_stale_source_grib_attrs(), "GRIB_shortName": "t", "GRIB_typeOfLevel": "surface"},
+        {
+            **_stale_source_grib_attrs(),
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+        },
         n8,
     )
     da_n8 = xr.DataArray(
@@ -571,23 +609,36 @@ def test_gribx_roundtrip_toy_grids_from_to_grib_attrs(tmp_path: Path) -> None:
     assert list(spec_n8["pl"]) == pl_n8.tolist()
     assert spec_n8["lat_first"] == pytest.approx(float(n8_lats[0]), abs=1e-4)
     assert spec_n8["lat_last"] == pytest.approx(float(n8_lats[-1]), abs=1e-4)
-    assert spec_n8["lon_last"] == pytest.approx(360.0 - 360.0 / int(pl_n8.max()), abs=1e-4)
-    ds_n8 = xr.open_dataset(n8_path, engine="gribx", backend_kwargs={"values_dtype": np.float64})
+    assert spec_n8["lon_last"] == pytest.approx(
+        360.0 - 360.0 / int(pl_n8.max()), abs=1e-4
+    )
+    ds_n8 = xr.open_dataset(
+        n8_path, engine="gribx", backend_kwargs={"values_dtype": np.float64}
+    )
     np.testing.assert_array_equal(ds_n8["t"].values, n8_vals)
 
     # 3. Regular lat/lon LL30.0
     ll30 = regular_latlon_grid(resolution=30.0)
-    ll_vals = 280.0 + np.arange(ll30.size, dtype=np.float64).reshape(ll30.nlat, ll30.nlon) * 0.1
+    ll_vals = (
+        280.0
+        + np.arange(ll30.size, dtype=np.float64).reshape(ll30.nlat, ll30.nlon) * 0.1
+    )
     da_ll = xr.DataArray(
         ll_vals,
         dims=("latitude", "longitude"),
         coords={"latitude": ll30.lat_values(), "longitude": ll30.lon_values()},
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **ll30.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **ll30.to_grib_attrs(),
+        },
     )
     ll_path = tmp_path / "ll30.grib2"
     gribx.to_grib(da_ll, ll_path, packing="ieee", precision=2, no_warn=True)
-    ds_ll = xr.open_dataset(ll_path, engine="gribx", backend_kwargs={"values_dtype": np.float64})
+    ds_ll = xr.open_dataset(
+        ll_path, engine="gribx", backend_kwargs={"values_dtype": np.float64}
+    )
     assert ds_ll["t"].attrs["GRIB_gridType"] == "regular_ll"
     np.testing.assert_array_equal(ds_ll["t"].values, ll_vals)
 
@@ -600,7 +651,11 @@ def test_gribx_roundtrip_toy_grids_from_to_grib_attrs(tmp_path: Path) -> None:
             dims=("values",),
             coords={"values": np.arange(hp.npoints)},
             name="t",
-            attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **hp.to_grib_attrs()},
+            attrs={
+                "GRIB_shortName": "t",
+                "GRIB_typeOfLevel": "surface",
+                **hp.to_grib_attrs(),
+            },
         )
         hp_path = tmp_path / f"hp_{order}.grib2"
         gribx.to_grib(da_hp, hp_path, packing="ieee", precision=2, no_warn=True)
@@ -618,13 +673,19 @@ def test_gribx_roundtrip_toy_grids_from_to_grib_attrs(tmp_path: Path) -> None:
     rot = rotated_latlon_grid(
         nx=6, ny=5, dlat=2.0, dlon=2.0, south_pole_lat=-35.0, south_pole_lon=15.0
     )
-    rot_vals = 275.0 + np.arange(rot.size, dtype=np.float64).reshape(rot.ny, rot.nx) * 0.2
+    rot_vals = (
+        275.0 + np.arange(rot.size, dtype=np.float64).reshape(rot.ny, rot.nx) * 0.2
+    )
     da_rot = xr.DataArray(
         rot_vals,
         dims=("y", "x"),
         coords={"y": rot.y_values(), "x": rot.x_values()},
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **rot.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **rot.to_grib_attrs(),
+        },
     )
     rot_path = tmp_path / "rot.grib2"
     gribx.to_grib(da_rot, rot_path, packing="ieee", precision=2, no_warn=True)
@@ -635,21 +696,32 @@ def test_gribx_roundtrip_toy_grids_from_to_grib_attrs(tmp_path: Path) -> None:
     assert spec_rot["lat_last"] == pytest.approx(4.0, abs=1e-4)
     assert spec_rot["lon_first"] == pytest.approx(355.0, abs=1e-4)
     assert spec_rot["lon_last"] == pytest.approx(5.0, abs=1e-4)
-    ds_rot = xr.open_dataset(rot_path, engine="gribx", backend_kwargs={"values_dtype": np.float64})
+    ds_rot = xr.open_dataset(
+        rot_path, engine="gribx", backend_kwargs={"values_dtype": np.float64}
+    )
     np.testing.assert_array_equal(ds_rot["t"].values, rot_vals)
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
-def test_fullpos_regrid_to_gribx_roundtrip_clears_stale_section3_bounds(tmp_path: Path) -> None:
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+def test_fullpos_regrid_to_gribx_roundtrip_clears_stale_section3_bounds(
+    tmp_path: Path,
+) -> None:
     gribx = pytest.importorskip("gribx")
     from fullpos import conservative_interpolate, horizontal_interpolate, regrid
 
     # Build a real gribx-encoded O16 GRIB2 source file so input carries authentic O16 Section 3 attrs
     o16 = parse_grid("O16")
     assert o16.pl is not None
-    o16_lats = np.repeat(gaussian_latitudes(o16.nlat), np.asarray(o16.pl, dtype=np.int64))
+    o16_lats = np.repeat(
+        gaussian_latitudes(o16.nlat), np.asarray(o16.pl, dtype=np.int64)
+    )
     o16_lons = np.concatenate([regular_longitudes(int(n)) for n in o16.pl])
-    o16_vals = 280.0 + 10.0 * np.cos(np.deg2rad(o16_lats)) + 2.0 * np.sin(np.deg2rad(o16_lons))
+    o16_vals = (
+        280.0 + 10.0 * np.cos(np.deg2rad(o16_lats)) + 2.0 * np.sin(np.deg2rad(o16_lons))
+    )
     src_da = xr.DataArray(
         o16_vals,
         dims=("values",),
@@ -659,7 +731,11 @@ def test_fullpos_regrid_to_gribx_roundtrip_clears_stale_section3_bounds(tmp_path
             "longitude": ("values", o16_lons),
         },
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **o16.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **o16.to_grib_attrs(),
+        },
     )
     src_path = tmp_path / "src_o16.grib2"
     gribx.to_grib(src_da, src_path, packing="ieee", precision=2, no_warn=True)
@@ -748,12 +824,25 @@ def test_fullpos_regrid_to_gribx_roundtrip_clears_stale_section3_bounds(tmp_path
             lambert_conformal_grid(
                 nx=5, ny=4, dx=25_000.0, dy=25_000.0, lat1=35.0, lat2=55.0, lon0=10.0
             ),
-            mercator_grid(nx=5, ny=4, dx=25_000.0, dy=25_000.0, lat_ts=20.0, lat0=20.0, lon0=10.0),
+            mercator_grid(
+                nx=5, ny=4, dx=25_000.0, dy=25_000.0, lat_ts=20.0, lat0=20.0, lon0=10.0
+            ),
             polar_stereographic_grid(
-                nx=5, ny=4, dx=25_000.0, dy=25_000.0, north_pole=True, lat_ts=60.0, lon0=10.0
+                nx=5,
+                ny=4,
+                dx=25_000.0,
+                dy=25_000.0,
+                north_pole=True,
+                lat_ts=60.0,
+                lon0=10.0,
             ),
             rotated_latlon_grid(
-                nx=5, ny=4, dlat=2.0, dlon=2.0, south_pole_lat=-35.0, south_pole_lon=15.0
+                nx=5,
+                ny=4,
+                dlat=2.0,
+                dlon=2.0,
+                south_pole_lat=-35.0,
+                south_pole_lon=15.0,
             ),
         ]
         for grid in proj_grids:
@@ -761,11 +850,16 @@ def test_fullpos_regrid_to_gribx_roundtrip_clears_stale_section3_bounds(tmp_path
                 src_loaded, target_grid=grid, method="bilinear", keep_attrs=True
             )
             proj_path = tmp_path / f"out_{grid.projection}.grib2"
-            gribx.to_grib(out_proj, proj_path, packing="ieee", precision=2, no_warn=True)
+            gribx.to_grib(
+                out_proj, proj_path, packing="ieee", precision=2, no_warn=True
+            )
             rt_proj = xr.open_dataset(
                 proj_path, engine="gribx", backend_kwargs={"values_dtype": np.float64}
             )
-            assert rt_proj["t"].attrs["GRIB_gridType"] == grid.to_grib_attrs()["GRIB_gridType"]
+            assert (
+                rt_proj["t"].attrs["GRIB_gridType"]
+                == grid.to_grib_attrs()["GRIB_gridType"]
+            )
             np.testing.assert_array_equal(rt_proj["t"].values, out_proj.values)
 
     # 6. NaN / bitmap round-trip on masked surface output (gribx>=0.4.0 exposes GRIB_bitmapPresent)
@@ -773,7 +867,9 @@ def test_fullpos_regrid_to_gribx_roundtrip_clears_stale_section3_bounds(tmp_path
         masked_vals = o16_vals.copy()
         masked_vals[::5] = np.nan
         masked_da = src_loaded.copy(data=masked_vals)
-        out_masked = regrid(masked_da, target_grid="F8", method="masked", keep_attrs=True)
+        out_masked = regrid(
+            masked_da, target_grid="F8", method="masked", keep_attrs=True
+        )
         out_masked_vals = out_masked.values.copy()
         out_masked_vals[0, 0] = np.nan
         out_masked = out_masked.copy(data=out_masked_vals)
@@ -788,13 +884,22 @@ def test_fullpos_regrid_to_gribx_roundtrip_clears_stale_section3_bounds(tmp_path
             },
         )
         assert rt_bm["t"].attrs.get("GRIB_bitmapPresent") == 1
-        assert rt_bm["t"].attrs.get("GRIB_numberOfMissing") == int(np.isnan(out_masked.values).sum())
-        np.testing.assert_array_equal(np.isnan(rt_bm["t"].values), np.isnan(out_masked.values))
+        assert rt_bm["t"].attrs.get("GRIB_numberOfMissing") == int(
+            np.isnan(out_masked.values).sum()
+        )
+        np.testing.assert_array_equal(
+            np.isnan(rt_bm["t"].values), np.isnan(out_masked.values)
+        )
         finite = np.isfinite(out_masked.values)
-        np.testing.assert_array_equal(rt_bm["t"].values[finite], out_masked.values[finite])
+        np.testing.assert_array_equal(
+            rt_bm["t"].values[finite], out_masked.values[finite]
+        )
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_horizontal_regrid_strips_cf_grid_mapping_and_preserves_scalars() -> None:
     from fullpos import (
         bandpass_spectral_filter,
@@ -928,7 +1033,9 @@ def test_horizontal_regrid_strips_cf_grid_mapping_and_preserves_scalars() -> Non
         assert "grid_mapping" not in var.attrs
         assert "crs_wkt" not in var.attrs
         assert "spatial_ref" not in var.attrs
-        assert var.attrs["GRIB_missingValue"] == pytest.approx(float(np.finfo(np.float32).max))
+        assert var.attrs["GRIB_missingValue"] == pytest.approx(
+            float(np.finfo(np.float32).max)
+        )
         assert var.attrs["units"] == "K"
         for name in scalar_coords:
             assert name in obj.coords
@@ -954,8 +1061,16 @@ def test_horizontal_regrid_strips_cf_grid_mapping_and_preserves_scalars() -> Non
     lcc = lambert_conformal_grid(
         nx=5, ny=4, dx=25_000.0, dy=25_000.0, lat1=35.0, lat2=55.0, lon0=10.0
     )
-    _assert_hygiene(horizontal_interpolate(da_f8, target_grid=lcc, method="bilinear", keep_attrs=True))
-    _assert_hygiene(horizontal_interpolate(ds_f8, target_grid=lcc, method="bilinear", keep_attrs=True))
+    _assert_hygiene(
+        horizontal_interpolate(
+            da_f8, target_grid=lcc, method="bilinear", keep_attrs=True
+        )
+    )
+    _assert_hygiene(
+        horizontal_interpolate(
+            ds_f8, target_grid=lcc, method="bilinear", keep_attrs=True
+        )
+    )
 
     # 6. Unstructured / KNN (rotated ProjectedGrid -> LL30.0 & F8 -> UnstructuredGrid)
     rot = rotated_latlon_grid(
@@ -990,9 +1105,19 @@ def test_horizontal_regrid_strips_cf_grid_mapping_and_preserves_scalars() -> Non
         attrs={"grid_mapping": "crs"},
     )
     ug = unstructured_grid(np.array([0.0, 15.0, -15.0]), np.array([10.0, 20.0, 30.0]))
-    _assert_hygiene(knn_interpolate(da_rot, source_grid=rot, target_grid="LL30.0", k=4, keep_attrs=True))
-    _assert_hygiene(knn_interpolate(ds_rot, source_grid=rot, target_grid="LL30.0", k=4, keep_attrs=True))
-    _assert_hygiene(knn_interpolate(da_f8, source_grid="F8", target_grid=ug, k=4, keep_attrs=True))
+    _assert_hygiene(
+        knn_interpolate(
+            da_rot, source_grid=rot, target_grid="LL30.0", k=4, keep_attrs=True
+        )
+    )
+    _assert_hygiene(
+        knn_interpolate(
+            ds_rot, source_grid=rot, target_grid="LL30.0", k=4, keep_attrs=True
+        )
+    )
+    _assert_hygiene(
+        knn_interpolate(da_f8, source_grid="F8", target_grid=ug, k=4, keep_attrs=True)
+    )
 
     # 7. Masked surface regridding (method="masked" & masked_surface_interpolate)
     _assert_hygiene(regrid(da_o8, target_grid="F8", method="masked", keep_attrs=True))
@@ -1028,7 +1153,9 @@ def test_horizontal_regrid_strips_cf_grid_mapping_and_preserves_scalars() -> Non
     assert "crs" in ces_da.coords
     assert ces_da.attrs["grid_mapping"] == "crs"
 
-    bp_da = bandpass_spectral_filter(da_o8, grid="O8", ntrunc=4, min_n=1, max_n=3, keep_attrs=True)
+    bp_da = bandpass_spectral_filter(
+        da_o8, grid="O8", ntrunc=4, min_n=1, max_n=3, keep_attrs=True
+    )
     assert "crs" in bp_da.coords
     assert bp_da.attrs["grid_mapping"] == "crs"
 
@@ -1075,7 +1202,10 @@ def test_horizontal_regrid_strips_cf_grid_mapping_and_preserves_scalars() -> Non
 
 def _require_gribx_v050():
     gribx = pytest.importorskip("gribx")
-    if _gribx_version_tuple(gribx) < (0, 5, 0) or getattr(gribx, "GribWriter", None) is None:
+    if (
+        _gribx_version_tuple(gribx) < (0, 5, 0)
+        or getattr(gribx, "GribWriter", None) is None
+    ):
         pytest.skip("requires gribx>=0.5.0")
     return gribx
 
@@ -1085,7 +1215,9 @@ def _write_toy_o8_and_f8_grib2(gribx, tmp_path: Path) -> tuple[Path, Path]:
     assert o8.pl is not None
     o8_lats = np.repeat(gaussian_latitudes(o8.nlat), np.asarray(o8.pl, dtype=np.int64))
     o8_lons = np.concatenate([regular_longitudes(int(n)) for n in o8.pl])
-    o8_vals = 280.0 + 8.0 * np.cos(np.deg2rad(o8_lats)) + 1.5 * np.sin(np.deg2rad(o8_lons))
+    o8_vals = (
+        280.0 + 8.0 * np.cos(np.deg2rad(o8_lats)) + 1.5 * np.sin(np.deg2rad(o8_lons))
+    )
     da_o8 = xr.DataArray(
         o8_vals,
         dims=("values",),
@@ -1095,7 +1227,11 @@ def _write_toy_o8_and_f8_grib2(gribx, tmp_path: Path) -> tuple[Path, Path]:
             "longitude": ("values", o8_lons),
         },
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **o8.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **o8.to_grib_attrs(),
+        },
     )
     o8_path = tmp_path / "src_o8.grib2"
     gribx.to_grib(da_o8, o8_path, packing="ieee", precision=2, no_warn=True)
@@ -1113,15 +1249,24 @@ def _write_toy_o8_and_f8_grib2(gribx, tmp_path: Path) -> tuple[Path, Path]:
         dims=("latitude", "longitude"),
         coords={"latitude": f8_lats, "longitude": f8_lons},
         name="t",
-        attrs={"GRIB_shortName": "t", "GRIB_typeOfLevel": "surface", **f8.to_grib_attrs()},
+        attrs={
+            "GRIB_shortName": "t",
+            "GRIB_typeOfLevel": "surface",
+            **f8.to_grib_attrs(),
+        },
     )
     f8_path = tmp_path / "src_f8.grib2"
     gribx.to_grib(da_f8, f8_path, packing="ieee", precision=2, no_warn=True)
     return o8_path, f8_path
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
-def test_gribx_v050_cf_grid_mapping_and_streaming_writer_roundtrip(tmp_path: Path) -> None:
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
+def test_gribx_v050_cf_grid_mapping_and_streaming_writer_roundtrip(
+    tmp_path: Path,
+) -> None:
     gribx = _require_gribx_v050()
     from fullpos import horizontal_interpolate, regrid
 
@@ -1151,8 +1296,18 @@ def test_gribx_v050_cf_grid_mapping_and_streaming_writer_roundtrip(tmp_path: Pat
     )
 
     cases = [
-        ("o8_to_f8", regrid(src_o8, target_grid="F8", keep_attrs=True), "latitude_longitude", {}),
-        ("f8_to_ll30", regrid(src_f8, target_grid="LL30.0", keep_attrs=True), "latitude_longitude", {}),
+        (
+            "o8_to_f8",
+            regrid(src_o8, target_grid="F8", keep_attrs=True),
+            "latitude_longitude",
+            {},
+        ),
+        (
+            "f8_to_ll30",
+            regrid(src_f8, target_grid="LL30.0", keep_attrs=True),
+            "latitude_longitude",
+            {},
+        ),
         (
             "f8_to_h4",
             regrid(src_f8, target_grid="H4", keep_attrs=True),
@@ -1161,13 +1316,17 @@ def test_gribx_v050_cf_grid_mapping_and_streaming_writer_roundtrip(tmp_path: Pat
         ),
         (
             "f8_to_lcc",
-            horizontal_interpolate(src_f8, target_grid=lcc, method="bilinear", keep_attrs=True),
+            horizontal_interpolate(
+                src_f8, target_grid=lcc, method="bilinear", keep_attrs=True
+            ),
             "lambert_conformal_conic",
             {},
         ),
         (
             "f8_to_rot",
-            horizontal_interpolate(src_f8, target_grid=rot, method="bilinear", keep_attrs=True),
+            horizontal_interpolate(
+                src_f8, target_grid=rot, method="bilinear", keep_attrs=True
+            ),
             "rotated_latitude_longitude",
             {},
         ),
@@ -1177,17 +1336,23 @@ def test_gribx_v050_cf_grid_mapping_and_streaming_writer_roundtrip(tmp_path: Pat
         src_ref = src_o8 if label.startswith("o8_") else src_f8
         # Stale source CRS coordinate and grid_mapping attr must be stripped
         assert "crs" not in out_da.coords, f"{label} leaked stale source crs coord"
-        assert "grid_mapping" not in out_da.attrs, f"{label} leaked stale grid_mapping attr"
+        assert "grid_mapping" not in out_da.attrs, (
+            f"{label} leaked stale grid_mapping attr"
+        )
         for keep_scalar in ("time", "step", "valid_time", "surface"):
             if keep_scalar in src_ref.coords:
-                assert keep_scalar in out_da.coords, f"{label} dropped scalar coord {keep_scalar}"
+                assert keep_scalar in out_da.coords, (
+                    f"{label} dropped scalar coord {keep_scalar}"
+                )
 
         # Round-trip via gribx.to_grib AND streaming gribx.GribWriter
         to_grib_path = tmp_path / f"{label}_to_grib.grib2"
         gribx.to_grib(out_da, to_grib_path, packing="ieee", precision=2, no_warn=True)
 
         stream_path = tmp_path / f"{label}_stream.grib2"
-        with gribx.GribWriter(stream_path, packing="ieee", precision=2, no_warn=True) as writer:
+        with gribx.GribWriter(
+            stream_path, packing="ieee", precision=2, no_warn=True
+        ) as writer:
             writer.write_array(out_da)
 
         for written in (to_grib_path, stream_path):
@@ -1208,7 +1373,10 @@ def test_gribx_v050_cf_grid_mapping_and_streaming_writer_roundtrip(tmp_path: Pat
             assert max_abs == 0.0, f"{label} ({written.name}) max_abs={max_abs}"
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_gribx_v050_compressed_gz_read_regrid_roundtrip(tmp_path: Path) -> None:
     gribx = _require_gribx_v050()
     from fullpos import regrid
@@ -1230,7 +1398,9 @@ def test_gribx_v050_compressed_gz_read_regrid_roundtrip(tmp_path: Path) -> None:
     assert "grid_mapping" not in out_f8.attrs
 
     out_path = tmp_path / "from_gz_f8.grib2"
-    with gribx.GribWriter(out_path, packing="ieee", precision=2, no_warn=True) as writer:
+    with gribx.GribWriter(
+        out_path, packing="ieee", precision=2, no_warn=True
+    ) as writer:
         writer.write_array(out_f8)
     rt = xr.open_dataset(
         out_path,
@@ -1244,7 +1414,10 @@ def test_gribx_v050_compressed_gz_read_regrid_roundtrip(tmp_path: Path) -> None:
     assert float(np.max(np.abs(rt_t.values - out_f8.values))) == 0.0
 
 
-@pytest.mark.skipif(not _has_native_backend(), reason="compiled fullpos._fullpos_rs extension not available")
+@pytest.mark.skipif(
+    not _has_native_backend(),
+    reason="compiled fullpos._fullpos_rs extension not available",
+)
 def test_gribx_v050_missing_value_and_masked_surface_roundtrip(tmp_path: Path) -> None:
     gribx = _require_gribx_v050()
     from fullpos import regrid
@@ -1285,7 +1458,9 @@ def test_gribx_v050_missing_value_and_masked_surface_roundtrip(tmp_path: Path) -
     )
     rt_t = rt["t"].load()
     assert rt_t.attrs.get("GRIB_bitmapPresent") == 1
-    assert rt_t.attrs.get("GRIB_numberOfMissing") == int(np.isnan(out_masked.values).sum())
+    assert rt_t.attrs.get("GRIB_numberOfMissing") == int(
+        np.isnan(out_masked.values).sum()
+    )
     assert rt_t.attrs.get("GRIB_missingValue") == pytest.approx(f32_max)
     assert rt_t.coords["crs"].attrs["grid_mapping_name"] == "latitude_longitude"
     np.testing.assert_array_equal(np.isnan(rt_t.values), np.isnan(out_masked.values))

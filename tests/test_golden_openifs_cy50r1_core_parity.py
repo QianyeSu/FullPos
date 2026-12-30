@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -22,7 +21,9 @@ def _has_vfe_native() -> bool:
         import fullpos._fullpos_rs as rs
     except ImportError:
         return False
-    return all(hasattr(rs, name) for name in ("VfeConfig", "vfe_verderfe", "vfe_verints"))
+    return all(
+        hasattr(rs, name) for name in ("VfeConfig", "vfe_verderfe", "vfe_verints")
+    )
 
 
 def _has_pos_refl_native() -> bool:
@@ -36,7 +37,7 @@ def _has_pos_refl_native() -> bool:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(CORE_FIXTURE_PATH)["cases"]
 
@@ -139,7 +140,9 @@ def test_verderfe_xarray_and_dask_cy50r1_golden_parity() -> None:
     )
 
     pin_dask = pin_da.copy(data=da.from_array(pin_np, chunks=(-1, 2)))
-    out_dask = pin_dask.fp.verderfe(delph_da, rdelpf_da, deta_ratio, half_level_dim="half_level")
+    out_dask = pin_dask.fp.verderfe(
+        delph_da, rdelpf_da, deta_ratio, half_level_dim="half_level"
+    )
     assert hasattr(out_dask.data, "dask")
     np.testing.assert_allclose(
         out_dask.compute().values,
@@ -202,8 +205,14 @@ def test_verints_xarray_and_dask_cy50r1_golden_parity() -> None:
 @pytest.mark.parametrize("dtype", [np.float64, np.float32], ids=["f64", "f32"])
 def test_reflectivity_gpprs0d_and_sim_ref_max_cy50r1_golden_parity(dtype: Any) -> None:
     if not _has_pos_refl_native():
-        pytest.skip("native extension does not expose CY50R1 reflectivity/clipping symbols")
-    from fullpos import clip_physical_fields, diagnose_sim_ref_max, diagnose_simulated_reflectivity
+        pytest.skip(
+            "native extension does not expose CY50R1 reflectivity/clipping symbols"
+        )
+    from fullpos import (
+        clip_physical_fields,
+        diagnose_sim_ref_max,
+        diagnose_simulated_reflectivity,
+    )
 
     case = _load_cases()["reflectivity_fphor12"]
     dt = np.dtype(dtype)
@@ -224,10 +233,16 @@ def test_reflectivity_gpprs0d_and_sim_ref_max_cy50r1_golden_parity(dtype: Any) -
     assert res["simr"].dtype == dt
     assert res["sredb"].dtype == dt
     np.testing.assert_allclose(
-        res["simr"], _arr(case["golden_sim_mmh"], np.dtype(np.float64)), rtol=rtol, atol=atol
+        res["simr"],
+        _arr(case["golden_sim_mmh"], np.dtype(np.float64)),
+        rtol=rtol,
+        atol=atol,
     )
     np.testing.assert_allclose(
-        res["sredb"], _arr(case["golden_sim_dbz"], np.dtype(np.float64)), rtol=rtol, atol=atol
+        res["sredb"],
+        _arr(case["golden_sim_dbz"], np.dtype(np.float64)),
+        rtol=rtol,
+        atol=atol,
     )
 
     nlev, ncol = int(case["nlev"]), int(case["ncol"])
@@ -287,6 +302,7 @@ def test_reflectivity_gpprs0d_and_sim_ref_max_cy50r1_golden_parity(dtype: Any) -
 def _has_laitlif_native() -> bool:
     try:
         import inspect
+
         import fullpos._fullpos_rs as rs
     except ImportError:
         return False
@@ -326,7 +342,11 @@ def test_laitlif_openifs_cy50r1_golden_parity(dtype: Any) -> None:
                 label = f"comad{int(comad)}_add{int(add)}_2d{int(two_d)}"
                 gold_full = _arr(case["golden"][label], np.dtype(np.float64))
                 expected = gold_full[0] if two_d else gold_full
-                out_buf = (pout_init[0].copy() if two_d else pout_init.copy()) if add else None
+                out_buf = (
+                    (pout_init[0].copy() if two_d else pout_init.copy())
+                    if add
+                    else None
+                )
                 got = interpolate_3d_points(
                     grid_field,
                     qlat,
@@ -346,4 +366,6 @@ def test_laitlif_openifs_cy50r1_golden_parity(dtype: Any) -> None:
                 if add:
                     assert got is out_buf
                 assert got.dtype == dt
-                np.testing.assert_allclose(got, expected, rtol=rtol, atol=atol, err_msg=label)
+                np.testing.assert_allclose(
+                    got, expected, rtol=rtol, atol=atol, err_msg=label
+                )

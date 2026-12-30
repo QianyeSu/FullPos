@@ -9,7 +9,12 @@ import pytest
 import xarray as xr
 
 import fullpos as fp
-from fullpos.grids import gaussian_latitudes, parse_grid, regular_latlon_grid, regular_longitudes
+from fullpos.grids import (
+    gaussian_latitudes,
+    parse_grid,
+    regular_latlon_grid,
+    regular_longitudes,
+)
 from fullpos.interpolation import Regridder, load_weights, regrid, regrid_values
 from fullpos.interpolation.zarr_io import plan_stream_regrid, regrid_zarr, stream_regrid
 
@@ -30,8 +35,12 @@ def test_regridder_space_view_into_and_streaming_parity(
     assert not bool(disk.all())
 
     rng = np.random.default_rng(101)
-    field = rng.normal(260.0, 10.0, size=(2, src_grid.nlat, src_grid.work_nlon)).astype(np.float64)
-    field[:, 0, 0] = 999.0  # North Pole sentinel that must not leak into off-disk corners
+    field = rng.normal(260.0, 10.0, size=(2, src_grid.nlat, src_grid.work_nlon)).astype(
+        np.float64
+    )
+    field[:, 0, 0] = (
+        999.0  # North Pole sentinel that must not leak into off-disk corners
+    )
 
     reg = Regridder(src_grid, tgt_grid, method=method, polar_mode=polar_mode)
     ref = reg.regrid_values(field)
@@ -41,13 +50,25 @@ def test_regridder_space_view_into_and_streaming_parity(
     np.testing.assert_allclose(batched, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
 
     slabs_no_reuse = np.concatenate(
-        [slab.copy() for _, _, slab in reg.iter_regrid_slabs(field, chunk_size=1, reuse_buffer=False)],
+        [
+            slab.copy()
+            for _, _, slab in reg.iter_regrid_slabs(
+                field, chunk_size=1, reuse_buffer=False
+            )
+        ],
         axis=0,
     )
-    np.testing.assert_allclose(slabs_no_reuse, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        slabs_no_reuse, ref, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     slabs_reuse = np.concatenate(
-        [slab.copy() for _, _, slab in reg.iter_regrid_slabs(field, chunk_size=1, reuse_buffer=True)],
+        [
+            slab.copy()
+            for _, _, slab in reg.iter_regrid_slabs(
+                field, chunk_size=1, reuse_buffer=True
+            )
+        ],
         axis=0,
     )
     np.testing.assert_allclose(slabs_reuse, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
@@ -80,8 +101,12 @@ def test_regridder_dask_and_axis_permutation_vector_mask_parity() -> None:
     u_da = da_mod.from_array(u_np, chunks=(2, 18, 36))
     v_da = da_mod.from_array(v_np, chunks=(2, 18, 36))
     u_lazy, v_lazy = reg.apply_vector(u_da, v_da, src_mask=mask_3d)
-    np.testing.assert_allclose(u_lazy.compute(), u_ref, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(v_lazy.compute(), v_ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        u_lazy.compute(), u_ref, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        v_lazy.compute(), v_ref, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # Non-trailing (0, 1), reversed (1, 0), and non-adjacent (0, 2) axes for vector + scalar
     perm_specs = [
@@ -94,8 +119,12 @@ def test_regridder_dask_and_axis_permutation_vector_mask_parity() -> None:
         v_p = np.transpose(v_np, perm)
         m_p = np.transpose(mask_3d, perm)
         uo_e, vo_e = reg.apply_vector(u_p, v_p, src_mask=m_p, axis=axis)
-        np.testing.assert_allclose(uo_e, np.transpose(u_ref, perm), rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(vo_e, np.transpose(v_ref, perm), rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            uo_e, np.transpose(u_ref, perm), rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            vo_e, np.transpose(v_ref, perm), rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
         uo_d, vo_d = reg.apply_vector(
             da_mod.from_array(u_p, chunks="auto"),
@@ -104,27 +133,51 @@ def test_regridder_dask_and_axis_permutation_vector_mask_parity() -> None:
             axis=axis,
         )
         np.testing.assert_allclose(
-            uo_d.compute(), np.transpose(u_ref, perm), rtol=1e-11, atol=1e-12, equal_nan=True
+            uo_d.compute(),
+            np.transpose(u_ref, perm),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
         np.testing.assert_allclose(
-            vo_d.compute(), np.transpose(v_ref, perm), rtol=1e-11, atol=1e-12, equal_nan=True
+            vo_d.compute(),
+            np.transpose(v_ref, perm),
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
         )
 
         # Scalar reversed/non-adjacent parity across eager, batch, lazy, chunked, and _regrid_into
         s_ref = reg.regrid_values(u_np)
         s_p = np.transpose(u_np, perm)
         s_exp = np.transpose(s_ref, perm)
-        np.testing.assert_allclose(reg.regrid_values(s_p, axis=axis), s_exp, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            reg.regrid_values(s_p, axis=axis),
+            s_exp,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
         (s_batch,) = reg.regrid_fields_batch([s_p], axis=axis)
-        np.testing.assert_allclose(s_batch, s_exp, rtol=1e-11, atol=1e-12, equal_nan=True)
-        s_lazy = reg.regrid_values(da_mod.from_array(s_p, chunks="auto"), axis=axis).compute()
-        np.testing.assert_allclose(s_lazy, s_exp, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            s_batch, s_exp, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        s_lazy = reg.regrid_values(
+            da_mod.from_array(s_p, chunks="auto"), axis=axis
+        ).compute()
+        np.testing.assert_allclose(
+            s_lazy, s_exp, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
         s_chunked = reg.apply_chunked(s_p, axis=axis, batch_size=2)
-        np.testing.assert_allclose(s_chunked, s_exp, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            s_chunked, s_exp, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
         into_buf = np.empty((4, *reg.target_shape), dtype=np.float64)
         reg._regrid_into(s_p, out=into_buf, axis=axis)
-        np.testing.assert_allclose(into_buf, s_ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            into_buf, s_ref, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
     # Tied dimensions (4, 4, 4) with non-trailing axis=(0, 1) must still transpose per-field mask
     tied_src = regular_latlon_grid(
@@ -141,16 +194,24 @@ def test_regridder_dask_and_axis_permutation_vector_mask_parity() -> None:
     m_tied = np.ones((4, 4, 4), dtype=bool)
     m_tied[:, :, 0] = False  # Mask k=0 in (lat, lon, k) layout
     u_t_ref, v_t_ref = tied_reg.apply_vector(
-        np.moveaxis(u_tied, 2, 0), np.moveaxis(v_tied, 2, 0), src_mask=np.moveaxis(m_tied, 2, 0)
+        np.moveaxis(u_tied, 2, 0),
+        np.moveaxis(v_tied, 2, 0),
+        src_mask=np.moveaxis(m_tied, 2, 0),
     )
     u_t_ax, v_t_ax = tied_reg.apply_vector(u_tied, v_tied, src_mask=m_tied, axis=(0, 1))
-    np.testing.assert_allclose(u_t_ax, np.moveaxis(u_t_ref, 0, 2), rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(v_t_ax, np.moveaxis(v_t_ref, 0, 2), rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        u_t_ax, np.moveaxis(u_t_ref, 0, 2), rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        v_t_ax, np.moveaxis(v_t_ref, 0, 2), rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
 @pytest.mark.parametrize("method", ["bilinear", "quadratic12", "cubic_qm", "weno"])
 @pytest.mark.parametrize("target_name", ["LL10", "F8"])
-def test_mixed_dtype_batch_and_slab_parity(tmp_path: Path, method: str, target_name: str) -> None:
+def test_mixed_dtype_batch_and_slab_parity(
+    tmp_path: Path, method: str, target_name: str
+) -> None:
     """Mixed float32/float64/int32 fields in regrid_fields_batch and iter_regrid_fields_slabs."""
     reg = Regridder("O16", target_name, method=method)
     if method in {"bilinear", "quadratic12"}:
@@ -170,17 +231,19 @@ def test_mixed_dtype_batch_and_slab_parity(tmp_path: Path, method: str, target_n
 
         out_unchunked = reg.regrid_fields_batch(pair, chunk_size=None)
         out_chunked = reg.regrid_fields_batch(pair, chunk_size=1)
-        for got, exp in zip(out_unchunked, expected):
+        for got, exp in zip(out_unchunked, expected, strict=False):
             assert got.dtype == np.float64
             np.testing.assert_allclose(got, exp, rtol=1e-12, atol=1e-12, equal_nan=True)
-        for got, exp in zip(out_chunked, expected):
+        for got, exp in zip(out_chunked, expected, strict=False):
             assert got.dtype == np.float64
             np.testing.assert_allclose(got, exp, rtol=1e-12, atol=1e-12, equal_nan=True)
 
         if reg_pre is not None:
             out_pre = reg_pre.regrid_fields_batch(pair)
-            for got, p_exp in zip(out_unchunked, out_pre):
-                np.testing.assert_allclose(got, p_exp, rtol=1e-12, atol=1e-12, equal_nan=True)
+            for got, p_exp in zip(out_unchunked, out_pre, strict=False):
+                np.testing.assert_allclose(
+                    got, p_exp, rtol=1e-12, atol=1e-12, equal_nan=True
+                )
 
         for reuse_flag in (True, False):
             slabs = [
@@ -192,7 +255,9 @@ def test_mixed_dtype_batch_and_slab_parity(tmp_path: Path, method: str, target_n
             for idx, exp in enumerate(expected):
                 merged = np.concatenate([sl[idx] for sl in slabs], axis=0)
                 assert merged.dtype == np.float64
-                np.testing.assert_allclose(merged, exp, rtol=1e-12, atol=1e-12, equal_nan=True)
+                np.testing.assert_allclose(
+                    merged, exp, rtol=1e-12, atol=1e-12, equal_nan=True
+                )
 
 
 @pytest.mark.parametrize("method", ["bilinear", "quadratic12", "nearest", "average"])
@@ -221,7 +286,9 @@ def test_regional_regular_latlon_csr_validation_and_global_parity(
     # Global periodic RegularLatLonGrid CSR must match eager interpolation
     global_ll = regular_latlon_grid(resolution=10.0)
     rng = np.random.default_rng(404)
-    field_ok = rng.normal(280.0, 5.0, size=(global_ll.nlat, global_ll.nlon)).astype(np.float64)
+    field_ok = rng.normal(280.0, 5.0, size=(global_ll.nlat, global_ll.nlon)).astype(
+        np.float64
+    )
     reg_ok = Regridder(global_ll, tgt, method=method)
     eager = reg_ok.regrid_values(field_ok)
     fpw_ok = tmp_path / f"ok_{method}.fpw"
@@ -240,7 +307,10 @@ def test_api_dataset_error_propagation_and_kwargs_and_dask_polar_parity() -> Non
     var = xr.DataArray(
         arr,
         dims=("latitude", "longitude"),
-        coords={"latitude": gaussian_latitudes(g.nlat), "longitude": regular_longitudes(g.work_nlon)},
+        coords={
+            "latitude": gaussian_latitudes(g.nlat),
+            "longitude": regular_longitudes(g.work_nlon),
+        },
         attrs={"GRIB_gridType": "regular_gg", "GRIB_N": 8},
     )
     ds = xr.Dataset({"t": var})
@@ -280,7 +350,11 @@ def test_api_dataset_error_propagation_and_kwargs_and_dask_polar_parity() -> Non
     mask[0, :] = False
     mask[3:6, 4:10] = False
     out_e = regrid(
-        var, target_grid="LL10", method="quadratic12", shape_preserving=True, source_mask=mask
+        var,
+        target_grid="LL10",
+        method="quadratic12",
+        shape_preserving=True,
+        source_mask=mask,
     )
     out_d = regrid(
         var.chunk({"latitude": 8}),
@@ -292,14 +366,20 @@ def test_api_dataset_error_propagation_and_kwargs_and_dask_polar_parity() -> Non
     out_reg = Regridder(
         g, "LL10", method="quadratic12", shape_preserving=True, source_mask=mask
     ).regrid_data_array(var)
-    np.testing.assert_allclose(out_e.values, out_d.values, rtol=1e-12, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(out_e.values, out_reg.values, rtol=1e-12, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_e.values, out_d.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_e.values, out_reg.values, rtol=1e-12, atol=1e-12, equal_nan=True
+    )
 
     # Unsupported horiz_pass_kwargs on Healpix must raise TypeError, never silently drop
     with pytest.raises(TypeError):
         regrid(var, target_grid="H8", method="bilinear", source_mask=mask)
     with pytest.raises(TypeError):
-        regrid_values(arr, source_grid="F8", target_grid="H8", method="bilinear", source_mask=mask)
+        regrid_values(
+            arr, source_grid="F8", target_grid="H8", method="bilinear", source_mask=mask
+        )
 
     # 3. Dask polar promotion parity for F8/O16 -> LL10 (without mask)
     for gname in ("F8", "O16"):
@@ -324,7 +404,9 @@ def test_api_dataset_error_propagation_and_kwargs_and_dask_polar_parity() -> Non
             da_dask = da_src.chunk({"latitude": 8})
         e_ll = regrid(da_src, target_grid="LL10", method="bilinear")
         d_ll = regrid(da_dask, target_grid="LL10", method="bilinear").compute()
-        np.testing.assert_allclose(d_ll.values, e_ll.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            d_ll.values, e_ll.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
 
 @pytest.mark.parametrize("zarr_format", [2, 3])
@@ -342,7 +424,12 @@ def test_two_stage_zarr_datetime_cf_and_per_field_mask_parity(
     src_grid = regular_latlon_grid(resolution=10.0)
     tgt_grid = regular_latlon_grid(resolution=15.0)
     times = np.array(
-        ["2020-01-01T00:00", "2020-01-01T06:00", "2020-01-01T12:00", "2020-01-01T18:00"],
+        [
+            "2020-01-01T00:00",
+            "2020-01-01T06:00",
+            "2020-01-01T12:00",
+            "2020-01-01T18:00",
+        ],
         dtype="datetime64[ns]",
     )
     deltas = np.array([0, 6, 12, 24], dtype="timedelta64[h]").astype("timedelta64[ns]")
@@ -407,7 +494,9 @@ def test_two_stage_zarr_datetime_cf_and_per_field_mask_parity(
     assert out["lead_time"].dtype == deltas.dtype
     np.testing.assert_array_equal(out["valid_time"].values, times)
     np.testing.assert_array_equal(out["lead_time"].values, deltas)
-    np.testing.assert_array_equal(out["step_id"].values, np.array([10, 20, 30, 40], dtype=np.int32))
+    np.testing.assert_array_equal(
+        out["step_id"].values, np.array([10, 20, 30, 40], dtype=np.int32)
+    )
     assert z_grp["lead_time"].dtype.kind in ("i", "u")
     with xr.open_dataset(
         dst_store, engine="zarr", decode_timedelta=False, mask_and_scale=False
@@ -415,11 +504,19 @@ def test_two_stage_zarr_datetime_cf_and_per_field_mask_parity(
         assert out_raw["lead_time"].dtype.kind in ("i", "u")
 
     reg = Regridder(src_grid, tgt_grid, method="bilinear")
-    ref_t = Regridder(src_grid, tgt_grid, method="bilinear", src_mask=mask_3d).regrid_data_array(ds["t"])
+    ref_t = Regridder(
+        src_grid, tgt_grid, method="bilinear", src_mask=mask_3d
+    ).regrid_data_array(ds["t"])
     ref_u, ref_v = reg.apply_vector(ds["u"], ds["v"], src_mask=mask_3d)
-    np.testing.assert_allclose(out["t"].values, ref_t.values, rtol=0.0, atol=0.02, equal_nan=True)
-    np.testing.assert_allclose(out["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(out["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out["t"].values, ref_t.values, rtol=0.0, atol=0.02, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # In-memory streaming with per-field NumPy mask and vertical_fn
     out_mem = stream_regrid(
@@ -432,12 +529,20 @@ def test_two_stage_zarr_datetime_cf_and_per_field_mask_parity(
         batch_size=2,
         vertical_fn=lambda c: c.assign_attrs(dict(c.attrs)),
     )
-    np.testing.assert_allclose(out_mem["t"].values, ref_t.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(out_mem["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(out_mem["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_mem["t"].values, ref_t.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_mem["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_mem["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
-def test_scalar_src_mask_stream_regrid_zarr_and_apply_chunked_parity(tmp_path: Path) -> None:
+def test_scalar_src_mask_stream_regrid_zarr_and_apply_chunked_parity(
+    tmp_path: Path,
+) -> None:
     """Verify #273: scalar DataArray/Dataset/static/mixed src_mask parity across streaming & apply_chunked."""
     pytest.importorskip("zarr")
     da_mod = pytest.importorskip("dask.array")
@@ -492,7 +597,9 @@ def test_scalar_src_mask_stream_regrid_zarr_and_apply_chunked_parity(tmp_path: P
         equal_nan=True,
     )
     np.testing.assert_allclose(
-        base_reg.apply_chunked(da.chunk({"time": 1}), src_mask=mask, batch_size=1).compute().values,
+        base_reg.apply_chunked(da.chunk({"time": 1}), src_mask=mask, batch_size=1)
+        .compute()
+        .values,
         ref_da.values,
         rtol=1e-11,
         atol=1e-12,
@@ -506,24 +613,47 @@ def test_scalar_src_mask_stream_regrid_zarr_and_apply_chunked_parity(tmp_path: P
         equal_nan=True,
     )
     np.testing.assert_allclose(
-        base_reg.apply_chunked(da_mod.from_array(data, chunks=(1, 18, 36)), src_mask=mask, batch_size=1).compute(),
+        base_reg.apply_chunked(
+            da_mod.from_array(data, chunks=(1, 18, 36)), src_mask=mask, batch_size=1
+        ).compute(),
         ref_da.values,
         rtol=1e-11,
         atol=1e-12,
         equal_nan=True,
     )
 
-    chunked_ds = base_reg.apply_chunked(ds, src_mask=mask, batch_size=1, vector_pairs=[("u", "v")])
-    np.testing.assert_allclose(chunked_ds["t2m"].values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(chunked_ds["orog"].values, ref_orog.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(chunked_ds["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(chunked_ds["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    chunked_ds = base_reg.apply_chunked(
+        ds, src_mask=mask, batch_size=1, vector_pairs=[("u", "v")]
+    )
+    np.testing.assert_allclose(
+        chunked_ds["t2m"].values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        chunked_ds["orog"].values,
+        ref_orog.values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        chunked_ds["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        chunked_ds["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # 2. stream_regrid (in-memory) on scalar DataArray & mixed Dataset
     stream_da = stream_regrid(
-        da, source_grid=src_grid, target_grid=tgt_grid, method="bilinear", src_mask=mask, batch_size=1
+        da,
+        source_grid=src_grid,
+        target_grid=tgt_grid,
+        method="bilinear",
+        src_mask=mask,
+        batch_size=1,
     )
-    np.testing.assert_allclose(stream_da.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        stream_da.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     stream_ds = stream_regrid(
         ds,
@@ -534,10 +664,22 @@ def test_scalar_src_mask_stream_regrid_zarr_and_apply_chunked_parity(tmp_path: P
         src_mask=mask,
         batch_size=1,
     )
-    np.testing.assert_allclose(stream_ds["t2m"].values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(stream_ds["orog"].values, ref_orog.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(stream_ds["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(stream_ds["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        stream_ds["t2m"].values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        stream_ds["orog"].values,
+        ref_orog.values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    np.testing.assert_allclose(
+        stream_ds["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        stream_ds["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # 3. regrid_zarr across direct_single_pass, zarr_v3_sharded, and two_stage_temp_store
     src_store = tmp_path / "scalar_mask_src.zarr"
@@ -584,10 +726,22 @@ def test_scalar_src_mask_stream_regrid_zarr_and_apply_chunked_parity(tmp_path: P
     z_two = p_two.execute()
 
     for z_out in (z_direct, z_v3, z_two):
-        np.testing.assert_allclose(z_out["t2m"].values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(z_out["orog"].values, ref_orog.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(z_out["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(z_out["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            z_out["t2m"].values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            z_out["orog"].values,
+            ref_orog.values,
+            rtol=1e-11,
+            atol=1e-12,
+            equal_nan=True,
+        )
+        np.testing.assert_allclose(
+            z_out["u"].values, ref_u.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            z_out["v"].values, ref_v.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
     # 4. Unsupported spectral + src_mask must fail explicitly
     f8 = parse_grid("F8")
@@ -598,7 +752,9 @@ def test_scalar_src_mask_stream_regrid_zarr_and_apply_chunked_parity(tmp_path: P
     )
     m_f8 = np.ones((f8.nlat, f8.work_nlon), dtype=bool)
     with pytest.raises(ValueError, match="src_mask"):
-        stream_regrid(da_f8, target_grid="F16", method="linear", src_mask=m_f8, batch_size=1)
+        stream_regrid(
+            da_f8, target_grid="F16", method="linear", src_mask=m_f8, batch_size=1
+        )
 
 
 def test_tied_dim_noncanonical_and_2d_reversed_da_mask_parity() -> None:
@@ -635,7 +791,9 @@ def test_tied_dim_noncanonical_and_2d_reversed_da_mask_parity() -> None:
     mask_rg = Regridder(src_sq, tgt_sq, method="bilinear", src_mask=mask_tied)
     ref_da = mask_rg.regrid_data_array(da_tied)
 
-    init_chunked = mask_rg.apply_chunked(da_tied.chunk({"time": 2}), batch_size=2).compute()
+    init_chunked = mask_rg.apply_chunked(
+        da_tied.chunk({"time": 2}), batch_size=2
+    ).compute()
     chunked_eager = base_rg.apply_chunked(da_tied, src_mask=mask_tied, batch_size=2)
     chunked_dask = base_rg.apply_chunked(
         da_tied.chunk({"time": 2}), src_mask=mask_tied, batch_size=2
@@ -649,15 +807,25 @@ def test_tied_dim_noncanonical_and_2d_reversed_da_mask_parity() -> None:
         batch_size=2,
     )["t2m"]
 
-    np.testing.assert_allclose(init_chunked.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(chunked_eager.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(chunked_dask.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(streamed.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        init_chunked.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        chunked_eager.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        chunked_dask.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        streamed.values, ref_da.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # 2D reversed DataArray ("longitude", "latitude") with NumPy mask matching da.shape
     src_rect = regular_latlon_grid(resolution=20.0)
     tgt_rect = regular_latlon_grid(resolution=15.0)
-    arr_2d = rng.normal(285.0, 5.0, size=(src_rect.nlon, src_rect.nlat)).astype(np.float64)
+    arr_2d = rng.normal(285.0, 5.0, size=(src_rect.nlon, src_rect.nlat)).astype(
+        np.float64
+    )
     da_rev = xr.DataArray(
         arr_2d,
         dims=("longitude", "latitude"),
@@ -667,20 +835,28 @@ def test_tied_dim_noncanonical_and_2d_reversed_da_mask_parity() -> None:
     mask_rev[3:8, 2:5] = False
 
     reg_rect = Regridder(src_rect, tgt_rect, method="bilinear")
-    ref_rev = Regridder(src_rect, tgt_rect, method="bilinear", src_mask=mask_rev).regrid_data_array(
-        da_rev
-    )
+    ref_rev = Regridder(
+        src_rect, tgt_rect, method="bilinear", src_mask=mask_rev
+    ).regrid_data_array(da_rev)
     ref_canon = Regridder(
         src_rect, tgt_rect, method="bilinear", src_mask=mask_rev.T
     ).regrid_values(da_rev.transpose("latitude", "longitude").values)
-    np.testing.assert_allclose(ref_rev.values, ref_canon, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        ref_rev.values, ref_canon, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
-    out_rev_dask = Regridder(src_rect, tgt_rect, method="bilinear", src_mask=mask_rev).regrid_data_array(
-        da_rev.chunk({"longitude": 6})
-    ).compute()
+    out_rev_dask = (
+        Regridder(src_rect, tgt_rect, method="bilinear", src_mask=mask_rev)
+        .regrid_data_array(da_rev.chunk({"longitude": 6}))
+        .compute()
+    )
     out_rev_chunked = reg_rect.apply_chunked(da_rev, src_mask=mask_rev)
-    np.testing.assert_allclose(out_rev_dask.values, ref_rev.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(out_rev_chunked.values, ref_rev.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_rev_dask.values, ref_rev.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_rev_chunked.values, ref_rev.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
 def test_2d_dask_axis10_and_square_mask_parity() -> None:
@@ -716,8 +892,12 @@ def test_2d_dask_axis10_and_square_mask_parity() -> None:
         chunked_s = rg.apply_chunked(
             da_mod.from_array(u_rev, chunks=(6, 9)), axis=(1, 0), src_mask=mask_rev
         ).compute()
-        np.testing.assert_allclose(dask_s, eager_s, rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(chunked_s, eager_s, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            dask_s, eager_s, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            chunked_s, eager_s, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
         eager_u, eager_v = rg.apply_vector(u_rev, v_rev, axis=(1, 0), src_mask=mask_rev)
         dask_u, dask_v = rg.apply_vector(
@@ -726,8 +906,12 @@ def test_2d_dask_axis10_and_square_mask_parity() -> None:
             axis=(1, 0),
             src_mask=mask_rev,
         )
-        np.testing.assert_allclose(dask_u.compute(), eager_u, rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(dask_v.compute(), eager_v, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            dask_u.compute(), eager_u, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            dask_v.compute(), eager_v, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
 
 
 def test_api_explicit_none_mask_polar_promotion_parity() -> None:
@@ -745,5 +929,9 @@ def test_api_explicit_none_mask_polar_promotion_parity() -> None:
     dask_none = regrid(
         da_src.chunk({"time": 1}), target_grid="LL10", method="bilinear", src_mask=None
     ).compute()
-    np.testing.assert_allclose(eager_none.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(dask_none.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        eager_none.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        dask_none.values, ref.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )

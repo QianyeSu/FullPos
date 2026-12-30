@@ -1,8 +1,8 @@
-from importlib.metadata import PackageNotFoundError
 import json
-from pathlib import Path
 import subprocess
 import sys
+from importlib.metadata import PackageNotFoundError
+from pathlib import Path
 
 try:
     import tomllib
@@ -12,9 +12,9 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
 import pytest
 
 import fullpos
-from fullpos import backend_info, capabilities, doctor
 import fullpos.cli as fullpos_cli
 import fullpos.diagnostics as fullpos_diagnostics
+from fullpos import backend_info, capabilities, doctor
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _EXPECTED_ECOSYSTEM_PACKAGES = (
@@ -64,7 +64,16 @@ def test_backend_info_handles_missing_optional_packages(
     monkeypatch.setattr(fullpos_diagnostics, "_package_version", _fake_version)
     info = backend_info()
     assert info["packages"]["xarray"] == "2025.1.0"
-    for pkg in ("dask", "zarr", "gribx", "scipy", "netCDF4", "h5netcdf", "pint", "pint-xarray"):
+    for pkg in (
+        "dask",
+        "zarr",
+        "gribx",
+        "scipy",
+        "netCDF4",
+        "h5netcdf",
+        "pint",
+        "pint-xarray",
+    ):
         assert info["packages"][pkg] is None
 
 
@@ -97,7 +106,9 @@ def test_capabilities_reports_current_native_feature_scope() -> None:
     assert report["spectral"]["fit"] == "native"
     assert report["filtering"]["spectral_filter"] == "native"
     assert report["horizontal"]["regular_gaussian"] == "native"
-    assert report["horizontal"]["requires_spectral_regrid_before_user_level_interpolation"]
+    assert report["horizontal"][
+        "requires_spectral_regrid_before_user_level_interpolation"
+    ]
     assert report["vertical"]["pressure"] == "native"
     assert report["vertical"]["height_above_sea"] == "native_gpgeo_fpps"
     assert report["runtime"]["native_module"] == "fullpos._ectrans"
@@ -129,7 +140,9 @@ def test_cli_doctor_main_text_and_json(capsys: pytest.CaptureFixture[str]) -> No
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["backend_info"]["fullpos"] == fullpos.__version__
-    assert set(payload["backend_info"]["packages"].keys()) == set(_EXPECTED_ECOSYSTEM_PACKAGES)
+    assert set(payload["backend_info"]["packages"].keys()) == set(
+        _EXPECTED_ECOSYSTEM_PACKAGES
+    )
 
 
 def test_cli_doctor_returns_nonzero_on_failure(
@@ -151,7 +164,9 @@ def test_cli_doctor_returns_nonzero_on_failure(
             "native_runtime_dir": "",
             "external_runtime_libraries": {},
         },
-        "checks": [{"name": "native module importable", "ok": False, "detail": "missing"}],
+        "checks": [
+            {"name": "native module importable", "ok": False, "detail": "missing"}
+        ],
     }
     monkeypatch.setattr(fullpos_diagnostics, "doctor", lambda: fake_report)
 
@@ -190,7 +205,10 @@ def test_cli_module_doctor_json_runs_from_empty_dir(tmp_path: Path) -> None:
     payload = json.loads(proc.stdout)
     assert payload["ok"] is True
     assert payload["backend_info"]["fullpos"] == fullpos.__version__
-    assert any(c["name"] == "native smoke regrid N4 -> N4" and c["ok"] for c in payload["checks"])
+    assert any(
+        c["name"] == "native smoke regrid N4 -> N4" and c["ok"]
+        for c in payload["checks"]
+    )
 
 
 def test_tools_doctor_script_delegates_to_cli() -> None:
@@ -208,7 +226,9 @@ def test_tools_doctor_script_delegates_to_cli() -> None:
 
 
 def test_pyproject_declares_cli_script_and_optional_extras() -> None:
-    pyproject = tomllib.loads((_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    pyproject = tomllib.loads(
+        (_REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )
     scripts = pyproject["project"]["scripts"]
     assert scripts["fullpos"] == "fullpos.cli:main"
 

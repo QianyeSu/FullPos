@@ -7,19 +7,12 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from .._units import convert_to_si
-from .._xarray_compat import import_xarray, is_dataarray, is_dataset
+from .._xarray_compat import is_dataarray, is_dataset
 from ..native import get_native_module
 
 if TYPE_CHECKING:
     import xarray as xr
 from ._common import pressure_array_in_pa
-from ._lazy_blocks import (
-    TargetPressureSpec,
-    has_lazy_input,
-    map_lazy_apache_coupled,
-)
-from ._level_order import hybrid_levels_reversed
-from ._shape_utils import shapes_equal
 from ._hybrid import (
     _coefficients_from_grib_pv,
     _coefficients_from_source,
@@ -32,6 +25,13 @@ from ._hybrid import (
     _resolve_hybrid_coeffs_from_context,
     _select_hybrid_coefficients_for_levels,
 )
+from ._lazy_blocks import (
+    TargetPressureSpec,
+    has_lazy_input,
+    map_lazy_apache_coupled,
+)
+from ._level_order import hybrid_levels_reversed
+from ._shape_utils import shapes_equal
 from ._stream_dispatch import (
     TargetPressureCache,
     align_surface_pressure,
@@ -98,7 +98,9 @@ class _TargetPressureCache(TargetPressureCache):
     """Bounded per-Dataset cache mapping chunk selection slices to target pressures."""
 
     def __init__(self, max_bytes: int | Callable[[], int] | None = None) -> None:
-        super().__init__((lambda: _TP_CACHE_MAX_BYTES) if max_bytes is None else max_bytes)
+        super().__init__(
+            (lambda: _TP_CACHE_MAX_BYTES) if max_bytes is None else max_bytes
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,13 +188,17 @@ def interpolate_to_pressure(
             reference = values[source_selected[0]]
         else:
             reference = next(
-                obj for obj in values.data_vars.values() if _find_hybrid_dim(obj) is not None
+                obj
+                for obj in values.data_vars.values()
+                if _find_hybrid_dim(obj) is not None
             )
 
         t_name, _u_name, _v_name, q_name = _resolve_core_tuvq_names(
             values, hybrid_dim=request.hybrid_dim
         )
-        has_orography_diff = source_orography is not None or target_orography is not None
+        has_orography_diff = (
+            source_orography is not None or target_orography is not None
+        )
         can_apache = _can_use_apache_coupled(values, source_selected)
         coupled = can_apache or (has_orography_diff and t_name is not None)
         if (lescale or has_orography_diff) and not coupled:
@@ -216,7 +222,9 @@ def interpolate_to_pressure(
             g_val=g_val,
         )
         if oro2_da is not None and oro1_da is None:
-            raise ValueError("source_orography is required when target_orography is provided")
+            raise ValueError(
+                "source_orography is required when target_orography is provided"
+            )
         if oro1_da is not None and oro2_da is None:
             oro2_da = oro1_da
 
@@ -260,7 +268,9 @@ def interpolate_to_pressure(
                 auto_stream=auto_stream,
             )
 
-        def _derive_geopotential(name: str, _cache: TargetPressureCache) -> xr.DataArray:
+        def _derive_geopotential(
+            name: str, _cache: TargetPressureCache
+        ) -> xr.DataArray:
             temp = _resolve_derived_temperature(
                 values, reference, temperature=temperature, chunks=chunks
             )
@@ -430,9 +440,7 @@ def _interpolate_pressure_coupled(
         has_q = True
     else:
         has_uv = (
-            u_n is not None
-            and v_n is not None
-            and (u_n in selected or v_n in selected)
+            u_n is not None and v_n is not None and (u_n in selected or v_n in selected)
         )
         has_q = q_n is not None and q_n in selected
 
@@ -486,7 +494,10 @@ def _interpolate_pressure_coupled(
         templates[q_n] = q_da
     work_dtype = (
         np.dtype(np.float32)
-        if (out_names and all(np.dtype(templates[name].dtype) == np.float32 for name in out_names))
+        if (
+            out_names
+            and all(np.dtype(templates[name].dtype) == np.float32 for name in out_names)
+        )
         else np.dtype(np.float64)
     )
 
@@ -498,11 +509,15 @@ def _interpolate_pressure_coupled(
 
     t_sfc_dims = tuple(str(d) for d in t.dims if d != hybrid_dim)
     same_target_ps = target_surface_pressure is request.surface_pressure
-    source_ps_da = _align_surface_to_target(request.surface_pressure, t_sfc_dims, "surface_pressure")
+    source_ps_da = _align_surface_to_target(
+        request.surface_pressure, t_sfc_dims, "surface_pressure"
+    )
     target_ps_da = (
         source_ps_da
         if same_target_ps
-        else _align_surface_to_target(target_surface_pressure, t_sfc_dims, "target_surface_pressure")
+        else _align_surface_to_target(
+            target_surface_pressure, t_sfc_dims, "target_surface_pressure"
+        )
     )
     use_927_orog = (
         source_orography is not None
@@ -552,11 +567,13 @@ def _interpolate_pressure_coupled(
             use_ctstar=eff_use_ctstar_lazy,
             constants=constants,
         )
-        output_values: dict[str, Any] = dict(zip(out_names, lazy_arrays))
+        output_values: dict[str, Any] = dict(zip(out_names, lazy_arrays, strict=False))
         selections: list[dict[str, slice]] = []
         single_chunk = True
     else:
-        lead_chunks = resolve_leading_chunks_arg(chunks, t.dims, vdim=hybrid_dim, label="temperature")
+        lead_chunks = resolve_leading_chunks_arg(
+            chunks, t.dims, vdim=hybrid_dim, label="temperature"
+        )
         # ``auto_stream=False`` disables budget-driven slabbing; explicit chunks are still honoured.
         effective_chunks = (
             lead_chunks
@@ -661,11 +678,17 @@ def _interpolate_pressure_coupled(
             constants=constants,
         )
         pairs: list[tuple[str, np.ndarray]] = [(t_n, nt)]
-        if has_uv and nu is not None and nv is not None and u_n is not None and v_n is not None:
+        if (
+            has_uv
+            and nu is not None
+            and nv is not None
+            and u_n is not None
+            and v_n is not None
+        ):
             pairs.extend([(u_n, nu), (v_n, nv)])
         if has_q and nq is not None and q_n is not None:
             pairs.append((q_n, nq))
-        pairs.extend(zip(tracer_names, ntrs))
+        pairs.extend(zip(tracer_names, ntrs, strict=False))
         if single_chunk:
             for name, native_arr in pairs:
                 output_values[name] = _unflatten_output_columns(
@@ -716,7 +739,9 @@ def _resolve_target_surface_pressure(
         raise TypeError(
             "target_surface_pressure must be an xarray.DataArray when using pressure interpolation"
         )
-    return _align_surface_pressure(reference, _normalize_surface_pressure(target_surface_pressure))
+    return _align_surface_pressure(
+        reference, _normalize_surface_pressure(target_surface_pressure)
+    )
 
 
 def _interpolate_data_array(
@@ -746,7 +771,9 @@ def _interpolate_data_array(
         variable_name=variable_name,
         keep_attrs=keep_attrs,
         constants=constants,
-        history_constants=history_constants if history_constants is not None else constants,
+        history_constants=history_constants
+        if history_constants is not None
+        else constants,
         auto_stream=auto_stream,
         is_temp=is_temp,
         bk0=_top_bk0(request.ak, request.bk),
@@ -755,7 +782,9 @@ def _interpolate_data_array(
         history_line=_pressure_history_line(request.levels),
         ppt_kernel_name="pressure_ppt",
         ppq_kernel_name="pressure_ppq",
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=TargetPressureSpec(kind="fixed", levels=request.levels),
     )
 
@@ -789,7 +818,9 @@ def _interpolate_wind_pair(
         extra_attrs={"pressure_units": "Pa"},
         history_line=_pressure_history_line(request.levels),
         ppuv_kernel_name="pressure_ppuv",
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=TargetPressureSpec(kind="fixed", levels=request.levels),
     )
 
@@ -903,11 +934,15 @@ def _midlevel_coefficients_from_half_levels(
             f"{ak.shape} vs {bk.shape}"
         )
     if ak.size < 2:
-        raise ValueError("at least two half levels are required to form one model level")
+        raise ValueError(
+            "at least two half levels are required to form one model level"
+        )
     return 0.5 * (ak[:-1] + ak[1:]), 0.5 * (bk[:-1] + bk[1:])
 
 
-def _infer_reference_pressure_from_ak(ak: np.ndarray, *, units: str | None = None) -> float:
+def _infer_reference_pressure_from_ak(
+    ak: np.ndarray, *, units: str | None = None
+) -> float:
     """Infer whether hybrid A coefficients use normalized or pressure units."""
     scale = _pressure_unit_scale_to_pa(units)
     if scale is not None:

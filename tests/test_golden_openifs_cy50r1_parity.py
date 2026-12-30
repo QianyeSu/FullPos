@@ -8,7 +8,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-
 from golden_reference import MAX_GOLDEN_FIXTURE_BYTES, load_golden_fixture
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -37,7 +36,7 @@ def _has_cy50r1_native() -> bool:
     )
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _load_cases() -> dict[str, Any]:
     return load_golden_fixture(CY50R1_FIXTURE_PATH)["cases"]
 
@@ -80,17 +79,22 @@ def test_openifs_cy50r1_upgrades_golden_fixture_valid() -> None:
         lq = cases["laqmlimiter"][gname]
         deta = np.diff(np.asarray(lq["vetah"], dtype=np.float64))[:, None]
         mass_in = (deta * np.asarray(lq["pxf"], dtype=np.float64)).sum(axis=0)
-        mass_cons = (deta * np.asarray(lq["golden"]["ldqm3dcons_true"], dtype=np.float64)).sum(axis=0)
+        mass_cons = (
+            deta * np.asarray(lq["golden"]["ldqm3dcons_true"], dtype=np.float64)
+        ).sum(axis=0)
         np.testing.assert_allclose(mass_cons[:3], mass_in[:3], rtol=1e-12, atol=1e-12)
 
     # Verify FPICING boundary discontinuity and RH=80% / 100% clamp
     ic_arr = np.asarray(cases["fpicing"]["golden"]["ldfprh100_false"], dtype=np.float64)
     np.testing.assert_array_equal(
-        ic_arr, np.asarray(cases["fpicing"]["golden"]["ldfprh100_omitted"], dtype=np.float64)
+        ic_arr,
+        np.asarray(cases["fpicing"]["golden"]["ldfprh100_omitted"], dtype=np.float64),
     )
     assert np.allclose(
-        ic_arr, np.asarray(cases["fpicing"]["golden"]["ldfprh100_true"], dtype=np.float64),
-        rtol=1e-13, atol=1e-13,
+        ic_arr,
+        np.asarray(cases["fpicing"]["golden"]["ldfprh100_true"], dtype=np.float64),
+        rtol=1e-13,
+        atol=1e-13,
     )
     assert ic_arr[3, 5] == 100.0
     assert ic_arr[4, 5] < 100.0
@@ -143,7 +147,9 @@ def test_golden_cy50r1_troplev_all_modes_parity(dtype: type[np.floating[Any]]) -
         res_chunked = diagnose_tropopause(
             t_da.chunk({"level": 11, "column": 3}),
             pressure=p_da.chunk({"level": 11, "column": 3}),
-            specific_humidity=q_da.chunk({"level": 11, "column": 3}) if need_q else None,
+            specific_humidity=q_da.chunk({"level": 11, "column": 3})
+            if need_q
+            else None,
             method=method,
         )
         np.testing.assert_array_equal(res_chunked["level_index"].values, exp_1idx)
@@ -173,7 +179,10 @@ def test_golden_cy50r1_fpedrd_ll_parity(dtype: type[np.floating[Any]]) -> None:
     )
     assert got_h.dtype == dt
     np.testing.assert_allclose(
-        got_h, np.asarray(case["golden"]["default_H"], dtype=np.float64), rtol=rtol, atol=atol
+        got_h,
+        np.asarray(case["golden"]["default_H"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
     )
 
     got_p = diagnose_low_level_edr(
@@ -186,7 +195,10 @@ def test_golden_cy50r1_fpedrd_ll_parity(dtype: type[np.floating[Any]]) -> None:
         h_lev, wind_speed=wnd, edr=edr, tke=tke, config=cfg_wnd, axis=0
     )
     np.testing.assert_allclose(
-        got_wnd, np.asarray(case["golden"]["wnd_only_H"], dtype=np.float64), rtol=rtol, atol=atol
+        got_wnd,
+        np.asarray(case["golden"]["wnd_only_H"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
     )
 
     cfg_noconv = LowLevelEdrConfig(convert_edrdc=False)
@@ -194,13 +206,22 @@ def test_golden_cy50r1_fpedrd_ll_parity(dtype: type[np.floating[Any]]) -> None:
         h_lev, wind_speed=wnd, edr=edr, tke=tke, config=cfg_noconv, axis=0
     )
     np.testing.assert_allclose(
-        got_noconv, np.asarray(case["golden"]["no_convert_H"], dtype=np.float64), rtol=rtol, atol=atol
+        got_noconv,
+        np.asarray(case["golden"]["no_convert_H"], dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
     )
 
     if not is_f32:
-        wnd_da = xr.DataArray(wnd, dims=("level", "column")).chunk({"level": 4, "column": 2})
-        edr_da = xr.DataArray(edr, dims=("level", "column")).chunk({"level": 4, "column": 2})
-        tke_da = xr.DataArray(tke, dims=("level", "column")).chunk({"level": 4, "column": 2})
+        wnd_da = xr.DataArray(wnd, dims=("level", "column")).chunk(
+            {"level": 4, "column": 2}
+        )
+        edr_da = xr.DataArray(edr, dims=("level", "column")).chunk(
+            {"level": 4, "column": 2}
+        )
+        tke_da = xr.DataArray(tke, dims=("level", "column")).chunk(
+            {"level": 4, "column": 2}
+        )
         got_xr = diagnose_low_level_edr(
             h_lev, wind_speed=wnd_da, edr=edr_da, tke=tke_da, vertical_dim="level"
         )
@@ -229,7 +250,9 @@ def test_golden_cy50r1_laqmlimiter_parity(dtype: type[np.floating[Any]]) -> None
 
         for cons, gkey in ((False, "ldqm3dcons_false"), (True, "ldqm3dcons_true")):
             exp = np.asarray(c["golden"][gkey], dtype=np.float64)
-            got = apply_qm_limiter(pxf, zmin, zmax, vetah=vetah, conserve_vertical=cons, axis=0)
+            got = apply_qm_limiter(
+                pxf, zmin, zmax, vetah=vetah, conserve_vertical=cons, axis=0
+            )
             assert got.dtype == dt
             np.testing.assert_allclose(got, exp, rtol=rtol, atol=atol)
 
@@ -354,7 +377,12 @@ def test_golden_cy50r1_vdfexcu_integer_pa_parity(dtype: type[np.floating[Any]]) 
         np.testing.assert_array_equal(
             res["k_trop"], np.asarray(g["iklevtrop_1idx"], dtype=np.int32)
         )
-        for py_key, fort_key in (("km", "pkm"), ("kh", "pkh"), ("cfm", "pcfm"), ("cfh", "pcfh")):
+        for py_key, fort_key in (
+            ("km", "pkm"),
+            ("kh", "pkh"),
+            ("cfm", "pcfm"),
+            ("cfh", "pcfh"),
+        ):
             assert res[py_key].dtype == dt
             np.testing.assert_allclose(
                 res[py_key],
@@ -387,7 +415,12 @@ def test_golden_cy50r1_vdfexcu_fractional_ptrop_truncation_parity() -> None:
         np.testing.assert_array_equal(
             res_trunc["k_trop"], np.asarray(g["iklevtrop_1idx"], dtype=np.int32)
         )
-        for py_key, fort_key in (("km", "pkm"), ("kh", "pkh"), ("cfm", "pcfm"), ("cfh", "pcfh")):
+        for py_key, fort_key in (
+            ("km", "pkm"),
+            ("kh", "pkh"),
+            ("cfm", "pcfm"),
+            ("cfh", "pcfh"),
+        ):
             np.testing.assert_allclose(
                 res_trunc[py_key],
                 np.asarray(g[fort_key], dtype=np.float64),

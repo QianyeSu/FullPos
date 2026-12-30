@@ -15,7 +15,12 @@ from fullpos import (
     vertical_capabilities,
     vertical_interpolate,
 )
-from fullpos.grids import gaussian_latitudes, octahedral_pl, parse_grid, regular_longitudes
+from fullpos.grids import (
+    gaussian_latitudes,
+    octahedral_pl,
+    parse_grid,
+    regular_longitudes,
+)
 from fullpos.native import add_native_runtime_dir
 
 
@@ -155,7 +160,9 @@ def test_native_field_major_batch_matches_legacy_batch_layout() -> None:
 
     source_grid = parse_grid("O32")
     target_grid = parse_grid("F48")
-    values = np.arange(5 * source_grid.size, dtype=np.float64).reshape(5, source_grid.size)
+    values = np.arange(5 * source_grid.size, dtype=np.float64).reshape(
+        5, source_grid.size
+    )
     values = values / 1000.0
     fields, nloen, source_lats = _prepare_horizontal_row_batch(
         values,
@@ -200,7 +207,9 @@ def test_native_field_major_batch_matches_legacy_batch_layout() -> None:
         np.testing.assert_array_equal(field_major, np.asarray(legacy).T)
 
 
-def test_quadratic12_monotonic_supports_packed_o_grid_to_regular_gaussian_target() -> None:
+def test_quadratic12_monotonic_supports_packed_o_grid_to_regular_gaussian_target() -> (
+    None
+):
     pl = octahedral_pl(8)
     rows = []
     for row, row_nlon in enumerate(pl):
@@ -250,10 +259,16 @@ def test_average_interpolate_matches_fullpos_2x2_halo_mean_at_grid_points() -> N
     lats = gaussian_latitudes(8)
     lons = regular_longitudes(16)
     values = np.arange(8 * 16, dtype=np.float64).reshape(8, 16)
-    obj = xr.DataArray(values, dims=("latitude", "longitude"), coords={"latitude": lats, "longitude": lons})
+    obj = xr.DataArray(
+        values,
+        dims=("latitude", "longitude"),
+        coords={"latitude": lats, "longitude": lons},
+    )
     target_lats, target_lons = np.meshgrid(lats[2:-2], lons, indexing="ij")
 
-    out = average_interpolate(obj, target_lats=target_lats, target_lons=target_lons, average_radius=1)
+    out = average_interpolate(
+        obj, target_lats=target_lats, target_lons=target_lons, average_radius=1
+    )
 
     expected = np.empty_like(values[2:-2])
     for row in range(2, 6):
@@ -273,7 +288,10 @@ def test_average_interpolate_matches_fullpos_2x2_halo_mean_at_grid_points() -> N
 def test_horizontal_interpolate_supports_packed_reduced_o_grid_points(method) -> None:
     pl = octahedral_pl(4)
     lats = gaussian_latitudes(pl.size)
-    rows = [row * 1000.0 + np.arange(row_nlon, dtype=np.float64) for row, row_nlon in enumerate(pl)]
+    rows = [
+        row * 1000.0 + np.arange(row_nlon, dtype=np.float64)
+        for row, row_nlon in enumerate(pl)
+    ]
     values = np.concatenate(rows)
     target_lats = []
     target_lons = []
@@ -298,7 +316,10 @@ def test_horizontal_interpolate_supports_packed_reduced_o_grid_points(method) ->
 def test_horizontal_interpolate_packed_reduced_data_array_uses_grib_pl() -> None:
     pl = octahedral_pl(4)
     lats = gaussian_latitudes(pl.size)
-    rows = [row * 1000.0 + np.arange(row_nlon, dtype=np.float64) for row, row_nlon in enumerate(pl)]
+    rows = [
+        row * 1000.0 + np.arange(row_nlon, dtype=np.float64)
+        for row, row_nlon in enumerate(pl)
+    ]
     values = np.stack([np.concatenate(rows), np.concatenate(rows) + 100.0])
     obj = xr.DataArray(
         values,
@@ -325,14 +346,21 @@ def test_horizontal_interpolate_packed_reduced_data_array_uses_grib_pl() -> None
     )
 
     assert out.dims == ("time", "points")
-    np.testing.assert_allclose(out.isel(time=0).values, np.concatenate(expected), atol=1.0e-10)
-    np.testing.assert_allclose(out.isel(time=1).values, np.concatenate(expected) + 100.0, atol=1.0e-10)
+    np.testing.assert_allclose(
+        out.isel(time=0).values, np.concatenate(expected), atol=1.0e-10
+    )
+    np.testing.assert_allclose(
+        out.isel(time=1).values, np.concatenate(expected) + 100.0, atol=1.0e-10
+    )
 
 
 def test_horizontal_interpolate_n_alias_uses_grib_pl_when_present() -> None:
     pl = octahedral_pl(4)
     lats = gaussian_latitudes(pl.size)
-    rows = [row * 1000.0 + np.arange(row_nlon, dtype=np.float64) for row, row_nlon in enumerate(pl)]
+    rows = [
+        row * 1000.0 + np.arange(row_nlon, dtype=np.float64)
+        for row, row_nlon in enumerate(pl)
+    ]
     obj = xr.DataArray(
         np.concatenate(rows),
         dims=("values",),
@@ -384,12 +412,17 @@ def test_horizontal_interpolate_data_array_supports_chunks() -> None:
     assert out.name == "t"
     assert out.attrs["units"] == "K"
     np.testing.assert_allclose(out.isel(time=0).values, base[2:-2], atol=1.0e-12)
-    np.testing.assert_allclose(out.isel(time=1).values, base[2:-2] + 100.0, atol=1.0e-12)
+    np.testing.assert_allclose(
+        out.isel(time=1).values, base[2:-2] + 100.0, atol=1.0e-12
+    )
 
 
 def test_horizontal_interpolate_chunks_use_batched_native_path(monkeypatch) -> None:
     pl = octahedral_pl(8)
-    rows = [row * 1000.0 + np.arange(row_nlon, dtype=np.float64) for row, row_nlon in enumerate(pl)]
+    rows = [
+        row * 1000.0 + np.arange(row_nlon, dtype=np.float64)
+        for row, row_nlon in enumerate(pl)
+    ]
     base = np.concatenate(rows)
     obj = xr.DataArray(
         np.stack([base, base + 10.0, base * 0.5]),
@@ -612,7 +645,9 @@ def test_horizontal_interpolate_validates_bad_xarray_chunks() -> None:
         )
 
 
-def test_horizontal_interpolate_rejects_shape_preserving_for_non_fpint12_methods() -> None:
+def test_horizontal_interpolate_rejects_shape_preserving_for_non_fpint12_methods() -> (
+    None
+):
     obj = xr.DataArray(
         np.ones((8, 16)),
         dims=("latitude", "longitude"),

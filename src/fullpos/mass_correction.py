@@ -3,9 +3,9 @@ and OpenIFS CY49R1 ``GPMASSCOR`` surface-pressure mass conservation."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
-import math
 from typing import TYPE_CHECKING, Any, Literal, Union
 
 import numpy as np
@@ -16,7 +16,11 @@ from ._grid_utils import (
     _move_horizontal_to_end_inv_perm,
     _native_pl,
 )
-from ._physics._dispatch import _extract_eager_array, _has_lazy_storage, _resolve_work_dtype
+from ._physics._dispatch import (
+    _extract_eager_array,
+    _has_lazy_storage,
+    _resolve_work_dtype,
+)
 from ._resource_budget import (
     _validate_chunk_size_arg,
     map_blocks_with_context,
@@ -33,7 +37,9 @@ from .spectral import _can_monolithic_auto_slab
 if TYPE_CHECKING:
     from ._fullpos_rs import MassCorrectionConstants as MassCorrectionConstants
 
-MassCorrectionConstantsLike = Union["MassCorrectionConstants", Mapping[str, float], None]
+MassCorrectionConstantsLike = Union[
+    "MassCorrectionConstants", Mapping[str, float], None
+]
 
 __all__ = [
     "MassCorrectionConstants",
@@ -46,13 +52,28 @@ __all__ = [
 
 _MASS_CORR_FIELD_ATTRS: dict[str, dict[str, str]] = {
     "chi": {"units": "1", "long_name": "Spherical Poisson potential"},
-    "grad_chi_u": {"units": "1", "long_name": "Zonal gradient of spherical Poisson potential"},
-    "grad_chi_v": {"units": "1", "long_name": "Meridional gradient of spherical Poisson potential"},
+    "grad_chi_u": {
+        "units": "1",
+        "long_name": "Zonal gradient of spherical Poisson potential",
+    },
+    "grad_chi_v": {
+        "units": "1",
+        "long_name": "Meridional gradient of spherical Poisson potential",
+    },
     "div": {"units": "1", "long_name": "Horizontal spherical flux divergence"},
-    "lnsp_corrected": {"units": "1", "long_name": "Mass-conserving logarithm of surface pressure"},
+    "lnsp_corrected": {
+        "units": "1",
+        "long_name": "Mass-conserving logarithm of surface pressure",
+    },
     "ps_corrected": {"units": "Pa", "long_name": "Mass-conserving surface pressure"},
-    "delta_ps": {"units": "Pa", "long_name": "Surface pressure mass correction increment"},
-    "weights": {"units": "m-1", "long_name": "Laplacian-weighted GPMASSCOR weight field"},
+    "delta_ps": {
+        "units": "Pa",
+        "long_name": "Surface pressure mass correction increment",
+    },
+    "weights": {
+        "units": "m-1",
+        "long_name": "Laplacian-weighted GPMASSCOR weight field",
+    },
 }
 
 
@@ -196,14 +217,18 @@ def _resolve_effective_chunk_size(
             raise ValueError("chunk_size must be positive or None")
         return int(chunk_size)
     if str(chunk_size).strip().lower() != "auto":
-        raise ValueError(f"chunk_size must be positive int, 'auto', or None, got {chunk_size!r}")
+        raise ValueError(
+            f"chunk_size must be positive int, 'auto', or None, got {chunk_size!r}"
+        )
     from ._resource_budget import OperatorCostProfile
 
     nspec2 = _nspec2_from_ntrunc(trunc)
     profile = OperatorCostProfile(
         name=name,
         fixed_table_bytes=max(4096, npoints * 16 + nspec2 * 8),
-        scratch_bytes_per_unit=max(1024, (npoints + nspec2) * work_dtype.itemsize * n_active_fields),
+        scratch_bytes_per_unit=max(
+            1024, (npoints + nspec2) * work_dtype.itemsize * n_active_fields
+        ),
         output_state_bytes=0,
         optimal_min_batch=8,
         optimal_max_batch=64,
@@ -254,7 +279,9 @@ def _align_horiz_input(
             return raw.transpose(perm) if perm is not None else raw
         if allow_spatial_only and tuple(raw.shape) == orig_horiz_shape:
             return raw.transpose(spatial_perm) if spatial_perm is not None else raw
-        raise ValueError(f"{name} shape {tuple(raw.shape)!r} does not match {orig_shape!r}")
+        raise ValueError(
+            f"{name} shape {tuple(raw.shape)!r} does not match {orig_shape!r}"
+        )
     arr = _extract_eager_array(item)
     if arr.shape == orig_shape:
         return np.transpose(arr, perm) if perm is not None else arr
@@ -301,9 +328,7 @@ def _run_horiz_batch_op(
         orig_hdims = tuple(d for d in primary.dims if d in hdims)
         orig_horiz_shape = tuple(int(primary.sizes[d]) for d in orig_hdims)
         spatial_perm = (
-            None
-            if orig_hdims == hdims
-            else tuple(orig_hdims.index(d) for d in hdims)
+            None if orig_hdims == hdims else tuple(orig_hdims.index(d) for d in hdims)
         )
         primary_view: Any = primary if perm is None else primary.transpose(*target_dims)
         aligned_items: list[tuple[str, Any]] = [
@@ -329,11 +354,17 @@ def _run_horiz_batch_op(
             ],
         ]
         inv_perm: tuple[int, ...] | None = None
-        leading_shape: tuple[Any, ...] = tuple(int(primary_view.sizes[d]) for d in leading_dims)
+        leading_shape: tuple[Any, ...] = tuple(
+            int(primary_view.sizes[d]) for d in leading_dims
+        )
     else:
         raw_prim = primary.data if is_dataarray(primary) else primary
-        p_arr = raw_prim if _has_lazy_storage(raw_prim) else _extract_eager_array(raw_prim)
-        p_moved, raw_lead, inv_perm = _move_horizontal_to_end_inv_perm(p_arr, horiz_shape, axis)
+        p_arr = (
+            raw_prim if _has_lazy_storage(raw_prim) else _extract_eager_array(raw_prim)
+        )
+        p_moved, raw_lead, inv_perm = _move_horizontal_to_end_inv_perm(
+            p_arr, horiz_shape, axis
+        )
         leading_shape = tuple(
             s if (isinstance(s, float) and math.isnan(s)) else int(s) for s in raw_lead
         )
@@ -345,7 +376,11 @@ def _run_horiz_batch_op(
                 v_hdims, v_lead_dims = _resolve_horiz_da_dims(val, resolved_grid)
                 v_target = (*v_lead_dims, *v_hdims)
                 v_t = val if val.dims == v_target else val.transpose(*v_target)
-                v_arr = v_t.data if _has_lazy_storage(v_t.data) else _extract_eager_array(v_t.data)
+                v_arr = (
+                    v_t.data
+                    if _has_lazy_storage(v_t.data)
+                    else _extract_eager_array(v_t.data)
+                )
                 if (
                     name in allow_spatial_only_names
                     and not v_lead_dims
@@ -354,7 +389,9 @@ def _run_horiz_batch_op(
                 ):
                     aligned_items.append((name, v_arr))
                 else:
-                    v_lead: tuple[Any, ...] = tuple(int(v_t.sizes[d]) for d in v_lead_dims)
+                    v_lead: tuple[Any, ...] = tuple(
+                        int(v_t.sizes[d]) for d in v_lead_dims
+                    )
                     if v_lead != leading_shape:
                         raise ValueError(
                             f"{name} leading shape {v_lead!r} does not match {leading_shape!r}"
@@ -384,8 +421,12 @@ def _run_horiz_batch_op(
         leading_dims = []
         hdims = ()
 
-    work_dtype: Any = _resolve_work_dtype([val for _, val in aligned_items if val is not None])
-    has_lazy = any(_has_lazy_storage(val) for _, val in aligned_items if val is not None)
+    work_dtype: Any = _resolve_work_dtype(
+        [val for _, val in aligned_items if val is not None]
+    )
+    has_lazy = any(
+        _has_lazy_storage(val) for _, val in aligned_items if val is not None
+    )
     npoints = int(math.prod(horiz_shape))
     scalar_arrays: dict[str, np.ndarray | None] = {
         sname: (np.asarray(sval, dtype=np.float64) if sval is not None else None)
@@ -402,11 +443,17 @@ def _run_horiz_batch_op(
         flat_in: dict[str, np.ndarray] = {}
         for k, arr in chunk_map.items():
             dt = work_dtype
-            c_arr = arr if (arr.dtype == dt and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=dt)
+            c_arr = (
+                arr
+                if (arr.dtype == dt and arr.flags.c_contiguous)
+                else np.ascontiguousarray(arr, dtype=dt)
+            )
             if k in allow_spatial_only_names and c_arr.shape == horiz_shape:
                 flat_in[k] = c_arr.reshape(npoints)
             else:
-                flat_in[k] = c_arr.reshape(nfld, npoints) if lead else c_arr.reshape(npoints)
+                flat_in[k] = (
+                    c_arr.reshape(nfld, npoints) if lead else c_arr.reshape(npoints)
+                )
         if scalar_map:
             for sk, sv in scalar_map.items():
                 flat_in[f"__{sk}"] = sv
@@ -429,14 +476,22 @@ def _run_horiz_batch_op(
         full_ndim = len(leading_shape) + horiz_ndim
         n_lead = len(leading_shape)
 
-        def _norm_chunks(rc: tuple[tuple[Any, ...], ...]) -> tuple[tuple[Any, ...], ...]:
+        def _norm_chunks(
+            rc: tuple[tuple[Any, ...], ...],
+        ) -> tuple[tuple[Any, ...], ...]:
             return tuple(
-                tuple(x if (isinstance(x, float) and math.isnan(x)) else int(x) for x in c)
+                tuple(
+                    x if (isinstance(x, float) and math.isnan(x)) else int(x) for x in c
+                )
                 for c in rc
             )
 
         def _has_unknown_chunks(chunk_tuple: tuple[tuple[Any, ...], ...]) -> bool:
-            return any(isinstance(sz, float) and math.isnan(sz) for dc in chunk_tuple for sz in dc)
+            return any(
+                isinstance(sz, float) and math.isnan(sz)
+                for dc in chunk_tuple
+                for sz in dc
+            )
 
         def _lazy_backing(val: Any) -> Any:
             if is_dataarray(val):
@@ -450,7 +505,8 @@ def _run_horiz_batch_op(
                 continue
             cand_lead = _norm_chunks(d_cand.chunks[:n_lead])
             if lead_chunks_opt is None or (
-                _has_unknown_chunks(lead_chunks_opt) and not _has_unknown_chunks(cand_lead)
+                _has_unknown_chunks(lead_chunks_opt)
+                and not _has_unknown_chunks(cand_lead)
             ):
                 lead_chunks_opt = cand_lead
             if not _has_unknown_chunks(lead_chunks_opt):
@@ -477,9 +533,9 @@ def _run_horiz_batch_op(
                 rechunk_spec: dict[int, Any] = {}
                 if d_arr.ndim == full_ndim:
                     for ax in range(n_lead):
-                        if d_arr.chunks[ax] != lead_chunks[ax] and not _has_unknown_chunks(
-                            (lead_chunks[ax],)
-                        ):
+                        if d_arr.chunks[ax] != lead_chunks[
+                            ax
+                        ] and not _has_unknown_chunks((lead_chunks[ax],)):
                             rechunk_spec[ax] = lead_chunks[ax]
                     h_start = n_lead
                 else:
@@ -508,20 +564,36 @@ def _run_horiz_batch_op(
         ) -> np.ndarray:
             if arr_c.ndim != len(target_chunks_full):
                 return np.asarray(arr_c)
-            if locs and len(locs) == arr_c.ndim and not any(
-                (isinstance(lo, float) and math.isnan(lo)) or (isinstance(hi, float) and math.isnan(hi))
-                for lo, hi in locs
+            if (
+                locs
+                and len(locs) == arr_c.ndim
+                and not any(
+                    (isinstance(lo, float) and math.isnan(lo))
+                    or (isinstance(hi, float) and math.isnan(hi))
+                    for lo, hi in locs
+                )
             ):
-                return np.asarray(arr_c[tuple(slice(int(lo), int(hi)) for lo, hi in locs)])
+                return np.asarray(
+                    arr_c[tuple(slice(int(lo), int(hi)) for lo, hi in locs)]
+                )
             if chunk_loc is not None and len(chunk_loc) == arr_c.ndim:
                 slices: list[slice] = []
                 for ax in range(arr_c.ndim):
-                    d_len, b_len, n_chk = int(arr_c.shape[ax]), int(blk_shape[ax]), len(sp_chunks[ax])
+                    d_len, b_len, n_chk = (
+                        int(arr_c.shape[ax]),
+                        int(blk_shape[ax]),
+                        len(sp_chunks[ax]),
+                    )
                     if n_chk == 1 or d_len == b_len:
                         slices.append(slice(None))
                     elif d_len % n_chk == 0 and (d_len // n_chk) == b_len:
                         step = d_len // n_chk
-                        slices.append(slice(int(chunk_loc[ax]) * step, (int(chunk_loc[ax]) + 1) * step))
+                        slices.append(
+                            slice(
+                                int(chunk_loc[ax]) * step,
+                                (int(chunk_loc[ax]) + 1) * step,
+                            )
+                        )
                     else:
                         raise ValueError(
                             f"cannot align eager array length {d_len} across {n_chk} unknown chunks on axis {ax}"
@@ -547,7 +619,8 @@ def _run_horiz_batch_op(
                 s_work = s_work.reshape(leading_shape)
             lead_locs = locs[:n_lead] if locs and len(locs) >= n_lead else None
             if lead_locs and not any(
-                (isinstance(lo, float) and math.isnan(lo)) or (isinstance(hi, float) and math.isnan(hi))
+                (isinstance(lo, float) and math.isnan(lo))
+                or (isinstance(hi, float) and math.isnan(hi))
                 for lo, hi in lead_locs
             ):
                 if s_work.ndim == n_lead:
@@ -556,30 +629,51 @@ def _run_horiz_batch_op(
                         dtype=np.float64,
                     ).reshape(-1)
                 if s_work.ndim == 1 and n_lead == 1:
-                    return np.asarray(s_work[int(lead_locs[0][0]) : int(lead_locs[0][1])], dtype=np.float64)
+                    return np.asarray(
+                        s_work[int(lead_locs[0][0]) : int(lead_locs[0][1])],
+                        dtype=np.float64,
+                    )
             if chunk_loc is not None and len(chunk_loc) >= n_lead:
                 if s_work.ndim == n_lead:
                     slices: list[slice] = []
                     for ax in range(n_lead):
-                        d_len, b_len, n_chk = int(s_work.shape[ax]), int(blk_lead[ax]), len(lead_chunks[ax])
+                        d_len, b_len, n_chk = (
+                            int(s_work.shape[ax]),
+                            int(blk_lead[ax]),
+                            len(lead_chunks[ax]),
+                        )
                         if n_chk == 1 or d_len == b_len:
                             slices.append(slice(None))
                         elif d_len % n_chk == 0 and (d_len // n_chk) == b_len:
                             step = d_len // n_chk
-                            slices.append(slice(int(chunk_loc[ax]) * step, (int(chunk_loc[ax]) + 1) * step))
+                            slices.append(
+                                slice(
+                                    int(chunk_loc[ax]) * step,
+                                    (int(chunk_loc[ax]) + 1) * step,
+                                )
+                            )
                         else:
                             raise ValueError(
                                 f"cannot align scalar array length {d_len} across {n_chk} unknown chunks on axis {ax}"
                             )
-                    return np.asarray(s_work[tuple(slices)], dtype=np.float64).reshape(-1)
+                    return np.asarray(s_work[tuple(slices)], dtype=np.float64).reshape(
+                        -1
+                    )
                 if s_work.ndim == 1 and n_lead == 1:
                     step = int(blk_lead[0])
                     c0 = int(chunk_loc[0])
-                    if s_work.shape[0] % len(lead_chunks[0]) == 0 and (s_work.shape[0] // len(lead_chunks[0])) == step:
-                        return np.asarray(s_work[c0 * step : (c0 + 1) * step], dtype=np.float64)
+                    if (
+                        s_work.shape[0] % len(lead_chunks[0]) == 0
+                        and (s_work.shape[0] // len(lead_chunks[0])) == step
+                    ):
+                        return np.asarray(
+                            s_work[c0 * step : (c0 + 1) * step], dtype=np.float64
+                        )
             return s_work.reshape(-1)
 
-        def _pack_horiz(*blocks: np.ndarray, block_info: dict[Any, Any] | None = None) -> np.ndarray:
+        def _pack_horiz(
+            *blocks: np.ndarray, block_info: dict[Any, Any] | None = None
+        ) -> np.ndarray:
             bi = block_info or {}
             info0 = bi.get(0) or {}
             locs = info0.get("array-location")
@@ -592,7 +686,9 @@ def _run_horiz_batch_op(
                 if slot >= 0:
                     cmap[name] = np.asarray(blocks[slot])
                 elif captured[idx] is not None:
-                    cmap[name] = _slice_captured_block(captured[idx], locs, chunk_loc, blk_shape)
+                    cmap[name] = _slice_captured_block(
+                        captured[idx], locs, chunk_loc, blk_shape
+                    )
             smap = {
                 sk: _slice_scalar_block(sv, locs, chunk_loc, blk_shape[:n_lead])
                 for sk, sv in scalar_arrays.items()
@@ -643,8 +739,14 @@ def _run_horiz_batch_op(
         lead = p_eager.shape[:-horiz_ndim]
         nfld = int(math.prod(lead)) if lead else 1
         work_mult = 6 if isinstance(resolved_grid, RegularLatLonGrid) else 3
-        if nfld <= 1 or chunk_size is None or (
-            isinstance(chunk_size, int) and not isinstance(chunk_size, bool) and chunk_size >= nfld
+        if (
+            nfld <= 1
+            or chunk_size is None
+            or (
+                isinstance(chunk_size, int)
+                and not isinstance(chunk_size, bool)
+                and chunk_size >= nfld
+            )
         ):
             _validate_chunk_size_arg(chunk_size, max(1, nfld))
             eff_chunk: int | None = None
@@ -662,7 +764,9 @@ def _run_horiz_batch_op(
                 work_dtype,
                 npoints,
                 _default_fit_ntrunc(
-                    resolved_grid if isinstance(resolved_grid, GaussianGrid) else _get_bridge(resolved_grid)[2],
+                    resolved_grid
+                    if isinstance(resolved_grid, GaussianGrid)
+                    else _get_bridge(resolved_grid)[2],
                     None,
                 ),
                 chunk_size,
@@ -670,7 +774,9 @@ def _run_horiz_batch_op(
                 n_active_fields=n_active_fields,
             )
         if nfld <= 1 or eff_chunk is None or eff_chunk >= nfld:
-            smap_full = {sk: sv.reshape(-1) for sk, sv in scalar_arrays.items() if sv is not None}
+            smap_full = {
+                sk: sv.reshape(-1) for sk, sv in scalar_arrays.items() if sv is not None
+            }
             res_map = _run_eager_chunk(eager_map, smap_full)
         else:
             flat_eager = {
@@ -689,7 +795,11 @@ def _run_horiz_batch_op(
             accum: dict[str, np.ndarray] = {}
             for start, stop in _chunk_slices(nfld, eff_chunk):
                 sub = {
-                    k: (arr if (k in allow_spatial_only_names and arr.shape == horiz_shape) else arr[start:stop])
+                    k: (
+                        arr
+                        if (k in allow_spatial_only_names and arr.shape == horiz_shape)
+                        else arr[start:stop]
+                    )
                     for k, arr in flat_eager.items()
                 }
                 sub_s = {
@@ -706,7 +816,11 @@ def _run_horiz_batch_op(
                         )
                     accum[k][start:stop] = v
             res_map = {
-                k: (v.reshape(*lead, *horiz_shape) if k in horiz_outputs else v.reshape(lead))
+                k: (
+                    v.reshape(*lead, *horiz_shape)
+                    if k in horiz_outputs
+                    else v.reshape(lead)
+                )
                 for k, v in accum.items()
             }
 
@@ -737,7 +851,11 @@ def _run_horiz_batch_op(
         if constants is not None and not constants.is_default:
             ov = constants.overrides()
             if ov:
-                hist_line += " constants(" + ", ".join(f"{k}={v:.12g}" for k, v in ov.items()) + ")"
+                hist_line += (
+                    " constants("
+                    + ", ".join(f"{k}={v:.12g}" for k, v in ov.items())
+                    + ")"
+                )
         base_attrs = append_history(base_attrs, hist_line)
 
     wrapped: dict[str, Any] = {}
@@ -784,8 +902,16 @@ def _eval_poisson_kernel(
             else rhs.reshape(resolved_grid.nlat, resolved_grid.nlon)
         )
         rhs_gg = np.asarray(fwd.regrid_values(rhs_2d, axis=-1), dtype=work_dtype)
-        rhs_arg = rhs_gg.reshape(-1, gg.size) if rhs.ndim == 2 else rhs_gg.reshape(gg.size)
-        raw = native_fn(rhs_arg, _native_pl(gg), trunc, include_chi=include_chi, constants=resolved_mc)
+        rhs_arg = (
+            rhs_gg.reshape(-1, gg.size) if rhs.ndim == 2 else rhs_gg.reshape(gg.size)
+        )
+        raw = native_fn(
+            rhs_arg,
+            _native_pl(gg),
+            trunc,
+            include_chi=include_chi,
+            constants=resolved_mc,
+        )
         gu_gg = np.asarray(raw["grad_chi_u"]).reshape(*rhs_gg.shape)
         gv_gg = np.asarray(raw["grad_chi_v"]).reshape(*rhs_gg.shape)
         gu_ll, gv_ll = bwd.apply_vector(gu_gg, gv_gg, axis=-1)
@@ -796,9 +922,13 @@ def _eval_poisson_kernel(
         }
         if include_chi and "chi" in raw:
             chi_gg = np.asarray(raw["chi"]).reshape(*rhs_gg.shape)
-            out["chi"] = np.asarray(bwd.regrid_values(chi_gg, axis=-1), dtype=work_dtype)
+            out["chi"] = np.asarray(
+                bwd.regrid_values(chi_gg, axis=-1), dtype=work_dtype
+            )
         return out
-    return native_fn(rhs, _native_pl(gg), trunc, include_chi=include_chi, constants=resolved_mc)
+    return native_fn(
+        rhs, _native_pl(gg), trunc, include_chi=include_chi, constants=resolved_mc
+    )
 
 
 def solve_spherical_poisson(
@@ -815,7 +945,11 @@ def solve_spherical_poisson(
 ) -> dict[str, Any]:
     """Solve ``nabla^2 chi = rhs'`` globally on a Gaussian or global RegularLatLon grid."""
     resolved_mc = coerce_mass_correction_constants(constants)
-    horiz_outs = ("grad_chi_u", "grad_chi_v", "chi") if include_chi else ("grad_chi_u", "grad_chi_v")
+    horiz_outs = (
+        ("grad_chi_u", "grad_chi_v", "chi")
+        if include_chi
+        else ("grad_chi_u", "grad_chi_v")
+    )
     return _run_horiz_batch_op(
         rhs,
         (),
@@ -829,7 +963,12 @@ def solve_spherical_poisson(
         horiz_outputs=horiz_outs,
         scalar_outputs=("global_mean_rhs",),
         kernel=lambda fl, rg, wd: _eval_poisson_kernel(
-            fl, rg, wd, ntrunc=ntrunc, include_chi=bool(include_chi), resolved_mc=resolved_mc
+            fl,
+            rg,
+            wd,
+            ntrunc=ntrunc,
+            include_chi=bool(include_chi),
+            resolved_mc=resolved_mc,
         ),
         constants=resolved_mc,
     )
@@ -984,7 +1123,9 @@ def _eval_gpmasscor_kernel(
     ps_old = np.exp(np.asarray(lnsp, dtype=np.float64))
     ps_new = ps_old + dp_ll
     if np.any(ps_new <= 0.0) or not np.all(np.isfinite(ps_new)):
-        raise ValueError("GPMASSCOR produced non-positive surface pressure on target grid")
+        raise ValueError(
+            "GPMASSCOR produced non-positive surface pressure on target grid"
+        )
     out: dict[str, np.ndarray] = {
         "ps_corrected": np.asarray(ps_new, dtype=work_dtype),
         "lnsp_corrected": np.asarray(np.log(ps_new), dtype=work_dtype),
@@ -993,7 +1134,14 @@ def _eval_gpmasscor_kernel(
     if "weights" in raw:
         w_ll = bwd.regrid_values(np.asarray(raw["weights"]).reshape(sh_gg), axis=-1)
         out["weights"] = np.asarray(w_ll, dtype=work_dtype)
-    for k in ("mass_current", "mass_target", "dm", "dm_ratio_pct", "max_diff_pct", "rms_diff_pct"):
+    for k in (
+        "mass_current",
+        "mass_target",
+        "dm",
+        "dm_ratio_pct",
+        "max_diff_pct",
+        "rms_diff_pct",
+    ):
         out[k] = np.asarray(raw[k], dtype=np.float64)
     return out
 

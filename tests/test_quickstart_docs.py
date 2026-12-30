@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
 import textwrap
+from pathlib import Path
 
 import pytest
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 _FENCED_PYTHON_RE = re.compile(r"```python\n(.*?)```", re.DOTALL)
@@ -36,7 +35,9 @@ def _extract_rst_python_blocks(text: str) -> list[str]:
     while idx < len(lines):
         if lines[idx].strip() == ".. code-block:: python":
             idx += 1
-            while idx < len(lines) and (not lines[idx].strip() or lines[idx].lstrip().startswith(":")):
+            while idx < len(lines) and (
+                not lines[idx].strip() or lines[idx].lstrip().startswith(":")
+            ):
                 idx += 1
             block_lines: list[str] = []
             while idx < len(lines):
@@ -72,7 +73,9 @@ def _collect_quickstart_snippets() -> list[tuple[str, str]]:
         (REPO_ROOT / "README_PYPI.md").read_text(encoding="utf-8"),
         "Quick Start",
     )
-    assert pypi_blocks, "Expected at least one Python block in README_PYPI.md Quick Start"
+    assert pypi_blocks, (
+        "Expected at least one Python block in README_PYPI.md Quick Start"
+    )
     for i, block in enumerate(pypi_blocks, 1):
         snippets.append((f"README_PYPI.md#quick-start-{i}", block))
 
@@ -114,10 +117,15 @@ def test_docs_installation_and_toctree_links() -> None:
     assert "\n   tutorials\n" in index_text
 
     tutorials_text = (REPO_ROOT / "docs" / "tutorials.rst").read_text(encoding="utf-8")
-    notebooks = sorted(p.name for p in (REPO_ROOT / "docs" / "notebooks").glob("*.ipynb"))
+    notebooks = sorted(
+        p.name for p in (REPO_ROOT / "docs" / "notebooks").glob("*.ipynb")
+    )
     assert len(notebooks) == 14
     for nb_name in notebooks:
         assert nb_name in tutorials_text, f"Missing {nb_name} in docs/tutorials.rst"
 
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "from fullpos import Regridder, regrid, spectral_wind_synthesis" not in readme_text
+    assert (
+        "from fullpos import Regridder, regrid, spectral_wind_synthesis"
+        not in readme_text
+    )

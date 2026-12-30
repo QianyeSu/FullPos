@@ -64,7 +64,9 @@ def test_lam_fit_synthesis_derivatives_and_parseval(dtype):
     assert mode_m[0] == 0 and mode_n[0] == 0
     assert np.all((mode_m >= 0) & (mode_m <= nmsmax))
     assert np.all(np.abs(mode_n) <= nsmax)
-    assert np.all((mode_m * nsmax) ** 2 + (mode_n * nmsmax) ** 2 <= (nmsmax * nsmax) ** 2)
+    assert np.all(
+        (mode_m * nsmax) ** 2 + (mode_n * nmsmax) ** 2 <= (nmsmax * nsmax) ** 2
+    )
     expected_n_modes = sum(
         1
         + max(
@@ -76,8 +78,12 @@ def test_lam_fit_synthesis_derivatives_and_parseval(dtype):
         for m in range(nmsmax + 1)
     )
     assert n_modes == expected_n_modes
-    np.testing.assert_allclose(mode_kx, mode_m * info["exwn"], rtol=1.0e-14, atol=1.0e-14)
-    np.testing.assert_allclose(mode_ky, mode_n * info["eywn"], rtol=1.0e-14, atol=1.0e-14)
+    np.testing.assert_allclose(
+        mode_kx, mode_m * info["exwn"], rtol=1.0e-14, atol=1.0e-14
+    )
+    np.testing.assert_allclose(
+        mode_ky, mode_n * info["eywn"], rtol=1.0e-14, atol=1.0e-14
+    )
     expected_weight = np.where((mode_m == 0) & (mode_n == 0), 1.0, 2.0)
     np.testing.assert_array_equal(mode_weight, expected_weight)
 
@@ -90,7 +96,9 @@ def test_lam_fit_synthesis_derivatives_and_parseval(dtype):
     np.testing.assert_allclose(rec_single, f0, rtol=tol, atol=tol)
 
     spec_batch = lam_fit(batch, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
-    rec_batch = lam_synthesis(spec_batch, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
+    rec_batch = lam_synthesis(
+        spec_batch, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax
+    )
     assert spec_batch.dtype == dtype and rec_batch.dtype == dtype
     np.testing.assert_allclose(rec_batch, batch, rtol=tol, atol=tol)
 
@@ -109,7 +117,9 @@ def test_lam_fit_synthesis_derivatives_and_parseval(dtype):
     np.testing.assert_allclose(lam.synthesis(sdy), expected_dy, rtol=tol, atol=tol)
 
     # Parseval energy, domain mean, and max mode amplitude
-    norms = lam_spectral_norms(spec_batch, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
+    norms = lam_spectral_norms(
+        spec_batch, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax
+    )
     grid_rms = np.sqrt(np.mean(batch.astype(np.float64) ** 2, axis=(-2, -1)))
     grid_mean = np.mean(batch.astype(np.float64), axis=(-2, -1))
     spec_f64 = spec_batch.astype(np.float64)
@@ -117,7 +127,7 @@ def test_lam_fit_synthesis_derivatives_and_parseval(dtype):
     mode_im = np.where(mode_weight == 1.0, 0.0, spec_f64[:, 1::2])
     expected_max_amp = np.max(np.hypot(mode_re, mode_im), axis=-1)
     np.testing.assert_allclose(norms["rms"], grid_rms, rtol=tol, atol=tol)
-    np.testing.assert_allclose(norms["total_energy"], grid_rms ** 2, rtol=tol, atol=tol)
+    np.testing.assert_allclose(norms["total_energy"], grid_rms**2, rtol=tol, atol=tol)
     np.testing.assert_allclose(norms["mean"], grid_mean, rtol=tol, atol=tol)
     np.testing.assert_allclose(norms["max_amp"], expected_max_amp, rtol=tol, atol=tol)
     np.testing.assert_allclose(norms["max_amp"], [1.75, 0.75], rtol=tol, atol=tol)
@@ -194,9 +204,19 @@ def test_lam_spectral_filters_and_cache_clear():
         )
         spec = lam_fit(field, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
         spec_f = lam_spectral_filter_coeffs(
-            spec, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax, kind=kind, cutoff=0.6
+            spec,
+            nx=nx,
+            ny=ny,
+            dx=dx,
+            dy=dy,
+            nmsmax=nmsmax,
+            nsmax=nsmax,
+            kind=kind,
+            cutoff=0.6,
         )
-        unfused = lam_synthesis(spec_f, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
+        unfused = lam_synthesis(
+            spec_f, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax
+        )
         np.testing.assert_allclose(fused, unfused, rtol=1.0e-12, atol=1.0e-12)
 
     clear_caches()
@@ -206,7 +226,15 @@ def test_lam_spectral_filters_and_cache_clear():
     )
     spec = lam_fit(field, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax)
     spec_f = lam_spectral_filter_coeffs(
-        spec, nx=nx, ny=ny, dx=dx, dy=dy, nmsmax=nmsmax, nsmax=nsmax, kind="gaussian", cutoff=0.6
+        spec,
+        nx=nx,
+        ny=ny,
+        dx=dx,
+        dy=dy,
+        nmsmax=nmsmax,
+        nsmax=nsmax,
+        kind="gaussian",
+        cutoff=0.6,
     )
     np.testing.assert_allclose(
         fused2,

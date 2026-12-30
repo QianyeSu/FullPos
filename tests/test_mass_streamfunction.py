@@ -77,9 +77,9 @@ def test_analytical_hadley_and_walker_pure_pressure() -> None:
     # Check peak mid-level analytical value
     k_mid = nlev // 2
     p_mid = p_full[k_mid] - p_half[0]
-    expected_mid = (
-        2.0 * math.pi * _RADIUS * np.cos(np.deg2rad(ax_lat)) / _RG
-    ) * (v0 * np.sin(2.0 * np.deg2rad(ax_lat)) * p_mid)
+    expected_mid = (2.0 * math.pi * _RADIUS * np.cos(np.deg2rad(ax_lat)) / _RG) * (
+        v0 * np.sin(2.0 * np.deg2rad(ax_lat)) * p_mid
+    )
     np.testing.assert_allclose(psi_h[k_mid], expected_mid, rtol=1e-11, atol=1e3)
 
     # Analytical Walker Cell: u(lambda, p) = U0 over [-15, 15] deg
@@ -184,7 +184,9 @@ def test_mass_streamfunction_all_7_grid_families(grid_factory) -> None:
     assert np.isfinite(psi_z).any()
 
 
-def test_mass_streamfunction_explicit_lat_lon_area_and_barotropic_below_surface() -> None:
+def test_mass_streamfunction_explicit_lat_lon_area_and_barotropic_below_surface() -> (
+    None
+):
     if not _HAS_NATIVE:
         pytest.skip("native extension unavailable")
 

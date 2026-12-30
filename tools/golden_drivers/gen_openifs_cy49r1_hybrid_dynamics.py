@@ -65,15 +65,10 @@ UPSTREAM_ADIAB_SRCS: tuple[str, ...] = (
     "ifs-source/arpifs/adiab/gpmasscor.F90",
 )
 
-UPSTREAM_HEADERS: tuple[str, ...] = (
-    "ifs-source/arpifs/function/fcttrm.func.h",
-)
+UPSTREAM_HEADERS: tuple[str, ...] = ("ifs-source/arpifs/function/fcttrm.func.h",)
 
 ALL_UPSTREAM_PATHS: tuple[str, ...] = (
-    (UPSTREAM_PARKIND,)
-    + UPSTREAM_MODULE_SRCS
-    + UPSTREAM_ADIAB_SRCS
-    + UPSTREAM_HEADERS
+    (UPSTREAM_PARKIND,) + UPSTREAM_MODULE_SRCS + UPSTREAM_ADIAB_SRCS + UPSTREAM_HEADERS
 )
 
 _GENERATED_INTFBS: dict[str, str] = {
@@ -380,7 +375,15 @@ def _compile_cy49r1_hybrid_dynamics_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy49r1_hybrid_dynamics_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -397,26 +400,89 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
 
     lib.cy49r1_hd_init_constants_c.argtypes = [c_dp]
     lib.cy49r1_hd_gphpre_gpgrxyb_c.argtypes = [
-        c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_hd_gpgrgeo_gpgrp_c.argtypes = [
-        c_i, c_i, c_i, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_hd_gpcty_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_hd_gppwc_gptco3_c.argtypes = [
-        c_i, c_i, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_hd_init_f8_c.argtypes = [c_dp, c_dp]
     lib.cy49r1_hd_gpmasscor_c.argtypes = [
-        c_i, c_d, c_d, c_d, c_d, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_d,
+        c_d,
+        c_d,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     return lib
 
@@ -433,8 +499,26 @@ def _hybrid_l19_ptop0() -> tuple[np.ndarray, np.ndarray]:
     """L19 hybrid (VAH, VBH) with p_top = 0 Pa (IFIRST = 2)."""
     p_half = np.array(
         [
-            0.0, 200.0, 600.0, 1400.0, 2800.0, 5000.0, 8000.0, 12000.0, 17500.0, 24500.0,
-            33000.0, 42500.0, 52500.0, 62500.0, 72000.0, 80500.0, 88000.0, 94000.0, 98500.0, 101325.0,
+            0.0,
+            200.0,
+            600.0,
+            1400.0,
+            2800.0,
+            5000.0,
+            8000.0,
+            12000.0,
+            17500.0,
+            24500.0,
+            33000.0,
+            42500.0,
+            52500.0,
+            62500.0,
+            72000.0,
+            80500.0,
+            88000.0,
+            94000.0,
+            98500.0,
+            101325.0,
         ],
         dtype=np.float64,
     )
@@ -451,8 +535,22 @@ def _hybrid_l15_ptop100() -> tuple[np.ndarray, np.ndarray]:
     """L15 hybrid (VAH, VBH) with p_top = 100 Pa > TOPPRES (IFIRST = 1)."""
     p_half = np.array(
         [
-            100.0, 500.0, 1500.0, 3500.0, 7000.0, 12000.0, 19000.0, 28000.0,
-            39000.0, 51000.0, 64000.0, 76000.0, 86500.0, 95000.0, 99000.0, 101325.0,
+            100.0,
+            500.0,
+            1500.0,
+            3500.0,
+            7000.0,
+            12000.0,
+            19000.0,
+            28000.0,
+            39000.0,
+            51000.0,
+            64000.0,
+            76000.0,
+            86500.0,
+            95000.0,
+            99000.0,
+            101325.0,
         ],
         dtype=np.float64,
     )
@@ -483,12 +581,32 @@ def _run_gpgrxyb(
     pxyb = _f64(np.zeros((7, kflev, kproma)))
     pxybder = _f64(np.zeros((9, kflev, kproma)))
     lib.cy49r1_hd_gphpre_gpgrxyb_c(
-        kproma, kflev, ndlnpr, 1 if laprxpk else 0,
-        _ptr(vah), _ptr(vbh), _ptr(ps), _ptr(prel), _ptr(prem),
-        _ptr(presh), _ptr(presf), _ptr(pxyb), _ptr(pxybder),
+        kproma,
+        kflev,
+        ndlnpr,
+        1 if laprxpk else 0,
+        _ptr(vah),
+        _ptr(vbh),
+        _ptr(ps),
+        _ptr(prel),
+        _ptr(prem),
+        _ptr(presh),
+        _ptr(presf),
+        _ptr(pxyb),
+        _ptr(pxybder),
     )
     xyb_names = ("delp", "rdelp", "lnpr", "alph", "rtgr", "rpre", "rpp")
-    der_names = ("lnprl", "lnprm", "alphl", "alphm", "alphpll", "alphplm", "coefd", "coefa", "coefapl")
+    der_names = (
+        "lnprl",
+        "lnprm",
+        "alphl",
+        "alphm",
+        "alphpll",
+        "alphplm",
+        "coefd",
+        "coefa",
+        "coefapl",
+    )
     return {
         "klev": kflev,
         "ncol": kproma,
@@ -513,13 +631,21 @@ def _build_gpgrxyb_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     prel = _f64([-1.5e-3, 8.0e-4, -2.2e-3])
     prem = _f64([1.1e-3, -6.5e-4, 1.7e-3])
     return {
-        "l19_ptop0_ndlnpr0": _run_gpgrxyb(lib, vah19, vbh19, ps, prel, prem, ndlnpr=0, laprxpk=True),
-        "l19_ptop0_ndlnpr1": _run_gpgrxyb(lib, vah19, vbh19, ps, prel, prem, ndlnpr=1, laprxpk=True),
-        "l15_ptop100_ndlnpr0": _run_gpgrxyb(lib, vah15, vbh15, ps, prel, prem, ndlnpr=0, laprxpk=True),
+        "l19_ptop0_ndlnpr0": _run_gpgrxyb(
+            lib, vah19, vbh19, ps, prel, prem, ndlnpr=0, laprxpk=True
+        ),
+        "l19_ptop0_ndlnpr1": _run_gpgrxyb(
+            lib, vah19, vbh19, ps, prel, prem, ndlnpr=1, laprxpk=True
+        ),
+        "l15_ptop100_ndlnpr0": _run_gpgrxyb(
+            lib, vah15, vbh15, ps, prel, prem, ndlnpr=0, laprxpk=True
+        ),
     }
 
 
-def _build_gpgrgeo_gpgrp_cases(lib: ctypes.CDLL, cst: dict[str, float]) -> dict[str, Any]:
+def _build_gpgrgeo_gpgrp_cases(
+    lib: ctypes.CDLL, cst: dict[str, float]
+) -> dict[str, Any]:
     rg = cst["rg"]
     rd = cst["rd"]
     rv = 1000.0 * (6.0221367e23 * 1.380658e-23) / 18.0153
@@ -571,19 +697,23 @@ def _build_gpgrgeo_gpgrp_cases(lib: ctypes.CDLL, cst: dict[str, float]) -> dict[
         prt[:, 0] = rd * t_iso
 
         # Col 1: dry baroclinic frontal thermal wind shear
-        t_midlat = 215.0 + 70.0 * (eta ** 1.4) + 18.0 * np.exp(-((eta - 0.15) / 0.12) ** 2)
+        t_midlat = (
+            215.0 + 70.0 * (eta**1.4) + 18.0 * np.exp(-(((eta - 0.15) / 0.12) ** 2))
+        )
         prt[:, 1] = rd * t_midlat
         prtl[:, 1] = rd * (-1.4e-5 * np.sin(math.pi * eta) - 0.6e-5)
         prtm[:, 1] = rd * (2.2e-5 * (0.4 - eta))
 
         # Col 2: moist tropical profile (R = Rd * (1 + retv * q))
-        t_trop = 196.0 + 105.0 * (eta ** 1.6) + 25.0 * np.exp(-((eta - 0.10) / 0.10) ** 2)
-        q_trop = 0.018 * (eta ** 3.2) + 2.5e-6
+        t_trop = (
+            196.0 + 105.0 * (eta**1.6) + 25.0 * np.exp(-(((eta - 0.10) / 0.10) ** 2))
+        )
+        q_trop = 0.018 * (eta**3.2) + 2.5e-6
         r_trop = rd * (1.0 + retv * q_trop)
         dt_dx = 3.0e-6 * np.sin(2.0 * math.pi * eta)
         dt_dy = -4.0e-6 * eta
-        dq_dx = -1.5e-9 * (eta ** 2.5)
-        dq_dy = 2.0e-9 * (eta ** 2.5)
+        dq_dx = -1.5e-9 * (eta**2.5)
+        dq_dy = 2.0e-9 * (eta**2.5)
         prt[:, 2] = r_trop * t_trop
         prtl[:, 2] = r_trop * dt_dx + t_trop * rd * retv * dq_dx
         prtm[:, 2] = r_trop * dt_dy + t_trop * rd * retv * dq_dy
@@ -600,21 +730,47 @@ def _build_gpgrgeo_gpgrp_cases(lib: ctypes.CDLL, cst: dict[str, float]) -> dict[
         psgrtm = _f64(np.zeros((kflev, ncol)))
 
         lib.cy49r1_hd_gpgrgeo_gpgrp_c(
-            ncol, kflev, 0, _ptr(vah), _ptr(vbh),
-            _ptr(ps), _ptr(prel), _ptr(prem), _ptr(porogl), _ptr(porogm),
-            _ptr(prt), _ptr(prtl), _ptr(prtm),
-            _ptr(presh), _ptr(presf), _ptr(pxyb), _ptr(pxybder),
-            _ptr(phihl), _ptr(phihm), _ptr(phifl), _ptr(phifm), _ptr(psgrtl), _ptr(psgrtm),
+            ncol,
+            kflev,
+            0,
+            _ptr(vah),
+            _ptr(vbh),
+            _ptr(ps),
+            _ptr(prel),
+            _ptr(prem),
+            _ptr(porogl),
+            _ptr(porogm),
+            _ptr(prt),
+            _ptr(prtl),
+            _ptr(prtm),
+            _ptr(presh),
+            _ptr(presf),
+            _ptr(pxyb),
+            _ptr(pxybder),
+            _ptr(phihl),
+            _ptr(phihm),
+            _ptr(phifl),
+            _ptr(phifm),
+            _ptr(psgrtl),
+            _ptr(psgrtm),
         )
 
-        iso_max_pgf = float(max(np.max(np.abs(psgrtl[:, 0])), np.max(np.abs(psgrtm[:, 0]))))
-        assert iso_max_pgf < 1e-13, f"{label}: isothermal zero-PGF exceeded 1e-13: {iso_max_pgf}"
+        iso_max_pgf = float(
+            max(np.max(np.abs(psgrtl[:, 0])), np.max(np.abs(psgrtm[:, 0])))
+        )
+        assert iso_max_pgf < 1e-13, (
+            f"{label}: isothermal zero-PGF exceeded 1e-13: {iso_max_pgf}"
+        )
 
         results[label] = {
             "klev": kflev,
             "ncol": ncol,
             "ndlnpr": 0,
-            "regimes": ["isothermal_steep_slope", "baroclinic_midlat_front", "moist_tropical"],
+            "regimes": [
+                "isothermal_steep_slope",
+                "baroclinic_midlat_front",
+                "moist_tropical",
+            ],
             "vah": vah.tolist(),
             "vbh": vbh.tolist(),
             "ps": ps.tolist(),
@@ -656,26 +812,42 @@ def _build_gpcty_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pspm = _f64([-8.0e-4, 1.5e-3, 1.2e-3])
     pevt = _f64([4.5e-3, -6.0e-3, 2.0e-3])
 
-    pu = _f64(np.column_stack([
-        22.0 * np.sin(math.pi * eta) + 4.0,
-        -18.0 * eta + 25.0 * np.exp(-((eta - 0.35) / 0.18) ** 2),
-        10.0 * np.cos(1.5 * math.pi * eta),
-    ]))
-    pv = _f64(np.column_stack([
-        -8.0 * np.cos(math.pi * eta),
-        14.0 * np.sin(2.0 * math.pi * eta),
-        -6.0 * (eta - 0.5),
-    ]))
-    pd = _f64(np.column_stack([
-        1.8e-5 * np.cos(math.pi * eta),
-        -2.5e-5 * np.sin(2.0 * math.pi * eta),
-        1.2e-5 * (2.0 * eta - 1.0),
-    ]))
-    dphycty = _f64(np.column_stack([
-        2.5e-6 * np.exp(-((eta - 0.75) / 0.15) ** 2),
-        -1.8e-6 * np.exp(-((eta - 0.60) / 0.20) ** 2),
-        1.1e-6 * np.sin(math.pi * eta),
-    ]))
+    pu = _f64(
+        np.column_stack(
+            [
+                22.0 * np.sin(math.pi * eta) + 4.0,
+                -18.0 * eta + 25.0 * np.exp(-(((eta - 0.35) / 0.18) ** 2)),
+                10.0 * np.cos(1.5 * math.pi * eta),
+            ]
+        )
+    )
+    pv = _f64(
+        np.column_stack(
+            [
+                -8.0 * np.cos(math.pi * eta),
+                14.0 * np.sin(2.0 * math.pi * eta),
+                -6.0 * (eta - 0.5),
+            ]
+        )
+    )
+    pd = _f64(
+        np.column_stack(
+            [
+                1.8e-5 * np.cos(math.pi * eta),
+                -2.5e-5 * np.sin(2.0 * math.pi * eta),
+                1.2e-5 * (2.0 * eta - 1.0),
+            ]
+        )
+    )
+    dphycty = _f64(
+        np.column_stack(
+            [
+                2.5e-6 * np.exp(-(((eta - 0.75) / 0.15) ** 2)),
+                -1.8e-6 * np.exp(-(((eta - 0.60) / 0.20) ** 2)),
+                1.1e-6 * np.sin(math.pi * eta),
+            ]
+        )
+    )
 
     variants: dict[str, Any] = {}
     for name, ldrubc, has_dphy in (
@@ -688,10 +860,25 @@ def _build_gpcty_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         pxyb = _f64(np.zeros((7, kflev, ncol)))
         pcty = _f64(np.zeros((5, kflev + 1, ncol)))
         lib.cy49r1_hd_gpcty_c(
-            ncol, kflev, 0, 1 if ldrubc else 0, 1 if has_dphy else 0,
-            _ptr(vah), _ptr(vbh), _ptr(ps), _ptr(pspl), _ptr(pspm), _ptr(pevt),
-            _ptr(pu), _ptr(pv), _ptr(pd), _ptr(dphycty),
-            _ptr(presh), _ptr(presf), _ptr(pxyb), _ptr(pcty),
+            ncol,
+            kflev,
+            0,
+            1 if ldrubc else 0,
+            1 if has_dphy else 0,
+            _ptr(vah),
+            _ptr(vbh),
+            _ptr(ps),
+            _ptr(pspl),
+            _ptr(pspm),
+            _ptr(pevt),
+            _ptr(pu),
+            _ptr(pv),
+            _ptr(pd),
+            _ptr(dphycty),
+            _ptr(presh),
+            _ptr(presf),
+            _ptr(pxyb),
+            _ptr(pcty),
         )
         evel = pcty[0]
         assert np.allclose(evel[-1], 0.0, atol=1e-13)
@@ -715,10 +902,25 @@ def _build_gpcty_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pxyb = _f64(np.zeros((7, kflev, ncol)))
     pcty = _f64(np.zeros((5, kflev + 1, ncol)))
     lib.cy49r1_hd_gpcty_c(
-        ncol, kflev, 0, 0, 0,
-        _ptr(vah), _ptr(vbh), _ptr(ps), _ptr(pspl), _ptr(pspm), _ptr(pevt),
-        _ptr(pu), _ptr(pv), _ptr(pd), _ptr(dphycty),
-        _ptr(presh), _ptr(presf), _ptr(pxyb), _ptr(pcty),
+        ncol,
+        kflev,
+        0,
+        0,
+        0,
+        _ptr(vah),
+        _ptr(vbh),
+        _ptr(ps),
+        _ptr(pspl),
+        _ptr(pspm),
+        _ptr(pevt),
+        _ptr(pu),
+        _ptr(pv),
+        _ptr(pd),
+        _ptr(dphycty),
+        _ptr(presh),
+        _ptr(presf),
+        _ptr(pxyb),
+        _ptr(pcty),
     )
 
     return {
@@ -757,28 +959,57 @@ def _build_gppwc_gptco3_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pxyb = _f64(np.zeros((7, kflev, ncol)))
     pxybder = _f64(np.zeros((9, kflev, ncol)))
     lib.cy49r1_hd_gphpre_gpgrxyb_c(
-        ncol, kflev, 0, 1, _ptr(vah), _ptr(vbh), _ptr(ps), _ptr(zeros), _ptr(zeros),
-        _ptr(presh), _ptr(presf), _ptr(pxyb), _ptr(pxybder),
+        ncol,
+        kflev,
+        0,
+        1,
+        _ptr(vah),
+        _ptr(vbh),
+        _ptr(ps),
+        _ptr(zeros),
+        _ptr(zeros),
+        _ptr(presh),
+        _ptr(presf),
+        _ptr(pxyb),
+        _ptr(pxybder),
     )
     delp = _f64(pxyb[0])
     ln_p_hpa = np.log(np.maximum(presf / 100.0, 1.0))
 
     # Tropical, midlatitude, polar moisture & ozone mixing ratios (kg kg-1)
-    pq = _f64(np.column_stack([
-        0.019 * (presf[:, 0] / ps[0]) ** 3.2 + 2.5e-6,
-        0.008 * (presf[:, 1] / ps[1]) ** 3.6 + 2.5e-6,
-        0.0016 * (presf[:, 2] / ps[2]) ** 4.0 + 2.5e-6,
-    ]))
-    po3 = _f64(np.column_stack([
-        9.5e-6 * np.exp(-((ln_p_hpa[:, 0] - math.log(15.0)) / 1.1) ** 2) + 4.0e-8,
-        8.5e-6 * np.exp(-((ln_p_hpa[:, 1] - math.log(35.0)) / 1.2) ** 2) + 6.0e-8,
-        7.8e-6 * np.exp(-((ln_p_hpa[:, 2] - math.log(55.0)) / 1.25) ** 2) + 5.0e-8,
-    ]))
+    pq = _f64(
+        np.column_stack(
+            [
+                0.019 * (presf[:, 0] / ps[0]) ** 3.2 + 2.5e-6,
+                0.008 * (presf[:, 1] / ps[1]) ** 3.6 + 2.5e-6,
+                0.0016 * (presf[:, 2] / ps[2]) ** 4.0 + 2.5e-6,
+            ]
+        )
+    )
+    po3 = _f64(
+        np.column_stack(
+            [
+                9.5e-6 * np.exp(-(((ln_p_hpa[:, 0] - math.log(15.0)) / 1.1) ** 2))
+                + 4.0e-8,
+                8.5e-6 * np.exp(-(((ln_p_hpa[:, 1] - math.log(35.0)) / 1.2) ** 2))
+                + 6.0e-8,
+                7.8e-6 * np.exp(-(((ln_p_hpa[:, 2] - math.log(55.0)) / 1.25) ** 2))
+                + 5.0e-8,
+            ]
+        )
+    )
 
     pwch = _f64(np.zeros((kflev + 1, ncol)))
     pdtco3 = _f64(np.zeros(ncol))
     lib.cy49r1_hd_gppwc_gptco3_c(
-        ncol, kflev, _ptr(presh), _ptr(delp), _ptr(pq), _ptr(po3), _ptr(pwch), _ptr(pdtco3),
+        ncol,
+        kflev,
+        _ptr(presh),
+        _ptr(delp),
+        _ptr(pq),
+        _ptr(po3),
+        _ptr(pwch),
+        _ptr(pdtco3),
     )
 
     assert np.all(pwch[0] == 0.0)
@@ -837,9 +1068,17 @@ def _build_gpmasscor_cases(lib: ctypes.CDLL, cst: dict[str, float]) -> dict[str,
         sp_out = _f64(np.zeros(nspec2))
         ps_mean_out = _f64(np.zeros(2))
         lib.cy49r1_hd_gpmasscor_c(
-            kgpmascor, rcmslp0, rtsur, pgmass0, pgmassi,
-            _ptr(pgmassinc_io), _ptr(lnsp_io), _ptr(orog_in),
-            _ptr(sp_in_out), _ptr(sp_out), _ptr(ps_mean_out),
+            kgpmascor,
+            rcmslp0,
+            rtsur,
+            pgmass0,
+            pgmassi,
+            _ptr(pgmassinc_io),
+            _ptr(lnsp_io),
+            _ptr(orog_in),
+            _ptr(sp_in_out),
+            _ptr(sp_out),
+            _ptr(ps_mean_out),
         )
         assert abs(float(ps_mean_out[0]) - pgmass0) / pgmass0 < 1e-13
         assert abs(float(ps_mean_out[1]) - pgmassi) / pgmassi < 1e-11

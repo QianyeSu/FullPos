@@ -28,12 +28,12 @@ from .constants import (
     coerce_constants,
 )
 from .pressure import (
-    _TargetPressureCache,
     _flatten_hybrid_columns,
     _flatten_surface_columns,
     _get_vertical_native,
     _is_temperature_name,
     _leading_chunk_selections,
+    _TargetPressureCache,
     _validate_pressure_data_array,
     _validate_same_coords,
 )
@@ -156,11 +156,17 @@ def interpolate_to_potential_temperature(
                 target_dim="potential_temperature",
                 target_name="potential_temperature",
                 levels=request.levels,
-                target_pressures_fn=lambda sel, t_b, ps_b, q_b, _o: cache.get_or_compute(
-                    sel,
-                    lambda: _theta_target_pressures(
-                        t_b, request=request, ps_block=ps_b, q_block=q_b, constants=tc
-                    ),
+                target_pressures_fn=lambda sel, t_b, ps_b, q_b, _o: (
+                    cache.get_or_compute(
+                        sel,
+                        lambda: _theta_target_pressures(
+                            t_b,
+                            request=request,
+                            ps_block=ps_b,
+                            q_block=q_b,
+                            constants=tc,
+                        ),
+                    )
                 ),
                 chunks=chunks,
                 auto_stream=auto_stream,
@@ -250,7 +256,9 @@ def prepare_potential_temperature_request(
         hybrid_coefficients=hybrid_coefficients,
         surface_pressure=surface_pressure,
     )
-    temp = _resolve_temperature(values, reference, temperature=temperature, chunks=chunks)
+    temp = _resolve_temperature(
+        values, reference, temperature=temperature, chunks=chunks
+    )
     humidity = _resolve_specific_humidity(
         values,
         reference,
@@ -299,7 +307,9 @@ def _resolve_temperature(
         t_name = _find_prognostic_var(values, ("t", "T", "ta", "temperature"))
         if t_name is not None:
             temperature = values[t_name]
-        elif is_dataarray(values) and _is_temperature_name(str(values.name or ""), values):
+        elif is_dataarray(values) and _is_temperature_name(
+            str(values.name or ""), values
+        ):
             temperature = values
         else:
             raise ValueError(
@@ -308,7 +318,9 @@ def _resolve_temperature(
             )
     if not is_dataarray(temperature):
         raise TypeError("temperature must be an xarray.DataArray")
-    _validate_pressure_data_array(temperature, chunks=chunks, variable_name="temperature")
+    _validate_pressure_data_array(
+        temperature, chunks=chunks, variable_name="temperature"
+    )
     if temperature.dims != reference.dims or not shapes_equal(
         temperature.shape, reference.shape
     ):
@@ -430,7 +442,9 @@ def _interpolate_data_array(
         operator_prefix="theta",
         extra_attrs=_theta_extra_attrs(request.specific_humidity is not None),
         history_line=_theta_history_line(request.levels),
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=(_lazy := _lazy_target_args(request, eff_history))[0],
         lazy_aux=_lazy[1],
     )
@@ -469,7 +483,9 @@ def _interpolate_wind_pair(
         operator_name="theta_ppuv",
         extra_attrs=_theta_extra_attrs(request.specific_humidity is not None),
         history_line=_theta_history_line(request.levels),
-        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(*a, **kw),
+        leading_chunk_selections_fn=lambda *a, **kw: _leading_chunk_selections(
+            *a, **kw
+        ),
         lazy_spec=lazy_spec,
         lazy_aux=lazy_aux,
     )

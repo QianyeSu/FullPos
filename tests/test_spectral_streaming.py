@@ -77,7 +77,9 @@ def test_streaming_signatures_lazy_import_and_invalid_chunk_size() -> None:
     for fn in expected_funcs:
         params = inspect.signature(fn).parameters
         assert "chunk_size" in params, f"{fn.__name__} missing chunk_size"
-        assert params["chunk_size"].default == "auto", f"{fn.__name__} chunk_size default != 'auto'"
+        assert params["chunk_size"].default == "auto", (
+            f"{fn.__name__} chunk_size default != 'auto'"
+        )
         assert "num_threads" in params, f"{fn.__name__} missing num_threads"
         assert params["num_threads"].default is None
 
@@ -97,8 +99,12 @@ def test_streaming_signatures_lazy_import_and_invalid_chunk_size() -> None:
         "derivatives_ci",
         "vordiv_ci",
     ):
-        m_params = inspect.signature(getattr(LamSpectralTransform, meth_name)).parameters
-        assert "chunk_size" in m_params, f"LamSpectralTransform.{meth_name} missing chunk_size"
+        m_params = inspect.signature(
+            getattr(LamSpectralTransform, meth_name)
+        ).parameters
+        assert "chunk_size" in m_params, (
+            f"LamSpectralTransform.{meth_name} missing chunk_size"
+        )
         assert m_params["chunk_size"].default == "auto"
         assert "num_threads" in m_params
 
@@ -128,7 +134,9 @@ def test_streaming_signatures_lazy_import_and_invalid_chunk_size() -> None:
             lam_crop_ci_domain(arr, (8, 12), chunk_size=bad)  # type: ignore[arg-type]
 
 
-def _make_winds(grid_name: str, nlev: int, *, dtype: Any = np.float64) -> tuple[np.ndarray, np.ndarray]:
+def _make_winds(
+    grid_name: str, nlev: int, *, dtype: Any = np.float64
+) -> tuple[np.ndarray, np.ndarray]:
     g = parse_grid(grid_name)
     rng = np.random.default_rng(100)
     shape = (nlev, *_grid_shape(g))
@@ -152,7 +160,14 @@ def test_gaussian_helmholtz_fpuv2kp_vordiv_ke_norms_fit_regrid_parity(
 
     # 1. helmholtz_decomposition parity (None vs 2 vs "auto") + non-trailing axis
     ref_h = helmholtz_decomposition(
-        u, v, grid=g, include_potentials=True, include_vordiv=True, include_ke=True, axis=axis, chunk_size=None
+        u,
+        v,
+        grid=g,
+        include_potentials=True,
+        include_vordiv=True,
+        include_ke=True,
+        axis=axis,
+        chunk_size=None,
     )
     for cs in ("auto", 2):
         got_h = helmholtz_decomposition(
@@ -176,15 +191,32 @@ def test_gaussian_helmholtz_fpuv2kp_vordiv_ke_norms_fit_regrid_parity(
     v_t = np.moveaxis(v, 0, -1)
     t_axis: int | tuple[int, ...] = 0 if g.is_reduced else (0, 1)
     got_ht = helmholtz_decomposition(
-        u_t, v_t, grid=g, include_potentials=True, axis=t_axis, chunk_size=3, num_threads=1
+        u_t,
+        v_t,
+        grid=g,
+        include_potentials=True,
+        axis=t_axis,
+        chunk_size=3,
+        num_threads=1,
     )
     assert got_ht["u_rot"].shape == u_t.shape
-    np.testing.assert_allclose(np.moveaxis(got_ht["u_rot"], -1, 0), ref_h["u_rot"], rtol=tol, atol=tol)
+    np.testing.assert_allclose(
+        np.moveaxis(got_ht["u_rot"], -1, 0), ref_h["u_rot"], rtol=tol, atol=tol
+    )
 
     # 2. fpuv2kp (grid & spectral_input)
-    ref_kp = fpuv2kp(u, v, grid=g, include_vordiv=True, include_ke=True, axis=axis, chunk_size=None)
+    ref_kp = fpuv2kp(
+        u, v, grid=g, include_vordiv=True, include_ke=True, axis=axis, chunk_size=None
+    )
     got_kp = fpuv2kp(
-        u, v, grid=g, include_vordiv=True, include_ke=True, axis=axis, chunk_size=2, num_threads=1
+        u,
+        v,
+        grid=g,
+        include_vordiv=True,
+        include_ke=True,
+        axis=axis,
+        chunk_size=2,
+        num_threads=1,
     )
     for key in ref_kp:
         np.testing.assert_allclose(got_kp[key], ref_kp[key], rtol=tol, atol=tol)
@@ -224,9 +256,15 @@ def test_gaussian_helmholtz_fpuv2kp_vordiv_ke_norms_fit_regrid_parity(
         np.testing.assert_allclose(sn_c[k], sn_ref[k], rtol=tol, atol=tol)
 
     ke_g_ref = kinetic_energy_spectrum(u, v, grid=g, axis=axis, chunk_size=None)
-    ke_g_c = kinetic_energy_spectrum(u, v, grid=g, axis=axis, chunk_size=2, num_threads=1)
-    ke_s_ref = kinetic_energy_spectrum(vor_ref, div_ref, spectral_input=True, chunk_size=None)
-    ke_s_c = kinetic_energy_spectrum(vor_ref, div_ref, spectral_input=True, chunk_size=2, num_threads=1)
+    ke_g_c = kinetic_energy_spectrum(
+        u, v, grid=g, axis=axis, chunk_size=2, num_threads=1
+    )
+    ke_s_ref = kinetic_energy_spectrum(
+        vor_ref, div_ref, spectral_input=True, chunk_size=None
+    )
+    ke_s_c = kinetic_energy_spectrum(
+        vor_ref, div_ref, spectral_input=True, chunk_size=2, num_threads=1
+    )
     for k in ("wavenumber", "total", "rotational", "divergent"):
         np.testing.assert_allclose(ke_g_c[k], ke_g_ref[k], rtol=tol, atol=tol)
         np.testing.assert_allclose(ke_s_c[k], ke_s_ref[k], rtol=tol, atol=tol)
@@ -241,14 +279,20 @@ def test_gaussian_helmholtz_fpuv2kp_vordiv_ke_norms_fit_regrid_parity(
     np.testing.assert_allclose(c_chunks, c_fit_ref, rtol=tol, atol=tol)
 
     g_tgt = parse_grid("O8" if grid_name == "F8" else "F8")
-    reg_ref = spectral_regrid_batch(u_flat, source_grid=g, target_grid=g_tgt, chunk_size=None)
-    reg_c = spectral_regrid_batch(u_flat, source_grid=g, target_grid=g_tgt, chunk_size=2, num_threads=1)
+    reg_ref = spectral_regrid_batch(
+        u_flat, source_grid=g, target_grid=g_tgt, chunk_size=None
+    )
+    reg_c = spectral_regrid_batch(
+        u_flat, source_grid=g, target_grid=g_tgt, chunk_size=2, num_threads=1
+    )
     np.testing.assert_allclose(reg_c, reg_ref, rtol=1e-5, atol=1e-5)
 
     reg_chunks = spectral_regrid_chunks(
         u_flat, source_grid=g, target_grid=g_tgt, chunk_size=2, num_threads=1
     )
-    np.testing.assert_allclose(reg_chunks, reg_ref.reshape((u_flat.shape[0], g_tgt.size)), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(
+        reg_chunks, reg_ref.reshape((u_flat.shape[0], g_tgt.size)), rtol=1e-5, atol=1e-5
+    )
 
 
 @pytest.mark.parametrize("dtype", [np.float64, np.float32])
@@ -262,10 +306,14 @@ def test_lam_ezone_and_healpix_slab_parity(dtype: Any) -> None:
 
     # lam_extend_ezone & lam_crop_ci_domain parity (including Fortran-contiguous slice)
     ext_ref = lam_extend_ezone(arr, e_width=(6, 8), method="boyd", chunk_size=None)
-    ext_c = lam_extend_ezone(arr, e_width=(6, 8), method="boyd", chunk_size=2, num_threads=1)
+    ext_c = lam_extend_ezone(
+        arr, e_width=(6, 8), method="boyd", chunk_size=2, num_threads=1
+    )
     np.testing.assert_array_equal(ext_c, ext_ref)
 
-    ext_f = lam_extend_ezone(np.asfortranarray(arr), e_width=(6, 8), method="boyd", chunk_size=2)
+    ext_f = lam_extend_ezone(
+        np.asfortranarray(arr), e_width=(6, 8), method="boyd", chunk_size=2
+    )
     np.testing.assert_array_equal(ext_f, ext_ref)
 
     crop_ref = lam_crop_ci_domain(ext_ref, (ny, nx), chunk_size=None)
@@ -274,7 +322,9 @@ def test_lam_ezone_and_healpix_slab_parity(dtype: Any) -> None:
     np.testing.assert_array_equal(crop_c, crop_ref)
 
     # lam_* module functions & LamSpectralTransform.{filter_ci, derivatives_ci, vordiv_ci}
-    lam = LamSpectralTransform.with_ezone(nx, ny, dx, dy, e_width=(6, 8), nmsmax=8, nsmax=6)
+    lam = LamSpectralTransform.with_ezone(
+        nx, ny, dx, dy, e_width=(6, 8), nmsmax=8, nsmax=6
+    )
     f_ci_ref = lam.filter_ci(arr, chunk_size=None)
     f_ci_c = lam.filter_ci(arr, chunk_size=2, num_threads=1)
     np.testing.assert_allclose(f_ci_c, f_ci_ref, rtol=tol, atol=tol)
@@ -290,36 +340,89 @@ def test_lam_ezone_and_healpix_slab_parity(dtype: Any) -> None:
     np.testing.assert_allclose(div_ci_c, div_ci_ref, rtol=tol, atol=tol)
 
     c_lam_ref = lam_fit(ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None)
-    c_lam_c = lam_fit(ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1)
+    c_lam_c = lam_fit(
+        ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
+    )
     np.testing.assert_allclose(c_lam_c, c_lam_ref, rtol=tol, atol=tol)
 
     s_lam_ref = lam_synthesis(
-        c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None
+        c_lam_ref,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=None,
     )
     s_lam_c = lam_synthesis(
-        c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
+        c_lam_ref,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=2,
+        num_threads=1,
     )
     np.testing.assert_allclose(s_lam_c, s_lam_ref, rtol=tol, atol=tol)
 
-    ldx_r, ldy_r = lam_derivatives(ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None)
-    ldx_c, ldy_c = lam_derivatives(ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1)
+    ldx_r, ldy_r = lam_derivatives(
+        ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None
+    )
+    ldx_c, ldy_c = lam_derivatives(
+        ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
+    )
     np.testing.assert_allclose(ldx_c, ldx_r, rtol=tol, atol=tol)
     np.testing.assert_allclose(ldy_c, ldy_r, rtol=tol, atol=tol)
 
     sdx_r, sdy_r = lam_derivatives_spectral(
-        c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None
+        c_lam_ref,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=None,
     )
     sdx_c, sdy_c = lam_derivatives_spectral(
-        c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
+        c_lam_ref,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=2,
+        num_threads=1,
     )
     np.testing.assert_allclose(sdx_c, sdx_r, rtol=tol, atol=tol)
     np.testing.assert_allclose(sdy_c, sdy_r, rtol=tol, atol=tol)
 
     lvor_r, ldiv_r, lmu_r, lmv_r = lam_uv_to_vordiv(
-        c_lam_ref, c_lam_ref * 0.5, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None
+        c_lam_ref,
+        c_lam_ref * 0.5,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=None,
     )
     lvor_c, ldiv_c, lmu_c, lmv_c = lam_uv_to_vordiv(
-        c_lam_ref, c_lam_ref * 0.5, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
+        c_lam_ref,
+        c_lam_ref * 0.5,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=2,
+        num_threads=1,
     )
     np.testing.assert_allclose(lvor_c, lvor_r, rtol=tol, atol=tol)
     np.testing.assert_allclose(ldiv_c, ldiv_r, rtol=tol, atol=tol)
@@ -327,34 +430,91 @@ def test_lam_ezone_and_healpix_slab_parity(dtype: Any) -> None:
     np.testing.assert_allclose(lmv_c, lmv_r, rtol=tol, atol=tol)
 
     lu_r, lv_r = lam_vordiv_to_uv(
-        lvor_r, ldiv_r, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, mean_u=lmu_r, mean_v=lmv_r, chunk_size=None
+        lvor_r,
+        ldiv_r,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        mean_u=lmu_r,
+        mean_v=lmv_r,
+        chunk_size=None,
     )
     lu_c, lv_c = lam_vordiv_to_uv(
-        lvor_r, ldiv_r, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, mean_u=lmu_r, mean_v=lmv_r, chunk_size=2, num_threads=1
+        lvor_r,
+        ldiv_r,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        mean_u=lmu_r,
+        mean_v=lmv_r,
+        chunk_size=2,
+        num_threads=1,
     )
     np.testing.assert_allclose(lu_c, lu_r, rtol=tol, atol=tol)
     np.testing.assert_allclose(lv_c, lv_r, rtol=tol, atol=tol)
 
-    lf_r = lam_spectral_filter(ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None)
-    lf_c = lam_spectral_filter(ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1)
+    lf_r = lam_spectral_filter(
+        ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None
+    )
+    lf_c = lam_spectral_filter(
+        ext_ref, dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
+    )
     np.testing.assert_allclose(lf_c, lf_r, rtol=tol, atol=tol)
 
     lfc_r = lam_spectral_filter_coeffs(
-        c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None
+        c_lam_ref,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=None,
     )
     lfc_c = lam_spectral_filter_coeffs(
-        c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
+        c_lam_ref,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=2,
+        num_threads=1,
     )
     np.testing.assert_allclose(lfc_c, lfc_r, rtol=tol, atol=tol)
 
     ln_r = lam_spectral_norms(
-        c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=None
+        c_lam_ref,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=None,
     )
     ln_c = lam_spectral_norms(
-        c_lam_ref, nx=ext_ref.shape[-1], ny=ext_ref.shape[-2], dx=dx, dy=dy, nmsmax=8, nsmax=6, chunk_size=2, num_threads=1
+        c_lam_ref,
+        nx=ext_ref.shape[-1],
+        ny=ext_ref.shape[-2],
+        dx=dx,
+        dy=dy,
+        nmsmax=8,
+        nsmax=6,
+        chunk_size=2,
+        num_threads=1,
     )
     assert set(ln_r) == {"rms", "total_energy", "mean", "max_amp"}
-    np.testing.assert_allclose(ln_r["total_energy"], ln_r["rms"] ** 2, rtol=tol, atol=tol)
+    np.testing.assert_allclose(
+        ln_r["total_energy"], ln_r["rms"] ** 2, rtol=tol, atol=tol
+    )
     for k in ln_r:
         np.testing.assert_allclose(ln_c[k], ln_r[k], rtol=tol, atol=tol)
 
@@ -367,12 +527,22 @@ def test_lam_ezone_and_healpix_slab_parity(dtype: Any) -> None:
     np.testing.assert_allclose(hp_c_c, hp_c_ref, rtol=tol, atol=tol)
 
     hp_s_ref = healpix_synthesis(hp_c_ref, hp_grid, ntrunc=4, chunk_size=None)
-    hp_s_c = healpix_synthesis(hp_c_ref.T, hp_grid, ntrunc=4, axis=0, chunk_size=2, num_threads=1).T
+    hp_s_c = healpix_synthesis(
+        hp_c_ref.T, hp_grid, ntrunc=4, axis=0, chunk_size=2, num_threads=1
+    ).T
     np.testing.assert_allclose(hp_s_c, hp_s_ref, rtol=tol, atol=tol)
 
-    hpu_r, hpv_r = healpix_vordiv_synthesis(hp_c_ref, hp_c_ref * 0.5, hp_grid, ntrunc=4, chunk_size=None)
+    hpu_r, hpv_r = healpix_vordiv_synthesis(
+        hp_c_ref, hp_c_ref * 0.5, hp_grid, ntrunc=4, chunk_size=None
+    )
     hpu_c, hpv_c = healpix_vordiv_synthesis(
-        hp_c_ref.T, (hp_c_ref * 0.5).T, hp_grid, ntrunc=4, axis=0, chunk_size=2, num_threads=1
+        hp_c_ref.T,
+        (hp_c_ref * 0.5).T,
+        hp_grid,
+        ntrunc=4,
+        axis=0,
+        chunk_size=2,
+        num_threads=1,
     )
     np.testing.assert_allclose(hpu_c.T, hpu_r, rtol=tol, atol=tol)
     np.testing.assert_allclose(hpv_c.T, hpv_r, rtol=tol, atol=tol)
@@ -395,7 +565,9 @@ def test_dask_lazy_ezone_and_lam_ci_leading_chunk_sizing() -> None:
     ext_d = lam_extend_ezone(d_big, e_width=(6, 8), method="boyd", chunk_size=3)
     assert is_dask_array(ext_d)
     assert max(ext_d.chunks[0]) == 3
-    np.testing.assert_array_equal(ext_d.compute(), lam_extend_ezone(arr, e_width=(6, 8), method="boyd"))
+    np.testing.assert_array_equal(
+        ext_d.compute(), lam_extend_ezone(arr, e_width=(6, 8), method="boyd")
+    )
 
     crop_d = lam_crop_ci_domain(ext_d, (ny, nx), chunk_size=3)
     assert is_dask_array(crop_d)
@@ -426,11 +598,15 @@ def test_dask_lazy_ezone_and_lam_ci_leading_chunk_sizing() -> None:
     assert ext_small.chunks[0] == (1,) * 10
 
     # LamSpectralTransform.{filter_ci, derivatives_ci, vordiv_ci} honor leading-chunk sizing
-    lam = LamSpectralTransform.with_ezone(nx, ny, dx, dy, e_width=(6, 8), nmsmax=8, nsmax=6)
+    lam = LamSpectralTransform.with_ezone(
+        nx, ny, dx, dy, e_width=(6, 8), nmsmax=8, nsmax=6
+    )
     f_d = lam.filter_ci(d_big, chunk_size=3, num_threads=1)
     assert is_dask_array(f_d)
     assert max(f_d.chunks[0]) == 3
-    np.testing.assert_allclose(f_d.compute(), lam.filter_ci(arr, chunk_size=None), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        f_d.compute(), lam.filter_ci(arr, chunk_size=None), rtol=1e-12, atol=1e-12
+    )
 
     dx_d, dy_d = lam.derivatives_ci(d_big, chunk_size=3, num_threads=1)
     assert is_dask_array(dx_d) and is_dask_array(dy_d)
@@ -492,7 +668,9 @@ def test_operator_cost_profile_tight_max_mem_and_single_field_monolithic(
     _ = spectral_norms(vor[0], num_threads=1)
     _ = kinetic_energy_spectrum(u[0], v[0], grid=g, num_threads=1)
     _ = spectral_fit(u[0], grid=g, num_threads=1)
-    _ = spectral_regrid_batch(u[:1].reshape(1, -1), source_grid=g, target_grid=parse_grid("O8"), num_threads=1)
+    _ = spectral_regrid_batch(
+        u[:1].reshape(1, -1), source_grid=g, target_grid=parse_grid("O8"), num_threads=1
+    )
 
     lam = LamSpectralTransform.with_ezone(16, 12, 2000.0, 2000.0, e_width=4)
     arr2d = np.ones((12, 16), dtype=np.float64)
@@ -525,22 +703,42 @@ def test_operator_cost_profile_tight_max_mem_and_single_field_monolithic(
     # Default chunk_size="auto" on contiguous inputs without ResourceBudget runs 1 monolithic Rust pass
     seen_backend_chunks.clear()
     _ = helmholtz_decomposition(
-        u_many, v_many, grid=g, include_potentials=True, include_vordiv=True, include_ke=True
+        u_many,
+        v_many,
+        grid=g,
+        include_potentials=True,
+        include_vordiv=True,
+        include_ke=True,
     )
     assert seen_backend_chunks == [16]
     assert len(seen_spec_ops) == 1
 
     seen_spec_ops.clear()
     seen_backend_chunks.clear()
-    with resource_budget(max_mem="64KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"):
+    with resource_budget(
+        max_mem="64KiB", slab_min_levels=1, slab_min_chunk_bytes="1KiB"
+    ):
         dec_tight = helmholtz_decomposition(
-            u_many, v_many, grid=g, include_potentials=True, include_vordiv=True, include_ke=True
+            u_many,
+            v_many,
+            grid=g,
+            include_potentials=True,
+            include_vordiv=True,
+            include_ke=True,
         )
         assert max(seen_backend_chunks) < 16
         assert len(seen_backend_chunks) > 1
         np.testing.assert_allclose(
             dec_tight["u_rot"],
-            helmholtz_decomposition(u_many, v_many, grid=g, include_potentials=True, include_vordiv=True, include_ke=True, chunk_size=None)["u_rot"],
+            helmholtz_decomposition(
+                u_many,
+                v_many,
+                grid=g,
+                include_potentials=True,
+                include_vordiv=True,
+                include_ke=True,
+                chunk_size=None,
+            )["u_rot"],
             rtol=1e-12,
             atol=1e-12,
         )

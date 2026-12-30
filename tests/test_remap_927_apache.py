@@ -42,10 +42,14 @@ def _ifs_ab(nlev: int) -> tuple[np.ndarray, np.ndarray]:
     ak[-1] = 0.0
     bk[0] = 0.0
     bk[-1] = 1.0
-    return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(bk, dtype=np.float64)
+    return np.ascontiguousarray(ak, dtype=np.float64), np.ascontiguousarray(
+        bk, dtype=np.float64
+    )
 
 
-def _reference_ctstar(t_bot: float, ps1: float, pres1f_bot: float, poro1: float) -> tuple[float, float]:
+def _reference_ctstar(
+    t_bot: float, ps1: float, pres1f_bot: float, poro1: float
+) -> tuple[float, float]:
     """Exact OpenIFS CY49R1 ``ctstar.F90`` reference."""
     zdtdzsg = -_RDTDZ1 / _RG
     zalpha = zdtdzsg * _RD
@@ -53,7 +57,9 @@ def _reference_ctstar(t_bot: float, ps1: float, pres1f_bot: float, poro1: float)
     return ptstar, ptstar + zdtdzsg * poro1
 
 
-def _reference_fpview(psp1: float, psp2: float, pres2: np.ndarray, pdpblc: float) -> np.ndarray:
+def _reference_fpview(
+    psp1: float, psp2: float, pres2: np.ndarray, pdpblc: float
+) -> np.ndarray:
     """Exact OpenIFS CY49R1 ``fpview.F90`` reference weights."""
     zalt = 1.0 if abs(psp1 - psp2) - pdpblc >= 0.0 else 0.0
     p_min = min(psp1, psp2)
@@ -105,7 +111,17 @@ def _reference_ppt_col(
             0.0,
         ]
         zt = [288.15, 216.65, 216.65, 228.65, 270.65, 270.65, 214.65, 186.946, 186.946]
-        zz = [0.0, 11_000.0, 20_000.0, 32_000.0, 47_000.0, 51_000.0, 71_000.0, 84_852.0, 90_000.0]
+        zz = [
+            0.0,
+            11_000.0,
+            20_000.0,
+            32_000.0,
+            47_000.0,
+            51_000.0,
+            71_000.0,
+            84_852.0,
+            90_000.0,
+        ]
         zdtdz = [-0.0065, 0.0, 0.001, 0.0028, 0.0, -0.0028, -0.002, 0.0, 0.0]
         ipr = 8
         for idx in range(1, 9):
@@ -211,12 +227,21 @@ def _reference_apache_step_by_step(
         p2h = ak + bk * ps2[j]
         pres1h[j] = p1h
         pres2h[j] = p2h
-        tstar1, tsea1 = _reference_ctstar(float(t[j, -1]), float(ps1[j]), float(pres1f[j, -1]), float(poro1[j]))
+        tstar1, tsea1 = _reference_ctstar(
+            float(t[j, -1]), float(ps1[j]), float(pres1f[j, -1]), float(poro1[j])
+        )
         pts1[j] = tstar1
         pts2[j] = tstar1 + (_RDTDZ1 / _RG) * (float(poro2[j]) - float(poro1[j]))
         ztsea1[j] = tsea1
         t_out[j] = _reference_ppt_col(
-            pres1h[j], pres1f[j], pr0[j], t[j], target_p[j], float(poro1[j]), float(pts1[j]), float(ztsea1[j])
+            pres1h[j],
+            pres1f[j],
+            pr0[j],
+            t[j],
+            target_p[j],
+            float(poro1[j]),
+            float(pts1[j]),
+            float(ztsea1[j]),
         )
 
     u_out, v_out = column_pressure_ppuv(u, v, ak, bk, ps1, target_p)
@@ -237,7 +262,14 @@ def _reference_apache_step_by_step(
         if ps1[j] == ps2[j] and poro1[j] == poro2[j] and pts1[j] == pts2[j]:
             continue
         t_esc_j = _reference_ppt_col(
-            pres2h[j], pres2f[j], pr0[j], zte[j], target_p[j], float(poro2[j]), float(pts2[j]), float(ztsea1[j])
+            pres2h[j],
+            pres2f[j],
+            pr0[j],
+            zte[j],
+            target_p[j],
+            float(poro2[j]),
+            float(pts2[j]),
+            float(ztsea1[j]),
         )
         w = _reference_fpview(float(ps1[j]), float(ps2[j]), target_p[j], pdpblc)
         t_out[j] = w * t_out[j] + (1.0 - w) * t_esc_j
@@ -287,7 +319,19 @@ def test_apache_927_poro_diff_parity_uphill_and_downhill() -> None:
     for lescale in (False, True):
         for pdpblc in (0.0, 17500.0):
             ref_t, ref_u, ref_v, ref_q = _reference_apache_step_by_step(
-                t, u, v, q, ak, bk, ps1, ps2, target_p, poro1, poro2, lescale=lescale, pdpblc=pdpblc
+                t,
+                u,
+                v,
+                q,
+                ak,
+                bk,
+                ps1,
+                ps2,
+                target_p,
+                poro1,
+                poro2,
+                lescale=lescale,
+                pdpblc=pdpblc,
             )
             t_hyb, u_hyb, v_hyb, q_hyb, _ = apache_remap_927(
                 t,
@@ -307,9 +351,15 @@ def test_apache_927_poro_diff_parity_uphill_and_downhill() -> None:
                 use_ctstar=True,
             )
             np.testing.assert_allclose(t_hyb, ref_t, rtol=1e-12, atol=1e-11)
-            np.testing.assert_allclose(u_hyb[:, 1:], ref_u[:, 1:], rtol=1e-13, atol=1e-12)
-            np.testing.assert_allclose(v_hyb[:, 1:], ref_v[:, 1:], rtol=1e-13, atol=1e-12)
-            np.testing.assert_allclose(q_hyb[:, 1:], ref_q[:, 1:], rtol=1e-13, atol=1e-14)
+            np.testing.assert_allclose(
+                u_hyb[:, 1:], ref_u[:, 1:], rtol=1e-13, atol=1e-12
+            )
+            np.testing.assert_allclose(
+                v_hyb[:, 1:], ref_v[:, 1:], rtol=1e-13, atol=1e-12
+            )
+            np.testing.assert_allclose(
+                q_hyb[:, 1:], ref_q[:, 1:], rtol=1e-13, atol=1e-14
+            )
             np.testing.assert_allclose(u_hyb[:, :1], ref_u[:, :1], rtol=1e-6, atol=1e-5)
             np.testing.assert_allclose(v_hyb[:, :1], ref_v[:, :1], rtol=1e-6, atol=1e-5)
             np.testing.assert_allclose(q_hyb[:, :1], ref_q[:, :1], rtol=1e-6, atol=1e-7)
@@ -355,7 +405,9 @@ def test_apache_927_bit_exact_legacy_and_f32_and_empty_batch() -> None:
     tp_2d = np.broadcast_to(levels, (ncol, levels.size)).copy()
 
     # Bit-exact parity when PORO1 == PORO2 == None vs 1D constant target_levels (zero 3D buffer)
-    ref_t, ref_u, ref_v, ref_q = apache_pressure_interpolate(t, u, v, q, ak, bk, ps, tp_2d, None, False)
+    ref_t, ref_u, ref_v, ref_q = apache_pressure_interpolate(
+        t, u, v, q, ak, bk, ps, tp_2d, None, False
+    )
     one_d_t, one_d_u, one_d_v, one_d_q = apache_pressure_interpolate(
         t, u, v, q, ak, bk, ps, levels, None, False
     )
@@ -415,7 +467,14 @@ def test_apache_927_bit_exact_legacy_and_f32_and_empty_batch() -> None:
     ps_same = fpps_terrain_ps(t, ak, bk, ps, oro1, oro1, q=q)
     assert np.array_equal(ps_same, ps)
     t_eq_on, u_eq_on, v_eq_on, q_eq_on = apache_pressure_interpolate(
-        t, u, v, q, ak, bk, ps, None,
+        t,
+        u,
+        v,
+        q,
+        ak,
+        bk,
+        ps,
+        None,
         target_ps=ps_same,
         target_ak=ak_tgt,
         target_bk=bk_tgt,
@@ -425,7 +484,14 @@ def test_apache_927_bit_exact_legacy_and_f32_and_empty_batch() -> None:
         pdpblc=17500.0,
     )
     t_eq_off, u_eq_off, v_eq_off, q_eq_off = apache_pressure_interpolate(
-        t, u, v, q, ak, bk, ps, None,
+        t,
+        u,
+        v,
+        q,
+        ak,
+        bk,
+        ps,
+        None,
         target_ps=ps_same,
         target_ak=ak_tgt,
         target_bk=bk_tgt,
@@ -476,7 +542,13 @@ def _make_hydrostatic_dataset(
     with_grid_mapping: bool = True,
 ) -> xr.Dataset:
     """Create a hydrostatically balanced 3D/4D dataset on Gaussian or RegularLatLon grid."""
-    from fullpos.grids import _packed_latitudes_ro, _packed_longitudes_ro, grid_latitudes, grid_longitudes, parse_grid
+    from fullpos.grids import (
+        _packed_latitudes_ro,
+        _packed_longitudes_ro,
+        grid_latitudes,
+        grid_longitudes,
+        parse_grid,
+    )
 
     g = parse_grid(grid) if isinstance(grid, str) else grid
     if hasattr(g, "is_reduced") and g.is_reduced:
@@ -543,7 +615,9 @@ def _make_hydrostatic_dataset(
         attrs_common["GRIB_gridType"] = "regular_ll"
 
     if with_grid_mapping:
-        coords["crs"] = xr.DataArray(0, attrs={"grid_mapping_name": "latitude_longitude"})
+        coords["crs"] = xr.DataArray(
+            0, attrs={"grid_mapping_name": "latitude_longitude"}
+        )
         attrs_common["grid_mapping"] = "crs"
 
     ml = np.arange(1, nlev + 1, dtype=np.int32)
@@ -563,16 +637,35 @@ def _make_hydrostatic_dataset(
 
     return xr.Dataset(
         {
-            "t": xr.DataArray(expand(t_val), dims=dims_3d, attrs=dict(attrs_common, units="K")),
-            "u": xr.DataArray(expand(u_val), dims=dims_3d, attrs=dict(attrs_common, units="m s-1")),
-            "v": xr.DataArray(expand(v_val), dims=dims_3d, attrs=dict(attrs_common, units="m s-1")),
-            "q": xr.DataArray(expand(q_val), dims=dims_3d, attrs=dict(attrs_common, units="kg kg-1")),
-            "o3": xr.DataArray(expand(tr_val), dims=dims_3d, attrs=dict(attrs_common, units="kg kg-1")),
-            "sp": xr.DataArray(expand(sp_2d), dims=dims_2d, attrs=dict(attrs_common, units="Pa")),
+            "t": xr.DataArray(
+                expand(t_val), dims=dims_3d, attrs=dict(attrs_common, units="K")
+            ),
+            "u": xr.DataArray(
+                expand(u_val), dims=dims_3d, attrs=dict(attrs_common, units="m s-1")
+            ),
+            "v": xr.DataArray(
+                expand(v_val), dims=dims_3d, attrs=dict(attrs_common, units="m s-1")
+            ),
+            "q": xr.DataArray(
+                expand(q_val), dims=dims_3d, attrs=dict(attrs_common, units="kg kg-1")
+            ),
+            "o3": xr.DataArray(
+                expand(tr_val), dims=dims_3d, attrs=dict(attrs_common, units="kg kg-1")
+            ),
+            "sp": xr.DataArray(
+                expand(sp_2d), dims=dims_2d, attrs=dict(attrs_common, units="Pa")
+            ),
             "z": xr.DataArray(
                 np.asarray(orog_z, dtype=dtype),
                 dims=h_dims,
-                attrs={"units": "m2 s-2", **{k: v for k, v in attrs_common.items() if k != "GRIB_pv" and k != "GRIB_NV"}},
+                attrs={
+                    "units": "m2 s-2",
+                    **{
+                        k: v
+                        for k, v in attrs_common.items()
+                        if k != "GRIB_pv" and k != "GRIB_NV"
+                    },
+                },
             ),
         },
         coords=coords,
@@ -590,7 +683,11 @@ def test_hydrostatic_balance_before_and_after_3d_927_remapping() -> None:
 
     # Source: moderate ridge up to 1500 m; Target: steep ridge up to 4200 m
     oro1_m = 750.0 + 750.0 * np.cos(np.deg2rad(lon2d)) * np.cos(np.deg2rad(lat2d))
-    oro2_m = 2100.0 * np.exp(-((lat2d - 15.0) / 25.0) ** 2 - ((lon2d - 180.0) / 40.0) ** 2) * 2.0
+    oro2_m = (
+        2100.0
+        * np.exp(-(((lat2d - 15.0) / 25.0) ** 2) - ((lon2d - 180.0) / 40.0) ** 2)
+        * 2.0
+    )
 
     # Purely isothermal column guarantees exact hydrostatic invariance along vertical columns
     ds = _make_hydrostatic_dataset("F8", ak_src, bk_src, orog_m=oro1_m, with_time=False)
@@ -625,7 +722,9 @@ def test_hydrostatic_balance_before_and_after_3d_927_remapping() -> None:
     assert out["t"].dims == ("model_level", "latitude", "longitude")
     assert len(out["model_level"]) == 16
     assert out["t"].attrs["vertical_native_path"] == "927:APACHE"
-    np.testing.assert_allclose(out["t"].attrs["GRIB_pv"], np.concatenate([ak_tgt, bk_tgt]))
+    np.testing.assert_allclose(
+        out["t"].attrs["GRIB_pv"], np.concatenate([ak_tgt, bk_tgt])
+    )
 
     # Recompute upper-air geopotential on pressure levels via GPHPRE+GPGEO+PPGEOP:
     # - with lescale=False (no PBL thermal shift), uphill geopotential is conserved tightly;
@@ -648,8 +747,12 @@ def test_hydrostatic_balance_before_and_after_3d_927_remapping() -> None:
     uphill = oro2_m >= oro1_m
     np.testing.assert_allclose(out_off["t"].values[-6:, uphill], 275.0, atol=0.25)
     expected_ps2 = ds["sp"].values * np.exp(-(oro2_m - oro1_m) * _RG / (_RD * 275.0))
-    np.testing.assert_allclose(out["sp"].values[uphill], expected_ps2[uphill], rtol=1e-4, atol=10.0)
-    np.testing.assert_allclose(phi_off_p.values[:, uphill], phi_src_p.values[:, uphill], rtol=1e-3, atol=25.0)
+    np.testing.assert_allclose(
+        out["sp"].values[uphill], expected_ps2[uphill], rtol=1e-4, atol=10.0
+    )
+    np.testing.assert_allclose(
+        phi_off_p.values[:, uphill], phi_src_p.values[:, uphill], rtol=1e-3, atol=25.0
+    )
     np.testing.assert_allclose(phi_tgt_p.values, phi_src_p.values, rtol=0.02, atol=50.0)
 
 
@@ -691,7 +794,9 @@ def test_vertical_interpolate_orography_and_model_levels_alias() -> None:
         lescale=True,
         pdpblc=17500.0,
     )
-    np.testing.assert_allclose(out_p["t"].values, out_p_m["t"].values, rtol=1e-13, atol=1e-12)
+    np.testing.assert_allclose(
+        out_p["t"].values, out_p_m["t"].values, rtol=1e-13, atol=1e-12
+    )
 
     # 2) target="model_levels" alias with PORO1 != PORO2 + lescale=True
     out_ml = vertical_interpolate(
@@ -733,7 +838,11 @@ def test_remap_model_levels_3d_global_and_regional_end_to_end() -> None:
     g_o12 = fullpos.grids.parse_grid("O12")
     lats_o12 = fullpos.grids._packed_latitudes_ro(g_o12)
     lons_o12 = fullpos.grids._packed_longitudes_ro(g_o12)
-    oro2_o12 = 1800.0 * np.exp(-((lats_o12 - 20.0) / 30.0) ** 2) * (1.0 + 0.3 * np.cos(np.deg2rad(lons_o12)))
+    oro2_o12 = (
+        1800.0
+        * np.exp(-(((lats_o12 - 20.0) / 30.0) ** 2))
+        * (1.0 + 0.3 * np.cos(np.deg2rad(lons_o12)))
+    )
     regridder_global = Regridder.from_dataset(ds, target_grid="O12", method="linear")
 
     out_global = remap_model_levels_3d(
@@ -766,7 +875,7 @@ def test_remap_model_levels_3d_global_and_regional_end_to_end() -> None:
         lon0=105.0,
     )
     lat_lam = lam.lat_values()
-    oro2_lam = 3500.0 * np.exp(-((lat_lam - 42.0) / 3.0) ** 2)
+    oro2_lam = 3500.0 * np.exp(-(((lat_lam - 42.0) / 3.0) ** 2))
 
     out_lam = remap_model_levels_3d(
         ds,
@@ -806,10 +915,14 @@ def test_remap_model_levels_3d_numpy_mapping_and_pep562_no_xarray() -> None:
     nlev = 10
     eta_f = (np.arange(nlev, dtype=np.float32) + 0.5) / nlev
     ps = np.full(lat2d.shape, 98000.0, dtype=np.float32)
-    t = (220.0 + 65.0 * eta_f[:, None, None] + 2.0 * np.cos(np.deg2rad(lat2d))).astype(np.float32)
+    t = (220.0 + 65.0 * eta_f[:, None, None] + 2.0 * np.cos(np.deg2rad(lat2d))).astype(
+        np.float32
+    )
     u = np.full_like(t, 12.0)
     v = np.full_like(t, -4.0)
-    q = np.broadcast_to((0.005 * eta_f[:, None, None] ** 2 + 1e-5).astype(np.float32), t.shape).copy()
+    q = np.broadcast_to(
+        (0.005 * eta_f[:, None, None] ** 2 + 1e-5).astype(np.float32), t.shape
+    ).copy()
 
     out_np = remap_model_levels_3d(
         {"t": t, "u": u, "v": v, "q": q, "sp": ps},
@@ -836,7 +949,9 @@ def test_remap_model_levels_3d_numpy_mapping_and_pep562_no_xarray() -> None:
         "bad = [m for m in ('xarray', 'dask', 'scipy', 'pandas') if m in sys.modules]; "
         "assert not bad, f'unexpected eager imports: {bad}'"
     )
-    proc = subprocess.run([sys.executable, "-B", "-c", probe], check=True, capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe], check=True, capture_output=True, text=True
+    )
     assert proc.returncode == 0
 
 
@@ -849,14 +964,23 @@ def test_remap_927_target_sp_grib_attrs_tracers_and_f32_chunks() -> None:
     lons_s = fullpos.grids.grid_longitudes(g_src)
     lat2d_s, lon2d_s = np.meshgrid(lats_s, lons_s, indexing="ij")
     oro1_m = 400.0 + 400.0 * np.cos(np.deg2rad(lon2d_s)) * np.cos(np.deg2rad(lat2d_s))
-    ds_f64 = _make_hydrostatic_dataset("F8", ak_src, bk_src, orog_m=oro1_m, with_time=True, dtype=np.float64)
+    ds_f64 = _make_hydrostatic_dataset(
+        "F8", ak_src, bk_src, orog_m=oro1_m, with_time=True, dtype=np.float64
+    )
     # Give sp source GRIB_pv/GRIB_NV attributes to verify they are popped on 2D and pressure outputs
     ds_f64["sp"].attrs["GRIB_pv"] = ds_f64["t"].attrs["GRIB_pv"]
     ds_f64["sp"].attrs["GRIB_NV"] = ds_f64["t"].attrs["GRIB_NV"]
 
     # 1. Explicit target_surface_pressure array when source_shape == target_shape must NOT be re-regridded
     lam_same = lambert_conformal_grid(
-        nx=32, ny=16, dx=45_000.0, dy=45_000.0, lat1=35.0, lat2=45.0, lat0=38.0, lon0=10.0
+        nx=32,
+        ny=16,
+        dx=45_000.0,
+        dy=45_000.0,
+        lat1=35.0,
+        lat2=45.0,
+        lat0=38.0,
+        lon0=10.0,
     )
     rng = np.random.default_rng(476)
     tps_explicit = xr.DataArray(
@@ -881,7 +1005,9 @@ def test_remap_927_target_sp_grib_attrs_tracers_and_f32_chunks() -> None:
         assert "GRIB_NV" not in out_p[vname].attrs
 
     # 3. Passive tracers in vertical_interpolate(..., target='pressure') with all of t/u/v/q present must get ESCALE
-    oro2_s = xr.DataArray((2800.0 * np.ones((16, 32))) * _RG, dims=("latitude", "longitude"))
+    oro2_s = xr.DataArray(
+        (2800.0 * np.ones((16, 32))) * _RG, dims=("latitude", "longitude")
+    )
     vi_full = vertical_interpolate(
         ds_f64[["t", "u", "v", "q", "o3"]],
         target="pressure",
@@ -912,8 +1038,12 @@ def test_remap_927_target_sp_grib_attrs_tracers_and_f32_chunks() -> None:
         target_orography=oro2_s,
         lescale=False,
     )
-    np.testing.assert_allclose(vi_full["o3"].values, vi_pair["o3"].values, rtol=1e-13, atol=1e-14)
-    assert float(np.max(np.abs(vi_full["o3"].values - vi_no_escale["o3"].values))) > 1e-8
+    np.testing.assert_allclose(
+        vi_full["o3"].values, vi_pair["o3"].values, rtol=1e-13, atol=1e-14
+    )
+    assert (
+        float(np.max(np.abs(vi_full["o3"].values - vi_no_escale["o3"].values))) > 1e-8
+    )
 
     # 4. Chunked float32 vertical_interpolate preserves native float32 output dtype
     ds_f32_a = _make_hydrostatic_dataset(
@@ -967,14 +1097,38 @@ def test_apache_lescale_masked_fast_math_parity() -> None:
     # Upper-air target levels well above PBL (0% active levels -> bit-identical to lescale=False)
     p_upper = np.array([15000.0, 25000.0, 35000.0], dtype=np.float64)
     res_on = apache_pressure_interpolate(
-        t, u, v, q, ak, bk, ps1, p_upper, ps2,
-        lescale=True, source_orography=poro1, target_orography=poro2, pdpblc=17500.0, use_ctstar=True,
+        t,
+        u,
+        v,
+        q,
+        ak,
+        bk,
+        ps1,
+        p_upper,
+        ps2,
+        lescale=True,
+        source_orography=poro1,
+        target_orography=poro2,
+        pdpblc=17500.0,
+        use_ctstar=True,
     )
     res_off = apache_pressure_interpolate(
-        t, u, v, q, ak, bk, ps1, p_upper, ps2,
-        lescale=False, source_orography=poro1, target_orography=poro2, pdpblc=17500.0, use_ctstar=True,
+        t,
+        u,
+        v,
+        q,
+        ak,
+        bk,
+        ps1,
+        p_upper,
+        ps2,
+        lescale=False,
+        source_orography=poro1,
+        target_orography=poro2,
+        pdpblc=17500.0,
+        use_ctstar=True,
     )
-    for a, b in zip(res_on, res_off):
+    for a, b in zip(res_on, res_off, strict=False):
         assert np.array_equal(a, b)
 
     # Mixed upper-air + PBL + subsurface levels parity against pure scalar step-by-step reference
@@ -984,10 +1138,21 @@ def test_apache_lescale_masked_fast_math_parity() -> None:
         t, u, v, q, ak, bk, ps1, ps2, tp_2d, poro1, poro2, lescale=True, pdpblc=17500.0
     )
     got_t, got_u, got_v, got_q, got_trs = apache_remap_927(
-        t, ak, bk, ps1, u=u, v=v, q=q, tracers=[q.copy()],
-        target_levels=p_mixed, target_ps=ps2,
-        source_orography=poro1, target_orography=poro2,
-        enable_lescale=True, pdpblc=17500.0, use_ctstar=True,
+        t,
+        ak,
+        bk,
+        ps1,
+        u=u,
+        v=v,
+        q=q,
+        tracers=[q.copy()],
+        target_levels=p_mixed,
+        target_ps=ps2,
+        source_orography=poro1,
+        target_orography=poro2,
+        enable_lescale=True,
+        pdpblc=17500.0,
+        use_ctstar=True,
     )
     np.testing.assert_allclose(got_t, ref_t, rtol=1e-12, atol=1e-11)
     np.testing.assert_allclose(got_u, ref_u, rtol=1e-13, atol=1e-12)
@@ -999,6 +1164,7 @@ def test_apache_lescale_masked_fast_math_parity() -> None:
 def test_apache_pressure_interpolate_dataset_honors_use_ctstar() -> None:
     """Dataset dispatch must forward ApacheConfig.use_ctstar / use_ctstar matching ndarray path."""
     import xarray as xr
+
     from fullpos.vertical import ApacheConfig, apache_pressure_interpolate
 
     ak = np.array([0.0, 10000.0, 20000.0, 0.0, 0.0], dtype=np.float64)
@@ -1043,15 +1209,25 @@ def test_apache_pressure_interpolate_dataset_honors_use_ctstar() -> None:
             config=ApacheConfig(enable_lescale=True, use_ctstar=flag),
             axis=0,
         )
-        np.testing.assert_allclose(ds_out["t"].values, arr_out[0], rtol=1e-11, atol=1e-12)
-        np.testing.assert_allclose(ds_out["q"].values, arr_out[3], rtol=1e-11, atol=1e-12)
+        np.testing.assert_allclose(
+            ds_out["t"].values, arr_out[0], rtol=1e-11, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            ds_out["q"].values, arr_out[3], rtol=1e-11, atol=1e-12
+        )
 
     ds_false = apache_pressure_interpolate(
-        ds, targets=targets, hybrid_coefficients=(ak, bk), target_surface_pressure=tps_da,
+        ds,
+        targets=targets,
+        hybrid_coefficients=(ak, bk),
+        target_surface_pressure=tps_da,
         config=ApacheConfig(enable_lescale=True, use_ctstar=False),
     )
     ds_true = apache_pressure_interpolate(
-        ds, targets=targets, hybrid_coefficients=(ak, bk), target_surface_pressure=tps_da,
+        ds,
+        targets=targets,
+        hybrid_coefficients=(ak, bk),
+        target_surface_pressure=tps_da,
         config=ApacheConfig(enable_lescale=True, use_ctstar=True),
     )
     assert float(np.max(np.abs(ds_true["t"].values - ds_false["t"].values))) > 1.0

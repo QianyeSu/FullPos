@@ -19,7 +19,9 @@ def _make_sample_cgrid(ny: int = 8, nx: int = 12) -> fp.ArakawaCGrid:
     lon2d, lat2d = np.meshgrid(lons, lats)
     tmask = np.ones((ny, nx), dtype=bool)
     tmask[0, :2] = False
-    return fp.ArakawaCGrid(t_lat=lat2d, t_lon=lon2d, tmask=tmask, periodic_x=True, north_fold="none")
+    return fp.ArakawaCGrid(
+        t_lat=lat2d, t_lon=lon2d, tmask=tmask, periodic_x=True, north_fold="none"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -43,9 +45,16 @@ def test_ocean_1d_numpy_aux_when_nlev_equals_ndim_197(nx: int, use_dask: bool) -
     data_np = xr.DataArray(
         base,
         dims=("time", "deptht", "y", "x"),
-        coords={"time": np.arange(nt), "deptht": z_src, "y": np.arange(ny), "x": np.arange(nx)},
+        coords={
+            "time": np.arange(nt),
+            "deptht": z_src,
+            "y": np.arange(ny),
+            "x": np.arange(nx),
+        },
     )
-    data = data_np.chunk({"time": 1, "deptht": 2, "y": 2, "x": 2}) if use_dask else data_np
+    data = (
+        data_np.chunk({"time": 1, "deptht": 2, "y": 2, "x": 2}) if use_dask else data_np
+    )
 
     z_src_da = xr.DataArray(z_src, dims=("deptht",))
     z_dst_da = xr.DataArray(z_dst, dims=("deptht",))
@@ -56,12 +65,18 @@ def test_ocean_1d_numpy_aux_when_nlev_equals_ndim_197(nx: int, use_dask: bool) -
         data_np, source_depth=z_src_da, target_depth=z_dst_da, method="linear"
     )
     got_lin = fp.ocean_vertical_interpolate(
-        data, source_depth=z_src, target_depth=z_dst, method="linear", auto_stream=use_dask
+        data,
+        source_depth=z_src,
+        target_depth=z_dst,
+        method="linear",
+        auto_stream=use_dask,
     )
     if use_dask:
         assert is_dask_array(got_lin.data)
         got_lin = got_lin.compute()
-    np.testing.assert_allclose(got_lin.values, ref_lin.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_lin.values, ref_lin.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     ref_cons = fp.ocean_vertical_interpolate(
         data_np,
@@ -79,7 +94,9 @@ def test_ocean_1d_numpy_aux_when_nlev_equals_ndim_197(nx: int, use_dask: bool) -
     if use_dask:
         assert is_dask_array(got_cons.data)
         got_cons = got_cons.compute()
-    np.testing.assert_allclose(got_cons.values, ref_cons.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        got_cons.values, ref_cons.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +106,9 @@ def test_ocean_1d_numpy_aux_when_nlev_equals_ndim_197(nx: int, use_dask: bool) -
 
 @pytest.mark.parametrize("axis", [0, 1, -1])
 @pytest.mark.parametrize("nout", [1, 3])
-def test_ocean_lazy_vertical_dst_chunks_and_singleton_broadcast_250(axis: int, nout: int) -> None:
+def test_ocean_lazy_vertical_dst_chunks_and_singleton_broadcast_250(
+    axis: int, nout: int
+) -> None:
     nz, ny, nx = 4, 4, 4
     z_src = np.array([0.0, 50.0, 150.0, 300.0], dtype=np.float64)
     base_yx = np.broadcast_to(z_src[:, None, None], (nz, ny, nx)).copy()
@@ -112,7 +131,9 @@ def test_ocean_lazy_vertical_dst_chunks_and_singleton_broadcast_250(axis: int, n
         tgt_yx[:, 2:, :] = 225.0
         tgt_np = np.moveaxis(tgt_yx, 0, axis)
         tgt_da = xr.DataArray(
-            da.from_array(tgt_np, chunks=tuple(1 if i == (axis % 3) else 2 for i in range(3))),
+            da.from_array(
+                tgt_np, chunks=tuple(1 if i == (axis % 3) else 2 for i in range(3))
+            ),
             dims=tuple("target_depth" if d == "depth" else d for d in dims),
         )
         # Re-use source vertical dim name for explicit target DataArray alignment
@@ -138,8 +159,12 @@ def test_ocean_lazy_vertical_dst_chunks_and_singleton_broadcast_250(axis: int, n
         eager_tgt = tgt_da.compute()
     else:
         tgt_full_shape = tuple(nout if i == (axis % 3) else 4 for i in range(3))
-        eager_tgt = xr.DataArray(np.broadcast_to(tgt_np, tgt_full_shape).copy(), dims=dims)
-    eager = fp.ocean_vertical_interpolate(vals_da.compute(), target_depth=eager_tgt, method="linear")
+        eager_tgt = xr.DataArray(
+            np.broadcast_to(tgt_np, tgt_full_shape).copy(), dims=dims
+        )
+    eager = fp.ocean_vertical_interpolate(
+        vals_da.compute(), target_depth=eager_tgt, method="linear"
+    )
     lazy = fp.ocean_vertical_interpolate(
         vals_da, target_depth=tgt_da, method="linear", auto_stream=True
     )
@@ -149,7 +174,10 @@ def test_ocean_lazy_vertical_dst_chunks_and_singleton_broadcast_250(axis: int, n
     )
     if nout > 1:
         eager_stream = fp.ocean_vertical_interpolate(
-            vals_da.compute(), target_depth=tgt_da.compute(), method="linear", auto_stream=True
+            vals_da.compute(),
+            target_depth=tgt_da.compute(),
+            method="linear",
+            auto_stream=True,
         )
         np.testing.assert_allclose(
             eager_stream.values, eager.values, rtol=1e-11, atol=1e-12, equal_nan=True
@@ -185,7 +213,11 @@ def test_ocean_conservative_dask_per_column_numpy_targets_250() -> None:
             vals_da.compute(), source_edges=src_edges, method="conservative", **kw
         )
         lazy = fp.ocean_vertical_interpolate(
-            vals_da, source_edges=src_edges, method="conservative", auto_stream=True, **kw
+            vals_da,
+            source_edges=src_edges,
+            method="conservative",
+            auto_stream=True,
+            **kw,
         )
         assert is_dask_array(lazy.data)
         np.testing.assert_allclose(
@@ -221,12 +253,17 @@ def test_ocean_1d_dataarray_targets_distinct_dim_names(target_dask: bool) -> Non
     dst_th_da = _mk_1d(np.diff(dst_edges), "target_thickness")
     for kw in ({"target_edges": dst_e_da}, {"target_thickness": dst_th_da}):
         eager = fp.ocean_vertical_interpolate(
-            vals_da.compute(), source_edges=src_edges, method="conservative", **{
-                k: v.compute() for k, v in kw.items()
-            }
+            vals_da.compute(),
+            source_edges=src_edges,
+            method="conservative",
+            **{k: v.compute() for k, v in kw.items()},
         )
         lazy = fp.ocean_vertical_interpolate(
-            vals_da, source_edges=src_e_da, method="conservative", auto_stream=True, **kw
+            vals_da,
+            source_edges=src_e_da,
+            method="conservative",
+            auto_stream=True,
+            **kw,
         )
         assert is_dask_array(lazy.data)
         np.testing.assert_allclose(
@@ -241,7 +278,11 @@ def test_ocean_1d_dataarray_targets_distinct_dim_names(target_dask: bool) -> Non
             vals_da.compute(), source_depth=z_src, target_depth=dst_z, method=method
         )
         lazy = fp.ocean_vertical_interpolate(
-            vals_da, source_depth=src_z_da, target_depth=dst_z_da, method=method, auto_stream=True
+            vals_da,
+            source_depth=src_z_da,
+            target_depth=dst_z_da,
+            method=method,
+            auto_stream=True,
         )
         assert is_dask_array(lazy.data)
         np.testing.assert_allclose(
@@ -297,7 +338,10 @@ def test_ocean_singleton_horizontal_numpy_aux_slicing() -> None:
 
     # Also singleton-y bathymetry and linear target_depth
     bathy_y1 = np.full((1, nx), 280.0, dtype=np.float64)
-    dst_z_y1 = np.array([50.0, 220.0], dtype=np.float64)[:, None, None] + np.arange(nx)[None, None, :] * 5.0
+    dst_z_y1 = (
+        np.array([50.0, 220.0], dtype=np.float64)[:, None, None]
+        + np.arange(nx)[None, None, :] * 5.0
+    )
     eager_lin = fp.ocean_vertical_interpolate(
         vals_da.compute(),
         source_depth=z_src,
@@ -315,7 +359,11 @@ def test_ocean_singleton_horizontal_numpy_aux_slicing() -> None:
     )
     assert is_dask_array(lazy_lin.data)
     np.testing.assert_allclose(
-        lazy_lin.compute().values, eager_lin.values, rtol=1e-11, atol=1e-12, equal_nan=True
+        lazy_lin.compute().values,
+        eager_lin.values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
     )
 
 
@@ -344,7 +392,9 @@ def test_ocean_sigma_to_depth_aligns_ssh_dims_250(use_dask: bool) -> None:
 
     # Also test square (3, 3) grid where shape alone cannot catch silent transposition
     bathy_sq = xr.DataArray(np.full((3, 3), 100.0), dims=("y", "x"))
-    ssh_sq = xr.DataArray(np.arange(9, dtype=np.float64).reshape((3, 3)), dims=("y", "x"))
+    ssh_sq = xr.DataArray(
+        np.arange(9, dtype=np.float64).reshape((3, 3)), dims=("y", "x")
+    )
     z_sq_ok = fp.ocean_sigma_to_depth(s, bathy_sq, ssh=ssh_sq)
     z_sq_tr = fp.ocean_sigma_to_depth(s, bathy_sq, ssh=ssh_sq.transpose("x", "y"))
     assert np.array_equal(z_sq_tr.values, z_sq_ok.values, equal_nan=True)
@@ -356,7 +406,9 @@ def test_ocean_dataset_mixed_dim_orders_per_variable_aux_250() -> None:
     z_3d = np.broadcast_to(z_1d[:, None, None], (nz, ny, nx)).copy()
     z_3d += np.arange(nx, dtype=np.float64)[None, None, :] * 2.0
     dst_z = xr.DataArray(
-        np.broadcast_to(np.array([25.0, 120.0], dtype=np.float64)[:, None, None], (2, ny, nx)).copy()
+        np.broadcast_to(
+            np.array([25.0, 120.0], dtype=np.float64)[:, None, None], (2, ny, nx)
+        ).copy()
         + np.arange(ny, dtype=np.float64)[None, :, None] * 5.0,
         dims=("depth", "y", "x"),
     )
@@ -369,30 +421,54 @@ def test_ocean_dataset_mixed_dim_orders_per_variable_aux_250() -> None:
         ds, source_depth=src_da, target_depth=dst_z, method="linear", auto_stream=False
     )
     ref_a = fp.ocean_vertical_interpolate(
-        a_da, source_depth=src_da, target_depth=dst_z, method="linear", auto_stream=False
+        a_da,
+        source_depth=src_da,
+        target_depth=dst_z,
+        method="linear",
+        auto_stream=False,
     )
     ref_b = fp.ocean_vertical_interpolate(
-        b_da, source_depth=src_da, target_depth=dst_z, method="linear", auto_stream=False
+        b_da,
+        source_depth=src_da,
+        target_depth=dst_z,
+        method="linear",
+        auto_stream=False,
     )
-    np.testing.assert_allclose(out_ds["a"].values, ref_a.values, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(out_ds["b"].values, ref_b.values, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        out_ds["a"].values, ref_a.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        out_ds["b"].values, ref_b.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # Also conservative with differing variable dim orders
     src_e = xr.DataArray(
-        np.broadcast_to(np.array([0.0, 40.0, 100.0, 220.0, 400.0])[:, None, None], (nz + 1, ny, nx)).copy()
+        np.broadcast_to(
+            np.array([0.0, 40.0, 100.0, 220.0, 400.0])[:, None, None], (nz + 1, ny, nx)
+        ).copy()
         + np.arange(nx, dtype=np.float64)[None, None, :],
         dims=("depth", "y", "x"),
     )
     dst_e = xr.DataArray(
-        np.broadcast_to(np.array([0.0, 120.0, 400.0])[:, None, None], (3, ny, nx)).copy()
+        np.broadcast_to(
+            np.array([0.0, 120.0, 400.0])[:, None, None], (3, ny, nx)
+        ).copy()
         + np.arange(ny, dtype=np.float64)[None, :, None],
         dims=("depth", "y", "x"),
     )
     out_cons = fp.ocean_vertical_interpolate(
-        ds, source_edges=src_e, target_edges=dst_e, method="conservative", auto_stream=False
+        ds,
+        source_edges=src_e,
+        target_edges=dst_e,
+        method="conservative",
+        auto_stream=False,
     )
     ref_cons_b = fp.ocean_vertical_interpolate(
-        b_da, source_edges=src_e, target_edges=dst_e, method="conservative", auto_stream=False
+        b_da,
+        source_edges=src_e,
+        target_edges=dst_e,
+        method="conservative",
+        auto_stream=False,
     )
     np.testing.assert_allclose(
         out_cons["b"].values, ref_cons_b.values, rtol=1e-11, atol=1e-12, equal_nan=True
@@ -429,7 +505,9 @@ def test_ocean_cgrid_dask_and_cubic_e3_non_trailing_axes_219(
     e3v_perm = np.moveaxis(e3v_canon, (0, 1, 2), inv_perm).copy()
     e3t_perm = np.moveaxis(e3t_canon, (0, 1, 2), inv_perm).copy()
 
-    chunks = tuple(max(1, s // 2) if i == lead_ax else s for i, s in enumerate(u_perm.shape))
+    chunks = tuple(
+        max(1, s // 2) if i == lead_ax else s for i, s in enumerate(u_perm.shape)
+    )
     u_d = da.from_array(u_perm, chunks=chunks)
     v_d = da.from_array(v_perm, chunks=chunks)
     e3u_d = da.from_array(e3u_perm, chunks=chunks)
@@ -438,7 +516,9 @@ def test_ocean_cgrid_dask_and_cubic_e3_non_trailing_axes_219(
 
     # 1. cgrid_divergence
     ref_div = np.moveaxis(
-        fp.cgrid_divergence(u_canon, v_canon, cg, e3u=e3u_canon, e3v=e3v_canon, e3t=e3t_canon),
+        fp.cgrid_divergence(
+            u_canon, v_canon, cg, e3u=e3u_canon, e3v=e3v_canon, e3t=e3t_canon
+        ),
         (0, 1, 2),
         inv_perm,
     )
@@ -449,24 +529,38 @@ def test_ocean_cgrid_dask_and_cubic_e3_non_trailing_axes_219(
         u_d, v_d, cg, e3u=e3u_d, e3v=e3v_d, e3t=e3t_d, axis=axis
     )
     assert is_dask_array(lazy_div)
-    np.testing.assert_allclose(eager_div, ref_div, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(lazy_div.compute(), ref_div, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        eager_div, ref_div, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        lazy_div.compute(), ref_div, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
     # 2. cgrid_to_agrid
-    ref_ua, ref_va = fp.cgrid_to_agrid(u_canon, v_canon, cg, e3u=e3u_canon, e3v=e3v_canon)
+    ref_ua, ref_va = fp.cgrid_to_agrid(
+        u_canon, v_canon, cg, e3u=e3u_canon, e3v=e3v_canon
+    )
     ref_ua = np.moveaxis(ref_ua, (0, 1, 2), inv_perm)
     ref_va = np.moveaxis(ref_va, (0, 1, 2), inv_perm)
-    eager_ua, eager_va = fp.cgrid_to_agrid(u_perm, v_perm, cg, e3u=e3u_perm, e3v=e3v_perm, axis=axis)
+    eager_ua, eager_va = fp.cgrid_to_agrid(
+        u_perm, v_perm, cg, e3u=e3u_perm, e3v=e3v_perm, axis=axis
+    )
     lazy_ua, lazy_va = fp.cgrid_to_agrid(u_d, v_d, cg, e3u=e3u_d, e3v=e3v_d, axis=axis)
     assert is_dask_array(lazy_ua) and is_dask_array(lazy_va)
     np.testing.assert_allclose(eager_ua, ref_ua, rtol=1e-11, atol=1e-12, equal_nan=True)
     np.testing.assert_allclose(eager_va, ref_va, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(lazy_ua.compute(), ref_ua, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(lazy_va.compute(), ref_va, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        lazy_ua.compute(), ref_ua, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        lazy_va.compute(), ref_va, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
 @pytest.mark.parametrize("axis", [-1, (-2, -1), (1, 0)])
-def test_ocean_cgrid_2d_axis_shorthand_and_reversal_243(axis: int | tuple[int, int]) -> None:
+def test_ocean_cgrid_2d_axis_shorthand_and_reversal_243(
+    axis: int | tuple[int, int],
+) -> None:
     cg = _make_sample_cgrid(8, 12)
     rng = np.random.default_rng(42)
     u_yx = rng.standard_normal((8, 12))
@@ -489,28 +583,44 @@ def test_ocean_cgrid_2d_axis_shorthand_and_reversal_243(axis: int | tuple[int, i
         d_out = fn(u_d, v_d, cg, axis=axis)
         assert e_out.shape == expected_shape
         assert d_out.shape == expected_shape
-        np.testing.assert_allclose(d_out.compute(), e_out, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            d_out.compute(), e_out, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
         if axis == (1, 0):
             ref = fn(u_yx, v_yx, cg).T
-            np.testing.assert_allclose(e_out, ref, rtol=1e-11, atol=1e-12, equal_nan=True)
+            np.testing.assert_allclose(
+                e_out, ref, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
 
     for fn_vec in (fp.cgrid_to_agrid, fp.agrid_to_cgrid):
         eu, ev = fn_vec(u_in, v_in, cg, axis=axis)
         du, dv = fn_vec(u_d, v_d, cg, axis=axis)
         assert eu.shape == expected_shape and du.shape == expected_shape
-        np.testing.assert_allclose(du.compute(), eu, rtol=1e-11, atol=1e-12, equal_nan=True)
-        np.testing.assert_allclose(dv.compute(), ev, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(
+            du.compute(), eu, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
+        np.testing.assert_allclose(
+            dv.compute(), ev, rtol=1e-11, atol=1e-12, equal_nan=True
+        )
         if axis == (1, 0):
             ru, rv = fn_vec(u_yx, v_yx, cg)
             np.testing.assert_allclose(eu, ru.T, rtol=1e-11, atol=1e-12, equal_nan=True)
             np.testing.assert_allclose(ev, rv.T, rtol=1e-11, atol=1e-12, equal_nan=True)
 
     # Also regrid_staggered_vector 2D->2D with axis=-1 and axis=(1, 0)
-    eu_r, ev_r = fp.regrid_staggered_vector(u_in, v_in, source_grid=cg, target_grid="LL30.0", axis=axis)
-    du_r, dv_r = fp.regrid_staggered_vector(u_d, v_d, source_grid=cg, target_grid="LL30.0", axis=axis)
+    eu_r, ev_r = fp.regrid_staggered_vector(
+        u_in, v_in, source_grid=cg, target_grid="LL30.0", axis=axis
+    )
+    du_r, dv_r = fp.regrid_staggered_vector(
+        u_d, v_d, source_grid=cg, target_grid="LL30.0", axis=axis
+    )
     assert eu_r.shape == du_r.shape
-    np.testing.assert_allclose(du_r.compute(), eu_r, rtol=1e-11, atol=1e-12, equal_nan=True)
-    np.testing.assert_allclose(dv_r.compute(), ev_r, rtol=1e-11, atol=1e-12, equal_nan=True)
+    np.testing.assert_allclose(
+        du_r.compute(), eu_r, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+    np.testing.assert_allclose(
+        dv_r.compute(), ev_r, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -519,7 +629,9 @@ def test_ocean_cgrid_2d_axis_shorthand_and_reversal_243(axis: int | tuple[int, i
 
 
 @pytest.mark.parametrize("use_dask", [False, True])
-def test_masked_regrid_data_array_mask_alignment_and_laziness_241(use_dask: bool) -> None:
+def test_masked_regrid_data_array_mask_alignment_and_laziness_241(
+    use_dask: bool,
+) -> None:
     src = fp.regular_latlon_grid(resolution=10.0)
     tgt = fp.regular_latlon_grid(resolution=10.0)
     lats = src.lat_values()
@@ -549,9 +661,14 @@ def test_masked_regrid_data_array_mask_alignment_and_laziness_241(use_dask: bool
         mask_2d = mask_2d.chunk({"latitude": 9, "longitude": 18})
         mask_3d = mask_3d.chunk({"time": 1, "latitude": 9, "longitude": 18})
 
-    ref_2d = masked_regrid_data_array(data_da, source_grid=src, target_grid=tgt, source_mask=mask_2d)
+    ref_2d = masked_regrid_data_array(
+        data_da, source_grid=src, target_grid=tgt, source_mask=mask_2d
+    )
     got_2d_t = masked_regrid_data_array(
-        data_da, source_grid=src, target_grid=tgt, source_mask=mask_2d.transpose("longitude", "latitude")
+        data_da,
+        source_grid=src,
+        target_grid=tgt,
+        source_mask=mask_2d.transpose("longitude", "latitude"),
     )
     if use_dask:
         assert is_dask_array(got_2d_t.data)
@@ -559,7 +676,9 @@ def test_masked_regrid_data_array_mask_alignment_and_laziness_241(use_dask: bool
         got_2d_t = got_2d_t.compute()
     assert np.array_equal(got_2d_t.values, ref_2d.values, equal_nan=True)
 
-    ref_3d = masked_regrid_data_array(data_da, source_grid=src, target_grid=tgt, source_mask=mask_3d)
+    ref_3d = masked_regrid_data_array(
+        data_da, source_grid=src, target_grid=tgt, source_mask=mask_3d
+    )
     got_3d_t = masked_regrid_data_array(
         data_da,
         source_grid=src,
@@ -575,13 +694,20 @@ def test_masked_regrid_data_array_mask_alignment_and_laziness_241(use_dask: bool
     # Unexpected dim names must be rejected rather than reshaped by .size
     bad_mask = xr.DataArray(np.ones((18, 36), dtype=bool), dims=("foo", "bar"))
     with pytest.raises(ValueError, match="dims"):
-        masked_regrid_data_array(data_da, source_grid=src, target_grid=tgt, source_mask=bad_mask)
+        masked_regrid_data_array(
+            data_da, source_grid=src, target_grid=tgt, source_mask=bad_mask
+        )
 
     # Transposed target_mask DataArray must align cleanly
     tgt_mask = xr.DataArray(mask_2d.values.copy(), dims=("latitude", "longitude"))
-    ref_tm = masked_regrid_data_array(data_da, source_grid=src, target_grid=tgt, target_mask=tgt_mask)
+    ref_tm = masked_regrid_data_array(
+        data_da, source_grid=src, target_grid=tgt, target_mask=tgt_mask
+    )
     got_tm_t = masked_regrid_data_array(
-        data_da, source_grid=src, target_grid=tgt, target_mask=tgt_mask.transpose("longitude", "latitude")
+        data_da,
+        source_grid=src,
+        target_grid=tgt,
+        target_mask=tgt_mask.transpose("longitude", "latitude"),
     )
     if use_dask:
         ref_tm = ref_tm.compute()
@@ -597,33 +723,52 @@ def test_masked_regrid_values_axis_parity_and_zero_chunk_241() -> None:
 
     # 2D reversed axis=(1, 0)
     arr_xy = vals.T.copy()
-    eager_xy = masked_regrid_values(arr_xy, source_grid=src, target_grid=tgt, axis=(1, 0))
+    eager_xy = masked_regrid_values(
+        arr_xy, source_grid=src, target_grid=tgt, axis=(1, 0)
+    )
     dask_xy = masked_regrid_values(
-        da.from_array(arr_xy, chunks=(36, 18)), source_grid=src, target_grid=tgt, axis=(1, 0)
+        da.from_array(arr_xy, chunks=(36, 18)),
+        source_grid=src,
+        target_grid=tgt,
+        axis=(1, 0),
     )
     assert eager_xy.shape == dask_xy.shape == (36, 18)
     assert np.array_equal(dask_xy.compute(), eager_xy, equal_nan=True)
 
     # 3D non-adjacent axis=(0, 2)
     arr_3d = np.stack([vals, vals + 2.0], axis=1)  # (18, 2, 36)
-    eager_3d = masked_regrid_values(arr_3d, source_grid=src, target_grid=tgt, axis=(0, 2))
+    eager_3d = masked_regrid_values(
+        arr_3d, source_grid=src, target_grid=tgt, axis=(0, 2)
+    )
     dask_3d = masked_regrid_values(
-        da.from_array(arr_3d, chunks=(18, 1, 36)), source_grid=src, target_grid=tgt, axis=(0, 2)
+        da.from_array(arr_3d, chunks=(18, 1, 36)),
+        source_grid=src,
+        target_grid=tgt,
+        axis=(0, 2),
     )
     assert eager_3d.shape == dask_3d.shape == (18, 2, 36)
     assert np.array_equal(dask_3d.compute(), eager_3d, equal_nan=True)
 
     # 2D->1D reduced Gaussian target with axis=(1, 0)
-    eager_rgg = masked_regrid_values(arr_xy, source_grid=src, target_grid="O4", axis=(1, 0))
+    eager_rgg = masked_regrid_values(
+        arr_xy, source_grid=src, target_grid="O4", axis=(1, 0)
+    )
     dask_rgg = masked_regrid_values(
-        da.from_array(arr_xy, chunks=(36, 18)), source_grid=src, target_grid="O4", axis=(1, 0)
+        da.from_array(arr_xy, chunks=(36, 18)),
+        source_grid=src,
+        target_grid="O4",
+        axis=(1, 0),
     )
     assert eager_rgg.shape == dask_rgg.shape == (208,)
     assert np.array_equal(dask_rgg.compute(), eager_rgg, equal_nan=True)
 
     # 0-length leading chunk (with and without Dask source_mask)
-    arr_zero = da.from_array(np.ones((2, 18, 36), dtype=np.float64), chunks=((0, 2), (18,), (36,)))
-    out_zero = masked_regrid_values(arr_zero, source_grid=src, target_grid=tgt).compute()
+    arr_zero = da.from_array(
+        np.ones((2, 18, 36), dtype=np.float64), chunks=((0, 2), (18,), (36,))
+    )
+    out_zero = masked_regrid_values(
+        arr_zero, source_grid=src, target_grid=tgt
+    ).compute()
     assert out_zero.shape == (2, 18, 36)
     np.testing.assert_allclose(out_zero, 1.0, rtol=1e-11, atol=1e-12)
     mask_zero = da.from_array(np.ones((18, 36), dtype=bool), chunks=(9, 18))
@@ -648,7 +793,9 @@ def test_surface_wrappers_dim_transposed_alignment_253(use_dask: bool) -> None:
     # 1. clip_physical_fields with transposed DataArray lsm
     vals = _wrap(np.arange(16, dtype=np.float64).reshape((4, 4)), ("lat", "lon"))
     lsm_ref = _wrap(
-        np.array([[1, 1, 0, 0], [1, 1, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.float64),
+        np.array(
+            [[1, 1, 0, 0], [1, 1, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], dtype=np.float64
+        ),
         ("lat", "lon"),
     )
     out_ok = fp.clip_physical_fields(vals, "snow", lsm=lsm_ref)
@@ -705,7 +852,9 @@ def test_surface_mixed_numpy_dask_broadcast_and_dtype_meta_253() -> None:
     np.testing.assert_allclose(out_2d_dask.compute(), ref, rtol=1e-11, atol=1e-12)
 
     # 2. clip_physical_fields int32 Dask meta upcast to float64 + 2D lsm on 3D val
-    int_dask = da.from_array(np.arange(-4, 12, dtype=np.int32).reshape((2, 2, 4)), chunks=(1, 2, 4))
+    int_dask = da.from_array(
+        np.arange(-4, 12, dtype=np.int32).reshape((2, 2, 4)), chunks=(1, 2, 4)
+    )
     lsm_2d = np.array([[1, 1, 0, 0], [0, 0, 1, 1]], dtype=np.float64)
     clipped = fp.clip_physical_fields(int_dask, "snow", lsm=lsm_2d)
     assert clipped.dtype == np.float64
@@ -750,7 +899,9 @@ def test_modify_precipitation_field_axis_semantics_and_zero_chunk_253() -> None:
     # axis=-1 shorthand must work identically on both NumPy and Dask
     arr_canon = np.moveaxis(arr_np, 2, 0).copy()  # (3, 4, 5)
     e_def = fp.modify_precipitation_field(arr_canon, axis=-1)
-    d_def = fp.modify_precipitation_field(da.from_array(arr_canon, chunks=(1, 4, 5)), axis=-1)
+    d_def = fp.modify_precipitation_field(
+        da.from_array(arr_canon, chunks=(1, 4, 5)), axis=-1
+    )
     assert np.array_equal(d_def.compute(), e_def, equal_nan=True)
 
     # Non-trailing 2-axis tuple (0, 1) and reversed (1, 0) parity
@@ -761,7 +912,9 @@ def test_modify_precipitation_field_axis_semantics_and_zero_chunk_253() -> None:
         assert np.array_equal(d_ax.compute(), e_ax, equal_nan=True)
 
     # 0-length leading Dask chunk
-    arr_zero = da.from_array(np.ones((2, 4, 5), dtype=np.float64), chunks=((0, 2), (4,), (5,)))
+    arr_zero = da.from_array(
+        np.ones((2, 4, 5), dtype=np.float64), chunks=((0, 2), (4,), (5,))
+    )
     out_zero = fp.modify_precipitation_field(arr_zero).compute()
     assert out_zero.shape == (2, 4, 5)
     np.testing.assert_allclose(out_zero, 1.0, rtol=1e-11, atol=1e-12)

@@ -79,7 +79,9 @@ def _sample_ds(*, nt: int = 6, nl: int = 4, dtype: np.dtype = np.float32) -> xr.
     )
 
 
-def _mock_mem(*, total_gib: int = 16, avail_gib: int = 8, cpus: int = 8) -> dict[str, Any]:
+def _mock_mem(
+    *, total_gib: int = 16, avail_gib: int = 8, cpus: int = 8
+) -> dict[str, Any]:
     return {
         "total_bytes": total_gib * GIB,
         "available_bytes": avail_gib * GIB,
@@ -124,11 +126,15 @@ def test_state_bytes_and_tile_scratch_finalization_headroom() -> None:
     assert p_zero["vertical_chunk_levels"] == 4
 
     # state_bytes=1 GiB + finalization_headroom=1 GiB leaves 1 GiB -> 3 * 320 MiB <= 1 GiB
-    p_state = rs.plan_streaming_rechunk(*common, state_bytes=1 * GIB, tile_scratch_bytes=0)
+    p_state = rs.plan_streaming_rechunk(
+        *common, state_bytes=1 * GIB, tile_scratch_bytes=0
+    )
     assert p_state["vertical_chunk_levels"] == 3
 
     # Adding 128 MiB tile_scratch_bytes forces vertical_chunk_levels down to 2
-    p_tile = rs.plan_streaming_rechunk(*common, state_bytes=1 * GIB, tile_scratch_bytes=128 * MIB)
+    p_tile = rs.plan_streaming_rechunk(
+        *common, state_bytes=1 * GIB, tile_scratch_bytes=128 * MIB
+    )
     assert p_tile["vertical_chunk_levels"] == 2
 
 
@@ -146,7 +152,12 @@ def test_compute_stream_plan_forwards_state_and_tile_scratch_bytes(
     orig_plan = rs_planner.plan_streaming_rechunk
 
     def _spy_plan(*args: Any, **kwargs: Any) -> dict[str, Any]:
-        captured.append((int(kwargs.get("state_bytes", -1)), int(kwargs.get("tile_scratch_bytes", -1))))
+        captured.append(
+            (
+                int(kwargs.get("state_bytes", -1)),
+                int(kwargs.get("tile_scratch_bytes", -1)),
+            )
+        )
         return orig_plan(*args, **kwargs)
 
     monkeypatch.setattr(rs_planner, "plan_streaming_rechunk", _spy_plan)
@@ -183,13 +194,15 @@ def test_repack_contiguous_tiles_parity_and_two_stage_wiring(
         tiles = rs.repack_contiguous_tiles(arr, [2, 2, 4])
         reconstructed = np.empty_like(arr)
         for starts, sub_shape, buf in tiles:
-            sl = tuple(slice(s, s + n) for s, n in zip(starts, sub_shape))
+            sl = tuple(slice(s, s + n) for s, n in zip(starts, sub_shape, strict=False))
             reconstructed[sl] = np.frombuffer(buf, dtype=dt).reshape(sub_shape)
         np.testing.assert_array_equal(reconstructed, arr)
 
     # Non-C-contiguous and object dtypes are rejected cleanly
     with pytest.raises(ValueError, match="C-contiguous"):
-        rs.repack_contiguous_tiles(np.arange(12, dtype=np.float32).reshape(3, 4).T, [2, 2])
+        rs.repack_contiguous_tiles(
+            np.arange(12, dtype=np.float32).reshape(3, 4).T, [2, 2]
+        )
     with pytest.raises(ValueError, match="object"):
         rs.repack_contiguous_tiles(np.array(["a", "b"], dtype=object), [1])
 
@@ -344,7 +357,9 @@ def test_write_rechunk_block_single_batched_slice_write(
     # direct_ok=False preserves the _zarr_write_payload region write path
     payload_calls: list[tuple[xr.Dataset, Any, Any]] = []
 
-    def _spy_write_payload(payload: xr.Dataset, dst_info: Any, *, region: Any = None) -> None:
+    def _spy_write_payload(
+        payload: xr.Dataset, dst_info: Any, *, region: Any = None
+    ) -> None:
         payload_calls.append((payload, dst_info, region))
 
     monkeypatch.setattr(zarr_io, "_zarr_write_payload", _spy_write_payload)
@@ -488,7 +503,9 @@ def test_shared_mmap_bytes_counts_rust_cache_rss_without_fpw(
     assert plan_mock.shared_mmap_bytes == 0
     assert plan_mock.budget_bytes >= 512 * MIB
     # Explicit shared_mmap_bytes=0 overrides default probe
-    plan_zero = plan_stream_regrid(ds, regridder=rg, max_mem="1GiB", shared_mmap_bytes=0)
+    plan_zero = plan_stream_regrid(
+        ds, regridder=rg, max_mem="1GiB", shared_mmap_bytes=0
+    )
     assert plan_zero.shared_mmap_bytes == 0
 
     # Live native cached_memory_bytes() check when compiled
@@ -500,7 +517,10 @@ def test_shared_mmap_bytes_counts_rust_cache_rss_without_fpw(
     _ = rg.regrid_values(ds["t"].values)
     live_cache = cached_fn()
     assert live_cache["total_bytes"] > 0
-    assert live_cache["total_bytes"] == live_cache["spectral_bytes"] + live_cache["horizontal_bytes"]
+    assert (
+        live_cache["total_bytes"]
+        == live_cache["spectral_bytes"] + live_cache["horizontal_bytes"]
+    )
     plan_live = plan_stream_regrid(ds, regridder=rg, max_mem="1GiB")
     assert plan_live.rust_cache_bytes >= live_cache["total_bytes"]
     assert plan_live.shared_mmap_bytes == 0
@@ -519,15 +539,35 @@ def test_stream_in_memory_rss_governor_runs_without_vertical_fn(
     # Simulate initial plan choosing step=2, then RSS spike after batch 1 forcing shrink -> 1
     probe_seq = iter(
         [
-            {**_mock_mem(total_gib=16, avail_gib=4, cpus=4), "process_rss_bytes": 100 * MIB},
-            {**_mock_mem(total_gib=16, avail_gib=1, cpus=4), "process_rss_bytes": 900 * MIB},
-            {**_mock_mem(total_gib=16, avail_gib=1, cpus=4), "process_rss_bytes": 950 * MIB},
-            {**_mock_mem(total_gib=16, avail_gib=1, cpus=4), "process_rss_bytes": 950 * MIB},
-            {**_mock_mem(total_gib=16, avail_gib=1, cpus=4), "process_rss_bytes": 950 * MIB},
+            {
+                **_mock_mem(total_gib=16, avail_gib=4, cpus=4),
+                "process_rss_bytes": 100 * MIB,
+            },
+            {
+                **_mock_mem(total_gib=16, avail_gib=1, cpus=4),
+                "process_rss_bytes": 900 * MIB,
+            },
+            {
+                **_mock_mem(total_gib=16, avail_gib=1, cpus=4),
+                "process_rss_bytes": 950 * MIB,
+            },
+            {
+                **_mock_mem(total_gib=16, avail_gib=1, cpus=4),
+                "process_rss_bytes": 950 * MIB,
+            },
+            {
+                **_mock_mem(total_gib=16, avail_gib=1, cpus=4),
+                "process_rss_bytes": 950 * MIB,
+            },
         ]
     )
-    fallback_mem = {**_mock_mem(total_gib=16, avail_gib=1, cpus=4), "process_rss_bytes": 950 * MIB}
-    monkeypatch.setattr(zarr_io, "_probe_live_memory", lambda: next(probe_seq, dict(fallback_mem)))
+    fallback_mem = {
+        **_mock_mem(total_gib=16, avail_gib=1, cpus=4),
+        "process_rss_bytes": 950 * MIB,
+    }
+    monkeypatch.setattr(
+        zarr_io, "_probe_live_memory", lambda: next(probe_seq, dict(fallback_mem))
+    )
 
     rs_planner = zarr_io._import_rs_planner()
     orig_adj = rs_planner.adjust_batch_window
@@ -605,7 +645,9 @@ def test_cached_memory_bytes_and_byte_budget_lru_eviction() -> None:
     from fullpos import _fullpos_rs as rs
     from fullpos._runtime_config import cached_memory_bytes, clear_caches
 
-    assert hasattr(rs, "cached_memory_bytes"), "cached_memory_bytes missing from _fullpos_rs"
+    assert hasattr(rs, "cached_memory_bytes"), (
+        "cached_memory_bytes missing from _fullpos_rs"
+    )
     assert hasattr(fp, "runtime_config") and hasattr(fp, "get_runtime_config")
 
     clear_caches()
@@ -627,10 +669,19 @@ def test_cached_memory_bytes_and_byte_budget_lru_eviction() -> None:
             seen_horiz: list[int] = []
             for n_src, n_tgt in ((16, 20), (20, 24), (24, 32), (32, 40)):
                 rg = Regridder(f"F{n_src}", f"F{n_tgt}", method="bilinear")
-                _ = rg.regrid_values(np.zeros((1, n_src * 2, n_src * 4), dtype=np.float64))
+                _ = rg.regrid_values(
+                    np.zeros((1, n_src * 2, n_src * 4), dtype=np.float64)
+                )
                 stats = rs.cached_memory_bytes()
-                assert set(stats.keys()) >= {"spectral_bytes", "horizontal_bytes", "total_bytes"}
-                assert stats["total_bytes"] == stats["spectral_bytes"] + stats["horizontal_bytes"]
+                assert set(stats.keys()) >= {
+                    "spectral_bytes",
+                    "horizontal_bytes",
+                    "total_bytes",
+                }
+                assert (
+                    stats["total_bytes"]
+                    == stats["spectral_bytes"] + stats["horizontal_bytes"]
+                )
                 seen_horiz.append(stats["horizontal_bytes"])
 
             clear_caches()

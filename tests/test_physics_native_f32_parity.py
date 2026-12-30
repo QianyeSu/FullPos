@@ -29,7 +29,9 @@ def _has_native() -> bool:
     return True
 
 
-pytestmark = pytest.mark.skipif(not _has_native(), reason="native fullpos._fullpos_rs not built")
+pytestmark = pytest.mark.skipif(
+    not _has_native(), reason="native fullpos._fullpos_rs not built"
+)
 
 
 def test_hydrometeor_visibility_native_f32_parity() -> None:
@@ -40,7 +42,9 @@ def test_hydrometeor_visibility_native_f32_parity() -> None:
     qg64 = np.array([[0.0, 0.0], [1.0e-5, 2.0e-5]], dtype=np.float64)
     bc64 = np.array([[0.1, 0.2], [0.05, 0.15]], dtype=np.float64)
 
-    out64 = diagnose_hydrometeor_visibility(rho64, qr64, qi64, qs64, qg64, beta_cloud_km=bc64)
+    out64 = diagnose_hydrometeor_visibility(
+        rho64, qr64, qi64, qs64, qg64, beta_cloud_km=bc64
+    )
     out32 = diagnose_hydrometeor_visibility(
         rho64.astype(np.float32),
         qr64.astype(np.float32),
@@ -55,7 +59,9 @@ def test_hydrometeor_visibility_native_f32_parity() -> None:
 
 
 def test_dprecips_xfu_native_f32_parity() -> None:
-    dp64 = np.array([[0.0, 1.0, 5.0], [2.0, 3.0, 6.0], [1.0, 1.0, 7.0]], dtype=np.float64)
+    dp64 = np.array(
+        [[0.0, 1.0, 5.0], [2.0, 3.0, 6.0], [1.0, 1.0, 7.0]], dtype=np.float64
+    )
     out64 = diagnose_dprecips_xfu(dp64, stat="frequent", axis=0)
     out32 = diagnose_dprecips_xfu(dp64.astype(np.float32), stat="frequent", axis=0)
     assert out32.dtype == np.float32
@@ -82,7 +88,9 @@ def test_ac_cloud_model_native_f32_parity() -> None:
         dtype=np.float64,
     )
 
-    res64 = diagnose_ac_cloud_model(pdelp64, pneb64, pqi64, pql64, pr64, paprsf64, pt64, axis=0)
+    res64 = diagnose_ac_cloud_model(
+        pdelp64, pneb64, pqi64, pql64, pr64, paprsf64, pt64, axis=0
+    )
     res32 = diagnose_ac_cloud_model(
         pdelp64.astype(np.float32),
         pneb64.astype(np.float32),
@@ -116,7 +124,9 @@ def test_ac_cloud_model2_native_f32_parity() -> None:
         [[220.0] * ncol, [255.0] * ncol, [280.0] * ncol],
         dtype=np.float64,
     )
-    pdeosa64 = np.linspace(0.0, 0.5, (nlev + 1) * ncol, dtype=np.float64).reshape(nlev + 1, ncol)
+    pdeosa64 = np.linspace(0.0, 0.5, (nlev + 1) * ncol, dtype=np.float64).reshape(
+        nlev + 1, ncol
+    )
     daylight = np.array([True, True, False, True], dtype=bool)
 
     res64 = diagnose_ac_cloud_model2(

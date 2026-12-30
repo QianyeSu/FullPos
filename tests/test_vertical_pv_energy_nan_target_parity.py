@@ -44,7 +44,11 @@ def _pv_inputs(nlat: int = 8, nlon: int = 16, *, ntime: int = 1) -> dict[str, An
         }
         shape = (ntime, nlev, nlat, nlon)
         sdims: tuple[str, ...] = ("time", "latitude", "longitude")
-        scoords: dict[str, Any] = {"time": np.arange(ntime), "latitude": lat, "longitude": lon}
+        scoords: dict[str, Any] = {
+            "time": np.arange(ntime),
+            "latitude": lat,
+            "longitude": lon,
+        }
         sshape = (ntime, nlat, nlon)
     else:
         dims = ("hybrid", "latitude", "longitude")
@@ -55,14 +59,18 @@ def _pv_inputs(nlat: int = 8, nlon: int = 16, *, ntime: int = 1) -> dict[str, An
         sshape = (nlat, nlon)
 
     def _f(base: float, amp: float) -> xr.DataArray:
-        return xr.DataArray(base + amp * rng.standard_normal(shape), dims=dims, coords=coords)
+        return xr.DataArray(
+            base + amp * rng.standard_normal(shape), dims=dims, coords=coords
+        )
 
     return {
         "u": _f(0.0, 5.0),
         "v": _f(0.0, 5.0),
         "temperature": _f(250.0, 2.0),
         "specific_humidity": _f(1e-3, 1e-4),
-        "surface_pressure": xr.DataArray(np.full(sshape, 100_000.0), dims=sdims, coords=scoords),
+        "surface_pressure": xr.DataArray(
+            np.full(sshape, 100_000.0), dims=sdims, coords=scoords
+        ),
         "coriolis": xr.DataArray(np.full(sshape, 1e-4), dims=sdims, coords=scoords),
     }
 
@@ -86,22 +94,31 @@ def test_diagnose_potential_vorticity_reversed_hybrid_matches_canonical(
 
     flip = {"hybrid": slice(None, None, -1)}
     rev_inputs = {
-        key: (val.isel(flip) if "hybrid" in val.dims else val) for key, val in inputs.items()
+        key: (val.isel(flip) if "hybrid" in val.dims else val)
+        for key, val in inputs.items()
     }
     rev = fp.diagnose_potential_vorticity(
         **rev_inputs, hybrid_coefficients=(ak[::-1].copy(), bk[::-1].copy())
     )
-    tol = {"rtol": 1e-5, "atol": 1e-6} if np.dtype(dtype) == np.float32 else {"rtol": RTOL, "atol": ATOL}
+    tol = (
+        {"rtol": 1e-5, "atol": 1e-6}
+        if np.dtype(dtype) == np.float32
+        else {"rtol": RTOL, "atol": ATOL}
+    )
     for name in ("potential_vorticity", "potential_temperature"):
         got = np.asarray(getattr(rev, name).isel(flip))
         ref = np.asarray(getattr(canon, name))
         assert got.shape == ref.shape
         np.testing.assert_allclose(got, ref, equal_nan=True, **tol)
         # Output must follow the caller's (reversed) level order.
-        np.testing.assert_allclose(np.asarray(getattr(rev, name)), ref[::-1], equal_nan=True, **tol)
+        np.testing.assert_allclose(
+            np.asarray(getattr(rev, name)), ref[::-1], equal_nan=True, **tol
+        )
 
 
-def test_diagnose_potential_vorticity_reversed_hybrid_presupplied_grads_and_chunks() -> None:
+def test_diagnose_potential_vorticity_reversed_hybrid_presupplied_grads_and_chunks() -> (
+    None
+):
     ak = np.array([0.0, 2000.0, 12000.0, 6000.0, 0.0])
     bk = np.array([0.0, 0.05, 0.25, 0.65, 1.0])
     inputs = _pv_inputs(ntime=3)
@@ -168,7 +185,9 @@ def _column_energy_pair(
     ps = xr.DataArray(np.full(ncol, 100_000.0), dims=("col",))
     kw = {"hybrid_coefficients": (ak, bk), "surface_pressure": ps, "skipna": True}
     mono = fp.diagnose_column_energy(t, q, auto_stream=False, **kw)
-    stream = fp.diagnose_column_energy(t, q, auto_stream=True, chunks={"hybrid": chunk}, **kw)
+    stream = fp.diagnose_column_energy(
+        t, q, auto_stream=True, chunks={"hybrid": chunk}, **kw
+    )
     return _fields(mono), _fields(stream)
 
 
@@ -183,17 +202,23 @@ def _column_energy_pair(
     ],
 )
 @pytest.mark.parametrize("chunk", [1, 2])
-def test_column_energy_skipna_streaming_matches_monolithic_four_levels(t_col: list[float], chunk: int) -> None:
+def test_column_energy_skipna_streaming_matches_monolithic_four_levels(
+    t_col: list[float], chunk: int
+) -> None:
     t_arr = np.array(t_col, dtype=np.float64).reshape(4, 1)
     q_arr = np.full((4, 1), 4e-3)
     mf, sf = _column_energy_pair(t_arr, q_arr, _CE_AK, _CE_BK, chunk)
     assert mf.keys() == sf.keys()
     for name in mf:
-        np.testing.assert_allclose(sf[name], mf[name], rtol=RTOL, atol=ATOL, equal_nan=True, err_msg=name)
+        np.testing.assert_allclose(
+            sf[name], mf[name], rtol=RTOL, atol=ATOL, equal_nan=True, err_msg=name
+        )
 
 
 @pytest.mark.parametrize("chunk", [1, 2, 3, 5])
-def test_column_energy_skipna_streaming_matches_monolithic_random_gaps(chunk: int) -> None:
+def test_column_energy_skipna_streaming_matches_monolithic_random_gaps(
+    chunk: int,
+) -> None:
     rng = np.random.default_rng(20260)
     nlev, ncol = 8, 37
     t_arr = 200.0 + 90.0 * rng.random((nlev, ncol))
@@ -206,7 +231,9 @@ def test_column_energy_skipna_streaming_matches_monolithic_random_gaps(chunk: in
     mf, sf = _column_energy_pair(t_arr, q_arr, _CE_AK8, _CE_BK8, chunk)
     assert mf.keys() == sf.keys()
     for name in mf:
-        np.testing.assert_allclose(sf[name], mf[name], rtol=RTOL, atol=ATOL, equal_nan=True, err_msg=name)
+        np.testing.assert_allclose(
+            sf[name], mf[name], rtol=RTOL, atol=ATOL, equal_nan=True, err_msg=name
+        )
 
 
 @pytest.mark.parametrize("reversed_hybrid", [False, True])
@@ -249,9 +276,15 @@ def test_column_energy_skipna_tight_budget_forced_streaming_matches_monolithic(
     assert len(slices_seen) > 1
     mf, sf = _fields(mono), _fields(streamed)
     assert mf.keys() == sf.keys()
-    tol = {"rtol": 1e-5, "atol": 1e-6} if np.dtype(dtype) == np.float32 else {"rtol": RTOL, "atol": ATOL}
+    tol = (
+        {"rtol": 1e-5, "atol": 1e-6}
+        if np.dtype(dtype) == np.float32
+        else {"rtol": RTOL, "atol": ATOL}
+    )
     for name in mf:
-        np.testing.assert_allclose(sf[name], mf[name], equal_nan=True, err_msg=name, **tol)
+        np.testing.assert_allclose(
+            sf[name], mf[name], equal_nan=True, err_msg=name, **tol
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -277,15 +310,25 @@ def test_column_pressure_ppgeop_ppvvel_accept_nan_per_column_targets(
     q_in = np.full_like(t_in, 2e-3)
     targets = np.array([[np.nan, 50_000.0]])
     ref_t = np.array([[50_000.0]])
-    tol = {"rtol": 1e-5, "atol": 1e-6} if np.dtype(dtype) == np.float32 else {"rtol": RTOL, "atol": ATOL}
+    tol = (
+        {"rtol": 1e-5, "atol": 1e-6}
+        if np.dtype(dtype) == np.float32
+        else {"rtol": RTOL, "atol": ATOL}
+    )
 
-    geop = _fullpos_rs.column_pressure_ppgeop(t_in, ak, bk, ps, orog, targets, q_in, return_height)
-    geop_ref = _fullpos_rs.column_pressure_ppgeop(t_in, ak, bk, ps, orog, ref_t, q_in, return_height)
+    geop = _fullpos_rs.column_pressure_ppgeop(
+        t_in, ak, bk, ps, orog, targets, q_in, return_height
+    )
+    geop_ref = _fullpos_rs.column_pressure_ppgeop(
+        t_in, ak, bk, ps, orog, ref_t, q_in, return_height
+    )
     assert np.isnan(geop[0, 0])
     np.testing.assert_allclose(geop[0, 1], geop_ref[0, 0], **tol)
 
     vvel = _fullpos_rs.column_pressure_ppvvel(w_in, ak, bk, ps, targets, return_height)
-    vvel_ref = _fullpos_rs.column_pressure_ppvvel(w_in, ak, bk, ps, ref_t, return_height)
+    vvel_ref = _fullpos_rs.column_pressure_ppvvel(
+        w_in, ak, bk, ps, ref_t, return_height
+    )
     assert np.isnan(vvel[0, 0])
     np.testing.assert_allclose(vvel[0, 1], vvel_ref[0, 0], **tol)
 
@@ -308,16 +351,27 @@ def test_pv_surface_tropopause_and_derived_geopotential_nan_targets_streaming_pa
     nlev, ncol = 3, 12
     dims = ("hybrid", "col")
     coords = {"hybrid": np.arange(1, nlev + 1), "col": np.arange(ncol)}
-    t = xr.DataArray(np.broadcast_to([[220.0], [250.0], [280.0]], (nlev, ncol)).copy(), dims=dims, coords=coords, name="t")
+    t = xr.DataArray(
+        np.broadcast_to([[220.0], [250.0], [280.0]], (nlev, ncol)).copy(),
+        dims=dims,
+        coords=coords,
+        name="t",
+    )
     q = xr.DataArray(np.full((nlev, ncol), 2e-3), dims=dims, coords=coords, name="q")
     # Columns 0..6 cross 2 PVU; columns 6..12 carry NaN PV -> NaN target pressures from ppltp.
     pv_vals = np.empty((nlev, ncol), dtype=np.float64)
     pv_vals[:, :6] = np.array([[6.0e-6], [2.5e-6], [0.5e-6]])
     pv_vals[:, 6:] = np.array([[np.nan], [0.4e-6], [0.1e-6]])
     pv = xr.DataArray(pv_vals, dims=dims, coords=coords, name="pv")
-    ps = xr.DataArray(np.full(ncol, 100_000.0), dims=("col",), coords={"col": coords["col"]})
-    orog = xr.DataArray(np.full(ncol, 500.0), dims=("col",), coords={"col": coords["col"]})
-    cor = xr.DataArray(np.full(ncol, 1.0e-4), dims=("col",), coords={"col": coords["col"]})
+    ps = xr.DataArray(
+        np.full(ncol, 100_000.0), dims=("col",), coords={"col": coords["col"]}
+    )
+    orog = xr.DataArray(
+        np.full(ncol, 500.0), dims=("col",), coords={"col": coords["col"]}
+    )
+    cor = xr.DataArray(
+        np.full(ncol, 1.0e-4), dims=("col",), coords={"col": coords["col"]}
+    )
 
     trop = fp.diagnose_tropopause(
         t,

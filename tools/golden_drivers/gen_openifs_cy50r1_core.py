@@ -69,10 +69,7 @@ UPSTREAM_HEADERS: tuple[str, ...] = (
 )
 
 ALL_UPSTREAM_PATHS: tuple[str, ...] = (
-    (UPSTREAM_PARKIND,)
-    + UPSTREAM_MODULE_SRCS
-    + UPSTREAM_CORE_SRCS
-    + UPSTREAM_HEADERS
+    (UPSTREAM_PARKIND,) + UPSTREAM_MODULE_SRCS + UPSTREAM_CORE_SRCS + UPSTREAM_HEADERS
 )
 
 _ABOR1_INTFB_H = """\
@@ -217,7 +214,15 @@ def _compile_cy50r1_core_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy50r1_core_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -235,31 +240,83 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
 
     lib.cy50r1_core_init_c.argtypes = []
     lib.cy50r1_verderfe_c.argtypes = [
-        c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_verints_c.argtypes = [
-        c_i, c_i, c_i,
-        c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_gpprs0d_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_gppsimrx_c.argtypes = [
-        c_i, c_i, c_d,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_fphor12_c.argtypes = [
-        c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_laitlif_c.argtypes = [
-        c_i, c_i, c_i,
-        c_i, c_i, c_i, c_i, c_i,
-        c_ip, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy50r1_core_init_c()
     return lib
@@ -283,7 +340,10 @@ def _ptr_i32(arr: np.ndarray) -> Any:
 
 def _build_verderfe_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     nlev, ncol = 10, 4
-    eta = np.array([0.0, 0.02, 0.06, 0.12, 0.22, 0.35, 0.50, 0.65, 0.80, 0.92, 1.0], dtype=np.float64)
+    eta = np.array(
+        [0.0, 0.02, 0.06, 0.12, 0.22, 0.35, 0.50, 0.65, 0.80, 0.92, 1.0],
+        dtype=np.float64,
+    )
     deta = np.diff(eta)
     deta_ratio = _f64(deta / np.mean(deta))
 
@@ -305,16 +365,30 @@ def _build_verderfe_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
     pout_seq = _f64(np.zeros((nlev + 1, ncol)))
     lib.cy50r1_verderfe_c(
-        ncol, nlev, 0, 0,
-        _ptr_f64(deta_ratio), _ptr_f64(delph), _ptr_f64(rdelpf),
-        _ptr_f64(pin), _ptr_f64(pcorr), _ptr_f64(pout_seq),
+        ncol,
+        nlev,
+        0,
+        0,
+        _ptr_f64(deta_ratio),
+        _ptr_f64(delph),
+        _ptr_f64(rdelpf),
+        _ptr_f64(pin),
+        _ptr_f64(pcorr),
+        _ptr_f64(pout_seq),
     )
 
     pout_par_corr = _f64(np.zeros((nlev + 1, ncol)))
     lib.cy50r1_verderfe_c(
-        ncol, nlev, 1, 1,
-        _ptr_f64(deta_ratio), _ptr_f64(delph), _ptr_f64(rdelpf),
-        _ptr_f64(pin), _ptr_f64(pcorr), _ptr_f64(pout_par_corr),
+        ncol,
+        nlev,
+        1,
+        1,
+        _ptr_f64(deta_ratio),
+        _ptr_f64(delph),
+        _ptr_f64(rdelpf),
+        _ptr_f64(pin),
+        _ptr_f64(pcorr),
+        _ptr_f64(pout_par_corr),
     )
 
     return {
@@ -346,14 +420,20 @@ def _build_verints_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     weights /= weights.sum()
     for row in range(nlevout):
         frac = (row + 1) / float(nlevout)
-        pinte_c_order[:, row] = weights * frac * (1.0 + 0.05 * np.sin(np.arange(nlevin) + row))
+        pinte_c_order[:, row] = (
+            weights * frac * (1.0 + 0.05 * np.sin(np.arange(nlevin) + row))
+        )
     pinte_c_order = _f64(pinte_c_order)
 
     pin = _f64(rng.uniform(-2.0, 5.0, size=(nlevin, ncol)))
     pouts = _f64(np.zeros(ncol))
     lib.cy50r1_verints_c(
-        ncol, nlevin, nlevout,
-        _ptr_f64(pinte_c_order), _ptr_f64(pin), _ptr_f64(pouts),
+        ncol,
+        nlevin,
+        nlevout,
+        _ptr_f64(pinte_c_order),
+        _ptr_f64(pin),
+        _ptr_f64(pouts),
     )
 
     # Store PINTE in logical (KLEVOUT, KLEVIN) shape for Python readability
@@ -370,7 +450,9 @@ def _build_verints_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
 def _build_reflectivity_and_fphor12_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     nlev, ncol = 8, 6
-    presf_1d = np.array([25000.0, 35000.0, 50000.0, 65000.0, 78000.0, 88000.0, 95000.0, 100000.0])
+    presf_1d = np.array(
+        [25000.0, 35000.0, 50000.0, 65000.0, 78000.0, 88000.0, 95000.0, 100000.0]
+    )
     presf = _f64(np.repeat(presf_1d[:, None], ncol, axis=1))
     t_base = np.array([235.0, 248.0, 260.0, 268.0, 274.5, 281.0, 286.0, 290.0])
     t = _f64(np.repeat(t_base[:, None], ncol, axis=1) + np.arange(ncol)[None, :] * 0.5)
@@ -403,28 +485,62 @@ def _build_reflectivity_and_fphor12_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     qcls[:, 5] = 1.0e-17
     qclg[:, 5] = 1.0e-17
 
-    qclc, qclr, qcli, qcls, qclg = _f64(qclc), _f64(qclr), _f64(qcli), _f64(qcls), _f64(qclg)
+    qclc, qclr, qcli, qcls, qclg = (
+        _f64(qclc),
+        _f64(qclr),
+        _f64(qcli),
+        _f64(qcls),
+        _f64(qclg),
+    )
 
     sim_mmh = _f64(np.zeros((nlev, ncol)))
     sim_dbz = _f64(np.zeros((nlev, ncol)))
     lib.cy50r1_gpprs0d_c(
-        ncol, nlev, 1, 1, 1,
-        _ptr_f64(t), _ptr_f64(r_moist), _ptr_f64(presf), _ptr_f64(q),
-        _ptr_f64(qclc), _ptr_f64(qclr), _ptr_f64(qcli), _ptr_f64(qcls), _ptr_f64(qclg),
-        _ptr_f64(sim_mmh), _ptr_f64(sim_dbz),
+        ncol,
+        nlev,
+        1,
+        1,
+        1,
+        _ptr_f64(t),
+        _ptr_f64(r_moist),
+        _ptr_f64(presf),
+        _ptr_f64(q),
+        _ptr_f64(qclc),
+        _ptr_f64(qclr),
+        _ptr_f64(qcli),
+        _ptr_f64(qcls),
+        _ptr_f64(qclg),
+        _ptr_f64(sim_mmh),
+        _ptr_f64(sim_dbz),
     )
 
     # Straddling and above-top GPPSIMRX cases (POROG + RG * PHSIMR >= lowest model level)
-    pgeo = _f64(np.repeat((9.80665 * 7400.0 * np.log(100000.0 / presf_1d))[:, None], ncol, axis=1))
+    pgeo = _f64(
+        np.repeat(
+            (9.80665 * 7400.0 * np.log(100000.0 / presf_1d))[:, None], ncol, axis=1
+        )
+    )
     orog = _f64([0.0, 1200.0, 4000.0, 2500.0, 600.0, 120000.0])
     phsimr = 3500.0
     gppsimrx_mmh = _f64(np.zeros(ncol))
     gppsimrx_dbz = _f64(np.zeros(ncol))
     lib.cy50r1_gppsimrx_c(
-        ncol, nlev, phsimr, _ptr_f64(sim_mmh), _ptr_f64(pgeo), _ptr_f64(orog), _ptr_f64(gppsimrx_mmh),
+        ncol,
+        nlev,
+        phsimr,
+        _ptr_f64(sim_mmh),
+        _ptr_f64(pgeo),
+        _ptr_f64(orog),
+        _ptr_f64(gppsimrx_mmh),
     )
     lib.cy50r1_gppsimrx_c(
-        ncol, nlev, phsimr, _ptr_f64(sim_dbz), _ptr_f64(pgeo), _ptr_f64(orog), _ptr_f64(gppsimrx_dbz),
+        ncol,
+        nlev,
+        phsimr,
+        _ptr_f64(sim_dbz),
+        _ptr_f64(pgeo),
+        _ptr_f64(orog),
+        _ptr_f64(gppsimrx_dbz),
     )
 
     # Also test FPHOR12 KORR=4 positivity clamping (Sim Ref Max / PBL height post-interp overshoot)
@@ -433,8 +549,15 @@ def _build_reflectivity_and_fphor12_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     zeros = _f64(np.zeros(ncol))
     ones = _f64(np.ones(ncol))
     lib.cy50r1_fphor12_c(
-        ncol, 4, _ptr_f64(zeros), _ptr_f64(ones), _ptr_f64(zeros),
-        _ptr_f64(ones), _ptr_f64(ones), _ptr_f64(zeros), _ptr_f64(clamped),
+        ncol,
+        4,
+        _ptr_f64(zeros),
+        _ptr_f64(ones),
+        _ptr_f64(zeros),
+        _ptr_f64(ones),
+        _ptr_f64(ones),
+        _ptr_f64(zeros),
+        _ptr_f64(clamped),
     )
 
     return {
@@ -518,16 +641,28 @@ def _build_laitlif_cases(lib: ctypes.CDLL) -> dict[str, Any]:
             i1 = (i0 + 1) % nlon
             wlon = i_real - np.floor(i_real)
 
-            k0 = max(0, min(nlev_src - 2, int(np.searchsorted(levels, qlev[k, j], side="right") - 1)))
+            k0 = max(
+                0,
+                min(
+                    nlev_src - 2,
+                    int(np.searchsorted(levels, qlev[k, j], side="right") - 1),
+                ),
+            )
             k1 = k0 + 1
-            wver = (float(qlev[k, j]) - float(levels[k0])) / (float(levels[k1]) - float(levels[k0]))
+            wver = (float(qlev[k, j]) - float(levels[k0])) / (
+                float(levels[k1]) - float(levels[k0])
+            )
 
             wdlat[k, j] = wlat
             wdlo1[k, j] = wlon
             wdlo2[k, j] = wlon
             wdver[k, j] = wver
-            wdlamad[k, j] = wlat * float(stddis_v[k, j]) + 0.5 * (1.0 - float(stddis_v[k, j]))
-            wdlomad1[k, j] = wlon * float(stddis_u[k, j]) + 0.5 * (1.0 - float(stddis_u[k, j]))
+            wdlamad[k, j] = wlat * float(stddis_v[k, j]) + 0.5 * (
+                1.0 - float(stddis_v[k, j])
+            )
+            wdlomad1[k, j] = wlon * float(stddis_u[k, j]) + 0.5 * (
+                1.0 - float(stddis_u[k, j])
+            )
             wdlomad2[k, j] = wdlomad1[k, j]
             wdvermad[k, j] = 0.5 + (wver - 0.5) * float(stddis_w[k, j])
 
@@ -554,12 +689,25 @@ def _build_laitlif_cases(lib: ctypes.CDLL) -> dict[str, Any]:
                 label = f"comad{ldcomad}_add{ldadd}_2d{ld2d}"
                 pout = _f64(pout_init.copy())
                 lib.cy50r1_laitlif_c(
-                    ncol, nlev, kslb1,
-                    ldcomad, 1, ldadd, 1, ld2d,
+                    ncol,
+                    nlev,
+                    kslb1,
+                    ldcomad,
+                    1,
+                    ldadd,
+                    1,
+                    ld2d,
                     _ptr_i32(kl0),
-                    _ptr_f64(wdlat), _ptr_f64(wdlo1), _ptr_f64(wdlo2), _ptr_f64(wdver),
-                    _ptr_f64(wdlamad), _ptr_f64(wdlomad1), _ptr_f64(wdlomad2), _ptr_f64(wdvermad),
-                    _ptr_f64(pxsl), _ptr_f64(pout),
+                    _ptr_f64(wdlat),
+                    _ptr_f64(wdlo1),
+                    _ptr_f64(wdlo2),
+                    _ptr_f64(wdver),
+                    _ptr_f64(wdlamad),
+                    _ptr_f64(wdlomad1),
+                    _ptr_f64(wdlomad2),
+                    _ptr_f64(wdvermad),
+                    _ptr_f64(pxsl),
+                    _ptr_f64(pout),
                 )
                 golden[label] = pout.tolist()
 
@@ -623,7 +771,9 @@ def main() -> None:
             openifs_root = tmp_path / "openifs_src"
             fetch_upstream_tree(openifs_root)
 
-        so_path = _compile_cy50r1_core_shared(openifs_root, tmp_path / "build", fc=args.fc)
+        so_path = _compile_cy50r1_core_shared(
+            openifs_root, tmp_path / "build", fc=args.fc
+        )
         lib = _bind_library(so_path)
 
         payload: dict[str, Any] = {

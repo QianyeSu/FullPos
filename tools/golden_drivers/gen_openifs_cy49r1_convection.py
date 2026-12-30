@@ -401,7 +401,15 @@ def _compile_cy49r1_convection_shared(
         objs.append(obj)
 
     so_path = build_dir / "libopenifs_cy49r1_convection_golden.so"
-    link_cmd = [fc, "-shared", "-O2", *(str(o) for o in objs), "-o", str(so_path), "-lm"]
+    link_cmd = [
+        fc,
+        "-shared",
+        "-O2",
+        *(str(o) for o in objs),
+        "-o",
+        str(so_path),
+        "-lm",
+    ]
     proc = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -422,52 +430,238 @@ def _bind_library(so_path: pathlib.Path) -> ctypes.CDLL:
     lib.cy49r1_get_convection_constants_c.argtypes = [c_dp, c_ip]
     lib.cy49r1_satur_c.argtypes = [c_i, c_i, c_i, c_i, c_i, c_dp, c_dp, c_dp]
     lib.cy49r1_cuancape2_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_cuinin_c.argtypes = [
-        c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_ip, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_cubasen_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_ip, c_ip, c_ip, c_ip, c_ip, c_ip, c_ip, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
     ]
     lib.cy49r1_vdfhghtn_c.argtypes = [
-        c_i, c_i, c_d, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_ip, c_ip, c_ip, c_dp, c_dp, c_dp, c_ip,
+        c_i,
+        c_i,
+        c_d,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
     ]
     lib.cy49r1_cuascn_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i, c_i, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_ip,
-        c_ip, c_ip, c_ip, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
-        c_ip, c_ip, c_ip, c_ip, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_cuccdia_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i, c_i, c_i,
-        c_ip, c_ip, c_ip, c_dp, c_dp, c_dp, c_dp, c_dp, c_ip, c_ip,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
     ]
     lib.cy49r1_culight_c.argtypes = [
-        c_i, c_i, c_i, c_i, c_i,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_ip,
-        c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_ip, c_ip, c_ip,
-        c_ip, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_i,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
     lib.cy49r1_culinox_c.argtypes = [
-        c_i, c_i, c_i, c_d,
-        c_dp, c_dp, c_dp, c_dp, c_ip, c_ip, c_dp, c_ip,
-        c_dp, c_dp, c_dp, c_dp,
+        c_i,
+        c_i,
+        c_i,
+        c_d,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_ip,
+        c_ip,
+        c_dp,
+        c_ip,
+        c_dp,
+        c_dp,
+        c_dp,
+        c_dp,
     ]
 
     lib.cy49r1_convection_init_constants_c()
@@ -494,20 +688,23 @@ def _set_stpre(lib: ctypes.CDLL, stpre: np.ndarray) -> dict[str, int]:
     st = _f64(stpre)
     njkt = _i32(np.zeros(8))
     lib.cy49r1_convection_set_stpre_c(int(st.size), _ptr_f64(st), _ptr_i32(njkt))
-    return {
-        f"njkt{i + 1}": int(njkt[i])
-        for i in range(8)
-    }
+    return {f"njkt{i + 1}": int(njkt[i]) for i in range(8)}
 
 
-def _satur_q(lib: ctypes.CDLL, pap: np.ndarray, pt: np.ndarray, kflag: int = 1) -> np.ndarray:
+def _satur_q(
+    lib: ctypes.CDLL, pap: np.ndarray, pt: np.ndarray, kflag: int = 1
+) -> np.ndarray:
     nlev, ncol = pap.shape
     qs = _f64(np.zeros((nlev, ncol)))
-    lib.cy49r1_satur_c(ncol, nlev, 1, kflag, 0, _ptr_f64(pap), _ptr_f64(pt), _ptr_f64(qs))
+    lib.cy49r1_satur_c(
+        ncol, nlev, 1, kflag, 0, _ptr_f64(pap), _ptr_f64(pt), _ptr_f64(qs)
+    )
     return qs
 
 
-def _hydrostatic_z_half(paph: np.ndarray, pt: np.ndarray, pq: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _hydrostatic_z_half(
+    paph: np.ndarray, pt: np.ndarray, pq: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     """Compute hydrostatic full- and half-level heights (m) from surface z=0."""
     nlev, ncol = pt.shape
     z_half = np.zeros((nlev + 1, ncol), dtype=np.float64)
@@ -524,9 +721,25 @@ def _make_standard_grid(nlev: int = 18) -> tuple[np.ndarray, np.ndarray]:
     """Return monotonic (p_half[nlev+1], p_full[nlev]) spanning 1000 Pa .. 101325 Pa."""
     p_half = np.array(
         [
-            1000.0, 3500.0, 7500.0, 12500.0, 20000.0, 30000.0,
-            38000.0, 46000.0, 54000.0, 62000.0, 70000.0, 77000.0,
-            83000.0, 88000.0, 92000.0, 95500.0, 98500.0, 100300.0, 101325.0,
+            1000.0,
+            3500.0,
+            7500.0,
+            12500.0,
+            20000.0,
+            30000.0,
+            38000.0,
+            46000.0,
+            54000.0,
+            62000.0,
+            70000.0,
+            77000.0,
+            83000.0,
+            88000.0,
+            92000.0,
+            95500.0,
+            98500.0,
+            100300.0,
+            101325.0,
         ],
         dtype=np.float64,
     )
@@ -604,7 +817,12 @@ def _build_cuancape2_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     q = np.zeros((nlev, ncol), dtype=np.float64)
 
     # Col 0: tropical unstable
-    t[:, 0] = np.maximum(198.0, 302.5 - 52.0 * ln_ratio + 4.0 * np.exp(-((p_full_1d - 95000.0) / 12000.0) ** 2))
+    t[:, 0] = np.maximum(
+        198.0,
+        302.5
+        - 52.0 * ln_ratio
+        + 4.0 * np.exp(-(((p_full_1d - 95000.0) / 12000.0) ** 2)),
+    )
     t[:4, 0] = np.array([218.0, 206.0, 200.0, 206.0])
     # Col 1: elevated convection (cold dry surface, warm moist peak at 830 hPa)
     t[:, 1] = np.maximum(205.0, 286.0 - 49.0 * ln_ratio)
@@ -619,10 +837,14 @@ def _build_cuancape2_cases(lib: ctypes.CDLL) -> dict[str, Any]:
 
     qs = _satur_q(lib, pap, t, kflag=2)
     rh = np.zeros((nlev, ncol), dtype=np.float64)
-    rh[:, 0] = np.where(p_full_1d >= 85000.0, 0.86, np.where(p_full_1d >= 40000.0, 0.65, 0.25))
+    rh[:, 0] = np.where(
+        p_full_1d >= 85000.0, 0.86, np.where(p_full_1d >= 40000.0, 0.65, 0.25)
+    )
     rh[:, 1] = np.where((p_full_1d <= 86000.0) & (p_full_1d >= 74000.0), 0.90, 0.35)
     rh[15:, 1] = 0.30
-    rh[:, 2] = np.where(p_full_1d >= 90000.0, 0.88, np.where(p_full_1d >= 50000.0, 0.45, 0.20))
+    rh[:, 2] = np.where(
+        p_full_1d >= 90000.0, 0.88, np.where(p_full_1d >= 50000.0, 0.45, 0.20)
+    )
     rh[:, 3] = 0.20
     q = _f64(np.clip(rh * qs, 1.0e-6, 0.035))
 
@@ -632,9 +854,19 @@ def _build_cuancape2_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         pcin = _f64(np.zeros((3, ncol)))
         ppdepl = _f64(np.zeros(ncol))
         lib.cy49r1_cuancape2_c(
-            ncol, nlev, lphylin_int, njkt["njkt1"], njkt["njkt2"], njkt["njkt4"],
-            _ptr_f64(pap), _ptr_f64(paph), _ptr_f64(t), _ptr_f64(q),
-            _ptr_f64(pcape), _ptr_f64(pcin), _ptr_f64(ppdepl),
+            ncol,
+            nlev,
+            lphylin_int,
+            njkt["njkt1"],
+            njkt["njkt2"],
+            njkt["njkt4"],
+            _ptr_f64(pap),
+            _ptr_f64(paph),
+            _ptr_f64(t),
+            _ptr_f64(q),
+            _ptr_f64(pcape),
+            _ptr_f64(pcin),
+            _ptr_f64(ppdepl),
         )
         golden[key] = {
             "cape_thetae": pcape[0].tolist(),
@@ -657,7 +889,12 @@ def _build_cuancape2_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     return {
         "nlev": nlev,
         "ncol": ncol,
-        "regimes": ["tropical_unstable", "elevated_convection", "strongly_capped_cin", "dry_stable"],
+        "regimes": [
+            "tropical_unstable",
+            "elevated_convection",
+            "strongly_capped_cin",
+            "dry_stable",
+        ],
         "njkt1": njkt["njkt1"],
         "njkt2": njkt["njkt2"],
         "njkt4": njkt["njkt4"],
@@ -744,12 +981,31 @@ def _build_cuinin_cubasen_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     plu_i = _f64(np.zeros((nlev, ncol)))
 
     lib.cy49r1_cuinin_c(
-        ncol, nlev, 0, njkt["njkt2"],
-        _ptr_f64(t), _ptr_f64(q), _ptr_f64(qs_sat), _ptr_f64(u), _ptr_f64(v),
-        _ptr_f64(pgeo), _ptr_f64(paph), _ptr_f64(pgeoh),
-        _ptr_i32(klab_ini), _ptr_f64(ptenh), _ptr_f64(pqenh), _ptr_f64(pqsenh),
-        _ptr_f64(ptu_i), _ptr_f64(pqu_i), _ptr_f64(ptd_i), _ptr_f64(pqd_i),
-        _ptr_f64(puu_i), _ptr_f64(pvu_i), _ptr_f64(pud_i), _ptr_f64(pvd_i), _ptr_f64(plu_i),
+        ncol,
+        nlev,
+        0,
+        njkt["njkt2"],
+        _ptr_f64(t),
+        _ptr_f64(q),
+        _ptr_f64(qs_sat),
+        _ptr_f64(u),
+        _ptr_f64(v),
+        _ptr_f64(pgeo),
+        _ptr_f64(paph),
+        _ptr_f64(pgeoh),
+        _ptr_i32(klab_ini),
+        _ptr_f64(ptenh),
+        _ptr_f64(pqenh),
+        _ptr_f64(pqsenh),
+        _ptr_f64(ptu_i),
+        _ptr_f64(pqu_i),
+        _ptr_f64(ptd_i),
+        _ptr_f64(pqd_i),
+        _ptr_f64(puu_i),
+        _ptr_f64(pvu_i),
+        _ptr_f64(pud_i),
+        _ptr_f64(pvd_i),
+        _ptr_f64(plu_i),
     )
 
     cubasen_golden: dict[str, Any] = {}
@@ -774,14 +1030,40 @@ def _build_cuinin_cubasen_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         pcape = _f64(np.zeros(ncol))
 
         lib.cy49r1_cubasen_c(
-            ncol, nlev, 0, ldmixs_int, 0,
-            kindex_val, njkt["njkt2"], njkt["njkt6"], _ptr_i32(ldland),
-            _ptr_f64(ptenh), _ptr_f64(pqenh), _ptr_f64(pgeoh), _ptr_f64(paph),
-            _ptr_f64(pqhfl), _ptr_f64(pahfs), _ptr_f64(ptenqa), _ptr_f64(pkmfl),
-            _ptr_f64(t), _ptr_f64(q), _ptr_f64(qs_sat), _ptr_f64(pgeo),
-            _ptr_f64(ptu), _ptr_f64(pqu), _ptr_f64(plu), _ptr_f64(pwu2h), _ptr_f64(pwubase),
-            _ptr_i32(klab), _ptr_i32(ldcum), _ptr_i32(ldsc),
-            _ptr_i32(kcbot), _ptr_i32(kbotsc), _ptr_i32(kctop), _ptr_i32(kdpl), _ptr_f64(pcape),
+            ncol,
+            nlev,
+            0,
+            ldmixs_int,
+            0,
+            kindex_val,
+            njkt["njkt2"],
+            njkt["njkt6"],
+            _ptr_i32(ldland),
+            _ptr_f64(ptenh),
+            _ptr_f64(pqenh),
+            _ptr_f64(pgeoh),
+            _ptr_f64(paph),
+            _ptr_f64(pqhfl),
+            _ptr_f64(pahfs),
+            _ptr_f64(ptenqa),
+            _ptr_f64(pkmfl),
+            _ptr_f64(t),
+            _ptr_f64(q),
+            _ptr_f64(qs_sat),
+            _ptr_f64(pgeo),
+            _ptr_f64(ptu),
+            _ptr_f64(pqu),
+            _ptr_f64(plu),
+            _ptr_f64(pwu2h),
+            _ptr_f64(pwubase),
+            _ptr_i32(klab),
+            _ptr_i32(ldcum),
+            _ptr_i32(ldsc),
+            _ptr_i32(kcbot),
+            _ptr_i32(kbotsc),
+            _ptr_i32(kctop),
+            _ptr_i32(kdpl),
+            _ptr_f64(pcape),
         )
         cubasen_golden[mode_key] = {
             "ptu": ptu.tolist(),
@@ -914,18 +1196,44 @@ def _build_vdfhghtn_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     kpbltype = _i32(np.zeros(ncol))
 
     lib.cy49r1_vdfhghtn_c(
-        ncol, nlev, ptmst, _ptr_i32(ldland),
-        _ptr_f64(t), _ptr_f64(q), _ptr_f64(pslgsm1), _ptr_f64(u), _ptr_f64(v),
-        _ptr_f64(pcptgz), _ptr_f64(pqe), _ptr_f64(paph), _ptr_f64(pap),
-        _ptr_f64(pgeom1), _ptr_f64(pgeoh), _ptr_f64(pblh),
-        _ptr_f64(pkmfl), _ptr_f64(pkhfl), _ptr_f64(pkqfl),
-        _ptr_f64(pkhvfl), _ptr_f64(pmflx),
-        _ptr_f64(pslguh), _ptr_f64(pqtuh), _ptr_f64(puuh), _ptr_f64(pvuh),
-        _ptr_f64(pzinv), _ptr_i32(kinv), _ptr_i32(kcldbase), _ptr_i32(kcldtop),
-        _ptr_f64(pzcldbase), _ptr_f64(pri), _ptr_f64(peis), _ptr_i32(kpbltype),
+        ncol,
+        nlev,
+        ptmst,
+        _ptr_i32(ldland),
+        _ptr_f64(t),
+        _ptr_f64(q),
+        _ptr_f64(pslgsm1),
+        _ptr_f64(u),
+        _ptr_f64(v),
+        _ptr_f64(pcptgz),
+        _ptr_f64(pqe),
+        _ptr_f64(paph),
+        _ptr_f64(pap),
+        _ptr_f64(pgeom1),
+        _ptr_f64(pgeoh),
+        _ptr_f64(pblh),
+        _ptr_f64(pkmfl),
+        _ptr_f64(pkhfl),
+        _ptr_f64(pkqfl),
+        _ptr_f64(pkhvfl),
+        _ptr_f64(pmflx),
+        _ptr_f64(pslguh),
+        _ptr_f64(pqtuh),
+        _ptr_f64(puuh),
+        _ptr_f64(pvuh),
+        _ptr_f64(pzinv),
+        _ptr_i32(kinv),
+        _ptr_i32(kcldbase),
+        _ptr_i32(kcldtop),
+        _ptr_f64(pzcldbase),
+        _ptr_f64(pri),
+        _ptr_f64(peis),
+        _ptr_i32(kpbltype),
     )
 
-    assert kpbltype.tolist() == [0, 1, 2, 3], f"Expected [0,1,2,3], got {kpbltype.tolist()}"
+    assert kpbltype.tolist() == [0, 1, 2, 3], (
+        f"Expected [0,1,2,3], got {kpbltype.tolist()}"
+    )
 
     return {
         "nlev": nlev,
@@ -1031,12 +1339,31 @@ def _build_cuascn_cuccdia_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     plu_i = _f64(np.zeros((nlev, ncol)))
 
     lib.cy49r1_cuinin_c(
-        ncol, nlev, 0, njkt["njkt2"],
-        _ptr_f64(t), _ptr_f64(q), _ptr_f64(qs_sat), _ptr_f64(u), _ptr_f64(v),
-        _ptr_f64(pgeo), _ptr_f64(paph), _ptr_f64(pgeoh),
-        _ptr_i32(klab_ini), _ptr_f64(ptenh), _ptr_f64(pqenh), _ptr_f64(pqsenh),
-        _ptr_f64(ptu_i), _ptr_f64(pqu_i), _ptr_f64(ptd_i), _ptr_f64(pqd_i),
-        _ptr_f64(puu_i), _ptr_f64(pvu_i), _ptr_f64(pud_i), _ptr_f64(pvd_i), _ptr_f64(plu_i),
+        ncol,
+        nlev,
+        0,
+        njkt["njkt2"],
+        _ptr_f64(t),
+        _ptr_f64(q),
+        _ptr_f64(qs_sat),
+        _ptr_f64(u),
+        _ptr_f64(v),
+        _ptr_f64(pgeo),
+        _ptr_f64(paph),
+        _ptr_f64(pgeoh),
+        _ptr_i32(klab_ini),
+        _ptr_f64(ptenh),
+        _ptr_f64(pqenh),
+        _ptr_f64(pqsenh),
+        _ptr_f64(ptu_i),
+        _ptr_f64(pqu_i),
+        _ptr_f64(ptd_i),
+        _ptr_f64(pqd_i),
+        _ptr_f64(puu_i),
+        _ptr_f64(pvu_i),
+        _ptr_f64(pud_i),
+        _ptr_f64(pvd_i),
+        _ptr_f64(plu_i),
     )
 
     pqhfl_b = _f64(np.zeros((nlev + 1, ncol)))
@@ -1057,17 +1384,45 @@ def _build_cuascn_cuccdia_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     pcape_b = _f64(np.zeros(ncol))
 
     lib.cy49r1_cubasen_c(
-        ncol, nlev, 0, 0, 0,
-        njkt["njkt1"], njkt["njkt2"], njkt["njkt6"], _ptr_i32(ldland),
-        _ptr_f64(ptenh), _ptr_f64(pqenh), _ptr_f64(pgeoh), _ptr_f64(paph),
-        _ptr_f64(pqhfl_b), _ptr_f64(pahfs_b), _ptr_f64(ptenqa_b), _ptr_f64(pkmfl_b),
-        _ptr_f64(t), _ptr_f64(q), _ptr_f64(qs_sat), _ptr_f64(pgeo),
-        _ptr_f64(ptu_i), _ptr_f64(pqu_i), _ptr_f64(plu_i), _ptr_f64(pwu2h_b), _ptr_f64(pwubase_b),
-        _ptr_i32(klab_ini), _ptr_i32(ldcum_b), _ptr_i32(ldsc_b),
-        _ptr_i32(kcbot_b), _ptr_i32(kbotsc_b), _ptr_i32(kctop0_b), _ptr_i32(kdpl_b), _ptr_f64(pcape_b),
+        ncol,
+        nlev,
+        0,
+        0,
+        0,
+        njkt["njkt1"],
+        njkt["njkt2"],
+        njkt["njkt6"],
+        _ptr_i32(ldland),
+        _ptr_f64(ptenh),
+        _ptr_f64(pqenh),
+        _ptr_f64(pgeoh),
+        _ptr_f64(paph),
+        _ptr_f64(pqhfl_b),
+        _ptr_f64(pahfs_b),
+        _ptr_f64(ptenqa_b),
+        _ptr_f64(pkmfl_b),
+        _ptr_f64(t),
+        _ptr_f64(q),
+        _ptr_f64(qs_sat),
+        _ptr_f64(pgeo),
+        _ptr_f64(ptu_i),
+        _ptr_f64(pqu_i),
+        _ptr_f64(plu_i),
+        _ptr_f64(pwu2h_b),
+        _ptr_f64(pwubase_b),
+        _ptr_i32(klab_ini),
+        _ptr_i32(ldcum_b),
+        _ptr_i32(ldsc_b),
+        _ptr_i32(kcbot_b),
+        _ptr_i32(kbotsc_b),
+        _ptr_i32(kctop0_b),
+        _ptr_i32(kdpl_b),
+        _ptr_f64(pcape_b),
     )
 
-    assert ldcum_b[0] == 1 and ldcum_b[1] == 1, f"Expected deep+shallow cubasen triggers, got {ldcum_b.tolist()}"
+    assert ldcum_b[0] == 1 and ldcum_b[1] == 1, (
+        f"Expected deep+shallow cubasen triggers, got {ldcum_b.tolist()}"
+    )
     # Force Col 2 into mid-level onset mode (ldcum=False on CUASCN entry) and set KTYPE / PMFU
     ldcum_in = _i32([1, 1, 0, 0])
     ktype_in = _i32([1, 2, 0, 0])
@@ -1143,18 +1498,55 @@ def _build_cuascn_cuccdia_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         pwmean = _f64(np.zeros(ncol))
 
         lib.cy49r1_cuascn_c(
-            ncol, nlev, 0, 0, lmfglac_int, 1, 1, ptsphy,
-            _ptr_f64(ptenh_w), _ptr_f64(pqenh_w), _ptr_f64(u), _ptr_f64(v),
-            _ptr_f64(t), _ptr_f64(q), _ptr_f64(qs_sat), _ptr_f64(plitot),
-            _ptr_f64(pgeo), _ptr_f64(pgeoh), _ptr_f64(pap), _ptr_f64(paph),
-            _ptr_f64(pvervel), _ptr_f64(pwubase_b), _ptr_f64(plcrit_aer), _ptr_i32(ldland),
-            _ptr_i32(ldcum_w), _ptr_i32(ktype_w), _ptr_i32(klab_w), _ptr_i32(lscvflag),
-            _ptr_f64(ptu_w), _ptr_f64(pqu_w), _ptr_f64(plu_w), _ptr_f64(plrain_w),
-            _ptr_f64(pmfu_w), _ptr_f64(pmfub_w), _ptr_f64(plglac),
-            _ptr_f64(pmfus), _ptr_f64(pmfuq), _ptr_f64(pmful),
-            _ptr_f64(plude), _ptr_f64(pludeli), _ptr_f64(pdmfup), _ptr_f64(pdmfen),
-            _ptr_i32(kcbot_w), _ptr_i32(kctop_w), _ptr_i32(kctop0_w), _ptr_i32(kdpl_b),
-            _ptr_f64(pmfude_rate), _ptr_f64(pkineu), _ptr_f64(pwmean),
+            ncol,
+            nlev,
+            0,
+            0,
+            lmfglac_int,
+            1,
+            1,
+            ptsphy,
+            _ptr_f64(ptenh_w),
+            _ptr_f64(pqenh_w),
+            _ptr_f64(u),
+            _ptr_f64(v),
+            _ptr_f64(t),
+            _ptr_f64(q),
+            _ptr_f64(qs_sat),
+            _ptr_f64(plitot),
+            _ptr_f64(pgeo),
+            _ptr_f64(pgeoh),
+            _ptr_f64(pap),
+            _ptr_f64(paph),
+            _ptr_f64(pvervel),
+            _ptr_f64(pwubase_b),
+            _ptr_f64(plcrit_aer),
+            _ptr_i32(ldland),
+            _ptr_i32(ldcum_w),
+            _ptr_i32(ktype_w),
+            _ptr_i32(klab_w),
+            _ptr_i32(lscvflag),
+            _ptr_f64(ptu_w),
+            _ptr_f64(pqu_w),
+            _ptr_f64(plu_w),
+            _ptr_f64(plrain_w),
+            _ptr_f64(pmfu_w),
+            _ptr_f64(pmfub_w),
+            _ptr_f64(plglac),
+            _ptr_f64(pmfus),
+            _ptr_f64(pmfuq),
+            _ptr_f64(pmful),
+            _ptr_f64(plude),
+            _ptr_f64(pludeli),
+            _ptr_f64(pdmfup),
+            _ptr_f64(pdmfen),
+            _ptr_i32(kcbot_w),
+            _ptr_i32(kctop_w),
+            _ptr_i32(kctop0_w),
+            _ptr_i32(kdpl_b),
+            _ptr_f64(pmfude_rate),
+            _ptr_f64(pkineu),
+            _ptr_f64(pwmean),
         )
         cuascn_golden[label] = {
             "ldcum": [bool(x) for x in ldcum_w.tolist()],
@@ -1180,8 +1572,12 @@ def _build_cuascn_cuccdia_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         }
         if lmfglac_int == 1:
             default_out = {
-                "pqu": pqu_w, "plu": plu_w, "pmfu": pmfu_w,
-                "kcbot": kcbot_w, "kctop": kctop_w, "ldcum": ldcum_w,
+                "pqu": pqu_w,
+                "plu": plu_w,
+                "pmfu": pmfu_w,
+                "kcbot": kcbot_w,
+                "kctop": kctop_w,
+                "ldcum": ldcum_w,
                 "prain": _f64(np.sum(pdmfup, axis=0)),
                 "ktype": ktype_w,
             }
@@ -1197,12 +1593,23 @@ def _build_cuascn_cuccdia_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         ktopc = _i32([nlev, nlev, nlev, nlev])
         kbasec = _i32([1, 1, 1, 1])
         lib.cy49r1_cuccdia_c(
-            ncol, nlev, 0, 1, 1, nradfr, kstep,
-            _ptr_i32(default_out["kcbot"]), _ptr_i32(default_out["kctop"]),
+            ncol,
+            nlev,
+            0,
+            1,
+            1,
+            nradfr,
+            kstep,
+            _ptr_i32(default_out["kcbot"]),
+            _ptr_i32(default_out["kctop"]),
             _ptr_i32(default_out["ldcum"]),
-            _ptr_f64(default_out["pqu"]), _ptr_f64(default_out["plu"]),
-            _ptr_f64(default_out["pmfu"]), _ptr_f64(default_out["prain"]),
-            _ptr_f64(parprc), _ptr_i32(ktopc), _ptr_i32(kbasec),
+            _ptr_f64(default_out["pqu"]),
+            _ptr_f64(default_out["plu"]),
+            _ptr_f64(default_out["pmfu"]),
+            _ptr_f64(default_out["prain"]),
+            _ptr_f64(parprc),
+            _ptr_i32(ktopc),
+            _ptr_i32(kbasec),
         )
         cuccdia_golden[key] = {
             "parprc": parprc.tolist(),
@@ -1239,10 +1646,29 @@ def _build_culight_culinox_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     nlev, ncol = 22, 6
     z_half_1d = np.array(
         [
-            22000.0, 19500.0, 17500.0, 16500.0, 15500.0, 14500.0,
-            13500.0, 12500.0, 11500.0, 10500.0, 9500.0, 8500.0,
-            7500.0, 6500.0, 5500.0, 4500.0, 3500.0, 2500.0,
-            1700.0, 1000.0, 500.0, 180.0, 0.0,
+            22000.0,
+            19500.0,
+            17500.0,
+            16500.0,
+            15500.0,
+            14500.0,
+            13500.0,
+            12500.0,
+            11500.0,
+            10500.0,
+            9500.0,
+            8500.0,
+            7500.0,
+            6500.0,
+            5500.0,
+            4500.0,
+            3500.0,
+            2500.0,
+            1700.0,
+            1000.0,
+            500.0,
+            180.0,
+            0.0,
         ],
         dtype=np.float64,
     )
@@ -1268,7 +1694,9 @@ def _build_culight_culinox_cases(lib: ctypes.CDLL) -> dict[str, Any]:
     ldcum = _i32([1, 1, 1, 1, 1, 0])
     # 1-based Fortran indices: level 1 = 20.75 km, level 22 = 90 m
     kcbot = _i32([20, 20, 19, 20, 14, 20])  # col 4 base at ~5 km (> 4 km)
-    kctop = _i32([3, 4, 7, 2, 6, 12])     # col 2 top ~13 km (pcdepth in (5.5,14)), col 3 top ~17 km (>14)
+    kctop = _i32(
+        [3, 4, 7, 2, 6, 12]
+    )  # col 2 top ~13 km (pcdepth in (5.5,14)), col 3 top ~17 km (>14)
     pcape = _f64([2200.0, 1100.0, 1400.0, 1800.0, 800.0, 0.0])
 
     plu = np.zeros((nlev, ncol), dtype=np.float64)
@@ -1286,7 +1714,9 @@ def _build_culight_culinox_cases(lib: ctypes.CDLL) -> dict[str, Any]:
             frac = (kb - jk + 1) / max(kb - kt + 1, 1)
             plu[jk, jl] = 1.6e-3 * np.sin(np.pi * frac) + 2.0e-4
             pmfu[jk, jl] = 0.06 * np.sin(np.pi * frac) + 0.015
-            pqpfroz[jk, jl] = 9.0e-4 * max(0.0, 1.0 - max(pt[jk, jl] - 250.0, 0.0) / 23.16)
+            pqpfroz[jk, jl] = 9.0e-4 * max(
+                0.0, 1.0 - max(pt[jk, jl] - 250.0, 0.0) / 23.16
+            )
         # Precipitation fluxes at half levels (increase downward from kctop)
         rain_sfc = [1.8e-3, 1.1e-3, 9.5e-4, 1.5e-3, 4.0e-4, 0.0][jl]
         snow_aloft = [1.4e-3, 9.0e-4, 8.0e-4, 1.2e-3, 3.0e-4, 0.0][jl]
@@ -1313,15 +1743,37 @@ def _build_culight_culinox_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         pcharge = _f64(np.zeros(ncol))
 
         lib.cy49r1_culight_c(
-            ncol, nlev, nlimode, lmfpen, lmfglac,
-            _ptr_f64(pgaw), _ptr_f64(pgelat),
-            _ptr_f64(pap), _ptr_f64(paph), _ptr_f64(paphi), _ptr_f64(paphif),
-            _ptr_i32(ldland), _ptr_f64(pt), _ptr_f64(plu), _ptr_f64(pmfu), _ptr_f64(pcape),
-            _ptr_f64(pfplcl), _ptr_f64(pfplcn), _ptr_f64(pqpfroz),
-            _ptr_i32(ldcum), _ptr_i32(kcbot), _ptr_i32(kctop),
-            _ptr_i32(ldlinox), _ptr_f64(pligh_tot), _ptr_f64(pligh_ctg),
-            _ptr_f64(pctoph), _ptr_f64(pprecmx), _ptr_f64(pice),
-            _ptr_f64(pcdepth), _ptr_f64(pwmfu), _ptr_f64(pcharge),
+            ncol,
+            nlev,
+            nlimode,
+            lmfpen,
+            lmfglac,
+            _ptr_f64(pgaw),
+            _ptr_f64(pgelat),
+            _ptr_f64(pap),
+            _ptr_f64(paph),
+            _ptr_f64(paphi),
+            _ptr_f64(paphif),
+            _ptr_i32(ldland),
+            _ptr_f64(pt),
+            _ptr_f64(plu),
+            _ptr_f64(pmfu),
+            _ptr_f64(pcape),
+            _ptr_f64(pfplcl),
+            _ptr_f64(pfplcn),
+            _ptr_f64(pqpfroz),
+            _ptr_i32(ldcum),
+            _ptr_i32(kcbot),
+            _ptr_i32(kctop),
+            _ptr_i32(ldlinox),
+            _ptr_f64(pligh_tot),
+            _ptr_f64(pligh_ctg),
+            _ptr_f64(pctoph),
+            _ptr_f64(pprecmx),
+            _ptr_f64(pice),
+            _ptr_f64(pcdepth),
+            _ptr_f64(pwmfu),
+            _ptr_f64(pcharge),
         )
         return {
             "ldlinox": [bool(x) for x in ldlinox.tolist()],
@@ -1360,11 +1812,22 @@ def _build_culight_culinox_cases(lib: ctypes.CDLL) -> dict[str, Any]:
         pnoemi = _f64(np.zeros((nlev, ncol)))
         pnoemi2d = _f64(np.zeros(ncol))
         lib.cy49r1_culinox_c(
-            ncol, nlev, cshape_int, scaling,
-            _ptr_f64(pgelat), _ptr_f64(paph), _ptr_f64(paphi), _ptr_f64(paphif),
-            _ptr_i32(ldland), _ptr_i32(ldlinox_in), _ptr_f64(pt), _ptr_i32(kctop),
-            _ptr_f64(pligh_tot_in), _ptr_f64(pligh_ctg_in),
-            _ptr_f64(pnoemi), _ptr_f64(pnoemi2d),
+            ncol,
+            nlev,
+            cshape_int,
+            scaling,
+            _ptr_f64(pgelat),
+            _ptr_f64(paph),
+            _ptr_f64(paphi),
+            _ptr_f64(paphif),
+            _ptr_i32(ldland),
+            _ptr_i32(ldlinox_in),
+            _ptr_f64(pt),
+            _ptr_i32(kctop),
+            _ptr_f64(pligh_tot_in),
+            _ptr_f64(pligh_ctg_in),
+            _ptr_f64(pnoemi),
+            _ptr_f64(pnoemi2d),
         )
         culinox_golden[key] = {
             "pnoemi": pnoemi.tolist(),
@@ -1462,7 +1925,9 @@ def main() -> None:
             openifs_root = tmp_path / "openifs_src"
             fetch_upstream_tree(openifs_root)
 
-        so_path = _compile_cy49r1_convection_shared(openifs_root, tmp_path / "build", fc=args.fc)
+        so_path = _compile_cy49r1_convection_shared(
+            openifs_root, tmp_path / "build", fc=args.fc
+        )
         lib = _bind_library(so_path)
 
         payload: dict[str, Any] = {
