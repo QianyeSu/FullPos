@@ -444,8 +444,7 @@ pub fn try_par_for_each_range<F: Fn(usize, usize) -> Result<()> + Sync>(
     try_par_for_each_range_dyn(total, tile_size, parallel, &f)
 }
 
-/// Non-generic Rayon range dispatcher with per-split [`ScratchPool`] checkout (`O(num_threads)`
-/// locks instead of `O(n_tiles)` locks).
+/// Non-generic Rayon range dispatcher with per-split scratch initialization.
 #[inline(never)]
 fn par_for_each_range_with_scratch_dyn(
     total: usize,
@@ -460,15 +459,13 @@ fn par_for_each_range_with_scratch_dyn(
     let step = tile_size.max(1);
     let n_tiles = total.div_ceil(step);
     if parallel && n_tiles > 1 {
-        let pool = ScratchPool::for_active_threads();
-        (0..n_tiles).into_par_iter().for_each_init(
-            || pool.checkout(init_erased),
-            |scratch, tile_idx| {
+        (0..n_tiles)
+            .into_par_iter()
+            .for_each_init(init_erased, |scratch, tile_idx| {
                 let start = tile_idx.saturating_mul(step);
                 let end = start.saturating_add(step).min(total);
                 f(start, end, scratch);
-            },
-        );
+            });
     } else {
         let mut scratch = init_erased();
         for tile_idx in 0..n_tiles {
@@ -494,15 +491,13 @@ fn try_par_for_each_range_with_scratch_dyn(
     let step = tile_size.max(1);
     let n_tiles = total.div_ceil(step);
     if parallel && n_tiles > 1 {
-        let pool = ScratchPool::for_active_threads();
-        (0..n_tiles).into_par_iter().try_for_each_init(
-            || pool.checkout(init_erased),
-            |scratch, tile_idx| {
+        (0..n_tiles)
+            .into_par_iter()
+            .try_for_each_init(init_erased, |scratch, tile_idx| {
                 let start = tile_idx.saturating_mul(step);
                 let end = start.saturating_add(step).min(total);
                 f(start, end, scratch)
-            },
-        )
+            })
     } else {
         let mut scratch = init_erased();
         for tile_idx in 0..n_tiles {
@@ -1713,18 +1708,20 @@ mod tests {
             }
         }
 
-        // Per-split scratch checkout stays O(num_threads), far below total tile count (1024).
+        // Per-split scratch init stays O(num_threads), far below total tile count (1024),
+        // and every initialized scratch buffer drops once across normal, early-Err, and panic runs.
         let inits = AtomicUsize::new(0);
+        let scratch_drops = std::sync::Arc::new(AtomicUsize::new(0));
         let out = par_map_collect_with_scratch(
             1024,
             1,
             true,
             || {
-                inits.fetch_add(1, Ordering::Relaxed);
-                0usize
+                let idx = inits.fetch_add(1, Ordering::Relaxed);
+                DropTracker(idx, scratch_drops.clone())
             },
             |i, s| {
-                *s = i;
+                let _ = s.0;
                 i * 2
             },
         );
@@ -1733,8 +1730,66 @@ mod tests {
         let init_count = inits.load(Ordering::Relaxed);
         assert!(init_count >= 1);
         assert!(init_count < 1024);
+        assert_eq!(scratch_drops.load(Ordering::Relaxed), init_count);
 
-        // Fallible range-with-scratch handles clean completion & early error.
+        // Fallible range-with-scratch handles clean completion & early error with exact scratch drops.
+        let err_s_inits = AtomicUsize::new(0);
+        let err_s_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let err_range = try_par_for_each_range_with_scratch(
+            256,
+            4,
+            true,
+            || {
+                let idx = err_s_inits.fetch_add(1, Ordering::Relaxed);
+                DropTracker(idx, err_s_drops.clone())
+            },
+            |start, _end, _s| {
+                if start >= 128 {
+                    return Err(FullposError::InvalidArgument("range stop".to_string()));
+                }
+                Ok(())
+            },
+        );
+        assert!(err_range.is_err());
+        assert_eq!(
+            err_s_drops.load(Ordering::Relaxed),
+            err_s_inits.load(Ordering::Relaxed)
+        );
+
+        let panic_s_inits = std::sync::Arc::new(AtomicUsize::new(0));
+        let panic_s_drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let ps_inits = panic_s_inits.clone();
+        let ps_drops = panic_s_drops.clone();
+        let panic_range = catch_unwind(AssertUnwindSafe(|| {
+            par_for_each_range_with_scratch(
+                256,
+                4,
+                true,
+                || {
+                    let idx = ps_inits.fetch_add(1, Ordering::Relaxed);
+                    DropTracker(idx, ps_drops.clone())
+                },
+                |start, _end, _s| {
+                    if start >= 128 {
+                        panic!("intentional scratch panic");
+                    }
+                },
+            );
+        }));
+        assert!(panic_range.is_err());
+        assert_eq!(
+            panic_s_drops.load(Ordering::Relaxed),
+            panic_s_inits.load(Ordering::Relaxed)
+        );
+
+        let pool: ScratchPool<usize> = ScratchPool::for_active_threads();
+        {
+            let mut g = pool.checkout(|| 42usize);
+            assert_eq!(*g, 42);
+            *g = 99;
+        }
+        assert_eq!(*pool.checkout(|| 0usize), 99);
+
         let hits = AtomicUsize::new(0);
         try_par_for_each_range_with_scratch(
             128,
@@ -1838,15 +1893,15 @@ mod tests {
         }
         assert_eq!(core::mem::size_of::<PureZstDrop>(), 0);
         ZST_DROPS.store(0, Ordering::Relaxed);
+        let zst_seen = AtomicUsize::new(0);
         let zst_vec: Vec<PureZstDrop> = (0..64).map(|_| PureZstDrop).collect();
         let err_zst = try_par_for_each_vec_with_scratch(
             zst_vec,
             true,
             || core::cell::Cell::new(0usize),
             |_item, cell| {
-                let c = cell.get() + 1;
-                cell.set(c);
-                if c == 3 {
+                cell.set(cell.get() + 1);
+                if zst_seen.fetch_add(1, Ordering::Relaxed) == 25 {
                     return Err(FullposError::InvalidArgument("zst stop".to_string()));
                 }
                 Ok(())
