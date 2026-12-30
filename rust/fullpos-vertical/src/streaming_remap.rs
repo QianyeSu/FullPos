@@ -30,9 +30,9 @@ use crate::pp_chain::{
     ppuv_linear_point, should_parallelize, PpExtrapConfig,
 };
 use crate::stream_state::{
-    ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom, reset_vec_with,
-    validate_hybrid_coeffs, ChunkSeamState, FloatSlice, HydrostaticStreamState, RowBuf,
-    StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
+    ensure_not_consumed, fmax_fast, fmin_fast, prepare_hybrid_geom, prepare_hybrid_geom_tolerant,
+    reset_vec_with, validate_hybrid_coeffs, ChunkSeamState, FloatSlice, HydrostaticStreamState,
+    RowBuf, StreamDirection, StreamingAccumulator, StreamingMemoryEstimate,
 };
 
 #[inline]
@@ -1899,7 +1899,7 @@ impl StreamingVerticalInterpAccumulator {
         if ncol == 0 {
             validate_hybrid_coeffs(ak, bk, nlev)?;
         } else {
-            let core = prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+            let (core, _has_invalid_ps) = prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?;
             if core.reversed {
                 return Err(FullposError::InvalidArgument(
                     "StreamingVerticalInterpAccumulator requires top-to-bottom (increasing pressure) hybrid coefficients (ak, bk)".to_string(),
@@ -1958,7 +1958,7 @@ impl StreamingVerticalInterpAccumulator {
             } else {
                 Some(orog_vec.as_slice())
             };
-            Some(HydrostaticStreamState::new_hybrid(
+            Some(HydrostaticStreamState::new_hybrid_tolerant(
                 ak, bk, ps, phis_opt, constants,
             )?)
         } else {
@@ -2565,6 +2565,9 @@ fn process_interp_tile_1d(
     for lj in 0..tile_cols {
         let j = col_start + lj;
         let ps_j = ctx.ps[j];
+        if !ps_j.is_finite() || ps_j <= 0.0 {
+            continue;
+        }
         let orog_j = if ctx.orog.is_empty() {
             0.0
         } else {
@@ -2616,6 +2619,9 @@ fn process_interp_tile_strided(
         for lj in 0..tile_cols {
             let j = row_col_start + lj;
             let ps_j = ps_row[lj];
+            if !ps_j.is_finite() || ps_j <= 0.0 {
+                continue;
+            }
             let orog_j = if orog_row.is_empty() {
                 0.0
             } else {
@@ -6272,7 +6278,7 @@ mod streaming_remap_parity_tests {
         .unwrap();
         assert!(acc_missing.update_chunk(0, 2, &u2, None, 2, 1).is_err());
 
-        // 3. Invalid ps / non-monotonic / reversed (ak, bk) rejected for all modes
+        // 3. Invalid ps masks per-column to NaN; non-monotonic / reversed (ak, bk) remain rejected
         let ak_rev = vec![0.0, 50_000.0, 20_000.0, 0.0];
         let bk_rev = vec![1.0, 0.2, 0.0, 0.0];
         let ak_nonmono = vec![0.0, 60_000.0, 10_000.0, 0.0];
@@ -6295,7 +6301,7 @@ mod streaming_remap_parity_tests {
                 tc,
                 8,
             )
-            .is_err());
+            .is_ok());
             assert!(StreamingVerticalInterpAccumulator::new_hybrid(
                 mode,
                 &ak_nonmono,
@@ -6630,5 +6636,195 @@ mod streaming_remap_parity_tests {
         acc.update_chunk::<f64>(0, 1, &[t[0]], None, 1, 1).unwrap();
         let stream = acc.finalize().unwrap().0;
         assert!((mono[0] - stream[0]).abs() < 1e-10);
+    }
+
+    #[test]
+    fn vertical_interp_invalid_ps_nan_masking_parity_all_modes() {
+        let ak = [0.0, 10_000.0, 20_000.0, 10_000.0, 0.0];
+        let bk = [0.0, 0.0, 0.2, 0.6, 1.0];
+        let nlev = 4;
+        let ncol = 2;
+        let targets = [30_000.0_f64, 70_000.0, 95_000.0];
+        let nout = targets.len();
+        let t = [215.0_f64, 240.0, 265.0, 288.0, 220.0, 245.0, 270.0, 292.0];
+        let q = [1e-5_f64, 5e-4, 4e-3, 1.2e-2, 2e-5, 6e-4, 5e-3, 1.4e-2];
+        let u = [25.0_f64, 18.0, 10.0, 4.0, 22.0, 15.0, 8.0, 3.0];
+        let v = [-6.0_f64, -3.0, 2.0, 5.0, -4.0, -1.0, 3.0, 6.0];
+        let orog = [1200.0_f64, 450.0];
+        let tc = ThermodynamicConstants::default();
+
+        let ps_cases: [(&str, [f64; 2]); 4] = [
+            ("nan", [101_325.0, f64::NAN]),
+            ("zero", [101_325.0, 0.0]),
+            ("neg", [101_325.0, -500.0]),
+            ("all_nan", [f64::NAN, f64::NAN]),
+        ];
+
+        let run_stream = |mode: VerticalStreamInterpMode,
+                          ps: &[f64],
+                          orog_opt: Option<&[f64]>,
+                          f0: &[f64],
+                          f1: Option<&[f64]>,
+                          strided: bool| {
+            let mut acc = StreamingVerticalInterpAccumulator::new_hybrid(
+                mode, &ak, &bk, ps, orog_opt, &targets, true, nout, tc, 8,
+            )
+            .unwrap();
+            for (ks, ke) in [(2, 4), (0, 2)] {
+                let cl = ke - ks;
+                if strided {
+                    let mut c0 = vec![0.0; cl * ncol];
+                    let mut c1 = vec![0.0; cl * ncol];
+                    for lk in 0..cl {
+                        for j in 0..ncol {
+                            c0[lk * ncol + j] = f0[j * nlev + ks + lk];
+                            if let Some(s1) = f1 {
+                                c1[lk * ncol + j] = s1[j * nlev + ks + lk];
+                            }
+                        }
+                    }
+                    acc.update_chunk::<f64>(ks, ke, &c0, f1.map(|_| c1.as_slice()), 1, ncol)
+                        .unwrap();
+                } else {
+                    let mut c0 = vec![0.0; ncol * cl];
+                    let mut c1 = vec![0.0; ncol * cl];
+                    for j in 0..ncol {
+                        for lk in 0..cl {
+                            c0[j * cl + lk] = f0[j * nlev + ks + lk];
+                            if let Some(s1) = f1 {
+                                c1[j * cl + lk] = s1[j * nlev + ks + lk];
+                            }
+                        }
+                    }
+                    acc.update_chunk::<f64>(ks, ke, &c0, f1.map(|_| c1.as_slice()), ncol, 1)
+                        .unwrap();
+                }
+            }
+            acc.finalize_with_consume(true).unwrap()
+        };
+
+        for (label, ps) in ps_cases {
+            let ppt_mono =
+                crate::pp_chain::pressure_ppt(&t, ncol, nlev, &ak, &bk, &ps, &targets).unwrap();
+            let ppq_mono =
+                crate::pp_chain::pressure_ppq(&q, ncol, nlev, &ak, &bk, &ps, &targets).unwrap();
+            let (ppu_mono, ppv_mono) =
+                crate::pp_chain::pressure_ppuv(&u, &v, ncol, nlev, &ak, &bk, &ps, &targets)
+                    .unwrap();
+            let ppg_mono = crate::pp_chain::pressure_ppgeop(
+                &t,
+                Some(&q),
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                &orog,
+                &targets,
+                false,
+            )
+            .unwrap();
+
+            for strided in [false, true] {
+                let (got_t, _) = run_stream(
+                    VerticalStreamInterpMode::Ppt { extrapolate: true },
+                    &ps,
+                    None,
+                    &t,
+                    None,
+                    strided,
+                );
+                let (got_q, _) =
+                    run_stream(VerticalStreamInterpMode::Ppq, &ps, None, &q, None, strided);
+                let (got_u, got_v) = run_stream(
+                    VerticalStreamInterpMode::Ppuv,
+                    &ps,
+                    None,
+                    &u,
+                    Some(&v),
+                    strided,
+                );
+                let (got_g, _) = run_stream(
+                    VerticalStreamInterpMode::Ppgeop { extrapolate: true },
+                    &ps,
+                    Some(&orog),
+                    &t,
+                    Some(&q),
+                    strided,
+                );
+                assert_slice_close_nan(&got_t, &ppt_mono, 1e-12, &format!("ppt_{label}_{strided}"));
+                assert_slice_close_nan(&got_q, &ppq_mono, 1e-12, &format!("ppq_{label}_{strided}"));
+                assert_slice_close_nan(&got_u, &ppu_mono, 1e-12, &format!("ppu_{label}_{strided}"));
+                assert_slice_close_nan(
+                    got_v.as_ref().unwrap(),
+                    &ppv_mono,
+                    1e-12,
+                    &format!("ppv_{label}_{strided}"),
+                );
+                assert_slice_close_nan(&got_g, &ppg_mono, 1e-9, &format!("ppg_{label}_{strided}"));
+                for (j, &p_s) in ps.iter().enumerate() {
+                    let invalid = !p_s.is_finite() || p_s <= 0.0;
+                    for m in 0..nout {
+                        assert_eq!(got_t[j * nout + m].is_nan(), invalid);
+                        assert_eq!(got_q[j * nout + m].is_nan(), invalid);
+                        assert_eq!(got_u[j * nout + m].is_nan(), invalid);
+                        assert_eq!(got_g[j * nout + m].is_nan(), invalid);
+                    }
+                }
+            }
+        }
+
+        // Structural errors still rejected with all-NaN or mixed ps
+        let ak_nonmono = [0.0, 50_000.0, 10_000.0, 20_000.0, 0.0];
+        let ps_all_nan = [f64::NAN, f64::NAN];
+        assert!(crate::pp_chain::pressure_ppt(
+            &t,
+            ncol,
+            nlev,
+            &ak_nonmono,
+            &bk,
+            &ps_all_nan,
+            &targets
+        )
+        .is_err());
+        assert!(crate::pp_chain::pressure_ppgeop(
+            &t,
+            None,
+            ncol,
+            nlev,
+            &ak_nonmono,
+            &bk,
+            &ps_all_nan,
+            &orog,
+            &targets,
+            false
+        )
+        .is_err());
+        assert!(StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppt { extrapolate: true },
+            &ak_nonmono,
+            &bk,
+            &ps_all_nan,
+            None,
+            &targets,
+            true,
+            nout,
+            tc,
+            8,
+        )
+        .is_err());
+        assert!(StreamingVerticalInterpAccumulator::new_hybrid(
+            VerticalStreamInterpMode::Ppt { extrapolate: true },
+            &ak,
+            &bk,
+            &[101_325.0, f64::NAN],
+            None,
+            &[50_000.0, -10.0],
+            true,
+            2,
+            tc,
+            8,
+        )
+        .is_err());
     }
 }

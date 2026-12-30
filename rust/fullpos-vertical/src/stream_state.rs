@@ -602,13 +602,16 @@ fn prepare_hybrid_geom_validated(
     build_hybrid_geom_core(ak, bk, nlev, ps_min, ps_max)
 }
 
-fn prepare_hybrid_geom_tolerant(
+/// Validate hybrid `(ak, bk)`, check monotonicity across finite positive `ps` (falling back
+/// to standard sea-level pressure `101325.0 Pa` when all columns are invalid), and build `(da, db)`.
+pub(crate) fn prepare_hybrid_geom_tolerant(
     ak: &[f64],
     bk: &[f64],
     nlev: usize,
     ps: &[f64],
     ncol: usize,
 ) -> Result<(HybridGeomCore, bool)> {
+    validate_hybrid_coeffs(ak, bk, nlev)?;
     let (range, has_invalid) = finite_positive_surface_pressure_range(ps, ncol)?;
     let (ps_min, ps_max) = range.unwrap_or((101_325.0, 101_325.0));
     Ok((

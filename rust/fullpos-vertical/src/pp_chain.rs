@@ -35,7 +35,7 @@ use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, validate_hybrid_ab,
     HybridTopPrefix, LN_TOP_FLOOR,
 };
-use crate::stream_state::{canonicalize_hybrid_ab, copy_ordered_f64};
+use crate::stream_state::{canonicalize_hybrid_ab, copy_ordered_f64, prepare_hybrid_geom_tolerant};
 use crate::targets::is_identity_hybrid_grid;
 
 /// Tunable OpenIFS CY49R1 vertical post-processing extrapolation parameters shared across
@@ -3095,8 +3095,14 @@ fn run_pp_scalar_chunk(
 
     for local_j in 0..chunk_cols {
         let j = col_start + local_j;
-        let p_slice = target.fill_p_col(j, ps[j], &mut p_buf)?;
-        compute_pp_pressures_col_with_prefix(ak, bk, ps[j], prefix, &mut presh, &mut presf);
+        let ps_j = ps[j];
+        if !ps_j.is_finite() || ps_j <= 0.0 {
+            col_out.fill(f64::NAN);
+            out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
+            continue;
+        }
+        let p_slice = target.fill_p_col(j, ps_j, &mut p_buf)?;
+        compute_pp_pressures_col_with_prefix(ak, bk, ps_j, prefix, &mut presh, &mut presf);
         op.fill_tables(&mut tables, &presh, &presf, prefix);
         brackets.clear();
         let lnp_slice: &[f64] = if let Some(pre) = target.precomputed_lnp() {
@@ -3175,9 +3181,21 @@ fn run_pp_tiled_scalar(
     target: PpTargetKind<'_>,
     op: PpScalarOpKind,
 ) -> Result<FloatOutBuf> {
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
-    let ak_eff = ak_c.as_ref();
-    let bk_eff = bk_c.as_ref();
+    let (core, _) = prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?;
+    let reversed = core.reversed;
+    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
+        (
+            ak.iter().copied().rev().collect(),
+            bk.iter().copied().rev().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
+        (&ak_rev_buf, &bk_rev_buf)
+    } else {
+        (ak, bk)
+    };
     let prefix = HybridTopPrefix::build_pp(ak_eff, bk_eff);
     let mut out = FloatOutBuf::zeros(ncol * nout, values.is_f32());
     let par = should_parallelize(ncol * nlev.max(nout));
@@ -3256,8 +3274,17 @@ fn run_pp_uv_chunk(
 
     for local_j in 0..chunk_cols {
         let j = col_start + local_j;
-        let p_slice = target.fill_p_col(j, ps[j], &mut p_buf)?;
-        compute_pp_pressures_col_with_prefix(ak, bk, ps[j], prefix, &mut presh, &mut presf);
+        let ps_j = ps[j];
+        if !ps_j.is_finite() || ps_j <= 0.0 {
+            uo_col.fill(f64::NAN);
+            vo_col.fill(f64::NAN);
+            let dst_range = local_j * nout..(local_j + 1) * nout;
+            u_chunk.write_f64(dst_range.clone(), &uo_col);
+            v_chunk.write_f64(dst_range, &vo_col);
+            continue;
+        }
+        let p_slice = target.fill_p_col(j, ps_j, &mut p_buf)?;
+        compute_pp_pressures_col_with_prefix(ak, bk, ps_j, prefix, &mut presh, &mut presf);
         tables.fill_ln_p_full_with_prefix(&presh, &presf, prefix);
         brackets.clear();
         let lnp_slice: &[f64] = if let Some(pre) = target.precomputed_lnp() {
@@ -3308,9 +3335,21 @@ fn run_pp_tiled_uv(
     ps: &[f64],
     target: PpTargetKind<'_>,
 ) -> Result<(FloatOutBuf, FloatOutBuf)> {
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
-    let ak_eff = ak_c.as_ref();
-    let bk_eff = bk_c.as_ref();
+    let (core, _) = prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?;
+    let reversed = core.reversed;
+    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
+        (
+            ak.iter().copied().rev().collect(),
+            bk.iter().copied().rev().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
+        (&ak_rev_buf, &bk_rev_buf)
+    } else {
+        (ak, bk)
+    };
     let prefix = HybridTopPrefix::build_pp(ak_eff, bk_eff);
     let mut u_out = FloatOutBuf::zeros(ncol * nout, u.is_f32());
     let mut v_out = FloatOutBuf::zeros(ncol * nout, v.is_f32());
@@ -4491,6 +4530,11 @@ fn run_ppgeop_tile(
     for local_j in 0..tile_cols {
         let j = col_start + local_j;
         let ps_j = ps[j];
+        if !ps_j.is_finite() || ps_j <= 0.0 {
+            col_out.fill(f64::NAN);
+            out_chunk.write_f64(local_j * nout..(local_j + 1) * nout, &col_out);
+            continue;
+        }
         let orog_j = orography_geopotential[j];
 
         gphpre_col_with_prefix(
@@ -4622,18 +4666,14 @@ fn ppgeop_tiled_impl(
             targets.len().to_string(),
         ));
     }
-    for (j, (&p_s, &orog)) in ps.iter().zip(orography_geopotential.iter()).enumerate() {
-        if !p_s.is_finite() || p_s <= 0.0 {
-            return Err(FullposError::InvalidArgument(format!(
-                "ppgeop: surface pressure must be positive and finite at col {j}, got {p_s}"
-            )));
-        }
+    for (j, &orog) in orography_geopotential.iter().enumerate() {
         if !orog.is_finite() {
             return Err(FullposError::InvalidArgument(format!(
                 "ppgeop: orography_geopotential must be finite at col {j}, got {orog}"
             )));
         }
     }
+    let (core, _has_invalid_ps) = prepare_hybrid_geom_tolerant(ak, bk, nlev, ps, ncol)?;
     // Constant levels must be finite and positive; per-column targets may carry `NaN`
     // (propagated to `NaN` outputs) but still reject `+/-inf` and non-positive values.
     for &p in targets {
@@ -4649,9 +4689,20 @@ fn ppgeop_tiled_impl(
         }
     }
 
-    let (reversed, ak_c, bk_c) = canonicalize_hybrid_ab(ak, bk, ps);
-    let ak_eff = ak_c.as_ref();
-    let bk_eff = bk_c.as_ref();
+    let reversed = core.reversed;
+    let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if reversed {
+        (
+            ak.iter().copied().rev().collect(),
+            bk.iter().copied().rev().collect(),
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (ak_eff, bk_eff): (&[f64], &[f64]) = if reversed {
+        (&ak_rev_buf, &bk_rev_buf)
+    } else {
+        (ak, bk)
+    };
 
     let mut vdelb = vec![0.0_f64; nlev];
     let mut vc = vec![0.0_f64; nlev];
@@ -4660,9 +4711,8 @@ fn ppgeop_tiled_impl(
         vc[k] = ak_eff[k + 1] * bk_eff[k] - ak_eff[k] * bk_eff[k + 1];
     }
     let top_pressure = tc.top_pressure();
-    let has_zero_top = ps
-        .iter()
-        .any(|&p_s| ak_eff[0] + bk_eff[0] * p_s <= top_pressure);
+    let has_zero_top = ak_eff[0] + bk_eff[0] * core.ps_min <= top_pressure
+        || ak_eff[0] + bk_eff[0] * core.ps_max <= top_pressure;
     let prefix = HybridTopPrefix::build_gphpre(
         ak_eff,
         bk_eff,

@@ -545,6 +545,33 @@ fn eval_gphpre_presf_midpoint_range(
     Ok(())
 }
 
+/// Validate `(ak, bk)` monotonicity over `[ps_min, ps_max]`, compute `vdelb`/`vc`, detect
+/// `has_zero_top`, and build `HybridTopPrefix` for hybrid-coordinate `GPHPRE` batch kernels.
+pub(crate) fn prepare_gphpre_batch_from_range(
+    ak: &[f64],
+    bk: &[f64],
+    ps_min: f64,
+    ps_max: f64,
+    laprxpk: bool,
+    top_pressure: f64,
+) -> Result<(Vec<f64>, Vec<f64>, bool, HybridTopPrefix)> {
+    let nlev = ak.len().saturating_sub(1);
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
+    if reversed {
+        return Err(FullposError::InvalidArgument(
+            "hybrid half-level pressures must be strictly ascending top-down (level 0 at TOA -> level nlev at surface)"
+                .to_string(),
+        ));
+    }
+    let (vdelb, vc) = build_vdelb_vc(ak, bk);
+    let has_zero_top =
+        ak[0] + bk[0] * ps_min <= top_pressure || ak[0] + bk[0] * ps_max <= top_pressure;
+    let prefix =
+        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, laprxpk)?;
+    Ok((vdelb, vc, has_zero_top, prefix))
+}
+
 /// Validate `ps`, compute `vdelb`/`vc`, detect `has_zero_top`, and build `HybridTopPrefix`
 /// for hybrid-coordinate `GPHPRE` batch kernels.
 pub(crate) fn prepare_gphpre_batch(
@@ -557,18 +584,7 @@ pub(crate) fn prepare_gphpre_batch(
     let nlev = ak.len().saturating_sub(1);
     validate_hybrid_coeffs(ak, bk, nlev)?;
     let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
-    let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
-    if reversed {
-        return Err(FullposError::InvalidArgument(
-            "hybrid half-level pressures must be strictly ascending top-down (level 0 at TOA -> level nlev at surface)"
-                .to_string(),
-        ));
-    }
-    let (vdelb, vc) = build_vdelb_vc(ak, bk);
-    let has_zero_top = ps.iter().any(|&p_s| ak[0] + bk[0] * p_s <= top_pressure);
-    let prefix =
-        HybridTopPrefix::build_gphpre(ak, bk, &vdelb, &vc, has_zero_top, top_pressure, laprxpk)?;
-    Ok((vdelb, vc, has_zero_top, prefix))
+    prepare_gphpre_batch_from_range(ak, bk, ps_min, ps_max, laprxpk, top_pressure)
 }
 
 /// Compute CY49R1 `GPHPRE` half/full pressures and `XYB` factors for a single column,

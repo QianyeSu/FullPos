@@ -7402,4 +7402,293 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn weather_hybrid_invalid_ps_nan_masking_matches_streaming_all_modes() {
+        use crate::{diagnose_srh_hybrid, diagnose_tropopause_hybrid};
+
+        let nlev = 6;
+        let ncol = 2;
+        let ak = [0.0_f64, 5_000.0, 12_000.0, 18_000.0, 15_000.0, 8_000.0, 0.0];
+        let bk = [0.0_f64, 0.0, 0.05, 0.2, 0.5, 0.8, 1.0];
+        let t = [
+            212.0_f64, 215.0, 224.0, 250.0, 275.0, 298.0, 214.0, 218.0, 228.0, 254.0, 279.0, 301.0,
+        ];
+        let q = [
+            2e-6_f64, 5e-6, 4e-5, 1.5e-3, 6e-3, 1.5e-2, 2e-6, 6e-6, 5e-5, 1.8e-3, 7e-3, 1.6e-2,
+        ];
+        let u = [
+            28.0_f64, 24.0, 18.0, 12.0, 7.0, 3.0, 25.0, 20.0, 15.0, 10.0, 6.0, 2.0,
+        ];
+        let v = [
+            -8.0_f64, -5.0, -1.0, 3.0, 6.0, 8.0, -6.0, -3.0, 0.0, 4.0, 7.0, 9.0,
+        ];
+        let orog = [100.0_f64, 250.0];
+        let storm_u = [10.0_f64, 12.0];
+        let storm_v = [2.0_f64, 3.0];
+        let tc = ThermodynamicConstants::default();
+        let cape_cfg = CapeConfig {
+            cape_type: 1,
+            ..CapeConfig::default()
+        };
+
+        let ps_cases: [(&str, [f64; 2]); 4] = [
+            ("nan", [101_325.0, f64::NAN]),
+            ("zero", [101_325.0, 0.0]),
+            ("neg", [101_325.0, -500.0]),
+            ("all_nan", [f64::NAN, f64::NAN]),
+        ];
+
+        for (label, ps) in ps_cases {
+            // 1. SRH (Explicit storm motion)
+            let srh_mono = diagnose_srh_hybrid(
+                &u,
+                &v,
+                &t,
+                Some(&q),
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                &orog,
+                3000.0,
+                StormMotionMode::Explicit,
+                Some(&storm_u),
+                Some(&storm_v),
+            )
+            .unwrap();
+            let mut srh_acc = StreamingSrhAccumulator::new_hybrid(
+                &ak,
+                &bk,
+                &ps,
+                Some(&orog),
+                3000.0,
+                &storm_u,
+                &storm_v,
+                tc,
+                8,
+            )
+            .unwrap();
+            for (ks, ke) in [(3, 6), (0, 3)] {
+                srh_acc
+                    .update_chunk(
+                        ks,
+                        ke,
+                        &u_slice_cols(&u, ncol, nlev, ks, ke),
+                        &u_slice_cols(&v, ncol, nlev, ks, ke),
+                        &u_slice_cols(&t, ncol, nlev, ks, ke),
+                        Some(&u_slice_cols(&q, ncol, nlev, ks, ke)),
+                        ncol,
+                        1,
+                    )
+                    .unwrap();
+            }
+            let srh_stream = srh_acc.finalize().unwrap();
+            assert_close_nan(&srh_mono.srh, &srh_stream.srh, &format!("srh_{label}"));
+            assert_close_nan(
+                &srh_mono.storm_u,
+                &srh_stream.storm_u,
+                &format!("srh_su_{label}"),
+            );
+            assert_close_nan(
+                &srh_mono.storm_v,
+                &srh_stream.storm_v,
+                &format!("srh_sv_{label}"),
+            );
+
+            // Computed storm motion mode (BunkersRight) also masks invalid ps cleanly
+            let srh_bunkers = diagnose_srh_hybrid(
+                &u,
+                &v,
+                &t,
+                Some(&q),
+                ncol,
+                nlev,
+                &ak,
+                &bk,
+                &ps,
+                &orog,
+                3000.0,
+                StormMotionMode::BunkersRight,
+                None,
+                None,
+            )
+            .unwrap();
+            for (j, &p_s) in ps.iter().enumerate() {
+                let invalid = !p_s.is_finite() || p_s <= 0.0;
+                assert_eq!(srh_mono.srh[j].is_nan(), invalid);
+                assert_eq!(srh_bunkers.srh[j].is_nan(), invalid);
+                assert_eq!(srh_bunkers.storm_u[j].is_nan(), invalid);
+                assert_eq!(srh_bunkers.storm_v[j].is_nan(), invalid);
+            }
+
+            // 2. CAPE/CIN
+            let cape_mono =
+                fpcica_hybrid(&t, &q, ncol, nlev, &ak, &bk, &ps, None, &cape_cfg).unwrap();
+            let mut cape_acc =
+                StreamingCapeCinAccumulator::new_hybrid(&ak, &bk, &ps, None, cape_cfg, 0.0, tc, 8)
+                    .unwrap();
+            for (ks, ke) in [(3, 6), (0, 3)] {
+                cape_acc
+                    .update_chunk(
+                        ks,
+                        ke,
+                        &u_slice_cols(&t, ncol, nlev, ks, ke),
+                        &u_slice_cols(&q, ncol, nlev, ks, ke),
+                        ncol,
+                        1,
+                    )
+                    .unwrap();
+            }
+            let cape_stream = cape_acc.finalize().unwrap();
+            assert_close_nan(&cape_mono.cape, &cape_stream.cape, &format!("cape_{label}"));
+            assert_close_nan(&cape_mono.cin, &cape_stream.cin, &format!("cin_{label}"));
+            assert_eq!(cape_mono.lcl_level, cape_stream.lcl_level);
+            assert_eq!(cape_mono.lfc_level, cape_stream.lfc_level);
+            assert_eq!(cape_mono.el_level, cape_stream.el_level);
+            assert_close_nan(
+                &cape_mono.lcl_pressure,
+                &cape_stream.lcl_pressure,
+                &format!("lcl_p_{label}"),
+            );
+            assert_close_nan(
+                &cape_mono.lfc_pressure,
+                &cape_stream.lfc_pressure,
+                &format!("lfc_p_{label}"),
+            );
+            assert_close_nan(
+                &cape_mono.el_pressure,
+                &cape_stream.el_pressure,
+                &format!("el_p_{label}"),
+            );
+            for (j, &p_s) in ps.iter().enumerate() {
+                let invalid = !p_s.is_finite() || p_s <= 0.0;
+                assert_eq!(cape_mono.cape[j].is_nan(), invalid);
+                assert_eq!(cape_mono.cin[j].is_nan(), invalid);
+                if invalid {
+                    assert_eq!(cape_mono.lcl_level[j], -1);
+                }
+            }
+
+            // 3. Tropopause (all supported modes 0..=4)
+            for mode in 0..=4_u8 {
+                let q_opt = (mode == 1 || mode == 3).then_some(q.as_slice());
+                let tr_mono = diagnose_tropopause_hybrid(
+                    &t,
+                    q_opt,
+                    ncol,
+                    nlev,
+                    &ak,
+                    &bk,
+                    &ps,
+                    Some(&orog),
+                    mode,
+                )
+                .unwrap();
+                let mut tr_acc = StreamingTropopauseAccumulator::new_hybrid_with_options(
+                    &ak,
+                    &bk,
+                    &ps,
+                    TropopauseOptions {
+                        mode,
+                        config: None,
+                        orography_geopotential: Some(&orog),
+                        constants: Some(&tc),
+                    },
+                    8,
+                )
+                .unwrap();
+                for (ks, ke) in [(3, 6), (0, 3)] {
+                    let q_c = q_opt.map(|qs| u_slice_cols(qs, ncol, nlev, ks, ke));
+                    tr_acc
+                        .update_chunk_with_humidity(
+                            ks,
+                            ke,
+                            &u_slice_cols(&t, ncol, nlev, ks, ke),
+                            q_c.as_deref(),
+                            ncol,
+                            1,
+                        )
+                        .unwrap();
+                }
+                let tr_stream = tr_acc.finalize().unwrap();
+                assert_eq!(
+                    tr_mono.level_index, tr_stream.level_index,
+                    "tropo_lvl_{label}_m{mode}"
+                );
+                assert_close_nan(
+                    &tr_mono.pressure,
+                    &tr_stream.pressure,
+                    &format!("tropo_p_{label}_m{mode}"),
+                );
+                assert_close_nan(
+                    &tr_mono.temperature,
+                    &tr_stream.temperature,
+                    &format!("tropo_t_{label}_m{mode}"),
+                );
+                assert_close_nan(
+                    tr_mono.geopotential.as_ref().unwrap(),
+                    tr_stream.geopotential.as_ref().unwrap(),
+                    &format!("tropo_z_{label}_m{mode}"),
+                );
+                for (j, &p_s) in ps.iter().enumerate() {
+                    if !p_s.is_finite() || p_s <= 0.0 {
+                        assert_eq!(tr_mono.level_index[j], -1);
+                        assert!(tr_mono.pressure[j].is_nan());
+                        assert!(tr_mono.temperature[j].is_nan());
+                        assert!(tr_mono.geopotential.as_ref().unwrap()[j].is_nan());
+                    }
+                }
+            }
+        }
+
+        // Structural errors (non-monotonic ak/bk) must still be rejected even when all ps are NaN
+        let ak_bad = [
+            0.0_f64, 30_000.0, 10_000.0, 25_000.0, 15_000.0, 5_000.0, 0.0,
+        ];
+        let bk_bad = [0.0_f64, 0.1, 0.05, 0.4, 0.6, 0.8, 1.0];
+        let ps_all_nan = [f64::NAN, f64::NAN];
+        assert!(diagnose_srh_hybrid(
+            &u,
+            &v,
+            &t,
+            None,
+            ncol,
+            nlev,
+            &ak_bad,
+            &bk_bad,
+            &ps_all_nan,
+            &orog,
+            3000.0,
+            StormMotionMode::Explicit,
+            Some(&storm_u),
+            Some(&storm_v),
+        )
+        .is_err());
+        assert!(fpcica_hybrid(
+            &t,
+            &q,
+            ncol,
+            nlev,
+            &ak_bad,
+            &bk_bad,
+            &ps_all_nan,
+            None,
+            &cape_cfg
+        )
+        .is_err());
+        assert!(diagnose_tropopause_hybrid(
+            &t,
+            None,
+            ncol,
+            nlev,
+            &ak_bad,
+            &bk_bad,
+            &ps_all_nan,
+            None,
+            2,
+        )
+        .is_err());
+    }
 }
