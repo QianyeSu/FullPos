@@ -14,9 +14,57 @@ from .._units import (
 )
 from .._xarray_compat import is_dataarray
 from ._hybrid import _normalize_surface_pressure, _pressure_unit_scale_to_pa
+from ._shape_utils import dim_sizes_equal, is_unknown_size, shape_has_unknown, shapes_equal
 
 if TYPE_CHECKING:
     import xarray as xr
+
+_STANDARD_HORIZ_DIM_NAMES = frozenset(
+    {
+        "lat",
+        "latitude",
+        "lon",
+        "longitude",
+        "y",
+        "x",
+        "rlat",
+        "rlon",
+        "j",
+        "i",
+        "target_y",
+        "target_x",
+        "panel",
+        "face",
+        "nf",
+        "Ydim",
+        "Xdim",
+    }
+)
+_CUBED_SPHERE_DIM_TRIPLES: tuple[tuple[str, str, str], ...] = (
+    ("panel", "y", "x"),
+    ("face", "y", "x"),
+    ("nf", "Ydim", "Xdim"),
+)
+_STANDARD_VERT_DIM_NAMES = frozenset(
+    {
+        "level",
+        "lev",
+        "hybrid",
+        "model_level",
+        "isobaricInhPa",
+        "isobaricInPa",
+        "plev",
+        "pressure",
+        "z",
+        "depth",
+        "eta",
+        "sigma",
+        "half_level",
+        "level_half",
+        "hybrid_half",
+        "ilev",
+    }
+)
 
 pressure_unit_scale_to_pa = _pressure_unit_scale_to_pa
 
@@ -156,7 +204,214 @@ def normalize_surface_pressure_to_pa(
     return ps
 
 
+_STANDARD_HORIZ_DIM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("latitude", "longitude"),
+    ("lat", "lon"),
+    ("y", "x"),
+    ("j", "i"),
+    ("target_y", "target_x"),
+)
+_FLAT_HORIZ_DIM_CANDIDATES: tuple[str, ...] = (
+    "values",
+    "points",
+    "cell",
+    "cells",
+    "node",
+    "nodes",
+    "pixel",
+    "pixels",
+    "rgrid",
+)
+
+
+def _extract_da_horiz_dims_by_shape(
+    da: xr.DataArray,
+    expected_shape: tuple[Any, ...],
+) -> tuple[tuple[str, ...], list[str]]:
+    """Identify horizontal dims from shape and standard names without importing ``fullpos.grids``."""
+    hndim = len(expected_shape)
+    if hndim == 1:
+        size = expected_shape[0]
+        for dim in (*_FLAT_HORIZ_DIM_CANDIDATES, *da.dims):
+            if dim in da.dims and dim_sizes_equal(da.sizes[dim], size):
+                dim_s = str(dim)
+                return (dim_s,), [str(d) for d in da.dims if d != dim]
+        raise ValueError(
+            f"could not find 1D horizontal dimension of size {size} in {da.dims}"
+        )
+
+    if hndim == 2:
+        for d0, d1 in _STANDARD_HORIZ_DIM_PAIRS:
+            if (
+                d0 in da.dims
+                and d1 in da.dims
+                and shapes_equal((da.sizes[d0], da.sizes[d1]), expected_shape)
+            ):
+                return (d0, d1), [str(d) for d in da.dims if d not in (d0, d1)]
+        if da.ndim >= 2 and shapes_equal(da.shape[-2:], expected_shape):
+            hdims = (str(da.dims[-2]), str(da.dims[-1]))
+            return hdims, [str(d) for d in da.dims if str(d) not in hdims]
+        raise ValueError(
+            f"could not identify 2D horizontal dims of shape {expected_shape} in {da.dims}"
+        )
+
+    if da.ndim >= hndim and shapes_equal(da.shape[-hndim:], expected_shape):
+        hdims_n = tuple(str(d) for d in da.dims[-hndim:])
+        return hdims_n, [str(d) for d in da.dims if d not in hdims_n]
+    raise ValueError(
+        f"could not identify {hndim}D horizontal dims of shape {expected_shape} in {da.dims}"
+    )
+
+
+def _extract_horiz_dims_dispatch(
+    da: xr.DataArray,
+    *,
+    expected_shape: tuple[Any, ...],
+    grid: Any = None,
+) -> tuple[tuple[str, ...], list[str]]:
+    """Use the grid-free shape matcher when ``grid is None`` to keep ``fullpos.grids`` unloaded."""
+    if grid is None:
+        return _extract_da_horiz_dims_by_shape(da, expected_shape)
+    from ..interpolation._grid_utils import _extract_da_horiz_dims
+
+    return _extract_da_horiz_dims(da, grid=grid, expected_shape=expected_shape)
+
+
+def _drop_dims_lazy(da: xr.DataArray, drop_dims: tuple[str, ...]) -> xr.DataArray:
+    """Drop ``drop_dims`` lazily via index-0 selection without computing Dask arrays."""
+    sel = {
+        d: 0
+        for d in drop_dims
+        if d in da.dims and not is_unknown_size(da.sizes[d]) and int(da.sizes[d]) > 0
+    }
+    return da.isel(sel) if sel else da
+
+
+def extract_non_vertical_horiz_dims(
+    da: xr.DataArray,
+    *,
+    vdim: str | None,
+    expected_shape: tuple[Any, ...],
+    grid: Any = None,
+    allow_flat_npoints: bool = True,
+    exclude_dims: tuple[str, ...] = (),
+) -> tuple[tuple[str, ...], list[str]]:
+    """Extract canonical horizontal dims from ``da`` excluding ``vdim`` and ``exclude_dims``."""
+    to_drop = tuple(d for d in ((vdim,) if vdim is not None else ()) + exclude_dims if d in da.dims)
+    non_v = _drop_dims_lazy(da, to_drop)
+    try:
+        hdims, lead_dims = _extract_horiz_dims_dispatch(
+            non_v, grid=grid, expected_shape=expected_shape
+        )
+        return hdims, lead_dims
+    except ValueError:
+        if (
+            allow_flat_npoints
+            and len(expected_shape) > 1
+            and not shape_has_unknown(expected_shape)
+        ):
+            npoints = 1
+            for s in expected_shape:
+                npoints *= int(s)
+            hdims, lead_dims = _extract_horiz_dims_dispatch(
+                non_v, expected_shape=(npoints,)
+            )
+            return hdims, lead_dims
+        raise
+
+
+def align_surface_da_canonical(
+    val: Any,
+    expected_shape: tuple[Any, ...],
+    *,
+    grid: Any = None,
+) -> Any:
+    """Lazily transpose a 2D+ ``DataArray`` surface field to canonical horizontal order."""
+    if val is None or not is_dataarray(val):
+        return val
+    if val.ndim < 2 or val.ndim != len(expected_shape):
+        return val
+
+    if (
+        len(expected_shape) >= 3
+        and dim_sizes_equal(expected_shape[-3], 6)
+        and not is_unknown_size(expected_shape[-2])
+        and dim_sizes_equal(expected_shape[-2], expected_shape[-1])
+    ):
+        cs_shape = expected_shape[-3:]
+        for cands in _CUBED_SPHERE_DIM_TRIPLES:
+            if (
+                all(d in val.dims for d in cands)
+                and shapes_equal(tuple(val.sizes[d] for d in cands), cs_shape)
+            ):
+                lead = [str(d) for d in val.dims if str(d) not in cands]
+                if shapes_equal(tuple(val.sizes[d] for d in lead), expected_shape[:-3]):
+                    target = (*lead, *cands)
+                    return val if tuple(str(d) for d in val.dims) == target else val.transpose(*target)
+
+    horiz_tail = expected_shape[-2:]
+    try:
+        raw_hdims, raw_lead = _extract_horiz_dims_dispatch(
+            val, grid=grid, expected_shape=horiz_tail
+        )
+    except ValueError:
+        return val
+    if not shapes_equal(tuple(val.sizes[d] for d in raw_lead), expected_shape[:-2]):
+        return val
+    target_dims = (*raw_lead, *raw_hdims)
+    return val if tuple(str(d) for d in val.dims) == target_dims else val.transpose(*target_dims)
+
+
+def align_nd_da_canonical(
+    val: Any,
+    *,
+    other_shape: tuple[Any, ...],
+    norm_axis: int,
+    expected_v_size: Any,
+    grid: Any = None,
+) -> Any:
+    """Lazily transpose an N-D ``DataArray`` so vertical axis is at ``norm_axis`` and horizontal dims are canonical."""
+    if val is None or not is_dataarray(val):
+        return val
+    if val.ndim != len(other_shape) + 1 or len(other_shape) < 2:
+        return val
+
+    vdim: str | None = None
+    dim_at_axis = str(val.dims[norm_axis])
+    if (
+        dim_sizes_equal(val.shape[norm_axis], expected_v_size)
+        and dim_at_axis not in _STANDARD_HORIZ_DIM_NAMES
+    ):
+        vdim = dim_at_axis
+    else:
+        for d in val.dims:
+            ds = str(d)
+            if ds in _STANDARD_VERT_DIM_NAMES and dim_sizes_equal(val.sizes[d], expected_v_size):
+                vdim = ds
+                break
+        if vdim is None:
+            for d in val.dims:
+                ds = str(d)
+                if (
+                    ds not in _STANDARD_HORIZ_DIM_NAMES
+                    and dim_sizes_equal(val.sizes[d], expected_v_size)
+                ):
+                    vdim = ds
+                    break
+    if vdim is None or is_unknown_size(val.sizes[vdim]) or int(val.sizes[vdim]) == 0:
+        return val
+
+    non_v = val.isel({vdim: 0})
+    aligned_non_v = align_surface_da_canonical(non_v, other_shape, grid=grid)
+    non_v_dims = tuple(str(d) for d in aligned_non_v.dims)
+    target_dims = (*non_v_dims[:norm_axis], vdim, *non_v_dims[norm_axis:])
+    return val if tuple(str(d) for d in val.dims) == target_dims else val.transpose(*target_dims)
+
+
 __all__ = [
+    "align_nd_da_canonical",
+    "align_surface_da_canonical",
+    "extract_non_vertical_horiz_dims",
     "normalize_pressure_input",
     "normalize_surface_pressure_to_pa",
     "pressure_array_in_pa",

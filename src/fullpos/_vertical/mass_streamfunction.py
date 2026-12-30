@@ -30,6 +30,8 @@ from ..grids import (
 from ..interpolation.conservative import grid_cell_areas
 from ..metadata import append_history, infer_source_grid
 from ._common import (
+    align_surface_da_canonical,
+    extract_non_vertical_horiz_dims,
     normalize_surface_pressure_to_pa,
     pressure_array_in_pa,
     pressure_coord_in_pa as _pressure_coord_in_pa,
@@ -136,6 +138,30 @@ def _projected_authalic_radius_sq(grid: ProjectedGrid) -> float:
     return 0.5 * eff_a * eff_a * qp
 
 
+def _align_cell_area_for_grid(
+    cell_area: Any,
+    parsed: Any,
+    expected_shape: tuple[int, ...],
+) -> np.ndarray:
+    if is_dataarray(cell_area):
+        aligned = align_surface_da_canonical(cell_area, expected_shape, grid=parsed)
+        if aligned is cell_area and cell_area.ndim == 2 and len(expected_shape) == 1:
+            for d0, d1 in (
+                ("latitude", "longitude"),
+                ("lat", "lon"),
+                ("y", "x"),
+                ("rlat", "rlon"),
+                ("j", "i"),
+                ("target_y", "target_x"),
+            ):
+                if d0 in cell_area.dims and d1 in cell_area.dims:
+                    if tuple(str(d) for d in cell_area.dims) != (d0, d1):
+                        aligned = cell_area.transpose(d0, d1)
+                    break
+        return np.asarray(aligned.values)
+    return np.asarray(cell_area)
+
+
 def _resolve_msf_grid_spec(
     grid: Any,
     *,
@@ -149,6 +175,33 @@ def _resolve_msf_grid_spec(
     reference_da: xr.DataArray | None = None,
 ) -> tuple[dict[str, Any], tuple[int, ...], int | None, Any]:
     """Build native Rust ``grid_spec`` dict and resolve expected horizontal shape."""
+    grid_spec, horiz_shape, eff_n_bins, eff_bin_edges, _ = _resolve_msf_grid_spec_with_grid(
+        grid,
+        axis=axis,
+        lat=lat,
+        lon=lon,
+        cell_area=cell_area,
+        n_bins=n_bins,
+        bin_edges=bin_edges,
+        radius=radius,
+        reference_da=reference_da,
+    )
+    return grid_spec, horiz_shape, eff_n_bins, eff_bin_edges
+
+
+def _resolve_msf_grid_spec_with_grid(
+    grid: Any,
+    *,
+    axis: str,
+    lat: Any = None,
+    lon: Any = None,
+    cell_area: Any = None,
+    n_bins: int | None = None,
+    bin_edges: Any = None,
+    radius: float = EARTH_RADIUS_ECMWF,
+    reference_da: xr.DataArray | None = None,
+) -> tuple[dict[str, Any], tuple[int, ...], int | None, Any, Any]:
+    """Build native Rust ``grid_spec`` dict, expected horizontal shape, and parsed grid."""
     if grid is None and lat is not None and lon is not None:
         grid = unstructured_grid(
             np.asarray(lat, dtype=np.float64).reshape(-1),
@@ -195,6 +248,7 @@ def _resolve_msf_grid_spec(
             (parsed.nlat, parsed.nlon),
             eff_n_bins,
             eff_bin_edges,
+            parsed,
         )
 
     if isinstance(parsed, GaussianGrid):
@@ -212,6 +266,7 @@ def _resolve_msf_grid_spec(
                 (parsed.nlat, parsed.work_nlon),
                 eff_n_bins,
                 eff_bin_edges,
+                parsed,
             )
         assert parsed.pl is not None
         if axis == "zonal" and eff_n_bins is None and eff_bin_edges is None:
@@ -226,13 +281,16 @@ def _resolve_msf_grid_spec(
             (parsed.size,),
             eff_n_bins,
             eff_bin_edges,
+            parsed,
         )
 
     if isinstance(parsed, HealpixGrid):
         lats_deg = parsed.lat_values()
         lons_deg = parsed.lon_values()
         areas_sr = (
-            _normalize_areas_sr(np.asarray(cell_area), radius)
+            _normalize_areas_sr(
+                _align_cell_area_for_grid(cell_area, parsed, (parsed.npoints,)), radius
+            )
             if cell_area is not None
             else np.asarray(grid_cell_areas(parsed), dtype=np.float64).reshape(-1)
         )
@@ -256,13 +314,16 @@ def _resolve_msf_grid_spec(
             (parsed.npoints,),
             eff_n_bins,
             eff_bin_edges,
+            parsed,
         )
 
     if isinstance(parsed, CubedSphereGrid):
         lats_deg = parsed.lat_values().reshape(-1)
         lons_deg = parsed.lon_values().reshape(-1)
         areas_sr = (
-            _normalize_areas_sr(np.asarray(cell_area), radius)
+            _normalize_areas_sr(
+                _align_cell_area_for_grid(cell_area, parsed, (6, parsed.n, parsed.n)), radius
+            )
             if cell_area is not None
             else parsed.cell_areas_sr().reshape(-1)
         )
@@ -279,13 +340,16 @@ def _resolve_msf_grid_spec(
             (6, parsed.n, parsed.n),
             eff_n_bins,
             eff_bin_edges,
+            parsed,
         )
 
     if isinstance(parsed, CurvilinearGrid):
         lats_deg = parsed.lats_2d.reshape(-1)
         lons_deg = parsed.lons_2d.reshape(-1)
         if cell_area is not None:
-            areas_sr = _normalize_areas_sr(np.asarray(cell_area), radius)
+            areas_sr = _normalize_areas_sr(
+                _align_cell_area_for_grid(cell_area, parsed, (parsed.ny, parsed.nx)), radius
+            )
         elif parsed.cell_areas is not None:
             areas_sr = _normalize_areas_sr(parsed.cell_areas, radius)
         else:
@@ -319,12 +383,15 @@ def _resolve_msf_grid_spec(
             (parsed.ny, parsed.nx),
             eff_n_bins,
             eff_bin_edges,
+            parsed,
         )
 
     if isinstance(parsed, ProjectedGrid):
         lats_2d, lons_2d, _, _, _ = parsed.latlon_and_rotation()
         if cell_area is not None:
-            areas_sr = _normalize_areas_sr(np.asarray(cell_area), radius)
+            areas_sr = _normalize_areas_sr(
+                _align_cell_area_for_grid(cell_area, parsed, (parsed.ny, parsed.nx)), radius
+            )
         elif parsed.projection == "rotated_latlon":
             dlat_r = math.radians(abs(float(parsed.dlat)))
             dlon_r = math.radians(abs(float(parsed.dlon)))
@@ -364,13 +431,16 @@ def _resolve_msf_grid_spec(
             (parsed.ny, parsed.nx),
             eff_n_bins,
             eff_bin_edges,
+            parsed,
         )
 
     if isinstance(parsed, UnstructuredGrid):
         lats_deg = parsed.lats
         lons_deg = parsed.lons
         if cell_area is not None:
-            areas_sr = _normalize_areas_sr(np.asarray(cell_area), radius)
+            areas_sr = _normalize_areas_sr(
+                _align_cell_area_for_grid(cell_area, parsed, (parsed.npoints,)), radius
+            )
         elif parsed.cell_areas is not None:
             areas_sr = _normalize_areas_sr(parsed.cell_areas, radius)
         else:
@@ -409,6 +479,7 @@ def _resolve_msf_grid_spec(
             (parsed.npoints,),
             eff_n_bins,
             eff_bin_edges,
+            parsed,
         )
 
     raise ValueError(f"unsupported grid type for mass_streamfunction: {type(parsed).__name__}")
@@ -470,12 +541,37 @@ def _reshape_wind_to_3d(
     return contig.reshape((n_outer, nlev, npoints)), lead_shape, True
 
 
-def _flatten_surface_for_msf(val, lead_shape: tuple[int, ...], expected_horiz_shape: tuple[int, ...], name: str) -> np.ndarray | None:
+def _align_msf_surface_da(
+    val: Any,
+    lead_shape: tuple[int, ...],
+    expected_horiz_shape: tuple[int, ...],
+    *,
+    grid: Any = None,
+) -> Any:
+    if not is_dataarray(val):
+        return val
+    if val.ndim == len(expected_horiz_shape):
+        return align_surface_da_canonical(val, expected_horiz_shape, grid=grid)
+    if lead_shape and val.ndim == len(lead_shape) + len(expected_horiz_shape):
+        return align_surface_da_canonical(val, lead_shape + expected_horiz_shape, grid=grid)
+    return val
+
+
+def _flatten_surface_for_msf(
+    val,
+    lead_shape: tuple[int, ...],
+    expected_horiz_shape: tuple[int, ...],
+    name: str,
+) -> np.ndarray | None:
     if val is None:
         return None
     if name == "surface_pressure":
         val = normalize_surface_pressure_to_pa(val)
-    raw = val.values if is_dataarray(val) else np.asarray(val)
+    if is_dataarray(val):
+        val = _align_msf_surface_da(val, lead_shape, expected_horiz_shape)
+        raw = val.values
+    else:
+        raw = np.asarray(val)
     npoints = _prod(expected_horiz_shape)
     n_outer = _prod(lead_shape) if lead_shape else 1
     if np.ndim(raw) == 0:
@@ -699,7 +795,7 @@ def _mass_streamfunction_impl(
             ds_ctx = None
 
         vdim = _detect_vertical_dim(da, vertical_dim)
-        grid_spec, horiz_shape, eff_n_bins, eff_bin_edges = _resolve_msf_grid_spec(
+        grid_spec, horiz_shape, eff_n_bins, eff_bin_edges, parsed_grid = _resolve_msf_grid_spec_with_grid(
             grid,
             axis=eff_axis,
             lat=lat,
@@ -711,16 +807,18 @@ def _mass_streamfunction_impl(
             reference_da=da,
         )
         npoints = _prod(horiz_shape)
-        hndim = len(horiz_shape)
-        if tuple(da.shape[-hndim:]) == horiz_shape:
-            hdims = tuple(str(d) for d in da.dims[-hndim:])
-        elif da.shape[-1] == npoints:
-            hdims = (str(da.dims[-1]),)
-        else:
-            raise ValueError(
-                f"DataArray shape {da.shape} trailing dims do not match grid {horiz_shape} (npoints={npoints})"
+        try:
+            hdims, lead_dims = extract_non_vertical_horiz_dims(
+                da,
+                vdim=vdim,
+                expected_shape=horiz_shape,
+                grid=parsed_grid,
+                allow_flat_npoints=True,
             )
-        lead_dims = [str(d) for d in da.dims if str(d) not in hdims and str(d) != vdim]
+        except ValueError as exc:
+            raise ValueError(
+                f"DataArray shape {da.shape} dims {da.dims} do not match grid {horiz_shape} (npoints={npoints})"
+            ) from exc
         ordered_dims = (*lead_dims, vdim, *hdims)
         da_ord = da if tuple(str(d) for d in da.dims) == ordered_dims else da.transpose(*ordered_dims)
         lead_shape = tuple(da_ord.sizes[d] for d in lead_dims)
@@ -767,13 +865,29 @@ def _mass_streamfunction_impl(
                 return val
             if allow_lnsp:
                 val = normalize_surface_pressure_to_pa(val, allow_lnsp=True, update_attrs=True)
+            if val.ndim == 0:
+                return val
             s_lead = [d for d in lead_dims if d in val.dims]
-            h_set = set(hdims)
-            s_extra = [d for d in val.dims if d not in s_lead and d not in h_set]
-            s_horiz = [d for d in hdims if d in val.dims]
-            s_tail = s_extra + s_horiz
-            if tuple(s_lead) + tuple(s_tail) != tuple(val.dims):
-                val = val.transpose(*s_lead, *s_tail)
+            if all(d in val.dims for d in hdims):
+                s_horiz = list(hdims)
+            else:
+                try:
+                    resolved_h, _ = extract_non_vertical_horiz_dims(
+                        val,
+                        vdim=None,
+                        expected_shape=horiz_shape,
+                        grid=parsed_grid,
+                        allow_flat_npoints=True,
+                        exclude_dims=tuple(s_lead),
+                    )
+                    s_horiz = list(resolved_h)
+                except ValueError:
+                    s_horiz = [d for d in hdims if d in val.dims]
+            h_set = set(s_horiz)
+            s_extra = [str(d) for d in val.dims if str(d) not in s_lead and str(d) not in h_set]
+            target_dims = (*s_lead, *s_extra, *s_horiz)
+            if target_dims != tuple(str(d) for d in val.dims):
+                val = val.transpose(*target_dims)
             return val
 
         reverse_stream_v = False
@@ -960,7 +1074,7 @@ def _mass_streamfunction_impl(
 
     # NumPy path
     arr = np.asarray(wind)
-    grid_spec, horiz_shape, eff_n_bins, eff_bin_edges = _resolve_msf_grid_spec(
+    grid_spec, horiz_shape, eff_n_bins, eff_bin_edges, parsed_grid = _resolve_msf_grid_spec_with_grid(
         grid,
         axis=eff_axis,
         lat=lat,
@@ -1005,8 +1119,18 @@ def _mass_streamfunction_impl(
     if should_stream:
         lead_shape = tuple(lead_and_v[i] for i in range(len(lead_and_v)) if i != norm_v)
         nlev = int(lead_and_v[norm_v])
-        ps_flat = _flatten_surface_for_msf(surface_pressure, lead_shape, horiz_shape, "surface_pressure")
-        bw_flat = _flatten_surface_for_msf(barotropic_wind, lead_shape, horiz_shape, "barotropic_wind")
+        ps_flat = _flatten_surface_for_msf(
+            _align_msf_surface_da(surface_pressure, lead_shape, horiz_shape, grid=parsed_grid),
+            lead_shape,
+            horiz_shape,
+            "surface_pressure",
+        )
+        bw_flat = _flatten_surface_for_msf(
+            _align_msf_surface_da(barotropic_wind, lead_shape, horiz_shape, grid=parsed_grid),
+            lead_shape,
+            horiz_shape,
+            "barotropic_wind",
+        )
         tgt_pa_np = (
             None
             if target_pressures is None
@@ -1084,8 +1208,18 @@ def _mass_streamfunction_impl(
         return acc.finalize(consume=True, _pre_flattened_bw=bw_flat)
 
     w_in, lead_shape, is_3d = _reshape_wind_to_3d(arr, horiz_shape, vertical_axis)
-    ps_flat = _flatten_surface_for_msf(surface_pressure, lead_shape, horiz_shape, "surface_pressure")
-    bw_flat = _flatten_surface_for_msf(barotropic_wind, lead_shape, horiz_shape, "barotropic_wind")
+    ps_flat = _flatten_surface_for_msf(
+        _align_msf_surface_da(surface_pressure, lead_shape, horiz_shape, grid=parsed_grid),
+        lead_shape,
+        horiz_shape,
+        "surface_pressure",
+    )
+    bw_flat = _flatten_surface_for_msf(
+        _align_msf_surface_da(barotropic_wind, lead_shape, horiz_shape, grid=parsed_grid),
+        lead_shape,
+        horiz_shape,
+        "barotropic_wind",
+    )
     tgt_pa_np_m: np.ndarray | None = (
         None
         if target_pressures is None
@@ -1183,17 +1317,21 @@ class StreamingMassStreamfunctionAccumulator:
 
         if _resolved_grid_spec is not None:
             grid_spec, horiz_shape, eff_n_bins, eff_bin_edges = _resolved_grid_spec
+            parsed_grid = parse_grid(grid) if grid is not None else None
         else:
-            grid_spec, horiz_shape, eff_n_bins, eff_bin_edges = _resolve_msf_grid_spec(
-                grid,
-                axis=eff_axis,
-                lat=lat,
-                lon=lon,
-                cell_area=cell_area,
-                n_bins=n_bins,
-                bin_edges=bin_edges,
-                radius=radius,
+            grid_spec, horiz_shape, eff_n_bins, eff_bin_edges, parsed_grid = (
+                _resolve_msf_grid_spec_with_grid(
+                    grid,
+                    axis=eff_axis,
+                    lat=lat,
+                    lon=lon,
+                    cell_area=cell_area,
+                    n_bins=n_bins,
+                    bin_edges=bin_edges,
+                    radius=radius,
+                )
             )
+        self._parsed_grid = parsed_grid
         self._horiz_shape = horiz_shape
         self._npoints = _prod(horiz_shape)
         hndim = len(horiz_shape)
@@ -1219,7 +1357,14 @@ class StreamingMassStreamfunctionAccumulator:
         ps_flat = (
             _pre_flattened_ps
             if _pre_flattened_ps is not None
-            else _flatten_surface_for_msf(surface_pressure, self._lead_shape, horiz_shape, "surface_pressure")
+            else _flatten_surface_for_msf(
+                _align_msf_surface_da(
+                    surface_pressure, self._lead_shape, horiz_shape, grid=self._parsed_grid
+                ),
+                self._lead_shape,
+                horiz_shape,
+                "surface_pressure",
+            )
         )
 
         mode_count = sum(x is not None for x in (pressure, half_pressures, hybrid_coefficients))
@@ -1297,7 +1442,12 @@ class StreamingMassStreamfunctionAccumulator:
             _pre_flattened_bw
             if _pre_flattened_bw is not None
             else _flatten_surface_for_msf(
-                barotropic_wind, self._lead_shape, self._horiz_shape, "barotropic_wind"
+                _align_msf_surface_da(
+                    barotropic_wind, self._lead_shape, self._horiz_shape, grid=self._parsed_grid
+                ),
+                self._lead_shape,
+                self._horiz_shape,
+                "barotropic_wind",
             )
         )
         psi_raw, ax_coords = self._native.finalize(consume=bool(consume), barotropic_wind=bw_flat)

@@ -36,6 +36,8 @@ from ..native import load_native_fn as _native_col_fn
 from ._level_order import hybrid_levels_reversed, pressure_levels_reversed
 from ._shape_utils import dim_sizes_equal, is_unknown_size, shape_has_unknown, shapes_equal
 from ._common import (
+    align_nd_da_canonical,
+    align_surface_da_canonical,
     normalize_pressure_input,
     normalize_surface_pressure_to_pa,
     pressure_to_pa_da,
@@ -138,6 +140,7 @@ def _prepare_surface_field(
     elif name == "orography_geopotential":
         val, _ = convert_to_si(val, "geopotential", name=name)
     if is_dataarray(val):
+        val = align_surface_da_canonical(val, other_shape)
         val = val.values
     val_ndim = val.ndim if is_dask_array(val) else np.ndim(val)
     if val_ndim == 0:
@@ -167,6 +170,12 @@ def _prepare_pressure(
 ) -> np.ndarray:
     if is_dataarray(p):
         p = pressure_to_pa_obj(p, dim_name=str(p.dims[0]) if p.ndim == 1 else None)
+        p = align_nd_da_canonical(
+            p,
+            other_shape=outer_shape + inner_shape,
+            norm_axis=norm_axis,
+            expected_v_size=expected_n,
+        )
     else:
         p, _ = convert_to_si(p, "pressure", name=name)
     arr = np.asarray(p)
