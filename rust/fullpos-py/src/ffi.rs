@@ -4,6 +4,7 @@
 //! construction live in non-generic `#[inline(never)]` helpers so monomorphized element wrappers
 //! remain small and `.text` size stays minimal.
 
+#[cfg(feature = "physics")]
 use std::borrow::Cow;
 use std::mem::MaybeUninit;
 
@@ -410,6 +411,7 @@ impl<'a> FloatSlice<'a> {
         }
     }
 
+    #[cfg(feature = "physics")]
     #[inline]
     pub(crate) fn as_f64_cow(self) -> Cow<'a, [f64]> {
         match self {
