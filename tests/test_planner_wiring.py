@@ -123,7 +123,8 @@ def test_state_bytes_and_tile_scratch_finalization_headroom() -> None:
         320 * MIB,
     )
     p_zero = rs.plan_streaming_rechunk(*common)
-    assert p_zero["vertical_chunk_levels"] == 4
+    # 3 GiB / 320 MiB = 9 (budget-sized without hard 4-level low-RAM clamp)
+    assert p_zero["vertical_chunk_levels"] == 9
 
     # state_bytes=1 GiB + finalization_headroom=1 GiB leaves 1 GiB -> 3 * 320 MiB <= 1 GiB
     p_state = rs.plan_streaming_rechunk(

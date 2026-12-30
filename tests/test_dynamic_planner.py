@@ -1000,7 +1000,8 @@ def test_resource_budget_env_precedence_and_clamp_escape_hatch(
         "probe_source": "macos_mach_vm",
     }
 
-    # 1. clamp_low_ram=True clamps to 1 worker & <=4 levels; clamp_low_ram=False honors max_workers=4
+    # 1. clamp_low_ram=True clamps to 1 worker and sizes vertical_chunk_levels from budget (32 * 64 MiB <= 4 GiB);
+    #    clamp_low_ram=False honors max_workers=4
     clamped = plan_worker_pool(
         max_workers=4,
         total_levels=32,
@@ -1009,7 +1010,7 @@ def test_resource_budget_env_precedence_and_clamp_escape_hatch(
     )
     assert clamped.low_ram_clamped is True
     assert clamped.num_workers == 1
-    assert clamped.vertical_chunk_levels == 4
+    assert clamped.vertical_chunk_levels == 32
 
     unclamped = plan_worker_pool(
         max_workers=4,

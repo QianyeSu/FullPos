@@ -280,9 +280,9 @@ pub struct StreamingRechunkPlan {
 /// Multi-worker process and Rayon thread pool sizing plan.
 ///
 /// Enforces zero-swap personal-machine safety (`<= 32 GiB` total RAM clamps
-/// `num_workers = 1` and caps `vertical_chunk_levels <= min(nlev, 4)`, while
-/// `<= 4 GiB` available RAM forces `vertical_chunk_levels = Some(1)`), accounts
-/// for host-wide `shared_mmap_bytes` once rather than per worker, and emits
+/// `num_workers = 1` while sizing `vertical_chunk_levels` strictly from
+/// `per_worker_budget_bytes`, working-set headroom, and `storage_chunk_levels`),
+/// accounts for host-wide `shared_mmap_bytes` once rather than per worker, and emits
 /// `env_recommendations` (`FULLPOS_NUM_WORKERS`, `RAYON_NUM_THREADS`,
 /// `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2627,19 +2627,14 @@ fn compute_vertical_chunk_levels(
     unit_bytes: u128,
     prefetch_buffers: usize,
     budget_bytes: u128,
-    is_low_ram: bool,
-    is_ultra_low_ram: bool,
     clamp_low_ram: bool,
     state_bytes: u128,
     tile_scratch_bytes: u128,
     storage_chunk_levels: Option<usize>,
 ) -> Option<usize> {
     total_levels.map(|n_lev| {
-        if clamp_low_ram && is_ultra_low_ram {
-            return 1;
-        }
         let eff_unit = unit_bytes.saturating_mul(prefetch_buffers.max(1) as u128);
-        let max_cap = if is_low_ram { n_lev.min(4) } else { n_lev }.max(1);
+        let max_cap = n_lev.max(1);
         let raw_max = budget_bytes.checked_div(eff_unit).map_or(max_cap, |q| {
             usize::try_from(q).unwrap_or(usize::MAX).clamp(1, max_cap)
         });
@@ -2982,10 +2977,6 @@ pub fn plan_streaming_rechunk_with_streaming_policy_env(
 
     let pareto_budget = pareto_knee_cap_with_policy(rayon_threads_per_worker, budget_bytes, policy);
     let max_planes_budget = (budget_bytes / per_plane_bytes).max(1);
-    let eff_total = mem.total_bytes as u128;
-    let is_low_ram = eff_total <= policy.low_ram_ceiling_bytes as u128;
-    let is_ultra_low_ram =
-        (mem.available_bytes as u128) <= policy.ultra_low_ram_ceiling_bytes as u128;
     let level_unit = per_level_bytes
         .map(|b| b as u128)
         .unwrap_or(per_plane_bytes)
@@ -2995,8 +2986,6 @@ pub fn plan_streaming_rechunk_with_streaming_policy_env(
         level_unit,
         prefetch_buffers,
         budget_bytes,
-        is_low_ram,
-        is_ultra_low_ram,
         true,
         state_bytes as u128,
         tile_scratch_bytes as u128,
@@ -4031,8 +4020,8 @@ pub fn plan_worker_pool_with_topology_env(
 ///
 /// Core implementation behind [`plan_worker_pool`] and its deterministic test
 /// entry points: deducts host-wide `shared_mmap_bytes` before dividing memory
-/// across workers, applies the `<= 32 GiB` single-worker and `<= 4 GiB`
-/// `chunk_levels = 1` guards when `clamp_low_ram` is true, aligns threads to
+/// across workers, applies the `<= 32 GiB` single-worker guard and enforces
+/// working-set-bounded vertical chunk sizing when `clamp_low_ram` is true, aligns threads to
 /// physical/NUMA boundaries when requested, and flags `oversubscribed` if
 /// `num_workers * rayon_threads_per_worker` exceeds effective CPU allocation.
 #[allow(clippy::too_many_arguments)]
@@ -4233,8 +4222,6 @@ pub fn plan_worker_pool_with_policy_env(
 
     let effective_total = mem.total_bytes as u128;
     let is_low_ram = clamp_low_ram && effective_total <= policy.low_ram_ceiling_bytes as u128;
-    let is_ultra_low_ram = clamp_low_ram
-        && (mem.available_bytes as u128) <= policy.ultra_low_ram_ceiling_bytes as u128;
     let mut low_ram_clamped = false;
 
     let cpu_cap = match threads_per_worker {
@@ -4398,8 +4385,6 @@ pub fn plan_worker_pool_with_policy_env(
         level_bytes_128.max(per_task_bytes as u128),
         prefetch_buffers,
         per_worker_budget_bytes,
-        is_low_ram,
-        is_ultra_low_ram,
         clamp_low_ram,
         s_state_128,
         s_tile_128,
@@ -5012,8 +4997,8 @@ VmRSS:\t  262144 kB
         assert!(laptop_plan.low_ram_clamped);
         assert_eq!(laptop_plan.rayon_threads_per_worker, 12);
         assert_eq!(laptop_plan.waves, Some(24));
-        // 50% of 8 GiB = 4 GiB -> 4 GiB / 512 MiB = 8, clamped to <= 4 on 8-32 GiB laptops
-        assert_eq!(laptop_plan.vertical_chunk_levels, Some(4));
+        // 50% of 8 GiB = 4 GiB -> 4 GiB / 512 MiB = 8 (budget-sized without hard 4-level clamp)
+        assert_eq!(laptop_plan.vertical_chunk_levels, Some(8));
 
         // Extreme level bytes still clamp vertical_chunk_levels >= 1 on 8 GiB laptop
         let laptop_8g = SystemMemoryInfo {
@@ -5540,7 +5525,8 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
             0,
         )
         .unwrap();
-        assert_eq!(p_zero.vertical_chunk_levels, Some(4));
+        // 3 GiB / 320 MiB = 9 (budget-sized without hard 4-level low-RAM clamp)
+        assert_eq!(p_zero.vertical_chunk_levels, Some(9));
 
         // state_bytes=1 GiB + finalization_headroom=1 GiB leaves 1 GiB -> 3 * 320 MiB <= 1 GiB
         let p_state = plan_streaming_rechunk_with_streaming_policy_env(
@@ -5624,8 +5610,9 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
             numa_nodes: 1,
             probe_source: "linux_proc_meminfo".to_string(),
         };
+        // With 1 MiB per level and 4 GiB budget, all 24 levels fit cleanly in a single pass.
         for sc in [6_usize, 9, 10, 12] {
-            let plan = plan_worker_pool_with_policy_env(
+            let plan_full = plan_worker_pool_with_policy_env(
                 None,
                 0,
                 0,
@@ -5649,10 +5636,37 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
                 &PlannerPolicy::default(),
             )
             .unwrap();
+            assert_eq!(plan_full.vertical_chunk_levels, Some(24));
+
+            // When budget allows at most 4 levels (4 GiB / 1 GiB = 4 < sc), pick largest divisor of sc.
+            let plan = plan_worker_pool_with_policy_env(
+                None,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                Some(24),
+                Some(GIB),
+                Some(sc),
+                1,
+                false,
+                true,
+                None,
+                Some(&low_ram),
+                None,
+                None,
+                None,
+                None,
+                &PlannerPolicy::default(),
+            )
+            .unwrap();
             let vcl = plan.vertical_chunk_levels.unwrap();
             assert!(
                 vcl <= 4 && (sc % vcl == 0 || vcl % sc == 0),
-                "low-RAM vertical_chunk_levels={vcl} straddles storage_chunk_levels={sc}"
+                "budget-limited vertical_chunk_levels={vcl} straddles storage_chunk_levels={sc}"
             );
             assert_eq!(
                 vcl,
@@ -5673,8 +5687,6 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
             1,
             3 * 1024 * 1024,
             true,
-            false,
-            true,
             0,
             0,
             Some(6),
@@ -5683,20 +5695,163 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
         assert_eq!(vcl_3, 3);
 
         // Verify u128 -> usize saturates rather than wrapping on huge budget
-        let vcl_sat = compute_vertical_chunk_levels(
-            Some(24),
+        let vcl_sat =
+            compute_vertical_chunk_levels(Some(24), 1, 1, u128::MAX, true, 0, 0, Some(6)).unwrap();
+        assert_eq!(vcl_sat, 24);
+    }
+
+    #[test]
+    fn budget_driven_vertical_chunk_sizing_across_4g_and_16g_hosts() {
+        // 4 GiB container (4 GiB available) with 137 levels and 16-level Zarr storage chunks:
+        // Previously hard-clamped to 1 (137 slab passes); now sized strictly from budget.
+        let container_4g = SystemMemoryInfo {
+            total_bytes: 4 * GIB,
+            available_bytes: 4 * GIB,
+            process_rss_bytes: 128 * MIB,
+            cgroup_limit_bytes: Some(4 * GIB),
+            cgroup_usage_bytes: Some(128 * MIB),
+            scheduler_limit_bytes: None,
+            logical_cpus: 4,
+            compressed_bytes: None,
+            physical_cpus: 4,
+            numa_nodes: 1,
+            probe_source: "linux_cgroup_v2".to_string(),
+        };
+        let state_bytes = 285 * MIB;
+        let per_level_bytes = 30 * MIB;
+        let tile_scratch_bytes = 8 * MIB;
+        let sc = 16usize;
+        let plan_4g = plan_worker_pool_with_policy_env(
+            Some(4),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            Some(137),
+            None,
+            Some(sc),
             1,
-            1,
-            u128::MAX,
-            false,
             false,
             true,
-            0,
-            0,
-            Some(6),
+            None,
+            Some(&container_4g),
+            None,
+            None,
+            None,
+            Some(StreamingSizing {
+                state_bytes,
+                tile_scratch_bytes,
+                per_level_input_bytes: per_level_bytes,
+            }),
+            &PlannerPolicy::default(),
         )
         .unwrap();
-        assert_eq!(vcl_sat, 24);
+        assert_eq!(plan_4g.num_workers, 1);
+        assert!(plan_4g.low_ram_clamped);
+        let vcl_4g = plan_4g.vertical_chunk_levels.unwrap();
+        // safe_pool = 2048 MiB; per_worker_budget = 1755 MiB; headroom = 2*285 + 8 = 578 MiB ->
+        // 1177 / 30 = 39 levels, aligned to multiple of 16 -> 32 levels (5 slab passes vs 137).
+        assert_eq!(vcl_4g, 32);
+        assert_eq!(vcl_4g % sc, 0);
+        let ws_4g = (state_bytes as u128) * 2
+            + (tile_scratch_bytes as u128)
+            + (vcl_4g as u128) * (per_level_bytes as u128);
+        assert!(ws_4g <= plan_4g.per_worker_budget_bytes);
+        let passes_4g = 137usize.div_ceil(vcl_4g);
+        assert!((1..=18).contains(&passes_4g));
+
+        // 16 GiB laptop (8 GiB available) with same 137-level F480 workload and sc=16:
+        // Previously hard-clamped to 4 (35 slab passes); now fits 96 levels (2 slab passes).
+        let laptop_16g = SystemMemoryInfo {
+            total_bytes: 16 * GIB,
+            available_bytes: 8 * GIB,
+            process_rss_bytes: 128 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 8,
+            compressed_bytes: None,
+            physical_cpus: 8,
+            numa_nodes: 1,
+            probe_source: "linux_proc_meminfo".to_string(),
+        };
+        let plan_16g = plan_worker_pool_with_policy_env(
+            Some(4),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            Some(137),
+            None,
+            Some(sc),
+            1,
+            false,
+            true,
+            None,
+            Some(&laptop_16g),
+            None,
+            None,
+            None,
+            Some(StreamingSizing {
+                state_bytes,
+                tile_scratch_bytes,
+                per_level_input_bytes: per_level_bytes,
+            }),
+            &PlannerPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(plan_16g.num_workers, 1);
+        assert!(plan_16g.low_ram_clamped);
+        let vcl_16g = plan_16g.vertical_chunk_levels.unwrap();
+        assert_eq!(vcl_16g, 96);
+        assert_eq!(vcl_16g % sc, 0);
+        let ws_16g = (state_bytes as u128) * 2
+            + (tile_scratch_bytes as u128)
+            + (vcl_16g as u128) * (per_level_bytes as u128);
+        assert!(ws_16g <= plan_16g.per_worker_budget_bytes);
+        let passes_16g = 137usize.div_ceil(vcl_16g);
+        assert!((1..=18).contains(&passes_16g));
+
+        // Edge case: 1.5 GiB available with 285 MiB F480 state still floors at 1 via shrink loop.
+        let tight_1_5g = SystemMemoryInfo {
+            available_bytes: (3 * GIB) / 2,
+            ..container_4g
+        };
+        let plan_tight = plan_worker_pool_with_policy_env(
+            Some(4),
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            Some(137),
+            None,
+            Some(sc),
+            1,
+            false,
+            true,
+            None,
+            Some(&tight_1_5g),
+            None,
+            None,
+            None,
+            Some(StreamingSizing {
+                state_bytes,
+                tile_scratch_bytes,
+                per_level_input_bytes: per_level_bytes,
+            }),
+            &PlannerPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(plan_tight.vertical_chunk_levels, Some(1));
     }
 
     #[test]

@@ -141,7 +141,8 @@ def test_ultra_low_ram_planner_chunk_levels_1_and_realistic_rss() -> None:
     assert plan.estimated_total_rss_bytes == expected_rss
     assert plan.estimated_total_rss_bytes < 512 * mib
 
-    # Even at exactly 4 GiB available on a 16 GiB laptop, clamp_low_ram=True sets chunk_levels=1
+    # At 4 GiB available on a 16 GiB laptop, vertical_chunk_levels is sized strictly from budget
+    # (safe_pool = 2048 MiB, budget = 1755 MiB, headroom = 578 MiB -> 1177 // 30 = 39 levels)
     at_4g = {**low_1_5g, "total_bytes": 16 * gib, "available_bytes": 4 * gib}
     plan_4g = fp.plan_worker_pool(
         task_count=4,
@@ -151,7 +152,13 @@ def test_ultra_low_ram_planner_chunk_levels_1_and_realistic_rss() -> None:
         tile_scratch_bytes=f480_tile,
         mem_info_override=at_4g,
     )
-    assert plan_4g.vertical_chunk_levels == 1
+    assert plan_4g.num_workers == 1
+    assert plan_4g.low_ram_clamped is True
+    assert plan_4g.vertical_chunk_levels == 39
+    assert (
+        2 * f480_state + f480_tile + plan_4g.vertical_chunk_levels * f480_per_level
+        <= plan_4g.per_worker_budget_bytes
+    )
 
     # 2. > 4 GiB available, but state + chunk_levels * per_level + finalize headroom > per_worker_budget
     tight_5g = {**low_1_5g, "total_bytes": 16 * gib, "available_bytes": 5 * gib}
@@ -179,17 +186,23 @@ def test_ultra_low_ram_planner_chunk_levels_1_and_realistic_rss() -> None:
     assert plan_mid.vertical_chunk_levels == 3
 
     # 3. plan_worker_pool(..., accumulator=acc) + plan_vertical_chunk_levels(acc)
+    #    Small 16-column accumulator fits all 137 levels inside the 1.5 GiB available budget.
     d = _synthetic_atmosphere(ncol=16, nlev=137)
     acc = fp.StreamingBudgetAccumulator.hybrid(d["ak"], d["bk"], d["ps"])
     acc_plan = fp.plan_worker_pool(accumulator=acc, mem_info_override=low_1_5g)
-    assert acc_plan.vertical_chunk_levels == 1
-    est = acc.estimate_memory_bytes(1)
+    assert acc_plan.num_workers == 1
+    assert acc_plan.low_ram_clamped is True
+    assert acc_plan.vertical_chunk_levels == 137
+    est = acc.estimate_memory_bytes(137)
     assert acc_plan.estimated_total_rss_bytes == (
-        128 * mib + est.state_bytes + est.tile_scratch_bytes + est.per_level_input_bytes
+        128 * mib
+        + est.state_bytes
+        + est.tile_scratch_bytes
+        + 137 * est.per_level_input_bytes
     )
 
     v_plan = fp.plan_vertical_chunk_levels(acc, mem_info_override=low_1_5g)
-    assert v_plan.vertical_chunk_levels == 1
+    assert v_plan.vertical_chunk_levels == 137
     assert v_plan.estimated_total_rss_bytes == acc_plan.estimated_total_rss_bytes
 
     # 4. clamp_low_ram=False escape hatch bypasses ultra-low-RAM clamping
@@ -536,3 +549,109 @@ def test_consuming_finalize_parity_guard_and_reset_all_accumulators() -> None:
             for ks, ke in _top_down_ranges(nlev)
         ],
     )
+
+
+def test_budget_driven_low_ram_slab_passes_alignment_and_f64_parity() -> None:
+    mib = 1024 * 1024
+    gib = 1024 * mib
+    nlev = 137
+
+    f480_state = 285 * mib
+    f480_per_level = 30 * mib
+    f480_tile = 8 * mib
+
+    hosts = [
+        (
+            "container_4g",
+            {
+                "total_bytes": 4 * gib,
+                "available_bytes": 4 * gib,
+                "process_rss_bytes": 128 * mib,
+                "cgroup_limit_bytes": 4 * gib,
+                "cgroup_usage_bytes": 128 * mib,
+                "scheduler_limit_bytes": None,
+                "logical_cpus": 4,
+                "physical_cpus": 4,
+                "numa_nodes": 1,
+                "probe_source": "linux_cgroup_v2",
+            },
+        ),
+        (
+            "laptop_16g",
+            {
+                "total_bytes": 16 * gib,
+                "available_bytes": 8 * gib,
+                "process_rss_bytes": 128 * mib,
+                "cgroup_limit_bytes": None,
+                "cgroup_usage_bytes": None,
+                "scheduler_limit_bytes": None,
+                "logical_cpus": 8,
+                "physical_cpus": 8,
+                "numa_nodes": 1,
+                "probe_source": "linux_proc_meminfo",
+            },
+        ),
+    ]
+
+    # Build a 137-level f64 atmosphere (including a NaN-masked column for equal_nan parity).
+    d = _synthetic_atmosphere(ncol=12, nlev=nlev)
+    t = d["t"].copy()
+    q = d["q"].copy()
+    u = d["u"].copy()
+    v = d["v"].copy()
+    t[0, :] = np.nan
+    q[0, :] = np.nan
+
+    ref_acc = fp.StreamingBudgetAccumulator.hybrid(
+        d["ak"], d["bk"], d["ps"], phis=d["orog"]
+    )
+    ref_acc.update(0, nlev, u, v, q, t)
+    ref_out = ref_acc.finalize()
+
+    for _label, mem in hosts:
+        for sc in (16, 32):
+            plan = fp.plan_worker_pool(
+                task_count=4,
+                total_levels=nlev,
+                storage_chunk_levels=sc,
+                state_bytes=f480_state,
+                per_level_input_bytes=f480_per_level,
+                tile_scratch_bytes=f480_tile,
+                mem_info_override=mem,
+            )
+            assert plan.num_workers == 1
+            assert plan.low_ram_clamped is True
+            vcl = plan.vertical_chunk_levels
+            assert vcl is not None
+            # Slab passes drop from 35..137 down to 1..18.
+            passes = (nlev + vcl - 1) // vcl
+            assert 1 <= passes <= 18
+            # Never straddle Zarr storage chunks.
+            assert vcl == nlev or vcl % sc == 0 or sc % vcl == 0
+            # Working set strictly respects per_worker_budget_bytes.
+            working_set = 2 * f480_state + f480_tile + vcl * f480_per_level
+            assert working_set <= plan.per_worker_budget_bytes
+
+            # Verify f64 numerical parity when streaming with the planned vertical_chunk_levels.
+            acc = fp.StreamingBudgetAccumulator.hybrid(
+                d["ak"], d["bk"], d["ps"], phis=d["orog"]
+            )
+            for ks, ke in _bottom_up_ranges(nlev, cl=vcl):
+                acc.update(
+                    ks,
+                    ke,
+                    u[:, ks:ke],
+                    v[:, ks:ke],
+                    q[:, ks:ke],
+                    t[:, ks:ke],
+                )
+            got_out = acc.finalize()
+            assert set(got_out.keys()) == set(ref_out.keys())
+            for key in ref_out:
+                np.testing.assert_allclose(
+                    got_out[key],
+                    ref_out[key],
+                    rtol=1e-11,
+                    atol=1e-12,
+                    equal_nan=True,
+                )

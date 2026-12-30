@@ -359,12 +359,23 @@ def test_p277_planner_lcc_space_view_and_gridbox_count() -> None:
         space_view_grid,
     )
 
-    # 1) Planner low-RAM vertical chunk alignment never straddles storage_chunk_levels
+    # 1) Planner low-RAM vertical chunk alignment never straddles storage_chunk_levels:
+    #    with 1 MiB/level all 24 levels fit in the 4 GiB budget; with 1 GiB/level (raw_max=4 < sc)
+    #    the planner picks the largest divisor of storage_chunk_levels <= 4.
     expected_low_ram = {6: 3, 9: 3, 10: 2, 12: 4}
     for sc, want in expected_low_ram.items():
-        plan = rs.plan_worker_pool(
+        plan_full = rs.plan_worker_pool(
             total_levels=24,
             per_level_bytes=1024 * 1024,
+            storage_chunk_levels=sc,
+            clamp_low_ram=True,
+            mem_info_override={"total_bytes": 16 << 30, "available_bytes": 8 << 30},
+        )
+        assert plan_full["vertical_chunk_levels"] == 24
+
+        plan = rs.plan_worker_pool(
+            total_levels=24,
+            per_level_bytes=1 << 30,
             storage_chunk_levels=sc,
             clamp_low_ram=True,
             mem_info_override={"total_bytes": 16 << 30, "available_bytes": 8 << 30},
