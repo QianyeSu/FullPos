@@ -9387,7 +9387,7 @@ fn ctvtot_impl(
 #[cfg(test)]
 mod tier1_parity_tests {
     use super::*;
-    use crate::constants::DefaultThermo;
+    use crate::constants::default_custom_thermo;
     use fullpos_core::constants::{RCPD, RCPV, RCW, RD, RETV, RG, RGAMD, RGAMW, RKAPPA, RTT, RV};
 
     /// Unoptimized naive `PPTHPW` matching `ppthpw.F90` with direct `foew(...).ln()` calls.
@@ -10460,9 +10460,9 @@ mod tier1_parity_tests {
                 p_2d[idx] = pf[k];
                 t_all[idx] = 240.0 + 20.0 * (k as f64) + 0.01 * (j as f64);
                 q_all[idx] = 1.0e-4 * (1.0 + 30.0 * (k as f64));
-                th_all[idx] =
-                    t_all[idx] * (RATM / pf[k]).powf(gprcp_point_with(q_all[idx], DefaultThermo).2);
-                cp_all[idx] = gprcp_point_with(q_all[idx], DefaultThermo).1 + 0.5;
+                th_all[idx] = t_all[idx]
+                    * (RATM / pf[k]).powf(gprcp_point_with(q_all[idx], default_custom_thermo()).2);
+                cp_all[idx] = gprcp_point_with(q_all[idx], default_custom_thermo()).1 + 0.5;
             }
         }
 

@@ -1,4 +1,5 @@
 use fullpos_core::streaming::{StreamDirection, StreamingAccumulator};
+use fullpos_core::thermo_constants::DefaultThermo;
 
 use super::*;
 
@@ -997,8 +998,8 @@ fn pbl_inversion_ducting_edr_nan_and_ordering_guards_419_422_424() {
         3000.0 * g,
         85_000.0,
         None,
-        DefaultThermo,
-        DefaultPbl,
+        &fullpos_core::thermo_constants::default_custom_thermo(),
+        &default_custom_pbl(),
         None,
     );
     assert!(eis_bad_t.is_nan() && !sc_bad_t);

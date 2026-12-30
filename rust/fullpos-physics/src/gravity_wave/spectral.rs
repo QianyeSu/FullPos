@@ -12,7 +12,7 @@ use fullpos_core::constants::{
 };
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::par_for_each_vec_with_scratch;
-use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
+use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
 
 use crate::convection::adaptive_tile_plan;
@@ -22,7 +22,7 @@ use super::{
     column_has_finite_levels, column_has_finite_scalars, dispatch_gwd,
     dry_brunt_vaisala_sq_from_dgeom, fill_half_level_rho_and_n_from_geom, gwd_levels_from_strided,
     half_level_rho, interpolate_half_level_wind_temp, verify_all_lens, verify_len, verify_nlev_min,
-    GravityWaveConstSource, GravityWaveConstants, GwdLevels,
+    CustomGravityWave, GravityWaveConstSource, GravityWaveConstants, GwdLevels,
 };
 
 /// Number of horizontal azimuth directions (`IAZIDIM = 4`: East, North, West, South).
@@ -136,7 +136,7 @@ struct IcaoTable {
 }
 
 impl IcaoTable {
-    fn new<C: ThermoConstSource>(tc: C) -> Self {
+    fn new(tc: &CustomThermo) -> Self {
         let g = tc.g();
         let zrog = tc.rd() / g;
         let mut zp = [0.0_f64; 9];
@@ -192,14 +192,9 @@ struct SpectralGridTables<const INCDIM: usize> {
 }
 
 #[inline]
-fn build_spectral_tables<
-    const INCDIM: usize,
-    const IS_SIMPLIFIED: bool,
-    C: ThermoConstSource,
-    G: GravityWaveConstSource,
->(
-    tc: C,
-    gc: G,
+fn build_spectral_tables<const INCDIM: usize, const IS_SIMPLIFIED: bool>(
+    tc: &CustomThermo,
+    gc: &CustomGravityWave,
 ) -> SpectralGridTables<INCDIM> {
     let zcimin = if IS_SIMPLIFIED {
         gc.zcimin_simplified()
@@ -318,13 +313,7 @@ fn build_launch_spectrum<const INCDIM: usize>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_wms_launch_level<
-    const INCDIM: usize,
-    const IS_SIMPLIFIED: bool,
-    C: ThermoConstSource,
-    G: GravityWaveConstSource,
-    T: FullposFloat,
->(
+fn run_wms_launch_level<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: FullposFloat>(
     u: &[T],
     v: &[T],
     p: &[T],
@@ -345,8 +334,8 @@ fn run_wms_launch_level<
     lgsatl: bool,
     lgindl: bool,
     ptstep: f64,
-    tc: C,
-    gc: G,
+    tc: &CustomThermo,
+    gc: &CustomGravityWave,
     tables: &SpectralGridTables<INCDIM>,
     sc: &mut SpectralTileScratch,
 ) {
@@ -535,13 +524,7 @@ fn run_wms_launch_level<
 /// Column-level CY49R1 spectral non-orographic GWD kernel (`GWDRAG_WMS` / `GWDRAG_WMSS`)
 /// parameterized by spectral bin count `INCDIM` (`32` vs `20`) and `IS_SIMPLIFIED`.
 #[allow(clippy::too_many_arguments)]
-fn run_wms_column<
-    const INCDIM: usize,
-    const IS_SIMPLIFIED: bool,
-    C: ThermoConstSource,
-    G: GravityWaveConstSource,
-    T: FullposFloat,
->(
+fn run_wms_column<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: FullposFloat>(
     t: &[T],
     u: &[T],
     v: &[T],
@@ -558,8 +541,8 @@ fn run_wms_column<
     levels: GwdLevels,
     klaunch_opt: Option<usize>,
     ptstep: f64,
-    tc: C,
-    gc: G,
+    tc: &CustomThermo,
+    gc: &CustomGravityWave,
     tables: &SpectralGridTables<INCDIM>,
     sc: &mut SpectralTileScratch,
 ) -> Option<usize> {
@@ -617,7 +600,7 @@ fn run_wms_column<
     if IS_SIMPLIFIED {
         let k_launch = levels.nlaunch.min(nlev - 1);
         max_klaunch = k_launch;
-        run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, C, G, T>(
+        run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, T>(
             u,
             v,
             p,
@@ -651,7 +634,7 @@ fn run_wms_column<
         for kl_idx in launch_range {
             let k_launch = levels.nlaunchl[kl_idx].min(nlev - 1);
             max_klaunch = max_klaunch.max(k_launch);
-            run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, C, G, T>(
+            run_wms_launch_level::<INCDIM, IS_SIMPLIFIED, T>(
                 u,
                 v,
                 p,
@@ -806,7 +789,7 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
 
     dispatch_gwd!(constants, gwd_constants, |tc, gc| {
         let dt = ptstep.unwrap_or_else(|| gc.gtphygwwms());
-        let tables = build_spectral_tables::<INCDIM, IS_SIMPLIFIED, _, _>(tc, gc);
+        let tables = build_spectral_tables::<INCDIM, IS_SIMPLIFIED>(tc, gc);
         let levels_opt = levels.map(|lv| lv.clamp_for_nlev(nlev));
         let g = tc.g();
 
@@ -817,7 +800,7 @@ fn run_spectral_gwd_batch<const INCDIM: usize, const IS_SIMPLIFIED: bool, T: Ful
                 let j = j0 + lj;
                 let lv =
                     levels_opt.unwrap_or_else(|| gwd_levels_from_strided(p, nlev, ncol, j, gc));
-                let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, _, _, T>(
+                let Some(max_kl) = run_wms_column::<INCDIM, IS_SIMPLIFIED, T>(
                     t, u, v, p, p_h, geom, lat, gaw, precip, std_atm, nlev, ncol, j, lv, klaunch,
                     dt, tc, gc, &tables, sc,
                 ) else {

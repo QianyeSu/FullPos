@@ -19,7 +19,7 @@ use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::column_integral::ZeroAllocFloat;
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use crate::fast_math::{fast_exp_f64, fast_ln_f64};
 use crate::hydrostatic::{
@@ -160,35 +160,20 @@ pub fn fpps_terrain_ps_strided_with_constants<T: FullposFloat>(
     target_orography: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if use_default_thermo(Some(constants)) {
-        fpps_terrain_ps_strided_impl(
-            t,
-            q,
-            n_outer,
-            nlev,
-            n_inner,
-            ak,
-            bk,
-            ps,
-            source_orography,
-            target_orography,
-            DefaultThermo,
-        )
-    } else {
-        fpps_terrain_ps_strided_impl(
-            t,
-            q,
-            n_outer,
-            nlev,
-            n_inner,
-            ak,
-            bk,
-            ps,
-            source_orography,
-            target_orography,
-            constants.into_effective_custom()?,
-        )
-    }
+    let thermo = resolve_custom_thermo(Some(constants))?;
+    fpps_terrain_ps_strided_impl(
+        t,
+        q,
+        n_outer,
+        nlev,
+        n_inner,
+        ak,
+        bk,
+        ps,
+        source_orography,
+        target_orography,
+        &thermo,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,10 +227,10 @@ fn is_invalid_ps(p: f64) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_apache_strided_solve_tile<C: ThermoConstSource>(
+fn run_apache_strided_solve_tile(
     ctx: &ApacheCtx<'_>,
     s: &mut ApacheScratch,
-    thermo: C,
+    thermo: &CustomThermo,
     o: usize,
     col_start: usize,
     tile_cols: usize,
@@ -318,7 +303,7 @@ fn run_apache_strided_solve_tile<C: ThermoConstSource>(
 }
 
 /// Interpolate a strided `(n_outer, nlev, n_inner)` column slab in `fpps` terrain-ps.
-fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
+fn fpps_terrain_ps_strided_impl<T: FullposFloat>(
     t: &[T],
     q: Option<&[T]>,
     n_outer: usize,
@@ -329,7 +314,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
     ps: &[f64],
     source_orography: &[f64],
     target_orography: &[f64],
-    thermo: C,
+    thermo: &CustomThermo,
 ) -> Result<Vec<f64>> {
     if nlev <= 1 {
         return Err(FullposError::InvalidArgument(format!(
@@ -481,7 +466,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             if q.is_some() {
                 let q_slice = &s.tile_q[lj * nlev..(lj + 1) * nlev];
                 for k in 0..nlev {
-                    s.rgas[k] = gprcp_point_with(q_slice[k], thermo).0;
+                    s.rgas[k] = gprcp_point_with(q_slice[k], *thermo).0;
                 }
             }
         } else {
@@ -494,7 +479,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             }
             if let Some(q_s) = q {
                 for k in 0..nlev {
-                    s.rgas[k] = gprcp_point_with(q_s[base + k].to_f64(), thermo).0;
+                    s.rgas[k] = gprcp_point_with(q_s[base + k].to_f64(), *thermo).0;
                 }
                 if src_reversed {
                     s.rgas.reverse();
@@ -511,7 +496,7 @@ fn fpps_terrain_ps_strided_impl<T: FullposFloat, C: ThermoConstSource>(
             &mut s.geopf,
         );
         let (ptstar, _) =
-            ctstar_point_with_tc(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1, thermo);
+            ctstar_point_with_tc(s.t_col[nlev - 1], ps_j, s.presf[nlev - 1], o1, *thermo);
         let mut p_out = [0.0_f64; 1];
         fpps_col_with_tc(
             &s.geoph,
@@ -669,7 +654,7 @@ struct ApacheScratch {
 
 impl ApacheScratch {
     #[allow(clippy::too_many_arguments)]
-    fn new<C: ThermoConstSource>(
+    fn new(
         nlev: usize,
         nout: usize,
         has_uv: bool,
@@ -679,7 +664,7 @@ impl ApacheScratch {
         is_strided: bool,
         per_col_targets: bool,
         strided_tile: usize,
-        thermo: C,
+        thermo: &CustomThermo,
     ) -> Self {
         let has_tracers = num_tracers > 0;
         Self {
@@ -862,11 +847,11 @@ struct ApacheCtx<'a> {
 /// Returns `(run_escale, is_identity_col, k_src_start_escale)`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn prepare_and_run_core_col<C: ThermoConstSource>(
+fn prepare_and_run_core_col(
     ctx: &ApacheCtx<'_>,
     s: &mut ApacheScratch,
     j: usize,
-    thermo: C,
+    thermo: &CustomThermo,
 ) -> Result<(bool, bool, usize)> {
     let nlev = ctx.nlev;
     let nout = ctx.nout;
@@ -888,7 +873,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
 
     if ctx.has_q {
         for k in 0..nlev {
-            let (r_moist, _, kap) = gprcp_point_with(s.q1_col[k], thermo);
+            let (r_moist, _, kap) = gprcp_point_with(s.q1_col[k], *thermo);
             s.pr1_col[k] = r_moist;
             s.pkap1_col[k] = kap;
         }
@@ -897,7 +882,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
     let rg = thermo.g();
     let (pts1, pts2, ztstar1, ztsea1) = if ctx.has_ctstar_inputs {
         let (ct_tstar1, _) =
-            ctstar_point_with_tc(s.t1_col[nlev - 1], ps1, s.pres1f[nlev - 1], poro1, thermo);
+            ctstar_point_with_tc(s.t1_col[nlev - 1], ps1, s.pres1f[nlev - 1], poro1, *thermo);
         let p1 = ctx.pts1_in.map_or(ct_tstar1, |a| a[j]);
         let p2 = ctx
             .pts2_in
@@ -993,7 +978,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
         &mut s.buf_a,
         &mut s.buf_b,
         ctx.icao_zp,
-        thermo,
+        *thermo,
     );
     if ctx.has_q {
         ppq_col(
@@ -1099,7 +1084,7 @@ fn prepare_and_run_core_col<C: ThermoConstSource>(
             &mut s.buf_a,
             &mut s.buf_b,
             ctx.icao_zp,
-            thermo,
+            *thermo,
         );
 
         if ctx.has_q {
@@ -1267,57 +1252,33 @@ pub fn apache_remap_927_strided_with_constants<T: ZeroAllocFloat>(
     config: ApacheConfig,
     constants: &ThermodynamicConstants,
 ) -> Result<Apache927Result<T>> {
-    if use_default_thermo(Some(constants)) {
-        apache_remap_927_strided_impl(
-            n_outer,
-            nlev,
-            n_inner,
-            nout,
-            t,
-            u,
-            v,
-            q,
-            tracers,
-            ak,
-            bk,
-            ps,
-            target,
-            target_ps,
-            source_orography,
-            target_orography,
-            pts1,
-            pts2,
-            config,
-            DefaultThermo,
-        )
-    } else {
-        apache_remap_927_strided_impl(
-            n_outer,
-            nlev,
-            n_inner,
-            nout,
-            t,
-            u,
-            v,
-            q,
-            tracers,
-            ak,
-            bk,
-            ps,
-            target,
-            target_ps,
-            source_orography,
-            target_orography,
-            pts1,
-            pts2,
-            config,
-            constants.into_effective_custom()?,
-        )
-    }
+    let thermo = resolve_custom_thermo(Some(constants))?;
+    apache_remap_927_strided_impl(
+        n_outer,
+        nlev,
+        n_inner,
+        nout,
+        t,
+        u,
+        v,
+        q,
+        tracers,
+        ak,
+        bk,
+        ps,
+        target,
+        target_ps,
+        source_orography,
+        target_orography,
+        pts1,
+        pts2,
+        config,
+        &thermo,
+    )
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
+fn apache_remap_927_strided_impl<T: ZeroAllocFloat>(
     n_outer: usize,
     nlev: usize,
     n_inner: usize,
@@ -1337,7 +1298,7 @@ fn apache_remap_927_strided_impl<T: ZeroAllocFloat, C: ThermoConstSource>(
     pts1: Option<&[f64]>,
     pts2: Option<&[f64]>,
     config: ApacheConfig,
-    thermo: C,
+    thermo: &CustomThermo,
 ) -> Result<Apache927Result<T>> {
     if nlev <= 1 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(

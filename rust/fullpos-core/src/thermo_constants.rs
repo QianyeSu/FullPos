@@ -424,8 +424,11 @@ pub fn use_default_thermo(constants: Option<&ThermodynamicConstants>) -> bool {
 #[inline]
 pub fn resolve_custom_thermo(constants: Option<&ThermodynamicConstants>) -> Result<CustomThermo> {
     match constants {
-        Some(c) => c.into_effective_custom(),
-        None => ThermodynamicConstants::default().into_effective_custom(),
+        Some(c) if !c.is_effective_default() => c.into_effective_custom(),
+        None if runtime_config::top_pressure_pa() != TOPPRES => {
+            ThermodynamicConstants::default().into_effective_custom()
+        }
+        _ => Ok(default_custom_thermo()),
     }
 }
 

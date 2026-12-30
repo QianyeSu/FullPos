@@ -8,9 +8,8 @@
 //! - Derived moist diagnostics (`wet_bulb_temperature_*`, `lcl_*`, `qsupersatclip_*`)
 //! - Runtime-overridable [`MoistThermoConstants`] (`*_with_moist_constants`)
 //!
-//! All primitives monomorphize over [`ThermoConstSource`] ([`DefaultThermo`] vs [`CustomThermo`])
-//! and `MoistConstSource` (`DefaultMoist` vs `CustomMoist`), preserving backward-compatible
-//! re-exports from `fullpos_core::thermo`.
+//! All primitives operate on concrete [`CustomThermo`] and `CustomMoist` constant bundles,
+//! preserving backward-compatible re-exports from `fullpos_core::thermo`.
 
 pub use fullpos_core::thermo::*;
 pub use fullpos_core::ThermodynamicConstants;
@@ -20,7 +19,7 @@ use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::par_chunks_mut_2;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
 use fullpos_core::thermo_constants::{
-    resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
+    default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
 };
 use fullpos_core::{FullposError, FullposFloat, Result};
 
@@ -247,21 +246,6 @@ pub(crate) trait MoistThermoSource: ThermoConstSource {
     fn ralfdcp(self) -> f64;
 }
 
-impl MoistThermoSource for DefaultThermo {
-    #[inline(always)]
-    fn ralvdcp(self) -> f64 {
-        RALVDCP
-    }
-    #[inline(always)]
-    fn ralsdcp(self) -> f64 {
-        RALSDCP
-    }
-    #[inline(always)]
-    fn ralfdcp(self) -> f64 {
-        RLMLT / RCPD
-    }
-}
-
 impl MoistThermoSource for CustomThermo {
     #[inline(always)]
     fn ralvdcp(self) -> f64 {
@@ -274,75 +258,6 @@ impl MoistThermoSource for CustomThermo {
     #[inline(always)]
     fn ralfdcp(self) -> f64 {
         RLMLT / self.cp_dry()
-    }
-}
-
-pub(crate) trait MoistConstSource: Copy + Sync {
-    fn r3les(self) -> f64;
-    fn r3ies(self) -> f64;
-    fn r4les(self) -> f64;
-    fn r4ies(self) -> f64;
-    fn es_triple_point(self) -> f64;
-    fn rtice_offset(self) -> f64;
-    fn rticecu_offset(self) -> f64;
-    fn inv_rtice_span(self) -> f64;
-    fn inv_rticecu_span(self) -> f64;
-    fn zqmax(self) -> f64;
-    fn rlpal1(self) -> f64;
-    fn rlpal2(self) -> f64;
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct DefaultMoist;
-
-impl MoistConstSource for DefaultMoist {
-    #[inline(always)]
-    fn r3les(self) -> f64 {
-        R3LES
-    }
-    #[inline(always)]
-    fn r3ies(self) -> f64 {
-        R3IES
-    }
-    #[inline(always)]
-    fn r4les(self) -> f64 {
-        R4LES
-    }
-    #[inline(always)]
-    fn r4ies(self) -> f64 {
-        R4IES
-    }
-    #[inline(always)]
-    fn es_triple_point(self) -> f64 {
-        ES_TRIPLE_POINT
-    }
-    #[inline(always)]
-    fn rtice_offset(self) -> f64 {
-        RTICE_OFFSET
-    }
-    #[inline(always)]
-    fn rticecu_offset(self) -> f64 {
-        RTICE_OFFSET
-    }
-    #[inline(always)]
-    fn inv_rtice_span(self) -> f64 {
-        RTWAT_RTICECU_R
-    }
-    #[inline(always)]
-    fn inv_rticecu_span(self) -> f64 {
-        RTWAT_RTICECU_R
-    }
-    #[inline(always)]
-    fn zqmax(self) -> f64 {
-        ZQMAX
-    }
-    #[inline(always)]
-    fn rlpal1(self) -> f64 {
-        RLPAL1
-    }
-    #[inline(always)]
-    fn rlpal2(self) -> f64 {
-        RLPAL2
     }
 }
 
@@ -362,65 +277,91 @@ impl CustomMoist {
             inv_rticecu_span: 1.0 / m.rticecu_offset,
         })
     }
-}
 
-impl MoistConstSource for CustomMoist {
     #[inline(always)]
-    fn r3les(self) -> f64 {
+    fn from_thermo(tc: CustomThermo) -> Self {
+        let rtice_offset = tc.rtice_offset();
+        let inv_rtice_span = tc.inv_rtice_span();
+        Self {
+            m: MoistThermoConstants {
+                r3les: tc.r3les(),
+                r3ies: tc.r3ies(),
+                r4les: tc.r4les(),
+                r4ies: tc.r4ies(),
+                es_triple_point: tc.es_triple_point(),
+                rtice_offset,
+                rticecu_offset: rtice_offset,
+                zqmax: ZQMAX,
+                rlpal1: RLPAL1,
+                rlpal2: RLPAL2,
+            },
+            inv_rtice_span,
+            inv_rticecu_span: inv_rtice_span,
+        }
+    }
+
+    #[inline(always)]
+    fn from_thermo_conv(tc: CustomThermo, rticecu_offset: f64, inv_rticecu_span: f64) -> Self {
+        let mut cm = Self::from_thermo(tc);
+        cm.m.rticecu_offset = rticecu_offset;
+        cm.inv_rticecu_span = inv_rticecu_span;
+        cm
+    }
+
+    #[inline(always)]
+    pub(crate) fn r3les(self) -> f64 {
         self.m.r3les
     }
     #[inline(always)]
-    fn r3ies(self) -> f64 {
+    pub(crate) fn r3ies(self) -> f64 {
         self.m.r3ies
     }
     #[inline(always)]
-    fn r4les(self) -> f64 {
+    pub(crate) fn r4les(self) -> f64 {
         self.m.r4les
     }
     #[inline(always)]
-    fn r4ies(self) -> f64 {
+    pub(crate) fn r4ies(self) -> f64 {
         self.m.r4ies
     }
     #[inline(always)]
-    fn es_triple_point(self) -> f64 {
+    pub(crate) fn es_triple_point(self) -> f64 {
         self.m.es_triple_point
     }
     #[inline(always)]
-    fn rtice_offset(self) -> f64 {
+    pub(crate) fn rtice_offset(self) -> f64 {
         self.m.rtice_offset
     }
     #[inline(always)]
-    fn rticecu_offset(self) -> f64 {
+    pub(crate) fn rticecu_offset(self) -> f64 {
         self.m.rticecu_offset
     }
     #[inline(always)]
-    fn inv_rtice_span(self) -> f64 {
+    pub(crate) fn inv_rtice_span(self) -> f64 {
         self.inv_rtice_span
     }
     #[inline(always)]
-    fn inv_rticecu_span(self) -> f64 {
+    pub(crate) fn inv_rticecu_span(self) -> f64 {
         self.inv_rticecu_span
     }
     #[inline(always)]
-    fn zqmax(self) -> f64 {
+    pub(crate) fn zqmax(self) -> f64 {
         self.m.zqmax
     }
     #[inline(always)]
-    fn rlpal1(self) -> f64 {
+    pub(crate) fn rlpal1(self) -> f64 {
         self.m.rlpal1
     }
     #[inline(always)]
-    fn rlpal2(self) -> f64 {
+    pub(crate) fn rlpal2(self) -> f64 {
         self.m.rlpal2
     }
 }
 
+/// Return the [`CustomMoist`] corresponding to CY49R1 defaults.
 #[inline]
-fn use_default_moist(moist_constants: Option<&MoistThermoConstants>) -> bool {
-    match moist_constants {
-        Some(m) => m.is_default(),
-        None => true,
-    }
+pub(crate) fn default_custom_moist() -> CustomMoist {
+    CustomMoist::from_thermo(default_custom_thermo())
 }
 
 /// Resolve optional [`MoistThermoConstants`] while inheriting any default Tetens/triple-point
@@ -430,36 +371,39 @@ pub(crate) fn resolve_moist_with_thermo(
     tc: CustomThermo,
     moist_constants: Option<&MoistThermoConstants>,
 ) -> Result<CustomMoist> {
-    if let Some(mc) = moist_constants {
-        mc.validate()?;
+    match moist_constants {
+        None => Ok(CustomMoist::from_thermo(tc)),
+        Some(mc) if mc.is_default() => Ok(CustomMoist::from_thermo(tc)),
+        Some(mc) => {
+            mc.validate()?;
+            let mut m = *mc;
+            if m.r3les == R3LES {
+                m.r3les = tc.r3les();
+            }
+            if m.r3ies == R3IES {
+                m.r3ies = tc.r3ies();
+            }
+            if m.r4les == R4LES {
+                m.r4les = tc.r4les();
+            }
+            if m.r4ies == R4IES {
+                m.r4ies = tc.r4ies();
+            }
+            if m.es_triple_point == ES_TRIPLE_POINT {
+                m.es_triple_point = tc.es_triple_point();
+            }
+            if m.rtice_offset == RTICE_OFFSET {
+                m.rtice_offset = tc.rtice_offset();
+            }
+            CustomMoist::new(m)
+        }
     }
-    let mut m = moist_constants.copied().unwrap_or_default();
-    let use_tc = moist_constants.is_none();
-    if use_tc || m.r3les == R3LES {
-        m.r3les = tc.r3les();
-    }
-    if use_tc || m.r3ies == R3IES {
-        m.r3ies = tc.r3ies();
-    }
-    if use_tc || m.r4les == R4LES {
-        m.r4les = tc.r4les();
-    }
-    if use_tc || m.r4ies == R4IES {
-        m.r4ies = tc.r4ies();
-    }
-    if use_tc || m.es_triple_point == ES_TRIPLE_POINT {
-        m.es_triple_point = tc.es_triple_point();
-    }
-    if use_tc || m.rtice_offset == RTICE_OFFSET {
-        m.rtice_offset = tc.rtice_offset();
-    }
-    CustomMoist::new(m)
 }
 
 /// Resolve liquid Tetens `(r3les, r4les)`, inheriting `tc` when `mc_opt` is `None` or leaves a field default.
 #[inline(always)]
-pub(crate) fn resolve_liquid_tetens<C: ThermoConstSource>(
-    tc: C,
+pub(crate) fn resolve_liquid_tetens(
+    tc: CustomThermo,
     mc_opt: Option<&MoistThermoConstants>,
 ) -> (f64, f64) {
     match mc_opt {
@@ -481,10 +425,7 @@ pub(crate) fn resolve_liquid_tetens<C: ThermoConstSource>(
 
 /// Resolve liquid `r2es`, inheriting `tc.r2es()` unless `mc_opt` overrides `es_triple_point`.
 #[inline(always)]
-pub(crate) fn resolve_liquid_r2es<C: ThermoConstSource>(
-    tc: C,
-    mc_opt: Option<&MoistThermoConstants>,
-) -> f64 {
+pub(crate) fn resolve_liquid_r2es(tc: CustomThermo, mc_opt: Option<&MoistThermoConstants>) -> f64 {
     match mc_opt {
         Some(m) if m.es_triple_point != ES_TRIPLE_POINT => m.es_triple_point * tc.rd() / tc.rv(),
         _ => tc.r2es(),
@@ -493,57 +434,31 @@ pub(crate) fn resolve_liquid_r2es<C: ThermoConstSource>(
 
 macro_rules! dispatch_point_moist {
     ($constants:expr, $moist_constants:expr, $err_val:expr, |$tc:ident, $mc:ident| $body:expr) => {{
-        if use_default_thermo($constants) && use_default_moist($moist_constants) {
-            let $tc = DefaultThermo;
-            let $mc = DefaultMoist;
-            $body
-        } else if use_default_moist($moist_constants) {
-            match resolve_custom_thermo($constants) {
-                Ok(tc_val) => {
-                    let $tc = tc_val;
-                    let $mc = ThermoBackedMoist(tc_val);
-                    $body
-                }
-                _ => $err_val,
+        match resolve_custom_thermo($constants).and_then(|tc_val| {
+            resolve_moist_with_thermo(tc_val, $moist_constants).map(|mc| (tc_val, mc))
+        }) {
+            Ok((tc_val, mc_val)) => {
+                let $tc = tc_val;
+                let $mc = mc_val;
+                $body
             }
-        } else {
-            match resolve_custom_thermo($constants).and_then(|tc_val| {
-                resolve_moist_with_thermo(tc_val, $moist_constants).map(|mc| (tc_val, mc))
-            }) {
-                Ok((tc_val, mc_val)) => {
-                    let $tc = tc_val;
-                    let $mc = mc_val;
-                    $body
-                }
-                _ => $err_val,
-            }
+            _ => $err_val,
         }
     }};
 }
 
 macro_rules! dispatch_batch_moist {
     ($constants:expr, $moist_constants:expr, |$tc:ident, $mc:ident| $body:expr) => {{
-        if use_default_thermo($constants) && use_default_moist($moist_constants) {
-            let $tc = DefaultThermo;
-            let $mc = DefaultMoist;
-            $body
-        } else if use_default_moist($moist_constants) {
-            let tc_val = resolve_custom_thermo($constants)?;
-            let $tc = tc_val;
-            let $mc = ThermoBackedMoist(tc_val);
-            $body
-        } else {
-            let tc_val = resolve_custom_thermo($constants)?;
-            let mc_val = resolve_moist_with_thermo(tc_val, $moist_constants)?;
-            let $tc = tc_val;
-            let $mc = mc_val;
-            $body
-        }
+        let tc_val = resolve_custom_thermo($constants)?;
+        let mc_val = resolve_moist_with_thermo(tc_val, $moist_constants)?;
+        let $tc = tc_val;
+        let $mc = mc_val;
+        $body
     }};
 }
 
 #[inline(always)]
-pub(crate) fn clamp_t_safe<M: MoistConstSource>(t: f64, mc: M) -> f64 {
+pub(crate) fn clamp_t_safe(t: f64, mc: CustomMoist) -> f64 {
     if !t.is_finite() {
         return f64::NAN;
     }
@@ -574,13 +489,13 @@ pub(crate) fn mixed_alpha_from_span(t_safe: f64, t_ref: f64, span: f64, inv_span
 }
 
 #[inline(always)]
-fn phase_alpha<M: MoistConstSource>(
+fn phase_alpha(
     t_safe: f64,
     ldphylin: bool,
     water_only: bool,
     convective: bool,
     t_ref: f64,
-    mc: M,
+    mc: CustomMoist,
 ) -> f64 {
     if water_only {
         1.0
@@ -596,7 +511,7 @@ fn phase_alpha<M: MoistConstSource>(
 }
 
 #[inline(always)]
-fn r5_coeffs<C: MoistThermoSource, M: MoistConstSource>(tc: C, mc: M) -> (f64, f64, f64, f64) {
+fn r5_coeffs(tc: CustomThermo, mc: CustomMoist) -> (f64, f64, f64, f64) {
     let t_ref = tc.t_ref();
     let r5les = mc.r3les() * (t_ref - mc.r4les());
     let r5ies = mc.r3ies() * (t_ref - mc.r4ies());
@@ -604,12 +519,7 @@ fn r5_coeffs<C: MoistThermoSource, M: MoistConstSource>(tc: C, mc: M) -> (f64, f
 }
 
 #[inline(always)]
-pub(crate) fn foedem_from_alpha<C: MoistThermoSource, M: MoistConstSource>(
-    t_safe: f64,
-    alpha: f64,
-    tc: C,
-    mc: M,
-) -> f64 {
+pub(crate) fn foedem_from_alpha(t_safe: f64, alpha: f64, tc: CustomThermo, mc: CustomMoist) -> f64 {
     let dl = t_safe - mc.r4les();
     let di = t_safe - mc.r4ies();
     let (_, _, r5alvcp, r5alscp) = r5_coeffs(tc, mc);
@@ -623,7 +533,7 @@ pub(crate) fn foedem_from_alpha<C: MoistThermoSource, M: MoistConstSource>(
 }
 
 #[inline(always)]
-pub(crate) fn foeldcpm_from_alpha<C: MoistThermoSource>(alpha: f64, tc: C) -> f64 {
+pub(crate) fn foeldcpm_from_alpha(alpha: f64, tc: CustomThermo) -> f64 {
     if alpha >= 1.0 {
         tc.ralvdcp()
     } else if alpha <= 0.0 {
@@ -634,7 +544,7 @@ pub(crate) fn foeldcpm_from_alpha<C: MoistThermoSource>(alpha: f64, tc: C) -> f6
 }
 
 #[inline(always)]
-fn eff_r2es<C: ThermoConstSource, M: MoistConstSource>(tc: C, mc: M) -> f64 {
+fn eff_r2es(tc: CustomThermo, mc: CustomMoist) -> f64 {
     let es0 = mc.es_triple_point();
     if es0 == ES_TRIPLE_POINT {
         tc.r2es()
@@ -689,12 +599,7 @@ pub(crate) fn tetens_liquid_ice_es_and_desu(
 }
 
 #[inline(always)]
-pub(crate) fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
-    t_safe: f64,
-    alpha: f64,
-    tc: C,
-    mc: M,
-) -> f64 {
+pub(crate) fn zew_from_alpha(t_safe: f64, alpha: f64, tc: CustomThermo, mc: CustomMoist) -> f64 {
     let t_ref = tc.t_ref();
     let r2es = eff_r2es(tc, mc);
     if alpha >= 1.0 {
@@ -709,11 +614,11 @@ pub(crate) fn zew_from_alpha<C: ThermoConstSource, M: MoistConstSource>(
 }
 
 #[inline(always)]
-pub(crate) fn eval_mixed_terms<C: MoistThermoSource, M: MoistConstSource>(
+pub(crate) fn eval_mixed_terms(
     t_safe: f64,
     alpha: f64,
-    tc: C,
-    mc: M,
+    tc: CustomThermo,
+    mc: CustomMoist,
 ) -> (f64, f64, f64) {
     (
         zew_from_alpha(t_safe, alpha, tc, mc),
@@ -801,7 +706,7 @@ pub(crate) fn foealfcu_with_span(
 }
 
 #[inline(always)]
-pub(crate) fn foeewm_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
+pub(crate) fn foeewm_with_tc(t: f64, tc: CustomThermo) -> f64 {
     fullpos_core::thermo::saturation_vapor_pressure_tetens(
         t,
         tc.t_ref(),
@@ -817,7 +722,7 @@ pub(crate) fn foeewm_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
 }
 
 #[inline(always)]
-pub(crate) fn foeldcp_with_tc<C: MoistThermoSource>(t: f64, tc: C) -> f64 {
+pub(crate) fn foeldcp_with_tc(t: f64, tc: CustomThermo) -> f64 {
     if t >= tc.t_ref() {
         tc.ralvdcp()
     } else {
@@ -826,7 +731,7 @@ pub(crate) fn foeldcp_with_tc<C: MoistThermoSource>(t: f64, tc: C) -> f64 {
 }
 
 #[inline(always)]
-pub(crate) fn foelh_with_tc<C: ThermoConstSource>(t: f64, tc: C) -> f64 {
+pub(crate) fn foelh_with_tc(t: f64, tc: CustomThermo) -> f64 {
     if t >= tc.t_ref() {
         tc.lv()
     } else {
@@ -849,34 +754,37 @@ pub fn foeewm(temperature: f64) -> f64 {
 /// Convective mixed-phase modified saturation vapor pressure `FOEEWMCU(T)` \[Pa\].
 #[inline]
 pub fn foeewmcu(temperature: f64) -> f64 {
-    let t_safe = clamp_t_safe(temperature, DefaultMoist);
-    zew_from_alpha(t_safe, foealfcu(t_safe), DefaultThermo, DefaultMoist)
+    let mc = default_custom_moist();
+    let t_safe = clamp_t_safe(temperature, mc);
+    zew_from_alpha(t_safe, foealfcu(t_safe), default_custom_thermo(), mc)
 }
 
 /// Mixed-phase `FOEDEM(T)` = `(L / c_pd) * d(ln e_s) / dT` (`fcttre.func.h`).
 #[inline]
 pub fn foedem(temperature: f64) -> f64 {
-    let t_safe = clamp_t_safe(temperature, DefaultMoist);
-    foedem_from_alpha(t_safe, foealfa(t_safe), DefaultThermo, DefaultMoist)
+    let mc = default_custom_moist();
+    let t_safe = clamp_t_safe(temperature, mc);
+    foedem_from_alpha(t_safe, foealfa(t_safe), default_custom_thermo(), mc)
 }
 
 /// Convective mixed-phase `FOEDEMCU(T)` (`fcttre.func.h`).
 #[inline]
 pub fn foedemcu(temperature: f64) -> f64 {
-    let t_safe = clamp_t_safe(temperature, DefaultMoist);
-    foedem_from_alpha(t_safe, foealfcu(t_safe), DefaultThermo, DefaultMoist)
+    let mc = default_custom_moist();
+    let t_safe = clamp_t_safe(temperature, mc);
+    foedem_from_alpha(t_safe, foealfcu(t_safe), default_custom_thermo(), mc)
 }
 
 /// Mixed-phase latent heat over dry `c_p`: `FOELDCPM(T)` \[K\] (`fcttre.func.h`).
 #[inline]
 pub fn foeldcpm(temperature: f64) -> f64 {
-    foeldcpm_from_alpha(foealfa(temperature), DefaultThermo)
+    foeldcpm_from_alpha(foealfa(temperature), default_custom_thermo())
 }
 
 /// Convective mixed-phase latent heat over dry `c_p`: `FOELDCPMCU(T)` \[K\] (`fcttre.func.h`).
 #[inline]
 pub fn foeldcpmcu(temperature: f64) -> f64 {
-    foeldcpm_from_alpha(foealfcu(temperature), DefaultThermo)
+    foeldcpm_from_alpha(foealfcu(temperature), default_custom_thermo())
 }
 
 // ---------------------------------------------------------------------------
@@ -884,13 +792,13 @@ pub fn foeldcpmcu(temperature: f64) -> f64 {
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn satur_with_tc<C: ThermoConstSource, M: MoistConstSource>(
+fn satur_with_tc(
     p: f64,
     t: f64,
     flag: SaturFlag,
     ldphylin: bool,
-    tc: C,
-    mc: M,
+    tc: CustomThermo,
+    mc: CustomMoist,
 ) -> f64 {
     if !p.is_finite() || !t.is_finite() || p <= 0.0 {
         return f64::NAN;
@@ -904,141 +812,25 @@ fn satur_with_tc<C: ThermoConstSource, M: MoistConstSource>(
     zqs * zcor
 }
 
-#[derive(Debug, Clone, Copy)]
-struct ThermoBackedMoist<C: ThermoConstSource>(C);
-
-impl<C: ThermoConstSource> MoistConstSource for ThermoBackedMoist<C> {
-    #[inline(always)]
-    fn r3les(self) -> f64 {
-        self.0.r3les()
-    }
-    #[inline(always)]
-    fn r3ies(self) -> f64 {
-        self.0.r3ies()
-    }
-    #[inline(always)]
-    fn r4les(self) -> f64 {
-        self.0.r4les()
-    }
-    #[inline(always)]
-    fn r4ies(self) -> f64 {
-        self.0.r4ies()
-    }
-    #[inline(always)]
-    fn es_triple_point(self) -> f64 {
-        self.0.es_triple_point()
-    }
-    #[inline(always)]
-    fn rtice_offset(self) -> f64 {
-        self.0.rtice_offset()
-    }
-    #[inline(always)]
-    fn rticecu_offset(self) -> f64 {
-        self.0.rtice_offset()
-    }
-    #[inline(always)]
-    fn inv_rtice_span(self) -> f64 {
-        self.0.inv_rtice_span()
-    }
-    #[inline(always)]
-    fn inv_rticecu_span(self) -> f64 {
-        self.0.inv_rtice_span()
-    }
-    #[inline(always)]
-    fn zqmax(self) -> f64 {
-        ZQMAX
-    }
-    #[inline(always)]
-    fn rlpal1(self) -> f64 {
-        RLPAL1
-    }
-    #[inline(always)]
-    fn rlpal2(self) -> f64 {
-        RLPAL2
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ConvMoist<C: ThermoConstSource> {
-    tc: C,
-    rticecu_offset: f64,
-    inv_rticecu_span: f64,
-}
-
-impl<C: ThermoConstSource> MoistConstSource for ConvMoist<C> {
-    #[inline(always)]
-    fn r3les(self) -> f64 {
-        self.tc.r3les()
-    }
-    #[inline(always)]
-    fn r3ies(self) -> f64 {
-        self.tc.r3ies()
-    }
-    #[inline(always)]
-    fn r4les(self) -> f64 {
-        self.tc.r4les()
-    }
-    #[inline(always)]
-    fn r4ies(self) -> f64 {
-        self.tc.r4ies()
-    }
-    #[inline(always)]
-    fn es_triple_point(self) -> f64 {
-        self.tc.es_triple_point()
-    }
-    #[inline(always)]
-    fn rtice_offset(self) -> f64 {
-        self.tc.rtice_offset()
-    }
-    #[inline(always)]
-    fn rticecu_offset(self) -> f64 {
-        self.rticecu_offset
-    }
-    #[inline(always)]
-    fn inv_rtice_span(self) -> f64 {
-        self.tc.inv_rtice_span()
-    }
-    #[inline(always)]
-    fn inv_rticecu_span(self) -> f64 {
-        self.inv_rticecu_span
-    }
-    #[inline(always)]
-    fn zqmax(self) -> f64 {
-        ZQMAX
-    }
-    #[inline(always)]
-    fn rlpal1(self) -> f64 {
-        RLPAL1
-    }
-    #[inline(always)]
-    fn rlpal2(self) -> f64 {
-        RLPAL2
-    }
-}
-
 #[inline(always)]
-pub(crate) fn satur_conv_with_tc<C: ThermoConstSource>(
+pub(crate) fn satur_conv_with_tc(
     p: f64,
     t: f64,
     flag: SaturFlag,
     ldphylin: bool,
     rticecu_offset: f64,
     inv_rticecu_span: f64,
-    tc: C,
+    tc: CustomThermo,
 ) -> f64 {
-    let mc = ConvMoist {
-        tc,
-        rticecu_offset,
-        inv_rticecu_span,
-    };
+    let mc = CustomMoist::from_thermo_conv(tc, rticecu_offset, inv_rticecu_span);
     satur_with_tc(p, t, flag, ldphylin, tc, mc)
 }
 
 #[inline(always)]
-pub(crate) fn satur_qsat_with_moist_opt<C: ThermoConstSource>(
+pub(crate) fn satur_qsat_with_moist_opt(
     t: f64,
     p: f64,
-    tc: C,
+    tc: CustomThermo,
     mc_opt: Option<&MoistThermoConstants>,
 ) -> f64 {
     match mc_opt {
@@ -1082,17 +874,24 @@ pub(crate) fn satur_qsat_with_moist_opt<C: ThermoConstSource>(
             };
             satur_with_tc(p, t, SaturFlag::Cloud, false, tc, mc)
         }
-        _ => satur_with_tc(p, t, SaturFlag::Cloud, false, tc, ThermoBackedMoist(tc)),
+        _ => satur_with_tc(
+            p,
+            t,
+            SaturFlag::Cloud,
+            false,
+            tc,
+            CustomMoist::from_thermo(tc),
+        ),
     }
 }
 
 /// Compute liquid-only WMO saturation specific humidity `q_sat,l(p, T)` (`FOEEWMO` / `LDWMORH`)
 /// using liquid Tetens constants resolved from `tc` and optional `mc_opt`.
 #[inline(always)]
-pub(crate) fn satur_liquid_qsat_with_moist_opt<C: ThermoConstSource>(
+pub(crate) fn satur_liquid_qsat_with_moist_opt(
     t: f64,
     p: f64,
-    tc: C,
+    tc: CustomThermo,
     mc_opt: Option<&MoistThermoConstants>,
 ) -> f64 {
     let (r3les, r4les) = resolve_liquid_tetens(tc, mc_opt);
@@ -1145,12 +944,12 @@ pub fn satur_point_with_moist_constants(
 }
 
 #[inline]
-fn saturation_state_with_tc<C: MoistThermoSource, M: MoistConstSource>(
+fn saturation_state_with_tc(
     p: f64,
     t: f64,
     flag: SaturFlag,
-    tc: C,
-    mc: M,
+    tc: CustomThermo,
+    mc: CustomMoist,
 ) -> SaturationState {
     if !p.is_finite() || !t.is_finite() || p <= 0.0 {
         return SaturationState {
@@ -1281,7 +1080,7 @@ pub fn satur_batch_with_moist_constants<T: FullposFloat>(
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn cuadjtq_step<C: MoistThermoSource, M: MoistConstSource>(
+fn cuadjtq_step(
     zqp: f64,
     t: f64,
     q: f64,
@@ -1289,8 +1088,8 @@ fn cuadjtq_step<C: MoistThermoSource, M: MoistConstSource>(
     water_only: bool,
     convective: bool,
     clip_zqmax_post_tanh: bool,
-    tc: C,
-    mc: M,
+    tc: CustomThermo,
+    mc: CustomMoist,
 ) -> (f64, f64) {
     let t_safe = clamp_t_safe(t, mc);
     let alpha = phase_alpha(t_safe, ldphylin, water_only, convective, tc.t_ref(), mc);
@@ -1315,15 +1114,15 @@ fn cuadjtq_step<C: MoistThermoSource, M: MoistConstSource>(
 }
 
 #[inline]
-fn cuadjtq_with_tc<C: MoistThermoSource, M: MoistConstSource>(
+fn cuadjtq_with_tc(
     p: f64,
     t: f64,
     q: f64,
     mode: CuadjtqMode,
     ldphylin: bool,
     water_only_mask: bool,
-    tc: C,
-    mc: M,
+    tc: CustomThermo,
+    mc: CustomMoist,
 ) -> (f64, f64) {
     if !p.is_finite() || !t.is_finite() || !q.is_finite() || p <= 0.0 {
         return (f64::NAN, f64::NAN);
@@ -1380,7 +1179,7 @@ fn cuadjtq_with_tc<C: MoistThermoSource, M: MoistConstSource>(
 }
 
 #[inline(always)]
-pub(crate) fn cuadjtq_conv_point<C: MoistThermoSource>(
+pub(crate) fn cuadjtq_conv_point(
     p: f64,
     t: f64,
     q: f64,
@@ -1389,18 +1188,14 @@ pub(crate) fn cuadjtq_conv_point<C: MoistThermoSource>(
     water_only_mask: bool,
     rticecu_offset: f64,
     inv_rticecu_span: f64,
-    tc: C,
+    tc: CustomThermo,
 ) -> (f64, f64) {
-    let mc = ConvMoist {
-        tc,
-        rticecu_offset,
-        inv_rticecu_span,
-    };
+    let mc = CustomMoist::from_thermo_conv(tc, rticecu_offset, inv_rticecu_span);
     cuadjtq_with_tc(p, t, q, mode, ldphylin, water_only_mask, tc, mc)
 }
 
 #[inline(always)]
-pub(crate) fn cuadjtqs_env_init<C: MoistThermoSource>(p: f64, t: f64, q: f64, tc: C) -> (f64, f64) {
+pub(crate) fn cuadjtqs_env_init(p: f64, t: f64, q: f64, tc: CustomThermo) -> (f64, f64) {
     if !p.is_finite() || !t.is_finite() || !q.is_finite() || p <= 0.0 {
         return (f64::NAN, f64::NAN);
     }
@@ -1510,13 +1305,7 @@ pub fn cuadjtq_batch_with_moist_constants<T: FullposFloat>(
 // ---------------------------------------------------------------------------
 
 #[inline]
-fn wet_bulb_temperature_with_tc<C: MoistThermoSource, M: MoistConstSource>(
-    p: f64,
-    t: f64,
-    q: f64,
-    tc: C,
-    mc: M,
-) -> f64 {
+fn wet_bulb_temperature_with_tc(p: f64, t: f64, q: f64, tc: CustomThermo, mc: CustomMoist) -> f64 {
     if !p.is_finite() || !t.is_finite() || !q.is_finite() || p <= 0.0 || t <= 0.0 {
         return f64::NAN;
     }
@@ -1605,13 +1394,7 @@ pub fn wet_bulb_temperature_batch_with_moist_constants<T: FullposFloat>(
 }
 
 #[inline]
-fn lcl_with_tc<C: MoistThermoSource, M: MoistConstSource>(
-    p: f64,
-    t: f64,
-    q: f64,
-    tc: C,
-    mc: M,
-) -> (f64, f64) {
+fn lcl_with_tc(p: f64, t: f64, q: f64, tc: CustomThermo, mc: CustomMoist) -> (f64, f64) {
     if !p.is_finite() || !t.is_finite() || !q.is_finite() || p <= 0.0 || t <= 0.0 || q <= 0.0 {
         return (f64::NAN, f64::NAN);
     }
@@ -1735,13 +1518,13 @@ pub fn lcl_batch_with_moist_constants<T: FullposFloat>(
 }
 
 #[inline(always)]
-fn qsupersatclip_with_tc<C: MoistThermoSource, M: MoistConstSource>(
+fn qsupersatclip_with_tc(
     p: f64,
     t: f64,
     q: f64,
     flag: SaturFlag,
-    tc: C,
-    mc: M,
+    tc: CustomThermo,
+    mc: CustomMoist,
 ) -> f64 {
     let qs = satur_with_tc(p, t, flag, false, tc, mc);
     if !q.is_finite() || !qs.is_finite() {
@@ -2366,13 +2149,14 @@ mod tests {
         };
         let custom = resolve_custom_thermo(Some(&cus_tc)).unwrap();
 
+        let default_tc = default_custom_thermo();
         assert_ne!(
             foeewm_with_tc(262.0, custom),
-            foeewm_with_tc(262.0, DefaultThermo)
+            foeewm_with_tc(262.0, default_tc)
         );
         assert_ne!(
             satur_qsat_with_moist_opt(262.0, 85_000.0, custom, None),
-            satur_qsat_with_moist_opt(262.0, 85_000.0, DefaultThermo, None)
+            satur_qsat_with_moist_opt(262.0, 85_000.0, default_tc, None)
         );
         let inv_off = 1.0 / 23.0;
         assert_ne!(
@@ -2392,7 +2176,7 @@ mod tests {
                 false,
                 23.0,
                 inv_off,
-                DefaultThermo,
+                default_tc,
             )
         );
         assert_ne!(
@@ -2416,12 +2200,12 @@ mod tests {
                 false,
                 23.0,
                 1.0 / 23.0,
-                DefaultThermo,
+                default_tc,
             )
         );
         assert_ne!(
             cuadjtqs_env_init(85_000.0, 285.0, 0.012, custom),
-            cuadjtqs_env_init(85_000.0, 285.0, 0.012, DefaultThermo)
+            cuadjtqs_env_init(85_000.0, 285.0, 0.012, default_tc)
         );
         assert_ne!(
             satur_point(85_000.0, 262.0, SaturFlag::Cloud, false, Some(&cus_tc)),

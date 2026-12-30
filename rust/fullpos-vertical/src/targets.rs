@@ -17,7 +17,8 @@ use fullpos_core::streaming::{
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::constants::{
-    use_default_thermo, DefaultThermo, ThermoConstSource, ThermodynamicConstants,
+    default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
+    ThermodynamicConstants,
 };
 use crate::hydrostatic::{
     build_vdelb_vc, compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix,
@@ -175,7 +176,7 @@ pub fn pplteta(
         bk,
         ps,
         theta_levels,
-        DefaultThermo,
+        &default_custom_thermo(),
     )
 }
 
@@ -193,35 +194,22 @@ pub fn pplteta_with_constants(
     theta_levels: &[f64],
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
-        pplteta_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            theta_levels,
-            DefaultThermo,
-        )
-    } else {
-        pplteta_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            theta_levels,
-            constants.into_custom()?,
-        )
-    }
+    let tc = resolve_custom_thermo(Some(constants))?;
+    pplteta_impl(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        theta_levels,
+        &tc,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pplteta_impl<C: ThermoConstSource>(
+fn pplteta_impl(
     temperature: &[f64],
     specific_humidity: Option<&[f64]>,
     ncol: usize,
@@ -230,7 +218,7 @@ fn pplteta_impl<C: ThermoConstSource>(
     bk: &[f64],
     ps: &[f64],
     theta_levels: &[f64],
-    tc: C,
+    tc: &CustomThermo,
 ) -> Result<Vec<f64>> {
     let nout = theta_levels.len();
     if ncol == 0 || nlev <= 1 || nout == 0 {
@@ -351,7 +339,7 @@ fn pplteta_impl<C: ThermoConstSource>(
                         )));
                     }
                     let kap = match q_col {
-                        Some(qc) => gprcp_point_with(qc[k], tc).2,
+                        Some(qc) => gprcp_point_with(qc[k], *tc).2,
                         None => rkappa_dry,
                     };
                     let th = t_col[k] * (pf * zusratm).powf(-kap);
@@ -683,13 +671,13 @@ pub fn ppltp(
 /// - Up to 2 crossing detection (selecting the higher tropospheric crossing when 2 exist)
 /// - `PXGEO = MAX(PXGEO, 0.0)` non-negative geopotential clamp.
 #[inline]
-pub(crate) fn ppltw_col_with_tc<T: FullposFloat, C: ThermoConstSource>(
+pub(crate) fn ppltw_col_with_tc<T: FullposFloat>(
     pgeo_col: &[T],
     pt_col: &[T],
     ilevtop: usize,
     nlextrap: usize,
     target_temp: T,
-    tc: C,
+    tc: &CustomThermo,
 ) -> T {
     if target_temp.to_f64().is_nan() {
         return target_temp;
@@ -838,7 +826,7 @@ pub fn ppltw<T: FullposFloat>(
         ncol,
         nlev,
         target_temp,
-        DefaultThermo,
+        &default_custom_thermo(),
         &PpExtrapConfig::default(),
     )
 }
@@ -876,25 +864,17 @@ pub fn ppltw_with_config<T: FullposFloat>(
     extrap: &PpExtrapConfig,
 ) -> Result<Vec<T>> {
     extrap.validate()?;
-    match constants {
-        Some(c) if !use_default_thermo(Some(c)) => {
-            ppltw_impl(pgeo, pt, ncol, nlev, target_temp, c.into_custom()?, extrap)
-        }
-        Some(c) => {
-            c.validate()?;
-            ppltw_impl(pgeo, pt, ncol, nlev, target_temp, DefaultThermo, extrap)
-        }
-        None => ppltw_impl(pgeo, pt, ncol, nlev, target_temp, DefaultThermo, extrap),
-    }
+    let tc = resolve_custom_thermo(constants)?;
+    ppltw_impl(pgeo, pt, ncol, nlev, target_temp, &tc, extrap)
 }
 
-fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
+fn ppltw_impl<T: FullposFloat>(
     pgeo: &[T],
     pt: &[T],
     ncol: usize,
     nlev: usize,
     target_temp: T,
-    tc: C,
+    tc: &CustomThermo,
     extrap: &PpExtrapConfig,
 ) -> Result<Vec<T>> {
     if ncol == 0 || nlev <= 1 {
@@ -933,7 +913,7 @@ fn ppltw_impl<T: FullposFloat, C: ThermoConstSource>(
 
 /// Single-column OpenIFS `FPPS` pressure inversion (`fpps.F90` lines 113-164).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn fpps_col_with_tc<C: ThermoConstSource>(
+pub(crate) fn fpps_col_with_tc(
     pin_geoph: &[f64],
     pout_geop: &[f64],
     pt: &[f64],
@@ -941,7 +921,7 @@ pub(crate) fn fpps_col_with_tc<C: ThermoConstSource>(
     presh: &[f64],
     pst: f64,
     out_pres: &mut [f64],
-    tc: C,
+    tc: &CustomThermo,
     extrap: &PpExtrapConfig,
 ) {
     let nlev = pt.len();
@@ -955,7 +935,7 @@ pub(crate) fn fpps_col_with_tc<C: ThermoConstSource>(
 
         let zpblo = if za > 0.0 {
             let ztsc = pst - zdtdphi * zmdphis;
-            pppmer_point_with_config(zsurf_pres, zmdphis, pst, ztsc, false, tc, extrap)
+            pppmer_point_with_config(zsurf_pres, zmdphis, pst, ztsc, false, *tc, extrap)
         } else {
             0.0
         };
@@ -1000,7 +980,7 @@ pub fn fpps_raw(
         ncol,
         nlev,
         nout,
-        DefaultThermo,
+        &default_custom_thermo(),
     )
 }
 
@@ -1019,37 +999,14 @@ pub fn fpps_raw_with_constants(
     nout: usize,
     constants: &ThermodynamicConstants,
 ) -> Result<Vec<f64>> {
-    if constants.is_default() {
-        fpps_raw_impl(
-            pin_geoph,
-            pout_geop,
-            pt,
-            pr,
-            presh,
-            pst,
-            ncol,
-            nlev,
-            nout,
-            DefaultThermo,
-        )
-    } else {
-        fpps_raw_impl(
-            pin_geoph,
-            pout_geop,
-            pt,
-            pr,
-            presh,
-            pst,
-            ncol,
-            nlev,
-            nout,
-            constants.into_custom()?,
-        )
-    }
+    let tc = resolve_custom_thermo(Some(constants))?;
+    fpps_raw_impl(
+        pin_geoph, pout_geop, pt, pr, presh, pst, ncol, nlev, nout, &tc,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fpps_raw_impl<C: ThermoConstSource>(
+fn fpps_raw_impl(
     pin_geoph: &[f64],
     pout_geop: &[f64],
     pt: &[f64],
@@ -1059,7 +1016,7 @@ fn fpps_raw_impl<C: ThermoConstSource>(
     ncol: usize,
     nlev: usize,
     nout: usize,
-    tc: C,
+    tc: &CustomThermo,
 ) -> Result<Vec<f64>> {
     if ncol == 0 || nlev == 0 || nout == 0 {
         return Err(FullposError::InvalidArgument(format!(
@@ -1200,40 +1157,25 @@ pub fn fpps_with_config(
     extrap: &PpExtrapConfig,
 ) -> Result<Vec<f64>> {
     extrap.validate()?;
-    match constants {
-        Some(c) if !use_default_thermo(Some(c)) => fpps_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            orography_geopotential,
-            height_levels_m,
-            above_sea,
-            c.into_effective_custom()?,
-            extrap,
-        ),
-        _ => fpps_impl(
-            temperature,
-            specific_humidity,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            orography_geopotential,
-            height_levels_m,
-            above_sea,
-            DefaultThermo,
-            extrap,
-        ),
-    }
+    let tc = resolve_custom_thermo(constants)?;
+    fpps_impl(
+        temperature,
+        specific_humidity,
+        ncol,
+        nlev,
+        ak,
+        bk,
+        ps,
+        orography_geopotential,
+        height_levels_m,
+        above_sea,
+        &tc,
+        extrap,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fpps_impl<C: ThermoConstSource>(
+fn fpps_impl(
     temperature: &[f64],
     specific_humidity: Option<&[f64]>,
     ncol: usize,
@@ -1244,7 +1186,7 @@ fn fpps_impl<C: ThermoConstSource>(
     orography_geopotential: &[f64],
     height_levels_m: &[f64],
     above_sea: bool,
-    tc: C,
+    tc: &CustomThermo,
     extrap: &PpExtrapConfig,
 ) -> Result<Vec<f64>> {
     let nout = height_levels_m.len();
@@ -1395,7 +1337,7 @@ fn fpps_impl<C: ThermoConstSource>(
             if let Some(q) = specific_humidity {
                 let q_col = copy_ordered_f64(&q[j * nlev..(j + 1) * nlev], reversed, &mut sc.q_rev);
                 for k in 0..nlev {
-                    sc.rgas[k] = gprcp_point_with(q_col[k], tc).0;
+                    sc.rgas[k] = gprcp_point_with(q_col[k], *tc).0;
                 }
             }
 
@@ -1416,7 +1358,7 @@ fn fpps_impl<C: ThermoConstSource>(
 
             let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
             let (tstar, _) =
-                ctstar_point_with_tc(t_col[nlev - 1], ps_j, sc.presf[nlev - 1], orog, tc);
+                ctstar_point_with_tc(t_col[nlev - 1], ps_j, sc.presf[nlev - 1], orog, *tc);
             fpps_col_with_tc(
                 &sc.geoph,
                 &sc.target_geop,
@@ -1672,7 +1614,7 @@ pub fn temperature_pressures(
         bk,
         ps,
         levels,
-        DefaultThermo,
+        &default_custom_thermo(),
         &PpExtrapConfig::default(),
     )
 }
@@ -1718,34 +1660,12 @@ pub fn temperature_pressures_with_config(
     extrap: &PpExtrapConfig,
 ) -> Result<Vec<f64>> {
     extrap.validate()?;
-    match constants {
-        Some(c) if !use_default_thermo(Some(c)) => temperature_pressures_impl(
-            temperature,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            levels,
-            c.into_effective_custom()?,
-            extrap,
-        ),
-        _ => temperature_pressures_impl(
-            temperature,
-            ncol,
-            nlev,
-            ak,
-            bk,
-            ps,
-            levels,
-            DefaultThermo,
-            extrap,
-        ),
-    }
+    let tc = resolve_custom_thermo(constants)?;
+    temperature_pressures_impl(temperature, ncol, nlev, ak, bk, ps, levels, &tc, extrap)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn temperature_pressures_impl<C: ThermoConstSource>(
+fn temperature_pressures_impl(
     temperature: &[f64],
     ncol: usize,
     nlev: usize,
@@ -1753,7 +1673,7 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
     bk: &[f64],
     ps: &[f64],
     levels: &[f64],
-    tc: C,
+    tc: &CustomThermo,
     extrap: &PpExtrapConfig,
 ) -> Result<Vec<f64>> {
     let nout = levels.len();
@@ -1805,14 +1725,14 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
         HybridTopPrefix::build_gphpre(ak_eff, bk_eff, &vdelb, &vc, has_zero_top, top_p, false)?;
 
     // Official CY49R1 SUSTA standard-atmosphere heights (PPSTA('ICAO') / RG, default P0 = 101325 Pa).
-    let icao_zp = ppsta_icao_zp_with_tc(tc);
+    let icao_zp = ppsta_icao_zp_with_tc(*tc);
     let stz: Vec<f64> = {
         let mut p_prev = ak_eff[0] + bk_eff[0] * icao_zp[0];
         let mut out_stz = Vec::with_capacity(nlev);
         for k in 0..nlev {
             let p_next = ak_eff[k + 1] + bk_eff[k + 1] * icao_zp[0];
             let pf = (0.5 * (p_prev + p_next)).max(PP_PRESSURE_FLOOR);
-            out_stz.push(ppsta_icao_point_with_tc(pf, pf.ln(), &icao_zp, tc).1 / rg);
+            out_stz.push(ppsta_icao_point_with_tc(pf, pf.ln(), &icao_zp, *tc).1 / rg);
             p_prev = p_next;
         }
         out_stz
@@ -1906,7 +1826,7 @@ fn temperature_pressures_impl<C: ThermoConstSource>(
                         ppltw_col_with_tc(&sc.geopf, t_col, ilevtop, nlextrap, target_t, tc);
                 }
                 let (tstar, _) =
-                    ctstar_point_with_tc(t_col[nlev - 1], ps_j, sc.presf[nlev - 1], 0.0, tc);
+                    ctstar_point_with_tc(t_col[nlev - 1], ps_j, sc.presf[nlev - 1], 0.0, *tc);
                 let dst = &mut out_chunk[local_j * nout..(local_j + 1) * nout];
                 fpps_col_with_tc(
                     &sc.geoph,
@@ -2192,7 +2112,8 @@ mod tests {
         let rgas = [RD; 3];
         let (mut geoph, mut geopf) = ([0.0; 4], [0.0; 3]);
         gpgeo_col(&t, &rgas, &lnpr, &alph, orog[0], &mut geoph, &mut geopf);
-        let (tstar, _) = ctstar_point_with_tc(t[2], ps[0], presf[2], orog[0], DefaultThermo);
+        let (tstar, _) =
+            ctstar_point_with_tc(t[2], ps[0], presf[2], orog[0], default_custom_thermo());
         assert!((tstar - t[2]).abs() > 1.0);
 
         let p_ref = fpps_raw(&geoph, &[0.0], &t, &rgas, &presh, &[tstar], 1, 3, 1).unwrap();

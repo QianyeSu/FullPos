@@ -8,12 +8,11 @@
 //!   clear-air/in-cloud condensation, evaporation, and supersaturation clipping)
 //!   (`diagnose_cloud_satadj_*`)
 
-use fullpos_core::constants::{RCPD, RD, RTT};
+use fullpos_core::constants::RTT;
 use fullpos_core::streaming::par_for_each_vec;
 use fullpos_core::streaming::{should_parallelize, STREAM_TILE_COLS};
-use fullpos_core::thermo::saturation_vapor_pressure_scaled;
 use fullpos_core::thermo_constants::{
-    resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
+    default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Result};
@@ -21,10 +20,9 @@ use fullpos_core::{split_col_tiles, ColTileMut, FullposError, FullposFloat, Resu
 use crate::convection::{adaptive_tile_plan, verify_all_lens, verify_nlev_min};
 use crate::execution::{validate_top_down_fields, VerticalOrder};
 use crate::moist_thermo::{
-    clamp_t_safe, foealfa, foedem, foedem_from_alpha, foeewm, foeldcpm, foeldcpm_from_alpha,
-    mixed_alpha_from_span, resolve_moist_with_thermo, zew_from_alpha, CustomMoist, DefaultMoist,
-    MoistConstSource, MoistThermoConstants, MoistThermoSource, R2ES, R4LES, R5LES, RALSDCP,
-    RALVDCP, ZQMAX,
+    clamp_t_safe, default_custom_moist, foedem_from_alpha, foeldcpm_from_alpha,
+    mixed_alpha_from_span, resolve_moist_with_thermo, zew_from_alpha, CustomMoist,
+    MoistThermoConstants, MoistThermoSource,
 };
 
 // ---------------------------------------------------------------------------
@@ -200,164 +198,6 @@ impl CloudSatAdjConstants {
 // Compact 2-way zero-overhead dispatch (Default vs Custom)
 // ---------------------------------------------------------------------------
 
-trait SupersatEnv: Copy + Sync {
-    fn rg(self) -> f64;
-    fn zrdcp(self) -> f64;
-    fn retv(self) -> f64;
-    fn rtt(self) -> f64;
-    fn ralvdcp(self) -> f64;
-    fn ralsdcp(self) -> f64;
-    fn r4les(self) -> f64;
-    fn r5les(self) -> f64;
-    fn zqmax(self) -> f64;
-
-    fn ramid(self) -> f64;
-    fn ramin(self) -> f64;
-    fn rlmin(self) -> f64;
-    fn rthomo(self) -> f64;
-    fn rkooptau(self) -> f64;
-    fn rkoop1(self) -> f64;
-    fn rkoop2(self) -> f64;
-    fn zepsec(self) -> f64;
-    fn min_t_k(self) -> f64;
-    fn sigma_rhc_thresh(self) -> f64;
-    fn koop_blend_weight(self) -> f64;
-    fn tanh_offset_k(self) -> f64;
-    fn tanh_scale_k(self) -> f64;
-    fn env_cond_denom_factor(self) -> f64;
-
-    fn foealfa(self, t: f64) -> f64;
-    fn foeeliq(self, t: f64) -> f64;
-    fn foeew_water_ice(self, t: f64) -> f64;
-    fn foeewm(self, t: f64) -> f64;
-    fn foedem(self, t: f64) -> f64;
-    fn foeldcpm(self, t: f64) -> f64;
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DefaultSupersatEnv;
-
-impl SupersatEnv for DefaultSupersatEnv {
-    #[inline(always)]
-    fn rg(self) -> f64 {
-        DefaultThermo.g()
-    }
-    #[inline(always)]
-    fn zrdcp(self) -> f64 {
-        RD / RCPD
-    }
-    #[inline(always)]
-    fn retv(self) -> f64 {
-        DefaultThermo.retv()
-    }
-    #[inline(always)]
-    fn rtt(self) -> f64 {
-        RTT
-    }
-    #[inline(always)]
-    fn ralvdcp(self) -> f64 {
-        RALVDCP
-    }
-    #[inline(always)]
-    fn ralsdcp(self) -> f64 {
-        RALSDCP
-    }
-    #[inline(always)]
-    fn r4les(self) -> f64 {
-        R4LES
-    }
-    #[inline(always)]
-    fn r5les(self) -> f64 {
-        R5LES
-    }
-    #[inline(always)]
-    fn zqmax(self) -> f64 {
-        ZQMAX
-    }
-    #[inline(always)]
-    fn ramid(self) -> f64 {
-        DEFAULT_RAMID
-    }
-    #[inline(always)]
-    fn ramin(self) -> f64 {
-        DEFAULT_RAMIN
-    }
-    #[inline(always)]
-    fn rlmin(self) -> f64 {
-        DEFAULT_RLMIN
-    }
-    #[inline(always)]
-    fn rthomo(self) -> f64 {
-        DEFAULT_RTHOMO
-    }
-    #[inline(always)]
-    fn rkooptau(self) -> f64 {
-        DEFAULT_RKOOPTAU
-    }
-    #[inline(always)]
-    fn rkoop1(self) -> f64 {
-        DEFAULT_RKOOP1
-    }
-    #[inline(always)]
-    fn rkoop2(self) -> f64 {
-        DEFAULT_RKOOP2
-    }
-    #[inline(always)]
-    fn zepsec(self) -> f64 {
-        DEFAULT_ZEPSEC
-    }
-    #[inline(always)]
-    fn min_t_k(self) -> f64 {
-        DEFAULT_MIN_T_K
-    }
-    #[inline(always)]
-    fn sigma_rhc_thresh(self) -> f64 {
-        DEFAULT_SIGMA_RHC_THRESH
-    }
-    #[inline(always)]
-    fn koop_blend_weight(self) -> f64 {
-        DEFAULT_KOOP_BLEND_WEIGHT
-    }
-    #[inline(always)]
-    fn tanh_offset_k(self) -> f64 {
-        DEFAULT_TANH_OFFSET_K
-    }
-    #[inline(always)]
-    fn tanh_scale_k(self) -> f64 {
-        DEFAULT_TANH_SCALE_K
-    }
-    #[inline(always)]
-    fn env_cond_denom_factor(self) -> f64 {
-        DEFAULT_ENV_COND_DENOM_FACTOR
-    }
-    #[inline(always)]
-    fn foealfa(self, t: f64) -> f64 {
-        foealfa(t)
-    }
-    #[inline(always)]
-    fn foeeliq(self, t: f64) -> f64 {
-        saturation_vapor_pressure_scaled(t, RTT, R2ES, true)
-    }
-    #[inline(always)]
-    fn foeew_water_ice(self, t: f64) -> f64 {
-        let t_safe = clamp_t_safe(t, DefaultMoist);
-        let alpha = if t >= RTT { 1.0 } else { 0.0 };
-        zew_from_alpha(t_safe, alpha, DefaultThermo, DefaultMoist)
-    }
-    #[inline(always)]
-    fn foeewm(self, t: f64) -> f64 {
-        foeewm(t)
-    }
-    #[inline(always)]
-    fn foedem(self, t: f64) -> f64 {
-        foedem(t)
-    }
-    #[inline(always)]
-    fn foeldcpm(self, t: f64) -> f64 {
-        foeldcpm(t)
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 struct CustomSupersatEnv {
     tc: CustomThermo,
@@ -367,107 +207,106 @@ struct CustomSupersatEnv {
 }
 
 impl CustomSupersatEnv {
+    #[inline]
     fn new(tc: CustomThermo, mc: CustomMoist, cs: CloudSatAdjConstants) -> Self {
         let r5les = mc.r3les() * (tc.t_ref() - mc.r4les());
         Self { tc, mc, cs, r5les }
     }
-}
 
-impl SupersatEnv for CustomSupersatEnv {
     #[inline(always)]
-    fn rg(self) -> f64 {
+    fn rg(&self) -> f64 {
         self.tc.g()
     }
     #[inline(always)]
-    fn zrdcp(self) -> f64 {
+    fn zrdcp(&self) -> f64 {
         self.tc.rd() / self.tc.cp_dry()
     }
     #[inline(always)]
-    fn retv(self) -> f64 {
+    fn retv(&self) -> f64 {
         self.tc.retv()
     }
     #[inline(always)]
-    fn rtt(self) -> f64 {
+    fn rtt(&self) -> f64 {
         self.tc.t_ref()
     }
     #[inline(always)]
-    fn ralvdcp(self) -> f64 {
+    fn ralvdcp(&self) -> f64 {
         self.tc.ralvdcp()
     }
     #[inline(always)]
-    fn ralsdcp(self) -> f64 {
+    fn ralsdcp(&self) -> f64 {
         self.tc.ralsdcp()
     }
     #[inline(always)]
-    fn r4les(self) -> f64 {
+    fn r4les(&self) -> f64 {
         self.mc.r4les()
     }
     #[inline(always)]
-    fn r5les(self) -> f64 {
+    fn r5les(&self) -> f64 {
         self.r5les
     }
     #[inline(always)]
-    fn zqmax(self) -> f64 {
+    fn zqmax(&self) -> f64 {
         self.mc.zqmax()
     }
     #[inline(always)]
-    fn ramid(self) -> f64 {
+    fn ramid(&self) -> f64 {
         self.cs.ramid
     }
     #[inline(always)]
-    fn ramin(self) -> f64 {
+    fn ramin(&self) -> f64 {
         self.cs.ramin
     }
     #[inline(always)]
-    fn rlmin(self) -> f64 {
+    fn rlmin(&self) -> f64 {
         self.cs.rlmin
     }
     #[inline(always)]
-    fn rthomo(self) -> f64 {
+    fn rthomo(&self) -> f64 {
         self.cs.rthomo
     }
     #[inline(always)]
-    fn rkooptau(self) -> f64 {
+    fn rkooptau(&self) -> f64 {
         self.cs.rkooptau
     }
     #[inline(always)]
-    fn rkoop1(self) -> f64 {
+    fn rkoop1(&self) -> f64 {
         self.cs.rkoop1
     }
     #[inline(always)]
-    fn rkoop2(self) -> f64 {
+    fn rkoop2(&self) -> f64 {
         self.cs.rkoop2
     }
     #[inline(always)]
-    fn zepsec(self) -> f64 {
+    fn zepsec(&self) -> f64 {
         self.cs.zepsec
     }
     #[inline(always)]
-    fn min_t_k(self) -> f64 {
+    fn min_t_k(&self) -> f64 {
         self.cs.min_t_k
     }
     #[inline(always)]
-    fn sigma_rhc_thresh(self) -> f64 {
+    fn sigma_rhc_thresh(&self) -> f64 {
         self.cs.sigma_rhc_thresh
     }
     #[inline(always)]
-    fn koop_blend_weight(self) -> f64 {
+    fn koop_blend_weight(&self) -> f64 {
         self.cs.koop_blend_weight
     }
     #[inline(always)]
-    fn tanh_offset_k(self) -> f64 {
+    fn tanh_offset_k(&self) -> f64 {
         self.cs.tanh_offset_k
     }
     #[inline(always)]
-    fn tanh_scale_k(self) -> f64 {
+    fn tanh_scale_k(&self) -> f64 {
         self.cs.tanh_scale_k
     }
     #[inline(always)]
-    fn env_cond_denom_factor(self) -> f64 {
+    fn env_cond_denom_factor(&self) -> f64 {
         self.cs.env_cond_denom_factor
     }
     #[inline(always)]
-    fn foealfa(self, t: f64) -> f64 {
+    fn foealfa(&self, t: f64) -> f64 {
         mixed_alpha_from_span(
             t,
             self.tc.t_ref(),
@@ -476,40 +315,39 @@ impl SupersatEnv for CustomSupersatEnv {
         )
     }
     #[inline(always)]
-    fn foeeliq(self, t: f64) -> f64 {
+    fn foeeliq(&self, t: f64) -> f64 {
         let ts = clamp_t_safe(t, self.mc);
         zew_from_alpha(ts, 1.0, self.tc, self.mc)
     }
     #[inline(always)]
-    fn foeew_water_ice(self, t: f64) -> f64 {
+    fn foeew_water_ice(&self, t: f64) -> f64 {
         let ts = clamp_t_safe(t, self.mc);
         let alpha = if t >= self.tc.t_ref() { 1.0 } else { 0.0 };
         zew_from_alpha(ts, alpha, self.tc, self.mc)
     }
     #[inline(always)]
-    fn foeewm(self, t: f64) -> f64 {
+    fn foeewm(&self, t: f64) -> f64 {
         let ts = clamp_t_safe(t, self.mc);
         zew_from_alpha(ts, self.foealfa(ts), self.tc, self.mc)
     }
     #[inline(always)]
-    fn foedem(self, t: f64) -> f64 {
+    fn foedem(&self, t: f64) -> f64 {
         let ts = clamp_t_safe(t, self.mc);
         foedem_from_alpha(ts, self.foealfa(ts), self.tc, self.mc)
     }
     #[inline(always)]
-    fn foeldcpm(self, t: f64) -> f64 {
+    fn foeldcpm(&self, t: f64) -> f64 {
         foeldcpm_from_alpha(self.foealfa(t), self.tc)
     }
 }
 
 #[inline]
-fn is_default_moist(mc: Option<&MoistThermoConstants>) -> bool {
-    mc.is_none_or(MoistThermoConstants::is_default)
-}
-
-#[inline]
-fn is_default_cloud_satadj(cs: Option<&CloudSatAdjConstants>) -> bool {
-    cs.is_none_or(CloudSatAdjConstants::is_default)
+fn default_custom_supersat_env() -> CustomSupersatEnv {
+    CustomSupersatEnv::new(
+        default_custom_thermo(),
+        default_custom_moist(),
+        DEFAULT_CLOUD_SATADJ_CONSTANTS,
+    )
 }
 
 #[inline]
@@ -518,25 +356,29 @@ fn resolve_custom_env(
     moist_constants: Option<&MoistThermoConstants>,
     cloud_constants: Option<&CloudSatAdjConstants>,
 ) -> Result<CustomSupersatEnv> {
+    let cs = match cloud_constants {
+        Some(c) if !c.is_default() => {
+            c.validate()?;
+            *c
+        }
+        _ => DEFAULT_CLOUD_SATADJ_CONSTANTS,
+    };
+    if constants.is_none_or(ThermodynamicConstants::is_effective_default)
+        && moist_constants.is_none_or(MoistThermoConstants::is_default)
+        && cs == DEFAULT_CLOUD_SATADJ_CONSTANTS
+    {
+        return Ok(default_custom_supersat_env());
+    }
     let tc = resolve_custom_thermo(constants)?;
     let mc = resolve_moist_with_thermo(tc, moist_constants)?;
-    let cs = cloud_constants.copied().unwrap_or_default();
-    cs.validate()?;
     Ok(CustomSupersatEnv::new(tc, mc, cs))
 }
 
 macro_rules! dispatch_supersat_env {
     ($constants:expr, $moist:expr, $cloud:expr, |$env:ident| $body:expr) => {{
-        if use_default_thermo($constants)
-            && is_default_moist($moist)
-            && is_default_cloud_satadj($cloud)
-        {
-            let $env = DefaultSupersatEnv;
-            $body
-        } else {
-            let $env = resolve_custom_env($constants, $moist, $cloud)?;
-            $body
-        }
+        let env_val = resolve_custom_env($constants, $moist, $cloud)?;
+        let $env = &env_val;
+        $body
     }};
 }
 
@@ -553,7 +395,7 @@ struct KoopMixedSat {
 }
 
 #[inline(always)]
-fn eval_koop_mixed_sat<E: SupersatEnv>(t: f64, inv_p: f64, env: E) -> KoopMixedSat {
+fn eval_koop_mixed_sat(t: f64, inv_p: f64, env: &CustomSupersatEnv) -> KoopMixedSat {
     let retv = env.retv();
     let zqmax = env.zqmax();
 
@@ -580,7 +422,7 @@ fn eval_koop_mixed_sat<E: SupersatEnv>(t: f64, inv_p: f64, env: E) -> KoopMixedS
 }
 
 #[inline(always)]
-fn qsatmixadj_core<E: SupersatEnv>(pt: f64, pq: f64, pp: f64, env: E) -> f64 {
+fn qsatmixadj_core(pt: f64, pq: f64, pp: f64, env: &CustomSupersatEnv) -> f64 {
     let mut zt = pt;
     let mut zq = pq;
     let zp_r = 1.0 / pp;
@@ -599,7 +441,7 @@ fn qsatmixadj_core<E: SupersatEnv>(pt: f64, pq: f64, pp: f64, env: E) -> f64 {
 }
 
 #[inline(always)]
-fn qsatwatadj_core<E: SupersatEnv>(pt: f64, pq: f64, pp: f64, env: E) -> f64 {
+fn qsatwatadj_core(pt: f64, pq: f64, pp: f64, env: &CustomSupersatEnv) -> f64 {
     let mut zt = pt;
     let mut zq = pq;
     let zp_r = 1.0 / pp;
@@ -692,7 +534,7 @@ pub struct SupersatCheckBatch<T: FullposFloat> {
 }
 
 #[inline(never)]
-fn cloud_supersatcheck_core<E: SupersatEnv>(
+fn cloud_supersatcheck_core(
     t: f64,
     q: f64,
     a: f64,
@@ -700,7 +542,7 @@ fn cloud_supersatcheck_core<E: SupersatEnv>(
     ps: f64,
     dt: f64,
     partition: SupersatPhasePartition,
-    env: E,
+    env: &CustomSupersatEnv,
 ) -> SupersatCheckPoint {
     if !t.is_finite()
         || !q.is_finite()
@@ -1188,7 +1030,7 @@ pub struct CloudSatAdjBatch<T: FullposFloat> {
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn cloud_satadj_level<E: SupersatEnv>(
+fn cloud_satadj_level(
     pap: f64,
     paph_top: f64,
     paph_bot: f64,
@@ -1211,7 +1053,7 @@ fn cloud_satadj_level<E: SupersatEnv>(
     ludeli_t: f64,
     vervel: f64,
     dt: f64,
-    env: E,
+    env: &CustomSupersatEnv,
 ) -> (f64, f64, f64, f64, f64) {
     let zdp = paph_bot - paph_top;
     if !pap.is_finite()
@@ -1858,7 +1700,7 @@ mod tests {
                 total_q_tend.abs() < 1.0e-18,
                 "water non-conservation: {total_q_tend}"
             );
-            let env = DefaultThermo;
+            let env = default_custom_thermo();
             let mse_tend = neg.ptend_loc_t[0]
                 - env.ralvdcp() * neg.ptend_loc_l[0]
                 - env.ralsdcp() * neg.ptend_loc_i[0];

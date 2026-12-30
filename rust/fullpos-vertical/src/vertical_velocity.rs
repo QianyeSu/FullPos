@@ -68,7 +68,7 @@ impl Default for VerticalVelocityConfig {
 }
 
 #[inline(always)]
-fn omega_to_w<C: ThermoConstSource>(omega: f64, p: f64, t: f64, q: Option<f64>, thermo: C) -> f64 {
+fn omega_to_w(omega: f64, p: f64, t: f64, q: Option<f64>, thermo: CustomThermo) -> f64 {
     if !omega.is_finite() || !t.is_finite() || !p.is_finite() || p <= 0.0 {
         return f64::NAN;
     }
@@ -2367,7 +2367,7 @@ fn eval_hybrid_half_dp_deta(ak: &[f64], bk: &[f64], nlev: usize, kh: usize, ps_j
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn eval_hybrid_half_val<C: ThermoConstSource>(
+fn eval_hybrid_half_val(
     hyb: &HybridGeom,
     config: VerticalVelocityConfig,
     kh_glob: usize,
@@ -2377,7 +2377,7 @@ fn eval_hybrid_half_val<C: ThermoConstSource>(
     dps_dt: f64,
     t_h: f64,
     q_kh: Option<f64>,
-    thermo: C,
+    thermo: CustomThermo,
 ) -> f64 {
     match config.output {
         VerticalVelocityOutput::Omega | VerticalVelocityOutput::W => {
