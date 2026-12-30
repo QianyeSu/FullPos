@@ -2326,12 +2326,7 @@ fn diagnose_wind_gust_core(
 /// Compute isobaric wet-bulb temperature `T_w` \[K\] at `(t [K], q [kg kg-1], p [Pa])`
 /// using OpenIFS `YOETHF` saturation vapor pressure and fast `ln`/`exp` (`<= 2 ULP`).
 #[inline]
-pub(crate) fn wet_bulb_temperature_with_tc<C: ThermoConstSource>(
-    t: f64,
-    q: f64,
-    p: f64,
-    thermo: C,
-) -> f64 {
+pub(crate) fn wet_bulb_temperature_with_tc(t: f64, q: f64, p: f64, thermo: CustomThermo) -> f64 {
     if !t.is_finite() || t <= 0.0 || !p.is_finite() || p <= 0.0 {
         return f64::NAN;
     }
@@ -4814,7 +4809,7 @@ fn diagnose_cloud_base_pressure_core(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::constants::DefaultThermo;
+    use crate::constants::default_custom_thermo;
     use crate::hydrostatic::{gpgeo, gphpre};
     use fullpos_core::constants::RG;
 
@@ -4876,7 +4871,7 @@ mod tests {
         let hp = gphpre(&ak, &bk, &sp).unwrap();
         let rgas: Vec<f64> = q
             .iter()
-            .map(|&qv| gprcp_point_with(qv, DefaultThermo).0)
+            .map(|&qv| gprcp_point_with(qv, default_custom_thermo()).0)
             .collect();
         let gp = gpgeo(&t, &rgas, &hp, &[zs[0] * RG]).unwrap();
         let z_full: Vec<f64> = gp.phi_full.iter().map(|&phi| phi / RG).collect();
@@ -5216,7 +5211,7 @@ mod tests {
         let tc = default_custom_thermo();
         for t in [120.0_f64, 140.0, 149.9] {
             for q in [0.0, 1.0e-12, 1.0e-7] {
-                let tw = wet_bulb_temperature_with_tc(t, q, 50000.0, DefaultThermo);
+                let tw = wet_bulb_temperature_with_tc(t, q, 50000.0, tc);
                 assert!(tw.is_finite() && tw > 0.0 && tw <= t);
             }
         }

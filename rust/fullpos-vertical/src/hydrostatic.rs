@@ -25,7 +25,7 @@ use fullpos_core::thermo::saturation_vapor_pressure_tetens;
 use fullpos_core::{FullposError, FullposFloat, Result};
 
 use crate::constants::{
-    resolve_custom_thermo, use_default_thermo, CustomThermo, DefaultThermo, ThermoConstSource,
+    default_custom_thermo, resolve_custom_thermo, CustomThermo, ThermoConstSource,
     ThermodynamicConstants,
 };
 pub(crate) use crate::pp_chain::should_parallelize;
@@ -1015,7 +1015,7 @@ pub fn gpgeo(
 }
 
 #[inline]
-pub(crate) fn gprcp_point_with<C: ThermoConstSource>(q: f64, tc: C) -> (f64, f64, f64) {
+pub(crate) fn gprcp_point_with(q: f64, tc: CustomThermo) -> (f64, f64, f64) {
     tc.gprcp_point(q)
 }
 
@@ -1926,7 +1926,7 @@ pub use fullpos_core::thermo::{
 /// Single-point OpenIFS CY49R1 `GPRH` relative humidity (fractional) and saturation vapor pressure \[Pa\].
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn gprh_point_with<C: ThermoConstSource>(
+pub(crate) fn gprh_point_with(
     temperature: f64,
     specific_humidity: f64,
     pressure: f64,
@@ -1934,7 +1934,7 @@ pub(crate) fn gprh_point_with<C: ThermoConstSource>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: C,
+    tc: &CustomThermo,
 ) -> (f64, f64) {
     let es = saturation_vapor_pressure_tetens(
         temperature,
@@ -1974,7 +1974,7 @@ pub(crate) fn gprh_point(
         clip,
         rh_min,
         rh_max,
-        DefaultThermo,
+        &default_custom_thermo(),
     )
 }
 
@@ -2128,7 +2128,7 @@ pub fn gprh_hybrid_with_constants<T: FullposFloat>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn run_gprh_tile<C: ThermoConstSource>(
+fn run_gprh_tile(
     temperature: FloatSlice<'_>,
     specific_humidity: FloatSlice<'_>,
     p_mode: GprhPressure<'_>,
@@ -2137,7 +2137,7 @@ fn run_gprh_tile<C: ThermoConstSource>(
     clip: bool,
     rh_min: f64,
     rh_max: f64,
-    tc: C,
+    tc: &CustomThermo,
     col_start: usize,
     mut out_chunk: FloatOutSlice<'_>,
 ) -> Result<()> {
@@ -2296,40 +2296,22 @@ fn gprh_unified_impl(
     let mut out = FloatOutBuf::zeros(total, temperature.is_f32());
     let par = should_parallelize(total);
     let rh_tile = fullpos_core::runtime_config::rh_tile_cols();
-    if use_default_thermo(constants) {
-        out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
-            run_gprh_tile(
-                temperature,
-                specific_humidity,
-                p_mode,
-                nlev,
-                water_only,
-                clip,
-                rh_min,
-                rh_max,
-                DefaultThermo,
-                tile_idx * rh_tile,
-                chunk,
-            )
-        })?;
-    } else {
-        let tc = resolve_custom_thermo(constants)?;
-        out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
-            run_gprh_tile(
-                temperature,
-                specific_humidity,
-                p_mode,
-                nlev,
-                water_only,
-                clip,
-                rh_min,
-                rh_max,
-                tc,
-                tile_idx * rh_tile,
-                chunk,
-            )
-        })?;
-    }
+    let tc = resolve_custom_thermo(constants)?;
+    out.for_each_chunk_mut(rh_tile * nlev, par, |tile_idx, chunk| {
+        run_gprh_tile(
+            temperature,
+            specific_humidity,
+            p_mode,
+            nlev,
+            water_only,
+            clip,
+            rh_min,
+            rh_max,
+            &tc,
+            tile_idx * rh_tile,
+            chunk,
+        )
+    })?;
 
     Ok(out)
 }

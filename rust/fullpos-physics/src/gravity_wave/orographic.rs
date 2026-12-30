@@ -2,7 +2,7 @@
 //! and low-level flow blocking kernels (`gwsetup.F90`, `gwprofil.F90`, `gwdrag.F90`).
 
 use fullpos_core::streaming::par_for_each_vec_with_scratch;
-use fullpos_core::thermo_constants::{ThermoConstSource, ThermodynamicConstants};
+use fullpos_core::thermo_constants::{CustomThermo, ThermoConstSource, ThermodynamicConstants};
 use fullpos_core::{
     gather_level_major_tile_f64, split_col_tiles, ColTileMut, FullposError, FullposFloat, Result,
 };
@@ -13,7 +13,7 @@ use crate::execution::{validate_top_down_field, validate_top_down_fields, Vertic
 use super::{
     column_has_finite_levels, column_has_finite_scalars, column_slices_are_finite, dispatch_gwd,
     dry_brunt_vaisala_sq_from_dp, gwd_levels_from_col, half_level_rho, verify_all_lens, verify_len,
-    verify_nlev_min, GravityWaveConstSource, GravityWaveConstants, GwdLevels,
+    verify_nlev_min, CustomGravityWave, GravityWaveConstSource, GravityWaveConstants, GwdLevels,
 };
 
 /// Minimum vertical levels required by `GWSETUP` (`ILEVH = nlev / 3`, `k in 1..nlev - 1`).
@@ -263,7 +263,7 @@ fn find_orog_level(geom: &[f64], nlev: usize, ilevh: usize, h_thresh: f64, inv_2
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gwsetup_col<C: ThermoConstSource, G: GravityWaveConstSource>(
+fn gwsetup_col(
     p_h: &[f64],
     p: &[f64],
     u: &[f64],
@@ -276,8 +276,8 @@ fn gwsetup_col<C: ThermoConstSource, G: GravityWaveConstSource>(
     ldgwd: bool,
     nktopg: usize,
     nlev: usize,
-    tc: C,
-    gc: G,
+    tc: &CustomThermo,
+    gc: &CustomGravityWave,
     sc: &mut SsoColScratch,
 ) -> SsoSetupScalars {
     sc.reset();
@@ -466,7 +466,7 @@ fn gwsetup_col<C: ThermoConstSource, G: GravityWaveConstSource>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn gwprofil_col<G: GravityWaveConstSource>(
+fn gwprofil_col(
     p_h: &[f64],
     rho: &[f64],
     stab: &[f64],
@@ -481,7 +481,7 @@ fn gwprofil_col<G: GravityWaveConstSource>(
     kkenvh: usize,
     kknu2: usize,
     nlev: usize,
-    gc: G,
+    gc: &CustomGravityWave,
 ) {
     let zkdrag = gc.zkdrag();
     let grcrit = gc.grcrit();

@@ -14,8 +14,7 @@ use std::sync::OnceLock;
 use fullpos_core::fast_math::{fast_exp_f64, fast_ln_f64};
 use fullpos_core::streaming::par_chunks_mut_3;
 use fullpos_core::thermo_constants::{
-    resolve_custom_thermo, use_default_thermo, DefaultThermo, ThermoConstSource,
-    ThermodynamicConstants,
+    resolve_custom_thermo, CustomThermo, ThermoConstSource, ThermodynamicConstants,
 };
 use fullpos_core::{
     clamp_max_nan, clamp_min_nan, clamp_nan, max_nan, min_nan, FullposError, FullposFloat, Result,
@@ -370,118 +369,21 @@ impl SurfaceLayerConstants {
 }
 
 // ---------------------------------------------------------------------------
-// Zero-overhead SurfaceConstSource monomorphization (`DefaultSurface` vs `CustomSurface`)
+// Precomputed CustomSurface constant bundle
 // ---------------------------------------------------------------------------
-
-trait SurfaceConstSource: Copy + Sync {
-    fn kappa(self) -> f64;
-    fn kappa_sq(self) -> f64;
-    fn charnock(self) -> f64;
-    fn repdu2(self) -> f64;
-    fn repust(self) -> f64;
-    fn rnum(self) -> f64;
-    fn rnuh(self) -> f64;
-    fn rnuq(self) -> f64;
-    fn pbl_height_m(self) -> f64;
-    fn rcdhalf(self) -> f64;
-    fn rchba(self) -> f64;
-    fn rchbb(self) -> f64;
-    fn rchbd(self) -> f64;
-    fn rchb23a(self) -> f64;
-    fn rchbcd(self) -> f64;
-    fn rchbbcd(self) -> f64;
-    fn rchbhdl(self) -> f64;
-    fn rcheta(self) -> f64;
-    fn rchetb(self) -> f64;
-    fn z0hq_min(self) -> f64;
-    fn zcdfc(self) -> f64;
-    fn knmi_zscale(self) -> f64;
-    fn knmi_zlimval(self) -> f64;
-    fn ocean_rho_a(self) -> f64;
-    fn ocean_kw(self) -> f64;
-    fn ocean_csa(self) -> f64;
-    fn ocean_dzc(self) -> f64;
-    fn ocean_nu_profile(self) -> f64;
-    fn zroadrw(self) -> f64;
-    fn zroc(self) -> f64;
-    fn zfi(self) -> f64;
-    fn zcsah(self) -> f64;
-    fn zcon3_no_g(self) -> f64;
-    fn zcon4(self) -> f64;
-    fn zcon5(self) -> f64;
-    fn ocean_t0_k(self) -> f64;
-    fn ocean_nuw_c0(self) -> f64;
-    fn ocean_nuw_c1(self) -> f64;
-    fn ocean_nuw_c2(self) -> f64;
-    fn ocean_zeps(self) -> f64;
-    fn ocean_alpha_min(self) -> f64;
-    fn ocean_alpha_coeff(self) -> f64;
-    fn ocean_alpha_exp(self) -> f64;
-    fn ocean_alpha_offset_k(self) -> f64;
-}
 
 macro_rules! impl_surface_getters {
     ($ty:ty, $self:ident => { $($name:ident => $expr:expr),+ $(,)? }) => {
-        impl SurfaceConstSource for $ty {
+        impl $ty {
             $(
                 #[inline(always)]
-                fn $name($self) -> f64 {
+                fn $name(&$self) -> f64 {
                     $expr
                 }
             )+
         }
     };
 }
-
-#[derive(Debug, Clone, Copy)]
-struct DefaultSurface;
-
-impl_surface_getters!(DefaultSurface, self => {
-    kappa => RKAP,
-    kappa_sq => RKAP * RKAP,
-    charnock => RCHAR,
-    repdu2 => REPDU2,
-    repust => REPUST,
-    rnum => RNUM,
-    rnuh => RNUH,
-    rnuq => RNUQ,
-    pbl_height_m => RPARZI,
-    rcdhalf => RCDHALF,
-    rchba => RCHBA,
-    rchbb => RCHBB,
-    rchbd => RCHBD,
-    rchb23a => RCHB23A,
-    rchbcd => RCHBCD,
-    rchbbcd => RCHBBCD,
-    rchbhdl => RCHBHDL,
-    rcheta => RCHETA,
-    rchetb => RCHETB,
-    z0hq_min => DEFAULT_Z0HQ_MIN,
-    zcdfc => DEFAULT_ZCDFC,
-    knmi_zscale => DEFAULT_KNMI_ZSCALE,
-    knmi_zlimval => DEFAULT_KNMI_ZLIMVAL,
-    ocean_rho_a => DEFAULT_OCEAN_RHO_A,
-    ocean_kw => DEFAULT_OCEAN_KW,
-    ocean_csa => DEFAULT_OCEAN_CSA,
-    ocean_dzc => DEFAULT_OCEAN_DZC,
-    ocean_nu_profile => DEFAULT_OCEAN_NU_PROFILE,
-    zroadrw => DEFAULT_ZROADRW,
-    zroc => DEFAULT_ZROC,
-    zfi => DEFAULT_OCEAN_ZFI,
-    zcsah => DEFAULT_ZCSAH,
-    zcon3_no_g => DEFAULT_ZCON3_NO_G,
-    zcon4 => DEFAULT_ZCON4,
-    zcon5 => DEFAULT_ZCON5,
-    ocean_t0_k => DEFAULT_OCEAN_T0_K,
-    ocean_nuw_c0 => DEFAULT_OCEAN_NUW_C0,
-    ocean_nuw_c1 => DEFAULT_OCEAN_NUW_C1,
-    ocean_nuw_c2 => DEFAULT_OCEAN_NUW_C2,
-    ocean_zeps => DEFAULT_OCEAN_ZEPS,
-    ocean_alpha_min => DEFAULT_OCEAN_ALPHA_MIN,
-    ocean_alpha_coeff => DEFAULT_OCEAN_ALPHA_COEFF,
-    ocean_alpha_exp => DEFAULT_OCEAN_ALPHA_EXP,
-    ocean_alpha_offset_k => DEFAULT_OCEAN_ALPHA_OFFSET_K,
-});
 
 #[derive(Debug, Clone, Copy)]
 struct CustomSurface {
@@ -600,28 +502,47 @@ fn use_default_surface(surface_constants: Option<&SurfaceLayerConstants>) -> boo
 }
 
 #[inline]
+fn default_custom_surface() -> &'static CustomSurface {
+    static DEFAULT: OnceLock<CustomSurface> = OnceLock::new();
+    DEFAULT.get_or_init(|| CustomSurface {
+        s: SurfaceLayerConstants::default(),
+        kappa_sq: RKAP * RKAP,
+        rnum: RNUM,
+        rnuh: RNUH,
+        rnuq: RNUQ,
+        rchb23a: RCHB23A,
+        rchbcd: RCHBCD,
+        rchbbcd: RCHBBCD,
+        zroadrw: DEFAULT_ZROADRW,
+        zroc: DEFAULT_ZROC,
+        zfi: DEFAULT_OCEAN_ZFI,
+        zcsah: DEFAULT_ZCSAH,
+        zcon3_no_g: DEFAULT_ZCON3_NO_G,
+        zcon4: DEFAULT_ZCON4,
+        zcon5: DEFAULT_ZCON5,
+    })
+}
+
+#[inline]
 fn resolve_custom_surface(
     surface_constants: Option<&SurfaceLayerConstants>,
 ) -> Result<CustomSurface> {
+    if use_default_surface(surface_constants) {
+        return Ok(*default_custom_surface());
+    }
     let sc = surface_constants.copied().unwrap_or_default();
     CustomSurface::new(sc)
 }
 
 macro_rules! dispatch_point_surface {
     ($constants:expr, $surface_constants:expr, |$tc:ident, $sc:ident| $body:expr) => {{
-        if use_default_thermo($constants) && use_default_surface($surface_constants) {
-            let $tc = DefaultThermo;
-            let $sc = DefaultSurface;
-            $body
-        } else {
-            let tc_val = resolve_custom_thermo($constants)
-                .expect("ThermodynamicConstants must be finite and positive");
-            let sc_val = resolve_custom_surface($surface_constants)
-                .expect("SurfaceLayerConstants must be finite and valid");
-            let $tc = tc_val;
-            let $sc = sc_val;
-            $body
-        }
+        let tc_val = resolve_custom_thermo($constants)
+            .expect("ThermodynamicConstants must be finite and positive");
+        let sc_val = resolve_custom_surface($surface_constants)
+            .expect("SurfaceLayerConstants must be finite and valid");
+        let $tc = &tc_val;
+        let $sc = &sc_val;
+        $body
     }};
 }
 
@@ -717,13 +638,13 @@ fn psi_h_unstable_with_rcdhalf(zeta: f64, rcdhalf: f64) -> f64 {
 }
 
 #[inline(always)]
-fn psi_m_stable_with_sc<S: SurfaceConstSource>(zeta: f64, sc: S) -> f64 {
+fn psi_m_stable_with_sc(zeta: f64, sc: &CustomSurface) -> f64 {
     let z = clamp_min_nan(zeta, 0.0);
     -sc.rchbb() * (z - sc.rchbcd()) * fast_exp_f64(-sc.rchbd() * z) - sc.rchba() * z - sc.rchbbcd()
 }
 
 #[inline(always)]
-fn psi_h_stable_with_sc<S: SurfaceConstSource>(zeta: f64, sc: S) -> f64 {
+fn psi_h_stable_with_sc(zeta: f64, sc: &CustomSurface) -> f64 {
     let z = clamp_min_nan(zeta, 0.0);
     let t = 1.0 + sc.rchb23a() * z;
     -sc.rchbb() * (z - sc.rchbcd()) * fast_exp_f64(-sc.rchbd() * z) - t * t.sqrt() - sc.rchbbcd()
@@ -731,7 +652,7 @@ fn psi_h_stable_with_sc<S: SurfaceConstSource>(zeta: f64, sc: S) -> f64 {
 }
 
 #[inline(always)]
-fn psi_m_with_sc<S: SurfaceConstSource>(zeta: f64, sc: S) -> f64 {
+fn psi_m_with_sc(zeta: f64, sc: &CustomSurface) -> f64 {
     if zeta > 0.0 {
         psi_m_stable_with_sc(zeta, sc)
     } else {
@@ -740,7 +661,7 @@ fn psi_m_with_sc<S: SurfaceConstSource>(zeta: f64, sc: S) -> f64 {
 }
 
 #[inline(always)]
-fn psi_h_with_sc<S: SurfaceConstSource>(zeta: f64, sc: S) -> f64 {
+fn psi_h_with_sc(zeta: f64, sc: &CustomSurface) -> f64 {
     if zeta > 0.0 {
         psi_h_stable_with_sc(zeta, sc)
     } else {
@@ -763,25 +684,25 @@ pub fn psi_h_unstable(zeta: f64) -> f64 {
 /// Stable integrated momentum stability function `PSIMS(zeta)` (`fcsvdfs.h`).
 #[inline]
 pub fn psi_m_stable(zeta: f64) -> f64 {
-    psi_m_stable_with_sc(zeta, DefaultSurface)
+    psi_m_stable_with_sc(zeta, default_custom_surface())
 }
 
 /// Stable integrated heat/moisture stability function `PSIHS(zeta)` (`fcsvdfs.h`).
 #[inline]
 pub fn psi_h_stable(zeta: f64) -> f64 {
-    psi_h_stable_with_sc(zeta, DefaultSurface)
+    psi_h_stable_with_sc(zeta, default_custom_surface())
 }
 
 /// Integrated momentum stability function `\Psi_m(zeta)` (`fcsvdfs.h`).
 #[inline]
 pub fn psi_m(zeta: f64) -> f64 {
-    psi_m_with_sc(zeta, DefaultSurface)
+    psi_m_with_sc(zeta, default_custom_surface())
 }
 
 /// Integrated heat/moisture stability function `\Psi_h(zeta)` (`fcsvdfs.h`).
 #[inline]
 pub fn psi_h(zeta: f64) -> f64 {
-    psi_h_with_sc(zeta, DefaultSurface)
+    psi_h_with_sc(zeta, default_custom_surface())
 }
 
 /// Gradient momentum stability function `\Phi_m(zeta)` (`fcsvdfs.h`).
@@ -894,15 +815,11 @@ fn ritbl_zeta_from_ri_with_sc(rib: f64, rcheta: f64, rchetb: f64) -> f64 {
 
 macro_rules! dispatch_surface {
     ($constants:expr, $surface_constants:expr, |$tc:ident, $sc:ident| $body:expr) => {{
-        if use_default_thermo($constants) && use_default_surface($surface_constants) {
-            let $tc = DefaultThermo;
-            let $sc = DefaultSurface;
-            $body
-        } else {
-            let $tc = resolve_custom_thermo($constants)?;
-            let $sc = resolve_custom_surface($surface_constants)?;
-            $body
-        }
+        let tc_val = resolve_custom_thermo($constants)?;
+        let sc_val = resolve_custom_surface($surface_constants)?;
+        let $tc = &tc_val;
+        let $sc = &sc_val;
+        $body
     }};
 }
 
@@ -947,13 +864,13 @@ fn pznsea_scalar(z0_hq: f64, z0_nu: f64, z0hq_min: f64) -> f64 {
 }
 
 #[inline(always)]
-fn sea_roughness_with_g<S: SurfaceConstSource>(
+fn sea_roughness_with_g(
     u_star: f64,
     charnock: Option<f64>,
     sea_state_heat: bool,
     charnock_hq: Option<f64>,
     g: f64,
-    sc: S,
+    sc: &CustomSurface,
 ) -> (f64, f64, f64) {
     let eff_charnock = charnock.unwrap_or_else(|| sc.charnock());
     let u_eff = clamp_min_nan(u_star, sc.repust());
@@ -1234,7 +1151,7 @@ pub struct MoninObukhovFluxBatch<T> {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn monin_obukhov_from_fluxes_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
+fn monin_obukhov_from_fluxes_with_thermo(
     sshf: f64,
     slhf: f64,
     ewss: f64,
@@ -1244,8 +1161,8 @@ fn monin_obukhov_from_fluxes_with_thermo<C: ThermoConstSource, S: SurfaceConstSo
     ps: f64,
     z_m: f64,
     cfg: &MoninObukhovFluxConfig,
-    thermo: C,
-    sc: S,
+    thermo: &CustomThermo,
+    sc: &CustomSurface,
 ) -> MoninObukhovFluxResult {
     let g = thermo.g();
     let rho = ps / (t_ref * thermo.r_moist(q_ref));
@@ -1634,7 +1551,7 @@ pub struct MoninObukhovProfileBatch<T> {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn vexcs_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
+fn vexcs_with_thermo(
     u: f64,
     v: f64,
     t: f64,
@@ -1652,8 +1569,8 @@ fn vexcs_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     vcurr: f64,
     init_zdl: Option<f64>,
     cfg: &MoninObukhovProfileConfig,
-    thermo: C,
-    sc: S,
+    thermo: &CustomThermo,
+    sc: &CustomSurface,
 ) -> MoninObukhovProfileResult {
     // Non-positive pressure, temperature or roughness lengths make the log-profile solve
     // undefined; return an all-`NaN` state instead of a partially finite one. Non-finite
@@ -2177,7 +2094,7 @@ pub struct ScreenLevelBatch<T> {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
+fn sppcfl_with_thermo(
     u: f64,
     v: f64,
     q: f64,
@@ -2200,8 +2117,8 @@ fn sppcfl_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     r2es: f64,
     r3les: f64,
     r4les: f64,
-    thermo: C,
-    sc: S,
+    thermo: &CustomThermo,
+    sc: &CustomSurface,
 ) -> ScreenLevelState {
     const Z10M: f64 = 10.0;
     const Z2M: f64 = 2.0;
@@ -2350,8 +2267,8 @@ pub fn sppcfl_point_with_surface_constants(
             .expect("MoistThermoConstants must be finite and valid");
     }
     dispatch_point_surface!(constants, surface_constants, |tc, sc| {
-        let (r3les, r4les) = resolve_liquid_tetens(tc, moist_constants);
-        let r2es = resolve_liquid_r2es(tc, moist_constants);
+        let (r3les, r4les) = resolve_liquid_tetens(*tc, moist_constants);
+        let r2es = resolve_liquid_r2es(*tc, moist_constants);
         sppcfl_with_thermo(
             u, v, q, geomlev, cpts, cptgzlev, ps, z0m, zdl_wind, z0ms, z0h, z0q, zdl, qsa, pblend,
             fblend, ucurr, vcurr, lwind, r2es, r3les, r4les, tc, sc,
@@ -2477,8 +2394,8 @@ pub fn diagnose_screen_level_batch_with_surface_constants<T: FullposFloat>(
             });
         }
         let g = thermo.g();
-        let (r3les, r4les) = resolve_liquid_tetens(thermo, moist_opt.as_ref());
-        let r2es = resolve_liquid_r2es(thermo, moist_opt.as_ref());
+        let (r3les, r4les) = resolve_liquid_tetens(*thermo, moist_opt.as_ref());
+        let r2es = resolve_liquid_r2es(*thermo, moist_opt.as_ref());
         let (par, tile_cols) = adaptive_tile_plan(n, n);
 
         let mut it_u10 = u10.chunks_mut(tile_cols);
@@ -2698,7 +2615,7 @@ pub struct OceanSkinBatch<T> {
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
+fn voskin_with_thermo(
     ssr: f64,
     slr: f64,
     sshf: f64,
@@ -2712,8 +2629,8 @@ fn voskin_with_thermo<C: ThermoConstSource, S: SurfaceConstSource>(
     u_stokes: f64,
     v_stokes: f64,
     cfg: &OceanSkinConfig,
-    thermo: C,
-    sc: S,
+    thermo: &CustomThermo,
+    sc: &CustomSurface,
 ) -> OceanSkinState {
     let zroa = sc.ocean_rho_a();
     let zkw = sc.ocean_kw();
