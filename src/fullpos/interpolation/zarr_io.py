@@ -25,7 +25,8 @@ import sys
 import tempfile
 import uuid
 import warnings
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -183,28 +184,55 @@ def _probe_rust_cache_bytes() -> int:
     return 0
 
 
+def _read_rayon_env_threads() -> int | None:
+    raw = os.environ.get("RAYON_NUM_THREADS")
+    if raw is None:
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    try:
+        parsed = int(trimmed)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
 @contextlib.contextmanager
 def _plan_execution_context(
     plan: StreamRegridPlan | None,
     num_threads: int | None = None,
+    *,
+    single_process: bool = True,
 ) -> Iterator[None]:
-    """Apply ``plan`` budget/vertical-chunk/thread limits for single-process execution.
+    """Apply ``plan`` budget/vertical-chunk/thread limits for streaming execution.
 
-    Even when ``plan.num_workers > 1`` is not spawned across multiple OS
-    processes, single-process execution applies ``plan.rayon_threads_per_worker``
-    (unless an explicit ``num_threads`` or caller thread cap overrides it) and
-    forwards ``plan.vertical_chunk_levels`` via :class:`resource_budget`.
+    Standalone single-process callers apply ``plan.single_process_rayon_threads``
+    (recovering all allocated logical CPUs when ``plan.num_workers > 1`` without
+    an external worker pool) while honoring explicit ``num_threads``, active outer
+    ``scoped_threads`` / ``resource_budget``, ``FULLPOS_NUM_THREADS``, and
+    ``RAYON_NUM_THREADS``. Multi-process callers (``single_process=False``) apply
+    ``plan.rayon_threads_per_worker``.
     """
     caller_threads = active_num_threads(num_threads)
     if plan is None:
         with scoped_threads(caller_threads):
             yield
         return
-    eff_threads = (
-        caller_threads
-        if caller_threads is not None
-        else max(1, int(plan.rayon_threads_per_worker))
-    )
+    if caller_threads is not None:
+        eff_threads = caller_threads
+    elif single_process:
+        plan_threads = int(
+            getattr(plan, "single_process_rayon_threads", None)
+            or plan.rayon_threads_per_worker
+        )
+        rayon_env = _read_rayon_env_threads()
+        eff_threads = max(
+            1,
+            min(plan_threads, rayon_env) if rayon_env is not None else plan_threads,
+        )
+    else:
+        eff_threads = max(1, int(plan.rayon_threads_per_worker))
     with resource_budget(plan), scoped_threads(eff_threads):
         yield
 
@@ -587,6 +615,8 @@ class StreamRegridPlan:
     governor_history: list[dict[str, Any]] = field(default_factory=list)
     num_workers: int = 1
     rayon_threads_per_worker: int = 1
+    single_process_rayon_threads: int = 1
+    prefetch_buffers: int = 1
     extra_private_bytes: int = 0
     shared_mmap_bytes: int = 0
     rust_cache_bytes: int = 0
@@ -3337,11 +3367,11 @@ def _stream_in_memory(
 ) -> xr.DataArray | xr.Dataset:
     """Execute bounded chunk streaming in memory when ``output_store is None``.
 
-    Applies ``plan.vertical_chunk_levels`` and ``plan.rayon_threads_per_worker``
-    (via :func:`resource_budget` and :func:`scoped_threads`, even when
-    ``plan.num_workers > 1`` in single-process mode) and runs the closed-loop
-    RSS governor (`adjust_batch_window`) for both ``vertical_fn is None`` and
-    ``vertical_fn is not None`` eager batches.
+    Applies ``plan.vertical_chunk_levels`` and ``plan.single_process_rayon_threads``
+    (via :func:`resource_budget` and :func:`scoped_threads`, honoring explicit
+    ``num_threads``, outer ``scoped_threads``, and ``RAYON_NUM_THREADS``) and runs
+    the closed-loop RSS governor (`adjust_batch_window`) for both
+    ``vertical_fn is None`` and ``vertical_fn is not None`` eager batches.
     """
     from .regridder import _is_dask_xarray
 
@@ -3894,6 +3924,13 @@ def _compute_stream_plan(
         per_plane_bytes=int(raw_plan["per_plane_bytes"]),
         num_workers=int(raw_plan["num_workers"]),
         rayon_threads_per_worker=int(raw_plan["rayon_threads_per_worker"]),
+        single_process_rayon_threads=int(
+            raw_plan.get(
+                "single_process_rayon_threads",
+                raw_plan["rayon_threads_per_worker"],
+            )
+        ),
+        prefetch_buffers=int(raw_plan.get("prefetch_buffers", eff_prefetch)),
         extra_private_bytes=int(raw_plan["extra_private_bytes"]),
         shared_mmap_bytes=int(raw_plan.get("shared_mmap_bytes", eff_shared_mmap)),
         rust_cache_bytes=eff_rust_cache_bytes,
@@ -3980,10 +4017,11 @@ def _stream_to_zarr_direct(
 ) -> xr.Dataset:
     """Execute single-pass (direct or Zarr v3 sharded) streaming into ``target_info``.
 
-    Applies ``plan.vertical_chunk_levels`` and ``plan.rayon_threads_per_worker``
-    (via :func:`resource_budget` and :func:`scoped_threads`, even when
-    ``plan.num_workers > 1`` in single-process mode) around all horizontal
-    regridding and ``vertical_fn`` stages.
+    Applies ``plan.vertical_chunk_levels`` and ``plan.single_process_rayon_threads``
+    (via :func:`resource_budget` and :func:`scoped_threads`, honoring explicit
+    ``num_threads``, outer ``scoped_threads``, and ``RAYON_NUM_THREADS``) around
+    all horizontal regridding and ``vertical_fn`` stages, overlapping slab reads,
+    main-thread Rayon compute, and ordered write-behind within ``plan.budget_bytes``.
     """
     src_ds = ctx.src_ds
     rg = ctx.rg
@@ -4022,7 +4060,11 @@ def _stream_to_zarr_direct(
         nonempty_set = set(nonempty_dims)
         stream_chunk_map = {d: int(batch_size_map.get(d, 1)) for d in stream_dims}
 
-        def _run_governed_loop(on_region):
+        def _run_governed_loop(
+            read_region: Callable[[dict[str, slice]], Any],
+            compute_region: Callable[[Any], xr.Dataset | None],
+            write_region: Callable[[xr.Dataset, dict[str, slice]], None],
+        ) -> None:
             if not nonempty_dims:
                 return
             rs_planner = _import_rs_planner()
@@ -4060,6 +4102,8 @@ def _stream_to_zarr_direct(
                 if plan.pareto_cap_bytes > 0
                 else int(plan.budget_bytes)
             )
+            plan_prefetch = max(1, int(getattr(plan, "prefetch_buffers", 1)))
+            budget_bytes = max(1, int(plan.budget_bytes))
             peak_rss_box = [0]
             min_avail_box = [0]
 
@@ -4073,47 +4117,214 @@ def _stream_to_zarr_direct(
                     av if min_avail_box[0] == 0 else min(min_avail_box[0], av)
                 )
 
+            def _is_single_slab(batch: Sequence[int]) -> bool:
+                return all(
+                    max(1, int(b)) >= int(sz)
+                    for b, sz in zip(batch, nonempty_shape, strict=False)
+                )
+
+            def _pipeline_enabled(batch: Sequence[int], shrunk: bool) -> bool:
+                if _is_single_slab(batch):
+                    return False
+                slab_ws = max(1, int(np.prod(batch)) * per_plane)
+                if plan_prefetch == 1:
+                    return (not shrunk) and (2 * slab_ws <= budget_bytes)
+                return (not shrunk) and (slab_ws <= budget_bytes)
+
             dim0_len = nonempty_shape[0]
             start0 = 0
-            while start0 < dim0_len:
-                peak_rss_box[0] = 0
-                min_avail_box[0] = 0
-                step0 = min(max(1, cur_batch[0]), dim0_len - start0)
-                sl0 = slice(start0, start0 + step0)
-                if len(nonempty_dims) == 1:
-                    tail_iter = ((),)
-                else:
-                    tail_iter = _iter_dim_slices(
-                        nonempty_shape[1:], tuple(cur_batch[1:])
-                    )
+            shrunk_under_pressure = False
+            read_exec: ThreadPoolExecutor | None = None
+            write_exec: ThreadPoolExecutor | None = None
+            read_fut: Future[Any] | None = None
+            read_fut_region: dict[str, slice] | None = None
+            pending_write: Future[None] | None = None
 
-                for tail_slices in tail_iter:
-                    region_dict = dict(
-                        zip(nonempty_dims, (sl0, *tail_slices), strict=False)
+            def _ensure_executors() -> tuple[ThreadPoolExecutor, ThreadPoolExecutor]:
+                nonlocal read_exec, write_exec
+                if read_exec is None:
+                    read_exec = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="fullpos-zarr-read"
                     )
-                    on_region(region_dict, _sample_peak)
+                if write_exec is None:
+                    write_exec = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="fullpos-zarr-write"
+                    )
+                return read_exec, write_exec
 
-                start0 += step0
-                if start0 < dim0_len and enable_governor:
-                    if peak_rss_box[0] == 0:
-                        _sample_peak()
-                    cur_est_ws = max(1, int(np.prod(cur_batch)) * per_plane)
-                    next_batch = _step_rss_governor(
-                        rs_planner,
-                        plan,
-                        cur_batch=cur_batch,
-                        align_chunks=align_chunks,
-                        outer_shape=list(nonempty_shape),
-                        baseline_rss=baseline_rss,
-                        current_rss=peak_rss_box[0],
-                        available_bytes=min_avail_box[0],
-                        cur_est_ws=cur_est_ws,
-                        allow_coalesce=allow_coalesce,
-                        pareto_cap=pareto_cap,
-                        step_start=start0,
+            def _drain_pending(*, suppress_errors: bool = False) -> None:
+                nonlocal read_fut, read_fut_region, pending_write
+                write_err: BaseException | None = None
+                if pending_write is not None:
+                    fut_w = pending_write
+                    pending_write = None
+                    try:
+                        fut_w.result()
+                    except BaseException as exc:
+                        if not suppress_errors:
+                            write_err = exc
+                if read_fut is not None:
+                    fut_r = read_fut
+                    read_fut = None
+                    read_fut_region = None
+                    if suppress_errors or write_err is not None:
+                        fut_r.cancel()
+                        with contextlib.suppress(BaseException):
+                            fut_r.result()
+                    else:
+                        fut_r.result()
+                if write_err is not None:
+                    raise write_err
+
+            try:
+                while start0 < dim0_len:
+                    peak_rss_box[0] = 0
+                    min_avail_box[0] = 0
+                    step0 = min(max(1, cur_batch[0]), dim0_len - start0)
+                    sl0 = slice(start0, start0 + step0)
+                    tail_list: list[tuple[slice, ...]] = (
+                        [()]
+                        if len(nonempty_dims) == 1
+                        else list(
+                            _iter_dim_slices(nonempty_shape[1:], tuple(cur_batch[1:]))
+                        )
                     )
-                    if next_batch is not None:
-                        cur_batch = next_batch
+                    use_pipeline = _pipeline_enabled(cur_batch, shrunk_under_pressure)
+                    if not use_pipeline:
+                        _drain_pending()
+                        for tail_slices in tail_list:
+                            region_dict = dict(
+                                zip(nonempty_dims, (sl0, *tail_slices), strict=False)
+                            )
+                            loaded = read_region(region_dict)
+                            chunk_out = compute_region(loaded)
+                            del loaded
+                            if chunk_out is not None:
+                                write_region(chunk_out, region_dict)
+                                _sample_peak()
+                                del chunk_out
+                    else:
+                        r_exec, w_exec = _ensure_executors()
+                        n_tails = len(tail_list)
+                        for idx, tail_slices in enumerate(tail_list):
+                            region_dict = dict(
+                                zip(nonempty_dims, (sl0, *tail_slices), strict=False)
+                            )
+                            if idx + 1 < n_tails:
+                                next_region: dict[str, slice] | None = dict(
+                                    zip(
+                                        nonempty_dims,
+                                        (sl0, *tail_list[idx + 1]),
+                                        strict=False,
+                                    )
+                                )
+                            elif start0 + step0 < dim0_len:
+                                next_start0 = start0 + step0
+                                next_step0 = min(
+                                    max(1, cur_batch[0]), dim0_len - next_start0
+                                )
+                                next_sl0 = slice(next_start0, next_start0 + next_step0)
+                                next_tail0: tuple[slice, ...] = (
+                                    ()
+                                    if len(nonempty_dims) == 1
+                                    else tuple(
+                                        slice(
+                                            0,
+                                            min(
+                                                max(1, cur_batch[k]),
+                                                nonempty_shape[k],
+                                            ),
+                                        )
+                                        for k in range(1, len(nonempty_dims))
+                                    )
+                                )
+                                next_region = dict(
+                                    zip(
+                                        nonempty_dims,
+                                        (next_sl0, *next_tail0),
+                                        strict=False,
+                                    )
+                                )
+                            else:
+                                next_region = None
+
+                            if read_fut is not None and read_fut_region == region_dict:
+                                fut_r = read_fut
+                                read_fut = None
+                                read_fut_region = None
+                                loaded = fut_r.result()
+                            else:
+                                if read_fut is not None:
+                                    fut_r = read_fut
+                                    read_fut = None
+                                    read_fut_region = None
+                                    fut_r.result()
+                                loaded = read_region(region_dict)
+
+                            if next_region is not None:
+                                read_fut_region = next_region
+                                read_fut = r_exec.submit(read_region, next_region)
+
+                            chunk_out = compute_region(loaded)
+                            del loaded
+                            if chunk_out is not None:
+                                _sample_peak()
+                                if pending_write is not None:
+                                    fut_w = pending_write
+                                    pending_write = None
+                                    fut_w.result()
+                                pending_write = w_exec.submit(
+                                    write_region, chunk_out, region_dict
+                                )
+                                del chunk_out
+
+                    start0 += step0
+                    if start0 < dim0_len and enable_governor:
+                        if peak_rss_box[0] == 0:
+                            _sample_peak()
+                        inflight_mult = (
+                            2 if (use_pipeline and plan_prefetch == 1) else 1
+                        )
+                        cur_est_ws = max(
+                            1, int(np.prod(cur_batch)) * per_plane * inflight_mult
+                        )
+                        next_batch = _step_rss_governor(
+                            rs_planner,
+                            plan,
+                            cur_batch=cur_batch,
+                            align_chunks=align_chunks,
+                            outer_shape=list(nonempty_shape),
+                            baseline_rss=baseline_rss,
+                            current_rss=peak_rss_box[0],
+                            available_bytes=min_avail_box[0],
+                            cur_est_ws=cur_est_ws,
+                            allow_coalesce=allow_coalesce,
+                            pareto_cap=pareto_cap,
+                            step_start=start0,
+                        )
+                        if next_batch is not None:
+                            _drain_pending()
+                            if (
+                                plan.governor_history
+                                and plan.governor_history[-1].get("action") == "shrink"
+                            ):
+                                shrunk_under_pressure = True
+                            cur_batch = next_batch
+
+                _drain_pending()
+            except BaseException:
+                _drain_pending(suppress_errors=True)
+                raise
+            finally:
+                if read_exec is not None:
+                    read_exec.shutdown(wait=True, cancel_futures=True)
+                if write_exec is not None:
+                    write_exec.shutdown(wait=True, cancel_futures=True)
+
+        def _write_region_chunk(
+            chunk_out: xr.Dataset, region_dict: dict[str, slice]
+        ) -> None:
+            _write_zarr_region_chunk(chunk_out, region_dict, target_info)
 
         if vertical_fn is None:
             tpl, clean_encoding, streamed_vars = _build_template_dataset(
@@ -4169,9 +4380,18 @@ def _stream_to_zarr_direct(
             _initialize_zarr_store(tpl, clean_encoding, streamed_vars, target_info)
             del tpl
 
-            def _process_region_no_vfn(
-                region_dict: dict[str, slice], sample_peak
-            ) -> None:
+            def _read_region_no_vfn(
+                region_dict: dict[str, slice],
+            ) -> (
+                tuple[
+                    xr.Dataset,
+                    Any,
+                    list[str],
+                    list[tuple[str, str]],
+                    list[str],
+                ]
+                | None
+            ):
                 active_vars: list[str] = []
                 active_scalars: list[str] = []
                 active_pairs: list[tuple[str, str]] = []
@@ -4204,7 +4424,7 @@ def _stream_to_zarr_direct(
                         active_vars.append(name)
 
                 if not active_vars:
-                    return
+                    return None
 
                 sub_ds = src_ds[active_vars].isel(
                     {
@@ -4222,7 +4442,25 @@ def _stream_to_zarr_direct(
                     source_shape=rg.source_shape,
                     horiz_specs=horiz_specs,
                 )
-                chunk_out = _regrid_one_dataset_chunk(
+                return (
+                    sub_ds,
+                    sub_mask,
+                    active_scalars,
+                    active_pairs,
+                    active_non_horiz,
+                )
+
+            def _compute_region_no_vfn(loaded: Any) -> xr.Dataset | None:
+                if loaded is None:
+                    return None
+                (
+                    sub_ds,
+                    sub_mask,
+                    active_scalars,
+                    active_pairs,
+                    active_non_horiz,
+                ) = loaded
+                return _regrid_one_dataset_chunk(
                     sub_ds,
                     rg,
                     scalar_vars=active_scalars,
@@ -4234,11 +4472,12 @@ def _stream_to_zarr_direct(
                     src_mask=sub_mask,
                     chunk_size=eff_cs,
                 )
-                _write_zarr_region_chunk(chunk_out, region_dict, target_info)
-                sample_peak()
-                del sub_ds, chunk_out
 
-            _run_governed_loop(_process_region_no_vfn)
+            _run_governed_loop(
+                _read_region_no_vfn,
+                _compute_region_no_vfn,
+                _write_region_chunk,
+            )
         else:
 
             def _eval_vfn(sub_in: xr.Dataset, sub_mask: Any) -> xr.Dataset:
@@ -4289,10 +4528,9 @@ def _stream_to_zarr_direct(
             else:
                 initialized = False
 
-                def _process_region_vfn(
-                    region_dict: dict[str, slice], sample_peak
-                ) -> None:
-                    nonlocal initialized
+                def _read_region_vfn(
+                    region_dict: dict[str, slice],
+                ) -> tuple[xr.Dataset, Any]:
                     sub_ds = src_ds.isel(
                         {d: sl for d, sl in region_dict.items() if d in src_ds.dims}
                     ).load()
@@ -4304,15 +4542,22 @@ def _stream_to_zarr_direct(
                         source_shape=rg.source_shape,
                         horiz_specs=horiz_specs,
                     )
+                    return (sub_ds, sub_mask)
+
+                def _compute_region_vfn(loaded: Any) -> xr.Dataset:
+                    nonlocal initialized
+                    sub_ds, sub_mask = loaded
                     proc = _eval_vfn(sub_ds, sub_mask)
                     if not initialized:
                         _init_from_sample(proc)
                         initialized = True
-                    _write_zarr_region_chunk(proc, region_dict, target_info)
-                    sample_peak()
-                    del sub_ds, proc
+                    return proc
 
-                _run_governed_loop(_process_region_vfn)
+                _run_governed_loop(
+                    _read_region_vfn,
+                    _compute_region_vfn,
+                    _write_region_chunk,
+                )
 
         return _finalize_zarr_target(target_info, commit_message=eff_commit_message)
 
@@ -4326,10 +4571,10 @@ def _execute_two_stage_rechunk(
 ) -> xr.Dataset:
     """Execute automatic multi-stage out-of-core rechunking via bounded ``temp_store`` stages.
 
-    Applies ``plan.vertical_chunk_levels`` and ``plan.rayon_threads_per_worker``
-    (via :func:`resource_budget` and :func:`scoped_threads`, even when
-    ``plan.num_workers > 1`` in single-process mode) across both Stage 1
-    (including ``vertical_fn``) and Stage 2 Rayon tile repacking.
+    Applies ``plan.vertical_chunk_levels`` and ``plan.single_process_rayon_threads``
+    (via :func:`resource_budget` and :func:`scoped_threads`, honoring explicit
+    ``num_threads``, outer ``scoped_threads``, and ``RAYON_NUM_THREADS``) across
+    both Stage 1 (including ``vertical_fn``) and Stage 2 Rayon tile repacking.
     """
     plan = ctx.plan
     rg = ctx.rg

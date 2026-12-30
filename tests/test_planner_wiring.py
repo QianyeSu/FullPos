@@ -13,6 +13,7 @@ from fullpos._resource_budget import (
     active_rayon_threads,
     get_active_resource_budget,
     resource_budget,
+    scoped_threads,
 )
 from fullpos.grids import gaussian_latitudes, regular_longitudes
 from fullpos.interpolation import zarr_io
@@ -420,8 +421,11 @@ def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_path
     rg = Regridder("F4", "LL30.0", method="bilinear")
     hpc_mem = _mock_mem(total_gib=128, avail_gib=64, cpus=8)
     monkeypatch.setattr(zarr_io, "_probe_live_memory", lambda: dict(hpc_mem))
+    monkeypatch.delenv("RAYON_NUM_THREADS", raising=False)
+    monkeypatch.delenv("FULLPOS_NUM_THREADS", raising=False)
 
-    # Even when num_workers=2 > 1, 1-process execution must cap threads to rayon_threads_per_worker=4
+    # Single-process execution restores full single_process_rayon_threads=8 when uncapped,
+    # even when num_workers=2 > 1 (where rayon_threads_per_worker=4 for multi-process pools).
     base_threads = active_rayon_threads()
     zfmt = 3 if zarr_io._zarr_major_version(zarr) >= 3 else 2
 
@@ -453,6 +457,7 @@ def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_path
         )
         assert plan.num_workers == 2
         assert plan.rayon_threads_per_worker == 4
+        assert plan.single_process_rayon_threads == 8
         assert plan.vertical_chunk_levels is not None
 
         stream_regrid(
@@ -470,8 +475,8 @@ def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_path
         assert observed
         for v_lvl, t_per_w, live_threads in observed:
             assert v_lvl == plan.vertical_chunk_levels
-            assert t_per_w == 4
-            assert live_threads == 4
+            assert t_per_w == 8
+            assert live_threads == 8
         assert get_active_resource_budget() is None
         assert active_rayon_threads() == base_threads
 
@@ -485,6 +490,52 @@ def test_vertical_fn_receives_resource_budget_and_scoped_threads_across_all_path
         {"time": 4, "level": 2, "latitude": 2, "longitude": 4},
         "12KiB",
     )
+
+    # Explicit num_threads, outer scoped_threads, and RAYON_NUM_THREADS caps are honored.
+    cap_observed: list[int] = []
+
+    def _cap_vfn(chunk: xr.DataArray) -> xr.DataArray:
+        cap_observed.append(active_rayon_threads())
+        return chunk
+
+    stream_regrid(
+        ds,
+        regridder=rg,
+        max_mem="4GiB",
+        num_workers=2,
+        num_threads=3,
+        vertical_fn=_cap_vfn,
+        output_store=tmp_path / "cap_explicit.zarr",
+        zarr_format=zfmt,
+    )
+    assert cap_observed and all(t == 3 for t in cap_observed)
+
+    cap_observed.clear()
+    with scoped_threads(2):
+        stream_regrid(
+            ds,
+            regridder=rg,
+            max_mem="4GiB",
+            num_workers=2,
+            vertical_fn=_cap_vfn,
+            output_store=tmp_path / "cap_scoped.zarr",
+            zarr_format=zfmt,
+        )
+    assert cap_observed and all(t == 2 for t in cap_observed)
+
+    cap_observed.clear()
+    monkeypatch.setenv("RAYON_NUM_THREADS", "4")
+    stream_regrid(
+        ds,
+        regridder=rg,
+        max_mem="4GiB",
+        num_workers=2,
+        vertical_fn=_cap_vfn,
+        output_store=tmp_path / "cap_env.zarr",
+        zarr_format=zfmt,
+    )
+    assert cap_observed and all(t == 4 for t in cap_observed)
+    assert active_rayon_threads() == base_threads
 
 
 def test_shared_mmap_bytes_counts_rust_cache_rss_without_fpw(
