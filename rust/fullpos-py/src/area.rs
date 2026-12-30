@@ -9,14 +9,15 @@ use fullpos_horizontal::area::{
     plan_regular_2d_crop, roll_regular_longitude_batch, shift_reduced_gaussian_longitude_batch,
     wrap_longitudes_into, AreaBox, Bbox2DCropPlan, ZeroAllocFloat,
 };
-use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyUntypedArrayMethods};
+use numpy::PyArray1;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyTuple;
 
 use crate::ffi::{
-    borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, dispatch_f32_f64, extract_opt_1d_f64,
-    into_pyarray1, into_pyarray_dyn, is_f32_array, split_outer_tail_2d, value_err, FfiFloat,
+    borrow_1d, borrow_nd_c, borrow_nonneg_usize_1d, borrow_optional_bool_mask_1d, dispatch_f32_f64,
+    extract_opt_1d_f64, into_pyarray1, into_pyarray_dyn, is_f32_array, split_outer_tail_2d,
+    value_err, BufBoolMask, FfiFloat,
 };
 use crate::{detach_scoped, error_to_py};
 
@@ -566,28 +567,13 @@ fn gather_2d_bbox<'py>(
     let out_frame_len = out_ny
         .checked_mul(out_nx)
         .ok_or_else(|| PyValueError::new_err("gather_2d_bbox output frame size overflows usize"))?;
-    let mut effective_mask_outside = false;
-    let mask_vec = if let Some(m_obj) = inside_mask.filter(|o| !o.is_none()) {
-        let arr = m_obj.extract::<PyReadonlyArray1<'py, bool>>()?;
-        if mask_outside {
-            let mask_len = arr.shape()[0];
-            if mask_len != out_frame_len {
-                return Err(PyValueError::new_err(format!(
-                    "gather_2d_bbox inside_mask length {mask_len} does not match out_ny * out_nx ({out_frame_len})"
-                )));
-            }
-            effective_mask_outside = true;
-            if crate::ffi::can_borrow_contiguous::<bool>(arr.as_untyped(), arr.is_c_contiguous()) {
-                if let Ok(sl) = arr.as_slice() {
-                    sl.to_vec()
-                } else {
-                    crate::ffi::copy_1d_c(py, &arr)
-                }
-            } else {
-                crate::ffi::copy_1d_c(py, &arr)
-            }
-        } else {
-            Vec::new()
+    let mask_buf = borrow_optional_bool_mask_1d(py, inside_mask, out_frame_len, "inside_mask")?;
+    let effective_mask_outside = mask_outside && mask_buf.is_some();
+    let mask_vec = if effective_mask_outside {
+        match mask_buf {
+            Some(BufBoolMask::Owned(v)) => v,
+            Some(other) => other.as_slice().to_vec(),
+            None => Vec::new(),
         }
     } else {
         Vec::new()

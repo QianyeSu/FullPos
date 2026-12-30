@@ -10,7 +10,7 @@ use fullpos_vertical::{
     StreamingMassStreamfunctionState, StreamingVerticalVelocityState, VerticalVelocityConfig,
     VerticalVelocityOutput, ZeroAllocFloat, DEFAULT_EARTH_RADIUS,
 };
-use numpy::{PyArray1, PyReadonlyArray2, PyUntypedArray, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyTuple};
@@ -1470,15 +1470,14 @@ fn extract_connectivity<const N: usize>(
     obj: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<Vec<[u32; N]>> {
-    let c = crate::ffi::coerce_contiguous(py, obj, "uint32", false)?;
-    let arr = c.extract::<PyReadonlyArray2<'_, u32>>()?;
-    let s = arr.shape();
-    if s[1] != N {
-        return Err(PyValueError::new_err(format!(
+    let buf = crate::ffi::borrow_2d_c::<u32>(py, obj, name, "uint32")?;
+    let (_, ncols) = buf.shape();
+    if ncols != N {
+        return Err(crate::dimension_err(format!(
             "{name} must have shape (n, {N})"
         )));
     }
-    let sl = arr.as_slice()?;
+    let sl = buf.as_slice();
     Ok(sl
         .chunks_exact(N)
         .map(|ch| core::array::from_fn(|i| ch[i]))
