@@ -28,15 +28,16 @@ use crate::constants::{
 use crate::fast_math::{fast_exp_f64, fast_foew_and_fodlew_f64_with_tc, fast_ln_f64, foqs_with_tc};
 use crate::hydrostatic::{
     compute_pp_pressures_col_with_prefix, gpgeo_col, gphpre_col_with_prefix, gprcp_point_with,
-    prepare_gphpre_batch, validate_hybrid_ab, HybridTopPrefix,
+    prepare_gphpre_batch_tolerant, validate_hybrid_ab, HybridTopPrefix,
 };
 use crate::pp_chain::{
     foeewm_cy49r1_with_tc, ppflev_point, ppintp_point, should_parallelize, validate_batch_common,
     PpBracketPoint, PpColTables,
 };
 use crate::stream_state::{
-    canonicalize_hybrid_ab, copy_ordered_f64, prepare_hybrid_geom, validate_hybrid_coeffs,
-    validate_hybrid_monotonicity_range, validate_surface_pressures,
+    canonicalize_hybrid_ab, copy_ordered_f64, prepare_hybrid_geom_tolerant_checked,
+    tolerant_surface_pressure_bounds, validate_hybrid_coeffs, validate_hybrid_monotonicity_range,
+    validate_surface_pressures,
 };
 
 #[inline]
@@ -1604,6 +1605,7 @@ struct TropopauseHybridCtx<'a> {
     ps: &'a [f64],
     orography_geopotential: Option<&'a [f64]>,
     has_zero_top: bool,
+    has_invalid_ps: bool,
     reversed: bool,
     top_pressure: f64,
     prefix: &'a HybridTopPrefix,
@@ -1771,12 +1773,22 @@ fn diagnose_tropopause_hybrid_tile(
 
     for local_j in 0..lvl_c.len() {
         let j = col_start + local_j;
+        let ps_j = ctx.ps[j];
+        if ctx.has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+            lvl_c[local_j] = -1;
+            p_c.set_f64(local_j, f64::NAN);
+            t_c.set_f64(local_j, f64::NAN);
+            if let Some(ref mut zc) = z_c {
+                zc.set_f64(local_j, f64::NAN);
+            }
+            continue;
+        }
         gphpre_col_with_prefix(
             ctx.ak,
             ctx.bk,
             ctx.vdelb,
             ctx.vc,
-            ctx.ps[j],
+            ps_j,
             ctx.has_zero_top,
             ctx.top_pressure,
             true,
@@ -1882,7 +1894,7 @@ fn diagnose_tropopause_hybrid_impl(
         }
     }
 
-    let core = prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+    let (core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if core.reversed {
         (
             ak.iter().copied().rev().collect(),
@@ -1899,7 +1911,7 @@ fn diagnose_tropopause_hybrid_impl(
 
     let top_pressure = thermo.top_pressure();
     let (vdelb, vc, has_zero_top, prefix) =
-        prepare_gphpre_batch(ak_eff, bk_eff, ps, true, top_pressure)?;
+        prepare_gphpre_batch_tolerant(ak_eff, bk_eff, ps, true, top_pressure)?;
     let want_geop = orography_geopotential.is_some();
     let need_gpgeo = want_geop || mode == 2;
 
@@ -1919,6 +1931,7 @@ fn diagnose_tropopause_hybrid_impl(
         ps,
         orography_geopotential,
         has_zero_top,
+        has_invalid_ps,
         reversed: core.reversed,
         top_pressure,
         prefix: &prefix,
@@ -5761,6 +5774,7 @@ enum FpcicaCoord<'a> {
         ps: &'a [f64],
         ab: HybridPureTop,
         reversed: bool,
+        has_invalid_ps: bool,
     },
 }
 
@@ -5812,8 +5826,29 @@ fn fpcica_run_tile(
                 ps,
                 ab,
                 reversed,
+                has_invalid_ps,
             } => {
                 let ps_j = ps[j];
+                if *has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+                    c_out.set_f64(local_j, f64::NAN);
+                    ci_out.set_f64(local_j, f64::NAN);
+                    ll_out[local_j] = -1;
+                    fl_out[local_j] = -1;
+                    el_out[local_j] = -1;
+                    lp_out.set_f64(local_j, f64::NAN);
+                    fp_out.set_f64(local_j, f64::NAN);
+                    ep_out.set_f64(local_j, f64::NAN);
+                    tcvs_out.set_f64(local_j, if ctx.cls.is_some() { f64::NAN } else { 0.0 });
+                    ml_out.set_f64(
+                        local_j,
+                        if ctx.cfg.cape_type == 6 {
+                            f64::NAN
+                        } else {
+                            0.0
+                        },
+                    );
+                    continue;
+                }
                 let start = ab.n_pure_p;
                 if start < nlev {
                     let mut p_top = ak[start] + bk[start] * ps_j;
@@ -5912,8 +5947,8 @@ fn fpcica_tiled_impl(
                     ps.len().to_string(),
                 ));
             }
-            let (af, bf, n_pure_p, reversed) =
-                prepare_hybrid_full_pressures(ak, bk, ps, nlev, "fpcica_hybrid")?;
+            let (af, bf, n_pure_p, reversed, has_invalid_ps) =
+                prepare_hybrid_full_pressures_tolerant(ak, bk, ps, nlev, "fpcica_hybrid")?;
             let (ak_eff, bk_eff, af_top, n_pure_eff) = if reversed {
                 ak_asc = ak.iter().copied().rev().collect();
                 bk_asc = bk.iter().copied().rev().collect();
@@ -5938,6 +5973,7 @@ fn fpcica_tiled_impl(
                         n_pure_p: n_pure_eff,
                     },
                     reversed,
+                    has_invalid_ps,
                 },
                 tp,
             )
@@ -7214,6 +7250,7 @@ struct SrhHybridCtx<'a> {
     ps: &'a [f64],
     orog: &'a [f64],
     has_zero_top: bool,
+    has_invalid_ps: bool,
     reversed: bool,
     top_pressure: f64,
     prefix: &'a HybridTopPrefix,
@@ -7370,12 +7407,28 @@ fn diagnose_srh_hybrid_tile(
 
     for local_j in 0..srh_c.len() {
         let j = col_start + local_j;
+        let ps_j = ctx.ps[j];
+        if ctx.has_invalid_ps && (!ps_j.is_finite() || ps_j <= 0.0) {
+            let (cu, cv) = match ctx.mode {
+                StormMotionMode::Explicit => (
+                    ctx.explicit_storm_u.map_or(f64::NAN, |s| s[j]),
+                    ctx.explicit_storm_v.map_or(f64::NAN, |s| s[j]),
+                ),
+                StormMotionMode::Fpstrmm { .. }
+                | StormMotionMode::BunkersRight
+                | StormMotionMode::BunkersLeft => (f64::NAN, f64::NAN),
+            };
+            srh_c.set_f64(local_j, f64::NAN);
+            su_c.set_f64(local_j, cu);
+            sv_c.set_f64(local_j, cv);
+            continue;
+        }
         gphpre_col_with_prefix(
             ctx.ak,
             ctx.bk,
             ctx.vdelb,
             ctx.vc,
-            ctx.ps[j],
+            ps_j,
             ctx.has_zero_top,
             ctx.top_pressure,
             true,
@@ -7505,7 +7558,7 @@ fn diagnose_srh_hybrid_impl(
         }
     }
 
-    let core = prepare_hybrid_geom(ak, bk, nlev, ps, ncol)?;
+    let (core, has_invalid_ps) = prepare_hybrid_geom_tolerant_checked(ak, bk, nlev, ps, ncol)?;
     let (ak_rev_buf, bk_rev_buf): (Vec<f64>, Vec<f64>) = if core.reversed {
         (
             ak.iter().copied().rev().collect(),
@@ -7522,7 +7575,7 @@ fn diagnose_srh_hybrid_impl(
 
     let top_pressure = thermo.top_pressure();
     let (vdelb, vc, has_zero_top, prefix) =
-        prepare_gphpre_batch(ak_eff, bk_eff, ps, true, top_pressure)?;
+        prepare_gphpre_batch_tolerant(ak_eff, bk_eff, ps, true, top_pressure)?;
 
     let mut srh = FloatVecOut::zeroed(ncol, is_f32);
     let mut storm_u = FloatVecOut::zeroed(ncol, is_f32);
@@ -7541,6 +7594,7 @@ fn diagnose_srh_hybrid_impl(
         ps,
         orog,
         has_zero_top,
+        has_invalid_ps,
         reversed: core.reversed,
         top_pressure,
         prefix: &prefix,
@@ -7872,25 +7926,14 @@ fn diagnose_srh_geopotential_impl(
 // Helper: Affine Full-Level Hybrid Pressure Precomputation & Positivity Check
 // ===========================================================================
 
-/// Precompute full-level `(af, bf)` such that `presf[k] = af[k] + bf[k] * ps` matches
-/// `gphpre_presf_col`, validate all surface pressures, hybrid coefficients, and strict
-/// monotonicity across `[ps_min, ps_max]`, and return `(af, bf, n_pure_p, reversed)`.
-fn prepare_hybrid_full_pressures(
+fn finish_hybrid_full_pressures(
     ak: &[f64],
     bk: &[f64],
-    ps: &[f64],
     nlev: usize,
+    ps_min: f64,
+    ps_max: f64,
     caller: &str,
 ) -> Result<(Vec<f64>, Vec<f64>, usize, bool)> {
-    let ab_nlev = validate_hybrid_ab(ak, bk, 1)?;
-    if ab_nlev != nlev {
-        return Err(FullposError::dim_mismatch(
-            format!("{caller}: ak/bk half levels = {}", nlev + 1),
-            ak.len().to_string(),
-        ));
-    }
-    validate_hybrid_coeffs(ak, bk, nlev)?;
-    let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
     let reversed = validate_hybrid_monotonicity_range(ak, bk, nlev, ps_min, ps_max)?;
 
     let mut af = vec![0.0_f64; nlev];
@@ -7913,6 +7956,52 @@ fn prepare_hybrid_full_pressures(
         bf.iter().take_while(|&&b| b == 0.0).count()
     };
     Ok((af, bf, n_pure_p, reversed))
+}
+
+/// Precompute full-level `(af, bf)` such that `presf[k] = af[k] + bf[k] * ps` matches
+/// `gphpre_presf_col`, validate all surface pressures, hybrid coefficients, and strict
+/// monotonicity across `[ps_min, ps_max]`, and return `(af, bf, n_pure_p, reversed)`.
+fn prepare_hybrid_full_pressures(
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    nlev: usize,
+    caller: &str,
+) -> Result<(Vec<f64>, Vec<f64>, usize, bool)> {
+    let ab_nlev = validate_hybrid_ab(ak, bk, 1)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("{caller}: ak/bk half levels = {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let (ps_min, ps_max) = validate_surface_pressures(ps, ps.len())?;
+    finish_hybrid_full_pressures(ak, bk, nlev, ps_min, ps_max, caller)
+}
+
+/// Tolerant variant of [`prepare_hybrid_full_pressures`] for hybrid CAPE/CIN: ignores masked
+/// (`NaN`, non-finite, or `<= 0.0`) `surface_pressure` columns via
+/// [`tolerant_surface_pressure_bounds`] while preserving strict `(ak, bk)` and monotonicity checks.
+fn prepare_hybrid_full_pressures_tolerant(
+    ak: &[f64],
+    bk: &[f64],
+    ps: &[f64],
+    nlev: usize,
+    caller: &str,
+) -> Result<(Vec<f64>, Vec<f64>, usize, bool, bool)> {
+    let ab_nlev = validate_hybrid_ab(ak, bk, 1)?;
+    if ab_nlev != nlev {
+        return Err(FullposError::dim_mismatch(
+            format!("{caller}: ak/bk half levels = {}", nlev + 1),
+            ak.len().to_string(),
+        ));
+    }
+    validate_hybrid_coeffs(ak, bk, nlev)?;
+    let ((ps_min, ps_max), has_invalid) = tolerant_surface_pressure_bounds(ps, ps.len())?;
+    let (af, bf, n_pure_p, reversed) =
+        finish_hybrid_full_pressures(ak, bk, nlev, ps_min, ps_max, caller)?;
+    Ok((af, bf, n_pure_p, reversed, has_invalid))
 }
 
 // ===========================================================================
