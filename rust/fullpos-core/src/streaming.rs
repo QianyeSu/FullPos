@@ -444,7 +444,8 @@ pub fn try_par_for_each_range<F: Fn(usize, usize) -> Result<()> + Sync>(
     try_par_for_each_range_dyn(total, tile_size, parallel, &f)
 }
 
-/// Non-generic Rayon range dispatcher with per-split scratch initialization.
+/// Non-generic Rayon range dispatcher allocating one scratch buffer per active worker (`O(num_threads)`)
+/// and dropping each buffer on the worker thread that created it.
 #[inline(never)]
 fn par_for_each_range_with_scratch_dyn(
     total: usize,
@@ -458,14 +459,23 @@ fn par_for_each_range_with_scratch_dyn(
     }
     let step = tile_size.max(1);
     let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        (0..n_tiles)
-            .into_par_iter()
-            .for_each_init(init_erased, |scratch, tile_idx| {
+    let n_workers = crate::thread_pool::active_rayon_threads()
+        .max(1)
+        .min(n_tiles);
+    if parallel && n_workers > 1 {
+        let next_tile = core::sync::atomic::AtomicUsize::new(0);
+        (0..n_workers).into_par_iter().for_each(|_| {
+            let mut scratch = init_erased();
+            loop {
+                let tile_idx = next_tile.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if tile_idx >= n_tiles {
+                    break;
+                }
                 let start = tile_idx.saturating_mul(step);
                 let end = start.saturating_add(step).min(total);
-                f(start, end, scratch);
-            });
+                f(start, end, &mut scratch);
+            }
+        });
     } else {
         let mut scratch = init_erased();
         for tile_idx in 0..n_tiles {
@@ -490,14 +500,44 @@ fn try_par_for_each_range_with_scratch_dyn(
     }
     let step = tile_size.max(1);
     let n_tiles = total.div_ceil(step);
-    if parallel && n_tiles > 1 {
-        (0..n_tiles)
-            .into_par_iter()
-            .try_for_each_init(init_erased, |scratch, tile_idx| {
+    let n_workers = crate::thread_pool::active_rayon_threads()
+        .max(1)
+        .min(n_tiles);
+    if parallel && n_workers > 1 {
+        let next_tile = core::sync::atomic::AtomicUsize::new(0);
+        let aborted = core::sync::atomic::AtomicBool::new(false);
+        let first_err: std::sync::Mutex<Option<FullposError>> = std::sync::Mutex::new(None);
+        (0..n_workers).into_par_iter().for_each(|_| {
+            let mut scratch = init_erased();
+            loop {
+                if aborted.load(core::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let tile_idx = next_tile.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if tile_idx >= n_tiles {
+                    break;
+                }
                 let start = tile_idx.saturating_mul(step);
                 let end = start.saturating_add(step).min(total);
-                f(start, end, scratch)
-            })
+                if let Err(err) = f(start, end, &mut scratch) {
+                    aborted.store(true, core::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut guard) = first_err.lock() {
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                    }
+                    break;
+                }
+            }
+        });
+        match first_err.into_inner() {
+            Ok(Some(err)) => Err(err),
+            Ok(None) => Ok(()),
+            Err(poisoned) => match poisoned.into_inner() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            },
+        }
     } else {
         let mut scratch = init_erased();
         for tile_idx in 0..n_tiles {
