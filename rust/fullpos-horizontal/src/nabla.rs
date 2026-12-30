@@ -999,6 +999,32 @@ fn finalize_fixed_stride_csr_pair(
     }
 }
 
+type CsrChunkTask<'a, V> = (usize, usize, &'a mut [u32], &'a mut [V]);
+
+fn split_csr_row_tasks<'a, V>(
+    row_ptr: &[u32],
+    col_idx: &'a mut [u32],
+    w: &'a mut [V],
+    nrows: usize,
+    tile: usize,
+) -> Vec<CsrChunkTask<'a, V>> {
+    let mut col_rest = col_idx;
+    let mut w_rest = w;
+    let mut tasks = Vec::with_capacity(nrows.div_ceil(tile));
+    let mut r_start = 0_usize;
+    while r_start < nrows {
+        let r_end = (r_start + tile).min(nrows);
+        let chunk_nnz = (row_ptr[r_end] - row_ptr[r_start]) as usize;
+        let (c_head, c_tail) = col_rest.split_at_mut(chunk_nnz);
+        let (w_head, w_tail) = w_rest.split_at_mut(chunk_nnz);
+        col_rest = c_tail;
+        w_rest = w_tail;
+        tasks.push((r_start, r_end, c_head, w_head));
+        r_start = r_end;
+    }
+    tasks
+}
+
 fn build_csr_from_small_rows_raw<V: Copy + Send + Sync, const CAP: usize>(
     mut rows: Vec<SmallRow<V, CAP>>,
     zero: V,
@@ -1024,20 +1050,7 @@ fn build_csr_from_small_rows_raw<V: Copy + Send + Sync, const CAP: usize>(
     let mut col_idx = vec![0_u32; total_nnz];
     let mut w = vec![zero; total_nnz];
     if parallel && total_nnz > 0 {
-        let mut col_rest = col_idx.as_mut_slice();
-        let mut w_rest = w.as_mut_slice();
-        let mut tasks = Vec::with_capacity(nrows.div_ceil(tile));
-        let mut r_start = 0_usize;
-        while r_start < nrows {
-            let r_end = (r_start + tile).min(nrows);
-            let chunk_nnz = (row_ptr[r_end] - row_ptr[r_start]) as usize;
-            let (c_head, c_tail) = col_rest.split_at_mut(chunk_nnz);
-            let (w_head, w_tail) = w_rest.split_at_mut(chunk_nnz);
-            col_rest = c_tail;
-            w_rest = w_tail;
-            tasks.push((r_start, r_end, c_head, w_head));
-            r_start = r_end;
-        }
+        let tasks = split_csr_row_tasks(&row_ptr, &mut col_idx, &mut w, nrows, tile);
         par_for_each_vec(tasks, true, |(r_start, r_end, c_slice, w_slice)| {
             let mut pos = 0_usize;
             for row in &rows[r_start..r_end] {
@@ -1136,20 +1149,7 @@ fn permute_csr_pair(csr: &CsrPair, perm: &[u32]) -> CsrPair {
 
     if should_parallelize(n) && nnz > 0 {
         let tile = adaptive_tile(n);
-        let mut col_rest = new_col_idx.as_mut_slice();
-        let mut w_rest = new_w.as_mut_slice();
-        let mut tasks = Vec::with_capacity(n.div_ceil(tile));
-        let mut r_start = 0_usize;
-        while r_start < n {
-            let r_end = (r_start + tile).min(n);
-            let chunk_nnz = (new_row_ptr[r_end] - new_row_ptr[r_start]) as usize;
-            let (c_head, c_tail) = col_rest.split_at_mut(chunk_nnz);
-            let (w_head, w_tail) = w_rest.split_at_mut(chunk_nnz);
-            col_rest = c_tail;
-            w_rest = w_tail;
-            tasks.push((r_start, r_end, c_head, w_head));
-            r_start = r_end;
-        }
+        let tasks = split_csr_row_tasks(&new_row_ptr, &mut new_col_idx, &mut new_w, n, tile);
         par_for_each_vec(tasks, true, |(r_start, r_end, c_slice, w_slice)| {
             remap_chunk(r_start, r_end, c_slice, w_slice);
         });
@@ -1242,6 +1242,176 @@ struct LocalWlsWeights {
     div_self: [f64; 2],
 }
 
+struct WlsWorkSlices<'a> {
+    basis: &'a mut [[f64; 5]],
+    weights: &'a mut [f64],
+    grad: &'a mut [[f64; 2]],
+    lap: Option<&'a mut [f64]>,
+    div: Option<&'a mut [[f64; 2]]>,
+}
+
+fn collect_geodesic_wls_neighbors(
+    p_i: [f64; 3],
+    e_lon_i: [f64; 3],
+    e_lat_i: [f64; 3],
+    candidates: &[(u32, f64, f64)],
+    nbrs: &mut [u32],
+    xy: &mut [(f64, f64, f64)],
+    nbr_latlon: &mut [(f64, f64)],
+) -> (usize, f64) {
+    let mut m = 0_usize;
+    let mut h_sum = 0.0_f64;
+    for &(j, lat_j, lon_j) in candidates.iter().take(nbrs.len()) {
+        let p_j = latlon_to_unit_xyz(lat_j, lon_j);
+        if let Some((x, y)) = geodesic_normal_xy(p_i, e_lon_i, e_lat_i, p_j) {
+            let r = (x * x + y * y).sqrt();
+            if r > 1.0e-12 && r.is_finite() {
+                nbrs[m] = j;
+                xy[m] = (x, y, r);
+                nbr_latlon[m] = (lat_j, lon_j);
+                h_sum += r;
+                m += 1;
+            }
+        }
+    }
+    (m, (h_sum / (m.max(1) as f64)).max(1.0e-12))
+}
+
+fn solve_geodesic_wls_in_place(
+    p_i: [f64; 3],
+    e_lon_i: [f64; 3],
+    e_lat_i: [f64; 3],
+    xy: &[(f64, f64, f64)],
+    nbr_latlon: &[(f64, f64)],
+    h: f64,
+    work: &mut WlsWorkSlices<'_>,
+) -> (bool, [f64; 2]) {
+    let m = xy.len();
+    let inv_h = 1.0 / h;
+    let inv_h2 = inv_h * inv_h;
+    let mut has_lap = false;
+    let mut solved_quad = false;
+
+    if m >= 6 {
+        let mut ata = [[0.0_f64; 5]; 5];
+        for (k, &(x, y, r)) in xy.iter().enumerate() {
+            let xs = x * inv_h;
+            let ys = y * inv_h;
+            let b = [xs, ys, 0.5 * xs * xs, xs * ys, 0.5 * ys * ys];
+            let rs = r * inv_h;
+            let w = 1.0 / (rs * rs + 0.05);
+            work.basis[k] = b;
+            work.weights[k] = w;
+            for r_idx in 0..5 {
+                let wb = w * b[r_idx];
+                for c_idx in 0..5 {
+                    ata[r_idx][c_idx] += wb * b[c_idx];
+                }
+            }
+        }
+        if let Some(inv_a) = invert_small_matrix::<5>(ata) {
+            let mut ok = true;
+            for k in 0..m {
+                let b = work.basis[k];
+                let w = work.weights[k];
+                let mut gx = 0.0;
+                let mut gy = 0.0;
+                let mut lp = 0.0;
+                for q in 0..5 {
+                    let wbq = w * b[q];
+                    gx += inv_a[0][q] * wbq;
+                    gy += inv_a[1][q] * wbq;
+                    if work.lap.is_some() {
+                        lp += (inv_a[2][q] + inv_a[4][q]) * wbq;
+                    }
+                }
+                let gx_u = gx * inv_h;
+                let gy_u = gy * inv_h;
+                if !gx_u.is_finite() || !gy_u.is_finite() {
+                    ok = false;
+                    break;
+                }
+                work.grad[k] = [gx_u, gy_u];
+                if let Some(lap_s) = work.lap.as_deref_mut() {
+                    let lp_u = lp * inv_h2;
+                    if !lp_u.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    lap_s[k] = lp_u;
+                }
+            }
+            // Guard against wild extrapolation weights on near-collinear coastal stencils
+            let max_g = work.grad[..m]
+                .iter()
+                .map(|g| g[0].abs().max(g[1].abs()))
+                .fold(0.0_f64, f64::max);
+            if ok && max_g <= 50.0 * inv_h {
+                solved_quad = true;
+                has_lap = work.lap.is_some();
+            }
+        }
+    }
+
+    if !solved_quad {
+        // 2x2 linear WLS fallback
+        let mut a00 = 0.0;
+        let mut a01 = 0.0;
+        let mut a11 = 0.0;
+        for (k, &(x, y, r)) in xy.iter().enumerate() {
+            let xs = x * inv_h;
+            let ys = y * inv_h;
+            let rs = r * inv_h;
+            let w = 1.0 / (rs * rs + 0.05);
+            work.weights[k] = w;
+            a00 += w * xs * xs;
+            a01 += w * xs * ys;
+            a11 += w * ys * ys;
+        }
+        let det = a00 * a11 - a01 * a01;
+        if det > 1.0e-10 * (a00 + a11).powi(2).max(1.0e-20) {
+            let inv_det = 1.0 / det;
+            let i00 = a11 * inv_det;
+            let i01 = -a01 * inv_det;
+            let i11 = a00 * inv_det;
+            for k in 0..m {
+                let xs = xy[k].0 * inv_h;
+                let ys = xy[k].1 * inv_h;
+                let w = work.weights[k];
+                work.grad[k] = [
+                    (i00 * xs + i01 * ys) * w * inv_h,
+                    (i01 * xs + i11 * ys) * w * inv_h,
+                ];
+            }
+        } else {
+            // Rank-1 collinear coastal fallback: project along dominant neighbor direction
+            let (x0, y0, r0) = xy[0];
+            let inv_r2 = 1.0 / (r0 * r0);
+            work.grad[..m].fill([0.0, 0.0]);
+            work.grad[0] = [x0 * inv_r2, y0 * inv_r2];
+        }
+    }
+
+    let mut div_self = [0.0_f64; 2];
+    if let Some(div_s) = work.div.as_deref_mut() {
+        for (k, &(lat_j, lon_j)) in nbr_latlon.iter().enumerate() {
+            let (e_lon_j, e_lat_j, p_j) = geo_basis(lat_j, lon_j);
+            let e_lon_tr = parallel_transport(e_lon_j, p_j, p_i);
+            let e_lat_tr = parallel_transport(e_lat_j, p_j, p_i);
+            let c_uu = dot3(e_lon_tr, e_lon_i);
+            let c_uv = dot3(e_lat_tr, e_lon_i);
+            let c_vu = dot3(e_lon_tr, e_lat_i);
+            let c_vv = dot3(e_lat_tr, e_lat_i);
+            let [gx, gy] = work.grad[k];
+            div_s[k] = [gx * c_uu + gy * c_vu, gx * c_uv + gy * c_vv];
+            div_self[0] -= gx;
+            div_self[1] -= gy;
+        }
+    }
+
+    (has_lap, div_self)
+}
+
 /// Compute geodesic normal-coordinate WLS differential weights around `center_idx` using
 /// neighbor indices `candidates` (excluding `center_idx`).
 ///
@@ -1256,171 +1426,62 @@ fn compute_geodesic_wls_weights(
     need_div: bool,
     need_lap: bool,
 ) -> Option<LocalWlsWeights> {
-    let (e_lon_i, e_lat_i, p_i) = geo_basis(center_lat, center_lon);
-    let mut nbrs = Vec::with_capacity(candidates.len());
-    let mut xy = Vec::with_capacity(candidates.len());
-    let mut nbr_latlon = Vec::with_capacity(candidates.len());
-    let mut h_sum = 0.0_f64;
-
-    for &(j, lat_j, lon_j) in candidates {
-        let p_j = latlon_to_unit_xyz(lat_j, lon_j);
-        if let Some((x, y)) = geodesic_normal_xy(p_i, e_lon_i, e_lat_i, p_j) {
-            let r = (x * x + y * y).sqrt();
-            if r > 1.0e-12 && r.is_finite() {
-                nbrs.push(j);
-                xy.push((x, y, r));
-                nbr_latlon.push((lat_j, lon_j));
-                h_sum += r;
-            }
-        }
+    let cap = candidates.len();
+    if cap == 0 {
+        return None;
     }
-
-    let m = nbrs.len();
+    let (e_lon_i, e_lat_i, p_i) = geo_basis(center_lat, center_lon);
+    let mut nbrs = vec![0_u32; cap];
+    let mut xy = vec![(0.0_f64, 0.0_f64, 0.0_f64); cap];
+    let mut nbr_latlon = vec![(0.0_f64, 0.0_f64); cap];
+    let (m, h) = collect_geodesic_wls_neighbors(
+        p_i,
+        e_lon_i,
+        e_lat_i,
+        candidates,
+        &mut nbrs,
+        &mut xy,
+        &mut nbr_latlon,
+    );
     if m == 0 {
         return None;
     }
-    let h = (h_sum / (m as f64)).max(1.0e-12);
-    let inv_h = 1.0 / h;
-    let inv_h2 = inv_h * inv_h;
+    nbrs.truncate(m);
+    xy.truncate(m);
+    nbr_latlon.truncate(m);
 
+    let mut basis = if m >= 6 {
+        vec![[0.0_f64; 5]; m]
+    } else {
+        Vec::new()
+    };
+    let mut weights = vec![0.0_f64; m];
     let mut grad = vec![[0.0_f64; 2]; m];
-    let mut lap: Option<Vec<f64>> = None;
+    let mut lap_vec = if need_lap && m >= 6 {
+        vec![0.0_f64; m]
+    } else {
+        Vec::new()
+    };
+    let mut div = if need_div {
+        vec![[0.0_f64; 2]; m]
+    } else {
+        Vec::new()
+    };
 
-    let mut solved_quad = false;
-    if m >= 6 {
-        let mut ata = [[0.0_f64; 5]; 5];
-        let mut basis = Vec::with_capacity(m);
-        let mut weights = Vec::with_capacity(m);
-        for &(x, y, r) in &xy {
-            let xs = x * inv_h;
-            let ys = y * inv_h;
-            let b = [xs, ys, 0.5 * xs * xs, xs * ys, 0.5 * ys * ys];
-            let rs = r * inv_h;
-            let w = 1.0 / (rs * rs + 0.05);
-            basis.push(b);
-            weights.push(w);
-            for r_idx in 0..5 {
-                let wb = w * b[r_idx];
-                for c_idx in 0..5 {
-                    ata[r_idx][c_idx] += wb * b[c_idx];
-                }
-            }
-        }
-        if let Some(inv_a) = invert_small_matrix::<5>(ata) {
-            let mut lap_vec = if need_lap {
-                vec![0.0_f64; m]
-            } else {
-                Vec::new()
-            };
-            let mut ok = true;
-            for k in 0..m {
-                let b = basis[k];
-                let w = weights[k];
-                let mut gx = 0.0;
-                let mut gy = 0.0;
-                let mut lp = 0.0;
-                for q in 0..5 {
-                    let wbq = w * b[q];
-                    gx += inv_a[0][q] * wbq;
-                    gy += inv_a[1][q] * wbq;
-                    if need_lap {
-                        lp += (inv_a[2][q] + inv_a[4][q]) * wbq;
-                    }
-                }
-                let gx_u = gx * inv_h;
-                let gy_u = gy * inv_h;
-                if !gx_u.is_finite() || !gy_u.is_finite() {
-                    ok = false;
-                    break;
-                }
-                grad[k] = [gx_u, gy_u];
-                if need_lap {
-                    let lp_u = lp * inv_h2;
-                    if !lp_u.is_finite() {
-                        ok = false;
-                        break;
-                    }
-                    lap_vec[k] = lp_u;
-                }
-            }
-            // Guard against wild extrapolation weights on near-collinear coastal stencils
-            let max_g = grad
-                .iter()
-                .map(|g| g[0].abs().max(g[1].abs()))
-                .fold(0.0_f64, f64::max);
-            if ok && max_g <= 50.0 * inv_h {
-                solved_quad = true;
-                if need_lap {
-                    lap = Some(lap_vec);
-                }
-            }
-        }
-    }
-
-    if !solved_quad {
-        // 2x2 linear WLS fallback
-        let mut a00 = 0.0;
-        let mut a01 = 0.0;
-        let mut a11 = 0.0;
-        let mut weights = Vec::with_capacity(m);
-        for &(x, y, r) in &xy {
-            let xs = x * inv_h;
-            let ys = y * inv_h;
-            let rs = r * inv_h;
-            let w = 1.0 / (rs * rs + 0.05);
-            weights.push(w);
-            a00 += w * xs * xs;
-            a01 += w * xs * ys;
-            a11 += w * ys * ys;
-        }
-        let det = a00 * a11 - a01 * a01;
-        if det > 1.0e-10 * (a00 + a11).powi(2).max(1.0e-20) {
-            let inv_det = 1.0 / det;
-            let i00 = a11 * inv_det;
-            let i01 = -a01 * inv_det;
-            let i11 = a00 * inv_det;
-            for k in 0..m {
-                let xs = xy[k].0 * inv_h;
-                let ys = xy[k].1 * inv_h;
-                let w = weights[k];
-                grad[k] = [
-                    (i00 * xs + i01 * ys) * w * inv_h,
-                    (i01 * xs + i11 * ys) * w * inv_h,
-                ];
-            }
-        } else {
-            // Rank-1 collinear coastal fallback: project along dominant neighbor direction
-            let (x0, y0, r0) = xy[0];
-            let inv_r2 = 1.0 / (r0 * r0);
-            grad.fill([0.0, 0.0]);
-            grad[0] = [x0 * inv_r2, y0 * inv_r2];
-        }
-    }
-
-    let mut div = Vec::new();
-    let mut div_self = [0.0_f64; 2];
-    if need_div {
-        div.resize(m, [0.0, 0.0]);
-        for k in 0..m {
-            let (lat_j, lon_j) = nbr_latlon[k];
-            let (e_lon_j, e_lat_j, p_j) = geo_basis(lat_j, lon_j);
-            let e_lon_tr = parallel_transport(e_lon_j, p_j, p_i);
-            let e_lat_tr = parallel_transport(e_lat_j, p_j, p_i);
-            let c_uu = dot3(e_lon_tr, e_lon_i);
-            let c_uv = dot3(e_lat_tr, e_lon_i);
-            let c_vu = dot3(e_lon_tr, e_lat_i);
-            let c_vv = dot3(e_lat_tr, e_lat_i);
-            let [gx, gy] = grad[k];
-            div[k] = [gx * c_uu + gy * c_vu, gx * c_uv + gy * c_vv];
-            div_self[0] -= gx;
-            div_self[1] -= gy;
-        }
-    }
+    let mut work = WlsWorkSlices {
+        basis: &mut basis,
+        weights: &mut weights,
+        grad: &mut grad,
+        lap: (need_lap && m >= 6).then_some(&mut lap_vec[..]),
+        div: need_div.then_some(&mut div[..]),
+    };
+    let (has_lap, div_self) =
+        solve_geodesic_wls_in_place(p_i, e_lon_i, e_lat_i, &xy, &nbr_latlon, h, &mut work);
 
     Some(LocalWlsWeights {
         nbrs,
         grad,
-        lap,
+        lap: has_lap.then_some(lap_vec),
         div,
         div_self,
     })
@@ -1454,159 +1515,41 @@ fn compute_geodesic_wls_weights_fixed(
     let mut nbrs = [0_u32; MAX_WLS_NBRS];
     let mut xy = [(0.0_f64, 0.0_f64, 0.0_f64); MAX_WLS_NBRS];
     let mut nbr_latlon = [(0.0_f64, 0.0_f64); MAX_WLS_NBRS];
-    let mut m = 0_usize;
-    let mut h_sum = 0.0_f64;
-
-    for &(j, lat_j, lon_j) in candidates.iter().take(MAX_WLS_NBRS) {
-        let p_j = latlon_to_unit_xyz(lat_j, lon_j);
-        if let Some((x, y)) = geodesic_normal_xy(p_i, e_lon_i, e_lat_i, p_j) {
-            let r = (x * x + y * y).sqrt();
-            if r > 1.0e-12 && r.is_finite() {
-                nbrs[m] = j;
-                xy[m] = (x, y, r);
-                nbr_latlon[m] = (lat_j, lon_j);
-                h_sum += r;
-                m += 1;
-            }
-        }
-    }
-
+    let (m, h) = collect_geodesic_wls_neighbors(
+        p_i,
+        e_lon_i,
+        e_lat_i,
+        candidates,
+        &mut nbrs,
+        &mut xy,
+        &mut nbr_latlon,
+    );
     if m == 0 {
         return None;
     }
-    let h = (h_sum / (m as f64)).max(1.0e-12);
-    let inv_h = 1.0 / h;
-    let inv_h2 = inv_h * inv_h;
 
+    let mut basis = [[0.0_f64; 5]; MAX_WLS_NBRS];
+    let mut weights = [0.0_f64; MAX_WLS_NBRS];
     let mut grad = [[0.0_f64; 2]; MAX_WLS_NBRS];
     let mut lap = [0.0_f64; MAX_WLS_NBRS];
-    let mut has_lap = false;
-
-    let mut solved_quad = false;
-    if m >= 6 {
-        let mut ata = [[0.0_f64; 5]; 5];
-        let mut basis = [[0.0_f64; 5]; MAX_WLS_NBRS];
-        let mut weights = [0.0_f64; MAX_WLS_NBRS];
-        for k in 0..m {
-            let (x, y, r) = xy[k];
-            let xs = x * inv_h;
-            let ys = y * inv_h;
-            let b = [xs, ys, 0.5 * xs * xs, xs * ys, 0.5 * ys * ys];
-            let rs = r * inv_h;
-            let w = 1.0 / (rs * rs + 0.05);
-            basis[k] = b;
-            weights[k] = w;
-            for r_idx in 0..5 {
-                let wb = w * b[r_idx];
-                for c_idx in 0..5 {
-                    ata[r_idx][c_idx] += wb * b[c_idx];
-                }
-            }
-        }
-        if let Some(inv_a) = invert_small_matrix::<5>(ata) {
-            let mut lap_tmp = [0.0_f64; MAX_WLS_NBRS];
-            let mut ok = true;
-            for k in 0..m {
-                let b = basis[k];
-                let w = weights[k];
-                let mut gx = 0.0;
-                let mut gy = 0.0;
-                let mut lp = 0.0;
-                for q in 0..5 {
-                    let wbq = w * b[q];
-                    gx += inv_a[0][q] * wbq;
-                    gy += inv_a[1][q] * wbq;
-                    if need_lap {
-                        lp += (inv_a[2][q] + inv_a[4][q]) * wbq;
-                    }
-                }
-                let gx_u = gx * inv_h;
-                let gy_u = gy * inv_h;
-                if !gx_u.is_finite() || !gy_u.is_finite() {
-                    ok = false;
-                    break;
-                }
-                grad[k] = [gx_u, gy_u];
-                if need_lap {
-                    let lp_u = lp * inv_h2;
-                    if !lp_u.is_finite() {
-                        ok = false;
-                        break;
-                    }
-                    lap_tmp[k] = lp_u;
-                }
-            }
-            let max_g = grad[..m]
-                .iter()
-                .map(|g| g[0].abs().max(g[1].abs()))
-                .fold(0.0_f64, f64::max);
-            if ok && max_g <= 50.0 * inv_h {
-                solved_quad = true;
-                if need_lap {
-                    lap = lap_tmp;
-                    has_lap = true;
-                }
-            }
-        }
-    }
-
-    if !solved_quad {
-        let mut a00 = 0.0;
-        let mut a01 = 0.0;
-        let mut a11 = 0.0;
-        let mut weights = [0.0_f64; MAX_WLS_NBRS];
-        for k in 0..m {
-            let (x, y, r) = xy[k];
-            let xs = x * inv_h;
-            let ys = y * inv_h;
-            let rs = r * inv_h;
-            let w = 1.0 / (rs * rs + 0.05);
-            weights[k] = w;
-            a00 += w * xs * xs;
-            a01 += w * xs * ys;
-            a11 += w * ys * ys;
-        }
-        let det = a00 * a11 - a01 * a01;
-        if det > 1.0e-10 * (a00 + a11).powi(2).max(1.0e-20) {
-            let inv_det = 1.0 / det;
-            let i00 = a11 * inv_det;
-            let i01 = -a01 * inv_det;
-            let i11 = a00 * inv_det;
-            for k in 0..m {
-                let xs = xy[k].0 * inv_h;
-                let ys = xy[k].1 * inv_h;
-                let w = weights[k];
-                grad[k] = [
-                    (i00 * xs + i01 * ys) * w * inv_h,
-                    (i01 * xs + i11 * ys) * w * inv_h,
-                ];
-            }
-        } else {
-            let (x0, y0, r0) = xy[0];
-            let inv_r2 = 1.0 / (r0 * r0);
-            grad[..m].fill([0.0, 0.0]);
-            grad[0] = [x0 * inv_r2, y0 * inv_r2];
-        }
-    }
-
     let mut div = [[0.0_f64; 2]; MAX_WLS_NBRS];
-    let mut div_self = [0.0_f64; 2];
-    if need_div {
-        for k in 0..m {
-            let (lat_j, lon_j) = nbr_latlon[k];
-            let (e_lon_j, e_lat_j, p_j) = geo_basis(lat_j, lon_j);
-            let e_lon_tr = parallel_transport(e_lon_j, p_j, p_i);
-            let e_lat_tr = parallel_transport(e_lat_j, p_j, p_i);
-            let c_uu = dot3(e_lon_tr, e_lon_i);
-            let c_uv = dot3(e_lat_tr, e_lon_i);
-            let c_vu = dot3(e_lon_tr, e_lat_i);
-            let c_vv = dot3(e_lat_tr, e_lat_i);
-            let [gx, gy] = grad[k];
-            div[k] = [gx * c_uu + gy * c_vu, gx * c_uv + gy * c_vv];
-            div_self[0] -= gx;
-            div_self[1] -= gy;
-        }
-    }
+
+    let mut work = WlsWorkSlices {
+        basis: &mut basis[..m],
+        weights: &mut weights[..m],
+        grad: &mut grad[..m],
+        lap: (need_lap && m >= 6).then_some(&mut lap[..m]),
+        div: need_div.then_some(&mut div[..m]),
+    };
+    let (has_lap, div_self) = solve_geodesic_wls_in_place(
+        p_i,
+        e_lon_i,
+        e_lat_i,
+        &xy[..m],
+        &nbr_latlon[..m],
+        h,
+        &mut work,
+    );
 
     Some(FixedWlsWeights {
         len: m,
@@ -7372,30 +7315,34 @@ mod tests {
         assert!(south_errs[3] < 5.0e-3, "south_errs={south_errs:?}");
     }
 
-    fn assert_csr_pair_invariants(csr: &CsrPair, nrows: usize, no_diag: bool) {
-        assert_eq!(csr.row_ptr.len(), nrows + 1);
-        assert_eq!(csr.row_ptr[0], 0);
-        assert_eq!(csr.row_ptr[nrows] as usize, csr.col_idx.len());
-        assert_eq!(csr.col_idx.len(), csr.w.len());
+    fn assert_csr_invariants<V: Copy>(
+        row_ptr: &[u32],
+        col_idx: &[u32],
+        w: &[V],
+        nrows: usize,
+        no_diag: bool,
+        is_nonzero: fn(V) -> bool,
+    ) {
+        assert_eq!(row_ptr.len(), nrows + 1);
+        assert_eq!(row_ptr[0], 0);
+        assert_eq!(row_ptr[nrows] as usize, col_idx.len());
+        assert_eq!(col_idx.len(), w.len());
         for r in 0..nrows {
-            let s = csr.row_ptr[r] as usize;
-            let e = csr.row_ptr[r + 1] as usize;
+            let s = row_ptr[r] as usize;
+            let e = row_ptr[r + 1] as usize;
             assert!(s <= e);
             for p in s..e {
-                let c = csr.col_idx[p];
+                let c = col_idx[p];
                 assert!((c as usize) < nrows);
                 if no_diag {
                     assert_ne!(c as usize, r, "unexpected diagonal entry at row {r}");
                 }
-                assert!(
-                    csr.w[p][0] != 0.0 || csr.w[p][1] != 0.0,
-                    "unexpected exact-zero entry at row {r}"
-                );
+                assert!(is_nonzero(w[p]), "unexpected exact-zero entry at row {r}");
                 if p > s {
                     assert!(
-                        csr.col_idx[p - 1] < c,
+                        col_idx[p - 1] < c,
                         "row {r} columns not strictly sorted: {} >= {}",
-                        csr.col_idx[p - 1],
+                        col_idx[p - 1],
                         c
                     );
                 }
@@ -7403,32 +7350,16 @@ mod tests {
         }
     }
 
+    fn assert_csr_pair_invariants(csr: &CsrPair, nrows: usize, no_diag: bool) {
+        assert_csr_invariants(&csr.row_ptr, &csr.col_idx, &csr.w, nrows, no_diag, |v| {
+            v[0] != 0.0 || v[1] != 0.0
+        });
+    }
+
     fn assert_csr_scalar_invariants(csr: &CsrScalar, nrows: usize, no_diag: bool) {
-        assert_eq!(csr.row_ptr.len(), nrows + 1);
-        assert_eq!(csr.row_ptr[0], 0);
-        assert_eq!(csr.row_ptr[nrows] as usize, csr.col_idx.len());
-        assert_eq!(csr.col_idx.len(), csr.w.len());
-        for r in 0..nrows {
-            let s = csr.row_ptr[r] as usize;
-            let e = csr.row_ptr[r + 1] as usize;
-            assert!(s <= e);
-            for p in s..e {
-                let c = csr.col_idx[p];
-                assert!((c as usize) < nrows);
-                if no_diag {
-                    assert_ne!(c as usize, r, "unexpected diagonal entry at row {r}");
-                }
-                assert!(csr.w[p] != 0.0, "unexpected exact-zero entry at row {r}");
-                if p > s {
-                    assert!(
-                        csr.col_idx[p - 1] < c,
-                        "row {r} columns not strictly sorted: {} >= {}",
-                        csr.col_idx[p - 1],
-                        c
-                    );
-                }
-            }
-        }
+        assert_csr_invariants(&csr.row_ptr, &csr.col_idx, &csr.w, nrows, no_diag, |v| {
+            v != 0.0
+        });
     }
 
     #[test]
