@@ -5185,6 +5185,28 @@ impl ConservativePlan {
         Ok(out)
     }
 
+    /// Apply conservative regridding to a single `f64` field compiled at `fullpos-horizontal` optimization level.
+    #[inline(never)]
+    pub fn apply_single_with_mode_f64(
+        &self,
+        values: &[f64],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> Result<Vec<f64>> {
+        self.apply_single_with_mode(values, src_mask, missing_mode)
+    }
+
+    /// Apply conservative regridding to a single `f32` field compiled at `fullpos-horizontal` optimization level.
+    #[inline(never)]
+    pub fn apply_single_with_mode_f32(
+        &self,
+        values: &[f32],
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> Result<Vec<f32>> {
+        self.apply_single_with_mode(values, src_mask, missing_mode)
+    }
+
     /// Apply conservative regridding to a C-contiguous field-major batch `(nfields, n_src) -> (nfields, n_tgt)`
     /// with optional shared `(n_src,)` or per-field `(nfields, n_src)` `src_mask`.
     pub fn apply_batch<T: FullposFloat>(
@@ -5194,6 +5216,30 @@ impl ConservativePlan {
         src_mask: Option<&[bool]>,
     ) -> Result<Vec<T>> {
         self.apply_batch_with_mode(values, nfields, src_mask, MissingValueMode::Renormalize)
+    }
+
+    /// Apply conservative regridding to an `f64` C-contiguous field-major batch compiled at `fullpos-horizontal` optimization level.
+    #[inline(never)]
+    pub fn apply_batch_with_mode_f64(
+        &self,
+        values: &[f64],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> Result<Vec<f64>> {
+        self.apply_batch_with_mode(values, nfields, src_mask, missing_mode)
+    }
+
+    /// Apply conservative regridding to an `f32` C-contiguous field-major batch compiled at `fullpos-horizontal` optimization level.
+    #[inline(never)]
+    pub fn apply_batch_with_mode_f32(
+        &self,
+        values: &[f32],
+        nfields: usize,
+        src_mask: Option<&[bool]>,
+        missing_mode: MissingValueMode,
+    ) -> Result<Vec<f32>> {
+        self.apply_batch_with_mode(values, nfields, src_mask, missing_mode)
     }
 
     /// Apply conservative regridding to a C-contiguous field-major batch `(nfields, n_src) -> (nfields, n_tgt)`

@@ -28,6 +28,17 @@ pub fn should_parallelize(work_items: usize) -> bool {
     crate::thread_pool::active_rayon_threads() > 1
 }
 
+/// Choose an adaptive chunk size (~4 tiles per active Rayon worker thread) clamped to `[min_chunk, max_chunk]`.
+#[inline]
+pub fn balanced_chunk_size(total: usize, min_chunk: usize, max_chunk: usize) -> usize {
+    let lo = min_chunk.min(max_chunk).max(1);
+    let hi = min_chunk.max(max_chunk).max(1);
+    let denom = crate::thread_pool::active_rayon_threads()
+        .saturating_mul(4)
+        .max(1);
+    total.checked_div(denom).unwrap_or(hi).clamp(lo, hi)
+}
+
 /// Call-scoped scratch pool for reusing per-worker scratch buffers across Rayon splits.
 ///
 /// Rayon's `for_each_init` / `try_for_each_init` invokes its initializer once per work-stealing
@@ -1862,5 +1873,9 @@ mod tests {
             },
         );
         assert!(backing.chunks_exact(2).all(|c| c == [1, 2]));
+        assert_eq!(balanced_chunk_size(0, 512, 4_096), 512);
+        assert!(balanced_chunk_size(18_432, 512, 4_096) <= 4_096);
+        assert_eq!(balanced_chunk_size(10, 0, 0), 1);
+        assert_eq!(balanced_chunk_size(10_000_000, 4_096, 512), 4_096);
     }
 }

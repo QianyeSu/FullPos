@@ -24,7 +24,7 @@ use faer::linalg::matmul::matmul;
 use faer::{Accum, Mat, Par};
 use fullpos_core::constants::RA;
 use fullpos_core::streaming::{
-    par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_for_each_vec,
+    balanced_chunk_size, par_chunks_mut, par_chunks_mut_2, par_chunks_mut_3, par_for_each_vec,
     try_par_chunks_mut_with_scratch, try_par_for_each_vec_with_scratch,
 };
 use fullpos_core::{
@@ -561,15 +561,15 @@ pub fn schmidt_to_geographic(
     };
 
     if should_parallelize(n) {
-        const CHUNK: usize = 4_096;
+        let chunk = balanced_chunk_size(n, 512, 4_096);
         let jobs: Vec<_> = lon_deg
-            .chunks_mut(CHUNK)
-            .zip(lat_deg.chunks_mut(CHUNK))
-            .zip(map_factor.chunks_mut(CHUNK))
-            .zip(cos_alpha.chunks_mut(CHUNK))
-            .zip(sin_alpha.chunks_mut(CHUNK))
+            .chunks_mut(chunk)
+            .zip(lat_deg.chunks_mut(chunk))
+            .zip(map_factor.chunks_mut(chunk))
+            .zip(cos_alpha.chunks_mut(chunk))
+            .zip(sin_alpha.chunks_mut(chunk))
             .enumerate()
-            .map(|(c, ((((lg, latg), mf), ca), sa))| (c * CHUNK, lg, latg, mf, ca, sa))
+            .map(|(c, ((((lg, latg), mf), ca), sa))| (c * chunk, lg, latg, mf, ca, sa))
             .collect();
         par_for_each_vec(jobs, true, |(start, lg, latg, mf, ca, sa)| {
             let len = lg.len();
@@ -632,15 +632,15 @@ pub fn geographic_to_schmidt(
     };
 
     if should_parallelize(n) {
-        const CHUNK: usize = 4_096;
+        let chunk = balanced_chunk_size(n, 512, 4_096);
         let jobs: Vec<_> = lon_deg
-            .chunks_mut(CHUNK)
-            .zip(lat_deg.chunks_mut(CHUNK))
-            .zip(map_factor.chunks_mut(CHUNK))
-            .zip(cos_alpha.chunks_mut(CHUNK))
-            .zip(sin_alpha.chunks_mut(CHUNK))
+            .chunks_mut(chunk)
+            .zip(lat_deg.chunks_mut(chunk))
+            .zip(map_factor.chunks_mut(chunk))
+            .zip(cos_alpha.chunks_mut(chunk))
+            .zip(sin_alpha.chunks_mut(chunk))
             .enumerate()
-            .map(|(c, ((((lc, latc), mf), ca), sa))| (c * CHUNK, lc, latc, mf, ca, sa))
+            .map(|(c, ((((lc, latc), mf), ca), sa))| (c * chunk, lc, latc, mf, ca, sa))
             .collect();
         par_for_each_vec(jobs, true, |(start, lc, latc, mf, ca, sa)| {
             let len = lc.len();
@@ -956,8 +956,8 @@ pub fn schmidt_map_factor_geo(
         return Ok(vec![1.0_f64; n]);
     }
     let mut out = vec![0.0_f64; n];
-    const CHUNK: usize = 4_096;
-    par_chunks_mut(&mut out, CHUNK, should_parallelize(n), |start, dst| {
+    let chunk = balanced_chunk_size(n, 512, 4_096);
+    par_chunks_mut(&mut out, chunk, should_parallelize(n), |start, dst| {
         for (i, slot) in dst.iter_mut().enumerate() {
             *slot = schmidt_map_factor_at_geo_point(
                 lon_geo_deg[start + i].to_radians(),
@@ -1096,13 +1096,13 @@ pub fn schmidt_rotate_winds_into<T: FullposFloat, U: FullposFloat>(
             ));
         });
     } else if should_parallelize(total) && nfld == 1 {
-        const CHUNK: usize = 4_096;
+        let chunk = balanced_chunk_size(npts, 512, 4_096);
         let mf_opt = if scale_by_map_factor {
             map_factor
         } else {
             None
         };
-        par_chunks_mut_2(out_u, out_v, CHUNK, true, |off, u_dst, v_dst| {
+        par_chunks_mut_2(out_u, out_v, chunk, true, |off, u_dst, v_dst| {
             let end = off + u_dst.len();
             let u_in = &u[off..end];
             let v_in = &v[off..end];
@@ -3840,11 +3840,11 @@ pub fn schmidt_spectral_regrid_into<T: FullposFloat>(
         *l1 = pt.lon_rad;
         *m1 = pt.mu;
     };
-    const CHUNK: usize = 4_096;
+    let chunk = balanced_chunk_size(npts_tgt, 512, 4_096);
     par_chunks_mut_2(
         &mut lon1_rad,
         &mut mu1_pts,
-        CHUNK,
+        chunk,
         should_parallelize(npts_tgt),
         |start, l1, m1| {
             let end = start + l1.len();
@@ -4289,14 +4289,14 @@ pub fn schmidt_spectral_regrid_vector_into<T: FullposFloat>(
         *latgr = latgr_v;
     };
     if should_parallelize(npts_tgt) {
-        const CHUNK: usize = 4_096;
+        let chunk = balanced_chunk_size(npts_tgt, 512, 4_096);
         let jobs: Vec<_> = lon1_rad
-            .chunks_mut(CHUNK)
-            .zip(mu1_pts.chunks_mut(CHUNK))
-            .zip(lon_geo_rad.chunks_mut(CHUNK))
-            .zip(lat_geo_rad.chunks_mut(CHUNK))
+            .chunks_mut(chunk)
+            .zip(mu1_pts.chunks_mut(chunk))
+            .zip(lon_geo_rad.chunks_mut(chunk))
+            .zip(lat_geo_rad.chunks_mut(chunk))
             .enumerate()
-            .map(|(c, (((l1, m1), lg), latg))| (c * CHUNK, l1, m1, lg, latg))
+            .map(|(c, (((l1, m1), lg), latg))| (c * chunk, l1, m1, lg, latg))
             .collect();
         par_for_each_vec(jobs, true, |(start, l1, m1, lg, latg)| {
             let end = start + l1.len();
@@ -4467,11 +4467,11 @@ fn rotate_comp_to_tgt_frame<T: FullposFloat>(
     } else {
         1.0_f64
     };
-    const CHUNK: usize = 4_096;
+    let chunk = balanced_chunk_size(total, 512, 4_096);
     par_chunks_mut_2(
         out_u,
         out_v,
-        CHUNK,
+        chunk,
         should_parallelize(total),
         |start, du_c, dv_c| {
             for i in 0..du_c.len() {
