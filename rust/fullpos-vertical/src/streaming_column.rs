@@ -2623,6 +2623,100 @@ fn validate_chunked_half_pressures(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn neg_half_p_err(v: f64, k: usize) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "p_half: pressure must be non-negative, got {v} at index {k}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn nonmono_half_p_err(k: usize, prev: f64, v: f64) -> FullposError {
+    FullposError::InvalidArgument(format!(
+        "p_half: half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn validate_col_slow<P: FullposFloat>(col: &[P], reversed: bool) -> Result<()> {
+    let mut prev = f64::NAN;
+    for (k, p) in col.iter().enumerate() {
+        let v = p.to_f64();
+        if v.is_finite() {
+            if v < 0.0 {
+                return Err(neg_half_p_err(v, k));
+            }
+            if prev.is_finite() && ((!reversed && v <= prev) || (reversed && v >= prev)) {
+                return Err(nonmono_half_p_err(k, prev, v));
+            }
+            prev = v;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn validate_tile_slow<P: FullposFloat>(
+    p_s: &[P],
+    base: usize,
+    n_half: usize,
+    n_inner: usize,
+    w: usize,
+    reversed: bool,
+) -> Result<()> {
+    let mut prev = [f64::NAN; VALIDATE_HALF_P_TILE_COLS];
+    for k in 0..n_half {
+        let row = &p_s[base + k * n_inner..base + k * n_inner + w];
+        for (v_t, slot) in row.iter().zip(prev[..w].iter_mut()) {
+            let v = v_t.to_f64();
+            if v.is_finite() {
+                if v < 0.0 {
+                    return Err(neg_half_p_err(v, k));
+                }
+                let p = *slot;
+                if p.is_finite() && ((!reversed && v <= p) || (reversed && v >= p)) {
+                    return Err(nonmono_half_p_err(k, p, v));
+                }
+                *slot = v;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn check_col_fast<P: FullposFloat>(col: &[P], reversed: bool) -> Result<()> {
+    let Some((first, rest)) = col.split_first() else {
+        return Ok(());
+    };
+    let v0 = first.to_f64();
+    let mut any_slow = !((v0 >= 0.0) & (v0 < f64::INFINITY));
+    if !any_slow {
+        let mut prev = v0;
+        if !reversed {
+            for &x in rest {
+                let c = x.to_f64();
+                any_slow |= !((c > prev) & (c < f64::INFINITY));
+                prev = c;
+            }
+        } else {
+            for &x in rest {
+                let c = x.to_f64();
+                any_slow |= !((c >= 0.0) & (c < prev));
+                prev = c;
+            }
+        }
+    }
+    if any_slow {
+        return validate_col_slow(col, reversed);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_half_pressures_typed<P: FullposFloat>(
     p_s: &[P],
     p_is_1d: bool,
@@ -2631,25 +2725,11 @@ pub(crate) fn validate_half_pressures_typed<P: FullposFloat>(
     n_inner: usize,
     reversed: bool,
 ) -> Result<()> {
-    if p_is_1d {
-        let mut prev = f64::NAN;
-        for (k, p) in p_s.iter().enumerate().take(n_half) {
-            let v = p.to_f64();
-            if v.is_finite() {
-                if v < 0.0 {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "p_half: pressure must be non-negative, got {v} at index {k}"
-                    )));
-                }
-                if prev.is_finite() && ((!reversed && v <= prev) || (reversed && v >= prev)) {
-                    return Err(FullposError::InvalidArgument(format!(
-                        "p_half: half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                    )));
-                }
-                prev = v;
-            }
-        }
+    if n_half == 0 {
         return Ok(());
+    }
+    if p_is_1d {
+        return check_col_fast(&p_s[..n_half.min(p_s.len())], reversed);
     }
 
     let ncol = n_outer.saturating_mul(n_inner);
@@ -2661,24 +2741,7 @@ pub(crate) fn validate_half_pressures_typed<P: FullposFloat>(
     if n_inner == 1 {
         let check_col = |j: usize| -> Result<()> {
             let col = &p_s[j * n_half..(j + 1) * n_half];
-            let mut prev = f64::NAN;
-            for (k, p) in col.iter().enumerate() {
-                let v = p.to_f64();
-                if v.is_finite() {
-                    if v < 0.0 {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "p_half: pressure must be non-negative, got {v} at index {k}"
-                        )));
-                    }
-                    if prev.is_finite() && ((!reversed && v <= prev) || (reversed && v >= prev)) {
-                        return Err(FullposError::InvalidArgument(format!(
-                            "p_half: half-level pressures must be strictly monotonic (index {k}: {prev} -> {v})"
-                        )));
-                    }
-                    prev = v;
-                }
-            }
-            Ok(())
+            check_col_fast(col, reversed)
         };
         if parallelize {
             (0..ncol).into_par_iter().try_for_each(check_col)
@@ -2692,27 +2755,45 @@ pub(crate) fn validate_half_pressures_typed<P: FullposFloat>(
             let o = tile_id / n_inner_tiles;
             let col_start = (tile_id % n_inner_tiles) * VALIDATE_HALF_P_TILE_COLS;
             let w = (n_inner - col_start).min(VALIDATE_HALF_P_TILE_COLS);
-            let mut prev = [f64::NAN; VALIDATE_HALF_P_TILE_COLS];
             let base = o * n_half * n_inner + col_start;
-            for k in 0..n_half {
-                let row = &p_s[base + k * n_inner..base + k * n_inner + w];
-                for lj in 0..w {
-                    let v = row[lj].to_f64();
-                    if v.is_finite() {
-                        if v < 0.0 {
-                            return Err(FullposError::InvalidArgument(format!(
-                                "p_half: pressure must be non-negative, got {v} at index {k}"
-                            )));
+            let row0 = &p_s[base..base + w];
+            let mut any_slow = false;
+            for &x in row0 {
+                let v = x.to_f64();
+                any_slow |= !((v >= 0.0) & (v < f64::INFINITY));
+            }
+            if !any_slow {
+                let mut prev_row = row0;
+                if !reversed {
+                    for k in 1..n_half {
+                        let cur_row = &p_s[base + k * n_inner..base + k * n_inner + w];
+                        for (&cx, &px) in cur_row.iter().zip(prev_row.iter()) {
+                            let c = cx.to_f64();
+                            let p = px.to_f64();
+                            any_slow |= !((c > p) & (c < f64::INFINITY));
                         }
-                        let p = prev[lj];
-                        if p.is_finite() && ((!reversed && v <= p) || (reversed && v >= p)) {
-                            return Err(FullposError::InvalidArgument(format!(
-                                "p_half: half-level pressures must be strictly monotonic (index {k}: {p} -> {v})"
-                            )));
+                        if any_slow {
+                            break;
                         }
-                        prev[lj] = v;
+                        prev_row = cur_row;
+                    }
+                } else {
+                    for k in 1..n_half {
+                        let cur_row = &p_s[base + k * n_inner..base + k * n_inner + w];
+                        for (&cx, &px) in cur_row.iter().zip(prev_row.iter()) {
+                            let c = cx.to_f64();
+                            let p = px.to_f64();
+                            any_slow |= !((c >= 0.0) & (c < p));
+                        }
+                        if any_slow {
+                            break;
+                        }
+                        prev_row = cur_row;
                     }
                 }
+            }
+            if any_slow {
+                return validate_tile_slow(p_s, base, n_half, n_inner, w, reversed);
             }
             Ok(())
         };
@@ -6200,6 +6281,109 @@ mod tests {
             )
             .unwrap();
             a_rev.merge(&b_rev).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_validate_half_pressures_fast_and_slow_paths_parity() {
+        let n_half = 5usize;
+        let asc_prof = [0.0_f64, 20_000.0, 50_000.0, 80_000.0, 100_000.0];
+        let desc_prof = [100_000.0_f64, 80_000.0, 50_000.0, 20_000.0, 0.0];
+
+        // Empty n_half == 0 succeeds across 1D, flat, and strided layouts.
+        validate_half_pressures_typed::<f64>(&[], true, 0, 0, 1, false).unwrap();
+        validate_half_pressures_typed::<f64>(&[], false, 0, 2, 130, true).unwrap();
+
+        // 1D validation runs even when ncol == 0.
+        validate_half_pressures_typed(&asc_prof, true, n_half, 0, 1, false).unwrap();
+        validate_half_pressures_typed(&desc_prof, true, n_half, 0, 1, true).unwrap();
+        assert!(matches!(
+            validate_half_pressures_typed(&asc_prof, true, n_half, 0, 1, true),
+            Err(FullposError::InvalidArgument(_))
+        ));
+
+        for &reversed in &[false, true] {
+            let prof = if reversed { desc_prof } else { asc_prof };
+            // Multi-tile strided layout (n_outer = 2, n_inner = 200 -> 4 tiles per outer slice).
+            let n_outer = 2usize;
+            let n_inner = 200usize;
+            let mut strided = vec![0.0_f64; n_outer * n_half * n_inner];
+            let mut flat = vec![0.0_f64; n_inner * n_half];
+            for o in 0..n_outer {
+                for k in 0..n_half {
+                    for i in 0..n_inner {
+                        strided[(o * n_half + k) * n_inner + i] = prof[k];
+                    }
+                }
+            }
+            for j in 0..n_inner {
+                for k in 0..n_half {
+                    flat[j * n_half + k] = prof[k];
+                }
+            }
+
+            // Clean fast path (f64 and f32).
+            validate_half_pressures_typed(&strided, false, n_half, n_outer, n_inner, reversed)
+                .unwrap();
+            validate_half_pressures_typed(&flat, false, n_half, n_inner, 1, reversed).unwrap();
+            let strided_f32: Vec<f32> = strided.iter().map(|&v| v as f32).collect();
+            validate_half_pressures_typed(&strided_f32, false, n_half, n_outer, n_inner, reversed)
+                .unwrap();
+
+            // Valid NaN / +-Inf gaps in a late tile trigger slow path and still succeed.
+            let mut with_gaps = strided.clone();
+            let target_col = 135usize;
+            with_gaps[(1 * n_half) * n_inner + target_col] = f64::NAN;
+            with_gaps[(1 * n_half + 2) * n_inner + target_col] = f64::INFINITY;
+            with_gaps[(1 * n_half + 4) * n_inner + target_col] = f64::NEG_INFINITY;
+            validate_half_pressures_typed(&with_gaps, false, n_half, n_outer, n_inner, reversed)
+                .unwrap();
+
+            // Negative pressure at k == 0 and at k > 0 (after NaN at k == 0) must be rejected.
+            let mut neg_k0 = strided.clone();
+            neg_k0[target_col] = -1.0;
+            assert!(matches!(
+                validate_half_pressures_typed(&neg_k0, false, n_half, n_outer, n_inner, reversed),
+                Err(FullposError::InvalidArgument(_))
+            ));
+            let mut neg_after_nan = strided.clone();
+            neg_after_nan[target_col] = f64::NAN;
+            neg_after_nan[2 * n_inner + target_col] = -5.0;
+            assert!(matches!(
+                validate_half_pressures_typed(
+                    &neg_after_nan,
+                    false,
+                    n_half,
+                    n_outer,
+                    n_inner,
+                    reversed
+                ),
+                Err(FullposError::InvalidArgument(_))
+            ));
+
+            // Inversion spanning a NaN gap must be rejected on both strided and flat layouts.
+            let mut inv_across_nan = strided.clone();
+            inv_across_nan[(1 * n_half + 2) * n_inner + target_col] = f64::NAN;
+            inv_across_nan[(1 * n_half + 3) * n_inner + target_col] = prof[1];
+            assert!(matches!(
+                validate_half_pressures_typed(
+                    &inv_across_nan,
+                    false,
+                    n_half,
+                    n_outer,
+                    n_inner,
+                    reversed
+                ),
+                Err(FullposError::InvalidArgument(_))
+            ));
+
+            let mut flat_inv = flat.clone();
+            flat_inv[target_col * n_half + 2] = f64::NAN;
+            flat_inv[target_col * n_half + 3] = prof[1];
+            assert!(matches!(
+                validate_half_pressures_typed(&flat_inv, false, n_half, n_inner, 1, reversed),
+                Err(FullposError::InvalidArgument(_))
+            ));
         }
     }
 }
