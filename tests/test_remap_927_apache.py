@@ -1231,3 +1231,367 @@ def test_apache_pressure_interpolate_dataset_honors_use_ctstar() -> None:
         config=ApacheConfig(enable_lescale=True, use_ctstar=True),
     )
     assert float(np.max(np.abs(ds_true["t"].values - ds_false["t"].values))) > 1.0
+
+
+def test_apache_default_single_call_dispatch_and_slab_parity(monkeypatch) -> None:
+    """Default APACHE calls dispatch once on full 3D arrays and match slabbed outputs."""
+    import fullpos._vertical.remap_927 as r927
+    from fullpos import resource_budget
+
+    nlev, nlat, nlon = 12, 16, 16
+    ncol = nlat * nlon
+    ak, bk = _ifs_ab(nlev)
+    eta_f = (np.arange(nlev, dtype=np.float64) + 0.5) / nlev
+    rng = np.random.default_rng(92701)
+    ps = 96000.0 + 4000.0 * rng.random((nlat, nlon))
+    oro1 = (100.0 + 800.0 * rng.random((nlat, nlon))) * _RG
+    oro2 = (200.0 + 1200.0 * rng.random((nlat, nlon))) * _RG
+    levels = np.array([30000.0, 50000.0, 85000.0, 98000.0], dtype=np.float64)
+
+    calls: list[tuple[tuple[int, ...], int]] = []
+    legacy_calls: list[tuple[tuple[int, ...], int]] = []
+    orig_native = r927._get_vertical_native()
+
+    class _NativeSpy:
+        def __getattr__(self, name: str):
+            attr = getattr(orig_native, name)
+            if name == "apache_remap_927":
+
+                def wrapped(*args, **kwargs):
+                    calls.append(
+                        (
+                            tuple(np.asarray(args[0]).shape),
+                            int(np.asarray(args[3]).size),
+                        )
+                    )
+                    return attr(*args, **kwargs)
+
+                return wrapped
+            if name == "apache_pressure_interpolate":
+
+                def wrapped_legacy(*args, **kwargs):
+                    legacy_calls.append(
+                        (
+                            tuple(np.asarray(args[0]).shape),
+                            int(np.asarray(args[6]).size),
+                        )
+                    )
+                    return attr(*args, **kwargs)
+
+                return wrapped_legacy
+            return attr
+
+    monkeypatch.setattr(r927, "_get_vertical_native", lambda: _NativeSpy())
+
+    for dtype in (np.float64, np.float32):
+        t = (
+            215.0
+            + 72.0 * eta_f[:, None, None]
+            + rng.normal(0.0, 0.5, (nlev, nlat, nlon))
+        ).astype(dtype)
+        u = (
+            5.0
+            + 20.0 * (1.0 - eta_f[:, None, None])
+            + rng.normal(0.0, 0.2, (nlev, nlat, nlon))
+        ).astype(dtype)
+        v = (
+            -4.0
+            + 8.0 * np.sin(np.pi * eta_f[:, None, None])
+            + rng.normal(0.0, 0.2, (nlev, nlat, nlon))
+        ).astype(dtype)
+        q = np.clip(
+            2.0e-5
+            + 0.011 * (eta_f[:, None, None] ** 3)
+            + rng.normal(0.0, 1.0e-5, (nlev, nlat, nlon)),
+            1.0e-6,
+            None,
+        ).astype(dtype)
+
+        # 1. apache_pressure_interpolate: default single native call vs explicit chunk_size
+        calls.clear()
+        res_default = apache_pressure_interpolate(
+            t,
+            u,
+            v,
+            q,
+            ak,
+            bk,
+            ps,
+            levels,
+            source_orography=oro1,
+            target_orography=oro2,
+            lescale=True,
+            pdpblc=17500.0,
+            axis=0,
+        )
+        assert len(calls) == 1
+        assert calls[0] == ((1, nlev, ncol), ncol)
+
+        calls.clear()
+        res_slab = apache_pressure_interpolate(
+            t,
+            u,
+            v,
+            q,
+            ak,
+            bk,
+            ps,
+            levels,
+            source_orography=oro1,
+            target_orography=oro2,
+            lescale=True,
+            pdpblc=17500.0,
+            axis=0,
+            chunk_size=16,
+        )
+        assert len(calls) > 1
+        for arr_def, arr_slb in zip(res_default, res_slab, strict=False):
+            assert arr_def.dtype == np.dtype(dtype)
+            assert arr_slb.dtype == np.dtype(dtype)
+            np.testing.assert_allclose(
+                arr_def, arr_slb, rtol=1e-11, atol=1e-12, equal_nan=True
+            )
+
+        # 2. remap_model_levels_3d mapping path: default single native call vs explicit chunks
+        mapping = {"t": t, "u": u, "v": v, "q": q, "sp": ps}
+        calls.clear()
+        rm_default = remap_model_levels_3d(
+            mapping,
+            hybrid_coefficients=(ak, bk),
+            target_pressure_levels=levels,
+            source_orography=oro1,
+            target_orography=oro2,
+            lescale=True,
+            pdpblc=17500.0,
+            axis=(1, 2),
+            vertical_axis=0,
+        )
+        assert len(calls) == 1
+        assert calls[0] == ((1, nlev, ncol), ncol)
+
+        calls.clear()
+        rm_slab = remap_model_levels_3d(
+            mapping,
+            hybrid_coefficients=(ak, bk),
+            target_pressure_levels=levels,
+            source_orography=oro1,
+            target_orography=oro2,
+            lescale=True,
+            pdpblc=17500.0,
+            axis=(1, 2),
+            vertical_axis=0,
+            chunks=16,
+        )
+        assert len(calls) > 1
+        for key in ("t", "u", "v", "q"):
+            assert rm_default[key].dtype == np.dtype(dtype)
+            np.testing.assert_allclose(
+                rm_default[key],
+                rm_slab[key],
+                rtol=1e-11,
+                atol=1e-12,
+                equal_nan=True,
+            )
+
+    # Thread-only resource_budget must not trigger slabbing; tight max_mem must trigger slabbing
+    mapping_f64 = {"t": t.astype(np.float64), "sp": ps}
+    calls.clear()
+    with resource_budget(num_threads=2):
+        rm_threads = remap_model_levels_3d(
+            mapping_f64,
+            hybrid_coefficients=(ak, bk),
+            target_pressure_levels=levels,
+            axis=(1, 2),
+            vertical_axis=0,
+        )
+    assert len(calls) == 1
+
+    calls.clear()
+    with resource_budget(max_mem="4KiB"):
+        rm_tight = remap_model_levels_3d(
+            mapping_f64,
+            hybrid_coefficients=(ak, bk),
+            target_pressure_levels=levels,
+            axis=(1, 2),
+            vertical_axis=0,
+        )
+    assert len(calls) > 1
+    np.testing.assert_allclose(
+        rm_threads["t"], rm_tight["t"], rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+    # Empty grid (ncol == 0) takes single-call path across 3D, 2D legacy, and mapping
+    calls.clear()
+    legacy_calls.clear()
+    empty_t = np.empty((nlev, 0, 4), dtype=np.float64)
+    empty_ps = np.empty((0, 4), dtype=np.float64)
+    empty_out = apache_pressure_interpolate(
+        empty_t, ak=ak, bk=bk, ps=empty_ps, targets=levels, axis=0
+    )
+    assert len(calls) == 1
+    assert empty_out[0].shape == (levels.size, 0, 4)
+
+    calls.clear()
+    empty_rm = remap_model_levels_3d(
+        {
+            "t": empty_t,
+            "q": np.empty((nlev, 0, 4), dtype=np.float64),
+            "sp": empty_ps,
+            "z": np.empty((0, 4), dtype=np.float64),
+        },
+        hybrid_coefficients=(ak, bk),
+        target_pressure_levels=levels,
+        target_orography=np.empty((0, 4), dtype=np.float64),
+        axis=(1, 2),
+        vertical_axis=0,
+    )
+    assert len(calls) == 1
+    assert empty_rm["t"].shape == (levels.size, 0, 4)
+    assert empty_rm["sp"].shape == (0, 4)
+
+    # Legacy 2D path: single native legacy call by default, slabs via apache_remap_927 under budget
+    t_2d = np.ascontiguousarray(t.astype(np.float64).reshape(nlev, ncol).T)
+    u_2d = np.ascontiguousarray(u.astype(np.float64).reshape(nlev, ncol).T)
+    v_2d = np.ascontiguousarray(v.astype(np.float64).reshape(nlev, ncol).T)
+    q_2d = np.ascontiguousarray(q.astype(np.float64).reshape(nlev, ncol).T)
+    ps_1d = np.ascontiguousarray(ps.reshape(ncol))
+    tgt_2d = np.broadcast_to(levels, (ncol, levels.size)).copy()
+
+    calls.clear()
+    legacy_calls.clear()
+    leg_def = apache_pressure_interpolate(
+        t_2d, u_2d, v_2d, q_2d, ak, bk, ps_1d, tgt_2d, axis=-1
+    )
+    assert len(legacy_calls) == 1
+    assert len(calls) == 0
+
+    calls.clear()
+    legacy_calls.clear()
+    with resource_budget(max_mem="4KiB"):
+        leg_bud = apache_pressure_interpolate(
+            t_2d, u_2d, v_2d, q_2d, ak, bk, ps_1d, tgt_2d, axis=-1
+        )
+    assert len(legacy_calls) == 0
+    assert len(calls) > 1
+    for arr_a, arr_b in zip(leg_def, leg_bud, strict=False):
+        np.testing.assert_allclose(arr_a, arr_b, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    # Reversed vertical coordinates + NaN columns/ps parity under default vs tight budget
+    t_nan = t.astype(np.float64).copy()
+    u_nan = u.astype(np.float64).copy()
+    v_nan = v.astype(np.float64).copy()
+    q_nan = q.astype(np.float64).copy()
+    ps_nan = ps.copy()
+    ps_nan[0, 0] = np.nan
+    ps_nan[0, 1] = -500.0
+    t_nan[3, 0, 2] = np.nan
+    q_nan[4, 0, 3] = np.nan
+
+    calls.clear()
+    asc_def = apache_pressure_interpolate(
+        t_nan, u_nan, v_nan, q_nan, ak, bk, ps_nan, levels, axis=0
+    )
+    assert len(calls) == 1
+
+    calls.clear()
+    rev_def = apache_pressure_interpolate(
+        t_nan[::-1],
+        u_nan[::-1],
+        v_nan[::-1],
+        q_nan[::-1],
+        ak[::-1],
+        bk[::-1],
+        ps_nan,
+        levels,
+        axis=0,
+    )
+    assert len(calls) == 1
+
+    calls.clear()
+    with resource_budget(max_mem="4KiB"):
+        rev_bud = apache_pressure_interpolate(
+            t_nan[::-1],
+            u_nan[::-1],
+            v_nan[::-1],
+            q_nan[::-1],
+            ak[::-1],
+            bk[::-1],
+            ps_nan,
+            levels,
+            axis=0,
+        )
+    assert len(calls) > 1
+    assert np.isnan(rev_def[0][:, 0, 0]).all()
+    assert np.isnan(rev_def[0][:, 0, 1]).all()
+    for a_asc, a_rev, a_bud in zip(asc_def, rev_def, rev_bud, strict=False):
+        np.testing.assert_allclose(a_rev, a_asc, rtol=1e-11, atol=1e-12, equal_nan=True)
+        np.testing.assert_allclose(a_bud, a_rev, rtol=1e-11, atol=1e-12, equal_nan=True)
+
+    # FULLPOS_MAX_MEM_BYTES env override must still engage slabbing via has_explicit_slab_override
+    calls.clear()
+    monkeypatch.setenv("FULLPOS_MAX_MEM_BYTES", "4KiB")
+    env_slab = remap_model_levels_3d(
+        mapping_f64,
+        hybrid_coefficients=(ak, bk),
+        target_pressure_levels=levels,
+        axis=(1, 2),
+        vertical_axis=0,
+    )
+    assert len(calls) > 1
+    np.testing.assert_allclose(
+        rm_threads["t"], env_slab["t"], rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+
+def test_resolve_apache_batch_cols_zero_scratch_modeling() -> None:
+    """Zero per-column scratch models working memory accurately under explicit budgets."""
+    from fullpos import resource_budget
+    from fullpos._vertical._stream_dispatch import resolve_numpy_column_slab_size
+    from fullpos._vertical.remap_927 import _resolve_apache_batch_cols
+
+    ncol = 721 * 1440
+    nlev = 137
+    itemsize = 8
+    n_fields = 4
+
+    assert _resolve_apache_batch_cols(0, nlev, itemsize, name="apache_test") == 0
+    assert (
+        _resolve_apache_batch_cols(
+            ncol, nlev, itemsize, name="apache_test", n_fields=n_fields
+        )
+        == ncol
+    )
+    with resource_budget(num_threads=4):
+        assert (
+            _resolve_apache_batch_cols(
+                ncol, nlev, itemsize, name="apache_test", n_fields=n_fields
+            )
+            == ncol
+        )
+
+    # Under a tight explicit budget, scratch_per_col_level=0 allows 4x larger slabs than 24
+    # (4.24 GiB vs 16.96 GiB modeled working memory for 4 float64 fields on 137 x 721 x 1440).
+    with resource_budget(max_mem="512MiB"):
+        cols_zero = resolve_numpy_column_slab_size(
+            ncol,
+            nlev,
+            itemsize,
+            name="apache_test",
+            n_fields=n_fields,
+            scratch_per_col_level=0,
+        )
+        cols_legacy = resolve_numpy_column_slab_size(
+            ncol,
+            nlev,
+            itemsize,
+            name="apache_test",
+            n_fields=n_fields,
+            scratch_per_col_level=24,
+        )
+        cols_helper = _resolve_apache_batch_cols(
+            ncol, nlev, itemsize, name="apache_test", n_fields=n_fields
+        )
+    assert cols_helper == cols_zero
+    assert cols_zero < ncol
+    assert cols_zero > cols_legacy
+    assert cols_zero >= 3 * cols_legacy

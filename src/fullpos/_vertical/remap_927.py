@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 
 from .._grid_utils import _referenced_grid_mapping_names, is_grid_mapping_coord
-from .._resource_budget import scoped_threads
+from .._resource_budget import has_explicit_slab_override, scoped_threads
 from .._units import convert_to_si
 from .._xarray_compat import import_xarray, is_dataarray, is_dataset
 from ..metadata import (
@@ -62,7 +62,6 @@ from ._stream_dispatch import (
 from .column_integral import (
     _auto_lead_chunks_for_budget,
     _budget_ctx,
-    _resolve_col_batch_size,
 )
 from .config import (
     ApacheConfigLike,
@@ -193,6 +192,38 @@ def _iter_strided_col_windows(n_outer: int, n_inner: int, batch_cols: int):
                 yield o, o + 1, i0, i1, base + i0, base + i1
 
 
+def _resolve_apache_batch_cols(
+    ncol: int,
+    nlev: int,
+    itemsize: int,
+    *,
+    name: str,
+    n_fields: int = 1,
+    chunks: Any = None,
+    explicit_batch: int | None = None,
+) -> int:
+    """Resolve column batch size for native strided APACHE 927 kernels.
+
+    Native Rust APACHE kernels tile strided 3D arrays in parallel with O(1)
+    thread-local scratch, so default calls without explicit chunking or active
+    memory/slab budget overrides dispatch directly in a single native call.
+    """
+    if ncol <= 0:
+        return 0
+    if chunks is None and explicit_batch is None and not has_explicit_slab_override():
+        return ncol
+    return resolve_numpy_column_slab_size(
+        ncol,
+        nlev,
+        itemsize,
+        name=name,
+        n_fields=n_fields,
+        chunks=chunks,
+        explicit_batch=explicit_batch,
+        scratch_per_col_level=0,
+    )
+
+
 def _apache_remap_batched(
     *,
     t_3d: np.ndarray,
@@ -238,7 +269,7 @@ def _apache_remap_batched(
         + len(tr_3ds)
         + int(tgt_3d is not None)
     )
-    batch_cols = resolve_numpy_column_slab_size(
+    batch_cols = _resolve_apache_batch_cols(
         ncol,
         max(nlev_in, nout),
         t_3d.dtype.itemsize,
@@ -246,7 +277,6 @@ def _apache_remap_batched(
         n_fields=n_fields,
         chunks=chunks,
         explicit_batch=explicit_batch,
-        scratch_per_col_level=24,
     )
     if batch_cols >= ncol or ncol == 0:
         ps_tgt_1d = target_ps_1d
@@ -618,13 +648,12 @@ def apache_pressure_interpolate(
             + len(tr_arrs)
             + int(targets_si is not None and np.asarray(targets_si).ndim > 1)
         )
-        batch_est = _resolve_col_batch_size(
+        batch_est = _resolve_apache_batch_cols(
             ncol,
             nlev_in,
             work_dtype.itemsize,
             name="apache_pressure_interpolate",
             n_fields=n_fields_est,
-            scratch_per_col_level=24,
             explicit_batch=chunk_size,
         )
         is_legacy_2d = (
