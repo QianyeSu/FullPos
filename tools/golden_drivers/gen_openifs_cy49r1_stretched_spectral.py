@@ -7,7 +7,8 @@ Compiles unmodified ECMWF OpenIFS CY49R1 routines (``FPFILTER``, ``CPFPFILTER``,
 linked against compiled unmodified ECMWF ``ecTrans 1.0.0`` + ``fiat 1.0.0`` and
 ``openifs_cy49r1_stretched_spectral_shim.F90``, executes every stretched filter
 and tilted/stretched Schmidt geometry & spectral transform case, and emits
-``tests/fixtures/golden/openifs_cy49r1_stretched_spectral_v1.json``.
+``tests/fixtures/golden/openifs_cy49r1_stretched_filters_v1.json`` and
+``tests/fixtures/golden/openifs_cy49r1_schmidt_tilted_v1.json``.
 """
 
 from __future__ import annotations
@@ -837,7 +838,7 @@ def _build_tilted_schmidt_cases(
         ec_fit_p0 = ctx_f8.dir_scalar(gp_comp.reshape(1, -1))
 
         # Pure T7 SO(3) Wigner-D reference via compiled ecTrans on F8
-        rng = np.random.default_rng(601)
+        rng = np.random.default_rng(20250401)
         spec_so3_src = np.zeros((1, ctx_f8.nspec2), dtype=np.float64)
         pos = 0
         for m in range(nsmax + 1):
@@ -892,11 +893,9 @@ def _build_tilted_schmidt_cases(
                     p += 2
             return total
 
-        for cfg in configs:
-            rstret = float(cfg["rstret"])
-            lon_p_deg = float(cfg["lon_p"])
-            lat_p_deg = float(cfg["lat_p"])
-
+        def _call_sugem2(
+            rstret_val: float, lon_p_val: float, lat_p_val: float
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
             gelam = np.zeros(ngptot, dtype=np.float64)
             gelat = np.zeros(ngptot, dtype=np.float64)
             gm = np.zeros(ngptot, dtype=np.float64)
@@ -909,9 +908,9 @@ def _build_tilted_schmidt_cases(
                 nlat,
                 nlon,
                 nloen.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
-                rstret,
-                math.radians(lon_p_deg),
-                math.sin(math.radians(lat_p_deg)),
+                rstret_val,
+                math.radians(lon_p_val),
+                math.sin(math.radians(lat_p_val)),
                 gelam.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 gelat.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                 gm.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -920,20 +919,33 @@ def _build_tilted_schmidt_cases(
                 gaw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             )
 
-            shift = nlon // 2
-            if abs(lat_p_deg - 90.0) <= 1e-12 and abs(lon_p_deg) <= 1e-12:
-                shift_eff = 0
-            else:
-                shift_eff = shift
-            lon_geo_sugem = np.roll(
-                np.degrees(gelam).reshape(nlat, nlon) % 360.0, shift_eff, axis=1
+            shift_eff = (
+                0
+                if abs(lat_p_val - 90.0) <= 1e-12 and abs(lon_p_val) <= 1e-12
+                else (nlon // 2)
             )
-            lat_geo_sugem = np.roll(
-                np.degrees(gelat).reshape(nlat, nlon), shift_eff, axis=1
+            return (
+                np.roll(
+                    np.degrees(gelam).reshape(nlat, nlon) % 360.0, shift_eff, axis=1
+                ),
+                np.roll(np.degrees(gelat).reshape(nlat, nlon), shift_eff, axis=1),
+                np.roll(gm.reshape(nlat, nlon), shift_eff, axis=1),
+                np.roll(gnordm.reshape(nlat, nlon), shift_eff, axis=1),
+                np.roll(gnordl.reshape(nlat, nlon), shift_eff, axis=1),
             )
-            map_factor = np.roll(gm.reshape(nlat, nlon), shift_eff, axis=1)
-            cos_alpha = np.roll(gnordm.reshape(nlat, nlon), shift_eff, axis=1)
-            sin_alpha = np.roll(gnordl.reshape(nlat, nlon), shift_eff, axis=1)
+
+        for cfg in configs:
+            rstret = float(cfg["rstret"])
+            lon_p_deg = float(cfg["lon_p"])
+            lat_p_deg = float(cfg["lat_p"])
+
+            (
+                lon_geo_sugem,
+                lat_geo_sugem,
+                map_factor,
+                cos_alpha,
+                sin_alpha,
+            ) = _call_sugem2(rstret, lon_p_deg, lat_p_deg)
 
             ec_fit_p1 = ctx_f8.dir_scalar(
                 (gp_comp / map_factor[None, :, :]).reshape(1, -1)
@@ -949,57 +961,11 @@ def _build_tilted_schmidt_cases(
             )
 
             # Tier 1 target (rstret=cfg.rstret, untilted pole lat_p=90) exact grid evaluation
-            gelam_t1 = np.zeros(ngptot, dtype=np.float64)
-            gelat_t1 = np.zeros(ngptot, dtype=np.float64)
-            gm_t1 = np.zeros(ngptot, dtype=np.float64)
-            gnordm_t1 = np.zeros(ngptot, dtype=np.float64)
-            gnordl_t1 = np.zeros(ngptot, dtype=np.float64)
-            gaw_t1 = np.zeros(ngptot, dtype=np.float64)
-            cy_lib.cy49r1_sugem2_nsttyp2_c(
-                nsmax,
-                nlat,
-                nlon,
-                nloen.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
-                rstret,
-                0.0,
-                1.0,
-                gelam_t1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gelat_t1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gm_t1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gnordm_t1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gnordl_t1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gaw_t1.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            )
-            lon_t1 = np.degrees(gelam_t1).reshape(nlat, nlon) % 360.0
-            lat_t1 = np.degrees(gelat_t1).reshape(nlat, nlon)
+            lon_t1, lat_t1, _, _, _ = _call_sugem2(rstret, 0.0, 90.0)
             tier1_exact = _analytic_sh_field(lon_t1, lat_t1)[None, :, :]
 
             # Tier 2 (pure rotation, rstret=1.0) SO(3) Wigner-D via SUGEM2 NSTTYP=2 + ecTrans DIR_TRANS
-            gelam_t2 = np.zeros(ngptot, dtype=np.float64)
-            gelat_t2 = np.zeros(ngptot, dtype=np.float64)
-            gm_t2 = np.zeros(ngptot, dtype=np.float64)
-            gnordm_t2 = np.zeros(ngptot, dtype=np.float64)
-            gnordl_t2 = np.zeros(ngptot, dtype=np.float64)
-            gaw_t2 = np.zeros(ngptot, dtype=np.float64)
-            cy_lib.cy49r1_sugem2_nsttyp2_c(
-                nsmax,
-                nlat,
-                nlon,
-                nloen.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
-                1.0,
-                math.radians(lon_p_deg),
-                math.sin(math.radians(lat_p_deg)),
-                gelam_t2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gelat_t2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gm_t2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gnordm_t2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gnordl_t2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-                gaw_t2.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-            )
-            lon_t2 = np.roll(
-                np.degrees(gelam_t2).reshape(nlat, nlon) % 360.0, shift, axis=1
-            )
-            lat_t2 = np.roll(np.degrees(gelat_t2).reshape(nlat, nlon), shift, axis=1)
+            lon_t2, lat_t2, _, _, _ = _call_sugem2(1.0, lon_p_deg, lat_p_deg)
             so3_rot_gp = _eval_sh_grid(spec_so3_src, lon_t2, lat_t2)[None, :, :]
             so3_rot_spec = ctx_f8.dir_scalar(so3_rot_gp.reshape(1, -1))
 
@@ -1125,10 +1091,8 @@ def generate_fixture(
         }
         filters_path = out_dir / "openifs_cy49r1_stretched_filters_v1.json"
         schmidt_path = out_dir / "openifs_cy49r1_schmidt_tilted_v1.json"
-        n_f = write_golden_fixture(filters_path, filters_payload, repo_root=REPO_ROOT)
-        n_s = write_golden_fixture(schmidt_path, schmidt_payload, repo_root=REPO_ROOT)
-        print(f"Wrote {filters_path} ({n_f} bytes)")
-        print(f"Wrote {schmidt_path} ({n_s} bytes)")
+        write_golden_fixture(filters_path, filters_payload, repo_root=REPO_ROOT)
+        write_golden_fixture(schmidt_path, schmidt_payload, repo_root=REPO_ROOT)
         return filters_path
 
 
