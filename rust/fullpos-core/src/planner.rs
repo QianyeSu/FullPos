@@ -270,6 +270,8 @@ pub struct StreamingRechunkPlan {
     pub total_io_ops: u128,
     pub num_workers: usize,
     pub rayon_threads_per_worker: usize,
+    pub single_process_rayon_threads: usize,
+    pub prefetch_buffers: usize,
     pub extra_private_bytes: u64,
     pub shared_mmap_bytes: u64,
     pub vertical_chunk_levels: Option<usize>,
@@ -2964,22 +2966,27 @@ pub fn plan_streaming_rechunk_with_streaming_policy_env(
     } else {
         current_threads.max(1)
     };
+    let single_process_rayon_threads = current_threads.min(alloc_cpus).max(1);
+    let eff_prefetch_buffers = prefetch_buffers.max(1);
 
     let horiz_tgt_elems = checked_prod_u128(horiz_tgt_shape);
     let src_plane_bytes = (horiz_src_elements as u128).saturating_mul(itemsize as u128);
     let tgt_plane_bytes = horiz_tgt_elems.saturating_mul(itemsize as u128);
     let extra_vfn = if has_vertical_fn { tgt_plane_bytes } else { 0 };
-    let per_plane_bytes = src_plane_bytes
+    let base_per_plane_bytes = src_plane_bytes
         .saturating_add(tgt_plane_bytes.saturating_mul(2))
         .saturating_add(extra_vfn)
         .saturating_mul(num_concurrent_vars.max(1) as u128)
+        .max(1);
+    let per_plane_bytes = base_per_plane_bytes
+        .saturating_mul(eff_prefetch_buffers as u128)
         .max(1);
 
     let pareto_budget = pareto_knee_cap_with_policy(rayon_threads_per_worker, budget_bytes, policy);
     let max_planes_budget = (budget_bytes / per_plane_bytes).max(1);
     let level_unit = per_level_bytes
         .map(|b| b as u128)
-        .unwrap_or(per_plane_bytes)
+        .unwrap_or(base_per_plane_bytes)
         .max(1);
     let vertical_chunk_levels = compute_vertical_chunk_levels(
         total_levels,
@@ -3062,6 +3069,8 @@ pub fn plan_streaming_rechunk_with_streaming_policy_env(
             total_io_ops: total_io,
             num_workers: eff_workers,
             rayon_threads_per_worker,
+            single_process_rayon_threads,
+            prefetch_buffers: eff_prefetch_buffers,
             extra_private_bytes,
             shared_mmap_bytes,
             vertical_chunk_levels,
@@ -3164,6 +3173,8 @@ pub fn plan_streaming_rechunk_with_streaming_policy_env(
             total_io_ops: total_io,
             num_workers: eff_workers,
             rayon_threads_per_worker,
+            single_process_rayon_threads,
+            prefetch_buffers: eff_prefetch_buffers,
             extra_private_bytes,
             shared_mmap_bytes,
             vertical_chunk_levels,
@@ -3210,6 +3221,8 @@ pub fn plan_streaming_rechunk_with_streaming_policy_env(
             total_io_ops: total_io,
             num_workers: eff_workers,
             rayon_threads_per_worker,
+            single_process_rayon_threads,
+            prefetch_buffers: eff_prefetch_buffers,
             extra_private_bytes,
             shared_mmap_bytes,
             vertical_chunk_levels,
@@ -3301,6 +3314,8 @@ pub fn plan_streaming_rechunk_with_streaming_policy_env(
         total_io_ops: total_io,
         num_workers: eff_workers,
         rayon_threads_per_worker,
+        single_process_rayon_threads,
+        prefetch_buffers: eff_prefetch_buffers,
         extra_private_bytes,
         shared_mmap_bytes,
         vertical_chunk_levels,
@@ -5911,5 +5926,145 @@ processor\t: 3\nphysical id\t: 1\ncore id\t\t: 0\n";
         .unwrap();
         assert_eq!(plan_ok.strategy, "direct_single_pass");
         assert!(plan_ok.batch_sizes[0] >= plan_ok.write_chunks[0]);
+    }
+
+    #[test]
+    fn test_single_process_rayon_threads_and_prefetch_budgeting() {
+        let mem = SystemMemoryInfo {
+            total_bytes: 64 * GIB,
+            available_bytes: 32 * GIB,
+            process_rss_bytes: 128 * MIB,
+            cgroup_limit_bytes: None,
+            cgroup_usage_bytes: None,
+            scheduler_limit_bytes: None,
+            logical_cpus: 16,
+            compressed_bytes: None,
+            physical_cpus: 8,
+            numa_nodes: 1,
+            probe_source: "mock".to_string(),
+        };
+        // Unset RAYON_NUM_THREADS with 4 workers: per-worker is 4, single-process restores all 16.
+        let p_multi = plan_streaming_rechunk_with_topology_env(
+            &[32],
+            1024,
+            &[32, 64],
+            8,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+            false,
+            Some(&mem),
+            Some(4),
+            0,
+            0,
+            None,
+            None,
+            None,
+            1,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_multi.num_workers, 4);
+        assert_eq!(p_multi.rayon_threads_per_worker, 4);
+        assert_eq!(p_multi.single_process_rayon_threads, 16);
+        assert_eq!(p_multi.prefetch_buffers, 1);
+
+        // Explicit RAYON_NUM_THREADS=6 is honored by single_process_rayon_threads.
+        let p_env = plan_streaming_rechunk_with_topology_env(
+            &[32],
+            1024,
+            &[32, 64],
+            8,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+            false,
+            Some(&mem),
+            Some(4),
+            0,
+            0,
+            None,
+            None,
+            None,
+            1,
+            None,
+            Some("6"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_env.rayon_threads_per_worker, 4);
+        assert_eq!(p_env.single_process_rayon_threads, 6);
+
+        // prefetch_buffers=3 scales per_plane_bytes by 3x and constrains batch_sizes within budget.
+        let p_pf1 = plan_streaming_rechunk_with_topology_env(
+            &[64],
+            100 * 100,
+            &[100, 100],
+            8,
+            1,
+            None,
+            None,
+            None,
+            None,
+            Some(2 * MIB_128),
+            true,
+            false,
+            false,
+            Some(&mem),
+            Some(1),
+            0,
+            0,
+            None,
+            None,
+            None,
+            1,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let p_pf3 = plan_streaming_rechunk_with_topology_env(
+            &[64],
+            100 * 100,
+            &[100, 100],
+            8,
+            1,
+            None,
+            None,
+            None,
+            None,
+            Some(2 * MIB_128),
+            true,
+            false,
+            false,
+            Some(&mem),
+            Some(1),
+            0,
+            0,
+            None,
+            None,
+            None,
+            3,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p_pf3.prefetch_buffers, 3);
+        assert_eq!(p_pf3.per_plane_bytes, p_pf1.per_plane_bytes * 3);
+        assert!(p_pf3.batch_sizes[0] < p_pf1.batch_sizes[0]);
+        assert!(p_pf3.estimated_working_set_bytes <= p_pf3.budget_bytes);
     }
 }
