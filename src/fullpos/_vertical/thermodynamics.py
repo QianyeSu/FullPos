@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from .._column_layout import stitch_target_into
 from .._resource_budget import scoped_threads
 from .._units import (
     convert_to_si,
@@ -1181,7 +1182,7 @@ def diagnose_vertical_velocity(
                             hybrid_dim=hybrid_dim,
                             nlevels=norm_levels.size,
                         )
-                        out_vals[target] = unflat
+                        stitch_target_into(out_vals, unflat, target)
 
             assert out_vals is not None
             coords: dict[str, Any] = {
@@ -1407,7 +1408,7 @@ def diagnose_vertical_velocity(
                         hybrid_dim=vert_dim,
                         nlevels=vertical_velocity.sizes[vert_dim],
                     )
-                    out_vals_b[target] = unflat
+                    stitch_target_into(out_vals_b, unflat, target)
 
         assert out_vals_b is not None
         return _wrap_thermo_field_da(

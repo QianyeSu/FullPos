@@ -8,6 +8,7 @@ interpolation targets, conservative remapping, and diagnostics without importing
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+from .._column_layout import pack_vertical_2d, stitch_target_into, unpack_vertical_2d
 from .._resource_budget import (
     _DEFAULT_PLANNER_POLICY,
     DataFootprint,
@@ -1067,14 +1069,9 @@ def flatten_hybrid_columns(
     dtype: np.dtype[Any] | type[np.floating[Any]] = np.float64,
 ) -> np.ndarray:
     """Pack hybrid columns into the 2-D C-contiguous layout expected by native FULLPOS."""
-    target_dtype = np.dtype(dtype)
     h_axis = obj.dims.index(hybrid_dim)
     raw = obj.data if isinstance(obj.data, np.ndarray) else np.asarray(obj.values)
-    moved = raw if h_axis == raw.ndim - 1 else np.moveaxis(raw, h_axis, -1)
-    nlev = raw.shape[h_axis]
-    if moved.dtype == target_dtype and moved.flags.c_contiguous:
-        return moved.reshape((-1, nlev))
-    return np.ascontiguousarray(moved, dtype=target_dtype).reshape((-1, nlev))
+    return pack_vertical_2d(raw, h_axis, dtype, "col_lev")
 
 
 def flatten_surface_columns(ps: xr.DataArray) -> np.ndarray:
@@ -1095,10 +1092,9 @@ def unflatten_output_columns(
     h_axis = source_block.dims.index(hybrid_dim)
     shape_other = tuple(s for i, s in enumerate(source_block.shape) if i != h_axis)
     arr = native if isinstance(native, np.ndarray) else np.asarray(native)
-    arr = arr.reshape(shape_other + (nlevels,))
-    if h_axis == source_block.ndim - 1:
-        return arr
-    return np.moveaxis(arr, -1, h_axis)
+    if arr.ndim != 2 or arr.shape[1] != nlevels:
+        arr = arr.reshape((math.prod(shape_other), nlevels))
+    return unpack_vertical_2d(arr, shape_other, h_axis, "col_lev")
 
 
 def output_selection(
@@ -1598,7 +1594,7 @@ def dispatch_scalar_interp(
             target = output_selection(
                 selection, obj, hybrid_dim=hybrid_dim, nlevels=nout
             )
-            out_values[target] = unflat
+            stitch_target_into(out_values, unflat, target)
 
     assert out_values is not None
     return out_values
@@ -1714,8 +1710,8 @@ def dispatch_wind_pair_interp(
         else:
             assert u_values is not None and v_values is not None
             target = output_selection(selection, u, hybrid_dim=hybrid_dim, nlevels=nout)
-            u_values[target] = u_unflat
-            v_values[target] = v_unflat
+            stitch_target_into(u_values, u_unflat, target)
+            stitch_target_into(v_values, v_unflat, target)
 
     assert u_values is not None and v_values is not None
     return u_values, v_values
@@ -1864,7 +1860,7 @@ def dispatch_geopotential_interp(
             target = output_selection(
                 selection, temperature, hybrid_dim=hybrid_dim, nlevels=nout
             )
-            out_values[target] = unflat
+            stitch_target_into(out_values, unflat, target)
 
     assert out_values is not None
     return out_values
