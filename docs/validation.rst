@@ -6,8 +6,8 @@ Current validation scope
 
 FullPos validation spans:
 
-* **16 dedicated offline Golden Reference parity suites (188 collected parity
-  tests)** backed by **21** version-pinned JSON fixtures (plus golden-fixture
+* **16 dedicated offline Golden Reference parity suites (194 collected parity
+  tests)** backed by **23** version-pinned JSON fixtures (plus golden-fixture
   checks in ``tests/test_physics_land_surface.py``,
   ``tests/test_physics_aerosol_deposition.py``, and
   ``tests/test_parity_matrix.py``, as well as ``MIR 2.0`` CF-1.8 projection
@@ -18,11 +18,11 @@ FullPos validation spans:
   ``ecTrans``, ``xesmf`` / ``esmpy``, ``gsw`` / ``xgcm``, and ``pyproj``.
 * **Domain unit, streaming, and accessor suites** (including
   ``tests/test_physics_*.py``, ``tests/test_hybrid_dynamics.py``, and
-  ``tests/test_mass_correction.py``; **698** Rust ``--release`` tests (incl. 23
-  ``proptest`` invariants @ 256 cases) and **3,494** Python tests passed on
-  Linux ``x86_64`` / ``aarch64`` and Windows ``x86_64`` (**3,493** on macOS
-  ``arm64``), ``0 failed``) covering composite diagnostics, edge cases,
-  and ``.fp`` ``DataArray``/``Dataset`` parity.
+  ``tests/test_mass_correction.py``; **787** Pure-Rust workspace tests and
+  **4,703 passed, 41 skipped** Python tests on Linux ``x86_64`` ``cp310``/``cp312``,
+  and **4,702 passed, 42 skipped** on Windows ``x86_64`` ``cp312``, ``0 failed``)
+  covering composite diagnostics, edge cases, and ``.fp`` ``DataArray``/``Dataset``
+  parity.
 * **44-kernel OpenIFS parity, scaling & auto-slab gate**:
   ``tools/bench_openifs_parity.py`` (paired with opt-in
   ``pytest -m openifs_bench``) validates numerical parity, ``chunk_size="auto"``
@@ -49,7 +49,7 @@ defaults due to CY49R1 ``vdftofdc.F90`` single-precision literals widened to
 ``PblConstants``), alongside native ``float32`` and Dask-chunked ``xarray``
 parity gates.
 
-.. list-table:: Offline Golden Reference Parity Suites (188 Collected Tests Total)
+.. list-table:: Offline Golden Reference Parity Suites (194 Collected Tests Total)
    :header-rows: 1
    :widths: 30 7 25 38
 
@@ -110,9 +110,9 @@ parity gates.
      - ``openifs_cy49r1_hybrid_dynamics_v1.json``
      - OpenIFS ``CY49R1`` ``arpifs/adiab``: ``GPHPRE``, ``GPGRXYB``, ``GPGRGEO``, ``GPGRP``, ``GPCTY``, ``GPPWC``, ``GPTCO3``, ``GPMASSCOR`` (proportional & weighted), fused ``diagnose_pressure_gradient_force``, and ``StreamingColumnTracerAccumulator``
    * - ``tests/test_golden_spectral_parity.py``
-     - 17
-     - ``ectrans_spectral_v1.json``
-     - Compiled ``ecTrans`` ``1.0.0``, ``windspharm``, Cesaro/Bandpass filters, LAM ``E-zone``/``etrans``, Schmidt ``RSTRET``, HEALPix SH
+     - 23
+     - ``ectrans_spectral_v1.json``, ``openifs_cy49r1_stretched_filters_v1.json``, ``openifs_cy49r1_schmidt_tilted_v1.json``
+     - Compiled ``ecTrans`` ``1.0.0``, OpenIFS ``CY49R1`` stretched filters & tilted Schmidt ``RSTRET``, ``windspharm``, Cesaro/Bandpass filters, LAM ``E-zone``/``etrans``, HEALPix SH
    * - ``tests/test_golden_regrid_parity.py``
      - 11
      - ``esmf_regrid_v1.json``
