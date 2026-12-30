@@ -6,12 +6,14 @@ pure-NumPy and in-memory xarray workloads never import ``dask``.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from .._column_layout import pack_vertical_2d, unpack_vertical_2d
 from .._resource_budget import (
     active_num_threads,
     map_blocks_with_context,
@@ -83,11 +85,7 @@ def _flatten_block_vertical(
     arr: np.ndarray, v_axis: int, dtype: np.dtype[Any]
 ) -> np.ndarray:
     """Pack an N-D block with vertical axis ``v_axis`` into 2-D C-contiguous ``(ncol, nlev)``."""
-    moved = arr if v_axis == arr.ndim - 1 else np.moveaxis(arr, v_axis, -1)
-    nlev = arr.shape[v_axis]
-    if moved.dtype == dtype and moved.flags.c_contiguous:
-        return moved.reshape((-1, nlev))
-    return np.ascontiguousarray(moved, dtype=dtype).reshape((-1, nlev))
+    return pack_vertical_2d(arr, v_axis, dtype, "col_lev")
 
 
 def _flatten_block_surface(arr: np.ndarray) -> np.ndarray:
@@ -104,12 +102,12 @@ def _unflatten_block_vertical(
     nout: int,
 ) -> np.ndarray:
     """Restore a 2-D ``(ncol, nout)`` native result to the N-D block shape."""
-    shape_other = tuple(s for i, s in enumerate(ref_shape) if i != v_axis)
+    ax = v_axis + len(ref_shape) if v_axis < 0 else v_axis
+    shape_other = tuple(s for i, s in enumerate(ref_shape) if i != ax)
     arr = native if isinstance(native, np.ndarray) else np.asarray(native)
-    arr = arr.reshape(shape_other + (nout,))
-    if v_axis == len(ref_shape) - 1:
-        return arr
-    return np.moveaxis(arr, -1, v_axis)
+    if arr.ndim != 2 or arr.shape[1] != nout:
+        arr = arr.reshape((math.prod(shape_other), nout))
+    return unpack_vertical_2d(arr, shape_other, ax, "col_lev")
 
 
 def _align_labeled_aux(

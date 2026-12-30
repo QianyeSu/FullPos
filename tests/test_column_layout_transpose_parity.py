@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import xarray as xr
 
+import fullpos._column_layout as _column_layout
 from fullpos._fullpos_rs import (
     active_rayon_threads,
     pack_vertical_to_2d,
@@ -14,7 +16,17 @@ from fullpos._fullpos_rs import (
 from fullpos._physics._dispatch import _stitch_target_into
 from fullpos._physics.pbl import _pack_vertical_2d
 from fullpos._resource_budget import scoped_threads
+from fullpos._vertical._lazy_blocks import (
+    _flatten_block_vertical,
+    _unflatten_block_vertical,
+)
+from fullpos._vertical._stream_dispatch import (
+    flatten_hybrid_columns,
+    unflatten_output_columns,
+)
+from fullpos._vertical.diagnostics import _flatten_hybrid_array
 from fullpos.physics import diagnose_cloud_cover, diagnose_pbl_height
+from fullpos.vertical import vertical_interpolate
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.bool_])
@@ -236,3 +248,317 @@ def test_edge_cases_unaligned_overlap_0d_zerolevel_and_scoped_1t() -> None:
         p1 = pack_vertical_to_2d(big, -1, np.dtype(np.float32), "lev_col")
         u1 = unpack_2d_to_vertical(p1, (10, 20), -1, "lev_col")
         assert u1.shape == big.shape
+
+
+@pytest.mark.parametrize("src_dtype", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "dims,shape",
+    [
+        (("hybrid", "col"), (7, 13)),
+        (("col", "hybrid"), (13, 7)),
+        (("hybrid", "lat", "lon"), (5, 7, 11)),
+        (("lat", "hybrid", "lon"), (7, 5, 11)),
+        (("lat", "lon", "hybrid"), (7, 11, 5)),
+        (("time", "hybrid", "lat", "lon"), (2, 5, 3, 4)),
+        (("time", "lat", "lon", "hybrid"), (2, 3, 4, 5)),
+        (("hybrid", "lat", "lon"), (0, 5, 4)),
+        (("lat", "hybrid", "lon"), (5, 0, 4)),
+    ],
+)
+def test_vertical_helpers_roundtrip_and_mixed_precision_parity(
+    src_dtype: type[np.floating],
+    dims: tuple[str, ...],
+    shape: tuple[int, ...],
+) -> None:
+    rng = np.random.default_rng(101)
+    nelem = int(np.prod(shape))
+    data = rng.standard_normal(nelem).astype(src_dtype).reshape(shape)
+    if nelem > 3:
+        data.flat[2] = np.nan
+    da = xr.DataArray(data, dims=dims)
+    h_axis = dims.index("hybrid")
+    nlev = shape[h_axis]
+
+    # 1. Same-dtype pack/unpack via flatten_hybrid_columns & unflatten_output_columns
+    flat_same = flatten_hybrid_columns(da, "hybrid", dtype=src_dtype)
+    assert flat_same.dtype == np.dtype(src_dtype)
+    assert flat_same.flags.c_contiguous
+    if nelem > 0 and h_axis == len(shape) - 1:
+        assert np.shares_memory(data, flat_same)
+        assert not flat_same.flags.writeable
+    rt_same = unflatten_output_columns(flat_same, da, "hybrid", nlev)
+    assert rt_same.flags.c_contiguous
+    assert rt_same.shape == shape
+    np.testing.assert_array_equal(rt_same, data)
+
+    # 2. Mixed-precision float32 -> float64 pack & float64 unpack
+    flat_f64 = flatten_hybrid_columns(da, "hybrid", dtype=np.float64)
+    assert flat_f64.dtype == np.float64
+    assert flat_f64.flags.c_contiguous
+    rt_f64 = unflatten_output_columns(flat_f64, da, "hybrid", nlev)
+    assert rt_f64.flags.c_contiguous
+    np.testing.assert_allclose(
+        rt_f64, data.astype(np.float64), rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+    # 3. Lazy-block helpers & diagnostics _flatten_hybrid_array
+    blk_flat = _flatten_block_vertical(data, h_axis, np.dtype(src_dtype))
+    assert blk_flat.flags.c_contiguous
+    np.testing.assert_array_equal(blk_flat, flat_same)
+    blk_rt = _unflatten_block_vertical(blk_flat, shape, h_axis, nlev)
+    assert blk_rt.flags.c_contiguous
+    np.testing.assert_array_equal(blk_rt, data)
+
+    diag_flat = _flatten_hybrid_array(data, h_axis, dtype=np.dtype(np.float64))
+    assert diag_flat.flags.c_contiguous
+    np.testing.assert_array_equal(diag_flat, flat_f64)
+
+
+def test_vertical_helpers_non_contiguous_and_unsupported_dtype_fallback() -> None:
+    rng = np.random.default_rng(202)
+    base = rng.standard_normal((12, 10, 8)).astype(np.float64)
+    base[2, 4, 6] = np.nan
+    strided = base[::2, ::-1, 1::2]
+    assert not strided.flags.c_contiguous
+    da = xr.DataArray(strided, dims=("hybrid", "lat", "lon"))
+
+    flat = flatten_hybrid_columns(da, "hybrid", dtype=np.float64)
+    assert flat.flags.c_contiguous
+    rt = unflatten_output_columns(flat, da, "hybrid", strided.shape[0])
+    assert rt.flags.c_contiguous
+    np.testing.assert_array_equal(rt, strided)
+
+    # Unsupported dtype (int64) falls back cleanly to NumPy
+    arr_i64 = rng.integers(-50, 50, size=(5, 4, 3), dtype=np.int64)
+    da_i64 = xr.DataArray(arr_i64, dims=("hybrid", "lat", "lon"))
+    flat_i64 = flatten_hybrid_columns(da_i64, "hybrid", dtype=np.dtype(np.int64))
+    assert flat_i64.dtype == np.int64
+    assert flat_i64.flags.c_contiguous
+    rt_i64 = unflatten_output_columns(flat_i64, da_i64, "hybrid", 5)
+    assert rt_i64.dtype == np.int64
+    np.testing.assert_array_equal(rt_i64, arr_i64)
+
+
+def test_vertical_helpers_delegate_to_native_parallel_transpose_and_stitch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counts = {"pack": 0, "unpack": 0, "stitch": 0}
+    real_pack = _column_layout._get_pack_vertical_2d()
+    real_unpack = _column_layout._get_unpack_vertical_2d()
+    real_stitch = _column_layout._get_stitch_slab_into()
+
+    def counted_pack(*args: object, **kwargs: object) -> np.ndarray:
+        counts["pack"] += 1
+        return real_pack(*args, **kwargs)
+
+    def counted_unpack(*args: object, **kwargs: object) -> np.ndarray:
+        counts["unpack"] += 1
+        return real_unpack(*args, **kwargs)
+
+    def counted_stitch(*args: object, **kwargs: object) -> None:
+        counts["stitch"] += 1
+        real_stitch(*args, **kwargs)
+
+    monkeypatch.setattr(_column_layout, "_get_pack_vertical_2d", lambda: counted_pack)
+    monkeypatch.setattr(
+        _column_layout, "_get_unpack_vertical_2d", lambda: counted_unpack
+    )
+    monkeypatch.setattr(_column_layout, "_get_stitch_slab_into", lambda: counted_stitch)
+
+    rng = np.random.default_rng(303)
+    nlev, nlat, nlon = 6, 8, 5
+    arr = rng.standard_normal((nlev, nlat, nlon)).astype(np.float64)
+    da = xr.DataArray(arr, dims=("hybrid", "lat", "lon"))
+
+    # Direct helper delegation checks
+    flat_sd = flatten_hybrid_columns(da, "hybrid", dtype=np.float64)
+    rt_sd = unflatten_output_columns(flat_sd, da, "hybrid", nlev)
+    np.testing.assert_array_equal(rt_sd, arr)
+
+    flat_lb = _flatten_block_vertical(arr, 0, np.dtype(np.float64))
+    rt_lb = _unflatten_block_vertical(flat_lb, arr.shape, 0, nlev)
+    np.testing.assert_array_equal(rt_lb, arr)
+
+    flat_diag = _flatten_hybrid_array(arr, 0, dtype=np.dtype(np.float64))
+    np.testing.assert_array_equal(flat_diag, flat_sd)
+
+    assert counts["pack"] == 3
+    assert counts["unpack"] == 2
+
+    # Multi-chunk pressure & model_level interpolation delegation checks (stitch_slab_into)
+    ak = np.linspace(0.0, 0.0, nlev + 1, dtype=np.float64)
+    bk = np.linspace(0.0, 1.0, nlev + 1, dtype=np.float64)
+    ps = xr.DataArray(
+        np.full((nlat, nlon), 101325.0, dtype=np.float64), dims=("lat", "lon")
+    )
+    temp = xr.DataArray(
+        np.linspace(220.0, 290.0, nlev, dtype=np.float64)[:, None, None]
+        + rng.uniform(-0.5, 0.5, size=(nlev, nlat, nlon)),
+        dims=("hybrid", "lat", "lon"),
+    )
+    target_p = np.array([30000.0, 50000.0, 85000.0], dtype=np.float64)
+
+    res_mono = vertical_interpolate(
+        temp,
+        target="pressure",
+        levels=target_p,
+        surface_pressure=ps,
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
+    )
+    counts["stitch"] = 0
+    res_chunked = vertical_interpolate(
+        temp,
+        target="pressure",
+        levels=target_p,
+        surface_pressure=ps,
+        hybrid_coefficients=(ak, bk),
+        chunks={"lat": 3},
+        auto_stream=False,
+    )
+    assert counts["stitch"] >= 3
+    np.testing.assert_allclose(
+        res_chunked.values, res_mono.values, rtol=1e-11, atol=1e-12, equal_nan=True
+    )
+
+    # Multi-chunk coupled APACHE pressure & model_level dataset writebacks
+    ds = xr.Dataset(
+        {
+            "t": temp,
+            "q": xr.DataArray(
+                np.full((nlev, nlat, nlon), 0.004, dtype=np.float64),
+                dims=("hybrid", "lat", "lon"),
+            ),
+        }
+    )
+    counts["stitch"] = 0
+    ds_p_mono = vertical_interpolate(
+        ds,
+        target="pressure",
+        levels=target_p,
+        surface_pressure=ps,
+        hybrid_coefficients=(ak, bk),
+        auto_stream=False,
+    )
+    ds_p_chunked = vertical_interpolate(
+        ds,
+        target="pressure",
+        levels=target_p,
+        surface_pressure=ps,
+        hybrid_coefficients=(ak, bk),
+        chunks={"lat": 3},
+        auto_stream=False,
+    )
+    assert counts["stitch"] >= 6
+    np.testing.assert_allclose(
+        ds_p_chunked["t"].values,
+        ds_p_mono["t"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+    target_bk = np.linspace(0.0, 1.0, 5, dtype=np.float64)
+    target_ak = np.zeros_like(target_bk)
+    counts["stitch"] = 0
+    ds_ml_mono = vertical_interpolate(
+        ds,
+        target="model_level",
+        surface_pressure=ps,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(target_ak, target_bk),
+        auto_stream=False,
+    )
+    ds_ml_chunked = vertical_interpolate(
+        ds,
+        target="model_level",
+        surface_pressure=ps,
+        hybrid_coefficients=(ak, bk),
+        target_hybrid_coefficients=(target_ak, target_bk),
+        chunks={"lat": 3},
+        auto_stream=False,
+    )
+    assert counts["stitch"] >= 6
+    np.testing.assert_allclose(
+        ds_ml_chunked["t"].values,
+        ds_ml_mono["t"].values,
+        rtol=1e-11,
+        atol=1e-12,
+        equal_nan=True,
+    )
+
+
+def test_stitch_target_into_matches_numpy_slice_and_dtype_contracts() -> None:
+    """stitch_target_into must match ``dst[target] = src`` for stop bounds, broadcasting, object dtypes, and empty slabs."""
+    # 1. Stop shorter than src length raises ValueError without corrupting rows outside stop
+    dst_short_stop = np.zeros((4, 4), dtype=np.float64)
+    src_two = np.ones((2, 4), dtype=np.float64)
+    with pytest.raises(ValueError):
+        _column_layout.stitch_target_into(
+            dst_short_stop, src_two, (slice(0, 1), slice(None))
+        )
+    np.testing.assert_array_equal(dst_short_stop, np.zeros((4, 4), dtype=np.float64))
+
+    # 2. Broadcasting unit source axis across wider target slice matches NumPy
+    dst_bcast = np.zeros((4, 4), dtype=np.float64)
+    ref_bcast = np.zeros((4, 4), dtype=np.float64)
+    src_row = np.ones((1, 4), dtype=np.float64)
+    _column_layout.stitch_target_into(dst_bcast, src_row, (slice(0, 3), slice(None)))
+    ref_bcast[0:3, :] = src_row
+    np.testing.assert_array_equal(dst_bcast, ref_bcast)
+
+    # 3. Negative stop bound mismatch raises ValueError without mutating destination
+    dst_neg_stop = np.zeros((4, 4), dtype=np.float64)
+    src_full = np.ones((4, 4), dtype=np.float64)
+    with pytest.raises(ValueError):
+        _column_layout.stitch_target_into(
+            dst_neg_stop, src_full, (slice(0, -1), slice(None))
+        )
+    np.testing.assert_array_equal(dst_neg_stop, np.zeros((4, 4), dtype=np.float64))
+
+    # 4. Shorter target tuple matches NumPy leading-axis indexing
+    dst_short_tgt = np.zeros((4, 4), dtype=np.float64)
+    ref_short_tgt = np.zeros((4, 4), dtype=np.float64)
+    _column_layout.stitch_target_into(dst_short_tgt, src_two, (slice(0, 2),))
+    ref_short_tgt[0:2] = src_two
+    np.testing.assert_array_equal(dst_short_tgt, ref_short_tgt)
+
+    # 5. Object dtype falls back cleanly to NumPy
+    dst_obj = np.empty((4, 4), dtype=object)
+    dst_obj[:] = None
+    ref_obj = dst_obj.copy()
+    src_obj = np.full((2, 4), "tag", dtype=object)
+    _column_layout.stitch_target_into(dst_obj, src_obj, (slice(0, 2), slice(None)))
+    ref_obj[0:2, :] = src_obj
+    np.testing.assert_array_equal(dst_obj, ref_obj)
+
+    # 6. Empty slice past array end is a no-op matching NumPy
+    dst_empty = np.zeros((4, 4), dtype=np.float64)
+    src_empty = np.empty((0, 4), dtype=np.float64)
+    _column_layout.stitch_target_into(dst_empty, src_empty, (slice(5, 5), slice(None)))
+    np.testing.assert_array_equal(dst_empty, np.zeros((4, 4), dtype=np.float64))
+
+    # 7. Read-only dst and 0-D scalar dst preserve NumPy contracts
+    dst_ro = np.zeros((4, 4), dtype=np.float64)
+    dst_ro.flags.writeable = False
+    with pytest.raises(ValueError):
+        _column_layout.stitch_target_into(dst_ro, src_two, (slice(0, 2), slice(None)))
+
+    dst_0d = np.array(0.0, dtype=np.float64)
+    _column_layout.stitch_target_into(dst_0d, np.array(4.5, dtype=np.float64), ())
+    assert float(dst_0d) == 4.5
+
+
+@pytest.mark.parametrize("fallback_dtype", [np.int64, np.float16, np.complex128])
+def test_pack_unpack_fallback_dtypes_reject_invalid_layout(
+    fallback_dtype: type[np.generic],
+) -> None:
+    """Non-native fallback dtypes must reject invalid layout names identically to native dtypes."""
+    dt = np.dtype(fallback_dtype)
+    arr = np.zeros((3, 4), dtype=dt)
+    arr_2d = np.zeros((4, 3), dtype=dt)
+
+    with pytest.raises(ValueError, match="unsupported column layout"):
+        _column_layout.pack_vertical_2d(arr, 0, dt, "bogus")
+    with pytest.raises(ValueError, match="unsupported column layout"):
+        _column_layout.unpack_vertical_2d(arr_2d, (4,), 0, "bogus")
