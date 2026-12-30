@@ -78,6 +78,14 @@ def _get_stitch_slab_into() -> Any:
     return load_native_fn("stitch_slab_into")
 
 
+def _validate_layout(layout: str) -> None:
+    if layout not in ("col_lev", "lev_col"):
+        raise FullposArgumentError(
+            f"unsupported column layout {layout!r}; expected 'lev_col' or 'col_lev'",
+            hint="Pass layout='lev_col' or layout='col_lev'.",
+        )
+
+
 def pack_vertical_2d(
     arr: np.ndarray,
     v_axis: int,
@@ -85,6 +93,7 @@ def pack_vertical_2d(
     layout: str = "col_lev",
 ) -> np.ndarray:
     """Pack an N-D array along ``v_axis`` into C-contiguous 2-D ``(ncol, nlev)`` or ``(nlev, ncol)``."""
+    _validate_layout(layout)
     dt = np.dtype(dtype)
     src_arr = np.asarray(arr)
     ax = _normalize_axis(v_axis, src_arr.ndim)
@@ -117,6 +126,7 @@ def unpack_vertical_2d(
     layout: str = "col_lev",
 ) -> np.ndarray:
     """Restore a 2-D ``(ncol, nlev)`` or ``(nlev, ncol)`` array to N-D with vertical axis ``v_axis``."""
+    _validate_layout(layout)
     arr = arr_2d if isinstance(arr_2d, np.ndarray) else np.asarray(arr_2d)
     if arr.dtype in _RUST_PACK_DTYPES:
         return _get_unpack_vertical_2d()(arr, spatial_shape, v_axis, layout)
@@ -133,20 +143,40 @@ def unpack_vertical_2d(
 
 def stitch_target_into(
     dst: np.ndarray,
-    src: np.ndarray,
+    src: Any,
     target: tuple[slice, ...],
 ) -> None:
     """Write C-contiguous ``src`` slab into ``dst[target]`` using native parallel stitching when eligible."""
     if (
-        dst.ndim > 0
+        isinstance(dst, np.ndarray)
+        and isinstance(src, np.ndarray)
+        and dst.ndim > 0
+        and src.size > 0
         and dst.flags.c_contiguous
+        and dst.flags.writeable
         and src.flags.c_contiguous
+        and not dst.dtype.hasobject
+        and not src.dtype.hasobject
         and dst.dtype == src.dtype
         and dst.ndim == src.ndim
-        and all(s.step is None and (s.start is None or s.start >= 0) for s in target)
+        and isinstance(target, tuple)
+        and len(target) == dst.ndim
         and not np.shares_memory(dst, src)
     ):
-        starts = [0 if s.start is None else int(s.start) for s in target]
-        _get_stitch_slab_into()(dst, src, starts)
-        return
+        starts: list[int] = []
+        eligible = True
+        for axis_slice, src_len, dst_len in zip(
+            target, src.shape, dst.shape, strict=True
+        ):
+            if not isinstance(axis_slice, slice) or axis_slice.step is not None:
+                eligible = False
+                break
+            start, stop, _ = axis_slice.indices(dst_len)
+            if stop - start != src_len or start + src_len > dst_len:
+                eligible = False
+                break
+            starts.append(start)
+        if eligible:
+            _get_stitch_slab_into()(dst, src, starts)
+            return
     dst[target] = src

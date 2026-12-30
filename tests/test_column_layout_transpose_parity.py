@@ -486,3 +486,79 @@ def test_vertical_helpers_delegate_to_native_parallel_transpose_and_stitch(
         atol=1e-12,
         equal_nan=True,
     )
+
+
+def test_stitch_target_into_matches_numpy_slice_and_dtype_contracts() -> None:
+    """stitch_target_into must match ``dst[target] = src`` for stop bounds, broadcasting, object dtypes, and empty slabs."""
+    # 1. Stop shorter than src length raises ValueError without corrupting rows outside stop
+    dst_short_stop = np.zeros((4, 4), dtype=np.float64)
+    src_two = np.ones((2, 4), dtype=np.float64)
+    with pytest.raises(ValueError):
+        _column_layout.stitch_target_into(
+            dst_short_stop, src_two, (slice(0, 1), slice(None))
+        )
+    np.testing.assert_array_equal(dst_short_stop, np.zeros((4, 4), dtype=np.float64))
+
+    # 2. Broadcasting unit source axis across wider target slice matches NumPy
+    dst_bcast = np.zeros((4, 4), dtype=np.float64)
+    ref_bcast = np.zeros((4, 4), dtype=np.float64)
+    src_row = np.ones((1, 4), dtype=np.float64)
+    _column_layout.stitch_target_into(dst_bcast, src_row, (slice(0, 3), slice(None)))
+    ref_bcast[0:3, :] = src_row
+    np.testing.assert_array_equal(dst_bcast, ref_bcast)
+
+    # 3. Negative stop bound mismatch raises ValueError without mutating destination
+    dst_neg_stop = np.zeros((4, 4), dtype=np.float64)
+    src_full = np.ones((4, 4), dtype=np.float64)
+    with pytest.raises(ValueError):
+        _column_layout.stitch_target_into(
+            dst_neg_stop, src_full, (slice(0, -1), slice(None))
+        )
+    np.testing.assert_array_equal(dst_neg_stop, np.zeros((4, 4), dtype=np.float64))
+
+    # 4. Shorter target tuple matches NumPy leading-axis indexing
+    dst_short_tgt = np.zeros((4, 4), dtype=np.float64)
+    ref_short_tgt = np.zeros((4, 4), dtype=np.float64)
+    _column_layout.stitch_target_into(dst_short_tgt, src_two, (slice(0, 2),))
+    ref_short_tgt[0:2] = src_two
+    np.testing.assert_array_equal(dst_short_tgt, ref_short_tgt)
+
+    # 5. Object dtype falls back cleanly to NumPy
+    dst_obj = np.empty((4, 4), dtype=object)
+    dst_obj[:] = None
+    ref_obj = dst_obj.copy()
+    src_obj = np.full((2, 4), "tag", dtype=object)
+    _column_layout.stitch_target_into(dst_obj, src_obj, (slice(0, 2), slice(None)))
+    ref_obj[0:2, :] = src_obj
+    np.testing.assert_array_equal(dst_obj, ref_obj)
+
+    # 6. Empty slice past array end is a no-op matching NumPy
+    dst_empty = np.zeros((4, 4), dtype=np.float64)
+    src_empty = np.empty((0, 4), dtype=np.float64)
+    _column_layout.stitch_target_into(dst_empty, src_empty, (slice(5, 5), slice(None)))
+    np.testing.assert_array_equal(dst_empty, np.zeros((4, 4), dtype=np.float64))
+
+    # 7. Read-only dst and 0-D scalar dst preserve NumPy contracts
+    dst_ro = np.zeros((4, 4), dtype=np.float64)
+    dst_ro.flags.writeable = False
+    with pytest.raises(ValueError):
+        _column_layout.stitch_target_into(dst_ro, src_two, (slice(0, 2), slice(None)))
+
+    dst_0d = np.array(0.0, dtype=np.float64)
+    _column_layout.stitch_target_into(dst_0d, np.array(4.5, dtype=np.float64), ())
+    assert float(dst_0d) == 4.5
+
+
+@pytest.mark.parametrize("fallback_dtype", [np.int64, np.float16, np.complex128])
+def test_pack_unpack_fallback_dtypes_reject_invalid_layout(
+    fallback_dtype: type[np.generic],
+) -> None:
+    """Non-native fallback dtypes must reject invalid layout names identically to native dtypes."""
+    dt = np.dtype(fallback_dtype)
+    arr = np.zeros((3, 4), dtype=dt)
+    arr_2d = np.zeros((4, 3), dtype=dt)
+
+    with pytest.raises(ValueError, match="unsupported column layout"):
+        _column_layout.pack_vertical_2d(arr, 0, dt, "bogus")
+    with pytest.raises(ValueError, match="unsupported column layout"):
+        _column_layout.unpack_vertical_2d(arr_2d, (4,), 0, "bogus")
